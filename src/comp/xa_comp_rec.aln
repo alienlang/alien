@@ -1450,8 +1450,6 @@
         ((eq k sk) (xa-air-ptw-sites-kind (cdr sites) k))
         (t 'mix)))))
 
-(def- xa-air-ptw-all-names (fns acc)
-  (if (null fns) acc (xa-air-ptw-all-names (cdr fns) (put acc (xa-air-fn-name (car fns)) t))))
 ;; Analyze one function into `#(fn plist avail-ps kmap sites callees blkidx rr preds deadf prov-m)` or nil.
 (def- xa-air-ptw-analyze-fn (fn all-names)
   (let* ((fname (xa-air-fn-name fn))
@@ -1740,14 +1738,7 @@
 ;; Count occurrences of `(var vnm)` inside flat operand list `ops`.
 (def xa-air-ptw-count-var-ops (ops vnm n)
   (if (null ops) n (xa-air-ptw-count-var-ops (cdr ops) vnm (if (equal (xa-air-pwf-var (car ops)) vnm) (fx+ n 1) n))))
-;; Compute converged block-name -> proven-writable-vars map for `rec` on final `twins` (strictly fail-closed).
-(def- xa-air-ptw-name-exits (blocks i nb exits acc)
-  (if (fx>= i nb)
-    acc
-    (let ((st (get exits i)))
-      (xa-air-ptw-name-exits blocks (fx+ i 1) nb exits
-        (if (null st) acc (put acc (xa-air-blk-name (vec-ref blocks i)) st))))))
-
+;; Retarget direct calls in `insts[i..n)` whose callee is in `twins` to `<callee>__pwf`.
 (def- xa-air-ptw-retarget-insts (insts i n twins acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -2129,10 +2120,6 @@
       (let ((r (xa-air-opt-l-tcrt-blks blks 0 nb (xa-air-fn-valtbl fn) nil nil)))
         (if (car r) (xa-air-opt-rebuild-fn fn (cdr r)) fn)))))
 
-;; True when `fns` targets native x86-64 (neither AArch64 nor Wasm32).
-(def- xa-air-fns-x64-tgt-p (fns)
-  (if (null fns) nil
-    (let ((at (xa-air-fn-attrs (car fns)))) (and (not (xa-air-v-has-attr-p at "tgt-a64")) (not (xa-air-v-has-attr-p at "tgt-wasm"))))))
 ;; Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 ;; Post-PWF AIR-L per-function optimization pipeline with optional opt-notes (`on-p`).
 (def xa-air-opt-l-fn-post-ro-on (fn ro-fns on-p)
@@ -2195,9 +2182,13 @@
 (def xa-air-ptw-post-fns-data-opts-ipa (fns mod-data on-p no-l-inl-p no-ipa-p)
   (let* ((fns0 (xa-air-wproof-l-check-pre-ipa fns nil)) (lo-p (xa-air-opt-par-any-loop-opt-p fns0))
          (o2-p (xa-air-any-o2-non-size-p fns0))
-         (r1 (xa-air-opt-l-inline-ro-loop-fns-on (if no-ipa-p fns0 (xa-air-ipa-len-range-l-mod fns0 mod-data)) on-p))
+         (fns0a (if no-ipa-p fns0 (xa-air-ipa-len-range-l-mod fns0 mod-data)))
+         (r1 (if o2-p (xa-air-opt-l-inline-ro-loop-fns-on fns0a on-p) (xa-on-ret fns0a nil on-p)))
          (fns1 (if o2-p (xa-air-opt-l-inline-vsdot-fast-fns (xa-on-v r1 on-p)) (xa-on-v r1 on-p))) (ev1 (xa-on-e r1 on-p))
-         (fns2 (if (and o2-p (xa-air-fns-x64-tgt-p fns1)) (xa-air-ipa-svnm-promote-x64 fns1) fns1))
+         (fns2 (if (and o2-p (pairp fns1)
+                        (let ((at (xa-air-fn-attrs (car fns1))))
+                          (and (not (xa-air-v-has-attr-p at "tgt-a64")) (not (xa-air-v-has-attr-p at "tgt-wasm")))))
+                 (xa-air-ipa-svnm-promote-x64 fns1) fns1))
          (rp (xa-air-ptw-post-fns-ro-core fns2 (xa-air-pwf-ro-fns fns2 (map)) nil nil on-p))
          (rsl0 (xa-air-opt-l-inline-straight-mod-on (xa-on-v rp on-p) on-p (xa-on-cat ev1 (xa-on-e rp on-p))))
          (rsl (if (and o2-p (null no-l-inl-p)) (xa-lvf-inline-sl-mod-on (xa-on-v rsl0 on-p) on-p (xa-on-e rsl0 on-p)) rsl0))

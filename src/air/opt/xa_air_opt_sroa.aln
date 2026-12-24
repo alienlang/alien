@@ -1671,16 +1671,16 @@
          (d4 (put d1 'mv-rt t))
          (d5 (put d2 'mv-rt t)))
     (vec data-kinds d1 d2 d3 d4 d5)))
-;; Data-kind table for a multi-block inline candidate using pre-built `dk-pack`: checks `nb <= 7` and `ni <= 75` in
-;; O(nb) before scanning for `bytes-*-at` calls, so oversized callees reject in O(1) without touching their instructions.
+;; Data-kind table for a multi-block inline candidate using pre-built 6-slot `vec` `dk-pack` (or a raw `data-kinds` map).
 (def xa-air-opt-sroa-inl-kinds-fast (fn dk-pack mv-p)
-  (let* ((off (if mv-p 3 0)) (p0 (car (xa-air-fn-params fn))) (attrs (xa-air-fn-attrs fn))
-         (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
+  (let* ((pack-p (vecp dk-pack)) (off (if mv-p 3 0))
+         (p0 (car (xa-air-fn-params fn))) (attrs (xa-air-fn-attrs fn))
+         (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))
+         (dk0 (if pack-p (vec-ref dk-pack 0) dk-pack)))
     (if (or (not (xa-air-opt-licm-tag-p attrs "loop-opt"))
             (and (pairp p0) (equal (let ((pn (xa-air-v-param-name p0))) (if (stringp pn) pn (str pn))) "__xa_sv")))
-      (vec-ref dk-pack off)
-      (let* ((dk0 (vec-ref dk-pack 0))
-             (mod-wc-p (and (mapp dk0) (not (null (get dk0 'wasm-compact)))))
+      (if pack-p (vec-ref dk-pack off) dk-pack)
+      (let* ((mod-wc-p (and (mapp dk0) (not (null (get dk0 'wasm-compact)))))
              (not-sz (and (not (xa-air-v-has-attr-p attrs "opt-size")) (not (xa-air-v-has-attr-p attrs "wasm-compact"))))
              (pure-p (equal (xa-air-fn-caps fn) 0))
              (sz-ok (and (fx<= nb 7) not-sz))
@@ -1690,32 +1690,13 @@
                                      (and (not mod-wc-p) pure-p sz-ok (fx<= nb 5) (fx<= ni 18) has-b (xa-air-opt-h-fn-leaf-only-p fn)))))
              (trap-p (or fbip-p (xa-air-sroa-traps-cold-p blocks 0 nb) (xa-air-sroa-returns-fresh-p blocks 0 nb)
                          (fx<= (if (fx>= ni 0) ni (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0)) 40)))
-             (b0 (vec-ref dk-pack (fx+ off (if trap-p 2 1))))
+             (b0 (if pack-p (vec-ref dk-pack (fx+ off (if trap-p 2 1)))
+                   (let ((d1 (put dk-pack 'rt-ok t))) (if trap-p (put d1 'trap-ok t) d1))))
              (b1 (if has-b (put b0 'bytes-rt-ok t) b0))
              (b2 (if fbip-p (put b1 'fbip-len-ok t) b1)))
         (if (and not-sz (fx<= nb 16) (not (and (mapp b2) (has b2 'no-f64v-make)))) (xa-air-sroa-f64v-inl-dk b2 blocks attrs) b2)))))
 ;; Single-candidate data-kind table avoiding 6-slot pack allocation for non-batched callers (SROA closure screening).
-(def xa-air-opt-sroa-inl-kinds (fn data-kinds)
-  (let* ((p0 (car (xa-air-fn-params fn))) (attrs (xa-air-fn-attrs fn))
-         (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
-    (if (or (not (xa-air-opt-licm-tag-p attrs "loop-opt"))
-            (and (pairp p0) (equal (let ((pn (xa-air-v-param-name p0))) (if (stringp pn) pn (str pn))) "__xa_sv")))
-      data-kinds
-      (let* ((mod-wc-p (and (mapp data-kinds) (not (null (get data-kinds 'wasm-compact)))))
-             (not-sz (and (not (xa-air-v-has-attr-p attrs "opt-size")) (not (xa-air-v-has-attr-p attrs "wasm-compact"))))
-             (pure-p (equal (xa-air-fn-caps fn) 0))
-             (sz-ok (and (fx<= nb 7) not-sz))
-             (ni (if sz-ok (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) -1))
-             (has-b (and sz-ok (fx<= ni 75) (xa-air-sroa-has-bytes-rt-ex-p blocks 0 nb (not mod-wc-p))))
-             (fbip-p (and not-sz (or (xa-air-opt-h-inline-pvec-fbip-leaf-p blocks nb ni)
-                                     (and (not mod-wc-p) pure-p sz-ok (fx<= nb 5) (fx<= ni 18) has-b (xa-air-opt-h-fn-leaf-only-p fn)))))
-             (trap-p (or fbip-p (xa-air-sroa-traps-cold-p blocks 0 nb) (xa-air-sroa-returns-fresh-p blocks 0 nb)
-                         (fx<= (if (fx>= ni 0) ni (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0)) 40)))
-             (d1 (put data-kinds 'rt-ok t))
-             (d2 (if trap-p (put d1 'trap-ok t) d1))
-             (d3 (if has-b (put d2 'bytes-rt-ok t) d2))
-             (d4 (if fbip-p (put d3 'fbip-len-ok t) d3)))
-        (if (and not-sz (fx<= nb 16) (not (and (mapp d4) (has d4 'no-f64v-make)))) (xa-air-sroa-f64v-inl-dk d4 blocks attrs) d4)))))
+(def xa-air-opt-sroa-inl-kinds (fn data-kinds) (xa-air-opt-sroa-inl-kinds-fast fn data-kinds nil))
 ;; True when every block ending in `trap` is marked `cold`.
 (def- xa-air-sroa-traps-cold-p (blocks b nb)
   (if (fx>= b nb)
@@ -1955,13 +1936,14 @@
                          (list (xa-air-vop (car r3)) (xa-air-iop 3)) nil src nil))
                  nil)))
     (cons (append (reverse i-sh) (cons i-zx (cons i-bs (cons i-tr i-sar)))) (cdr r3))))
-;; Collect single-dst `i64`/`i32`/`i16` instruction definitions across all blocks and detect any `l.or`/`l.xor` candidate.
-(def- xa-air-bsw-scan-blks ((blocks vec) (b i64) (nb i64) defs has-cand)
+;; Collect single-dst `i64`/`i32`/`i16` instruction definitions across all blocks into `!map` `defs` (sentinel key `0` marks candidate).
+(def- xa-air-bsw-scan-blks ((blocks vec) (b i64) (nb i64) (defs !map) (has-cand bool)) -> !map
   (if (fx>= b nb)
-    (cons defs has-cand)
+    (if has-cand (put defs 0 t) defs)
     (let* ((insts (xa-air-blk-insts (vec-ref blocks b)))
-           (r (xa-air-bsw-scan-insts insts 0 (vec-len insts) defs has-cand)))
-      (xa-air-bsw-scan-blks blocks (fx+ b 1) nb (car r) (cdr r)))))
+           ((d1 !map) (xa-air-bsw-scan-insts insts 0 (vec-len insts) defs has-cand))
+           (hc1 (or has-cand (has d1 0))))
+      (xa-air-bsw-scan-blks blocks (fx+ b 1) nb d1 hc1))))
 ;; Zero-allocation 5-bit pair mask check in `insts[i..n)` (1=or/xor, 2=shl/shr, 4=zext, 8=sar/trunc, 16=bswap):
 ;; `xa-air-opt-l-bswap-fn` can only rewrite when `(m & 3) == 3`, `(m & 12) == 12`, or `(m & 16) != 0`.
 (def- xa-air-bsw-cand-insts ((insts vec) (i i64) (n i64) (m i64)) -> i64
@@ -1987,21 +1969,23 @@
     ((fx>= b nb) nil)
     (t (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
          (xa-air-bsw-cand-blks blocks (fx+ b 1) nb (xa-air-bsw-cand-insts insts 0 (vec-len insts) m))))))
-;; Scan one block's instructions for `xa-air-bsw-scan-blks`.
-(def- xa-air-bsw-scan-insts ((insts vec) (i i64) (n i64) defs has-cand)
+;; Scan one block's instructions for `xa-air-bsw-scan-blks` into `!map` `defs` (marks sentinel `0` once when `has-cand` flips).
+(def- xa-air-bsw-scan-insts ((insts vec) (i i64) (n i64) (defs !map) (has-cand bool)) -> !map
   (if (fx>= i n)
-    (cons defs has-cand)
-    (let* ((ins (vec-ref insts i)) (d (xa-air-bsw-dst ins nil)) (op (xa-air-bsw-op ins)))
-      (xa-air-bsw-scan-insts insts (fx+ i 1) n
-        (if (null d) defs (put defs d ins))
-        (or has-cand (and (not (null d))
-                          (or (equal op "l.or") (equal op "l.xor") (equal op "l.trunc") (equal op "l.sar") (equal op "l.bswap"))))))))
+    (if has-cand (put defs 0 t) defs)
+    (let* ((ins (vec-ref insts i)) (d (xa-air-bsw-dst ins nil))
+           ((d1 !map) (if (null d) defs (put defs d ins)))
+           (hc1 (or has-cand (and (not (null d))
+                                  (let ((op (xa-air-bsw-op ins)))
+                                    (or (equal op "l.or") (equal op "l.xor") (equal op "l.trunc") (equal op "l.sar") (equal op "l.bswap")))))))
+      (xa-air-bsw-scan-insts insts (fx+ i 1) n d1 hc1))))
 ;; Rewrite SWAR bswap32/bswap16 trees and narrow `(sar (shl (zext x) 3) 3)` / `(trunc (zext x))` round-trips in one block.
 (def- xa-air-bsw-rw-insts ((insts vec) (i i64) (n i64) defs valtbl (nid i64) sub acc chg)
   (if (fx>= i n)
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) defs nid sub chg)
     (let* ((ins0 (vec-ref insts i))
            (ins (if (fx= (map-len sub) 0) ins0 (xa-air-opt-subst-inst ins0 sub)))
+           (same (eq ins ins0))
            (op (xa-air-bsw-op ins))
            (as (xa-air-inst-args ins))
            (d (xa-air-bsw-dst ins nil))
@@ -2012,7 +1996,7 @@
                 (m (if (or (null ls) (not (or (fx= (xa-list-len ls) 4) (fx= (xa-list-len ls) 2))))
                      nil (xa-air-bsw-check-leaves ls defs valtbl nil 0 0))))
            (if (null m)
-             (xa-air-bsw-rw-insts insts (fx+ i 1) n (put defs d ins) valtbl nid sub (cons ins acc) (or chg (not (eq ins ins0))))
+             (xa-air-bsw-rw-insts insts (fx+ i 1) n (if same defs (put defs d ins)) valtbl nid sub (cons ins acc) (or chg (not same)))
              (let* ((em (xa-air-bsw-emit d (car m) (cdr m) (xa-air-inst-src ins) nid valtbl))
                     (d1 (xa-air-bsw-put-list (car em) defs)))
                (xa-air-bsw-rw-insts insts (fx+ i 1) n d1 valtbl (cdr em) sub (xa-append-fast (car em) acc) t)))))
@@ -2026,7 +2010,7 @@
            (if (and (not (null zi)) (equal (xa-air-bsw-op zi) "l.zext")
                     (xa-air-bsw-ubound-p zv 4294967295 defs valtbl))
              (xa-air-bsw-rw-insts insts (fx+ i 1) n defs valtbl nid (put sub d (xa-air-vop zv)) acc t)
-             (xa-air-bsw-rw-insts insts (fx+ i 1) n (put defs d ins) valtbl nid sub (cons ins acc) (or chg (not (eq ins ins0)))))))
+             (xa-air-bsw-rw-insts insts (fx+ i 1) n (if same defs (put defs d ins)) valtbl nid sub (cons ins acc) (or chg (not same))))))
         ;; Fold `(l.trunc (type T) (l.zext (type i64) x))` -> `x` when `x` already has type `T`
         ((and (not (null d)) (equal op "l.trunc") (fx= (xa-list-len as) 2) (not (null (xa-air-vsum-var (nth 1 as)))))
          (let* ((zi (get defs (xa-air-vsum-var (nth 1 as))))
@@ -2039,7 +2023,7 @@
                        (t (str (xa-air-v-op-type (xa-air-vop xv) valtbl))))))
            (if (and (not (null xv)) (equal xty dty))
              (xa-air-bsw-rw-insts insts (fx+ i 1) n defs valtbl nid (put sub d (xa-air-vop xv)) acc t)
-             (xa-air-bsw-rw-insts insts (fx+ i 1) n (put defs d ins) valtbl nid sub (cons ins acc) (or chg (not (eq ins ins0)))))))
+             (xa-air-bsw-rw-insts insts (fx+ i 1) n (if same defs (put defs d ins)) valtbl nid sub (cons ins acc) (or chg (not same))))))
         ;; Fold involution `(l.bswap (l.bswap x))` -> `x` when original, intermediate, and final widths all match.
         ((and (not (null d)) (equal op "l.bswap") (null (xa-air-inst-facts ins)) (fx= (xa-list-len as) 1)
               (not (null (xa-air-vsum-var (car as)))))
@@ -2055,10 +2039,10 @@
                        (t (str (xa-air-v-op-type (xa-air-vop xv) valtbl))))))
            (if (and (not (null xv)) (equal xty dty))
              (xa-air-bsw-rw-insts insts (fx+ i 1) n defs valtbl nid (put sub d (xa-air-vop xv)) acc t)
-             (xa-air-bsw-rw-insts insts (fx+ i 1) n (put defs d ins) valtbl nid sub (cons ins acc) (or chg (not (eq ins ins0)))))))
+             (xa-air-bsw-rw-insts insts (fx+ i 1) n (if same defs (put defs d ins)) valtbl nid sub (cons ins acc) (or chg (not same))))))
         (t
-         (xa-air-bsw-rw-insts insts (fx+ i 1) n (if (null d) defs (put defs d ins)) valtbl nid sub
-           (cons ins acc) (or chg (not (eq ins ins0)))))))))
+         (xa-air-bsw-rw-insts insts (fx+ i 1) n (if (or same (null d)) defs (put defs d ins)) valtbl nid sub
+           (cons ins acc) (or chg (not same))))))))
 ;; Add instructions in list `xs` into `defs` by their single destination name.
 (def- xa-air-bsw-put-list (xs defs)
   (if (null xs)
@@ -2081,11 +2065,11 @@
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
     (if (or (fx= nb 0) (not (xa-air-bsw-cand-blks blocks 0 nb 0)))
       fn
-      (let ((sc (xa-air-bsw-scan-blks blocks 0 nb (map) nil)))
-        (if (not (cdr sc))
+      (let ((defs (xa-air-bsw-scan-blks blocks 0 nb (map) nil)))
+        (if (not (has defs 0))
           fn
           (let* ((valtbl (xa-air-fn-valtbl fn))
-                 (r (xa-air-bsw-rw-blks blocks 0 nb (car sc) valtbl 0 (map) nil nil)))
+                 (r (xa-air-bsw-rw-blks blocks 0 nb defs valtbl 0 (map) nil nil)))
             (if (not (nth 2 r))
               fn
               (let* ((bv0 (xa-air-list-to-vec (nth 0 r)))

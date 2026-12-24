@@ -877,11 +877,18 @@
        (t nil)))
     (t (and (eq (car spec) 'subtags) (not (xa-air-dual-str-mem-p want (cdr spec)))))))
 
+;; Fast local def lookup: checks `insts[idx]` first in O(1) before falling back to `valtbl` HAMT lookup.
+(def- xa-air-opt-l-kgf-def-local (nm (insts vec) (idx i64) valtbl blocks)
+  (if (and (fx>= idx 0) (let* ((ins (vec-ref insts idx)) (ds (vec-ref ins 1)))
+                          (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) nm))))
+    (vec-ref insts idx)
+    (xa-air-opt-l-kgf-def nm valtbl blocks)))
+
 ;; Static value of branch condition `cname` when it is an H-to-L fast-path guard that the tested value's `kind`
 ;; fact (the verifier's h.refine chain lookup) contradicts: `(l.eq (l.and (l.val.bits x) 7) tag)` or
 ;; `(l.eq (l.and (l.load i64 x -5) 248) subtag)` gives 'false (`l.ne` gives 'true); nil otherwise.
-(def- xa-air-opt-l-kgf-cond (cname valtbl blocks)
-  (let* ((ci (xa-air-opt-l-kgf-def cname valtbl blocks))
+(def- xa-air-opt-l-kgf-cond (cname (insts vec) (ni i64) valtbl blocks)
+  (let* ((ci (xa-air-opt-l-kgf-def-local cname insts (fx- ni 1) valtbl blocks))
          (cop (xa-air-opt-l-kgf-op ci))
          (is-eq (equal cop "l.eq")))
     (if (not (or is-eq (equal cop "l.ne")))
@@ -889,10 +896,10 @@
       (let ((vk (xa-air-opt-l-kgf-var-imm (xa-air-inst-args ci))))
         (if (null vk)
           nil
-          (let* ((mi (xa-air-opt-l-kgf-def (car vk) valtbl blocks))
+          (let* ((mi (xa-air-opt-l-kgf-def-local (car vk) insts (fx- ni 2) valtbl blocks))
                  (mk (if (equal (xa-air-opt-l-kgf-op mi) "l.and") (xa-air-opt-l-kgf-var-imm (xa-air-inst-args mi)) nil))
                  (mask (if (null mk) nil (cdr mk)))
-                 (si (if (or (equal mask 7) (equal mask 248)) (xa-air-opt-l-kgf-def (car mk) valtbl blocks) nil))
+                 (si (if (or (equal mask 7) (equal mask 248)) (xa-air-opt-l-kgf-def-local (car mk) insts (fx- ni 3) valtbl blocks) nil))
                  (sop (xa-air-opt-l-kgf-op si))
                  (sargs (if (null si) nil (xa-air-inst-args si)))
                  (x (cond
@@ -901,7 +908,15 @@
                        (xa-air-v-op-arg1 (car sargs)))
                       ((and (equal mask 248) (equal sop "l.load")) (xa-air-opt-l-kgf-hdr-base sargs))
                       (t nil)))
-                 (kf (if (null x) nil (xa-air-v-chain-get-fact-loop x "kind" valtbl blocks (map) 0)))
+                 (kf (if (null x) nil
+                       (let ((ve (get valtbl x)))
+                         (if (null ve) nil
+                           (let ((direct (xa-air-v-get-fact (nth 2 ve) "kind")))
+                             (if (not (null direct)) direct
+                               (let ((di (xa-air-opt-l-kgf-def x valtbl blocks)))
+                                 (if (equal (xa-air-opt-l-kgf-op di) "h.refine")
+                                   (xa-air-v-chain-get-fact-loop x "kind" valtbl blocks (map) 0)
+                                   nil))))))))
                  (spec (if (or (null kf) (not (stringp (cdr kf)))) nil (xa-air-h2l-kind-spec (cdr kf))))
                  (contra (xa-air-opt-l-kgf-contra-p spec mask (cdr vk))))
             (cond ((not contra) nil) (is-eq 'false) (t 'true))))))))
@@ -909,11 +924,12 @@
 ;; Collects `(block-index . folded-term)` for every `br` on a kind-contradicted guard (nil when none folds).
 (def- xa-air-opt-l-kgf-scan ((blocks vec) (b i64) (nb i64) valtbl acc)
   (if (fx>= b nb) acc
-    (let* ((term (vec-ref (vec-ref blocks b) 5))
+    (let* ((blk (vec-ref blocks b)) (term (vec-ref blk 5))
            (to (if (null term) nil (vec-ref term 1)))
            (args (if (and (not (null to)) (equal (if (stringp to) to (str to)) "br")) (vec-ref term 2) nil))
            (c-op (if (pairp args) (car args) nil))
-           (cv (if (and (pairp c-op) (eq (car c-op) 'var)) (xa-air-opt-l-kgf-cond (cadr c-op) valtbl blocks) nil)))
+           (cv (if (and (pairp c-op) (eq (car c-op) 'var))
+                 (let ((is (vec-ref blk 4))) (xa-air-opt-l-kgf-cond (cadr c-op) is (vec-len is) valtbl blocks)) nil)))
       (xa-air-opt-l-kgf-scan blocks (fx+ b 1) nb valtbl
         (if (null cv) acc (cons (cons b (xa-air-opt-cfold-term term (put (map) (cadr c-op) cv))) acc))))))
 

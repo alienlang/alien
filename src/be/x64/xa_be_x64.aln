@@ -218,29 +218,22 @@
              (else -1))))
         ((fx= n 2) (if (not (fx= (at rname 0) 114)) -1 (case (at rname 1) (56 8) (57 9) (else -1))))
         (t -1)))))
-;; Map an x86-64 XMM register name ("xmm0".."xmm15") to its index 0..15, or -1.
-(def xa-be-x64-xmm-id (rname)
+;; Map an x86-64 vector register name (`<c0>mm0`..`<c0>mm15`, where `c0` is `x`/`y`/`z`) to its index 0..15, or -1.
+(def- xa-be-x64-simd-id (rname (c0 i64)) -> i64
   (if (not (stringp rname))
     -1
     (let ((n (len rname)))
       (cond
-        ((and (fx= n 4) (fx= (at rname 0) 120) (fx= (at rname 1) 109) (fx= (at rname 2) 109))
-         (let ((c3 (at rname 3))) (if (and (fx>= c3 48) (fx<= c3 57)) (fx- c3 48) -1)))
-        ((and (fx= n 5) (fx= (at rname 0) 120) (fx= (at rname 1) 109) (fx= (at rname 2) 109) (fx= (at rname 3) 49))
-         (let ((c4 (at rname 4))) (if (and (fx>= c4 48) (fx<= c4 53)) (fx+ 10 (fx- c4 48)) -1)))
+        ((and (fx= n 4) (fx= (byte rname 0) c0) (fx= (byte rname 1) 109) (fx= (byte rname 2) 109))
+         (let ((c3 (byte rname 3))) (if (and (fx>= c3 48) (fx<= c3 57)) (fx- c3 48) -1)))
+        ((and (fx= n 5) (fx= (byte rname 0) c0) (fx= (byte rname 1) 109) (fx= (byte rname 2) 109) (fx= (byte rname 3) 49))
+         (let ((c4 (byte rname 4))) (if (and (fx>= c4 48) (fx<= c4 53)) (fx+ 10 (fx- c4 48)) -1)))
         (t -1)))))
+;; Map an x86-64 XMM register name ("xmm0".."xmm15") to its index 0..15, or -1.
+(def xa-be-x64-xmm-id (rname) (xa-be-x64-simd-id rname 120))
 ;; Parse a 256-bit "ymmN" edge-copy location name (tagged by `xa-be-x64-ymm-loc` for 32-byte vector vregs) to its
 ;; register id, or -1.
-(def xa-be-x64-ymm-id (rname)
-  (if (not (stringp rname))
-    -1
-    (let ((n (len rname)))
-      (cond
-        ((and (fx= n 4) (fx= (at rname 0) 121) (fx= (at rname 1) 109) (fx= (at rname 2) 109))
-         (let ((c3 (at rname 3))) (if (and (fx>= c3 48) (fx<= c3 57)) (fx- c3 48) -1)))
-        ((and (fx= n 5) (fx= (at rname 0) 121) (fx= (at rname 1) 109) (fx= (at rname 2) 109) (fx= (at rname 3) 49))
-         (let ((c4 (at rname 4))) (if (and (fx>= c4 48) (fx<= c4 53)) (fx+ 10 (fx- c4 48)) -1)))
-        (t -1)))))
+(def xa-be-x64-ymm-id (rname) (xa-be-x64-simd-id rname 121))
 ;; Retag an XMM register location of a 32-byte vector vreg as "ymmN" so parallel copies move all 256 bits; a
 ;; 256-bit vector is never spilled (its 16-byte slots cannot hold it), so any other location fails closed.
 (def xa-be-x64-ymm-loc (loc)
@@ -249,16 +242,7 @@
       (cat "ymm" (str xid))
       (error (cat "x64 SIMD: 256-bit vector not register-resident at a block edge: " (format-sexp loc))))))
 ;; Parse a 512-bit "zmmN" edge-copy location name (tagged by `xa-be-x64-zmm-loc` for 64-byte vector vregs) to its id, or -1.
-(def xa-be-x64-zmm-id (rname)
-  (if (not (stringp rname))
-    -1
-    (let ((n (len rname)))
-      (cond
-        ((and (fx= n 4) (fx= (at rname 0) 122) (fx= (at rname 1) 109) (fx= (at rname 2) 109))
-         (let ((c3 (at rname 3))) (if (and (fx>= c3 48) (fx<= c3 57)) (fx- c3 48) -1)))
-        ((and (fx= n 5) (fx= (at rname 0) 122) (fx= (at rname 1) 109) (fx= (at rname 2) 109) (fx= (at rname 3) 49))
-         (let ((c4 (at rname 4))) (if (and (fx>= c4 48) (fx<= c4 53)) (fx+ 10 (fx- c4 48)) -1)))
-        (t -1)))))
+(def xa-be-x64-zmm-id (rname) (xa-be-x64-simd-id rname 122))
 ;; Retag an XMM register location of a 64-byte vector vreg as "zmmN" so parallel copies move all 512 bits; fails closed if spilled.
 (def xa-be-x64-zmm-loc (loc)
   (let ((xid (xa-be-x64-xmm-id loc)))
@@ -2008,18 +1992,17 @@
 ;; Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
 ;; cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p); bit 8192 (a no-heap-regs target) makes only its nogc
 ;; calls cold safepoints: their saves use raw slots, so the frame stays uncounted for the `r12`/`r13` unlock.
-(def- xa-be-x64-mir-insts-rev (insts i n vmap vrep-m target all-caller-clobs nogc-fns acc fmask clo-rev call-ucfg)
+(def- xa-be-x64-mir-insts-rev (insts (i i64) (n i64) vmap vrep-m target all-caller-clobs nogc-fns acc (fmask i64) clo-rev call-ucfg)
   (if (fx>= i n)
     (vec acc fmask clo-rev)
     (let* ((ins (if (vecp insts) (vec-ref insts i) (xa-air-v-inst-at insts i)))
-           (op0 (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins)))
-           (op (if (stringp op0) op0 (str op0)))
-           (c0 (if (fx> (len op) 0) (byte op 0) 0))
-           (mm (if (and (fx= c0 108) (fx< (fx+ i 1) n)
+           (ivp (vecp ins)) (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins)))
+           (op (if (stringp op0) op0 (str op0))) (ol (len op))
+           (c0 (if (fx> ol 0) (byte op 0) 0)) (c2 (if (fx>= ol 3) (byte op 2) 0))
+           (mm (if (and (fx= c0 108) (or (fx= c2 109) (fx= c2 117)) (fx< (fx+ i 1) n)
                         (or (equal op "l.mul") (equal op "l.umulh") (equal op "l.mulh")))
                  (xa-be-x64-mir-try-mul-mulh ins op
-                   (if (vecp insts) (vec-ref insts (fx+ i 1)) (xa-air-v-inst-at insts (fx+ i 1))) vmap)
-                 nil)))
+                   (if (vecp insts) (vec-ref insts (fx+ i 1)) (xa-air-v-inst-at insts (fx+ i 1))) vmap) nil)))
       (if (not (null mm))
         (xa-be-x64-mir-insts-rev
           insts (fx+ i 2) n vmap vrep-m target all-caller-clobs nogc-fns
@@ -2031,13 +2014,13 @@
                            ((fx= (fxand fmask 13312) 9216) (xa-be-x64-mir-cold-call op mi0 t))
                            (t mi0))))
                (extra (cond
-                        ((and (fx= c0 104) (equal op "h.case")) 512)
+                        ((and (fx= c0 104) (fx= ol 6) (equal op "h.case")) 512)
                         ((and (fx= c0 99) (fx= (fxand fmask 3072) 0)
                               (or (equal op "call.rt") (equal op "call") (equal op "call.u"))
-                              (xa-be-x64-noreturn-rt-p (xa-air-v-callee-name (xa-air-inst-args ins)))) 1024)
+                              (xa-be-x64-noreturn-rt-p (xa-air-v-callee-name (if ivp (vec-ref ins 3) (xa-air-inst-args ins))))) 1024)
                         (t 0)))
-               (clo1 (if (and (fx= c0 108) (equal op "l.clo.self"))
-                       (xa-rev-prepend (xa-air-ra-bridge-dst-vids (xa-air-inst-dsts ins) vmap nil) clo-rev)
+               (clo1 (if (and (fx= c0 108) (fx= ol 10) (fx= c2 99) (equal op "l.clo.self"))
+                       (xa-rev-prepend (xa-air-ra-bridge-dst-vids (if ivp (vec-ref ins 1) (xa-air-inst-dsts ins)) vmap nil) clo-rev)
                        clo-rev)))
           (xa-be-x64-mir-insts-rev
             insts (fx+ i 1) n vmap vrep-m target all-caller-clobs nogc-fns
