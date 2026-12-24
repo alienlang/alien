@@ -72,6 +72,45 @@
         (if (< r w) (return 1))
         (return (if (< (- st r) other) 1 0))))))
 
+;; TENSORS: validate the span partition once before resolving tensor storage by index.
+(def xa-mlm-tensors-src ()
+  '(
+    ;; Contiguous weight intervals in the trailer of the TENSORS section.
+    (struct-layout Span (offset u64) (size u64))
+
+    ;; Appendix A.3. As in PLAN, return the first failing check and its record index shifted by eight.
+    (def ampk_view_tensors ((ts (slice u8)) (weights i64)) -> i64
+      (if (< (len ts) 16) (return 60))
+      (let* ((nt i64 (load-u32 ts 0)) (ns i64 (load-u32 ts 4)) (base i64 (+ 16 (* 64 nt)))
+             (i i64 0) (end i64 0))
+        (if (or (u>= (- nt 1) 16384) (u>= (- ns 1) 1024) (!= (len ts) (+ base (* 16 ns)))) (return 60))
+        (if (!= (load-u64 ts 8) 0) (return 68))
+        ;; At most 1024 spans of 1 GiB. Advance from the trusted end, not the supplied offset.
+        (while (< i ns)
+          (let* ((p i64 (+ base (* 16 i))) (size i64 (field-get Span size ts p)))
+            (if (or (!= (field-get Span offset ts p) end) (!= (bit-and size 16383) 0)
+                    (u>= (- size 1) 1073741824) (u> (+ end size) weights)) (return (+ 67 (* 256 i))))
+            (set! end (+ end size)))
+          (set! i (+ i 1)))
+        (if (u>= (- weights end) 65536) (return (+ 67 (* 256 ns))))
+        (set! i 0)
+        (slice-sub empty ts 0 0)
+        (while (< i nt)
+          (slice-sub e ts (+ 16 (* 64 i)) 64)
+          (let* ((pos i64 (* 256 i)) (id i64 (load-u32 e 12)) (q i64 (load-u64 e 32)) (s i64 (load-u64 e 48))
+                 (bad i64 (if (!= (load-u32 e 0) i) 61 (call-leaf ampk_view_check e empty))))
+            (if (!= bad 0) (return (+ pos bad)))
+            (if (!= (bit-and (bit-or q s) 63) 0) (return (+ pos 65)))
+            (if (>= id ns) (return (+ pos 66)))
+            ;; Unsigned relative offsets reject underflow. Only add lengths after containment is proven.
+            (let* ((p i64 (+ base (* 16 id))) (size i64 (field-get Span size ts p))
+                   (lo i64 (field-get Span offset ts p)) (nq i64 (load-u64 e 40)) (sc i64 (load-u64 e 56)))
+              (if (or (u> nq size) (u> (- q lo) (- size nq))
+                      (and (!= sc 0) (or (u> sc size) (u> (- s lo) (- size sc))))) (return (+ pos 66)))
+              (if (and (!= sc 0) (< q (+ s sc)) (< s (+ q nq))) (return (+ pos 69)))))
+          (set! i (+ i 1)))
+        (return 0)))))
+
 ;; MEMPLAN binds each required role to one buffer with an exact byte size.
 (def xa-mlm-memory-src ()
   '(
@@ -225,7 +264,7 @@
           (set! i (+ i 1)))
         (return 0)))))
 
-;; META words 9..44 in wire order. Use immediates so the freestanding leaf needs no data relocations.
+;; META words 0..44 in wire order. Use immediates so the freestanding leaf needs no data relocations.
 (def xa-mlm-meta-src ()
   '(
     ;; Nonuniform bounds: heads divide exactly, only Q8_0 excludes dimension 80, and positive f32
@@ -252,9 +291,19 @@
              (hi i64 (shl 1 (bit-and (shr limits (* 5 (urem i 12))) 31))))
         (return (if (and (<= v hi) (>= v (if (= i 7) 256 1))) 1 0))))
 
-    ;; Appendix A.7, after META counts and section lengths. Report the first bad field, then reserved bytes.
-    (def- ampk_meta_fields ((a (slice u8)) (tok i64)) -> i64
+    ;; Appendix A.7. Check kind, architecture, counts and section lengths before model-specific fields.
+    (def ampk_view_meta ((a (slice u8)) (plan i64) (mem i64) (tok i64)) -> i64
       (if (< (len a) 512) (return (+ 45 (* 256 180))))
+      (let ((kind i64 (load-u32 a 0)) (arch i64 (load-u32 a 4))
+            (nb i64 (load-u32 a 16)) (nr i64 (load-u32 a 20)) (np i64 (load-u32 a 24))
+            (no i64 (load-u32 a 28)) (nv i64 (load-u32 a 32)))
+        (if (u>= (- kind 1) 4) (return 40))
+        ;; Nibble per architecture: invalid, four text variants, Whisper, VAD, two vision variants.
+        (if (or (> arch 8) (!= (bit-and (shr 0x443211110 (* arch 4)) 15) kind)) (return (+ 41 (* 256 4))))
+        (if (or (u> (load-u64 a 8) 4294967296) (> nb 1024) (> nr 32) (u>= (- np 1) 8)
+                (u>= (- no 1) 65536) (u>= (- nv 1) 65536)) (return (+ 42 (* 256 8))))
+        (if (!= plan (+ 16 (+ (* 16 np) (+ (* 32 nv) (* 64 no))))) (return (+ 34 (* 256 4))))
+        (if (!= mem (+ 16 (+ (* 32 nb) (* 8 nr)))) (return (+ 35 (* 256 5)))))
       ;; Bit i selects field 36+4*i for text, Whisper, VAD or vision respectively.
       (let* ((kind i64 (load-u32 a 0)) (i i64 0)
              (used i64 (if (= kind 1) 0xf00001ffd (if (= kind 2) 0xf300067ff
@@ -277,8 +326,6 @@
     ;; Validated META bounds all products. On validation also check the 48-bit KV and scratch regions;
     ;; negative results identify the first failed region, not a byte count.
     (def ampk_view_scratch ((a (slice u8)) (validate i64)) -> i64
-      ;; Prefix modes 2/3 check the META inputs before either scratch mode (0/1) may consume them.
-      (if (>= validate 2) (return (call-leaf ampk_meta_fields a (- validate 2))))
       (if (< (len a) 176) (return -3))
       (let ((kind i64 (load-u32 a 0)) (need i64 64))
         (if (= kind 3)
@@ -319,4 +366,5 @@
 
 ;; Shared by the native archive and the freestanding Wasm32 validator.
 (def xa-mlm-view-src ()
-  (append (xa-mlm-geometry-src) (xa-mlm-memory-src) (xa-mlm-plan-src) (xa-mlm-meta-src) (xa-mlm-scratch-src)))
+  (append (xa-mlm-geometry-src) (xa-mlm-tensors-src) (xa-mlm-memory-src)
+          (xa-mlm-plan-src) (xa-mlm-meta-src) (xa-mlm-scratch-src)))
