@@ -14,7 +14,7 @@
     mvc__row-check mvc__row-i64 mvc__row-str mvc__row-bool
     mvc__pk-check mvc__pk-err mvc__pk-i64 mvc__pk-str mvc__pk-bool
     mvc__jv-i64! mvc__jv-i64-fast! mvc__jv-i64-val! mvc__jv-str! mvc__jv-strq-open!
-    mvc__jv-str-slice-open! mvc__jv-str-slice-fast! mvc__jv-str-slice-val! mvc__jv-bool!
+    mvc__jv-str-slice-open! mvc__jv-str-slice-fast! mvc__jv-str-slice-val! mvc__jv-str-slice-esc! mvc__jv-bool!
     mvc__json-i64-len mvc__json-esc-rem
     mvc__json-list mvc__json-cap mvc__chunk-kind2-p mvc__chunks-json-cap
     mvc__col-name-error mvc__schema-symbols mvc__collision-error mvc__col-in-p)
@@ -171,44 +171,45 @@
   ;; Boolean at column i of the prechecked packed row at p.
   (def mvc__pk-bool ((s str) (p i64) (i i64)) -> bool (rp/rowpack-col-bool s p i))
 
-  ;; 200-byte decimal digit pair table ("00".."99") for zero-idiv JSON integer streaming.
+  ;; 256-byte decimal digit pair table ("00".."99" + 56-byte padding) so masked index (fxand idx 254) elides bounds checks.
   (def- DEC-PAIRS () -> str
-    "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
+    "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849505152535455565758596061626364656667686970717273747576777879808182838485868788899091929394959697989900000000000000000000000000000000000000000000000000000000")
 
-  ;; Pack 4 decimal digits (0..9999) into one little-endian u32 word via DEC-PAIRS.
+  ;; Pack 4 decimal digits (0..9999) into one little-endian u32 word via 256-byte DEC-PAIRS.
   (defmacro dec4-u32 (v tbl)
     `(let* ((__dv ,v) (__hi (fxshr (fx* __dv 5243) 19)) (__lo (fx- __dv (fx* __hi 100))))
-       (fxor (bytes-u16-at ,tbl (fxshl __hi 1)) (fxshl (bytes-u16-at ,tbl (fxshl __lo 1)) 16))))
+       (fxor (bytes-u16-at ,tbl (fxand (fxshl __hi 1) 254))
+             (fxshl (bytes-u16-at ,tbl (fxand (fxshl __lo 1) 254)) 16))))
 
   ;; Internal defschema macro-expansion helper ONLY: appends decimal i64 assuming caller already emitted prefix and verified 64 MiB cap.
-  ;; Binary-split DEC-PAIRS with unboxed u64 store for 8 trailing digits of 9..10-digit values (zero bare (u64), zero heap boxing, zero idiv for 0..10^10-1).
+  ;; Checks 9..10-digit values (e.g. Unix timestamps) first since callers inline 0..99; zero bare (u64), zero idiv for 0..10^10-1.
   (def mvc__jv-i64-val! ((sb !strbuf) (v i64)) -> !strbuf
     (cond
+      ((and (fx>= v 100000000) (fx< v 10000000000))
+       (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* (fxshr v 8) 90071993) 45)) (r1 (fx- v (fx* hi 100000000)))
+              (mid (fxshr (fx* r1 109951163) 40)) (lo (fx- r1 (fx* mid 10000)))
+              ((sb1 !strbuf) (if (fx< hi 10)
+                               (strbuf-push-byte! sb (fx+ 48 hi))
+                               (strbuf-push-u16! sb (bytes-u16-at tbl (fxand (fxshl hi 1) 254))))))
+         (strbuf-push-u64! sb1 (u64-or (dec4-u32 mid tbl) (u64-shl (dec4-u32 lo tbl) 32)))))
       ((fx< v 10000)
        (cond
          ((fx< v 0) (strbuf-push-i64! sb v))
          ((fx< v 10) (strbuf-push-byte! sb (fx+ 48 v)))
-         ((fx< v 100) (strbuf-push-u16! sb (bytes-u16-at (DEC-PAIRS) (fxshl v 1))))
+         ((fx< v 100) (strbuf-push-u16! sb (bytes-u16-at (DEC-PAIRS) (fxand (fxshl v 1) 254))))
          ((fx< v 1000)
           (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
-            (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 hi)) (bytes-u16-at (DEC-PAIRS) (fxshl lo 1)))))
+            (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 hi)) (bytes-u16-at (DEC-PAIRS) (fxand (fxshl lo 1) 254)))))
          (t (let ((tbl (DEC-PAIRS))) (strbuf-push-u32! sb (dec4-u32 v tbl))))))
       ((fx< v 100000000)
        (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* v 109951163) 40)) (lo (fx- v (fx* hi 10000))))
          (cond
            ((fx< hi 10) (strbuf-push-u32! (strbuf-push-byte! sb (fx+ 48 hi)) (dec4-u32 lo tbl)))
-           ((fx< hi 100) (strbuf-push-u32! (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl hi 1))) (dec4-u32 lo tbl)))
+           ((fx< hi 100) (strbuf-push-u32! (strbuf-push-u16! sb (bytes-u16-at tbl (fxand (fxshl hi 1) 254))) (dec4-u32 lo tbl)))
            ((fx< hi 1000)
             (let* ((h1 (fxshr (fx* hi 5243) 19)) (h2 (fx- hi (fx* h1 100))))
-              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 h1)) (bytes-u16-at tbl (fxshl h2 1))) (dec4-u32 lo tbl))))
+              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 h1)) (bytes-u16-at tbl (fxand (fxshl h2 1) 254))) (dec4-u32 lo tbl))))
            (t (strbuf-push-u64! sb (u64-or (dec4-u32 hi tbl) (u64-shl (dec4-u32 lo tbl) 32)))))))
-      ((fx< v 10000000000)
-       (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* (fxshr v 8) 90071993) 45)) (r1 (fx- v (fx* hi 100000000)))
-              (mid (fxshr (fx* r1 109951163) 40)) (lo (fx- r1 (fx* mid 10000)))
-              ((sb1 !strbuf) (if (fx< hi 10)
-                               (strbuf-push-byte! sb (fx+ 48 hi))
-                               (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl hi 1))))))
-         (strbuf-push-u64! sb1 (u64-or (dec4-u32 mid tbl) (u64-shl (dec4-u32 lo tbl) 32)))))
       (t (strbuf-push-i64! sb v))))
 
   ;; Internal defschema macro-expansion helper ONLY: appends prefix and decimal i64 assuming caller already verified the 64 MiB cap.
@@ -335,6 +336,41 @@
                      (push-json-tail-short! sb2 s nxt hi)
                      (push-json-slice-body! sb2 s nxt hi)))))))))))
 
+  ;; Internal defschema macro-expansion helper ONLY: handles a slice s[lo..hi) whose first special/non-ASCII byte is at j0.
+  (def mvc__jv-str-slice-esc! ((sb !strbuf) (s str) (lo i64) (hi i64) (j0 i64)) -> !strbuf
+    (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 hi)))
+           ((sb2 !strbuf) (if (fx> j lo) (strbuf-push-slice! sb s lo j) sb)))
+      (if (fx>= j hi)
+        sb2
+        (let* ((bj (byte s j))
+               ((sb3 !strbuf) (if (fx= bj 34) (strbuf-push-u16! sb2 8796) (push-json-esc-byte! sb2 bj)))
+               (nxt (fx+ j 1))
+               (rem (fx- hi nxt)))
+          (cond
+            ((fx<= rem 0) sb3)
+            ((fx<= rem 16)
+             (if (fx>= rem 4)
+               (let* ((w (bytes-u32-at s nxt))
+                      (m (fxand (fxor (fxor w (fx- w 538976288))
+                                      (fxor (fx- (fxxor w 572662306) 16843009)
+                                            (fx- (fxxor w 1549556828) 16843009)))
+                                2155905152)))
+                 (if (fx= m 0)
+                   (let* (((sb4 !strbuf) (strbuf-push-u32! sb3 w))
+                          (n2 (fx+ nxt 4))
+                          (r2 (fx- hi n2)))
+                     (cond
+                       ((fx= r2 0) sb4)
+                       ((and (fx= r2 1) (fx= (byte s n2) 34)) (strbuf-push-u16! sb4 8796))
+                       ((and (fx= r2 2) (fx= (byte s n2) 34)
+                             (let ((b1 (byte s (fx+ n2 1))))
+                               (and (fx>= b1 32) (fx< b1 128) (not (fx= b1 34)) (not (fx= b1 92)))))
+                        (strbuf-push-byte! (strbuf-push-u16! sb4 8796) (byte s (fx+ n2 1))))
+                       (t (push-json-tail-short! sb4 s n2 hi))))
+                   (push-json-tail-short! sb3 s nxt hi)))
+               (push-json-tail-short! sb3 s nxt hi)))
+            (t (push-json-slice-body! sb3 s nxt hi)))))))
+
   ;; Internal defschema macro-expansion helper ONLY: caller already emitted prefix-q and pre-verified slice bounds & 64 MiB budget.
   (def mvc__jv-str-slice-val! ((sb !strbuf) (s str) (lo i64) (hi i64)) -> !strbuf
     (if (fx= lo hi)
@@ -342,38 +378,7 @@
       (let ((j0 (bytes-find-json-special s lo hi)))
         (if (fx>= j0 hi)
           (strbuf-push-slice! sb s lo hi)
-          (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 hi)))
-                 ((sb2 !strbuf) (if (fx> j lo) (strbuf-push-slice! sb s lo j) sb)))
-            (if (fx>= j hi)
-              sb2
-              (let* ((bj (byte s j))
-                     ((sb3 !strbuf) (if (fx= bj 34) (strbuf-push-u16! sb2 8796) (push-json-esc-byte! sb2 bj)))
-                     (nxt (fx+ j 1))
-                     (rem (fx- hi nxt)))
-                (cond
-                  ((fx<= rem 0) sb3)
-                  ((fx<= rem 16)
-                   (if (fx>= rem 4)
-                     (let* ((w (bytes-u32-at s nxt))
-                            (m (fxand (fxor (fxor w (fx- w 538976288))
-                                            (fxor (fx- (fxxor w 572662306) 16843009)
-                                                  (fx- (fxxor w 1549556828) 16843009)))
-                                      2155905152)))
-                       (if (fx= m 0)
-                         (let* (((sb4 !strbuf) (strbuf-push-u32! sb3 w))
-                                (n2 (fx+ nxt 4))
-                                (r2 (fx- hi n2)))
-                           (cond
-                             ((fx= r2 0) sb4)
-                             ((and (fx= r2 1) (fx= (byte s n2) 34)) (strbuf-push-u16! sb4 8796))
-                             ((and (fx= r2 2) (fx= (byte s n2) 34)
-                                   (let ((b1 (byte s (fx+ n2 1))))
-                                     (and (fx>= b1 32) (fx< b1 128) (not (fx= b1 34)) (not (fx= b1 92)))))
-                              (strbuf-push-byte! (strbuf-push-u16! sb4 8796) (byte s (fx+ n2 1))))
-                             (t (push-json-tail-short! sb4 s n2 hi))))
-                         (push-json-tail-short! sb3 s nxt hi)))
-                     (push-json-tail-short! sb3 s nxt hi)))
-                  (t (push-json-slice-body! sb3 s nxt hi))))))))))
+          (mvc__jv-str-slice-esc! sb s lo hi j0)))))
 
   ;; Internal defschema macro-expansion helper ONLY: caller MUST pre-verify slice bounds and 64 MiB budget before calling.
   (def mvc__jv-str-slice-fast! ((sb !strbuf) (prefix-q str) (s str) (lo i64) (hi i64)) -> !strbuf
@@ -749,35 +754,50 @@
       (cons (list (mksym "mvc_o" (str i)) `(bytes-u32-at ,s (fx+ ,p ,(+ 16 (* 4 i)))))
             (gen-packed-offs (cdr cols) s p (+ i 1)))))
 
-  ;; Emit inline contiguous-offset, bounds, tag, fixnum-range, and bool validation expressions without offset wrap.
-  (def- gen-packed-checks-loop (cols s exp end use-len i acc)
+  ;; Helper: fold a non-empty list of i64 expressions via fxor into a single branchless bitmask.
+  (def- fxor-all (xs)
+    (if (null (cdr xs)) (car xs) `(fxor ,(car xs) ,(fxor-all (cdr xs)))))
+
+  ;; Collect non-negative checks for pre-bound str lengths mvc_l<i> (any -1 sets sign bit in bitwise OR).
+  (def- packed-str-len-syms (cols i acc)
+    (cond
+      ((null cols) acc)
+      ((eq (col-type (car cols)) 'str) (packed-str-len-syms (cdr cols) (+ i 1) (cons (mksym "mvc_l" (str i)) acc)))
+      (t (packed-str-len-syms (cdr cols) (+ i 1) acc))))
+
+  ;; Collect contiguous offset mismatch terms ((fxxor mvc_o<i> exp<i>) ... (fxxor exp_end end)).
+  (def- packed-off-diffs (cols exp end i acc)
     (if (null cols)
-      (reverse (cons `(fx= ,exp ,end) acc))
+      (reverse (cons `(fxxor ,exp ,end) acc))
       (let* ((ty (col-type (car cols)))
              (o (mksym "mvc_o" (str i)))
-             (chk (cond
-                    ((eq ty 'i64)
-                     `(and (fx= ,o ,exp) (fx<= ,o (fx- ,end 9)) (fx= (byte ,s ,o) 1)
-                           (fx<= (fxand (fx+ (byte ,s (fx+ ,o 8)) 16) 255) 31)))
-                    ((eq ty 'str)
-                     (if use-len
-                       (let ((lsym (mksym "mvc_l" (str i))))
-                         `(and (fx= ,o ,exp) (fx>= ,lsym 0) (fx= (byte ,s ,o) 3) (fx<= ,lsym (fx- (fx- ,end ,o) 5))))
-                       `(and (fx= ,o ,exp) (fx<= ,o (fx- ,end 5)) (fx= (byte ,s ,o) 3)
-                             (fx<= (bytes-u32-at ,s (fx+ ,o 1)) (fx- (fx- ,end ,o) 5)))))
-                    (t `(and (fx= ,o ,exp) (fx<= ,o (fx- ,end 2)) (fx= (byte ,s ,o) 4)
-                             (fx<= (byte ,s (fx+ ,o 1)) 1)))))
-             (nxt (cond
-                    ((eq ty 'i64) `(fx+ ,o 9))
-                    ((eq ty 'str)
-                     (if use-len `(fx+ ,o (fx+ 5 ,(mksym "mvc_l" (str i))))
-                       `(fx+ ,o (fx+ 5 (bytes-u32-at ,s (fx+ ,o 1))))))
-                    (t `(fx+ ,o 2)))))
-        (gen-packed-checks-loop (cdr cols) s nxt end use-len (+ i 1) (cons chk acc)))))
+             (nxt (cond ((eq ty 'i64) `(fx+ ,o 9))
+                        ((eq ty 'str) `(fx+ ,o (fx+ 5 ,(mksym "mvc_l" (str i)))))
+                        (t `(fx+ ,o 2)))))
+        (packed-off-diffs (cdr cols) nxt end (+ i 1) (cons `(fxxor ,o ,exp) acc)))))
 
-  ;; Conjunction of strict contiguous inline validation checks using pre-bound mvc_l<i> for str columns.
+  ;; Collect tag + i64-fixnum-range + bool-range mismatch terms (evaluated ONLY after offsets are proven in bounds).
+  (def- packed-tag-diffs (cols s i acc)
+    (if (null cols)
+      (reverse acc)
+      (let* ((ty (col-type (car cols)))
+             (o (mksym "mvc_o" (str i)))
+             (terms (cond
+                      ((eq ty 'i64)
+                       (list `(fxxor (byte ,s ,o) 1) `(fxand (fx+ (byte ,s (fx+ ,o 8)) 16) 224)))
+                      ((eq ty 'str) (list `(fxxor (byte ,s ,o) 3)))
+                      (t (list `(fxxor (byte ,s ,o) 4) `(fxand (byte ,s (fx+ ,o 1)) -2))))))
+        (packed-tag-diffs (cdr cols) s (+ i 1) (append terms acc)))))
+
+  ;; Branch-fused strict contiguous inline validation checks: (1) all str lens >= 0 & all offsets exact,
+  ;; (2) all column tags & fixnum/bool byte ranges exact (2 branches total instead of 30, 100% mathematically equivalent).
   (def- gen-packed-checks-fast (cols s hdr end i)
-    (gen-packed-checks-loop cols s hdr end t i nil))
+    (let ((lsyms (packed-str-len-syms cols i nil))
+          (odiffs (packed-off-diffs cols hdr end i nil))
+          (tdiffs (packed-tag-diffs cols s i nil)))
+      (if (null lsyms)
+        (list `(fx= ,(fxor-all odiffs) 0) `(fx= ,(fxor-all tdiffs) 0))
+        (list `(fx>= ,(fxor-all lsyms) 0) `(fx= ,(fxor-all odiffs) 0) `(fx= ,(fxor-all tdiffs) 0)))))
 
   ;; Positional column readers via mvc__pk-* for fallback schemas whose column 0 is not i64.
   (def- gen-packed-reads (cols s p i)
@@ -989,7 +1009,7 @@
       (let ((rest (gen-packed-str-lens (cdr cols) s (+ i 1))))
         (if (eq (col-type (car cols)) 'str)
           (let ((o (mksym "mvc_o" (str i))))
-            (cons (list (mksym "mvc_l" (str i)) `(if (and (fx>= ,o 0) (fx<= ,o (fx- mvc_end 5))) (bytes-u32-at ,s (fx+ ,o 1)) -1)) rest))
+            (cons (list (mksym "mvc_l" (str i)) `(if (fx<= ,o (fx- mvc_end 5)) (bytes-u32-at ,s (fx+ ,o 1)) -1)) rest))
           rest))))
 
   ;; Macro-time helper: emit inline strbuf-push-u56!/u32!/u16!/byte! for compile-time ASCII literal s[i..n) (zero rt_fbip_strbuf_push_str).
@@ -1037,14 +1057,19 @@
                             (cond
                               ((and (fx>= mvc_iv 0) (fx< mvc_iv 10)) (strbuf-push-byte! mvc_sbp (fx+ 48 mvc_iv)))
                               ((and (fx>= mvc_iv 10) (fx< mvc_iv 100))
-                               (strbuf-push-u16! mvc_sbp (bytes-u16-at ,(DEC-PAIRS) (fxshl mvc_iv 1))))
+                               (strbuf-push-u16! mvc_sbp (bytes-u16-at ,(DEC-PAIRS) (fxand (fxshl mvc_iv 1) 254))))
                               (t (mvc.schema/mvc__jv-i64-val! mvc_sbp mvc_iv))))))
                       (is-str
                        (if (null row-first-sym)
                          `(let ((mvc_lo (fx+ ,o 5)))
                             (mvc.schema/mvc__jv-str-slice-open! ,prev ,lit-s ,s mvc_lo (fx+ mvc_lo ,lsym)))
-                         `(let ((mvc_lo (fx+ ,o 5)))
-                            (mvc.schema/mvc__jv-str-slice-val! ,sb-pfx ,s mvc_lo (fx+ mvc_lo ,lsym)))))
+                         `(let* ((mvc_lo (fx+ ,o 5)) (mvc_hi (fx+ mvc_lo ,lsym)) ((mvc_sbp !strbuf) ,sb-pfx))
+                            (if (fx= ,lsym 0)
+                              mvc_sbp
+                              (let ((mvc_j0 (bytes-find-json-special ,s mvc_lo mvc_hi)))
+                                (if (fx>= mvc_j0 mvc_hi)
+                                  (strbuf-push-slice! mvc_sbp ,s mvc_lo mvc_hi)
+                                  (mvc.schema/mvc__jv-str-slice-esc! mvc_sbp ,s mvc_lo mvc_hi mvc_j0)))))))
                       (t
                        (if (null row-first-sym)
                          `(mvc.schema/mvc__jv-bool! ,prev ,lit-s (fx= (byte ,s (fx+ ,o 1)) 1))
@@ -1154,7 +1179,7 @@
              ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
                 `(if (or (fx< (fx- mvc_end mvc_p) ,(+ 16 (* 4 (len cols))))
                          (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
-                         (not (fx<= (fxand (fx+ (byte mvc_s (fx+ mvc_p 7)) 16) 255) 31)))
+                         (not (fx= (fxand (fx+ (byte mvc_s (fx+ mvc_p 7)) 16) 224) 0)))
                    (let ((mvc_em (mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
                      (result/Err (mvc.core/RepoErrDecode (if (equal mvc_em "") "rowpack: malformed row" mvc_em))))
                    (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
@@ -1199,7 +1224,7 @@
                                   (if (and (fx> mvc_e0 mvc_p) (fx<= mvc_e0 mvc_slen)) mvc_e0 -1)))))
                 (if (or (fx< mvc_end 0) (fx< (fx- mvc_end mvc_p) ,(+ 16 (* 4 (len cols))))
                         (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
-                        (not (fx<= (fxand (fx+ (byte mvc_s (fx+ mvc_p 7)) 16) 255) 31)))
+                        (not (fx= (fxand (fx+ (byte mvc_s (fx+ mvc_p 7)) 16) 224) 0)))
                   (mvc.schema/mvc__pk-err mvc_s mvc_p ,(packed-tags cols))
                   (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
                          ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0)
@@ -1224,7 +1249,7 @@
                `(if (or (fx< mvc_p 0) (fx< mvc_end 0) (fx> mvc_end (len mvc_s))
                         (fx< (fx- mvc_end mvc_p) ,(+ 16 (* 4 (len cols))))
                         (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
-                        (let ((mvc_pb7 (byte mvc_s (fx+ mvc_p 7)))) (and (fx> mvc_pb7 15) (fx< mvc_pb7 240))))
+                        (not (fx= (fxand (fx+ (byte mvc_s (fx+ mvc_p 7)) 16) 224) 0)))
                   mvc_sb0
                   (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
                          ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0)
@@ -1270,14 +1295,14 @@
                                      `(let* ,(car rjb) ,(json-close-expr rcnt rlast-str))))
                             (rfixed-hi (packed-json-fixed-upper cols t nil 0))
                             (rstr-hi (packed-json-str-upper-expr cols 0 nil))
-                            (rfast-hi (if (null rstr-hi) rfixed-hi `(fx+ ,rfixed-hi ,rstr-hi)))
+                            (rfast-hi (if (null rstr-hi) rfixed-hi `(fx+ ,rfixed-hi (fx* 6 (fx- mvc_end mvc_hdr)))))
                             (rclose-len (cond ((= rcnt 0) '(if mvc_first 2 3)) (rlast-str 2) (t 1)))
                             (rexact-rem (if (= rcnt 0) `(fx- mvc_rem ,rclose-len)
                                           `(let ((mvc_r1 ,(packed-json-exact-rem-expr cols 'mvc_s 0 t nil 'mvc_first 'mvc_rem)))
                                              (if (fx< mvc_r1 0) -1 (fx- mvc_r1 ,rclose-len))))))
                        `(if (or (fx< (fx- mvc_end mvc_p) ,(+ 16 (* 4 (len cols))))
                                 (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
-                                (let ((mvc_pb7 (byte mvc_s (fx+ mvc_p 7)))) (and (fx> mvc_pb7 15) (fx< mvc_pb7 240))))
+                                (not (fx= (fxand (fx+ (byte mvc_s (fx+ mvc_p 7)) 16) 224) 0)))
                           (result/Err (mvc.core/RepoErrDecode "rowpack: malformed row"))
                           (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
                                  ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0)
