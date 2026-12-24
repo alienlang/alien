@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/game/run_game_tests.aln -- Consolidated AlienGames Wave 1 test runner (`make test-game`).
-;;; 1. Compiles and runs pure (--caps none --strict-types -O2) suites in tests/game/*.aln.
+;;; 1. Compiles and runs pure suites at -O2 by default (ALIEN_GAME_OPT=-O1 for parity checks).
 ;;; 2. Builds build/games-site via tools/scripts/build-games-site.aln (zero-import Wasm32).
 ;;; 3. Runs pure-Alien static/CLI/JNI/mobile-obj suite (test_games_web_static.aln),
 ;;;    AGMP auditor & 2000-case diff oracle (test_games_agmp_auditor.aln), and
@@ -9,7 +9,11 @@
 (import sh :as sh)
 (import str :as s)
 
-;; Stages file (plus extra-src and game_test_helpers.aln) in a private dir, then runs it strict -O2 --caps none.
+;; Select only a supported optimization level for the pure suites.
+(def- game-opt () -> str !exec
+  (if (equal (sh/getenv "ALIEN_GAME_OPT") "-O1") "-O1" "-O2"))
+
+;; Stage the suite and any local imports, then check both exit status and main's result.
 (def- run-pure-suite ((alien-bin str) (tmp str) (name str) (file str) (extra-src str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((run-dir (cat tmp "/" name))
          (_ (sh/mkdir-p run-dir))
@@ -20,9 +24,9 @@
               (write-file (cat run-dir "/" (sh/basename extra-src)) (read-file extra-src))
               0))
          (cmd (if (equal name "test_v10_compiler_soundness")
-                (list alien-bin "-O2" "--verify-ir" "--caps" "none" "--strict-types"
+                (list alien-bin (game-opt) "--verify-ir" "--caps" "none" "--strict-types"
                       "--lib-dir" "lib" "--file" staged "--run" "main")
-                (list alien-bin "-O2" "--caps" "none" "--strict-types"
+                (list alien-bin (game-opt) "--caps" "none" "--strict-types"
                       "--lib-dir" "lib" "--file" staged "--run" "main")))
          (rr (sh/exec-cmd cmd ""))
          (out (s/trim (at rr 1)))
@@ -42,7 +46,7 @@
          (_ (write-file (cat run-dir "/game_test_helpers.aln") (read-file "tests/game/game_test_helpers.aln")))
          (_ (write-file (cat run-dir "/" (sh/basename ex1)) (read-file ex1)))
          (_ (write-file (cat run-dir "/" (sh/basename ex2)) (read-file ex2)))
-         (rr (sh/exec-cmd (list alien-bin "-O2" "--caps" "none" "--strict-types"
+         (rr (sh/exec-cmd (list alien-bin (game-opt) "--caps" "none" "--strict-types"
                                 "--lib-dir" "lib" "--file" staged "--run" "main") ""))
          (out (s/trim (at rr 1)))
          (n (len out))
@@ -88,7 +92,9 @@
   (let* ((alien-bin (sh/abs-path "build/alien"))
          (alien-run (sh/abs-path "build/alien-run"))
          (tmp (sh/mktemp-dir "alien-test-game"))
+         (_ (print (cat "[INFO] Pure game suites: " (game-opt))))
          (ok1 (run-pure-suite alien-bin tmp "test_game_core" "tests/game/test_game_core.aln" ""))
+         (ok-replay (run-pure-suite alien-bin tmp "replay_test" "tests/game/replay_test.aln" ""))
          (ok2 (run-pure-suite alien-bin tmp "test_schema_hash_drift" "tests/game/test_schema_hash_drift.aln" "examples/games/saucer_breaker/saucer_breaker.aln"))
          (ok3 (run-pure-suite alien-bin tmp "test_saucer_breaker" "tests/game/test_saucer_breaker.aln" "examples/games/saucer_breaker/saucer_breaker.aln"))
          (ok3b (run-pure-suite alien-bin tmp "test_agmp" "tests/game/test_agmp.aln" ""))
@@ -123,7 +129,7 @@
                              (has-skip-marker? "[PASS] ok\n[SKIP] line2" "")
                              (not (has-skip-marker? "[PASS] mentions [SKIP] inline" ""))))
            (any-skip (or (cdr r5) (cdr r6) (cdr r7) (cdr r15) (cdr r16))))
-      (if (and ok1 ok2 ok3 ok3b ok3c ok3d ok3e ok3f ok3g ok3h ok3i ok3j ok3k ok3l ok3m ok4 ok-skip-chk
+      (if (and ok1 ok-replay ok2 ok3 ok3b ok3c ok3d ok3e ok3f ok3g ok3h ok3i ok3j ok3k ok3l ok3m ok4 ok-skip-chk
                (car r5) (car r6) (car r7) (car r15) (car r16))
         (progn (print (if any-skip "[PASS-WITH-SKIPS] test-game: AlienGames suites green (optional runtime skipped)"
                         "[PASS] test-game: all AlienGames suites green")) 0)
