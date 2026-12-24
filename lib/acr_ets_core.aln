@@ -150,7 +150,7 @@
   (def fastrange60 ((h60 i64) (n i64)) -> i64
     (fxmulhi h60 n))
 
-  ;; Keyed allocation-free 60-bit string hash: unboxed u64 inline word loads for <= 8 B, seeded XXH32 for > 8 B.
+  ;; Keyed allocation-free 60-bit string hash: unboxed u64 inline word loads for <= 16 B, seeded XXH32 for > 16 B.
   (def hash-str60-seeded ((s str) (seed i64)) -> i64
     (let ((n (len s)))
       (cond
@@ -167,6 +167,23 @@
                 (a (u64-and (u64* (u64+ lo (u64-shl (u64+ n 0) 32)) 1105712113983612345) m))
                 (b (u64-and (u64* (u64-xor (u64-xor a (u64-shr a 27)) hi) 346858237876965867) m)))
            (u64-fx-ets (u64-and (u64-xor b (u64-shr b 31)) m))))
+        ((fx<= n 16)
+         ;; Keyed bilinear 2-word hash for 9..16B strings: derives two 64-bit secret subkeys from seed,
+         ;; cross-multiplies both words and their 32-bit rotations in full 64-bit width so every input bit
+         ;; (including top bits 60..63) mixes non-linearly with the secret seed before 2-round finalization.
+         (let* ((m 1152921504606846975)
+                (w0 (bytes-u64-at s 0))
+                (w1 (bytes-u64-at s (fx- n 8)))
+                (sd (u64-xor (u64+ seed 0) (u64-shl (u64+ (fxand seed 268435455) 0) 32)))
+                (k0 (u64* (u64-xor sd 1105712113983612345) 346858237876965867))
+                (k1 (u64* (u64-xor k0 9650029242287828579) 13787848793156543929))
+                (a (u64* (u64-xor w0 k0) (u64-xor (u64-rotl w1 32) k1)))
+                (b (u64* (u64-xor (u64-rotl w0 32) k1) (u64-xor w1 k0)))
+                (x0 (u64-xor (u64-xor a (u64-shr a 32))
+                      (u64-xor b (u64-xor (u64-rotl b 29) (u64+ (u64+ n 0) (u64-xor w0 (u64-rotl w1 17)))))))
+                (x1 (u64* (u64-xor x0 (u64-shr x0 30)) 13787848793156543929))
+                (x2 (u64* (u64-xor x1 (u64-shr x1 27)) 10723151780598845931)))
+           (u64-fx-ets (u64-and (u64-xor x2 (u64-shr x2 31)) m))))
         (t
          (let ((s32 (fxand (fxxor seed 2654435761) 4294967295)))
            (splitmix61-seeded-m (fxor (bytes-xxh32 s 0 n s32) (fxshl n 32)) seed))))))
@@ -428,16 +445,16 @@
   ;; Insert or update (key, val) assuming capacity already suffices; sets ret0=slot (-2 for key 0; high-offset-first BCE).
   (def i64t-put-no-grow ((tab !i64-vec) (key i64) (val i64)) -> !i64-vec
     (if (fx= key 0)
-      (let* ((was0 (i64-vec-ref tab (it-off-has0)))
-             (cnt (i64-vec-ref tab (it-off-cnt)))
+      (let* ((was0 (eref tab (it-off-has0)))
+             (cnt (eref tab (it-off-cnt)))
              ((t1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set tab (it-off-has0) 1)
                                                       (it-off-val0) val)
                                          (it-off-cnt) (if (fx= was0 0) (fx+ cnt 1) cnt))))
         (i64-vec-set t1 (it-off-ret0) -2))
-      (let* ((seed (fx+ (i64-vec-ref tab (it-off-seed)) 0))
-             (mask (fxand (fx+ (i64-vec-ref tab (it-off-mask)) 0) 8388607))
+      (let* ((seed (eref tab (it-off-seed)))
+             (mask (fxand (eref tab (it-off-mask)) 8388607))
              (slot0 (fxand (splitmix61-seeded-m key seed) mask))
-             (k0 (fx+ (i64-vec-ref tab (fx+ (it-off-slots) (fxshl slot0 1))) 0))
+             (k0 (eref tab (fx+ (it-off-slots) (fxshl slot0 1))))
              (r (cond ((fx= k0 key) slot0) ((fx= k0 0) (fx- -1 slot0))
                       (t (i64t-probe tab key (fxand (fx+ slot0 1) mask) mask)))))
         (if (fx>= r 0)
@@ -445,7 +462,7 @@
             (i64-vec-set (i64-vec-set tab (fx+ off 1) val) (it-off-ret0) r))
           (let* ((slot (fx- -1 r))
                  (off (fx+ (it-off-slots) (fxshl slot 1)))
-                 (cnt (fx+ (i64-vec-ref tab (it-off-cnt)) 0))
+                 (cnt (eref tab (it-off-cnt)))
                  ((t1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set tab (fx+ off 1) val)
                                                           off key)
                                              (it-off-cnt) (fx+ cnt 1))))

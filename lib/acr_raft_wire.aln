@@ -2,7 +2,7 @@
 
 (module acr_raft_wire
   (export PackedAppend pack-append packed-from packed-to packed-term packed-ok packed-match packed-round
-          FastPutAppend make-fastputappend fastputappend-a fastputappend-b fastputappend-c
+          FastPutAppend make-fastputappend fastputappend-p fastputappend-a fastputappend-b fastputappend-c
           fastputappend-key fastputappend-val pack-put-append
           fpa-from fpa-to fpa-term fpa-prev fpa-round fpa-commit fpa-prev-term
           alive-bit-p alive-mask-all alive-mask-set alive-all
