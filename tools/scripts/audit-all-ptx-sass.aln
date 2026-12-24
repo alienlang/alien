@@ -227,7 +227,7 @@
          (res (sh/exec-cmd (list cc-bin "-E" "-P" "-x" "c"
                                  "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
                                  "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
-                                 "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES"
+                                 "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES"
                                  (cat "-I" td) (cat "-I" ext-ml-dir) "-")
                            src)))
     (if (not (fx= (at res 0) 0))
