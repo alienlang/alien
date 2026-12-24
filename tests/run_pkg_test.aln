@@ -3088,7 +3088,7 @@
 
 ;; Checks all 14 hot text.rope and store.crdt_rga kernels for 0 opt fallbacks on both x86-64 and AArch64.
 (def- run-ropecrdt-hot-kernels ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (let ((fns "text.rope/c2b,text.rope/c2b-leaf,text.rope/ins-leaf,text.rope/del-leaf,text.rope/char-off,text.rope/char-off-back,text.rope/line-in-leaf,store.crdt_rga/batch-loop-2rep,store.crdt_rga/scatter-2rep,store.crdt_rga/merge-plan-loop,store.crdt_rga/vis-pos,store.crdt_rga/integrate-ins-local,store.crdt_rga/del-direct-12,store.crdt_rga/scan-id-c8-fast"))
+  (let ((fns "text.rope/c2b,text.rope/c2b-leaf,text.rope/ins-leaf,text.rope/del-leaf,text.rope/char-off,text.rope/char-off-back,text.rope/line-in-leaf,store.crdt_rga/batch-loop-2rep,store.crdt_rga/scatter-2rep,store.crdt_rga/splice-c8-pk-in,store.crdt_rga/vis-pos,store.crdt_rga/integrate-ins-local,store.crdt_rga/del-direct-12,store.crdt_rga/scan-tag-c8-fast"))
     (->> tally
       (run-marker-check repo-dir "ropecrdt hot kernels x86-64 -O2 --fail-on-opt-fallback"
         (list alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"

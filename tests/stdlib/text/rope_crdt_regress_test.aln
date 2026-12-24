@@ -472,14 +472,14 @@
   (let* ((d-si (feed-small-ins (doc 0) 0 300))
          (d-sd0 (okd (rga/rga-apply-op (doc 0) (rga/RgaIns 1 1 1 0 "z"))))
          (d-sd (feed-small-dels d-sd0 0 300))
-         ;; M1: high serial ser = 1,200,000 (>= 2^20) with slot 31, off 53 must round-trip without bit overlap!
-         (v-hi (fxor (fxshl 1200000 7) 53))
-         (xs-hi (rf/ltlist-push-run nil 30 2 v-hi))
-         (pg-hi (rf/apply-ltlist (i32-vec-make 32 -1) xs-hi))
-         (m1-ok (and (fx= (rf/ltlist-get xs-hi 30) v-hi)
-                     (fx= (rf/ltlist-get xs-hi 31) (fx+ v-hi 1))
-                     (fx= (i32-vec-ref pg-hi 30) v-hi)
-                     (fx= (i32-vec-ref pg-hi 31) (fx+ v-hi 1))))
+         ;; High seq s0 = 1,200,000 (>= 2^20) with k=2, v1=65534 must round-trip in run-packed ltlist & 128B wt!
+         (xs-hi (list (fxor (fxshl 1200000 24) (fxor (fxshl 2 16) 65534))))
+         (wt-hi (rf/wt-pages-apply-ltlist (vec) 1199968 xs-hi))
+         (m1-ok (and (fx= (rf/ltlist-get xs-hi 1200000) 65534)
+                     (fx= (rf/ltlist-get xs-hi 1200001) 65534)
+                     (fx= (rf/ltlist-get xs-hi 1200002) 0)
+                     (fx= (rf/wt-pages-get wt-hi 32) 65534)
+                     (fx= (rf/wt-pages-get wt-hi 33) 65534)))
          ;; L4: 10-op batch crossing Lamport 2^27 triggers compact->wide block promotion inside batch-loop-2rep!
          (d-w0 (okd (rga/rga-apply-op (doc 0) (rga/RgaIns 1 1 134217723 0 "s"))))
          (wops (wide-batch-ops 0 10 nil))
@@ -609,16 +609,16 @@
   (if (fx> i n) (reverse acc)
     (mk-neg-del-ops rep (fx+ i 1) n (cons (rga/RgaDel rep i (fx+ 20 i) (mk-pid 1 i)) acc))))
 
-;; Appends n full 54-char blocks onto d for split-storm batch testing.
+;; Appends n full 48-char blocks onto d for split-storm batch testing.
 (def- mk-full-blocks ((d rga/RgaText) (i i64) (n i64)) -> rga/RgaText
   (if (fx>= i n) d
-    (mk-full-blocks (car (insp d (rga/rga-len d) "0123456789abcdefghij0123456789abcdefghij0123456789abcd"))
+    (mk-full-blocks (car (insp d (rga/rga-len d) "0123456789abcdefghij0123456789abcdefghij01234567"))
       (fx+ i 1) n)))
 
-;; Builds a 2-replica 2*n-op batch inserting into n distinct full 54-char blocks to force n splits in one batch.
+;; Builds a 2-replica 2*n-op batch inserting into n distinct full 48-char blocks to force n splits in one batch.
 (def- mk-split-storm-ops ((rA i64) (rB i64) (i i64) (n i64) (l0 i64) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
   (if (fx>= i n) (reverse acc)
-    (let* ((s (fx+ i 1)) (l (fx+ l0 i)) (oA (mk-pid 1 (fx+ 1 (fx* i 54)))) (oB (mk-pid 1 (fx+ 27 (fx* i 54)))))
+    (let* ((s (fx+ i 1)) (l (fx+ l0 i)) (oA (mk-pid 1 (fx+ 1 (fx* i 48)))) (oB (mk-pid 1 (fx+ 24 (fx* i 48)))))
       (mk-split-storm-ops rA rB (fx+ i 1) n l0 (cons (rga/RgaIns rB s l oB "B") (cons (rga/RgaIns rA s l oA "A") acc))))))
 
 ;; Tests negative replica r=-1 empty-slot rejection in rslot/intern-rm/batch and O(1) Wasm32 stack on an 80-split batch.
@@ -787,18 +787,22 @@
   (if (fx>= i n) (reverse acc)
     (let ((s (fx+ i 1)) (l (fx+ l0 i)))
       (mk-r20-126-splits (fx+ i 1) n l0 rA rB
-        (cons (rga/RgaIns rB s l (mk-pid 1 (fx+ 1 (fx* (fx+ i n) 54))) "B")
-          (cons (rga/RgaIns rA s l (mk-pid 1 (fx+ 1 (fx* i 54))) "A") acc))))))
+        (cons (rga/RgaIns rB s l (mk-pid 1 (fx+ 1 (fx* (fx+ i n) 48))) "B")
+          (cons (rga/RgaIns rA s l (mk-pid 1 (fx+ 1 (fx* i 48))) "A") acc))))))
 
-;; Builds n alternating 1-elem compact (8B) and wide (32B) blocks for O(1)-stack Wasm32 compaction regression.
+;; Builds n alternating 1-elem compact (8B+tag8) and wide (32B+tag8) blocks for O(1)-stack Wasm32 compaction regression.
 (def- mk-r20-alt-blks ((i i64) (n i64) (bufs (!vec u8-vec)) (bi !i64-vec)) -> (values (vec u8-vec) i64-vec)
   (if (fx>= i n) (values bufs bi)
     (let* ((wide (fx= (fxand i 1) 1)) (s (fx+ (fxshr i 1) 1))
-           ((b0 !u8-vec) (u8-vec-make (if wide 40 16) 0))
+           ((b0 !u8-vec) (u8-vec-make (if wide 88 64) 0))
            ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b0 0 (fxor (fxshl i 1) (if wide 1 0))) 4 1))
            ((b2 !u8-vec) (if wide
-                           (u8-vec-set-u32 (rf/set-u64 (rf/set-u64 (rf/set-u64 b1 8 (mk-pid 16 s)) 16 (rf/pkey (fx+ i 1) 16)) 24 0) 32 65)
-                           (rf/write-elem-c8 b1 8 (rf/id-c24 1 s) (fx+ i 1) 65))))
+                           (let ((tg (fxand (fxxor s (fxxor (fxshr s 16) 1)) 255)))
+                             (u8-vec-set-u32
+                               (rf/set-u64 (rf/set-u64 (rf/set-u64 (u8-vec-set b1 8 tg) 56 (mk-pid 16 s)) 64 (rf/pkey (fx+ i 1) 16)) 72 0)
+                               80 65))
+                           (let ((id0 (rf/id-c24 1 s)))
+                             (rf/write-elem-c8 (rf/fill-tags-run b1 8 9 id0) 56 id0 (fx+ i 1) 65)))))
       (mk-r20-alt-blks (fx+ i 1) n (vec-set bufs i b2) (i64-vec-set bi i (fxshl i 27))))))
 
 ;; R20: cmax=64 chunk boundary (bi >= 32, > 64 split), ci >= 59 apply-lcbvis-old exact oldest-first flush,
@@ -822,8 +826,8 @@
          (u56-ok (and (rga/rga-equal db1 db2) (rga/rga-equal db1 ds1) (rga/rga-equal dw dw-peer)
                       (null (rga/rga-check db1)) (null (rga/rga-check dw)) (null (rga/rga-check dw-peer))))
          ;; Part B: cmax=64 chunk boundary (> 64 blocks -> bi=32..63 + chunk split 32+33) + ci >= 59 apply-lcbvis-old exact flush!
-         ;; 70 blocks of 54 chars = 3,780 chars triggers bi=32..63 and chunk split at > 64 blocks, compact enough for Wasm32 --wasm-compact.
-         (d64 (mk-full-blocks (doc 1) 0 70))
+         ;; 76 blocks of 48 chars = 3,648 chars triggers bi=32..63 and chunk split at > 64 blocks, compact enough for Wasm32 --wasm-compact.
+         (d64 (mk-full-blocks (doc 1) 0 76))
          (d64a (ins (deld (ins (deld (ins d64 5 "AB") 10 2) 2000 "CD") 2001 1) 3600 "EF"))
          (d64b (ins (deld d64a 1800 4) 1800 (th/rep "q" 40)))
          (d64-peer (okd (rga/rga-merge (doc 7) d64b)))
@@ -874,11 +878,11 @@
          (alt-ok
           (bind ((abufs (vec u8-vec)) (abi i64-vec))
                 (mk-r20-alt-blks 0 700 (vec-make 700 (u8-vec-make 0 0)) (i64-vec-make 700 0))
-            (let* ((e32 (i32-vec-make 0 0)) (ev (vec))
+            (let* ((eu8 (u8-vec-make 0 0)) (ev (vec))
                    (co (rf/compact-wb-all abufs abi 0 700 (fxor 2 (fxshl 17 25)) 0 350 350 0 0
-                         e32 e32 e32 e32 ev ev ev ev (map))))
-              (and (fx= (i32-vec-ref (rf/compactout-wb0 co) 349) (fxshl 698 7))
-                   (fx= (i32-vec-ref (rf/compactout-wb1 co) 349) (fxshl 699 7)))))))
+                         eu8 eu8 eu8 eu8 ev ev ev ev (map))))
+              (and (fx= (u8-vec-u16-at (rf/compactout-wb0 co) (fxshl 349 1)) 699)
+                   (fx= (u8-vec-u16-at (rf/compactout-wb1 co) (fxshl 349 1)) 700))))))
     (->> tl
       (th/ckb "R20 8B u56 cp=8191/8192/U+10FFFF codec, k=2 bwt u56, and (list (list i64)) olog wide promotion SEC" u56-ok)
       (th/ckb "R20 cmax=64 chunk boundary and ci>=59 apply-lcbvis-old multi-edit flush pass rga-check" d65-ok)
@@ -956,7 +960,7 @@
                       (fx>= (string-find (rga/rga-text db-bat) s1f600 0) 0)
                       (null (rga/rga-check db-bat))))
          ;; Part D: RGA even/odd lcb0/lcb1 LocDelta across >= 4 chunks + double-dirty + nth-set-bit i0=0,1,>=2 + find-2reps-8 3-rep fallback
-         (dch0 (mk-full-blocks (doc 1) 0 200))
+         (dch0 (mk-full-blocks (doc 1) 0 225))
          (dch1 (deld (ins (deld (ins (deld (ins dch0 10 "ab") 10 1) 3500 "cd") 3500 1) 7000 "ef") 7000 1))
          (dch2 (ins (deld (ins dch1 10500 "gh") 10500 2) 10500 "ij"))
          (dch-peer (okd (rga/rga-merge (doc 5) dch2)))
@@ -1081,13 +1085,295 @@
       (th/ckb "RGA lAB Lamport check, contiguous bAB fast path (vc 9,5), gapped bAB (4 pending) & cross-chunk del"
         (and lab-ok bab-ok xchunk-ok)))))
 
+;; Drives n local splits of 3-cp inserts into the same chunk to exercise deferred lbsp gen=0->1->2->cold flush!
+(def- local-split-storm ((d rga/RgaText) (i i64) (n i64) (sp str)) -> rga/RgaText
+  (if (fx>= i n) d (local-split-storm (ins d (fxmod (fx* i 17) (fx+ (rga/rga-len d) 1)) sp) (fx+ i 1) n sp)))
+
+;; Builds a 48-element compact block with 3 colliding tag8 slots (j=0: s=1, j=20: s=257, j=47: s=513) for direct scan-tag-c8 test.
+(def- mk-tag8-48-blk ((b !u8-vec) (j i64)) -> u8-vec
+  (if (fx>= j 48) b
+    (let* ((s (cond ((fx= j 0) 1) ((fx= j 20) 257) ((fx= j 47) 513) (t (fx+ j 2))))
+           (id0 (rf/id-c24 1 s)))
+      (mk-tag8-48-blk (rf/write-elem-c8 (rf/fill-tags-run b (fx+ 8 j) (fx+ 9 j) id0) (fx+ 56 (fxshl j 3)) id0 (fx+ j 1) 65) (fx+ j 1)))))
+
+;; R21: SIMD16 replica-mixed tag8 (slots 0..47 & 3-way collision), u16 wb + 128B wt page-boundary runs,
+;; deferred lbsp gen=0->1->2->cold wovl + find-elem, fused 1-pass 2-rep batch empty-doc + astral + l==prev-l reject!
+(def- t-r21-simd-tag8-u16wb-lbsp ((tl th/Tally)) -> th/Tally
+  (let* (;; Pure-ASCII construction of U+1F600 (astral emoji), U+1F600+"z", and U+00E9 (2-byte UTF-8)
+         (sgrn (strbuf-to-str (rf/push-cp (strbuf-new 4) 128512)))
+         (sgrnz (cat sgrn "z"))
+         (seac (strbuf-to-str (rf/push-cp (strbuf-new 4) 233)))
+         ;; 1. Deferred lbsp: 3+ local splits in one chunk AND 4x repeated splits of ser0 (gen 0->1->2->wovl!)
+         (ds0 (ins (doc 1) 0 (th/rep "a" 48)))
+         (ds1 (local-split-storm ds0 0 36 sgrnz))
+         (ds1-find (okd (rga/rga-apply-op ds1 (rga/RgaDel 2 1 500 (mk-pid 1 1)))))
+         (ds1-m (okd (rga/rga-merge (doc 3) ds1)))
+         (ds1-bf (okd (rga/rga-apply-ops ds1 (append (mk-seq-ops 2 1 600 4 nil) (mk-seq-ops 3 1 601 4 nil)))))
+         (ds1-seq (apply-seq ds1 (append (mk-seq-ops 2 1 600 4 nil) (mk-seq-ops 3 1 601 4 nil))))
+         ;; Force base gen(ser0)=1 (8 exact 48-char blocks via mk-full-blocks -> sbase>=384!), refill ser0 to 48, flush, then 2 splits in ONE LocDelta!
+         (dc0a (ins (mk-full-blocks (doc 1) 0 8) 1 "x"))
+         (dc0b (okd (rga/rga-apply-op dc0a (rga/RgaDel 2 1 500 (mk-pid 1 48)))))
+         (dc0c (okd (rga/rga-apply-op (ins dc0b 1 (th/rep "b" 24)) (rga/RgaDel 2 2 501 (mk-pid 1 47)))))
+         (dc0 (ins (ins dc0c 1 "y") 1 (th/rep "c" 25)))
+         (dc1 (okd (rga/rga-apply-ops dc0 (list (rga/RgaDel 2 3 900 (mk-pid 1 2))
+                                                (rga/RgaDel 2 4 901 (mk-pid 1 390))
+                                                (rga/RgaDel 2 5 902 (mk-pid 1 400))
+                                                (rga/RgaDel 2 6 903 (mk-pid 1 410))))))
+         (lbsp-ok (and (fx= (rf/lbsp-gen (i64-vec-make 4 0)
+                              (list (fxor (fxshl 0 40) (fxor (fxshl 0 20) 2))
+                                    (fxor (fxshl 0 40) (fxor (fxshl 0 20) 1))) 0) 2)
+                       (null (rga/rga-check ds1)) (null (rga/rga-check ds1-find)) (null (rga/rga-check ds1-bf))
+                       (null (rga/rga-check dc0)) (null (rga/rga-check dc1)) (fx= (rga/rga-pending-count dc1) 0)
+                       (rga/rga-equal ds1 ds1-m) (equal (rga/rga-text ds1) (rga/rga-text ds1-m))
+                       (rga/rga-equal ds1-bf ds1-seq) (equal (rga/rga-text ds1-bf) (rga/rga-text ds1-seq))))
+         ;; 2. 128B wt page-boundary crossing (lo=63, k=3) via local ltlist + batch flush + compaction
+         (dpg0 (appends (doc 1) 0 62))
+         (dpg1 (ins (ins dpg0 30 "xyz") 10 sgrnz))
+         (dpg2 (okd (rga/rga-apply-ops dpg1 (append (mk-seq-ops 2 1 500 5 nil) (mk-seq-ops 3 1 501 5 nil)))))
+         (dpg-seq (apply-seq dpg1 (append (mk-seq-ops 2 1 500 5 nil) (mk-seq-ops 3 1 501 5 nil))))
+         (pg-ok (and (null (rga/rga-check dpg1)) (null (rga/rga-check dpg2))
+                     (rga/rga-equal dpg2 dpg-seq) (equal (rga/rga-text dpg2) (rga/rga-text dpg-seq))))
+         ;; 3. Fused 1-pass batch on EMPTY doc with astral k=1,2,3 + equal-Lamport tie-break + equal-Lamport same-rep Err!
+         (ops-tie1 (list (rga/RgaIns 2 1 10 0 sgrn) (rga/RgaIns 3 1 10 0 sgrnz)
+                         (rga/RgaIns 2 2 12 (mk-pid 2 1) "abc") (rga/RgaIns 3 3 12 (mk-pid 3 2) seac)
+                         (rga/RgaDel 2 5 15 (mk-pid 3 1)) (rga/RgaDel 3 4 15 (mk-pid 2 1))
+                         (rga/RgaIns 2 6 16 (mk-pid 2 2) "p") (rga/RgaIns 3 5 16 (mk-pid 3 3) "q")
+                         (rga/RgaIns 2 7 17 (mk-pid 3 5) sgrnz) (rga/RgaIns 3 6 17 (mk-pid 2 6) "xyz")))
+         (ops-tie2 (reverse ops-tie1))
+         (dt1 (okd (rga/rga-apply-ops (doc 1) ops-tie1)))
+         (dt2 (okd (rga/rga-apply-ops (doc 1) ops-tie2)))
+         (dt-seq (apply-seq (doc 1) ops-tie1))
+         (eq-lam-bad (rga-ops-err-p (doc 1)
+                       (list (rga/RgaIns 2 1 10 0 "a") (rga/RgaIns 2 2 10 0 "b") (rga/RgaIns 2 3 12 0 "c") (rga/RgaIns 2 4 13 0 "d")
+                             (rga/RgaIns 3 1 20 0 "e") (rga/RgaIns 3 2 21 0 "f") (rga/RgaIns 3 3 22 0 "g") (rga/RgaIns 3 4 23 0 "h")) ""))
+         (tie-ok (and eq-lam-bad (null (rga/rga-check dt1)) (null (rga/rga-check dt2))
+                      (rga/rga-equal dt1 dt-seq) (rga/rga-equal dt2 dt-seq)
+                      (equal (rga/rga-text dt1) (rga/rga-text dt-seq))
+                      (equal (rga/rga-text dt2) (rga/rga-text dt-seq))))
+         ;; 4. Direct 48-slot SIMD16 tag8 scan (j=0, 20, 47 all sharing tag8 == 1!) + batch 3-way collision!
+         (tb48 (mk-tag8-48-blk (u8-vec-set-u32 (u8-vec-make (fx+ 56 (fxshl 48 3)) 0) 4 48) 0))
+         (dcol0 (ins (ins (ins (doc 1) 0 (th/rep "a" 256)) 1 "X") 2 (th/rep "b" 255)))
+         (dcol0b (ins dcol0 2 "Y"))
+         (dcol-ops (list (rga/RgaDel 2 1 600 (mk-pid 1 513)) (rga/RgaDel 2 2 601 (mk-pid 1 257))
+                         (rga/RgaDel 2 3 602 (mk-pid 1 1)) (rga/RgaIns 2 4 603 (mk-pid 1 513) "B")
+                         (rga/RgaIns 3 1 604 (mk-pid 1 257) "C") (rga/RgaIns 3 2 605 (mk-pid 1 1) "D")
+                         (rga/RgaDel 3 3 606 (mk-pid 2 4)) (rga/RgaIns 3 4 607 (mk-pid 1 513) "E")))
+         (dcol1 (okd (rga/rga-apply-ops dcol0b dcol-ops)))
+         (dcol-seq (apply-seq dcol0b dcol-ops))
+         (col-ok (and (fx= (rf/scan-tag-c8 tb48 (rf/id-c24 1 1) 48) 0)
+                      (fx= (rf/scan-tag-c8 tb48 (rf/id-c24 1 257) 48) 20)
+                      (fx= (rf/scan-tag-c8 tb48 (rf/id-c24 1 513) 48) 47)
+                      (fx= (rf/scan-tag-c8 tb48 (rf/id-c24 1 769) 48) -1)
+                      (fx= (rf/scan-tag-c8 tb48 (rf/id-c24 2 1) 48) -1)
+                      (null (rga/rga-check dcol1)) (rga/rga-equal dcol1 dcol-seq)
+                      (equal (rga/rga-text dcol1) (rga/rga-text dcol-seq)))))
+    (->> tl
+      (th/ckb "R21 deferred lbsp multi-split gen=0..2->wovl + find-elem + batch flush + astral parity" lbsp-ok)
+      (th/ckb "R21 128B u16 wt page-boundary ltlist run flush + batch parity" pg-ok)
+      (th/ckb "R21 fused 1-pass batch empty-doc + astral + tie-break + equal-Lamport causality Err" tie-ok)
+      (th/ckb "R21 SIMD16 tag8 48-slot & 3-way collision resolution (s=1,257,513) matches sequential" col-ok))))
+
+;; Builds a 1-elem compact block for serial ser holding replica 1 seq s (for >= 65,534 compact-wb-all test).
+(def- mk-c8-1blk ((ser i64) (s i64)) -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 64 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b0 0 (fxshl ser 1)) 4 1))
+         (id0 (rf/id-c24 1 s)))
+    (rf/write-elem-c8 (rf/fill-tags-run b1 8 9 id0) 56 id0 s 65)))
+
+;; Populates m with n dummy entries 0..n-1 (for needs-compact-check? wovl threshold verification).
+(def- mk-dummy-map ((i i64) (n i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (fx>= i n) m (mk-dummy-map (fx+ i 1) n (map-put m i i))))
+
+;; Populates bufs[i..end) with 1-elem compact blocks for seqs (i - base + 1).. (for >= 65,534 multi-compaction test).
+(def- fill-c8-blks ((bufs (!vec u8-vec)) (i i64) (end i64) (base i64)) -> (vec u8-vec)
+  (if (fx>= i end) bufs
+    (fill-c8-blks (vec-set bufs i (mk-c8-1blk i (fx+ (fx- i base) 1))) (fx+ i 1) end base)))
+
+;; Applies n single-op remote RgaDels targeting replica 1 seqs s0..s0+n-1 via rga-apply-op.
+(def- apply-100-dels ((d rga/RgaText) (i i64) (n i64) (r i64) (s0 i64) (l0 i64)) -> rga/RgaText
+  (if (fx>= i n) d
+    (apply-100-dels (okd (rga/rga-apply-op d (rga/RgaDel r (fx+ i 1) (fx+ l0 i) (mk-pid 1 (fx+ s0 i))))) (fx+ i 1) n r s0 l0)))
+
+;; Builds 20 interleaved 2-replica wide-block ops (rid = 70001 "xy" seq 2*i+1, rid = 70002 del seq i+1) targeting rid 70000!
+(def- mk-wide-rid-ops ((i i64) (n i64) (l0 i64) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
+  (if (fx>= i n) (reverse acc)
+    (let* ((si (fx+ (fxshl i 1) 1)) (sd (fx+ i 1)) (l (fx+ l0 (fx* i 3)))
+           (o0 (mk-pid 70000 (fx+ 1 (fxmod (fx* i 13) 80)))))
+      (mk-wide-rid-ops (fx+ i 1) n l0
+        (cons (rga/RgaDel 70002 sd (fx+ l 2) (mk-pid 70000 (fx+ 1 (fxmod (fx* i 7) 80))))
+          (cons (rga/RgaIns 70001 si l o0 "xy") acc))))))
+
+;; Isolated frame so 65,540-slot vecs are GC-reclaimed immediately on Wasm32 --wasm-compact.
+(def- check-u16-overflow-compact () -> bool
+  (let* ((dum (mk-c8-1blk 0 1))
+         (bufs65 (fill-c8-blks (vec-make 65540 dum) 65534 65540 65534))
+         (bi65 (i64-vec-make 65540 0))
+         (e8 (u8-vec-make 0 0)) (ev (vec))
+         (co1 (rf/compact-wb-all bufs65 bi65 65534 65536 2 0 6 0 0 0 e8 e8 e8 e8 ev ev ev ev (map)))
+         ;; Second compaction starting at sbase=65536 > 65534 MUST re-index [65534..65536) into fresh wovl!
+         (co2 (rf/compact-wb-all bufs65 (rf/compactout-binfo co1) 65536 65540 2 0 6 0 0 0
+                (rf/compactout-wb0 co1) e8 e8 e8 ev ev ev ev (map)))
+         (wovl2 (rf/compactout-wovl co2))
+         (wb02 (rf/compactout-wb0 co2))
+         (w0 (map-get wovl2 (mk-pid 1 1))) (w1 (map-get wovl2 (mk-pid 1 2)))
+         (w4 (map-get wovl2 (mk-pid 1 5))) (w5 (map-get wovl2 (mk-pid 1 6)))
+         ;; Verify bwt-put-split2 emits ser0+1=65534 for ser0=65533 and sentinel 65535 for ser0/ser1 >= 65535!
+         (bw-sp1 (rf/bwt-put-split2 (u8-vec-make 8 0) 0 23 2 24 65533 65534))
+         (bw-sp2 (rf/bwt-put-split2 (u8-vec-make 8 0) 0 23 2 24 65535 65536))
+         ;; Verify batch-split-compute at ser=65534, ser1=65535 indexes BOTH p0 (ser=65534) AND p1 (ser1=65535) in wovl!
+         (b48-hi (mk-tag8-48-blk (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make (fx+ 56 (fxshl 48 3)) 0) 0 (fxshl 65534 1)) 4 48) 0))
+         (so-hi (rf/batch-split-compute (vec (i32-vec-make 1 65534)) (map) (i64-vec-make 1 0) 0
+                  b48-hi (fxshl 48 54) 65534 65535 1 1 800 900 2 (mk-pid 1 1) (fxor 65 (fxshl 66 21)) 64))
+         (wovl-hi (rf/bsplitout-wovl so-hi))
+         (wh0 (map-get wovl-hi (mk-pid 1 1)))
+         (wh1 (map-get wovl-hi (mk-pid 1 513)))
+         (big-wovl (mk-dummy-map 0 130 (map)))
+         (h1-guard-ok (and (not (rf/needs-compact-check? 65534 65534 20 e8 e8 e8 e8 ev ev ev ev big-wovl))
+                           (not (rf/needs-compact-check? 66000 66000 20 e8 e8 e8 e8 ev ev ev ev big-wovl))
+                           (rf/needs-compact-check? 1000 1000 20 e8 e8 e8 e8 ev ev ev ev big-wovl))))
+    (and h1-guard-ok
+         (fx= (u8-vec-u16-at bw-sp1 0) 65534) (fx= (u8-vec-u16-at bw-sp1 2) 65535)
+         (fx= (u8-vec-u16-at bw-sp2 0) 65535) (fx= (u8-vec-u16-at bw-sp2 2) 65535)
+         (not (null wh0)) (fx= (fxshr wh0 7) 65534)
+         (not (null wh1)) (fx= (fxshr wh1 7) 65535)
+         (not (null w0)) (fx= w0 (fxshl 65534 7))
+         (not (null w1)) (fx= w1 (fxshl 65535 7))
+         (not (null w4)) (fx= w4 (fxshl 65538 7))
+         (not (null w5)) (fx= w5 (fxshl 65539 7))
+         (fx= (u8-vec-u16-at wb02 0) 65535) (fx= (u8-vec-u16-at wb02 10) 65535))))
+
+;; 16B medium block split + compaction across BOTH compact-wb-loop3 & compact-wb-loop.
+(def- check-m16-compact () -> bool
+  (let* (;; Start with compact 8B block on rep 1 (sbase = 1 > 0)
+         (d0 (ins (doc 1) 0 (th/rep "a" 48)))
+         ;; Rep 2 inserts 48 chars at l >= 2^19 -> 16B medium block (ser=1), then splits it (ser=2 holds moved elements!)
+         (d1a (okd (rga/rga-apply-op d0 (rga/RgaIns 2 1 524300 0 (th/rep "m" 48)))))
+         (d1b (okd (rga/rga-apply-op d1a (rga/RgaIns 2 49 524400 (mk-pid 2 1) "xy"))))
+         ;; Rep 3 inserts 520 chars (9 wt2 pages -> triggers 3-rep compact-wb-loop3 hitting 16B ser=1 & split ser=2!)
+         (d1 (okd (rga/rga-apply-op d1b (rga/RgaIns 3 1 524500 0 (th/rep "n" 520)))))
+         ;; Now split a 16B block again and add rep 4 (520 chars -> triggers 4-rep compact-wb-loop hitting 16B split!)
+         (d2a (okd (rga/rga-apply-op d1 (rga/RgaIns 3 521 525500 (mk-pid 2 1) (th/rep "q" 48)))))
+         (d2 (okd (rga/rga-apply-op d2a (rga/RgaIns 4 1 526000 0 (th/rep "p" 520)))))
+         ;; Delete moved elements at slot 0..2 of compacted split 16B medium blocks!
+         (dops (list (rga/RgaDel 3 569 527000 (mk-pid 2 24))
+                     (rga/RgaDel 3 570 527001 (mk-pid 2 25))
+                     (rga/RgaDel 2 51 527002 (mk-pid 3 1))
+                     (rga/RgaDel 2 52 527003 (mk-pid 4 250))))
+         (d3 (okd (rga/rga-apply-ops d2 dops)))
+         (peer (okd (rga/rga-merge (doc 5) d3))))
+    (and (null (rga/rga-check d1)) (null (rga/rga-check d2)) (null (rga/rga-check d3))
+         (fx= (rga/rga-len d3) (fx- (fx+ 48 (fx+ 50 (fx+ 568 520))) 4))
+         (rga/rga-equal d3 peer) (equal (rga/rga-text d3) (rga/rga-text peer)))))
+
+;; Seeded loop exercising pending lbsp splits shifting prior snext/wovl siblings right in the same chunk.
+(def- lbsp-shift-fuzz ((d rga/RgaText) (peer rga/RgaText) (i i64) (n i64) (sd i64) (s2 i64) (l0 i64)) -> bool
+  (if (fx>= i n) (and (null (rga/rga-check d)) (rga/rga-equal d peer) (equal (rga/rga-text d) (rga/rga-text peer)))
+    (let* ((sd1 (fxand (fx+ (fx* sd 1103515245) 12345) 2147483647))
+           (pos (fxmod sd1 (fx+ (rga/rga-len d) 1)))
+           (d1 (ins d pos "Z"))
+           (tgt-s (fx+ 1 (fxmod (fxshr sd1 7) 134)))
+           (op (if (fx= (fxand sd1 1) 0)
+                 (rga/RgaDel 2 s2 l0 (mk-pid 1 tgt-s))
+                 (rga/RgaIns 2 s2 l0 (mk-pid 1 tgt-s) "k")))
+           (d2 (okd (rga/rga-apply-op d1 op)))
+           (p2 (okd (rga/rga-merge peer d2))))
+      (if (and (null (rga/rga-check d2)) (rga/rga-equal d2 p2))
+        (lbsp-shift-fuzz d2 p2 (fx+ i 1) n sd1 (fx+ s2 1) (fx+ l0 5))
+        nil))))
+
+;; Pending-lbsp read-only lookup when find-in-chain follows snext to sf != initial hint ser and sf shifted right!
+(def- check-lbsp-snext-shift () -> bool
+  (let* (;; 1. Build 134-char doc: 2 full 48-char blocks (s=1..96) + split block 1 (s=97..134, flushed into snext sf != ser), then split block 0 (pending lbsp!).
+         (d0 (ins (mk-full-blocks (doc 1) 0 2) 50 (th/rep "m" 38)))
+         (d1 (okd (rga/rga-apply-op d0 (rga/RgaDel 3 1 500 (mk-pid 1 1)))))
+         ;; Pending lbsp split in chunk 0 at block 0 shifts the snext sibling sf of block 1 right by +1!
+         (d2 (ins (ins d1 2 "Q") 3 (th/rep "p" 10)))
+         ;; Target seq 96 (lam=96, moved into snext sibling sf != hint ser) & seq 134 (lam=134) with RgaDel, RgaIns, and low-Lamport checks!
+         (op-del (rga/RgaDel 2 1 600 (mk-pid 1 96)))
+         (op-ins (rga/RgaIns 2 2 601 (mk-pid 1 96) "W"))
+         (d-del (okd (rga/rga-apply-op d2 op-del)))
+         (d-ins (okd (rga/rga-apply-op d2 op-ins)))
+         (d-both (okd (rga/rga-apply-op d-del op-ins)))
+         (lam-del-bad (rga-ops-err-p d2 (list (rga/RgaDel 2 1 96 (mk-pid 1 96)))
+                        "crdt: op breaks causality (stamp not above its origin or target)"))
+         (lam-ins-bad (rga-ops-err-p d2 (list (rga/RgaIns 2 1 96 (mk-pid 1 96) "W"))
+                        "crdt: op breaks causality (stamp not above its origin or target)"))
+         (lam100-bad (rga-ops-err-p d2 (list (rga/RgaDel 2 1 100 (mk-pid 1 134)))
+                       "crdt: op breaks causality (stamp not above its origin or target)"))
+         ;; Peer merges d2 clean first (flushed), then applies op-del + op-ins -> MUST converge bit-for-bit!
+         (p-base (okd (rga/rga-merge (doc 4) d2)))
+         (p-del (okd (rga/rga-apply-op p-base op-del)))
+         (p-ins (okd (rga/rga-apply-op p-base op-ins)))
+         (p-both (okd (rga/rga-apply-op p-del op-ins)))
+         (fuzz-ok (lbsp-shift-fuzz d1 (okd (rga/rga-merge (doc 5) d1)) 0 24 20261224 1 700)))
+    (and lam-del-bad lam-ins-bad lam100-bad fuzz-ok
+         (null (rga/rga-check d-del)) (null (rga/rga-check d-ins)) (null (rga/rga-check d-both))
+         (rga/rga-equal d-del p-del) (equal (rga/rga-text d-del) (rga/rga-text p-del))
+         (rga/rga-equal d-ins p-ins) (equal (rga/rga-text d-ins) (rga/rga-text p-ins))
+         (rga/rga-equal d-both p-both) (equal (rga/rga-text d-both) (rga/rga-text p-both)))))
+
+;; Read-only lbsp lookup, error precedence, u16 >= 65,534 multi-compaction, wide 32B rid=70000 batch-40, and 16B compaction.
+(def- t-lbsp-readonly-and-precedence ((tl th/Tally)) -> th/Tally
+  (let* ((u16-ok (check-u16-overflow-compact))
+         (m16-ok (check-m16-compact))
+         (shift-ok (check-lbsp-snext-shift))
+         ;; Multi-chunk doc + 1 local split (non-null lbsp) + read-only rejects (precedence!) + dup + pending + 100 remote dels!
+         (dh0 (mk-full-blocks (doc 1) 0 40))
+         (dh-sp (ins dh0 1 "Q"))
+         (dh-lim (rga/make-crdtlimits 49 1024 1024 1024 65536))
+         (dh-cap (ins (ins (okd (rga/rga-new-with dh-lim 1)) 0 (th/rep "a" 48)) 1 "Q"))
+         (dh-prec (and (rga-ops-err-p dh-cap (list (rga/RgaIns 4 1 900 (mk-pid 1 14) "x")) "crdt: document exceeds max-elements")
+                       (rga-ops-err-p dh-cap (list (rga/RgaIns 4 1 10 (mk-pid 1 48) "x"))
+                         "crdt: op breaks causality (stamp not above its origin or target)")
+                       (rga-ops-err-p dh-sp (list (rga/RgaDel 4 1 5 (mk-pid 1 48)))
+                         "crdt: op breaks causality (stamp not above its origin or target)")
+                       (rga-ops-err-p dh-sp (list (rga/RgaIns 1 (rga/rga-len dh-sp) 1 0 "zz"))
+                         "crdt: op breaks causality (stamp not above its origin or target)")))
+         (dh-dup (okd (rga/rga-apply-op dh-sp (rga/RgaIns 1 1 1 0 "0"))))
+         (dh-pend (okd (rga/rga-apply-op dh-dup (rga/RgaDel 3 99 9999 (mk-pid 1 1)))))
+         (dh-del (apply-100-dels dh-pend 0 100 2 5 5000))
+         (dh-peer (okd (rga/rga-merge (doc 4) dh-del)))
+         (lbsp-ok (and dh-prec (fx= (rga/rga-pending-count dh-del) 1)
+                       (fx= (rga/rga-len dh-del) (fx- (rga/rga-len dh-sp) 100))
+                       (null (rga/rga-check dh-del))
+                       (rga/rga-equal dh-del dh-peer)
+                       (equal (rga/rga-text dh-del) (rga/rga-text dh-peer))))
+         ;; Production random replica IDs rid = 70000..70002 batch-40 (non-overlapping 2*i+1 -> len=533, blogs=1!)
+         (dw0 (ins (ins (doc 70000) 0 (th/rep "a" 256)) 1 "X"))
+         (dw1 (ins (ins dw0 2 (th/rep "b" 255)) 2 "Y"))
+         (wops (mk-wide-rid-ops 0 20 800 nil))
+         (dw-bat (okd (rga/rga-apply-ops dw1 wops)))
+         (dw-seq (apply-seq dw1 wops))
+         (dw-col (okd (rga/rga-apply-ops dw1
+                        (list (rga/RgaDel 70001 1 900 (mk-pid 70000 513)) (rga/RgaDel 70001 2 901 (mk-pid 70000 257))
+                              (rga/RgaDel 70001 3 902 (mk-pid 70000 1)) (rga/RgaIns 70001 4 903 (mk-pid 70000 513) "B")
+                              (rga/RgaIns 70002 1 904 (mk-pid 70000 257) "C") (rga/RgaIns 70002 2 905 (mk-pid 70000 1) "D")
+                              (rga/RgaDel 70002 3 906 (mk-pid 70001 4)) (rga/RgaIns 70002 4 907 (mk-pid 70000 513) "E")))))
+         (dw-col-seq (apply-seq dw1
+                       (list (rga/RgaDel 70001 1 900 (mk-pid 70000 513)) (rga/RgaDel 70001 2 901 (mk-pid 70000 257))
+                             (rga/RgaDel 70001 3 902 (mk-pid 70000 1)) (rga/RgaIns 70001 4 903 (mk-pid 70000 513) "B")
+                             (rga/RgaIns 70002 1 904 (mk-pid 70000 257) "C") (rga/RgaIns 70002 2 905 (mk-pid 70000 1) "D")
+                             (rga/RgaDel 70002 3 906 (mk-pid 70001 4)) (rga/RgaIns 70002 4 907 (mk-pid 70000 513) "E"))))
+         (wide-ok (and (fx= (rga/rga-len dw-bat) 533)
+                       (null (rga/rga-check dw-bat)) (rga/rga-equal dw-bat dw-seq)
+                       (equal (rga/rga-text dw-bat) (rga/rga-text dw-seq))
+                       (null (rga/rga-check dw-col)) (rga/rga-equal dw-col dw-col-seq)
+                       (equal (rga/rga-text dw-col) (rga/rga-text dw-col-seq)))))
+    (->> tl
+      (th/ckb "u16 >= 65,534 blocks multi-compaction & bwt-put-split2 keep wovl live without O(N^2) storm" u16-ok)
+      (th/ckb "deferred lbsp read-only lookup, error precedence, and flush-once remote deletes (SEC)" lbsp-ok)
+      (th/ckb "deferred lbsp lookup finds snext sibling sf shifted right in chunk (RgaDel/RgaIns/causality/SEC)" shift-ok)
+      (th/ckb "wide 32B rid=70000..70002 batch-40 (len=533, blogs>0) + 3-way tag8 collision (batch == seq)" wide-ok)
+      (th/ckb "16B medium blocks (l>=2^19) across compact-wb-loop3 & compact-wb-loop pass rga-check & SEC" m16-ok))))
+
 ;; Runs every regression group.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7) (t-r8) (t-r9) (t-r10)
               (t-r11-wasm-stack) (t-r12-batch-and-replicas) (t-r13-dead2-splits-and-persist)
               (t-r14-batch-limits-and-hostile) (t-r15-review-b) (t-r16-high-replicas-and-bigseq)
               (t-r17-rslot-neg-and-wasm-split-storm) (t-r18-compact12-dlog2-bidir) (t-r19-wovl-chain-and-long-delete)
-              (t-r20-cmax64-u56-plan-and-lcbvis-old) (t-swar-ll-u64-even-odd) (t-rga-boundary-and-odd-flush))))
+              (t-r20-cmax64-u56-plan-and-lcbvis-old) (t-swar-ll-u64-even-odd) (t-rga-boundary-and-odd-flush)
+              (t-r21-simd-tag8-u16wb-lbsp) (t-lbsp-readonly-and-precedence))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n tl)) " checks ROPECRDT_REGRESS_OK")
       (cat "FAIL: " (format-sexp (reverse (th/tally-fails tl)))))))

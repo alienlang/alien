@@ -804,6 +804,93 @@
 ;; Entry
 ;; ---------------------------------------------------------------------------
 
+;; Inserts n chunks of string s at pos 0 of d, collecting ops onto acc (for >= 65,534-block multi-compaction test).
+(def- ins-chunks-big ((d rga/RgaText) (i i64) (n i64) (s str) (acc (list rga/RgaOp))) -> (pair rga/RgaText (list rga/RgaOp))
+  (if (fx>= i n) (cons d (reverse acc))
+    (match (rga/rga-insert d 0 s)
+      ((r/Ok p) (ins-chunks-big (car p) (fx+ i 1) n s (cons (cdr p) acc)))
+      ((r/Err e) (error e)))))
+
+;; Builds 40-op 2-replica batch (rep 2 "xy" seqs s2.. + rep 3 dels seqs s3..) targeting BOTH <65534 & >=65534 blocks!
+(def- mk-65k-batch40 ((i i64) (n i64) (s2 i64) (s3 i64) (l0 i64) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
+  (if (fx>= i n) (reverse acc)
+    (let* ((si (fx+ s2 (fxshl i 1))) (sd (fx+ s3 i)) (l (fx+ l0 (fx* i 3)))
+           (orig (if (fx= (fxand i 1) 0) (fxor (fxshl 2 36) (fx+ 1 (fx* i 10))) (fxor (fxshl 1 36) (fx+ 1 (fx* i 13)))))
+           (tgt (if (fx= (fxand i 1) 0) (fxor (fxshl 2 36) (fx+ 5 (fx* i 10))) (fxor (fxshl 1 36) (fx+ 2 (fx* i 7))))))
+      (mk-65k-batch40 (fx+ i 1) n s2 s3 l0
+        (cons (rga/RgaDel 3 sd (fx+ l 2) tgt) (cons (rga/RgaIns 2 si l orig "xy") acc))))))
+
+;; Applies ops strictly sequentially via rga-apply-op (for >65,534-block batch == seq verification).
+(def- apply-seq-big ((d rga/RgaText) (ops (list rga/RgaOp))) -> rga/RgaText
+  (if (null ops) d
+    (match (rga/rga-apply-op d (car ops)) ((r/Ok d1) (apply-seq-big d1 (cdr ops))) ((r/Err e) (error e)))))
+
+;; Builds a 20-op 2-replica batch (rep 2 "xy" + rep 3 "z") concentrated on rep 2 seqs [1..120] & prior batch seqs (forces >=65534 splits!).
+(def- mk-65k-win-batch ((r i64) (i i64) (n i64) (s2 i64) (s3 i64) (l0 i64) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
+  (if (fx>= i n) (reverse acc)
+    (let* ((si2 (fx+ s2 (fxshl i 1))) (si3 (fx+ s3 i)) (l (fx+ l0 (fx* i 3)))
+           (o2 (if (and (fx> r 0) (fx= (fxand i 1) 0))
+                 (fxor (fxshl 2 36) (fx+ (fx- s2 20) (fxshl i 1)))
+                 (fxor (fxshl 2 36) (fx+ 20 (fxmod (fx* (fx+ (fx* r 10) i) 13) 100)))))
+           (o3 (if (and (fx> r 0) (fx= (fxand i 1) 0))
+                 (fxor (fxshl 3 36) (fx+ (fx- s3 10) i))
+                 (fxor (fxshl 2 36) (fx+ 20 (fxmod (fx* (fx+ (fx* r 10) i) 7) 100))))))
+      (mk-65k-win-batch r (fx+ i 1) n s2 s3 l0
+        (cons (rga/RgaIns 3 si3 (fx+ l 2) o3 "z") (cons (rga/RgaIns 2 si2 l o2 "xy") acc))))))
+
+;; Prepends xs in order onto reversed accumulator acc (O(len(xs))).
+(def- rev-prepend-ops ((xs (list rga/RgaOp)) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
+  (if (null xs) acc (rev-prepend-ops (cdr xs) (cons (car xs) acc))))
+
+;; Runs nr concentrated batch rounds targeting ser >= 65534 blocks (O(N) op accumulation, exercises batch-wovl-ins & splits).
+(def- run-65k-win-rounds ((d rga/RgaText) (r i64) (nr i64) (s2 i64) (s3 i64) (l0 i64) (acc (list rga/RgaOp)))
+  -> (pair rga/RgaText (list rga/RgaOp))
+  (if (fx>= r nr) (cons d (reverse acc))
+    (let* ((ops (mk-65k-win-batch r 0 10 s2 s3 l0 nil))
+           (d1 (match (rga/rga-apply-ops d ops) ((r/Ok v) v) ((r/Err e) (error e)))))
+      (run-65k-win-rounds d1 (fx+ r 1) nr (fx+ s2 20) (fx+ s3 10) (fx+ l0 40) (rev-prepend-ops ops acc)))))
+
+;; End-to-end >= 65,534-block multi-compaction + 20-round >=65534 batch-split storm + rga-check + peer SEC.
+(def- t-rga-65534-multi-compact ((tl Tally)) -> Tally
+  (let* ((lim (rga/make-crdtlimits 2000000 262144 1048576 1048576 67108864))
+         (ch960 (rep "a" 960)) (ch512 (rep "b" 512))
+         (d0 (match (rga/rga-new-with lim 1) ((r/Ok v) v) ((r/Err e) (error e))))
+         ;; 1,640 x 960 = 1,574,400 chars = ~65,600 blocks (nbpos > 65,534)!
+         (p1 (ins-chunks-big d0 0 1640 ch960 nil))
+         (d1 (car p1))
+         ;; Compaction #1 above 65,534 (replica 2 inserts 512 chars -> 8 wt1 pages -> compact-wb-all, sbase > 65,534!)
+         (op2 (rga/RgaIns 2 1 1600000 0 ch512))
+         (d2 (match (rga/rga-apply-op d1 op2) ((r/Ok v) v) ((r/Err e) (error e))))
+         ;; Compaction #2 WITH sbase > 65,534 (replica 3 inserts 512 chars -> 8 wt2 pages -> compact-wb-all again!)
+         (op3 (rga/RgaIns 3 1 1601000 0 ch512))
+         (d3 (match (rga/rga-apply-op d2 op3) ((r/Ok v) v) ((r/Err e) (error e))))
+         ;; 40-op 2-replica batch on >65,534-block doc targeting BOTH ser < 65534 AND ser >= 65534 (wovl sentinel 65535)!
+         (bops (mk-65k-batch40 0 20 513 513 1700000 nil))
+         (d3b (match (rga/rga-apply-ops d3 bops) ((r/Ok v) v) ((r/Err e) (error e))))
+         (d3s (apply-seq-big d3 bops))
+         ;; 20 concentrated batch rounds (600 chars into ~120-char ser >= 65534 window -> repeated ser0/ser1 >= 65534 splits!)
+         (pw (run-65k-win-rounds d3b 0 20 553 533 1710000 nil))
+         (d3w (car pw)) (wops (cdr pw))
+         (d3ws (apply-seq-big d3b wops))
+         ;; Remote RgaDel + RgaIns targeting elements inside [65534..65622) (both rep 1 s=1,572,820 AND rep 2 s=10 & s=600)!
+         (pid1 (fxor (fxshl 1 36) 1572820)) (pid1b (fxor (fxshl 1 36) 1573500))
+         (pid2 (fxor (fxshl 2 36) 10)) (pid2b (fxor (fxshl 2 36) 600))
+         (rops (list (rga/RgaDel 4 1 1800000 pid1) (rga/RgaIns 4 2 1800001 pid1b "Z")
+                     (rga/RgaDel 4 3 1800002 pid2) (rga/RgaIns 4 4 1800003 pid2b "W")))
+         (d4 (match (rga/rga-apply-ops d3w rops) ((r/Ok v) v) ((r/Err e) (error e))))
+         ;; 2nd peer receives op2, op3, rep1 ops, bops, wops, and rops in a different order -> must converge bit-for-bit!
+         (p0 (match (rga/rga-new-with lim 5) ((r/Ok v) v) ((r/Err e) (error e))))
+         (p2 (match (rga/rga-apply-ops p0 (cons op3 (cons op2 (append (cdr p1) (append bops (append wops rops))))))
+               ((r/Ok v) v) ((r/Err e) (error e))))
+         (ok (and (fx= (rga/rga-pending-count d3b) 0) (rga/rga-equal d3b d3s)
+                  (fx= (rga/rga-pending-count d3w) 0) (rga/rga-equal d3w d3ws)
+                  (fx= (rga/rga-pending-count d4) 0) (fx= (rga/rga-pending-count p2) 0)
+                  (null (rga/rga-check d4))
+                  (fx= (rga/rga-len d4) (fx+ (fx* 1640 960) 1644))
+                  (fx= (rga/rga-element-count d4) (fx+ (fx* 1640 960) 1666))
+                  (rga/rga-equal d4 p2))))
+    (ckb "RGA >= 65,534 blocks multi-compaction + 20-round >=65534 batch-split storm + peer SEC" ok tl)))
+
 ;; Pure suite entry.
 (def main () -> str
   (let* ((cov (sec-runs 0 2000 20261206 (make-seccov 0 0 0)))
@@ -815,6 +902,7 @@
               (t-merge-corpus)
               (t-crdt-units)
               (t-rga-units)
+              (t-rga-65534-multi-compact)
               (t-sec cov))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks SEC_RUNS=2000 ROPE_OPS=10000 MERGE3_CASES=600 "
