@@ -49,6 +49,9 @@ function time([op, count, m, nb, mode]) {
   if (!Number.isSafeInteger(m) || !Number.isSafeInteger(nb) || m < 0 || nb < 0 || m * row > actAt) {
     throw new Error('timing shape exceeds bench payload');
   }
+  if (m * row > capacity[0] || nb * 36 > capacity[1] || m * 4 > capacity[2]) {
+    throw new Error('timing shape exceeds Wasm allocation');
+  }
   const weights = bench.subarray(0, m * row), act = bench.subarray(actAt);
   const first = weights.subarray(0, row), kernel = fn(op);
   let sink = 0n, sum = 0;

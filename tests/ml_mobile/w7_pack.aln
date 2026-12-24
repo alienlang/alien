@@ -432,7 +432,7 @@
   (def- splice-bytes ((b str) (off i64) (patch str)) -> str
     (bytes-concat (list (sub b 0 off) patch (sub b (fx+ off (len patch)) (len b)))))
 
-  ;; Emit 8 targeted corrupted W7P1 packs from good-pack-path for fail-closed C decoder regression testing.
+  ;; Emit eight corrupted W7P1 packs to verify the Alien harness rejects each malformed record.
   ;; Returns (list (cons pack-path expected-stderr-needle)).
   (def emit-bad-w7-packs ((good-pack-path str) (out-dir str)) -> (list (pair str str)) (!fs !fs-ro)
     (let* ((b (read-file good-pack-path))

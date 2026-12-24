@@ -29,16 +29,23 @@
 (extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
 
-;; White-box struct getters & Whisper grammar symbols from speech_harness.c / libampk.
+;; White-box KV hash and Whisper grammar symbols from libampk.
 (extern-c c-kv-hash "ampk_test_model_kv_hash" ((m c-ptr)) -> u64)
-(extern-c c-sp-wm "ampk_wb_sp_wm" ((m c-ptr)) -> c-ptr)
-(extern-c wb-state "ampk_wb_sp_state" ((m c-ptr) (out-pos c-ptr) (out-st c-ptr) (out-enc c-ptr)) -> void)
 (extern-c c-grammar-step "ampk_whisper_grammar_step"
           ((wm c-ptr) (st u32) (tok i32) (idx u32) (io-hl c-ptr) (io-hn c-ptr)) -> u32)
 (extern-c c-grammar-state "ampk_whisper_grammar_state"
           ((wm c-ptr) (hist c-ptr) (len u32) (out-hl c-ptr) (out-hn c-ptr)) -> u32)
 (extern-c c-grammar-accept "ampk_whisper_grammar_accept"
           ((wm c-ptr) (hist c-ptr) (cur-len u32) (add c-ptr) (n-add u32)) -> i32)
+
+;; Snapshot committed position, decoder and encoder state into three contiguous words (mlm_mini_env.h).
+(def- wb-state ((m int) (dst int)) -> i64 !ffi
+  (if (= dst 0) 0
+    (progn
+      (ffi-write-i32 dst 0 (if (= m 0) -1 (ffi-read-i32 m 4)))
+      (ffi-write-i32 dst 4 (if (= m 0) -1 (ffi-read-i32 m 0)))
+      (ffi-write-i32 dst 8 (if (= m 0) -1 (ffi-read-i32 m 2472)))
+      0)))
 
 ;; Read AMPK_M_AUDIO_WINDOW (byte offset 92, pinned in speech_harness.c) from model META.
 (def- wb-audio-window ((m int)) -> i64 (!ffi) (md/model-meta32 m 92))
@@ -48,7 +55,7 @@
 
 ;; Read 9 Whisper special-token fields from m->wm (offsets pinned in speech_harness.c) into out-i32-9; returns 1 or 0.
 (def- wb-meta-info ((m int) (out9 int)) -> i64 (!ffi)
-  (let ((wm (if (or (= m 0) (= out9 0)) 0 (c-sp-wm m))))
+  (let ((wm (if (= out9 0) 0 (sdiff/whisper-meta m))))
     (if (= wm 0)
       0
       (progn
@@ -97,7 +104,7 @@
 
 ;; Verify out-of-range Whisper token ids are rejected by grammar step/state/accept (pinned AMPK_WPG_* in speech_harness.c).
 (def- wb-grammar-oob ((m int)) -> i64 (!ffi)
-  (let* ((wm (if (= m 0) 0 (c-sp-wm m)))
+  (let* ((wm (sdiff/whisper-meta m))
          (voc (if (= wm 0) 0 (ffi-read-u32 wm 4))))
     (if (or (= wm 0) (fx<= voc 0))
       0
@@ -534,11 +541,11 @@
 
 ;; Verify rejected 1-token prefill returns AMPK_ERR_ARG and leaves committed_pos, state, KV, and LOGIT_MASK unchanged.
 (def- check-reject-tok ((m int) (tok i64) (tbuf int) (s0 int) (s1 int) (h0 int) (h1 int) (err int)) -> bool (!ffi)
-  (wb-state m s0 (+ s0 4) (+ s0 8))
+  (wb-state m s0)
   (wb-hashes m (+ h0 16) h0 (+ h0 8) 0 0)
   (ffi-write-i32 tbuf 0 tok)
   (let ((rc (c-prefill m tbuf 1 err)))
-    (wb-state m s1 (+ s1 4) (+ s1 8))
+    (wb-state m s1)
     (wb-hashes m (+ h1 16) h1 (+ h1 8) 0 0)
     (and (fx= rc (k-err-arg))
          (fx= (ffi-read-i32 s0 0) (ffi-read-i32 s1 0))
@@ -684,7 +691,7 @@
                    (saved (ffi-read-u32 pcm mid))
                    (_ (ffi-write-i32 pcm mid 2143289344))
                    (ok2 (and ok1 (fx= (c-audio-encode m pcm aw err) (k-err-nonfinite))))
-                   (_ (wb-state m st (+ st 4) (+ st 8)))
+                   (_ (wb-state m st))
                    (_ (wb-hashes m (+ hb 24) 0 0 (+ hb 16) 0))
                    (_ (ffi-write-i32 tbuf 4 -1))
                    (ok3 (and ok2 (fx= (ffi-read-i32 st 8) (k-enc-none)) (= (ffi-read-u64 hb 16) z-ekv)
@@ -701,7 +708,7 @@
                    (_ (wb-hashes mf (+ hb 24) 0 0 hb 0))
                    (zf (ffi-read-u64 hb 0))
                    (ok6 (and ok5 (fx= (c-audio-encode mf pcm nf err) (k-err-nonfinite))))
-                   (_ (wb-state mf st (+ st 4) (+ st 8)))
+                   (_ (wb-state mf st))
                    (_ (wb-hashes mf (+ hb 24) 0 0 (+ hb 16) 0)))
               (and ok6 (fx= (ffi-read-i32 st 8) (k-enc-none)) (= (ffi-read-u64 hb 16) zf)
                    (fx= (c-prefill mf tbuf 1 err) (k-err-arg)))))))
