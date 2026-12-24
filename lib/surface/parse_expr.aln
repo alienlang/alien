@@ -136,6 +136,10 @@
     (or (equal fnm "quote") (equal fnm "quasiquote")
         (equal fnm "unquote") (equal fnm "unquote-splicing")))
 
+  ;; Returns t iff the token kind terminates a standalone leaf expression (no postfix, infix, or :: follow).
+  (def- leaf-term-p ((k sym)) -> bool
+    (or (eq k 'comma) (eq k 'rparen) (eq k 'rbrack) (eq k 'semi) (eq k 'rbrace) (eq k 'fat-arrow) (eq k 'eof)))
+
   ;; Returns t iff the token kind starts a Level 11 postfix operator.
   (def- postfix-start-p ((k sym)) -> bool
     (or (eq k 'dot) (eq k 'lparen) (eq k 'lbrack) (eq k 'pipe-gt)))
@@ -357,21 +361,30 @@
                     (pratt-loop combined nil ps1 env acc1 min-prec nd)))
                 (pratt-loop combined nil ps1 env acc1 min-prec nd))))))))
 
-  ;; Parses an expression at minimum binary precedence min-prec returning #(pnode ps1 acc1).
+  ;; Parses an expression at minimum binary precedence min-prec returning #(pnode ps1 acc1); returns ru directly when non-infix.
   (def- parse-prec ((ps any) (env any) (acc any) (tail-p bool) (min-prec i64)) -> any
     (let ((lc0 (if (fx> (pl/env-loop-depth env) 0) (pl/acc-lcall-count acc) 0)))
       (p-let* ((:try ru (parse-unary ps env acc tail-p))
-               (acc1 (at ru 2))
-               (has-lc (and (fx> (pl/env-loop-depth env) 0) (not (fx= lc0 (pl/acc-lcall-count acc1))))))
-        (pratt-loop (at ru 0) has-lc (at ru 1) env acc1 min-prec 0))))
+               (ps1 (at ru 1)))
+        (bind ((prec i64) (_op str) (_ass sym)) (infix-info (pt/ps-kind ps1))
+          (if (or (fx= prec 0) (fx< prec min-prec))
+            ru
+            (let* ((acc1 (at ru 2))
+                   (has-lc (and (fx> (pl/env-loop-depth env) 0) (not (fx= lc0 (pl/acc-lcall-count acc1))))))
+              (pratt-loop (at ru 0) has-lc ps1 env acc1 min-prec 0)))))))
 
-  ;; Parses a full expression returning #(pnode ps1 acc1), enforcing maximum nesting depth 512.
+  ;; Parses a full expression returning #(pnode ps1 acc1), with zero-overhead fast path for standalone leaf expressions.
   (def parse-expr ((ps any) (env any) (acc any) (tail-p bool)) -> any
     (let ((d (pt/ps-depth ps)))
       (if (fx>= d 512)
         (pt/p-fail ps "nesting depth exceeds maximum (512)")
-        (p-let* ((:try r (parse-prec (pt/ps-with-depth ps (fx+ d 1)) env acc tail-p 1)))
-          (vec (at r 0) (pt/ps-with-depth (at r 1) d) (at r 2))))))
+        (let ((k (pt/ps-kind ps)))
+          (if (and (fx< d 510)
+                   (or (eq k 'ident) (eq k 'int) (eq k 'float) (eq k 'raw-ident) (eq k 'str) (eq k 'kw))
+                   (leaf-term-p (pt/ps-peek-kind ps 1)))
+            (parse-primary ps env acc tail-p)
+            (p-let* ((:try r (parse-prec (pt/ps-with-depth ps (fx+ d 1)) env acc tail-p 1)))
+              (vec (at r 0) (pt/ps-with-depth (at r 1) d) (at r 2))))))))
 
   ;; ---- Level 10 Unary & Level 11 Postfix ----
 
@@ -418,35 +431,35 @@
                 (vec pn (pt/ps-with-depth (at r 1) d) (at r 2)))))))
         (t (parse-postfix ps env acc tail-p)))))
 
-  ;; Parses comma-separated argument expressions until stop-kind (rparen or rbrack), preserving interior comments.
+  ;; Parses comma-separated argument expressions until stop-kind (rparen or rbrack), preserving interior comments (zero elc vec alloc).
   (def- parse-arg-list ((ps any) (env any) (acc any) (stop sym) (items (list any))) -> any
     (if (eq (pt/ps-kind ps) stop)
-      (let* ((elc (pt/tok-end-lc ps))
+      (let* ((el0 (pt/ps-line ps))
+             (ec1 (pt/ps-end-col ps))
              (c-lead (pt/ps-lead ps))
              (items-out (cond
                           ((null c-lead) items)
                           ((not (null items)) (cons (pn-append-trail (car items) c-lead nil) (cdr items)))
-                          (t (list (pl/p-cmt c-lead (pt/ps-line ps) (pt/ps-col ps)))))))
-        (vec (reverse items-out) (at elc 0) (at elc 1) (pt/ps-trail ps) (pt/ps-next ps) acc))
+                          (t (list (pl/p-cmt c-lead el0 (pt/ps-col ps)))))))
+        (vec (reverse items-out) el0 ec1 (pt/ps-trail ps) (pt/ps-next ps) acc))
       (p-let* ((:try r (parse-expr ps env acc nil))
                (arg0 (at r 0))
                (ps1 (at r 1))
-               (acc1 (at r 2)))
+               (acc1 (at r 2))
+               (k1 (pt/ps-kind ps1)))
         (cond
-          ((eq (pt/ps-kind ps1) 'comma)
+          ((eq k1 'comma)
            (let* ((arg1 (pn-append-trail arg0 (pt/ps-lead ps1) (pt/ps-trail ps1)))
                   (items1 (cons arg1 items))
                   (ps2 (pt/ps-next ps1)))
              (if (eq (pt/ps-kind ps2) stop)
-               (let* ((elc (pt/tok-end-lc ps2))
-                      (c-lead (pt/ps-lead ps2))
+               (let* ((c-lead (pt/ps-lead ps2))
                       (items2 (if (null c-lead) items1 (cons (pn-append-trail arg1 c-lead nil) items))))
-                 (vec (reverse items2) (at elc 0) (at elc 1) (pt/ps-trail ps2) (pt/ps-next ps2) acc1))
+                 (vec (reverse items2) (pt/ps-line ps2) (pt/ps-end-col ps2) (pt/ps-trail ps2) (pt/ps-next ps2) acc1))
                (parse-arg-list ps2 env acc1 stop items1))))
-          ((eq (pt/ps-kind ps1) stop)
-           (let* ((elc (pt/tok-end-lc ps1))
-                  (arg1 (pn-append-trail arg0 (pt/ps-lead ps1) nil)))
-             (vec (reverse (cons arg1 items)) (at elc 0) (at elc 1) (pt/ps-trail ps1) (pt/ps-next ps1) acc1)))
+          ((eq k1 stop)
+           (let ((arg1 (pn-append-trail arg0 (pt/ps-lead ps1) nil)))
+             (vec (reverse (cons arg1 items)) (pt/ps-line ps1) (pt/ps-end-col ps1) (pt/ps-trail ps1) (pt/ps-next ps1) acc1)))
           (t (pt/p-fail ps1 (if (eq stop 'rparen) "expected ',' or ')' in argument list" "expected ',' or ']' in vector")))))))
 
   ;; Parses PipeCallee after '|>': [alias::]ident or [alias::]ident(args...), rejecting dotted chains and quote forms.
@@ -593,13 +606,16 @@
                    (parse-postfix-loop (at rp 0) nil (pt/ps-with-depth (at rp 1) d) env (at rp 2) nd)))
                 (t (vec lhs ps acc)))))))))
 
-  ;; Parses primary followed by Level 11 postfix operators.
+  ;; Parses primary followed by Level 11 postfix operators, returning rp directly when no postfix operator follows.
   (def- parse-postfix ((ps any) (env any) (acc any) (tail-p bool)) -> any
     (let ((lc0 (if (fx> (pl/env-loop-depth env) 0) (pl/acc-lcall-count acc) 0)))
       (p-let* ((:try rp (parse-primary ps env acc tail-p))
-               (acc1 (at rp 2))
-               (has-lc (and (fx> (pl/env-loop-depth env) 0) (not (fx= lc0 (pl/acc-lcall-count acc1))))))
-        (parse-postfix-loop (at rp 0) has-lc (at rp 1) env acc1 0))))
+               (ps1 (at rp 1)))
+        (if (not (postfix-start-p (pt/ps-kind ps1)))
+          rp
+          (let* ((acc1 (at rp 2))
+                 (has-lc (and (fx> (pl/env-loop-depth env) 0) (not (fx= lc0 (pl/acc-lcall-count acc1))))))
+            (parse-postfix-loop (at rp 0) has-lc ps1 env acc1 0))))))
 
   ;; ---- Primary Expressions ----
 
@@ -737,45 +753,61 @@
              (vec (pl/p-lcall fnm args l0 c0 (at ra 1) (at ra 2) lead (at ra 3))
                   (at ra 4) (pl/acc-inc-lcall (at ra 5)))))))))
 
-  ;; Resolves an identifier or qualified name in expression position (loop call, quote guard, lexical, const, fv).
+  ;; Resolves an identifier or qualified name in expression position; bare ident/raw-ident skips parse-qual-name & local HAMT probe.
   (def- parse-ident-expr ((ps any) (env any) (acc any) (tail-p bool)) -> any
-    (p-let* ((:try rq (pt/parse-qual-name ps))
-             (nm (at rq 0))
-             (is-qual (at rq 1))
-             (l0 (at rq 5))
-             (c0 (at rq 6))
-             (l1 (at rq 7))
-             (c1 (at rq 8))
-             (lead (at rq 9))
-             (trail (at rq 10))
-             (ps1 (at rq 11))
-             (fnm (sx/sym-ascii-fold nm))
-             (alias-fold (if is-qual (sx/sym-ascii-fold (at rq 2)) ""))
-             (mem-fold (if is-qual (sx/sym-ascii-fold (at rq 3)) fnm))
-             (lrec (pl/env-lookup-loop env fnm)))
-      (cond
-        ;; Active loop binder reference (applies to both bare name and qualified a::b -> a/b)
-        (lrec
-         (parse-loop-call nm fnm lrec l0 c0 lead ps1 env acc tail-p))
-        ;; Reject ordinary call syntax on quote/quasiquote/unquote/unquote-splicing
-        ((and (not is-qual) (forbidden-quote-head-p fnm) (eq (pt/ps-kind ps1) 'lparen))
-         (pt/p-fail-at l0 c0 "use 'datum syntax or sexp(...) instead of calling quote as a function"))
-        ;; Lexical binding takes precedence over bare and module-qualified constants (including a::b -> local `a/b`)
-        ((pl/env-lookup-local env fnm)
-         (p-let* ((:try _cc (if is-qual nil (pl/env-check-case-collision env nm l0 c0)))
-                  (acc1 (pl/env-note-use env fnm acc)))
-           (vec (pl/p-sym nm l0 c0 l1 c1 "U" fnm lead trail) ps1 acc1)))
-        ;; Unshadowed bare or module-qualified const reference -> (NAME) / (alias/NAME), tagged 'const-ref
-        ((pl/env-is-const-p env is-qual alias-fold mem-fold fnm)
-         (if (eq (pt/ps-kind ps1) 'lparen)
-           (pt/p-fail-at l0 c0 (cat "constant '" nm "' must be referenced bare without '()'"))
-           (vec (pl/p-form 'const-ref nm (list (pl/p-sym nm l0 c0 l1 c1 "U" fnm nil nil))
-                           l0 c0 l1 c1 "" "" lead trail)
-                ps1 acc)))
-        (t
-         (p-let* ((:try _cc (if is-qual nil (pl/env-check-case-collision env nm l0 c0)))
-                  (acc1 (pl/env-note-use env fnm acc)))
-           (vec (pl/p-sym nm l0 c0 l1 c1 "U" fnm lead trail) ps1 acc1))))))
+    (let ((k (pt/ps-kind ps)))
+      (if (and (or (eq k 'ident) (eq k 'raw-ident)) (not (eq (pt/ps-peek-kind ps 1) 'colon2)))
+        (let* ((nm (pt/ps-text ps))
+               (l0 (pt/ps-line ps))
+               (c0 (pt/ps-col ps))
+               (c1 (pt/ps-end-col ps))
+               (lead (pt/ps-lead ps))
+               (trail (pt/ps-trail ps))
+               (ps1 (pt/ps-next ps))
+               (fnm (sx/sym-ascii-fold nm))
+               (lrec (pl/env-lookup-loop env fnm)))
+          (cond
+            (lrec (parse-loop-call nm fnm lrec l0 c0 lead ps1 env acc tail-p))
+            ((and (forbidden-quote-head-p fnm) (eq (pt/ps-kind ps1) 'lparen))
+             (pt/p-fail-at l0 c0 "use 'datum syntax or sexp(...) instead of calling quote as a function"))
+            ((and (pl/env-is-const-p env nil "" fnm fnm) (not (pl/env-lookup-local env fnm)))
+             (if (eq (pt/ps-kind ps1) 'lparen)
+               (pt/p-fail-at l0 c0 (cat "constant '" nm "' must be referenced bare without '()'"))
+               (vec (pl/p-form 'const-ref nm (list (pl/p-sym-folded fnm l0 c0 l0 c1 "U" fnm nil nil))
+                               l0 c0 l0 c1 "" "" lead trail)
+                    ps1 acc)))
+            (t
+             (p-let* ((:try _cc (pl/env-check-case-collision-folded env nm fnm l0 c0))
+                      (acc1 (pl/env-note-use env fnm acc)))
+               (vec (pl/p-sym-folded fnm l0 c0 l0 c1 "U" fnm lead trail) ps1 acc1)))))
+        (p-let* ((:try rq (pt/parse-qual-name ps))
+                 (nm (at rq 0))
+                 (is-qual (at rq 1))
+                 (l0 (at rq 5))
+                 (c0 (at rq 6))
+                 (l1 (at rq 7))
+                 (c1 (at rq 8))
+                 (lead (at rq 9))
+                 (trail (at rq 10))
+                 (ps1 (at rq 11))
+                 (fnm (sx/sym-ascii-fold nm))
+                 (alias-fold (if is-qual (sx/sym-ascii-fold (at rq 2)) ""))
+                 (mem-fold (if is-qual (sx/sym-ascii-fold (at rq 3)) fnm))
+                 (lrec (pl/env-lookup-loop env fnm)))
+          (cond
+            (lrec (parse-loop-call nm fnm lrec l0 c0 lead ps1 env acc tail-p))
+            ((and (not is-qual) (forbidden-quote-head-p fnm) (eq (pt/ps-kind ps1) 'lparen))
+             (pt/p-fail-at l0 c0 "use 'datum syntax or sexp(...) instead of calling quote as a function"))
+            ((and (pl/env-is-const-p env is-qual alias-fold mem-fold fnm) (not (pl/env-lookup-local env fnm)))
+             (if (eq (pt/ps-kind ps1) 'lparen)
+               (pt/p-fail-at l0 c0 (cat "constant '" nm "' must be referenced bare without '()'"))
+               (vec (pl/p-form 'const-ref nm (list (pl/p-sym-folded fnm l0 c0 l1 c1 "U" fnm nil nil))
+                               l0 c0 l1 c1 "" "" lead trail)
+                    ps1 acc)))
+            (t
+             (p-let* ((:try _cc (if is-qual nil (pl/env-check-case-collision-folded env nm fnm l0 c0)))
+                      (acc1 (pl/env-note-use env fnm acc)))
+               (vec (pl/p-sym-folded fnm l0 c0 l1 c1 "U" fnm lead trail) ps1 acc1))))))))
 
   ;; Dispatches an 'ident primary expression by first byte in O(1), avoiding 18 sequential keyword comparisons.
   (def- parse-ident-primary ((ps any) (env any) (acc any) (tail-p bool)) -> any
@@ -788,19 +820,19 @@
                ((equal s "if_match") (parse-if-match ps env acc tail-p))
                (t (parse-ident-expr ps env acc tail-p))))
         (116 (if (equal s "true")
-               (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (elc (pt/tok-end-lc ps)))
-                 (vec (pl/p-quote (pl/p-atom "t" l0 c0 (at elc 0) (at elc 1) "" "" nil nil)
-                                  l0 c0 (at elc 0) (at elc 1) "" "" (pt/ps-lead ps) (pt/ps-trail ps))
+               (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (c1 (pt/ps-end-col ps)))
+                 (vec (pl/p-quote (pl/p-atom "t" l0 c0 l0 c1 "" "" nil nil)
+                                  l0 c0 l0 c1 "" "" (pt/ps-lead ps) (pt/ps-trail ps))
                       (pt/ps-next ps) acc))
                (parse-ident-expr ps env acc tail-p)))
         (102 (if (equal s "false")
-               (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (elc (pt/tok-end-lc ps)))
-                 (vec (pl/p-atom "nil" l0 c0 (at elc 0) (at elc 1) "" "" (pt/ps-lead ps) (pt/ps-trail ps))
+               (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (c1 (pt/ps-end-col ps)))
+                 (vec (pl/p-atom "nil" l0 c0 l0 c1 "" "" (pt/ps-lead ps) (pt/ps-trail ps))
                       (pt/ps-next ps) acc))
                (parse-ident-expr ps env acc tail-p)))
         (110 (if (equal s "nil")
-               (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (elc (pt/tok-end-lc ps)))
-                 (vec (pl/p-atom "nil" l0 c0 (at elc 0) (at elc 1) "" "" (pt/ps-lead ps) (pt/ps-trail ps))
+               (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (c1 (pt/ps-end-col ps)))
+                 (vec (pl/p-atom "nil" l0 c0 l0 c1 "" "" (pt/ps-lead ps) (pt/ps-trail ps))
                       (pt/ps-next ps) acc))
                (parse-ident-expr ps env acc tail-p)))
         (99 (cond
@@ -835,8 +867,8 @@
         ((eq k 'ident) (parse-ident-primary ps env acc tail-p))
         ((eq k 'raw-ident) (parse-ident-expr ps env acc tail-p))
         ((or (eq k 'int) (eq k 'float))
-         (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (elc (pt/tok-end-lc ps)))
-           (vec (pl/p-atom (pt/ps-text ps) l0 c0 (at elc 0) (at elc 1) "" "" (pt/ps-lead ps) (pt/ps-trail ps))
+         (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (c1 (pt/ps-end-col ps)))
+           (vec (pl/p-atom (pt/ps-text ps) l0 c0 l0 c1 "" "" (pt/ps-lead ps) (pt/ps-trail ps))
                 (pt/ps-next ps) acc)))
         ((eq k 'lparen)
          (let ((lead (pt/ps-lead ps)))
@@ -852,9 +884,9 @@
            (vec (pl/p-atom (pt/encode-aln-str (pt/ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" (pt/ps-lead ps) (pt/ps-trail ps))
                 (pt/ps-next ps) acc)))
         ((eq k 'kw)
-         (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (elc (pt/tok-end-lc ps)))
-           (vec (pl/p-quote (pl/p-sym (cat ":" (pt/ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" nil nil)
-                            l0 c0 (at elc 0) (at elc 1) "" "" (pt/ps-lead ps) (pt/ps-trail ps))
+         (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (c1 (pt/ps-end-col ps)))
+           (vec (pl/p-quote (pl/p-sym (cat ":" (pt/ps-text ps)) l0 c0 l0 c1 "" "" nil nil)
+                            l0 c0 l0 c1 "" "" (pt/ps-lead ps) (pt/ps-trail ps))
                 (pt/ps-next ps) acc)))
         ((eq k 'squote)
          (let ((l0 (pt/ps-line ps)) (c0 (pt/ps-col ps)) (lead (pt/ps-lead ps)))

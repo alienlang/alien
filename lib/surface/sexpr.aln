@@ -4,7 +4,7 @@
 
 (module surface.sexpr
   (export parse-file parse-fragment valid-sexpr-p ast-exact-eq
-          sym-ascii-fold sym-needs-bar-p is-num-lit-p encode-sym encode-str encode-aln-str
+          sym-ascii-fold sym-needs-bar-p is-num-lit-p encode-sym encode-sym-folded encode-str encode-aln-str
           node-to-raw-aln snode-has-pragma-comment-p snode-has-interior-comment-p
           snode-depth collect-snode-syms
           snode-tag snode-val snode-raw snode-start snode-end
@@ -232,12 +232,15 @@
         (let ((esc (if (fx= (byte s e) 124) "\\|" "\\\\")))
           (push-bar-sym! (strbuf-push-str! sb1 esc) s (fx+ e 1) n)))))
 
+  ;; Encodes an already ASCII-folded symbol name as plain or |...| without re-running sym-ascii-fold.
+  (def encode-sym-folded ((f str)) -> str
+    (if (sym-needs-bar-folded-p f)
+      (strbuf-to-str (push-bar-sym! (strbuf-push-byte! (strbuf-new (fx+ (len f) 4)) 124) f 0 (len f)))
+      f))
+
   ;; Encodes a symbol name as plain or |...| after single-pass ASCII-folding (so "NIL" -> "|nil|").
   (def encode-sym ((s str)) -> str
-    (let ((f (sym-ascii-fold s)))
-      (if (sym-needs-bar-folded-p f)
-        (strbuf-to-str (push-bar-sym! (strbuf-push-byte! (strbuf-new (fx+ (len f) 4)) 124) f 0 (len f)))
-        f)))
+    (encode-sym-folded (sym-ascii-fold s)))
 
   ;; Pushes one .al-encoded byte into sb, using \xHH for control bytes < 32 or 127.
   (def- push-al-str-byte! ((sb !strbuf) (cc i64)) -> !strbuf
