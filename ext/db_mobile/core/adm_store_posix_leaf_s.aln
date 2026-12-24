@@ -578,3 +578,23 @@
   (if (!= prev -3) (return -6))
   (if (or (< fd 0) (and (> n 1) (= known 0))) (return (+ i 128)))
   (return (if (= n 1) i (+ i 64))))
+
+;; Vector parent walk: three (dev, ino) pairs for the edition, optional staging and previous directory.
+;; Reject managed ancestors (-1) before root equality (0), even at the last hop. Only 1 means ascend.
+(def adm_sp_s_ascend ((ids (slice u8 mut)) (stage i64) (d i64) (dev i64) (ino i64)) -> i64
+  (if (or (slice-null? ids) (< (len ids) 48) (u> d 4096)) (return -1))
+  (if (and (= dev (load-u64 ids 0)) (= ino (load-u64 ids 8))) (return -1))
+  (if (and (!= stage 0) (= dev (load-u64 ids 16)) (= ino (load-u64 ids 24))) (return -1))
+  (if (and (!= d 0) (= dev (load-u64 ids 32)) (= ino (load-u64 ids 40))) (return 0))
+  (if (= d 4096) (return -1))
+  (put-u64! ids 32 dev)
+  (put-u64! ids 40 ino)
+  (return 1))
+
+;; Stat fallback for a bounded read. Markers report cap + 1 on overflow, even for a negative stat size.
+;; Small engine reads publish a valid size on capacity failure but not for a corrupt or oversized file.
+(def adm_sp_s_read_stat ((marker i64) (reg i64) (sz i64) (max i64) (cap i64)) -> i64
+  (if (= reg 0) (return -6))
+  (if (!= marker 0) (return (if (u> sz cap) 1 0)))
+  (if (or (< sz 0) (u> sz max)) (return -6))
+  (return (if (u> sz cap) -11 0)))

@@ -10,7 +10,7 @@
   (import db_mobile.store :as st)
   (import result :as res)
   (export l-tables l-bridge-a l-bridge-b s-tables s-bridge s-wb z-tables z-bridge z-guard z-wb z-main z-leaf-mutants
-          z-c-mutants q-tables q-bridge q-guard q-wb q-leaf-mutants q-c-mutants w-lcg w-join l-csv)
+          z-c-mutants q-tables q-bridge q-guard q-trap-hooks q-wb q-leaf-mutants q-c-mutants w-lcg w-join l-csv)
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 12L: errno-policy and path-component tables (expected values from Alien models of the pre-W12L C ladders and
@@ -1216,7 +1216,7 @@
          "  if (rc == 0) rc = wb_w12z_log(st, tree);\n"
          "  return rc;\n}\n"))
 
-  ;; Slim W12Z to W14W whitebox main (after the whitebox prelude, z-wb, q-wb, h-wb, and n-wb) that the C adapter mutant
+  ;; Slim W12Z to W15D whitebox main (after the whitebox prelude, z-wb, q-wb, h-wb, and n-wb) that the C adapter mutant
   ;; gate rebuilds against each mutated adm_store_posix.c: a store rooted under argv[1], then wb_w12z, wb_w13c, wb_w13h,
   ;; and wb_w13s; prints one [PASS] or [FAIL] line.
   (def z-main () -> str
@@ -1230,12 +1230,14 @@
          "  if (rc == 0) rc = wb_w13c(&st, argv[1]);\n"
          "  if (rc == 0) rc = wb_w13h(&st, argv[1]);\n"
          "  if (rc == 0) rc = wb_w13s(&st, argv[1]);\n"
+         "  if (rc == 0) rc = wb_w15d_destroy(&st);\n"
+         "  if (rc == 0 && q_trapped) rc = 490; /* an Alien runtime trap anywhere fails the run */\n"
          "  adm_store_destroy(&st);\n"
          "  if (rc != 0) {\n"
-         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w check %d\\n\", rc);\n"
+         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d check %d\\n\", rc);\n"
          "    return 1;\n"
          "  }\n"
-         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w whitebox\\n\");\n"
+         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d whitebox\\n\");\n"
          "  return 0;\n}\n"))
 
   ;; Wave 12Z leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
@@ -1281,9 +1283,8 @@
           (vec "manifest.1 pinned without its scan bit" "(need & (32u << i))" "(need & (32u << (i & 2)))" "324")
           (vec "manifest-free pin accepted" "if (i == 2 && out->m0_fd < 0 && out->m1_fd < 0)"
                "if (i == 3 && out->m0_fd < 0 && out->m1_fd < 0)" "325")
-          (vec "vec probe pair misplaced" "(void)vec_ident(mv + 6, &st);" "(void)vec_ident(mv + 5, &st);" "334")
-          (vec "vec edition identity misplaced" "mv[0] = vec_ident(mv + 1, &st);" "mv[0] = vec_ident(mv + 4, &st);"
-               "331")
+          (vec "vec probe pair misplaced" "stage, d, st.st_dev, st.st_ino" "stage, d, st.st_ino, st.st_dev" "331")
+          (vec "vec edition identity misplaced" "cached ? h->ed_ino : st.st_ino" "cached ? h->ed_ino : 0" "331")
           (vec "flush_named skips the regular-file check" "(is_dir || (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)))"
                "(is_dir || fstat(fd, &st) == 0)" "343")
           (vec "flush_named opens files as dirs" "int fd = is_dir ? open_dir_nf(dirfd, name) : open_ro_nf(dirfd, name);"
@@ -1557,10 +1558,52 @@
          "  adm_store_reset_faults(st);\n"
          "  return rc;\n}\n"))
 
-  ;; W13C whitebox part 3b: on a bounded 72 KiB pthread stack (16 KiB guard) S4 create and S9 destroy refuse bad
-  ;; arguments with BAD_ARG instead of overflowing their frames, without an fd leak. Uninstrumented builds also trim the
-  ;; thread to a fixed 65 KiB budget, so the check holds the parent-sized frames independent of TLS and glibc overhead
-  ;; (a 4,736-byte AdmStoreHandle back on either frame faults); a forked child makes a SIGSEGV observable.
+  ;; Each Alien codec export adm_store_posix.c calls latches alien_last_error on return: the next export clears it, so
+  ;; a trap mapped to an :on-error status would otherwise pass as an ordinary result. q_stub_encode stops destroy at
+  ;; its name encode for the C frame-budget probe, whose stack is too small for the codec. adm_crc32c is a header
+  ;; inline, so it is latched at its callers; q_crc_trap makes the export under it trap once, with the CRC unchanged.
+  (def q-trap-hooks () -> str
+    (cat "#define adm_hc_crc32c_hw q_hc_crc32c_hw\n#include \"adm_store.h\"\n#include <stdio.h>\n"
+         "#undef adm_hc_crc32c_hw\n"
+         "extern uint32_t adm_hc_crc32c_hw(const uint8_t *data, int64_t len);\n"
+         "static int q_crc_trap;\n"
+         "uint32_t q_hc_crc32c_hw(const uint8_t *data, int64_t len) {\n"
+         "  uint32_t crc = adm_hc_crc32c_hw(data, len);\n"
+         "  if (q_crc_trap) {\n"
+         "    q_crc_trap = 0;\n"
+         "    (void)adm_hc_crc32c_hw(data, -1); /* a real bounds trap stays pending for the latch */\n"
+         "  }\n"
+         "  return crc;\n}\n"
+         "extern const char *adm_hc_alien_last_error(void);\n"
+         "static int q_trapped, q_stub_encode, q_stub_hits;\n"
+         "static void q_latch(void) {\n"
+         "  const char *e = adm_hc_alien_last_error();\n"
+         "  if (e == NULL) return;\n"
+         "  q_trapped = 1;\n"
+         "  printf(\"[TRAP] posix_leaf_s Alien runtime: %s\\n\", e);\n}\n"
+         "#define Q_L(x) __extension__({ __typeof__(x) q_r = (x); q_latch(); q_r; })\n"
+         "#define adm_encode_name(...) \\\n"
+         "  (q_stub_encode ? (q_stub_hits++, ADM_ERR_BAD_ARG) : Q_L(adm_encode_name(__VA_ARGS__)))\n"
+         "#define adm_admd_decode(...) Q_L(adm_admd_decode(__VA_ARGS__))\n"
+         "#define adm_admd_encode(...) Q_L(adm_admd_encode(__VA_ARGS__))\n"
+         "#define adm_admf_decode(...) Q_L(adm_admf_decode(__VA_ARGS__))\n"
+         "#define adm_admf_encode(...) Q_L(adm_admf_encode(__VA_ARGS__))\n"
+         "#define adm_admk_decode(...) Q_L(adm_admk_decode(__VA_ARGS__))\n"
+         "#define adm_admk_encode(...) Q_L(adm_admk_encode(__VA_ARGS__))\n"
+         "#define adm_admn_slot_header(...) Q_L(adm_admn_slot_header(__VA_ARGS__))\n"
+         "#define adm_admt_decode(...) Q_L(adm_admt_decode(__VA_ARGS__))\n"
+         "#define adm_admt_encode(...) Q_L(adm_admt_encode(__VA_ARGS__))\n"
+         "#define adm_durability_valid(...) Q_L(adm_durability_valid(__VA_ARGS__))\n"
+         "#define adm_crc32c(...) Q_L(adm_crc32c(__VA_ARGS__))\n"
+         "#define adm_hc_parse_mountinfo_class(...) Q_L(adm_hc_parse_mountinfo_class(__VA_ARGS__))\n"))
+
+  ;; W13C whitebox part 3b, on guarded pthreads in forked children (a SIGSEGV stays observable):
+  ;; (1) C frame budget, 72 KiB stack: S4 create and S9 destroy refuse without overflowing their frames or leaking an
+  ;; fd. Uninstrumented builds trim the thread to a fixed 65 KiB budget, so the check holds the parent-sized frames
+  ;; independent of TLS and glibc overhead (a 4,736-byte AdmStoreHandle back on either frame faults). Destroy stops at
+  ;; a stubbed name encode here: the codec traps with Stack overflow on this stack.
+  ;; (2) Full Alien codec, 192 KiB stack (wb_w15d_destroy, run last by both mains): destroy refuses an empty name and
+  ;; destroys a real edition, with no trap.
   (def- q-wb-stack () -> str
     (cat "#include <sys/wait.h>\n"
          "#if defined(__SANITIZE_ADDRESS__)\n"
@@ -1573,11 +1616,20 @@
          "#ifndef Q_STK_ASAN\n"
          "#define Q_STK_ASAN 0 /* ASan redzones grow frames: keep the plain 72 KiB stack only */\n"
          "#endif\n"
-         "typedef struct QStk { AdmStore *st; AdmStatus c, d; } QStk;\n"
-         "static void q_stk_calls(QStk *q) {\n"
+         "typedef struct QStk { AdmStore *st; const char *name; int budget; AdmStatus c, d; } QStk;\n"
+         "static void q_stk_budget(QStk *q) {\n"
          "  uint8_t m = ADM_DUR_MODE_NORMAL;\n"
          "  q->c = adm_store_create_edition(q->st, \"w13s\", m, ADM_DUR_CLASS_TERM, 1u, NULL, NULL, 0u);\n"
-         "  q->d = adm_store_destroy_name(q->st, \"\");\n}\n"
+         "  q_latch();\n"
+         "  q_stub_encode = 1;\n"
+         "  q->d = adm_store_destroy_name(q->st, q->name);\n"
+         "  q_stub_encode = 0;\n}\n"
+         "static void q_stk_codec(QStk *q) {\n"
+         "  q_latch(); /* no diagnostic may be pending on the fresh thread */\n"
+         "  q->c = adm_store_destroy_name(q->st, \"\");\n"
+         "  q_latch();\n"
+         "  q->d = adm_store_destroy_name(q->st, q->name);\n"
+         "  q_latch();\n}\n"
          "/* Bytes to skip so that 65 KiB of this thread's stack stays below the call (0 under ASan or if short). */\n"
          "static size_t q_stk_pad(const char *here) {\n"
          "  pthread_attr_t a;\n"
@@ -1589,33 +1641,62 @@
          "  size_t avail = (rc == 0) ? (size_t)((uintptr_t)here - (uintptr_t)lo) : 0u;\n"
          "  return (avail > 65u * 1024u) ? avail - 65u * 1024u : 0u;\n}\n"
          "static void *q_stk_run(void *p) {\n"
+         "  QStk *q = p;\n"
          "  char here = 0;\n"
-         "  size_t pad = q_stk_pad(&here);\n"
+         "  size_t pad = q->budget ? q_stk_pad(&here) : 0u;\n"
          "  volatile char gap[pad + 1u];\n"
          "  gap[0] = here;\n"
          "  gap[pad] = 0;\n"
-         "  q_stk_calls((QStk *)p);\n"
+         "  if (q->budget) q_stk_budget(q);\n"
+         "  else q_stk_codec(q);\n"
          "  return NULL;\n}\n"
-         "static int q_stk_child(AdmStore *st, int fds0) {\n"
+         "static int q_stk_child(QStk *q, int fds0) {\n"
          "  pthread_attr_t a;\n"
          "  pthread_t t;\n"
-         "  QStk q = { st, ADM_OK, ADM_OK };\n"
-         "  if (pthread_attr_init(&a) != 0 || pthread_attr_setstacksize(&a, 72 * 1024) != 0) return 3;\n"
+         "  size_t stack = (q->budget ? 72u : 192u) * 1024u;\n"
+         "  if (pthread_attr_init(&a) != 0 || pthread_attr_setstacksize(&a, stack) != 0) return 3;\n"
          "  if (pthread_attr_setguardsize(&a, 16 * 1024) != 0) return 3;\n"
-         "  if (pthread_create(&t, &a, q_stk_run, &q) != 0 || pthread_join(t, NULL) != 0) return 4;\n"
+         "  if (pthread_create(&t, &a, q_stk_run, q) != 0 || pthread_join(t, NULL) != 0) return 4;\n"
          "  (void)pthread_attr_destroy(&a);\n"
-         "  if (q.c != ADM_ERR_BAD_ARG || q.d != ADM_ERR_BAD_ARG) return 5;\n"
+         "  if (q_trapped) return 7; /* an Alien runtime trap is never an expected status */\n"
+         "  if (q->c != ADM_ERR_BAD_ARG || q->d != (q->budget ? ADM_ERR_BAD_ARG : ADM_OK)) return 5;\n"
+         "  if (q->budget && q_stub_hits != 1) return 8; /* destroy reached its name encode */\n"
          "  return (z_nfds() == fds0) ? 0 : 6;\n}\n"
-         "static int wb_w13c_stack(AdmStore *st) {\n"
+         "static int q_stk_fork(AdmStore *st, const char *name, int budget) {\n"
+         "  QStk q = { st, name, budget, ADM_OK, ADM_OK };\n"
          "  int fds0 = z_nfds();\n"
          "  fflush(stdout);\n"
          "  pid_t pid = (fds0 < 0) ? -1 : fork();\n"
-         "  if (pid == 0) _exit(q_stk_child(st, fds0));\n"
+         "  if (pid == 0) {\n"
+         "    int rc = q_stk_child(&q, fds0);\n"
+         "    fflush(stdout);\n"
+         "    _exit(rc);\n  }\n"
          "  int ws = 0;\n"
          "  if (pid < 0 || waitpid(pid, &ws, 0) != pid) return 482;\n"
          "  if (WIFSIGNALED(ws)) return 483; /* the bounded thread stack overflowed */\n"
-         "  if (!WIFEXITED(ws) || WEXITSTATUS(ws) != 0) return 484;\n"
-         "  return (z_nfds() == fds0) ? 0 : 485;\n}\n"))
+         "  if (!WIFEXITED(ws) || WEXITSTATUS(ws) != 0) {\n"
+         "    printf(\"q_stk budget=%d child status %d\\n\", budget, WIFEXITED(ws) ? WEXITSTATUS(ws) : -1);\n"
+         "    return 484;\n  }\n"
+         "  return (z_nfds() == fds0) ? 0 : 485;\n}\n"
+         "/* A real edition under a valid name: it exists, the 192 KiB thread destroys it, and it is gone. */\n"
+         "static int wb_w15d_destroy(AdmStore *st) {\n"
+         "  static const uint8_t g[8] = { 'g', 'e', 'n', 'e', 's', 'i', 's', 0 };\n"
+         "  AdmCreateFiles f = { g, 8u, g, 8u, g_qm0, sizeof(g_qm0) };\n"
+         "  char eid[ADM_EDITION_ID_BYTES + 1], enc[ADM_MAX_ENC_NAME_BYTES + 1], dir[1400], log[1500];\n"
+         "  adm_store_reset_faults(st);\n"
+         "  st->faults.override_class = ADM_DUR_CLASS_TERM;\n"
+         "  if (adm_encode_name(\"w15dstk\", enc, sizeof(enc)) != ADM_OK) return 486;\n"
+         "  if (adm_store_create_edition(st, \"w15dstk\", ADM_DUR_MODE_NORMAL, ADM_DUR_CLASS_TERM, 1u, &f, eid,\n"
+         "                               sizeof(eid)) != ADM_OK) return 487;\n"
+         "  snprintf(dir, sizeof(dir), \"%s/%s/ed-%s\", st->root_path, enc, eid);\n"
+         "  snprintf(log, sizeof(log), \"%s/log-1.adml\", dir);\n"
+         "  if (access(dir, F_OK) != 0 || access(log, F_OK) != 0) return 488;\n"
+         "  int rc = q_stk_fork(st, \"w15dstk\", 0);\n"
+         "  if (rc == 0 && (access(dir, F_OK) == 0 || errno != ENOENT)) rc = 489; /* the edition was removed */\n"
+         "  adm_store_reset_faults(st);\n"
+         "  return rc;\n}\n"
+         "static int wb_w13c_stack(AdmStore *st) {\n"
+         "  return q_stk_fork(st, \"\", 1);\n}\n"))
 
   ;; W13C whitebox part 4: walk_components_nofollow maps a missing component to NOT_FOUND, creates nested
   ;; components, and maps ENOTDIR on a creating walk to CORRUPT.
@@ -1841,5 +1922,7 @@
           (vec "a nested vec parent opens the whole path" "strndup(path, (size_t)pv[1])" "strdup(path)" "462")
           (vec "a missing ledger starts at 0" "log_seq, h->active_log_seq, size, 1)"
                "log_seq, h->active_log_seq, 0, 1)" "372")
-          (vec "a CORRUPT read reports the file size" "if (rc != ADM_ERR_CORRUPT) *size = st.st_size;"
-               "*size = st.st_size;" "481"))))
+          (vec "a CORRUPT read reports the file size" "if (size && rc != ADM_ERR_CORRUPT) *size = st.st_size;"
+               "if (size) *size = st.st_size;" "481")
+          (vec "a trap under adm_crc32c goes unnoticed" "adm_crc32c(lhdr, 96u)"
+               "adm_crc32c((q_crc_trap = 1, lhdr), 96u)" "484"))))
