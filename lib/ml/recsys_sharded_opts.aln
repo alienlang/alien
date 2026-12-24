@@ -48,9 +48,9 @@
   (def sharded-jagged-max-len ((lens (list i64))) -> i64 (_cu/list-max lens 0))
 
   ;; Validates jagged-lens entries in [0, 2^31-1] and total <= 2^31-1 in one zero-alloc pass, then checks cu_seqlens.
+  ;; @opt-hot
   (def- validate-jagged-lens-loop ((lens (list i64)) (cur (list i64)) (tot i64) (mx i64) (max-seq-len i64)) -> str
-    (if (null cur)
-      (let ((ve (pw/jagged-cu-seqlens-error lens tot mx)))
+    (if (null cur) (let ((ve (pw/jagged-cu-seqlens-error lens tot mx)))
         (cond
           ((not (equal ve "")) ve) ((fx<= tot 0) "jagged-lens total tokens must be > 0")
           ((fx<= mx 0) "jagged-lens max sequence length must be > 0")
@@ -73,6 +73,7 @@
         (t (validate-jagged-lens-loop lens lens 0 0 max-seq-len)))))
 
   ;; Narrows i64-vec[i..n) into !i32-vec, failing closed if any entry falls outside [0, 2^31 - 1].
+  ;; @opt-hot
   (def- narrow-i64-loop ((src i64-vec) (dst !i32-vec) (i i64) (n i64)) -> (pair sym any)
     (if (fx>= i n) (cons 'ok dst)
       (let ((x (i64-vec-ref src i)))
@@ -85,6 +86,7 @@
     (let ((n (i64-vec-len src))) (narrow-i64-loop src (i32-vec-make n 0) 0 n)))
 
   ;; Validates indices[p..end) are all in [0, rows) for local table t-idx.
+  ;; @opt-hot
   (def- csr-check-idx-range ((indices i32-vec) (p i64) (end i64) (rows i64) (t-idx i64)) -> str
     (if (fx>= p end) ""
       (let ((idx (i32-vec-ref indices p)))
@@ -93,6 +95,7 @@
           (csr-check-idx-range indices (fx+ p 1) end rows t-idx)))))
 
   ;; Validates CSR offsets[k..k+b-global) monotonicity and indices for one local table.
+  ;; @opt-hot
   (def- csr-check-table-bags ((offsets i32-vec) (indices i32-vec) (b i64) (b-global i64)
                               (bag-base i64) (rows i64) (t-idx i64) (nnz i64)) -> str
     (if (fx>= b b-global) ""
@@ -118,8 +121,7 @@
 
   ;; Pure fail-closed CSR validator for native i32 offsets/indices against (b-global, local-ts).
   (def sharded-csr-validate-i32 ((offsets i32-vec) (indices i32-vec) (b-global i64) (local-ts (list i64))) -> str
-    (let* ((t-local (length local-ts))
-           (olen (i32-vec-len offsets)) (nb (fx- olen 1)) (nnz (i32-vec-len indices))
+    (let* ((t-local (length local-ts)) (olen (i32-vec-len offsets)) (nb (fx- olen 1)) (nnz (i32-vec-len indices))
            (nb-ok (and (fx> olen 1)
                        (fx> t-local 0) (fx> b-global 0)
                        (if (and (fx<= b-global 1073741823) (fx<= t-local 1073741823))

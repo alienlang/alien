@@ -47,11 +47,11 @@
     (cache gb/GraphCache))
 
   ;; Validates every BucketPolicy in ps, returning "" if all are valid or the first error message.
+  ;; @opt-hot
   (def- policies-error ((ps (list gb/BucketPolicy)) (idx i64)) -> str
     (cond
       ((and (null ps) (fx= idx 0)) "policies must be non-empty")
-      ((null ps) "")
-      (t
+      ((null ps) "") (t
        (let ((e (gb/bucket-policy-error (car ps))))
          (if (not (equal e ""))
            (cat "policy[" (str idx) "]: " e)
@@ -63,10 +63,8 @@
       (cond
         ((equal name "") (cons 'err "graph-pool-create: name must be non-empty"))
         ((not (equal pe "")) (cons 'err (cat "graph-pool-create: " pe)))
-        (t
-         (let ((rc (gb/cache-create max-entries)))
-           (if (eq (car rc) 'err)
-             rc
+        (t (let ((rc (gb/cache-create max-entries)))
+           (if (eq (car rc) 'err) rc
              (cons 'ok (make-graphpool name policies (cdr rc)))))))))
 
   ;; Updates pool's cache field while preserving name and policies.
@@ -145,10 +143,10 @@
                     (commit-new-handle! pool c1 key h (cdr rr) free-fn))))))))))
 
   ;; Best-effort loop freeing every evicted entry, returning the first error if any else (ok . freed-count).
+  ;; @opt-hot
   (def- (free-entries-loop! !e) ((es (list gb/CacheEntry)) (free-fn (fn (any) (pair sym any) !e))
                                  (cnt i64) (first-err any)) -> (pair sym any) !e
-    (if (null es)
-      (if (null first-err) (cons 'ok cnt) first-err)
+    (if (null es) (if (null first-err) (cons 'ok cnt) first-err)
       (let* ((r (funcall free-fn (gb/cacheentry-val (car es))))
              (ne (if (and (null first-err) (eq (car r) 'err)) r first-err)))
         (free-entries-loop! (cdr es) free-fn (fx+ cnt 1) ne))))
@@ -156,8 +154,7 @@
   ;; Evicts every cached entry in pool and immediately frees all handles via free-fn.
   ;; Returns (ok . (cleared-pool . freed-count)) or (err . msg).
   (def (graph-pool-evict-all! !e) ((pool GraphPool) (free-fn (fn (any) (pair sym any) !e))) -> (pair sym any) !e
-    (let* ((cl (gb/cache-clear (graphpool-cache pool)))
-           (np (pool-with-cache pool (at cl 1)))
+    (let* ((cl (gb/cache-clear (graphpool-cache pool))) (np (pool-with-cache pool (at cl 1)))
            (rf (free-entries-loop! (at cl 0) free-fn 0 nil)))
       (if (eq (car rf) 'err) rf (cons 'ok (cons np (cdr rf))))))
 
@@ -194,6 +191,7 @@
       (t (cons 'err (cat "cuda-graph-pool: unsupported dtype " (str dt))))))
 
   ;; Converts an f32-vec to a list of f64.
+  ;; @opt-hot
   (def- f32v->list ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
     (if (fx>= i n) (reverse acc) (f32v->list v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
 
@@ -211,8 +209,7 @@
 
   ;; Frees a list of positive device handles (best-effort cleanup).
   (def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-    (if (null hs)
-      t
+    (if (null hs) t
       (let ((_r (if (fx> (car hs) 0) (rt/rt-free sess (car hs)) nil)))
         (free-hs! sess (cdr hs)))))
 

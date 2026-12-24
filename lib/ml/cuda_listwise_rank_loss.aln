@@ -464,36 +464,35 @@
       (error (cat who ": invalid dims/slices/scale B=" (str b) " L=" (str l)))))
 
   ;; Finds max score (NaN-propagating) and sum of labels over slate [base, base + slen).
+  ;; @opt-hot
   (def- ln-pass1-cpu ((scores f64-vec) (labels f64-vec) (base i64) (i i64) (slen i64)
                       (mx f64) (sy f64)) -> (pair f64 f64)
     (if (fx>= i slen) (cons mx sy)
       (let ((s (at scores (fx+ base i))) (y (at labels (fx+ base i))))
-        (ln-pass1-cpu scores labels base (fx+ i 1) slen
-                      (if (or (fx= i 0) (f64> s mx)) s (if (f64= s s) mx s)) (f64+ sy y)))))
+        (ln-pass1-cpu scores labels base (fx+ i 1) slen (if (or (fx= i 0) (f64> s mx)) s (if (f64= s s) mx s)) (f64+ sy y)))))
 
   ;; Computes Z = sum exp(s_i - m) and dot = sum y_i * (s_i - m) over [base, base + slen).
+  ;; @opt-hot
   (def- ln-pass2-cpu ((scores f64-vec) (labels f64-vec) (base i64) (i i64) (slen i64)
                       (mx f64) (z f64) (dot f64)) -> (pair f64 f64)
     (if (fx>= i slen) (cons z dot)
-      (let* ((d (f64- (at scores (fx+ base i)) mx))
-             (y (at labels (fx+ base i)))
+      (let* ((d (f64- (at scores (fx+ base i)) mx)) (y (at labels (fx+ base i)))
              (yd (if (f64= y 0.0) 0.0 (f64* y d))))
         (ln-pass2-cpu scores labels base (fx+ i 1) slen mx (f64+ z (mp/exp d)) (f64+ dot yd)))))
 
   ;; Writes ListNet analytic gradients for one slate into unique ds in place.
+  ;; @opt-hot
   (def- ln-pass3-cpu ((scores f64-vec) (labels f64-vec) (ds !f64-vec) (base i64) (i i64) (slen i64)
                       (mx f64) (sy f64) (inv-z f64) (scale f64)) -> !f64-vec
     (if (fx>= i slen) ds
-      (let* ((idx (fx+ base i))
-             (p (f64* (mp/exp (f64- (at scores idx) mx)) inv-z))
+      (let* ((idx (fx+ base i)) (p (f64* (mp/exp (f64- (at scores idx) mx)) inv-z))
              (g (f64* (f64- (f64* p sy) (at labels idx)) scale)))
         (ln-pass3-cpu scores labels (f64-vec-set ds idx g) base (fx+ i 1) slen mx sy inv-z scale))))
 
   ;; Evaluates ListNet forward + analytic backward over slates b in [bi, b) with zero COW.
   (def- ln-cpu-loop ((scores f64-vec) (labels f64-vec) (slens i64-vec) (b i64) (l i64) (scale f64)
                      (bi i64) (losses !f64-vec) (ds !f64-vec)) -> (pair f64-vec f64-vec)
-    (if (fx>= bi b)
-      (cons losses ds)
+    (if (fx>= bi b) (cons losses ds)
       (let ((slen (at slens bi))
             (base (fx* bi l)))
         (cond
@@ -530,6 +529,7 @@
       (cons (f64+ pos l1p) sig)))
 
   ;; Inner j-loop for LambdaRank item i over [0, slen), accumulating (cons loss_i grad_i).
+  ;; @opt-hot
   (def- lr-item-j ((scores f64-vec) (labels f64-vec) (base i64) (si f64) (yi f64)
                    (j i64) (slen i64) (sigma f64) (lo f64) (gr f64)) -> (pair f64 f64)
     (if (fx>= j slen) (cons lo gr)
@@ -541,8 +541,7 @@
                         (f64+ lo (f64* w (car pm))) (f64- gr (f64* (f64* w (cdr pm)) sigma)))))
           ((f64< yi yj)
            (let* ((w (f64- yj yi)) (pm (lr-pair-math (f64* sigma (f64- sj si)))))
-             (lr-item-j scores labels base si yi (fx+ j 1) slen sigma
-                        lo (f64+ gr (f64* (f64* w (cdr pm)) sigma)))))
+             (lr-item-j scores labels base si yi (fx+ j 1) slen sigma lo (f64+ gr (f64* (f64* w (cdr pm)) sigma)))))
           ((f64= yi yj) (lr-item-j scores labels base si yi (fx+ j 1) slen sigma lo gr))
           (t (let ((nan-d (f64- yi yj)))
                (lr-item-j scores labels base si yi (fx+ j 1) slen sigma (f64+ lo nan-d) (f64+ gr nan-d))))))))

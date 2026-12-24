@@ -501,8 +501,7 @@
   ;; Inner FP64 dot product for jagged-dense-bmm-ref at (t, b, n).
   (def- jd-dot ((jagged f32-vec) (dense f32-vec) (jb i64) (db i64) (k-dim i64) (n-dim i64) (n i64)
                 (k i64) (acc f64)) -> f64
-    (if (fx>= k k-dim)
-      acc
+    (if (fx>= k k-dim) acc
       (jd-dot jagged dense jb db k-dim n-dim n (fx+ k 1)
               (f64+ acc (f64* (f64 (at jagged (fx+ jb k)))
                               (f64 (at dense (fx+ db (fx+ (fx* k n-dim) n)))))))))
@@ -510,8 +509,7 @@
   ;; Fills all columns n = 0..n-dim-1 for token row tt in sequence b.
   (def- jd-row! ((jagged f32-vec) (dense f32-vec) (bias f32-vec) (has-bias bool) (b i64) (tt i64)
                  (k-dim i64) (n-dim i64) (n i64) (out !f32-vec)) -> !f32-vec
-    (if (fx>= n n-dim)
-      out
+    (if (fx>= n n-dim) out
       (let* ((base (if has-bias (f64 (at bias (fx+ (fx* b n-dim) n))) 0.0))
              (val (jd-dot jagged dense (fx* tt k-dim) (fx* (fx* b k-dim) n-dim) k-dim n-dim n 0 base))
              ((o1 !f32-vec) (put out (fx+ (fx* tt n-dim) n) val)))
@@ -520,23 +518,21 @@
   ;; Fills tokens [tt, seq-end) of sequence b.
   (def- jd-seq! ((jagged f32-vec) (dense f32-vec) (bias f32-vec) (has-bias bool) (b i64)
                  (tt i64) (seq-end i64) (k-dim i64) (n-dim i64) (out !f32-vec)) -> !f32-vec
-    (if (fx>= tt seq-end)
-      out
+    (if (fx>= tt seq-end) out
       (let (((o1 !f32-vec) (jd-row! jagged dense bias has-bias b tt k-dim n-dim 0 out)))
         (jd-seq! jagged dense bias has-bias b (fx+ tt 1) seq-end k-dim n-dim o1))))
 
   ;; Iterates batches b = 0..b-cnt-1 for jagged-dense-bmm-ref.
   (def- jd-batches! ((jagged f32-vec) (dense f32-vec) (bias f32-vec) (has-bias bool) (offsets i64-vec)
                      (b i64) (b-cnt i64) (k-dim i64) (n-dim i64) (out !f32-vec)) -> !f32-vec
-    (if (fx>= b b-cnt)
-      out
+    (if (fx>= b b-cnt) out
       (let (((o1 !f32-vec) (jd-seq! jagged dense bias has-bias b (at offsets b) (at offsets (fx+ b 1)) k-dim n-dim out)))
         (jd-batches! jagged dense bias has-bias offsets (fx+ b 1) b-cnt k-dim n-dim o1))))
 
   ;; Verifies CSR offsets are non-empty, start at >= 0, and are non-decreasing; returns total-l.
+  ;; @opt-hot
   (def- check-csr-offsets ((who str) (offsets i64-vec) (i i64) (prev i64) (n i64)) -> i64
-    (if (fx>= i n)
-      prev
+    (if (fx>= i n) prev
       (let ((cur (at offsets i)))
         (if (fx< cur prev)
           (error (cat who ": non-monotonic CSR offsets"))
@@ -568,8 +564,7 @@
   ;; Inner FP64 reduction over t in [tt, seq-end) for jagged-jagged-bmm-ref at (b, d1, d2).
   (def- jj-dot ((a f32-vec) (b-in f32-vec) (tt i64) (seq-end i64) (d1-dim i64) (d2-dim i64)
                 (d1 i64) (d2 i64) (acc f64)) -> f64
-    (if (fx>= tt seq-end)
-      acc
+    (if (fx>= tt seq-end) acc
       (jj-dot a b-in (fx+ tt 1) seq-end d1-dim d2-dim d1 d2
               (f64+ acc (f64* (f64 (at a (fx+ (fx* tt d1-dim) d1)))
                               (f64 (at b-in (fx+ (fx* tt d2-dim) d2))))))))
@@ -587,8 +582,7 @@
   ;; Iterates batches b = 0..b-cnt-1 for jagged-jagged-bmm-ref.
   (def- jj-batches! ((a f32-vec) (b-in f32-vec) (offsets i64-vec) (b i64) (b-cnt i64)
                      (d1-dim i64) (d2-dim i64) (out !f32-vec)) -> !f32-vec
-    (if (fx>= b b-cnt)
-      out
+    (if (fx>= b b-cnt) out
       (let (((o1 !f32-vec) (jj-batch! a b-in (at offsets b) (at offsets (fx+ b 1))
                                       (fx* (fx* b d1-dim) d2-dim) d1-dim d2-dim 0 0 out)))
         (jj-batches! a b-in offsets (fx+ b 1) b-cnt d1-dim d2-dim o1))))
