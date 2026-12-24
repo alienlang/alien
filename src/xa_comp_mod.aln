@@ -2903,3 +2903,49 @@
     (let* ((cands (xa-air-pcall-cands fns nil))
            (pmap (if (null cands) (map) (xa-air-pcall-prune cands (xa-air-pcall-lfp cands (map) 12) (map)))))
       (if (fx= (map-len pmap) 0) fns (xa-air-pcall-run-fns fns pmap dk nil)))))
+
+;; True when scalar AIR guard kind `gk` provably satisfies `mode` (`'nopair` or `'noflt`).
+(def- xa-air-m4b-scalar-gk-ok-p (gk mode)
+  (cond
+    ((not (stringp gk)) nil)
+    ((eq mode 'nopair) (and (not (equal gk "pair")) (not (equal gk "list"))))
+    ((eq mode 'noflt)
+     (not (null (xa-str-in gk "fix" "int" "bigint" "string" "symbol" "pid" "slice" "strbuf"
+                           "ext-bytes" "mut-bytes" "closure" "i64-vec" "i32-vec" "u8-vec" "raw-i64-struct"))))
+    (t nil)))
+
+;; True when every union member descriptor in `ds` satisfies `mode`.
+(def- xa-air-m4b-guard-list-ok-p (ds mode)
+  (cond
+    ((null ds) t)
+    ((xa-air-m4b-guard-desc-ok-p (car ds) mode) (xa-air-m4b-guard-list-ok-p (cdr ds) mode))
+    (t nil)))
+
+;; True when enforced AIR struct/union guard descriptor `d` (from `xa-air-l-cmod-struct-ret-guard`) provably
+;; satisfies `mode` (`'nopair` or `'noflt`); fails closed to `nil` on unknown/container-with-float kinds.
+(def- xa-air-m4b-guard-desc-ok-p (d mode)
+  (cond
+    ((stringp d) (xa-air-m4b-scalar-gk-ok-p d mode))
+    ((not (pairp d)) nil)
+    ((eq (car d) 'opt) (xa-air-m4b-guard-desc-ok-p (nth 1 d) mode))
+    ((eq (car d) 'or) (and (pairp (cdr d)) (xa-air-m4b-guard-list-ok-p (cdr d) mode)))
+    ((or (eq (car d) 'symlit) (eq (car d) 'raw-i64-struct)) t)
+    ((eq (car d) 'tvec)
+     (if (eq mode 'noflt) (not (null (xa-str-in (nth 1 d) "i64-vec" "i32-vec" "u8-vec"))) t))
+    ((or (eq (car d) 'rec) (eq (car d) 'pvec) (eq (car d) 'tup)
+         (eq (car d) 'struct) (eq (car d) 'adt) (eq (car d) 'raw-f64-struct))
+     (not (eq mode 'noflt)))
+    (t nil)))
+
+;; True when `xa-air-l-cmod-build-def` emits an enforced runtime guard for type `tc` that provably satisfies `mode`.
+;; When `param-p` is true, also requires `xa-air-l-cmod-struct-guard-expr` to synthesize a guard for struct descriptors.
+(def- xa-air-m4b-tc-enforced-ok-p (tc cmod mode param-p allowbig)
+  (let ((sg (xa-air-l-cmod-struct-ret-guard tc cmod)))
+    (cond
+      ((and (not (null sg))
+            (or (not param-p) (stringp sg) (not (null (xa-air-l-cmod-struct-guard-expr 'p tc cmod)))))
+       (xa-air-m4b-guard-desc-ok-p sg mode))
+      (t
+       (let* ((ts (xa-air-l-cmod-type-sym-name tc allowbig))
+              (gk (if (null ts) nil (xa-air-l-cmod-guard-kind-str ts))))
+         (if (null gk) nil (xa-air-m4b-scalar-gk-ok-p gk mode)))))))
