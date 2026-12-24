@@ -112,7 +112,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private static final int DEFAULT_FONT_SIZE_Q4 = 14 * 16;
     private static final AtomicLong NEXT_BACKEND_INSTANCE_GEN = new AtomicLong(1L);
 
-    private static final int ASSET_CACHE_MAX_BYTES = 24 * 1024 * 1024;
     private static final int ASSET_PREFETCH_LOOKAHEAD = 6;
     private static final int ASSET_NEGATIVE_CACHE_CAP = 512;
     private static final String[] ASSET_EXTS = new String[] { ".jpg", ".png", ".webp" };
@@ -148,13 +147,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private final java.util.IdentityHashMap<View, NodeRecord> viewToNode = new java.util.IdentityHashMap<>();
     private final HashMap<Key, Integer> committedImageRefCounts = new HashMap<>();
     private final Object assetCacheLock = new Object();
-    private static int computeAssetCacheBytes() {
-        return (int) TextMeasureCache.colorMathOp(2, Runtime.getRuntime().maxMemory(), 0);
-    }
 
     /** Byte-bounded bitmap cache (up to 24 MiB, scaled to process heap) capping scroll PSS cleanly. */
     private final LruCache<String, CachedBitmap> assetBitmapCache =
-        new LruCache<String, CachedBitmap>(computeAssetCacheBytes()) {
+        new LruCache<String, CachedBitmap>(
+                (int) TextMeasureCache.colorMathOp(2, Runtime.getRuntime().maxMemory(), 0)) {
             @Override
             protected int sizeOf(String key, CachedBitmap value) {
                 return (value != null) ? value.byteCount : 1;
@@ -421,19 +418,15 @@ public final class AndroidViewBackend implements AlienViewBackend {
     /** Trim cached bitmaps, pooled views, and measure caches in response to onTrimMemory(level). */
     public void onTrimMemory(int level) {
         checkUiThread();
+        long plan = TextMeasureCache.scalarOp(6, 11, level, 0, 0, 0);
+        if (plan == 256) return;
+        if (plan != 257 && plan != 258) throw new UnsatisfiedLinkError("Invalid SDK trim plan");
+        boolean clear = plan == 258;
         synchronized (assetCacheLock) {
-            if (level >= 40) {
-                assetBitmapCache.evictAll();
-            } else if (level >= 15) {
-                assetBitmapCache.trimToSize(assetBitmapCache.maxSize() / 2);
-            }
+            if (clear) assetBitmapCache.evictAll();
+            else assetBitmapCache.trimToSize(assetBitmapCache.maxSize() / 2);
         }
-        if (level >= 40) {
-            clearViewPools();
-        } else if (level >= 15) {
-            viewPool.trimHalf();
-            measureTextCache.clear();
-        }
+        trimViewPools(clear);
     }
 
     /** Shut down background image workers and release all resources on Activity destroy. */
@@ -459,7 +452,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         pendingAssetNodes.clear();
         tintedChromeNodes.clear();
-        clearViewPools();
+        trimViewPools(true);
         modalPresenter.cancelNavTransitionOverlay();
         imageLoader.tearDown();
     }
@@ -580,7 +573,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                                  java.util.IdentityHashMap<View, Boolean> visited) {
         int oldId = rec.chromeRoleId();
         int otherTinted = (tintedChromeNodes.size() > (tintedChromeNodes.contains(nodeId) ? 1 : 0)) ? 1 : 0;
-        int tr = TextMeasureCache.chromeTransition(oldId, newId, otherTinted);
+        int tr = (int) TextMeasureCache.scalarOp(5, oldId, newId, otherTinted, 0, 0);
         if ((tr & 1) != 0) {
             AndroidViewChromeStyle.clearM3ChildTints(rec.view, viewToNode);
         }
@@ -640,10 +633,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
-    private void clearViewPools() {
-        viewPool.clear();
+    private void trimViewPools(boolean clear) {
+        viewPool.trim(clear);
         measureTextCache.clear();
-        drawableIdCache.clear();
+        if (clear) drawableIdCache.clear();
     }
 
     /** Mount a view with its kind-specific callbacks and a fresh record incarnation. */
@@ -2057,7 +2050,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         nodes.clear();
         viewToNode.clear();
         committedImageRefCounts.clear();
-        clearViewPools();
+        trimViewPools(true);
         activeRootId = 0L;
     }
 
