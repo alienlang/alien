@@ -1,0 +1,256 @@
+#!/usr/bin/env alien-run
+;; Check arena lifetime barriers in optimized AIR and in native and Wasm execution.
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (find-qemu find-js-rt run-cmd run-rc-combined))
+
+;; The inlined length is first needed after the bounds check inside the arena, but returned after exit.
+(def- copy-source () -> str
+  (format-program
+    '((def payload-bytes () -> i64 36864)
+      (def- copy-frame ((p i64) (flag i64)) -> i64 !ffi
+        (if (fx<= p 0) -1
+          (let* ((seed (if (fx= flag 0) (u8-vec-make 16 1) (u8-vec-make 16 2)))
+                 (n (payload-bytes)))
+            (with-arena
+              (let ((buf (u8-vec-make n (u8-vec-ref seed 0))))
+                (ffi-write-bytes p n buf)))
+            n)))
+      (def- frames ((p i64) (i i64) (acc i64)) -> i64 !ffi
+        (if (fx= i 0) acc
+          (let* ((flag (fxand i 1)) (n (copy-frame p flag)) (bytes (ffi-read-bytes p 36864)))
+            (if (and (fx= n 36864) (fx= (u8-vec-ref bytes 0) (fx+ 1 flag))
+                     (fx= (u8-vec-ref bytes 36863) (fx+ 1 flag)))
+              (frames p (fx- i 1) (fx+ acc n)) -1)))))))
+
+;; Force nested evacuation, loop-invariant allocations and distinct objects in successive arenas.
+(def- region-source () -> str
+  (format-program
+    '((def- regions ((i i64) (k i64) (acc i64)) -> i64
+        (if (fx= i 0) acc
+          (let* ((x (with-arena
+                      (let ((v (u8-vec-make 64 k)))
+                        (with-arena (u8-vec-make 64 (fx+ (u8-vec-ref v 0) 1))))))
+                 (y (with-arena (u8-vec-make 64 k)))
+                 (z (with-arena (u8-vec-make 64 k))))
+            (if (or (eq y z) (not (fx= (u8-vec-ref y i) k))) -1
+              (regions (fx- i 1) k (fx+ acc (fx+ (u8-vec-ref x i) (u8-vec-ref z i))))))))
+      (def main () -> i64 !ffi
+        (let* ((p (ffi-alloc-buf 36864)) (a (frames p 8 0)) (b (regions 32 7 0)))
+          (ffi-free-buf p 36864) (fx+ (fx+ a b) (fx+ (len (branch-count)) (len (loop-count)))))))))
+
+;; An unboxed loop count is boxed for a use inside the arena and again for one after it: on two paths, then in a loop.
+(def- count-source () -> str
+  (format-program
+    '((def- count-list ((xs (list i64)) (acc i64)) -> i64 (if (pairp xs) (count-list (cdr xs) (fx+ acc 1)) acc))
+      (def- iota ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (iota (fx- n 1) (cons n acc))))
+      (def- branch-count () -> str
+        (let* ((c (count-list (iota 250 nil) 0))
+               (r (with-arena (let ((xs (iota (fxand c 63) nil))) (if (pairp xs) (cons c (car xs)) (cons nil c))))))
+          (cat (str c) ":" (str r))))
+      (def- loop-count () -> str
+        (let* ((c (count-list (iota 250 nil) 0)) (r (with-arena (let ((xs (iota 2000 nil))) (count-list xs 0)))))
+          (cat (str c) ":" (str r)))))))
+
+;; Keep the C entry point live even when the driver could specialize its calls.
+(def- exports () -> str
+  (cat "(export-c \"check_frames\" main () -> i32 :on-error -1)\n"
+       "(export-c \"copy_frame\" copy-frame ((p i32) (flag i32)) -> i32 :on-error -1)\n"))
+
+;; A failed compiler or child must never be mistaken for a successful checksum.
+(def- checked ((argv (list str))) -> str !exec
+  (let ((r (run-cmd argv)))
+    (if (car r) (cdr r) (error (cat (str argv) ": " (cdr r))))))
+
+;; Instantiate a library without a launcher; the WASI build also imports the preview1 host calls.
+(def- wasm-command ((node str) (path str)) -> (list str)
+  (list node "-e"
+    (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
+         "const w=new (require('node:wasi').WASI)({version:'preview1'});"
+         "const i=new WebAssembly.Instance(m,w.getImportObject());console.log(i.exports.check_frames());") path))
+
+;; Compile the exported copy path for every target and execute the same workload on all four.
+;; The CLI rejects --verify-ir at -O0, so that profile is an execution oracle only.
+(def- exercise ((dir str) (target str) (opt str) (qemu str) (node str)) -> i64 (!exec !io)
+  (let* ((wasm (string-eq-at target 0 "wasm32")) (obj (cat dir "/frame.o")) (elf (cat dir "/frame"))
+         (args (append (list "./build/alien" "--strict-types" "--target" target opt)
+                 (if (equal opt "-O0") nil (list "--verify-ir"))))
+         (label (cat target " " opt)))
+    (checked (append args (list "--lib" "--file" (cat dir "/lib.aln") "--out-obj" obj)))
+    (if wasm nil (checked (append args (list "--file" (cat dir "/run.aln") "--out-elf" elf))))
+    (let* ((cmd (cond (wasm (wasm-command node obj))
+                      ((equal target "aarch64-linux") (list qemu elf "--call" "main"))
+                      (t (list elf "--call" "main"))))
+           (out (checked cmd)))
+      ;; Eight copies, 32 pairs of evacuated bytes, "250:(250 . 1)" and "250:2000": 8 * 36864 + 32 * (8 + 7) + 13 + 8.
+      (if (not (equal out "295413")) (error (cat label " checksum: " out)) (print (cat "PASS " label))))
+    0))
+
+;; Ensure invariant allocations and the copy remain inside the corresponding barriers, not just value-equivalent.
+(def- ordered ((air str) (pos i64) (tokens (list str))) -> bool
+  (if (null tokens) t
+    (let ((p (string-find air (car tokens) pos)))
+      (if (fx< p 0) (error (cat "Missing or misplaced AIR: " (car tokens)))
+        (ordered air (fx+ p (len (car tokens))) (cdr tokens))))))
+
+;; Check the actual optimized instruction order and make sure a stale val is still rejected by the verifier.
+(def- check-air ((dir str)) -> bool (!fs !exec)
+  (let* ((out (cat dir "/out.air")) (bad (cat dir "/bad.air")))
+    (checked (list "./build/alien" "-O2" "--emit-air-l" "--file" (cat dir "/run.aln") "--out" out))
+    (ordered (read-file out) 0
+      '("(func copy-frame " "(h.const (i 36864))" "(h.arena.enter)" "rt_b_u8_vec_make" "rt_ffi_write_bytes" "(h.arena.exit "
+        "(func regions " "(h.arena.enter)" "rt_b_u8_vec_make" "(h.arena.enter)" "rt_b_u8_vec_make" "(h.arena.exit " "(h.arena.exit "
+        "(h.arena.enter)" "rt_b_u8_vec_make" "(h.arena.exit " "(h.arena.enter)" "rt_b_u8_vec_make" "(h.arena.exit "))
+    (write-file bad (cat "(air-module test (func check () -> (val) (attrs (effects read write alloc move hp trap div noreturn)) "
+                         "(block entry () (h.arena.enter) (= (inside val) (h.const (i 7)) (facts fix)) "
+                         "(= (out val) (h.arena.exit inside)) (ret inside))))"))
+    (let ((r (checked (list "./build/alien-compiler" "--call" "xa-air-verify-str" "--file-arg" bad))))
+      (if (fx< (string-find r "Use of killed arena val inside after h.arena.exit" 0) 0) (error r) t))))
+
+;; One outer arena around `n` sibling arenas, each evaluating `body` with a value `q` that outlives them all.
+(def- siblings ((body str) (n i64)) -> str
+  (cat "(def- f (c a b) (with-arena (let ((q (if c a b))) (progn" (s/repeat (cat " (with-arena " body ")") n)
+       " q))))\n(def main () (car (f t (cons 7 1) (cons 8 2))))\n"))
+
+;; Bytes the compiler allocates for `args`: a repeatable measure of its work that needs no timer.
+(def- alloc-bytes ((args (list str))) -> i64 !exec
+  (let* ((r (run-rc-combined (append (cons "./build/alien-compiler" args) (list "--gc-stats"))))
+         (out (cdr r)) (p (string-find out "ALLOC_BYTES=" 0)))
+    (if (or (not (fx= (car r) 0)) (fx< p 0)) (error (cat (str args) ": " out))
+      (string-to-number (substring out (fx+ p 12) (string-find out " " p))))))
+
+;; Work to compile `n` siblings at -O2, paired with the work to verify their optimized AIR.
+(def- sibling-cost ((dir str) (body str) (n i64)) -> (pair i64 i64) (!fs !exec)
+  (let* ((src (cat dir "/many.aln")) (air (cat dir "/many.air")))
+    (write-file src (siblings body n))
+    (checked (list "./build/alien" "-O2" "--emit-air-l" "--file" src "--out" air))
+    (cons (alloc-bytes (list "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" src "--out-elf" (cat dir "/many")))
+          (alloc-bytes (list "--call" "xa-air-verify-str" "--file-arg" air)))))
+
+;; For 4x the arenas, -O2 must cost under 4.5x and the verifier under `most`x. Rescanning live vals at every exit costs
+;; the verifier 7x on straight-line code, and 38x with branches, where other checks alone cost it almost 10x.
+(def- check-scaling ((dir str) (name str) (body str) (n i64) (most i64)) -> i64 (!fs !io !exec)
+  (let* ((a (sibling-cost dir body n)) (b (sibling-cost dir body (fx* 4 n)))
+         (note (cat name " arenas, " (str n) " to " (str (fx* 4 n)) ": " (str a) " to " (str b) " bytes")))
+    (if (or (fx> (fx* 2 (car b)) (fx* 9 (car a))) (fx> (cdr b) (fx* most (cdr a)))) (error note)
+      (progn (print (cat "PASS " note)) 0))))
+
+;; A function `f` of `blocks`, whose entry opens an arena and defines `a` in it.
+(def- arena-module ((blocks str)) -> str
+  (cat "(air-module m (func f ((c b1) (v val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn)) "
+       "(block e ((c b1) (v val)) (h.arena.enter) (= (a val) (h.cons v v)) " blocks ")))\n"))
+
+;; Blocks `b<i>` up to `b<n>`, each branching to the blocks at offsets `d` and `e`, in that order.
+(def- branches ((i i64) (n i64) (d i64) (e i64) (acc (list str))) -> str
+  (if (fx>= i n) (s/join-nonempty (reverse acc) "")
+    (branches (fx+ i 1) n d e (cons (cat "(block b" (str i) " () (br c b" (str (fx+ i d)) " b" (str (fx+ i e)) ")) ") acc))))
+
+;; Joins that overlap in a chain, `b0` to `b<n>`. The arena is the first one on some paths and a new one on others, so each
+;; join in turn has to replace the region it inherits. The last block uses `last` inside the arena.
+(def- staggered ((n i64) (last str)) -> str
+  (arena-module (cat "(br c alt b0)) (block alt () (= (r val) (h.arena.exit v)) (h.arena.enter) (jump b1)) "
+                  (branches 0 (fx- n 1) 2 1 nil) "(block b" (str (fx- n 1)) " () (jump b" (str n) ")) (block b" (str n)
+                  " () (= (z val) (h.arena.exit " last ")) (ret z)")))
+
+;; Loops nested `n` deep, each block branching one step on or one step back. The innermost leaves the arena and enters a
+;; new one, which every enclosing loop header has to account for.
+(def- nested-loops ((n i64) (last str)) -> str
+  (arena-module (cat "(jump b0)) (block b0 () (br c b1 b1)) " (branches 1 n 1 -1 nil) "(block b" (str n)
+                  " () (= (r val) (h.arena.exit v)) (h.arena.enter) (br c b" (str (fx- n 1))
+                  " x)) (block x () (= (z val) (h.arena.exit " last ")) (ret z)")))
+
+;; Levels `i` to `n` of nested loops that each open one more arena: `b<i>` enters it, and `u<i+1>` leaves it and loops.
+(def- levels ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (s/join-nonempty (reverse acc) "")
+    (let* ((b (str i)) (u (str (fx+ i 1))))
+      (levels (fx+ i 1) n
+        (cons (cat "(block b" b " () (h.arena.enter) (jump b" u ")) (block u" u " () (= (r" u " val) (h.arena.exit v)) (br c b" b " u" b ")) ") acc)))))
+
+;; Loops nested `n` deep whose arenas nest with them. The outermost replaces the outer arena, so `last` in its header is a
+;; val of the first one on entry only.
+(def- deep-loops ((n i64) (last str)) -> str
+  (arena-module (cat "(jump top)) (block top () (= (y val) (h.cons " last " v)) (jump b0)) " (levels 0 n nil) "(block b" (str n)
+                  " () (jump u" (str n) ")) (block u0 () (= (r val) (h.arena.exit v)) (h.arena.enter) (br c top x)) "
+                  "(block x () (= (z val) (h.arena.exit v)) (ret z)")))
+
+;; Blocks `b<i>` up to `b<n>`, each leaving in the middle through an h.case and defining a val on either side of it.
+(def- cases ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (s/join-nonempty (reverse acc) "")
+    (let* ((b (str i)) (next (str (fx+ i 1))))
+      (cases (fx+ i 1) n
+        (cons (cat "(block b" b " () (= (d" b " val) (h.cons v v)) (h.case v (foo (b" next ")) (default (x))) (= (w" b " val) (h.cons d" b
+                " v)) (jump b" next ")) ") acc)))))
+
+;; A chain of `n` blocks that each dispatch in the middle. The last one leaves the arena and returns `last`.
+(def- case-chain ((n i64) (last str)) -> str
+  (arena-module (cat "(jump b0)) " (cases 0 n nil) "(block x () (= (y val) (h.arena.exit v)) (ret y)) (block b" (str n)
+                  " () (= (z val) (h.arena.exit v)) (ret " last ")")))
+
+;; What the verifier says about the AIR text `air`.
+(def- verify ((dir str) (air str)) -> str (!fs !exec)
+  (progn (write-file (cat dir "/check.air") air)
+    (checked (list "./build/alien-compiler" "--call" "xa-air-verify-str" "--file-arg" (cat dir "/check.air")))))
+
+;; Verifying 1024 blocks or levels must take under 5x the bytes of 256 and under `most`. Starting over at each join takes
+;; 1155 MB, scanning a whole loop again for each arena it holds 689 MB.
+(def- check-growth ((dir str) (name str) (make any) (most i64)) -> i64 (!fs !io !exec)
+  (let* ((cost (lambda ((n i64)) -> i64
+                 (progn (write-file (cat dir "/check.air") (funcall make n "v"))
+                   (alloc-bytes (list "--call" "xa-air-verify-str" "--file-arg" (cat dir "/check.air"))))))
+         (a (cost 256)) (b (cost 1024)) (note (cat name ", 256 to 1024: " (str a) " to " (str b) " bytes")))
+    (cond
+      ((or (fx> b (fx* 5 a)) (fx> b most)) (error note))
+      ((fx< (string-find (verify dir (funcall make 8 "v")) "(t nil)" 0) 0) (error (cat name " rejected")))
+      ((fx< (string-find (verify dir (funcall make 8 "a")) "Use of killed arena val a" 0) 0) (error (cat name " accept a dead val")))
+      (t (progn (print (cat "PASS " note)) 0)))))
+
+;; A dead val must be rejected when it arrives through an h.case arm, and a live one accepted.
+(def- check-case ((dir str)) -> i64 (!fs !io !exec)
+  (let* ((arm (lambda ((x str)) -> str
+                (verify dir (arena-module (cat "(= (r val) (h.case v (foo (j " x ")) (default (j v)))) (jump (j v))) "
+                                            "(block j ((p val)) (= (z val) (h.arena.exit v)) (ret p)")))))
+         (good (arm "v")) (bad (arm "a")))
+    (cond ((fx< (string-find good "(t nil)" 0) 0) (error good))
+          ((fx< (string-find bad "Use of killed arena val p after h.arena.exit" 0) 0) (error bad))
+          (t (progn (print "PASS h.case arms") 0)))))
+
+;; An arm may use a val defined before the h.case, which the evaluator then returns, but not one defined after it.
+(def- check-dispatch ((dir str)) -> i64 (!fs !io !exec)
+  (let* ((air (cat dir "/check.air")) (def-a "(= (a val) (h.cons v v)) ")
+         (prog (lambda ((before str) (after str)) -> str
+                   (cat "(air-module m (func f ((v val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn)) "
+                     "(block e ((v val)) " before "(h.case v (foo (j)) (default (k))) " after "(jump (k))) "
+                     "(block j () (ret a)) (block k () (ret v))))\n")))
+         (bad (verify dir (prog "" def-a))) (good (verify dir (prog def-a "")))
+         (out (checked (list "./build/alien-air-eval" "--file" air "--call" "f" "--args" "(foo)"))))
+    (cond ((fx< (string-find bad "SSA dominance violation: use of a " 0) 0) (error bad))
+          ((fx< (string-find good "(t nil)" 0) 0) (error good))
+          ((not (equal out "(foo . foo)")) (error (cat "h.case arm returned " out)))
+          (t (progn (print "PASS h.case dominance") 0)))))
+
+;; Iterate the full Cartesian product, reusing only the scratch directory.
+(def- matrix ((dir str) (opts (list str)) (targets (list str)) (qemu str) (node str)) -> i64 (!io !exec)
+  (cond
+    ((null opts) 0)
+    ((null targets) (matrix dir (cdr opts) '("x86-64-linux" "aarch64-linux" "wasm32-web" "wasm32-wasi") qemu node))
+    (t (progn (exercise dir (car targets) (car opts) qemu node) (matrix dir opts (cdr targets) qemu node)))))
+
+;; Run the full matrix with isolated scratch files, failing closed on missing execution tools.
+(def xa-cli-main () -> i64 (!fs !io !exec !try)
+  (let ((qemu (find-qemu)) (node (find-js-rt "NODE" "node")))
+    (if (or (null qemu) (null node)) (error "qemu-aarch64 and Node.js are required")
+      (sh/with-temp-dir "arena-barrier"
+        (lambda ((dir str)) -> i64
+          (let ((src (cat (copy-source) "\n" (count-source) "\n" (region-source) "\n")))
+            (write-file (cat dir "/run.aln") src)
+            (write-file (cat dir "/lib.aln") (cat src (exports))))
+          (check-air dir)
+          (check-scaling dir "straight-line" "(cons q 1)" 256 5)
+          (check-scaling dir "branching" "(if c (cons q 1) (cons 1 q))" 64 12)
+          (check-growth dir "staggered joins" staggered 25000000)
+          (check-growth dir "nested loops" nested-loops 25000000)
+          (check-growth dir "nested loops with nested arenas" deep-loops 50000000)
+          (check-growth dir "h.case chain" case-chain 50000000)
+          (check-case dir)
+          (check-dispatch dir)
+          (matrix dir '("-O0" "-O1" "-O2" "-Os") '("x86-64-linux" "aarch64-linux" "wasm32-web" "wasm32-wasi") qemu node))))))

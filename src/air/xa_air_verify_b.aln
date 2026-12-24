@@ -1,15 +1,8 @@
 ;;; xa_air_verify_b.aln: AIR region, heap-ptr/young/WB, Rule P1/alloc, and consume-on-reuse dataflow checks (Stage-0)
 
 ;;; ============================================================================
-;;; Section 5: LIFO Regions (Catch/Arena Stack), Late Handler Uses & Arena Kill
+;;; Section 5: LIFO Regions (Catch/Arena Stack), Mid-Block Dominance & Arena Kill
 ;;; ============================================================================
-
-;; Counts the number of active arena frames currently nested on a LIFO region stack.
-(def- xa-air-v-stack-arena-depth (rstk acc)
-  (cond
-    ((null rstk) acc)
-    ((eq (car rstk) 'arena) (xa-air-v-stack-arena-depth (cdr rstk) (fx+ acc 1)))
-    (t (xa-air-v-stack-arena-depth (cdr rstk) acc))))
 
 ;; Returns the innermost active (catch hid blk idx) frame on a LIFO region stack, or nil.
 (def xa-air-v-stack-catch-frame (rstk)
@@ -18,77 +11,8 @@
     ((and (pairp (car rstk)) (eq (car (car rstk)) 'catch)) (car rstk))
     (t (xa-air-v-stack-catch-frame (cdr rstk)))))
 
-;; Returns the arena nesting depth strictly below the innermost active catch frame on `rstk`.
-(def- xa-air-v-stack-catch-arena-depth (rstk)
-  (cond
-    ((null rstk) 0)
-    ((and (pairp (car rstk)) (eq (car (car rstk)) 'catch)) (xa-air-v-stack-arena-depth (cdr rstk) 0))
-    (t (xa-air-v-stack-catch-arena-depth (cdr rstk)))))
-
-;; Rejects handler uses of SSA values defined in the same block at or after the h.catch.enter site.
-(def- xa-air-v-check-late-catch-vars (vars ce-blk ce-idx valtbl fn-name blk-name src errs)
-  (if (null vars)
-    errs
-    (let* ((vn (car vars)) (ve (xa-air-v-val-entry vn valtbl)))
-      (if (null ve)
-        (xa-air-v-check-late-catch-vars (cdr vars) ce-blk ce-idx valtbl fn-name blk-name src errs)
-        (let ((def-blk (nth 3 ve)) (def-idx (nth 4 ve)))
-          (if (and (fx= def-blk ce-blk) (fx>= def-idx ce-idx))
-            (xa-air-v-check-late-catch-vars (cdr vars) ce-blk ce-idx valtbl fn-name blk-name src
-              (xa-air-v-push-err errs fn-name blk-name src
-                (cat "Catch handler uses value " (cat (str vn) " defined after h.catch.enter"))))
-            (xa-air-v-check-late-catch-vars (cdr vars) ce-blk ce-idx valtbl fn-name blk-name src errs)))))))
-
-;; Audits all instruction and terminator uses in a handler block for post-h.catch.enter definitions.
-(def- xa-air-v-check-late-handler-blk (hblk ce-blk ce-idx valtbl fn-name errs)
-  (let* ((bname (xa-air-blk-name hblk))
-         (insts (xa-air-blk-insts hblk))
-         (n (xa-air-v-ninsts insts))
-         (e1 (xa-air-v-check-late-handler-insts insts 0 n ce-blk ce-idx valtbl fn-name bname errs))
-         (term (xa-air-blk-term hblk)))
-    (if (null term)
-      e1
-      (xa-air-v-check-late-catch-vars (xa-air-v-term-vars term) ce-blk ce-idx valtbl fn-name bname (xa-air-term-src term) e1))))
-
-;; Checks all instructions in a handler-reachable block for illegal late-catch variable uses.
-(def- xa-air-v-check-late-handler-insts (insts i n ce-blk ce-idx valtbl fn-name blk-name errs)
-  (if (fx>= i n)
-    errs
-    (let ((inst (xa-air-v-inst-at insts i)))
-      (xa-air-v-check-late-handler-insts insts (fx+ i 1) n ce-blk ce-idx valtbl fn-name blk-name
-        (xa-air-v-check-late-catch-vars (xa-air-v-inst-vars inst) ce-blk ce-idx valtbl fn-name blk-name
-          (xa-air-inst-src inst) errs)))))
-
-;; Enqueues unvisited successor blocks onto a traversal worklist while updating the visited set.
-(def- xa-air-v-push-unvisited (succs wl visited)
-  (if (null succs)
-    (cons wl visited)
-    (let ((s (car succs)))
-      (if (xa-sb-has-p s visited)
-        (xa-air-v-push-unvisited (cdr succs) wl visited)
-        (xa-air-v-push-unvisited (cdr succs) (cons s wl) (xa-sb-put s t visited))))))
-
-;; Worklist traversal checking all blocks reachable from a catch handler for post-h.catch.enter uses.
-(def- xa-air-v-check-late-handler-wl (wl visited ce-blk ce-idx blocks succs-m valtbl fn-name errs)
-  (if (null wl)
-    errs
-    (let* ((bid (car wl))
-           (rem (cdr wl))
-           (blk (xa-air-v-blk-at blocks bid))
-           (e1 (xa-air-v-check-late-handler-blk blk ce-blk ce-idx valtbl fn-name errs))
-           (succs (xa-sb-get-val bid succs-m))
-           (pr (xa-air-v-push-unvisited succs rem visited)))
-      (xa-air-v-check-late-handler-wl (car pr) (cdr pr) ce-blk ce-idx blocks succs-m valtbl fn-name e1))))
-
-;; Initiates handler reachability checking (excluding re-entry to the catch block) for late variable uses.
-(def- xa-air-v-check-late-handler-reach (hid ce-blk ce-idx blocks succs-m valtbl fn-name errs)
-  (if (fx= hid ce-blk)
-    errs
-    (let ((vis (xa-sb-put hid t (xa-sb-put ce-blk t (map)))))
-      (xa-air-v-check-late-handler-wl (list hid) vis ce-blk ce-idx blocks succs-m valtbl fn-name errs))))
-
 ;; Abstractly executes catch/arena enter and exit ops on the LIFO region stack, flagging non-LIFO mismatches.
-(def- xa-air-v-step-region-insts (insts i n b rstk blocks blkidx succs-m valtbl fn-name blk-name errs handler-targets)
+(def- xa-air-v-step-region-insts (insts i n b rstk blkidx fn-name blk-name errs handler-targets)
   (if (fx>= i n)
     (list rstk errs (reverse handler-targets))
     (let* ((inst (xa-air-v-inst-at insts i))
@@ -100,30 +24,28 @@
         ((or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter"))
          (let* ((hes (xa-air-v-inst-handler-edges-args (xa-air-inst-args inst) blkidx nil))
                 (hid (if (pairp hes) (car (car hes)) nil))
-                (e1 (cond
-                      ((null hid) errs)
-                      ((null succs-m)
-                       (xa-air-v-check-late-handler-blk (xa-air-v-blk-at blocks hid) b i valtbl fn-name errs))
-                      (t (xa-air-v-check-late-handler-reach hid b i blocks succs-m valtbl fn-name errs))))
-                (nht (if (null hid) handler-targets (cons (list hid rstk) handler-targets)))
+                (nht (if (null hid) handler-targets (cons (list (list hid) rstk) handler-targets)))
                 (nr (cons (list 'catch hid b i) rstk)))
-           (xa-air-v-step-region-insts insts (fx+ i 1) n b nr blocks blkidx succs-m valtbl fn-name blk-name e1 nht)))
+           (xa-air-v-step-region-insts insts (fx+ i 1) n b nr blkidx fn-name blk-name errs nht)))
         ((or (not (fx= (fxand flags 256) 0)) (equal opstr "h.catch.exit"))
          (if (or (null rstk) (not (and (pairp (car rstk)) (eq (car (car rstk)) 'catch))))
-           (xa-air-v-step-region-insts insts (fx+ i 1) n b rstk blocks blkidx succs-m valtbl fn-name blk-name
+           (xa-air-v-step-region-insts insts (fx+ i 1) n b rstk blkidx fn-name blk-name
              (xa-air-v-push-err errs fn-name blk-name src "h.catch.exit without matching active catch frame (non-LIFO)")
              handler-targets)
-           (xa-air-v-step-region-insts insts (fx+ i 1) n b (cdr rstk) blocks blkidx succs-m valtbl fn-name blk-name errs handler-targets)))
+           (xa-air-v-step-region-insts insts (fx+ i 1) n b (cdr rstk) blkidx fn-name blk-name errs handler-targets)))
         ((or (not (fx= (fxand flags 32) 0)) (equal opstr "h.arena.enter"))
-         (xa-air-v-step-region-insts insts (fx+ i 1) n b (cons 'arena rstk) blocks blkidx succs-m valtbl fn-name blk-name errs handler-targets))
+         (xa-air-v-step-region-insts insts (fx+ i 1) n b (cons 'arena rstk) blkidx fn-name blk-name errs handler-targets))
         ((or (not (fx= (fxand flags 64) 0)) (equal opstr "h.arena.exit"))
          (if (or (null rstk) (not (eq (car rstk) 'arena)))
-           (xa-air-v-step-region-insts insts (fx+ i 1) n b rstk blocks blkidx succs-m valtbl fn-name blk-name
+           (xa-air-v-step-region-insts insts (fx+ i 1) n b rstk blkidx fn-name blk-name
              (xa-air-v-push-err errs fn-name blk-name src "h.arena.exit without matching active arena frame (non-LIFO)")
              handler-targets)
-           (xa-air-v-step-region-insts insts (fx+ i 1) n b (cdr rstk) blocks blkidx succs-m valtbl fn-name blk-name errs handler-targets)))
+           (xa-air-v-step-region-insts insts (fx+ i 1) n b (cdr rstk) blkidx fn-name blk-name errs handler-targets)))
         (t
-         (xa-air-v-step-region-insts insts (fx+ i 1) n b rstk blocks blkidx succs-m valtbl fn-name blk-name errs handler-targets))))))
+         (xa-air-v-step-region-insts insts (fx+ i 1) n b rstk blkidx fn-name blk-name errs
+           (if (not (equal opstr "h.case")) handler-targets
+             (cons (list (xa-air-v-edges-to-succs (xa-air-v-term-edges-loop (xa-air-inst-args inst) blkidx nil) nil) rstk)
+               handler-targets))))))))
 
 ;; Propagates an exit region stack to successor blocks and flags stack mismatches at CFG merge points.
 (def- xa-air-v-prop-rstack-targets (targets rstk blocks rstack-m wl in-wl fn-name src errs)
@@ -143,16 +65,16 @@
              (xa-air-v-push-err errs fn-name tbname src
                (cat "Region stack mismatch at merge block " (str tbname))))))))))
 
-;; Propagates the pre-catch region stack to each h.catch.enter handler target.
+;; Propagates the region stack at each h.catch.enter and h.case to its targets.
 (def- xa-air-v-prop-rstack-handlers (hlist blocks rstack-m wl in-wl fn-name errs)
   (if (null hlist)
     (list rstack-m wl in-wl errs)
     (let* ((h (car hlist))
-           (res (xa-air-v-prop-rstack-targets (list (car h)) (nth 1 h) blocks rstack-m wl in-wl fn-name nil errs)))
+           (res (xa-air-v-prop-rstack-targets (car h) (nth 1 h) blocks rstack-m wl in-wl fn-name nil errs)))
       (xa-air-v-prop-rstack-handlers (cdr hlist) blocks (car res) (nth 1 res) (nth 2 res) fn-name (nth 3 res)))))
 
 ;; Worklist pass verifying consistent LIFO catch/arena stacks across reachable blocks and empty stacks on exit.
-(def- xa-air-v-region-depth-loop (wl in-wl blocks blkidx succs-m valtbl rstack-m fn-name errs)
+(def- xa-air-v-region-depth-loop (wl in-wl blocks blkidx rstack-m fn-name errs)
   (if (null wl)
     (cons rstack-m errs)
     (let* ((b (car wl))
@@ -163,7 +85,7 @@
            (blk (xa-air-v-blk-at blocks b))
            (bname (xa-air-blk-name blk))
            (insts (xa-air-blk-insts blk))
-           (sres (xa-air-v-step-region-insts insts 0 (xa-air-v-ninsts insts) b rstk blocks blkidx succs-m valtbl fn-name bname errs nil))
+           (sres (xa-air-v-step-region-insts insts 0 (xa-air-v-ninsts insts) b rstk blkidx fn-name bname errs nil))
            (orstk (car sres))
            (e1 (nth 1 sres))
            (htargets (nth 2 sres))
@@ -188,249 +110,249 @@
            (pres1 (xa-air-v-prop-rstack-targets tsuccs orstk blocks rstack-m rem-wl rem-iwl fn-name
                     (if (null term) nil (xa-air-term-src term)) e2))
            (pres2 (xa-air-v-prop-rstack-handlers htargets blocks (car pres1) (nth 1 pres1) (nth 2 pres1) fn-name (nth 3 pres1))))
-      (xa-air-v-region-depth-loop (nth 1 pres2) (nth 2 pres2) blocks blkidx succs-m valtbl (car pres2) fn-name (nth 3 pres2)))))
+      (xa-air-v-region-depth-loop (nth 1 pres2) (nth 2 pres2) blocks blkidx (car pres2) fn-name (nth 3 pres2)))))
 
-;; Moves arena-allocated SSA values deeper than the new arena depth from live avals into the killed set.
-(def- xa-air-v-kill-arena-above (vnames avals killed new-ad)
-  (if (null vnames)
-    (cons avals killed)
-    (let* ((vn (car vnames)) (ad (xa-sb-get-val vn avals)))
-      (if (and (not (null ad)) (fx> ad new-ad))
-        (xa-air-v-kill-arena-above (cdr vnames) (xa-air-v-set-del vn avals) (xa-sb-put vn t killed) new-ad)
-        (xa-air-v-kill-arena-above (cdr vnames) avals killed new-ad)))))
+;; Mid-block control flow. An instruction with targets ends a node of the split CFG, so control only leaves a node from its
+;; end. Block `b` starts with node `b`. The parts after each such instruction take ids from the number of blocks up.
 
-;; Records newly defined val destinations at the current arena depth and clears them from the killed set.
-(def- xa-air-v-add-arena-dsts (dsts ad avals killed)
-  (if (null dsts)
-    (cons avals killed)
-    (let* ((d (car dsts))
-           (nm (xa-air-v-dst-name d))
-           (ty (xa-air-v-param-type d))
-           (k2 (xa-air-v-set-del nm killed))
-           (a2 (if (and (fx> ad 0) (xa-air-v-type-is-p ty "val")) (xa-sb-put nm ad avals) avals)))
-      (xa-air-v-add-arena-dsts (cdr dsts) ad a2 k2))))
+;; Classifies an instruction: 1 enters an arena, 2 leaves one, 3 has targets of its own, 0 is anything else.
+(def- xa-air-v-arena-op (inst) -> i64
+  (let ((op (str (xa-air-inst-op inst))))
+    (cond ((not (string-eq-at op 0 "h.")) 0) ((equal op "h.arena.enter") 1) ((equal op "h.arena.exit") 2)
+          ((or (equal op "h.catch.enter") (equal op "h.case")) 3) (t 0))))
 
-;; Reports verifier errors whenever an instruction or terminator references an arena val killed by h.arena.exit.
-(def- xa-air-v-check-killed-vars (vars killed emit-p fn-name blk-name src errs)
-  (if (or (null emit-p) (null vars))
+;; Records that node `v` defines `dsts`.
+(def- xa-air-v-late-dsts (dsts v late)
+  (if (null dsts) late (xa-air-v-late-dsts (cdr dsts) v (xa-sb-put (xa-air-v-dst-name (car dsts)) v late))))
+
+;; Splits block `b` from instruction `i` on, in node `v` at arena depth `d`, where `low` is the least depth `v` exits to.
+;; Returns `(succs lows late n)`: successors, least exit depths, the node of each val defined after the first split of its
+;; block, and the next free id. What an instruction with targets returns is only defined in the node after it.
+(def- xa-air-v-split-insts (blk i b v d low blkidx succs lows late n)
+  (let* ((insts (xa-air-blk-insts blk)) (term (xa-air-blk-term blk)) (end (fx>= i (xa-air-v-ninsts insts)))
+         (inst (if end nil (xa-air-v-inst-at insts i))) (k (if end 3 (xa-air-v-arena-op inst))) (w (if (fx= k 3) n v))
+         (late1 (if (or end (fx= w b)) late (xa-air-v-late-dsts (xa-air-inst-dsts inst) w late))))
+    (if (not (fx= k 3))
+      (let ((d1 (cond ((fx= k 1) (fx+ d 1)) ((and (fx= k 2) (fx> d 0)) (fx- d 1)) (t d))))
+        (xa-air-v-split-insts blk (fx+ i 1) b v d1 (if (and (fx= k 2) (or (null low) (fx< d1 low))) d1 low) blkidx succs lows late1 n))
+      (let* ((args (cond ((not end) (xa-air-inst-args inst)) ((null term) nil) (t (xa-air-term-args term))))
+             (ss (xa-air-v-edges-to-succs (xa-air-v-term-edges-loop args blkidx nil) nil))
+             (sm (xa-sb-put v (if end ss (cons n ss)) succs)) (lm (if (null low) lows (xa-sb-put v low lows))))
+        (if end (list sm lm late n) (xa-air-v-split-insts blk (fx+ i 1) b n d nil blkidx sm lm late1 (fx+ n 1)))))))
+
+;; Maps each node to its predecessors in the split CFG: `v` for each of `ss`, then those of the nodes `rpo`.
+(def- xa-air-v-split-preds (v ss rpo succs (m !map)) -> !map
+  (cond ((pairp ss) (xa-air-v-split-preds v (cdr ss) rpo succs (put m (car ss) (cons v (get m (car ss))))))
+        ((null rpo) m) (t (xa-air-v-split-preds (car rpo) (get succs (car rpo)) (cdr rpo) succs m))))
+
+;; Counts the arenas in a verified region stack.
+(def- xa-air-v-arena-depth (rstk d)
+  (if (null rstk) d (xa-air-v-arena-depth (cdr rstk) (if (eq (car rstk) 'arena) (fx+ d 1) d))))
+
+;; Splits the blocks that are keys of `bm`, whose values may be region stacks. Returns `(split rpo preds idom)`.
+(def- xa-air-v-split-doms (blocks nb blkidx bm)
+  (let* ((g (map-fold (lambda (g b s)
+                        (xa-air-v-split-insts (xa-air-v-blk-at blocks b) 0 b b (if (pairp s) (xa-air-v-arena-depth s 0) 0) nil blkidx
+                          (car g) (nth 1 g) (nth 2 g) (nth 3 g)))
+              (list (map) (map) nil nb) bm))
+         (rpo (xa-air-v-dfs-rpo-loop (list (cons 0 (get (car g) 0))) (xa-sb-put 0 t (map)) nil (car g)))
+         (preds (xa-air-v-split-preds 0 nil rpo (car g) (map))))
+    (list g rpo preds (xa-air-opt-idom-s-run rpo preds nil))))
+
+;; Checks SSA dominance where instructions have targets: a target only sees the vals defined before that instruction.
+(def xa-air-v-check-dom-split (blocks nb blkidx rpo-num valtbl htargets-m fn-name errs)
+  (let* ((r (xa-air-v-split-doms blocks nb blkidx rpo-num)) (g (car r)))
+    (xa-air-v-check-dom-nodes blocks 0 nb (nth 3 g) rpo-num valtbl (nth 2 g) (nth 3 r) htargets-m fn-name errs)))
+
+;; Arena lifetimes. A region is `(depth . id)`, and a region stack is nil or `(region . outer)` with the deepest region
+;; first. One entry stands for every depth down to the next, so cutting a stack or adding any number of new regions is a
+;; single step. A val is alive while its region is on the stack, so an exit costs nothing. A block starts with the stack of
+;; its immediate dominator, but any region that some path in between leaves is replaced by a new one. Blocks are visited
+;; once. SSA dominance rules out leaving and re-entering a region between a def and its use without passing the def again.
+
+;; Returns the depth of stack `s`.
+(def- xa-air-v-arena-top (s) (if (null s) 0 (car (car s))))
+
+;; Drops the regions of `s` deeper than `d`.
+(def- xa-air-v-arena-outer (s d)
+  (cond ((fx<= (xa-air-v-arena-top s) d) s) ((fx>= (xa-air-v-arena-top (cdr s)) d) (xa-air-v-arena-outer (cdr s) d))
+        (t (cons (cons d (cdr (car s))) (cdr s)))))
+
+;; Adds new regions to `s` up to depth `d`.
+(def- xa-air-v-arena-grow (s d) (if (fx>= (xa-air-v-arena-top s) d) s (cons (cons d (list d)) s)))
+
+;; Records the region of every val defined inside an arena.
+(def- xa-air-v-add-arena-dsts (dsts s fm)
+  (cond
+    ((or (null s) (null dsts)) fm)
+    ((xa-air-v-type-is-p (xa-air-v-param-type (car dsts)) "val")
+     (xa-air-v-add-arena-dsts (cdr dsts) s (xa-sb-put (xa-air-v-dst-name (car dsts)) (car s) fm)))
+    (t (xa-air-v-add-arena-dsts (cdr dsts) s fm))))
+
+;; Reports each used val whose region is no longer on the stack `s`.
+(def- xa-air-v-check-killed-vars (vars s fm fn-name blk-name src errs)
+  (if (null vars)
     errs
-    (let ((vn (car vars)))
-      (if (not (xa-sb-has-p vn killed))
-        (xa-air-v-check-killed-vars (cdr vars) killed emit-p fn-name blk-name src errs)
-        (xa-air-v-check-killed-vars (cdr vars) killed emit-p fn-name blk-name src
+    (let* ((vn (car vars)) (f (xa-sb-get-val vn fm)) (o (if (null f) nil (xa-air-v-arena-outer s (car f)))))
+      (xa-air-v-check-killed-vars (cdr vars) s fm fn-name blk-name src
+        (if (or (null f) (and (fx= (xa-air-v-arena-top o) (car f)) (eq (cdr (car o)) (cdr f)))) errs
           (xa-air-v-push-err errs fn-name blk-name src
             (cat "Use of killed arena val " (cat (str vn) " after h.arena.exit"))))))))
 
-;; Steps arena-lifetime tracking across a block, killing values on h.arena.exit and collecting handler snapshots.
-(def- xa-air-v-step-arena-insts (insts i n rstk avals killed ordered-vars blkidx emit-p fn-name blk-name errs handler-outs)
+;; Steps the region stack across a block. Returns `(stack val-regions errs outs)`, with one `(edges . stack)` in `outs`
+;; per instruction with targets, last first, and checks uses when `emit-p`.
+(def- xa-air-v-step-arena-insts (insts i n s fm blkidx emit-p fn-name blk-name errs outs)
   (if (fx>= i n)
-    (list rstk avals killed errs handler-outs)
+    (list s fm errs outs)
     (let* ((inst (xa-air-v-inst-at insts i))
-           (op (xa-air-inst-op inst))
-           (opstr (str op))
-           (flags (xa-air-v-op-flags (xa-air-op-info op)))
-           (dsts (xa-air-inst-dsts inst))
-           (src (xa-air-inst-src inst))
-           (ad (xa-air-v-stack-arena-depth rstk 0))
-           (e1 (xa-air-v-check-killed-vars (xa-air-v-inst-vars inst) killed emit-p fn-name blk-name src errs))
-           (cf (xa-air-v-stack-catch-frame rstk))
-           (nh1 (if (and (not (null cf)) (not (null (nth 1 cf))) (xa-air-v-any-call-op-p opstr))
-                  (let* ((hid (nth 1 cf))
-                         (h-ad (xa-air-v-stack-catch-arena-depth rstk))
-                         (akeys (if (or (null avals) (fx= (map-len avals) 0)) nil (map-keys avals)))
-                         (kres (xa-air-v-kill-arena-above akeys avals killed h-ad)))
-                    (cons (list (list (list hid nil t)) (car kres) (cdr kres)) handler-outs))
-                  handler-outs)))
-      (cond
-        ((or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter"))
-         (let* ((hedges (xa-air-v-inst-handler-edges-args (xa-air-inst-args inst) blkidx nil))
-                (akeys (if (or (null avals) (fx= (map-len avals) 0)) nil (map-keys avals)))
-                (res (xa-air-v-kill-arena-above akeys avals killed ad))
-                (hout (list hedges (car res) (cdr res)))
-                (dk (xa-air-v-add-arena-dsts dsts ad avals killed))
-                (hid (if (pairp hedges) (car (car hedges)) nil))
-                (nr (cons (list 'catch hid 0 0) rstk)))
-           (xa-air-v-step-arena-insts insts (fx+ i 1) n nr (car dk) (cdr dk) ordered-vars blkidx emit-p fn-name blk-name e1
-             (cons hout nh1))))
-        ((or (not (fx= (fxand flags 256) 0)) (equal opstr "h.catch.exit"))
-         (let* ((nr (if (and (pairp rstk) (pairp (car rstk)) (eq (car (car rstk)) 'catch)) (cdr rstk) rstk))
-                (nad (xa-air-v-stack-arena-depth nr 0))
-                (dk (xa-air-v-add-arena-dsts dsts nad avals killed)))
-           (xa-air-v-step-arena-insts insts (fx+ i 1) n nr (car dk) (cdr dk)
-             ordered-vars blkidx emit-p fn-name blk-name e1 nh1)))
-        ((or (not (fx= (fxand flags 32) 0)) (equal opstr "h.arena.enter"))
-         (let* ((nr (cons 'arena rstk))
-                (nad (fx+ ad 1))
-                (dk (xa-air-v-add-arena-dsts dsts nad avals killed)))
-           (xa-air-v-step-arena-insts insts (fx+ i 1) n nr (car dk) (cdr dk)
-             ordered-vars blkidx emit-p fn-name blk-name e1 nh1)))
-        ((or (not (fx= (fxand flags 64) 0)) (equal opstr "h.arena.exit"))
-         (let* ((nr (if (and (pairp rstk) (eq (car rstk) 'arena)) (cdr rstk) rstk))
-                (nad (xa-air-v-stack-arena-depth nr 0))
-                (akeys (if (or (null avals) (fx= (map-len avals) 0)) nil (map-keys avals)))
-                (kres (xa-air-v-kill-arena-above akeys avals killed nad))
-                (dk (xa-air-v-add-arena-dsts dsts nad (car kres) (cdr kres))))
-           (xa-air-v-step-arena-insts insts (fx+ i 1) n nr (car dk) (cdr dk)
-             ordered-vars blkidx emit-p fn-name blk-name e1 nh1)))
-        (t
-         (let ((dk (xa-air-v-add-arena-dsts dsts ad avals killed)))
-           (xa-air-v-step-arena-insts insts (fx+ i 1) n rstk (car dk) (cdr dk)
-             ordered-vars blkidx emit-p fn-name blk-name e1 nh1)))))))
+           (k (xa-air-v-arena-op inst)) (d (xa-air-v-arena-top s))
+           (s1 (cond ((fx= k 1) (xa-air-v-arena-grow s (fx+ d 1))) ((and (fx= k 2) (fx> d 0)) (xa-air-v-arena-outer s (fx- d 1))) (t s))))
+      (xa-air-v-step-arena-insts insts (fx+ i 1) n s1 (xa-air-v-add-arena-dsts (xa-air-inst-dsts inst) s1 fm) blkidx
+        emit-p fn-name blk-name
+        (if emit-p (xa-air-v-check-killed-vars (xa-air-v-inst-vars inst) s fm fn-name blk-name (xa-air-inst-src inst) errs) errs)
+        (if (fx= k 3) (cons (cons (xa-air-v-term-edges-loop (xa-air-inst-args inst) blkidx nil) s) outs) outs)))))
 
-;; Joins two arena-depth maps at a merge point by taking the maximum (deepest) arena depth per value.
-(def- xa-air-v-merge-arena-vals-loop (keys m1 m2 acc)
-  (if (null keys)
-    acc
-    (let* ((k (car keys)) (v1 (xa-sb-get-val k m1)) (v2 (xa-sb-get-val k m2)))
-      (cond
-        ((and (null v1) (null v2)) (xa-air-v-merge-arena-vals-loop (cdr keys) m1 m2 acc))
-        ((null v1) (xa-air-v-merge-arena-vals-loop (cdr keys) m1 m2 (xa-sb-put k v2 acc)))
-        ((null v2) (xa-air-v-merge-arena-vals-loop (cdr keys) m1 m2 (xa-sb-put k v1 acc)))
-        (t
-         (let ((v (if (fx>= v1 v2) v1 v2)))
-           (xa-air-v-merge-arena-vals-loop (cdr keys) m1 m2 (xa-sb-put k v acc))))))))
+;; Records which val params of `tb` each edge argument feeds.
+(def- xa-air-v-arena-feeds (args ps tb feeds)
+  (if (or (null args) (null ps))
+    feeds
+    (let ((a (car args)))
+      (xa-air-v-arena-feeds (cdr args) (cdr ps) tb
+        (if (and (eq (xa-air-v-op-tag a) 'var) (xa-air-v-type-is-p (xa-air-v-param-type (car ps)) "val"))
+          (let ((vn (xa-air-v-op-arg1 a)))
+            (xa-sb-put vn (cons (cons (xa-air-v-param-name (car ps)) tb) (xa-sb-get-val vn feeds)) feeds))
+          feeds)))))
 
-;; Checks key-by-key depth equality between two arena-value depth maps of equal size.
-(def- xa-air-v-arena-vals-eq-loop (keys m1 m2)
-  (if (null keys)
-    t
-    (let* ((k (car keys)) (v1 (xa-sb-get-val k m1)) (v2 (xa-sb-get-val k m2)))
-      (cond
-        ((and (null v1) (null v2)) (xa-air-v-arena-vals-eq-loop (cdr keys) m1 m2))
-        ((or (null v1) (null v2)) nil)
-        ((fx= v1 v2) (xa-air-v-arena-vals-eq-loop (cdr keys) m1 m2))
-        (t nil)))))
+;; Adds the edges of `outs` to `feeds` and maps each node of a block, from `v` on, to the stack it ends with. Returns
+;; `(out . feeds)`. The first successor of a split node is the next part of its block.
+(def- xa-air-v-arena-push-outs (outs v succs blocks out feeds)
+  (cond
+    ((null outs) (cons out feeds))
+    ((null (car (car outs)))
+     (xa-air-v-arena-push-outs (cdr outs) (if (null (cdr outs)) v (car (get succs v))) succs blocks (xa-sb-put v (cdr (car outs)) out) feeds))
+    (t (let* ((edges (car (car outs))) (tb (car (car edges))))
+         (xa-air-v-arena-push-outs (cons (cons (cdr edges) (cdr (car outs))) (cdr outs)) v succs blocks out
+           (xa-air-v-arena-feeds (nth 1 (car edges)) (xa-air-blk-params (xa-air-v-blk-at blocks tb)) tb feeds))))))
 
-;; Tests whether two arena-value depth maps are identical for dataflow fixpoint convergence.
-(def- xa-air-v-arena-vals-eq-p (m1 m2 ordered-vars)
-  (let ((n1 (if (null m1) 0 (map-len m1))) (n2 (if (null m2) 0 (map-len m2))))
-    (cond ((not (fx= n1 n2)) nil) ((fx= n1 0) t) (t (xa-air-v-arena-vals-eq-loop (map-keys m1) m1 m2)))))
+;; Queues `x` in the heap `wl` with priority `k`, least first.
+(def- xa-air-v-arena-queue (wl k x) (xa-air-v-pq-merge wl (vec k x nil nil) nil))
 
-;; Transfers arena-depth and killed status from edge arguments to a successor block's parameters.
-(def- xa-air-v-arena-edge-params (arg-ops params tb-ad aout kout aacc kacc)
-  (if (or (null arg-ops) (null params))
-    (cons aacc kacc)
-    (let* ((aop (car arg-ops))
-           (bp (car params))
-           (bnm (xa-air-v-param-name bp))
-           (bty (xa-air-v-param-type bp)))
-      (if (eq (xa-air-v-op-tag aop) 'var)
-        (let* ((anm (xa-air-v-op-arg1 aop))
-               (k2 (if (not (xa-sb-has-p anm kout)) kacc (xa-sb-put bnm t kacc)))
-               (ad (xa-sb-get-val anm aout))
-               (a2 (if (and (xa-air-v-type-is-p bty "val") (not (null ad)))
-                     (xa-sb-put bnm ad aacc)
-                     aacc)))
-          (xa-air-v-arena-edge-params (cdr arg-ops) (cdr params) tb-ad aout kout a2 k2))
-        (xa-air-v-arena-edge-params (cdr arg-ops) (cdr params) tb-ad aout kout aacc kacc)))))
+;; Returns the depth that `m` holds for node `x`, or more than any real depth.
+(def- xa-air-v-arena-low (m x) -> i64 (let ((d (xa-sb-get-val x m))) (if (null d) 4294967296 d)))
 
-;; Propagates arena-value and killed sets across outgoing CFG edges, enqueuing successors on changes.
-(def- xa-air-v-prop-arena-edges (edges aout kout blocks rstack-m ain-m kin-m wl in-wl ordered-vars)
-  (if (null edges)
-    (list ain-m kin-m wl in-wl)
-    (let* ((ed (car edges))
-           (tb (car ed))
-           (arg-ops (nth 1 ed))
-           (tblk (xa-air-v-blk-at blocks tb))
-           (tparams (xa-air-blk-params tblk))
-           (rh (xa-sb-get tb rstack-m))
-           (tb-ad (if (null rh) 0 (xa-air-v-stack-arena-depth (cdr rh) 0)))
-           (aclean (xa-air-v-set-del-params tparams aout))
-           (kclean (xa-air-v-set-del-params tparams kout))
-           (ep (xa-air-v-arena-edge-params arg-ops tparams tb-ad aout kout aclean kclean))
-           (edge-a (car ep))
-           (edge-k (cdr ep))
-           (old-ah (xa-sb-get tb ain-m))
-           (old-kh (xa-sb-get tb kin-m))
-           (seen-p (not (null old-ah)))
-           (new-a (cond
-                    ((null seen-p) edge-a)
-                    ((or (null (cdr old-ah)) (fx= (map-len (cdr old-ah)) 0)) edge-a)
-                    ((or (null edge-a) (fx= (map-len edge-a) 0)) (cdr old-ah))
-                    (t (xa-air-v-merge-arena-vals-loop (map-keys edge-a) (cdr old-ah) edge-a (cdr old-ah)))))
-           (new-k (if (null seen-p) edge-k (xa-air-v-set-union (cdr old-kh) edge-k ordered-vars)))
-           (changed (or (null seen-p)
-                        (not (xa-air-v-arena-vals-eq-p (cdr old-ah) new-a ordered-vars))
-                        (xa-air-v-set-grew-p (cdr old-kh) new-k)))
-           (wp (if changed (xa-air-v-wl-push tb wl in-wl) (cons wl in-wl))))
-      (xa-air-v-prop-arena-edges (cdr edges) aout kout blocks rstack-m
-        (xa-sb-put tb new-a ain-m)
-        (xa-sb-put tb new-k kin-m)
-        (car wp) (cdr wp) ordered-vars))))
+;; Finds the root of node `x` in `up`, the finished part of the dominator tree, and the least depth that the nodes from `x`
+;; up to the root, but not the root itself, exit to. Shortens the path. Returns `((root . depth) . up)`.
+(def- xa-air-v-arena-root (x path up)
+  (let ((e (xa-sb-get-val x up)))
+    (if (null e) (xa-air-v-arena-squash path (cons x 4294967296) up) (xa-air-v-arena-root (car e) (cons (cons x (cdr e)) path) up))))
 
-;; Propagates mid-block catch/call arena snapshots to handler targets during arena dataflow.
-(def- xa-air-v-prop-arena-handlers (houts blocks rstack-m ain-m kin-m wl in-wl ordered-vars)
-  (if (null houts)
-    (list ain-m kin-m wl in-wl)
-    (let* ((ho (car houts))
-           (res (xa-air-v-prop-arena-edges (car ho) (nth 1 ho) (nth 2 ho) blocks rstack-m ain-m kin-m wl in-wl ordered-vars)))
-      (xa-air-v-prop-arena-handlers (cdr houts) blocks rstack-m (car res) (nth 1 res) (nth 2 res) (nth 3 res) ordered-vars))))
+;; Links every node of `path`, highest first, straight to the root in `e`.
+(def- xa-air-v-arena-squash (path e up)
+  (if (null path) (cons e up)
+    (let* ((d (cdr (car path))) (e1 (if (fx< d (cdr e)) (cons (car e) d) e)))
+      (xa-air-v-arena-squash (cdr path) e1 (xa-sb-put (car (car path)) e1 up)))))
 
-;; Forward fixpoint dataflow computing may-be-arena-allocated and may-be-killed value sets across blocks.
-(def- xa-air-v-arena-df-loop (wl in-wl blocks blkidx rstack-m ain-m kin-m ordered-vars)
-  (if (null wl)
-    (cons ain-m kin-m)
-    (let* ((b (car wl))
-           (rem-wl (cdr wl))
-           (rem-iwl (xa-air-v-set-del b in-wl))
-           (rh (xa-sb-get b rstack-m)))
-      (if (null rh)
-        (xa-air-v-arena-df-loop rem-wl rem-iwl blocks blkidx rstack-m ain-m kin-m ordered-vars)
-        (let* ((rstk (cdr rh))
-               (blk (xa-air-v-blk-at blocks b))
-               (insts (xa-air-blk-insts blk))
-               (ai (let ((h (xa-sb-get b ain-m))) (if (null h) (map) (cdr h))))
-               (ki (let ((h (xa-sb-get b kin-m))) (if (null h) (map) (cdr h))))
-               (sres (xa-air-v-step-arena-insts insts 0 (xa-air-v-ninsts insts) rstk ai ki ordered-vars blkidx nil nil nil nil nil))
-               (orstk (car sres))
-               (aout (nth 1 sres))
-               (kout (nth 2 sres))
-               (houts0 (nth 4 sres))
-               (term (xa-air-blk-term blk))
-               (cf (xa-air-v-stack-catch-frame orstk))
-               (houts (if (and (not (null term)) (not (null cf)) (not (null (nth 1 cf))) (equal (str (xa-air-term-op term)) "h.catch-ret"))
-                        (let* ((hid (nth 1 cf))
-                               (h-ad (xa-air-v-stack-catch-arena-depth orstk))
-                               (akeys (if (or (null aout) (fx= (map-len aout) 0)) nil (map-keys aout)))
-                               (kres (xa-air-v-kill-arena-above akeys aout kout h-ad)))
-                          (cons (list (list (list hid nil t)) (car kres) (cdr kres)) houts0))
-                        houts0))
-               (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
-               (p1 (xa-air-v-prop-arena-edges tedges aout kout blocks rstack-m ain-m kin-m rem-wl rem-iwl ordered-vars))
-               (p2 (xa-air-v-prop-arena-handlers houts blocks rstack-m (car p1) (nth 1 p1) (nth 2 p1) (nth 3 p1) ordered-vars)))
-          (xa-air-v-arena-df-loop (nth 2 p2) (nth 3 p2) blocks blkidx rstack-m (car p2) (nth 1 p2) ordered-vars))))))
+;; Goes over the edges from `ys` into `z`, then those into `zs`: the children of `p` in the dominator tree. An edge that does
+;; not come from `p` itself comes from below one of these children, `r`. Adds it to `arcs` as `r -> z`, and what the nodes
+;; strictly below `r` exit to on the way goes to `z` in `m`. Returns `(up m arcs)`.
+(def- xa-air-v-arena-arcs (ys z zs p preds up m arcs)
+  (cond
+    ((and (null ys) (null zs)) (list up m arcs))
+    ((null ys) (xa-air-v-arena-arcs (get preds (car zs)) (car zs) (cdr zs) p preds up m arcs))
+    ((fx= (car ys) p) (xa-air-v-arena-arcs (cdr ys) z zs p preds up m arcs))
+    (t (let* ((f (xa-air-v-arena-root (car ys) nil up)) (r (car (car f))) (d (cdr (car f))))
+         (xa-air-v-arena-arcs (cdr ys) z zs p preds (cdr f) (if (fx< d (xa-air-v-arena-low m z)) (xa-sb-put z d m) m)
+           (xa-sb-put r (cons z (xa-sb-get-val r arcs)) arcs))))))
 
-;; Emits final use-after-h.arena.exit diagnostics across all blocks using the converged arena dataflow result.
-(def- xa-air-v-arena-emit-blks (blocks b nb rstack-m ain-m kin-m ordered-vars blkidx fn-name errs)
+;; Passes the least depth of each queued node along its `arcs`, first to `zs` at depth `d`. The queue only yields growing
+;; depths, so a node is lowered here at most once and each arc is followed at most twice.
+(def- xa-air-v-arena-spread (zs d wl arcs lows m)
+  (cond
+    ((pairp zs)
+     (if (fx>= d (xa-air-v-arena-low m (car zs))) (xa-air-v-arena-spread (cdr zs) d wl arcs lows m)
+       (xa-air-v-arena-spread (cdr zs) d (if (fx< d (xa-air-v-arena-low lows (car zs))) (xa-air-v-arena-queue wl d (car zs)) wl)
+         arcs lows (xa-sb-put (car zs) d m))))
+    ((null wl) m)
+    (t (xa-air-v-arena-spread (xa-sb-get-val (at wl 1) arcs) (at wl 0) (xa-air-v-pq-merge (at wl 2) (at wl 3) nil) arcs lows m))))
+
+;; Returns the least depth that `z` or any path to it from its dominator exits to.
+(def- xa-air-v-arena-least (z lows m) -> i64
+  (let ((a (xa-air-v-arena-low lows z)) (b (xa-air-v-arena-low m z))) (if (fx< a b) a b)))
+
+;; Maps each join to the least depth that any path from its dominator exits to. Such a path stays below the dominator, so
+;; the tree is finished from the leaves up, and each edge is followed at one dominator only.
+(def- xa-air-v-arena-kill (ps kids preds lows up m)
+  (if (null ps) m
+    (let* ((p (car ps)) (zs (xa-sb-get-val p kids)) (a (xa-air-v-arena-arcs nil nil zs p preds up m nil)) (m1 (nth 1 a)) (arcs (nth 2 a))
+           (m2 (if (null arcs) m1
+                 (xa-air-v-arena-spread nil 0 (map-fold (lambda (wl r _zs) (xa-air-v-arena-queue wl (xa-air-v-arena-least r lows m1) r)) nil arcs)
+                   arcs lows m1))))
+      (xa-air-v-arena-kill (cdr ps) kids preds lows (xa-air-v-arena-link zs p lows m2 (car a)) m2))))
+
+;; Finishes the children `zs` of `p`.
+(def- xa-air-v-arena-link (zs p lows m up)
+  (if (null zs) up (xa-air-v-arena-link (cdr zs) p lows m (xa-sb-put (car zs) (cons p (xa-air-v-arena-least (car zs) lows m)) up))))
+
+;; Steps every block once, dominators first. `ent` holds the entry stacks and `out` the stack at the end of each node.
+(def- xa-air-v-arena-walk (rpo blocks nb blkidx rstack-m idom succs m ent out fm feeds)
+  (cond
+    ((null rpo) (list ent fm feeds))
+    ((fx>= (car rpo) nb) (xa-air-v-arena-walk (cdr rpo) blocks nb blkidx rstack-m idom succs m ent out fm feeds))
+    (t (let* ((b (car rpo)) (s (xa-sb-get-val (get idom b) out)) (blk (xa-air-v-blk-at blocks b)) (insts (xa-air-blk-insts blk))
+              (s0 (xa-air-v-arena-grow (xa-air-v-arena-outer s (xa-air-v-arena-low m b)) (xa-air-v-arena-depth (xa-sb-get-val b rstack-m) 0)))
+              (term (xa-air-blk-term blk))
+              (r (xa-air-v-step-arena-insts insts 0 (xa-air-v-ninsts insts) s0 fm blkidx nil nil nil nil nil))
+              (edges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
+              (p (xa-air-v-arena-push-outs (reverse (cons (cons edges (car r)) (nth 3 r))) b succs blocks out feeds)))
+         (xa-air-v-arena-walk (cdr rpo) blocks nb blkidx rstack-m idom succs m (xa-sb-put b s0 ent) (car p) (nth 1 r) (cdr p))))))
+
+;; Gives every val param the deepest region of the vals passed to it, following loops and chains of params. `ps` are the
+;; params fed by a val at depth `d`. `wl` queues the vals inside an arena, deepest first, so the first region is the deepest.
+(def- xa-air-v-arena-flow (ps d wl ent fm feeds)
+  (cond
+    ((pairp ps)
+     (let* ((p (car (car ps))) (s (if (xa-sb-has-p p fm) nil (xa-air-v-arena-outer (xa-sb-get-val (cdr (car ps)) ent) d))))
+       (if (null s) (xa-air-v-arena-flow (cdr ps) d wl ent fm feeds)
+         (xa-air-v-arena-flow (cdr ps) d (xa-air-v-arena-queue wl (fx- 0 (xa-air-v-arena-top s)) p) ent (xa-sb-put p (car s) fm) feeds))))
+    ((null wl) fm)
+    (t (xa-air-v-arena-flow (xa-sb-get-val (at wl 1) feeds) (fx- 0 (at wl 0)) (xa-air-v-pq-merge (at wl 2) (at wl 3) nil) ent fm feeds))))
+
+;; Returns `(entry-stacks . val-regions)`.
+(def- xa-air-v-arena-solve (blocks nb blkidx rstack-m)
+  (let* ((c (xa-air-v-split-doms blocks nb blkidx rstack-m)) (g (car c)) (rpo (nth 1 c)) (idom (nth 3 c))
+         (kids (map-fold (lambda (m v p) (if (fx= v p) m (xa-sb-put p (cons v (xa-sb-get-val p m)) m))) (map) idom))
+         (m (xa-air-v-arena-kill (reverse rpo) kids (nth 2 c) (nth 1 g) nil (map)))
+         (r (xa-air-v-arena-walk rpo blocks nb blkidx rstack-m idom (car g) m (map) (map) (map) (map)))
+         (ent (car r)) (fm (nth 1 r)) (feeds (nth 2 r))
+         (wl (map-fold (lambda (wl v _ps) (let ((f (xa-sb-get-val v fm))) (if (null f) wl (xa-air-v-arena-queue wl (fx- 0 (car f)) v)))) nil feeds)))
+    (cons ent (xa-air-v-arena-flow nil 0 wl ent fm feeds))))
+
+;; Reports uses after h.arena.exit in every block. An unreachable block only sees the vals it defines itself.
+(def- xa-air-v-arena-emit-blks (blocks b nb ent fm blkidx fn-name errs)
   (if (fx>= b nb)
     errs
-    (let* ((rh (xa-sb-get b rstack-m))
-           (rstk (if (null rh) nil (cdr rh)))
+    (let* ((h (xa-sb-get b ent))
            (blk (xa-air-v-blk-at blocks b))
            (bname (xa-air-blk-name blk))
            (insts (xa-air-blk-insts blk))
-           (ai (let ((h (xa-sb-get b ain-m))) (if (null h) (map) (cdr h))))
-           (ki (let ((h (xa-sb-get b kin-m))) (if (null h) (map) (cdr h))))
-           (sres (xa-air-v-step-arena-insts insts 0 (xa-air-v-ninsts insts) rstk ai ki ordered-vars blkidx t fn-name bname errs nil))
-           (kout (nth 2 sres))
-           (e1 (nth 3 sres))
-           (term (xa-air-blk-term blk))
-           (e2 (if (null term)
-                 e1
-                 (xa-air-v-check-killed-vars (xa-air-v-term-vars term) kout t fn-name bname (xa-air-term-src term) e1))))
-      (xa-air-v-arena-emit-blks blocks (fx+ b 1) nb rstack-m ain-m kin-m ordered-vars blkidx fn-name e2))))
+           (r (xa-air-v-step-arena-insts insts 0 (xa-air-v-ninsts insts) (cdr h) (if (null h) (map) fm) blkidx t fn-name bname errs nil))
+           (term (xa-air-blk-term blk)))
+      (xa-air-v-arena-emit-blks blocks (fx+ b 1) nb ent fm blkidx fn-name
+        (if (null term) (nth 2 r)
+          (xa-air-v-check-killed-vars (xa-air-v-term-vars term) (car r) (nth 1 r) fn-name bname (xa-air-term-src term) (nth 2 r)))))))
+
 
 ;; Checks unreachable blocks in isolation for non-LIFO region ops and ret/tailcall with open regions.
-(def- xa-air-v-check-unreach-regions (blocks b nb rstack-m blkidx succs-m valtbl fn-name errs)
+(def- xa-air-v-check-unreach-regions (blocks b nb rstack-m blkidx fn-name errs)
   (cond
     ((fx>= b nb) errs)
     ((xa-sb-has-p b rstack-m)
-     (xa-air-v-check-unreach-regions blocks (fx+ b 1) nb rstack-m blkidx succs-m valtbl fn-name errs))
+     (xa-air-v-check-unreach-regions blocks (fx+ b 1) nb rstack-m blkidx fn-name errs))
     (t
      (let* ((blk (xa-air-v-blk-at blocks b))
             (bname (xa-air-blk-name blk))
             (insts (xa-air-blk-insts blk))
-            (sres (xa-air-v-step-region-insts insts 0 (xa-air-v-ninsts insts) b nil blocks blkidx succs-m valtbl fn-name bname errs nil))
+            (sres (xa-air-v-step-region-insts insts 0 (xa-air-v-ninsts insts) b nil blkidx fn-name bname errs nil))
             (orstk (car sres))
             (e1 (nth 1 sres))
             (term (xa-air-blk-term blk))
@@ -443,7 +365,7 @@
                       ((and (xa-air-v-tailcall-op-p top) (not (null orstk)))
                        (xa-air-v-push-err e1 fn-name bname tsrc (cat top " illegal inside catch/arena region")))
                       (t e1))))))
-       (xa-air-v-check-unreach-regions blocks (fx+ b 1) nb rstack-m blkidx succs-m valtbl fn-name e2)))))
+       (xa-air-v-check-unreach-regions blocks (fx+ b 1) nb rstack-m blkidx fn-name e2)))))
 
 ;; Join two disjoint non-empty Little-Endian Patricia-trie nodes `(p1, t1)` and `(p2, t2)` at their lowest differing bit.
 (def- xa-air-v-pt-join (p1 t1 p2 t2)
@@ -1024,8 +946,8 @@
            (xa-air-v-otel-check-exit-term (xa-air-blk-term blk) (nth 1 sr) (nth 2 sr) fn-name bname (nth 4 sr)))))))
 
 ;; Orchestrates LIFO catch/arena stack verification, OTel scope-token CFG verification, and arena lifetime kill checking.
-(def xa-air-v-check-regions-cfg-ext (fn ordered-vars check-arena-p check-otel-p succs-m errs)
-  (let ((r0 (xa-air-v-check-regions-cfg fn ordered-vars check-arena-p succs-m errs)))
+(def xa-air-v-check-regions-cfg-ext (fn check-arena-p check-otel-p succs-m errs)
+  (let ((r0 (xa-air-v-check-regions-cfg fn check-arena-p errs)))
     (if (null check-otel-p) r0
       (let* ((blocks (xa-air-fn-blocks fn)) (blkidx (xa-air-fn-blkidx fn)) (fn-name (xa-air-fn-name fn))
              (nb (xa-air-v-nblks blocks))
@@ -1041,23 +963,26 @@
           (cons (car r0) (xa-air-v-check-unreach-otel-scopes blocks 0 nb binfo (nth 0 ores) fn-name (nth 1 ores))))))))
 
 ;; Orchestrates LIFO catch/arena stack verification and (when arena ops exist) arena lifetime kill checking.
-(def- xa-air-v-check-regions-cfg (fn ordered-vars check-arena-p succs-m errs)
+(def- xa-air-v-check-regions-cfg (fn check-arena-p errs)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (xa-air-v-nblks blocks))
          (blkidx (xa-air-fn-blkidx fn))
-         (valtbl (xa-air-fn-valtbl fn))
          (fn-name (xa-air-fn-name fn))
-         (dres (xa-air-v-region-depth-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx succs-m valtbl
+         (dres (xa-air-v-region-depth-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx
                  (xa-sb-put 0 nil (map)) fn-name errs))
          (rstack-m (car dres))
          (e1 (cdr dres))
-         (e2 (xa-air-v-check-unreach-regions blocks 0 nb rstack-m blkidx succs-m valtbl fn-name e1)))
+         (e2 (xa-air-v-check-unreach-regions blocks 0 nb rstack-m blkidx fn-name e1)))
     (if (null check-arena-p)
       (cons rstack-m e2)
-      (let ((ares (xa-air-v-arena-df-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx rstack-m
-                    (xa-sb-put 0 (map) (map)) (xa-sb-put 0 (map) (map)) ordered-vars)))
-        (cons rstack-m
-          (xa-air-v-arena-emit-blks blocks 0 nb rstack-m (car ares) (cdr ares) ordered-vars blkidx fn-name e2))))))
+      (let ((r (xa-air-v-arena-solve blocks nb blkidx rstack-m)))
+        (cons rstack-m (xa-air-v-arena-emit-blks blocks 0 nb (car r) (cdr r) blkidx fn-name e2))))))
+;; True when no val in `fn` is used after its arena exits. Only functions with arenas pay for the walk.
+(def xa-air-opt-arena-lifetimes-ok-p (fn) -> bool
+  (let ((blocks (xa-air-fn-blocks fn)))
+    (or (not (xa-air-opt-has-arena-p blocks 0 (vec-len blocks))) (null (cdr (xa-air-v-check-regions-cfg fn t nil))))))
+;; Drops the rewrite `nfn` of `fn` when it moved a val definition into an arena that ends before a use.
+(def xa-air-opt-keep-arena (fn nfn) (if (or (eq nfn fn) (xa-air-opt-arena-lifetimes-ok-p nfn)) nfn fn))
 
 ;;; ============================================================================
 ;;; Section 6: Heap-Ptr Taint, Young Recomputation & Write Barrier Check

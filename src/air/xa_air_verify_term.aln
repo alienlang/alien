@@ -1911,8 +1911,8 @@
                      (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
                        (xa-air-hgh-drop iv 0 (vec-len iv) ins nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
                  (cl (xa-air-lhshl-clones ubks ins dn vt (map) (map) (map)))
-                 (nfn (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb ed (car cl) (cdr cl) nil))))
-            (if (xa-air-opt-loop-fn-dom-ok-p nfn (vec-ref cx 5) (vec-ref cx 0)) (xa-air-lhshl-rounds nfn (fx- rem 1) cx frefs) fn)))))))
+                 (nfn (xa-air-r1-sink-commit fn ed (car cl) (cdr cl))))
+            (if (and (not (eq nfn fn)) (xa-air-opt-loop-fn-dom-ok-p nfn (vec-ref cx 5) (vec-ref cx 0))) (xa-air-lhshl-rounds nfn (fx- rem 1) cx frefs) fn)))))))
 ;; Build the CFG, dominator and loop tables once, for strict -O2 alone: a clone per exit would grow -Os and compact Wasm32.
 ;; Functions without retreating block-order edges, with handlers or with no candidate return before CFG construction.
 (def xa-air-hgh-sink-lh-shl-fn (fn)

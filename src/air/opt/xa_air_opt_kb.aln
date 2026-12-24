@@ -2320,18 +2320,21 @@
          (xa-air-cs-attrs-ok-p (cdr attrs)))
         (t nil)))
 
-;; True when any block in `blocks[b..nb)` contains `h.arena.exit` (prevents sinking any load across an arena exit).
-(def xa-air-cs-has-aexit-p ((blocks vec) (b i64) (nb i64))
+;; Both edges change the lifetime of new val definitions, even for a nested arena at the same site.
+(def xa-air-opt-arena-barrier-p ((op str)) -> bool
+  (and (fx>= (len op) 12) (or (equal op "h.arena.enter") (equal op "h.arena.exit"))))
+
+;; Cross-block motion without region information cannot infer lifetime from dominance alone.
+(def xa-air-opt-has-arena-p ((blocks vec) (b i64) (nb i64)) -> bool
   (if (fx>= b nb) nil
     (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
-      (if (xa-air-cs-blk-aexit-p iv 0 (vec-len iv)) t (xa-air-cs-has-aexit-p blocks (fx+ b 1) nb)))))
+      (or (xa-air-opt-blk-arena-p iv 0 (vec-len iv)) (xa-air-opt-has-arena-p blocks (fx+ b 1) nb)))))
 
-;; Scans one block's instructions for `h.arena.exit`.
-(def- xa-air-cs-blk-aexit-p ((iv vec) (i i64) (n i64))
-  (cond
-    ((fx>= i n) nil)
-    ((equal (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref iv i))) "h.arena.exit") t)
-    (t (xa-air-cs-blk-aexit-p iv (fx+ i 1) n))))
+;; Match string and symbol opcodes, including enter-only paths ending in a trap.
+(def xa-air-opt-blk-arena-p ((iv vec) (i i64) (n i64)) -> bool
+  (and (fx< i n)
+       (or (xa-air-opt-arena-barrier-p (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref iv i))))
+           (xa-air-opt-blk-arena-p iv (fx+ i 1) n))))
 
 ;; Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA (`dom` = Euler or `idom`).
 (def- xa-air-cs-rrpo (rrpo (blocks vec) valtbl nomv has-aexit idom dom rpo-pos dm frefs ub-m sunk-m keep-m chg)
@@ -2386,7 +2389,7 @@
 (def xa-air-opt-l-cold-sink-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
     (if (or (fx<= nb 2) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-cs-has-target-p blocks 0 nb))
-            (xa-air-opt-has-handler-p blocks 0 nb) (xa-air-cs-has-aexit-p blocks 0 nb)) fn
+            (xa-air-opt-has-handler-p blocks 0 nb) (xa-air-opt-has-arena-p blocks 0 nb)) fn
       (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-v blocks blkidx))
              (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
         (if (or (not (fx= (xa-list-len rpo) nb)) (xa-air-opt-rpo-has-hcase-p rpo blocks)) fn

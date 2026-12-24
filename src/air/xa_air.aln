@@ -1631,16 +1631,16 @@
             (xa-air-v-inst-handler-edges-args (cdr args) blkidx acc)
             (xa-air-v-inst-handler-edges-args (cdr args) blkidx (cons (list bid (xa-air-v-op-arg2 a) t) acc))))
         (xa-air-v-inst-handler-edges-args (cdr args) blkidx acc)))))
-;; Scans for the sole catch-enter opcode, collecting handler CFG edges and target IDs.
+;; Collects the CFG edges of h.catch.enter and h.case instructions, and the handler target IDs.
 (def xa-air-v-catch-edges-insts (insts i n blkidx acc targets-m)
   (if (fx>= i n)
     (cons (reverse acc) targets-m)
-    (let* ((inst (xa-air-v-inst-at insts i)) (op (xa-air-inst-op inst)))
-      (if (equal (if (stringp op) op (str op)) "h.catch.enter")
-        (let* ((hes (xa-air-v-inst-handler-edges-args (xa-air-inst-args inst) blkidx nil))
-               (ntm (if (pairp hes) (xa-sb-put (car (car hes)) t targets-m) targets-m)))
-          (xa-air-v-catch-edges-insts insts (fx+ i 1) n blkidx (xa-rev-prepend hes acc) ntm))
-        (xa-air-v-catch-edges-insts insts (fx+ i 1) n blkidx acc targets-m)))))
+    (let* ((inst (xa-air-v-inst-at insts i)) (op0 (xa-air-inst-op inst)) (op (if (stringp op0) op0 (str op0)))
+           (hnd (equal op "h.catch.enter"))
+           (es (cond (hnd (xa-air-v-inst-handler-edges-args (xa-air-inst-args inst) blkidx nil))
+                     ((equal op "h.case") (xa-air-v-term-edges-loop (xa-air-inst-args inst) blkidx nil)) (t nil))))
+      (xa-air-v-catch-edges-insts insts (fx+ i 1) n blkidx (xa-rev-prepend es acc)
+        (if (and hnd (pairp es)) (xa-sb-put (car (car es)) t targets-m) targets-m)))))
 ;; Projects an edge list to unique successors in first-seen order, without a map for ordinary branches.
 (def xa-air-v-edges-to-succs (edges acc)
   (cond
@@ -1870,13 +1870,14 @@
      (let ((p (if (and (fx>= b 0) (fx< b (i64-vec-len idom))) (i64-vec-ref idom b) -1)))
        (if (or (fx< p 0) (fx= p b)) nil (xa-air-v-dom-p a p idom))))
     (t (let ((p (xa-sb-get-val b idom))) (cond ((null p) nil) ((fx= p b) nil) (t (xa-air-v-dom-p a p idom)))))))
-;; Verifies that every SSA variable used at (b, idx) is strictly dominated by its defining site.
-(def- xa-air-v-check-var-dom (vars b idx reachable-p valtbl idom fn-name blk-name src errs)
+;; Verifies that every SSA variable used at (b, idx) is strictly dominated by its defining site. `late` gives the node of
+;; a val defined past the first split of its block (see `xa-air-v-split-insts`), which dominates less than the block does.
+(def- xa-air-v-check-var-dom (vars b idx reachable-p valtbl late idom fn-name blk-name src errs)
   (if (null vars)
     errs
     (let* ((vn (car vars)) (ve (xa-air-v-val-entry vn valtbl)))
       (if (null ve)
-        (xa-air-v-check-var-dom (cdr vars) b idx reachable-p valtbl idom fn-name blk-name src errs)
+        (xa-air-v-check-var-dom (cdr vars) b idx reachable-p valtbl late idom fn-name blk-name src errs)
         (let* ((def-blk (nth 3 ve))
                (def-idx (nth 4 ve))
                (def-op (str (nth 5 ve)))
@@ -1885,23 +1886,23 @@
                    ((or (not (numberp def-blk)) (f64p def-blk) (not (numberp def-idx)) (f64p def-idx)) nil)
                    ((fx= def-blk b) (or (fx< def-idx 0) (fx< def-idx idx) (equal def-op "param")))
                    ((null reachable-p) t)
-                   (t (xa-air-v-dom-p def-blk b idom)))))
+                   (t (let ((v (xa-sb-get-val vn late))) (xa-air-v-dom-p (if (null v) def-blk v) b idom))))))
           (if ok
-            (xa-air-v-check-var-dom (cdr vars) b idx reachable-p valtbl idom fn-name blk-name src errs)
-            (xa-air-v-check-var-dom (cdr vars) b idx reachable-p valtbl idom fn-name blk-name src
+            (xa-air-v-check-var-dom (cdr vars) b idx reachable-p valtbl late idom fn-name blk-name src errs)
+            (xa-air-v-check-var-dom (cdr vars) b idx reachable-p valtbl late idom fn-name blk-name src
               (xa-air-v-push-err errs fn-name blk-name src
                 (xa-cat5 "SSA dominance violation: use of " (str vn) " (defined in blk "
                   (str def-blk) (xa-cat3 " idx " (str def-idx) ") not dominated"))))))))))
 ;; Checks SSA dominance for all operand uses across a block's instruction sequence.
-(def- xa-air-v-check-dom-insts (insts i n b reachable-p valtbl idom fn-name blk-name errs)
+(def- xa-air-v-check-dom-insts (insts i n b reachable-p valtbl late idom fn-name blk-name errs)
   (if (fx>= i n)
     errs
     (let* ((inst (xa-air-v-inst-at insts i))
            (vars (xa-air-v-inst-vars inst))
-           (e1 (xa-air-v-check-var-dom vars b i reachable-p valtbl idom fn-name blk-name (xa-air-inst-src inst) errs)))
-      (xa-air-v-check-dom-insts insts (fx+ i 1) n b reachable-p valtbl idom fn-name blk-name e1))))
+           (e1 (xa-air-v-check-var-dom vars b i reachable-p valtbl late idom fn-name blk-name (xa-air-inst-src inst) errs)))
+      (xa-air-v-check-dom-insts insts (fx+ i 1) n b reachable-p valtbl late idom fn-name blk-name e1))))
 ;; Checks SSA dominance across blocks `b..nb-1` using `dom` (Euler `(tin . tout)` or `idom` map) and rejects orphan handlers.
-(def- xa-air-v-check-dom-blks-loop (blocks (b i64) (nb i64) rpo-num valtbl dom htargets-m fn-name errs)
+(def- xa-air-v-check-dom-blks-loop (blocks (b i64) (nb i64) rpo-num valtbl late dom htargets-m fn-name errs)
   (if (fx>= b nb)
     errs
     (let* ((blk (xa-air-v-blk-at blocks b))
@@ -1914,17 +1915,21 @@
                  (xa-air-v-push-err errs fn-name bname nil
                    "Orphan handler block not targeted by any reachable h.catch.enter")
                  errs))
-           (e1 (xa-air-v-check-dom-insts insts 0 n b reachable-p valtbl dom fn-name bname e0))
+           (e1 (xa-air-v-check-dom-insts insts 0 n b reachable-p valtbl late dom fn-name bname e0))
            (term (xa-air-blk-term blk))
            (e2 (if (null term)
                  e1
-                 (xa-air-v-check-var-dom (xa-air-v-term-vars term) b n reachable-p valtbl dom
+                 (xa-air-v-check-var-dom (xa-air-v-term-vars term) b n reachable-p valtbl late dom
                    fn-name bname (xa-air-term-src term) e1))))
-      (xa-air-v-check-dom-blks-loop blocks (fx+ b 1) nb rpo-num valtbl dom htargets-m fn-name e2))))
-;; Checks SSA dominance across all blocks (precomputing O(1) Euler `(tin . tout)` when `nb > 4`) and rejects orphan handlers.
+      (xa-air-v-check-dom-blks-loop blocks (fx+ b 1) nb rpo-num valtbl late dom htargets-m fn-name e2))))
+;; Checks SSA dominance across all blocks (precomputing O(1) Euler `(tin . tout)` when `nn > 4`) and rejects orphan handlers.
+;; `idom` covers `nn` nodes: the blocks, then the later parts of split ones, where `late` places vals.
+(def xa-air-v-check-dom-nodes (blocks b nb nn rpo-num valtbl late idom htargets-m fn-name errs)
+  (let ((dom (if (and (fx> nn 4) (mapp idom)) (xa-air-v-dom-euler idom nn) idom)))
+    (xa-air-v-check-dom-blks-loop blocks b nb rpo-num valtbl late dom htargets-m fn-name errs)))
+;; Checks SSA dominance in a function where no instruction has targets.
 (def xa-air-v-check-dom-blks (blocks b nb rpo-num valtbl idom htargets-m fn-name errs)
-  (let ((dom (if (and (fx> nb 4) (mapp idom)) (xa-air-v-dom-euler idom nb) idom)))
-    (xa-air-v-check-dom-blks-loop blocks b nb rpo-num valtbl dom htargets-m fn-name errs)))
+  (xa-air-v-check-dom-nodes blocks b nb nb rpo-num valtbl nil idom htargets-m fn-name errs))
 ;; Enforces that edges into a unique block param pass a single-use, non-constant unique variable.
 (def- xa-air-v-check-unique-edge-params (arg-ops bparams idx valtbl blocks uses-m fn-name blk-name errs)
   (if (or (null arg-ops) (null bparams))

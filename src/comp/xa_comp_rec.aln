@@ -1305,13 +1305,14 @@
 (def xa-air-opt-l-pre-brs (fn (blks vec) bidx valtbl pk)
   (let* ((brs (xa-air-opt-br-select-loop fn blks bidx (cons (xa-air-fn-params fn) valtbl) 8 nil pk))
          (f1 (if pk (nth 1 brs) (cdr brs))) (pk1 (if pk (nth 2 brs) nil)))
-    (if (not (car brs))
+    (if (or (not (car brs)) (not (xa-air-opt-arena-lifetimes-ok-p f1)))
       (list nil blks bidx valtbl pk1)
       (list t (xa-air-fn-blocks f1) (xa-air-fn-blkidx f1) (xa-air-fn-valtbl f1) pk1))))
 
 ;; Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to
 ;; `cmovcc`/`csel`/`select`.
-(def xa-air-opt-br-select-fn (fn)
+(def xa-air-opt-br-select-fn (fn) (xa-air-opt-keep-arena fn (xa-air-opt-br-select-run fn)))
+(def- xa-air-opt-br-select-run (fn)
   (let* ((fn0 (if (and (mapp (xa-air-fn-blkidx fn)) (mapp (xa-air-fn-valtbl fn)))
                 fn
                 (xa-air-opt-rebuild-fn fn (xa-air-fn-blocks fn))))

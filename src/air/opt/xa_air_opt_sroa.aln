@@ -2463,24 +2463,16 @@
            (i1 (xa-air-mk-i2 sn "i64" "l.shl" (xa-air-vop un) '(imm-i 3)))
            (i2 (xa-air-mk-inst (list (list vn "val")) "l.fix.word" (list (xa-air-vop sn)) (list "fix") nil (list (list "tag0" t)))))
       (xa-air-uiv2-blk-mat (cdr used-ls) sel-nm valtbl (cdr f2) (cons i2 (cons i1 prep)) (put lsub pn (xa-air-vop vn))))))
-;; Applies local substitution map `lsub` to every instruction in list `insts`.
-(def- xa-air-uiv2-subst-ilist (insts lsub acc)
-  (if (null insts) (reverse acc) (xa-air-uiv2-subst-ilist (cdr insts) lsub (cons (xa-air-opt-subst-inst (car insts) lsub) acc))))
-;; Rewrites all blocks with unboxed header params, stripped `l.val.bits`, edge adds, and strictly O(I_b + |used_b|) exit re-tags.
+;; `xa-air-uiv2-seg-mat` (re-tags per arena segment) lives in `src/comp/xa_comp_modexp_x64.aln`.
+;; Rewrites all blocks with unboxed header params, stripped `l.val.bits`, edge adds, and O(I_b + |used_b|) re-tags per arena segment.
 (def- xa-air-uiv2-rw-blks ((blocks vec) (b i64) (nb i64) (hbid i64) sel-pos sel-nm shl-by-p prep add-m tm-m valtbl (tid i64) sub acc)
   (if (fx>= b nb) (cons (xa-air-list-to-vec (reverse acc)) sub)
     (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
            (ir (xa-air-uiv2-strip-vbits iv 0 (vec-len iv) shl-by-p sub nil))
            (insts0 (car ir)) (sub1 (cdr ir))
            (ntm0 (if (has tm-m b) (get tm-m b) (xa-air-blk-term blk)))
-           (u0 (xa-air-uiv2-used-il insts0 sel-nm (cons (map) nil)))
-           (u1 (if (null ntm0) u0 (xa-air-uiv2-used-ops (xa-air-term-args ntm0) sel-nm u0)))
-           (used-ls (cdr u1))
-           (mr (if (null used-ls) (list nil (map) tid)
-                 (xa-air-uiv2-blk-mat (reverse used-ls) sel-nm valtbl tid nil (map))))
-           (mprep (nth 0 mr)) (lsub (nth 1 mr)) (tid1 (nth 2 mr))
-           (insts0b (if (fx= (map-len lsub) 0) insts0 (xa-air-r1-prepend-list mprep (xa-air-uiv2-subst-ilist insts0 lsub nil))))
-           (ntm (if (fx= (map-len lsub) 0) ntm0 (xa-air-opt-subst-term ntm0 lsub)))
+           (mr (xa-air-uiv2-seg-mat insts0 ntm0 sel-nm valtbl tid nil))
+           (insts0b (nth 0 mr)) (ntm (nth 1 mr)) (tid1 (nth 2 mr))
            (insts1 (if (fx= b hbid) (xa-air-r1-prepend-list prep insts0b) insts0b))
            (adds (get add-m b))
            (insts2 (if (null adds) insts1 (xa-air-uiv2-append-adds insts1 adds)))
@@ -2565,6 +2557,7 @@
       (if (and (pairp bps) (or (fx< only-pos 0) (xa-air-v-has-attr-p (vec-ref blk 6) "loop-header")) (xa-air-uiv2-bps-has-val-p bps 0 only-pos))
         t (xa-air-uiv2-has-cand-blks-p blocks (fx+ b 1) nb only-pos)))))
 ;; Internal round loop threading monotonic edge-trampoline suffix cursor `edg-nid` across rounds for amortized O(1) naming.
+;; A round is dropped when a re-tag passed along an edge would outlive its arena through a block param.
 (def- xa-air-uiv2-rounds-loop (fn pairs (rem i64) (only-pos i64) excl-m f60-m (edg-nid i64))
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)) (caps (xa-air-fn-caps fn)))
     (if (or (fx<= rem 0) (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-opt-has-handler-p blocks 0 nb)
@@ -2581,7 +2574,8 @@
                      (vb-all (if has-jv (xa-air-uiv2-vb-all-map rpo blocks (map)) (map)))
                      (lh-fed (if (and has-jv (xa-air-r2-has-lh-p blocks 0 nb)) (xa-air-uiv2-lh-fed-map blocks nb) (map)))
                      (hit (xa-air-uiv2-try-rpo fn pairs rpo rpo blocks preds-m idom euler be-m (xa-air-fn-valtbl fn) frefs it only-pos excl-m f60-m inc-m vb-all lh-fed edg-nid nil)))
-                (if (null hit) (cons fn f60-m) (xa-air-uiv2-rounds-loop (nth 0 hit) pairs (fx- rem 1) only-pos excl-m (nth 1 hit) (nth 2 hit)))))))))))
+                (if (or (null hit) (not (xa-air-opt-arena-lifetimes-ok-p (nth 0 hit)))) (cons fn f60-m)
+                  (xa-air-uiv2-rounds-loop (nth 0 hit) pairs (fx- rem 1) only-pos excl-m (nth 1 hit) (nth 2 hit)))))))))))
 ;; Runs up to `rem` unboxing rounds across eligible loop headers and fixnum joins, excluding slots in `excl-m`.
 (def xa-air-uiv2-rounds-ex (fn (rem i64) (only-pos i64) excl-m f60-m)
   (xa-air-uiv2-rounds-loop fn (xa-air-uiv2-pairs-p fn) rem only-pos excl-m f60-m 0))

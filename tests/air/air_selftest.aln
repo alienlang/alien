@@ -1383,6 +1383,56 @@
         nil (list "handler" "h.catch.enter")))
     nil))
 
+;; A module whose function `f` takes `v` and consists of `blocks`.
+(def- xa-air-t-hcase-mod (blocks)
+  (cat "(air-module m (func f ((v val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn) (caps)) "
+    (cat blocks "))")))
+
+;; Checks that a target of h.case may use every val defined before it, here past an earlier h.case and through a successor.
+(def- xa-air-t-hcase-before ()
+  (xa-air-t-assert "hcase-def-before"
+    (car (xa-air-verify-str
+           (xa-air-t-hcase-mod
+             "(block e ((v val)) (h.case v (foo (l)) (default (l))) (= (a val) (h.cons v v)) (h.case v (foo (j)) (default (k))) (ret a))
+              (block j () (ret a)) (block k () (jump (m))) (block m () (ret a)) (block l () (ret v))")))))
+
+;; The arms of h.case are edges that leave its block in the middle: an arena val passed through one is dead after the exit in
+;; the target, and a target sees neither the vals of another arm, nor any val defined after the h.case, nor its result.
+(def- xa-air-t-hcase ()
+  (cons (xa-air-t-hcase-before)
+    (xa-air-t-neg-loop
+      (list
+        (list "verify" "neg-hcase-def-after"
+          (xa-air-t-hcase-mod
+            "(block e ((v val)) (h.case v (foo (j)) (default (k))) (= (a val) (h.cons v v)) (jump (k)))
+             (block j () (ret a)) (block k () (ret v))")
+          (list "SSA dominance violation: use of a") nil)
+        (list "verify" "neg-hcase-def-after-successor"
+          (xa-air-t-hcase-mod
+            "(block e ((v val)) (h.case v (foo (j)) (default (k))) (= (a val) (h.cons v v)) (jump (k)))
+             (block j () (jump (l))) (block k () (ret v)) (block l () (ret a))")
+          (list "SSA dominance violation: use of a") nil)
+        (list "verify" "neg-hcase-result-in-arm"
+          (xa-air-t-hcase-mod
+            "(block e ((v val)) (= (a val) (h.case v (foo (j)) (default (k)))) (ret a))
+             (block j () (ret a)) (block k () (ret v))")
+          (list "SSA dominance violation: use of a") nil)
+        (list "verify" "neg-hcase-arm-dom"
+          (xa-air-t-hcase-mod
+            "(block e ((v val)) (h.case v (foo (j)) (default (k))) (ret v))
+             (block j () (= (a val) (h.cons v v)) (ret a)) (block k () (ret a))")
+          (list "SSA dominance violation: use of a") nil)
+        (list "verify" "neg-hcase-arm-killed"
+          (xa-air-t-hcase-mod
+            "(block e ((v val)) (h.arena.enter) (= (a val) (h.cons v v)) (h.case v (foo (j a)) (default (j v))) (jump (j v)))
+             (block j ((p val)) (= (z val) (h.arena.exit v)) (ret p))")
+          (list "Use of killed arena val p after h.arena.exit") nil)
+        (list "verify-eff" "neg-hcase-arm-loop"
+          "(air-module m (func f ((v val)) -> (val) (attrs (effects trap) (caps))
+             (block e ((v val)) (jump (b))) (block b () (h.case v (foo (b)) (default (k))) (ret v)) (block k () (ret v))))"
+          (list "Effect summary mismatch") nil))
+      nil)))
+
 ;; --- Entry point ---
 
 (def xa-air-selftest ()
@@ -1391,7 +1441,8 @@
                    (list
                      (xa-air-t-tables)
                      (xa-air-t-roundtrips)
-                     (xa-air-t-negative))
+                     (xa-air-t-negative)
+                     (xa-air-t-hcase))
                    nil)
                  nil)))
     (if (null fails) "ok" fails)))

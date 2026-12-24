@@ -462,7 +462,86 @@
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "clo_noattr" "h.clo.new") 1) "sroa-clo-no-attr-untouched")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "clo_esc" "h.clo.new") 1) "sroa-clo-returned-kept")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "clo_st" "h.clo.new") 1) "sroa-clo-stored-kept"))
-          (append (xa-air-uiv2-split-selftest) (append (xa-air-rt61-selftest) (reverse (xa-air-sroa-bx-selftest)))))))))
+          (append (xa-air-opt-licm-st-fails (xa-air-opt-arena-retag-selftest) nil) (append (xa-air-uiv2-split-selftest) (append (xa-air-rt61-selftest) (reverse (xa-air-sroa-bx-selftest))))))))))
+
+;; Runs pass `f` on `src` with the arena text `enter`/`leave` spliced in. True when both sides verify and the output has `n` of `op`.
+(def- xa-air-st-arena-pass-p (f src enter leave (op str) (n i64)) -> bool
+  (let* ((p (xa-air-parse-str (cat "(air-module m (func f ((x i64) (y i64) (w i32) (c b1) (v val)) -> (val) "
+                                "(attrs (effects read write alloc move hp trap div noreturn) loop-opt) " (funcall src enter leave) "))")))
+         (m (cdr p)))
+    (and (car p) (car (xa-air-verify-mod m))
+         (let* ((g (funcall f (car (xa-air-mod-funcs m)))) (bs (xa-air-fn-blocks g)))
+           (and (car (xa-air-verify-mod (xa-air-mk-mod "m" (xa-air-mod-data m) (list g) (xa-air-mod-attrs m))))
+                (fx= (xa-air-opt-loop-st-count bs 0 (vec-len bs) op 0) n))))))
+
+;; Expects `n` of `op` with an arena and `n0` in the same code without one, so a pass that merely stopped firing fails too.
+(def- xa-air-st-arena-row ((name str) f (op str) (n i64) (n0 i64) src)
+  (xa-air-opt-licm-st-check
+    (and (xa-air-st-arena-pass-p f src "(h.arena.enter) " "(= (r0 val) (h.arena.exit v)) " op n)
+         (xa-air-st-arena-pass-p f src "" "" op n0))
+    name))
+
+;; `j` joins the first arena with one opened by block `r`. True when the verifier accepts a use of `v` after the join,
+;; where `succs` orders the two edges.
+(def- xa-air-st-arena-merge-p ((v str) (succs str)) -> bool
+  (car (xa-air-verify-str
+         (cat "(air-module m (func f ((c b1) (v val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn)) "
+           "(block e ((c b1) (v val)) (h.arena.enter) (= (a val) (h.cons v v)) (br c " succs ")) (block l () (jump j)) "
+           "(block r () (= (x val) (h.arena.exit v)) (h.arena.enter) (jump j)) (block j () (= (d val) (h.cons v v)) (br c k m)) "
+           "(block k () (jump m)) (block m () (= (z val) (h.arena.exit " v ")) (ret z))))"))))
+
+;; A val built inside an arena is dead after its exit, so a pass may not define one there for a later use.
+(def xa-air-opt-arena-retag-selftest ()
+  (let* ((e "(block e ((x i64) (y i64) (w i32) (c b1) (v val)) ")
+         (call (lambda (r a) (cat "(= (" r " val) (call.rt (sym rt_b_length) " a ")) ")))
+         (diamond
+           (lambda (en ex)
+             (cat e "(= (s1 val) (l.fix.word (i 8)) (attr tag0 t)) (= (s2 val) (l.fix.word (i 16)) (attr tag0 t)) " en
+               "(br c a o)) (block a () (jump (j s1))) (block o () (jump (j s2))) (block j ((s val)) " ex (funcall call "r2" "s") "(ret r2))"))))
+    (list
+      (xa-air-opt-licm-st-check (and (xa-air-st-arena-merge-p "d" "l r") (not (xa-air-st-arena-merge-p "a" "l r"))) "arena-merge")
+      (xa-air-opt-licm-st-check (and (xa-air-st-arena-merge-p "d" "r l") (not (xa-air-st-arena-merge-p "a" "r l"))) "arena-merge-swapped")
+      ;; The loop counter `p` is boxed inside the arena, then again after it.
+      (xa-air-st-arena-row "arena-uiv2-segment" (lambda (fn) (car (xa-air-opt-uiv2-fn-ex fn))) "l.fix.word" 4 3
+        (lambda (en ex)
+          (cat e "(= (z val) (l.fix.word (i 0)) (attr tag0 t)) (jump (h z))) (block h ((p val (fix))) (attrs loop-header) "
+            "(= (b i64) (l.val.bits p)) (= (k b1) (l.lt b (i 800))) (br k l q)) "
+            "(block l () (= (b2 i64) (l.add b (i 8))) (= (p2 val) (l.fix.word b2) (attr tag0 t)) (jump (h p2))) "
+            "(block q () " en "(jump q1)) (block q1 () " (funcall call "r1" "p") ex (funcall call "r2" "p") "(ret r2))")))
+      ;; `p` crosses an edge inside the arena and is used after it, where a local re-tag would be dead.
+      (xa-air-st-arena-row "arena-uiv2-edge" (lambda (fn) (car (xa-air-opt-uiv2-fn-ex fn))) "l.fix.word" 3 4
+        (lambda (en ex)
+          (cat e "(= (z val) (l.fix.word (i 0)) (attr tag0 t)) (jump (h z))) (block h ((p val (fix))) (attrs loop-header) "
+            "(= (b i64) (l.val.bits p)) (= (k b1) (l.lt b (i 800))) (br k l q)) "
+            "(block l () (= (b2 i64) (l.add b (i 8))) (= (p2 val) (l.fix.word b2) (attr tag0 t)) (jump (h p2))) "
+            "(block q () (= (u val) (l.fix.word (i 8)) (attr tag0 t)) " en "(jump q1)) (block q1 () (br c (j p) (o))) (block o () (jump (j u))) "
+            "(block j ((s val)) " ex (funcall call "r2" "s") "(ret r2))")))
+      ;; The join param `s` is `(l.fix.word t3)` on both edges and is used after the exit.
+      (xa-air-st-arena-row "arena-dedup-phi" xa-air-opt-r1-dedup-phi-fn "l.fix.word" 2 1
+        (lambda (en ex)
+          (cat e "(= (t1 i64) (l.shl x (i 3))) (= (s1 val) (l.fix.word t1) (attr tag0 t)) "
+            "(= (t2 i64) (l.shl y (i 3))) (= (s2 val) (l.fix.word t2) (attr tag0 t)) " en "(br c (j s1 t1) (o))) "
+            "(block o () (jump (j s2 t2))) (block j ((s val) (t3 i64)) (l.store (type i64) v (i 3) t3) " ex "(ret s))")))
+      ;; Merging `s` with a select would define it inside the arena.
+      (xa-air-st-arena-row "arena-br-select" xa-air-opt-br-select-fn "l.select" 0 1 diamond)
+      (xa-air-st-arena-row "arena-ifconv" xa-air-opt-l-ifconv-fn "l.select" 0 1 diamond)
+      ;; Cold calls on both sides of the exit use the same boxed word and constant.
+      (xa-air-st-arena-row "arena-f61-remat" xa-air-r2u64-fit61-unbox-fn "l.fix.word" 3 2
+        (lambda (en ex)
+          (cat e "(= (n i64) (l.sext (type i64) w)) (= (n8 i64) (l.shl n (i 3))) (= (s val) (l.fix.word n8) (attr tag0 t)) (= (k val) (h.const (i 9))) "
+            "(br c o q)) (block o () (ret s)) (block q () (attrs cold) " en
+            (funcall call "r1" "s k") ex (funcall call "r2" "s k") "(ret r2))")))
+      ;; `u` is untagged inside the arena and re-tagged after it. Folding the shifts returns the dead `k` itself.
+      (xa-air-st-arena-row "arena-fix-sar3" xa-air-opt-fix-sar3-fold-fn "l.shl" 1 0
+        (lambda (en ex)
+          (cat e en "(= (a val) (h.const (i 9)) (facts fix)) (br c (j a) (o))) (block o () (= (a2 val) (h.const (i 16)) (facts fix)) (jump (j a2))) "
+            "(block j ((k val (fix))) (= (b i64) (l.val.bits k)) (= (u i64) (l.sar b (i 3))) " ex
+            "(= (s i64) (l.shl u (i 3))) (= (r2 val) (l.fix.word s) (attr tag0 t)) (ret r2))")))
+      ;; The word is tested inside the arena and selected after it, so re-tagging at the test would be too early.
+      (xa-air-st-arena-row "arena-u64-fixnump" xa-air-opt-u64-fixnump-fn "l.fix.word" 0 1
+        (lambda (en ex)
+          (cat e "(= (n val) (call.rt (sym rt_u64_to_val) x)) " en "(= (b i64) (l.val.bits n)) (= (g i64) (l.and b (i 7))) "
+            "(= (k b1) (l.eq g (i 0))) " ex "(= (r val) (l.select k n v)) (ret r))"))))))
 
 ;; One `rt61` fixture loop `nm` (extra function attributes `fat`): a cursor `p` (header parameter facts `pfx`) entering
 ;; `hdr` from an entry block that binds the length `ln` of `s`, runs `ent`, binds the limit `e` (expression `lim`) and

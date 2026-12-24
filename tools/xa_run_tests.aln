@@ -1855,6 +1855,7 @@
       (xrt-cmd-job "lib-tc-r15-borrow" "" (xrt-aln-script repo "tests/multi_target/lib_objects/lib_tc_r15_borrow_test.aln" nil) env wd 180)
       (xrt-cmd-job "opt-h2l-f64-result-f64vec-sroa" "" (xrt-aln-script repo "tests/multi_target/optimizer/opt_h2l_f64_result_f64vec_sroa_test.aln" nil) env wd 180)
       (xrt-cmd-job "oss-cpp-headroom-opt" "" (xrt-aln-script repo "tests/multi_target/optimizer/oss_cpp_headroom_opt_test.aln" nil) env wd 180)
+      (xrt-cmd-job "o2-with-arena-barrier" "" (xrt-aln-script repo "tests/multi_target/optimizer/o2_with_arena_barrier_test.aln" nil) env wd 180)
       (xrt-cmd-job "arena-streaming-rss" "" (xrt-aln-script repo "tests/multi_target/runtime/arena_streaming_rss_test.aln" nil) env wd 300)
       (xrt-cmd-job "freestanding-cptr-f32fuse" "" (xrt-aln-script repo "tests/multi_target/freestanding/freestanding_cptr_f32fuse_test.aln" nil) env wd 180)
       (xrt-cmd-job "freestanding-batch1" "" (xrt-aln-script repo "tests/multi_target/freestanding/freestanding_batch1_test.aln" nil) env wd 180)

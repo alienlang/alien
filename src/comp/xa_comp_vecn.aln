@@ -2642,11 +2642,6 @@
           (xa-air-exrem-clone (cdr ubks) ins-shl ins-fw dn vt tk2 (put sink-m u (cons i2 (cons i1 old-s)))
             (put csub-m u (put old-c dn (list 'var nv)))))))))
 
-;; Reverse per-block cloned instruction lists in `sink-m` once (`O(k)` total).
-(def- xa-air-exrem-rev-m (ks sink-m acc)
-  (if (null ks) acc
-    (let ((u (car ks))) (xa-air-exrem-rev-m (cdr ks) sink-m (put acc u (reverse (get sink-m u)))))))
-
 ;; Scan one hot block `iv` for cold-exit-only `(l.shl x 3) + (l.fix.word s)` pairs or standalone `(l.shl x 3)`.
 (def- xa-air-exrem-scan-iv ((iv vec) (i i64) (n i64) (b i64) (blocks vec) (nb i64) idom ex-m vt um uc frefs shl-m drop-m tk sink-m csub-m)
   (if (fx>= i n) (list drop-m tk sink-m csub-m)
@@ -2744,8 +2739,8 @@
                  (frefs (xa-air-uiv-fact-refs fn blocks 0 nb (map)))
                  (r (xa-air-exrem-walk blocks 0 nb idom ex-m vt (car ur) (cdr ur) frefs (map) (map) (map) (map))))
             (if (fx= (map-len (nth 0 r)) 0) fn
-              (let ((nfn (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb (nth 0 r) (xa-air-exrem-rev-m (map-keys (nth 1 r)) (nth 1 r) (map)) (nth 2 r) nil))))
-                (if (xa-air-opt-loop-fn-ok-p nfn) nfn fn)))))))))
+              (let ((nfn (xa-air-r1-sink-commit fn (nth 0 r) (map-fold (lambda (m k xs) (put m k (reverse xs))) (map) (nth 1 r)) (nth 2 r))))
+                (if (and (not (eq nfn fn)) (xa-air-opt-loop-fn-ok-p nfn)) nfn fn)))))))))
 
 ;; True when single-use `d0` feeds a nearby same-block signed comparison against an 8-aligned immediate (`(l.le d0 64)` -> untaggable).
 (def xa-air-opt-sf-imm-cmp8-p ((insts vec) (i i64) (n i64) d0) -> bool
