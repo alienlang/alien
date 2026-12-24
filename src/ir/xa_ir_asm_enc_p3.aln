@@ -1,0 +1,289 @@
+;;; src/ir/xa_ir_asm_enc_p3.aln -- x86-64 privileged ISA opcode sizing/encoding/GAS (opcodes 421..439)
+;;; and factored scalar ALU32 / CRC32C / AVX2-int helpers keeping xa_ir_asm.aln and xa_ir_asm_enc.aln <= 2,950 LOC.
+;;; Pure Stage-0 Alien dialect (zero defvar/setq/while).
+
+;; Validate control-register number for `mov-rcr` (`cr` in `{0,2,3,4}`) or `mov-crr` (`cr` in `{0,3,4}`).
+(def- xa-p3-chk-cr ((cr i64) (wr-p bool)) -> i64
+  (cond
+    ((not (and (numberp cr) (not (f64p cr)))) (error (cat "x86-64 CR operand must be integer, got: " (str cr))))
+    ((or (fx= cr 0) (fx= cr 3) (fx= cr 4) (and (not wr-p) (fx= cr 2))) cr)
+    (t (error (cat "x86-64 disallowed CR register number: " (str cr))))))
+
+;; Encode ModR/M (+ optional SIB for rsp/r12 or disp8=0 for rbp/r13) for zero-displacement `[base]` with `/ext`.
+(def- xa-p3-enc-mem0 ((ext i64) (base i64) acc)
+  (let ((bl (xa-reg-lo base)))
+    (cond
+      ((fx= bl 4) (cons (xa-pk2 (xa-modrm 0 ext 4) 36) acc))
+      ((fx= bl 5) (cons (xa-pk2 (xa-modrm 1 ext 5) 0) acc))
+      (t (cons (xa-pk1 (xa-modrm 0 ext bl)) acc)))))
+
+;; Return exact encoded byte size for x86-64 privileged opcodes `421..439`.
+(def xa-inst-size-p3 (ins) -> i64
+  (let ((op (car ins)))
+    (case op
+      ((421 422 423 425) 1)
+      (426 2)
+      ((424 427 439) 3)
+      ((428 429 433) (fx+ 3 (xa-reg-hi (xa-chk-reg16 (nth 1 ins) "p3-priv"))))
+      (434 (fx+ 3 (xa-reg-hi (xa-chk-reg16 (nth 2 ins) "mov-crr"))))
+      ((430 431 432)
+       (let ((b (xa-chk-reg16 (nth 1 ins) "p3-mem0")))
+         (fx+ (fx+ 2 (xa-reg-hi b)) (xa-mem-tail-len b 0))))
+      ((435 436 437 438)
+       (let ((b (xa-chk-reg16 (nth 1 ins) "fxsave64/xsave64")))
+         (fx+ 3 (xa-mem-tail-len b 0))))
+      (else (xa-x64-mir-unknown-err op)))))
+
+;; Encode x86-64 privileged opcodes `421..439` into packed byte chunks matching GNU `as` 1-to-1.
+(def xa-enc-inst-p3 (ins acc)
+  (let ((op (car ins)))
+    (case op
+      (421 (cons (xa-pk1 251) acc))
+      (422 (cons (xa-pk1 250) acc))
+      (423 (cons (xa-pk1 252) acc))
+      (424 (cons (xa-pk3 15 1 248) acc))
+      (425 (cons (xa-pk1 156) acc))
+      (426 (cons (xa-pk2 72 207) acc))
+      (427 (cons (xa-pk3 72 15 7) acc))
+      (439 (cons (xa-pk3 15 1 202) acc))
+      ((428 429)
+       (let* ((r (xa-chk-reg16 (nth 1 ins) (if (fx= op 428) "str-r" "ltr-r")))
+              (mrm (xa-modrm 3 (if (fx= op 428) 1 3) (xa-reg-lo r))))
+         (if (fx= (xa-reg-hi r) 1) (cons (xa-pk4 65 15 0 mrm) acc) (cons (xa-pk3 15 0 mrm) acc))))
+      ((430 431 432)
+       (let* ((b (xa-chk-reg16 (nth 1 ins) "p3-mem0"))
+              (ext (case op (430 3) (431 2) (else 7)))
+              (a1 (if (fx= (xa-reg-hi b) 1) (cons (xa-pk3 65 15 1) acc) (cons (xa-pk2 15 1) acc))))
+         (xa-p3-enc-mem0 ext b a1)))
+      (433
+       (let* ((d (xa-chk-reg16 (nth 1 ins) "mov-rcr"))
+              (cr (xa-p3-chk-cr (nth 2 ins) nil))
+              (mrm (xa-modrm 3 cr (xa-reg-lo d))))
+         (if (fx= (xa-reg-hi d) 1) (cons (xa-pk4 65 15 32 mrm) acc) (cons (xa-pk3 15 32 mrm) acc))))
+      (434
+       (let* ((cr (xa-p3-chk-cr (nth 1 ins) t))
+              (s (xa-chk-reg16 (nth 2 ins) "mov-crr"))
+              (mrm (xa-modrm 3 cr (xa-reg-lo s))))
+         (if (fx= (xa-reg-hi s) 1) (cons (xa-pk4 65 15 34 mrm) acc) (cons (xa-pk3 15 34 mrm) acc))))
+      ((435 436 437 438)
+       (let* ((b (xa-chk-reg16 (nth 1 ins) "fxsave64/xsave64"))
+              (rex (fxor 72 (xa-reg-hi b)))
+              (ext (case op (435 0) (436 1) (437 4) (else 5))))
+         (xa-p3-enc-mem0 ext b (cons (xa-pk3 rex 15 174) acc))))
+      (else (xa-x64-mir-unknown-err op)))))
+
+;; Render Intel-syntax GAS assembly line for x86-64 privileged opcodes `421..439`.
+(def xa-gas-inst-p3 (op ins) -> str
+  (case op
+    (421 "  sti\n")
+    (422 "  cli\n")
+    (423 "  cld\n")
+    (424 "  swapgs\n")
+    (425 "  pushfq\n")
+    (426 "  iretq\n")
+    (427 "  sysretq\n")
+    (439 "  clac\n")
+    (428 (xa-cat3 "  str " (xa-reg32-name (nth 1 ins)) "\n"))
+    (429 (xa-cat3 "  ltr " (xa-reg16-name (nth 1 ins)) "\n"))
+    (430 (xa-cat3 "  lidt [" (xa-reg-name (nth 1 ins)) "]\n"))
+    (431 (xa-cat3 "  lgdt [" (xa-reg-name (nth 1 ins)) "]\n"))
+    (432 (xa-cat3 "  invlpg byte ptr [" (xa-reg-name (nth 1 ins)) "]\n"))
+    (433 (xa-cat5 "  mov " (xa-reg-name (nth 1 ins)) ", cr" (str (xa-p3-chk-cr (nth 2 ins) nil)) "\n"))
+    (434 (xa-cat5 "  mov cr" (str (xa-p3-chk-cr (nth 1 ins) t)) ", " (xa-reg-name (nth 2 ins)) "\n"))
+    (435 (xa-cat3 "  fxsave64 [" (xa-reg-name (nth 1 ins)) "]\n"))
+    (436 (xa-cat3 "  fxrstor64 [" (xa-reg-name (nth 1 ins)) "]\n"))
+    (437 (xa-cat3 "  xsave64 [" (xa-reg-name (nth 1 ins)) "]\n"))
+    (438 (xa-cat3 "  xrstor64 [" (xa-reg-name (nth 1 ins)) "]\n"))
+    (else (xa-x64-mir-unknown-err op))))
+
+;; Register operand positions for `xa-gcd-regpos` on x86-64 privileged opcodes `421..439`.
+(def xa-gcd-regpos-p3 (op)
+  (case op
+    ((421 422 423 424 425 426 427 439) nil)
+    ((428 429 430 431 432 433 435 436 437 438) '(1))
+    (434 '(2))
+    (else 'unk)))
+
+;; Return encoded byte size of SSE4.2 `crc32c-rr` (op 405: `(405 dst src width)` with `width` in `1|2|4|8`).
+(def xa-crc32c-size ((dst i64) (src i64) (w i64)) -> i64
+  (cond
+    ((fx= w 8) 6)
+    ((fx= w 4) (if (or (fx>= dst 8) (fx>= src 8)) 6 5))
+    ((fx= w 2) (if (or (fx>= dst 8) (fx>= src 8)) 7 6))
+    ((fx= w 1) (if (or (fx>= dst 8) (fx>= src 4)) 6 5))
+    (t (error (cat "xa-crc32c-size: invalid width " (str w))))))
+
+;; Encode SSE4.2 `crc32c-rr` (op 405): `F2 [REX.W] 0F 38 F1 /r` (q/l), `66 F2 [REX] 0F 38 F1 /r` (w), `F2 [REX] 0F 38 F0 /r` (b).
+(def xa-enc-crc32c-raw ((dst i64) (src i64) (w i64) acc)
+  (let* ((d (xa-chk-reg16 dst "crc32c")) (s (xa-chk-reg16 src "crc32c"))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s)))
+         (opc (if (fx= w 1) 240 241))
+         (rex (fxor 64 (fxor (if (fx= w 8) 8 0) (fxor (fxshl (xa-reg-hi d) 2) (xa-reg-hi s)))))
+         (need-rex (or (fx= w 8) (fx>= d 8) (fx>= s 8) (and (fx= w 1) (fx>= s 4)))))
+    (cond
+      ((fx= w 2)
+       (if need-rex (cons (xa-pk1 mrm) (cons (xa-pk6 102 242 rex 15 56 opc) acc))
+         (cons (xa-pk6 102 242 15 56 opc mrm) acc)))
+      ((or (fx= w 8) (fx= w 4) (fx= w 1))
+       (if need-rex (cons (xa-pk6 242 rex 15 56 opc mrm) acc) (cons (xa-pk5 242 15 56 opc mrm) acc)))
+      (t (error (cat "xa-enc-crc32c-raw: invalid width " (str w)))))))
+
+;; Format Intel-syntax GAS listing line for SSE4.2 `crc32c-rr` (op 405).
+(def xa-gas-crc32c ((dst i64) (src i64) (w i64)) -> str
+  (cond
+    ((fx= w 8) (xa-cat5 "  crc32 " (xa-reg-name dst) ", " (xa-reg-name src) "\n"))
+    ((fx= w 4) (xa-cat5 "  crc32 " (xa-reg32-name dst) ", " (xa-reg32-name src) "\n"))
+    ((fx= w 2) (xa-cat5 "  crc32 " (xa-reg32-name dst) ", " (xa-reg16-name src) "\n"))
+    ((fx= w 1) (xa-cat5 "  crc32 " (xa-reg32-name dst) ", " (xa-reg8-name src) "\n"))
+    (t (error (cat "xa-gas-crc32c: invalid width " (str w))))))
+
+;; Size & raw byte encoding for 32-bit `add r32, imm` (`op 266`, sets 32-bit OF/ZF and zero-extends dst).
+(def xa-add32ri-size ((dst i64) (imm i64)) -> i64
+  (let ((hi (xa-reg-hi dst))) (cond ((xa-i8-fits imm) (fx+ 3 hi)) ((fx= dst 0) 5) (t (fx+ 6 hi)))))
+
+(def xa-enc-add32ri-raw (dst imm acc)
+  (let* ((d (if (and (numberp dst) (fx>= dst 0) (fx<= dst 15)) dst (error "add32-ri: reg out of range")))
+         (hi (xa-reg-hi d)) (mrm (xa-modrm 3 0 (xa-reg-lo d))))
+    (cond ((xa-i8-fits imm) (if (fx= hi 0) (cons (xa-pk3 131 mrm imm) acc) (cons (xa-pk4 65 131 mrm imm) acc)))
+          ((fx= d 0) (cons (xa-pk1-u32 5 (xa-chk-i32 imm "add32-ri")) acc))
+          ((fx= hi 0) (cons (xa-pk2-u32 129 mrm (xa-chk-i32 imm "add32-ri")) acc))
+          (t (cons (xa-pk3-u32 65 129 mrm (xa-chk-i32 imm "add32-ri")) acc)))))
+
+;; Exact byte length for 32-bit zero-extending scalar ALU & LEA opcodes `279..288`.
+(def xa-alu32-size (ins) -> i64
+  (let ((op (car ins)))
+    (case op
+      ((279 280 281 282) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 3 2))
+      (283 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
+      (284 (fx+ (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 1 0) (if (xa-i8-fits (nth 3 ins)) 3 6)))
+      ((285 286) (fx+ (xa-reg-hi (nth 1 ins)) (if (fx= (nth 2 ins) 1) 2 3)))
+      (287 (fx+ (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8) (fx>= (nth 3 ins) 8)) 2 1)
+                (xa-idx-disp-tail-len (nth 2 ins) (nth 5 ins))))
+      (288 (fx+ (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 2 1)
+                (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
+      (else (xa-x64-mir-unknown-err op)))))
+
+;; Raw byte encoder for 32-bit zero-extending scalar ALU & LEA opcodes `279..288` (omits REX when all regs < 8).
+(def xa-enc-alu32-raw (ins acc)
+  (let ((op (car ins)))
+    (case op
+      ((279 280 281 282)
+       (let* ((d (xa-chk-reg16 (nth 1 ins) "alu32-rr")) (s (xa-chk-reg16 (nth 2 ins) "alu32-rr"))
+              (opc (case op (279 1) (280 41) (281 9) (else 33)))
+              (r (xa-reg-hi s)) (b (xa-reg-hi d)) (mrm (xa-modrm 3 (xa-reg-lo s) (xa-reg-lo d))))
+         (if (fx= (fxor r b) 0) (cons (xa-pk2 opc mrm) acc) (cons (xa-pk3 (xa-rex 0 r 0 b) opc mrm) acc))))
+      (283
+       (let* ((d (xa-chk-reg16 (nth 1 ins) "imul32-rr")) (s (xa-chk-reg16 (nth 2 ins) "imul32-rr"))
+              (r (xa-reg-hi d)) (b (xa-reg-hi s)) (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+         (if (fx= (fxor r b) 0) (cons (xa-pk3 15 175 mrm) acc) (cons (xa-pk4 (xa-rex 0 r 0 b) 15 175 mrm) acc))))
+      (284
+       (let* ((d (xa-chk-reg16 (nth 1 ins) "imul32-rri")) (s (xa-chk-reg16 (nth 2 ins) "imul32-rri"))
+              (imm (nth 3 ins)) (r (xa-reg-hi d)) (b (xa-reg-hi s))
+              (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))) (rx (not (fx= (fxor r b) 0))))
+         (if (xa-i8-fits imm)
+           (if rx (cons (xa-pk4 (xa-rex 0 r 0 b) 107 mrm imm) acc) (cons (xa-pk3 107 mrm imm) acc))
+           (let ((i32 (xa-chk-i32 imm "imul32-rri")))
+             (if rx (cons (xa-pk3-u32 (xa-rex 0 r 0 b) 105 mrm i32) acc) (cons (xa-pk2-u32 105 mrm i32) acc))))))
+      ((285 286)
+       (let* ((d (xa-chk-reg16 (nth 1 ins) "sh32-ri"))
+              (c0 (nth 2 ins))
+              (c (if (and (numberp c0) (not (f64p c0)) (fx>= c0 1) (fx<= c0 31)) c0 (error "sh32-ri: shift count out of 1..31")))
+              (hi (xa-reg-hi d))
+              (mrm (xa-modrm 3 (if (fx= op 285) 4 5) (xa-reg-lo d))))
+         (cond
+           ((fx= c 1)
+            (if (fx= hi 1) (cons (xa-pk3 65 209 mrm) acc) (cons (xa-pk2 209 mrm) acc)))
+           ((fx= hi 1) (cons (xa-pk4 65 193 mrm c) acc))
+           (t (cons (xa-pk3 193 mrm c) acc)))))
+      (287
+       (let* ((d (xa-chk-reg16 (nth 1 ins) "lea32-sib")) (b (xa-chk-reg16 (nth 2 ins) "lea32-sib"))
+              (i (xa-chk-sib-idx (nth 3 ins) (nth 4 ins)))
+              (rex (xa-rex 0 (xa-reg-hi d) (xa-reg-hi i) (xa-reg-hi b))))
+         (xa-enc-sib-tail-raw (xa-reg-lo d) b i (nth 4 ins) (nth 5 ins)
+           (if (fx= rex 64) (cons (xa-pk1 141) acc) (cons (xa-pk2 rex 141) acc)))))
+      (288 (xa-enc-memop32-raw 141 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (else (xa-x64-mir-unknown-err op)))))
+
+;; Render Intel-syntax GAS lines for 32-bit zero-extending scalar ALU & LEA opcodes `279..288`.
+(def xa-gas-alu32 (op ins) -> str
+  (case op
+    ((279 280 281 282 283)
+     (xa-cat5 (case op (279 "  add ") (280 "  sub ") (281 "  or ") (282 "  and ") (else "  imul "))
+       (xa-reg32-name (nth 1 ins)) ", " (xa-reg32-name (nth 2 ins)) "\n"))
+    (284 (xa-cat5 "  imul " (xa-reg32-name (nth 1 ins)) ", " (xa-reg32-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
+    ((285 286) (xa-cat5 (if (fx= op 285) "  shl " "  shr ") (xa-reg32-name (nth 1 ins)) ", " (str (nth 2 ins)) "\n"))
+    (287 (xa-cat5 "  lea " (xa-reg32-name (nth 1 ins)) ", " (xa-gas-idxmem-disp (nth 2 ins) (nth 3 ins) (fxshl 1 (nth 4 ins)) (nth 5 ins)) "\n"))
+    (288 (xa-cat5 "  lea " (xa-reg32-name (nth 1 ins)) ", " (xa-gas-mem (nth 2 ins) (nth 3 ins)) "\n"))
+    (else (xa-x64-mir-unknown-err op))))
+
+;; Validate a 1-bit AVX2 128-bit lane selector immediate (0 or 1).
+(def xa-chk-u1 (n what)
+  (if (and (numberp n) (not (f64p n)) (or (fx= n 0) (fx= n 1)))
+    n
+    (error (cat "Invalid 0..1 lane immediate in " what ": " (str n)))))
+
+;; Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ, VEX.128 vmovq, and SSE/AVX-512 cmp/blend/movemask opcodes.
+(def xa-enc-avx2-int-raw (op ins acc)
+  (let ((d (xa-chk-reg16 (nth 1 ins) "avx2-int"))
+        (s (if (and (fx>= op 401) (fx<= op 404)) 0 (xa-chk-reg16 (nth 2 ins) "avx2-int"))))
+    (case op
+      ((249 250 251 252 268 269 273)
+       (xa-enc-vex-yyy-pp-raw 1 1 0
+         (case op (249 251) (250 219) (251 244) (268 100) (269 102) (273 250) (else 108))
+         d s (xa-chk-reg16 (nth 3 ins) "avx2-int") acc))
+      ((253 254 274 275)
+       (cons (xa-pk6 196 (xa-vex-b1 0 (xa-reg-hi s) 1) (xa-vex-b2-pp 0 d 1 1)
+               (if (or (fx= op 253) (fx= op 254)) 115 114)
+               (xa-modrm 3 (if (or (fx= op 253) (fx= op 274)) 2 6) (xa-reg-lo s))
+               (xa-chk-u8 (nth 3 ins) "vpsrld/vpslld/vpsrlq/vpsllq")) acc))
+      (255 (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s) 1) (xa-vex-b2-pp 0 0 1 1) 112
+                   (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s)) (xa-chk-u8 (nth 3 ins) "vpshufd")) acc))
+      (256 (xa-enc-vex-yy-pp-raw 2 1 89 d s acc))
+      (257 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vinserti128")))
+             (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) 56
+                     (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) (xa-chk-u1 (nth 4 ins) "vinserti128")) acc)))
+      (258 (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi s) (xa-reg-hi d) 3) (xa-vex-b2-pp 0 0 1 1) 57
+                   (xa-modrm 3 (xa-reg-lo s) (xa-reg-lo d)) (xa-chk-u1 (nth 3 ins) "vextracti128")) acc))
+      (259 (xa-enc-vex-rrr-pp-raw 1 1 1 0 110 d 0 s acc))
+      (260 (xa-enc-vex-rrr-pp-raw 1 1 1 0 126 s 0 d acc))
+      (264 (let* ((s2 (xa-chk-reg16 (nth 3 ins) "vpmullq"))
+                  (b1 (fxor 82 (fxor (fxshl (fx- 1 (xa-reg-hi d)) 7) (fxshl (fx- 1 (xa-reg-hi s2)) 5)))))
+             (cons (xa-pk6 98 b1 (fxor 133 (fxshl (fx- 15 s) 3)) 40 64 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2))) acc)))
+      (265 (let ((ib (xa-chk-u8 (nth 3 ins) "vprolq")) (b1 (fxor 209 (fxshl (fx- 1 (xa-reg-hi s)) 5))))
+             (cons (xa-pk1 ib) (cons (xa-pk6 98 b1 (fxor 133 (fxshl (fx- 15 d) 3)) 40 114 (xa-modrm 3 1 (xa-reg-lo s))) acc))))
+      (270 (let* ((s2 (xa-chk-reg16 (nth 3 ins) "vcmppd")) (ib (nth 4 ins)))
+             (if (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31))
+               (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 1) (xa-vex-b2-pp 0 s 1 1) 194 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc)
+               (error (cat "vcmppd: predicate imm8 out of range 0..31: " (str ib))))))
+      ((271 272) (xa-enc-vex-yy-pp-raw 1 (if (fx= op 271) 0 1) 80 d s acc))
+      (276 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vpblendd")) (ib (xa-chk-u8 (nth 4 ins) "vpblendd")))
+             (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) 2 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc)))
+      (277 (xa-enc-vex-yyy-pp-raw 2 1 0 55 d s (xa-chk-reg16 (nth 3 ins) "vpcmpgtq") acc))
+      (387 (xa-enc-vex-yyy-pp-raw 2 1 0 0 d s (xa-chk-reg16 (nth 3 ins) "vpshufb") acc))
+      (278 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vpblendvb")) (m (xa-chk-reg16 (nth 4 ins) "vpblendvb")))
+             (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) 76 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) (fxshl m 4)) acc)))
+      (393 (let* ((s2 (xa-chk-reg16 (nth 3 ins) "vcmpps")) (ib (nth 4 ins)))
+             (cond
+               ((not (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31)))
+                (error (cat "vcmpps: predicate imm8 out of range 0..31: " (str ib))))
+               ((fx< s2 8)
+                (cons (xa-pk5 197 (fxor (fxshl (fx- 1 (xa-reg-hi d)) 7) (fxor (fxshl (fx- 15 s) 3) 4)) 194
+                        (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc))
+               (t (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 1) (xa-vex-b2-pp 0 s 1 0) 194
+                          (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc)))))
+      ((394 395) (let ((s2 (xa-chk-reg16 (nth 3 ins) "vblendvp")) (m (xa-chk-reg16 (nth 4 ins) "vblendvp")))
+                   (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) (if (fx= op 394) 74 75)
+                           (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) (fxshl m 4)) acc)))
+      (396 (let ((dh (xa-reg-hi d)) (sh (xa-reg-hi s)) (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+             (if (or (fx= dh 1) (fx= sh 1)) (cons (xa-pk4 (xa-rex 0 dh 0 sh) 15 80 mrm) acc) (cons (xa-pk3 15 80 mrm) acc))))
+      (397 (let ((dh (xa-reg-hi d)) (sh (xa-reg-hi s)) (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+             (if (or (fx= dh 1) (fx= sh 1)) (cons (xa-pk5 102 (xa-rex 0 dh 0 sh) 15 80 mrm) acc) (cons (xa-pk4 102 15 80 mrm) acc))))
+      (398 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vpternlogd")) (ib (xa-chk-u8 (nth 4 ins) "vpternlogd")))
+             (cons (xa-pk1 ib) (cons (xa-pk6 98 (xa-evex-p0 3 d 0 s2) (fxor 5 (fxshl (fx- 15 s) 3)) 72 37 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2))) acc))))
+      ((399 400) (let ((ib (nth 3 ins)))
+                   (if (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31))
+                     (cons (xa-pk1 ib) (cons (xa-pk6 98 (xa-evex-p0 1 1 0 s) (fxor (if (fx= op 399) 4 133) (fxshl (fx- 15 d) 3)) 72 194 (xa-modrm 3 1 (xa-reg-lo s))) acc))
+                     (error (cat "vcmp512: predicate imm8 out of range 0..31: " (str ib))))))
+      ((401 402) (cons (xa-pk6 98 (xa-evex-p0 2 d 0 1) (if (fx= op 401) 126 254) 72 56 (xa-modrm 3 (xa-reg-lo d) 1)) acc))
+      ((403 404) (cons (xa-pk6 98 (xa-evex-p0 2 1 0 d) (if (fx= op 403) 126 254) 72 57 (xa-modrm 3 1 (xa-reg-lo d))) acc))
+      (else (xa-x64-mir-unknown-err op)))))

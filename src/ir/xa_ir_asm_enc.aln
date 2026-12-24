@@ -125,6 +125,7 @@
     ((56 163) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 3 2))
     (238 (if (fx>= (nth 1 ins) 8) 3 2))
     ((1 22 23 24 25 26 27 28 29 30 55 57 58 61 62 63 64 65 66 67 182 244) 3)
+    ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439) (xa-inst-size-p3 ins))
     (else (xa-x64-mir-unknown-err (car ins)))))
 ;; Return encoded byte size of push imm (2 bytes for i8, 5 bytes for i32).
 (def- xa-pushi-size (imm) (if (xa-i8-fits imm) 2 5))
@@ -401,36 +402,7 @@
     (267 (xa-push-nops-raw (xa-align-op-pad ins vaddr 63) acc))
     (190 (xa-enc-idxop-disp-raw 1 (xa-alu-rr-opcode (nth 5 ins)) (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (nth 4 ins) acc))
     (else (xa-x64-mir-unknown-err op)))))
-;; Return encoded byte size of SSE4.2 `crc32c-rr` (op 405: `(405 dst src width)` with `width` in `1|2|4|8`).
-(def xa-crc32c-size ((dst i64) (src i64) (w i64)) -> i64
-  (cond
-    ((fx= w 8) 6)
-    ((fx= w 4) (if (or (fx>= dst 8) (fx>= src 8)) 6 5))
-    ((fx= w 2) (if (or (fx>= dst 8) (fx>= src 8)) 7 6))
-    ((fx= w 1) (if (or (fx>= dst 8) (fx>= src 4)) 6 5))
-    (t (error (cat "xa-crc32c-size: invalid width " (str w))))))
-;; Encode SSE4.2 `crc32c-rr` (op 405): `F2 [REX.W] 0F 38 F1 /r` (q/l), `66 F2 [REX] 0F 38 F1 /r` (w), `F2 [REX] 0F 38 F0 /r` (b).
-(def xa-enc-crc32c-raw ((dst i64) (src i64) (w i64) acc)
-  (let* ((d (xa-chk-reg16 dst "crc32c")) (s (xa-chk-reg16 src "crc32c"))
-         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s)))
-         (opc (if (fx= w 1) 240 241))
-         (rex (fxor 64 (fxor (if (fx= w 8) 8 0) (fxor (fxshl (xa-reg-hi d) 2) (xa-reg-hi s)))))
-         (need-rex (or (fx= w 8) (fx>= d 8) (fx>= s 8) (and (fx= w 1) (fx>= s 4)))))
-    (cond
-      ((fx= w 2)
-       (if need-rex (cons (xa-pk1 mrm) (cons (xa-pk6 102 242 rex 15 56 opc) acc))
-         (cons (xa-pk6 102 242 15 56 opc mrm) acc)))
-      ((or (fx= w 8) (fx= w 4) (fx= w 1))
-       (if need-rex (cons (xa-pk6 242 rex 15 56 opc mrm) acc) (cons (xa-pk5 242 15 56 opc mrm) acc)))
-      (t (error (cat "xa-enc-crc32c-raw: invalid width " (str w)))))))
-;; Format Intel-syntax GAS listing line for SSE4.2 `crc32c-rr` (op 405).
-(def xa-gas-crc32c ((dst i64) (src i64) (w i64)) -> str
-  (cond
-    ((fx= w 8) (xa-cat5 "  crc32 " (xa-reg-name dst) ", " (xa-reg-name src) "\n"))
-    ((fx= w 4) (xa-cat5 "  crc32 " (xa-reg32-name dst) ", " (xa-reg32-name src) "\n"))
-    ((fx= w 2) (xa-cat5 "  crc32 " (xa-reg32-name dst) ", " (xa-reg16-name src) "\n"))
-    ((fx= w 1) (xa-cat5 "  crc32 " (xa-reg32-name dst) ", " (xa-reg8-name src) "\n"))
-    (t (error (cat "xa-gas-crc32c: invalid width " (str w))))))
+;; (`xa-crc32c-size`, `xa-enc-crc32c-raw`, `xa-gas-crc32c` live in `xa_ir_asm_enc_p3.aln`.)
 ;; Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
 ;; Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
 (def- xa-enc-fence-raw (k acc)
@@ -444,79 +416,11 @@
   (let ((op (car ins)))
     (cond ((fx< op 80) (xa-enc-inst-raw-low ins vaddr lbls acc))
           ((fx< op 130) (xa-enc-inst-raw-mid ins vaddr lbls acc))
+          ((and (fx>= op 421) (fx<= op 439)) (xa-enc-inst-p3 ins acc))
           ((or (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 321) (fx<= op 361)) (and (fx>= op 366) (fx<= op 383)) (fx= op 408) (fx= op 409)) (xa-enc-evex-zmm-raw op ins acc))
           ((or (and (fx>= op 249) (fx<= op 260)) (fx= op 264) (fx= op 265) (and (fx>= op 268) (fx<= op 278)) (fx= op 387) (and (fx>= op 393) (fx<= op 404))) (xa-enc-avx2-int-raw op ins acc))
           (t (xa-enc-inst-raw-high ins vaddr lbls acc)))))
-;; Validate a 1-bit AVX2 128-bit lane selector immediate (0 or 1).
-(def- xa-chk-u1 (n what)
-  (if (and (numberp n) (not (f64p n)) (or (fx= n 0) (fx= n 1)))
-    n
-    (error (cat "Invalid 0..1 lane immediate in " what ": " (str n)))))
-;; Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ, VEX.128 vmovq, and SSE/AVX-512 cmp/blend/movemask opcodes.
-(def xa-enc-avx2-int-raw (op ins acc)
-  (let ((d (xa-chk-reg16 (nth 1 ins) "avx2-int"))
-        (s (if (and (fx>= op 401) (fx<= op 404)) 0 (xa-chk-reg16 (nth 2 ins) "avx2-int"))))
-    (case op
-      ((249 250 251 252 268 269 273)
-       (xa-enc-vex-yyy-pp-raw 1 1 0
-         (case op (249 251) (250 219) (251 244) (268 100) (269 102) (273 250) (else 108))
-         d s (xa-chk-reg16 (nth 3 ins) "avx2-int") acc))
-      ((253 254 274 275)
-       (cons (xa-pk6 196 (xa-vex-b1 0 (xa-reg-hi s) 1) (xa-vex-b2-pp 0 d 1 1)
-               (if (or (fx= op 253) (fx= op 254)) 115 114)
-               (xa-modrm 3 (if (or (fx= op 253) (fx= op 274)) 2 6) (xa-reg-lo s))
-               (xa-chk-u8 (nth 3 ins) "vpsrld/vpslld/vpsrlq/vpsllq")) acc))
-      (255 (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s) 1) (xa-vex-b2-pp 0 0 1 1) 112
-                   (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s)) (xa-chk-u8 (nth 3 ins) "vpshufd")) acc))
-      (256 (xa-enc-vex-yy-pp-raw 2 1 89 d s acc))
-      (257 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vinserti128")))
-             (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) 56
-                     (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) (xa-chk-u1 (nth 4 ins) "vinserti128")) acc)))
-      (258 (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi s) (xa-reg-hi d) 3) (xa-vex-b2-pp 0 0 1 1) 57
-                   (xa-modrm 3 (xa-reg-lo s) (xa-reg-lo d)) (xa-chk-u1 (nth 3 ins) "vextracti128")) acc))
-      (259 (xa-enc-vex-rrr-pp-raw 1 1 1 0 110 d 0 s acc))
-      (260 (xa-enc-vex-rrr-pp-raw 1 1 1 0 126 s 0 d acc))
-      (264 (let* ((s2 (xa-chk-reg16 (nth 3 ins) "vpmullq"))
-                  (b1 (fxor 82 (fxor (fxshl (fx- 1 (xa-reg-hi d)) 7) (fxshl (fx- 1 (xa-reg-hi s2)) 5)))))
-             (cons (xa-pk6 98 b1 (fxor 133 (fxshl (fx- 15 s) 3)) 40 64 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2))) acc)))
-      (265 (let ((ib (xa-chk-u8 (nth 3 ins) "vprolq")) (b1 (fxor 209 (fxshl (fx- 1 (xa-reg-hi s)) 5))))
-             (cons (xa-pk1 ib) (cons (xa-pk6 98 b1 (fxor 133 (fxshl (fx- 15 d) 3)) 40 114 (xa-modrm 3 1 (xa-reg-lo s))) acc))))
-      (270 (let* ((s2 (xa-chk-reg16 (nth 3 ins) "vcmppd")) (ib (nth 4 ins)))
-             (if (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31))
-               (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 1) (xa-vex-b2-pp 0 s 1 1) 194 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc)
-               (error (cat "vcmppd: predicate imm8 out of range 0..31: " (str ib))))))
-      ((271 272) (xa-enc-vex-yy-pp-raw 1 (if (fx= op 271) 0 1) 80 d s acc))
-      (276 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vpblendd")) (ib (xa-chk-u8 (nth 4 ins) "vpblendd")))
-             (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) 2 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc)))
-      (277 (xa-enc-vex-yyy-pp-raw 2 1 0 55 d s (xa-chk-reg16 (nth 3 ins) "vpcmpgtq") acc))
-      (387 (xa-enc-vex-yyy-pp-raw 2 1 0 0 d s (xa-chk-reg16 (nth 3 ins) "vpshufb") acc))
-      (278 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vpblendvb")) (m (xa-chk-reg16 (nth 4 ins) "vpblendvb")))
-             (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) 76 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) (fxshl m 4)) acc)))
-      (393 (let* ((s2 (xa-chk-reg16 (nth 3 ins) "vcmpps")) (ib (nth 4 ins)))
-             (cond
-               ((not (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31)))
-                (error (cat "vcmpps: predicate imm8 out of range 0..31: " (str ib))))
-               ((fx< s2 8)
-                (cons (xa-pk5 197 (fxor (fxshl (fx- 1 (xa-reg-hi d)) 7) (fxor (fxshl (fx- 15 s) 3) 4)) 194
-                        (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc))
-               (t (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 1) (xa-vex-b2-pp 0 s 1 0) 194
-                          (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc)))))
-      ((394 395) (let ((s2 (xa-chk-reg16 (nth 3 ins) "vblendvp")) (m (xa-chk-reg16 (nth 4 ins) "vblendvp")))
-                   (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) (if (fx= op 394) 74 75)
-                           (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) (fxshl m 4)) acc)))
-      (396 (let ((dh (xa-reg-hi d)) (sh (xa-reg-hi s)) (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
-             (if (or (fx= dh 1) (fx= sh 1)) (cons (xa-pk4 (xa-rex 0 dh 0 sh) 15 80 mrm) acc) (cons (xa-pk3 15 80 mrm) acc))))
-      (397 (let ((dh (xa-reg-hi d)) (sh (xa-reg-hi s)) (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
-             (if (or (fx= dh 1) (fx= sh 1)) (cons (xa-pk5 102 (xa-rex 0 dh 0 sh) 15 80 mrm) acc) (cons (xa-pk4 102 15 80 mrm) acc))))
-      (398 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vpternlogd")) (ib (xa-chk-u8 (nth 4 ins) "vpternlogd")))
-             (cons (xa-pk1 ib) (cons (xa-pk6 98 (xa-evex-p0 3 d 0 s2) (fxor 5 (fxshl (fx- 15 s) 3)) 72 37 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2))) acc))))
-      ((399 400) (let ((ib (nth 3 ins)))
-                   (if (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31))
-                     (cons (xa-pk1 ib) (cons (xa-pk6 98 (xa-evex-p0 1 1 0 s) (fxor (if (fx= op 399) 4 133) (fxshl (fx- 15 d) 3)) 72 194 (xa-modrm 3 1 (xa-reg-lo s))) acc))
-                     (error (cat "vcmp512: predicate imm8 out of range 0..31: " (str ib))))))
-      ((401 402) (cons (xa-pk6 98 (xa-evex-p0 2 d 0 1) (if (fx= op 401) 126 254) 72 56 (xa-modrm 3 (xa-reg-lo d) 1)) acc))
-      ((403 404) (cons (xa-pk6 98 (xa-evex-p0 2 1 0 d) (if (fx= op 403) 126 254) 72 57 (xa-modrm 3 1 (xa-reg-lo d))) acc))
-      (else (xa-x64-mir-unknown-err op)))))
+;; (`xa-chk-u1` and `xa-enc-avx2-int-raw` live in `xa_ir_asm_enc_p3.aln`.)
 ;; Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ, VEX.128 vmovq, and SSE/AVX-512 cmp/blend/movemask opcodes in GAS.
 (def xa-gas-avx2-int (op ins)
   (let ((d (xa-chk-reg16 (nth 1 ins) "avx2-int"))

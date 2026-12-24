@@ -2127,6 +2127,7 @@
                      term next-bid air-fn ctx st2))
                   ((fx= fkind 1)
                    (xa-be-x64-lower-fused-br bid (vec-ref insts-v (fx- ni 1)) term next-bid air-fn ctx st2))
+                  ((xa-be-x64-blk-noreturn-isa-p insts ni) st2)
                   (t (xa-be-x64-lower-term bid term next-bid air-fn ctx st2)))))
       (xa-be-x64-lower-blks-loop (cdr ord) air-fn ctx st3))))
 
@@ -2267,8 +2268,8 @@
     (let ((op (car ins)))
       (cond
         ((not (numberp op)) (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (< op 0) (> op 420) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..420 at #" (str idx)) errs))
+        ((or (< op 0) (> op 439) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..439 at #" (str idx)) errs))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2344,12 +2345,20 @@
       164 165 166 167 168 169 170 173 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206 208 209 214 293 295 300 308 314 319 320 323 328 341 343 361 362 363 364 365 371 372 379 380 411 412 413 414 415 416 417 418)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))) errs
        (cons (cat "invalid reg operand at #" (str idx)) errs)))
-    ((235 236 381 382 383)
+    ((235 236 381 382 383 428 429 430 431 432 435 436 437 438)
      (if (and (xa-asm-proper-list-p ins) (fx= (xa-list-len ins) 2) (xa-be-x64-chk-reg-p (nth 1 ins))) errs
        (cons (cat "invalid 1-reg ISA/k1 operand at #" (str idx)) errs)))
-    ((227 228 229 230 231 232 233 234 237 243 244)
+    ((227 228 229 230 231 232 233 234 237 243 244 421 422 423 424 425 426 427 439)
      (if (and (xa-asm-proper-list-p ins) (fx= (xa-list-len ins) 1)) errs
        (cons (cat "unexpected operand on 0-arg ISA op at #" (str idx)) errs)))
+    (433
+     (if (and (xa-asm-proper-list-p ins) (fx= (xa-list-len ins) 3) (xa-be-x64-chk-reg-p (nth 1 ins))
+              (numberp (nth 2 ins)) (or (fx= (nth 2 ins) 0) (fx= (nth 2 ins) 2) (fx= (nth 2 ins) 3) (fx= (nth 2 ins) 4)))
+       errs (cons (cat "invalid mov-rcr operand at #" (str idx)) errs)))
+    (434
+     (if (and (xa-asm-proper-list-p ins) (fx= (xa-list-len ins) 3) (numberp (nth 1 ins))
+              (or (fx= (nth 1 ins) 0) (fx= (nth 1 ins) 3) (fx= (nth 1 ins) 4)) (xa-be-x64-chk-reg-p (nth 2 ins)))
+       errs (cons (cat "invalid mov-crr operand at #" (str idx)) errs)))
     ((215 216 217 218 219 220 221 222 223 224 225 226)
      (if (and (xa-asm-proper-list-p ins) (fx= (xa-list-len ins) (case op ((215 216 221 223 226) 4) (else 3)))
               (not (f64p (nth 1 ins))) (xa-be-x64-chk-reg-p (nth 1 ins))
@@ -2507,7 +2516,7 @@
   (if (null xs)
     (list has-guard has-push-rbp has-mov-rbp push-i-val defined-lbls ref-lbls errs uses-neg-rbp)
     (let* ((ins (car xs))
-           (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 420)) (car ins) -1))
+           (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 439)) (car ins) -1))
            (e1 (xa-be-x64-chk-one-inst ins idx errs))
            (hg1 (or has-guard (xa-be-x64-chk-guard-at-p xs min-frame)))
            (hpr (or has-push-rbp (equal ins (list 18 5))))

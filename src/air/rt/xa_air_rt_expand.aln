@@ -55,28 +55,38 @@
 (def- xa-air-rt-s-tbl-b-p (b) (and (pairp b) (eq (car b) 'const-table)))
 ;; True when lexical binding `b` is a borrowed pointer `('ptr ptr mut base elem)`.
 (def- xa-air-rt-s-ptr-b-p (b) (and (pairp b) (eq (car b) 'ptr)))
-;; Resolves any borrowed slice `(slice u8|f32|f64 [mut])`, local-buf, const-bytes, or inline `(bytes "...")` literal.
+;; Resolves any borrowed slice `(slice u8|f32|f64 [mut])`, local-buf, const-bytes, `(extern-blob sym)`, or inline `(bytes "...")` literal.
 (def- xa-air-rt-s-any-slice (x env)
-  (if (and (pairp x) (xa-air-rt-s-form-p x 2) (eq (car x) 'bytes) (stringp (nth 1 x)))
-    (let* ((lbm (xa-sb-get-val "xa-s-lit-binds" env))
-           (b (if (mapp lbm) (get lbm (nth 1 x)) nil)))
-      (if (null b) (error "Alien-S: internal missing hoisted (bytes ...) literal") b))
-    (let ((b (xa-air-rt-s-binding x env)))
-      (if (xa-air-rt-s-slice-b-p b) b (error "Alien-S: expected a (slice u8|f32|f64) parameter")))))
-;; Resolves a borrowed byte-slice parameter, local-buf, const-bytes, or inline `(bytes "...")` literal.
-(def- xa-air-rt-s-slice (x env)
-  (if (and (pairp x) (xa-air-rt-s-form-p x 2) (eq (car x) 'bytes) (stringp (nth 1 x)))
+  (cond
+    ((and (pairp x) (xa-air-rt-s-form-p x 2) (eq (car x) 'bytes) (stringp (nth 1 x)))
+     (let* ((lbm (xa-sb-get-val "xa-s-lit-binds" env))
+            (b (if (mapp lbm) (get lbm (nth 1 x)) nil)))
+       (if (null b) (error "Alien-S: internal missing hoisted (bytes ...) literal") b)))
+    ((and (pairp x) (xa-air-rt-s-form-p x 2) (eq (car x) 'extern-blob) (symbolp (nth 1 x)))
+     (let* ((ebm (xa-sb-get-val "xa-s-blob-binds" env))
+            (b (if (mapp ebm) (get ebm (symbol-to-string (nth 1 x))) nil)))
+       (if (null b) (error (cat "Alien-S: unresolved (extern-blob " (symbol-to-string (nth 1 x)) ")")) b)))
+    (t (let ((b (xa-air-rt-s-binding x env)))
+         (if (xa-air-rt-s-slice-b-p b) b (error "Alien-S: expected a (slice u8|f32|f64) parameter"))))))
+;; Resolves a borrowed byte-slice parameter, local-buf, const-bytes, `(extern-blob sym)`, or inline `(bytes "...")` literal.
+(def xa-air-rt-s-slice (x env)
+  (if (and (pairp x) (xa-air-rt-s-form-p x 2)
+           (or (and (eq (car x) 'bytes) (stringp (nth 1 x)))
+               (and (eq (car x) 'extern-blob) (symbolp (nth 1 x)))))
     (xa-air-rt-s-any-slice x env)
     (let ((b (xa-air-rt-s-binding x env)))
       (if (and (xa-air-rt-s-slice-b-p b) (eq (xa-air-rt-s-slice-elem b) 'u8)) b
         (error "Alien-S: expected a (slice u8) parameter")))))
 ;; Resolve a writable (slice u8 mut) parameter or local-buf binding, rejecting read-only slices, rodata, float slices, pointers, and scalars.
-(def- xa-air-rt-s-mut-slice (x env)
-  (if (and (pairp x) (eq (car x) 'bytes))
-    (error "Alien-S: (bytes ...) literal is read-only and cannot be mutated")
-    (let ((b (xa-air-rt-s-binding x env)))
-      (if (and (xa-air-rt-s-slice-b-p b) (nth 2 b) (eq (xa-air-rt-s-slice-elem b) 'u8)) b
-        (error "Alien-S: requires a (slice u8 mut) binding")))))
+(def xa-air-rt-s-mut-slice (x env)
+  (cond
+    ((and (pairp x) (eq (car x) 'bytes))
+     (error "Alien-S: (bytes ...) literal is read-only and cannot be mutated"))
+    ((and (pairp x) (eq (car x) 'extern-blob))
+     (error "Alien-S: (extern-blob ...) is read-only and cannot be mutated"))
+    (t (let ((b (xa-air-rt-s-binding x env)))
+         (if (and (xa-air-rt-s-slice-b-p b) (nth 2 b) (eq (xa-air-rt-s-slice-elem b) 'u8)) b
+           (error "Alien-S: requires a (slice u8 mut) binding"))))))
 ;; Public wrappers over slice/call-arg/fact helpers for `src/comp/xa_fs_s3_p3.aln`.
 (def xa-air-rt-s-slice-pub (x env) (xa-air-rt-s-slice x env))
 (def xa-air-rt-s-mut-slice-pub (x env) (xa-air-rt-s-mut-slice x env))
@@ -84,7 +94,7 @@
 (def xa-air-rt-s-elim-all-pub (fs names) (xa-air-rt-s-elim-all fs names))
 (def xa-air-rt-s-brk-elim-pub (b brk names) (xa-air-rt-s-brk-elim b brk names nil))
 ;; Resolve a borrowed `(ptr T)` or `(ptr T mut)` parameter binding, rejecting slices and scalars.
-(def- xa-air-rt-s-ptr (x env)
+(def xa-air-rt-s-ptr (x env)
   (let ((b (xa-air-rt-s-binding x env)))
     (if (xa-air-rt-s-ptr-b-p b) b (error "Alien-S: expected a (ptr ...) parameter"))))
 ;; Resolve a writable `(ptr T mut)` parameter binding.
@@ -1014,7 +1024,8 @@
               (let* ((b (if (pairp (nth 1 x)) nil (xa-air-rt-s-binding (nth 1 x) env)))
                      (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
                 (if (and (not (null b)) (xa-air-rt-s-ptr-b-p b))
-                  (cons 'i64 (list 'xa-s-ptr-load-w (xa-air-rt-s-ptr-check-elem b 'u8 op) (nth 1 b) (nth 3 b) idx))
+                  (let ((_hw (xa-air-rt-s-forbid-hw-frame (nth 1 x) env "raw pointer load")))
+                    (cons 'i64 (list 'xa-s-ptr-load-w (xa-air-rt-s-ptr-check-elem b 'u8 op) (nth 1 b) (nth 3 b) idx)))
                   (let* ((sl (xa-air-rt-s-slice (nth 1 x) env)) (mode (xa-air-rt-s-check-mode (nth 2 x) sl 1 env fs)))
                     (cons 'i64 (if (eq mode 'none) (xa-air-rt-s-emit-elided-load 1 0 sl (nth 2 x) idx env fs)
                                  (list 'xa-s-byte-at mode (car sl) (nth 1 sl) idx)))))))
@@ -1035,7 +1046,8 @@
                    (b (if (pairp (nth 1 x)) nil (xa-air-rt-s-binding (nth 1 x) env)))
                    (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
               (if (and (not (null b)) (xa-air-rt-s-ptr-b-p b))
-                (let ((want (cond ((eq op 'load-u16) 'u16) ((eq op 'load-u32) 'u32) ((eq op 'load-u64) 'u64) (t 'i64))))
+                (let ((_hw (xa-air-rt-s-forbid-hw-frame (nth 1 x) env "raw pointer load"))
+                      (want (cond ((eq op 'load-u16) 'u16) ((eq op 'load-u32) 'u32) ((eq op 'load-u64) 'u64) (t 'i64))))
                   (cons 'i64 (list 'xa-s-ptr-load-w (xa-air-rt-s-ptr-check-elem b want op) (nth 1 b) (nth 3 b) idx)))
                 (let* ((sl (xa-air-rt-s-slice (nth 1 x) env)) (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs)))
                   (cons 'i64 (cond ((eq mode 'none) (xa-air-rt-s-emit-elided-load w 0 sl (nth 2 x) idx env fs))
@@ -1080,14 +1092,19 @@
           (cond
             ((and (eq op 'slice-null?) (xa-air-rt-s-form-p x 2)) (cons 'bool (list '== (nth 3 (xa-air-rt-s-slice (nth 1 x) env)) 0)))
             ((and (eq op 'ptr-null?) (xa-air-rt-s-form-p x 2)) (cons 'bool (list '== (nth 3 (xa-air-rt-s-ptr (nth 1 x) env)) 0)))
-            ((and (eq op 'ptr-addr) (xa-air-rt-s-form-p x 2)) (cons 'i64 (nth 3 (xa-air-rt-s-ptr (nth 1 x) env))))
+            ((and (eq op 'ptr-addr) (xa-air-rt-s-form-p x 2))
+             (let* ((pb (xa-air-rt-s-ptr (nth 1 x) env))
+                    (_hw (xa-air-rt-s-forbid-hw-frame (nth 1 x) env "ptr-addr")))
+               (cons 'i64 (nth 3 pb))))
             ((and (eq op 'sizeof) (xa-air-rt-s-form-p x 2)) (cons 'i64 (nth 0 (xa-air-rt-s-lookup-struct (nth 1 x) env))))
             ((and (eq op 'offsetof) (xa-air-rt-s-form-p x 3)) (cons 'i64 (nth 0 (xa-air-rt-s-lookup-field (nth 1 x) (nth 2 x) env))))
             (t (xa-air-rt-s-expr-b1 x op exp-ty env fs))))
          ((ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64)
           (if (xa-air-rt-s-form-p x 3)
             (let* ((want (cond ((eq op 'ptr-load-u8) 'u8) ((eq op 'ptr-load-u16) 'u16) ((eq op 'ptr-load-u32) 'u32) ((eq op 'ptr-load-u64) 'u64) (t 'i64)))
-                   (pb (xa-air-rt-s-ptr (nth 1 x) env)) (w (xa-air-rt-s-ptr-check-elem pb want op)))
+                   (pb (xa-air-rt-s-ptr (nth 1 x) env))
+                   (_hw (xa-air-rt-s-forbid-hw-frame (nth 1 x) env "raw ptr-load-*"))
+                   (w (xa-air-rt-s-ptr-check-elem pb want op)))
               (cons 'i64 (list 'xa-s-ptr-load-w w (nth 1 pb) (nth 3 pb) (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
             (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
          ((mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64)
@@ -1579,7 +1596,8 @@
          (is-ld (nth 2 info))
          (b (xa-air-rt-s-binding (nth 1 x) env)))
     (if (xa-air-rt-s-ptr-b-p b)
-      (let* ((pb (if is-ld (xa-air-rt-s-ptr (nth 1 x) env) (xa-air-rt-s-mut-ptr (nth 1 x) env)))
+      (let* ((_hw (xa-air-rt-s-forbid-hw-frame (nth 1 x) env "atomic pointer op"))
+             (pb (if is-ld (xa-air-rt-s-ptr (nth 1 x) env) (xa-air-rt-s-mut-ptr (nth 1 x) env)))
              (_ew (xa-air-rt-s-ptr-check-elem pb (if (= w 4) 'u32 'u64) op))
              (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
              (bargs (list w (nth 1 pb) (nth 3 pb) idx)))
@@ -1803,7 +1821,7 @@
            (error "Alien-S: unsupported statement or wrong operand count")))
         (else (cond ((xa-air-rt-s-fp-stmt-op-p op) (xa-air-rt-s-expand-fp-stmt x env fs brk))
                     ((xa-fs-s3-stmt-op-p op) (xa-fs-s3-expand-stmt x env fs brk))
-                    ((xa-air-rt-s-isa-stmt-p op) (list (xa-air-rt-s-expand-isa-stmt x env fs) fs nil brk))
+                    ((xa-air-rt-s-isa-stmt-p op) (list (xa-air-rt-s-expand-isa-stmt x env fs) fs (xa-fs-s3-noreturn-stmt-p op) brk))
                     (t (error "Alien-S: unsupported statement or wrong operand count"))))))))
 
 ;; Expand `(let ((name (slice u8 [mut]) (slice-sub s off n)|(bytes "..."))) body...)` cleanly.
@@ -2102,14 +2120,15 @@
           (let ((hd (car f)))
             (cond
               ((eq hd v) nil)
-              ((xa-air-rt-in-list-p hd '(while break continue return call-leaf quote quasiquote let-mv local-buf slice-sub
-                                          secure-wipe! udiv urem sdiv srem mmio-load-u8
-                                          mmio-load-u16 mmio-load-u32 mmio-load-u64 mmio-put-u8! mmio-put-u16!
-                                          mmio-put-u32! mmio-put-u64! fence-acq fence-rel fence-seq x64-in8 x64-in16
-                                          x64-in32 x64-out8! x64-out16! x64-out32! x64-rdmsr x64-wrmsr! x64-cpuid
-                                          x64-rdtsc x64-rdrand x64-rdseed x64-hlt a64-mrs a64-msr! a64-rndr a64-rndrrs
-                                          a64-hvc0 a64-smc0 a64-wfi a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau
-                                          a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb))
+              ((or (xa-fs-s3-isa-expr-p hd) (xa-fs-s3-isa-stmt-p hd)
+                   (xa-air-rt-in-list-p hd '(while break continue return call-leaf quote quasiquote let-mv local-buf slice-sub
+                                             secure-wipe! udiv urem sdiv srem mmio-load-u8
+                                             mmio-load-u16 mmio-load-u32 mmio-load-u64 mmio-put-u8! mmio-put-u16!
+                                             mmio-put-u32! mmio-put-u64! fence-acq fence-rel fence-seq x64-in8 x64-in16
+                                             x64-in32 x64-out8! x64-out16! x64-out32! x64-rdmsr x64-wrmsr! x64-cpuid
+                                             x64-rdtsc x64-rdrand x64-rdseed x64-hlt a64-mrs a64-msr! a64-rndr a64-rndrrs
+                                             a64-hvc0 a64-smc0 a64-wfi a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau
+                                             a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb)))
                nil)
               ((and (eq hd 'set!) (pairp (cdr f)) (eq (nth 1 f) v)) nil)
               ((and (or (eq hd 'let) (eq hd 'let*)) (pairp (cdr f)) (xa-air-rt-s-binds-sym-p (nth 1 f) v)) nil)
@@ -2118,6 +2137,7 @@
                nil)
               ((and (xa-air-rt-in-list-p hd '(sizeof offsetof len slice-null? ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
                                               ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64
+                                              hw-isr-gpr hw-isr-err hw-isr-rip hw-isr-cs hw-isr-rflags hw-isr-rsp hw-isr-ss hw-isr-set-gpr!
                                               put! put-u8! put-u16! put-u32! put-u64! put-i64!
                                               ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!
                                               atomic-load-acq-u64 atomic-store-rel-u64! atomic-xadd-u64! atomic-cas-u64!
@@ -2134,6 +2154,7 @@
     ((eq hd 'set!) 2)
     ((xa-air-rt-in-list-p hd '(len slice-null? ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
                                ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64
+                               hw-isr-gpr hw-isr-err hw-isr-rip hw-isr-cs hw-isr-rflags hw-isr-rsp hw-isr-ss hw-isr-set-gpr!
                                put! put-u8! put-u16! put-u32! put-u64! put-i64!
                                ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!
                                atomic-load-acq-u64 atomic-store-rel-u64! atomic-xadd-u64! atomic-cas-u64!
@@ -2549,6 +2570,13 @@
         ((not (null pi)) (xa-air-rt-s-param-kinds (cdr ps) (cons (list 'ptr (car pi) (cdr pi)) kinds-rev) (fx+ nwords 1) nfregs))
         (t (error "Alien-S: expected i64|u64|f32|f64, (slice u8|f32|f64 [mut]), or (ptr u8|u16|u32|u64|i64|f32|f64 [mut]) parameter"))))))
 ;; Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice/ptr mutability and double-mut lint.
+;; Reject raw pointer operations, ptr-addr, or call-leaf escape on the hardware ISR frame parameter.
+(def- xa-air-rt-s-forbid-hw-frame (arg env why)
+  (let ((hwf (xa-sb-get-val "xa-s-hw-frame" env)))
+    (if (and (stringp hwf) (symbolp arg) (equal (xa-air-rt-s-name arg) hwf))
+      (error (cat "Alien-S: " why " is forbidden on hw-isr frame (hardware return frame pointer cannot escape; use hw-isr-* accessors)"))
+      t)))
+;; Validates and expands call-leaf arguments against the callee's parameter kind list.
 (def- xa-air-rt-s-call-args (args kinds env fs seen-sl acc)
   (cond
     ((and (null args) (null kinds)) (reverse acc))
@@ -2578,6 +2606,7 @@
             (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen1 (cons (nth 1 sl) (cons (nth 3 sl) acc)))))
          ((and (pairp k) (eq (car k) 'ptr))
           (let* ((is-mut (nth 2 k))
+                 (_hw (xa-air-rt-s-forbid-hw-frame a env "passing hw-isr frame to call-leaf"))
                  (pb (if is-mut (xa-air-rt-s-mut-ptr a env) (xa-air-rt-s-ptr a env)))
                  (_ety (if (eq (nth 4 pb) (nth 1 k)) t (error "Alien-S: call-leaf pointer element type mismatch")))
                  (snm (xa-air-rt-s-name a))
@@ -2588,7 +2617,7 @@
             (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen1 (cons (nth 3 pb) acc))))
          (t (error "Alien-S: internal invalid call-leaf parameter kind")))))))
 ;; Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
-;; Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
+;; Enforces call-free `fpu-state-transfer`, rejects calling `hw-isr`/`hw-isr-err`, and closes `isr` calls.
 (def- xa-air-rt-s-expand-call-leaf (callee args env fs)
   (let* ((cnm (xa-air-rt-s-name callee))
          (ftbl (xa-sb-get-val "xa-s-fns" env))
@@ -2599,8 +2628,13 @@
              (callee-isr (nth 0 info))
              (ret-ty (nth 1 info))
              (kinds (nth 2 info))
-             (_isr (if (and (xa-sb-get-val "xa-s-isr" env) (not callee-isr))
-                     (error (cat "Alien-S: ISR leaf cannot call non-ISR leaf " cnm)) (xa-fs-s3-check-isr-args callee-isr args env cnm)))
+             (_fx (if (eq (xa-sb-get-val "xa-s-fn-kind" env) 'fpu-xfer)
+                    (error (cat "Alien-S: (attrs fpu-state-transfer) leaf must be call-free; cannot call-leaf " cnm)) t))
+             (_hw (if (or (eq callee-isr 'hw-isr) (eq callee-isr 'hw-isr-err))
+                    (error (cat "Alien-S: cannot call-leaf hardware ISR entry " cnm "; use (isr-addr " cnm ")")) t))
+             (_isr (if (and (xa-sb-get-val "xa-s-isr" env) (not (eq callee-isr t)))
+                     (error (cat "Alien-S: ISR leaf cannot call non-ISR leaf " cnm))
+                     (xa-fs-s3-check-isr-args callee-isr args env cnm)))
              (_mv (if (xa-fs-p3-values-ty-p ret-ty)
                     (error (cat "Alien-S: multi-word (values ...) callee must be bound with let-mv: " cnm)) t))
              (syncs (xa-sb-get-val "xa-s-syncs" env))
@@ -2618,10 +2652,10 @@
     (let ((f (car forms)))
       (cond
         ((not (and (pairp f) (xa-air-proper-list-p f)))
-         (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), or (def ...) in module"))
+         (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), (extern-blob ...), or (def ...) in module"))
         ((eq (car f) 'struct-layout)
          (xa-air-rt-s-scan-mod (cdr forms) (xa-air-rt-s-parse-struct-w f stbl ptr-bytes) ftbl edges defs names ptr-bytes))
-        ((or (eq (car f) 'const-table) (eq (car f) 'const-bytes) (xa-fs-s3-decl-p f))
+        ((or (eq (car f) 'const-table) (eq (car f) 'const-bytes) (eq (car f) 'extern-blob) (xa-fs-s3-decl-p f))
          (xa-air-rt-s-scan-mod (cdr forms) stbl ftbl edges defs names ptr-bytes))
         ((and (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)
               (xa-air-proper-list-p (nth 2 f)) (eq (nth 3 f) '->) (xa-fs-p3-ret-ty-p (nth 4 f)))
@@ -2631,6 +2665,7 @@
                 (kinds (xa-air-rt-s-param-kinds (nth 2 f) nil 0 0))
                 (ap (xa-fs-p3-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
                 (isr-p (nth 0 ap))
+                (_hwchk (xa-fs-s3-check-hw-isr-sig nm isr-p (nth 2 f) (nth 4 f)))
                 (src (nth 2 ap))
                 (dep (xa-air-rt-s-collect-deps src nil nil)))
            (xa-air-rt-s-scan-mod (cdr forms) stbl (xa-sb-put nm (list isr-p ret-ty kinds) ftbl)
@@ -2655,7 +2690,10 @@
            (env1 (if (null stbl) env0 (xa-sb-put "xa-s-structs" stbl env0)))
            (env2 (if (null ftbl) env1 (xa-sb-put "xa-s-syncs" syncs (xa-sb-put "xa-s-fns" ftbl env1))))
            (env2a (if allow-sys (xa-sb-put "xa-s-syscall-abi" allow-sys env2) env2))
-           (env3a (if isr-p (xa-sb-put "xa-s-isr" t env2a) env2a))
+           (hw-frm (if (and (or (eq isr-p 'hw-isr) (eq isr-p 'hw-isr-err)) (pairp (nth 2 form)) (pairp (car (nth 2 form))))
+                     (xa-air-rt-s-name (car (car (nth 2 form)))) nil))
+           (env3a0 (xa-sb-put "xa-s-fn-kind" isr-p (if isr-p (xa-sb-put "xa-s-isr" t env2a) env2a)))
+           (env3a (if (null hw-frm) env3a0 (xa-sb-put "xa-s-hw-frame" hw-frm env3a0)))
            (env3 (if opt-size (xa-sb-put "xa-s-opt-size" opt-size env3a) env3a))
            (_lbchk (xa-air-rt-s-scan-lbufs src env3 0))
            (hro (xa-fs-s3-hoist src sctx (if (and (null ctbl) (null lmap))
@@ -2671,6 +2709,10 @@
            (ngpr (xa-air-rt-s-gpr-param-count (nth 1 p) 0))
            (fs-stk (and (not (null ftbl)) (fx> ngpr 6)))
            (ra0 (cond
+                  ((eq isr-p 'hw-isr) '(noguard no-tc isr hw-isr))
+                  ((eq isr-p 'hw-isr-err) '(noguard no-tc isr hw-isr-err))
+                  ((and (eq isr-p 'fpu-xfer) fs-stk) '(noguard no-tc noinline fpu-state-transfer fs-stack))
+                  ((eq isr-p 'fpu-xfer) '(noguard no-tc noinline fpu-state-transfer))
                   ((and isr-p fs-stk) '(noguard no-tc isr fs-stack))
                   (isr-p '(noguard no-tc isr))
                   ((null ftbl) '(noguard))
@@ -2687,11 +2729,10 @@
     (reverse acc)
     (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl syncs ctbl lmap opt-size allow-sys sctx
       (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs ctbl lmap opt-size allow-sys sctx) acc))))
-;; Expands a typed Alien-S module with `-Os`, `allow-br`, native syscall policy, and static context `sctx`; returns `(cons routines cg-info)`.
-(def xa-air-rt-s-expand-mod-st-p3 (forms opt-size allow-br allow-sys sctx)
+;; Expands a typed Alien-S module using pre-collected `(ro-entries ctbl lmap ...)`, `-Os`, `allow-br`, native syscall policy, and static context `sctx`; returns `(cons routines cg-info)`.
+(def xa-air-rt-s-expand-mod-ro-st-p3 (forms opt-size ro allow-br allow-sys sctx)
   (let* ((_st (if (and (null sctx) (xa-fs-s3-has-statics-p forms))
                 (error "Alien-S: static-buf/static-data/static-i64/static-u32 require the freestanding Typed Alien-S compiler") t))
-         (ro (xa-air-rt-s-collect-rodata forms))
          (ctbl (nth 1 ro))
          (lmap (nth 2 ro))
          (ptr-bytes (if (xa-fs-p3-opt-wasm-p opt-size) 4 8))
@@ -2705,9 +2746,20 @@
          (syncs (nth 0 cg))
          (sctx1 (xa-fs-s3-with-psums sctx defs ftbl)))
     (cons (xa-air-rt-s-expand-defs defs stbl ftbl syncs ctbl lmap opt-size allow-sys sctx1 nil) cg)))
+;; Expands a typed Alien-S module with `-Os`, `allow-br`, native syscall policy, and static context `sctx`; returns `(cons routines cg-info)`.
+(def xa-air-rt-s-expand-mod-st-p3 (forms opt-size allow-br allow-sys sctx)
+  (xa-air-rt-s-expand-mod-ro-st-p3 forms opt-size (xa-air-rt-s-collect-rodata forms) allow-br allow-sys sctx))
+;; Expands a typed Alien-S module using pre-collected `(ro-entries ctbl lmap ...)`, `-Os` toggle, syscall permission, and static context `sctx`.
+(def xa-air-rt-s-expand-mod-ro-st (forms opt-size ro allow-sys sctx)
+  (car (xa-air-rt-s-expand-mod-ro-st-p3 forms opt-size ro nil allow-sys sctx)))
 ;; Expands a typed Alien-S module with driver-validated syscall permission and freestanding static context `sctx`.
 (def xa-air-rt-s-expand-mod-st (forms opt-size allow-sys sctx)
   (car (xa-air-rt-s-expand-mod-st-p3 forms opt-size nil allow-sys sctx)))
+;; Expands a typed Alien-S module using pre-collected `(ro-entries ctbl lmap ...)`, `-Os` toggle, and syscall permission.
+(def xa-air-rt-s-expand-mod-ro-sys (forms opt-size ro allow-sys)
+  (xa-air-rt-s-expand-mod-ro-st forms opt-size ro allow-sys nil))
+;; Expands a typed Alien-S module using pre-collected `(ro-entries ctbl lmap ...)` and `-Os` toggle (`opt-size`).
+(def xa-air-rt-s-expand-mod-ro (forms opt-size ro) (xa-air-rt-s-expand-mod-ro-sys forms opt-size ro nil))
 ;; Expands a typed Alien-S module with `-Os`, `allow-br`, and native syscall policy; returns `(cons routines cg-info)`.
 (def xa-air-rt-s-expand-mod-p3-native (forms opt-size allow-br allow-sys)
   (xa-air-rt-s-expand-mod-st-p3 forms opt-size allow-br allow-sys nil))
@@ -2877,61 +2929,8 @@
       inv
       (list 'if (xa-air-rt-s-lens-test lens) slow-h (xa-air-rt-s-hoist-while fast am depth)))))
 
-;;; ---- Typed Alien-S privileged & ISA intrinsics (D4a) ----
+;;; ---- Typed Alien-S privileged & ISA intrinsics (D4a; helpers in `src/comp/xa_fs_s3_priv.aln`) ----
 
-;; True when `op` is a single-value Typed Alien-S ISA expression intrinsic.
-(def- xa-air-rt-s-isa-expr-p (op) (xa-air-rt-in-list-p op '(x64-in8 x64-in16 x64-in32 x64-rdmsr x64-rdtsc a64-mrs)))
-;; True when `op` is a void Typed Alien-S ISA statement intrinsic.
-(def- xa-air-rt-s-isa-stmt-p (op)
-  (xa-air-rt-in-list-p op '(x64-out8! x64-out16! x64-out32! x64-wrmsr! x64-hlt a64-msr! a64-wfi a64-dc-cvac
-                            a64-dc-civac a64-dc-ivac a64-ic-ivau a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb)))
-;; True when `op` is a multi-value Typed Alien-S ISA intrinsic bound via `let-mv`.
-(def- xa-air-rt-s-isa-mv-p (op)
-  (xa-air-rt-in-list-p op '(x64-cpuid x64-rdrand x64-rdseed a64-rndr a64-rndrrs a64-hvc0 a64-smc0)))
-;; Validates an allowlisted AArch64 system register symbol for read (`"r"`) or write (`"w"`) access.
-(def- xa-air-rt-s-chk-sysreg (sym dir)
-  (let* ((ok-sym (if (and (symbolp sym) (not (null sym))) t
-                   (error "Alien-S: a64-mrs/a64-msr! expects a system register symbol")))
-         (nm (symbol-to-string sym))
-         (info (xa-air-a64-sysreg-info nm)))
-    (cond
-      ((null info) (error (cat "Alien-S: disallowed or unknown AArch64 sysreg " nm)))
-      ((and (equal dir "r") (equal (nth 1 info) "wo"))
-       (error (cat "Alien-S: cannot read write-only AArch64 sysreg " nm)))
-      ((and (equal dir "w") (equal (nth 1 info) "ro"))
-       (error (cat "Alien-S: cannot write read-only AArch64 sysreg " nm)))
-      (t nm))))
-;; Expands a list of `i64` ISA arguments left-to-right.
-(def- xa-air-rt-s-isa-args (xs env fs acc)
-  (if (null xs)
-    (reverse acc)
-    (xa-air-rt-s-isa-args (cdr xs) env fs (cons (xa-air-rt-s-expr (car xs) 'i64 env fs) acc))))
-;; Expands a single-value Typed Alien-S ISA expression into an Alien-S v2 `(isa ...)` form.
-(def- xa-air-rt-s-expand-isa-expr (x env fs)
-  (let* ((op (car x)) (n (xa-list-len x)))
-    (cond
-      ((and (eq op 'a64-mrs) (fx= n 2)) (list 'isa "a64-mrs" (xa-air-rt-s-chk-sysreg (nth 1 x) "r")))
-      ((and (eq op 'x64-rdtsc) (fx= n 1)) (list 'isa "x64-rdtsc"))
-      ((and (xa-air-rt-in-list-p op '(x64-in8 x64-in16 x64-in32 x64-rdmsr)) (fx= n 2))
-       (list 'isa (symbol-to-string op) (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)))
-      (t (error (cat "Alien-S: wrong operand count for ISA intrinsic " (symbol-to-string op)))))))
-;; Expands a void Typed Alien-S ISA statement into an Alien-S v2 `(isa-void ...)` form.
-(def- xa-air-rt-s-expand-isa-stmt (x env fs)
-  (let* ((op (car x)) (n (xa-list-len x)))
-    (cond
-      ((and (eq op 'a64-msr!) (fx= n 3))
-       (list 'isa-void "a64-msr" (xa-air-rt-s-chk-sysreg (nth 1 x) "w") (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
-      ((and (xa-air-rt-in-list-p op '(x64-hlt a64-wfi a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb)) (fx= n 1))
-       (list 'isa-void (symbol-to-string op)))
-      ((and (xa-air-rt-in-list-p op '(a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau)) (fx= n 2))
-       (list 'isa-void (symbol-to-string op) (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)))
-      ((and (xa-air-rt-in-list-p op '(x64-out8! x64-out16! x64-out32! x64-wrmsr!)) (fx= n 3))
-       (let ((kind (cond ((eq op 'x64-out8!) "x64-out8")
-                         ((eq op 'x64-out16!) "x64-out16")
-                         ((eq op 'x64-out32!) "x64-out32")
-                         (t "x64-wrmsr"))))
-         (list 'isa-void kind (xa-air-rt-s-expr (nth 1 x) 'i64 env fs) (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
-      (t (error (cat "Alien-S: wrong operand count for ISA statement " (symbol-to-string op)))))))
 ;; Validates `(let-mv ((name i64) ...) ...)` binding slots, returning `(bindings body-env facts names)`.
 (def- xa-air-rt-s-mv-binds (bs env fs seen acc names)
   (if (null bs)

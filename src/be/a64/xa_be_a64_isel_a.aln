@@ -2805,4 +2805,4 @@
          (->> st
            (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
            (xa-be-a64-e2 mop 16))))
-      (t (error (cat "xa_be_a64: unsupported or wrong-arch l.isa kind: " kind))))))
+      (t (xa-be-a64-lower-isa-s3 kind attrs dsts args loc-map vmap fr data-map st)))))

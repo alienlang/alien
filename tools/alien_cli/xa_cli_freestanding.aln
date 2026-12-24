@@ -11,6 +11,7 @@
   (cond
     ((equal a "--alien-s") "alien-s")
     ((equal a "--allow-priv-isa") "allow-priv-isa")
+    ((equal a "--smap") "smap")
     ((equal a "--allow-fp-simd") "allow-fp-simd")
     ((equal a "--allow-syscall") "allow-syscall")
     ((equal a "--allow-crc32") "allow-crc32")
@@ -56,6 +57,10 @@
     (print "  --emit-mir <path>         Emit canonical post-RA MIR dump")
     (print "  --base-addr <addr>        Page-aligned virtual load address for --out-elf (decimal or 0x-hex)")
     (print "  --phys-addr <addr>        Page-aligned physical load address for --out-elf (required for high-half VA)")
+    (print "  --rodata-addr <addr>      Optional page-aligned virtual load address for --out-elf .rodata segment")
+    (print "  --rodata-phys-addr <addr> Optional page-aligned physical load address for --out-elf .rodata segment")
+    (print "  --embed-blob <sym=path>   Embed immutable binary blob into .rodata for (extern-blob sym) (repeatable)")
+    (print "  --smap                    Emit verified SMAP clac in x86-64 hw-isr/hw-isr-err prologues (requires --allow-priv-isa)")
     (print "  --entry <leaf>            Entry leaf name for --out-elf e_entry (default: first leaf)")
     (print "  --section <name>          Executable section name for --out-obj (default: .text)")
     (print "  --hidden                  Mark all defined global symbols STV_HIDDEN (ELF64) / N_PEXT (Mach-O64) / VISIBILITY_HIDDEN (Wasm32; --out-obj only)")
@@ -105,6 +110,7 @@
     ((equal k "warn-error") "-Werror")
     ((equal k "runtime-set") "--runtime")
     ((equal k "quoted-defs-rev") "--quoted-def")
+    ((equal k "embed-blobs-rev") "--embed-blob")
     ((equal k "sources-rev") "--source")
     ((equal k "debug-prefix-map-rev") "--debug-prefix-map")
     ((equal k "target-set") "--target")
@@ -133,7 +139,8 @@
       (equal k "out-obj") (equal k "bin") (equal k "out-bin")
       (equal k "emit-header") (equal k "header-size-t") (equal k "emit-struct-defs") (equal k "emit-symmap") (equal k "emit-mir")
       (equal k "allow-bounded-recursion") (equal k "max-stack-bytes")
-      (equal k "base-addr") (equal k "phys-addr") (equal k "entry")
+      (equal k "base-addr") (equal k "phys-addr") (equal k "rodata-addr") (equal k "rodata-phys-addr") (equal k "entry")
+      (equal k "embed-blobs-rev") (equal k "smap")
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32") (equal k "allow-syscall")
@@ -156,8 +163,8 @@
 (def xac-hosted-fs-flag-err ((opts xac-Opts)) -> any
   (let ((fs-f (xac-first-active-key opts
                 (list "out-bin" "header-size-t" "emit-struct-defs" "allow-bounded-recursion" "max-stack-bytes"
-                      "emit-symmap" "emit-mir" "base-addr" "phys-addr" "entry"
-                      "section" "sym-prefix" "leaf-align" "trap-mode"
+                      "emit-symmap" "emit-mir" "base-addr" "phys-addr" "rodata-addr" "rodata-phys-addr" "entry"
+                      "embed-blobs-rev" "smap" "section" "sym-prefix" "leaf-align" "trap-mode"
                       "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall"
                       "allow-static-mut" "allow-tls" "allow-wasm-grow" "tls-model" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
@@ -227,7 +234,7 @@
          (has-elf (not (null (get opts "bin"))))
          (has-bin (not (null (get opts "out-bin"))))
          (has-primary (or has-obj has-elf has-bin))
-         (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "entry" "section" "minos" "sdk-version" "android-api" "max-stack-bytes"))))
+         (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "rodata-addr" "rodata-phys-addr" "entry" "section" "minos" "sdk-version" "android-api" "max-stack-bytes"))))
     (cond
       ((get opts "otel")
        "--otel is unsupported on freestanding or compact-tc targets")
@@ -251,6 +258,10 @@
        "freestanding compilation requires at least one primary output (--out-obj, --out-elf, or --out-bin)")
       ((and (not (null (get opts "base-addr"))) (not has-elf)) "--base-addr requires --out-elf")
       ((and (not (null (get opts "phys-addr"))) (not has-elf)) "--phys-addr requires --out-elf")
+      ((and (not (null (get opts "rodata-addr"))) (not has-elf)) "--rodata-addr requires --out-elf")
+      ((and (not (null (get opts "rodata-phys-addr"))) (not has-elf)) "--rodata-phys-addr requires --out-elf")
+      ((and (get opts "smap") (not (and (equal tgt "x86-64-none") (get opts "allow-priv-isa"))))
+       "--smap requires --target x86-64-none --allow-priv-isa")
       ((and (not (null (get opts "entry"))) (not has-elf)) "--entry requires --out-elf")
       ((and (not (null (get opts "section"))) (not has-obj)) "--section requires --out-obj")
       ((and (get opts "hidden") (not has-obj)) "--hidden requires --out-obj")
@@ -369,17 +380,37 @@
     (let ((sp (car specs)))
       (xac-fs-specs-to-pairs (cdr specs) (cons (cons (at sp 1) (at sp 2)) acc)))))
 
-;; Check all freestanding output paths and pairwise aliases across --file and every requested output.
+;; Extract `(flag . path)` entries from `--embed-blob sym=path` strings for path-alias validation.
+(def- xac-fs-blob-alias-entries ((blobs xac-StrList) (acc (list xac-StrPair))) -> (list xac-StrPair)
+  (if (null blobs)
+    (reverse acc)
+    (let* ((raw (car blobs))
+           (eqi (string-find raw "=" 0)))
+      (xac-fs-blob-alias-entries (cdr blobs)
+        (if (and (fx> eqi 0) (fx< (fx+ eqi 1) (len raw)))
+          (cons (cons (cat "--embed-blob " (sub raw 0 eqi)) (sub raw (fx+ eqi 1) (len raw))) acc)
+          acc)))))
+
+;; Check each `--embed-blob` input path against every requested output path.
+(def- xac-fs-check-blobs-vs-outs ((blobs (list xac-StrPair)) (out-pairs (list xac-StrPair))) -> any (!fs-ro !exec !try)
+  (if (null blobs)
+    nil
+    (let ((e (xac-fs-check-alias-one (car blobs) out-pairs)))
+      (if (not (null e)) e (xac-fs-check-blobs-vs-outs (cdr blobs) out-pairs)))))
+
+;; Check all freestanding output paths and pairwise aliases across --file, --embed-blob, and every requested output.
 (def- xac-fs-check-paths-and-aliases ((opts xac-Opts) (specs (list (vec any)))) -> any (!fs-ro !exec !try)
   (let ((oerr (xac-fs-check-out-paths specs)))
     (if (not (null oerr))
       oerr
       (let* ((out-pairs (xac-fs-specs-to-pairs specs nil))
+             (blob-pairs (xac-fs-blob-alias-entries (reverse (map-get-or opts "embed-blobs-rev" nil)) nil))
              (file-p (get opts "file"))
              (orig-f (get opts "orig-file"))
-             (e1 (xac-fs-check-alias-loop (cons (cons "--file" file-p) out-pairs))))
-        (if (or (not (null e1)) (null orig-f) (equal orig-f file-p))
-          e1
+             (e1 (xac-fs-check-alias-loop (cons (cons "--file" file-p) out-pairs)))
+             (e2 (if (not (null e1)) e1 (xac-fs-check-blobs-vs-outs blob-pairs out-pairs))))
+        (if (or (not (null e2)) (null orig-f) (equal orig-f file-p))
+          e2
           (xac-fs-check-alias-one (cons "--file" orig-f) out-pairs))))))
 
 ;; Check that no freestanding output path aliases a resolved tool binary (compiler or alien-ir-verify).
@@ -474,7 +505,8 @@
                (xac-push-opt-flag (xac-push-opt-flag r0 "--alien-s" (get opts "alien-s"))
                  "--lib" (get opts "lib"))
                "--freestanding" (get opts "freestanding")))
-         (r2 (xac-fs-push-rep r1 "--quoted-def" (reverse (map-get-or opts "quoted-defs-rev" nil))))
+         (r2a (xac-fs-push-rep r1 "--quoted-def" (reverse (map-get-or opts "quoted-defs-rev" nil))))
+         (r2 (xac-fs-push-rep r2a "--embed-blob" (reverse (map-get-or opts "embed-blobs-rev" nil))))
          (opt-f (cond ((get opts "opt-size") "-Os") ((get opts "o2") "-O2") (t "-O1")))
          (lse-v (get opts "a64-lse"))
          (r2b (cond ((equal lse-v "on") (cons "--a64-lse" r2))
@@ -485,6 +517,7 @@
     (->> (if (not (null tmp-mir)) (xac-push-opt-kv r4 "--emit-mir" tmp-mir) r4)
       (xac-fs-push-kvs opts
         (list (cons "base-addr" "--base-addr") (cons "phys-addr" "--phys-addr")
+              (cons "rodata-addr" "--rodata-addr") (cons "rodata-phys-addr" "--rodata-phys-addr")
               (cons "entry" "--entry") (cons "section" "--section")
               (cons "sym-prefix" "--sym-prefix") (cons "leaf-align" "--leaf-align")
               (cons "trap-mode" "--trap-mode") (cons "minos" "--minos")
@@ -493,6 +526,7 @@
               (cons "max-stack-bytes" "--max-stack-bytes")))
       (xac-fs-push-flags (if (xac-fs-wasm-p opts) (put opts "verify-ir" nil) opts)
         (list (cons "allow-priv-isa" "--allow-priv-isa")
+              (cons "smap" "--smap")
               (cons "allow-fp-simd" "--allow-fp-simd")
               (cons "hidden" "--hidden")
               (cons "header-size-t" "--header-size-t")
@@ -561,7 +595,8 @@
            (r1 (xac-push-opt-kv r0 "--minos" (get opts "minos")))
            (r2 (xac-push-opt-kv r1 "--sdk-version" (get opts "sdk-version")))
            (r3 (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa")))
-           (r4 (xac-push-opt-flag r3 "--allow-fp-simd" (get opts "allow-fp-simd")))
+           (r3s (xac-push-opt-flag r3 "--smap" (get opts "smap")))
+           (r4 (xac-push-opt-flag r3s "--allow-fp-simd" (get opts "allow-fp-simd")))
            (r5 (xac-push-opt-flag r4 "--allow-bounded-recursion" (get opts "allow-bounded-recursion")))
            (r6 (xac-push-opt-kv r5 "--max-stack-bytes" (get opts "max-stack-bytes")))
            (r7 (xac-push-opt-flag r6 "--allow-crc32" (get opts "allow-crc32")))

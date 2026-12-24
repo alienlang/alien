@@ -1581,6 +1581,7 @@
   (let ((rt-bp (xav-rt-with-allow-priv-isa rt-b)))
     (or (xav-fs-test-x64-priv-isa rt-b rt-bp)
         (xav-fs-test-a64-priv-isa rt-b rt-bp)
+        (xav-fs-s3-priv-selftests)
         (xav-fs-test-target-and-root-binding rt-a rt-b)
         (xav-fs-test-cli-guards))))
 

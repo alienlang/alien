@@ -2367,7 +2367,7 @@
     (let* ((insts (nth 4 fe))
            (imap (apply vec insts))
            (n (vec-len imap)))
-      (bind (pe has-crc) (xav-a64-precheck-loop-opts imap 0 n nil nil (nth 0 fe) strict-p nil (and (fx> sys-kill 0) (eq (nth 3 fe) t)))
+      (bind (pe has-crc) (xav-a64-precheck-loop-opts imap 0 n nil nil (nth 0 fe) strict-p nil (and (fx> sys-kill 0) (eq (nth 3 fe) t)) nil)
         (if (not (equal pe ""))
           nil
           (let* ((ix (xav-a64-index-loop insts 0 0 0 nil nil (map) (map)))
@@ -2423,16 +2423,16 @@
 
 ;; Precheck the symbolic instruction stream and gather a CRC32C presence bit in one pass.
 (def xav-a64-precheck-loop-opts ((imap vec) (i i64) (n i64) (prev-trap-bl bool) (has-crc bool)
-                                 (fn-name str) (strict-p bool) (allow-priv bool) (allow-sys bool)) -> (values str bool)
+                                 (fn-name str) (strict-p bool) (allow-priv bool) (allow-sys bool) (el1-ok bool)) -> (values str bool)
   (if (fx>= i n)
     (values "" has-crc)
     (let* ((ins (at imap i))
-           (e (xav-a64-check-inst-op ins fn-name i prev-trap-bl strict-p allow-priv allow-sys)))
+           (e (xav-a64-check-inst-op ins fn-name i prev-trap-bl strict-p allow-priv allow-sys el1-ok)))
       (if (not (equal e ""))
         (values e has-crc)
         (let ((is-trap-bl (and (pairp ins) (eq (car ins) 'bl) (xav-a64-trap-lbl-p (xav-i1 ins))))
               (hc1 (or has-crc (xav-a64-crc32-op-p (car ins)))))
-          (xav-a64-precheck-loop-opts imap (fx+ i 1) n is-trap-bl hc1 fn-name strict-p allow-priv allow-sys))))))
+          (xav-a64-precheck-loop-opts imap (fx+ i 1) n is-trap-bl hc1 fn-name strict-p allow-priv allow-sys el1-ok))))))
 
 ;; First round of the inter-procedural x9 summary fused with building the liveness CFGs, so each function's code is
 ;; walked while it is still cache-hot: (values cfgs env added), `cfgs` the `(name . cfg)` pairs (xav-a64-x9-cfg) of the
@@ -2512,6 +2512,7 @@
              ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 59)
                   (fx= op 70) (fx= op 71) (fx= op 103) (fx= op 104) (fx= op 105)
                   (fx= op 150) (fx= op 177) (fx= op 178) (fx= op 180) (fx= op 420)
+                  (and (fx>= op 435) (fx<= op 438))
                   (and (not is-ipra-sse) (not (fx= (fxor xrm xwm) 0))))
               (values -1 nil))
              ((fx= op 60)

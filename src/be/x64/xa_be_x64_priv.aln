@@ -1,0 +1,387 @@
+;;; src/be/x64/xa_be_x64_priv.aln -- Privileged ISA lowering for x86-64 (opcodes 421..439) and AArch64 EL1,
+;;; x86-64 (attrs hw-isr)/(attrs hw-isr-err) 15-GPR + cld + optional SMAP clac + CS.RPL swapgs/lfence + iretq wrapper,
+;;; and AArch64 sys-word encoder (with SMP TLBIs). Pure Stage-0 Alien dialect (zero defvar/setq/while).
+
+;; Resolves the `i`-th destination `xloc` of a multi-dst x86-64 `l.isa` instruction.
+(def- xa-be-x64-isa-dst-xloc (dsts i loc-map vmap fr)
+  (xa-be-x64-vreg-loc (xa-air-v-dst-name (nth i dsts)) loc-map vmap fr))
+
+;; Lowers x86-64 port I/O (`in8/16/32`, `out8/16/32`) and MSR (`rdmsr`, `wrmsr`) `l.isa` ops.
+(def- xa-be-x64-lower-isa-io (kind dsts args loc-map vmap fr data-map st)
+  (cond
+    ((or (equal kind "x64-in8") (equal kind "x64-in16") (equal kind "x64-in32"))
+     (let* ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr))
+            (op (cond ((equal kind "x64-in8") 227) ((equal kind "x64-in16") 228) (t 229)))
+            (s1 (xa-be-x64-load-op-gpr (nth 0 args) 2 loc-map vmap fr nil data-map st))
+            (s2 (if (fx= op 229) s1 (xa-be-x64-emit '(163 0 0) s1))))
+       (->> s2 (xa-be-x64-emit (list op)) (xa-be-x64-store-gpr d0 0))))
+    ((or (equal kind "x64-out8") (equal kind "x64-out16") (equal kind "x64-out32"))
+     (let ((op (cond ((equal kind "x64-out8") 230) ((equal kind "x64-out16") 231) (t 232))))
+       (->> st
+         (xa-be-x64-load-op-gpr (nth 1 args) 11 loc-map vmap fr nil data-map)
+         (xa-be-x64-load-op-gpr (nth 0 args) 2 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit '(1 0 11))
+         (xa-be-x64-emit (list op)))))
+    ((equal kind "x64-rdmsr")
+     (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr)))
+       (->> st
+         (xa-be-x64-load-op-gpr (nth 0 args) 1 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit '(233))
+         (xa-be-x64-emit '(34 2 32))
+         (xa-be-x64-emit '(25 0 2))
+         (xa-be-x64-store-gpr d0 0))))
+    (t
+     (->> st
+       (xa-be-x64-load-op-gpr (nth 1 args) 11 loc-map vmap fr nil data-map)
+       (xa-be-x64-load-op-gpr (nth 0 args) 1 loc-map vmap fr nil data-map)
+       (xa-be-x64-emit '(1 0 11))
+       (xa-be-x64-emit '(1 2 11))
+       (xa-be-x64-emit '(35 2 32))
+       (xa-be-x64-emit '(234))))))
+
+;; Emit zeroing `xor r32, r32` (`(163 r r)`) for every GPR in `regs` before a Ring-0 -> Ring-3 transition.
+(def- xa-be-x64-zero-gprs (regs st)
+  (if (null regs) st (xa-be-x64-zero-gprs (cdr regs) (xa-be-x64-emit (list 163 (car regs) (car regs)) st))))
+
+;; Emit un-bypassable hardware canonical low-half check `(reg >> 47) == 0` trapping via `rt_prim_oob` on failure.
+;; Shifts and tests `reg` directly so `rax` (which may hold a live operand) is never clobbered.
+(def- xa-be-x64-emit-canon-chk (reg st)
+  (let* ((lp (xa-be-x64-new-lbl ".Lr3c" st))
+         (lbl (car lp)))
+    (->> (cdr lp)
+      (xa-be-x64-emit (list 35 reg 47))
+      (xa-be-x64-emit (list 10 reg 0))
+      (xa-be-x64-emit (list 6 "e" lbl))
+      (xa-be-x64-emit '(9 "rt_prim_oob"))
+      (xa-be-x64-emit '(75))
+      (xa-be-x64-emit (list 0 lbl)))))
+
+;; Emit a self-certifying size `>= 512` guard when `len-op` is a compile-time constant (e.g., `extern-blob`).
+(def- xa-be-x64-emit-fx-imm-len-chk (len-op loc-map vmap fr data-map st)
+  (if (not (eq (xa-air-v-op-tag len-op) 'imm-i))
+    st
+    (let* ((lp (xa-be-x64-new-lbl ".Lfxsz" st))
+           (lbl (car lp)))
+      (->> (cdr lp)
+        (xa-be-x64-load-op-gpr len-op 11 loc-map vmap fr nil data-map)
+        (xa-be-x64-emit '(10 11 512))
+        (xa-be-x64-emit (list 6 "ge" lbl))
+        (xa-be-x64-emit '(9 "rt_prim_oob"))
+        (xa-be-x64-emit '(75))
+        (xa-be-x64-emit (list 0 lbl))))))
+
+;; Lowers x86-64 Ring-0 OS/boot/MMU/FPU `l.isa` instructions (opcodes 421..439).
+(def- xa-be-x64-lower-isa-s3 (kind dsts args loc-map vmap fr data-map st)
+  (cond
+    ((equal kind "x64-sti") (xa-be-x64-emit '(421) st))
+    ((equal kind "x64-cli") (xa-be-x64-emit '(422) st))
+    ((equal kind "x64-clac") (xa-be-x64-emit '(439) st))
+    ((equal kind "x64-pause") (xa-be-x64-emit '(75) st))
+    ((equal kind "x64-swapgs") (xa-be-x64-emit '(424) st))
+    ((equal kind "x64-rdflags")
+     (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr)))
+       (->> st (xa-be-x64-emit '(425)) (xa-be-x64-emit '(19 0)) (xa-be-x64-store-gpr d0 0))))
+    ((equal kind "x64-rdsp")
+     (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr)))
+       (->> st (xa-be-x64-emit '(1 0 4)) (xa-be-x64-store-gpr d0 0))))
+    ((equal kind "x64-str")
+     (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr)))
+       (->> st (xa-be-x64-emit '(428 0)) (xa-be-x64-store-gpr d0 0))))
+    ((equal kind "x64-xgetbv0")
+     (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr)))
+       (->> st
+         (xa-be-x64-emit '(163 1 1))
+         (xa-be-x64-emit '(104))
+         (xa-be-x64-emit '(34 2 32))
+         (xa-be-x64-emit '(25 0 2))
+         (xa-be-x64-store-gpr d0 0))))
+    ((equal kind "x64-mxcsr-mask")
+     ;; Hardware-authenticated MXCSR_MASK via cold `fxsave64` on 16B-aligned `[rsp]` (`0 -> 0xFFBF`),
+     ;; never trusting candidate save-image bytes `28..31`.
+     (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr)))
+       (->> st
+         (xa-be-x64-emit '(12 4 512))
+         (xa-be-x64-emit '(163 0 0))
+         (xa-be-x64-emit '(3 4 24 0))
+         (xa-be-x64-emit '(435 4))
+         (xa-be-x64-emit '(135 0 4 28))
+         (xa-be-x64-emit '(11 4 512))
+         (xa-be-x64-emit '(10 0 0))
+         (xa-be-x64-emit '(4 1 65471))
+         (xa-be-x64-emit '(76 "e" 0 1))
+         (xa-be-x64-store-gpr d0 0))))
+    ((or (equal kind "x64-ltr") (equal kind "x64-lidt") (equal kind "x64-lgdt") (equal kind "x64-invlpg"))
+     (let ((op (cond ((equal kind "x64-ltr") 429) ((equal kind "x64-lidt") 430)
+                     ((equal kind "x64-lgdt") 431) (t 432))))
+       (->> st
+         (xa-be-x64-load-op-gpr (nth 0 args) 0 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit (list op 0)))))
+    ((or (equal kind "x64-fxsave64") (equal kind "x64-fxrstor64"))
+     (let ((op (if (equal kind "x64-fxsave64") 435 436)))
+       (->> st
+         (xa-be-x64-emit-fx-imm-len-chk (nth 1 args) loc-map vmap fr data-map)
+         (xa-be-x64-load-op-gpr (nth 0 args) 0 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit (list op 0)))))
+    ((or (equal kind "x64-rdcr0") (equal kind "x64-rdcr2") (equal kind "x64-rdcr3") (equal kind "x64-rdcr4"))
+     (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr))
+           (cr (cond ((equal kind "x64-rdcr0") 0) ((equal kind "x64-rdcr2") 2)
+                     ((equal kind "x64-rdcr3") 3) (t 4))))
+       (->> st (xa-be-x64-emit (list 433 0 cr)) (xa-be-x64-store-gpr d0 0))))
+    ((or (equal kind "x64-wrcr0") (equal kind "x64-wrcr3") (equal kind "x64-wrcr4"))
+     (let ((cr (cond ((equal kind "x64-wrcr0") 0) ((equal kind "x64-wrcr3") 3) (t 4))))
+       (->> st
+         (xa-be-x64-load-op-gpr (nth 0 args) 0 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit (list 434 cr 0)))))
+    ((or (equal kind "x64-xsave64") (equal kind "x64-xrstor64"))
+     (let ((op (if (equal kind "x64-xsave64") 437 438)))
+       (->> st
+         (xa-be-x64-load-op-gpr (nth 1 args) 11 loc-map vmap fr nil data-map)
+         (xa-be-x64-load-op-gpr (nth 0 args) 1 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit '(1 0 11))
+         (xa-be-x64-emit '(1 2 11))
+         (xa-be-x64-emit '(35 2 32))
+         (xa-be-x64-emit (list op 1)))))
+    ((equal kind "x64-iretq-enter")
+     (->> st
+       (xa-be-x64-load-op-gpr (nth 0 args) 11 loc-map vmap fr nil data-map)
+       (xa-be-x64-emit-canon-chk 11)
+       (xa-be-x64-load-op-gpr (nth 3 args) 11 loc-map vmap fr nil data-map)
+       (xa-be-x64-emit-canon-chk 11)
+       (xa-be-x64-load-op-gpr (nth 4 args) 11 loc-map vmap fr nil data-map)
+       (xa-be-x64-emit '(18 11))
+       (xa-be-x64-load-op-gpr (nth 3 args) 11 loc-map vmap fr nil data-map)
+       (xa-be-x64-emit '(18 11))
+       (xa-be-x64-load-op-gpr (nth 2 args) 11 loc-map vmap fr nil data-map)
+       (xa-be-x64-emit '(31 11 3968767))
+       (xa-be-x64-emit '(32 11 2))
+       (xa-be-x64-emit '(18 11))
+       (xa-be-x64-load-op-gpr (nth 1 args) 11 loc-map vmap fr nil data-map)
+       (xa-be-x64-emit '(18 11))
+       (xa-be-x64-load-op-gpr (nth 0 args) 11 loc-map vmap fr nil data-map)
+       (xa-be-x64-emit '(18 11))
+       (xa-be-x64-zero-gprs '(0 1 2 3 5 6 7 8 9 10 11 12 13 14 15))
+       (xa-be-x64-emit '(426))))
+    ((equal kind "x64-sysretq-enter")
+     (let ((t0 (xa-be-x64-fr-tmp0 fr))
+           (t1 (xa-be-x64-fr-tmp1 fr))
+           (t2 (xa-be-x64-fr-tmp2 fr)))
+       (->> st
+         (xa-be-x64-load-op-gpr (nth 0 args) 11 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit (list 3 5 t0 11))
+         (xa-be-x64-emit-canon-chk 11)
+         (xa-be-x64-load-op-gpr (nth 1 args) 11 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit '(31 11 3968767))
+         (xa-be-x64-emit '(32 11 2))
+         (xa-be-x64-emit (list 3 5 t1 11))
+         (xa-be-x64-load-op-gpr (nth 2 args) 11 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit (list 3 5 t2 11))
+         (xa-be-x64-emit-canon-chk 11)
+         (xa-be-x64-emit (list 2 1 5 t0))
+         (xa-be-x64-emit (list 2 11 5 t1))
+         (xa-be-x64-emit (list 2 4 5 t2))
+         (xa-be-x64-zero-gprs '(0 2 3 5 6 7 8 9 10 12 13 14 15))
+         (xa-be-x64-emit '(427)))))
+    (t (error (cat "xa_be_x64: unsupported or wrong-arch l.isa kind: " kind)))))
+
+;; Lowers privileged & ISA x86-64 `l.isa` instructions (`in/out`, `rdmsr/wrmsr`, `cpuid`, `rdtsc`, `rdrand/rdseed`,
+;; `hlt`, plus OS/boot/MMU/FPU/trampoline ops); fails closed on any non-x86-64 or unknown ISA kind.
+(def xa-be-x64-lower-isa (ins dsts args loc-map vmap fr data-map st)
+  (let* ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa"))
+         (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) "")))
+    (cond
+      ((or (equal kind "x64-in8") (equal kind "x64-in16") (equal kind "x64-in32")
+           (equal kind "x64-out8") (equal kind "x64-out16") (equal kind "x64-out32")
+           (equal kind "x64-rdmsr") (equal kind "x64-wrmsr"))
+       (xa-be-x64-lower-isa-io kind dsts args loc-map vmap fr data-map st))
+      ((equal kind "x64-rdtsc")
+       (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr)))
+         (->> st
+           (xa-be-x64-emit '(68))
+           (xa-be-x64-emit '(34 2 32))
+           (xa-be-x64-emit '(25 0 2))
+           (xa-be-x64-store-gpr d0 0))))
+      ((or (equal kind "x64-rdrand") (equal kind "x64-rdseed"))
+       (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr))
+             (d1 (xa-be-x64-isa-dst-xloc dsts 1 loc-map vmap fr))
+             (op (if (equal kind "x64-rdrand") 235 236)))
+         (->> st
+           (xa-be-x64-emit (list op 0))
+           (xa-be-x64-emit '(140 "b" 2))
+           (xa-be-x64-emit '(141 2))
+           (xa-be-x64-emit '(1 11 2))
+           (xa-be-x64-emit '(61 11))
+           (xa-be-x64-emit '(26 0 11))
+           (xa-be-x64-emit '(1 11 2))
+           (xa-be-x64-store-gpr d0 0)
+           (xa-be-x64-store-gpr d1 11))))
+      ((equal kind "x64-cpuid")
+       ;; `rbx` is included in `l.isa` clobbers so RA saves/restores it once in the function frame
+       ;; (allowing multiple `cpuid` invocations in one function without `soffs` collisions).
+       (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr))
+             (d1 (xa-be-x64-isa-dst-xloc dsts 1 loc-map vmap fr))
+             (d2 (xa-be-x64-isa-dst-xloc dsts 2 loc-map vmap fr))
+             (d3 (xa-be-x64-isa-dst-xloc dsts 3 loc-map vmap fr))
+             (t0 (xa-be-x64-fr-tmp0 fr))
+             (t1 (xa-be-x64-fr-tmp1 fr))
+             (t2 (xa-be-x64-fr-tmp2 fr)))
+         (->> st
+           (xa-be-x64-load-op-gpr (nth 1 args) 11 loc-map vmap fr nil data-map)
+           (xa-be-x64-load-op-gpr (nth 0 args) 0 loc-map vmap fr nil data-map)
+           (xa-be-x64-emit '(1 1 11))
+           (xa-be-x64-emit '(103))
+           (xa-be-x64-emit (list 3 5 t2 3))
+           (xa-be-x64-emit (list 3 5 t0 1))
+           (xa-be-x64-emit (list 3 5 t1 2))
+           (xa-be-x64-store-gpr d0 0)
+           (xa-be-x64-emit (list 2 11 5 t2))
+           (xa-be-x64-store-gpr d1 11)
+           (xa-be-x64-emit (list 2 11 5 t0))
+           (xa-be-x64-store-gpr d2 11)
+           (xa-be-x64-emit (list 2 11 5 t1))
+           (xa-be-x64-store-gpr d3 11))))
+      ((equal kind "x64-hlt") (xa-be-x64-emit '(237) st))
+      (t (xa-be-x64-lower-isa-s3 kind dsts args loc-map vmap fr data-map st)))))
+
+;; Scan AIR-L blocks `blks[i..n)` for `x64-cpuid` (bit 1) or Ring-3 transition `x64-iretq-enter`/`x64-sysretq-enter` (bit 2).
+(def- xa-be-x64-insts-isa-cs-mask (insts j m acc)
+  (if (fx>= j m) acc
+    (let* ((ins (xa-air-v-inst-at insts j))
+           (kind (if (equal (str (xa-air-inst-op ins)) "l.isa")
+                   (let ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa")))
+                     (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) ""))
+                   ""))
+           (acc1 (cond
+                   ((equal kind "x64-cpuid") (fxor acc 1))
+                   ((or (equal kind "x64-iretq-enter") (equal kind "x64-sysretq-enter")) (fxor acc 2))
+                   (t acc))))
+      (xa-be-x64-insts-isa-cs-mask insts (fx+ j 1) m acc1))))
+
+(def- xa-be-x64-blks-isa-cs-mask (blks i n acc)
+  (if (fx>= i n) acc
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+      (xa-be-x64-blks-isa-cs-mask blks (fx+ i 1) n (xa-be-x64-insts-isa-cs-mask insts 0 (xa-air-v-ninsts insts) acc)))))
+
+(def- xa-be-x64-str-in-list-p (s xs)
+  (cond ((null xs) nil) ((equal s (car xs)) t) (t (xa-be-x64-str-in-list-p s (cdr xs)))))
+
+(def- xa-be-x64-add-cs-list (regs saved-roots)
+  (if (null regs) saved-roots
+    (xa-be-x64-add-cs-list (cdr regs)
+      (if (xa-be-x64-str-in-list-p (car regs) saved-roots) saved-roots (cons (car regs) saved-roots)))))
+
+;; Ensure `"rbx"` (for `cpuid`) and `"rbx"/"r14"/"r15"` (for Ring-3 GPR scrubbing before `iretq`/`sysretq`)
+;; are in uncounted frame `saved-roots`.
+(def xa-be-x64-add-cpuid-rbx (saved-roots blks nb eff-counted)
+  (if eff-counted
+    saved-roots
+    (let ((m (xa-be-x64-blks-isa-cs-mask blks 0 nb 0)))
+      (cond
+        ((not (fx= (fxand m 2) 0)) (xa-be-x64-add-cs-list '("rbx" "r14" "r15") saved-roots))
+        ((not (fx= (fxand m 1) 0)) (xa-be-x64-add-cs-list '("rbx") saved-roots))
+        (t saved-roots)))))
+
+;; True when AIR-L block `insts[0..ni)` terminates early via a noreturn `x64-iretq-enter` or `x64-sysretq-enter` op.
+(def xa-be-x64-blk-noreturn-isa-p (insts (ni i64)) -> bool
+  (if (fx<= ni 0)
+    nil
+    (let* ((last-i (xa-air-v-inst-at insts (fx- ni 1)))
+           (op (str (xa-air-inst-op last-i))))
+      (if (not (equal op "l.isa"))
+        nil
+        (let* ((ka (xa-air-v-get-attr (xa-air-inst-attrs last-i) "isa"))
+               (kind (if (and (pairp ka) (stringp (cdr ka))) (cdr ka) "")))
+          (or (equal kind "x64-iretq-enter") (equal kind "x64-sysretq-enter")))))))
+
+;; Emit CS.RPL-conditional `swapgs` (`(saved_cs & 3) != 0` at `[rsp+136]`) with `lfence` at the post-branch join
+;; label `join-lbl` (CVE-2019-1125 mitigation covering both Ring-3 `swapgs` and Ring-0 fallthrough paths).
+(def- xa-be-x64-hw-isr-swapgs-join ((join-lbl str))
+  (list '(2 0 4 136) '(31 0 3) (list 6 "e" join-lbl) '(424) (list 0 join-lbl) '(186 0)))
+
+;; Canonical prologue after `(0 fn-lbl)` for `(attrs hw-isr)` (`err-p = nil`) or `(attrs hw-isr-err)` (`err-p = t`).
+;; Uniform 16B stack alignment and `HwIsrFrame` layout: `[frame+0..112] = rax..r15`, `+120 = err_code`, `+128..160 = rip,cs,rflags,rsp,ss`.
+;; Emits `cld` (`423`), optional SMAP `clac` (`439` when `smap-p` is true, before first memory access),
+;; CS.RPL-conditional `swapgs` + post-branch join `lfence`, then `rdi = frame_ptr` (+ `rsi = err_code`).
+(def xa-be-x64-hw-isr-prologue (fn-lbl err-p smap-p)
+  (let* ((pushes0 '((18 15) (18 14) (18 13) (18 12) (18 11) (18 10) (18 9) (18 8)
+                    (18 7) (18 6) (18 5) (18 3) (18 2) (18 1) (18 0) (423)))
+         (pushes (if smap-p (xa-append-fast pushes0 '((439))) pushes0))
+         (sw (xa-be-x64-hw-isr-swapgs-join (cat ".Lswgs_in_" (str fn-lbl))))
+         (args (if err-p '((1 7 4) (2 6 4 120)) '((1 7 4))))
+         (body (xa-append-fast pushes (xa-append-fast sw args))))
+    (if err-p body (cons '(20 0) body))))
+
+;; Canonical epilogue for exit site `k`: symmetric CS.RPL-conditional `swapgs` + post-branch join `lfence`,
+;; 15-GPR pops, 8B error-code drop, and `iretq` (`426`).
+(def xa-be-x64-hw-isr-epilogue (fn-lbl (k i64))
+  (xa-append-fast
+    (xa-be-x64-hw-isr-swapgs-join (cat ".Lswgs_out_" (str fn-lbl) "_" (str k)))
+    '((19 0) (19 1) (19 2) (19 3) (19 5) (19 6) (19 7)
+      (19 8) (19 9) (19 10) (19 11) (19 12) (19 13) (19 14) (19 15)
+      (11 4 8) (426))))
+
+;; Replace every `(21)` (`ret`) in `xs` with a uniquely labeled symmetric `swapgs; lfence` + 15-GPR + `iretq` epilogue.
+(def- xa-be-x64-hw-isr-rewrite-rets (xs fn-lbl (k i64) acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (fx= (car ins) 21))
+        (xa-be-x64-hw-isr-rewrite-rets (cdr xs) fn-lbl (fx+ k 1)
+          (xa-rev-prepend (xa-be-x64-hw-isr-epilogue fn-lbl k) acc))
+        (xa-be-x64-hw-isr-rewrite-rets (cdr xs) fn-lbl k (cons ins acc))))))
+
+;; Wrap compiled x86-64 MIR `ir` with exact hardware interrupt 15-GPR + `cld` [+ `clac`] + `swapgs/lfence` + `iretq` wrapper
+;; when `hw-kind` is `'hw-isr` or `'hw-isr-err`; returns `ir` unchanged otherwise.
+(def xa-be-x64-wrap-hw-isr (ir fn-lbl hw-kind smap-p)
+  (cond
+    ((not (or (eq hw-kind 'hw-isr) (eq hw-kind 'hw-isr-err))) ir)
+    ((not (and (pairp ir) (pairp (car ir)) (fx= (car (car ir)) 0) (equal (nth 1 (car ir)) fn-lbl)))
+     (error (cat "xa_be_x64: hw-isr entry label mismatch for " (str fn-lbl))))
+    (t
+     (cons (car ir)
+       (xa-append-fast (xa-be-x64-hw-isr-prologue fn-lbl (eq hw-kind 'hw-isr-err) smap-p)
+         (xa-be-x64-hw-isr-rewrite-rets (cdr ir) fn-lbl 0 nil))))))
+
+;; Encodes AArch64 system, exception, cache-maintenance, local+SMP TLBI, DAIF, WFE, and sysreg instructions into 32-bit words.
+(def xa-be-a64-sys-word (op a1 a2)
+  (case op
+    (svc (xa-be-a64-u32 (fxor 3556769793 (fxshl (xa-be-a64-chk-u a1 65535 "svc") 5))))
+    (hvc (xa-be-a64-u32 (fxor 3556769794 (fxshl (xa-be-a64-chk-u a1 65535 "hvc") 5))))
+    (smc (xa-be-a64-u32 (fxor 3556769795 (fxshl (xa-be-a64-chk-u a1 65535 "smc") 5))))
+    (brk (xa-be-a64-u32 (fxor 3558866944 (fxshl (xa-be-a64-chk-u a1 65535 "brk") 5))))
+    (dc-cvau (xa-be-a64-u32 (fxor 3574299424 (xa-be-a64-chk-reg31 a1 "dc-cvau"))))
+    (dc-cvac (xa-be-a64-u32 (fxor 3574299168 (xa-be-a64-chk-reg31 a1 "dc-cvac"))))
+    (dc-civac (xa-be-a64-u32 (fxor 3574300192 (xa-be-a64-chk-reg31 a1 "dc-civac"))))
+    (dc-ivac (xa-be-a64-u32 (fxor 3574101536 (xa-be-a64-chk-reg31 a1 "dc-ivac"))))
+    (ic-ivau (xa-be-a64-u32 (fxor 3574297888 (xa-be-a64-chk-reg31 a1 "ic-ivau"))))
+    (tlbi-vmalle1 3574105887)
+    (tlbi-vmalle1is 3574104863)
+    (tlbi-vae1 (xa-be-a64-u32 (fxor 3574105888 (xa-be-a64-chk-reg31 a1 "tlbi-vae1"))))
+    (tlbi-vae1is (xa-be-a64-u32 (fxor 3574104864 (xa-be-a64-chk-reg31 a1 "tlbi-vae1is"))))
+    (msr-daifset (xa-be-a64-u32 (fxor 3573760223 (fxshl (xa-be-a64-chk-u a1 15 "msr-daifset") 8))))
+    (msr-daifclr (xa-be-a64-u32 (fxor 3573760255 (fxshl (xa-be-a64-chk-u a1 15 "msr-daifclr") 8))))
+    (wfe 3573751903)
+    (mrs-ctr-el0 (xa-be-a64-u32 (fxor 3577413664 (xa-be-a64-chk-reg31 a1 "mrs-ctr-el0"))))
+    (msr-tpidr (xa-be-a64-u32 (fxor 3575369792 (xa-be-a64-chk-reg31 a1 "msr"))))
+    (mrs-tpidr (xa-be-a64-u32 (fxor 3577466944 (xa-be-a64-chk-reg31 a1 "mrs"))))
+    (mrs-cntvct (xa-be-a64-u32 (fxor 3577471040 (xa-be-a64-chk-reg31 a1 "cntvct"))))
+    (mrs-sysreg (xa-be-a64-u32 (fxor 3576692736 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "mrs-sysreg") 5) (xa-be-a64-chk-reg31 a1 "mrs-sysreg")))))
+    (else (xa-be-a64-u32 (fxor 3574595584 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "msr-sysreg") 5) (xa-be-a64-chk-reg31 a1 "msr-sysreg")))))))
+
+;; Lowers AArch64 EL1 `l.isa` instructions (`tlbi-vmalle1[is]`, `tlbi-vae1[is]`, `daifset/clr`, `wfe`).
+(def xa-be-a64-lower-isa-s3 (kind attrs dsts args loc-map vmap fr data-map st)
+  (cond
+    ((equal kind "a64-tlbi-vmalle1") (xa-be-a64-e1 'tlbi-vmalle1 st))
+    ((equal kind "a64-tlbi-vmalle1is") (xa-be-a64-e1 'tlbi-vmalle1is st))
+    ((equal kind "a64-wfe") (xa-be-a64-e1 'wfe st))
+    ((or (equal kind "a64-tlbi-vae1") (equal kind "a64-tlbi-vae1is"))
+     (->> st
+       (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+       (xa-be-a64-e2 (if (equal kind "a64-tlbi-vae1") 'tlbi-vae1 'tlbi-vae1is) 16)))
+    ((or (equal kind "a64-daifset") (equal kind "a64-daifclr"))
+     (let* ((ia (xa-air-v-get-attr attrs "imm4"))
+            (imm (if (and (pairp ia) (numberp (cdr ia)) (not (f64p (cdr ia)))
+                          (fx>= (cdr ia) 0) (fx<= (cdr ia) 15))
+                   (cdr ia)
+                   (error (cat "xa_be_a64: invalid imm4 attr on " kind)))))
+       (xa-be-a64-e2 (if (equal kind "a64-daifset") 'msr-daifset 'msr-daifclr) imm st)))
+    (t (error (cat "xa_be_a64: unsupported or wrong-arch l.isa kind: " kind)))))

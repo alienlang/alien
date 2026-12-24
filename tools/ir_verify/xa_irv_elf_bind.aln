@@ -147,11 +147,14 @@
           (xav-amir-block-succs b (at cx 2) (at cx 1) (at cx 0) (at cx 4) (at cx 3) (at cx 5) (at cx 6) (at cx 7))
           (xav-elf-reach (xav-elf-push-blks succs (cdr wl)) cx (put seen b t)))))))
 
-;; Index of the first instruction of block `[s, e)` that emits bytes; a bare label emits none.
+;; Index of the first instruction of block `[s, e)` that emits executable code; bare labels (`0`) and
+;; pure NOP-alignment directives (`50`/`51`/`191`/`267`) emit no executable semantics.
 (def- xav-elf-blk-code ((imap xai-inst-vec) (s i64) (e i64)) -> i64
   (cond
     ((fx>= s e) -1)
-    ((fx= (car (at imap s)) 0) (xav-elf-blk-code imap (fx+ s 1) e))
+    ((let ((op (car (at imap s))))
+       (or (fx= op 0) (fx= op 50) (fx= op 51) (fx= op 191) (fx= op 267)))
+     (xav-elf-blk-code imap (fx+ s 1) e))
     (t s)))
 
 ;; Report the first unreached block that emits bytes. The dataflow pass visits reachable blocks only, so such
@@ -212,6 +215,8 @@
 (def xav-elf-bind-form-rt ((elf str) form0 (comp str) (td str) (rt-tbls list)) -> str (!fs !exec)
   (let ((ri (if (pairp form0) (xav-mir-dump-root-info (car form0)) nil)))
     (cond
+      ((xav-fs-elf-bind-candidate-p elf form0)
+       (xav-fs-elf-bind-form-rt elf form0 comp td rt-tbls))
       ((not (and (pairp form0) (pairp ri) (xav-mir-dump-len-ok-p ri form0) (equal (nth 0 ri) "x64")))
        "ELF binding requires a nonempty x86-64 MIR dump")
       ((fx= (xav-list-len form0) 6) "rt-air-v1 requires linked-image verification, not packed ELF binding")

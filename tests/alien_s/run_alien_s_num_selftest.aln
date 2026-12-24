@@ -15,7 +15,7 @@
 
 ;; Return the compiler modules in Makefile order for isolated testing.
 (def compiler-modules ()
-  (list "src/ir/xa_ir_asm.aln" "src/ir/xa_ir_asm_enc.aln" "src/obj/xa_obj_elf.aln" "src/obj/xa_obj_macho.aln" "src/obj/xa_obj_coff.aln"
+  (list "src/ir/xa_ir_asm.aln" "src/ir/xa_ir_asm_enc.aln" "src/ir/xa_ir_asm_enc_p3.aln" "src/obj/xa_obj_elf.aln" "src/obj/xa_obj_macho.aln" "src/obj/xa_obj_coff.aln"
         "src/obj/xa_obj_wasm.aln" "src/stdlib/xa_stdlib.aln" "src/stdlib/xa_stdlib_embed.aln" "src/air/xa_air.aln" "src/air/xa_air_fmt.aln"
         "src/air/xa_air_verify.aln" "src/air/xa_air_verify_term.aln" "src/air/xa_air_verify_b.aln" "src/air/xa_air_lower.aln" "src/air/xa_air_lower_plan.aln"
         "src/air/xa_air_lower_expr.aln" "src/air/xa_air_lower_mod.aln" "src/air/xa_air_lower_dual.aln" "src/air/xa_air_lower_h2l.aln" "src/air/xa_air_lower_h2l_ops.aln"
@@ -38,7 +38,7 @@
         "src/air/xa_air_pgo.aln" "src/air/xa_air_ra.aln" "src/air/xa_air_ra_live.aln" "src/air/xa_air_ra_alloc.aln" "src/air/xa_air_ra_emit.aln"
         "src/be/x64/xa_be_x64.aln" "src/be/x64/xa_be_x64_isel_a.aln" "src/be/x64/xa_be_x64_isel_a2.aln" "src/be/x64/xa_be_x64_isel_b.aln" "src/be/x64/xa_be_x64_isel_c.aln"
         "src/be/x64/xa_be_x64_term.aln" "src/be/x64/xa_be_x64_peep.aln" "src/be/x64/xa_be_x64_peep_b.aln" "src/be/x64/xa_be_x64_opts_a.aln" "src/be/x64/xa_be_x64_opts_a2.aln"
-        "src/be/x64/xa_be_x64_opts_b.aln" "src/be/x64/xa_be_x64_api.aln" "src/be/x64/xa_be_x64_api_b.aln" "src/be/x64/xa_be_x64_tramp.aln" "src/be/x64/xa_be_x64_leaf.aln"
+        "src/be/x64/xa_be_x64_opts_b.aln" "src/be/x64/xa_be_x64_api.aln" "src/be/x64/xa_be_x64_api_b.aln" "src/be/x64/xa_be_x64_tramp.aln" "src/be/x64/xa_be_x64_leaf.aln" "src/be/x64/xa_be_x64_priv.aln"
         "src/be/xa_be_leaf_iv.aln" "src/be/xa_be_leaf_rw.aln" "src/be/xa_be_leaf_rw2.aln" "src/be/xa_be_leaf_rw3.aln" "src/be/xa_be_leaf_unify.aln"
         "src/be/xa_be_leaf_splice.aln" "src/be/xa_be_leaf_frame.aln" "src/be/xa_be_leaf_mir.aln" "src/be/xa_be_leaf_a64.aln" "src/be/xa_be_leaf_unwind.aln"
         "src/be/xa_be_leaf_meta.aln" "src/be/x64/xa_be_x64_media_leaf.aln" "src/be/x64/xa_be_x64_r5_leaf.aln" "src/be/x64/xa_be_x64_p3.aln" "src/be/a64/xa_be_a64.aln" "src/be/a64/xa_be_a64_asm_a.aln"
@@ -60,7 +60,7 @@
         "src/comp/xa_comp_rec.aln" "src/comp/xa_comp_rec_ty.aln" "src/comp/xa_comp_mty.aln" "src/xa_comp_mod.aln" "src/xa_comp_mod_b.aln"
         "src/xa_comp_mod_xao.aln" "src/comp/xa_comp_mod_xis.aln" "src/xa_comp_mod_iface.aln" "src/xa_comp_mod_macro.aln" "src/xa_comp_mod_mprelude.aln"
         "src/xa_comp_mod_mir.aln" "src/xa_comp_mod_tramp.aln" "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_m4b_b.aln" "src/xa_comp_mod_obj.aln"
-        "src/comp/xa_comp_mod_lib_rt.aln" "src/comp/xa_comp_mod_freestanding.aln" "src/comp/xa_fs_s3_static.aln" "src/obj/xa_obj_fs_static.aln" "src/comp/xa_fs_s3_p3.aln" "src/comp/xa_opt_notes.aln" "src/air/opt/xa_air_opt_twin.aln" "src/comp/xa_comp_modscope.aln"
+        "src/comp/xa_comp_mod_lib_rt.aln" "src/comp/xa_comp_mod_freestanding.aln" "src/comp/xa_fs_s3_priv.aln" "src/comp/xa_fs_s3_static.aln" "src/obj/xa_obj_fs_static.aln" "src/comp/xa_fs_s3_p3.aln" "src/comp/xa_opt_notes.aln" "src/air/opt/xa_air_opt_twin.aln" "src/comp/xa_comp_modscope.aln"
         "src/comp/xa_comp_word.aln" "src/xa_comp_aead_x64.aln" "src/comp/xa_comp_aead_simd_x64.aln" "src/comp/xa_comp_modexp_x64.aln" "src/comp/xa_comp_aead_a64.aln"
         "src/dwarf/xa_dwarf_cfi.aln" "src/dwarf/xa_dwarf.aln" "src/dwarf/xa_dwarf_obj.aln" "src/dwarf/xa_dwarf_stmt.aln" "src/dwarf/xa_dwarf_a64.aln"
         "src/dwarf/xa_dwarf_loc.aln" "src/acr/xa_acr_driver.aln" "src/acr/xa_acr_x64_switch.aln" "src/acr/xa_acr_a64_switch.aln" "src/acr/xa_acr_links.aln"

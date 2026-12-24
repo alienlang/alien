@@ -1023,8 +1023,10 @@
         (if (or (not (fixnump ir)) (fx< ir 0) (fx>= ir 16) (not (null (xav-fp-base-ea ir rsp framed fpm))) (xav-amir-ro-reg-p fpm ir)
                 (fx= (fxand um (xav-bitm ir)) 0))
           nil
-          (let* ((u (fxand (get ubnds ir) 2147483647)) (mx (fx- u 1)) (lo (fx+ bbe dp))
-                 (hi (fx+ lo (fx+ (fx* mx sc) w))) (ahi (xav-amir-alloca-hi (at st 7) rt-tbls fn-name)))
+          (let* ((u (fxand (get ubnds ir) 2147483647)) (mx (fx- u 1))
+                 (min-i (if (and (fx>= u 2) (not (fx= (fxand (fxshr (get-or fpm 49 0) 32) (xav-bitm ir)) 0))) 1 0))
+                 (lo (fx+ bbe (fx+ (fx* min-i sc) dp))) (hi (fx+ bbe (fx+ dp (fx+ (fx* mx sc) w))))
+                 (ahi (xav-amir-alloca-hi (at st 7) rt-tbls fn-name)))
             (if (and (fx>= u 1) (fx<= mx 1048576) (fx>= lo rsp) (fx<= hi ahi)
                      (or (and (not (fx= mkind 6)) (not (fx= (car ins) 190)))
                          (not (xav-us-hit-p (xav-fpm-us fpm) lo hi))))

@@ -110,7 +110,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   futures, pool chunk entries) is selected at link time from the live units' relocations, failing closed if
   the final live set needs a family the selection did not see.
 - **`make tools`:** Builds all 17 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
-- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 267 modules in `COMPILER_MODULES` (`247` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
+- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 270 modules in `COMPILER_MODULES` (`250` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
   ([`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering core
@@ -196,7 +196,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   per-compile certificates, 58-vector exact per-vector cross-target fidelity, 51/51 Gate A + 4/4 Gate B
   negatives, live miscompile rejections, and stdlib pilots across x86-64, AArch64, and Wasm32.
 - **`make verify`:**
-  - Runs Workload 5 Lean 4.36.0 extraction, core suite proofs, and live compiler gates (AIR x86-64 `-O1`/`-O2` encoding proofs, optimizer certificates, `seccomp-bpf` bytecode parity, x86-64 encoder over opcodes `0..420`).
+  - Runs Workload 5 Lean 4.36.0 extraction, core suite proofs, and live compiler gates (AIR x86-64 `-O1`/`-O2` encoding proofs, optimizer certificates, `seccomp-bpf` bytecode parity, x86-64 encoder over opcodes `0..439`).
   - Runs all subsystem Make prerequisites before [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln): `verify-acr`, `verify-tv`, `verify-ml`, `verify-moe`, `verify-crypto`, `verify-mvc`, `verify-domains` (`verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-browser`, `verify-touch`, `verify-contracts` in parallel), `verify-browser-render`, `verify-zstd`, `verify-codec`, `verify-f32-math`, `verify-swiss-map`, `verify-wire-checked`, `verify-dns-checked`, `verify-ws-checked`, `verify-asn1-checked`, `verify-quic-checked`, `verify-tls13-checked`, `verify-http2-checked`, `verify-cbor-checked`, `verify-proto-checked`, `verify-msgpack-checked`, `verify-jwt-checked`, `verify-http1-checked`, `verify-uri-checked`, `verify-pem-checked`, `verify-x509-checked`, `verify-cose-checked`, `verify-multipart-checked`, `verify-ssh-checked`, `verify-elf-checked`, `verify-png-checked`, `verify-tar-checked`, `verify-zip-checked`, `verify-gzip-checked`, `verify-xaoa-checked`, `verify-gif-checked`, `verify-wav-checked`, `verify-bmp-checked`, `verify-webp-checked`, `verify-zstd-checked`, `verify-lz4-checked`, `verify-flac-checked`, `verify-jpeg-checked`, `verify-bzip2-checked`, `verify-xz-checked`, `verify-ttf-checked`, `verify-pe-checked`, `verify-snappy-checked`, `verify-macho-checked`, `verify-sqlite-checked`, `verify-ogg-checked`, `verify-mp4-checked`, `verify-pcap-checked`, `verify-net-pkt-checked`, `verify-rtp-rtcp-checked`, `verify-brotli-checked`, `verify-tiff-checked`, `verify-parquet-checked`, `verify-tv-x86`, `verify-tv-validators`, `verify-fsm`, `verify-os`, `verify-os-extract`, `verify-os-unified-extract`, `verify-alien-s-extract`, `verify-os-capstone`, `verify-alienfs`, `verify-aliennet`, `verify-alienboot`, `verify-alienhal`, `verify-interlock`, `verify-os-ui`, `verify-audio-rt`, `verify-game`, `verify-ml-mobile`, `verify-diffusion`, `verify-os-whole-access`, `verify-alienvault`, `verify-otel`, `verify-train`, `verify-vlm`, `verify-dw-gpu`, `verify-typed-support`, `verify-typed-pilot`, and `verify-provenance`.
   - Updates benchmark charts and docs (`update-bench-docs`, skipped when `UPDATE_BENCH_DOCS=0`). **Needs only `lean` (zero `python3`); fails closed (exit 1) if `lean` is missing.**
   - `verify-typed-support` kernel-checks and `#print axioms`-audits the macro-free shared lemma library [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`248` public theorems) and the static proof-only exact-4-macro tactic pack [`bench/verify/AlienSimp.lean`](../bench/verify/AlienSimp.lean), then runs [`tests/lean_typed/prelude_simp_test.aln`](../tests/lean_typed/prelude_simp_test.aln) (including negative security gates verifying macro containment outside `AlienSimp.lean`).
@@ -1493,7 +1493,7 @@ Everything outside the core and the two exceptions above is optional and enables
   - **Behavior when missing:** AArch64 runs `[SKIP]`; cross-compilation still works
 - **`objdump`:**
   - **What it enables when present:** Zero-`(bad)`-opcode disassembly checks, encoder cross-check in `alien-ir-verify`
-  - **Behavior when missing:** `[SKIP]` (the `0..420` opcode size check still runs)
+  - **Behavior when missing:** `[SKIP]` (the `0..439` opcode size check still runs)
 - **`ldd`:**
   - **What it enables when present:** Static-binary (zero `libc`) assertions
   - **Behavior when missing:** `[SKIP]`
@@ -1881,6 +1881,9 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
   - **`--emit-mir <path>`:** Emit the canonical post-RA x86-64 or AArch64 MIR dump.
   - **`--base-addr <addr>`:** Page-aligned virtual load address (`p_vaddr`, decimal or `0x`-hex) for `--out-elf`, validated across the full mapped 48-bit canonical VA span (default `0x02000000` on `x86-64-none`, `0x42000000` on `aarch64-none`).
   - **`--phys-addr <addr>`:** Page-aligned physical load address (`p_paddr`) for `--out-elf` (defaults to `--base-addr` in the low VA half; required when `--base-addr` is in the high VA half).
+  - **`--rodata-addr <addr>`:** Optional page-aligned virtual load address for the read-only `.rodata` / `--embed-blob` `PT_LOAD` segment under multi-segment strict-W^X `--out-elf` (requires non-empty `.rodata` or `--embed-blob`; validated for canonical 48-bit VA half, pairwise VA/PA page disjointness, and per-site +/-2 GiB x86-64 PC32 or +/-4 GiB AArch64 ADRP displacement bounds).
+  - **`--rodata-phys-addr <addr>`:** Optional page-aligned physical load address (`p_paddr`) for the `.rodata` / `--embed-blob` `PT_LOAD` segment under multi-segment `--out-elf` (defaults to `--phys-addr + (rodata_va - text_va)` when in the low canonical physical range; requires non-empty `.rodata` or `--embed-blob`).
+  - **`--embed-blob <sym>=<path>`:** Repeatable flag binding `(extern-blob sym)` inside a Typed Alien-S module to a read-only `(slice u8)` backed by `.rodata` (validates non-empty regular file `<= 64 MiB`, non-reserved identifier, zero symbol collisions, and path-alias rejection against output files).
   - **`--entry <leaf>`:** Exported leaf name for `ET_EXEC` `e_entry` under `--out-elf` (default: first leaf in module order).
   - **`--section <name>`:** Executable section name for ELF64 `--out-obj` (default `.text`; rejected on Apple Mach-O64 targets, which emit `__TEXT,__text`).
   - **`--sym-prefix <pfx>`:** Optional ASCII symbol prefix prepended to emitted ELF/Mach-O, C header, and symmap leaf names (Apple Mach-O64 automatically prepends `_`).
@@ -2508,9 +2511,13 @@ All 17 native tools are written in pure-by-default Alien, compile to zero-libc s
     with opt-in.
   - **IR & MIR Verification:** `--file <aln>` checks `-O1` and `-O2` (flattening imports via sibling `alien
     --expand-macros` and repeatable `--lib-dir <dir>`); `--air-file <dump>` checks AIR/MIR dumps;
+    `--verify-elf-mir <elf>` binds packed ELF64 executables or 1/2/3-`PT_LOAD` freestanding x86-64/AArch64
+    `--out-elf` images byte-for-byte against verified MIR and `(fs-elf-manifest-v1 ...)`;
     `--strict-unpriv` enforces Tier B capability-free MIR policy (rejecting FFI, JIT, I/O, effectful closures);
     `--allow-priv-isa` (valid only with `--strict-unpriv`) permits strictly the narrow Typed Alien-S `l.isa` MIR
-    lowering matrix while retaining all capability-free, no-FFI, no-JIT, and no-GC checks; `--allow-static-mut`
+    lowering matrix (including x86-64 opcodes `421..439`, `(attrs hw-isr)`/`(attrs hw-isr-err)` with optional
+    `--smap`, `(attrs fpu-state-transfer)`, and `aarch64-none` EL1 sysregs + local/SMP TLBIs) while retaining
+    all capability-free, no-FFI, no-JIT, and no-GC checks; `--allow-static-mut`
     (valid only with `--strict-unpriv`) validates a dump's trailing `(sdata-table ...)` static-storage metadata
     (allowlisted sections, canonical non-overlapping layout), binds every `lea-rip`/`adr-lbl` static reference
     to a declared row, runs a fail-closed interprocedural provenance dataflow (canonical frame slots, relational
