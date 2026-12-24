@@ -858,6 +858,242 @@
             (list (cons 2 "a") (cons 4 "ab") (cons 6 "abc") (cons 4 "odd-healed") (cons 2 "roll-even") (cons 2 "roll-odd")) 0) 1))
       0)))
 
+;; Extract the DOM value of fake element id from a host snapshot ("?" when never written).
+(def- val-of ((s any) (id str)) -> str (j/jget-str (el-of s id) "val" "?"))
+
+;; Deliver one patch on the next core turn, then snapshot (three shim commands).
+(def- tx-push ((patch str)) -> (list str)
+  (list (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode patch) "}]}")
+        "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}"
+        "{\"op\":\"h_snap\"}"))
+
+;; Type val into field id through its real input listener (set_el bypasses readOnly, like a hostile edit).
+(def- tx-type-at ((id str) (val str)) -> str
+  (cat "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_el\",\"id\":" id ",\"val\":\"" val
+       "\"},{\"k\":\"disp\",\"id\":" id ",\"t\":\"input\"},{\"k\":\"tick\"}]}"))
+
+;; Type val into field 4.
+(def- tx-type ((val str)) -> str (tx-type-at "4" val))
+
+;; Dispatch DOM event t on field 4 and run one host tick.
+(def- tx-disp ((t-name str)) -> str
+  (cat "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":4,\"t\":\"" t-name "\"},{\"k\":\"tick\"}]}"))
+
+;; Start composing on bound field 4, apply two patches, end composition, then patch only the placeholder.
+(def- text-unbind-cmds ((ops-a (list any)) (ops-b (list any))) -> (list str)
+  (let ((p-boot (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 4 6) (w/op-root 1) (w/op-insert 1 4 0)
+                                    (w/op-bind 4 4 88) (w/op-str 4 100 "h") (w/op-i32 4 13 1)))))
+    (tx-join
+      (list
+        (list (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-boot) "}")
+              (tx-disp "compositionstart") (tx-type "nihon"))
+        (tx-push (w/ambp 0 1 2 ops-a))
+        (tx-push (w/ambp 0 1 3 ops-b))
+        (list (tx-disp "compositionend"))
+        (tx-push (w/ambp 0 1 4 (list (w/op-str 4 101 "hint"))))))))
+
+;; Assert unbinding mid-composition restores the pushed text; mid is the value after the first patch.
+(def- chk-text-unbind ((node-bin str) (label str) (ops-a (list any)) (ops-b (list any)) (mid str)) -> i64 !exec
+  (let* ((r (w/run-shim node-bin (text-unbind-cmds ops-a ops-b)))
+         (s1 (at r 5)) (s2 (at r 8)) (s3 (at r 12))
+         (evs (filter-rec-kind (flat-recs (j/jget-vec s3 "batches" (vec)) 1 (vec)) 4 0 (vec))))
+    (progn
+      (w/chk-eq-s (val-of s1 "4") mid (cat label ": value after first patch"))
+      (w/chk-eq-s (val-of s2 "4") "server" (cat label ": value restored synchronously"))
+      (w/chk (ro-of s2 "4" nil) (cat label ": field is read-only"))
+      (w/chk-eq-s (val-of s3 "4") "server" (cat label ": value survives compositionend and a later patch"))
+      (w/chk (ro-of s3 "4" nil) (cat label ": field stays read-only"))
+      (w/chk-eq-i (len evs) 0 (cat label ": no TEXT_CHANGE"))
+      1)))
+
+;; Run Section 5C part 3 (unbind with, after and before a pushed revision during IME) and return pass count.
+(def- run-text-unbind-tests ((node-bin str)) -> i64 !exec
+  (let ((unbind (w/op-bind 4 4 0))
+        (server (w/op-str 4 100 "server"))
+        (rev3 (w/op-i32 4 13 3))
+        (other (w/op-str 4 101 "x")))
+    (w/t-sum
+      (list
+        (chk-text-unbind node-bin "unbind with push" (list unbind server rev3) (list other) "server")
+        (chk-text-unbind node-bin "push then unbind" (list server rev3) (list unbind) "nihon")
+        (chk-text-unbind node-bin "unbind then push" (list unbind) (list server rev3) "h"))
+      0)))
+
+;; Dispatch compositionstart on field id and type val, which leaves it mid-composition.
+(def- tx-compose ((id str) (val str)) -> (list str)
+  (list (cat "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":" id ",\"t\":\"compositionstart\"}]}")
+        (tx-type-at id val)))
+
+;; Build the accepted-text unbind script: 4 accepted, 5 accepted then composing, 6 newer+stale push, 7 composing retype.
+(def- text-accepted-cmds () -> (list str)
+  (let ((p-boot (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 4 6) (w/op-create 5 6) (w/op-create 6 6)
+                                    (w/op-create 7 6) (w/op-root 1) (w/op-insert 1 4 0) (w/op-insert 1 5 1)
+                                    (w/op-insert 1 6 2) (w/op-insert 1 7 3) (w/op-bind 4 4 88) (w/op-bind 5 4 88)
+                                    (w/op-bind 6 4 88) (w/op-bind 7 4 88) (w/op-str 4 100 "h") (w/op-i32 4 13 1)
+                                    (w/op-str 5 100 "h") (w/op-i32 5 13 1) (w/op-str 6 100 "h") (w/op-i32 6 13 1)
+                                    (w/op-str 7 100 "h") (w/op-i32 7 13 1)))))
+    (tx-join
+      (list
+        (list (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-boot) "}")
+              (tx-type "hello") (tx-type-at "5" "hello"))
+        (tx-compose "5" "hello\\u65e5")
+        (tx-compose "7" "nihon")
+        (list "{\"op\":\"h_snap\"}")
+        (tx-push (w/ambp 0 1 2 (list (w/op-str 6 100 "new") (w/op-i32 6 13 11))))
+        (tx-push (w/ambp 0 1 3 (list (w/op-str 6 100 "stale") (w/op-i32 6 13 9))))
+        (tx-push (w/ambp 0 1 4 (list (w/op-bind 4 4 0) (w/op-bind 5 4 0) (w/op-bind 6 4 0) (w/op-bind 7 4 0)
+                                     (w/op-i32 7 30 4))))
+        (tx-push (w/ambp 0 1 5 (list (w/op-bind 4 4 89))))))))
+
+;; Run Section 5C part 4 (unbind keeps the last accepted text, not the older pushed prop) and return pass count.
+(def- run-text-accepted-tests ((node-bin str)) -> i64 !exec
+  (let* ((r (w/run-shim node-bin (text-accepted-cmds)))
+         (s0 (at r 7)) (s1 (at r 13)) (s2 (at r 16)) (s3 (at r 19))
+         (evs (filter-rec-kind (flat-recs (j/jget-vec s3 "batches" (vec)) 1 (vec)) 4 0 (vec))))
+    (w/t-sum
+      (list
+        (progn
+          (w/chk-eq-s (val-of s2 "4") "hello" "accepted text survives unbind without an echo")
+          (w/chk-eq-s (val-of s3 "4") "hello" "accepted text survives rebind")
+          (w/chk (not (ro-of s3 "4" t)) "rebound field is editable") 1)
+        (progn
+          (w/chk (not (equal (val-of s0 "5") "hello")) "composition is pending before unbind")
+          (w/chk-eq-i (j/jget-int (el-of s0 "5") "ime" -1) 1 "composing flag set")
+          (w/chk-eq-s (val-of s2 "5") "hello" "unbind mid-composition restores accepted text")
+          (w/chk-eq-i (j/jget-int (el-of s2 "5") "ime" -1) 0 "unbind clears composing flag") 1)
+        (progn
+          (w/chk-eq-s (val-of s1 "6") "new" "stale push ignored")
+          (w/chk-eq-s (val-of s2 "6") "new" "unbind never restores the ignored stale push") 1)
+        (progn
+          (w/chk-eq-s (j/jget-str (el-of s2 "7") "type" "") "password" "content type changed")
+          (w/chk-eq-s (val-of s2 "7") "h" "unbind with a type change restores accepted text")
+          (w/chk-eq-i (len evs) 2 "composed text never emits") 1))
+      0)))
+
+;; Read-only flag of fake element id (dflt when the host never set it).
+(def- ro-of ((s any) (id str) (dflt bool)) -> bool (j/jget-bool (el-of s id) "ro" dflt))
+
+;; Last applied or typed TEXT_REV of fake element id (-1 when unset).
+(def- rev-of ((s any) (id str)) -> i64 (j/jget-int (el-of s id) "rev" -1))
+
+;; Concatenate shim command groups in order.
+(def- tx-join ((groups (list (list str)))) -> (list str)
+  (if (null groups) nil (append (car groups) (tx-join (cdr groups)))))
+
+;; Build the Section 5C script: fields 5 (no TEXT_REV) and 6 (no text, no TEXT_REV) cover initial rev-0 writes.
+(def- text-revision-cmds () -> (list str)
+  (let* ((tf (list (w/op-create 1 0) (w/op-create 4 6) (w/op-root 1) (w/op-insert 1 4 0) (w/op-bind 4 4 88)
+                   (w/op-frame 1 0 0 6400 12800) (w/op-frame 4 0 0 3200 640)))
+         (p-boot (w/ambp 1 1 1 (append tf (list (w/op-str 4 100 "h") (w/op-i32 4 13 1) (w/op-create 5 6)
+                                                (w/op-insert 1 5 1) (w/op-str 5 100 "seed")
+                                                (w/op-create 6 6) (w/op-insert 1 6 2)))))
+         (p-reset (w/ambp 1 2 7 (append tf (list (w/op-str 4 100 "fresh") (w/op-i32 4 13 1))))))
+    (tx-join
+      (list
+        (list (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-boot) "}") "{\"op\":\"h_snap\"}"
+              (tx-type "hello"))
+        (tx-push (w/ambp 0 1 2 (list (w/op-str 4 101 "hint") (w/op-frame 4 0 0 4000 640) (w/op-str 5 100 "seed2"))))
+        (tx-push (w/ambp 0 1 3 (list (w/op-str 4 100 "") (w/op-i32 4 13 3))))
+        (list (tx-type "a") (tx-type "ab") (tx-type "abc"))
+        (tx-push (w/ambp 0 1 4 (list (w/op-str 4 100 "stale") (w/op-i32 4 13 5))))
+        (tx-push (w/ambp 0 1 5 (list (w/op-str 4 100 "pushed") (w/op-i32 4 13 11))))
+        (tx-push (w/ambp 0 1 6 (list (w/op-str 4 100 "older") (w/op-i32 4 13 9))))
+        (list (tx-type "pushed!") "{\"op\":\"h_snap\"}")
+        (tx-push p-reset)
+        (list (tx-type "again") "{\"op\":\"h_snap\"}")))))
+
+;; Build the IME, unbound-lock and u32 revision script over bound fields 4 and 5.
+(def- text-lock-cmds () -> (list str)
+  (let ((p-boot (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 4 6) (w/op-create 5 6) (w/op-root 1)
+                                    (w/op-insert 1 4 0) (w/op-insert 1 5 1) (w/op-bind 4 4 88) (w/op-bind 5 4 88)
+                                    (w/op-str 4 100 "h") (w/op-i32 4 13 1) (w/op-str 5 100 "h") (w/op-i32 5 13 1)))))
+    (tx-join
+      (list
+        (list (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-boot) "}") "{\"op\":\"h_snap\"}"
+              (tx-disp "compositionstart") (tx-type "nihon"))
+        (tx-push (w/ambp 0 1 2 (list (w/op-str 4 100 "server") (w/op-i32 4 13 3))))
+        (list (tx-disp "compositionend"))
+        (tx-push (w/ambp 0 1 3 (list (w/op-str 4 101 "hint"))))
+        (tx-push (w/ambp 0 1 4 (list (w/op-bind 5 4 0))))
+        (list (tx-type-at "5" "x") (tx-type-at "5" "xy") "{\"op\":\"h_snap\"}")
+        (tx-push (w/ambp 0 1 5 (list (w/op-str 5 100 "server") (w/op-i32 5 13 3))))
+        (tx-push (w/ambp 0 1 6 (list (w/op-bind 5 4 89))))
+        (list (tx-type-at "5" "server!") "{\"op\":\"h_snap\"}")
+        (tx-push (w/ambp 0 1 7 (list (w/op-str 4 100 "max") (w/op-i32 4 13 2147483647))))
+        (tx-push (w/ambp 0 1 8 (list (w/op-str 4 100 "wrap") (w/op-i32 4 13 -2147483647))))
+        (tx-push (w/ambp 0 1 9 (list (w/op-str 4 100 "old") (w/op-i32 4 13 2147483647))))))))
+
+;; Assert TEXT_CHANGE record r carries target, handler, rev and text.
+(def- chk-text-ev ((r any) (target i64) (handler i64) (rev i64) (text str)) -> bool
+  (progn
+    (w/chk-eq-i (j/jget-int r "target" -1) target (cat text ".target"))
+    (w/chk-eq-i (j/jget-int r "handler" -1) handler (cat text ".handler"))
+    (w/chk-eq-i (j/jget-int r "arg1" -1) rev (cat text ".arg1"))
+    (w/chk-eq-s (j/jget-str r "str" "") text (cat text ".str"))))
+
+;; Run Section 5C part 2 (IME composition, unbound read-only lock, unsigned u32 revisions) and return pass count.
+(def- run-text-lock-tests ((node-bin str)) -> i64 !exec
+  (let* ((r (w/run-shim node-bin (text-lock-cmds)))
+         (s0 (at r 1)) (s1 (at r 6)) (s2 (at r 10)) (s3 (at r 13)) (s4 (at r 16)) (s5 (at r 19))
+         (s6 (at r 22)) (s7 (at r 24)) (s8 (at r 27)) (s9 (at r 30)) (s10 (at r 33))
+         (evs (filter-rec-kind (flat-recs (j/jget-vec s10 "batches" (vec)) 1 (vec)) 4 0 (vec))))
+    (w/t-sum
+      (list
+        (progn
+          (w/chk (not (ro-of s0 "4" t)) "bound field is editable")
+          (w/chk-eq-s (val-of s1 "4") "nihon" "push during composition does not clobber")
+          (w/chk-eq-i (rev-of s1 "4") 3 "push during composition still advances the revision") 1)
+        (progn
+          (w/chk-eq-s (val-of s2 "4") "nihon" "composed text survives an unrelated patch")
+          (w/chk-eq-i (rev-of s2 "4") 4 "composed text is newer than the deferred push") 1)
+        (progn
+          (w/chk (ro-of s3 "5" nil) "unbound field is read-only")
+          (w/chk-eq-s (val-of s4 "5") "xy" "bypass edits reach the fake DOM")
+          (w/chk (ro-of s4 "5" nil) "unbound field stays read-only")
+          (w/chk-eq-i (rev-of s4 "5") 1 "unbound input never advances the revision") 1)
+        (progn (w/chk-eq-s (val-of s5 "5") "server" "push after unbound edits applies") 1)
+        (progn
+          (w/chk (not (ro-of s6 "5" t)) "rebound field is editable again")
+          (w/chk-eq-s (val-of s7 "5") "server!" "rebound field accepts typing")
+          (w/chk-eq-i (len evs) 2 "only bound input emits TEXT_CHANGE")
+          (chk-text-ev (at evs 0) 4 88 4 "nihon")
+          (chk-text-ev (at evs 1) 5 89 4 "server!") 1)
+        (progn
+          (w/chk-eq-s (val-of s8 "4") "max" "rev 0x7fffffff applies")
+          (w/chk-eq-s (val-of s9 "4") "wrap" "rev 0x80000001 is newer as unsigned u32")
+          (w/chk-eq-s (val-of s10 "4") "wrap" "rev 0x7fffffff is now stale") 1))
+      0)))
+
+;; Run Section 5C (TEXT_FIELD applies pushed text only at a strictly newer revision) and return pass count.
+(def- run-text-revision-tests ((node-bin str)) -> i64 !exec
+  (let* ((r (w/run-shim node-bin (text-revision-cmds)))
+         (s0 (at r 1)) (s1 (at r 5)) (s2 (at r 8)) (s3 (at r 14)) (s4 (at r 17)) (s5 (at r 20))
+         (s6 (at r 22)) (s7 (at r 25)) (s8 (at r 27))
+         (recs (lambda ((s any)) -> (vec any)
+                 (filter-rec-kind (flat-recs (j/jget-vec s "batches" (vec)) 1 (vec)) 4 0 (vec))))
+         (typed (list (cons 2 "hello") (cons 4 "a") (cons 6 "ab") (cons 8 "abc") (cons 12 "pushed!"))))
+    (w/t-sum
+      (list
+        (progn
+          (w/chk-eq-s (val-of s0 "4") "h" "first pushed text (rev 1) applied")
+          (w/chk-eq-s (val-of s0 "5") "seed" "initial text without TEXT_REV applied")
+          (w/chk-eq-s (val-of s0 "6") "" "initial empty field written")
+          (w/chk (ro-of s0 "6" nil) "field mounted without TEXT_CHANGE is read-only") 1)
+        (progn
+          (w/chk-eq-s (j/jget-str (el-st s1 "4") "width" "") "250px" "unrelated patch applied")
+          (w/chk-eq-s (val-of s1 "4") "hello" "typed text survives placeholder/width patch")
+          (w/chk-eq-s (val-of s1 "5") "seed" "rev 0 is not newer than applied rev 0") 1)
+        (progn (w/chk-eq-s (val-of s2 "4") "" "newer rev 3 replaces typed text") 1)
+        (progn (w/chk-eq-s (val-of s3 "4") "abc" "rev older than last keystroke ignored") 1)
+        (progn
+          (w/chk-eq-s (val-of s4 "4") "pushed" "newer rev 11 applied after a stale one")
+          (w/chk-eq-s (val-of s5 "4") "pushed" "rev older than last applied push ignored") 1)
+        (progn (chk-text-revs (funcall recs s6) typed 0) 1)
+        (progn
+          (w/chk-eq-s (val-of s7 "4") "fresh" "recreated field starts with no revision: rev 1 applies")
+          (chk-text-revs (funcall recs s8) (append typed (list (cons 2 "again"))) 0) 1))
+      0)))
+
 ;; Run Section 6 (all 7 native widget, registry, 9 Phase 1 AmInvalid rejections, services, proto-pollution tests).
 (def- run-native-tests ((node-bin str)) -> i64 !exec
   (let* ((nt1 (w/native-tree 1 "{\"id\":1}" nil))
@@ -1295,6 +1531,10 @@
              (n4 (run-phase3-tests node-bin))
              (n5a (run-gesture-tap-tests node-bin))
              (n5b (run-gesture-pinch-pan-permit-tests node-bin))
+             (n5c (run-text-revision-tests node-bin))
+             (n5d (run-text-lock-tests node-bin))
+             (n5e (run-text-unbind-tests node-bin))
+             (n5f (run-text-accepted-tests node-bin))
              (n6 (run-native-tests node-bin))
              (n7a (ds/run-modal-tests node-bin))
              (n7b (ds/run-scroll-anim-measure-tests node-bin root))
@@ -1302,7 +1542,7 @@
              (n9 (ds/run-sw-tests node-bin))
              (n10 (run-reconciler-and-wave-tests node-bin))
              (st11 (w/run-static-gates node-bin root))
-             (pass (w/t-sum (list n1 n2 n3a n3b n4 n5a n5b n6 n7a (car n7b) n8 n9 n10 (car st11)) 0))
+             (pass (w/t-sum (list n1 n2 n3a n3b n4 n5a n5b n5c n5d n5e n5f n6 n7a (car n7b) n8 n9 n10 (car st11)) 0))
              (skip (cdr n7b)))
         (print-all (cdr st11))
         (print (cat "golden vectors verified: " (str golden)))

@@ -411,7 +411,11 @@
                         (vec "reset" (b/jf))
                         (vec "viewEpoch" 1)
                         (vec "frameSeq" 4)
-                        (vec "ops" (b/jlist (list (b/jobj (list (vec "op" 9) (vec "id" 1) (vec "prop" 100) (vec "str" "clobber"))))))))
+                        (vec "ops"
+                          (b/jlist
+                            (list
+                              (b/jobj (list (vec "op" 9) (vec "id" 1) (vec "prop" 100) (vec "str" "clobber")))
+                              (b/jobj (list (vec "op" 8) (vec "id" 1) (vec "prop" 13) (vec "val" 3))))))))
                     (b/rp (list "rec" "committed")))))))))
       (b/s-let "vMid" (b/rp (list "el" "value")))
       (b/s-set (list "el") "value" (b/utf8of (b/hex "e697a5e69cac")))
