@@ -1,7 +1,7 @@
 ;;; Pure execution helpers shared by fused and ordinary wasm bytecode instructions.
 (module wasm_exec
   (import wasm_num)
-  (export iref cref cu32 sref sref-s sput sput-s pack-i32-vec pack-frames32 clone-i32-vec build-tab0-raw
+  (export iref cref cu32 sref sref-s sput sput-s pack-i32-vec pack-frames32 clone-i32-vec clone-i32-skip build-tab0-raw
           i32-binop i32-alu! store-word store-word-fast! simple-branch-pc
           put4 cexpr-op st-exit! fused-f64-hot! fused-f32-hot! f64-cvt-binop-hot! f32-cvt-binop-hot!
           f64-chain-hot! f32-chain-hot! f64-binop-hot! f32-binop-hot! hot-fused-at! hot-fused-top!
@@ -49,18 +49,26 @@
     (let ((n (i32-vec-len src)))
       (if (fx= n 0) (i32-vec-make 0 0) (clone-i32-go (i32-vec-make n 0) src 0 n))))
 
-  ;; Fills packed table-0 dispatch records [canon, entry, nps, need] (-1 uninit, -2 host or extra locals).
+  ;; Returns a fresh affine !i32-vec copy of src skipping [lo..hi) that the caller immediately overwrites.
+  (def clone-i32-skip ((src &i32-vec) (lo i64) (hi i64)) -> !i32-vec
+    (let ((n (i32-vec-len src)))
+      (if (fx= n 0) (i32-vec-make 0 0)
+        (let* (((d0 !i32-vec) (i32-vec-make n 0))
+               ((d1 !i32-vec) (if (fx> lo 0) (clone-i32-go d0 src 0 (if (fx< lo n) lo n)) d0)))
+          (if (fx< hi n) (clone-i32-go d1 src (if (fx> hi 0) hi 0) n) d1)))))
+
+  ;; Fills packed table-0 dispatch records [canon, entry, nps, need] (-1 uninit, -2 host or extra locals; high-offset BCE).
   (def- fill-tab0 ((dst !i32-vec) (t0 i64-vec) (fs i64-vec) (fc i64-vec) (i i64) (n i64)) -> i32-vec
     (if (fx>= i n) dst
       (let ((f (iref t0 i)) (b (fxshl i 2)))
         (if (fx< f 0)
           (fill-tab0 dst t0 fs fc (fx+ i 1) n)
-          (let* ((fi (fxshl f 2)) (en (iref fs fi)) (nps (iref fs (fx+ fi 1)))
-                 (nls (iref fs (fx+ fi 2))) (need (iref fs (fx+ fi 3))))
+          (let* ((fi (fxshl f 2)) (need (iref fs (fx+ fi 3))) (nls (iref fs (fx+ fi 2)))
+                 (nps (iref fs (fx+ fi 1))) (en (iref fs fi)))
             (if (and (fx>= en 0) (fx<= en 2147483647) (fx= nps nls) (fx>= nps 0) (fx<= nps 33554424)
                      (fx>= need 0) (fx<= need 33554424))
-              (fill-tab0 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set dst b (iref fc f))
-                                                     (fx+ b 1) en) (fx+ b 2) nps) (fx+ b 3) need)
+              (fill-tab0 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set dst (fx+ b 3) need)
+                                                     (fx+ b 2) nps) (fx+ b 1) en) b (iref fc f))
                 t0 fs fc (fx+ i 1) n)
               (fill-tab0 (i32-vec-set dst b -2) t0 fs fc (fx+ i 1) n)))))))
 
@@ -74,27 +82,27 @@
   (def pack-i32-vec ((src i64-vec)) -> i32-vec
     (pack-i32-loop (i32-vec-make (len src) 0) src 0 (len src)))
 
-  ;; Fills dst[i..n) with s32-wrapped words from src (param 0 enables __pwf).
+  ;; Fills dst[i..n) with s32-wrapped words from src (param 0 enables __pwf; inline two-shift s32 avoids call).
   (def- pack-i32-loop ((dst !i32-vec) (src i64-vec) (i i64) (n i64)) -> i32-vec
     (if (fx>= i n)
       dst
       (let ((w (fx+ (i64-vec-ref src i) 0)))
-        (pack-i32-loop (i32-vec-set dst i (s32 (fxand w 4294967295))) src (fx+ i 1) n))))
+        (pack-i32-loop (i32-vec-set dst i (fxshr (fxshl w 29) 29)) src (fx+ i 1) n))))
 
   ;; Packs 4-word frame records [en, nps, nls, need] into i32-vec, marking any oversized frame en=-1 for 64-bit fallback.
   (def pack-frames32 ((src i64-vec)) -> i32-vec
     (pack-frames32-loop (i32-vec-make (len src) -1) src 0 (len src)))
 
-  ;; Fills 4-lane frame records; any field exceeding the 32-bit/slot cap stays en=-1 so hot calls defer to do-call!/do-tail!.
+  ;; Fills 4-lane frame records (high-offset-first BCE); oversized frames stay en=-1 for 64-bit fallback.
   (def- pack-frames32-loop ((dst !i32-vec) (src i64-vec) (i i64) (n i64)) -> i32-vec
     (if (fx>= i n)
       dst
-      (let* ((en (fx+ (i64-vec-ref src i) 0)) (nps (fx+ (i64-vec-ref src (fx+ i 1)) 0))
-             (nls (fx+ (i64-vec-ref src (fx+ i 2)) 0)) (need (fx+ (i64-vec-ref src (fx+ i 3)) 0)))
+      (let* ((need (fx+ (i64-vec-ref src (fx+ i 3)) 0)) (nls (fx+ (i64-vec-ref src (fx+ i 2)) 0))
+             (nps (fx+ (i64-vec-ref src (fx+ i 1)) 0)) (en (fx+ (i64-vec-ref src i) 0)))
         (if (and (fx>= en 0) (fx<= en 2147483647) (fx>= nps 0) (fx<= nps 33554424)
                  (fx>= nls 0) (fx<= nls 33554424) (fx>= need 0) (fx<= need 33554424))
           (pack-frames32-loop
-            (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set dst i en) (fx+ i 1) nps) (fx+ i 2) nls) (fx+ i 3) need)
+            (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set dst (fx+ i 3) need) (fx+ i 2) nls) (fx+ i 1) nps) i en)
             src (fx+ i 4) n)
           (pack-frames32-loop dst src (fx+ i 4) n)))))
 
@@ -636,24 +644,56 @@
           (st-kres st pc fuel 0)))
       (st-kres st pc fuel 0)))
 
-  ;; Single-latch 4x-unrolled __pwf+BCE positive-s32 store leaf for w0 == 0, 4-aligned i, sh2 >= 2 (0 rt_w1d / 0 l.sext / 0 BCE!).
-  (def- mem-store-msx-pos0 ((mem !i32-vec) (i i64) (end4 i64) (p i64) (c1 i64) (sh2 i64)) -> !i32-vec
-    (if (fx>= i end4)
-      mem
-      (let* ((q (fxshr i sh2))
-             (p1 (fx+ p c1)) (p2 (fx+ p1 c1)) (p3 (fx+ p2 c1))
-             ((m1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem i (fxand (fxxor p q) 2147483647))
-                                                                  (fx+ i 1) (fxand (fxxor p1 q) 2147483647))
-                                                      (fx+ i 2) (fxand (fxxor p2 q) 2147483647))
-                                         (fx+ i 3) (fxand (fxxor p3 q) 2147483647))))
-        (mem-store-msx-pos0 m1 (fx+ i 4) end4 (fx+ p3 c1) c1 sh2))))
+  ;; Canonical in-place i32-vec XOR dst[base+i] ^= qv[i] (auto-vectorizes to AVX-512 vpxord / AVX2 / NEON / Wasm SIMD128).
+  (def- msx-xor-ip ((dst !i32-vec) (qv &i32-vec) (base i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst
+      (msx-xor-ip (i32-vec-set dst (fx+ base i) (fxxor (i32-vec-ref dst (fx+ base i)) (i32-vec-ref qv i)))
+        qv base (fx+ i 1) n)))
 
-  ;; Scalar 0..3 remainder loop for mem-store-msx-pos0 (kept separate so main loop stays 1-latch __pwf+BCE!).
-  (def- mem-store-msx-pos0-tail ((mem !i32-vec) (i i64) (end i64) (p i64) (c1 i64) (sh2 i64)) -> !i32-vec
+  ;; Canonical in-place i32-vec scalar add dst[i] += d (auto-vectorizes to AVX2/SSE2/NEON/Wasm SIMD128 vpaddd).
+  (def- msx-add-sc ((dst !i32-vec) (d i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst
+      (msx-add-sc (i32-vec-set dst i (fx+ (i32-vec-ref dst i) d)) d (fx+ i 1) n)))
+
+  ;; Canonical shift-copy + scalar add dst[base+off+i] = dst[base+i] + d for in-place SIMD doubling (AVX2 vpaddd).
+  (def- msx-dbl-at ((dst !i32-vec) (base i64) (off i64) (d i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst
+      (msx-dbl-at (i32-vec-set dst (fx+ (fx+ base off) i) (fx+ (i32-vec-ref dst (fx+ base i)) d))
+        base off d (fx+ i 1) n)))
+
+  ;; Doubles dst[base..base+k) up to dst[base..base+tot) via SIMD doubling with per-element step d0 * k.
+  (def- msx-dbl-fill ((dst !i32-vec) (base i64) (k i64) (tot i64) (d i64)) -> !i32-vec
+    (if (fx>= k tot) dst
+      (let* ((rem (fx- tot k)) (cnt (if (fx< k rem) k rem)))
+        (msx-dbl-fill (msx-dbl-at dst base k d 0 cnt) base (fx+ k cnt) tot (fxshl d 1)))))
+
+  ;; Initializes dst[base..base+n) = (i0+j)*c1 (used for the 32-word SIMD doubling seed).
+  (def- msx-init-pv ((dst !i32-vec) (base i64) (p i64) (c1 i64) (j i64) (n i64)) -> !i32-vec
+    (if (fx>= j n) dst (msx-init-pv (i32-vec-set dst (fx+ base j) (fxand p 2147483647)) base (fx+ p c1) c1 (fx+ j 1) n)))
+
+  ;; Initializes qv[0..n) = (i0+j) >> sh2 (32-word doubling seed for sh2 <= 5, or full tile for 6 <= sh2 <= 9).
+  (def- msx-init-qv ((qv !i32-vec) (i0 i64) (sh2 i64) (j i64) (n i64)) -> !i32-vec
+    (if (fx>= j n) qv (msx-init-qv (i32-vec-set qv j (fxand (fxshr (fx+ i0 j) sh2) 2147483647)) i0 sh2 (fx+ j 1) n)))
+
+  ;; In-place tiled AVX-512/AVX2 XOR pass over pre-doubled mem[base..endt) using single L1-resident qv tile.
+  (def- msx-xor-tiles ((mem !i32-vec) (qv !i32-vec) (base i64) (endt i64) (tsz i64) (dq i64)) -> !i32-vec
+    (let* (((m1 !i32-vec) (msx-xor-ip mem qv base 0 tsz))
+           (nxt (fx+ base tsz)))
+      (if (fx>= nxt endt) m1 (msx-xor-tiles m1 (msx-add-sc qv dq 0 tsz) nxt endt tsz dq))))
+
+  ;; Scalar remainder XOR for tail words [i..end) after full SIMD tiles (pv already stored in mem[w0+i]).
+  (def- msx-xor-tail ((mem !i32-vec) (w0 i64) (i i64) (end i64) (sh2 i64)) -> !i32-vec
+    (if (fx>= i end) mem
+      (let ((idx (fx+ w0 i)))
+        (msx-xor-tail (i32-vec-set mem idx (fxand (fxxor (i32-vec-ref mem idx) (fxshr i sh2)) 2147483647))
+          w0 (fx+ i 1) end sh2))))
+
+  ;; Scalar short-span loop for positive-s32 mem-store-msx (< 512 words or sh2 > 9).
+  (def- mem-store-msx-pos0-tail ((mem !i32-vec) (w0 i64) (i i64) (end i64) (p i64) (c1 i64) (sh2 i64)) -> !i32-vec
     (if (fx>= i end)
       mem
-      (mem-store-msx-pos0-tail (i32-vec-set mem i (fxand (fxxor p (fxshr i sh2)) 2147483647))
-        (fx+ i 1) end (fx+ p c1) c1 sh2)))
+      (mem-store-msx-pos0-tail (i32-vec-set mem (fx+ w0 i) (fxand (fxxor p (fxshr i sh2)) 2147483647))
+        w0 (fx+ i 1) end (fx+ p c1) c1 sh2)))
 
   ;; 4x-unrolled strength-reduced strided aligned i32.store transform leaf for (i * c1) ^ (i >>u sh2) (zero imul!).
   (def- mem-store-msx-go ((mem !i32-vec) (w0 i64) (i i64) (end i64) (p i64) (c1 i64) (sh2 i64)) -> !i32-vec
@@ -693,14 +733,20 @@
           (values 0 0 0 0)))
       (values 0 0 0 0)))
 
-  ;; Affine !i32-vec strided aligned i32.store loop runner (single !i32-vec return -> 100% zero-COW in place!).
+  ;; Affine !i32-vec strided aligned i32.store loop runner (in-place SIMD doubling + single-tile AVX-512/AVX2 XOR, 0-COW!).
   (def run-mem-store-loop! ((mem !i32-vec) (code i32-vec) (pc i64) (w0 i64) (i0 i64) (i1 i64)) -> !i32-vec
-    (let ((c1 (cu32 code (fx+ pc 8))) (sh2 (fxand (cu32 code (fx+ pc 13)) 31)))
-      (if (and (fx= w0 0) (fx>= i0 0) (fx= (fxand i0 3) 0) (fx> i1 i0) (fx<= i1 2147483647)
-               (fx>= sh2 2) (fx<= c1 (fx/ 2147483647 i1)))
-        (let* ((end4 (fx+ i0 (fxand (fx- i1 i0) -4)))
-               ((m1 !i32-vec) (mem-store-msx-pos0 mem i0 end4 (fx* i0 c1) c1 sh2)))
-          (if (fx< end4 i1) (mem-store-msx-pos0-tail m1 end4 i1 (fx* end4 c1) c1 sh2) m1))
+    (let ((c1 (cu32 code (fx+ pc 8))) (sh2 (fxand (cu32 code (fx+ pc 13)) 31)) (n (fx- i1 i0)))
+      (if (and (fx>= w0 0) (fx>= i0 0) (fx> n 0) (fx<= i1 2147483647) (fx<= c1 (fx/ 2147483647 i1)))
+        (if (and (fx>= n 512) (fx<= sh2 9))
+          (let* ((b0 (fx+ w0 i0)) (tsz (if (fx>= n 2048) 2048 512))
+                 (nt (fxand n (fx- 0 tsz))) (endt (fx+ i0 nt))
+                 ((m0 !i32-vec) (msx-dbl-fill (msx-init-pv mem b0 (fx* i0 c1) c1 0 32) b0 32 n (fxshl c1 5)))
+                 ((qv !i32-vec) (if (fx<= sh2 5)
+                                  (msx-dbl-fill (msx-init-qv (i32-vec-make tsz 0) i0 sh2 0 32) 0 32 tsz (fxshr 32 sh2))
+                                  (msx-init-qv (i32-vec-make tsz 0) i0 sh2 0 tsz)))
+                 ((m1 !i32-vec) (msx-xor-tiles m0 qv b0 (fx+ w0 endt) tsz (fxshr tsz sh2))))
+            (if (fx< endt i1) (msx-xor-tail m1 w0 endt i1 sh2) m1))
+          (mem-store-msx-pos0-tail mem w0 i0 i1 (fx* i0 c1) c1 sh2))
         (mem-store-msx-go mem w0 i0 i1 (fxand (fx* i0 c1) 4294967295) c1 sh2))))
 
   ;; Canonical counted aligned word copy inside !i32-vec for non-overlapping or d<=s memory.copy.
