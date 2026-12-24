@@ -607,9 +607,9 @@
          (wt5 (if (and (pairp wt2) (pairp (cdr wt2)) (pairp (cddr wt2))) (cdr (cddr wt2)) nil))
          (ptw-facts (if (pairp wt5) (car wt5) nil))
          (want-meta (and (pairp wt5) (pairp (cdr wt5)) (car (cdr wt5))))
-         (m0 (xa-cmod-upd cmodw :code nil :cold nil :id base-id :lams nil
+         (m0 (xa-cmod-clear-vbc (xa-cmod-upd cmodw :code nil :cold nil :id base-id :lams nil
                :symord nil :strord nil :bigord nil :quos nil :data nil
-               :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg cmodw) base-id)))
+               :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg cmodw) base-id))))
          (bclo-tbl (cond (init-jit-p (map)) ((not (null hoist-bclo)) hoist-bclo) (t (xa-air-rt-bclo-table))))
          (target (if (null hoist-tgt) (xa-air-ra-target-x64) hoist-tgt))
          (pctx (if (null prof) nil (cons (xa-cmod-xcmfuns m0) top-fn)))
@@ -654,8 +654,8 @@
          (rt-data (if host-crp-p (xa-append-fast (xa-comp-rt-host-crp-data) (nth 0 rt-fast)) (nth 0 rt-fast)))
          (rt-rforms (if host-crp-p (xa-comp-rt-drop-host-rforms (nth 1 rt-fast) t t) (nth 1 rt-fast)))
          (rt-fn-lbl-map (nth 3 rt-fast))
-         (m0a (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
-                :symord nil :strord nil :bigord nil :quos nil :data nil))
+         (m0a (xa-cmod-clear-vbc (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
+                :symord nil :strord nil :bigord nil :quos nil :data nil)))
          (m0 (xa-be-x64-emit-rt-ro-raw-data rt-data (xa-air-preintern-data-loop rt-data m0a)))
          (tmpl (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
          (starts (xa-comp-rt-tmpl-starts rt-rforms tmpl m0 nil))

@@ -2262,7 +2262,7 @@
          (+ sb (* (- e 896) 8388608) top inc))))))
 
 ;; Register-resident `v.broadcast` lowering for 128-bit, 256-bit (AVX2), and 512-bit (AVX-512) vectors.
-(def- xa-be-x64-v-fast-broadcast (src-op d0-xloc d0-ty loc-map vmap fr st)
+(def- xa-be-x64-v-fast-broadcast (src-op d0-xloc d0-ty loc-map vmap fr data-map fn-os-p st)
   (let* ((vi (xa-be-x64-vec-info d0-ty))
          (ety (nth 0 vi))
          (tb (nth 3 vi))
@@ -2292,18 +2292,16 @@
             (->> st
               (xa-be-x64-load-op-xmm-typed src-op ety dx loc-map vmap fr nil)
               (xa-be-x64-emit (list opc dx dx))))
-           ;; An f64/f32 literal is loaded via pure VEX `mov r11, bits; vmovq xmm, r11; vbroadcast*` (zero AVX-SSE stall).
+           ;; An f64/f32 literal broadcasts directly from `.rodata` via 9B `vbroadcastss/sd ymm, [rip+lbl]` (op 420) on `-O2` AVX2,
+           ;; falling back to VEX `mov r11, bits; vmovq xmm, r11; vbroadcast*` on `-O0`/`-O1`/`-Os`/per-fn `opt-size`/freestanding/leaf/AVX-512.
            ((eq tag 'imm-f)
-            (let* ((b64 (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 src-op)))
-                   (bits (if (equal ety "f32") (xa-be-x64-f64-to-f32-bits b64) b64)))
-              (if (null bits)
-                (->> st
-                  (xa-be-x64-load-op-xmm-typed src-op ety dx loc-map vmap fr nil)
-                  (xa-be-x64-emit (list opc dx dx)))
-                (->> st
-                  (xa-be-x64-emit (list 4 11 bits))
-                  (xa-be-x64-emit (list 259 dx 11))
-                  (xa-be-x64-emit (list opc dx dx))))))
+            (let* ((b64 (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 src-op))) (f32-p (equal ety "f32"))
+                   (bits (if f32-p (xa-be-x64-f64-to-f32-bits b64) b64)) (cm0 (nth 2 st)))
+              (cond
+                ((null bits) (->> st (xa-be-x64-load-op-xmm-typed src-op ety dx loc-map vmap fr nil) (xa-be-x64-emit (list opc dx dx))))
+                ((and (fx= tb 32) (not (xa-be-x64-fs-no-rodata-p data-map)) (xa-cmod-o2-p cm0) (not (xa-cmod-opt-size-p cm0)) (not fn-os-p))
+                 (xa-be-x64-emit-pool-vbcast bits (if f32-p "xbx_f32k_" "xbx_dfk_") dx (if f32-p 0 1) st))
+                (t (->> st (xa-be-x64-emit (list 4 11 bits)) (xa-be-x64-emit (list 259 dx 11)) (xa-be-x64-emit (list opc dx dx)))))))
            (t nil))))
       ((and (or (fx= tb 32) (fx= tb 64)) (equal ety "i8"))
        (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr))
@@ -2342,7 +2340,7 @@
 ;; registers and addresses as a base GPR plus an i32 immediate or a GPR offset, so each v.* op is one or two
 ;; instructions with no stack staging. Returns nil when an operand is spilled or a form has no native encoding;
 ;; the caller then uses the memory-staged 128-bit lowering, and fails closed for 256-bit vectors.
-(def xa-be-x64-emit-v-fast (opstr args d0-xloc d0-ty valtbl loc-map vmap fr st)
+(def xa-be-x64-emit-v-fast (opstr args d0-xloc d0-ty valtbl loc-map vmap fr data-map fn-os-p st)
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (rem (if has-ty (cdr args) args)))
     (cond
@@ -2386,7 +2384,7 @@
       ((or (equal opstr "v.umulhs") (equal opstr "v.shr") (equal opstr "v.shl") (equal opstr "v.sar"))
        (xa-be-x64-v-fast-i32-ext opstr args d0-xloc d0-ty loc-map vmap fr st))
       ((equal opstr "v.broadcast")
-       (xa-be-x64-v-fast-broadcast (car rem) d0-xloc d0-ty loc-map vmap fr st))
+       (xa-be-x64-v-fast-broadcast (car rem) d0-xloc d0-ty loc-map vmap fr data-map fn-os-p st))
       ((equal opstr "v.movemask")
        (let* ((src-op (car rem))
               (sty (xa-air-v-op-type src-op valtbl))

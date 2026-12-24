@@ -1651,10 +1651,11 @@
              (hfuncs1 (xa-on-v rh1 on-p))
              (objpfx (xa-cat3 "_c" (str k) "_"))
              (fn-lbl-map (xa-air-reg-lifted-lams-pfx-loop hfuncs1 fn-lbl-map0 objpfx 0))
-             (m0a (xa-cmod-upd cmodp :code nil :cold nil :id base-id :lams nil
-                    :symord nil :strord nil :bigord nil :quos nil
-                    :data (xa-air-emit-lam-clos-loop hfuncs1 fn-lbl-map top-fn fn-lbl-map0 nil)
-                    :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg cmodp) base-id)))
+             (m0a (xa-cmod-clear-vbc
+                    (xa-cmod-upd cmodp :code nil :cold nil :id base-id :lams nil
+                      :symord nil :strord nil :bigord nil :quos nil
+                      :data (xa-air-emit-lam-clos-loop hfuncs1 fn-lbl-map top-fn fn-lbl-map0 nil)
+                      :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg cmodp) base-id))))
              (m0 (if on-p (xa-on-cmod-add-ev m0a (xa-on-e rh1 on-p)) m0a))
              (bclo-tbl (cond (init-jit-p (map)) ((not (null hoist-bclo)) hoist-bclo) (t (xa-air-rt-bclo-table))))
              (target (if (null hoist-tgt) (xa-air-ra-target-x64) hoist-tgt))

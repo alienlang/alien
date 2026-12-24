@@ -292,10 +292,82 @@
       (xa-be-x64-ir-has-exact-op-p ir (list 9 "rt_sandbox_fuel_err"))
       (not (null (xa-be-x64-ir-fuel-tick-tgts ir nil)))))
 
+;; Selftest helper: verify Wave-4K op-420 far-JIT `r11` soundness (dedup-lea-r11, dead-r11 rewrite, live-r11 fail-closed
+;; incl. `rt_tail_guard`/`rt_tail_guard_chk`/`rt_err_i64_r11`/`rt_err_i64_r10`/unit-local calls vs an `rt_alloc` r11-killing
+;; positive control, consecutive O(N) far 420s, bad kind fail-closed, near/local parity, peephole/liveness/rcs-def-mask/
+;; straight-rw-mask) and op-419 strict fail-closed operand checks (incl. a boxed-bigint operand in the MIR checker).
+(def xa-be-x64-w4k-r11-selftest-p (lcl ext) (!try)
+  (let* ((l11 (list 148 11 1 2 2 11))
+         (d420 (xa-be-x64-dedup-lea-r11 (list l11 (list 420 0 "rt_val_t" 0) l11)))
+         (f420 (nth 0 (xa-be-x64-jit-rw-loop d420 (list lcl ext 139637976727552) 0 (map) nil nil)))
+         (live-ext (list (list 0 "xfn_f") (list 4 11 99) (list 420 0 "rt_val_t" 0) (list 1 0 11) (list 21)))
+         (live-loc (list (list 0 "xfn_f") (list 4 11 99) (list 420 0 "xbx_f32k_0" 0) (list 1 0 11) (list 21)))
+         (live-tg (list (list 0 "xfn_f") (list 420 0 "rt_val_t" 0) (list 9 "rt_tail_guard") (list 21)))
+         (live-r11 (list (list 0 "xfn_f") (list 420 0 "rt_val_t" 0) (list 9 "rt_err_i64_r11") (list 21)))
+         (live-tgc (list (list 0 "xfn_f") (list 420 0 "rt_val_t" 0) (list 9 "rt_tail_guard_chk") (list 21)))
+         (live-r10 (list (list 0 "xfn_f") (list 420 0 "rt_val_t" 0) (list 9 "rt_err_i64_r10") (list 21)))
+         (dead-call (nth 0 (xa-be-x64-jit-rw-loop (list (list 0 "xfn_f") (list 420 0 "rt_val_t" 0) (list 9 "rt_alloc") (list 21))
+                             (list lcl ext 139637976727552) 0 (map) nil nil)))
+         (live-lcl-call (list (list 0 "xfn_f") (list 420 0 "rt_val_t" 0) (list 9 "xfn_f") (list 21)))
+         (run-420 (list (list 0 "xfn_f") (list 420 0 "rt_val_t" 0) (list 420 1 "rt_clo_x" 1) (list 420 2 "rt_val_t" 0) (list 21)))
+         (far-run (nth 0 (xa-be-x64-jit-rw-loop run-420 (list lcl ext 139637976727552) 0 (map) nil nil)))
+         (near-live (nth 0 (xa-be-x64-jit-rw-loop live-ext (list lcl ext 134217728) 0 (map) nil nil)))
+         (far-loc (nth 0 (xa-be-x64-jit-rw-loop live-loc (list (put lcl "xbx_f32k_0" t) ext 139637976727552) 0 (map) nil nil)))
+         (far-live-rej (xa-w13-st-raises-p
+                         (lambda () (xa-be-x64-jit-rw-loop live-ext (list lcl ext 139637976727552) 0 (map) nil nil))
+                         "live r11 unsupported"))
+         (far-tg-rej (xa-w13-st-raises-p
+                       (lambda () (xa-be-x64-jit-rw-loop live-tg (list lcl ext 139637976727552) 0 (map) nil nil))
+                       "live r11 unsupported"))
+         (far-r11-rej (xa-w13-st-raises-p
+                        (lambda () (xa-be-x64-jit-rw-loop live-r11 (list lcl ext 139637976727552) 0 (map) nil nil))
+                        "live r11 unsupported"))
+         (far-tgc-rej (xa-w13-st-raises-p
+                        (lambda () (xa-be-x64-jit-rw-loop live-tgc (list lcl ext 139637976727552) 0 (map) nil nil))
+                        "live r11 unsupported"))
+         (far-r10-rej (xa-w13-st-raises-p
+                        (lambda () (xa-be-x64-jit-rw-loop live-r10 (list lcl ext 139637976727552) 0 (map) nil nil))
+                        "live r11 unsupported"))
+         (far-lcl-rej (xa-w13-st-raises-p
+                        (lambda () (xa-be-x64-jit-rw-loop live-lcl-call (list lcl ext 139637976727552) 0 (map) nil nil))
+                        "live r11 unsupported"))
+         (far-badk-rej (xa-w13-st-raises-p
+                         (lambda () (xa-be-x64-jit-rw-loop (list (list 0 "xfn_f") (list 420 0 "rt_val_t" 2) (list 21))
+                                      (list lcl ext 139637976727552) 0 (map) nil nil))
+                         "invalid kind"))
+         (fr0 (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -32 -48 -64 -80 96 96 (map) nil (map) nil 0 0 (map) 0 0 (map)))
+         (peep-420 (xa-be-x64-peephole (list (list 0 "xfn_420_p11") (list 1 11 7) (list 420 0 "rt_val_t" 0) (list 1 0 11) (list 21))
+                     fr0 nil nil))
+         (lv-420 (xa-be-x64-liveness-opt live-ext))
+         (bad419 '(419 0 1 7 -2 0 4 0))
+         (bad419-lean (xa-lean-inst-checks bad419 0 (map) nil))
+         (bad419-enc (xa-w13-st-raises-p (lambda () (xa-enc-vex-ym-op-raw bad419 nil)) "Invalid vex-ym-op"))
+         (bad419-sz (xa-w13-st-raises-p (lambda () (xa-vex-ym-op-size bad419)) "Invalid vex-ym-op"))
+         (bad419-gas (xa-w13-st-raises-p (lambda () (xa-gas-vex-ym-op bad419)) "Invalid vex-ym-op"))
+         (big419 (list 419 0 1 7 (* 1152921504606846975 4) 0 0 0)))
+    (and (equal d420 (list l11 (list 420 0 "rt_val_t" 0) l11))
+         (equal f420 (list l11 (list 4 11 4204096) (list 126 0 11 0) l11))
+         (equal far-run (list (list 0 "xfn_f") (list 4 11 4204096) (list 126 0 11 0)
+                              (list 4 11 4208192) (list 111 1 11 0) (list 4 11 4204096) (list 126 2 11 0) (list 21)))
+         (equal near-live live-ext)
+         (equal far-loc live-loc)
+         far-live-rej far-tg-rej far-r11-rej far-tgc-rej far-r10-rej far-lcl-rej far-badk-rej
+         (equal dead-call (list (list 0 "xfn_f") (list 4 11 4204096) (list 126 0 11 0) (list 9 ".Ljit_ven_0") (list 21)))
+         (xa-be-x64-ir-has-exact-op-p peep-420 (list 1 0 11))
+         (xa-be-x64-ir-has-exact-op-p lv-420 (list 4 11 99))
+         (fx= (xa-be-x64-rcs-def-mask (list 420 0 "rt_val_t" 0) nil) 2048)
+         (fx= (xa-be-x64-lv-straight-rw-mask (list 420 0 "rt_val_t" 0)) -1)
+         (not (xa-op419-valid-p bad419))
+         (equal bad419-lean (list ".invalidOp 419"))
+         bad419-enc bad419-sz bad419-gas
+         (not (fixnump (nth 4 big419))) (not (xa-op419-valid-p big419))
+         (equal (xa-be-x64-chk-one-inst big419 0 nil) (list "invalid vex-ym-op operand at #0"))
+         (null (xa-be-x64-chk-one-inst (list 419 0 1 7 -1 8 0 0) 0 nil)))))
+
 ;; Selftest for the M6 x86-64 AIR JIT: sandbox prologue/loop-header fuel ticks (direct `jl` in frameless bodies,
 ;; cold CALL stub in framed ones) that survive both peepholes and stay out of non-sandbox code, plus near/far
 ;; external-reference rewriting, data relocation, and shadow-safe seeding. Returns t or a diagnostic list.
-(def xa-be-x64-jit-selftest (cmod0)
+(def xa-be-x64-jit-selftest (cmod0) (!try)
   (let* ((pr (xa-air-parse-str
                "(air-module jit_sb_x64
                   (func jsb_framed ((n i64) (f f64)) -> (i64)
@@ -382,7 +454,8 @@
                        (and (equal d17 (list l11 (list 17 "rt_val_t" 2) l11))
                             (equal d180 (list l11 (list 180 0 "rt_val_t") l11))
                             (equal f17 (list l11 (list 4 11 4204096) (list 3 11 0 2) l11))
-                            (equal f180 (list l11 (list 4 11 4204096) (list 81 0 11 0) l11)))))))
+                            (equal f180 (list l11 (list 4 11 4204096) (list 81 0 11 0) l11))
+                            (xa-be-x64-w4k-r11-selftest-p lcl ext))))))
     (if (and fuel-ok rw-ok)
       t
       (list 'fuel fuel-ok
@@ -1533,7 +1606,7 @@
         cs-res-fast)))))
 
 ;; Continuation #1 of `xa-be-x64-selftest`: unpacks live state and runs the next batch of checks.
-(def xa-be-x64-selftest-c2 (s)
+(def xa-be-x64-selftest-c2 (s) (!try)
   (let* ((abi-ok (vec-ref s 0)) (pr (vec-ref s 1)) (parsed-ok (vec-ref s 2)) (fn-lbl-map (vec-ref s 3)) (cmod0 (vec-ref s 4)) (res-full (vec-ref s 5))
          (res-fast (vec-ref s 6)) (full-ok (vec-ref s 7)) (fast-ok (vec-ref s 8)) (self-gc-ir (vec-ref s 9)) (m3-checks (vec-ref s 10)) (peep-ok (vec-ref s 11))
          (vb-res (vec-ref s 12)) (vb-ok (vec-ref s 13)) (cs-res-full (vec-ref s 14)) (cs-res-fast (vec-ref s 15))
@@ -1670,7 +1743,7 @@
       sx-l8 sx-s64 sx-s32 sx-s8 sx-rbp sx-r13 sx-rsp sx-r12 sx-d16 sx-sd16))))
 
 ;; Continuation #2 of `xa-be-x64-selftest`: unpacks live state and runs the next batch of checks.
-(def xa-be-x64-selftest-c3 (s)
+(def xa-be-x64-selftest-c3 (s) (!try)
   (let* ((abi-ok (vec-ref s 0)) (pr (vec-ref s 1)) (parsed-ok (vec-ref s 2)) (cmod0 (vec-ref s 3)) (res-full (vec-ref s 4)) (res-fast (vec-ref s 5))
          (full-ok (vec-ref s 6)) (fast-ok (vec-ref s 7)) (m3-checks (vec-ref s 8)) (peep-ok (vec-ref s 9)) (vb-res (vec-ref s 10)) (vb-ok (vec-ref s 11))
          (cs-res-full (vec-ref s 12)) (cs-ok (vec-ref s 13)) (par-lbl-ok (vec-ref s 14)) (neg-ok (vec-ref s 15)) (h2-res (vec-ref s 16)) (h2-ok (vec-ref s 17))
@@ -1811,7 +1884,7 @@
       sel-t-alias sel-f-alias sel-str-c r3-ok r4e-res r4e-ok r5-res r5-ok bj-res bj-ir bi-and-ok bi-bj-ok))))
 
 ;; Continuation #3 of `xa-be-x64-selftest`: unpacks live state and runs the next batch of checks.
-(def xa-be-x64-selftest-c4 (s)
+(def xa-be-x64-selftest-c4 (s) (!try)
   (let* ((abi-ok (vec-ref s 0)) (pr (vec-ref s 1)) (parsed-ok (vec-ref s 2)) (cmod0 (vec-ref s 3)) (res-full (vec-ref s 4)) (res-fast (vec-ref s 5))
          (full-ok (vec-ref s 6)) (fast-ok (vec-ref s 7)) (m3-checks (vec-ref s 8)) (peep-ok (vec-ref s 9)) (vb-res (vec-ref s 10)) (vb-ok (vec-ref s 11))
          (cs-res-full (vec-ref s 12)) (cs-ok (vec-ref s 13)) (par-lbl-ok (vec-ref s 14)) (neg-ok (vec-ref s 15)) (h2-res (vec-ref s 16)) (h2-ok (vec-ref s 17))
@@ -1951,7 +2024,7 @@
       p2-sib-esc p2-mv-tcst p2-sw-drop-et p2-ripr-peep11 p2-drop-inv p2-sv-only-m p2-ddb-res p2-ddb-addr p2-ddb-rip17 p2-ddb-quad47 p2-ddb-cyc3 p2-ddb-align))))
 
 ;; Continuation #4 of `xa-be-x64-selftest`: unpacks live state and runs the next batch of checks.
-(def xa-be-x64-selftest-c5 (s)
+(def xa-be-x64-selftest-c5 (s) (!try)
   (let* ((abi-ok (vec-ref s 0)) (pr (vec-ref s 1)) (parsed-ok (vec-ref s 2)) (cmod0 (vec-ref s 3)) (res-full (vec-ref s 4)) (res-fast (vec-ref s 5))
          (full-ok (vec-ref s 6)) (fast-ok (vec-ref s 7)) (m3-checks (vec-ref s 8)) (peep-ok (vec-ref s 9)) (vb-res (vec-ref s 10)) (vb-ok (vec-ref s 11))
          (cs-res-full (vec-ref s 12)) (cs-ok (vec-ref s 13)) (par-lbl-ok (vec-ref s 14)) (neg-ok (vec-ref s 15)) (h2-res (vec-ref s 16)) (h2-ok (vec-ref s 17))
@@ -2091,7 +2164,7 @@
       sel-t-alias sel-f-alias sel-str-c r3-ok r4e-res r4e-ok r5-res r5-ok sx-sp-fr adv-ok p2-res peep2-ok r2-st r2-ok cg3-st cg3-ok))))
 
 ;; Final continuation of `xa-be-x64-selftest`: unpacks live state and returns the combined check report.
-(def xa-be-x64-selftest-c6 (s)
+(def xa-be-x64-selftest-c6 (s) (!try)
   (let* ((abi-ok (vec-ref s 0)) (pr (vec-ref s 1)) (parsed-ok (vec-ref s 2)) (cmod0 (vec-ref s 3)) (res-full (vec-ref s 4)) (res-fast (vec-ref s 5))
          (full-ok (vec-ref s 6)) (fast-ok (vec-ref s 7)) (m3-checks (vec-ref s 8)) (peep-ok (vec-ref s 9)) (vb-res (vec-ref s 10)) (vb-ok (vec-ref s 11))
          (cs-res-full (vec-ref s 12)) (cs-ok (vec-ref s 13)) (par-lbl-ok (vec-ref s 14)) (neg-ok (vec-ref s 15)) (h2-res (vec-ref s 16)) (h2-ok (vec-ref s 17))
