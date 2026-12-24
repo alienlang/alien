@@ -1125,33 +1125,7 @@
                  (fx= (h1/h1conn-deadline-ns cb1) (h1/h1conn-deadline-ns ca1))))
           (mv-lockstep label ca1 cra1 cb1 crb1 opts (cdr reqs) (fx+ i 1) now-ns env handler wfn))))))
 
-;; Lockstep parity check for web-h1-conn-step-mv3 (3-span writer) against web-h1-conn-step.
-(def- mv3-lockstep ((label str) (ca h1/H1Conn) (cra h1/H1Credit) (cb h1/H1Conn) (crb h1/H1Credit) (opts h1/H1Opts)
-                    (reqs (list str)) (i i64) (now-ns i64) (env wt/ReqEnv)
-                    (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))
-                    (wfn (fn (str i64 i64) i64)) (w3fn (fn (str str str) i64))) -> bool !try
-  (if (null reqs)
-    t
-    (let* ((wire (car reqs))
-           (sr (h1/web-h1-conn-step ca cra opts wire 0 (len wire) nil now-ns 0 handler wfn)))
-      (mv-let (cb1 crb1 consumed fl hcalls)
-        (h1/web-h1-conn-step-mv3 cb crb opts wire 0 (len wire) nil now-ns env handler wfn w3fn)
-        (let ((ca1 (h1/h1stepres-conn sr)) (cra1 (h1/h1stepres-credit sr)) (lb (cat label " mv3 step " (str i))))
-          (chk (cat lb " consumed") (fx= consumed (h1/h1stepres-consumed sr)))
-          (chk (cat lb " flags") (fx= fl (mv-flags sr)))
-          (chk (cat lb " handler calls") (fx= hcalls (h1/h1stepres-handler-calls sr)))
-          (chk (cat lb " credit") (and (fx= (h1/h1credit-used-bytes crb1) (h1/h1credit-used-bytes cra1))
-                                       (fx= (h1/h1credit-ctrl-used crb1) (h1/h1credit-ctrl-used cra1))))
-          (chk (cat lb " conn state")
-            (and (fx= (h1/h1conn-phase cb1) (h1/h1conn-phase ca1)) (fx= (h1/h1conn-handled cb1) (h1/h1conn-handled ca1))
-                 (fx= (h1/h1conn-held-credit cb1) (h1/h1conn-held-credit ca1))
-                 (fx= (h1/h1conn-cache-bytes cb1) (h1/h1conn-cache-bytes ca1))
-                 (fx= (h1/h1conn-tx-pending-bytes cb1) (h1/h1conn-tx-pending-bytes ca1))
-                 (eq (h1/h1conn-backpressured cb1) (h1/h1conn-backpressured ca1))
-                 (fx= (h1/h1conn-deadline-ns cb1) (h1/h1conn-deadline-ns ca1))))
-          (mv3-lockstep label ca1 cra1 cb1 crb1 opts (cdr reqs) (fx+ i 1) now-ns env handler wfn w3fn))))))
-
-;; 11. web-h1-conn-step-mv / web-h1-conn-step-mv3 parity with web-h1-conn-step plus web-h1-env-at reuse.
+;; 11. web-h1-conn-step-mv parity with web-h1-conn-step plus web-h1-env-at reuse.
 (def- test-step-mv-parity ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
   (let* ((opts (h1/default-h1-opts))
          (env0 (h1/web-h1-env-at nil 2000000 1700000000))
@@ -1178,22 +1152,12 @@
          (_3 (mv-lockstep "partial" (h1/web-h1-conn-new 0 42 42 "10.0.1.42" 1000000 opts) (h1/default-h1-credit)
                (h1/web-h1-conn-new 0 42 42 "10.0.1.42" 1000000 opts) (h1/default-h1-credit)
                opts (list w8 w8 w4 "" "" "" w1a "" w8) 0 2000000 env0 handler (capped-writer 97)))
-         (opts2 (h1/make-h1opts 3 5000 30000 30000 65536 262144 262144 t nil))
-         (_4 (mv-lockstep "max-ka" (h1/web-h1-conn-new 0 43 43 "10.0.1.43" 1000000 opts2) (h1/default-h1-credit)
-               (h1/web-h1-conn-new 0 43 43 "10.0.1.43" 1000000 opts2) (h1/default-h1-credit)
-               opts2 (list w8 w1a w8 w8) 0 2000000 env0 handler (full-writer)))
-         (w3-full (lambda ((a str) (b str) (c str)) -> i64 (fx+ (len a) (fx+ (len b) (len c)))))
-         (w3-cap97 (lambda ((a str) (b str) (c str)) -> i64
-                     (let ((tot (fx+ (len a) (fx+ (len b) (len c))))) (if (fx> tot 97) 97 tot))))
-         (_5 (mv3-lockstep "full" (h1/web-h1-conn-new 0 44 44 "10.0.1.44" 1000000 opts) (h1/default-h1-credit)
-               (h1/web-h1-conn-new 0 44 44 "10.0.1.44" 1000000 opts) (h1/default-h1-credit)
-               opts seq 0 2000000 env0 handler (full-writer) w3-full))
-         (_6 (mv3-lockstep "partial" (h1/web-h1-conn-new 0 45 45 "10.0.1.45" 1000000 opts) (h1/default-h1-credit)
-               (h1/web-h1-conn-new 0 45 45 "10.0.1.45" 1000000 opts) (h1/default-h1-credit)
-               opts (list w8 w8 w4 "" "" "" w1a "" w8) 0 2000000 env0 handler (capped-writer 97) w3-cap97)))
-    (mv3-lockstep "max-ka" (h1/web-h1-conn-new 0 46 46 "10.0.1.46" 1000000 opts2) (h1/default-h1-credit)
-      (h1/web-h1-conn-new 0 46 46 "10.0.1.46" 1000000 opts2) (h1/default-h1-credit)
-      opts2 (list w8 w1a w8 w8) 0 2000000 env0 handler (full-writer) w3-full)))
+         (opts2 (h1/make-h1opts 3 5000 30000 30000 65536 262144 262144 t nil)))
+    (chk "parse-h1-at negative off empty terminates Err" (res/err-p (h1/parse-h1-at "" -2 0 nil nil)))
+    (chk "parse-h1-at negative off valid-buf terminates Err" (res/err-p (h1/parse-h1-at w8 -2 30 nil nil)))
+    (mv-lockstep "max-ka" (h1/web-h1-conn-new 0 43 43 "10.0.1.43" 1000000 opts2) (h1/default-h1-credit)
+      (h1/web-h1-conn-new 0 43 43 "10.0.1.43" 1000000 opts2) (h1/default-h1-credit)
+      opts2 (list w8 w1a w8 w8) 0 2000000 env0 handler (full-writer))))
 
 ;; Run all H1 engine parity, streaming, containment, and 768-slot credit-stress tests.
 (def main () -> str !try

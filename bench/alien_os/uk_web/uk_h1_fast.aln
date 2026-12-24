@@ -1,0 +1,203 @@
+;;; bench/alien_os/uk_web/uk_h1_fast.aln -- Unikernel-specific HTTP/1.1 fast-path helpers for uk_alienweb
+;;; Keeps KVM-only static tables (KA-CL-TAILS) and 3-span zero-concat / SPSC fast helpers out of lib/web/h1.aln
+;;; so Linux ACR apps (starter_api) and Wasm32 apps pay zero .data, dirty_pages, or compile-time bloat.
+
+(module uk_h1_fast
+  (export
+    KA-CL-TAILS web-h1-conn-step-mv3 web-h1-conn-try-fast-get web-h1-conn-has-cached-hdrs
+    web-h1-conn-cached-head web-h1-conn-commit-fast web-h1-conn-finish-partial
+    web-h1-conn-finish-partial-close)
+
+  (import web.types :as wt)
+  (import web.h1 :as h1)
+
+  ;; Precomputed keep-alive framing suffixes "<cl>\r\nconnection: keep-alive\r\n\r\n" for body lengths 0..127.
+  (def KA-CL-TAILS () -> (vec str)
+    #("0\r\nconnection: keep-alive\r\n\r\n" "1\r\nconnection: keep-alive\r\n\r\n"
+      "2\r\nconnection: keep-alive\r\n\r\n" "3\r\nconnection: keep-alive\r\n\r\n"
+      "4\r\nconnection: keep-alive\r\n\r\n" "5\r\nconnection: keep-alive\r\n\r\n"
+      "6\r\nconnection: keep-alive\r\n\r\n" "7\r\nconnection: keep-alive\r\n\r\n"
+      "8\r\nconnection: keep-alive\r\n\r\n" "9\r\nconnection: keep-alive\r\n\r\n"
+      "10\r\nconnection: keep-alive\r\n\r\n" "11\r\nconnection: keep-alive\r\n\r\n"
+      "12\r\nconnection: keep-alive\r\n\r\n" "13\r\nconnection: keep-alive\r\n\r\n"
+      "14\r\nconnection: keep-alive\r\n\r\n" "15\r\nconnection: keep-alive\r\n\r\n"
+      "16\r\nconnection: keep-alive\r\n\r\n" "17\r\nconnection: keep-alive\r\n\r\n"
+      "18\r\nconnection: keep-alive\r\n\r\n" "19\r\nconnection: keep-alive\r\n\r\n"
+      "20\r\nconnection: keep-alive\r\n\r\n" "21\r\nconnection: keep-alive\r\n\r\n"
+      "22\r\nconnection: keep-alive\r\n\r\n" "23\r\nconnection: keep-alive\r\n\r\n"
+      "24\r\nconnection: keep-alive\r\n\r\n" "25\r\nconnection: keep-alive\r\n\r\n"
+      "26\r\nconnection: keep-alive\r\n\r\n" "27\r\nconnection: keep-alive\r\n\r\n"
+      "28\r\nconnection: keep-alive\r\n\r\n" "29\r\nconnection: keep-alive\r\n\r\n"
+      "30\r\nconnection: keep-alive\r\n\r\n" "31\r\nconnection: keep-alive\r\n\r\n"
+      "32\r\nconnection: keep-alive\r\n\r\n" "33\r\nconnection: keep-alive\r\n\r\n"
+      "34\r\nconnection: keep-alive\r\n\r\n" "35\r\nconnection: keep-alive\r\n\r\n"
+      "36\r\nconnection: keep-alive\r\n\r\n" "37\r\nconnection: keep-alive\r\n\r\n"
+      "38\r\nconnection: keep-alive\r\n\r\n" "39\r\nconnection: keep-alive\r\n\r\n"
+      "40\r\nconnection: keep-alive\r\n\r\n" "41\r\nconnection: keep-alive\r\n\r\n"
+      "42\r\nconnection: keep-alive\r\n\r\n" "43\r\nconnection: keep-alive\r\n\r\n"
+      "44\r\nconnection: keep-alive\r\n\r\n" "45\r\nconnection: keep-alive\r\n\r\n"
+      "46\r\nconnection: keep-alive\r\n\r\n" "47\r\nconnection: keep-alive\r\n\r\n"
+      "48\r\nconnection: keep-alive\r\n\r\n" "49\r\nconnection: keep-alive\r\n\r\n"
+      "50\r\nconnection: keep-alive\r\n\r\n" "51\r\nconnection: keep-alive\r\n\r\n"
+      "52\r\nconnection: keep-alive\r\n\r\n" "53\r\nconnection: keep-alive\r\n\r\n"
+      "54\r\nconnection: keep-alive\r\n\r\n" "55\r\nconnection: keep-alive\r\n\r\n"
+      "56\r\nconnection: keep-alive\r\n\r\n" "57\r\nconnection: keep-alive\r\n\r\n"
+      "58\r\nconnection: keep-alive\r\n\r\n" "59\r\nconnection: keep-alive\r\n\r\n"
+      "60\r\nconnection: keep-alive\r\n\r\n" "61\r\nconnection: keep-alive\r\n\r\n"
+      "62\r\nconnection: keep-alive\r\n\r\n" "63\r\nconnection: keep-alive\r\n\r\n"
+      "64\r\nconnection: keep-alive\r\n\r\n" "65\r\nconnection: keep-alive\r\n\r\n"
+      "66\r\nconnection: keep-alive\r\n\r\n" "67\r\nconnection: keep-alive\r\n\r\n"
+      "68\r\nconnection: keep-alive\r\n\r\n" "69\r\nconnection: keep-alive\r\n\r\n"
+      "70\r\nconnection: keep-alive\r\n\r\n" "71\r\nconnection: keep-alive\r\n\r\n"
+      "72\r\nconnection: keep-alive\r\n\r\n" "73\r\nconnection: keep-alive\r\n\r\n"
+      "74\r\nconnection: keep-alive\r\n\r\n" "75\r\nconnection: keep-alive\r\n\r\n"
+      "76\r\nconnection: keep-alive\r\n\r\n" "77\r\nconnection: keep-alive\r\n\r\n"
+      "78\r\nconnection: keep-alive\r\n\r\n" "79\r\nconnection: keep-alive\r\n\r\n"
+      "80\r\nconnection: keep-alive\r\n\r\n" "81\r\nconnection: keep-alive\r\n\r\n"
+      "82\r\nconnection: keep-alive\r\n\r\n" "83\r\nconnection: keep-alive\r\n\r\n"
+      "84\r\nconnection: keep-alive\r\n\r\n" "85\r\nconnection: keep-alive\r\n\r\n"
+      "86\r\nconnection: keep-alive\r\n\r\n" "87\r\nconnection: keep-alive\r\n\r\n"
+      "88\r\nconnection: keep-alive\r\n\r\n" "89\r\nconnection: keep-alive\r\n\r\n"
+      "90\r\nconnection: keep-alive\r\n\r\n" "91\r\nconnection: keep-alive\r\n\r\n"
+      "92\r\nconnection: keep-alive\r\n\r\n" "93\r\nconnection: keep-alive\r\n\r\n"
+      "94\r\nconnection: keep-alive\r\n\r\n" "95\r\nconnection: keep-alive\r\n\r\n"
+      "96\r\nconnection: keep-alive\r\n\r\n" "97\r\nconnection: keep-alive\r\n\r\n"
+      "98\r\nconnection: keep-alive\r\n\r\n" "99\r\nconnection: keep-alive\r\n\r\n"
+      "100\r\nconnection: keep-alive\r\n\r\n" "101\r\nconnection: keep-alive\r\n\r\n"
+      "102\r\nconnection: keep-alive\r\n\r\n" "103\r\nconnection: keep-alive\r\n\r\n"
+      "104\r\nconnection: keep-alive\r\n\r\n" "105\r\nconnection: keep-alive\r\n\r\n"
+      "106\r\nconnection: keep-alive\r\n\r\n" "107\r\nconnection: keep-alive\r\n\r\n"
+      "108\r\nconnection: keep-alive\r\n\r\n" "109\r\nconnection: keep-alive\r\n\r\n"
+      "110\r\nconnection: keep-alive\r\n\r\n" "111\r\nconnection: keep-alive\r\n\r\n"
+      "112\r\nconnection: keep-alive\r\n\r\n" "113\r\nconnection: keep-alive\r\n\r\n"
+      "114\r\nconnection: keep-alive\r\n\r\n" "115\r\nconnection: keep-alive\r\n\r\n"
+      "116\r\nconnection: keep-alive\r\n\r\n" "117\r\nconnection: keep-alive\r\n\r\n"
+      "118\r\nconnection: keep-alive\r\n\r\n" "119\r\nconnection: keep-alive\r\n\r\n"
+      "120\r\nconnection: keep-alive\r\n\r\n" "121\r\nconnection: keep-alive\r\n\r\n"
+      "122\r\nconnection: keep-alive\r\n\r\n" "123\r\nconnection: keep-alive\r\n\r\n"
+      "124\r\nconnection: keep-alive\r\n\r\n" "125\r\nconnection: keep-alive\r\n\r\n"
+      "126\r\nconnection: keep-alive\r\n\r\n" "127\r\nconnection: keep-alive\r\n\r\n"))
+
+  ;; Cold fallback for fast-get-h11-mv3 (RespHtml 2-span write, uncached headers, error/partial writes).
+  (def- (fast-get-h11-mv3-slow !e) ((conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64)
+                                    (hc h1/HdrCache) (tr h1/H1TryResp)
+                                    (write-fn (fn (str i64 i64) i64 !e))
+                                    (write3-fn (fn (str str str) i64 !e)))
+    -> (values bool h1/H1Conn h1/H1Credit bool (list str)) !e
+    (let ((wr (h1/h1tryresp-wire tr)))
+      (cond
+        ((or (not (h1/h1tryresp-ok tr)) (null wr))
+         (h1/h1-write-wire-mv conn credit opts now-ns (h1/h1-wire-err hc) write-fn))
+        ((and (fx= (h1/h1tryresp-bkind tr) 2) (h1/h1wireresp-ok wr) (h1/h1wireresp-ka wr) (eq (h1/h1wireresp-hc wr) hc)
+              (not (h1/h1opts-capture-tx opts)) (fx= (len (h1/h1wireresp-single wr)) 0)
+              (pairp (h1/h1wireresp-chunks wr)) (pairp (cdr (h1/h1wireresp-chunks wr)))
+              (null (cddr (h1/h1wireresp-chunks wr))))
+         (let* ((cs (h1/h1wireresp-chunks wr))
+                (hpart (car cs))
+                (bpart (cadr cs))
+                (tot (h1/h1wireresp-tot-bytes wr))
+                (w (funcall write3-fn hpart "" bpart)))
+           (if (fx>= w tot)
+             (values t
+               (h1/make-h1conn (h1/h1conn-core conn) (fxshl (fx+ (h1/h1conn-handled conn) 1) 3)
+                 (h1/h1conn-held-credit conn) (fx+ now-ns (fx* (h1/h1opts-idle-timeout-ms opts) 1000000)))
+               credit nil nil)
+             (h1/h1-finish-partial-chunks conn credit opts now-ns cs (len hpart) w tot write-fn))))
+        (t
+         (h1/h1-write-wire-mv conn credit opts now-ns wr write-fn)))))
+
+  ;; Hot keep-alive GET HTTP/1.1 step with 3-span zero-concat writer `write3-fn :: (a b c) -> written`.
+  (def- (fast-get-h11-mv3 !e) ((conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts)
+                               (rx str) (rx-off i64) (rx-len i64) (now-ns i64) (env wt/ReqEnv)
+                               (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
+                               (write-fn (fn (str i64 i64) i64 !e))
+                               (write3-fn (fn (str str str) i64 !e)))
+    -> (values bool h1/H1Conn h1/H1Credit bool (list str)) (!try !e)
+    (let* ((k (h1/h1conn-core conn))
+           (hc (h1/h1conncore-hc k))
+           (hm0 (h1/hdrcache-hm0 hc)))
+      (if (or (null hm0) (not (h1/h1conncore-admitted k)) (fx> (h1/hdrblockmemo-cl hm0) 0) (not (h1/hdrblockmemo-ka hm0))
+              (not (fx< (fx+ (h1/h1conn-handled conn) 1) (h1/h1opts-max-ka-reqs opts))))
+        (values nil conn credit nil nil)
+        (let* ((breq (h1/h1conncore-base-req k))
+               (req (if (and (fx= rx-off 0) (not (null breq)))
+                      (let ((htail (h1/hdrblockmemo-tail hm0)))
+                        (h1/try-fast-get-req-base rx rx-len (h1/h1opts-max-header-bytes opts) htail (len htail) breq))
+                      (h1/try-fast-get-req rx rx-off (fx+ rx-off rx-len) (h1/h1opts-max-header-bytes opts) hm0 hc))))
+          (if (null req) (values nil conn credit nil nil)
+            (let ((tr (h1/h1-run-handler-fast-get req env opts hc handler)))
+              (if (and (h1/h1tryresp-ok tr) (fx= (h1/h1tryresp-bkind tr) 0))
+                (let* ((bv (h1/h1tryresp-bv tr))
+                       (blen (len bv))
+                       (prefix (h1/hdrcache-prefix hc))
+                       (tail (at (KA-CL-TAILS) blen))
+                       (tot (fx+ (fx+ (len prefix) (len tail)) blen))
+                       (w (funcall write3-fn prefix tail bv)))
+                  (if (fx>= w tot)
+                    (values t
+                      (h1/make-h1conn k (fxshl (fx+ (h1/h1conn-handled conn) 1) 3)
+                        (h1/h1conn-held-credit conn) (fx+ now-ns (fx* (h1/h1opts-idle-timeout-ms opts) 1000000)))
+                      credit nil nil)
+                    (h1/h1-finish-partial-ka conn credit opts now-ns (cat prefix tail bv) w tot write-fn)))
+                (fast-get-h11-mv3-slow conn credit opts now-ns hc tr write-fn write3-fn))))))))
+
+  ;; Multiple-values web-h1-conn-step with 3-span zero-concat keep-alive writer `write3-fn :: (a b c) -> written`.
+  (def (web-h1-conn-step-mv3 !e)
+    ((conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (rx str) (rx-off i64) (rx-len i64) (peer-fin bool)
+     (now-ns i64) (env wt/ReqEnv) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
+     (write-fn (fn (str i64 i64) i64 !e)) (write3-fn (fn (str str str) i64 !e)))
+    -> (values h1/H1Conn h1/H1Credit i64 i64 i64) (!try !e)
+    (if (and (fx= (fxand (h1/h1conn-st conn) 7) 0) (fx= (h1/h1conn-tx-pending-bytes conn) 0)
+             (fx= (h1/h1rxstate-tot (h1/h1conn-rx conn)) 0) (fx> rx-len 0))
+      (mv-let (hit c1 cr1 fr1 o1) (fast-get-h11-mv3 conn credit opts rx rx-off rx-len now-ns env handler write-fn write3-fn)
+        (cond
+          ((not hit) (h1/h1-step-mv-miss conn credit opts rx rx-off rx-len peer-fin now-ns env handler write-fn))
+          ((or (not (fx= (fxand (h1/h1conn-st c1) 7) 0)) (fx> (h1/h1conn-tx-pending-bytes c1) 0) peer-fin)
+           (h1/h1-step-mv-hit c1 cr1 rx-len peer-fin fr1 o1))
+          (t (values c1 cr1 rx-len (if fr1 8 0) 1))))
+      (h1/h1-step-env-mv conn credit opts rx rx-off rx-len peer-fin now-ns env handler write-fn)))
+
+  ;; Zero-alloc keep-alive GET probe for async SPSC worker offloading.
+  (def web-h1-conn-try-fast-get ((conn h1/H1Conn) (opts h1/H1Opts) (rx str) (rx-len i64) (peer-fin bool)) -> (? wt/WebReq)
+    (let ((k (h1/h1conn-core conn)))
+      (if (and (fx= (fxand (h1/h1conn-st conn) 7) 0) (fx= (h1/h1txstate-wire-tot (h1/h1conncore-tx k)) 0)
+               (fx= (h1/h1rxstate-tot (h1/h1conncore-rx k)) 0) (fx> rx-len 0) (not peer-fin)
+               (not (h1/h1opts-capture-tx opts)) (h1/h1conncore-admitted k))
+        (let* ((hc (h1/h1conncore-hc k)) (hm0 (h1/hdrcache-hm0 hc)) (breq (h1/h1conncore-base-req k)))
+          (if (and (not (null hm0)) (not (null breq)) (fx= (h1/hdrblockmemo-cl hm0) 0) (h1/hdrblockmemo-ka hm0)
+                   (fx< (fx+ (h1/h1conn-handled conn) 1) (h1/h1opts-max-ka-reqs opts)))
+            (let ((htail (h1/hdrblockmemo-tail hm0)))
+              (h1/try-fast-get-req-base rx rx-len (h1/h1opts-max-header-bytes opts) htail (len htail) breq))
+            nil))
+        nil)))
+
+  ;; Zero-alloc predicate: true when `conn`'s validated HdrCache matches non-empty status 200 non-bodyless `hs` with no hints.
+  (def web-h1-conn-has-cached-hdrs ((conn h1/H1Conn) (hs (list (pair str str)))) -> bool
+    (let ((hc (h1/h1conncore-hc (h1/h1conn-core conn))))
+      (and (pairp hs) (eq hs (h1/hdrcache-hs hc)) (fx= (h1/hdrcache-status hc) 200) (not (h1/hdrcache-bodyless hc))
+           (fx= (len (h1/hdrcache-hints hc)) 0))))
+
+  ;; Build exact keep-alive HTTP/1.1 response head for `blen >= 0` bytes when `conn`'s HdrCache matches `hs`.
+  (def web-h1-conn-cached-head ((conn h1/H1Conn) (opts h1/H1Opts) (hs (list (pair str str))) (blen i64)) -> (? str)
+    (let* ((hc (h1/h1conncore-hc (h1/h1conn-core conn)))
+           (max-resp (h1/h1opts-max-resp-bytes opts)))
+      (if (and (pairp hs) (fx>= blen 0) (eq hs (h1/hdrcache-hs hc)) (fx= (h1/hdrcache-status hc) 200)
+               (not (h1/hdrcache-bodyless hc)) (fx= (len (h1/hdrcache-hints hc)) 0))
+        (let ((head (strbuf-to-str (h1/append-response-head! nil (h1/hdrcache-prefix hc) blen t (strbuf-new 256)))))
+          (if (and (fx> max-resp 0) (fx> (fx+ (len head) blen) max-resp)) nil head))
+        nil)))
+
+  ;; Commit one completed fast-path keep-alive response on `conn` (4-word H1Conn bump).
+  (def web-h1-conn-commit-fast ((conn h1/H1Conn) (opts h1/H1Opts) (now-ns i64)) -> h1/H1Conn
+    (h1/make-h1conn (h1/h1conn-core conn) (fxshl (fx+ (h1/h1conn-handled conn) 1) 3) (h1/h1conn-held-credit conn)
+      (fx+ now-ns (fx* (h1/h1opts-idle-timeout-ms opts) 1000000))))
+
+  ;; Queue remainder of a partially written keep-alive response `wire` (`w` bytes sent).
+  (def web-h1-conn-finish-partial ((conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64) (wire str) (w i64))
+    -> (values h1/H1Conn h1/H1Credit bool bool)
+    (h1/h1-finish-partial-wire conn credit opts now-ns wire w nil))
+
+  ;; Queue remainder of a partially written closing error response `wire` (`w` bytes sent) with close-after=t.
+  (def web-h1-conn-finish-partial-close ((conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64) (wire str) (w i64))
+    -> (values h1/H1Conn h1/H1Credit bool bool)
+    (h1/h1-finish-partial-wire conn credit opts now-ns wire w t)))
