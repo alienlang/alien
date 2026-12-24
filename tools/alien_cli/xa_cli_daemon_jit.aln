@@ -740,9 +740,21 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
           ((fx= (xac-output-mode-count o1) 0) (put o1 "darwin-tmp-link" t))
           (t o1))))))
 
-;; Apply `xac-host-darwin-opts` to a successful option parse, passing parse errors through unchanged.
-(def xac-host-darwin-result ((r (xac-Result any))) -> (xac-Result any) (!fs-ro !exec !try)
-  (if (car r) (cons t (xac-host-darwin-opts (cdr r))) r))
+;; A packaged Linux CLI follows its own ELF machine, not uname (which may describe a QEMU host).
+;; Use the normal repeatable root representation so existing validation and precedence still apply.
+(def- xac-host-opts ((parsed xac-Opts) (dir str)) -> xac-Opts (!fs-ro !exec !try)
+  (let* ((opts (xac-host-darwin-opts parsed))
+         (source (xac-source-build-p opts))
+         (modules (and (or (get opts "file") (get opts "jit-aln")) (not (get opts "lib-dir"))
+                       (not (get opts "fmt")) (not (get opts "alien-s")) (not (xac-freestanding-target-p opts))))
+         (auto-target (and (or source (get opts "jit-aln")) (not (get opts "target"))))
+         (prefix (if (or modules auto-target) (xac-package-prefix dir) nil)))
+    (if (null prefix)
+      opts
+      (let ((o (if modules (put opts "lib-dir" (xac-lib-dir-add nil (xac-path-join prefix "lib"))) opts)))
+        (if (and auto-target (fx= (car (xac-jit-inspect-bin "/proc/self/exe")) 183))
+          (put o "target" "aarch64-linux")
+          o)))))
 
 ;; Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
 ;; `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
@@ -891,10 +903,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
 
 ;; Resolve the JIT compiler: an explicit --compiler wins; otherwise prefer an `alt-name` build (e.g.
 ;; alien-compiler-a64) next to the CLI's real executable, or on an absolute $PATH entry when it passes
-;; `xac-jit-safe-exec-p`, before the default alien-compiler.
+;; `xac-jit-safe-exec-p`, before the default alien-compiler. A native ARM64 package already ships its own
+;; JIT-capable compiler: keep the default sibling mandatory even when a second toolchain is on PATH.
 (def xac-jit-resolve-comp-for ((opts xac-Opts) (self-dir str) (alt-name any)) -> (xac-Result str) (!fs-ro !exec !try)
-  (if (and (null (get opts "compiler")) (stringp alt-name))
-    (let* ((sib (xac-probe-exec (xac-join-all (xac-real-self-dir self-dir) (list alt-name))))
+  (if (and (null (get opts "compiler")) (stringp alt-name)
+           (not (and (xac-package-prefix self-dir) (fx= (car (xac-jit-inspect-bin "/proc/self/exe")) 183))))
+    (let* ((sib (xac-probe-exec (xac-join-all self-dir (list alt-name))))
            (hit (if (null sib)
                   (let ((ph (xac-which alt-name)))
                     (if (xac-jit-safe-exec-p ph) ph nil))
