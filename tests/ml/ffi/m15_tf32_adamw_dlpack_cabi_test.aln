@@ -4,7 +4,10 @@
 ;;; (replaces ext/ml/test_rt_tf32_adamw_dlpack.c with 100% coverage parity).
 
 (import str :as s)
-(import ml.bin_codec :as bc)
+(import ml_ffi_bin_codec_effect_helpers :only (get-f32 put-f32!))
+(import ml_ffi_bin_codec_pure_helpers :only (f32))
+(import ml_ffi_effect_helpers :only (get-i32-le put-u32-le!))
+(import ml_ffi_pure_helpers :only (dt-f32 dt-u32 find-byte rt-ok))
 
 ;; ---------------------------------------------------------------------------
 ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_dlpack.h)
@@ -43,12 +46,6 @@
 ;; Constants & low-level memory helpers
 ;; ---------------------------------------------------------------------------
 
-;; RT_FFI_OK constant.
-(def- rt-ok () -> i64 0)
-;; RT_FFI_F32 dtype constant.
-(def- dt-f32 () -> i64 0)
-;; RT_FFI_U32 dtype constant.
-(def- dt-u32 () -> i64 3)
 ;; RT_DLPACK_RUN_NO_CGRAPH flag constant.
 (def- run-no-cgraph () -> i64 2)
 ;; RT_DLPACK_RUN_CG_PATCH flag constant.
@@ -64,35 +61,6 @@
 ;; Asserts cond, aborting with message and runtime last_error on failure.
 (def- check! ((msg str) (ok bool)) -> bool (!io !ffi)
   (if ok t (error (cat "FAIL: " msg " (last_error=" (last-err) ")"))))
-
-;; Writes an unsigned 32-bit integer in little-endian order at p+off.
-(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
-  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
-  t)
-
-;; Reads an unsigned 32-bit integer in little-endian order at p+off.
-(def- get-u32-le ((p i64) (off i64)) -> i64 !ffi
-  (let ((b0 (ffi-read-u8 p off))
-        (b1 (ffi-read-u8 p (fx+ off 1)))
-        (b2 (ffi-read-u8 p (fx+ off 2)))
-        (b3 (ffi-read-u8 p (fx+ off 3))))
-    (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
-
-;; Reads a signed 32-bit integer in little-endian order at p+off.
-(def- get-i32-le ((p i64) (off i64)) -> i64 !ffi
-  (let ((u (get-u32-le p off)))
-    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-
-;; Writes a single-precision float at p+off.
-(def- put-f32! ((p i64) (off i64) (v f64)) -> bool !ffi
-  (put-u32-le! p off (bc/f32-to-bits v)))
-
-;; Reads a single-precision float at p+off.
-(def- get-f32 ((p i64) (off i64)) -> f64 !ffi
-  (bc/bits-to-f32 (get-u32-le p off)))
 
 ;; Writes an RtDlPtrArg (24 bytes) at p + idx * 24.
 (def- write-ptr-arg! ((p i64) (idx i64) (dev-ptr i64) (numel i64) (dtype i64) (flags i64)) -> bool !ffi
@@ -150,13 +118,6 @@
     (if (and (fx< i n) (fx= (byte txt i) 45))
       (parse-dec-prefix txt (fx+ i 1) n t 0)
       (parse-dec-prefix txt i n nil 0))))
-
-;; Finds the first index of byte b in txt at or after i, or -1 if absent.
-(def- find-byte ((txt str) (b i64) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= i n) -1)
-    ((fx= (byte txt i) b) i)
-    (t (find-byte txt b (fx+ i 1) n))))
 
 ;; Extracts the integer payload from "OK <req_id> <val>".
 (def- parse-u64-after-ok ((resp str)) -> i64 (!io !ffi)
@@ -246,9 +207,6 @@
 ;; ---------------------------------------------------------------------------
 ;; FP32-rounded AdamW reference math
 ;; ---------------------------------------------------------------------------
-
-;; Rounds f64 to IEEE-754 single precision.
-(def- f32 ((x f64)) -> f64 (bc/bits-to-f32 (bc/f32-to-bits x)))
 
 ;; Computes one element of the reference AdamW step, returning (list np nm nv).
 (def- ref-adamw-loop ((p f64-vec) (m f64-vec) (v f64-vec) (g f64-vec)

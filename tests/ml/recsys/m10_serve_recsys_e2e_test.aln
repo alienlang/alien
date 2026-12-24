@@ -32,6 +32,7 @@
 (import ml.recsys_serve :as rs)
 (import ml.runtime_build :as rb)
 (import ml_recsys_test_helpers :only (abs-f64))
+(import ml_recsys_pure_helpers :only (r16-reps))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion & numeric helpers
@@ -371,10 +372,6 @@
   (if (null resps)
     acc
     (count-status (cdr resps) target (if (fx= (car (car resps)) target) (fx+ acc 1) acc))))
-
-;; Repeats string s count times into a list.
-(def- repeat-str-list ((s str) (count i64) (acc (list str))) -> (list str)
-  (if (fx<= count 0) acc (repeat-str-list s (fx- count 1) (cons s acc))))
 
 ;; Verifies that invoking serve_recsys with invalid CLI args exits 1 cleanly without LispError.
 (def- assert-cli-rejects-cleanly! ((label str) (srv-bin str) (args (list str))) -> bool (!fs-ro !exec !try)
@@ -987,7 +984,7 @@
                                 (res429-try
                                   (xa-try
                                     (lambda ()
-                                      (let* ((burst (repeat-str-list b4-item 32 nil))
+                                      (let* ((burst (r16-reps b4-item 32 nil))
                                              (resps (http-fanout! probe-bin tmpdir port2 burst))
                                              (n200 (count-status resps 200 0))
                                              (n429 (count-status resps 429 0))

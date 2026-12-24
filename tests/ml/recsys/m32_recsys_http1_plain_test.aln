@@ -12,10 +12,7 @@
 (import ml.recsys_serve_fs :as sfs)
 (import ml.recsys_serve_core :as rsc)
 (import ml.serve_quant :as sq)
-
-;; Fails with a contextual error if ok is false.
-(def- check ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "ASSERTION FAILED: " label))))
+(import ml_recsys_pure_helpers :only (check))
 
 ;; Builds a default test Http1Cfg with tight caps for parser unit tests.
 (def- test-cfg () -> h1/Http1Cfg

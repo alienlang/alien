@@ -1,0 +1,111 @@
+;; ML gpu tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_gpu_pure_helpers
+  (export
+    check! cli-has const-list count-eq count-occ count-sub drop-n dump-kid-of f32-to-list f32-to-list-lp
+    f32-vec->list-loop f64-abs f64-sum-l finite-p get-u32-le has? list->f32-vec prod-i64 split-nul take-k)
+
+  ;; Asserts cond-v is true, raising label otherwise.
+  (def check! ((label str) (cond-v bool)) -> bool
+    (if cond-v t (error (cat "ASSERTION FAILED: " label))))
+
+  ;; True when flag appears in argv.
+  (def cli-has ((argv (list str)) (flag str)) -> bool
+    (cond ((null argv) nil) ((equal (car argv) flag) t) (t (cli-has (cdr argv) flag))))
+
+  ;; Generates a constant list of n copies of val.
+  (def const-list ((n i64) (val f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0)
+      acc
+      (const-list (fx- n 1) val (cons val acc))))
+
+  ;; Counts exact full-line matches equal to target in newline-delimited text.
+  (def count-eq ((lines (list str)) (target str) (acc i64)) -> i64
+    (if (null lines)
+      acc
+      (count-eq (cdr lines) target (if (equal (car lines) target) (fx+ acc 1) acc))))
+
+  ;; Counts non-overlapping occurrences of needle in hay at or after i.
+  (def count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
+    (let ((j (string-find hay needle i)))
+      (if (or (fx< j 0) (fx= (len needle) 0)) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
+
+  ;; Tail-recursive helper for count-substr; advances by len(needle) on each hit.
+  (def count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find hay needle pos)))
+      (if (or (fx< i 0) (fx= (len needle) 0))
+        acc
+        (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+  ;; Drops the first n elements of xs.
+  (def drop-n ((xs (list str)) (n i64)) -> (list str)
+    (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; Extracts the kid string assigned to kernel name kname in the "# kernels: name=kid ..." footer of a plan dump.
+  (def dump-kid-of ((dump str) (kname str)) -> str
+    (let* ((needle (cat " " kname "="))
+           (i (string-find dump needle 0)))
+      (if (fx< i 0) ""
+        (let* ((vs (fx+ i (len needle)))
+               (sp (string-find dump " " vs))
+               (nl (string-find dump "\n" vs))
+               (ve (cond ((and (fx>= sp 0) (or (fx< nl 0) (fx< sp nl))) sp) ((fx>= nl 0) nl) (t (len dump)))))
+          (sub dump vs ve)))))
+
+  ;; Returns f32-vec elements as (list f64).
+  (def f32-to-list ((v f32-vec)) -> (list f64)
+    (f32-to-list-lp v 0 (f32-vec-len v) nil))
+
+  ;; Converts an f32-vec to a list of f64.
+  (def f32-to-list-lp ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc) (f32-to-list-lp v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
+
+  ;; Converts an f32-vec to a list of f64.
+  (def f32-vec->list-loop ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (f32-vec->list-loop v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+  ;; Absolute value of f64.
+  (def f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Sums a list of f64 values.
+  (def f64-sum-l ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs) acc (f64-sum-l (cdr xs) (f64+ acc (car xs)))))
+
+  ;; True when f64 value is finite (not NaN and not +/-Inf).
+  (def finite-p ((x f64)) -> bool
+    (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; Decodes a little-endian u32 at byte offset off.
+  (def get-u32-le ((raw str) (off i64)) -> i64
+    (fxor (fxor (byte raw off) (fxshl (byte raw (fx+ off 1)) 8))
+          (fxor (fxshl (byte raw (fx+ off 2)) 16) (fxshl (byte raw (fx+ off 3)) 24))))
+
+  ;; True when needle occurs in hay.
+  (def has? ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; Builds an f32-vec from a list of f64 values.
+  (def list->f32-vec ((xs (list f64))) -> f32-vec
+    (let (((out !f32-vec) (f32-vec-make (len xs) 0.0)))
+      (list->f32-vec-loop xs out 0)))
+
+  ;; Tail-recursively copies a list of f64 values into an affine !f32-vec.
+  (def- list->f32-vec-loop ((xs (list f64)) (out !f32-vec) (i i64)) -> f32-vec
+    (if (null xs)
+      out
+      (let (((out1 !f32-vec) (put out i (car xs))))
+        (list->f32-vec-loop (cdr xs) out1 (fx+ i 1)))))
+
+  ;; Computes the product of dimensions in a shape list.
+  (def prod-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (prod-i64 (cdr xs) (fx* acc (car xs)))))
+
+  ;; Splits NUL-separated /proc/self/cmdline into an argv list.
+  (def split-nul ((raw str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (if (fx> i start) (cons (sub raw start i) acc) acc)))
+      ((fx= (byte raw i) 0) (split-nul raw (fx+ i 1) (fx+ i 1) n (if (fx> i start) (cons (sub raw start i) acc) acc)))
+      (t (split-nul raw (fx+ i 1) start n acc))))
+
+  ;; First k elements.
+  (def take-k ((xs (list str)) (k i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-k (cdr xs) (fx- k 1) (cons (car xs) acc)))))

@@ -6,6 +6,7 @@
 (import ml.math_pure :as mp)
 (import m11_ref_common :as rc)
 (import m11_ref_math :as rm)
+(import ml_root_pure_helpers :only (copy-f64-loop w4-dot))
 
 ;; Returns #(E D I K T) dimensions for case name ("a", "b", "c", "d").
 (def- case-dims ((cs str)) -> any
@@ -96,10 +97,6 @@
          (w9 (rc/st-writer-put! w8 (rc/f64-vec->bf16-bytes (car p7)))))
     (cons w9 (cdr p7))))
 
-;; Copies f64-vec into fresh affine !f64-vec.
-(def- copy-f64-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
-  (if (fx>= i n) dst (copy-f64-loop src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
-
 ;; Injects exact column-7==column-3 and constant-row-5 routing ties into logits[64, E].
 (def- inject-ties ((v !f64-vec) (r i64) (ne i64)) -> f64-vec
   (if (fx>= r 64)
@@ -143,16 +140,6 @@
     (print "MOE_TC_MADE a:E384xD640xI128xK8xT24 b:E64xD1024xI128xK8xT320 c:E8xD512xI384xK2xT40 d:E128xD2048xI256xK8xT8")
     0))
 
-;; Computes dequantized dot product for row r of expert e: sum_c ((code - 8) * scale[c/128]) * vec[voff+c].
-(def- w4-row-dot ((codes u8-vec) (scales f64-vec) (x f64-vec) (cbase i64) (sbase i64) (xbase i64)
-                  (c i64) (cols i64) (acc f64)) -> f64
-  (if (fx>= c cols)
-    acc
-    (let* ((q (f64 (fx- (u8-vec-ref codes (fx+ cbase c)) 8)))
-           (sc (f64-vec-ref scales (fx+ sbase (fxshr c 7))))
-           (xv (f64-vec-ref x (fx+ xbase c))))
-      (w4-row-dot codes scales x cbase sbase xbase (fx+ c 1) cols (f64+ acc (f64* (f64* q sc) xv))))))
-
 ;; Computes inter row[0..I) = rbf(silu(gate) * up) into fresh f64-vec[I] for expert e and token t0.
 (def- eval-gu-row ((guc u8-vec) (gus f64-vec) (x f64-vec) (row !f64-vec)
                    (e i64) (t0 i64) (d i64) (ni i64) (r i64)) -> f64-vec
@@ -161,8 +148,8 @@
     (let* ((ng (fxshr d 7))
            (ec-base (fx* (fx* e (fx* 2 ni)) d))
            (es-base (fx* (fx* e (fx* 2 ni)) ng))
-           (gt (w4-row-dot guc gus x (fx+ ec-base (fx* r d)) (fx+ es-base (fx* r ng)) (fx* t0 d) 0 d 0.0))
-           (up (w4-row-dot guc gus x (fx+ ec-base (fx* (fx+ r ni) d))
+           (gt (w4-dot guc gus x (fx+ ec-base (fx* r d)) (fx+ es-base (fx* r ng)) (fx* t0 d) 0 d 0.0))
+           (up (w4-dot guc gus x (fx+ ec-base (fx* (fx+ r ni) d))
                            (fx+ es-base (fx* (fx+ r ni) ng)) (fx* t0 d) 0 d 0.0))
            (it (rc/rbf (rc/f32-round (f64* (mp/silu gt) up)))))
       (eval-gu-row guc gus x (f64-vec-set row r it) e t0 d ni (fx+ r 1)))))
@@ -179,7 +166,7 @@
     (let* ((ng (fxshr ni 7))
            (ec-base (fx* (fx* e d) ni))
            (es-base (fx* (fx* e d) ng))
-           (v (w4-row-dot dnc dns row (fx+ ec-base (fx* r ni)) (fx+ es-base (fx* r ng)) 0 0 ni 0.0))
+           (v (w4-dot dnc dns row (fx+ ec-base (fx* r ni)) (fx+ es-base (fx* r ng)) 0 0 ni 0.0))
            (oidx (fx+ (fx* t0 d) r)))
       (accum-dn! dnc dns row (f64-vec-set out oidx (f64+ (f64-vec-ref out oidx) (f64* wt v)))
                  e t0 d ni wt (fx+ r 1)))))

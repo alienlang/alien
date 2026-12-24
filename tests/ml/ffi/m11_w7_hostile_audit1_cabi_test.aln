@@ -4,6 +4,8 @@
 ;;; and EXT_MULTI mmap-handle refusal. Wired into tests/ml/ffi/m11_inproc_gpu_ffi_test.aln.
 
 (import str :as s)
+(import ml_ffi_effect_helpers :only (write-i32-list!))
+(import ml_ffi_pure_helpers :only (dt-bf16 dt-f32 dt-i32 dt-i64 dt-u32 dt-u8 f64-fin? f64-nan?))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -24,14 +26,6 @@
 (extern-c ffi-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (onb c-ptr)) -> i32)
 (extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
 (extern-c ffi-stats "alien_ml_ffi_stats" ((st c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
-
-;; RT_FFI_* dtype constants matching ext/ml/rt_ffi_api.h.
-(def- dt-f32 () -> i64 0)
-(def- dt-i32 () -> i64 2)
-(def- dt-u32 () -> i64 3)
-(def- dt-i64 () -> i64 4)
-(def- dt-bf16 () -> i64 8)
-(def- dt-u8 () -> i64 9)
 
 ;; Mutable harness state stored in a small C i64[4] array: [fails, skips, req_id, rng_seed].
 (struct W7Ctx (rt int) (st int) (resp int))
@@ -96,11 +90,6 @@
 (def- r-u16 ((p int) (idx i64)) -> i64 !ffi
   (let ((off (fx* idx 2)))
     (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8))))
-
-;; Floating-point predicates.
-(def- f64-nan? ((x f64)) -> bool (not (f64= x x)))
-(def- f64-inf? ((x f64)) -> bool (or (f64= x (f64/ 1.0 0.0)) (f64= x (f64/ -1.0 0.0))))
-(def- f64-fin? ((x f64)) -> bool (and (f64= x x) (not (f64-inf? x))))
 
 ;; Sends "V1 <req> <body>"; returns (code . reply-string) where code is 1=OK, 0=ERR, -1=unknown verb.
 (def- rpc! ((c W7Ctx) (body str)) -> (pair i64 str) !ffi
@@ -319,10 +308,6 @@
         (check-topk-order ov oi (fx+ i 1))
         nil))))
 
-;; Writes list of i32s into C array p.
-(def- write-i32s! ((p int) (i i64) (xs (list i64))) -> bool !ffi
-  (if (null xs) t (progn (ffi-write-i32 p (fx* i 4) (car xs)) (write-i32s! p (fx+ i 1) (cdr xs)))))
-
 ;; Checks GATHER_CAND_EMB clamped ids and embedding rows for c in [0, 4).
 (def- check-gather-clamp ((gid int) (ge int) (i i64)) -> bool !ffi
   (if (fx>= i 4)
@@ -373,8 +358,8 @@
         (zv (alloc! 512 4)) (zi (alloc! 512 4)) (ov (alloc! 512 4)) (oi (alloc! 512 4))
         (cid (alloc! 8 4)) (pos (alloc! 4 4)) (emb (alloc! 160 4)) (gid (alloc! 4 4)) (ge (alloc! 64 4)))
     (fill-iota-f32! v 0 64) (fill-topk-scores! sc 0)
-    (write-i32s! cid 0 '(-5 0 7 2147483647 3 -2147483648 1 9))
-    (write-i32s! pos 0 '(0 3 -1 1000000))
+    (write-i32-list! cid 0 '(-5 0 7 2147483647 3 -2147483648 1 9))
+    (write-i32-list! pos 0 '(0 3 -1 1000000))
     (fill-iota-f32! emb 0 160)
     (let* ((h (up! c (dt-f32) v 64))
            (hsc (up! c (dt-f32) sc 3000)) (hov (up! c (dt-f32) zv 512)) (hoi (up! c (dt-i32) zi 512))

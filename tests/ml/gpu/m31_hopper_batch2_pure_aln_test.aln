@@ -17,19 +17,11 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; True when needle occurs in hay.
-(def- has? ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
+(import ml_gpu_pure_helpers :only (count-eq count-occ has?))
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m31_hopper_batch2_pure_aln_test: " label))))
-
-;; Counts non-overlapping occurrences of needle in hay at or after i.
-(def- count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find hay needle i)))
-    (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
 
 ;; Resolves an executable from env var, repo-relative fallback, or PATH.
 (def- resolve-bin ((env-key str) (rel str) (name str)) -> str (!io !fs-ro !exec !try)
@@ -180,12 +172,6 @@
 (def- split-lines ((s str)) -> (list str)
   (split-lines-loop s 0 nil))
 
-;; Counts exact full-line matches equal to target in newline-delimited text.
-(def- count-exact-lines ((lines (list str)) (target str) (acc i64)) -> i64
-  (if (null lines)
-    acc
-    (count-exact-lines (cdr lines) target (if (equal (car lines) target) (fx+ acc 1) acc))))
-
 ;; Counts lines containing any of the stack/spill substrings.
 (def- count-spill-lines ((lines (list str)) (acc i64)) -> i64
   (if (null lines)
@@ -203,7 +189,7 @@
          (res (sh/exec-cmd (list ptxas "-arch=sm_90a" "-v" src "-o" out) nil))
          (lines (split-lines (cat (at res 1) "\n" (at res 2))))
          (zero-line "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
-         (zcnt (count-exact-lines lines zero-line 0))
+         (zcnt (count-eq lines zero-line 0))
          (scnt (count-spill-lines lines 0)))
     (and (check! (cat "ptxas exit 0 on " base) (fx= (at res 0) 0))
          (check! (cat "ptxas entry count on " base)

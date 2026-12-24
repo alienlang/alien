@@ -16,6 +16,7 @@
 (import ml.cuda_graph :as cg)
 (import ml.qwen3_tts_serve :as q)
 (import ml_llm_test_helpers :only (arg-has arg-opt))
+(import ml_llm_pure_helpers :only (f32-equal))
 
 ;; Asserts cond-ok, printing PASS or raising on failure.
 (def check! ((name str) (cond-ok bool)) -> bool !io
@@ -80,12 +81,6 @@
          (v (rt/rt-download-f32 sess tmp)))
     (q/tts-call! sess (cat "FREE " (str tmp)))
     (if (eq (car v) 'ok) (cdr v) (error "download failed"))))
-
-;; Bitwise equality of two f32-vecs over the first n elements (NaN-safe via text form).
-(def f32-equal ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((not (equal (str (at a i)) (str (at b i)))) nil)
-        (t (f32-equal a b (fx+ i 1) n))))
 
 ;; INFO field value (active handles / live graphs) for leak accounting.
 (def info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)

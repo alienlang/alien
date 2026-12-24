@@ -20,27 +20,12 @@
 (import ml.cuda_graph :as cg)
 (import ml.cuda_xform_ops :as xf)
 (import ml.math_pure :as mp)
+(import ml_llm_test_helpers :only (cli-get parse-i64))
+(import ml_llm_pure_helpers :only (check! f64abs))
 
 ;; Unwraps (ok . v) or fails with context label.
 (def- must ((label str) (res (pair sym any))) -> any
   (if (eq (car res) 'ok) (cdr res) (error (cat "FAIL [" label "]: " (str (cdr res))))))
-
-;; Asserts cond-v is true, raising label otherwise.
-(def- check! ((label str) (cond-v bool)) -> bool
-  (if cond-v t (error (cat "ASSERTION FAILED: " label))))
-
-;; Reads --flag value from argv list.
-(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
-  (cond ((or (null args) (null (cdr args))) dflt)
-        ((equal (car args) flag) (car (cdr args)))
-        (t (cli-get (cdr args) flag dflt))))
-
-;; Parses i64 from string with default.
-(def- parse-i64 ((st str) (dflt i64)) -> i64
-  (let ((v (s/parse-int-strict st))) (if (null v) dflt v)))
-
-;; Absolute value of f64.
-(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Converts JSON number (i64 or f64) to f64.
 (def- jnum ((v any)) -> f64

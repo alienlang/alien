@@ -19,6 +19,7 @@
 (import ml.lora :as lora)
 (import ml.hf_llama :as llama)
 (import ml.infer_model :as mdl)
+(import ml_llm_tensor_pure_helpers :only (bind-next map-vals-by-keys))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and tensor comparison helpers
@@ -98,22 +99,9 @@
     xs
     (list-drop (fx- n 1) (cdr xs))))
 
-;; Collects values from map m in the exact order of key list ks.
-(def map-vals-by-keys ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
-  (if (null ks)
-    nil
-    (cons (get m (car ks)) (map-vals-by-keys m (cdr ks)))))
-
-;; Accumulates parallel key and value lists into a string-keyed Tensor map.
-(def map-from-keys-vals-loop ((ks (list str)) (vs (list ten/Tensor))
-                              (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null ks)
-    acc
-    (map-from-keys-vals-loop (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
-
 ;; Builds a string-keyed Tensor map from parallel key and value lists.
 (def map-from-keys-vals ((ks (list str)) (vs (list ten/Tensor))) -> (map str ten/Tensor)
-  (map-from-keys-vals-loop ks vs (map)))
+  (bind-next ks vs (map)))
 
 ;; Uploads every Tensor in list ts to sess and returns the list of rt-backed Tensors.
 (def upload-list! ((sess rt/RtSession) (ts (list ten/Tensor))) -> (list ten/Tensor)

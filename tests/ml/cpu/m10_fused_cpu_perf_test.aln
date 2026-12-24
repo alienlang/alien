@@ -45,6 +45,7 @@
 (import ml.fuse_rt :as frt)
 (import ml.num :as num)
 (import ml.plan_opt_rt :as popt)
+(import ml_cpu_pure_helpers :only (trap-cflags trap-wrapper-src))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, formatting, and CLI argument parsing
@@ -1114,17 +1115,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 8: FE_INVALID / FE_OVERFLOW / FE_DIVBYZERO trapping daemons (GCC and Clang)
 ;; ---------------------------------------------------------------------------
-
-;; Flags of the trapping daemon build: the -O3 -march=native flags of rt-build-daemon.
-(def- trap-cflags () -> (list str)
-  (list "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
-
-;; The wrapper that enables the traps in main before the daemon starts.
-(def- trap-wrapper-src () -> str
-  (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
-       "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
-       "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
-       "    return rt_daemon_main(argc, argv);\n}\n"))
 
 ;; Keeps the C sources and headers of a directory listing.
 (def- c-h-names ((names (list str)) (acc (list str))) -> (list str)

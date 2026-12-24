@@ -20,14 +20,12 @@
 (import ml.llama3_serve :as l3)
 (import ml.llama3_qlora :as ql)
 (import ml_root_test_helpers :only (arg-or find-torch-python has-flag read-i32-list))
+(import ml_root_effect_helpers :only (check!))
+(import ml_root_pure_helpers :only (f64-lines))
 
 ;; Raises a labelled error when a result pair is not (ok . val).
 (def- must ((label str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat "FAILED [" label "]: " (str (cdr r))))))
-
-;; Raises unless cond is true; prints a PASS marker otherwise.
-(def- check! ((label str) (cond bool)) -> bool !io
-  (if cond (progn (print (cat "[PASS] " label)) t) (error (cat "FAILED [" label "]"))))
 
 ;; Dumps raw GPU bytes of slot h to path.
 (def- dump-slot! ((sess rt/RtSession) (h i64) (path str)) -> bool (!io !fs !net !try)
@@ -62,10 +60,6 @@
     (reverse acc)
     (let ((st (must "qlora step" (ql/qlora-step! sess tr lr))))
       (run-steps! sess tr (fx- n 1) lr (cons (car st) acc)))))
-
-;; Formats a list of f64 as newline-delimited text.
-(def- f64-lines ((xs (list f64)) (acc (list str))) -> str
-  (if (null xs) (string-join (reverse acc) "\n") (f64-lines (cdr xs) (cons (str (car xs)) acc))))
 
 ;; Returns t when every consecutive pair strictly decreases.
 (def- monotone-dec-p ((xs (list f64))) -> bool

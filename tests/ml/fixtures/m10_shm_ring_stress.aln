@@ -2,6 +2,7 @@
 ;;; for the v2 POSIX SHM SPSC ring (linked against thin m10_shm_ring_stress.c ABI bridge).
 
 (import str :as s)
+(import ml_fixtures_pure_helpers :only (parse-leading-u64))
 
 ;; Libc helpers
 (extern-c c-malloc "malloc" ((sz u64)) -> c-ptr)
@@ -220,15 +221,6 @@
         (if (fx< n 0) fails (run-pings c offs scenario (fx+ i 1) req-buf out-buf fails))
         (let ((f1 (chk fails (and (fx>= n 0) (equal txt (cat "OK " (str id) " PONG\n"))) "PING round trip")))
           (run-pings c offs scenario (fx+ i 1) req-buf out-buf f1))))))
-
-;; Parses leading unsigned decimal integer from s starting at idx.
-(def- parse-leading-u64 ((str-v str) (idx i64) (acc int)) -> int
-  (if (fx>= idx (len str-v))
-    acc
-    (let ((b (byte str-v idx)))
-      (if (and (fx>= b 48) (fx<= b 57))
-        (parse-leading-u64 str-v (fx+ idx 1) (+ (* acc 10) (fx- b 48)))
-        acc))))
 
 ;; Fills 16 deterministic bytes at up[12..28) for binary upload/download parity.
 (def- fill-up-bytes ((up int) (round i64) (k i64)) -> i64 !ffi

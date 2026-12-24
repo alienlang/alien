@@ -36,6 +36,8 @@
 (import ml.runtime :as rt)
 (import ml.recsys_serve :as rs)
 (import ml.serve_quant :as sq)
+(import ml_recsys_test_helpers :only (lcg))
+(import ml_recsys_pure_helpers :only (r16-reps sort-i64))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions
@@ -143,10 +145,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Deterministic generators
 ;; ---------------------------------------------------------------------------
-
-;; Advances a 31-bit LCG state.
-(def- lcg ((s i64)) -> i64
-  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
 
 ;; Picks a dense value covering signed zero, subnormals, huge and non-exact values from state s.
 (def- pick-f ((s i64)) -> f64
@@ -529,14 +527,6 @@
       (rep-loop f n)
       (time-samples f n (fx- k 1) (cons (fx/ (- (sys-time-ns) t0) n) acc)))))
 
-;; Insertion sort of a short i64 list.
-(def- sort-i64 ((xs (list i64))) -> (list i64)
-  (if (null xs) nil (insert-i64 (car xs) (sort-i64 (cdr xs)))))
-
-;; Inserts v into ascending xs.
-(def- insert-i64 ((v i64) (xs (list i64))) -> (list i64)
-  (cond ((null xs) (list v)) ((fx<= v (car xs)) (cons v xs)) (t (cons (car xs) (insert-i64 v (cdr xs))))))
-
 ;; Builds the benchmark's deterministic 26-table DLRM request of b items (bench_serve_v2 formula).
 (def- bench-req ((b i64)) -> rs/PredictRequest
   (rs/make-predictrequest (bench-items 0 b nil) ""))
@@ -917,7 +907,7 @@
                         (bads (bad-bodies (rs/encode-predict-binary r2 4 3) 24 9001 nil))
                         (rbad (run-probe! probe (append (list sport "seq" "application/x-alien-recsys") (write-bodies! tmpdir "bad" bads 0 nil))))
                         (_bad (check-bad-bodies rbad bads))
-                        (burst (write-bodies! tmpdir "burst" (repeat-str (rs/encode-predict-binary r2 4 3) 24 nil) 0 nil))
+                        (burst (write-bodies! tmpdir "burst" (r16-reps (rs/encode-predict-binary r2 4 3) 24 nil) 0 nil))
                         (rl-file (sh/path-join tmpdir "reload.json"))
                         (_rl (write-file rl-file (cat "{\"bundle_dir\":\"" d3 "\"}")))
                         (bp (proc-spawn (append (list probe sport "par" "application/x-alien-recsys") burst)))
@@ -944,10 +934,6 @@
         (print "[PASS] Gate 8: live server binary passthrough == JSON logits, 24 mutated bodies get decode's exact 400 messages, 24 binary requests across a 4->3 dense reload answer only 200/400, post-reload stale 400 / fresh 200")
         t)
       (error (cat "gate8 failed: " (str (at tr 1)))))))
-
-;; Repeats s n times.
-(def- repeat-str ((s str) (n i64) (acc (list str))) -> (list str)
-  (if (fx<= n 0) acc (repeat-str s (fx- n 1) (cons s acc))))
 
 ;; Reads every stdout line of a spawned process.
 (def- proc-read-all ((ph i64) (acc (list str))) -> (list str) !exec

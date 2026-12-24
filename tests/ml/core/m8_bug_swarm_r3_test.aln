@@ -30,6 +30,7 @@
 (import ml.fuse_rt :as frt)
 (import ml.hf_llama :as llama)
 (import ml.bpe :as bpe)
+(import ml_core_pure_helpers :only (repeat-str replace-nth-f64))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and test utilities
@@ -473,12 +474,6 @@
            (g (f64/ (f64- lp lm) (f64* 2.0 eps))))
       (fd-grad-1d-loop f xs (fx+ i 1) n eps (cons g acc)))))
 
-;; Replaces element at index idx in a list of f64.
-(def- replace-nth-f64 ((xs (list f64)) (idx i64) (val f64)) -> (list f64)
-  (if (fx= idx 0)
-    (cons val (cdr xs))
-    (cons (car xs) (replace-nth-f64 (cdr xs) (fx- idx 1) val))))
-
 ;; Tests silu/gelu +/-Inf VJP limits and finite-diff gradcheck for t-rope-offset, t-silu, t-rmsnorm, t-concat.
 (def- test-autograd-edges! () -> any !io
   ;; 4a. silu & gelu VJPs at -Inf and +Inf must yield exact limits (0.0 and 1.0), not NaN, while preserving NaN.
@@ -532,12 +527,6 @@
     (let ((k (car ks)))
       (cast-param-map (cdr ks) params dt
                       (put acc k (ten/ml-eval-pure (ops/t-cast (get params k) dt)))))))
-
-;; Repeats string s k times.
-(def- repeat-str ((s str) (k i64) (acc (list str))) -> str
-  (if (fx<= k 0)
-    (string-join acc "")
-    (repeat-str s (fx- k 1) (cons s acc))))
 
 ;; Tests Llama-3 f16/bf16 RoPE with rope-theta=500000, flash_attn dim guards, and bpe edge-cache cases.
 (def- test-llama-flash-bpe! () -> any (!io !try)

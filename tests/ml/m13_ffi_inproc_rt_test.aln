@@ -46,6 +46,7 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import cuda_ctx_mock_fixture :as cm)
+(import ml_root_pure_helpers :only (has-flag? strict-flags))
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -54,11 +55,6 @@
 ;; Unwraps a runtime result or reports its error.
 (def- ok ((label str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
-
-;; Strict warning flags and floating-point flags shared by every build (they match rt-build-daemon,
-;; so library results are bit-identical to the daemon's).
-(def- strict-flags () -> (list str)
-  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
 
 ;; Link libraries shared by every build.
 (def- link-flags () -> (list str)
@@ -174,7 +170,6 @@
      (let ((v (speedup-x100 (car lines))))
        (min-speedup (cdr lines) key (if (or (fx< acc 0) (fx< v acc)) v acc))))
     (t (min-speedup (cdr lines) key acc))))
-
 
 ;; Source of the Alien driver that links libalien_ml_rt.so through lib/ml/runtime_ffi.aln (`extern-c`).
 ;; It stays quoted data so the reader validates it without string escaping; m13 prints it to a temp file
@@ -1206,13 +1201,6 @@ sys.exit(1 if fails else 0)
                     " via " py))
         (cons (if good 0 1) no-torch)))))
 
-;; Returns t when flag appears in argv.
-(def- argv-has ((argv (list str)) (flag str)) -> bool
-  (cond
-    ((null argv) nil)
-    ((equal (car argv) flag) t)
-    (t (argv-has (cdr argv) flag))))
-
 ;; Fast read-only self-check of relay and report-selftest-result across PASS, partial SKIP (stdout+stderr),
 ;; full SKIP, and FAIL so parent runners (run_ml_tests.aln) can regression-test leading [SKIP] tallying.
 (def- run-relay-self-check () -> any !io
@@ -1234,7 +1222,7 @@ sys.exit(1 if fails else 0)
 
 ;; Builds everything, runs the three gates, and fails on any mismatch, leak, or broken build.
 (def xa-cli-main () -> any (!io !fs !fs-ro !net !exec !actors !try)
-  (if (argv-has (sys-argv) "--self-check-relay")
+  (if (has-flag? (sys-argv) "--self-check-relay")
     (run-relay-self-check)
     (let* ((_root (check "run from the repo root (ext/ml/alien_ml_rt_lib.c not found)" (sh/file-p "ext/ml/alien_ml_rt_lib.c")))
          (_alien (check "build/alien not found (run make first)" (sh/file-p "build/alien")))

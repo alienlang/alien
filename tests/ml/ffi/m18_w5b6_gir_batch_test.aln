@@ -18,15 +18,11 @@
 (import str :as s)
 (import ptx_emit_cabi :as cg)
 (import ml_ffi_test_helpers :only (all-entries-seen? classify-arch-probe find-ptxas has? strip-info-prefix))
+(import ml_ffi_pure_helpers :only (count-sub-go entry-block find-c-str-end skip-ws))
 
 ;; Aborts with a tagged diagnostic if ok is nil.
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w5b6_gir_batch_test: " label))))
-
-;; Counts non-overlapping occurrences of needle in hay at or after pos.
-(def- count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((j (string-find hay needle pos)))
-    (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
 
 ;; Splits text on LF bytes in O(N) without quadratic concatenation.
 (def- split-nl-loop ((txt str) (i i64) (acc (list str))) -> (list str)
@@ -59,16 +55,6 @@
             ((fx= nx 92) (unesc-c-str! hdr (fx+ i 2) end (strbuf-push-byte! sb 92)))
             (t (unesc-c-str! hdr (fx+ i 2) end (strbuf-push-byte! sb nx)))))
         (unesc-c-str! hdr (fx+ i 1) end (strbuf-push-byte! sb b))))))
-
-;; Finds the closing unescaped quote of a C string literal starting at i (after opening quote).
-(def- find-c-str-end ((hdr str) (i i64) (n i64)) -> i64
-  (if (fx>= i n)
-    n
-    (let ((b (byte hdr i)))
-      (cond
-        ((fx= b 92) (find-c-str-end hdr (fx+ i 2) n))
-        ((fx= b 34) i)
-        (t (find-c-str-end hdr (fx+ i 1) n))))))
 
 ;; Extracts concatenated C string literals of static const char arr[] = ... ; in O(N).
 (def- extract-c-arr-loop ((hdr str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -137,15 +123,6 @@
     t
     (and (check-source-hygiene-one (car files))
          (check-gate1-sources (cdr files)))))
-
-;; Advances past ASCII whitespace bytes in s starting at i.
-(def- skip-ws ((s str) (i i64) (n i64)) -> i64
-  (if (fx>= i n)
-    i
-    (let ((b (byte s i)))
-      (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
-        (skip-ws s (fx+ i 1) n)
-        i))))
 
 ;; Advances past identifier bytes [A-Za-z0-9_.] in s starting at i.
 (def- scan-ident ((s str) (i i64) (n i64)) -> i64
@@ -425,23 +402,11 @@
                    (check-ptxas-log-zero-spill log exp-names))
            (progn (print (cat "[PASS] ptxas -arch=" arch " -O3 --verbose " tag " (" (str n) " bound entries, 0 stack, 0 spills)")) t)))))
 
-;; Counts non-overlapping occurrences of needle in hay from pos.
-(def- count-sub-go ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub-go hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
-;; Extracts one .visible .entry block for kname from module ptx.
-(def- entry-body ((ptx str) (kname str)) -> str
-  (let ((i (string-find ptx (cat ".visible .entry " kname "(") 0)))
-    (if (fx< i 0) ""
-      (let ((nx (string-find ptx ".visible .entry " (fx+ i 16))))
-        (sub ptx i (if (fx< nx 0) (len ptx) nx))))))
-
 ;; Checks exact per-entry bar.red.or.pred & ld.volatile.shared.u16 counts across all 7 embed entries.
 (def- check-embed-bar-counts ((pemb str) (specs (list any))) -> bool
   (if (null specs)
     t
-    (let* ((sp (car specs)) (nm (nth 0 sp)) (b (entry-body pemb nm)))
+    (let* ((sp (car specs)) (nm (nth 0 sp)) (b (entry-block pemb nm)))
       (and (fx> (len b) 0)
            (fx= (count-sub-go b "bar.red.or.pred" 0 0) (nth 1 sp))
            (fx= (count-sub-go b "ld.volatile.shared.u16" 0 0) (nth 2 sp))
@@ -471,7 +436,7 @@
 (def- check-sm80-interleaved-all ((p80 str) (specs (list any))) -> bool
   (if (null specs)
     t
-    (let* ((sp (car specs)) (nm (nth 0 sp)) (b (entry-body p80 nm))
+    (let* ((sp (car specs)) (nm (nth 0 sp)) (b (entry-block p80 nm))
            (stride (nth 1 sp)) (max-off (nth 2 sp))
            (exp-st (fx* 2 (fx+ (fx/ max-off stride) 1)))
            (stride-s (cat ", " (str stride) ";"))

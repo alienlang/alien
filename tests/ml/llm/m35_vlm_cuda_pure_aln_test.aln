@@ -23,7 +23,7 @@
 
 (import sh :as sh)
 (import str :as s)
-(import ml_llm_test_helpers :only (has? resolve-tool))
+(import ml_llm_test_helpers :only (count-sub has? resolve-tool))
 
 ;; Fails immediately with msg when cond-val is nil.
 (def- check! ((msg str) (cond-val bool)) -> bool !io
@@ -36,11 +36,6 @@
       (check! (cat "missing .visible .entry " (car names))
               (has? ptx (cat ".visible .entry " (car names) "(")))
       (check-entries ptx (cdr names)))))
-
-;; Counts non-overlapping occurrences of needle in text.
-(def- count-sub ((text str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find text needle pos)))
-    (if (fx< idx 0) acc (count-sub text needle (fx+ idx (len needle)) (fx+ acc 1)))))
 
 ;; Checks --caps none --check-only on every module path in files.
 (def- check-caps-none ((alien str) (files (list str))) -> bool (!io !fs-ro !exec)

@@ -29,6 +29,7 @@
 (import ml.runtime_build :as rb)
 (import str :as s)
 (import ml.safetensors :as st)
+(import ml_cpu_pure_helpers :only (present))
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -41,13 +42,6 @@
 ;; Sums a list of failure counts.
 (def- total ((xs (list i64)) (acc i64)) -> i64
   (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
-
-;; Collects the non-empty compiler paths among xs.
-(def- present ((xs (list (? str))) (acc (list str))) -> (list str)
-  (cond
-    ((null xs) (reverse acc))
-    ((and (stringp (car xs)) (fx> (len (car xs)) 0)) (present (cdr xs) (cons (str (car xs)) acc)))
-    (t (present (cdr xs) acc))))
 
 ;; Prints each line of lines with the prefix.
 (def- relay-lines ((pfx str) (lines (list str))) -> bool !io

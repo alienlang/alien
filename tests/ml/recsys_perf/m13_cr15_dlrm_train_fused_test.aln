@@ -37,6 +37,10 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_common_pure_helpers :only (gen-f32 gen-targets))
+(import ml_recsys_perf_math_pure_helpers :only (my-sqrt rel-l2-f32 rel-l2-f64))
+(import ml_recsys_perf_pure_helpers :only (dummy-refs ref-dot))
+(import ml_recsys_perf_str_pure_helpers :only (g-val))
 
 ;; Aborts the test with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -46,39 +50,6 @@
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr15_dlrm_train_fused_test " label ": " (format-sexp r)))))
-
-;; Generates n deterministic f32 values in (-scale, scale).
-(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (mh/fill-f32! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 19)) scale))
-
-;; Generates n deterministic binary targets (0.0 or 1.0) in f32-vec.
-(def- fill-bin! ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (mh/lcg seed))
-           ((v1 !f32-vec) (put v i (if (fx= (fxand (fxshr nx 4) 1) 1) 1.0 0.0))))
-      (fill-bin! v1 (fx+ i 1) n nx))))
-
-;; Generates n deterministic 0/1 targets.
-(def- gen-targets ((n i64) (seed i64)) -> f32-vec
-  (fill-bin! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 31))))
-
-;; Positive f64 square root via ml.math_pure/rsqrt.
-(def- my-sqrt ((x f64)) -> f64
-  (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
-
-;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
-(def- rel-l2-f64 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
-  (if (fx>= i n)
-    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
-    (let* ((rv (at ref i)) (diff (f64- (at a i) rv)))
-      (rel-l2-f64 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
-
-;; Relative L2 error between two f32-vecs over [0, n).
-(def- rel-l2-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
-  (if (fx>= i n)
-    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
-    (let* ((bv (at b i)) (diff (f64- (at a i) bv)))
-      (rel-l2-f32 a b (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* bv bv))))))
 
 ;; Tolerance by dtype for training gradient parity.
 (def- dt-tol ((d sym)) -> f64
@@ -105,10 +76,6 @@
     (check (cat "--caps none check-only failed (kernels): " (at r2 2)) (fx= (at r2 0) 0))
     (print "[PASS] Gate 1a: ml.cuda_dlrm_train_fused + ml.cuda_dlrm_train_kernels --caps none, 0 !dyn, 0 bra.uni")
     t))
-
-;; Populates dummy "h:1" refs for every key.
-(def- dummy-refs ((ks (list str)) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (dummy-refs (cdr ks) (put acc (car ks) "h:1"))))
 
 ;; Populates dummy kernel ids 1..N for a spec list.
 (def- dummy-kids ((ks (list dt/DlrmTrainKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
@@ -265,11 +232,6 @@
 (def- f32->f64-loop ((dst !f64-vec) (src f32-vec) (i i64) (n i64)) -> !f64-vec
   (if (fx>= i n) dst
     (let (((d1 !f64-vec) (put dst i (at src i)))) (f32->f64-loop d1 src (fx+ i 1) n))))
-
-;; FP64 dot product of a[oa..oa+k) and b[ob..ob+k).
-(def- ref-dot ((a f64-vec) (oa i64) (b f64-vec) (ob i64) (i i64) (k i64) (acc f64)) -> f64
-  (if (fx>= i k) acc
-    (ref-dot a oa b ob (fx+ i 1) k (f64+ acc (f64* (at a (fx+ oa i)) (at b (fx+ ob i)))))))
 
 ;; FP64 forward linear + bias + optional ReLU: Y[b, n] = act(X[b, k] @ W[n, k]^T + bias[n]).
 (def- ref-lin-fwd ((x f64-vec) (w f64-vec) (bias f64-vec) (b i64) (k i64) (n i64) (relu bool)) -> f64-vec
@@ -1267,10 +1229,6 @@
     (check "ptxi di-bwd d_emb" (not (f64> (ptxi-max-diff (sim/buf-f32-to-list (get b1 "d_emb"))
                                                          (f64v->ls ref-demb 0 (fx* b (fx* nt d)) nil) 0.0) 1e-5)))
     t))
-
-;; Value of operand x in guard state m (register or unsigned decimal immediate).
-(def- g-val ((m (map str i64)) (x str)) -> i64
-  (if (fx= (byte x 0) 37) (get-or m x 0) (s/parse-int-strict x)))
 
 ;; Evaluates one instruction of a DLRM training kernel launch guard prefix.
 (def- g-step ((m (map str i64)) (env (map str i64)) (op str) (a (list str))) -> (map str i64)

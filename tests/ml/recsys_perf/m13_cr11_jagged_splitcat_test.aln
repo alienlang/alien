@@ -27,6 +27,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_pure_helpers :only (all-eq max-rel-n sum-i64 tol-bmm u16-at))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -42,31 +43,6 @@
 (def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
   (mh/rnd-fill! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 17)) scale))
 
-;; Sums a list of i64 values.
-(def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
-  (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
-
-;; Largest relative error |a[i] - b[i]| / max(1, |b[i]|) over [0, n); 1e30 on NaN.
-(def- max-rel-n ((a f32-vec) (b f32-vec) (n i64) (i i64) (m f64)) -> f64
-  (if (fx>= i n)
-    m
-    (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d (f64- x y))
-           (ad (if (f64< d 0.0) (f64- 0.0 d) d))
-           (ay (if (f64< y 0.0) (f64- 0.0 y) y))
-           (r (f64/ ad (if (f64> ay 1.0) ay 1.0))))
-      (max-rel-n a b n (fx+ i 1)
-                 (if (or (f64> r m) (not (f64= r r))) (if (f64= r r) r 1.0e30) m)))))
-
-;; Little-endian 16-bit element i of raw bytes.
-(def- u16-at ((b str) (i i64)) -> i64
-  (fxor (byte b (fx* i 2)) (fxshl (byte b (fx+ (fx* i 2) 1)) 8)))
-
-;; True iff every 16-bit element in [i, n) of raw bytes equals pattern pat.
-(def- all-u16-eq ((b str) (i i64) (n i64) (pat i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((fx= (u16-at b i) pat) (all-u16-eq b (fx+ i 1) n pat))
-        (t nil)))
-
 ;; Verifies canary sentinel (7.0) preservation on [n, n + extra) for a 16-bit output buffer.
 (def- check-canary! ((sess rt/RtSession) (dt sym) (raw str) (n i64) (extra i64) (label str)) -> bool
   (!io !fs !fs-ro !net !try)
@@ -77,11 +53,7 @@
            (pat (u16-at b7 0)))
       (rt/rt-free sess h7)
       (check (cat label ": canary sentinel past n=" (str n) " overwritten")
-             (all-u16-eq raw n (fx+ n extra) pat)))))
-
-;; Tolerance of an output dtype against the FP64 reference.
-(def- tol-bmm ((dt sym)) -> f64
-  (cond ((eq dt 'bf16) 2.5e-2) ((eq dt 'f16) 5.0e-3) (t 2.0e-4)))
+             (all-eq raw n (fx+ n extra) pat)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: pure --caps none, fail-closed guards, and ptxas -v certification

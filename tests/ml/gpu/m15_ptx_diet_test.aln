@@ -21,6 +21,7 @@
 (import testkit :as tk)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import ml_gpu_pure_helpers :only (take-k))
 
 ;; Asserts ok or fails the suite with label.
 (def- check! ((lbl str) (ok bool)) -> bool !io
@@ -240,10 +241,6 @@
 ;; Names of (size . name) pairs.
 (def- map-names ((xs (list any)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (map-names (cdr xs) (cons (cdr (car xs)) acc))))
-
-;; First k elements.
-(def- take-k ((xs (list str)) (k i64) (acc (list str))) -> (list str)
-  (if (or (null xs) (fx<= k 0)) (reverse acc) (take-k (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
 ;; Copies NAME.ptx / NAME.ptxz of names from src to dst and writes dst/list.txt.
 (def- copy-corpus ((src str) (dst str) (names (list str))) -> bool (!fs !fs-ro)

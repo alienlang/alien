@@ -35,6 +35,7 @@
 (import ml.llm_pretrain_4gpu :as pt)
 (import ml.fsdp2_8gpu :as f2)
 (import ml.elastic_ft_8gpu :as eft)
+(import ml_core_pure_helpers :only (cli-flag-or cli-has))
 
 ;; ---------------------------------------------------------------------------
 ;; Small helpers
@@ -53,17 +54,6 @@
   (check! label ok-p)
   (print-err (cat "  [PASS] " label))
   t)
-
-;; Value following flag in args, or dflt.
-(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
-  (cond
-    ((or (null args) (null (cdr args))) dflt)
-    ((equal (car args) flag) (car (cdr args)))
-    (t (cli-get (cdr args) flag dflt))))
-
-;; True when flag occurs in args.
-(def- cli-has ((args (list str)) (flag str)) -> bool
-  (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
 
 ;; Absolute value of an f64.
 (def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -760,7 +750,7 @@
 ;; Entry: every section on CUDA device 0 (or [SKIP-SUITE] without one); --quick sections 1-2, --bench timings.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (rt-flag (cli-get args "--rt" ""))
+         (rt-flag (cli-flag-or args "--rt" ""))
          (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
          (rt-bin (cond ((fx> (len rt-flag) 0) rt-flag)
                        ((and (stringp rt-env) (fx> (len rt-env) 0)) rt-env)

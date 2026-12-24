@@ -31,6 +31,7 @@
 (import ml.fuse :as fu)
 (import ml.fuse_rt :as frt)
 (import ml_core_test_helpers :only (assert-true f64-abs-diff to-f64))
+(import ml_core_pure_helpers :only (list->f32-vec))
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Shared assertion, numeric, and tool-resolution helpers
@@ -155,18 +156,6 @@
 ;; Converts a vector to a list.
 (def vec-to-list (v)
   (vec-to-list-loop v (fx- (len v) 1) nil))
-
-;; Populates an f32-vec from a list of f64 values.
-(def list->f32-vec-loop ((xs (list f64)) (out !f32-vec) (i i64)) -> f32-vec
-  (if (null xs)
-    out
-    (let (((out1 !f32-vec) (put out i (car xs))))
-      (list->f32-vec-loop (cdr xs) out1 (fx+ i 1)))))
-
-;; Converts a list of f64 values into an f32-vec.
-(def list->f32-vec ((xs (list f64))) -> f32-vec
-  (let (((out !f32-vec) (f32-vec-make (len xs) 0.0)))
-    (list->f32-vec-loop xs out 0)))
 
 ;; Populates a persistent vector from a list of f32-rounded values.
 (def list->f32-pvec-loop (xs pv)

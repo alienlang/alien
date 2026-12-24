@@ -12,19 +12,11 @@
 (import ml.cuda_hopper_sm90a_isa :as h90)
 (import ml.math_pure :as mp)
 (import sh :as sh)
-
-;; True when needle occurs in hay.
-(def- has? ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
+(import ml_gpu_pure_helpers :only (count-occ has?))
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m30_hopper_sm90a_pure_aln_test: " label))))
-
-;; Counts non-overlapping occurrences of needle in hay at or after i.
-(def- count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find hay needle i)))
-    (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
 
 ;; Verifies direct ml.cuda_hopper_sm90a_isa primitive emitters.
 (def- check-isa-primitives () -> bool

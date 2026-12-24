@@ -18,6 +18,7 @@
 (import ml.runtime :as rt)
 (import ml.exec_rt :as ex)
 (import ml.fuse_rt :as frt)
+(import ml_recsys_test_helpers :only (f64-abs zip-map))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and deterministic data
@@ -55,10 +56,6 @@
 ;; Converts a number to f64.
 (def num-to-f64 (v)
   (if (f64p v) v (f64 v)))
-
-;; Returns |x| for an f64.
-(def f64-abs (x)
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Folds (max |a-b|, max |b|) over two equal-length lists.
 (def diff-stats-loop (xs ys md mr)
@@ -915,10 +912,6 @@
 ;; ---------------------------------------------------------------------------
 ;; T6: ml-compile-fast PLAN_RUN inference + value-and-grad + AdamW step on the jagged fast path
 ;; ---------------------------------------------------------------------------
-
-;; Zips keys with tensors into a map.
-(def zip-map (ks vs acc)
-  (if (null ks) acc (zip-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
 
 ;; Collects map values for keys ks in order.
 (def map-vals (m ks acc)

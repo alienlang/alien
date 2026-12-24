@@ -18,6 +18,7 @@
 (import ml.exec_rt :as xrt)
 (import ml.cuda_optim :as copt)
 (import ml_gpu_test_helpers :only (abs-f64 ok!))
+(import ml_gpu_pure_helpers :only (f32-vec->list-loop f64-sum-l))
 
 ;; Asserts a boolean predicate with a diagnostic label.
 (def- check! ((name str) (cond bool)) -> bool
@@ -71,10 +72,6 @@
 (def- const-f32-vec ((n i64) (val f64)) -> f32-vec
   (f32-vec-make n val))
 
-;; Converts an f32-vec to a list of f64.
-(def- f32v->list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0) acc (f32v->list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
-
 ;; Uploads an f32-vec directly to the runtime and returns its handle.
 (def- up-f32v! ((sess rt/RtSession) (v f32-vec)) -> i64 (!io !fs !net !try)
   (ok! "upload-f32" (rt/rt-upload-f32 sess v)))
@@ -82,7 +79,7 @@
 ;; Downloads an f32 handle as a list of f64.
 (def- dl-f32-list! ((sess rt/RtSession) (h i64)) -> (list f64) (!io !fs-ro !net !try)
   (let ((v (ok! "download-f32" (rt/rt-download-f32 sess h))))
-    (f32v->list v (fx- (f32-vec-len v) 1) nil)))
+    (f32-vec->list-loop v (fx- (f32-vec-len v) 1) nil)))
 
 ;; Frees a list of handles.
 (def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
@@ -555,10 +552,6 @@
 ;; Test 4: R2 regressions (K=1, eager-after-capture, PLAN_CG_PATCH guard, LN bwd)
 ;; ---------------------------------------------------------------------------
 
-;; Sums a list of f64 values.
-(def- f64-sum-l ((xs (list f64)) (acc f64)) -> f64
-  (if (null xs) acc (f64-sum-l (cdr xs) (f64+ acc (car xs)))))
-
 ;; Computes the dot product of two f64 lists.
 (def- f64-dot-l ((as (list f64)) (bs (list f64)) (acc f64)) -> f64
   (if (or (null as) (null bs)) acc (f64-dot-l (cdr as) (cdr bs) (f64+ acc (f64* (car as) (car bs))))))
@@ -645,7 +638,7 @@
          (got-dx (dl-f32-list! sess (ten/tensor-rt-handle (at outs 0))))
          (got-dg (dl-f32-list! sess (ten/tensor-rt-handle (at outs 1))))
          (got-db (dl-f32-list! sess (ten/tensor-rt-handle (at outs 2))))
-         (z (f32v->list (const-f32-vec cols 0.0) (fx- cols 1) nil))
+         (z (f32-vec->list-loop (const-f32-vec cols 0.0) (fx- cols 1) nil))
          (ref (ln-bwd-multi-ref (dl-f32-list! sess xh) (dl-f32-list! sess gh)
                                 (dl-f32-list! sess dyh) rows cols eps nil z z))
          (ddx (max-diff-loop got-dx (at ref 0) 0.0))

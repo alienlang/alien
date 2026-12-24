@@ -1,0 +1,24 @@
+;; ML gpu tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_gpu_bin_codec_pure_helpers
+  (export
+    bit-eq-f32-lp f32-bit-diffs round-f32)
+
+  (import ml.bin_codec :as bc)
+
+  ;; Check bit-exact f32-vec equality across all elements.
+  (def bit-eq-f32-lp ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (bc/f32-to-bits (f32-vec-ref a i)) (bc/f32-to-bits (f32-vec-ref b i)))
+       (bit-eq-f32-lp a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; Counts bitwise IEEE-754 f32 diffs between two f32-vecs.
+  (def f32-bit-diffs ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((ba (bc/f32-to-bits (f32-vec-ref a i))) (bb (bc/f32-to-bits (f32-vec-ref b i))))
+        (f32-bit-diffs a b (fx+ i 1) n (if (fx= ba bb) acc (fx+ acc 1))))))
+
+  ;; Round f64 to IEEE f32 via bit round-trip.
+  (def round-f32 ((x f64)) -> f64
+    (bc/bits-to-f32 (bc/f32-to-bits x))))

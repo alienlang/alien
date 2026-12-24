@@ -7,6 +7,10 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.bin_codec :as bc)
+(import ml_ffi_test_helpers :only (has?))
+(import ml_ffi_bin_codec_pure_helpers :only (ref-bf16-to-f32))
+(import ml_ffi_effect_helpers :only (put-u16-le! put-u32-le! write-i64-list!))
+(import ml_ffi_pure_helpers :only (dt-bf16 dt-f16 dt-f32 dt-i32 rt-ok))
 
 ;; ---------------------------------------------------------------------------
 ;; C ABI imports (libalien_ml_rt.so + libmock_cublas.so + POSIX helpers)
@@ -45,12 +49,6 @@
 ;; Constants, IEEE-754 FP16 / BF16 / FP32 reference helpers
 ;; ---------------------------------------------------------------------------
 
-(def- rt-ok () -> i64 0)
-(def- dt-f32 () -> i64 0)
-(def- dt-i32 () -> i64 2)
-(def- dt-f16 () -> i64 7)
-(def- dt-bf16 () -> i64 8)
-
 (def- dt-name ((dt i64)) -> str
   (cond ((fx= dt 0) "f32") ((fx= dt 8) "bf16") ((fx= dt 7) "f16") (t "unknown")))
 
@@ -62,20 +60,6 @@
 
 (def- check! ((msg str) (ok bool)) -> bool (!io !ffi)
   (if ok t (error (cat "FAIL: " msg " (last_error=" (last-err) ")"))))
-
-(def- has? ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
-
-(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
-  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
-  t)
-
-(def- put-u16-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  t)
 
 (def- f16-subnorm-loop ((mant i64) (e i64)) -> (pair i64 i64)
   (if (not (fx= (fxand mant 1024) 0))
@@ -127,9 +111,6 @@
                    (rem (fxand sig24 (fx- (fxshl 1 sh) 1)))
                    (q (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
               (fxor sign16 q)))))))))
-
-(def- ref-bf16-to-f32 ((b i64)) -> f64
-  (bc/bits-to-f32 (fxshl (fxand b 65535) 16)))
 
 (def- ref-f32-to-bf16 ((f f64)) -> i64
   (let ((u (bc/f32-to-bits f)))
@@ -283,11 +264,6 @@
   (if (null hs)
     t
     (progn (check! "alien_ml_ffi_free" (fx= (c-ffi-free st (car hs)) (rt-ok))) (free-list! st (cdr hs)))))
-
-(def- write-i64-list! ((buf i64) (xs (list i64)) (i i64)) -> bool !ffi
-  (if (null xs)
-    t
-    (progn (ffi-write-i64 buf (fx* i 8) (car xs)) (write-i64-list! buf (cdr xs) (fx+ i 1)))))
 
 (def- plan-run-1! ((st i64) (pid i64) (in-hs (list i64))) -> i64 (!io !ffi)
   (let* ((nin (len in-hs))

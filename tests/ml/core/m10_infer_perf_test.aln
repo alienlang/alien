@@ -52,6 +52,7 @@
 (import ml.infer_model :as mdl)
 (import ml.infer_engine :as eng)
 (import ml.kv_pager :as kp)
+(import ml_core_pure_helpers :only (f32v->list iota max-abs-diff repeat-bt repeat-int slot-pairs))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and small helpers
@@ -95,17 +96,6 @@
 (def- argmax-rows ((rows (list (list f64)))) -> (list i64)
   (if (null rows) nil
     (cons (first-argmax (cdr (car rows)) 1 0 (car (car rows))) (argmax-rows (cdr rows)))))
-
-;; Returns the largest absolute elementwise difference of two equal-length f32 lists.
-(def- max-abs-diff ((a (list f64)) (b (list f64)) (best f64)) -> f64
-  (if (or (null a) (null b)) best
-    (let* ((d (f64- (car a) (car b)))
-           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
-      (max-abs-diff (cdr a) (cdr b) (if (f64> ad best) ad best)))))
-
-;; Converts an f32-vec into a list of f64.
-(def- f32v->list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0) acc (f32v->list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
 
 ;; ---------------------------------------------------------------------------
 ;; Model fixtures (the bench_infer.aln 2-layer Llama)
@@ -156,23 +146,6 @@
                                  nil 0 slots toks poss q-lens seq-lens bts 4 nil)
       (mdl/infer-ragged-forward-plan! sess mw plan (eng/inferengine-k-pools e) (eng/inferengine-v-pools e)
                                       nil 0 slots toks poss q-lens seq-lens bts 4 nil greedy rows))))
-
-;; Returns (start start+1 ... start+n-1).
-(def- iota ((start i64) (n i64)) -> (list i64)
-  (if (fx<= n 0) nil (cons start (iota (fx+ start 1) (fx- n 1)))))
-
-;; Returns n copies of v.
-(def- repeat-int ((v i64) (n i64)) -> (list i64)
-  (if (fx<= n 0) nil (cons v (repeat-int v (fx- n 1)))))
-
-;; Concatenates n copies of bt.
-(def- repeat-bt ((bt (list i64)) (n i64)) -> (list i64)
-  (if (fx<= n 0) nil (append bt (repeat-bt bt (fx- n 1)))))
-
-;; Flattens positions into (block offset) slot pairs for block size 4 and blocks 0, 1, 2.
-(def- slot-pairs ((poss (list i64))) -> (list i64)
-  (if (null poss) nil
-    (cons (fx/ (car poss) 4) (cons (fxmod (car poss) 4) (slot-pairs (cdr poss))))))
 
 ;; Decodes toks one position at a time from start, collecting each step's logits row.
 (def- seq-decode! ((sess rt/RtSession) (e eng/InferEngine) (plan any) (toks (list i64)) (pos i64)

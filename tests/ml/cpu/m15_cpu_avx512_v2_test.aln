@@ -19,10 +19,7 @@
 (import str :as s)
 (import sh :as sh)
 (import ml.runtime :as rt)
-
-;; Formats h as "h:<n>" for daemon op strings.
-(def- href ((h i64)) -> str
-  (cat "h:" (str h)))
+(import ml_cpu_pure_helpers :only (href))
 
 ;; Unwraps an (ok . val) result or aborts with context label.
 (def- ok! ((label str) (res (pair sym any))) -> any !try
@@ -210,7 +207,6 @@
              (_f4 (free-hs! sess (list q4-raw q4w q4s hw)))
              (_ah (check-zero! "qdecode_tiles" sess)))
         t))))
-
 
 ;; ---------------------------------------------------------------------------
 ;; Test 3: BF16 packed GEMM accuracy

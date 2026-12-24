@@ -35,6 +35,7 @@
 (import ml.hf_llama :as llama)
 (import ml.infer_model :as mdl)
 (import ml.infer_engine :as eng)
+(import ml_core_pure_helpers :only (det-zero iota repeat-bt repeat-int replace-nth-f64 slot-pairs))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and small helpers
@@ -70,40 +71,15 @@
 (def- greedy-cfg () -> samp/SamplingConfig
   (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 (list 255) nil))
 
-;; Returns (start start+1 ... start+n-1).
-(def- iota ((start i64) (n i64)) -> (list i64)
-  (if (fx<= n 0) nil (cons start (iota (fx+ start 1) (fx- n 1)))))
-
-;; Returns n copies of v.
-(def- repeat-int ((v i64) (n i64)) -> (list i64)
-  (if (fx<= n 0) nil (cons v (repeat-int v (fx- n 1)))))
-
-;; Concatenates n copies of bt.
-(def- repeat-bt ((bt (list i64)) (n i64)) -> (list i64)
-  (if (fx<= n 0) nil (append bt (repeat-bt bt (fx- n 1)))))
-
-;; Flattens positions into (block offset) slot pairs for block size 4 and blocks 0, 1, 2.
-(def- slot-pairs ((poss (list i64))) -> (list i64)
-  (if (null poss) nil
-    (cons (fx/ (car poss) 4) (cons (fxmod (car poss) 4) (slot-pairs (cdr poss))))))
-
-;; Returns a list of n zeros.
-(def- zeros ((n i64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0.0 acc))))
-
-;; Returns xs with index i set to v.
-(def- set-nth ((xs (list f64)) (i i64) (v f64)) -> (list f64)
-  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (set-nth (cdr xs) (fx- i 1) v))))
-
 ;; Applies (row col value) entries to a row-major list with cols columns.
 (def- sparse-fill ((xs (list f64)) (cols i64) (entries (list any))) -> (list f64)
   (if (null entries) xs
     (let ((en (car entries)))
-      (sparse-fill (set-nth xs (fx+ (fx* (nth 0 en) cols) (nth 1 en)) (nth 2 en)) cols (cdr entries)))))
+      (sparse-fill (replace-nth-f64 xs (fx+ (fx* (nth 0 en) cols) (nth 1 en)) (nth 2 en)) cols (cdr entries)))))
 
 ;; Builds a [rows, cols] f32 matrix of zeros with the given (row col value) entries.
 (def- sparse-mat ((rows i64) (cols i64) (entries (list any))) -> ten/Tensor
-  (ten/tensor-from-f32-list (list rows cols) (sparse-fill (zeros (fx* rows cols) nil) cols entries)))
+  (ten/tensor-from-f32-list (list rows cols) (sparse-fill (det-zero (fx* rows cols) nil) cols entries)))
 
 ;; Prepends (row 0 val) for every row in [i, rows) to acc (for filling column 0 of lm_head).
 (def- fill-col0-entries ((i i64) (rows i64) (val f64) (acc (list any))) -> (list any)

@@ -32,6 +32,7 @@
 (import ml.ptx_emit :as pe)
 (import ml.ptx_interp :as pi)
 (import ml.runtime :as rt)
+(import ml_core_pure_helpers :only (const-f32-list max-abs-diff))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and test utilities
@@ -85,20 +86,6 @@
     (let* ((v (fxmod (fx+ (fx* i 37) seed) 19))
            (fv (f64* (f64 (fx- v 9)) 0.125)))
       (det-f32-list n (fx+ i 1) seed (cons fv acc)))))
-
-;; Generates a constant f32 list of length n.
-(def- const-f32-list ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0)
-    acc
-    (const-f32-list (fx- n 1) v (cons v acc))))
-
-;; Returns max absolute difference between two f64 lists.
-(def- max-abs-diff ((xs (list f64)) (ys (list f64)) (cur f64)) -> f64
-  (if (or (null xs) (null ys))
-    cur
-    (let* ((d (f64- (car xs) (car ys)))
-           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
-      (max-abs-diff (cdr xs) (cdr ys) (if (f64> ad cur) ad cur)))))
 
 ;; Checks that every float in xs is finite (not NaN or Inf).
 (def- all-finite-p ((xs (list f64))) -> bool

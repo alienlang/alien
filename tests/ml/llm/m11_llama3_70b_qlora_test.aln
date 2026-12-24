@@ -28,6 +28,7 @@
 (import ml.llama3_qlora :as ql)
 (import ml.llama3_70b_qlora :as ql70)
 (import ml_llm_test_helpers :only (all-zero gpu-count has-flag i64-csv spawn-ranks! vec-l2-go))
+(import ml_llm_pure_helpers :only (arg-or list-slice synth-tokens))
 
 ;; Raises a labelled error when a result pair is not (ok . val).
 (def- must ((label str) (r (pair sym any))) -> any
@@ -36,13 +37,6 @@
 ;; Raises unless cond is true; prints a PASS marker otherwise.
 (def- check! ((label str) (cond bool)) -> bool !io
   (if cond (progn (print (cat "[PASS] " label)) t) (error (cat "FAILED [" label "]"))))
-
-;; Returns the CLI option value after flag, or fallback.
-(def- arg-or ((args (list str)) (flag str) (fallback str)) -> str
-  (cond
-    ((or (null args) (null (cdr args))) fallback)
-    ((equal (car args) flag) (cadr args))
-    (t (arg-or (cdr args) flag fallback))))
 
 ;; Parses an integer CLI option with fallback.
 (def- arg-int ((args (list str)) (flag str) (fallback i64)) -> i64
@@ -57,24 +51,11 @@
 (def- synth-qcfg () -> ql/QloraConfig
   (ql/make-qloraconfig 16 2.0 128 t 0.0005 0.9 0.999 0.00000001 0.01 1.0 64))
 
-;; Builds deterministic synthetic tokens of length n modulo vocab.
-(def- synth-tokens ((i i64) (n i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n)
-    (reverse acc)
-    (synth-tokens (fx+ i 1) n v seed (cons (fxmod (fx+ (fx* i 37) seed) v) acc))))
-
 ;; Builds shifted causal targets for synth-tokens.
 (def- synth-targets ((i i64) (n i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
   (if (fx>= i n)
     (reverse acc)
     (synth-targets (fx+ i 1) n v seed (cons (fxmod (fx+ (fx* (fx+ i 1) 37) seed) v) acc))))
-
-;; Slices elements [start, start+count) from an integer list.
-(def- list-slice ((xs (list i64)) (start i64) (count i64) (i i64) (acc (list i64))) -> (list i64)
-  (cond
-    ((or (null xs) (fx>= i (fx+ start count))) (reverse acc))
-    ((fx< i start) (list-slice (cdr xs) start count (fx+ i 1) acc))
-    (t (list-slice (cdr xs) start count (fx+ i 1) (cons (car xs) acc)))))
 
 ;; Formats an f64 list as newline-delimited lines.
 (def- f64-lines ((xs (list f64)) (acc (list str))) -> str

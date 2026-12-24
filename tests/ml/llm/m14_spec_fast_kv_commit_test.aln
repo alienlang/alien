@@ -15,6 +15,7 @@
 (import ml.kv_pager :as kp)
 (import ml.infer_model :as mdl)
 (import ml.infer_engine :as eng)
+(import ml_llm_pure_helpers :only (take-n))
 
 ;; Fails with label unless condition holds.
 (def- assert-true ((label str) (ok-v bool)) -> bool
@@ -53,12 +54,6 @@
 ;; Builds a greedy neutral sampling config with eos-id.
 (def- greedy-cfg ((eos i64)) -> samp/SamplingConfig
   (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 (list eos) nil))
-
-;; Returns first n elements of an i64 list.
-(def- take-n ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
-  (if (or (fx<= n 0) (null xs))
-    (reverse acc)
-    (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
 ;; Finds the WeightSnapshot with version ver in snaps, or raises if absent.
 (def- find-snap-ver ((snaps (list eng/WeightSnapshot)) (ver i64)) -> eng/WeightSnapshot

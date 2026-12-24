@@ -21,6 +21,7 @@
 (import ml.nn :as nn)
 (import ml.runtime :as rt)
 (import ml.exec_rt :as xrt)
+(import ml_cpu_pure_helpers :only (numel))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, data generation and pure helpers
@@ -80,10 +81,6 @@
 ;; Deterministic pseudo-random values for test tensors.
 (def- gen ((n i64) (seed i64) (scale f64)) -> (list f64)
   (gen-loop 0 n (fx+ (fx* seed 7919) 17) scale nil))
-
-;; Number of elements of a shape.
-(def- numel ((shape (list i64))) -> i64
-  (if (null shape) 1 (fx* (car shape) (numel (cdr shape)))))
 
 ;; Builds a pure tensor of dtype dt.
 (def- mk ((dt sym) (shape (list i64)) (vals (list f64))) -> ten/Tensor

@@ -16,10 +16,7 @@
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
-
-;; Raises unless c holds.
-(def- check ((name str) (c bool)) -> bool
-  (if c t (error (cat "ASSERTION FAILED: " name))))
+(import ml_llm_pure_helpers :only (check! member-p))
 
 ;; Payload of (ok . v) or raise.
 (def- ok! ((name str) (r any)) -> any
@@ -51,10 +48,6 @@
 ;; t iff every word of need is in have.
 (def- has-all ((need (list str)) (have (list str))) -> bool
   (or (null need) (and (member-p (car need) have) (has-all (cdr need) have))))
-
-;; t iff x is in xs.
-(def- member-p ((x str) (xs (list str))) -> bool
-  (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-p x (cdr xs)))))
 
 ;; One compile job #(id argv env cwd timeout) for sh/run-parallel; the subset flags come last.
 (def- job ((cc str) (sub (list any)) (out str) (w2f (list str))) -> any
@@ -130,7 +123,7 @@
          (let ((_p (print (cat "[SKIP] " label ": host CPU lacks " (s/join-nonempty (nth 3 sub) " "))))) (run-subsets! dir (cdr subs) (cdr results) flags want n)))
         (t
          (let ((got (suite! dir (sh/path-join dir (cat "rt_" label)) label)))
-           (check (cat label " outputs == native build") (equal got want))
+           (check! (cat label " outputs == native build") (equal got want))
            (print (cat "[PASS] " label ": -Werror build, QD_QUANTIZE / QD_PACK / QGEMM / QGATHER bytes == native"))
            (run-subsets! dir (cdr subs) (cdr results) flags want (fx+ n 1))))))))
 
@@ -165,7 +158,7 @@
               (jobs (build-jobs (str gcc) clang dir subs (rb/w2-leaf-flags "." dir) nil))
               (results (sh/run-parallel 7 jobs))
               (ran (run-subsets! dir subs results flags native 0)))
-         (check "at least the baseline subset ran" (fx> ran 0))
+         (check! "at least the baseline subset ran" (fx> ran 0))
          (sh/rm-rf dir)
          (print "M14_QDECODE_ISA_SUBSET_PASSED")
          0)))))

@@ -29,6 +29,7 @@
 (import ml.recsys_serve_core :as rsc)
 (import ml.llama3_tokenizer :as l3t)
 (import ml.llama3_scheduler :as l3s)
+(import ml_cpu_pure_helpers :only (abs-f64))
 
 ;; Fails with a clear diagnostic when cond-val is false.
 (def- chk ((label str) (cond-val bool)) -> bool
@@ -37,9 +38,6 @@
 ;; True when needle appears inside hay.
 (def- has-sub ((hay str) (needle str)) -> bool
   (fx>= (string-find hay needle 0) 0))
-
-;; Absolute f64 difference.
-(def- abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; True when xa-try result r is an error whose message contains needle.
 (def- try-err-p ((r any) (needle str)) -> bool

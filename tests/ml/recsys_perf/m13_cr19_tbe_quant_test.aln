@@ -11,6 +11,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_effect_helpers :only (sanitize-enabled-p))
+(import ml_recsys_perf_pure_helpers :only (idx-or-end make-quant-src max-abs-diff p-refs))
 
 ;; Aborts with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
@@ -24,15 +26,6 @@
 (def- raises-with-p ((thunk (fn () any)) (pat str)) -> bool !try
   (let ((r (xa-try thunk)))
     (and (eq (at r 0) 'err) (s/contains (format-sexp (at r 1)) pat))))
-
-;; Returns first index of needle in hay, or (len hay) when absent.
-(def- idx-or-end ((hay str) (needle str)) -> i64
-  (let ((i (string-find hay needle 0))) (if (fx< i 0) (len hay) i)))
-
-;; True when ALIEN_CR19_SANITIZE=1 is set.
-(def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "ALIEN_CR19_SANITIZE")))
-    (and (stringp v) (equal v "1"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure --caps none, 0 !dyn, Quantization Round-Trip, 96x ptxas -v
@@ -53,27 +46,6 @@
     (check (cat "cuda_tbe_quant passes --caps none: " (at r 2)) (fx= (at r 0) 0))
     (print "[OK] cr19_tbe_quant_caps_none (0 !dyn, --caps none clean)")
     t))
-
-;; Fills an affine !f32-vec with deterministic values in [-1, 1], with row 0 constant to test scale==0.
-(def- fill-quant-src! ((v !f32-vec) (i i64) (n i64) (d i64) (s i64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((s1 (fx+ (fx* s 1103515245) 12345))
-           (u (f64/ (f64 (fxand (fxshr s1 16) 32767)) 16384.0))
-           (val (if (fx< i d) 0.42 (f64- u 1.0)))
-           ((v1 !f32-vec) (put v i val)))
-      (fill-quant-src! v1 (fx+ i 1) n d s1))))
-
-;; Helper returning a freshly filled f32-vec of length n.
-(def- make-quant-src ((n i64) (d i64) (seed i64)) -> f32-vec
-  (let (((v0 !f32-vec) (f32-vec-make n 0.0)))
-    (fill-quant-src! v0 0 n d seed)))
-
-;; Computes maximum absolute difference between two f32-vecs over [i, n).
-(def- max-abs-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
-  (if (fx>= i n) mx
-    (let* ((df (f64- (at a i) (at b i)))
-           (ad (if (f64< df 0.0) (f64- 0.0 df) df)))
-      (max-abs-diff a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
 
 ;; Verifies quantizer round-trip bounds, linear-time 4096x128 pack, NaN/Inf fail-closed, and predicates.
 (def- gate-contracts! () -> bool (!io !try)
@@ -607,10 +579,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 2b: Daemon PLAN_CREATE + CUDA-Graph A/B/A Replay & active_handles == 0
 ;; ---------------------------------------------------------------------------
-
-;; Builds input ref map ("p:0", "p:1", ...).
-(def- p-refs ((keys (list str)) (idx i64) (acc (map str str))) -> (map str str)
-  (if (null keys) acc (p-refs (cdr keys) (fx+ idx 1) (put acc (car keys) (cat "p:" (str idx))))))
 
 ;; Loads TbeQuantKSpec kernels on an open CUDA daemon session.
 (def- load-ks! ((sess rt/RtSession) (ks (list q/TbeQuantKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)

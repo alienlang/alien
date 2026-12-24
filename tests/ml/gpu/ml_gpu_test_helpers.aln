@@ -1,11 +1,9 @@
-;;; ML gpu tests: shared harness helpers.
-
+;; ML gpu tests: shared harness helpers.
 (module ml_gpu_test_helpers
   (export
-    abs-f64 arg-after assert-contains assert-eq assert-err assert-ok assert-true checked! cli-get
-    det-f32 div-ceil-pos expect-ok fill-f32! fill-i64! get-out-buf info-field
-    json-f64-vec-to-list-loop list-to-pvec ok! pvec-fill-n pvec-to-list-all run-nvdisasm-one
-    run-valgrind-cases!)
+    abs-f64 arg-after assert-contains assert-eq assert-err assert-ok assert-true checked! cli-get det-f32
+    div-ceil-pos expect-ok fill-f32! fill-i64! get-out-buf info-field json-f64-vec-to-list-loop list-to-pvec ok!
+    pvec-fill-n pvec-to-list-all run-nvdisasm-one run-valgrind-cases!)
 
   (import str :as s)
   (import sh :as sh)

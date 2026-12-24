@@ -7,6 +7,7 @@
 (import fs_safe :as fs_safe)
 (import sh :as sh)
 (import str :as s)
+(import ml_root_pure_helpers :only (expect-all! expect-contains!))
 
 ;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
 (def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec
@@ -15,25 +16,11 @@
       (at res 1)
       (error (cat (format-sexp args) " failed (rc=" (str (at res 0)) "): " (at res 1) (at res 2))))))
 
-;; Asserts that a required marker substring appears in the given source or output text.
-(def- expect-contains! ((label str) (haystack str) (needle str)) -> bool
-  (if (fx>= (string-find haystack needle 0) 0)
-    t
-    (error (cat "Missing expected marker in " label ": " needle))))
-
 ;; Asserts that a forbidden substring is absent from the given source text.
 (def- expect-absent! ((label str) (haystack str) (needle str)) -> bool
   (if (fx< (string-find haystack needle 0) 0)
     t
     (error (cat "Forbidden marker in " label ": " needle))))
-
-;; Checks every marker of a list against one text.
-(def- expect-all! ((label str) (haystack str) (needles (list str))) -> bool
-  (if (null needles)
-    t
-    (progn
-      (expect-contains! label haystack (car needles))
-      (expect-all! label haystack (cdr needles)))))
 
 ;; Statically audits the loader, ABI subset, SPIR-V emitter, C boundary and Pure-Alien driver for the
 ;; zero-dependency contract.

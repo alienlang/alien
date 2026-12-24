@@ -5,6 +5,7 @@
 ;;; with 100% parity plus bit-exact synthetic, IEEE-754 math, and telemetry sorting coverage.
 
 (import str :as s)
+(import ml_ffi_pure_helpers :only (abs-diff f64-nan?))
 
 ;; ---------------------------------------------------------------------------
 ;; C ABI imports (libc, freestanding rt_recsys_e2e_leaves.o, and thin test shim)
@@ -69,18 +70,9 @@
     (check! (cat "calloc " tag) (not (= p 0)))
     p))
 
-;; Returns true iff f64 x is NaN.
-(def- isnan-f64? ((x f64)) -> bool
-  (not (f64= x x)))
-
-;; Returns absolute difference |a - b|.
-(def- f64-abs-diff ((a f64) (b f64)) -> f64
-  (let ((d (f64- a b)))
-    (if (f64< d 0.0) (f64- 0.0 d) d)))
-
 ;; Returns true iff |a - b| < tol (false on NaN).
 (def- near? ((a f64) (b f64) (tol f64)) -> bool
-  (and (f64= a a) (f64= b b) (f64< (f64-abs-diff a b) tol)))
+  (and (f64= a a) (f64= b b) (f64< (abs-diff a b) tol)))
 
 ;; Writes a single f32 value (from f64) at base + byte-off.
 (def- poke-f32! ((base int) (off i64) (v f64)) -> i64 !ffi
@@ -452,7 +444,7 @@
     (check! "rs_as_metric_values case 1" (fx= (as-metric-values m 264 v 96) 1))
     ;; Task 0 (click): loss=log(2), ne=NaN, cal=0.5, ctr=1.0
     (check! "click.loss" (near? (peek-f64 v 0) ln2 1e-8))
-    (check! "click.ne is NaN" (isnan-f64? (peek-f64 v 8)))
+    (check! "click.ne is NaN" (f64-nan? (peek-f64 v 8)))
     (check! "click.cal" (near? (peek-f64 v 16) 0.5 1e-8))
     (check! "click.ctr" (near? (peek-f64 v 24) 1.0 1e-8))
     ;; Task 1 (soft): loss=log(2), ne=1, cal=1, ctr=0.5
@@ -576,7 +568,7 @@
       (ffi-write-u64 m5 48 1024)
       (check! "rs_as_report_stats mixed+NaN" (fx= (as-report-stats mix 40 m5 56 o5 56) 1))
       (check! "mixed+NaN p50 == 0.0" (near? (peek-f64 o5 16) 0.0 1e-12))
-      (check! "mixed+NaN p95 is NaN (sorts last)" (isnan-f64? (peek-f64 o5 24)))
+      (check! "mixed+NaN p95 is NaN (sorts last)" (f64-nan? (peek-f64 o5 24)))
       (c-free o5)
       (c-free m5)
       (c-free mix))

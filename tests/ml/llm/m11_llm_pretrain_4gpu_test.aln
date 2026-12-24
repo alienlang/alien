@@ -27,28 +27,12 @@
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.llm_pretrain_4gpu :as pt)
+(import ml_llm_test_helpers :only (after-dd all-zero cli-get gpu-count int-or))
+(import ml_llm_pure_helpers :only (cli-has f64-lines))
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def must ((r (pair sym any)) (ctx str)) -> any !io
   (if (eq (car r) 'ok) (cdr r) (error (cat "FATAL [" ctx "]: " (str (cdr r))))))
-
-;; Arguments after "--" in argv.
-(def after-dd ((xs (list str))) -> (list str)
-  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dd (cdr xs)))))
-
-;; Value following flag in args, or dflt.
-(def cli-get ((args (list str)) (flag str) (dflt str)) -> str
-  (cond ((or (null args) (null (cdr args))) dflt)
-        ((equal (car args) flag) (car (cdr args)))
-        (t (cli-get (cdr args) flag dflt))))
-
-;; True iff flag occurs in args.
-(def cli-has ((args (list str)) (flag str)) -> bool
-  (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
-
-;; Parses an integer or returns dflt.
-(def int-or ((x str) (dflt i64)) -> i64
-  (let ((v (s/parse-int-strict x))) (if (null v) dflt v)))
 
 ;; ---------------------------------------------------------------------------
 ;; Cases
@@ -133,10 +117,6 @@
 (def write-raws! ((prefix str) (raws (list str)) (i i64)) -> any (!io !fs)
   (if (null raws) nil (progn (write-file (cat prefix "_b" (str i) ".f32") (car raws)) (write-raws! prefix (cdr raws) (fx+ i 1)))))
 
-;; Formats losses one per line.
-(def losses-text ((xs (list f64)) (acc str)) -> str
-  (if (null xs) acc (losses-text (cdr xs) (cat acc (str (car xs)) "\n"))))
-
 ;; Live runtime resources as "slots graphs events lists" (slots, CUDA graphs, CUDA events, S9 optimizer lists).
 (def resources-line ((sess rt/RtSession)) -> str (!io !net !try)
   (let ((m (pt/pt-resources sess)))
@@ -153,8 +133,8 @@
          (res (train-steps! e 0 5 fixed nil nil))
          (raws (pt/pt-dump-params-raw! e)))
     (if (fx= rank 0)
-      (progn (write-file (cat prefix "_losses.txt") (losses-text (car res) ""))
-             (write-file (cat prefix "_norms.txt") (losses-text (cdr res) "")))
+      (progn (write-file (cat prefix "_losses.txt") (f64-lines (car res) ""))
+             (write-file (cat prefix "_norms.txt") (f64-lines (cdr res) "")))
       nil)
     (write-raws! (cat prefix "_r" (str rank)) raws 0)
     (pt/pt-engine-free! e)
@@ -362,15 +342,6 @@
 ;; Waits for every process.
 (def map-wait ((ps (list any)) (acc (list i64))) -> (list i64) (!io !exec !try)
   (if (null ps) (reverse acc) (map-wait (cdr ps) (cons (proc-wait (car ps)) acc))))
-
-;; True iff every exit code is 0.
-(def all-zero ((xs (list i64))) -> bool
-  (cond ((null xs) t) ((fx= (car xs) 0) (all-zero (cdr xs))) (t nil)))
-
-;; Number of visible CUDA devices (nvidia-smi -L lines), 0 when unavailable.
-(def gpu-count () -> i64 (!io !fs !exec !try)
-  (let ((r (sys-exec (list "/usr/bin/nvidia-smi" "-L") "")))
-    (if (fx= (car r) 0) (length (s/split-lines (s/trim (cadr r)))) 0)))
 
 ;; Checks every case and returns the number of failures.
 (def check-cases ((dir str) (cs (list any)) (fails i64)) -> i64 (!io !fs-ro)

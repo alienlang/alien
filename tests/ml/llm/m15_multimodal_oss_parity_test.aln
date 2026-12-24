@@ -18,6 +18,7 @@
 (import ml.cuda_graph :as cg)
 (import ml.llama3_serve :as l3)
 (import ml.math_pure :as mp)
+(import ml_llm_pure_helpers :only (f64abs))
 
 ;; Unwraps (ok . v) or raises with diagnostic context.
 (def- must ((ctx str) (r (pair sym any))) -> any !io
@@ -130,9 +131,6 @@
     (ref-vcol p v vb vs sk col (fx+ j 1)
               (f64+ acc (f64* (f64-vec-ref p j) (f32-vec-ref v (fx+ vb (fx+ (fx* j vs) col))))))))
 
-;; Absolute value of an f64 scalar.
-(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Compares one query row [0, od) against pure-host FP64 attention and updates (dot na nb max-err).
 (def- cmp-row-cols ((p f64-vec) (v f32-vec) (vb i64) (vs i64) (sk i64)
                     (got f32-vec) (go i64) (od i64) (c i64)
@@ -141,7 +139,7 @@
     (list dot na nb me)
     (let* ((rv (ref-vcol p v vb vs sk c 0 0.0))
            (gv (f32-vec-ref got (fx+ go c)))
-           (err (absf (f64- gv rv))))
+           (err (f64abs (f64- gv rv))))
       (cmp-row-cols p v vb vs sk got go od (fx+ c 1)
                     (f64+ dot (f64* gv rv))
                     (f64+ na (f64* gv gv))
@@ -158,7 +156,7 @@
          (sm (vec-sum-f64 ex 0 sk 0.0))
          (probs (fill-scale ex (f64/ 1.0 sm) 0 sk (f64-vec-make sk 0.0)))
          (ref-lse (f64+ mx (mp/log sm)))
-         (lse-e (if has-lse (absf (f64- (f32-vec-ref lse lo) ref-lse)) 0.0))
+         (lse-e (if has-lse (f64abs (f64- (f32-vec-ref lse lo) ref-lse)) 0.0))
          (old-le (nth 4 acc))
          (new-le (if (f64> lse-e old-le) lse-e old-le))
          (res (cmp-row-cols probs v kb ks sk got go od 0

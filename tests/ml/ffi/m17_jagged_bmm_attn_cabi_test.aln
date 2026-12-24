@@ -7,6 +7,8 @@
 ;; C ABI imports (thin static-inline forwarder jba_abi.o)
 ;; ---------------------------------------------------------------------------
 
+(import ml_ffi_pure_helpers :only (cu-ok))
+
 (extern-c c-jba-dim-idx "jba_dim_idx" ((d i64)) -> i32)
 (extern-c c-jba-sm80-ptx "jba_sm80_ptx" () -> c-ptr)
 (extern-c c-jba-sm89-ptx "jba_sm89_ptx" () -> c-ptr)
@@ -34,9 +36,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Constants & assertions
 ;; ---------------------------------------------------------------------------
-
-;; Returns CUDA_SUCCESS constant (0).
-(def- cu-ok () -> i64 0)
 
 ;; Returns RT_JAG_CUDA_EINVAL constant (1).
 (def- jag-einval () -> i64 1)

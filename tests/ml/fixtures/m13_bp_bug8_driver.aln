@@ -1,6 +1,9 @@
 ;;; tests/ml/fixtures/m13_bp_bug8_driver.aln -- Pure-Alien BP-Bug8 CPU RecSys kernel probes
 ;;; (TBE_QUANT_FWD and Hybrid RowWiseAdagrad; retires tests/ml/fixtures/m13_bp_bug8_driver.c).
 
+(import ml_fixtures_effect_helpers :only (f64->u32))
+(import ml_fixtures_pure_helpers :only (finite-f64? nan32? same32? selected?))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
@@ -27,21 +30,6 @@
 ;; Writes an unsigned 32-bit pattern little-endian at ptr+off.
 (def- wr-u32! ((p int) (off i64) (u i64)) -> nil !ffi
   (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-
-;; True iff binary32 bit pattern u is NaN.
-(def- nan32? ((u i64)) -> bool (fx> (fxand u 2147483647) 2139095040))
-
-;; True iff binary32 bit pattern u is finite.
-(def- finite32? ((u i64)) -> bool (fx< (fxand u 2147483647) 2139095040))
-
-;; Bitwise equality with every NaN equal to every NaN (trap-safe).
-(def- same32? ((a i64) (b i64)) -> bool
-  (if (or (nan32? a) (nan32? b)) (and (nan32? a) (nan32? b)) (fx= a b)))
-
-;; Rounds finite f64 to binary32 bits via scratch.
-(def- f64->u32 ((scr int) (v f64)) -> i64 !ffi
-  (ffi-write-f32 scr 0 v)
-  (ffi-read-u32 scr 0))
 
 ;; Reads binary32 bits u as f64 via scratch.
 (def- u32->f64 ((scr int) (u i64)) -> f64 !ffi
@@ -173,7 +161,7 @@
 (def- check-all-finite! ((fp int) (cs str) (out int) (d i64) (dim i64)) -> nil (!io !ffi)
   (cond
     ((fx>= d dim) nil)
-    ((not (finite32? (ffi-read-u32 out (fx* d 4))))
+    ((not (finite-f64? (ffi-read-u32 out (fx* d 4))))
      (fail! fp cs "finite row dequantized to a non-finite value"))
     (t (check-all-finite! fp cs out (fx+ d 1) dim))))
 
@@ -326,7 +314,7 @@
                      (f64->u32 scr (c-sqrtf (u32->f64 scr acc-u)))))
              (denom-u (if (nan32? sq-u) 2143289344 (f64->u32 scr (f64+ (u32->f64 scr sq-u) eps))))
              (scale-u (if (nan32? denom-u) 2143289344 (f64->u32 scr (f64/ lr (u32->f64 scr denom-u)))))
-             (fast? (and (finite32? scale-u) (not (fx= (fxand scale-u 2147483647) 0)))))
+             (fast? (and (finite-f64? scale-u) (not (fx= (fxand scale-u 2147483647) 0)))))
         (ref-adagrad-upd! scr ww g 0 dim bf16? lr denom-u scale-u fast?)
         acc-u))))
 
@@ -467,10 +455,6 @@
                 (print (cat "[FAIL] " name ": exit status " (str code)))
                 nil)
                (t (print (cat "[PASS] " name)) t)))))))))
-
-;; True iff name appears in args.
-(def- selected? ((name str) (args (list str))) -> bool
-  (cond ((null args) nil) ((equal name (car args)) t) (t (selected? name (cdr args)))))
 
 ;; Runs all selected cases and returns failure count.
 (def- run-cases! ((cases (list (pair str i64))) (args (list str)) (all? bool) (bad i64)) -> i64 (!io !ffi)
