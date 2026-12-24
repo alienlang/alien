@@ -1226,15 +1226,13 @@
         (if (and (fx= q -3) (fx> depth 16))
           (read-iter-loop s limit r 0 p left depth (MNil) 0 nil)
           (values v q rem bd)))))
-  ;; Continuation frames for O(1)-stack lazy materialization of an MTape into a standard MpVal tree.
+  ;; Continuation frames for one-pass O(1)-stack materialization of deep (depth > 48) MTape values (2 compact constructors).
   (data MpUK
     (MUA (rem i64) (n i64) (acc (list MpVal)) (b i64) (k i64) (d i64))
-    (MUMK (rem i64) (n i64) (acc (list (pair MpVal MpVal))) (b i64) (k i64) (d i64))
-    (MUMV (rem i64) (n i64) (acc (list (pair MpVal MpVal))) (b i64) (k i64) (d i64) (key MpVal) (kb i64) (kk i64) (kd i64)))
+    (MUM (rem i64) (n i64) (acc (list (pair MpVal MpVal))) (b i64) (k i64) (d i64) (key (? MpVal))))
   ;; Delivers one materialized child node up the explicit continuation stack (direct self-tail-recursive, O(1) stack).
   (def- unroll-ret ((v MpVal) (vb i64) (vk i64) (vd i64) (ks (list MpUK))) -> (values (? MpVal) (list MpUK))
-    (if (null ks)
-      (values v nil)
+    (if (null ks) (values v nil)
       (let ((rest (cdr ks)))
         (match (car ks)
           ((MUA rem n acc b k d)
@@ -1243,71 +1241,28 @@
                (let ((tb (cap-at (fx+ b1 (len-head n 16 nil)) 67108865)) (td (cap-at (fx+ d1 1) 129)))
                  (unroll-ret (MArray (rev-onto acc1 nil) n tb k1 td) tb k1 td rest))
                (values nil (cons (MUA (fx- rem 1) n acc1 b1 k1 d1) rest)))))
-          ((MUMK rem n acc b k d)
-           (values nil (cons (MUMV rem n acc b k d v vb vk vd) rest)))
-          ((MUMV rem n acc b k d key kb kk kd)
-           (let* ((acc1 (cons (cons key v) acc)) (b1 (cap-at (fx+ (cap-at (fx+ b kb) 67108865) vb) 67108865))
-                  (k1 (cap-at (fx+ (cap-at (fx+ k kk) 200001) vk) 200001)) (d0 (if (fx> kd d) kd d)) (d1 (if (fx> vd d0) vd d0)))
-             (if (fx= rem 1)
-               (let ((tb (cap-at (fx+ b1 (len-head n 16 nil)) 67108865)) (td (cap-at (fx+ d1 1) 129)))
-                 (unroll-ret (MMap (rev-onto acc1 nil) n tb k1 td) tb k1 td rest))
-               (values nil (cons (MUMK (fx- rem 1) n acc1 b1 k1 d1) rest)))))))))
-  ;; Helper macro delivering a leaf node into unroll-ret and continuing unroll-step directly tail-recursively.
-  (defmacro unroll-leaf (src slen tv ni tlen v vb vk vd ks)
-    `(bind ((__uv (? MpVal)) (__uks (list MpUK))) (unroll-ret ,v ,vb ,vk ,vd ,ks)
-       (if (not (null __uv)) (if (fx= ,ni ,tlen) __uv nil) (unroll-step ,src ,slen ,tv ,ni ,tlen __uks))))
-  ;; Materializes preorder tape words into a standard MpVal tree (direct self-tail-recursive, O(1) Wasm32 stack).
+          ((MUM rem n acc b k d key)
+           (let ((b1 (cap-at (fx+ b vb) 67108865)) (k1 (cap-at (fx+ k vk) 200001)) (d1 (if (fx> vd d) vd d)))
+             (if (null key) (values nil (cons (MUM rem n acc b1 k1 d1 v) rest))
+               (let ((acc1 (cons (cons key v) acc)))
+                 (if (fx= rem 1)
+                   (let ((tb (cap-at (fx+ b1 (len-head n 16 nil)) 67108865)) (td (cap-at (fx+ d1 1) 129)))
+                     (unroll-ret (MMap (rev-onto acc1 nil) n tb k1 td) tb k1 td rest))
+                   (values nil (cons (MUM (fx- rem 1) n acc1 b1 k1 d1 nil) rest)))))))))))
+  ;; One-pass O(1)-stack iterative preorder tape materializer for depth > 48 (reuses unroll-fast-item for leaves, zero re-encode).
   (def- unroll-step ((src str) (slen i64) (tv i64-vec) (i i64) (tlen i64) (ks (list MpUK))) -> (? MpVal)
     (if (fx>= i tlen) nil
       (let* ((w (i64-vec-ref tv i)) (k (fxand w 15)))
-        (case k
-          (0 (if (fx= w 0) (unroll-leaf src slen tv (fx+ i 1) tlen (MNil) 1 1 0 ks) nil))
-          (1 (if (fx= w 1) (unroll-leaf src slen tv (fx+ i 1) tlen (MBool nil) 1 1 0 ks) nil))
-          (2 (if (fx= w 2) (unroll-leaf src slen tv (fx+ i 1) tlen (MBool t) 1 1 0 ks) nil))
-          (3 (let ((v (fxshr w 4)))
-               (if (fx< v 0) nil
-                 (let ((h (fxshr v 32)) (l (fxand v 4294967295)))
-                   (unroll-leaf src slen tv (fx+ i 1) tlen (MInt h l) (fx+ 1 (int-width (int-tag h l))) 1 0 ks)))))
-          (4 (let ((m (fxshr w 4)))
-               (if (fx< m 0) nil
-                 (let ((h (fx- -1 (fxshr m 32))) (l (fx- 4294967295 (fxand m 4294967295))))
-                   (unroll-leaf src slen tv (fx+ i 1) tlen (MInt h l) (fx+ 1 (int-width (int-tag h l))) 1 0 ks)))))
-          (5 (if (fx>= (fx+ i 2) tlen) nil
-               (let ((h (i64-vec-ref tv (fx+ i 1))) (l (i64-vec-ref tv (fx+ i 2))))
-                 (if (and (fx>= h -2147483648) (fx<= h 4294967295) (fx>= l 0) (fx<= l 4294967295))
-                   (unroll-leaf src slen tv (fx+ i 3) tlen (MInt h l) (fx+ 1 (int-width (int-tag h l))) 1 0 ks) nil))))
-          (6 (let ((v (fxshr w 4)))
-               (if (and (fx>= v 0) (fx<= v 4294967295)) (unroll-leaf src slen tv (fx+ i 1) tlen (MFloat 4 0 v) 5 1 0 ks) nil)))
-          (7 (if (fx>= (fx+ i 1) tlen) nil
-               (let ((h (fxshr w 4)) (l (i64-vec-ref tv (fx+ i 1))))
-                 (if (and (fx>= h 0) (fx<= h 4294967295) (fx>= l 0) (fx<= l 4294967295))
-                   (unroll-leaf src slen tv (fx+ i 2) tlen (MFloat 8 h l) 9 1 0 ks) nil))))
-          (8 (let* ((n (fxand (fxshr w 4) 268435455)) (off (fxshr w 32)) (end (fx+ off n)))
-               (if (or (fx< off 0) (fx> end slen)) nil
-                 (unroll-leaf src slen tv (fx+ i 1) tlen (MStr (if (fx= n 0) "" (sub src off end))) (fx+ n (len-head n 32 t)) 1 0 ks))))
-          (9 (let* ((n (fxand (fxshr w 4) 268435455)) (off (fxshr w 32)) (end (fx+ off n)))
-               (if (or (fx< off 0) (fx> end slen)) nil
-                 (unroll-leaf src slen tv (fx+ i 1) tlen (MBin (if (fx= n 0) "" (sub src off end))) (fx+ n (len-head n 0 t)) 1 0 ks))))
-          (10 (let ((c (fxshr w 4)))
-                (cond ((or (fx< c 0) (fx> c 200000)) nil)
-                      ((fx= c 0) (unroll-leaf src slen tv (fx+ i 1) tlen (MArray nil 0 1 1 1) 1 1 1 ks))
-                      (t (unroll-step src slen tv (fx+ i 1) tlen (cons (MUA c c nil 0 1 0) ks))))))
-          (11 (let ((c (fxshr w 4)))
-                (cond ((or (fx< c 0) (fx> c 100000)) nil)
-                      ((fx= c 0) (unroll-leaf src slen tv (fx+ i 1) tlen (MMap nil 0 1 1 1) 1 1 1 ks))
-                      (t (unroll-step src slen tv (fx+ i 1) tlen (cons (MUMK c c nil 0 1 0) ks))))))
-          (12 (if (fx>= (fx+ i 1) tlen) nil
-                (let* ((code (signed (fxand (fxshr w 4) 255) 128)) (n (fxshr w 12)) (off (i64-vec-ref tv (fx+ i 1))) (end (fx+ off n)))
-                  (if (or (fx= code -1) (fx< n 0) (fx< off 0) (fx> end slen)) nil
-                    (let ((sz (fx+ n (mc/msgpack-ext-hdr-size n))))
-                      (unroll-leaf src slen tv (fx+ i 2) tlen (MExt code (if (fx= n 0) "" (sub src off end))) sz 1 0 ks))))))
-          (13 (if (fx>= (fx+ i 2) tlen) nil
-                (let ((ns (fxshr w 4)) (h (i64-vec-ref tv (fx+ i 1))) (l (i64-vec-ref tv (fx+ i 2))))
-                  (if (and (fx>= h -2147483648) (fx<= h 2147483647) (fx>= l 0) (fx<= l 4294967295) (fx>= ns 0) (fx<= ns 999999999))
-                    (let ((tw (time-width h ns)))
-                      (unroll-leaf src slen tv (fx+ i 3) tlen (MTime h l ns) (fx+ tw (if (fx= tw 12) 3 2)) 1 0 ks)) nil))))
-          (else nil)))))
-  ;; Direct fast array unroller from preorder tape for depth <= 48 (zero MpUK frame allocations).
+        (cond
+          ((and (fx= k 10) (fx> (fxshr w 4) 0))
+           (let ((c (fxshr w 4))) (if (fx> c 200000) nil (unroll-step src slen tv (fx+ i 1) tlen (cons (MUA c c nil 0 1 0) ks)))))
+          ((and (fx= k 11) (fx> (fxshr w 4) 0))
+           (let ((c (fxshr w 4))) (if (fx> c 100000) nil (unroll-step src slen tv (fx+ i 1) tlen (cons (MUM c c nil 0 1 0 nil) ks)))))
+          (t (bind ((v MpVal) (ni i64) (vb i64) (vkd i64)) (unroll-fast-item src slen tv i tlen 0 1)
+               (if (fx< ni 0) nil
+                 (bind ((uv (? MpVal)) (uks (list MpUK))) (unroll-ret v vb 1 (fxand vkd 255) ks)
+                   (if (not (null uv)) (if (fx= ni tlen) uv nil) (unroll-step src slen tv ni tlen uks))))))))))
+  ;; Direct fast array unroller from preorder tape for depth <= 48 (zero continuation-frame allocations).
   (def- unroll-fast-arr ((src str) (slen i64) (tv i64-vec) (i i64) (tlen i64) (left i64) (cnt i64) (d i64)
                          (dcap i64) (b i64) (k i64) (md i64) (acc (list MpVal))) -> (values MpVal i64 i64 i64)
     (if (fx<= left 0)
@@ -1318,7 +1273,7 @@
           (let ((vd (fxand vkd 255)))
             (unroll-fast-arr src slen tv ni tlen (fx- left 1) cnt d dcap (fx+ b vb)
                              (fx+ k (fxshr vkd 8)) (if (fx> vd md) vd md) (cons v acc)))))))
-  ;; Direct fast map unroller from preorder tape for depth <= 48 (inlines string keys, zero MpUK allocations).
+  ;; Direct fast map unroller from preorder tape for depth <= 48 (inlines string keys, zero continuation-frame allocations).
   (def- unroll-fast-map ((src str) (slen i64) (tv i64-vec) (i i64) (tlen i64) (left i64) (cnt i64) (d i64)
                          (dcap i64) (b i64) (k i64) (md i64) (acc (list (pair MpVal MpVal)))) -> (values MpVal i64 i64 i64)
     (cond
@@ -1431,16 +1386,21 @@
                     (let ((tw (time-width h ns))) (values (MTime h l ns) (fx+ i 3) (fx+ tw (if (fx= tw 12) 3 2)) 256))
                     (values (MNil) -1 0 0)))))
           (else (values (MNil) -1 0 0))))))
-  ;; Validates and materializes an MTape into an MpVal tree (direct fast pass for depth <= 16, O(1)-stack fallback past 16).
+  ;; Validates and materializes an MTape into an MpVal tree (direct fast pass for depth <= 48, one-pass O(1)-stack unroll-step past 48).
   (def- unroll-checked ((v MpVal)) -> (? MpVal)
     (match v
-      ((MTape src tv tlen sz kc dc _)
-       (if (fx<= dc 16)
-         (bind ((u MpVal) (ni i64) (ub i64) (ukd i64)) (unroll-fast-item src (string-length src) tv 0 tlen 0 dc)
-           (if (and (fx= ni tlen) (fx= ub sz) (fx= (fxshr ukd 8) kc) (fx= (fxand ukd 255) dc)) u nil))
-         (let ((u (unroll-step src (string-length src) tv 0 tlen nil)))
-           (if (null u) nil
-             (bind ((ub i64) (uk i64) (ud i64)) (stats u) (if (and (fx= ub sz) (fx= uk kc) (fx= ud dc)) u nil))))))
+      ((MTape src tv tlen sz kc dc fl)
+        (cond
+          ((fx<= dc 48)
+           (bind ((u MpVal) (ni i64) (ub i64) (ukd i64)) (unroll-fast-item src (string-length src) tv 0 tlen 0 dc)
+             (if (and (fx= ni tlen) (fx= ub sz) (fx= (fxshr ukd 8) kc) (fx= (fxand ukd 255) dc)) u nil)))
+          ((or (fx<= sz 0) (fx> sz 67108864) (fx< dc 0) (fx> dc 128) (fx< kc 0) (fx> kc 200000))
+           nil)
+          (t
+           (let ((u (unroll-step src (string-length src) tv 0 tlen nil)))
+             (if (null u) nil
+               (bind ((ub i64) (uk i64) (ud i64)) (stats u)
+                 (if (and (fx= ub sz) (fx= uk kc) (fx= ud dc)) u nil)))))))
       (_ v)))
   ;; Materializes an already-validated MTape into an MpVal tree.
   (def- unroll-val ((v MpVal)) -> MpVal (let ((u (unroll-checked v))) (if (null u) (MNil) u)))
