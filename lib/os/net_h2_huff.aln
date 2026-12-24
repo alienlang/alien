@@ -396,65 +396,65 @@
       (117 (equal lname "upgrade"))
       (t nil)))
 
-  ;; Typed single-header step for u8-encode-hdrs-inner (eliminates polymorphic rt_b_len and rt_b_char_code_at on pair fields!).
-  (def- u8-encode-one-hdr! ((raw-nm str) (val str) (rest (list (pair str str)))
-                            (used i64) (cnt i64) (pos i64) (uv !u8-vec)) -> str
-    (let ((nlen (len raw-nm)) (vlen (len val)))
-      (cond
-        ((fx= nlen 0) "")
-        ((or (fx>= nlen 127) (fx>= vlen 127) (fx> (fx+ (fx+ pos nlen) (fx+ vlen 16)) 512)) "F")
-        (t
-         (let* ((used2 (fx+ used (fx+ (fx+ nlen vlen) 32)))
-                (ows (and (fx> vlen 0)
-                          (let ((vb0 (byte val 0)) (vbn (byte val (fx- vlen 1))))
-                            (or (fx= vb0 32) (fx= vb0 9) (fx= vbn 32) (fx= vbn 9))))))
-           (cond
-             (ows "")
-             ((or (fx>= cnt 128) (fx> used2 16384)) "F")
-             (t
-              (let ((spfx (fast-static-prefix-u16 raw-nm)))
-                (if (fx> spfx 0)
-                  (let* ((vp0 (fx+ pos 2))
-                         ((u1 !u8-vec) (u8-vec-set-u16 uv pos spfx))
-                         ((u2 !u8-vec)
-                          (if (fx= vlen 0)
-                            (u8-vec-set u1 vp0 0)
-                            (u8-huff-val-fast-lp! u1 (fxor (fx+ vp0 1) (fxshl vp0 16)) val 0 0)))
-                         (vtag (u8-vec-ref u2 vp0)))
-                    (if (fx= vtag 255)
-                      ""
-                      (u8-encode-hdrs-inner rest used2 (fx+ cnt 1) (fx+ (fx+ vp0 1) (fxand vtag 127)) u2)))
-                  (let* ((fb0 (byte raw-nm 0))
-                         (forb (if (and (fx<= fb0 117)
-                                        (or (fx= fb0 58) (fx= fb0 99) (fx= fb0 104) (fx= fb0 107)
-                                            (fx= fb0 112) (fx= fb0 116) (fx= fb0 117)))
-                                 (fast-forbidden-hdr-p raw-nm val)
-                                 nil)))
-                    (if forb
-                      ""
-                      (let* ((np0 (fx+ pos 1))
-                             ((u1 !u8-vec) (u8-vec-set uv pos 0))
-                             ((u2 !u8-vec) (u8-huff-name-fast-lp! u1 (fxor (fx+ np0 1) (fxshl np0 16)) raw-nm 0 0))
-                             (ntag (u8-vec-ref u2 np0)))
-                        (if (fx= ntag 255)
-                          "F"
-                          (let* ((vp0 (fx+ (fx+ np0 1) (fxand ntag 127)))
-                                 ((u3 !u8-vec)
-                                  (if (fx= vlen 0)
-                                    (u8-vec-set u2 vp0 0)
-                                    (u8-huff-val-fast! u2 (fxor (fx+ vp0 1) (fxshl vp0 16)) val 0 0)))
-                                 (vtag (u8-vec-ref u3 vp0)))
-                            (if (fx= vtag 255)
-                              ""
-                              (u8-encode-hdrs-inner rest used2 (fx+ cnt 1)
-                                                    (fx+ (fx+ vp0 1) (fxand vtag 127)) u3))))))))))))))))
-
-  ;; Closed-world single-pass header loop into 512B !u8-vec; returns encoded str (len>=4), ""=ERR_ARG, "L"=ERR_LIMIT, "F"=FALLBACK.
-  (def- u8-encode-hdrs-inner ((hdrs (list (pair str str))) (used i64) (cnt i64) (pos i64) (uv !u8-vec)) -> str
+  ;; Self-tail-recursive 512B !u8-vec header encoder (ZERO mutual recursion -> full __pwf + dom-prop BCE across all headers!).
+  ;; ucp = pos | (cnt<<10) | (used<<18); returns encoded str (len>=4), ""=ERR_ARG, "L"=ERR_LIMIT, "F"=FALLBACK.
+  (def- u8-encode-hdrs-inner ((hdrs (list (pair str str))) (ucp i64) (uv !u8-vec)) -> str
     (if (null hdrs)
-      (bytes-from-tvec uv 0 pos)
-      (let ((h (car hdrs)))
-        (u8-encode-one-hdr! (car h) (cdr h) (cdr hdrs) used cnt pos uv))))
+      (bytes-from-tvec uv 0 (fxand ucp 1023))
+      (let* ((h (car hdrs)) (rest (cdr hdrs)) (rnm (car h)) (rv (cdr h)))
+        (if (or (not (stringp rnm)) (not (stringp rv)))
+          ""
+          (let ((nlen (len rnm)) (vlen (len rv))
+                (pos (fxand ucp 1023)) (cnt (fxand (fxshr ucp 10) 255)) (used (fxshr ucp 18)))
+            (cond
+              ((fx= nlen 0) "")
+              ((or (fx>= nlen 127) (fx>= vlen 127) (fx> (fx+ (fx+ pos nlen) (fx+ vlen 16)) 512)) "F")
+              (t
+               (let* ((used2 (fx+ used (fx+ (fx+ nlen vlen) 32)))
+                      (ows (and (fx> vlen 0)
+                                (let ((vb0 (byte rv 0)) (vbn (byte rv (fx- vlen 1))))
+                                  (or (fx= vb0 32) (fx= vb0 9) (fx= vbn 32) (fx= vbn 9))))))
+                 (cond
+                   (ows "")
+                   ((or (fx>= cnt 128) (fx> used2 16384)) "F")
+                   (t
+                    (let ((spfx (fast-static-prefix-u16 rnm)))
+                      (if (fx> spfx 0)
+                        (let* ((vp0 (fx+ pos 2))
+                               ((u1 !u8-vec) (u8-vec-set-u16 uv pos spfx))
+                               ((u2 !u8-vec)
+                                (if (fx= vlen 0)
+                                  (u8-vec-set u1 vp0 0)
+                                  (u8-huff-val-fast! u1 (fxor (fx+ vp0 1) (fxshl vp0 16)) rv 0 0)))
+                               (vtag (u8-vec-ref u2 vp0)))
+                          (if (fx= vtag 255)
+                            ""
+                            (u8-encode-hdrs-inner rest (fxor (fx+ (fx+ vp0 1) (fxand vtag 127))
+                                                             (fxor (fxshl (fx+ cnt 1) 10) (fxshl used2 18))) u2)))
+                        (let* ((fb0 (byte rnm 0))
+                               (forb (if (and (fx<= fb0 117)
+                                              (or (fx= fb0 58) (fx= fb0 99) (fx= fb0 104) (fx= fb0 107)
+                                                  (fx= fb0 112) (fx= fb0 116) (fx= fb0 117)))
+                                       (fast-forbidden-hdr-p rnm rv)
+                                       nil)))
+                          (if forb
+                            ""
+                            (let* ((np0 (fx+ pos 1))
+                                   ((u1 !u8-vec) (u8-vec-set uv pos 0))
+                                   ((u2 !u8-vec) (u8-huff-name-fast! u1 (fxor (fx+ np0 1) (fxshl np0 16)) rnm 0 0))
+                                   (ntag (u8-vec-ref u2 np0)))
+                              (if (fx= ntag 255)
+                                "F"
+                                (let* ((vp0 (fx+ (fx+ np0 1) (fxand ntag 127)))
+                                       ((u3 !u8-vec)
+                                        (if (fx= vlen 0)
+                                          (u8-vec-set u2 vp0 0)
+                                          (u8-huff-val-fast! u2 (fxor (fx+ vp0 1) (fxshl vp0 16)) rv 0 0)))
+                                       (vtag (u8-vec-ref u3 vp0)))
+                                  (if (fx= vtag 255)
+                                    ""
+                                    (u8-encode-hdrs-inner rest (fxor (fx+ (fx+ vp0 1) (fxand vtag 127))
+                                                                     (fxor (fxshl (fx+ cnt 1) 10) (fxshl used2 18))) u3)))))))))))))))))))
 
   ;; Single-entry closed-world fast HTTP/2 request header-block encoder (""=ERR_ARG, "L"=ERR_LIMIT, "F"=FALLBACK, else >=4B wire).
   (def huff-encode-req-fast ((method str) (authority str) (path str) (headers (list (pair str str)))) -> str
@@ -474,14 +474,14 @@
              ""
              (let ((ppos (fx+ 4 (fxand atag 127))))
                (if (equal path "/")
-                 (u8-encode-hdrs-inner headers base-used 4 (fx+ ppos 1) (u8-vec-set u3 ppos 132))
+                 (u8-encode-hdrs-inner headers (fxor (fx+ ppos 1) (fxor 4096 (fxshl base-used 18))) (u8-vec-set u3 ppos 132))
                  (let* (((u4 !u8-vec) (u8-vec-set u3 ppos 4))
                         (pp0 (fx+ ppos 1))
                         ((u5 !u8-vec) (u8-huff-val-fast! u4 (fxor (fx+ pp0 1) (fxshl pp0 16)) path 0 0))
                         (ptag (u8-vec-ref u5 pp0)))
                    (if (fx= ptag 255)
                      ""
-                     (u8-encode-hdrs-inner headers base-used 4 (fx+ (fx+ pp0 1) (fxand ptag 127)) u5))))))))
+                     (u8-encode-hdrs-inner headers (fxor (fx+ (fx+ pp0 1) (fxand ptag 127)) (fxor 4096 (fxshl base-used 18))) u5))))))))
         (t "F"))))
 
   ;; 256-byte pure ASCII LUT: '!' (33)=CTL/DEL (0x00..0x08, 0x0A..0x1F, 0x7F), 65..75=lower tchar (bl+60), 80..82=upper tchar (bl+74), 97..121=non-tchar (bl+91).
@@ -890,7 +890,7 @@
       (16 "gzip, deflate") (t "")))
 
   ;; Decode literal-without-indexing value for known name nm at pos, returning (values next-pos next-uc val)
-  ;; with next-pos < 0 on fallback/error so fast-dec-loop stays strictly self-tail-recursive (O(1) stack).
+  ;; with next-pos < 0 on fallback/error (stringp narrowing eliminates polymorphic rt_b_len!).
   (def- fast-dec-lit-val ((block str) (pos i64) (n i64) (uc i64) (nm str)) -> (values i64 i64 str)
     (if (fx>= pos n)
       (values -1 0 "")
@@ -900,15 +900,16 @@
              (p2 (fx+ p1 v0))
              (used (fxand uc 65535))
              (cnt (fxshr uc 16))
-             (vbud (fx- (fx- 16352 used) (len nm))))
+             (nml (len nm))
+             (vbud (fx- (fx- 16352 used) nml)))
         (if (or (fx>= v0 127) (fx> p2 n) (fx< vbud 0))
           (values -1 0 "")
           (let ((vl (if (fx= (fxand b0 128) 0)
                       (if (fx> v0 vbud) nil (sub block p1 p2))
                       (huff-decode-range-inner block p1 p2 vbud))))
-            (if (null vl)
+            (if (not (stringp vl))
               (values -1 0 "")
-              (let ((used2 (fx+ used (fx+ (fx+ (len nm) (len vl)) 32))))
+              (let ((used2 (fx+ used (fx+ (fx+ nml (len vl)) 32))))
                 (if (fx> used2 16384)
                   (values -1 0 "")
                   (values p2 (fxor used2 (fxshl (fx+ cnt 1) 16)) vl)))))))))
