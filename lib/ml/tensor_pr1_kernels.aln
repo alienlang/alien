@@ -8,7 +8,8 @@
   (import ml.math_pure :as mp)
   (export eval-istft-f64-pv eval-conv-transpose2d-pv eval-conv-transpose2d-pv-cap
           eval-istft-f64-node eval-conv-transpose2d-node
-          eval-matmul-r4-cb eval-gather-cb eval-scatter-add-cb eval-concat-cb eval-where-cb)
+          eval-matmul-r4-cb eval-gather-cb eval-scatter-add-cb eval-concat-cb
+          eval-where-cb eval-cmp-cb eval-where-cmp-cb)
 
   ;; Coerces a numeric buffer element (i64, f64, or bool) to f64.
   (def- to-f64 ((v any)) -> f64
@@ -633,6 +634,53 @@
   (def- mm-store-f64 ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j cnt) dst (mm-store-f64 acc soff doff (fx+ j 1) cnt (f64-vec-set dst (fx+ doff j) (f64-vec-ref acc (fx+ soff j))))))
 
+  ;; 4-row x 8-K-step AVX2 microkernel into disjoint acc[0,64,128,192 + j] (4x B reuse, 2x fewer acc loads/stores, 0 B copy, exact k order).
+  (def- mm-r4-axpy8 ((apv f64-vec) (bpv f64-vec) (a0 i64) (ks i64) (bk i64) (n i64)
+                     (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) acc
+      (let* ((a1 (fx+ a0 ks)) (a2 (fx+ a1 ks)) (a3 (fx+ a2 ks))
+             (bk1 (fx+ bk n)) (bk2 (fx+ bk1 n)) (bk3 (fx+ bk2 n))
+             (bk4 (fx+ bk3 n)) (bk5 (fx+ bk4 n)) (bk6 (fx+ bk5 n)) (bk7 (fx+ bk6 n))
+             (b0 (f64-vec-ref bpv (fx+ bk j))) (b1 (f64-vec-ref bpv (fx+ bk1 j)))
+             (b2 (f64-vec-ref bpv (fx+ bk2 j))) (b3 (f64-vec-ref bpv (fx+ bk3 j)))
+             (b4 (f64-vec-ref bpv (fx+ bk4 j))) (b5 (f64-vec-ref bpv (fx+ bk5 j)))
+             (b6 (f64-vec-ref bpv (fx+ bk6 j))) (b7 (f64-vec-ref bpv (fx+ bk7 j)))
+             (j1 (fx+ j 64)) (j2 (fx+ j 128)) (j3 (fx+ j 192))
+             (r0 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc j) (f64* (f64-vec-ref apv a0) b0))
+                                                           (f64* (f64-vec-ref apv (fx+ a0 1)) b1))
+                                                     (f64* (f64-vec-ref apv (fx+ a0 2)) b2))
+                                               (f64* (f64-vec-ref apv (fx+ a0 3)) b3))
+                                         (f64* (f64-vec-ref apv (fx+ a0 4)) b4))
+                                   (f64* (f64-vec-ref apv (fx+ a0 5)) b5))
+                             (f64* (f64-vec-ref apv (fx+ a0 6)) b6))
+                       (f64* (f64-vec-ref apv (fx+ a0 7)) b7)))
+             (r1 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc j1) (f64* (f64-vec-ref apv a1) b0))
+                                                           (f64* (f64-vec-ref apv (fx+ a1 1)) b1))
+                                                     (f64* (f64-vec-ref apv (fx+ a1 2)) b2))
+                                               (f64* (f64-vec-ref apv (fx+ a1 3)) b3))
+                                         (f64* (f64-vec-ref apv (fx+ a1 4)) b4))
+                                   (f64* (f64-vec-ref apv (fx+ a1 5)) b5))
+                             (f64* (f64-vec-ref apv (fx+ a1 6)) b6))
+                       (f64* (f64-vec-ref apv (fx+ a1 7)) b7)))
+             (r2 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc j2) (f64* (f64-vec-ref apv a2) b0))
+                                                           (f64* (f64-vec-ref apv (fx+ a2 1)) b1))
+                                                     (f64* (f64-vec-ref apv (fx+ a2 2)) b2))
+                                               (f64* (f64-vec-ref apv (fx+ a2 3)) b3))
+                                         (f64* (f64-vec-ref apv (fx+ a2 4)) b4))
+                                   (f64* (f64-vec-ref apv (fx+ a2 5)) b5))
+                             (f64* (f64-vec-ref apv (fx+ a2 6)) b6))
+                       (f64* (f64-vec-ref apv (fx+ a2 7)) b7)))
+             (r3 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc j3) (f64* (f64-vec-ref apv a3) b0))
+                                                           (f64* (f64-vec-ref apv (fx+ a3 1)) b1))
+                                                     (f64* (f64-vec-ref apv (fx+ a3 2)) b2))
+                                               (f64* (f64-vec-ref apv (fx+ a3 3)) b3))
+                                         (f64* (f64-vec-ref apv (fx+ a3 4)) b4))
+                                   (f64* (f64-vec-ref apv (fx+ a3 5)) b5))
+                             (f64* (f64-vec-ref apv (fx+ a3 6)) b6))
+                       (f64* (f64-vec-ref apv (fx+ a3 7)) b7))))
+        (mm-r4-axpy8 apv bpv a0 ks bk n (fx+ j 1) tc
+                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc j r0) j1 r1) j2 r2) j3 r3)))))
+
   ;; Accumulates 4 unit-stride B rows into 4 tiled output rows acc[0,64,128,192 + j] (exact sequential-k IEEE-754 order).
   (def- mm-r4-axpy4 ((apv f64-vec) (bpv f64-vec) (a0 i64) (ks i64) (bk i64) (n i64)
                      (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
@@ -668,10 +716,13 @@
         (mm-r4-axpy1 bpv bk a0 a1 a2 a3 (fx+ j 1) tc
                      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc j r0) j1 r1) j2 r2) j3 r3)))))
 
-  ;; Steps p across [0, k) accumulating B rows into 4-row tiled accumulator acc[0..256).
+  ;; Steps p across [0, k) accumulating B rows into 4-row tiled accumulator acc[0..256) (8-step unrolled!).
   (def- mm-r4-k-loop ((apv f64-vec) (bpv f64-vec) (a0 i64) (ks i64) (bk i64) (left i64)
                       (n i64) (tc i64) (acc !f64-vec)) -> !f64-vec
     (cond
+      ((fx>= left 8)
+       (mm-r4-k-loop apv bpv (fx+ a0 8) ks (fx+ bk (fxshl n 3)) (fx- left 8) n tc
+                     (mm-r4-axpy8 apv bpv a0 ks bk n 0 tc acc)))
       ((fx>= left 4)
        (mm-r4-k-loop apv bpv (fx+ a0 4) ks (fx+ bk (fxshl n 2)) (fx- left 4) n tc
                      (mm-r4-axpy4 apv bpv a0 ks bk n 0 tc acc)))
@@ -735,7 +786,7 @@
          (mm-2d-f64 apv bpv j0 (fx+ i 1) m k n acc1 d1)))
       (t (mm-2d-f64 apv bpv (fx+ j0 64) 0 m k n acc dst))))
 
-  ;; DCE-friendly 4-row tiled 2D f32/f64 matmul callback attached by ml.ops/t-matmul (0 Wasm32 bytes when unused).
+  ;; DCE-friendly 4-row x 8-K-step tiled 2D f32/f64 matmul callback attached by ml.ops/t-matmul (0 Wasm32 bytes when unused).
   (def eval-matmul-r4-cb ((pvs (list any)) (args (list any))) -> any
     (let ((apv (mm-to-f64v (car pvs))) (bpv (mm-to-f64v (cadr pvs)))
           (dt (car args)) (m (cadr args)) (k (at args 2)) (n (at args 3)))
@@ -904,23 +955,149 @@
         (t
          (concat-f64-outer (pvs->f64vs pvs nil) lens 0 outer inner row-stride (f64-vec-make out-n 0.0))))))
 
-  ;; Flat f32-vec ternary selection from pvec bool mask cpv[0..n) into !f32-vec dst.
+  ;; 8-wide AVX2 ternary selection (vcmpeqps + vblendvps) over packed f32-vec bool mask cv[0..n).
+  (def- where-f32v-simd ((cv f32-vec) (xv f32-vec) (yv f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst
+      (where-f32v-simd cv xv yv (fx+ i 1) n
+                       (f32-vec-set dst i (if (f64= (f32-vec-ref cv i) 0.0) (f32-vec-ref yv i) (f32-vec-ref xv i))))))
+
+  ;; 4-wide AVX2 ternary selection (vcmpeqpd + vblendvpd) over packed f64-vec bool mask cv[0..n).
+  (def- where-f64v-simd ((cv f64-vec) (xv f64-vec) (yv f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst
+      (where-f64v-simd cv xv yv (fx+ i 1) n
+                       (f64-vec-set dst i (if (f64= (f64-vec-ref cv i) 0.0) (f64-vec-ref yv i) (f64-vec-ref xv i))))))
+
+  ;; BigInt-safe truthiness check for fallback pvec bool masks.
+  (def- pvec-bool-nz-p ((c any)) -> bool
+    (cond ((fixnump c) (not (fx= c 0))) ((f64p c) (not (f64= c 0.0))) ((numberp c) (not (= c 0))) (t (not (null c)))))
+
+  ;; Fallback flat f32-vec ternary selection from pvec bool mask cpv[0..n) into !f32-vec dst.
   (def- where-f32v-loop ((cpv any) (xv f32-vec) (yv f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst
-      (let* ((c (pvec-ref cpv i))
-             (v (if (not (fx= c 0)) (f32-vec-ref xv i) (f32-vec-ref yv i))))
+      (let ((v (if (pvec-bool-nz-p (pvec-ref cpv i)) (f32-vec-ref xv i) (f32-vec-ref yv i))))
         (where-f32v-loop cpv xv yv (fx+ i 1) n (f32-vec-set dst i v)))))
 
-  ;; Flat f64-vec ternary selection from pvec bool mask cpv[0..n) into !f64-vec dst.
+  ;; Fallback flat f64-vec ternary selection from pvec bool mask cpv[0..n) into !f64-vec dst.
   (def- where-f64v-loop ((cpv any) (xv f64-vec) (yv f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst
-      (let* ((c (pvec-ref cpv i))
-             (v (if (not (fx= c 0)) (f64-vec-ref xv i) (f64-vec-ref yv i))))
+      (let ((v (if (pvec-bool-nz-p (pvec-ref cpv i)) (f64-vec-ref xv i) (f64-vec-ref yv i))))
         (where-f64v-loop cpv xv yv (fx+ i 1) n (f64-vec-set dst i v)))))
 
-  ;; DCE-friendly flat where callback attached by ml.ops/t-where for f32/f64 tensors.
+  ;; DCE-friendly flat SIMD where callback attached by ml.ops/t-where for f32/f64 tensors.
   (def eval-where-cb ((pvs (list any)) (args (list any))) -> any
     (let ((cpv (car pvs)) (xpv (cadr pvs)) (ypv (at pvs 2)) (dt (car args)) (n (cadr args)))
       (if (eq dt 'f32)
-        (where-f32v-loop cpv (p1k-to-f32v xpv) (p1k-to-f32v ypv) 0 n (f32-vec-make n 0.0))
-        (where-f64v-loop cpv (mm-to-f64v xpv) (mm-to-f64v ypv) 0 n (f64-vec-make n 0.0))))))
+        (let ((xv (p1k-to-f32v xpv)) (yv (p1k-to-f32v ypv)))
+          (cond
+            ((f32-vecp cpv) (where-f32v-simd cpv xv yv 0 n (f32-vec-make n 0.0)))
+            ((f64-vecp cpv) (where-f32v-simd (p1k-f64v->f32v cpv 0 n (f32-vec-make n 0.0)) xv yv 0 n (f32-vec-make n 0.0)))
+            (t (where-f32v-loop cpv xv yv 0 n (f32-vec-make n 0.0)))))
+        (let ((xv (mm-to-f64v xpv)) (yv (mm-to-f64v ypv)))
+          (cond
+            ((f64-vecp cpv) (where-f64v-simd cpv xv yv 0 n (f64-vec-make n 0.0)))
+            ((f32-vecp cpv) (where-f64v-simd (mm-f32v->f64v cpv 0 n (f64-vec-make n 0.0)) xv yv 0 n (f64-vec-make n 0.0)))
+            (t (where-f64v-loop cpv xv yv 0 n (f64-vec-make n 0.0))))))))
+
+  ;; 8-wide AVX2 f32 comparison kernels writing packed 0.0/1.0 into !f32-vec (exact IEEE-754 NaN semantics).
+  (def- cmp-f32-eq ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d (cmp-f32-eq a b (fx+ i 1) n (f32-vec-set d i (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) 1.0 0.0)))))
+  (def- cmp-f32-ne ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d (cmp-f32-ne a b (fx+ i 1) n (f32-vec-set d i (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) 0.0 1.0)))))
+  (def- cmp-f32-lt ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d (cmp-f32-lt a b (fx+ i 1) n (f32-vec-set d i (if (f64< (f32-vec-ref a i) (f32-vec-ref b i)) 1.0 0.0)))))
+  (def- cmp-f32-le ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d
+      (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))
+        (cmp-f32-le a b (fx+ i 1) n (f32-vec-set d i (if (or (f64< x y) (f64= x y)) 1.0 0.0))))))
+  (def- cmp-f32-gt ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d (cmp-f32-gt a b (fx+ i 1) n (f32-vec-set d i (if (f64> (f32-vec-ref a i) (f32-vec-ref b i)) 1.0 0.0)))))
+  (def- cmp-f32-ge ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d
+      (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))
+        (cmp-f32-ge a b (fx+ i 1) n (f32-vec-set d i (if (or (f64> x y) (f64= x y)) 1.0 0.0))))))
+
+  ;; 4-wide AVX2 f64 comparison kernels writing packed 0.0/1.0 into !f64-vec (exact IEEE-754 NaN semantics).
+  (def- cmp-f64-eq ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d (cmp-f64-eq a b (fx+ i 1) n (f64-vec-set d i (if (f64= (f64-vec-ref a i) (f64-vec-ref b i)) 1.0 0.0)))))
+  (def- cmp-f64-ne ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d (cmp-f64-ne a b (fx+ i 1) n (f64-vec-set d i (if (f64= (f64-vec-ref a i) (f64-vec-ref b i)) 0.0 1.0)))))
+  (def- cmp-f64-lt ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d (cmp-f64-lt a b (fx+ i 1) n (f64-vec-set d i (if (f64< (f64-vec-ref a i) (f64-vec-ref b i)) 1.0 0.0)))))
+  (def- cmp-f64-le ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d
+      (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+        (cmp-f64-le a b (fx+ i 1) n (f64-vec-set d i (if (or (f64< x y) (f64= x y)) 1.0 0.0))))))
+  (def- cmp-f64-gt ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d (cmp-f64-gt a b (fx+ i 1) n (f64-vec-set d i (if (f64> (f64-vec-ref a i) (f64-vec-ref b i)) 1.0 0.0)))))
+  (def- cmp-f64-ge ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d
+      (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+        (cmp-f64-ge a b (fx+ i 1) n (f64-vec-set d i (if (or (f64> x y) (f64= x y)) 1.0 0.0))))))
+
+  ;; DCE-friendly flat SIMD comparison callback attached by ml.ops for same-shape f32/f64 comparisons.
+  (def eval-cmp-cb ((pvs (list any)) (args (list any))) -> any
+    (let ((op (car args)) (dt (cadr args)) (n (at args 2)))
+      (if (eq dt 'f32)
+        (let ((a (p1k-to-f32v (car pvs))) (b (p1k-to-f32v (cadr pvs))))
+          (case op
+            (eq (cmp-f32-eq a b 0 n (f32-vec-make n 0.0))) (ne (cmp-f32-ne a b 0 n (f32-vec-make n 0.0)))
+            (lt (cmp-f32-lt a b 0 n (f32-vec-make n 0.0))) (le (cmp-f32-le a b 0 n (f32-vec-make n 0.0)))
+            (gt (cmp-f32-gt a b 0 n (f32-vec-make n 0.0))) (else (cmp-f32-ge a b 0 n (f32-vec-make n 0.0)))))
+        (let ((a (mm-to-f64v (car pvs))) (b (mm-to-f64v (cadr pvs))))
+          (case op
+            (eq (cmp-f64-eq a b 0 n (f64-vec-make n 0.0))) (ne (cmp-f64-ne a b 0 n (f64-vec-make n 0.0)))
+            (lt (cmp-f64-lt a b 0 n (f64-vec-make n 0.0))) (le (cmp-f64-le a b 0 n (f64-vec-make n 0.0)))
+            (gt (cmp-f64-gt a b 0 n (f64-vec-make n 0.0))) (else (cmp-f64-ge a b 0 n (f64-vec-make n 0.0))))))))
+
+  ;; Fused single-pass 8-wide AVX2 where(cmp(a, b), x, y) kernels over f32-vec (zero intermediate mask allocation).
+  (def- wcmp-f32-eq ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d (wcmp-f32-eq a b x y (fx+ i 1) n (f32-vec-set d i (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) (f32-vec-ref x i) (f32-vec-ref y i))))))
+  (def- wcmp-f32-ne ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d (wcmp-f32-ne a b x y (fx+ i 1) n (f32-vec-set d i (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) (f32-vec-ref y i) (f32-vec-ref x i))))))
+  (def- wcmp-f32-lt ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d (wcmp-f32-lt a b x y (fx+ i 1) n (f32-vec-set d i (if (f64< (f32-vec-ref a i) (f32-vec-ref b i)) (f32-vec-ref x i) (f32-vec-ref y i))))))
+  (def- wcmp-f32-le ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d
+      (let ((av (f32-vec-ref a i)) (bv (f32-vec-ref b i)))
+        (wcmp-f32-le a b x y (fx+ i 1) n (f32-vec-set d i (if (or (f64< av bv) (f64= av bv)) (f32-vec-ref x i) (f32-vec-ref y i)))))))
+  (def- wcmp-f32-gt ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d (wcmp-f32-gt a b x y (fx+ i 1) n (f32-vec-set d i (if (f64> (f32-vec-ref a i) (f32-vec-ref b i)) (f32-vec-ref x i) (f32-vec-ref y i))))))
+  (def- wcmp-f32-ge ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
+    (if (fx>= i n) d
+      (let ((av (f32-vec-ref a i)) (bv (f32-vec-ref b i)))
+        (wcmp-f32-ge a b x y (fx+ i 1) n (f32-vec-set d i (if (or (f64> av bv) (f64= av bv)) (f32-vec-ref x i) (f32-vec-ref y i)))))))
+
+  ;; Fused single-pass 4-wide AVX2 where(cmp(a, b), x, y) kernels over f64-vec (zero intermediate mask allocation).
+  (def- wcmp-f64-eq ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d (wcmp-f64-eq a b x y (fx+ i 1) n (f64-vec-set d i (if (f64= (f64-vec-ref a i) (f64-vec-ref b i)) (f64-vec-ref x i) (f64-vec-ref y i))))))
+  (def- wcmp-f64-ne ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d (wcmp-f64-ne a b x y (fx+ i 1) n (f64-vec-set d i (if (f64= (f64-vec-ref a i) (f64-vec-ref b i)) (f64-vec-ref y i) (f64-vec-ref x i))))))
+  (def- wcmp-f64-lt ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d (wcmp-f64-lt a b x y (fx+ i 1) n (f64-vec-set d i (if (f64< (f64-vec-ref a i) (f64-vec-ref b i)) (f64-vec-ref x i) (f64-vec-ref y i))))))
+  (def- wcmp-f64-le ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d
+      (let ((av (f64-vec-ref a i)) (bv (f64-vec-ref b i)))
+        (wcmp-f64-le a b x y (fx+ i 1) n (f64-vec-set d i (if (or (f64< av bv) (f64= av bv)) (f64-vec-ref x i) (f64-vec-ref y i)))))))
+  (def- wcmp-f64-gt ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d (wcmp-f64-gt a b x y (fx+ i 1) n (f64-vec-set d i (if (f64> (f64-vec-ref a i) (f64-vec-ref b i)) (f64-vec-ref x i) (f64-vec-ref y i))))))
+  (def- wcmp-f64-ge ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i n) d
+      (let ((av (f64-vec-ref a i)) (bv (f64-vec-ref b i)))
+        (wcmp-f64-ge a b x y (fx+ i 1) n (f64-vec-set d i (if (or (f64> av bv) (f64= av bv)) (f64-vec-ref x i) (f64-vec-ref y i)))))))
+
+  ;; DCE-friendly fused where(cmp(a, b), x, y) callback attached by ml.ops/t-where.
+  (def eval-where-cmp-cb ((pvs (list any)) (args (list any))) -> any
+    (let ((op (car args)) (dt (cadr args)) (n (at args 2)))
+      (if (eq dt 'f32)
+        (let ((a (p1k-to-f32v (car pvs))) (b (p1k-to-f32v (cadr pvs)))
+              (x (p1k-to-f32v (at pvs 2))) (y (p1k-to-f32v (at pvs 3))))
+          (case op
+            (eq (wcmp-f32-eq a b x y 0 n (f32-vec-make n 0.0))) (ne (wcmp-f32-ne a b x y 0 n (f32-vec-make n 0.0)))
+            (lt (wcmp-f32-lt a b x y 0 n (f32-vec-make n 0.0))) (le (wcmp-f32-le a b x y 0 n (f32-vec-make n 0.0)))
+            (gt (wcmp-f32-gt a b x y 0 n (f32-vec-make n 0.0))) (else (wcmp-f32-ge a b x y 0 n (f32-vec-make n 0.0)))))
+        (let ((a (mm-to-f64v (car pvs))) (b (mm-to-f64v (cadr pvs)))
+              (x (mm-to-f64v (at pvs 2))) (y (mm-to-f64v (at pvs 3))))
+          (case op
+            (eq (wcmp-f64-eq a b x y 0 n (f64-vec-make n 0.0))) (ne (wcmp-f64-ne a b x y 0 n (f64-vec-make n 0.0)))
+            (lt (wcmp-f64-lt a b x y 0 n (f64-vec-make n 0.0))) (le (wcmp-f64-le a b x y 0 n (f64-vec-make n 0.0)))
+            (gt (wcmp-f64-gt a b x y 0 n (f64-vec-make n 0.0))) (else (wcmp-f64-ge a b x y 0 n (f64-vec-make n 0.0)))))))))

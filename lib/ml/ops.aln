@@ -34,7 +34,7 @@
           t-cross-entropy t-rope t-rope-offset t-rope-pair-offset t-rope-interleaved
           t-mask-causal-scores t-causal-sdpa t-sdpa t-decode-attention
           t-pad-1d t-pad-2d t-conv1d t-conv2d t-conv-transpose2d t-istft expand-conv-op expand-conv-with
-          t-gelu-tanh-cached t-decode-attention-cached
+          t-gelu-tanh-cached t-decode-attention-cached t-rope-pair-offset-cached t-causal-sdpa-cached
           CpuFusion make-cpufusion tensor-cpu-fusion cpufusion-verb cpufusion-inputs cpufusion-args with-cpu-fusion)
   ;; Optional eager CPU lowering. Portable consumers still see the complete primitive op.
   (struct CpuFusion (verb sym) (inputs (list (? ten/Tensor))) (args (list any)))
@@ -219,24 +219,40 @@
   ;; Elementwise minimum with right-aligned broadcasting.
   (def t-min ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
     (make-binary "t-min" 'min nil a b))
+  ;; Builds a comparison op Tensor, attaching DCE-friendly SIMD callback for same-shape f32/f64 inputs.
+  (def- make-cmp ((fn-name str) (op sym) (a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (let* ((out (make-binary fn-name op 'bool a b))
+           (in-dt (ten/tensor-dtype a))
+           (n (ten/tensor-numel out)))
+      (if (and (or (eq in-dt 'f32) (eq in-dt 'f64)) (fx<= n 33554432)
+               (_cu/cpu-shape-eq (ten/tensor-shape a) (ten/tensor-shape b)))
+        (with-pure-cb out p1k/eval-cmp-cb (list a b) (list op in-dt n))
+        out)))
   ;; Elementwise equality comparison returning a bool Tensor.
-  (def t-eq ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
-    (make-binary "t-eq" 'eq 'bool a b))
+  (def t-eq ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor (make-cmp "t-eq" 'eq a b))
   ;; Elementwise inequality comparison returning a bool Tensor.
-  (def t-ne ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
-    (make-binary "t-ne" 'ne 'bool a b))
+  (def t-ne ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor (make-cmp "t-ne" 'ne a b))
   ;; Elementwise less-than comparison returning a bool Tensor.
-  (def t-lt ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
-    (make-binary "t-lt" 'lt 'bool a b))
+  (def t-lt ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor (make-cmp "t-lt" 'lt a b))
   ;; Elementwise less-than-or-equal comparison returning a bool Tensor.
-  (def t-le ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
-    (make-binary "t-le" 'le 'bool a b))
+  (def t-le ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor (make-cmp "t-le" 'le a b))
   ;; Elementwise greater-than comparison returning a bool Tensor.
-  (def t-gt ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
-    (make-binary "t-gt" 'gt 'bool a b))
+  (def t-gt ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor (make-cmp "t-gt" 'gt a b))
   ;; Elementwise greater-than-or-equal comparison returning a bool Tensor.
-  (def t-ge ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
-    (make-binary "t-ge" 'ge 'bool a b))
+  (def t-ge ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor (make-cmp "t-ge" 'ge a b))
+  ;; Returns (op a b) when cond-t is an unrealized same-shape dt comparison suitable for fused where-cmp.
+  (def- where-cmp-match ((cond-t ten/Tensor) (dt sym) (sh (list i64))) -> any
+    (let ((nd (ten/tensor-node cond-t)))
+      (if (and (null (ten/tensor-storage cond-t)) (pairp nd) (eq (car nd) 'op))
+        (let ((op (cadr nd)) (cins (at nd 2)))
+          (if (and (or (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge))
+                   (pairp cins) (pairp (cdr cins)) (null (cddr cins))
+                   (eq (ten/tensor-dtype (car cins)) dt)
+                   (_cu/cpu-shape-eq (ten/tensor-shape (car cins)) sh)
+                   (_cu/cpu-shape-eq (ten/tensor-shape (cadr cins)) sh))
+            (list op (car cins) (cadr cins))
+            nil))
+        nil)))
   ;; Elementwise ternary selection (cond ? x : y) with 3-way right-aligned broadcasting.
   (def t-where ((cond-t ten/Tensor) (x ten/Tensor) (y ten/Tensor)) -> ten/Tensor
     (cond
@@ -255,7 +271,10 @@
               (out (ten/make-op-tensor-raw 'where dt out-sh ins '()))
               (n (shf/fast-shape-numel out-sh)))
          (if (and (or (eq dt 'f32) (eq dt 'f64)) (fx<= n 33554432))
-           (with-pure-cb out p1k/eval-where-cb ins (list dt n))
+           (let ((cm (where-cmp-match ce dt out-sh)))
+             (if (not (null cm))
+               (with-pure-cb out p1k/eval-where-cmp-cb (list (cadr cm) (at cm 2) xe ye) (list (car cm) dt n))
+               (with-pure-cb out p1k/eval-where-cb ins (list dt n))))
            out)))))
   ;; Linear algebra
   ;; Fast matmul output shape for common valid rank-2/3/4 patterns; nil defers to fast-shape-matmul.
@@ -972,18 +991,27 @@
            (d (_cu/nth-i64 shape 3))
            (tables (rope-tables (_cu/nth-i64 shape 2) d (ten/tensor-dtype x) base pos-offset)))
       (car (rope-rotate-with-hint x shape tables base pos-offset nil))))
-  ;; Rotates query and key tensors with one table, even when their head counts differ.
-  (def t-rope-pair-offset ((q ten/Tensor) (k ten/Tensor) (base f64) (pos-offset i64)) -> (pair ten/Tensor ten/Tensor)
+  ;; Rotates query and key tensors sharing cached (tables . bcast) across stacked Transformer layers (bit-exact IDs).
+  ;; Rotates q and k with a shared (key tables . bcast) cache across stacked layers, validating cache key before reuse.
+  (def t-rope-pair-offset-cached ((q ten/Tensor) (k ten/Tensor) (base f64) (pos-offset i64) (cache any))
+    -> (pair (pair ten/Tensor ten/Tensor) any)
     (let* ((qs (rope-shape q))
            (ks (rope-shape k))
            (s (_cu/nth-i64 qs 2))
            (d (_cu/nth-i64 qs 3))
            (dt (ten/tensor-dtype q)))
       (if (and (fx= s (_cu/nth-i64 ks 2)) (fx= d (_cu/nth-i64 ks 3)) (eq dt (ten/tensor-dtype k)))
-        (let* ((tables (rope-tables s d dt base pos-offset))
-               (rq (rope-rotate-with-hint q qs tables base pos-offset nil)))
-          (cons (car rq) (car (rope-rotate-with-hint k ks tables base pos-offset (cdr rq)))))
+        (let* ((key (list s d dt base pos-offset))
+               (hit (and (pairp cache) (equal (car cache) key) (pairp (cdr cache))))
+               (tables (if hit (car (cdr cache)) (rope-tables s d dt base pos-offset)))
+               (b0 (if hit (cdr (cdr cache)) nil))
+               (rq (rope-rotate-with-hint q qs tables base pos-offset b0)))
+          (cons (cons (car rq) (car (rope-rotate-with-hint k ks tables base pos-offset (cdr rq))))
+                (cons key (cons tables (cdr rq)))))
         (error "t-rope-pair-offset: query and key must match in length, width, and dtype"))))
+  ;; Rotates query and key tensors with one table, even when their head counts differ.
+  (def t-rope-pair-offset ((q ten/Tensor) (k ten/Tensor) (base f64) (pos-offset i64)) -> (pair ten/Tensor ten/Tensor)
+    (car (t-rope-pair-offset-cached q k base pos-offset nil)))
   ;; Rotary Positional Embedding (NeoX half-split) for x of shape (B, H, S, D) with even D.
   (def t-rope ((x ten/Tensor) (base f64)) -> ten/Tensor
     (t-rope-offset x base 0))
@@ -1055,40 +1083,46 @@
            (scaled (ten/make-op-tensor-raw 'mul dt rsh (list raw (scaleconst-value c)) '()))
            (out (t-matmul (t-softmax scaled -1) v)))
       (cons (maybe-fuse-sdpa out q k v nil scale) c)))
-  ;; Causal Scaled Dot-Product Attention for q, k, v of shape (B, H, S, D).
-  (def t-causal-sdpa ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)) -> ten/Tensor
+  ;; Causal SDPA sharing cached (scale-const future-mask ninf-fill) across stacked layers (identical DAG & IDs).
+  (def t-causal-sdpa-cached ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor) (cache any)) -> (pair ten/Tensor any)
     (let* ((qsh (ten/tensor-shape q))
            (ksh (ten/tensor-shape k))
            (vsh (ten/tensor-shape v))
            (dt (ten/tensor-dtype q)))
       (cond
-        ((or (not (fx= (ten/tensor-rank q) 4))
-             (not (fx= (ten/tensor-rank k) 4))
-             (not (fx= (ten/tensor-rank v) 4)))
+        ((or (not (fx= (ten/tensor-rank q) 4)) (not (fx= (ten/tensor-rank k) 4)) (not (fx= (ten/tensor-rank v) 4)))
          (error "t-causal-sdpa: q, k, v must have rank 4 (B, H, S, D)"))
-        ((or (not (eq dt (ten/tensor-dtype k)))
-             (not (eq dt (ten/tensor-dtype v))))
+        ((or (not (eq dt (ten/tensor-dtype k))) (not (eq dt (ten/tensor-dtype v))))
          (error "t-causal-sdpa: q, k, v must have matching dtypes"))
         ((not (_cu/float-dtype-p dt))
          (error "t-causal-sdpa: requires floating-point tensors"))
-        ((or (not (fx= (_cu/nth-i64 qsh 0) (_cu/nth-i64 ksh 0)))
-             (not (fx= (_cu/nth-i64 qsh 0) (_cu/nth-i64 vsh 0)))
-             (not (fx= (_cu/nth-i64 qsh 1) (_cu/nth-i64 ksh 1)))
-             (not (fx= (_cu/nth-i64 qsh 1) (_cu/nth-i64 vsh 1)))
-             (not (fx= (_cu/nth-i64 qsh 2) (_cu/nth-i64 ksh 2)))
-             (not (fx= (_cu/nth-i64 qsh 2) (_cu/nth-i64 vsh 2)))
+        ((or (not (fx= (_cu/nth-i64 qsh 0) (_cu/nth-i64 ksh 0))) (not (fx= (_cu/nth-i64 qsh 0) (_cu/nth-i64 vsh 0)))
+             (not (fx= (_cu/nth-i64 qsh 1) (_cu/nth-i64 ksh 1))) (not (fx= (_cu/nth-i64 qsh 1) (_cu/nth-i64 vsh 1)))
+             (not (fx= (_cu/nth-i64 qsh 2) (_cu/nth-i64 ksh 2))) (not (fx= (_cu/nth-i64 qsh 2) (_cu/nth-i64 vsh 2)))
              (not (fx= (_cu/nth-i64 qsh 3) (_cu/nth-i64 ksh 3))))
          (error "t-causal-sdpa: q, k, v shape mismatch (expected matching B, H, S and q.D == k.D)"))
         (t
-         (let* ((s (_cu/nth-i64 qsh 2))
-                (d (_cu/nth-i64 qsh 3)))
+         (let* ((s (_cu/nth-i64 qsh 2)) (d (_cu/nth-i64 qsh 3)))
            (if (fx<= d 0)
              (error "t-causal-sdpa: head dimension D must be positive")
              (let* ((kt (ten/t-transpose k -2 -1))
                     (scale (f64/ 1.0 (f64sqrt (f64 d))))
-                    (scores (t-mul (t-matmul q kt) (ten/tensor-full '() dt scale)))
-                    (weights (t-softmax (t-mask-causal-scores scores s) -1)))
-               (maybe-fuse-sdpa (t-matmul weights v) q k v t scale))))))))
+                    (raw (t-matmul q kt))
+                    (rsh (ten/tensor-shape raw))
+                    (ckey (list dt rsh scale))
+                    (c0 (if (and (pairp cache) (equal (car cache) ckey)) cache
+                          (let* ((sc (scale-const dt rsh scale nil))
+                                 (pos (ten/tensor-arange s 'i64))
+                                 (fut (maybe-expand (t-lt (ten/t-unsqueeze pos 1) (ten/t-unsqueeze pos 0)) rsh))
+                                 (nf (maybe-expand (ten/tensor-full '() dt (num/f64-ninf)) rsh)))
+                            (list ckey sc fut nf))))
+                    (scores (ten/make-op-tensor-raw 'mul dt rsh (list raw (scaleconst-value (cadr c0))) '()))
+                    (masked (t-where (at c0 2) (at c0 3) scores))
+                    (weights (t-softmax masked -1)))
+               (cons (maybe-fuse-sdpa (t-matmul weights v) q k v t scale) c0))))))))
+  ;; Causal Scaled Dot-Product Attention for q, k, v of shape (B, H, S, D).
+  (def t-causal-sdpa ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)) -> ten/Tensor
+    (car (t-causal-sdpa-cached q k v nil)))
   ;; Fused RecSys, Jagged Sequence, and Sorting/Bucketing Ops (Standard Open-Source APIs)
   ;; Fused CSR EmbeddingBag forward (matches torch.nn.functional.embedding_bag).
   (def t-embedding-bag ((table ten/Tensor) (values ten/Tensor) (offsets ten/Tensor)
