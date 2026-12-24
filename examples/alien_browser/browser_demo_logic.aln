@@ -1,0 +1,94 @@
+;;; Zero-capability browser shell logic shared by the Wasm bridge and native tests.
+(module browser_demo_logic
+  (export max-frame max-id frame encode-next decode select-ab fault corpus-counts)
+  (import browser.storage_alienfs :as fs)
+  (import json :as json)
+
+  ;; Each compact [url,title] contributes seven punctuation bytes plus a comma after the first.
+  ;; Stop at the first overflow: the previous shell removed suffixes, never individual entries.
+  (def- fit-pairs ((xs any) (i i64) (left i64)) -> (pair i64 i64)
+    (cond
+      ((or (not (vecp xs)) (fx>= i (len xs))) (cons i left))
+      (t
+       (let ((p (at xs i)))
+         (if (not (and (vecp p) (fx= (len p) 2) (stringp (at p 0)) (stringp (at p 1)))) (cons i -1)
+           (let* ((u (at p 0)) (title (at p 1))
+                  (l1 (json/json-escaped-slice-rem u 0 (len u) (fx- left (if (fx= i 0) 7 8))))
+                  (l2 (json/json-escaped-slice-rem title 0 (len title) l1)))
+             (if (fx< l2 0) (cons i -1) (fit-pairs xs (fx+ i 1) l2))))))))
+
+  ;; Reserve tabs, then bookmarks, then history. A partial higher-priority list leaves no
+  ;; lower-priority entries. The search engine still assigns IDs in bookmark/history/tab order.
+  (def corpus-counts ((bms any) (his any) (tabs any)) -> (vec i64)
+    (let* ((available (fx- 1048576 (len "{\"bookmarks\":[],\"history\":[],\"tabs\":[]}")))
+           (t0 (fit-pairs tabs 0 available)) (b (fit-pairs bms 0 (cdr t0))) (h (fit-pairs his 0 (cdr b))))
+      (vec (car b) (car h) (car t0))))
+
+  ;; Keep the demo's opt-in bulk CRC path: storage_alienfs uses a bit-at-a-time checksum
+  ;; and its selector returns no slot identity. Share the canonical limits and quota predicate.
+  (def max-frame () -> i64 (fs/AOSOPFS-MAX-ORIGIN-BYTES))
+
+  ;; Keep generation and boot identity exactly representable in the host.
+  (def max-id () -> i64 (fs/AOSOPFS-MAX-SAFE-U52))
+
+  ;; Serialize u52 in its two little-endian header words.
+  (def- push-id ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-u32! sb (fxand v 4294967295)) (fxshr v 32)))
+
+  ;; Reject nonzero reserved bits before constructing a possibly oversized integer.
+  (def- read-id ((s str) (off i64)) -> i64
+    (let ((hi (bytes-u32-at s (fx+ off 4))))
+      (if (fx> hi 1048575) -1 (fx+ (bytes-u32-at s off) (fxshl hi 32)))))
+
+  ;; Invalid identities and over-quota payloads cannot produce a frame, even for a retry.
+  (def frame ((gen i64) (boot i64) (payload str)) -> str
+    (if (or (fx< gen 0) (fx> gen (max-id)) (fx< boot 0) (fx> boot (max-id))
+            (not (fs/alienfs-origin-quota-ok? (fx+ (len payload) 32) (fx+ (len payload) 32))))
+      ""
+      (let* ((n (len payload))
+             ((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ n 28)) (fs/AOSOPFS-MAGIC)))
+             ((sb !strbuf) (push-id (push-id sb gen) boot))
+             (body (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! sb n) payload)))
+             (crc (bytes-crc32c body 0 (len body))))
+        (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ n 32)) body) crc)))))
+
+  ;; Produce the host's packed gen, boot, CRC, payload only after validating the entire frame.
+  (def decode ((raw str)) -> (pair i64 str)
+    (let ((n (len raw)))
+      (if (or (fx< n 32) (fx> n (max-frame)) (not (string-eq-at raw 0 (fs/AOSOPFS-MAGIC)))
+              (not (fx= (bytes-u32-at raw 24) (fx- n 32))))
+        (cons -1 "")
+        (let ((gen (read-id raw 8)) (crc-pos (fx- n 4)))
+          (if (or (fx< gen 0) (fx< (read-id raw 16) 0)
+                  (not (fx= (bytes-u32-at raw crc-pos) (bytes-crc32c raw 0 crc-pos))))
+            (cons -1 "")
+            (cons gen (cat (sub raw 8 24) (sub raw crc-pos n) (sub raw 28 crc-pos))))))))
+
+  ;; The durable A/B reader prefers B on a tie and ignores corrupt slots independently.
+  (def select-ab ((a str) (b str)) -> str
+    (let ((ra (decode a)) (rb (decode b)))
+      (cond
+        ((and (fx>= (car rb) 0) (fx>= (car rb) (car ra))) (cat (bytes-byte 2) (cdr rb)))
+        ((fx>= (car ra) 0) (cat (bytes-byte 1) (cdr ra)))
+        (t ""))))
+
+  ;; Damage one byte without altering the checksum or the committed slot.
+  (def- flip ((s str) (pos i64) (mask i64)) -> str
+    (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) mask)) (sub s (fx+ pos 1) (len s))))
+
+  ;; Keep the original fault-injection ABI for standalone callers and memory-backend writes.
+  (def fault ((raw str) (mode i64)) -> str
+    (let ((n (len raw)))
+      (cond
+        ((and (fx= mode 1) (fx> n 16)) (sub raw 0 (if (fx< n 32) 16 (fxshr n 1))))
+        ((and (fx= mode 2) (fx> n 0)) (flip raw (fx- n 1) 255))
+        ((and (fx= mode 3) (fx> n 28)) (flip raw 28 1))
+        (t raw))))
+
+  ;; Plan one pending write. The slot byte is transport metadata, not part of the stored frame.
+  ;; Even a truncated frame retains the generation at offset 8. Only the host can confirm I/O.
+  (def encode-next ((gen i64) (boot i64) (last-a bool) (payload str) (mode i64)) -> str
+    (if (or (fx< gen 0) (fx>= gen (max-id))) ""
+      (let ((raw (frame (fx+ gen 1) boot payload)))
+        (if (fx= (len raw) 0) "" (cat (if last-a "b" "a") (fault raw mode))))))
+)

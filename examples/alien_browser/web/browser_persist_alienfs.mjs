@@ -45,10 +45,14 @@ export function crc32c(bytes, offset = 0, len = undefined, mw = null) {
   return rc >>> 0;
 }
 
-export function encodeOpfsFrame(gen, bootId, payloadBytes, mw = null) {
+function checkedPayload(gen, bootId, bytes) {
   assertSafeU52(gen, "gen"); assertSafeU52(bootId, "bootId");
-  const payload = toByteView(payloadBytes), total = OPFS_OVERHEAD + payload.byteLength;
+  const payload = toByteView(bytes), total = OPFS_OVERHEAD + payload.byteLength;
   if (total > MAX_ORIGIN_BYTES) throw new RangeError(`ERR_QUOTA: AOSOPFS1 frame (${total} B) exceeds ${MAX_ORIGIN_BYTES} B`);
+  return payload;
+}
+export function encodeOpfsFrame(gen, bootId, payloadBytes, mw = null) {
+  const payload = checkedPayload(gen, bootId, payloadBytes), total = OPFS_OVERHEAD + payload.byteLength;
   const w = needWasm(mw, "browser_media_opfs_encode");
   const out = w.withStrings([payload], (p) => w.callRawBytes("browser_media_opfs_encode", [BigInt(gen), BigInt(bootId), ...p], w.json, total, MAX_ORIGIN_BYTES));
   if (!out || out.byteLength !== total) throw new Error("ERR_IO: AOSOPFS1 encode failed");
@@ -86,18 +90,24 @@ class AbPersistBase {
     this.lastSlot = pick.slot; this.gen = pick.frame.gen; this.bootId = pick.frame.bootId;
     return pick.frame;
   }
-  _nextFrame(payload) {
-    const nextGen = assertSafeU52(this.gen + 1, "gen");
-    return { nextGen, target: this.lastSlot === "a" ? "b" : "a", frame: encodeOpfsFrame(nextGen, this.bootId, payload, this._mw) };
+  _nextFrame(bytes, faultMode = "none") {
+    const payload = checkedPayload(this.gen + 1, this.bootId, bytes), w = needWasm(this._mw, "browser_media_opfs_next");
+    const mode = Object.hasOwn(FAULT_MODES, faultMode) ? FAULT_MODES[faultMode] : 0n;
+    const size = payload.length + OPFS_OVERHEAD, args = [this.gen, this.bootId, this.lastSlot === "a", mode];
+    const out = w.callStrRaw("browser_media_opfs_next", [payload], args, w.json, size + 1);
+    if (out?.length !== 1 + (mode === 1n ? size >> 1 : size) || out[0] !== (this.lastSlot === "a" ? 98 : 97)) throw new Error("ERR_IO: AOSOPFS1 encode failed");
+    const gen = Number(new DataView(out.buffer, out.byteOffset + 9, 8).getBigUint64(0, true));
+    return { slot: String.fromCharCode(out[0]), gen, frame: out.slice(1) };
   }
-  _runAbUpdate(readCur, writeTarget, transformFn, durable) {
+  load() { return this._enqueue(() => this._loadUnlocked()); }
+  update(transformFn) {
     return this._enqueue(async () => {
-      const cur = await readCur(), nextPayload = await transformFn(cur ? cur.payload : null);
-      if (nextPayload == null) return null;
-      const { nextGen, target, frame } = this._nextFrame(nextPayload);
-      await writeTarget(target, frame);
-      this.lastSlot = target; this.gen = nextGen;
-      return { slot: target, gen: nextGen, bytes: frame.byteLength, durable };
+      const cur = await this._loadUnlocked(), payload = await transformFn(cur ? cur.payload : null);
+      if (payload == null) return null;
+      const { slot, gen, frame } = this._nextFrame(payload);
+      await this._write(slot, frame);
+      this.lastSlot = slot; this.gen = gen;
+      return { slot, gen, bytes: frame.byteLength, durable: this.durable };
     });
   }
   save(payloadBytes) { return this.update(() => payloadBytes); }
@@ -105,23 +115,16 @@ class AbPersistBase {
 
 export class MemAbPersistBackend extends AbPersistBase {
   constructor(mw = null) { super("memory-ab", false, null, mw); this.slotA = this.slotB = null; }
-  _setSlot(t, f) { if (t === "a") this.slotA = f; else this.slotB = f; }
-  _readCur() { return this._applyPick(selectAbSlot(this.slotA, this.slotB, this._mw)); }
-  load() { return this._enqueue(async () => this._readCur()); }
+  _write(t, f) { if (t === "a") this.slotA = f; else this.slotB = f; }
+  _loadUnlocked() { return this._applyPick(selectAbSlot(this.slotA, this.slotB, this._mw)); }
   save(payloadBytes, { faultMode = "none" } = {}) {
-    return this._enqueue(async () => {
-      const { nextGen, target, frame } = this._nextFrame(payloadBytes);
-      const faulted = faultMode !== "none";
-      const fm = Object.hasOwn(FAULT_MODES, faultMode) ? FAULT_MODES[faultMode] : 0n;
-      const w = fm ? needWasm(this._mw, "browser_media_opfs_fault_frame") : null;
-      const written = w ? w.callStrRaw("browser_media_opfs_fault_frame", [frame], [fm], w.json, frame.byteLength, MAX_ORIGIN_BYTES) : frame;
-      if (!written) throw new Error("ERR_IO: AOSOPFS1 fault mutation failed");
-      this._setSlot(target, written);
-      if (!faulted) { this.lastSlot = target; this.gen = nextGen; }
-      return { slot: target, gen: nextGen, bytes: written.byteLength, faulted };
+    return this._enqueue(() => {
+      const { slot, gen, frame } = this._nextFrame(payloadBytes, faultMode), faulted = faultMode !== "none";
+      this._write(slot, frame);
+      if (!faulted) { this.lastSlot = slot; this.gen = gen; }
+      return { slot, gen, bytes: frame.byteLength, faulted };
     });
   }
-  update(transformFn) { return this._runAbUpdate(() => this._readCur(), (t, f) => this._setSlot(t, f), transformFn, false); }
 }
 
 export class OpfsAbPersistBackend extends AbPersistBase {
@@ -132,22 +135,16 @@ export class OpfsAbPersistBackend extends AbPersistBase {
     return file.size >= OPFS_OVERHEAD && file.size <= MAX_ORIGIN_BYTES ? new Uint8Array(await file.arrayBuffer()) : null;
   }
   async _loadUnlocked() {
-    if (!hasOpfs()) return null;
+    if (!hasOpfs()) throw new Error("ERR_NOSYS: OPFS unavailable");
     const root = await navigator.storage.getDirectory();
     const [a, b] = await Promise.all([this._readFile(root, `${this.fileName}.a`), this._readFile(root, `${this.fileName}.b`)]);
     return this._applyPick(selectAbSlot(a, b, this._mw));
   }
-  load() { return this._enqueue(() => this._loadUnlocked()); }
-  update(transformFn) {
-    return this._runAbUpdate(
-      async () => { if (!hasOpfs()) throw new Error("ERR_NOSYS: OPFS unavailable"); return this._loadUnlocked(); },
-      async (target, frame) => {
-        const root = await navigator.storage.getDirectory();
-        const fh = await root.getFileHandle(`${this.fileName}.${target}`, { create: true });
-        const w = await fh.createWritable(); await w.write(frame); await w.close();
-      },
-      transformFn, true,
-    );
+  load() { return this._enqueue(() => hasOpfs() ? this._loadUnlocked() : null); }
+  async _write(target, frame) {
+    const root = await navigator.storage.getDirectory();
+    const fh = await root.getFileHandle(`${this.fileName}.${target}`, { create: true });
+    const w = await fh.createWritable(); await w.write(frame); await w.close();
   }
 }
 
@@ -186,7 +183,7 @@ export class IdbPersistBackend extends AbPersistBase {
     return this._txGet("readwrite", { durability: "strict" }, (cur, store, setRes, reject) => {
       const nextPayload = transformFn(cur ? cur.payload : null);
       if (nextPayload == null) { setRes(null); return; }
-      const nextGen = assertSafeU52(this.gen + 1, "gen"), frame = encodeOpfsFrame(nextGen, this.bootId, nextPayload, this._mw);
+      const { gen: nextGen, frame } = this._nextFrame(nextPayload);
       const preq = store.put(frame, this.key);
       preq.onerror = () => reject(preq.error || new Error("ERR_IO: idb put failed"));
       preq.onsuccess = () => { this.gen = nextGen; setRes({ slot: "idb", gen: nextGen, bytes: frame.byteLength, durable: true }); };

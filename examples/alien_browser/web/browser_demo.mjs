@@ -2,19 +2,11 @@
 // Zero-server AlienBrowser shell: thin DOM/Canvas/OPFS/Fetch/WebAudio shim around zero-import Wasm32
 // (cold alien_browser_web.wasm + lazy imgdec/js/media modules).
 
-import * as G from "./browser_v18_guards.mjs";
-import * as H from "./browser_wasm_host.mjs";
+import * as G from "./browser_v18_guards.mjs?v=18.1.1";
+import * as H from "./browser_wasm_host.mjs?v=18.1.1";
 
-export {
-  stripChromeBidi, canDispatchPageInput, validateWasmMemoryCeiling, atomicHostCommitFrame,
-  localDevPointFromRect, v17SameOriginHttpsBarrier, v17CheckClickToken,
-} from "./browser_v18_guards.mjs";
-export {
-  AlienWasm, REQUIRED_WEB_EXPORTS, REQUIRED_MEDIA_EXPORTS, REQUIRED_JS_EXPORTS,
-  tryCompileAndValidateWebWasm, tryCompileAndValidateMediaWasm, tryCompileAndValidateJsWasm,
-  putImageRgbaOnWasm, isInlineMediaDataUri, decodeImageViaImgdecWasm,
-  extractInlineMediaViaImgdecWasm, decodeImageViaMediaWasm,
-} from "./browser_wasm_host.mjs";
+export * from "./browser_v18_guards.mjs?v=18.1.1";
+export * from "./browser_wasm_host.mjs?v=18.1.1";
 
 const TE = new TextEncoder(), TD = new TextDecoder();
 const MAX_DOC_BYTES = 4194304, MAX_PDF_BYTES = 4194304, MAX_WAV_BYTES = 8388608, MAX_AML_BYTES = 2097152;
@@ -56,9 +48,7 @@ export const isPdfUrlOrType = (url, type) => /application\/pdf/i.test(type || ""
 
 function physDims(vw, vh, dprQ4) {
   const w = clamp(vw | 0, 1, 5120), h = clamp(vh | 0, 1, 3200);
-  let dq = clamp(dprQ4 | 0, 8, 64);
-  while (dq >= 8 && (Math.ceil((w * dq) / 16) > 2560 || Math.ceil((h * dq) / 16) > 1600)) dq--;
-  dq = Math.max(8, dq);
+  const dq = Math.max(8, Math.min(dprQ4 | 0, 64, Math.floor(40960 / w), Math.floor(25600 / h)));
   return { w: clamp(Math.ceil((w * dq) / 16), 1, 2560), h: clamp(Math.ceil((h * dq) / 16), 1, 1600) };
 }
 const prefersDark = () => {
@@ -160,23 +150,18 @@ async function timedFetch(url, parent, ms, opts, onResp, omitCreds = true) {
   finally { clearTimeout(timer); parent?.removeEventListener("abort", onAbort); }
 }
 
+// Cold streams cannot wait for media. Keep both cursors monotone, even on repeated unclosed tags.
 function stripScriptsLinear(s) {
-  const n = s.length, parts = [], reOpen = /<script/gi, reClose = /<\/script/gi;
-  for (let i = 0; i < n;) {
-    reOpen.lastIndex = i; const m = reOpen.exec(s);
-    if (!m) { parts.push(s.slice(i)); break; }
-    const p = m.index, a = p + 7, c = a < n ? s.charCodeAt(a) : 0;
-    if (a < n && ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95)) { parts.push(s.slice(i, a)); i = a; continue; }
-    const gt = s.indexOf(">", a);
-    if (gt < 0) { parts.push(s.slice(i)); break; }
-    parts.push(s.slice(i, p)); let nxt = n; reClose.lastIndex = gt + 1;
-    for (let cm; (cm = reClose.exec(s));) {
-      let w = cm.index + 8; while (w < n && (s.charCodeAt(w) === 32 || (s.charCodeAt(w) >= 9 && s.charCodeAt(w) <= 13))) w++;
-      if (w < n && s.charCodeAt(w) === 62) { nxt = w + 1; break; }
-    }
-    i = nxt;
+  const open = /<script\b/gi, close = /<\/script[\t-\r ]*>/gi, parts = [];
+  for (let m; (m = open.exec(s));) {
+    const gt = s.indexOf(">", open.lastIndex);
+    if (gt < 0) break;
+    parts.push(s.slice(close.lastIndex, m.index));
+    close.lastIndex = gt + 1;
+    if (!close.test(s)) return parts.join("");
+    open.lastIndex = close.lastIndex;
   }
-  return parts.join("");
+  return parts.join("") + s.slice(close.lastIndex);
 }
 
 export function streamPrepWithWasm(mw, raw, type, mode) {
@@ -374,8 +359,9 @@ export async function fetchUrlHtml(rawUrl, signal, onPartial = null, getMediaWas
 }
 
 export function raceProxyAttempts(attempts, start, onPartial, signal, lastErr = null) {
-  let claimed = null, settled = false, remaining = attempts.length, errOut = lastErr, onParentAbort = null;
-  const ctls = attempts.map(() => new AbortController()), held = new Map();
+  let claimed = null, settled = false, remaining = attempts.length, onParentAbort = null;
+  const ctls = attempts.map(() => new AbortController());
+  let held = null;
   return new Promise((resolve, reject) => {
     const finish = (fn, v) => { if (settled) return; settled = true; ctls.forEach((c) => c.abort()); signal?.removeEventListener("abort", onParentAbort); fn(v); };
     onParentAbort = () => finish(reject, new DOMException("aborted", "AbortError"));
@@ -383,12 +369,11 @@ export function raceProxyAttempts(attempts, start, onPartial, signal, lastErr = 
     attempts.forEach((a, idx) => {
       const emit = onPartial ? (info) => { if (!settled) { if (claimed === null) claimed = idx; if (claimed === idx) onPartial(info); } } : null;
       start(a, ctls[idx].signal, emit).then(
-        (res) => { if (!settled) { if (claimed !== null && claimed !== idx) held.set(idx, res); else finish(resolve, res); } },
+        (res) => { if (claimed === null || claimed === idx) finish(resolve, res); else if (!settled) held ||= { res }; },
         (err) => {
           if (settled) return;
-          errOut = err;
-          if (--remaining === 0 && claimed !== idx) { finish(reject, errOut || new Error("network error")); return; }
-          if (claimed === idx) { claimed = null; const next = held.values().next(); if (!next.done) finish(resolve, next.value); else if (remaining === 0) finish(reject, errOut || new Error("network error")); }
+          if (claimed === idx) { claimed = null; if (held) return finish(resolve, held.res); }
+          if (--remaining === 0) finish(reject, err || new Error("network error"));
         },
       );
     });
@@ -473,7 +458,7 @@ async function boot() {
     timedFetch(u, null, ms, {}, (r) => (r.ok ? r.arrayBuffer() : null), false).catch(() => null);
   const earlyBoot = typeof window !== "undefined" && (window.__alienV18Boot || window.__alienV17Boot || window.__alienV16Boot) || null;
   let wasmProfile = "lean-web", wasmModule = null, initialInst = null;
-  const [earlyWasmRes, sansBuf] = await Promise.all([earlyBoot?.wasm || Promise.resolve(null), earlyBoot?.sans || getBuf(fontFiles[0])]);
+  const [earlyWasmRes, sansBuf] = await Promise.all([earlyBoot?.wasm, earlyBoot?.sans || getBuf(fontFiles[0])]);
   if (earlyWasmRes?.module && earlyWasmRes.instance && WebAssembly.Module.imports(earlyWasmRes.module).length === 0 &&
       H.REQUIRED_WEB_EXPORTS.every((k) => typeof earlyWasmRes.instance.exports[k] === "function")) {
     wasmModule = earlyWasmRes.module; initialInst = earlyWasmRes.instance;
@@ -509,7 +494,7 @@ async function boot() {
   }
   const REQUIRED_IMGDEC_EXPORTS = ["alien_wasm_alloc", "alien_wasm_free", "browser_imgdec_decode_image_rgba", "browser_imgdec_decode_data_uri_rgba", "browser_imgdec_inline_media_json"];
   const loadShellWasm = makeLazyWasm({
-    url: `./alien_browser_media.wasm?v=${ASSET_VER}`, label: "Loading alien_browser_media.wasm...",
+    url: `./alien_browser_media.wasm?v=${ASSET_VER}.1`, label: "Loading alien_browser_media.wasm...",
     maxMem: RECYCLE_BYTES, validate: H.tryCompileAndValidateMediaWasm,
     setRef: (w) => { mediaWasm = w; }, onReady: (mw) => loadFontSlot(mw, "browser_media_load_font", 0, fontBytes[0]),
   });
@@ -524,8 +509,8 @@ async function boot() {
     maxMem: RECYCLE_BYTES, validate: H.tryCompileAndValidateJsWasm, setRef: (w) => { jsWasm = w; },
   });
 
-  function applyJsPayload(d, payloadObj, extra = {}) {
-    const payload = JSON.stringify(payloadObj), applied = W.e.browser_web_apply_js_state_json ? W.callStrJson("browser_web_apply_js_state_json", [payload]) : null;
+  function applyJsPayload(d, payloadObj, extra = {}, payload = JSON.stringify(payloadObj)) {
+    const applied = W.e.browser_web_apply_js_state_json ? W.callStrJson("browser_web_apply_js_state_json", [payload]) : null;
     if (!applied?.ok) return null;
     Object.assign(d, { jsState: payloadObj.state || {}, jsLastApplyJson: payload, ...extra });
     if (Array.isArray(payloadObj.click_keys)) d.jsClickKeys = payloadObj.click_keys.slice();
@@ -546,12 +531,14 @@ async function boot() {
         d.effectiveCsp = htmlStr.toLowerCase().includes("content-security-policy") ? combinePageCspWithWasm(d.headerCsp || "", htmlStr, await loadShellWasm().catch(() => null)) : (d.headerCsp || "'self'");
         if (stale()) return null;
       }
-      const execJs = (fc) => JW.callStrJson("browser_js_exec_page_json", [htmlBytes, base, stateJson, clickKey, evSpec, fc, d.effectiveCsp]);
-      let res = execJs(JSON.stringify(d.jsFetchCache || {}));
-      if (res?.ok && res.pending_fetches?.length) {
+      // Forward the Alien event envelope unchanged across the two isolated memories.
+      const execJs = () => JW.callStrJson("browser_js_exec_page_json",
+        [htmlBytes, base, stateJson, clickKey, evSpec, JSON.stringify(d.jsFetchCache || {}), d.effectiveCsp], [], true, true);
+      let reply = execJs();
+      if (reply?.value?.ok && reply.value.pending_fetches?.length) {
         const mw = await loadShellWasm().catch(() => null), fetched = {};
         const filt = mw?.e?.browser_media_filter_csp_urls_json
-          ? mw.callStrJson("browser_media_filter_csp_urls_json", [JSON.stringify(res.pending_fetches.slice(0, 8)), base, d.headerCsp || "", htmlStr])
+          ? mw.callStrJson("browser_media_filter_csp_urls_json", [JSON.stringify(reply.value.pending_fetches.slice(0, 8)), base, d.headerCsp || "", htmlStr])
           : null;
         if (filt?.ok && Array.isArray(filt.urls)) {
           for (const [rawUrl, resolvedUrl] of filt.urls) {
@@ -559,9 +546,9 @@ async function boot() {
           }
         }
         if (stale()) return null;
-        if (Object.keys(fetched).length) { d.jsFetchCache = { ...(d.jsFetchCache || {}), ...fetched }; if (clickKey || evSpec || !d.jsBooted) res = execJs(JSON.stringify(d.jsFetchCache)); }
+        if (Object.keys(fetched).length) { d.jsFetchCache = { ...(d.jsFetchCache || {}), ...fetched }; if (clickKey || evSpec || !d.jsBooted) reply = execJs(); }
       }
-      return res?.ok && !stale() && applyJsPayload(d, res, { jsBooted: true }) ? { ok: true, default_prevented: !!res.default_prevented } : null;
+      return reply?.value?.ok && !stale() && applyJsPayload(d, reply.value, { jsBooted: true }, reply.wire) ? reply.value : null;
     } catch (err) { console.warn("lazy JS execution skipped:", err); return null; }
   }
 
@@ -725,10 +712,10 @@ async function boot() {
           else {
             const rev = Number.isSafeInteger(m.content_rev) && m.content_rev >= 0 ? m.content_rev : 0;
             if (atomic) {
-              const ok = m.frame_complete === true && Number.isSafeInteger(m.frame_id) && m.frame_id > 0 && m.frame_id <= 2147483647;
+              const ok = m.frame_complete === true && G.validFrameId(m.frame_id);
               S.presentedFrameId = ok ? m.frame_id : 0; S.frameInteractive = ok; if (ok) S.presentedContentRev = rev;
             } else {
-              S.presentedFrameId = (Number.isSafeInteger(S.presentedFrameId) && S.presentedFrameId > 0 && S.presentedFrameId < 2147483647) ? S.presentedFrameId + 1 : 1;
+              S.presentedFrameId = G.validFrameId(S.presentedFrameId) && S.presentedFrameId < 2147483647 ? S.presentedFrameId + 1 : 1;
               S.presentedContentRev = rev; S.frameInteractive = m.frame_complete !== false;
             }
           }
@@ -935,12 +922,11 @@ async function boot() {
         : W.callJson("browser_web_click_json", [x, y, S.scrollY], false);
       if (!r?.ok) return;
       if (r.needs_js && r.hit_id && wasmProfile === "lean-web") {
-        const navSeq0 = S.navSeq | 0, inc0 = S.hostRealmEpoch || 1, tok = { deadlineMs: performance.now() + 100, navSeq: navSeq0, inc: inc0, consumed: false };
+        const tok = { deadlineMs: performance.now() + 100, navSeq: S.navSeq | 0, inc: S.hostRealmEpoch || 1, consumed: false };
         const applied = await runLazyJsForDoc(d, r.hit_id, "click");
-        if (S.doc !== d || (S.navSeq | 0) !== navSeq0 || (S.hostRealmEpoch || 1) !== inc0 || !applied || applied.ok === false || applied.default_prevented) return;
-        if (!G.v17CheckClickToken(tok, performance.now(), S.navSeq | 0, S.hostRealmEpoch || 1)) return;
-        if (r.nav_url && followLink(r.nav_url, inNewTab)) return;
-      } else if (followLink(r.nav_url, inNewTab)) return;
+        if (S.doc !== d || !applied?.ok || applied.default_prevented || !G.v17CheckClickToken(tok, performance.now(), S.navSeq | 0, S.hostRealmEpoch || 1)) return;
+      }
+      if (followLink(r.nav_url, inNewTab)) return;
       if (handleControlClick(r)) return;
       if (r.changed) {
         if (r.title) d.title = r.title;
@@ -1079,23 +1065,22 @@ async function boot() {
     const tbs = tabs.map((t) => [trimUtf8(t?.doc?.url || "", 512), trimUtf8(t?.doc?.title || "", 256)]);
     let hits = null;
     if (W?.e?.browser_omnibox_search_json) {
-      const docs = []; let id = 1;
-      for (const [arr, kind, visits] of [[S.library.bookmarks, "bookmark", 10], [S.library.history, "history", 3], [tbs, "tab", 5], [BUILTIN_OMNI, "bookmark", 2]]) {
-        for (const p of arr || []) if (docs.length < 1024 && Array.isArray(p) && p[0]) docs.push({ id: id++, kind, url: trimUtf8(p[0], 512), title: trimUtf8(p[1] || p[0], 256), visits });
+      const docs = []; let remaining = 1048576 - 2;
+      corpus: for (const [arr, kind, visits] of [[S.library.bookmarks, "bookmark", 10], [S.library.history, "history", 3], [tbs, "tab", 5], [BUILTIN_OMNI, "bookmark", 2]]) {
+        for (const p of arr || []) if (Array.isArray(p) && p[0]) {
+          const row = JSON.stringify({ id: docs.length + 1, kind, url: trimUtf8(p[0], 512), title: trimUtf8(p[1] || p[0], 256), visits });
+          remaining -= TE.encode(row).length + (docs.length ? 1 : 0);
+          if (remaining < 0 || docs.length === 1024) break corpus;
+          docs.push(row);
+        }
       }
-      while (docs.length && TE.encode(JSON.stringify(docs)).length > 1048576) docs.pop();
-      hits = W.callStrJson("browser_omnibox_search_json", [JSON.stringify(docs), qBytes]);
+      hits = W.callStrJson("browser_omnibox_search_json", [`[${docs.join(",")}]`, qBytes]);
     } else {
       const mw = mediaWasm || await loadShellWasm().catch(() => null);
-      if (!mw?.e?.browser_media_omnibox_query_json || urlInput.value.trim() !== q) { closeOmniDrop(); return; }
-      const bms = (S.library.bookmarks || []).map(([u, t]) => [trimUtf8(u, 512), trimUtf8(t || u, 256)]);
-      const hist = (S.library.history || []).map(([u, t]) => [trimUtf8(u, 512), trimUtf8(t || u, 256)]);
-      let stJson = JSON.stringify({ bookmarks: bms, history: hist, tabs: tbs });
-      while (TE.encode(stJson).length > 1048576 && (hist.length || bms.length || tbs.length)) {
-        (hist.length ? hist : bms.length ? bms : tbs).pop();
-        stJson = JSON.stringify({ bookmarks: bms, history: hist, tabs: tbs });
-      }
-      hits = mw.callStrJson("browser_media_omnibox_query_json", [stJson, qBytes]);
+      if (!mw?.e?.browser_media_omnibox_host_json || urlInput.value.trim() !== q) { closeOmniDrop(); return; }
+      const pairs = (xs) => xs.map(([u, t]) => [trimUtf8(u, 512), trimUtf8(t || u, 256)]);
+      const state = { bookmarks: pairs(S.library.bookmarks), history: pairs(S.library.history), tabs: tbs };
+      hits = mw.callStrJson("browser_media_omnibox_host_json", [JSON.stringify(state), qBytes]);
     }
     if (urlInput.value.trim() === q) { Object.assign(omniState, { query: q, hits: Array.isArray(hits) ? hits.slice(0, 8) : [], idx: -1 }); renderOmniDrop(); }
   }
@@ -1153,7 +1138,7 @@ async function boot() {
 
   let alienFsPersistPromise = null, alienFsQueue = Promise.resolve(), alienFsHydrated = false, readerAiModPromise = null;
   const ensureAlienFsPersist = () => (alienFsPersistPromise ||=
-    Promise.all([import(`./browser_persist_alienfs.mjs?v=${ASSET_VER}`), loadShellWasm()])
+    Promise.all([import(`./browser_persist_alienfs.mjs?v=${ASSET_VER}.1`), loadShellWasm()])
       .then(([m, mw]) => m.createAlienFsPersist("alien_browser_state", mw)).catch(() => null));
   const parseJsonPayload = (u8) => { try { return u8 ? JSON.parse(TD.decode(u8)) : null; } catch { return null; } };
   const importLegacyWal = (host, b64) => (host?.e?.browser_storage_import_wal ? host.callStrJson("browser_storage_import_wal", [bytesFromBase64(b64), WAL_SALT]) : null);

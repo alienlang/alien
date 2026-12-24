@@ -2,6 +2,8 @@
 (module browser_race_reader
   (export run plans bars)
   (import browser_race_host :as r)
+  (import browser.storage_alienfs :as afs)
+  (import result :as res)
   (import sjson :as j)
   (import str :as s)
 
@@ -25,6 +27,42 @@
                        (rejected h "createAlienFsPersist" (vec "../bad")) (rejected h "assertSafeU52" (vec -1))
                        (rejected h "assertSafeU52" (vec (fx+ (r/rpc h (vec "constant" "persist" "ACC_MAX_ID")) 1)))
                        (rejected h "assertSafeU52" (vec 1.5))))))
+
+  ;; Compare the exact Wasm write plan with the independent native AlienFS codec, including
+  ;; embedded NULs, high generation bits, opposite slots, and the upper quota boundary.
+  (def- plan-frame ((h r/Host) (payload str) (gen i64) (last i64)) -> bool (!exec !fs-ro)
+    (let* ((boot (afs/AOSOPFS-MAX-SAFE-U52)) (fn "browser_media_opfs_next")
+           (args (vec (r/buf payload) gen boot last 0)) (need (fx+ 33 (len payload)))
+           (short (r/call h "reader" "short" fn args 0 0))
+           (out (r/bin h (r/call h "reader" "bytes" fn args 1024 need))))
+      (match (afs/alienfs-opfs-encode (fx+ gen 1) boot payload)
+        ((res/Err _) nil)
+        ((res/Ok raw) (and (fx= short (fx- -1 need)) (equal out (cat (if (fx= last 1) "b" "a") raw)))))))
+
+  ;; Invalid scalar bounds or a payload one byte over budget must fail before writing output.
+  (def- check-plans ((h r/Host)) -> bool (!exec !fs-ro)
+    (let* ((fn "browser_media_opfs_next") (max-id (afs/AOSOPFS-MAX-SAFE-U52))
+           (bad (vec (vec "" max-id 1 0 0) (vec "" -1 1 0 0) (vec "" 0 (fx+ max-id 1) 0 0)
+                     (vec "" 0 1 2 0) (vec "" 0 1 0 4) (vec (map "$bytes" 262113) 0 1 0 0)))
+           (results (r/each bad (lambda ((args any)) (r/call h "reader" "short" fn args 0 0)))))
+      (and (equal results (vec -1 -1 -1 -1 -1 -1))
+           (plan-frame h "" 0 0) (plan-frame h (cat (bytes-byte 0) (bytes-byte 255)) 4294967295 1)
+           (plan-frame h (s/repeat "x" 262112) (fx- max-id 1) 0))))
+
+  ;; A query crossing the staging ceiling by one entry keeps tabs before bookmarks and history.
+  ;; Use actual JSON escapes to exercise the byte budget, not character counts.
+  (def- check-corpus ((h r/Host)) -> bool !exec
+    (let* ((host "browser_media_omnibox_host_json") (query "browser_media_omnibox_query_json")
+           (row (j/encode (vec (s/repeat (bytes-byte 1) 512) (s/repeat (bytes-byte 2) 256))))
+           (prefix (cat "{\"bookmarks\":[" (s/repeat (cat row ",") 226)))
+           (suffix "],\"history\":[],\"tabs\":[[\"https://tab.test/\",\"tabneedle\"]]}")
+           (exact (cat prefix row suffix))
+           (oversize (cat prefix row "," row "],\"history\":[[\"https://hist.test/\",\"histneedle\"]],\"tabs\":[[\"https://tab.test/\",\"tabneedle\"]]}"))
+           (expected (r/json h "reader" query (vec exact "tabneedle")))
+           (actual (r/json h "reader" host (vec oversize "tabneedle"))))
+      (and (fx<= (len exact) 1048576) (fx> (len oversize) 1048576) (fx> (len actual) 0) (equal expected actual)
+           (equal (r/json h "reader" host (vec oversize "histneedle")) (vec))
+           (fx= (r/call h "reader" "short" query (vec oversize "x") 0 0) -1))))
 
   ;; Opposite slots with the same generation must prefer B; two corrupt slots yield null.
   (def- slots ((h r/Host)) -> bool !exec
@@ -226,6 +264,8 @@
   (def run ((h r/Host) (root str) (urls (vec any))) -> (map str any) (!exec !fs-ro)
     (r/fresh h "reader" 2)
     (r/rpc h (vec "bind" (mw)))
+    (if (not (check-plans h)) (error "AlienFS A/B write plan mismatch") nil)
+    (if (not (check-corpus h)) (error "omnibox prefix quota mismatch") nil)
     (let* ((fs (persistence h)) (page "browser_media_builtin_page")
            (pdf (r/bin h (r/call h "reader" "bytes" "browser_media_sample_pdf" (vec) 4096 65536)))
            (wav (r/bin h (r/call h "reader" "bytes" "browser_media_demo_wav" (vec) 65536 131072)))

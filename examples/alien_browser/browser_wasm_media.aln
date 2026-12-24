@@ -34,6 +34,7 @@
 (import browser.storage_wal :as wal)
 (import browser.storage_sync :as bsync)
 (import browser.web_audio_rt :as audrt)
+(import browser_demo_logic :as demo)
 
 ;; Maximum input byte budget accepted by media FFI entrypoints (16 MiB).
 (def- max-media-bytes () -> i64 16777216)
@@ -1011,20 +1012,13 @@
 
 ;; --- AlienFS AOSOPFS1 CRC-32C framing (wire-identical to examples/alien_os/web_fs_persist.mjs) ---
 
-;; Maximum safe 52-bit unsigned integer permitted in AOSOPFS1 headers (2^52 - 1).
-(def- sh-u52-max () -> i64 4503599627370495)
+;; Never read an over-quota slot, even if its peer is valid.
+(def- read-slot ((p any) (n i64)) -> str !ffi
+  (if (or (fx< n 32) (fx> n (demo/max-frame)) (ffi-ptr-null? p)) "" (ffi-read-str p n)))
 
-;; Maximum AOSOPFS1 frame size including 28-byte header and 4-byte CRC-32C trailer (256 KiB).
-(def- sh-opfs-max () -> i64 262144)
-
-;; Append a u52 value as little-endian 64-bit integer without BigInt allocation.
-(def- sh-push-u52-le! ((sb !strbuf) (v i64)) -> !strbuf
-  (strbuf-push-u32! (strbuf-push-u32! sb (fxand v 4294967295)) (fxshr v 32)))
-
-;; Read a little-endian u52 value from s at off; returns -1 if high 12 bits exceed 0xfffff.
-(def- sh-read-u52-le ((s str) (off i64)) -> i64
-  (let ((lo (bytes-u32-at s off)) (hi (bytes-u32-at s (fx+ off 4))))
-    (if (fx> hi 1048575) -1 (fx+ lo (fxshl hi 32)))))
+;; No valid AOSOPFS1 result is empty. Keep the standard retry-on-short-buffer convention.
+(def- write-frame ((raw str) (p any) (cap i64)) -> i64 !ffi
+  (if (fx= (len raw) 0) -1 (write-out raw p cap)))
 
 ;; Compute Castagnoli CRC-32C over caller bytes (<= 16 MiB) via Alien's builtin bytes-crc32c.
 (def browser-media-opfs-crc32c ((in-ptr any) (in-len i64)) -> i64 !ffi
@@ -1037,55 +1031,30 @@
 ;; Encode an AOSOPFS1 frame ("AOSOPFS1" + gen:u64-le + boot_id:u64-le + len:u32-le + payload + crc32c:u32-le).
 (def browser-media-opfs-encode ((gen i64) (boot-id i64) (payload-ptr any) (payload-len i64)
                                 (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< gen 0) (fx> gen (sh-u52-max))
-         (fx< boot-id 0) (fx> boot-id (sh-u52-max))
-         (fx< payload-len 0) (fx> (fx+ payload-len 32) (sh-opfs-max))
-         (and (fx> payload-len 0) (ffi-ptr-null? payload-ptr))
-         (fx< out-cap 0)) -1)
-    (t
-     (with-arena
-       (let* ((payload (if (fx= payload-len 0) "" (ffi-read-str payload-ptr payload-len)))
-              (body-len (fx+ 28 payload-len))
-              ((sb !strbuf) (strbuf-new (fx+ body-len 4)))
-              ((sb !strbuf) (strbuf-push-str! sb "AOSOPFS1"))
-              ((sb !strbuf) (sh-push-u52-le! sb gen))
-              ((sb !strbuf) (sh-push-u52-le! sb boot-id))
-              ((sb !strbuf) (strbuf-push-u32! sb payload-len))
-              ((sb !strbuf) (strbuf-push-str! sb payload))
-              (body (strbuf-to-str sb))
-              (crc (bytes-crc32c body 0 body-len))
-              ((fb !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) body) crc)))
-         (write-out (strbuf-to-str fb) out-buf out-cap))))))
+  (if (or (fx< gen 0) (fx> gen (demo/max-id)) (fx< boot-id 0) (fx> boot-id (demo/max-id))
+          (fx< payload-len 0) (fx> payload-len (fx- (demo/max-frame) 32))
+          (and (fx> payload-len 0) (ffi-ptr-null? payload-ptr)) (fx< out-cap 0)) -1
+    (with-arena
+      (let ((payload (if (fx= payload-len 0) "" (ffi-read-str payload-ptr payload-len))))
+        (write-frame (demo/frame gen boot-id payload) out-buf out-cap)))))
 
-;; Decode and CRC-32C verify one AOSOPFS1 frame into (gen . packed-20B-plus-payload), or (-1 . "") on failure.
-(def- sh-opfs-decode-raw ((raw str) (raw-len i64)) -> (pair i64 str)
-  (if (or (fx< raw-len 32) (fx> raw-len (sh-opfs-max)) (not (lim/lim-se? (sub raw 0 8) "AOSOPFS1")))
-    (cons -1 "")
-    (let* ((gen (sh-read-u52-le raw 8))
-           (bid (sh-read-u52-le raw 16))
-           (plen (bytes-u32-at raw 24))
-           (want-crc (bytes-u32-at raw (fx- raw-len 4))))
-      (if (or (fx< gen 0) (fx< bid 0) (not (fx= (fx+ 32 plen) raw-len)))
-        (cons -1 "")
-        (let ((got-crc (bytes-crc32c raw 0 (fx- raw-len 4))))
-          (if (not (fx= want-crc got-crc))
-            (cons -1 "")
-            (let* (((ob !strbuf) (strbuf-new (fx+ 20 plen)))
-                   ((ob !strbuf) (sh-push-u52-le! ob gen))
-                   ((ob !strbuf) (sh-push-u52-le! ob bid))
-                   ((ob !strbuf) (strbuf-push-u32! ob got-crc))
-                   ((ob !strbuf) (strbuf-push-str! ob (sub raw 28 (fx+ 28 plen)))))
-              (cons gen (strbuf-to-str ob)))))))))
+;; One call prepares the alternate slot, generation and optionally damaged frame, without committing I/O.
+(def browser-media-opfs-next ((payload-ptr any) (n i64) (gen i64) (boot i64) (last-a i64) (mode i64)
+                              (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< n 0) (fx> n (fx- (demo/max-frame) 32)) (and (fx> n 0) (ffi-ptr-null? payload-ptr))
+          (fx< gen 0) (fx>= gen (demo/max-id)) (fx< boot 0) (fx> boot (demo/max-id))
+          (fx< last-a 0) (fx> last-a 1) (fx< mode 0) (fx> mode 3) (fx< out-cap 0)) -1
+    (with-arena
+      (let ((payload (if (fx= n 0) "" (ffi-read-str payload-ptr n))))
+        (write-frame (demo/encode-next gen boot (fx= last-a 1) payload mode) out-buf out-cap)))))
+
+(export-c "browser_media_opfs_next" browser-media-opfs-next
+  ((payload-ptr c-ptr) (n i64) (gen i64) (boot i64) (last-a i64) (mode i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
 ;; Decode and CRC-32C verify an AOSOPFS1 frame; writes [gen:u64-le, boot_id:u64-le, crc32c:u32-le, payload...] or -1.
 (def browser-media-opfs-decode ((raw-ptr any) (raw-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< raw-len 32) (fx> raw-len (sh-opfs-max)) (ffi-ptr-null? raw-ptr) (fx< out-cap 0)) -1)
-    (t
-     (with-arena
-       (let ((r (sh-opfs-decode-raw (ffi-read-str raw-ptr raw-len) raw-len)))
-         (if (fx< (car r) 0) -1 (write-out (cdr r) out-buf out-cap)))))))
+  (if (fx< out-cap 0) -1
+    (with-arena (write-frame (cdr (demo/decode (read-slot raw-ptr raw-len))) out-buf out-cap))))
 
 ;; Validate both A/B AOSOPFS1 slots and emit [slot(1='a',2='b'), gen:u64-le, boot_id:u64-le, crc32c:u32-le, payload...] or -1.
 (def browser-media-opfs-select-ab ((a-ptr any) (a-len i64) (b-ptr any) (b-len i64)
@@ -1093,24 +1062,7 @@
   (if (or (fx< a-len 0) (fx< b-len 0) (fx< out-cap 0))
     -1
     (with-arena
-      (let* ((ra (if (and (fx>= a-len 32) (fx<= a-len (sh-opfs-max)) (not (ffi-ptr-null? a-ptr)))
-                   (sh-opfs-decode-raw (ffi-read-str a-ptr a-len) a-len)
-                   (cons -1 "")))
-             (rb (if (and (fx>= b-len 32) (fx<= b-len (sh-opfs-max)) (not (ffi-ptr-null? b-ptr)))
-                   (sh-opfs-decode-raw (ffi-read-str b-ptr b-len) b-len)
-                   (cons -1 "")))
-             (ga (car ra))
-             (gb (car rb)))
-        (cond
-          ((and (fx>= gb 0) (or (fx< ga 0) (fx>= gb ga)))
-           (let* ((body (cdr rb))
-                  ((sb !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-new (fx+ 1 (len body))) 2) body)))
-             (write-out (strbuf-to-str sb) out-buf out-cap)))
-          ((fx>= ga 0)
-           (let* ((body (cdr ra))
-                  ((sb !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-new (fx+ 1 (len body))) 1) body)))
-             (write-out (strbuf-to-str sb) out-buf out-cap)))
-          (t -1))))))
+      (write-frame (demo/select-ab (read-slot a-ptr a-len) (read-slot b-ptr b-len)) out-buf out-cap))))
 
 ;; --- Pre-instantiation Wasm v1 Memory header & AMPK prefix validators ---
 
@@ -2745,11 +2697,17 @@
       (sh-omni-add-builtins (cdr bs) (fx+ id 1) (fx- rem 1)
         (cons (omni/make-omniboxdoc id "bookmark" (car p) (cdr p) 2) acc)))))
 
-;; Build bounded O(n) omnibox corpus from bookmarks/history/tabs + builtins and run BM25 search (top 8 hits).
+;; Keep the public query ABI's strict one MiB rejection boundary.
 (def browser-media-omnibox-query-json ((st-ptr any) (st-len i64) (q-ptr any) (q-len i64)
                                        (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx> st-len 1048576) -1 (browser-media-omnibox-host-json st-ptr st-len q-ptr q-len out-buf out-cap)))
+
+;; Before shrinking, 524 host pairs of at most 512 + 256 bytes can expand 6x in JSON.
+;; Only their one MiB prefix budget enters the BM25 index, including on the worst escape path.
+(def browser-media-omnibox-host-json ((st-ptr any) (st-len i64) (q-ptr any) (q-len i64)
+                                      (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< st-len 0) (fx> st-len 1048576) (and (fx> st-len 0) (ffi-ptr-null? st-ptr))
+    ((or (fx< st-len 0) (fx> st-len 2621440) (and (fx> st-len 0) (ffi-ptr-null? st-ptr))
          (fx<= q-len 0) (fx> q-len 256) (ffi-ptr-null? q-ptr) (fx< out-cap 0)) -1)
     (t
      (with-arena
@@ -2759,9 +2717,11 @@
               (bms (if (mapp obj) (get-or obj "bookmarks" nil) nil))
               (his (if (mapp obj) (get-or obj "history" nil) nil))
               (tbs (if (mapp obj) (get-or obj "tabs" nil) nil))
-              (r1 (if (vecp bms) (sh-omni-add-pairs bms 0 (len bms) "bookmark" 10 1 1024 nil) (cons 1 (cons 1024 nil))))
-              (r2 (if (vecp his) (sh-omni-add-pairs his 0 (len his) "history" 3 (car r1) (car (cdr r1)) (cdr (cdr r1))) r1))
-              (r3 (if (vecp tbs) (sh-omni-add-pairs tbs 0 (len tbs) "tab" 5 (car r2) (car (cdr r2)) (cdr (cdr r2))) r2))
+              (counts (if (fx> st-len 1048576) (demo/corpus-counts bms his tbs)
+                        (vec (if (vecp bms) (len bms) 0) (if (vecp his) (len his) 0) (if (vecp tbs) (len tbs) 0))))
+              (r1 (sh-omni-add-pairs bms 0 (at counts 0) "bookmark" 10 1 1024 nil))
+              (r2 (sh-omni-add-pairs his 0 (at counts 1) "history" 3 (car r1) (car (cdr r1)) (cdr (cdr r1))))
+              (r3 (sh-omni-add-pairs tbs 0 (at counts 2) "tab" 5 (car r2) (car (cdr r2)) (cdr (cdr r2))))
               (builtins (list
                           (cons "aml://home" "AlienBrowser Home")
                           (cons "about:pdf" "Pure Alien Zero-Cap PDF Viewer Demo")
@@ -3335,36 +3295,11 @@
            ((fx= mode 2) (write-out (if (sh-is-svg? raw typ) "1" "0") out-buf out-cap))
            (t -1)))))))
 
-;; Return copy of s with byte at pos XORed with mask in O(n).
-(def- sh-flip-byte-at ((s str) (pos i64) (mask i64)) -> str
-  (let ((n (len s)))
-    (if (or (fx< pos 0) (fx>= pos n))
-      s
-      (let* (((sb !strbuf) (strbuf-new n))
-             ((sb !strbuf) (if (fx> pos 0) (strbuf-push-str! sb (sub s 0 pos)) sb))
-             ((sb !strbuf) (strbuf-push-byte! sb (fxxor (lim/lim-b-at s pos) mask)))
-             ((sb !strbuf) (if (fx< (fx+ pos 1) n) (strbuf-push-str! sb (sub s (fx+ pos 1) n)) sb)))
-        (strbuf-to-str sb)))))
-
 ;; Apply deterministic AOSOPFS1 test fault mutation (mode: 1=truncate, 2=flip-crc, 3=flip-payload, 0=none).
 (def browser-media-opfs-fault-frame ((frame-ptr any) (frame-len i64) (mode i64)
                                      (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx<= frame-len 0) (fx> frame-len (sh-opfs-max)) (ffi-ptr-null? frame-ptr) (fx< out-cap 0)) -1)
-    (t
-     (with-arena
-       (let* ((raw (ffi-read-str frame-ptr frame-len))
-              (mut
-                (cond
-                  ((fx= mode 1)
-                   (let* ((half (fxshr frame-len 1))
-                          (cut0 (if (fx> half 16) half 16))
-                          (cut (if (fx< cut0 frame-len) cut0 frame-len)))
-                     (sub raw 0 cut)))
-                  ((fx= mode 2) (sh-flip-byte-at raw (fx- frame-len 1) 255))
-                  ((fx= mode 3) (if (fx> frame-len 28) (sh-flip-byte-at raw 28 1) raw))
-                  (t raw))))
-         (write-out mut out-buf out-cap))))))
+  (if (or (fx<= frame-len 0) (fx> frame-len (demo/max-frame)) (ffi-ptr-null? frame-ptr) (fx< out-cap 0)) -1
+    (with-arena (write-frame (demo/fault (ffi-read-str frame-ptr frame-len) mode) out-buf out-cap))))
 
 ;; Strip trailing '/' bytes from s[0..n) in O(n).
 (def- sh-strip-trail-slash ((s str) (n i64)) -> i64
@@ -3418,6 +3353,8 @@
   ((st-ptr c-ptr) (st-len i64) (inc-ptr c-ptr) (inc-len i64)
    (del-ptr c-ptr) (del-len i64) (max-entries i64) (max-blob i64)
    (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_omnibox_host_json" browser-media-omnibox-host-json
+  ((st-ptr c-ptr) (st-len i64) (q-ptr c-ptr) (q-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 (export-c "browser_media_omnibox_query_json" browser-media-omnibox-query-json
   ((st-ptr c-ptr) (st-len i64) (q-ptr c-ptr) (q-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 (export-c "browser_media_devtools_report_json" browser-media-devtools-report-json
