@@ -425,6 +425,7 @@
       (if (fx> m1 m2) m1 m2)))
 
   ;; Checks that every sequence in seqs has length expected.
+  ;; @opt-hot
   (def- check-seq-lens-loop ((who str) (seqs (list (list i64))) (expected i64)) -> bool
     (cond
       ((null seqs) t)
@@ -1288,6 +1289,7 @@
                               (fx+ step 1) n-steps sl base-lr fl mean-l)))))
 
   ;; Sums elements [i..n) of an f32-vec.
+  ;; @opt-hot
   (def- sum-f32-vec ((v f32-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc (sum-f32-vec v (fx+ i 1) n (f64+ acc (f32-vec-ref v i)))))
 
@@ -1309,11 +1311,13 @@
         (rt/rt-free sess mh)
         res)))
 
-  ;; Builds flattened shifted targets across multiple evaluation sequences.
+  ;; Builds flattened shifted targets across multiple evaluation sequences without intermediate append.
   (def- flatten-targets ((seqs (list (list i64))) (acc (list i64))) -> (list i64)
-    (if (null seqs) (reverse acc) (flatten-targets (cdr seqs) (_cu/rev-onto (shift-targets (car seqs)) acc))))
+    (if (null seqs) (reverse acc)
+      (flatten-targets (cdr seqs) (cons -1 (_cu/rev-onto (cdr (car seqs)) acc)))))
 
   ;; Aggregates valid-token NLL, KL, Top-1, Top-5 from the 4*T GPU metrics vector.
+  ;; @opt-hot
   (def- agg-metrics ((mv f32-vec) (tgts (list i64)) (i i64) (n i64) (cnt i64)
                      (s-nll f64) (s-kl f64) (s-t1 f64) (s-t5 f64)) -> AqEvalMetrics
     (if (fx>= i n)

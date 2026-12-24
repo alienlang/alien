@@ -65,6 +65,7 @@
   ;; Public data structures
   ;; ---------------------------------------------------------------------------
 
+  ;; One scheduled execution step in a fused plan (verified kernel launch or single rt-op).
   (struct FusedStep
     (step-idx i64)
     (kind sym)
@@ -78,6 +79,7 @@
     (alias-out-map any)
     (rt-node any))
 
+  ;; Verified fused execution plan for an MlGraph with launch-reduction stats.
   (struct FusedPlan
     (graph gr/MlGraph)
     (steps (list FusedStep))
@@ -85,29 +87,17 @@
     (fused-launches i64)
     (fused-kernels (list any)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Small pure utilities
-  ;; ---------------------------------------------------------------------------
-
   ;; Returns (ok . val).
-  (def- ok ((v any)) -> (pair sym any)
-    (cons 'ok v))
-
+  (def- ok ((v any)) -> (pair sym any) (cons 'ok v))
   ;; Returns (err . msg).
-  (def- err ((msg str)) -> (pair sym any)
-    (cons 'err msg))
-
+  (def- err ((msg str)) -> (pair sym any) (cons 'err msg))
   ;; Returns true when a result pair has 'ok tag.
-  (def- ok-p ((r (pair sym any))) -> bool
-    (eq (car r) 'ok))
-
+  (def- ok-p ((r (pair sym any))) -> bool (eq (car r) 'ok))
   ;; Computes ceiling division ceil(a / b) for positive b.
-  (def- div-ceil-i64 ((a i64) (b i64)) -> i64
-    (if (fx<= a 0)
-      0
-      (fx/ (fx+ a (fx- b 1)) b)))
+  (def- div-ceil-i64 ((a i64) (b i64)) -> i64 (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
 
   ;; Checks equality of two i64 lists element by element.
+  ;; @opt-hot
   (def- list-i64-eq ((a (list i64)) (b (list i64))) -> bool
     (cond
       ((and (null a) (null b)) t)
@@ -116,19 +106,15 @@
       (t nil)))
 
   ;; Returns true when i64 x is a member of xs.
+  ;; @opt-hot
   (def- mem-i64 ((x i64) (xs (list i64))) -> bool
-    (cond
-      ((null xs) nil)
-      ((fx= x (car xs)) t)
-      (t (mem-i64 x (cdr xs)))))
+    (cond ((null xs) nil) ((fx= x (car xs)) t) (t (mem-i64 x (cdr xs)))))
 
   ;; Returns the last element of a non-empty i64 list.
-  (def- last-i64 ((xs (list i64))) -> i64
-    (if (null (cdr xs))
-      (car xs)
-      (last-i64 (cdr xs))))
+  (def- last-i64 ((xs (list i64))) -> i64 (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
 
   ;; Tail-recursive overflow-safe product of non-negative i64 dims (-1 on negative or > 61-bit fixnum).
+  ;; @opt-hot
   (def- prod-i64-loop ((xs (list i64)) (acc i64)) -> i64
     (if (null xs)
       acc
@@ -137,39 +123,22 @@
           -1 (prod-i64-loop (cdr xs) (fx* acc d))))))
 
   ;; Returns the product of all elements in an i64 list.
-  (def- prod-i64 ((xs (list i64))) -> i64
-    (prod-i64-loop xs 1))
-
+  (def- prod-i64 ((xs (list i64))) -> i64 (prod-i64-loop xs 1))
   ;; Reverses a list onto an existing tail in O(|xs|) time and O(1) stack.
-  (def- rev-any ((xs any) (acc any)) -> any
-    (if (null xs)
-      acc
-      (rev-any (cdr xs) (cons (car xs) acc))))
-
+  (def- rev-any ((xs any) (acc any)) -> any (if (null xs) acc (rev-any (cdr xs) (cons (car xs) acc))))
   ;; Appends two lists preserving order in O(|a|) time and O(1) stack.
-  (def- append-any ((a any) (b any)) -> any
-    (cond
-      ((null a) b)
-      ((null b) a)
-      (t (rev-any (rev-any a nil) b))))
-
+  (def- append-any ((a any) (b any)) -> any (cond ((null a) b) ((null b) a) (t (rev-any (rev-any a nil) b))))
   ;; Builds a flat O(1) lookup vector of MlNodes indexed by contiguous 0..N-1 node idx.
-  (def- build-node-vec ((nodes (list gr/MlNode))) -> vec
-    (apply vec nodes))
-
+  (def- build-node-vec ((nodes (list gr/MlNode))) -> vec (apply vec nodes))
   ;; Returns t iff idx is a valid node index in flat vector nmap.
-  (def- n-has ((nmap vec) (idx i64)) -> bool
-    (and (fx>= idx 0) (fx< idx (vec-len nmap)) (not (null (at nmap idx)))))
-
+  (def- n-has ((nmap vec) (idx i64)) -> bool (and (fx>= idx 0) (fx< idx (vec-len nmap)) (not (null (at nmap idx)))))
   ;; Returns the MlNode at idx in flat vector nmap.
-  (def- n-get ((nmap vec) (idx i64)) -> gr/MlNode
-    (at nmap idx))
-
+  (def- n-get ((nmap vec) (idx i64)) -> gr/MlNode (at nmap idx))
   ;; Returns the MlNode at idx in flat vector nmap, or nil if out of range.
-  (def- n-get-or ((nmap vec) (idx i64)) -> any
-    (if (and (fx>= idx 0) (fx< idx (vec-len nmap))) (at nmap idx) nil))
+  (def- n-get-or ((nmap vec) (idx i64)) -> any (if (and (fx>= idx 0) (fx< idx (vec-len nmap))) (at nmap idx) nil))
 
   ;; Increments consumer count for each input idx in a list using affine !i64-vec.
+  ;; @opt-hot
   (def- add-consumers-loop ((ins (list i64)) (counts !i64-vec) (n-total i64)) -> !i64-vec
     (if (null ins)
       counts
@@ -1172,13 +1141,12 @@
           (frontier-add (cdr xs) pending queued)
           (frontier-add (cdr xs) (frontier-meld pending (list idx)) (put queued idx t))))))
 
-  ;; Use the node vec as reverse adjacency for singleton vertices and cache the
-  ;; raw incoming edges of each contracted vertex when the group is claimed.
+  ;; Caches the raw incoming edges of each contracted vertex when the group is claimed.
   (def- group-inputs ((members (list i64)) (nmap vec) (acc (list i64))) -> (list i64)
     (if (null members)
       acc
       (group-inputs (cdr members) nmap
-        (append-any (gr/mlnode-input-idxs (n-get nmap (car members))) acc))))
+        (rev-push-idxs (gr/mlnode-input-idxs (n-get nmap (car members))) acc))))
 
   ;; Finds the tight span of the vertices in one contraction.
   (def- group-span ((ids (list i64)) (lo i64) (hi i64)) -> (pair i64 i64)
@@ -1635,19 +1603,24 @@
       ((or (null dims) (equal dims '(1)) (equal dims '(1 1))) 0)
       (t -1)))
 
-  ;; Prints a bit-preserving f32 literal without decimal parsing or rounding.
-  (def- cpu-hex ((bits i64) (shift i64) (acc str)) -> str
+  ;; Appends 8 lowercase hex digits of a 32-bit word into affine strbuf out.
+  ;; @opt-hot
+  (def- cpu-hex-push ((out !strbuf) (bits i64) (shift i64)) -> !strbuf
     (if (fx< shift 0)
-      acc
-      (cpu-hex bits (fx- shift 4)
-               (cat acc (string-ref "0123456789abcdef" (fxand (fxshr bits shift) 15))))))
+      out
+      (let ((d (fxand (fxshr bits shift) 15)))
+        (cpu-hex-push (strbuf-push-byte! out (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))) bits (fx- shift 4)))))
 
   ;; Preserves widened normalization literals through the native plan protocol.
   (def- cpu-literal ((dt sym) (val f64)) -> str
     (if (eq dt 'f32)
-      (cat "lit:" (cpu-hex (bc/f32-to-bits val) 28 "0x"))
-      (let ((bits (bc/f64-to-bits val)))
-        (cat "lit64:" (cpu-hex (cdr bits) 28 "0x") (cpu-hex (car bits) 28 "")))))
+      (let* ((u (if (f64= val val) (f64->f32-bits val) 2143289344))
+             ((sb !strbuf) (strbuf-push-str! (strbuf-new 14) "lit:0x")))
+        (strbuf-to-str (cpu-hex-push sb u 28)))
+      (let* ((bits (bc/f64-to-bits val))
+             ((sb !strbuf) (strbuf-push-str! (strbuf-new 24) "lit64:0x"))
+             ((sb1 !strbuf) (cpu-hex-push sb (cdr bits) 28)))
+        (strbuf-to-str (cpu-hex-push sb1 (car bits) 28)))))
 
   ;; Tests opcode membership without comparing compound values.
   (def- cpu-op-member-p ((op sym) (ops (list sym))) -> bool
