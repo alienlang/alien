@@ -6,6 +6,8 @@ This guide is the practical reference for writing concurrent, parallel, fault-to
 
 It covers Alien's pure deterministic fork-join primitives, stock OS-thread actors, and the opt-in **ACR (Alien Concurrent Runtime)** M:N preemptive green-actor runtime (`build/alien --acr`), along with verified benchmarks and a playbook for choosing the right model.
 
+[Install Alien](install.md) before running the examples.
+
 ## Table of Contents
 
 1. [At a Glance: Picking the Right Concurrency Model](#1-at-a-glance-picking-the-right-concurrency-model)
