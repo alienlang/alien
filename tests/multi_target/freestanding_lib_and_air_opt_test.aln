@@ -2597,8 +2597,9 @@
          (chk-ok (and (fx= (at chk-pos 0) 0) (equal (s/trim (at chk-pos 1)) "nil") (w4k-op419-chk-all-p bad-l)))
          (tv-d (cat work "/w4k_op419_tv"))
          (_mk (sh/exec-cmd (list "mkdir" "-p" tv-d) ""))
-         (_cp (sh/exec-cmd (list "cp" "tools/tv/tv_elf_obj_arch.aln" "tools/tv/tv_elf_obj_abi.aln"
-                                 "tools/tv/tv_elf_obj_bind.aln" "tools/tv/tv_native_bind.aln" tv-d) ""))
+         (_cp (sh/exec-cmd (list "cp" "tools/tv/tv_elf_obj_a64_abi.aln" "tools/tv/tv_elf_obj_arch.aln"
+                                 "tools/tv/tv_elf_obj_abi.aln" "tools/tv/tv_elf_obj_bind.aln"
+                                 "tools/tv/tv_native_bind.aln" tv-d) ""))
          (drv (cat tv-d "/run.aln"))
          (_wd (write-file drv (w4k-op419-tv-driver-src (cons ok-ins bad-l))))
          (tv (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" drv) ""))
