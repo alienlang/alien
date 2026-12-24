@@ -1163,7 +1163,7 @@
             (ftmpl-coalesce raw ctab (fx+ i step) n (fx+ k 1) (put out k val)))))))
 
   ;; Copies non-anchor literal checks from raw[0..n) into out[0..k) first, then coalesces class runs via ftmpl-coalesce.
-  ;; Skips bytes already proven by ftmpl-find-st's SIMD anchor (string-find lit, pf-find-b1-b2, or bytes-find-byte b1).
+  ;; Skips bytes already proven by ftmpl-find-st or ftmpl-find-lit-full (string-find lit / string-eq-at full / b1-b2).
   ;; @opt-hot
   (def- ftmpl-lits-first ((raw &i64-vec) (ctab str) (i i64) (n i64) (k i64) (skip-lo i64) (skip-hi i64)
                           (skip2 i64) (out !i64-vec)) -> i64-vec
@@ -1197,14 +1197,15 @@
           (t (i64-vec-make 0 0))))))
 
   ;; Extracts a SWAR-accelerated fixed-template verifier for straight-line fixed-length patterns with SIMD anchor.
-  (def- extract-ftmpl ((code i64-vec) (ctab str) (m i64) (flen i64) (elit str) (anch bool)
+  (def- extract-ftmpl ((code i64-vec) (ctab str) (m i64) (flen i64) (elit str) (full str) (anch bool)
                        (pfs sx/PfSpec)) -> i64-vec
     (let ((pk (sx/pfspec-kind pfs)))
       (if (and (fx>= flen 1) (fx<= flen 64) (fx= (len elit) 0) (not anch)
                (or (fx= pk 1) (fx= pk 2)) (fx= (sx/pfspec-min pfs) (sx/pfspec-max pfs)))
-        (let* ((lit (sx/pfspec-lit pfs)) (ln (len lit)) (mn (sx/pfspec-min pfs)) (b2 (sx/pfspec-b2 pfs))
-               (skip-lo mn)
-               (skip-hi (if (fx>= ln 2) (fx+ mn ln) (fx+ mn 1)))
+        (let* ((lit (sx/pfspec-lit pfs)) (ln (len lit)) (fln (len full)) (mn (sx/pfspec-min pfs)) (b2 (sx/pfspec-b2 pfs))
+               (use-full (and (fx>= ln 2) (fx>= fln 2)))
+               (skip-lo (if use-full 0 mn))
+               (skip-hi (cond (use-full fln) ((fx>= ln 2) (fx+ mn ln)) (t (fx+ mn 1))))
                (skip2 (if (and (fx< ln 2) (fx>= b2 0)) (fx+ mn (sx/pfspec-d2 pfs)) -1)))
           (ftmpl-walk code ctab m 0 0 0 skip-lo skip-hi skip2 (i64-vec-make flen 0)))
         (i64-vec-make 0 0))))
@@ -1241,7 +1242,26 @@
                            (and (fx= (fxand w 61680) 12336) (fx= (fxand (fx+ w 1542) 61680) 12336))))))))))
         (if ok (ftmpl-ok? s st ctab ft (fx+ i 1) fn) nil))))
 
-  ;; Finds first fixed-template match start >= pos in s[0..n) using SIMD anchor jump, or -1 if none.
+  ;; 11-param literal-anchor fixed-template match finder matching find-lit-full semantics: finds sub-lit at >= from,
+  ;; verifies st=j-mn, optional follow-byte range [alo..ahi] at st+len(full), full-lit prefix, then remaining ft checks.
+  (def- ftmpl-find-lit-full ((s str) (n i64) (ctab str) (ft i64-vec) (flen i64) (lit str) (full str)
+                             (mn i64) (alo i64) (ahi i64) (from i64)) -> i64
+    (if (fx>= from n) -1
+      (let ((j (string-find s lit from)))
+        (if (fx< j 0) -1
+          (let* ((st (fx- j mn))
+                 (p2 (fx+ st (len full))))
+            (cond
+              ((fx> (fx+ st flen) n) -1)
+              ((and (fx>= st 0)
+                    (or (fx< alo 0)
+                        (and (fx< p2 n) (let ((b (byte s p2))) (and (fx>= b alo) (fx<= b ahi)))))
+                    (string-eq-at s st full)
+                    (ftmpl-ok? s st ctab ft 0 (len ft)))
+               st)
+              (t (ftmpl-find-lit-full s n ctab ft flen lit full mn alo ahi (fx+ j 1)))))))))
+
+  ;; Finds first fixed-template match start >= from in s[0..n) using SIMD anchor jump, or -1 if none.
   (def- ftmpl-find-st ((s str) (n i64) (ctab str) (ft i64-vec) (flen i64) (lit str) (b1 i64) (mn i64)
                        (b2 i64) (d2 i64) (from i64)) -> i64
     (if (fx>= from n) -1
@@ -1257,13 +1277,15 @@
               (t (ftmpl-find-st s n ctab ft flen lit b1 mn b2 d2 (fx+ j 1)))))))))
 
   ;; Collects all non-overlapping matches of a group-free fixed-template pattern directly (zero DFA/mem allocation!).
-  (def- ftmpl-find-all ((s str) (n i64) (ctab str) (ft i64-vec) (flen i64) (lit str) (b1 i64) (mn i64)
+  (def- ftmpl-find-all ((s str) (n i64) (ctab str) (ft i64-vec) (flen i64) (lit str) (full str) (b1 i64) (mn i64)
                         (b2 i64) (d2 i64) (pos i64) (empty-g i64-vec) (acc (list RegexMatch))) -> (list RegexMatch)
-    (let ((st (ftmpl-find-st s n ctab ft flen lit b1 mn b2 d2 (fx+ pos mn))))
+    (let ((st (if (and (fx>= (len lit) 2) (fx>= (len full) 2))
+                (ftmpl-find-lit-full s n ctab ft flen lit full mn b2 d2 (fx+ pos mn))
+                (ftmpl-find-st s n ctab ft flen lit b1 mn b2 d2 (fx+ pos mn)))))
       (if (fx< st 0)
         (reverse acc)
         (let ((e (fx+ st flen)))
-          (ftmpl-find-all s n ctab ft flen lit b1 mn b2 d2 e empty-g (cons (make-regexmatch st e empty-g s) acc))))))
+          (ftmpl-find-all s n ctab ft flen lit full b1 mn b2 d2 e empty-g (cons (make-regexmatch st e empty-g s) acc))))))
 
   ;; Compiles pattern, or returns an error message for malformed, unsupported or oversized patterns.
   ;; Fast-paths pure non-empty literal patterns (1..64 bytes, zero regex metacharacters) without building NFA/DFA tables.
@@ -1291,7 +1313,7 @@
                   (fcaps (if (all-fixed-caps? raw-fcaps 0 (len raw-fcaps)) raw-fcaps (i64-vec-make 0 0)))
                   (op (if (and (fx> ng 0) (fx= (len fcaps) 0)) (dfa/onepass-compile d (sx/prog-m fw) ng) nil))
                   (ftmpl (extract-ftmpl (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw)
-                                        (sx/compiled-fixed-len c) elit (sx/prog-anch fw) pfs)))
+                                        (sx/compiled-fixed-len c) elit (sx/prog-lit fw) (sx/prog-anch fw) pfs)))
              (r/Ok (make-regex pattern (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) ng
                                (sx/prog-pf fw) (sx/prog-pf1 fw) (sx/prog-anch fw) (sx/prog-lit fw)
                                (sx/compiled-fixed-len c) elit alts cp pfsb pfs fcaps pfk op d ftmpl))))))))
@@ -1422,7 +1444,7 @@
           ((and (fx> (len (regex-ftmpl re)) 0) (fx= (regex-group-count re) 0))
            (let ((pfs (regex-pfs re)))
              (ftmpl-find-all s n (regex-ctab re) (regex-ftmpl re) (regex-fixed-len re) (sx/pfspec-lit pfs)
-                             (sx/pfspec-b1 pfs) (sx/pfspec-min pfs) (sx/pfspec-b2 pfs) (sx/pfspec-d2 pfs) 0 empty-g nil)))
+                             (regex-lit re) (sx/pfspec-b1 pfs) (sx/pfspec-min pfs) (sx/pfspec-b2 pfs) (sx/pfspec-d2 pfs) 0 empty-g nil)))
           (t
            (let ((q (prefilter-pos re s 0 n)))
              (if (fx< q 0)
@@ -1435,17 +1457,17 @@
 
   ;; Start offset of group i of m (0 is the whole match), or -1 when unset or out of range (any i64, no overflow).
   (def regex-group-start ((m RegexMatch) (i i64)) -> i64
-    (cond
-      ((fx= i 0) (regexmatch-start m))
-      ((or (fx< i 0) (fx> i (fxshr (len (regexmatch-groups m)) 1))) -1)
-      (t (at (regexmatch-groups m) (fx- (fx* 2 i) 2)))))
+    (if (fx= i 0)
+      (regexmatch-start m)
+      (let ((gv (regexmatch-groups m)))
+        (if (or (fx< i 1) (fx> i (fxshr (len gv) 1))) -1 (at gv (fx- (fxshl i 1) 2))))))
 
   ;; End offset of group i of m (0 is the whole match), or -1 when unset or out of range (any i64, no overflow).
   (def regex-group-end ((m RegexMatch) (i i64)) -> i64
-    (cond
-      ((fx= i 0) (regexmatch-end m))
-      ((or (fx< i 0) (fx> i (fxshr (len (regexmatch-groups m)) 1))) -1)
-      (t (at (regexmatch-groups m) (fx- (fx* 2 i) 1)))))
+    (if (fx= i 0)
+      (regexmatch-end m)
+      (let ((gv (regexmatch-groups m)))
+        (if (or (fx< i 1) (fx> i (fxshr (len gv) 1))) -1 (at gv (fx- (fxshl i 1) 1))))))
 
   ;; Text of group i of m (0 is the whole match), or nil when unset or out of range.
   (def regex-group ((m RegexMatch) (i i64)) -> (? str)
@@ -1674,6 +1696,100 @@
         (let ((lsum (alt-lits-len-sum alts 0 k 0)))
           (fx<= (fx+ (fx* k ltot) (fx* n0 lsum)) (fx+ (len template) 65536))))))
 
+  ;; Precomputes constant per-match expanded byte length of FlatTmpl over a fixed-length / fixed-caps pattern.
+  (def- ftmpl-flat-size ((lits (vec str)) (refs i64-vec) (fcaps i64-vec) (flen i64) (i i64) (np i64) (acc i64)) -> i64
+    (if (fx>= i np)
+      acc
+      (let ((o (at refs i)))
+        (cond
+          ((fx< o 0) (ftmpl-flat-size lits refs fcaps flen (fx+ i 1) np (fx+ acc (len (at lits i)))))
+          ((fx= o 0) (ftmpl-flat-size lits refs fcaps flen (fx+ i 1) np (fx+ acc flen)))
+          (t (let* ((es (at fcaps (fx- o 2))) (ee (at fcaps (fx- o 1)))
+                    (ds (if (fx>= es 0) es (fx+ flen (fx+ 2 es))))
+                    (de (if (fx>= ee 0) ee (fx+ flen (fx+ 2 ee)))))
+               (ftmpl-flat-size lits refs fcaps flen (fx+ i 1) np (fx+ acc (if (fx> de ds) (fx- de ds) 0)))))))))
+
+  ;; Writes FlatTmpl parts into out directly for a fixed-length / fixed-caps match at st (out at param 0 -> __pwf).
+  (def- ftmpl-flat-write ((out !strbuf) (s str) (st i64) (flen i64) (lits (vec str)) (refs i64-vec)
+                          (fcaps i64-vec) (i i64) (np i64)) -> !strbuf
+    (if (fx>= i np)
+      out
+      (let* ((o (at refs i))
+             ((o1 !strbuf)
+              (cond
+                ((fx< o 0)
+                 (let ((lit (at lits i)))
+                   (if (fx= (string-length lit) 1) (strbuf-push-byte! out (byte lit 0)) (strbuf-push-str! out lit))))
+                ((fx= o 0) (strbuf-push-slice! out s st (fx+ st flen)))
+                (t (let* ((es (at fcaps (fx- o 2))) (ee (at fcaps (fx- o 1)))
+                          (ds (if (fx>= es 0) es (fx+ flen (fx+ 2 es))))
+                          (de (if (fx>= ee 0) ee (fx+ flen (fx+ 2 ee)))))
+                     (if (fx> de ds) (strbuf-push-slice! out s (fx+ st ds) (fx+ st de)) out))))))
+        (ftmpl-flat-write o1 s st flen lits refs fcaps (fx+ i 1) np))))
+
+  ;; Streaming zero-DFA replacement loop for fixed-template patterns (out at param 0 -> __pwf; np==0 uses rep literal).
+  (def- ftmpl-rep-loop ((out !strbuf) (s str) (n i64) (ctab str) (ft i64-vec) (flen i64) (lit str) (full str)
+                        (b1 i64) (mn i64) (b2 i64) (d2 i64) (lits (vec str)) (refs i64-vec) (fcaps i64-vec)
+                        (np i64) (rep str) (rlen i64) (pos i64) (limit i64) (last i64) (olen i64)) -> str
+    (if (fx= limit 0)
+      (replace-tail s last out)
+      (let ((st (if (and (fx>= (len lit) 2) (fx>= (len full) 2))
+                  (ftmpl-find-lit-full s n ctab ft flen lit full mn b2 d2 (fx+ pos mn))
+                  (ftmpl-find-st s n ctab ft flen lit b1 mn b2 d2 (fx+ pos mn)))))
+        (if (fx< st 0)
+          (replace-tail s last out)
+          (let ((olen1 (fx+ olen (fx+ (fx- st last) rlen))))
+            (if (fx> olen1 (max-str-bytes))
+              (str-limit-error)
+              (let* (((o1 !strbuf) (if (fx> st last) (strbuf-push-slice! out s last st) out))
+                     ((o2 !strbuf) (if (fx> np 0)
+                                     (ftmpl-flat-write o1 s st flen lits refs fcaps 0 np)
+                                     (strbuf-push-str! o1 rep)))
+                     (e (fx+ st flen)))
+                (ftmpl-rep-loop o2 s n ctab ft flen lit full b1 mn b2 d2 lits refs fcaps np rep rlen e (fx- limit 1) e olen1))))))))
+
+  ;; Dispatches fixed-template replacement directly without allocating DFA/mem scratch; returns s when nothing matches.
+  (def- ftmpl-replace ((re Regex) (s str) (n i64) (template str) (limit i64)) -> str
+    (let* ((ctab (regex-ctab re))
+           (ft (regex-ftmpl re))
+           (pfs (regex-pfs re))
+           (flen (regex-fixed-len re))
+           (lit (sx/pfspec-lit pfs))
+           (full (regex-lit re))
+           (b1 (sx/pfspec-b1 pfs))
+           (mn (sx/pfspec-min pfs))
+           (b2 (sx/pfspec-b2 pfs))
+           (d2 (sx/pfspec-d2 pfs))
+           (st0 (if (and (fx>= (len lit) 2) (fx>= (len full) 2))
+                  (ftmpl-find-lit-full s n ctab ft flen lit full mn b2 d2 mn)
+                  (ftmpl-find-st s n ctab ft flen lit b1 mn b2 d2 mn))))
+      (if (fx< st0 0)
+        s
+        (let* ((no-dollar (fx< (bytes-find-byte template 0 36) 0))
+               (parts (if no-dollar nil (tmpl-parse template 0 0 nil)))
+               (has-refs (and (not no-dollar) (tmpl-refs-p parts)))
+               (tf (if has-refs (tmpl-compile parts (slot-count re)) (make-flattmpl (vec) (i64-vec-make 0 0) 0 0)))
+               (lits (flattmpl-lits tf))
+               (refs (flattmpl-refs tf))
+               (np (len refs))
+               (fcaps (regex-fixed-caps re))
+               (rep
+                 (cond
+                   (has-refs "")
+                   (no-dollar template)
+                   (t (tmpl-join-lits parts (strbuf-new (len template))))))
+               (rlen (if has-refs (ftmpl-flat-size lits refs fcaps flen 0 np 0) (len rep)))
+               (olen1 (fx+ st0 rlen)))
+          (if (fx> olen1 (max-str-bytes))
+            (str-limit-error)
+            (let* (((o0 !strbuf) (strbuf-new n))
+                   ((o1 !strbuf) (if (fx> st0 0) (strbuf-push-slice! o0 s 0 st0) o0))
+                   ((o2 !strbuf) (if has-refs
+                                   (ftmpl-flat-write o1 s st0 flen lits refs fcaps 0 np)
+                                   (strbuf-push-str! o1 rep)))
+                   (e0 (fx+ st0 flen)))
+              (ftmpl-rep-loop o2 s n ctab ft flen lit full b1 mn b2 d2 lits refs fcaps np rep rlen e0 (fx- limit 1) e0 olen1)))))))
+
   ;; General replacement path after template parsing: runs DFA/PikeVM search starting at q0 and expands template only
   ;; for actual matches.
   (def- replace-general ((re Regex) (s str) (n i64) (template str) (no-dollar bool) (parts (list Tp)) (q0 i64)
@@ -1763,6 +1879,9 @@
                            (alt-replace-loop s alts reps k pv1 (fx- limit 1) (fx+ j (len lit))
                              (strbuf-push-str! (strbuf-push-slice! (strbuf-new n) s 0 j) rep))))
                        (replace-general re s n template nil parts j limit))))))))
+          ((and (fx> (len (regex-ftmpl re)) 0)
+                (fx= (len (regex-fixed-caps re)) (fx* 2 (regex-group-count re))))
+           (ftmpl-replace re s n template limit))
           (t
            (let ((q0 (prefilter-pos re s 0 n)))
              (if (fx< q0 0)

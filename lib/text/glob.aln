@@ -120,31 +120,36 @@
   (defmacro u64-has-zero (w)
     `(let ((uz--w ,w)) (u64-and (u64-and (u64- uz--w 72340172838076673) (u64-not uz--w)) 9259542123273814144)))
 
-  ;; 8-byte unboxed u64 SWAR loop checking s[i..end) for any NUL byte (zero u56 / zero AVX vzeroupper).
-  (def- has-nul-swar8? ((s str) (i i64) (end i64)) -> bool
-    (let ((w (bytes-u64-at s i)))
-      (if (not (u64= (u64-has-zero w) 0))
-        t
-        (let ((nx (fx+ i 8)))
-          (cond
-            ((fx>= nx end) nil)
-            ((fx<= (fx+ nx 8) end) (has-nul-swar8? s nx end))
-            (t (not (u64= (u64-has-zero (bytes-u64-at s (fx- end 8))) 0))))))))
+  ;; Returns true when either 8-byte word at s[a..a+8) or s[b..b+8) contains a NUL byte (1-copy compact Wasm32, inline -O2).
+  (def- has-nul-2w? ((s str) (a i64) (b i64)) -> bool
+    (not (u64= (u64-or (u64-has-zero (bytes-u64-at s a)) (u64-has-zero (bytes-u64-at s b))) 0)))
 
-  ;; Returns true when string s contains an embedded NUL byte (8B u64-SWAR for <= 64 B paths, SIMD bytes-find-byte for longer).
+  ;; 16-byte unboxed u64 SWAR loop checking s[i..end) for any NUL byte (caller guarantees end >= 33 -> end - 16 >= 0).
+  (def- has-nul-swar8? ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 16) end)
+       (if (has-nul-2w? s i (fx+ i 8)) t (has-nul-swar8? s (fx+ i 16) end)))
+      ((fx>= i end) nil)
+      (t (has-nul-2w? s (fx- end 16) (fx- end 8)))))
+
+  ;; Returns true when string s contains an embedded NUL byte (straight-line overlapping u64 SWAR for <=32 B paths).
   (def- has-nul? ((s str)) -> bool
     (let ((n (len s)))
       (cond
         ((fx= n 0) nil)
+        ((fx<= n 32)
+         (cond
+           ((fx>= n 17) (or (has-nul-2w? s 0 8) (has-nul-2w? s (fx- n 16) (fx- n 8))))
+           ((fx>= n 8) (has-nul-2w? s 0 (fx- n 8)))
+           ((fx>= n 4)
+            (let ((w0 (bytes-u32-at s 0)) (w1 (bytes-u32-at s (fx- n 4))))
+              (not (fx= (fxand (fxor (fxand (fx- w0 16843009) (fxxor w0 -1))
+                                     (fxand (fx- w1 16843009) (fxxor w1 -1))) 2155905152) 0))))
+           (t (or (fx= (byte s 0) 0)
+                  (and (fx>= n 2) (fx= (byte s 1) 0))
+                  (and (fx>= n 3) (fx= (byte s 2) 0))))))
         ((fx> n 64) (fx>= (bytes-find-byte s 0 0) 0))
-        ((fx>= n 8) (has-nul-swar8? s 0 n))
-        ((fx>= n 4)
-         (let ((w0 (bytes-u32-at s 0)) (w1 (bytes-u32-at s (fx- n 4))))
-           (or (not (fx= (fxand (fxand (fx- w0 16843009) (fxxor w0 -1)) 2155905152) 0))
-               (not (fx= (fxand (fxand (fx- w1 16843009) (fxxor w1 -1)) 2155905152) 0)))))
-        (t (or (fx= (byte s 0) 0)
-               (and (fx>= n 2) (fx= (byte s 1) 0))
-               (and (fx>= n 3) (fx= (byte s 2) 0)))))))
+        (t (has-nul-swar8? s 0 n)))))
 
   ;; Allocates an empty 256-bit byte set represented as eight 32-bit fixnum words.
   (def- cset-new () -> !i64-vec (i64-vec-make 8 0))
@@ -648,25 +653,30 @@
         (if (token-matches-byte ops args classes pi b)
           (match-fixed-rev ops args classes p0 (fx- pi 1) s (fx- si 1) icase) nil))))
 
-  ;; Byte tail for no-slash-range? on < 8 remaining bytes.
-  (def- no-slash-tail? ((s str) (i i64) (end i64)) -> bool
-    (cond ((fx>= i end) t) ((fx= (byte s i) 47) nil) (t (no-slash-tail? s (fx+ i 1) end))))
+  ;; Returns true when neither 8-byte word at s[a..a+8) nor s[b..b+8) contains '/' (47) (1-copy compact Wasm32, inline -O2).
+  (def- no-slash-2w? ((s str) (a i64) (b i64)) -> bool
+    (u64= (u64-or (u64-has-zero (u64-xor (bytes-u64-at s a) 3399988123389603631))
+                  (u64-has-zero (u64-xor (bytes-u64-at s b) 3399988123389603631))) 0))
 
-  ;; Returns true when byte '/' (47) does not appear in s[i..end) using overlapping u64 SWAR (zero u56, SIMD >=64 B).
+  ;; Returns true when byte '/' (47) does not appear in s[i..end) using straight-line overlapping SWAR (SIMD >=64 B).
   (def- no-slash-range? ((s str) (i i64) (end i64)) -> bool
     (let ((rem (fx- end i)))
       (cond
         ((fx<= rem 0) t)
+        ((fx<= rem 16)
+         (cond
+           ((fx>= rem 8) (no-slash-2w? s i (fx- end 8)))
+           ((fx>= rem 4)
+            (let ((x0 (fxxor (bytes-u32-at s i) 791621423)) (x1 (fxxor (bytes-u32-at s (fx- end 4)) 791621423)))
+              (fx= (fxand (fxor (fxand (fx- x0 16843009) (fxxor x0 -1))
+                                (fxand (fx- x1 16843009) (fxxor x1 -1))) 2155905152) 0)))
+           (t (and (not (fx= (byte s i) 47))
+                   (or (fx< rem 2) (not (fx= (byte s (fx+ i 1)) 47)))
+                   (or (fx< rem 3) (not (fx= (byte s (fx+ i 2)) 47)))))))
+        ((fx<= rem 32) (and (no-slash-2w? s i (fx+ i 8)) (no-slash-2w? s (fx- end 16) (fx- end 8))))
         ((fx>= rem 64) (let ((p (bytes-find-byte s i 47))) (or (fx< p 0) (fx>= p end))))
-        ((fx>= rem 8)
-         (if (not (u64= (u64-has-zero (u64-xor (bytes-u64-at s i) 3399988123389603631)) 0))
-           nil
-           (let ((nx (fx+ i 8)))
-             (cond
-               ((fx>= nx end) t)
-               ((fx<= (fx+ nx 8) end) (no-slash-range? s nx end))
-               (t (u64= (u64-has-zero (u64-xor (bytes-u64-at s (fx- end 8)) 3399988123389603631)) 0))))))
-        (t (no-slash-tail? s i end)))))
+        ((not (no-slash-2w? s i (fx+ i 8))) nil)
+        (t (no-slash-range? s (fx+ i 16) end)))))
 
   ;; Scalar fallback scanning backward from j down to lo for '/' (47).
   (def- last-slash-scalar ((s str) (lo i64) (j i64)) -> i64
@@ -1014,6 +1024,10 @@
                                              (fx>= (len hl0) 4) (fx= (globbranch-head-len single) (len hl0))
                                              (fx= (globbranch-tail-len single) 0)
                                              (let ((mk (globbranch-mid-kind single))) (or (fx= mk 1) (fx= mk 4)))))
+                            (exact-ht-ns (and (not (null single)) (not icase) (fx>= (globbranch-kind single) 2)
+                                              (fx>= (len hl0) 4) (fx= (globbranch-head-len single) (len hl0))
+                                              (fx>= tln 2) (fx= (globbranch-tail-len single) tln)
+                                              (fx= (globbranch-mid-kind single) 2)))
                             (exact-tail-ns (and (not (null single)) (not icase) (fx>= (globbranch-kind single) 2)
                                                 (fx= (globbranch-head-len single) 0)
                                                 (fx>= tln 4) (fx= (globbranch-tail-len single) tln)
@@ -1032,6 +1046,7 @@
                                 0))
                             (fmode (cond
                                      (exact44 8)
+                                     (exact-ht-ns 14)
                                      (exact-head 10)
                                      (exact-tail-ns 11)
                                      ((fx= pair-sfx-len 3) 12)
@@ -1054,7 +1069,7 @@
                                   ((fx= fmode 12) (let ((s1 (globbranch-tail-lit (vec-ref br-vec 1))))
                                                     (fxor (bytes-u16-at s1 0) (fxshl (byte s1 2) 16))))
                                   ((fx= fmode 13) (bytes-u32-at (globbranch-tail-lit (vec-ref br-vec 1)) 0))
-                                  ((or (fx= fmode 3) (fx= fmode 7)) tu16)
+                                  ((or (fx= fmode 3) (fx= fmode 7) (and (fx= fmode 14) (fx< tu32 0))) tu16)
                                   (t tu32))))
                        (res/Ok (make-glob pattern br-vec single cpfx cb0 ml tlo thi0 fmode hw tw t2lo t2hi0
                                           max-path icase lit-sep)))))))))))))
@@ -1121,6 +1136,18 @@
                 (case (glob-fast-mode g)
                   (8 (if (and (fx= (bytes-u32-at path 0) (glob-head-u32 g))
                               (fx= (bytes-u32-at path (fx- plen 4)) (glob-tail-u32 g))) 2 0))
+                  (14 (if (fx= (bytes-u32-at path 0) (glob-head-u32 g))
+                        (let ((sbr (glob-single g)))
+                          (if (null sbr) 0
+                            (let* ((hl (globbranch-head-lit sbr)) (hll (string-length hl))
+                                   (tl (globbranch-tail-lit sbr)) (tll (string-length tl)))
+                              (if (and (fx= (if (fx>= tll 4) (bytes-u32-at path (fx- plen 4)) (bytes-u16-at path (fx- plen 2)))
+                                            (glob-tail-u32 g))
+                                       (or (fx= hll 4) (lit-eq-at? path 0 hl hll))
+                                       (or (fx= tll 2) (fx= tll 4) (lit-eq-at? path (fx- plen tll) tl tll))
+                                       (no-slash-range? path hll (fx- plen tll)))
+                                2 0))))
+                        0))
                   (10 (if (fx= (bytes-u32-at path 0) (glob-head-u32 g))
                         (let ((sbr (glob-single g)))
                           (if (null sbr) 0

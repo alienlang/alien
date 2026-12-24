@@ -452,16 +452,47 @@
              (n (vec-len ch)))
         (count-wl (if (fx= n 0) (cdr wl) (push-kids ch (fx- n 1) (cdr wl))) (fx+ acc 1)))))
 
-  ;; Bounded-depth recursive node counter (zero heap alloc for depth <= 64; O(1)-stack fallback past depth 64).
+  ;; Bounded-depth recursive node counter with inline 2/1-child leaf-skip and last-child tail recursion (0 heap alloc <= 64).
   (def- count-rec ((ch (vec PegNode)) (i i64) (n i64) (d i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
       (let* ((cch (syn/pegnode-children (vec-ref ch i)))
-             (cn (vec-len cch)))
+             (cn (vec-len cch))
+             (nx (fx+ i 1))
+             (a1 (fx+ acc 1)))
         (cond
-          ((fx= cn 0) (count-rec ch (fx+ i 1) n d (fx+ acc 1)))
-          ((fx>= d 64) (count-rec ch (fx+ i 1) n d (count-wl (push-kids cch (fx- cn 1) nil) (fx+ acc 1))))
-          (t (count-rec ch (fx+ i 1) n d (count-rec cch 0 cn (fx+ d 1) (fx+ acc 1))))))))
+          ((fx= cn 0) (count-rec ch nx n d a1))
+          ((fx>= d 64) (count-rec ch nx n d (count-wl (push-kids cch (fx- cn 1) nil) a1)))
+          ((fx= cn 2)
+           (let* ((g0 (syn/pegnode-children (vec-ref cch 0))) (n0 (vec-len g0))
+                  (g1 (syn/pegnode-children (vec-ref cch 1))) (n1 (vec-len g1)))
+             (cond
+               ((fx= (fxor n0 n1) 0) (count-rec ch nx n d (fx+ acc 3)))
+               ((fx= n1 0)
+                (cond
+                  ((fx>= nx n) (count-rec g0 0 n0 d (fx+ acc 3)))
+                  ((fx< d 63) (count-rec ch nx n d (count-rec g0 0 n0 (fx+ d 2) (fx+ acc 3))))
+                  (t (count-rec ch nx n d (count-rec cch 0 2 (fx+ d 1) a1)))))
+               ((fx= n0 0)
+                (cond
+                  ((fx>= nx n) (count-rec g1 0 n1 d (fx+ acc 3)))
+                  ((fx< d 63) (count-rec ch nx n d (count-rec g1 0 n1 (fx+ d 2) (fx+ acc 3))))
+                  (t (count-rec ch nx n d (count-rec cch 0 2 (fx+ d 1) a1)))))
+               ((fx< d 63)
+                (let ((a2 (count-rec g0 0 n0 (fx+ d 2) (fx+ acc 3))))
+                  (if (fx>= nx n)
+                    (count-rec g1 0 n1 d a2)
+                    (count-rec ch nx n d (count-rec g1 0 n1 (fx+ d 2) a2)))))
+               (t (count-rec ch nx n d (count-rec cch 0 2 (fx+ d 1) a1))))))
+          ((fx= cn 1)
+           (let* ((g0 (syn/pegnode-children (vec-ref cch 0))) (n0 (vec-len g0)))
+             (cond
+               ((fx= n0 0) (count-rec ch nx n d (fx+ acc 2)))
+               ((fx>= nx n) (count-rec g0 0 n0 d (fx+ acc 2)))
+               ((fx< d 63) (count-rec ch nx n d (count-rec g0 0 n0 (fx+ d 2) (fx+ acc 2))))
+               (t (count-rec ch nx n d (count-rec cch 0 1 (fx+ d 1) a1))))))
+          ((fx>= nx n) (count-rec cch 0 cn d a1))
+          (t (count-rec ch nx n d (count-rec cch 0 cn (fx+ d 1) a1)))))))
 
   ;; Total number of PegNodes in the AST rooted at nd (O(1) native stack, zero heap alloc for depth <= 64).
   (def peg-node-count ((nd PegNode)) -> i64

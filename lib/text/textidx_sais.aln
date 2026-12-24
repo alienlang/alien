@@ -361,7 +361,8 @@
              (sais-bytes x))))
         (t (sais-bytes x)))))
 
-  ;; 4-byte word-unrolled descending byte classifier (halves loop iterations, u8-vec loads/bounds, and rsb packing).
+  ;; 4-byte word-unrolled branchless descending byte classifier (zero unpredictable LMS branches; lo >= 1 invariant holds
+  ;; for all n >= 2 because half = (n+1)>>1 exceeds max LMS count (n-1)>>1 by 1, so lms[lo-1] is always valid scratch).
   (def- classify-u8 ((counts !i32-vec) (lms !i32-vec) (x u8-vec) (p i64) (lo i64) (rsb i64)) -> i32-vec
     (cond
       ((fx>= p 3)
@@ -369,26 +370,26 @@
               (a3 (fxshr w 24)) (rb0 (fxand rsb 255)) (rs0 (fxshr rsb 8))
               (s3 (fxand (fxshr (fx- (fx- a3 rb0) rs0) 60) 1)) (r3 (fxand rs0 (fxxor s3 1)))
               ((c1 !i32-vec) (put counts a3 (fx+ (i32-vec-ref counts a3) 1)))
-              (lo1 (fx- lo r3)) ((l1 !i32-vec) (if (fx= r3 1) (put lms lo1 (fx+ p 1)) lms))
+              ((l1 !i32-vec) (put lms (fx- lo 1) (fx+ p 1))) (lo1 (fx- lo r3))
               (a2 (fxand (fxshr w 16) 255))
               (s2 (fxand (fxshr (fx- (fx- a2 a3) s3) 60) 1)) (r2 (fxand s3 (fxxor s2 1)))
               ((c2 !i32-vec) (put c1 a2 (fx+ (i32-vec-ref c1 a2) 1)))
-              (lo2 (fx- lo1 r2)) ((l2 !i32-vec) (if (fx= r2 1) (put l1 lo2 p) l1))
+              ((l2 !i32-vec) (put l1 (fx- lo1 1) p)) (lo2 (fx- lo1 r2))
               (a1 (fxand (fxshr w 8) 255))
               (s1 (fxand (fxshr (fx- (fx- a1 a2) s2) 60) 1)) (r1 (fxand s2 (fxxor s1 1)))
               ((c3 !i32-vec) (put c2 a1 (fx+ (i32-vec-ref c2 a1) 1)))
-              (lo3 (fx- lo2 r1)) ((l3 !i32-vec) (if (fx= r1 1) (put l2 lo3 (fx- p 1)) l2))
+              ((l3 !i32-vec) (put l2 (fx- lo2 1) (fx- p 1))) (lo3 (fx- lo2 r1))
               (a0 (fxand w 255))
               (s0 (fxand (fxshr (fx- (fx- a0 a1) s1) 60) 1)) (r0 (fxand s1 (fxxor s0 1)))
               ((c4 !i32-vec) (put c3 a0 (fx+ (i32-vec-ref c3 a0) 1)))
-              (lo4 (fx- lo3 r0)) ((l4 !i32-vec) (if (fx= r0 1) (put l3 lo4 (fx- p 2)) l3)))
-         (classify-u8 c4 l4 x (fx- p 4) lo4 (fxor (fxshl s0 8) a0))))
+              ((l4 !i32-vec) (put l3 (fx- lo3 1) (fx- p 2))) (lo4 (fx- lo3 r0)))
+         (classify-u8 c4 l4 x (fx- p 4) lo4 (fx+ (fxshl s0 8) a0))))
       ((fx>= p 0)
        (let* ((a (u8-vec-ref x p)) (rb (fxand rsb 255)) (rs (fxshr rsb 8))
               (is-s (fxand (fxshr (fx- (fx- a rb) rs) 60) 1)) (rlms (fxand rs (fxxor is-s 1)))
               ((c1 !i32-vec) (put counts a (fx+ (i32-vec-ref counts a) 1)))
-              (nlo (fx- lo rlms)) ((l1 !i32-vec) (if (fx= rlms 1) (put lms nlo (fx+ p 1)) lms)))
-         (classify-u8 c1 l1 x (fx- p 1) nlo (fxor (fxshl is-s 8) a))))
+              ((l1 !i32-vec) (put lms (fx- lo 1) (fx+ p 1))))
+         (classify-u8 c1 l1 x (fx- p 1) (fx- lo rlms) (fx+ (fxshl is-s 8) a))))
       (t (suffix-order-run x (len x) lo (len lms) lms counts))))
 
   ;; Final S-type induction (sa at param 0 -> __pwf, descends j=last..0 directly without extra sub/len checks).
@@ -403,7 +404,7 @@
                  ((sa1 !i32-vec) (put sa j q)))
             (if (fx> q 1)
               (let* ((p (fx- q 1)) (b (u8-vec-ref x (fx- p 1)))
-                     (enc (if (fx<= b a) (fx- -1 (fxor (fxshl b 22) p)) p)))
+                     (enc (if (fx<= b a) (fxxor (fx+ (fxshl b 22) p) -1) p)))
                 (induce-s-u8 (put sa1 dest enc) tails1 x (fx- j 1)))
               (induce-s-u8 (put sa1 dest 0) tails1 x (fx- j 1))))))))
 
@@ -419,8 +420,8 @@
                  ((sa1 !i32-vec) (put sa i q)))
             (if (fx> q 1)
               (let* ((p (fx- q 1)) (b (u8-vec-ref x (fx- p 1)))
-                     (pk (fxor (fxshl b 22) p))
-                     (enc (if (fx< b a) (fx- -1 pk) pk)))
+                     (pk (fx+ (fxshl b 22) p))
+                     (enc (if (fx< b a) (fxxor pk -1) pk)))
                 (induce-l-u8-p2 (put sa1 dest enc) heads1 x (fx+ i 1) n))
               (induce-l-u8-p2 (put sa1 dest 0) heads1 x (fx+ i 1) n)))))))
 
@@ -603,19 +604,34 @@
       (if (and (textidx-budget? limits n (fx+ n 1)) (or (fx= n 0) (textidx-budget? limits n 257)))
         (r/Ok (suffix-order (textidx-packed-bytes text))) (r/Err "textidx: suffix array exceeds limits"))))
 
-  ;; Validate permutation into an owned rank buffer with 2-way L3 MLP (out at param 0 -> __pwf); marks out[0] = -2 on error.
+  ;; Validate permutation into an owned rank buffer with 2-way L3 MLP and combined range/sentinel bit-checks (out at param 0 -> __pwf).
   (def- fill-ranks-owned ((out !i32-vec) (sa i32-vec) (i i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= (fx+ i 2) n)
-       (let ((p0 (i32-vec-ref sa i)) (p1 (i32-vec-ref sa (fx+ i 1))))
-         (if (and (fx>= p0 0) (fx< p0 n) (fx>= p1 0) (fx< p1 n) (not (fx= p0 p1))
-                  (fx= (i32-vec-ref out p0) -1) (fx= (i32-vec-ref out p1) -1))
+       (let ((p0 (i32-vec-ref sa i)) (p1 (i32-vec-ref sa (fx+ i 1))) (n1 (fx- n 1)))
+         (if (and (fx>= (fxor (fxor p0 p1) (fxor (fx- n1 p0) (fx- n1 p1))) 0)
+                  (not (fx= p0 p1))
+                  (fx= (fxand (i32-vec-ref out p0) (i32-vec-ref out p1)) -1))
            (fill-ranks-owned (put (put out p0 i) p1 (fx+ i 1)) sa (fx+ i 2) n)
            (put out 0 -2))))
       ((fx= i n) out)
       (t (let ((p (i32-vec-ref sa i)))
            (if (and (fx>= p 0) (fx< p n) (fx= (i32-vec-ref out p) -1))
              (put out p i) (put out 0 -2))))))
+
+  ;; 6-GP-param 2-way MLP branchless suffix-order certifier when rank[last+1] == -1 sentinel holds (0 p==last branches!).
+  (def- ordered-sent? ((text u8-vec) (sa i32-vec) (rank &i32-vec) (last i64) (i i64) (prev-br i64)) -> bool
+    (cond
+      ((fx< i last)
+       (let* ((p0 (i32-vec-ref sa i)) (p1 (i32-vec-ref sa (fx+ i 1)))
+              (br0 (fx+ (fxshl (u8-vec-ref text p0) 32) (fx+ (i32-vec-ref rank (fx+ p0 1)) 1)))
+              (br1 (fx+ (fxshl (u8-vec-ref text p1) 32) (fx+ (i32-vec-ref rank (fx+ p1 1)) 1))))
+         (if (and (fx< prev-br br0) (fx< br0 br1))
+           (ordered-sent? text sa rank last (fx+ i 2) br1)
+           nil)))
+      ((fx> i last) t)
+      (t (let ((p (i32-vec-ref sa i)))
+           (fx< prev-br (fx+ (fxshl (u8-vec-ref text p) 32) (fx+ (i32-vec-ref rank (fx+ p 1)) 1)))))))
 
   ;; 6-GP-param 2-way MLP suffix-order certifier (prev-br = (prev-b << 32) | (prev-r + 1)).
   (def- ordered? ((text u8-vec) (sa i32-vec) (rank &i32-vec) (last i64) (i i64) (prev-br i64)) -> bool
@@ -625,14 +641,14 @@
               (b0 (u8-vec-ref text p0)) (b1 (u8-vec-ref text p1))
               (rv0 (if (fx= p0 last) 0 (fx+ (i32-vec-ref rank (fx+ p0 1)) 1)))
               (rv1 (if (fx= p1 last) 0 (fx+ (i32-vec-ref rank (fx+ p1 1)) 1)))
-              (br0 (fxor (fxshl b0 32) rv0)) (br1 (fxor (fxshl b1 32) rv1)))
+              (br0 (fx+ (fxshl b0 32) rv0)) (br1 (fx+ (fxshl b1 32) rv1)))
          (if (and (fx< prev-br br0) (fx< br0 br1))
            (ordered? text sa rank last (fx+ i 2) br1)
            nil)))
       ((fx> i last) t)
       (t (let* ((p (i32-vec-ref sa i)) (b (u8-vec-ref text p))
                 (rv (if (fx= p last) 0 (fx+ (i32-vec-ref rank (fx+ p 1)) 1))))
-           (fx< prev-br (fxor (fxshl b 32) rv))))))
+           (fx< prev-br (fx+ (fxshl b 32) rv))))))
 
   ;; A valid permutation and the adjacent key comparisons certify the entire order.
   (def- checked-ranks ((text u8-vec) (sa i32-vec)) -> (? i32-vec)
@@ -673,7 +689,7 @@
   (def- plcp-one ((text u8-vec) (n i64) (i i64) (q i64) (k i64)) -> i64
     (cond ((fx< n 0) (plcp-one text n i q k)) ((fx< q 0) 0) (t (ext-lcp text (fx- n 8) n i q k))))
 
-  ;; Call-free 6-param 2-stream parallel PLCP inner loop (phi at param 0 -> __pwf, 0 calls -> LICM hoists lim8, 0 spills!).
+  ;; Call-free 6-param 2-stream parallel PLCP inner loop (phi at param 0 -> __pwf, 1 combined bitwise bounds branch!).
   ;; Stores resume state (i, k0, k1) in scratch tail phi[n..n+2] on rare >=8B LCP or EOF/sentinel so plcp-2 handles that row.
   (def- plcp-2-fast ((phi !i32-vec) (text u8-vec) (half i64) (i i64) (k0 i64) (k1 i64)) -> !i32-vec
     (let ((n (len text)))
@@ -682,7 +698,7 @@
         (let* ((lim8 (fx- n 8)) (i1 (fx+ i half))
                (q0 (i32-vec-ref phi i)) (q1 (i32-vec-ref phi i1))
                (a0 (fx+ i k0)) (b0 (fx+ q0 k0)) (a1 (fx+ i1 k1)) (b1 (fx+ q1 k1)))
-          (if (and (fx>= q0 0) (fx>= q1 0) (fx<= a0 lim8) (fx<= b0 lim8) (fx<= a1 lim8) (fx<= b1 lim8))
+          (if (fx>= (fxor (fxor q0 q1) (fxor (fxor (fx- lim8 a0) (fx- lim8 b0)) (fxor (fx- lim8 a1) (fx- lim8 b1)))) 0)
             (let ((d0 (u64-xor (u8-vec-u64-at text a0) (u8-vec-u64-at text b0)))
                   (d1 (u64-xor (u8-vec-u64-at text a1) (u8-vec-u64-at text b1))))
               (if (or (u64= d0 0) (u64= d1 0))
@@ -732,13 +748,14 @@
   (def- normalize-lanes ((v TextIdxIntLanes) (n i64)) -> (? i32-vec)
     (if (i32-vecp v) v (narrow-lanes v 0 n (i32-vec-make n 0))))
 
-  ;; Monomorphic validated Kasai LCP core using in-place Phi/PLCP reuse (+3 scratch lanes only when use2? fits budget).
+  ;; Monomorphic validated Kasai LCP core using in-place Phi/PLCP reuse (+3 scratch lanes with rank[n]=-1 sentinel when use2?).
   (def- lcp-core ((x u8-vec) (order i32-vec) (n i64) (use2? bool)) -> (r/Result i32-vec str)
     (let* (((rank !i32-vec) (fill-ranks-owned (i32-vec-make (if use2? (fx+ n 3) n) -1) order 0 n))
            (last (fx- n 1)) (p0 (i32-vec-ref order 0)))
       (if (and (fx>= (i32-vec-ref rank 0) 0)
-               (ordered? x order rank last 1
-                 (fxor (fxshl (u8-vec-ref x p0) 32) (if (fx= p0 last) 0 (fx+ (i32-vec-ref rank (fx+ p0 1)) 1)))))
+               (let ((br0 (fx+ (fxshl (u8-vec-ref x p0) 32)
+                               (if (fx= p0 last) 0 (fx+ (i32-vec-ref rank (fx+ p0 1)) 1)))))
+                 (if use2? (ordered-sent? x order rank last 1 br0) (ordered? x order rank last 1 br0))))
         (let* (((phi !i32-vec) (build-phi (put rank p0 -1) order 1 n p0))
                (plcp (if use2?
                        (let ((h (fxshr n 1))) (plcp-loop (plcp-2 phi x h 0 0 0) x (fx- n 8) n (fxshl h 1) 0))
