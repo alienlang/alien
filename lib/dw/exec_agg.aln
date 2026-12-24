@@ -293,22 +293,20 @@
         (q2-stripes-loop stripes 0 (pvec-len stripes) key-c amt-c cap
                          (i64-vec-make cap 0) (s/dw-make-f64-vec cap 0.0)))))
 
-  ;; Build dictionary-code boolean LUT for prefix matching on ChunkStrDict.
-  (def- dict-pfx-lut-loop ((dict (pvec str)) (pfx str) (out !u8-vec) (i i64) (n i64)) -> u8-vec
-    (if (fx>= i n) out (dict-pfx-lut-loop dict pfx (u8-vec-set out i (if (s/dw-str-starts-with (pvec-ref dict i) pfx) 1 0)) (fx+ i 1) n)))
+  ;; Build dictionary-code boolean LUT for prefix matching on ChunkStrDict (0 PWF fallbacks!).
+  (def- dict-pfx-lut-rev ((dict (pvec str)) (pfx str) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc (dict-pfx-lut-rev dict pfx (fx- i 1) (cons (if (s/dw-str-starts-with (pvec-ref dict i) pfx) 1 0) acc))))
+  (def- dict-pfx-lut-loop ((dict (pvec str)) (pfx str) (n i64)) -> u8-vec (u8-vec-from-list (dict-pfx-lut-rev dict pfx (fx- n 1) nil)))
 
-  ;; Build local-code -> canonical global-dict-id remap table for cross-stripe ChunkStrDict GROUP BY.
-  (def- dict-remap-loop ((dict (pvec str)) (i i64) (n i64)
-                         (rm !i32-vec) (gmap (map str i64)) (gdict (pvec str)) (pfx str))
-                         -> (tuple i32-vec (map str i64) (pvec str))
-    (if (fx>= i n)
-      (ea-tup3 rm gmap gdict pfx)
+  ;; Build local-code -> canonical global-dict-id remap table for cross-stripe ChunkStrDict GROUP BY (0 PWF fallbacks!).
+  (def- dict-remap-loop ((dict (pvec str)) (i i64) (n i64) (rm-rev (list i64))
+                         (gmap (map str i64)) (gdict (pvec str)) (pfx str)) -> (tuple i32-vec (map str i64) (pvec str))
+    (if (fx>= i n) (ea-tup3 (i32-vec-from-list (reverse rm-rev)) gmap gdict pfx)
       (let ((st (pvec-ref dict i)))
         (if (map-has gmap st)
-          (dict-remap-loop dict (fx+ i 1) n (i32-vec-set rm i (map-get-or gmap st 0)) gmap gdict pfx)
+          (dict-remap-loop dict (fx+ i 1) n (cons (map-get-or gmap st 0) rm-rev) gmap gdict pfx)
           (let ((gid (pvec-len gdict)))
-            (dict-remap-loop dict (fx+ i 1) n (i32-vec-set rm i gid)
-                             (map-put gmap st gid) (pvec-push gdict st) pfx))))))
+            (dict-remap-loop dict (fx+ i 1) n (cons gid rm-rev) (map-put gmap st gid) (pvec-push gdict st) pfx))))))
 
   ;; @opt-hot Check O(clen) whether dictionary remap is the identity mapping (rm[i] == i for all i).
   (def- dict-remap-is-id ((rm i32-vec) (i i64) (n i64)) -> bool
@@ -343,16 +341,13 @@
            (mask-all-ones-bytes? m end8 full-b)
            (or (fx= rem 0) (fx= (u8-vec-ref m full-b) (fx- (fxshl 1 rem) 1))))))
 
-  ;; Branchless Pass 1 for Q5 non-contiguous dictionary LUT (0 bare u64; stores m or -1 on OOB at sel[2048]).
-  (def- q5-sel-pass1 ((url-c i32-vec) (lut u8-vec) (ulen i64) (i i64) (n i64)
-                      (out-i i64) (sel !i32-vec)) -> !i32-vec
-    (if (fx>= i n)
-      (i32-vec-set sel 2048 out-i)
-      (let ((uc (i32-vec-ref url-c i)))
-        (if (or (fx< uc 0) (fx>= uc ulen))
-          (i32-vec-set sel 2048 -1)
-          (let ((keep (u8-vec-ref lut uc)))
-            (q5-sel-pass1 url-c lut ulen (fx+ i 1) n (fx+ out-i keep) (i32-vec-set sel out-i i)))))))
+  ;; Branchless Pass 1 for Q5 non-contiguous dictionary LUT (packs io=(i<<12)|out-i -> 0 LICM fallbacks!).
+  (def- q5-sel-pass1 ((url-c i32-vec) (lut u8-vec) (io i64) (sel !i32-vec)) -> !i32-vec
+    (let ((i (fxshr io 12)) (out-i (fxand io 4095)))
+      (if (fx>= i (i32-vec-len url-c)) (i32-vec-set sel 2048 out-i)
+        (let ((uc (i32-vec-ref url-c i)))
+          (if (or (fx< uc 0) (fx>= uc (u8-vec-len lut))) (i32-vec-set sel 2048 -1)
+            (q5-sel-pass1 url-c lut (fx+ io (fx+ 4096 (u8-vec-ref lut uc))) (i32-vec-set sel out-i i)))))))
 
   ;; Pure PTW-eligible single-pass Q5 Pass-2 leaf for identity country remap!
   ;; Interleaved acc[2*cc]=cnt, acc[2*cc+1]=sum; marks acc[2*cap] = -1.0 on OOB cc (exact selected-row error semantics!).
@@ -450,12 +445,12 @@
                      (let* ((ulen (pvec-len u-dict))
                             (clen (pvec-len c-dict))
                             (lut (if (and (not (null prev-lut)) (eq u-dict prev-ud))
-                                   prev-lut (dict-pfx-lut-loop u-dict pfx (u8-vec-make ulen 0) 0 ulen)))
+                                   prev-lut (dict-pfx-lut-loop u-dict pfx ulen)))
                             (rng (if (and (not (null prev-rng)) (eq u-dict prev-ud))
                                    prev-rng (dict-lut-range lut 0 ulen 0 0 0)))
                             (rm-res (if (and (not (null prev-rm)) (eq c-dict prev-cd))
                                       (vec prev-rm gmap gdict)
-                                      (dict-remap-loop c-dict 0 clen (i32-vec-make clen 0) gmap gdict pfx)))
+                                      (dict-remap-loop c-dict 0 clen nil gmap gdict pfx)))
                             (rm (vec-ref rm-res 0))
                             (gmap2 (vec-ref rm-res 1))
                             (gdict2 (vec-ref rm-res 2))
@@ -469,7 +464,7 @@
                               (let* ((lo (vec-ref rng 0))
                                      (hi (vec-ref rng 1))
                                      (skip (and use-rng (fx> lo hi)))
-                                     ((sel1 !i32-vec) (if (or skip use-rng) sel (q5-sel-pass1 u-codes lut ulen 0 nr 0 sel)))
+                                     ((sel1 !i32-vec) (if (or skip use-rng) sel (q5-sel-pass1 u-codes lut 0 sel)))
                                      (sv (if (or skip (not use-rng)) (i32-vec-make 0 0) (i32-vec-filter-range u-codes 0 nr lo hi)))
                                      (m
                                        (cond
@@ -759,20 +754,26 @@
               (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-target p7-mask tail7 (fx+ i 1) n (fx+ cnt 1) nt nc))
             (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-target p7-mask tail7 (fx+ i 1) n cnt sum-a comp-a))))))
 
+  ;; Non-inlined nullable Q10 row check using tuple mc=(offs,bs,pfx,plen,p7-t,p7-m) (0 struct .bss, 0 LICM fallbacks!).
+  (def- q10-safe-row-ok? ((mc (tuple i64-vec str str i64 i64 i64)) (s-bm (? i64-vec)) (i i64)) -> bool
+    (if (fx< i 0) (q10-safe-row-ok? mc s-bm 0)
+      (and (c/dw-valid-get s-bm i)
+           (let* ((o (vec-ref mc 0)) (s0 (i64-vec-ref o i)) (s1 (i64-vec-ref o (fx+ i 1))) (pl (vec-ref mc 3)))
+             (and (fx<= pl (fx- s1 s0)) (if (fx<= pl 7) t (q10-tail-eq (vec-ref mc 1) s0 (vec-ref mc 2) 7 pl)))))))
+  (def- q10-loop-safe ((pfx7v i64-vec) (s-bm (? i64-vec)) (amtv f64-vec) (a-bm (? i64-vec))
+                       (mc (tuple i64-vec str str i64 i64 i64)) (i i64) (n i64) (cnt i64) (sn s/SafeNeumaier))
+                       -> (pair i64 s/SafeNeumaier)
+    (cond ((fx>= i n) (ea-pair cnt sn (vec-ref mc 2)))
+          ((and (fx= (fxand (i64-vec-ref pfx7v i) (vec-ref mc 5)) (vec-ref mc 4)) (q10-safe-row-ok? mc s-bm i))
+           (q10-loop-safe pfx7v s-bm amtv a-bm mc (fx+ i 1) n (fx+ cnt 1)
+             (if (c/dw-valid-get a-bm i) (s/dw-sn-add-ni sn (f64-vec-ref amtv i) (vec-ref mc 2)) sn)))
+          (t (q10-loop-safe pfx7v s-bm amtv a-bm mc (fx+ i 1) n cnt sn))))
+
   ;; Exact SafeNeumaier Q10 chunk loop (nullable columns or non-finite Inf/NaN fallback!).
-  (def- q10-chunk-loop ((offs i64-vec) (bs str) (pfx7v i64-vec) (s-bm (? i64-vec))
-                        (amtv f64-vec) (a-bm (? i64-vec))
-                        (pfx str) (plen i64) (p7-target i64) (p7-mask i64)
-                        (i i64) (n i64) (cnt i64) (sn s/SafeNeumaier)) -> (pair i64 s/SafeNeumaier)
-    (cond
-      ((fx>= i n) (ea-pair cnt sn pfx))
-      ((and (c/dw-valid-get s-bm i)
-            (fx= (fxand (i64-vec-ref pfx7v i) p7-mask) p7-target)
-            (let ((s0 (i64-vec-ref offs i)) (s1 (i64-vec-ref offs (fx+ i 1))))
-              (and (fx<= plen (fx- s1 s0)) (if (fx<= plen 7) t (q10-tail-eq bs s0 pfx 7 plen)))))
-       (let ((sn2 (if (c/dw-valid-get a-bm i) (s/dw-sn-add-ni sn (f64-vec-ref amtv i) pfx) sn)))
-         (q10-chunk-loop offs bs pfx7v s-bm amtv a-bm pfx plen p7-target p7-mask (fx+ i 1) n (fx+ cnt 1) sn2)))
-      (t (q10-chunk-loop offs bs pfx7v s-bm amtv a-bm pfx plen p7-target p7-mask (fx+ i 1) n cnt sn))))
+  (def- q10-chunk-loop ((offs i64-vec) (bs str) (pfx7v i64-vec) (s-bm (? i64-vec)) (amtv f64-vec) (a-bm (? i64-vec))
+                        (pfx str) (plen i64) (p7-target i64) (p7-mask i64) (i i64) (n i64) (cnt i64) (sn s/SafeNeumaier))
+                        -> (pair i64 s/SafeNeumaier)
+    (q10-loop-safe pfx7v s-bm amtv a-bm (vec offs bs pfx plen p7-target p7-mask) i n cnt sn))
 
   ;; Single self-tail Q10 stripe+chunk loop (zero per-chunk alloc, dispatches non-null views to q10-chunk-loop-nn).
   (def- q10-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
@@ -890,12 +891,13 @@
         (scatter-part-chunks tbl seed shift mask pcs (fx+ ci 1) nc f-fan buf-rows parts1))))
 
   ;; Inner linear-probe loop tail-calling back into ht-insert-chunk (ZERO tuple alloc per row!).
-  ;; @opt-hot Bounded linear probe on borrowed (keys, used) for k or empty slot; returns slot or -1 after max-probes.
-  (def- ht-find-slot ((keys &i64-vec) (used &u8-vec) (k i64) (slot i64) (mask i64) (probes i64) (max-p i64)) -> i64
-    (cond
-      ((fx>= probes max-p) -1)
-      ((or (fx= (u8-vec-ref used slot) 0) (fx= (i64-vec-ref keys slot) k)) slot)
-      (t (ht-find-slot keys used k (fxand (fx+ slot 1) mask) mask (fx+ probes 1) max-p))))
+  ;; @opt-hot Bounded linear probe on borrowed (keys, used) packing sr=(rem<<32)|slot (4 params -> 0 LICM fallbacks!).
+  (def- ht-find-slot ((keys &i64-vec) (used &u8-vec) (k i64) (sr i64)) -> i64
+    (let ((rem (fxshr sr 32)) (slot (fxand sr 4294967295)))
+      (cond
+        ((fx<= rem 0) -1)
+        ((or (fx= (u8-vec-ref used slot) 0) (fx= (i64-vec-ref keys slot) k)) slot)
+        (t (ht-find-slot keys used k (fxor (fxshl (fx- rem 1) 32) (fxand (fx+ slot 1) (fx- (i64-vec-len keys) 1))))))))
 
   ;; @opt-hot Insert all PartChunks [ci..nc) into one flat hash table (strictly self-tail, O(1) Wasm32 stack).
   (def- ht-insert-all-lp ((tbl i64-vec) (seed i64) (shift i64) (pcs (pvec PartChunk)) (ci i64) (nc i64)
@@ -911,7 +913,7 @@
                              mask max-load keys cnts sums used n-used tnm))))
       (t
        (let* ((k (i64-vec-ref ks i)) (v (f64-vec-ref vs i)) (h (s/dw-query-hash-i64 tbl seed k))
-              (slot (ht-find-slot keys used k (fxand (fxshr h shift) mask) mask 0 16)))
+              (slot (ht-find-slot keys used k (fxor 68719476736 (fxand (fxshr h shift) mask)))))
          (cond
            ((fx< slot 0) (ea-tup4 keys sums used nil tnm))
            ((fx= (u8-vec-ref used slot) 0)
@@ -934,14 +936,15 @@
     (ht-insert-all-lp tbl seed shift pcs ci nc (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0
                       mask max-load keys cnts sums used n-used tnm))
 
-  ;; Extract occupied (key, sum) entries from flat hash table into list of (key . sum) pairs.
-  (def- ht-drain-loop ((keys i64-vec) (sums f64-vec) (used u8-vec) (i i64) (n i64)
-                       (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (cond
-      ((fx>= i n) acc)
-      ((fx= (u8-vec-ref used i) 1)
-       (ht-drain-loop keys sums used (fx+ i 1) n (cons (cons (i64-vec-ref keys i) (f64-vec-ref sums i)) acc)))
-      (t (ht-drain-loop keys sums used (fx+ i 1) n acc))))
+  ;; Non-inlined HT drain emitter using (pair i64-vec f64-vec) (0 struct .bss, 0 LICM fallbacks!).
+  (def- ht-drain-emit ((kv (pair i64-vec f64-vec)) (i i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (fx< i 0) (ht-drain-emit kv 0 acc) (cons (cons (i64-vec-ref (car kv) i) (f64-vec-ref (cdr kv) i)) acc)))
+  (def- ht-drain-lp ((kv (pair i64-vec f64-vec)) (used u8-vec) (i i64) (n i64) (acc (list (pair i64 f64))))
+                    -> (list (pair i64 f64))
+    (cond ((fx>= i n) acc) ((fx= (u8-vec-ref used i) 1) (ht-drain-lp kv used (fx+ i 1) n (ht-drain-emit kv i acc)))
+          (t (ht-drain-lp kv used (fx+ i 1) n acc))))
+  (def- ht-drain-loop ((keys i64-vec) (sums f64-vec) (used u8-vec) (i i64) (n i64) (acc (list (pair i64 f64))))
+                      -> (list (pair i64 f64)) (ht-drain-lp (cons keys sums) used i n acc))
 
   ;; Count total rows in a partition chunk list.
   (def- part-total-rows ((pcs (pvec PartChunk)) (ci i64) (nc i64) (acc i64)) -> i64
@@ -1242,7 +1245,7 @@
                               (i64-vec-set keys sp1 k) (f64-vec-set sums sp1 (f64-vec-ref vs i))
                               (u8-vec-set used sp1 1) (fx+ n-used 1) tnm)))
                (t
-                (let ((sl (ht-find-slot keys used k (fxand (fx+ sp1 1) mask) mask 2 (fx+ mask 1))))
+                (let ((sl (ht-find-slot keys used k (fxor (fxshl (fx- mask 1) 32) (fxand (fx+ sp1 1) mask)))))
                   (cond
                     ((fx< sl 0) (ea-tup4 keys sums used nil tnm))
                     ((fx= (u8-vec-ref used sl) 0)
@@ -1428,45 +1431,25 @@
                  (nvs (match (pvec-ref cols ac) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))))
             (vec (make-q3densectx stripes si1 ns chs1 ci1 nc1 kc ac tnm) nks nvs (c/dwchunk-rows ch)))))))
 
-  ;; PerfectHashAggregate tight inner loop (base-k == 0, self-tail across all chunks & stripes -> O(1) Wasm32 stack!).
-  (def- q3-dense-row0 ((ctx Q3DenseCtx) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
-                      (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
-    (if (fx>= i n)
-      (let ((nx (q3-advance-chunk (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
-                                  (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx)
-                                  (q3densectx-key-c ctx) (q3densectx-amt-c ctx) (q3densectx-tnm ctx))))
-        (if (null nx)
-          (ea-pair sums seen (q3densectx-tnm ctx))
-          (q3-dense-row0 (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) 0 (vec-ref nx 3) sums seen)))
-      (let* ((idx (i64-vec-ref ks i))
-             ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i))))
-             ((u1 !u8-vec) (u8-vec-set seen idx 1)))
-        (q3-dense-row0 ctx ks vs (fx+ i 1) n s1 u1))))
-
-  ;; PerfectHashAggregate tight inner loop for arbitrary base-k (self-tail across all chunks & stripes -> O(1) stack!).
+  ;; Per-chunk dense sums & seen leaves (<= 3 vectors -> 0 LICM fallbacks!).
+  (def- q3-dense-chunk-sums ((base-k i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
+    (if (fx>= i n) sums (let ((idx (fx- (i64-vec-ref ks i) base-k)))
+      (q3-dense-chunk-sums base-k ks vs (fx+ i 1) n (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i)))))))
+  (def- q3-dense-chunk-seen ((base-k i64) (ks i64-vec) (i i64) (n i64) (seen !u8-vec)) -> !u8-vec
+    (if (fx>= i n) seen (q3-dense-chunk-seen base-k ks (fx+ i 1) n (u8-vec-set seen (fx- (i64-vec-ref ks i) base-k) 1))))
   (def- q3-dense-row ((ctx Q3DenseCtx) (base-k i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
                      (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
-    (if (fx>= i n)
-      (let ((nx (q3-advance-chunk (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
-                                  (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx)
-                                  (q3densectx-key-c ctx) (q3densectx-amt-c ctx) (q3densectx-tnm ctx))))
-        (if (null nx)
-          (ea-pair sums seen (q3densectx-tnm ctx))
-          (q3-dense-row (vec-ref nx 0) base-k (vec-ref nx 1) (vec-ref nx 2) 0 (vec-ref nx 3) sums seen)))
-      (let* ((idx (fx- (i64-vec-ref ks i) base-k))
-             ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i))))
-             ((u1 !u8-vec) (u8-vec-set seen idx 1)))
-        (q3-dense-row ctx base-k ks vs (fx+ i 1) n s1 u1))))
-
-  ;; One-shot stripe entry for PerfectHashAggregate (0 mutual recursion -> O(1) Wasm32 stack!).
-  (def- q3-dense-stripes ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
-                          (key-c i64) (amt-c i64) (base-k i64)
+    (let* (((s1 !f64-vec) (q3-dense-chunk-sums base-k ks vs i n sums))
+           ((u1 !u8-vec) (q3-dense-chunk-seen base-k ks i n seen))
+           (nx (q3-advance-chunk (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx) (q3densectx-chs ctx)
+                                 (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx) (q3densectx-key-c ctx) (q3densectx-amt-c ctx) (q3densectx-tnm ctx))))
+      (if (null nx) (ea-pair s1 u1 (q3densectx-tnm ctx))
+        (q3-dense-row (vec-ref nx 0) base-k (vec-ref nx 1) (vec-ref nx 2) 0 (vec-ref nx 3) s1 u1))))
+  (def- q3-dense-stripes ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (key-c i64) (amt-c i64) (base-k i64)
                           (sums !f64-vec) (seen !u8-vec) (tnm str)) -> (pair f64-vec u8-vec)
     (let ((nx (q3-advance-chunk stripes si ns (pvec-empty) 0 0 key-c amt-c tnm)))
-      (cond
-        ((null nx) (ea-pair sums seen tnm))
-        ((fx= base-k 0) (q3-dense-row0 (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) 0 (vec-ref nx 3) sums seen))
-        (t (q3-dense-row (vec-ref nx 0) base-k (vec-ref nx 1) (vec-ref nx 2) 0 (vec-ref nx 3) sums seen)))))
+      (if (null nx) (ea-pair sums seen tnm)
+        (q3-dense-row (vec-ref nx 0) base-k (vec-ref nx 1) (vec-ref nx 2) 0 (vec-ref nx 3) sums seen))))
 
   ;; Execute Q3 high-card GROUP BY i64-key -> SUM(f64) + deterministic Top-K (rev DESC, key ASC).
   (def- q3-radix-topn-impl ((sbbf-tbl i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)

@@ -724,30 +724,26 @@
   (def- stripe-rows-sum ((sts (pvec c/DwStripe)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc (stripe-rows-sum sts (fx+ i 1) n (fx+ acc (c/dwstripe-rows (pvec-ref sts i))))))
 
-  ;; Row-based morsel worker clamp (>= 262,144 rows per worker, capped by nw and chunk count ntot; preserves Parquet RG parallelism!).
+  ;; Row-based morsel worker clamp (>= 262,144 rows/worker -> compact 4-worker L3 locality on 1M rows; full 8-core on >=2M!).
   (def- morsel-workers ((nw i64) (ntot i64) (rows i64)) -> i64
     (let* ((m (fx/ (fx+ rows 262143) 262144)) (m1 (if (fx< m 1) 1 m)))
       (au/dw-clamp-workers (if (fx< nw m1) nw m1) ntot)))
 
-  ;; Overflow-safe 5-arg 4x-unrolled u8 Direct1 counter for high-cardinality i64 (min0 == 0; sets cnts[cap0]=1 on 255 saturation).
-  (def- d1-i64-u8-row0 ((kd i64-vec) (cap0 i64) (i i64) (n i64) (cnts !u8-vec)) -> !u8-vec
+  ;; Branchless chunk-ov 5-arg 4x-unrolled u8 Direct1 counter for i64 (min0 == 0; sets cnts[cap0]=1 on 255 overflow, 0 inner branches!).
+  (def- d1-i64-u8-row0 ((kd i64-vec) (i i64) (n i64) (ov i64) (cnts !u8-vec)) -> !u8-vec
     (cond
       ((fx<= (fx+ i 4) n)
        (let* ((k0 (fx+ (i64-vec-ref kd i) 0)) (k1 (fx+ (i64-vec-ref kd (fx+ i 1)) 0))
               (k2 (fx+ (i64-vec-ref kd (fx+ i 2)) 0)) (k3 (fx+ (i64-vec-ref kd (fx+ i 3)) 0))
-              (v0 (u8-vec-ref cnts k0)))
-         (if (fx>= v0 255) (u8-vec-set cnts cap0 1)
-           (let* (((c1 !u8-vec) (u8-vec-set cnts k0 (fx+ v0 1))) (v1 (u8-vec-ref c1 k1)))
-             (if (fx>= v1 255) (u8-vec-set c1 cap0 1)
-               (let* (((c2 !u8-vec) (u8-vec-set c1 k1 (fx+ v1 1))) (v2 (u8-vec-ref c2 k2)))
-                 (if (fx>= v2 255) (u8-vec-set c2 cap0 1)
-                   (let* (((c3 !u8-vec) (u8-vec-set c2 k2 (fx+ v2 1))) (v3 (u8-vec-ref c3 k3)))
-                     (if (fx>= v3 255) (u8-vec-set c3 cap0 1)
-                       (d1-i64-u8-row0 kd cap0 (fx+ i 4) n (u8-vec-set c3 k3 (fx+ v3 1))))))))))))
+              (nv0 (fx+ (u8-vec-ref cnts k0) 1)) ((c1 !u8-vec) (u8-vec-set cnts k0 (fxand nv0 255)))
+              (nv1 (fx+ (u8-vec-ref c1 k1) 1))   ((c2 !u8-vec) (u8-vec-set c1 k1 (fxand nv1 255)))
+              (nv2 (fx+ (u8-vec-ref c2 k2) 1))   ((c3 !u8-vec) (u8-vec-set c2 k2 (fxand nv2 255)))
+              (nv3 (fx+ (u8-vec-ref c3 k3) 1)))
+         (d1-i64-u8-row0 kd (fx+ i 4) n (fxor ov (fxor (fxor nv0 nv1) (fxor nv2 nv3))) (u8-vec-set c3 k3 (fxand nv3 255)))))
       ((fx< i n)
-       (let* ((k (fx+ (i64-vec-ref kd i) 0)) (v (u8-vec-ref cnts k)))
-         (if (fx>= v 255) (u8-vec-set cnts cap0 1) (d1-i64-u8-row0 kd cap0 (fx+ i 1) n (u8-vec-set cnts k (fx+ v 1))))))
-      (t cnts)))
+       (let* ((k (fx+ (i64-vec-ref kd i) 0)) (nv (fx+ (u8-vec-ref cnts k) 1)))
+         (d1-i64-u8-row0 kd (fx+ i 1) n (fxor ov nv) (u8-vec-set cnts k (fxand nv 255)))))
+      (t (if (fx= (fxand ov 256) 0) cnts (u8-vec-set cnts (fx- (u8-vec-len cnts) 1) 1)))))
 
   ;; Overflow-safe u8 Direct1 counter for i64 with min0 offset (sets cnts[cap0]=1 on 255 saturation).
   (def- d1-i64-u8-row ((kd i64-vec) (min0 i64) (cap0 i64) (i i64) (n i64) (cnts !u8-vec)) -> !u8-vec
@@ -769,7 +765,7 @@
            (match (pvec-ref (c/dwchunk-cols ch) gcol)
              ((c/ChunkI64 kd nil)
               (d1-u8-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol min0 cap0
-                            (if (fx= min0 0) (d1-i64-u8-row0 kd cap0 0 nr cnts) (d1-i64-u8-row kd min0 cap0 0 nr cnts))))
+                            (if (fx= min0 0) (d1-i64-u8-row0 kd 0 nr 0 cnts) (d1-i64-u8-row kd min0 cap0 0 nr cnts))))
              (_ (u8-vec-set cnts cap0 1)))))))
 
   ;; 4x-unrolled i64 Direct1 counter with proven-fixnum loads (min0 == 0).
@@ -876,29 +872,23 @@
       (t dst)))
 
   ;; In-place merge of worker i32-vec count histograms into one affine vector (0 extra vector allocations).
-  (def- merge-i32-inplace ((vs (list i32-vec)) (n i64) (dst !i32-vec)) -> !i32-vec
-    (if (null vs) dst (merge-i32-inplace (cdr vs) n (add-i32-into! (car vs) 0 n dst))))
+  (def- merge-i32-inplace ((vs (list i32-vec)) (n i64) (dst !i32-vec)) -> !i32-vec (if (null vs) dst (merge-i32-inplace (cdr vs) n (add-i32-into! (car vs) 0 n dst))))
 
   ;; Find insertion position in borrowed sorted top-K counts cs[0..j] (smaller slot wins ties).
   (def- btop-find-pos ((cs &i64-vec) (c0 i64) (desc bool) (j i64)) -> i64
-    (if (or (fx<= j 0) (let ((prev (fx+ (i64-vec-ref cs (fx- j 1)) 0))) (if desc (fx<= c0 prev) (fx>= c0 prev))))
-      j (btop-find-pos cs c0 desc (fx- j 1))))
+    (if (or (fx<= j 0) (let ((prev (fx+ (i64-vec-ref cs (fx- j 1)) 0))) (if desc (fx<= c0 prev) (fx>= c0 prev)))) j (btop-find-pos cs c0 desc (fx- j 1))))
 
   ;; Shift i64-vec[dst..pos) right by 1 and write val at dst.
   (def- btop-shift! ((a !i64-vec) (pos i64) (dst i64) (val i64)) -> !i64-vec
-    (if (fx<= pos dst) (i64-vec-set a dst val)
-      (btop-shift! (i64-vec-set a pos (fx+ (i64-vec-ref a (fx- pos 1)) 0)) (fx- pos 1) dst val)))
+    (if (fx<= pos dst) (i64-vec-set a dst val) (btop-shift! (i64-vec-set a pos (fx+ (i64-vec-ref a (fx- pos 1)) 0)) (fx- pos 1) dst val)))
 
   ;; Pack local Top-K arrays (ks, cs)[0..cur) into list of (slot . count) pairs.
   (def- btop-pack ((ks i64-vec) (cs i64-vec) (i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (fx>= i n) (reverse acc)
-      (btop-pack ks cs (fx+ i 1) n (cons (cons (fx+ (i64-vec-ref ks i) 0) (fx+ (i64-vec-ref cs i) 0)) acc))))
+    (if (fx>= i n) (reverse acc) (btop-pack ks cs (fx+ i 1) n (cons (cons (fx+ (i64-vec-ref ks i) 0) (fx+ (i64-vec-ref cs i) 0)) acc))))
 
   ;; In-place zeroing of slots failing group-key predicate ip in affine !i32-vec m.
   (def- mask-d1-pred! ((m !i32-vec) (k i64) (lo i64) (klo i64) (khi i64) (min0 i64) (i i64) (cap0 i64)) -> i32-vec
-    (if (fx>= i cap0) m
-      (let* ((v (fx+ min0 i)) (ok (if (fx= k 1) (not (fx= v lo)) (and (fx>= v klo) (fx<= v khi)))))
-        (mask-d1-pred! (if ok m (i32-vec-set m i 0)) k lo klo khi min0 (fx+ i 1) cap0))))
+    (if (fx>= i cap0) m (let* ((v (fx+ min0 i)) (ok (if (fx= k 1) (not (fx= v lo)) (and (fx>= v klo) (fx<= v khi))))) (mask-d1-pred! (if ok m (i32-vec-set m i 0)) k lo klo khi min0 (fx+ i 1) cap0))))
 
   ;; Apply optional gcol-only predicate mask in place to merged affine !i32-vec m0.
   (def- apply-d1-pred! ((m0 !i32-vec) (ip (? (tuple i64 i64 i64 i64))) (min0 i64) (cap0 i64)) -> i32-vec
@@ -918,22 +908,61 @@
         (if (fx= (u8-vec-ref u cap0) 0) (cons u nil)
           (cons nil (d1-big-sts-lp sts ns si chs ci (pvec-len chs) rem gcol min0 (i32-vec-make cap0 0)))))))
 
-  ;; 4x-unrolled tile init/add for u8-vec and i32-vec worker histograms into reused 16 KB L1D tile dst[0..n).
-  (def- set-u8-tile! ((src u8-vec) (blo i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
-    (if (fx>= i n) dst (set-u8-tile! src blo (fx+ i 1) n (i32-vec-set dst i (u8-vec-ref src (fx+ blo i))))))
-  (def- add-u8-tile! ((src u8-vec) (blo i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
-    (if (fx>= i n) dst (add-u8-tile! src blo (fx+ i 1) n (i32-vec-set dst i (fx+ (i32-vec-ref dst i) (u8-vec-ref src (fx+ blo i)))))))
-  (def- add-i32-tile! ((src i32-vec) (blo i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
-    (if (fx>= i n) dst (add-i32-tile! src blo (fx+ i 1) n (i32-vec-set dst i (fx+ (i32-vec-ref dst i) (i32-vec-ref src (fx+ blo i)))))))
-  (def- set-i32-tile! ((src i32-vec) (blo i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
-    (if (fx>= i n) dst (set-i32-tile! src blo (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src (fx+ blo i))))))
+  ;; Tile init/add for u8-vec and i32-vec worker histograms into reused 16 KB L1D tile dst[0..n).
+  (def- set-u8-tile! ((src u8-vec) (blo i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec (if (fx>= i n) dst (set-u8-tile! src blo (fx+ i 1) n (i32-vec-set dst i (u8-vec-ref src (fx+ blo i))))))
+  (def- add-u8-tile! ((src u8-vec) (blo i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec (if (fx>= i n) dst (add-u8-tile! src blo (fx+ i 1) n (i32-vec-set dst i (fx+ (i32-vec-ref dst i) (u8-vec-ref src (fx+ blo i)))))))
+  (def- add-i32-tile! ((src i32-vec) (blo i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec (if (fx>= i n) dst (add-i32-tile! src blo (fx+ i 1) n (i32-vec-set dst i (fx+ (i32-vec-ref dst i) (i32-vec-ref src (fx+ blo i)))))))
+  (def- set-i32-tile! ((src i32-vec) (blo i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec (if (fx>= i n) dst (set-i32-tile! src blo (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src (fx+ blo i))))))
 
-  ;; Fused 4-worker u8-vec tile sum into L1D tile dst[0..n) in 1 pass (cuts tile-topn-u8 bm RMWs by 4x!).
-  (def- set-u8-4-tile! ((u0 u8-vec) (u1 u8-vec) (u2 u8-vec) (u3 u8-vec) (blo i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
-    (if (fx>= i n) dst
-      (let ((j (fx+ blo i)))
-        (set-u8-4-tile! u0 u1 u2 u3 blo (fx+ i 1) n
-                        (i32-vec-set dst i (fx+ (fx+ (u8-vec-ref u0 j) (u8-vec-ref u1 j)) (fx+ (u8-vec-ref u2 j) (u8-vec-ref u3 j))))))))
+  ;; Bundle of 4 worker u8-vec histograms for compact 4-arg 8-worker SWAR Top-K scanning.
+  (struct U8x4 (u0 u8-vec) (u1 u8-vec) (u2 u8-vec) (u3 u8-vec))
+
+  ;; 4-arg SWAR 8-worker u8 scanner: first j <= lim with any 8-worker 4-byte sum > eff-thr (sum <= 2040 < 32768 -> 0 carry!).
+  (def- scan-u8-8-gt ((a U8x4) (b U8x4) (j i64) (lim-bias i64)) -> i64
+    (let ((lim (fxshr lim-bias 32)) (bias (fxand lim-bias 4294967295)) (need (fx+ (fxshr lim-bias 32) 4))
+          (a0 (u8x4-u0 a)) (a1 (u8x4-u1 a)) (a2 (u8x4-u2 a)) (a3 (u8x4-u3 a))
+          (b0 (u8x4-u0 b)) (b1 (u8x4-u1 b)) (b2 (u8x4-u2 b)) (b3 (u8x4-u3 b)))
+      (if (or (fx> j lim) (fx< (u8-vec-len a0) need) (fx< (u8-vec-len a1) need) (fx< (u8-vec-len a2) need) (fx< (u8-vec-len a3) need)
+              (fx< (u8-vec-len b0) need) (fx< (u8-vec-len b1) need) (fx< (u8-vec-len b2) need) (fx< (u8-vec-len b3) need))
+        j
+        (let* ((w0 (u8-vec-u32-at a0 j)) (w1 (u8-vec-u32-at a1 j)) (w2 (u8-vec-u32-at a2 j)) (w3 (u8-vec-u32-at a3 j))
+               (w4 (u8-vec-u32-at b0 j)) (w5 (u8-vec-u32-at b1 j)) (w6 (u8-vec-u32-at b2 j)) (w7 (u8-vec-u32-at b3 j))
+               (lo (fx+ (fx+ (fx+ (fxand w0 16711935) (fxand w1 16711935)) (fx+ (fxand w2 16711935) (fxand w3 16711935)))
+                        (fx+ (fx+ (fxand w4 16711935) (fxand w5 16711935)) (fx+ (fxand w6 16711935) (fxand w7 16711935)))))
+               (hi (fx+ (fx+ (fx+ (fxand (fxshr w0 8) 16711935) (fxand (fxshr w1 8) 16711935)) (fx+ (fxand (fxshr w2 8) 16711935) (fxand (fxshr w3 8) 16711935)))
+                        (fx+ (fx+ (fxand (fxshr w4 8) 16711935) (fxand (fxshr w5 8) 16711935)) (fx+ (fxand (fxshr w6 8) 16711935) (fxand (fxshr w7 8) 16711935))))))
+          (if (fx= (fxand (fxor (fx+ lo bias) (fx+ hi bias)) 2147516416) 0) (scan-u8-8-gt a b (fx+ j 4) lim-bias) j)))))
+
+  ;; Insert slots [j..end) of 4 or 8 u8-vec histograms (b=nil for 4 workers) into descending Top-K (ks, cs).
+  (def- swar-u8-step ((a U8x4) (b (? U8x4)) (j i64) (end i64) (cap0 i64) (cur i64) (kcap i64) (thr i64) (ks !i64-vec) (cs !i64-vec)) -> (list (pair i64 i64))
+    (if (fx>= j end)
+      (if (fx>= end cap0) (btop-pack ks cs 0 cur nil) (swar-u8-drive a b end cap0 cur kcap thr ks cs))
+      (let* ((c4 (fx+ (fx+ (u8-vec-ref (u8x4-u0 a) j) (u8-vec-ref (u8x4-u1 a) j)) (fx+ (u8-vec-ref (u8x4-u2 a) j) (u8-vec-ref (u8x4-u3 a) j))))
+             (c0 (if (null b) c4 (fx+ c4 (fx+ (fx+ (u8-vec-ref (u8x4-u0 b) j) (u8-vec-ref (u8x4-u1 b) j)) (fx+ (u8-vec-ref (u8x4-u2 b) j) (u8-vec-ref (u8x4-u3 b) j)))))))
+        (if (or (fx= c0 0) (and (fx>= thr 0) (fx<= c0 thr))) (swar-u8-step a b (fx+ j 1) end cap0 cur kcap thr ks cs)
+          (let* ((ncur (if (fx< cur kcap) (fx+ cur 1) kcap)) (pos (fx- ncur 1)) (dst (btop-find-pos cs c0 t pos))
+                 ((ks1 !i64-vec) (btop-shift! ks pos dst j)) ((cs1 !i64-vec) (btop-shift! cs pos dst c0))
+                 (nthr (if (fx= ncur kcap) (fx+ (i64-vec-ref cs1 (fx- kcap 1)) 0) -1)))
+            (swar-u8-step a b (fx+ j 1) end cap0 ncur kcap nthr ks1 cs1))))))
+
+  ;; Zero-alloc fused 4- or 8-worker u8 SWAR Top-K driver over [j..cap0) (0 tile buffer allocation or writes!).
+  (def- swar-u8-drive ((a U8x4) (b (? U8x4)) (j i64) (cap0 i64) (cur i64) (kcap i64) (thr i64) (ks !i64-vec) (cs !i64-vec)) -> (list (pair i64 i64))
+    (let ((lim (fx- cap0 4)) (cap-s (if (null b) 1020 2040)))
+      (cond
+        ((or (fx>= j cap0) (fx>= thr cap-s)) (btop-pack ks cs 0 cur nil))
+        ((fx> j lim) (swar-u8-step a b j cap0 cap0 cur kcap thr ks cs))
+        (t (let* ((a16 (fx- 32767 (if (fx< thr 0) 0 thr))) (lb (fxor (fxshl lim 32) (fxor a16 (fxshl a16 16))))
+                  (hit (if (null b) (scan-u8-4-gt (u8x4-u0 a) (u8x4-u1 a) (u8x4-u2 a) (u8x4-u3 a) j lb) (scan-u8-8-gt a b j lb))))
+             (swar-u8-step a b hit (if (fx> hit lim) cap0 (fx+ hit 4)) cap0 cur kcap thr ks cs))))))
+
+  ;; 6-arg zero-spill SWAR 4-worker u8 scanner: first j <= lim with any 4-byte sum > eff-thr (lim-bias = (lim<<32)|bias).
+  (def- scan-u8-4-gt ((u0 u8-vec) (u1 u8-vec) (u2 u8-vec) (u3 u8-vec) (j i64) (lim-bias i64)) -> i64
+    (let ((lim (fxshr lim-bias 32)) (bias (fxand lim-bias 4294967295)) (need (fx+ (fxshr lim-bias 32) 4)))
+      (if (or (fx> j lim) (fx< (u8-vec-len u0) need) (fx< (u8-vec-len u1) need) (fx< (u8-vec-len u2) need) (fx< (u8-vec-len u3) need)) j
+        (let* ((w0 (u8-vec-u32-at u0 j)) (w1 (u8-vec-u32-at u1 j)) (w2 (u8-vec-u32-at u2 j)) (w3 (u8-vec-u32-at u3 j))
+               (lo (fx+ (fx+ (fxand w0 16711935) (fxand w1 16711935)) (fx+ (fxand w2 16711935) (fxand w3 16711935))))
+               (hi (fx+ (fx+ (fxand (fxshr w0 8) 16711935) (fxand (fxshr w1 8) 16711935)) (fx+ (fxand (fxshr w2 8) 16711935) (fxand (fxshr w3 8) 16711935)))))
+          (if (fx= (fxand (fxor (fx+ lo bias) (fx+ hi bias)) 2147516416) 0) (scan-u8-4-gt u0 u1 u2 u3 (fx+ j 4) lim-bias) j)))))
 
   ;; Merge remaining worker histograms into L1D tile dst[0..n) over [blo..blo+n).
   (def- add-tile-hists ((hs (list (pair (? u8-vec) (? i32-vec)))) (blo i64) (n i64) (dst !i32-vec)) -> !i32-vec
@@ -981,17 +1010,10 @@
     (let ((kcap (fx- (i64-vec-len ks) 3)))
       (if (fx>= blo cap0) (let ((n (fx+ (i64-vec-ref ks kcap) 0))) (btop-pack ks cs 0 n nil))
         (let* ((rem (fx- cap0 blo)) (bn (if (fx> rem 4096) 4096 rem))
-               ((bm !i32-vec)
-                (if (and (pairp hs) (pairp (cdr hs)) (pairp (cddr hs)) (pairp (cdr (cddr hs)))
-                         (not (null (car (car hs)))) (not (null (car (cadr hs))))
-                         (not (null (car (car (cddr hs))))) (not (null (car (cadr (cddr hs))))))
-                  (let ((u0 (car (car hs))) (u1 (car (cadr hs))) (u2 (car (car (cddr hs)))) (u3 (car (cadr (cddr hs)))))
-                    (if (and (not (null u0)) (not (null u1)) (not (null u2)) (not (null u3)))
-                      (add-tile-hists (cddr (cddr hs)) blo bn (set-u8-4-tile! u0 u1 u2 u3 blo 0 bn buf)) buf))
-                  (let* ((p0 (car hs)) (u0 (car p0)) (i0 (cdr p0))
-                         ((b0 !i32-vec) (if (not (null u0)) (set-u8-tile! u0 blo 0 bn buf)
-                                          (set-i32-tile! (if (not (null i0)) i0 (i32-vec-make cap0 0)) blo 0 bn buf))))
-                    (add-tile-hists (cdr hs) blo bn b0))))
+               (p0 (car hs)) (u0 (car p0)) (i0 (cdr p0))
+               ((b0 !i32-vec) (if (not (null u0)) (set-u8-tile! u0 blo 0 bn buf)
+                                (set-i32-tile! (if (not (null i0)) i0 (i32-vec-make cap0 0)) blo 0 bn buf)))
+               ((bm !i32-vec) (add-tile-hists (cdr hs) blo bn b0))
                ((ks0 !i64-vec) (i64-vec-set (i64-vec-set ks (fx+ kcap 1) blo) (fx+ kcap 2) cap0)))
           (tile-topn-scan (fxshl bn 16) thr hs bm ks0 cs)))))
 
@@ -1015,7 +1037,24 @@
                               (au/dw-make-ranges 0 w ntot nil)))))
               (cons ip vs)))))))
 
-  ;; Zero-worklist parallel Direct1 COUNT(*) + Top-K (overflow-safe u8 + L1D 16 KB tiled merge+Top-K, 1 pmap total!).
+  ;; Extract 4 non-null u8-vec histograms from head of hs, or nil if fewer than 4 or any overflowed.
+  (def- take-u8x4 ((hs (list (pair (? u8-vec) (? i32-vec))))) -> (? U8x4)
+    (if (and (pairp hs) (pairp (cdr hs)) (pairp (cddr hs)) (pairp (cdr (cddr hs))))
+      (let ((u0 (car (car hs))) (u1 (car (cadr hs))) (u2 (car (car (cddr hs)))) (u3 (car (cadr (cddr hs)))))
+        (if (and (not (null u0)) (not (null u1)) (not (null u2)) (not (null u3))) (make-u8x4 u0 u1 u2 u3) nil)) nil))
+
+  ;; Dispatch exact 4-worker or 8-worker u8 SWAR Top-K when all workers stayed on u8-vec, else L1D-tiled Top-K.
+  (def- dispatch-topn-u8 ((hs (list (pair (? u8-vec) (? i32-vec)))) (cap0 i64) (kcap i64)) -> (list (pair i64 i64))
+    (let ((a (if (and (fx>= cap0 4) (fx<= cap0 134217728)) (take-u8x4 hs) nil)))
+      (cond
+        ((null a) (tile-topn-u8 hs 0 cap0 -1 (i32-vec-make 4096 0) (i64-vec-make (fx+ kcap 3) 0) (i64-vec-make kcap 0)))
+        ((null (cddr (cddr hs))) (swar-u8-drive a nil 0 cap0 0 kcap -1 (i64-vec-make kcap 0) (i64-vec-make kcap 0)))
+        (t (let* ((r4 (cddr (cddr hs))) (b (take-u8x4 r4)))
+             (if (and (not (null b)) (null (cddr (cddr r4))))
+               (swar-u8-drive a b 0 cap0 0 kcap -1 (i64-vec-make kcap 0) (i64-vec-make kcap 0))
+               (tile-topn-u8 hs 0 cap0 -1 (i32-vec-make 4096 0) (i64-vec-make (fx+ kcap 3) 0) (i64-vec-make kcap 0))))))))
+
+  ;; Zero-worklist parallel Direct1 COUNT(*) + Top-K (overflow-safe u8 + zero-alloc SWAR / L1D tiled Top-K, 1 pmap total!).
   (def dw-par-d1-cnt-topn-tbl ((nw i64) (sc s/DwSchema) (tbl c/DwTable) (pred (? p/DwPred))
                                (gcol i64) (min0 i64) (cap0 i64) (gty s/DwType) (desc bool) (lim i64) (off i64))
                               -> (? (list (pvec s/DwVal))) !actors
@@ -1028,7 +1067,7 @@
                          (list (d1-cnt-sts-slice-u8 sts offs 0 ntot gcol min0 cap0))
                          (pmap (lambda ((rg (pair i64 i64))) (d1-cnt-sts-slice-u8 sts offs (car rg) (cdr rg) gcol min0 cap0))
                                (au/dw-make-ranges 0 w ntot nil))))
-                   (top (tile-topn-u8 hs 0 cap0 -1 (i32-vec-make 4096 0) (i64-vec-make (fx+ kcap 3) 0) (i64-vec-make kcap 0))))
+                   (top (dispatch-topn-u8 hs cap0 kcap)))
               (sf/dw-fast-emit-topn-cnt top min0 gty lim off))))
         (let ((res0 (par-d1-worker-hists nw sc tbl pred gcol min0 cap0)))
           (if (null res0) nil
@@ -1058,7 +1097,7 @@
       (let* ((c (fx+ (i64-vec-ref hcs j) 0)) (hit (popcnt-u8-all (i32-vec-mask-range codes 0 nr c c))))
         (add-mask-hits! codes nr hcs (fx+ j 1) nh (i32-vec-set cnts c (fx+ (i32-vec-ref cnts c) hit))))))
 
-  ;; Zero-worklist SIMD per-hit-code dict GROUP BY COUNT(*) for <= 4 matching dict codes (Q21!).
+  ;; Zero-worklist SIMD per-hit-code dict GROUP BY COUNT(*) for <= 4 matching dict codes (Q21! skips OOB pass when emp-ok).
   (def- dict-mask-grp-lp ((sts (pvec c/DwStripe)) (ns i64) (si i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
                           (rem i64) (gcol i64) (nd1 i64) (hcs i64-vec) (nh i64) (cnts !i32-vec)) -> (? i32-vec)
     (cond
@@ -1071,18 +1110,18 @@
       (t (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch)))
            (match (pvec-ref (c/dwchunk-cols ch) gcol)
              ((c/ChunkStrDict codes _ nil)
-              (if (not (fx= (popcnt-u8-all (i32-vec-mask-range codes 0 nr 0 nd1)) nr)) nil
+              (if (and (fx>= nd1 0) (not (fx= (popcnt-u8-all (i32-vec-mask-range codes 0 nr 0 nd1)) nr))) nil
                 (dict-mask-grp-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol nd1 hcs nh
                                   (add-mask-hits! codes nr hcs 0 nh cnts))))
              (_ nil))))))
 
-  ;; Entry point for zero-worklist SIMD <= 4 hit-code dict GROUP BY slice.
+  ;; Entry point for zero-worklist SIMD <= 4 hit-code dict GROUP BY slice (pass nd1 = -1 when pred("") is false!).
   (def- dict-mask-grp-slice ((sts (pvec c/DwStripe)) (offs i64-vec) (lo i64) (hi i64)
-                             (gcol i64) (nd i64) (hcs i64-vec) (nh i64)) -> (? i32-vec)
+                             (gcol i64) (nd i64) (hcs i64-vec) (nh i64) (emp-ok bool)) -> (? i32-vec)
     (if (fx>= lo hi) (i32-vec-make nd 0)
       (let* ((ns (pvec-len sts)) (si (find-stripe-si offs ns lo 0)) (chs (c/dwstripe-chunks (pvec-ref sts si))))
         (dict-mask-grp-lp sts ns si chs (fx- lo (fx+ (i64-vec-ref offs si) 0)) (pvec-len chs)
-                          (fx- hi lo) gcol (fx- nd 1) hcs nh (i32-vec-make nd 0)))))
+                          (fx- hi lo) gcol (if emp-ok -1 (fx- nd 1)) hcs nh (i32-vec-make nd 0)))))
 
   ;; Unwrap list of optional worker i32-vec histograms (nil if any failed OOB/layout check).
   (def- unwrap-opt-i32vs ((xs (list (? i32-vec))) (acc (list i32-vec))) -> (? (list i32-vec))
@@ -1141,13 +1180,14 @@
                               (w (morsel-workers nw ntot (if (null pred) (c/dwtable-total-rows tbl) (stripe-rows-sum ksts 0 nk 0))))
                               (lut (if (null pred) (u8-vec-make 0 0) (build-dict-lut d0 pred (u8-vec-make nd 0) 0 nd)))
                               (hpr (if (null pred) (cons nd (i64-vec-make 0 0)) (lut-hit-codes lut 0 nd 0 (i64-vec-make nd 0))))
-                              (nh (car hpr)) (hcs (cdr hpr)))
+                              (nh (car hpr)) (hcs (cdr hpr))
+                              (emp-ok (or (null pred) (fx= (u8-vec-ref (build-dict-lut (pvec-push (pvec-empty) "") pred (u8-vec-make 1 0) 0 1) 0) 0))))
                          (cond
                            ((fx<= ntot 0) (cons t nil)) ((fx= nh 0) (cons nil nil))
-                           ((and (not (null pred)) (fx<= nh 2))
+                           ((and (not (null pred)) (fx<= nh (if emp-ok 4 2)))
                             (let ((vs (unwrap-opt-i32vs
-                                        (if (fx<= w 1) (list (dict-mask-grp-slice ksts offs 0 ntot gcol nd hcs nh))
-                                          (pmap (lambda ((rg (pair i64 i64))) (dict-mask-grp-slice ksts offs (car rg) (cdr rg) gcol nd hcs nh))
+                                        (if (fx<= w 1) (list (dict-mask-grp-slice ksts offs 0 ntot gcol nd hcs nh emp-ok))
+                                          (pmap (lambda ((rg (pair i64 i64))) (dict-mask-grp-slice ksts offs (car rg) (cdr rg) gcol nd hcs nh emp-ok))
                                                 (au/dw-make-ranges 0 w ntot nil))) nil)))
                               (if (null vs) (cons nil nil)
                                 (cons t (emit-dict-cnt-rows d0 (dedup-dict-cnts! d0 0 nd (make-map) (merge-i32-inplace vs nd (i32-vec-make nd 0))) (fx- nd 1) nil)))))

@@ -12,9 +12,13 @@
           eval-const-conds-fn eval-having-const-false-fn
           eval-minmax-loop eval-minmax-rep eval-gc-loop eval-minmax-fn eval-lit-rows eval-updated-rows eval-insert-vals
           eval-vheap-to-list eval-comma-seps eval-agg-values eval-agg-values-rep eval-group-posts eval-exists-union-all
-          eval-join-loop-fn eval-join-int-probe-fn eval-safe-proj-outs-p)
+          eval-join-loop-fn eval-join-int-probe-fn eval-safe-proj-outs-p
+          ColPred col-compile-cp col-eval-cp col-base-src
+          col-try-filter-rows col-try-matching-slots col-try-distinct col-try-topk col-try-agg)
   (import store.sql_bind)
   (import store.sql_util)
+  (import store.sql_store)
+  (import store.sql_num)
 
   ;; Elements of v[0..i] prepended to acc.
   (def- (vlist-pre v) ((a (vec v)) (i i64) (acc (list v))) -> (list v)
@@ -646,4 +650,1350 @@
 
   ;; True when every projection output outs[i..n) is provably non-raising (required to prune rows safely before projection).
   (def (eval-safe-proj-outs-p v) ((outs (vec (BExpr v))) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((safe-proj-expr-p (at outs i)) (eval-safe-proj-outs-p outs (fx+ i 1) n)) (t nil))))
+    (cond ((fx>= i n) t) ((safe-proj-expr-p (at outs i)) (eval-safe-proj-outs-p outs (fx+ i 1) n)) (t nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Unboxed ColBank vectorized SQL execution (0..2 IPK joins, Top-K & GROUP BY)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Concrete unboxed columnar filter predicate over a single ColBank table (zero SqlValue unboxing!).
+  (data ColPred
+    (CpTrue)
+    (CpIntCmp (op i64) (col i64) (ci i64))
+    (CpRealCmp (op i64) (col i64) (cr f64))
+    (CpStrEq4 (col i64) (w0 i64) (neg bool))
+    (CpStrEq (col i64) (tgt str) (tn i64) (w0 i64) (w1 i64) (w2 i64) (neg bool))
+    (CpStrOr2 (col i64) (t1 str) (n1 i64) (a0 i64) (a1 i64) (a2 i64) (t2 str) (n2 i64) (b0 i64) (b1 i64) (b2 i64))
+    (CpInI (col i64) (vs i64-vec) (neg bool))
+    (CpInS (col i64) (vs (vec str)) (neg bool))
+    (CpAnd2 (a ColPred) (b ColPred))
+    (CpAnd3 (a ColPred) (b ColPred) (c ColPred)))
+
+  ;; Extracts 3 overlapping u32 words of a 4..12B literal for inline word-exact string comparisons.
+  (def- col-words3 ((s str) (n i64)) -> (values i64 i64 i64)
+    (values (if (fx>= n 4) (bytes-u32-at s 0) 0)
+      (cond ((fx> n 8) (bytes-u32-at s 4)) ((fx> n 4) (bytes-u32-at s (fx- n 4))) (t 0))
+      (if (and (fx> n 8) (fx<= n 12)) (bytes-u32-at s (fx- n 4)) 0)))
+
+  ;; Inline word-exact string equality macro for 4..12B literals (zero function call on hot filter path!).
+  (defmacro col-str-eq-m (s tgt tn w0 w1 w2)
+    `(let ((_s ,s) (_tn ,tn))
+       (or (eq _s ,tgt)
+           (and (fx= (string-length _s) _tn)
+                (cond ((fx= _tn 4) (fx= (bytes-u32-at _s 0) ,w0))
+                      ((and (fx> _tn 4) (fx<= _tn 8)) (and (fx= (bytes-u32-at _s 0) ,w0) (fx= (bytes-u32-at _s (fx- _tn 4)) ,w1)))
+                      ((and (fx> _tn 8) (fx<= _tn 12)) (and (fx= (bytes-u32-at _s 0) ,w0) (fx= (bytes-u32-at _s 4) ,w1) (fx= (bytes-u32-at _s (fx- _tn 4)) ,w2)))
+                      (t (string-eq-at _s 0 ,tgt)))))))
+
+  ;; Evaluates comparison opcode 7..12 on two unboxed i64 values.
+  (def- col-cmp-i64 ((op i64) (a i64) (b i64)) -> bool
+    (case op ((7) (fx= a b)) ((8) (not (fx= a b))) ((9) (fx< a b)) ((10) (fx<= a b)) ((11) (fx> a b)) (else (fx>= a b))))
+
+  ;; Evaluates comparison opcode 7..12 on two finite unboxed f64 values.
+  (def- col-cmp-f64 ((op i64) (a f64) (b f64)) -> bool
+    (case op ((7) (f64= a b)) ((8) (not (f64= a b))) ((9) (f64< a b)) ((10) (not (f64> a b))) ((11) (f64> a b)) (else (not (f64< a b)))))
+
+  ;; Extracts up to 16 constant i64 / str keys from a BInSet map for unboxed ColPred IN evaluation.
+  (def- (col-in-i-fill v) ((ks (list v)) (ext (fn (v) (values i64 i64 f64 str))) (i i64) (dst !i64-vec)) -> (values bool i64-vec)
+    (if (null ks) (values t dst)
+      (bind (ck ci _cr _cs) (funcall ext (car ks))
+        (if (fx= ck 1) (col-in-i-fill (cdr ks) ext (fx+ i 1) (i64-vec-set dst i ci)) (values nil dst)))))
+  (def- (col-in-s-fill v) ((ks (list v)) (ext (fn (v) (values i64 i64 f64 str))) (i i64) (dst (!vec str))) -> (values bool (vec str))
+    (if (null ks) (values t dst)
+      (bind (ck _ci _cr cs) (funcall ext (car ks))
+        (if (fx= ck 3) (col-in-s-fill (cdr ks) ext (fx+ i 1) (vec-set dst i cs)) (values nil dst)))))
+
+  ;; Compiles one single-table predicate AST node against ColBank kinds (fail-closed on any type/affinity mismatch).
+  (def- (col-compile-cp1 v) ((e (BExpr v)) (ks i32-vec) (nc i64) (ext (fn (v) (values i64 i64 f64 str)))) -> (values bool ColPred)
+    (match e
+      ((BCmp op (BCol 0 c _af) (BConst cv) aff)
+       (if (and (fx>= op 7) (fx<= op 12) (fx>= c 0) (fx< c nc))
+         (let ((kd (i32-vec-ref ks c)))
+           (bind (ck ci cr cs) (funcall ext cv)
+             (cond
+               ((and (fx= kd 1) (fx= ck 1) (not (fx= aff 2))) (values t (CpIntCmp op c ci)))
+               ((and (fx= kd 2) (fx= ck 2) (not (fx= aff 2))) (values t (CpRealCmp op c cr)))
+               ((and (fx= kd 2) (fx= ck 1) (not (fx= aff 2))) (values t (CpRealCmp op c (f64 ci))))
+               ((and (fx= kd 3) (fx= ck 3) (or (fx= op 7) (fx= op 8)))
+                (let ((tn (string-length cs)))
+                  (if (fx= tn 4) (values t (CpStrEq4 c (bytes-u32-at cs 0) (fx= op 8)))
+                    (bind (w0 w1 w2) (col-words3 cs tn) (values t (CpStrEq c cs tn w0 w1 w2 (fx= op 8)))))))
+               (t (values nil (CpTrue))))))
+         (values nil (CpTrue))))
+      ((BInSet (BCol 0 c _af) keys hasnull empty aff neg)
+       (let ((nk (map-len keys)))
+         (if (and (fx= empty 0) (not hasnull) (fx> nk 0) (fx<= nk 16) (fx>= c 0) (fx< c nc))
+           (let ((kd (i32-vec-ref ks c)))
+             (cond
+               ((and (fx= kd 1) (not (fx= aff 2)))
+                (bind (ok iv) (col-in-i-fill (map-keys keys) ext 0 (i64-vec-make nk 0))
+                  (if ok (values t (CpInI c iv neg)) (values nil (CpTrue)))))
+               ((fx= kd 3)
+                (bind (ok sv) (col-in-s-fill (map-keys keys) ext 0 (vec-make nk ""))
+                  (if ok (values t (CpInS c sv neg)) (values nil (CpTrue)))))
+               (t (values nil (CpTrue)))))
+           (values nil (CpTrue)))))
+      ((BOr (BCmp 7 (BCol 0 c1 _a1) (BConst v1) _f1) (BCmp 7 (BCol 0 c2 _a2) (BConst v2) _f2))
+       (if (and (fx= c1 c2) (fx>= c1 0) (fx< c1 nc) (fx= (i32-vec-ref ks c1) 3))
+         (bind (k1 _i1 _r1 s1) (funcall ext v1)
+           (bind (k2 _i2 _r2 s2) (funcall ext v2)
+             (if (and (fx= k1 3) (fx= k2 3))
+               (let ((n1 (string-length s1)) (n2 (string-length s2)))
+                 (bind (a0 a1 a2) (col-words3 s1 n1)
+                   (bind (b0 b1 b2) (col-words3 s2 n2) (values t (CpStrOr2 c1 s1 n1 a0 a1 a2 s2 n2 b0 b1 b2)))))
+               (values nil (CpTrue)))))
+         (values nil (CpTrue))))
+      (_ (values nil (CpTrue)))))
+
+  ;; Compiles 0..3 single-table filter conjuncts into a concrete ColPred tree.
+  (def (col-compile-cp v) ((cs (list (BExpr v))) (cb ColBank) (ext (fn (v) (values i64 i64 f64 str)))) -> (values bool ColPred)
+    (let* ((ks (colbank-kinds cb)) (nc (i32-vec-len ks)))
+      (cond
+        ((null cs) (values t (CpTrue)))
+        ((null (cdr cs)) (col-compile-cp1 (car cs) ks nc ext))
+        ((null (cddr cs))
+         (bind (ok1 p1) (col-compile-cp1 (car cs) ks nc ext)
+           (if (not ok1) (values nil (CpTrue))
+             (bind (ok2 p2) (col-compile-cp1 (cadr cs) ks nc ext)
+               (if ok2 (values t (CpAnd2 p1 p2)) (values nil (CpTrue)))))))
+        ((null (cdr (cddr cs)))
+         (bind (ok1 p1) (col-compile-cp1 (car cs) ks nc ext)
+           (if (not ok1) (values nil (CpTrue))
+             (bind (ok2 p2) (col-compile-cp1 (cadr cs) ks nc ext)
+               (if (not ok2) (values nil (CpTrue))
+                 (bind (ok3 p3) (col-compile-cp1 (car (cddr cs)) ks nc ext)
+                   (if ok3 (values t (CpAnd3 p1 p2 p3)) (values nil (CpTrue)))))))))
+        (t (values nil (CpTrue))))))
+
+  ;; Linear membership probes for small unboxed CpInI / CpInS sets (len <= 16).
+  (def- col-in-i? ((x i64) (vs i64-vec) (k i64) (m i64)) -> bool
+    (cond ((fx>= k m) nil) ((fx= (i64-vec-ref vs k) x) t) (t (col-in-i? x vs (fx+ k 1) m))))
+  (def- col-in-s? ((x str) (vs (vec str)) (k i64) (m i64)) -> bool
+    (cond ((fx>= k m) nil) ((equal (at vs k) x) t) (t (col-in-s? x vs (fx+ k 1) m))))
+
+  ;; Evaluates one atomic ColPred leaf directly on unboxed ColBank vectors at row index i.
+  (def- col-eval-cp1 ((cp ColPred) (ic (vec i64-vec)) (fc (vec f64-vec)) (sc (vec (vec str))) (i i64)) -> bool
+    (match cp
+      ((CpTrue) t)
+      ((CpIntCmp op c ci) (col-cmp-i64 op (i64-vec-ref (at ic c) i) ci))
+      ((CpRealCmp op c cr) (col-cmp-f64 op (f64-vec-ref (at fc c) i) cr))
+      ((CpStrEq4 c w0 neg)
+       (let* ((s (at (at sc c) i)) (q (and (fx= (string-length s) 4) (fx= (bytes-u32-at s 0) w0)))) (if neg (not q) q)))
+      ((CpStrEq c tgt tn w0 w1 w2 neg)
+       (let ((q (col-str-eq-m (at (at sc c) i) tgt tn w0 w1 w2))) (if neg (not q) q)))
+      ((CpStrOr2 c t1 n1 a0 a1 a2 t2 n2 b0 b1 b2)
+       (let ((s (at (at sc c) i))) (or (col-str-eq-m s t1 n1 a0 a1 a2) (col-str-eq-m s t2 n2 b0 b1 b2))))
+      ((CpInI c vs neg) (let ((q (col-in-i? (i64-vec-ref (at ic c) i) vs 0 (i64-vec-len vs)))) (if neg (not q) q)))
+      ((CpInS c vs neg) (let ((q (col-in-s? (at (at sc c) i) vs 0 (vec-len vs)))) (if neg (not q) q)))
+      (_ t)))
+
+  ;; Evaluates a 1..3-conjunct ColPred tree at row index i.
+  (def col-eval-cp ((cp ColPred) (ic (vec i64-vec)) (fc (vec f64-vec)) (sc (vec (vec str))) (i i64)) -> bool
+    (match cp
+      ((CpAnd2 a b) (and (col-eval-cp1 a ic fc sc i) (col-eval-cp1 b ic fc sc i)))
+      ((CpAnd3 a b c) (and (col-eval-cp1 a ic fc sc i) (col-eval-cp1 b ic fc sc i) (col-eval-cp1 c ic fc sc i)))
+      (_ (col-eval-cp1 cp ic fc sc i))))
+
+  ;; Builds a 1-byte-per-row L1d-resident validity mask for a filtered right-side ColBank join table.
+  (def- col-build-mask ((cp ColPred) (ic (vec i64-vec)) (fc (vec f64-vec)) (sc (vec (vec str))) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
+    (if (fx>= i n) dst
+      (col-build-mask cp ic fc sc (fx+ i 1) n (if (col-eval-cp cp ic fc sc i) (u8-vec-set dst i 1) dst))))
+
+  ;; Copies one typed column slice from src[0..m) into dst[off..off+m).
+  (def- col-copy-iv ((src i64-vec) (i i64) (m i64) (off i64) (dst !i64-vec)) -> !i64-vec (if (fx>= i m) dst (col-copy-iv src (fx+ i 1) m off (i64-vec-set dst (fx+ off i) (i64-vec-ref src i)))))
+  (def- col-copy-fv ((src f64-vec) (i i64) (m i64) (off i64) (dst !f64-vec)) -> !f64-vec (if (fx>= i m) dst (col-copy-fv src (fx+ i 1) m off (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)))))
+  (def- col-copy-sv ((src (vec str)) (i i64) (m i64) (off i64) (dst (!vec str))) -> (!vec str) (if (fx>= i m) dst (col-copy-sv src (fx+ i 1) m off (vec-set dst (fx+ off i) (at src i)))))
+
+  ;; Flattens one column k of chunked ColBank cb into a contiguous typed vector (used ONLY for small right join tables <=16K!).
+  (def- col-flat-icol ((chs (pvec ColChunk)) (ci i64) (nc i64) (k i64) (off i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= ci nc) dst
+      (let* ((ch (pvec-ref chs ci)) (m (colchunk-nlen ch)))
+        (col-flat-icol chs (fx+ ci 1) nc k (fx+ off m) (col-copy-iv (at (colchunk-icols ch) k) 0 m off dst)))))
+  (def- col-flat-fcol ((chs (pvec ColChunk)) (ci i64) (nc i64) (k i64) (off i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= ci nc) dst
+      (let* ((ch (pvec-ref chs ci)) (m (colchunk-nlen ch)))
+        (col-flat-fcol chs (fx+ ci 1) nc k (fx+ off m) (col-copy-fv (at (colchunk-fcols ch) k) 0 m off dst)))))
+  (def- col-flat-scol ((chs (pvec ColChunk)) (ci i64) (nc i64) (k i64) (off i64) (dst (!vec str))) -> (vec str)
+    (if (fx>= ci nc) dst
+      (let* ((ch (pvec-ref chs ci)) (m (colchunk-nlen ch)))
+        (col-flat-scol chs (fx+ ci 1) nc k (fx+ off m) (col-copy-sv (at (colchunk-scols ch) k) 0 m off dst)))))
+
+  ;; Flattens a small right-side chunked ColBank into one flat ColChunk (zero-copy when 1 chunk!).
+  (def- col-flat-cols ((ks i32-vec) (chs (pvec ColChunk)) (nch i64) (tot i64) (k i64) (nc i64)
+                       (ic (!vec i64-vec)) (fc (!vec f64-vec)) (sc (!vec (vec str)))) -> ColChunk
+    (if (fx>= k nc) (make-colchunk ic fc sc tot)
+      (let ((kd (i32-vec-ref ks k)))
+        (cond
+          ((fx= kd 1) (col-flat-cols ks chs nch tot (fx+ k 1) nc (vec-set ic k (col-flat-icol chs 0 nch k 0 (i64-vec-make tot 0))) fc sc))
+          ((fx= kd 2) (col-flat-cols ks chs nch tot (fx+ k 1) nc ic (vec-set fc k (col-flat-fcol chs 0 nch k 0 (f64-vec-make tot 0.0))) sc))
+          (t (col-flat-cols ks chs nch tot (fx+ k 1) nc ic fc (vec-set sc k (col-flat-scol chs 0 nch k 0 (vec-make tot "")))))))))
+
+  (def- col-flatten-cb ((cb ColBank)) -> ColChunk
+    (let* ((chs (colbank-chunks cb)) (nch (pvec-len chs)) (tot (colbank-nlen cb)))
+      (cond
+        ((fx= nch 0) (make-colchunk (vec) (vec) (vec) 0))
+        ((fx= nch 1) (pvec-ref chs 0))
+        (t (let* ((ks (colbank-kinds cb)) (nc (i32-vec-len ks)))
+             (col-flat-cols ks chs nch tot 0 nc (vec-make nc (i64-vec-make 0 0)) (vec-make nc (f64-vec-make 0 0.0)) (vec-make nc (vec))))))))
+
+  ;; Packed 0..2 sequential-IPK INNER JOIN spine over chunked cb0 + flattened small right tables ch1/ch2.
+  (struct ColSpine
+    (cb0 ColBank) (cp0 ColPred) (has-p0 bool) (w0 i64) (nj i64)
+    (lk1 i64) (k1s i32-vec) (ch1 ColChunk) (has-m1 bool) (m1 u8-vec) (w1 i64) (w01 i64)
+    (lk2 i64) (k2s i32-vec) (ch2 ColChunk) (has-m2 bool) (m2 u8-vec) (w2 i64) (wtot i64) (maxr i64))
+
+  ;; Dummy empty ColChunk & kinds sentinels for unused join slots.
+  (def- col-empty-ch () -> ColChunk (make-colchunk (vec) (vec) (vec) 0))
+  (def- col-empty-ks () -> i32-vec (i32-vec-make 0 0))
+
+  ;; Extracts a ColBank-backed sorted base table and optional filter conjuncts from Src (checks index lookup BEFORE table-colbank!).
+  (def (col-base-src v n) ((s (Src v)) (sc (Schema v n))) -> (values bool (? ColBank) (list (BExpr v)))
+    (match s
+      ((SrcTable name lookup lkc _a)
+       (let ((tb (find-table sc name)))
+         (if (and (pairp lookup) (fx> (table-live tb) 0) (find-index (table-indexes tb) lkc)) (values nil nil nil)
+           (let ((cb (table-colbank tb)))
+             (if (and cb (table-sorted-ok? tb) (fx= (table-live tb) (colbank-nlen cb))) (values t cb nil) (values nil nil nil))))))
+      ((SrcFilter (SrcTable name lookup lkc _a) fc)
+       (let ((tb (find-table sc name)))
+         (if (and (pairp lookup) (fx> (table-live tb) 0) (find-index (table-indexes tb) lkc)) (values nil nil nil)
+           (let ((cb (table-colbank tb)))
+             (if (and cb (table-sorted-ok? tb) (fx= (table-live tb) (colbank-nlen cb))) (values t cb fc) (values nil nil nil))))))
+      (_ (values nil nil nil))))
+
+  ;; Extracts one sequential-IPK INNER JOIN step onto a ColBank-backed right table (requires base-n > rlen for O(|L|)).
+  (def- (col-join-step v n) ((s (Src v)) (sc (Schema v n)) (base-n i64) (ext (fn (v) (values i64 i64 f64 str))))
+                            -> (values bool (Src v) i64 i32-vec ColChunk bool u8-vec i64)
+    (let ((eks (col-empty-ks)) (ech (col-empty-ch)) (em (u8-vec-make 0 0)))
+      (match s
+        ((SrcJoin kind l r lw rw lk _rk _ka conds probe)
+         (if (and (fx= kind 1) (null conds) (fx>= probe 0) (pairp lk) (null (cdr lk)))
+           (let ((lkc (match (car lk) ((BCol 0 c _af) c) (_ -1))))
+             (if (fx< lkc 0) (values nil s -1 eks ech nil em 0)
+               (bind (rok rcb rfc) (col-base-src r sc)
+                 (let ((rtb (match r ((SrcTable nm _l _c _a) (find-table sc nm)) ((SrcFilter (SrcTable nm _l _c _a) _f) (find-table sc nm)) (_ nil))))
+                   (if (and rok rcb rtb)
+                     (let ((pix (find-index (table-indexes rtb) probe)))
+                       (match pix
+                         ((IntUniqIndex _n col _a lo hi nh ents)
+                          (let ((rn (colbank-nlen rcb)))
+                            (if (and (fx= col 0) (fx= lo 1) (fx= hi rn) (fx= nh 0) (fx= (len ents) 0) (fx> rn 0) (fx<= rn 16384) (fx> base-n rn))
+                              (let ((rch (col-flatten-cb rcb)) (rks (colbank-kinds rcb)))
+                                (if (null rfc)
+                                  (values t l lkc rks rch nil em (fxor (fxshl rw 16) lw))
+                                  (bind (pok rcp) (col-compile-cp rfc rcb ext)
+                                    (if pok
+                                      (values t l lkc rks rch t (col-build-mask rcp (colchunk-icols rch) (colchunk-fcols rch) (colchunk-scols rch) 0 rn (u8-vec-make rn 0)) (fxor (fxshl rw 16) lw))
+                                      (values nil s -1 eks ech nil em 0)))))
+                              (values nil s -1 eks ech nil em 0))))
+                         (_ (values nil s -1 eks ech nil em 0))))
+                     (values nil s -1 eks ech nil em 0))))))
+           (values nil s -1 eks ech nil em 0)))
+        (_ (values nil s -1 eks ech nil em 0)))))
+
+  ;; Resolves base table row count along a 0..2 SrcJoin spine for Big-O guard before right-mask work.
+  (def- (col-spine-base-n v n) ((s (Src v)) (sc (Schema v n)) (rem i64)) -> i64
+    (bind (ok cb _fc) (col-base-src s sc)
+      (cond ((and ok cb) (colbank-nlen cb)) ((fx<= rem 0) -1)
+            (t (match s ((SrcJoin 1 l _r _lw _rw _lk _rk _ka nil probe) (if (fx>= probe 0) (col-spine-base-n l sc (fx- rem 1)) -1)) (_ -1))))))
+
+  ;; Prepares a ColSpine for 0..2 sequential-IPK INNER JOINs over chunked cb0 + flat right chunks ch1/ch2.
+  (def- (col-prepare-spine v n) ((src (Src v)) (sc (Schema v n)) (maxr i64) (ext (fn (v) (values i64 i64 f64 str))))
+                                -> (values bool (? ColSpine))
+    (let ((bn (col-spine-base-n src sc 2)) (eks (col-empty-ks)) (ech (col-empty-ch)) (em (u8-vec-make 0 0)))
+      (if (or (fx<= bn 0) (fx> bn 10000000)) (values nil nil)
+        (bind (ok0 cb0 fc0) (col-base-src src sc)
+          (if (and ok0 cb0)
+            (bind (pok cp0) (col-compile-cp fc0 cb0 ext)
+              (let ((w0 (i32-vec-len (colbank-kinds cb0))))
+                (if pok (values t (make-colspine cb0 cp0 (pairp fc0) w0 0 -1 eks ech nil em 0 w0 -1 eks ech nil em 0 w0 maxr)) (values nil nil))))
+            (bind (ok1 l1 lk1 k1s ch1 hm1 m1 rwlw1) (col-join-step src sc bn ext)
+              (if (not ok1) (values nil nil)
+                (let ((w1 (fxshr rwlw1 16)) (lw1 (fxand rwlw1 65535)))
+                  (bind (okb1 cb0 fc0) (col-base-src l1 sc)
+                    (if (and okb1 cb0 (fx= (i32-vec-len (colbank-kinds cb0)) lw1) (fx< lk1 lw1) (fx= (i32-vec-ref (colbank-kinds cb0) lk1) 1))
+                      (bind (pok cp0) (col-compile-cp fc0 cb0 ext)
+                        (if pok (values t (make-colspine cb0 cp0 (pairp fc0) lw1 1 lk1 k1s ch1 hm1 m1 w1 (fx+ lw1 w1) -1 eks ech nil em 0 (fx+ lw1 w1) maxr)) (values nil nil)))
+                      (bind (ok2 l2 lk2 k2s ch2 hm2 m2 rwlw2) (col-join-step l1 sc bn ext)
+                        (if (not ok2) (values nil nil)
+                          (let ((w2 (fxshr rwlw2 16)) (lw2 (fxand rwlw2 65535)))
+                            (bind (okb2 cb0 fc0) (col-base-src l2 sc)
+                              (if (and okb2 cb0 (fx= (i32-vec-len (colbank-kinds cb0)) lw2)
+                                       (fx< lk2 lw2) (fx= (i32-vec-ref (colbank-kinds cb0) lk2) 1)
+                                       (fx< lk1 lw2) (fx= (i32-vec-ref (colbank-kinds cb0) lk1) 1))
+                                (bind (pok cp0) (col-compile-cp fc0 cb0 ext)
+                                  (let ((w01 (fx+ lw2 w2)))
+                                    (if pok (values t (make-colspine cb0 cp0 (pairp fc0) lw2 2 lk2 k2s ch2 hm2 m2 w2 w01 lk1 k1s ch1 hm1 m1 w1 (fx+ w01 w1) maxr)) (values nil nil))))
+                                (values nil nil))))))))))))))))
+
+  ;; Resolves a virtual column index vc into (values tbl-id local-col kind) against ColSpine (tbl -1 on invalid).
+  (def- col-resolve-vc ((sp ColSpine) (vc i64)) -> (values i64 i64 i64)
+    (let ((w0 (colspine-w0 sp)) (w01 (colspine-w01 sp)) (wt (colspine-wtot sp)))
+      (cond
+        ((or (fx< vc 0) (fx>= vc wt)) (values -1 -1 0))
+        ((fx< vc w0) (values 0 vc (i32-vec-ref (colbank-kinds (colspine-cb0 sp)) vc)))
+        ((fx< vc w01) (let ((lc (fx- vc w0))) (values 1 lc (i32-vec-ref (colspine-k1s sp) lc))))
+        (t (let ((lc (fx- vc w01))) (values 2 lc (i32-vec-ref (colspine-k2s sp) lc)))))))
+
+  ;; Fetches the i64-vec of a resolved (tbl, lc) column against current chunk ch0 of cb0.
+  (def- col-get-iv ((sp ColSpine) (ch0 ColChunk) (tb i64) (lc i64)) -> i64-vec
+    (at (colchunk-icols (cond ((fx= tb 0) ch0) ((fx= tb 1) (colspine-ch1 sp)) (t (colspine-ch2 sp)))) lc))
+
+  ;; Fetches the f64-vec of a resolved (tbl, lc) column against current chunk ch0 of cb0.
+  (def- col-get-fv ((sp ColSpine) (ch0 ColChunk) (tb i64) (lc i64)) -> f64-vec
+    (at (colchunk-fcols (cond ((fx= tb 0) ch0) ((fx= tb 1) (colspine-ch1 sp)) (t (colspine-ch2 sp)))) lc))
+
+  ;; Fetches the (vec str) of a resolved (tbl, lc) column against current chunk ch0 of cb0.
+  (def- col-get-sv ((sp ColSpine) (ch0 ColChunk) (tb i64) (lc i64)) -> (vec str)
+    (at (colchunk-scols (cond ((fx= tb 0) ch0) ((fx= tb 1) (colspine-ch1 sp)) (t (colspine-ch2 sp)))) lc))
+
+  ;; Materializes one ColChunk row at chunk-local slot into dst[off..off+nc).
+  (def- (col-mat-into v) ((ks i32-vec) (ch ColChunk) (slot i64) (k i64) (nc i64) (off i64)
+                          (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dst (!vec v))) -> (!vec v)
+    (if (fx>= k nc) dst
+      (let* ((kd (i32-vec-ref ks k))
+             (val (cond ((fx= kd 1) (funcall mk-i (i64-vec-ref (at (colchunk-icols ch) k) slot)))
+                        ((fx= kd 2) (funcall mk-r (f64-vec-ref (at (colchunk-fcols ch) k) slot)))
+                        (t (funcall mk-t (at (at (colchunk-scols ch) k) slot))))))
+        (col-mat-into ks ch slot (fx+ k 1) nc off mk-i mk-r mk-t (vec-set dst (fx+ off k) val)))))
+
+  ;; Materializes one virtual joined row (global i0, k1, k2) from ColSpine into a single boxed (vec v).
+  (def- (col-mat-vrow v) ((sp ColSpine) (i0 i64) (k1 i64) (k2 i64)
+                          (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (vec v)
+    (let* ((cb0 (colspine-cb0 sp)) (ch0 (pvec-ref (colbank-chunks cb0) (fxshr i0 9))) (o0 (fxand i0 511))
+           (nj (colspine-nj sp)) (w0 (colspine-w0 sp))
+           ((d0 (!vec v)) (col-mat-into (colbank-kinds cb0) ch0 o0 0 w0 0 mk-i mk-r mk-t (vec-make (colspine-wtot sp) dflt)))
+           ((d1 (!vec v)) (if (fx>= nj 1) (col-mat-into (colspine-k1s sp) (colspine-ch1 sp) k1 0 (colspine-w1 sp) w0 mk-i mk-r mk-t d0) d0))
+           ((d2 (!vec v)) (if (fx>= nj 2) (col-mat-into (colspine-k2s sp) (colspine-ch2 sp) k2 0 (colspine-w2 sp) (colspine-w01 sp) mk-i mk-r mk-t d1) d1)))
+      d2))
+
+  ;; Materializes one ColChunk row using fast 6-col (I,I,I,I,R,T) unrolled path when matched, else generic col-mat-into.
+  (def- (col-filt-row v) ((ks i32-vec) (ch ColChunk) (nc i64) (is6 bool) (i i64)
+                          (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (vec v)
+    (if is6
+      (let ((ic (colchunk-icols ch)) (fc (colchunk-fcols ch)) (sc (colchunk-scols ch)))
+        (vec (funcall mk-i (i64-vec-ref (at ic 0) i)) (funcall mk-i (i64-vec-ref (at ic 1) i))
+             (funcall mk-i (i64-vec-ref (at ic 2) i)) (funcall mk-i (i64-vec-ref (at ic 3) i))
+             (funcall mk-r (f64-vec-ref (at fc 4) i)) (funcall mk-t (at (at sc 5) i))))
+      (col-mat-into ks ch i 0 nc 0 mk-i mk-r mk-t (vec-make nc dflt))))
+
+  ;; Scans one 512-row ColChunk evaluating unboxed ColPred cp and materializing ONLY matching rows into acc.
+  (def- (col-filt-ch v) ((ks i32-vec) (ch ColChunk) (cp ColPred) (nc i64) (is6 bool) (i i64) (n i64)
+                         (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v) (acc (list (vec v)))) -> (list (vec v))
+    (if (fx>= i n) acc
+      (let ((ic (colchunk-icols ch)) (fc (colchunk-fcols ch)) (sc (colchunk-scols ch)))
+        (col-filt-ch ks ch cp nc is6 (fx+ i 1) n mk-i mk-r mk-t dflt
+          (if (col-eval-cp cp ic fc sc i) (cons (col-filt-row ks ch nc is6 i mk-i mk-r mk-t dflt) acc) acc)))))
+
+  ;; Iterates all 512-row chunks of cb evaluating ColPred cp without boxing non-matching rows.
+  (def- (col-filt-chs v) ((ks i32-vec) (chs (pvec ColChunk)) (ci i64) (nch i64) (cp ColPred) (nc i64) (is6 bool)
+                          (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v) (acc (list (vec v)))) -> (list (vec v))
+    (if (fx>= ci nch) (reverse acc)
+      (let ((ch (pvec-ref chs ci)))
+        (col-filt-chs ks chs (fx+ ci 1) nch cp nc is6 mk-i mk-r mk-t dflt
+          (col-filt-ch ks ch cp nc is6 0 (colchunk-nlen ch) mk-i mk-r mk-t dflt acc)))))
+
+  ;; Unboxed WHERE filter scan on a ColBank table: compiles fconds into ColPred and boxes ONLY matching rows!
+  (def (col-try-filter-rows v n) ((tb (Table v n)) (cb ColBank) (fconds (list (BExpr v)))
+                                  (ext (fn (v) (values i64 i64 f64 str)))
+                                  (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (values bool (list (vec v)))
+    (if (or (null fconds) (not (table-sorted-ok? tb)) (not (fx= (table-live tb) (colbank-nlen cb))))
+      (values nil nil)
+      (bind (ok cp) (col-compile-cp fconds cb ext)
+        (if (not ok) (values nil nil)
+          (let* ((ks (colbank-kinds cb)) (nc (i32-vec-len ks)) (chs (colbank-chunks cb))
+                 (is6 (and (fx= nc 6) (fx= (i32-vec-ref ks 0) 1) (fx= (i32-vec-ref ks 1) 1) (fx= (i32-vec-ref ks 2) 1)
+                           (fx= (i32-vec-ref ks 3) 1) (fx= (i32-vec-ref ks 4) 2) (fx= (i32-vec-ref ks 5) 3))))
+            (values t (col-filt-chs ks chs 0 (pvec-len chs) cp nc is6 mk-i mk-r mk-t dflt nil)))))))
+
+  ;; Finds an equality conjunct on an IntUniqIndex column in conds; returns (values ok slot) in O(1) (matches int-idx-get-m!).
+  (def- (col-find-ipk-slot v n) ((tb (Table v n)) (cs (list (BExpr v))) (ext (fn (v) (values i64 i64 f64 str)))) -> (values bool i64)
+    (if (null cs) (values nil -1)
+      (let* ((e (car cs))
+             (pr (match e
+                   ((BCmp 7 (BCol 0 c _af) (BConst cv) aff) (if (not (fx= aff 2)) (cons c (list cv)) nil))
+                   ((BCmp 7 (BConst cv) (BCol 0 c _af) aff) (if (not (fx= aff 2)) (cons c (list cv)) nil))
+                   (_ nil))))
+        (if (null pr) (col-find-ipk-slot tb (cdr cs) ext)
+          (let ((ix (find-index (table-indexes tb) (car pr))))
+            (match ix
+              ((IntUniqIndex _n _c _a lo hi _nh ents)
+               (bind (ck ci _cr _cs) (funcall ext (car (cdr pr)))
+                 (if (fx= ck 1)
+                   (let ((sl (if (and (fx>= ci lo) (fx<= ci hi))
+                               (if (fx= (len ents) 0) (fx- ci 1) (get-or ents ci (fx- ci 1)))
+                               (get-or ents ci -1))))
+                     (values t sl))
+                   (col-find-ipk-slot tb (cdr cs) ext))))
+              (_ (col-find-ipk-slot tb (cdr cs) ext))))))))
+
+  ;; Scans ColBank chunks evaluating ColPred cp and collecting matching global slot indices without boxing rows.
+  (def- col-slots-ch ((ch ColChunk) (cp ColPred) (base i64) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) acc
+      (col-slots-ch ch cp base (fx+ i 1) n
+        (if (col-eval-cp cp (colchunk-icols ch) (colchunk-fcols ch) (colchunk-scols ch) i) (cons (fx+ base i) acc) acc))))
+  (def- col-slots-chs ((chs (pvec ColChunk)) (ci i64) (nch i64) (cp ColPred) (acc (list i64))) -> (list i64)
+    (if (fx>= ci nch) (reverse acc)
+      (let ((ch (pvec-ref chs ci)))
+        (col-slots-chs chs (fx+ ci 1) nch cp (col-slots-ch ch cp (fxshl ci 9) 0 (colchunk-nlen ch) acc)))))
+
+  ;; Fast UPDATE/DELETE slot finder: O(1) IntUniqIndex probe on id=const, else unboxed ColPred scan on ColBank!
+  (def (col-try-matching-slots v n) ((tb (Table v n)) (conds (list (BExpr v)))
+                                     (ext (fn (v) (values i64 i64 f64 str))) (pred (fn ((vec v)) bool))) -> (values bool (list i64))
+    (bind (iok sl) (col-find-ipk-slot tb conds ext)
+      (if iok
+        (let ((rs (table-rows tb)))
+          (if (or (fx< sl 0) (fx>= sl (rs-len rs))) (values t nil)
+            (let ((r (rs-ref rs sl)))
+              (values t (if (and (fx> (vec-len r) 0) (funcall pred r)) (list sl) nil)))))
+        (let ((cb (table-colbank tb)))
+          (if (or (null cb) (null conds) (not (table-sorted-ok? tb)) (not (fx= (table-live tb) (colbank-nlen cb))))
+            (values nil nil)
+            (bind (pok cp) (col-compile-cp conds cb ext)
+              (if (not pok) (values nil nil)
+                (let ((chs (colbank-chunks cb)))
+                  (values t (col-slots-chs chs 0 (pvec-len chs) cp nil))))))))))
+
+  ;; Single-loop unboxed SELECT DISTINCT scans across 512-row ColBank chunks (boxes ONLY unique output rows!).
+  (def- (col-dist-i-lp v) ((chs (pvec ColChunk)) (ci i64) (nch i64) (c i64) (hp bool) (cp ColPred) (i i64) (n i64)
+                           (ic (vec i64-vec)) (fc (vec f64-vec)) (sc (vec (vec str))) (iv i64-vec) (mk-i (fn (i64) v))
+                           (lut !u8-vec) (ov (!map i64 bool)) (acc (list (vec v)))) -> (list (vec v))
+    (cond
+      ((fx>= i n)
+       (let ((ci1 (fx+ ci 1)))
+         (if (fx>= ci1 nch) (reverse acc)
+           (let* ((ch (pvec-ref chs ci1)) (ic1 (colchunk-icols ch)))
+             (col-dist-i-lp chs ci1 nch c hp cp 0 (colchunk-nlen ch) ic1 (colchunk-fcols ch) (colchunk-scols ch) (at ic1 c) mk-i lut ov acc)))))
+      ((and hp (not (col-eval-cp cp ic fc sc i))) (col-dist-i-lp chs ci nch c hp cp (fx+ i 1) n ic fc sc iv mk-i lut ov acc))
+      (t (let ((x (i64-vec-ref iv i)))
+           (cond
+             ((and (fx>= x 0) (fx< x 1024))
+              (if (not (fx= (u8-vec-ref lut x) 0)) (col-dist-i-lp chs ci nch c hp cp (fx+ i 1) n ic fc sc iv mk-i lut ov acc)
+                (col-dist-i-lp chs ci nch c hp cp (fx+ i 1) n ic fc sc iv mk-i (u8-vec-set lut x 1) ov (cons (vec (funcall mk-i x)) acc))))
+             ((has ov x) (col-dist-i-lp chs ci nch c hp cp (fx+ i 1) n ic fc sc iv mk-i lut ov acc))
+             (t (col-dist-i-lp chs ci nch c hp cp (fx+ i 1) n ic fc sc iv mk-i lut (put ov x t) (cons (vec (funcall mk-i x)) acc))))))))
+  (def- (col-dist-s-lp v) ((chs (pvec ColChunk)) (ci i64) (nch i64) (c i64) (hp bool) (cp ColPred) (i i64) (n i64)
+                           (ic (vec i64-vec)) (fc (vec f64-vec)) (sc (vec (vec str))) (sv (vec str)) (mk-t (fn (str) v))
+                           (seen (!map str bool)) (acc (list (vec v)))) -> (list (vec v))
+    (cond
+      ((fx>= i n)
+       (let ((ci1 (fx+ ci 1)))
+         (if (fx>= ci1 nch) (reverse acc)
+           (let* ((ch (pvec-ref chs ci1)) (sc1 (colchunk-scols ch)))
+             (col-dist-s-lp chs ci1 nch c hp cp 0 (colchunk-nlen ch) (colchunk-icols ch) (colchunk-fcols ch) sc1 (at sc1 c) mk-t seen acc)))))
+      ((and hp (not (col-eval-cp cp ic fc sc i))) (col-dist-s-lp chs ci nch c hp cp (fx+ i 1) n ic fc sc sv mk-t seen acc))
+      (t (let ((s (at sv i)))
+           (if (has seen s) (col-dist-s-lp chs ci nch c hp cp (fx+ i 1) n ic fc sc sv mk-t seen acc)
+             (col-dist-s-lp chs ci nch c hp cp (fx+ i 1) n ic fc sc sv mk-t (put seen s t) (cons (vec (funcall mk-t s)) acc)))))))
+
+  ;; Unboxed SELECT DISTINCT col FROM single_colbank_table [WHERE ...] (boxes ONLY unique output rows!).
+  (def (col-try-distinct v n) ((src (Src v)) (sc (Schema v n)) (out (BExpr v)) (maxr i64)
+                               (ext (fn (v) (values i64 i64 f64 str))) (fail-fn (fn (str) bool))
+                               (mk-i (fn (i64) v)) (mk-t (fn (str) v))) -> (values bool (list (vec v)))
+    (match out
+      ((BCol 0 c _af)
+       (bind (ok cb fc) (col-base-src src sc)
+         (if (or (not ok) (null cb) (fx> (colbank-nlen cb) maxr)) (values nil nil)
+           (let* ((ks (colbank-kinds cb)) (nc (i32-vec-len ks)))
+             (if (or (fx< c 0) (fx>= c nc)) (values nil nil)
+               (let ((kd (i32-vec-ref ks c)))
+                 (if (and (not (fx= kd 1)) (not (fx= kd 3))) (values nil nil)
+                   (bind (pok cp) (col-compile-cp fc cb ext)
+                     (if (not pok) (values nil nil)
+                       (let* ((chs (colbank-chunks cb)) (nch (pvec-len chs)) (hp (pairp fc)))
+                         (if (fx= nch 0) (values t nil)
+                           (let ((ch0 (pvec-ref chs 0)))
+                             (if (fx= kd 1)
+                               (values t (col-dist-i-lp chs 0 nch c hp cp 0 (colchunk-nlen ch0) (colchunk-icols ch0) (colchunk-fcols ch0) (colchunk-scols ch0) (at (colchunk-icols ch0) c) mk-i (u8-vec-make 1024 0) (map) nil))
+                               (values t (col-dist-s-lp chs 0 nch c hp cp 0 (colchunk-nlen ch0) (colchunk-icols ch0) (colchunk-fcols ch0) (colchunk-scols ch0) (at (colchunk-scols ch0) c) mk-t (map) nil)))))))))))))))
+      (_ (values nil nil))))
+
+  ;; Exact SQLite ROUND(r, nd) for finite f64 matching store.sql/round-fixed-f64.
+  (def- col-round-f64 ((r f64) (nd i64)) -> f64
+    (cond ((or (f64< r -4503599627370496.0) (f64> r 4503599627370496.0)) r)
+          ((fx= nd 0) (f64 (f64->int (f64+ r (if (f64< r 0.0) -0.5 0.5)))))
+          ((f64< r 0.0) (f64* (round-fixed-f64 (f64* r -1.0) nd) -1.0))
+          (t (round-fixed-f64 r nd))))
+
+  ;; Returns true when entry A is strictly worse than entry B for integer Top-K max-heap (keeps worst at root 0!).
+  (def- col-worse-i64 ((d1 bool) (k1a i64) (k1b i64) (h2 bool) (d2 bool) (k2a i64) (k2b i64) (sa i64) (sb i64)) -> bool
+    (cond ((not (fx= k1a k1b)) (if d1 (fx< k1a k1b) (fx> k1a k1b)))
+          ((and h2 (not (fx= k2a k2b))) (if d2 (fx< k2a k2b) (fx> k2a k2b)))
+          (t (fx> sa sb))))
+
+  ;; Returns true when entry A is strictly worse than entry B for f64 Top-K max-heap (keeps worst at root 0!).
+  (def- col-worse-f64 ((d1 bool) (k1a f64) (k1b f64) (h2 bool) (d2 bool) (k2a i64) (k2b i64) (sa i64) (sb i64)) -> bool
+    (cond ((not (f64= k1a k1b)) (if d1 (f64< k1a k1b) (f64> k1a k1b)))
+          ((and h2 (not (fx= k2a k2b))) (if d2 (fx< k2a k2b) (fx> k2a k2b)))
+          (t (fx> sa sb))))
+
+  ;; Single-array stride-6 unboxed i64 Top-K heap entry layout: [k1, k2, sq, r0, r1, r2] per node (worst at root 0).
+  (def- col-sift-i64 ((idx i64) (sz i64) (d1 bool) (h2 bool) (d2 bool) (h !i64-vec)) -> !i64-vec
+    (let ((l (fx+ (fxshl idx 1) 1)))
+      (if (fx>= l sz) h
+        (let* ((r (fx+ l 1)) (lo (fx* l 6)) (ro (fx* r 6))
+               (w (if (and (fx< r sz) (col-worse-i64 d1 (i64-vec-ref h ro) (i64-vec-ref h lo) h2 d2
+                                                     (i64-vec-ref h (fx+ ro 1)) (i64-vec-ref h (fx+ lo 1))
+                                                     (i64-vec-ref h (fx+ ro 2)) (i64-vec-ref h (fx+ lo 2)))) r l))
+               (po (fx* idx 6)) (wo (fx* w 6))
+               (p1 (i64-vec-ref h po)) (p2 (i64-vec-ref h (fx+ po 1))) (ps (i64-vec-ref h (fx+ po 2)))
+               (w1 (i64-vec-ref h wo)) (w2 (i64-vec-ref h (fx+ wo 1))) (ws (i64-vec-ref h (fx+ wo 2))))
+          (if (col-worse-i64 d1 w1 p1 h2 d2 w2 p2 ws ps)
+            (let ((pr0 (i64-vec-ref h (fx+ po 3))) (pr1 (i64-vec-ref h (fx+ po 4))) (pr2 (i64-vec-ref h (fx+ po 5)))
+                  (wr0 (i64-vec-ref h (fx+ wo 3))) (wr1 (i64-vec-ref h (fx+ wo 4))) (wr2 (i64-vec-ref h (fx+ wo 5))))
+              (col-sift-i64 w sz d1 h2 d2
+                (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set h po w1) (fx+ po 1) w2) (fx+ po 2) ws)
+                    (fx+ po 3) wr0) (fx+ po 4) wr1) (fx+ po 5) wr2)
+                  wo p1) (fx+ wo 1) p2) (fx+ wo 2) ps) (fx+ wo 3) pr0) (fx+ wo 4) pr1) (fx+ wo 5) pr2)))
+            h)))))
+
+  ;; Builds stride-6 unboxed i64 Top-K max-heap from idx down to 0.
+  (def- col-build-i64 ((idx i64) (sz i64) (d1 bool) (h2 bool) (d2 bool) (h !i64-vec)) -> !i64-vec
+    (if (fx< idx 0) h (col-build-i64 (fx- idx 1) sz d1 h2 d2 (col-sift-i64 idx sz d1 h2 d2 h))))
+
+  ;; Compact entry for f64 Top-K heap (allocated only on the ~100 heap insertions, never on pruned rows!).
+  (struct ColFNode (k1 f64) (k2 i64) (sq i64) (r0 i64) (r1 i64) (r2 i64))
+
+  ;; Sifts down element at idx in an affine (!vec ColFNode) Top-K max-heap (worst at root 0).
+  (def- col-sift-f64 ((idx i64) (sz i64) (d1 bool) (h2 bool) (d2 bool) (h (!vec ColFNode))) -> (!vec ColFNode)
+    (let ((l (fx+ (fxshl idx 1) 1)))
+      (if (fx>= l sz) h
+        (let* ((r (fx+ l 1)) (nl (vec-ref h l))
+               (w (if (and (fx< r sz)
+                           (let ((nr (vec-ref h r)))
+                             (col-worse-f64 d1 (colfnode-k1 nr) (colfnode-k1 nl) h2 d2 (colfnode-k2 nr) (colfnode-k2 nl) (colfnode-sq nr) (colfnode-sq nl))))
+                    r l))
+               (np (vec-ref h idx)) (nw (vec-ref h w)))
+          (if (col-worse-f64 d1 (colfnode-k1 nw) (colfnode-k1 np) h2 d2 (colfnode-k2 nw) (colfnode-k2 np) (colfnode-sq nw) (colfnode-sq np))
+            (col-sift-f64 w sz d1 h2 d2 (vec-set (vec-set h idx nw) w np))
+            h)))))
+
+  ;; Builds (!vec ColFNode) Top-K max-heap from idx down to 0.
+  (def- col-build-f64 ((idx i64) (sz i64) (d1 bool) (h2 bool) (d2 bool) (h (!vec ColFNode))) -> (!vec ColFNode)
+    (if (fx< idx 0) h (col-build-f64 (fx- idx 1) sz d1 h2 d2 (col-sift-f64 idx sz d1 h2 d2 h))))
+
+  ;; Drains stride-6 unboxed i64 Top-K heap into exact best-first materialized projected rows.
+  (def- (col-drain-i64 v) ((sz i64) (d1 bool) (h2 bool) (d2 bool) (sp ColSpine)
+                           (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)
+                           (proj (fn ((vec v)) (vec v))) (h !i64-vec) (acc (list (vec v)))) -> (list (vec v))
+    (if (fx<= sz 0) acc
+      (let* ((row (funcall proj (col-mat-vrow sp (i64-vec-ref h 3) (i64-vec-ref h 4) (i64-vec-ref h 5) mk-i mk-r mk-t dflt)))
+             (nsz (fx- sz 1)))
+        (if (fx= nsz 0) (cons row acc)
+          (let* ((lo (fx* nsz 6))
+                 (l1 (i64-vec-ref h lo)) (l2 (i64-vec-ref h (fx+ lo 1))) (ls (i64-vec-ref h (fx+ lo 2)))
+                 (lr0 (i64-vec-ref h (fx+ lo 3))) (lr1 (i64-vec-ref h (fx+ lo 4))) (lr2 (i64-vec-ref h (fx+ lo 5))))
+            (col-drain-i64 nsz d1 h2 d2 sp mk-i mk-r mk-t dflt proj
+              (col-sift-i64 0 nsz d1 h2 d2
+                (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set h 0 l1) 1 l2) 2 ls) 3 lr0) 4 lr1) 5 lr2))
+              (cons row acc)))))))
+
+  ;; Drains (!vec ColFNode) Top-K heap into exact best-first materialized projected rows.
+  (def- (col-drain-f64 v) ((sz i64) (d1 bool) (h2 bool) (d2 bool) (sp ColSpine)
+                           (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)
+                           (proj (fn ((vec v)) (vec v))) (h (!vec ColFNode)) (acc (list (vec v)))) -> (list (vec v))
+    (if (fx<= sz 0) acc
+      (let* ((rt (vec-ref h 0))
+             (row (funcall proj (col-mat-vrow sp (colfnode-r0 rt) (colfnode-r1 rt) (colfnode-r2 rt) mk-i mk-r mk-t dflt)))
+             (nsz (fx- sz 1)))
+        (if (fx= nsz 0) (cons row acc)
+          (let ((lst (vec-ref h nsz)))
+            (col-drain-f64 nsz d1 h2 d2 sp mk-i mk-r mk-t dflt proj (col-sift-f64 0 nsz d1 h2 d2 (vec-set h 0 lst)) (cons row acc)))))))
+
+  ;; Packed immutable descriptors for chunked unboxed Top-K scans (rebinds t==0 column vecs once per 512-row chunk!).
+  (struct ColTopkI (sp ColSpine) (need i64) (d1 bool) (h2 bool) (d2 bool)
+                   (t1 i64) (lc1 i64) (v1 i64-vec) (t2 i64) (lc2 i64) (v2 i64-vec)
+                   (l1v i64-vec) (n1 i64) (l2v i64-vec) (n2 i64))
+
+  (def- col-topki-bind ((cfg ColTopkI) (ch ColChunk)) -> ColTopkI
+    (let ((sp (coltopki-sp cfg)) (nj (colspine-nj (coltopki-sp cfg))) (ic (colchunk-icols ch)))
+      (make-coltopki sp (coltopki-need cfg) (coltopki-d1 cfg) (coltopki-h2 cfg) (coltopki-d2 cfg)
+        (coltopki-t1 cfg) (coltopki-lc1 cfg) (if (fx= (coltopki-t1 cfg) 0) (at ic (coltopki-lc1 cfg)) (coltopki-v1 cfg))
+        (coltopki-t2 cfg) (coltopki-lc2 cfg) (if (and (coltopki-h2 cfg) (fx= (coltopki-t2 cfg) 0)) (at ic (coltopki-lc2 cfg)) (coltopki-v2 cfg))
+        (if (fx>= nj 1) (at ic (colspine-lk1 sp)) (coltopki-l1v cfg)) (coltopki-n1 cfg)
+        (if (fx>= nj 2) (at ic (colspine-lk2 sp)) (coltopki-l2v cfg)) (coltopki-n2 cfg))))
+
+  (struct ColTopkF (sp ColSpine) (need i64) (d1 bool) (h2 bool) (d2 bool) (nd i64) (kf f64) (eps f64)
+                   (ta i64) (lca i64) (ka i64) (ia i64-vec) (fa f64-vec)
+                   (tb i64) (lcb i64) (kb i64) (ib i64-vec) (fb f64-vec)
+                   (tc i64) (lcc i64) (kc i64) (ic i64-vec) (fc f64-vec)
+                   (t2 i64) (lc2 i64) (v2 i64-vec) (l1v i64-vec) (n1 i64) (l2v i64-vec) (n2 i64))
+
+  (def- col-topkf-bind ((cfg ColTopkF) (ch ColChunk)) -> ColTopkF
+    (let ((sp (coltopkf-sp cfg)) (nj (colspine-nj (coltopkf-sp cfg))) (ic (colchunk-icols ch)) (fc (colchunk-fcols ch)))
+      (make-coltopkf sp (coltopkf-need cfg) (coltopkf-d1 cfg) (coltopkf-h2 cfg) (coltopkf-d2 cfg) (coltopkf-nd cfg) (coltopkf-kf cfg) (coltopkf-eps cfg)
+        (coltopkf-ta cfg) (coltopkf-lca cfg) (coltopkf-ka cfg)
+        (if (and (fx= (coltopkf-ta cfg) 0) (fx= (coltopkf-ka cfg) 1)) (at ic (coltopkf-lca cfg)) (coltopkf-ia cfg))
+        (if (and (fx= (coltopkf-ta cfg) 0) (fx= (coltopkf-ka cfg) 2)) (at fc (coltopkf-lca cfg)) (coltopkf-fa cfg))
+        (coltopkf-tb cfg) (coltopkf-lcb cfg) (coltopkf-kb cfg)
+        (if (and (fx= (coltopkf-tb cfg) 0) (fx= (coltopkf-kb cfg) 1)) (at ic (coltopkf-lcb cfg)) (coltopkf-ib cfg))
+        (if (and (fx= (coltopkf-tb cfg) 0) (fx= (coltopkf-kb cfg) 2)) (at fc (coltopkf-lcb cfg)) (coltopkf-fb cfg))
+        (coltopkf-tc cfg) (coltopkf-lcc cfg) (coltopkf-kc cfg)
+        (if (and (fx= (coltopkf-tc cfg) 0) (fx= (coltopkf-kc cfg) 1)) (at ic (coltopkf-lcc cfg)) (coltopkf-ic cfg))
+        (if (and (fx= (coltopkf-tc cfg) 0) (fx= (coltopkf-kc cfg) 2)) (at fc (coltopkf-lcc cfg)) (coltopkf-fc cfg))
+        (coltopkf-t2 cfg) (coltopkf-lc2 cfg) (if (and (coltopkf-h2 cfg) (fx= (coltopkf-t2 cfg) 0)) (at ic (coltopkf-lc2 cfg)) (coltopkf-v2 cfg))
+        (if (fx>= nj 1) (at ic (colspine-lk1 sp)) (coltopkf-l1v cfg)) (coltopkf-n1 cfg)
+        (if (fx>= nj 2) (at ic (colspine-lk2 sp)) (coltopkf-l2v cfg)) (coltopkf-n2 cfg))))
+
+  ;; Shared spine filter + 0..2 IPK join-probe macro used by all Top-K & GROUP BY chunk loops (zero runtime overhead!).
+  (defmacro col-join-probe-m (sp i ic0 fc0 sc0 l1v n1 l2v n2 rcnt fail-fn on-skip1 on-skip2 on-fail on-hit)
+    `(if (and (colspine-has-p0 ,sp) (not (col-eval-cp (colspine-cp0 ,sp) ,ic0 ,fc0 ,sc0 ,i))) ,on-skip1
+       (let* ((_nj (colspine-nj ,sp))
+              (k1 (if (fx= _nj 0) 0 (fx- (i64-vec-ref ,l1v ,i) 1)))
+              (_ok1 (or (fx= _nj 0) (and (fx>= k1 0) (fx< k1 ,n1) (or (not (colspine-has-m1 ,sp)) (not (fx= (u8-vec-ref (colspine-m1 ,sp) k1) 0)))))))
+         (if (not _ok1) ,on-skip1
+           (let ((rc2 (fx+ ,rcnt 1)))
+             (if (fx> rc2 (colspine-maxr ,sp)) (progn (funcall ,fail-fn "row limit exceeded") ,on-fail)
+               (let* ((k2 (if (fx< _nj 2) 0 (fx- (i64-vec-ref ,l2v ,i) 1)))
+                      (_ok2 (or (fx< _nj 2) (and (fx>= k2 0) (fx< k2 ,n2) (or (not (colspine-has-m2 ,sp)) (not (fx= (u8-vec-ref (colspine-m2 ,sp) k2) 0)))))))
+                 (if (not _ok2) ,on-skip2 ,on-hit))))))))
+
+  ;; Inline numeric value reader from resolved (tbl, kind, ivec, fvec) -> f64.
+  (defmacro col-rd-num (tb kd iv fv i0 k1 k2)
+    `(let ((_idx (cond ((fx= ,tb 0) ,i0) ((fx= ,tb 1) ,k1) (t ,k2))))
+       (if (fx= ,kd 2) (f64-vec-ref ,fv _idx) (f64 (i64-vec-ref ,iv _idx)))))
+
+  ;; Zero-boxing chunked Top-K scan loop for integer primary sort key (kmode=1) with single stride-6 !i64-vec heap.
+  (def- (col-topk-i-lp v) ((ci0 i64) (i i64) (n0 i64) (rcnt i64) (hcnt i64) (cfg ColTopkI) (fail-fn (fn (str) bool))
+                           (ic0 (vec i64-vec)) (fc0 (vec f64-vec)) (sc0 (vec (vec str)))
+                           (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v) (proj (fn ((vec v)) (vec v)))
+                           (h !i64-vec)) -> (list (vec v))
+    (let ((sp (coltopki-sp cfg))
+          (need (coltopki-need cfg))
+          (d1 (coltopki-d1 cfg))
+          (h2 (coltopki-h2 cfg))
+          (d2 (coltopki-d2 cfg)))
+      (if (fx>= i n0)
+        (let* ((chs (colbank-chunks (colspine-cb0 sp)))
+               (ci1 (fx+ ci0 1)))
+          (cond
+            ((fx< ci1 (pvec-len chs))
+             (let ((ch1 (pvec-ref chs ci1)))
+               (col-topk-i-lp ci1 0 (colchunk-nlen ch1) rcnt hcnt (col-topki-bind cfg ch1) fail-fn
+                              (colchunk-icols ch1) (colchunk-fcols ch1) (colchunk-scols ch1) mk-i mk-r mk-t dflt proj h)))
+            ((fx= hcnt 0) nil)
+            ((fx< hcnt need)
+             (col-drain-i64 hcnt d1 h2 d2 sp mk-i mk-r mk-t dflt proj (col-build-i64 (fx- (fxshr hcnt 1) 1) hcnt d1 h2 d2 h) nil))
+            (t (col-drain-i64 need d1 h2 d2 sp mk-i mk-r mk-t dflt proj h nil))))
+        (let ((ni (fx+ i 1)))
+          (col-join-probe-m sp i ic0 fc0 sc0 (coltopki-l1v cfg) (coltopki-n1 cfg) (coltopki-l2v cfg) (coltopki-n2 cfg) rcnt fail-fn
+            (col-topk-i-lp ci0 ni n0 rcnt hcnt cfg fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h)
+            (col-topk-i-lp ci0 ni n0 rc2 hcnt cfg fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h) nil
+            (let* ((t1 (coltopki-t1 cfg)) (x1 (i64-vec-ref (coltopki-v1 cfg) (cond ((fx= t1 0) i) ((fx= t1 1) k1) (t k2))))
+                   (t2 (coltopki-t2 cfg)) (x2 (if h2 (i64-vec-ref (coltopki-v2 cfg) (cond ((fx= t2 0) i) ((fx= t2 1) k1) (t k2))) 0))
+                   (gi (fx+ (fxshl ci0 9) i)))
+              (cond
+                ((fx< hcnt need)
+                 (let* ((ho (fx* hcnt 6)) (hc1 (fx+ hcnt 1))
+                        ((h1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set h ho x1) (fx+ ho 1) x2) (fx+ ho 2) hcnt) (fx+ ho 3) gi) (fx+ ho 4) k1) (fx+ ho 5) k2)))
+                   (col-topk-i-lp ci0 ni n0 rc2 hc1 cfg fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj
+                                  (if (fx= hc1 need) (col-build-i64 (fx- (fxshr need 1) 1) need d1 h2 d2 h1) h1))))
+                ((col-worse-i64 d1 (i64-vec-ref h 0) x1 h2 d2 (i64-vec-ref h 1) x2 (i64-vec-ref h 2) hcnt)
+                 (col-topk-i-lp ci0 ni n0 rc2 (fx+ hcnt 1) cfg fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj
+                                (col-sift-i64 0 need d1 h2 d2
+                                  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set h 0 x1) 1 x2) 2 hcnt) 3 gi) 4 k1) 5 k2))))
+                (t (col-topk-i-lp ci0 ni n0 rc2 (fx+ hcnt 1) cfg fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h)))))))))
+
+  ;; Zero-boxing chunked Top-K scan loop for ROUND(a*b*(kf-c), nd) primary sort key (kmode=4) with register-cached root rk1 + NaN/Inf bailout!
+  (def- (col-topk-f-lp v) ((ci0 i64) (i i64) (n0 i64) (rcnt i64) (hcnt i64) (rk1 f64) (cfg ColTopkF) (fail-fn (fn (str) bool))
+                           (ic0 (vec i64-vec)) (fc0 (vec f64-vec)) (sc0 (vec (vec str)))
+                           (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v) (proj (fn ((vec v)) (vec v)))
+                           (h (!vec ColFNode))) -> (values bool (list (vec v)))
+    (let ((sp (coltopkf-sp cfg))
+          (need (coltopkf-need cfg))
+          (d1 (coltopkf-d1 cfg))
+          (h2 (coltopkf-h2 cfg))
+          (d2 (coltopkf-d2 cfg)))
+      (if (fx>= i n0)
+        (let* ((chs (colbank-chunks (colspine-cb0 sp)))
+               (ci1 (fx+ ci0 1)))
+          (cond
+            ((fx< ci1 (pvec-len chs))
+             (let ((ch1 (pvec-ref chs ci1)))
+               (col-topk-f-lp ci1 0 (colchunk-nlen ch1) rcnt hcnt rk1 (col-topkf-bind cfg ch1) fail-fn
+                              (colchunk-icols ch1) (colchunk-fcols ch1) (colchunk-scols ch1) mk-i mk-r mk-t dflt proj h)))
+            ((fx= hcnt 0) (values t nil))
+            ((fx< hcnt need)
+             (values t (col-drain-f64 hcnt d1 h2 d2 sp mk-i mk-r mk-t dflt proj (col-build-f64 (fx- (fxshr hcnt 1) 1) hcnt d1 h2 d2 h) nil)))
+            (t (values t (col-drain-f64 need d1 h2 d2 sp mk-i mk-r mk-t dflt proj h nil)))))
+        (let ((ni (fx+ i 1)))
+          (col-join-probe-m sp i ic0 fc0 sc0 (coltopkf-l1v cfg) (coltopkf-n1 cfg) (coltopkf-l2v cfg) (coltopkf-n2 cfg) rcnt fail-fn
+            (col-topk-f-lp ci0 ni n0 rcnt hcnt rk1 cfg fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h)
+            (col-topk-f-lp ci0 ni n0 rc2 hcnt rk1 cfg fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h) (values t nil)
+            (let* ((nd (coltopkf-nd cfg))
+                   (raw (if (fx< nd 0) (col-rd-num (coltopkf-ta cfg) (coltopkf-ka cfg) (coltopkf-ia cfg) (coltopkf-fa cfg) i k1 k2)
+                          (let ((va (col-rd-num (coltopkf-ta cfg) (coltopkf-ka cfg) (coltopkf-ia cfg) (coltopkf-fa cfg) i k1 k2))
+                                (vb (col-rd-num (coltopkf-tb cfg) (coltopkf-kb cfg) (coltopkf-ib cfg) (coltopkf-fb cfg) i k1 k2))
+                                (vc (col-rd-num (coltopkf-tc cfg) (coltopkf-kc cfg) (coltopkf-ic cfg) (coltopkf-fc cfg) i k1 k2)))
+                            (f64* (f64* va vb) (f64- (coltopkf-kf cfg) vc))))))
+              (cond
+                ((not (f64= (f64- raw raw) 0.0)) (values nil nil))
+                ((and (fx>= hcnt need) (if d1 (f64< (f64+ raw (coltopkf-eps cfg)) rk1) (f64> (f64- raw (coltopkf-eps cfg)) rk1)))
+                 (col-topk-f-lp ci0 ni n0 rc2 (fx+ hcnt 1) rk1 cfg fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h))
+                (t
+                 (let* ((x1 (if (fx< nd 0) raw (col-round-f64 raw nd))) (t2 (coltopkf-t2 cfg))
+                        (x2 (if h2 (i64-vec-ref (coltopkf-v2 cfg) (cond ((fx= t2 0) i) ((fx= t2 1) k1) (t k2))) 0)) (gi (fx+ (fxshl ci0 9) i)))
+                   (cond
+                     ((fx< hcnt need)
+                      (let* ((hc1 (fx+ hcnt 1)) ((h1 (!vec ColFNode)) (vec-set h hcnt (make-colfnode x1 x2 hcnt gi k1 k2)))
+                             ((h2v (!vec ColFNode)) (if (fx= hc1 need) (col-build-f64 (fx- (fxshr need 1) 1) need d1 h2 d2 h1) h1))
+                             (nrk (if (fx= hc1 need) (colfnode-k1 (vec-ref h2v 0)) rk1)))
+                        (col-topk-f-lp ci0 ni n0 rc2 hc1 nrk cfg fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h2v)))
+                     (t (let ((rt (vec-ref h 0)))
+                          (if (col-worse-f64 d1 (colfnode-k1 rt) x1 h2 d2 (colfnode-k2 rt) x2 (colfnode-sq rt) hcnt)
+                            (let* (((h1 (!vec ColFNode)) (col-sift-f64 0 need d1 h2 d2 (vec-set h 0 (make-colfnode x1 x2 hcnt gi k1 k2))))
+                                   (nrk (colfnode-k1 (vec-ref h1 0))))
+                              (col-topk-f-lp ci0 ni n0 rc2 (fx+ hcnt 1) nrk cfg fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h1))
+                            (col-topk-f-lp ci0 ni n0 rc2 (fx+ hcnt 1) rk1 cfg fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h))))))))))))))
+
+  ;; Top-K text-key heap node + sift/build/drain + scan loop for ORDER BY text_col LIMIT K!
+  (struct ColSNode (k1 str) (k2 i64) (sq i64) (r0 i64) (r1 i64) (r2 i64))
+  (def- col-worse-str ((d1 bool) (a str) (b str) (h2 bool) (d2 bool) (k2a i64) (k2b i64) (sa i64) (sb i64)) -> bool
+    (let ((c (if (or (eq a b) (equal a b)) 0 (str-cmp a b))))
+      (cond ((not (fx= c 0)) (if d1 (fx< c 0) (fx> c 0)))
+            ((and h2 (not (fx= k2a k2b))) (if d2 (fx< k2a k2b) (fx> k2a k2b)))
+            (t (fx> sa sb)))))
+  (def- col-sift-str ((idx i64) (sz i64) (d1 bool) (h2 bool) (d2 bool) (h (!vec ColSNode))) -> (!vec ColSNode)
+    (let ((l (fx+ (fxshl idx 1) 1)))
+      (if (fx>= l sz) h
+        (let* ((r (fx+ l 1)) (ln (vec-ref h l))
+               (w (if (and (fx< r sz) (let ((rn (vec-ref h r))) (col-worse-str d1 (colsnode-k1 rn) (colsnode-k1 ln) h2 d2 (colsnode-k2 rn) (colsnode-k2 ln) (colsnode-sq rn) (colsnode-sq ln)))) r l))
+               (pn (vec-ref h idx)) (wn (vec-ref h w)))
+          (if (col-worse-str d1 (colsnode-k1 wn) (colsnode-k1 pn) h2 d2 (colsnode-k2 wn) (colsnode-k2 pn) (colsnode-sq wn) (colsnode-sq pn))
+            (col-sift-str w sz d1 h2 d2 (vec-set (vec-set h idx wn) w pn)) h)))))
+  (def- col-build-str ((i i64) (sz i64) (d1 bool) (h2 bool) (d2 bool) (h (!vec ColSNode))) -> (!vec ColSNode)
+    (if (fx< i 0) h (col-build-str (fx- i 1) sz d1 h2 d2 (col-sift-str i sz d1 h2 d2 h))))
+  (def- (col-drain-str v) ((sz i64) (d1 bool) (h2 bool) (d2 bool) (sp ColSpine)
+                           (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v) (proj (fn ((vec v)) (vec v)))
+                           (h (!vec ColSNode)) (acc (list (vec v)))) -> (list (vec v))
+    (if (fx<= sz 0) acc
+      (let* ((rt (vec-ref h 0))
+             (row (funcall proj (col-mat-vrow sp (colsnode-r0 rt) (colsnode-r1 rt) (colsnode-r2 rt) mk-i mk-r mk-t dflt)))
+             (nsz (fx- sz 1)))
+        (if (fx= nsz 0) (cons row acc)
+          (let ((lst (vec-ref h nsz)))
+            (col-drain-str nsz d1 h2 d2 sp mk-i mk-r mk-t dflt proj (col-sift-str 0 nsz d1 h2 d2 (vec-set h 0 lst)) (cons row acc)))))))
+  (def- (col-topk-s-lp v) ((ci0 i64) (i i64) (n0 i64) (rcnt i64) (hcnt i64) (sp ColSpine) (need i64) (d1 bool) (h2 bool) (d2 bool)
+                           (t1 i64) (lc1 i64) (v1 (vec str)) (t2 i64) (lc2 i64) (v2 i64-vec)
+                           (l1v i64-vec) (n1 i64) (l2v i64-vec) (n2 i64) (fail-fn (fn (str) bool))
+                           (ic0 (vec i64-vec)) (fc0 (vec f64-vec)) (sc0 (vec (vec str)))
+                           (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v) (proj (fn ((vec v)) (vec v)))
+                           (h (!vec ColSNode))) -> (list (vec v))
+    (if (fx>= i n0)
+      (let* ((chs (colbank-chunks (colspine-cb0 sp))) (ci1 (fx+ ci0 1)))
+        (cond
+          ((fx< ci1 (pvec-len chs))
+           (let* ((ch1 (pvec-ref chs ci1)) (ic (colchunk-icols ch1)) (fc (colchunk-fcols ch1)) (sc (colchunk-scols ch1)) (nj (colspine-nj sp)))
+             (col-topk-s-lp ci1 0 (colchunk-nlen ch1) rcnt hcnt sp need d1 h2 d2
+                            t1 lc1 (if (fx= t1 0) (at sc lc1) v1) t2 lc2 (if (and h2 (fx= t2 0)) (at ic lc2) v2)
+                            (if (fx>= nj 1) (at ic (colspine-lk1 sp)) l1v) n1 (if (fx>= nj 2) (at ic (colspine-lk2 sp)) l2v) n2
+                            fail-fn ic fc sc mk-i mk-r mk-t dflt proj h)))
+          ((fx= hcnt 0) nil)
+          ((fx< hcnt need) (col-drain-str hcnt d1 h2 d2 sp mk-i mk-r mk-t dflt proj (col-build-str (fx- (fxshr hcnt 1) 1) hcnt d1 h2 d2 h) nil))
+          (t (col-drain-str need d1 h2 d2 sp mk-i mk-r mk-t dflt proj h nil))))
+      (let ((ni (fx+ i 1)))
+        (col-join-probe-m sp i ic0 fc0 sc0 l1v n1 l2v n2 rcnt fail-fn
+          (col-topk-s-lp ci0 ni n0 rcnt hcnt sp need d1 h2 d2 t1 lc1 v1 t2 lc2 v2 l1v n1 l2v n2 fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h)
+          (col-topk-s-lp ci0 ni n0 rc2 hcnt sp need d1 h2 d2 t1 lc1 v1 t2 lc2 v2 l1v n1 l2v n2 fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h) nil
+          (let* ((x1 (at v1 (cond ((fx= t1 0) i) ((fx= t1 1) k1) (t k2))))
+                 (x2 (if h2 (i64-vec-ref v2 (cond ((fx= t2 0) i) ((fx= t2 1) k1) (t k2))) 0)) (gi (fx+ (fxshl ci0 9) i)))
+            (cond
+              ((fx< hcnt need)
+               (let* ((hc1 (fx+ hcnt 1)) ((h1 (!vec ColSNode)) (vec-set h hcnt (make-colsnode x1 x2 hcnt gi k1 k2))))
+                 (col-topk-s-lp ci0 ni n0 rc2 hc1 sp need d1 h2 d2 t1 lc1 v1 t2 lc2 v2 l1v n1 l2v n2 fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj
+                                (if (fx= hc1 need) (col-build-str (fx- (fxshr need 1) 1) need d1 h2 d2 h1) h1))))
+              (t (let ((rt (vec-ref h 0)))
+                   (if (col-worse-str d1 (colsnode-k1 rt) x1 h2 d2 (colsnode-k2 rt) x2 (colsnode-sq rt) hcnt)
+                     (col-topk-s-lp ci0 ni n0 rc2 (fx+ hcnt 1) sp need d1 h2 d2 t1 lc1 v1 t2 lc2 v2 l1v n1 l2v n2 fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj
+                                    (col-sift-str 0 need d1 h2 d2 (vec-set h 0 (make-colsnode x1 x2 hcnt gi k1 k2))))
+                     (col-topk-s-lp ci0 ni n0 rc2 (fx+ hcnt 1) sp need d1 h2 d2 t1 lc1 v1 t2 lc2 v2 l1v n1 l2v n2 fail-fn ic0 fc0 sc0 mk-i mk-r mk-t dflt proj h))))))))))
+
+  ;; Attempts zero-boxing chunked ColBank Top-K execution for ORDER BY col_i64, col_str, or ROUND(a*b*(kf-c), nd) LIMIT K.
+  (def (col-try-topk v n) ((src (Src v)) (sc (Schema v n)) (outs (vec (BExpr v))) (sort (list SortKey)) (need i64) (maxr i64)
+                           (ext (fn (v) (values i64 i64 f64 str))) (fail-fn (fn (str) bool))
+                           (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)
+                           (proj (fn ((vec v)) (vec v)))) -> (values bool (list (vec v)))
+    (if (or (null sort) (and (pairp (cdr sort)) (pairp (cddr sort))) (fx< need 1) (fx> need 512)
+            (not (eval-safe-proj-outs-p outs 0 (vec-len outs))))
+      (values nil nil)
+      (bind (sok sp) (col-prepare-spine src sc maxr ext)
+        (if (or (not sok) (null sp)) (values nil nil)
+          (let* ((sk0 (car sort)) (sc0 (match sk0 ((SortKey i _d _nf) i))) (d1 (match sk0 ((SortKey _i d _nf) d)))
+                 (e0 (if (and (fx>= sc0 0) (fx< sc0 (vec-len outs))) (at outs sc0) (BConst dflt)))
+                 (has2 (pairp (cdr sort)))
+                 (sc1 (if has2 (match (cadr sort) ((SortKey i _d _nf) i)) -1))
+                 (d2 (if has2 (match (cadr sort) ((SortKey _i d _nf) d)) nil))
+                 (k2vc (if (and has2 (fx>= sc1 0) (fx< sc1 (vec-len outs))) (match (at outs sc1) ((BCol 0 c _af) c) (_ -1)) -1)))
+            (bind (t2 lc2 kd2) (if has2 (col-resolve-vc sp k2vc) (values 0 0 1))
+              (if (and has2 (not (fx= kd2 1))) (values nil nil)
+                (let* ((cb0 (colspine-cb0 sp)) (ch0 (pvec-ref (colbank-chunks cb0) 0)) (n0 (colchunk-nlen ch0)) (nj (colspine-nj sp))
+                       (ei (i64-vec-make 0 0)) (ef (f64-vec-make 0 0.0))
+                       (l1v (if (fx>= nj 1) (at (colchunk-icols ch0) (colspine-lk1 sp)) ei))
+                       (n1 (if (fx>= nj 1) (colchunk-nlen (colspine-ch1 sp)) 0))
+                       (l2v (if (fx>= nj 2) (at (colchunk-icols ch0) (colspine-lk2 sp)) ei))
+                       (n2 (if (fx>= nj 2) (colchunk-nlen (colspine-ch2 sp)) 0))
+                       (v2 (if has2 (col-get-iv sp ch0 t2 lc2) ei)))
+                  (match e0
+                    ((BCol 0 c _af)
+                     (bind (t1 lc1 kd1) (col-resolve-vc sp c)
+                       (cond
+                         ((fx= kd1 1)
+                          (let ((cfg (make-coltopki sp need d1 has2 d2 t1 lc1 (col-get-iv sp ch0 t1 lc1) t2 lc2 v2 l1v n1 l2v n2)))
+                            (values t (col-topk-i-lp 0 0 n0 0 0 cfg fail-fn (colchunk-icols ch0) (colchunk-fcols ch0) (colchunk-scols ch0)
+                                                     mk-i mk-r mk-t dflt proj (i64-vec-make (fx* need 6) 0)))))
+                         ((fx= kd1 2)
+                          (let ((cfg (make-coltopkf sp need d1 has2 d2 -1 0.0 0.0 t1 lc1 2 ei (col-get-fv sp ch0 t1 lc1) 0 0 0 ei ef 0 0 0 ei ef t2 lc2 v2 l1v n1 l2v n2)))
+                            (col-topk-f-lp 0 0 n0 0 0 0.0 cfg fail-fn (colchunk-icols ch0) (colchunk-fcols ch0) (colchunk-scols ch0)
+                                           mk-i mk-r mk-t dflt proj (vec-make need (make-colfnode 0.0 0 0 0 0 0)))))
+                         ((fx= kd1 3)
+                          (values t (col-topk-s-lp 0 0 n0 0 0 sp need d1 has2 d2 t1 lc1 (col-get-sv sp ch0 t1 lc1) t2 lc2 v2 l1v n1 l2v n2
+                                                   fail-fn (colchunk-icols ch0) (colchunk-fcols ch0) (colchunk-scols ch0)
+                                                   mk-i mk-r mk-t dflt proj (vec-make need (make-colsnode "" 0 0 0 0 0)))))
+                         (t (values nil nil)))))
+                    ((BFunc 9 args)
+                     (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args)))) (values nil nil)
+                       (bind (dk di _dr _ds) (match (cadr args) ((BConst dv) (funcall ext dv)) (_ (values 0 -1 0.0 "")))
+                         (if (or (not (fx= dk 1)) (fx< di 0) (fx> di 30)) (values nil nil)
+                           (match (car args)
+                             ((BArith 3 (BArith 3 (BCol 0 x1 _a1) (BCol 0 x2 _a2)) (BArith 2 (BConst kv) (BCol 0 x3 _a3)))
+                              (bind (kk _ki kf _ks) (funcall ext kv)
+                                (if (not (fx= kk 2)) (values nil nil)
+                                  (bind (ta lca ka) (col-resolve-vc sp x1)
+                                    (bind (tb lcb kb) (col-resolve-vc sp x2)
+                                      (bind (tc lcc kc) (col-resolve-vc sp x3)
+                                        (if (or (fx< ka 1) (fx> ka 2) (fx< kb 1) (fx> kb 2) (fx< kc 1) (fx> kc 2)) (values nil nil)
+                                          (let* ((eps (cond ((fx= di 0) 0.51) ((fx= di 1) 0.06) (t 0.01)))
+                                                 (cfg (make-coltopkf sp need d1 has2 d2 di kf eps
+                                                                     ta lca ka (if (fx= ka 1) (col-get-iv sp ch0 ta lca) ei) (if (fx= ka 2) (col-get-fv sp ch0 ta lca) ef)
+                                                                     tb lcb kb (if (fx= kb 1) (col-get-iv sp ch0 tb lcb) ei) (if (fx= kb 2) (col-get-fv sp ch0 tb lcb) ef)
+                                                                     tc lcc kc (if (fx= kc 1) (col-get-iv sp ch0 tc lcc) ei) (if (fx= kc 2) (col-get-fv sp ch0 tc lcc) ef)
+                                                                     t2 lc2 v2 l1v n1 l2v n2)))
+                                            (col-topk-f-lp 0 0 n0 0 0 0.0 cfg fail-fn (colchunk-icols ch0) (colchunk-fcols ch0) (colchunk-scols ch0)
+                                                           mk-i mk-r mk-t dflt proj (vec-make need (make-colfnode 0.0 0 0 0 0 0)))))))))))
+                             (_ (values nil nil)))))))
+                    (_ (values nil nil)))))))))))
+
+  ;; Packed immutable descriptor for chunked unboxed ColBank GROUP BY streaming scans (lcs packs 9 local col indices).
+  (struct ColAggCfg
+    (sp ColSpine) (fm i64) (ns i64) (scodes i32-vec) (sslots i32-vec) (lcs i32-vec)
+    (l1v i64-vec) (n1 i64) (l2v i64-vec) (n2 i64)
+    (g0t i64) (g0i i64-vec) (g0s (vec str)) (g1t i64) (g1s (vec str))
+    (c1t i64) (c1v i64-vec) (c2t i64) (c2v f64-vec)
+    (at i64) (ak i64) (ai i64-vec) (af f64-vec)
+    (bt i64) (bk i64) (bi i64-vec) (bf f64-vec)
+    (ct i64) (ck i64) (ci i64-vec) (cf f64-vec) (kf f64)
+    (r3same bool) (r3op i64) (r3at i64) (r3ak i64) (r3ai i64-vec) (r3af f64-vec)
+    (r3bt i64) (r3bk i64) (r3bi i64-vec) (r3bf f64-vec))
+
+  ;; Rebinds t==0 column vectors in ColAggCfg to the next 512-row chunk ch of cb0 (runs once per 512 rows!).
+  ;; lcs layout: [0:g0l, 1:g1l, 2:c1l, 3:c2l, 4:al, 5:bl, 6:cl, 7:r3al, 8:r3bl, 9:g0k, 10:is2].
+  (def- col-agg-bind ((cfg ColAggCfg) (ch ColChunk)) -> ColAggCfg
+    (let* ((sp (colaggcfg-sp cfg)) (nj (colspine-nj sp)) (fm (colaggcfg-fm cfg)) (lcs (colaggcfg-lcs cfg))
+           (ic (colchunk-icols ch)) (fc (colchunk-fcols ch)) (sc (colchunk-scols ch))
+           (g0l (i32-vec-ref lcs 0)) (g1l (i32-vec-ref lcs 1)) (c1l (i32-vec-ref lcs 2)) (c2l (i32-vec-ref lcs 3))
+           (al (i32-vec-ref lcs 4)) (bl (i32-vec-ref lcs 5)) (cl (i32-vec-ref lcs 6))
+           (r3al (i32-vec-ref lcs 7)) (r3bl (i32-vec-ref lcs 8)) (g0k (i32-vec-ref lcs 9)) (is2 (fx= (i32-vec-ref lcs 10) 1)))
+      (make-colaggcfg sp fm (colaggcfg-ns cfg) (colaggcfg-scodes cfg) (colaggcfg-sslots cfg) lcs
+        (if (fx>= nj 1) (at ic (colspine-lk1 sp)) (colaggcfg-l1v cfg)) (colaggcfg-n1 cfg)
+        (if (fx>= nj 2) (at ic (colspine-lk2 sp)) (colaggcfg-l2v cfg)) (colaggcfg-n2 cfg)
+        (colaggcfg-g0t cfg) (if (and (fx= (colaggcfg-g0t cfg) 0) (fx= g0k 1)) (at ic g0l) (colaggcfg-g0i cfg))
+        (if (and (fx= (colaggcfg-g0t cfg) 0) (fx= g0k 3)) (at sc g0l) (colaggcfg-g0s cfg))
+        (colaggcfg-g1t cfg) (if (and is2 (fx= (colaggcfg-g1t cfg) 0)) (at sc g1l) (colaggcfg-g1s cfg))
+        (colaggcfg-c1t cfg) (if (fx= (colaggcfg-c1t cfg) 0) (at ic c1l) (colaggcfg-c1v cfg))
+        (colaggcfg-c2t cfg) (if (and (fx= fm 2) (fx= (colaggcfg-c2t cfg) 0)) (at fc c2l) (colaggcfg-c2v cfg))
+        (colaggcfg-at cfg) (colaggcfg-ak cfg)
+        (if (and (fx= fm 3) (fx= (colaggcfg-at cfg) 0) (fx= (colaggcfg-ak cfg) 1)) (at ic al) (colaggcfg-ai cfg))
+        (if (and (fx= fm 3) (fx= (colaggcfg-at cfg) 0) (fx= (colaggcfg-ak cfg) 2)) (at fc al) (colaggcfg-af cfg))
+        (colaggcfg-bt cfg) (colaggcfg-bk cfg)
+        (if (and (fx= fm 3) (fx= (colaggcfg-bt cfg) 0) (fx= (colaggcfg-bk cfg) 1)) (at ic bl) (colaggcfg-bi cfg))
+        (if (and (fx= fm 3) (fx= (colaggcfg-bt cfg) 0) (fx= (colaggcfg-bk cfg) 2)) (at fc bl) (colaggcfg-bf cfg))
+        (colaggcfg-ct cfg) (colaggcfg-ck cfg)
+        (if (and (fx= fm 3) (fx= (colaggcfg-ct cfg) 0) (fx= (colaggcfg-ck cfg) 1)) (at ic cl) (colaggcfg-ci cfg))
+        (if (and (fx= fm 3) (fx= (colaggcfg-ct cfg) 0) (fx= (colaggcfg-ck cfg) 2)) (at fc cl) (colaggcfg-cf cfg)) (colaggcfg-kf cfg)
+        (colaggcfg-r3same cfg) (colaggcfg-r3op cfg)
+        (colaggcfg-r3at cfg) (colaggcfg-r3ak cfg)
+        (if (and (fx>= fm 3) (fx= (colaggcfg-r3at cfg) 0) (fx= (colaggcfg-r3ak cfg) 1)) (at ic r3al) (colaggcfg-r3ai cfg))
+        (if (and (fx>= fm 3) (fx= (colaggcfg-r3at cfg) 0) (fx= (colaggcfg-r3ak cfg) 2)) (at fc r3al) (colaggcfg-r3af cfg))
+        (colaggcfg-r3bt cfg) (colaggcfg-r3bk cfg)
+        (if (and (fx>= fm 3) (fx= (colaggcfg-r3bt cfg) 0) (fx= (colaggcfg-r3bk cfg) 1)) (at ic r3bl) (colaggcfg-r3bi cfg))
+        (if (and (fx>= fm 3) (fx= (colaggcfg-r3bt cfg) 0) (fx= (colaggcfg-r3bk cfg) 2)) (at fc r3bl) (colaggcfg-r3bf cfg)))))
+
+  ;; Grows an affine !i64-vec from old length o to new length n2 (zero-initialized).
+  (def- col-grow-i ((src i64-vec) (i i64) (o i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i o) dst (col-grow-i src (fx+ i 1) o (i64-vec-set dst i (i64-vec-ref src i)))))
+
+  ;; Grows an affine !f64-vec from old length o to new length n2 (zero-initialized).
+  (def- col-grow-f ((src f64-vec) (i i64) (o i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i o) dst (col-grow-f src (fx+ i 1) o (f64-vec-set dst i (f64-vec-ref src i)))))
+
+  ;; Inline accumulator step macro for ColBank GROUP BY & ungrouped loops (overflow-guarded i64 & finite-guarded f64!).
+  ;; fm modes: 0=COUNT only, 1=c1 i64, 2=c1+c2 f64, 3=c1+a*b*(k-c)+r3, 4=r3 only (fm=5: exact i64 r3 in isums!).
+  (defmacro col-agg-step-m (cfg gid i k1 k2 cnts isums r2 r3 on-done)
+    `(let* ((_fm (colaggcfg-fm ,cfg)) (_g ,gid) (_t1 (colaggcfg-c1t ,cfg))
+            ((_cn !i64-vec) (i64-vec-set ,cnts _g (fx+ (i64-vec-ref ,cnts _g) 1))))
+       (if (fx= _fm 5)
+         (let* ((_xa (i64-vec-ref (colaggcfg-r3ai ,cfg) (cond ((fx= (colaggcfg-r3at ,cfg) 0) ,i) ((fx= (colaggcfg-r3at ,cfg) 1) ,k1) (t ,k2))))
+                (_yb (i64-vec-ref (colaggcfg-r3bi ,cfg) (cond ((fx= (colaggcfg-r3bt ,cfg) 0) ,i) ((fx= (colaggcfg-r3bt ,cfg) 1) ,k1) (t ,k2))))
+                (_op (colaggcfg-r3op ,cfg))
+                (_okxy (if (fx= _op 3) (and (fx>= _xa -30000000) (fx<= _xa 30000000) (fx>= _yb -30000000) (fx<= _yb 30000000))
+                         (and (fx>= _xa -4503599627370495) (fx<= _xa 4503599627370495) (fx>= _yb -4503599627370495) (fx<= _yb 4503599627370495))))
+                (_v (if _okxy (cond ((fx= _op 1) (fx+ _xa _yb)) ((fx= _op 2) (fx- _xa _yb)) (t (fx* _xa _yb))) 0))
+                (_ns (fx+ (i64-vec-ref ,isums _g) _v)))
+           (if (or (not _okxy) (fx< _v -4503599627370495) (fx> _v 4503599627370495) (fx< _ns -4503599627370495) (fx> _ns 4503599627370495))
+             (values nil nil)
+             (let (((_is !i64-vec) (i64-vec-set ,isums _g _ns)) ((_r2 !f64-vec) ,r2) ((_r3 !f64-vec) ,r3)) ,on-done)))
+         (let* ((_iv1 (if (fx>= _t1 0) (i64-vec-ref (colaggcfg-c1v ,cfg) (cond ((fx= _t1 0) ,i) ((fx= _t1 1) ,k1) (t ,k2))) 0))
+                (_ns1 (if (fx>= _t1 0) (fx+ (i64-vec-ref ,isums _g) _iv1) 0)))
+           (if (and (fx>= _t1 0) (or (fx< _iv1 -4503599627370495) (fx> _iv1 4503599627370495) (fx< _ns1 -4503599627370495) (fx> _ns1 4503599627370495)))
+             (values nil nil)
+             (let (((_is !i64-vec) (if (fx>= _t1 0) (i64-vec-set ,isums _g _ns1) ,isums)))
+               (cond
+                 ((or (fx= _fm 0) (fx= _fm 1)) (let (((_r2 !f64-vec) ,r2) ((_r3 !f64-vec) ,r3)) ,on-done))
+                 ((fx= _fm 2)
+                  (let* ((_t2 (colaggcfg-c2t ,cfg)) (_fv2 (f64-vec-ref (colaggcfg-c2v ,cfg) (cond ((fx= _t2 0) ,i) ((fx= _t2 1) ,k1) (t ,k2))))
+                         (_nr2 (f64+ (f64-vec-ref ,r2 _g) _fv2)))
+                    (if (not (f64= (f64- _nr2 _nr2) 0.0)) (values nil nil)
+                      (let (((_r2 !f64-vec) (f64-vec-set ,r2 _g _nr2)) ((_r3 !f64-vec) ,r3)) ,on-done))))
+                 ((fx= _fm 4)
+                  (let* ((_x (col-rd-num (colaggcfg-r3at ,cfg) (colaggcfg-r3ak ,cfg) (colaggcfg-r3ai ,cfg) (colaggcfg-r3af ,cfg) ,i ,k1 ,k2))
+                         (_y (col-rd-num (colaggcfg-r3bt ,cfg) (colaggcfg-r3bk ,cfg) (colaggcfg-r3bi ,cfg) (colaggcfg-r3bf ,cfg) ,i ,k1 ,k2))
+                         (_op (colaggcfg-r3op ,cfg))
+                         (_v3 (cond ((fx= _op 1) (f64+ _x _y)) ((fx= _op 2) (f64- _x _y)) (t (f64* _x _y))))
+                         (_nr3 (f64+ (f64-vec-ref ,r3 _g) _v3)))
+                    (if (or (not (f64= (f64- _v3 _v3) 0.0)) (not (f64= (f64- _nr3 _nr3) 0.0))) (values nil nil)
+                      (let (((_r2 !f64-vec) ,r2) ((_r3 !f64-vec) (f64-vec-set ,r3 _g _nr3))) ,on-done))))
+                 (t (let* ((_va (col-rd-num (colaggcfg-at ,cfg) (colaggcfg-ak ,cfg) (colaggcfg-ai ,cfg) (colaggcfg-af ,cfg) ,i ,k1 ,k2))
+                           (_vb (col-rd-num (colaggcfg-bt ,cfg) (colaggcfg-bk ,cfg) (colaggcfg-bi ,cfg) (colaggcfg-bf ,cfg) ,i ,k1 ,k2))
+                           (_vc (col-rd-num (colaggcfg-ct ,cfg) (colaggcfg-ck ,cfg) (colaggcfg-ci ,cfg) (colaggcfg-cf ,cfg) ,i ,k1 ,k2))
+                           (_pab (f64* _va _vb)) (_net (f64* _pab (f64- (colaggcfg-kf ,cfg) _vc)))
+                           (_v3 (if (colaggcfg-r3same ,cfg) _pab
+                                  (let ((_x (col-rd-num (colaggcfg-r3at ,cfg) (colaggcfg-r3ak ,cfg) (colaggcfg-r3ai ,cfg) (colaggcfg-r3af ,cfg) ,i ,k1 ,k2))
+                                        (_y (col-rd-num (colaggcfg-r3bt ,cfg) (colaggcfg-r3bk ,cfg) (colaggcfg-r3bi ,cfg) (colaggcfg-r3bf ,cfg) ,i ,k1 ,k2))
+                                        (_op (colaggcfg-r3op ,cfg)))
+                                    (cond ((fx= _op 1) (f64+ _x _y)) ((fx= _op 2) (f64- _x _y)) (t (f64* _x _y))))))
+                           (_nr2 (f64+ (f64-vec-ref ,r2 _g) _net)) (_nr3 (f64+ (f64-vec-ref ,r3 _g) _v3)))
+                      (if (or (not (f64= (f64- _net _net) 0.0)) (not (f64= (f64- _v3 _v3) 0.0))
+                              (not (f64= (f64- _nr2 _nr2) 0.0)) (not (f64= (f64- _nr3 _nr3) 0.0)))
+                        (values nil nil)
+                        (let (((_r2 !f64-vec) (f64-vec-set ,r2 _g _nr2)) ((_r3 !f64-vec) (f64-vec-set ,r3 _g _nr3)))
+                          ,on-done)))))))))))
+
+  ;; Compares two group key lists using vcompare (matches store.sql_agg/sort-gids-pre).
+  (def- (col-cmp-kl v) ((a (list v)) (b (list v)) (vcmp (fn (v v) i64))) -> i64
+    (if (null a) 0 (let ((c (funcall vcmp (car a) (car b)))) (if (fx= c 0) (col-cmp-kl (cdr a) (cdr b) vcmp) c))))
+
+  ;; Merges two sorted (key-list . gid) lists for exact SQLite group ordering.
+  (def- (col-mrg-gids v) ((a (list (pair (list v) i64))) (b (list (pair (list v) i64))) (vcmp (fn (v v) i64)) (acc (list (pair (list v) i64)))) -> (list (pair (list v) i64))
+    (cond ((null a) (rev-append acc b)) ((null b) (rev-append acc a))
+          ((fx<= (col-cmp-kl (car (car a)) (car (car b)) vcmp) 0) (col-mrg-gids (cdr a) b vcmp (cons (car a) acc)))
+          (t (col-mrg-gids a (cdr b) vcmp (cons (car b) acc)))))
+
+  ;; Merge-sorts ng distinct (key-list . gid) entries by group key.
+  (def- (col-sort-gids v) ((xs (list (pair (list v) i64))) (n i64) (vcmp (fn (v v) i64))) -> (values (list (pair (list v) i64)) (list (pair (list v) i64)))
+    (if (fx<= n 1) (if (null xs) (values nil nil) (values (list (car xs)) (cdr xs)))
+      (let ((h (fxshr n 1)))
+        (bind (l r1) (col-sort-gids xs h vcmp)
+          (bind (r r2) (col-sort-gids r1 (fx- n h) vcmp) (values (col-mrg-gids l r vcmp nil) r2))))))
+
+  ;; Appends finalized aggregate values onto materialized rep row for one group gid.
+  (def- (col-fill-aggs v) ((s i64) (ns i64) (wt i64) (gid i64) (codes i32-vec) (slots i32-vec)
+                           (cnts i64-vec) (isums i64-vec) (r2 f64-vec) (r3 f64-vec)
+                           (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (dst (!vec v))) -> (vec v)
+    (if (fx>= s ns) dst
+      (let* ((cd (i32-vec-ref codes s)) (sl (i32-vec-ref slots s)) (cnt (i64-vec-ref cnts gid))
+             (val (cond
+                    ((or (fx= cd 1) (fx= cd 2)) (funcall mk-i cnt))
+                    ((fx= sl 1)
+                     (let ((iv (i64-vec-ref isums gid)))
+                       (cond ((fx= cd 3) (funcall mk-i iv)) ((fx= cd 7) (funcall mk-r (f64 iv))) (t (funcall mk-r (f64/ (f64 iv) (f64 cnt)))))))
+                    (t (let ((rv (if (fx= sl 2) (f64-vec-ref r2 gid) (f64-vec-ref r3 gid))))
+                         (if (fx= cd 4) (funcall mk-r (f64/ rv (f64 cnt))) (funcall mk-r rv)))))))
+        (col-fill-aggs (fx+ s 1) ns wt gid codes slots cnts isums r2 r3 mk-i mk-r (vec-set dst (fx+ wt s) val)))))
+
+  ;; Materializes sorted post-aggregation rows from unboxed chunked ColBank GROUP BY accumulators.
+  (def- (col-emit-groups v) ((sorted (list (pair (list v) i64))) (cfg ColAggCfg)
+                             (cnts i64-vec) (isums i64-vec) (r2 f64-vec) (r3 f64-vec)
+                             (rp0 i64-vec) (rp1 i64-vec) (rp2 i64-vec)
+                             (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)
+                             (acc (list (vec v)))) -> (list (vec v))
+    (if (null sorted) (reverse acc)
+      (let* ((gid (cdr (car sorted))) (sp (colaggcfg-sp cfg)) (wt (colspine-wtot sp)) (ns (colaggcfg-ns cfg))
+             (cb0 (colspine-cb0 sp)) (g0 (i64-vec-ref rp0 gid)) (ch0 (pvec-ref (colbank-chunks cb0) (fxshr g0 9)))
+             (nj (colspine-nj sp)) (w0 (colspine-w0 sp))
+             ((d0 (!vec v)) (col-mat-into (colbank-kinds cb0) ch0 (fxand g0 511) 0 w0 0 mk-i mk-r mk-t (vec-make (fx+ wt ns) dflt)))
+             ((d1 (!vec v)) (if (fx>= nj 1) (col-mat-into (colspine-k1s sp) (colspine-ch1 sp) (i64-vec-ref rp1 gid) 0 (colspine-w1 sp) w0 mk-i mk-r mk-t d0) d0))
+             ((d2 (!vec v)) (if (fx>= nj 2) (col-mat-into (colspine-k2s sp) (colspine-ch2 sp) (i64-vec-ref rp2 gid) 0 (colspine-w2 sp) (colspine-w01 sp) mk-i mk-r mk-t d1) d1))
+             (row (col-fill-aggs 0 ns wt gid (colaggcfg-scodes cfg) (colaggcfg-sslots cfg) cnts isums r2 r3 mk-i mk-r d2)))
+        (col-emit-groups (cdr sorted) cfg cnts isums r2 r3 rp0 rp1 rp2 mk-i mk-r mk-t dflt (cons row acc)))))
+
+  ;; Finalizes ng distinct groups in sorted SQLite group-key order.
+  (def- (col-finish-agg v) ((keys-rev (list (pair (list v) i64))) (ng i64) (cfg ColAggCfg) (vcmp (fn (v v) i64))
+                            (cnts i64-vec) (isums i64-vec) (r2 f64-vec) (r3 f64-vec) (rp0 i64-vec) (rp1 i64-vec) (rp2 i64-vec)
+                            (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (list (vec v))
+    (cond ((fx= ng 0) nil)
+          ((fx= ng 1) (col-emit-groups keys-rev cfg cnts isums r2 r3 rp0 rp1 rp2 mk-i mk-r mk-t dflt nil))
+          (t (bind (s _r) (col-sort-gids keys-rev ng vcmp)
+               (col-emit-groups s cfg cnts isums r2 r3 rp0 rp1 rp2 mk-i mk-r mk-t dflt nil)))))
+
+  ;; Unboxed ungrouped (0-key) chunked ColBank aggregate scan loop (handles COUNT/SUM/AVG/TOTAL/SUM(q*p) without GROUP BY!).
+  (def- (col-agg-0-lp v) ((ci0 i64) (i i64) (n0 i64) (rcnt i64) (has-rep bool) (cfg ColAggCfg)
+                          (ic0 (vec i64-vec)) (fc0 (vec f64-vec)) (sc0 (vec (vec str)))
+                          (fail-fn (fn (str) bool)) (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)
+                          (cnts !i64-vec) (isums !i64-vec) (r2 !f64-vec) (r3 !f64-vec)
+                          (rp0 !i64-vec) (rp1 !i64-vec) (rp2 !i64-vec)) -> (values bool (list (vec v)))
+    (let ((sp (colaggcfg-sp cfg)))
+      (if (fx>= i n0)
+        (let* ((chs (colbank-chunks (colspine-cb0 sp)))
+               (ci1 (fx+ ci0 1)))
+          (cond
+            ((fx< ci1 (pvec-len chs))
+             (let ((ch1 (pvec-ref chs ci1)))
+               (col-agg-0-lp ci1 0 (colchunk-nlen ch1) rcnt has-rep (col-agg-bind cfg ch1)
+                             (colchunk-icols ch1) (colchunk-fcols ch1) (colchunk-scols ch1)
+                             fail-fn mk-i mk-r mk-t dflt cnts isums r2 r3 rp0 rp1 rp2)))
+            ((not has-rep) (values nil nil))
+            (t
+             (values t (col-emit-groups (list (cons nil 0)) cfg cnts isums r2 r3 rp0 rp1 rp2 mk-i mk-r mk-t dflt nil)))))
+        (let ((ni (fx+ i 1)))
+          (col-join-probe-m sp i ic0 fc0 sc0 (colaggcfg-l1v cfg) (colaggcfg-n1 cfg) (colaggcfg-l2v cfg) (colaggcfg-n2 cfg) rcnt fail-fn
+            (col-agg-0-lp ci0 ni n0 rcnt has-rep cfg ic0 fc0 sc0 fail-fn mk-i mk-r mk-t dflt cnts isums r2 r3 rp0 rp1 rp2)
+            (col-agg-0-lp ci0 ni n0 rc2 has-rep cfg ic0 fc0 sc0 fail-fn mk-i mk-r mk-t dflt cnts isums r2 r3 rp0 rp1 rp2) (values t nil)
+            (let* ((gi (fx+ (fxshl ci0 9) i))
+                   ((nr0 !i64-vec) (if has-rep rp0 (i64-vec-set rp0 0 gi)))
+                   ((nr1 !i64-vec) (if has-rep rp1 (i64-vec-set rp1 0 k1)))
+                   ((nr2 !i64-vec) (if has-rep rp2 (i64-vec-set rp2 0 k2))))
+              (col-agg-step-m cfg 0 i k1 k2 cnts isums r2 r3
+                (col-agg-0-lp ci0 ni n0 rc2 t cfg ic0 fc0 sc0 fail-fn mk-i mk-r mk-t dflt _cn _is _r2 _r3 nr0 nr1 nr2))))))))
+
+  ;; Unboxed 1-key integer LUT chunked ColBank GROUP BY loop (0..1023 direct ilut, zero boxed SqlValue during scan!).
+  (def- (col-agg-1i-lp v) ((ci0 i64) (i i64) (n0 i64) (rcnt i64) (ng i64) (cap i64) (krev (list (pair (list v) i64))) (cfg ColAggCfg)
+                           (ic0 (vec i64-vec)) (fc0 (vec f64-vec)) (sc0 (vec (vec str)))
+                           (fail-fn (fn (str) bool)) (vcmp (fn (v v) i64))
+                           (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)
+                           (ilut !i32-vec) (cnts !i64-vec) (isums !i64-vec) (r2 !f64-vec) (r3 !f64-vec)
+                           (rp0 !i64-vec) (rp1 !i64-vec) (rp2 !i64-vec)) -> (values bool (list (vec v)))
+    (let ((sp (colaggcfg-sp cfg)))
+      (if (fx>= i n0)
+        (let* ((chs (colbank-chunks (colspine-cb0 sp))) (ci1 (fx+ ci0 1)))
+          (if (fx< ci1 (pvec-len chs))
+            (let ((ch1 (pvec-ref chs ci1)))
+              (col-agg-1i-lp ci1 0 (colchunk-nlen ch1) rcnt ng cap krev (col-agg-bind cfg ch1)
+                             (colchunk-icols ch1) (colchunk-fcols ch1) (colchunk-scols ch1)
+                             fail-fn vcmp mk-i mk-r mk-t dflt ilut cnts isums r2 r3 rp0 rp1 rp2))
+            (values t (col-finish-agg krev ng cfg vcmp cnts isums r2 r3 rp0 rp1 rp2 mk-i mk-r mk-t dflt))))
+        (let ((ni (fx+ i 1)))
+          (col-join-probe-m sp i ic0 fc0 sc0 (colaggcfg-l1v cfg) (colaggcfg-n1 cfg) (colaggcfg-l2v cfg) (colaggcfg-n2 cfg) rcnt fail-fn
+            (col-agg-1i-lp ci0 ni n0 rcnt ng cap krev cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt ilut cnts isums r2 r3 rp0 rp1 rp2)
+            (col-agg-1i-lp ci0 ni n0 rc2 ng cap krev cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt ilut cnts isums r2 r3 rp0 rp1 rp2) (values t nil)
+            (let* ((gt (colaggcfg-g0t cfg)) (i0 (i64-vec-ref (colaggcfg-g0i cfg) (cond ((fx= gt 0) i) ((fx= gt 1) k1) (t k2)))))
+              (if (or (fx< i0 0) (fx>= i0 1024)) (values nil nil)
+                (let ((gid (i32-vec-ref ilut i0)))
+                  (if (fx>= gid 0)
+                    (col-agg-step-m cfg gid i k1 k2 cnts isums r2 r3
+                      (col-agg-1i-lp ci0 ni n0 rc2 ng cap krev cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt ilut _cn _is _r2 _r3 rp0 rp1 rp2))
+                    (let ((kr1 (cons (cons (list (funcall mk-i i0)) ng) krev)) (gi (fx+ (fxshl ci0 9) i)))
+                      (if (fx< ng cap)
+                        (col-agg-1i-lp ci0 i n0 rcnt (fx+ ng 1) cap kr1 cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt
+                                       (i32-vec-set ilut i0 ng) cnts isums r2 r3 (i64-vec-set rp0 ng gi) (i64-vec-set rp1 ng k1) (i64-vec-set rp2 ng k2))
+                        (let ((nc (fxshl cap 1)))
+                          (col-agg-1i-lp ci0 i n0 rcnt (fx+ ng 1) nc kr1 cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt
+                                         (i32-vec-set ilut i0 ng)
+                                         (col-grow-i cnts 0 cap (i64-vec-make nc 0)) (col-grow-i isums 0 cap (i64-vec-make nc 0))
+                                         (col-grow-f r2 0 cap (f64-vec-make nc 0.0)) (col-grow-f r3 0 cap (f64-vec-make nc 0.0))
+                                         (i64-vec-set (col-grow-i rp0 0 cap (i64-vec-make nc 0)) ng gi)
+                                         (i64-vec-set (col-grow-i rp1 0 cap (i64-vec-make nc 0)) ng k1)
+                                         (i64-vec-set (col-grow-i rp2 0 cap (i64-vec-make nc 0)) ng k2))))))))))))))
+
+  ;; Unboxed 1-key (str) or 2-key (str, str) chunked ColBank GROUP BY loop (pointer-eq fast cache hits ~100% on interned strings!).
+  (def- (col-agg-2ss-lp v) ((is2 bool) (ci0 i64) (i i64) (n0 i64) (rcnt i64) (ng i64) (cap i64) (krev (list (pair (list v) i64))) (cfg ColAggCfg)
+                            (ic0 (vec i64-vec)) (fc0 (vec f64-vec)) (sc0 (vec (vec str)))
+                            (fail-fn (fn (str) bool)) (vcmp (fn (v v) i64))
+                            (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)
+                            (cs0 (!vec str)) (cs1 (!vec str)) (cgid !i32-vec) (ssmap (!map str (map str i64)))
+                            (cnts !i64-vec) (isums !i64-vec) (r2 !f64-vec) (r3 !f64-vec)
+                            (rp0 !i64-vec) (rp1 !i64-vec) (rp2 !i64-vec)) -> (values bool (list (vec v)))
+    (let ((sp (colaggcfg-sp cfg)))
+      (if (fx>= i n0)
+        (let* ((chs (colbank-chunks (colspine-cb0 sp))) (ci1 (fx+ ci0 1)))
+          (if (fx< ci1 (pvec-len chs))
+            (let ((ch1 (pvec-ref chs ci1)))
+              (col-agg-2ss-lp is2 ci1 0 (colchunk-nlen ch1) rcnt ng cap krev (col-agg-bind cfg ch1)
+                              (colchunk-icols ch1) (colchunk-fcols ch1) (colchunk-scols ch1)
+                              fail-fn vcmp mk-i mk-r mk-t dflt cs0 cs1 cgid ssmap cnts isums r2 r3 rp0 rp1 rp2))
+            (values t (col-finish-agg krev ng cfg vcmp cnts isums r2 r3 rp0 rp1 rp2 mk-i mk-r mk-t dflt))))
+        (let ((ni (fx+ i 1)))
+          (col-join-probe-m sp i ic0 fc0 sc0 (colaggcfg-l1v cfg) (colaggcfg-n1 cfg) (colaggcfg-l2v cfg) (colaggcfg-n2 cfg) rcnt fail-fn
+            (col-agg-2ss-lp is2 ci0 ni n0 rcnt ng cap krev cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt cs0 cs1 cgid ssmap cnts isums r2 r3 rp0 rp1 rp2)
+            (col-agg-2ss-lp is2 ci0 ni n0 rc2 ng cap krev cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt cs0 cs1 cgid ssmap cnts isums r2 r3 rp0 rp1 rp2) (values t nil)
+            (let* ((gt0 (colaggcfg-g0t cfg)) (gt1 (colaggcfg-g1t cfg))
+                   (s0 (at (colaggcfg-g0s cfg) (cond ((fx= gt0 0) i) ((fx= gt0 1) k1) (t k2))))
+                   (s1 (if is2 (at (colaggcfg-g1s cfg) (cond ((fx= gt1 0) i) ((fx= gt1 1) k1) (t k2))) ""))
+                   (n0s (string-length s0)) (n1s (string-length s1))
+                   (h (cond ((and (fx> n0s 0) (fx> n1s 0)) (fxand (fxxor (fx+ (fxshl (byte s0 0) 4) (fxshl (byte s0 (fx- n0s 1)) 2)) (fx+ (fxshl (byte s1 0) 1) (fx+ (byte s1 (fx- n1s 1)) n0s))) 255))
+                            ((fx> n0s 0) (fxand (fx+ (fxshl (byte s0 0) 4) (fx+ (fxshl (byte s0 (fx- n0s 1)) 2) n0s)) 255))
+                            (t (fxand (fx+ n0s (fxshl n1s 4)) 255))))
+                   (cg (i32-vec-ref cgid h)) (c0s (if (fx>= cg 0) (vec-ref cs0 h) "")) (c1s (if (and is2 (fx>= cg 0)) (vec-ref cs1 h) ""))
+                   (hit (and (fx>= cg 0) (or (eq c0s s0) (and (fx= (string-length c0s) n0s) (string-eq-at c0s 0 s0)))
+                             (or (not is2) (eq c1s s1) (and (fx= (string-length c1s) n1s) (string-eq-at c1s 0 s1))))))
+              (if hit
+                (col-agg-step-m cfg cg i k1 k2 cnts isums r2 r3
+                  (col-agg-2ss-lp is2 ci0 ni n0 rc2 ng cap krev cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt cs0 cs1 cgid ssmap _cn _is _r2 _r3 rp0 rp1 rp2))
+                (let* ((in0 (get ssmap s0)) (gid (if in0 (get-or in0 s1 -1) -1)))
+                  (if (fx>= gid 0)
+                    (col-agg-2ss-lp is2 ci0 i n0 rcnt ng cap krev cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt
+                                    (vec-set cs0 h s0) (vec-set cs1 h s1) (i32-vec-set cgid h gid) ssmap cnts isums r2 r3 rp0 rp1 rp2)
+                    (let ((in1 (put (if in0 in0 (map)) s1 ng))
+                          (kr1 (cons (cons (if is2 (list (funcall mk-t s0) (funcall mk-t s1)) (list (funcall mk-t s0))) ng) krev))
+                          (gi (fx+ (fxshl ci0 9) i)))
+                      (if (fx< ng cap)
+                        (col-agg-2ss-lp is2 ci0 i n0 rcnt (fx+ ng 1) cap kr1 cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt
+                                        (vec-set cs0 h s0) (vec-set cs1 h s1) (i32-vec-set cgid h ng) (put ssmap s0 in1)
+                                        cnts isums r2 r3 (i64-vec-set rp0 ng gi) (i64-vec-set rp1 ng k1) (i64-vec-set rp2 ng k2))
+                        (let ((nc (fxshl cap 1)))
+                          (col-agg-2ss-lp is2 ci0 i n0 rcnt (fx+ ng 1) nc kr1 cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt
+                                          (vec-set cs0 h s0) (vec-set cs1 h s1) (i32-vec-set cgid h ng) (put ssmap s0 in1)
+                                          (col-grow-i cnts 0 cap (i64-vec-make nc 0)) (col-grow-i isums 0 cap (i64-vec-make nc 0))
+                                          (col-grow-f r2 0 cap (f64-vec-make nc 0.0)) (col-grow-f r3 0 cap (f64-vec-make nc 0.0))
+                                          (i64-vec-set (col-grow-i rp0 0 cap (i64-vec-make nc 0)) ng gi)
+                                          (i64-vec-set (col-grow-i rp1 0 cap (i64-vec-make nc 0)) ng k1)
+                                          (i64-vec-set (col-grow-i rp2 0 cap (i64-vec-make nc 0)) ng k2))))))))))))))
+
+  ;; Unboxed 2-key (int, str) chunked ColBank GROUP BY loop (pointer-eq fast cache hits ~100% on interned strings!).
+  (def- (col-agg-2is-lp v) ((ci0 i64) (i i64) (n0 i64) (rcnt i64) (ng i64) (cap i64) (krev (list (pair (list v) i64))) (cfg ColAggCfg)
+                            (ic0 (vec i64-vec)) (fc0 (vec f64-vec)) (sc0 (vec (vec str)))
+                            (fail-fn (fn (str) bool)) (vcmp (fn (v v) i64))
+                            (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)
+                            (ck0 !i64-vec) (cs1 (!vec str)) (cgid !i32-vec) (ismap (!map i64 (map str i64)))
+                            (cnts !i64-vec) (isums !i64-vec) (r2 !f64-vec) (r3 !f64-vec)
+                            (rp0 !i64-vec) (rp1 !i64-vec) (rp2 !i64-vec)) -> (values bool (list (vec v)))
+    (let ((sp (colaggcfg-sp cfg)))
+      (if (fx>= i n0)
+        (let* ((chs (colbank-chunks (colspine-cb0 sp))) (ci1 (fx+ ci0 1)))
+          (if (fx< ci1 (pvec-len chs))
+            (let ((ch1 (pvec-ref chs ci1)))
+              (col-agg-2is-lp ci1 0 (colchunk-nlen ch1) rcnt ng cap krev (col-agg-bind cfg ch1)
+                              (colchunk-icols ch1) (colchunk-fcols ch1) (colchunk-scols ch1)
+                              fail-fn vcmp mk-i mk-r mk-t dflt ck0 cs1 cgid ismap cnts isums r2 r3 rp0 rp1 rp2))
+            (values t (col-finish-agg krev ng cfg vcmp cnts isums r2 r3 rp0 rp1 rp2 mk-i mk-r mk-t dflt))))
+        (let ((ni (fx+ i 1)))
+          (col-join-probe-m sp i ic0 fc0 sc0 (colaggcfg-l1v cfg) (colaggcfg-n1 cfg) (colaggcfg-l2v cfg) (colaggcfg-n2 cfg) rcnt fail-fn
+            (col-agg-2is-lp ci0 ni n0 rcnt ng cap krev cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt ck0 cs1 cgid ismap cnts isums r2 r3 rp0 rp1 rp2)
+            (col-agg-2is-lp ci0 ni n0 rc2 ng cap krev cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt ck0 cs1 cgid ismap cnts isums r2 r3 rp0 rp1 rp2) (values t nil)
+            (let* ((gt0 (colaggcfg-g0t cfg)) (gt1 (colaggcfg-g1t cfg))
+                   (i0 (i64-vec-ref (colaggcfg-g0i cfg) (cond ((fx= gt0 0) i) ((fx= gt0 1) k1) (t k2))))
+                   (s1 (at (colaggcfg-g1s cfg) (cond ((fx= gt1 0) i) ((fx= gt1 1) k1) (t k2))))
+                   (n1s (string-length s1)) (b1 (if (fx> n1s 0) (byte s1 0) 0))
+                   (h (fxand (fxxor (fxshl i0 5) (fx+ b1 (fxshl n1s 2))) 255)) (cg (i32-vec-ref cgid h))
+                   (c1s (if (fx>= cg 0) (vec-ref cs1 h) ""))
+                   (hit (and (fx>= cg 0) (fx= (i64-vec-ref ck0 h) i0) (or (eq c1s s1) (and (fx= (string-length c1s) n1s) (string-eq-at c1s 0 s1))))))
+              (if hit
+                (col-agg-step-m cfg cg i k1 k2 cnts isums r2 r3
+                  (col-agg-2is-lp ci0 ni n0 rc2 ng cap krev cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt ck0 cs1 cgid ismap _cn _is _r2 _r3 rp0 rp1 rp2))
+                (let* ((in0 (get ismap i0)) (gid (if in0 (get-or in0 s1 -1) -1)))
+                  (if (fx>= gid 0)
+                    (col-agg-2is-lp ci0 i n0 rcnt ng cap krev cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt
+                                    (i64-vec-set ck0 h i0) (vec-set cs1 h s1) (i32-vec-set cgid h gid) ismap cnts isums r2 r3 rp0 rp1 rp2)
+                    (let ((in1 (put (if in0 in0 (map)) s1 ng)) (kr1 (cons (cons (list (funcall mk-i i0) (funcall mk-t s1)) ng) krev)) (gi (fx+ (fxshl ci0 9) i)))
+                      (if (fx< ng cap)
+                        (col-agg-2is-lp ci0 i n0 rcnt (fx+ ng 1) cap kr1 cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt
+                                        (i64-vec-set ck0 h i0) (vec-set cs1 h s1) (i32-vec-set cgid h ng) (put ismap i0 in1)
+                                        cnts isums r2 r3 (i64-vec-set rp0 ng gi) (i64-vec-set rp1 ng k1) (i64-vec-set rp2 ng k2))
+                        (let ((nc (fxshl cap 1)))
+                          (col-agg-2is-lp ci0 i n0 rcnt (fx+ ng 1) nc kr1 cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt
+                                          (i64-vec-set ck0 h i0) (vec-set cs1 h s1) (i32-vec-set cgid h ng) (put ismap i0 in1)
+                                          (col-grow-i cnts 0 cap (i64-vec-make nc 0)) (col-grow-i isums 0 cap (i64-vec-make nc 0))
+                                          (col-grow-f r2 0 cap (f64-vec-make nc 0.0)) (col-grow-f r3 0 cap (f64-vec-make nc 0.0))
+                                          (i64-vec-set (col-grow-i rp0 0 cap (i64-vec-make nc 0)) ng gi)
+                                          (i64-vec-set (col-grow-i rp1 0 cap (i64-vec-make nc 0)) ng k1)
+                                          (i64-vec-set (col-grow-i rp2 0 cap (i64-vec-make nc 0)) ng k2))))))))))))))
+
+  ;; Parsed aggregate specification result for ColBank GROUP BY setup (runs once per query).
+  (struct ColSpecRes (ok bool) (fm i64) (c1vc i64) (c2vc i64) (a1 i64) (a2 i64) (a3 i64) (kf f64)
+                     (r3op i64) (r3a i64) (r3b i64) (cds i32-vec) (sls i32-vec))
+
+  ;; Parses streamable AggSpecs into ColSpecRes (fm 0=cnt only, 1=cnt+i1, 2=cnt+i1+f2, 3=cnt+i1+ak4+r3, 4=r3 only).
+  (def- (col-parse-specs v) ((sp ColSpine) (specs (list (AggSpec v))) (ext (fn (v) (values i64 i64 f64 str)))
+                             (i i64) (fm i64) (c1vc i64) (c2vc i64) (a1 i64) (a2 i64) (a3 i64) (kf f64)
+                             (r3op i64) (r3a i64) (r3b i64) (cds !i32-vec) (sls !i32-vec)) -> ColSpecRes
+    (if (null specs)
+      (make-colspecres t fm c1vc c2vc a1 a2 a3 kf r3op r3a r3b cds sls)
+      (match (car specs)
+        ((AggSpec fn args dist)
+          (cond
+            (dist (make-colspecres nil 0 -1 -1 -1 -1 -1 0.0 0 -1 -1 cds sls))
+            ((fx= fn 1)
+             (col-parse-specs sp (cdr specs) ext (fx+ i 1) fm c1vc c2vc a1 a2 a3 kf r3op r3a r3b (i32-vec-set cds i 1) (i32-vec-set sls i 0)))
+            ((and (fx= fn 2) (pairp args) (null (cdr args)) (match (car args) ((BCol 0 _c _af) t) (_ nil)))
+             (col-parse-specs sp (cdr specs) ext (fx+ i 1) fm c1vc c2vc a1 a2 a3 kf r3op r3a r3b (i32-vec-set cds i 2) (i32-vec-set sls i 0)))
+            ((and (or (fx= fn 3) (fx= fn 4) (fx= fn 7)) (pairp args) (null (cdr args)))
+             (match (car args)
+               ((BCol 0 vc _af)
+                (bind (_tb _lc kd) (col-resolve-vc sp vc)
+                  (cond
+                    ((and (fx= kd 1) (or (fx< c1vc 0) (fx= c1vc vc)))
+                     (col-parse-specs sp (cdr specs) ext (fx+ i 1) (if (fx= fm 0) 1 fm) vc c2vc a1 a2 a3 kf r3op r3a r3b (i32-vec-set cds i fn) (i32-vec-set sls i 1)))
+                    ((and (fx= kd 2) (or (fx< c2vc 0) (fx= c2vc vc)) (fx<= fm 2))
+                     (col-parse-specs sp (cdr specs) ext (fx+ i 1) 2 c1vc vc a1 a2 a3 kf r3op r3a r3b (i32-vec-set cds i fn) (i32-vec-set sls i 2)))
+                    (t (make-colspecres nil 0 -1 -1 -1 -1 -1 0.0 0 -1 -1 cds sls)))))
+               ((BArith 3 (BArith 3 (BCol 0 x1 _a1) (BCol 0 x2 _a2)) (BArith 2 (BConst kv) (BCol 0 x3 _a3)))
+                (bind (kk _ki kvf _ks) (funcall ext kv)
+                  (if (and (fx= kk 2) (not (fx= fm 2)) (or (fx< a1 0) (and (fx= a1 x1) (fx= a2 x2) (fx= a3 x3) (f64= kf kvf))))
+                    (col-parse-specs sp (cdr specs) ext (fx+ i 1) 3 c1vc c2vc x1 x2 x3 kvf r3op r3a r3b (i32-vec-set cds i fn) (i32-vec-set sls i 2))
+                    (make-colspecres nil 0 -1 -1 -1 -1 -1 0.0 0 -1 -1 cds sls))))
+               ((BArith op (BCol 0 x1 _a1) (BCol 0 x2 _a2))
+                (if (and (fx>= op 1) (fx<= op 3) (not (fx= fm 2)) (or (fx= r3op 0) (and (fx= r3op op) (fx= r3a x1) (fx= r3b x2))))
+                  (col-parse-specs sp (cdr specs) ext (fx+ i 1) (if (fx= fm 3) 3 4) c1vc c2vc a1 a2 a3 kf op x1 x2 (i32-vec-set cds i fn) (i32-vec-set sls i 3))
+                  (make-colspecres nil 0 -1 -1 -1 -1 -1 0.0 0 -1 -1 cds sls)))
+               (_ (make-colspecres nil 0 -1 -1 -1 -1 -1 0.0 0 -1 -1 cds sls))))
+            (t (make-colspecres nil 0 -1 -1 -1 -1 -1 0.0 0 -1 -1 cds sls)))))))
+
+  ;; True when any aggregate spec uses slot 3 with SUM (fn == 3), requiring integer preservation on int op int.
+  (def- col-has-s3-sum? ((cds i32-vec) (sls i32-vec) (i i64) (ns i64)) -> bool
+    (cond ((fx>= i ns) nil)
+          ((and (fx= (i32-vec-ref sls i) 3) (fx= (i32-vec-ref cds i) 3)) t)
+          (t (col-has-s3-sum? cds sls (fx+ i 1) ns))))
+
+  ;; Copies i32-vec[0..n) into a fresh !i32-vec.
+  (def- col-copy-i32 ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst (col-copy-i32 src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+
+  ;; Rewrites slot 3 -> slot 1 in sls when standalone int-op-int uses exact i64 accumulator (fm == 5).
+  (def- col-s3-to-s1 ((sls !i32-vec) (i i64) (ns i64)) -> i32-vec
+    (if (fx>= i ns) sls (col-s3-to-s1 (if (fx= (i32-vec-ref sls i) 3) (i32-vec-set sls i 1) sls) (fx+ i 1) ns)))
+
+  ;; Unboxed single-table ungrouped MIN/MAX scan tracking winning global slot (matches SQLite bare-column row semantics!).
+  (def- col-mm-i-ch ((iv i64-vec) (base i64) (i i64) (n i64) (got bool) (mn i64) (mni i64) (mx i64) (mxi i64)) -> (values bool i64 i64 i64 i64)
+    (if (fx>= i n) (values got mn mni mx mxi)
+      (let ((x (i64-vec-ref iv i)) (g (fx+ base i)))
+        (if (not got) (col-mm-i-ch iv base (fx+ i 1) n t x g x g) (col-mm-i-ch iv base (fx+ i 1) n t (if (fx< x mn) x mn) (if (fx< x mn) g mni) (if (fx> x mx) x mx) (if (fx> x mx) g mxi))))))
+  (def- col-mm-i-chs ((chs (pvec ColChunk)) (ci i64) (nch i64) (c i64) (got bool) (mn i64) (mni i64) (mx i64) (mxi i64)) -> (values bool i64 i64 i64 i64)
+    (if (fx>= ci nch) (values got mn mni mx mxi)
+      (let ((ch (pvec-ref chs ci))) (bind (g1 n1 ni1 x1 xi1) (col-mm-i-ch (at (colchunk-icols ch) c) (fxshl ci 9) 0 (colchunk-nlen ch) got mn mni mx mxi) (col-mm-i-chs chs (fx+ ci 1) nch c g1 n1 ni1 x1 xi1)))))
+  (def- col-mm-f-ch ((fv f64-vec) (base i64) (i i64) (n i64) (got bool) (mn f64) (mni i64) (mx f64) (mxi i64)) -> (values bool f64 i64 f64 i64)
+    (if (fx>= i n) (values got mn mni mx mxi)
+      (let ((x (f64-vec-ref fv i)) (g (fx+ base i)))
+        (if (not got) (col-mm-f-ch fv base (fx+ i 1) n t x g x g) (col-mm-f-ch fv base (fx+ i 1) n t (if (f64< x mn) x mn) (if (f64< x mn) g mni) (if (f64> x mx) x mx) (if (f64> x mx) g mxi))))))
+  (def- col-mm-f-chs ((chs (pvec ColChunk)) (ci i64) (nch i64) (c i64) (got bool) (mn f64) (mni i64) (mx f64) (mxi i64)) -> (values bool f64 i64 f64 i64)
+    (if (fx>= ci nch) (values got mn mni mx mxi)
+      (let ((ch (pvec-ref chs ci))) (bind (g1 n1 ni1 x1 xi1) (col-mm-f-ch (at (colchunk-fcols ch) c) (fxshl ci 9) 0 (colchunk-nlen ch) got mn mni mx mxi) (col-mm-f-chs chs (fx+ ci 1) nch c g1 n1 ni1 x1 xi1)))))
+  (def- (col-mm-emit v) ((ks i32-vec) (chs (pvec ColChunk)) (rep i64) (w0 i64) (has2 bool) (v0 v) (v1 v)
+                         (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (values bool (list (vec v)))
+    (let* ((ch (pvec-ref chs (fxshr rep 9))) ((d0 (!vec v)) (col-mat-into ks ch (fxand rep 511) 0 w0 0 mk-i mk-r mk-t (vec-make (fx+ w0 (if has2 2 1)) dflt)))
+           ((d1 (!vec v)) (vec-set d0 w0 v0)) ((d2 (!vec v)) (if has2 (vec-set d1 (fx+ w0 1) v1) d1))) (values t (list d2))))
+
+  ;; Fast ungrouped MIN/MAX on one ColBank column (1..2 specs; materializes exact winning row for SQLite bare-column parity!).
+  (def- (col-try-minmax v) ((sp ColSpine) (specs (list (AggSpec v))) (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (values bool (list (vec v)))
+    (if (or (not (fx= (colspine-nj sp) 0)) (null specs) (and (pairp (cdr specs)) (pairp (cddr specs)))) (values nil nil)
+      (let* ((has2 (pairp (cdr specs)))
+             (f0 (match (car specs) ((AggSpec fn (cons (BCol 0 c _a) nil) nil) (if (or (fx= fn 5) (fx= fn 6)) (cons fn c) nil)) (_ nil)))
+             (f1 (if (not has2) (cons 0 -1) (match (cadr specs) ((AggSpec fn (cons (BCol 0 c _a) nil) nil) (if (or (fx= fn 5) (fx= fn 6)) (cons fn c) nil)) (_ nil)))))
+        (if (or (null f0) (null f1) (and has2 (not (fx= (cdr f0) (cdr f1))))) (values nil nil)
+          (let* ((c (cdr f0)) (cb0 (colspine-cb0 sp)) (ks (colbank-kinds cb0)) (kd (i32-vec-ref ks c))
+                 (chs (colbank-chunks cb0)) (nch (pvec-len chs)) (w0 (colspine-w0 sp)) (lfn (car (if has2 f1 f0))))
+            (cond
+              ((or (colspine-has-p0 sp) (fx> (colbank-nlen cb0) (colspine-maxr sp))) (values nil nil))
+              ((fx= kd 1)
+               (bind (got mn mni mx mxi) (col-mm-i-chs chs 0 nch c nil 0 0 0 0)
+                 (if (not got) (values nil nil)
+                   (col-mm-emit ks chs (if (fx= lfn 5) mni mxi) w0 has2 (funcall mk-i (if (fx= (car f0) 5) mn mx)) (if has2 (funcall mk-i (if (fx= (car f1) 5) mn mx)) dflt) mk-i mk-r mk-t dflt))))
+              ((fx= kd 2)
+               (bind (got mn mni mx mxi) (col-mm-f-chs chs 0 nch c nil 0.0 0 0.0 0)
+                 (if (not got) (values nil nil)
+                   (col-mm-emit ks chs (if (fx= lfn 5) mni mxi) w0 has2 (funcall mk-r (if (fx= (car f0) 5) mn mx)) (if has2 (funcall mk-r (if (fx= (car f1) 5) mn mx)) dflt) mk-i mk-r mk-t dflt))))
+              (t (values nil nil))))))))
+
+  ;; Copies row[0..w) into dst[0..w) for O(1) ungrouped COUNT(*) representative materialization without tail flush.
+  (def- (col-copy-rep v) ((src (vec v)) (k i64) (w i64) (dst (!vec v))) -> (!vec v)
+    (if (fx>= k w) dst (col-copy-rep src (fx+ k 1) w (vec-set dst k (at src k)))))
+
+  ;; Attempts zero-boxing ColBank streaming aggregation: ungrouped (0-key, incl. O(1) COUNT(*) & MIN/MAX), 1-key i64/str, or 2-key (str/i64,str).
+  (def (col-try-agg v n) ((src (Src v)) (sc (Schema v n)) (gb (list (BExpr v))) (specs (list (AggSpec v))) (maxr i64)
+                          (ext (fn (v) (values i64 i64 f64 str))) (fail-fn (fn (str) bool)) (vcmp (fn (v v) i64))
+                          (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (values bool (list (vec v)))
+    (let ((ns (length specs)))
+      (cond
+        ((or (and (pairp gb) (pairp (cdr gb)) (pairp (cddr gb))) (fx= ns 0) (fx> ns 16)) (values nil nil))
+        ((and (null gb) (fx= ns 1) (match (car specs) ((AggSpec 1 _a nil) t) (_ nil)) (match src ((SrcTable _nm nil _c _a) t) (_ nil)))
+         (let* ((tb (find-table sc (match src ((SrcTable nm _l _c _a) nm) (_ "")))) (rs (table-rows tb)) (lv (table-live tb)) (w0 (vec-len (table-cols tb))))
+           (if (and (fx> lv 0) (fx<= lv maxr) (table-sorted-ok? tb) (fx= lv (rs-len rs)))
+             (values t (list (vec-set (col-copy-rep (rs-ref rs 0) 0 w0 (vec-make (fx+ w0 1) dflt)) w0 (funcall mk-i lv))))
+             (values nil nil))))
+        (t
+         (bind (sok sp) (col-prepare-spine src sc maxr ext)
+          (if (or (not sok) (null sp)) (values nil nil)
+            (bind (mmok mmrows) (if (null gb) (col-try-minmax sp specs mk-i mk-r mk-t dflt) (values nil nil))
+              (if mmok (values t mmrows)
+                (let* ((is0 (null gb))
+                   (is2 (and (pairp gb) (pairp (cdr gb))))
+                   (g0vc (if is0 -1 (match (car gb) ((BCol 0 c _af) c) (_ -1))))
+                   (g1vc (if is2 (match (cadr gb) ((BCol 0 c _af) c) (_ -1)) -1)))
+              (bind (g0t g0l g0k) (if is0 (values 0 0 0) (col-resolve-vc sp g0vc))
+                (bind (g1t g1l g1k) (if is2 (col-resolve-vc sp g1vc) (values 0 0 0))
+                  (let ((gk-ok (cond (is0 t) (is2 (and (or (fx= g0k 1) (fx= g0k 3)) (fx= g1k 3))) (t (or (fx= g0k 1) (fx= g0k 3))))))
+                    (if (not gk-ok) (values nil nil)
+                      (let* ((sr (col-parse-specs sp specs ext 0 0 -1 -1 -1 -1 -1 0.0 0 -1 -1 (i32-vec-make ns 0) (i32-vec-make ns 0)))
+                             (pok (colspecres-ok sr)) (fm0 (colspecres-fm sr)) (c1vc (colspecres-c1vc sr)) (c2vc (colspecres-c2vc sr))
+                             (a1 (colspecres-a1 sr)) (a2 (colspecres-a2 sr)) (a3 (colspecres-a3 sr)) (kf (colspecres-kf sr))
+                             (r3op (colspecres-r3op sr)) (r3a (colspecres-r3a sr)) (r3b (colspecres-r3b sr))
+                             (cds (colspecres-cds sr)) (sls0 (colspecres-sls sr)))
+                        (if (or (not pok) (and (fx= fm0 3) (or (fx< a1 0) (fx= r3op 0))) (and (fx= fm0 4) (fx= r3op 0))) (values nil nil)
+                          (bind (c1t c1l c1k) (if (fx>= c1vc 0) (col-resolve-vc sp c1vc) (values -1 0 1))
+                            (bind (c2t c2l c2k) (if (fx= fm0 2) (col-resolve-vc sp c2vc) (values 0 0 2))
+                              (bind (atb al ak) (if (fx= fm0 3) (col-resolve-vc sp a1) (values 0 0 1))
+                                (bind (btb bl bk) (if (fx= fm0 3) (col-resolve-vc sp a2) (values 0 0 1))
+                                  (bind (ctb cl ck) (if (fx= fm0 3) (col-resolve-vc sp a3) (values 0 0 1))
+                                    (bind (r3at r3al r3ak) (if (fx>= fm0 3) (col-resolve-vc sp r3a) (values 0 0 1))
+                                      (bind (r3bt r3bl r3bk) (if (fx>= fm0 3) (col-resolve-vc sp r3b) (values 0 0 1))
+                                        (let* ((exact-i3 (and (fx= fm0 4) (fx< c1t 0) (fx= r3ak 1) (fx= r3bk 1)))
+                                               (fm (if exact-i3 5 fm0))
+                                               (sls (if exact-i3 (col-s3-to-s1 (col-copy-i32 sls0 0 ns (i32-vec-make ns 0)) 0 ns) sls0)))
+                                          (if (or (and (fx>= c1t 0) (not (fx= c1k 1))) (and (fx= fm0 2) (not (fx= c2k 2)))
+                                                  (and (fx= fm0 3) (or (fx< ak 1) (fx> ak 2) (fx< bk 1) (fx> bk 2) (fx< ck 1) (fx> ck 2)))
+                                                  (and (fx>= fm0 3) (or (fx< r3ak 1) (fx> r3ak 2) (fx< r3bk 1) (fx> r3bk 2)
+                                                                        (and (not exact-i3) (fx= r3ak 1) (fx= r3bk 1) (col-has-s3-sum? cds sls 0 ns)))))
+                                            (values nil nil)
+                                            (let* ((cb0 (colspine-cb0 sp)) (ch0 (pvec-ref (colbank-chunks cb0) 0)) (n0 (colchunk-nlen ch0)) (nj (colspine-nj sp))
+                                                   (ei (i64-vec-make 0 0)) (ef (f64-vec-make 0 0.0)) (es (vec))
+                                                   (l1v (if (fx>= nj 1) (at (colchunk-icols ch0) (colspine-lk1 sp)) ei))
+                                                   (n1 (if (fx>= nj 1) (colchunk-nlen (colspine-ch1 sp)) 0))
+                                                   (l2v (if (fx>= nj 2) (at (colchunk-icols ch0) (colspine-lk2 sp)) ei))
+                                                   (n2 (if (fx>= nj 2) (colchunk-nlen (colspine-ch2 sp)) 0))
+                                                   (lcs (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
+                                                          (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 11 0)
+                                                            0 g0l) 1 g1l) 2 c1l) 3 c2l) 4 al) 5 bl) 6 cl) 7 r3al) 8 r3bl) 9 g0k) 10 (if is2 1 0)))
+                                                   (cfg (make-colaggcfg sp fm ns cds sls lcs l1v n1 l2v n2
+                                                                        g0t (if (fx= g0k 1) (col-get-iv sp ch0 g0t g0l) ei) (if (fx= g0k 3) (col-get-sv sp ch0 g0t g0l) es)
+                                                                        g1t (if is2 (col-get-sv sp ch0 g1t g1l) es)
+                                                                        c1t (if (fx>= c1t 0) (col-get-iv sp ch0 c1t c1l) ei) c2t (if (fx= fm 2) (col-get-fv sp ch0 c2t c2l) ef)
+                                                                        atb ak (if (and (fx= fm 3) (fx= ak 1)) (col-get-iv sp ch0 atb al) ei) (if (and (fx= fm 3) (fx= ak 2)) (col-get-fv sp ch0 atb al) ef)
+                                                                        btb bk (if (and (fx= fm 3) (fx= bk 1)) (col-get-iv sp ch0 btb bl) ei) (if (and (fx= fm 3) (fx= bk 2)) (col-get-fv sp ch0 btb bl) ef)
+                                                                        ctb ck (if (and (fx= fm 3) (fx= ck 1)) (col-get-iv sp ch0 ctb cl) ei) (if (and (fx= fm 3) (fx= ck 2)) (col-get-fv sp ch0 ctb cl) ef) kf
+                                                                        (and (fx= fm 3) (fx= r3op 3) (fx= r3a a1) (fx= r3b a2)) r3op
+                                                                        r3at r3ak (if (and (fx>= fm 3) (fx= r3ak 1)) (col-get-iv sp ch0 r3at r3al) ei) (if (and (fx>= fm 3) (fx= r3ak 2)) (col-get-fv sp ch0 r3at r3al) ef)
+                                                                        r3bt r3bk (if (and (fx>= fm 3) (fx= r3bk 1)) (col-get-iv sp ch0 r3bt r3bl) ei) (if (and (fx>= fm 3) (fx= r3bk 2)) (col-get-fv sp ch0 r3bt r3bl) ef)))
+                                                   (cap 64) (ic0 (colchunk-icols ch0)) (fc0 (colchunk-fcols ch0)) (sc0 (colchunk-scols ch0)))
+                                              (cond
+                                                ((and is0 (fx= fm 0) (fx= nj 0) (not (colspine-has-p0 sp)))
+                                                 (let ((ntot (colbank-nlen cb0)))
+                                                   (if (fx> ntot (colspine-maxr sp)) (progn (funcall fail-fn "row limit exceeded") (values t nil))
+                                                     (values t (col-emit-groups (list (cons nil 0)) cfg (i64-vec-make 1 ntot) (i64-vec-make 1 0)
+                                                                                (f64-vec-make 1 0.0) (f64-vec-make 1 0.0) (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0)
+                                                                                mk-i mk-r mk-t dflt nil)))))
+                                                (is0
+                                                 (col-agg-0-lp 0 0 n0 0 nil cfg ic0 fc0 sc0 fail-fn mk-i mk-r mk-t dflt
+                                                               (i64-vec-make 1 0) (i64-vec-make 1 0) (f64-vec-make 1 0.0) (f64-vec-make 1 0.0)
+                                                               (i64-vec-make 1 0) (i64-vec-make 1 0) (i64-vec-make 1 0)))
+                                                ((and (not is2) (fx= g0k 1))
+                                                 (col-agg-1i-lp 0 0 n0 0 0 cap nil cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt
+                                                                (i32-vec-make 1024 -1) (i64-vec-make cap 0) (i64-vec-make cap 0) (f64-vec-make cap 0.0) (f64-vec-make cap 0.0)
+                                                                (i64-vec-make cap 0) (i64-vec-make cap 0) (i64-vec-make cap 0)))
+                                                ((fx= g0k 3)
+                                                 (col-agg-2ss-lp is2 0 0 n0 0 0 cap nil cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt
+                                                                 (vec-make 256 "") (vec-make 256 "") (i32-vec-make 256 -1) (map)
+                                                                 (i64-vec-make cap 0) (i64-vec-make cap 0) (f64-vec-make cap 0.0) (f64-vec-make cap 0.0)
+                                                                 (i64-vec-make cap 0) (i64-vec-make cap 0) (i64-vec-make cap 0)))
+                                                (t (col-agg-2is-lp 0 0 n0 0 0 cap nil cfg ic0 fc0 sc0 fail-fn vcmp mk-i mk-r mk-t dflt
+                                                                   (i64-vec-make 256 0) (vec-make 256 "") (i32-vec-make 256 -1) (map)
+                                                                   (i64-vec-make cap 0) (i64-vec-make cap 0) (f64-vec-make cap 0.0) (f64-vec-make cap 0.0)
+                                                                   (i64-vec-make cap 0) (i64-vec-make cap 0) (i64-vec-make cap 0))))))))))))))))))))))))))))))

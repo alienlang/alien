@@ -49,13 +49,9 @@
 
   ;; Bitmap of values vs[i..n) from bit 2i: 0 null, 1 present, 2 false (bool) or a half-integer f64, 3 true.
   (def- bitmap ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let ((c (match (at vs i)
-                 (dbt/DbNull 0)
-                 ((dbt/DbBool b) (if b 3 2))
-                 ((dbt/DbReal r) (if (fx= (half-int r) -1152921504606846976) 1 2))
-                 (_ 1))))
+    (if (fx>= i n) acc
+      (let ((c (match (at vs i) (dbt/DbNull 0) ((dbt/DbBool b) (if b 3 2))
+                 ((dbt/DbReal r) (if (fx= (half-int r) -1152921504606846976) 1 2)) (_ 1))))
         (bitmap vs (fx+ i 1) n (fxor acc (fxshl c (fx* i 2)))))))
 
   ;; Append the low nb bytes of x, little-endian.
@@ -66,57 +62,38 @@
   (def- push-uv ((sb !strbuf) (v i64)) -> !strbuf
     (if (fx< v 128) (strbuf-push-byte! sb v) (push-uv (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7))))
 
-  ;; Append fixnum x: first byte sign bit 0, 6 magnitude bits and continuation bit 7, then push-uv groups; the
-  ;; magnitude of a negative x is -(x + 1), so the whole fixnum range encodes without overflow.
+  ;; Append fixnum x: first byte sign bit 0, 6 magnitude bits and continuation bit 7, then push-uv groups.
   (def- push-iv ((sb !strbuf) (x i64)) -> !strbuf
-    (let* ((neg (fx< x 0))
-           (v (if neg (fx- -1 x) x))
-           (b0 (fxor (if neg 1 0) (fxshl (fxand v 63) 1))))
+    (let* ((neg (fx< x 0)) (v (if neg (fx- -1 x) x)) (b0 (fxor (if neg 1 0) (fxshl (fxand v 63) 1))))
       (if (fx< v 64) (strbuf-push-byte! sb b0) (push-uv (strbuf-push-byte! sb (fxor b0 128)) (fxshr v 6)))))
 
   ;; Append the present non-bool values of vs[i..n).
   (def- enc-vals ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
+    (if (fx>= i n) sb
       (match (at vs i)
         ((dbt/DbInt x) (enc-vals (push-iv sb x) vs (fx+ i 1) n))
-        ((dbt/DbReal r)
-         (let ((h2 (half-int r)))
-           (enc-vals (if (fx= h2 -1152921504606846976) (strbuf-push-f64! sb r) (push-iv sb h2)) vs (fx+ i 1) n)))
+        ((dbt/DbReal r) (let ((h2 (half-int r))) (enc-vals (if (fx= h2 -1152921504606846976) (strbuf-push-f64! sb r) (push-iv sb h2)) vs (fx+ i 1) n)))
         ((dbt/DbText s) (enc-vals (strbuf-push-str! (push-uv sb (len s)) s) vs (fx+ i 1) n))
         ((dbt/DbBytes s) (enc-vals (strbuf-push-str! (push-uv sb (len s)) s) vs (fx+ i 1) n))
         (_ (enc-vals sb vs (fx+ i 1) n)))))
 
   ;; Compact encoding of the row values vs (already checked against the schema; returns "" if > 20 columns).
   (def inl-encode ((vs (vec dbt/DbVal))) -> str
-    (let ((n (len vs)))
-      (if (fx> n 20) "" (strbuf-to-str (enc-vals (push-le (strbuf-new 64) (bitmap vs 0 n 0) (fxshr (fx+ n 3) 2)) vs 0 n)))))
+    (let ((n (len vs))) (if (fx> n 20) "" (strbuf-to-str (enc-vals (push-le (strbuf-new 64) (bitmap vs 0 n 0) (fxshr (fx+ n 3) 2)) vs 0 n)))))
 
-  ;; inl-encode that also checks every value against its column type in the bitmap pass (packed 3-bit codes: 1 i64,
-  ;; 2 finite f64, 3 str, 4 bool, 5 jsonb; null fits any column), returning "" at the first mismatch.
+  ;; inl-encode that also checks every value against its column type in the bitmap pass, returning "" on mismatch.
   (def inl-encode-typed ((vs (vec dbt/DbVal)) (types i64)) -> str
     (let ((n (len vs)))
-      (if (fx> n 20)
-        ""
-        (let ((bm (bitmap-typed vs types 0 n 0)))
-          (if (fx< bm 0) "" (strbuf-to-str (enc-vals (push-le (strbuf-new 64) bm (fxshr (fx+ n 3) 2)) vs 0 n)))))))
+      (if (fx> n 20) "" (let ((bm (bitmap-typed vs types 0 n 0))) (if (fx< bm 0) "" (strbuf-to-str (enc-vals (push-le (strbuf-new 64) bm (fxshr (fx+ n 3) 2)) vs 0 n)))))))
 
   ;; bitmap of vs[i..n), or -1 when a value does not fit its column's type code.
   (def- bitmap-typed ((vs (vec dbt/DbVal)) (types i64) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
+    (if (fx>= i n) acc
       (let* ((tc (col-type types i))
              (c (match (at vs i)
-                  (dbt/DbNull 0)
-                  ((dbt/DbBool b) (cond ((not (fx= tc 4)) -1) (b 3) (t 2)))
-                  ((dbt/DbReal r)
-                   (cond
-                     ((not (and (fx= tc 2) (f64= r r) (f64= (f64- r r) 0.0))) -1)
-                     ((fx= (half-int r) -1152921504606846976) 1)
-                     (t 2)))
-                  ((dbt/DbInt _) (if (fx= tc 1) 1 -1))
-                  ((dbt/DbText _) (if (fx= tc 3) 1 -1))
-                  ((dbt/DbBytes _) (if (fx= tc 5) 1 -1)))))
+                  (dbt/DbNull 0) ((dbt/DbBool b) (cond ((not (fx= tc 4)) -1) (b 3) (t 2)))
+                  ((dbt/DbReal r) (cond ((not (and (fx= tc 2) (f64= r r) (f64= (f64- r r) 0.0))) -1) ((fx= (half-int r) -1152921504606846976) 1) (t 2)))
+                  ((dbt/DbInt _) (if (fx= tc 1) 1 -1)) ((dbt/DbText _) (if (fx= tc 3) 1 -1)) ((dbt/DbBytes _) (if (fx= tc 5) 1 -1)))))
         (if (fx< c 0) -1 (bitmap-typed vs types (fx+ i 1) n (fxor acc (fxshl c (fx* i 2))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -128,41 +105,30 @@
     `(and (or (f64> ,r -1.7976931348623157e308) (f64= ,r -1.7976931348623157e308))
           (or (f64< ,r 1.7976931348623157e308) (f64= ,r 1.7976931348623157e308))))
 
-  ;; The LEB128 groups of v >= 0 (continuation bit 7) packed little-endian from bit sh of acc; the byte count of the
-  ;; whole packed varint is (sh / 8) + 1 at the end, so push-packed can store it with a few wide appends.
+  ;; The LEB128 groups of v >= 0 (continuation bit 7) packed little-endian from bit sh of acc.
   (def- pack-uv ((v i64) (acc i64) (sh i64) (sb !strbuf)) -> !strbuf
-    (if (fx< v 128)
-      (push-packed sb (fxor acc (fxshl v sh)) (fx+ (fxshr sh 3) 1))
+    (if (fx< v 128) (push-packed sb (fxor acc (fxshl v sh)) (fx+ (fxshr sh 3) 1))
       (pack-uv (fxshr v 7) (fxor acc (fxshl (fxor (fxand v 127) 128) sh)) (fx+ sh 8) sb)))
 
   ;; Append the low nb (1..7) bytes of w, little-endian, with at most three wide appends.
   (def- push-packed ((sb !strbuf) (w i64) (nb i64)) -> !strbuf
-    (cond
-      ((fx= nb 1) (strbuf-push-byte! sb w))
-      ((fx= nb 2) (strbuf-push-u16! sb w))
-      ((fx= nb 3) (strbuf-push-byte! (strbuf-push-u16! sb (fxand w 65535)) (fxshr w 16)))
-      ((fx= nb 4) (strbuf-push-u32! sb w))
-      ((fx= nb 7) (strbuf-push-u56! sb w))
-      (t (push-le (strbuf-push-u32! sb (fxand w 4294967295)) (fxshr w 32) (fx- nb 4)))))
+    (cond ((fx= nb 1) (strbuf-push-byte! sb w)) ((fx= nb 2) (strbuf-push-u16! sb w))
+          ((fx= nb 3) (strbuf-push-byte! (strbuf-push-u16! sb (fxand w 65535)) (fxshr w 16)))
+          ((fx= nb 4) (strbuf-push-u32! sb w)) ((fx= nb 7) (strbuf-push-u56! sb w))
+          (t (push-le (strbuf-push-u32! sb (fxand w 4294967295)) (fxshr w 32) (fx- nb 4)))))
 
   ;; push-iv through inline 1..2-byte fast paths and packed words below 2^48, else push-iv.
   (def- push-iv-fast ((sb !strbuf) (x i64)) -> !strbuf
-    (let* ((neg (fx< x 0))
-           (v (if neg (fx- -1 x) x))
-           (b0 (fxor (if neg 1 0) (fxshl (fxand v 63) 1))))
-      (cond
-        ((fx< v 64) (strbuf-push-byte! sb b0))
-        ((fx< v 8192) (strbuf-push-u16! sb (fxor (fxor b0 128) (fxshl (fxshr v 6) 8))))
-        ((fx< v 281474976710656) (pack-uv (fxshr v 6) (fxor b0 128) 8 sb))
-        (t (push-iv sb x)))))
+    (let* ((neg (fx< x 0)) (v (if neg (fx- -1 x) x)) (b0 (fxor (if neg 1 0) (fxshl (fxand v 63) 1))))
+      (cond ((fx< v 64) (strbuf-push-byte! sb b0))
+            ((fx< v 8192) (strbuf-push-u16! sb (fxor (fxor b0 128) (fxshl (fxshr v 6) 8))))
+            ((fx< v 281474976710656) (pack-uv (fxshr v 6) (fxor b0 128) 8 sb))
+            (t (push-iv sb x)))))
 
   ;; Append 0..6 zero padding bytes to sb using wide u32/u16/byte stores (1-2 calls instead of loop).
   (def- push-zeros ((sb !strbuf) (pad i64)) -> !strbuf
-    (cond
-      ((fx<= pad 0) sb)
-      ((fx>= pad 4) (push-zeros (strbuf-push-u32! sb 0) (fx- pad 4)))
-      ((fx>= pad 2) (push-zeros (strbuf-push-u16! sb 0) (fx- pad 2)))
-      (t (strbuf-push-byte! sb 0))))
+    (cond ((fx<= pad 0) sb) ((fx>= pad 4) (push-zeros (strbuf-push-u32! sb 0) (fx- pad 4)))
+          ((fx>= pad 2) (push-zeros (strbuf-push-u16! sb 0) (fx- pad 2))) (t (strbuf-push-byte! sb 0))))
 
   ;; End a failed batch row that started at byte o of sb: zero bytes up to a row length of 1 modulo 7, which no
   ;; encoded row has (each takes 7 k bytes), so the batch reads as failed.
@@ -211,61 +177,96 @@
                           vs types (fxor nxt (fxshl 1 (fx+ sh 10))) o))
                (fail-row sb o))))))))
 
-  ;; Append the batch rows rows[i..n) to sb (enc-row each), stopping at the first row that fails (division-free mod 7).
+  ;; Inline 1..4-byte signed varint packer macro -> (values packed-bytes nbytes); nbytes=0 for >= 2^27.
+  (defmacro pack-iv4-m (x)
+    `(let* ((_x ,x) (_neg (fx< _x 0)) (_v (if _neg (fx- -1 _x) _x)) (_b0 (fxor (if _neg 1 0) (fxshl (fxand _v 63) 1))))
+       (cond ((fx< _v 64) (values _b0 1))
+             ((fx< _v 8192) (values (fxor (fxor _b0 128) (fxshl (fxshr _v 6) 8)) 2))
+             ((fx< _v 1048576) (values (fxor (fxor _b0 128) (fxor (fxshl (fxor (fxand (fxshr _v 6) 127) 128) 8) (fxshl (fxshr _v 13) 16))) 3))
+             ((fx< _v 134217728)
+              (values (fxor (fxor _b0 128) (fxor (fxshl (fxor (fxand (fxshr _v 6) 127) 128) 8)
+                        (fxor (fxshl (fxor (fxand (fxshr _v 13) 127) 128) 16) (fxshl (fxshr _v 20) 24)))) 4))
+             (t (values 0 0)))))
+
+  ;; Appends nb (0..5) low bytes of val at byte offset pos into 112-bit register pair (lo56, hi56).
+  (defmacro pack-put-m (lo hi pos val nb)
+    `(let* ((_p ,pos) (_v ,val) (_n ,nb) (_np (fx+ _p _n)))
+       (cond ((fx= _n 0) (values ,lo ,hi _p))
+             ((fx<= _np 7) (values (fxor ,lo (fxshl _v (fxshl _p 3))) ,hi _np))
+             ((fx>= _p 7) (values ,lo (fxor ,hi (fxshl _v (fxshl (fx- _p 7) 3))) _np))
+             (t (let ((_sh (fxshl _p 3)))
+                  (values (fxor ,lo (fxand (fxshl _v _sh) 72057594037927935)) (fxor ,hi (fxshr _v (fx- 56 _sh))) _np))))))
+
+  ;; Single-copy register-packing loop for 4-col k<=2 rows (packs all 4 cols into lo56/hi56, then 1..2x strbuf-push-u56!).
+  (def- enc-row-4-lp ((sb !strbuf) (vs (vec dbt/DbVal)) (types i64) (i i64) (lo i64) (hi i64) (pos i64) (bm i64) (o i64)) -> !strbuf
+    (if (fx>= i 4)
+      (if (fx<= pos 5) (strbuf-push-u56! sb (fxor lo (fxor (fxshl bm 40) (fxshl 1 48))))
+        (strbuf-push-u56! (strbuf-push-u56! sb lo) (fxor hi (fxor (fxshl bm 40) (fxshl 2 48)))))
+      (let ((tc (col-type types i)) (sh2 (fxshl i 1)) (ni (fx+ i 1)))
+        (match (at vs i)
+          (dbt/DbNull (enc-row-4-lp sb vs types ni lo hi pos bm o))
+          ((dbt/DbBool b)
+           (if (fx= tc 4) (enc-row-4-lp sb vs types ni lo hi pos (fxor bm (fxshl (if b 3 2) sh2)) o) (enc-row sb vs types 128 o)))
+          ((dbt/DbInt x)
+           (if (not (fx= tc 1)) (enc-row sb vs types 128 o)
+             (bind (w nb) (pack-iv4-m x)
+               (if (or (fx= nb 0) (fx> (fx+ pos nb) 12)) (enc-row sb vs types 128 o)
+                 (bind (l1 h1 p1) (pack-put-m lo hi pos w nb) (enc-row-4-lp sb vs types ni l1 h1 p1 (fxor bm (fxshl 1 sh2)) o))))))
+          ((dbt/DbReal x)
+           (if (not (and (fx= tc 2) (finite-p x))) (enc-row sb vs types 128 o)
+             (let ((h2 (half-int x)))
+               (if (fx= h2 (HM60)) (enc-row sb vs types 128 o)
+                 (bind (w nb) (pack-iv4-m h2)
+                   (if (or (fx= nb 0) (fx> (fx+ pos nb) 12)) (enc-row sb vs types 128 o)
+                     (bind (l1 h1 p1) (pack-put-m lo hi pos w nb) (enc-row-4-lp sb vs types ni l1 h1 p1 (fxor bm (fxshl 2 sh2)) o))))))))
+          ((dbt/DbText x)
+           (if (not (fx= tc 3)) (enc-row sb vs types 128 o)
+             (let ((xl (string-length x)))
+               (if (or (fx> xl 4) (fx> (fx+ pos (fx+ xl 1)) 12)) (enc-row sb vs types 128 o)
+                 (let ((w (cond ((fx= xl 0) 0) ((fx= xl 1) (fxor 1 (fxshl (byte x 0) 8)))
+                                ((fx= xl 2) (fxor 2 (fxor (fxshl (byte x 0) 8) (fxshl (byte x 1) 16))))
+                                ((fx= xl 3) (fxor 3 (fxor (fxshl (byte x 0) 8) (fxor (fxshl (byte x 1) 16) (fxshl (byte x 2) 24)))))
+                                (t (fxor 4 (fxshl (bytes-u32-at x 0) 8))))))
+                   (bind (l1 h1 p1) (pack-put-m lo hi pos w (fx+ xl 1)) (enc-row-4-lp sb vs types ni l1 h1 p1 (fxor bm (fxshl 1 sh2)) o)))))))
+          (_ (enc-row sb vs types 128 o))))))
+
+  ;; Append the batch rows rows[i..n) to sb (enc-row-4-lp fast path on 4-col schemas, else enc-row), stopping on first failure.
   (def- batch-enc ((sb !strbuf) (rows (vec dbt/DbRow)) (types i64) (ncols i64) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let* ((vs (dbt/dbrow-vals (at rows i)))
-             (o (strbuf-len sb))
-             ((s1 !strbuf) (if (fx= (len vs) ncols)
-                             (enc-row sb vs types (fxshl ncols 5) o)
-                             (fail-row sb o)))
+    (if (fx>= i n) sb
+      (let* ((vs (dbt/dbrow-vals (at rows i))) (o (strbuf-len sb))
+             ((s1 !strbuf) (cond ((not (fx= (len vs) ncols)) (fail-row sb o))
+                                 ((fx= ncols 4) (enc-row-4-lp sb vs types 0 0 0 0 0 o))
+                                 (t (enc-row sb vs types (fxshl ncols 5) o))))
              (dl (fx- (strbuf-len s1) o)))
         (if (and (fx>= dl 7) (fx<= dl 70) (fx= (fx* (fxshr (fx* dl 37) 8) 7) dl))
-          (batch-enc s1 rows types ncols (fx+ i 1) n)
-          s1))))
+          (batch-enc s1 rows types ncols (fx+ i 1) n) s1))))
 
-  ;; The inline encodings of rows as one byte string with no per-row string (the fresh-load path of db.pager_schema),
-  ;; in one pass per value: row by row the encoded values (inl-encode-typed's bytes after its bitmap), zero padding, the
-  ;; nb bitmap bytes and the entry count k, 7 k bytes in all, so the string length is 7 times the total entry count and
-  ;; a reader walks the rows from the end (inl-batch-head, inl-batch-data reassemble inl-encode-typed's byte order). A
-  ;; length that is not a multiple of 7 (fail-row) means a row arity or type mismatch or a row over INL-MAX.
+  ;; The inline encodings of rows as one byte string with no per-row string (the fresh-load path of db.pager_schema);
+  ;; 7 k bytes per row (values, zero pad, nb bitmap bytes, k); non-multiple-of-7 length signals arity/type/size failure.
   (def inl-encode-batch ((rows (vec dbt/DbRow)) (types i64) (ncols i64)) -> str
-    (if (or (fx< ncols 0) (fx> ncols 20))
-      "!"
-      (let* ((n (len rows))
-             (cap0 (if (fx> n 4194300) 67108864 (fx+ (fx* n 16) 64)))
+    (if (or (fx< ncols 0) (fx> ncols 20)) "!"
+      (let* ((n (len rows)) (cap0 (if (fx> n 4194300) 67108864 (fx+ (fx* n 16) 64)))
              (cap (if (fx> cap0 67108864) 67108864 cap0)))
         (strbuf-to-str (batch-enc (strbuf-new cap) rows types ncols 0 n)))))
 
-  ;; Head word of the batch row whose 7 k bytes start at byte o of bs (k entries, data words from slot base, nb bitmap
-  ;; bytes stored just before the last byte): fast-paths nb = 1 (1..4 columns) without le-at loop.
+  ;; Head word of the batch row at byte o of bs (k entries, data words from slot base, nb bitmap bytes; fast-paths nb=1).
   (def inl-batch-head ((bs str) (o i64) (k i64) (base i64) (nb i64)) -> i64
     (let ((blen (len bs)))
-      (if (or (fx< o 0) (fx< k 1) (fx> k 10) (fx< base 0) (fx> base (fx- 32 k))
-              (fx< nb 0) (fx> nb 5) (fx> o blen) (fx> (fx* 7 k) (fx- blen o)))
-        0
-        (let* ((e (fx+ o (fx* 7 k)))
-               (lo (fx+ (bytes-u32-at bs o) (fxshl (bytes-u16-at bs (fx+ o 4)) 32)))
-               (d (if (fx= nb 1)
-                    (fxor (byte bs (fx- e 2)) (fxshl (fxand lo 1099511627775) 8))
+      (if (or (fx< o 0) (fx< k 1) (fx> k 10) (fx< base 0) (fx> base (fx- 32 k)) (fx< nb 0) (fx> nb 5) (fx> o blen) (fx> (fx* 7 k) (fx- blen o))) 0
+        (let* ((e (fx+ o (fx* 7 k))) (lo (fx+ (bytes-u32-at bs o) (fxshl (bytes-u16-at bs (fx+ o 4)) 32)))
+               (d (if (fx= nb 1) (fxor (byte bs (fx- e 2)) (fxshl (fxand lo 1099511627775) 8))
                     (let ((bm (le-at bs (fx- (fx- e 1) nb) nb 0)) (vb (fx- 6 nb)))
                       (fxor bm (fxshl (fxand lo (fx- (fxshl 1 (fx* 8 vb)) 1)) (fx* 8 nb)))))))
           (fx+ (HM60) (fx+ d (fx+ (fxshl k 48) (fxshl base 52))))))))
 
-  ;; Data word j (1 .. k-1) of the batch row starting at byte o of bs with nb bitmap bytes: inl-encode-typed's bytes
-  ;; 7 j - 1 .. 7 j + 5, stored nb bytes earlier (-1 when out of bounds, which fails inl-word-ok-p).
+  ;; Data word j (1 .. k-1) of the batch row at byte o of bs with nb bitmap bytes (-1 when out of bounds).
   (def inl-batch-data ((bs str) (o i64) (j i64) (nb i64)) -> i64
-    (if (or (fx< o 0) (fx< j 1) (fx> j 10) (fx< nb 0) (fx> nb 5))
-      -1
+    (if (or (fx< o 0) (fx< j 1) (fx> j 10) (fx< nb 0) (fx> nb 5)) -1
       (let ((pos (fx- (fx+ o (fx* 7 j)) (fx+ 1 nb))))
-        (if (or (fx< pos 0) (fx> pos (len bs)) (fx> 7 (fx- (len bs) pos)))
-          -1
-          (bytes-u56-at bs pos)))))
+        (if (or (fx< pos 0) (fx> pos (len bs)) (fx> 7 (fx- (len bs) pos))) -1 (bytes-u56-at bs pos)))))
 
   ;; Entries an encoding of ln bytes takes: the head (6 bytes) plus 7 bytes per data word.
-  (def inl-count ((ln i64)) -> i64
-    (if (fx<= ln 6) 1 (fx+ 1 (fx/ (fx+ (fx- ln 6) 6) 7))))
+  (def inl-count ((ln i64)) -> i64 (if (fx<= ln 6) 1 (fx+ 1 (fx/ (fx+ (fx- ln 6) 6) 7))))
 
   ;; Byte i of s, 0 past its end.
   (defmacro byte0 (s i) `(if (fx< ,i (len ,s)) (byte ,s ,i) 0))
@@ -397,10 +398,7 @@
 
   ;; Bytes of the varint at o of u8-vec uv, or -1 when it runs past ul or past 9 bytes.
   (def- vlen-u8 ((uv u8-vec) (o i64) (ul i64) (n i64)) -> i64
-    (cond
-      ((or (fx>= o ul) (fx> n 9)) -1)
-      ((fx< (u8-vec-ref uv o) 128) n)
-      (t (vlen-u8 uv (fx+ o 1) ul (fx+ n 1)))))
+    (cond ((or (fx>= o ul) (fx> n 9)) -1) ((fx< (u8-vec-ref uv o) 128) n) (t (vlen-u8 uv (fx+ o 1) ul (fx+ n 1)))))
 
   ;; Value of the nb 7-bit groups from o of u8-vec uv, least significant first.
   (def- vgroups-u8 ((uv u8-vec) (o i64) (nb i64) (acc i64)) -> i64
@@ -416,33 +414,22 @@
 
   ;; Cold slow path for 4..9-byte push-iv varint at offset o of u8-vec uv inside dec-cols-u8.
   (def- dec-int-u8-slow ((uv u8-vec) (o i64) (bnk i64) (types i64) (i i64) (out (!vec dbt/DbVal))) -> (? (vec dbt/DbVal))
-    (let* ((ul (u8-vec-len uv))
-           (nb (vlen-u8 uv o ul 1))
-           (b0 (if (fx> nb 0) (u8-vec-ref uv o) 0))
+    (let* ((ul (u8-vec-len uv)) (nb (vlen-u8 uv o ul 1)) (b0 (if (fx> nb 0) (u8-vec-ref uv o) 0))
            (ok (and (fx> nb 0) (or (fx< nb 9) (fx< (fxand (u8-vec-ref uv (fx+ o 8)) 127) 32))))
            (v (if ok (fxor (fxand (fxshr b0 1) 63) (fxshl (vgroups-u8 uv (fx+ o 1) (fx- nb 1) 0) 6)) 0))
            (tc (col-type types i)))
-      (cond
-        ((not ok) nil)
-        ((fx= tc 1) (dec-cols-u8 uv (fx+ o nb) bnk types (fx+ i 1)
-                                 (vec-set out i (dbt/DbInt (if (fx= (fxand b0 1) 1) (fx- -1 v) v)))))
-        ((fx>= v 9007199254740992) nil)
-        (t (dec-cols-u8 uv (fx+ o nb) bnk types (fx+ i 1)
-                        (vec-set out i (dbt/DbReal (f64* (f64 (if (fx= (fxand b0 1) 1) (fx- -1 v) v)) 0.5))))))))
+      (cond ((not ok) nil)
+            ((fx= tc 1) (dec-cols-u8 uv (fx+ o nb) bnk types (fx+ i 1) (vec-set out i (dbt/DbInt (if (fx= (fxand b0 1) 1) (fx- -1 v) v)))))
+            ((fx>= v 9007199254740992) nil)
+            (t (dec-cols-u8 uv (fx+ o nb) bnk types (fx+ i 1) (vec-set out i (dbt/DbReal (f64* (f64 (if (fx= (fxand b0 1) 1) (fx- -1 v) v)) 0.5))))))))
 
   ;; Cold slow path for multi-byte LEB128 string length at offset o of u8-vec uv inside dec-cols-u8.
   (def- dec-str-u8-slow ((uv u8-vec) (o i64) (bnk i64) (types i64) (i i64) (out (!vec dbt/DbVal))) -> (? (vec dbt/DbVal))
-    (let* ((ul (u8-vec-len uv))
-           (nb (vlen-u8 uv o ul 1))
-           (ok (and (fx> nb 0) (fx< nb 9)))
-           (ln (if ok (vgroups-u8 uv o nb 0) 0))
-           (b (fx+ o nb))
-           (e (fx+ b ln))
-           (tc (col-type types i)))
-      (cond
-        ((or (not ok) (fx> e ul)) nil)
-        ((fx= tc 3) (dec-cols-u8 uv e bnk types (fx+ i 1) (vec-set out i (dbt/DbText (bytes-from-tvec uv b ln)))))
-        (t (dec-cols-u8 uv e bnk types (fx+ i 1) (vec-set out i (dbt/DbBytes (bytes-from-tvec uv b ln))))))))
+    (let* ((ul (u8-vec-len uv)) (nb (vlen-u8 uv o ul 1)) (ok (and (fx> nb 0) (fx< nb 9)))
+           (ln (if ok (vgroups-u8 uv o nb 0) 0)) (b (fx+ o nb)) (e (fx+ b ln)) (tc (col-type types i)))
+      (cond ((or (not ok) (fx> e ul)) nil)
+            ((fx= tc 3) (dec-cols-u8 uv e bnk types (fx+ i 1) (vec-set out i (dbt/DbText (bytes-from-tvec uv b ln)))))
+            (t (dec-cols-u8 uv e bnk types (fx+ i 1) (vec-set out i (dbt/DbBytes (bytes-from-tvec uv b ln))))))))
 
   ;; 6-arg zero-TLS-spill column decoder directly over u8-vec uv (typed vec-set, division-free k check, f64* 0.5).
   (def- dec-cols-u8 ((uv u8-vec) (o i64) (bnk i64) (types i64) (i i64) (out (!vec dbt/DbVal))) -> (? (vec dbt/DbVal))
@@ -515,7 +502,7 @@
     (let (((u0 !u8-vec) (u8-vec-set-u56 (u8-vec-make 13 0) 0 lo56)))
       (inl-decode-u8 (u8-vec-set-u56 u0 6 (fxor (fxshr lo56 48) (fxshl hi48 8))) 2 types ncols)))
 
-  ;; Decode one k=2 column from shift-register (lo, hi, rem) with 2-bit code c and 3-bit type tc (inline shift, zero helper call).
+  ;; Decode one k=2 column from shift-register (lo, hi, rem) with 2-bit code c and 3-bit type tc (compact L1i-hot leaf!).
   (def- dec1-2w ((lo i64) (hi i64) (rem i64) (c i64) (tc i64)) -> (values dbt/DbVal i64 i64 i64)
     (cond
       ((fx= c 0) (values (dbt/DbNull) lo hi rem))
