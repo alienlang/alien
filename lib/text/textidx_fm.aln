@@ -267,19 +267,19 @@
         (let* ((mv (i32-vec-ref meta (u8-vec-ref q i))) (slot (fxshr mv 26)))
           (if (or (fx< mv 0) (not (fx= (u8-vec-ref bwt lo) slot)))
             (values 0 0)
-            (let* ((wsh (fxshr wlo 26))
-                   (nlo (fx+ (fxand mv 67108863) (occ-simd64 bwt cp wsh slot lo))))
-              (backward-one bwt cp meta q (fx- i 1) (fxor (fxshl wsh 26) nlo))))))))
+            (let ((nlo (fx+ (fxand mv 67108863) (occ-simd64 bwt cp (fxshr wlo 26) slot lo))))
+              (backward-one bwt cp meta q (fx- i 1) (fxor (fxand wlo -67108864) nlo))))))))
 
   ;; 6-GP-param zero-TLS backward search on pow2-stride 64-row SIMD16 rank with 1-load packed meta[b] = (slot<<26)|start.
   ;; Shares one 32B SIMD scan + one cp load whenever lo and hi lie in the same 32-row block (halving work on narrow intervals).
   (def- backward-mask ((bwt u8-vec) (cp i32-vec) (meta i32-vec) (q u8-vec) (ilo i64) (whi i64)) -> (values i64 i64)
-    (let ((lo (fxand ilo 67108863)) (hi (fxand whi 67108863)) (wsh (fxshr whi 26)))
+    (let ((lo (fxand ilo 67108863)) (hi (fxand whi 67108863)) (wsh (fxshr whi 26)) (wh (fxand whi -67108864)))
       (cond
         ((or (fx< ilo 0) (fx= lo hi)) (values lo hi))
-        ((fx= hi (fx+ lo 1)) (backward-one bwt cp meta q (fxshr ilo 26) (fxor (fxshl wsh 26) lo)))
+        ((fx= hi (fx+ lo 1)) (backward-one bwt cp meta q (fxshr ilo 26) (fxor wh lo)))
         (t
-         (let* ((i (fxshr ilo 26)) (mv (i32-vec-ref meta (u8-vec-ref q i))))
+         (let* ((mv (i32-vec-ref meta (u8-vec-ref q (fxshr ilo 26))))
+                (ni (fx- (fxand ilo -67108864) 67108864)))
            (if (fx< mv 0) (values 0 0)
              (let ((slot (fxshr mv 26)) (start (fxand mv 67108863)))
                (if (fx= (fxshr lo 5) (fxshr hi 5))
@@ -291,13 +291,11 @@
                      (values 0 0)
                      (let ((nlo (fx+ start (occ-from-m32 cp wsh slot lo m32))))
                        (if (fx= span 1)
-                         (backward-one bwt cp meta q (fx- i 1) (fxor (fxshl wsh 26) nlo))
-                         (backward-mask bwt cp meta q (fxor (fxshl (fx- i 1) 26) nlo)
-                           (fxor (fxshl wsh 26) (fx+ nlo span)))))))
+                         (backward-one bwt cp meta q (fxshr ni 26) (fxor wh nlo))
+                         (backward-mask bwt cp meta q (fxor ni nlo) (fxor wh (fx+ nlo span)))))))
                  (let* ((nlo (fx+ start (occ-simd64 bwt cp wsh slot lo)))
                         (nhi (fx+ start (occ-simd64 bwt cp wsh slot hi))))
-                   (backward-mask bwt cp meta q (fxor (fxshl (fx- i 1) 26) nlo)
-                     (fxor (fxshl wsh 26) nhi)))))))))))
+                   (backward-mask bwt cp meta q (fxor ni nlo) (fxor wh nhi)))))))))))
 
   ;; Backward search on the 128-row checkpoint fallback table with single-row fast path.
   (def- backward-cp ((rank Rank) (q u8-vec) (i i64) (lo i64) (hi i64)) -> (values i64 i64)
