@@ -678,6 +678,8 @@
                     (run-bin-zero (cat tmp "/tw9c_c") "--call main") " && "
                     "./build/alien --lib-dir lib -O2 --caps none --file tests/browser/test_browser_w10e_net.aln --bin " tmp "/tw10e && " (run-bin-zero (cat tmp "/tw10e") "--call main") " && "
                     "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w10f_media.aln --bin " tmp "/tw10f && " (run-bin-zero (cat tmp "/tw10f") "--call main") " && "
+                    "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10a_aml.aln --bin "
+                    tmp "/tw10a && " (run-bin-zero (cat tmp "/tw10a") "--call main") " || exit 1; done && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
                     (run-bin-zero (cat tmp "/treg") "--call main") " && "
                     "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_regress.aln --bin " tmp "/treg_c && "
@@ -705,6 +707,8 @@
          (r5 (if (has-bin? "node")
                (run-cmd "6. Live wasm32-web AlienBrowser 6 stripped profiles (Full + V16 Diet Wave 6 3-tier split: Sub-512 KiB gz9 Lean Web < 1.40 MB + Lazy JS <= 1.70 MB + Lazy Media <= 4.20 MB + Slim <= 1.05 MB + Core <= 490 KB, 0 imports) in Node.js"
                  (cat (gate6-wasm-full-cmd tmp) " && " (gate6-wasm-split-cmd tmp) " && " (gate6-wasm-js-cmd tmp)
+                      " && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 2048 --lib-dir lib --file tests/browser/test_browser_w10a_aml.aln --out-obj " tmp "/tw10a.wasm"
+                      " && node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(\"" tmp "/tw10a.wasm\")),{}).exports;process.exit(Number(e.main()))'"
                       " && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 1024 --lib-dir lib --file examples/alien_browser/browser_wasm_imgdec.aln --out-obj " tmp "/ab_imgdec.wasm"
                       " && ALIEN_FULL_WASM=" tmp "/ab.wasm ALIEN_WEB_WASM=" tmp "/ab_web.wasm ALIEN_IMGDEC_WASM=" tmp "/ab_imgdec.wasm ALIEN_JS_WASM=" tmp "/ab_js.wasm ALIEN_MEDIA_WASM=" tmp "/ab_media.wasm ./build/alien-run --lib-dir lib tests/browser/test_browser_demo_race.aln"))
                (progn (print "[SKIP] 6. Live wasm32-web E2E (node not on PATH)\n") (cons 0 1))))
