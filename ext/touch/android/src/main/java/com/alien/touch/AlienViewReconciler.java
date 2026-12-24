@@ -90,7 +90,10 @@ public final class AlienViewReconciler {
         }
     }
 
-    private static final int ROLE_NONE = 0, ROLE_MAIN_ROOT = 1, ROLE_CHILD = 2, ROLE_PRES_ROOT = 3;
+    private static final String[] PARENT = {"OP_REMOVE_CHILD parent", null, "OP_MOVE_CHILD parent",
+        "OP_INSERT_CHILD parent"};
+    private static final String[] CHILD = {"OP_REMOVE_CHILD child", null, "OP_MOVE_CHILD child",
+        "OP_INSERT_CHILD child"};
     private static final String[] PROP_OPS = {"OP_SET_PROP_I32", "OP_SET_PROP_STR", "OP_UNSET_PROP"};
     private static final String[] PROP_ERRORS = {"", "Wave 3 IMAGE prop on non-IMAGE node ",
         "Wave 3 PROP_REFRESHING on non-scroll node ", "unsupported/forbidden prop_id ",
@@ -264,6 +267,15 @@ public final class AlienViewReconciler {
         return plan;
     }
 
+    /** Reject stale structural verdicts before interpreting either admission or denial. */
+    static boolean treeOk(int op, int old, int roots, long parent, long owner, int count, long index) {
+        long plan = AlienJniBridge.leaf(AlienJniBridge.LEAF_TREE, op, old, roots, parent, owner, count, index);
+        if ((plan & 1024L) == 0L) {
+            throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_TREE (op 31)");
+        }
+        return (plan & 1L) != 0;
+    }
+
     /** Per-patch Pass-1 validation context eliminating repeated lazy-allocation boilerplate. */
     private final class PatchCtx {
         final byte[] bytes;
@@ -279,7 +291,7 @@ public final class AlienViewReconciler {
         int incCounter, tp = 4;
         AmProtocol.LongLongMap stagedFieldIds, stagedListIds;
         AmProtocol.LongSet createdLazyListIds, createdScrollViewIds, createdNativeIds;
-        AmProtocol.LongSet roleCheckIds, listWindowUpdated, listFrameHChanged, rebasedLists, destroyedIds, wave3CheckIds;
+        AmProtocol.LongSet listWindowUpdated, listFrameHChanged, rebasedLists, destroyedIds, wave3CheckIds, oldRoots;
         AmProtocol.LongObjMap<AlienReconcilerSupport.ParsedOp> textOps, textRevOps;
         AmProtocol.LongObjMap<long[]> scrollToTargets;
 
@@ -302,21 +314,45 @@ public final class AlienViewReconciler {
 
         ShadowNode nodeMut(long id, String ctx) {
             ensureStaged();
-            return AlienReconcilerSupport.requireOverlayNodeMut(baseNodes, stagedNodes, id, ctx);
+            ShadowNode n = stagedNodes.get(id);
+            if (n == DELETED_SENTINEL) {
+                throw new PatchValidationException(ctx + ": unknown node_id " + id);
+            }
+            if (n == null) {
+                n = nodeRo(id, ctx).copy();
+                stagedNodes.put(id, n);
+            }
+            return n;
         }
 
         ShadowNode nodeRo(long id, String ctx) {
-            return AlienReconcilerSupport.requireOverlayNode(baseNodes, stagedNodes, id, ctx);
+            ShadowNode n = AlienReconcilerSupport.overlayGet(baseNodes, stagedNodes, id);
+            if (n == null) {
+                throw new PatchValidationException(ctx + ": unknown node_id " + id);
+            }
+            return n;
         }
 
-        void markRole(long id) {
-            if (roleCheckIds == null) roleCheckIds = new AmProtocol.LongSet(8);
-            roleCheckIds.add(id);
+        /** Check every role acquisition against the immutable base, never an intermediate detach. Only SET_ROOT,
+         * PRESENT_STACK and INSERT can give a node a role; REMOVE and pops can only leave it detached. */
+        private boolean admits(int opcode, ShadowNode n, int count, long index) {
+            long id = n.id;
+            ShadowNode old = baseNodes == null ? null : baseNodes.get(id);
+            int prior = old == null ? 0 : 1 | (id == committedRootId ? 2 : 0)
+                | (committedPresentRoots.contains(id) ? 4 : 0) | (old.parentId != 0 ? 8 : 0);
+            int roots = (id == shadowRoot ? 1 : 0)
+                | (shadowPresentRoots != null && shadowPresentRoots.contains(id) ? 2 : 0);
+            return treeOk(opcode, prior, roots, n.parentId, 0, count, index);
         }
 
-        void markWave3(long id) {
-            if (wave3CheckIds == null) wave3CheckIds = new AmProtocol.LongSet(8);
-            wave3CheckIds.add(id);
+        private AmProtocol.LongSet mark(AmProtocol.LongSet ids, long id, int capacity) {
+            AmProtocol.LongSet set = ids == null ? new AmProtocol.LongSet(capacity) : ids;
+            set.add(id);
+            return set;
+        }
+
+        private void markOldRoot(long id) {
+            if (baseNodes != null && baseNodes.containsKey(id)) oldRoots = mark(oldRoots, id, 8);
         }
 
         /** Reserve a field id even on a repeat assignment, without copying an unchanged shadow node. */
@@ -340,10 +376,20 @@ public final class AlienViewReconciler {
             int opcode = (int) (w0 & 0xFFL);
             switch (opcode) {
                 case AmProtocol.OP_CREATE:         parseCreate(op); break;
-                case AmProtocol.OP_SET_ROOT:       parseSetRoot(op); break;
+                case AmProtocol.OP_SET_ROOT:
+                    op.reset(opcode);
+                    op.a = node();
+                    if (op.a != 0 && !admits(opcode, nodeRo(op.a, "OP_SET_ROOT"), 0, 0)) {
+                        throw new PatchValidationException("OP_SET_ROOT: invalid root node " + op.a);
+                    }
+                    markOldRoot(shadowRoot);
+                    shadowRoot = op.a;
+                    break;
                 case AmProtocol.OP_PRESENT_STACK:  parsePresentStack(op); break;
-                case AmProtocol.OP_REMOVE_CHILD:
                 case AmProtocol.OP_DESTROY:
+                    parseDestroy(node(), op);
+                    break;
+                case AmProtocol.OP_REMOVE_CHILD:
                 case AmProtocol.OP_MOVE_CHILD:
                 case AmProtocol.OP_INSERT_CHILD:   parseTreeOp(opcode, op); break;
                 case AmProtocol.OP_SET_PROP_I32:
@@ -371,42 +417,24 @@ public final class AlienViewReconciler {
             ensureStaged();
             stagedNodes.put(nodeId, new ShadowNode(nodeId, kind, inc));
             if (kind == AmProtocol.VIEW_LAZY_LIST) {
-                if (createdLazyListIds == null) createdLazyListIds = new AmProtocol.LongSet(4);
-                createdLazyListIds.add(nodeId);
+                createdLazyListIds = mark(createdLazyListIds, nodeId, 4);
             } else if (kind == AmProtocol.VIEW_SCROLL_VIEW) {
-                if (createdScrollViewIds == null) createdScrollViewIds = new AmProtocol.LongSet(4);
-                createdScrollViewIds.add(nodeId);
+                createdScrollViewIds = mark(createdScrollViewIds, nodeId, 4);
             } else if (kind == AmProtocol.VIEW_NATIVE) {
-                if (createdNativeIds == null) createdNativeIds = new AmProtocol.LongSet(4);
-                createdNativeIds.add(nodeId);
+                createdNativeIds = mark(createdNativeIds, nodeId, 4);
             }
             op.reset(AmProtocol.OP_CREATE); op.incarnation = inc; op.a = nodeId; op.i0 = kind;
         }
 
-        private void parseSetRoot(AlienReconcilerSupport.ParsedOp op) {
-            long nodeId = node();
-            if (shadowRoot != 0L && baseNodes != null && baseNodes.containsKey(shadowRoot)) markRole(shadowRoot);
-            if (nodeId != 0L) {
-                ShadowNode n = nodeRo(nodeId, "OP_SET_ROOT");
-                int prevRole = initialRoleOf(isFullReset, nodeId);
-                if ((prevRole >= 0 && prevRole != ROLE_MAIN_ROOT) || n.parentId != 0L
-                        || (shadowPresentRoots != null && shadowPresentRoots.contains(nodeId))) {
-                    throw new PatchValidationException("OP_SET_ROOT: invalid root node " + nodeId);
-                }
-                if (prevRole >= 0) markRole(nodeId);
-            }
-            shadowRoot = nodeId;
-            op.reset(AmProtocol.OP_SET_ROOT); op.a = nodeId;
-        }
-
         private void parsePresentStack(AlienReconcilerSupport.ParsedOp op) {
             int depth = small(), p = (int) node();
-            if (baseNodes != null && shadowPresentRoots != null && !shadowPresentRoots.isEmpty()) {
-                for (int pi = 0, pCap = shadowPresentRoots.capacity(); pi < pCap; pi++) {
-                    if (!shadowPresentRoots.isSlotOccupied(pi)) continue;
-                    long oldRoot = shadowPresentRoots.keyAt(pi);
-                    if (baseNodes.containsKey(oldRoot)) markRole(oldRoot);
-                    if (isWave3) markWave3(oldRoot);
+            if (baseNodes != null && shadowPresentRoots != null) {
+                for (int i = 0; i < shadowPresentRoots.capacity(); i++) {
+                    if (shadowPresentRoots.isSlotOccupied(i)) {
+                        long id = shadowPresentRoots.keyAt(i);
+                        markOldRoot(id);
+                        if (isWave3) wave3CheckIds = mark(wave3CheckIds, id, 8);
+                    }
                 }
             }
             AlienViewBackend.PresentationEntry[] entries = new AlienViewBackend.PresentationEntry[depth];
@@ -419,12 +447,10 @@ public final class AlienViewReconciler {
                 String title = new String(bytes, p + 11, titleLen, StandardCharsets.UTF_8);
                 p += 11 + titleLen;
                 ShadowNode rootNode = nodeRo(rootNodeId, "OP_PRESENT_STACK root");
-                int prevRole = initialRoleOf(isFullReset, rootNodeId);
-                if ((prevRole >= 0 && prevRole != ROLE_PRES_ROOT) || rootNode.parentId != 0L
-                        || rootNodeId == shadowRoot || !seenRoots.add(rootNodeId) || !seenScreens.add(screenId)) {
+                if (!admits(AmProtocol.OP_PRESENT_STACK, rootNode, 0, 0)
+                        || !seenRoots.add(rootNodeId) || !seenScreens.add(screenId)) {
                     throw new PatchValidationException("OP_PRESENT_STACK: invalid presentation root " + rootNodeId);
                 }
-                if (prevRole >= 0) markRole(rootNodeId);
                 entries[k] = new AlienViewBackend.PresentationEntry(screenId, rootNodeId, presKind, title);
             }
             shadowPresent = (depth == 0) ? Collections.<AlienViewBackend.PresentationEntry>emptyList()
@@ -434,50 +460,72 @@ public final class AlienViewReconciler {
             op.reset(AmProtocol.OP_PRESENT_STACK); op.aux = entries;
         }
 
+        /** Check the unsigned index before narrowing. Only MOVE leaves the child's parent link untouched. */
         private void parseTreeOp(int opcode, AlienReconcilerSupport.ParsedOp op) {
-            long parentId = node(), w1 = (opcode == AmProtocol.OP_DESTROY) ? 0L : next();
-            long childId = w1 & 0xFFFFFFFFL, idxL = w1 >>> 32;
-            if (opcode == AmProtocol.OP_REMOVE_CHILD) {
-                ShadowNode parent = nodeMut(parentId, "OP_REMOVE_CHILD parent");
-                ShadowNode child = nodeMut(childId, "OP_REMOVE_CHILD child");
-                if (child.parentId != parentId || parent.childrenRaw == null || !parent.childrenRaw.removeLong(childId)) {
-                    throw new PatchValidationException("OP_REMOVE_CHILD: child not attached to parent");
-                }
-                child.parentId = 0L;
-                if (baseNodes != null && baseNodes.containsKey(childId)) markRole(childId);
-                op.reset(opcode); op.a = parentId; op.b = childId;
-            } else if (opcode == AmProtocol.OP_DESTROY) {
-                parseDestroy(parentId, op);
-            } else if (opcode == AmProtocol.OP_MOVE_CHILD) {
-                ShadowNode parent = nodeMut(parentId, "OP_MOVE_CHILD parent");
-                ShadowNode child = nodeRo(childId, "OP_MOVE_CHILD child");
-                if (child.parentId != parentId || parent.childrenRaw == null || !parent.childrenRaw.removeLong(childId)
-                        || idxL > parent.childrenRaw.size()) {
-                    throw new PatchValidationException("OP_MOVE_CHILD: invalid move");
-                }
-                parent.childrenRaw.addLongAt((int) idxL, childId);
-                op.reset(opcode); op.a = parentId; op.b = childId; op.i0 = (int) idxL;
-            } else {
-                ShadowNode parent = nodeMut(parentId, "OP_INSERT_CHILD parent");
-                ShadowNode child = nodeMut(childId, "OP_INSERT_CHILD child");
-                int prevRole = initialRoleOf(isFullReset, childId);
-                if ((prevRole >= 0 && prevRole != ROLE_CHILD) || !AmProtocol.isContainerKind(parent.kind)
-                        || child.parentId != 0L || childId == shadowRoot
-                        || (shadowPresentRoots != null && shadowPresentRoots.contains(childId))
-                        || idxL > parent.children.size() || parent.children.size() >= AmProtocol.AM_MAX_CHILDREN) {
+            long pair = next();
+            long index = pair >>> 32;
+            op.reset(opcode);
+            op.a = node();
+            op.b = pair & 0xFFFFFFFFL;
+            int slot = opcode - AmProtocol.OP_REMOVE_CHILD;
+            ShadowNode parent = nodeMut(op.a, PARENT[slot]);
+            boolean move = opcode == AmProtocol.OP_MOVE_CHILD;
+            ShadowNode child = move ? nodeRo(op.b, CHILD[slot]) : nodeMut(op.b, CHILD[slot]);
+            int count = parent.childrenRaw == null ? -1 : parent.childrenRaw.size();
+            if (opcode == AmProtocol.OP_INSERT_CHILD) {
+                if (!admits(opcode, child, count, index)) {
                     throw new PatchValidationException("OP_INSERT_CHILD: invalid insert");
                 }
-                AlienReconcilerSupport.insertChildCheckDepthAndPropagate(baseNodes, stagedNodes, parentId, childId,
-                    (int) idxL, parent, child);
-                if (prevRole >= 0) markRole(childId);
-                op.reset(opcode); op.a = parentId; op.b = childId; op.i0 = (int) idxL;
+                insertChild(parent, child, (int) index);
+            } else if (!treeOk(opcode, 0, 0, child.parentId, op.a, count, index)
+                    || !parent.childrenRaw.removeLong(op.b)) {
+                throw new PatchValidationException(move ? "OP_MOVE_CHILD: invalid move"
+                    : "OP_REMOVE_CHILD: child not attached to parent");
+            } else if (move) {
+                parent.childrenRaw.addLongAt((int) index, op.b);
+            } else {
+                child.parentId = 0;
             }
+            op.i0 = (int) index;
+        }
+
+        /** Check cycles and depth (a dangling ancestor id still counts), then attach and propagate heights. */
+        private void insertChild(ShadowNode parent, ShadowNode child, int index) {
+            int depth = 1;
+            for (long id = parent.id; id != 0; ) {
+                if (id == child.id) {
+                    throw new PatchValidationException("OP_INSERT_CHILD: cycle detected");
+                }
+                if (++depth > AmProtocol.AM_MAX_TREE_DEPTH) {
+                    throw new PatchValidationException("OP_INSERT_CHILD: tree depth exceeds 256");
+                }
+                ShadowNode n = AlienReconcilerSupport.overlayGet(baseNodes, stagedNodes, id);
+                id = n == null ? 0 : n.parentId;
+            }
+            if (depth + child.subtreeHeight > AmProtocol.AM_MAX_TREE_DEPTH) {
+                child.subtreeHeight = AlienReconcilerSupport.subtreeDepth(baseNodes, stagedNodes, child.id, 0);
+                if (depth + child.subtreeHeight > AmProtocol.AM_MAX_TREE_DEPTH) {
+                    throw new PatchValidationException("OP_INSERT_CHILD: combined subtree depth exceeds 256");
+                }
+            }
+            parent.childrenRaw.addLongAt(index, child.id);
+            child.parentId = parent.id;
+            int height = child.subtreeHeight;
+            for (ShadowNode n = parent; n != null; n = ancestor(n)) {
+                height++;
+                if (n.subtreeHeight < height) {
+                    nodeMut(n.id, "OP_INSERT_CHILD ancestor").subtreeHeight = height;
+                }
+            }
+        }
+
+        private ShadowNode ancestor(ShadowNode n) {
+            return n.parentId == 0 ? null : AlienReconcilerSupport.overlayGet(baseNodes, stagedNodes, n.parentId);
         }
 
         private void parseDestroy(long nodeId, AlienReconcilerSupport.ParsedOp op) {
             ShadowNode n = nodeRo(nodeId, "OP_DESTROY");
-            if (n.parentId != 0L || !n.children.isEmpty() || nodeId == shadowRoot
-                    || (shadowPresentRoots != null && shadowPresentRoots.contains(nodeId))) {
+            if (!admits(AmProtocol.OP_DESTROY, n, n.children.size(), 0)) {
                 throw new PatchValidationException("OP_DESTROY: node " + nodeId + " still live/attached");
             }
             if (n.kind == AmProtocol.VIEW_TEXT_FIELD && n.fieldId != 0L) {
@@ -489,8 +537,7 @@ public final class AlienViewReconciler {
             }
             ensureStaged();
             stagedNodes.put(nodeId, DELETED_SENTINEL);
-            if (destroyedIds == null) destroyedIds = new AmProtocol.LongSet(8);
-            destroyedIds.add(nodeId);
+            destroyedIds = mark(destroyedIds, nodeId, 8);
             /* Clear per-id Pass 1 evidence so a later OP_CREATE in a FULL_RESET starts clean. */
             if (textOps != null) AlienReconcilerSupport.skipTextOp(textOps.remove(nodeId));
             if (textRevOps != null) AlienReconcilerSupport.skipTextOp(textRevOps.remove(nodeId));
@@ -556,7 +603,7 @@ public final class AlienViewReconciler {
             else if (prop == AmProtocol.PROP_IMAGE_PLACEHOLDER) mut.imagePlaceholder = s;
             else if (prop == AmProtocol.PROP_A11Y_LABEL) mut.a11yLabel = s;
             else if (prop == AmProtocol.PROP_A11Y_ROLE) mut.a11yRole = s;
-            if ((flags & 2) != 0) markWave3(id);
+            if ((flags & 2) != 0) wave3CheckIds = mark(wave3CheckIds, id, 8);
         }
 
         private void parseBindEvent(AlienReconcilerSupport.ParsedOp op) {
@@ -567,7 +614,7 @@ public final class AlienViewReconciler {
                                      : AmProtocol.isProfileEventBindable(profile, node.kind, evKind);
             if (!bindOk) throw new PatchValidationException("OP_BIND_EVENT: invalid ev_kind " + evKind);
             node.setBinding(evKind, handlerId);
-            if (isWave3 && evKind == AmProtocol.EV_REFRESH) markWave3(nodeId);
+            if (isWave3 && evKind == AmProtocol.EV_REFRESH) wave3CheckIds = mark(wave3CheckIds, nodeId, 8);
             op.reset(AmProtocol.OP_BIND_EVENT); op.a = nodeId; op.b = handlerId; op.i0 = evKind;
         }
 
@@ -577,8 +624,7 @@ public final class AlienViewReconciler {
             ShadowNode node = nodeRo(nodeId, "OP_SET_FRAME");
             if (!node.hasFrame || node.xQ4 != xQ4 || node.yQ4 != yQ4 || node.wQ4 != wQ4 || node.hQ4 != hQ4) {
                 if (node.kind == AmProtocol.VIEW_LAZY_LIST && node.hasFrame && node.hQ4 != hQ4) {
-                    if (listFrameHChanged == null) listFrameHChanged = new AmProtocol.LongSet(4);
-                    listFrameHChanged.add(nodeId);
+                    listFrameHChanged = mark(listFrameHChanged, nodeId, 4);
                 }
                 node = nodeMut(nodeId, "OP_SET_FRAME");
                 node.xQ4 = xQ4; node.yQ4 = yQ4; node.wQ4 = wQ4; node.hQ4 = hQ4; node.hasFrame = true;
@@ -601,8 +647,7 @@ public final class AlienViewReconciler {
                 throw new PatchValidationException("OP_LIST_WINDOW: invalid window on node " + nodeId);
             }
             if (!node.hasWindow || node.logicalBaseYQ4 != logicalBaseYQ4 || node.windowOriginYQ4 != windowOriginYQ4) {
-                if (rebasedLists == null) rebasedLists = new AmProtocol.LongSet(4);
-                rebasedLists.add(nodeId);
+                rebasedLists = mark(rebasedLists, nodeId, 4);
             }
             node.hasWindow = true; node.listId = listId; node.totalItems = totalItems;
             node.firstIdx = firstIdx; node.endIdx = endIdx; node.itemHQ4 = itemHQ4;
@@ -611,8 +656,7 @@ public final class AlienViewReconciler {
             node.logicalBaseYQ4 = logicalBaseYQ4; node.scrollGen = genJump & 0xFFFFFFFFL; node.jumpSeq = genJump >>> 32;
             if (stagedListIds == null) stagedListIds = new AmProtocol.LongLongMap(8);
             stagedListIds.put(listId, nodeId);
-            if (listWindowUpdated == null) listWindowUpdated = new AmProtocol.LongSet(4);
-            listWindowUpdated.add(nodeId);
+            listWindowUpdated = mark(listWindowUpdated, nodeId, 4);
             op.reset(AmProtocol.OP_LIST_WINDOW); op.incarnation = node.incarnation;
             op.a = nodeId; op.b = listId; op.i0 = itemHQ4;
             op.aux = new AlienReconcilerSupport.ListWindowData(totalItems, firstIdx, endIdx, logicalBaseYQ4,
@@ -675,8 +719,7 @@ public final class AlienViewReconciler {
             if (base >= 0L && base != n.logicalBaseYQ4) {
                 n = nodeMut(id, "LAZY_LIST rebase");
                 n.logicalBaseYQ4 = base;
-                if (rebasedLists == null) rebasedLists = new AmProtocol.LongSet(4);
-                rebasedLists.add(id);
+                rebasedLists = mark(rebasedLists, id, 4);
             }
             if (n.childrenRaw.size() != (int) rows) throw windowError(id, "child count != window row count");
             for (int k = 0, count = n.childrenRaw.size(); k < count; k++) {
@@ -693,23 +736,16 @@ public final class AlienViewReconciler {
             }
         }
 
-        /** Validate committed before created nodes of each kind, after text pairs and role checks. */
+        /** Validate committed before created nodes of each kind, after text pairs. */
         void validatePostOps() {
             AlienReconcilerSupport.validateFinalTextPairs(textOps, textRevOps, baseNodes, stagedNodes);
-            /* Role immutability: pre-existing nodes cannot change role across main root, presentation root, and child. */
-            if (roleCheckIds != null) {
-                for (int i = 0, rCap = roleCheckIds.capacity(); i < rCap; i++) {
-                    if (!roleCheckIds.isSlotOccupied(i)) continue;
-                    long id = roleCheckIds.keyAt(i);
-                    ShadowNode node = AlienReconcilerSupport.overlayGet(baseNodes, stagedNodes, id);
-                    int prevRole = (node != null) ? initialRoleOf(isFullReset, id) : -1;
-                    if (prevRole < 0) continue;
-                    int finalRole = (id == shadowRoot) ? ROLE_MAIN_ROOT
-                        : (shadowPresentRoots != null && shadowPresentRoots.contains(id)) ? ROLE_PRES_ROOT
-                        : (node.parentId != 0L) ? ROLE_CHILD : ROLE_NONE;
-                    if (finalRole != ROLE_NONE && finalRole != prevRole) {
-                        throw new PatchValidationException("Cross-role identity reuse on pre-existing node " + id);
-                    }
+            // An externally edited parentId could surface on a pop. Report replaced roots in slot order.
+            for (int i = 0; oldRoots != null && i < oldRoots.capacity(); i++) {
+                long id = oldRoots.isSlotOccupied(i) ? oldRoots.keyAt(i) : 0;
+                ShadowNode n = AlienReconcilerSupport.overlayGet(baseNodes, stagedNodes, id);
+                if (n != null && n.parentId != 0 && id != shadowRoot
+                        && (shadowPresentRoots == null || !shadowPresentRoots.contains(id))) {
+                    throw new PatchValidationException("Cross-role identity reuse on pre-existing node " + id);
                 }
             }
             AmProtocol.LongSet scroll = tracked[AmProtocol.VIEW_SCROLL_VIEW], lazy = tracked[AmProtocol.VIEW_LAZY_LIST];
@@ -961,15 +997,6 @@ public final class AlienViewReconciler {
         AmProtocol.LongLongMap owners = lazy ? committedListIdToNode : committedFieldIdToNode;
         if (add) owners.put(key, n.id);
         else if (owners.getOrDefault(key, 0L) == n.id) owners.remove(key);
-    }
-
-    private int initialRoleOf(boolean isFullReset, long nodeId) {
-        if (isFullReset) return -1;
-        ShadowNode orig = committedNodes.get(nodeId);
-        if (orig == null) return -1;
-        if (nodeId == committedRootId) return ROLE_MAIN_ROOT;
-        if (committedPresentRoots.contains(nodeId)) return ROLE_PRES_ROOT;
-        return (orig.parentId != 0L) ? ROLE_CHILD : ROLE_NONE;
     }
 
     private static long overlayIdOwner(boolean isFullReset, AmProtocol.LongLongMap staged,

@@ -2092,7 +2092,7 @@
   ;; Fake runtime C for CommitProbe, part 2: every turn step is a pending 0-op FULL_RESET patch (token 500) at the next
   ;; view epoch; recovery replies a pending patch (token 600), a pending AMBX patch or nothing pending; the apply guard,
   ;; commit (throwing CommitProbe.commitBoom for token cfg[5]), effect (one AMEF record when cfg[7]) and ack entry
-  ;; points report their knob and count their calls; simulate stale ops 26, 28, 29 and 30 via cfg[9..12].
+  ;; points report their knob and count their calls; simulate stale ops 26 and 28..31 via cfg[9..13].
   (def- commit-fake-c-2 () -> str
     (cat
       "FN(jbyteArray, nativeStepInto)(JNIEnv *env, jclass k, jlong h, jbyteArray ev, jint n, jlongArray m,\n"
@@ -2167,6 +2167,9 @@
       "  if (op == 28 && cfg[10] != 0) return cfg[10] - 1;\n"
       "  if (op == 29 && cfg[11] != 0) return cfg[11] - 1;\n"
       "  if (op == 30 && cfg[12] != 0) return (int64_t)(((uint64_t)cfg[12] - 1) << 32);\n"
+      "  if (op == 31 && cfg[13] != 0) {\n"
+      "    return cfg[13] - 1;\n"
+      "  }\n"
       "  return commit_real_leaf_scalar(env, k, op, a, b, c, d, e, f, g);\n"
       "}\n"))
 
@@ -2311,9 +2314,13 @@
   (def- create-probe-29-java () -> str
     "        AlienViewReconciler.scrollOk(0, 0, 0, 0, 0, 0, 0);\n")
 
-  ;; Property probe before the constructor allocates the instance generation.
+  ;; Property probe immediately before the structural probe.
   (def- create-probe-30-java () -> str
     "        AlienViewReconciler.stagePlan(0, profile, 0, 0, 0, 0, 0);\n")
+
+  ;; Structural probe immediately before the constructor allocates the instance generation.
+  (def- create-probe-31-java () -> str
+    "        AlienViewReconciler.treeOk(0, 0, 0, 0, 0, 0, 0);\n")
 
   ;; Instance initialization through the handle check, excluding all probes.
   (def- create-java () -> str
@@ -2328,7 +2335,7 @@
       "            : AlienJniBridge.nativeCreateWithTierProfile(hostPolicyMask, slabTier, profile);\n"
       "        if (this.handle == 0L) throw new IllegalStateException(\"am_app_create failed (handle == 0)\");\n"))
 
-  ;; The real AlienTouchHost over stale leaf objects missing dispatch from op 26 through 30 must report the first
+  ;; The real AlienTouchHost over stale leaf objects missing dispatch from op 26 through 31 must report the first
   ;; missing op's exact message before am_app_create, any step or commit.
   (def stale-probe-java () -> str
     (cat
@@ -2337,7 +2344,7 @@
       "import java.lang.reflect.Array;\n"
       "import java.lang.reflect.Proxy;\n"
       "\n"
-      "/** AlienTouchHost over a stale prebuilt leaf object missing a suffix of ops 26 through 30 and the\n"
+      "/** AlienTouchHost over a stale prebuilt leaf object missing a suffix of ops 26 through 31 and the\n"
       " *  CommitProbe fake runtime (nativeTapeCount(k): 5 steps, 9 commits, 13 creates): no host, no transaction. */\n"
       "public final class StaleProbe {\n"
       "    static void check(boolean ok, String what) {\n"
@@ -2352,14 +2359,16 @@
       "        long s = AlienJniBridge.leaf(AlienJniBridge.LEAF_SETTLE, 0L, 0L);\n"
       "        long t28 = AlienJniBridge.leaf(AlienJniBridge.LEAF_TRACK, 0L, 0L);\n"
       "        long t29 = AlienJniBridge.leaf(29, 0L, 0L);\n"
+      "        long t30 = AlienJniBridge.leaf(30, 0L, 0L);\n"
       "        String want = \"Stale am_android_leaf_s: no \" + (c == 0L ? \"LEAF_COMMIT (op 26)\"\n"
       "            : s == 0L ? \"LEAF_SETTLE (op 27)\" : t28 == 0L ? \"LEAF_TRACK (op 28)\"\n"
-      "            : t29 == 0L ? \"LEAF_SCROLL_OK (op 29)\" : \"LEAF_STAGE (op 30)\");\n"
+      "            : t29 == 0L ? \"LEAF_SCROLL_OK (op 29)\" : t30 == 0L ? \"LEAF_STAGE (op 30)\"\n"
+      "            : \"LEAF_TREE (op 31)\");\n"
       "        check((c == 0L || ((c >> 32) & 1024L) != 0L) && (s == 0L || ((s >> 32) & 1024L) != 0L)\n"
       "            && (t28 == 0L || t28 == 1024L) && (t29 == 0L || t29 == 1024L)\n"
-      "            && AlienJniBridge.leaf(30, 0L, 0L) == 0L\n"
+      "            && (t30 == 0L || t30 == (1024L << 32)) && AlienJniBridge.leaf(31, 0L, 0L) == 0L\n"
       "            && AlienJniBridge.leaf(AlienJniBridge.LEAF_EPOCH, 3L, 1L, 0L, 4L, 0L, 0L, 0L) == 1L,\n"
-      "            \"leaf object is not a stale op 26 through 30 leaf\");\n"
+      "            \"leaf object is not a stale op 26 through 31 leaf\");\n"
       "        AlienViewBackend b = (AlienViewBackend) Proxy.newProxyInstance(StaleProbe.class.getClassLoader(),\n"
       "            new Class<?>[] {AlienViewBackend.class}, (p, m, a) -> {\n"
       "                Class<?> t = m.getReturnType();\n"
@@ -2451,7 +2460,8 @@
                         (!io !fs !fs-ro !exec)
     (stale-cases tl root jc wd cls srcs (sh/path-join pdir "StaleProbe.java")
       (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")) ""
-      (list (vec "30" "stage a b c d e f g" (create-probe-30-java))
+      (list (vec "31" "tree a b c d e f g" (create-probe-31-java))
+            (vec "30" "stage a b c d e f g" (create-probe-30-java))
             (vec "29" "scroll_ok a b c d e f g" (create-probe-29-java))
             (vec "28" "track a b c d" (create-probe-28-java))
             (vec "27" "settle a b c d e f g" (create-probe-27-java))
