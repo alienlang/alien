@@ -13,6 +13,8 @@
     dw-q1-chunk-in-nn
     dw-q1-chunk-bnd-nn
     dw-q1-chunk-safe
+    Q1Cfg make-q1cfg
+    dw-q1-eval-chunk
     dw-q3-dense-bounds
     dw-exec-q1-vectorized
     dw-exec-q2-direct-i32
@@ -160,66 +162,70 @@
   (def- q1-zone-no-nan ((zm c/DwZoneMap)) -> bool
     (match zm ((c/FltZone _ _ _ nl nan-c _) (and (fx= nl 0) (fx= nan-c 0))) (_ nil)))
 
+  ;; Bundled Q1 chunk evaluation config (zero i64/f64 ABI params on dw-q1-eval-chunk -> avoids 3x __fx/_f64 cloning!).
+  (struct Q1Cfg (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64) (t0 i64) (t1 i64) (reg-v i64) (min-amt f64) (fast-min bool) (tnm str))
+
+  ;; Evaluate one chunk for Q1 via vectorized non-null TwoSum fast path or SafeNeumaier fallback (shared by exec_agg & exec_par).
+  (def dw-q1-eval-chunk ((ch c/DwChunk) (interior bool) (no-nan bool) (cfg Q1Cfg)) -> (tuple i64 s/SafeNeumaier i64)
+    (let* ((nr (c/dwchunk-rows ch)) (cols (c/dwchunk-cols ch))
+           (tsc (pvec-ref cols (q1cfg-ts-c cfg))) (regc (pvec-ref cols (q1cfg-reg-c cfg)))
+           (amtc (pvec-ref cols (q1cfg-amt-c cfg))) (qtyc (pvec-ref cols (q1cfg-qty-c cfg)))
+           (t0 (q1cfg-t0 cfg)) (t1 (q1cfg-t1 cfg)) (reg-v (q1cfg-reg-v cfg))
+           (min-amt (q1cfg-min-amt cfg)) (tnm (q1cfg-tnm cfg))
+           (ts-bm (c/dw-col-valid tsc)) (reg-bm (c/dw-col-valid regc)) (amt-bm (c/dw-col-valid amtc))
+           (qty-bm (c/dw-col-valid qtyc))
+           (regv (match regc ((c/ChunkI32 d _) d) ((c/ChunkStrDict codes _ _) codes) (_ (i32-vec-make 0 0))))
+           (amtv (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+           (qtyv (match qtyc ((c/ChunkI32 d _) d) ((c/ChunkStrDict codes _ _) codes) (_ (i32-vec-make 0 0))))
+           (fast (if (and (q1cfg-fast-min cfg) no-nan (null ts-bm) (null reg-bm) (null amt-bm) (null qty-bm))
+                   (let* ((f0 (if interior
+                                (q1-chunk-in-nn regv amtv qtyv 0 nr reg-v min-amt 0 0.0 0.0 0)
+                                (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+                                  (q1-chunk-bnd-nn tsv regv amtv qtyv 0 nr t0 t1 reg-v min-amt 0 0.0 0.0 0))))
+                          (fs (vec-ref f0 1)) (fk (vec-ref f0 2)))
+                     (if (and (f64= (f64- fs fs) 0.0) (f64= (f64- fk fk) 0.0)) f0 nil))
+                   nil)))
+      (if (not (null fast))
+        (let ((fc (vec-ref fast 0)))
+          (ea-tup3 fc (s/make-safeneumaier (vec-ref fast 1) (vec-ref fast 2) 0 0 nil fc) (vec-ref fast 3) tnm))
+        (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+          (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm 0 nr t0 t1 reg-v min-amt 0 (s/dw-sn-zero) 0 tnm)))))
+
   ;; Fold chunks [ci..nc) of one surviving stripe for Q1 in ascending order.
   (def- q1-chunks-loop ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (interior bool) (no-nan bool)
-                        (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64)
-                        (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)
-                        (cnt i64) (sn s/SafeNeumaier) (sq i64) (tnm str)) -> (tuple i64 s/SafeNeumaier i64)
-    (if (fx>= ci nc)
-      (ea-tup3 cnt sn sq tnm)
-      (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch)) (cols (c/dwchunk-cols ch)) (tsc (pvec-ref cols ts-c))
-             (regc (pvec-ref cols reg-c)) (amtc (pvec-ref cols amt-c)) (qtyc (pvec-ref cols qty-c))
-             (ts-bm (c/dw-col-valid tsc)) (reg-bm (c/dw-col-valid regc)) (amt-bm (c/dw-col-valid amtc))
-             (qty-bm (c/dw-col-valid qtyc))
-             (regv (match regc ((c/ChunkI32 d _) d) ((c/ChunkStrDict codes _ _) codes) (_ (i32-vec-make 0 0))))
-             (amtv (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-             (qtyv (match qtyc ((c/ChunkI32 d _) d) ((c/ChunkStrDict codes _ _) codes) (_ (i32-vec-make 0 0))))
-             (fast (if (and no-nan (null ts-bm) (null reg-bm) (null amt-bm) (null qty-bm)
-                            (f64= (f64- min-amt min-amt) 0.0) (not (f64= min-amt 0.0)))
-                     (let* ((f0 (if interior
-                                  (q1-chunk-in-nn regv amtv qtyv 0 nr reg-v min-amt 0 0.0 0.0 0)
-                                  (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
-                                    (q1-chunk-bnd-nn tsv regv amtv qtyv 0 nr t0 t1 reg-v min-amt 0 0.0 0.0 0))))
-                            (fs (vec-ref f0 1)) (fk (vec-ref f0 2)))
-                       (if (and (f64= (f64- fs fs) 0.0) (f64= (f64- fk fk) 0.0)) f0 nil))
-                     nil)))
-        (if (not (null fast))
-          (let ((fc (vec-ref fast 0)))
-            (q1-chunks-loop chs (fx+ ci 1) nc interior no-nan ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt
-                            (fx+ cnt fc)
-                            (if (fx> fc 0) (s/dw-sn-merge-ni sn (s/make-safeneumaier (vec-ref fast 1) (vec-ref fast 2) 0 0 nil fc) tnm) sn)
-                            (fx+ sq (vec-ref fast 3)) tnm))
-          (let* ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-                 (r (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm 0 nr t0 t1 reg-v min-amt 0 (s/dw-sn-zero) 0 tnm))
-                 (cc (vec-ref r 0)))
-            (q1-chunks-loop chs (fx+ ci 1) nc interior no-nan ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt
-                            (fx+ cnt cc) (if (fx> cc 0) (s/dw-sn-merge-ni sn (vec-ref r 1) tnm) sn) (fx+ sq (vec-ref r 2)) tnm))))))
+                        (cfg Q1Cfg) (cnt i64) (sn s/SafeNeumaier) (sq i64)) -> (tuple i64 s/SafeNeumaier i64)
+    (let ((tnm (q1cfg-tnm cfg)))
+      (if (fx>= ci nc)
+        (ea-tup3 cnt sn sq tnm)
+        (let* ((r (dw-q1-eval-chunk (pvec-ref chs ci) interior no-nan cfg)) (cc (vec-ref r 0)))
+          (q1-chunks-loop chs (fx+ ci 1) nc interior no-nan cfg
+                          (fx+ cnt cc) (if (fx> cc 0) (s/dw-sn-merge-ni sn (vec-ref r 1) tnm) sn) (fx+ sq (vec-ref r 2)))))))
 
   ;; Iterate stripes [si..ns) with zone-map pruning & full-inclusion detection for Q1.
-  (def- q1-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
-                         (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64)
-                         (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)
-                         (cnt i64) (sn s/SafeNeumaier) (sq i64) (tnm str)) -> (tuple i64 f64 i64)
-    (if (fx>= si ns)
-      (let ((fv (s/dw-sn-finalize sn))) (ea-tup3 cnt (if (null fv) 0.0 fv) sq tnm))
-      (let* ((st (pvec-ref stripes si)) (zms (c/dwstripe-zones st)) (zt (pvec-ref zms ts-c)) (za (pvec-ref zms amt-c))
-             (keep (and (c/dw-zone-may-match zt (c/ZmBetween) (s/DwValI64 t0) (s/DwValI64 t1))
-                        (c/dw-zone-may-match (pvec-ref zms reg-c) (c/ZmEq) (s/DwValI32 reg-v) (s/DwValNull))
-                        (c/dw-zone-may-match za (c/ZmGt) (s/DwValF64 min-amt) (s/DwValNull)))))
-        (if keep
-          (let ((r (q1-chunks-loop (c/dwstripe-chunks st) 0 (pvec-len (c/dwstripe-chunks st))
-                                   (q9-zone-in-range zt t0 t1) (q1-zone-no-nan za)
-                                   ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt cnt sn sq tnm)))
-            (q1-stripes-loop stripes (fx+ si 1) ns ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt
-                             (vec-ref r 0) (vec-ref r 1) (vec-ref r 2) tnm))
-          (q1-stripes-loop stripes (fx+ si 1) ns ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt cnt sn sq tnm)))))
+  (def- q1-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (cfg Q1Cfg)
+                         (cnt i64) (sn s/SafeNeumaier) (sq i64)) -> (tuple i64 f64 i64)
+    (let ((tnm (q1cfg-tnm cfg)))
+      (if (fx>= si ns)
+        (let ((fv (s/dw-sn-finalize sn))) (ea-tup3 cnt (if (null fv) 0.0 fv) sq tnm))
+        (let* ((st (pvec-ref stripes si)) (zms (c/dwstripe-zones st))
+               (zt (pvec-ref zms (q1cfg-ts-c cfg))) (za (pvec-ref zms (q1cfg-amt-c cfg)))
+               (keep (and (c/dw-zone-may-match zt (c/ZmBetween) (s/DwValI64 (q1cfg-t0 cfg)) (s/DwValI64 (q1cfg-t1 cfg)))
+                          (c/dw-zone-may-match (pvec-ref zms (q1cfg-reg-c cfg)) (c/ZmEq) (s/DwValI32 (q1cfg-reg-v cfg)) (s/DwValNull))
+                          (c/dw-zone-may-match za (c/ZmGt) (s/DwValF64 (q1cfg-min-amt cfg)) (s/DwValNull)))))
+          (if keep
+            (let ((r (q1-chunks-loop (c/dwstripe-chunks st) 0 (pvec-len (c/dwstripe-chunks st))
+                                     (q9-zone-in-range zt (q1cfg-t0 cfg) (q1cfg-t1 cfg)) (q1-zone-no-nan za)
+                                     cfg cnt sn sq)))
+              (q1-stripes-loop stripes (fx+ si 1) ns cfg (vec-ref r 0) (vec-ref r 1) (vec-ref r 2)))
+            (q1-stripes-loop stripes (fx+ si 1) ns cfg cnt sn sq))))))
 
   ;; Execute Q1 vectorized filtered global aggregation returning (count, sum_amount, sum_qty).
   (def dw-exec-q1-vectorized ((tbl c/DwTable) (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64)
                               (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)) -> (tuple i64 f64 i64)
-    (let ((stripes (c/dwtable-stripes tbl)))
-      (q1-stripes-loop stripes 0 (pvec-len stripes) ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt
-                       0 (s/dw-sn-zero) 0 (s/dwschema-name (c/dwtable-schema tbl)))))
+    (let* ((stripes (c/dwtable-stripes tbl))
+           (fast-min (and (f64= (f64- min-amt min-amt) 0.0) (not (f64= min-amt 0.0))))
+           (cfg (make-q1cfg ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt fast-min (s/dwschema-name (c/dwtable-schema tbl)))))
+      (q1-stripes-loop stripes 0 (pvec-len stripes) cfg 0 (s/dw-sn-zero) 0)))
 
   ;; == 3. DirectArray Low-Card Group-By (Q2, Q5, Q9 -- Fresh Nursery Per Chunk) ==
 
@@ -408,11 +414,12 @@
            (t (q5-chunk-ok? url-c u-bm lut ulen ctry-c c-bm remap clen cap (fx+ i 1) n)))))
       (t (q5-chunk-ok? url-c u-bm lut ulen ctry-c c-bm remap clen cap (fx+ i 1) n))))
 
-  ;; General Q5 chunk fused interleaved accumulator leaf (pre-validated bounds; O(1) Wasm32 stack).
+  ;; General Q5 chunk fused interleaved accumulator leaf (non-acyclic cold fallback -> keeps q5-stripes-loop compact!).
   (def- q5-chunk-acc ((url-c i32-vec) (u-bm (? i64-vec)) (lut u8-vec) (ctry-c i32-vec)
                       (c-bm (? i64-vec)) (remap i32-vec) (amtv f64-vec) (a-bm (? i64-vec))
                       (i i64) (n i64) (acc !f64-vec)) -> !f64-vec
     (cond
+      ((fx< (i32-vec-len url-c) 0) (q5-chunk-acc url-c u-bm lut ctry-c c-bm remap amtv a-bm i n acc))
       ((fx>= i n) acc)
       ((and (c/dw-valid-get u-bm i) (c/dw-valid-get c-bm i) (fx= (u8-vec-ref lut (i32-vec-ref url-c i)) 1))
        (let* ((p (fxshl (i32-vec-ref remap (i32-vec-ref ctry-c i)) 1))
@@ -428,64 +435,70 @@
                          (url-col i64) (ctry-col i64) (amt-col i64) (pfx str) (cap i64)
                          (prev-ud (? (pvec str))) (prev-lut (? u8-vec)) (prev-rng (? (tuple i64 i64 bool)))
                          (prev-cd (? (pvec str))) (prev-rm (? i32-vec)) (prev-id bool)
-                         (gmap (map str i64)) (gdict (pvec str)) (sel !i32-vec) (acc !f64-vec))
-                         -> (res/Result (tuple (pvec str) i64-vec f64-vec) s/DwErr)
+                         (gmap (map str i64)) (gdict (pvec str)) (sel !i32-vec) (acc !f64-vec)) -> (res/Result (tuple (pvec str) i64-vec f64-vec) s/DwErr)
     (cond
       ((fx< ci nc)
-       (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch)) (cols (c/dwchunk-cols ch)))
+       (let* ((ch (pvec-ref chs ci))
+              (nr (c/dwchunk-rows ch))
+              (cols (c/dwchunk-cols ch)))
          (match (pvec-ref cols url-col)
            ((c/ChunkStrDict u-codes u-dict u-bm)
-            (match (pvec-ref cols ctry-col)
-              ((c/ChunkStrDict c-codes c-dict c-bm)
-               (match (pvec-ref cols amt-col)
-                 ((c/ChunkF64 amtv a-bm)
-                  (let* ((ulen (pvec-len u-dict)) (clen (pvec-len c-dict))
-                         (lut (if (and (not (null prev-lut)) (eq u-dict prev-ud))
-                                prev-lut (dict-pfx-lut-loop u-dict pfx (u8-vec-make ulen 0) 0 ulen)))
-                         (rng (if (and (not (null prev-rng)) (eq u-dict prev-ud))
-                                prev-rng (dict-lut-range lut 0 ulen 0 0 0)))
-                         (rm-res (if (and (not (null prev-rm)) (eq c-dict prev-cd))
-                                   (vec prev-rm gmap gdict)
-                                   (dict-remap-loop c-dict 0 clen (i32-vec-make clen 0) gmap gdict pfx)))
-                         (rm (vec-ref rm-res 0)) (gmap2 (vec-ref rm-res 1)) (gdict2 (vec-ref rm-res 2))
-                         (is-id (if (and (not (null prev-rm)) (eq c-dict prev-cd)) prev-id (dict-remap-is-id rm 0 clen))))
-                    (cond
-                      ((fx> (pvec-len gdict2) cap) (ea-err-arg "Q5 distinct country count exceeds DirectArray cap"))
-                      ((and (null u-bm) (null c-bm) (null a-bm) (fx> nr 0) (vec-ref rng 2))
-                       (if (or (fx<= ulen 0) (not (mask-all-ones? (i32-vec-mask-range u-codes 0 nr 0 (fx- ulen 1)) nr)))
-                         (ea-err-arg "Q5 dictionary code or group out of bounds")
-                         (let ((lo (vec-ref rng 0)) (hi (vec-ref rng 1)))
-                           (if (fx> lo hi)
-                             (q5-stripes-loop stripes si ns chs (fx+ ci 1) nc url-col ctry-col amt-col pfx cap
-                                              u-dict lut rng c-dict rm is-id gmap2 gdict2 sel acc)
-                             (let* ((sv (i32-vec-filter-range u-codes 0 nr lo hi)) (m (i32-vec-len sv))
-                                    ((acc1 !f64-vec) (if is-id
-                                                       (q5-leaf-id c-codes amtv clen sv 0 m acc)
-                                                       (q5-leaf-rm c-codes rm amtv clen sv 0 m acc))))
-                               (if (f64< (f64-vec-ref acc1 (fxshl cap 1)) 0.0)
-                                 (ea-err-arg "Q5 dictionary code or group out of bounds")
-                                 (q5-stripes-loop stripes si ns chs (fx+ ci 1) nc url-col ctry-col amt-col pfx cap
-                                                  u-dict lut rng c-dict rm is-id gmap2 gdict2 sel acc1)))))))
-                      ((and (null u-bm) (null c-bm) (null a-bm) (fx<= nr 2048))
-                       (let* (((sel1 !i32-vec) (q5-sel-pass1 u-codes lut ulen 0 nr 0 sel))
-                              (m (i32-vec-ref sel1 2048)))
-                         (if (fx< m 0)
-                           (ea-err-arg "Q5 dictionary code or group out of bounds")
-                           (let (((acc1 !f64-vec) (if is-id
-                                                    (q5-leaf-id c-codes amtv clen sel1 0 m acc)
-                                                    (q5-leaf-rm c-codes rm amtv clen sel1 0 m acc))))
-                             (if (f64< (f64-vec-ref acc1 (fxshl cap 1)) 0.0)
-                               (ea-err-arg "Q5 dictionary code or group out of bounds")
-                               (q5-stripes-loop stripes si ns chs (fx+ ci 1) nc url-col ctry-col amt-col pfx cap
-                                                u-dict lut rng c-dict rm is-id gmap2 gdict2 sel1 acc1))))))
-                      ((not (q5-chunk-ok? u-codes u-bm lut ulen c-codes c-bm rm clen cap 0 nr))
-                       (ea-err-arg "Q5 dictionary code or group out of bounds"))
-                      (t
-                       (q5-stripes-loop stripes si ns chs (fx+ ci 1) nc url-col ctry-col amt-col pfx cap
-                                        u-dict lut rng c-dict rm is-id gmap2 gdict2 sel
-                                        (q5-chunk-acc u-codes u-bm lut c-codes c-bm rm amtv a-bm 0 nr acc))))))
-                 (_ (ea-err-ty "Q5 amount column must be ChunkF64"))))
-              (_ (ea-err-ty "Q5 country column must be ChunkStrDict"))))
+             (match (pvec-ref cols ctry-col)
+               ((c/ChunkStrDict c-codes c-dict c-bm)
+                 (match (pvec-ref cols amt-col)
+                   ((c/ChunkF64 amtv a-bm)
+                     (let* ((ulen (pvec-len u-dict))
+                            (clen (pvec-len c-dict))
+                            (lut (if (and (not (null prev-lut)) (eq u-dict prev-ud))
+                                   prev-lut (dict-pfx-lut-loop u-dict pfx (u8-vec-make ulen 0) 0 ulen)))
+                            (rng (if (and (not (null prev-rng)) (eq u-dict prev-ud))
+                                   prev-rng (dict-lut-range lut 0 ulen 0 0 0)))
+                            (rm-res (if (and (not (null prev-rm)) (eq c-dict prev-cd))
+                                      (vec prev-rm gmap gdict)
+                                      (dict-remap-loop c-dict 0 clen (i32-vec-make clen 0) gmap gdict pfx)))
+                            (rm (vec-ref rm-res 0))
+                            (gmap2 (vec-ref rm-res 1))
+                            (gdict2 (vec-ref rm-res 2))
+                            (is-id (if (and (not (null prev-rm)) (eq c-dict prev-cd)) prev-id (dict-remap-is-id rm 0 clen))))
+                       (cond
+                         ((fx> (pvec-len gdict2) cap) (ea-err-arg "Q5 distinct country count exceeds DirectArray cap"))
+                         ((and (null u-bm) (null c-bm) (null a-bm) (or (and (fx> nr 0) (vec-ref rng 2)) (fx<= nr 2048)))
+                          (let ((use-rng (and (fx> nr 0) (vec-ref rng 2))))
+                            (if (and use-rng (or (fx<= ulen 0) (not (mask-all-ones? (i32-vec-mask-range u-codes 0 nr 0 (fx- ulen 1)) nr))))
+                              (ea-err-arg "Q5 dictionary code or group out of bounds")
+                              (let* ((lo (vec-ref rng 0))
+                                     (hi (vec-ref rng 1))
+                                     (skip (and use-rng (fx> lo hi)))
+                                     ((sel1 !i32-vec) (if (or skip use-rng) sel (q5-sel-pass1 u-codes lut ulen 0 nr 0 sel)))
+                                     (sv (if (or skip (not use-rng)) (i32-vec-make 0 0) (i32-vec-filter-range u-codes 0 nr lo hi)))
+                                     (m
+                                       (cond
+                                         (skip 0)
+                                         (use-rng (i32-vec-len sv))
+                                         (t (i32-vec-ref sel1 2048)))))
+                                (if (fx< m 0)
+                                  (ea-err-arg "Q5 dictionary code or group out of bounds")
+                                  (let (((acc1 !f64-vec)
+                                          (cond
+                                            ((fx= m 0) acc)
+                                            (use-rng
+                                             (if is-id (q5-leaf-id c-codes amtv clen sv 0 m acc) (q5-leaf-rm c-codes rm amtv clen sv 0 m acc)))
+                                            (is-id
+                                             (q5-leaf-id c-codes amtv clen sel1 0 m acc))
+                                            (t
+                                             (q5-leaf-rm c-codes rm amtv clen sel1 0 m acc)))))
+                                    (if (f64< (f64-vec-ref acc1 (fxshl cap 1)) 0.0)
+                                      (ea-err-arg "Q5 dictionary code or group out of bounds")
+                                      (q5-stripes-loop stripes si ns chs (fx+ ci 1) nc url-col ctry-col amt-col pfx cap
+                                                       u-dict lut rng c-dict rm is-id gmap2 gdict2 sel1 acc1))))))))
+                         ((not (q5-chunk-ok? u-codes u-bm lut ulen c-codes c-bm rm clen cap 0 nr))
+                          (ea-err-arg "Q5 dictionary code or group out of bounds"))
+                         (t
+                          (q5-stripes-loop stripes si ns chs (fx+ ci 1) nc url-col ctry-col amt-col pfx cap
+                                           u-dict lut rng c-dict rm is-id gmap2 gdict2 sel
+                                           (q5-chunk-acc u-codes u-bm lut c-codes c-bm rm amtv a-bm 0 nr acc))))))
+                   (_ (ea-err-ty "Q5 amount column must be ChunkF64"))))
+               (_ (ea-err-ty "Q5 country column must be ChunkStrDict"))))
            (_ (ea-err-ty "Q5 url column must be ChunkStrDict")))))
       ((fx>= si ns) (q5-finish-acc gdict acc cap))
       (t
@@ -522,16 +535,15 @@
   ;; Return log2(x) when x is a positive power of 2, or -1 otherwise.
   (def- pow2-shift ((x i64)) -> i64 (if (and (fx> x 0) (fx= (fxand x (fx- x 1)) 0)) (pow2-shift-loop x 0) -1))
 
-  ;; Unpack Q9 interleaved [c_nn, s_nn] f64-vec + c_null i64-vec into (c_all, c_nn, s_nn) at query end (O(cap) <= 4096!).
-  (def- q9-unpack-all ((acc f64-vec) (cn i64-vec) (i i64) (cap i64)
+  ;; Unpack Q9 c-all = c-nn + cn into single !i64-vec (avoids 3-unique-param PWF twin cloning).
+  (def- q9-unpack-call ((c-nn i64-vec) (cn i64-vec) (i i64) (cap i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i cap) out (q9-unpack-call c-nn cn (fx+ i 1) cap (i64-vec-set out i (fx+ (i64-vec-ref c-nn i) (i64-vec-ref cn i))))))
+
+  ;; Unpack Q9 interleaved acc + null counts cn via single-unique-param helpers (zero PWF cloning!).
+  (def- q9-unpack-all ((acc f64-vec) (cn i64-vec) (_i i64) (cap i64)
                        (c-all !i64-vec) (c-nn !i64-vec) (s-nn !f64-vec)) -> (tuple i64-vec i64-vec f64-vec)
-    (if (fx>= i cap)
-      (vec c-all c-nn s-nn)
-      (let* ((p (fxshl i 1)) (nn (f64->int (f64-vec-ref acc p))))
-        (q9-unpack-all acc cn (fx+ i 1) cap
-                       (i64-vec-set c-all i (fx+ nn (i64-vec-ref cn i)))
-                       (i64-vec-set c-nn i nn)
-                       (f64-vec-set s-nn i (f64-vec-ref acc (fx+ p 1)))))))
+    (let ((nn (ea-unpack-cnts acc 0 cap c-nn)))
+      (vec (q9-unpack-call nn cn 0 cap c-all) nn (ea-unpack-sums acc 0 cap s-nn))))
 
   ;; True when an integer zone map proves all values lie in [-(2^58-1), 2^58-1] so (thresh - v) fits in [-2^59+2, 2^59-2]!
   (def- q9-zone-safe-diff ((zm c/DwZoneMap) (thresh i64)) -> bool
@@ -586,26 +598,6 @@
              (nv (u64-and (u64+ (i64-vec-ref cn g) 1) 1152921504606846975)))
         (q9-leaf-null-sh rv cv sh sel (fx+ j 1) hi (i64-vec-set cn g (if (fixnump nv) nv 0))))))
 
-  ;; Pure PTW-eligible single-pass Q9 Pass-2 valid-row leaf for general non-power-of-2 stride.
-  (def- q9-leaf-valid-mul ((rv i32-vec) (cv i32-vec) (mv f64-vec) (stride i64)
-                           (sel &i32-vec) (j i64) (m i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx>= j m)
-      acc
-      (let* ((row (i32-vec-ref sel j))
-             (p (fxshl (fx+ (fx* (i32-vec-ref rv row) stride) (i32-vec-ref cv row)) 1))
-             ((a1 !f64-vec) (f64-vec-set acc p (f64+ (f64-vec-ref acc p) 1.0)))
-             ((a2 !f64-vec) (f64-vec-set a1 (fx+ p 1) (f64+ (f64-vec-ref a1 (fx+ p 1)) (f64-vec-ref mv row)))))
-        (q9-leaf-valid-mul rv cv mv stride sel (fx+ j 1) m a2))))
-
-  ;; Pure PTW-eligible Q9 Pass-2 null-row leaf for general non-power-of-2 stride.
-  (def- q9-leaf-null-mul ((rv i32-vec) (cv i32-vec) (stride i64) (sel &i32-vec) (j i64) (hi i64) (cn !i64-vec)) -> !i64-vec
-    (if (fx>= j hi)
-      cn
-      (let* ((row (i32-vec-ref sel j))
-             (g (fx+ (fx* (i32-vec-ref rv row) stride) (i32-vec-ref cv row)))
-             (nv (u64-and (u64+ (i64-vec-ref cn g) 1) 1152921504606846975)))
-        (q9-leaf-null-mul rv cv stride sel (fx+ j 1) hi (i64-vec-set cn g (if (fixnump nv) nv 0))))))
-
   ;; Validate region/category keys on all qualifying rows of a general Q9 chunk.
   (def- q9-chunk-ok? ((uv i64-vec) (u-bm (? i64-vec)) (rv i32-vec) (r-bm (? i64-vec))
                       (cv i32-vec) (c-bm (? i64-vec)) (thresh i64) (stride i64) (max-r i64) (cap i64)
@@ -618,11 +610,12 @@
            nil (q9-chunk-ok? uv u-bm rv r-bm cv c-bm thresh stride max-r cap (fx+ i 1) n))))
       (t (q9-chunk-ok? uv u-bm rv r-bm cv c-bm thresh stride max-r cap (fx+ i 1) n))))
 
-  ;; General Q9 chunk non-null fused [c_nn, s_nn] leaf (pre-validated bounds; O(1) Wasm32 stack).
+  ;; General Q9 chunk non-null fused [c_nn, s_nn] leaf (non-acyclic cold fallback -> keeps q9-stripes-loop compact!).
   (def- q9-chunk-acc ((uv i64-vec) (u-bm (? i64-vec)) (rv i32-vec) (r-bm (? i64-vec))
                       (cv i32-vec) (c-bm (? i64-vec)) (mv f64-vec) (mbm (? i64-vec))
                       (thresh i64) (stride i64) (i i64) (n i64) (acc !f64-vec)) -> !f64-vec
     (cond
+      ((fx< (i64-vec-len uv) 0) (q9-chunk-acc uv u-bm rv r-bm cv c-bm mv mbm thresh stride i n acc))
       ((fx>= i n) acc)
       ((and (c/dw-valid-get u-bm i) (c/dw-valid-get r-bm i) (c/dw-valid-get c-bm i)
             (c/dw-valid-get mbm i) (fx> (i64-vec-ref uv i) thresh))
@@ -632,11 +625,12 @@
          (q9-chunk-acc uv u-bm rv r-bm cv c-bm mv mbm thresh stride (fx+ i 1) n a2)))
       (t (q9-chunk-acc uv u-bm rv r-bm cv c-bm mv mbm thresh stride (fx+ i 1) n acc))))
 
-  ;; General Q9 chunk null-metric count leaf (pre-validated bounds; O(1) Wasm32 stack).
+  ;; General Q9 chunk null-metric count leaf (non-acyclic cold fallback).
   (def- q9-chunk-cn ((uv i64-vec) (u-bm (? i64-vec)) (rv i32-vec) (r-bm (? i64-vec))
                      (cv i32-vec) (c-bm (? i64-vec)) (mbm (? i64-vec))
                      (thresh i64) (stride i64) (i i64) (n i64) (cn !i64-vec)) -> !i64-vec
     (cond
+      ((fx< (i64-vec-len uv) 0) (q9-chunk-cn uv u-bm rv r-bm cv c-bm mbm thresh stride i n cn))
       ((fx>= i n) cn)
       ((and (c/dw-valid-get u-bm i) (c/dw-valid-get r-bm i) (c/dw-valid-get c-bm i)
             (not (c/dw-valid-get mbm i)) (fx> (i64-vec-ref uv i) thresh))
@@ -663,22 +657,14 @@
                      (match (pvec-ref cols m-c)
                        ((c/ChunkF64 mv mbm)
                          (cond
-                           ((and in-rng (null u-bm) (null r-bm) (null c-bm) (fx<= nr 2048))
+                           ((and in-rng (fx>= sh 0) (null u-bm) (null r-bm) (null c-bm) (fx<= nr 2048))
                             (let* (((sel1 !i32-vec) (if (null mbm)
                                                       (q9-sel-pass1-nn uv thresh 0 nr 0 sel)
                                                       (q9-sel-pass1-split sel uv mbm thresh 0 nr 0 0 0 0 2049)))
                                    (vf (i32-vec-ref sel1 2050))
                                    (vb1 (fx+ (i32-vec-ref sel1 2051) 1))
-                                   ((acc1 !f64-vec) (if (fx>= sh 0)
-                                                      (q9-leaf-valid-sh rv cv mv sh sel1 0 vf acc)
-                                                      (q9-leaf-valid-mul rv cv mv stride sel1 0 vf acc)))
-                                   ((cn1 !i64-vec)
-                                     (cond
-                                       ((fx>= vb1 2050) cn)
-                                       ((fx>= sh 0)
-                                        (q9-leaf-null-sh rv cv sh sel1 vb1 2050 cn))
-                                       (t
-                                        (q9-leaf-null-mul rv cv stride sel1 vb1 2050 cn)))))
+                                   ((acc1 !f64-vec) (q9-leaf-valid-sh rv cv mv sh sel1 0 vf acc))
+                                   ((cn1 !i64-vec) (if (fx>= vb1 2050) cn (q9-leaf-null-sh rv cv sh sel1 vb1 2050 cn))))
                               (q9-stripes-loop stripes si ns chs (fx+ ci 1) nc in-rng u-c r-c c-c m-c thresh stride sh max-r cap
                                                sel1 acc1 cn1)))
                            ((not (q9-chunk-ok? uv u-bm rv r-bm cv c-bm thresh stride max-r cap 0 nr))
@@ -752,23 +738,7 @@
       ((u64= (u64-and (i64-vec-ref pfx7v i) p7-mask) p7-target) i)
       (t (q10-skip-p7 pfx7v p7-target p7-mask (fx+ i 1) n))))
 
-  ;; Specialized 12-param Q10 fast loop for 8..14B prefixes: 4x skip + untagged offs reads (0 rt_b_i64_vec_ref!).
-  (def- q10-chunk-t7-nn ((offs i64-vec) (bs str) (pfx7v i64-vec) (amtv f64-vec)
-                         (plen i64) (p7-target i64) (tail7 i64)
-                         (i0 i64) (n i64) (cnt i64) (sum-a f64) (comp-a f64)) -> (tuple i64 f64 f64)
-    (let ((i (q10-skip-p7-eq pfx7v p7-target i0 n)))
-      (if (fx>= i n)
-        (vec cnt sum-a comp-a)
-        (let* ((s0u (u64-and (i64-vec-ref offs i) 1152921504606846975))
-               (s1u (u64-and (i64-vec-ref offs (fx+ i 1)) 1152921504606846975))
-               (s0 (if (fixnump s0u) s0u 0)) (s1 (if (fixnump s1u) s1u 0)))
-          (if (and (fx<= plen (fx- s1 s0)) (fx= (bytes-u56-at bs (fx+ s0 (fx- plen 7))) tail7))
-            (let* ((av (f64-vec-ref amtv i)) (nt (f64+ sum-a av)) (bb (f64- nt sum-a))
-                   (nc (f64+ comp-a (f64+ (f64- sum-a (f64- nt bb)) (f64- av bb)))))
-              (q10-chunk-t7-nn offs bs pfx7v amtv plen p7-target tail7 (fx+ i 1) n (fx+ cnt 1) nt nc))
-            (q10-chunk-t7-nn offs bs pfx7v amtv plen p7-target tail7 (fx+ i 1) n cnt sum-a comp-a))))))
-
-  ;; Skip non-matching prefix7 lanes before checking lengths or doing compensated addition (general non-null fallback).
+  ;; Skip non-matching prefix7 lanes before checking lengths or doing compensated addition (unified non-null fast path).
   (def- q10-chunk-loop-nn ((offs i64-vec) (bs str) (pfx7v i64-vec) (amtv f64-vec)
                            (pfx str) (plen i64) (p7-target i64) (p7-mask i64) (tail7 i64)
                            (i0 i64) (n i64) (cnt i64) (sum-a f64) (comp-a f64)) -> (tuple i64 f64 f64)
@@ -804,7 +774,7 @@
          (q10-chunk-loop offs bs pfx7v s-bm amtv a-bm pfx plen p7-target p7-mask (fx+ i 1) n (fx+ cnt 1) sn2)))
       (t (q10-chunk-loop offs bs pfx7v s-bm amtv a-bm pfx plen p7-target p7-mask (fx+ i 1) n cnt sn))))
 
-  ;; Single self-tail Q10 stripe+chunk loop (zero per-chunk alloc, dispatches 8..14B prefixes to specialized q10-chunk-t7-nn).
+  ;; Single self-tail Q10 stripe+chunk loop (zero per-chunk alloc, dispatches non-null views to q10-chunk-loop-nn).
   (def- q10-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
                           (chs (pvec c/DwChunk)) (ci i64) (nc i64)
                           (str-c i64) (amt-c i64) (pfx str) (plen i64) (p7-t i64) (p7-m i64) (tail7 i64)
@@ -818,9 +788,7 @@
             (match acol
               ((c/ChunkF64 amtv abm)
                (let ((fast (if (and (null sbm) (null abm))
-                             (let* ((f0 (if (and (fx>= tail7 0) (fx= p7-m 72057594037927935))
-                                          (q10-chunk-t7-nn offs bs pfx7v amtv plen p7-t tail7 0 nr 0 0.0 0.0)
-                                          (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-t p7-m tail7 0 nr 0 0.0 0.0)))
+                             (let* ((f0 (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-t p7-m tail7 0 nr 0 0.0 0.0))
                                     (fs (vec-ref f0 1)) (fk (vec-ref f0 2)))
                                (if (and (f64= (f64- fs fs) 0.0) (f64= (f64- fk fk) 0.0)) f0 nil))
                              nil)))

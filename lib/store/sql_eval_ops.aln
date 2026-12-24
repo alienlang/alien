@@ -10,7 +10,9 @@
           eval-trim-rows eval-filter-rows eval-filter-rows-limit eval-project-rows eval-col-rows eval-values-rows
           eval-group-rows eval-build-hash Jout make-jout jout-rows jout-n jout-scanned eval-jout-add eval-join-cands
           eval-const-conds-fn eval-having-const-false-fn
-          eval-minmax-loop eval-minmax-rep eval-gc-loop eval-minmax-fn eval-lit-rows eval-updated-rows eval-insert-vals)
+          eval-minmax-loop eval-minmax-rep eval-gc-loop eval-minmax-fn eval-lit-rows eval-updated-rows eval-insert-vals
+          eval-vheap-to-list eval-comma-seps eval-agg-values eval-agg-values-rep eval-group-posts eval-exists-union-all
+          eval-join-loop-fn eval-join-int-probe-fn eval-safe-proj-outs-p)
   (import store.sql_bind)
   (import store.sql_util)
 
@@ -571,4 +573,77 @@
       ((null hs) nil)
       ((risky-p ops (car hs)) nil)
       ((and (true-const-cond-p (car hs)) (not (funcall lit-false (car hs))) (not (funcall ev-true-empty (car hs)))) t)
-      (t (eval-having-const-false-fn (cdr hs) ops lit-false ev-true-empty)))))
+      (t (eval-having-const-false-fn (cdr hs) ops lit-false ev-true-empty))))
+
+  ;; Collects h[0..i] row cars into a list in original order for under-filled Top-K heaps.
+  (def (eval-vheap-to-list v) ((h (vec (pair (vec v) i64))) (i i64) (acc (list (vec v)))) -> (list (vec v))
+    (if (fx< i 0) acc (eval-vheap-to-list h (fx- i 1) (cons (car (vec-ref h i)) acc))))
+
+  ;; Builds n copies of default separator v0.
+  (def (eval-comma-seps v) ((n i64) (v0 v) (acc (list v))) -> (list v)
+    (if (fx<= n 0) acc (eval-comma-seps (fx- n 1) v0 (cons v0 acc))))
+
+  ;; Evaluates every AggSpec in specs using av-fn.
+  (def (eval-agg-values v) ((specs (list (AggSpec v))) (av-fn (fn ((AggSpec v)) v)) (acc (list v))) -> (list v)
+    (if (null specs) (reverse acc) (eval-agg-values (cdr specs) av-fn (cons (funcall av-fn (car specs)) acc))))
+
+  ;; Single-pass evaluation of every aggregate of a non-empty group updating representative row on min/max.
+  (def (eval-agg-values-rep v) ((specs (list (AggSpec v))) (mm-fn (fn ((BExpr v) i64 (vec v)) (values v (vec v))))
+                                (av-fn (fn ((AggSpec v)) v)) (acc (list v)) (rep (vec v))) -> (values (list v) (vec v))
+    (if (null specs)
+      (values (reverse acc) rep)
+      (match (car specs)
+        ((AggSpec code args _d)
+         (if (or (fx= code 5) (fx= code 6))
+           (bind (best new-rep) (funcall mm-fn (car args) (if (fx= code 5) -1 1) rep)
+             (eval-agg-values-rep (cdr specs) mm-fn av-fn (cons best acc) new-rep))
+           (eval-agg-values-rep (cdr specs) mm-fn av-fn (cons (funcall av-fn (car specs)) acc) rep))))))
+
+  ;; Post-aggregation rows of every group via gr-fn.
+  (def (eval-group-posts v) ((groups (list (list (vec v)))) (gr-fn (fn ((list (vec v))) (vec v))) (acc (list (vec v)))) -> (list (vec v))
+    (if (null groups) (reverse acc) (eval-group-posts (cdr groups) gr-fn (cons (funcall gr-fn (car groups)) acc))))
+
+  ;; True when a UNION ALL chain produces at least need rows via cnt-fn.
+  (def (eval-exists-union-all c) ((cores (list c)) (need i64) (cnt-fn (fn (c i64) i64))) -> bool
+    (cond ((fx<= need 0) t) ((null cores) nil)
+          (t (let ((got (funcall cnt-fn (car cores) need))) (if (fx>= got need) t (eval-exists-union-all (cdr cores) (fx- need got) cnt-fn))))))
+
+  ;; Generic non-fused join loop joining left rows with right candidates (nested loop, hash bucket or index probe).
+  (def (eval-join-loop-fn v) ((kind i64) (lrows (list (vec v))) (cands-fn (fn ((vec v)) (list (vec v))))
+                              (jc-fn (fn ((vec v) (list (vec v)) (Jout v)) (values (Jout v) bool)))
+                              (jadd-fn (fn ((Jout v) (vec v)) (Jout v))) (nrow (vec v)) (o (Jout v))) -> (list (vec v))
+    (if (null lrows) (reverse (jout-rows o))
+      (let ((lrow (car lrows)))
+        (bind (o2 any) (funcall jc-fn lrow (funcall cands-fn lrow) o)
+          (eval-join-loop-fn kind (cdr lrows) cands-fn jc-fn jadd-fn nrow
+                             (if (and (fx= kind 2) (not any)) (funcall jadd-fn o2 (vcat-vec lrow nrow)) o2))))))
+
+  ;; Generic IntUniqIndex non-fused join probe loop over left rows with row-cap enforcement.
+  (def (eval-join-int-probe-fn v) ((kind i64) (lrows (list (vec v))) (probe-fn (fn ((vec v)) (? (vec v))))
+                                   (nrow (vec v)) (maxr i64) (fail-fn (fn (str) bool))
+                                   (acc (list (vec v))) (cnt i64)) -> (list (vec v))
+    (if (null lrows) (reverse acc)
+      (let* ((lrow (car lrows)) (hit (funcall probe-fn lrow)))
+        (cond
+          (hit (let ((nc (fx+ cnt 1))) (if (fx> nc maxr) (progn (funcall fail-fn "row limit exceeded") nil)
+                                         (eval-join-int-probe-fn kind (cdr lrows) probe-fn nrow maxr fail-fn (cons hit acc) nc))))
+          ((fx= kind 2) (let ((nc (fx+ cnt 1))) (if (fx> nc maxr) (progn (funcall fail-fn "row limit exceeded") nil)
+                                                  (eval-join-int-probe-fn kind (cdr lrows) probe-fn nrow maxr fail-fn (cons (vcat-vec lrow nrow) acc) nc))))
+          (t (eval-join-int-probe-fn kind (cdr lrows) probe-fn nrow maxr fail-fn acc cnt))))))
+
+  ;; True when bound expression e is provably error-free (BCol, BConst, +,-,* over safe args, or ROUND over safe arg + const).
+  (def- (safe-proj-expr-p v) ((e (BExpr v))) -> bool
+    (match e
+      ((BCol _ _ _) t)
+      ((BConst _) t)
+      ((BArith op a b) (and (fx>= op 1) (fx<= op 3) (safe-proj-expr-p a) (safe-proj-expr-p b)))
+      ((BFunc 9 args)
+       (cond ((and (pairp args) (null (cdr args))) (safe-proj-expr-p (car args)))
+             ((and (pairp args) (pairp (cdr args)) (null (cddr args)))
+              (and (safe-proj-expr-p (car args)) (match (cadr args) ((BConst _) t) (_ nil))))
+             (t nil)))
+      (_ nil)))
+
+  ;; True when every projection output outs[i..n) is provably non-raising (required to prune rows safely before projection).
+  (def (eval-safe-proj-outs-p v) ((outs (vec (BExpr v))) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((safe-proj-expr-p (at outs i)) (eval-safe-proj-outs-p outs (fx+ i 1) n)) (t nil))))
