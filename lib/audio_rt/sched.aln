@@ -1756,11 +1756,16 @@
              (cur (or (map-get cs rn) 0)))
         (advance-cursors k (cdr ds) (map-put cs rn (fxand (fx+ cur 1) (fx- cap 1)))))))
 
-  ;; Append one tapped sample per port to a block step's buffer list (in-order via append-end).
+  ;; Prepend one tapped sample per port onto each block step's reversed buffer list in O(P) total (O(1) per port!).
   (def- push-blk-samples ((bufs (list (list ev/Val))) (vals (list ev/Val)) (acc (list (list ev/Val))))
       -> (list (list ev/Val))
     (if (null bufs) (reverse acc)
-      (push-blk-samples (cdr bufs) (cdr vals) (cons (append (car bufs) (list (car vals))) acc))))
+      (push-blk-samples (cdr bufs) (cdr vals) (cons (cons (car vals) (car bufs)) acc))))
+
+  ;; Reverse each port's accumulated block sample list back into chronological order once per block in O(P * b).
+  (def- rev-blk-bufs ((bufs (list (list ev/Val))) (acc (list (list ev/Val)))) -> (list (list ev/Val))
+    (if (null bufs) (reverse acc)
+      (rev-blk-bufs (cdr bufs) (cons (reverse (car bufs)) acc))))
 
   ;; Write the current sample at slot `ctr` into each block buffer region in the slab.
   (def- write-blk-slab ((sl ev/Slab) (rns (list str)) (vals (list ev/Val)) (ctr i64)) -> ev/Slab
@@ -1784,7 +1789,7 @@
                   (bufs (push-blk-samples (or (map-get (schedstate-block-data st) si) nil) vals nil))
                   (ctr1 (fx+ ctr 1)))
              (if (fx= ctr1 b)
-               (let ((pr (ev/make-prims nil bufs (schedstate-cursors st))))
+               (let ((pr (ev/make-prims nil (rev-blk-bufs bufs nil) (schedstate-cursors st))))
                  (match (ev/eval-step (program-kernel p) step sl1 pr)
                    ((res/Err m) (error (cat "audio_rt.sched: block step " (str si) " failed: " m)))
                    ((res/Ok r)
@@ -1812,10 +1817,12 @@
                               (schedstate-with-ctrl-ctrs st (map-put (schedstate-ctrl-ctrs st) si ctr1))))))
           (_ (step-periodic p (cdr sts) (cdr sws) (fx+ si 1) frame-ins souts st))))))
 
-  ;; Extract frame `fr`'s input samples (rounded to f32) across all input channels.
-  (def- frame-inputs ((in-chans (list (list f64))) (fr i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (null in-chans) (reverse acc)
-      (frame-inputs (cdr in-chans) fr (cons (ev/VF (fe/f32-round (nth fr (car in-chans)))) acc))))
+  ;; Extract current head sample (rounded to f32) and remaining channel tails across all input channels in O(C).
+  (def- frame-inputs-step ((in-chans (list (list f64))) (fins (list ev/Val)) (tails (list (list f64))))
+      -> (pair (list ev/Val) (list (list f64)))
+    (if (null in-chans) (cons (reverse fins) (reverse tails))
+      (let ((ch (car in-chans)))
+        (frame-inputs-step (cdr in-chans) (cons (ev/VF (fe/f32-round (car ch))) fins) (cons (cdr ch) tails)))))
 
   ;; Canonicalized f32 outputs of one frame from `out-wires`.
   (def- frame-outputs ((ows (list Wire)) (frame-ins (list ev/Val)) (souts (map i64 (map i64 ev/Val)))
@@ -1847,7 +1854,9 @@
       (let* ((au (apply-units-at p us fr st))
              (us1 (car au))
              (st1 (cdr au))
-             (fins (frame-inputs in-chans fr nil))
+             (fi (frame-inputs-step in-chans nil nil))
+             (fins (car fi))
+             (in-next (cdr fi))
              (rf (run-frame-steps p (ir/kernel-steps (program-kernel p)) (program-step-wires p) 0
                                   fins (schedstate-cursors st1) (schedstate-slab st1) (schedstate-banks st1) (map)))
              (fouts (frame-outputs (program-out-wires p) fins (cdr rf) nil))
@@ -1859,7 +1868,7 @@
              (st3 (retire-due-crossfades p (program-banks p) st2))
              (st4 (step-periodic p (ir/kernel-steps (program-kernel p)) (program-step-wires p) 0
                                  fins (cdr rf) st3)))
-        (run-frames p in-chans (fx+ fr 1) frames us1 st4 (push-outs out-accs fouts nil)))))
+        (run-frames p in-next (fx+ fr 1) frames us1 st4 (push-outs out-accs fouts nil)))))
 
   ;; True when every channel buffer in `chans` has length >= `frames`.
   (def- chans-len-ok ((chans (list (list f64))) (frames i64)) -> bool

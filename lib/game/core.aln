@@ -61,12 +61,13 @@
   (def ag-i64->f64 ((n i64)) -> f64
     (if (fx= n 1) (f64+ (ag-i64->f64 0) 1.0) (f64 (fx+ n 0))))
 
-  ;; Non-inlined masked `strbuf-push-u32!`/`u16!` wrappers (semantic-preserving barriers keep one copy in Wasm32).
+  ;; Non-inlined masked `strbuf-push-u32!` wrapper (semantic-preserving barrier keeps one copy in Wasm32).
   (def- push-u32! ((sb !strbuf) (v i64)) -> !strbuf
     (if (fx= v 4294967296) (push-u32! sb 0) (strbuf-push-u32! sb (fxand v 4294967295))))
 
-  (def- push-u16! ((sb !strbuf) (v i64)) -> !strbuf
-    (if (fx= v 65536) (push-u16! sb 0) (strbuf-push-u16! sb (fxand v 65535))))
+  ;; Pack two u16 values into one u32 write (avoids separate push-u16! helper in Wasm32).
+  (def- push-2u16! ((sb !strbuf) (lo i64) (hi i64)) -> !strbuf
+    (push-u32! sb (fxor (fxand lo 65535) (fxshl (fxand hi 65535) 16))))
 
   ;; Non-inlined checked byte-load wrappers: keep one copy of Wasm32 bounds-check + trap path across game.core parsers.
   (def- u32-at ((b str) (off i64)) -> i64
@@ -239,24 +240,15 @@
   ;; Pinned deterministic inline polynomial trig (Section 5.2, < 6e-8 error, cutoff-free _sin_core).
   (def ag-sin-core ((x f64)) -> f64
     (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
-      (cond
-        ((f64< ax 1000002.0) (sin-core-fin x))
-        ((f64= ax 1000002.0) (sin-core-fin x))
-        (t 0.0))))
+      (if (or (f64< ax 1000002.0) (f64= ax 1000002.0)) (sin-core-fin x) 0.0)))
 
   (def ag-sin ((x f64)) -> f64
     (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
-      (cond
-        ((f64< ax 1.0e6) (sin-core-fin x))
-        ((f64= ax 1.0e6) (sin-core-fin x))
-        (t 0.0))))
+      (if (or (f64< ax 1.0e6) (f64= ax 1.0e6)) (sin-core-fin x) 0.0)))
 
   (def ag-cos ((x f64)) -> f64
     (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
-      (cond
-        ((f64< ax 1.0e6) (sin-core-fin (f64+ x 1.5707963267948966)))
-        ((f64= ax 1.0e6) (sin-core-fin (f64+ x 1.5707963267948966)))
-        (t 0.0))))
+      (if (or (f64< ax 1.0e6) (f64= ax 1.0e6)) (sin-core-fin (f64+ x 1.5707963267948966)) 0.0)))
 
   ;; Deterministic non-zero xorshift32 PRNG (bijection on [1, 2^32 - 1]: x3 is already u32 and x4 != 0 whenever x1 != 0).
   (def ag-rng-next ((s i64)) -> i64
@@ -534,20 +526,14 @@
             ((and has-p (not (ag-param-contract-valid? contract)))
              (r/None))
             (t
-             (let* ((pv-opt (if has-p
-                              (parse-agov-params buf 16 0 for-snapshot contract (f64-vec-make 64 0.0))
-                              (r/Some (f64-vec-make 0 0.0))))
-                    (soff (if has-p 528 16))
-                    (sp-opt (if (fx= scnt 0) (r/Some nil) (parse-agov-spawns buf soff (fx- scnt 1) nil)))
-                    (foff (fx+ soff (fx* scnt 48)))
-                    (fx-opt (if (fx= fcnt 0) (r/Some nil) (parse-agov-fx buf foff (fx- fcnt 1) nil))))
-               (match pv-opt
-                 ((r/None) (r/None))
-                 ((r/Some pv)
-                  (match sp-opt
+             (match (if has-p (parse-agov-params buf 16 0 for-snapshot contract (f64-vec-make 64 0.0)) (r/Some (f64-vec-make 0 0.0)))
+               ((r/None) (r/None))
+               ((r/Some pv)
+                (let ((soff (if has-p 528 16)))
+                  (match (if (fx= scnt 0) (r/Some nil) (parse-agov-spawns buf soff (fx- scnt 1) nil))
                     ((r/None) (r/None))
                     ((r/Some spawns)
-                     (match fx-opt
+                     (match (if (fx= fcnt 0) (r/Some nil) (parse-agov-fx buf (fx+ soff (fx* scnt 48)) (fx- fcnt 1) nil))
                        ((r/None) (r/None))
                        ((r/Some fxs) (r/Some (make-agoverride has-p gen pv spawns fxs)))))))))))))))
 
@@ -558,15 +544,10 @@
         (push-f64-vec v (fx+ i 1) n (strbuf-push-f64! sb val)))))
 
   (def ag-encode-agov-params-only ((gen i64) (params f64-vec)) -> str
-    (let* (((sb0 !strbuf) (strbuf-new 528))
-           ((sb1 !strbuf) (push-u32! sb0 (magic-agov)))
-           ((sb2 !strbuf) (push-u16! sb1 1))
-           ((sb3 !strbuf) (push-u16! sb2 1))
-           ((sb4 !strbuf) (push-u32! sb3 gen))
-           ((sb5 !strbuf) (push-u16! sb4 0))
-           ((sb6 !strbuf) (push-u16! sb5 0))
-           ((sb7 !strbuf) (push-f64-vec params 0 (f64-vec-len params) sb6)))
-      (strbuf-to-str sb7)))
+    (let* (((sb0 !strbuf) (push-u32! (strbuf-new 528) (magic-agov)))
+           ((sb1 !strbuf) (push-u32! (push-u32! (push-2u16! sb0 1 1) gen) 0))
+           ((sb2 !strbuf) (push-f64-vec params 0 (f64-vec-len params) sb1)))
+      (strbuf-to-str sb2)))
 
   ;; ===========================================================================
   ;; AGST v1 Snapshot Envelope (68 B header + optional 528 B AGOV + body + 4 B CRC32)
@@ -593,28 +574,14 @@
            (total (gagst/agst-expected-bytes has-agov blen)))
       (if (or (fx< total 0) (not (fx= (len schema-hash) 32)))
         ""
-        (let* (((sb0 !strbuf) (strbuf-new total))
-               ((sb1 !strbuf) (push-u32! sb0 (magic-agst)))
-               ((sb2 !strbuf) (push-u16! sb1 1))
-               ((sb3 !strbuf) (push-u16! sb2 has-agov))
-               ((sb4 !strbuf) (strbuf-push-str! sb3 schema-hash))
-               ((sb5 !strbuf) (push-u32! sb4 tick))
-               ((sb6 !strbuf) (push-u32! sb5 score))
-               ((sb7 !strbuf) (push-u16! sb6 world-id))
-               ((sb8 !strbuf) (push-u16! sb7 pending-edges))
-               ((sb9 !strbuf) (push-u32! sb8 accum-us))
-               ((sb10 !strbuf) (push-u16! sb9 catchup-rem))
-               ((sb11 !strbuf) (push-u16! sb10 fixed-dt))
-               ((sb12 !strbuf) (push-u32! sb11 blen))
-               ((sb13 !strbuf) (push-u32! sb12 commit-seq))
-               ((sb14 !strbuf) (if (fx= has-agov 1) (strbuf-push-str! sb13 params-agov) sb13))
-               ((sb15 !strbuf) (strbuf-push-str! sb14 body))
-               (payload (strbuf-to-str sb15))
-               (crc (crc32-ieee-str 0 payload 0 (len payload)))
-               ((sb16 !strbuf) (strbuf-new total))
-               ((sb17 !strbuf) (strbuf-push-str! sb16 payload))
-               ((sb18 !strbuf) (push-u32! sb17 crc)))
-          (strbuf-to-str sb18)))))
+        (let* (((sb0 !strbuf) (push-2u16! (push-u32! (strbuf-new total) (magic-agst)) 1 has-agov))
+               ((sb1 !strbuf) (push-u32! (push-u32! (strbuf-push-str! sb0 schema-hash) tick) score))
+               ((sb2 !strbuf) (push-2u16! (push-u32! (push-2u16! sb1 world-id pending-edges) accum-us) catchup-rem fixed-dt))
+               ((sb3 !strbuf) (push-u32! (push-u32! sb2 blen) commit-seq))
+               ((sb4 !strbuf) (if (fx= has-agov 1) (strbuf-push-str! sb3 params-agov) sb3))
+               (payload (strbuf-to-str (strbuf-push-str! sb4 body)))
+               (crc (crc32-ieee-str 0 payload 0 (len payload))))
+          (strbuf-to-str (push-u32! (strbuf-push-str! (strbuf-new total) payload) crc))))))
 
   (def ag-decode-agst-header ((buf str)) -> (r/Option AgSnapshotHeader)
     (if (or (fx< (len buf) 72) (not (fx= (u32-at buf 0) (magic-agst))))

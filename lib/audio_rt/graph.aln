@@ -350,66 +350,209 @@
         (gnode-violations g (cdr ns) (fx+ idx 1) (cons nm names) (if (fx>= bid 0) (cons bid banks) banks)
                           (if (equal v "") acc (cons v acc))))))
 
-  ;; Upstream node ids referenced by `ps`.
-  (def- port-deps ((ps (list GPort)) (acc (list i64))) -> (list i64)
+  ;; Deduplicated upstream node ids referenced by `ps` in O(deg).
+  (def- port-deps ((ps (list GPort)) (seen (map i64 bool)) (acc (list i64))) -> (list i64)
     (if (null ps) acc
       (match (car ps)
-        ((GIn _) (port-deps (cdr ps) acc))
-        ((GNodePort nid _) (port-deps (cdr ps) (if (null (member nid acc)) (cons nid acc) acc))))))
-
-  ;; True when every node id in `deps` is already in `placed`.
-  (def- deps-ready-p ((deps (list i64)) (placed (list i64))) -> bool
-    (or (null deps) (and (not (null (member (car deps) placed))) (deps-ready-p (cdr deps) placed))))
+        ((GIn _) (port-deps (cdr ps) seen acc))
+        ((GNodePort nid _) (if (map-has seen nid) (port-deps (cdr ps) seen acc)
+                             (port-deps (cdr ps) (map-put seen nid t) (cons nid acc)))))))
 
   ;; True when node `nd` is a strictly-causal delay line (`NDelayInt` or `NDelayFrac`) capable of breaking cycles.
   (def- delay-node-p ((nd GNode)) -> bool
     (match (gnode-kind nd) ((NDelayInt _ _ _ _) t) ((NDelayFrac _ _ _ _) t) (_ nil)))
 
-  ;; True when node `target` is reachable by walking backwards along `port-deps` from worklist `wl`.
-  (def- reaches-back-p ((ns (list GNode)) (target i64) (wl (list i64)) (seen (list i64))) -> bool
+  ;; Prepend every element of `ds` onto `wl` in O(|ds|).
+  (def- push-i64s ((ds (list i64)) (wl (list i64))) -> (list i64)
+    (if (null ds) wl (push-i64s (cdr ds) (cons (car ds) wl))))
+
+  ;; Copy node list `ns` into an O(1)-indexed `(vec GNode)`.
+  (def- nodes-to-vec ((ns (list GNode)) (v (!vec GNode)) (i i64)) -> (vec GNode)
+    (if (null ns) v (nodes-to-vec (cdr ns) (vec-set v i (car ns)) (fx+ i 1))))
+
+  ;; Precompute `deps-v[i] = port-deps(ns-v[i])` for `i = 0..n-1` in O(V + E) in-place FBIP.
+  (def- build-deps-v ((ns-v (vec GNode)) (i i64) (n i64) (dv (!vec (list i64)))) -> (vec (list i64))
+    (if (fx>= i n) dv
+      (build-deps-v ns-v (fx+ i 1) n (vec-set dv i (port-deps (gnode-inputs (vec-ref ns-v i)) (map) nil)))))
+
+  ;; Check whether `gnode-id(ns-v[i]) == i` for every `i in 0..n-1`.
+  (def- seq-ids-p ((ns-v (vec GNode)) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fx= (gnode-id (vec-ref ns-v i)) i) (seq-ids-p ns-v (fx+ i 1) n))))
+
+  ;; Build self-loop flag vector `sv[i] = 1` iff `i in deps-v[i]` in O(V + E).
+  (def- build-self-v ((deps-v (vec (list i64))) (i i64) (n i64) (sv !u8-vec)) -> !u8-vec
+    (if (fx>= i n) sv
+      (build-self-v deps-v (fx+ i 1) n (if (not (null (member i (vec-ref deps-v i)))) (u8-vec-set sv i 1) sv))))
+
+  ;; Add reverse edges `d -> u` into affine `radj` for all in-range `d in ds` in O(|ds|).
+  (def- add-rev-edges ((u i64) (ds (list i64)) (n i64) (radj (!vec (list i64)))) -> (!vec (list i64))
+    (if (null ds) radj
+      (let ((d (car ds)))
+        (if (or (fx< d 0) (fx>= d n)) (add-rev-edges u (cdr ds) n radj)
+          (let ((cur (vec-ref radj d))) (add-rev-edges u (cdr ds) n (vec-set radj d (cons u cur))))))))
+
+  ;; Build transpose graph `radj` over `0..n-1` in O(V + E) in-place FBIP.
+  (def- build-rev-graph ((deps-v (vec (list i64))) (i i64) (n i64) (radj (!vec (list i64)))) -> (vec (list i64))
+    (if (fx>= i n) radj (build-rev-graph deps-v (fx+ i 1) n (add-rev-edges i (vec-ref deps-v i) n radj))))
+
+  ;; Push all unvisited in-range neighbors from `ds` onto `stk` in O(|ds|).
+  (def- push-unvis ((ds (list i64)) (n i64) (vis &u8-vec) (stk (list i64))) -> (list i64)
+    (if (null ds) stk
+      (let ((v (car ds)))
+        (push-unvis (cdr ds) n vis (if (and (fx>= v 0) (fx< v n) (fx= (u8-vec-ref vis v) 0)) (cons v stk) stk)))))
+
+  ;; Zero-copy iterative Kosaraju pass-1 over `0..n-1` returning post-order stack `post` in O(V + E).
+  (def- scc-pass1 ((deps-v (vec (list i64))) (i i64) (n i64) (stk (list i64)) (vis !u8-vec) (post (list i64))) -> (list i64)
+    (if (null stk)
+      (cond ((fx>= i n) post)
+            ((not (fx= (u8-vec-ref vis i) 0)) (scc-pass1 deps-v (fx+ i 1) n nil vis post))
+            (t (scc-pass1 deps-v (fx+ i 1) n (list i) vis post)))
+      (let ((x (car stk)))
+        (cond ((fx< x 0) (scc-pass1 deps-v i n (cdr stk) vis (cons (fx- -1 x) post)))
+              ((not (fx= (u8-vec-ref vis x) 0)) (scc-pass1 deps-v i n (cdr stk) vis post))
+              (t (let* (((vis1 !u8-vec) (u8-vec-set vis x 1))
+                        (stk1 (push-unvis (vec-ref deps-v x) n vis1 (cons (fx- -1 x) (cdr stk)))))
+                   (scc-pass1 deps-v i n stk1 vis1 post)))))))
+
+  ;; Mark every node in `comp` as cycle-participating in `in-cyc`.
+  (def- mark-comp! ((comp (list i64)) (in-cyc !u8-vec)) -> !u8-vec
+    (if (null comp) in-cyc (mark-comp! (cdr comp) (u8-vec-set in-cyc (car comp) 1))))
+
+  ;; Zero-copy iterative Kosaraju pass-2 over `post` marking all SCCs of size >= 2 in `in-cyc` in O(V + E).
+  (def- scc-pass2 ((radj (vec (list i64))) (n i64) (post (list i64)) (stk (list i64)) (comp (list i64))
+                   (vis !u8-vec) (in-cyc !u8-vec)) -> u8-vec
+    (if (null stk)
+      (let (((cyc1 !u8-vec) (if (and (pairp comp) (pairp (cdr comp))) (mark-comp! comp in-cyc) in-cyc)))
+        (if (null post) cyc1
+          (let ((u (car post)))
+            (if (not (fx= (u8-vec-ref vis u) 0)) (scc-pass2 radj n (cdr post) nil nil vis cyc1)
+              (scc-pass2 radj n (cdr post) (list u) nil vis cyc1)))))
+      (let ((u (car stk)))
+        (if (not (fx= (u8-vec-ref vis u) 0)) (scc-pass2 radj n post (cdr stk) comp vis in-cyc)
+          (let* (((vis1 !u8-vec) (u8-vec-set vis u 1))
+                 (stk1 (push-unvis (vec-ref radj u) n vis1 (cdr stk))))
+            (scc-pass2 radj n post stk1 (cons u comp) vis1 in-cyc))))))
+
+  ;; Collect ids of delay nodes with `in-cyc[i] == 1` in ascending node order.
+  (def- collect-cyc-delays ((ns-v (vec GNode)) (in-cyc u8-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc)
+      (let ((nd (vec-ref ns-v i)))
+        (collect-cyc-delays ns-v in-cyc (fx+ i 1) n
+          (if (and (delay-node-p nd) (fx= (u8-vec-ref in-cyc i) 1)) (cons (gnode-id nd) acc) acc)))))
+
+  ;; O(V + E) `!u8-vec` reachability fallback used only for unvalidated graphs with non-sequential node ids.
+  (def- reaches-back-p ((deps-v (vec (list i64))) (n i64) (target i64) (wl (list i64)) (seen !u8-vec)) -> bool
     (if (null wl) nil
       (let ((cur (car wl)))
-        (cond
-          ((fx= cur target) t)
-          ((not (null (member cur seen))) (reaches-back-p ns target (cdr wl) seen))
-          ((or (fx< cur 0) (fx>= cur (len ns))) (reaches-back-p ns target (cdr wl) (cons cur seen)))
-          (t (reaches-back-p ns target (append (port-deps (gnode-inputs (nth cur ns)) nil) (cdr wl))
-                             (cons cur seen)))))))
+        (cond ((fx= cur target) t)
+              ((or (fx< cur 0) (fx>= cur n) (not (fx= (u8-vec-ref seen cur) 0)))
+               (reaches-back-p deps-v n target (cdr wl) seen))
+              (t (reaches-back-p deps-v n target (push-i64s (vec-ref deps-v cur) (cdr wl)) (u8-vec-set seen cur 1)))))))
 
-  ;; Collect ONLY delay nodes that actually lie on a directed cycle (including self-loops).
-  (def- cyclic-delay-ids ((ns (list GNode)) (rem (list GNode)) (acc (list i64))) -> (list i64)
-    (if (null rem) (reverse acc)
-      (let* ((nd (car rem)) (nid (gnode-id nd))
-             (hit (and (delay-node-p nd) (reaches-back-p ns nid (port-deps (gnode-inputs nd) nil) nil))))
-        (cyclic-delay-ids ns (cdr rem) (if hit (cons nid acc) acc)))))
+  ;; Fallback collector for unvalidated graphs with non-sequential node ids.
+  (def- cyclic-delay-ids-nonseq ((ns-v (vec GNode)) (deps-v (vec (list i64))) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc)
+      (let* ((nd (vec-ref ns-v i)) (nid (gnode-id nd))
+             (hit (and (delay-node-p nd) (reaches-back-p deps-v n nid (vec-ref deps-v i) (u8-vec-make n 0)))))
+        (cyclic-delay-ids-nonseq ns-v deps-v (fx+ i 1) n (if hit (cons nid acc) acc)))))
 
-  ;; Pick the first unplaced node whose dependencies are all in `placed` (ignoring inputs ONLY for nodes in `cycs`).
-  (def- pick-ready ((ns (list GNode)) (placed (list i64)) (cycs (list i64))) -> i64
-    (if (null ns) -1
-      (let ((nd (car ns)))
-        (if (and (null (member (gnode-id nd) placed))
-                 (or (not (null (member (gnode-id nd) cycs)))
-                     (deps-ready-p (port-deps (gnode-inputs nd) nil) placed)))
-          (gnode-id nd)
-          (pick-ready (cdr ns) placed cycs)))))
+  ;; Collect ONLY delay nodes that lie on a directed cycle (O(V + E) Kosaraju SCC for valid graphs!).
+  (def- cyclic-delay-ids-v ((ns-v (vec GNode)) (deps-v (vec (list i64))) (n i64)) -> (list i64)
+    (cond ((fx<= n 0) nil)
+          ((seq-ids-p ns-v 0 n)
+           (let* ((radj (build-rev-graph deps-v 0 n (vec-make n nil)))
+                  (post (scc-pass1 deps-v 0 n nil (u8-vec-make n 0) nil))
+                  (in-cyc (scc-pass2 radj n post nil nil (u8-vec-make n 0) (build-self-v deps-v 0 n (u8-vec-make n 0)))))
+             (collect-cyc-delays ns-v in-cyc 0 n nil)))
+          (t (cyclic-delay-ids-nonseq ns-v deps-v 0 n nil))))
 
-  ;; Repeatedly append ready nodes to `placed` (in reverse order, then reverse).
-  (def- topo-loop ((ns (list GNode)) (rem i64) (placed (list i64)) (cycs (list i64))) -> (list i64)
-    (if (fx<= rem 0) (reverse placed)
-      (let ((nxt (pick-ready ns placed cycs)))
-        (if (fx< nxt 0) nil (topo-loop ns (fx- rem 1) (cons nxt placed) cycs)))))
+  ;; Sift value `val` up min-heap `h` starting at index `i`.
+  (def- heap-sift-up! ((h !i32-vec) (i i64) (val i64)) -> !i32-vec
+    (if (fx<= i 0) (i32-vec-set h 0 val)
+      (let* ((p (fxshr (fx- i 1) 1)) (pv (i32-vec-ref h p)))
+        (if (fx<= pv val) (i32-vec-set h i val) (heap-sift-up! (i32-vec-set h i pv) p val)))))
+
+  ;; Sift value `val` down min-heap `h` of size `sz` starting at index `i`.
+  (def- heap-sift-down! ((h !i32-vec) (i i64) (sz i64) (val i64)) -> !i32-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz) (i32-vec-set h i val)
+        (let* ((r (fx+ l 1)) (lv (i32-vec-ref h l))
+               (c (if (and (fx< r sz) (fx< (i32-vec-ref h r) lv)) r l)) (cv (i32-vec-ref h c)))
+          (if (fx<= val cv) (i32-vec-set h i val) (heap-sift-down! (i32-vec-set h i cv) c sz val))))))
+
+  ;; Build `id->pos` map over `ns-v[0..n-1]`; returns `(cons nil map)` on negative or duplicate node id.
+  (def- build-id-pos ((ns-v (vec GNode)) (i i64) (n i64) (m (map i64 i64))) -> (pair bool (map i64 i64))
+    (if (fx>= i n) (cons t m)
+      (let ((nid (gnode-id (vec-ref ns-v i))))
+        (if (or (fx< nid 0) (map-has m nid)) (cons nil m) (build-id-pos ns-v (fx+ i 1) n (map-put m nid i))))))
+
+  ;; Insert node-id list `xs` into a bool set map.
+  (def- i64s-to-set ((xs (list i64)) (m (map i64 bool))) -> (map i64 bool)
+    (if (null xs) m (i64s-to-set (cdr xs) (map-put m (car xs) t))))
+
+  ;; Wire reverse dependency edges for node `k` into affine `adj` in O(deg).
+  (def- wire-kahn-adj ((k i64) (ds (list i64)) (id-pos (map i64 i64)) (adj (!vec (list i64)))) -> (!vec (list i64))
+    (if (null ds) adj
+      (let ((u (car ds)))
+        (if (map-has id-pos u)
+          (let* ((up (or (map-get id-pos u) 0)) (cur (vec-ref adj up)))
+            (wire-kahn-adj k (cdr ds) id-pos (vec-set adj up (cons k cur))))
+          (wire-kahn-adj k (cdr ds) id-pos adj)))))
+
+  ;; Build Kahn forward adjacency `adj[u]` = list of nodes depending on `u` in O(V + E) in-place FBIP.
+  (def- build-kahn-adj ((ns-v (vec GNode)) (deps-v (vec (list i64))) (id-pos (map i64 i64)) (cyc-set (map i64 bool))
+                        (k i64) (n i64) (adj (!vec (list i64)))) -> (vec (list i64))
+    (if (fx>= k n) adj
+      (let (((adj1 (!vec (list i64)))
+             (if (map-has cyc-set (gnode-id (vec-ref ns-v k))) adj (wire-kahn-adj k (vec-ref deps-v k) id-pos adj))))
+        (build-kahn-adj ns-v deps-v id-pos cyc-set (fx+ k 1) n adj1))))
+
+  ;; Zero-copy O((V + E) log V) min-heap Kahn loop preserving exact `pick-ready` lexicographical node order.
+  (def- kahn-loop ((ns-v (vec GNode)) (adj (vec (list i64))) (vs (list i64))
+                   (indeg !i32-vec) (h !i32-vec) (hsz i64) (done i64) (n i64) (placed (list i64))) -> (list i64)
+    (cond
+      ((pairp vs)
+       (let* ((v (car vs)) (d1 (fx- (i32-vec-ref indeg v) 1)) ((ind1 !i32-vec) (i32-vec-set indeg v d1)))
+         (if (fx= d1 0) (kahn-loop ns-v adj (cdr vs) ind1 (heap-sift-up! h hsz v) (fx+ hsz 1) done n placed)
+           (kahn-loop ns-v adj (cdr vs) ind1 h hsz done n placed))))
+      ((fx<= hsz 0) (if (fx= done n) (reverse placed) nil))
+      (t
+       (let* ((k (i32-vec-ref h 0)) (hsz1 (fx- hsz 1)) (last (i32-vec-ref h hsz1))
+              ((h1 !i32-vec) (if (fx> hsz1 0) (heap-sift-down! h 0 hsz1 last) h)))
+         (kahn-loop ns-v adj (vec-ref adj k) indeg h1 hsz1 (fx+ done 1) n (cons (gnode-id (vec-ref ns-v k)) placed))))))
+
+  ;; Seed `indeg` + initial ascending ready min-heap `h` in O(V + E) and hand linear ownership straight to `kahn-loop`.
+  (def- kahn-seed-and-run ((ns-v (vec GNode)) (deps-v (vec (list i64))) (adj (vec (list i64)))
+                           (cyc-set (map i64 bool)) (k i64) (n i64)
+                           (indeg !i32-vec) (h !i32-vec) (hsz i64)) -> (list i64)
+    (if (fx>= k n) (kahn-loop ns-v adj nil indeg h hsz 0 n nil)
+      (let ((deg (if (map-has cyc-set (gnode-id (vec-ref ns-v k))) 0 (len (vec-ref deps-v k)))))
+        (if (fx= deg 0)
+          (kahn-seed-and-run ns-v deps-v adj cyc-set (fx+ k 1) n indeg (i32-vec-set h hsz k) (fx+ hsz 1))
+          (kahn-seed-and-run ns-v deps-v adj cyc-set (fx+ k 1) n (i32-vec-set indeg k deg) h hsz)))))
 
   ;; Node ids of delay nodes that actually lie on a directed feedback cycle and must split into read/write steps
   ;; (`nil` for acyclic DAGs; unrelated acyclic delay nodes in a cyclic graph stay unsplit with normal latency!).
   (def graph-cyclic-delays ((g Graph)) -> (list i64)
-    (let ((ns (graph-nodes g))) (cyclic-delay-ids ns ns nil)))
+    (let ((ns (graph-nodes g)))
+      (if (null ns) nil
+        (let* ((n (len ns))
+               (ns-v (nodes-to-vec ns (vec-make n (car ns)) 0)))
+          (cyclic-delay-ids-v ns-v (build-deps-v ns-v 0 n (vec-make n nil)) n)))))
 
   ;; Topological ordering of graph node ids: pure DAG order when acyclic, else delayed-feedback order placing
   ;; only cycle-participating delay reads before consumers (`nil` if any zero-delay algebraic cycle exists).
   (def topo-order ((g Graph)) -> (list i64)
-    (let* ((ns (graph-nodes g)) (n (len ns))
-           (cycs (cyclic-delay-ids ns ns nil)))
-      (topo-loop ns n nil cycs)))
+    (let ((ns (graph-nodes g)))
+      (if (null ns) nil
+        (let* ((n (len ns))
+               (ns-v (nodes-to-vec ns (vec-make n (car ns)) 0))
+               (ip (build-id-pos ns-v 0 n (map))))
+          (if (not (car ip)) nil
+            (let* ((deps-v (build-deps-v ns-v 0 n (vec-make n nil)))
+                   (cyc-set (i64s-to-set (cyclic-delay-ids-v ns-v deps-v n) (map)))
+                   (adj (build-kahn-adj ns-v deps-v (cdr ip) cyc-set 0 n (vec-make n nil))))
+              (kahn-seed-and-run ns-v deps-v adj cyc-set 0 n (i32-vec-make n 0) (i32-vec-make n 0) 0)))))))
 
   ;; Validate graph header fields: name, max_frames, channels, rates, ring/budgets, and work ceiling.
   (def- gheader-violations ((g Graph)) -> (list str)
