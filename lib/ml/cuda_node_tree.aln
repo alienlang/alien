@@ -15,10 +15,10 @@
 ;;;     1/sqrt(M) output scaling + bias add and deterministic zero-atomic d_bias reduction.
 ;;;   * Exposes BOTH routing-only plans (for drop-in tabular_layers.aln wiring) AND full end-to-end
 ;;;     NODE layer forward & training CUDA-Graph plans, plus direct eager KERNEL_LAUNCH helpers.
-
 (module ml.cuda_node_tree
   (import ml.bin_codec :as bc)
   (import ml.cuda_ptx_util :as u)
+  (import ml.cuda_ptx_util :only (ceil-div map-ins cat-lines addr split-range-u64))
   (import common_util :as _cu)
   (import ml.math_pure :as mp)
   (import ml.cuda_node_flash :as nf)
@@ -85,10 +85,9 @@
   (def node-pow2 ((d i64)) -> i64 (u/pow2 d))
   ;; True when a * b is non-negative and fits in u32 element index math (< 2^32) without overflow.
   (def node-index-ok-p ((a i64) (b i64)) -> bool (u/index-ok-p a b))
-  ;; Ceiling division of positive a by positive b.
-  (def- ceil-div ((a i64) (b i64)) -> i64 (u/ceil-div a b))
 
   ;; Deterministic split-row count S in [1, min(rows, 64)] for zero-atomic 2-stage reductions.
+  ;; @opt-hot
   (def node-num-splits ((rows i64) (cols i64)) -> i64
     (if (fx<= rows 1)
       1
@@ -154,17 +153,15 @@
                   " M=" (str (nodetreecfg-num-trees c)) " depth=" (str (nodetreecfg-depth c))
                   " C=" (str (nodetreecfg-out-dim c))))))
 
-  ;; IEEE-754 binary32 bits of x as 8 lowercase hex digits with 0x prefix.
   ;; Formats IEEE-754 binary32 bits of x as 0x-prefixed 8 lowercase hex digits.
   (def- f32-hex ((x f64)) -> str (cat "0x" (u/hex8 (bc/f32-to-bits x) 8 "")))
-  ;; Local PTX shorthands delegating to ml.cuda_ptx_util with NODE register conventions.
-  (def- map-ins ((xs (list str))) -> (list str) (u/map-ins xs))
-  ;; Flattens a list of line lists in order.
-  (def- cat-lines ((xs (list (list str)))) -> (list str) (u/cat-lines xs))
-  ;; Joins entry line lists into a PTX module for arch ("sm_80" -> PTX 7.1, "sm_90" -> PTX 8.0).
+  ;; Keep NODE validation first; cat-lines also decides how malformed entry spines fail.
   (def node-ptx-module-for ((arch str) (entries (list (list str)))) -> str
-    (let ((_a (check-arch! "node-ptx-module-for" arch)))
-      (u/ptx-mod-for "node-ptx-module-for" arch "7.1" "8.0" entries)))
+    (let* ((_a (check-arch! "node-ptx-module-for" arch))
+           (hdr (if (equal arch "sm_90") ".version 8.0\n.target sm_90\n.address_size 64\n"
+                  ".version 7.1\n.target sm_80\n.address_size 64\n"))
+           (lines (cat-lines entries)))
+      (cat (string-join (cons hdr lines) "\n") "\n")))
   ;; Default portable sm_80 PTX 7.1 module builder.
   (def node-ptx-module ((entries (list (list str)))) -> str (node-ptx-module-for "sm_80" entries))
 
@@ -181,11 +178,6 @@
   ;; optional gridDim.y == 1 (when gy1 is true), slice lengths, u32 products, and extra bounds.
   (def- guard-bx ((bx i64) (gy1 bool) (needs (list any)) (extra (list (list str)))) -> (list str)
     (u/guard-bx-zy bx gy1 needs extra))
-  ;; Computes chunk [start=%r7, end=%r8) for tile idx-reg across rows-reg split into s-reg tiles.
-  (def- split-range-u64 ((idx-reg str) (rows-reg str) (s-reg str)) -> (list str)
-    (u/split-range-u64 idx-reg rows-reg s-reg))
-  ;; Byte address out = base + idx32 * esz (64-bit mul.wide).
-  (def- addr ((out str) (base str) (idx str) (esz i64)) -> (list str) (u/addr out base idx esz))
   ;; Cached (.nc) scalar global load of element idx from base (dtype dt) into f32 dst (clobbers %rd32, %h0).
   (def- ld-elem ((dt sym) (dst str) (base str) (idx str)) -> (list str)
     (u/ld-elem dt dst base idx "%rd32" "%h15"))
@@ -318,6 +310,7 @@
     (list num-trees (node-num-splits b-sz (fx* num-trees depth)) 1))
 
   ;; Emits parameter list, guard needs, and extra bounds for node-route-bwd-s1.
+  ;; @opt-hot
   (def- route-bwd-s1-meta ((dt sym) (has-mask bool) (depth i64)) -> (list any)
     (let* ((l-val (node-pow2 depth))
            (am (fx- (_cu/dt-esz dt) 1))
@@ -819,23 +812,29 @@
       (if (nodetreecfg-has-mask c)
         (list "s_val" "thresh" "steep" "drop_mask")
         (list "s_val" "thresh" "steep"))))
-
+  ;; Routing produces a single leaf probability buffer.
   (def node-route-fwd-output-keys ((c NodeTreeCfg)) -> (list str)
     (let ((_c (check-cfg! "node-route-fwd-output-keys" c))) (list "leaf_probs")))
+  ;; Append upstream gradients after the forward inputs.
   (def node-route-train-input-keys ((c NodeTreeCfg)) -> (list str)
     (append (node-route-fwd-input-keys c) (list "d_leaf_probs")))
+  ;; Preserve the public gradient register order.
   (def node-route-train-output-keys ((c NodeTreeCfg)) -> (list str)
     (let ((_c (check-cfg! "node-route-train-output-keys" c)))
       (list "leaf_probs" "d_s_val" "d_thresh" "d_steep")))
+  ;; Only masked trees take an extra argument.
   (def node-fwd-input-keys ((c NodeTreeCfg)) -> (list str)
     (let ((_c (check-cfg! "node-fwd-input-keys" c)))
       (if (nodetreecfg-has-mask c)
         (list "x" "feat" "thresh" "steep" "leaf" "bias" "drop_mask")
         (list "x" "feat" "thresh" "steep" "leaf" "bias"))))
+  ;; Forward exposes only the scaled output.
   (def node-fwd-output-keys ((c NodeTreeCfg)) -> (list str)
     (let ((_c (check-cfg! "node-fwd-output-keys" c))) (list "out")))
+  ;; Place output gradients after the optional mask.
   (def node-train-input-keys ((c NodeTreeCfg)) -> (list str)
     (append (node-fwd-input-keys c) (list "d_out")))
+  ;; Match the backward plan's register order.
   (def node-train-output-keys ((c NodeTreeCfg)) -> (list str)
     (let ((_c (check-cfg! "node-train-output-keys" c)))
       (list "out" "d_x" "d_feat" "d_thresh" "d_steep" "d_leaf" "d_bias")))
@@ -847,9 +846,10 @@
            (dt (nodetreecfg-dt c)) (hm (nodetreecfg-has-mask c)))
       (list (make-nodetreekspec (node-route-fwd-name dt hm)
                                 (node-route-fwd-ptx-for arch dt hm) 128))))
+  ;; Default routing forward manifest for sm_80.
   (def node-route-fwd-kernels ((c NodeTreeCfg)) -> (list NodeTreeKSpec)
     (node-route-fwd-kernels-for "sm_80" c))
-
+  ;; Routing training adds the split reduction and its final pass.
   (def node-route-train-kernels-for ((arch str) (c NodeTreeCfg)) -> (list NodeTreeKSpec)
     (let* ((_a (check-arch! "node-route-train-kernels-for" arch))
            (_c (check-cfg! "node-route-train-kernels-for" c))
@@ -857,9 +857,10 @@
       (list (make-nodetreekspec (node-route-fwd-name dt hm) (node-route-fwd-ptx-for arch dt hm) 128)
             (make-nodetreekspec (node-route-bwd-s1-name dt hm dep) (node-route-bwd-s1-ptx-for arch dt hm dep) 128)
             (make-nodetreekspec (node-colsum-s2-name dt) (node-colsum-s2-ptx-for arch dt) 256))))
+  ;; Default routing training manifest for sm_80.
   (def node-route-train-kernels ((c NodeTreeCfg)) -> (list NodeTreeKSpec)
     (node-route-train-kernels-for "sm_80" c))
-
+  ;; Flash replaces separate routing and scale kernels when eligible.
   (def node-fwd-kernels-for ((arch str) (c NodeTreeCfg)) -> (list NodeTreeKSpec)
     (let* ((_a (check-arch! "node-fwd-kernels-for" arch))
            (_c (check-cfg! "node-fwd-kernels-for" c))
@@ -872,9 +873,10 @@
         (list (make-nodetreekspec (node-feat-gate-fwd-name dt gm) (node-feat-gate-fwd-ptx-for arch dt gm) 256)
               (make-nodetreekspec (node-route-fwd-name dt hm) (node-route-fwd-ptx-for arch dt hm) 128)
               (make-nodetreekspec (node-scale-bias-fwd-name dt) (node-scale-bias-fwd-ptx-for arch dt) 256)))))
+  ;; Default full forward manifest for sm_80.
   (def node-fwd-kernels ((c NodeTreeCfg)) -> (list NodeTreeKSpec)
     (node-fwd-kernels-for "sm_80" c))
-
+  ;; Keep the same backward manifest order for both routing implementations.
   (def node-train-kernels-for ((arch str) (c NodeTreeCfg)) -> (list NodeTreeKSpec)
     (let* ((_a (check-arch! "node-train-kernels-for" arch))
            (_c (check-cfg! "node-train-kernels-for" c))
@@ -882,20 +884,16 @@
            (hm (nodetreecfg-has-mask c)) (dep (nodetreecfg-depth c))
            (fl (nf/node-flash-eligible-p (nodetreecfg-b-sz c) (nodetreecfg-num-trees c)
                                          dep (nodetreecfg-out-dim c))))
-      (if fl
-        (append (node-fwd-kernels-for arch c)
-                (list (make-nodetreekspec (node-scale-bias-bwd-s1-name dt) (node-scale-bias-bwd-s1-ptx-for arch dt) 256)
-                      (make-nodetreekspec (node-bias-colsum-s2-name dt) (node-bias-colsum-s2-ptx-for arch dt) 256)
+      (append (node-fwd-kernels-for arch c)
+              (list (make-nodetreekspec (node-scale-bias-bwd-s1-name dt) (node-scale-bias-bwd-s1-ptx-for arch dt) 256)
+                    (make-nodetreekspec (node-bias-colsum-s2-name dt) (node-bias-colsum-s2-ptx-for arch dt) 256)
+                    (if fl
                       (make-nodetreekspec (nf/node-flash-leaf-bwd-s1-name dt hm dep)
                                           (nf/node-flash-leaf-bwd-s1-ptx-for arch dt hm dep) 128)
-                      (make-nodetreekspec (node-colsum-s2-name dt) (node-colsum-s2-ptx-for arch dt) 256)
-                      (make-nodetreekspec (node-feat-gate-bwd-name dt gm) (node-feat-gate-bwd-ptx-for arch dt gm) 256)))
-        (append (node-fwd-kernels-for arch c)
-                (list (make-nodetreekspec (node-scale-bias-bwd-s1-name dt) (node-scale-bias-bwd-s1-ptx-for arch dt) 256)
-                      (make-nodetreekspec (node-bias-colsum-s2-name dt) (node-bias-colsum-s2-ptx-for arch dt) 256)
-                      (make-nodetreekspec (node-route-bwd-s1-name dt hm dep) (node-route-bwd-s1-ptx-for arch dt hm dep) 128)
-                      (make-nodetreekspec (node-colsum-s2-name dt) (node-colsum-s2-ptx-for arch dt) 256)
-                      (make-nodetreekspec (node-feat-gate-bwd-name dt gm) (node-feat-gate-bwd-ptx-for arch dt gm) 256))))))
+                      (make-nodetreekspec (node-route-bwd-s1-name dt hm dep) (node-route-bwd-s1-ptx-for arch dt hm dep) 128))
+                    (make-nodetreekspec (node-colsum-s2-name dt) (node-colsum-s2-ptx-for arch dt) 256)
+                    (make-nodetreekspec (node-feat-gate-bwd-name dt gm) (node-feat-gate-bwd-ptx-for arch dt gm) 256)))))
+  ;; Default full training manifest for sm_80.
   (def node-train-kernels ((c NodeTreeCfg)) -> (list NodeTreeKSpec)
     (node-train-kernels-for "sm_80" c))
 
@@ -1095,6 +1093,7 @@
       (lambda ((k any)) -> str (nodetreekspec-ptx k))
       (lambda ((k any)) -> i64 (nodetreekspec-threads k))
       "node-plan-compile!: non-positive kid for " t acc))
+  ;; Load the selected manifest before creating a reusable plan handle.
   (def- (compile-impl! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
                             (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
                             (c NodeTreeCfg) (refs (map str str)) (n-in i64) (mode sym))
@@ -1123,25 +1122,30 @@
                         (pr (funcall create-fn n-in (nodetreeplan-out-regs plan) (nodetreeplan-lines plan))))
                    (if (eq (car pr) 'err) pr
                      (cons 'ok (make-nodetreehandle (cdr pr) plan kids)))))))))))
-
+  ;; Compile routing only, without gradient kernels.
   (def (node-route-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
                                       (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
                                       (c NodeTreeCfg) (refs (map str str)) (n-in i64)) -> (pair sym any) !e
     (compile-impl! load-fn create-fn c refs n-in 'route-fwd))
+  ;; Compile routing with its two backward stages.
   (def (node-route-train-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
                                             (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
                                             (c NodeTreeCfg) (refs (map str str)) (n-in i64)) -> (pair sym any) !e
     (compile-impl! load-fn create-fn c refs n-in 'route-train))
+  ;; Compile full NODE inference.
   (def (node-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
                                 (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
                                 (c NodeTreeCfg) (refs (map str str)) (n-in i64)) -> (pair sym any) !e
     (compile-impl! load-fn create-fn c refs n-in 'fwd))
+  ;; Compile the full forward and backward plan.
   (def (node-train-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
                                       (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
                                       (c NodeTreeCfg) (refs (map str str)) (n-in i64)) -> (pair sym any) !e
     (compile-impl! load-fn create-fn c refs n-in 'train))
+  ;; Execute the cached plan using caller-provided buffers.
   (def (node-plan-run! !e) ((run-fn (fn (i64 (list i64) (list i64)) (pair sym any) !e))
                             (h NodeTreeHandle) (in-hs (list i64)) (donate-hs (list i64))) -> (pair sym any) !e
     (funcall run-fn (nodetreehandle-pid h) in-hs donate-hs))
+  ;; Release the daemon plan through its owner.
   (def (node-plan-free! !e) ((free-fn (fn (i64) (pair sym any) !e)) (h NodeTreeHandle)) -> (pair sym any) !e
     (funcall free-fn (nodetreehandle-pid h))))

@@ -17,7 +17,6 @@
 ;;;     cancel, so a different order changes them only at the f64 rounding level.
 ;;; The dW/dB stage splits narrow rows into row phases inside each 128-thread block. The legacy CR5
 ;;; kernels (lane 0 computes every statistic, one thread per dW column) stay here as the benchmark baseline.
-
 (module ml.cuda_ln_warp
   (import ml.gpu_fe :as fe)
   (import common_util :as _cu)
@@ -578,7 +577,8 @@
 
   ;; Names of the four widened f32 halves of row group r, strip k.
   (def- v-xs ((r i64) (k i64)) -> (list any)
-    (forms (_cu/iota-2 4 nil) (lambda (h) (sym (cat "xf" (str r) "_" (str k) "_" (str h))))))
+    (let ((prefix (cat "xf" (str r) "_" (str k) "_")))
+      (list (sym (cat prefix "0")) (sym (cat prefix "1")) (sym (cat prefix "2")) (sym (cat prefix "3")))))
 
   ;; Balanced f32 sum of a list of expressions.
   (def- v-tree ((es (list any))) -> any
@@ -668,7 +668,9 @@
   ;; One step over the rc cached row groups, two-pass statistics as CR9: sums give the mean mu, the second pass the
   ;; centered squares ss (var = ss / d), interleaved across row groups and their butterflies; then the stores.
   (def- v-compute ((dt sym) (biased bool) (l i64) (n i64) (rc i64) (ex bool) (wb sym)) -> any
-    `(let* ,(append (v-rows-strips rc n (lambda (r k) (forms (_cu/iota-2 4 nil) (lambda (h) `(,(nth h (v-xs r k)) f32 ,(v-half dt (vn "rx" r k) h))))))
+    `(let* ,(append (v-rows-strips rc n (lambda (r k)
+                       (let ((xs (v-xs r k)) (rx (vn "rx" r k)))
+                         (forms '(0 1 2 3) (lambda (h) `(,(nth h xs) f32 ,(v-half dt rx h)))))))
                     (each-strip rc (lambda (r) (list `(,(_cu/nm "sm" r) f32 0.0) `(,(_cu/nm "ss" r) f32 0.0)))))
        ,@(v-rows-strips rc n (lambda (r k) (list (v-guard ex l r k `(set! ,(_cu/nm "sm" r) (+ ,(_cu/nm "sm" r) ,(v-tree (v-xs r k))))))))
        ,@(v-bfly l rc "sm")
@@ -1239,6 +1241,7 @@
     (lfor-acc (fx- n 1) gen nil))
 
   ;; Tail loop of lfor (from the last index down, prepending).
+  ;; @opt-hot
   (def- (lfor-acc !e) ((i i64) (gen (fn (i64) (list str) !e)) (acc (list str))) -> (list str) !e
     (if (fx< i 0) acc (lfor-acc (fx- i 1) gen (append (funcall gen i) acc))))
 
@@ -1249,6 +1252,7 @@
   (def ln-pk-rows () -> i64 1)
 
   ;; Vectors per lane for cols (0 when the PTX path does not serve cols: cols % 8 != 0 or cols > 8 * 16 * 8).
+  ;; @opt-hot
   (def ln-pk-vecs ((cols i64)) -> i64
     (let ((nv (fx/ cols 8)) (g (ln-pk-lanes)))
       (if (or (fx<= cols 0) (not (fx= (fxmod cols 8) 0)) (fx> nv (fx* 8 g))) 0 (fx/ (fx+ nv (fx- g 1)) g))))
@@ -1288,6 +1292,7 @@
                     (list (cat "  and.pred " p ", " rp ", " (_cu/rg "p" (fx+ 10 k)) ";\n  mul.wide.u32 %rd50, " (_cu/rg "r" (fx+ 30 k)) ", 16;\n  add.u64 %rd51, " rowa ", %rd50;\n  mov.b32 " (_cu/rg "w" wb) ", 0;\n  mov.b32 " (_cu/rg "w" (fx+ 1 wb)) ", 0;\n  mov.b32 " (_cu/rg "w" (fx+ 2 wb)) ", 0;\n  mov.b32 " (_cu/rg "w" (fx+ 3 wb)) ", 0;\n  @" p " ld.global.cs.v4.u32 " (lr4 "w" wb) ", [%rd51];"))))))))
 
   ;; Butterfly sum of f32 register acc over g lanes (power-of-two <= 32, full-warp shfl.sync).
+  ;; @opt-hot
   (def ln-pk-bfly-n ((g i64) (acc str)) -> (list str)
     (lfor (lp-lg g) (lambda ((i i64)) -> (list str)
               (list (_cu/ins (cat "shfl.sync.bfly.b32 %f90, " acc ", " (str (fxshr (fx/ g 2) i)) ", 31, -1"))
@@ -1566,20 +1571,24 @@
         (ln-pk-scalar-ex dt 32 pre-silu)
         (list "L_end:" (_cu/ins "ret") "}"))))
 
+  ;; These emitters always produce one nonempty entry. Join its lines without flattening a singleton module.
+  (def- ln-module ((lines (list str))) -> str
+    (cat ".version 7.4\n.target sm_80\n.address_size 64\n\n" (string-join lines "\n") "\n"))
+
   ;; PTX module text of the warp-per-row LayerNorm forward for (dt, cols); fails closed unless ln-pk-warp-ok-p.
   (def ln-pk-warp-module ((dt sym) (cols i64)) -> str
-    (if (ln-pk-warp-ok-p dt cols) (v8/pk-ptx-module (list (ln-pk-warp-ptx dt cols nil)))
+    (if (ln-pk-warp-ok-p dt cols) (ln-module (ln-pk-warp-ptx dt cols nil))
       (error (cat "ln-pk-warp-module: unsupported " (str dt) " cols " (str cols)))))
 
   ;; PTX module text of the warp-per-row Swish-LayerNorm forward for (dt, cols); fails closed unless ln-pk-warp-ok-p.
   ;; Keeps silu(x) in FP32 without intermediate 16-bit rounding (higher precision than unfused silu + layernorm).
   (def ln-pk-warp-swish-module ((dt sym) (cols i64)) -> str
-    (if (ln-pk-warp-ok-p dt cols) (v8/pk-ptx-module (list (ln-pk-warp-ptx dt cols t)))
+    (if (ln-pk-warp-ok-p dt cols) (ln-module (ln-pk-warp-ptx dt cols t))
       (error (cat "ln-pk-warp-swish-module: unsupported " (str dt) " cols " (str cols)))))
 
   ;; PTX module text of the LayerNorm forward for (dt, cols); fails closed unless ln-pk-ok-p.
   (def ln-pk-module ((dt sym) (cols i64)) -> str
-    (if (ln-pk-ok-p dt cols) (v8/pk-ptx-module (list (ln-pk-fwd-ptx dt (ln-pk-vecs cols))))
+    (if (ln-pk-ok-p dt cols) (ln-module (ln-pk-fwd-ptx dt (ln-pk-vecs cols)))
       (error (cat "ln-pk-module: unsupported " (str dt) " cols " (str cols)))))
 
   ;; Entry name of the LayerNorm forward PTX kernel serving (dt, cols).
