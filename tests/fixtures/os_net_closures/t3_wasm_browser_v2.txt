@@ -14,8 +14,8 @@ browser.storage
 browser.storage_wal
 browser.verify_sec
 common_util
-db.types
 db_mobile.log
+db_mobile.scalar
 json
 json_scan
 os.access

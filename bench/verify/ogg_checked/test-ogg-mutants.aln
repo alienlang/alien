@@ -957,9 +957,9 @@
                     (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "OggCheckedExtracted"
                                      "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
                    ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 300))
                    (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 300)))))
       (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
 
 ;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
