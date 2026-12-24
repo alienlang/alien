@@ -215,15 +215,25 @@
                     (r16-resolve-ties arr1 s3 x i cnt (fx- budget (fx+ rc 1))))))))))
         ((fx>= i cnt) (put arr last budget))
         (t
-         (let* ((p0 (i32-vec-ref arr i))
-                (j (r16-tie-end8 arr x p0 (fx+ i 1) cnt)))
-           (cond
-             ((fx= j (fx+ i 1)) (r16-resolve-ties arr stk x j cnt budget))
-             ((fx<= (fx- j i) 10)
-              (let* (((a1 !i32-vec) (sfx-ins arr x 8 i (fx+ i 1) (fx- j 1) budget))
-                     (rem (i32-vec-ref a1 last)))
-                (if (fx<= rem 0) a1 (r16-resolve-ties a1 stk x j cnt rem))))
-             (t (r16-resolve-ties arr (mkq-push stk i (fx- j 1) 8) x j cnt budget))))))))
+         (let ((t0 (r16-skip-unique arr x (fx+ i 1) cnt (u8-vec-u32-at x (i32-vec-ref arr i)))))
+           (if (fx>= t0 cnt)
+             (put arr last budget)
+             (let* ((p0 (i32-vec-ref arr t0))
+                    (j (r16-tie-end8 arr x p0 (fx+ t0 2) cnt)))
+               (if (fx<= (fx- j t0) 10)
+                 (let* (((a1 !i32-vec) (sfx-ins arr x 8 t0 (fx+ t0 1) (fx- j 1) budget))
+                        (rem (i32-vec-ref a1 last)))
+                   (if (fx<= rem 0) a1 (r16-resolve-ties a1 stk x j cnt rem)))
+                 (r16-resolve-ties arr (mkq-push stk t0 (fx- j 1) 8) x j cnt budget)))))))))
+
+  ;; Zero-alloc 5-reg-param singleton scanner: checks 4B u32 prefix first, only loading bytes 4..7 on 4B match.
+  (def- r16-skip-unique ((arr &i32-vec) (x u8-vec) (i i64) (cnt i64) (klo i64)) -> i64
+    (if (fx>= i cnt) cnt
+      (let* ((p (i32-vec-ref arr i)) (lo (u8-vec-u32-at x p)))
+        (if (and (fx= lo klo)
+                 (fx= (u8-vec-u32-at x (fx+ p 4)) (u8-vec-u32-at x (fx+ (i32-vec-ref arr (fx- i 1)) 4))))
+          (fx- i 1)
+          (r16-skip-unique arr x (fx+ i 1) cnt lo)))))
 
   ;; Advances j while arr[j] shares exact 8-byte prefix with p0 (single u64 load per element).
   (def- r16-tie-end8 ((arr &i32-vec) (x u8-vec) (p0 i64) (j i64) (m i64)) -> i64

@@ -1336,7 +1336,7 @@
   (def score-accum-touched-docs ((acc &ScoreAccum)) -> i64
     (i32-vec-ref (scoreaccum-val acc) 2))
 
-  ;; Bulk i32-vec slice copy dst[doff+i..doff+n) <- src[soff+i..soff+n).
+  ;; Bulk i32-vec slice copy dst[doff+i..doff+n) <- src[soff+i..soff+n) (kept 1x so loop_vec auto-vectorizes AVX2/AVX-512!).
   (def- copy-i32-4x! ((dst !i32-vec) (doff i64) (src &i32-vec) (soff i64) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n)
       dst
@@ -1386,21 +1386,29 @@
                ((dst6 !i32-vec) (i32-vec-set dst5 7 npbase)))
           (sa-rehash-dense! dst6 npbase 0 nc (fx- ndcap 1))))))
 
-  ;; Grow directory and/or chunk pool (up to 674,084 distinct chunks = 43.1M docs in 512 MiB i32-vec).
+  ;; Grow directory and chunk pool in lockstep (up to 674,084 distinct chunks = 43.1M docs in 512 MiB i32-vec)
+  ;; so directory load-factor resizes and pool doublings coalesce into ONE arena copy per doubling instead of two!
   (def- sa-ensure-cap! ((v !i32-vec) (nc i64) (dcap i64) (ccap i64) (pbase i64)) -> !i32-vec
-    (let* ((grow-d (and (fx< dcap (sa-max-dcap)) (fx>= (fxshl (fx+ nc 1) 2) (fx* dcap 3))))
-           (grow-p (fx>= nc ccap)))
-      (if (and (not grow-d) (not grow-p))
+    (let* ((need-d (and (fx< dcap (sa-max-dcap)) (fx>= (fxshl (fx+ nc 1) 2) (fx* dcap 3))))
+           (need-p (fx>= nc ccap)))
+      (if (and (not need-d) (not need-p))
         v
-        (let* ((ndcap (if grow-d (fxshl dcap 1) dcap))
+        (let* ((base-c (if need-p
+                         (imax (fx+ nc 1) (if (fx< ccap 64) (fxshl ccap 2) (fxshl ccap 1)))
+                         ccap))
+               (nd0 (if need-d (fxshl dcap 1) dcap))
+               (nd1 (if (and (fx< nd0 (sa-max-dcap)) (fx>= (fxshl base-c 2) (fx* nd0 3)))
+                      (next-pow2-sa (fx+ (fx/ (fxshl base-c 2) 3) 1) nd0)
+                      nd0))
+               (ndcap (imin (sa-max-dcap) nd1))
+               (grow-d (fx> ndcap dcap))
                (npbase (fx+ 8 (fxshl ndcap 1)))
                (max-ccap (fx/ (fx- (sa-max-lanes) npbase) (sa-chunk-lanes)))
                (_ (if (fx>= nc max-ccap)
                     (error "posting_query: ScoreAccum exceeded 674084 distinct 64-doc chunks (512 MiB i32-vec limit)")
                     0))
-               (nccap (if grow-p
-                        (imin max-ccap (imax (fx+ nc 1) (if (fx< ccap 64) (fxshl ccap 2) (fxshl ccap 1))))
-                        (imin max-ccap ccap))))
+               (want-c (if grow-d (imax base-c (fx- (fxshr (fx* ndcap 3) 2) 1)) base-c))
+               (nccap (imin max-ccap want-c)))
           (sa-grow-to! v nc pbase ndcap nccap grow-d)))))
 
   ;; Borrowed lookup for score-accum-doc-score.
@@ -1524,7 +1532,7 @@
            (grow-p (fx>= nc ccap))
            ((v0 !i32-vec) (if (or grow-d grow-p) (sa-ensure-cap! v nc dcap ccap pbase) v))
            (cid1 (fx+ cid 1))
-           (bkt (if grow-d
+           (bkt (if (not (fx= (i32-vec-ref v0 3) dcap))
                   (let ((dmask1 (i32-vec-ref v0 4))) (fx- -1 (sa-probe v0 cid1 (sa-hash-cid cid dmask1) dmask1)))
                   bkt0))
            (doff (fx+ 8 (fxshl bkt 1)))

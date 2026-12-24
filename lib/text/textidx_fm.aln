@@ -22,9 +22,9 @@
 
   ;; Branchless 64-row center-checkpoint rank given precomputed 32-bit SIMD match mask m32 at end's 32-row block.
   (def- occ-from-m32 ((cp i32-vec) (wsh i64) (slot i64) (end i64) (m32 i64)) -> i64
-    (let* ((blk (fxshr end 6)) (r (fxand end 63)) (half (fxshr r 5)) (r32 (fxand r 31))
-           (cpv (i32-vec-ref cp (fxor (fxshl (fx+ blk half) wsh) slot)))
-           (neg (fx- 0 half))
+    (let* ((cpv (i32-vec-ref cp (fxor (fxshl (fxshr (fx+ end 32) 6) wsh) slot)))
+           (neg (fx- 0 (fxand (fxshr end 5) 1)))
+           (r32 (fxand end 31))
            (a (fxand m32 (fx- (fxshl 1 r32) 1)))
            (b (fxshr m32 r32))
            (cnt (i64-popcnt (fxxor a (fxand (fxxor a b) neg)))))
@@ -254,8 +254,10 @@
                    (if (fx= span 0)
                      (values 0 0)
                      (let ((nlo (fx+ start (occ-from-m32 cp wsh slot lo m32))))
-                       (backward-mask bwt cp meta q (fxor (fxshl (fx- i 1) 26) nlo)
-                         (fxor (fxshl wsh 26) (fx+ nlo span))))))
+                       (if (fx= span 1)
+                         (backward-one bwt cp meta q (fx- i 1) (fxor (fxshl wsh 26) nlo))
+                         (backward-mask bwt cp meta q (fxor (fxshl (fx- i 1) 26) nlo)
+                           (fxor (fxshl wsh 26) (fx+ nlo span)))))))
                  (let* ((nlo (fx+ start (occ-simd64 bwt cp wsh slot lo)))
                         (nhi (fx+ start (occ-simd64 bwt cp wsh slot hi))))
                    (backward-mask bwt cp meta q (fxor (fxshl (fx- i 1) 26) nlo)
@@ -320,6 +322,24 @@
                (next (fx+ (i32-vec-ref sstarts slot) (occ-simd64 bwt cp (fxshr sr 55) slot row))))
           (restore-mask bwt cp sstarts marks positions (fxor (fxand (fx+ sr 67108864) -67108864) next))))))
 
+  ;; Compact 2-way lockstep LF walker overlapping L2/L3 cache misses across two independent hit rows simultaneously.
+  (def- restore-mask-2x ((bwt u8-vec) (cp i32-vec) (sstarts i32-vec)
+                         (marks i32-vec) (positions i32-vec) (sr0 i64) (sr1 i64)) -> (values i64 i64)
+    (let* ((row0 (fxand sr0 67108863)) (row1 (fxand sr1 67108863))
+           (m0 (i32-vec-ref marks (fx+ (fxshl (fxshr row0 5) 1) 1)))
+           (m1 (i32-vec-ref marks (fx+ (fxshl (fxshr row1 5) 1) 1))))
+      (if (and (fx= (fxand (fxshr m0 (fxand row0 31)) 1) 0)
+               (fx= (fxand (fxshr m1 (fxand row1 31)) 1) 0))
+        (let* ((wsh (fxshr sr0 55))
+               (s0 (u8-vec-ref bwt row0)) (s1 (u8-vec-ref bwt row1))
+               (n0 (fx+ (i32-vec-ref sstarts s0) (occ-simd64 bwt cp wsh s0 row0)))
+               (n1 (fx+ (i32-vec-ref sstarts s1) (occ-simd64 bwt cp wsh s1 row1))))
+          (restore-mask-2x bwt cp sstarts marks positions
+            (fxor (fxand (fx+ sr0 67108864) -67108864) n0)
+            (fxor (fxand (fx+ sr1 67108864) -67108864) n1)))
+        (values (restore-mask bwt cp sstarts marks positions sr0)
+                (restore-mask bwt cp sstarts marks positions sr1)))))
+
   ;; Follow LF on the 128-row fallback index until a sampled suffix is reached.
   (def- restore-cp ((rank Rank) (samples Samples) (row i64) (steps i64)) -> i64
     (let* ((marks (samples-marks samples)) (blk2 (fxshl (fxshr row 5) 1))
@@ -331,12 +351,17 @@
                (next (fx+ (i32-vec-ref (rank-starts rank) c) (occ-cp rank slot b row))))
           (restore-cp rank samples next (fx+ steps 1))))))
 
-  ;; Materialize the match interval on the 64-row SIMD16 path before sorting offsets into text order (out at param 0 -> __pwf).
+  ;; Materialize the match interval on the 64-row SIMD16 path with 2-way lockstep LF walking (out at param 0 -> __pwf).
   (def- locate-mask ((out !i32-vec) (bwt u8-vec) (cp i32-vec) (sstarts i32-vec)
                      (marks i32-vec) (positions i32-vec) (wrow i64) (i i64)) -> !i32-vec
-    (if (fx= i (len out)) out
-      (locate-mask (put out i (restore-mask bwt cp sstarts marks positions wrow))
-        bwt cp sstarts marks positions (fx+ wrow 1) (fx+ i 1))))
+    (let ((n (len out)))
+      (cond
+        ((fx<= (fx+ i 2) n)
+         (bind ((v0 i64) (v1 i64)) (restore-mask-2x bwt cp sstarts marks positions wrow (fx+ wrow 1))
+           (locate-mask (put (put out i v0) (fx+ i 1) v1)
+             bwt cp sstarts marks positions (fx+ wrow 2) (fx+ i 2))))
+        ((fx= i n) out)
+        (t (put out i (restore-mask bwt cp sstarts marks positions wrow))))))
 
   ;; Materialize the match interval on the 128-row fallback path.
   (def- locate-cp ((rank Rank) (samples Samples) (row i64) (i i64) (out !i32-vec)) -> !i32-vec
