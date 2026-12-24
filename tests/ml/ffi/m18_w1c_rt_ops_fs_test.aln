@@ -1501,6 +1501,13 @@
 (def- count-w1c-objs ((flags (list str))) -> i64 !fs-ro
   (obj-hit "rt_ops_plan_leaves.o" flags))
 
+;; Use the builder's .o suffix, independent of the link helper's option-prefix filter.
+(def- built-objects ((flags (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null flags) (reverse acc))
+    ((s/ends-with (car flags) ".o") (built-objects (cdr flags) (cons (car flags) acc)))
+    (t (built-objects (cdr flags) acc))))
+
 ;; Verifies the actual w2-leaf-flags selector ("w2") and "w2+w4" return the guard plus the W1C object, a leaf-only subset
 ;; selector returns none of them, and with-cpu-leaves adds guards only to compile-only argvs and is idempotent.
 (def- verify-overlay-flags! () -> bool (!io !fs !fs-ro !exec)
@@ -1513,6 +1520,9 @@
     (expect-true "w2-leaf-flags (selector w2) carries -DALIEN_ML_HAVE_RT_OPS_LEAVES and the W1C object"
                  (and (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" w2) (fx= (count-w1c-objs w2) 1)) (string-join w2 " "))
     (expect-true "emit-ptx-overlays-into w2+w4 carries the W1C object" (and (eq (car ov) 'ok) (fx= (count-w1c-objs (cdr ov)) 1)) (str (cdr ov)))
+    (let ((objs (rb/cpu-leaf-objs ".")))
+      (expect-true "cpu-leaf-objs returns exactly the w2+w4 objects in link order"
+                   (equal objs (built-objects (cdr ov) nil)) (string-join objs " ")))
     (expect-true "leaf-only subset selector w2d carries no W1C object (so naming it never wires a harness)"
                  (and (eq (car sub) 'ok) (fx= (count-w1c-objs (cdr sub)) 0) (not (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" (cdr sub))))
                  (str (cdr sub)))
