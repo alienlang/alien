@@ -194,13 +194,14 @@
                   eng-a " (" (str (len pa)) " B) vs " eng-b " (" (str (len pb)) " B)"
                   " first diff at byte " (str pos))))))
 
-;; Compile core and layout leaves once per scratch dir for target `tgt` (includes dev reload leaf for dev oracle).
+;; Compile core, layout and VM leaves once per scratch dir for `tgt` (includes dev reload leaf for dev oracle).
 (def- core-leaf-objs ((dir str) (tgt str)) -> (list str) (!io !exec !fs-ro)
   (let ((o (cat dir "/am_core_leaf_s_" tgt ".o"))
         (ao (cat dir "/am_core_aot_leaf_s_" tgt ".o"))
         (ro (cat dir "/am_core_reload_leaf_s_" tgt ".o"))
         (lo (cat dir "/am_layout_leaf_s_" tgt ".o")) (rec (cat dir "/am_reconcile_leaf_s_" tgt ".o"))
-        (delta (cat dir "/am_reload_leaf_s_" tgt ".o")))
+        (delta (cat dir "/am_reload_leaf_s_" tgt ".o"))
+        (vo (cat dir "/am_vm_leaf_s_" tgt ".o")))
     (if (sh/file-p o) nil
       (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                     "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" o)
@@ -225,7 +226,11 @@
       (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                     "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec)
               (cat "compile am_reconcile_leaf_s (" tgt ")")))
-    (list o ao ro lo rec delta)))
+    (if (sh/file-p vo) nil
+      (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                    "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vo)
+              (cat "compile am_vm_leaf_s (" tgt ")")))
+    (list o ao ro lo rec delta vo)))
 
 ;; Resolve host --target triple for am_core_leaf_s.aln.
 (def- core-host-target () -> str !exec

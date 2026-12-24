@@ -1,0 +1,90 @@
+;;; AMBC v1 load-time checks. The loader supplies bounded sections after checking the AMBC digest
+;;; and handles the schema, UTF-8 and string ranges. Mirrored wire facts are pinned in am_vm.c.
+
+;; Read the tag with its three reserved zero bytes. Compare indices and immediates unsigned
+;; so negative payloads cannot alias valid ones. Bias i59 by 2^58 before the range test.
+(def am_vm_s_consts ((pool (slice u8)) (strings i64)) -> i64
+  (if (or (slice-null? pool) (u> (len pool) 786432) (u> strings 65536)) (return -22))
+  (let ((i i64 0))
+    (while (<= i (- (len pool) 12))
+      (let ((kind i64 (load-u32 pool i)) (v i64 (load-u64 pool (+ i 4))))
+        (if (= kind 1)
+          (if (u>= (+ v 0x400000000000000) 0x800000000000000) (return -22))
+          (progn
+            (if (and (!= kind 2) (!= kind 3)) (return -22))
+            (if (u>= v (if (= kind 2) strings 3)) (return -22)))))
+      (set! i (+ i 12)))
+    (return (if (= i (len pool)) 0 -22))))
+
+;; Check the 0,2,1,2,3 entry arities, then walk each nonempty span once, in order.
+;; Function records and code occupy one contiguous little-endian byte slice.
+(def am_vm_s_verify ((hdr (slice u8)) (body (slice u8))) -> i64
+  (if (or (slice-null? hdr) (slice-null? body) (!= (len hdr) 48)) (return -22))
+  (let* ((nf i64 (load-u16 hdr 32))
+         (nc i64 (load-u32 hdr 24))
+         (words i64 (load-u32 hdr 44))
+         (code i64 (* nf 12))
+         (i i64 0)
+         (pc i64 0))
+    (if (or (> nf 4096) (> nc 65536) (> words 524288) (!= (len body) (+ code (* words 4)))) (return -22))
+    ;; Five consecutive u16 entry indices. Only migrate and render-row may be absent.
+    (while (< i 10)
+      (let ((idx i64 (load-u16 hdr (+ 34 i))))
+        (if (or (< i 6) (!= idx 65535))
+          (progn
+            (if (>= idx nf) (return -22))
+            (if (!= (load-u16 body (+ (* idx 12) 8)) (bit-and (shr 0x398 i) 3)) (return -22)))))
+      (set! i (+ i 2)))
+    (set! i 0)
+    (while (< i code)
+      (let* ((start i64 pc)
+             (end i64 (load-u32 body (+ i 4)))
+             (arity i64 (load-u16 body (+ i 8)))
+             (limit i64 (load-u16 body (+ i 10)))
+             (op i64 0))
+        (if (or (!= (load-u32 body i) start) (<= end start) (> end words)
+                (> arity 16) (> arity limit) (> limit 64)) (return -22))
+        (while (< pc end)
+          (let* ((w i64 (load-u32 body (+ code (* pc 4))))
+                 (a i64 (bit-and (shr w 8) 255))
+                 (b i64 (bit-and (shr w 16) 255))
+                 (c i64 (shr w 24)))
+            (set! pc (+ pc 1))
+            (set! op (bit-and w 255))
+            (if (= op 0) (continue))
+            (if (= op 26)
+              (progn
+                (if (< c 128) (return -22))
+                (continue)))
+            (if (or (= op 23) (= op 24))
+              (let ((fn i64 (shr w 20)) (base i64 (bit-and (shr w 14) 63)))
+                (if (or (>= fn nf) (>= (bit-and a 63) limit)) (return -22))
+                (if (> (+ base (load-u16 body (+ (* fn 12) 8))) limit) (return -22))
+                (continue)))
+            (if (and (!= op 21) (>= a limit)) (return -22))
+            (if (or (= op 21) (= op 22))
+              (let ((target i64 (+ pc (sar (shl w 32) 48))))
+                (if (or (< target start) (>= target end)) (return -22))
+                (continue)))
+            (if (or (and (>= op 2) (<= op 5)) (= op 25))
+              (progn
+                (if (and (= op 2) (>= (shr w 16) nc)) (return -22))
+                (continue)))
+            (if (or (= op 28) (= op 32) (= op 34))
+              (progn
+                (if (and (= op 34) (or (< c 2) (> c 7))) (return -22))
+                (if (> (+ b (+ c (if (= op 32) 1 0))) limit) (return -22))
+                (continue)))
+            (if (>= b limit) (return -22))
+            ;; String and primitive arities, two bits per ID, least significant first.
+            (if (or (= op 27) (= op 35))
+              (progn
+                (if (>= c (if (= op 27) 6 17)) (return -22))
+                (if (> (+ b (bit-and (shr (if (= op 27) 0x7a5 0x1555aee56) (* c 2)) 3)) limit) (return -22))
+                (continue)))
+            (if (or (= op 1) (= op 20) (= op 30) (= op 33)) (continue))
+            ;; Remaining known opcodes use three registers; VEC_SET also reads r[c+1].
+            (if (or (> op 35) (>= (+ c (if (= op 31) 1 0)) limit)) (return -22))))
+        (if (and (!= op 21) (!= op 24) (!= op 25) (!= op 26)) (return -22)))
+      (set! i (+ i 12)))
+    (return (if (= pc words) 0 -22))))

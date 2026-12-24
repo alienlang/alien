@@ -15,11 +15,13 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
    - `ext/touch/ios/sdk/main.m` and `Info.plist`
    - `ext/touch/ios/AMUIKitHost.{h,m}`, `am_ios_reconciler.{h,c}`, and `am_ios_leaf_s.h`
    - `am_ios_leaf_s.o`, `am_core_leaf_s.o`, `am_core_aot_leaf_s.o`, `am_anim_leaf_s.o` (from
-     `ext/touch/core/am_anim_leaf_s.aln`, linked with `am_anim.c`), and (for non-release dev builds that compile
-     `am_reload.c`) `am_core_reload_leaf_s.o`, compiled from
-     `lib/touch/{am_ios_leaf_s,am_core_leaf_s,am_core_aot_leaf_s,am_core_reload_leaf_s}.aln` via
+     `ext/touch/core/am_anim_leaf_s.aln`, linked with `am_anim.c`), `am_vm_leaf_s.o` (from
+     `ext/touch/core/am_vm_leaf_s.aln`, linked with `am_vm.c` unless defining `ALIEN_TOUCH_AOT_ONLY`), and (for
+     non-release dev builds that compile `am_reload.c`) `am_core_reload_leaf_s.o`, compiled from
+     `lib/touch/{am_ios_leaf_s,am_core_leaf_s,am_core_aot_leaf_s,am_core_reload_leaf_s}.aln` and
+     `ext/touch/core/{am_anim_leaf_s,am_vm_leaf_s}.aln` via
      `build/alien --alien-s --hidden --target aarch64-apple-ios --minos 17.0 -O2 --verify-ir
-     --file lib/touch/<leaf>.aln --out-obj /tmp/<leaf>.o` (use `--target aarch64-apple-ios-sim` for iOS Simulator)
+     --file <leaf>.aln --out-obj /tmp/<leaf>.o` (use `--target aarch64-apple-ios-sim` for iOS Simulator)
    - Link `am_layout_leaf_s.o` whenever you compile `am_layout.c`. Use the same target and flags as above with
      `--file ext/touch/core/am_layout_leaf_s.aln --out-obj /tmp/am_layout_leaf_s.o`.
    - Link `am_reconcile_leaf_s.o` with `am_reconcile.c`. Use the same integer flags with

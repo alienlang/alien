@@ -80,6 +80,7 @@ typedef enum {
 } AmBcConstKind;
 
 #define AM_BC_CONST_WIRE_SIZE   12U
+#define AM_BC_CONST_PAYLOAD_OFF  4U
 #define AM_BC_STR_ENT_WIRE_SIZE  8U
 #define AM_BC_FN_ENT_WIRE_SIZE  12U
 
@@ -170,74 +171,73 @@ typedef enum {
     AM_PRIM_COUNT       = 17
 } AmBcPrimId;
 
+/* Bit positions shared with the freestanding AMBC verifier. */
+#define AM_BC_A_SHIFT 8U
+#define AM_BC_B_SHIFT 16U
+#define AM_BC_C_SHIFT 24U
+#define AM_BC_BYTE_MASK 0xFFU
+#define AM_BC_WORD_MASK 0xFFFFU
+#define AM_BC_SIGN_BIT 0x8000U
+#define AM_BC_CALL_REG_MASK 0x3FU
+#define AM_BC_CALL_BASE_SHIFT 14U
+#define AM_BC_CALL_FN_SHIFT 20U
+#define AM_BC_CALL_FN_MASK 0xFFFU
+
 /* Instruction encoders/decoders */
 static inline uint32_t am_bc_enc_abc(uint8_t op, uint8_t a, uint8_t b, uint8_t c) {
-    return (uint32_t)op | ((uint32_t)a << 8) | ((uint32_t)b << 16) | ((uint32_t)c << 24);
+    return (uint32_t)op | ((uint32_t)a << AM_BC_A_SHIFT) | ((uint32_t)b << AM_BC_B_SHIFT) |
+           ((uint32_t)c << AM_BC_C_SHIFT);
 }
 
 static inline uint32_t am_bc_enc_ad_u16(uint8_t op, uint8_t a, uint16_t u) {
-    return (uint32_t)op | ((uint32_t)a << 8) | ((uint32_t)u << 16);
+    return (uint32_t)op | ((uint32_t)a << AM_BC_A_SHIFT) | ((uint32_t)u << AM_BC_B_SHIFT);
 }
 
 static inline uint32_t am_bc_enc_ad_s16(uint8_t op, uint8_t a, int16_t s) {
-    uint16_t u = (s >= 0) ? (uint16_t)s : (uint16_t)(0xFFFFU - (uint16_t)(-(s + 1)));
+    uint16_t u = (s >= 0) ? (uint16_t)s : (uint16_t)(AM_BC_WORD_MASK - (uint16_t)(-(s + 1)));
     return am_bc_enc_ad_u16(op, a, u);
 }
 
 static inline uint32_t am_bc_enc_call(uint8_t op, uint8_t dst, uint8_t base, uint16_t fn_idx) {
     return (uint32_t)op |
-           (((uint32_t)(dst & 0x3FU)) << 8) |
-           (((uint32_t)(base & 0x3FU)) << 14) |
-           (((uint32_t)(fn_idx & 0x0FFFU)) << 20);
+           ((uint32_t)(dst & AM_BC_CALL_REG_MASK) << AM_BC_A_SHIFT) |
+           ((uint32_t)(base & AM_BC_CALL_REG_MASK) << AM_BC_CALL_BASE_SHIFT) |
+           ((uint32_t)(fn_idx & AM_BC_CALL_FN_MASK) << AM_BC_CALL_FN_SHIFT);
 }
 
-static inline uint8_t  am_bc_op(uint32_t w)       { return (uint8_t)(w & 0xFFU); }
-static inline uint8_t  am_bc_a(uint32_t w)        { return (uint8_t)((w >> 8) & 0xFFU); }
-static inline uint8_t  am_bc_b(uint32_t w)        { return (uint8_t)((w >> 16) & 0xFFU); }
-static inline uint8_t  am_bc_c(uint32_t w)        { return (uint8_t)((w >> 24) & 0xFFU); }
-static inline uint16_t am_bc_u16(uint32_t w)      { return (uint16_t)((w >> 16) & 0xFFFFU); }
+static inline uint8_t  am_bc_op(uint32_t w)  { return (uint8_t)(w & AM_BC_BYTE_MASK); }
+static inline uint8_t  am_bc_a(uint32_t w)   { return (uint8_t)((w >> AM_BC_A_SHIFT) & AM_BC_BYTE_MASK); }
+static inline uint8_t  am_bc_b(uint32_t w)   { return (uint8_t)((w >> AM_BC_B_SHIFT) & AM_BC_BYTE_MASK); }
+static inline uint8_t  am_bc_c(uint32_t w)   { return (uint8_t)((w >> AM_BC_C_SHIFT) & AM_BC_BYTE_MASK); }
+static inline uint16_t am_bc_u16(uint32_t w) { return (uint16_t)((w >> AM_BC_B_SHIFT) & AM_BC_WORD_MASK); }
 static inline int16_t  am_bc_s16(uint32_t w) {
     uint16_t u = am_bc_u16(w);
-    return (u <= 0x7FFFU) ? (int16_t)u : -(int16_t)(0xFFFFU - u) - 1;
+    return (u < AM_BC_SIGN_BIT) ? (int16_t)u : -(int16_t)(AM_BC_WORD_MASK - u) - 1;
 }
-static inline uint8_t  am_bc_call_dst(uint32_t w)  { return (uint8_t)((w >> 8) & 0x3FU); }
-static inline uint8_t  am_bc_call_base(uint32_t w) { return (uint8_t)((w >> 14) & 0x3FU); }
-static inline uint16_t am_bc_call_fn(uint32_t w)   { return (uint16_t)((w >> 20) & 0x0FFFU); }
-
-static inline uint8_t am_bc_str_arity(uint8_t subop) {
-    switch (subop) {
-        case AM_STR_BYTE_LEN:
-        case AM_STR_CODEPOINTS:
-        case AM_STR_FROM_INT:   return 1U;
-        case AM_STR_EQ:
-        case AM_STR_CAT:        return 2U;
-        case AM_STR_SLICE:      return 3U;
-        default:                return 0U;
-    }
+static inline uint8_t am_bc_call_dst(uint32_t w) {
+    return (uint8_t)((w >> AM_BC_A_SHIFT) & AM_BC_CALL_REG_MASK);
+}
+static inline uint8_t am_bc_call_base(uint32_t w) {
+    return (uint8_t)((w >> AM_BC_CALL_BASE_SHIFT) & AM_BC_CALL_REG_MASK);
+}
+static inline uint16_t am_bc_call_fn(uint32_t w) {
+    return (uint16_t)((w >> AM_BC_CALL_FN_SHIFT) & AM_BC_CALL_FN_MASK);
 }
 
-static inline uint8_t am_bc_prim_arity(uint8_t pid) {
-    switch (pid) {
-        case AM_PRIM_CAR:
-        case AM_PRIM_CDR:
-        case AM_PRIM_IS_NIL:
-        case AM_PRIM_MOB_ABS:
-        case AM_PRIM_FREEZE:
-        case AM_PRIM_IS_PAIR:
-        case AM_PRIM_IS_VEC:
-        case AM_PRIM_IS_STR:
-        case AM_PRIM_IS_INT:
-        case AM_PRIM_IS_STRUCT: return 1U;
-        case AM_PRIM_CONS:
-        case AM_PRIM_VEC_PUSH:
-        case AM_PRIM_MAKE_EFFECT:
-        case AM_PRIM_MOB_MIN:
-        case AM_PRIM_MOB_MAX:   return 2U;
-        case AM_PRIM_VEC_SLICE:
-        case AM_PRIM_MOB_CLAMP: return 3U;
-        default:                return 0U;
-    }
-}
+/* Two bits per sub-opcode, least significant first. */
+#define AM_BC_ARITY(id, n) (UINT64_C(n) << (2U * (id)))
+#define AM_BC_STR_ARITIES (AM_BC_ARITY(AM_STR_BYTE_LEN, 1) | AM_BC_ARITY(AM_STR_CODEPOINTS, 1) | \
+                          AM_BC_ARITY(AM_STR_EQ, 2) | AM_BC_ARITY(AM_STR_CAT, 2) | \
+                          AM_BC_ARITY(AM_STR_SLICE, 3) | AM_BC_ARITY(AM_STR_FROM_INT, 1))
+#define AM_BC_PRIM_ARITIES (AM_BC_ARITY(AM_PRIM_CONS, 2) | AM_BC_ARITY(AM_PRIM_CAR, 1) | \
+                           AM_BC_ARITY(AM_PRIM_CDR, 1) | AM_BC_ARITY(AM_PRIM_IS_NIL, 1) | \
+                           AM_BC_ARITY(AM_PRIM_VEC_PUSH, 2) | AM_BC_ARITY(AM_PRIM_VEC_SLICE, 3) | \
+                           AM_BC_ARITY(AM_PRIM_MAKE_EFFECT, 2) | AM_BC_ARITY(AM_PRIM_MOB_CLAMP, 3) | \
+                           AM_BC_ARITY(AM_PRIM_MOB_MIN, 2) | AM_BC_ARITY(AM_PRIM_MOB_MAX, 2) | \
+                           AM_BC_ARITY(AM_PRIM_MOB_ABS, 1) | AM_BC_ARITY(AM_PRIM_FREEZE, 1) | \
+                           AM_BC_ARITY(AM_PRIM_IS_PAIR, 1) | AM_BC_ARITY(AM_PRIM_IS_VEC, 1) | \
+                           AM_BC_ARITY(AM_PRIM_IS_STR, 1) | AM_BC_ARITY(AM_PRIM_IS_INT, 1) | \
+                           AM_BC_ARITY(AM_PRIM_IS_STRUCT, 1))
 
 /* ========================================================================= */
 /* AmstVal runtime ADT tag layout (shared by am_vm.c and aot_c11.aln)        */

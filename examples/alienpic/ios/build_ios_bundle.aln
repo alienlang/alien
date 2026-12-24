@@ -136,7 +136,12 @@
                     (vec "am_layout_leaf_s (iphonesimulator)" "ext/touch/core/am_layout_leaf_s.aln"
                       "am_layout_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)
                     (vec "am_anim_leaf_s (aarch64-apple-ios)" "ext/touch/core/am_anim_leaf_s.aln" "am_anim_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
-                    (vec "am_anim_leaf_s (aarch64-apple-ios-sim)" "ext/touch/core/am_anim_leaf_s.aln" "am_anim_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)))
+                    (vec "am_anim_leaf_s (aarch64-apple-ios-sim)" "ext/touch/core/am_anim_leaf_s.aln"
+                         "am_anim_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)
+                    (vec "am_vm_leaf_s (aarch64-apple-ios)" "ext/touch/core/am_vm_leaf_s.aln"
+                         "am_vm_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
+                    (vec "am_vm_leaf_s (aarch64-apple-ios-sim)" "ext/touch/core/am_vm_leaf_s.aln"
+                         "am_vm_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)))
                 (rc1k (if (not (fx= rc1 0)) rc1 (emit-ios-leaves alien-bin root leaf-dir leaf-specs))))
            (if (not (fx= rc1k 0)) rc1k
              (let ((rc2 (if (opts-direct opts)

@@ -452,7 +452,7 @@
 (def- bound-sources () -> (list (tuple str str))
   (list (tuple "am_layout.c" "dd1352dfdd883eccd3b54dd0e6695627d9a298fd7ec20f41c1cee2153bea06a5")
         (tuple "am_reconcile.c" "96d0e74ee775075c5114467a252bc2d2f170d9509239d09eea131dae17aa1fd1")
-        (tuple "am_vm.c" "f3b3d0c01b758139f01c26876a0ae30dbf98ba13f36406e5fa759cbf6af9a4b2")
+        (tuple "am_vm.c" "93ca037c55b53e2acf678071a24a731d8a53651a8a84b9e545e372f51fea6568")
         (tuple "am_codec.c" "212b1116693c816c1a37202ff7c8ae73ab5fad7ef1686edcd68e28af8add12ca")
         (tuple "am_reload.c" "54345c1ca672f543ede63373148aa1258fcbc2644c348521b2b94b82056d05f0")))
 
@@ -638,12 +638,14 @@
                       '("producers" "sourceMappingURL" "target_features"))))
     (strip-custom-loop b 8 drop-names (list (sub b 0 8)))))
 
-;; Compile the hidden Typed Alien-S am_anim slot-pool leaf to a freestanding wasm32-none relocatable object.
-(def- anim-leaf ((alien str) (core str) (tmp str)) -> (list str) !exec
-  (let ((obj (cat tmp "/am_anim_leaf_s.o")))
+;; Link the verifier only into the VM. The standalone AOT core has no bytecode loader.
+(def- vm-leaves ((alien str) (core str) (tmp str)) -> (list str) !exec
+  (let ((anim (cat tmp "/am_anim_leaf_s.o")) (vm (cat tmp "/am_vm_leaf_s.o")))
     (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-O2"
-                   "--file" (cat core "/am_anim_leaf_s.aln") "--out-obj" obj))
-    (list obj)))
+                   "--file" (cat core "/am_anim_leaf_s.aln") "--out-obj" anim))
+    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
+                   "--file" (cat core "/am_vm_leaf_s.aln") "--out-obj" vm))
+    (list anim vm)))
 
 ;; Both VM variants and the AOT-only core require these hidden integer kernels.
 (def- core-leaf ((alien str) (core str) (tmp str) (stem str)) -> str !exec
@@ -683,7 +685,7 @@
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
     (let ((objects (append (compile-files aux-src aux-flags tmp nil)
-                           (anim-leaf alien core tmp) (core-leaves alien core tmp)
+                           (vm-leaves alien core tmp) (core-leaves alien core tmp)
                            (compile-files core-src core-flags tmp nil)
                            (if dev (reload-leaf alien core tmp) nil))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"

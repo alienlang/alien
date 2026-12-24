@@ -23,6 +23,9 @@ Modern React Native (Fabric) solves edit-loop speed with Fast Refresh and moves 
    - **Native Alien Reference (`build/alien`, x86-64 and AArch64 via `qemu-aarch64`)**: Runs the `fe.aln`-normalized checked Alien module against pure Alien `lib/touch/{ui,layout,reconcile,codec,app}.aln` for headless testing, differential fuzzing, `--verify-native`, and Lean 4 (`0 sorry`, zero skipped proof steps inside Lean) verification.
    - **Dev Hot-Reload Bytecode VM (`bc_emit.aln` -> `ext/touch/core/am_vm.c`)**: Compiles `MIR-Mob` to verified **AMBC v1** fixed-frame register bytecode (zero W^X JIT) and hot-swaps code into a live host without rebuilding the host shell.
      - App logic runs in `am_vm.c`, calling the shared native C11 kernels (`am_layout.c`, `am_reconcile.c`, `am_codec.c`).
+     - The loader checks section bounds, the digest, schema, and UTF-8. The hidden Typed Alien-S
+       [`am_vm_leaf_s.aln`](../ext/touch/core/am_vm_leaf_s.aln) checks constants, entry arities, frames,
+       and instruction operands on the same byte views. AOT-only builds omit the leaf.
    - **Release Native AOT (`aot_c11.aln` -> freestanding C11)**: Lowers `MIR-Mob` to freestanding C11 (including only `am_aot_rt.h`, zero libc stdio/malloc inside frame loops, with mandatory function-entry + loop-backedge fuel/depth metering).
      - Uses the identical `AmVal` runtime and shared C11 layout/reconcile/codec kernels, compilable to `arm64-apple-ios17.0` Mach-O `.o` and `aarch64-linux-android29` PIC `.o`.
    - **Two Explicit Differential Checks**:

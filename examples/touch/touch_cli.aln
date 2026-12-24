@@ -315,6 +315,7 @@
          (anim-o (cat dir "/am_anim_leaf_s.o"))
          (layout-o (cat dir "/am_layout_leaf_s.o"))
          (rec-o (cat dir "/am_reconcile_leaf_s.o"))
+         (vm-o (cat dir "/am_vm_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
          (delta-o (cat dir "/am_reload_leaf_s.o"))
          (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
@@ -330,7 +331,8 @@
                            "ext/touch/android/sdk/gen_sdk_jni.aln" sdk-c))
                 (android-host-leaf alien alien-run host-o host-c)
                 (pack-leaves alien dir ".o" (list "--target" "aarch64-linux-android" "--android-api" "29")
-                             (pack-common-leaves))
+                             (append (pack-common-leaves)
+                                     (list (vec "ext/touch/core/am_vm_leaf_s.aln" "am_vm_leaf_s" nil))))
                 (or release
                     (and (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
                                     "--android-api" "29" "-O2" "--verify-ir"
@@ -343,7 +345,7 @@
                          "-Wl,--no-undefined" (cat "-I" dir))
                    (cflags release) (pack-core-sources)
                    (list "ext/touch/android/am_jni_bridge.c" sdk-c host-c
-                         leaf-o sdk-o host-o core-o aot-o anim-o layout-o rec-o "-o" lib))))
+                         leaf-o sdk-o host-o core-o aot-o anim-o layout-o rec-o vm-o "-o" lib))))
     (cond
       ((not ok-leaf) nil)
       ((not release) (run (append args (list "ext/touch/core/am_reload.c" rl-o delta-o))))
@@ -1253,6 +1255,7 @@
                  (anim-o (cat dir "/am_anim_leaf_s.o"))
                  (layout-o (cat dir "/am_layout_leaf_s.o"))
                  (rec-o (cat dir "/am_reconcile_leaf_s.o"))
+                 (vm-o (cat dir "/am_vm_leaf_s.o"))
                  (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
                  (host-os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
                  (host-m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
@@ -1263,10 +1266,12 @@
             (write-file bc-file ambc)
             (write-file c-file (replay-harness-c))
             (cond
-              ((not (pack-leaves alien dir ".o" (list "--target" htgt) (pack-common-leaves)))
+              ((not (pack-leaves alien dir ".o" (list "--target" htgt)
+                                 (append (pack-common-leaves)
+                                         (list (vec "ext/touch/core/am_vm_leaf_s.aln" "am_vm_leaf_s" nil)))))
                (fail "replay: runtime leaf build failed"))
               ((not (run (append (list cc "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" c-file)
-                                 (replay-core-srcs) (list core-o aot-o anim-o layout-o rec-o "-o" bin-file))))
+                                 (replay-core-srcs) (list core-o aot-o anim-o layout-o rec-o vm-o "-o" bin-file))))
                (fail "replay: harness build failed"))
               ((run (if (equal expect "") (list bin-file bc-file tape-path)
                       (list bin-file bc-file tape-path expect)))
@@ -1610,7 +1615,11 @@
                              "-unexported_symbol _am_core_s_* -unexported_symbol _am_anim_s_* "
                              "-unexported_symbol _am_layout_s_* -unexported_symbol _am_rec_s_*` "
                              "when archiving into a static framework) "
-                             "in Other Linker Flags.\n"
+                             "in Other Linker Flags. For non-AOT-only AMBC builds (removing `ALIEN_TOUCH_AOT_ONLY`), "
+                             "also compile `ext/touch/core/am_vm_leaf_s.aln` (`--alien-s --hidden --target "
+                             "aarch64-apple-ios --minos 15.0 -O2 --verify-ir`), link `am_vm_leaf_s_ios_arm64.o`, "
+                             "and pass `-unexported_symbol _am_vm_s_consts -unexported_symbol _am_vm_s_verify` "
+                             "to `ld -r`.\n"
                              "3. Register `am_aot` via `AMUIKitViewController` and optional `AMSwiftUIBridge.register(...)`.\n"))
                  (rt-dir (cat art-dir "/alien_touch_runtime"))
                  (alien (if (sh/file-p "build/alien") "build/alien" "alien"))

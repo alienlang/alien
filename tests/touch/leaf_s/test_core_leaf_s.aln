@@ -268,15 +268,30 @@
                               "--out-obj" (layout-obj wd)) "")))
     (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] layout leaf build:\n" (at r 1) (at r 2))) -1))))
 
-;; Build -shared -fPIC .so in one core build mode (plus the am_anim.c slot-pool leaf) and verify 0 JUMP_SLOT
-;; & 0 exported am_core_s_* / am_anim_s_* / am_layout_s_*.
+;; Command compiling the hidden host leaf `ext/touch/core/<name>.aln` into `obj`.
+(def- host-leaf-cmd ((root str) (name str) (obj str)) -> (list str) !exec
+  (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir"
+        "--file" (sh/path-join root (cat "ext/touch/core/" name ".aln")) "--out-obj" obj))
+
+;; True iff `txt` names any hidden leaf symbol: core, anim, layout, AMDP reload, reconcile or VM verifier.
+;; The reconcile leaf exports am_rec_s_*; am_reconcile_s_ also guards a rename to the file stem.
+(def- mentions-leaf-sym ((txt str)) -> bool
+  (or (s/contains txt "am_core_s_") (s/contains txt "am_anim_s_")
+      (s/contains txt "am_layout_s_") (s/contains txt "am_reload_s_")
+      (s/contains txt "am_rec_s_") (s/contains txt "am_reconcile_s_")
+      (s/contains txt "am_vm_s_")))
+
+;; Build -shared -fPIC .so in one core build mode (plus the anim and layout leaves, and the VM verifier leaf
+;; outside AOT-only) and verify 0 JUMP_SLOT & 0 exported hidden leaf symbols (see mentions-leaf-sym).
 (def- check-one-so ((cc str) (re str) (root str) (wd str) (leaf-os (list str))
                     (label str) (with-reload bool) (extra (list str))) -> i64 (!io !exec)
   (let* ((so (sh/path-join wd (cat "libam_core_" label ".so")))
          (anim-o (sh/path-join wd (cat "am_anim_leaf_s_so_" label ".o")))
-         (ar (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-target)
-                                "-O2" "--verify-ir" "--file" (sh/path-join root "ext/touch/core/am_anim_leaf_s.aln")
-                                "--out-obj" anim-o) ""))
+         (vm-o (sh/path-join wd (cat "am_vm_leaf_s_so_" label ".o")))
+         (with-vm (not (equal label "aot")))
+         (ar (sh/exec-cmd (host-leaf-cmd root "am_anim_leaf_s" anim-o) ""))
+         (vr (if (and with-vm (fx= (at ar 0) 0)) (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s" vm-o) "") ar))
+         (ext-os (if with-vm (list anim-o vm-o) (list anim-o)))
          (core (append (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
                              "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                              "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
@@ -287,29 +302,22 @@
          (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
                             "-Wall" "-Wextra" "-Werror"
                             (cat "-I" (sh/path-join root "ext/touch/core")))
-                      (append extra cpaths leaf-os (list anim-o (rec-obj wd) (layout-obj wd) "-o" so))))
-         (cr (if (fx= (at ar 0) 0) (sh/exec-cmd cmd "") ar))
+                      (append extra (append cpaths (append leaf-os
+                        (append ext-os (list (rec-obj wd) (layout-obj wd) "-o" so)))))))
+         (cr (if (fx= (at vr 0) 0) (sh/exec-cmd cmd "") vr))
          (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
          (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
     (cond
       ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so " label " build:\n" (at cr 2))) -1))
       ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " label ":\n" (at rr 2))) -1))
-      ((or (s/contains (at rr 1) "am_core_s_") (s/contains (at rr 1) "am_anim_s_")
-           (s/contains (at rr 1) "am_layout_s_") (s/contains (at rr 1) "am_reload_s_")
-           (s/contains (at rr 1) "am_rec_s_"))
-       (progn (print-err (cat "[FAIL] shared .so " label
-                              " relocates am_core_s_*/am_anim_s_*/am_layout_s_*/am_reload_s_*/am_rec_s_*:\n" (at rr 1)))
-         -1))
+      ((mentions-leaf-sym (at rr 1))
+       (progn (print-err (cat "[FAIL] shared .so " label " relocates hidden leaf symbols:\n" (at rr 1))) -1))
       ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
-      ((or (s/contains (at sr 1) "am_core_s_") (s/contains (at sr 1) "am_anim_s_")
-           (s/contains (at sr 1) "am_layout_s_") (s/contains (at sr 1) "am_reload_s_")
-           (s/contains (at sr 1) "am_rec_s_"))
-       (progn (print-err (cat "[FAIL] shared .so " label
-                              " exports am_core_s_*/am_anim_s_*/am_layout_s_*/am_reload_s_*/am_rec_s_*:\n" (at sr 1)))
-         -1))
+      ((mentions-leaf-sym (at sr 1))
+       (progn (print-err (cat "[FAIL] shared .so " label " exports hidden leaf symbols:\n" (at sr 1))) -1))
       (t 0))))
 
-;; Verify 0 JUMP_SLOT & 0 exported am_core_s_* across DEV (with reload), RELEASE, and AOT_ONLY (no reload) shared links.
+;; Verify 0 JUMP_SLOT & 0 exported hidden leaves across DEV (reload), RELEASE, and AOT_ONLY (no reload) .so links.
 (def- check-shared-visibility ((cc str) (root str) (wd str) (obj str) (aot-obj str) (rl-obj str) (delta-obj str))
   -> i64 (!io !exec)
   (if-some (re (find-tool "readelf"))
@@ -540,6 +548,8 @@
                (obj (sh/path-join wd (cat "am_core_leaf_s_" htgt ".o")))
                (aot-obj (sh/path-join wd (cat "am_core_aot_leaf_s_" htgt ".o")))
                (rl-obj (sh/path-join wd (cat "am_core_reload_leaf_s_" htgt ".o")))
+               (vm-obj (sh/path-join wd (cat "am_vm_leaf_s_" htgt ".o")))
+               (r-vm (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s" vm-obj) ""))
                (core-cs (join-paths root (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                                                "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
                                                "ext/touch/core/am_vm.c")))
@@ -564,12 +574,13 @@
                (src (sh/path-join wd "am_core_leaf_unit.c"))
                (_ (write-file src (cat (unit-c-part1 hdr aot-hdr rl-hdr) (unit-c-part2))))
                (b-o2 (sh/path-join wd "am_core_leaf_unit_o2"))
-               (c-o2 (if (fx>= r-iso 0)
+               (c-o2 (if (and (fx>= r-iso 0) (fx= (at r-vm 0) 0))
                        (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                                   (cat "-I" inc-core) src)
                                             (append core-cs (list obj aot-obj rl-obj (rec-obj wd)
-                                                                  (layout-obj wd) "-o" b-o2))) "")
-                       (list 1 "" "")))
+                                                                  vm-obj (layout-obj wd)
+                                                                  "-o" b-o2))) "")
+                       (list 1 "" (at r-vm 2))))
                (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
                (r-san (if (fx= (at e-o2 0) 0)
@@ -577,8 +588,9 @@
                           (let* ((b-s (sh/path-join wd "am_core_leaf_unit_asan"))
                                  (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                                                 (cat "-I" inc-core))
-                                                          (append san-fl (cons src (append core-cs (list obj aot-obj
-                                                            rl-obj (rec-obj wd) (layout-obj wd) "-o" b-s))))) ""))
+                                                          (append san-fl (cons src (append core-cs
+                                                                  (list obj aot-obj rl-obj vm-obj (rec-obj wd) (layout-obj wd)
+                                                                        "-o" b-s))))) ""))
                                  (es (if (fx= (at cs 0) 0) (sh/exec-cmd (list b-s) "") (list 1 "" (at cs 2)))))
                             (if (fx= (at es 0) 0)
                               (progn (print "[OK] test_core_leaf_s (ASan+UBSan: 0 errors)") 0)

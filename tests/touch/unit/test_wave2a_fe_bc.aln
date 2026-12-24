@@ -118,12 +118,51 @@
     "(def update ((s i64) (ev Event)) (cons s nil))\n"
     "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
 
+;; Use a three-word argument window at r[1]: tail calls overlap, ordinary calls do not.
+(def- c-call-frames () -> str
+  (cat
+    "static int check_call_frames(AmApp *app) {\n"
+    "  uint8_t table[24] = {0}, code[48];\n"
+    "  AmCodeSlot slot = app->code[0];\n"
+    "  slot.hdr.fn_count = 2;\n"
+    "  slot.fn_table = table;\n"
+    "  slot.code = code;\n"
+    "  am_wr_u16(table + 10, 4);\n"
+    "  am_wr_u16(table + 20, 3);\n"
+    "  am_wr_u16(table + 22, 4);\n"
+    "  for (uint32_t i = 0; i < 4; ++i) {\n"
+    "    am_wr_u32(code + 4 * i, am_bc_enc_ad_u16(AM_OP_LOAD_IMM, (uint8_t)i, 11 * (i + 1)));\n"
+    "  }\n"
+    "  for (uint32_t tail = 0; tail <= 1; ++tail) {\n"
+    "    uint32_t next = 6 - tail;\n"
+    "    uint8_t *callee = code + 4 * next;\n"
+    "    am_wr_u32(table + 4, next);\n"
+    "    am_wr_u32(table + 12, next);\n"
+    "    am_wr_u32(table + 16, next + 6);\n"
+    "    am_wr_u32(code + 16, am_bc_enc_call(tail ? AM_OP_TAIL_CALL : AM_OP_CALL, 3, 1, 1));\n"
+    "    am_wr_u32(code + 20, am_bc_enc_abc(AM_OP_RET, 3, 0, 0));\n"
+    "    am_wr_u32(callee, am_bc_enc_abc(AM_OP_SUB, 0, 0, 1));\n"
+    "    am_wr_u32(callee + 4, am_bc_enc_abc(AM_OP_MUL, 0, 0, 2));\n"
+    "    am_wr_u32(callee + 8, am_bc_enc_abc(AM_OP_NOT, 3, 3, 0));\n"
+    "    am_wr_u32(callee + 12, am_bc_enc_ad_s16(AM_OP_JMP_IF_FALSE, 3, 1));\n"
+    "    am_wr_u32(callee + 16, am_bc_enc_abc(AM_OP_RET, 0, 0, 0));\n"
+    "    am_wr_u32(callee + 20, am_bc_enc_ad_s16(AM_OP_TRAP, 0, AM_ERR_INVALID));\n"
+    "    app->ctx.fuel = 100;\n"
+    "    AmVal result = AM_NIL;\n"
+    "    int64_t n = 0;\n"
+    "    if (am_vm_invoke(app, &slot, &app->ctx, 0, NULL, 0, &result) != AM_OK ||\n"
+    "        !am_val_get_i64(result, &n) || n != -484 || app->ctx.depth != 0) return 0;\n"
+    "  }\n"
+    "  return 1;\n"
+    "}\n"))
+
 ;; C11 verification harness source calling real am_bc_verify and am_vm_invoke.
 (def- c-driver-src () -> str
   (cat
     "#include <stdio.h>\n"
     "#include <stdlib.h>\n"
     "#include \"am_runtime.h\"\n"
+    (c-call-frames)
     "static uint8_t *read_all(const char *p, size_t *out_len) {\n"
     "  FILE *f = fopen(p, \"rb\");\n"
     "  if (!f) { fprintf(stderr, \"open failed: %s\\n\", p); return NULL; }\n"
@@ -174,6 +213,7 @@
     "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st2, 0, &err), &c1) || c1 != -3) return 16;\n"
     "  if (am_engine_view(app, &app->code[0], st2, &vw) != AM_OK) return 17;\n"
     "  if (am_val_tag(vw) != AM_TAG_VNODE) return 18;\n"
+    "  if (!check_call_frames(app)) return 19;\n"
     "  /* 2. Embedded-NUL UTF-8 string app */\n"
     "  snprintf(path, sizeof(path), \"%s/app_nul_str.ambc\", argv[1]);\n"
     "  if (load_mod(app, path) != AM_OK) return 20;\n"
@@ -664,6 +704,7 @@
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
          (lay-o (cat dir "/am_layout_leaf_s.o"))
          (delta-o (cat dir "/am_reload_leaf_s.o"))
+         (vm-o (cat dir "/am_vm_leaf_s.o"))
          (os (car (cdr (sys-exec (list "uname" "-s") ""))))
          (m (car (cdr (sys-exec (list "uname" "-m") ""))))
          (tgt (cond ((>= (string-find os "Darwin" 0) 0) "aarch64-apple-darwin")
@@ -682,9 +723,12 @@
                                  "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) ""))
          (df-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                                  "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o) ""))
+         (vf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                 "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
          (fails (+ fails (check "c-driver-core-leaf-compile"
                                 (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)
                                      (= (car yf-res) 0) (= (car df-res) 0) (= (car rec) 0)))))
+         (fails (+ fails (check "c-driver-vm-leaf-compile" (= (car vf-res) 0))))
          (_ (write-file c-path (c-driver-src)))
          (cc-res (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                  "-Iext/touch/core"
@@ -699,6 +743,7 @@
                                  aot-o
                                  rl-o
                                  lay-o rec-o delta-o
+                                 vm-o
                                  "-o" bin-path)
                            ""))
          (fails (+ fails (check "c-driver-compile" (= (car cc-res) 0))))

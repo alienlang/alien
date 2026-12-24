@@ -30,10 +30,11 @@
     (run (append cmd (list "--target" "aot-c11" "--out" (cat dir "/aot") "--aot-only")))
     (run (append cmd (list "--target" "ambc" "--out" (cat dir "/vm"))))))
 
-;; Compile the same verified host leaves as the Touch app, with reload only linked into AMBC.
+;; Compile the same verified host leaves as the Touch app, with VM and reload leaves only linked into AMBC.
 (def- leaf ((dir str) (target str) (opt str) (name str)) -> str (!io !exec)
   (let ((obj (cat dir "/" name ".o"))
-        (root (if (member name (list "am_layout_leaf_s" "am_reload_leaf_s" "am_reconcile_leaf_s")) "ext/touch/core/" "lib/touch/")))
+        (root (if (member name (list "am_layout_leaf_s" "am_reload_leaf_s" "am_reconcile_leaf_s" "am_vm_leaf_s"))
+                "ext/touch/core/" "lib/touch/")))
     (run (list "./build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir"
                "--file" (cat root name ".aln") "--out-obj" obj))
     obj))
@@ -64,7 +65,8 @@
         (error "AOT-only symbol audit failed: missing vtable or forbidden VM/reload/tape symbol") nil))
     (expect (list aot) "[PASS] C11 AOT-ONLY native mock V17 (+ shared web_v17 AOT engine): mount and 36 committed inputs")
     (run (append common (list bridge "ext/touch/core/am_reload.c" (leaf dir target opt "am_core_reload_leaf_s")
-                              (leaf dir target "-Os" "am_reload_leaf_s") "-lm" "-lpthread" "-o" vm)))
+                              (leaf dir target "-Os" "am_reload_leaf_s") (leaf dir target opt "am_vm_leaf_s")
+                              "-lm" "-lpthread" "-o" vm)))
     (expect (list vm (cat dir "/vm/app.ambc")) "[PASS] AMBC native mock V17 (+ shared web_v17 AOT engine): mount and 36 committed inputs")))
 
 ;; Preserve the separate capability-free --lib engine and call its exported C symbols via FFI.

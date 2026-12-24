@@ -552,6 +552,7 @@
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
          (lay-o (cat dir "/am_layout_leaf_s.o"))
          (delta-o (cat dir "/am_reload_leaf_s.o"))
+         (vm-o (cat dir "/am_vm_leaf_s.o"))
          (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
          (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
          (htgt (cond ((equal os "Darwin") "aarch64-apple-darwin")
@@ -576,12 +577,15 @@
          (df (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-Os" "--verify-ir"
                                 "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o) ""))
          (_ (require (at df 2) (= (at df 0) 0)))
+         (vf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
+         (_ (require (at vf 2) (= (at vf 0) 0)))
          (_ (write-file driver (vm-driver)))
          (compile (sh/exec-cmd
                     (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" driver
                       "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
                       "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
-                      core-o aot-o rl-o lay-o rec-o delta-o "-o" bin) "")))
+                      core-o aot-o rl-o lay-o rec-o delta-o vm-o "-o" bin) "")))
     (progn
       (require (at compile 2) (= (at compile 0) 0))
       (let ((run (sh/exec-cmd (cons bin pairs) "")))

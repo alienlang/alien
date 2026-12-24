@@ -1049,6 +1049,7 @@
              (core-o (cat tmp "/am_core_leaf_s.o"))
              (aot-o (cat tmp "/am_core_aot_leaf_s.o"))
              (lay-o (cat tmp "/am_layout_leaf_s.o"))
+             (vm-o (cat tmp "/am_vm_leaf_s.o"))
              (htgt (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
                          (m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
                      (cond
@@ -1069,11 +1070,14 @@
                                       "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o)
                                         ""))
              (_ (chk-eq-i (at r-yf 0) 0 (cat "am_layout_leaf_s compile failed: " (at r-yf 2))))
+             (r-vf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                      "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
+             (_ (chk-eq-i (at r-vf 0) 0 (cat "am_vm_leaf_s compile failed: " (at r-vf 2))))
              (r-cc (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                       "-DALIEN_TOUCH_RELEASE" "-DAM_NO_HOST_ALLOC" "-I" "ext/touch/core" src
                                       "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                                       "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
-                                      "ext/touch/core/am_vm.c" core-o aot-o lay-o rec-o "-o" exe) ""))
+                                      "ext/touch/core/am_vm.c" core-o aot-o lay-o rec-o vm-o "-o" exe) ""))
              (_ (chk-eq-i (at r-cc 0) 0 (cat "native-counter compile failed: " (at r-cc 2))))
              (r-ex (sh/exec-cmd (list exe (cat tmp "/counter.ambc")) "")))
         (chk-eq-i (at r-ex 0) 0 (cat "native-counter failed: " (at r-ex 2)))
