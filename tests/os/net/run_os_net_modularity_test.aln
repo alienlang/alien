@@ -4,21 +4,46 @@
 ;;; Implements docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.3, 2.4, and 13.1 item 5 for tracks
 ;;; anet-1..anet-3 (structured with append-only profile and module tables so anet-4, anet-5, and
 ;;; anet-6 can append their profile root fixtures):
-;;;   1. Recursive import closure generator & byte-for-byte fixture comparator (T2 host), plus
-;;;      forbidden-module absence assertions (Section 2.4).
-;;;   2. Pure component strictness (--caps none --strict-types --check-only) & zero-os_sys check
-;;;      across all 14 pure AlienNet modules (Section 2.3).
+;;;   1. Recursive import closure generator & byte-for-byte fixture comparator per profile
+;;;      root, plus forbidden-module absence assertions (Section 2.4). The walker mirrors the
+;;;      compiler: each import resolves from the entry file's directory first, then lib/, and
+;;;      every resolved file must declare (module <m> ...) at top level. It fails closed on
+;;;      <missing:m>, <nodecl:m>, <parse-error:m>, <cycle:m> (self-import), malformed imports
+;;;      and <shadow:m> (an entry-local file hiding a lib/ module). Modules declared inline
+;;;      never resolve as files but still join the closure, so inlining cannot hide a forbidden
+;;;      module. Parses are cached per run by resolved path; walks use explicit stacks.
+;;;   2. Pure component strictness across every module in net-pure-modules (Section 2.3):
+;;;      clean zero-os_sys closure, zero declared effect annotations (the compiler's --caps
+;;;      none does not reject effects declared inside (module ...) forms; quoted data is
+;;;      ignored), and the shared --caps none --strict-types --check-only command.
 ;;;   3. Exact direct (import ...) verification for every lib/os/net_*.aln module (Section 2.3).
-;;;   4. Negative forbidden-import fixtures (os.net_l2l3, os.net_mock, os.net_flow_exec in T2 host)
-;;;      and --caps none purity rejection fixtures (!exec sys-exec, !net node-connect).
+;;;   4. Negative fixtures. Every extra leaf-boundary rule (profile-extra-forbid) is probed;
+;;;      base rules are sampled. Each probe compares a full verdict signature (clean closure,
+;;;      fixture present, fixture mismatch, zero-forbidden record, token-bounded direct hit on
+;;;      the injected module itself). Wildcard rules get a second (synthetic) suffix, near-miss
+;;;      modules must stay allowed, and signature controls cover each fail-closed marker,
+;;;      inline-declared modules and one row per verdict conjunct. A regenerated fixture is
+;;;      checked through the live check-one-profile wrapper; bad roots, inline declarations in
+;;;      a root and transitive shadows are rejected. Runner controls drive Checks 1-3 and 5-7
+;;;      and the probe runners over fake roots with known defects, and helper controls pin the
+;;;      boundaries of the text, form, path and git-output helpers. Also --caps none fixtures
+;;;      (!exec sys-exec, !net node-connect) that must pass without --caps none.
 ;;;   5. CRYPTO_HITS = 0 audit (git diff/status + no crypto primitive definitions in lib/os/net_*)
 ;;;      and live examples/alien_os/net/net_t2_host.aln typecheck + ACR build/run.
 ;;;   6. os.net_client application boundary check (recursive closure = {os.net_abi, os.net_client, result}).
+;;;   7. Acyclic lib/os/net_*.aln import DAG (an unresolvable module also fails) and exact
+;;;      T1/T1-HAL/T1-TLS v3 leaf deltas.
+;;;   8. Pure leaf boundaries (x509_checked, db_mobile.scalar, db_mobile.log): exact closures,
+;;;      zero declared effects, --caps none --strict-types, leak probes and leaf signature
+;;;      controls, direct and transitive leaf shadow controls, a fake-root runner control with
+;;;      one defect per record, and effect-only, type-only and effect-scan controls.
+;;;   9. Record-count ratchet over Checks 1-8, without the optional CRYPTO_HITS git record (a
+;;;      dropped or skipped record fails).
 ;;; Usage: tests/os/net/run_os_net_modularity_test.aln [--update-fixtures]
 
 (import str :as s)
 (import sh :as sh)
-(import net_test_helpers :only (ck sum-at))
+(import net_test_helpers :only (ck section sum-at))
 (import net_test_util :only (any-sub-p mem-str))
 
 ;; ---------------------------------------------------------------------------
@@ -332,36 +357,21 @@
     ("os.net_wasm" ("os.net_abi" "os.access" "os.net_wasm_port" "os.net_core_state" "os.net_core" "os.net_access" "os.net_url" "browser.net_tab_access" "result"))
     ("os.net_mock" ("os.net_abi" "os.access" "os.net_wasm_port" "os.net_core_state" "os.net_core" "os.net_core_v2" "os.net_core_ifc" "os.net_core_pipe" "os.net_access" "os.net_url" "os.net_http1" "os.net_flow" "os.net_profiles" "result"))
     ("os.net_flow_exec" ("os.net_abi" "os.fs_wire" "os.fs_store" "os.fs_core" "os.access" "os.net_flow" "os.net_host_loop" "result"))))
-
 ;; ---------------------------------------------------------------------------
 ;; 2. Utilities & Comment-Aware Recursive Import Walker
 ;; ---------------------------------------------------------------------------
 
-;; Count failures in cs, printing each failing check to stderr.
-(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond
-    ((null cs) fails)
-    ((cdr (car cs)) (tally sect (cdr cs) fails))
-    (t (progn
-         (print-err (cat "[FAIL] " sect ": " (car (car cs))))
-         (tally sect (cdr cs) (fx+ fails 1))))))
+;; Named check record whose message carries detail only when the check fails.
+(def- ck-d ((name str) (ok bool) (detail str)) -> (pair str bool)
+  (ck (if ok name (cat name " [" detail "]")) ok))
 
-;; Report one check section and return (vec total-checks failed-checks).
-(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
-    (vec (length cs) f)))
+;; Render a list of integers as decimal strings, in order.
+(def- any-to-strs ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (any-to-strs (cdr xs) (cons (str (car xs)) acc))))
 
 ;; Return element i of list xs.
 (def- at-l ((xs (list any)) (i i64)) -> any
   (if (fx= i 0) (car xs) (at-l (cdr xs) (fx- i 1))))
-
-;; Append elements of ys not already in xs.
-(def- union-str ((xs (list str)) (ys (list str))) -> (list str)
-  (cond
-    ((null ys) xs)
-    ((mem-str (car ys) xs) (union-str xs (cdr ys)))
-    (t (union-str (append xs (list (car ys))) (cdr ys)))))
 
 ;; True iff module name m matches pattern p (exact match, or prefix match when p ends with "*").
 (def- pat-match ((p str) (m str)) -> bool
@@ -384,143 +394,313 @@
            (hit (denied-by deny-pats m)))
       (find-forbidden (cdr closure) deny-pats (if (equal hit "") acc (cons (cat m " (" hit ")") acc))))))
 
-;; Strip an optional leading #! shebang line from source text before Lisp parsing.
+;; Path of module m relative to a search root (a.b -> "a/b.aln").
+(def- mod-rel ((m str)) -> str
+  (cat (s/replace-all m "." "/") ".aln"))
+
+;; Path of module m under root/lib.
+(def- lib-path ((root str) (m str)) -> str
+  (sh/path-join root (cat "lib/" (mod-rel m))))
+
+;; Source text of file p; a missing file reads as "(" so that every parse of it fails closed.
+(def- read-src ((p str)) -> str !fs-ro
+  (if (sh/file-p p) (read-file p) "("))
+
+;; Strip an optional leading #! shebang line, so that text can follow an injected form.
 (def- strip-shebang ((text str)) -> str
   (if (not (s/starts-with text "#!"))
     text
     (let ((nl (string-find text "\n" 0)))
       (if (fx< nl 0) "" (sub text (fx+ nl 1) (len text))))))
 
-;; Collect direct (import <mod> ...) names from parsed S-expression forms.
-(def- imports-from-forms ((fs (list any)) (acc (list str))) -> (list str)
-  (cond
-    ((null fs) acc)
-    ((not (pairp (car fs))) (imports-from-forms (cdr fs) acc))
-    ((and (eq (car (car fs)) 'import) (pairp (cdr (car fs))))
-     (imports-from-forms (cdr fs) (union-str acc (list (str (car (cdr (car fs))))))))
-    ((eq (car (car fs)) 'module)
-     (imports-from-forms (cdr fs) (imports-from-forms (cdr (car fs)) acc)))
-    (t (imports-from-forms (cdr fs) acc))))
+;; Parse source text into (vec ok forms); the reader skips comments and a #! line.
+(def- parse-forms ((text str)) -> (vec any)
+  (let ((r (try-parse-lisp text)))
+    (if (equal (str (at r 0)) "ok") (vec t (at r 1)) (vec nil nil))))
 
-;; Parse source text via try-parse-lisp (comment-aware) and return its direct imported module names.
-(def- imports-of-text ((text str)) -> (list str)
-  (let ((r (try-parse-lisp (strip-shebang text))))
-    (if (not (equal (str (at r 0)) "ok"))
-      (list "<parse-error>")
-      (imports-from-forms (at r 1) nil))))
+;; First argument of form f, or nil when it has none.
+(def- arg1 ((f any)) -> any
+  (if (pairp (cdr f)) (car (cdr f)) nil))
 
-;; Resolve module name m under root/lib (supporting dotted a.b -> lib/a/b.aln and direct lib/m.aln).
-(def- resolve-mod-path ((root str) (m str)) -> (? str) !fs-ro
-  (let* ((dotted (s/replace-all m "." "/"))
-         (p1 (sh/path-join root (cat "lib/" dotted ".aln")))
-         (p2 (sh/path-join root (cat "lib/" m ".aln"))))
-    (cond
-      ((sh/file-p p1) p1)
-      ((sh/file-p p2) p2)
-      (t nil))))
+;; Module named by (import <m> ...) form f; a missing or non-symbol name, which the compiler
+;; rejects, yields a name no file can resolve.
+(def- import-name ((f any)) -> str
+  (if (symbolp (arg1 f)) (str (arg1 f)) "<bad-import>"))
 
-;; Recursive BFS import walk over lib/*.aln starting from queue; returns sorted ASCII ascending list.
-(def- walk-closure-loop ((root str) (queue (list str)) (visited (list str))) -> (list str) !fs-ro
-  (if (null queue)
-    (s/sort-strings visited)
-    (let ((m (car queue)))
+;; Collect the imports the compiler reads as a name set: top-level (import ...) forms plus the
+;; direct children of top-level modules (scanned with top-p nil, resuming at up).
+(def- imports-from-forms ((fs any) (up any) (top-p bool) (acc (map str bool))) -> (list str)
+  (if (not (pairp fs))
+    (if top-p (map-keys acc) (imports-from-forms up nil t acc))
+    (let* ((f (car fs))
+           (hd (if (pairp f) (car f) nil)))
       (cond
-        ((mem-str m visited) (walk-closure-loop root (cdr queue) visited))
-        ((s/starts-with m "<") (walk-closure-loop root (cdr queue) (cons m visited)))
-        (t
-         (let ((p (resolve-mod-path root m)))
-           (if (null p)
-             (walk-closure-loop root (cdr queue) (cons (cat "<missing:" m ">") (cons m visited)))
-             (let ((ims (imports-of-text (read-file p))))
-               (walk-closure-loop root (append (cdr queue) ims) (cons m visited))))))))))
+        ((eq hd 'import) (imports-from-forms (cdr fs) up top-p (put acc (import-name f) t)))
+        ((and top-p (eq hd 'module) (pairp (cdr f)))
+         (imports-from-forms (cdr (cdr f)) (cdr fs) nil acc))
+        (t (imports-from-forms (cdr fs) up top-p acc))))))
 
-;; Compute the sorted recursive import closure of a root .aln file.
-(def- file-import-closure ((root str) (file-path str)) -> (list str) !fs-ro
+;; Collect the names of top-level (module <name> ...) forms only: a nested module declares
+;; nothing, because the compiler rejects it.
+(def- decls-from-forms ((fs any) (acc (map str bool))) -> (map str bool)
+  (if (not (pairp fs))
+    acc
+    (let* ((f (car fs))
+           (nm (if (and (pairp f) (eq (car f) 'module)) (arg1 f) nil)))
+      (decls-from-forms (cdr fs) (if (symbolp nm) (put acc (str nm) t) acc)))))
+
+;; Drop imports satisfied by a module declared inline in the same file.
+(def- external-imports ((ims (list str)) (decls (map str bool)) (acc (list str))) -> (list str)
+  (cond
+    ((null ims) acc)
+    ((has decls (car ims)) (external-imports (cdr ims) decls acc))
+    (t (external-imports (cdr ims) decls (cons (car ims) acc)))))
+
+;; Parse source text into file info (vec parse-ok declared-module-set all-imports).
+(def- file-info-of-text ((text str)) -> (vec any)
+  (let ((r (parse-forms text)))
+    (vec (at r 0) (decls-from-forms (at r 1) (map))
+         (imports-from-forms (at r 1) nil t (map)))))
+
+;; All direct imports of source text, including those of modules declared inline in it.
+(def- imports-of-text ((text str)) -> (list str)
+  (let ((fi (file-info-of-text text)))
+    (if (at fi 0) (at fi 2) (list "<parse-error>"))))
+
+;; Resolve m like the compiler (entry dir first, then root/lib, dotted a.b -> a/b.aln) into
+;; (pair kind path); an entry-dir file hiding a lib/ file of the same module is a "shadow".
+(def- resolve-mod ((root str) (entry-dir str) (m str)) -> (pair str str) !fs-ro
+  (let ((pe (sh/path-join entry-dir (mod-rel m)))
+        (pl (lib-path root m)))
+    (cond
+      ((not (sh/file-p pe)) (if (sh/file-p pl) (cons "ok" pl) (cons "missing" pe)))
+      ((equal pe pl) (cons "ok" pl))
+      ((sh/file-p pl) (cons "shadow" pe))
+      (t (cons "ok" pe)))))
+
+;; Return (vec file-info cache), reading and parsing path at most once per run.
+(def- cached-info ((cache (map str any)) (p str)) -> (vec any) !fs-ro
+  (if (has cache p)
+    (vec (get cache p) cache)
+    (let ((fi (file-info-of-text (read-src p))))
+      (vec fi (put cache p fi)))))
+
+;; Resolve and parse module m into (vec error file-info cache). error is nil or a fail-closed
+;; <kind:m> marker: missing, shadow, parse-error, nodecl (no top-level (module m ...)) or
+;; cycle (m imports itself).
+(def- load-mod ((root str) (edir str) (m str) (cache (map str any))) -> (vec any) !fs-ro
+  (let ((rp (resolve-mod root edir m)))
+    (if (not (equal (car rp) "ok"))
+      (vec (cat "<" (car rp) ":" m ">") nil cache)
+      (let* ((cr (cached-info cache (cdr rp)))
+             (fi (at cr 0)))
+        (vec (cond
+               ((not (at fi 0)) (cat "<parse-error:" m ">"))
+               ((not (has (at fi 1) m)) (cat "<nodecl:" m ">"))
+               ((mem-str m (at fi 2)) (cat "<cycle:" m ">"))
+               (t nil))
+             fi (at cr 1))))))
+
+;; Add every name in ks to the set m.
+(def- mark-all ((ks (list str)) (m (map str bool))) -> (map str bool)
+  (if (null ks) m (mark-all (cdr ks) (put m (car ks) t))))
+
+;; Modules that file fi declares inline, besides its own module own (listed only when the file
+;; also imports it).
+(def- inline-mods ((fi (vec any)) (own str)) -> (list str)
+  (map-keys (if (mem-str own (at fi 2)) (at fi 1) (del (at fi 1) own))))
+
+;; Stack walk over imports with a map visited set. Inline-declared modules join the closure
+;; through their own set inl, so they never resolve as files and never stop a same-named file
+;; imported elsewhere from being walked. Returns (vec sorted-closure cache).
+(def- walk-closure-loop ((root str) (edir str) (stack (list str)) (seen (map str bool))
+                         (inl (map str bool)) (cache (map str any))) -> (vec any) !fs-ro
+  (cond
+    ((null stack) (vec (map-keys (mark-all (map-keys inl) seen)) cache))
+    ((has seen (car stack)) (walk-closure-loop root edir (cdr stack) seen inl cache))
+    (t
+     (let* ((m (car stack))
+            (ld (load-mod root edir m cache))
+            (err (at ld 0))
+            (fi (at ld 1)))
+       (if (null err)
+         (walk-closure-loop root edir
+                            (append (external-imports (at fi 2) (at fi 1) nil) (cdr stack))
+                            (put seen m t) (mark-all (inline-mods fi m) inl) (at ld 2))
+         (walk-closure-loop root edir (cdr stack) (put (put seen m t) err t) inl
+                            (at ld 2)))))))
+
+;; Compute (vec sorted-closure cache) for a root .aln file, resolving from its own directory.
+;; own names the module the file stands for; it is not part of its own closure.
+(def- file-closure-c ((root str) (file-path str) (own str) (cache (map str any))) -> (vec any)
+    !fs-ro
   (if (not (sh/file-p file-path))
-    (list (cat "<missing-file:" file-path ">"))
-    (walk-closure-loop root (imports-of-text (read-file file-path)) nil)))
+    (vec (list (cat "<missing-file:" file-path ">")) cache)
+    (let ((fi (file-info-of-text (read-src file-path))))
+      (if (not (at fi 0))
+        (vec (list "<parse-error>") cache)
+        (walk-closure-loop root (sh/dirname file-path)
+                           (external-imports (at fi 2) (at fi 1) nil) (map)
+                           (mark-all (inline-mods fi own) (map)) cache)))))
 
 ;; Format a sorted module list as a newline-terminated manifest string.
 (def- format-manifest ((mods (list str))) -> str
   (if (null mods) "" (cat (s/join-nonempty mods "\n") "\n")))
 
-;; True iff closure contains any synthetic <parse-error> or <missing:...> marker.
-(def- closure-has-errors-p ((mods (list str))) -> bool
+;; Return the synthetic <...> error markers of a closure.
+(def- closure-errors ((mods (list str)) (acc (list str))) -> (list str)
   (cond
-    ((null mods) nil)
-    ((s/starts-with (car mods) "<") t)
-    (t (closure-has-errors-p (cdr mods)))))
+    ((null mods) acc)
+    ((s/starts-with (car mods) "<") (closure-errors (cdr mods) (cons (car mods) acc)))
+    (t (closure-errors (cdr mods) acc))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Check 1 -- Recursive Import Closure Generator & Fixture Comparator
 ;; ---------------------------------------------------------------------------
 
-;; Check one profile root against its checked-in closure fixture and forbidden module list.
-(def- check-one-profile ((root str) (spec any) (update-p bool)) -> (list (pair str bool)) (!io !fs !fs-ro)
-  (let* ((pname (at-l spec 0))
-         (root-rel (at-l spec 1))
-         (fix-rel (at-l spec 2))
-         (forbid (at-l spec 3))
-         (root-abs (sh/path-join root root-rel))
+;; Extra forbidden patterns locking in pure leaf boundaries (fs/ffi/http/db.types/x509/crypto).
+(def- profile-extra-forbid ((pname str)) -> (list str)
+  (cond
+    ((or (equal pname "T3-Wasm-prod") (equal pname "T3-Wasm-browser-v2"))
+     (list "db.types" "fs_safe" "os.fs_*" "db_mobile.ffi_*" "db_mobile.seal_ffi" "x509*"
+           "crypto*"))
+    ((equal pname "AlienBrowser-net-svc")
+     (list "db.types" "fs_safe" "os.fs_*" "db_mobile.ffi_*" "http*" "db_mobile.seal_ffi"
+           "x509*" "crypto*"))
+    ((equal pname "AlienBrowser-chrome") (list "x509*"))
+    ((or (equal pname "T1-TLS-Live") (equal pname "T1-TLS-CA"))
+     (list "fs_safe" "db_mobile.ffi_*" "http2*" "http.http2*" "os.net_http1"))
+    ((equal pname "T2-native-tls-http")
+     (list "fs_safe" "os.fs_*" "db_mobile.ffi_*" "http2*" "http.http2*"))
+    ((or (equal pname "T1") (equal pname "T1-HAL") (equal pname "T1-TLS"))
+     (list "x509*" "fs_safe" "db_mobile.ffi_*"))
+    (t nil)))
+
+;; Return the effective forbidden pattern list for a profile spec (base + leaf guards).
+(def- profile-forbid-list ((spec any)) -> (list any)
+  (append (at-l spec 3) (profile-extra-forbid (str (at-l spec 0)))))
+
+;; Build the 4 Check 1 records: clean closure, fixture exists, exact match, zero forbidden.
+(def- profile-check-records ((pname str) (fix-rel str) (closure (list str)) (fix-exists bool)
+                             (exact-match bool) (hits (list str))) -> (list (pair str bool))
+  (let ((errs (closure-errors closure nil)))
+    (list
+      (ck-d (cat pname ": zero parse/missing-module/shadow errors") (null errs)
+            (s/join-nonempty errs ", "))
+      (ck (cat pname ": fixture exists (" fix-rel ")") fix-exists)
+      (ck-d (cat pname ": live closure matches fixture byte-for-byte") exact-match
+            (cat "live=" (str (length closure)) " modules"))
+      (ck-d (cat pname ": zero forbidden modules") (null hits)
+            (cat "found: " (s/join-nonempty hits ", "))))))
+
+;; Evaluate Check 1 for spec on file root-abs (entry dir = its directory), regenerating the
+;; fixture first under update-p unless the closure has errors. Returns (vec records cache).
+(def- eval-profile-checks ((root str) (spec any) (root-abs str) (update-p bool)
+                           (cache (map str any))) -> (vec any) (!fs !fs-ro)
+  (let* ((fix-rel (str (at-l spec 2)))
          (fix-abs (sh/path-join root fix-rel))
-         (closure (file-import-closure root root-abs))
+         (own (sh/basename (s/replace-all (str (at-l spec 1)) ".aln" "")))
+         (cr (file-closure-c root root-abs own cache))
+         (closure (at cr 0))
          (manifest (format-manifest closure))
-         (has-err (closure-has-errors-p closure))
-         (hits (find-forbidden closure forbid nil)))
-    (if (and update-p (not has-err))
+         (hits (find-forbidden closure (profile-forbid-list spec) nil)))
+    (if (and update-p (null (closure-errors closure nil)))
       (write-file fix-abs manifest)
       nil)
-    (let* ((fix-exists (sh/file-p fix-abs))
-           (fix-bytes (if fix-exists (read-file fix-abs) ""))
-           (exact-match (and fix-exists (equal manifest fix-bytes))))
-      (if (not exact-match)
-        (print-err (cat "[DIFF] " pname " closure differs from " fix-rel
-                        " (live=" (str (length closure)) " modules)"))
-        nil)
-      (list
-        (ck (cat pname ": zero parse/missing-module errors") (not has-err))
-        (ck (cat pname ": fixture exists (" fix-rel ")") fix-exists)
-        (ck (cat pname ": live closure matches fixture byte-for-byte") exact-match)
-        (ck (cat pname ": zero forbidden modules"
-                 (if (null hits) "" (cat " [found: " (s/join-nonempty hits ", ") "]")))
-            (null hits))))))
+    (let ((fix-exists (sh/file-p fix-abs)))
+      (vec (profile-check-records (str (at-l spec 0)) fix-rel closure fix-exists
+                                  (and fix-exists (equal manifest (read-file fix-abs))) hits)
+           (at cr 1)))))
 
-;; Run Check 1 across all registered profile closure specs.
-(def- run-check1-closures ((root str) (specs (list any)) (update-p bool) (acc (list (pair str bool)))) -> (list (pair str bool)) (!io !fs !fs-ro)
+;; Live wrapper: check one profile root against its fixture and forbidden module list.
+(def- check-one-profile ((root str) (spec any) (update-p bool) (cache (map str any)))
+    -> (vec any) (!fs !fs-ro)
+  (eval-profile-checks root spec (sh/path-join root (str (at-l spec 1))) update-p cache))
+
+;; Run Check 1 across all registered profile closure specs; returns (vec records cache).
+(def- run-check1-closures ((root str) (specs (list any)) (update-p bool)
+                           (acc (list (pair str bool))) (cache (map str any)))
+    -> (vec any) (!fs !fs-ro)
   (if (null specs)
-    acc
-    (run-check1-closures root (cdr specs) update-p
-      (append acc (check-one-profile root (car specs) update-p)))))
+    (vec (reverse acc) cache)
+    (let ((r (check-one-profile root (car specs) update-p cache)))
+      (run-check1-closures root (cdr specs) update-p (append (reverse (at r 0)) acc)
+                           (at r 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Check 2 -- Pure Component Strictness & Zero-os_sys
 ;; ---------------------------------------------------------------------------
 
-;; Check one pure AlienNet module for zero transitive os.sys and --caps none --strict-types --check-only.
-(def- check-one-pure ((root str) (alien-bin str) (m str)) -> (list (pair str bool)) (!io !fs-ro !exec)
-  (let* ((f-rel (cat "lib/" (s/replace-all m "." "/") ".aln"))
-         (f-abs (sh/path-join root f-rel))
-         (closure (file-import-closure root f-abs))
-         (no-sys (not (mem-str "os.sys" closure)))
-         (res (sh/exec-cmd
-                (list alien-bin "--no-macro-cache" "--caps" "none" "--strict-types" "--check-only"
-                      "--lib-dir" (sh/path-join root "lib") "--file" f-abs)
-                ""))
-         (rc (at res 0))
-         (ok-strict (fx= rc 0)))
-    (if (not ok-strict)
-      (print-err (cat "[ERR] strict check failed for " f-rel ": " (s/trim (at res 2))))
-      nil)
-    (list
-      (ck (cat m ": zero transitive os_sys") no-sys)
-      (ck (cat m ": --caps none --strict-types --check-only") ok-strict))))
+;; Shared pure-leaf strictness command (Checks 2 and 8 and their flag controls).
+(def- strict-check-argv ((root str) (alien-bin str) (f-abs str)) -> (list str)
+  (list alien-bin "--no-macro-cache" "--caps" "none" "--strict-types" "--check-only"
+        "--lib-dir" (sh/path-join root "lib") "--file" f-abs))
 
-;; Run Check 2 across all pure AlienNet modules.
-(def- run-check2-pure ((root str) (alien-bin str) (mods (list str)) (acc (list (pair str bool)))) -> (list (pair str bool)) (!io !fs-ro !exec)
+;; True iff x is an effect annotation symbol that a pure (--caps none) module must not declare.
+(def- effect-sym-p ((x any)) -> bool
+  (and (symbolp x)
+       (mem-str (str x) (list "!io" "!fs-ro" "!fs-rw" "!fs" "!net" "!exec" "!actors" "!jit"
+                              "!try" "!ffi" "!trace" "!dyn"))))
+
+;; Push the elements of form xs (and a dotted tail) onto stack.
+(def- push-elems ((xs any) (stack (list any))) -> (list any)
+  (cond
+    ((null xs) stack)
+    ((pairp xs) (push-elems (cdr xs) (cons (car xs) stack)))
+    (t (cons xs stack))))
+
+;; Collect effect annotation symbols anywhere in a parsed form tree (explicit stack walk).
+;; Quoted data declares nothing and is skipped, except inside defmacro forms: those are set
+;; aside in macs and scanned last with quoted-p t, since a quoted template can expand to code.
+(def- effect-syms-loop ((stack (list any)) (macs (list any)) (quoted-p bool) (acc (list str)))
+    -> (list str)
+  (if (null stack)
+    (if (null macs) acc (effect-syms-loop macs nil t acc))
+    (let* ((x (car stack))
+           (hd (if (or quoted-p (not (pairp x))) nil (car x))))
+      (cond
+        ((effect-sym-p x) (effect-syms-loop (cdr stack) macs quoted-p (cons (str x) acc)))
+        ((or (not (pairp x)) (eq hd 'quote)) (effect-syms-loop (cdr stack) macs quoted-p acc))
+        ((eq hd 'defmacro) (effect-syms-loop (cdr stack) (cons x macs) quoted-p acc))
+        (t (effect-syms-loop (push-elems x (cdr stack)) macs quoted-p acc))))))
+
+;; Effect annotations declared in source text ("<unreadable>" when it does not parse). The
+;; compiler's --caps none does not reject effects declared inside (module ...) forms, so pure
+;; modules are also pinned by this source scan.
+(def- effects-of-text ((text str)) -> (list str)
+  (let ((r (parse-forms text)))
+    (if (at r 0) (effect-syms-loop (at r 1) nil nil nil) (list "<unreadable>"))))
+
+;; Run the strictness command on f-abs; returns (pair passed trimmed-compiler-error).
+(def- strict-check ((root str) (alien-bin str) (f-abs str)) -> (pair bool str) !exec
+  (let ((res (sh/exec-cmd (strict-check-argv root alien-bin f-abs) "")))
+    (cons (fx= (at res 0) 0) (s/trim (at res 2)))))
+
+;; Purity records shared by Checks 2 and 8: zero declared effects and the strictness command.
+(def- purity-records ((root str) (alien-bin str) (m str)) -> (list (pair str bool))
+    (!fs-ro !exec)
+  (let ((effs (effects-of-text (read-src (lib-path root m))))
+        (sc (strict-check root alien-bin (lib-path root m))))
+    (list (ck-d (cat m ": zero declared effects") (null effs) (s/join-nonempty effs " "))
+          (ck-d (cat m ": --caps none --strict-types --check-only") (car sc) (cdr sc)))))
+
+;; Run Check 2 across all pure AlienNet modules: clean zero-os_sys closure plus the purity
+;; records of each module. Returns (vec records cache).
+(def- run-check2-pure ((root str) (alien-bin str) (mods (list str))
+                       (acc (list (pair str bool))) (cache (map str any)))
+    -> (vec any) (!fs-ro !exec)
   (if (null mods)
-    acc
-    (run-check2-pure root alien-bin (cdr mods)
-      (append acc (check-one-pure root alien-bin (car mods))))))
+    (vec (reverse acc) cache)
+    (let* ((m (car mods))
+           (cr (file-closure-c root (lib-path root m) m cache))
+           (bad (append (find-forbidden (at cr 0) (list "os.sys") nil)
+                        (closure-errors (at cr 0) nil))))
+      (run-check2-pure root alien-bin (cdr mods)
+        (append (reverse (purity-records root alien-bin m))
+                (cons (ck-d (cat m ": zero transitive os_sys (clean closure)") (null bad)
+                            (s/join-nonempty bad ", "))
+                      acc))
+        (at cr 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Check 3 -- Exact Direct Imports per lib/os/net_*.aln (Section 2.3)
@@ -547,82 +727,847 @@
     (s/sort-strings acc)
     (any-to-sorted-strs (cdr xs) (cons (str (car xs)) acc))))
 
-;; Check exact direct (import ...) set for each module in specs.
-(def- check-direct-specs ((root str) (specs (list any)) (acc (list (pair str bool)))) -> (list (pair str bool)) (!io !fs-ro)
+;; Render a got/want pair of name lists for a failing record.
+(def- got-want ((got (list str)) (want (list str))) -> str
+  (cat "got (" (s/join-nonempty got " ") ") want (" (s/join-nonempty want " ") ")"))
+
+;; Check exact direct (import ...) set for each module in specs (a missing file has the
+;; imports "<parse-error>").
+(def- check-direct-specs ((root str) (specs (list any)) (acc (list (pair str bool))))
+    -> (list (pair str bool)) !fs-ro
   (if (null specs)
     (reverse acc)
     (let* ((sp (car specs))
            (m (str (at-l sp 0)))
            (want (any-to-sorted-strs (at-l sp 1) nil))
-           (p (sh/path-join root (cat "lib/" (s/replace-all m "." "/") ".aln")))
-           (exists (sh/file-p p))
-           (actual (if exists (s/sort-strings (imports-of-text (read-file p))) (list "<missing>")))
-           (ok (and exists (equal actual want))))
-      (if (not ok)
-        (print-err (cat "[DIFF] " m " direct imports: got (" (s/join-nonempty actual " ")
-                        ") want (" (s/join-nonempty want " ") ")"))
-        nil)
+           (actual (imports-of-text (read-src (lib-path root m)))))
       (check-direct-specs root (cdr specs)
-        (cons (ck (cat m ": exact Section 2.3 direct imports") ok) acc)))))
+        (cons (ck-d (cat m ": exact Section 2.3 direct imports") (equal actual want)
+                    (got-want actual want))
+              acc)))))
 
 ;; Run Check 3: verify every lib/os/net_*.aln file is cataloged and matches its exact direct imports.
-(def- run-check3-direct ((root str)) -> (list (pair str bool)) (!io !fs-ro)
-  (let* ((specs (net-direct-import-specs))
-         (on-disk (collect-os-net-stems (sys-readdir (sh/path-join root "lib/os")) nil))
-         (catalog (spec-mod-names specs nil))
-         (same-set (equal on-disk catalog)))
-    (if (not same-set)
-      (print-err (cat "[DIFF] os_net_* inventory: disk=(" (s/join-nonempty on-disk " ")
-                      ") catalog=(" (s/join-nonempty catalog " ") ")"))
-      nil)
-    (cons (ck "all lib/os/net_*.aln files match Section 2.3 catalog" same-set)
+(def- run-check3-direct ((root str) (specs (list any))) -> (list (pair str bool)) !fs-ro
+  (let ((on-disk (collect-os-net-stems (sys-readdir (sh/path-join root "lib/os")) nil))
+        (catalog (spec-mod-names specs nil)))
+    (cons (ck-d "all lib/os/net_*.aln files match Section 2.3 catalog" (equal on-disk catalog)
+                (got-want on-disk catalog))
           (check-direct-specs root specs nil))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Check 4 -- Negative Forbidden-Import & Purity Fixtures
 ;; ---------------------------------------------------------------------------
 
-;; Insert an extra (import <mod>) line directly after the first (import result ...) line of src.
+;; Prepend an extra (import <mod> :as neg_probe) line to src (shebang stripped).
 (def- inject-import ((src str) (extra-mod str)) -> str
   (cat "(import " extra-mod " :as neg_probe)\n" (strip-shebang src)))
 
-;; Test that adding extra-mod to a T2-host root copy is rejected by the forbidden-module gate.
-(def- neg-forbidden-probe ((root str) (tmp-dir str) (base-src str) (forbid (list any)) (extra-mod str)) -> (pair str bool) (!fs !fs-ro)
-  (let* ((p (sh/path-join tmp-dir (cat "neg_" extra-mod ".aln")))
-         (_ (write-file p (inject-import base-src extra-mod)))
-         (cl (file-import-closure root p))
-         (hits (find-forbidden cl forbid nil)))
-    (ck (cat "negative fixture: T2-host + " extra-mod " rejected by closure gate") (not (null hits)))))
+;; Index profile specs by name once: O(S) build, then O(1) (get-or spec-map pname nil) lookups.
+(def- index-profile-specs ((specs (list any)) (acc (map str any))) -> (map str any)
+  (if (null specs)
+    acc
+    (index-profile-specs (cdr specs) (put acc (str (at-l (car specs) 0)) (car specs)))))
 
-;; Test that a --caps none application calling a forbidden effectful builtin is rejected by the compiler.
-(def- neg-caps-probe ((root str) (alien-bin str) (tmp-dir str) (tag str) (body-src str)) -> (pair str bool) (!fs !fs-ro !exec)
-  (let* ((p (sh/path-join tmp-dir (cat "neg_caps_" tag ".aln")))
+;; True iff the forbidden-module record message names m itself as a hit (token-bounded).
+(def- direct-hit-p ((msg str) (m str)) -> bool
+  (or (s/contains msg (cat "[found: " m " (")) (s/contains msg (cat ", " m " ("))))
+
+;; Source text of a profile spec's root file.
+(def- spec-root-src ((root str) (sp any)) -> str !fs-ro
+  (read-src (sh/path-join root (str (at-l sp 1)))))
+
+;; Write pname's root with extra-mod injected into dir (the probe's entry dir) and evaluate
+;; it. Returns (vec records cache); an unknown pname yields 4 failing records.
+(def- eval-injected ((root str) (dir str) (spec-map (map str any)) (pname str)
+                     (extra-mod str) (cache (map str any))) -> (vec any) (!fs !fs-ro)
+  (let ((sp (get-or spec-map pname nil)))
+    (if (null sp)
+      (let ((no (ck (cat pname ": profile spec exists") nil)))
+        (vec (list no no no no) cache))
+      (let ((p (sh/path-join dir "zq_neg_probe.aln")))
+        (write-file p (inject-import (spec-root-src root sp) extra-mod))
+        (eval-profile-checks root sp p nil cache)))))
+
+;; Verdict signature of profile records cs for injected module m: (clean fixture-exists
+;; exact-match zero-forbidden direct-hit marker-hit). Every probe compares the whole signature.
+(def- probe-sig ((cs (list (pair str bool))) (m str) (marker str)) -> (list bool)
+  (list (cdr (at-l cs 0)) (cdr (at-l cs 1)) (cdr (at-l cs 2)) (cdr (at-l cs 3))
+        (direct-hit-p (car (at-l cs 3)) m) (s/contains (car (at-l cs 0)) marker)))
+
+;; Inject mod into pname's root (entry dir = dir) and return (vec signature cache).
+(def- injected-sig ((root str) (dir str) (spec-map (map str any)) (pname str) (mod str)
+                    (marker str) (cache (map str any))) -> (vec any) (!fs !fs-ro)
+  (let ((r (eval-injected root dir spec-map pname mod cache)))
+    (vec (probe-sig (at r 0) mod marker) (at r 1))))
+
+;; Negative-probe accept signature: clean, fixture present, mismatch, forbidden, direct hit.
+(def- neg-accept-p ((sig (list bool))) -> bool
+  (equal sig (list t t nil nil t t)))
+
+;; Near-miss accept signature: clean, fixture present, mismatch, not forbidden, no hit.
+(def- near-accept-p ((sig (list bool))) -> bool
+  (equal sig (list t t nil t nil t)))
+
+;; Which acceptance rule sig meets: "neg", "near" or "none".
+(def- accept-kind ((sig (list bool))) -> str
+  (cond
+    ((neg-accept-p sig) "neg")
+    ((near-accept-p sig) "near")
+    (t "none")))
+
+;; Negative probe: the injected extra-mod resolves cleanly (no parse/missing/shadow errors),
+;; the fixture exists, the closure no longer matches it, and extra-mod ITSELF is a forbidden
+;; hit (signature t t nil nil t t). Returns (vec record cache).
+(def- neg-profile-probe ((root str) (tmp-dir str) (spec-map (map str any)) (pname str)
+                         (extra-mod str) (cache (map str any))) -> (vec any) (!fs !fs-ro)
+  (let ((r (injected-sig root tmp-dir spec-map pname extra-mod "" cache)))
+    (vec (ck (cat "negative fixture: " pname " + " extra-mod " rejected by closure gate")
+             (neg-accept-p (at r 0)))
+         (at r 1))))
+
+;; Near-miss control: an allowed look-alike resolves cleanly and changes the closure but is
+;; NOT forbidden (signature t t nil t nil t).
+(def- near-miss-probe ((root str) (tmp-dir str) (spec-map (map str any)) (pname str)
+                       (mod str) (cache (map str any))) -> (vec any) (!fs !fs-ro)
+  (let ((r (injected-sig root tmp-dir spec-map pname mod "" cache)))
+    (vec (ck (cat "near-miss control: " pname " + " mod " stays allowed")
+             (near-accept-p (at r 0)))
+         (at r 1))))
+
+;; Forbidden probes grouped as (profile module ...): every extra rule (profile-extra-forbid)
+;; with a real module plus a synthetic second suffix per wildcard; base rules are sampled.
+(def- neg-forbidden-probe-groups () -> (list any)
+  '(("T2-host" "os.net_l2l3" "os.net_mock" "os.net_flow_exec")
+    ("T3-Wasm-prod" "http.http1" "db.types" "fs_safe" "os.fs_flash_hal" "os.fs_zq_alt"
+     "db_mobile.ffi_slot" "db_mobile.ffi_zq_alt" "db_mobile.seal_ffi" "x509_checked"
+     "x509zq_alt" "crypto_hash" "cryptozq_alt")
+    ("T3-Wasm-browser-v2" "http.http1" "db.types" "fs_safe" "os.fs_flash_hal" "os.fs_zq_alt"
+     "db_mobile.ffi_slot" "db_mobile.ffi_zq_alt" "db_mobile.seal_ffi" "x509_checked"
+     "x509zq_alt" "crypto_hash" "cryptozq_alt")
+    ("AlienBrowser-net-svc" "db.types" "fs_safe" "os.fs_flash_hal" "os.fs_zq_alt"
+     "db_mobile.ffi_slot" "db_mobile.ffi_zq_alt" "http.http1" "httpzq_alt"
+     "db_mobile.seal_ffi" "x509_checked" "x509zq_alt" "crypto_hash" "cryptozq_alt")
+    ("AlienBrowser-chrome" "x509_checked" "x509zq_alt")
+    ("T1-TLS-Live" "fs_safe" "db_mobile.ffi_slot" "db_mobile.ffi_zq_alt" "http2_checked"
+     "http2zq_alt" "http.http2" "http.http2zq_alt" "os.net_http1")
+    ("T1-TLS-CA" "fs_safe" "db_mobile.ffi_slot" "db_mobile.ffi_zq_alt" "http2_checked"
+     "http2zq_alt" "http.http2" "http.http2zq_alt" "os.net_http1")
+    ("T2-native-tls-http" "fs_safe" "os.fs_flash_hal" "os.fs_zq_alt" "db_mobile.ffi_slot"
+     "db_mobile.ffi_zq_alt" "http2_checked" "http2zq_alt" "http.http2" "http.http2zq_alt")
+    ("T1" "x509_checked" "x509zq_alt" "fs_safe" "db_mobile.ffi_slot" "db_mobile.ffi_zq_alt")
+    ("T1-HAL" "x509_checked" "x509zq_alt" "fs_safe" "db_mobile.ffi_slot"
+     "db_mobile.ffi_zq_alt")
+    ("T1-TLS" "x509_checked" "x509zq_alt" "fs_safe" "db_mobile.ffi_slot"
+     "db_mobile.ffi_zq_alt")))
+
+;; Allowed near-miss look-alikes grouped as (profile module ...), one per distinct extra
+;; rule; all are synthetic.
+(def- near-miss-probe-groups () -> (list any)
+  '(("T3-Wasm-prod" "fs_safezq" "db.typeszq" "os.fszq" "db_mobile.ffizq"
+     "db_mobile.seal_ffizq" "x50zq" "cryptzq")
+    ("AlienBrowser-net-svc" "httzq")
+    ("T1-TLS-Live" "httpzq" "http.httpzq" "os.net_http1zq")))
+
+;; Synthetic probe modules written into the probe entry dir: (name source) pairs. Names that
+;; also exist under lib/ are never used here (that would be an entry-local shadow).
+(def- synth-probe-modules () -> (list any)
+  (append
+    (synth-decl-mods
+      (list "os.fs_zq_alt" "db_mobile.ffi_zq_alt" "httpzq_alt" "http2zq_alt" "http.http2zq_alt"
+            "x509zq_alt" "cryptozq_alt" "fs_safezq" "db.typeszq" "os.fszq" "db_mobile.ffizq"
+            "db_mobile.seal_ffizq" "x50zq" "cryptzq" "httzq" "httpzq" "http.httpzq"
+            "os.net_http1zq")
+      nil)
+    (list (list "zq_nodecl" "(def- zq-nodecl () -> i64 0)\n")
+          (list "zq_badparse" "(module zq_badparse\n")
+          (list "zq_two_mods" "(module zq_first_inline)\n(module zq_two_mods)\n")
+          (list "zq_nested_mod" "(module zq_wrapper\n  (module zq_nested_mod))\n")
+          (list "zq_inline_forbid"
+                (cat "(module a_zq)\n(module os.net_virtio)\n(module zq_inline_forbid\n"
+                     "  (import os.net_virtio :as v))\n"))
+          (list "zq_self_import" "(module zq_self_import\n  (import zq_self_import :as s))\n")
+          (list "zq_bad_import" "(module zq_bad_import\n  (import))\n")
+          (list "zq_str_import" "(module zq_str_import\n  (import \"os.net_mock\"))\n")
+          (list "zq_quoted_import"
+                "(module zq_quoted_import\n  (def zq-q () -> any '(import)))\n"))))
+
+;; Pair each module name with a minimal (module <name>) source.
+(def- synth-decl-mods ((ns (list str)) (acc (list any))) -> (list any)
+  (if (null ns)
+    (reverse acc)
+    (synth-decl-mods (cdr ns) (cons (list (car ns) (cat "(module " (car ns) ")\n")) acc))))
+
+;; Write module source src for dotted name m under dir (a.b -> dir/a/b.aln).
+(def- write-mod-file ((dir str) (m str) (src str)) -> bool (!fs !fs-ro)
+  (let ((p (sh/path-join dir (cat (s/replace-all m "." "/") ".aln"))))
+    (sh/mkdir-p (sh/dirname p))
+    (write-file p src)
+    (sh/file-p p)))
+
+;; Write every synthetic probe module into dir; true iff all were written.
+(def- write-synth-mods ((dir str) (ms (list any)) (ok bool)) -> bool (!fs !fs-ro)
+  (if (null ms)
+    ok
+    (write-synth-mods dir (cdr ms)
+      (and (write-mod-file dir (str (at-l (car ms) 0)) (str (at-l (car ms) 1))) ok))))
+
+;; Run neg-profile-probe (near-p nil) or near-miss-probe (near-p t) over grouped probes gs.
+;; Returns (vec records cache).
+(def- run-probe-groups ((root str) (tmp-dir str) (spec-map (map str any)) (gs (list any))
+                        (near-p bool) (acc (list (pair str bool))) (cache (map str any)))
+    -> (vec any) (!fs !fs-ro)
+  (cond
+    ((null gs) (vec (reverse acc) cache))
+    ((null (cdr (car gs)))
+     (run-probe-groups root tmp-dir spec-map (cdr gs) near-p acc cache))
+    (t
+     (let* ((g (car gs))
+            (pname (str (car g)))
+            (m (str (car (cdr g))))
+            (r (if near-p
+                 (near-miss-probe root tmp-dir spec-map pname m cache)
+                 (neg-profile-probe root tmp-dir spec-map pname m cache))))
+       (run-probe-groups root tmp-dir spec-map (cons (cons pname (cdr (cdr g))) (cdr gs))
+                         near-p (cons (at r 0) acc) (at r 1))))))
+
+;; Signature controls (profile module marker expected-signature accept-kind): missing,
+;; misspelled, undeclared, nested-only, unparsable, self-importing and malformed-import modules
+;; fail closed; a module declared inline in a dependency still counts as a forbidden hit; a
+;; second top-level module and a quoted import form resolve cleanly; and each meta row breaks
+;; exactly one conjunct of the neg or near-miss signature, so only the real negative row and
+;; the two clean ones may be accepted.
+(def- signature-control-cases () -> (list any)
+  '(("T2-host" "os.net_mock" "" (t t nil nil t t) "neg")
+    ("T2-host" "zq_missing_mod_xyz" "<missing:zq_missing_mod_xyz>" (nil t nil t nil t) "none")
+    ("T3-Wasm-prod" "os.fs_does_not_exist_xyz" "<missing:os.fs_does_not_exist_xyz>"
+     (nil t nil nil t t) "none")
+    ("T2-host" "zq_nodecl" "<nodecl:zq_nodecl>" (nil t nil t nil t) "none")
+    ("T2-host" "zq_badparse" "<parse-error:zq_badparse>" (nil t nil t nil t) "none")
+    ("T2-host" "zq_two_mods" "" (t t nil t nil t) "near")
+    ("T2-host" "zq_quoted_import" "" (t t nil t nil t) "near")
+    ("T2-host" "zq_nested_mod" "<nodecl:zq_nested_mod>" (nil t nil t nil t) "none")
+    ("T2-host" "zq_self_import" "<cycle:zq_self_import>" (nil t nil t nil t) "none")
+    ("T2-host" "zq_bad_import" "<missing:<bad-import>>" (nil t nil t nil t) "none")
+    ("T2-host" "zq_str_import" "<missing:<bad-import>>" (nil t nil t nil t) "none")
+    ("T2-host" "zq_inline_forbid" "" (t t nil nil nil t) "none")
+    ("T2-host" "os.net_tcp_zq_missing" "<missing:os.net_tcp_zq_missing>"
+     (nil t nil nil t t) "none")
+    ("zq-nofix" "os.net_mock" "" (t nil nil nil t t) "none")
+    ("zq-dup" "result" "" (t t t nil t t) "none")
+    ("zq-transitive" "db_mobile.ffi_slot" "" (t t nil nil nil t) "none")
+    ("zq-no-such-profile" "os.net_mock" "" (nil nil nil nil nil t) "none")
+    ("zq-nofix" "zq_two_mods" "" (t nil nil t nil t) "none")
+    ("T2-host" "result" "" (t t t t nil t) "none")
+    ("T2-host" "zq_missing_mod_xyz" "<shadow:zq_missing_mod_xyz>"
+     (nil t nil t nil nil) "none")))
+
+;; Run signature controls; each must reproduce its exact expected signature.
+(def- run-signature-controls ((root str) (tmp-dir str) (spec-map (map str any))
+                              (cases (list any)) (acc (list (pair str bool)))
+                              (cache (map str any))) -> (vec any) (!fs !fs-ro)
+  (if (null cases)
+    (vec (reverse acc) cache)
+    (let* ((c (car cases))
+           (pname (str (at-l c 0)))
+           (m (str (at-l c 1)))
+           (r (injected-sig root tmp-dir spec-map pname m (str (at-l c 2)) cache)))
+      (run-signature-controls root tmp-dir spec-map (cdr cases)
+        (cons (ck (cat "signature control: " pname " + " m " " (str (at-l c 2)))
+                  (equal (list (at r 0) (accept-kind (at r 0))) (list (at-l c 3) (at-l c 4))))
+              acc)
+        (at r 1)))))
+
+;; Synthetic meta specs: zq-nofix (T2-host root, absent fixture), zq-dup (T2-host, forbids
+;; result, already in its closure) and zq-transitive (T3-Wasm-prod, forbids only db.types).
+(def- meta-specs () -> (list any)
+  '(("zq-nofix" "examples/alien_os/net/net_t2_host.aln"
+     "tests/fixtures/os_net_closures/zq_absent.txt" ("os.net_mock"))
+    ("zq-dup" "examples/alien_os/net/net_t2_host.aln"
+     "tests/fixtures/os_net_closures/t2_host.txt" ("result"))
+    ("zq-transitive" "examples/alien_os/net_wasm.aln"
+     "tests/fixtures/os_net_closures/t3_wasm_prod.txt" ("db.types"))))
+
+;; Run the live check-one-profile wrapper in update mode on root file p with fixture fx,
+;; keeping sp's name and base forbidden list. Returns (vec records cache).
+(def- live-update-check ((root str) (sp any) (p str) (fx str) (cache (map str any)))
+    -> (vec any) (!fs !fs-ro)
+  (check-one-profile root (list (at-l sp 0) p fx (at-l sp 3)) t cache))
+
+;; Live-wrapper probe: regenerate a temp fixture through check-one-profile (update-p t) for
+;; pname + extra-mod; the fixture must then list extra-mod and match, yet the forbidden edge
+;; must still fail on a direct hit. Returns (vec record cache).
+(def- live-wrapper-probe ((root str) (dir str) (spec-map (map str any)) (pname str)
+                          (extra-mod str) (cache (map str any))) -> (vec any) (!fs !fs-ro)
+  (let* ((sp (get spec-map pname))
+         (p (sh/path-join dir "live_root.aln"))
+         (fx (sh/path-join dir "live_fixture.txt"))
+         (_ (sh/mkdir-p dir))
+         (_ (write-file p (inject-import (spec-root-src root sp) extra-mod)))
+         (r (live-update-check root sp p fx cache))
+         (listed (and (sh/file-p fx)
+                      (s/contains (cat "\n" (read-file fx)) (cat "\n" extra-mod "\n")))))
+    (vec (ck (cat "live wrapper: regenerated " pname " + " extra-mod
+                  " fixture matches but forbidden edge fails")
+             (equal (cons listed (probe-sig (at r 0) extra-mod "")) (list t t t t nil t t)))
+         (at r 1))))
+
+;; Live-wrapper error control: with update-p t, a closure with a missing module must NOT
+;; regenerate the fixture and must fail the clean-closure record.
+(def- live-wrapper-err-probe ((root str) (dir str) (spec-map (map str any)) (pname str)
+                              (cache (map str any))) -> (vec any) (!fs !fs-ro)
+  (let* ((sp (get spec-map pname))
+         (m "zq_missing_mod_xyz")
+         (p (sh/path-join dir "live_err_root.aln"))
+         (fx (sh/path-join dir "live_err_fixture.txt"))
+         (_ (sh/mkdir-p dir))
+         (_ (write-file p (inject-import (spec-root-src root sp) m)))
+         (r (live-update-check root sp p fx cache)))
+    (vec (ck (cat "live wrapper: " pname " + missing module keeps fixture unwritten")
+             (equal (cons (sh/file-p fx) (probe-sig (at r 0) m (cat "<missing:" m ">")))
+                    (list nil nil nil nil t nil t)))
+         (at r 1))))
+
+;; Transitive profile shadow control: an unmodified pname root copied next to an entry-local
+;; <shadow-mod> file (reached only through lib/ imports) must fail closed as <shadow:...>.
+(def- profile-shadow-probe ((root str) (dir str) (spec-map (map str any)) (pname str)
+                            (shadow-mod str) (cache (map str any))) -> (vec any)
+    (!fs !fs-ro)
+  (let* ((sp (get spec-map pname))
+         (p (sh/path-join dir (sh/basename (str (at-l sp 1)))))
+         (src (spec-root-src root sp))
+         (_ (write-mod-file dir shadow-mod (cat "(module " shadow-mod ")\n")))
+         (_ (write-file p src))
+         (r (eval-profile-checks root sp p nil cache)))
+    (vec (ck (cat "shadow control: " pname " transitive entry-local " shadow-mod
+                  " fails closed")
+             (equal (cons (mem-str shadow-mod (imports-of-text src))
+                          (probe-sig (at r 0) shadow-mod (cat "<shadow:" shadow-mod ">")))
+                    (list nil nil t nil t nil t)))
+         (at r 1))))
+
+;; Root-level inline control: pname's root with the forbidden mod declared inline, both with
+;; and without an import of it, must give the full negative signature.
+(def- inline-root-probe ((root str) (dir str) (spec-map (map str any)) (pname str) (mod str)
+                         (cache (map str any))) -> (vec any) (!fs !fs-ro)
+  (let* ((sp (get spec-map pname))
+         (p1 (sh/path-join dir "zq_inline_import.aln"))
+         (p2 (sh/path-join dir "zq_inline_only.aln"))
+         (src (strip-shebang (spec-root-src root sp)))
+         (_ (write-file p1 (cat "(module " mod ")\n" (inject-import src mod))))
+         (_ (write-file p2 (cat "(module " mod ")\n" src)))
+         (r1 (eval-profile-checks root sp p1 nil cache))
+         (r2 (eval-profile-checks root sp p2 nil (at r1 1))))
+    (vec (ck (cat "inline control: " pname " root declaring " mod " inline is rejected")
+             (equal (list (neg-accept-p (probe-sig (at r1 0) mod ""))
+                          (neg-accept-p (probe-sig (at r2 0) mod "")))
+                    (list t t)))
+         (at r2 1))))
+
+;; Root controls: a missing and an unparsable profile root must both fail closed.
+(def- root-error-probes ((root str) (dir str) (spec-map (map str any)) (cache (map str any)))
+    -> (vec any) (!fs !fs-ro)
+  (let* ((sp (get spec-map "T2-host"))
+         (pm (sh/path-join dir "zq_absent_root.aln"))
+         (pb (sh/path-join dir "zq_bad_root.aln"))
+         (_ (write-file pb "(import result :as res\n"))
+         (r1 (eval-profile-checks root sp pm nil cache))
+         (r2 (eval-profile-checks root sp pb nil (at r1 1))))
+    (vec (ck "fail-closed control: missing and unparsable profile roots fail closed"
+             (equal (list (probe-sig (at r1 0) "" (cat "<missing-file:" pm ">"))
+                          (probe-sig (at r2 0) "" "<parse-error>"))
+                    (list (list nil t nil t nil t) (list nil t nil t nil t))))
+         (at r2 1))))
+
+;; Project check records to their boolean verdicts.
+(def- verdicts ((cs (list (pair str bool))) (acc (list bool))) -> (list bool)
+  (if (null cs) (reverse acc) (verdicts (cdr cs) (cons (cdr (car cs)) acc))))
+
+;; Check 1 runner control: a good, a fixtureless and a forbidding spec keep all 12 verdicts.
+(def- check1-runner-control ((root str) (spec-map (map str any)) (cache (map str any)))
+    -> (vec any) (!fs !fs-ro)
+  (let ((r (run-check1-closures root
+             (list (get spec-map "T2-host") (get spec-map "zq-nofix") (get spec-map "zq-dup"))
+             nil nil cache)))
+    (vec (ck "runner control: Check 1 keeps the 12 verdicts of good and broken specs"
+             (equal (cons (s/starts-with (car (car (at r 0))) "T2-host: ")
+                          (verdicts (at r 0) nil))
+                    (list t t t t t t nil nil t t t t nil)))
+         (at r 1))))
+
+;; Check 2 runner control on a fake root: a clean module, an os.sys user, an inline os.sys
+;; declarer, a broken import, an effectful untyped module and a missing file must yield exactly
+;; the 18 expected verdicts.
+(def- check2-runner-control ((alien-bin str) (dir str)) -> (pair str bool)
+    (!fs !fs-ro !exec)
+  (let* ((_ (write-synth-mods (sh/path-join dir "lib")
+              '(("os.sys" "(module os.sys)\n")
+                ("zq_pure_ok" "(module zq_pure_ok\n  (def zq-one () -> i64 1))\n")
+                ("zq_sys_user"
+                 "(module zq_sys_user (import os.sys :as y) (def zq-one () -> i64 1))\n")
+                ("zq_sys_inline"
+                 "(module os.sys)\n(module zq_sys_inline (def zq-one () -> i64 1))\n")
+                ("zq_broken_dep"
+                 "(module zq_broken_dep (import zq_absent_dep :as a) (def zq () -> i64 2))\n")
+                ("zq_effectful" "(module zq_effectful\n  (def zq-e (x) -> i64 !io x))\n"))
+              t))
+         (r (run-check2-pure dir alien-bin
+              (list "zq_pure_ok" "zq_sys_user" "zq_sys_inline" "zq_broken_dep" "zq_effectful"
+                    "zq_absent_dep")
+              nil (map))))
+    (ck "runner control: Check 2 yields the 18 expected fake-root verdicts"
+        (equal (verdicts (at r 0) nil)
+               (list t t t nil t t nil t t nil t nil t nil nil nil nil nil)))))
+
+;; Check 3 runner control on a fake root: exact specs pass, while an undeclared self-import, an
+;; uncataloged file, wrong imports and a missing file fail.
+(def- check3-runner-control ((dir str)) -> (pair str bool) (!fs !fs-ro)
+  (let ((_ (write-synth-mods (sh/path-join dir "lib")
+             '(("os.net_zq_a" "(module os.net_zq_a\n  (import os.net_zq_b :as b))\n")
+               ("os.net_zq_b" "(module os.net_zq_b)\n")
+               ("os.net_zq_c" "(module os.net_zq_c\n  (import os.net_zq_c :as c))\n"))
+             t)))
+    (ck "runner control: Check 3 separates exact from drifted fake-root specs"
+        (equal (list (verdicts (run-check3-direct dir '(("os.net_zq_a" ("os.net_zq_b"))
+                                                        ("os.net_zq_b" ())
+                                                        ("os.net_zq_c" ()))) nil)
+                     (verdicts (run-check3-direct dir '(("os.net_zq_a" ()) ("os.net_zq_c" ())
+                                                        ("os.net_zq_gone" ()))) nil))
+               (list (list t t t nil) (list nil nil nil nil))))))
+
+;; Check 5 scan control: primitive definitions (also inside modules) and unparsable files are
+;; reported, ordinary definitions are not.
+(def- check5-scan-control ((dir str)) -> (pair str bool) (!fs !fs-ro)
+  (let ((_ (write-synth-mods (sh/path-join dir "lib")
+             '(("os.net_zq_empty" "")
+               ("os.net_zq_prim"
+                "(module os.net_zq_prim (def- zq-sha256-block () -> i64 0))\n")
+               ("os.net_zq_bad" "(module os.net_zq_bad\n")
+               ("os.net_zq_ok" "(module os.net_zq_ok\n  (def zq-hash () -> i64 0))\n"))
+             t)))
+    (ck "scan control: crypto primitive definitions and unparsable modules are reported"
+        (equal (list (scan-os-net-no-crypto-defs dir
+                       (list "os.net_zq_empty" "os.net_zq_prim" "os.net_zq_bad" "os.net_zq_ok")
+                       nil)
+                     (cdr (prim-scan-record dir)))
+               (list (list "os.net_zq_bad:<parse-error>" "zq-sha256-block") nil)))))
+
+;; Write an executable fake git into dir that accepts exactly the audit's merge-base, diff and
+;; status command lines, exiting with the given codes, and return the audit of root zq.
+(def- fake-git-audit ((dir str) (rc-base str) (rc-diff str) (rc-status str)) -> (vec any)
+    (!fs !exec)
+  (let* ((p (sh/path-join dir (cat "git_" rc-base rc-diff rc-status)))
+         (_ (write-file p
+              (cat "#!/bin/sh\ncase \"$*\" in\n"
+                   "  '-C zq merge-base origin/main HEAD') echo abc; exit " rc-base ";;\n"
+                   "  '-C zq diff --name-only --no-renames -z abc HEAD')\n"
+                   "    printf 'lib/x.aln\\0'; exit " rc-diff ";;\n"
+                   "  '-C zq status --porcelain -z --no-renames --untracked-files=all')\n"
+                   "    printf '?? lib/y.aln\\0'; exit " rc-status ";;\nesac\nexit 9\n")))
+         (_ (sh/chmod "755" p)))
+    (git-audit p "zq")))
+
+;; Check 5 git control: a clean audit lists committed and working-tree paths, any failing git
+;; call or a missing git voids it, and only a completed audit yields a CRYPTO_HITS record.
+(def- check5-git-control ((dir str)) -> (pair str bool) (!fs !fs-ro !exec)
+  (ck "git control: failing git calls void the CRYPTO_HITS audit, crypto paths fail it"
+      (equal (list (fake-git-audit dir "0" "0" "0") (fake-git-audit dir "1" "0" "0")
+                   (at (fake-git-audit dir "0" "1" "0") 0)
+                   (at (fake-git-audit dir "0" "0" "1") 0) (git-audit nil dir)
+                   (crypto-hits-records (vec nil (list "lib/crypto.aln")))
+                   (verdicts (crypto-hits-records (vec t (list "lib/x.aln"))) nil)
+                   (verdicts (crypto-hits-records (vec t (list "lib/crypto.aln"))) nil)
+                   (equal (git-exe) (sh/which "git")))
+             (list (vec t (list "lib/x.aln" "lib/y.aln")) (vec nil nil) nil nil (vec nil nil)
+                   nil (list t) (list nil) t))))
+
+;; Write src as the T2 host example of fake root dir and return its two T2 verdicts.
+(def- fake-t2-verdicts ((alien-bin str) (dir str) (src str)) -> (list bool)
+    (!fs !fs-ro !exec)
+  (let* ((net (sh/path-join dir "examples/alien_os/net"))
+         (_ (sh/mkdir-p (sh/path-join dir "lib")))
+         (_ (sh/mkdir-p net))
+         (_ (write-file (sh/path-join net "net_t2_host.aln") src)))
+    (verdicts (t2-records dir alien-bin) nil)))
+
+;; T2 example source that prints line and exits rc.
+(def- fake-t2-src ((line str) (rc str)) -> str
+  (cat "(def xa-cli-main () -> i64 !io (progn (print \"" line "\") " rc "))\n"))
+
+;; Check 5 T2 control: only a T2 example that compiles, exits 0 and prints its [PASS] line may
+;; pass the build and self-check record; a failed build fails even if it left a passing binary.
+(def- check5-t2-control ((alien-bin str) (dir str)) -> (pair str bool) (!fs !fs-ro !exec)
+  (let* ((cc (sh/path-join dir "failing_cc"))
+         (_ (sh/mkdir-p dir))
+         (_ (write-file cc
+              (cat "#!/bin/sh\nfor b; do :; done\n"
+                   "printf '#!/bin/sh\\necho \"[PASS] net_t2_host\"\\n' > \"$b\"\n"
+                   "chmod 755 \"$b\"\nexit 1\n")))
+         (_ (sh/chmod "755" cc)))
+    (ck "runner control: broken, silent and non-zero T2 examples fail the --acr record"
+        (equal (list (fake-t2-verdicts alien-bin dir "(def xa-cli-main () -> i64")
+                     (fake-t2-verdicts alien-bin dir (fake-t2-src "zq" "0"))
+                     (fake-t2-verdicts alien-bin dir (fake-t2-src "[PASS] net_t2_host" "3"))
+                     (fake-t2-verdicts alien-bin dir (fake-t2-src "[PASS] net_t2_host" "0"))
+                     (fake-t2-verdicts cc dir ""))
+               (list (list nil nil) (list t nil) (list t nil) (list t t) (list nil nil))))))
+
+;; Write src as lib/os/net_client.aln of fake root dir and return its two Check 6 verdicts.
+(def- fake-client-verdicts ((dir str) (src str)) -> (list bool) (!fs !fs-ro)
+  (let ((_ (write-mod-file (sh/path-join dir "lib") "os.net_client" src)))
+    (verdicts (run-check6-client-boundary dir) nil)))
+
+;; Check 6 verdicts of a client whose file declares each module of mods inline, in turn.
+(def- fake-forbid-verdicts ((dir str) (mods (list str)) (acc (list any))) -> (list any)
+    (!fs !fs-ro)
+  (if (null mods)
+    acc
+    (fake-forbid-verdicts dir (cdr mods)
+      (cons (fake-client-verdicts dir
+              (cat "(module " (car mods) ")\n(module os.net_client)\n"))
+            acc))))
+
+;; Check 6 runner control: the exact client closure passes; a self-import fails the exact
+;; closure, a harmless extra module only that, and every forbidden family fails both records.
+(def- check6-runner-control ((dir str)) -> (pair str bool) (!fs !fs-ro)
+  (let* ((_ (write-synth-mods (sh/path-join dir "lib")
+              '(("os.net_abi" "(module os.net_abi)\n") ("result" "(module result)\n")) t))
+         (ims "  (import os.net_abi :as a)\n  (import result :as r)")
+         (no (list nil nil)))
+    (ck "runner control: Check 6 rejects self-importing clients and every forbidden family"
+        (equal (list (fake-client-verdicts dir (cat "(module os.net_client\n" ims ")\n"))
+                     (fake-client-verdicts dir (cat "(module os.net_client\n" ims
+                                                    "\n  (import os.net_client :as c))\n"))
+                     (fake-forbid-verdicts dir (list "zq_plain") nil)
+                     (fake-forbid-verdicts dir
+                       (list "os.sys" "acr_zq" "crypto_zq" "os.net_core_zq" "os.net_access"
+                             "os.net_profiles" "os.net_cert")
+                       nil)
+                     (fake-forbid-verdicts dir
+                       (list "os.net_dns" "os.net_l2l3" "os.net_flow_zq" "os.net_http1"
+                             "os.net_tls_host" "os.net_host_loop" "os.net_entropy_zq")
+                       nil))
+               (list (list t t) (list nil t) (list (list nil t)) (list no no no no no no no)
+                     (list no no no no no no no))))))
+
+;; DAG marker (nil when acyclic) of the graph reachable from mods on fake root dir.
+(def- dag-marker ((dir str) (mods (list str)) (done (map str bool))) -> any !fs-ro
+  (at (dag-dfs dir (dag-push mods nil) (map) done (map)) 0))
+
+;; DAG control on a fake lib: walking a diamond visits exactly its 3 modules (mid alone: 2)
+;; without a cycle; a 2-module cycle behind a second start module, a self-import and missing,
+;; undeclared or unparsable modules fail closed, also when the module exists only outside lib/;
+;; a failed walk still returns its file cache; and a finished module is not resolved again.
+(def- dag-control ((dir str)) -> (pair str bool) (!fs !fs-ro)
+  (let* ((_ (write-mod-file dir "zq_stray" "(module zq_stray)\n"))
+         (_ (write-synth-mods (sh/path-join dir "lib")
+              '(("zq_dag_stray" "(module zq_dag_stray\n  (import zq_stray :as s))\n")
+                ("zq_dag_top"
+                 "(module zq_dag_top (import zq_dag_mid :as m) (import zq_dag_leaf :as l))\n")
+                ("zq_dag_mid" "(module zq_dag_mid\n  (import zq_dag_leaf :as l))\n")
+                ("zq_dag_leaf" "(module zq_dag_leaf)\n")
+                ("zq_cyc_a" "(module zq_cyc_a\n  (import zq_cyc_b :as b))\n")
+                ("zq_cyc_b" "(module zq_cyc_b\n  (import zq_cyc_a :as a))\n")
+                ("zq_cyc_entry"
+                 "(module zq_cyc_entry (import zq_dag_leaf :as l) (import zq_cyc_a :as a))\n")
+                ("zq_dag_self" "(module zq_dag_self\n  (import zq_dag_self :as s))\n")
+                ("zq_dag_nodecl" "(def- zq-n () -> i64 0)\n")
+                ("zq_dag_bad" "(module zq_dag_bad\n")
+                ("zq_dag_inline"
+                 "(module zq_inl)\n(module zq_dag_inline (import zq_inl :as i))\n")
+                ("zq_dag_broken" "(module zq_dag_broken\n  (import zq_absent_dep :as a))\n"))
+              t))
+         (r1 (dag-dfs dir (dag-push (list "zq_dag_top") nil) (map) (map) (map)))
+         (r2 (dag-dfs dir (dag-push (list "zq_dag_mid") nil) (map) (map) (at r1 2)))
+         (r3 (dag-dfs dir (dag-push (list "zq_dag_bad") nil) (map) (map) (map))))
+    (ck "DAG control: diamonds walk once; cycles and unreadable modules fail closed"
+        (equal (list (at r1 0) (map-keys (at r1 1)) (map-keys (at r2 1))
+                     (dag-marker dir (list "zq_dag_top" "zq_cyc_entry") (map))
+                     (dag-marker dir (list "zq_dag_self") (map))
+                     (dag-marker dir (list "zq_dag_broken") (map))
+                     (dag-marker dir (list "zq_dag_nodecl") (map))
+                     (at r3 0) (map-keys (at r3 2))
+                     (dag-marker dir (list "zq_dag_stray") (map))
+                     (dag-marker dir (list "zq_dag_inline") (map))
+                     (dag-marker dir (list "zq_absent_dep") (put (map) "zq_absent_dep" t)))
+               (list nil (list "zq_dag_leaf" "zq_dag_mid" "zq_dag_top")
+                     (list "zq_dag_leaf" "zq_dag_mid") "<cycle:zq_cyc_a>"
+                     "<cycle:zq_dag_self>" "<missing:zq_absent_dep>" "<nodecl:zq_dag_nodecl>"
+                     "<parse-error:zq_dag_bad>" (list (lib-path dir "zq_dag_bad"))
+                     "<missing:zq_stray>" nil nil)))))
+
+;; Closure control on dag-control's fake lib: an import cycle terminates, and a missing and an
+;; unparsable root yield exactly one marker.
+(def- closure-control ((dir str)) -> (pair str bool) !fs-ro
+  (let ((gone (lib-path dir "zq_absent_dep"))
+        (cyc (lib-path dir "zq_cyc_entry")))
+    (ck "closure control: import cycles terminate and bad roots yield exactly one marker"
+        (equal (list (at (file-closure-c dir cyc "zq_cyc_entry" (map)) 0)
+                     (at (file-closure-c dir gone "" (map)) 0)
+                     (at (file-closure-c dir (lib-path dir "zq_dag_bad") "" (map)) 0))
+               (list (list "zq_cyc_a" "zq_cyc_b" "zq_dag_leaf")
+                     (list (cat "<missing-file:" gone ">")) (list "<parse-error>"))))))
+
+;; Check 7 runner control on a fake root whose lib/os/net_*.aln pair forms a cycle and which
+;; has no T1 roots: the DAG record and the three exact-delta records must all fail.
+(def- check7-runner-control ((dir str)) -> (pair str bool) (!fs !fs-ro)
+  (let ((_ (write-synth-mods (sh/path-join dir "lib")
+             '(("os.net_zq_a" "(module os.net_zq_a\n  (import os.net_zq_b :as b))\n")
+               ("os.net_zq_b" "(module os.net_zq_b\n  (import os.net_zq_a :as a))\n"))
+             t)))
+    (ck "runner control: Check 7 reports a fake-root cycle and missing T1 roots"
+        (equal (verdicts (run-check7-dag-and-t1-delta dir (map)) nil)
+               (list nil nil t nil t nil t)))))
+
+;; T1 leaf-delta verdicts of one fake root per module in mods, importing just that module.
+(def- fake-delta-verdicts ((dir str) (mods (list str)) (acc (list any))) -> (list any)
+    (!fs !fs-ro)
+  (if (null mods)
+    (reverse acc)
+    (let* ((m (car mods))
+           (_ (write-mod-file (sh/path-join dir "lib") m (cat "(module " m ")\n")))
+           (_ (write-file (sh/path-join dir "root.aln") (cat "(import " m " :as x)\n"))))
+      (fake-delta-verdicts dir (cdr mods)
+        (cons (verdicts (check-t1-leaf-delta dir "zq" "root.aln" (list m) nil (map) "exact")
+                        nil)
+              acc)))))
+
+;; T1 leaf-delta control: each banned module fails the banned-module record on its own, even
+;; when the closure is exactly the expected one.
+(def- t1-delta-control ((dir str)) -> (pair str bool) (!fs !fs-ro)
+  (ck "leaf-delta control: os.time, os.net_loopback, crypto* and acr_* each fail alone"
+      (equal (fake-delta-verdicts dir (list "zq_plain" "os.time" "os.net_loopback" "crypto_zq"
+                                            "acr_zq") nil)
+             (list (list t t) (list t nil) (list t nil) (list t nil) (list t nil)))))
+
+;; Imports collected from each source text in ts.
+(def- imports-of-texts ((ts (list str)) (acc (list any))) -> (list any)
+  (if (null ts)
+    (reverse acc)
+    (imports-of-texts (cdr ts) (cons (imports-of-text (car ts)) acc))))
+
+;; Declared effects collected from each source text in ts.
+(def- effects-of-texts ((ts (list str)) (acc (list any))) -> (list any)
+  (if (null ts)
+    (reverse acc)
+    (effects-of-texts (cdr ts) (cons (effects-of-text (car ts)) acc))))
+
+;; Direct-hit verdicts of each module name in ms against msg.
+(def- direct-hits ((msg str) (ms (list str)) (acc (list bool))) -> (list bool)
+  (if (null ms)
+    (reverse acc)
+    (direct-hits msg (cdr ms) (cons (direct-hit-p msg (car ms)) acc))))
+
+;; Names in ns that crypto-prim-name-p accepts, in order.
+(def- prim-names ((ns (list str)) (acc (list str))) -> (list str)
+  (if (null ns)
+    (reverse acc)
+    (prim-names (cdr ns) (if (crypto-prim-name-p (car ns)) (cons (car ns) acc) acc))))
+
+;; Boundary controls for the text and form scanners of Checks 1-3 and 8.
+(def- scanner-controls () -> (list (pair str bool))
+  (list
+    (ck "helper control: only failing records carry detail; ratchet and exit code fail closed"
+        (equal (list (ck-d "a" t "b") (ck-d "a" nil "b") (exit-code 0) (exit-code 1)
+                     (ratchet-record (list 1 2) (list 1 3)))
+               (list (cons "a" t) (cons "a [b]" nil) 0 1
+                     (cons "record counts of Checks 1-8 match [got 1 2]" nil))))
+    (ck "helper control: shebang stripping keeps text without one and drops a lone one"
+        (equal (list (strip-shebang "a\nb") (strip-shebang "#!x\ny") (strip-shebang "#!x")
+                     (strip-shebang "a #!\nb") (inject-import "#!(\nb" "m"))
+               (list "a\nb" "y" "" "a #!\nb" "(import m :as neg_probe)\nb")))
+    (ck "helper control: imports come from top level and top-level module children only"
+        (equal (imports-of-texts
+                 (list "(module a (module b (import c)) (import d)) (import e) (import d)"
+                       "(import) (import \"s\")" "(import . x)" "(module a (import b) . c)"
+                       "(module) (import a)" "(module . m) (import a)"
+                       "'(import a) (f (import b))"
+                       "(import a" "7 (import a)" "" "#!(\n(import a)")
+                 nil)
+               (list (list "d" "e") (list "<bad-import>") (list "<bad-import>") (list "b")
+                     (list "a") (list "a") nil (list "<parse-error>") (list "a") nil
+                     (list "a"))))
+    (ck "helper control: only top-level named module forms declare a module"
+        (equal (map-keys (at (file-info-of-text
+                               (cat "(module a (module b)) (module c) (module \"d\") (module) "
+                                    "(module . g) (x e) f"))
+                             1))
+               (list "a" "c")))
+    (ck "helper control: effect scan skips quoted data but not macro templates"
+        (equal (effects-of-texts
+                 (list "(def f () -> any '!io)" "(def f () -> any '(a !io))"
+                       "(def f () -> i64 (!io !fs) 0)" "(f quote !io)" "(a . !net)"
+                       "(defmacro m () '(def f () -> i64 !try 0)) (def g () -> i64 !fs '!io)"
+                       "(def f () -> i64 !iox \"!io\")" "(def f" "")
+                 nil)
+               (list nil nil (list "!io" "!fs") (list "!io") (list "!net")
+                     (list "!try" "!fs") nil (list "<unreadable>") nil)))
+    (ck "helper control: direct hits are token-bounded in first and later positions"
+        (equal (direct-hits "m [found: ab (a*), cd (cd), ef (e*)]"
+                            (list "ab" "cd" "ef" "a" "b" "c" "d" "e" "f" "m" "a*") nil)
+               (list t t t nil nil nil nil nil nil nil nil)))
+    (ck "helper control: patterns match exactly or by prefix; markers and manifests are exact"
+        (equal (list (find-forbidden (list "ab" "a" "b" "bc" "xa") (list "a*" "ab" "b") nil)
+                     (pat-match "a" "ab") (pat-match "" "a") (pat-match "a*b" "a*c")
+                     (closure-errors (list "a<b" "<c>") nil) (format-manifest nil)
+                     (format-manifest (list "a" "b")))
+               (list (list "ab (a*)" "a (a*)" "b (b)") nil nil nil (list "<c>") ""
+                     "a\nb\n")))))
+
+;; Boundary controls for the path, git-output and primitive-name helpers of Checks 3 and 5.
+(def- audit-helper-controls () -> (list (pair str bool))
+  (list
+    (ck "helper control: only net_*.aln directory entries become os.net_* modules"
+        (equal (collect-os-net-stems (list "net_a.aln" "net_.aln" "net_c.txt" "xnet_d.aln"
+                                           "net_b.aln" "fs.aln" "net_e.aln.bak") nil)
+               (list "os.net_" "os.net_a" "os.net_b")))
+    (ck "helper control: every crypto-owned path family is a hit, look-alikes are not"
+        (equal (filter-crypto-hits
+                 (list "lib/crypto.aln" "docs/lib/crypto.md" "lib/acr_tls.aln" "lib/acr_t.aln"
+                       "x/lib/acr_tls.aln" "x/lib/acr_quic.aln" "x/bench/verify/crypto/a.lean"
+                       "x/tools/ir_verify/xa_irv_ct.aln"
+                       "lib/acr_quic.aln" "lib/acr_net.aln" "lib/x509_pqc.aln"
+                       "lib/x509_pqc.aln.bak" "lib/asn1.aln" "lib/asn1_checked.aln"
+                       "lib/webauth.aln" "lib/webauthn.aln" "tools/ir_verify/xa_irv_ct.aln"
+                       "tools/ir_verify/xa_irv.aln" "bench/verify/crypto/a.lean"
+                       "bench/verify/crypto.lean") nil)
+               (list "lib/crypto.aln" "lib/acr_tls.aln" "lib/acr_quic.aln" "lib/x509_pqc.aln"
+                     "lib/asn1.aln" "lib/webauth.aln" "tools/ir_verify/xa_irv_ct.aln"
+                     "bench/verify/crypto/a.lean")))
+    (ck "helper control: NUL-delimited output splits without empty or lost fields"
+        (equal (list (split-nul-loop "" 0 nil)
+                     (split-nul-loop (s/replace-all "a,,bc," "," (bytes-byte 0)) 0 nil)
+                     (split-nul-loop (s/replace-all ",a,b" "," (bytes-byte 0)) 0 nil))
+               (list nil (list "a" "bc") (list "a" "b"))))
+    (ck "helper control: git status keeps both rename and copy endpoints and skips stubs"
+        (equal (git-status-paths (list "?? a" " M bR" " M bC" "R  to" "from" "C  ct" "cf" "M  "
+                                       "R  x") nil)
+               (list "a" "bR" "bC" "to" "from" "ct" "cf" "x")))
+    (ck "helper control: every crypto primitive name family is recognized in any case"
+        (equal (prim-names
+                 (list "sha256-compress-x" "zq-SHA256-Block" "chacha20" "poly1305" "aes-gcm"
+                       "x25519" "ed25519" "mlkem" "mldsa" "hkdf-expand" "hmac-sha256"
+                       "p256-add" "sae-h2e" "sswu" "aes128-cmac" "aes-cmac" "aes128-ccm"
+                       "aes-ccm" "aes128-kw" "aes-kw" "key-wrap" "kdf-sha256" "sha256" "aes"
+                       "p256") nil)
+               (list "sha256-compress-x" "zq-SHA256-Block" "chacha20" "poly1305" "aes-gcm"
+                     "x25519" "ed25519" "mlkem" "mldsa" "hkdf-expand" "hmac-sha256" "p256-add"
+                     "sae-h2e" "sswu" "aes128-cmac" "aes-cmac" "aes128-ccm" "aes-ccm"
+                     "aes128-kw" "aes-kw" "key-wrap" "kdf-sha256")))
+    (ck "helper control: def, def- and defun primitives are found at any module depth"
+        (equal (s/sort-strings
+                 (scan-crypto-defs-forms
+                   (at (parse-forms (cat "(def sswu-a () 0) 7 (module m (def- sswu-b () 0) "
+                                         "(module n (defun sswu-c () 0))) (sswu-d) "
+                                         "(defx sswu-e) (def) (def ok) (module) (module . o) "
+                                         "(def- sswu-f () 0)"))
+                       1) nil))
+               (list "sswu-a" "sswu-b" "sswu-c" "sswu-f")))))
+
+;; Pure helper boundary controls.
+(def- helper-controls () -> (list (pair str bool))
+  (append (scanner-controls) (audit-helper-controls)))
+
+;; Run alien-bin --check-only on file p (with --caps none when caps-none-p); true iff rc = 0.
+(def- caps-check-ok-p ((root str) (alien-bin str) (p str) (caps-none-p bool)) -> bool !exec
+  (let ((res (sh/exec-cmd (append (list alien-bin "--no-macro-cache")
+                                  (append (if caps-none-p (list "--caps" "none") nil)
+                                          (list "--check-only" "--lib-dir"
+                                                (sh/path-join root "lib") "--file" p)))
+                          "")))
+    (fx= (at res 0) 0)))
+
+;; (list ok-under-caps-none ok-without-caps) for file p.
+(def- caps-pair ((root str) (alien-bin str) (p str)) -> (list bool) !exec
+  (list (caps-check-ok-p root alien-bin p t) (caps-check-ok-p root alien-bin p nil)))
+
+;; Caps control: tag's annotated body must be rejected under --caps none yet accepted without
+;; it, while a pure body passes both (so the rejection really is the capability).
+(def- neg-caps-probe ((root str) (alien-bin str) (tmp-dir str) (tag str) (body-src str))
+    -> (pair str bool) (!fs !fs-ro !exec)
+  (let* ((p (sh/path-join tmp-dir "zq_caps_neg.aln"))
+         (q (sh/path-join tmp-dir "zq_caps_pure.aln"))
          (_ (write-file p body-src))
-         (res (sh/exec-cmd
-                (list alien-bin "--no-macro-cache" "--caps" "none" "--check-only"
-                      "--lib-dir" (sh/path-join root "lib") "--file" p)
-                ""))
-         (rejected (not (fx= (at res 0) 0))))
-    (ck (cat "negative fixture: --caps none rejects " tag) rejected)))
+         (_ (write-file q "(import os.net_client :as cli)\n(def main () -> i64 0)\n")))
+    (ck (cat "negative fixture: --caps none rejects " tag " (accepted without it)")
+        (equal (list (caps-pair root alien-bin p) (caps-pair root alien-bin q))
+               (list (list nil t) (list t t))))))
 
-;; Run Check 4: negative forbidden-import fixtures and --caps none purity rejection fixtures.
-(def- run-check4-negative ((root str) (alien-bin str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
+;; Probe-runner control: swapped expectations must fail, so the probe records cannot pass
+;; vacuously: a near miss as negative probe, a forbidden module as near miss, a wrong
+;; signature row and a caps probe whose body needs no capability. A real negative passes.
+(def- probe-runner-control ((root str) (alien-bin str) (dir str) (sm (map str any))
+                            (cache (map str any))) -> (pair str bool) (!fs !fs-ro !exec)
+  (let ((neg (run-probe-groups root dir sm '(("T2-host" "zq_two_mods" "os.net_mock")) nil nil
+                               cache))
+        (near (run-probe-groups root dir sm '(("T2-host" "os.net_mock")) t nil cache))
+        (sig (run-signature-controls root dir sm
+               '(("T2-host" "zq_two_mods" "" (t t nil t nil t) "none")
+                 ("T2-host" "zq_two_mods" "" (t t nil t nil t) "near")) nil cache))
+        (caps (neg-caps-probe root alien-bin dir "none" "(def main () -> i64 0)\n")))
+    (ck "runner control: swapped negative, near-miss, signature and caps probes fail"
+        (equal (append (verdicts (at neg 0) nil)
+                       (append (verdicts (at near 0) nil)
+                               (append (verdicts (at sig 0) nil) (list (cdr caps)))))
+               (list nil t nil nil t nil)))))
+
+;; Run every closure-gate probe family of Check 4 in tmp-dir; returns (vec records cache).
+(def- run-check4-probes ((root str) (tmp-dir str) (cache (map str any))) -> (vec any)
+    (!fs !fs-ro)
+  (let* ((sm (index-profile-specs (net-profile-specs) (map)))
+         (msm (index-profile-specs (meta-specs) sm))
+         (synth-ok (write-synth-mods tmp-dir (synth-probe-modules) t))
+         (r1 (run-probe-groups root tmp-dir sm (neg-forbidden-probe-groups) nil nil cache))
+         (r2 (run-probe-groups root tmp-dir sm (near-miss-probe-groups) t nil (at r1 1)))
+         (r3 (run-signature-controls root tmp-dir msm (signature-control-cases) nil
+                                     (at r2 1)))
+         (r4 (live-wrapper-probe root (sh/path-join tmp-dir "live_wrap") sm "T3-Wasm-prod"
+                                 "db_mobile.ffi_slot" (at r3 1)))
+         (r5 (live-wrapper-probe root (sh/path-join tmp-dir "live_wrap2") sm "T3-Wasm-prod"
+                                 "http.http1" (at r4 1)))
+         (r6 (live-wrapper-err-probe root (sh/path-join tmp-dir "live_err") sm "T3-Wasm-prod"
+                                     (at r5 1)))
+         (r7 (profile-shadow-probe root (sh/path-join tmp-dir "shadow_prof") sm "T3-Wasm-prod"
+                                   "db_mobile.scalar" (at r6 1)))
+         (r8 (root-error-probes root tmp-dir sm (at r7 1)))
+         (r9 (check1-runner-control root msm (at r8 1)))
+         (r10 (inline-root-probe root tmp-dir sm "T2-host" "os.net_virtio" (at r9 1))))
+    (vec (cons (ck "negative fixtures: synthetic probe modules written" synth-ok)
+           (append (at r1 0)
+             (append (at r2 0)
+               (append (at r3 0)
+                       (list (at r4 0) (at r5 0) (at r6 0) (at r7 0) (at r8 0) (at r9 0)
+                             (at r10 0))))))
+         (at r10 1))))
+
+;; Run Check 4: closure-gate probes, runner and DAG controls on fake roots, helper controls,
+;; plus --caps none purity rejection fixtures.
+(def- run-check4-negative ((root str) (alien-bin str) (cache (map str any))) -> (vec any)
+    (!fs !fs-ro !exec)
   (let ((tmp-dir (sh/mktemp-dir "alien-os-net-mod")))
     (if (null tmp-dir)
-      (list (ck "negative fixtures: create temp dir" nil))
-      (let* ((t2-spec (car (net-profile-specs)))
-             (t2-src (read-file (sh/path-join root (at-l t2-spec 1))))
-             (forbid (at-l t2-spec 3))
-             (c1 (neg-forbidden-probe root tmp-dir t2-src forbid "os.net_l2l3"))
-             (c2 (neg-forbidden-probe root tmp-dir t2-src forbid "os.net_mock"))
-             (c3 (neg-forbidden-probe root tmp-dir t2-src forbid "os.net_flow_exec"))
-             (c4 (neg-caps-probe root alien-bin tmp-dir "sys-exec"
-                   "(import os.net_client :as cli)\n(def main () -> i64 (progn (sys-exec (list \"/bin/true\") \"\") 0))\n"))
-             (c5 (neg-caps-probe root alien-bin tmp-dir "node-connect"
-                   "(import os.net_client :as cli)\n(def main () -> i64 (progn (node-connect \"127.0.0.1\" 80) 0))\n")))
+      (vec (list (ck "negative fixtures: create temp dir" nil)) cache)
+      (let* ((r (run-check4-probes root tmp-dir cache))
+             (sm (index-profile-specs (net-profile-specs) (map)))
+             (ctl (list
+                    (check2-runner-control alien-bin (sh/path-join tmp-dir "fake2"))
+                    (check3-runner-control (sh/path-join tmp-dir "fake3"))
+                    (check5-scan-control (sh/path-join tmp-dir "fake5"))
+                    (check5-git-control (sh/path-join tmp-dir "fake5"))
+                    (check5-t2-control alien-bin (sh/path-join tmp-dir "fake5t"))
+                    (check6-runner-control (sh/path-join tmp-dir "fake6"))
+                    (dag-control (sh/path-join tmp-dir "fake7"))
+                    (closure-control (sh/path-join tmp-dir "fake7"))
+                    (check7-runner-control (sh/path-join tmp-dir "fake7r"))
+                    (t1-delta-control (sh/path-join tmp-dir "fake7d"))
+                    (probe-runner-control root alien-bin tmp-dir sm (at r 1))
+                    (neg-caps-probe root alien-bin tmp-dir "sys-exec"
+                      (cat "(import os.net_client :as cli)\n(def main () -> i64 !exec (progn "
+                           "(sys-exec (list \"/bin/true\") \"\") 0))\n"))
+                    (neg-caps-probe root alien-bin tmp-dir "node-connect"
+                      (cat "(import os.net_client :as cli)\n(def main () -> i64 !net (progn "
+                           "(node-connect 1 \"127.0.0.1\" 80) 0))\n")))))
         (sh/rm-rf tmp-dir)
-        (list c1 c2 c3 c4 c5)))))
-
+        (vec (append (at r 0) (append ctl (helper-controls))) (at r 1))))))
 ;; ---------------------------------------------------------------------------
 ;; 7. Check 5 -- CRYPTO_HITS = 0 & Live net_t2_host.aln Typecheck / ACR Build
 ;; ---------------------------------------------------------------------------
@@ -649,10 +1594,9 @@
 (def- split-nul-loop ((s0 str) (i i64) (acc (list str))) -> (list str)
   (if (fx>= i (len s0))
     (reverse acc)
-    (let ((j (bytes-find-byte s0 i 0)))
-      (if (fx< j 0)
-        (reverse (if (fx< i (len s0)) (cons (sub s0 i (len s0)) acc) acc))
-        (split-nul-loop s0 (fx+ j 1) (if (fx> j i) (cons (sub s0 i j) acc) acc))))))
+    (let* ((j (bytes-find-byte s0 i 0))
+           (e (if (fx< j 0) (len s0) j)))
+      (split-nul-loop s0 (fx+ e 1) (if (fx> e i) (cons (sub s0 i e) acc) acc)))))
 
 ;; Extract file paths from `git status --porcelain -z` entries, keeping both endpoints of renames.
 (def- git-status-paths ((fs (list str)) (acc (list str))) -> (list str)
@@ -673,148 +1617,160 @@
         (vec (and (fx= (at d1 0) 0) (fx= (at d2 0) 0))
              (append (split-nul-loop (at d1 1) 0 nil) (git-status-paths (split-nul-loop (at d2 1) 0 nil) nil)))))))
 
+;; Git audit of root by executable git: (vec completed changed-paths), voided without git.
+(def- git-audit ((git (? str)) (root str)) -> (vec any) !exec
+  (if (null git) (vec nil nil) (git-changed-paths git root)))
+
+;; CRYPTO_HITS record of a completed git audit; none when the audit was voided.
+(def- crypto-hits-records ((audit (vec any))) -> (list (pair str bool))
+  (if (at audit 0)
+    (let ((hits (filter-crypto-hits (at audit 1) nil)))
+      (list (ck-d "CRYPTO_HITS = 0" (null hits) (s/join-nonempty hits " "))))
+    nil))
+
 ;; True iff function name looks like a locally implemented cryptographic primitive.
 (def- crypto-prim-name-p ((nm str)) -> bool
-  (let ((lo (string-downcase nm)))
-    (or (s/contains lo "sha256-compress")
-        (any-sub-p lo '("sha256-block" "chacha20" "poly1305" "aes-gcm" "x25519" "ed25519" "mlkem" "mldsa"
-                        "hkdf-expand" "hmac-sha256" "p256-" "sae-h2e" "sswu" "aes128-cmac" "aes-cmac"
-                        "aes128-ccm" "aes-ccm" "aes128-kw" "aes-kw" "key-wrap" "kdf-sha256")))))
+  (any-sub-p (string-downcase nm)
+             '("sha256-compress" "sha256-block" "chacha20" "poly1305" "aes-gcm" "x25519"
+               "ed25519" "mlkem" "mldsa" "hkdf-expand" "hmac-sha256" "p256-" "sae-h2e" "sswu"
+               "aes128-cmac" "aes-cmac" "aes128-ccm" "aes-ccm" "aes128-kw" "aes-kw" "key-wrap"
+               "kdf-sha256")))
 
-;; Collect any crypto-primitive def/def- names from parsed forms.
-(def- scan-crypto-defs-forms ((fs (list any)) (acc (list str))) -> (list str)
-  (cond
-    ((null fs) acc)
-    ((not (pairp (car fs))) (scan-crypto-defs-forms (cdr fs) acc))
-    ((eq (car (car fs)) 'module)
-     (scan-crypto-defs-forms (cdr fs) (scan-crypto-defs-forms (cdr (car fs)) acc)))
-    ((and (or (eq (car (car fs)) 'def) (eq (car (car fs)) 'def-) (eq (car (car fs)) 'defun))
-          (pairp (cdr (car fs))))
-     (let ((nm (str (car (cdr (car fs))))))
-       (scan-crypto-defs-forms (cdr fs) (if (crypto-prim-name-p nm) (cons nm acc) acc))))
-    (t (scan-crypto-defs-forms (cdr fs) acc))))
+;; Collect crypto-primitive def/def-/defun names from parsed forms, at any module depth
+;; (module bodies are pushed onto the remaining forms).
+(def- scan-crypto-defs-forms ((fs any) (acc (list str))) -> (list str)
+  (if (not (pairp fs))
+    acc
+    (let* ((f (car fs))
+           (hd (if (pairp f) (car f) nil)))
+      (cond
+        ((eq hd 'module) (scan-crypto-defs-forms (push-elems (cdr f) (cdr fs)) acc))
+        ((and (mem-str (str hd) (list "def" "def-" "defun"))
+              (crypto-prim-name-p (str (arg1 f))))
+         (scan-crypto-defs-forms (cdr fs) (cons (str (arg1 f)) acc)))
+        (t (scan-crypto-defs-forms (cdr fs) acc))))))
 
-;; Scan all lib/os/net_*.aln files to confirm zero crypto primitive definitions.
-(def- scan-os-net-no-crypto-defs ((root str) (stems (list str)) (acc (list str))) -> (list str) !fs-ro
+;; Scan lib/os/net_*.aln modules stems for crypto primitive definitions; an unparsable file is
+;; itself a hit.
+(def- scan-os-net-no-crypto-defs ((root str) (stems (list str)) (acc (list str))) -> (list str)
+    !fs-ro
   (if (null stems)
-    (reverse acc)
+    acc
     (let* ((m (car stems))
-           (r (try-parse-lisp (strip-shebang (read-file (sh/path-join root (cat "lib/" (s/replace-all m "." "/") ".aln"))))))
-           (hits (if (equal (str (at r 0)) "ok") (scan-crypto-defs-forms (at r 1) nil) (list (cat m ":<parse-error>")))))
-      (scan-os-net-no-crypto-defs root (cdr stems) (append hits acc)))))
+           (r (parse-forms (read-src (lib-path root m)))))
+      (scan-os-net-no-crypto-defs root (cdr stems)
+        (if (at r 0)
+          (scan-crypto-defs-forms (at r 1) acc)
+          (cons (cat m ":<parse-error>") acc))))))
 
-;; Run Check 5: CRYPTO_HITS = 0 audit and live examples/alien_os/net/net_t2_host.aln check + ACR run.
-(def- run-check5-crypto-and-t2 ((root str) (alien-bin str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
-  (let* ((g0 (sh/which "git"))
-         (git-res (if (null g0) (vec nil nil) (git-changed-paths g0 root)))
-         (git-c
-          (if (not (at git-res 0))
-            (progn (print "[SKIP] CRYPTO_HITS git audit: git or origin/main not found") nil)
-            (let ((hits (filter-crypto-hits (at git-res 1) nil)))
-              (print (cat "CRYPTO_HITS=" (str (length hits))))
-              (list (ck (cat "CRYPTO_HITS = 0" (if (null hits) "" (cat ": " (s/join-nonempty hits " ")))) (null hits))))))
-         (stems (collect-os-net-stems (sys-readdir (sh/path-join root "lib/os")) nil))
-         (prim-hits (scan-os-net-no-crypto-defs root stems nil))
-         (t2-file (sh/path-join root "examples/alien_os/net/net_t2_host.aln"))
-         (chk-r (sh/exec-cmd
-                  (list alien-bin "--no-macro-cache" "--check-only"
-                        "--lib-dir" (sh/path-join root "lib") "--file" t2-file)
-                  ""))
+;; Records for the live T2 host example of root: --check-only, then an --acr build whose binary
+;; exits 0 and prints its [PASS] line.
+(def- t2-records ((root str) (alien-bin str)) -> (list (pair str bool)) (!fs-ro !exec)
+  (let* ((t2-file (sh/path-join root "examples/alien_os/net/net_t2_host.aln"))
+         (lib (sh/path-join root "lib"))
+         (chk (sh/exec-cmd (list alien-bin "--no-macro-cache" "--check-only" "--lib-dir" lib
+                                 "--file" t2-file) ""))
          (tmp-dir (sh/mktemp-dir "alien-os-net-t2"))
-         (acr-ok
-          (if (null tmp-dir)
-            nil
-            (let* ((bin-p (sh/path-join tmp-dir "net_t2_host_acr"))
-                   (b-r (sh/exec-cmd
-                          (list alien-bin "--acr" "--no-macro-cache"
-                                "--lib-dir" (sh/path-join root "lib") "--file" t2-file "--bin" bin-p)
-                          ""))
-                   (run-r (if (fx= (at b-r 0) 0) (sh/exec-cmd (list bin-p) "") (vec 1 "" "")))
-                   (ok (and (fx= (at b-r 0) 0) (fx= (at run-r 0) 0) (s/contains (at run-r 1) "[PASS] net_t2_host"))))
-              (sh/rm-rf tmp-dir)
-              ok))))
-    (append git-c
-      (list
-        (ck (cat "zero crypto primitive defs in lib/os/net_*.aln"
-                 (if (null prim-hits) "" (cat ": " (s/join-nonempty prim-hits ", "))))
-            (null prim-hits))
-        (ck "examples/alien_os/net/net_t2_host.aln --check-only passes" (fx= (at chk-r 0) 0))
-        (ck "examples/alien_os/net/net_t2_host.aln --acr build & self-check passes" acr-ok)))))
+         (bin-p (cat (str tmp-dir) "/net_t2_host_acr"))
+         (b-r (sh/exec-cmd (list alien-bin "--acr" "--no-macro-cache" "--lib-dir" lib "--file"
+                                 t2-file "--bin" bin-p) ""))
+         (run-r (if (fx= (at b-r 0) 0) (sh/exec-cmd (list bin-p) "") b-r)))
+    (sh/rm-rf tmp-dir)
+    (list
+      (ck "examples/alien_os/net/net_t2_host.aln --check-only passes" (fx= (at chk 0) 0))
+      (ck "examples/alien_os/net/net_t2_host.aln --acr build & self-check passes"
+          (and (fx= (at run-r 0) 0) (s/contains (at run-r 1) "[PASS] net_t2_host"))))))
+
+;; Crypto-primitive scan record over every lib/os/net_*.aln module of root.
+(def- prim-scan-record ((root str)) -> (pair str bool) !fs-ro
+  (let* ((stems (collect-os-net-stems (sys-readdir (sh/path-join root "lib/os")) nil))
+         (hits (scan-os-net-no-crypto-defs root stems nil)))
+    (ck-d "zero crypto primitive defs in lib/os/net_*.aln" (null hits)
+          (s/join-nonempty hits ", "))))
+
+;; Path of the installed git, or nil.
+(def- git-exe () -> (? str) (!fs-ro !exec)
+  (sh/which "git"))
+
+;; Optional CRYPTO_HITS = 0 record of root's git checkout; prints [SKIP] when it cannot run.
+(def- run-git-audit ((root str)) -> (list (pair str bool)) (!io !fs-ro !exec)
+  (let ((cs (crypto-hits-records (git-audit (git-exe) root))))
+    (if (null cs)
+      (print "[SKIP] CRYPTO_HITS git audit: git or origin/main not found")
+      nil)
+    cs))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. Check 6 -- os.net_client Application Boundary Check
 ;; ---------------------------------------------------------------------------
 
-;; Verify lib/os/net_client.aln recursive closure is strictly {os.net_abi, os.net_client, result}.
-(def- run-check6-client-boundary ((root str)) -> (list (pair str bool)) (!io !fs-ro)
-  (let* ((client-abs (sh/path-join root "lib/os/net_client.aln"))
-         (deps (file-import-closure root client-abs))
-         (full (s/sort-strings (union-str (list "os.net_client") deps)))
-         (want (list "os.net_abi" "os.net_client" "result"))
-         (exact-p (equal full want))
+;; Verify the recursive closure of lib/os/net_client.aln (itself excluded) is exactly
+;; {os.net_abi, result}.
+(def- run-check6-client-boundary ((root str)) -> (list (pair str bool)) !fs-ro
+  (let* ((m "os.net_client")
+         (deps (at (file-closure-c root (lib-path root m) m (map)) 0))
+         (want (list "os.net_abi" "result"))
          (forbid (list "os.sys" "acr_*" "crypto*" "os.net_core*" "os.net_access" "os.net_profiles"
                        "os.net_cert" "os.net_dns" "os.net_l2l3" "os.net_flow*" "os.net_http1"
                        "os.net_tls_host" "os.net_host_loop" "os.net_entropy_*"))
-         (hits (find-forbidden full forbid nil)))
-    (if (not exact-p)
-      (print-err (cat "[DIFF] os_net_client closure: got (" (s/join-nonempty full " ")
-                      ") want (" (s/join-nonempty want " ") ")"))
-      nil)
+         (hits (find-forbidden deps forbid nil)))
     (list
-      (ck "os_net_client recursive closure is exactly {os_net_abi, os_net_client, result}" exact-p)
-      (ck "os_net_client closure has zero kernel/sys/acr/crypto modules" (null hits)))))
+      (ck-d "os_net_client recursive closure is exactly {os_net_abi, os_net_client, result}"
+            (equal deps want) (got-want deps want))
+      (ck-d "os_net_client closure has zero kernel/sys/acr/crypto modules" (null hits)
+            (s/join-nonempty hits ", ")))))
 
 ;; ---------------------------------------------------------------------------
 ;; 8b. Check 7 -- Module DAG Acyclicity & T1/T1-HAL/T1-TLS Exact 2-Module Leaf Delta
 ;; ---------------------------------------------------------------------------
 
-;; DFS cycle detector over lib/ import graph; returns (vec has-cycle visited-done).
-(def- dag-dfs ((root str) (m str) (visiting (list str)) (done (list str))) -> (vec any) !fs-ro
-  (cond
-    ((mem-str m visiting) (vec t done))
-    ((mem-str m done) (vec nil done))
-    (t
-     (let ((p (resolve-mod-path root m)))
-       (if (null p)
-         (vec nil (cons m done))
-         (let* ((ims (imports-of-text (read-file p)))
-                (r (dag-dfs-list root ims (cons m visiting) done)))
-           (if (at r 0) r (vec nil (cons m (at r 1))))))))))
+;; Push an enter frame (nil . m) for each module in ms onto a dag-dfs stack.
+(def- dag-push ((ms (list str)) (stack (list (pair bool str)))) -> (list (pair bool str))
+  (if (null ms) stack (dag-push (cdr ms) (cons (cons nil (car ms)) stack))))
 
-;; Walk each neighbor in ims for dag-dfs.
-(def- dag-dfs-list ((root str) (ims (list str)) (visiting (list str)) (done (list str))) -> (vec any) !fs-ro
-  (if (null ims)
-    (vec nil done)
-    (let ((r (dag-dfs root (car ims) visiting done)))
-      (if (at r 0) r (dag-dfs-list root (cdr ims) visiting (at r 1))))))
-
-;; Check all lib/os/net_*.aln modules form a strict DAG (zero import cycles).
-(def- check-os-net-dag ((root str) (stems (list str)) (done (list str))) -> bool !fs-ro
-  (if (null stems)
-    t
-    (let ((r (dag-dfs root (car stems) nil done)))
-      (if (at r 0) nil (check-os-net-dag root (cdr stems) (at r 1))))))
+;; DFS over the lib/ import graph with an explicit stack of enter (nil . m) and leave (t . m)
+;; frames, so depth costs no call stack. visiting holds the modules on the current path.
+;; Returns (vec marker done cache): marker is nil when acyclic, else <cycle:m> or the load-mod
+;; marker of a module that is missing, undeclared or unparsable (fail closed).
+(def- dag-dfs ((root str) (stack (list (pair bool str))) (visiting (map str bool))
+               (done (map str bool)) (cache (map str any))) -> (vec any) !fs-ro
+  (if (null stack)
+    (vec nil done cache)
+    (let ((m (cdr (car stack))))
+      (cond
+        ((car (car stack))
+         (dag-dfs root (cdr stack) (del visiting m) (put done m t) cache))
+        ((has visiting m) (vec (cat "<cycle:" m ">") done cache))
+        ((has done m) (dag-dfs root (cdr stack) visiting done cache))
+        (t
+         (let* ((ld (load-mod root (sh/path-join root "lib") m cache))
+                (fi (at ld 1)))
+           (if (null (at ld 0))
+             (dag-dfs root
+                      (dag-push (external-imports (at fi 2) (at fi 1) nil)
+                                (cons (cons t m) (cdr stack)))
+                      (put visiting m t) done (at ld 2))
+             (vec (at ld 0) done (at ld 2)))))))))
 
 ;; Verify a T1-family profile closure equals pre-v3 baseline plus ONLY extra-leaves (exact leaf delta).
 (def- check-t1-leaf-delta ((root str) (pname str) (root-rel str) (base-mods (list str))
-                           (extra-leaves (list str)) (label str)) -> (list (pair str bool)) (!io !fs-ro)
-  (let* ((cl (file-import-closure root (sh/path-join root root-rel)))
+                           (extra-leaves (list str)) (cache (map str any)) (label str))
+    -> (list (pair str bool)) !fs-ro
+  (let* ((cl (at (file-closure-c root (sh/path-join root root-rel) "" cache) 0))
          (want (s/sort-strings (append base-mods extra-leaves)))
-         (exact-delta (equal cl want))
-         (no-time (not (mem-str "os.time" cl)))
-         (no-lb (not (mem-str "os.net_loopback" cl)))
-         (no-crypto (null (find-forbidden cl (list "crypto*" "acr_*") nil))))
-    (if (not exact-delta)
-      (print-err (cat "[DIFF] " pname " T1 leaf-delta mismatch: got=" (str (length cl)) " want=" (str (length want))))
-      nil)
+         (banned (find-forbidden cl (list "os.time" "os.net_loopback" "crypto*" "acr_*") nil)))
     (list
-      (ck (cat pname ": " label) exact-delta)
-      (ck (cat pname ": zero os_time, os_net_loopback, crypto*, acr_*") (and no-time no-lb no-crypto)))))
+      (ck-d (cat pname ": " label) (equal cl want)
+            (cat "got " (str (length cl)) " modules, want " (str (length want))))
+      (ck-d (cat pname ": zero os_time, os_net_loopback, crypto*, acr_*") (null banned)
+            (s/join-nonempty banned ", ")))))
 
 ;; Run Check 7: mechanical DAG-acyclicity check & T1/T1-HAL/T1-TLS exact v3 leaf delta.
-(def- run-check7-dag-and-t1-delta ((root str)) -> (list (pair str bool)) (!io !fs-ro)
+(def- run-check7-dag-and-t1-delta ((root str) (cache0 (map str any)))
+    -> (list (pair str bool)) !fs-ro
   (let* ((stems (collect-os-net-stems (sys-readdir (sh/path-join root "lib/os")) nil))
-         (dag-ok (check-os-net-dag root stems nil))
+         (dag-r (dag-dfs root (dag-push stems nil) (map) (map) cache0))
+         (cache (at dag-r 2))
          (v3-w0-leaves (list "os.net_core_state_v3" "os.net_profiles_v6"))
          (v3-w2-tls-leaves (list "os.net_core_state_v3" "os.net_profiles_v6" "os.net_tls_access"))
          (t1-base (list "os.access" "os.access_profiles" "os.fs_core" "os.fs_log" "os.fs_sim" "os.fs_store" "os.fs_wire"
@@ -835,20 +1791,203 @@
                             "os.net_l2l3" "os.net_native_core" "os.net_profiles" "os.net_profiles_v5"
                             "os.net_t1_tls_loop" "os.net_tcp" "os.net_tcp_access" "os.net_tls_native"
                             "os.net_url" "os.sys" "result" "str")))
-    (cons (ck "all lib/os/net_*.aln modules form a strict acyclic DAG" dag-ok)
+    (cons (ck-d "all lib/os/net_*.aln modules form a strict acyclic DAG" (null (at dag-r 0))
+                (str (at dag-r 0)))
           (append (check-t1-leaf-delta root "T1" "examples/alien_os/embedded/embedded_net_udp.aln"
-                                       t1-base v3-w0-leaves
+                                       t1-base v3-w0-leaves cache
                                        "exact 2-module v3 leaf delta (+os_net_profiles_v6, +os_net_core_state_v3)")
                   (append (check-t1-leaf-delta root "T1-HAL" "examples/alien_os/embedded/embedded_net_hal_udp.aln"
-                                               t1-hal-base v3-w0-leaves
+                                               t1-hal-base v3-w0-leaves cache
                                                "exact 2-module v3 leaf delta (+os_net_profiles_v6, +os_net_core_state_v3)")
                           (check-t1-leaf-delta root "T1-TLS" "examples/alien_os/embedded/embedded_net_t1_tls.aln"
-                                               t1-tls-base v3-w2-tls-leaves
+                                               t1-tls-base v3-w2-tls-leaves cache
                                                "exact 3-module v3 leaf delta (+os_net_profiles_v6, +os_net_core_state_v3, +os_net_tls_access)"))))))
+
+;; ---------------------------------------------------------------------------
+;; 8c. Check 8 -- Refactored Pure Leaf Boundary Gate (x509_checked & db_mobile)
+;; ---------------------------------------------------------------------------
+
+;; Pure leaf boundary specs: (module exact-sorted-closure).
+(def- leaf-boundary-specs () -> (list any)
+  '(("x509_checked" ("result"))
+    ("db_mobile.scalar" ("result"))
+    ("db_mobile.log" ("db_mobile.scalar" "result"))))
+
+;; Verify each pure leaf spec: exact clean closure (entry dir = its own lib/ directory) plus
+;; the shared purity records; returns (vec records cache want-map).
+(def- run-leaf-boundaries ((root str) (alien-bin str) (specs (list any))
+                           (acc (list (pair str bool))) (wants (map str any))
+                           (cache (map str any))) -> (vec any) (!fs-ro !exec)
+  (if (null specs)
+    (vec (reverse acc) cache wants)
+    (let* ((m (str (at-l (car specs) 0)))
+           (want (any-to-sorted-strs (at-l (car specs) 1) nil))
+           (cr (file-closure-c root (lib-path root m) m cache))
+           (cl (at cr 0)))
+      (run-leaf-boundaries root alien-bin (cdr specs)
+        (append (reverse (purity-records root alien-bin m))
+                (cons (ck-d (cat m ": exact leaf closure (" (s/join-nonempty want ", ") ")")
+                            (equal cl want) (got-want cl want))
+                      acc))
+        (put wants m want) (at cr 1)))))
+
+;; Leaf probe: leaf m with extra-mod injected (entry dir tmp-dir); returns
+;; (vec (clean contains-extra-mod differs-from-want) cache).
+(def- neg-leaf-probe ((root str) (tmp-dir str) (m str) (want (list str)) (extra-mod str)
+                      (cache (map str any))) -> (vec any) (!fs !fs-ro)
+  (let* ((p (sh/path-join tmp-dir "zq_neg_leaf.aln"))
+         (_ (write-file p (inject-import (read-src (lib-path root m)) extra-mod)))
+         (cr (file-closure-c root p m cache))
+         (cl (at cr 0)))
+    (vec (list (null (closure-errors cl nil)) (mem-str extra-mod cl) (not (equal cl want)))
+         (at cr 1))))
+
+;; Leaf probe cases (leaf extra-mod expected-signature): leaks must give (t t t); the
+;; signature controls cover a missing module and an unchanged closure, and a self-import of the
+;; inline-declared leaf counts as a leak.
+(def- leaf-probe-cases () -> (list any)
+  '(("x509_checked" "fs_safe" (t t t))
+    ("db_mobile.scalar" "db.types" (t t t))
+    ("db_mobile.log" "db.types" (t t t))
+    ("x509_checked" "zq_missing_mod_xyz" (nil t t))
+    ("x509_checked" "result" (t t nil))
+    ("x509_checked" "x509_checked" (t t t))))
+
+;; Run leaf probe cases against the leaf want-map; returns (vec records cache).
+(def- run-leaf-cases ((root str) (tmp-dir str) (wants (map str any)) (cases (list any))
+                      (acc (list (pair str bool))) (cache (map str any))) -> (vec any)
+    (!fs !fs-ro)
+  (if (null cases)
+    (vec (reverse acc) cache)
+    (let* ((c (car cases))
+           (m (str (at-l c 0)))
+           (x (str (at-l c 1)))
+           (r (neg-leaf-probe root tmp-dir m (get wants m) x cache)))
+      (run-leaf-cases root tmp-dir wants (cdr cases)
+        (cons (ck (cat (if (equal (at-l c 2) (list t t t))
+                         "negative leaf probe: "
+                         "leaf signature control: ")
+                       m " + " x)
+                  (equal (at r 0) (at-l c 2)))
+              acc)
+        (at r 1)))))
+
+;; Leaf shadow controls: next to a copy of db_mobile.log, an entry-local db_mobile/scalar.aln
+;; (direct), and next to a db_mobile.log that imports only db_mobile.scalar, an entry-local
+;; result.aln reached through it (transitive), must both fail closed as <shadow:...>.
+(def- leaf-shadow-probe ((root str) (dir str) (cache (map str any))) -> (vec any)
+    (!fs !fs-ro)
+  (let* ((src (read-src (lib-path root "db_mobile.log")))
+         (d1 (sh/path-join dir "direct"))
+         (d2 (sh/path-join dir "transitive"))
+         (src2 "(module db_mobile.log\n  (import db_mobile.scalar :as sl))\n")
+         (_ (write-mod-file d1 "db_mobile.scalar" "(module db_mobile.scalar)\n"))
+         (_ (write-file (sh/path-join d1 "log.aln") src))
+         (_ (write-mod-file d2 "result" "(module result)\n"))
+         (_ (write-file (sh/path-join d2 "log.aln") src2))
+         (r1 (file-closure-c root (sh/path-join d1 "log.aln") "db_mobile.log" cache))
+         (r2 (file-closure-c root (sh/path-join d2 "log.aln") "db_mobile.log" (at r1 1))))
+    (vec (ck "shadow control: db_mobile.log direct and transitive entry-local shadows"
+             (equal (list (at r1 0) (at r2 0))
+                    (list (list "<shadow:db_mobile.scalar>" "db_mobile.scalar" "result")
+                          (list "<shadow:result>" "db_mobile.scalar" "result"))))
+         (at r2 1))))
+
+;; Independent expected effect list for the declared-effect scan control.
+(def- effect-control-names () -> (list str)
+  (list "!io" "!fs-ro" "!fs-rw" "!fs" "!net" "!exec" "!actors" "!jit" "!try" "!ffi" "!trace"
+        "!dyn"))
+
+;; Render one annotated (def zq-e<i> () -> i64 <effect> 0) line per effect name.
+(def- effect-control-defs ((es (list str)) (i i64) (acc str)) -> str
+  (if (null es)
+    acc
+    (effect-control-defs (cdr es) (fx+ i 1)
+      (cat acc "  (def zq-e" (str i) " () -> i64 " (car es) " 0)\n"))))
+
+;; Check 8 runner control on a fake root: every leaf defect (wide closure, declared effect,
+;; untyped parameter, missing file) fails exactly its own records while quoted effect names
+;; pass, and the leaf-case runner rejects a missing leaf file and a wrong signature.
+(def- check8-runner-control ((alien-bin str) (dir str)) -> (pair str bool)
+    (!fs !fs-ro !exec)
+  (let* ((_ (write-synth-mods (sh/path-join dir "lib")
+              '(("zq_dep" "(module zq_dep)\n")
+                ("zq_leaf_ok"
+                 "(module zq_leaf_ok (import zq_dep :as d) (def zq-q () -> sym '!io))\n")
+                ("zq_leaf_wide" "(module zq_leaf_wide (import zq_dep :as d))\n")
+                ("zq_leaf_eff" "(module zq_leaf_eff (def zq-e ((x i64)) -> i64 !io x))\n")
+                ("zq_leaf_untyped"
+                 "(module zq_leaf_untyped (def zq-u (x) -> i64 (fx+ x 1)))\n"))
+              t))
+         (r (run-leaf-boundaries dir alien-bin
+              '(("zq_leaf_ok" ("zq_dep")) ("zq_leaf_wide" ()) ("zq_leaf_eff" ())
+                ("zq_leaf_untyped" ()) ("zq_leaf_gone" ()))
+              nil (map) (map)))
+         (cs (run-leaf-cases dir dir (at r 2)
+               '(("zq_leaf_gone" "zq_dep" (nil nil t)) ("zq_leaf_ok" "result" (t t t)))
+               nil (at r 1))))
+    (ck "runner control: Check 8 fails each leaf defect on exactly its own records"
+        (equal (list (verdicts (at r 0) nil) (verdicts (at cs 0) nil))
+               (list (list t t t nil t t t nil t t t nil nil nil nil) (list t nil))))))
+
+;; Independent flag controls: an effect-only leaf fails only through --caps none and a
+;; type-only leaf only through --strict-types (each passes once its flag is removed); a
+;; leaf declaring every effect inside (module ...) must be caught by the declared-effect scan.
+(def- strict-flag-controls ((root str) (alien-bin str) (dir str)) -> (list (pair str bool))
+    (!fs !fs-ro !exec)
+  (let* ((lib (sh/path-join root "lib"))
+         (pe (sh/path-join dir "zq_effect_only.aln"))
+         (pt (sh/path-join dir "zq_type_only.aln"))
+         (pm (sh/path-join dir "zq_module_effect.aln"))
+         (_ (write-file pe "(def zq-eff ((n i64)) -> i64 !io (progn (print \"x\") n))\n"))
+         (_ (write-file pt "(module zq_type_only\n  (def zq-ty (x) -> i64 (fx+ x 1)))\n"))
+         (_ (write-file pm (cat "(module zq_module_effect\n"
+                                (effect-control-defs (effect-control-names) 0 "") ")\n")))
+         (sc (strict-check root alien-bin pe))
+         (e-loose (sh/exec-cmd (list alien-bin "--no-macro-cache" "--strict-types"
+                                     "--check-only" "--lib-dir" lib "--file" pe) ""))
+         (t-loose (sh/exec-cmd (list alien-bin "--no-macro-cache" "--caps" "none"
+                                     "--check-only" "--lib-dir" lib "--file" pt) "")))
+    (list
+      (ck "flag control: effect-only (!io) leaf rejected by --caps none, accepted without it"
+          (equal (list (car sc) (equal (cdr sc) "") (equal (cdr sc) (s/trim (cdr sc)))
+                       (fx= (at e-loose 0) 0))
+                 (list nil nil t t)))
+      (ck "flag control: type-only leaf rejected by --strict-types, accepted without it"
+          (equal (list (car (strict-check root alien-bin pt)) (fx= (at t-loose 0) 0))
+                 (list nil t)))
+      (ck "effect scan control: every declared effect in a module-wrapped leaf is flagged"
+          (equal (list (s/sort-strings (effects-of-text (read-src pm)))
+                       (effects-of-text (read-src pt)))
+                 (list (s/sort-strings (effect-control-names)) nil))))))
+
+;; Run Check 8: exact purity & closure bounds on the pure leaves plus leak probes, signature
+;; controls, shadow controls and strictness flag controls.
+(def- run-check8-leaf-boundaries ((root str) (alien-bin str) (cache0 (map str any)))
+    -> (list (pair str bool)) (!fs !fs-ro !exec)
+  (let ((pr (run-leaf-boundaries root alien-bin (leaf-boundary-specs) nil (map) cache0))
+        (tmp-dir (sh/mktemp-dir "alien-os-net-leaf")))
+    (if (null tmp-dir)
+      (append (at pr 0) (list (ck "negative leaf probes: create temp dir" nil)))
+      (let* ((lr (run-leaf-cases root tmp-dir (at pr 2) (leaf-probe-cases) nil (at pr 1)))
+             (sp (leaf-shadow-probe root (sh/path-join tmp-dir "shadow_leaf") (at lr 1)))
+             (rc (check8-runner-control alien-bin (sh/path-join tmp-dir "fake8")))
+             (flags (strict-flag-controls root alien-bin tmp-dir)))
+        (sh/rm-rf tmp-dir)
+        (append (at pr 0) (append (at lr 0) (cons (at sp 0) (cons rc flags))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 9. Entrypoint
 ;; ---------------------------------------------------------------------------
+
+;; Check 9 record: per-section record counts got must equal want.
+(def- ratchet-record ((got (list i64)) (want (list i64))) -> (pair str bool)
+  (ck-d "record counts of Checks 1-8 match" (equal got want)
+        (cat "got " (s/join-nonempty (any-to-strs got nil) " "))))
+
+;; Process exit code for a total failure count.
+(def- exit-code ((fails i64)) -> i64
+  (if (fx= fails 0) 0 1))
 
 ;; CLI entrypoint for the AlienNet modularity gate.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
@@ -857,24 +1996,39 @@
          (cwd0 (sh/cwd))
          (root (if (null cwd0) "." cwd0))
          (alien-bin (sh/path-join root "build/alien"))
-         (rs (list
-               (section "Check 1: profile import closures & fixtures"
-                        (run-check1-closures root (net-profile-specs) update-p nil))
-               (section "Check 2: pure component strictness & zero-os_sys"
-                        (run-check2-pure root alien-bin (net-pure-modules) nil))
-               (section "Check 3: Section 2.3 exact direct imports"
-                        (run-check3-direct root))
-               (section "Check 4: negative forbidden-import & purity fixtures"
-                        (run-check4-negative root alien-bin))
-               (section "Check 5: CRYPTO_HITS = 0 & live net_t2_host"
-                        (run-check5-crypto-and-t2 root alien-bin))
-               (section "Check 6: os_net_client application boundary"
-                        (run-check6-client-boundary root))
-               (section "Check 7: DAG acyclicity & T1/T1-HAL/T1-TLS 2-module leaf delta"
-                        (run-check7-dag-and-t1-delta root))))
+         (r1 (run-check1-closures root (net-profile-specs) update-p nil (map)))
+         (s1 (section "Check 1: profile import closures & fixtures" (at r1 0)))
+         (r2 (run-check2-pure root alien-bin (net-pure-modules) nil (at r1 1)))
+         (s2 (section "Check 2: pure component strictness & zero-os_sys" (at r2 0)))
+         (s3 (section "Check 3: Section 2.3 exact direct imports"
+                      (run-check3-direct root (net-direct-import-specs))))
+         (r4 (run-check4-negative root alien-bin (at r2 1)))
+         (s4 (section "Check 4: negative forbidden-import, fail-closed & purity fixtures"
+                      (at r4 0)))
+         (git-c (run-git-audit root))
+         (s5 (section "Check 5: CRYPTO_HITS = 0 & live net_t2_host"
+                      (append git-c
+                              (cons (prim-scan-record root) (t2-records root alien-bin)))))
+         (s6 (section "Check 6: os_net_client application boundary"
+                      (run-check6-client-boundary root)))
+         (s7 (section "Check 7: DAG acyclicity & T1/T1-HAL/T1-TLS 2-module leaf delta"
+                      (run-check7-dag-and-t1-delta root (at r4 1))))
+         (s8 (section "Check 8: pure leaf boundaries (x509_checked & db_mobile)"
+                      (run-check8-leaf-boundaries root alien-bin (at r4 1))))
+         (got (list (at s1 0) (at s2 0) (at s3 0) (at s4 0) (fx- (at s5 0) (length git-c))
+                    (at s6 0) (at s7 0) (at s8 0)))
+         (want (list (fx* 4 (length (net-profile-specs))) (fx* 3 (length (net-pure-modules)))
+                     (fx+ 1 (length (net-direct-import-specs))) 147 3 2 7 20))
+         (s9 (section "Check 9: per-section record-count ratchet"
+                      (list (ratchet-record got want))))
+         (rs (list s1 s2 s3 s4 s5 s6 s7 s8 s9))
          (total (sum-at rs 0 0))
          (fails (sum-at rs 1 0)))
     (print (cat "OS_NET_MODULARITY_CHECKS=" (str total) " FAILURES=" (str fails)))
-    (if (fx= fails 0)
-      (progn (print (cat "[PASS] run_os_net_modularity_test: " (str total) " checks")) 0)
-      (progn (print-err (cat "[FAIL] run_os_net_modularity_test: " (str fails) " of " (str total) " checks failed")) 1))))
+    (if (fx= (exit-code fails) 0)
+      (print (cat "[PASS] run_os_net_modularity_test: " (str total) " checks"))
+      (print-err (cat "[FAIL] run_os_net_modularity_test: " (str fails) " of " (str total)
+                      " checks failed")))
+    (if (fx= (exit-code 1) 1)
+      (exit-code fails)
+      (error "exit-code reports failures as success"))))
