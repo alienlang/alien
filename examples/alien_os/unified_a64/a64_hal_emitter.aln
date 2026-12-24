@@ -457,33 +457,14 @@
     (write-file (cat work "/a64_os_keys.bin") bin)
     (cons (cat head (cdr a64-r)) (cat head (cdr x64-r)))))
 
-;; Compiles host/unit mock leaves (a64_mock_leaves.aln) for x86-64 ONLY (never linked into Tier-2 AArch64 EL1),
-;; verifying --strict-unpriv MIR on BOTH AArch64 and x86-64 before returning x86-64 assembly directives.
-(def xa-a64-mock-x64-emit (work) (!fs-rw !exec !io !try)
-  (let* ((src (parse-lisp (read-file "examples/alien_os/unified_a64/a64_mock_leaves.aln")))
-         (rt (xa-air-rt-s-expand-mod src))
-         (names (xa-hal-names rt nil))
-         (a-dump (cat work "/os_mock.a64.airdump"))
-         (x-dump (cat work "/os_mock.x64.airdump"))
-         (x-m0 (xa-os-s-lower-and-verify rt "x86-64"))
-         (x-opt (xa-air-opt-l-mod x-m0))
-         (x-lm (if (xa-air-err-p x-opt) (error (cdr x-opt)) (cdr x-opt)))
-         (x-res (xa-be-x64-compile-mod-opts x-lm (xa-os-s-build-labels rt (map)) (xa-cmod-new) nil t))
-         (x-irs (if (xa-air-err-p x-res) (error (cdr x-res)) (nth 0 (cdr x-res))))
-         (x-ir (xa-os-s-flatten x-irs nil))
-         (x-trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
-         (x-core (xa-emit-elf-core (append '((0 "_start")) x-ir x-trap) nil 0))
-         (x-tbl (nth 4 x-core))
-         (x-base (xa-lbl-get-val "_start" x-tbl))
-         (x-sz (nth 2 x-core)))
-    (xa-dump-air-a64-s-mir-to src a-dump)
-    (write-file x-dump (xa-hal-x64-aux-mir-dump x-irs rt))
-    (xa-hal-verify-strict-unpriv a-dump "mock-aarch64")
-    (xa-hal-verify-strict-unpriv x-dump "mock-x86-64")
-    (xa-write-elf-raw (cat work "/x64_os_mock_leaves.elf") (cons (nth 1 x-core) (car x-core)))
-    (xa-hal-x64-asm-syms names "x64_os_mock_leaves" x-tbl x-base x-sz
-      (cat ".balign 16\nx64_os_mock_leaves:\n"
-           ".incbin \"x64_os_mock_leaves.elf\"," (str (- x-base 4194304)) "," (str x-sz) "\n"))))
+;; Check the exact host composition on both targets. Only x86-64 links the mock ICC implementation.
+(def- xa-hal-host-routines (work unpriv dispatch) (!fs-rw !exec !io !try)
+  (let* ((mock (parse-lisp (read-file "examples/alien_os/unified_a64/a64_mock_leaves.aln")))
+         (src (append unpriv mock dispatch))
+         (dump (cat work "/os_mock.a64.airdump")))
+    (xa-dump-air-a64-s-mir-to src dump)
+    (xa-hal-verify-strict-unpriv dump "mock-aarch64")
+    (xa-air-rt-s-expand-mod src)))
 
 ;; Appends assembly lines of one kcore function into !strbuf sb in O(n) time.
 (def- xa-hal-kcore-lines (lines sb)
@@ -546,8 +527,8 @@
 ;; Weak external declarations for x86-64 host-only kcore references so standalone x64_hal_runner links cleanly.
 (def- xa-hal-x64-kcore-weak-hdr ()
   (cat ".section .text,\"ax\",@progbits\n"
-       ".weak a64_idle_el1_trampoline,a64_vio_hal_act,a64_gic_hal_act,a64_mmu_pte_act,"
-       "a64_host_blk_xfer,a64_host_event,a64_s1_cap_act,elf_hdr_check_a64,a64_enter_el0,"
+       ".weak cap_mldsa65_verify,a64_mmu_pte_act,"
+       "a64_host_blk_xfer,a64_host_event,a64_s1_cap_act,elf_hdr_check_a64,"
        "a64_el1_wfe_halt,a64_el1_psci_system_off\n"))
 
 ;; Reads a64_kcore_spec.aln + a64_kcore2_spec.aln and returns (a64-kcore-asm . x64-kcore-asm).
@@ -562,8 +543,8 @@
                   (strbuf-push-str! (strbuf-new 8192) (xa-hal-x64-kcore-weak-hdr)))))
     (cons a64-s x64-s)))
 
-;; Compiles the 8 unpriv leaves for x86-64 and emits x64_hal_leaves.elf, x64_hal_leaves.S, and MIR dump.
-(def xa-a64-hal-emit-x64-unpriv (work unpriv-routines unpriv-names x64-aux-asm x64-mock-asm x64-kcore-asm x64-keys-asm) !fs-rw
+;; Compile the eight unprivileged HAL leaves, mock ICC and both dispatchers as a single verified module.
+(def xa-a64-hal-emit-x64-unpriv (work unpriv-routines unpriv-names x64-aux-asm x64-kcore-asm x64-keys-asm) (!fs-rw !exec)
   (let* ((x64-m0 (xa-os-s-lower-and-verify unpriv-routines "x86-64"))
          (x64-opt (xa-air-opt-l-mod x64-m0))
          (x64-lm (if (xa-air-err-p x64-opt) (error (cdr x64-opt)) (cdr x64-opt)))
@@ -579,13 +560,13 @@
     (write-file (cat work "/hal_unpriv.x64.airdump")
       (cat "(xa-air-mir-dump \"alien-s-x64-hal-a64\" nil nil\n"
            (str (xa-hal-x64-mir-fns x64-irs (xa-hal-name-set unpriv-routines (map)) nil)) ")\n"))
+    (xa-hal-verify-strict-unpriv (cat work "/hal_unpriv.x64.airdump") "host-x86-64")
     (xa-write-elf-raw (cat work "/x64_hal_leaves.elf") (cons (nth 1 x64-core) (car x64-core)))
     (write-file (cat work "/x64_hal_leaves.S")
       (cat (xa-hal-x64-asm-syms unpriv-names "x64_hal_leaves" x64-tbl x64-base x64-size
              (cat ".section .text,\"ax\",@progbits\nx64_hal_leaves:\n"
                   ".incbin \"x64_hal_leaves.elf\"," (str (- x64-base 4194304)) "," (str x64-size) "\n"))
            x64-aux-asm
-           x64-mock-asm
            x64-kcore-asm
            x64-keys-asm
            ".section .note.GNU-stack,\"\",@progbits\n"))))
@@ -595,7 +576,8 @@
 (def xa-a64-hal-emit-all (work) (!fs-rw !exec !io !try)
   (let* ((unpriv-src (xa-a64-hal-unpriv-src))
          (priv-src (xa-a64-hal-priv-src))
-         (all-src (xa-a64-hal-all-src))
+         (dispatch (parse-lisp (read-file "examples/alien_os/unified_a64/a64_hal_dispatch.aln")))
+         (all-src (append (xa-a64-hal-all-src) dispatch))
          (unpriv-rt (xa-air-rt-s-expand-mod unpriv-src))
          (all-rt (xa-air-rt-s-expand-mod all-src))
          (unpriv-names (xa-hal-names unpriv-rt nil))
@@ -608,26 +590,33 @@
          (a-lm (xa-os-s-lower-and-verify all-rt "aarch64"))
          (a-opt (xa-air-opt-l-mod a-lm))
          (a-m (if (xa-air-err-p a-opt) (error (cdr a-opt)) (cdr a-opt)))
-         (a-res (xa-be-a64-compile-mod-opts a-m (xa-os-s-build-labels all-rt (map)) (xa-cmod-new) nil t))
-         (a-irs (if (xa-air-err-p a-res) (error (cdr a-res)) (xa-be-a64-neon-cat-irs (nth 0 (cdr a-res)) nil)))
+         ;; Use the same packed per-function layout as the live runner, not module call-target
+         ;; padding. Bind the MIR dump to these exact instructions, including the dispatch BLs.
+         (compiled (xa-hal-a64-aux-compile-loop (xa-air-mod-funcs a-m) (xa-os-s-build-labels all-rt (map))
+                     (xa-be-x64-build-data-map-loop (xa-air-mod-data a-m) (map)) (xa-cmod-new)
+                     (xa-air-ra-target-a64) nil (cons "(\n" nil) (map)))
+         (a-irs (car compiled))
          (oob-run (xa-hal-oob-runner-forms))
          (oob-el1 (xa-hal-oob-freestanding-forms))
          (ref-stub '((lbl "_start") (ret) (ret) (ret) (ret)))
          (runner-elf (xa-hal-emit-2seg-elf (xa-append-fast (xa-hal-runner-start-forms) (xa-append-fast oob-run u-irs))))
          (t2-elf (xa-hal-emit-2seg-elf (xa-append-fast ref-stub (xa-append-fast oob-el1 a-irs))))
-         (ref-elf (xa-hal-emit-2seg-elf (xa-append-fast '((lbl "_start") (nop) (ret)) (xa-append-fast oob-el1 a-irs))))
+         ;; Shift the reference by 32 bytes, preserving call-target alignment and OOB branch distances.
+         (ref-prefix '((lbl "_start") (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (ret)))
+         (ref-elf (xa-hal-emit-2seg-elf (xa-append-fast ref-prefix (xa-append-fast oob-el1 a-irs))))
          (oob-va (xa-be-a64-lookup-lbl "rt_prim_oob" (nth 1 t2-elf) t))
          (oob-off (- oob-va 4194304))
          (t2-sz (nth 2 t2-elf))
          (aux-asm (xa-a64-os-aux-emit work))
-         (mock-x64-asm (xa-a64-mock-x64-emit work))
+         (host-rt (xa-hal-host-routines work unpriv-src dispatch))
          (kcore-asm (xa-hal-emit-kcore))
          (keys-asm (xa-hal-emit-keys-rodata work)))
     (xa-dump-air-a64-s-mir-to unpriv-src (cat work "/hal_unpriv.a64.airdump"))
     (xa-dump-air-a64-s-mir-to priv-src (cat work "/hal_priv.a64.airdump"))
     (xa-hal-dump-priv-each work priv-src)
-    (xa-dump-air-a64-s-mir-to all-src (cat work "/hal_all.a64.airdump"))
-    (xa-a64-hal-emit-x64-unpriv work unpriv-rt unpriv-names (cdr aux-asm) mock-x64-asm (cdr kcore-asm) (cdr keys-asm))
+    (write-file (cat work "/hal_all.a64.airdump")
+      (cat (xa-be-a64-mir-dump-head "a64-alien-s" nil a-m) (nth 1 compiled) ")\n"))
+    (xa-a64-hal-emit-x64-unpriv work host-rt (xa-hal-names host-rt nil) (cdr aux-asm) (cdr kcore-asm) (cdr keys-asm))
     (xa-write-elf-raw (cat work "/a64_hal_runner") (cons (nth 2 runner-elf) (nth 0 runner-elf)))
     (xa-write-elf-raw (cat work "/a64_hal_leaves.elf") (cons t2-sz (nth 0 t2-elf)))
     (xa-write-elf-raw (cat work "/a64_hal_ref.elf") (cons (nth 2 ref-elf) (nth 0 ref-elf)))

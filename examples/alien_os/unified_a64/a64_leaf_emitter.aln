@@ -236,10 +236,10 @@
         (xa-a64-check-provenance-loop (cdr names) elf-b elf-lbls ref-b ref-lbls mir-str vbase
           (cat acc name " " mir-hex " " obj-hex " " elf-hex " BYTE_EQ=" eq-flag "\n"))))))
 
-;; Emits Tier-2 production AArch64 leaf set (64 Class (a)+(c) leaves, excluding Class (b) elf_hdr_check),
-;; freestanding a64_tier2_leaves.S, --strict-unpriv MIR dump, and byte-for-byte provenance receipt.
+;; Emit the 64 production leaves and two dispatchers, strict MIR and byte-for-byte provenance.
 (def xa-a64-emit-tier2 (work) (!fs-rw !io !try)
-  (let* ((t2-src (xa-a64-tier2-leaves-src))
+  (let* ((t2-src (append (xa-a64-tier2-leaves-src)
+                         (parse-lisp (read-file "examples/alien_os/unified_a64/a64_cap_dispatch.aln"))))
          (t2-rt (xa-air-rt-s-expand-mod t2-src))
          (t2-names (xa-capstone-names t2-rt nil))
          (t2-lm (xa-os-s-lower-and-verify t2-rt "aarch64"))
@@ -272,7 +272,7 @@
         (read-file (cat work "/tier2_leaves.a64.airdump")) 4194304 ""))
     "ok"))
 
-;; Compiles all 65 Tier-1 leaves (x86-64 + AArch64) and 64 Tier-2 leaves (excluding Class (b) elf_hdr_check),
+;; Compile 65 Tier-1 leaves, plus dispatchers for the host and Tier-2 (excluding Class (b) elf_hdr_check),
 ;; dumps MIR for --strict-unpriv, emits runners + Tier-2 object, and verifies byte-for-byte AArch64 provenance.
 (def xa-a64-emit-all (work) (!fs-rw !io !try)
   (let* ((leaf-src (xa-a64-tier1-leaves-src))
@@ -288,8 +288,11 @@
          (runner-elf (xa-a64-emit-2seg-elf (xa-append-fast start-nfs (xa-append-fast oob-nfs cat-lirs))))
          (ref-stub '((lbl "_start") (ret) (ret) (ret) (ret)))
          (ref-elf (xa-a64-emit-2seg-elf (xa-append-fast ref-stub (xa-append-fast oob-nfs cat-lirs))))
-         (x64-lm (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify leaf-routines "x86-64") 64))))
-         (x64-lbls (xa-os-s-build-labels leaf-routines (map)))
+         ;; The host kernel links the real dispatch; the Tier-1 runner ABI and vectors stay unchanged.
+         (host-rt (xa-air-rt-s-expand-mod
+                    (append leaf-src (parse-lisp (read-file "examples/alien_os/unified_a64/a64_cap_dispatch.aln")))))
+         (x64-lm (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify host-rt "x86-64") 64))))
+         (x64-lbls (xa-os-s-build-labels host-rt (map)))
          (x64-lres (xa-be-x64-compile-mod-opts x64-lm x64-lbls (xa-cmod-new) nil t))
          (x64-ir (if (xa-air-err-p x64-lres) (error (cdr x64-lres)) (xa-os-kvm-flatten (nth 0 (cdr x64-lres)) t nil)))
          (x64-trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
@@ -298,7 +301,7 @@
          (x64-base (xa-lbl-get-val "_start" x64-tbl))
          (x64-size (nth 2 x64-core)))
     (xa-dump-air-a64-s-mir-to leaf-src (cat work "/leaves.a64.airdump"))
-    (write-file (cat work "/leaves.x64.airdump") (xa-sn-mir-dump (nth 0 (cdr x64-lres)) leaf-routines))
+    (write-file (cat work "/leaves.x64.airdump") (xa-sn-mir-dump (nth 0 (cdr x64-lres)) host-rt))
     (xa-write-elf-raw (cat work "/a64_leaf_runner") (cons (nth 2 runner-elf) (nth 0 runner-elf)))
     (xa-write-elf-raw (cat work "/a64_ref_leaves.elf") (cons (nth 2 ref-elf) (nth 0 ref-elf)))
     (write-file (cat work "/a64_provenance.txt")
@@ -308,7 +311,7 @@
         (read-file (cat work "/leaves.a64.airdump")) 4194304 ""))
     (xa-write-elf-raw (cat work "/x64_leaves.elf") (cons (nth 1 x64-core) (car x64-core)))
     (write-file (cat work "/x64_leaves.S")
-      (xa-capstone-asm-symbols leaf-names "x64_leaves" x64-tbl x64-base x64-size
+      (xa-capstone-asm-symbols (xa-capstone-names host-rt nil) "x64_leaves" x64-tbl x64-base x64-size
         (cat ".section .text,\"ax\",@progbits\nx64_leaves:\n"
              ".incbin \"x64_leaves.elf\"," (str (- x64-base 4194304)) "," (str x64-size) "\n"
              ".section .note.GNU-stack,\"\",@progbits\n")))

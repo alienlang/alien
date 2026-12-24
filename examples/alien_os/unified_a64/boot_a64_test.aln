@@ -1,0 +1,63 @@
+;;; Append to boot_a64.aln for qemu-aarch64 only. Build with the boot flags plus
+;;; --allow-syscall, link with ld.lld -static -e boot_test, expect exit status 0.
+
+;; Populate the entire table with poison, reject malformed layouts without writing,
+;; then build a small image: two text pages, one RO page, data, tables and four stacks.
+(def- check_boot_tables () -> i64
+  (slice-memset! g_boot_pt 0 255 (len g_boot_pt))
+  (if (or (= (call-leaf boot_build_tables 0x40004000 0x40002001 0x40003000 0x40024000 g_boot_pt) 0)
+          (= (call-leaf boot_build_tables 0x40004000 0x40004000 0x40003000 0x40024000 g_boot_pt) 0)
+          (= (call-leaf boot_build_tables 0x40004000 0x40002000 0x40003000 0x41001000 g_boot_pt) 0)
+          (!= (load-u64 g_boot_pt 0) -1))
+    (return 1))
+  (if (!= (call-leaf boot_build_tables 0x40004000 0x40002000 0x40003000 0x40024000 g_boot_pt) 0)
+    (return 2))
+  (if (or (!= (load-u64 g_boot_pt 0) 0x40005003)
+          (!= (load-u64 g_boot_pt 0x1000) 0x40006003)
+          (!= (load-u64 g_boot_pt 0x1008) 0x40007003))
+    (return 3))
+  (let ((i i64 0))
+    (while (< i 32)
+      (if (!= (load-u64 g_boot_pt (+ 0x2200 (* i 8))) (+ 0x0060000008000405 (* i 0x200000)))
+        (return 4))
+      (set! i (+ i 1))))
+  (let ((i i64 0))
+    (while (< i 8)
+      (if (!= (load-u64 g_boot_pt (+ 0x3000 (* i 8))) (+ 0x40008003 (* i 4096))) (return 5))
+      (set! i (+ i 1))))
+  (if (or (!= (load-u64 g_boot_pt 0x30f8) 0x40010003)
+          (!= (load-u64 g_boot_pt 0xcff8) 0x0060000043fff783)
+          (!= (load-u64 g_boot_pt 0x3100) 0x0060000044000609)
+          (!= (load-u64 g_boot_pt 0x3108) 0x0060000044200609))
+    (return 6))
+  (if (or (!= (load-u64 g_boot_pt 0xd000) 0x40012003)
+          (!= (load-u64 g_boot_pt 0xe008) 0x40013003)
+          (!= (load-u64 g_boot_pt 0xf000) 0x0040000040000781))
+    (return 7))
+  (if (or (!= (load-u64 g_boot_pt 0x4000) 0x0040000040000783)
+          (!= (load-u64 g_boot_pt 0x4008) 0x0040000040001783)
+          (!= (load-u64 g_boot_pt 0x4010) 0x0060000040002783))
+    (return 8))
+  (let ((i i64 3))
+    (while (< i 36)
+      (if (!= (load-u64 g_boot_pt (+ 0x4000 (* i 8))) (+ 0x0060000040000703 (* i 4096)))
+        (return 9))
+      (set! i (+ i 1))))
+  ;; Every other slot, including all holes and all other identity entries, must be zero.
+  (let ((off i64 0) (count i64 0))
+    (while (< off (len g_boot_pt))
+      (if (!= (load-u64 g_boot_pt off) 0) (set! count (+ count 1)))
+      (set! off (+ off 8)))
+    (if (!= count 86) (return 10)))
+  ;; Empty rodata and last legal L3 page, directly adjacent to the boot-info table.
+  (if (or (!= (call-leaf boot_build_tables 0x40fe0000 0x40001000 0x40001000 0x41000000 g_boot_pt) 0)
+          (!= (load-u64 g_boot_pt 0x4008) 0x0060000040001703)
+          (!= (load-u64 g_boot_pt 0xbff8) 0x0060000040fff703)
+          (!= (load-u64 g_boot_pt 0xc000) 0))
+    (return 11))
+  (return 0))
+
+;; The QEMU user-mode test harness implements Linux exit via SVC #0. Never linked into EL1.
+(def boot_test () -> i64
+  (let ((rc i64 (call-leaf check_boot_tables)))
+    (return (a64-svc0 93 rc 0 0 0))))

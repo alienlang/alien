@@ -1,0 +1,379 @@
+#!/usr/bin/env alien-run
+;;; Run from the repo root before building either unified AArch64 image. Check the
+;;; emitters' S-expressions and entry/linker inputs, not generated files or host layouts.
+
+(import os.hal_gic :as gic)
+(import str :as s)
+
+;; A failed build lock must terminate alien-run, even when the caller ignores stdout.
+(def- need ((ok bool) (what str)) -> bool
+  (if ok t (error (cat "FAIL a64_abi: " what))))
+
+;; Natural AArch64 alignment, including the tail padding used by array strides.
+(def- align-up ((n i64) (a i64)) -> i64
+  (requires (and (>= n 0) (> a 0)))
+  (+ n (mod (- a (mod n a)) a)))
+
+;; Each field is (name pinned-offset element-width-or-record [count]). All nested
+;; records here have 8-byte alignment. Keep computed offsets for the leaf checks.
+(def- fields (env record fs (pos i64))
+  (if (null fs) (put env record (align-up pos 8))
+    (let* ((f (car fs)) (ty (nth 2 f)) (width (if (symbolp ty) (get env ty) ty))
+           (count (if (= (len f) 3) 1 (nth 3 f)))
+           (off (align-up pos (if (symbolp ty) 8 width)))
+           (key (sym (cat (str record) "." (str (car f))))))
+      (need (and (= off (nth 1 f)) (not (has env key))) (cat (str key) " at " (str off)))
+      (fields (put env key off) record (cdr fs) (+ off (* width count))))))
+
+;; Check each published size separately so parent padding cannot hide a child change.
+(def- records (env specs)
+  (if (null specs) env
+    (let* ((row (car specs)) (name (car row)) (next (fields env name (cddr row) 0)))
+      (need (= (get next name) (nth 1 row)) (cat (str name) " size " (str (get next name))))
+      (records next (cdr specs)))))
+
+;; Shared kernel, trap, IPC and domain records. The gap after mapped_pages is implicit.
+(def- kernel-layouts ()
+  '((:ks 208 (sched 0 8) (permit 8 8) (frame 16 8) (vio-lock 24 8)
+      (health 32 8) (dirty 40 8) (next-gen 48 8) (boot-flags 56 8)
+      (snapshot-valid 64 8) (quarantined 72 8) (topology 80 8) (busy 88 8)
+      (floor-seq 96 8) (svn 104 8) (candidates 112 8) (gic-ready 120 8)
+      (cpu 128 8) (blocked 136 8) (resets 144 8) (inject 152 8) (mmio-count 160 8)
+      (valid 168 8) (mirror 176 8) (seq 184 8) (version 192 8) (reserved 200 8))
+    (:boot 56 (magic 0 1 8) (version 8 4) (flags 16 8) (sha 24 1 32))
+    (:trap 272 (x 0 8 31) (sp 248 8) (elr 256 8) (spsr 264 8))
+    (:fault 32 (occurred 0 4) (cpu 4 4) (esr 8 8) (far 16 8) (elr 24 8))
+    (:pc 24 (slot 0 4) (dying 4 4) (gen 8 8) (syscall 16 4))
+    (:cap 24 (valid 0 4) (type 4 4) (perms 8 4) (owner 16 8))
+    (:ipc 24 (msg 0 8) (src 8 8) (move 16 1))
+    (:dom 1304 (used 0 4) (state 4 4) (id 8 4) (critical 12 4) (closed 16 4)
+      (quarantined 20 4) (inflight 24 4) (reserved 28 4) (ready 32 4) (snap 36 4)
+      (asid 40 2) (mapped-pages 42 2) (gen 48 8) (mask 56 8) (ttbr0 64 8)
+      (entry 72 8) (stack 80 8) (l3 88 8) (move-state 96 4 8) (move-owner 128 8 8)
+      (move-pa 192 8 8) (move-va 256 8 8) (head 320 4) (count 324 4) (queue 328 :ipc 8)
+      (reply-valid 520 1 16) (replies 536 :ipc 16) (caps 920 :cap 16))))
+
+;; Boot workspaces, action buffers and device arrays shared by both architectures.
+(def- io-layouts ()
+  '((:snap 262160 (valid 0 4) (id 4 4) (length 8 8) (elf 16 1 262144))
+    (:floor 24 (valid 0 4) (mirror 4 4) (seq 8 8) (version 16 8))
+    (:ctx 1288 (sec0 0 1 512) (meta 512 8 5) (cmd 552 8 24) (sec8 744 1 512)
+      (floor 1256 :floor) (pad 1280 8))
+    (:s1 415936 (base 0 :ctx) (bi 1288 :boot) (hash 1344 1 32) (cid 1376 1 32)
+      (chk 1408 8 2) (ba 1424 8 22) (fst 1600 8 16) (bst 1728 8 32) (io 1984 8 8)
+      (mk 2048 8 6) (sig 2096 8 528) (chunk 6320 1 4096) (cids 10416 1 2048)
+      (scratch 12464 1 8192) (aosc 20656 1 8192) (aosu 28848 1 65544)
+      (sigbuf 94392 1 55296) (verify 149688 1 266248))
+    (:kio 2560 (sub 0 8 10) (hdr 80 8 8) (ctl 144 8 5) (scrub 184 8 256) (sv 2232 8 41))
+    (:mmu 64 (op 0 8) (fsm 8 8) (va 16 8) (asid 24 8) (arg0 32 8) (arg1 40 8)
+      (ret 48 8) (pte 56 8))
+    (:slot 48 (base 0 8) (intid 8 4) (device 12 4) (owner 16 4) (quarantine 20 4)
+      (gen 24 8) (dma 32 8) (dma-gen 40 8))
+    (:cand 16 (base 0 8) (intid 8 4) (bound 12 4))
+    (:ring 24 (ready 0 4) (handoff 4 4) (avail 8 2) (used 10 2) (dma 16 8))
+    (:vio 4376 (bounce 0 1 4096) (slots 4096 :slot 3) (rings 4240 :ring 3) (cands 4312 :cand 4))
+    (:vio-io 320 (sub 0 8 8) (op 64 8) (res 72 8) (arg 80 8 5) (fsm 120 8)
+      (host 128 8) (saved 136 8 23))))
+
+;; Parse the build inputs, dropping only the script interpreter line where present.
+(def- source ((file str)) !fs-ro
+  (let ((text (read-file (cat "examples/alien_os/unified_a64/" file ".aln"))))
+    (parse-lisp (if (string-eq-at text 0 "#!") (sub text (string-find text "\n" 0) (len text)) text))))
+
+;; Index top-level definitions or emitter entries by name within a single scope.
+(def- index-forms (xs tag acc)
+  (if (null xs) acc
+    (let ((f (car xs)))
+      (if (and (pairp f) (equal (car f) tag))
+        (let ((key (nth 1 f)))
+          (need (not (has acc key)) (cat "duplicate " (str key)))
+          (index-forms (cdr xs) tag (put acc key (cddr f))))
+        (index-forms (cdr xs) tag acc)))))
+
+;; Expand only ABI placeholders, leaving ordinary Typed Alien-S syntax intact.
+(def- resolve (env x)
+  (cond ((pairp x) (cons (resolve env (car x)) (resolve env (cdr x))))
+        ((and (symbolp x) (has env x)) (get env x))
+        (t x)))
+
+;; Match complete subexpressions within the named consumer, never printed substrings.
+(def- contains-form (xs wanted) -> bool
+  (and (pairp xs) (or (equal (car xs) wanted)
+                      (and (pairp (car xs)) (contains-form (car xs) wanted))
+                      (contains-form (cdr xs) wanted))))
+
+;; Require all accesses, including the width and addressing expression, at their use site.
+(def- check-uses (body name uses) -> bool
+  (if (null uses) t
+    (and (need (contains-form body (car uses)) (cat (str name) " missing " (str (car uses))))
+         (check-uses body name (cdr uses)))))
+
+;; Scope the checks to the actual definitions used for the build.
+(def- check-defs (defs env rows) -> bool
+  (if (null rows) t
+    (let* ((row (car rows)) (name (car row)))
+      (and (check-uses (get-or defs name nil) name (resolve env (cdr row)))
+           (check-defs defs env (cdr rows))))))
+
+;; Lock allocation strides, domain operations, IPC identity packing and EL0 bounds.
+(def- check-ipc (e) -> bool !fs-ro
+  (check-defs (index-forms (source "a64_os_ipc_leaves") 'def (map)) e
+    '((aos_a64_kstate_op (< (len ks) :ks) (atomic-xadd-u64! ks :ks.next-gen 1)
+        (u>= cur :gen-limit) (call-leaf aos_a64_lock ks :ks.frame)
+        (call-leaf aos_a64_lock ks :ks.permit) (call-leaf aos_a64_lock ks :ks.sched))
+      (aos_a64_cut1_end_locked (< (len doms) :dom-bytes) (* slot :dom) (>= slot :nd)
+        (put-u32! doms (+ b :dom.closed) 1) (atomic-load-acq-u64 ks :ks.health)
+        (atomic-store-rel-u64! ks :ks.dirty 1))
+      (aos_a64_el1_fatal_record (< (len fi) :fault) (atomic-load-acq-u64 fi :fault.occurred)
+        (shl cpu :cpu-shift) (put-u64! fi :fault.esr (load-u64 args 8))
+        (put-u64! fi :fault.far (load-u64 args 16)) (put-u64! fi :fault.elr (load-u64 args 24)))
+      (aos_a64_reset_percpu (< (len pc) :pc-bytes) (< c :cpus) (* c :pc) (put-u32! pc b :nd)
+        (put-u32! pc (+ b :pc.dying) 0) (put-u64! pc (+ b :pc.gen) 0) (put-u64! pc (+ b :pc.syscall) 0))
+      (aos_a64_dom_init_record (< (len dom) :dom) (put-u32! dom :dom.state 1)
+        (put-u32! dom :dom.id dom_id) (put-u32! dom :dom.critical (load-u64 args 8))
+        (put-u64! dom :dom.gen dom_gen) (put-u64! dom :dom.entry (load-u64 args 56))
+        (put-u64! dom :dom.stack (load-u64 args 64)) (put-u64! dom :dom.l3 (load-u64 args 72)))
+      (aos_a64_reap_begin (load-u64 dom :dom.mask) (load-u32 dom :dom.inflight))
+      (aos_a64_all_crit_ready (load-u32 doms (+ base :dom.ready)))
+      (aos_a64_ipc_recv_step (load-u32 caller (+ :dom.move-state (* ms 4)))
+        (load-u64 caller (+ :dom.move-pa (* ms 8))) (load-u64 caller (+ :dom.move-va (* ms 8))))
+      (aos_a64_ipc_dequeue (< (len out_ent) :ipc) (load-u32 caller :dom.head)
+        (+ :dom.queue (* (bit-and head 7) :ipc)) (at caller (+ :dom.reply-valid s))
+        (+ :dom.replies (* s :ipc)))
+      (aos_a64_cap_permit_check (+ :dom.caps (* cap_handle :cap)))
+      (aos_a64_dom_id_allowed (= dom_id :nic))
+      (aos_a64_ipc_send_pre (> cdom :dom-mask) (> dgen :max-gen))
+      (aos_a64_ipc_send_post (bit-or (bit-and cdom :dom-mask) (shl cgen :gen-shift)))
+      (aos_a64_ipc_check_send_args (< page_va :heap) (>= page_va :heap-end))
+      (aos_a64_mmu_va_to_l3_idx (< va :user) (>= va :user-end) (bit-and va :page-mask))
+      (aos_a64_mmu_init_tables (< (len pt_pool) :pt-bytes) (* slot :pt-stride)))))
+
+;; Validate the snapshot, floor and ELF producer/consumer pairs and packed (length,offset) slices.
+(def- check-stage (e) -> bool !fs-ro
+  (check-defs (index-forms (source "a64_os_stage1_leaves") 'def (map)) e
+    '((aos_a64_boot_info_check (< (len bi) :boot) (load-u64 bi :boot.magic)
+        (load-u32 bi :boot.version) (load-u64 bi :boot.flags))
+      (aos_a64_s1_check_entry (put-u64! ks :ks.boot-flags (load-u64 bi :boot.flags)))
+      (aos_a64_snap_store (< (len snaps) :snap-bytes) (> n :elf-max) (< s :snaps) (* s :snap)
+        (put-u32! snaps base 1) (put-u32! snaps (+ base :snap.id) dom_id)
+        (put-u64! snaps (+ base :snap.length) n) (+ (+ base :snap.elf) i))
+      (aos_a64_spawn_prep_pages (< (len pool) :ram-stride) (< entry :user) (>= entry :elf-end)
+        (if (< h 2) (+ :heap (* h :page)) :stack))
+      (aos_a64_floor_load_ks (< (len flr) :floor) (load-u64 flr :floor.seq)
+        (put-u64! ks :ks.valid (load-u32 flr :floor.valid)) (put-u64! ks :ks.mirror (load-u32 flr :floor.mirror))
+        (put-u64! ks :ks.seq seq) (put-u64! ks :ks.version (load-u64 flr :floor.version))
+        (atomic-store-rel-u64! ks :ks.floor-seq seq))
+      (aos_a64_floor_adv_begin (atomic-cas-u64! ks :ks.busy 0 1) (load-u64 ks :ks.svn))))
+  (check-defs (index-forms (source "a64_cap_dispatch") 'def (map)) e
+    '((a64_s1_cap_act (< (len s1) :ctx) (!= (len s1) :s1) (load-u64 s1 :cmd-a)
+        (!= (len workspace) 8192) (slice-sub aosc s1 :s1.aosc 8192) (slice-sub stmt s1 :stmt 40)
+        (slice-sub ba s1 :s1.ba 144))))
+  (check-defs (index-forms (source "a64_os_s1_orch_leaves") 'def (map)) e
+    '((aos_a64_s1_orch_step (< (len s1) :s1))
+      (aos_a64_s1_floor_adv_step (put-u64! s1 :ctx.meta 0))
+      (aos_a64_s1_floor_read_step (< (len s1) :ctx) (bit-or :ctx.sec8 (shl 512 32))
+        (bit-or :ctx.floor (shl :floor 32)))
+      (aos_a64_s1_hpq_step (put-u64! s1 :s1.sig 0) (call-leaf aos_a64_s1_copy_in s1 :stmt :s1.hash 32))
+      (aos_a64_s1_phase_ab (bit-or :s1.bi (shl :boot 32)) (bit-or :s1.chk (shl 16 32))
+        (bit-or :s1.ba (shl 176 32)) (bit-or :s1.aosc (shl 8192 32)) (bit-or :bi-sha (shl 32 32)))
+      (aos_a64_s1_phase_c (bit-or :s1.cid (shl 32 32)) (bit-or :s1.bst (shl 256 32))
+        (bit-or :s1.verify (shl :verify-len 32)) (atomic-store-rel-u64! ks :ks.snapshot-valid 1))
+      (aos_a64_s1_io_sub (bit-or :s1.chunk (shl :page 32)) (bit-or :s1.io (shl 64 32)))
+      (aos_a64_s1_mk_sub (bit-or :s1.cids (shl 2048 32)) (bit-or :s1.mk (shl 48 32)))
+      (aos_a64_s1_call_fst (bit-or :s1.aosu (shl 65544 32)) (bit-or :s1.fst (shl 128 32)))
+      (aos_a64_s1_leaf3_plan (put-u64! plan 0 :s1.sigbuf)))))
+
+;; Connect stack record sizes and offsets to the privileged wrappers' Typed Alien-S peers.
+(def- check-actions (e) -> bool !fs-ro
+  (check-defs (index-forms (source "a64_os_kernel2_leaves") 'def (map)) e
+    '((aos_a64_kern_step (< (len kio) :kio) (load-u64 kio :kio.hdr))
+      (aos_a64_k_spawn_step (load-u64 kio :kio.sv) (load-u64 kio :kio.scrub))
+      (aos_a64_k_reap_step (load-u64 kio :kio.ctl)) (aos_a64_k_ram_off (* psl :ram-stride))))
+  (check-defs (index-forms (source "a64_os_mmu_leaves") 'def (map)) e
+    '((aos_a64_mmu_pte_step (< (len io) :mmu) (< (len l3) :page) (> asid :nd)
+        (load-u64 io :mmu.op) (load-u64 io :mmu.arg0) (load-u64 io :mmu.arg1)
+        (put-u64! io :mmu.ret idx) (put-u64! io :mmu.pte val))))
+  (check-defs (index-forms (source "a64_os_virtio_leaves") 'def (map)) e
+    '((aos_a64_vio_clear_state (< i 3) (+ :vio.slots (* i :slot)) (+ :vio.rings (* i :ring))
+        (put-u64! vio vb 0) (put-u32! vio (+ vb :slot.intid) 0)
+        (put-u32! vio (+ vb :slot.owner) (if (= i 2) :kernel :none))
+        (put-u32! vio (+ vb :slot.quarantine) 0) (put-u64! vio (+ vb :slot.gen) 0))
+      (aos_a64_vio_record_blk_cand (+ :vio.cands (* cnt :cand)) (put-u32! vio (+ off :cand.bound) 0))
+      (aos_a64_vio_ctl (atomic-load-acq-u64 ks :ks.quarantined) (atomic-load-acq-u64 ks :ks.topology)
+        (load-u64 ks :ks.candidates)) (aos_a64_gic_owner_op (atomic-load-acq-u64 ks :ks.gic-ready))))
+  (check-defs (index-forms (source "a64_hal_dispatch") 'def (map)) e
+    '((a64_vio_hal_act (!= (len slot) :stride) (!= (len args) :arg-bytes))
+      (a64_gic_hal_act (if (= act 1) (return (call-leaf hal_a64_gic_redist_wake regs a0))))))
+  (check-defs (index-forms (source "a64_os_virtio2_leaves") 'def (map)) e
+    '((aos_a64_v_act (put-u64! io :vio-io.arg a0))
+      (aos_a64_v_probe_step (load-u64 io :vio-io.fsm) (load-u64 io :vio-io.saved)
+        (u>= k :scan) (+ :mmio (* k :stride)))
+      (aos_a64_vio_orch_step (< (len io) :vio-io) (< (len vio) :vio) (load-u64 io :vio-io.op)
+        (put-u32! vio :blk-owner :none) (put-u32! vio :net-owner :none) (put-u32! vio :floor-owner :kernel)
+        (put-u64! vio :blk-dma :blk-pa) (put-u64! vio :net-dma :net-pa) (put-u64! vio :floor-dma :floor-pa)
+        (put-u64! vio :first-ring-dma :stage-pa) (put-u64! vio :last-ring-dma :floor-pa)))))
+
+;; Match adjacent directives or instructions, not individual constants elsewhere in the file.
+(def- prefix-p (xs ys) -> bool
+  (or (null ys) (and (pairp xs) (equal (car xs) (car ys)) (prefix-p (cdr xs) (cdr ys)))))
+
+;; Missing or changed storage and materialization sequences are fatal on either arch.
+(def- sequence-p (xs ys) -> bool
+  (and (pairp xs) (or (prefix-p xs ys) (sequence-p (cdr xs) ys))))
+
+;; Check both actual allocation and ELF symbol extent, including explicitly initialized data.
+(def- check-store (raw (arch str) (name str) (alignment i64) (size i64)) -> bool
+  (let* ((label (cat name ":")) (zero (cat ".zero " (str size)))
+         (payload (cond ((equal name "g_kstate")
+                         (list label ".quad 0, 0, 0, 0, 1, 0, 1, 1" ".zero 128" ".quad 1, 0"))
+                        ((equal name "g_idle_ttbr0_pg") (list label zero))
+                        (t (list (cat label " " zero)))))
+         (header (list (cat ".balign " (str alignment)) (cat ".globl " name)
+                       (cat ".type " name (if (equal arch "a64") ", %object" ", @object"))))
+         (extent (list (cat ".size " name ", " (str size)))))
+    (need (sequence-p raw (append header payload extent)) (cat arch " " name " expected " (str size) " bytes"))))
+
+;; Check each common store on target and host, plus host stand-ins for physical devices.
+(def- check-stores (raw (arch str) rows) -> bool
+  (if (null rows) t
+    (let ((r (car rows)))
+      (and (check-store raw arch (car r) (nth 1 r) (nth 2 r)) (check-stores raw arch (cdr rows))))))
+
+;; Render the halfword operands of MOVZ/MOVK from the address map.
+(def- hex16 ((n i64)) -> str
+  (s/bytes-to-hex (cat (bytes-byte (fxand 255 (fxshr n 8))) (bytes-byte (fxand 255 n)))))
+
+;; Validate the entry stub that produces the trap frame, including the paired x30/SP_EL0 save.
+(def- check-entry (e) -> bool !fs-ro
+  (let* ((dir "examples/alien_os/unified_a64/")
+         (entry (s/split-ws (read-file (cat dir "entry_a64.S"))))
+         (ld (s/split-ws (read-file (cat dir "linker_a64.ld"))))
+         (begin (cat ".macro SAVE_EL0_FRAME sub sp, sp, #" (str (get e ':trap))
+                     " stp x0, x1, [sp, #" (str (get e ':trap.x)) "]"))
+         (end (cat "mrs x9, sp_el0 stp x30, x9, [sp, #" (str (- (get e ':trap.sp) 8))
+                   "] mrs x10, elr_el1 mrs x11, spsr_el1 stp x10, x11, [sp, #" (str (get e ':trap.elr)) "] .endm")))
+    (need (and (sequence-p entry (s/split-ws begin)) (sequence-p entry (s/split-ws end))) "EL0 exception frame")
+    (need (sequence-p ld (s/split-ws "SECTIONS { . = 0xffff000040000000; __kernel_text_start = .;"))
+          "EL1 linker high-half VMA")))
+
+;; Cross-check the linker and both distributor call sites against the live HAL stride selector.
+(def- check-high-half (e a64) -> bool !fs-ro
+  (let* ((v3 (gic/GICR-STRIDE-128K)) (v4 (gic/GICR-STRIDE-256K))
+         (region (* (get e ':cpus) v4)) (init (get a64 "a64_gicv3_init"))
+         (dist '("movz x1, #0x0800, lsl #16" "movk x1, #0xffff, lsl #48" "mov x2, #4096"))
+         (redist (list "movz x1, #0x080a, lsl #16" "movk x1, #0xffff, lsl #48"
+                       (cat "movz x2, #0x" (s/bytes-to-hex (bytes-byte (/ region 65536))) ", lsl #16")
+                       "mov x4, #0" "bl a64_gic_hal_act")))
+    (need (and (= v3 131072) (= v4 262144) (= region 1048576)
+               (= (+ (get e ':bias) (get e ':ram)) -281473902968832)) "TTBR1 or GICR region")
+    (check-defs (index-forms (source "a64_elf_linker") 'def- (map)) e
+      '((link-a64-objs (va-bias (if is-el1 :bias 0)) (text-va (if is-el1 :kernel-va :user))
+          (fx> rw-end :elf-end))))
+    (check-defs (index-forms (source "a64_hal_leaves") 'def (map)) e
+      '((xa-a64-hal-unpriv-gic-src (stride i64 (if (!= (bit-and typer_lo :vlpis) 0) :v4 :v3))
+          (<= (+ frame :v3) (len gicr)) (> (+ frame stride) (len gicr)))))
+    (need (and (sequence-p init dist) (sequence-p (get a64 "a64_gicv3_bind_spi") dist)
+               (sequence-p init redist) (sequence-p (get a64 "a64_virtio_mmio_ptr")
+                                         '("mov x9, #0xffff000000000000" "orr x0, x0, x9")))
+          "GICD/GICR high-half addresses or VLPIS window")))
+
+;; Bind the physical boot page, trap return slots and stack slice lengths to the emitted calls.
+(def- check-wrappers (e a64) -> bool
+  (let ((boot (get e ':boot-pa)) (stage (get a64 "a64_s1_run")))
+    (need (sequence-p stage (list (cat "movz x9, #0x" (hex16 boot))
+                                  (cat "movk x9, #0x" (hex16 (fxshr boot 16)) ", lsl #16")
+                                  "movk x9, #0xffff, lsl #48" (cat "add x10, x22, #" (str (get e ':s1.bi)))))
+          "boot page or Stage-1 destination")
+    (check-uses stage "a64_s1_run" (list (cat "2: add x24, x22, #" (str (get e ':ctx.cmd)))
+                                        (cat "cmp x11, #" (str (get e ':boot)))))
+    (need (sequence-p stage (list "mov x1, #1952" (cat "add x2, x22, #" (str (+ (get e ':s1.sig) 200)))
+                                  "mov x3, #3353" "adrp x4, a64_pq_scratch" "add x4, x4, :lo12:a64_pq_scratch"
+                                  (cat "mov x5, #" (str (get e ':pq))) "bl cap_mldsa65_verify")) "PQ call bounds")
+    (need (sequence-p stage (list "add x2, x2, :lo12:g_s1" "add x2, x2, #12288"
+                                  (cat "add x2, x2, #" (str (- (get e ':s1.scratch) 12288)))
+                                  "mov x3, #8192")) "Stage-1 scratch slice")
+    (check-uses (get a64 "a64_handle_el0_sync") "trap frame"
+      (list "ldr x1, [x19]" (cat "str x9, [x19, #" (str (get e ':trap.elr)) "]")
+            (cat "str x9, [x19, #" (str (get e ':trap.spsr)) "]")))
+    (check-uses (get a64 "a64_kern_run") "kernel stack"
+      (list (cat "mov x1, #" (str (get e ':kio))) (cat "cmp x9, #" (str (get e ':cpus)))))
+    (check-uses (get a64 "a64_vio_run") "VirtIO stack" (list (cat "mov x1, #" (str (get e ':vio-io)))))
+    (need (sequence-p (get a64 "a64_mmu_pte_op")
+            (list (cat "mov x3, #" (str (get e ':mmu))) "bl aos_a64_mmu_pte_step")) "MMU stack")))
+
+;; Validate the raw blocks consumed by xa-hal-emit-kcore, including host-only MMIO extents.
+(def- check-core (e) -> bool !fs-ro
+  (let* ((k1 (car (source "a64_kcore_spec"))) (k2 (car (source "a64_kcore2_spec")))
+         (raw (index-forms k2 "raw" (map))) (a64 (index-forms (append k1 k2) "a64" (map)))
+         (common (resolve e '(("g_idle_ttbr0_pg" :page :page) ("g_kstate" 8 :ks) ("g_doms" 8 :dom-bytes)
+                              ("g_percpu" 8 :pc-bytes) ("g_el1_fatal_fault" 8 :fault) ("g_snaps" 8 :snap-bytes)
+                              ("g_s1" 8 :s1) ("g_intid_owner_slot" 4 384) ("g_dom_pt" :page :pt-bytes)
+                              ("g_vio" :page :vio) ("g_dom_ram_pool" :page :ram-bytes) ("a64_pq_scratch" :page :pq))))
+         (host (resolve e '(("g_host_mmio_slots" 8 :mmio-bytes) ("g_host_gicd_buf" 8 :page)
+                            ("g_host_gicr_buf" 8 :v3)))))
+    (check-stores (get raw "a64") "a64" common)
+    (check-stores (get raw "x64") "x64" (append common host))
+    (check-wrappers e a64)
+    (check-high-half e a64)))
+
+;; Compute absolute DMA/owner locations from slot strides. Owner IDs occupy unsigned 32-bit fields.
+(def- device-map (e (dma i64))
+  (let* ((slots (get e ':vio.slots)) (stride (get e ':slot)) (owner (+ slots (get e ':slot.owner)))
+         (pa (+ slots (get e ':slot.dma))) (ring (+ (get e ':vio.rings) (get e ':ring.dma))))
+    (map ':none (+ 4294967296 -2) ':kernel (+ 4294967296 -1)
+         ':blk-owner owner ':net-owner (+ owner stride) ':floor-owner (+ owner (* 2 stride))
+         ':blk-dma pa ':net-dma (+ pa stride) ':floor-dma (+ pa (* 2 stride))
+         ':first-ring-dma ring ':last-ring-dma (+ ring (* 2 (get e ':ring)))
+         ':blk-pa dma ':net-pa (+ dma 1048576) ':floor-pa (+ dma 2097152) ':stage-pa (+ dma 3145728))))
+
+;; Read actual host contract values rather than importing the FFI module into a pure checker.
+(def- address-map (host)
+  (let* ((ram (nth 3 (get host 'ht-ram-pa-base))) (boot (nth 3 (get host 'ht-boot-info-gpa)))
+         (dma (nth 3 (get host 'ht-dma-pa-base))) (pq (nth 3 (get host 'ht-pq-scratch-sz)))
+         (bias -281474976710656) (page 4096) (user 4194304) (elf-end 5242880)
+         (heap 5242880) (heap-end 6287360) (stack 6287360) (end 6291456)
+         (nic 46) (shift 12) (mask (- (fxshl 1 shift) 1)) (limit (fxshl 1 (- 64 shift))))
+    (need (and (= ram 1073741824) (= boot 1140846592) (= dma 1140850688)
+               (= (mod boot page) 0) (>= boot (+ ram 16777216)) (<= (+ boot page) dma)) "boot/DMA map")
+    (need (and (= pq 65536) (>= pq 16384)) "PQ scratch")
+    (need (and (< user elf-end) (<= elf-end heap) (< heap heap-end) (<= heap-end stack)
+               (= (+ stack page) end) (<= nic mask)) "EL0 map or IPC identity")
+    (map ':ram ram ':boot-pa boot ':dma dma ':pq pq ':bias bias ':kernel-va (+ bias ram)
+         ':page page ':page-mask (- page 1) ':user user ':elf-end elf-end ':heap heap ':heap-end heap-end
+         ':stack stack ':user-end end ':nic nic ':gen-shift shift ':dom-mask mask ':gen-limit limit
+         ':max-gen (- limit 1) ':v3 (gic/GICR-STRIDE-128K) ':v4 (gic/GICR-STRIDE-256K)
+         ':vlpis (gic/GICR-TYPER-VLPIS))))
+
+;; Derive array extents from checked record sizes and the same counts used by the leaves.
+(def- array-map (e)
+  (let* ((page (get e ':page)) (nd 16) (cpus 4) (snaps 4) (ram (* 67 page)) (pt (* 4 page))
+         (scan 32) (stride 512) (elf (- (get e ':snap) (get e ':snap.elf))))
+    (need (and (= ram 274432) (= (* snaps ram) 1097728) (= (* snaps (get e ':snap)) 1048640)
+               (= (* scan stride) 16384) (= (- (get e ':s1.aosc) (get e ':s1.scratch)) 8192)
+               (= (- (get e ':s1) (get e ':s1.verify)) (+ elf 4104))) "workspace extents")
+    (map ':nd nd ':cpus cpus ':snaps snaps ':elf-max elf ':verify-len (+ elf 4104)
+         ':cpu-shift (* 8 (get e ':fault.cpu)) ':cmd-a (+ (get e ':ctx.cmd) 16) ':stmt (+ (get e ':s1.sig) 64)
+         ':arg-bytes (- (get e ':vio-io.fsm) (get e ':vio-io.arg))
+         ':bi-sha (+ (get e ':s1.bi) (get e ':boot.sha)) ':dom-bytes (* nd (get e ':dom))
+         ':pc-bytes (* cpus (get e ':pc)) ':snap-bytes (* snaps (get e ':snap))
+         ':ram-stride ram ':ram-bytes (* snaps ram) ':pt-stride pt ':pt-bytes (* nd pt)
+         ':mmio 167772160 ':scan scan ':stride stride ':mmio-bytes (* scan stride))))
+
+;; No external compiler, assembler, generated header or FFI dependency.
+(def xa-cli-main () -> i64 (!fs-ro !io)
+  (if (pairp (cdr (sys-argv))) (progn (print-err "Usage: a64_abi.aln") 2)
+    (let* ((host (index-forms (cddr (car (source "host_test_a64_abi"))) 'def (map)))
+           (base (records (address-map host) (append (kernel-layouts) (io-layouts))))
+           (e (map-merge (map-merge base (array-map base)) (device-map base (get base ':dma)))))
+      (check-defs host e '((ht-el0-fault-redirect (ffi-alloc-buf :trap) (rd64 ftf :trap.elr) (rd64 ftf :trap.spsr))
+                           (ht-setup-topology (wr64 ks :ks.vio-lock 0) (wr64 ks :ks.mmio-count nslots)
+                             (wr64 ks :ks.resets 0) (wr64 ks :ks.inject 0))
+                           (ht-global-get (rd64 ks :ks.blocked)) (ht-fatal-fault-reentrant (wr64 ks :ks.cpu 2))))
+      (check-ipc e)
+      (check-stage e)
+      (check-actions e)
+      (check-entry e)
+      (check-core e)
+      (print (cat "PASS a64_abi: kernel-va=" (str (get e ':kernel-va)) " GICR=" (str (get e ':cpus))
+                  "x" (str (get e ':v4)) "=" (str (* (get e ':cpus) (get e ':v4)))))
+      0)))

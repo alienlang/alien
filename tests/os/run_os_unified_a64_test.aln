@@ -6,6 +6,7 @@
 (import str :as s)
 (import os_test_util :only (elf-find-symtab has-flag rd-cstr rd-i64 rd-u16 rd-u32 to-hex))
 (import os_test_io :only (find-qemu-user))
+(import a64_dispatch_checks :as dispatch)
 
 ;; Finds the `.text` section in an ELF64 object; returns `(shndx sh_addr sh_offset sh_size)` or `(-1 0 0 0)`.
 (def- elf-find-text-sec ((b str)) -> (list i64)
@@ -99,9 +100,9 @@
         "elf_hdr_check" "elf_hdr_check_a64"
         "a64_pte_encode" "a64_pte_tombstone" "a64_pte_classify"))
 
-;; Authoritative 64-symbol set for Tier-2 production AArch64 object (strictly excludes Class (b) elf_hdr_check).
+;; The 64 platform/Capstone leaves and both dispatchers share a closed call graph.
 (def- expected-tier2-symbols () -> (list str)
-  (filter-out-sym (expected-leaf-symbols) "elf_hdr_check" nil))
+  (append (filter-out-sym (expected-leaf-symbols) "elf_hdr_check" nil) (list "a64_mmu_pte_act" "a64_s1_cap_act")))
 
 ;; Removes target symbol from syms, preserving order.
 (def- filter-out-sym ((syms (list str)) (drop str) (acc (list str))) -> (list str)
@@ -329,6 +330,8 @@
                (dma-hi 1145044992)
                (new-max (if (fx> pa-hi max-pa) pa-hi max-pa)))
           (cond
+            ((fx= (fxand (rd-u32 eb (fx+ ph 4)) 3) 3)
+             (progn (print-err "FAIL EL1 writable executable PT_LOAD") (cons -1 0)))
             ((or (fx< pa-lo 0) (fx< memsz 0) (fx< pa-hi pa-lo))
              (progn (print-err (cat "FAIL C3 unified_a64_full.elf invalid PT_LOAD PA range: "
                                     (str pa-lo) ".." (str pa-hi))) (cons -1 0)))
@@ -604,20 +607,21 @@
          (r-ld (cond
                  ((not (fx= (at r-as 0) 0))
                   (vec 1 "" (cat "a64_hal_leaves.S assemble failed: " (at r-as 2))))
+                 ((not (fx= (verify-undef-refs (list "a64_s1_cap_act" "a64_mmu_pte_act" "cap_mldsa65_verify")
+                              (elf-parse-all-syms (read-file hal-o)) "kcore") 0))
+                  (vec 1 "" "missing kcore references"))
                  ((null ld)
                   (sh/exec-timeout 120 nil
                     (list "./build/alien-run" "--lib-dir" "lib"
                           "examples/alien_os/unified_a64/a64_elf_linker.aln"
                           "--mode" "el1" "-o" out-elf
-                          (cat work "/entry_a64.S.o") (cat work "/mmu_a64.c.o")
-                          (cat work "/gicv3_a64.c.o") (cat work "/virtio_mmio_a64.c.o")
-                          (cat work "/kernel_a64.c.o") hal-o (cat work "/a64_tier2_leaves.o") pq-o) ""))
+                          (cat work "/entry_a64.S.o") (cat work "/boot_a64.aln.o")
+                          hal-o (cat work "/a64_tier2_leaves.o") pq-o) ""))
                  (t
                   (sh/exec-timeout 60 nil
                     (list (car ld) "-static" "-T" "examples/alien_os/unified_a64/linker_a64.ld"
-                          (cat work "/entry_a64.S.o") (cat work "/mmu_a64.c.o")
-                          (cat work "/gicv3_a64.c.o") (cat work "/virtio_mmio_a64.c.o")
-                          (cat work "/kernel_a64.c.o") hal-o (cat work "/a64_tier2_leaves.o") pq-o
+                          (cat work "/entry_a64.S.o") (cat work "/boot_a64.aln.o")
+                          hal-o (cat work "/a64_tier2_leaves.o") pq-o
                           "-o" out-elf) ""))))
          (_ req-qemu))
     (if (not (fx= (at r-ld 0) 0))
@@ -642,7 +646,16 @@
           ((not (fx= (verify-elf-syms-provenance pq-exp eb tinfo esym pq-pmap t "unified_a64_full.elf(PQ)") 0)) 1)
           ((not (fx= (verify-defined-syms (expected-hal-symbols) esym "unified_a64_full.elf") 0)) 1)
           ((not (fx= (verify-defined-syms (expected-hardening-symbols) esym "unified_a64_full.elf") 0)) 1)
+          ((not (dispatch/check-calls eb tinfo esym "a64_s1_run" (list "cap_mldsa65_verify" "a64_s1_cap_act"))) 1)
+          ((not (dispatch/check-calls eb tinfo esym "a64_mmu_pte_op" (list "a64_mmu_pte_act"))) 1)
+          ((not (dispatch/check-calls eb tinfo esym "a64_s1_cap_act"
+                  (list "cap_ed25519_verify" "cap_hybrid_sig_count" "cap_sha256" "cap_aosb1_leaf" "cap_aosb1_node"
+                        "cap_crc32c" "cap_aosc_valid" "cap_aosc_check" "cap_aosslot1_frame_check"
+                        "cap_ba_release_admit" "elf_hdr_check_a64"))) 1)
+          ((not (dispatch/check-calls eb tinfo esym "a64_mmu_pte_act"
+                  (list "a64_pte_encode" "a64_pte_tombstone" "a64_pte_classify"))) 1)
           ((not (fx= (verify-bootinfo-nonoverlap eb) 0)) 1)
+          ((not (dispatch/check-boot work ld)) 1)
           ((not (fx= (check-linker-prel32-range clang work) 0)) 1)
           (t
            (print (cat "PASS A64-T1b ZERO-STUB unified_a64_full.elf (" linker-label ", " (str (len eb)) " B): "
@@ -660,8 +673,7 @@
       (if req-user
         (progn (print-err "FAIL Tier-2 freestanding AArch64 compile: --require-a64-user set but clang not found") 1)
         (progn (print "[SKIP] Tier-2 freestanding AArch64 compile: clang not found") 0))
-      (let* ((files (list "entry_a64.S" "user_a64_start.S" "mmu_a64.c" "gicv3_a64.c"
-                          "virtio_mmio_a64.c" "kernel_a64.c"))
+      (let* ((files (list "entry_a64.S" "boot_a64.aln"))
              (rc (check-tier2-loop clang work files)))
         (if (not (fx= rc 0))
           rc
@@ -887,70 +899,6 @@
                                ", FPCR/FPSR sysreg .o hits=" (str c2))) 0)
             (progn (print-err (cat "FAIL L5 negative-control detector missed FP/FPCR: c1=" (str c1) " c2=" (str c2))) 1)))))))
 
-;; Returns true iff byte c is a C identifier start character ([A-Za-z_]).
-(def- c-id-start-p ((c i64)) -> bool
-  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
-
-;; Returns true iff byte c is a C identifier continuation character ([A-Za-z0-9_]).
-(def- c-id-cont-p ((c i64)) -> bool
-  (or (c-id-start-p c) (and (fx>= c 48) (fx<= c 57))))
-
-;; Advances past a // comment, /* */ comment, string literal, or C identifier.
-(def- skip-line-cmt ((s str) (i i64) (n i64)) -> i64
-  (if (or (fx>= i n) (fx= (byte s i) 10)) i (skip-line-cmt s (fx+ i 1) n)))
-
-;; Advances past a /* ... */ block comment.
-(def- skip-blk-cmt ((s str) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= i n) n)
-    ((and (fx< (fx+ i 1) n) (fx= (byte s i) 42) (fx= (byte s (fx+ i 1)) 47)) (fx+ i 2))
-    (t (skip-blk-cmt s (fx+ i 1) n))))
-
-;; Advances past a quoted C string or character literal.
-(def- skip-c-lit ((s str) (i i64) (n i64) (q i64)) -> i64
-  (cond
-    ((fx>= i n) n)
-    ((fx= (byte s i) 92) (skip-c-lit s (fx+ i 2) n q))
-    ((fx= (byte s i) q) (fx+ i 1))
-    (t (skip-c-lit s (fx+ i 1) n q))))
-
-;; Advances to the end of a C identifier token.
-(def- scan-c-id-end ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (c-id-cont-p (byte s i))) (scan-c-id-end s (fx+ i 1) n) i))
-
-;; Scans C source s outside comments/literals for any token in bad; returns first hit or "".
-(def- scan-c-bad-toks ((s str) (i i64) (n i64) (bad (list str))) -> str
-  (if (fx>= i n) ""
-    (let ((c (byte s i))
-          (c1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
-      (cond
-        ((and (fx= c 47) (fx= c1 47)) (scan-c-bad-toks s (skip-line-cmt s (fx+ i 2) n) n bad))
-        ((and (fx= c 47) (fx= c1 42)) (scan-c-bad-toks s (skip-blk-cmt s (fx+ i 2) n) n bad))
-        ((or (fx= c 34) (fx= c 39)) (scan-c-bad-toks s (skip-c-lit s (fx+ i 1) n c) n bad))
-        ((c-id-start-p c)
-         (let* ((j (scan-c-id-end s (fx+ i 1) n))
-                (tok (sub s i j)))
-           (if (not (null (member tok bad))) tok (scan-c-bad-toks s j n bad))))
-        (t (scan-c-bad-toks s (fx+ i 1) n bad))))))
-
-;; H3 tokenized source audit: ensures gicv3/virtio_mmio have 0 asm/volatile tokens and kernel_a64.c
-;; has 0 volatile tokens and 0 VirtIO/GIC MMIO bypasses (routes strictly through virtio_mmio_a64.c / HAL).
-(def- check-tier2-mmio-source-audit () -> i64 (!fs-ro !io)
-  (let* ((g (read-file "examples/alien_os/unified_a64/gicv3_a64.c"))
-         (v (read-file "examples/alien_os/unified_a64/virtio_mmio_a64.c"))
-         (k (read-file "examples/alien_os/unified_a64/kernel_a64.c"))
-         (hal-bad (list "asm" "__asm" "__asm__" "volatile"))
-         (k-bad (list "asm" "__asm" "__asm__" "volatile" "a64_mmio_rd32" "a64_mmio_wr32"
-                      "a64_kblk_init" "a64_kblk_xfer" "A64_VIO_REG_MAGIC" "A64_VIO_REG_STATUS"
-                      "A64_VIRTIO_BASE" "A64_FLOOR_MMIO_BASE" "A64_GICD_BASE" "A64_GICR_BASE"
-                      "A64_DMA_BLK_PA" "A64_DMA_FLOOR_PA"))
-         (fg (scan-c-bad-toks g 0 (len g) hal-bad))
-         (fv (scan-c-bad-toks v 0 (len v) hal-bad))
-         (fk (scan-c-bad-toks k 0 (len k) k-bad)))
-    (if (or (not (equal fg "")) (not (equal fv "")) (not (equal fk "")))
-      (progn (print-err (cat "FAIL H3 source audit: gicv3=" fg " virtio=" fv " kernel=" fk)) 1)
-      (progn (print "PASS H3 source audit: 0 asm/volatile in gicv3/virtio_mmio, 0 volatile/MMIO bypasses in kernel_a64.c") 0))))
-
 ;; Builds and audits the 4 real freestanding EM_AARCH64 EL0 Capstone services (cap_{init,blk,files,nic}_a64.elf).
 (def- build-real-el0-services ((work str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((el0-dir (cat work "/el0"))
@@ -989,14 +937,11 @@
     (if (fx= (at ra 0) 0) pq-o
       (progn (print-err (cat "FAIL build-host-pq-x64-obj:\n" (at ra 2))) ""))))
 
-;; Compiles and executes host_test_a64_kernel (Pure-Alien .aln + thin host_test_a64_shim.c)
-;; linked with real x64_leaves.o + x64_hal_leaves.o + mldsa65-leaf.x64.o + user_a64_files.c
-;; (-DA64_USER_UNIT_TEST) against host-disk and k-elf.
+;; Link the Pure-Alien host harness directly with the real dispatch and ML-DSA objects.
 (def- compile-and-run-host-harness ((clang str) (as-bin str) (work str)
                                     (host-disk str) (k-elf str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((hal-dir (cat work "/hal"))
          (hal-x64-o (cat hal-dir "/x64_hal_leaves.o"))
-         (files-host-o (cat work "/user_a64_files_host.o"))
          (aln-host-o (cat work "/host_test_a64_kernel.o"))
          (host-bin (cat work "/host_test_a64_kernel"))
          (pq-x64-o (build-host-pq-x64-obj as-bin work))
@@ -1004,30 +949,15 @@
                  (sh/exec-timeout 60 nil
                    (list as-bin "-I" hal-dir (cat hal-dir "/x64_hal_leaves.S") "-o" hal-x64-o) "")
                  (vec 1 "" "pq x64 build failed")))
-         (r-fh (if (fx= (at r-as 0) 0)
-                 (sh/exec-timeout 60 nil
-                   (list clang "-O2" "-Wall" "-Wextra" "-Werror" "-DA64_USER_UNIT_TEST"
-                         "-I" "examples/alien_os/unified_a64"
-                         "-c" "examples/alien_os/unified_a64/user_a64_files.c"
-                         "-o" files-host-o) "")
-                 (vec 1 "" (cat "as x64_hal_leaves.S failed: " (at r-as 2)))))
-         (r-aln (if (fx= (at r-fh 0) 0)
+         (r-aln (if (fx= (at r-as 0) 0)
                   (sh/exec-timeout 120 nil
                     (list "./build/alien" "--strict-types" "--lib-dir" "examples/alien_os/unified_a64"
                           "--out-obj" aln-host-o
                           "--file" "examples/alien_os/unified_a64/host_test_a64_kernel.aln") "")
-                  (vec 1 "" (cat "user_a64_files.c host compile failed: " (at r-fh 2)))))
+                  (vec 1 "" (cat "x64_hal_leaves.S assembly failed: " (at r-as 2)))))
          (r-cc (if (fx= (at r-aln 0) 0)
                  (sh/exec-timeout 60 nil
-                   (list clang "-O2" "-Wall" "-Wextra" "-Werror" "-DA64_HOST_TEST"
-                         "-I" "examples/alien_os/unified_a64"
-                         aln-host-o
-                         "examples/alien_os/unified_a64/host_test_a64_shim.c"
-                         "examples/alien_os/unified_a64/kernel_a64.c"
-                         "examples/alien_os/unified_a64/mmu_a64.c"
-                         "examples/alien_os/unified_a64/virtio_mmio_a64.c"
-                         "examples/alien_os/unified_a64/gicv3_a64.c"
-                         files-host-o (cat work "/x64_leaves.o") hal-x64-o pq-x64-o
+                   (list clang aln-host-o (cat work "/x64_leaves.o") hal-x64-o pq-x64-o
                          "-lm" "-lpthread" "-o" host-bin) "")
                  (vec 1 "" (cat "host_test_a64_kernel.aln compile failed: " (at r-aln 2))))))
     (if (not (fx= (at r-cc 0) 0))
@@ -1080,31 +1010,6 @@
                    q-el0-rc
                    (compile-and-run-host-harness clang as-bin work host-disk k-elf)))))))))))
 
-;; Verifies kernel_a64.c.o and mmu_a64.c.o reference the real linked Tier-2 Alien-S leaves (zero C crypto/PTE duplication).
-(def- check-tier2-leaf-refs ((clang str) (work str)) -> i64 (!fs-ro !fs !io !exec)
-  (if (not (a64-fp-detector-selfcheck))
-    (progn (print-err "FAIL A64-T2a FP/SIMD/FPCR/FPSR opcode detector self-check failed") 1)
-    (let* ((rc-neg (check-fp-negative-controls clang work))
-           (rc-src (if (fx= rc-neg 0) (check-tier2-mmio-source-audit) 1))
-           (kb (read-file (cat work "/kernel_a64.c.o")))
-           (mb (read-file (cat work "/mmu_a64.c.o")))
-           (ksym (elf-parse-all-syms kb))
-           (msym (elf-parse-all-syms mb))
-           (kreq (list "cap_ed25519_verify" "cap_mldsa65_verify" "cap_hybrid_sig_count"
-                       "cap_sha256" "cap_aosb1_leaf" "cap_aosb1_node"
-                       "cap_crc32c" "cap_aosc_valid" "cap_aosc_check" "cap_aosslot1_frame_check"
-                       "cap_ba_release_admit" "elf_hdr_check_a64"))
-           (mreq (list "a64_pte_encode" "a64_pte_tombstone" "a64_pte_classify"))
-           (rc1 (if (fx= rc-src 0) (verify-undef-refs kreq ksym "kernel_a64.c.o") 1))
-           (rc2 (if (fx= rc1 0) (verify-undef-refs mreq msym "mmu_a64.c.o") 1)))
-      (if (fx= rc2 0)
-        (progn
-          (print (cat "PASS A64-T2a Tier-2 leaf references: kernel_a64.c.o (" (str (len kreq)) "/"
-                      (str (len kreq)) ") + mmu_a64.c.o (" (str (len mreq)) "/" (str (len mreq))
-                      ") GLOBAL SHN_UNDEF verified"))
-          0)
-        1))))
-
 ;; Finds an AArch64-capable disassembler (llvm-objdump, aarch64-linux-gnu-objdump, /usr/local/bin/objdump, or objdump).
 ;; The plain objdump fallback is vetted too, so a path sh/safe-exe-p rejects is never returned through it.
 (def- find-a64-objdump () -> (list str) (!fs-ro !exec)
@@ -1134,17 +1039,17 @@
 (def- check-tier2-loop ((clang str) (work str) (files (list str))) -> i64 (!fs-ro !fs !io !exec)
   (if (null files)
     (progn
-      (print "PASS A64-T2a Tier-2 freestanding AArch64 compile (6/6 EM_AARCH64 -mgeneral-regs-only -O2, 0 FP/SIMD insns)")
-      (check-tier2-leaf-refs clang work))
+      (print "PASS A64-T2a EL1 entry and Typed Alien-S bootstrap: EM_AARCH64, 0 FP/SIMD insns")
+      (if (and (a64-fp-detector-selfcheck) (fx= (check-fp-negative-controls clang work) 0))
+        (dispatch/check-abi) 1))
     (let* ((f (car files))
            (src (cat "examples/alien_os/unified_a64/" f))
            (obj (cat work "/" f ".o"))
-           (extra (if (equal f "entry_a64.S") (list "-DA64_NO_WEAK_CAP_FALLBACK") nil))
-           (argv (append (list clang "--target=aarch64-linux-gnu" "-march=armv8.1-a"
-                               "-ffreestanding" "-mgeneral-regs-only" "-O2" "-fno-pic"
-                               "-Wall" "-Wextra" "-Werror")
-                         (append extra (list "-c" src "-o" obj))))
-           (r (sh/exec-timeout 60 nil argv "")))
+           (r (if (equal f "boot_a64.aln")
+                (if (dispatch/compile-boot obj) (vec 0 "" "") (vec 1 "" "boot verification failed"))
+                (sh/exec-timeout 60 nil
+                  (list clang "--target=aarch64-linux-gnu" "-march=armv8.1-a" "-ffreestanding" "-mgeneral-regs-only"
+                        "-O2" "-fno-pic" "-Wall" "-Wextra" "-Werror" "-c" src "-o" obj) ""))))
       (if (not (fx= (at r 0) 0))
         (progn (print-err (cat "FAIL clang " f ":\n" (at r 2))) 1)
         (let* ((b (read-file obj))

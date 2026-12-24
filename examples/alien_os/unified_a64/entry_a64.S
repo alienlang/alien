@@ -1,21 +1,15 @@
-/* examples/alien_os/unified_a64/entry_a64.S -- Freestanding EL1 bootstrap, FEAT_PAN check,
- * static TTBR1_EL1 + temporary identity TTBR0_EL1 MMU enable (SCTLR_EL1.M|C|I|WXN, SPAN=0),
- * split SVC #0 vs IRQ/Fault return paths, PAN-safe user-copy fixup, and clean EL0/idle entries. */
+/* EL1 entry and exceptions. boot_a64.aln owns BSS clearing, translation tables,
+ * MMU policy, identity teardown and PSCI. Typed Alien-S has no stackless entry,
+ * linker-symbol addresses, PAN, MMFR1/CPACR/CNTKCTL/VBAR, SP switch or ERET. */
 .section .text.boot, "ax", @progbits
 .globl _start
 .globl a64_vectors
 .globl a64_copy_from_user_safe
 .globl a64_enter_el0
 .globl a64_idle_el1_trampoline
-.globl a64_el1_psci_system_off
-.globl a64_el1_wfe_halt
 
-/* Select per-CPU 16 KiB EL1 stack: sp = __el1_stacks_base + ((tpidr_el1 & 3) + 1) * 16384.
- * Fails closed if cpu_id >= A64_MAX_CPUS (4). Uses only reg_base and reg_id. */
-.macro LOAD_PERCPU_EL1_SP reg_base, reg_id
-  mrs   \reg_id, tpidr_el1
-  cmp   \reg_id, #4
-  b.hs  .Lhalt_no_pan
+/* Select a 16 KiB EL1 stack. Only the fatal path may clamp instead of rejecting. */
+.macro SET_EL1_SP reg_base, reg_id
   and   \reg_id, \reg_id, #3
   add   \reg_id, \reg_id, #1
   adrp  \reg_base, __el1_stacks_base
@@ -24,8 +18,18 @@
   mov   sp, \reg_base
 .endm
 
+/* Fail closed rather than aliasing another CPU's stack on normal entries. */
+.macro LOAD_PERCPU_EL1_SP reg_base, reg_id
+  mrs   \reg_id, tpidr_el1
+  cmp   \reg_id, #4
+  b.hs  .Lhalt_no_pan
+  SET_EL1_SP \reg_base, \reg_id
+.endm
+
 _start:
-  /* Preserve x0 = dtb_pa in callee-saved x19 across early MMU bring-up */
+  /* No exceptions or use of a firmware SP_EL0 during bring-up. Keep dtb_pa in x19. */
+  msr   daifset, #0xf
+  msr   spsel, #1
   mov   x19, x0
 
   /* Fail closed if FEAT_PAN (ID_AA64MMFR1_EL1[23:20]) == 0 */
@@ -46,234 +50,65 @@ _start:
   msr   cntkctl_el1, x9
   isb
 
-  /* Zero .bss (including .bss.boot_pt) at physical addresses using integer-only stores */
-  adrp  x9, __bss_start
-  add   x9, x9, :lo12:__bss_start
-  adrp  x10, __bss_end
-  add   x10, x10, :lo12:__bss_end
-.Lbss_zero_loop:
-  cmp   x9, x10
-  b.hs  .Lbss_zero_done
-  str   xzr, [x9], #8
-  b     .Lbss_zero_loop
-.Lbss_zero_done:
-
-  /* Build static EL1 TTBR1_EL1 page tables (PA = VA - 0xffff000000000000):
-   *   L0[0] -> L1
-   *   L1[0] (0..1 GiB) -> L2_mmio: Device-nGnRnE UXN|PXN 2 MiB blocks for 0x08000000..0x0bffffff
-   *   L1[1] (1..2 GiB) -> L2_ram:
-   *     L2_ram[0..7]   -> L3[0..7] (4 KiB pages: .text RX, .rodata RO/NX, .data/.bss RW/NX)
-   *     L2_ram[32..33] -> 2 MiB Normal-NC DMA blocks for 0x44000000..0x443fffff (UXN|PXN) */
-  adrp  x9, g_boot_kern_l0
-  add   x9, x9, :lo12:g_boot_kern_l0
-  adrp  x10, g_boot_kern_l1
-  add   x10, x10, :lo12:g_boot_kern_l1
-  orr   x11, x10, #3
-  str   x11, [x9, #0]
-
-  adrp  x11, g_boot_kern_l2_mmio
-  add   x11, x11, :lo12:g_boot_kern_l2_mmio
-  orr   x12, x11, #3
-  str   x12, [x10, #0]
-
-  adrp  x11, g_boot_kern_l2_ram
-  add   x11, x11, :lo12:g_boot_kern_l2_ram
-  orr   x12, x11, #3
-  str   x12, [x10, #8]
-
-  /* Populate L2_mmio[64..95] (0x08000000..0x0bffffff): Device-nGnRnE, EL1 RW, AF, UXN|PXN, Block */
-  adrp  x9, g_boot_kern_l2_mmio
-  add   x9, x9, :lo12:g_boot_kern_l2_mmio
-  mov   x10, #64
-  movz  x11, #0x0800, lsl #16
-  movz  x14, #0x0020, lsl #16
-  movz  x13, #0x0405
-  movk  x13, #0x0060, lsl #48
-.Lmmio_l2_loop:
-  cmp   x10, #96
-  b.hs  .Lmmio_l2_done
-  orr   x12, x11, x13
-  str   x12, [x9, x10, lsl #3]
-  add   x11, x11, x14
-  add   x10, x10, #1
-  b     .Lmmio_l2_loop
-.Lmmio_l2_done:
-
-  /* Link L2_ram[0..7] -> L3[0..7] (16 MiB kernel 4 KiB page window at 0x40000000..0x40ffffff) */
-  adrp  x9, g_boot_kern_l2_ram
-  add   x9, x9, :lo12:g_boot_kern_l2_ram
-  adrp  x15, g_boot_kern_l3
-  add   x15, x15, :lo12:g_boot_kern_l3
-  mov   x10, #0
-  mov   x11, x15
-.Ll2_ram_link_loop:
-  cmp   x10, #8
-  b.hs  .Ll2_ram_link_done
-  orr   x12, x11, #3
-  str   x12, [x9, x10, lsl #3]
-  add   x11, x11, #4096
-  add   x10, x10, #1
-  b     .Ll2_ram_link_loop
-.Ll2_ram_link_done:
-
-  /* Map single 4 KiB page A64_BOOT_INFO_GPA (0x43fff000 = L2_ram[31] -> L3[511]) as EL1 RO / PXN / UXN */
-  adrp  x11, g_boot_kern_l3_bootinfo
-  add   x11, x11, :lo12:g_boot_kern_l3_bootinfo
-  orr   x12, x11, #3
-  str   x12, [x9, #(31 * 8)]
-  movz  x13, #0x0783
-  movk  x13, #0x0060, lsl #48 /* EL1 RO/NX: AP=EL1_RO, PXN=1, UXN=1, SH=IS, AF=1, Attr0 */
-  movz  x12, #0xf000
-  movk  x12, #0x43ff, lsl #16 /* PA 0x43fff000, strictly disjoint from kernel RAM & DMA 0x44000000 */
-  orr   x12, x12, x13
-  str   x12, [x11, #(511 * 8)]
-
-  /* Map L2_ram[32..33] (0x44000000..0x443fffff): Normal NC DMA (Attr2), OS, AF, EL1 RW, UXN|PXN */
-  movz  x13, #0x0609
-  movk  x13, #0x0060, lsl #48
-  movz  x11, #0x4400, lsl #16
-  orr   x12, x11, x13
-  str   x12, [x9, #(32 * 8)]
-  movz  x11, #0x4420, lsl #16
-  orr   x12, x11, x13
-  str   x12, [x9, #(33 * 8)]
-
-  /* Map 4 KiB L3 pages with strict W^X: .text=RX, .rodata=RO/NX, .data+.bss+stack=RW/NX */
-  movz  x14, #0x4000, lsl #16
-  adrp  x11, __kernel_text_start
-  add   x11, x11, :lo12:__kernel_text_start
-  adrp  x12, __kernel_text_end
-  add   x12, x12, :lo12:__kernel_text_end
-  movz  x13, #0x0783
-  movk  x13, #0x0040, lsl #48 /* EL1 RX: AP=EL1_RO, PXN=0, UXN=1, SH=IS, AF=1, Attr0 */
-  bl    .Lmap_l3_range
-
-  adrp  x11, __kernel_rodata_start
-  add   x11, x11, :lo12:__kernel_rodata_start
-  adrp  x12, __kernel_rodata_end
-  add   x12, x12, :lo12:__kernel_rodata_end
-  movz  x13, #0x0783
-  movk  x13, #0x0060, lsl #48 /* EL1 RO/NX: AP=EL1_RO, PXN=1, UXN=1, SH=IS, AF=1, Attr0 */
-  bl    .Lmap_l3_range
-
-  adrp  x11, __kernel_rw_start
-  add   x11, x11, :lo12:__kernel_rw_start
-  adrp  x12, __kernel_rw_end
-  add   x12, x12, :lo12:__kernel_rw_end
-  movz  x13, #0x0703
-  movk  x13, #0x0060, lsl #48 /* EL1 RW/NX: AP=EL1_RW, PXN=1, UXN=1, SH=IS, AF=1, Attr0 */
-  bl    .Lmap_l3_range
-
-  /* Build temporary identity TTBR0_EL1 trampoline (2 MiB EL1-RX block at 0x40000000 for WXN-safe MMU enable) */
-  adrp  x9, g_boot_id_l0
-  add   x9, x9, :lo12:g_boot_id_l0
-  adrp  x10, g_boot_id_l1
-  add   x10, x10, :lo12:g_boot_id_l1
-  adrp  x11, g_boot_id_l2
-  add   x11, x11, :lo12:g_boot_id_l2
-  orr   x12, x10, #3
-  str   x12, [x9, #0]
-  orr   x12, x11, #3
-  str   x12, [x10, #8]
-  movz  x12, #0x4000, lsl #16
-  movz  x13, #0x0781
-  movk  x13, #0x0040, lsl #48 /* 2 MiB Block EL1 RX: AP=EL1_RO, PXN=0, UXN=1, SH=IS, AF=1, Attr0 */
-  orr   x12, x12, x13
-  str   x12, [x11, #0]
-
-  /* Configure MAIR_EL1, TCR_EL1, TTBR1_EL1, TTBR0_EL1, flush TLB, and enable SCTLR_EL1.M|C|I|WXN */
-  movz  x9, #0x00ff
-  movk  x9, #0x0044, lsl #16
-  msr   mair_el1, x9
-
-  movz  x9, #0x3510
-  movk  x9, #0xb510, lsl #16
-  msr   tcr_el1, x9
-
-  adrp  x9, g_boot_kern_l0
-  add   x9, x9, :lo12:g_boot_kern_l0
-  msr   ttbr1_el1, x9
-
-  adrp  x9, g_boot_id_l0
-  add   x9, x9, :lo12:g_boot_id_l0
-  msr   ttbr0_el1, x9
-
-  isb
-  tlbi  vmalle1is
-  dsb   ish
-  isb
-
-  mrs   x9, sctlr_el1
-  bic   x9, x9, #(1 << 23)     /* SPAN = 0 -> PSTATE.PAN=1 on exception entry */
-  orr   x9, x9, #(1 << 0)      /* M = 1 (MMU enable) */
-  orr   x9, x9, #(1 << 2)      /* C = 1 (Data cache enable) */
-  orr   x9, x9, #(1 << 12)     /* I = 1 (Instruction cache enable) */
-  orr   x9, x9, #(1 << 19)     /* WXN = 1 (Hardware W^X enforcement) */
-  msr   sctlr_el1, x9
-  isb
-
-  /* Jump cleanly from physical identity trampoline to TTBR1_EL1 high-half VA */
-  adrp  x9, .Lhigh_half_entry
-  add   x9, x9, :lo12:.Lhigh_half_entry
-  movz  x10, #0xffff, lsl #48
-  orr   x9, x9, x10
-  br    x9
-
-.Lhigh_half_entry:
-  /* Tear down temporary identity TTBR0_EL1 immediately: switch to idle zero page + EPD0=1 + TLBI */
-  adrp  x9, g_idle_ttbr0_pg
-  add   x9, x9, :lo12:g_idle_ttbr0_pg
-  movz  x10, #0xffff, lsl #48
-  bic   x9, x9, x10
-  msr   ttbr0_el1, x9
-  mrs   x9, tcr_el1
-  orr   x9, x9, #(1 << 7)      /* EPD0 = 1 (disable TTBR0 walks until EL0 domain dispatch) */
-  msr   tcr_el1, x9
-  isb
-  tlbi  vmalle1is
-  dsb   ish
-  isb
-
-  /* Re-assert PSTATE.PAN = 1, install high-half EL1 exception vectors, bind tpidr_el1 & per-CPU EL1 stack */
-  msr   pan, #1
-  adrp  x9, a64_vectors
-  add   x9, x9, :lo12:a64_vectors
-  msr   vbar_el1, x9
-  isb
-
+  /* Set up a checked physical SP_EL1 before any compiled code. Both linkers
+   * reserve the stacks after __bss_end, outside the range cleared by the leaf. */
   mrs   x10, mpidr_el1
   and   x10, x10, #0xff
   cmp   x10, #4
   b.hs  .Lhalt_no_pan
   msr   tpidr_el1, x10
   isb
-  LOAD_PERCPU_EL1_SP x9, x10
+  SET_EL1_SP x9, x10
 
+  /* AAPCS64: table PA, three contiguous section ends, BSS (base, byte count).
+   * PC-relative addresses remain physical while translation is disabled. */
+  adrp  x0, g_boot_pt
+  add   x0, x0, :lo12:g_boot_pt
+  adrp  x1, __kernel_text_end
+  add   x1, x1, :lo12:__kernel_text_end
+  adrp  x2, __kernel_rodata_end
+  add   x2, x2, :lo12:__kernel_rodata_end
+  adrp  x3, __kernel_rw_end
+  add   x3, x3, :lo12:__kernel_rw_end
+  adrp  x4, __bss_start
+  add   x4, x4, :lo12:__bss_start
+  adrp  x5, __bss_end
+  add   x5, x5, :lo12:__bss_end
+  sub   x5, x5, x4
+  bl    a64_boot_prepare
+  cbz   x0, .Lhalt_no_pan
+
+  /* An ordinary leaf epilogue could access the physical stack after M=1.
+   * Cross the RX-only identity block without a single data or stack access. */
+  adr   x9, .Lhigh_half_entry
+  orr   x9, x9, #0xffff000000000000
+  mov   x10, sp
+  orr   x10, x10, #0xffff000000000000
+  msr   sctlr_el1, x0
+  isb
+  br    x9
+
+.Lhigh_half_entry:
+  mov   sp, x10
+  adrp  x0, g_idle_ttbr0_pg
+  add   x0, x0, :lo12:g_idle_ttbr0_pg
+  bl    a64_boot_drop_identity
+  msr   pan, #1
+  adrp  x9, a64_vectors
+  add   x9, x9, :lo12:a64_vectors
+  msr   vbar_el1, x9
+  isb
   mov   x0, x19
   mov   x19, xzr
   bl    a64_kernel_main
 
+/* No compiler frame is safe if PAN or the per-CPU stack check failed. */
 .Lhalt_no_pan:
   wfe
   b     .Lhalt_no_pan
 
-/* Helper called before MMU enable: map [x11, x12) (4 KiB aligned PAs) into g_boot_kern_l3 (x15)
- * relative to RAM base x14 (0x40000000) with descriptor flags x13. */
-.Lmap_l3_range:
-  cmp   x11, x12
-  b.hs  .Lmap_l3_done
-  sub   x16, x11, x14
-  lsr   x16, x16, #12
-  cmp   x16, #4096
-  b.hs  .Lmap_l3_done
-  orr   x17, x11, x13
-  str   x17, [x15, x16, lsl #3]
-  add   x11, x11, #4096
-  b     .Lmap_l3_range
-.Lmap_l3_done:
-  ret
-
-/* 2 KiB-aligned EL1 exception vector table (16 slots x 128 bytes) */
+/* No AArch64 hardware ISR ABI in Typed Alien-S: retain the exact 16 x 128-byte
+ * vector layout and distinct register save, scrub and ERET contracts below. */
 .balign 2048
 a64_vectors:
   /* Current EL with SP0 (never expected; never touch potentially invalid SP_EL0) */
@@ -463,30 +298,18 @@ a64_vectors:
 .Lel1_sync_fatal_nostk:
   msr   daifset, #0xf
   msr   pan, #1
-  /* Switch to clean, 16-byte aligned per-CPU EL1 stack (clamped to cpu 0..3) before entering C handler */
+  /* Switch to clean, 16-byte aligned per-CPU EL1 stack (clamped to cpu 0..3) before entering handler */
   mrs   x10, tpidr_el1
-  and   x10, x10, #3
-  add   x10, x10, #1
-  adrp  x9, __el1_stacks_base
-  add   x9, x9, :lo12:__el1_stacks_base
-  add   x9, x9, x10, lsl #14
-  mov   sp, x9
+  SET_EL1_SP x9, x10
   mrs   x0, esr_el1
   mrs   x1, far_el1
   mrs   x2, elr_el1
   bl    a64_el1_fatal_fault
   b     a64_el1_wfe_halt
-a64_el1_psci_system_off:
-  /* PSCI 0.2+ SYSTEM_OFF (0x84000008) over HVC #0, followed by deterministic WFE halt */
-  movz  x0, #0x0008
-  movk  x0, #0x8400, lsl #16
-  hvc   #0
-a64_el1_wfe_halt:
-.Lel1_sync_spin:
-  wfe
-  b     .Lel1_sync_spin
 
-/* Bounds-checked, PAN-safe EL0 byte copy using unprivileged ldtrb with EL1 fault fixup:
+/* Typed Alien-S lacks LDTRB and fault-PC fixups. Keep original dst/length live
+ * across the precise fault site for the PAN-safe zero-on-error path.
+ * Bounds-checked, PAN-safe EL0 byte copy using unprivileged ldtrb with EL1 fault fixup:
  * int64_t a64_copy_from_user_safe(void *dst, const void *usrc, uint64_t n)
  * Zeroes [orig_dst, orig_dst + orig_n) on any bounds check or mid-copy load fault (L1). */
 a64_copy_from_user_safe:
@@ -573,50 +396,3 @@ a64_enter_el0:
   mov   x29, xzr
   mov   x30, xzr
   eret
-
-#ifndef A64_NO_WEAK_CAP_FALLBACK
-/* Fail-closed weak defaults for HAL-only stub links (run_os_hal_capstone_a64_test.aln).
- * Overridden by strong STB_GLOBAL symbols in mldsa65-leaf.a64.o & a64_tier2_leaves.o
- * and completely omitted from unified_a64_full.elf (-DA64_NO_WEAK_CAP_FALLBACK). */
-.weak cap_mldsa65_verify
-.type cap_mldsa65_verify, %function
-cap_mldsa65_verify:
-  mov   x0, #1
-  ret
-
-.weak cap_hybrid_sig_count
-.type cap_hybrid_sig_count, %function
-cap_hybrid_sig_count:
-  mov   x0, #0
-  ret
-#endif
-
-/* Static 4 KiB-aligned early EL1 TTBR1_EL1 and temporary identity TTBR0_EL1 page tables */
-.section .bss.boot_pt, "aw", @nobits
-.balign 4096
-g_boot_kern_l0:
-  .space 4096
-.balign 4096
-g_boot_kern_l1:
-  .space 4096
-.balign 4096
-g_boot_kern_l2_mmio:
-  .space 4096
-.balign 4096
-g_boot_kern_l2_ram:
-  .space 4096
-.balign 4096
-g_boot_kern_l3:
-  .space 32768
-.balign 4096
-g_boot_kern_l3_bootinfo:
-  .space 4096
-.balign 4096
-g_boot_id_l0:
-  .space 4096
-.balign 4096
-g_boot_id_l1:
-  .space 4096
-.balign 4096
-g_boot_id_l2:
-  .space 4096

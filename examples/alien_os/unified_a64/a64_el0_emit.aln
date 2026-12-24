@@ -289,7 +289,7 @@
            (after-sc (fx+ loop-idx (len sc-ws)))
            (exit-ws (list (i-ldr 9 19 0) (i-cbnz 9 6)
                           (i-ldr 0 19 8) (i-add-i 31 31 224)
-                          (i-ldp 19 20 16) (i-ldp-post 29 30 32) 3596551104))
+                          (i-ldp 19 20 16) (i-ldp-post 29 30 32) (i-bl 0)))
            (svc-idx (fx+ after-sc (len exit-ws)))
            (svc-ws (list (i-cmp-i 9 1) (i-bcond 1 13)
                          (i-ldr 8 19 8) (i-ldr 0 19 16) (i-ldr 1 19 24)
@@ -331,7 +331,8 @@
                             (vec (fx* (fx+ ctl-idx 30) 4) 6 283 0))
                       nil))
            (all-ws (append pro (append sc-ws (append exit-ws (append svc-ws (append yld-ws (append zro-ws tail-ws)))))))
-           (all-rs (append sc-rs (cons (vec zro-bl-off 5 283 0) tail-rs))))
+           (exit-call (vec (fx* (fx- svc-idx 1) 4) 8 283 0))
+           (all-rs (append sc-rs (cons exit-call (cons (vec zro-bl-off 5 283 0) tail-rs)))))
       (cons (encode-insns all-ws) all-rs)))
 
   ;; Emit relocatable EM_AARCH64 EL0 service main object for svc-id (0=init,1=blk,2=files,3=nic).
@@ -349,7 +350,7 @@
            (bss-sz (cond (is-nic 1600) (is-files 0) (t 64)))
            (names (list "g_svc_buf" "g_tx_frame" "main" step-nm
                         "aos_a64_zero_page" "aos_a64_files_handle_ctl"
-                        "aos_a64_el0_files_req_step"))
+                        "aos_a64_el0_files_req_step" "a64_user_exit"))
            (st-pr (build-strtab names))
            (strtab (car st-pr))
            (sm (cdr st-pr))
@@ -360,7 +361,8 @@
                        (vec step-nm 1 2 0 0 0)
                        (vec "aos_a64_zero_page" 1 2 0 0 0)
                        (vec "aos_a64_files_handle_ctl" 1 2 0 0 0)
-                       (vec "aos_a64_el0_files_req_step" 1 2 0 0 0)))
+                       (vec "aos_a64_el0_files_req_step" 1 2 0 0 0)
+                       (vec "a64_user_exit" 1 2 0 0 0)))
            (symtab (encode-syms syms sm nil)))
       (write-rel-obj out-path "" text "" data bss-sz "" r-tx "" symtab 3 strtab)))
 
