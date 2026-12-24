@@ -1,6 +1,6 @@
 # Alien Proof-Safe Profile-Guided Optimization (`--pgo-profile`) Design
 
-**Status:** Approved (v15 with Round-15 fixes folded under [`docs/design-review.md`](../../design-review.md) Section 2; reviewed baseline commit `64bfd0e82c`).
+**Status:** Approved (v15 with Round-15 fixes folded under [`docs/design-review.md`](../../design-review.md) Section 2; reviewed baseline commit `c23b7ddb07`).
 **Attribution:** 100% clean-room pure-Alien (`.aln`) engineering, inspired by [`anthropics/rattle`](https://github.com/anthropics/rattle) (Apache-2.0); zero external code copied.
 **Scope:** Deterministic, fail-closed `--pgo-profile` ingestion (`ALNPGO1` text + direct `alien --profile-json` + pure-Alien converter) and out-of-band `-O2` optimization consumers (inlining, RA spill weights, Pettis-Hansen function & block layout) across x86-64, AArch64, ACR, and Wasm32.
 

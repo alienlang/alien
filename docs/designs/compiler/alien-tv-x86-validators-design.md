@@ -1,6 +1,6 @@
 # Alien TV: Lean 4 x86-64 Subset Semantics (H1) & Rideau-Leroy / Origin-Map Validators (H2) Design
 
-**Status:** Approved (v16, post-Round-15 decision per [`docs/design-review.md`](../../design-review.md); baseline `origin/main` `88ef8267c2`).
+**Status:** Approved (v16, post-Round-15 decision per [`docs/design-review.md`](../../design-review.md); baseline `origin/main` `55e1c5ea1e`).
 **Proof Checker:** Lean 4.36.0 (`Init`-only, `0 sorry`, standard core axioms `propext`, `Classical.choice`, `Quot.sound` only, zero `native_decide` / metaprogramming).
 **Scope (`+0` LOC in `src/`, `0 B` user-binary delta, `0` Perf-Guard raises):**
 

@@ -7,8 +7,8 @@
   - **80 built-in PTX modules / 372 0-spill kernels** verified by `tools/scripts/audit-all-ptx-sass.aln`. `bench/ml/bench_infer.aln` is the measured benchmark.
 - **Target Repo**: `alienlang/alien` (strictly scoped to `lib/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`, `bench/ml/`, `docs/`)
 - **Prerequisites (Already Landed on `origin/main`)**:
-  - `M0-M7` + Perf R1 (`7f1fd30`..`9e480be`: numeric/shape substrate, Alien-S-GPU / PTX 7.x / SIMT race sim, C11/CUDA/cuBLAS/NCCL runtime `ext/ml/alien_ml_rt.c` with AVX-512F microkernels up to 233 GF/s, inline RPC, `DT_U8`; reverse-mode AD, fusion, `hf_gpt2.aln`, `hf_llama.aln`, `bpe.aln`, `lora.aln`, `pytree_uniq.aln`, `defkernel.aln`, `triton.aln` `deftile` tile GPU DSL).
-  - `M8` verifiability (`0690563`, 123 Lean 4 `0 sorry` theorems, 1,066 VCs, 811 kernel certs, turnkey JSON proof certificate). Stdlib: `lib/acr_http.aln` (HTTP/1.1 + chunked SSE `acr-http-stream-start/chunk/end`), `lib/http/sse.aln` (WHATWG SSE + OpenAI stream parser), `lib/sjson.aln`, `lib/ml/philox.aln` (counter RNG).
+  - `M0-M7` + Perf R1 (`5dc3c99`..`7ac7fe2`: numeric/shape substrate, Alien-S-GPU / PTX 7.x / SIMT race sim, C11/CUDA/cuBLAS/NCCL runtime `ext/ml/alien_ml_rt.c` with AVX-512F microkernels up to 233 GF/s, inline RPC, `DT_U8`; reverse-mode AD, fusion, `hf_gpt2.aln`, `hf_llama.aln`, `bpe.aln`, `lora.aln`, `pytree_uniq.aln`, `defkernel.aln`, `triton.aln` `deftile` tile GPU DSL).
+  - `M8` verifiability (`3eb1f39`, 123 Lean 4 `0 sorry` theorems, 1,066 VCs, 811 kernel certs, turnkey JSON proof certificate). Stdlib: `lib/acr_http.aln` (HTTP/1.1 + chunked SSE `acr-http-stream-start/chunk/end`), `lib/http/sse.aln` (WHATWG SSE + OpenAI stream parser), `lib/sjson.aln`, `lib/ml/philox.aln` (counter RNG).
 
 ## 1. Executive Summary & Core Thesis
 

@@ -25,7 +25,7 @@ Results live in [`results.json`](results.json). The cards and the `BENCH:MEDIA` 
   - With runtime request R6 on main, all 16 wasm32 codec cells build; the media test runner records each as `[BUILT]`.
   - Before R6 they were recorded as blocked (`unsupported on wasm32: syscall prlimit64`).
   - W1 makes no wasm32 codec claim: the wave that claims wasm32 adds the modules to the allowlist with their parity checks.
-- **Fixtures:** generated from repository files at the pinned commit `69b03b567`, into a fresh directory each run.
+- **Fixtures:** generated from repository files at the pinned commit `72dc3b410`, into a fresh directory each run.
   - [`gen_fixtures.aln`](gen_fixtures.aln) and `c/media_arms.c prep` write them.
   - They are checked against [`fixtures.manifest`](fixtures.manifest) before timing.
 

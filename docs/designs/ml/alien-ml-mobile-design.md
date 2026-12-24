@@ -1,6 +1,6 @@
 # Alien-ML Mobile: On-Device Quantized Inference Design (`ml_mobile`)
 
-- **Status**: Approved (v38, 2026-12-08, maintainer decision after escalation under the [design review guide](../../design-review.md)). Benchmark verdicts live in [`alien-ml-mobile-bench-design.md`](alien-ml-mobile-bench-design.md). **Baseline**: `origin/main` at `69b03b567`.
+- **Status**: Approved (v38, 2026-12-08, maintainer decision after escalation under the [design review guide](../../design-review.md)). Benchmark verdicts live in [`alien-ml-mobile-bench-design.md`](alien-ml-mobile-bench-design.md). **Baseline**: `origin/main` at `72dc3b410`.
 - **Scope**: `lib/ml_mobile/`, `ext/ml_mobile/`, `tests/ml_mobile/`, `bench/ml_mobile/`, `bench/verify/ml_mobile/`, `examples/ml_mobile/`, and documentation (shared allowlist in Section 13).
 - **Related**: [Alien-ML architecture](ml-architecture-design.md), [M9 inference design](ml-infer.md), [Alien-ML guide](../../ml.md), [Multi-target guide](../../multi-target.md), [AlienTouch](../../touch.md), [AIR Wave 13 design](../compiler/air-pareto-w13-design.md).
 

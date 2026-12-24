@@ -22,9 +22,9 @@ Explicit non-goals: zero PyTorch runtime interop, zero `src/` edits, zero breaki
 ## 2. Wave 1 Foundation (Already Landed on `origin/main`)
 
 Built on three landed Wave 1 foundations:
-- `9a0d9531f`: validated 256B-aligned `cuBLASLt` `<handle>+<elem_off>` sub-slicing (`rt_lt_parse_handle_off`), opt-in BF16 sweep (`ALIEN_ML_LT_BF16_SWEEP=1`), and stream-ordered pinned async DMA FFI.
-- `0e7e73d3f`: per-session `RtState`/`RtCudaCtx` scratch ownership and `O(n log n)` graph-patch overlap/segment-tree engine (`rt_cuda_cg_patch.h`).
-- `71cbeacfd8` -> Wave 2B Pure-Alien port: hardened Hopper `sm_90a` Batch 1 kernels (`lib/ml/h100_b1_{qkv_rope,swiglu,flash_decode,fp8,fp8_wgmma,kvq}.aln`) with fail-closed `h100_cu_check_sm90a` guards.
+- `59fda34fd`: validated 256B-aligned `cuBLASLt` `<handle>+<elem_off>` sub-slicing (`rt_lt_parse_handle_off`), opt-in BF16 sweep (`ALIEN_ML_LT_BF16_SWEEP=1`), and stream-ordered pinned async DMA FFI.
+- `2eb1fec70`: per-session `RtState`/`RtCudaCtx` scratch ownership and `O(n log n)` graph-patch overlap/segment-tree engine (`rt_cuda_cg_patch.h`).
+- `d18441eaba` -> Wave 2B Pure-Alien port: hardened Hopper `sm_90a` Batch 1 kernels (`lib/ml/h100_b1_{qkv_rope,swiglu,flash_decode,fp8,fp8_wgmma,kvq}.aln`) with fail-closed `h100_cu_check_sm90a` guards.
 
 ---
 

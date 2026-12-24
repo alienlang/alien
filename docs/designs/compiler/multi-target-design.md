@@ -2,7 +2,7 @@
 
 **Status**: Approved (unanimous, after 5 rounds)
 **Date**: 2026-12-04
-**Base Commit**: `e9c71b64` (`origin/main`)
+**Base Commit**: `91c8c72b` (`origin/main`)
 **Scope**:
 - **Phase 1**: OS Platform Abstraction Layer (`PAL`), standard ELF64 relocatable object output (`.o`, enabling `.a` staticlibs and `.so` shared libraries on `x86-64-linux` and `aarch64-linux`), and C-ABI export/import (`export-c`, `extern-c`, `!ffi`, `--emit-header`).
 - **Phase 2**: Apple Silicon targets (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`) via a native Mach-O 64-bit relocatable object emitter (`MH_OBJECT`) and a public-ABI `libSystem` PAL.

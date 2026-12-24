@@ -13,7 +13,7 @@
   - **Wave 4B (deferred future addendum):** incremental/resumable streaming inflate cursor with a separate 32 KiB sliding history per parent Section 4.3 (keeps the `>= 10%` 12 MP adoption threshold, final Adler-32 validation before success, zero regressions on smaller images).
 - G1 and its honest fallback rule (parent Sections 10.2 W4, 11) are unchanged: any PNG gap vs libpng left after 4A is reported with measured numbers and forwarded to compiler/runtime owners or Wave 4B.
 
-### 1.2 Baseline Breakdown on `main` (`44ec3c1ab`)
+### 1.2 Baseline Breakdown on `main` (`7aa9ab1b2`)
 
 - [`lib/png_zlib.aln`](../../../lib/png_zlib.aln#L573) calls `deflate/zlib-decompress-limit` when **both** combined IDAT and expected scanlines are `<= 64 MiB`. Per `bench/media/alien_arm.aln png-stages` / `dec-png` (CPU 4, `-O2`), `inflate` is **32.9% to 64.6%** of whole-PNG decode, and Alien trails libpng 1.00x-1.70x (`photo1080_rgb8.png` 1.26x, `photo12mp_rgb8.png` 1.31x, `ui840_pal8.png` 1.70x).
 - Bottlenecks in `lib/deflate.aln`:
@@ -73,12 +73,12 @@
 ## 4. Browser Coordination and 5-Profile Wasm32 Size Gate
 
 - `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln` import `lib/deflate.aln`; `tests/browser/run_browser_tests.aln` Gate 6 runs **five** zero-import Wasm32 profiles (deltas vs same-toolchain pre-Wave-4A baseline, zero host imports):
-  - **Core (`examples/alien_browser/browser_wasm_core.aln` -> `ab_core.wasm`, `strip_wasm.aln`):** baseline `538,051 B` on `44ec3c1ab`; `< 614,400 B` (600 KiB), `0 B` delta.
+  - **Core (`examples/alien_browser/browser_wasm_core.aln` -> `ab_core.wasm`, `strip_wasm.aln`):** baseline `538,051 B` on `7aa9ab1b2`; `< 614,400 B` (600 KiB), `0 B` delta.
   - **Slim (`examples/alien_browser/browser_wasm_slim.aln` -> `ab_slim.wasm`, `strip_wasm.aln`):** baseline `1,081,879 B`; `< 1,258,291 B` (1.2 MiB), `<= +2,048 B` (target `0 B` or shrinkage).
   - **Split Web (`examples/alien_browser/browser_wasm_web.aln` -> `ab_web.wasm`, `--wasm-strip`):** `<= 3,600,000 B`, `<= +2,048 B`. **Split Media (`examples/alien_browser/browser_wasm_media.aln` -> `ab_media.wasm`, `--wasm-strip`):** `<= 2,400,000 B`, `<= +2,048 B`.
   - **Full (`examples/alien_browser/browser_wasm.aln` -> `ab.wasm`, `strip_wasm.aln`):** baseline `5,659,412 B`; adds `< 6,000,000 B` ceiling and `<= +2,048 B` (targeting shrinkage), 43/43 exports, 15-reload + 20-scroll soak (`peakMem < 96 MiB`, `memEnd <= mem3 + 4 MiB`).
 - **Enforcement rules:** Before/After builds MUST use the same `build/alien` and pinned strip commands, recording exact deltas; live Node Gate 6 is mandatory (a `[SKIP]` is **not** merge evidence).
-- **Browser Gate 17 exception:** `examples/touch/touch_cli.aln build ... --target ambc --release --aot-only --a11y-strict` fails identically on pre-4A `origin/main` (`169bf0d64`; AlienTouch Wave 19D `0a9ccda5d` guard, outside Mobile Media) and is a recorded exception; Gates 1-16 and Gate 17 `test_browser_anet5_mock.aln`, `touch_cli.aln --target aot-c11 --aot-only --a11y-strict`, `touch_browser_demo.aln` pass.
+- **Browser Gate 17 exception:** `examples/touch/touch_cli.aln build ... --target ambc --release --aot-only --a11y-strict` fails identically on pre-4A `origin/main` (`d440d35b4`; AlienTouch Wave 19D `ef94ea917` guard, outside Mobile Media) and is a recorded exception; Gates 1-16 and Gate 17 `test_browser_anet5_mock.aln`, `touch_cli.aln --target aot-c11 --aot-only --a11y-strict`, `touch_browser_demo.aln` pass.
 - **Co-sign requirement:** the AlienBrowser maintainer co-signs before Wave 4A edits `lib/deflate.aln`.
 
 ## 5. Verification Plan and Acceptance Gates
