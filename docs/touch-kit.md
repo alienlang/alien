@@ -88,7 +88,7 @@ All measurements come from [`bench/touch/results_touch_kit.json`](../bench/touch
     public / **101** total theorems, `0 sorry`, `0 axiom`, frozen contract
     [`TouchKitExtractedContract.txt`](../bench/verify/touch_kit/TouchKitExtractedContract.txt), enforced by
     `make verify-touch-kit`).
-  - [`tk_ctrl_3_wcag_contrast_exact_formula`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1554) certifies all 256 sRGB LUT entries directly from the exact WCAG 2.1 transfer function using Init-only exact integer arithmetic and pure kernel `decide`, proving `< 4 Q8` contrast error.
+  - [`tk_ctrl_3_wcag_contrast_exact_formula`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1587) certifies all 256 sRGB LUT entries directly from the exact WCAG 2.1 transfer function using Init-only exact integer arithmetic and pure kernel `decide`, proving `< 4 Q8` contrast error.
 - **Cross-Platform Security & Fuel Guarantees ([`test_parity.aln`](../tests/touch_kit/test_parity.aln)):**
   - All 4 HTTPS validators ([`kit-https-url-valid?`](../lib/touch_kit/kernel.aln#L304), [`tk-image-uri-ok?`](../lib/touch_kit/mob/tk_media.aln#L67), [`tk_device.aln`](../lib/touch_kit/mob/tk_device.aln), [`isSafeImageHttpsUrl`](../ext/touch_kit/web/touch_kit_web.mjs)) enforce one canonical lowercase ASCII DNS host policy (`>= 2` labels, alphabetic TLD lead, rejecting `xn--` A-labels).
   - All 3 image-URI validators ([`kit-image-uri-valid?`](../lib/touch_kit/kernel.aln#L312), [`tk-image-uri-ok?`](../lib/touch_kit/mob/tk_media.aln#L67), [`isSafeImageHttpsUrl`](../ext/touch_kit/web/touch_kit_web.mjs)) enforce identical URI grammar and decoded-byte rules (`bundle://[a-z0-9_]{1,64}` or query-/fragment-/dot-segment-free `https://`, verified across all 24 parity corpus URIs).
@@ -330,14 +330,14 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
 ### 4. Verified Leaf Kernel & `MIR-Mob` Fragment Composer
 
 - **[`touch_kit.kernel`](../lib/touch_kit/kernel.aln) (18 Lean-Extracted Roots -> [22 Lean 4 Proofs](../bench/verify/touch_kit/TouchKitExtractedProof.lean)):**
-  - Color & WCAG 2.1 exact integer math: [`blend-rgba-over`](../lib/touch_kit/kernel.aln#L62), [`srgb-chan-lin-q16`](../lib/touch_kit/kernel.aln#L71), [`wcag-lum-q16`](../lib/touch_kit/kernel.aln#L93), [`wcag-contrast-q8`](../lib/touch_kit/kernel.aln#L100) ([`tk_ctrl_3_wcag_contrast_exact_formula`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1554)).
+  - Color & WCAG 2.1 exact integer math: [`blend-rgba-over`](../lib/touch_kit/kernel.aln#L62), [`srgb-chan-lin-q16`](../lib/touch_kit/kernel.aln#L71), [`wcag-lum-q16`](../lib/touch_kit/kernel.aln#L93), [`wcag-contrast-q8`](../lib/touch_kit/kernel.aln#L100) ([`tk_ctrl_3_wcag_contrast_exact_formula`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1587)).
   - Presentation & routing safety: [`present-id-valid?`](../lib/touch_kit/kernel.aln#L110),
     [`present-can-push?`](../lib/touch_kit/kernel.aln#L113),
     [`present-pop-depth`](../lib/touch_kit/kernel.aln#L119),
     [`present-pop-to-root-depth`](../lib/touch_kit/kernel.aln#L125),
     [`deep-link-parse-pos-id`](../lib/touch_kit/kernel.aln#L206)
     ([`tk_nav_1_depth_bounded`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L677) ..
-    [`tk_nav_6_deep_link_pos_id_no_overflow`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L846)).
+    [`tk_nav_6_deep_link_pos_id_no_overflow`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L847)).
   - Single-consumer scroll conservation: [`collapse-step`](../lib/touch_kit/kernel.aln#L134),
     [`collapse-rebound`](../lib/touch_kit/kernel.aln#L168),
     [`collapse-sync-jump`](../lib/touch_kit/kernel.aln#L179),
@@ -347,17 +347,17 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
     ..
     [`tk_scroll_8_sign_monotone_and_expand`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L635)).
   - Capabilities, controls, pagination, & URI guards: [`kit-cap-allowed?`](../lib/touch_kit/kernel.aln#L211)
-    ([`tk_cap_1_zero_denies_required`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L898) ..
-    [`tk_cap_3_attenuation_monotone`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L932)),
+    ([`tk_cap_1_zero_denies_required`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L931) ..
+    [`tk_cap_3_attenuation_monotone`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L965)),
     [`slider-snap-q4`](../lib/touch_kit/kernel.aln#L215)
-    ([`tk_ctrl_1_slider_bounds_and_endpoints`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1077),
-    [`tk_ctrl_2_slider_nearest_tick_optimal`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1094)),
+    ([`tk_ctrl_1_slider_bounds_and_endpoints`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1110),
+    [`tk_ctrl_2_slider_nearest_tick_optimal`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1127)),
     [`grid-row-count`](../lib/touch_kit/kernel.aln#L231)
-    ([`tk_ctrl_4_grid_row_count_exact`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1666)),
+    ([`tk_ctrl_4_grid_row_count_exact`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1699)),
     [`list-window-clamp`](../lib/touch_kit/kernel.aln#L236),
     [`page-can-consume?`](../lib/touch_kit/kernel.aln#L242) /
     [`page-consume-terminal`](../lib/touch_kit/kernel.aln#L246)
-    ([`tk_ctrl_5_pagination_one_shot_consumption`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1687)),
+    ([`tk_ctrl_5_pagination_one_shot_consumption`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1720)),
     [`kit-https-url-valid?`](../lib/touch_kit/kernel.aln#L304), and
     [`kit-image-uri-valid?`](../lib/touch_kit/kernel.aln#L312).
 - **[`touch_kit.bundle`](../lib/touch_kit/bundle.aln):**
