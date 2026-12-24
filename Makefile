@@ -1379,7 +1379,7 @@ test-ml-train: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	$(MAKE) -C ext/ml/train c11-check host-whitebox ALIEN="$$PWD/build/alien" ALIEN_RUN="$$PWD/build/alien-run" ALIEN_IR_VERIFY="$$PWD/build/alien-ir-verify" test-pure-aln; \
 	build/alien-run --lib-dir lib tests/ml/llm/m37_train_cuda_pure_aln_test.aln
 
-test-ml-dw-gpu: build/alien-compiler build/alien build/alien-run
+test-ml-dw-gpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	$(MAKE) -C ext/ml/dw_gpu ALIEN="$$PWD/build/alien" ALIEN_RUN="$$PWD/build/alien-run" line-gate c11-check host-test aln-test aln-ffi-check; \
 	build/alien-run --lib-dir lib tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln
@@ -5092,7 +5092,7 @@ verify-vlm: build/alien-compiler build/alien build/alien-run build/alien-ir-veri
 
 
 # Verify AlienDW-GPU Init-only Lean 4 proofs, 3-way C11/Alien/Lean planner parity, and FFI ABI check.
-verify-dw-gpu: build/alien-compiler build/alien build/alien-run
+verify-dw-gpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	for f in bench/verify/dw_gpu/DwArenaProofs.lean bench/verify/dw_gpu/DwRelSemanticsProofs.lean bench/verify/dw_gpu/DwRadixBoundsProofs.lean bench/verify/dw_gpu/DwHashJoinProofs.lean bench/verify/dw_gpu/DwPqQuantProofs.lean bench/verify/dw_gpu/diff_planner_check.lean; do \
 	  test -f "$$f"; \

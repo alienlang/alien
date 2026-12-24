@@ -1,0 +1,414 @@
+;;; ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln -- Freestanding zero-UND Typed Alien-S C-ABI leaves for
+;;; ext/ml/dw_gpu/dw_arena_manifest.h (closed-form VRAM arena planner) and ext/ml/dw_gpu/dw_guards.h (admission guards).
+;;;
+;;; 8 hidden exports: c9d_validate_config, c9d_arena_plan, c9d_plan_equal, c9d_dense_hint, c9d_mask_valid_tail,
+;;; c9d_sort_flags, c9d_scale_f32_ok, c9d_bf16_bits_ok. Every loop runs at most 25 times and no leaf allocates.
+;;; The two C headers pin every field offset, struct size, enum value and planner constant used here with static_assert.
+;;;
+;;; Return codes are the DW_* ABI codes: 0 DW_OK, 1 DW_ERR_INVALID_ARG, 2 DW_ERR_PLAN_INVALID, 3 DW_ERR_VRAM_BUDGET.
+;;; The planner only runs on a config that c9d_validate_config admitted, which bounds every field and keeps every size
+;;; below 2^55. Small terms (a u32 field times a constant or an element width) cannot leave 63 bits and are padded inline as
+;;; (x + 255) & -256. The large products (bytes x slots, rows x dim, queries x k) and the region totals still go through
+;;; span, add-ck and max-ck: they return -1 for a negative operand or a result past 2^63 - 1, a -1 operand stays -1, and one
+;;; sign test at the end turns it into DW_ERR_PLAN_INVALID.
+;;; Compiled via `build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <host> --out-obj`.
+
+;; Mirror of DwConfig (dw_abi_types.h): 28 u32 + 8 u64 = 176 bytes. build0 is max_build_rows[0]; entry t is at 112 + 8t.
+(struct-layout DwCfg
+  (abi_version u32) (struct_size u32) (device_id u32) (max_col_slots u32)
+  (max_rows_per_slot u32) (max_col_elem_bytes u32) (max_hash_tables u32)
+  (max_hash_partitions u32) (max_hash_key_bytes u32) (max_groups u32)
+  (max_vec_n u32) (max_vec_d u32) (vec_dtype u32) (max_queries u32) (max_k u32) (max_r u32)
+  (max_nlist u32) (max_m_sub u32) (max_graph_deg u32) (max_upper_levels u32)
+  (max_upper_nodes u32) (max_upper_edges u32) (max_graph_visited_cap u32)
+  (max_itopk u32) (max_search_width u32) (rerank_fp32_enabled u32)
+  (ivfpq_build_enabled u32) (flags u32)
+  (build0 u64) (build1 u64) (build2 u64) (build3 u64) (build4 u64) (build5 u64)
+  (staging_bytes u64)
+  (vram_budget_bytes u64))
+
+;; Mirror of DwArenaPlan (dw_abi_types.h): 4 u32 + 25 u64 = 216 bytes. slots0 is bucket_slots[0]; entry t is at 112 + 8t.
+(struct-layout DwPlan
+  (abi_version u32) (struct_size u32) (pad0 u32) (pad1 u32)
+  (off_r0 u64) (sz_r0 u64) (off_r1 u64) (sz_r1 u64) (off_r2 u64) (sz_r2 u64)
+  (off_r3 u64) (sz_r3 u64) (off_r4 u64) (sz_r4 u64)
+  (slot_data_bytes u64) (slot_valid_bytes u64)
+  (slots0 u64) (slots1 u64) (slots2 u64) (slots3 u64) (slots4 u64) (slots5 u64)
+  (sz_filter_work u64) (sz_sort_work u64) (sz_join_work u64)
+  (sz_agg_work u64) (sz_tpch_work u64) (sz_vec_work u64) (total_slab_bytes u64))
+
+;; ---------------------------------------------------------------------------
+;; 1. Checked size arithmetic (-1 is the sticky overflow marker)
+;; ---------------------------------------------------------------------------
+
+;; a + b, or -1 when an operand is negative or the sum needs more than 63 bits.
+(def- add-ck ((a i64) (b i64)) -> i64
+  (if (or (< a 0) (< b 0) (< (+ a b) 0)) (return -1))
+  (return (+ a b)))
+
+;; The larger of a and b, or -1 when either is already the overflow marker.
+(def- max-ck ((a i64) (b i64)) -> i64
+  (if (or (< a 0) (< b 0)) (return -1))
+  (return (if (> a b) a b)))
+
+;; Appends one 256-byte aligned array of elems * bytes to a region of acc bytes: acc + align256(elems * bytes), or -1 when
+;; an operand is negative or a step needs more than 63 bits.
+(def- span ((acc i64) (elems i64) (bytes i64)) -> i64
+  (let ((raw i64 (* elems bytes)))
+    (if (or (< (bit-or acc (bit-or elems bytes)) 0) (!= (umulh elems bytes) 0) (u> raw 0x7fffffffffffff00)) (return -1))
+    (let ((sum i64 (+ acc (bit-and (+ raw 255) -256))))
+      (return (if (< sum 0) -1 sum)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. DwConfig admission
+;; ---------------------------------------------------------------------------
+
+;; Element bytes of a supported vector dtype (F32 = 5, F16 = 7, BF16 = 8, I8 = 9, FP8_E4M3 = 11), or 0 for any other one.
+(def- vec-elem-bytes ((dt i64)) -> i64
+  (return (cond ((= dt 5) 4) ((or (= dt 7) (= dt 8)) 2) ((or (= dt 9) (= dt 11)) 1) (t 0))))
+
+;; 1 iff the relational half of an ABI-checked config is admissible: slots, rows, element and key widths, groups,
+;; staging ring, hash partitions (a power of two in [1, 512]) and the build rows of every enabled hash table.
+(def- rel-config-ok ((cfg (slice u8))) -> i64
+  (if (< (len cfg) (sizeof DwCfg)) (return 0))
+  (let ((eb i64 (field-get DwCfg max_col_elem_bytes cfg 0))
+        (stg i64 (field-get DwCfg staging_bytes cfg 0))
+        (tabs i64 (field-get DwCfg max_hash_tables cfg 0))
+        (kb i64 (field-get DwCfg max_hash_key_bytes cfg 0))
+        (parts i64 (field-get DwCfg max_hash_partitions cfg 0))
+        (i i64 0))
+    (if (or (u> (- (field-get DwCfg max_col_slots cfg 0) 1) 255)
+            (> (field-get DwCfg max_rows_per_slot cfg 0) 2147483646)
+            (and (!= eb 1) (!= eb 2) (!= eb 4) (!= eb 8))
+            (> (field-get DwCfg max_groups cfg 0) 536870912)
+            (and (!= stg 0) (or (u< stg 4096) (!= (bit-and stg 15) 0) (u> stg 268435456)))
+            (> tabs 6)
+            (and (!= kb 4) (!= kb 8))
+            (u> (- parts 1) 511)
+            (!= (bit-and parts (- parts 1)) 0))
+      (return 0))
+    (while (< i tabs)
+      (if (u> (load-u64 cfg (+ (offsetof DwCfg build0) (shl i 3))) 536870911) (return 0))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; 1 iff the vector half of an ABI-checked config is admissible. vec_dtype 0 (DW_TYPE_NONE) requires every vector field
+;; to be 0 (except the graph search knobs, which are ignored without a graph).
+(def- vec-config-ok ((cfg (slice u8))) -> i64
+  (if (< (len cfg) (sizeof DwCfg)) (return 0))
+  (let ((dt i64 (field-get DwCfg vec_dtype cfg 0))
+        (n i64 (field-get DwCfg max_vec_n cfg 0))
+        (d i64 (field-get DwCfg max_vec_d cfg 0))
+        (q i64 (field-get DwCfg max_queries cfg 0))
+        (k i64 (field-get DwCfg max_k cfg 0))
+        (r i64 (field-get DwCfg max_r cfg 0))
+        (nl i64 (field-get DwCfg max_nlist cfg 0))
+        (ms i64 (field-get DwCfg max_m_sub cfg 0))
+        (deg i64 (field-get DwCfg max_graph_deg cfg 0))
+        (levels i64 (field-get DwCfg max_upper_levels cfg 0)))
+    (if (= dt 0)
+      (return (if (= 0 (bit-or (bit-or (bit-or (bit-or n d) (bit-or q k)) (bit-or (bit-or r nl) (bit-or ms deg)))
+                               (bit-or (bit-or (bit-or levels (field-get DwCfg max_upper_nodes cfg 0))
+                                               (field-get DwCfg max_upper_edges cfg 0))
+                                       (bit-or (field-get DwCfg rerank_fp32_enabled cfg 0)
+                                               (field-get DwCfg ivfpq_build_enabled cfg 0)))))
+                1 0)))
+    (if (or (= (call-leaf vec-elem-bytes dt) 0)
+            (> n 2147483646)
+            (u> (- d 1) 4095)
+            (and (or (!= q 0) (!= k 0)) (or (u> (- q 1) 65535) (u> (- k 1) 255)))
+            (< r k) (> r 256) (> nl 65536) (> ms 256) (> levels 32)
+            (and (!= deg 0) (!= deg 32) (!= deg 64)))
+      (return 0))
+    (if (and (!= deg 0)
+             (or (u> (- (field-get DwCfg max_graph_visited_cap cfg 0) 64) 1048512)
+                 (u> (- (field-get DwCfg max_itopk cfg 0) 1) 255)
+                 (u> (- (field-get DwCfg max_search_width cfg 0) 1) 15)))
+      (return 0))
+    (return 1)))
+
+;; Exported DwConfig admission check: 1 (INVALID_ARG) for a NULL or short cfg, a wrong ABI version or struct_size, or a
+;; non-boolean flag, then 2 (PLAN_INVALID) for any out-of-range field, else 0. A caller of an older ABI may own only the
+;; 8 header bytes, so nothing past them is loaded before both header words match.
+(def c9d_validate_config ((cfg (slice u8))) -> i64
+  (if (or (slice-null? cfg) (< (len cfg) (sizeof DwCfg))) (return 1))
+  (if (or (!= (field-get DwCfg abi_version cfg 0) 1) (!= (field-get DwCfg struct_size cfg 0) (sizeof DwCfg))) (return 1))
+  (if (or (> (field-get DwCfg rerank_fp32_enabled cfg 0) 1) (> (field-get DwCfg ivfpq_build_enabled cfg 0) 1)) (return 1))
+  (if (or (= (call-leaf rel-config-ok cfg) 0) (= (call-leaf vec-config-ok cfg) 0)) (return 2))
+  (return 0))
+
+;; ---------------------------------------------------------------------------
+;; 3. Closed-form arena planner (regions R0 columns, R1 hash tables, R2 vectors, R3 control, R4 operator work)
+;; ---------------------------------------------------------------------------
+
+;; Bytes of the validity bitmap of rows rows (one bit each, whole u32 words) plus a 64-byte tail pad, 256-byte aligned.
+(def- bitmap-bytes ((rows i64)) -> i64
+  (return (bit-and (+ (shl (shr (+ rows 31) 5) 2) 319) -256)))
+
+;; Largest max_build_rows entry of the enabled hash tables.
+(def- max-build-rows ((cfg (slice u8))) -> i64
+  (if (< (len cfg) (sizeof DwCfg)) (return -1))
+  (let ((tabs i64 (field-get DwCfg max_hash_tables cfg 0))
+        (mb i64 0)
+        (i i64 0))
+    (while (and (< i tabs) (< i 6))
+      (let ((b i64 (load-u64 cfg (+ (offsetof DwCfg build0) (shl i 3)))))
+        (if (u> b mb) (set! mb b)))
+      (set! i (+ i 1)))
+    (return mb)))
+
+;; Bucket count of one hash table: 4 * build + 17 * partitions (0 for an empty table), below 2^32 for admitted fields.
+(def- table-slots ((build i64) (parts i64)) -> i64
+  (return (if (= build 0) 0 (+ (shl build 2) (* 17 parts)))))
+
+;; R1 hash tables: bytes of the key, row-id, next, build-row and partition-offset (x2) arrays of every enabled table.
+(def- plan-r1 ((cfg (slice u8))) -> i64
+  (if (< (len cfg) (sizeof DwCfg)) (return -1))
+  (let ((parts i64 (field-get DwCfg max_hash_partitions cfg 0))
+        (kb i64 (field-get DwCfg max_hash_key_bytes cfg 0))
+        (tabs i64 (field-get DwCfg max_hash_tables cfg 0))
+        (sz i64 0)
+        (i i64 0))
+    (while (and (< i tabs) (< i 6))
+      (let ((b i64 (load-u64 cfg (+ (offsetof DwCfg build0) (shl i 3)))))
+        (if (!= b 0)
+          (let ((slots i64 (call-leaf table-slots b parts)))
+            (if (or (u> b 4294967295) (u> slots 4294967295)) (return -1))
+            (set! sz (call-leaf add-ck sz (+ (shl (+ (bit-and (+ (shl slots 2) 255) -256)
+                                                     (bit-and (+ (shl (+ parts 1) 2) 255) -256))
+                                                  1)
+                                             (bit-and (+ (shl b 2) 255) -256))))
+            (set! sz (call-leaf span sz slots kb)))))
+      (set! i (+ i 1)))
+    (return sz)))
+
+;; R2 resident vectors: query and base blocks (quantized, optional FP32 rerank copy, 2 u32 and 1 u64 side arrays), IVF-PQ
+;; index and layered graph. Returns 0 when vectors are disabled.
+(def- plan-r2 ((cfg (slice u8))) -> i64
+  (if (< (len cfg) (sizeof DwCfg)) (return -1))
+  (let ((eb i64 (call-leaf vec-elem-bytes (field-get DwCfg vec_dtype cfg 0)))
+        (n i64 (field-get DwCfg max_vec_n cfg 0))
+        (d i64 (field-get DwCfg max_vec_d cfg 0))
+        (q i64 (field-get DwCfg max_queries cfg 0))
+        (k i64 (field-get DwCfg max_k cfg 0))
+        (nl i64 (field-get DwCfg max_nlist cfg 0))
+        (deg i64 (field-get DwCfg max_graph_deg cfg 0))
+        (un i64 (field-get DwCfg max_upper_nodes cfg 0))
+        (sz i64 0))
+    (if (= eb 0) (return 0))
+    ;; Row bytes, padded to 16: rb of the stored dtype and fb of the FP32 copy (0 when the rerank copy is disabled).
+    (let* ((rb i64 (bit-and (+ (* d eb) 15) -16))
+           (df i64 (shl (bit-and (+ d 3) -4) 2))
+           (fb i64 (if (!= (field-get DwCfg rerank_fp32_enabled cfg 0) 0) df 0)))
+      (if (and (> q 0) (> k 0))
+        (let ((qk i64 (call-leaf span 0 (* q k) 4)))
+          (set! sz (+ (shl (bit-and (+ (shl q 2) 255) -256) 1) (bit-and (+ (shl q 3) 255) -256)))
+          (set! sz (call-leaf add-ck (call-leaf add-ck sz qk) qk))
+          (set! sz (call-leaf span (call-leaf span sz q rb) q fb))))
+      (if (> n 0)
+        (progn
+          (set! sz (call-leaf add-ck sz (+ (shl (bit-and (+ (shl n 2) 255) -256) 1) (bit-and (+ (shl n 3) 255) -256))))
+          (set! sz (call-leaf span (call-leaf span sz n rb) n fb))))
+      (if (> nl 0)
+        ;; Centroids, 256-entry codebooks, list offsets and lengths, then codes and ids. Each inverted list is padded to 32
+        ;; rows, so nivf = n + 31 * nlist bounds the coded rows.
+        (let ((nivf i64 (+ n (* 31 nl))))
+          (set! sz (call-leaf add-ck sz (+ (+ (shl d 10) (bit-and (+ (shl (+ nl 1) 2) 255) -256))
+                                           (+ (bit-and (+ (shl nl 2) 255) -256) (bit-and (+ (shl nivf 2) 255) -256)))))
+          (set! sz (call-leaf span (call-leaf span sz nl df) nivf (field-get DwCfg max_m_sub cfg 0))))))
+    (if (and (> deg 0) (> n 0))
+      (progn
+        (if (> un 0)
+          ;; Level offsets, row pointers, edges, then node ids and down pointers of the upper layers.
+          (set! sz (call-leaf add-ck sz
+                              (+ (+ (bit-and (+ (shl (+ (field-get DwCfg max_upper_levels cfg 0) 1) 2) 255) -256)
+                                    (bit-and (+ (shl (+ un 1) 2) 255) -256))
+                                 (+ (bit-and (+ (shl (field-get DwCfg max_upper_edges cfg 0) 2) 255) -256)
+                                    (shl (bit-and (+ (shl un 2) 255) -256) 1))))))
+        (set! sz (call-leaf span sz (* n deg) 4))))
+    (return sz)))
+
+;; IVF-PQ search and build work bytes for nl >= 1 lists: max(row bitmap, coarse split or probe scratch, k-means train or
+;; assign scratch), with 512 CTAs, 256-entry PQ tables, an 8-way coarse split and at most 262144 training rows. A term that
+;; is a multiple of 256 bytes needs no padding.
+(def- ivf-work ((cfg (slice u8)) (nl i64)) -> i64
+  (if (< (len cfg) (sizeof DwCfg)) (return -1))
+  (let* ((q i64 (field-get DwCfg max_queries cfg 0))
+         (qr i64 (* q (field-get DwCfg max_r cfg 0)))
+         (fb i64 (shl (bit-and (+ (field-get DwCfg max_vec_d cfg 0) 3) -4) 2))
+         (lists i64 (bit-and (+ (shl (+ nl 1) 2) 255) -256))
+         (sz i64 (call-leaf bitmap-bytes (field-get DwCfg max_vec_n cfg 0))))
+    (if (> q 0)
+      ;; Probe: q x 256 x 12 B, list prefix, q x 256 x r x 8 B, q x r x 8 B, 512 x 256 x m_sub x 4 B and the row bitmap.
+      (let ((probe i64 (call-leaf span (+ (+ (* q 3072) lists) (+ (shl (field-get DwCfg max_m_sub cfg 0) 19) sz)) qr 8)))
+        (set! probe (call-leaf span probe qr 2048))
+        ;; q x 256 x 8 B of base state plus the larger of the coarse split (8 x base) and the probe. It covers the bitmap.
+        (set! sz (call-leaf add-ck (shl q 11) (call-leaf max-ck (shl q 14) probe)))))
+    (if (!= (field-get DwCfg ivfpq_build_enabled cfg 0) 0)
+      ;; Train: 262144 rows and assignments, then c = max(nlist, 256) centroids and counts. Assign: n ids and a list prefix.
+      (let* ((c i64 (if (> nl 256) nl 256))
+             (train i64 (call-leaf span (call-leaf span (shl (+ fb 4) 18) c fb) c 4)))
+        (set! sz (call-leaf max-ck sz (call-leaf max-ck train (+ lists (bit-and (+ (shl (field-get DwCfg max_vec_n cfg 0) 2) 255) -256)))))))
+    (return sz)))
+
+;; Vector operator work bytes: max(exact-search top-k scratch, ivf-work, graph visited / candidate / top-k u64 tables of
+;; 512 graph CTAs), or 0 when vectors are disabled.
+(def- plan-vec-work ((cfg (slice u8))) -> i64
+  (if (< (len cfg) (sizeof DwCfg)) (return -1))
+  (let ((qr i64 (* (field-get DwCfg max_queries cfg 0)
+                   (if (!= (field-get DwCfg rerank_fp32_enabled cfg 0) 0)
+                     (field-get DwCfg max_r cfg 0)
+                     (field-get DwCfg max_k cfg 0))))
+        (nl i64 (field-get DwCfg max_nlist cfg 0))
+        (deg i64 (field-get DwCfg max_graph_deg cfg 0))
+        (sz i64 0))
+    (if (= (field-get DwCfg vec_dtype cfg 0) 0) (return 0))
+    (set! sz (call-leaf span (call-leaf span 0 qr 512) qr 8))
+    (if (> nl 0) (set! sz (call-leaf max-ck sz (call-leaf ivf-work cfg nl))))
+    (if (> deg 0)
+      (let ((cand i64 (+ (field-get DwCfg max_itopk cfg 0) (* (field-get DwCfg max_search_width cfg 0) deg))))
+        (set! sz (call-leaf max-ck sz (shl (+ (+ (field-get DwCfg max_graph_visited_cap cfg 0) cand)
+                                              (field-get DwCfg max_itopk cfg 0))
+                                           12)))))
+    (return sz)))
+
+;; Exported arena planner: validates cfg (its code wins), then 1 (INVALID_ARG) for a NULL or short out, 2 (PLAN_INVALID)
+;; on overflow, 3 (VRAM_BUDGET) when a nonzero vram_budget_bytes is below the slab, else 0 with the 216-byte plan in out.
+;; All sizes are computed before the first store, so out is untouched on every error.
+(def c9d_arena_plan ((cfg (slice u8)) (out (slice u8 mut))) -> i64
+  (let ((rc i64 (call-leaf c9d_validate_config cfg)))
+    (if (!= rc 0) (return rc)))
+  (if (or (slice-null? out) (< (len out) (sizeof DwPlan))) (return 1))
+  (let* ((rows i64 (field-get DwCfg max_rows_per_slot cfg 0))
+         (parts i64 (field-get DwCfg max_hash_partitions cfg 0))
+         (tabs i64 (field-get DwCfg max_hash_tables cfg 0))
+         (budget i64 (field-get DwCfg vram_budget_bytes cfg 0))
+         ;; R0: max_col_slots column slots, each a data array (64-byte tail pad) and a validity bitmap.
+         (data i64 (bit-and (+ (* rows (field-get DwCfg max_col_elem_bytes cfg 0)) 319) -256))
+         (valid i64 (call-leaf bitmap-bytes rows))
+         (r0 i64 (call-leaf span 0 (+ data valid) (field-get DwCfg max_col_slots cfg 0)))
+         (r1 i64 (call-leaf plan-r1 cfg))
+         (r2 i64 (call-leaf plan-r2 cfg))
+         ;; R4 is shared: operators never overlap in time, so it holds the largest of the six work areas.
+         (tiles i64 (shr (+ rows 4095) 12))
+         (row4 i64 (bit-and (+ (shl rows 2) 255) -256))
+         (row8 i64 (bit-and (+ (shl rows 3) 255) -256))
+         (row16 i64 (bit-and (+ (shl rows 4) 255) -256))
+         ;; Filter: one u32 status and two u64 prefix entries for each 4096-row tile, plus one sentinel tile.
+         (flt i64 (+ (shl (bit-and (+ (shl (+ tiles 1) 3) 255) -256) 1) (bit-and (+ (shl (+ tiles 1) 2) 255) -256)))
+         ;; Sort: 5 u64 row arrays (2 key and 2 value ping-pong buffers, validity), 8 x 2048 u64 histograms and the lookback
+         ;; table of the 11-bit passes (2048 u32 bins for each tile), which covers the 8-bit one (256 bins x 20 B).
+         (srt i64 (+ (+ (* 5 row8) 131072) (shl tiles 13)))
+         ;; Join: 16-byte build and probe partition entries, u32 match counts, the filter lookback and a sort (which covers the
+         ;; alternative of one u64 row array).
+         (join i64 (call-leaf span (+ (+ row16 row4) (+ flt srt)) (call-leaf max-build-rows cfg) 16))
+         ;; Aggregation: a dense 212992-byte table for each of 512 CTAs, or 224-byte hash entries (the smallest power of two
+         ;; >= max(16, 2 * groups), plus one overflow entry), 16-byte row entries, partition offsets and a sort.
+         (groups i64 (field-get DwCfg max_groups cfg 0))
+         (cap i64 (if (<= groups 8) 16 (shl 1 (- 64 (clz (- (shl groups 1) 1))))))
+         (hash i64 (call-leaf span (+ (+ row16 srt) (bit-and (+ (shl (+ parts 1) 2) 255) -256)) (+ cap 1) 224))
+         (agg i64 (call-leaf max-ck (* 512 212992) hash))
+         ;; Fused queries: distinct (u32 and u64 row arrays and a sort) or ClickBench (1024 16-byte entries and an aggregation).
+         ;; The Q1 (384 B) and Q9 (2800 B) states of 512 CTAs always fit in the dense aggregation table.
+         (qry i64 (call-leaf max-ck (+ (+ row4 row8) srt) (call-leaf add-ck agg 16384)))
+         (vec i64 (call-leaf plan-vec-work cfg))
+         ;; The filter is part of the join, the sort of the hash aggregation and the aggregation of the ClickBench area.
+         (r4 i64 (call-leaf max-ck join (call-leaf max-ck qry vec)))
+         (off2 i64 (call-leaf add-ck r0 r1))
+         (off3 i64 (call-leaf add-ck off2 r2))
+         (off4 i64 (call-leaf add-ck off3 2048))
+         (total i64 (call-leaf add-ck off4 r4)))
+    (if (< total 0) (return 2))
+    (if (and (!= budget 0) (u> total budget)) (return 3))
+    ;; Snapshot all active tables before storing: the output slice may overlap cfg at any byte offset.
+    (let ((s0 i64 (if (> tabs 0) (call-leaf table-slots (field-get DwCfg build0 cfg 0) parts) 0))
+          (s1 i64 (if (> tabs 1) (call-leaf table-slots (field-get DwCfg build1 cfg 0) parts) 0))
+          (s2 i64 (if (> tabs 2) (call-leaf table-slots (field-get DwCfg build2 cfg 0) parts) 0))
+          (s3 i64 (if (> tabs 3) (call-leaf table-slots (field-get DwCfg build3 cfg 0) parts) 0))
+          (s4 i64 (if (> tabs 4) (call-leaf table-slots (field-get DwCfg build4 cfg 0) parts) 0))
+          (s5 i64 (if (> tabs 5) (call-leaf table-slots (field-get DwCfg build5 cfg 0) parts) 0)))
+      (field-put! DwPlan slots0 out 0 s0)
+      (field-put! DwPlan slots1 out 0 s1)
+      (field-put! DwPlan slots2 out 0 s2)
+      (field-put! DwPlan slots3 out 0 s3)
+      (field-put! DwPlan slots4 out 0 s4)
+      (field-put! DwPlan slots5 out 0 s5))
+    (field-put! DwPlan abi_version out 0 1)
+    (field-put! DwPlan struct_size out 0 (sizeof DwPlan))
+    (put-u64! out (offsetof DwPlan pad0) 0)
+    (field-put! DwPlan off_r0 out 0 0)
+    (field-put! DwPlan sz_r0 out 0 r0)
+    (field-put! DwPlan off_r1 out 0 r0)
+    (field-put! DwPlan sz_r1 out 0 r1)
+    (field-put! DwPlan off_r2 out 0 off2)
+    (field-put! DwPlan sz_r2 out 0 r2)
+    (field-put! DwPlan off_r3 out 0 off3)
+    (field-put! DwPlan sz_r3 out 0 2048)
+    (field-put! DwPlan off_r4 out 0 off4)
+    (field-put! DwPlan sz_r4 out 0 r4)
+    (field-put! DwPlan slot_data_bytes out 0 data)
+    (field-put! DwPlan slot_valid_bytes out 0 valid)
+    (field-put! DwPlan sz_filter_work out 0 flt)
+    (field-put! DwPlan sz_sort_work out 0 srt)
+    (field-put! DwPlan sz_join_work out 0 join)
+    (field-put! DwPlan sz_agg_work out 0 agg)
+    (field-put! DwPlan sz_tpch_work out 0 qry)
+    (field-put! DwPlan sz_vec_work out 0 vec)
+    (field-put! DwPlan total_slab_bytes out 0 total)
+    (return 0)))
+
+;; Exported plan equality: 1 iff both 216-byte plans are present and agree on every field but the padding words at
+;; [8, 16), else 0.
+(def c9d_plan_equal ((a (slice u8)) (b (slice u8))) -> i64
+  (if (or (slice-null? a) (slice-null? b) (< (len a) (sizeof DwPlan)) (< (len b) (sizeof DwPlan))) (return 0))
+  (if (!= (load-u64 a 0) (load-u64 b 0)) (return 0))
+  (let ((i i64 (offsetof DwPlan off_r0)))
+    (while (<= i (- (sizeof DwPlan) 8))
+      (if (!= (load-u64 a i) (load-u64 b i)) (return 0))
+      (set! i (+ i 8))))
+  (return 1))
+
+;; ---------------------------------------------------------------------------
+;; 4. Operator argument guards
+;; ---------------------------------------------------------------------------
+
+;; Exported dense-key hint guard: 1 with hmax - hmin + 1 stored in the u64 out when hmin <= hmax (signed iff is_signed is
+;; nonzero) and the span fits the unsigned dense_cap, else 0 with out untouched. The unsigned difference is exact for
+;; every ordered pair, so INT64_MIN .. INT64_MAX cannot wrap into a small span.
+(def c9d_dense_hint ((hmin i64) (hmax i64) (dense_cap i64) (is_signed i64) (out (slice u8 mut))) -> i64
+  (let ((bias i64 (if (!= is_signed 0) (shl 1 63) 0)))
+    (if (or (u> (bit-xor hmin bias) (bit-xor hmax bias)) (u>= (- hmax hmin) dense_cap)) (return 0)))
+  (if (or (slice-null? out) (< (len out) 8)) (return 0))
+  (put-u64! out 0 (+ (- hmax hmin) 1))
+  (return 1))
+
+;; Exported validity-bitmap tail mask: clears the bits at and above n_rows in the last partial u32 word. Returns 1 when a
+;; word was masked, 0 for NULL words or a whole number of words. Negative lengths or row counts always return -1,
+;; as does a partial word outside the slice.
+(def c9d_mask_valid_tail ((words (slice u8 mut)) (n_rows i64)) -> i64
+  (if (or (< (len words) 0) (< n_rows 0)) (return -1))
+  (let ((rem i64 (bit-and n_rows 31))
+        (o i64 (shl (shr n_rows 5) 2)))
+    (if (or (slice-null? words) (= rem 0)) (return 0))
+    (if (or (< (len words) 4) (> o (- (len words) 4))) (return -1))
+    (put-u32! words o (bit-and (load-u32 words o) (- (shl 1 rem) 1)))
+    (return 1)))
+
+;; Exported sort flag guard: canonical NaN / -0.0 output (bit 1) needs the SQL canonical order (bit 0) and an F32 (5) or
+;; F64 (6) key, else 1 (INVALID_ARG). Every other combination is 0 (OK).
+(def c9d_sort_flags ((flags i64) (dtype i64)) -> i64
+  (return (if (and (!= (bit-and flags 2) 0) (or (= (bit-and flags 1) 0) (and (!= dtype 5) (!= dtype 6)))) 1 0)))
+
+;; 1 iff the f32 with these bits lies in the quantization scale domain [1e-12f, 1e12f]. Nonnegative f32 values order like
+;; their bits, and a negative value, infinity or NaN has larger bits than 1e12f (0x5368d4a5).
+(def- scale-bits-ok ((bits i64)) -> i64
+  (return (if (and (>= bits 0x2b8cbccc) (<= bits 0x5368d4a5)) 1 0)))
+
+;; Exported quantization scale guard: 1 iff s is finite and in [1e-12f, 1e12f].
+(def c9d_scale_f32_ok ((s f32)) -> i64
+  (return (call-leaf scale-bits-ok (bit-and (f32->bits s) 0xffffffff))))
+
+;; Exported BF16 element guard on the low 16 bits: 1 iff the value is +-0 or its magnitude is in [1e-12f, 1e12f].
+(def c9d_bf16_bits_ok ((bits i64)) -> i64
+  (let ((mag i64 (shl (bit-and bits 0x7fff) 16)))
+    (return (if (= mag 0) 1 (call-leaf scale-bits-ok mag)))))
