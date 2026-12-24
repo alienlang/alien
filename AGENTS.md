@@ -9,6 +9,8 @@ Before starting work, read the playbook(s) matching your task in [`docs/agents/`
 - **Performance, Benchmarks, `--opt-notes`, Vectorization/Alias Passes, Tradeoff Policy ([`docs/tradeoff-framework.md`](docs/tradeoff-framework.md)) & Perf-Guard:** [`docs/agents/perf.md`](docs/agents/perf.md)
 - **Translation Validation & Optimizer Verification (`--check-alloc`, `--check-reshape`, `--verify-compile`, `--verify-ir`, `make test-tv-x86`):** [`docs/agents/tv-for-optimizers.md`](docs/agents/tv-for-optimizers.md)
 - **Compiler (`src/`), AIR/MIR, Runtime (Alien-S / Typed Alien-S) & Multi-Target Backends:** [`docs/agents/compiler.md`](docs/agents/compiler.md)
+- **Lean:** Follow the [proof authoring rules](docs/agents/proof-authoring.md) before writing or extending a proof.
+  Never copy production logic into a shadow model. Use fast Pure `.aln` tests unless a coupled proof adds a guarantee.
 - **Formal Verification, Lean 4 Provenance, Checked Wire Codecs & Translation Validation:** [`docs/agents/verification.md`](docs/agents/verification.md)
 - **3-Frontier-LLM Adversarial Code & Design Reviews, Pre-Push Hooks, Maturity & PR/Issue Triage:** [`docs/agents/review.md`](docs/agents/review.md)
 - **Machine Learning (`lib/ml/`, `ext/ml/`), Pure-Alien GPU (PTX/Metal/Vulkan) & LLM Serving:** [`docs/agents/ml-gpu.md`](docs/agents/ml-gpu.md)

@@ -34,5 +34,11 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
   [`AlienTrain-GPU`](../designs/ml/alien-train-gpu-design.md), and
   [`AlienDW-GPU`](../designs/ml/alien-dw-gpu-design.md), measure and protect steady-state throughput, TTFT
   p50, ITL p99 tail latency, cold-start time, host peak RSS, and strict per-process NVML VRAM.
-- **Static VRAM Arenas & Lean 4 Proof Pins:** Keep single-slab zero-aliasing VRAM arena layouts, tile geometry, and KV/prefix-cache invariants verified byte-for-byte across runtime code and Init-only Lean 4 proofs (`make verify-ml`, `make verify-train`, `make verify-moe`, `make verify-vlm`, `make verify-diffusion`, `make verify-fsm`, `make verify-dw-gpu`, plus `make test-ml-cpu`, `make test-ml-serve`, `make test-ml-train`, `make test-moe`, `make check-diffusion`).
+- **Static VRAM Arenas:** Test the live planner and device paths for single-slab non-aliasing, tile bounds and
+  KV/prefix-cache invariants. Compare actual offsets and extents against independent widened arithmetic in Pure
+  `.aln`. Follow the [proof authoring rules](proof-authoring.md) before adding Lean: require a stronger guarantee
+  tied to production, not a second arena model or a hash alone. Keep applicable checks running: `make verify-ml`,
+  `make verify-train`, `make verify-moe`, `make verify-vlm`, `make verify-diffusion`, `make verify-fsm`,
+  `make verify-dw-gpu`, `make test-ml-cpu`, `make test-ml-serve`, `make test-ml-train`, `make test-moe` and
+  `make check-diffusion`.
 - **Matched Benchmarking & Honest Provenance:** Refresh CPU ML benchmarks with matched threads (`./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer`), use interleaved A-B-B-A sampling on GPU benchmarks, declare `execution_mode` honestly in JSON metadata, mark trailing cells `Active WIP (optimization in progress)`, and regenerate charts with `make update-bench-docs`.
