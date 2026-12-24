@@ -18,43 +18,44 @@
   (def- in-bounds? ((w i64) (h i64) (x i64) (y i64)) -> bool
     (and (fx>= x 0) (fx< x w) (fx>= y 0) (fx< y h)))
 
-  ;; Inline enqueue macro into single affine !u8-vec buf using direct byte-offset tail at buf[t-off] (step +4, zero shift/add).
-  (defmacro try-enq-m (cond-expr buf t-off ni ent)
-    `(if ,cond-expr
-       (let ((ni# ,ni))
-         (if (fx= (u8-vec-ref ,buf ni#) 0)
-           (let* ((qt# (u8-vec-u32-at ,buf ,t-off))
-                  ((b1# !u8-vec) (u8-vec-set ,buf ni# 1))
-                  ((b2# !u8-vec) (u8-vec-set-u32 b1# qt# ,ent)))
-             (u8-vec-set-u32 b2# ,t-off (fx+ qt# 4)))
-           ,buf))
-       ,buf))
+  ;; Copy h rows of width w from cells into padded sentinel grid buf (stride ws = w + 1, row 0 and col 0 are walls = 1).
+  (def- copy-grid-rows ((buf !u8-vec) (cells u8-vec) (y i64) (h i64) (w i64) (ws i64)) -> !u8-vec
+    (if (fx>= y h)
+      buf
+      (copy-grid-rows (u8-vec-copy buf (fx+ (fx* (fx+ y 1) ws) 1) cells (fx* y w) w)
+                      cells (fx+ y 1) h w ws)))
 
-  ;; 4-parameter register-only division-free reverse BFS from goal (tx, ty) returning the exact first step from si.
-  ;; buf[0..n) = visited|walls (copied from cells; 0 = walkable & unvisited), buf[qbase..t-off) = byte-indexed queue,
-  ;; buf[t-off..+4) = direct byte-offset tail (step +4); early-exits when popped cur is adjacent to walkable unvisited si.
-  ;; geom packs w[0..12] | (n - w)[13..24] | si[25..36].
-  (def- bfs-loop ((buf !u8-vec) (qh i64) (t-off i64) (geom i64)) -> i64
-    (if (fx>= qh (u8-vec-u32-at buf t-off))
+  ;; 5-parameter register-only branchless reverse BFS over 1-cell wall-padded grid with u16 queue.
+  ;; buf[0..gsz) = padded walls/visited (border = 1, walkable unvisited = 0), buf[qbase..qbase+2n+8) = u16 queue.
+  ;; Early-exits on first popped neighbor adjacent to si (|cur - si| in {1, ws}; border walls prevent row wrap).
+  (def- bfs-loop ((buf !u8-vec) (qh i64) (qt i64) (ws i64) (si i64)) -> i64
+    (if (fx>= qh qt)
       -1
-      (let* ((ent (u8-vec-u32-at buf qh))
-             (cur (fxand ent 4095))
-             (cx (fxshr ent 12))
-             (w (fxand geom 8191))
-             (w1 (fx- w 1))
-             (si (fxshr geom 25))
-             (d (fx- cur si)))
-        (if (or (fx= d w) (fx= d (fx- 0 w))
-                (and (fx= d 1) (fx> cx 0))
-                (and (fx= d -1) (fx< cx w1)))
+      (let* ((cur (u8-vec-u16-at buf qh))
+             (d (fx- cur si))
+             (ad (if (fx< d 0) (fx- 0 d) d)))
+        (if (or (fx= ad 1) (fx= ad ws))
           cur
-          (let* ((lim-d (fxand (fxshr geom 13) 4095))
-                 (cx-hi (fxand ent -4096))
-                 ((b1 !u8-vec) (try-enq-m (fx>= cur w) buf t-off (fx- cur w) (fxor cx-hi (fx- cur w))))
-                 ((b2 !u8-vec) (try-enq-m (fx< cur lim-d) b1 t-off (fx+ cur w) (fxor cx-hi (fx+ cur w))))
-                 ((b3 !u8-vec) (try-enq-m (fx> cx 0) b2 t-off (fx- cur 1) (fxor (fx- cx-hi 4096) (fx- cur 1))))
-                 ((b4 !u8-vec) (try-enq-m (fx< cx w1) b3 t-off (fx+ cur 1) (fxor (fx+ cx-hi 4096) (fx+ cur 1)))))
-            (bfs-loop b4 (fx+ qh 4) t-off geom))))))
+          (let* ((u (fx- cur ws)) (dn (fx+ cur ws))
+                 (bu (u8-vec-ref buf u))
+                 (bd (u8-vec-ref buf dn))
+                 ((b1 !u8-vec) (u8-vec-set buf u 1))
+                 ((b2 !u8-vec) (u8-vec-set b1 dn 1))
+                 (ud (fxor u (fxshl dn 16)))
+                 ((b3 !u8-vec) (u8-vec-set-u32 b2 qt (if (fx= bu 0) ud dn)))
+                 (qt1 (fx+ qt (fx+ (fxand (fxshr (fx- bu 1) 60) 2)
+                                   (fxand (fxshr (fx- bd 1) 60) 2))))
+                 (l (fx- cur 1)) (r (fx+ cur 1))
+                 (lr (u8-vec-u32-at b3 l))
+                 (bl (fxand lr 255))
+                 (br (fxand lr 16711680))
+                 ((b4 !u8-vec) (u8-vec-set b3 l 1))
+                 ((b5 !u8-vec) (u8-vec-set b4 r 1))
+                 (lrv (fxor l (fxshl r 16)))
+                 ((b6 !u8-vec) (u8-vec-set-u32 b5 qt1 (if (fx= bl 0) lrv r)))
+                 (qt2 (fx+ qt1 (fx+ (fxand (fxshr (fx- bl 1) 60) 2)
+                                    (fxand (fxshr (fx- br 1) 60) 2)))))
+            (bfs-loop b6 (fx+ qh 2) qt2 ws si))))))
 
   ;; Compute exact shortest-path next cardinal cell (nx, ny) from (sx, sy) toward (tx, ty).
   ;; Returns (values found nx ny).
@@ -74,18 +75,19 @@
           ((fx= si ti)
            (values t sx sy))
           (t
-           (let* ((qbase (fxand (fx+ n 3) -4))
-                  (t-off (fx+ qbase (fxshl n 2)))
-                  ((b0 !u8-vec) (u8-vec-copy (u8-vec-make (fx+ t-off 4) 0) 0 cells 0 n))
-                  ((b1 !u8-vec) (u8-vec-set b0 ti 1))
-                  ((b2 !u8-vec) (u8-vec-set-u32 b1 qbase (fxor (fxshl tx 12) ti)))
-                  ((b3 !u8-vec) (u8-vec-set-u32 b2 t-off (fx+ qbase 4)))
-                  (geom (fxor w (fxor (fxshl (fx- n w) 13) (fxshl si 25))))
-                  (nxt (bfs-loop b3 qbase t-off geom)))
+           (let* ((ws (fx+ w 1))
+                  (gsz (fx* (fx+ h 2) ws))
+                  (qbase (fxand (fx+ gsz 1) -2))
+                  (psi (fx+ (fx* (fx+ sy 1) ws) (fx+ sx 1)))
+                  (pti (fx+ (fx* (fx+ ty 1) ws) (fx+ tx 1)))
+                  ((b0 !u8-vec) (copy-grid-rows (u8-vec-make (fx+ (fx+ qbase (fxshl n 1)) 8) 1) cells 0 h w ws))
+                  ((b1 !u8-vec) (u8-vec-set b0 pti 1))
+                  ((b2 !u8-vec) (u8-vec-set-u16 b1 qbase pti))
+                  (nxt (bfs-loop b2 qbase (fx+ qbase 2) ws psi)))
              (if (fx< nxt 0)
                (values nil sx sy)
-               (let ((ny (fx/ nxt w)))
-                 (values t (fx- nxt (fx* ny w)) ny)))))))))
+               (let ((py (fx/ nxt ws)))
+                 (values t (fx- (fx- nxt (fx* py ws)) 1) (fx- py 1))))))))))
 
   ;; True when a valid 4-connected walkable path connects (sx, sy) to (tx, ty).
   (def grid-bfs-reachable? ((w i64) (h i64) (cells u8-vec)

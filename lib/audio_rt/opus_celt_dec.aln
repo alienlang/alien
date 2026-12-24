@@ -780,7 +780,7 @@
                                 (avg-norms n1-a n2-a 0 (fx- bi norm-off))
                                 n1-a))
              (lb-x (if (fx>= eff-lb 0) (slice-f64-b n1-b eff-lb (f64-vec-make n 0.0) 0 n) nil))
-             (lb-y (if (fx>= eff-lb 0) (slice-f64-b n2-a eff-lb (f64-vec-make n 0.0) 0 n) nil))
+             (lb-y (if (and (not (fx= dual1 0)) (fx>= eff-lb 0)) (slice-f64-b n2-a eff-lb (f64-vec-make n 0.0) 0 n) nil))
              (sc-n (f64sqrt (f64 (fx+ n 0))))
              (no (fx- bi norm-off)))
         (bind (vx vy vmid xcm ycm sd-n d-n)
@@ -1198,7 +1198,8 @@
                                                           pulses tf-res spread dual-st intens
                                                           (fx- (fxshl tot-bits 3) ac-rsv) cb bal 0 t
                                                           norm-off norm-sz (f64-vec-make (fx* stream-ch n) 0.0)
-                                                          (f64-vec-make norm-sz 0.0) (f64-vec-make norm-sz 0.0)
+                                                          (f64-vec-make norm-sz 0.0)
+                                                          (if (not (fx= dual-st 0)) (f64-vec-make norm-sz 0.0) (f64-vec-make 1 0.0))
                                                           (i64-vec-make 42 0) (celtdecstate-rng st) d12)
                                    (bind (ac-on d14) (if (fx> ac-rsv 0) (rc/ec-dec-bits d13 1) (values 0 d13))
                                      (bind (obe3 d15)
