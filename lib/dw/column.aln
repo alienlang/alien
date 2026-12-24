@@ -477,20 +477,23 @@
   ;; Returns (ok, asc, desc) packed as bitmask (bit 0=ok, bit 1=asc, bit 2=desc), avoiding 1M str-cmp calls on unsorted dicts!
   (def- zm-dict-scan ((codes i32-vec) (dict (pvec str)) (dlen i64) (i i64) (n i64)
                       (prev-c i64) (asc bool) (desc bool) (seen !u8-vec)) -> (pair u8-vec i64)
-    (if (fx>= i n)
-      (cons seen (fxor 1 (fxor (if asc 2 0) (if desc 4 0))))
-      (let ((c (i32-vec-ref codes i)))
-        (if (or (fx< c 0) (fx>= c dlen))
-          (cons seen 0)
-          (let (((s1 !u8-vec) (u8-vec-set seen c 1)))
-            (if (or (fx= c prev-c) (and (not asc) (not desc)))
-              (zm-dict-scan codes dict dlen (fx+ i 1) n c asc desc s1)
-              (let ((cmp (s/dw-str-cmp (pvec-ref dict prev-c) (pvec-ref dict c))))
-                (zm-dict-scan codes dict dlen (fx+ i 1) n c (and asc (fx<= cmp 0)) (and desc (fx>= cmp 0)) s1))))))))
+    (cond
+      ((fx< (i32-vec-len codes) 0) (zm-dict-scan codes dict dlen i n prev-c asc desc seen))
+      ((fx>= i n) (cons seen (fxor 1 (fxor (if asc 2 0) (if desc 4 0)))))
+      (t
+       (let ((c (i32-vec-ref codes i)))
+         (if (or (fx< c 0) (fx>= c dlen))
+           (cons seen 0)
+           (let (((s1 !u8-vec) (u8-vec-set seen c 1)))
+             (if (or (fx= c prev-c) (and (not asc) (not desc)))
+               (zm-dict-scan codes dict dlen (fx+ i 1) n c asc desc s1)
+               (let ((cmp (s/dw-str-cmp (pvec-ref dict prev-c) (pvec-ref dict c))))
+                 (zm-dict-scan codes dict dlen (fx+ i 1) n c (and asc (fx<= cmp 0)) (and desc (fx>= cmp 0)) s1)))))))))
 
   ;; Find exact (mn, mx) strings across only the <= dlen dictionary entries with seen[k] == 1.
   (def- zm-dict-minmax ((dict (pvec str)) (seen u8-vec) (i i64) (dlen i64) (has bool) (mn str) (mx str)) -> (pair str str)
     (cond
+      ((fx< (pvec-len dict) 0) (zm-dict-minmax dict seen i dlen has mn mx))
       ((fx>= i dlen) (cons mn mx))
       ((fx= (u8-vec-ref seen i) 0) (zm-dict-minmax dict seen (fx+ i 1) dlen has mn mx))
       (t
@@ -501,32 +504,31 @@
                            (if (fx< (s/dw-str-cmp st mn) 0) st mn)
                            (if (fx> (s/dw-str-cmp st mx) 0) st mx)))))))
 
-  ;; Fast StrZone builder for non-null ChunkStrView using pfx7v to skip 99.9% of string allocations & str-cmp calls!
+  ;; Fast non-null StrView zone-map scan using precomputed 56-bit pfx7v to skip interior rows without allocating substrings.
   (def- zm-str-view-nn ((offs i64-vec) (bs str) (pfx7v i64-vec) (i i64) (n i64)
                         (mn str) (mn7 i64) (mx str) (mx7 i64) (prev str) (asc bool) (desc bool)) -> DwZoneMap
-    (if (fx>= i n)
-      (let* ((f0 (ZM-FLAG-ALL-NOT-NULL))
-             (f1 (if asc (fxor f0 (ZM-FLAG-SORTED-ASC)) f0))
-             (f2 (if desc (fxor f1 (ZM-FLAG-SORTED-DESC)) f1))
-             (tmin (truncate-str-min mn))
-             (tmax-pr (truncate-str-max mx)))
-        (StrZone (s/dw-str-prefix7 tmin)
-                 (if (car tmax-pr) (s/dw-str-prefix7 (cdr tmax-pr)) 72057594037927935)
-                 tmin (cdr tmax-pr) (car tmax-pr) n 0 f2))
-      (let* ((p7u (u64-and (i64-vec-ref pfx7v i) 72057594037927935))
-             (p7 (if (fixnump p7u) p7u 0)))
-        (if (and (not asc) (not desc) (fx> p7 mn7) (fx< p7 mx7))
-          (zm-str-view-nn offs bs pfx7v (fx+ i 1) n mn mn7 mx mx7 prev nil nil)
-          (let* ((s0u (u64-and (i64-vec-ref offs i) 1152921504606846975))
-                 (s1u (u64-and (i64-vec-ref offs (fx+ i 1)) 1152921504606846975))
-                 (st (sub bs (if (fixnump s0u) s0u 0) (if (fixnump s1u) s1u 0)))
-                 (lt-mn (or (fx< p7 mn7) (and (fx= p7 mn7) (fx< (s/dw-str-cmp st mn) 0))))
-                 (gt-mx (or (fx> p7 mx7) (and (fx= p7 mx7) (fx> (s/dw-str-cmp st mx) 0))))
-                 (nmn (if lt-mn st mn)) (nmn7 (if lt-mn p7 mn7))
-                 (nmx (if gt-mx st mx)) (nmx7 (if gt-mx p7 mx7))
-                 (nasc (and asc (fx<= (s/dw-str-cmp prev st) 0)))
-                 (ndesc (and desc (fx>= (s/dw-str-cmp prev st) 0))))
-            (zm-str-view-nn offs bs pfx7v (fx+ i 1) n nmn nmn7 nmx nmx7 st nasc ndesc))))))
+    (cond
+      ((fx< (len bs) 0) (zm-str-view-nn offs bs pfx7v i n mn mn7 mx mx7 prev asc desc))
+      ((fx>= i n)
+       (let* ((f0 (ZM-FLAG-ALL-NOT-NULL))
+              (f1 (if asc (fxor f0 (ZM-FLAG-SORTED-ASC)) f0))
+              (f2 (if desc (fxor f1 (ZM-FLAG-SORTED-DESC)) f1))
+              (tmin (truncate-str-min mn)) (tmax-pr (truncate-str-max mx)))
+         (StrZone (s/dw-str-prefix7 tmin)
+                  (if (car tmax-pr) (s/dw-str-prefix7 (cdr tmax-pr)) 72057594037927935)
+                  tmin (cdr tmax-pr) (car tmax-pr) n 0 f2)))
+      (t
+       (let* ((p7u (u64-and (i64-vec-ref pfx7v i) 72057594037927935)) (p7 (if (fixnump p7u) p7u 0)))
+         (if (and (not asc) (not desc) (fx> p7 mn7) (fx< p7 mx7))
+           (zm-str-view-nn offs bs pfx7v (fx+ i 1) n mn mn7 mx mx7 prev nil nil)
+           (let* ((s0u (u64-and (i64-vec-ref offs i) 1152921504606846975))
+                  (s1u (u64-and (i64-vec-ref offs (fx+ i 1)) 1152921504606846975))
+                  (st (sub bs (if (fixnump s0u) s0u 0) (if (fixnump s1u) s1u 0)))
+                  (lt-mn (or (fx< p7 mn7) (and (fx= p7 mn7) (fx< (s/dw-str-cmp st mn) 0))))
+                  (gt-mx (or (fx> p7 mx7) (and (fx= p7 mx7) (fx> (s/dw-str-cmp st mx) 0)))))
+             (zm-str-view-nn offs bs pfx7v (fx+ i 1) n
+                             (if lt-mn st mn) (if lt-mn p7 mn7) (if gt-mx st mx) (if gt-mx p7 mx7)
+                             st (and asc (fx<= (s/dw-str-cmp prev st) 0)) (and desc (fx>= (s/dw-str-cmp prev st) 0)))))))))
 
   ;; Build a StrZone over a string or bytes column chunk (uses O(n) int-code dict scan & pfx7v filter when non-null).
   (def dw-zone-build-str ((col DwColChunk)) -> DwZoneMap
@@ -552,15 +554,14 @@
                               tmin (cdr tmax-pr) (car tmax-pr) n 0 f2))))))
            (zm-str-loop col val 0 n "" "" 0 0 "" t t))))
       ((ChunkStrView offs bs pfx7v val)
-       (let* ((olen (i64-vec-len offs)) (n (if (fx> olen 0) (fx- olen 1) 0)))
+       (let ((n (fx- (i64-vec-len offs) 1)))
          (if (and (null val) (fx> n 0) (fx= (i64-vec-len pfx7v) n))
            (let* ((s0u (u64-and (i64-vec-ref offs 0) 1152921504606846975))
                   (s1u (u64-and (i64-vec-ref offs 1) 1152921504606846975))
                   (st0 (sub bs (if (fixnump s0u) s0u 0) (if (fixnump s1u) s1u 0)))
-                  (p70u (u64-and (i64-vec-ref pfx7v 0) 72057594037927935))
-                  (p70 (if (fixnump p70u) p70u 0)))
-             (zm-str-view-nn offs bs pfx7v 1 n st0 p70 st0 p70 st0 t t))
-           (zm-str-loop col val 0 n "" "" 0 0 "" t t))))
+                  (p0u (u64-and (i64-vec-ref pfx7v 0) 72057594037927935)) (p0 (if (fixnump p0u) p0u 0)))
+             (zm-str-view-nn offs bs pfx7v 1 n st0 p0 st0 p0 st0 t t))
+           (zm-str-loop col val 0 (if (fx> n 0) n 0) "" "" 0 0 "" t t))))
       (_ (zm-str-loop col (dw-col-valid col) 0 (dw-col-len col) "" "" 0 0 "" t t))))
 
   ;; True iff an integer zone [mn, mx] (mn <= mx) spans fewer than lim values, without fixnum wraparound: a zone wider

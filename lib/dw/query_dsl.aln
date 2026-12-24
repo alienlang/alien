@@ -230,13 +230,15 @@
     (vec (qdg-unpack-cnts acc 0 cap (i64-vec-make cap 0))
          (qdg-unpack-sums acc 0 cap (s/dw-make-f64-vec-mut cap 0.0))))
 
-  ;; Cold handoff from fast interleaved accumulator to checked qdg-chunk when a chunk is nullable or out-of-range.
+  ;; Cold handoff from fast interleaved accumulator to checked qdg-chunk when a chunk is nullable or out-of-range (non-acyclic).
   (def- qdg-handoff-chk ((acc f64-vec) (ctx (tuple (pvec c/DwStripe) i64 i64 (pvec c/DwChunk) i64 i64 i64 i64 i64 str))
                          (kv i32-vec) (k-bm (? i64-vec)) (av f64-vec) (a-bm (? i64-vec))
                          (nr i64) (cap i64)) -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
-    (qdg-chunk ctx kv k-bm av a-bm 0 nr cap
-               (qdg-unpack-cnts acc 0 cap (i64-vec-make cap 0))
-               (qdg-unpack-sums acc 0 cap (s/dw-make-f64-vec-mut cap 0.0))))
+    (if (fx< (len (vec-ref ctx 9)) 0)
+      (qdg-handoff-chk acc ctx kv k-bm av a-bm nr cap)
+      (qdg-chunk ctx kv k-bm av a-bm 0 nr cap
+                 (qdg-unpack-cnts acc 0 cap (i64-vec-make cap 0))
+                 (qdg-unpack-sums acc 0 cap (s/dw-make-f64-vec-mut cap 0.0)))))
 
   ;; Self-tail driver over zone-map-proven fast chunks calling PTW leaf qdg-leaf-inter (O(1) Wasm32 stack);
   ;; seamlessly unpacks and hands off to qdg-chunk if any chunk is nullable or out-of-range.
