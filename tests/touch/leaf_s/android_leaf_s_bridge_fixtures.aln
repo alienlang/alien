@@ -1,0 +1,262 @@
+;;; Production JNI bridge probes, separate from the generated Android host leaf wrapper.
+(module android_leaf_s_bridge_fixtures
+  (import str :as s)
+  (export bridge-plan-c bridge-plan-mutants bridge-guard-mutants bridge-plan-runs)
+
+  ;; Exercise real slot acquisition and output publication. Count destination queries separately from outLen.
+  (def- effects-probe () -> str
+    (cat
+      "#define ALIEN_TOUCH_ANDROID_SHIM 1\n#include \"am_jni_bridge.c\"\n#include \"bridge_emit.h\"\n"
+      "static uint8_t payload[2] = {7, 9}, dst[2], fresh[2];\n"
+      "static jint length, capacity, queries, copies, deleted, pending, fail_publish;\n"
+      "static const uint8_t *source;\n"
+      "static uint32_t extent;\n"
+      "static int status;\n"
+      "void am_app_destroy(AmApp *app) { (void)app; }\n"
+      "int am_app_read_effects(AmApp *app, const uint8_t **buf, uint32_t *n) {\n"
+      "  (void)app;\n"
+      "  *buf = source;\n"
+      "  *n = extent;\n"
+      "  return status;\n"
+      "}\n"
+      "static jsize array_len(void *e, void *a) {\n"
+      "  (void)e;\n"
+      "  if (a == &length) return 1;\n"
+      "  ++queries;\n"
+      "  return capacity;\n"
+      "}\n"
+      "static void publish(void *e, jintArray a, jsize i, jsize n, const jint *v) {\n"
+      "  (void)e;\n"
+      "  if (a != &length || i || n != 1 || (*v && fail_publish)) pending = 1;\n"
+      "  else length = *v;\n"
+      "}\n"
+      "static void copy(void *e, jbyteArray a, jsize i, jsize n, const jbyte *p) {\n"
+      "  (void)e;\n"
+      "  if ((a != dst && a != fresh) || i || n != 2 || (const void *)p != payload) pending = 1;\n"
+      "  else ++copies;\n"
+      "}\n"
+      "static jbyteArray alloc_bytes(void *e, jsize n) {\n"
+      "  (void)e;\n"
+      "  return n == 2 || !n ? fresh : NULL;\n"
+      "}\n"
+      "static void drop(void *e, jobject a) {\n"
+      "  (void)e;\n"
+      "  deleted += a == fresh ? 1 : 10;\n"
+      "}\n"
+      "static jboolean exception(void *e) {\n"
+      "  (void)e;\n"
+      "  return pending;\n"
+      "}\n"
+      "static int effects_probe(void) {\n"
+      "  static const struct JNINativeInterface_ ops = {\n"
+      "    .GetArrayLength = array_len, .ExceptionCheck = exception, .SetByteArrayRegion = copy,\n"
+      "    .SetIntArrayRegion = publish, .NewByteArray = alloc_bytes, .DeleteLocalRef = drop\n"
+      "  };\n"
+      "  JNIEnv env = &ops;\n"
+      "  static AmApp app;\n"
+      "  jlong h = jni_install_app(&app);\n"
+      "#define READ() Java_com_alien_touch_AlienJniBridge_nativeReadEffectsInto(&env, NULL, h, dst, &length)\n"
+      "  length = 77;\n"
+      "  extent = 2;\n"
+      "  if (!h || READ() || length || queries || copies) return 71;\n"
+      "  source = payload;\n"
+      "  extent = AM_EFFECT_BUF_BYTES + 1;\n"
+      "  if (READ() || queries || copies) return 72;\n"
+      "  extent = 0;\n"
+      "  if (READ() || queries || copies) return 73;\n"
+      "  extent = 2;\n"
+      "  status = AM_ERR_BUSY;\n"
+      "  if (READ() || queries || copies) return 74;\n"
+      "  status = AM_OK;\n"
+      "  capacity = 2;\n"
+      "  if (READ() || queries != 1 || copies != 1 || length != 2 || pending || deleted) return 75;\n"
+      "  capacity = 1;\n"
+      "  if (READ() != fresh || queries != 2 || copies != 2 || length != 2 || pending || deleted) return 76;\n"
+      "  fail_publish = 1;\n"
+      "  if (READ() || length || !pending || deleted != 1) return 77;\n"
+      "  pending = 0;\n"
+      "  capacity = 2;\n"
+      "  if (READ() || length || !pending || deleted != 1) return 78;\n"
+      "  return Java_com_alien_touch_AlienJniBridge_nativeDestroy(&env, NULL, h) == AM_OK ? 0 : 79;\n"
+      "}\n"))
+
+  ;; Fault either nativeApplyDeltaAmdp length query. No later JNI query, copy or allocation may run while pending.
+  (def- delta-probe () -> str
+    (cat
+      "static jint len_calls, fail_len, late_calls, in_copies;\n"
+      "static uint8_t delta_in[2];\n"
+      "int am_bc_apply_delta(const uint8_t *b, size_t bl, const uint8_t *d, size_t dl, uint8_t *out, size_t cap,\n"
+      "                      size_t *ol) {\n"
+      "  if (!b || !d || bl != 2 || dl != 2 || cap < 2) return AM_ERR_INVALID;\n"
+      "  out[0] = 7;\n"
+      "  out[1] = 9;\n"
+      "  *ol = 2;\n"
+      "  return AM_OK;\n"
+      "}\n"
+      "static jsize delta_len(void *e, void *a) {\n"
+      "  (void)e;\n"
+      "  (void)a;\n"
+      "  late_calls += pending;\n"
+      "  if (++len_calls == fail_len) pending = 1;\n"
+      "  return 2;\n"
+      "}\n"
+      "static void delta_get(void *e, jbyteArray a, jsize i, jsize n, jbyte *p) {\n"
+      "  (void)e;\n"
+      "  (void)a;\n"
+      "  (void)i;\n"
+      "  late_calls += pending;\n"
+      "  ++in_copies;\n"
+      "  for (jsize k = 0; k < n; ++k) p[k] = 1;\n"
+      "}\n"
+      "static jbyteArray delta_new(void *e, jsize n) {\n"
+      "  (void)e;\n"
+      "  late_calls += pending;\n"
+      "  return n == 2 ? fresh : NULL;\n"
+      "}\n"
+      "static void delta_set(void *e, jbyteArray a, jsize i, jsize n, const jbyte *p) {\n"
+      "  (void)e;\n"
+      "  (void)a;\n"
+      "  (void)i;\n"
+      "  (void)n;\n"
+      "  (void)p;\n"
+      "  late_calls += pending;\n"
+      "}\n"
+      "static int delta_probe(void) {\n"
+      "  static const struct JNINativeInterface_ ops = {\n"
+      "    .GetArrayLength = delta_len, .ExceptionCheck = exception, .GetByteArrayRegion = delta_get,\n"
+      "    .NewByteArray = delta_new, .SetByteArrayRegion = delta_set\n"
+      "  };\n"
+      "  JNIEnv env = &ops;\n"
+      "#define DELTA() Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdp(&env, NULL, delta_in, delta_in + 1)\n"
+      "  fail_len = 1;\n"
+      "  jbyteArray r = DELTA();\n"
+      "  if (late_calls) return 81;\n"
+      "  if (r || len_calls != 1 || in_copies || !pending) return 82;\n"
+      "  pending = len_calls = 0;\n"
+      "  fail_len = 2;\n"
+      "  r = DELTA();\n"
+      "  if (r || late_calls || len_calls != 2 || in_copies || !pending) return 83;\n"
+      "  pending = len_calls = fail_len = 0;\n"
+      "  r = DELTA();\n"
+      "  if (r != fresh || late_calls || len_calls != 4 || in_copies != 2 || pending) return 84;\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Independent C-ABI vectors for the bridge. Each reject exits uniquely before exercising the JNI shim.
+  (def bridge-plan-c () -> str
+    (cat (effects-probe) (delta-probe)
+      "int main(void) {\n"
+      "  if (am_jni_s_check_len(5, 9, 0, 1) != 9) return 11;\n"
+      "  if (am_jni_s_check_len(5, 9, 1, 1) != 0) return 12;\n"
+      "  if (am_jni_s_check_len(5, 3, 1, 0) != 3) return 13;\n"
+      "  if (am_jni_s_check_len(5, 8, 0, 2) != 0) return 14;\n"
+      "  if (am_jni_s_check_len(5, -1, 0, 0) != 0) return 15;\n"
+      "  if (am_jni_s_check_len(5, INT64_MAX, 1, 1) != 10) return 16;\n"
+      "  if (am_jni_s_check_args(6, 7, 7, 1, 7) != 2) return 21;\n"
+      "  if (am_jni_s_check_args(6, 7, 7, 1, 6) != 1) return 22;\n"
+      "  if (am_jni_s_check_args(6, 0, 0, 0, -2) != 1) return 23;\n"
+      "  if (am_jni_s_check_args(6, 0, 0, 0, -1) != 0) return 24;\n"
+      "  if (am_jni_s_check_args(6, 0, 0, 0, 0) != 2) return 25;\n"
+      "  if (am_jni_s_check_args(6, 1, 1, 0, 1) != 0) return 26;\n"
+      "  if (am_jni_s_check_args(6, 8, 7, 1, 8) != 0) return 27;\n"
+      "  if (am_jni_s_check_args(6, INT64_MAX, INT64_MAX, 1, INT64_MAX) != 0) return 28;\n"
+      "  if (am_jni_s_check_args(6, 1, 1, 1, -3) != 0) return 29;\n"
+      "  uint64_t env[9] = {42, 9, 1, 4194305};\n"
+      "  const uint8_t *p = (const uint8_t *)env;\n"
+      "  uint64_t words[11] = {0};\n"
+      "  uint8_t *m = (uint8_t *)words;\n"
+      "  words[10] = 99;\n"
+      "  if (am_jni_s_pack_staged_meta(m, 80, p, 71, 2, 0) != 0) return 31;\n"
+      "  if (am_jni_s_pack_staged_meta(m, 80, p, 31, 1, 0) != 0) return 32;\n"
+      "  if (am_jni_s_pack_staged_meta(m, 80, p, 32, 1, 0) != 2) return 33;\n"
+      "  if (am_jni_s_pack_staged_meta(m, 80, p, 72, 2, 0) != 2) return 34;\n"
+      "  if (am_jni_s_pack_staged_meta(m, 80, p, 72, -1, 0) != 0) return 35;\n"
+      "  if (words[0] != UINT64_MAX || words[1] || words[9] || words[10] != 99) return 36;\n"
+      "  if (am_jni_s_pack_staged_meta(m, 80, 0, 72, 2, 0)) return 37;\n"
+      "  if (am_jni_s_check_len(AM_COPY_SLICE, 9, 4, 8) != 4) return 38;\n"
+      "  if (am_jni_s_check_len(AM_COPY_FULL, 9, 4, 8) != -27) return 39;\n"
+      "  if (am_jni_s_check_len(AM_COPY_CHUNK, 0, 0, 65564) != -1) return 40;\n"
+      "  if (am_jni_s_check_len(AM_COPY_CHUNK, 65564, 0, 65564) != 65564) return 41;\n"
+      "  if (am_jni_s_check_len(AM_COPY_CHUNK, 65565, 0, 65564) != -1) return 42;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_EFFECTS, 0, 0, 0, 0) != 1) return 43;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_EFFECTS, 0, 0, 0, 1)) return 44;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_EFFECTS, 0, 262144, 1, 1) != 1) return 45;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_EFFECTS, 0, 262145, 1, 1)) return 46;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_EFFECTS, -1, 1, 1, 1)) return 47;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_EFFECTS, 0, 1, 0, 1)) return 48;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_INPUT, 0, 1, 0, 0) != AM_EVENT_BUF_MAX_BYTES) return 50;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_INPUT, 1, 1, 0, 0) != AM_JNI_AMMR_MAX_BYTES) return 51;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_INPUT, 2, 1, 0, 0) != AM_INPUT_RESET) return 52;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_INPUT, 3, 1, 1, 0) != -1) return 53;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_INPUT, 3, 2, 0, 0)) return 54;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_INPUT, 4, 1, 0, 0)) return 55;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_INPUT, 5, 1, 0, 0)) return 56;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_INPUT, 6, 1, 0, 0) != -1) return 57;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_INPUT, 6, 1, 1, 0)) return 58;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_INPUT, 7, 1, 1, 0) != -1) return 59;\n"
+      "  if (am_jni_s_check_args(AM_PLAN_INPUT, -1, 1, 1, 0) != -1) return 60;\n"
+      "  int delta = delta_probe();\n"
+      "  return delta ? delta : effects_probe();\n}\n"))
+
+  ;; [unique production needle, replacement, expected normal exit]. A build failure or signal never counts.
+  (def bridge-plan-mutants () -> (list (vec str))
+    (list (vec "(if (= b 0) 9 10)" "(if (= b 0) 9 9)" "12")
+          (vec "(and (!= c 0) (< a words))" "(< a words)" "13")
+          (vec "(!= c 0) (< a words)" "(= c 1) (< a words)" "14")
+          (vec "(<= a 0) (and (!= c 0)" "(= a 0) (and (!= c 0)" "15")
+          (vec "(>= d a) 2 1" "(> d a) 2 1" "21")
+          (vec "(< d -2)" "(<= d -2)" "23")
+          (vec "(= d -1)" "(= d -3)" "24")
+          (vec "(call-leaf am_jni_s_check_len 4 a b c)" "(call-leaf am_jni_s_check_len 4 a b 1)" "26")
+          (vec "(if (= rc 2) 72 32)" "(if (= rc 2) 71 32)" "31")
+          (vec "(if (= rc 2) 72 32)" "(if (= rc 2) 72 31)" "32")
+          (vec "4 plen 4194304 src" "4 plen 4194305 src" "33")
+          (vec "(if (= mode 1) a b)" "(if (= mode 1) a a)" "38")
+          (vec "(if (= mode 1) a b)" "(if (= mode 1) b b)" "39")
+          (vec "(> a 0) (<= a c)" "(>= a 0) (<= a c)" "40")
+          (vec "(<= a c)) a -1" "(< a c)) a -1" "41")
+          (vec "(<= a c)) a -1" "(<= a (+ c 1))) a -1" "42")
+          (vec "(and (!= d 0) (= b 0))" "(= b 0)" "43")
+          (vec "(and (!= d 0) (= b 0))" "(and (!= d 0) (< b 0))" "44")
+          (vec "4 b 262144 c" "4 b 262143 c" "45")
+          (vec "4 b 262144 c" "4 b 262145 c" "46")
+          (vec "(!= a 0) (and (!= d 0)" "(> a 0) (and (!= d 0)" "47")
+          (vec "4 b 262144 c" "4 b 262144 1" "48")
+          (vec "(return 1048576)" "(return 1048575)" "50")
+          (vec "(return 6168)" "(return 6167)" "51")
+          (vec "(return -2)" "(return -1)" "52")
+          (vec "(and (= a 3) (= b 1))" "(and (= a 3) (= b 0))" "53")
+          (vec "(and (= a 3) (= b 1))" "(= a 3)" "54")
+          (vec "(and (= a 3) (= b 1))" "(= b 1)" "55")
+          (vec "(and (= a 6) (= c 0))" "(and (= a 6) (< c 0))" "57")
+          (vec "(and (= a 6) (= c 0))" "(= a 6)" "58")
+          (vec "(> a 6)" "(> a 7)" "59")
+          (vec "(< a 0) (> a 6)" "(< a -1) (> a 6)" "60")))
+
+  ;; Bridge C mutants restore the unguarded length evaluation; the last row puts the production source back.
+  (def bridge-guard-mutants () -> (list (vec str))
+    (list (vec (cat "  jsize base_len = jni_arr_len(env, base);\n  if (base_len < 0) return NULL;\n"
+                    "  int64_t cap = am_jni_s_check_len(3, base_len,")
+               "  int64_t cap = am_jni_s_check_len(3, jni_arr_len(env, base)," "81")
+          (vec "  if (base_len < 0) return NULL;\n" "" "81")
+          (vec "baseline" "" "0")))
+
+  ;; Build the unmodified source first, then rebuild each one-change mutant and check raw status and both streams.
+  (def bridge-plan-runs ((cmd (list str)) (link (list str)) (wd str) (file str) (src str) (label str)
+                         (ms (list (vec str)))) -> i64 (!io !fs !exec)
+    (if (null ms) 0
+      (let* ((m (car ms)) (needle (at m 0)) (want (int (at m 2)))
+             (i (string-find src needle 0))
+             (ok (or (= want 0) (and (>= i 0) (< (string-find src needle (+ i 1)) 0))))
+             (text (if (= want 0) src (s/replace-all src needle (at m 1))))
+             (_ (write-file file text))
+             (c1 (sys-exec cmd ""))
+             (c2 (if (= (car c1) 0) (sys-exec link "") c1))
+             (r (if (= (car c2) 0) (sys-exec (list (cat wd "/bridge_probe")) "") (list -1 "" (nth 2 c2)))))
+        (if (and ok (= (car r) want) (equal (cadr r) "") (equal (nth 2 r) ""))
+          (progn
+            (if (> want 0)
+              (print (cat "[OK] test_android_leaf_s " label " (exit " (str want) ")")))
+            (bridge-plan-runs cmd link wd file src label (cdr ms)))
+          (progn (print-err (cat "[FAIL] bridge plan: " needle " expected " (str want) " got " (str (car r))
+                                 "\n" (cadr r) (nth 2 r))) -1))))))

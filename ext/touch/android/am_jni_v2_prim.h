@@ -88,8 +88,7 @@ JNI_FN(nativeAmbsCommitCompleted)(JNIEnv *e, jclass c, jlong h, jlong ep, jlong 
 JNI_FN(nativeAmbsFeedChunk)(JNIEnv *env, jclass c, jlong h, jbyteArray ch, jlongArray oes) {
   (void)c; AmApp *app = NULL; uint32_t idx = 0U; int rc = slot_acquire(h, &app, &idx); if (rc != AM_OK) return (jint)rc;
   uint8_t *tmp = NULL; size_t len = 0U;
-  rc = copy_in_bytes_slice(env, ch, 0, true, 65536U + AM_AMBS_HDR_SIZE, NULL, 0U, &tmp, &len);
-  if ((rc == AM_OK && !len) || rc == AM_ERR_PAYLOAD_TOO_LARGE) rc = AM_ERR_INVALID;
+  rc = copy_in_bytes_slice(env, ch, 0, AM_COPY_CHUNK, 65536U + AM_AMBS_HDR_SIZE, NULL, 0U, &tmp, &len);
   if (rc == AM_OK) {
     AmAmbsHostGate *g = jni_ensure_ambs_gate(idx, true); const uint8_t *bp = NULL; uint32_t bl = 0U, ep = 0U, sq = 0U;
     rc = g ? am_ambs_gate_feed_chunk(g, tmp, (uint32_t)len, &bp, &bl, &ep, &sq) : AM_ERR_OOM;
@@ -100,7 +99,8 @@ JNI_FN(nativeAmbsFeedChunk)(JNIEnv *env, jclass c, jlong h, jbyteArray ch, jlong
 JNI_FN_T(jbyteArray, nativeAmbsTakeCompleted)(JNIEnv *env, jclass c, jlong h) {
   (void)c; AmApp *app = NULL; uint32_t idx = 0U; if (slot_acquire(h, &app, &idx) != AM_OK) return NULL;
   AmAmbsHostGate *g = g_slots[idx].ambs_gate;
-  jbyteArray out = (g && am_ambs_reader_is_complete(&g->reader)) ? copy_out_bytes(env, g->dst, g->reader.dst_used, 65536U) : NULL;
+  jbyteArray out = g && am_ambs_reader_is_complete(&g->reader)
+      ? copy_out_bytes(env, g->dst, g->reader.dst_used, 65536U, NULL, NULL) : NULL;
   slot_release(idx); return out;
 }
 JNI_FN_T(void, nativeAmbsAbortInflight)(JNIEnv *e, jclass c, jlong h) {
