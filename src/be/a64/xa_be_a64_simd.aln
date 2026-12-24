@@ -1,0 +1,742 @@
+;;; src/be/a64/xa_be_a64_simd.aln -- SIMD/ML AArch64 instruction encoding, backend lowering,
+;;; and freestanding MIR audit: FPCR+FPSR with-fp-ctrl, ID_AA64* cold isa-probe, profile load/store,
+;;; live FPCR.EBF check, NEON dotprod/i8mm/bf16 (sdot/udot/usdot/bfdot + exact baseline NEON
+;;; widening and Arm BFDotAdd RTO reference), f16/bf16 conversions, and variable i32x4 shifts.
+;;; Stage-0 compliant.
+
+;;; ============================================================================
+;;; 1. Freestanding SIMD/ML AArch64 Instruction Encodings & Opcode Metadata
+;;; ============================================================================
+
+;; Encode SIMD/ML AArch64 MIR opcodes into 32-bit machine words (verified against clang + objdump).
+(def xa-be-a64-p3-inst-word (op a1 a2 a3 a4)
+  (case op
+    (v-udot-s4   (xa-be-a64-dproc2-word 1853920256 a1 a2 a3)) ;; 0x6E809400
+    (v-usdot-s4  (xa-be-a64-dproc2-word 1317051392 a1 a2 a3)) ;; 0x4E809C00
+    (v-bfdot-s4  (xa-be-a64-dproc2-word 1849752576 a1 a2 a3)) ;; 0x6E40FC00
+    (v-umull-h8  (xa-be-a64-dproc2-word 773898240  a1 a2 a3)) ;; 0x2E20C000
+    (v-umull2-h8 (xa-be-a64-dproc2-word 1847640064 a1 a2 a3)) ;; 0x6E20C000
+    (v-uxtl-h8   (xa-be-a64-dproc2-word 789095424  a1 a2 0))  ;; 0x2F08A400
+    (v-uxtl2-h8  (xa-be-a64-dproc2-word 1862837248 a1 a2 0))  ;; 0x6F08A400
+    (v-sxtl-h8   (xa-be-a64-dproc2-word 252224512  a1 a2 0))  ;; 0x0F08A400
+    (v-sxtl2-h8  (xa-be-a64-dproc2-word 1325966336 a1 a2 0))  ;; 0x4F08A400
+    (v-mul-h8    (xa-be-a64-dproc2-word 1314954240 a1 a2 a3)) ;; 0x4E609C00
+    (v-bfcvtn-h  (xa-be-a64-dproc2-word 245458944  a1 a2 0))  ;; 0x0EA16800
+    (v-bfcvtn2-h (xa-be-a64-dproc2-word 1319200768 a1 a2 0))  ;; 0x4EA16800
+    (v-bfmmla-s4 (xa-be-a64-dproc2-word 1849748480 a1 a2 a3)) ;; 0x6E40EC00
+    (v-fmlal-s4  (xa-be-a64-dproc2-word 1310780416 a1 a2 a3)) ;; 0x4E20EC00
+    (v-fmlal2-s4 (xa-be-a64-dproc2-word 1847643136 a1 a2 a3)) ;; 0x6E20CC00
+    (v-sshl-s4   (xa-be-a64-dproc2-word 1319126016 a1 a2 a3)) ;; 0x4EA04400
+    (v-ushl-s4   (xa-be-a64-dproc2-word 1855996928 a1 a2 a3)) ;; 0x6EA04400
+    (v-neg-s4    (xa-be-a64-dproc2-word 1856026624 a1 a2 0))  ;; 0x6EA0B800
+    (else (error (cat "Unknown AArch64 opcode: " (str op))))))
+
+;; True when AIR-L opcode `opstr` is handled by `xa-be-a64-p3-emit-inst`.
+(def xa-be-a64-p3-op-p (opstr air-fn) -> bool
+  (cond
+    ((xa-set-has opstr
+       " l.fp.ctrl.save l.fp.ctrl.set l.fp.ctrl.restore l.isa.probe l.isa.profile.load l.isa.profile.store l.a64.read.fpcr l.bf16.widen l.bf16.narrow v.rmadd v.udot v.usdot v.rsdot v.bfdot v.shl.v v.shr.v v.sar.v v.bf16.narrow ")
+     t)
+    ((and (not (null air-fn)) (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "fs-leaf")
+          (equal opstr "v.sdot"))
+     t)
+    (t nil)))
+
+;;; ============================================================================
+;;; 2. Scoped FPCR + FPSR Control (`l.fp.ctrl.{save,set,restore}`) & `l.a64.read.fpcr`
+;;; ============================================================================
+
+;; Lower `l.a64.read.fpcr` -> `i64`: `mrs rd, FPCR` (sysreg `23072` = `0x5A20`).
+(def- xa-be-a64-p3-read-fpcr (dst st)
+  (let* ((dg (xa-be-x64-op-gpr-id dst)) (rd (if (fx>= dg 0) dg 16)))
+    (xa-be-a64-store-gpr dst rd (xa-be-a64-e3 'mrs-sysreg rd 23072 st))))
+
+;; Lower `l.fp.ctrl.save` -> `i64`: packs `(fpcr & 0xFFFFFFFF) | ((fpsr & 0xFFFFFFFF) << 32)`.
+(def- xa-be-a64-p3-fp-ctrl-save (dst st)
+  (let* ((dg (xa-be-x64-op-gpr-id dst)) (rd (if (fx>= dg 0) dg 16)))
+    (->> st
+      (xa-be-a64-e3 'mrs-sysreg 16 23072)         ;; x16 = FPCR
+      (xa-be-a64-e3 'mrs-sysreg 17 23073)         ;; x17 = FPSR
+      (xa-be-a64-e5 'ubfm 16 16 0 31)             ;; x16 = FPCR & 0xFFFFFFFF
+      (xa-be-a64-e5 'orr-r-lsl rd 16 17 32)       ;; rd = x16 | (x17 << 32)
+      (xa-be-a64-store-gpr dst rd))))
+
+;; Collect bitmask of physical AArch64 GPR IDs assigned anywhere in `lm` (dense `vec` or `map`).
+(def- xa-be-a64-p3-lm-vec-mask (v i n mask) -> i64
+  (if (fx>= i n)
+    mask
+    (let* ((e (vec-ref v i))
+           (id (cond ((stringp e) (xa-be-a64-gpr-id e)) ((and (pairp e) (eq (car e) 'gpr)) (cdr e)) (t -1))))
+      (xa-be-a64-p3-lm-vec-mask v (fx+ i 1) n
+        (if (and (fx>= id 0) (fx< id 31)) (fxor mask (fxshl 1 id)) mask)))))
+
+(def- xa-be-a64-p3-lm-gpr-mask (ks lm mask) -> i64
+  (if (null ks)
+    mask
+    (let* ((v (get lm (car ks)))
+           (id (cond ((stringp v) (xa-be-a64-gpr-id v)) ((and (pairp v) (eq (car v) 'gpr)) (cdr v)) (t -1))))
+      (xa-be-a64-p3-lm-gpr-mask (cdr ks) lm
+        (if (and (fx>= id 0) (fx< id 31)) (fxor mask (fxshl 1 id)) mask)))))
+
+;; Save or restore only those GPRs in `regs` actually allocated in `lm` at `[sp + off + 8*i]`.
+(def- xa-be-a64-p3-save-gprs (regs off save-p st)
+  (if (null regs)
+    st
+    (xa-be-a64-p3-save-gprs (cdr regs) (fx+ off 8) save-p
+      (xa-be-a64-e4 (if save-p 'str-x 'ldr-x) (car regs) 31 off st))))
+
+;; Cache physical GPR allocation mask and `fs-leaf` tag ONCE per freestanding function in `dm` so lowering stays O(N).
+(def xa-be-a64-p3-cache-dm (air-fn lm dm)
+  (if (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "fs-leaf")
+    (let ((dm0 (if (mapp dm) dm (map))))
+      (put (put dm0 'xa-p3-fs-fn t) 'xa-p3-gpr-mask
+        (cond ((vecp lm) (xa-be-a64-p3-lm-vec-mask lm 0 (vec-len lm) 0))
+              ((mapp lm) (xa-be-a64-p3-lm-gpr-mask (map-keys lm) lm 0))
+              (t 0))))
+    dm))
+
+;; Filter scratch GPR list `regs` against precomputed bitmask `mask`.
+(def- xa-be-a64-p3-live-gprs-mask (regs mask acc)
+  (if (null regs)
+    (reverse acc)
+    (let ((r (car regs)))
+      (xa-be-a64-p3-live-gprs-mask (cdr regs) mask
+        (if (not (fx= (fxand mask (fxshl 1 r)) 0)) (cons r acc) acc)))))
+
+;; Filter scratch GPR list `regs` to those present in `lm` (using cached `dm` mask in O(1)).
+(def- xa-be-a64-p3-live-gprs (regs lm dm acc)
+  (let ((cm (if (mapp dm) (get dm 'xa-p3-gpr-mask) nil)))
+    (xa-be-a64-p3-live-gprs-mask regs
+      (cond ((numberp cm) cm) ((numberp lm) lm) (t -1))
+      acc)))
+
+;; Lower `l.fp.ctrl.set saved mode`: maps canonical mode bits `0..15` into AArch64 FPCR bits:
+;; RMode bits 22..23 and FZ/FZ16 (bits 24 and 19) when either FTZ or DAZ is set.
+;; Aliasing-safe: reads `mode` into reserved scratch `x17` and spills to `[sp+16]` before loading `saved` into `x10`.
+(def- xa-be-a64-p3-fp-ctrl-set (args lm vm fr dm st)
+  (let* ((sg (xa-be-a64-p3-live-gprs (list 10 11) lm dm nil))
+         (l1 (xa-be-a64-new-lbl ".La64fpc1_" st))
+         (l2 (xa-be-a64-new-lbl ".La64fpc2_" (cdr l1)))
+         (ld (xa-be-a64-new-lbl ".La64fpcd_" (cdr l2))))
+    (->> (cdr ld)
+      (xa-be-a64-e4 'sub-i 31 31 32)
+      (xa-be-a64-p3-save-gprs sg 0 t)
+      (xa-be-a64-load-op-gpr (nth 1 args) 17 lm vm fr nil dm)  ;; x17 = mode (reserved scratch!)
+      (xa-be-a64-e4 'str-x 17 31 16)                           ;; preserve mode across saved load (immune to x17 addr-tmp)
+      (xa-be-a64-load-op-gpr (nth 0 args) 10 lm vm fr nil dm)  ;; x10 = saved (low 32 = FPCR)
+      (xa-be-a64-e4 'ldr-x 11 31 16)                           ;; x11 = mode (0..15)
+      (xa-be-a64-e5 'ubfm 10 10 0 31)
+      ;; Clear RMode, FZ and FZ16 before applying this scope's mode.
+      (xa-be-a64-emit-imm64 16 29884416)
+      (xa-be-a64-e4 'bic-r 10 10 16)
+      ;; Map canonical rm = mode & 3: swap 1 (RDN) <-> 2 (RUP) for ARM64 FPCR!
+      (xa-be-a64-e5 'ubfm 16 11 0 1)
+      (xa-be-a64-e3 'cmp-i 16 1)
+      (xa-be-a64-e3 'bcond "ne" (car l1))
+      (xa-be-a64-e4 'movz 16 2 0)
+      (xa-be-a64-e2 'b (car l2))
+      (xa-be-a64-e2 'lbl (car l1))
+      (xa-be-a64-e3 'cmp-i 16 2)
+      (xa-be-a64-e3 'bcond "ne" (car l2))
+      (xa-be-a64-e4 'movz 16 1 0)
+      (xa-be-a64-e2 'lbl (car l2))
+      ;; x10 |= (arm_rm << 22)
+      (xa-be-a64-e5 'orr-r-lsl 10 10 16 22)
+      ;; If (mode & 12) != 0, set both flush bits.
+      (xa-be-a64-e4 'movz 16 12 0)
+      (xa-be-a64-e3 'tst-r 11 16)
+      (xa-be-a64-e3 'bcond "eq" (car ld))
+      (xa-be-a64-emit-imm64 16 17301504)
+      (xa-be-a64-e4 'orr-r 10 10 16)
+      (xa-be-a64-e2 'lbl (car ld))
+      (xa-be-a64-e3 'msr-sysreg 10 23072)
+      (xa-be-a64-p3-save-gprs sg 0 nil)
+      (xa-be-a64-e4 'add-i 31 31 32))))
+
+;; Lower `l.fp.ctrl.restore saved mode`: restores BOTH `FPCR` (low 32) and `FPSR` (high 32).
+(def- xa-be-a64-p3-fp-ctrl-restore (args lm vm fr dm st)
+  (->> st
+    (xa-be-a64-load-op-gpr (nth 0 args) 16 lm vm fr nil dm)
+    (xa-be-a64-e5 'ubfm 17 16 32 63)            ;; x17 = saved FPSR
+    (xa-be-a64-e5 'ubfm 16 16 0 31)             ;; x16 = saved FPCR
+    (xa-be-a64-e3 'msr-sysreg 16 23072)         ;; msr FPCR, x16
+    (xa-be-a64-e3 'msr-sysreg 17 23073))) ;; msr FPSR, x17
+
+;;; ============================================================================
+;;; 3. Cold AArch64 Feature-Register ISA Probe & Profile Load/Store
+;;; ============================================================================
+
+;; Lower `l.isa.probe` -> `i64`: probes ID_AA64ISAR0_EL1 (16432), ID_AA64ISAR1_EL1 (16433), ID_AA64PFR0_EL1 (16416).
+;; Returns canonical bitmask: bit 0 = 1 (probed), bit 1 = dotprod, bit 2 = fp16, bit 3 = i8mm, bit 4 = bf16.
+(def- xa-be-a64-p3-isa-probe (dst st)
+  (let* ((l1 (xa-be-a64-new-lbl ".La64p_dp_" st))
+         (l2 (xa-be-a64-new-lbl ".La64p_fp16_" (cdr l1)))
+         (l3 (xa-be-a64-new-lbl ".La64p_i8mm_" (cdr l2)))
+         (l4 (xa-be-a64-new-lbl ".La64p_bf16_" (cdr l3))))
+    (->> (cdr l4)
+      (xa-be-a64-e4 'movz 10 1 0)               ;; x10 = 1 (probed)
+      ;; DotProd: ID_AA64ISAR0_EL1[47:44] >= 1 -> bit 1 (2)
+      (xa-be-a64-e3 'mrs-sysreg 11 16432)
+      (xa-be-a64-e5 'ubfm 16 11 44 47)
+      (xa-be-a64-e3 'cbz 16 (car l1))
+      (xa-be-a64-e4 'movz 17 2 0)
+      (xa-be-a64-e4 'orr-r 10 10 17)
+      (xa-be-a64-e2 'lbl (car l1))
+      ;; FP16: ID_AA64PFR0_EL1[23:20] == 1 -> bit 2 (4)
+      (xa-be-a64-e3 'mrs-sysreg 11 16416)
+      (xa-be-a64-e5 'ubfm 16 11 20 23)
+      (xa-be-a64-e3 'cmp-i 16 1)
+      (xa-be-a64-e3 'bcond "ne" (car l2))
+      (xa-be-a64-e4 'movz 17 4 0)
+      (xa-be-a64-e4 'orr-r 10 10 17)
+      (xa-be-a64-e2 'lbl (car l2))
+      ;; I8MM: ID_AA64ISAR1_EL1[55:52] >= 1 -> bit 3 (8)
+      (xa-be-a64-e3 'mrs-sysreg 11 16433)
+      (xa-be-a64-e5 'ubfm 16 11 52 55)
+      (xa-be-a64-e3 'cbz 16 (car l3))
+      (xa-be-a64-e4 'movz 17 8 0)
+      (xa-be-a64-e4 'orr-r 10 10 17)
+      (xa-be-a64-e2 'lbl (car l3))
+      ;; BF16: ID_AA64ISAR1_EL1[47:44] >= 1 -> bit 4 (16)
+      (xa-be-a64-e5 'ubfm 16 11 44 47)
+      (xa-be-a64-e3 'cbz 16 (car l4))
+      (xa-be-a64-e4 'movz 17 16 0)
+      (xa-be-a64-e4 'orr-r 10 10 17)
+      (xa-be-a64-e2 'lbl (car l4))
+      (xa-be-a64-store-gpr dst 10))))
+
+;; Lower `l.isa.profile.load` -> `i64`: `adr-lbl + ldr-x` on `xa_s3_profile_cpu_features`.
+(def- xa-be-a64-p3-profile-load (dst st)
+  (let* ((dg (xa-be-x64-op-gpr-id dst)) (rd (if (fx>= dg 0) dg 16)))
+    (->> st
+      (xa-be-a64-e3 'adr-lbl 16 (xa-fs-s3-profile-sym))
+      (xa-be-a64-e4 'ldr-x rd 16 0)
+      (xa-be-a64-store-gpr dst rd))))
+
+;; Lower `l.isa.profile.store val`: single `adr-lbl + str-x` store into `xa_s3_profile_cpu_features`.
+(def- xa-be-a64-p3-profile-store (args lm vm fr dm st)
+  (->> st
+    (xa-be-a64-load-op-gpr (nth 0 args) 17 lm vm fr nil dm)
+    (xa-be-a64-e3 'adr-lbl 16 (xa-fs-s3-profile-sym))
+    (xa-be-a64-e4 'str-x 17 16 0)))
+
+;;; ============================================================================
+;;; 4. Exact 8-Bit Dot Products (Fast dotprod/i8mm + Exact Baseline NEON)
+;;; ============================================================================
+
+;; Emit in-place 3-operand NEON dot instruction `mn` (`v-sdot-s4`, `v-udot-s4`, `v-usdot-s4`, `v-bfdot-s4`).
+(def- xa-be-a64-p3-emit-hw-dot (mn dst acc a b lm vm fr dm st)
+  (let* ((pa (xa-be-a64-v-src-pub a 30 lm vm fr dm st))
+         (pb (xa-be-a64-v-src-pub b 31 lm vm fr dm (cdr pa)))
+         (ra (car pa)) (rb (car pb))
+         (dx (xa-be-a64-op-fpr-id dst))
+         (cx (xa-be-a64-op-fpr-reg acc lm vm fr))
+         (in-dst (and (fx>= dx 0) (or (fx= dx cx) (and (not (fx= dx ra)) (not (fx= dx rb))))))
+         (free-sc (cond ((and (not (fx= ra 30)) (not (fx= rb 30))) 30)
+                        ((and (not (fx= ra 31)) (not (fx= rb 31))) 31)
+                        (t -1)))
+         (borrow (and (not in-dst) (fx< free-sc 0)))
+         (rc (cond (in-dst dx) ((fx>= free-sc 0) free-sc) (t (xa-be-a64-pick-fpr-temp (list dx cx ra rb 30 31)))))
+         (s0 (if borrow (->> (cdr pb) (xa-be-a64-e4 'sub-i 31 31 16) (xa-be-a64-e4 'str-q rc 31 0)) (cdr pb)))
+         (s1 (cond ((fx= cx rc) s0)
+                   ((fx>= cx 0) (xa-be-a64-e3 'v-mov rc cx s0))
+                   (t (xa-be-a64-load-op-fpr acc rc lm vm fr dm s0))))
+         (s2 (xa-be-a64-e4 mn rc ra rb s1))
+         (s3 (if in-dst s2 (xa-be-a64-v-put-pub dst rc fr s2))))
+    (if borrow (->> s3 (xa-be-a64-e4 'ldr-q rc 31 0) (xa-be-a64-e4 'add-i 31 31 16)) s3)))
+
+;; Lower `v.sdot`, `v.udot`, `v.usdot`, `v.rsdot` on AArch64 (hardware `sdot`/`udot`/`usdot` when enabled,
+;; else exact baseline ARMv8.0 NEON widening per Section 3.3).
+(def- xa-be-a64-p3-emit-dot (opstr dst args fn-isas lm vm fr dm st)
+  (let ((acc (nth 0 args)) (a (nth 1 args)) (b (nth 2 args))
+        (has-dp (xa-air-rt-in-list-p "neon-dotprod" fn-isas))
+        (has-i8 (xa-air-rt-in-list-p "neon-i8mm" fn-isas)))
+    (cond
+      ((and (or (equal opstr "v.sdot") (equal opstr "v.rsdot")) has-dp)
+       (xa-be-a64-p3-emit-hw-dot 'v-sdot-s4 dst acc a b lm vm fr dm st))
+      ((and (equal opstr "v.udot") has-dp)
+       (xa-be-a64-p3-emit-hw-dot 'v-udot-s4 dst acc a b lm vm fr dm st))
+      ((and (equal opstr "v.usdot") has-i8)
+       (xa-be-a64-p3-emit-hw-dot 'v-usdot-s4 dst acc a b lm vm fr dm st))
+      (t
+       ;; Exact baseline ARMv8.0 NEON widening
+       (let* ((pa (xa-be-a64-v-src-pub a 30 lm vm fr dm st))
+              (pb (xa-be-a64-v-src-pub b 31 lm vm fr dm (cdr pa)))
+              (ra (car pa)) (rb (car pb))
+              (rd (xa-be-a64-v-dst-reg-pub dst 30))
+              (avoid (list rd ra rb (xa-be-a64-op-fpr-reg acc lm vm fr) 30 31))
+              (r0 (xa-be-a64-pick-fpr-temp avoid))
+              (r1 (xa-be-a64-pick-fpr-temp (cons r0 avoid)))
+              (r2 (xa-be-a64-pick-fpr-temp (cons r1 (cons r0 avoid))))
+              (r3 (xa-be-a64-pick-fpr-temp (cons r2 (cons r1 (cons r0 avoid)))))
+              (s0 (->> (cdr pb)
+                    (xa-be-a64-e4 'sub-i 31 31 64)
+                    (xa-be-a64-e5 'stp-q-off r0 r1 31 0)
+                    (xa-be-a64-e5 'stp-q-off r2 r3 31 2)))
+              (s1 (cond
+                    ((equal opstr "v.udot")
+                     ;; umull/umull2 + uaddlp .4s + addp .4s
+                     (->> s0
+                       (xa-be-a64-e4 'v-umull-h8 r0 ra rb)
+                       (xa-be-a64-e4 'v-umull2-h8 r1 ra rb)
+                       (xa-be-a64-e3 'v-uaddlp-s4 r0 r0)
+                       (xa-be-a64-e3 'v-uaddlp-s4 r1 r1)
+                       (xa-be-a64-e4 'v-addp-s4 r0 r0 r1)))
+                    ((equal opstr "v.usdot")
+                     ;; uxtl/sxtl -> i16x8 + mul .8h (exact in i16: -32640..32385) + saddlp .4s + addp .4s
+                     (->> s0
+                       (xa-be-a64-e3 'v-uxtl-h8 r0 ra)
+                       (xa-be-a64-e3 'v-sxtl-h8 r2 rb)
+                       (xa-be-a64-e4 'v-mul-h8 r0 r0 r2)
+                       (xa-be-a64-e3 'v-saddlp-s4 r0 r0)
+                       (xa-be-a64-e3 'v-uxtl2-h8 r1 ra)
+                       (xa-be-a64-e3 'v-sxtl2-h8 r3 rb)
+                       (xa-be-a64-e4 'v-mul-h8 r1 r1 r3)
+                       (xa-be-a64-e3 'v-saddlp-s4 r1 r1)
+                       (xa-be-a64-e4 'v-addp-s4 r0 r0 r1)))
+                    (t
+                     ;; smull/smull2 + saddlp .4s + addp .4s
+                     (->> s0
+                       (xa-be-a64-e4 'v-smull-h8 r0 ra rb)
+                       (xa-be-a64-e4 'v-smull2-h8 r1 ra rb)
+                       (xa-be-a64-e3 'v-saddlp-s4 r0 r0)
+                       (xa-be-a64-e3 'v-saddlp-s4 r1 r1)
+                       (xa-be-a64-e4 'v-addp-s4 r0 r0 r1)))))
+              (pc (xa-be-a64-v-src-pub acc 31 lm vm fr dm s1)))
+         (->> (cdr pc)
+           (xa-be-a64-e5 'v-add 's4 rd r0 (car pc))
+           (xa-be-a64-e5 'ldp-q-off r2 r3 31 2)
+           (xa-be-a64-e5 'ldp-q-off r0 r1 31 0)
+           (xa-be-a64-e4 'add-i 31 31 64)
+           (xa-be-a64-v-put-pub dst rd fr)))))))
+
+;;; ============================================================================
+;;; 5. Exact Arm `BFDotAdd` Baseline Reference & Hardware `bfdot`
+;;; ============================================================================
+
+;; Flush subnormal f32 bits in GPR `r` (low 32 bits) to signed zero (`r & 0x80000000`), clobbering `x16`/`x17`.
+(def- xa-be-a64-p3-daz-ftz-gpr (r st)
+  (let ((lok (xa-be-a64-new-lbl ".La64ftz_" st)))
+    (->> (cdr lok)
+      (xa-be-a64-e5 'ubfm 16 r 23 30)
+      (xa-be-a64-e3 'cbnz 16 (car lok))
+      (xa-be-a64-emit-imm64 17 2147483648)
+      (xa-be-a64-e4 'and-r r r 17)
+      (xa-be-a64-e2 'lbl (car lok)))))
+
+;; Emit exact Arm `BFAdd` with Round-To-Odd (`FPRounding_ODD`), FTZ, and Dekker FastTwoSum in f64:
+;; inputs `x14` (`a` f32 bits, already DAZ) and `x15` (`b` f32 bits, already DAZ) -> result in `x14`.
+;; Clobbers `x15`, `x16`, `x17`, `d28`, `d29`, `d30` (never touches `x18`).
+(def- xa-be-a64-p3-bfadd-rto (st)
+  (let* ((lns (xa-be-a64-new-lbl ".La64bns_" st))
+         (lspec (xa-be-a64-new-lbl ".La64bsp_" (cdr lns)))
+         (lsame (xa-be-a64-new-lbl ".La64bsm_" (cdr lspec)))
+         (lpack (xa-be-a64-new-lbl ".La64bpk_" (cdr lsame)))
+         (lzero (xa-be-a64-new-lbl ".La64bzr_" (cdr lpack)))
+         (linf  (xa-be-a64-new-lbl ".La64bif_" (cdr lzero)))
+         (ldone (xa-be-a64-new-lbl ".La64bdn_" (cdr linf))))
+    (->> (cdr ldone)
+      ;; Order |x14| >= |x15| for exact Dekker FastTwoSum
+      (xa-be-a64-e5 'ubfm 16 14 0 30)
+      (xa-be-a64-e5 'ubfm 17 15 0 30)
+      (xa-be-a64-e3 'cmp-r 16 17)
+      (xa-be-a64-e3 'bcond "hs" (car lns))
+      (xa-be-a64-e3 'mov-rr 16 14)
+      (xa-be-a64-e3 'mov-rr 14 15)
+      (xa-be-a64-e3 'mov-rr 15 16)
+      (xa-be-a64-e2 'lbl (car lns))
+      ;; Widen a (x14) -> d28, b (x15) -> d29; hi = a + b -> d30 / x16
+      (xa-be-a64-e3 'fmov-sx 28 14) (xa-be-a64-e3 'fcvt-ds 28 28)
+      (xa-be-a64-e3 'fmov-sx 29 15) (xa-be-a64-e3 'fcvt-ds 29 29)
+      (xa-be-a64-e4 'fadd-d 30 28 29)
+      (xa-be-a64-e3 'fmov-xd 16 30)
+      (xa-be-a64-e5 'ubfm 17 16 52 62)
+      ;; Non-finite (exp64 == 2047) or zero (exp64 == 0): use fcvt-sd + FTZ
+      (xa-be-a64-e3 'cmp-i 17 2047)
+      (xa-be-a64-e3 'bcond "eq" (car lspec))
+      (xa-be-a64-e3 'cbz 17 (car lspec))
+      ;; Dekker exact error term: lo = b - (hi - a) -> d29 / x15
+      (xa-be-a64-e4 'fsub-d 28 30 28)
+      (xa-be-a64-e4 'fsub-d 29 29 28)
+      (xa-be-a64-e3 'fmov-xd 15 29)
+      (xa-be-a64-e5 'ubfm 17 15 0 62)
+      (xa-be-a64-e3 'cbnz 17 (car lsame))
+      ;; lo == 0: base = x16, inexact = low 29 bits of x16
+      (xa-be-a64-e5 'ubfm 17 16 0 28)
+      (xa-be-a64-e2 'b (car lpack))
+      ;; lo != 0: if sign(lo) != sign(hi), decrement |base| by 1 ULP; always inexact (x17 = 1)
+      (xa-be-a64-e2 'lbl (car lsame))
+      (xa-be-a64-e4 'eor-r 17 16 15)
+      (xa-be-a64-e5 'ubfm 17 17 63 63)
+      (xa-be-a64-e4 'sub-r 16 16 17)
+      (xa-be-a64-e4 'movz 17 1 0)
+      ;; Pack adjusted f64 base (x16) with inexact flag (x17) -> f32 RTO in x14
+      (xa-be-a64-e2 'lbl (car lpack))
+      (xa-be-a64-e5 'ubfm 15 16 52 62)
+      (xa-be-a64-e3 'cmp-i 15 897)
+      (xa-be-a64-e3 'bcond "lt" (car lzero))
+      (xa-be-a64-e3 'cmp-i 15 1150)
+      (xa-be-a64-e3 'bcond "gt" (car linf))
+      ;; Normal f32: sign<<31 | (e-896)<<23 | (mant64>>29) | (inexact ? 1 : 0)
+      (xa-be-a64-e5 'ubfm 14 16 63 63) (xa-be-a64-e5 'ubfm 14 14 33 0)
+      (xa-be-a64-e4 'sub-i 15 15 896)
+      (xa-be-a64-e5 'orr-r-lsl 14 14 15 23)
+      (xa-be-a64-e5 'ubfm 15 16 29 51)
+      (xa-be-a64-e4 'orr-r 14 14 15)
+      (xa-be-a64-e3 'cbz 17 (car ldone))
+      (xa-be-a64-e4 'movz 15 1 0)
+      (xa-be-a64-e4 'orr-r 14 14 15)
+      (xa-be-a64-e2 'b (car ldone))
+      ;; Subnormal / underflow -> signed zero (FTZ)
+      (xa-be-a64-e2 'lbl (car lzero))
+      (xa-be-a64-e5 'ubfm 14 16 63 63) (xa-be-a64-e5 'ubfm 14 14 33 0)
+      (xa-be-a64-e2 'b (car ldone))
+      ;; Overflow -> signed Inf
+      (xa-be-a64-e2 'lbl (car linf))
+      (xa-be-a64-e5 'ubfm 14 16 63 63) (xa-be-a64-e5 'ubfm 14 14 33 0)
+      (xa-be-a64-emit-imm64 15 2139095040)
+      (xa-be-a64-e4 'orr-r 14 14 15)
+      (xa-be-a64-e2 'b (car ldone))
+      ;; Non-finite / zero fallback
+      (xa-be-a64-e2 'lbl (car lspec))
+      (xa-be-a64-e3 'fcvt-sd 30 30)
+      (xa-be-a64-e3 'fmov-xs 14 30)
+      (xa-be-a64-p3-daz-ftz-gpr 14)
+      (xa-be-a64-e2 'lbl (car ldone)))))
+
+;; Emit exact Arm non-`FEAT_EBF16` `BFDotAdd` for one f32 lane `i` (`[sp + acc-o + 4*i]`, `a-o`, `b-o`):
+;; - DAZ on all inputs, FTZ on each product `p0 = a0*b0`, `p1 = a1*b1`,
+;; - Round-To-Odd FP32 pair sum `s_rto = BFAdd_RTO(p0, p1)`,
+;; - Round-To-Odd FP32 final accumulate `res = BFAdd_RTO(s_rto, acc_daz)` (matching hardware `bfdot` `FPCR.EBF == 0`!),
+;; - Arm default NaN `0x7FC00000` on any NaN input or NaN result!
+(def- xa-be-a64-p3-bfdot-lane (i acc-o a-o b-o st)
+  (let* ((fo (fx* i 4))
+         (lnan (xa-be-a64-new-lbl ".La64bfn_" st))
+         (ldone (xa-be-a64-new-lbl ".La64bfd_" (cdr lnan))))
+    ;; Uses GPRs x14..x15 (saved by caller) + reserved x16..x17 and V regs v28..v30 (saved by caller); never touches x9!
+    (->> (cdr ldone)
+      ;; p0 = FTZ(f32(a0) * f32(b0)) -> x14
+      (xa-be-a64-e4 'ldr-h 14 31 (fx+ a-o fo))
+      (xa-be-a64-e5 'ubfm 14 14 48 15)
+      (xa-be-a64-p3-daz-ftz-gpr 14)
+      (xa-be-a64-e3 'fmov-sx 28 14) (xa-be-a64-e3 'fcvt-ds 28 28)
+      (xa-be-a64-e4 'ldr-h 15 31 (fx+ b-o fo))
+      (xa-be-a64-e5 'ubfm 15 15 48 15)
+      (xa-be-a64-p3-daz-ftz-gpr 15)
+      (xa-be-a64-e3 'fmov-sx 29 15) (xa-be-a64-e3 'fcvt-ds 29 29)
+      (xa-be-a64-e4 'fmul-d 28 28 29)
+      (xa-be-a64-e3 'fcvt-sd 29 28) (xa-be-a64-e3 'fmov-xs 14 29)
+      (xa-be-a64-p3-daz-ftz-gpr 14)
+      ;; p1 = FTZ(f32(a1) * f32(b1)) -> x15
+      (xa-be-a64-e4 'ldr-h 15 31 (fx+ a-o (fx+ fo 2)))
+      (xa-be-a64-e5 'ubfm 15 15 48 15)
+      (xa-be-a64-p3-daz-ftz-gpr 15)
+      (xa-be-a64-e3 'fmov-sx 29 15) (xa-be-a64-e3 'fcvt-ds 29 29)
+      (xa-be-a64-e4 'ldr-h 15 31 (fx+ b-o (fx+ fo 2)))
+      (xa-be-a64-e5 'ubfm 15 15 48 15)
+      (xa-be-a64-p3-daz-ftz-gpr 15)
+      (xa-be-a64-e3 'fmov-sx 30 15) (xa-be-a64-e3 'fcvt-ds 30 30)
+      (xa-be-a64-e4 'fmul-d 29 29 30)
+      (xa-be-a64-e3 'fcvt-sd 30 29) (xa-be-a64-e3 'fmov-xs 15 30)
+      (xa-be-a64-p3-daz-ftz-gpr 15)
+      ;; Step 1: s_rto = BFAdd_RTO(p0, p1) -> x14
+      xa-be-a64-p3-bfadd-rto
+      ;; Step 2: load acc[i] -> x15 (DAZ), res = BFAdd_RTO(s_rto, acc) -> x14
+      (xa-be-a64-e4 'ldr-w 15 31 (fx+ acc-o fo))
+      (xa-be-a64-p3-daz-ftz-gpr 15)
+      xa-be-a64-p3-bfadd-rto
+      ;; Canonicalize any NaN result to Arm default NaN 0x7FC00000 (2143289344)
+      (xa-be-a64-e5 'ubfm 16 14 0 30)
+      (xa-be-a64-emit-imm64 17 2139095040)
+      (xa-be-a64-e3 'cmp-r 16 17)
+      (xa-be-a64-e3 'bcond "ls" (car ldone))
+      (xa-be-a64-e2 'lbl (car lnan))
+      (xa-be-a64-emit-imm64 14 2143289344)
+      (xa-be-a64-e2 'lbl (car ldone))
+      (xa-be-a64-e4 'str-w 14 31 (fx+ acc-o fo)))))
+
+;; Loop over 4 lanes of 128-bit AArch64 baseline `v.bfdot`.
+(def- xa-be-a64-p3-bfdot-lanes (i acc-o a-o b-o st)
+  (if (fx>= i 4) st (xa-be-a64-p3-bfdot-lanes (fx+ i 1) acc-o a-o b-o (xa-be-a64-p3-bfdot-lane i acc-o a-o b-o st))))
+
+;; Store vector operand `op` into `[sp + off]` using reserved scratch `v31` if spilled (never clobbers `v28..v30`).
+(def- xa-be-a64-p3-spill-vec-sp (op off lm vm fr dm st)
+  (let ((r (xa-be-a64-op-fpr-reg op lm vm fr)))
+    (if (fx>= r 0)
+      (xa-be-a64-e4 'str-q r 31 off st)
+      (->> st
+        (xa-be-a64-load-op-fpr op 31 lm vm fr dm)
+        (xa-be-a64-e4 'str-q 31 31 off)))))
+
+;; Lower AArch64 `v.bfdot`: hardware `v-bfdot-s4` when `neon-bf16` in `fn-isas`, else exact Arm `BFDotAdd`.
+;; Allocates stack frame and saves `v28..v30` + live GPRs + FPCR BEFORE touching any vector scratch or spilled inputs,
+;; and restores `v28..v30` BEFORE loading `dst` (preventing spill-overwrite / `v29` clobber).
+(def- xa-be-a64-p3-emit-bfdot (dst args fn-isas lm vm fr dm st)
+  (let ((acc (nth 0 args)) (a (nth 1 args)) (b (nth 2 args)))
+    (if (xa-air-rt-in-list-p "neon-bf16" fn-isas)
+      (xa-be-a64-p3-emit-hw-dot 'v-bfdot-s4 dst acc a b lm vm fr dm st)
+      (let* ((dx (xa-be-a64-op-fpr-id dst))
+             (sg (xa-be-a64-p3-live-gprs (list 14 15) lm dm nil))
+             ;; Stack frame (160B): [0..15] live GPRs (x14..x15), [56..63] saved FPCR, [64..111] v28..v30, [112..159] acc/a/b buffers
+             (s0 (->> st
+                   (xa-be-a64-e4 'sub-i 31 31 160)
+                   (xa-be-a64-p3-save-gprs sg 0 t)
+                   (xa-be-a64-e5 'stp-q-off 28 29 31 4)
+                   (xa-be-a64-e4 'str-q 30 31 96)
+                   (xa-be-a64-p3-spill-vec-sp acc 112 lm vm fr dm)
+                   (xa-be-a64-p3-spill-vec-sp a 128 lm vm fr dm)
+                   (xa-be-a64-p3-spill-vec-sp b 144 lm vm fr dm)
+                   ;; Save caller FPCR and force RNE (FPCR=0) around Dekker f64 steps so `with-fp-ctrl` cannot skew RTO
+                   (xa-be-a64-e3 'mrs-sysreg 16 23072)
+                   (xa-be-a64-e4 'str-x 16 31 56)
+                   (xa-be-a64-e4 'movz 16 0 0)
+                   (xa-be-a64-e3 'msr-sysreg 16 23072)
+                   (xa-be-a64-p3-bfdot-lanes 0 112 128 144)
+                   (xa-be-a64-e4 'ldr-x 16 31 56)
+                   (xa-be-a64-e3 'msr-sysreg 16 23072)
+                   (xa-be-a64-e4 'ldr-q 30 31 96)
+                   (xa-be-a64-e5 'ldp-q-off 28 29 31 4)
+                   (xa-be-a64-p3-save-gprs sg 0 nil))))
+        (if (fx>= dx 0)
+          ;; Register destination (safe even if dx is v28 or v29, because v28..v30 were already restored above!)
+          (->> s0
+            (xa-be-a64-e4 'ldr-q dx 31 112)
+            (xa-be-a64-e4 'add-i 31 31 160))
+          ;; Spilled destination: load into reserved scratch v31, tear down frame, then store via v-put-pub!
+          (->> s0
+            (xa-be-a64-e4 'ldr-q 31 31 112)
+            (xa-be-a64-e4 'add-i 31 31 160)
+            (xa-be-a64-v-put-pub dst 31 fr)))))))
+
+;;; ============================================================================
+;;; 6. Scalar & Vector BF16 Conversions + Variable `i32x4` Shifts
+;;; ============================================================================
+
+;; Lower scalar `l.bf16.widen` (`(u16 & 0xFFFF) << 16` -> `f32`) and `l.bf16.narrow` (`f32` -> `u16` RNE).
+(def- xa-be-a64-p3-emit-lbf16 (widen-p dst args lm vm fr dm st)
+  (if widen-p
+    (let* ((dx (xa-be-a64-op-fpr-id dst)) (rx (if (fx>= dx 0) dx 30)))
+      (->> st
+        (xa-be-a64-load-op-gpr (car args) 16 lm vm fr nil dm)
+        (xa-be-a64-e5 'ubfm 16 16 48 15) ;; (u16 & 0xFFFF) << 16
+        (xa-be-a64-e3 'fmov-sx rx 16)
+        (xa-be-a64-store-fpr dst rx fr)))
+    (let* ((lnan (xa-be-a64-new-lbl ".La64bnn_" st))
+           (ldone (xa-be-a64-new-lbl ".La64bnd_" (cdr lnan)))
+           (sx (xa-be-a64-op-fpr-reg (car args) lm vm fr))
+           (rs (if (fx>= sx 0) sx 30))
+           (s0 (if (fx>= sx 0) (cdr ldone) (xa-be-a64-load-op-fpr-typed (car args) "f32" 30 lm vm fr dm (cdr ldone)))))
+      (->> s0
+        (xa-be-a64-e3 'fmov-xs 16 rs)
+        (xa-be-a64-e5 'ubfm 17 16 0 30)
+        (xa-be-a64-emit-imm64 16 2139095040)
+        (xa-be-a64-e3 'cmp-r 17 16)
+        (xa-be-a64-e3 'fmov-xs 16 rs)
+        (xa-be-a64-e3 'bcond "hi" (car lnan))
+        ;; Non-NaN: bias = 0x7FFF + ((u >> 16) & 1); res = ((u + bias) >> 16) & 0xFFFF
+        (xa-be-a64-e5 'ubfm 17 16 16 16)
+        (xa-be-a64-e4 'add-r 16 16 17)
+        (xa-be-a64-emit-imm64 17 32767)
+        (xa-be-a64-e4 'add-r 16 16 17)
+        (xa-be-a64-e5 'ubfm 16 16 16 31)
+        (xa-be-a64-e2 'b (car ldone))
+        (xa-be-a64-e2 'lbl (car lnan))
+        (xa-be-a64-e5 'ubfm 16 16 16 31)
+        (xa-be-a64-e4 'movz 17 64 0)
+        (xa-be-a64-e4 'orr-r 16 16 17)
+        (xa-be-a64-e2 'lbl (car ldone))
+        (xa-be-a64-store-gpr dst 16)))))
+
+;; Inline 4-lane bf16 narrow helper (`[sp + in-o + 4*i]` -> `[sp + out-o + 2*i]`) using ONLY reserved scratches `x16`/`x17`.
+(def- xa-be-a64-p3-vbf16-lanes (i cnt in-o out-o st)
+  (if (fx>= i cnt)
+    st
+    (let* ((lnan (xa-be-a64-new-lbl ".La64vbn_" st))
+           (ldone (xa-be-a64-new-lbl ".La64vbd_" (cdr lnan)))
+           (ioff (fx+ in-o (fx* i 4))))
+      (xa-be-a64-p3-vbf16-lanes (fx+ i 1) cnt in-o out-o
+        (->> (cdr ldone)
+          (xa-be-a64-e4 'ldr-w 16 31 ioff)
+          (xa-be-a64-e5 'ubfm 17 16 0 30)
+          (xa-be-a64-emit-imm64 16 2139095040)
+          (xa-be-a64-e3 'cmp-r 17 16)
+          (xa-be-a64-e4 'ldr-w 16 31 ioff)
+          (xa-be-a64-e3 'bcond "hi" (car lnan))
+          (xa-be-a64-e5 'ubfm 17 16 16 16)
+          (xa-be-a64-e4 'add-r 16 16 17)
+          (xa-be-a64-emit-imm64 17 32767)
+          (xa-be-a64-e4 'add-r 16 16 17)
+          (xa-be-a64-e5 'ubfm 16 16 16 31)
+          (xa-be-a64-e2 'b (car ldone))
+          (xa-be-a64-e2 'lbl (car lnan))
+          (xa-be-a64-e5 'ubfm 16 16 16 31)
+          (xa-be-a64-e4 'movz 17 64 0)
+          (xa-be-a64-e4 'orr-r 16 16 17)
+          (xa-be-a64-e2 'lbl (car ldone))
+          (xa-be-a64-e4 'str-h 16 31 (fx+ out-o (fx* i 2))))))))
+
+;; True when `ins` was tagged as running inside a `with-fp-ctrl` scope.
+(def- xa-be-a64-p3-fpc-tagged-p (ins) -> bool (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "fp-ctrl"))
+
+;; True when `ins` or `dm` requires an RNE FPCR bracket (all freestanding Alien-S AArch64 leaves, scoped or unscoped).
+(def- xa-be-a64-p3-need-rne-p (ins dm) -> bool
+  (or (xa-be-a64-p3-fpc-tagged-p ins) (and (mapp dm) (not (null (get dm 'xa-p3-fs-fn))))))
+
+;; Open a round-to-nearest-even bracket for freestanding f16/bf16 narrowing: save FPCR at `[sp]` and clear
+;; RMode, FZ, FZ16, DN, AHP and alternate handling (AH/FIZ), independent of caller FPCR.
+(def xa-be-a64-p3-rne-begin (ins dm st)
+  (if (not (xa-be-a64-p3-need-rne-p ins dm))
+    st
+    (->> st
+      (xa-be-a64-e4 'sub-i 31 31 16)
+      (xa-be-a64-e3 'mrs-sysreg 16 23072)
+      (xa-be-a64-e4 'str-x 16 31 0)
+      (xa-be-a64-emit-imm64 17 4164419580) ;; 0xF837FFFC
+      (xa-be-a64-e4 'and-r 16 16 17)
+      (xa-be-a64-e3 'msr-sysreg 16 23072))))
+
+;; Close the bracket opened by `xa-be-a64-p3-rne-begin`, restoring the saved FPCR.
+(def xa-be-a64-p3-rne-end (ins dm st)
+  (if (not (xa-be-a64-p3-need-rne-p ins dm))
+    st
+    (->> st
+      (xa-be-a64-e4 'ldr-x 16 31 0)
+      (xa-be-a64-e3 'msr-sysreg 16 23072)
+      (xa-be-a64-e4 'add-i 31 31 16))))
+
+;; Lower `v.bf16.narrow` (`bfcvtn`/`bfcvtn2` with RNE FPCR bracket when `neon-bf16` in `fn-isas`, else inline RNE lane loop).
+;; Aliasing-safe when `na == 2` and `rd == hi`: preserves `hi` in reserved scratch `v31` before `v-bfcvtn-h`.
+(def- xa-be-a64-p3-emit-vbf16-narrow (ins dst args fn-isas lm vm fr dm st)
+  (let* ((na (xa-list-len args))
+         (rd (xa-be-a64-v-dst-reg-pub dst 30)))
+    (if (xa-air-rt-in-list-p "neon-bf16" fn-isas)
+      (let* ((p0 (xa-be-a64-v-src-pub (nth 0 args) 30 lm vm fr dm st))
+             (p1 (if (fx= na 2) (xa-be-a64-v-src-pub (nth 1 args) 31 lm vm fr dm (cdr p0)) (cons -1 (cdr p0))))
+             (r0 (car p0))
+             (r1-raw (car p1))
+             (alias-hi (and (fx= na 2) (fx= rd r1-raw)))
+             (s-pre (if alias-hi (xa-be-a64-e3 'v-mov 31 r1-raw (cdr p1)) (cdr p1)))
+             (r1 (if alias-hi 31 r1-raw))
+             (s-rn (xa-be-a64-p3-rne-begin ins dm s-pre))
+             (s0 (xa-be-a64-e3 'v-bfcvtn-h rd r0 s-rn)))
+        (->> (if (fx= na 2) (xa-be-a64-e3 'v-bfcvtn2-h rd r1 s0) s0)
+          (xa-be-a64-p3-rne-end ins dm)
+          (xa-be-a64-v-put-pub dst rd fr)))
+      (let* ((p0 (xa-be-a64-v-src-pub (nth 0 args) 30 lm vm fr dm st))
+             (s0 (->> (cdr p0)
+                   (xa-be-a64-e4 'sub-i 31 31 48)
+                   (xa-be-a64-e4 'str-q (car p0) 31 0)
+                   (xa-be-a64-e2 'v-movi0 31)
+                   (xa-be-a64-e4 'str-q 31 31 32)))
+             (s1 (if (fx= na 2)
+                   (let ((p1 (xa-be-a64-v-src-pub (nth 1 args) 31 lm vm fr dm s0)))
+                     (xa-be-a64-e4 'str-q (car p1) 31 16 (cdr p1)))
+                   s0)))
+        (->> s1
+          (xa-be-a64-p3-vbf16-lanes 0 (if (fx= na 2) 8 4) 0 32)
+          (xa-be-a64-e4 'ldr-q rd 31 32)
+          (xa-be-a64-e4 'add-i 31 31 48)
+          (xa-be-a64-v-put-pub dst rd fr))))))
+
+;; Stage-0 AArch64 variable shift lane loop (`v.shl.v`/`v.shr.v`/`v.sar.v`) with exact AVX2 semantics (`c >= 32 -> 0 / sign`).
+;; Uses ONLY reserved scratches `x16`/`x17` (zero GPR saves, never touches `x9`).
+(def- xa-be-a64-p3-vshift-loop (opstr i v-o c-o st)
+  (if (fx>= i 4)
+    st
+    (let* ((fo (fx* i 4))
+           (lsat (xa-be-a64-new-lbl ".La64shs_" st))
+           (ldone (xa-be-a64-new-lbl ".La64shd_" (cdr lsat)))
+           (sar-p (equal opstr "v.sar.v")) (shl-p (equal opstr "v.shl.v"))
+           (s0 (->> (cdr ldone)
+                 (xa-be-a64-e4 (if sar-p 'ldrsw-x 'ldr-w) 16 31 (fx+ v-o fo))
+                 (xa-be-a64-e4 'ldr-w 17 31 (fx+ c-o fo))
+                 (xa-be-a64-e3 'cmp-i 17 32)
+                 (xa-be-a64-e3 'bcond "hs" (car lsat))
+                 (xa-be-a64-e4 (cond (shl-p 'lslv) (sar-p 'asrv) (t 'lsrv)) 16 16 17)
+                 (xa-be-a64-e2 'b (car ldone))
+                 (xa-be-a64-e2 'lbl (car lsat))))
+           (s1 (if sar-p (xa-be-a64-e5 'sbfm 16 16 31 63 s0) (xa-be-a64-e4 'movz 16 0 0 s0))))
+      (xa-be-a64-p3-vshift-loop opstr (fx+ i 1) v-o c-o
+        (->> s1 (xa-be-a64-e2 'lbl (car ldone)) (xa-be-a64-e4 'str-w 16 31 (fx+ v-o fo)))))))
+
+;; Lower `v.shl.v` / `v.shr.v` / `v.sar.v` on AArch64.
+(def- xa-be-a64-p3-emit-vshift (opstr dst args lm vm fr dm st)
+  (let* ((pa (xa-be-a64-v-src-pub (nth 0 args) 30 lm vm fr dm st))
+         (pb (xa-be-a64-v-src-pub (nth 1 args) 31 lm vm fr dm (cdr pa)))
+         (rd (xa-be-a64-v-dst-reg-pub dst 30)))
+    (->> (cdr pb)
+      (xa-be-a64-e4 'sub-i 31 31 32)
+      (xa-be-a64-e4 'str-q (car pa) 31 0)
+      (xa-be-a64-e4 'str-q (car pb) 31 16)
+      (xa-be-a64-p3-vshift-loop opstr 0 0 16)
+      (xa-be-a64-e4 'ldr-q rd 31 0)
+      (xa-be-a64-e4 'add-i 31 31 32)
+      (xa-be-a64-v-put-pub dst rd fr))))
+
+;;; ============================================================================
+;;; 7. Top-Level AArch64 SIMD/ML Instruction Selection & MIR Audit
+;;; ============================================================================
+
+;; Emit AArch64 MIR for any SIMD/ML AIR-L op (`nil` if `opstr` should fall through).
+(def xa-be-a64-p3-emit-inst (ins opstr d0-xloc d0-ty args valtbl air-fn lm vm fr dm st)
+  (let ((fn-isas (if (null air-fn) nil (xa-fs-s3-fn-isas (xa-air-fn-attrs air-fn)))))
+    (cond
+      ((equal opstr "l.a64.read.fpcr") (xa-be-a64-p3-read-fpcr d0-xloc st))
+      ((equal opstr "l.fp.ctrl.save") (xa-be-a64-p3-fp-ctrl-save d0-xloc st))
+      ((equal opstr "l.fp.ctrl.set") (xa-be-a64-p3-fp-ctrl-set args lm vm fr dm st))
+      ((equal opstr "l.fp.ctrl.restore") (xa-be-a64-p3-fp-ctrl-restore args lm vm fr dm st))
+      ((equal opstr "l.isa.probe") (xa-be-a64-p3-isa-probe d0-xloc st))
+      ((equal opstr "l.isa.profile.load") (xa-be-a64-p3-profile-load d0-xloc st))
+      ((equal opstr "l.isa.profile.store") (xa-be-a64-p3-profile-store args lm vm fr dm st))
+      ((equal opstr "l.bf16.widen") (xa-be-a64-p3-emit-lbf16 t d0-xloc args lm vm fr dm st))
+      ((equal opstr "l.bf16.narrow") (xa-be-a64-p3-emit-lbf16 nil d0-xloc args lm vm fr dm st))
+      ((equal opstr "v.bf16.narrow")
+       ;; `bfcvtn` is bracketed by `rne-begin`/`rne-end` so RNE holds under both `with-fp-ctrl` and ambient caller FPCR
+       (xa-be-a64-p3-emit-vbf16-narrow ins d0-xloc args fn-isas lm vm fr dm st))
+      ((equal opstr "v.rmadd")
+       ;; Baseline NEON FMLA is in the relaxed-madd union set and single-instruction!
+       (xa-be-a64-emit-v-neon-fma-pub 'v-fmla (xa-be-a64-v-arr-of d0-ty) d0-xloc (nth 0 args) (nth 1 args) (nth 2 args) lm vm fr dm st))
+      ((or (equal opstr "v.sdot") (equal opstr "v.udot") (equal opstr "v.usdot") (equal opstr "v.rsdot"))
+       (xa-be-a64-p3-emit-dot opstr d0-xloc args fn-isas lm vm fr dm st))
+      ((equal opstr "v.bfdot") (xa-be-a64-p3-emit-bfdot d0-xloc args fn-isas lm vm fr dm st))
+      ((or (equal opstr "v.shl.v") (equal opstr "v.shr.v") (equal opstr "v.sar.v"))
+       (xa-be-a64-p3-emit-vshift opstr d0-xloc args lm vm fr dm st))
+      (t nil))))
+
+;; Return required AArch64 ISA tags for SIMD/ML MIR instruction `ins`, `nil` for baseline FP/NEON, or `'unknown`.
+(def xa-fs-s3-a64-op-req-isas (ins)
+  (let ((op (car ins)))
+    (case op
+      ;; Baseline ARMv8.0 FP/NEON conversions & widening
+      ((v-fmla v-smull-h8 v-smull2-h8 v-umull-h8 v-umull2-h8 v-uxtl-h8 v-uxtl2-h8
+        v-sxtl-h8 v-sxtl2-h8 v-mul-h8 v-saddlp-s4 v-uaddlp-s4 v-addp-s4
+        fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h
+        v-shl v-ushr v-sshr v-sshl-s4 v-ushl-s4 v-neg-s4) nil)
+      ;; DotProd
+      ((v-sdot-s4 v-udot-s4) (list "neon-dotprod"))
+      ;; I8MM
+      ((v-usdot-s4) (list "neon-i8mm"))
+      ;; BF16
+      ((v-bfdot-s4 v-bfcvtn-h v-bfcvtn2-h v-bfmmla-s4) (list "neon-bf16"))
+      (else 'unknown))))
+
+;; Check whether AArch64 MIR instruction `ins` in leaf `fn-nm` is authorized by freestanding ISA policy.
+(def xa-fs-s3-a64-audit-op-ok-p (ins fn-nm fn-isas allow-fp allow-isa-m) -> bool
+  (let ((op (car ins)) (psym (xa-fs-s3-profile-sym)) (pfn (xa-fs-s3-probe-fn-name)))
+    (cond
+      ((and (eq op 'adr-lbl) (stringp (nth 2 ins)) (equal (nth 2 ins) psym))
+       (not (null (map-keys allow-isa-m))))
+      ((and (or (eq op 'mrs-sysreg) (eq op 'msr-sysreg))
+            (or (equal (nth 2 ins) 23072) (equal (nth 2 ins) 23073)))
+       allow-fp)
+      ((and (eq op 'mrs-sysreg) (equal fn-nm pfn)
+            (or (equal (nth 2 ins) 16432) (equal (nth 2 ins) 16433) (equal (nth 2 ins) 16416)))
+       (not (null (map-keys allow-isa-m))))
+      (t
+       (let ((req (xa-fs-s3-a64-op-req-isas ins)))
+         (cond
+           ((eq req 'unknown) nil)
+           ((not allow-fp) nil)
+           ((null req) t)
+           (t (and (xa-fs-s3-isa-subset-p req fn-isas)
+                   (xa-fs-s3-all-in-map-p req allow-isa-m)))))))))

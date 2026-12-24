@@ -1,0 +1,1549 @@
+;;; src/be/x64/xa_be_x64_simd.aln -- SIMD/ML x86-64 backend lowering and freestanding MIR audit:
+;;; MXCSR with-fp-ctrl, CPUID/OSXSAVE/XGETBV cold isa-probe, profile load/store, AVX2/AVX-512
+;;; wide SIMD (v256/v512), FMA3 128b, VNNI/SSE2 exact 8-bit dots, AVX-512 BF16/SSE2 bf16-dot,
+;;; F16C/inline RNE f16 & bf16 conversions, and AVX2/SSE2 variable i32 shifts. Stage-0 compliant.
+
+;;; ============================================================================
+;;; 1. Low-Level Helpers & Scratch Stack Framing
+;;; ============================================================================
+
+;; Out-of-line 1..5-element MIR emitters, so long lowering chains do not inline a list build per instruction.
+(def- xa-be-x64-p3-e1 (op st) (xa-be-x64-emit (list op) st))
+;; Emit `(list op a)`.
+(def- xa-be-x64-p3-e2 (op a st) (xa-be-x64-emit (list op a) st))
+;; Emit `(list op a b)`.
+(def- xa-be-x64-p3-e3 (op a b st) (xa-be-x64-emit (list op a b) st))
+;; Emit `(list op a b c)`.
+(def- xa-be-x64-p3-e4 (op a b c st) (xa-be-x64-emit (list op a b c) st))
+;; Emit `(list op a b c d)`.
+(def- xa-be-x64-p3-e5 (op a b c d st) (xa-be-x64-emit (list op a b c d) st))
+
+;; True when x86-64 AIR-L function `air-fn` is a freestanding Typed Alien-S module leaf (`fs-leaf` attr).
+(def xa-be-x64-p3-fs-fn-p (air-fn) -> bool
+  (and (not (null air-fn)) (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "fs-leaf")))
+
+;; True when AIR-L opcode `opstr` is handled by `xa-be-x64-p3-emit-inst` for `air-fn`.
+(def xa-be-x64-p3-op-p (opstr air-fn) -> bool
+  (cond
+    ((xa-set-has opstr
+       " l.fp.ctrl.save l.fp.ctrl.set l.fp.ctrl.restore l.isa.probe l.isa.profile.load l.isa.profile.store l.bf16.widen l.bf16.narrow v.rmadd v.udot v.usdot v.rsdot v.bfdot v.shl.v v.shr.v v.sar.v v.bf16.narrow ")
+     t)
+    ((and (xa-be-x64-p3-fs-fn-p air-fn)
+          (xa-set-has opstr " l.f16.widen l.f16.narrow v.f16.widen v.f16.narrow v.sdot v.fma v.uadd.sat v.usub.sat v.broadcast v.reduce v.extract "))
+     t)
+    (t nil)))
+
+;; Return XMM register ID of operand `op` if register-resident, else -1.
+(def- xa-be-x64-p3-op-xid (op lm vm fr) -> i64
+  (if (and (pairp op) (eq (xa-air-v-op-tag op) 'var))
+    (xa-be-x64-op-xmm-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op) lm vm fr)) -1))
+
+;; Collect XMM register IDs of all var operands in `ops` (for avoiding clobber during `spill-vec`).
+(def- xa-be-x64-p3-ops-xids (ops lm vm fr acc)
+  (if (null ops) acc
+    (let ((id (xa-be-x64-p3-op-xid (car ops) lm vm fr)))
+      (xa-be-x64-p3-ops-xids (cdr ops) lm vm fr (if (fx>= id 0) (cons id acc) acc)))))
+
+;; Load vector operand `vop` of width `tb` (16/32/64B) into stack buffer `[rsp + off]` using `rx` as temp reg.
+(def- xa-be-x64-p3-spill-vec (vop tb off rx lm vm fr dm st)
+  (let* ((xl (xa-be-x64-vreg-loc (xa-air-v-op-arg1 vop) lm vm fr))
+         (xr (xa-be-x64-op-xmm-id xl))
+         (ld-op (cond ((fx= tb 64) 306) ((fx= tb 32) 127) (t 81)))
+         (st-op (cond ((fx= tb 64) 307) ((fx= tb 32) 128) (t 151))))
+    (if (fx>= xr 0)
+      (xa-be-x64-p3-e4 st-op 4 off xr st)
+      (->> st
+        (xa-be-x64-p3-e4 ld-op rx 5 (cdr xl))
+        (xa-be-x64-p3-e4 st-op 4 off rx)))))
+
+;; Restore saved vector temps `vregs` at `[rsp + v-off]` and publish result at `[rsp + res-off]` into `dst` without aliasing.
+(def- xa-be-x64-p3-finish-vec (dst tb res-off vregs v-off rx st)
+  (let ((dx (xa-be-x64-op-xmm-id dst))
+        (ld-op (cond ((fx= tb 64) 306) ((fx= tb 32) 127) (t 81)))
+        (st-op (cond ((fx= tb 64) 307) ((fx= tb 32) 128) (t 151))))
+    (if (fx>= dx 0)
+      (->> st
+        (xa-be-x64-p3-save-vregs vregs tb v-off nil)
+        (xa-be-x64-p3-e4 ld-op dx 4 res-off))
+      (->> st
+        (xa-be-x64-p3-e4 ld-op rx 4 res-off)
+        (xa-be-x64-p3-e4 st-op 5 (cdr dst) rx)
+        (xa-be-x64-p3-save-vregs vregs tb v-off nil)))))
+
+;; Save a list of XMM/YMM/ZMM regs `regs` of width `tb` (16/32/64B) at `[rsp + off + i*tb]`, or restore when `save-p` is nil.
+(def- xa-be-x64-p3-save-vregs (regs tb off save-p st)
+  (if (null regs)
+    st
+    (let ((op (cond ((fx= tb 64) (if save-p 307 306))
+                    ((fx= tb 32) (if save-p 128 127))
+                    (t (if save-p 151 81))))
+          (r (car regs)))
+      (xa-be-x64-p3-save-vregs (cdr regs) tb (fx+ off tb) save-p
+        (xa-be-x64-emit (if save-p (list op 4 off r) (list op r 4 off)) st)))))
+
+;; Collect bitmask of physical GPR IDs assigned anywhere in `loc-map` (`vreg -> reg-str`).
+(def- xa-be-x64-p3-lm-gpr-mask-loop (ks lm mask) -> i64
+  (if (null ks)
+    mask
+    (let* ((v (get lm (car ks)))
+           (id (if (stringp v) (xa-be-x64-gpr-id v) -1)))
+      (xa-be-x64-p3-lm-gpr-mask-loop (cdr ks) lm
+        (if (and (fx>= id 0) (fx< id 16)) (fxor mask (fxshl 1 id)) mask)))))
+
+;; Cache physical GPR allocation mask ONCE per freestanding `fs-leaf` function in `dm` so lowering stays O(N).
+(def xa-be-x64-p3-cache-dm (air-fn lm dm)
+  (if (xa-be-x64-p3-fs-fn-p air-fn)
+    (let ((dm0 (if (mapp dm) dm (map))))
+      (put dm0 'xa-p3-gpr-mask
+        (if (mapp lm) (xa-be-x64-p3-lm-gpr-mask-loop (map-keys lm) lm 0) 0)))
+    dm))
+
+;; Filter scratch GPR list `regs` against precomputed bitmask `mask` (plus callee-saved `rbx=3`).
+(def- xa-be-x64-p3-live-gprs-mask (regs mask acc)
+  (if (null regs)
+    (reverse acc)
+    (let* ((r (car regs))
+           (keep (or (fx= r 3) (not (fx= (fxand mask (fxshl 1 r)) 0)))))
+      (xa-be-x64-p3-live-gprs-mask (cdr regs) mask (if keep (cons r acc) acc)))))
+
+;; Filter scratch GPR list `regs` to those actually allocated in `lm` (using cached `dm` mask in O(1)),
+;; preventing phantom reads of unpassed SysV argument registers (`r8`/`r9`/`rcx`/`rdx`)!
+(def- xa-be-x64-p3-live-gprs (regs lm dm acc)
+  (let ((cm (if (mapp dm) (get dm 'xa-p3-gpr-mask) nil)))
+    (xa-be-x64-p3-live-gprs-mask regs
+      (cond ((numberp cm) cm) ((numberp lm) lm) (t -1))
+      acc)))
+
+;; Every scratch frame starts at S = incoming rsp. Reserve S-8 through S-40 for up to
+;; five GPRs (software f16 narrowing uses rax, rcx, rdx, r8, r9). Only the aligned
+;; payload below S-48 may hold vectors, lanes or MXCSR. This includes vector-only
+;; frames: a preceding call can leave stale spill facts at the same stack depth.
+(def- xa-be-x64-p3-frame (bytes regs enter-p st)
+  (let ((size (fx+ bytes 48)))
+    (if enter-p
+      (xa-be-x64-p3-save-gprs regs (fx- size 8) t (xa-be-x64-p3-e3 12 4 size st))
+      (xa-be-x64-p3-e3 11 4 size (xa-be-x64-p3-save-gprs regs (fx- size 8) nil st)))))
+
+;; Save or restore GPR list `regs` from the top of the frame down.
+(def- xa-be-x64-p3-save-gprs (regs off save-p st)
+  (if (null regs)
+    st
+    (let ((r (car regs)))
+      (xa-be-x64-p3-save-gprs (cdr regs) (fx- off 8) save-p
+        (xa-be-x64-emit (if save-p (list 3 4 off r) (list 2 r 4 off)) st)))))
+
+;;; ============================================================================
+;;; 2. Scoped MXCSR Control (`l.fp.ctrl.{save,set,restore}`)
+;;; ============================================================================
+
+;; Save, set and restore all use the first payload slot at S-64.
+(def- xa-be-x64-p3-fp-ctrl-save (dst st)
+  (->> st
+    (xa-be-x64-p3-frame 16 nil t)
+    (xa-be-x64-p3-e3 476 4 0)
+    (xa-be-x64-p3-e4 135 11 4 0)
+    (xa-be-x64-p3-frame 16 nil nil)
+    (xa-be-x64-store-gpr dst 11)))
+
+;; Lower `l.fp.ctrl.set saved mode`: maps canonical mode bits `0..15` into MXCSR bits `13..14` (RMode), `15` (FTZ), `6` (DAZ).
+;; Aliasing-safe: reads `mode` into unallocated scratch `r11` BEFORE loading `saved` into `rax (0)`.
+(def- xa-be-x64-p3-fp-ctrl-set (args lm vm fr dm st)
+  (let ((sg (xa-be-x64-p3-live-gprs (list 0 1 2) lm dm nil)))
+    (->> st
+      (xa-be-x64-p3-frame 16 sg t)
+      (xa-be-x64-load-op-gpr (nth 1 args) 11 lm vm fr nil dm)
+      (xa-be-x64-load-op-gpr (nth 0 args) 0 lm vm fr nil dm)
+      (xa-be-x64-p3-e3 1 1 11)
+      ;; r0 = saved & ~0xE040 (-57409)
+      (xa-be-x64-p3-e3 31 0 -57409)
+      ;; r2 = (mode & 3) << 13
+      (xa-be-x64-p3-e3 1 2 1)
+      (xa-be-x64-p3-e3 31 2 3)
+      (xa-be-x64-p3-e3 34 2 13)
+      (xa-be-x64-p3-e3 25 0 2)
+      ;; r2 = ((mode >> 2) & 1) << 15  (FTZ = bit 15)
+      (xa-be-x64-p3-e3 1 2 1)
+      (xa-be-x64-p3-e3 35 2 2)
+      (xa-be-x64-p3-e3 31 2 1)
+      (xa-be-x64-p3-e3 34 2 15)
+      (xa-be-x64-p3-e3 25 0 2)
+      ;; r2 = ((mode >> 3) & 1) << 6   (DAZ = bit 6)
+      (xa-be-x64-p3-e3 1 2 1)
+      (xa-be-x64-p3-e3 35 2 3)
+      (xa-be-x64-p3-e3 31 2 1)
+      (xa-be-x64-p3-e3 34 2 6)
+      (xa-be-x64-p3-e3 25 0 2)
+      ;; Write MXCSR via [rsp + 0]
+      (xa-be-x64-p3-e4 136 4 0 0)
+      (xa-be-x64-p3-e3 477 4 0)
+      (xa-be-x64-p3-frame 16 sg nil))))
+
+;; Lower `l.fp.ctrl.restore saved mode`: restores original MXCSR from `saved`.
+(def- xa-be-x64-p3-fp-ctrl-restore (args lm vm fr dm st)
+  (->> st
+    (xa-be-x64-p3-frame 16 nil t)
+    (xa-be-x64-load-op-gpr (nth 0 args) 11 lm vm fr nil dm)
+    (xa-be-x64-p3-e4 136 4 0 11)
+    (xa-be-x64-p3-e3 477 4 0)
+    (xa-be-x64-p3-frame 16 nil nil)))
+
+;;; ============================================================================
+;;; 3. Cold CPUID + OSXSAVE + XGETBV ISA Probe & Profile Load/Store
+;;; ============================================================================
+
+;; Lower `l.isa.probe` -> `i64`: single cold CPUID/XGETBV probe returning canonical x86-64 feature bitmask (bit 0 = 1).
+(def- xa-be-x64-p3-isa-probe (dst fr st)
+  (let* ((tmp0 (xa-be-x64-fr-tmp0 fr))
+         (ld-r (xa-be-x64-new-lbl ".Ls3p_done_" st)) (ldone (car ld-r))
+         (l1-r (xa-be-x64-new-lbl ".Ls3p_s41_" (cdr ld-r))) (ls41 (car l1-r))
+         (l2-r (xa-be-x64-new-lbl ".Ls3p_fma_" (cdr l1-r))) (lfma (car l2-r))
+         (l3-r (xa-be-x64-new-lbl ".Ls3p_f16_" (cdr l2-r))) (lf16 (car l3-r))
+         (l4-r (xa-be-x64-new-lbl ".Ls3p_av2_" (cdr l3-r))) (lav2 (car l4-r))
+         (l5-r (xa-be-x64-new-lbl ".Ls3p_5f_"  (cdr l4-r))) (l5f  (car l5-r))
+         (l6-r (xa-be-x64-new-lbl ".Ls3p_5b_"  (cdr l5-r))) (l5b  (car l6-r))
+         (l7-r (xa-be-x64-new-lbl ".Ls3p_5d_"  (cdr l6-r))) (l5d  (car l7-r))
+         (l8-r (xa-be-x64-new-lbl ".Ls3p_5v_"  (cdr l7-r))) (l5v  (car l8-r))
+         (l9-r (xa-be-x64-new-lbl ".Ls3p_vn_"  (cdr l8-r))) (lvn  (car l9-r))
+         (la-r (xa-be-x64-new-lbl ".Ls3p_bf_"  (cdr l9-r))) (lbf  (car la-r))
+         (s0 (->> (cdr la-r)
+               (xa-be-x64-p3-e4 3 5 tmp0 3)
+               ;; r8 = 1 (probed sentinel)
+               (xa-be-x64-p3-e3 4 8 1)
+               ;; CPUID leaf 0 -> r9 = max standard leaf
+               (xa-be-x64-p3-e3 163 0 0)
+               (xa-be-x64-p3-e3 163 1 1)
+               (xa-be-x64-p3-e1 103)
+               (xa-be-x64-p3-e3 56 9 0)
+               (xa-be-x64-p3-e3 10 9 1)
+               (xa-be-x64-p3-e3 5 "b" ldone)
+               ;; CPUID leaf 1 -> r10 = ecx
+               (xa-be-x64-p3-e3 4 0 1)
+               (xa-be-x64-p3-e3 163 1 1)
+               (xa-be-x64-p3-e1 103)
+               (xa-be-x64-p3-e3 56 10 1)
+               ;; SSE4.1 = ECX bit 19 (524288) -> bit 1 (2)
+               (xa-be-x64-p3-e3 13 10 524288)
+               (xa-be-x64-p3-e3 5 "e" ls41)
+               (xa-be-x64-p3-e3 32 8 2)
+               (xa-be-x64-p3-e2 0 ls41)
+               ;; Check OSXSAVE (bit 27) + AVX (bit 28) = 402653184 strictly before XGETBV
+               (xa-be-x64-p3-e3 1 11 10)
+               (xa-be-x64-p3-e3 31 11 402653184)
+               (xa-be-x64-p3-e3 10 11 402653184)
+               (xa-be-x64-p3-e3 5 "ne" ldone)
+               ;; XGETBV(0) -> r11 = XCR0 low 32 bits
+               (xa-be-x64-p3-e3 163 1 1)
+               (xa-be-x64-p3-e1 104)
+               (xa-be-x64-p3-e3 56 11 0)
+               ;; Require XMM+YMM state: (XCR0 & 6) == 6
+               (xa-be-x64-p3-e3 1 0 11)
+               (xa-be-x64-p3-e3 31 0 6)
+               (xa-be-x64-p3-e3 10 0 6)
+               (xa-be-x64-p3-e3 5 "ne" ldone)
+               ;; FMA = ECX bit 12 (4096) -> bit 3 (8)
+               (xa-be-x64-p3-e3 13 10 4096)
+               (xa-be-x64-p3-e3 5 "e" lfma)
+               (xa-be-x64-p3-e3 32 8 8)
+               (xa-be-x64-p3-e2 0 lfma)
+               ;; F16C = ECX bit 29 (536870912) -> bit 4 (16)
+               (xa-be-x64-p3-e3 13 10 536870912)
+               (xa-be-x64-p3-e3 5 "e" lf16)
+               (xa-be-x64-p3-e3 32 8 16)
+               (xa-be-x64-p3-e2 0 lf16)
+               ;; Require leaf 7
+               (xa-be-x64-p3-e3 10 9 7)
+               (xa-be-x64-p3-e3 5 "b" ldone)
+               ;; CPUID leaf 7, subleaf 0
+               (xa-be-x64-p3-e3 4 0 7)
+               (xa-be-x64-p3-e3 163 1 1)
+               (xa-be-x64-p3-e1 103)
+               ;; AVX2 = EBX bit 5 (32) -> bit 2 (4)
+               (xa-be-x64-p3-e3 13 3 32)
+               (xa-be-x64-p3-e3 5 "e" lav2)
+               (xa-be-x64-p3-e3 32 8 4)
+               (xa-be-x64-p3-e2 0 lav2)
+               ;; Require ZMM OS state: (XCR0 & 230) == 230
+               (xa-be-x64-p3-e3 1 10 11)
+               (xa-be-x64-p3-e3 31 10 230)
+               (xa-be-x64-p3-e3 10 10 230)
+               (xa-be-x64-p3-e3 5 "ne" ldone)
+               ;; AVX512F = EBX bit 16 (65536) -> bit 5 (32)
+               (xa-be-x64-p3-e3 13 3 65536)
+               (xa-be-x64-p3-e3 5 "e" l5f)
+               (xa-be-x64-p3-e3 32 8 32)
+               (xa-be-x64-p3-e2 0 l5f)
+               ;; AVX512BW = EBX bit 30 (1073741824) -> bit 6 (64)
+               (xa-be-x64-p3-e3 13 3 1073741824)
+               (xa-be-x64-p3-e3 5 "e" l5b)
+               (xa-be-x64-p3-e3 32 8 64)
+               (xa-be-x64-p3-e2 0 l5b)
+               ;; AVX512DQ = EBX bit 17 (131072) -> bit 7 (128)
+               (xa-be-x64-p3-e3 13 3 131072)
+               (xa-be-x64-p3-e3 5 "e" l5d)
+               (xa-be-x64-p3-e3 32 8 128)
+               (xa-be-x64-p3-e2 0 l5d)
+               ;; AVX512VL = EBX bit 31 -> test (ebx >> 31) & 1 -> bit 8 (256)
+               (xa-be-x64-p3-e3 56 10 3)
+               (xa-be-x64-p3-e3 35 10 31)
+               (xa-be-x64-p3-e3 13 10 1)
+               (xa-be-x64-p3-e3 5 "e" l5v)
+               (xa-be-x64-p3-e3 32 8 256)
+               (xa-be-x64-p3-e2 0 l5v)
+               ;; AVX512VNNI = ECX bit 11 (2048) -> bit 9 (512)
+               (xa-be-x64-p3-e3 13 1 2048)
+               (xa-be-x64-p3-e3 5 "e" lvn)
+               (xa-be-x64-p3-e3 32 8 512)
+               (xa-be-x64-p3-e2 0 lvn)
+               ;; Leaf 7 max subleaf in EAX: require >= 1 for AVX512_BF16
+               (xa-be-x64-p3-e3 10 0 1)
+               (xa-be-x64-p3-e3 5 "b" ldone)
+               (xa-be-x64-p3-e3 4 0 7)
+               (xa-be-x64-p3-e3 4 1 1)
+               (xa-be-x64-p3-e1 103)
+               ;; AVX512_BF16 = EAX bit 5 (32) -> bit 10 (1024)
+               (xa-be-x64-p3-e3 13 0 32)
+               (xa-be-x64-p3-e3 5 "e" lbf)
+               (xa-be-x64-p3-e3 32 8 1024)
+               (xa-be-x64-p3-e2 0 lbf)
+               (xa-be-x64-p3-e2 0 ldone)
+               (xa-be-x64-p3-e3 1 11 8)
+               (xa-be-x64-p3-e4 2 3 5 tmp0))))
+    (xa-be-x64-store-gpr dst 11 s0)))
+
+;; Lower `l.isa.profile.load` -> `i64`: RIP-relative load of `xa_s3_profile_cpu_features`.
+(def- xa-be-x64-p3-profile-load (dst st)
+  (let ((dg (xa-be-x64-op-gpr-id dst))
+        (sym (xa-fs-s3-profile-sym)))
+    (if (fx>= dg 0)
+      (xa-be-x64-p3-e3 16 dg sym st)
+      (->> st (xa-be-x64-p3-e3 16 11 sym) (xa-be-x64-store-gpr dst 11)))))
+
+;; Lower `l.isa.profile.store val`: single RIP-relative store into `xa_s3_profile_cpu_features`.
+(def- xa-be-x64-p3-profile-store (args lm vm fr dm st)
+  (->> st
+    (xa-be-x64-load-op-gpr (nth 0 args) 11 lm vm fr nil dm)
+    (xa-be-x64-p3-e3 17 (xa-fs-s3-profile-sym) 11)))
+
+;;; ============================================================================
+;;; 4. Inline Pure-SSE2 IEEE-754 RNE `f16` & `bf16` Scalar and Vector Lowerings
+;;; ============================================================================
+
+;; Clean register-safe inline binary16 (in `r0`) -> binary32 bits (in `r0`) using `r0`=rax(0), `r1`=rcx(1), `r2`=rdx(2), `r8`(8).
+(def- xa-be-x64-p3-f16-widen-core (st)
+  (let* ((lz-r (xa-be-x64-new-lbl ".Ls3fwz_" st)) (lzero (car lz-r))
+         (ls-r (xa-be-x64-new-lbl ".Ls3fws_" (cdr lz-r))) (lsub (car ls-r))
+         (li-r (xa-be-x64-new-lbl ".Ls3fwi_" (cdr ls-r))) (linf (car li-r))
+         (ln-r (xa-be-x64-new-lbl ".Ls3fwn_" (cdr li-r))) (lnan (car ln-r))
+         (ld-r (xa-be-x64-new-lbl ".Ls3fwd_" (cdr ln-r))) (ldone (car ld-r)))
+    ;; Input: rax(0) = u16. Sign -> r8(8). Exp -> rdx(2). Mant -> rax(0). Shift count -> rcx(1).
+    (->> (cdr ld-r)
+      (xa-be-x64-p3-e3 31 0 65535)
+      (xa-be-x64-p3-e3 1 8 0)
+      (xa-be-x64-p3-e3 31 8 32768)
+      (xa-be-x64-p3-e3 34 8 16)
+      (xa-be-x64-p3-e3 1 2 0)
+      (xa-be-x64-p3-e3 35 2 10)
+      (xa-be-x64-p3-e3 31 2 31)
+      (xa-be-x64-p3-e3 31 0 1023)
+      (xa-be-x64-p3-e3 10 2 0)
+      (xa-be-x64-p3-e3 5 "e" lzero)
+      (xa-be-x64-p3-e3 10 2 31)
+      (xa-be-x64-p3-e3 5 "e" linf)
+      ;; Normal: sign | ((exp + 112) << 23) | (mant << 13)
+      (xa-be-x64-p3-e3 11 2 112)
+      (xa-be-x64-p3-e3 34 2 23)
+      (xa-be-x64-p3-e3 34 0 13)
+      (xa-be-x64-p3-e3 25 0 2)
+      (xa-be-x64-p3-e3 25 0 8)
+      (xa-be-x64-p3-e2 7 ldone)
+      ;; Exp == 0: zero or subnormal
+      (xa-be-x64-p3-e2 0 lzero)
+      (xa-be-x64-p3-e3 10 0 0)
+      (xa-be-x64-p3-e3 5 "ne" lsub)
+      (xa-be-x64-p3-e3 1 0 8)
+      (xa-be-x64-p3-e2 7 ldone)
+      ;; Subnormal: k = bsr(mant) in 0..9; exp = 103 + k; mant32 = (mant << (23 - k)) & 0x7FFFFF
+      (xa-be-x64-p3-e2 0 lsub)
+      (xa-be-x64-p3-e3 139 2 0)
+      (xa-be-x64-p3-e3 4 1 23)
+      (xa-be-x64-p3-e3 24 1 2)
+      (xa-be-x64-p3-e2 57 0)
+      (xa-be-x64-p3-e3 31 0 8388607)
+      (xa-be-x64-p3-e3 11 2 103)
+      (xa-be-x64-p3-e3 34 2 23)
+      (xa-be-x64-p3-e3 25 0 2)
+      (xa-be-x64-p3-e3 25 0 8)
+      (xa-be-x64-p3-e2 7 ldone)
+      ;; Inf / NaN
+      (xa-be-x64-p3-e2 0 linf)
+      (xa-be-x64-p3-e3 10 0 0)
+      (xa-be-x64-p3-e3 5 "ne" lnan)
+      (xa-be-x64-p3-e3 4 0 2139095040)
+      (xa-be-x64-p3-e3 25 0 8)
+      (xa-be-x64-p3-e2 7 ldone)
+      (xa-be-x64-p3-e2 0 lnan)
+      (xa-be-x64-p3-e3 34 0 13)
+      (xa-be-x64-p3-e3 32 0 2143289344)
+      (xa-be-x64-p3-e3 25 0 8)
+      (xa-be-x64-p3-e2 0 ldone))))
+
+;; Clean register-safe inline IEEE binary32 bits (in `rax=0`) -> binary16 RNE bits (in `rax=0`), using `rcx=1`, `rdx=2`, `r8=8`, `r9=9`.
+(def- xa-be-x64-p3-f16-narrow-core (st)
+  (let* ((ln-r (xa-be-x64-new-lbl ".Ls3fnn_" st)) (lnan (car ln-r))
+         (li-r (xa-be-x64-new-lbl ".Ls3fni_" (cdr ln-r))) (linf (car li-r))
+         (ls-r (xa-be-x64-new-lbl ".Ls3fns_" (cdr li-r))) (lsub (car ls-r))
+         (lz-r (xa-be-x64-new-lbl ".Ls3fnz_" (cdr ls-r))) (lzero (car lz-r))
+         (ld-r (xa-be-x64-new-lbl ".Ls3fnd_" (cdr lz-r))) (ldone (car ld-r)))
+    ;; Input: rax(0) = f32 bits (low 32). Sign16 -> r8 = (rax >> 16) & 0x8000.
+    ;; Abs -> rax = rax & 0x7FFFFFFF.
+    (->> (cdr ld-r)
+      (xa-be-x64-p3-e3 56 0 0)
+      (xa-be-x64-p3-e3 1 8 0)
+      (xa-be-x64-p3-e3 35 8 16)
+      (xa-be-x64-p3-e3 31 8 32768)
+      (xa-be-x64-p3-e3 31 0 2147483647)
+      ;; NaN: abs > 0x7F800000 (2139095040)
+      (xa-be-x64-p3-e3 10 0 2139095040)
+      (xa-be-x64-p3-e3 5 "a" lnan)
+      ;; Inf / overflow: abs >= 0x477FF000 (1199566848 = 65520.0, exact RNE overflow threshold!)
+      (xa-be-x64-p3-e3 10 0 1199566848)
+      (xa-be-x64-p3-e3 5 "ae" linf)
+      ;; Subnormal / underflow: abs < 0x38800000 (947912704 = 2^-14)
+      (xa-be-x64-p3-e3 10 0 947912704)
+      (xa-be-x64-p3-e3 5 "b" lsub)
+      ;; Normal: exp16 = (abs >> 23) - 112; mant = abs & 0x7FFFFF;
+      ;; RNE rounding: bits = (exp16 << 10) | (mant >> 13); rem = mant & 0x1FFF;
+      ;; round-up when rem > 0x1000 || (rem == 0x1000 && (bits & 1))
+      ;; Equivalently: (abs - 0x38000000) + 0xFFF + ((abs >> 13) & 1), then >> 13!
+      (xa-be-x64-p3-e3 1 2 0)
+      (xa-be-x64-p3-e3 35 2 13)
+      (xa-be-x64-p3-e3 31 2 1)
+      (xa-be-x64-p3-e3 12 0 939524096) ;; abs - 0x38000000
+      (xa-be-x64-p3-e3 11 0 4095)      ;; + 0x0FFF
+      (xa-be-x64-p3-e3 23 0 2)         ;; + ((abs >> 13) & 1)
+      (xa-be-x64-p3-e3 35 0 13)
+      (xa-be-x64-p3-e3 25 0 8)
+      (xa-be-x64-p3-e2 7 ldone)
+      ;; Subnormal: if abs < 0x33000000 (855638016 = 2^-25) -> signed zero
+      (xa-be-x64-p3-e2 0 lsub)
+      (xa-be-x64-p3-e3 10 0 855638016)
+      (xa-be-x64-p3-e3 5 "b" lzero)
+      ;; exp32 = abs >> 23 (in 102..112); shift = 126 - exp32 (in 14..24)
+      ;; sig = (abs & 0x7FFFFF) | 0x800000
+      (xa-be-x64-p3-e3 1 2 0)
+      (xa-be-x64-p3-e3 35 2 23)
+      (xa-be-x64-p3-e3 4 1 126)
+      (xa-be-x64-p3-e3 24 1 2) ;; rcx(1) = shift (14..24)
+      (xa-be-x64-p3-e3 31 0 8388607)
+      (xa-be-x64-p3-e3 32 0 8388608) ;; rax = sig (24-bit)
+      ;; Compute RNE: q = sig >> shift; half = 1 << (shift - 1); mask = (1 << shift) - 1; rem = sig & mask;
+      ;; r9 = (q & 1) + (half - 1) -> if (sig + r9) >= ...: simpler: (sig + (half - 1) + (q & 1)) >> shift!
+      (xa-be-x64-p3-e3 1 2 0)
+      (xa-be-x64-p3-e2 58 2) ;; rdx = q = sig >> cl
+      (xa-be-x64-p3-e3 31 2 1)            ;; rdx = q & 1
+      (xa-be-x64-p3-e3 4 9 1)
+      (xa-be-x64-p3-e2 57 9)
+      (xa-be-x64-p3-e3 35 9 1)
+      (xa-be-x64-p3-e3 12 9 1) ;; r9 = (1 << (cl-1)) - 1
+      (xa-be-x64-p3-e3 23 0 9)
+      (xa-be-x64-p3-e3 23 0 2)
+      (xa-be-x64-p3-e2 58 0) ;; rax = rounded subnormal mantissa (may carry into 0x0400 = min normal!)
+      (xa-be-x64-p3-e3 25 0 8)
+      (xa-be-x64-p3-e2 7 ldone)
+      ;; Zero
+      (xa-be-x64-p3-e2 0 lzero)
+      (xa-be-x64-p3-e3 1 0 8)
+      (xa-be-x64-p3-e2 7 ldone)
+      ;; Inf
+      (xa-be-x64-p3-e2 0 linf)
+      (xa-be-x64-p3-e3 4 0 31744)
+      (xa-be-x64-p3-e3 25 0 8)
+      (xa-be-x64-p3-e2 7 ldone)
+      ;; NaN (canonical positive qNaN 0x7E00 matching Alien-S f16 contract)
+      (xa-be-x64-p3-e2 0 lnan)
+      (xa-be-x64-p3-e3 4 0 32256)
+      (xa-be-x64-p3-e2 0 ldone))))
+
+;; Clean inline RNE `f32` bits (in `rax=0`) -> `bf16` u16 bits (in `rax=0`), using `rdx=2`.
+;; Matches AVX-512 BF16 `vcvtneps2bf16`: flushes f32 subnormals (`exp == 0`) to signed zero and quietens NaN (`| 0x0040`).
+(def- xa-be-x64-p3-bf16-narrow-core (st)
+  (let* ((ln-r (xa-be-x64-new-lbl ".Ls3bnn_" st)) (lnan (car ln-r))
+         (ls-r (xa-be-x64-new-lbl ".Ls3bns_" (cdr ln-r))) (lsub (car ls-r))
+         (ld-r (xa-be-x64-new-lbl ".Ls3bnd_" (cdr ls-r))) (ldone (car ld-r)))
+    (->> (cdr ld-r)
+      (xa-be-x64-p3-e3 56 0 0)
+      (xa-be-x64-p3-e3 1 2 0)
+      (xa-be-x64-p3-e3 31 2 2147483647)
+      (xa-be-x64-p3-e3 10 2 2139095040)
+      (xa-be-x64-p3-e3 5 "a" lnan)
+      ;; Subnormal or zero (abs < 0x00800000 = 8388608): flush to signed zero `(u >> 16) & 0x8000`
+      (xa-be-x64-p3-e3 10 2 8388608)
+      (xa-be-x64-p3-e3 5 "b" lsub)
+      ;; Normal/Inf: bias = 0x7FFF + ((u >> 16) & 1); res = ((u + bias) >> 16) & 0xFFFF
+      (xa-be-x64-p3-e3 1 2 0)
+      (xa-be-x64-p3-e3 35 2 16)
+      (xa-be-x64-p3-e3 31 2 1)
+      (xa-be-x64-p3-e3 11 0 32767)
+      (xa-be-x64-p3-e3 23 0 2)
+      (xa-be-x64-p3-e3 35 0 16)
+      (xa-be-x64-p3-e3 31 0 65535)
+      (xa-be-x64-p3-e2 7 ldone)
+      ;; Subnormal/zero -> signed zero
+      (xa-be-x64-p3-e2 0 lsub)
+      (xa-be-x64-p3-e3 35 0 16)
+      (xa-be-x64-p3-e3 31 0 32768)
+      (xa-be-x64-p3-e2 7 ldone)
+      ;; NaN: quieten bit 6 (0x0040)
+      (xa-be-x64-p3-e2 0 lnan)
+      (xa-be-x64-p3-e3 35 0 16)
+      (xa-be-x64-p3-e3 31 0 65535)
+      (xa-be-x64-p3-e3 32 0 64)
+      (xa-be-x64-p3-e2 0 ldone))))
+
+;; Lower scalar `l.f16.widen` (F16C `vcvtph2ps-xx:225` when `f16c` enabled, else inline IEEE-754 RNE).
+(def- xa-be-x64-p3-emit-lf16-widen (dst args fn-isas lm vm fr dm st)
+  (if (xa-air-rt-in-list-p "f16c" fn-isas)
+    (let* ((dx (xa-be-x64-op-xmm-id dst))
+           (tx (xa-be-x64-pick-xmm-temp fr nil))
+           (rx (if (fx>= dx 0) dx tx)))
+      (->> st
+        (xa-be-x64-load-op-gpr (car args) 11 lm vm fr nil dm)
+        (xa-be-x64-p3-e3 31 11 65535)
+        (xa-be-x64-p3-e3 79 rx 11)
+        (xa-be-x64-p3-e3 225 rx rx)
+        (xa-be-x64-store-xmm dst rx fr)))
+    (let* ((dx (xa-be-x64-op-xmm-id dst))
+           (tx (xa-be-x64-pick-xmm-temp fr nil))
+           (sg (xa-be-x64-p3-live-gprs (list 0 1 2 8) lm dm nil))
+           (rx (if (fx>= dx 0) dx tx)))
+      (->> st
+        (xa-be-x64-p3-frame 0 sg t)
+        (xa-be-x64-load-op-gpr (car args) 0 lm vm fr nil dm)
+        xa-be-x64-p3-f16-widen-core
+        (xa-be-x64-p3-e3 79 rx 0)
+        (xa-be-x64-p3-frame 0 sg nil)
+        (xa-be-x64-store-xmm dst rx fr)))))
+
+;; Lower scalar `l.f16.narrow` (F16C `vcvtps2ph-xxi:226` when `f16c` enabled, else inline IEEE-754 RNE).
+(def- xa-be-x64-p3-emit-lf16-narrow (dst args fn-isas lm vm fr dm st)
+  (if (xa-air-rt-in-list-p "f16c" fn-isas)
+    (let* ((tx (xa-be-x64-pick-xmm-temp fr nil))
+           (nan (xa-be-x64-new-lbl ".Ls3f16n_" st))
+           (done (xa-be-x64-new-lbl ".Ls3f16o_" (cdr nan))))
+      (->> (cdr done)
+        (xa-be-x64-p3-frame 16 nil t)
+        (xa-be-x64-p3-save-vregs (list tx) 16 0 t)
+        (xa-be-x64-load-op-xmm-typed (car args) "f32" tx lm vm fr dm)
+        (xa-be-x64-p3-e3 80 11 tx)
+        (xa-be-x64-p3-e3 56 11 11)
+        (xa-be-x64-p3-e3 79 tx 11)
+        (xa-be-x64-p3-e4 226 tx tx 0)
+        (xa-be-x64-p3-e3 80 11 tx)
+        (xa-be-x64-p3-e3 31 11 65535)
+        (xa-be-x64-p3-e3 10 11 64512)
+        (xa-be-x64-p3-e3 5 "a" (car nan))
+        (xa-be-x64-p3-e3 10 11 32768)
+        (xa-be-x64-p3-e3 5 "ae" (car done))
+        (xa-be-x64-p3-e3 10 11 31744)
+        (xa-be-x64-p3-e3 5 "be" (car done))
+        (xa-be-x64-p3-e2 0 (car nan))
+        (xa-be-x64-p3-e3 4 11 32256)
+        (xa-be-x64-p3-e2 0 (car done))
+        (xa-be-x64-p3-save-vregs (list tx) 16 0 nil)
+        (xa-be-x64-p3-frame 16 nil nil)
+        (xa-be-x64-store-gpr dst 11)))
+    (let ((tx (xa-be-x64-pick-xmm-temp fr nil))
+          (sg (xa-be-x64-p3-live-gprs (list 0 1 2 8 9) lm dm nil)))
+      (->> st
+        (xa-be-x64-p3-frame 16 sg t)
+        (xa-be-x64-p3-save-vregs (list tx) 16 0 t)
+        (xa-be-x64-load-op-xmm-typed (car args) "f32" tx lm vm fr dm)
+        (xa-be-x64-p3-e3 80 0 tx)
+        xa-be-x64-p3-f16-narrow-core
+        (xa-be-x64-p3-e3 1 11 0)
+        (xa-be-x64-p3-save-vregs (list tx) 16 0 nil)
+        (xa-be-x64-p3-frame 16 sg nil)
+        (xa-be-x64-store-gpr dst 11)))))
+
+;; Lower scalar `l.bf16.widen` (`(u16 & 0xFFFF) << 16` -> `f32`) and `l.bf16.narrow` (`f32` -> `u16` RNE).
+(def- xa-be-x64-p3-emit-lbf16 (widen-p dst args lm vm fr dm st)
+  (if widen-p
+    (let* ((dx (xa-be-x64-op-xmm-id dst)) (rx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp fr nil))))
+      (->> st
+        (xa-be-x64-load-op-gpr (car args) 11 lm vm fr nil dm)
+        (xa-be-x64-p3-e3 31 11 65535)
+        (xa-be-x64-p3-e3 34 11 16)
+        (xa-be-x64-p3-e3 79 rx 11)
+        (xa-be-x64-store-xmm dst rx fr)))
+    (let ((tx (xa-be-x64-pick-xmm-temp fr nil))
+          (sg (xa-be-x64-p3-live-gprs (list 0 2) lm dm nil)))
+      (->> st
+        (xa-be-x64-p3-frame 16 sg t)
+        (xa-be-x64-p3-save-vregs (list tx) 16 0 t)
+        (xa-be-x64-load-op-xmm-typed (car args) "f32" tx lm vm fr dm)
+        (xa-be-x64-p3-e3 80 0 tx)
+        xa-be-x64-p3-bf16-narrow-core
+        (xa-be-x64-p3-e3 1 11 0)
+        (xa-be-x64-p3-save-vregs (list tx) 16 0 nil)
+        (xa-be-x64-p3-frame 16 sg nil)
+        (xa-be-x64-store-gpr dst 11)))))
+
+;; Inline loop widening `cnt` (`4` or `8`) u16 lanes at `[rsp + in-off + 2*(i+base-lane)]` to f32 at `[rsp + out-off + 4*i]`.
+(def- xa-be-x64-p3-vf16-widen-lanes (i cnt base-lane in-off out-off st)
+  (if (fx>= i cnt)
+    st
+    (xa-be-x64-p3-vf16-widen-lanes (fx+ i 1) cnt base-lane in-off out-off
+      (->> st
+        (xa-be-x64-p3-e4 245 0 4 (fx+ in-off (fx* (fx+ i base-lane) 2)))
+        xa-be-x64-p3-f16-widen-core
+        (xa-be-x64-p3-e4 136 4 (fx+ out-off (fx* i 4)) 0)))))
+
+;; Lower `v.f16.widen` (128b half 0/1 or 256b half 2): F16C `225` (128b) / `464` (256b, requires BOTH `f16c` and `avx2`), else inline lane loop.
+(def- xa-be-x64-p3-emit-vf16-widen (dst d0-ty args fn-isas lm vm fr dm st)
+  (let* ((half (xa-air-v-op-arg1 (nth 1 args)))
+         (w256 (fx= (xa-air-type-bytes d0-ty) 32))
+         (dx (xa-be-x64-op-xmm-id dst))
+         (tx (xa-be-x64-pick-xmm-temp fr nil))
+         (has-f16c (xa-air-rt-in-list-p "f16c" fn-isas))
+         (hw-ok (and has-f16c (or (not w256) (xa-air-rt-in-list-p "avx2" fn-isas)))))
+    (if hw-ok
+      (if w256
+        (let* ((rx (if (fx>= dx 0) dx tx))
+               (s0 (->> st
+                     (xa-be-x64-p3-frame 32 nil t)
+                     (xa-be-x64-p3-save-vregs (if (fx>= dx 0) nil (list tx)) 32 0 t)
+                     (xa-be-x64-load-op-xmm (nth 0 args) rx lm vm fr dm)
+                     (xa-be-x64-p3-e3 464 rx rx)))
+               (s1 (if (fx>= dx 0) s0 (xa-be-x64-p3-e4 128 5 (cdr dst) rx s0))))
+          (->> s1
+            (xa-be-x64-p3-save-vregs (if (fx>= dx 0) nil (list tx)) 32 0 nil)
+            (xa-be-x64-p3-frame 32 nil nil)))
+        (let ((rx (if (fx>= dx 0) dx tx)))
+          (->> st
+            (xa-be-x64-p3-frame 16 nil t)
+            (xa-be-x64-p3-save-vregs (if (fx>= dx 0) nil (list tx)) 16 0 t)
+            (xa-be-x64-load-op-xmm (nth 0 args) rx lm vm fr dm)
+            (xa-be-x64-emit (if (fx= half 1) (list 155 rx rx 78) (list 152 rx rx)))
+            (xa-be-x64-p3-e3 225 rx rx)
+            (xa-be-x64-store-xmm dst rx fr)
+            (xa-be-x64-p3-save-vregs (if (fx>= dx 0) nil (list tx)) 16 0 nil)
+            (xa-be-x64-p3-frame 16 nil nil))))
+      ;; Baseline inline lane loop (zero external symbols)
+      (let ((tb (if w256 32 16)) (cnt (if w256 8 4)) (bl (if (fx= half 1) 4 0))
+            (sg (xa-be-x64-p3-live-gprs (list 0 1 2 8) lm dm nil)))
+        (->> st
+          (xa-be-x64-p3-frame 80 sg t)
+          (xa-be-x64-p3-save-vregs (list tx) tb 0 t)
+          (xa-be-x64-p3-spill-vec (nth 0 args) 16 32 tx lm vm fr dm)
+          (xa-be-x64-p3-vf16-widen-lanes 0 cnt bl 32 48)
+          (xa-be-x64-p3-finish-vec dst tb 48 (list tx) 0 tx)
+          (xa-be-x64-p3-frame 80 sg nil))))))
+
+;; Inline loop narrowing `cnt` f32 lanes at `[rsp + in-off + 4*i]` to u16 (`f16` or `bf16`) at `[rsp + out-off + 2*i]`.
+(def- xa-be-x64-p3-v16-narrow-lanes (bf16-p i cnt in-off out-off st)
+  (if (fx>= i cnt)
+    st
+    (let ((s1 (xa-be-x64-p3-e4 135 0 4 (fx+ in-off (fx* i 4)) st)))
+      (xa-be-x64-p3-v16-narrow-lanes bf16-p (fx+ i 1) cnt in-off out-off
+        (->> (if bf16-p (xa-be-x64-p3-bf16-narrow-core s1) (xa-be-x64-p3-f16-narrow-core s1))
+          (xa-be-x64-p3-e4 144 4 (fx+ out-off (fx* i 2)) 0))))))
+
+;; Canonicalize any f16 NaN lane (`(h & 0x7FFF) > 0x7C00`) in `[rsp + base + 2*k]` (`k = 0..7`) to `0x7E00` via unallocated `r11`.
+(def- xa-be-x64-p3-f16-canon-nans (k base st)
+  (if (fx>= k 8)
+    st
+    (let* ((off (fx+ base (fx* k 2)))
+           (ln-r (xa-be-x64-new-lbl ".Ls3fcn_" st)) (lnext (car ln-r)))
+      (xa-be-x64-p3-f16-canon-nans (fx+ k 1) base
+        (->> (cdr ln-r)
+          (xa-be-x64-p3-e4 245 11 4 off)
+          (xa-be-x64-p3-e3 31 11 32767)
+          (xa-be-x64-p3-e3 10 11 31744)
+          (xa-be-x64-p3-e3 5 "be" lnext)
+          (xa-be-x64-p3-e3 4 11 32256)
+          (xa-be-x64-p3-e4 144 4 off 11)
+          (xa-be-x64-p3-e2 0 lnext))))))
+
+;; Lower `v.f16.narrow` / `v.bf16.narrow`: hardware F16C `465` (requiring BOTH `f16c` and `avx2` + NaN canonicalization) /
+;; AVX-512 BF16 `473` when enabled, else inline RNE loop.
+(def- xa-be-x64-p3-emit-v16-narrow (bf16-p dst args valtbl fn-isas lm vm fr dm st)
+  (let* ((na (xa-list-len args))
+         (a0 (nth 0 args))
+         (t0 (xa-air-v-op-type a0 valtbl))
+         (w256 (fx= (xa-air-type-bytes t0) 32))
+         (dx (xa-be-x64-op-xmm-id dst))
+         (tx (xa-be-x64-pick-xmm-temp fr (xa-be-x64-p3-ops-xids args lm vm fr nil))))
+    (cond
+      ((and bf16-p w256 (xa-air-rt-in-list-p "avx512bf16" fn-isas) (xa-air-rt-in-list-p "avx512vl" fn-isas))
+       (let* ((rx (if (fx>= dx 0) dx tx)) (sxl (xa-be-x64-vreg-loc (xa-air-v-op-arg1 a0) lm vm fr))
+              (sx (xa-be-x64-op-xmm-id sxl))
+              (sv (if (and (fx>= sx 0) (fx>= dx 0)) nil (list tx)))
+              (s0 (->> st (xa-be-x64-p3-frame 32 nil t) (xa-be-x64-p3-save-vregs sv 32 0 t)))
+              (s1 (if (fx>= sx 0)
+                    (xa-be-x64-p3-e3 473 rx sx s0)
+                    (->> s0 (xa-be-x64-p3-e4 127 tx 5 (cdr sxl)) (xa-be-x64-p3-e3 473 rx tx)))))
+         (->> s1
+           (xa-be-x64-store-xmm dst rx fr)
+           (xa-be-x64-p3-save-vregs (if (and (pairp sv) (not (fx= dx tx))) sv nil) 32 0 nil)
+           (xa-be-x64-p3-frame 32 nil nil))))
+      ((and (not bf16-p) w256 (xa-air-rt-in-list-p "f16c" fn-isas) (xa-air-rt-in-list-p "avx2" fn-isas))
+       (let* ((rx (if (fx>= dx 0) dx tx)) (sxl (xa-be-x64-vreg-loc (xa-air-v-op-arg1 a0) lm vm fr))
+              (sx (xa-be-x64-op-xmm-id sxl))
+              (sv (if (and (fx>= sx 0) (fx>= dx 0)) nil (list tx)))
+              (s0 (->> st (xa-be-x64-p3-frame 48 nil t) (xa-be-x64-p3-save-vregs sv 32 0 t)))
+              (s1 (if (fx>= sx 0)
+                    (xa-be-x64-p3-e4 465 rx sx 0 s0)
+                    (->> s0 (xa-be-x64-p3-e4 127 tx 5 (cdr sxl)) (xa-be-x64-p3-e4 465 rx tx 0)))))
+         (->> s1
+           (xa-be-x64-p3-e4 151 4 32 rx)
+           (xa-be-x64-p3-f16-canon-nans 0 32)
+           (xa-be-x64-p3-e4 81 rx 4 32)
+           (xa-be-x64-store-xmm dst rx fr)
+           (xa-be-x64-p3-save-vregs (if (and (pairp sv) (not (fx= dx tx))) sv nil) 32 0 nil)
+           (xa-be-x64-p3-frame 48 nil nil))))
+      (t
+       (let* ((tb (if w256 32 16))
+              (cnt (if (or w256 (fx= na 2)) 8 4))
+              (sg (xa-be-x64-p3-live-gprs (if bf16-p (list 0 2) (list 0 1 2 8 9)) lm dm nil))
+              (s0 (->> st
+                    (xa-be-x64-p3-frame 80 sg t)
+                    (xa-be-x64-p3-save-vregs (list tx) tb 0 t)
+                    (xa-be-x64-p3-e3 168 tx tx)
+                    (xa-be-x64-p3-e4 151 4 64 tx)
+                    (xa-be-x64-p3-spill-vec a0 tb 32 tx lm vm fr dm)))
+              (s1 (if (fx= na 2) (xa-be-x64-p3-spill-vec (nth 1 args) 16 48 tx lm vm fr dm s0) s0)))
+         (->> s1
+           (xa-be-x64-p3-v16-narrow-lanes bf16-p 0 cnt 32 64)
+           (xa-be-x64-p3-finish-vec dst 16 64 (list tx) 0 tx)
+           (xa-be-x64-p3-frame 80 sg nil)))))))
+
+;;; ============================================================================
+;;; 5. FMA3, Relaxed-MADD, Exact 8-bit Dot Products, BF16-Dot & Variable Shifts
+;;; ============================================================================
+
+;; Lower 16/32/64B `v.fma` (`dst = a * b + c`) using `471`/`472` (128b), `125`/`110` (256b), or `317`/`303` (512b).
+(def- xa-be-x64-p3-emit-vfma (dst d0-ty args lm vm fr dm st)
+  (let* ((tb (xa-air-type-bytes d0-ty))
+         (f64-p (equal (str (nth 1 d0-ty)) "f64"))
+         (opc (cond ((fx= tb 64) (if f64-p 303 317))
+                    ((fx= tb 32) (if f64-p 110 125))
+                    (t (if f64-p 472 471))))
+         (t0 (xa-be-x64-pick-xmm-temp fr (xa-be-x64-p3-ops-xids args lm vm fr nil)))
+         (t1 (xa-be-x64-pick-xmm-temp fr (list t0)))
+         (t2 (xa-be-x64-pick-xmm-temp fr (list t0 t1)))
+         (s0 (->> st
+               (xa-be-x64-p3-frame (fx* tb 6) nil t)
+               (xa-be-x64-p3-save-vregs (list t0 t1 t2) tb 0 t)
+               (xa-be-x64-p3-spill-vec (nth 0 args) tb (fx* tb 3) t0 lm vm fr dm)
+               (xa-be-x64-p3-spill-vec (nth 1 args) tb (fx* tb 4) t0 lm vm fr dm)
+               (xa-be-x64-p3-spill-vec (nth 2 args) tb (fx* tb 5) t0 lm vm fr dm)))
+         (ld-op (cond ((fx= tb 64) 306) ((fx= tb 32) 127) (t 81)))
+         (st-op (cond ((fx= tb 64) 307) ((fx= tb 32) 128) (t 151))))
+    (->> s0
+      (xa-be-x64-p3-e4 ld-op t0 4 (fx* tb 5)) ;; c (acc)
+      (xa-be-x64-p3-e4 ld-op t1 4 (fx* tb 3)) ;; a
+      (xa-be-x64-p3-e4 ld-op t2 4 (fx* tb 4)) ;; b
+      (xa-be-x64-p3-e4 opc t0 t1 t2)
+      (xa-be-x64-p3-e4 st-op 4 (fx* tb 5) t0)
+      (xa-be-x64-p3-finish-vec dst tb (fx* tb 5) (list t0 t1 t2) 0 t0)
+      (xa-be-x64-p3-frame (fx* tb 6) nil nil))))
+
+;; Lower `v.rmadd` (`a * b + c`): hardware FMA when `fma` in `fn-isas`, else exact `mul + add`.
+(def- xa-be-x64-p3-emit-vrmadd (dst d0-ty args fn-isas lm vm fr dm st)
+  (if (xa-air-rt-in-list-p "fma" fn-isas)
+    (xa-be-x64-p3-emit-vfma dst d0-ty args lm vm fr dm st)
+    (let* ((tb (xa-air-type-bytes d0-ty))
+           (f64-p (equal (str (nth 1 d0-ty)) "f64"))
+           (mul-op (cond ((fx= tb 64) (if f64-p 298 312)) ((fx= tb 32) (if f64-p 109 124)) (t (if f64-p 100 170))))
+           (add-op (cond ((fx= tb 64) (if f64-p 296 310)) ((fx= tb 32) (if f64-p 108 123)) (t (if f64-p 99 169))))
+           (ld-op (cond ((fx= tb 64) 306) ((fx= tb 32) 127) (t 81)))
+           (st-op (cond ((fx= tb 64) 307) ((fx= tb 32) 128) (t 151)))
+           (t0 (xa-be-x64-pick-xmm-temp fr (xa-be-x64-p3-ops-xids args lm vm fr nil)))
+           (t1 (xa-be-x64-pick-xmm-temp fr (list t0))))
+      (->> st
+        (xa-be-x64-p3-frame (fx* tb 5) nil t)
+        (xa-be-x64-p3-save-vregs (list t0 t1) tb 0 t)
+        (xa-be-x64-p3-spill-vec (nth 0 args) tb (fx* tb 2) t0 lm vm fr dm)
+        (xa-be-x64-p3-spill-vec (nth 1 args) tb (fx* tb 3) t0 lm vm fr dm)
+        (xa-be-x64-p3-spill-vec (nth 2 args) tb (fx* tb 4) t0 lm vm fr dm)
+        (xa-be-x64-p3-e4 ld-op t0 4 (fx* tb 2))
+        (xa-be-x64-p3-e4 ld-op t1 4 (fx* tb 3))
+        (xa-be-x64-emit (if (fx= tb 16) (list mul-op t0 t1) (list mul-op t0 t0 t1)))
+        (xa-be-x64-p3-e4 ld-op t1 4 (fx* tb 4))
+        (xa-be-x64-emit (if (fx= tb 16) (list add-op t0 t1) (list add-op t0 t0 t1)))
+        (xa-be-x64-p3-e4 st-op 4 (fx* tb 4) t0)
+        (xa-be-x64-p3-finish-vec dst tb (fx* tb 4) (list t0 t1) 0 t0)
+        (xa-be-x64-p3-frame (fx* tb 5) nil nil)))))
+
+;; Emit exact baseline SSE2 16-byte 8-bit dot slice (`kind` = `'sdot`, `'udot`, `'usdot`) over `[rsp+acc-o]`, `[rsp+a-o]`, `[rsp+b-o]`
+;; into `[rsp+acc-o]` using strictly baseline SSE2 ops (`218, 219, 220, 168, 217, 221, 154`) and temps `x0..x4`.
+(def- xa-be-x64-p3-sse2-dot16 (kind acc-o a-o b-o x0 x1 x2 x3 x4 st)
+  (let* ((a-signed (eq kind 'sdot))
+         (b-signed (or (eq kind 'sdot) (eq kind 'usdot))))
+    (->> st
+      (xa-be-x64-p3-e3 168 x4 x4)        ;; x4 = 0
+      (xa-be-x64-p3-e4 81 x0 4 a-o)      ;; x0 = a
+      (xa-be-x64-p3-e4 81 x1 4 b-o)      ;; x1 = b
+      ;; Low 8 bytes -> i16x8 in x2 (a_lo), x3 (b_lo)
+      (xa-be-x64-p3-e3 152 x2 x0)
+      (xa-be-x64-p3-e3 218 x2 (if a-signed x2 x4))
+      (xa-be-x64-p3-e3 (if a-signed 220 152) x2 (if a-signed 8 x2))
+      (xa-be-x64-p3-e3 152 x3 x1)
+      (xa-be-x64-p3-e3 218 x3 (if b-signed x3 x4))
+      (xa-be-x64-p3-e3 (if b-signed 220 152) x3 (if b-signed 8 x3))
+      (xa-be-x64-p3-e3 217 x2 x3)        ;; x2 = lo = [p0, p1, p2, p3]
+      ;; High 8 bytes -> i16x8 in x0 (a_hi), x1 (b_hi)
+      (xa-be-x64-p3-e3 219 x0 (if a-signed x0 x4))
+      (xa-be-x64-p3-e3 (if a-signed 220 152) x0 (if a-signed 8 x0))
+      (xa-be-x64-p3-e3 219 x1 (if b-signed x1 x4))
+      (xa-be-x64-p3-e3 (if b-signed 220 152) x1 (if b-signed 8 x1))
+      (xa-be-x64-p3-e3 217 x0 x1)        ;; x0 = hi = [p4, p5, p6, p7]
+      ;; Regroup [p0+p1, p2+p3, p4+p5, p6+p7] via shufps 0x88 (136) and 0xDD (221)
+      (xa-be-x64-p3-e3 152 x1 x2)
+      (xa-be-x64-p3-e4 221 x1 x0 136)    ;; x1 = [p0, p2, p4, p6]
+      (xa-be-x64-p3-e4 221 x2 x0 221)    ;; x2 = [p1, p3, p5, p7]
+      (xa-be-x64-p3-e3 154 x1 x2)        ;; x1 = [p0+p1, p2+p3, p4+p5, p6+p7]
+      (xa-be-x64-p3-e4 81 x0 4 acc-o)    ;; x0 = acc
+      (xa-be-x64-p3-e3 154 x0 x1)        ;; x0 = acc + sum
+      (xa-be-x64-p3-e4 151 4 acc-o x0))))
+
+;; Loop over `n16` (`1`, `2`, or `4`) 16-byte slices running `xa-be-x64-p3-sse2-dot16`.
+(def- xa-be-x64-p3-sse2-dot-loop (kind k n16 acc-o a-o b-o x0 x1 x2 x3 x4 st)
+  (if (fx>= k n16)
+    st
+    (let ((d (fx* k 16)))
+      (xa-be-x64-p3-sse2-dot-loop kind (fx+ k 1) n16 acc-o a-o b-o x0 x1 x2 x3 x4
+        (xa-be-x64-p3-sse2-dot16 kind (fx+ acc-o d) (fx+ a-o d) (fx+ b-o d) x0 x1 x2 x3 x4 st)))))
+
+;; Lower `v.sdot`/`v.udot`/`v.usdot`/`v.rsdot` (VNNI `vpdpbusd` 455..457 for `usdot` when enabled, else exact SSE2).
+(def- xa-be-x64-p3-emit-dot (opstr dst d0-ty args fn-isas lm vm fr dm st)
+  (let* ((tb (xa-air-type-bytes d0-ty))
+         (us-p (equal opstr "v.usdot"))
+         (vnni-ok (and us-p (xa-air-rt-in-list-p "avx512vnni" fn-isas)
+                       (if (fx= tb 64) (xa-air-rt-in-list-p "avx512f" fn-isas) (xa-air-rt-in-list-p "avx512vl" fn-isas))))
+         (t0 (xa-be-x64-pick-xmm-temp fr (xa-be-x64-p3-ops-xids args lm vm fr nil)))
+         (t1 (xa-be-x64-pick-xmm-temp fr (list t0)))
+         (t2 (xa-be-x64-pick-xmm-temp fr (list t0 t1))))
+    (if vnni-ok
+      (let ((opc (cond ((fx= tb 64) 457) ((fx= tb 32) 456) (t 455)))
+            (ld-op (cond ((fx= tb 64) 306) ((fx= tb 32) 127) (t 81)))
+            (st-op (cond ((fx= tb 64) 307) ((fx= tb 32) 128) (t 151))))
+        (->> st
+          (xa-be-x64-p3-frame (fx* tb 6) nil t)
+          (xa-be-x64-p3-save-vregs (list t0 t1 t2) tb 0 t)
+          (xa-be-x64-p3-spill-vec (nth 0 args) tb (fx* tb 3) t0 lm vm fr dm)
+          (xa-be-x64-p3-spill-vec (nth 1 args) tb (fx* tb 4) t0 lm vm fr dm)
+          (xa-be-x64-p3-spill-vec (nth 2 args) tb (fx* tb 5) t0 lm vm fr dm)
+          (xa-be-x64-p3-e4 ld-op t0 4 (fx* tb 3))
+          (xa-be-x64-p3-e4 ld-op t1 4 (fx* tb 4))
+          (xa-be-x64-p3-e4 ld-op t2 4 (fx* tb 5))
+          (xa-be-x64-p3-e4 opc t0 t1 t2)
+          (xa-be-x64-p3-e4 st-op 4 (fx* tb 3) t0)
+          (xa-be-x64-p3-finish-vec dst tb (fx* tb 3) (list t0 t1 t2) 0 t0)
+          (xa-be-x64-p3-frame (fx* tb 6) nil nil)))
+      (let* ((t3 (xa-be-x64-pick-xmm-temp fr (list t0 t1 t2)))
+             (t4 (xa-be-x64-pick-xmm-temp fr (list t0 t1 t2 t3)))
+             (kind (cond ((equal opstr "v.udot") 'udot) ((equal opstr "v.usdot") 'usdot) (t 'sdot)))
+             (sv-sz (fx* tb 5))
+             (fsz (fx+ sv-sz (fx* tb 3))))
+        (->> st
+          (xa-be-x64-p3-frame fsz nil t)
+          (xa-be-x64-p3-save-vregs (list t0 t1 t2 t3 t4) tb 0 t)
+          (xa-be-x64-p3-spill-vec (nth 0 args) tb sv-sz t0 lm vm fr dm)
+          (xa-be-x64-p3-spill-vec (nth 1 args) tb (fx+ sv-sz tb) t0 lm vm fr dm)
+          (xa-be-x64-p3-spill-vec (nth 2 args) tb (fx+ sv-sz (fx* tb 2)) t0 lm vm fr dm)
+          (xa-be-x64-p3-sse2-dot-loop kind 0 (fxshr tb 4) sv-sz (fx+ sv-sz tb) (fx+ sv-sz (fx* tb 2)) t0 t1 t2 t3 t4)
+          (xa-be-x64-p3-finish-vec dst tb sv-sz (list t0 t1 t2 t3 t4) 0 t0)
+          (xa-be-x64-p3-frame fsz nil nil))))))
+
+;; Flush subnormal f32 bits in GPR `r` (preserving sign bit `-0.0` -> `0x80000000`), clobbering `r11`.
+(def- xa-be-x64-p3-daz-ftz-gpr (r st)
+  (let* ((lok-r (xa-be-x64-new-lbl ".Ls3ftz_" st)) (lok (car lok-r)))
+    (->> (cdr lok-r)
+      (xa-be-x64-p3-e3 1 11 r)
+      (xa-be-x64-p3-e3 31 11 2139095040)
+      (xa-be-x64-p3-e3 10 11 0)
+      (xa-be-x64-p3-e3 5 "ne" lok)
+      (xa-be-x64-p3-e3 31 r -2147483648)
+      (xa-be-x64-p3-e3 56 r r)
+      (xa-be-x64-p3-e2 0 lok))))
+
+;; Emit one exact DAZ+FTZ sequential FP32 FMA: `acc(x0) = fma_daz_ftz(a_bf16(r0), b_bf16(r1), acc_bits(r2))` -> `r2`.
+;; Matches `vdpbf16ps`: NaN priority is `a`, `b`, `acc`, then the default NaN of an invalid product or sum, and
+;; tininess is detected after rounding, so only `|f64 sum| < 2^-126 * (1 - 2^-25)` flushes to signed zero.
+;; Uses `x0`, `x1`, `x2` (XMM), `r0=0`, `r1=1`, `r2=2`, `r11=11`.
+(def- xa-be-x64-p3-bf16-fma-step (x0 x1 x2 st)
+  (let* ((lt-r (xa-be-x64-new-lbl ".Ls3bft_" st)) (ltiny (car lt-r))
+         (ln-r (xa-be-x64-new-lbl ".Ls3bfn_" (cdr lt-r))) (lnum (car ln-r))
+         (ld-r (xa-be-x64-new-lbl ".Ls3bfd_" (cdr ln-r))) (ldone (car ld-r)))
+    (->> (cdr ld-r)
+      ;; Convert bf16 u16 in r0, r1 to f32 bits (<< 16), apply DAZ to r0, r1, r2
+      (xa-be-x64-p3-e3 34 0 16)
+      (xa-be-x64-p3-daz-ftz-gpr 0)
+      (xa-be-x64-p3-e3 34 1 16)
+      (xa-be-x64-p3-daz-ftz-gpr 1)
+      (xa-be-x64-p3-daz-ftz-gpr 2)
+      ;; A NaN `acc` with non-NaN `a` and `b` wins over an invalid `0 * inf` product: quieten and keep it
+      (xa-be-x64-p3-e3 1 11 2)
+      (xa-be-x64-p3-e3 31 11 2147483647)
+      (xa-be-x64-p3-e3 10 11 2139095040)
+      (xa-be-x64-p3-e3 5 "be" lnum)
+      (xa-be-x64-p3-e3 1 11 0)
+      (xa-be-x64-p3-e3 31 11 2147483647)
+      (xa-be-x64-p3-e3 10 11 2139095040)
+      (xa-be-x64-p3-e3 5 "a" lnum)
+      (xa-be-x64-p3-e3 1 11 1)
+      (xa-be-x64-p3-e3 31 11 2147483647)
+      (xa-be-x64-p3-e3 10 11 2139095040)
+      (xa-be-x64-p3-e3 5 "a" lnum)
+      (xa-be-x64-p3-e3 32 2 4194304)
+      (xa-be-x64-p3-e2 7 ldone)
+      (xa-be-x64-p3-e2 0 lnum)
+      ;; The f64 product is exact, and rounding the f64 sum again to f32 is innocuous for bf16*bf16 + f32
+      (xa-be-x64-p3-e3 79 x0 0) (xa-be-x64-p3-e3 116 x0 x0)
+      (xa-be-x64-p3-e3 79 x1 1) (xa-be-x64-p3-e3 116 x1 x1)
+      (xa-be-x64-p3-e3 79 x2 2) (xa-be-x64-p3-e3 116 x2 x2)
+      (xa-be-x64-p3-e3 88 x0 x1)  ;; mulsd x0, x1
+      (xa-be-x64-p3-e3 86 x0 x2)  ;; addsd x0, x2
+      ;; Tiny when |sum| bits < bits(2^-126 * (1 - 2^-25)) = 0x380FFFFFF0000000
+      (xa-be-x64-p3-e3 80 11 x0)
+      (xa-be-x64-p3-e3 34 11 1)
+      (xa-be-x64-p3-e3 35 11 1)
+      (xa-be-x64-p3-e3 4 0 4039728865482899456)
+      (xa-be-x64-p3-e3 22 11 0)
+      (xa-be-x64-p3-e3 5 "b" ltiny)
+      (xa-be-x64-p3-e3 117 x0 x0) ;; cvtsd2ss x0, x0
+      (xa-be-x64-p3-e3 80 2 x0)
+      (xa-be-x64-p3-e3 56 2 2)
+      (xa-be-x64-p3-e2 7 ldone)
+      ;; Signed zero with the sign of the f64 sum
+      (xa-be-x64-p3-e2 0 ltiny)
+      (xa-be-x64-p3-e3 80 2 x0)
+      (xa-be-x64-p3-e3 35 2 32)
+      (xa-be-x64-p3-e3 31 2 -2147483648)
+      (xa-be-x64-p3-e3 56 2 2)
+      (xa-be-x64-p3-e2 0 ldone))))
+
+;; Loop over `nlanes` f32 lanes for x86-64 baseline `v.bfdot` (`[rsp+acc-o]`, `[rsp+a-o]`, `[rsp+b-o]`).
+;; Matches Intel/AMD `vdpbf16ps` exact order: pair `[2i+1]` first, then pair `[2i]` second!
+(def- xa-be-x64-p3-bfdot-lanes (i nlanes acc-o a-o b-o x0 x1 x2 st)
+  (if (fx>= i nlanes)
+    st
+    (let ((fo (fx* i 4)))
+      (xa-be-x64-p3-bfdot-lanes (fx+ i 1) nlanes acc-o a-o b-o x0 x1 x2
+        (->> st
+          ;; Load acc[i] -> r2
+          (xa-be-x64-p3-e4 135 2 4 (fx+ acc-o fo))
+          ;; Step 1: high pair [2i+1] at byte offset fo + 2
+          (xa-be-x64-p3-e4 245 0 4 (fx+ a-o (fx+ fo 2)))
+          (xa-be-x64-p3-e4 245 1 4 (fx+ b-o (fx+ fo 2)))
+          (xa-be-x64-p3-bf16-fma-step x0 x1 x2)
+          ;; Step 2: low pair [2i] at byte offset fo
+          (xa-be-x64-p3-e4 245 0 4 (fx+ a-o fo))
+          (xa-be-x64-p3-e4 245 1 4 (fx+ b-o fo))
+          (xa-be-x64-p3-bf16-fma-step x0 x1 x2)
+          ;; Store updated acc[i]
+          (xa-be-x64-p3-e4 136 4 (fx+ acc-o fo) 2))))))
+
+;; Lower `v.bfdot` (`vdpbf16ps` 458..460 when `avx512bf16` enabled, else exact x86-64 SSE2 reference).
+(def- xa-be-x64-p3-emit-bfdot (dst d0-ty args fn-isas lm vm fr dm st)
+  (let* ((tb (xa-air-type-bytes d0-ty))
+         (bf-ok (and (xa-air-rt-in-list-p "avx512bf16" fn-isas)
+                     (if (fx= tb 64) (xa-air-rt-in-list-p "avx512f" fn-isas) (xa-air-rt-in-list-p "avx512vl" fn-isas))))
+         (t0 (xa-be-x64-pick-xmm-temp fr (xa-be-x64-p3-ops-xids args lm vm fr nil)))
+         (t1 (xa-be-x64-pick-xmm-temp fr (list t0)))
+         (t2 (xa-be-x64-pick-xmm-temp fr (list t0 t1))))
+    (if bf-ok
+      (let ((opc (cond ((fx= tb 64) 460) ((fx= tb 32) 459) (t 458)))
+            (ld-op (cond ((fx= tb 64) 306) ((fx= tb 32) 127) (t 81)))
+            (st-op (cond ((fx= tb 64) 307) ((fx= tb 32) 128) (t 151))))
+        (->> st
+          (xa-be-x64-p3-frame (fx* tb 6) nil t)
+          (xa-be-x64-p3-save-vregs (list t0 t1 t2) tb 0 t)
+          (xa-be-x64-p3-spill-vec (nth 0 args) tb (fx* tb 3) t0 lm vm fr dm)
+          (xa-be-x64-p3-spill-vec (nth 1 args) tb (fx* tb 4) t0 lm vm fr dm)
+          (xa-be-x64-p3-spill-vec (nth 2 args) tb (fx* tb 5) t0 lm vm fr dm)
+          (xa-be-x64-p3-e4 ld-op t0 4 (fx* tb 3))
+          (xa-be-x64-p3-e4 ld-op t1 4 (fx* tb 4))
+          (xa-be-x64-p3-e4 ld-op t2 4 (fx* tb 5))
+          (xa-be-x64-p3-e4 opc t0 t1 t2)
+          (xa-be-x64-p3-e4 st-op 4 (fx* tb 3) t0)
+          (xa-be-x64-p3-finish-vec dst tb (fx* tb 3) (list t0 t1 t2) 0 t0)
+          (xa-be-x64-p3-frame (fx* tb 6) nil nil)))
+      (let* ((sg (xa-be-x64-p3-live-gprs (list 0 1 2) lm dm nil))
+             (v-off 16)
+             (buf-off (fx+ v-off (fx* tb 3)))
+             (fsz (fx+ buf-off (fx* tb 3))))
+        (->> st
+          (xa-be-x64-p3-frame fsz sg t)
+          ;; Force RNE MXCSR (0x1F80 = 8064) around SSE2 fallback so `v.bfdot` inside `with-fp-ctrl` matches `vdpbf16ps`!
+          (xa-be-x64-p3-e3 476 4 0)
+          (xa-be-x64-p3-e3 4 11 8064)
+          (xa-be-x64-p3-e4 136 4 4 11)
+          (xa-be-x64-p3-e3 477 4 4)
+          (xa-be-x64-p3-save-vregs (list t0 t1 t2) tb v-off t)
+          (xa-be-x64-p3-spill-vec (nth 0 args) tb buf-off t0 lm vm fr dm)
+          (xa-be-x64-p3-spill-vec (nth 1 args) tb (fx+ buf-off tb) t0 lm vm fr dm)
+          (xa-be-x64-p3-spill-vec (nth 2 args) tb (fx+ buf-off (fx* tb 2)) t0 lm vm fr dm)
+          (xa-be-x64-p3-bfdot-lanes 0 (fxshr tb 2) buf-off (fx+ buf-off tb) (fx+ buf-off (fx* tb 2)) t0 t1 t2)
+          (xa-be-x64-p3-finish-vec dst tb buf-off (list t0 t1 t2) v-off t0)
+          (xa-be-x64-p3-e3 477 4 0)
+          (xa-be-x64-p3-frame fsz sg nil))))))
+
+;; Emit exact 32-bit unsigned-count lane shift loop (`v.shl.v`/`v.shr.v`/`v.sar.v`) matching AVX2 `vps*vd`.
+(def- xa-be-x64-p3-vshift-lanes (opstr i nlanes v-o c-o st)
+  (if (fx>= i nlanes)
+    st
+    (let* ((fo (fx* i 4))
+           (ls-r (xa-be-x64-new-lbl ".Ls3shs_" st)) (lsat (car ls-r))
+           (ld-r (xa-be-x64-new-lbl ".Ls3shd_" (cdr ls-r))) (ldone (car ld-r))
+           (sar-p (equal opstr "v.sar.v"))
+           (shl-p (equal opstr "v.shl.v")))
+      (xa-be-x64-p3-vshift-lanes opstr (fx+ i 1) nlanes v-o c-o
+        (->> (cdr ld-r)
+          (xa-be-x64-p3-e4 (if sar-p 261 135) 0 4 (fx+ v-o fo)) ;; rax = lane (sign-ext for sar, zero-ext for shl/shr)
+          (xa-be-x64-p3-e4 135 1 4 (fx+ c-o fo))                ;; rcx = count (u32)
+          (xa-be-x64-p3-e3 10 1 32)
+          (xa-be-x64-p3-e3 5 "ae" lsat)
+          (xa-be-x64-p3-e2 (cond (shl-p 57) (sar-p 67) (t 58)) 0)
+          (xa-be-x64-p3-e2 7 ldone)
+          (xa-be-x64-p3-e2 0 lsat)
+          (xa-be-x64-emit (if sar-p (list 36 0 31) (list 163 0 0)))
+          (xa-be-x64-p3-e2 0 ldone)
+          (xa-be-x64-p3-e4 136 4 (fx+ v-o fo) 0))))))
+
+;; Lower `v.shl.v`/`v.shr.v`/`v.sar.v` (AVX2 `461..463` for 32B when `avx2` enabled, else exact baseline lane loop).
+(def- xa-be-x64-p3-emit-vshift (opstr dst d0-ty args fn-isas lm vm fr dm st)
+  (let* ((tb (xa-air-type-bytes d0-ty))
+         (t0 (xa-be-x64-pick-xmm-temp fr (xa-be-x64-p3-ops-xids args lm vm fr nil)))
+         (t1 (xa-be-x64-pick-xmm-temp fr (list t0))))
+    (if (and (fx= tb 32) (xa-air-rt-in-list-p "avx2" fn-isas))
+      (let ((opc (cond ((equal opstr "v.shl.v") 461) ((equal opstr "v.shr.v") 462) (t 463))))
+        (->> st
+          (xa-be-x64-p3-frame 128 nil t)
+          (xa-be-x64-p3-save-vregs (list t0 t1) 32 0 t)
+          (xa-be-x64-p3-spill-vec (nth 0 args) 32 64 t0 lm vm fr dm)
+          (xa-be-x64-p3-spill-vec (nth 1 args) 32 96 t0 lm vm fr dm)
+          (xa-be-x64-p3-e4 127 t0 4 64)
+          (xa-be-x64-p3-e4 127 t1 4 96)
+          (xa-be-x64-p3-e4 opc t0 t0 t1)
+          (xa-be-x64-p3-e4 128 4 64 t0)
+          (xa-be-x64-p3-finish-vec dst 32 64 (list t0 t1) 0 t0)
+          (xa-be-x64-p3-frame 128 nil nil)))
+      (let* ((v-off 0) (buf-off (fx+ v-off tb)) (fsz (fx+ buf-off (fx* tb 2)))
+             (sg (xa-be-x64-p3-live-gprs (list 0 1) lm dm nil)))
+        (->> st
+          (xa-be-x64-p3-frame fsz sg t)
+          (xa-be-x64-p3-save-vregs (list t0) tb v-off t)
+          (xa-be-x64-p3-spill-vec (nth 0 args) tb buf-off t0 lm vm fr dm)
+          (xa-be-x64-p3-spill-vec (nth 1 args) tb (fx+ buf-off tb) t0 lm vm fr dm)
+          (xa-be-x64-p3-vshift-lanes opstr 0 (fxshr tb 2) buf-off (fx+ buf-off tb))
+          (xa-be-x64-p3-finish-vec dst tb buf-off (list t0) v-off t0)
+          (xa-be-x64-p3-frame fsz sg nil))))))
+
+;; Lower 32B/64B `v.uadd.sat` / `v.usub.sat` via opcodes `466..469`.
+(def- xa-be-x64-p3-emit-vsat-wide (opstr dst d0-ty args lm vm fr dm st)
+  (let* ((tb (xa-air-type-bytes d0-ty))
+         (add-p (equal opstr "v.uadd.sat"))
+         (opc
+           (cond
+             ((fx= tb 64) (if add-p 468 469))
+             (add-p 466)
+             (t 467)))
+         (ld-op (if (fx= tb 64) 306 127))
+         (st-op (if (fx= tb 64) 307 128))
+         (t0 (xa-be-x64-pick-xmm-temp fr (xa-be-x64-p3-ops-xids args lm vm fr nil)))
+         (t1 (xa-be-x64-pick-xmm-temp fr (list t0))))
+    (->> st
+      (xa-be-x64-p3-frame (fx* tb 4) nil t)
+      (xa-be-x64-p3-save-vregs (list t0 t1) tb 0 t)
+      (xa-be-x64-p3-spill-vec (nth 0 args) tb (fx* tb 2) t0 lm vm fr dm)
+      (xa-be-x64-p3-spill-vec (nth 1 args) tb (fx* tb 3) t0 lm vm fr dm)
+      (xa-be-x64-p3-e4 ld-op t0 4 (fx* tb 2))
+      (xa-be-x64-p3-e4 ld-op t1 4 (fx* tb 3))
+      (xa-be-x64-p3-e4 opc t0 t0 t1)
+      (xa-be-x64-p3-e4 st-op 4 (fx* tb 2) t0)
+      (xa-be-x64-p3-finish-vec dst tb (fx* tb 2) (list t0 t1) 0 t0)
+      (xa-be-x64-p3-frame (fx* tb 4) nil nil))))
+
+;; Lower 32B `(vec i32 8)` `v.broadcast` via `vpbroadcastd-yx:470`.
+(def- xa-be-x64-p3-emit-bcast-i32x8 (dst args lm vm fr dm st)
+  (let* ((src (if (eq (xa-air-v-op-tag (car args)) 'imm-type) (nth 1 args) (car args)))
+         (dx (xa-be-x64-op-xmm-id dst))
+         (tx (xa-be-x64-pick-xmm-temp fr nil))
+         (rx (if (fx>= dx 0) dx tx))
+         (s0 (->> st
+               (xa-be-x64-p3-frame 32 nil t)
+               (xa-be-x64-p3-save-vregs (if (fx>= dx 0) nil (list tx)) 32 0 t)
+               (xa-be-x64-load-op-gpr src 11 lm vm fr nil dm)
+               (xa-be-x64-p3-e3 79 rx 11)
+               (xa-be-x64-p3-e3 470 rx rx)))
+         (s1 (if (fx>= dx 0) s0 (xa-be-x64-p3-e4 128 5 (cdr dst) rx s0))))
+    (->> s1
+      (xa-be-x64-p3-save-vregs (if (fx>= dx 0) nil (list tx)) 32 0 nil)
+      (xa-be-x64-p3-frame 32 nil nil))))
+
+;; Exact left-to-right `f64` `v.reduce add` for 32B/64B FP vectors (`f32x8`, `f32x16`, `f64x4`, `f64x8`).
+(def- xa-be-x64-p3-vred-fp-loop (f32-p i nlanes off x0 x1 st)
+  (if (fx>= i nlanes)
+    st
+    (let* ((bo (fx+ off (fx* i (if f32-p 4 8))))
+           (s1 (if f32-p (->> st (xa-be-x64-p3-e4 114 x1 4 bo) (xa-be-x64-p3-e3 116 x1 x1))
+                 (xa-be-x64-p3-e4 95 x1 4 bo st))))
+      (xa-be-x64-p3-vred-fp-loop f32-p (fx+ i 1) nlanes off x0 x1
+        (if (fx= i 0) (xa-be-x64-p3-e3 94 x0 x1 s1) (xa-be-x64-p3-e3 86 x0 x1 s1))))))
+
+;; Lower 32B/64B FP `v.reduce add` with exact left-to-right `f64` accumulation (matching SSE2/NEON/Wasm32).
+(def- xa-be-x64-p3-emit-vred-wide (dst args valtbl lm vm fr dm st)
+  (let* ((rem (if (eq (xa-air-v-op-tag (car args)) 'imm-sym) (cdr args) args))
+         (src (if (eq (xa-air-v-op-tag (car rem)) 'imm-type) (nth 1 rem) (car rem)))
+         (vty (xa-air-v-op-type src valtbl))
+         (tb (xa-air-type-bytes vty))
+         (f32-p (equal (str (nth 1 vty)) "f32"))
+         (nlanes (nth 2 vty))
+         (dx (xa-be-x64-op-xmm-id dst))
+         (t0 (xa-be-x64-pick-xmm-temp fr nil))
+         (t1 (xa-be-x64-pick-xmm-temp fr (list t0)))
+         (s0 (->> st
+               (xa-be-x64-p3-frame (fx* tb 3) nil t)
+               (xa-be-x64-p3-save-vregs (list t0 t1) tb 0 t)
+               (xa-be-x64-p3-spill-vec src tb (fx* tb 2) t0 lm vm fr dm)
+               (xa-be-x64-p3-vred-fp-loop f32-p 0 nlanes (fx* tb 2) t0 t1)))
+         (s1 (if f32-p (xa-be-x64-p3-e3 117 t0 t0 s0) s0))
+         (s2 (->> s1
+               (xa-be-x64-p3-e4 (if f32-p 115 96) 4 (fx* tb 2) t0)
+               (xa-be-x64-p3-save-vregs (list t0 t1) tb 0 nil)))
+         (s3 (if (fx>= dx 0)
+               (xa-be-x64-p3-e4 (if f32-p 114 95) dx 4 (fx* tb 2) s2)
+               (->> s2
+                 (xa-be-x64-p3-e4 (if f32-p 135 2) 11 4 (fx* tb 2))
+                 (xa-be-x64-p3-e4 3 5 (cdr dst) 11)))))
+    (xa-be-x64-p3-frame (fx* tb 3) nil nil s3)))
+
+;; Lower 32B/64B `v.extract` for any element type (`i32`, `f32`, `f64`, `i64`) and any lane `k`.
+(def- xa-be-x64-p3-emit-vextract-wide (dst d0-ty args valtbl lm vm fr dm st)
+  (let* ((rem (if (eq (xa-air-v-op-tag (car args)) 'imm-type) (cdr args) args))
+         (src (nth 0 rem)) (k (xa-air-v-op-arg1 (nth 1 rem)))
+         (vty (xa-air-v-op-type src valtbl))
+         (tb (xa-air-type-bytes vty))
+         (ety (str (nth 1 vty)))
+         (eb (cond ((or (equal ety "f64") (equal ety "i64")) 8) ((or (equal ety "f32") (equal ety "i32")) 4) (t 1)))
+         (bo (fx* k eb))
+         (tx (xa-be-x64-pick-xmm-temp fr nil))
+         (s0 (->> st
+               (xa-be-x64-p3-frame (fx* tb 2) nil t)
+               (xa-be-x64-p3-save-vregs (list tx) tb 0 t)
+               (xa-be-x64-p3-spill-vec src tb tb tx lm vm fr dm)))
+         (s1 (cond
+               ((or (equal ety "f32") (equal ety "f64"))
+                (let ((dx (xa-be-x64-op-xmm-id dst)) (ldo (if (equal ety "f32") 114 95)))
+                  (if (fx>= dx 0)
+                    (->> s0 (xa-be-x64-p3-save-vregs (list tx) tb 0 nil) (xa-be-x64-p3-e4 ldo dx 4 (fx+ tb bo)))
+                    (->> s0
+                      (xa-be-x64-p3-e4 (if (equal ety "f32") 135 2) 11 4 (fx+ tb bo))
+                      (xa-be-x64-p3-e4 3 5 (cdr dst) 11) ;; whole 8B slot: reloads read 8 bytes
+                      (xa-be-x64-p3-save-vregs (list tx) tb 0 nil)))))
+               (t
+                (let ((ldo (cond ((fx= eb 8) 2) ((fx= eb 4) 135) (t 38))))
+                  (->> s0
+                    (xa-be-x64-p3-e4 ldo 11 4 (fx+ tb bo))
+                    (xa-be-x64-p3-save-vregs (list tx) tb 0 nil)
+                    (xa-be-x64-store-gpr dst 11)))))))
+    (xa-be-x64-p3-frame (fx* tb 2) nil nil s1)))
+
+;;; ============================================================================
+;;; 6. Top-Level x86-64 SIMD/ML Instruction Selection Dispatch
+;;; ============================================================================
+
+;; Emit x86-64 MIR for any SIMD/ML AIR-L op (`nil` if `opstr` should fall through to standard isel).
+(def xa-be-x64-p3-emit-inst (ins opstr d0-xloc d0-ty args valtbl air-fn lm vm fr dm st)
+  (let ((fn-isas (if (null air-fn) nil (xa-fs-s3-fn-isas (xa-air-fn-attrs air-fn)))))
+    (cond
+      ((equal opstr "l.fp.ctrl.save") (xa-be-x64-p3-fp-ctrl-save d0-xloc st))
+      ((equal opstr "l.fp.ctrl.set") (xa-be-x64-p3-fp-ctrl-set args lm vm fr dm st))
+      ((equal opstr "l.fp.ctrl.restore") (xa-be-x64-p3-fp-ctrl-restore args lm vm fr dm st))
+      ((equal opstr "l.isa.probe") (xa-be-x64-p3-isa-probe d0-xloc fr st))
+      ((equal opstr "l.isa.profile.load") (xa-be-x64-p3-profile-load d0-xloc st))
+      ((equal opstr "l.isa.profile.store") (xa-be-x64-p3-profile-store args lm vm fr dm st))
+      ((equal opstr "l.bf16.widen") (xa-be-x64-p3-emit-lbf16 t d0-xloc args lm vm fr dm st))
+      ((equal opstr "l.bf16.narrow") (xa-be-x64-p3-emit-lbf16 nil d0-xloc args lm vm fr dm st))
+      ((equal opstr "l.f16.widen") (xa-be-x64-p3-emit-lf16-widen d0-xloc args fn-isas lm vm fr dm st))
+      ((equal opstr "l.f16.narrow") (xa-be-x64-p3-emit-lf16-narrow d0-xloc args fn-isas lm vm fr dm st))
+      ((equal opstr "v.f16.widen") (xa-be-x64-p3-emit-vf16-widen d0-xloc d0-ty args fn-isas lm vm fr dm st))
+      ((equal opstr "v.f16.narrow") (xa-be-x64-p3-emit-v16-narrow nil d0-xloc args valtbl fn-isas lm vm fr dm st))
+      ((equal opstr "v.bf16.narrow") (xa-be-x64-p3-emit-v16-narrow t d0-xloc args valtbl fn-isas lm vm fr dm st))
+      ((equal opstr "v.fma") (xa-be-x64-p3-emit-vfma d0-xloc d0-ty args lm vm fr dm st))
+      ((equal opstr "v.rmadd") (xa-be-x64-p3-emit-vrmadd d0-xloc d0-ty args fn-isas lm vm fr dm st))
+      ((or (equal opstr "v.sdot") (equal opstr "v.udot") (equal opstr "v.usdot") (equal opstr "v.rsdot"))
+       (xa-be-x64-p3-emit-dot opstr d0-xloc d0-ty args fn-isas lm vm fr dm st))
+      ((equal opstr "v.bfdot") (xa-be-x64-p3-emit-bfdot d0-xloc d0-ty args fn-isas lm vm fr dm st))
+      ((or (equal opstr "v.shl.v") (equal opstr "v.shr.v") (equal opstr "v.sar.v"))
+       (xa-be-x64-p3-emit-vshift opstr d0-xloc d0-ty args fn-isas lm vm fr dm st))
+      ((and (or (equal opstr "v.uadd.sat") (equal opstr "v.usub.sat")) (fx> (xa-air-type-bytes d0-ty) 16))
+       (xa-be-x64-p3-emit-vsat-wide opstr d0-xloc d0-ty args lm vm fr dm st))
+      ((and (equal opstr "v.broadcast") (xa-air-v-vec-shape-p d0-ty "i32" 8))
+       (xa-be-x64-p3-emit-bcast-i32x8 d0-xloc args lm vm fr dm st))
+      ((and (equal opstr "v.reduce") (pairp args)
+            (let* ((rem (if (eq (xa-air-v-op-tag (car args)) 'imm-sym) (cdr args) args))
+                   (src (if (eq (xa-air-v-op-tag (car rem)) 'imm-type) (nth 1 rem) (car rem)))
+                   (vty (xa-air-v-op-type src valtbl)))
+              (and (xa-air-v-vec-type-p vty) (fx> (xa-air-type-bytes vty) 16)
+                   (or (equal (str (nth 1 vty)) "f32") (equal (str (nth 1 vty)) "f64")))))
+       (xa-be-x64-p3-emit-vred-wide d0-xloc args valtbl lm vm fr dm st))
+      ((and (equal opstr "v.extract") (pairp args)
+            (let* ((rem (if (eq (xa-air-v-op-tag (car args)) 'imm-type) (cdr args) args))
+                   (vty (xa-air-v-op-type (nth 0 rem) valtbl)))
+              (and (xa-air-v-vec-type-p vty) (fx> (xa-air-type-bytes vty) 16))))
+       (xa-be-x64-p3-emit-vextract-wide d0-xloc d0-ty args valtbl lm vm fr dm st))
+      (t nil))))
+
+;;; ============================================================================
+;;; 6a. Wide Vector Spill-Slot Widths & Edge-Copy Locations
+;;; ============================================================================
+
+;; Byte width of an AIR vector type `(vec elem lanes)` (16, 32, or 64), or 16 by default.
+(def xa-air-ra-vec-ty-bytes (ty)
+  (if (and (pairp ty) (or (equal (car ty) 'vec) (equal (car ty) 'v)) (pairp (cdr ty)) (pairp (cdr (cdr ty))))
+    (let* ((el (nth 1 ty))
+           (es
+             (cond
+               ((stringp el) el)
+               ((symbolp el) (symbol-to-string el))
+               (t "")))
+           (ln (nth 2 ty))
+           (eb (cond
+                 ((or (equal es "f64") (equal es "i64") (equal es "u64")) 8)
+                 ((or (equal es "f32") (equal es "i32") (equal es "u32")) 4)
+                 ((or (equal es "i16") (equal es "u16") (equal es "f16") (equal es "bf16")) 2)
+                 (t 1)))
+           (b (if (numberp ln) (fx* eb ln) 16)))
+      (cond ((fx>= b 64) 64) ((fx>= b 32) 32) (t 16)))
+    16))
+;; Byte width of a vreg's spill slot: 16/32/64 for `"simd"` (stored in optional slot 3 when >16), else 8.
+(def xa-air-ra-vreg-bytes (v)
+  (cond
+    ((fx> (vec-len v) 3) (vec-ref v 3))
+    ((equal (vec-ref v 2) "simd") 16)
+    (t 8)))
+;; Look up a vreg's SIMD spill slot width (16/32/64) by dense `vid` in `vregs` (safe for nil/sparse tables).
+(def xa-air-ra-vreg-simd-bytes (vregs vid)
+  (if (and (vecp vregs) (numberp vid) (fx>= vid 0) (fx< vid (vec-len vregs)))
+    (let ((vr (vec-ref vregs vid)))
+      (if (fx= (vec-ref vr 0) vid) (xa-air-ra-vreg-bytes vr) 16))
+    16))
+
+;; Checks whether a copy partition names a register or slot with prefix `pfx` (`"ymm"` or `"zmm"`).
+(def xa-air-ra-parcopy-has-pfx-p (copies pfx)
+  (let ((stag (if (equal pfx "zmm") 'zmm-slot 'ymm-slot)))
+    (cond
+      ((null copies) nil)
+      ((or (and (stringp (car (car copies))) (xa-air-ra-parcopy-starts-with-p (car (car copies)) pfx))
+           (and (stringp (cdr (car copies))) (xa-air-ra-parcopy-starts-with-p (cdr (car copies)) pfx))
+           (and (pairp (car (car copies))) (eq (car (car (car copies))) stag))
+           (and (pairp (cdr (car copies))) (eq (car (cdr (car copies))) stag)))
+       t)
+      (t (xa-air-ra-parcopy-has-pfx-p (cdr copies) pfx)))))
+
+;; Retag a 32-byte vector vreg location as `"ymmN"` (register) or `(ymm-slot idx)` (spilled stack slot) so parallel
+;; copies move all 256 bits safely.
+(def xa-be-x64-ymm-loc (loc)
+  (let ((xid (xa-be-x64-xmm-id loc)))
+    (cond
+      ((fx>= xid 0) (cat "ymm" (str xid)))
+      ((and (pairp loc) (or (eq (car loc) 'raw-slot) (eq (car loc) 'simd-slot))) (list 'ymm-slot (nth 1 loc)))
+      ((and (pairp loc) (eq (car loc) 'ymm-slot)) loc)
+      (t (error (cat "x64 SIMD: unsupported 256-bit vector edge location: " (format-sexp loc)))))))
+
+;; Retag a 64-byte vector vreg location as `"zmmN"` (register) or `(zmm-slot idx)` (spilled stack slot) so parallel
+;; copies move all 512 bits safely.
+(def xa-be-x64-zmm-loc (loc)
+  (let ((xid (xa-be-x64-xmm-id loc)))
+    (cond
+      ((fx>= xid 0) (cat "zmm" (str xid)))
+      ((and (pairp loc) (or (eq (car loc) 'raw-slot) (eq (car loc) 'simd-slot))) (list 'zmm-slot (nth 1 loc)))
+      ((and (pairp loc) (eq (car loc) 'zmm-slot)) loc)
+      (t (error (cat "x64 SIMD: unsupported 512-bit vector edge location: " (format-sexp loc)))))))
+
+;; Frame fr with slot 29 set to the XMM temporary candidate list cands (fr unchanged when cands is nil).
+(def xa-be-x64-fr-with-xmm-cands (fr cands)
+  (if (or (null cands) (not (fx= (vec-len fr) 29))) fr (xa-air-list-to-vec (append (xa-be-x64-vec-to-list fr) (list cands)))))
+
+;; Bit mask of the vector widths in `valtbl`: 1 = 16B, 2 = 32B, 4 = 64B.
+(def- xa-be-x64-p3-width-mask (valtbl) -> i64
+  (if (not (mapp valtbl))
+    0
+    (map-fold (lambda (acc _k ent)
+                (let ((b (if (and (pairp ent) (pairp (cdr ent)) (xa-air-v-vec-type-p (cadr ent))) (xa-be-x64-v-bytes (cadr ent)) 0)))
+                  (cond ((fx>= b 64) (fxor acc 4)) ((fx>= b 32) (fxor acc 2)) ((fx>= b 16) (fxor acc 1)) (t acc))))
+      0 valtbl)))
+
+;; True when any instruction of `blks[bi..nb)` is a scalar f16/bf16 conversion, which borrows 128-bit temporaries.
+(def- xa-be-x64-p3-scalar-cvt-iv-p (iv i n) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((xa-set-has (str (xa-air-inst-op (vec-ref iv i))) " l.f16.widen l.f16.narrow l.bf16.widen l.bf16.narrow ") t)
+    (t (xa-be-x64-p3-scalar-cvt-iv-p iv (fx+ i 1) n))))
+(def- xa-be-x64-p3-scalar-cvt-p (blks bi nb) -> bool
+  (cond
+    ((fx>= bi nb) nil)
+    ((let ((iv (xa-air-blk-insts (vec-ref blks bi)))) (xa-be-x64-p3-scalar-cvt-iv-p iv 0 (vec-len iv))) t)
+    (t (xa-be-x64-p3-scalar-cvt-p blks (fx+ bi 1) nb))))
+
+;; RA target of `air-fn`: a freestanding leaf that mixes vector widths reserves `xmm11..xmm15` as lowering temporaries.
+;; Lowerings save a borrowed register at their own width, and a VEX/EVEX write clears every lane above it, so a
+;; narrower op must never borrow a register that holds a live wider vector. Uniform-width leaves keep all registers.
+(def xa-be-x64-p3-mixed-width-target (air-fn target)
+  (let ((m (if (xa-be-x64-p3-fs-fn-p air-fn) (xa-be-x64-p3-width-mask (xa-air-fn-valtbl air-fn)) 0)))
+    (if (or (fx< m 2)
+            (and (or (fx= m 2) (fx= m 4))
+                 (let ((blks (xa-air-fn-blocks air-fn))) (not (xa-be-x64-p3-scalar-cvt-p blks 0 (vec-len blks))))))
+      target
+      (xa-air-ra-mk-target (vec-ref target 1) (vec-ref target 2) (vec-ref target 3) (vec-ref target 4)
+        '("xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8" "xmm9" "xmm10") (vec-ref target 6) (vec-ref target 7)
+        (xa-append-fast (vec-ref target 8) '("xmm11" "xmm12" "xmm13" "xmm14")) (vec-ref target 9) (vec-ref target 10) (vec-ref target 11)))))
+
+;; XMM temporary candidates of a frame: volatile `xmm0..xmm5` in Win64 C-ABI leaves, the reserved `xmm11..xmm15` of a
+;; mixed-width leaf, or nil for the shared default list.
+(def xa-be-x64-p3-pick-xmm-cands (td data-map target)
+  (cond
+    ((and (not (null td)) (xa-tgt-win64-abi-p td) (not (null (xa-be-leaf-ctx-of data-map)))) '(5 4 3 2 1 0))
+    ((xa-air-ra-tgt-is-reserved-p target "xmm11") '(15 14 13 12 11))
+    (t nil)))
+
+;; Assign `stride`-byte-aligned (16, 32, or 64B) negative rbp offsets to each SIMD raw spill slot.
+(def xa-be-x64-map-wb-slots ((slots xa-be-x64-i64-list) (stride i64) (base-pos i64) (m !map)) -> !map
+  (if (null slots)
+    m
+    (let ((npos (fx+ base-pos stride)))
+      (xa-be-x64-map-wb-slots (cdr slots) stride npos (put m (car slots) (fx- 0 npos))))))
+
+;;; ============================================================================
+;;; 6b. Spilled Wide (`v256`/`v512`) Operand Lowering & `vzeroupper` Insertion
+;;; ============================================================================
+
+;; Clone x86-64 frame descriptor `fr` replacing slot 25 (`xloc-map`) with `ov-map`.
+(def- xa-be-x64-p3-fr-set-xmap-loop (fr i n ov acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-be-x64-p3-fr-set-xmap-loop fr (fx+ i 1) n ov (cons (if (fx= i 25) ov (vec-ref fr i)) acc))))
+
+(def- xa-be-x64-p3-fr-set-xmap (fr ov)
+  (xa-be-x64-p3-fr-set-xmap-loop fr 0 (vec-len fr) ov nil))
+
+;; Compute maximum vector byte width (`16`/`32`/`64`) across `d0-ty` and `args`.
+(def- xa-be-x64-p3-wide-max-tb (args valtbl cur) -> i64
+  (if (null args)
+    cur
+    (let* ((a (car args))
+           (b (if (eq (xa-air-v-op-tag a) 'var)
+                (let ((ty (xa-air-v-op-type a valtbl)))
+                  (if (xa-air-v-vec-type-p ty) (xa-be-x64-v-bytes ty) 0))
+                0)))
+      (xa-be-x64-p3-wide-max-tb (cdr args) valtbl (if (fx> b cur) b cur)))))
+
+;; Assign scratch XMM/YMM/ZMM registers to any spilled vector `var` operands in `args`.
+;; Returns `(vec ov-map in-loads save-regs used)`.
+(def- xa-be-x64-p3-wide-prep-in (args valtbl lm vm fr ov loads saves used)
+  (if (null args)
+    (vec ov (reverse loads) saves used)
+    (let ((a (car args)))
+      (if (not (eq (xa-air-v-op-tag a) 'var))
+        (xa-be-x64-p3-wide-prep-in (cdr args) valtbl lm vm fr ov loads saves used)
+        (let* ((vn (xa-air-v-op-arg1 a))
+               (ty (xa-air-v-op-type a valtbl)))
+          (if (or (not (xa-air-v-vec-type-p ty)) (has ov vn))
+            (xa-be-x64-p3-wide-prep-in (cdr args) valtbl lm vm fr ov loads saves used)
+            (let ((xl (xa-be-x64-vreg-loc vn lm vm fr)))
+              (if (fx>= (xa-be-x64-op-xmm-id xl) 0)
+                (xa-be-x64-p3-wide-prep-in (cdr args) valtbl lm vm fr ov loads saves used)
+                (let* ((rx (xa-be-x64-pick-xmm-temp fr used))
+                       (tb (xa-be-x64-v-bytes ty))
+                       (nsv (if (xa-be-x64-xmm-free-p fr rx) saves (cons rx saves))))
+                  (xa-be-x64-p3-wide-prep-in (cdr args) valtbl lm vm fr
+                    (put ov vn (cons 'xmm rx))
+                    (cons (list rx (cdr xl) tb) loads)
+                    nsv (cons rx used)))))))))))
+
+;; Load each `(rx rbp-off tb)` in `loads` into its scratch register.
+(def- xa-be-x64-p3-wide-emit-loads (loads st)
+  (if (null loads)
+    st
+    (let* ((it (car loads)) (rx (nth 0 it)) (off (nth 1 it)) (tb (nth 2 it))
+           (ld-op (cond ((fx>= tb 64) 306) ((fx>= tb 32) 127) (t 81))))
+      (xa-be-x64-p3-wide-emit-loads (cdr loads) (xa-be-x64-p3-e4 ld-op rx 5 off st)))))
+
+;; General spilled-operand wrapper for wide (32B/64B) `v.load`/`v.store`/ALU/`v.pack`/`v.extract` instructions.
+(def xa-be-x64-p3-emit-v-wide-spilled (opstr args d0-xloc d0-ty valtbl lm vm fr dm fn-os-p st)
+  (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
+         (used0 (xa-be-x64-p3-ops-xids args lm vm fr (if (fx>= dx 0) (list dx) nil)))
+         (dtb0 (if (xa-air-v-vec-type-p d0-ty) (xa-be-x64-v-bytes d0-ty) 0))
+         ;; A borrowed register may hold the widest live vector: tmp3 spans 64B exactly when the frame has a ZMM value
+         (fn-tb (if (fx>= (fx- (xa-be-x64-fr-tmp2 fr) (xa-be-x64-fr-tmp3 fr)) 64) 64 32))
+         (max-tb (xa-be-x64-p3-wide-max-tb args valtbl (if (fx> dtb0 fn-tb) dtb0 fn-tb)))
+         (prep (xa-be-x64-p3-wide-prep-in args valtbl lm vm fr (map) nil nil used0))
+         (ov (vec-ref prep 0))
+         (loads (vec-ref prep 1))
+         (saves0 (vec-ref prep 2))
+         (used1 (vec-ref prep 3))
+         (need-dsp (and (fx< dx 0) (pairp d0-xloc)
+                        (or (xa-air-v-vec-type-p d0-ty)
+                            (equal (str d0-ty) "f32") (equal (str d0-ty) "f64"))))
+         (rd (if need-dsp (xa-be-x64-pick-xmm-temp fr used1) dx))
+         (saves (if (and need-dsp (not (xa-be-x64-xmm-free-p fr rd))) (cons rd saves0) saves0))
+         (d0-xl2 (if need-dsp (cons 'xmm rd) d0-xloc))
+         (fr2 (if (null loads) fr (xa-be-x64-p3-fr-set-xmap fr ov)))
+         (nsv (xa-list-len saves))
+         (fsz (fx* nsv max-tb))
+         (s0 (if (fx> fsz 0)
+               (->> st (xa-be-x64-p3-frame fsz nil t) (xa-be-x64-p3-save-vregs saves max-tb 0 t))
+               st))
+         (s1 (xa-be-x64-p3-wide-emit-loads loads s0))
+         (s2
+           (let ((r (xa-be-x64-emit-v-fast opstr args d0-xl2 d0-ty valtbl lm vm fr2 dm fn-os-p s1)))
+             (cond
+               ((not (null r)) r)
+               ((and (equal opstr "v.pack") (fx= dtb0 32))
+                (let* ((rem (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)) (cdr args) args))
+                       (ax (if (pairp rem) (xa-be-x64-v-op-xid (nth 0 rem) lm vm fr2) -1))
+                       (bx (if (and (pairp rem) (pairp (cdr rem))) (xa-be-x64-v-op-xid (nth 1 rem) lm vm fr2) -1)))
+                  (if (and (fx>= rd 0) (fx>= ax 0) (fx>= bx 0))
+                    (xa-be-x64-p3-e5 257 rd ax bx 1 s1)
+                    nil)))
+               (t nil)))))
+    (if (null s2)
+      nil
+      (let* ((s3 (if need-dsp
+                   (let ((st-op (cond ((fx>= dtb0 64) 307) ((fx>= dtb0 32) 128) ((fx= dtb0 16) 151) (t 96))))
+                     (xa-be-x64-p3-e4 st-op 5 (cdr d0-xloc) rd s2))
+                   s2)))
+        (if (fx> fsz 0)
+          (->> s3 (xa-be-x64-p3-save-vregs saves max-tb 0 nil) (xa-be-x64-p3-frame fsz nil nil))
+          s3)))))
+
+;; True when `isas` contains any AVX2 or AVX-512 tag (requiring `vzeroupper` before `ret` / cross-leaf `call`).
+(def xa-fs-s3-x64-has-avx-p (isas) -> bool
+  (cond
+    ((not (pairp isas)) nil)
+    ((or (equal (car isas) "avx2") (equal (car isas) "avx512f") (equal (car isas) "avx512bw")
+         (equal (car isas) "avx512dq") (equal (car isas) "avx512vl")
+         (equal (car isas) "avx512vnni") (equal (car isas) "avx512bf16"))
+     t)
+    (t (xa-fs-s3-x64-has-avx-p (cdr isas)))))
+
+;; True when `air-fn` is an x86-64 `fs-leaf` whose ISA set includes AVX2 or AVX-512*.
+(def xa-be-x64-p3-fn-needs-vzu-p (air-fn) -> bool
+  (and (xa-be-x64-p3-fs-fn-p air-fn)
+       (xa-fs-s3-x64-has-avx-p (xa-fs-s3-fn-isas (xa-air-fn-attrs air-fn)))))
+
+;; True when label `lbl` is a non-local symbol (target of a tail-call rather than an intra-function `.L*` block label).
+(def- xa-be-x64-p3-tail-sym-p (lbl) -> bool
+  (and (stringp lbl) (fx> (len lbl) 0) (not (fx= (byte lbl 0) 46))))
+
+;; Insert `(105)` (`vzeroupper`) immediately before every `ret` (`21`), `call` (`9`), indirect `call *reg` (`59`),
+;; and external tail-`jmp` (`7`/`8`) in an x86-64 AVX2/AVX-512 `fs-leaf` MIR list (avoiding duplicate consecutive `105`).
+(def xa-be-x64-p3-insert-vzu (insts acc)
+  (if (null insts)
+    (reverse acc)
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) -1))
+           (need (or (fx= op 21) (fx= op 9) (fx= op 59)
+                     (and (or (fx= op 7) (fx= op 8)) (pairp (cdr ins)) (xa-be-x64-p3-tail-sym-p (nth 1 ins)))))
+           (prev-vzu (and (pairp acc) (pairp (car acc)) (fx= (car (car acc)) 105)))
+           (acc1 (if (and need (not prev-vzu)) (cons (list 105) acc) acc)))
+      (xa-be-x64-p3-insert-vzu (cdr insts) (cons ins acc1)))))
+
+;;; ============================================================================
+;;; 7. Freestanding x86-64 MIR Audit Rules for SIMD/ML Opcodes & Profile Symbol
+;;; ============================================================================
+
+;; Return list of ISA feature tags required by x86-64 MIR opcode `op`, `nil` for baseline SSE2/scalar,
+;; `'any-avx` for AVX-only ops (legal under any AVX2/AVX-512* tag), or `'unknown` if unrecognized.
+(def xa-fs-s3-x64-op-req-isas ((op i64))
+  (case op
+    ;; Baseline SSE2 + MXCSR (only needs --allow-fp-simd)
+    ((476 477 217 220 222) nil)
+    ;; Indexed vector moves (`210` load / `211` store): required ISA depends on kind (`2..3` avx2, `4..7` avx512f, `8` any-avx)
+    ((210 211) 'vsib)
+    ;; VEX.128 `vmovq` (`259`/`260`) and `vzeroupper` need only AVX, which every AVX2 or AVX-512* tag guarantees
+    ((105 259 260) 'any-avx)
+    ;; FMA3 (128b & 256b)
+    ((471 472 161 162 215 216) (list "fma"))
+    ((110 125 175 176 406 407) (list "avx2" "fma"))
+    ;; F16C
+    ((225 226) (list "f16c"))
+    ((464 465) (list "f16c" "avx2"))
+    ;; EVEX.256 `vpmullq-yyy:264` needs DQ+VL; EVEX.256 `vprolq-yyi:265` needs F+VL
+    ((264) (list "avx512dq" "avx512vl"))
+    ((265) (list "avx512f" "avx512vl"))
+    ;; AVX2 256-bit ops
+    ((106 107 108 109 111 112 113 121 122 123 124 126 127 128 129 130 131 132 133 134
+      164 165 166 167 171 172 173 174 212 213 214 249 250 251 252 253 254 255 256 257 258
+      268 269 270 271 272 273 274 275 276 277 278 289 290 321 322 323 324 325
+      358 359 360 366 367 368 369 370 387 419 461 462 463 466 467 470 474 475)
+     (list "avx2"))
+    ;; AVX-512F+DQ 512-bit EVEX (`vpmullq-zzz:348`)
+    ((348) (list "avx512f" "avx512dq"))
+    ;; AVX-512F 512-bit ops
+    ((291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312
+      313 314 315 316 317 318 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341
+      342 343 344 345 346 347 349 350 351 352 353 354 355 356 357 361 408 409)
+     (list "avx512f"))
+    ;; AVX-512BW 512-bit byte ops
+    ((371 372 373 374 375 376 377 378 379 380 381 382 383 468 469)
+     (list "avx512f" "avx512bw"))
+    ;; AVX-512 VNNI
+    ((455 456) (list "avx512vnni" "avx512vl"))
+    ((457) (list "avx512vnni" "avx512f"))
+    ;; AVX-512 BF16
+    ((458 459 473) (list "avx512bf16" "avx512vl"))
+    ((460) (list "avx512bf16" "avx512f"))
+    (else 'unknown)))
+
+;; True when `fn-isas` and `allow-isa-m` share at least one AVX2/AVX-512* tag (authorizing AVX-only ops).
+(def- xa-fs-s3-any-avx-ok-p (fn-isas allow-isa-m) -> bool
+  (cond
+    ((not (pairp fn-isas)) nil)
+    ((and (xa-fs-s3-x64-has-avx-p (list (car fn-isas))) (mapp allow-isa-m) (has allow-isa-m (car fn-isas))) t)
+    (t (xa-fs-s3-any-avx-ok-p (cdr fn-isas) allow-isa-m))))
+
+;; Return required ISA tags for x86-64 indexed vector move (`210`/`211`) kind `k` (`2..3` v256/avx2, `4..7` v512/avx512f, `8` any-avx).
+(def- xa-fs-s3-x64-vsib-req-isas ((k i64))
+  (cond
+    ((or (fx= k 2) (fx= k 3)) (list "avx2"))
+    ((and (fx>= k 4) (fx<= k 7)) (list "avx512f"))
+    ((fx= k 8) 'any-avx)
+    (t 'unknown)))
+
+;; Check whether x86-64 MIR instruction `ins` in leaf `fn-nm` is authorized by freestanding ISA policy (`fn-isas`, `allow-isa-m`).
+(def xa-fs-s3-x64-audit-op-ok-p (ins fn-nm fn-isas allow-fp allow-isa-m) -> bool
+  (let ((op (car ins)) (psym (xa-fs-s3-profile-sym)) (pfn (xa-fs-s3-probe-fn-name)))
+    (cond
+      ((and (fx= op 16) (stringp (nth 2 ins)) (equal (nth 2 ins) psym))
+       (not (null (map-keys allow-isa-m))))
+      ((and (fx= op 17) (stringp (nth 1 ins)) (equal (nth 1 ins) psym))
+       (and (equal fn-nm pfn) (not (null (map-keys allow-isa-m)))))
+      ((and (or (fx= op 103) (fx= op 104)) (equal fn-nm pfn))
+       (not (null (map-keys allow-isa-m))))
+      (t
+       (let* ((req0 (xa-fs-s3-x64-op-req-isas op))
+              (req (if (eq req0 'vsib)
+                     (let ((k (if (fx= (xa-list-len ins) 7) (nth 6 ins) -1)))
+                       (if (numberp k) (xa-fs-s3-x64-vsib-req-isas k) 'unknown))
+                     req0)))
+         (cond
+           ((eq req 'unknown) nil)
+           ((not allow-fp) nil)
+           ((null req) t)
+           ((eq req 'any-avx) (xa-fs-s3-any-avx-ok-p fn-isas allow-isa-m))
+           (t (and (xa-fs-s3-isa-subset-p req fn-isas)
+                   (xa-fs-s3-all-in-map-p req allow-isa-m)
+                   ;; FMA3 kinds of the memory-operand op `419` also need `fma`, exactly like `vfmadd231ps:471`
+                   (or (not (fx= op 419)) (not (xa-op419-fma-p (nth 7 ins)))
+                       (xa-fs-s3-x64-audit-op-ok-p '(471 0 0 0) fn-nm fn-isas allow-fp allow-isa-m))))))))))
+
+;; True when every string tag in `xs` is present in map `m`.
+(def xa-fs-s3-all-in-map-p (xs m) -> bool
+  (cond
+    ((null xs) t)
+    ((and (mapp m) (has m (car xs))) (xa-fs-s3-all-in-map-p (cdr xs) m))
+    (t nil)))

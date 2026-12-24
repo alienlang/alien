@@ -2008,6 +2008,10 @@
 
 ;;; Typed Alien-S Lowering, Struct/Call-DAG & GF(2)/LFSR Helpers
 
+;; Public bridge for SIMD/ML wide-vector checked slice addresses.
+(def xa-air-rt-s-slice-scaled-addr-pub (scale elem-cnt mode ptr len idx st)
+  (xa-air-rt-s-slice-scaled-addr scale elem-cnt mode ptr len idx st))
+
 ;; Checked element- or byte-indexed slice address for Typed Alien-S FP and `v128` loads/stores.
 (def- xa-air-rt-s-slice-scaled-addr (scale elem-cnt mode ptr len idx st)
   (let* ((ispecs (xa-air-rt-s-idx-specs mode len idx elem-cnt))
@@ -2356,9 +2360,27 @@
                (xa-air-rt-s-collect-deps-map (xa-append-fast (cdr args) rest) cs sn sync)))
             ((eq op 'call-fn-ptr)
              (xa-air-rt-s-collect-deps-map (xa-append-fast args rest) callees seen t))
+            ((and (eq op 'isa-dispatch) (pairp args))
+             (let* ((has-fw (eq (car args) ':features))
+                    (arms (if (and has-fw (pairp (cdr args))) (cdr (cdr args)) args))
+                    (todo0 (if (and has-fw (pairp (cdr args))) (cons (nth 1 args) rest) rest))
+                    (ar (xa-air-rt-s-collect-isa-arms arms callees seen todo0)))
+               (xa-air-rt-s-collect-deps-map (nth 2 ar) (nth 0 ar) (nth 1 ar) sync)))
             (t
              (let* ((tail (xa-append-fast args rest)) (todo (if (pairp op) (cons op tail) tail)))
                (xa-air-rt-s-collect-deps-map todo callees seen (or sync (xa-air-rt-s-io-op-p op)))))))))))
+;; Helper: collect callee names and argument expressions from `(isa-dispatch ...)` arms.
+(def- xa-air-rt-s-collect-isa-arms (arms callees seen todo)
+  (if (null arms)
+    (list callees seen todo)
+    (let ((arm (car arms)))
+      (if (and (pairp arm) (pairp (cdr arm)) (symbolp (nth 1 arm)))
+        (let* ((nm (symbol-to-string (nth 1 arm)))
+               (hit (xa-sb-has-p nm seen))
+               (cs (if hit callees (cons nm callees)))
+               (sn (if hit seen (xa-sb-put nm t seen))))
+          (xa-air-rt-s-collect-isa-arms (cdr arms) cs sn (xa-append-fast (cdr (cdr arm)) todo)))
+        (xa-air-rt-s-collect-isa-arms (cdr arms) callees seen todo)))))
 ;; Collects dependencies as (distinct-callees . direct-sync) from expression and statement nodes in O(N).
 (def xa-air-rt-s-collect-deps (stk callees sync)
   (xa-air-rt-s-collect-deps-map stk callees (xa-air-rt-s-seed-seen callees (map)) sync))

@@ -460,6 +460,7 @@
          (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "isr"))
          (t2-out (xa-be-a64-tier2-out-bytes air-fn))
          (can-frameless-base (and (not force-frame-p) (fx= t2-out 0) (not (xa-be-a64-tier2-in-p air-fn))
+                                  (not (xa-fs-s3-fn-needs-frame-p air-fn))
                                   (not eff-counted) (not isr-p) (not has-call) (not has-simd) (null saved-roots)
                                   (null saved-rawsave) (null saved-fpsave) (not has-raw) (null prof-fid)
                                   (not has-alloca)))
@@ -2020,6 +2021,7 @@
       v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d
       v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8
       v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16
+      v-udot-s4 v-usdot-s4 v-bfdot-s4 v-uxtl-h8 v-uxtl2-h8 v-sxtl-h8 v-sxtl2-h8 v-mul-h8 v-bfcvtn-h v-bfcvtn2-h v-bfmmla-s4 v-fmlal-s4 v-fmlal2-s4 v-sshl-s4 v-ushl-s4 v-neg-s4
       v-tbl1-16b v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-rev32
       v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2
       v-sha256su0 v-sha256su1) t)
@@ -2712,7 +2714,8 @@
 (def- xa-be-a64-fq-need-insts-mask (insts (i i64) (n i64) sqm snnm vqm (mask i64)) -> i64
   (if (or (fx>= i n) (fx= mask 3)) mask
     (let* ((ins (vec-ref insts i))
-           (ds (xa-air-inst-dsts ins))
+           (fpc-p (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "fp-ctrl"))
+           (ds (if fpc-p nil (xa-air-inst-dsts ins)))
            (dty (if (and (pairp ds) (null (cdr ds))) (xa-air-v-param-type (car ds)) nil))
            (f32-p (equal dty "f32"))
            (vf32-p (if f32-p nil (xa-be-a64-fq-vf32-p dty)))
@@ -2907,7 +2910,8 @@
                              valtbl acc bsqm bqm pqm pext taken (k i64))
   (if (fx>= i n) (list (reverse acc) pqm (reverse pext) taken k)
     (let* ((ins (vec-ref insts i))
-           (ds (xa-air-inst-dsts ins))
+           (fpc-p (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "fp-ctrl"))
+           (ds (if fpc-p nil (xa-air-inst-dsts ins)))
            (dty (if (and (pairp ds) (null (cdr ds))) (xa-air-v-param-type (car ds)) nil))
            (f32-p (equal dty "f32"))
            (vf32-p (if f32-p nil (xa-be-a64-fq-vf32-p dty)))

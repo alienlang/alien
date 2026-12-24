@@ -1252,6 +1252,13 @@
               (xa-be-a64-e4 'add-i 31 31 32)
               (xa-be-a64-v-put dst rd fr))))))))
 
+;; Public bridges for SIMD/ML AArch64 lowering in `src/be/a64/xa_be_a64_p3.aln`.
+(def xa-be-a64-v-src-pub (op scratch lm vm fr dm st) (xa-be-a64-v-src op scratch lm vm fr dm st))
+(def xa-be-a64-v-put-pub (dst r fr st) (xa-be-a64-v-put dst r fr st))
+(def xa-be-a64-v-dst-reg-pub (dst fallback) (xa-be-a64-v-dst-reg dst fallback))
+(def xa-be-a64-emit-v-neon-fma-pub (mn arr d0-xloc op-a op-b op-c lm vm fr dm st)
+  (xa-be-a64-emit-v-neon-fma mn arr d0-xloc op-a op-b op-c lm vm fr dm st))
+
 ;; Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
 ;; c's value: in place when the result shares c's register, else in the result register when it aliases neither
 ;; multiplicand, else in v31. A spilled multiplicand loads into v30; when both are spilled the second borrows a
@@ -1756,7 +1763,7 @@
       (else (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr))))))
 
 ;; Lower `v.*` portable SIMD AIR-L opcodes via O(1) third-byte dispatch.
-(def- xa-be-a64-lower-inst-op-v (st opstr args data-map loc-map vmap fr valtbl d0-ty d0-xloc)
+(def- xa-be-a64-lower-inst-op-v (ins st opstr args data-map loc-map vmap fr valtbl d0-ty d0-xloc)
   (cond
     ((not (xa-be-a64-v-chk-inst opstr args d0-ty valtbl)) st)
     ((xa-s3-v128-air-op-p opstr)
@@ -1809,8 +1816,10 @@
             (if (null mn)
               (xa-be-a64-emit-v-lane-op opstr d0-xloc vty op-a op-b op-c loc-map vmap fr data-map st)
               (xa-be-a64-emit-v-neon-fma mn (xa-be-a64-v-arr-of vty) d0-xloc op-a op-b op-c loc-map vmap fr data-map st))))
-         ((equal opstr "v.f16.widen") (xa-be-a64-emit-vf16-widen d0-xloc args loc-map vmap fr data-map st))
-         ((equal opstr "v.f16.narrow") (xa-be-a64-emit-vf16-narrow d0-xloc args loc-map vmap fr data-map st))
+         ((equal opstr "v.f16.widen")
+          (xa-be-a64-p3-rne-end ins data-map (xa-be-a64-emit-vf16-widen d0-xloc args loc-map vmap fr data-map (xa-be-a64-p3-rne-begin ins data-map st))))
+         ((equal opstr "v.f16.narrow")
+          (xa-be-a64-p3-rne-end ins data-map (xa-be-a64-emit-vf16-narrow d0-xloc args loc-map vmap fr data-map (xa-be-a64-p3-rne-begin ins data-map st))))
          (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
       (117 ;; 'u': v.umin, v.umax, v.uadd.sat, v.usub.sat, v.umulhs
        (cond
@@ -1868,25 +1877,23 @@
   (let ((args (xa-air-inst-args ins))
         (dsts (xa-air-inst-dsts ins)))
     (case c0
-      (108 ;; 'l': low-level ops
+      ((108 118) ;; low-level or SIMD ops
        (let* ((data-map (at ctx 1)) (loc-map (at ctx 2)) (vmap (at ctx 3)) (fr (at ctx 4))
               (valtbl (xa-air-fn-valtbl air-fn))
               (has-d0 (pairp dsts)) (d0 (if has-d0 (car dsts) nil))
               (d0-ty (if has-d0 (xa-air-v-param-type d0) "val"))
               (d0-xloc (if has-d0 (xa-be-a64-vreg-loc (xa-air-v-dst-name d0) loc-map vmap fr) nil)))
-         (xa-be-a64-lower-inst-op-low ins ipos ctx st opstr args dsts data-map loc-map vmap fr valtbl d0 d0-ty d0-xloc)))
+         (cond
+           ((xa-be-a64-p3-op-p opstr air-fn)
+            (xa-be-a64-p3-emit-inst ins opstr d0-xloc d0-ty args valtbl air-fn loc-map vmap fr data-map st))
+           ((fx= c0 118) (xa-be-a64-lower-inst-op-v ins st opstr args data-map loc-map vmap fr valtbl d0-ty d0-xloc))
+           (t (xa-be-a64-lower-inst-op-low ins ipos ctx st opstr args dsts data-map loc-map vmap fr valtbl d0 d0-ty d0-xloc)))))
       (99 (xa-be-a64-lower-inst-op-c ins air-fn ctx st opstr args dsts (xa-air-fn-valtbl air-fn)))
       (104 ;; 'h': h.const, h.refine, h.mv.call, h.clo.new, h.arena.*, h.catch.*
        (let ((d0-xloc (if (pairp dsts) (xa-be-a64-vreg-loc (xa-air-v-dst-name (car dsts)) (at ctx 2) (at ctx 3) (at ctx 4)) nil)))
          (if (equal opstr "h.mv.call")
            (xa-be-a64-emit-call-clo-ex dsts args (at ctx 2) (at ctx 3) (at ctx 4) (xa-air-fn-valtbl air-fn) (at ctx 1) (at ctx 8) st)
            (xa-be-a64-lower-inst-op-h ipos ctx st opstr args dsts d0-xloc))))
-      (118 ;; 'v': SIMD ops
-       (let* ((data-map (at ctx 1)) (loc-map (at ctx 2)) (vmap (at ctx 3)) (fr (at ctx 4))
-              (has-d0 (pairp dsts)) (d0 (if has-d0 (car dsts) nil))
-              (d0-ty (if has-d0 (xa-air-v-param-type d0) "val"))
-              (d0-xloc (if has-d0 (xa-be-a64-vreg-loc (xa-air-v-dst-name d0) loc-map vmap fr) nil)))
-         (xa-be-a64-lower-inst-op-v st opstr args data-map loc-map vmap fr (xa-air-fn-valtbl air-fn) d0-ty d0-xloc)))
       (else (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr))))))
 
 ;; True when narrow load destination `d0` is proven zero-ext-only by `ctx[16]` (`xa-be-x64-zext-only-loads`).
@@ -2290,8 +2297,10 @@
          (xa-be-a64-emit-fma d0-xloc d0-ty (nth 0 args) (nth 1 args) (nth 2 args) loc-map vmap fr data-map st))
         ((equal opstr "l.fmsub")
          (xa-be-a64-emit-fma-op t d0-xloc d0-ty (nth 0 args) (nth 1 args) (nth 2 args) loc-map vmap fr data-map st))
-        ((equal opstr "l.f16.widen") (xa-be-a64-emit-f16-widen d0-xloc (car args) loc-map vmap fr data-map st))
-        ((equal opstr "l.f16.narrow") (xa-be-a64-emit-f16-narrow d0-xloc (car args) loc-map vmap fr data-map st))
+        ((equal opstr "l.f16.widen")
+         (xa-be-a64-p3-rne-end ins data-map (xa-be-a64-emit-f16-widen d0-xloc (car args) loc-map vmap fr data-map (xa-be-a64-p3-rne-begin ins data-map st))))
+        ((equal opstr "l.f16.narrow")
+         (xa-be-a64-p3-rne-end ins data-map (xa-be-a64-emit-f16-narrow d0-xloc (car args) loc-map vmap fr data-map (xa-be-a64-p3-rne-begin ins data-map st))))
         ((equal opstr "l.fcmp") (xa-be-a64-emit-fcmp d0-xloc args valtbl loc-map vmap fr data-map st))
         ((or (equal opstr "l.fmin") (equal opstr "l.fmax"))
          (xa-be-a64-emit-fminmax opstr d0-ty d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))

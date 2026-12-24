@@ -97,7 +97,7 @@
     ((equal op "shlx-rrr") 384)
     ((equal op "shrx-rrr") 385)
     ((equal op "sarx-rrr") 386)
-    (t (xa-op-id-str op "|sub-ri:12|sub-rr:24|sub32-rr:280|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|shl32-ri:285|shr32-ri:286|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subss-xx:413|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtss-xx:415|sqrtpd-xx:209|sqrtps-xx:320|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|sti:421|swapgs:424|sysretq:427|str-r:428|"))))
+    (t (xa-op-id-str op "|sub-ri:12|sub-rr:24|sub32-rr:280|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|shl32-ri:285|shr32-ri:286|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subss-xx:413|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtss-xx:415|sqrtpd-xx:209|sqrtps-xx:320|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|sti:421|swapgs:424|sysretq:427|str-r:428|stmxcsr-m:476|"))))
 ;; Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
 (def- xa-op-id-v ((op str)) -> i64
   (let ((id (xa-op-id-str-get op "|vzeroupper:105|vmovupd-ym:106|vmovupd-my:107|vaddpd-yyy:108|vmulpd-yyy:109|vfmadd231pd-yyy:110|vfmadd231sd-xxx:161|vbroadcastsd-ym:111|vextractf128-xyi:112|vpxor-yyy:113|vsubpd-yyy:212|vdivpd-yyy:213|vsqrtpd-yy:214|vfnmadd231sd-xxx:215|vfnmadd231ss-xxx:216|vcvtph2ps-xx:225|vcvtps2ph-xxi:226|"))) (if (fx>= id 0) id (xa-op-id-v2 op))))
@@ -113,10 +113,15 @@
     ((equal op "vpmovsxdq-zy") 361)
     ((equal op "vpmovm2b-zk") 382)
     ((equal op "vpshufb-yyy") 387)
+    ((equal op "vpmaddwd-yyy") 475) ((equal op "vpmaddubsw-yyy") 474)
+    ((equal op "vcvtneps2bf16-xy") 473)
+    ((equal op "vfmadd231pd-xxx") 472)
+    ((equal op "vfmadd231ps-xxx") 471)
+    ((equal op "vpbroadcastd-yx") 470)
     ((equal op "vfmadd132ps-zzz") 409)
     ((equal op "vex-ym-op") 419)
     ((equal op "vbroadcast-yrip") 420)
-    (t (xa-op-id-str op "|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vfmadd132pd-yyy:406|vfmadd132ps-yyy:407|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|vmovupd-zm:291|vmovupd-mz:292|vbroadcastsd-zx:293|vbroadcastsd-zm:294|vmovapd-zz:295|vaddpd-zzz:296|vsubpd-zzz:297|vmulpd-zzz:298|vdivpd-zzz:299|vsqrtpd-zz:300|vminpd-zzz:301|vmaxpd-zzz:302|vfmadd231pd-zzz:303|vfmadd213pd-zzz:304|vfmadd132pd-zzz:408|vextractf64x4-yzi:305|vmovups-zm:306|vmovups-mz:307|vbroadcastss-zx:308|vbroadcastss-zm:309|vaddps-zzz:310|vsubps-zzz:311|vmulps-zzz:312|vdivps-zzz:313|vsqrtps-zz:314|vminps-zzz:315|vmaxps-zzz:316|vfmadd231ps-zzz:317|vfmadd213ps-zzz:318|vsubps-yyy:321|vdivps-yyy:322|vsqrtps-yy:323|vminps-yyy:324|vmaxps-yyy:325|vmovdqu32-zm:326|vmovdqu32-mz:327|vpbroadcastd-zx:328|vpaddd-zzz:329|vpsubd-zzz:330|vpmulld-zzz:331|vpandd-zzz:332|vpord-zzz:333|vpxord-zzz:334|vpminsd-zzz:335|vpmaxsd-zzz:336|vpsrld-zzi:337|vpslld-zzi:338|vmovdqu64-zm:339|vmovdqu64-mz:340|vpbroadcastq-zx:341|vpbroadcastq-zm:342|vpbroadcastq-zr:343|vpbroadcastd-zm:344|vextracti64x4-yzi:345|vpaddq-zzz:346|vpsubq-zzz:347|vpmullq-zzz:348|vpandq-zzz:349|vporq-zzz:350|vpxorq-zzz:351|vpminsq-zzz:352|vpmaxsq-zzz:353|vpsrlq-zzi:354|vpsllq-zzi:355|vpsraq-zzi:356|vpsrad-zzi:357|vpminsd-yyy:358|vpmaxsd-yyy:359|vpsrad-yyi:360|vpaddb-yyy:366|vpsubb-yyy:367|vpminub-yyy:368|vpmaxub-yyy:369|vpsadbw-yyy:370|vpbroadcastb-zx:371|vpbroadcastb-zr:372|vpbroadcastb-zm:373|vpaddb-zzz:374|vpsubb-zzz:375|vpminub-zzz:376|vpmaxub-zzz:377|vpsadbw-zzz:378|vpcmpeqb-kzz:379|vpcmpgtb-kzz:380|vpmovb2m-kz:381|"))))
+    (t (xa-op-id-str op "|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vfmadd132pd-yyy:406|vfmadd132ps-yyy:407|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|vmovupd-zm:291|vmovupd-mz:292|vbroadcastsd-zx:293|vbroadcastsd-zm:294|vmovapd-zz:295|vaddpd-zzz:296|vsubpd-zzz:297|vmulpd-zzz:298|vdivpd-zzz:299|vsqrtpd-zz:300|vminpd-zzz:301|vmaxpd-zzz:302|vfmadd231pd-zzz:303|vfmadd213pd-zzz:304|vfmadd132pd-zzz:408|vextractf64x4-yzi:305|vmovups-zm:306|vmovups-mz:307|vbroadcastss-zx:308|vbroadcastss-zm:309|vaddps-zzz:310|vsubps-zzz:311|vmulps-zzz:312|vdivps-zzz:313|vsqrtps-zz:314|vminps-zzz:315|vmaxps-zzz:316|vfmadd231ps-zzz:317|vfmadd213ps-zzz:318|vsubps-yyy:321|vdivps-yyy:322|vsqrtps-yy:323|vminps-yyy:324|vmaxps-yyy:325|vmovdqu32-zm:326|vmovdqu32-mz:327|vpbroadcastd-zx:328|vpaddd-zzz:329|vpsubd-zzz:330|vpmulld-zzz:331|vpandd-zzz:332|vpord-zzz:333|vpxord-zzz:334|vpminsd-zzz:335|vpmaxsd-zzz:336|vpsrld-zzi:337|vpslld-zzi:338|vmovdqu64-zm:339|vmovdqu64-mz:340|vpbroadcastq-zx:341|vpbroadcastq-zm:342|vpbroadcastq-zr:343|vpbroadcastd-zm:344|vextracti64x4-yzi:345|vpaddq-zzz:346|vpsubq-zzz:347|vpmullq-zzz:348|vpandq-zzz:349|vporq-zzz:350|vpxorq-zzz:351|vpminsq-zzz:352|vpmaxsq-zzz:353|vpsrlq-zzi:354|vpsllq-zzi:355|vpsraq-zzi:356|vpsrad-zzi:357|vpminsd-yyy:358|vpmaxsd-yyy:359|vpsrad-yyi:360|vpaddb-yyy:366|vpsubb-yyy:367|vpminub-yyy:368|vpmaxub-yyy:369|vpsadbw-yyy:370|vpbroadcastb-zx:371|vpbroadcastb-zr:372|vpbroadcastb-zm:373|vpaddb-zzz:374|vpsubb-zzz:375|vpminub-zzz:376|vpmaxub-zzz:377|vpsadbw-zzz:378|vpcmpeqb-kzz:379|vpcmpgtb-kzz:380|vpmovb2m-kz:381|vpdpbusd-xxx:455|vpdpbusd-yyy:456|vpdpbusd-zzz:457|vdpbf16ps-xxx:458|vdpbf16ps-yyy:459|vdpbf16ps-zzz:460|vpsllvd-yyy:461|vpsrlvd-yyy:462|vpsravd-yyy:463|vcvtph2ps-yx:464|vcvtps2ph-xyi:465|vpaddusb-yyy:466|vpsubusb-yyy:467|vpaddusb-zzz:468|vpsubusb-zzz:469|"))))
 ;; Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode.
 (def xa-op-id (op) -> i64
   (cond
@@ -130,7 +135,7 @@
        (106 (xa-op-id-str op "|jcc:5|jcc-s:6|jmp:7|jmp-s:8|jmp-r:60|"))
        ;; Keep the highest opcode ID as an explicit `((equal op "...") N)` clause for `sde-extract-x64-max-opcode`.
        (107 (cond ((equal op "kmovq-rk") 383) (t (xa-op-id-bad op))))
-       (108 (cond ((equal op "lea32-rm") 288)
+       (108 (cond ((equal op "lea32-rm") 288) ((equal op "ldmxcsr-m") 477)
                   ((equal op "lock-cmpxchg-mr16") 446)
                   (t (xa-op-id-str op "|label:0|lea-rm:14|lea-rip:15|lea-sib:148|lea32-sib:287|lock-xadd-mr:72|lock-xchg-mr:73|lock-cmpxchg-mr:74|lock-xadd-mr32:146|lock-cmpxchg-mr32:147|ltr-r:429|lidt-m:430|lgdt-m:431|lock-xadd-mr8:440|lock-xadd-mr16:441|lock-xchg-mr8:442|lock-xchg-mr16:443|lock-xchg-mr32:444|lock-cmpxchg-mr8:445|"))))
        (109 (xa-op-id-m op)) (110 (cond ((equal op "neg-r") 61) ((equal op "not-r") 62) (t (xa-op-id-bad op))))
@@ -717,7 +722,7 @@
       (cond
         ((null ent) (cons 1 lbl)) ((fx= (car ent) 2) (if isjmp (cons 2 t) (cons 1 lbl)))
         (t
-         (let ((dst (cdr ent))) (if (equal dst lbl) (cons 1 lbl) (xa-o2-resolve-lbl dst ftbl (fx- hops 1) isjmp))))))))
+         (let ((dst (cdr ent))) (if (or (equal dst lbl) (and (not isjmp) (xa-o2-ext-fn-lbl-p dst))) (cons 1 lbl) (xa-o2-resolve-lbl dst ftbl (fx- hops 1) isjmp))))))))
 ;; Rewrite jmp/jcc targets through the O2 jump-threading table (converting jmp-to-ret into ret).
 (def- xa-o2-thread-inst (ins ftbl)
   (if (null ftbl) ins
@@ -799,7 +804,7 @@
         198 199 200 201 202 203 204 205 206 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226
         249 250 251 252 253 254 255 256 257 258 259 262 264 265 268 269 270 273 274 275 276 277 278 289 290
         291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325
-        326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 387 388 390 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 419 420 447 448 449 450 451 452 453 454)
+        326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 387 388 390 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 419 420 476 477 455 456 457 458 459 460 461 462 463 464 465 466 467 468 469 470 471 472 473 474 475 447 448 449 450 451 452 453 454)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 245 246 247
         56 57 58 61 62 67 69 70 77 78 189 80 84 93 120 132 135 137 183 138 207 139 141 143 148 163 177 260 261 266 271 272
@@ -1215,7 +1220,7 @@
       239 240 241 242 249 250 251 252 253 254 255 256 257 258 262 264 265 268 269 270 273 274 275 276 277 278 289 290
       291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325
       326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361
-      362 363 364 365 366 367 368 369 370 371 373 374 375 376 377 378 379 380 381 382 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 420 447 448 449 450 451 452 453 454)
+      362 363 364 365 366 367 368 369 370 371 373 374 375 376 377 378 379 380 381 382 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 420 476 477 455 456 457 458 459 460 461 462 463 464 465 466 467 468 469 470 471 472 473 474 475 447 448 449 450 451 452 453 454)
      nil)
     ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439) (xa-gcd-regpos-p3 op))
     (else 'unk)))
@@ -1834,6 +1839,7 @@
     (cond ((fx< op 70) (xa-gas-inst-low op ins)) ((fx< op 120) (xa-gas-inst-mid op ins))
           ((and (fx>= op 279) (fx<= op 288)) (xa-gas-alu32 op ins))
           ((or (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 321) (fx<= op 383)) (fx= op 408) (fx= op 409)) (xa-gas-evex-zmm op ins))
+          ((xa-p3-x64-op-p op) (xa-p3-gas-inst op ins))
           ((or (and (fx>= op 249) (fx<= op 260)) (fx= op 264) (fx= op 265) (and (fx>= op 268) (fx<= op 278)) (fx= op 387) (and (fx>= op 393) (fx<= op 404))) (xa-gas-avx2-int op ins)) (t (xa-gas-inst-high op ins)))))
 ;; Render a register-to-register sign-extension (8/16/32 -> 64) in Intel-syntax GAS.
 (def- xa-gas-movsx-rr (wty rd rs)
@@ -2431,11 +2437,11 @@
        (cond ((or (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
       ((41 43 45 188 190 248 389) (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read 'none))
       ((81 95 97 106 111 114 121 126 127 134 171 291 294 306 309 326 339 342 344) (if (fx= (nth 2 ins) 11) 'read 'none))
-      ((96 98 107 115 122 128 151 292 307 327 340) (if (fx= (nth 1 ins) 11) 'read 'none))
+      ((96 98 107 115 122 128 151 292 307 327 340 476 477) (if (fx= (nth 1 ins) 11) 'read 'none))
       ((86 87 88 89 90 91 94 99 100 101 102 108 109 110 112 113 116 117 118 119 152 168 184 185 192 193 195 199 200
            201 202 203 204 205 206 212 213 214 289 290 293 295 296 297 298 299 300 301 302 303 304 305 308 310 311 312
            313 314 315 316 317 318 319 320 321 322 323 324 325 328 329 330 331 332 333 334 335 336 337 338 341 345 346
-           347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454) 'none)
+           347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 455 456 457 458 459 460 461 462 463 464 465 466 467 468 469 470 471 472 473 474 475 447 448 449 450 451 452 453 454) 'none)
       (419 (if (xa-op419-uses-gpr-p ins 11) 'read 'none))
       (else 'read))))
 ;; Return `59`/`57` when `ins` + `rest` (skipping `xdbg_*`) is a candidate `(16 11 lbl) (22 a b)` pair (`lbl` not `rt_has_*`).
@@ -2662,7 +2668,7 @@
       ((0 50 51 75 105 150 191 267 86 87 88 89 90 91 94 99 100 101 102 108 109 110 112 113 116 117 118 119 152 168 184
           185 192 193 195 199 200 201 202 203 204 205 206 212 213 214 289 290 293 295 296 297 298 299 300 301 302 303
           304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 328 329 330 331 332 333 334 335
-          336 337 338 341 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 420 447 448 449 450 451 452 453 454)
+          336 337 338 341 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 420 455 456 457 458 459 460 461 462 463 464 465 466 467 468 469 470 471 472 473 474 475 447 448 449 450 451 452 453 454)
        0)
       (419 (xa-op419-gpr-mask ins))
       (20 1048592)
@@ -2679,7 +2685,7 @@
       ((63 64) (fxor 4295294977 (fxshl 1 (nth 1 ins))))
       ((65 66) (fxor 4295294981 (fxshl 1 (nth 1 ins))))
       ((57 58 67) (fxor 2 (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (fx+ 16 (nth 1 ins))))))
-      ((34 35 36 62 137 138 141 142 183 207 285 286 96 98 107 115 122 128 151 292 307 327 340) (fxshl 1 (nth 1 ins)))
+      ((34 35 36 62 137 138 141 142 183 207 285 286 96 98 107 115 122 128 151 292 307 327 340 476 477) (fxshl 1 (nth 1 ins)))
       ((17 71 79 92 259 343 81 95 97 106 111 114 121 126 127 134 171 291 294 306 309 326 339 342 344) (fxshl 1 (nth 2 ins)))
       (140 (fxor 8589934592 (fxshl 1 (nth 2 ins))))
       ((22 23 24 25 26 28 279 280 281 282 388 391) (fxor 4294967296 (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins)))))

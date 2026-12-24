@@ -1208,8 +1208,9 @@
                                     (cons (nth 2 c) bad)))))))
 
 ;; Failing check labels of the W13-0 op table, fact schema, reserved parser clauses and verifier typing, onto `bad`.
+;; `v.f16.narrow` takes one 256-bit operand or two 128-bit ones.
 (def xa-w13-st-air-checks (bad)
-  (let* ((ops (list (cons "v.sdot" 3) (cons "v.f16.widen" 2) (cons "v.f16.narrow" 2) (cons "l.f16.widen" 1)
+  (let* ((ops (list (cons "v.sdot" 3) (cons "v.f16.widen" 2) (cons "v.f16.narrow" 1) (cons "l.f16.widen" 1)
                     (cons "l.f16.narrow" 1)))
          (b0 (if (xa-w13-st-ops-ok-p ops) bad (cons 'op-table bad)))
          (good (list (list "len-lin" 3) (list "len-lin" -4 (list 2 "n") (list 1 "m")) (list "shape" "pt")))
@@ -1230,7 +1231,7 @@
          (p3 (xa-air-parse-str (xa-w13-st-src 3))))
     (if (and (car p3) (not (car (xa-air-verify-mod-opts (cdr p3) t)))) b5 (cons 'sdot-typing b5))))
 
-;; True when every reserved op of `ops` has its op-table arity.
+;; True when every reserved op of `ops` has its op-table minimum arity.
 (def xa-w13-st-ops-ok-p (ops)
   (cond
     ((null ops) t)

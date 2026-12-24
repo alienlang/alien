@@ -1154,7 +1154,7 @@
                                      (and (fx>= (len fname) 6) (string-eq-at fname 0 "xa_rt_")))))))
          (sttr-m (if (and has-tr-p (xa-air-v-has-attr-p fattrs "loop-opt"))
                    (xa-be-x64-store-only-truncs air-l-fn ra-res loc-map vmap t 16 17) nil))
-         (ctx (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m splan-m (car jres) epi-info cmod1 no-tc-p
+         (ctx (vec fn-lbl-map (xa-be-a64-p3-cache-dm air-l-fn loc-map data-map) loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m splan-m (car jres) epi-info cmod1 no-tc-p
                    ev-p zext-m mem16-p sttr-m vw-ok-p))
          (st0 (list nil nil (xa-dws-x64-reset (cdr epi-r))))
          (st1 (xa-be-a64-emit-prologue-opts fn-lbl entry-aliases noguard-p fr st0))
@@ -2812,20 +2812,21 @@
 (def- xa-be-a64-fq-defq-insts (insts (i i64) (n i64) (bid i64) sqm snnm loads rhit esc)
   (if (fx>= i n) (list loads rhit esc)
     (let* ((ins (vec-ref insts i))
+           (fpc-p (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "fp-ctrl"))
            (ds (xa-air-inst-dsts ins))
            (d0 (if (and (pairp ds) (null (cdr ds))) (car ds) nil))
            (dty (if (null d0) nil (xa-air-v-param-type d0)))
            (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
            (args (xa-air-inst-args ins))
-           (ld1 (if (and (equal dty "f32") (or (equal op "l.load") (equal op "l.loadx")) (not (has sqm (nth 0 d0))))
+           (ld1 (if (and (not fpc-p) (equal dty "f32") (or (equal op "l.load") (equal op "l.loadx")) (not (has sqm (nth 0 d0))))
                   (put loads (nth 0 d0) bid) loads))
-           (rh1 (if (and (equal dty "f32") (xa-be-a64-fq-sf32-bin-p op) (fx= (xa-list-len args) 2)
+           (rh1 (if (and (not fpc-p) (equal dty "f32") (xa-be-a64-fq-sf32-bin-p op) (fx= (xa-list-len args) 2)
                          (not (xa-be-a64-fq-op-quiet-p (nth 1 args) sqm))
                          (not (xa-be-a64-fq-op-quiet-p (nth 0 args) snnm))
                          (pairp (nth 1 args)) (eq (xa-air-v-op-tag (nth 1 args)) 'var)
                          (let ((lb (get ld1 (nth 1 (nth 1 args))))) (and (not (null lb)) (fx= lb bid))))
                   (put rhit (nth 1 (nth 1 args)) t) rhit))
-           (es1 (if (xa-be-a64-fq-qinsens-op-p op) esc (xa-be-a64-fq-mark-vars args esc))))
+           (es1 (if (and (not fpc-p) (xa-be-a64-fq-qinsens-op-p op)) esc (xa-be-a64-fq-mark-vars args esc))))
       (xa-be-a64-fq-defq-insts insts (fx+ i 1) n bid sqm snnm ld1 rh1 es1))))
 
 ;; Record terminator block-param edges `(param -> args)` and mark non-edge terminator uses as escaping.

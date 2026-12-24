@@ -1,0 +1,365 @@
+;;; src/be/wasm/xa_be_wasm_simd.aln -- SIMD/ML freestanding Wasm32 SIMD128 & Relaxed SIMD lowering:
+;;; v.rmadd (mul+add or f32x4/f64x2.relaxed_madd), v.rsdot (exact sdot or i32x4.relaxed_dot_i8x16_i7x16_add_s),
+;;; exact v.sdot/v.udot/v.usdot, Wasm32 pair-first v.bfdot, immediate & variable i32x4 shifts,
+;;; and zero-import inline IEEE-754 RNE f16 & bf16 scalar/vector conversions. Stage-0 compliant.
+
+;;; ============================================================================
+;;; 1. Low-Level Wasm32 Inline Helpers (DAZ/FTZ, f16/bf16 RNE)
+;;; ============================================================================
+
+;; Scratch locals in reverse order (`ta..td`, `pc`, `sp`, `tf64/b`, `tf32/b`, `sp-save`, `tv0/1`, `ti0/1`); renumbering prunes unused locals.
+(def xa-fs-wasm-scratch-vts (lrev)
+  (xa-append-fast '(127 127 123 123 127 125 125 124 124 127 127 126 126 126 126) lrev))
+
+;; Parameter names stable for copy aliasing at entry.
+(def xa-fs-wasm-param-set (ps m) (if (null ps) m (xa-fs-wasm-param-set (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
+
+;; True when AIR-L op `op` is handled by `xa-fs-wasm-p3-emit-inst`.
+(def xa-fs-wasm-p3-op-p (op) -> bool
+  (xa-set-has op
+    " l.f16.widen l.f16.narrow l.bf16.widen l.bf16.narrow v.rmadd v.sdot v.udot v.usdot v.rsdot v.bfdot v.shl v.shr v.sar v.shl.v v.shr.v v.sar.v v.f16.widen v.f16.narrow v.bf16.narrow "))
+
+;; Flush subnormal f32 bits on top of stack (`i32` -> `i32`, preserving sign bit `-0.0`), using `i32` scratch `ti0`.
+;; Stack in: [bits:i32]. Stack out: [flushed_bits:i32].
+(def- xa-fs-wasm-p3-ftz32 (ti0 acc)
+  (->> acc
+    (xa-fs-wasm-ltee-pub ti0)
+    (xa-obj-wasm-i32-const -2147483648)
+    (xa-obj-wasm-op 113) ;; bits & 0x80000000 (signed zero)
+    (xa-fs-wasm-lget-pub ti0)
+    (xa-fs-wasm-lget-pub ti0)
+    (xa-obj-wasm-i32-const 2139095040)
+    (xa-obj-wasm-op 113) ;; bits & 0x7F800000
+    (xa-obj-wasm-op 69)  ;; i32.eqz -> 1 if exp == 0 (subnormal or zero)
+    xa-obj-wasm-select)) ;; if eqz then (bits & 0x80000000) else bits
+
+;; Inline pure-Wasm IEEE binary16 (in `i32` local `ti0`) -> binary32 `i32` bits on stack, using `i32` scratch `ti1`.
+(def- xa-fs-wasm-p3-f16-widen-i32 (ti0 ti1 acc)
+  ;; ti0 holds u16 & 0xFFFF.
+  ;; sign32 = (ti0 & 0x8000) << 16
+  ;; exp16 = (ti0 >> 10) & 31; mant16 = ti0 & 1023
+  (->> acc
+    (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 65535) (xa-obj-wasm-op 113) (xa-fs-wasm-lset-pub ti0)
+    ;; ti1 = exp16
+    (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 10) (xa-obj-wasm-op 118) (xa-obj-wasm-i32-const 31) (xa-obj-wasm-op 113)
+    (xa-fs-wasm-ltee-pub ti1)
+    (xa-obj-wasm-op 69) ;; exp16 == 0?
+    (xa-obj-wasm-if 127)
+      ;; exp == 0: zero or subnormal
+      (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 1023) (xa-obj-wasm-op 113) (xa-fs-wasm-ltee-pub ti1)
+      (xa-obj-wasm-op 69)
+      (xa-obj-wasm-if 127)
+        ;; signed zero: (ti0 & 0x8000) << 16
+        (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 32768) (xa-obj-wasm-op 113) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 116)
+      xa-obj-wasm-else
+        ;; subnormal: k = 31 - clz(mant16) in 0..9; exp32 = (103 + k) << 23; mant32 = (mant16 << (23 - k)) & 0x7FFFFF
+        (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 32768) (xa-obj-wasm-op 113) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 116)
+        (xa-obj-wasm-i32-const 134) (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-op 103) (xa-obj-wasm-op 107) ;; 103 + (31 - clz) = 134 - clz
+        (xa-obj-wasm-i32-const 23) (xa-obj-wasm-op 116)
+        (xa-obj-wasm-op 114)
+        (xa-fs-wasm-lget-pub ti1)
+        (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-op 103) (xa-obj-wasm-i32-const 8) (xa-obj-wasm-op 107) ;; 23 - (31 - clz) = clz - 8
+        (xa-obj-wasm-op 116) (xa-obj-wasm-i32-const 8388607) (xa-obj-wasm-op 113)
+        (xa-obj-wasm-op 114)
+      xa-obj-wasm-end
+    xa-obj-wasm-else
+      (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-i32-const 31) (xa-obj-wasm-op 70) ;; exp16 == 31?
+      (xa-obj-wasm-if 127)
+        ;; Inf or NaN
+        (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 1023) (xa-obj-wasm-op 113) (xa-fs-wasm-ltee-pub ti1)
+        (xa-obj-wasm-op 69)
+        (xa-obj-wasm-if 127)
+          ;; Inf: sign32 | 0x7F800000
+          (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 32768) (xa-obj-wasm-op 113) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 116)
+          (xa-obj-wasm-i32-const 2139095040) (xa-obj-wasm-op 114)
+        xa-obj-wasm-else
+          ;; NaN: sign32 | 0x7FC00000 | (mant16 << 13)
+          (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 32768) (xa-obj-wasm-op 113) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 116)
+          (xa-obj-wasm-i32-const 2143289344) (xa-obj-wasm-op 114)
+          (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-i32-const 13) (xa-obj-wasm-op 116) (xa-obj-wasm-op 114)
+        xa-obj-wasm-end
+      xa-obj-wasm-else
+        ;; Normal: sign32 | ((exp16 + 112) << 23) | ((ti0 & 1023) << 13)
+        (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 32768) (xa-obj-wasm-op 113) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 116)
+        (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-i32-const 112) (xa-obj-wasm-op 106) (xa-obj-wasm-i32-const 23) (xa-obj-wasm-op 116)
+        (xa-obj-wasm-op 114)
+        (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 1023) (xa-obj-wasm-op 113) (xa-obj-wasm-i32-const 13) (xa-obj-wasm-op 116)
+        (xa-obj-wasm-op 114)
+      xa-obj-wasm-end
+    xa-obj-wasm-end))
+
+;; Inline pure-Wasm IEEE binary32 bits (in `i32` local `ti0`) -> binary16 RNE `i32` bits on stack, using `ti1`, `ta` (i64).
+(def- xa-fs-wasm-p3-f16-narrow-i32 (ti0 ti1 ta acc)
+  ;; ti1 = abs32 = ti0 & 0x7FFFFFFF; sign16 = (ti0 >> 16) & 0x8000 (computed from ti0)
+  (->> acc
+    (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 2147483647) (xa-obj-wasm-op 113) (xa-fs-wasm-ltee-pub ti1)
+    (xa-obj-wasm-i32-const 2139095040) (xa-obj-wasm-op 75) ;; i32.gt_u -> NaN
+    (xa-obj-wasm-if 127)
+      (xa-obj-wasm-i32-const 32256) ;; canonical positive qNaN 0x7E00
+    xa-obj-wasm-else
+      (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-i32-const 1199566848) (xa-obj-wasm-op 79) ;; >= 65520.0 -> Inf
+      (xa-obj-wasm-if 127)
+        (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 118) (xa-obj-wasm-i32-const 32768) (xa-obj-wasm-op 113)
+        (xa-obj-wasm-i32-const 31744) (xa-obj-wasm-op 114)
+      xa-obj-wasm-else
+        (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-i32-const 947912704) (xa-obj-wasm-op 73) ;; < 2^-14 -> subnormal/zero
+        (xa-obj-wasm-if 127)
+          (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-i32-const 855638016) (xa-obj-wasm-op 73) ;; < 2^-25 -> signed zero
+          (xa-obj-wasm-if 127)
+            (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 118) (xa-obj-wasm-i32-const 32768) (xa-obj-wasm-op 113)
+          xa-obj-wasm-else
+            ;; Subnormal RNE in i64 (`ta`): shift = 126 - (ti1 >> 23); sig = (ti1 & 0x7FFFFF) | 0x800000
+            ;; store shift in ti0's low bits? Keep sign16 in ta!
+            (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 118) (xa-obj-wasm-i32-const 32768) (xa-obj-wasm-op 113)
+            ;; ti0 = shift (14..24)
+            (xa-obj-wasm-i32-const 126) (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-i32-const 23) (xa-obj-wasm-op 118) (xa-obj-wasm-op 107)
+            (xa-fs-wasm-lset-pub ti0)
+            ;; ti1 = sig
+            (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-i32-const 8388607) (xa-obj-wasm-op 113) (xa-obj-wasm-i32-const 8388608) (xa-obj-wasm-op 114)
+            (xa-fs-wasm-ltee-pub ti1)
+            ;; + ((1 << (shift - 1)) - 1) + ((sig >> shift) & 1)
+            (xa-obj-wasm-i32-const 1) (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 1) (xa-obj-wasm-op 107) (xa-obj-wasm-op 116)
+            (xa-obj-wasm-i32-const 1) (xa-obj-wasm-op 107)
+            (xa-obj-wasm-op 106)
+            (xa-fs-wasm-lget-pub ti1) (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-op 118) (xa-obj-wasm-i32-const 1) (xa-obj-wasm-op 113)
+            (xa-obj-wasm-op 106)
+            (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-op 118)
+            (xa-obj-wasm-op 114) ;; OR with sign16 already on stack!
+          xa-obj-wasm-end
+        xa-obj-wasm-else
+          ;; Normal RNE: sign16 | (((abs - 0x38000000) + 0xFFF + ((abs >> 13) & 1)) >> 13)
+          (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 118) (xa-obj-wasm-i32-const 32768) (xa-obj-wasm-op 113)
+          (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-i32-const 939524096) (xa-obj-wasm-op 107)
+          (xa-obj-wasm-i32-const 4095) (xa-obj-wasm-op 106)
+          (xa-fs-wasm-lget-pub ti1) (xa-obj-wasm-i32-const 13) (xa-obj-wasm-op 118) (xa-obj-wasm-i32-const 1) (xa-obj-wasm-op 113)
+          (xa-obj-wasm-op 106)
+          (xa-obj-wasm-i32-const 13) (xa-obj-wasm-op 118)
+          (xa-obj-wasm-op 114)
+        xa-obj-wasm-end
+      xa-obj-wasm-end
+    xa-obj-wasm-end))
+
+;; Inline pure-Wasm RNE `f32` bits (in `ti0`) -> `bf16` u16 `i32` on stack.
+(def- xa-fs-wasm-p3-bf16-narrow-i32 (ti0 acc)
+  (->> acc
+    (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 2147483647) (xa-obj-wasm-op 113)
+    (xa-obj-wasm-i32-const 2139095040) (xa-obj-wasm-op 75)
+    (xa-obj-wasm-if 127)
+      (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 118) (xa-obj-wasm-i32-const 64) (xa-obj-wasm-op 114)
+    xa-obj-wasm-else
+      (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 32767) (xa-obj-wasm-op 106)
+      (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 118) (xa-obj-wasm-i32-const 1) (xa-obj-wasm-op 113)
+      (xa-obj-wasm-op 106)
+      (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 118)
+    xa-obj-wasm-end))
+
+;;; ============================================================================
+;;; 2. Exact 8-Bit Dot Products, Relaxed-MADD, Relaxed-SDOT & Wasm32 BF16-Dot
+;;; ============================================================================
+
+;; Emit exact SIMD128 8-bit dot (`a-signed`, `b-signed` bools): `acc + sum_{k=0..3} a[4i+k]*b[4i+k] mod 2^32`.
+(def- xa-fs-wasm-p3-emit-dot-exact (a-signed b-signed acc-op a-op b-op d0 fx acc)
+  (let* ((tv0 (get fx "tv0")) (tv1 (get fx "tv1"))
+         (ex-al (if a-signed 135 137)) (ex-ah (if a-signed 136 138))
+         (ex-bl (if b-signed 135 137)) (ex-bh (if b-signed 136 138)))
+    (->> acc
+      ;; tv0 = lo = i32x4.dot_i16x8_s(extend_low(a), extend_low(b))
+      (xa-fs-wasm-push-op-pub a-op 123 fx) (xa-obj-wasm-simd ex-al)
+      (xa-fs-wasm-push-op-pub b-op 123 fx) (xa-obj-wasm-simd ex-bl)
+      (xa-obj-wasm-simd 186) (xa-fs-wasm-lset-pub tv0)
+      ;; tv1 = hi = i32x4.dot_i16x8_s(extend_high(a), extend_high(b))
+      (xa-fs-wasm-push-op-pub a-op 123 fx) (xa-obj-wasm-simd ex-ah)
+      (xa-fs-wasm-push-op-pub b-op 123 fx) (xa-obj-wasm-simd ex-bh)
+      (xa-obj-wasm-simd 186) (xa-fs-wasm-lset-pub tv1)
+      ;; ev = shuffle(lo, hi, [0..3, 8..11, 16..19, 24..27])
+      (xa-fs-wasm-lget-pub tv0) (xa-fs-wasm-lget-pub tv1)
+      (xa-obj-wasm-simd-bytes 13 '(0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27))
+      ;; od = shuffle(lo, hi, [4..7, 12..15, 20..23, 28..31])
+      (xa-fs-wasm-lget-pub tv0) (xa-fs-wasm-lget-pub tv1)
+      (xa-obj-wasm-simd-bytes 13 '(4 5 6 7 12 13 14 15 20 21 22 23 28 29 30 31))
+      ;; sum = i32x4.add(ev, od)
+      (xa-obj-wasm-simd 174)
+      ;; res = i32x4.add(acc, sum)
+      (xa-fs-wasm-push-op-pub acc-op 123 fx) (xa-obj-wasm-simd 174)
+      (xa-fs-wasm-set-dst-pub d0 123 fx))))
+
+;; Loop over 4 lanes of Wasm32 `v.bfdot`: `acc[i] + (f32(a[2i])*f32(b[2i]) + f32(a[2i+1])*f32(b[2i+1]))` with signed-zero subnormal flush.
+(def- xa-fs-wasm-p3-bfdot-lanes (i acc-op a-op b-op ti0 tf32 fx acc)
+  (if (fx>= i 4)
+    acc
+    (let ((lo (fx* i 2)) (hi (fx+ (fx* i 2) 1)))
+      (xa-fs-wasm-p3-bfdot-lanes (fx+ i 1) acc-op a-op b-op ti0 tf32 fx
+        (->> acc
+          ;; Stack has accumulator v128 on top; replace lane i with computed f32
+          ;; acc_i (DAZ) -> tf32
+          (xa-fs-wasm-push-op-pub acc-op 123 fx) (xa-obj-wasm-simd-lane 31 i)
+          (xa-obj-wasm-op 188) (xa-fs-wasm-p3-ftz32 ti0) (xa-obj-wasm-op 190)
+          ;; p0 = FTZ(DAZ(a[lo]) * DAZ(b[lo]))
+          (xa-fs-wasm-push-op-pub a-op 123 fx) (xa-obj-wasm-simd-lane 25 lo) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 116)
+          (xa-fs-wasm-p3-ftz32 ti0) (xa-obj-wasm-op 190)
+          (xa-fs-wasm-push-op-pub b-op 123 fx) (xa-obj-wasm-simd-lane 25 lo) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 116)
+          (xa-fs-wasm-p3-ftz32 ti0) (xa-obj-wasm-op 190)
+          (xa-obj-wasm-op 148) (xa-obj-wasm-op 188) (xa-fs-wasm-p3-ftz32 ti0) (xa-obj-wasm-op 190)
+          ;; p1 = FTZ(DAZ(a[hi]) * DAZ(b[hi]))
+          (xa-fs-wasm-push-op-pub a-op 123 fx) (xa-obj-wasm-simd-lane 25 hi) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 116)
+          (xa-fs-wasm-p3-ftz32 ti0) (xa-obj-wasm-op 190)
+          (xa-fs-wasm-push-op-pub b-op 123 fx) (xa-obj-wasm-simd-lane 25 hi) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 116)
+          (xa-fs-wasm-p3-ftz32 ti0) (xa-obj-wasm-op 190)
+          (xa-obj-wasm-op 148) (xa-obj-wasm-op 188) (xa-fs-wasm-p3-ftz32 ti0) (xa-obj-wasm-op 190)
+          ;; pair = FTZ(p0 + p1)
+          (xa-obj-wasm-op 146) (xa-obj-wasm-op 188) (xa-fs-wasm-p3-ftz32 ti0) (xa-obj-wasm-op 190)
+          ;; res = FTZ(acc_i + pair)
+          (xa-obj-wasm-op 146) (xa-obj-wasm-op 188) (xa-fs-wasm-p3-ftz32 ti0) (xa-obj-wasm-op 190)
+          (xa-obj-wasm-simd-lane 32 i))))))
+
+;; Stage-0 helper for `v.shl.v`/`v.shr.v`/`v.sar.v` matching AVX2 unsigned-count semantics (`c >= 32 -> 0 / sign`).
+(def- xa-fs-wasm-p3-vshift-loop (op i v-op c-op ti0 ti1 fx acc)
+  (if (fx>= i 4)
+    acc
+    (let* ((shl-p (equal op "v.shl.v")) (sar-p (equal op "v.sar.v"))
+           (a0 (->> acc
+                 (xa-fs-wasm-push-op-pub v-op 123 fx) (xa-obj-wasm-simd-lane 27 i) (xa-fs-wasm-lset-pub ti0)
+                 (xa-fs-wasm-push-op-pub c-op 123 fx) (xa-obj-wasm-simd-lane 27 i) (xa-fs-wasm-ltee-pub ti1)
+                 (xa-obj-wasm-i32-const 32) (xa-obj-wasm-op 79)
+                 (xa-obj-wasm-if 127)))
+           (a1 (if sar-p
+                 (->> a0 (xa-fs-wasm-lget-pub ti0) (xa-obj-wasm-i32-const 31) (xa-obj-wasm-op 117))
+                 (xa-obj-wasm-i32-const 0 a0)))
+           (a2 (->> a1
+                 xa-obj-wasm-else
+                 (xa-fs-wasm-lget-pub ti0) (xa-fs-wasm-lget-pub ti1)
+                 (xa-obj-wasm-op (cond (shl-p 116) (sar-p 117) (t 118)))
+                 xa-obj-wasm-end
+                 (xa-obj-wasm-simd-lane 28 i))))
+      (xa-fs-wasm-p3-vshift-loop op (fx+ i 1) v-op c-op ti0 ti1 fx a2))))
+
+;; Loop over 4 lanes widening `i16x8` half `base-lane..base-lane+3` -> `f32x4`.
+(def- xa-fs-wasm-p3-vf16-widen-loop (i base-lane src ti0 ti1 fx acc)
+  (if (fx>= i 4)
+    acc
+    (xa-fs-wasm-p3-vf16-widen-loop (fx+ i 1) base-lane src ti0 ti1 fx
+      (->> acc
+        (xa-fs-wasm-push-op-pub src 123 fx)
+        (xa-obj-wasm-simd-lane 25 (fx+ base-lane i))
+        (xa-fs-wasm-lset-pub ti0)
+        (xa-fs-wasm-p3-f16-widen-i32 ti0 ti1)
+        (xa-obj-wasm-op 190) ;; f32.reinterpret_i32
+        (xa-obj-wasm-simd-lane 32 i)))))
+
+;; Loop over 4 lanes narrowing `f32x4` `src` into `i16x8` lanes `dst-base..dst-base+3` (`bf16-p` selects bf16 vs f16).
+(def- xa-fs-wasm-p3-v16-narrow-loop (bf16-p i dst-base src ti0 ti1 ta fx acc)
+  (if (fx>= i 4)
+    acc
+    (let* ((a0 (->> acc
+                 (xa-fs-wasm-push-op-pub src 123 fx)
+                 (xa-obj-wasm-simd-lane 31 i)
+                 (xa-obj-wasm-op 188) ;; i32.reinterpret_f32
+                 (xa-fs-wasm-lset-pub ti0)))
+           (a1 (if bf16-p (xa-fs-wasm-p3-bf16-narrow-i32 ti0 a0) (xa-fs-wasm-p3-f16-narrow-i32 ti0 ti1 ta a0))))
+      (xa-fs-wasm-p3-v16-narrow-loop bf16-p (fx+ i 1) dst-base src ti0 ti1 ta fx
+        (xa-obj-wasm-simd-lane 26 (fx+ dst-base i) a1)))))
+
+;;; ============================================================================
+;;; 3. Top-Level Wasm32 Freestanding SIMD/ML Instruction Dispatch
+;;; ============================================================================
+
+;; Emit Wasm32 bytecode tokens onto reversed `acc` for SIMD/ML AIR-L op `op`.
+(def xa-fs-wasm-p3-emit-inst (op args d0 dt fx acc)
+  (if (not (get fx "allow-fp"))
+    (error (cat "freestanding wasm32-none: " (cat op " requires --allow-fp-simd")))
+    (let ((ti0 (get fx "ti0")) (ti1 (get fx "ti1")) (ta (get fx "ta")) (tf32 (get fx "tf32"))
+          (rel-p (not (null (get fx "relaxed-simd")))))
+      (cond
+        ((equal op "l.bf16.widen")
+         (->> acc
+           (xa-fs-wasm-push-op-pub (nth 0 args) 126 fx)
+           (xa-obj-wasm-op 167) (xa-obj-wasm-i32-const 65535) (xa-obj-wasm-op 113)
+           (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 116)
+           (xa-obj-wasm-op 190) ;; f32.reinterpret_i32
+           (xa-fs-wasm-set-dst-pub d0 125 fx)))
+        ((equal op "l.bf16.narrow")
+         (->> acc
+           (xa-fs-wasm-push-op-pub (nth 0 args) 125 fx)
+           (xa-obj-wasm-op 188) (xa-fs-wasm-lset-pub ti0)
+           (xa-fs-wasm-p3-bf16-narrow-i32 ti0)
+           (xa-obj-wasm-op 173) ;; i64.extend_i32_u
+           (xa-fs-wasm-set-dst-pub d0 126 fx)))
+        ((equal op "l.f16.widen")
+         (->> acc
+           (xa-fs-wasm-push-op-pub (nth 0 args) 126 fx)
+           (xa-obj-wasm-op 167) (xa-fs-wasm-lset-pub ti0)
+           (xa-fs-wasm-p3-f16-widen-i32 ti0 ti1)
+           (xa-obj-wasm-op 190)
+           (xa-fs-wasm-set-dst-pub d0 125 fx)))
+        ((equal op "l.f16.narrow")
+         (->> acc
+           (xa-fs-wasm-push-op-pub (nth 0 args) 125 fx)
+           (xa-obj-wasm-op 188) (xa-fs-wasm-lset-pub ti0)
+           (xa-fs-wasm-p3-f16-narrow-i32 ti0 ti1 ta)
+           (xa-obj-wasm-op 173)
+           (xa-fs-wasm-set-dst-pub d0 126 fx)))
+        ((equal op "v.f16.widen")
+         (let ((bl (if (equal (nth 1 args) '(imm-i 1)) 4 0)))
+           (->> acc
+             (xa-obj-wasm-simd-bytes 12 '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+             (xa-fs-wasm-p3-vf16-widen-loop 0 bl (nth 0 args) ti0 ti1 fx)
+             (xa-fs-wasm-set-dst-pub d0 123 fx))))
+        ((or (equal op "v.f16.narrow") (equal op "v.bf16.narrow"))
+         (let* ((bf-p (equal op "v.bf16.narrow"))
+                (a0 (->> acc
+                      (xa-obj-wasm-simd-bytes 12 '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+                      (xa-fs-wasm-p3-v16-narrow-loop bf-p 0 0 (nth 0 args) ti0 ti1 ta fx)))
+                (a1 (if (fx= (xa-list-len args) 2)
+                      (xa-fs-wasm-p3-v16-narrow-loop bf-p 0 4 (nth 1 args) ti0 ti1 ta fx a0)
+                      a0)))
+           (xa-fs-wasm-set-dst-pub d0 123 fx a1)))
+        ((equal op "v.rmadd")
+         (let* ((f64-p (and (pairp dt) (equal (str (nth 1 dt)) "f64")))
+                (a0 (->> acc
+                      (xa-fs-wasm-push-op-pub (nth 0 args) 123 fx)
+                      (xa-fs-wasm-push-op-pub (nth 1 args) 123 fx))))
+           (if rel-p
+             (->> a0
+               (xa-fs-wasm-push-op-pub (nth 2 args) 123 fx)
+               (xa-obj-wasm-simd (if f64-p 263 261))
+               (xa-fs-wasm-set-dst-pub d0 123 fx))
+             (->> a0
+               (xa-obj-wasm-simd (if f64-p 242 230))
+               (xa-fs-wasm-push-op-pub (nth 2 args) 123 fx)
+               (xa-obj-wasm-simd (if f64-p 240 228))
+               (xa-fs-wasm-set-dst-pub d0 123 fx)))))
+        ((equal op "v.rsdot")
+         (if rel-p
+           ;; i32x4.relaxed_dot_i8x16_i7x16_add_s (0xFD 275): stack order (a:i8x16, b:i7x16, acc:i32x4)
+           (->> acc
+             (xa-fs-wasm-push-op-pub (nth 1 args) 123 fx)
+             (xa-fs-wasm-push-op-pub (nth 2 args) 123 fx)
+             (xa-fs-wasm-push-op-pub (nth 0 args) 123 fx)
+             (xa-obj-wasm-simd 275)
+             (xa-fs-wasm-set-dst-pub d0 123 fx))
+           (xa-fs-wasm-p3-emit-dot-exact t t (nth 0 args) (nth 1 args) (nth 2 args) d0 fx acc)))
+        ((equal op "v.sdot")
+         (xa-fs-wasm-p3-emit-dot-exact t t (nth 0 args) (nth 1 args) (nth 2 args) d0 fx acc))
+        ((equal op "v.udot")
+         (xa-fs-wasm-p3-emit-dot-exact nil nil (nth 0 args) (nth 1 args) (nth 2 args) d0 fx acc))
+        ((equal op "v.usdot")
+         (xa-fs-wasm-p3-emit-dot-exact nil t (nth 0 args) (nth 1 args) (nth 2 args) d0 fx acc))
+        ((equal op "v.bfdot")
+         (->> acc
+           (xa-obj-wasm-simd-bytes 12 '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+           (xa-fs-wasm-p3-bfdot-lanes 0 (nth 0 args) (nth 1 args) (nth 2 args) ti0 tf32 fx)
+           (xa-fs-wasm-set-dst-pub d0 123 fx)))
+        ((or (equal op "v.shl") (equal op "v.shr") (equal op "v.sar"))
+         (let ((k (xa-air-v-op-arg1 (nth 1 args)))
+               (code (cond ((equal op "v.shl") 171) ((equal op "v.sar") 172) (t 173))))
+           (->> acc
+             (xa-fs-wasm-push-op-pub (nth 0 args) 123 fx)
+             (xa-obj-wasm-i32-const k)
+             (xa-obj-wasm-simd code)
+             (xa-fs-wasm-set-dst-pub d0 123 fx))))
+        ((or (equal op "v.shl.v") (equal op "v.shr.v") (equal op "v.sar.v"))
+         (->> acc
+           (xa-obj-wasm-simd-bytes 12 '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+           (xa-fs-wasm-p3-vshift-loop op 0 (nth 0 args) (nth 1 args) ti0 ti1 fx)
+           (xa-fs-wasm-set-dst-pub d0 123 fx)))
+        (t (error (cat "freestanding wasm32-none: unsupported SIMD/ML op " op)))))))

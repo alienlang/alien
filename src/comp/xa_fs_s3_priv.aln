@@ -764,14 +764,17 @@
     ((and (pairp (car xs)) (equal (car xs) '(9 "rt_prim_oob")))
      (let* ((r1 (cdr xs))
             (r2 (if (and (pairp r1) (equal (car r1) '(75))) (cdr r1) r1))
-            ;; Drop frameless call-only mini-prologue `[(18 5) (1 5 4) | (12 4 8)]` right before `(9 "rt_prim_oob")`.
+            (has-vzu (and (pairp acc) (equal (car acc) '(105))))
+            (acc0 (if has-vzu (cdr acc) acc))
+            ;; Drop frameless call-only mini-prologue `[(18 5) (1 5 4) | (12 4 8)]` right before `[(105)] (9 "rt_prim_oob")`.
             (acc1 (cond
-                    ((and (pairp acc) (pairp (cdr acc)) (equal (car acc) '(1 5 4)) (equal (car (cdr acc)) '(18 5)))
-                     (cdr (cdr acc)))
-                    ((and (pairp acc) (equal (car acc) '(12 4 8)))
-                     (cdr acc))
-                    (t acc))))
-       (xa-fs-s3-inline-trap-jumps r2 (cons '(7 "rt_prim_oob") acc1))))
+                    ((and (pairp acc0) (pairp (cdr acc0)) (equal (car acc0) '(1 5 4)) (equal (car (cdr acc0)) '(18 5)))
+                     (cdr (cdr acc0)))
+                    ((and (pairp acc0) (equal (car acc0) '(12 4 8)))
+                     (cdr acc0))
+                    (t acc0)))
+            (acc2 (if has-vzu (cons '(105) acc1) acc1)))
+       (xa-fs-s3-inline-trap-jumps r2 (cons '(7 "rt_prim_oob") acc2))))
     (t (xa-fs-s3-inline-trap-jumps (cdr xs) (cons (car xs) acc)))))
 
 ;; Collect all referenced branch/jump/rip-lea target labels in x86-64 MIR `xs`.

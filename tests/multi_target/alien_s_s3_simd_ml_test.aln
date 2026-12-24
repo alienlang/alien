@@ -1,0 +1,1497 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s_s3_simd_ml_test.aln
+;;; Wide/ML SIMD multi-target regression & hardware-oracle suite:
+;;;   1. x86-64 baseline SSE2 + AVX2/FMA/F16C + AVX-512F/BW/VNNI/BF16 live execution & --verify-ir
+;;;      (v256/v512 split & native, exact 8-bit dots, f16/bf16 RNE, relaxed-madd, bf16-dot oracle,
+;;;       cached isa-dispatch with 0 hot cpuid & STB_LOCAL .bss profile symbol, ordered with-fp-ctrl
+;;;       at -O2 including normal, early-return, and bounds-trap MXCSR restore).
+;;;   2. AArch64 live qemu-aarch64 -cpu max execution & --verify-ir + Apple Mach-O64 audit
+;;;      (baseline + dotprod/i8mm/bf16, live FPCR.EBF=0 fast arm vs EBF=1 baseline fallback,
+;;;       and ordered with-fp-ctrl FPCR+FPSR save/restore).
+;;;   3. Wasm32 separate baseline SIMD128 vs --wasm-feature relaxed-simd object + wasm-ld + node
+;;;      live execution (target_features & opcode verification, relaxed_madd union contract,
+;;;      relaxed_dot_i8x16_i7x16_add_s signed (-1)*1=-4, exact dots, f16/bf16, bf16-dot).
+;;;   4. Fail-closed compiler & forged-MIR independent alien-ir-verify negative tests.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Assert `ok` and print `[PASS]` or abort with `[FAIL]`.
+(def- s3-check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Resolve repo-relative binary with optional env override.
+(def- s3-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; Run command expecting exit code 0, returning combined stdout+stderr.
+(def- s3-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (s3-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Run command expecting non-zero exit code and substring `need` in combined output.
+(def- s3-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((fx= rc 0) (error (cat "[FAIL] " label ": expected failure, got rc=0\n" out)))
+      ((or (and (s/contains label "IRV") (s/contains out "LispError")) (fx< rc 0)) (error (cat "[FAIL] " label ": verifier crashed\n" out)))
+      ((and (fx> (len need) 0) (not (s/contains out need)))
+       (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
+      (t (s3-check label t)))))
+
+;; Locate `qemu-aarch64` via PATH, `/usr/local/bin`, or `$HOME/bin`.
+(def- s3-find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((w (sh/which "qemu-aarch64")) (home (sh/getenv-or "HOME" ""))
+         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
+    (cond
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
+      (t nil))))
+
+;; Locate LLVM linker flavor `name` (`ld.lld` or `wasm-ld`) via PATH or the rustup toolchain.
+(def- s3-find-ld ((name str)) -> (? str) (!fs-ro !exec)
+  (let* ((w (sh/which name)) (home (sh/getenv-or "HOME" ""))
+         (rc (if (fx> (len home) 0)
+               (sh/path-join home (cat ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/" name)) "")))
+    (cond ((and (stringp w) (sh/exec-p w)) w) ((and (fx> (len rc) 0) (sh/exec-p rc)) rc) (t nil))))
+
+;; Disassembly text of function `fn` in objdump output `dis`, or "".
+(def- s3-fn-dis ((dis str) (fn str)) -> str
+  (let* ((p0 (string-find dis (cat "<" fn ">:") 0)) (p1 (if (fx>= p0 0) (string-find dis "\n\n" p0) -1)))
+    (cond ((fx< p0 0) "") ((fx> p1 p0) (sub dis p0 p1)) (t (sub dis p0 (len dis))))))
+
+;; Check if raw binary string `hay` contains the exact byte sequence `pat`.
+(def- s3-has-bytes-at ((hay str) (pat (list i64)) (pos i64)) -> bool
+  (cond
+    ((null pat) t)
+    ((fx>= pos (len hay)) nil)
+    ((fx= (byte hay pos) (car pat)) (s3-has-bytes-at hay (cdr pat) (fx+ pos 1)))
+    (t nil)))
+
+;; Linear byte-pattern scan in `hay[i..n)`.
+(def- s3-has-bytes-loop ((hay str) (pat (list i64)) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((s3-has-bytes-at hay pat i) t)
+    (t (s3-has-bytes-loop hay pat (fx+ i 1) n))))
+
+;; True when binary buffer `hay` contains byte sequence `pat`.
+(def- s3-has-bytes ((hay str) (pat (list i64))) -> bool
+  (s3-has-bytes-loop hay pat 0 (len hay)))
+
+;;; ============================================================================
+;;; 1. Portable Baseline Typed Alien-S Module (runs identically on x64, A64, Wasm32)
+;;; ============================================================================
+
+(def- s3-portable-src () -> str
+  (cat
+    ";; Portable Typed Alien-S module (x86-64 SSE2, AArch64 NEON, Wasm32 SIMD128)\n"
+    "(def s3_v256_f32_ops ((a (slice f32)) (b (slice f32)) (out (slice f32 mut))) -> f32\n"
+    "  (let* ((va v256 (load-v256-f32 a 0))\n"
+    "         (vb v256 (load-v256-f32 b 0))\n"
+    "         (s v256 (v256-f32x8-add va vb))\n"
+    "         (p v256 (v256-f32x8-mul s (v256-splat-f32 2.0)))\n"
+    "         (mn v256 (v256-f32x8-min p (v256-splat-f32 10.0)))\n"
+    "         (mx v256 (v256-f32x8-max mn (v256-splat-f32 -10.0))))\n"
+    "    (put-v256-f32! out 0 mx)\n"
+    "    (return (f32+ (v256-f32x8-hsum mx) (v256-f32x8-extract mx 7)))))\n\n"
+    "(def s3_v512_u8_sat ((a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let* ((va v512 (load-v512-u8 a 0))\n"
+    "         (vb v512 (load-v512-u8 b 0))\n"
+    "         (su v512 (v512-u8x64-add-sat va vb))\n"
+    "         (df v512 (v512-u8x64-sub-sat su (v512-splat-u8 5))))\n"
+    "    (put-v512-u8! out 0 df)\n"
+    "    (return (at out 0))))\n\n"
+    "(def s3_v256_i32_shifts ((v (slice u8)) (c (slice u8)) (o1 (slice u8 mut)) (o2 (slice u8 mut)) (o3 (slice u8 mut))) -> i64\n"
+    "  (let* ((vv v256 (load-v256-i32 v 0))\n"
+    "         (vc v256 (load-v256-i32 c 0))\n"
+    "         (r1 v256 (v256-i32x8-shl vv vc))\n"
+    "         (r2 v256 (v256-i32x8-shr vv vc))\n"
+    "         (r3 v256 (v256-i32x8-sar vv vc))\n"
+    "         (ri v256 (v256-i32x8-shl-imm vv (+ 1 2))))\n"
+    "    (put-v256-i32! o1 0 r1)\n"
+    "    (put-v256-i32! o2 0 r2)\n"
+    "    (put-v256-i32! o3 0 r3)\n"
+    "    (return (v256-i32x8-extract ri (bit-or 1 (shl 1 2))))))\n\n"
+    "(def s3_dot_s8 ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let* ((vc v128 (load-v128-i32 acc 0))\n"
+    "         (va v128 (load-v128-u8 a 0))\n"
+    "         (vb v128 (load-v128-u8 b 0))\n"
+    "         (r v128 (v128-sdot-i8 vc va vb)))\n"
+    "    (put-v128-i32! out 0 r)\n"
+    "    (return (v128-i32x4-extract r 0))))\n\n"
+    "(def s3_dot_u8 ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let* ((vc v128 (load-v128-i32 acc 0))\n"
+    "         (va v128 (load-v128-u8 a 0))\n"
+    "         (vb v128 (load-v128-u8 b 0))\n"
+    "         (r v128 (v128-udot-u8 vc va vb)))\n"
+    "    (put-v128-i32! out 0 r)\n"
+    "    (return (v128-i32x4-extract r 0))))\n\n"
+    "(def s3_dot_us8 ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let* ((vc v128 (load-v128-i32 acc 0))\n"
+    "         (va v128 (load-v128-u8 a 0))\n"
+    "         (vb v128 (load-v128-u8 b 0))\n"
+    "         (r v128 (v128-usdot-u8i8 vc va vb)))\n"
+    "    (put-v128-i32! out 0 r)\n"
+    "    (return (v128-i32x4-extract r 0))))\n\n"
+    "(def s3_dot_rs87 ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let* ((vc v128 (load-v128-i32 acc 0))\n"
+    "         (va v128 (load-v128-u8 a 0))\n"
+    "         (vb v128 (load-v128-u8 b 0))\n"
+    "         (r v128 (v128-relaxed-sdot-i8i7 vc va vb)))\n"
+    "    (put-v128-i32! out 0 r)\n"
+    "    (return (v128-i32x4-extract r 0))))\n\n"
+    "(def s3_rmadd ((a (slice f32)) (b (slice f32)) (c (slice f32)) (out (slice f32 mut))) -> i64\n"
+    "  (let* ((va v128 (load-v128-f32 a 0))\n"
+    "         (vb v128 (load-v128-f32 b 0))\n"
+    "         (vc v128 (load-v128-f32 c 0))\n"
+    "         (r v128 (v128-f32x4-relaxed-madd va vb vc)))\n"
+    "    (put-v128-f32! out 0 r)\n"
+    "    (return (f32->bits (v128-f32x4-extract r 0)))))\n\n"
+    "(def s3_bf16_dot ((acc (slice f32)) (a (slice u8)) (b (slice u8)) (out (slice f32 mut))) -> i64\n"
+    "  (let* ((vc v128 (load-v128-f32 acc 0))\n"
+    "         (va v128 (load-v128-u16 a 0))\n"
+    "         (vb v128 (load-v128-u16 b 0))\n"
+    "         (r v128 (v128-bf16-dot vc va vb)))\n"
+    "    (put-v128-f32! out 0 r)\n"
+    "    (return (f32->bits (v128-f32x4-extract r 0)))))\n\n"
+    "(def s3_f16_rt ((u i64)) -> i64 (return (f32->f16-bits (f16-bits->f32 u))))\n"
+    "(def s3_f16_to_f32_bits ((u i64)) -> i64 (return (f32->bits (f16-bits->f32 u))))\n"
+    "(def s3_f32_bits_to_f16 ((b i64)) -> i64 (return (f32->f16-bits (bits->f32 b))))\n"
+    "(def s3_bf16_to_f32_bits ((u i64)) -> i64 (return (f32->bits (bf16-bits->f32 u))))\n"
+    "(def s3_f32_bits_to_bf16 ((b i64)) -> i64 (return (f32->bf16-bits-rne (bits->f32 b))))\n\n"
+    "(def s3_vf16_256 ((in_h (slice u8)) (out_f (slice f32 mut)) (out_h (slice u8 mut))) -> i64\n"
+    "  (let* ((vh v128 (load-v128-u16 in_h 0))\n"
+    "         (vf v256 (v256-f16x8->f32x8 vh))\n"
+    "         (vn v128 (v256-f32x8->f16x8 vf)))\n"
+    "    (put-v256-f32! out_f 0 vf)\n"
+    "    (put-v128-u16! out_h 0 vn)\n"
+    "    (return (load-u16 out_h 0))))\n\n"
+    "(def s3_vbf16_256 ((in_f (slice f32)) (out_b (slice u8 mut))) -> i64\n"
+    "  (let* ((vf v256 (load-v256-f32 in_f 0))\n"
+    "         (vb v128 (v256-f32x8->bf16x8 vf)))\n"
+    "    (put-v128-u16! out_b 0 vb)\n"
+    "    (return (load-u16 out_b 0))))\n"))
+
+;;; ============================================================================
+;;; 2. x86-64 Higher-ISA + Cached isa-dispatch + Ordered with-fp-ctrl Module
+;;; ============================================================================
+
+;; Distinct results make a missing branch visible even on CPUs supporting every requested instruction.
+(def- s3-guard-src ((tags str)) -> str
+  (cat "(def- guard_base ((x i64)) -> i64 (return (+ x 1)))\n"
+       "(def- guard_fast ((x i64)) -> i64 (attrs (isa " tags ")) (return (+ x 9)))\n"
+       "(def guard_pick ((feat i64) (x i64)) -> i64\n"
+       "  (return (isa-dispatch :features feat ((" tags ") guard_fast x) (t guard_base x))))\n"
+       "(def guard_loop ((feat i64) (n i64)) -> i64\n"
+       "  (let* ((i i64 0) (r i64 0)) (while (< i n)\n"
+       "    (if (= i 1) (set! r (isa-dispatch :features feat ((" tags ") guard_fast r) (t guard_base r))))\n"
+       "    (set! i (+ i 1))) (return r)))\n"))
+
+(def- s3-x64-isa-src () -> str
+  (cat
+    ";; x86-64 higher-ISA module with cached isa-dispatch & ordered with-fp-ctrl\n"
+    "(def- dot_us_base ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let ((r v128 (v128-usdot-u8i8 (load-v128-i32 acc 0) (load-v128-u8 a 0) (load-v128-u8 b 0))))\n"
+    "    (put-v128-i32! out 0 r) (return (v128-i32x4-extract r 0))))\n\n"
+    "(def- dot_us_vnni ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (attrs (isa avx512vnni avx512vl))\n"
+    "  (let ((r v128 (v128-usdot-u8i8 (load-v128-i32 acc 0) (load-v128-u8 a 0) (load-v128-u8 b 0))))\n"
+    "    (put-v128-i32! out 0 r) (return (v128-i32x4-extract r 0))))\n\n"
+    "(def x64_disp_usdot ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (return (isa-dispatch\n"
+    "            ((avx512vnni avx512vl) dot_us_vnni acc a b out)\n"
+    "            (t dot_us_base acc a b out))))\n\n"
+    "(def- bfdot_base ((acc (slice f32)) (a (slice u8)) (b (slice u8)) (out (slice f32 mut))) -> i64\n"
+    "  (let ((r v128 (v128-bf16-dot (load-v128-f32 acc 0) (load-v128-u16 a 0) (load-v128-u16 b 0))))\n"
+    "    (put-v128-f32! out 0 r) (return (f32->bits (v128-f32x4-extract r 0)))))\n\n"
+    "(def- bfdot_hw ((acc (slice f32)) (a (slice u8)) (b (slice u8)) (out (slice f32 mut))) -> i64\n"
+    "  (attrs (isa avx512bf16 avx512vl))\n"
+    "  (let ((r v128 (v128-bf16-dot (load-v128-f32 acc 0) (load-v128-u16 a 0) (load-v128-u16 b 0))))\n"
+    "    (put-v128-f32! out 0 r) (return (f32->bits (v128-f32x4-extract r 0)))))\n\n"
+    "(def x64_disp_bfdot ((acc (slice f32)) (a (slice u8)) (b (slice u8)) (out (slice f32 mut))) -> i64\n"
+    "  (return (isa-dispatch\n"
+    "            ((avx512bf16 avx512vl) bfdot_hw acc a b out)\n"
+    "            (t bfdot_base acc a b out))))\n\n"
+    "(def x64_base_bfdot ((acc (slice f32)) (a (slice u8)) (b (slice u8)) (out (slice f32 mut))) -> i64\n"
+    "  (return (call-leaf bfdot_base acc a b out)))\n\n"
+    "(def- fma_avx2 ((a (slice f32)) (b (slice f32)) (c (slice f32)) (out (slice f32 mut))) -> f32\n"
+    "  (attrs (isa avx2 fma))\n"
+    "  (let ((r v256 (v256-f32x8-fma (load-v256-f32 a 0) (load-v256-f32 b 0) (load-v256-f32 c 0))))\n"
+    "    (put-v256-f32! out 0 r) (return (v256-f32x8-hsum r))))\n\n"
+    "(def- fma_base ((a (slice f32)) (b (slice f32)) (c (slice f32)) (out (slice f32 mut))) -> f32\n"
+    "  (let ((r v256 (v256-f32x8-relaxed-madd (load-v256-f32 a 0) (load-v256-f32 b 0) (load-v256-f32 c 0))))\n"
+    "    (put-v256-f32! out 0 r) (return (v256-f32x8-hsum r))))\n\n"
+    "(def x64_disp_fma ((a (slice f32)) (b (slice f32)) (c (slice f32)) (out (slice f32 mut))) -> f32\n"
+    "  (return (isa-dispatch ((avx2 fma) fma_avx2 a b c out) (t fma_base a b c out))))\n\n"
+    "(def- f16c_256 ((in_h (slice u8)) (out_f (slice f32 mut)) (out_h (slice u8 mut))) -> i64\n"
+    "  (attrs (isa avx2 f16c))\n"
+    "  (let* ((vf v256 (v256-f16x8->f32x8 (load-v128-u16 in_h 0)))\n"
+    "         (vn v128 (v256-f32x8->f16x8 vf)))\n"
+    "    (put-v256-f32! out_f 0 vf) (put-v128-u16! out_h 0 vn) (return (load-u16 out_h 0))))\n\n"
+    "(def- f16_base ((in_h (slice u8)) (out_f (slice f32 mut)) (out_h (slice u8 mut))) -> i64\n"
+    "  (let* ((vf v256 (v256-f16x8->f32x8 (load-v128-u16 in_h 0)))\n"
+    "         (vn v128 (v256-f32x8->f16x8 vf)))\n"
+    "    (put-v256-f32! out_f 0 vf) (put-v128-u16! out_h 0 vn) (return (load-u16 out_h 0))))\n\n"
+    "(def x64_disp_f16 ((in_h (slice u8)) (out_f (slice f32 mut)) (out_h (slice u8 mut))) -> i64\n"
+    "  (return (isa-dispatch ((avx2 f16c) f16c_256 in_h out_f out_h) (t f16_base in_h out_f out_h))))\n\n"
+    "(def- bf16_cvt_hw ((in_f (slice f32)) (out_b (slice u8 mut))) -> i64\n"
+    "  (attrs (isa avx2 avx512bf16 avx512vl))\n"
+    "  (let ((vb v128 (v256-f32x8->bf16x8 (load-v256-f32 in_f 0))))\n"
+    "    (put-v128-u16! out_b 0 vb) (return (load-u16 out_b 0))))\n\n"
+    "(def- bf16_cvt_base ((in_f (slice f32)) (out_b (slice u8 mut))) -> i64\n"
+    "  (let ((vb v128 (v256-f32x8->bf16x8 (load-v256-f32 in_f 0))))\n"
+    "    (put-v128-u16! out_b 0 vb) (return (load-u16 out_b 0))))\n\n"
+    "(def x64_disp_bf16_cvt ((in_f (slice f32)) (out_b (slice u8 mut))) -> i64\n"
+    "  (return (isa-dispatch ((avx2 avx512bf16 avx512vl) bf16_cvt_hw in_f out_b) (t bf16_cvt_base in_f out_b))))\n\n"
+    "(def- shift_avx2 ((v (slice u8)) (c (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (attrs (isa avx2))\n"
+    "  (let ((r v256 (v256-i32x8-shl (load-v256-i32 v 0) (load-v256-i32 c 0))))\n"
+    "    (put-v256-i32! out 0 r) (return (v256-i32x8-extract r 0))))\n\n"
+    "(def- shift_base ((v (slice u8)) (c (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let ((r v256 (v256-i32x8-shl (load-v256-i32 v 0) (load-v256-i32 c 0))))\n"
+    "    (put-v256-i32! out 0 r) (return (v256-i32x8-extract r 0))))\n\n"
+    "(def x64_disp_shift ((v (slice u8)) (c (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (return (isa-dispatch ((avx2) shift_avx2 v c out) (t shift_base v c out))))\n\n"
+    ";; Ordered with-fp-ctrl: identical constant expression evaluated under two runtime rounding modes at -O2!\n"
+    "(def x64_fp_ctrl_div ((mode i64)) -> i64\n"
+    "  (let ((res i64 0))\n"
+    "    (with-fp-ctrl mode\n"
+    "      (set! res (f64->bits (f64/ 1.0 3.0))))\n"
+    "    (return res)))\n\n"
+    "(def x64_fp_ctrl_ftz ((mode i64) (a_bits i64) (b_bits i64)) -> i64\n"
+    "  (with-fp-ctrl mode\n"
+    "    (return (f32->bits (f32* (bits->f32 a_bits) (bits->f32 b_bits)))))\n"
+    "  (return 0))\n\n"
+    (s3-guard-src "avx2 f16c avx512f avx512vnni")
+    "(def wide_call ((x i64)) -> i64 (attrs (isa avx2)) (return (+ (call-leaf guard_base x) 2)))\n"
+    "(def x64_fp_ctrl_trap ((mode i64) (s (slice u8)) (idx i64)) -> i64\n"
+    "  (with-fp-ctrl mode\n"
+    "    (return (at s idx)))\n"
+    "  (return 0))\n"))
+
+;;; ============================================================================
+;;; 3. AArch64 Higher-ISA + Live FPCR.EBF=0/1 Dispatch + Ordered with-fp-ctrl Module
+;;; ============================================================================
+
+(def- s3-a64-isa-src () -> str
+  (cat
+    ";; AArch64 higher-ISA module (dotprod, i8mm, bf16 with live FPCR.EBF==0 check, with-fp-ctrl)\n"
+    "(def- a64_sdot_base ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let ((r v128 (v128-sdot-i8 (load-v128-i32 acc 0) (load-v128-u8 a 0) (load-v128-u8 b 0))))\n"
+    "    (put-v128-i32! out 0 r) (return (v128-i32x4-extract r 0))))\n"
+    "(def- a64_sdot_hw ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (attrs (isa neon-dotprod))\n"
+    "  (let ((r v128 (v128-sdot-i8 (load-v128-i32 acc 0) (load-v128-u8 a 0) (load-v128-u8 b 0))))\n"
+    "    (put-v128-i32! out 0 r) (return (v128-i32x4-extract r 0))))\n"
+    "(def a64_disp_sdot ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (return (isa-dispatch ((neon-dotprod) a64_sdot_hw acc a b out) (t a64_sdot_base acc a b out))))\n"
+    "(def a64_ref_sdot ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (return (call-leaf a64_sdot_base acc a b out)))\n\n"
+    "(def- a64_usdot_base ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let ((r v128 (v128-usdot-u8i8 (load-v128-i32 acc 0) (load-v128-u8 a 0) (load-v128-u8 b 0))))\n"
+    "    (put-v128-i32! out 0 r) (return (v128-i32x4-extract r 0))))\n"
+    "(def- a64_usdot_hw ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (attrs (isa neon-i8mm))\n"
+    "  (let ((r v128 (v128-usdot-u8i8 (load-v128-i32 acc 0) (load-v128-u8 a 0) (load-v128-u8 b 0))))\n"
+    "    (put-v128-i32! out 0 r) (return (v128-i32x4-extract r 0))))\n"
+    "(def a64_disp_usdot ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (return (isa-dispatch ((neon-i8mm) a64_usdot_hw acc a b out) (t a64_usdot_base acc a b out))))\n"
+    "(def a64_ref_usdot ((acc (slice u8)) (a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (return (call-leaf a64_usdot_base acc a b out)))\n\n"
+    "(def- a64_bfdot_base ((acc (slice f32)) (a (slice u8)) (b (slice u8)) (out (slice f32 mut))) -> i64\n"
+    "  (let ((r v128 (v128-bf16-dot (load-v128-f32 acc 0) (load-v128-u16 a 0) (load-v128-u16 b 0))))\n"
+    "    (put-v128-f32! out 0 r) (return (f32->bits (v128-f32x4-extract r 0)))))\n"
+    "(def- a64_bfdot_hw ((acc (slice f32)) (a (slice u8)) (b (slice u8)) (out (slice f32 mut))) -> i64\n"
+    "  (attrs (isa neon-bf16))\n"
+    "  (let ((r v128 (v128-bf16-dot (load-v128-f32 acc 0) (load-v128-u16 a 0) (load-v128-u16 b 0))))\n"
+    "    (put-v128-f32! out 0 r) (return (f32->bits (v128-f32x4-extract r 0)))))\n"
+    "(def a64_disp_bfdot ((acc (slice f32)) (a (slice u8)) (b (slice u8)) (out (slice f32 mut))) -> i64\n"
+    "  (return (isa-dispatch ((neon-bf16) a64_bfdot_hw acc a b out) (t a64_bfdot_base acc a b out))))\n"
+    "(def a64_ref_bfdot ((acc (slice f32)) (a (slice u8)) (b (slice u8)) (out (slice f32 mut))) -> i64\n"
+    "  (return (call-leaf a64_bfdot_base acc a b out)))\n\n"
+    (s3-guard-src "neon-dotprod neon-fp16 neon-bf16")
+    "(def a64_half ((x i64)) -> i64 (return (f32->f16-bits (bits->f32 x))))\n"
+    "(def a64_widen ((x i64)) -> i64 (return (f32->bits (f16-bits->f32 x))))\n"
+    "(def a64_scope ((x i64) (mode i64)) -> i64\n"
+    "  (with-fp-ctrl mode (while (> x 0) (if (> x 1) (return (f32->f16-bits (bits->f32 x)))) (break))) (return 0))\n"
+    "(def a64_fp_ctrl_div ((mode i64)) -> i64\n"
+    "  (let ((res i64 0))\n"
+    "    (with-fp-ctrl mode (set! res (f64->bits (f64/ 1.0 3.0))))\n"
+    "    (return res)))\n"
+    "(def a64_fp_ctrl_ftz ((mode i64) (a_bits i64) (b_bits i64)) -> i64\n"
+    "  (with-fp-ctrl mode (return (f32->bits (f32* (bits->f32 a_bits) (bits->f32 b_bits)))))\n"
+    "  (return 0))\n"))
+
+;;; ============================================================================
+;;; 4. x86-64 Live C11 Harness (tests SSE2 + AVX2/FMA/F16C + AVX-512 VNNI/BF16 + with-fp-ctrl)
+;;; ============================================================================
+
+(def- s3-x64-harness-c () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <setjmp.h>\n#include <immintrin.h>\n"
+    "#include \"s3_port.h\"\n#include \"s3_x64.h\"\n\n"
+    "static jmp_buf g_jb;\nstatic uint32_t g_trap_mxcsr = 0;\n"
+    "void s3_test_trap(void) { g_trap_mxcsr = _mm_getcsr(); longjmp(g_jb, 1); }\n\n"
+    "#define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"FAIL: %s\\n\", msg); return 1; } } while (0)\n\n"
+    "int main(void) {\n"
+    "  CHK(guard_pick(0, 2) == 3 && guard_pick(52, 2) == 3 && guard_loop(52, 3) == 1, \"missing VNNI must take baseline\");\n"
+    "  CHK(guard_pick(564, 2) == 11 && guard_loop(564, 3) == 9, \"all feature bits take fast arm\");\n"
+    "  /* 1. v256 f32 ops (SSE2 split) */\n"
+    "  float fa[8] = {1.0f,-2.0f,3.5f,4.0f,-6.0f,7.0f,0.25f,2.0f};\n"
+    "  float fb[8] = {0.5f,1.0f,2.5f,3.0f,-1.0f,1.0f,0.75f,1.5f};\n"
+    "  float fo[8] = {0};\n"
+    "  float hs = s3_v256_f32_ops(fa, 8, fb, 8, fo, 8);\n"
+    "  CHK(fo[0] == 3.0f && fo[1] == -2.0f && fo[2] == 10.0f && fo[4] == -10.0f && fo[7] == 7.0f, \"v256 f32 lanes\");\n"
+    "  CHK(hs == (3.0f - 2.0f + 10.0f + 10.0f - 10.0f + 10.0f + 2.0f + 7.0f) + 7.0f, \"v256 hsum+extract\");\n\n"
+    "  /* 2. v512 u8 saturating add/sub */\n"
+    "  uint8_t ua[64], ub[64], uo[64];\n"
+    "  for (int i = 0; i < 64; i++) { ua[i] = (uint8_t)(200 + (i & 31)); ub[i] = 100; }\n"
+    "  int64_t u0 = s3_v512_u8_sat(ua, 64, ub, 64, uo, 64);\n"
+    "  CHK(u0 == 250 && uo[0] == 250 && uo[63] == 250, \"v512 u8 sat\");\n\n"
+    "  /* 3. v256 i32 variable & immediate shifts (SSE2 == AVX2 across counts 0..99) */\n"
+    "  int32_t sv[8] = {1, -16, 0x12345678, -1, 0x7fffffff, 5, -100, 42};\n"
+    "  uint32_t sc[8] = {0, 2, 4, 31, 32, 1, 99, 3};\n"
+    "  int32_t so1[8], so2[8], so3[8], so_avx[8];\n"
+    "  int64_t si5 = s3_v256_i32_shifts((uint8_t*)sv, 32, (uint8_t*)sc, 32, (uint8_t*)so1, 32, (uint8_t*)so2, 32, (uint8_t*)so3, 32);\n"
+    "  CHK(si5 == 40, \"v256 shl-imm lane 5\");\n"
+    "  CHK(so1[0] == 1 && so1[1] == -64 && so1[4] == 0 && so1[6] == 0 && so1[7] == 336, \"v256 shl var\");\n"
+    "  CHK((uint32_t)so2[3] == 1u && so2[4] == 0 && so2[6] == 0, \"v256 shr var\");\n"
+    "  CHK(so3[1] == -4 && so3[3] == -1 && so3[4] == 0 && so3[6] == -1, \"v256 sar var\");\n"
+    "  x64_disp_shift((uint8_t*)sv, 32, (uint8_t*)sc, 32, (uint8_t*)so_avx, 32);\n"
+    "  CHK(memcmp(so1, so_avx, 32) == 0, \"AVX2 vpsllvd == SSE2 fallback\");\n\n"
+    "  /* 4. Exact 8-bit dot products: extrema, wraparound, lane-distinct, relaxed-sdot (-1)*1=-4 */\n"
+    "  int32_t acc[4] = {-2, 10, 0x7fffffff, -100}, dout[4], dout_hw[4];\n"
+    "  int8_t sa[16] = {-128,-128,-128,-128, 127,127,127,127, 1,2,3,4, -1,-1,-1,-1};\n"
+    "  int8_t sb[16] = {-128,-128,-128,-128, 127,127,127,127, 5,6,7,8,  1, 1, 1, 1};\n"
+    "  s3_dot_s8((uint8_t*)acc, 16, (uint8_t*)sa, 16, (uint8_t*)sb, 16, (uint8_t*)dout, 16);\n"
+    "  CHK(dout[0] == -2 + 65536 && dout[1] == 10 + 64516 && dout[2] == (int32_t)(0x7fffffffu + 70u) && dout[3] == -104, \"sdot exact\");\n"
+    "  uint8_t u8a[16] = {255,255,255,255, 255,255,255,255, 1,2,3,4, 200,201,202,203};\n"
+    "  uint8_t u8b[16] = {255,255,255,255, 127,127,127,127, 5,6,7,8, 1,2,3,4};\n"
+    "  s3_dot_u8((uint8_t*)acc, 16, u8a, 16, u8b, 16, (uint8_t*)dout, 16);\n"
+    "  CHK(dout[0] == -2 + 260100 && dout[1] == 10 + 129540 && dout[3] == -100 + 2020, \"udot exact\");\n"
+    "  int8_t s8b[16] = {-128,-128,-128,-128, 127,127,127,127, 1,2,3,4, -1,-2,-3,-4};\n"
+    "  s3_dot_us8((uint8_t*)acc, 16, u8a, 16, (uint8_t*)s8b, 16, (uint8_t*)dout, 16);\n"
+    "  x64_disp_usdot((uint8_t*)acc, 16, u8a, 16, (uint8_t*)s8b, 16, (uint8_t*)dout_hw, 16);\n"
+    "  CHK(dout[0] == -2 - 130560 && dout[1] == 10 + 129540 && memcmp(dout, dout_hw, 16) == 0, \"usdot SSE2 == VNNI vpdpbusd\");\n"
+    "  int32_t zacc[4] = {0,0,0,0};\n"
+    "  s3_dot_rs87((uint8_t*)zacc, 16, (uint8_t*)sa, 16, (uint8_t*)sb, 16, (uint8_t*)dout, 16);\n"
+    "  CHK(dout[3] == -4, \"relaxed-sdot (-1)*1 = -4\");\n\n"
+    "  /* 5. relaxed-madd cancellation & NaN contract + hardware FMA dispatch */\n"
+    "  float ra[4] = {1.0f + 1.1920928955078125e-7f, 0.0f, -0.0f, 3.0f};\n"
+    "  float rb[4] = {1.0f - 1.1920928955078125e-7f, __builtin_inff(), 1.0f, 4.0f};\n"
+    "  float rc[4] = {-1.0f, 1.0f, -0.0f, 5.0f}, ro[4];\n"
+    "  s3_rmadd(ra, 4, rb, 4, rc, 4, ro, 4);\n"
+    "  uint32_t r0b, r1b, r2b;\n"
+    "  memcpy(&r0b, &ro[0], 4); memcpy(&r1b, &ro[1], 4); memcpy(&r2b, &ro[2], 4);\n"
+    "  CHK(r0b == 0x00000000u || r0b == 0xa8800000u, \"relaxed-madd union cancellation\");\n"
+    "  CHK((r1b & 0x7fffffffu) == 0x7fc00000u, \"relaxed-madd canonical NaN\");\n"
+    "  CHK(r2b == 0x80000000u && ro[3] == 17.0f, \"relaxed-madd signed zero\");\n"
+    "  float fma_a[8] = {ra[0],0,0,0,0,0,0,0}, fma_b[8] = {rb[0],0,0,0,0,0,0,0}, fma_c[8] = {-1.0f,0,0,0,0,0,0,0}, fma_o[8];\n"
+    "  x64_disp_fma(fma_a, 8, fma_b, 8, fma_c, 8, fma_o, 8);\n"
+    "  uint32_t fmab; memcpy(&fmab, &fma_o[0], 4);\n"
+    "  CHK(fmab == 0xa8800000u, \"FMA3 single-rounding exact -2^-46\");\n\n"
+    "  /* 6. f16 & bf16 conversions (inline RNE == hardware F16C / AVX-512 BF16) */\n"
+    "  uint16_t h_in[8] = {0x0000, 0x8000, 0x0001, 0x0400, 0x3c00, 0x7bff, 0x7c00, 0x7e00};\n"
+    "  uint16_t h_o1[8], h_o2[8]; float hf1[8], hf2[8];\n"
+    "  s3_vf16_256((uint8_t*)h_in, 16, hf1, 8, (uint8_t*)h_o1, 16);\n"
+    "  x64_disp_f16((uint8_t*)h_in, 16, hf2, 8, (uint8_t*)h_o2, 16);\n"
+    "  CHK(memcmp(hf1, hf2, 32) == 0 && memcmp(h_o1, h_o2, 16) == 0, \"F16C == inline SSE2 f16\");\n"
+    "  CHK(s3_f16_rt(0x0001) == 0x0001 && s3_f16_rt(0x8000) == 0x8000 && s3_f32_bits_to_f16(0x3f801000u) == 0x3c00 && s3_f32_bits_to_f16(0x3f803000u) == 0x3c02, \"f16 RNE ties-to-even\");\n"
+    "  uint16_t b_o1[8], b_o2[8];\n"
+    "  float bf_in[8] = {1.0f, -0.0f, 1.5f, 3.14159265f, 65504.0f, -2.5f, 0.0f, 100.25f};\n"
+    "  s3_vbf16_256(bf_in, 8, (uint8_t*)b_o1, 16);\n"
+    "  x64_disp_bf16_cvt(bf_in, 8, (uint8_t*)b_o2, 16);\n"
+    "  CHK(memcmp(b_o1, b_o2, 16) == 0 && s3_f32_bits_to_bf16(0x3f808000u) == 0x3f80 && s3_f32_bits_to_bf16(0x3f818000u) == 0x3f82, \"vcvtneps2bf16 == inline RNE bf16\");\n\n"
+    "  /* 7. x86-64 bf16-dot hardware vdpbf16ps == baseline SSE2 reference across all reference vectors */\n"
+    "  uint32_t bf_acc[4] = {0x00000000u, 0x00000000u, 0x3f800000u, 0x4e800000u};\n"
+    "  uint16_t bf_a[8]   = {0x0080,0x0000, 0x8080,0x0000, 0xcb80,0x4b80, 0x3f80,0xce80};\n"
+    "  uint16_t bf_b[8]   = {0x3f00,0x0000, 0x3f00,0x0000, 0x3f80,0x3f80, 0x3f80,0x3f80};\n"
+    "  uint32_t bf_o_base[4], bf_o_hw[4];\n"
+    "  x64_base_bfdot((float*)bf_acc, 4, (uint8_t*)bf_a, 16, (uint8_t*)bf_b, 16, (float*)bf_o_base, 4);\n"
+    "  x64_disp_bfdot((float*)bf_acc, 4, (uint8_t*)bf_a, 16, (uint8_t*)bf_b, 16, (float*)bf_o_hw, 4);\n"
+    "  CHK(bf_o_hw[0] == 0x00000000u && bf_o_hw[1] == 0x80000000u && bf_o_hw[2] == 0x00000000u && bf_o_hw[3] == 0x3f800000u, \"x64 vdpbf16ps vectors\");\n"
+    "  CHK(memcmp(bf_o_base, bf_o_hw, 16) == 0, \"x64 vdpbf16ps == baseline SSE2 bf16-dot\");\n"
+    "  /* After-rounding tininess (2^-126 minus just under or just over half an ulp), acc NaN over 0*inf, a NaN over acc NaN */\n"
+    "  uint32_t bt_acc[4] = {0x00800000u, 0x00800000u, 0xff900001u, 0x7fc00001u};\n"
+    "  uint16_t bt_a[8]   = {0x8080,0x0000, 0x8080,0x0000, 0x7f80,0x0000, 0xffc4,0x0000};\n"
+    "  uint16_t bt_b[8]   = {0x32ff,0x0000, 0x3380,0x0000, 0x0000,0x0000, 0x3f80,0x0000};\n"
+    "  x64_base_bfdot((float*)bt_acc, 4, (uint8_t*)bt_a, 16, (uint8_t*)bt_b, 16, (float*)bf_o_base, 4);\n"
+    "  x64_disp_bfdot((float*)bt_acc, 4, (uint8_t*)bt_a, 16, (uint8_t*)bt_b, 16, (float*)bf_o_hw, 4);\n"
+    "  CHK(bf_o_base[0] == 0x00800000u && bf_o_base[1] == 0x00000000u && bf_o_base[2] == 0xffd00001u && bf_o_base[3] == 0xffc40000u, \"x64 bf16-dot tininess and NaN priority\");\n"
+    "  CHK(memcmp(bf_o_base, bf_o_hw, 16) == 0, \"x64 vdpbf16ps tininess and NaN priority == baseline\");\n\n"
+    "  /* 8. Ordered with-fp-ctrl at -O2: RDN vs RUP, FTZ, normal + early-ret + trap MXCSR restore */\n"
+    "  uint32_t mx0 = _mm_getcsr();\n"
+    "  uint64_t b_rdn = (uint64_t)x64_fp_ctrl_div(1);\n"
+    "  uint64_t b_rup = (uint64_t)x64_fp_ctrl_div(2);\n"
+    "  CHK(_mm_getcsr() == mx0, \"MXCSR restored after normal exit\");\n"
+    "  CHK(b_rup == b_rdn + 1ull, \"with-fp-ctrl RDN vs RUP not constant-folded at -O2\");\n"
+    "  uint32_t ftz0 = (uint32_t)x64_fp_ctrl_ftz(0, 0x00800000u, 0x3f000000u);\n"
+    "  uint32_t ftz1 = (uint32_t)x64_fp_ctrl_ftz(4, 0x00800000u, 0x3f000000u);\n"
+    "  CHK(_mm_getcsr() == mx0 && ftz0 == 0x00400000u && ftz1 == 0x00000000u, \"with-fp-ctrl FTZ + early-return MXCSR restore\");\n"
+    "  uint8_t dummy[4] = {1,2,3,4};\n"
+    "  if (setjmp(g_jb) == 0) { x64_fp_ctrl_trap(5, dummy, 4, 99); CHK(0, \"expected OOB trap\"); }\n"
+    "  CHK(g_trap_mxcsr == mx0 && _mm_getcsr() == mx0, \"MXCSR restored BEFORE bounds trap inside with-fp-ctrl\");\n"
+    "  if (setjmp(g_jb) == 0) { x64_fp_ctrl_div(16); CHK(0, \"expected reserved mode-bits trap\"); }\n"
+    "  CHK(g_trap_mxcsr == mx0, \"reserved mode bits trap cleanly\");\n"
+    "  printf(\"X64_S3_ALL_OK\\n\");\n  return 0;\n}\n"))
+
+;;; ============================================================================
+;;; 5. AArch64 Live Freestanding C11 Harness (qemu-aarch64 -cpu max, EBF=0 & EBF=1)
+;;; ============================================================================
+
+(def- s3-a64-harness-c () -> str
+  (cat
+    "typedef signed char int8_t; typedef unsigned char uint8_t;\n"
+    "typedef unsigned short uint16_t; typedef int int32_t; typedef unsigned int uint32_t;\n"
+    "typedef long int64_t; typedef unsigned long uint64_t;\n"
+    "extern int64_t a64_disp_sdot(const uint8_t*, int64_t, const uint8_t*, int64_t, const uint8_t*, int64_t, uint8_t*, int64_t);\n"
+    "extern int64_t a64_ref_sdot(const uint8_t*, int64_t, const uint8_t*, int64_t, const uint8_t*, int64_t, uint8_t*, int64_t);\n"
+    "extern int64_t a64_disp_usdot(const uint8_t*, int64_t, const uint8_t*, int64_t, const uint8_t*, int64_t, uint8_t*, int64_t);\n"
+    "extern int64_t a64_ref_usdot(const uint8_t*, int64_t, const uint8_t*, int64_t, const uint8_t*, int64_t, uint8_t*, int64_t);\n"
+    "extern int64_t a64_disp_bfdot(const float*, int64_t, const uint8_t*, int64_t, const uint8_t*, int64_t, float*, int64_t);\n"
+    "extern int64_t a64_ref_bfdot(const float*, int64_t, const uint8_t*, int64_t, const uint8_t*, int64_t, float*, int64_t);\n"
+    "extern int64_t guard_pick(int64_t, int64_t), guard_loop(int64_t, int64_t);\n"
+    "extern int64_t a64_half(int64_t), a64_widen(int64_t), a64_scope(int64_t, int64_t);\n"
+    "extern int64_t a64_fp_ctrl_div(int64_t);\n"
+    "extern int64_t a64_fp_ctrl_ftz(int64_t, int64_t, int64_t);\n"
+    "static inline uint64_t rd_fpcr(void) { uint64_t v; __asm__ volatile(\"mrs %0, fpcr\" : \"=r\"(v)); return v; }\n"
+    "static inline void wr_fpcr(uint64_t v) { __asm__ volatile(\"msr fpcr, %0\" :: \"r\"(v)); }\n"
+    "static inline uint64_t rd_fpsr(void) { uint64_t v; __asm__ volatile(\"mrs %0, fpsr\" : \"=r\"(v)); return v; }\n"
+    "static void exit_code(long c) { register long x0 __asm__(\"x0\") = c; register long x8 __asm__(\"x8\") = 93; __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8)); }\n"
+    "void _start(void) {\n"
+    "  /* 1. DotProd & I8MM hardware == baseline NEON */\n"
+    "  int32_t acc[4] = {-2, 10, 0x7fffffff, -100}, o1[4], o2[4];\n"
+    "  int8_t sa[16] = {-128,-128,-128,-128, 127,127,127,127, 1,2,3,4, -1,-1,-1,-1};\n"
+    "  int8_t sb[16] = {-128,-128,-128,-128, 127,127,127,127, 5,6,7,8,  1, 1, 1, 1};\n"
+    "  a64_disp_sdot((uint8_t*)acc, 16, (uint8_t*)sa, 16, (uint8_t*)sb, 16, (uint8_t*)o1, 16);\n"
+    "  a64_ref_sdot((uint8_t*)acc, 16, (uint8_t*)sa, 16, (uint8_t*)sb, 16, (uint8_t*)o2, 16);\n"
+    "  for (int i = 0; i < 4; i++) if (o1[i] != o2[i]) exit_code(10 + i);\n"
+    "  if (o1[0] != -2 + 65536 || o1[3] != -104) exit_code(14);\n"
+    "  uint8_t ua[16] = {255,255,255,255, 255,255,255,255, 1,2,3,4, 200,201,202,203};\n"
+    "  int8_t ub[16] = {-128,-128,-128,-128, 127,127,127,127, 1,2,3,4, -1,-2,-3,-4};\n"
+    "  a64_disp_usdot((uint8_t*)acc, 16, ua, 16, (uint8_t*)ub, 16, (uint8_t*)o1, 16);\n"
+    "  a64_ref_usdot((uint8_t*)acc, 16, ua, 16, (uint8_t*)ub, 16, (uint8_t*)o2, 16);\n"
+    "  for (int i = 0; i < 4; i++) if (o1[i] != o2[i]) exit_code(20 + i);\n"
+    "  if (o1[0] != -2 - 130560 || o1[1] != 10 + 129540) exit_code(24);\n\n"
+    "  /* 2. AArch64 bf16-dot: fast bfdot at EBF=0 == baseline BFDotAdd, AND EBF=1 falls back to BFDotAdd! */\n"
+    "  uint32_t bacc[4] = {0x00000000u, 0x3f800000u, 0x4e800000u, 0x7fc00001u};\n"
+    "  uint16_t ba[8]   = {0x0080,0x0000, 0xcb80,0x4b80, 0x3f80,0xce80, 0x3f80,0x0000};\n"
+    "  uint16_t bb[8]   = {0x3f00,0x0000, 0x3f80,0x3f80, 0x3f80,0x3f80, 0x3f80,0x0000};\n"
+    "  uint32_t bo_hw[4], bo_ref[4], bo_ebf1[4];\n"
+    "  a64_disp_bfdot((float*)bacc, 4, (uint8_t*)ba, 16, (uint8_t*)bb, 16, (float*)bo_hw, 4);\n"
+    "  a64_ref_bfdot((float*)bacc, 4, (uint8_t*)ba, 16, (uint8_t*)bb, 16, (float*)bo_ref, 4);\n"
+    "  if (bo_hw[0] != 0x00000000u || bo_hw[1] != 0x3f800000u || bo_hw[2] != 0x42800000u || bo_hw[3] != 0x7fc00000u) exit_code(30);\n"
+    "  for (int i = 0; i < 4; i++) if (bo_hw[i] != bo_ref[i]) exit_code(31 + i);\n"
+    "  /* Set FPCR.EBF (bit 13 = 0x2000): disp MUST fall back to ref (flushing 0x0080*0x3f00 to 0, NOT 0x00400000)! */\n"
+    "  uint64_t f0 = rd_fpcr();\n"
+    "  wr_fpcr(f0 | 0x2000ull);\n"
+    "  a64_disp_bfdot((float*)bacc, 4, (uint8_t*)ba, 16, (uint8_t*)bb, 16, (float*)bo_ebf1, 4);\n"
+    "  wr_fpcr(f0);\n"
+    "  for (int i = 0; i < 4; i++) if (bo_ebf1[i] != bo_ref[i]) exit_code(40 + i);\n\n"
+    "  /* 3. Ordered with-fp-ctrl on AArch64: RDN vs RUP, FTZ, FPCR+FPSR restored */\n"
+    "  uint64_t fpcr0 = rd_fpcr(), fpsr0 = rd_fpsr();\n"
+    "  uint64_t dr = (uint64_t)a64_fp_ctrl_div(1), du = (uint64_t)a64_fp_ctrl_div(2);\n"
+    "  if (rd_fpcr() != fpcr0 || rd_fpsr() != fpsr0) exit_code(50);\n"
+    "  if (du != dr + 1ull) exit_code(51);\n"
+    "  uint32_t z0 = (uint32_t)a64_fp_ctrl_ftz(0, 0x00800000u, 0x3f000000u);\n"
+    "  uint32_t z1 = (uint32_t)a64_fp_ctrl_ftz(4, 0x00800000u, 0x3f000000u);\n"
+    "  if (rd_fpcr() != fpcr0 || rd_fpsr() != fpsr0 || z0 != 0x00400000u || z1 != 0x00000000u) exit_code(52);\n"
+    "  if (guard_pick(0, 2) != 3 || guard_pick(18, 2) != 3 || guard_loop(18, 3) != 1) exit_code(53);\n"
+    "  if (guard_pick(22, 2) != 11 || guard_loop(22, 3) != 9) exit_code(54);\n"
+    "  wr_fpcr(fpcr0 | (1ull<<22) | (1ull<<19) | (1ull<<24));\n"
+    "  uint64_t ambient = rd_fpcr();\n"
+    "  if (a64_half(0x3f801000) != 0x3c00 || a64_half(0x33800000) != 1 || a64_widen(1) != 0x33800000) exit_code(55);\n"
+    "  uint64_t status = rd_fpsr();\n"
+    "  if (a64_scope(0x3f801000, 6) != 0x3c00 || a64_scope(1, 0) != 0 || rd_fpcr() != ambient || rd_fpsr() != status) exit_code(56);\n"
+    "  wr_fpcr(fpcr0);\n"
+    "  exit_code(0);\n}\n"))
+
+;;; ============================================================================
+;;; 6. Wasm32 Live Node Harness (verifies BOTH baseline SIMD128 & relaxed-simd .wasm)
+;;; ============================================================================
+
+(def- s3-wasm-harness-js () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const wasmPath = process.argv[2];\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));\n"
+    "const mem = new WebAssembly.Memory({ initial: 4 });\n"
+    "const inst = new WebAssembly.Instance(mod, { env: { memory: mem } });\n"
+    "const e = inst.exports;\n"
+    "const u8 = new Uint8Array(mem.buffer);\n"
+    "const i32 = new Int32Array(mem.buffer);\n"
+    "const u32 = new Uint32Array(mem.buffer);\n"
+    "const u16 = new Uint16Array(mem.buffer);\n"
+    "const f32 = new Float32Array(mem.buffer);\n"
+    "function chk(c, m) { if (!c) { console.error('WASM FAIL:', m); process.exit(1); } }\n"
+    "/* 1. v256 f32 ops */\n"
+    "f32.set([1,-2,3.5,4,-6,7,0.25,2], 0); f32.set([0.5,1,2.5,3,-1,1,0.75,1.5], 8);\n"
+    "const hs = e.s3_v256_f32_ops(0, 8n, 32, 8n, 64, 8n);\n"
+    "chk(f32[16] === 3 && f32[17] === -2 && f32[18] === 10 && f32[20] === -10 && hs === 37, 'v256 f32');\n"
+    "/* 2. Exact dots + relaxed_sdot (-1)*1 = -4 */\n"
+    "i32.set([-2, 10, 0x7fffffff, -100], 64);\n"
+    "u8.set(new Uint8Array(new Int8Array([-128,-128,-128,-128,127,127,127,127,1,2,3,4,-1,-1,-1,-1]).buffer), 300);\n"
+    "u8.set(new Uint8Array(new Int8Array([-128,-128,-128,-128,127,127,127,127,5,6,7,8,1,1,1,1]).buffer), 320);\n"
+    "e.s3_dot_s8(256, 16n, 300, 16n, 320, 16n, 340, 16n);\n"
+    "chk(i32[85] === -2 + 65536 && i32[86] === 10 + 64516 && i32[88] === -104, 'wasm sdot');\n"
+    "i32.set([0,0,0,0], 64);\n"
+    "e.s3_dot_rs87(256, 16n, 300, 16n, 320, 16n, 340, 16n);\n"
+    "chk(i32[88] === -4, 'wasm relaxed_sdot (-1)*1=-4');\n"
+    "/* 3. relaxed-madd union contract */\n"
+    "f32.set([1 + 2**-23, 0, -0, 3], 100); f32.set([1 - 2**-23, Infinity, 1, 4], 104); f32.set([-1, 1, -0, 5], 108);\n"
+    "e.s3_rmadd(400, 4n, 416, 4n, 432, 4n, 448, 4n);\n"
+    "chk(u32[112] === 0 || u32[112] === 0xa8800000, 'wasm relaxed-madd cancellation');\n"
+    "chk((u32[113] & 0x7fffffff) === 0x7fc00000 && u32[114] === 0x80000000 && f32[115] === 17, 'wasm relaxed-madd NaN/signed0');\n"
+    "/* 4. f16 & bf16 scalar RNE */\n"
+    "chk(e.s3_f16_rt(0x0001n) === 0x0001n && e.s3_f16_rt(0x8000n) === 0x8000n, 'wasm f16 rt');\n"
+    "chk(e.s3_f32_bits_to_f16(0x3f801000n) === 0x3c00n && e.s3_f32_bits_to_bf16(0x3f818000n) === 0x3f82n, 'wasm f16/bf16 RNE');\n"
+    "/* 5. Wasm32 bf16-dot pair-first with FTZ */\n"
+    "u32.set([0, 0x3f800000, 0x4e800000, 0], 128);\n"
+    "u16.set([0x0080,0, 0xcb80,0x4b80, 0x3f80,0xce80, 0x3f80,0x3f80], 280);\n"
+    "u16.set([0x3f00,0, 0x3f80,0x3f80, 0x3f80,0x3f80, 0x3f80,0x3f80], 296);\n"
+    "e.s3_bf16_dot(512, 4n, 560, 16n, 592, 16n, 640, 4n);\n"
+    "chk(u32[160] === 0 && u32[161] === 0x3f800000 && f32[163] === 2, 'wasm bf16-dot');\n"
+    "console.log('WASM_S3_ALL_OK');\n"))
+
+;;; ============================================================================
+;;; 7. Test Drivers: x86-64, AArch64, Mach-O64, Wasm32, and Fail-Closed Negatives
+;;; ============================================================================
+
+(def- run-x64-suite ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (let* ((p-aln (sh/path-join td "s3_port.aln"))
+         (x-aln (sh/path-join td "s3_x64.aln"))
+         (p-obj (sh/path-join td "s3_port.o"))
+         (x-obj (sh/path-join td "s3_x64.o"))
+         (p-hdr (sh/path-join td "s3_port.h"))
+         (x-hdr (sh/path-join td "s3_x64.h")) (mir (sh/path-join td "s3_x64.mir"))
+         (c-src (sh/path-join td "s3_x64_main.c"))
+         (exe (sh/path-join td "s3_x64_main"))
+         (isa-list "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni,avx512bf16"))
+    (write-file p-aln (s3-portable-src))
+    (write-file x-aln (s3-x64-isa-src))
+    (write-file c-src (s3-x64-harness-c))
+    ;; Compile baseline SSE2 portable object at -O2 with --verify-ir
+    (s3-ok "x86-64 baseline SSE2 -O2 --allow-fp-simd --verify-ir"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "-O2"
+            "--file" p-aln "--out-obj" p-obj "--emit-header" p-hdr "--verify-ir" "--ir-verify-bin" irv))
+    ;; Compile higher-ISA x86-64 object with cached isa-dispatch & with-fp-ctrl + --trap-mode sym:s3_test_trap
+    (s3-ok "x86-64 higher-ISA -O2 --allow-fp-simd --allow-isa ... --verify-ir"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--allow-isa" isa-list "-O2"
+            "--trap-mode" "sym:s3_test_trap"
+            "--file" x-aln "--out-obj" x-obj "--emit-header" x-hdr "--emit-mir" mir "--verify-ir" "--ir-verify-bin" irv))
+    (let ((m (read-file mir)))
+      (s3-check "post-epilogue vzeroupper immediately precedes call and return, without duplicates"
+        (and (s/contains m "(105)\n(9 \"xfn:guard_base\")") (s/contains m "(105)\n(21)") (not (s/contains m "(105)\n(105)")))))
+    ;; Audit zero undefined runtime symbols on baseline portable .o
+    (let ((nm-out (s3-ok "x86-64 baseline .o nm -u" (list "nm" "-u" p-obj))))
+      (s3-check "x86-64 baseline .o has 0 undefined symbols" (fx= (len (s/trim nm-out)) 0)))
+    ;; Audit STB_LOCAL .bss profile symbol & 0 cpuid in hot isa-dispatch + real VNNI/BF16/FMA/F16C encodings
+    (let ((sym-out (s3-ok "x86-64 higher-ISA .o readelf -s" (list "readelf" "-Ws" x-obj)))
+          (dis-out (s3-ok "x86-64 higher-ISA .o objdump -d" (list "objdump" "-d" "-M" "intel" x-obj))))
+      (s3-check "x86-64 profile symbol is STB_LOCAL OBJECT (never GLOBAL)"
+        (and (s/contains sym-out "xa_s3_profile_cpu_features")
+             (s/contains sym-out "OBJECT  LOCAL")
+             (not (s/contains sym-out "GLOBAL DEFAULT    3 xa_s3_profile_cpu_features"))))
+      (s3-check "x86-64 disassembly emits vpdpbusd, vdpbf16ps, vfmadd231ps, vcvtph2ps, vcvtneps2bf16, vpsllvd, stmxcsr, ldmxcsr"
+        (and (s/contains dis-out "vpdpbusd") (s/contains dis-out "vdpbf16ps")
+             (s/contains dis-out "vfmadd231ps") (s/contains dis-out "vcvtph2ps")
+             (s/contains dis-out "vcvtneps2bf16") (s/contains dis-out "vpsllvd")
+             (s/contains dis-out "stmxcsr") (s/contains dis-out "ldmxcsr")))
+      ;; Check hot dispatch function `x64_disp_usdot` has 0 cpuid instructions
+      (let ((fn-dis (s3-fn-dis dis-out "x64_disp_usdot")))
+        (s3-check "x86-64 hot isa-dispatch has 0 cpuid instructions"
+          (and (fx> (len fn-dis) 0) (not (s/contains fn-dis "cpuid")))))
+      (s3-check "x86-64 AVX2/AVX-512 leaves run vzeroupper before ret, baseline leaves never do"
+        (and (s/contains (s3-fn-dis dis-out "fma_avx2") "vzeroupper") (s/contains (s3-fn-dis dis-out "bfdot_hw") "vzeroupper")
+             (fx> (len (s3-fn-dis dis-out "fma_base")) 0) (not (s/contains (s3-fn-dis dis-out "fma_base") "vzeroupper"))
+             (not (s/contains (s3-fn-dis dis-out "x64_disp_fma") "vzeroupper")))))
+    ;; Link and run live on this host CPU (with AVX2/FMA/F16C/AVX-512 VNNI/BF16!)
+    (s3-ok "x86-64 link C11 harness with gcc"
+      (list "gcc" "-O2" "-Wall" "-Wextra" "-Werror" "-I" td c-src p-obj x-obj "-o" exe))
+    (let ((run-out (s3-ok "x86-64 live execution (SSE2 + AVX2/FMA/F16C + AVX-512 VNNI/BF16 + with-fp-ctrl)" (list exe))))
+      (s3-check "x86-64 live output confirms X64_S3_ALL_OK" (s/contains run-out "X64_S3_ALL_OK")))))
+
+(def- run-a64-suite ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (let* ((a-aln (sh/path-join td "s3_a64.aln"))
+         (a-obj (sh/path-join td "s3_a64.o"))
+         (m-obj (sh/path-join td "s3_a64_apple.o"))
+         (m-hdr (sh/path-join td "s3_a64_apple.h"))
+         (f-aln (sh/path-join td "s3_a64_feat.aln"))
+         (c-src (sh/path-join td "s3_a64_main.c"))
+         (c-obj (sh/path-join td "s3_a64_main.o"))
+         (exe (sh/path-join td "s3_a64_main"))
+         (qemu (s3-find-qemu))
+         (lld (s3-find-ld "ld.lld"))
+         (clang (sh/which "clang")))
+    (write-file a-aln (s3-a64-isa-src))
+    (write-file c-src (s3-a64-harness-c))
+    (s3-ok "AArch64 ELF64 -O2 dotprod,FP16,i8mm,bf16 --verify-ir"
+      (list alien "--target" "aarch64-none" "--allow-fp-simd" "--allow-isa" "neon-dotprod,neon-fp16,neon-i8mm,neon-bf16" "-O2"
+            "--file" a-aln "--out-obj" a-obj "--verify-ir" "--ir-verify-bin" irv))
+    ;; XNU traps EL0 ID_AA64* reads, so Apple targets accept only an explicit `:features` word
+    (s3-fail "Apple Mach-O64 rejects cached isa-dispatch" "forbidden on Apple AArch64"
+      (list alien "--target" "aarch64-apple-none" "--allow-fp-simd" "--allow-isa" "neon-dotprod,neon-fp16,neon-i8mm,neon-bf16" "-O2"
+            "--file" a-aln "--out-obj" m-obj))
+    (write-file f-aln (s/replace-all (s/replace-all (s3-a64-isa-src) "(isa-dispatch (" "(isa-dispatch :features feat (") "(def a64_disp_" "(def a64_disp_feat_"))
+    (write-file f-aln
+      (s/replace-all (read-file f-aln) "(out (slice u8 mut))) -> i64\n  (return (isa-dispatch" "(out (slice u8 mut)) (feat i64)) -> i64\n  (return (isa-dispatch"))
+    (write-file f-aln
+      (s/replace-all (read-file f-aln) "(out (slice f32 mut))) -> i64\n  (return (isa-dispatch" "(out (slice f32 mut)) (feat i64)) -> i64\n  (return (isa-dispatch"))
+    (s3-ok "AArch64 Apple Mach-O64 -O2 explicit :features dispatch --verify-ir"
+      (list alien "--target" "aarch64-apple-none" "--allow-fp-simd" "--allow-isa" "neon-dotprod,neon-fp16,neon-i8mm,neon-bf16" "-O2"
+            "--file" f-aln "--out-obj" m-obj "--emit-header" m-hdr "--verify-ir" "--ir-verify-bin" irv))
+    (s3-check "--emit-header defines the ALIEN_S_ISA_* feature bits" (s/contains (read-file m-hdr) "#define ALIEN_S_ISA_A64_BF16 16"))
+    (if (or (null qemu) (null lld) (null clang))
+      (progn (print "[SKIP] AArch64 live qemu-aarch64 exec (tool missing)") t)
+      (progn
+        (s3-ok "AArch64 assemble freestanding C harness"
+          (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-nostdlib" "-c" c-src "-o" c-obj))
+        (s3-ok "AArch64 link static ELF with ld.lld"
+          (list lld "-static" "-e" "_start" c-obj a-obj "-o" exe))
+        (s3-ok "AArch64 live qemu-aarch64 -cpu max (dotprod/i8mm/bf16 EBF=0 & EBF=1 fallback + with-fp-ctrl)"
+          (list qemu "-cpu" "max" exe))
+        t))))
+
+(def- run-wasm-suite ((alien str) (td str)) -> bool (!io !fs !exec)
+  (let* ((p-aln (sh/path-join td "s3_port.aln"))
+         (b-obj (sh/path-join td "s3_w32_base.o"))
+         (r-obj (sh/path-join td "s3_w32_rel.o"))
+         (b-wasm (sh/path-join td "s3_w32_base.wasm"))
+         (r-wasm (sh/path-join td "s3_w32_rel.wasm"))
+         (js-src (sh/path-join td "s3_w32_run.js"))
+         (wld (s3-find-ld "wasm-ld"))
+         (node (sh/which "node")))
+    (write-file js-src (s3-wasm-harness-js))
+    (s3-ok "Wasm32 baseline SIMD128 -O2 --allow-fp-simd"
+      (list alien "--target" "wasm32-none" "--allow-fp-simd" "-O2" "--file" p-aln "--out-obj" b-obj))
+    (s3-ok "Wasm32 Relaxed SIMD -O2 --allow-fp-simd --wasm-feature relaxed-simd"
+      (list alien "--target" "wasm32-none" "--allow-fp-simd" "--wasm-feature" "relaxed-simd" "-O2"
+            "--file" p-aln "--out-obj" r-obj))
+    (let ((bb (read-file b-obj)) (rb (read-file r-obj)))
+      (s3-check "Wasm32 baseline .o has +simd128 and ZERO +relaxed-simd"
+        (and (s/contains bb "simd128") (not (s/contains bb "relaxed-simd"))))
+      (s3-check "Wasm32 relaxed .o has +relaxed-simd and emits f32x4.relaxed_madd (FD 85 02) & relaxed_dot (FD 93 02)"
+        (and (s/contains rb "relaxed-simd")
+             (s3-has-bytes rb '(253 133 2))
+             (s3-has-bytes rb '(253 147 2)))))
+    (if (or (null wld) (null node))
+      (progn (print "[SKIP] Wasm32 live wasm-ld + node exec (tool missing)") t)
+      (progn
+        (s3-ok "Wasm32 link baseline .wasm"
+          (list wld "--no-entry" "--export-all" "--import-memory" b-obj "-o" b-wasm))
+        (s3-ok "Wasm32 link relaxed-simd .wasm"
+          (list wld "--no-entry" "--export-all" "--import-memory" r-obj "-o" r-wasm))
+        (let ((o1 (s3-ok "Wasm32 live node exec (baseline SIMD128)" (list node js-src b-wasm)))
+              (o2 (s3-ok "Wasm32 live node exec (Relaxed SIMD)" (list node js-src r-wasm))))
+          (s3-check "Wasm32 both baseline & relaxed-simd report WASM_S3_ALL_OK"
+            (and (s/contains o1 "WASM_S3_ALL_OK") (s/contains o2 "WASM_S3_ALL_OK"))))))))
+
+;; Both the compiler and the verifier must refuse every malformed `--allow-isa` list in `xs`.
+(def- run-bad-isa-lists ((alien str) (irv str) (src str) (obj str) (xs (list str))) -> bool (!io !exec)
+  (if (null xs)
+    t
+    (let ((x (car xs)))
+      (s3-fail (cat "compiler rejects --allow-isa '" x "'") "--allow-isa"
+        (list alien "--target" "x86-64-none" "--allow-fp-simd" "--allow-isa" x "--file" src "--out-obj" obj))
+      (s3-fail (cat "verifier rejects --allow-isa '" x "'") "--allow-isa"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--allow-isa" x "--air-file" src))
+      (run-bad-isa-lists alien irv src obj (cdr xs)))))
+
+(def- run-neg-suite ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (let* ((f-fma (sh/path-join td "neg_fma.aln"))
+         (f-fpc-rm (sh/path-join td "neg_fpc_rm.aln"))
+         (f-fpc-call (sh/path-join td "neg_fpc_call.aln"))
+         (f-fpc-res (sh/path-join td "neg_fpc_res.aln"))
+         (f-unguard (sh/path-join td "neg_unguard.aln"))
+         (f-bfty (sh/path-join td "neg_bfty.aln"))
+         (f-bfw (sh/path-join td "neg_bfw.aln"))
+         (f-disp (sh/path-join td "s3_x64.aln"))
+         (m-unguard (sh/path-join td "forged_unguard.mir"))
+         (m-2wr (sh/path-join td "forged_2wr.mir"))
+         (m-exp (sh/path-join td "forged_exp.mir"))
+         (m-alias (sh/path-join td "forged_alias.mir"))
+         (out-o (sh/path-join td "neg.o"))
+         (out-b (sh/path-join td "neg.bin")))
+    (write-file f-fma "(def bad_fma ((a (slice f32))) -> f32 (let ((v v128 (load-v128-f32 a 0))) (return (v128-f32x4-hsum (v128-f32x4-fma v v v)))))\n")
+    (write-file f-fpc-rm "(def bad_rm ((a (slice f32))) -> f32 (with-fp-ctrl 1 (let ((v v128 (load-v128-f32 a 0))) (return (v128-f32x4-hsum (v128-f32x4-relaxed-madd v v v))))) (return 0.0))\n")
+    (write-file f-fpc-call "(def- h ((x i64)) -> i64 (return x)) (def bad_c ((x i64)) -> i64 (with-fp-ctrl 1 (return (call-leaf h x))) (return 0))\n")
+    (write-file f-fpc-res "(def bad_r () -> i64 (with-fp-ctrl 16 (return 0)) (return 0))\n")
+    (write-file f-unguard "(def- f ((x i64)) -> i64 (attrs (isa avx2)) (return x)) (def c ((x i64)) -> i64 (return (call-leaf f x)))\n")
+    (write-file f-bfty "(def b ((f (slice f32))) -> f32 (let ((v v128 (load-v128-f32 f 0))) (return (v128-f32x4-hsum (v128-bf16-dot v v v)))))\n")
+    (write-file f-bfw "(def b ((f (slice f32)) (a (slice u8))) -> f32 (return (v128-f32x4-hsum (v128-bf16-dot (load-v128-f32 f 0) (load-v128-u16 a 0) (load-v256-u16 a 0)))))\n")
+    ;; Compiler fail-closed negatives
+    (s3-fail "reject --allow-isa without --allow-fp-simd" "--allow-fp-simd"
+      (list alien "--target" "x86-64-none" "--allow-isa" "avx2" "--file" f-disp "--out-obj" out-o))
+    (s3-fail "reject higher-ISA leaf without --allow-isa" "--allow-isa"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" f-disp "--out-obj" out-o))
+    (s3-fail "reject strict v128-f32x4-fma on baseline SSE2 x86-64" "isa fma"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" f-fma "--out-obj" out-o))
+    (s3-fail "reject strict v128-f32x4-fma on wasm32-none" "forbidden on wasm32-none"
+      (list alien "--target" "wasm32-none" "--allow-fp-simd" "--file" f-fma "--out-obj" out-o))
+    (s3-fail "reject relaxed-madd inside with-fp-ctrl" "forbidden inside (with-fp-ctrl"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" f-fpc-rm "--out-obj" out-o))
+    (s3-fail "reject call-leaf inside with-fp-ctrl" "forbidden inside (with-fp-ctrl"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" f-fpc-call "--out-obj" out-o))
+    (s3-fail "reject reserved mode bits in with-fp-ctrl" "0..15"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" f-fpc-res "--out-obj" out-o))
+    (s3-fail "reject with-fp-ctrl on wasm32-none" "not supported on wasm32-none"
+      (list alien "--target" "wasm32-none" "--allow-fp-simd" "--file" f-fpc-call "--out-obj" out-o))
+    (s3-fail "reject cached isa-dispatch on flat --out-bin" "--out-bin"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--allow-isa" "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni,avx512bf16"
+            "--file" f-disp "--out-bin" out-b))
+    (s3-fail "reject unguarded direct call-leaf into higher-ISA leaf" "unguarded direct call-leaf"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--allow-isa" "avx2" "--file" f-unguard "--out-obj" out-o))
+    (s3-fail "reject f32 lanes as bf16-dot inputs" "bf16-dot expects matching-width"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" f-bfty "--out-obj" out-o))
+    (s3-fail "reject mismatched bf16-dot input widths" "bf16-dot expects matching-width"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" f-bfw "--out-obj" out-o))
+    (write-file f-unguard (s/replace-all (s3-guard-src "avx2") ":features feat" ":features (shl 1 2)"))
+    (s3-fail "reject folded nonzero feature word" "non-zero constant"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--allow-isa" "avx2" "--file" f-unguard "--out-obj" out-o))
+    (write-file f-unguard "(def bad_lane ((a (slice u8))) -> i64 (return (v256-i32x8-extract (load-v256-i32 a 0) (+ 7 1))))\n")
+    (s3-fail "reject folded lane past end" "lane index out of range"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" f-unguard "--out-obj" out-o))
+    (write-file f-unguard "(def bad_shift ((a (slice u8))) -> i64 (return (v256-i32x8-extract (v256-i32x8-shl-imm (load-v256-i32 a 0) (shl 1 5)) 0)))\n")
+    (s3-fail "reject folded shift past 31" "shift immediate must be 0..31"
+      (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" f-unguard "--out-obj" out-o))
+    (run-bad-isa-lists alien irv f-fma out-o '("avx2," ",avx2" "avx2,,fma" "AVX2" "avx2 " "avx3" "neon-bf16"))
+    ;; Independent alien-ir-verify forged-MIR negative kills (well-formed -v2 entries so each hits its exact rule)
+    (let ((ev-of (lambda ((nm str)) -> str
+                   (cat " (ev 1 (air-fn \"" nm "\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy) (calls)))"))))
+      (write-file m-unguard
+        (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n ((\"xfn:fast_def\" 0 0 t ((0 \"xfn:fast_def\") (471 0 1 2) (21)) nil" (ev-of "fast_def") ")\n"
+             "  (\"xfn:caller\" 0 0 t ((0 \"xfn:caller\") (9 \"xfn:fast_def\") (21)) nil" (ev-of "caller") "))\n"
+             " (fs-s3-meta (sdata-table ()) (fn-isas ((\"xfn:fast_def\" (\"fma\"))))))\n"))
+      (write-file m-2wr
+        (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n ((\"xfn:xa_s3_isa_probe_cold\" 0 0 t ((0 \"xfn:xa_s3_isa_probe_cold\") (4 0 1) (103) (17 \"xa_s3_profile_cpu_features\" 0) (17 \"xa_s3_profile_cpu_features\" 0) (21)) nil" (ev-of "xa_s3_isa_probe_cold") "))\n"
+             " (fs-s3-meta (sdata-table ((\"xa_s3_profile_cpu_features\" profile 8 8))) (fn-isas ())))\n"))
+      (write-file m-exp
+        (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n ((\"xfn:xa_s3_isa_probe_cold\" 0 0 t ((0 \"xfn:xa_s3_isa_probe_cold\") (21)) nil" (ev-of "xa_s3_isa_probe_cold") "))\n"
+             " (fs-s3-meta (sdata-table ((\"xa_s3_profile_cpu_features\" export 8 8))) (fn-isas ())))\n"))
+      (write-file m-alias
+        (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n ((\"xfn:xa_s3_isa_probe_cold\" 0 0 t ((0 \"xfn:xa_s3_isa_probe_cold\") (103) (17 \"xa_s3_profile_cpu_features\" 0) (21)) nil" (ev-of "xa_s3_isa_probe_cold") ")\n"
+             "  (\"xfn:user_alias\" 0 0 t ((0 \"xfn:user_alias\") (15 0 \"xa_s3_profile_cpu_features\") (21)) nil" (ev-of "user_alias") "))\n"
+             " (fs-s3-meta (sdata-table ((\"xa_s3_profile_cpu_features\" profile 8 8))) (fn-isas ())))\n")))
+    (s3-fail "IRV forged-MIR kill: unguarded internal call to exported higher-ISA leaf" "unguarded"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--allow-isa" "fma" "--air-file" m-unguard))
+    (s3-fail "IRV forged-MIR kill: missing CLI --allow-isa on higher-ISA MIR" "not authorized by CLI --allow-isa"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" m-unguard))
+    (s3-fail "IRV forged-MIR kill: second writer to profile symbol" "duplicate profile symbol store"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--allow-isa" "fma" "--air-file" m-2wr))
+    (s3-fail "IRV forged-MIR kill: exported profile symbol" "non-profile"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--allow-isa" "fma" "--air-file" m-exp))
+    (s3-fail "IRV forged-MIR kill: user alias on profile symbol" "static data namespaces: xa_s3_profile_cpu_features"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--allow-isa" "fma" "--air-file" m-alias))
+    t))
+
+;; Exercise the actual MIR verifier, not just its instruction classifier. A store ending at the saved rbp
+;; (rsp+32) fits; moving it by one byte or widening it over the return address must fail.
+(def- s3-frame-tests ((irv str) (td str)) -> bool (!io !fs !exec)
+  (let* ((p (sh/path-join td "frame.mir"))
+         (argv (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--allow-isa" "avx2,avx512f" "--air-file" p))
+         (dump (lambda ((store str)) -> str
+                 (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:frame\" 0 0 t ((0 \"xfn:frame\") (18 5) (1 5 4) (20 0) (12 4 32) (118 0 0) " store
+                      " (1 4 5) (19 5) (4 0 1) (105) (21)) nil (ev 1 (air-fn \"frame\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))))"
+                      " (fs-s3-meta (sdata-table ()) (fn-isas ((\"xfn:frame\" (\"avx2\" \"avx512f\"))))))\n"))))
+    (write-file p (dump "(128 4 0 0)"))
+    (s3-ok "IRV accepts exact-fit YMM store" argv)
+    (write-file p (dump "(128 4 1 0)"))
+    (s3-fail "IRV rejects one-byte YMM frame overrun" "overlaps protected frame header/retaddr" argv)
+    (write-file p (dump "(327 4 0 0)"))
+    (s3-fail "IRV rejects ZMM store across return address" "overlaps protected frame header/retaddr" argv)
+    (write-file p (dump "(327 4 bad 0)"))
+    (s3-fail "IRV rejects malformed ZMM displacement" "invalid" argv)))
+
+;; R4 Finding 1 (Opus H1): Alien-S signed-zero `with-fp-ctrl` differential source across scalar `f32`, `v128`, `v256`.
+(def- r4-signed-zero-aln () -> str
+  (cat
+    "(def r4_z_s ((mode i64) (a (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let ((one f32 (load-f32 a 0)) (pz f32 (load-f32 a 4)) (neg f32 (load-f32 a 8)))\n"
+    "    (with-fp-ctrl mode\n"
+    "      (put-f32! out 0 (f32/ one pz))\n"
+    "      (put-f32! out 4 (f32+ pz pz))\n"
+    "      (put-f32! out 8 (f32- pz pz))\n"
+    "      (put-f32! out 12 (f32* one pz))\n"
+    "      (put-f32! out 16 (f32* neg pz))))\n"
+    "  (return 0))\n"
+    "(def r4_z_128 ((mode i64) (a (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let ((v1 v128 (load-v128-f32 a 0)) (vpz v128 (load-v128-f32 a 16)) (vn v128 (load-v128-f32 a 32)))\n"
+    "    (with-fp-ctrl mode\n"
+    "      (put-v128-f32! out 0 (v128-f32x4-add vpz vpz))\n"
+    "      (put-v128-f32! out 16 (v128-f32x4-sub vpz vpz))\n"
+    "      (put-v128-f32! out 32 (v128-f32x4-mul v1 vpz))\n"
+    "      (put-v128-f32! out 48 (v128-f32x4-mul vn vpz))))\n"
+    "  (return 0))\n"
+    "(def r4_z_256 ((mode i64) (a (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "  (let ((v1 v256 (load-v256-f32 a 0)) (vpz v256 (load-v256-f32 a 32)) (vn v256 (load-v256-f32 a 64)))\n"
+    "    (with-fp-ctrl mode\n"
+    "      (put-v256-f32! out 0 (v256-f32x8-add vpz vpz))\n"
+    "      (put-v256-f32! out 32 (v256-f32x8-sub vpz vpz))\n"
+    "      (put-v256-f32! out 64 (v256-f32x8-mul v1 vpz))\n"
+    "      (put-v256-f32! out 96 (v256-f32x8-mul vn vpz))))\n"
+    "  (return 0))\n"
+    "(def r4_mv_i64 ((mode i64) (x i64) (y i64)) -> (values i64 i64)\n"
+    "  (with-fp-ctrl mode (return (values (+ x mode) (- y mode))))\n"
+    "  (return (values 0 0)))\n"
+    "(def r4_mv_f64 ((mode i64) (a (slice u8))) -> (values f64 f64)\n"
+    "  (let ((one f64 (f32->f64 (load-f32 a 0))) (pz f64 (f32->f64 (load-f32 a 4))))\n"
+    "    (with-fp-ctrl mode (return (values (f64/ one pz) (f64+ pz pz)))))\n"
+    "  (return (values 0.0 0.0)))\n"
+    "(def r4_ret_u64 ((mode i64) (x u64)) -> u64 (with-fp-ctrl mode (return (+ x 7))) (return 0))\n"
+    "(def r4_ret_usize ((mode i64) (x usize)) -> usize (with-fp-ctrl mode (return (+ x 11))) (return 0))\n"
+    "(def r4_ret_isize ((mode i64) (x isize)) -> isize (with-fp-ctrl mode (return (- x 3))) (return 0))\n"))
+
+;; C11 harness hashing all 16 `with-fp-ctrl` modes for scalar/v128/v256 signed-zero + multi-value/u64/usize/isize returns.
+(def- r4-signed-zero-c ((is-a64 bool)) -> str
+  (cat
+    "#include <stdint.h>\n#include <stddef.h>\n"
+    (if is-a64 "" "#include <stdio.h>\n")
+    "struct mv_i64 { int64_t a, b; };\n"
+    "struct mv_f64 { double a, b; };\n"
+    "extern int64_t r4_z_s(int64_t m, const float *a, int64_t al, float *o, int64_t ol);\n"
+    "extern int64_t r4_z_128(int64_t m, const float *a, int64_t al, float *o, int64_t ol);\n"
+    "extern int64_t r4_z_256(int64_t m, const float *a, int64_t al, float *o, int64_t ol);\n"
+    "extern struct mv_i64 r4_mv_i64(int64_t m, int64_t x, int64_t y);\n"
+    "extern struct mv_f64 r4_mv_f64(int64_t m, const float *a, int64_t al);\n"
+    "extern uint64_t r4_ret_u64(int64_t m, uint64_t x);\n"
+    "extern size_t r4_ret_usize(int64_t m, size_t x);\n"
+    "extern ptrdiff_t r4_ret_isize(int64_t m, ptrdiff_t x);\n"
+    "static uint32_t fb(float f) { union { float f; uint32_t u; } v; v.f = f; return v.u; }\n"
+    "static uint64_t db(double d) { union { double d; uint64_t u; } v; v.d = d; return v.u; }\n"
+    "static uint64_t mix(uint64_t h, uint32_t x) { return (h ^ (uint64_t)x) * 1099511628211ULL; }\n"
+    "static uint64_t run_all(void) {\n"
+    "  float sa[4] = {1.0f, 0.0f, -1.0f, 0.0f}, so[8];\n"
+    "  float va[24], vo[32];\n"
+    "  for (int i = 0; i < 8; i++) { va[i] = 1.0f; va[8+i] = 0.0f; va[16+i] = -1.0f; }\n"
+    "  uint64_t h = 14695981039346656037ULL;\n"
+    "  for (int m = 0; m < 16; m++) {\n"
+    "    r4_z_s(m, sa, 16, so, 32);\n"
+    "    if (fb(so[0]) != 0x7f800000u) return 1000u + (uint64_t)m;\n"
+    "    if (fb(so[1]) != 0x00000000u) return 2000u + (uint64_t)m;\n"
+    "    if (fb(so[2]) != (((m & 3) == 1) ? 0x80000000u : 0x00000000u)) return 3000u + (uint64_t)m;\n"
+    "    if (fb(so[3]) != 0x00000000u || fb(so[4]) != 0x80000000u) return 4000u + (uint64_t)m;\n"
+    "    for (int j = 0; j < 5; j++) h = mix(h, fb(so[j]));\n"
+    "    float v128a[12] = {1,1,1,1, 0,0,0,0, -1,-1,-1,-1};\n"
+    "    r4_z_128(m, v128a, 48, vo, 64);\n"
+    "    for (int j = 0; j < 16; j++) h = mix(h, fb(vo[j]));\n"
+    "    if (fb(vo[0]) != 0x00000000u || fb(vo[4]) != (((m & 3) == 1) ? 0x80000000u : 0x00000000u)) return 5000u + (uint64_t)m;\n"
+    "    r4_z_256(m, va, 96, vo, 128);\n"
+    "    for (int j = 0; j < 32; j++) h = mix(h, fb(vo[j]));\n"
+    "    if (fb(vo[0]) != 0x00000000u || fb(vo[8]) != (((m & 3) == 1) ? 0x80000000u : 0x00000000u)) return 6000u + (uint64_t)m;\n"
+    "    struct mv_i64 mi = r4_mv_i64(m, 100, 50);\n"
+    "    if (mi.a != 100 + m || mi.b != 50 - m) return 7000u + (uint64_t)m;\n"
+    "    struct mv_f64 mf = r4_mv_f64(m, sa, 16);\n"
+    "    if (db(mf.a) != 0x7ff0000000000000ULL || db(mf.b) != 0ULL) return 8000u + (uint64_t)m;\n"
+    "    if (r4_ret_u64(m, 40u) != 47u || r4_ret_usize(m, 30u) != 41u || r4_ret_isize(m, 10) != 7) return 9000u + (uint64_t)m;\n"
+    "  }\n"
+    "  return h;\n}\n"
+    (if is-a64
+      (cat "static void emit_hex(uint64_t v) {\n"
+           "  char buf[18]; static const char H[] = \"0123456789abcdef\";\n"
+           "  for (int i = 0; i < 16; i++) buf[i] = H[(v >> (60 - i * 4)) & 15u];\n"
+           "  buf[16] = '\\n';\n"
+           "  register long x0 __asm__(\"x0\") = 1; register long x1 __asm__(\"x1\") = (long)buf;\n"
+           "  register long x2 __asm__(\"x2\") = 17; register long x8 __asm__(\"x8\") = 64;\n"
+           "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x1), \"r\"(x2), \"r\"(x8) : \"memory\");\n}\n"
+           "void _start(void) {\n"
+           "  uint64_t h = run_all();\n"
+           "  emit_hex(h);\n"
+           "  register long x0 __asm__(\"x0\") = (h < 10000u) ? 1 : 0; register long x8 __asm__(\"x8\") = 93;\n"
+           "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8));\n  __builtin_unreachable();\n}\n")
+      "int main(void) { uint64_t h = run_all(); printf(\"%016llx\\n\", (unsigned long long)h); return h < 10000u ? 1 : 0; }\n")))
+
+;; Little-endian ELF64 read/patch helpers for tampered-object negative tests (Opus M4 + Astra M4).
+(def- s3-le ((s str) (off i64) (n i64)) -> any
+  (let ((loop (lambda (self (i i64) (acc any)) -> any
+                (if (fx< i off) acc (self self (fx- i 1) (+ (* acc 256) (at s i)))))))
+    (loop loop (fx+ off (fx- n 1)) 0)))
+
+(def- s3-put-le ((s str) (off i64) (n i64) (val any)) -> str
+  (let* ((u (if (< val 0) (+ val 18446744073709551616) val))
+         (mk (lambda (self (k i64) (v any) (acc (list str))) -> str
+               (if (fx<= k 0) (bytes-concat (reverse acc))
+                 (self self (fx- k 1) (/ v 256) (cons (bytes-byte (mod v 256)) acc)))))
+         (patch (mk mk n u nil)))
+    (cat (sub s 0 off) patch (sub s (fx+ off n) (len s)))))
+
+(def- s3-cstr ((s str) (off i64)) -> str
+  (let ((go (lambda (self (i i64)) -> str
+              (if (or (fx>= i (len s)) (fx= (at s i) 0)) (sub s off i) (self self (fx+ i 1))))))
+    (go go off)))
+
+;; Find section header offset `shoff + 64*i` by exact name in ELF64 `s`, or `-1`.
+(def- s3-elf-find-sh ((s str) (want str)) -> i64
+  (let* ((shoff (s3-le s 40 8))
+         (shn (s3-le s 60 2))
+         (shs (s3-le s 62 2))
+         (str-off (s3-le s (fx+ (fx+ shoff (fx* 64 shs)) 24) 8))
+         (go (lambda (self (i i64)) -> i64
+               (if (fx>= i shn) -1
+                 (let* ((h (fx+ shoff (fx* 64 i))) (nm (s3-cstr s (fx+ str-off (s3-le s h 4)))))
+                   (if (equal nm want) h (self self (fx+ i 1))))))))
+    (go go 0)))
+
+;; Find byte offset of first `.rela.text` entry targeting `.bss` section symbol or `xa_s3_profile_cpu_features`, or `-1`.
+(def- s3-elf-find-prof-rela ((s str)) -> (pair i64 i64)
+  (let* ((rh (s3-elf-find-sh s ".rela.text"))
+         (sh (s3-elf-find-sh s ".symtab"))
+         (bh (s3-elf-find-sh s ".bss"))
+         (shoff (s3-le s 40 8))
+         (bi (if (fx>= bh 0) (/ (fx- bh shoff) 64) -1))
+         (th (s3-elf-find-sh s ".text"))
+         (ti (if (fx>= th 0) (/ (fx- th shoff) 64) -1))
+         (roff (s3-le s (fx+ rh 24) 8))
+         (rsz (s3-le s (fx+ rh 32) 8))
+         (soff (s3-le s (fx+ sh 24) 8))
+         (ssz (s3-le s (fx+ sh 32) 8))
+         (text-si
+           (let ((f
+                   (lambda (self (p i64) (idx i64)) -> i64
+                     (cond
+                       ((fx>= p (fx+ soff ssz)) -1)
+                       ((fx= (s3-le s (fx+ p 6) 2) ti) idx)
+                       (t (self self (fx+ p 24) (fx+ idx 1)))))))
+             (f f (fx+ soff 24) 1)))
+         (rp (let ((g (lambda (self (p i64)) -> i64
+                        (if (fx>= p (fx+ roff rsz)) -1
+                          (let* ((si (/ (s3-le s (fx+ p 8) 8) 4294967296))
+                                 (s-sh (s3-le s (fx+ (fx+ soff (fx* 24 si)) 6) 2)))
+                            (if (fx= s-sh bi) p (self self (fx+ p 24))))))))
+               (g g roff))))
+    (cons rp text-si)))
+
+;; Run tampered-ELF negative tests for cached `isa-dispatch` on one architecture (`x64-p`).
+(def- run-r4-tampered-elf-one ((alien str) (irv str) (td str) (x64-p bool)) -> bool (!io !fs !exec)
+  (let* ((tgt (if x64-p "x86-64-none" "aarch64-none"))
+         (isa-s (if x64-p "avx2" "neon-dotprod"))
+         (tag (if x64-p "x64" "a64"))
+         (aln (sh/path-join td (cat "r4_prof_" tag ".aln")))
+         (obj (sh/path-join td (cat "r4_prof_" tag ".o")))
+         (mir (sh/path-join td (cat "r4_prof_" tag ".mir")))
+         (bad (sh/path-join td (cat "r4_prof_bad_" tag ".o")))
+         (v-cmd (lambda ((o str)) -> (list str)
+                  (list irv "--target" tgt "--strict-unpriv" "--allow-fp-simd" "--allow-isa" isa-s "--air-file" mir "--obj-file" o))))
+    (write-file aln
+      (cat "(def- hw ((x i64)) -> i64 (attrs (isa " isa-s ")) (return (+ x 1)))\n"
+           "(def- sw ((x i64)) -> i64 (return (+ x 2)))\n"
+           "(def entry ((x i64)) -> i64 (return (isa-dispatch ((" isa-s ") hw x) (t sw x))))\n"))
+    (s3-ok (cat "R4 " tag " compile cached isa-dispatch .o + .mir")
+      (list alien "--target" tgt "--allow-fp-simd" "--allow-isa" isa-s "-O2" "--file" aln "--out-obj" obj "--emit-mir" mir "--verify-ir" "--ir-verify-bin" irv))
+    (s3-ok (cat "R4 " tag " clean cached isa-dispatch --obj-file passes") (v-cmd obj))
+    (let* ((raw (read-file obj))
+           (bh (s3-elf-find-sh raw ".bss"))
+           (pr (s3-elf-find-prof-rela raw))
+           (rp (car pr)) (tsi (cdr pr)))
+      (s3-check (cat "R4 " tag " found .bss and profile relocation") (and (fx>= bh 0) (fx>= rp 0) (fx> tsi 0)))
+      ;; 1. .bss sh_addralign < 8 (4)
+      (write-file bad (s3-put-le raw (fx+ bh 48) 8 4))
+      (s3-fail (cat "R4 " tag " reject .bss sh_addralign=4") "sh_addralign" (v-cmd bad))
+      ;; 2. .bss sh_addralign non-power-of-two (12)
+      (write-file bad (s3-put-le raw (fx+ bh 48) 8 12))
+      (s3-fail (cat "R4 " tag " reject .bss sh_addralign=12") "sh_addralign" (v-cmd bad))
+      ;; 3. Tampered profile relocation addend
+      (write-file bad (s3-put-le raw (fx+ rp 16) 8 (if x64-p -8 4)))
+      (s3-fail (cat "R4 " tag " reject tampered profile reloc addend") "does not target" (v-cmd bad))
+      ;; 4. Tampered profile relocation type
+      (let* ((old-info (s3-le raw (fx+ rp 8) 8)) (si (/ old-info 4294967296))
+             (bad-rt (if x64-p 4 283)))
+        (write-file bad (s3-put-le raw (fx+ rp 8) 8 (+ (* si 4294967296) bad-rt)))
+        (s3-fail (cat "R4 " tag " reject tampered profile reloc type") "not an allowed" (v-cmd bad)))
+      ;; 5. Tampered profile relocation offset
+      (write-file bad (s3-put-le raw rp 8 (fx+ (s3-le raw rp 8) (if x64-p 1 4))))
+      (s3-fail (cat "R4 " tag " reject tampered profile reloc offset") (if x64-p "PC32 profile relocation" "invalid instruction bytes") (v-cmd bad))
+      ;; 6. Tampered profile relocation retargeted to .text symbol (single reloc + full AArch64 HI/LO pair)
+      (let* ((old-info (s3-le raw (fx+ rp 8) 8)) (rt (mod old-info 4294967296)))
+        (write-file bad (s3-put-le raw (fx+ rp 8) 8 (+ (* tsi 4294967296) rt)))
+        (s3-fail (cat "R4 " tag " reject profile reloc retargeted to .text")
+          (if x64-p "object relocations" "unpaired AArch64 HI/LO") (v-cmd bad))
+        (if (not x64-p)
+          (let* ((rp2 (fx+ rp 24)) (rt2 (mod (s3-le raw (fx+ rp2 8) 8) 4294967296))
+                 (p1 (s3-put-le raw (fx+ rp 8) 8 (+ (* tsi 4294967296) rt)))
+                 (p2 (s3-put-le p1 (fx+ rp2 8) 8 (+ (* tsi 4294967296) rt2))))
+            (write-file bad p2)
+            (s3-fail "R4 a64 reject profile HI/LO reloc pair retargeted to .text" "object relocations" (v-cmd bad)))
+          t))
+      ;; 7. Finding 8 (Astra M2): Tampered profile relocation load/store direction (x64 0x8B<->0x89, AArch64 ldr<->str)
+      (let* ((th (s3-elf-find-sh raw ".text"))
+             (toff (s3-le raw (fx+ th 24) 8))
+             (r-off (s3-le raw rp 8)))
+        (if x64-p
+          (let* ((op-pos (fx+ toff (fx- r-off 2)))
+                 (old-b (s3-le raw op-pos 1))
+                 (new-b (fxxor old-b 2)))
+            (s3-check "R5 x64 profile reloc opcode is 0x8B or 0x89" (or (fx= old-b 139) (fx= old-b 137)))
+            (write-file bad (s3-put-le raw op-pos 1 new-b))
+            (s3-fail "R5 x64 reject tampered profile reloc direction (0x8B<->0x89)" "static relocation binding mismatch" (v-cmd bad)))
+          (let* ((ld-pos (fx+ toff (fx+ r-off 8)))
+                 (old-w (s3-le raw ld-pos 4))
+                 (new-w (fxxor old-w 4194304)))
+            (write-file bad (s3-put-le raw ld-pos 4 new-w))
+            (s3-fail "R5 a64 reject tampered profile reloc direction (ldr<->str)" "static relocation binding mismatch" (v-cmd bad))))))
+    t))
+
+;; Run all R4 regression tests sealing all 12 R3 review findings across x86-64, AArch64 ELF64, and Apple Mach-O64.
+(def- run-r4-regressions ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (let* ((z-aln (sh/path-join td "r4_zero.aln"))
+         (z-cx (sh/path-join td "r4_zero_x64.c"))
+         (z-ca (sh/path-join td "r4_zero_a64.c"))
+         (qemu (s3-find-qemu)) (lld (s3-find-ld "ld.lld")) (clang (sh/which "clang"))
+         (x64-hashes nil) (a64-hashes nil))
+    (write-file z-aln (r4-signed-zero-aln))
+    (write-file z-cx (r4-signed-zero-c nil))
+    (write-file z-ca (r4-signed-zero-c t))
+    ;; Finding 1 (Opus H1) + Finding 9 (Astra M2 + Opus M5): live differential +-0 & multi-value/u64/usize/isize at -O1/-O2/-Os
+    (let ((run-opt (lambda ((opt str)) -> bool
+                     (let ((xo (sh/path-join td (cat "r4_zx" opt ".o")))
+                           (xe (sh/path-join td (cat "r4_zx" opt)))
+                           (ao (sh/path-join td (cat "r4_za" opt ".o")))
+                           (co (sh/path-join td (cat "r4_zca" opt ".o")))
+                           (ae (sh/path-join td (cat "r4_za" opt))))
+                       (s3-ok (cat "R4 x86-64 " opt " signed-zero + mv/u64/usize/isize --verify-ir")
+                         (list alien "--target" "x86-64-none" "--allow-fp-simd" opt "--file" z-aln "--out-obj" xo "--verify-ir" "--ir-verify-bin" irv))
+                       (s3-ok (cat "R4 x86-64 " opt " link") (list "gcc" "-O2" "-Wall" "-Wextra" "-Werror" z-cx xo "-o" xe))
+                       (let ((xh (s/trim (s3-ok (cat "R4 x86-64 " opt " live exec") (list xe)))))
+                         (s3-ok (cat "R4 AArch64 " opt " signed-zero + mv/u64/usize/isize --verify-ir")
+                           (list alien "--target" "aarch64-none" "--allow-fp-simd" opt "--file" z-aln "--out-obj" ao "--verify-ir" "--ir-verify-bin" irv))
+                         (if (and (not (null qemu)) (not (null lld)) (not (null clang)))
+                           (progn
+                             (s3-ok (cat "R4 AArch64 " opt " compile C") (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-nostdlib" "-c" z-ca "-o" co))
+                             (s3-ok (cat "R4 AArch64 " opt " link") (list lld "-static" "-e" "_start" co ao "-o" ae))
+                             (let ((ah (s/trim (s3-ok (cat "R4 AArch64 " opt " live qemu exec") (list qemu "-cpu" "max" ae)))))
+                               (s3-check (cat "R4 " opt " AArch64 == x86-64 bit-identical across all 16 fp-ctrl modes (" xh ")") (equal ah xh))))
+                           t))))))
+      (run-opt "-O1") (run-opt "-O2") (run-opt "-Os"))
+    ;; Finding 2 (Astra H1): large non-fixnum i64 constants rejected WITHOUT --verify-ir on x86-64 and AArch64
+    (let ((fb (sh/path-join td "r4_bigfeat.aln")) (bo (sh/path-join td "r4_bigfeat.o")))
+      (write-file fb (s/replace-all (s3-guard-src "avx2") ":features feat" ":features 1152921504606846978"))
+      (s3-fail "R4 x86-64 reject large non-fixnum i64 constant :features (no --verify-ir)" "non-zero constant"
+        (list alien "--target" "x86-64-none" "--allow-fp-simd" "--allow-isa" "avx2" "-O2" "--file" fb "--out-obj" bo))
+      (write-file fb (s/replace-all (s3-guard-src "avx2") ":features feat" ":features (bit-or 1152921504606846976 4)"))
+      (s3-fail "R4 x86-64 reject large non-fixnum i64 bit-or constant :features" "non-zero constant"
+        (list alien "--target" "x86-64-none" "--allow-fp-simd" "--allow-isa" "avx2" "-O2" "--file" fb "--out-obj" bo))
+      (write-file fb (s/replace-all (s3-guard-src "neon-dotprod") ":features feat" ":features 1152921504606846978"))
+      (s3-fail "R4 AArch64 reject large non-fixnum i64 constant :features (no --verify-ir)" "non-zero constant"
+        (list alien "--target" "aarch64-none" "--allow-fp-simd" "--allow-isa" "neon-dotprod" "-O2" "--file" fb "--out-obj" bo)))
+    ;; Finding 7 (Opus M1): 12 live i64 locals + variable shift / bf16-dot / f32->bf16 on AArch64 ELF64 & Apple Mach-O64 under --verify-ir
+    (let ((fx9 (sh/path-join td "r4_a64_x9.aln")) (o-elf (sh/path-join td "r4_a64_x9.o")) (o-mo (sh/path-join td "r4_a64_x9_apple.o")))
+      (write-file fx9
+        (cat "(def r4_x9_live ((a (slice u8)) (b (slice f32)) (out (slice u8 mut)) (k i64)) -> i64\n"
+             "  (let* ((v0 i64 (+ k 1)) (v1 i64 (+ k 2)) (v2 i64 (+ k 3)) (v3 i64 (+ k 4))\n"
+             "         (v4 i64 (+ k 5)) (v5 i64 (+ k 6)) (v6 i64 (+ k 7)) (v7 i64 (+ k 8))\n"
+             "         (v8 i64 (+ k 9)) (v9 i64 (+ k 10)) (v10 i64 (+ k 11)) (v11 i64 (+ k 12))\n"
+             "         (vi v128 (load-v128-i32 a 0)) (vc v128 (load-v128-i32 a 16))\n"
+             "         (vf v128 (load-v128-f32 b 0)) (vu v128 (load-v128-u16 a 32)))\n"
+             "    (put-v128-i32! out 0 (v128-i32x4-shl vi vc))\n"
+             "    (put-v128-i32! out 16 (v128-i32x4-shr vi vc))\n"
+             "    (put-v128-i32! out 32 (v128-i32x4-sar vi vc))\n"
+             "    (put-v128-f32! out 48 (v128-bf16-dot vf vu vu))\n"
+             "    (put-v128-u16! out 64 (v128-f32x4->bf16x4 vf))\n"
+             "    (return (+ (+ (+ (+ v0 v1) (+ v2 v3)) (+ (+ v4 v5) (+ v6 v7))) (+ (+ v8 v9) (+ v10 v11))))))\n"))
+      (s3-ok "R4 AArch64 ELF64 12 live i64 + vshift/bfdot/bf16-narrow --verify-ir"
+        (list alien "--target" "aarch64-none" "--allow-fp-simd" "-O2" "--file" fx9 "--out-obj" o-elf "--verify-ir" "--ir-verify-bin" irv))
+      (s3-ok "R4 AArch64 Apple Mach-O64 12 live i64 + vshift/bfdot/bf16-narrow --verify-ir"
+        (list alien "--target" "aarch64-apple-none" "--allow-fp-simd" "-O2" "--file" fx9 "--out-obj" o-mo "--verify-ir" "--ir-verify-bin" irv)))
+    ;; Finding 8 (Astra M1): -Os inlining must not leave stale feat-fns metadata on x86-64 or AArch64
+    (let ((fos (sh/path-join td "r4_os_feat.aln")) (ox (sh/path-join td "r4_os_x64.o")) (oa (sh/path-join td "r4_os_a64.o")))
+      (write-file fos
+        (cat "(def- hw ((x i64)) -> i64 (attrs (isa avx2)) (return (+ x 10)))\n"
+             "(def- sw ((x i64)) -> i64 (return (+ x 20)))\n"
+             "(def- disp_priv ((x i64) (feat i64)) -> i64 (return (isa-dispatch :features feat ((avx2) hw x) (t sw x))))\n"
+             "(def disp_pub ((x i64) (feat i64)) -> i64 (return (call-leaf disp_priv x feat)))\n"))
+      (s3-ok "R4 x86-64 -Os private explicit :features dispatcher --verify-ir"
+        (list alien "--target" "x86-64-none" "--allow-fp-simd" "--allow-isa" "avx2" "-Os" "--file" fos "--out-obj" ox "--verify-ir" "--ir-verify-bin" irv))
+      (write-file fos (s/replace-all (read-file fos) "avx2" "neon-dotprod"))
+      (s3-ok "R4 AArch64 -Os private explicit :features dispatcher --verify-ir"
+        (list alien "--target" "aarch64-none" "--allow-fp-simd" "--allow-isa" "neon-dotprod" "-Os" "--file" fos "--out-obj" oa "--verify-ir" "--ir-verify-bin" irv)))
+    ;; Finding 11 (Opus L1): if inside with-fp-ctrl setting only an unused value
+    (let ((fdead (sh/path-join td "r4_dead_fpc.aln")) (odx (sh/path-join td "r4_dead_x64.o")) (oda (sh/path-join td "r4_dead_a64.o")))
+      (write-file fdead
+        (cat "(def r4_dead_if ((mode i64) (flag i64) (a (slice f32))) -> f32\n"
+             "  (let ((x f32 (load-f32 a 0)) (y f32 (load-f32 a 4)) (unused i64 0) (res f32 0.0))\n"
+             "    (with-fp-ctrl mode\n"
+             "      (if (= flag 1) (set! unused 42) (set! unused 99))\n"
+             "      (set! res (f32+ x y)))\n"
+             "    (return res)))\n"))
+      (s3-ok "R4 x86-64 dead-if inside with-fp-ctrl -O2 --verify-ir"
+        (list alien "--target" "x86-64-none" "--allow-fp-simd" "-O2" "--file" fdead "--out-obj" odx "--verify-ir" "--ir-verify-bin" irv))
+      (s3-ok "R4 AArch64 dead-if inside with-fp-ctrl -O2 --verify-ir"
+        (list alien "--target" "aarch64-none" "--allow-fp-simd" "-O2" "--file" fdead "--out-obj" oda "--verify-ir" "--ir-verify-bin" irv)))
+    ;; Finding 12 (Astra L1 + Opus L2): cached isa-dispatch + --out-elf rejected upfront cleanly
+    (let ((felf (sh/path-join td "r4_elf_prof.aln")) (oe (sh/path-join td "r4_elf_prof.elf")))
+      (write-file felf
+        "(def- hw ((x i64)) -> i64 (attrs (isa avx2)) (return x)) (def- sw ((x i64)) -> i64 (return x)) (def e ((x i64)) -> i64 (return (isa-dispatch ((avx2) hw x) (t sw x))))\n")
+      (s3-fail "R4 x86-64 reject cached isa-dispatch with --out-elf upfront" "forbidden with --out-elf"
+        (list alien "--target" "x86-64-none" "--allow-fp-simd" "--allow-isa" "avx2" "--file" felf "--out-elf" oe "--entry" "e"))
+      (write-file felf (s/replace-all (read-file felf) "avx2" "neon-dotprod"))
+      (s3-fail "R4 AArch64 reject cached isa-dispatch with --out-elf upfront" "forbidden with --out-elf"
+        (list alien "--target" "aarch64-none" "--allow-fp-simd" "--allow-isa" "neon-dotprod" "--file" felf "--out-elf" oe "--entry" "e")))
+    ;; Finding 6 (Opus M4 + Astra M4): tampered-ELF negative tests on x86-64 and AArch64
+    (run-r4-tampered-elf-one alien irv td t)
+    (run-r4-tampered-elf-one alien irv td nil)
+    t))
+
+;; Finding 1 (Opus C1) source: split v256 and v512 loop copies with distinct runtime load/store indices (`a[j]` -> `o[i]`).
+(def- r5-split-copy-aln () -> str
+  (cat
+    "(def r5_copy_v256 ((a (slice u8)) (o (slice u8 mut)) (j0 i64) (cnt i64)) -> i64\n"
+    "  (let ((i i64 0) (j i64 j0) (k i64 0))\n"
+    "    (while (< k cnt)\n"
+    "      (let ((v v256 (load-v256-u8 a j)))\n"
+    "        (put-v256-u8! o i v))\n"
+    "      (set! i (+ i 32)) (set! j (+ j 32)) (set! k (+ k 1)))\n"
+    "    (return k)))\n"
+    "(def r5_copy_v512 ((a (slice u8)) (o (slice u8 mut)) (j0 i64) (cnt i64)) -> i64\n"
+    "  (let ((i i64 0) (j i64 j0) (k i64 0))\n"
+    "    (while (< k cnt)\n"
+    "      (let ((v v512 (load-v512-u8 a j)))\n"
+    "        (put-v512-u8! o i v))\n"
+    "      (set! i (+ i 64)) (set! j (+ j 64)) (set! k (+ k 1)))\n"
+    "    (return k)))\n"))
+
+;; Finding 1 C harness (x86-64 + freestanding AArch64): tests short `o` len=64 with `j=440` for both v256 and v512.
+(def- r5-split-copy-c ((a64-p bool)) -> str
+  (cat
+    (if a64-p
+      (cat "typedef unsigned long u64; typedef long i64; typedef unsigned char u8;\n"
+           "static void sys_exit(int c){register long x0 __asm__(\"x0\")=c;register long x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");}\n"
+           "extern i64 r5_copy_v256(const u8*, i64, u8*, i64, i64, i64);\n"
+           "extern i64 r5_copy_v512(const u8*, i64, u8*, i64, i64, i64);\n"
+           "__attribute__((used)) static void run(void) {\n")
+      (cat "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+           "typedef uint8_t u8; typedef int64_t i64;\n"
+           "extern i64 r5_copy_v256(const u8*, i64, u8*, i64, i64, i64);\n"
+           "extern i64 r5_copy_v512(const u8*, i64, u8*, i64, i64, i64);\n"
+           "int main(void) {\n"))
+    "  u8 a[600], o[64];\n"
+    "  for (int i = 0; i < 600; i++) a[i] = (u8)((i * 37 + 11) & 255);\n"
+    "  for (int i = 0; i < 64; i++) o[i] = 0xAA;\n"
+    "  if (r5_copy_v256(a, 600, o, 64, 440, 2) != 2) " (if a64-p "sys_exit(1);" "return 1;") "\n"
+    "  for (int i = 0; i < 64; i++) if (o[i] != a[440 + i]) " (if a64-p "sys_exit(2);" "return 2;") "\n"
+    "  for (int i = 0; i < 64; i++) o[i] = 0x55;\n"
+    "  if (r5_copy_v512(a, 600, o, 64, 440, 1) != 1) " (if a64-p "sys_exit(3);" "return 3;") "\n"
+    "  for (int i = 0; i < 64; i++) if (o[i] != a[440 + i]) " (if a64-p "sys_exit(4);" "return 4;") "\n"
+    (if a64-p "  sys_exit(0);\n}\n__attribute__((naked)) void _start(void){__asm__(\"bl run\");}\n"
+              "  puts(\"R5_SPLIT_OK\"); return 0;\n}\n")))
+
+;; Finding 1 Wasm32 Node harness for split v256 and v512 loop copy with `j=440`, `o` len=64.
+(def- r5-split-copy-js () -> str
+  (cat
+    "const fs = require('fs');\nconst mem = new WebAssembly.Memory({ initial: 2 });\n"
+    "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), { env: { memory: mem } }).exports;\n"
+    "const u8 = new Uint8Array(mem.buffer), A = 4096, O = 8192;\n"
+    "for (let i = 0; i < 600; i++) u8[A + i] = (i * 37 + 11) & 255;\n"
+    "u8.fill(0xAA, O, O + 64);\n"
+    "if (e.r5_copy_v256(A, 600n, O, 64n, 440n, 2n) !== 2n) process.exit(1);\n"
+    "for (let i = 0; i < 64; i++) if (u8[O + i] !== u8[A + 440 + i]) process.exit(2);\n"
+    "u8.fill(0x55, O, O + 64);\n"
+    "if (e.r5_copy_v512(A, 600n, O, 64n, 440n, 1n) !== 1n) process.exit(3);\n"
+    "for (let i = 0; i < 64; i++) if (u8[O + i] !== u8[A + 440 + i]) process.exit(4);\n"
+    "console.log('R5_WASM_SPLIT_OK');\n"))
+
+;; Run Finding 1 live regressions across x86-64, AArch64 QEMU, and Wasm32 Node at -O1/-O2/-Os.
+(def- run-r5-split-copy ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (let* ((aln (sh/path-join td "r5_split.aln")) (cx (sh/path-join td "r5_split_x64.c"))
+         (ca (sh/path-join td "r5_split_a64.c")) (js (sh/path-join td "r5_split.js"))
+         (qemu (s3-find-qemu)) (lld (s3-find-ld "ld.lld")) (clang (sh/which "clang"))
+         (wld (s3-find-ld "wasm-ld")) (node (sh/which "node")))
+    (write-file aln (r5-split-copy-aln))
+    (write-file cx (r5-split-copy-c nil))
+    (write-file ca (r5-split-copy-c t))
+    (write-file js (r5-split-copy-js))
+    (let ((one (lambda ((opt str)) -> bool
+                 (let ((ox (sh/path-join td (cat "r5_sx" opt ".o"))) (ex (sh/path-join td (cat "r5_sx" opt)))
+                       (oa (sh/path-join td (cat "r5_sa" opt ".o"))) (ca-o (sh/path-join td (cat "r5_sca" opt ".o")))
+                       (ea (sh/path-join td (cat "r5_sa" opt)))
+                       (ow (sh/path-join td (cat "r5_sw" opt ".o"))) (wm (sh/path-join td (cat "r5_sw" opt ".wasm"))))
+                   (s3-ok (cat "R5 F1 x86-64 " opt " split v256/v512 loop copy --verify-ir")
+                     (list alien "--target" "x86-64-none" "--allow-fp-simd" opt "--file" aln "--out-obj" ox "--verify-ir" "--ir-verify-bin" irv))
+                   (s3-ok (cat "R5 F1 x86-64 " opt " link") (list "gcc" "-O2" "-Wall" "-Wextra" "-Werror" cx ox "-o" ex))
+                   (s3-check (cat "R5 F1 x86-64 " opt " live exec") (s/contains (s3-ok (cat "R5 F1 x86-64 " opt " run") (list ex)) "R5_SPLIT_OK"))
+                   (s3-ok (cat "R5 F1 AArch64 " opt " split v256/v512 loop copy --verify-ir")
+                     (list alien "--target" "aarch64-none" "--allow-fp-simd" opt "--file" aln "--out-obj" oa "--verify-ir" "--ir-verify-bin" irv))
+                   (if (and (not (null qemu)) (not (null lld)) (not (null clang)))
+                     (progn
+                       (s3-ok (cat "R5 F1 AArch64 " opt " C") (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-nostdlib" "-c" ca "-o" ca-o))
+                       (s3-ok (cat "R5 F1 AArch64 " opt " link") (list lld "-static" "-e" "_start" ca-o oa "-o" ea))
+                       (s3-ok (cat "R5 F1 AArch64 " opt " live qemu exec") (list qemu "-cpu" "max" ea)))
+                     "")
+                   (s3-ok (cat "R5 F1 Wasm32 " opt " split v256/v512 loop copy --verify-ir")
+                     (list alien "--target" "wasm32-none" "--allow-fp-simd" opt "--file" aln "--out-obj" ow "--verify-ir" "--ir-verify-bin" irv))
+                   (if (and (not (null wld)) (not (null node)))
+                     (progn
+                       (s3-ok (cat "R5 F1 Wasm32 " opt " link") (list wld "--no-entry" "--export-all" "--import-memory" ow "-o" wm))
+                       (s3-check (cat "R5 F1 Wasm32 " opt " live node exec") (s/contains (s3-ok (cat "R5 F1 Wasm32 " opt " run") (list node js wm)) "R5_WASM_SPLIT_OK")))
+                     t)))))
+      (one "-O1") (one "-O2") (one "-Os"))
+    t))
+
+;; Run Findings 2 & 3 negative compile-time (no --verify-ir) and --verify-ir tests on x86-64 & AArch64 at -O1/-O2/-Os.
+(def- run-r5-feat-neg ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (let ((run-arch
+          (lambda ((tgt str) (isa-s str) (lit str) (tag str)) -> bool
+            (let ((fsh (sh/path-join td (cat "r5_sh_" tag ".aln")))
+                  (fmut (sh/path-join td (cat "r5_mut_" tag ".aln")))
+                  (fpriv (sh/path-join td (cat "r5_priv_" tag ".aln")))
+                  (faddr (sh/path-join td (cat "r5_addr_" tag ".aln")))
+                  (out (sh/path-join td (cat "r5_neg_" tag ".o"))))
+              (write-file fsh
+                (cat "(def- hw ((x i64)) -> i64 (attrs (isa " isa-s ")) (return (+ x 1)))\n"
+                     "(def- sw ((x i64)) -> i64 (return (+ x 2)))\n"
+                     "(def bad_sh ((x i64) (feat i64)) -> i64\n"
+                     "  (let ((feat i64 2047)) (return (isa-dispatch :features feat ((" isa-s ") hw x) (t sw x)))))\n"))
+              (write-file fmut
+                (cat "(def- hw ((x i64)) -> i64 (attrs (isa " isa-s ")) (return (+ x 1)))\n"
+                     "(def- sw ((x i64)) -> i64 (return (+ x 2)))\n"
+                     "(def bad_mut ((x i64) (feat i64)) -> i64\n"
+                     "  (set! feat (bit-or feat " lit "))\n"
+                     "  (return (isa-dispatch :features feat ((" isa-s ") hw x) (t sw x))))\n"))
+              (write-file fpriv
+                (cat "(def- hw ((x i64)) -> i64 (attrs (isa " isa-s ")) (return (+ x 1)))\n"
+                     "(def- sw ((x i64)) -> i64 (return (+ x 2)))\n"
+                     "(def- pick ((x i64) (feat i64)) -> i64 (return (isa-dispatch :features feat ((" isa-s ") hw x) (t sw x))))\n"
+                     "(def entry ((x i64)) -> i64 (return (call-leaf pick x " lit ")))\n"))
+              (write-file faddr
+                (cat "(def- hw ((x i64)) -> i64 (attrs (isa " isa-s ")) (return (+ x 1)))\n"
+                     "(def- sw ((x i64)) -> i64 (return (+ x 2)))\n"
+                     "(def- pick ((x i64) (feat i64)) -> i64 (return (isa-dispatch :features feat ((" isa-s ") hw x) (t sw x))))\n"
+                     "(def entry () -> i64 (return (leaf-addr pick)))\n"))
+              (let ((one (lambda ((opt str)) -> bool
+                           (s3-fail (cat "R5 F2 " tag " " opt " reject shadowed :features (no --verify-ir)") "unshadowed declared integer parameter"
+                             (list alien "--target" tgt "--allow-fp-simd" "--allow-isa" isa-s opt "--file" fsh "--out-obj" out))
+                           (s3-fail (cat "R5 F2 " tag " " opt " reject set!-mutated :features (no --verify-ir)") "cannot be mutated with set!"
+                             (list alien "--target" tgt "--allow-fp-simd" "--allow-isa" isa-s opt "--file" fmut "--out-obj" out))
+                           (s3-fail (cat "R5 F3 " tag " " opt " reject call-leaf priv pick with const (no --verify-ir)") "proven feature word"
+                             (list alien "--target" tgt "--allow-fp-simd" "--allow-isa" isa-s opt "--file" fpriv "--out-obj" out))
+                           (s3-fail (cat "R5 F3 " tag " " opt " reject call-leaf priv pick with const (--verify-ir)") "proven feature word"
+                             (list alien "--target" tgt "--allow-fp-simd" "--allow-isa" isa-s opt "--file" fpriv "--out-obj" out "--verify-ir" "--ir-verify-bin" irv)))))
+                (one "-O1") (one "-O2") (one "-Os"))
+              (s3-fail (cat "R5 F3 " tag " reject leaf-addr on private :features dispatcher") "leaf-addr is forbidden"
+                (list alien "--target" tgt "--allow-fp-simd" "--allow-isa" isa-s "-O2" "--file" faddr "--out-obj" out))
+              t))))
+    (run-arch "x86-64-none" "avx2" "4" "x64")
+    (run-arch "aarch64-none" "neon-dotprod" "2" "a64")
+    t))
+
+;; Run Finding 4 (native AVX2/AVX-512 runtime-indexed loads/stores 210/211), Finding 5 (AArch64 >256B frame + v256->f16),
+;; Finding 6 (AArch64 f32->f16-bits after with-fp-ctrl), and Finding 7 (2-arm explicit :features dispatch in loops).
+(def- run-r5-positive ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (let* ((f4 (sh/path-join td "r5_vsib.aln")) (f4c (sh/path-join td "r5_vsib.c"))
+         (f5 (sh/path-join td "r5_a64_big.aln"))
+         (f6 (sh/path-join td "r5_fpc_after.aln"))
+         (f7x (sh/path-join td "r5_loop2_x64.aln")) (f7a (sh/path-join td "r5_loop2_a64.aln")))
+    ;; Finding 4: Native AVX2 (v256) & AVX-512 (v512) runtime-indexed array loops under --verify-ir + live CPU exec
+    (write-file f4
+      (cat "(def- add_v256 ((a (slice f32)) (b (slice f32)) (o (slice f32 mut)) (n i64)) -> i64 (attrs (isa avx2))\n"
+           "  (let ((i i64 0)) (while (<= (+ i 8) n) (put-v256-f32! o i (v256-f32x8-add (load-v256-f32 a i) (load-v256-f32 b i))) (set! i (+ i 8))) (return i)))\n"
+           "(def- add_v512 ((a (slice f32)) (b (slice f32)) (o (slice f32 mut)) (n i64)) -> i64 (attrs (isa avx512f))\n"
+           "  (let ((i i64 0)) (while (<= (+ i 16) n) (put-v512-f32! o i (v512-f32x16-add (load-v512-f32 a i) (load-v512-f32 b i))) (set! i (+ i 16))) (return i)))\n"
+           "(def- add_base ((a (slice f32)) (b (slice f32)) (o (slice f32 mut)) (n i64)) -> i64\n"
+           "  (let ((i i64 0)) (while (< i n) (put-f32! o i (f32+ (load-f32 a i) (load-f32 b i))) (set! i (+ i 1))) (return i)))\n"
+           "(def r5_vsib_disp ((a (slice f32)) (b (slice f32)) (o (slice f32 mut)) (n i64) (feat i64)) -> i64\n"
+           "  (return (isa-dispatch :features feat ((avx512f) add_v512 a b o n) ((avx2) add_v256 a b o n) (t add_base a b o n))))\n"))
+    (write-file f4c
+      (cat "#include <stdint.h>\n#include <stdio.h>\n"
+           "extern int64_t r5_vsib_disp(const float*, int64_t, const float*, int64_t, float*, int64_t, int64_t, int64_t);\n"
+           "int main(void) {\n"
+           "  __builtin_cpu_init();\n"
+           "  float a[64], b[64], o[64];\n"
+           "  for (int i = 0; i < 64; i++) { a[i] = (float)(i + 1); b[i] = (float)(2 * i); }\n"
+           "  int64_t feats[3] = { 0, __builtin_cpu_supports(\"avx2\") ? 4 : 0, __builtin_cpu_supports(\"avx512f\") ? 32 : 0 };\n"
+           "  for (int k = 0; k < 3; k++) {\n"
+           "    for (int i = 0; i < 64; i++) o[i] = -1.0f;\n"
+           "    if (r5_vsib_disp(a, 64, b, 64, o, 64, 64, feats[k]) != 64) return 1 + k;\n"
+           "    for (int i = 0; i < 64; i++) if (o[i] != a[i] + b[i]) return 10 + k;\n"
+           "  }\n  puts(\"R5_VSIB_OK\"); return 0;\n}\n"))
+    ;; Finding 5 (Opus M1): AArch64 >256B frame with 14 live v256 values + v256-f32x8->f16x8 (ELF + Apple Mach-O)
+    (write-file f5
+      (cat "(def r5_a64_bigframe ((a (slice f32)) (o (slice u8 mut))) -> i64\n"
+           "  (let* ((v0 v256 (load-v256-f32 a 0))   (v1 v256 (load-v256-f32 a 8))\n"
+           "         (v2 v256 (load-v256-f32 a 16))  (v3 v256 (load-v256-f32 a 24))\n"
+           "         (v4 v256 (load-v256-f32 a 32))  (v5 v256 (load-v256-f32 a 40))\n"
+           "         (v6 v256 (load-v256-f32 a 48))  (v7 v256 (load-v256-f32 a 56))\n"
+           "         (v8 v256 (load-v256-f32 a 64))  (v9 v256 (load-v256-f32 a 72))\n"
+           "         (v10 v256 (load-v256-f32 a 80)) (v11 v256 (load-v256-f32 a 88))\n"
+           "         (v12 v256 (load-v256-f32 a 96)) (v13 v256 (load-v256-f32 a 104))\n"
+           "         (h0 v128 (v256-f32x8->f16x8 (v256-f32x8-add (v256-f32x8-add v0 v1) (v256-f32x8-add v2 v3))))\n"
+           "         (h1 v128 (v256-f32x8->f16x8 (v256-f32x8-add (v256-f32x8-add v4 v5) (v256-f32x8-add v6 v7))))\n"
+           "         (h2 v128 (v256-f32x8->f16x8 (v256-f32x8-add (v256-f32x8-add v8 v9) (v256-f32x8-add v10 v11))))\n"
+           "         (h3 v128 (v256-f32x8->f16x8 (v256-f32x8-add v12 v13))))\n"
+           "    (put-v128-u16! o 0 h0) (put-v128-u16! o 16 h1) (put-v128-u16! o 32 h2) (put-v128-u16! o 48 h3)\n"
+           "    (return 4)))\n"))
+    ;; Finding 6 (Astra M1): (f32->f16-bits a) immediately after with-fp-ctrl scope
+    (write-file f6
+      (cat "(def r5_after_fpc ((mode i64) (a f32) (b f32)) -> i64\n"
+           "  (let ((acc f32 0.0))\n"
+           "    (with-fp-ctrl mode (set! acc (f32+ a b)))\n"
+           "    (return (f32->f16-bits acc))))\n"))
+    ;; Finding 7 (Opus M2): 2-arm explicit :features dispatch inside a loop on x86-64, AArch64 ELF, Apple Mach-O64
+    (write-file f7x
+      (cat "(def- k512 ((x i64)) -> i64 (attrs (isa avx512f)) (return (+ x 3)))\n"
+           "(def- k256 ((x i64)) -> i64 (attrs (isa avx2)) (return (+ x 2)))\n"
+           "(def- k128 ((x i64)) -> i64 (return (+ x 1)))\n"
+           "(def r5_loop2 ((n i64) (feat i64)) -> i64\n"
+           "  (let ((i i64 0) (acc i64 0))\n"
+           "    (while (< i n)\n"
+           "      (set! acc (+ acc (isa-dispatch :features feat ((avx512f) k512 i) ((avx2) k256 i) (t k128 i))))\n"
+           "      (set! i (+ i 1)))\n"
+           "    (return acc)))\n"))
+    (write-file f7a
+      (cat "(def- kbf ((x i64)) -> i64 (attrs (isa neon-bf16)) (return (+ x 3)))\n"
+           "(def- kdp ((x i64)) -> i64 (attrs (isa neon-dotprod)) (return (+ x 2)))\n"
+           "(def- kbs ((x i64)) -> i64 (return (+ x 1)))\n"
+           "(def r5_loop2 ((n i64) (feat i64)) -> i64\n"
+           "  (let ((i i64 0) (acc i64 0))\n"
+           "    (while (< i n)\n"
+           "      (set! acc (+ acc (isa-dispatch :features feat ((neon-bf16) kbf i) ((neon-dotprod) kdp i) (t kbs i))))\n"
+           "      (set! i (+ i 1)))\n"
+           "    (return acc)))\n"))
+    (let ((one (lambda ((opt str)) -> bool
+                 (let ((o4 (sh/path-join td (cat "r5_v4" opt ".o"))) (e4 (sh/path-join td (cat "r5_v4" opt)))
+                       (o5e (sh/path-join td (cat "r5_5e" opt ".o"))) (o5m (sh/path-join td (cat "r5_5m" opt ".o")))
+                       (o6x (sh/path-join td (cat "r5_6x" opt ".o"))) (o6e (sh/path-join td (cat "r5_6e" opt ".o"))) (o6m (sh/path-join td (cat "r5_6m" opt ".o")))
+                       (o7x (sh/path-join td (cat "r5_7x" opt ".o"))) (o7e (sh/path-join td (cat "r5_7e" opt ".o"))) (o7m (sh/path-join td (cat "r5_7m" opt ".o"))))
+                   ;; F4
+                   (s3-ok (cat "R5 F4 x86-64 " opt " native AVX2/AVX-512 indexed moves 210/211 --verify-ir")
+                     (list alien "--target" "x86-64-none" "--allow-fp-simd" "--allow-isa" "avx2,avx512f" opt "--file" f4 "--out-obj" o4 "--verify-ir" "--ir-verify-bin" irv))
+                   (s3-ok (cat "R5 F4 x86-64 " opt " link") (list "gcc" "-O2" "-Wall" "-Wextra" "-Werror" f4c o4 "-o" e4))
+                   (s3-check (cat "R5 F4 x86-64 " opt " live exec") (s/contains (s3-ok (cat "R5 F4 x86-64 " opt " run") (list e4)) "R5_VSIB_OK"))
+                   ;; F5
+                   (s3-ok (cat "R5 F5 AArch64 ELF " opt " >256B frame 14x v256 + f32x8->f16x8 --verify-ir")
+                     (list alien "--target" "aarch64-none" "--allow-fp-simd" opt "--file" f5 "--out-obj" o5e "--verify-ir" "--ir-verify-bin" irv))
+                   (s3-ok (cat "R5 F5 Apple Mach-O64 " opt " >256B frame 14x v256 + f32x8->f16x8 --verify-ir")
+                     (list alien "--target" "aarch64-apple-none" "--allow-fp-simd" opt "--file" f5 "--out-obj" o5m "--verify-ir" "--ir-verify-bin" irv))
+                   ;; F6
+                   (s3-ok (cat "R5 F6 x86-64 " opt " f32->f16-bits after with-fp-ctrl --verify-ir")
+                     (list alien "--target" "x86-64-none" "--allow-fp-simd" opt "--file" f6 "--out-obj" o6x "--verify-ir" "--ir-verify-bin" irv))
+                   (s3-ok (cat "R5 F6 AArch64 ELF " opt " f32->f16-bits after with-fp-ctrl --verify-ir")
+                     (list alien "--target" "aarch64-none" "--allow-fp-simd" opt "--file" f6 "--out-obj" o6e "--verify-ir" "--ir-verify-bin" irv))
+                   (s3-ok (cat "R5 F6 Apple Mach-O64 " opt " f32->f16-bits after with-fp-ctrl --verify-ir")
+                     (list alien "--target" "aarch64-apple-none" "--allow-fp-simd" opt "--file" f6 "--out-obj" o6m "--verify-ir" "--ir-verify-bin" irv))
+                   ;; F7
+                   (s3-ok (cat "R5 F7 x86-64 " opt " 2-arm explicit :features loop --verify-ir")
+                     (list alien "--target" "x86-64-none" "--allow-fp-simd" "--allow-isa" "avx2,avx512f" opt "--file" f7x "--out-obj" o7x "--verify-ir" "--ir-verify-bin" irv))
+                   (s3-ok (cat "R5 F7 AArch64 ELF " opt " 2-arm explicit :features loop --verify-ir")
+                     (list alien "--target" "aarch64-none" "--allow-fp-simd" "--allow-isa" "neon-dotprod,neon-bf16" opt "--file" f7a "--out-obj" o7e "--verify-ir" "--ir-verify-bin" irv))
+                   (s3-ok (cat "R5 F7 Apple Mach-O64 " opt " 2-arm explicit :features loop --verify-ir")
+                     (list alien "--target" "aarch64-apple-none" "--allow-fp-simd" "--allow-isa" "neon-dotprod,neon-bf16" opt "--file" f7a "--out-obj" o7m "--verify-ir" "--ir-verify-bin" irv))
+                   t))))
+      (one "-O1") (one "-O2") (one "-Os"))
+    t))
+
+;; Generate private forwarders in caller-first order so a bounded module rescan cannot prove this chain.
+(def- s3-forwarders ((n i64) (acc str)) -> str
+  (if (fx= n 0) acc
+    (s3-forwarders (fx- n 1)
+      (cat acc "(def- f" (str n) " ((feat i64)) -> i64 (return (call-leaf "
+        (if (fx= n 1) "pick" (cat "f" (str (fx- n 1)))) " feat)))\n"))))
+
+;; Positive modules exercise real outgoing stack slots and live caller registers, not just standalone operations.
+(def- s3-scratch-src () -> str
+  (cat "(def- scale ((a f64)) -> f64 (return (f64* a a)))\n"
+       "(def scaled ((mode i64) (a f64) (b f64)) -> f64\n"
+       "  (let ((r f64 (call-leaf scale a))) (with-fp-ctrl mode (set! r (f64/ r b))) (return r)))\n"
+       "(def- ten ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)) -> i64 (return (+ a j)))\n"
+       "(def stacked ((mode i64) (x f32)) -> i64\n"
+       "  (let ((r f32 x)) (with-fp-ctrl mode (set! r (f32+ x x)))\n"
+       "    (return (+ 3 (call-leaf ten (f32->f16-bits r) 2 3 4 5 6 7 8 9 mode)))))\n"
+       "(def nested ((mode i64) (a i64) (b f64)) -> f64\n"
+       "  (let ((r f64 b)) (with-fp-ctrl mode\n"
+       "    (if (= a 1) (if (= a 1) (set! r (f64+ b b)) (return b)) (set! r (f64* b b)))) (return r)))\n"))
+
+;; Thread raw bits through both operations so even repeated conversions stay live.
+(def- s3-scratch-op ((i i64)) -> str
+  (cond
+    ;; A constant mode leaves the call-clobbered register untouched until the save.
+    ((fx= i 0) "(with-fp-ctrl 1 (set! r (f32->bits (f32+ (bits->f32 r) 1.0))))")
+    ((fx= i 1) "(set! r (f32->f16-bits (bits->f32 r)))")
+    ((fx= i 2) "(set! r (f32->bits (f16-bits->f32 r)))")
+    ((fx= i 3) "(set! r (f32->bf16-bits-rne (bits->f32 r)))")
+    ((fx= i 4) "(put-v128-u16! buf 0 (v128-f32x4->f16x4 (v128-splat-f32 (bits->f32 r)))) (set! r (load-u16 buf 0))")
+    ((fx= i 5) "(put-u16! buf 0 r) (set! r (f32->bits (v128-f32x4-extract (v128-f16x4->f32x4 (load-v128-u16 buf 0)) 0)))")
+    (t "(put-v128-u16! buf 0 (v128-f32x4->bf16x4 (v128-splat-f32 (bits->f32 r)))) (set! r (load-u16 buf 0))")))
+
+;; Separate exported leaves keep each ordered pair at the same post-call stack depth.
+(def- s3-scratch-pairs ((n i64) (hw bool) (acc str)) -> str
+  (if (fx= n (if hw 50 49)) acc
+    (let ((i (if (fx= n 49) 0 (fx/ n 7))) (j (if (fx= n 49) 1 (fxmod n 7))))
+      (s3-scratch-pairs (fx+ n 1) hw
+        (cat acc "(def pair_" (str i) "_" (str j) (if (fx= n 49) "_hw" "") " ((x i64) (buf (slice u8 mut))) -> i64\n"
+             (if (fx= n 49) "  (attrs (isa f16c))\n" "")
+             "  (let ((r i64 (call-leaf seven x 2 3 4 5 6 7)))\n"
+             "    " (s3-scratch-op i) "\n    " (s3-scratch-op j) "\n"
+             "    (return (+ 1 (call-leaf seven r 2 3 4 5 6 7)))))\n")))))
+
+;; Three independent masked tests stay live across integer-only callees and the loop backedge.
+(def- s3-repeat-src () -> str
+  (cat "(def- s ((x i64)) -> i64 (attrs (isa sse4.1)) (return (+ x 1)))\n"
+       "(def- f ((x i64)) -> i64 (attrs (isa fma)) (return (+ x 2)))\n"
+       "(def- h ((x i64)) -> i64 (attrs (isa f16c)) (return (+ x 3)))\n"
+       "(def- sw ((x i64)) -> i64 (return (+ x 4)))\n"
+       "(def entry ((n i64) (feat i64)) -> i64 (let ((i i64 0) (r i64 0))\n"
+       "  (while (< i n) (set! r (+ r (isa-dispatch :features feat ((sse4.1) s i) ((fma) f i) ((f16c) h i) (t sw i))))\n"
+       "    (set! i (+ i 1))) (return r)))\n"))
+
+;; Check both source rejection without IRV and the independent MIR proofs at every native optimization level.
+(def- s3-forward-checks ((alien str) (irv str) (td str) (tgt str) (isa str)) -> bool (!io !fs !exec)
+  (let* ((base (cat "(def- hw ((x i64)) -> i64 (attrs (isa " isa ")) (return (+ x 1)))\n"
+                    "(def- sw ((x i64)) -> i64 (return (- x 1)))\n"))
+         (disp (cat "(isa-dispatch :features feat ((" isa ") hw 7) (t sw 7))"))
+         (pick (cat "(def- pick ((feat i64)) -> i64 (return " disp "))\n"))
+         (arm (cat base pick "(def entry ((feat i64)) -> i64 (return (isa-dispatch ((" isa ") hw 6) (t pick feat))))\n"))
+         (flags (cat base "(def- pick ((flags i64) (feat i64)) -> i64\n"
+                     "  (if (= (bit-and flags 1) 1) (return " disp ") (return 5)))\n"
+                     "(def entry ((feat i64)) -> i64 (return (call-leaf pick 3 feat)))\n"))
+         (deep (cat (s3-forwarders 36 "") base pick "(def entry ((feat i64)) -> i64 (return (call-leaf f36 feat)))\n"))
+         (src (sh/path-join td "forward.aln")) (obj (sh/path-join td "forward.o"))
+         (check (lambda ((name str) (text str) (tags str) (neg bool)) -> bool
+                  (write-file src text)
+                  (let ((one (lambda ((opt str)) -> bool
+                               (let ((label (cat tgt " " opt " " name))
+                                     (args (list alien "--target" tgt "--allow-fp-simd" "--allow-isa" tags opt "--file" src "--out-obj" obj)))
+                                 (if neg (s3-fail label "proven feature word" args)
+                                   (progn (s3-ok label (append args (list "--verify-ir" "--ir-verify-bin" irv))) t))))))
+                    (one "-O1") (one "-O2") (one "-Os")))))
+    (check "fallback forwards feature word" arm isa nil)
+    (check "unrelated flags are not feature words" flags isa nil)
+    (check "36 private forwarders" deep isa nil)
+    (check "reject literal 4 behind 36 forwarders without --verify-ir" (s/replace-all deep "f36 feat" "f36 4") isa t)
+    (check "FP scratch after call, Tier-2 and nested restore" (s3-scratch-src) isa nil)
+    (let ((hw (equal tgt "x86-64-none")))
+      (check (if hw "49/49 scratch pairs + F16C" "49/49 scratch pairs")
+        (s3-scratch-pairs 0 hw
+          (cat "(def- seven ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64\n"
+               "  (return (+ (+ (+ a b) (+ c d)) (+ (+ e f) g))))\n"))
+        (if hw "f16c" isa) nil))
+    (if (equal tgt "x86-64-none") (check "repeated integer dispatch" (s3-repeat-src) "sse4.1,fma,f16c" nil) t)))
+
+;; Run all R5 regressions sealing all 8 R4 review findings.
+(def- run-r5-regressions ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (run-r5-split-copy alien irv td)
+  (run-r5-feat-neg alien irv td)
+  (run-r5-positive alien irv td)
+  t)
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (s3-bin "ALIEN_BIN" "build/alien"))
+         (irv (s3-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
+         (td (sh/mktemp-dir "alien-s3-simd-")))
+    (let ((vzu (s3-ok "late vzeroupper MIR rewrite" (list (s3-bin "ALIEN_COMPILER" "build/alien-compiler")
+                  "--call" "xa-be-x64-p3-insert-vzu" "--args" "(((9 \"ext\") (59 11) (7 1) (8 \".L1\") (7 \"tail\") (8 \"tail\") (105) (21)) nil)"))))
+      (s3-check "direct/indirect calls and both external jumps, but no local jumps or duplicates"
+        (equal (s/trim vzu) "((105) (9 \"ext\") (105) (59 11) (7 1) (8 \".L1\") (105) (7 \"tail\") (105) (8 \"tail\") (105) (21))")))
+    (run-x64-suite alien irv td)
+    (run-a64-suite alien irv td)
+    (run-wasm-suite alien td)
+    (run-neg-suite alien irv td)
+    (s3-frame-tests irv td)
+    (run-r4-regressions alien irv td)
+    (run-r5-regressions alien irv td)
+    (s3-forward-checks alien irv td "x86-64-none" "avx2")
+    (s3-forward-checks alien irv td "aarch64-none" "neon-dotprod")
+    (sh/rm-rf td)
+    (print "ALL_S3_SIMD_ML_TESTS_PASSED")
+    0))

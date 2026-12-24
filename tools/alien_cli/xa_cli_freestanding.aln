@@ -75,7 +75,9 @@
     (print "  --leaf-align <1|4|16|32|64> Per-leaf alignment in bytes (default: 32; 1 rejected on aarch64-none)")
     (print "  --trap-mode <inline|extern|sym:NAME> Bounds-trap lowering (default: inline; extern/sym: --out-obj only)")
     (print "  --allow-priv-isa          Permit target-matching privileged ISA intrinsics (off by default)")
-    (print "  --allow-fp-simd           Permit unboxed f32/f64, portable v128 SIMD, and hardware popcnt in non-ISR leaves (off by default)")
+    (print "  --allow-fp-simd           Permit unboxed f32/f64, portable v128/v256/v512 SIMD, with-fp-ctrl, and hardware popcnt in non-ISR leaves (off by default)")
+    (print "  --allow-isa <list>        Comma-separated higher-ISA features (x86-64: avx2,fma,f16c,sse4.1,avx512*; AArch64: neon-dotprod,neon-fp16,neon-i8mm,neon-bf16)")
+    (print "  --wasm-feature <feat>     Wasm32 opt-in feature (relaxed-simd; requires --target wasm32-none --allow-fp-simd)")
     (print "  --allow-syscall           Permit target-specific raw syscalls in non-ISR Typed Alien-S leaves (off by default)")
     (print "  --allow-crc32             Permit HW CRC32C (SSE4.2 / ARMv8.1 CRC32; implicit on Apple ARM64)")
     (print "  --allow-static-mut        Permit static-buf/static-data/static-i64/static-u32 module state (.bss/.data; always mutable)")
@@ -149,7 +151,7 @@
       (equal k "embed-blobs-rev") (equal k "smap")
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
-      (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32") (equal k "allow-syscall")
+      (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-isa") (equal k "wasm-feature") (equal k "allow-crc32") (equal k "allow-syscall")
       (equal k "allow-static-mut") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "allow-wasm-atomics") (equal k "tsan-atomics") (equal k "tls-model") (equal k "allow-extern-c")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
@@ -171,7 +173,7 @@
                 (list "out-bin" "header-size-t" "emit-struct-defs" "allow-bounded-recursion" "max-stack-bytes"
                       "emit-symmap" "emit-mir" "base-addr" "phys-addr" "rodata-addr" "rodata-phys-addr" "entry"
                       "embed-blobs-rev" "smap" "section" "sym-prefix" "leaf-align" "trap-mode"
-                      "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall"
+                      "allow-priv-isa" "allow-fp-simd" "allow-isa" "wasm-feature" "allow-crc32" "allow-syscall"
                       "allow-static-mut" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model" "allow-extern-c" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "roots" "emit-prelude" "import-prelude"
@@ -240,7 +242,7 @@
          (has-elf (not (null (get opts "bin"))))
          (has-bin (not (null (get opts "out-bin"))))
          (has-primary (or has-obj has-elf has-bin))
-         (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "rodata-addr" "rodata-phys-addr" "entry" "section" "minos" "sdk-version" "android-api" "max-stack-bytes"))))
+         (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "rodata-addr" "rodata-phys-addr" "entry" "section" "minos" "sdk-version" "android-api" "max-stack-bytes" "allow-isa" "wasm-feature"))))
     (cond
       ((get opts "otel")
        "--otel is unsupported on freestanding or compact-tc targets")
@@ -279,6 +281,10 @@
       ((and wasm-none-p (get opts "allow-priv-isa")) "--allow-priv-isa is not supported on wasm32-none")
       ((and wasm-none-p (get opts "allow-crc32")) "--allow-crc32 is not supported on wasm32-none")
       ((and wasm-none-p (not (null (get opts "emit-mir")))) "--emit-mir is not supported on wasm32-none")
+      ((and wasm-none-p (not (null (get opts "allow-isa")))) "--allow-isa is not supported on wasm32-none (use --wasm-feature relaxed-simd)")
+      ((and (not wasm-none-p) (not (null (get opts "wasm-feature")))) "--wasm-feature is only supported on --target wasm32-none")
+      ((and (not (null (get opts "allow-isa"))) (not (get opts "allow-fp-simd"))) "--allow-isa requires --allow-fp-simd")
+      ((and (not (null (get opts "wasm-feature"))) (not (get opts "allow-fp-simd"))) "--wasm-feature requires --allow-fp-simd")
       ((and (not fs-none-p) (get opts "allow-priv-isa")) "--allow-priv-isa requires a *-none freestanding target")
       ((and (not wasm-none-p) (get opts "allow-wasm-grow")) "--allow-wasm-grow requires --target wasm32-none")
       ((and (not wasm-none-p) (get opts "allow-wasm-atomics")) "--allow-wasm-atomics requires --target wasm32-none")
@@ -534,7 +540,8 @@
               (cons "trap-mode" "--trap-mode") (cons "minos" "--minos")
               (cons "sdk-version" "--sdk-version") (cons "android-api" "--android-api")
               (cons "tls-model" "--tls-model")
-              (cons "max-stack-bytes" "--max-stack-bytes")))
+              (cons "max-stack-bytes" "--max-stack-bytes")
+              (cons "allow-isa" "--allow-isa") (cons "wasm-feature" "--wasm-feature")))
       (xac-fs-push-flags (if (xac-fs-wasm-p opts) (put opts "verify-ir" nil) opts)
         (list (cons "allow-priv-isa" "--allow-priv-isa")
               (cons "smap" "--smap")
@@ -679,7 +686,9 @@
            (r4 (xac-push-opt-flag r3s "--allow-fp-simd" (get opts "allow-fp-simd")))
            (r5 (xac-push-opt-flag r4 "--allow-bounded-recursion" (get opts "allow-bounded-recursion")))
            (r5b (xac-push-opt-kv r5 "--max-stack-bytes" (get opts "max-stack-bytes")))
-           (r5c (xac-push-opt-flag r5b "--allow-crc32" (get opts "allow-crc32")))
+           (r6a (xac-push-opt-kv r5b "--allow-isa" (get opts "allow-isa")))
+           (r6b (xac-push-opt-kv r6a "--wasm-feature" (get opts "wasm-feature")))
+           (r5c (xac-push-opt-flag r6b "--allow-crc32" (get opts "allow-crc32")))
            (r5d (xac-push-opt-flag r5c "--allow-syscall" (get opts "allow-syscall")))
            (r6 (if (and (xac-fs-wasm-p opts) (get opts "allow-extern-c"))
                  (xac-push-opt-kv r5d "--allow-extern-c" (xac-fs-wasm-extc-manifest opts))

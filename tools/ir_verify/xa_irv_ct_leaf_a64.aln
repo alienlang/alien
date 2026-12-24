@@ -1422,7 +1422,7 @@
   (let ((tgt (case op ((b b-far bl) (xav-i1 ins)) ((tbz tbz-far tbnz tbnz-far) (xav-i3 ins)) (else (xav-i2 ins)))))
   (or (not (and (stringp tgt) (string-eq-at tgt 0 "rt_"))) (equal tgt "rt_prim_oob") (equal tgt "rt_div_zero"))))
   ((or (eq op 'adr-lbl) (eq op 'adr-lbl-add)) (let ((k (xav-lbl-key (xav-i2 ins))))
-  (or (has ll k) (has fn-entries k) (xav-amir-user-ns-p k "xjtbl_") (xav-amir-user-ns-p k "xbx_dr_")))) (t t))))
+  (or (has ll k) (has fn-entries k) (xav-amir-user-ns-p k "xjtbl_") (xav-amir-user-ns-p k "xbx_dr_") (equal k (xav-s3-profile-sym))))) (t t))))
 ;; True when every instruction in `insts` satisfies `xav-a64-raw-s-ins-ok-p`.
 (def- xav-a64-raw-s-insts-p ((insts list) (ll xai-str-set) (fn-entries xai-str-set) (allow-ext bool)) -> bool (cond ((null insts) t)
   ((xav-a64-raw-s-ins-ok-p (car insts) ll fn-entries allow-ext) (xav-a64-raw-s-insts-p (cdr insts) ll fn-entries allow-ext)) (t nil)))
@@ -1844,9 +1844,6 @@
                              (npe (if (and (not (fx= xw 0)) (not (fx= (fxand src-m 64) 0))) (fxor pe 64) pe))
                              (nf (fxor 48 (if (fx= (fxand rm fpr) 0) (fxand fpr (fxxor wm -1)) (fxor fpr wm)))))
                         (xav-amir-s-sum-fn rest fn psm pem prm (vec nt stk nx nf css1) lm ps npe pr)))))))))))))
-;; Bitwise OR of `t0[r]` for all set bits `r` in 16-bit mask `m`.
-(def- xav-amir-s-sum-or-mask ((t0 vec) (m i64) (r i64) (acc i64)) -> i64 (cond ((or (fx= m 0) (fx>= r 16)) acc)
-  ((fx= (fxand m 1) 0) (xav-amir-s-sum-or-mask t0 (fxshr m 1) (fx+ r 1) acc)) (t (xav-amir-s-sum-or-mask t0 (fxshr m 1) (fx+ r 1) (fxor acc (at t0 r))))))
 ;; Iterated CFG fixpoint over one x86-64 Alien-S leaf (fail-closed to 127 on fuel exhaustion without convergence).
 (def- xav-amir-s-sum-fn-fix ((insts list) (fn (pair str xai-str-int-map)) (psm xai-str-int-map) (pem xai-str-int-map) (prm xai-str-int-map) init (lm map) (ps i64) (pe i64) (pr i64) (fuel i64)) -> vec
   (let* ((r (xav-amir-s-sum-fn insts fn psm pem prm (xav-s-st-join init (get-or lm (xav-lbl-key (car fn)) nil) 16) lm ps pe pr))
@@ -2970,5 +2967,25 @@
           v-aese v-aesd v-aesmc v-aesimc v-pmull v-pmull2 v-ext v-rbit v-sha512h v-sha512h2 v-sha512su1 v-sha512su0
           v-eor3 v-bcax v-rax1 v-xar v-shl-s4 v-sri-s4 v-addp-s4 v-sdot-s4 v-umull-s2 v-smull-s2 v-smull-s4 v-smull2-s4
           v-smull-h8 v-smull2-h8 v-saddlp-s4 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-shll-s2 v-uaddlp-h8
-          v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-ins-s v-shl-d2 v-shl-s2 v-tbl1-16b) t)
+          v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-ins-s v-shl-d2 v-shl-s2 v-tbl1-16b
+          v-udot-s4 v-usdot-s4 v-bfdot-s4 v-umull-h8 v-umull2-h8 v-uxtl-h8 v-uxtl2-h8
+          v-sxtl-h8 v-sxtl2-h8 v-mul-h8 v-bfcvtn-h v-bfcvtn2-h v-bfmmla-s4
+          v-fmlal-s4 v-fmlal2-s4 v-sshl-s4 v-ushl-s4 v-neg-s4) t)
         (else nil))))
+
+;; Scan one AArch64 MIR instruction list enforcing freestanding `--allow-fp-simd`, `--allow-isa`, `(attrs isr)`, and no FP pools.
+(def- xav-a64-check-fs-fp-insts-s3 ((insts list) (fn-name str) (idx i64) (allow-fp bool) (isr-p bool) (fn-isas list) (allow-isa-m xai-str-set)) -> (? str)
+  (if (not (pairp insts)) nil
+    (let* ((ins (car insts)) (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((and isr-p (eq op 'svc)) (cat fn-name "@" (str idx) ": forbidden svc in (attrs isr) function"))
+        ((not (null (xav-s3-a64-fp-sysreg-err ins fn-name idx allow-fp isr-p))) (xav-s3-a64-fp-sysreg-err ins fn-name idx allow-fp isr-p))
+        ((and (or (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x))
+              (pairp (cdr ins)) (pairp (cddr ins)) (xav-fs-fp-pool-lbl-p (nth 2 ins)))
+         (cat fn-name "@" (str idx) ": forbidden FP constant-pool label reference in freestanding/Alien-S MIR: " (str (nth 2 ins))))
+        ((not (xav-a64-fp-op-p op)) (xav-a64-check-fs-fp-insts-s3 (cdr insts) fn-name (fx+ idx 1) allow-fp isr-p fn-isas allow-isa-m))
+        (isr-p (cat fn-name "@" (str idx) ": forbidden FP/SIMD instruction in (attrs isr) function: " (str op)))
+        ((not allow-fp) (cat fn-name "@" (str idx) ": forbidden FP/SIMD instruction in freestanding/Alien-S MIR without --allow-fp-simd: " (str op)))
+        ((and (not (xav-a64-fs-neon-ok-p op)) (not (xav-s3-a64-fp-op-ok-p op fn-isas allow-isa-m)))
+         (cat fn-name "@" (str idx) ": disallowed non-baseline FP/SIMD instruction under --allow-fp-simd: " (str op)))
+        (t (xav-a64-check-fs-fp-insts-s3 (cdr insts) fn-name (fx+ idx 1) allow-fp isr-p fn-isas allow-isa-m))))))

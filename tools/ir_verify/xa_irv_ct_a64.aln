@@ -2878,17 +2878,34 @@
              (bind (in1 wl1) (xav-raw-s-sp-join succs out-s in-m (cdr wl))
                (xav-raw-s-sp-wl arch fn-name wl1 in1 nb bmap imap llist l2b has-jt jmap (fx- fuel 1))))))))))
 
+;; No entry frame exists in a dead restore block. Prove its RSP scratch against a local zero instead:
+;; each access must stay within a reservation and the block must release it before exiting.
+(def- xav-raw-s-dead-scratch-p ((imap vec) (i i64) (end i64) (sp i64)) -> bool
+  (if (fx>= i end) (fx= sp 0)
+    (let* ((ins (at imap i)) (op (car ins))
+           (adj (and (or (fx= op 11) (fx= op 12)) (equal (xav-i1 ins) 4)))
+           (next (if adj (xav-raw-s-step-sp "x64" ins sp) sp)))
+      (bind (mk base disp w) (xav-amir-mem-info ins)
+        (and (fx<= next 0)
+             (or (not (and (fx>= mk 1) (fx<= mk 5) (fx= base 4)))
+                 (and (fx>= disp 0) (fx<= (fx+ disp w) (fx- 0 sp))))
+             (xav-raw-s-dead-scratch-p imap (fx+ i 1) end next))))))
+
 ;; Materialize per-instruction pre-state vector `sp-at[0..n)` in O(n) via linear FBIP mutation.
 (def- xav-raw-s-sp-fill ((arch str) (b i64) (nb i64) (bmap vec) (imap vec) in-m (out-v (!vec any))) -> vec
   (cond
     ((fx>= b nb) out-v)
-    ((not (has in-m b)) (xav-raw-s-sp-fill arch (fx+ b 1) nb bmap imap in-m out-v))
+    ((not (has in-m b))
+     (let ((br (at bmap b)))
+       (if (and (equal arch "x64") (not (xav-raw-s-dead-scratch-p imap (car br) (cdr br) 0)))
+         (xav-raw-s-sp-fill arch (fx+ b 1) nb bmap imap in-m (xav-raw-s-fill-sp-blk arch imap (car br) (cdr br) 2 out-v))
+         (xav-raw-s-sp-fill arch (fx+ b 1) nb bmap imap in-m out-v))))
     (t
      (let* ((br (at bmap b))
             ((out1 (!vec any)) (xav-raw-s-fill-sp-blk arch imap (car br) (cdr br) (get in-m b) out-v)))
        (xav-raw-s-sp-fill arch (fx+ b 1) nb bmap imap in-m out1)))))
 
-;; Compute exact pre-instruction `sp - fp` vector for `fent`/`imap` (`1`=unframed, `<=0`=framed `sp-fp`, `2`=unknown).
+;; Compute exact pre-instruction `sp - fp` vector for `fent`/`imap` (`1`=unframed, `<=0`=framed `sp-fp`, `2`=unknown, `3`=dead).
 (def xav-raw-s-compute-sp-at ((arch str) (fn-name str) fent (imap vec)) -> (values bool str vec)
   (let ((n (vec-len imap)))
     (cond
@@ -2911,7 +2928,7 @@
                       (map))))
          (bind (ok msg in-m) (xav-raw-s-sp-wl "x64" fn-name (list 0) (put (map) 0 1) nb bmap imap llist l2b has-jt jmap (fx+ 128 (fx* nb 32)))
            (if (not ok) (values nil msg (vec))
-             (let (((v0 (!vec any)) (vec-make n 2)))
+             (let (((v0 (!vec any)) (vec-make n 3)))
                (values t "OK" (xav-raw-s-sp-fill "x64" 0 nb bmap imap in-m v0))))))))))
 
 ;; Refine `st` on `bcond cc` (`taken-p`: branch taken vs fallthrough) using pending `om[640]` (`ridx < len(rv)*8` or `< len(rv)`).
@@ -2962,24 +2979,6 @@
             (nlo (fxor (fxand lo (fxxor (fxshl 65535 (fx* hw 16)) 281474976710655)) (fxshl (xav-i2 ins) (fx* hw 16)))))
        (if (fx< x0k 0) (fx- nlo 281474976710656) nlo)))
     (t -281474976710657)))
-
-;; Precompute proven return upper bounds `callee -> U > 0` strictly for direct callees of `ro-set` functions in `cfgm`.
-(def xav-a64-build-ret-ubs ((cfgm map) (ro-set xai-str-set)) -> xai-str-int-map
-  (if (fx= (map-len ro-set) 0)
-    (map)
-    (let ((cands (map-fold
-                   (lambda ((acc xai-str-set) (nm str) _v) -> xai-str-set
-                     (let ((cfg (get-or cfgm nm nil)))
-                       (if (pairp cfg)
-                         (xav-list-fold (lambda ((a xai-str-set) (t0 str)) -> xai-str-set
-                                          (if (and (stringp t0) (has cfgm t0)) (put a t0 t) a))
-                           acc (nth 6 cfg))
-                         acc)))
-                   (map) ro-set)))
-      (map-fold (lambda ((m xai-str-int-map) (cn str) _v) -> xai-str-int-map
-                  (let ((u (xav-a64-fn-ret-ubnd (get cfgm cn))))
-                    (if (fx> u 0) (put m cn u) m)))
-        (map) cands))))
 
 ;; Reject any `x18` read or memory-base/index use across all functions of an `a64-alien-s` dump (Sol M1).
 (def- xav-a64-s-x18-insts-err ((insts list) (fnm str) (i i64)) -> (? str)

@@ -2428,7 +2428,7 @@
                       (xa-air-rt-s-assign (xa-air-rt-s-after-read e env fs fs) nm e env)
                       (xa-air-rt-s-elim-shadow (if is-i64 (xa-air-rt-s-after-read e env fs fs) fs) nm env)))
                (names1 (if is-i64 (cons nm names) names)))
-          (xa-fs-p3-let-star-walk (cdr bs) (xa-fs-p3-put-nty nm ty-s (xa-sb-put nm (nth 0 br) env)) fs1 depth body
+          (xa-fs-p3-let-star-walk (cdr bs) (xa-sb-put (cat "xa-s-orig-param:" nm) nil (xa-fs-p3-put-nty nm ty-s (xa-sb-put nm (nth 0 br) env))) fs1 depth body
             (xa-cl3 (car b) (nth 3 br) (nth 1 br) chunk-rev) frames names1))))))
 
 ;; Expand `(let* bs body...)` incrementing `xa-s-scope-depth`, preserving `xa-s-lb-id`, and sequencing spilled init stores.
@@ -2466,7 +2466,7 @@
                   (xa-air-rt-s-elim-shadow fs nm outer-env)
                   (xa-air-rt-s-assign (xa-air-rt-s-after-read e outer-env fs0 fs) nm e outer-env)))
            (names1 (if is-i64 (cons nm names) names)))
-      (xa-fs-p3-let-par-plain (cdr bs) outer-env (xa-fs-p3-put-nty nm ty-s (xa-sb-put nm (nth 0 br) body-env)) fs0 fs1 body
+      (xa-fs-p3-let-par-plain (cdr bs) outer-env (xa-sb-put (cat "xa-s-orig-param:" nm) nil (xa-fs-p3-put-nty nm ty-s (xa-sb-put nm (nth 0 br) body-env))) fs0 fs1 body
         (xa-sb-put nm t seen) (xa-cl3 (car b) (nth 3 br) (nth 1 br) acc) names1))))
 
 ;; Parallel `let` walker with >= 1 spilled binding: evaluates ALL initializers in `outer-env` into fresh outer temps first,
@@ -2500,7 +2500,7 @@
                       (xa-air-rt-s-elim-shadow fs nm outer-env)
                       (xa-air-rt-s-assign (xa-air-rt-s-after-read e outer-env fs0 fs) nm e outer-env)))
                (names1 (if is-i64 (cons nm names) names)))
-          (xa-fs-p3-let-par-spill (cdr bs) oenv1 (xa-fs-p3-put-nty nm ty-s (xa-sb-put nm (nth 0 br) body-env)) fs0 fs1 depth body
+          (xa-fs-p3-let-par-spill (cdr bs) oenv1 (xa-sb-put (cat "xa-s-orig-param:" nm) nil (xa-fs-p3-put-nty nm ty-s (xa-sb-put nm (nth 0 br) body-env))) fs0 fs1 depth body
             (xa-sb-put nm t seen)
             (xa-cl3 tsym (nth 3 br) (nth 1 br) tmps-rev)
             (xa-cl3 (car b) (nth 3 br) tsym inners-rev)
@@ -2838,14 +2838,18 @@
   (let ((op (car ins)))
     (case op
       ((fmov-dd fmov-ss fmov-di fmov-si fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcsel-d
-        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcsel-s fcvt-ds fcvt-sd
-        cnt-8b addv-8b v-add v-sub v-mul v-fadd v-fsub v-fmul v-fdiv v-fsqrt
+        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcsel-s fcvt-ds fcvt-sd fcvt-sh fcvt-hs
+        cnt-8b addv-8b v-add v-sub v-mul v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls
         v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-orr v-and v-eor v-bsl v-mov
-        v-cmeq v-cmgt v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d v-addp-d
-        v-addv v-sminv v-smaxv v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2
+        v-cmeq v-cmgt v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h
+        v-faddp-d v-addp-d v-addp-s4 v-saddlp-s4 v-uaddlp-s4 v-sdot-s4
+        v-shl v-ushr v-sshr v-addv v-sminv v-smaxv v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2
         v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
         v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8
         v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-ins-elt-s) nil)
+      ((v-udot-s4 v-usdot-s4 v-bfdot-s4 v-uxtl-h8 v-uxtl2-h8
+        v-sxtl-h8 v-sxtl2-h8 v-mul-h8 v-bfcvtn-h v-bfcvtn2-h v-bfmmla-s4
+        v-fmlal-s4 v-fmlal2-s4 v-sshl-s4 v-ushl-s4 v-neg-s4) nil)
       ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
        (list (nth 1 ins)))
       ((fmov-dx fmov-sx scvtf-dx ldr-d str-d ldur-d stur-d ldr-s str-s ldur-s stur-s ldr-q str-q ldur-q stur-q)

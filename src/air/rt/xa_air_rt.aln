@@ -162,7 +162,7 @@
       (cons cand (fx+ id 1)))))
 
 ;; Allocates a collision-free SSA value name with the given prefix and advances the value counter.
-(def- xa-air-rt-fresh-val (pfx (st vec))
+(def xa-air-rt-fresh-val (pfx (st vec))
   (let ((vid (vec-ref st 0)) (used (vec-ref st 5)))
     (if (null used)
       (cons (cat pfx (number-to-string vid))
@@ -172,7 +172,7 @@
               (vec (cdr r) (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) used (vec-ref st 6)))))))
 
 ;; Allocates a collision-free basic block label with the given prefix and advances the block counter.
-(def- xa-air-rt-fresh-blk (pfx (st vec))
+(def xa-air-rt-fresh-blk (pfx (st vec))
   (let ((bid (vec-ref st 4)) (used (vec-ref st 5)))
     (if (null used)
       (cons (cat pfx (number-to-string bid))
@@ -182,7 +182,7 @@
               (vec (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (cdr r) used (vec-ref st 6)))))))
 
 ;; Opens a new basic block with empty instruction list, ready to receive lowered AIR instructions.
-(def- xa-air-rt-open-blk (bname bparams battrs st)
+(def xa-air-rt-open-blk (bname bparams battrs st)
   (xa-air-rt-st-set-blk st 1 bname bparams battrs nil (xa-air-rt-st-fblks st)))
 
 ;; Appends an AIR instruction to the currently open block, dropping instructions in unreachable code.
@@ -193,7 +193,7 @@
       (vec-ref st 4) (vec-ref st 5) (vec-ref st 6))))
 
 ;; Finalizes the open basic block with its terminator and pushes it onto the closed-blocks list.
-(def- xa-air-rt-close-blk (term st)
+(def xa-air-rt-close-blk (term st)
   (let ((b (vec-ref st 6)))
     (if (null b)
       st
@@ -1358,7 +1358,7 @@
     ((eq kind 'vget)
      (xa-air-rt-emit1 "vg_" (car extra) "v.extract"
        (list (xa-air-top (car extra)) (car (nth 0 vals)) (xa-air-iop (cdr extra))) st))
-    (t (or (xa-s3-v128-rt-finish kind extra vals st) (xa-air-rt-finish-s-expr kind extra vals st) (error "xa-air-rt: unknown expr call kind")))))
+    (t (or (xa-fs-s3-rt-apply kind extra vals st) (xa-s3-v128-rt-finish kind extra vals st) (xa-air-rt-finish-s-expr kind extra vals st) (error "xa-air-rt: unknown expr call kind")))))
 
 ;; Emits the AIR instruction for a Typed Alien-S `s-*` statement form once argument expressions are lowered.
 (def- xa-air-rt-finish-s-stmt (kind extra vals st)
@@ -1392,7 +1392,7 @@
     ((eq kind 's-ptr-atomic-xband-void) (cdr (xa-air-rt-s-atomic-ptr 'xband extra vals st)))
     ((eq kind 's-call-leaf-void) (cdr (xa-air-rt-s-call-leaf extra vals st)))
     ((eq kind 's-let-mv-call) (xa-fs-p3-finish-let-mv-call extra vals st))
-    (t (error "xa-air-rt: unknown stmt call kind"))))
+    (t (cdr (or (xa-fs-s3-rt-apply kind extra vals st) (error "xa-air-rt: unknown stmt call kind"))))))
 
 ;; Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered.
 (def- xa-air-rt-finish-stmt-call (kind extra vals st)
@@ -1673,9 +1673,14 @@
     (t (error "xa-air-rt: unexpected unit kont"))))
 
 ;; Resumes value-receiving continuations for argument evaluation, n-ary folds, short-circuit logic, set!, let, if, and while.
-(def- xa-air-rt-apply-k-val (val-pair kstk st)
+(def xa-air-rt-apply-k-val (val-pair kstk st)
   (let* ((k (car kstk)) (krem (cdr kstk)) (kt (car k)) (op (car val-pair)) (ty (cdr val-pair)))
     (cond
+      ((eq kt 'k-s3-bind)
+       (xa-air-rt-step-expr (nth 2 k) (cons (list 'k-s3-unbind (xa-air-rt-st-env st) (xa-air-rt-st-asids st)) krem)
+         (xa-air-rt-bind-slot (nth 1 k) ty op st)))
+      ((eq kt 'k-s3-unbind)
+       (xa-air-rt-apply-k-val val-pair krem (xa-air-rt-st-set-vars st (xa-air-rt-st-sid st) (nth 1 k) (xa-air-rt-st-stys st) (xa-air-rt-st-svals st) (nth 2 k))))
       ((eq kt 'k-args)
        ;; k: (k-args fn-kind extra rem-exprs acc-pairs is-stmt)
        (xa-air-rt-eval-args-fast (nth 1 k) (nth 2 k) (nth 3 k) (cons val-pair (nth 4 k)) (nth 5 k) krem st))
@@ -1909,7 +1914,7 @@
     (t (xa-air-rt-step-expr-alu hd form kstk st))))
 
 ;; Lowers one value-producing Alien-S v2 expression using O(1) first-byte dispatch via CPS.
-(def- xa-air-rt-step-expr (form kstk st)
+(def xa-air-rt-step-expr (form kstk st)
   (cond
     ((f64p form) (xa-air-rt-apply-k-val (cons (list 'imm-f (f64->str form)) "f64") kstk st))
     ((numberp form) (xa-air-rt-apply-k-val (cons (xa-air-iop form) "i64") kstk st))
@@ -2201,7 +2206,7 @@
          (error "xa-air-rt: vget lane/half index must be a literal 0..63")
          (xa-air-rt-eval-args 'vget (cons (xa-air-rt-parse-ty (nth 1 form)) k) (list (nth 2 form)) nil kstk st))))
     ((xa-s3-v128-rt-hd-p hd) (xa-s3-v128-rt-step hd form kstk st))
-    (t (error (cat "xa-air-rt: unsupported expr op " (if (stringp hd) hd (format-sexp form)))))))
+    (t (xa-fs-s3-rt-step-expr hd form kstk st))))
 
 ;; Lowers one Alien-S v2 statement using O(1) first-byte dispatch via CPS.
 (def- xa-air-rt-step-stmt (form kstk st)
@@ -2464,7 +2469,7 @@
     ((equal hd "vstore")
      (xa-air-rt-eval-args 'vstore (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form) (nth 4 form)) t kstk st))
     ((equal hd "vzeroupper") (xa-air-rt-apply-k-unit kstk (xa-air-rt-emit0 "v.zeroupper" nil st)))
-    (t (error (cat "xa-air-rt: unsupported stmt op " hd)))))
+    (t (xa-fs-s3-rt-step-stmt hd form kstk st))))
 
 ;;; ============================================================================
 ;;; 5. Part A Public Routine & Module Lowerers

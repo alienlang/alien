@@ -1871,6 +1871,8 @@
     ((equal a "--sym-prefix") "sym-prefix")
     ((equal a "--leaf-align") "leaf-align")
     ((equal a "--trap-mode") "trap-mode")
+    ((equal a "--allow-isa") "allow-isa")
+    ((equal a "--wasm-feature") "wasm-feature")
     ((equal a "--ir-verify-bin") "ir-verify-bin")
     ((equal a "--verify-ir-tv-dir") "verify-ir-tv-dir")
     ((equal a "--tv-emit-cert") "tv-emit-cert")

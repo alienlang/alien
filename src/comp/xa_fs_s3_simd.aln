@@ -1,0 +1,2294 @@
+;;; src/comp/xa_fs_s3_simd.aln -- Typed Alien-S wide/ML SIMD (v256/v512, f16/bf16,
+;;; exact 8-bit dot products, relaxed-madd/relaxed-sdot, target-defined bf16-dot), cached
+;;; isa-dispatch with STB_LOCAL cold-probe profile symbol, ordered scoped with-fp-ctrl,
+;;; AIR-L typing checks, and wide-vector + fp-ctrl AIR-L legalization. Stage-0 compliant.
+
+;;; ============================================================================
+;;; 1. ISA Feature Tables, CLI Parsing & (attrs (isa ...)) Validation
+;;; ============================================================================
+
+;; Compiler-owned STB_LOCAL .bss profile symbol name (unnameable by user Alien-S identifiers).
+(def xa-fs-s3-profile-sym () -> str "xa_s3_profile_cpu_features")
+
+;; Cold-probe helper leaf name synthesized when a module uses auto-cached `(isa-dispatch ...)`.
+(def xa-fs-s3-probe-fn-name () -> str "xa_s3_isa_probe_cold")
+
+;; Map an x86-64 ISA feature tag to its canonical feature-word bitmask, or 0 if invalid.
+(def xa-fs-s3-x64-isa-bit ((tag str)) -> i64
+  (cond
+    ((equal tag "sse4.1") 2)
+    ((equal tag "avx2") 4)
+    ((equal tag "fma") 8)
+    ((equal tag "f16c") 16)
+    ((equal tag "avx512f") 32)
+    ((equal tag "avx512bw") 64)
+    ((equal tag "avx512dq") 128)
+    ((equal tag "avx512vl") 256)
+    ((equal tag "avx512vnni") 512)
+    ((equal tag "avx512bf16") 1024)
+    (t 0)))
+
+;; Map an AArch64 ISA feature tag to its canonical feature-word bitmask, or 0 if invalid.
+(def xa-fs-s3-a64-isa-bit ((tag str)) -> i64
+  (cond
+    ((equal tag "neon-dotprod") 2)
+    ((equal tag "neon-fp16") 4)
+    ((equal tag "neon-i8mm") 8)
+    ((equal tag "neon-bf16") 16)
+    (t 0)))
+
+;; Map ISA tag `tag` for target architecture `isa` ("x86-64" or "aarch64") to its bitmask, or 0.
+(def xa-fs-s3-isa-bit ((isa str) (tag str)) -> i64
+  (cond
+    ((equal isa "x86-64") (xa-fs-s3-x64-isa-bit tag))
+    ((equal isa "aarch64") (xa-fs-s3-a64-isa-bit tag))
+    (t 0)))
+
+;; Split comma-separated `--allow-isa` string into non-empty token list, rejecting empty segments.
+(def- xa-fs-s3-split-csv (s i n start acc)
+  (cond
+    ((fx>= i n)
+     (let ((tok (sub s start n)))
+       (if (fx= (len tok) 0)
+         (error (cat "freestanding: empty token in --allow-isa list: " s))
+         (reverse (cons tok acc)))))
+    ((fx= (char-code-at s i) 44)
+     (let ((tok (sub s start i)))
+       (if (fx= (len tok) 0)
+         (error (cat "freestanding: empty token in --allow-isa list: " s))
+         (xa-fs-s3-split-csv s (fx+ i 1) n (fx+ i 1) (cons tok acc)))))
+    (t (xa-fs-s3-split-csv s (fx+ i 1) n start acc))))
+
+;; Validate parsed ISA feature list against target `isa`, returning map `tag -> t`.
+(def- xa-fs-s3-check-isa-toks (toks isa m)
+  (if (null toks)
+    m
+    (let* ((tk (car toks))
+           (bit (xa-fs-s3-isa-bit isa tk)))
+      (if (fx= bit 0)
+        (error (cat "freestanding: unsupported --allow-isa feature for " (cat isa (cat ": " tk))))
+        (xa-fs-s3-check-isa-toks (cdr toks) isa (put m tk t))))))
+
+;; Parse and validate `--allow-isa <list>` option for `isa` (requires `allow-fp` true).
+(def xa-fs-s3-parse-allow-isa (raw isa allow-fp)
+  (cond
+    ((null raw) (map))
+    ((equal isa "wasm32")
+     (error "freestanding: --allow-isa is not supported on wasm32-none (use --wasm-feature relaxed-simd)"))
+    ((not allow-fp)
+     (error "freestanding: --allow-isa requires --allow-fp-simd"))
+    ((or (not (stringp raw)) (fx= (len raw) 0))
+     (error "freestanding: --allow-isa requires a non-empty comma-separated feature list"))
+    (t (xa-fs-s3-check-isa-toks (xa-fs-s3-split-csv raw 0 (len raw) 0 nil) isa (map)))))
+
+;; Validate `--wasm-feature <feat>` option (currently only `relaxed-simd`, on `wasm32-none` with `--allow-fp-simd`).
+(def xa-fs-s3-parse-wasm-feat (raw isa allow-fp)
+  (cond
+    ((null raw) nil)
+    ((not (equal isa "wasm32"))
+     (error "freestanding: --wasm-feature is only supported on --target wasm32-none"))
+    ((not allow-fp)
+     (error "freestanding: --wasm-feature relaxed-simd requires --allow-fp-simd"))
+    ((equal raw "relaxed-simd") t)
+    (t (error (cat "freestanding: unsupported --wasm-feature value: " (str raw))))))
+
+;; Compute combined canonical feature bitmask for list of ISA tag strings `tags` on `isa`.
+(def xa-fs-s3-isa-mask (tags isa acc) -> i64
+  (if (null tags)
+    acc
+    (let* ((tk (car tags))
+           (b (xa-fs-s3-isa-bit isa tk)))
+      (if (fx= b 0)
+        (error (cat "Alien-S: unknown ISA feature tag for " (cat isa (cat ": " tk))))
+        (xa-fs-s3-isa-mask (cdr tags) isa (fxor acc b))))))
+
+;; Extract non-empty ISA feature name strings from `(isa f1 f2 ...)`.
+(def xa-fs-s3-extract-isa-syms (xs acc)
+  (if (null xs)
+    (if (null acc) (error "Alien-S: (attrs (isa ...)) requires at least one feature tag") (reverse acc))
+    (let ((x (car xs)))
+      (if (and (symbolp x) (not (null x)))
+        (xa-fs-s3-extract-isa-syms (cdr xs) (cons (symbol-to-string x) acc))
+        (error (cat "Alien-S: invalid ISA feature tag " (format-sexp x)))))))
+
+;; Parse optional `(attrs isr | (isa ...) | (max-depth N))` after `-> ret-ty`, returning `(list isr-p isa-strs body)`.
+(def xa-fs-s3-parse-def-attrs (tail)
+  (let ((r (xa-fs-p3-parse-def-attrs tail)))
+    (list (nth 0 r) (nth 3 r) (nth 2 r))))
+
+;; Verify every ISA tag in `isas` is permitted by `allow-isa-map` for `leaf-nm`.
+(def xa-fs-s3-check-leaf-isas (isas allow-isa-m leaf-nm isa)
+  (if (null isas)
+    t
+    (let ((tk (car isas)))
+      (cond
+        ((fx= (xa-fs-s3-isa-bit isa tk) 0)
+         (error (cat "freestanding: leaf " (cat leaf-nm (cat " declares invalid ISA tag for " (cat isa (cat ": " tk)))))))
+        ((not (has allow-isa-m tk))
+         (error (cat "freestanding: leaf " (cat leaf-nm (cat " requires --allow-isa " tk)))))
+        (t (xa-fs-s3-check-leaf-isas (cdr isas) allow-isa-m leaf-nm isa))))))
+
+;; Convert list of ISA tag strings into `(list (list "s3-isa" tags))` AIR fn attrs (or nil if empty).
+(def xa-fs-s3-isa-routine-attrs (isas)
+  (if (null isas) nil (list (cons 's3-isa isas))))
+
+;; True when list of strings `sup` contains every tag in `sub`.
+(def xa-fs-s3-isa-subset-p (sub sup) -> bool
+  (cond
+    ((null sub) t)
+    ((xa-air-rt-in-list-p (car sub) sup) (xa-fs-s3-isa-subset-p (cdr sub) sup))
+    (t nil)))
+
+;;; ============================================================================
+;;; 2. Wide & ML SIMD Vector Type Universe and Surface Operator Tables
+;;; ============================================================================
+
+;; True when internal Typed Alien-S type symbol `ty` is any 128-, 256-, or 512-bit SIMD vector type.
+(def xa-fs-s3-vec-ty-p (ty) -> bool
+  (and (symbolp ty)
+       (xa-set-has (symbol-to-string ty)
+         " v128-f32 v128-f64 v128-u8 v128-i16 v128-i32 v128-i64 v256-f32 v256-f64 v256-u8 v256-i16 v256-i32 v512-f32 v512-f64 v512-u8 v512-i16 v512-i32 ")))
+
+;; Return byte width (`16`, `32`, `64`, or `0`) of internal vector type `ty`.
+(def xa-fs-s3-vec-ty-bytes (ty) -> i64
+  (cond
+    ((not (symbolp ty)) 0)
+    ((xa-set-has (symbol-to-string ty) " v128-f32 v128-f64 v128-u8 v128-i16 v128-i32 v128-i64 ") 16)
+    ((xa-set-has (symbol-to-string ty) " v256-f32 v256-f64 v256-u8 v256-i16 v256-i32 ") 32)
+    ((xa-set-has (symbol-to-string ty) " v512-f32 v512-f64 v512-u8 v512-i16 v512-i32 ") 64)
+    (t 0)))
+
+;; Map internal Typed Alien-S vector type symbol to its routine-v2 `(vec ELEM LANES)` type form.
+(def xa-fs-s3-v2-ty (ty)
+  (cond
+    ((eq ty 'v128-f32) '(vec f32 4))  ((eq ty 'v128-f64) '(vec f64 2))
+    ((eq ty 'v128-u8)  '(vec i8 16))  ((eq ty 'v128-i16) '(vec i16 8))  ((eq ty 'v128-i32) '(vec i32 4)) ((eq ty 'v128-i64) '(vec i64 2))
+    ((eq ty 'v256-f32) '(vec f32 8))  ((eq ty 'v256-f64) '(vec f64 4))
+    ((eq ty 'v256-u8)  '(vec i8 32))  ((eq ty 'v256-i16) '(vec i16 16)) ((eq ty 'v256-i32) '(vec i32 8))
+    ((eq ty 'v512-f32) '(vec f32 16)) ((eq ty 'v512-f64) '(vec f64 8))
+    ((eq ty 'v512-u8)  '(vec i8 64))  ((eq ty 'v512-i16) '(vec i16 32)) ((eq ty 'v512-i32) '(vec i32 16))
+    (t nil)))
+
+;; Map surface `let`/`let*` vector type symbol to its internal type symbol (or `'any-128`/`'any-256`/`'any-512`), or nil.
+(def xa-fs-s3-surf-vec-ty (ty-sym)
+  (cond
+    ((not (symbolp ty-sym)) nil)
+    ((eq ty-sym 'v128) 'any-128)
+    ((eq ty-sym 'v256) 'any-256)
+    ((eq ty-sym 'v512) 'any-512)
+    ((eq ty-sym 'f32x4) 'v128-f32) ((eq ty-sym 'f64x2) 'v128-f64)
+    ((eq ty-sym 'u8x16) 'v128-u8)  ((or (eq ty-sym 'i16x8) (eq ty-sym 'u16x8)) 'v128-i16)
+    ((eq ty-sym 'i32x4) 'v128-i32) ((eq ty-sym 'i64x2) 'v128-i64)
+    ((eq ty-sym 'f32x8) 'v256-f32) ((eq ty-sym 'f64x4) 'v256-f64)
+    ((eq ty-sym 'u8x32) 'v256-u8)  ((or (eq ty-sym 'i16x16) (eq ty-sym 'u16x16)) 'v256-i16)
+    ((eq ty-sym 'i32x8) 'v256-i32)
+    ((eq ty-sym 'f32x16) 'v512-f32) ((eq ty-sym 'f64x8) 'v512-f64)
+    ((eq ty-sym 'u8x64) 'v512-u8)   ((or (eq ty-sym 'i16x32) (eq ty-sym 'u16x32)) 'v512-i16)
+    ((eq ty-sym 'i32x16) 'v512-i32)
+    (t nil)))
+
+;; True when `ty-sym` is a SIMD/ML surface vector type (requiring `--allow-fp-simd`).
+(def xa-fs-s3-surf-vec-ty-p (ty-sym) -> bool (not (null (xa-fs-s3-surf-vec-ty ty-sym))))
+
+;; Expand a SIMD/ML `let`/`let*` vector binding `(ty-sym, init-e)`, returning `(cons bound-ty v2-init)`.
+(def xa-fs-s3-expand-let-vec (ty-sym init-e env fs)
+  (let ((k (xa-fs-s3-surf-vec-ty ty-sym)))
+    (cond
+      ((or (eq k 'any-128) (eq k 'any-256) (eq k 'any-512))
+       (let* ((want-b (cond ((eq k 'any-128) 16) ((eq k 'any-256) 32) (t 64)))
+              (typed (xa-air-rt-s-expr-type-pub init-e env fs))
+              (actual (car typed)))
+         (if (fx= (xa-fs-s3-vec-ty-bytes actual) want-b)
+           typed
+           (error (cat "Alien-S: " (cat (symbol-to-string ty-sym) " binding initializer width mismatch"))))))
+      ((not (null k)) (cons k (xa-air-rt-s-expr init-e k env fs)))
+      (t nil))))
+
+;; True when `op` is a SIMD/ML expression operator (wide/ML SIMD, f16/bf16, dots, fma, relaxed-madd, isa-dispatch).
+(def xa-fs-s3-simd-expr-op-p (op) -> bool
+  (and (symbolp op)
+       (xa-set-has (symbol-to-string op)
+         " isa-dispatch f16-bits->f32 f32->f16-bits bf16-bits->f32 f32->bf16-bits-rne v128-f16x4->f32x4 v128-f32x4->f16x4 v256-f16x8->f32x8 v256-f32x8->f16x8 v128-f32x4->bf16x4 v256-f32x8->bf16x8 load-v128-f64 load-v128-i32 load-v128-u16 ptr-load-v128-f64 ptr-load-v128-i32 ptr-load-v128-u16 load-v256 load-v256-f32 load-v256-f64 load-v256-u8 load-v256-i32 load-v256-u16 ptr-load-v256 ptr-load-v256-f32 ptr-load-v256-f64 ptr-load-v256-u8 ptr-load-v256-i32 ptr-load-v256-u16 load-v512 load-v512-f32 load-v512-f64 load-v512-u8 load-v512-i32 load-v512-u16 ptr-load-v512 ptr-load-v512-f32 ptr-load-v512-f64 ptr-load-v512-u8 ptr-load-v512-i32 ptr-load-v512-u16 v128-splat-f64 v128-splat-i32 v256-splat-f32 v256-splat-f64 v256-splat-u8 v256-splat-i32 v512-splat-f32 v512-splat-f64 v512-splat-u8 v512-splat-i32 v128-f64x2-add v128-f64x2-sub v128-f64x2-mul v128-f64x2-min v128-f64x2-max v128-f64x2-extract v128-f64x2-hsum v128-f32x4-fma v128-f64x2-fma v128-f32x4-relaxed-madd v128-f64x2-relaxed-madd v128-i32x4-add v128-i32x4-sub v128-i32x4-mul v128-i32x4-and v128-i32x4-or v128-i32x4-xor v128-i32x4-min v128-i32x4-max v128-i32x4-extract v128-i32x4-shl-imm v128-i32x4-shr-imm v128-i32x4-sar-imm v128-i32x4-shl v128-i32x4-shr v128-i32x4-sar v256-f32x8-add v256-f32x8-sub v256-f32x8-mul v256-f32x8-min v256-f32x8-max v256-f32x8-extract v256-f32x8-hsum v256-f32x8-fma v256-f32x8-relaxed-madd v256-f64x4-add v256-f64x4-sub v256-f64x4-mul v256-f64x4-min v256-f64x4-max v256-f64x4-extract v256-f64x4-hsum v256-f64x4-fma v256-f64x4-relaxed-madd v256-u8x32-add-sat v256-u8x32-sub-sat v256-u8x32-and v256-u8x32-or v256-u8x32-xor v256-u8x32-min v256-u8x32-max v256-i32x8-add v256-i32x8-sub v256-i32x8-mul v256-i32x8-and v256-i32x8-or v256-i32x8-xor v256-i32x8-min v256-i32x8-max v256-i32x8-extract v256-i32x8-shl-imm v256-i32x8-shr-imm v256-i32x8-sar-imm v256-i32x8-shl v256-i32x8-shr v256-i32x8-sar v512-f32x16-add v512-f32x16-sub v512-f32x16-mul v512-f32x16-min v512-f32x16-max v512-f32x16-extract v512-f32x16-hsum v512-f32x16-fma v512-f32x16-relaxed-madd v512-f64x8-add v512-f64x8-sub v512-f64x8-mul v512-f64x8-min v512-f64x8-max v512-f64x8-extract v512-f64x8-hsum v512-f64x8-fma v512-f64x8-relaxed-madd v512-u8x64-add-sat v512-u8x64-sub-sat v512-u8x64-and v512-u8x64-or v512-u8x64-xor v512-u8x64-min v512-u8x64-max v512-i32x16-add v512-i32x16-sub v512-i32x16-mul v512-i32x16-and v512-i32x16-or v512-i32x16-xor v512-i32x16-min v512-i32x16-max v512-i32x16-extract v128-sdot-i8 v128-udot-u8 v128-usdot-u8i8 v128-relaxed-sdot-i8i7 v128-bf16-dot v256-sdot-i8 v256-udot-u8 v256-usdot-u8i8 v256-relaxed-sdot-i8i7 v256-bf16-dot v512-sdot-i8 v512-udot-u8 v512-usdot-u8i8 v512-relaxed-sdot-i8i7 v512-bf16-dot ")))
+
+;; True when `op` is a SIMD/ML statement operator (wide/typed SIMD stores, `with-fp-ctrl`, statement `isa-dispatch`).
+(def xa-fs-s3-simd-stmt-op-p (op) -> bool
+  (and (symbolp op)
+       (xa-set-has (symbol-to-string op)
+         " with-fp-ctrl isa-dispatch put-v128-f64! put-v128-i32! put-v128-u16! ptr-put-v128-f64! ptr-put-v128-i32! ptr-put-v128-u16! put-v256! put-v256-f32! put-v256-f64! put-v256-u8! put-v256-i32! put-v256-u16! ptr-put-v256! ptr-put-v256-f32! ptr-put-v256-f64! ptr-put-v256-u8! ptr-put-v256-i32! ptr-put-v256-u16! put-v512! put-v512-f32! put-v512-f64! put-v512-u8! put-v512-i32! put-v512-u16! ptr-put-v512! ptr-put-v512-f32! ptr-put-v512-f64! ptr-put-v512-u8! ptr-put-v512-i32! ptr-put-v512-u16! ")))
+
+;;; ============================================================================
+;;; 3. Surface Expression Expansion (Loads, Splats, ALU, Shifts, FMA, Dots, f16/bf16)
+;;; ============================================================================
+
+;; Classify a SIMD/ML load/store operator into `(list width ptr-only-p force-elem)`, or nil.
+(def- xa-fs-s3-mem-op-info (op)
+  (let* ((s (symbol-to-string op))
+         (ptr-p (and (fx>= (len s) 4) (equal (sub s 0 4) "ptr-")))
+         (rest0 (if ptr-p (sub s 4 (len s)) s))
+         (is-ld (and (fx>= (len rest0) 5) (equal (sub rest0 0 5) "load-")))
+         (is-pt (and (fx>= (len rest0) 4) (equal (sub rest0 0 4) "put-")))
+         (rest1 (cond (is-ld (sub rest0 5 (len rest0)))
+                      (is-pt (sub rest0 4 (fx- (len rest0) 1)))
+                      (t ""))))
+    (cond
+      ((not (or is-ld is-pt)) nil)
+      ((equal rest1 "v128-f64") (list 16 ptr-p 'f64))
+      ((equal rest1 "v128-i32") (list 16 ptr-p 'i32))
+      ((equal rest1 "v128-u16") (list 16 ptr-p 'i16))
+      ((equal rest1 "v256")     (list 32 ptr-p nil))
+      ((equal rest1 "v256-f32") (list 32 ptr-p 'f32))
+      ((equal rest1 "v256-f64") (list 32 ptr-p 'f64))
+      ((equal rest1 "v256-u8")  (list 32 ptr-p 'u8))
+      ((equal rest1 "v256-i32") (list 32 ptr-p 'i32))
+      ((equal rest1 "v256-u16") (list 32 ptr-p 'i16))
+      ((equal rest1 "v512")     (list 64 ptr-p nil))
+      ((equal rest1 "v512-f32") (list 64 ptr-p 'f32))
+      ((equal rest1 "v512-f64") (list 64 ptr-p 'f64))
+      ((equal rest1 "v512-u8")  (list 64 ptr-p 'u8))
+      ((equal rest1 "v512-i32") (list 64 ptr-p 'i32))
+      ((equal rest1 "v512-u16") (list 64 ptr-p 'i16))
+      (t nil))))
+
+;; Build internal vector type symbol from `(width, elem)` where `width` in `{16, 32, 64}`.
+(def- xa-fs-s3-mk-vty ((w i64) elem)
+  (cond
+    ((fx= w 16)
+     (cond ((eq elem 'f32) 'v128-f32) ((eq elem 'f64) 'v128-f64) ((eq elem 'i32) 'v128-i32) ((eq elem 'i16) 'v128-i16) (t 'v128-u8)))
+    ((fx= w 32)
+     (cond ((eq elem 'f32) 'v256-f32) ((eq elem 'f64) 'v256-f64) ((eq elem 'i32) 'v256-i32) ((eq elem 'i16) 'v256-i16) (t 'v256-u8)))
+    (t
+     (cond ((eq elem 'f32) 'v512-f32) ((eq elem 'f64) 'v512-f64) ((eq elem 'i32) 'v512-i32) ((eq elem 'i16) 'v512-i16) (t 'v512-u8)))))
+
+;; Expand checked 16/32/64-byte SIMD load on `(slice u8|f32|f64)` or `(ptr u8|f32|f64)`.
+(def- xa-fs-s3-expand-vec-load (op mi target-sym idx-e env fs)
+  (let* ((w (nth 0 mi)) (ptr-only (nth 1 mi)) (fe (nth 2 mi))
+         (b (xa-air-rt-s-binding target-sym env))
+         (idx (xa-air-rt-s-expr idx-e 'i64 env fs)))
+    (cond
+      ((and (pairp b) (eq (car b) 'ptr))
+       (let* ((elem (nth 4 b))
+              (_ok (if (or (eq elem 'u8) (eq elem 'f32) (eq elem 'f64)) t
+                     (error (cat "Alien-S: " (cat (symbol-to-string op) " requires (ptr u8|f32|f64)")))))
+              (scale (cond ((eq elem 'f32) 4) ((eq elem 'f64) 8) (t 1)))
+              (vty (xa-fs-s3-mk-vty w (if (null fe) elem fe))))
+         (cons vty (list 'xa-s-ptr-load-vec (xa-fs-s3-v2-ty vty) scale (nth 1 b) (nth 3 b) idx))))
+      (ptr-only (error (cat "Alien-S: " (cat (symbol-to-string op) " requires a (ptr u8|f32|f64) parameter"))))
+      ((and (pairp b) (not (eq (car b) 'const-table)))
+       (let* ((elem (xa-air-rt-s-slice-elem b))
+              (_ok (if (or (eq elem 'u8) (eq elem 'f32) (eq elem 'f64)) t
+                     (error (cat "Alien-S: " (cat (symbol-to-string op) " requires (slice u8|f32|f64)")))))
+              (scale (cond ((eq elem 'f32) 4) ((eq elem 'f64) 8) (t 1)))
+              (vty (xa-fs-s3-mk-vty w (if (null fe) elem fe))))
+         (cons vty (list 'xa-s-load-vec (xa-fs-s3-v2-ty vty) scale 'both (nth 0 b) (nth 1 b) idx))))
+      (t (error (cat "Alien-S: " (cat (symbol-to-string op) " expects a slice or pointer parameter")))))))
+
+;; Expand checked 16/32/64-byte SIMD store on `(slice u8|f32|f64 mut)` or `(ptr u8|f32|f64 mut)`.
+(def- xa-fs-s3-expand-vec-put (op mi target-sym idx-e val-e env fs brk)
+  (let* ((w (nth 0 mi)) (ptr-only (nth 1 mi)) (fe (nth 2 mi))
+         (b (xa-air-rt-s-binding target-sym env))
+         (idx (xa-air-rt-s-expr idx-e 'i64 env fs))
+         (vt (xa-air-rt-s-expr-type-pub val-e env fs))
+         (vty (car vt)) (val (cdr vt))
+         (_wok (if (fx= (xa-fs-s3-vec-ty-bytes vty) w) t
+                 (error (cat "Alien-S: " (cat (symbol-to-string op) " vector width mismatch")))))
+         (want-vty (if (null fe) nil (xa-fs-s3-mk-vty w fe)))
+         (_fok (if (or (null want-vty) (eq vty want-vty)) t
+                 (error (cat "Alien-S: " (cat (symbol-to-string op) " vector lane type mismatch"))))))
+    (cond
+      ((and (pairp b) (eq (car b) 'ptr))
+       (let* ((elem (nth 4 b)) (scale (cond ((eq elem 'f32) 4) ((eq elem 'f64) 8) (t 1))))
+         (cond
+           ((not (nth 2 b)) (error (cat "Alien-S: " (cat (symbol-to-string op) " requires a (ptr ... mut) parameter"))))
+           ((not (or (eq elem 'u8) (eq elem 'f32) (eq elem 'f64)))
+            (error (cat "Alien-S: " (cat (symbol-to-string op) " requires (ptr u8|f32|f64 mut)"))))
+           ((and (null fe) (or (eq elem 'f32) (eq elem 'f64)) (not (eq vty (xa-fs-s3-mk-vty w elem))))
+            (error (cat "Alien-S: " (cat (symbol-to-string op) " vector lane type does not match pointer element"))))
+           (t (list (list 'xa-s-ptr-put-vec (xa-fs-s3-v2-ty vty) scale (nth 1 b) (nth 3 b) idx val) fs nil brk)))))
+      (ptr-only (error (cat "Alien-S: " (cat (symbol-to-string op) " requires a (ptr ... mut) parameter"))))
+      ((and (pairp b) (not (eq (car b) 'const-table)))
+       (let* ((elem (xa-air-rt-s-slice-elem b)) (scale (cond ((eq elem 'f32) 4) ((eq elem 'f64) 8) (t 1))))
+         (cond
+           ((not (nth 2 b)) (error (cat "Alien-S: " (cat (symbol-to-string op) " requires a mutable slice parameter"))))
+           ((not (or (eq elem 'u8) (eq elem 'f32) (eq elem 'f64)))
+            (error (cat "Alien-S: " (cat (symbol-to-string op) " requires (slice u8|f32|f64 mut)"))))
+           ((and (null fe) (or (eq elem 'f32) (eq elem 'f64)) (not (eq vty (xa-fs-s3-mk-vty w elem))))
+            (error (cat "Alien-S: " (cat (symbol-to-string op) " vector lane type does not match slice element"))))
+           (t (list (list 'xa-s-put-vec (xa-fs-s3-v2-ty vty) scale 'both (nth 0 b) (nth 1 b) idx val) fs nil brk)))))
+      (t (error (cat "Alien-S: " (cat (symbol-to-string op) " expects a mutable slice or pointer parameter")))))))
+
+;; Map SIMD/ML binary SIMD op to `(cons vec-ty v2-op)`, or nil.
+(def- xa-fs-s3-bin-info (op)
+  (let* ((s (symbol-to-string op))
+         (n (len s)))
+    (if (or (fx< n 12) (not (fx= (char-code-at s 0) 118)))
+      nil
+      (let* ((p1 (string-find s "-" 0))
+             (p2 (if (fx> p1 0) (string-find s "-" (fx+ p1 1)) -1)))
+        (if (fx< p2 0)
+          nil
+          (let* ((pfx (sub s 0 p2))
+                 (suf (sub s (fx+ p2 1) n))
+                 (vty (cond
+                        ((equal pfx "v128-f64x2") 'v128-f64) ((equal pfx "v128-i32x4") 'v128-i32)
+                        ((equal pfx "v256-f32x8") 'v256-f32) ((equal pfx "v256-f64x4") 'v256-f64)
+                        ((equal pfx "v256-u8x32") 'v256-u8)  ((equal pfx "v256-i32x8") 'v256-i32)
+                        ((equal pfx "v512-f32x16") 'v512-f32) ((equal pfx "v512-f64x8") 'v512-f64)
+                        ((equal pfx "v512-u8x64") 'v512-u8)   ((equal pfx "v512-i32x16") 'v512-i32)
+                        (t nil)))
+                 (u8p (or (eq vty 'v256-u8) (eq vty 'v512-u8)))
+                 (v2op (cond
+                         ((null vty) nil)
+                         ((and (not u8p) (equal suf "add")) 'vadd)
+                         ((and (not u8p) (equal suf "sub")) 'vsub)
+                         ((and (not u8p) (equal suf "mul")) 'vmul)
+                         ((and (not u8p) (equal suf "min")) 'vmin)
+                         ((and (not u8p) (equal suf "max")) 'vmax)
+                         ((and u8p (equal suf "add-sat")) 'vuaddsat)
+                         ((and u8p (equal suf "sub-sat")) 'vusubsat)
+                         ((and u8p (equal suf "min")) 'vumin)
+                         ((and u8p (equal suf "max")) 'vumax)
+                         ((and (or u8p (eq vty 'v128-i32) (eq vty 'v256-i32) (eq vty 'v512-i32)) (equal suf "and")) 'vand)
+                         ((and (or u8p (eq vty 'v128-i32) (eq vty 'v256-i32) (eq vty 'v512-i32)) (equal suf "or")) 'vor)
+                         ((and (or u8p (eq vty 'v128-i32) (eq vty 'v256-i32) (eq vty 'v512-i32)) (equal suf "xor")) 'vxor)
+                         ((and (or (eq vty 'v128-i32) (eq vty 'v256-i32)) (equal suf "shl")) 'vshlv)
+                         ((and (or (eq vty 'v128-i32) (eq vty 'v256-i32)) (equal suf "shr")) 'vshrv)
+                         ((and (or (eq vty 'v128-i32) (eq vty 'v256-i32)) (equal suf "sar")) 'vsarv)
+                         (t nil))))
+            (if (null v2op) nil (cons vty v2op))))))))
+
+;; Expand unary SIMD/ML scalar/vector ops (splats, hsum, f16/bf16 conversions).
+(def- xa-fs-s3-expand-unop (op a1 env fs)
+  (cond
+    ((eq op 'f16-bits->f32) (cons 'f32 (list 'f16-widen (xa-air-rt-s-expr a1 'i64 env fs))))
+    ((eq op 'f32->f16-bits) (cons 'i64 (list 'f16-narrow (xa-air-rt-s-expr a1 'f32 env fs))))
+    ((eq op 'bf16-bits->f32) (cons 'f32 (list 'xa-s3-bf16-widen (xa-air-rt-s-expr a1 'i64 env fs))))
+    ((eq op 'f32->bf16-bits-rne) (cons 'i64 (list 'xa-s3-bf16-narrow (xa-air-rt-s-expr a1 'f32 env fs))))
+    ((eq op 'v128-f16x4->f32x4)
+     (let* ((t1 (xa-air-rt-s-expr-type-pub a1 env fs))
+            (_ok (if (or (eq (car t1) 'v128-i16) (eq (car t1) 'v128-u8)) t
+                   (error "Alien-S: v128-f16x4->f32x4 expects a 128-bit u16/u8 vector"))))
+       (cons 'v128-f32 (list 'xa-s3-vf16-widen '(vec f32 4) (cdr t1) 0))))
+    ((eq op 'v128-f32x4->f16x4)
+     (cons 'v128-i16 (list 'xa-s3-vf16-narrow-2 (xa-air-rt-s-expr a1 'v128-f32 env fs) '(vbcast (vec f32 4) (f64->f32 (f "0.0"))))))
+    ((eq op 'v256-f16x8->f32x8)
+     (let* ((t1 (xa-air-rt-s-expr-type-pub a1 env fs))
+            (_ok (if (or (eq (car t1) 'v128-i16) (eq (car t1) 'v128-u8)) t
+                   (error "Alien-S: v256-f16x8->f32x8 expects a 128-bit u16/u8 vector"))))
+       (cons 'v256-f32 (list 'xa-s3-vf16-widen '(vec f32 8) (cdr t1) 2))))
+    ((eq op 'v256-f32x8->f16x8)
+     (cons 'v128-i16 (list 'xa-s3-vf16-narrow-8 (xa-air-rt-s-expr a1 'v256-f32 env fs))))
+    ((eq op 'v128-f32x4->bf16x4)
+     (cons 'v128-i16 (list 'xa-s3-vbf16-narrow-4 (xa-air-rt-s-expr a1 'v128-f32 env fs))))
+    ((eq op 'v256-f32x8->bf16x8)
+     (cons 'v128-i16 (list 'xa-s3-vbf16-narrow-8 (xa-air-rt-s-expr a1 'v256-f32 env fs))))
+    ((eq op 'v128-splat-f64) (cons 'v128-f64 (list 'vbcast '(vec f64 2) (xa-air-rt-s-expr a1 'f64 env fs))))
+    ((eq op 'v128-splat-i32) (cons 'v128-i32 (list 'vbcast '(vec i32 4) (xa-air-rt-s-expr a1 'i64 env fs))))
+    ((eq op 'v256-splat-f32) (cons 'v256-f32 (list 'vbcast '(vec f32 8) (xa-air-rt-s-expr a1 'f32 env fs))))
+    ((eq op 'v256-splat-f64) (cons 'v256-f64 (list 'vbcast '(vec f64 4) (xa-air-rt-s-expr a1 'f64 env fs))))
+    ((eq op 'v256-splat-u8)  (cons 'v256-u8  (list 'vbcast '(vec i8 32) (xa-air-rt-s-expr a1 'i64 env fs))))
+    ((eq op 'v256-splat-i32) (cons 'v256-i32 (list 'vbcast '(vec i32 8) (xa-air-rt-s-expr a1 'i64 env fs))))
+    ((eq op 'v512-splat-f32) (cons 'v512-f32 (list 'vbcast '(vec f32 16) (xa-air-rt-s-expr a1 'f32 env fs))))
+    ((eq op 'v512-splat-f64) (cons 'v512-f64 (list 'vbcast '(vec f64 8) (xa-air-rt-s-expr a1 'f64 env fs))))
+    ((eq op 'v512-splat-u8)  (cons 'v512-u8  (list 'vbcast '(vec i8 64) (xa-air-rt-s-expr a1 'i64 env fs))))
+    ((eq op 'v512-splat-i32) (cons 'v512-i32 (list 'vbcast '(vec i32 16) (xa-air-rt-s-expr a1 'i64 env fs))))
+    ((eq op 'v128-f64x2-hsum) (cons 'f64 (list 'vred 'add (xa-air-rt-s-expr a1 'v128-f64 env fs))))
+    ((eq op 'v256-f32x8-hsum) (cons 'f32 (list 'vred 'add (xa-air-rt-s-expr a1 'v256-f32 env fs))))
+    ((eq op 'v256-f64x4-hsum) (cons 'f64 (list 'vred 'add (xa-air-rt-s-expr a1 'v256-f64 env fs))))
+    ((eq op 'v512-f32x16-hsum) (cons 'f32 (list 'vred 'add (xa-air-rt-s-expr a1 'v512-f32 env fs))))
+    ((eq op 'v512-f64x8-hsum) (cons 'f64 (list 'vred 'add (xa-air-rt-s-expr a1 'v512-f64 env fs))))
+    (t nil)))
+
+;; True when `v` is an integer in the 61-bit fixnum range (not an f64 or a BigInt).
+(def- xa-fs-s3-fix-p (v) (and (numberp v) (not (f64p v)) (xa-air-l-fixnum-fits v)))
+
+;; Expand lane-extract or immediate-shift SIMD/ML expression.
+(def- xa-fs-s3-expand-imm-op (op a1 expr env fs)
+  (let ((a2 (cdr (or (xa-fs-s3-eval-const-i64 expr) (cons nil nil)))))
+    (cond
+    ((or (eq op 'v128-f64x2-extract) (eq op 'v128-i32x4-extract)
+         (eq op 'v256-f32x8-extract) (eq op 'v256-f64x4-extract) (eq op 'v256-i32x8-extract)
+         (eq op 'v512-f32x16-extract) (eq op 'v512-f64x8-extract) (eq op 'v512-i32x16-extract))
+     (let* ((info (cond
+                    ((eq op 'v128-f64x2-extract)  (list 'v128-f64 'f64 'f64 2))
+                    ((eq op 'v128-i32x4-extract)  (list 'v128-i32 'i64 'i32 4))
+                    ((eq op 'v256-f32x8-extract)  (list 'v256-f32 'f32 'f32 8))
+                    ((eq op 'v256-f64x4-extract)  (list 'v256-f64 'f64 'f64 4))
+                    ((eq op 'v256-i32x8-extract)  (list 'v256-i32 'i64 'i32 8))
+                    ((eq op 'v512-f32x16-extract) (list 'v512-f32 'f32 'f32 16))
+                    ((eq op 'v512-f64x8-extract)  (list 'v512-f64 'f64 'f64 8))
+                    (t                            (list 'v512-i32 'i64 'i32 16))))
+            (vty (nth 0 info)) (rty (nth 1 info)) (ety (nth 2 info)) (lim (nth 3 info)))
+       (if (and (xa-fs-s3-fix-p a2) (fx>= a2 0) (fx< a2 lim))
+         (let ((ex (list 'vget ety (xa-air-rt-s-expr a1 vty env fs) a2)))
+           (cons rty (if (eq ety 'i32) (list 'sext 'i64 ex) ex)))
+         (error (cat "Alien-S: " (cat (symbol-to-string op) " lane index out of range"))))))
+    ((or (eq op 'v128-i32x4-shl-imm) (eq op 'v128-i32x4-shr-imm) (eq op 'v128-i32x4-sar-imm)
+         (eq op 'v256-i32x8-shl-imm) (eq op 'v256-i32x8-shr-imm) (eq op 'v256-i32x8-sar-imm))
+     (let* ((w256 (or (eq op 'v256-i32x8-shl-imm) (eq op 'v256-i32x8-shr-imm) (eq op 'v256-i32x8-sar-imm)))
+            (vty (if w256 'v256-i32 'v128-i32))
+            (v2op (cond ((or (eq op 'v128-i32x4-shl-imm) (eq op 'v256-i32x8-shl-imm)) 'vshl)
+                        ((or (eq op 'v128-i32x4-shr-imm) (eq op 'v256-i32x8-shr-imm)) 'vshr)
+                        (t 'vsar))))
+       (if (and (xa-fs-s3-fix-p a2) (fx>= a2 0) (fx<= a2 31))
+         (cons vty (list v2op (xa-air-rt-s-expr a1 vty env fs) a2))
+         (error (cat "Alien-S: " (cat (symbol-to-string op) " shift immediate must be 0..31"))))))
+    (t nil))))
+
+;; Expand ternary FMA, relaxed-madd, 8-bit dot products, relaxed-sdot, and bf16-dot.
+(def- xa-fs-s3-expand-tern (op a1 a2 a3 env fs)
+  (cond
+    ;; Strict single-rounding IEEE-754 FMA
+    ((or (eq op 'v128-f32x4-fma) (eq op 'v128-f64x2-fma)
+         (eq op 'v256-f32x8-fma) (eq op 'v256-f64x4-fma)
+         (eq op 'v512-f32x16-fma) (eq op 'v512-f64x8-fma))
+     (let ((vty (cond ((eq op 'v128-f32x4-fma) 'v128-f32) ((eq op 'v128-f64x2-fma) 'v128-f64)
+                      ((eq op 'v256-f32x8-fma) 'v256-f32) ((eq op 'v256-f64x4-fma) 'v256-f64)
+                      ((eq op 'v512-f32x16-fma) 'v512-f32) (t 'v512-f64))))
+       (cons vty (list 'vfma (xa-air-rt-s-expr a1 vty env fs)
+                       (xa-air-rt-s-expr a2 vty env fs) (xa-air-rt-s-expr a3 vty env fs)))))
+    ;; Portable relaxed-madd (forbidden inside with-fp-ctrl)
+    ((or (eq op 'v128-f32x4-relaxed-madd) (eq op 'v128-f64x2-relaxed-madd)
+         (eq op 'v256-f32x8-relaxed-madd) (eq op 'v256-f64x4-relaxed-madd)
+         (eq op 'v512-f32x16-relaxed-madd) (eq op 'v512-f64x8-relaxed-madd))
+     (let* ((_nf (if (xa-sb-get-val "xa-s-in-fp-ctrl" env)
+                   (error "Alien-S: relaxed-madd is forbidden inside (with-fp-ctrl ...)") t))
+            (vty (cond ((eq op 'v128-f32x4-relaxed-madd) 'v128-f32) ((eq op 'v128-f64x2-relaxed-madd) 'v128-f64)
+                       ((eq op 'v256-f32x8-relaxed-madd) 'v256-f32) ((eq op 'v256-f64x4-relaxed-madd) 'v256-f64)
+                       ((eq op 'v512-f32x16-relaxed-madd) 'v512-f32) (t 'v512-f64))))
+       (cons vty (list 'vrmadd (xa-air-rt-s-expr a1 vty env fs)
+                       (xa-air-rt-s-expr a2 vty env fs) (xa-air-rt-s-expr a3 vty env fs)))))
+    ;; Exact 8-bit dot products & relaxed-sdot-i8i7: (op acc a b) -> i32x{4,8,16}
+    ((or (eq op 'v128-sdot-i8) (eq op 'v128-udot-u8) (eq op 'v128-usdot-u8i8) (eq op 'v128-relaxed-sdot-i8i7)
+         (eq op 'v256-sdot-i8) (eq op 'v256-udot-u8) (eq op 'v256-usdot-u8i8) (eq op 'v256-relaxed-sdot-i8i7)
+         (eq op 'v512-sdot-i8) (eq op 'v512-udot-u8) (eq op 'v512-usdot-u8i8) (eq op 'v512-relaxed-sdot-i8i7))
+     (let* ((s (symbol-to-string op))
+            (w (cond ((equal (sub s 0 4) "v128") 16) ((equal (sub s 0 4) "v256") 32) (t 64)))
+            (acc-ty (xa-fs-s3-mk-vty w 'i32))
+            (in-ty (xa-fs-s3-mk-vty w 'u8))
+            (v2op (cond ((fx>= (string-find s "relaxed-sdot" 0) 0) 'vrsdot)
+                        ((fx>= (string-find s "usdot" 0) 0) 'vusdot)
+                        ((fx>= (string-find s "udot" 0) 0) 'vudot)
+                        (t 'vsdot))))
+       (cons acc-ty (list v2op (xa-air-rt-s-expr a1 acc-ty env fs)
+                          (xa-air-rt-s-expr a2 in-ty env fs) (xa-air-rt-s-expr a3 in-ty env fs)))))
+    ;; Target-defined hardware BF16 dot: (op acc a b) -> f32x{4,8,16} (accepts ONLY v*-i16 or v*-u8 inputs!)
+    ((or (eq op 'v128-bf16-dot) (eq op 'v256-bf16-dot) (eq op 'v512-bf16-dot))
+     (let* ((w (cond ((eq op 'v128-bf16-dot) 16) ((eq op 'v256-bf16-dot) 32) (t 64)))
+            (acc-ty (xa-fs-s3-mk-vty w 'f32))
+            (e1 (xa-air-rt-s-expr a1 acc-ty env fs))
+            (t2 (xa-air-rt-s-expr-type-pub a2 env fs))
+            (t3 (xa-air-rt-s-expr-type-pub a3 env fs))
+            (ty2 (car t2)) (ty3 (car t3))
+            (ok2 (cond ((fx= w 16) (or (eq ty2 'v128-i16) (eq ty2 'v128-u8)))
+                       ((fx= w 32) (or (eq ty2 'v256-i16) (eq ty2 'v256-u8)))
+                       (t (or (eq ty2 'v512-i16) (eq ty2 'v512-u8)))))
+            (ok3 (cond ((fx= w 16) (or (eq ty3 'v128-i16) (eq ty3 'v128-u8)))
+                       ((fx= w 32) (or (eq ty3 'v256-i16) (eq ty3 'v256-u8)))
+                       (t (or (eq ty3 'v512-i16) (eq ty3 'v512-u8)))))
+            (_ok (if (and ok2 ok3) t
+                   (error "Alien-S: bf16-dot expects matching-width u16/u8 input vectors"))))
+       (cons acc-ty (list 'vbfdot e1 (cdr t2) (cdr t3)))))
+    (t nil)))
+
+;;; ============================================================================
+;;; 4. Cached `isa-dispatch` & Ordered `with-fp-ctrl` Expansion
+;;; ============================================================================
+
+;; Tail-recursively fold collected `(cond-e . call-v2)` arm pairs over `fallback-e`.
+(def- xa-fs-s3-fold-disp-arms (rev-arms acc)
+  (if (null rev-arms)
+    acc
+    (let ((p (car rev-arms)))
+      (xa-fs-s3-fold-disp-arms (cdr rev-arms) (list 'if (car p) (cdr p) acc)))))
+
+;; Tail-recursively validate and expand `isa-dispatch` arms into nested routine-v2 `(if ...)` tests.
+(def- xa-fs-s3-expand-disp-arms (arms feat-sym isa env fs want-ret rev-acc)
+  (if (null arms)
+    (error "Alien-S: isa-dispatch requires a final (t fallback-leaf args...) arm")
+    (let ((arm (car arms)) (rest (cdr arms)))
+      (if (not (and (pairp arm) (xa-air-proper-list-p arm) (fx>= (xa-list-len arm) 2)))
+        (error "Alien-S: invalid isa-dispatch arm (expected ((feat...) leaf args...) or (t leaf args...))")
+        (let* ((guard (car arm))
+               (callee (nth 1 arm))
+               (cargs (cdr (cdr arm)))
+               (cnm (xa-air-rt-s-name callee))
+               (ftbl (xa-sb-get-val "xa-s-fns" env))
+               (fent (if (null ftbl) nil (xa-sb-get cnm ftbl)))
+               (_fok (if (null fent) (error (cat "Alien-S: unknown isa-dispatch callee " cnm)) t))
+               (callee-isas (if (fx>= (xa-list-len (cdr fent)) 8) (nth 7 (cdr fent)) nil))
+               (call-pair (xa-air-rt-s-expand-call-leaf-isa callee cargs env fs t))
+               (rty (car call-pair))
+               (_rok (if (or (null want-ret) (eq rty want-ret)) t
+                       (error "Alien-S: isa-dispatch arms must have matching return types"))))
+          (cond
+            ((or (eq guard 't) (eq guard 'else))
+             (cond
+               ((not (null rest)) (error "Alien-S: isa-dispatch fallback (t ...) must be the final arm"))
+               ((not (null callee-isas))
+                (error (cat "Alien-S: isa-dispatch fallback leaf cannot require higher ISA: " cnm)))
+               (t (cons rty (xa-fs-s3-fold-disp-arms rev-acc (cdr call-pair))))))
+            ((and (pairp guard) (xa-air-proper-list-p guard))
+             (let* ((gstrs (xa-fs-s3-extract-isa-syms guard nil))
+                    (_sub (if (xa-fs-s3-isa-subset-p callee-isas gstrs) t
+                            (error (cat "Alien-S: isa-dispatch arm guard does not cover required ISA of " cnm))))
+                    (mask (xa-fs-s3-isa-mask gstrs isa 0))
+                    (need-ebf (and (equal isa "aarch64") (xa-air-rt-in-list-p "neon-bf16" gstrs)))
+                    (mtest (list '== (list 'and feat-sym mask) mask))
+                    (cond-e (if need-ebf
+                              (list 'and mtest (list '== (list 'and '(xa-s3-a64-read-fpcr) 8192) 0))
+                              mtest)))
+               (xa-fs-s3-expand-disp-arms rest feat-sym isa env fs rty (cons (cons cond-e (cdr call-pair)) rev-acc))))
+            (t (error "Alien-S: isa-dispatch arm guard must be (feat ...) or t"))))))))
+
+;; Expand `(isa-dispatch [:features expr] ((feat...) leaf args...) ... (t base args...))`.
+(def xa-fs-s3-expand-isa-dispatch (x env fs is-stmt)
+  (let* ((_nf (if (xa-sb-get-val "xa-s-in-fp-ctrl" env)
+                (error "Alien-S: isa-dispatch is forbidden inside (with-fp-ctrl ...)") t))
+         (_ni (if (xa-sb-get-val "xa-s-isr" env)
+                (error "Alien-S: isa-dispatch is forbidden in (attrs isr) leaves") t))
+         (isa (or (xa-sb-get-val "xa-s-isa-arch" env) "x86-64"))
+         (_nw (if (equal isa "wasm32")
+                (error "Alien-S: isa-dispatch is not supported on wasm32-none (use --wasm-feature relaxed-simd)") t))
+         (tail (cdr x))
+         (has-fw (and (pairp tail) (eq (car tail) ':features)))
+         (_fwok (if (or (not has-fw) (fx>= (xa-list-len tail) 3)) t
+                  (error "Alien-S: isa-dispatch :features expects a feature-word expression and arms")))
+         (arms (if has-fw (cdr (cdr tail)) tail))
+         (_cfok (if has-fw (xa-fs-s3-check-const-feat arms (nth 1 tail) (xa-sb-get-val "xa-s-fn-isas" env) (xa-sb-get-val "xa-s-raw-params" env) env) t))
+         (fsym (string-to-symbol "xa-s-isaf"))
+         (arm-res (xa-fs-s3-expand-disp-arms arms fsym isa env fs nil nil))
+         (rty (car arm-res))
+         (body-e (cdr arm-res))
+         (wrap-e (cond
+                   (is-stmt
+                     (if has-fw
+                       (let ((fwe (xa-air-rt-s-expr (nth 1 tail) 'i64 env fs)))
+                         (list 'let (list (list fsym 'i64 fwe)) body-e))
+                       (list 'let (list (list fsym 'i64 '(xa-s3-profile-get))) body-e)))
+                   (has-fw
+                     (let ((fwe (xa-air-rt-s-expr (nth 1 tail) 'i64 env fs)))
+                       (list 'xa-s3-bind-expr "xa-s-isaf" fwe body-e)))
+                   (t (list 'xa-s3-bind-expr "xa-s-isaf" '(xa-s3-profile-get) body-e)))))
+    (if is-stmt (list wrap-e fs nil 'none) (cons rty wrap-e))))
+
+;; Dispatch SIMD/ML expression expansion, returning `(cons ty v2-ast)`.
+(def xa-fs-s3-simd-expand-expr (x env fs)
+  (let* ((op (car x)) (n (xa-list-len x))
+         (mi (xa-fs-s3-mem-op-info op))
+         (bi (xa-fs-s3-bin-info op)))
+    (cond
+      ((eq op 'isa-dispatch) (xa-fs-s3-expand-isa-dispatch x env fs nil))
+      ((and (fx= n 3) (not (null mi))) (xa-fs-s3-expand-vec-load op mi (nth 1 x) (nth 2 x) env fs))
+      ((fx= n 2)
+       (let ((u (xa-fs-s3-expand-unop op (nth 1 x) env fs)))
+         (if (not (null u)) u (error (cat "Alien-S: invalid operand count for " (symbol-to-string op))))))
+      ((and (fx= n 3) (not (null bi)))
+       (cons (car bi) (list (cdr bi) (xa-air-rt-s-expr (nth 1 x) (car bi) env fs)
+                            (xa-air-rt-s-expr (nth 2 x) (car bi) env fs))))
+      ((fx= n 3)
+       (let ((im (xa-fs-s3-expand-imm-op op (nth 1 x) (nth 2 x) env fs)))
+         (if (not (null im)) im (error (cat "Alien-S: invalid operand count for " (symbol-to-string op))))))
+      ((fx= n 4)
+       (let ((tr (xa-fs-s3-expand-tern op (nth 1 x) (nth 2 x) (nth 3 x) env fs)))
+         (if (not (null tr)) tr (error (cat "Alien-S: invalid operand count for " (symbol-to-string op))))))
+      (t (error (cat "Alien-S: invalid operand count for " (symbol-to-string op)))))))
+
+;; Rewrite every `(ret e)` and out-of-scope `(break)`/`(continue)` inside an expanded `with-fp-ctrl` body
+;; so caller `MXCSR`/`FPCR+FPSR` is restored before exiting the scope, using unique per-scope return temp `rsym`.
+(def- xa-fs-s3-fpc-rewrite-list (xs rest-s ret-ty rsym loop-d acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-fs-s3-fpc-rewrite-list (cdr xs) rest-s ret-ty rsym loop-d
+      (cons (xa-fs-s3-fpc-rewrite-stmt (car xs) rest-s ret-ty rsym loop-d) acc))))
+
+;; Rewrite one expanded routine-v2 statement inside `with-fp-ctrl` to restore before `ret`/`break`/`continue`.
+(def- xa-fs-s3-fpc-rewrite-stmt (st rest-s ret-ty rsym loop-d)
+  (if (not (pairp st))
+    st
+    (let ((hd (car st)))
+      (cond
+        ((eq hd 'ret)
+         (if (xa-fs-p3-values-ty-p ret-ty)
+           (let ((t0 (xa-fs-p3-v2-scalar-ty (nth 1 ret-ty)))
+                 (t1 (xa-fs-p3-v2-scalar-ty (nth 2 ret-ty)))
+                 (rsym1 (string-to-symbol (cat (symbol-to-string rsym) "_1"))))
+             (list 'let* (list (list rsym t0 (nth 1 st)) (list rsym1 t1 (nth 2 st)))
+               rest-s (list 'ret rsym rsym1)))
+           (list 'let (list (list rsym (xa-fs-p3-v2-scalar-ty ret-ty) (nth 1 st)))
+             rest-s (list 'ret rsym))))
+        ((and (or (eq hd 'break) (eq hd 'continue)) (fx= loop-d 0))
+         (list 'progn rest-s st))
+        ((eq hd 'while)
+         (cons 'while (cons (nth 1 st) (xa-fs-s3-fpc-rewrite-list (cdr (cdr st)) rest-s ret-ty rsym (fx+ loop-d 1) nil))))
+        ((eq hd 'if)
+         (let* ((a1 (nth 1 st))
+                (a2 (car (xa-fs-s3-fpc-rewrite-list (list (nth 2 st)) rest-s ret-ty rsym loop-d nil)))
+                (has3 (pairp (cdr (cdr (cdr st))))))
+           (if has3 (list 'if a1 a2 (car (xa-fs-s3-fpc-rewrite-list (list (nth 3 st)) rest-s ret-ty rsym loop-d nil))) (list 'if a1 a2))))
+        ((eq hd 'progn) (cons 'progn (xa-fs-s3-fpc-rewrite-list (cdr st) rest-s ret-ty rsym loop-d nil)))
+        ((or (eq hd 'let) (eq hd 'let*))
+         (cons hd (cons (nth 1 st) (xa-fs-s3-fpc-rewrite-list (cdr (cdr st)) rest-s ret-ty rsym loop-d nil))))
+        ((eq hd 'let-mv)
+         (cons 'let-mv (cons (nth 1 st) (cons (nth 2 st) (xa-fs-s3-fpc-rewrite-list (cdr (cdr (cdr st))) rest-s ret-ty rsym loop-d nil)))))
+        (t st)))))
+
+;; Expand `(with-fp-ctrl mode-expr body...)` statement with strict validation, fresh per-scope symbols
+;; (`xa-s-fpcm-N`/`xa-s-fpcs-N`/`xa-s-fpcr-N` so nested scopes never shadow outer saved state), and guaranteed restore.
+(def- xa-fs-s3-expand-with-fp-ctrl (x env fs brk)
+  (let* ((_len (if (fx>= (xa-list-len x) 3) t (error "Alien-S: with-fp-ctrl expects (with-fp-ctrl mode body...)")))
+         (_ni (if (xa-sb-get-val "xa-s-isr" env)
+                (error "Alien-S: with-fp-ctrl is forbidden in (attrs isr) leaves") t))
+         (isa (or (xa-sb-get-val "xa-s-isa-arch" env) "x86-64"))
+         (_nw (if (equal isa "wasm32")
+                (error "Alien-S: with-fp-ctrl is not supported on wasm32-none") t))
+         (mode-src (nth 1 x))
+         (_mlit (if (and (numberp mode-src) (not (f64p mode-src)) (or (< mode-src 0) (> mode-src 15)))
+                  (error "Alien-S: with-fp-ctrl mode-bits must be in 0..15 (reserved bits rejected)") t))
+         (mode-e (xa-air-rt-s-expr mode-src 'i64 env fs))
+         (depth (or (xa-sb-get-val "xa-s-fpc-depth" env) 0))
+         (ds (str depth))
+         (msym (string-to-symbol (cat "xa-s-fpcm-" ds)))
+         (ssym (string-to-symbol (cat "xa-s-fpcs-" ds)))
+         (rsym (string-to-symbol (cat "xa-s-fpcr-" ds)))
+         (ret-ty (or (xa-sb-get-val "xa-s-ret-ty" env) 'i64))
+         (env1 (xa-sb-put "xa-s-fpc-depth" (fx+ depth 1) (xa-sb-put "xa-s-in-fp-ctrl" t env)))
+         (br (xa-air-rt-s-stmts (cdr (cdr x)) env1 fs brk nil nil))
+         (rest-s (list 'xa-s3-fp-ctrl-restore ssym msym))
+         (rw-body (xa-fs-s3-fpc-rewrite-list (nth 0 br) rest-s ret-ty rsym 0 nil))
+         (full (list 'let* (list (list msym 'i64 mode-e) (list ssym 'i64 '(xa-s3-fp-ctrl-save)))
+                 (list 'xa-s3-fp-ctrl-set ssym msym)
+                 (cons 'progn rw-body)
+                 rest-s)))
+    (list full (nth 1 br) (nth 2 br) (nth 3 br))))
+
+;; Dispatch SIMD/ML statement expansion.
+(def xa-fs-s3-simd-expand-stmt (x env fs brk)
+  (let ((op (car x)) (n (xa-list-len x)))
+    (cond
+      ((eq op 'with-fp-ctrl) (xa-fs-s3-expand-with-fp-ctrl x env fs brk))
+      ((eq op 'isa-dispatch) (xa-fs-s3-expand-isa-dispatch x env fs t))
+      (t
+       (let ((mi (xa-fs-s3-mem-op-info op)))
+         (cond
+           ((null mi) (error (cat "Alien-S: unsupported SIMD/ML statement " (symbol-to-string op))))
+           ((not (fx= n 4)) (error (cat "Alien-S: " (cat (symbol-to-string op) " expects 3 operands"))))
+           (t (xa-fs-s3-expand-vec-put op mi (nth 1 x) (nth 2 x) (nth 3 x) env fs brk))))))))
+
+;;; ============================================================================
+;;; 5. Routine-v2 -> AIR-L Lowering Helpers for SIMD/ML Ops
+;;; ============================================================================
+
+;; Checked 16/32/64-byte slice load/store helper (generalizing `xa-air-rt-s-load-v128`).
+(def xa-fs-s3-rt-load-vec (vty scale mode ptr len idx st)
+  (let* ((w (xa-air-type-bytes vty))
+         (ecnt (cond ((fx= scale 4) (fxshr w 2)) ((fx= scale 8) (fxshr w 3)) (t w)))
+         (ad (xa-air-rt-s-slice-scaled-addr-pub scale ecnt mode ptr len idx st)))
+    (xa-air-rt-emit1 "vl_" vty "v.load" (list (xa-air-top vty) (car (car ad)) (cdr (car ad))) (cdr ad))))
+
+;; Checked 16/32/64-byte slice store helper.
+(def xa-fs-s3-rt-put-vec (vty scale mode ptr len idx val st)
+  (let* ((w (xa-air-type-bytes vty))
+         (ecnt (cond ((fx= scale 4) (fxshr w 2)) ((fx= scale 8) (fxshr w 3)) (t w)))
+         (ad (xa-air-rt-s-slice-scaled-addr-pub scale ecnt mode ptr len idx st)))
+    (xa-air-rt-emit0 "v.store" (list (xa-air-top vty) (car (car ad)) (cdr (car ad)) val) (cdr ad))))
+
+;; Checked non-null 16/32/64-byte pointer address helper.
+(def- xa-fs-s3-rt-ptr-vec-addr (vty scale ptr base idx st)
+  (let* ((w (xa-air-type-bytes vty))
+         (ecnt (cond ((fx= scale 4) (fxshr w 2)) ((fx= scale 8) (fxshr w 3)) (t w)))
+         (max-idx (cond ((fx= scale 4) (- 2305843009213693952 ecnt))
+                        ((fx= scale 8) (- 1152921504606846976 ecnt))
+                        (t (- 9223372036854775807 ecnt))))
+         (sh (cond ((fx= scale 4) 2) ((fx= scale 8) 3) (t 0)))
+         (st1 (xa-air-rt-s-guarded (list (list "l.eq" base (xa-air-iop 0)) (list "l.ugt" idx (xa-air-iop max-idx))) st)))
+    (cond
+      ((fx= scale 1) (xa-air-rt-s-addr ptr idx 0 st1))
+      ((eq (xa-air-v-op-tag idx) 'imm-i)
+       (xa-air-rt-s-addr ptr (xa-air-iop (* (xa-air-v-op-arg1 idx) scale)) 0 st1))
+      (t (let ((po (xa-air-rt-emit1 "po_" "i64" "l.shl" (list idx (xa-air-iop sh)) st1)))
+           (xa-air-rt-s-addr ptr (car (car po)) 0 (cdr po)))))))
+
+;; Checked 16/32/64-byte pointer load helper.
+(def xa-fs-s3-rt-ptr-load-vec (vty scale ptr base idx st)
+  (let ((ad (xa-fs-s3-rt-ptr-vec-addr vty scale ptr base idx st)))
+    (xa-air-rt-emit1 "vl_" vty "v.load" (list (xa-air-top vty) (car (car ad)) (cdr (car ad))) (cdr ad))))
+
+;; Checked 16/32/64-byte pointer store helper.
+(def xa-fs-s3-rt-ptr-put-vec (vty scale ptr base idx val st)
+  (let ((ad (xa-fs-s3-rt-ptr-vec-addr vty scale ptr base idx st)))
+    (xa-air-rt-emit0 "v.store" (list (xa-air-top vty) (car (car ad)) (cdr (car ad)) val) (cdr ad))))
+
+;; Lower `l.fp.ctrl.set` with runtime `(u> mode 15)` bounds guard before modifying FP control register.
+(def xa-fs-s3-rt-fp-ctrl-set (saved mode st)
+  (let ((st1 (xa-air-rt-s-guarded (list (list "l.ugt" mode (xa-air-iop 15))) st)))
+    (xa-air-rt-emit0 "l.fp.ctrl.set" (list saved mode) st1)))
+
+;; Dispatch routine-v2 `apply-op` cases for SIMD/ML expressions/statements.
+(def xa-fs-s3-rt-apply (kind extra vals st)
+  (cond
+    ((eq kind 's3-load-vec)
+     (xa-fs-s3-rt-load-vec (nth 0 extra) (nth 1 extra) (nth 2 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
+    ((eq kind 's3-put-vec)
+     (cons (cons nil nil)
+       (xa-fs-s3-rt-put-vec (nth 0 extra) (nth 1 extra) (nth 2 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st)))
+    ((eq kind 's3-ptr-load-vec)
+     (xa-fs-s3-rt-ptr-load-vec (nth 0 extra) (nth 1 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
+    ((eq kind 's3-ptr-put-vec)
+     (cons (cons nil nil)
+       (xa-fs-s3-rt-ptr-put-vec (nth 0 extra) (nth 1 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st)))
+    ((eq kind 's3-vtern)
+     (xa-air-rt-emit1 "v3_" (cdr (nth 0 vals)) extra (list (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals))) st))
+    ((eq kind 's3-vshv)
+     (xa-air-rt-emit1 "vs_" (cdr (nth 0 vals)) extra (list (car (nth 0 vals)) (car (nth 1 vals))) st))
+    ((eq kind 's3-vshi)
+     (xa-air-rt-emit1 "vi_" (cdr (nth 0 vals)) (car extra) (list (car (nth 0 vals)) (xa-air-iop (cdr extra))) st))
+    ((eq kind 's3-bf16)
+     (xa-air-rt-emit1 "bf_" (cdr extra) (car extra) (list (car (nth 0 vals))) st))
+    ((eq kind 's3-vf16-widen)
+     (xa-air-rt-emit1 "fw_" (car extra) "v.f16.widen" (list (car (nth 0 vals)) (xa-air-iop (cdr extra))) st))
+    ((eq kind 's3-vf16-narrow)
+     (if (fx= (xa-list-len vals) 1)
+       (xa-air-rt-emit1 "fn_" '(vec "i16" 8) "v.f16.narrow" (list (car (nth 0 vals))) st)
+       (xa-air-rt-emit1 "fn_" '(vec "i16" 8) "v.f16.narrow" (list (car (nth 0 vals)) (car (nth 1 vals))) st)))
+    ((eq kind 's3-vbf16-narrow)
+     (xa-air-rt-emit1 "bn_" '(vec "i16" 8) "v.bf16.narrow" (list (car (nth 0 vals))) st))
+    ((eq kind 's3-fp-ctrl-set)
+     (cons (cons nil nil) (xa-fs-s3-rt-fp-ctrl-set (car (nth 0 vals)) (car (nth 1 vals)) st)))
+    ((eq kind 's3-fp-ctrl-restore)
+     (cons (cons nil nil) (xa-air-rt-emit0 "l.fp.ctrl.restore" (list (car (nth 0 vals)) (car (nth 1 vals))) st)))
+    ((eq kind 's3-profile-store)
+     (cons (cons nil nil) (xa-air-rt-emit0 "l.isa.profile.store" (list (car (nth 0 vals))) st)))
+    (t nil)))
+
+;; Dispatch SIMD/ML routine-v2 expression heads from `xa-air-rt-step-expr-simd`.
+(def xa-fs-s3-rt-step-expr (hd form kstk st)
+  (cond
+    ((equal hd "xa-s-load-vec")
+     (xa-air-rt-eval-args 's3-load-vec (list (xa-air-rt-parse-ty (nth 1 form)) (nth 2 form) (xa-air-rt-kw-str (nth 3 form)))
+       (cdr (cdr (cdr (cdr form)))) nil kstk st))
+    ((equal hd "xa-s-ptr-load-vec")
+     (xa-air-rt-eval-args 's3-ptr-load-vec (list (xa-air-rt-parse-ty (nth 1 form)) (nth 2 form))
+       (cdr (cdr (cdr form))) nil kstk st))
+    ((or (equal hd "vrmadd") (equal hd "vsdot") (equal hd "vudot") (equal hd "vusdot") (equal hd "vrsdot") (equal hd "vbfdot"))
+     (let ((aop (cond ((equal hd "vrmadd") "v.rmadd") ((equal hd "vsdot") "v.sdot") ((equal hd "vudot") "v.udot")
+                      ((equal hd "vusdot") "v.usdot") ((equal hd "vrsdot") "v.rsdot") (t "v.bfdot"))))
+       (xa-air-rt-eval-args 's3-vtern aop (list (nth 1 form) (nth 2 form) (nth 3 form)) nil kstk st)))
+    ((or (equal hd "vshlv") (equal hd "vshrv") (equal hd "vsarv"))
+     (let ((aop (cond ((equal hd "vshlv") "v.shl.v") ((equal hd "vshrv") "v.shr.v") (t "v.sar.v"))))
+       (xa-air-rt-eval-args 's3-vshv aop (list (nth 1 form) (nth 2 form)) nil kstk st)))
+    ((or (equal hd "vshl") (equal hd "vshr") (equal hd "vsar"))
+     (let ((aop (cond ((equal hd "vshl") "v.shl") ((equal hd "vshr") "v.shr") (t "v.sar"))))
+       (xa-air-rt-eval-args 's3-vshi (cons aop (nth 2 form)) (list (nth 1 form)) nil kstk st)))
+    ((equal hd "xa-s3-bf16-widen")
+     (xa-air-rt-eval-args 's3-bf16 (cons "l.bf16.widen" "f32") (list (nth 1 form)) nil kstk st))
+    ((equal hd "xa-s3-bf16-narrow")
+     (xa-air-rt-eval-args 's3-bf16 (cons "l.bf16.narrow" "i64") (list (nth 1 form)) nil kstk st))
+    ((equal hd "xa-s3-vf16-widen")
+     (xa-air-rt-eval-args 's3-vf16-widen (cons (xa-air-rt-parse-ty (nth 1 form)) (nth 3 form)) (list (nth 2 form)) nil kstk st))
+    ((equal hd "xa-s3-vf16-narrow-2")
+     (xa-air-rt-eval-args 's3-vf16-narrow nil (list (nth 1 form) (nth 2 form)) nil kstk st))
+    ((equal hd "xa-s3-vf16-narrow-8")
+     (xa-air-rt-eval-args 's3-vf16-narrow nil (list (nth 1 form)) nil kstk st))
+    ((or (equal hd "xa-s3-vbf16-narrow-4") (equal hd "xa-s3-vbf16-narrow-8"))
+     (xa-air-rt-eval-args 's3-vbf16-narrow nil (list (nth 1 form)) nil kstk st))
+    ((equal hd "xa-s3-bind-expr")
+     (xa-air-rt-step-expr (nth 2 form) (cons (list 'k-s3-bind (nth 1 form) (nth 3 form)) kstk) st))
+    ((equal hd "xa-s3-profile-get")
+     (let* ((ld (xa-air-rt-emit1 "pf_" "i64" "l.isa.profile.load" nil st))
+            (v0 (car (car ld)))
+            (m1 (xa-air-rt-emit1 "pm_" "i64" "l.and" (list v0 (xa-air-iop 1)) (cdr ld)))
+            (c0 (xa-air-rt-emit1 "pc_" "b1" "l.eq" (list (car (car m1)) (xa-air-iop 0)) (cdr m1)))
+            (bp (xa-air-rt-fresh-blk "pfp_" (cdr c0)))
+            (bj (xa-air-rt-fresh-blk "pfj_" (cdr bp)))
+            (vf (xa-air-rt-fresh-val "pfv_" (cdr bj)))
+            (s1 (xa-air-rt-close-blk (xa-air-mk-term "br" (list (car (car c0)) (xa-air-bref (car bp) nil) (xa-air-bref (car bj) (list v0))) nil nil) (cdr vf)))
+            (s2 (xa-air-rt-open-blk (car bp) nil (list "cold") s1))
+            (cl (xa-air-rt-emit1-attrs "pr_" "i64" "call.rt" (list (list 'imm-sym (xa-fs-s3-probe-fn-name))) (list (list "nogc" t)) s2)))
+       (->> (xa-air-rt-close-blk (xa-air-mk-term "jump" (list (xa-air-bref (car bj) (list (car (car cl))))) nil nil) (cdr cl))
+         (xa-air-rt-open-blk (car bj) (list (list (car vf) "i64")) nil)
+         (xa-air-rt-apply-k-val (cons (xa-air-vop (car vf)) "i64") kstk))))
+    ((or (equal hd "xa-s3-fp-ctrl-save") (equal hd "xa-s3-isa-probe")
+         (equal hd "xa-s3-profile-load") (equal hd "xa-s3-a64-read-fpcr"))
+     (let* ((aop (cond ((equal hd "xa-s3-fp-ctrl-save") "l.fp.ctrl.save")
+                       ((equal hd "xa-s3-isa-probe") "l.isa.probe")
+                       ((equal hd "xa-s3-profile-load") "l.isa.profile.load")
+                       (t "l.a64.read.fpcr")))
+            (res (xa-air-rt-emit1 "s3_" "i64" aop nil st)))
+       (xa-air-rt-apply-k-val (car res) kstk (cdr res))))
+    (t (error (cat "xa-air-rt: unsupported expr op " (if (stringp hd) hd (format-sexp form)))))))
+
+;; Dispatch SIMD/ML routine-v2 statement heads from `xa-air-rt-step-stmt-mem`.
+(def xa-fs-s3-rt-step-stmt (hd form kstk st)
+  (cond
+    ((equal hd "xa-s-put-vec")
+     (xa-air-rt-eval-args 's3-put-vec (list (xa-air-rt-parse-ty (nth 1 form)) (nth 2 form) (xa-air-rt-kw-str (nth 3 form)))
+       (cdr (cdr (cdr (cdr form)))) t kstk st))
+    ((equal hd "xa-s-ptr-put-vec")
+     (xa-air-rt-eval-args 's3-ptr-put-vec (list (xa-air-rt-parse-ty (nth 1 form)) (nth 2 form))
+       (cdr (cdr (cdr form))) t kstk st))
+    ((equal hd "xa-s3-fp-ctrl-set")
+     (xa-air-rt-eval-args 's3-fp-ctrl-set nil (list (nth 1 form) (nth 2 form)) t kstk st))
+    ((equal hd "xa-s3-fp-ctrl-restore")
+     (xa-air-rt-eval-args 's3-fp-ctrl-restore nil (list (nth 1 form) (nth 2 form)) t kstk st))
+    ((equal hd "xa-s3-profile-store")
+     (xa-air-rt-eval-args 's3-profile-store nil (list (nth 1 form)) t kstk st))
+    (t (error (cat "xa-air-rt: unsupported stmt op " hd)))))
+
+;;; ============================================================================
+;;; 6. AIR-L Verifier Typing Rules (`xa-fs-s3-air-op-p` / `xa-fs-s3-air-check-inst`)
+;;; ============================================================================
+
+;; True when AIR-L opcode `opstr` is a SIMD/ML opcode verified by `xa-fs-s3-air-check-inst`.
+(def xa-fs-s3-air-op-p (opstr) -> bool
+  (xa-air-v-tok-in-p opstr
+    "|v.udot|v.usdot|v.rsdot|v.bfdot|v.bf16.narrow|l.bf16.widen|l.bf16.narrow|l.fp.ctrl.save|l.fp.ctrl.set|l.fp.ctrl.restore|l.isa.probe|l.isa.profile.load|l.isa.profile.store|l.a64.read.fpcr|"))
+
+;; Each four-byte accumulator lane consumes two packed BF16 values.
+(def- xa-fs-s3-bfdot-input-p (ty n) -> bool
+  (or (xa-air-v-vec-shape-p ty "i8" (fx* n 4)) (xa-air-v-vec-shape-p ty "i16" (fx* n 2))))
+
+;; Check SIMD/ML AIR-L instruction typing and arity (called from `src/air/xa_air_verify.aln`).
+(def xa-fs-s3-air-check-inst (inst valtbl fn-name blk-name errs)
+  (let* ((opstr (str (xa-air-inst-op inst)))
+         (dsts (xa-air-inst-dsts inst)) (ndsts (xa-list-len dsts))
+         (d0ty (if (fx> ndsts 0) (xa-air-v-param-type (car dsts)) nil))
+         (args (xa-air-inst-args inst)) (na (xa-list-len args))
+         (t0 (if (fx>= na 1) (xa-air-v-op-type (nth 0 args) valtbl) nil))
+         (t1 (if (fx>= na 2) (xa-air-v-op-type (nth 1 args) valtbl) nil))
+         (t2 (if (fx>= na 3) (xa-air-v-op-type (nth 2 args) valtbl) nil))
+         (src (xa-air-inst-src inst))
+         (ok (cond
+               ((or (equal opstr "v.udot") (equal opstr "v.usdot") (equal opstr "v.rsdot"))
+                (and (fx= ndsts 1) (fx= na 3)
+                     (or (and (xa-air-v-vec-shape-p d0ty "i32" 4) (xa-air-v-vec-shape-p t0 "i32" 4)
+                              (xa-air-v-vec-shape-p t1 "i8" 16) (xa-air-v-vec-shape-p t2 "i8" 16))
+                         (and (xa-air-v-vec-shape-p d0ty "i32" 8) (xa-air-v-vec-shape-p t0 "i32" 8)
+                              (xa-air-v-vec-shape-p t1 "i8" 32) (xa-air-v-vec-shape-p t2 "i8" 32))
+                         (and (xa-air-v-vec-shape-p d0ty "i32" 16) (xa-air-v-vec-shape-p t0 "i32" 16)
+                              (xa-air-v-vec-shape-p t1 "i8" 64) (xa-air-v-vec-shape-p t2 "i8" 64)))))
+               ((equal opstr "v.bfdot")
+                (and (fx= ndsts 1) (fx= na 3) (equal t0 d0ty)
+                     (or (xa-air-v-vec-shape-p d0ty "f32" 4) (xa-air-v-vec-shape-p d0ty "f32" 8) (xa-air-v-vec-shape-p d0ty "f32" 16))
+                     (xa-fs-s3-bfdot-input-p t1 (nth 2 d0ty)) (xa-fs-s3-bfdot-input-p t2 (nth 2 d0ty))))
+               ((equal opstr "v.bf16.narrow")
+                (and (fx= ndsts 1) (xa-air-v-vec-shape-p d0ty "i16" 8)
+                     (or (and (fx= na 1) (or (xa-air-v-vec-shape-p t0 "f32" 4) (xa-air-v-vec-shape-p t0 "f32" 8)))
+                         (and (fx= na 2) (xa-air-v-vec-shape-p t0 "f32" 4) (xa-air-v-vec-shape-p t1 "f32" 4)))))
+               ((equal opstr "l.bf16.widen")
+                (and (fx= ndsts 1) (fx= na 1) (xa-air-v-type-is-p d0ty "f32") (xa-air-v-type-is-p t0 "i64")))
+               ((equal opstr "l.bf16.narrow")
+                (and (fx= ndsts 1) (fx= na 1) (xa-air-v-type-is-p d0ty "i64") (xa-air-v-type-is-p t0 "f32")))
+               ((or (equal opstr "l.fp.ctrl.save") (equal opstr "l.isa.probe")
+                    (equal opstr "l.isa.profile.load") (equal opstr "l.a64.read.fpcr"))
+                (and (fx= ndsts 1) (fx= na 0) (xa-air-v-type-is-p d0ty "i64")))
+               ((or (equal opstr "l.fp.ctrl.set") (equal opstr "l.fp.ctrl.restore"))
+                (and (fx= ndsts 0) (fx= na 2) (xa-air-v-type-is-p t0 "i64") (xa-air-v-type-is-p t1 "i64")))
+               ((equal opstr "l.isa.profile.store")
+                (and (fx= ndsts 0) (fx= na 1) (xa-air-v-type-is-p t0 "i64")))
+               (t nil))))
+    (if ok errs (xa-air-v-push-err errs fn-name blk-name src (cat "invalid typing for SIMD/ML op " opstr)))))
+
+;;; ============================================================================
+;;; 7. Freestanding Policy Allowlist Extensions (Source & AIR-L)
+;;; ============================================================================
+
+;; True when AIR-L type `ty` is an allowed SIMD/ML FP/SIMD type (16/32/64B vectors + f32/f64).
+(def xa-fs-s3-air-ty-fp-p (ty) -> bool
+  (cond
+    ((pairp ty)
+     (and (eq (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty))) (null (cdr (cdr (cdr ty))))
+          (let ((es (if (stringp (nth 1 ty)) (nth 1 ty) (str (nth 1 ty))))
+                (n (nth 2 ty)))
+            (or (and (equal es "f32") (or (equal n 4) (equal n 8) (equal n 16)))
+                (and (equal es "f64") (or (equal n 2) (equal n 4) (equal n 8)))
+                (and (equal es "i8")  (or (equal n 16) (equal n 32) (equal n 64)))
+                (and (equal es "i16") (or (equal n 8) (equal n 16) (equal n 32)))
+                (and (equal es "i64") (equal n 2))
+                (and (equal es "i32") (or (equal n 4) (equal n 8) (equal n 16)))))))
+    (t (let ((s (if (stringp ty) ty (str ty)))) (or (equal s "f32") (equal s "f64"))))))
+
+;; True when AIR-L opcode `op` is a SIMD/ML opt-in `--allow-fp-simd` op.
+(def xa-fs-s3-air-op-fp-p (op) -> bool
+  (xa-set-has op
+    " l.f16.widen l.f16.narrow l.bf16.widen l.bf16.narrow l.fp.ctrl.save l.fp.ctrl.set l.fp.ctrl.restore l.isa.probe l.isa.profile.load l.isa.profile.store l.a64.read.fpcr v.fma v.rmadd v.sdot v.udot v.usdot v.rsdot v.bfdot v.shl v.shr v.sar v.shl.v v.shr.v v.sar.v v.f16.widen v.f16.narrow v.bf16.narrow "))
+
+;; Scan module forms to detect if any leaf uses auto-cached `(isa-dispatch ...)` (without `:features`).
+(def- xa-fs-s3-forms-use-auto-disp-stk (stk) -> bool
+  (if (null stk)
+    nil
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((not (pairp x)) (xa-fs-s3-forms-use-auto-disp-stk rest))
+        ((and (eq (car x) 'isa-dispatch) (pairp (cdr x)) (not (eq (nth 1 x) ':features))) t)
+        (t (xa-fs-s3-forms-use-auto-disp-stk (xa-fs-push-elems-pub (cdr x) (if (pairp (car x)) (cons (car x) rest) rest))))))))
+
+;; Public check: true when any leaf in `forms` uses auto-cached `(isa-dispatch ...)` (requiring `.bss` profile symbol).
+(def xa-fs-s3-mod-needs-profile-p (forms) -> bool
+  (xa-fs-s3-forms-use-auto-disp-stk forms))
+
+;; Iterative worklist checking whether AST tree `x` contains any explicit `(isa-dispatch :features ...)`.
+(def- xa-fs-s3-has-feat-disp-stk (stk) -> bool
+  (if (null stk)
+    nil
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((not (pairp x)) (xa-fs-s3-has-feat-disp-stk rest))
+        ((and (eq (car x) 'isa-dispatch) (pairp (cdr x)) (eq (car (cdr x)) ':features)) t)
+        (t (xa-fs-s3-has-feat-disp-stk (xa-fs-push-elems-pub x rest)))))))
+
+;; Public check: true when AST `x` contains any explicit `(isa-dispatch :features ...)`.
+(def xa-fs-s3-has-feat-disp-p (x) -> bool (xa-fs-s3-has-feat-disp-stk (list x)))
+
+;; Index declared integer parameters once per function, not once per forwarding edge.
+(def- xa-fs-s3-param-indices (params (idx i64) m)
+  (if (not (pairp params)) m
+    (let* ((p (car params)) (ty (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil)))
+      (xa-fs-s3-param-indices (cdr params) (fx+ idx 1)
+        (if (and (pairp p) (symbolp (car p)) (or (eq ty 'i64) (eq ty 'u64) (eq ty 'usize) (eq ty 'isize)))
+          (put m (car p) idx) m)))))
+
+;; Return flattened ABI GPR parameter index of declared integer parameter `sym` in `params`, or `-1`.
+(def- xa-fs-s3-param-gpr-idx (params sym (gidx i64)) -> i64
+  (if (not (pairp params))
+    -1
+    (let* ((p (car params)) (pnm (if (pairp p) (car p) nil)) (pty (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil)))
+      (cond
+        ((or (eq pty 'f32) (eq pty 'f64)) (xa-fs-s3-param-gpr-idx (cdr params) sym gidx))
+        ((and (pairp pty) (eq (car pty) 'slice)) (xa-fs-s3-param-gpr-idx (cdr params) sym (fx+ gidx 2)))
+        ((and (eq pnm sym) (or (eq pty 'i64) (eq pty 'u64) (eq pty 'usize) (eq pty 'isize))) gidx)
+        (t (xa-fs-s3-param-gpr-idx (cdr params) sym (fx+ gidx 1)))))))
+
+;; Convert logical parameter index `li` in `params` to flattened ABI GPR index, or `-1`.
+(def- xa-fs-s3-lidx-to-gidx (params (li i64) (cur i64) (gidx i64)) -> i64
+  (if (not (pairp params))
+    -1
+    (let* ((p (car params)) (pty (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil)))
+      (cond
+        ((fx= cur li)
+         (if (or (eq pty 'i64) (eq pty 'u64) (eq pty 'usize) (eq pty 'isize)) gidx -1))
+        ((or (eq pty 'f32) (eq pty 'f64)) (xa-fs-s3-lidx-to-gidx (cdr params) li (fx+ cur 1) gidx))
+        ((and (pairp pty) (eq (car pty) 'slice)) (xa-fs-s3-lidx-to-gidx (cdr params) li (fx+ cur 1) (fx+ gidx 2)))
+        (t (xa-fs-s3-lidx-to-gidx (cdr params) li (fx+ cur 1) (fx+ gidx 1)))))))
+
+;; Convert list of logical parameter indices `lis` to unique ABI GPR indices.
+(def- xa-fs-s3-lidxs-to-gidxs (lis params acc)
+  (if (null lis)
+    (reverse acc)
+    (let ((gi (xa-fs-s3-lidx-to-gidx params (car lis) 0 0)))
+      (xa-fs-s3-lidxs-to-gidxs (cdr lis) params (if (fx>= gi 0) (xa-fs-s3-add-uniq-int gi acc) acc)))))
+
+;; Append integer `g` onto `acc` if not already present.
+(def- xa-fs-s3-add-uniq-int ((g i64) acc)
+  (if (xa-sys-memq g acc) acc (cons g acc)))
+
+;; Add binder names from `(let ...)` / `(let* ...)` / `(let-mv ...)` binding list `bs` to shadow set `sh`.
+(def- xa-fs-s3-shadow-binds (bs sh)
+  (if (not (pairp bs)) sh
+    (let ((b (car bs)))
+      (xa-fs-s3-shadow-binds (cdr bs)
+        (if (and (pairp b) (symbolp (car b))) (put sh (symbol-to-string (car b)) t) sh)))))
+
+;; Scan AST body `xs` with active shadow set `sh` to collect all unshadowed parameter names targeted by `(set! nm ...)`.
+(def- xa-fs-s3-scan-mut-stk (stk pset mut)
+  (if (null stk)
+    mut
+    (let* ((it (car stk)) (rest (cdr stk)) (x (car it)) (sh (cdr it)))
+      (cond
+        ((not (pairp x)) (xa-fs-s3-scan-mut-stk rest pset mut))
+        ((and (eq (car x) 'set!) (fx= (xa-list-len x) 3) (symbolp (nth 1 x)))
+         (let* ((nm (symbol-to-string (nth 1 x)))
+                (mut1 (if (and (has pset nm) (not (has sh nm))) (put mut nm t) mut)))
+           (xa-fs-s3-scan-mut-stk (cons (cons (nth 2 x) sh) rest) pset mut1)))
+        ((and (or (eq (car x) 'let) (eq (car x) 'let*)) (fx>= (xa-list-len x) 3) (pairp (nth 1 x)))
+         (let* ((bs (nth 1 x))
+                (sh-b (xa-fs-s3-shadow-binds bs sh))
+                (s1 (xa-fs-s3-push-sh (cdr (cdr x)) sh-b rest)))
+           (xa-fs-s3-scan-mut-stk (xa-fs-s3-push-let-inits bs (eq (car x) 'let*) sh s1) pset mut)))
+        ((and (eq (car x) 'let-mv) (fx>= (xa-list-len x) 4) (pairp (nth 1 x)))
+         (let* ((sh-b (xa-fs-s3-shadow-binds (nth 1 x) sh))
+                (s1 (xa-fs-s3-push-sh (cdr (cdr (cdr x))) sh-b rest)))
+           (xa-fs-s3-scan-mut-stk (cons (cons (nth 2 x) sh) s1) pset mut)))
+        ((and (or (eq (car x) 'local-buf) (eq (car x) 'slice-sub) (eq (car x) 'slice-sub-ro))
+              (fx>= (xa-list-len x) 2) (symbolp (nth 1 x)))
+         (xa-fs-s3-scan-mut-stk (xa-fs-s3-push-sh (cdr (cdr x)) sh rest) pset mut))
+        (t (xa-fs-s3-scan-mut-stk (xa-fs-s3-push-sh x sh rest) pset mut))))))
+
+;; Push `(elem . sh)` for each element of list `xs` onto `stk` (tail-recursively), handling sequential `local-buf`/`slice-sub` shadowing.
+(def- xa-fs-s3-push-sh (xs sh stk)
+  (if (not (pairp xs))
+    stk
+    (let* ((el (car xs))
+           (sh1 (if (and (pairp el) (or (eq (car el) 'local-buf) (eq (car el) 'slice-sub) (eq (car el) 'slice-sub-ro))
+                         (fx>= (xa-list-len el) 2) (symbolp (nth 1 el)))
+                  (put sh (symbol-to-string (nth 1 el)) t) sh)))
+      (xa-fs-s3-push-sh (cdr xs) sh1 (cons (cons el sh) stk)))))
+
+;; Push `let` / `let*` binding initializers with exact lexical shadowing onto `stk`.
+(def- xa-fs-s3-push-let-inits (bs seq-p sh stk)
+  (if (not (pairp bs))
+    stk
+    (let* ((b (car bs))
+           (sh1 (if (and seq-p (pairp b) (symbolp (car b))) (put sh (symbol-to-string (car b)) t) sh))
+           (stk1 (if (and (pairp b) (fx>= (xa-list-len b) 3)) (cons (cons (nth 2 b) sh) stk) stk)))
+      (xa-fs-s3-push-let-inits (cdr bs) seq-p sh1 stk1))))
+
+;; Build parameter-name set `nm -> t` from raw parameter list `params`.
+(def- xa-fs-s3-simd-param-set (params m)
+  (if (not (pairp params)) m
+    (let ((p (car params)))
+      (xa-fs-s3-simd-param-set (cdr params) (if (and (pairp p) (symbolp (car p))) (put m (symbol-to-string (car p)) t) m)))))
+
+;; Mark all `i64`/`u64`/`usize`/`isize` parameters from `params` as unshadowed original parameters in `env`.
+(def- xa-fs-s3-seed-orig-params (params env)
+  (if (not (pairp params))
+    env
+    (let* ((p (car params)) (nm (xa-air-rt-s-name (car p))) (ty (nth 1 p)))
+      (xa-fs-s3-seed-orig-params (cdr params)
+        (if (or (eq ty 'i64) (eq ty 'u64) (eq ty 'usize) (eq ty 'isize))
+          (xa-sb-put (cat "xa-s-orig-param:" nm) t env) env)))))
+
+;; Attach SIMD/ISA/param-provenance metadata onto `env` for `xa-air-rt-s-expand-in`.
+(def xa-fs-s3-init-fn-env (opt-size src raw-params fn-isas ret-ty env)
+  (let ((isa-arch (cond ((or (eq opt-size 'w32) (eq opt-size 'w32-os)) "wasm32")
+                        ((or (eq opt-size 'a64) (eq opt-size 'a64-os)) "aarch64")
+                        (t "x86-64"))))
+    (xa-fs-s3-seed-orig-params raw-params
+      (xa-sb-put "xa-s-isa-arch" isa-arch
+        (xa-sb-put "xa-s-mut-params" (xa-fs-s3-scan-mut-params src raw-params)
+          (xa-sb-put "xa-s-raw-params" raw-params
+            (xa-sb-put "xa-s-fn-isas" fn-isas
+              (xa-sb-put "xa-s-ret-ty" ret-ty env))))))))
+
+;; Attach `fs-priv`, `noinline` (when explicit `:features` dispatch is present), and `(s3-isa ...)` routine attrs.
+(def xa-fs-s3-fn-rattrs (form src fn-isas ra1)
+  (let* ((ra1a (if (eq (car form) 'def-) (xa-append-fast ra1 '(fs-priv)) ra1))
+         (ra1b (if (xa-fs-s3-has-feat-disp-p src) (xa-append-fast ra1a '(noinline)) ra1a)))
+    (if (null fn-isas) ra1b (xa-append-fast ra1b (xa-fs-s3-isa-routine-attrs fn-isas)))))
+
+;; Public: collect map `nm -> t` of all unshadowed parameter names targeted by `(set! nm ...)` in `src`.
+(def xa-fs-s3-scan-mut-params (src params)
+  (xa-fs-s3-scan-mut-stk (xa-fs-s3-push-sh src (map) nil) (xa-fs-s3-simd-param-set params (map)) (map)))
+
+;; Traverse each guarded or fallback arm as the exact call it expands to, in the enclosing lexical scope.
+(def- xa-fs-s3-push-arm-calls (arms sh stk)
+  (if (not (pairp arms)) stk
+    (let ((a (car arms)))
+      (xa-fs-s3-push-arm-calls (cdr arms) sh
+        (if (and (pairp a) (pairp (cdr a))) (cons (cons (cons 'call-leaf (cdr a)) sh) stk) stk)))))
+
+;; Collect direct logical `:features` param indices and `(callee-name callee-lidx caller-lidx)` forwarding edges in `stk`.
+(def- xa-fs-s3-collect-feat-uses (stk params mut d-acc e-acc)
+  (if (null stk)
+    (cons (reverse d-acc) e-acc)
+    (let* ((it (car stk))
+           (rest (cdr stk))
+           (x (car it))
+           (sh (cdr it)))
+      (cond
+        ((not (pairp x)) (xa-fs-s3-collect-feat-uses rest params mut d-acc e-acc))
+        ((eq (car x) 'isa-dispatch)
+         (let* ((explicit (and (pairp (cdr x)) (eq (nth 1 x) ':features) (pairp (cdr (cdr x)))))
+                (arms (if explicit (cdr (cdr (cdr x))) (cdr x)))
+                (fe (if explicit (nth 2 x) nil))
+                (fnm (if (symbolp fe) (symbol-to-string fe) ""))
+                (li
+                  (if (and (symbolp fe)
+                        (not (has sh fnm))
+                        (not (has mut fnm))
+                        (has params fe))
+                    (get params fe)
+                    -1)))
+           (xa-fs-s3-collect-feat-uses (xa-fs-s3-push-arm-calls arms sh rest) params mut
+             (if (fx>= li 0) (cons li d-acc) d-acc) e-acc)))
+        ((and (eq (car x) 'call-leaf) (fx>= (xa-list-len x) 2) (symbolp (nth 1 x)))
+         (let* ((cnm (xa-air-rt-s-name (nth 1 x)))
+                (cargs (cdr (cdr x)))
+                (e1 (xa-fs-s3-collect-call-edges cnm cargs 0 params sh mut e-acc)))
+           (xa-fs-s3-collect-feat-uses (xa-fs-s3-push-sh cargs sh rest) params mut d-acc e1)))
+        ((and (or (eq (car x) 'let) (eq (car x) 'let*)) (fx>= (xa-list-len x) 3) (pairp (nth 1 x)))
+         (let* ((bs (nth 1 x)) (sh-b (xa-fs-s3-shadow-binds bs sh))
+                (s1 (xa-fs-s3-push-sh (cdr (cdr x)) sh-b rest)))
+           (xa-fs-s3-collect-feat-uses (xa-fs-s3-push-let-inits bs (eq (car x) 'let*) sh s1) params mut d-acc e-acc)))
+        ((and (eq (car x) 'let-mv) (fx>= (xa-list-len x) 4) (pairp (nth 1 x)))
+         (let* ((sh-b (xa-fs-s3-shadow-binds (nth 1 x) sh))
+                (s1 (xa-fs-s3-push-sh (cdr (cdr (cdr x))) sh-b rest)))
+           (xa-fs-s3-collect-feat-uses (cons (cons (nth 2 x) sh) s1) params mut d-acc e-acc)))
+        (t (xa-fs-s3-collect-feat-uses (xa-fs-s3-push-sh x sh rest) params mut d-acc e-acc))))))
+
+;; Record `(list callee-name callee-lidx caller-lidx)` for each bare unshadowed, unmutated integer param passed to `call-leaf`.
+(def- xa-fs-s3-collect-call-edges (cnm cargs (ci i64) params sh mut acc)
+  (if (not (pairp cargs))
+    acc
+    (let* ((a (car cargs))
+           (anm (if (symbolp a) (symbol-to-string a) ""))
+           (li
+             (if (and (symbolp a)
+                   (not (has sh anm))
+                   (not (has mut anm))
+                   (has params a))
+               (get params a)
+               -1)))
+      (xa-fs-s3-collect-call-edges cnm (cdr cargs) (fx+ ci 1) params sh mut
+        (if (fx>= li 0) (cons (list cnm ci li) acc) acc)))))
+
+;; Scan all top-level `def`/`def-` forms into `(list seeds reverse-edges meta-list)`.
+(def- xa-fs-s3-scan-feat-forms (forms req-m emap metas)
+  (if (null forms)
+    (list req-m emap (reverse metas))
+    (let ((f (car forms)))
+      (if (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6) (pairp (nth 2 f)))
+        (let* ((nm (xa-air-rt-s-name (nth 1 f)))
+               (is-priv (eq (car f) 'def-))
+               (params (nth 2 f))
+               (body (cdr (cdr (cdr (cdr (cdr f))))))
+               (mut (xa-fs-s3-scan-mut-params body params))
+               (idx (xa-fs-s3-param-indices params 0 (map)))
+               (u (xa-fs-s3-collect-feat-uses (xa-fs-s3-push-sh body (map) nil) idx mut nil nil))
+               (req1 (xa-fs-s3-seed-reqs nm (car u) req-m))
+               (em1 (xa-fs-s3-index-edges nm (cdr u) emap)))
+          (xa-fs-s3-scan-feat-forms (cdr forms) req1 em1 (cons (list nm is-priv params) metas)))
+        (xa-fs-s3-scan-feat-forms (cdr forms) req-m emap metas)))))
+
+;; Direct guards seed a worklist of (function . parameter) facts.
+(def- xa-fs-s3-seed-reqs (nm indices wl)
+  (if (null indices) wl
+    (xa-fs-s3-seed-reqs nm (cdr indices) (cons (cons nm (car indices)) wl))))
+
+;; Index callers by callee and argument position. Negative caller indices denote unproven AIR operands.
+(def- xa-fs-s3-reverse-edge (rev callee ci caller li)
+  (let ((by-idx (if (has rev callee) (get rev callee) (map))))
+    (put rev callee (put by-idx ci (cons (cons caller li) (get by-idx ci))))))
+
+;; Add the logical argument edges from one source function to the reverse index.
+(def- xa-fs-s3-index-edges (caller es rev)
+  (if (null es) rev
+    (let ((e (car es)))
+      (xa-fs-s3-index-edges caller (cdr es) (xa-fs-s3-reverse-edge rev (car e) (nth 1 e) caller (nth 2 e))))))
+
+;; Shared source and AIR closure. Expand each new fact once and visit only its incoming edges, even in cycles.
+(def- xa-fs-s3-feat-closure (wl rev seen req)
+  (if (null wl) req
+    (let* ((f (car wl)) (nm (car f)) (i (cdr f)) (done (if (has seen nm) (get seen nm) (map))))
+      (cond
+        ((fx< i 0) (error (cat "Alien-S: call to :features dispatcher in " (cat nm " passes unproven feature word"))))
+        ((has done i) (xa-fs-s3-feat-closure (cdr wl) rev seen req))
+        (t (let ((edges (if (has rev nm) (get (get rev nm) i) nil)))
+             (xa-fs-s3-feat-closure (xa-append-fast edges (cdr wl)) rev
+               (put seen nm (put done i t)) (put req nm (cons i (get req nm))))))))))
+
+;; Return both logical requirements and their ABI metadata from one lexical scan and one closure.
+(def xa-fs-s3-compute-feat-reqs (forms)
+  (let* ((sc (xa-fs-s3-scan-feat-forms forms nil (map) nil))
+         (req (xa-fs-s3-feat-closure (car sc) (nth 1 sc) (map) (map))))
+    (cons req (xa-fs-s3-build-feat-fns (nth 2 sc) req nil))))
+
+;; Validate that every argument passed into a required `:features` parameter of `callee` is an unshadowed, unmutated parameter.
+(def xa-fs-s3-check-call-feat-args (cnm args env)
+  (let* ((rm (xa-sb-get-val "xa-s-feat-reqs" env))
+         (lidxs (if (and (mapp rm) (has rm cnm)) (get rm cnm) nil)))
+    (xa-fs-s3-check-call-feat-loop cnm lidxs args env)))
+
+(def- xa-fs-s3-check-call-feat-loop (cnm lidxs args env)
+  (if (null lidxs)
+    t
+    (let* ((li (car lidxs))
+           (a (if (fx< li (xa-list-len args)) (nth li args) nil))
+           (nm (if (symbolp a) (symbol-to-string a) ""))
+           (orig (if (symbolp a) (xa-sb-get-val (cat "xa-s-orig-param:" nm) env) nil))
+           (mut (xa-sb-get-val "xa-s-mut-params" env)))
+      (cond
+        ((or (not (symbolp a)) (null orig))
+         (error (cat "Alien-S: call-leaf to :features dispatcher " (cat cnm " must pass an unshadowed declared integer parameter (proven feature word)"))))
+        ((and (mapp mut) (has mut nm))
+         (error (cat "Alien-S: call-leaf to :features dispatcher " (cat cnm " cannot pass set!-mutated parameter"))))
+        (t (xa-fs-s3-check-call-feat-loop cnm (cdr lidxs) args env))))))
+
+;; Build `(list raw-fn-name is-priv gidx-list)` metadata entries for all direct and forwarding `:features` dispatchers.
+(def- xa-fs-s3-build-feat-fns (metas req-m acc)
+  (if (null metas)
+    (reverse acc)
+    (let* ((m (car metas)) (nm (nth 0 m)) (is-priv (nth 1 m)) (params (nth 2 m))
+           (lis (if (has req-m nm) (get req-m nm) nil))
+           (gis (if (pairp lis) (xa-fs-s3-lidxs-to-gidxs lis params nil) nil)))
+      (xa-fs-s3-build-feat-fns (cdr metas) req-m
+        (if (pairp gis) (cons (list nm is-priv gis) acc) acc)))))
+
+;; Reject `(leaf-addr target)` on any private (`def-`) `:features` dispatcher (cannot bypass internal call provenance).
+(def xa-fs-s3-check-feat-leaf-addrs (feat-fns addr-m)
+  (if (null feat-fns)
+    t
+    (let* ((e (car feat-fns)) (nm (nth 0 e)) (is-priv (nth 1 e)))
+      (if (and is-priv (mapp addr-m) (has addr-m nm))
+        (error (cat "Alien-S: leaf-addr is forbidden on private :features dispatcher " nm))
+        (xa-fs-s3-check-feat-leaf-addrs (cdr feat-fns) addr-m)))))
+
+;; Synthesize the private cold-probe routine form `xa_s3_isa_probe_cold` when auto-cached `isa-dispatch` is used.
+(def xa-fs-s3-make-probe-routine ()
+  (list 'routine (xa-fs-s3-probe-fn-name) nil '-> '(i64) '(attrs noguard no-tc fs-leaf s3-cold-probe)
+    '(let ((bits i64 (xa-s3-isa-probe)))
+       (xa-s3-profile-store bits)
+       (ret bits))))
+
+;; Synthesize metadata tuple for `xa_s3_isa_probe_cold` matching `xa-fs-scan-src-meta` leaf record format.
+(def xa-fs-s3-make-probe-leaf-meta (sym-pfx)
+  (let ((raw (xa-fs-s3-probe-fn-name)))
+    (list raw (cat sym-pfx raw) nil 0 nil t 'i64 nil)))
+
+;; Validate strict `v.fma` ISA requirement across AIR-L module `lmod` (`fma` attr on x86-64; forbidden on wasm32).
+(def- xa-fs-s3-check-fma-insts (iv i n fn-nm isa has-fma)
+  (if (fx>= i n)
+    t
+    (let ((op (str (xa-air-inst-op (vec-ref iv i)))))
+      (cond
+        ((equal op "v.fma")
+         (cond
+           ((equal isa "wasm32")
+            (error (cat "freestanding: strict single-rounding v*-fma is forbidden on wasm32-none in " fn-nm " (use relaxed-madd)")))
+           ((and (equal isa "x86-64") (not has-fma))
+            (error (cat "freestanding: strict single-rounding v*-fma requires (attrs (isa fma)) on x86-64 in " fn-nm)))
+           (t (xa-fs-s3-check-fma-insts iv (fx+ i 1) n fn-nm isa has-fma))))
+        (t (xa-fs-s3-check-fma-insts iv (fx+ i 1) n fn-nm isa has-fma))))))
+
+;; Walk blocks of `fn` verifying `v.fma` ISA rules.
+(def- xa-fs-s3-check-fma-blks (blks bi nb fn-nm isa has-fma)
+  (if (fx>= bi nb)
+    t
+    (let* ((blk (vec-ref blks bi)) (iv (xa-air-blk-insts blk))
+           (_ok (xa-fs-s3-check-fma-insts iv 0 (vec-len iv) fn-nm isa has-fma)))
+      (xa-fs-s3-check-fma-blks blks (fx+ bi 1) nb fn-nm isa has-fma))))
+
+;; Extract `(s3-isa ...)` tag list from AIR function attributes `fattrs`.
+(def xa-fs-s3-fn-isas (fattrs)
+  (cond
+    ((not (pairp fattrs)) nil)
+    ((and (pairp (car fattrs)) (or (eq (car (car fattrs)) 's3-isa) (equal (str (car (car fattrs))) "s3-isa")))
+     (cdr (car fattrs)))
+    (t (xa-fs-s3-fn-isas (cdr fattrs)))))
+
+;;; ============================================================================
+;;; 8. Post-Lowering AIR-L Legalization:
+;;;    (A) `with-fp-ctrl` `(fp-ctrl t)` Tagging & In-Scope Trap-Restore Insertion
+;;;    (B) Wide-Vector (`v256`/`v512`) Splitting to Target Legal Width (16/32/64B)
+;;; ============================================================================
+
+;; True when AIR-L op `op` is a mode-dependent FP/SIMD op that must receive `(fp-ctrl t)` inside `with-fp-ctrl`.
+(def- xa-fs-s3-fp-mode-op-p (op) -> bool
+  (xa-set-has op
+    " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.fmin l.fmax l.fcmp l.fma l.fmsub l.ffloor l.fceil l.ftrunc l.cvt.f64.i64 l.cvt.i64.f64 l.cvt.f64.f32 l.cvt.f32.f64 l.f16.widen l.f16.narrow l.bf16.widen l.bf16.narrow v.add v.sub v.mul v.div v.sqrt v.min v.max v.fma v.reduce v.bfdot v.f16.widen v.f16.narrow v.bf16.narrow "))
+
+;; True when vector width `wb` (16/32/64) must be split under `(cons max-32 max-64)` legal widths.
+(def- xa-fs-s3-wb-target ((wb i64) wcfg) -> i64
+  (cond
+    ((fx= wb 64) (cdr wcfg))
+    ((fx= wb 32) (car wcfg))
+    (t wb)))
+
+;; True when block vector `blks` contains any 64-byte `i8`/`u8` lane op requiring AVX-512BW.
+(def- xa-fs-s3-has-i8-64-iv (iv i n) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref iv i))
+           (op (str (xa-air-inst-op ins)))
+           (ds (xa-air-inst-dsts ins))
+           (d0ty (if (pairp ds) (xa-air-v-param-type (car ds)) nil)))
+      (if (and (xa-air-v-vec-shape-p d0ty "i8" 64)
+               (xa-set-has op " v.uadd.sat v.usub.sat v.umin v.umax v.broadcast v.add v.sub v.sad v.cmpeq v.cmpgt "))
+        t
+        (xa-fs-s3-has-i8-64-iv iv (fx+ i 1) n)))))
+
+(def- xa-fs-s3-has-i8-64-blks (blks bi nb) -> bool
+  (cond
+    ((fx>= bi nb) nil)
+    ((let ((iv (xa-air-blk-insts (vec-ref blks bi)))) (xa-fs-s3-has-i8-64-iv iv 0 (vec-len iv))) t)
+    (t (xa-fs-s3-has-i8-64-blks blks (fx+ bi 1) nb))))
+
+;; Check whether block vector `blks` contains any `l.fp.ctrl.set` or any vector requiring splitting under `wcfg`.
+(def- xa-fs-s3-fn-needs-leg-insts (iv i n wcfg has-fpc has-wide)
+  (if (fx>= i n)
+    (cons has-fpc has-wide)
+    (let* ((ins (vec-ref iv i))
+           (op (str (xa-air-inst-op ins)))
+           (fpc1 (or has-fpc (equal op "l.fp.ctrl.set")))
+           (ds (xa-air-inst-dsts ins))
+           (d0ty (if (pairp ds) (xa-air-v-param-type (car ds)) nil))
+           (w1 (or has-wide
+                   (and (xa-air-v-vec-type-p d0ty)
+                        (let ((b (xa-air-type-bytes d0ty))) (fx> b (xa-fs-s3-wb-target b wcfg))))
+                   (and (equal op "v.store") (pairp (xa-air-inst-args ins))
+                        (let ((ty (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))))
+                          (and (xa-air-v-vec-type-p ty)
+                               (let ((b (xa-air-type-bytes ty))) (fx> b (xa-fs-s3-wb-target b wcfg)))))))))
+      (xa-fs-s3-fn-needs-leg-insts iv (fx+ i 1) n wcfg fpc1 w1))))
+
+;; Scan all blocks of `fn` to detect `with-fp-ctrl` and wide vectors requiring splitting under `wcfg`.
+(def- xa-fs-s3-fn-needs-leg-blks (blks bi nb wcfg has-fpc has-wide)
+  (if (fx>= bi nb)
+    (cons has-fpc has-wide)
+    (let* ((blk (vec-ref blks bi))
+           (r (xa-fs-s3-fn-needs-leg-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) wcfg has-fpc has-wide)))
+      (xa-fs-s3-fn-needs-leg-blks blks (fx+ bi 1) nb wcfg (car r) (cdr r)))))
+
+;; ---- (A) `with-fp-ctrl` CFG Propagation, `(fp-ctrl t)` Tagging & Trap-Restore ----
+
+;; Collect successor block names from terminator `term`.
+(def- xa-fs-s3-term-succs (term)
+  (let ((top (str (xa-air-term-op term)))
+        (targs (xa-air-term-args term)))
+    (cond
+      ((equal top "jump") (if (pairp targs) (list (str (nth 1 (car targs)))) nil))
+      ((equal top "br")
+       (if (fx>= (xa-list-len targs) 3)
+         (list (str (nth 1 (nth 1 targs))) (str (nth 1 (nth 2 targs))))
+         nil))
+      (t nil))))
+
+;; Scan one block's instructions given incoming active fp-ctrl stack `stk` (list of `(saved . mode)` pairs),
+;; returning the outgoing stack `stk-out`.
+(def- xa-fs-s3-fpc-scan-iv (iv i n stk)
+  (if (fx>= i n)
+    stk
+    (let* ((ins (vec-ref iv i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins)))
+      (cond
+        ((equal op "l.fp.ctrl.set")
+         (xa-fs-s3-fpc-scan-iv iv (fx+ i 1) n (cons (cons (nth 0 args) (nth 1 args)) stk)))
+        ((equal op "l.fp.ctrl.restore")
+         (xa-fs-s3-fpc-scan-iv iv (fx+ i 1) n (if (pairp stk) (cdr stk) nil)))
+        (t (xa-fs-s3-fpc-scan-iv iv (fx+ i 1) n stk))))))
+
+;; Propagate active `with-fp-ctrl` stack across blocks via BFS worklist (`blk-name -> stk`).
+(def- xa-fs-s3-fpc-prop (wl bmap in-m)
+  (if (null wl)
+    in-m
+    (let* ((bnm (car wl)) (rest (cdr wl))
+           (blk (get bmap bnm)))
+      (if (null blk)
+        (xa-fs-s3-fpc-prop rest bmap in-m)
+        (let* ((cur (get in-m bnm))
+               (out (xa-fs-s3-fpc-scan-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) cur))
+               (succs (xa-fs-s3-term-succs (xa-air-blk-term blk))))
+          (xa-fs-s3-fpc-push-succs succs out rest bmap in-m))))))
+
+;; Enqueue successors whose active fp-ctrl stack is newly discovered.
+(def- xa-fs-s3-fpc-push-succs (succs out wl bmap in-m)
+  (if (null succs)
+    (xa-fs-s3-fpc-prop wl bmap in-m)
+    (let ((s (car succs)))
+      (if (has in-m s)
+        (xa-fs-s3-fpc-push-succs (cdr succs) out wl bmap in-m)
+        (xa-fs-s3-fpc-push-succs (cdr succs) out (cons s wl) bmap (put in-m s out))))))
+
+;; Build block-name -> block map from block vector.
+(def- xa-fs-s3-bmap (blks i n m)
+  (if (fx>= i n) m
+    (let ((b (vec-ref blks i)))
+      (xa-fs-s3-bmap blks (fx+ i 1) n (put m (str (xa-air-blk-name b)) b)))))
+
+;; Add `(fp-ctrl t)` attr to `ins` if missing.
+(def- xa-fs-s3-tag-fp-ctrl (ins)
+  (let ((as (xa-air-inst-attrs ins)))
+    (if (xa-air-v-has-attr-p as "fp-ctrl")
+      ins
+      (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (xa-air-inst-args ins)
+        (xa-air-inst-facts ins) (xa-air-inst-src ins) (cons (list "fp-ctrl" t) as)))))
+
+;; Emit `l.fp.ctrl.restore` instructions for every active `(saved . mode)` pair in `stk` before a trap.
+(def- xa-fs-s3-prepend-restores (stk acc)
+  (if (null stk)
+    acc
+    (let ((p (car stk)))
+      (xa-fs-s3-prepend-restores (cdr stk)
+        (cons (xa-air-mk-inst nil "l.fp.ctrl.restore" (list (car p) (cdr p)) nil nil nil) acc)))))
+
+;; Rewrite instructions of one block to tag active FP/SIMD ops with `(fp-ctrl t)` and restore before traps.
+(def- xa-fs-s3-fpc-rw-iv (iv i n stk is-trap acc)
+  (if (fx>= i n)
+    (let ((acc1 (if (and is-trap (pairp stk)) (xa-fs-s3-prepend-restores stk acc) acc)))
+      (xa-air-list-to-vec (reverse acc1)))
+    (let* ((ins (vec-ref iv i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins)))
+      (cond
+        ((equal op "l.fp.ctrl.set")
+         (xa-fs-s3-fpc-rw-iv iv (fx+ i 1) n (cons (cons (nth 0 args) (nth 1 args)) stk) is-trap (cons ins acc)))
+        ((equal op "l.fp.ctrl.restore")
+         (xa-fs-s3-fpc-rw-iv iv (fx+ i 1) n (if (pairp stk) (cdr stk) nil) is-trap (cons ins acc)))
+        ((and (pairp stk) (xa-fs-s3-fp-mode-op-p op))
+         (xa-fs-s3-fpc-rw-iv iv (fx+ i 1) n stk is-trap (cons (xa-fs-s3-tag-fp-ctrl ins) acc)))
+        (t (xa-fs-s3-fpc-rw-iv iv (fx+ i 1) n stk is-trap (cons ins acc)))))))
+
+;; Rewrite all blocks of `fn` with `with-fp-ctrl` tags and in-scope trap restores.
+(def- xa-fs-s3-fpc-rw-blks (blks i n in-m acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blks i))
+           (bnm (str (xa-air-blk-name blk)))
+           (stk (if (has in-m bnm) (get in-m bnm) nil))
+           (term (xa-air-blk-term blk))
+           (is-trap (equal (str (xa-air-term-op term)) "trap"))
+           (niv (xa-fs-s3-fpc-rw-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) stk is-trap nil)))
+      (xa-fs-s3-fpc-rw-blks blks (fx+ i 1) n in-m
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) niv term (xa-air-blk-attrs blk)) acc)))))
+
+;; Apply `with-fp-ctrl` `(fp-ctrl t)` tagging and trap-restore insertion to `fn`.
+(def- xa-fs-s3-legalize-fpc-fn (fn)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
+    (if (fx<= nb 0)
+      fn
+      (let* ((bm (xa-fs-s3-bmap blks 0 nb (map)))
+             (enm (str (xa-air-blk-name (vec-ref blks 0))))
+             (in-m (xa-fs-s3-fpc-prop (list enm) bm (put (map) enm nil)))
+             (nblks (xa-fs-s3-fpc-rw-blks blks 0 nb in-m nil)))
+        (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+          (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks
+          (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))))
+
+;; ---- (B) Wide-Vector (`v256`/`v512`) Splitting to Target Legal Width `max-wb` ----
+
+;; Build sub-vreg name `nm__k` and return `(list sub-names sub-ty)` for splitting `nm` of type `vty` into `K` parts.
+(def- xa-fs-s3-split-names (nm (k i64) (lim i64) acc)
+  (if (fx>= k lim)
+    (reverse acc)
+    (xa-fs-s3-split-names nm (fx+ k 1) lim (cons (cat nm (cat "__s" (str k))) acc))))
+
+;; Register all split wide-vector vregs in block params and instruction defs into `smap` (`vnm -> (list sub-ty sub-names)`).
+(def- xa-fs-s3-collect-splits-ps (ps wcfg smap)
+  (if (null ps)
+    smap
+    (let* ((p (car ps)) (nm (str (car p))) (ty (xa-air-v-param-type p)))
+      (if (xa-air-v-vec-type-p ty)
+        (let* ((wb (xa-air-type-bytes ty))
+               (twb (xa-fs-s3-wb-target wb wcfg)))
+          (if (fx> wb twb)
+            (let* ((k (/ wb twb))
+                   (sub-ty (list 'vec (nth 1 ty) (/ (nth 2 ty) k)))
+                   (snms (xa-fs-s3-split-names nm 0 k nil)))
+              (xa-fs-s3-collect-splits-ps (cdr ps) wcfg (put smap nm (cons sub-ty snms))))
+            (xa-fs-s3-collect-splits-ps (cdr ps) wcfg smap)))
+        (xa-fs-s3-collect-splits-ps (cdr ps) wcfg smap)))))
+
+;; Collect split wide-vector vregs across `iv[i..n)`.
+(def- xa-fs-s3-collect-splits-iv (iv i n wcfg smap)
+  (if (fx>= i n)
+    smap
+    (xa-fs-s3-collect-splits-iv iv (fx+ i 1) n wcfg
+      (xa-fs-s3-collect-splits-ps (xa-air-inst-dsts (vec-ref iv i)) wcfg smap))))
+
+;; Collect split wide-vector vregs across all blocks of `fn`.
+(def- xa-fs-s3-collect-splits-blks (blks i n wcfg smap)
+  (if (fx>= i n)
+    smap
+    (let ((b (vec-ref blks i)))
+      (->> smap
+        (xa-fs-s3-collect-splits-ps (xa-air-blk-params b) wcfg)
+        (xa-fs-s3-collect-splits-iv (xa-air-blk-insts b)
+          0
+          (vec-len (xa-air-blk-insts b))
+          wcfg)
+        (xa-fs-s3-collect-splits-blks blks (fx+ i 1) n wcfg)))))
+
+;; Expand block parameter list `ps`, replacing each split wide-vector param with its `K` sub-params.
+(def- xa-fs-s3-expand-bparams (ps smap acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps)) (nm (str (car p))) (sp (get smap nm)))
+      (if (null sp)
+        (xa-fs-s3-expand-bparams (cdr ps) smap (cons p acc))
+        (xa-fs-s3-expand-bparams (cdr ps) smap (xa-fs-s3-push-sub-params (cdr sp) (car sp) acc))))))
+
+;; Push `(sub-nm sub-ty)` params in order onto `acc`.
+(def- xa-fs-s3-push-sub-params (snms sub-ty acc)
+  (if (null snms) acc (xa-fs-s3-push-sub-params (cdr snms) sub-ty (cons (list (car snms) sub-ty) acc))))
+
+;; Expand block-ref argument list `args`, replacing each split var operand with its `K` sub-vars.
+(def- xa-fs-s3-expand-bref-args (args smap acc)
+  (if (null args)
+    (reverse acc)
+    (let* ((a (car args))
+           (sp (if (eq (xa-air-v-op-tag a) 'var) (get smap (str (xa-air-v-op-arg1 a))) nil)))
+      (if (null sp)
+        (xa-fs-s3-expand-bref-args (cdr args) smap (cons a acc))
+        (xa-fs-s3-expand-bref-args (cdr args) smap (xa-fs-s3-push-sub-vops (cdr sp) acc))))))
+
+;; Push `(var sub-nm)` operands onto `acc`.
+(def- xa-fs-s3-push-sub-vops (snms acc)
+  (if (null snms) acc (xa-fs-s3-push-sub-vops (cdr snms) (cons (xa-air-vop (car snms)) acc))))
+
+;; Rewrite a block-ref `(blk-ref lbl args)` expanding split wide-vector arguments.
+(def- xa-fs-s3-rw-bref (br smap)
+  (xa-air-bref (nth 1 br) (xa-fs-s3-expand-bref-args (nth 2 br) smap nil)))
+
+;; Rewrite terminator `term` expanding split wide-vector block-ref arguments.
+(def- xa-fs-s3-rw-term (term smap)
+  (let ((top (str (xa-air-term-op term))) (targs (xa-air-term-args term)))
+    (cond
+      ((and (equal top "jump") (pairp targs))
+       (xa-air-mk-term "jump" (list (xa-fs-s3-rw-bref (car targs) smap)) (xa-air-term-src term) (xa-air-term-attrs term)))
+      ((and (equal top "br") (fx>= (xa-list-len targs) 3))
+       (xa-air-mk-term "br" (list (nth 0 targs) (xa-fs-s3-rw-bref (nth 1 targs) smap) (xa-fs-s3-rw-bref (nth 2 targs) smap))
+         (xa-air-term-src term) (xa-air-term-attrs term)))
+      (t term))))
+
+;; Emit `K` sub-loads or sub-stores for a split wide `v.load` / `v.store` at offsets `off + j * max-wb`.
+;; `uid` (`"<bi>_<ii>"`) guarantees globally unique SSA offset temporaries even when the same vector is loaded and stored at distinct runtime indices.
+(def- xa-fs-s3-emit-split-mem (is-ld snms sub-ty base off max-wb j uid src attrs acc)
+  (if (null snms)
+    acc
+    (let* ((delta (fx* j max-wb))
+           (o-pair (cond
+                     ((fx= delta 0) (cons off acc))
+                     ((eq (xa-air-v-op-tag off) 'imm-i)
+                      (cons (xa-air-iop (fx+ (xa-air-v-op-arg1 off) delta)) acc))
+                     (t (let ((onm (cat (car snms) (cat "__o" (cat uid (cat "_" (str j)))))))
+                          (cons (xa-air-vop onm)
+                            (cons (xa-air-mk-inst (list (list onm "i64")) "l.add" (list off (xa-air-iop delta)) nil src nil) acc))))))
+           (oi (car o-pair)) (a1 (cdr o-pair))
+           (ins1 (if is-ld
+                   (xa-air-mk-inst (list (list (car snms) sub-ty)) "v.load" (list (xa-air-top sub-ty) base oi) nil src attrs)
+                   (xa-air-mk-inst nil "v.store" (list (xa-air-top sub-ty) base oi (xa-air-vop (car snms))) nil src attrs))))
+      (xa-fs-s3-emit-split-mem is-ld (cdr snms) sub-ty base off max-wb (fx+ j 1) uid src attrs (cons ins1 a1)))))
+
+;; Emit `K` sub-broadcasts for a split wide `v.broadcast`.
+(def- xa-fs-s3-emit-split-bcast (snms sub-ty val src attrs acc)
+  (if (null snms)
+    acc
+    (let ((ins1 (xa-air-mk-inst (list (list (car snms) sub-ty)) "v.broadcast" (list (xa-air-top sub-ty) val) nil src attrs)))
+      (xa-fs-s3-emit-split-bcast (cdr snms) sub-ty val src attrs (cons ins1 acc)))))
+
+;; Emit `K` lane-wise sub-ops (`v.add`..`v.bfdot`) over parallel split operand lists.
+(def- xa-fs-s3-emit-split-lane (op dsnms sub-ty arg-lists src attrs acc)
+  (if (null dsnms)
+    acc
+    (let* ((cur-args (xa-fs-s3-take-heads arg-lists nil))
+           (rem-args (xa-fs-s3-take-tails arg-lists nil))
+           (ins1 (xa-air-mk-inst (list (list (car dsnms) sub-ty)) op cur-args nil src attrs)))
+      (xa-fs-s3-emit-split-lane op (cdr dsnms) sub-ty rem-args src attrs (cons ins1 acc)))))
+
+;; Helper: take head of each operand stream (or constant operand if not a list of sub-names).
+(def- xa-fs-s3-take-heads (als acc)
+  (if (null als) (reverse acc)
+    (let ((a (car als)))
+      (xa-fs-s3-take-heads (cdr als) (cons (if (eq (car a) 'split) (xa-air-vop (car (cdr a))) (cdr a)) acc)))))
+
+;; Helper: advance each operand stream.
+(def- xa-fs-s3-take-tails (als acc)
+  (if (null als) (reverse acc)
+    (let ((a (car als)))
+      (xa-fs-s3-take-tails (cdr als) (cons (if (eq (car a) 'split) (cons 'split (cdr (cdr a))) a) acc)))))
+
+;; Map instruction args to `'split` streams (when in `smap`) or `'const` operands.
+(def- xa-fs-s3-prep-arg-streams (args smap acc)
+  (if (null args) (reverse acc)
+    (let* ((a (car args))
+           (sp (if (eq (xa-air-v-op-tag a) 'var) (get smap (str (xa-air-v-op-arg1 a))) nil)))
+      (xa-fs-s3-prep-arg-streams (cdr args) smap (cons (if (null sp) (cons 'const a) (cons 'split (cdr sp))) acc)))))
+
+;; Emit exact left-to-right `f64` horizontal sum over all lanes of split sub-vregs `snms` (`ety` = `"f32"` or `"f64"`).
+(def- xa-fs-s3-emit-split-hsum-lanes (snm (sub-l i64) (li i64) (ety str) (pfx str) (idx i64) cur src attrs acc)
+  (if (fx>= li sub-l)
+    (list cur idx acc)
+    (let* ((enm (cat pfx (cat "_e" (str idx))))
+           (iex (xa-air-mk-inst (list (list enm ety)) "v.extract" (list (xa-air-top ety) (xa-air-vop snm) (xa-air-iop li)) nil src attrs))
+           (acc1 (cons iex acc))
+           (f64-pair (if (equal ety "f32")
+                       (let ((wnm (cat pfx (cat "_w" (str idx)))))
+                         (cons (xa-air-vop wnm)
+                           (cons (xa-air-mk-inst (list (list wnm "f64")) "l.cvt.f64.f32" (list (xa-air-vop enm)) nil src attrs) acc1)))
+                       (cons (xa-air-vop enm) acc1)))
+           (fv (car f64-pair)) (acc2 (cdr f64-pair)))
+      (if (null cur)
+        (xa-fs-s3-emit-split-hsum-lanes snm sub-l (fx+ li 1) ety pfx (fx+ idx 1) fv src attrs acc2)
+        (let ((anm (cat pfx (cat "_a" (str idx)))))
+          (xa-fs-s3-emit-split-hsum-lanes snm sub-l (fx+ li 1) ety pfx (fx+ idx 1) (xa-air-vop anm) src attrs
+            (cons (xa-air-mk-inst (list (list anm "f64")) "l.fadd" (list cur fv) nil src attrs) acc2)))))))
+
+;; Loop over sub-vregs `snms` building left-to-right `f64` sum, then narrowing once to `f32` if `dty == "f32"`.
+(def- xa-fs-s3-emit-split-hsum (snms sub-ty dnm dty cur idx src attrs acc)
+  (if (null snms)
+    (if (equal dty "f32")
+      (cons (xa-air-mk-inst (list (list dnm "f32")) "l.cvt.f32.f64" (list cur) nil src attrs) acc)
+      ;; A split vector has at least two lanes, so the newest instruction is the final `l.fadd`: retarget it to `dnm`
+      (cons (xa-air-mk-inst (list (list dnm "f64")) "l.fadd" (xa-air-inst-args (car acc)) nil src attrs) (cdr acc)))
+    (let ((r (xa-fs-s3-emit-split-hsum-lanes (car snms) (nth 2 sub-ty) 0 (str (nth 1 sub-ty)) (cat dnm "__hs") idx cur src attrs acc)))
+      (xa-fs-s3-emit-split-hsum (cdr snms) sub-ty dnm dty (nth 0 r) (nth 1 r) src attrs (nth 2 r)))))
+
+;; Rewrite one instruction `ins` under wide-vector split map `smap`, legal width `max-wb`, and unique position `uid`.
+(def- xa-fs-s3-split-inst (ins smap max-wb uid acc)
+  (let* ((op (str (xa-air-inst-op ins)))
+         (dsts (xa-air-inst-dsts ins))
+         (d0 (if (pairp dsts) (car dsts) nil))
+         (dnm (if (pairp d0) (str (car d0)) nil))
+         (dty (if (pairp d0) (xa-air-v-param-type d0) nil))
+         (dsp (if (stringp dnm) (get smap dnm) nil))
+         (args (xa-air-inst-args ins))
+         (src (xa-air-inst-src ins)) (attrs (xa-air-inst-attrs ins)))
+    (cond
+      ((and (equal op "v.load") (not (null dsp)))
+       (xa-fs-s3-emit-split-mem t (cdr dsp) (car dsp) (nth 1 args) (nth 2 args) (xa-air-type-bytes (car dsp)) 0 uid src attrs acc))
+      ((and (equal op "v.store") (fx>= (xa-list-len args) 4)
+            (eq (xa-air-v-op-tag (nth 3 args)) 'var)
+            (not (null (get smap (str (xa-air-v-op-arg1 (nth 3 args)))))))
+       (let ((vsp (get smap (str (xa-air-v-op-arg1 (nth 3 args))))))
+         (xa-fs-s3-emit-split-mem nil (cdr vsp) (car vsp) (nth 1 args) (nth 2 args) (xa-air-type-bytes (car vsp)) 0 uid src attrs acc)))
+      ((and (equal op "v.broadcast") (not (null dsp)))
+       (xa-fs-s3-emit-split-bcast (cdr dsp) (car dsp) (nth 1 args) src attrs acc))
+      ((and (equal op "v.extract") (pairp args)
+            (let* ((has-ty (eq (xa-air-v-op-tag (car args)) 'imm-type))
+                   (rem (if has-ty (cdr args) args)))
+              (and (fx>= (xa-list-len rem) 2) (eq (xa-air-v-op-tag (nth 0 rem)) 'var)
+                   (not (null (get smap (str (xa-air-v-op-arg1 (nth 0 rem)))))))))
+       (let* ((has-ty (eq (xa-air-v-op-tag (car args)) 'imm-type))
+              (rem (if has-ty (cdr args) args))
+              (vsp (get smap (str (xa-air-v-op-arg1 (nth 0 rem)))))
+              (sub-l (nth 2 (car vsp)))
+              (k (xa-air-v-op-arg1 (nth 1 rem)))
+              (snm (nth (/ k sub-l) (cdr vsp)))
+              (lk (mod k sub-l))
+              (nargs (if has-ty (list (car args) (xa-air-vop snm) (xa-air-iop lk)) (list (xa-air-vop snm) (xa-air-iop lk)))))
+         (cons (xa-air-mk-inst dsts "v.extract" nargs nil src attrs) acc)))
+      ((and (equal op "v.reduce") (pairp args)
+            (let* ((r0 (if (eq (xa-air-v-op-tag (car args)) 'imm-sym) (cdr args) args))
+                   (r1 (if (and (pairp r0) (eq (xa-air-v-op-tag (car r0)) 'imm-type)) (cdr r0) r0)))
+              (and (pairp r1) (eq (xa-air-v-op-tag (car r1)) 'var)
+                   (not (null (get smap (str (xa-air-v-op-arg1 (car r1)))))))))
+       (let* ((r0 (if (eq (xa-air-v-op-tag (car args)) 'imm-sym) (cdr args) args))
+              (r1 (if (and (pairp r0) (eq (xa-air-v-op-tag (car r0)) 'imm-type)) (cdr r0) r0))
+              (vsp (get smap (str (xa-air-v-op-arg1 (car r1))))))
+         (xa-fs-s3-emit-split-hsum (cdr vsp) (car vsp) dnm (str dty) nil 0 src attrs acc)))
+      ((and (equal op "v.f16.widen") (not (null dsp)))
+       (let ((snms (cdr dsp)) (sub-ty (car dsp)) (v0 (nth 0 args)))
+         (cons (xa-air-mk-inst (list (list (nth 1 snms) sub-ty)) "v.f16.widen" (list v0 (xa-air-iop 1)) nil src attrs)
+           (cons (xa-air-mk-inst (list (list (nth 0 snms) sub-ty)) "v.f16.widen" (list v0 (xa-air-iop 0)) nil src attrs) acc))))
+      ((and (or (equal op "v.f16.narrow") (equal op "v.bf16.narrow")) (fx= (xa-list-len args) 1)
+            (eq (xa-air-v-op-tag (nth 0 args)) 'var)
+            (not (null (get smap (str (xa-air-v-op-arg1 (nth 0 args)))))))
+       (let* ((vsp (get smap (str (xa-air-v-op-arg1 (nth 0 args)))))
+              (snms (cdr vsp)))
+         (cons (xa-air-mk-inst dsts op (list (xa-air-vop (nth 0 snms)) (xa-air-vop (nth 1 snms))) nil src attrs) acc)))
+      ((not (null dsp))
+       (xa-fs-s3-emit-split-lane op (cdr dsp) (car dsp) (xa-fs-s3-prep-arg-streams args smap nil) src attrs acc))
+      (t (cons ins acc)))))
+
+;; Rewrite instruction vector `iv[i..n)` of block `bi` under split map `smap`.
+(def- xa-fs-s3-split-iv (iv i n bi smap max-wb acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-fs-s3-split-iv iv (fx+ i 1) n bi smap max-wb
+      (xa-fs-s3-split-inst (vec-ref iv i) smap max-wb (cat (str bi) (cat "_" (str i))) acc))))
+
+;; Split wide vectors in all blocks of `fn` down to `max-wb`.
+(def- xa-fs-s3-split-blks (blks i n smap max-wb acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((b (vec-ref blks i))
+           (nps (xa-fs-s3-expand-bparams (xa-air-blk-params b) smap nil))
+           (niv (xa-fs-s3-split-iv (xa-air-blk-insts b) 0 (vec-len (xa-air-blk-insts b)) i smap max-wb nil))
+           (ntm (xa-fs-s3-rw-term (xa-air-blk-term b) smap)))
+      (xa-fs-s3-split-blks blks (fx+ i 1) n smap max-wb
+        (cons (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) nps niv ntm (xa-air-blk-attrs b)) acc)))))
+
+;; Legalize wide vectors in `fn` under `(cons max-32 max-64)` legal widths `wcfg`.
+(def- xa-fs-s3-legalize-wide-fn (fn wcfg)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+         (smap (xa-fs-s3-collect-splits-blks blks 0 nb wcfg (map)))
+         (nblks (xa-fs-s3-split-blks blks 0 nb smap (cdr wcfg) nil)))
+    (xa-air-opt-rebuild-fn fn nblks)))
+
+;; Legalize one AIR-L function (check `v.fma` ISA, run `with-fp-ctrl` pass, and split wide vectors cleanly for partial ISA sets).
+(def- xa-fs-s3-legalize-fn (fn isa)
+  (let* ((isas (xa-fs-s3-fn-isas (xa-air-fn-attrs fn)))
+         (has-fma (xa-air-rt-in-list-p "fma" isas))
+         (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+         (_fma (xa-fs-s3-check-fma-blks blks 0 nb (xa-air-fn-name fn) isa has-fma))
+         (has-avx2 (and (equal isa "x86-64") (xa-air-rt-in-list-p "avx2" isas)))
+         (has-512f (and (equal isa "x86-64") (xa-air-rt-in-list-p "avx512f" isas)))
+         (has-512bw (and has-512f (xa-air-rt-in-list-p "avx512bw" isas)))
+         (i8-64-p (and has-512f (not has-512bw) (xa-fs-s3-has-i8-64-blks blks 0 nb)))
+         (max-32 (if has-avx2 32 16))
+         (max-64 (cond ((and has-512f (not i8-64-p)) 64) (has-avx2 32) (t 16)))
+         (wcfg (cons max-32 max-64))
+         (need (xa-fs-s3-fn-needs-leg-blks blks 0 nb wcfg nil nil))
+         (fn1 (if (car need) (xa-fs-s3-legalize-fpc-fn fn) fn)))
+    (if (cdr need) (xa-fs-s3-legalize-wide-fn fn1 wcfg) fn1)))
+
+;; Legalize all functions in AIR-L module `lmod` for SIMD/ML features.
+(def- xa-fs-s3-legalize-fns (fns isa acc)
+  (if (null fns) (reverse acc)
+    (xa-fs-s3-legalize-fns (cdr fns) isa (cons (xa-fs-s3-legalize-fn (car fns) isa) acc))))
+
+;; Public entry: run AIR-L legalization (`v.fma` ISA check, `with-fp-ctrl` barrier+trap-restore, wide-vec split).
+(def xa-fs-s3-legalize-lmod (lmod isa)
+  (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
+    (xa-fs-s3-legalize-fns (xa-air-mod-funcs lmod) isa nil)
+    (xa-air-mod-attrs lmod)))
+
+;;; ============================================================================
+;;; 9. Header Constants & MIR Metadata Helpers
+;;; ============================================================================
+
+;; Build the `#ifndef`-guarded `ALIEN_S_ISA_*` feature-word bit constants for `--emit-header` when `--allow-isa` is
+;; in force, so a C caller can compose an explicit `(isa-dispatch :features word ...)` argument.
+(def xa-fs-s3-header-defs (isa allow-isa-m) -> str
+  (cond
+    ((fx= (map-len allow-isa-m) 0) "")
+    ((equal isa "x86-64")
+     "#ifndef ALIEN_S_ISA_X64_SSE41\n#define ALIEN_S_ISA_X64_SSE41 2\n#define ALIEN_S_ISA_X64_AVX2 4\n#define ALIEN_S_ISA_X64_FMA 8\n#define ALIEN_S_ISA_X64_F16C 16\n#define ALIEN_S_ISA_X64_AVX512F 32\n#define ALIEN_S_ISA_X64_AVX512BW 64\n#define ALIEN_S_ISA_X64_AVX512DQ 128\n#define ALIEN_S_ISA_X64_AVX512VL 256\n#define ALIEN_S_ISA_X64_AVX512VNNI 512\n#define ALIEN_S_ISA_X64_AVX512BF16 1024\n#endif\n\n")
+    ((equal isa "aarch64")
+     "#ifndef ALIEN_S_ISA_A64_DOTPROD\n#define ALIEN_S_ISA_A64_DOTPROD 2\n#define ALIEN_S_ISA_A64_FP16 4\n#define ALIEN_S_ISA_A64_I8MM 8\n#define ALIEN_S_ISA_A64_BF16 16\n#endif\n\n")
+    (t "")))
+
+;; Format a list of strings as an S-expression `("a" "b" ...)`.
+(def- xa-fs-s3-sexp-strs (xs acc)
+  (if (null xs) (cat "(" (cat (bytes-concat (reverse acc)) ")"))
+    (xa-fs-s3-sexp-strs (cdr xs)
+      (cons (if (null acc) (xa-ir-sexp-esc (car xs)) (cat " " (xa-ir-sexp-esc (car xs)))) acc))))
+
+;; Format `(fn-isas ...)` entries for MIR dump metadata from `leaves`.
+(def- xa-fs-s3-mir-fn-isas (leaves is-x64 acc)
+  (if (null leaves)
+    (bytes-concat (reverse acc))
+    (let* ((lf (car leaves))
+           (raw (nth 0 lf))
+           (isas (if (fx>= (xa-list-len lf) 8) (nth 7 lf) nil))
+           (nm (if is-x64 (cat "xfn:" raw) raw)))
+      (if (null isas)
+        (xa-fs-s3-mir-fn-isas (cdr leaves) is-x64 acc)
+        (xa-fs-s3-mir-fn-isas (cdr leaves) is-x64
+          (cons (bytes-concat (list "(" (xa-ir-sexp-esc nm) " " (xa-fs-s3-sexp-strs isas nil) ")")) acc))))))
+
+;; True when freestanding AIR-L function `air-fn` contains any SIMD/ML op that allocates temporary stack scratch.
+(def- xa-fs-s3-iv-needs-frame-p (iv i n) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((xa-set-has (str (xa-air-inst-op (vec-ref iv i)))
+       " l.f16.widen l.f16.narrow l.bf16.widen l.bf16.narrow l.fp.ctrl.save l.fp.ctrl.set l.fp.ctrl.restore l.isa.probe v.f16.widen v.f16.narrow v.bf16.narrow v.fma v.rmadd v.sdot v.udot v.usdot v.rsdot v.bfdot v.shl.v v.shr.v v.sar.v v.uadd.sat v.usub.sat v.broadcast v.reduce v.extract ")
+     t)
+    (t (xa-fs-s3-iv-needs-frame-p iv (fx+ i 1) n))))
+
+(def- xa-fs-s3-blks-needs-frame-p (blks bi nb) -> bool
+  (cond
+    ((fx>= bi nb) nil)
+    ((let ((iv (xa-air-blk-insts (vec-ref blks bi)))) (xa-fs-s3-iv-needs-frame-p iv 0 (vec-len iv))) t)
+    (t (xa-fs-s3-blks-needs-frame-p blks (fx+ bi 1) nb))))
+
+(def xa-fs-s3-fn-needs-frame-p (air-fn) -> bool
+  (and (not (null air-fn)) (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "fs-leaf")
+       (let ((blks (xa-air-fn-blocks air-fn)))
+         (and (vecp blks) (xa-fs-s3-blks-needs-frame-p blks 0 (vec-len blks))))))
+
+;; Validate auto-cached profile symbol eligibility against `--out-elf`, `--out-bin`, Apple AArch64 EL0 `mrs` trap safety, and `--allow-isa`.
+(def xa-fs-s3-check-prof-opts (has-prof out-elf out-bin allow-isa-m is-apple)
+  (cond
+    ((and has-prof is-apple)
+     (error "freestanding: cached (isa-dispatch ...) without :features is forbidden on Apple AArch64 targets (Apple XNU traps EL0 mrs ID_AA64*_EL1 with SIGILL; pass explicit :features <word>)"))
+    ((and has-prof (stringp out-elf))
+     (error "freestanding: cached (isa-dispatch ...) without :features is forbidden with --out-elf (standalone ELF images have no writable .bss profile slot; pass explicit :features <word>)"))
+    ((and has-prof (stringp out-bin))
+     (error "freestanding: cached (isa-dispatch ...) without :features is forbidden on flat --out-bin (pass :features word)"))
+    ((and has-prof (null (map-keys allow-isa-m)))
+     (error "freestanding: (isa-dispatch ...) requires --allow-isa <list>"))
+    (t t)))
+
+;; Format space-separated integer list `xs`.
+(def- xa-fs-s3-fmt-ints (xs acc)
+  (if (null xs) (bytes-concat (reverse acc))
+    (xa-fs-s3-fmt-ints (cdr xs) (cons (cat " " (str (car xs))) acc))))
+
+;; Build set of live raw leaf names from `leaves`.
+(def- xa-fs-s3-live-leaf-set (leaves m)
+  (if (null leaves) m (xa-fs-s3-live-leaf-set (cdr leaves) (put m (nth 0 (car leaves)) t))))
+
+;; Format `(feat-fns ...)` list of `("fn" [priv] gidx ...)` entries for live leaves using explicit `:features` dispatch.
+(def- xa-fs-s3-mir-feat-fns (feat-fns live-m is-x64 acc)
+  (if (null feat-fns)
+    (bytes-concat (reverse acc))
+    (let* ((ent (car feat-fns))
+           (raw (nth 0 ent)) (is-priv (nth 1 ent)) (gis (nth 2 ent)))
+      (if (not (has live-m raw))
+        (xa-fs-s3-mir-feat-fns (cdr feat-fns) live-m is-x64 acc)
+        (let* ((nm (if is-x64 (cat "xfn:" raw) raw))
+               (ptag (if is-priv " priv" ""))
+               (item (cat "(" (cat (xa-ir-sexp-esc nm) (cat ptag (cat (xa-fs-s3-fmt-ints gis nil) ")"))))))
+          (xa-fs-s3-mir-feat-fns (cdr feat-fns) live-m is-x64
+            (cons (if (null acc) item (cat " " item)) acc)))))))
+
+;; Format optional trailing `(fs-s3-meta (sdata-table ...) (fn-isas ...) [(feat-fns ...)])` root clause for `--emit-mir`.
+(def xa-fs-s3-mir-meta-clause (leaves is-x64 has-profile feat-fns) -> str
+  (let* ((fi (xa-fs-s3-mir-fn-isas leaves is-x64 nil))
+         (sd (if has-profile (cat "(" (xa-ir-sexp-esc (xa-fs-s3-profile-sym)) " profile 8 8)") ""))
+         (ff (xa-fs-s3-mir-feat-fns feat-fns (xa-fs-s3-live-leaf-set leaves (map)) is-x64 nil)))
+    (cond
+      ((and (fx= (len fi) 0) (fx= (len sd) 0) (fx= (len ff) 0)) "")
+      ((fx= (len ff) 0)
+       (bytes-concat (list " (fs-s3-meta (sdata-table (" sd ")) (fn-isas (" fi ")))")))
+      (t
+       (bytes-concat (list " (fs-s3-meta (sdata-table (" sd ")) (fn-isas (" fi ")) (feat-fns (" ff ")))"))))))
+
+;; True when every higher-ISA arm in `arms` is already covered by `caller-isas`.
+(def- xa-fs-s3-arms-covered-p (arms caller-isas) -> bool
+  (if (not (pairp arms))
+    t
+    (let* ((a (car arms)) (g (if (pairp a) (car a) nil)))
+      (if (and (pairp g) (xa-air-proper-list-p g))
+        (and (xa-fs-s3-isa-subset-p (xa-fs-s3-extract-isa-syms g nil) caller-isas)
+             (xa-fs-s3-arms-covered-p (cdr arms) caller-isas))
+        (xa-fs-s3-arms-covered-p (cdr arms) caller-isas)))))
+
+;; True when `x` is any integer (fixnum OR full-range `i64`/`u64` bigint, never float).
+(def- xa-fs-s3-int-p (x) -> bool (and (numberp x) (not (f64p x))))
+
+;; Wrap any integer `x` into exact unsigned 64-bit range `[0, 2^64)`.
+(def- xa-fs-s3-u64-wrap (x)
+  (let ((r (mod x 18446744073709551616)))
+    (if (< r 0) (+ r 18446744073709551616) r)))
+
+;; Compute `2^n` (`0 <= n <= 63`) tail-recursively.
+(def- xa-fs-s3-simd-pow2 (n acc)
+  (if (<= n 0) acc (xa-fs-s3-simd-pow2 (- n 1) (* acc 2))))
+
+;; Bitwise op on two 32-bit unsigned values (`0 <= a, b < 2^32`).
+(def- xa-fs-s3-bit32 (op a b)
+  (cond ((or (eq op 'bit-or) (eq op 'or)) (fxor a b))
+        ((or (eq op 'bit-and) (eq op 'and)) (fxand a b))
+        (t (fxxor a b))))
+
+;; Exact 64-bit bitwise op (`bit-or`/`bit-and`/`bit-xor`) across the complete signed/unsigned `i64` domain via 32-bit halves.
+(def- xa-fs-s3-u64-bitop (op a b)
+  (let* ((ua (xa-fs-s3-u64-wrap a)) (ub (xa-fs-s3-u64-wrap b))
+         (lo (xa-fs-s3-bit32 op (mod ua 4294967296) (mod ub 4294967296)))
+         (hi (xa-fs-s3-bit32 op (/ ua 4294967296) (/ ub 4294967296))))
+    (+ (* hi 4294967296) lo)))
+
+;; Evaluate `(op ea eb)` over the complete signed/unsigned 64-bit integer domain, returning `(cons t u64-val)` or `nil`.
+(def- xa-fs-s3-fold-const-i64 (op ea eb)
+  (let* ((a (xa-fs-s3-eval-const-i64 ea)) (b (xa-fs-s3-eval-const-i64 eb))
+         (x (if (pairp a) (cdr a) nil)) (y (if (pairp b) (cdr b) nil)))
+    (if (and (xa-fs-s3-int-p x) (xa-fs-s3-int-p y))
+      (cond
+        ((eq op '+) (cons t (xa-fs-s3-u64-wrap (+ x y))))
+        ((eq op '-) (cons t (xa-fs-s3-u64-wrap (- x y))))
+        ((eq op '*) (cons t (xa-fs-s3-u64-wrap (* x y))))
+        ((or (eq op 'bit-or) (eq op 'or) (eq op 'bit-and) (eq op 'and) (eq op 'bit-xor) (eq op 'xor))
+         (cons t (xa-fs-s3-u64-bitop op x y)))
+        ((or (eq op 'shl) (eq op '<<))
+         (cons t (xa-fs-s3-u64-wrap (* (xa-fs-s3-u64-wrap x) (xa-fs-s3-simd-pow2 (mod (xa-fs-s3-u64-wrap y) 64) 1)))))
+        ((or (eq op 'shr) (eq op '>>))
+         (cons t (/ (xa-fs-s3-u64-wrap x) (xa-fs-s3-simd-pow2 (mod (xa-fs-s3-u64-wrap y) 64) 1))))
+        ((eq op 'sar)
+         (let* ((ux (xa-fs-s3-u64-wrap x)) (sh (mod (xa-fs-s3-u64-wrap y) 64))
+                (sx (if (>= ux 9223372036854775808) (- ux 18446744073709551616) ux))
+                (p (xa-fs-s3-simd-pow2 sh 1)))
+           (cons t (xa-fs-s3-u64-wrap (if (>= sx 0) (/ sx p) (- (/ (- (+ sx 1) p) p) 0))))))
+        (t nil))
+      nil)))
+
+;; Evaluate unary `(- e)` or `(bit-not e)` over the complete 64-bit domain.
+(def- xa-fs-s3-fold-const-u64 (op ea)
+  (let ((a (xa-fs-s3-eval-const-i64 ea)))
+    (cond
+      ((null a) nil)
+      ((eq op '-) (cons t (xa-fs-s3-u64-wrap (- 0 (cdr a)))))
+      ((eq op 'bit-not) (cons t (- 18446744073709551615 (xa-fs-s3-u64-wrap (cdr a)))))
+      (t nil))))
+
+;; Evaluate a pure integer constant expression over the complete 64-bit signed/unsigned domain, returning `(cons t u64-val)` or `nil`.
+(def- xa-fs-s3-eval-const-i64 (e)
+  (cond
+    ((xa-fs-s3-int-p e) (cons t (xa-fs-s3-u64-wrap e)))
+    ((and (pairp e) (xa-air-proper-list-p e) (fx= (xa-list-len e) 2))
+     (xa-fs-s3-fold-const-u64 (car e) (nth 1 e)))
+    ((and (pairp e) (xa-air-proper-list-p e) (fx= (xa-list-len e) 3))
+     (xa-fs-s3-fold-const-i64 (car e) (nth 1 e) (nth 2 e)))
+    (t nil)))
+
+;; Validate `:features` expression through lexical `env`: reject non-zero constants (unless caller covers all arms),
+;; shadowed locals, `set!`-mutated parameters, and arbitrary runtime expressions.
+(def- xa-fs-s3-check-const-feat (arms feat-e caller-isas raw-params env)
+  (let ((cv (xa-fs-s3-eval-const-i64 feat-e)))
+    (cond
+      ((pairp cv)
+       (if (and (not (= (cdr cv) 0)) (not (xa-fs-s3-arms-covered-p arms caller-isas)))
+         (error "Alien-S: isa-dispatch :features cannot be a non-zero constant unless caller declares the arm ISA (pass a runtime feature word or 0)")
+         t))
+      ((xa-fs-s3-arms-covered-p arms caller-isas) t)
+      ((symbolp feat-e)
+       (let* ((nm (symbol-to-string feat-e))
+              (orig (xa-sb-get-val (cat "xa-s-orig-param:" nm) env))
+              (mut (xa-sb-get-val "xa-s-mut-params" env)))
+         (cond
+           ((or (null orig) (fx< (xa-fs-s3-param-gpr-idx raw-params feat-e 0) 0))
+            (error "Alien-S: isa-dispatch :features must be an unshadowed declared integer parameter (or 0)"))
+           ((and (mapp mut) (has mut nm))
+            (error "Alien-S: isa-dispatch :features parameter cannot be mutated with set!"))
+           (t t))))
+      (t (error "Alien-S: isa-dispatch :features must be an unshadowed declared integer parameter (or 0)")))))
+
+;; Collect `fn-name -> fn-isas` map for every function in `lmod`.
+(def- xa-fs-s3-lmod-isa-map (funcs m)
+  (if (null funcs) m
+    (let ((fn (car funcs)))
+      (xa-fs-s3-lmod-isa-map (cdr funcs) (put m (xa-air-fn-name fn) (xa-fs-s3-fn-isas (xa-air-fn-attrs fn)))))))
+
+;; Index single-result AIR-L instruction definitions `var-name -> ins` in `iv[i..n)`.
+(def- xa-fs-s3-air-def-iv (iv i n dm)
+  (if (fx>= i n) dm
+    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)))
+      (xa-fs-s3-air-def-iv iv (fx+ i 1) n
+        (if (and (pairp ds) (null (cdr ds))) (put dm (nth 0 (car ds)) ins) dm)))))
+
+;; Index single-result AIR-L instruction definitions across `blks[bi..nb)` and `bname -> bid`.
+(def- xa-fs-s3-air-index-fn (blks bi nb dm bidx has-hi caller-isas isa-m)
+  (if (fx>= bi nb) (list dm bidx has-hi)
+    (let* ((blk (xa-air-v-blk-at blks bi)) (iv (xa-air-blk-insts blk))
+           (dm1 (xa-fs-s3-air-def-iv iv 0 (xa-air-v-ninsts iv) dm))
+           (bidx1 (put bidx (str (xa-air-blk-name blk)) bi))
+           (hi1 (or has-hi (xa-fs-s3-blk-has-hi-call-p blk caller-isas isa-m))))
+      (xa-fs-s3-air-index-fn blks (fx+ bi 1) nb dm1 bidx1 hi1 caller-isas isa-m))))
+
+;; True when `op` is any direct AIR-L call or tailcall (`call`, `call.u`, `call.rt`, `tailcall`, `tailcall.u`, `tailcall.rt`).
+(def- xa-fs-s3-air-call-op-p (op) -> bool
+  (or (equal op "call") (equal op "call.u") (equal op "call.rt")
+      (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt")))
+
+;; True when instruction `ins` or terminator `tm` calls a higher-ISA callee not covered by `caller-isas`.
+(def- xa-fs-s3-call-hi-p (op args caller-isas isa-m) -> bool
+  (if (xa-fs-s3-air-call-op-p op)
+    (let* ((cnm (xa-air-v-callee-name args)) (cisas (if (stringp cnm) (get isa-m cnm) nil)))
+      (and (pairp cisas) (not (xa-fs-s3-isa-subset-p cisas caller-isas))))
+    nil))
+
+(def- xa-fs-s3-iv-has-hi-p (iv i n caller-isas isa-m) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((ins (vec-ref iv i))) (xa-fs-s3-call-hi-p (str (xa-air-inst-op ins)) (xa-air-inst-args ins) caller-isas isa-m)) t)
+    (t (xa-fs-s3-iv-has-hi-p iv (fx+ i 1) n caller-isas isa-m))))
+
+(def- xa-fs-s3-blk-has-hi-call-p (blk caller-isas isa-m) -> bool
+  (let ((iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
+    (or (xa-fs-s3-iv-has-hi-p iv 0 (xa-air-v-ninsts iv) caller-isas isa-m)
+        (xa-fs-s3-call-hi-p (str (xa-air-term-op tm)) (xa-air-term-args tm) caller-isas isa-m))))
+
+;; Seed entry block parameter provenances `vnm -> (cons 'param idx)` for `blk0` params `ps`.
+(def- xa-fs-s3-prov-seed-params (ps (idx i64) pm)
+  (if (null ps) pm
+    (xa-fs-s3-prov-seed-params (cdr ps) (fx+ idx 1) (put pm (nth 0 (car ps)) (cons 'param idx)))))
+
+;; Meet two feature-word provenance lattice elements (`'top` > `'probe` | `(cons 'param idx)` > `nil`).
+(def- xa-fs-s3-prov-meet (a b)
+  (cond
+    ((eq a 'top) b)
+    ((eq b 'top) a)
+    ((or (null a) (null b)) nil)
+    ((equal a b) a)
+    (t nil)))
+
+;; Evaluate instruction-level feature-word provenance (`l.isa.profile.load`, `xa_s3_isa_probe_cold`, pure `l.copy`).
+(def- xa-fs-s3-prov-iv (iv i n pm chg)
+  (if (fx>= i n)
+    (cons pm chg)
+    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)))
+      (if (not (and (pairp ds) (null (cdr ds))))
+        (xa-fs-s3-prov-iv iv (fx+ i 1) n pm chg)
+        (let* ((dn (nth 0 (car ds)))
+               (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+               (nv (cond
+                     ((equal op "l.isa.profile.load") 'probe)
+                     ((and (xa-fs-s3-air-call-op-p op) (equal (xa-air-v-callee-name as) (xa-fs-s3-probe-fn-name))) 'probe)
+                     ((and (equal op "l.copy") (pairp as) (eq (xa-air-v-op-tag (car as)) 'var))
+                      (let ((sv (xa-air-v-op-arg1 (car as)))) (if (has pm sv) (get pm sv) 'top)))
+                     (t nil)))
+               (old (if (has pm dn) (get pm dn) 'top))
+               (m (xa-fs-s3-prov-meet old nv)))
+          (if (and (has pm dn) (equal m old))
+            (xa-fs-s3-prov-iv iv (fx+ i 1) n pm chg)
+            (xa-fs-s3-prov-iv iv (fx+ i 1) n (put pm dn m) t)))))))
+
+;; Meet block-ref arguments `bargs` into target block parameters `bps` in provenance map `pm`.
+(def- xa-fs-s3-prov-bref-args (bps bargs pm chg)
+  (if (or (null bps) (null bargs))
+    (cons pm chg)
+    (let* ((pn (nth 0 (car bps))) (a (car bargs))
+           (av (if (eq (xa-air-v-op-tag a) 'var)
+                 (let ((vn (xa-air-v-op-arg1 a))) (if (has pm vn) (get pm vn) 'top))
+                 nil))
+           (old (if (has pm pn) (get pm pn) 'top))
+           (m (xa-fs-s3-prov-meet old av)))
+      (if (and (has pm pn) (equal m old))
+        (xa-fs-s3-prov-bref-args (cdr bps) (cdr bargs) pm chg)
+        (xa-fs-s3-prov-bref-args (cdr bps) (cdr bargs) (put pm pn m) t)))))
+
+;; Propagate terminator outgoing block-ref edges into target block params in `pm`.
+(def- xa-fs-s3-prov-targs (targs blks bidx pm chg)
+  (if (null targs)
+    (cons pm chg)
+    (let* ((o (car targs)) (tg (xa-air-v-op-tag o)))
+      (cond
+        ((eq tg 'blk-ref)
+         (let ((bid (get bidx (str (xa-air-v-op-arg1 o)))))
+           (if (null bid)
+             (xa-fs-s3-prov-targs (cdr targs) blks bidx pm chg)
+             (let ((r (xa-fs-s3-prov-bref-args (xa-air-blk-params (xa-air-v-blk-at blks bid)) (nth 2 o) pm chg)))
+               (xa-fs-s3-prov-targs (cdr targs) blks bidx (car r) (cdr r))))))
+        ((eq tg 'sw-arm)
+         (xa-fs-s3-prov-targs (cons (nth 2 o) (cdr targs)) blks bidx pm chg))
+        (t (xa-fs-s3-prov-targs (cdr targs) blks bidx pm chg))))))
+
+;; Single pass over all blocks `blks[bi..nb)` updating feature-word provenance `pm`.
+(def- xa-fs-s3-prov-blks (blks bi nb bidx pm chg)
+  (if (fx>= bi nb)
+    (cons pm chg)
+    (let* ((blk (xa-air-v-blk-at blks bi)) (iv (xa-air-blk-insts blk))
+           (r1 (xa-fs-s3-prov-iv iv 0 (xa-air-v-ninsts iv) pm chg))
+           (r2 (xa-fs-s3-prov-targs (xa-air-term-args (xa-air-blk-term blk)) blks bidx (car r1) (cdr r1))))
+      (xa-fs-s3-prov-blks blks (fx+ bi 1) nb bidx (car r2) (cdr r2)))))
+
+;; Compute exact feature-word provenance map `var-name -> 'probe | (cons 'param idx) | nil` for function `fn`.
+(def- xa-fs-s3-air-prov-fp (blks nb bidx pm)
+  ;; Each SSA value descends at most twice. Never consume a partial meet as proof.
+  (let ((r (xa-fs-s3-prov-blks blks 0 nb bidx pm nil)))
+    (if (cdr r) (xa-fs-s3-air-prov-fp blks nb bidx (car r)) (car r))))
+
+(def- xa-fs-s3-air-prov (blks nb bidx)
+  (if (fx<= nb 0) (map)
+    (let ((p0 (xa-fs-s3-prov-seed-params (xa-air-blk-params (xa-air-v-blk-at blks 0)) 0 (map))))
+      (xa-fs-s3-air-prov-fp blks nb bidx p0))))
+
+;; Unwrap up to `hops` `l.copy` hops on SSA var `vn` in `defs`.
+(def- xa-fs-s3-air-uncopy (vn defs (hops i64))
+  (if (fx<= hops 0) vn
+    (let ((ins (get defs vn)))
+      (if (and (not (null ins)) (equal (str (xa-air-inst-op ins)) "l.copy")
+               (pairp (xa-air-inst-args ins)) (eq (xa-air-v-op-tag (car (xa-air-inst-args ins))) 'var))
+        (xa-fs-s3-air-uncopy (xa-air-v-op-arg1 (car (xa-air-inst-args ins))) defs (fx- hops 1))
+        vn))))
+
+;; Match `(l.and (var vn) (imm-i m))` (or `(l.and (l.shr (var vn) (imm-i sh)) (imm-i 1))`) strictly on a proven
+;; feature word (`'probe` or unmodified `(cons 'param idx)`), returning `(cons mask prov)` or `(cons 0 nil)`.
+(def- xa-fs-s3-air-and-mask (an defs prov)
+  (let ((ai (get defs (xa-fs-s3-air-uncopy an defs 4))))
+    (if (or (null ai) (not (equal (str (xa-air-inst-op ai)) "l.and"))) (cons 0 nil)
+      (let* ((aa (xa-air-inst-args ai))
+             (a0 (if (fx= (xa-list-len aa) 2) (nth 0 aa) nil))
+             (a1 (if (fx= (xa-list-len aa) 2) (nth 1 aa) nil))
+             (vp (cond ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i)) (cons (xa-air-v-op-arg1 a0) (xa-air-v-op-arg1 a1)))
+                       ((and (eq (xa-air-v-op-tag a1) 'var) (eq (xa-air-v-op-tag a0) 'imm-i)) (cons (xa-air-v-op-arg1 a1) (xa-air-v-op-arg1 a0)))
+                       (t nil))))
+        (cond
+          ((null vp) (cons 0 nil))
+          ((not (and (xa-fs-s3-fix-p (cdr vp)) (fx> (cdr vp) 0))) (cons 0 nil))
+          ((and (fx= (cdr vp) 1) (let ((si (get defs (car vp))))
+                                   (and (not (null si)) (equal (str (xa-air-inst-op si)) "l.shr"))))
+           (let* ((sa (xa-air-inst-args (get defs (car vp))))
+                  (sv (if (fx= (xa-list-len sa) 2) (nth 0 sa) nil))
+                  (ss (if (fx= (xa-list-len sa) 2) (nth 1 sa) nil))
+                  (sp (if (eq (xa-air-v-op-tag sv) 'var) (get prov (xa-air-v-op-arg1 sv)) nil)))
+             (if (and (not (null sp)) (not (eq sp 'top)) (eq (xa-air-v-op-tag ss) 'imm-i)
+                      (xa-fs-s3-fix-p (xa-air-v-op-arg1 ss)) (fx>= (xa-air-v-op-arg1 ss) 0) (fx< (xa-air-v-op-arg1 ss) 30))
+               (cons (fxshl 1 (xa-air-v-op-arg1 ss)) sp) (cons 0 nil))))
+          (t
+           (let ((p (get prov (car vp))))
+             (if (and (not (null p)) (not (eq p 'top))) (cons (cdr vp) p) (cons 0 nil)))))))))
+
+;; Extract `(list true-mask false-mask prov)` for an AIR-L `br` condition operand.
+(def- xa-fs-s3-air-br-masks (cop defs prov)
+  (if (not (eq (xa-air-v-op-tag cop) 'var)) (list 0 0 nil)
+    (let ((ci (get defs (xa-fs-s3-air-uncopy (xa-air-v-op-arg1 cop) defs 4))))
+      (if (null ci) (list 0 0 nil)
+        (let* ((op (str (xa-air-inst-op ci))) (ca (xa-air-inst-args ci)))
+          (if (not (and (or (equal op "l.eq") (equal op "l.ne")) (fx= (xa-list-len ca) 2)))
+            (list 0 0 nil)
+            (let* ((c0 (nth 0 ca)) (c1 (nth 1 ca))
+                   (vp (cond ((and (eq (xa-air-v-op-tag c0) 'var) (eq (xa-air-v-op-tag c1) 'imm-i)) (cons (xa-air-v-op-arg1 c0) (xa-air-v-op-arg1 c1)))
+                             ((and (eq (xa-air-v-op-tag c1) 'var) (eq (xa-air-v-op-tag c0) 'imm-i)) (cons (xa-air-v-op-arg1 c1) (xa-air-v-op-arg1 c0)))
+                             (t nil)))
+                   (mp (if (null vp) (cons 0 nil) (xa-fs-s3-air-and-mask (car vp) defs prov)))
+                   (m (car mp)) (pv (cdr mp))
+                   (k (if (and (pairp vp) (xa-fs-s3-fix-p (cdr vp))) (cdr vp) -1))
+                   (eq-p (equal op "l.eq")))
+              (cond
+                ((fx<= m 0) (list 0 0 nil))
+                ((or (fx= k m) (and (fx= k 1) (fx= (fxand m (fx- m 1)) 0)))
+                 (if eq-p (list m 0 pv) (list 0 m pv)))
+                ((and (fx= k 0) (fx= (fxand m (fx- m 1)) 0))
+                 (if eq-p (list 0 m pv) (list m 0 pv)))
+                (t (list 0 0 nil))))))))))
+
+;; Meet outgoing proven mask `pm` into successor `bid`, pushing `bid` onto `wl` when `in-m` changes.
+(def- xa-fs-s3-air-push-succ (bid pm in-m wl)
+  (cond
+    ((null bid) (cons in-m wl))
+    ((not (has in-m bid)) (cons (put in-m bid pm) (cons bid wl)))
+    (t (let* ((old (get in-m bid)) (nv (fxand old pm)))
+         (if (fx= nv old) (cons in-m wl) (cons (put in-m bid nv) (cons bid wl)))))))
+
+;; Push non-`br` terminator outgoing edges from `targs`.
+(def- xa-fs-s3-air-push-targs (targs bidx pm in-m wl)
+  (if (null targs) (cons in-m wl)
+    (let* ((o (car targs)) (tg (xa-air-v-op-tag o)))
+      (cond
+        ((eq tg 'blk-ref)
+         (let ((r (xa-fs-s3-air-push-succ (get bidx (str (xa-air-v-op-arg1 o))) pm in-m wl)))
+           (xa-fs-s3-air-push-targs (cdr targs) bidx pm (car r) (cdr r))))
+        ((eq tg 'sw-arm)
+         (xa-fs-s3-air-push-targs (cons (nth 2 o) (cdr targs)) bidx pm in-m wl))
+        (t (xa-fs-s3-air-push-targs (cdr targs) bidx pm in-m wl))))))
+
+;; Collect the exact bits consumed at higher-ISA call sites, checking authorization at the same time.
+(def- xa-fs-s3-chk-iv-mask (iv i n fn-nm pm caller-isas isa-m isa used)
+  (if (fx>= i n) used
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+      (if (xa-fs-s3-call-hi-p op as caller-isas isa-m)
+        (let* ((cnm (xa-air-v-callee-name as)) (need (xa-fs-s3-isa-mask (get isa-m cnm) isa 0)))
+          (if (fx= (fxand pm need) need)
+            (xa-fs-s3-chk-iv-mask iv (fx+ i 1) n fn-nm pm caller-isas isa-m isa (fxor used need))
+            (error (cat "Alien-S: unguarded call into higher-ISA leaf " (cat cnm (cat " in " fn-nm))))))
+        (xa-fs-s3-chk-iv-mask iv (fx+ i 1) n fn-nm pm caller-isas isa-m isa used)))))
+
+;; Forward CFG fixpoint verifying every reachable higher-ISA call in `fn` has dominating proven ISA guard.
+;; Only the converged facts may be used to discharge a call's requirements.
+(def- xa-fs-s3-air-guard-fp (wl blks bidx defs prov in-m)
+  (if (null wl) in-m
+    (let* ((bid (car wl)) (pm (get in-m bid)) (tm (xa-air-blk-term (xa-air-v-blk-at blks bid)))
+           (top (str (xa-air-term-op tm))) (ta (xa-air-term-args tm)))
+      (if (and (equal top "br") (fx>= (xa-list-len ta) 3))
+        (let* ((ms (xa-fs-s3-air-br-masks (nth 0 ta) defs prov))
+               (m1 (nth 0 ms)) (m2 (nth 1 ms))
+               (r1 (xa-fs-s3-air-push-succ (get bidx (str (xa-air-v-op-arg1 (nth 1 ta)))) (fxor pm m1) in-m (cdr wl)))
+               (r2 (xa-fs-s3-air-push-succ (get bidx (str (xa-air-v-op-arg1 (nth 2 ta)))) (fxor pm m2) (car r1) (cdr r1))))
+          (xa-fs-s3-air-guard-fp (cdr r2) blks bidx defs prov (car r2)))
+        (let ((r (xa-fs-s3-air-push-targs ta bidx pm in-m (cdr wl))))
+          (xa-fs-s3-air-guard-fp (cdr r) blks bidx defs prov (car r)))))))
+
+;; Index reachable predecessors with the mask and provenance established on this particular edge.
+(def- xa-fs-s3-guard-preds (args bi bidx masks pv preds)
+  (if (null args) preds
+    (let* ((a (car args)) (tag (xa-air-v-op-tag a)))
+      (cond
+        ((eq tag 'sw-arm) (xa-fs-s3-guard-preds (cons (nth 2 a) (cdr args)) bi bidx masks pv preds))
+        ((eq tag 'blk-ref)
+         (let* ((to (get bidx (str (xa-air-v-op-arg1 a)))) (edge (list bi (if (pairp masks) (car masks) 0) pv)))
+           (xa-fs-s3-guard-preds (cdr args) bi bidx (if (pairp masks) (cdr masks) nil) pv
+             (put preds to (cons edge (get preds to))))))
+        (t (xa-fs-s3-guard-preds (cdr args) bi bidx masks pv preds))))))
+
+;; Walk demanded bits backwards. Each path stops at the guard that supplies that bit, including on joins.
+(def- xa-fs-s3-demand-edges (edges bits wl params)
+  (if (null edges) (cons wl params)
+    (let* ((e (car edges)) (hit (fxand bits (nth 1 e))) (pv (nth 2 e)) (rem (fxxor bits hit)))
+      (xa-fs-s3-demand-edges (cdr edges) bits (if (fx= rem 0) wl (cons (cons (car e) rem) wl))
+        (if (and (fx> hit 0) (pairp pv) (eq (car pv) 'param)) (put params (cdr pv) t) params)))))
+
+;; Demand grows by at most the fixed number of ISA bits per block, including around loops.
+(def- xa-fs-s3-guard-demand (wl preds seen params)
+  (if (null wl) (map-keys params)
+    (let* ((bi (car (car wl))) (bits (cdr (car wl))) (old (if (has seen bi) (get seen bi) 0)) (all (fxor bits old)))
+      (if (fx= old all) (xa-fs-s3-guard-demand (cdr wl) preds seen params)
+        (let ((r (xa-fs-s3-demand-edges (get preds bi) (fxxor old all) (cdr wl) params)))
+          (xa-fs-s3-guard-demand (car r) preds (put seen bi all) (cdr r)))))))
+
+;; Check reachable calls against the converged mask and seed only ISA bits not already declared by the caller.
+(def- xa-fs-s3-air-guard-chk (blks bi nb in-m fn-nm caller-isas isa-m isa ix prov preds wl)
+  (cond
+    ((fx>= bi nb) (xa-fs-s3-guard-demand wl preds (map) (map)))
+    ((not (has in-m bi))
+     (xa-fs-s3-air-guard-chk blks (fx+ bi 1) nb in-m fn-nm caller-isas isa-m isa ix prov preds wl))
+    (t
+     (let* ((pm (get in-m bi)) (blk (xa-air-v-blk-at blks bi)) (iv (xa-air-blk-insts blk))
+            (tm (xa-air-blk-term blk)) (top (str (xa-air-term-op tm))) (ta (xa-air-term-args tm))
+            (hi (xa-fs-s3-call-hi-p top ta caller-isas isa-m)) (cnm (if hi (xa-air-v-callee-name ta) nil))
+            (need (if hi (xa-fs-s3-isa-mask (get isa-m cnm) isa 0) 0))
+            (used (xa-fs-s3-chk-iv-mask iv 0 (xa-air-v-ninsts iv) fn-nm pm caller-isas isa-m isa need))
+            (bits (fxxor used (fxand used (get in-m 0))))
+            (ms (if (equal top "br") (xa-fs-s3-air-br-masks (car ta) (car ix) prov) nil))
+            (ps (xa-fs-s3-guard-preds ta bi (nth 1 ix) ms (if (pairp ms) (nth 2 ms) nil) preds)))
+       (if (not (fx= (fxand pm need) need))
+         (error (cat "Alien-S: unguarded call into higher-ISA leaf " (cat cnm (cat " in " fn-nm))))
+         (xa-fs-s3-air-guard-chk blks (fx+ bi 1) nb in-m fn-nm caller-isas isa-m isa ix prov ps
+           (if (fx= bits 0) wl (cons (cons bi bits) wl))))))))
+
+;; AIR arity is verified before the audit. A probe discharges the edge; an unknown operand fails if demanded.
+(def- xa-fs-s3-air-arg-edges (args i caller callee prov rev)
+  (if (null args) rev
+    (let* ((a (car args)) (pv (if (eq (xa-air-v-op-tag a) 'var) (get prov (xa-air-v-op-arg1 a)) nil))
+           (li (if (and (pairp pv) (eq (car pv) 'param)) (cdr pv) -1)))
+      (xa-fs-s3-air-arg-edges (cdr args) (fx+ i 1) caller callee prov
+        (if (eq pv 'probe) rev (xa-fs-s3-reverse-edge rev callee i caller li))))))
+
+;; Index ordinary calls and tail calls identically, by the flattened AIR argument position.
+(def- xa-fs-s3-air-call-edges (op args caller prov rev)
+  (let ((cnm (if (xa-fs-s3-air-call-op-p op) (xa-air-v-callee-name args) nil)))
+    (if (stringp cnm) (xa-fs-s3-air-arg-edges (cdr args) 0 caller cnm prov rev) rev)))
+
+;; Visit each instruction exactly once while the local provenance map is available.
+(def- xa-fs-s3-air-iv-edges (iv i n caller prov rev)
+  (if (fx>= i n) rev
+    (let ((ins (vec-ref iv i)))
+      (xa-fs-s3-air-iv-edges iv (fx+ i 1) n caller prov
+        (xa-fs-s3-air-call-edges (str (xa-air-inst-op ins)) (xa-air-inst-args ins) caller prov rev)))))
+
+;; Include terminators in the same reverse index.
+(def- xa-fs-s3-air-blk-edges (blks bi nb caller prov rev)
+  (if (fx>= bi nb) rev
+    (let* ((blk (xa-air-v-blk-at blks bi)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+           (r (xa-fs-s3-air-iv-edges iv 0 (xa-air-v-ninsts iv) caller prov rev)))
+      (xa-fs-s3-air-blk-edges blks (fx+ bi 1) nb caller prov
+        (xa-fs-s3-air-call-edges (str (xa-air-term-op tm)) (xa-air-term-args tm) caller prov r)))))
+
+;; Post-opt AIR-L audit (runs unconditionally, independent of `--verify-ir`): prove every higher-ISA call has a live
+;; runtime guard sourced from a proven feature word AND every internal call to a `:features` dispatcher passes one.
+(def xa-fs-s3-audit-lmod-guards (lmod isa)
+  (if (equal isa "wasm32") t
+    (let* ((funcs (xa-air-mod-funcs lmod)) (isa-m (xa-fs-s3-lmod-isa-map funcs (map)))
+           (st (xa-fs-s3-audit-lmod-guards-loop funcs isa-m isa (map) nil)))
+      (mapp (xa-fs-s3-feat-closure (cdr st) (car st) (map) (map))))))
+
+;; Discard per-function provenance after recording call edges and the guards actually consumed.
+(def- xa-fs-s3-audit-lmod-guards-loop (funcs isa-m isa rev wl)
+  (if (null funcs) (cons rev wl)
+    (let* ((fn (car funcs)) (blks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks))
+           (fn-nm (xa-air-fn-name fn)) (cisas (get isa-m fn-nm))
+           (ix (xa-fs-s3-air-index-fn blks 0 nb (map) (map) nil cisas isa-m))
+           (prov (xa-fs-s3-air-prov blks nb (nth 1 ix)))
+           (rev1 (xa-fs-s3-air-blk-edges blks 0 nb fn-nm prov rev))
+           (used (if (nth 2 ix)
+                   (let ((gr (xa-fs-s3-air-guard-fp (list 0) blks (nth 1 ix) (nth 0 ix) prov
+                               (put (map) 0 (xa-fs-s3-isa-mask cisas isa 0)))))
+                     (xa-fs-s3-air-guard-chk blks 0 nb gr fn-nm cisas isa-m isa ix prov (map) nil)) nil)))
+      (xa-fs-s3-audit-lmod-guards-loop (cdr funcs) isa-m isa rev1 (xa-fs-s3-seed-reqs fn-nm used wl)))))
+
+;; True when x86-64 opcode `op` is unconditionally permitted in freestanding GPR-only MIR.
+(def xa-fs-x64-op-base-p (op)
+  (case op
+    ((0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37
+      38 39 40 41 42 43 44 45 51 52 56 57 58 61 62 63 64 65 66 67 72 73 74 75 76 77 78 120 135 136 137 138
+      139 140 141 142 143 144 145 146 147 148 163 183 186 187 188 189 190 191 207 238 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 388 389 390 391 440 441 442 443 444 445 446) t)
+    (else nil)))
+
+;; True when x86-64 opcode `op` is in the opt-in `--allow-priv-isa` lowering matrix (`68`, `103`, `104`, `227..237`, `421..439`).
+(def xa-fs-x64-op-priv-p (op) (xa-fs-s3-x64-op-priv-p op))
+
+;; True when AArch64 opcode `op` is unconditionally permitted in freestanding GPR-only MIR.
+(def xa-fs-a64-op-base-p (op)
+  (case op
+    ((lbl nop movz movk movn mov-rr
+      add-r adds-r sub-r subs-r add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+      and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
+      add-ext sub-ext cmp-sp add-i add-i12 sub-i sub-i12 adds-i adds-i12 subs-i subs-i12
+      cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-i ccmp-i cmp-i12 cmn-i cmn-i12 cmp-r-asr63
+      and-r bic-r orr-r eor-r orn-r mvn-r mvn-w tst-r tst-r-lsl tst-r-lsr tst-r-asr neg-r
+      and-bm orr-bm eor-bm tst-bm and-bm0 orr-bm0 eor-bm0 tst-bm0
+      mul madd msub smulh umulh sdiv udiv udiv32 adcs adc
+      lslv lsrv asrv rorv rorv32 ror-i32 ror-i64 ubfm sbfm clz rbit rev rev32
+      csel csinc csinv csneg cset
+      ldur-x stur-x ldur-w stur-w ldursw-x ldur-h stur-h ldursh-x ldur-b stur-b ldursb-x
+      ldr-x str-x ldr-w str-w ldrsw-x ldr-h str-h ldrsh-x ldr-b str-b ldrsb-x
+      ldr-rx str-rx ldr-rw str-rw ldrsw-rx ldr-rh str-rh ldrsh-rx ldr-rb str-rb ldrsb-rx
+      stp-pre ldp-post stp-off ldp-off
+      ldar-x stlr-x ldaxr-x stlxr-x ldar-w stlr-w ldaxr-w stlxr-w
+      ldar-h stlr-h ldaxr-h stlxr-h ldar-b stlr-b ldaxr-b stlxr-b clrex
+      casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
+      swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w
+      dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-sy brk
+      b b-far bl bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret) t)
+    (else (xa-fs-a64-ord-atomic-p op))))

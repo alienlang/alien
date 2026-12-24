@@ -2324,7 +2324,7 @@
               (tb (nth 3 vi))
               (dx (xa-be-x64-op-xmm-id d0-xloc))
               (opc (cond ((and (fx= tb 64) (equal ety "f64")) 291) ((and (fx= tb 64) (equal ety "f32")) 306)
-                         ((and (fx= tb 64) (equal ety "i32")) 326) ((and (fx= tb 64) (or (equal ety "i64") (equal ety "i8"))) 339)
+                         ((and (fx= tb 64) (equal ety "i32")) 326) ((and (fx= tb 64) (or (equal ety "i64") (equal ety "i16") (equal ety "i8"))) 339)
                          ((fx= tb 32) (if fl 106 127)) ((fx= tb 16) (if fl 97 81)) (t nil))))
          (if (or (null opc) (fx< dx 0))
            nil
@@ -2338,7 +2338,7 @@
               (tb (xa-be-x64-v-bytes vty))
               (sx (xa-be-x64-v-op-xid (nth 2 rem) loc-map vmap fr))
               (opc (cond ((and (fx= tb 64) (equal ety "f64")) 292) ((and (fx= tb 64) (equal ety "f32")) 307)
-                         ((and (fx= tb 64) (equal ety "i32")) 327) ((and (fx= tb 64) (or (equal ety "i64") (equal ety "i8"))) 340)
+                         ((and (fx= tb 64) (equal ety "i32")) 327) ((and (fx= tb 64) (or (equal ety "i64") (equal ety "i16") (equal ety "i8"))) 340)
                          ((fx= tb 32) (if fl 107 128)) ((fx= tb 16) (if fl 98 151)) (t nil))))
          (if (or (null opc) (fx< sx 0))
            nil

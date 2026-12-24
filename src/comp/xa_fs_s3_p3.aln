@@ -164,12 +164,13 @@
                 (base-s (xa-fs-p3-tmp-sym "mvpb" id))
                 (ptr-s (xa-fs-p3-tmp-sym "mvpp" id))
                 (env1 (xa-sb-put "xa-s-lb-id" (fx+ id 1)
-                        (xa-fs-p3-put-nty nm bty (xa-sb-put nm (list 'ptr ptr-s (cdr pi) base-s (car pi)) env)))))
+                        (xa-sb-put (cat "xa-s-orig-param:" nm) nil
+                          (xa-fs-p3-put-nty nm bty (xa-sb-put nm (list 'ptr ptr-s (cdr pi) base-s (car pi)) env))))))
            (xa-fs-p3-mv-call-binds (cdr bs) (cdr rts) env1 (xa-air-rt-s-elim-shadow fs nm env)
              (xa-sb-put nm t seen) (xa-cl2 base-s 'i64 acc) (cons nm names)
              (xa-cl3 ptr-s 'ptr (list 'i64->ptr base-s) ptr-acc)))
          (let ((v2ty (xa-fs-p3-v2-scalar-ty bty)))
-           (xa-fs-p3-mv-call-binds (cdr bs) (cdr rts) (xa-fs-p3-put-nty nm bty (xa-sb-put nm v2ty env))
+           (xa-fs-p3-mv-call-binds (cdr bs) (cdr rts) (xa-sb-put (cat "xa-s-orig-param:" nm) nil (xa-fs-p3-put-nty nm bty (xa-sb-put nm v2ty env)))
              (xa-air-rt-s-elim-shadow fs nm env) (xa-sb-put nm t seen)
              (xa-cl2 (car b) v2ty acc) (cons nm names) ptr-acc)))))))
 
@@ -178,6 +179,8 @@
   (let* ((_c (if (fx>= (xa-list-len mve) 2) t (error "Alien-S: malformed call-leaf in let-mv")))
          (callee (nth 1 mve))
          (cnm (xa-air-rt-s-name callee))
+         (_nf (if (xa-sb-get-val "xa-s-in-fp-ctrl" env)
+                (error "Alien-S: call-leaf is forbidden inside (with-fp-ctrl ...)") t))
          (ftbl (xa-sb-get-val "xa-s-fns" env))
          (e (if (null ftbl) nil (xa-sb-get cnm ftbl)))
          (_ek (if (not (null e)) t (error (cat "Alien-S: unknown call-leaf callee " cnm))))
@@ -191,6 +194,10 @@
                 (error (cat "Alien-S: (attrs fpu-state-transfer) leaf must be call-free; cannot call-leaf " cnm)) t))
          (_hw (if (or (eq callee-isr 'hw-isr) (eq callee-isr 'hw-isr-err))
                 (error (cat "Alien-S: cannot call-leaf hardware ISR entry " cnm "; use (isr-addr " cnm ")")) t))
+         (callee-isas (if (fx>= (xa-list-len info) 8) (nth 7 info) nil))
+         (_iok (if (or (null callee-isas) (xa-fs-s3-isa-subset-p callee-isas (xa-sb-get-val "xa-s-fn-isas" env))) t
+                 (error (cat "Alien-S: unguarded direct call-leaf into higher-ISA leaf " cnm " (use isa-dispatch)"))))
+         (_fok (xa-fs-s3-check-call-feat-args cnm (cdr (cdr mve)) env))
          (_isr (if (and (xa-sb-get-val "xa-s-isr" env) (not (eq callee-isr t)))
                  (error (cat "Alien-S: ISR leaf cannot call non-ISR leaf " cnm))
                  (xa-fs-s3-check-isr-args callee-isr (cdr (cdr mve)) env cnm)))
@@ -833,9 +840,11 @@
       (xa-fs-p3-inl-index-mod (cdr fns) (put fm nm fn) (nth 0 sr)
         (put em nm (map-keys (nth 1 sr))) (put sm nm st) (cons nm nms)))))
 
-;; Extract optional `(isa ...)` attribute payload from AIR-L function attrs, or `nil`.
+;; Extract optional `(isa ...)` / `s3-isa` attribute payload from AIR-L function attrs, or `nil`.
 (def- xa-fs-p3-fn-isa-attr (fn)
-  (let ((a (xa-air-v-get-attr (xa-air-fn-attrs fn) "isa"))) (if (pairp a) (cdr a) nil)))
+  (let* ((as (xa-air-fn-attrs fn))
+         (a (or (xa-air-v-get-attr as "s3-isa") (xa-air-v-get-attr as "isa"))))
+    (if (pairp a) (cdr a) nil)))
 
 ;; True when caller `caller-fn` may safely inline callee `callee-fn` (compatible ISA attrs, non-noinline, and ISR mode).
 (def- xa-fs-p3-inl-compat-p (caller-fn callee-fn)
@@ -880,7 +889,9 @@
            (call-cost (fx+ (fx+ 6 (fx* np 3)) (fx* nr 2)))
            (os-ok (and opt-size (fx<= nb 8) (fx<= ni 64)
                        (<= (* (fx- sites 1) callee-sz) (* sites call-cost))))
-           (ok (and (has priv-set nm) (not (has addr-set nm)) (not (has rec-set nm))
+           (ok (and (has priv-set nm) (not (equal nm "xa_s3_isa_probe_cold"))
+                    (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noinline"))
+                    (not (has addr-set nm)) (not (has rec-set nm))
                     (not (has skip-set nm)) (not has-al) (fx> sites 0) (fx<= nr 2) os-ok)))
       (xa-fs-p3-inl-pick-cands (cdr nms) fm cm sm priv-set addr-set rec-set skip-set opt-size
         (if ok (put cands nm (list fn ni callee-sz)) cands)))))
@@ -1110,27 +1121,30 @@
 ;;; 5. Opt-In Whole-Entry Bounded Recursion (--allow-bounded-recursion, --max-stack-bytes)
 ;;; ============================================================================
 
-;; Parse `(attrs ...)` supporting `isr` and `(max-depth N)` (`1 <= N <= 64`, never combined with `isr`).
-;; Returns `(list isr-p max-depth body-stmts)` where `max-depth` is `nil` or integer `1..64`.
+;; Parse `(attrs ...)` supporting `isr`, `(max-depth N)`, and `(isa f1 ...)` (never combining `isr` with `max-depth` or `isa`).
+;; Returns `(list isr-p max-depth body-stmts isa-strs)`.
 (def xa-fs-p3-parse-def-attrs (tail)
   (if (and (pairp tail) (pairp (car tail)) (xa-air-proper-list-p (car tail)) (eq (car (car tail)) 'attrs))
     (let* ((as (cdr (car tail))) (body (cdr tail))
            (_b (if (pairp body) t (error "Alien-S: missing body statements after (attrs ...)")))
-           (pr (xa-fs-p3-check-def-attrs as nil nil)))
-      (if (and (car pr) (not (null (cdr pr))))
-        (error "Alien-S: (attrs isr) cannot be combined with (max-depth N)")
-        (list (car pr) (cdr pr) body)))
-    (list nil nil tail)))
+           (pr (xa-fs-p3-check-def-attrs as nil nil nil)))
+      (cond
+        ((and (nth 0 pr) (not (null (nth 1 pr))))
+         (error "Alien-S: (attrs isr) cannot be combined with (max-depth N)"))
+        ((and (nth 0 pr) (pairp (nth 2 pr)))
+         (error "Alien-S: (attrs (isa ...)) cannot be combined with (attrs isr)"))
+        (t (list (nth 0 pr) (nth 1 pr) body (nth 2 pr)))))
+    (list nil nil tail nil)))
 
 ;; Compatibility wrapper returning `(isr-p . body-stmts)` for callers (e.g. `src/comp/xa_fs_s3_static.aln`).
 (def xa-air-rt-s-parse-def-attrs (tail)
   (let ((r (xa-fs-p3-parse-def-attrs tail)))
     (cons (nth 0 r) (nth 2 r))))
 
-;; Validate leaf attribute list `as`, returning `(cons isr-p max-depth)`.
-(def- xa-fs-p3-check-def-attrs (as isr-p md)
+;; Validate leaf attribute list `as`, returning `(list isr-p max-depth isa-strs)`.
+(def- xa-fs-p3-check-def-attrs (as isr-p md isas)
   (if (null as)
-    (cons isr-p md)
+    (list isr-p md isas)
     (let ((a (car as)))
       (cond
         ((and (pairp a) (xa-air-proper-list-p a) (fx= (xa-list-len a) 2) (eq (car a) 'max-depth))
@@ -1139,8 +1153,11 @@
              ((not (null md)) (error "Alien-S: duplicate (max-depth N) attribute"))
              ((not (and (numberp n) (not (f64p n)) (>= n 1) (<= n 64)))
               (error "Alien-S: (max-depth N) requires compile-time integer 1 <= N <= 64"))
-             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p n)))))
-        (t (xa-fs-p3-check-def-attrs (cdr as) (xa-fs-s3-check-def-attrs (list a) isr-p) md))))))
+             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p n isas)))))
+        ((and (pairp a) (xa-air-proper-list-p a) (eq (car a) 'isa))
+         (xa-fs-p3-check-def-attrs (cdr as) isr-p md
+           (xa-append-fast isas (xa-fs-s3-extract-isa-syms (cdr a) nil))))
+        (t (xa-fs-p3-check-def-attrs (cdr as) (xa-fs-s3-check-def-attrs (list a) isr-p) md isas))))))
 
 ;; Pop nodes from Tarjan stack `tstk` up to and including `v`, returning `(list comp tstk' on-stk')`.
 (def- xa-fs-p3-tarjan-pop (v tstk on-stk acc)
@@ -1739,8 +1756,8 @@
                 proto)
           lines-acc)))))
 
-;; Build `--emit-header` text supporting optional `--emit-struct-defs` language-guarded C99/C11/C++20 struct definitions.
-(def xa-fs-p3-build-header (hdr-path structs leaves hidden-p size-t-p emit-sdefs-p)
+;; Build `--emit-header` text supporting optional `--emit-struct-defs` and `--allow-isa` feature bit macros.
+(def xa-fs-p3-build-header (hdr-path structs leaves hidden-p size-t-p emit-sdefs-p isa allow-isa-m)
   (let* ((pub (xa-fs-pub-leaves-pub leaves))
          (guard (xa-fs-check-c-ident-pub (xa-fs-header-guard-pub hdr-path) "header guard"))
          (sr0 (xa-fs-hdr-structs-pub structs (put (map) (xa-fs-upcase-pub guard) t)))
@@ -1762,13 +1779,14 @@
          (vis-pop (if hidden-p
                     "\n#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n"
                     "\n"))
+         (s3-defs (xa-fs-s3-header-defs isa allow-isa-m))
          (proto-lines (xa-fs-p3-hdr-protos pub macro-m all-fn-m macro-m size-t-p nil)))
     (bytes-concat
       (xa-append-fast
         (list "#ifndef " guard "\n#define " guard "\n\n#include <stdint.h>\n#include <stddef.h>\n\n"
               (xa-fs-slice-szt-hdr-assert pub size-t-p)
               "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
-              (xa-fs-ptr-hdr-note pub) (xa-fs-slice-szt-hdr-note pub size-t-p))
+              (xa-fs-ptr-hdr-note pub) (xa-fs-slice-szt-hdr-note pub size-t-p) s3-defs)
         (xa-append-fast macro-lines
           (xa-append-fast sdef-lines
             (xa-append-fast fwd-lines
@@ -1792,6 +1810,7 @@
 ;; (with exact byte-size AND RA-spill-increase abort guards). Returns `(list lmod' leaves' compiled-res)`.
 (def xa-fs-p3-compile-with-inline (lmod0 leaves0 priv-m cfg ro-raw ro-pack is-wasm o2-p opt-size allow-fp trap-mode trap-sym addr-set hb-src-p ext-recs ext-cfg)
   (let* ((allow-br (vec-ref cfg 35))
+         (wasm-rel (vec-ref cfg 45))
          (tsan-p (and (fx> (vec-len cfg) 42) (vec-ref cfg 42)))
          (allow-fp-w (if (and (fx> (vec-len cfg) 43) (vec-ref cfg 43)) (cons allow-fp t) allow-fp))
          (inl (if (and opt-size (not (car ext-cfg))) (xa-air-opt-l-inline-fs-mod lmod0 leaves0 addr-set opt-size is-wasm) (list lmod0 leaves0 nil)))
@@ -1799,7 +1818,7 @@
     (if (not did-inl)
       (list lmod0 leaves0
         (if is-wasm
-          (xa-fs-wasm-compile-mod-ext lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w ext-recs hb-src-p allow-br)
+          (xa-fs-wasm-compile-mod-ext lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w ext-recs hb-src-p allow-br wasm-rel)
           (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack ext-recs ext-cfg)))
       (let* ((lmod1-opt (xa-fs-opt-lmod-pub lmod1 o2-p opt-size (vec-ref cfg 2) is-wasm))
              (vr1 (xa-air-verify-mod-driver-opts lmod1-opt t nil (cdr (vec-ref cfg 27))))
@@ -1808,10 +1827,10 @@
                       (nth 3 ro-pack) (xa-fs-s3-hw-isr-set leaves1 (map)) (vec-ref cfg 16) allow-fp
                       (vec-ref cfg 27) (vec (car ext-cfg) (cdr ext-cfg) (vec-ref cfg 31)) (xa-tgt-apple-p (vec-ref cfg 0))))
              (r1 (if is-wasm
-                   (xa-fs-wasm-compile-mod-ext lmod1-opt leaves1 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w ext-recs hb-src-p allow-br)
+                   (xa-fs-wasm-compile-mod-ext lmod1-opt leaves1 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w ext-recs hb-src-p allow-br wasm-rel)
                    (xa-fs-compile-backend-pub lmod1-opt leaves1 priv1 cfg ro-pack ext-recs ext-cfg)))
              (r0 (if is-wasm
-                   (xa-fs-wasm-compile-mod-ext lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w ext-recs hb-src-p allow-br)
+                   (xa-fs-wasm-compile-mod-ext lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w ext-recs hb-src-p allow-br wasm-rel)
                    (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack ext-recs ext-cfg)))
              (sz1 (if is-wasm (len (nth 1 r1)) (len (nth 0 (nth 3 r1)))))
              (sz0 (if is-wasm (len (nth 1 r0)) (len (nth 0 (nth 3 r0)))))

@@ -2413,7 +2413,7 @@
             (xav-sd-bind (cdr insts) x64 rows fn (fx+ idx 1)
               (cons (if x64 (list 4 (nth 1 ins) 268435456) (list 'movz (nth 1 ins) 4096 1)) acc)
               (put cnt (at row 0) (fx+ (get-or cnt (at row 0) 0) 1)) (put refs (at row 0) t)
-              (cons (cons (at row 0) (nth 1 ins)) seq))))))))
+              (cons (vec (at row 0) (nth 1 ins) 'addr) seq))))))))
 
 ;; Bind pass over every function entry (labels first, so the dataflow only ever sees declared rows).
 (def- xav-sd-fents-bind ((fents any) (x64 bool) (rows map) (acc list) (cnt map) (isr map) (nor map) (seq list)) -> vec
@@ -2470,6 +2470,32 @@
          (api (at sdf 5)))
     (vec (at sdf 1) (at sdf 2) tls-ok (or (not android) (and (fixnump api) (fx>= api 29))))))
 
+;; Collect MIR profile-symbol reference sites `(vec psym reg dir)` (`'load` vs `'store`) and total count across `fents`.
+(def- xav-sd-prof-insts ((xs list) (x64 bool) (psym str) (n i64) (acc list)) -> (pair i64 list)
+  (if (not (pairp xs)) (cons n acc)
+    (let ((ins (car xs)))
+      (cond
+        ((not (and (pairp ins) (fx>= (xav-list-len ins) 3))) (xav-sd-prof-insts (cdr xs) x64 psym n acc))
+        ((and x64 (equal (car ins) 16) (equal (nth 2 ins) psym) (fixnump (nth 1 ins)))
+         (xav-sd-prof-insts (cdr xs) x64 psym (fx+ n 1) (cons (vec psym (nth 1 ins) 'load) acc)))
+        ((and x64 (equal (car ins) 17) (equal (nth 1 ins) psym) (fixnump (nth 2 ins)))
+         (xav-sd-prof-insts (cdr xs) x64 psym (fx+ n 1) (cons (vec psym (nth 2 ins) 'store) acc)))
+        ((and (not x64) (eq (car ins) 'adr-lbl) (equal (nth 2 ins) psym) (fixnump (nth 1 ins)))
+         (let* ((rd (nth 1 ins))
+                (nxt (if (pairp (cdr xs)) (car (cdr xs)) nil))
+                (dir (cond
+                       ((and (pairp nxt) (eq (car nxt) 'ldr-x) (fx>= (xav-list-len nxt) 4) (equal (nth 2 nxt) rd) (equal (nth 3 nxt) 0)) 'load)
+                       ((and (pairp nxt) (eq (car nxt) 'str-x) (fx>= (xav-list-len nxt) 4) (equal (nth 2 nxt) rd) (equal (nth 3 nxt) 0)) 'store)
+                       (t 'bad))))
+           (xav-sd-prof-insts (cdr xs) x64 psym (fx+ n 1) (cons (vec psym rd dir) acc))))
+        (t (xav-sd-prof-insts (cdr xs) x64 psym n acc))))))
+
+(def- xav-sd-prof-fents ((fents list) (x64 bool) (psym str) (n i64) (acc list)) -> (pair i64 list)
+  (if (not (pairp fents)) (cons n (reverse acc))
+    (let* ((fe (car fents)) (xs (if (and (pairp fe) (fx>= (xav-list-len fe) 5)) (nth 4 fe) nil))
+           (r (xav-sd-prof-insts xs x64 psym n acc)))
+      (xav-sd-prof-fents (cdr fents) x64 psym (car r) (cdr r)))))
+
 ;; Audit a parsed dump root: validate any sdata-table, bind/rewrite static references, run the interprocedural
 ;; provenance dataflow, enforce ISR/TLS exclusivity, and (with `--obj-file`) check the staged object; returns
 ;; `(cons core-form "")` ready for the Tier-B pass or `(cons nil err)`. Non-MIR roots pass through unchanged.
@@ -2496,13 +2522,18 @@
          (if (null (car rr))
            (cons nil (cdr rr))
            (let* ((rows (car rr))
-                  (fr (xav-sd-fents (nth 4 core) x64 rows)))
+                  (fr (xav-sd-fents (nth 4 core) x64 rows))
+                  (prof-p (xav-s3-core-has-profile-p core))
+                  (psym (xav-s3-profile-sym))
+                  (pr (if (and prof-p (stringp obj)) (xav-sd-prof-fents (nth 4 core) x64 psym 0 nil) (cons 0 nil)))
+                  (cnt1 (if (and prof-p (stringp obj)) (put (at fr 2) psym (car pr)) (at fr 2)))
+                  (seq1 (if (and prof-p (stringp obj) (null (at fr 5))) (cdr pr) (at fr 5))))
              (cond
                ((not (equal (at fr 1) "")) (cons nil (at fr 1)))
                ((not (equal (xav-sd-isr-err (map-keys (at fr 3)) rows (at fr 3) (at fr 4)) ""))
                 (cons nil (xav-sd-isr-err (map-keys (at fr 3)) rows (at fr 3) (at fr 4))))
-               ((and (stringp obj) (not (equal (xav-sdo-check obj rows (at fr 2) (at fr 5) x64 sdf) "")))
-                (cons nil (cat "staged object: " (xav-sdo-check obj rows (at fr 2) (at fr 5) x64 sdf))))
+               ((and (stringp obj) (not (equal (xav-sdo-check obj rows cnt1 seq1 x64 sdf prof-p) "")))
+                (cons nil (cat "staged object: " (xav-sdo-check obj rows cnt1 seq1 x64 sdf prof-p))))
                (t (cons (xav-sd-set4 core (at fr 0)) ""))))))))))
 
 ;; Run the static audit and then the Tier-B dump verifier on the rewritten core form.

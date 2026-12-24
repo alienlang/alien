@@ -1935,7 +1935,7 @@
          (args (xa-air-inst-args ins))
          (na (xa-list-len args)))
     (cond
-      ((or (null dn) (fx< (len opstr) 6) (not (fx= (char-code-at opstr 2) 102)) (not (xa-air-opt-kb-f64-op-p opstr)))
+      ((or (null dn) (fx< (len opstr) 6) (not (fx= (char-code-at opstr 2) 102)) (not (xa-air-opt-kb-f64-op-p opstr)) (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "fp-ctrl"))
        nil)
       ((equal opstr "l.fcmp")
        (let ((tv (if (and (equal dty "b1") (fx= na 3) (eq (xa-air-v-op-tag (car args)) 'imm-sym)

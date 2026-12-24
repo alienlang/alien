@@ -1138,7 +1138,7 @@
 (def xa-be-x64-v-kind (tb ety)
   (cond
     ((fx= tb 64)
-     (cond ((equal ety "f64") 4) ((equal ety "f32") 5) ((equal ety "i32") 6) ((or (equal ety "i64") (equal ety "i8")) 7) (t (error "x64 SIMD: unsupported 512-bit SIB element type"))))
+     (cond ((equal ety "f64") 4) ((equal ety "f32") 5) ((equal ety "i32") 6) ((or (equal ety "i64") (equal ety "i16") (equal ety "i8")) 7) (t (error "x64 SIMD: unsupported 512-bit SIB element type"))))
     (t (fx+ (if (fx= tb 32) 2 0) (if (or (equal ety "f64") (equal ety "f32")) 0 1)))))
 
 ;; Displacement of a folded vector address tail (`((imm-i disp) ...)`), else 0.
@@ -2667,7 +2667,8 @@
 ;; Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
 (def xa-be-x64-legalize-fpx (orig p runtime)
   (let ((bs0 (xa-air-fn-blocks orig)))
-    (if (and (null runtime) (vecp bs0) (not (xa-be-x64-fpx-user-needs-p bs0 0 (vec-len bs0) nil 0 0 p (xa-air-fn-valtbl orig))))
+    (if (or (xa-be-x64-p3-fs-fn-p orig)
+            (and (null runtime) (vecp bs0) (not (xa-be-x64-fpx-user-needs-p bs0 0 (vec-len bs0) nil 0 0 p (xa-air-fn-valtbl orig)))))
       orig
       (let* ((fn (xa-be-x64-fpx-fold orig))
              (bs (xa-air-fn-blocks fn))

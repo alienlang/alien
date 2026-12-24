@@ -2867,7 +2867,7 @@
     (cond
       ((not (pairp form)) (values nil nil nil "dump root must be a list" "x64"))
       ((equal (xav-air-id (car form)) "air-module") (values t form nil nil "x64"))
-      ((and (pairp ri) (equal (car ri) "x64") (fx= (xav-list-len form) 6))
+      ((and (pairp ri) (equal (car ri) "x64") (fx= (xav-list-len form) 6) (not (xav-s3-meta-elem-p (nth 5 form))))
        (values nil nil nil "rt-air-v1 requires linked-image verification with --image" "x64"))
       ((and (pairp ri) (xav-mir-dump-len-ok-p ri form))
        (let ((ee (xav-mir-dump-ev-err (nth 1 ri) (nth 4 form))))

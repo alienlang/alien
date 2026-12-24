@@ -236,7 +236,7 @@
         (t
          (xa-air-ra-fast-assign-safe vregs (fx+ i 1) n target fl-tbl arena-m fixed-m spans def-blk clob-map allow-gc-p
            (put loc-map vid (list 'raw-slot raw-next)) gc-next (fx+ raw-next 1)
-           (put raw-sizes raw-next (if (eq rk 'simd) 16 8)) (cons iv iv-acc) blk-pools))))))
+           (put raw-sizes raw-next (if (eq rk 'simd) (xa-air-ra-vreg-bytes vr) 8)) (cons iv iv-acc) blk-pools))))))
 
 ;; Strict O(N) fallback/sandbox register allocator requiring no backward liveness iteration while preserving all GC/ABI invariants.
 (def xa-air-ra-allocate-fast-opts (mfn target need-moves-p)
@@ -343,7 +343,7 @@
           (cons (cat "loc-vec mismatch at index " (str i)) errs))))))
 
 ;; Audits every interval for completeness, R1/R2 legality, must-spill, R4 callee-save/GC-slot bounds, clobbers, and overlap buckets.
-(def- xa-air-ra-chk-ivs-loop (ivs loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map (buckets !map) (raw-sizes !map) errs)
+(def- xa-air-ra-chk-ivs-loop (ivs vregs loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map (buckets !map) (raw-sizes !map) errs)
   (if (null ivs)
     (list buckets raw-sizes errs)
     (let* ((iv (car ivs))
@@ -356,7 +356,7 @@
            (loc (get loc-map vid)))
       (if (null loc)
         (xa-air-ra-chk-ivs-loop
-          (cdr ivs) loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map buckets raw-sizes
+          (cdr ivs) vregs loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map buckets raw-sizes
           (cons (cat "missing allocation for vreg " (str vid)) errs))
         (let* ((is-reg (stringp loc))
                (errs1
@@ -394,7 +394,7 @@
                    errs4))
                ((raw-sizes1 !map)
                  (if (and (not is-reg) (xa-air-ra-raw-slot-p loc))
-                   (let* ((slot (nth 1 loc)) (sz (if (eq rk 'simd) 16 8))
+                   (let* ((slot (nth 1 loc)) (sz (if (eq rk 'simd) (xa-air-ra-vreg-simd-bytes vregs vid) 8))
                           (prev-sz0 (get raw-sizes slot)) (prev-sz (if (null prev-sz0) 0 prev-sz0)))
                      (if (fx> sz prev-sz) (put raw-sizes slot sz) raw-sizes))
                    raw-sizes))
@@ -403,7 +403,7 @@
                    (let ((cur (get buckets loc))) (put buckets loc (cons iv cur)))
                    buckets)))
           (xa-air-ra-chk-ivs-loop
-            (cdr ivs) loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map buckets1 raw-sizes1 errs6))))))
+            (cdr ivs) vregs loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map buckets1 raw-sizes1 errs6))))))
 
 ;; Filters `act` down to intervals still unexpired at `s` (`end >= s`, order unimportant for set-wise checks).
 (def- xa-air-ra-chk-act-live (act (s i64) acc)
@@ -1201,20 +1201,20 @@
                   (cons "loc-vec length mismatch" errs3)
                   (xa-air-ra-chk-loc-vec vregs 0 nv loc-vec loc-map errs3)))
          (chk (xa-air-ra-chk-ivs-loop
-                ivs loc-map target counted-p k-roots n-gc-slots
+                ivs vregs loc-map target counted-p k-roots n-gc-slots
                 saved-root-m saved-raw-m saved-fp-m clob-map (map) (map) errs4))
          (buckets (nth 0 chk))
          (raw-sizes (xa-air-ra-chk-plan-raw-sizes (xa-air-ra-res-save-plan res) (nth 1 chk)))
          (errs5 (nth 2 chk))
          (rstats (if (fx= (map-len raw-sizes) 0) (cons 0 0)
-                   (map-fold (lambda (st _k sz) (if (fx> sz 8) (cons (fx+ (car st) 1) (cdr st)) (cons (car st) (fx+ (cdr st) 1))))
+                   (map-fold (lambda (st _k sz) (if (fx> sz 8) (cons (fx+ (car st) sz) (cdr st)) (cons (car st) (fx+ (cdr st) 1))))
                      (cons 0 0) raw-sizes)))
-         (n16 (car rstats))
+         (simd-bytes (car rstats))
          (n8 (cdr rstats))
-         (eff-align (if (fx> n16 0) (xa-air-ra-max2 16 align) align))
+         (eff-align (if (fx> simd-bytes 0) (xa-air-ra-max2 16 align) align))
          (save-raw-bytes
            (fx* 8 (fx+ (if counted-p 0 k-roots) (fx+ (xa-list-len saved-rawsave) (xa-list-len saved-fpsave)))))
-         (req-raw (xa-air-ra-align-up (fx+ (fx* 16 n16) (fx+ (fx* 8 n8) save-raw-bytes)) eff-align))
+         (req-raw (xa-air-ra-align-up (fx+ simd-bytes (fx+ (fx* 8 n8) save-raw-bytes)) eff-align))
          (hdr-gc-bytes (if counted-p (fx* 8 (fx+ 1 n-gc-slots)) 0))
          (errs6 (if (not (fx= (fxmod raw-bytes eff-align) 0))
                   (cons (cat "raw-bytes not aligned to " (str eff-align)) errs5)

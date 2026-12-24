@@ -145,8 +145,13 @@
          (has-d0 (pairp dsts))
          (d0 (if has-d0 (car dsts) nil))
          (d0-ty (if has-d0 (xa-air-v-param-type d0) "val"))
-         (d0-xloc (if has-d0 (xa-be-x64-vreg-loc (xa-air-v-dst-name d0) loc-map vmap fr) nil)))
+         (d0-xloc (if has-d0 (xa-be-x64-vreg-loc (xa-air-v-dst-name d0) loc-map vmap fr) nil))
+         (p3-res (if (and (or (fx= c0 118) (and (fx= c0 108) (or (fx= c2 102) (fx= c2 105) (fx= c2 98))))
+                          (xa-be-x64-p3-op-p opstr air-fn))
+                   (xa-be-x64-p3-emit-inst ins opstr d0-xloc d0-ty args valtbl air-fn loc-map vmap fr data-map st)
+                   nil)))
     (cond
+      ((not (null p3-res)) p3-res)
       ((fx= c0 99) (xa-be-x64-lower-inst-op-c ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc))
       ((fx= c0 104) (xa-be-x64-lower-inst-op-h ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc))
       ((fx= c0 118) (xa-be-x64-lower-inst-op-v ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc))
@@ -296,6 +301,13 @@
                 (xa-be-x64-load-gpr d0-xloc 11)
                 (xa-be-x64-wrap-reg-width 11 "i32" t)
                 (xa-be-x64-store-gpr d0-xloc 11)))))
+         ((and (xa-air-v-vec-type-p d0-ty) (fx> (xa-be-x64-v-bytes d0-ty) 16) (eq (xa-air-v-op-tag src-op) 'var))
+          (let* ((wb (xa-be-x64-v-bytes d0-ty))
+                 (wt (if (fx>= wb 64) 'zmm 'ymm))
+                 (sloc (xa-be-x64-vreg-loc (xa-air-v-op-arg1 src-op) loc-map vmap fr))
+                 (dl (if (eq (car d0-xloc) 'xmm) (cons wt (cdr d0-xloc)) d0-xloc))
+                 (sl (if (eq (car sloc) 'xmm) (cons wt (cdr sloc)) sloc)))
+            (xa-be-x64-mov-xloc dl sl fr st)))
          (t (xa-be-x64-move-op-to-xloc d0-xloc src-op loc-map vmap fr nil data-map st)))))
     ((equal opstr "l.bswap")
      (let* ((r-d (if (fx>= (xa-be-x64-op-gpr-id d0-xloc) 0) (xa-be-x64-op-gpr-id d0-xloc) 11))
@@ -994,8 +1006,12 @@
                (xa-be-x64-store-xmm d0-xloc tx fr)
                (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp0))))))
       ((xa-be-x64-v-wide-inst-p opstr args d0-ty valtbl)
-       (error (cat "x64 SIMD: wide " (cat opstr (cat " has no lowering for these operands (it needs register-resident vectors and a supported op and lane type): dst "
-                (cat (format-sexp d0-xloc) (cat " args " (format-sexp args))))))))
+       (let ((sp (xa-be-x64-p3-emit-v-wide-spilled opstr args d0-xloc d0-ty valtbl loc-map vmap fr data-map
+                   (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size") st)))
+         (if (not (null sp))
+           sp
+           (error (cat "x64 SIMD: wide " (cat opstr (cat " has no lowering for these operands (it needs register-resident vectors and a supported op and lane type): dst "
+                    (cat (format-sexp d0-xloc) (cat " args " (format-sexp args))))))))))
       ((equal opstr "v.load")
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
               (rem (if has-ty (cdr args) args)))
@@ -1462,7 +1478,7 @@
         ((82 83 85 86 87 88 89 90 91 94 99 100 101 102 108 109 110 112 113 116 117 118 119 123 124 125 129 130 131
           133 152 153 154 155 156 157 161 162 164 165 166 167 168 169 170 172 173 174 175 176 179 180 181 184 185
           192 193 194 195 198 199 200 201 202 203 204 205 206 212 213 214 215 216 249 250 251 252 253 254 255 256
-          257 258 264 265 289 290 293 295 296 297 298 299 300 301 302 303 304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 328 329 330 331 332 333 334 335 336 337 338 341 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 420 447 448 449 450 451 452 453 454) 0)
+          257 258 264 265 289 290 293 295 296 297 298 299 300 301 302 303 304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 328 329 330 331 332 333 334 335 336 337 338 341 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 420 455 456 457 458 459 460 461 462 463 464 465 466 467 468 469 470 471 472 473 474 475 447 448 449 450 451 452 453 454) 0)
         (419 (xa-op419-gpr-mask ins))
         (else -1)))))
 

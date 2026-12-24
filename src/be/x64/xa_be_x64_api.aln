@@ -1382,7 +1382,7 @@
          (has-ctz (if (null fscan-fl) t (not (fx= (fxand fscan-fl 32) 0))))
          (has-store (if (null fscan-fl) t (not (fx= (fxand fscan-fl 64) 0))))
          (has-trunc (if (null fscan-fl) t (not (fx= (fxand fscan-fl 1024) 0))))
-         (ctx0 (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m
+         (ctx0 (vec fn-lbl-map (xa-be-x64-p3-cache-dm air-l-fn loc-map data-map) loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m
                  (if (and (not fast-p) has-lh) (xa-be-x64-ft-align-m (car layout) blks bmap (cdr layout)) (cdr layout))
                  (xa-be-leaf-ut-al-map (xa-air-ra-res-save-plan ra-res) (map))
                  jtbl-blk-m td (if (and (not fast-p) has-ctz) (xa-be-x64-nz-ctz-map air-l-fn) nil) nil nil
@@ -1488,7 +1488,8 @@
                      (and (not se-jmp) (xa-be-x64-fr-frameless-p fr)))
                (cons ir-pk (cdr fx-res))
                (xa-be-x64-share-epilogues ir-pk (cdr fx-res) se-jmp)))
-         (dws (xa-dws-x64-finish-fn (car se) dbg-m fn-lbl air-l-fn loc-map vmap fr (not (eq ir-rcs ir-peep))
+         (se-ir (if (xa-be-x64-p3-fn-needs-vzu-p air-l-fn) (xa-be-x64-p3-insert-vzu (car se) nil) (car se)))
+         (dws (xa-dws-x64-finish-fn se-ir dbg-m fn-lbl air-l-fn loc-map vmap fr (not (eq ir-rcs ir-peep))
                 (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead))) (cdr se))))
     (if (or isr-p leaf-cabi-p has-eh) dws (cons (xa-be-x64-rbp-to-rsp-disp8 (car dws) fr) (cdr dws)))))
 

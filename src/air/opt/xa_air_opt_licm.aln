@@ -438,6 +438,7 @@
                     (xa-air-sbce-wl-inst-pure-p ins) (xa-air-opt-licm-vbcast16-p ins)))
          (op (if (or (stringp dty) vb16) (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "")))
     (if (or (and (not (stringp dty)) (not vb16)) (equal dty "b1") (and (equal dty "ptr") (vec-ref cx 5))
+            (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "fp-ctrl")
             (and fpu-bar (xa-fs-s3-licm-fp-op-p op dty)))
       nil
       (xa-air-opt-licm-cand-op ins dsts dty op cx sel prefix-ok))))

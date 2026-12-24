@@ -154,7 +154,8 @@
          (el (cond
                ((and (fx>= n 6) (xav-mir-extc-elem-p (nth 5 form))) (nth 5 form))
                ((and (fx>= n 7) (xav-mir-extc-elem-p (nth 6 form))) (nth 6 form))
-               ((and (equal arch "a64") (fx>= n 8) (xav-mir-extc-elem-p (nth 7 form))) (nth 7 form))
+               ((and (fx>= n 8) (xav-mir-extc-elem-p (nth 7 form))) (nth 7 form))
+               ((and (equal arch "a64") (fx>= n 9) (xav-mir-extc-elem-p (nth 8 form))) (nth 8 form))
                (t nil))))
     (cond
       ((null el) (values t "" (map)))

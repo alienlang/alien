@@ -2323,7 +2323,11 @@
          (xwf-stk-loop iv j (cdr tk) nh ctl m
            (if (fx= (at r 1) (at bs 10)) ms (xwf-ms-set-glob ms (at r 1) tv))
            (if (or (fx= (at r 1) (at bs 10)) (not (vecp tv))) bs (xwf-bs-add-gwr bs (at r 1) (at tv 5) (at tv 7))))))
-      ((fx= op 65) (xwf-stk-loop iv j (cons (vec h (xwf-pv-const (at r 1) (at r 2))) trk) (fx+ h 1) ctl m ms bs))
+      ((fx= op 65)
+       (let* ((s0 (at r 2))
+              (ro (get m "rel-offs"))
+              (s (if (and (fx>= s0 0) (mapp ro) (has ro s0)) s0 -1)))
+         (xwf-stk-loop iv j (cons (vec h (xwf-pv-const (at r 1) s)) trk) (fx+ h 1) ctl m ms bs)))
       ((or (fx= op 27) (fx= op 28))
        (let* ((p0 (fx- h 3)) (nh (xwf-max base p0)) (tk (xwf-trk-take trk nh (xwf-max p0 base) (fx+ p0 1) nil)))
          (xwf-stk-loop iv j (if (null (car tk)) (cdr tk) (cons (vec nh (car tk)) (cdr tk))) (fx+ nh 1) ctl m ms bs)))
@@ -2737,6 +2741,19 @@
     (let* ((a (xwf-audit-body (car bodies) m pol pr)) (k (at a 4)))
       (xwf-audit-all (cdr bodies) m pol (cons a acc) (at a 5) (if (fx= k 1) (fx+ nc 1) nc) (if (fx= k 2) (fx+ nl 1) nl)))))
 
+;; Collect all `reloc.CODE` offsets into a map before running `xwf-stk-fix` so ordinary 5-byte `i32.const` literals
+;; (e.g. 32-bit float bit masks) are not treated as relocatable address sites unless `reloc.CODE` actually targets them.
+(def- xwf-code-rel-offs ((b u8-vec) (rs list) (cidx i64) (acc any)) -> any
+  (if (null rs)
+    acc
+    (let ((r (car rs)))
+      (if (not (equal (at r 0) "reloc.CODE"))
+        (xwf-code-rel-offs b (cdr rs) cidx acc)
+        (let* ((sr (xwf-u32 b (at r 1) (at r 2)))
+               (cr (if (fx= (car sr) cidx) (xwf-count b (cdr sr) (at r 2) "reloc.CODE") nil)))
+          (xwf-code-rel-offs b (cdr rs) cidx
+            (if (null cr) acc (xwf-reloc-collect b (cdr cr) (at r 2) (car cr) acc))))))))
+
 ;; Full pipeline over decoded context `m`: symbols, data policy, bodies, relocations, recursion, and stack budget.
 (def- xwf-post ((b u8-vec) (m0 any) (pol any)) -> str
   (let* ((obj-p (equal (get pol "kind") "obj"))
@@ -2746,8 +2763,9 @@
          (av (xwf-audit-all (get m3 "bodies") m3 pol nil (map) 0 0))
          (aud (at av 0))
          (ob (xwf-order-bodies (get m3 "bodies") aud m3))
-         (sv (xwf-stk-fix ob m3 (vec (map) (map) 4000000 (map) (map) nil) 0))
-         (m3b (->> m3 (xwf-mput "feeds" (at sv 0)) (xwf-mput "prot" (at av 1)) (xwf-mput "kbase" (at sv 1))))
+         (m3a (put m3 "rel-offs" (if obj-p (xwf-code-rel-offs b (get m3 "relocs") (get m3 "code-idx") (map)) (map))))
+         (sv (xwf-stk-fix ob m3a (vec (map) (map) 4000000 (map) (map) nil) 0))
+         (m3b (->> m3a (xwf-mput "feeds" (at sv 0)) (xwf-mput "prot" (at av 1)) (xwf-mput "kbase" (at sv 1))))
          (m4 (if obj-p (xwf-check-relocs b (reverse (get m3b "relocs")) m3b pol (map)) m3b))
          (need (if obj-p (xwf-need-cover m4) 0))
          (_cov (if (and obj-p (not (fx= need (xwf-mget m4 "covered"))))

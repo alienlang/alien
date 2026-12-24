@@ -430,11 +430,12 @@
     (if (pairp mspec) (cons mspec a0) (xa-obj-wasm-uleb mspec a0))))
 
 ;; Build `target_features` payload (`+mutable-globals`, `+sign-ext`, optional `+simd128`, optional `+multivalue`, optional `+bulk-memory` + `+atomics`).
-(def xa-fs-wasm-tf-rev (has-simd has-mv has-atomics)
-  (let* ((cnt (fx+ 2 (fx+ (if has-simd 1 0) (fx+ (if has-mv 1 0) (if has-atomics 2 0)))))
+(def xa-fs-wasm-tf-rev (has-simd has-mv relaxed-p has-atomics)
+  (let* ((cnt (fx+ (if (and has-simd relaxed-p) 3 2) (fx+ (if has-simd 1 0) (fx+ (if has-mv 1 0) (if has-atomics 2 0)))))
          (r0 (xa-fs-wasm-name-pub "sign-ext" (cons 43 (xa-fs-wasm-name-pub "mutable-globals" (cons 43 (xa-obj-wasm-uleb cnt nil))))))
          (r1 (if has-simd (xa-fs-wasm-name-pub "simd128" (cons 43 r0)) r0))
-         (r2 (if has-mv (xa-fs-wasm-name-pub "multivalue" (cons 43 r1)) r1)))
+         (rr (if (and has-simd relaxed-p) (xa-fs-wasm-name-pub "relaxed-simd" (cons 43 r1)) r1))
+         (r2 (if has-mv (xa-fs-wasm-name-pub "multivalue" (cons 43 rr)) rr)))
     (if has-atomics
       (xa-fs-wasm-name-pub "atomics" (cons 43 (xa-fs-wasm-name-pub "bulk-memory" (cons 43 r2))))
       r2)))

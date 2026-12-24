@@ -1741,28 +1741,7 @@
 
 ;; Constrain the root to five elements plus optional v2 linked-image, AArch64 v2 `(a64-target ...)`, `(syscall-abi ...)`,
 ;; `(extern-c ...)`, and freestanding `"x64-alien-s"`/`"a64-alien-s"` trailing `(fs-elf-manifest-v1 ...)`.
-(def xav-mir-dump-len-ok-p (ri form) -> bool
-  (let ((n (xav-list-len form))
-        (fs-m (and (pairp form) (pairp (cdr form))
-                   (or (equal (nth 1 form) "x64-alien-s") (equal (nth 1 form) "a64-alien-s")))))
-    (or (fx= n 5)
-        (and (fx= n 6)
-             (or (xav-dump-syscall-abi-elem-p (nth 5 form))
-                 (xav-mir-extc-elem-p (nth 5 form)) (and fs-m (pairp ri) (xav-fs-elf-manifest-elem-p (nth 5 form)))
-                 (and (pairp ri) (equal (nth 1 ri) 2)
-                      (or (equal (car ri) "x64")
-                          (and (equal (car ri) "a64") (xav-a64-dump-target-elem-p (nth 5 form)))))))
-        (and (fx= n 7)
-             (or (and (xav-dump-syscall-abi-elem-p (nth 5 form)) (xav-mir-extc-elem-p (nth 6 form)))
-                 (and fs-m (pairp ri) (xav-fs-elf-manifest-elem-p (nth 6 form))
-                      (or (xav-dump-syscall-abi-elem-p (nth 5 form))
-                          (and (equal (car ri) "a64") (equal (nth 1 ri) 2) (xav-a64-dump-target-elem-p (nth 5 form)))))
-                 (and (pairp ri) (equal (car ri) "a64") (equal (nth 1 ri) 2)
-                      (xav-a64-dump-target-elem-p (nth 5 form))
-                      (or (xav-dump-syscall-abi-elem-p (nth 6 form)) (xav-mir-extc-elem-p (nth 6 form))))))
-        (and (pairp ri) (equal (car ri) "a64") (equal (nth 1 ri) 2) (fx= n 8)
-             (xav-a64-dump-target-elem-p (nth 5 form)) (xav-dump-syscall-abi-elem-p (nth 6 form))
-             (xav-mir-extc-elem-p (nth 7 form))))))
+(def xav-mir-dump-len-ok-p (ri form) -> bool (xav-s3-mir-dump-len-ok-p ri form))
 
 ;; Handler entry state `hst` (xav-amir-handler-st) for a delivery from throw state `s` of this function (the state
 ;; before the transfer: a `call rt_unwind_return` step already clobbers rdi's marks): rax takes the F/S marks of the

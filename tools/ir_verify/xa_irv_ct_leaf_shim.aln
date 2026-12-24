@@ -2723,7 +2723,7 @@
       (fx= op 184) (fx= op 185) (and (fx>= op 192) (fx<= op 206)) (and (fx>= op 208) (fx<= op 226))
       (and (fx>= op 239) (fx<= op 242)) (and (fx>= op 249) (fx<= op 260)) (fx= op 262) (fx= op 264) (fx= op 265)
       (and (fx>= op 268) (fx<= op 278)) (and (fx>= op 289) (fx<= op 383)) (fx= op 387)
-      (and (fx>= op 393) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409)) (and (fx>= op 411) (fx<= op 418)) (fx= op 419) (fx= op 420) (and (fx>= op 447) (fx<= op 454))))
+      (and (fx>= op 393) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409)) (and (fx>= op 411) (fx<= op 420)) (and (fx>= op 455) (fx<= op 477)) (and (fx>= op 447) (fx<= op 454))))
 
 ;; True when x86-64 FP/SIMD MIR instruction `ins` is in the strict positive baseline SSE/SSE2/SSSE3 `--allow-fp-simd` allowlist.
 (def xav-amir-x64-fs-sse2-ok-p ((ins list)) -> bool
@@ -2735,36 +2735,51 @@
     ((210 211) (let ((k (if (fx>= (xav-list-len ins) 7) (nth 6 ins) -1))) (and (fixnump k) (or (fx= k 0) (fx= k 1) (and (fx= (car ins) 211) (or (fx= k 9) (fx= k 10)))))))
     (else nil)))
 
-;; Scan one x86-64 MIR instruction list enforcing freestanding `--allow-fp-simd`, `(attrs isr)`, and no FP pools.
-(def- xav-amir-check-fs-fp-insts ((insts list) (fn-name str) (idx i64) (allow-fp bool) (isr-p bool)) -> (? str)
+;; Scan one x86-64 MIR instruction list enforcing freestanding `--allow-fp-simd`, `--allow-isa`, `(attrs isr)`, and no FP pools.
+(def- xav-amir-check-fs-fp-insts-s3 ((insts list) (fn-name str) (idx i64) (allow-fp bool) (isr-p bool) (fn-isas list) (allow-isa-m xai-str-set)) -> (? str)
   (if (not (pairp insts)) nil
     (let* ((ins (car insts)) (op (if (and (pairp ins) (fixnump (car ins))) (car ins) -1)))
       (cond
+        ((or (fx< op 0) (fx> op 477) (fx< (xav-list-len ins) 1)) (cat fn-name "@" (str idx) ": malformed x86-64 MIR instruction"))
         ((and (or (fx= op 15) (fx= op 16)) (pairp (cdr ins)) (pairp (cddr ins)) (xav-fs-fp-pool-lbl-p (nth 2 ins)))
          (cat fn-name "@" (str idx) ": forbidden FP constant-pool label reference in freestanding/Alien-S MIR: " (str (nth 2 ins))))
-        ((not (xav-amir-x64-fp-op-p op)) (xav-amir-check-fs-fp-insts (cdr insts) fn-name (fx+ idx 1) allow-fp isr-p))
+        ((not (xav-amir-x64-fp-op-p op)) (xav-amir-check-fs-fp-insts-s3 (cdr insts) fn-name (fx+ idx 1) allow-fp isr-p fn-isas allow-isa-m))
         (isr-p (cat fn-name "@" (str idx) ": forbidden FP/SIMD instruction in (attrs isr) function: " (str op)))
         ((not allow-fp) (cat fn-name "@" (str idx) ": forbidden FP/SIMD instruction in freestanding/Alien-S MIR without --allow-fp-simd: " (str op)))
-        ((not (xav-amir-x64-fs-sse2-ok-p ins)) (cat fn-name "@" (str idx) ": disallowed non-baseline/rodata FP/SIMD instruction under --allow-fp-simd: " (str op)))
-        (t (xav-amir-check-fs-fp-insts (cdr insts) fn-name (fx+ idx 1) allow-fp isr-p))))))
+        ((and (not (xav-amir-x64-fs-sse2-ok-p ins)) (not (xav-s3-x64-fp-ins-ok-p ins fn-isas allow-isa-m)))
+         (cat fn-name "@" (str idx) ": disallowed non-baseline/rodata FP/SIMD instruction under --allow-fp-simd: " (str op)))
+        (t (xav-amir-check-fs-fp-insts-s3 (cdr insts) fn-name (fx+ idx 1) allow-fp isr-p fn-isas allow-isa-m))))))
 
-;; Pass 1 of x86-64 freestanding FP/SIMD audit: validate direct ops/pools and collect `'isr` function set in O(V+I).
-(def- xav-amir-check-fs-fp-pass1 ((mir-fns list) (allow-fp bool) (isr-set xai-str-set)) -> (values (? str) xai-str-set)
+;; Reject a malformed function name or an unknown mode tag in x86-64 MIR function `f` (named `fnm`).
+(def- xav-amir-fs-mode-err ((f list) (fnm str)) -> (? str)
+  (cond
+    ((not (or (stringp (car f)) (symbolp (car f)))) (cat fnm ": malformed AIR MIR function name"))
+    ((not (or (null (nth 3 f)) (eq (nth 3 f) t) (eq (nth 3 f) 'isr)))
+     (cat fnm ": invalid AIR MIR function mode tag (expected t, nil, or isr): " (str (nth 3 f))))
+    (t nil)))
+
+;; Check every mode tag before the operand passes, which pick their policy from it.
+(def xav-amir-check-fs-modes ((mir-fns list)) -> (? str)
+  (if (not (pairp mir-fns)) nil
+    (let* ((f (car mir-fns)) (e (if (and (pairp f) (fx>= (xav-list-len f) 5)) (xav-amir-fs-mode-err f (str (car f))) nil)))
+      (if (null e) (xav-amir-check-fs-modes (cdr mir-fns)) e))))
+
+;; Pass 1 of x86-64 freestanding FP/SIMD + per-leaf ISA audit: validate direct ops/pools and collect `'isr` function set in O(V+I).
+(def- xav-amir-check-fs-fp-pass1-s3 ((mir-fns list) (allow-fp bool) (fi-m map) (allow-isa-m xai-str-set) (isr-set xai-str-set)) -> (values (? str) xai-str-set)
   (if (not (pairp mir-fns)) (values nil isr-set)
     (let* ((f (car mir-fns)) (ok-f (and (pairp f) (fx>= (xav-list-len f) 5) (pairp (nth 4 f))))
+           (fnm (if ok-f (str (car f)) ""))
+           (fn-isas (if (and ok-f (has fi-m fnm)) (get fi-m fnm) nil))
            (e (if ok-f
-                (cond
-                  ((not (or (stringp (car f)) (symbolp (car f)))) (cat (str (car f)) ": malformed AIR MIR function name"))
-                  ((not (or (null (nth 3 f)) (eq (nth 3 f) t) (eq (nth 3 f) 'isr)))
-                   (cat (str (car f)) ": invalid AIR MIR function mode tag (expected t, nil, or isr): " (str (nth 3 f))))
-                  (t (xav-amir-check-fs-fp-insts (nth 4 f) (str (car f)) 0 allow-fp (eq (nth 3 f) 'isr))))
+                (or (xav-amir-fs-mode-err f fnm)
+                    (xav-amir-check-fs-fp-insts-s3 (nth 4 f) fnm 0 allow-fp (eq (nth 3 f) 'isr) fn-isas allow-isa-m))
                 nil)))
       (if (not (null e)) (values e isr-set)
-        (xav-amir-check-fs-fp-pass1 (cdr mir-fns) allow-fp (if (and ok-f (eq (nth 3 f) 'isr)) (put isr-set (str (car f)) t) isr-set))))))
+        (xav-amir-check-fs-fp-pass1-s3 (cdr mir-fns) allow-fp fi-m allow-isa-m (if (and ok-f (eq (nth 3 f) 'isr)) (put isr-set fnm t) isr-set))))))
 
-;; Scan all x86-64 MIR functions in a freestanding/Alien-S dump enforcing `--allow-fp-simd`, no FP pools, and closed ISR reachability.
-(def xav-amir-check-fs-fp-fns ((mir-fns list) (allow-fp bool)) -> (? str)
-  (bind (e isr-set) (xav-amir-check-fs-fp-pass1 mir-fns allow-fp (map))
+;; Scan all x86-64 MIR functions in a freestanding/Alien-S dump enforcing `--allow-fp-simd`, `--allow-isa`, no FP pools, and closed ISR reachability.
+(def xav-amir-check-fs-fp-fns-s3 ((mir-fns list) (allow-fp bool) (fi-m map) (allow-isa-m xai-str-set)) -> (? str)
+  (bind (e isr-set) (xav-amir-check-fs-fp-pass1-s3 mir-fns allow-fp fi-m allow-isa-m (map))
     (cond ((not (null e)) e) ((fx= (map-len isr-set) 0) nil) (t (xav-amir-check-isr-graph mir-fns isr-set)))))
 
 ;; Collect local `(0 L)` keys of one x86-64 MIR function in O(I).
@@ -2784,7 +2799,7 @@
   (if (fx> cur hi) t
     (let* ((p (at imap cur)) (op (if (and (pairp p) (fixnump (car p))) (car p) -1))
            (n (if (fx>= op 0) (xav-list-len p) -1))
-           (ok (and (fx>= op 0) (fx<= op 454) (fx>= n 1)
+           (ok (and (fx>= op 0) (fx<= op 477) (fx>= n 1)
                     (cond
                       ((or (fx= op 44) (fx= op 42)) (and (fx= n 4) (xav-amir-all-fixnums-p (cdr p))))
                       ((fx= op 15) (and (fx>= n 3) (fixnump (nth 1 p)) (stringp (nth 2 p))))
@@ -2856,9 +2871,12 @@
          (m420 (list (list "fs_w4k_420" 0 16 t '((0 "fs_w4k_420") (420 0 "xbx_f32k_0" 0) (21)))))
          (mi419 (list (list "isr_w4k_419" 0 16 'isr '((0 "isr_w4k_419") (419 0 1 7 -1 0 0 0) (21)))))
          (mi420 (list (list "isr_w4k_420" 0 16 'isr '((0 "isr_w4k_420") (420 0 "xbx_f32k_0" 0) (21)))))
-         (e1 (xav-amir-check-fs-fp-fns m419 nil)) (e2 (xav-amir-check-fs-fp-fns m419 t))
-         (e3 (xav-amir-check-fs-fp-fns m420 nil)) (e4 (xav-amir-check-fs-fp-fns m420 t))
-         (e5 (xav-amir-check-fs-fp-fns mi419 t)) (e6 (xav-amir-check-fs-fp-fns mi420 t)))
+         (e1 (xav-amir-check-fs-fp-fns-s3 m419 nil (map) (map))) (e2 (xav-amir-check-fs-fp-fns-s3 m419 t (map) (map)))
+         (e3 (xav-amir-check-fs-fp-fns-s3 m420 nil (map) (map))) (e4 (xav-amir-check-fs-fp-fns-s3 m420 t (map) (map)))
+         (e5 (xav-amir-check-fs-fp-fns-s3 mi419 t (map) (map))) (e6 (xav-amir-check-fs-fp-fns-s3 mi420 t (map) (map)))
+         (ai (put (put (map) "avx2" t) "fma" t)) (mk (lambda ((k i64)) -> list (list (list "fs_w4k_419" 0 16 t (list '(0 "fs_w4k_419") (list 419 0 1 7 -1 0 0 k) '(21))))))
+         (fi2 (put (map) "fs_w4k_419" '("avx2"))) (fi3 (put (map) "fs_w4k_419" '("avx2" "fma")))
+         (e7 (xav-amir-check-fs-fp-fns-s3 (mk 6) t fi2 ai)))
     (and (xcb-avx2-all-fail-p c0 st-sec (list (list 419 8 1 2 -1 0 0 0) (list 419 8 1 2 -1 0 0 9)) 80 0 "floating-point MIR opcode 419")
          (xcb-avx2-all-fail-p c0 st-pub (list (list 419 8 1 0 -1 0 0 0) (list 419 8 1 2 -1 0 0 6)) 82 0 "secret")
          (xcb-avx2-all-fail-p c0 st-pub bad419 84 3 "invalid vex-ym-op operand in op 419")
@@ -2868,7 +2886,10 @@
          (stringp e3) (fx>= (string-find e3 "forbidden FP/SIMD" 0) 0)
          (stringp e4) (fx>= (string-find e4 "disallowed non-baseline" 0) 0)
          (stringp e5) (fx>= (string-find e5 "attrs isr" 0) 0)
-         (stringp e6) (fx>= (string-find e6 "attrs isr" 0) 0))))
+         (stringp e6) (fx>= (string-find e6 "attrs isr" 0) 0)
+         ;; Under `(attrs (isa avx2))` op 419 is legal, but its FMA3 kinds also need `fma`
+         (null (xav-amir-check-fs-fp-fns-s3 (mk 0) t fi2 ai)) (null (xav-amir-check-fs-fp-fns-s3 (mk 6) t fi3 ai))
+         (stringp e7) (fx>= (string-find e7 "disallowed non-baseline" 0) 0))))
 
 ;; Pass 2 of x86-64 freestanding FP/SIMD audit: prove every `'isr` function only transfers to verified `'isr` targets in O(V+I+T).
 (def xav-amir-check-isr-graph ((mir-fns list) (isr-set xai-str-set)) -> (? str)

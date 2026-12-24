@@ -2580,10 +2580,11 @@
              (cat fn-name "@" (str i) ": raw Alien-S forbids SIB access through rbp/rsp"))
             ((and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (fx= base 5) (fx> (fx+ disp w) 16))
              (cat fn-name "@" (str i) ": forbidden write to caller frame / incoming Tier-2 slot"))
-            ((and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (fx= base 4)
+            ;; Depth 3 is a CFG-unreachable block, not a live unknown depth (2) or unframed entry (1).
+            ((and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (fx= base 4) (not (fx= sp-fp 3))
                   (or (fx> sp-fp 0) (fx> (fx+ (fx+ sp-fp disp) w) 16)))
              (cat fn-name "@" (str i) ": forbidden rsp-relative write to caller frame"))
-            ((and (or (fx= mk 1) (fx= mk 2)) (fx= base 4)
+            ((and (or (fx= mk 1) (fx= mk 2)) (fx= base 4) (not (fx= sp-fp 3))
                   (or (fx> sp-fp 0) (fx> (fx+ (fx+ sp-fp disp) w) 16)))
              (cat fn-name "@" (str i) ": raw Alien-S forbids rsp-relative load reaching caller frame"))
             ((and (or (fx= mk 1) (fx= mk 2)) (fx= base 5) (fx> (fx+ disp w) 16))
@@ -2873,7 +2874,7 @@
                            ((and (fx> out-b 0) (fx< tot-b out-b))
                             (values nil (cat fn-name ": frame size (" (str tot-b) ") smaller than Tier-2 OUT-BYTES (" (str out-b) ")")))
                            (t
-                            (bind (ok-st err-st) (xav-t2-check-no-stray-out-stores arch fn-name imap 0 n out-b used)
+                            (bind (ok-st err-st) (xav-t2-check-no-stray-out-stores arch fn-name imap n out-b used sp-at)
                               (if (not ok-st)
                                 (values nil err-st)
                                 (xav-raw-s-t2-pass2 arch (cdr recs) min-m cls-m v2-p))))))))))))))))))

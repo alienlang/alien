@@ -2448,7 +2448,7 @@
         (values nil msg nf ni)
         (xav-amir-verify-fns-loop (cdr fents) fn-entries rt-tbls code-lbls (fx+ nf 1) (fx+ ni cnt))))))
 
-;; Fused shape (`0..454` opcode list) and label pre-pass over `insts` of `fname`, collecting code labels, owners, dupes, and `ll`.
+;; Fused shape (`0..477` opcode list) and label pre-pass over `insts` of `fname`, collecting code labels, owners, dupes, and `ll`.
 ;; Returns `(values shape-err code-lbls owners dup-err ll)` without crashing on malformed instruction streams.
 (def- xav-amir-pre-insts (insts (idx i64) (fname str) (code-lbls xai-str-set) (owners xai-str-str-map) dup-err
                           (ll xai-str-set))
@@ -2459,8 +2459,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 454)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..454): "
+         ((not (and (fx> alen 0) (fixnump (car ins)) (fx>= (car ins) 0) (fx<= (car ins) 477)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..477): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))
@@ -2553,7 +2553,7 @@
        (values ok msg nf 0 0)))
     ((and (pairp (xav-mir-dump-root-of form "x64")) (fx= (xav-list-len form) 6)
           (not (xav-dump-syscall-abi-elem-p (nth 5 form)))
-          (not (xav-fs-elf-manifest-elem-p (nth 5 form))) (not (xav-mir-extc-elem-p (nth 5 form))))
+          (not (xav-fs-elf-manifest-elem-p (nth 5 form))) (not (xav-mir-extc-elem-p (nth 5 form))) (not (xav-s3-meta-elem-p (nth 5 form))))
      (values nil "rt-air-v1 requires linked-image verification with --image" 0 0 0))
     ((pairp (xav-mir-dump-root-of form "x64"))
      (bind (hw-err form hw-set fx-callees) (xav-amir-prep-hw-isr-form form rt-tbls)
@@ -2584,6 +2584,8 @@
                            (need-sys-opt (or is-x64-s
                                              (and (not (xav-rt-image-fpx-p rt-tbls))
                                                   (not (or (equal mode "neg") (equal mode "v1pol"))))))
+                           (allow-isa-m (xav-rt-allow-isa-map rt-tbls))
+                           (fs-p (and strict-p (or (xav-rt-fs-target-p rt-tbls) is-x64-s (xav-rt-allow-fp-simd-p rt-tbls))))
                            (is-raw-s (and (not (null mir-fns)) (null dup-err)
                                           (xav-amir-raw-alien-s-dump-p mode hmod lmod mir-fns llmaps fn-entries code-lbls rt-tbls)))
                            (allow-ext-s (and is-raw-s (xav-rt-allow-extern-c-p rt-tbls)))
@@ -2597,15 +2599,20 @@
                                (d4a-err (or (if (not ec-ok) ec-err nil)
                                             (if (and (not strict-p) (or (not (null hmod)) (not (null lmod)))) (xav-amir-check-unpriv-d4a-fns mir-fns) nil)
                                             (if (and strict-p (or (xav-rt-fs-target-p rt-tbls) (equal (str mode) "x64-alien-s") (xav-rt-allow-fp-simd-p rt-tbls)))
-                                              (xav-amir-check-fs-fp-fns mir-fns (xav-rt-allow-fp-simd-p rt-tbls)) nil)
+                                              (xav-amir-check-fs-modes mir-fns) nil)
                                             (xav-extc-check-mod-fns "x64" mir-fns extc-set (xav-rt-allow-fp-simd-p rt-tbls) allow-ext-s))))
                       (if (not (null d4a-err))
                         (values nil (cat "[" (str mode) " MIR] " d4a-err) (fx+ nf-h nf-l) 0 0)
-                      (bind (b-err fn-amasks fn-mvmin icache env-callers env-roots env-ext)
+                      (bind (bounds-err fn-amasks fn-mvmin icache env-callers env-roots env-ext)
                         (if (or (null mir-fns) (not (null dup-err)))
                           (values nil (map) (map) (map) (map) (map) (map))
                           (xav-amir-compute-interproc mir-fns llmaps (list fn-entries code-lbls strict-p bopts)))
-                       (let* ((fn-mvmin1 (if (and (not (null mir-fns)) (null dup-err) (null b-err))
+                       ;; Do not interpret untrusted registers or offsets before the operand bounds pass.
+                       (let* ((b-err (or bounds-err dup-err
+                                       (if fs-p
+                                         (bind (e-s3 fi-m) (xav-s3-verify-x64-mod-ex form mir-fns allow-isa-m (xav-rt-allow-priv-isa-p rt-tbls))
+                                           (or e-s3 (xav-amir-check-fs-fp-fns-s3 mir-fns (xav-rt-allow-fp-simd-p rt-tbls) fi-m allow-isa-m))) nil)))
+                              (fn-mvmin1 (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                            (xav-t2-seed-raw-mv-mvmin (nth 4 form) lmod fn-mvmin icache)
                                            fn-mvmin))
                               (mir-nhr (if (and (not (null mir-fns)) (null dup-err) (null b-err))
@@ -2655,8 +2662,9 @@
                                                  (xav-amir-mir-fail-msg mir-fns fn-entries tbls code-lbls form lmod (str mode) msg-m (xav-rt-allow-fp-simd-p rt-tbls)))
                                            (fx+ nf-h nf-l) m-fns m-insts)
                             (let ((ferr (if (or (null mir-fns) (xav-bopts-fpx-p bopts)) nil
-                                          (xav-amir-fpx-guard-fns-ex mir-fns
+                                          (xav-amir-fpx-guard-fns-ex mir-fns (fxor
                                             (fxor (if (and (xav-rt-raw-s-p tbls) (xav-rt-allow-crc32-p rt-tbls)) 32 0)
+                                                  (if (and (xav-rt-raw-s-p tbls) (fx> (map-len allow-isa-m) 0)) 15 0))
                                                   (if (and (xav-rt-raw-s-p tbls) (xav-rt-allow-fp-simd-p rt-tbls)) 4 0))))))
                               (if (not (null ferr))
                                 (values nil (cat "[" (str mode) " MIR] " ferr) (fx+ nf-h nf-l) m-fns m-insts)

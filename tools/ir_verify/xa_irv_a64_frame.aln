@@ -641,7 +641,7 @@
              (bind (is-st base lo hi) (xav-a64-store-span ins)
                (cond
                  ((not is-st) "")
-                 ((and (fx>= base 0) (fx< base 31) (not (fx= (fxand sa-all (xav-bit base)) 0)))
+                 ((and (fx>= base 0) (fx< base 31) (not (fx= (fxand sa-all (xav-bit base)) 0)) (not (xav-s3-a64-prof-store-p ins fn-name (at ctx 3) idx)))
                   (cat fn-name "@" (str idx) ": forbidden store through static code/data label address x" (str base)))
                  (t
                   (let* ((e-esc0 (xav-a64-check-ptr-escape ins st base lo fn-name idx ctx))
@@ -872,7 +872,7 @@
        (let ((allow-priv (and (fx> (vec-len ctx) 11) (not (null (at ctx 11)))))
              (el1-ok (and (fx> (vec-len ctx) 20) (not (null (at ctx 20))))))
          (cond
-           ((and strict-p (or (not allow-priv) (not (xav-a64-fs-priv-op-p op el1-ok))))
+           ((and strict-p (not (xav-s3-a64-sysreg-ok-p ins fn-name ctx)) (or (not allow-priv) (not (xav-a64-fs-priv-op-p op el1-ok))))
             (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str op)))
            ((and (eq op 'dc-ivac) (xav-a64-frame-addr-reg-p (xav-i1 ins) st))
             (cat fn-name "@" (str idx) ": forbidden dc-ivac from frame/stack/TC/unknown pointer x" (str (xav-i1 ins))))

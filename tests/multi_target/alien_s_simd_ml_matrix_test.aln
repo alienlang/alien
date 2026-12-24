@@ -1,0 +1,521 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s_simd_ml_matrix_test.aln
+;;; Generated op x ISA x `with-fp-ctrl` differential matrix for Typed Alien-S wide/ML SIMD:
+;;;   1. Every lane op is compiled for the baseline and for each (often partial) ISA tag set, plain and inside
+;;;      `with-fp-ctrl`, then run on the live CPU or under qemu-aarch64. All ISA variants must agree bit for bit in
+;;;      all 16 modes, so hardware VNNI/F16C/BF16/FMA act as the oracle for the inline fallbacks.
+;;;   2. Target-independent ops hash to the same value on x86-64, AArch64, and Wasm32.
+;;;   3. Each op also runs with 18 other v256/v512 values live around it, which must survive untouched.
+;;;   4. Leaves with more live v256/v512 values than vector registers (straight-line, loop-carried, and live across
+;;;      `call-leaf`), and leaves with every GPR live around nested `with-fp-ctrl` scopes, match C references.
+
+(import sh :as sh)
+(import str :as s)
+
+;; One matrix row: leaf name, lane type, vector width, expression, usable inside `with-fp-ctrl`, same bits on every target.
+(struct MxOp (name str) (lane str) (w i64) (expr str) (scoped bool) (portable bool))
+
+;; Assert `ok` and print `[PASS]` or abort with `[FAIL]`.
+(def- mx-check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Run command expecting exit code 0, returning combined stdout+stderr.
+(def- mx-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (mx-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Resolve repo-relative binary with optional env override.
+(def- mx-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; First executable among PATH `name`, `$HOME/bin/name`, and rustup's bundled `gcc-ld/name`, or "".
+(def- mx-tool ((name str)) -> str (!fs-ro !exec)
+  (let* ((w (sh/which name)) (home (sh/getenv-or "HOME" "/nonexistent"))
+         (hb (sh/path-join home (cat "bin/" name)))
+         (rl (sh/path-join home (cat ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/" name))))
+    (cond ((and (stringp w) (sh/exec-p w)) w) ((sh/exec-p hb) hb) ((sh/exec-p rl) rl) (t ""))))
+
+(def- mx-reps-loop ((i i64) (f (fn (i64) str)) (acc (list str))) -> str
+  (if (fx< i 0) (bytes-concat acc) (mx-reps-loop (fx- i 1) f (cons (f i) acc))))
+
+;; Concatenate `(f 0) ... (f (n-1))`.
+(def- mx-reps ((n i64) (f (fn (i64) str))) -> str (mx-reps-loop (fx- n 1) f nil))
+
+(def- (mx-map-loop a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+  (if (null xs) (reverse acc) (mx-map-loop f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Map `f` over `xs` in order.
+(def- (mx-map a b) ((f (fn (a) b)) (xs (list a))) -> (list b) (mx-map-loop f xs nil))
+
+;;; ============================================================================
+;;; 1. Operation Table
+;;; ============================================================================
+
+;; Input block offsets: raw bytes, 7-bit bytes, small f32, small f64, wild f32, wild bf16, raw f16, shift counts.
+(def- mx-off-i7 () -> i64 256)
+(def- mx-off-f () -> i64 320)
+(def- mx-off-d () -> i64 512)
+(def- mx-off-fw () -> i64 704)
+(def- mx-off-bw () -> i64 768)
+(def- mx-off-hw () -> i64 896)
+(def- mx-off-sc () -> i64 912)
+
+;; Lane count of `ln` in a `w`-bit vector.
+(def- mx-lanes ((w i64) (ln str)) -> i64
+  (/ w (cond ((equal ln "f64") 64) ((equal ln "u8") 8) ((equal ln "u16") 16) (t 32))))
+
+;; Shape prefix such as `v256-f32x8-`.
+(def- mx-sh ((w i64) (ln str)) -> str (cat "v" (str w) "-" ln "x" (str (mx-lanes w ln)) "-"))
+
+;; Load the `k`-th `w`-bit `ln` operand of the block at byte offset `base`.
+(def- mx-ld ((w i64) (ln str) (base i64) (k i64)) -> str
+  (let ((off (str (fx+ base (fx* k (/ w 8))))))
+    (if (and (fx= w 128) (equal ln "u8")) (cat "(load-v128 a " off ")") (cat "(load-v" (str w) "-" ln " a " off ")"))))
+
+;; Well-behaved operand `k` for lane type `ln`.
+(def- mx-in ((w i64) (ln str) (k i64)) -> str
+  (mx-ld w ln (cond ((equal ln "f32") (mx-off-f)) ((equal ln "f64") (mx-off-d)) (t 0)) k))
+
+;; Rows for the binary ops `names` on shape `w`/`ln`.
+(def- mx-bins ((names (list str)) (w i64) (ln str)) -> (list MxOp)
+  (mx-map (lambda ((nm str)) -> MxOp
+              (make-mxop (cat (s/replace-all nm "-" "_") "_" (str w) ln) ln w
+                (cat "(" (mx-sh w ln) nm " " (mx-in w ln 0) " " (mx-in w ln 1) ")") t t))
+    names))
+
+;; Rows shared by both float lane types: relaxed-madd, lane extract, horizontal sum, and scalar/literal splats.
+(def- mx-floats ((w i64) (ln str)) -> (list MxOp)
+  (let ((sh (mx-sh w ln)) (nm (cat "_" (str w) ln)) (sp (cat "(v" (str w) "-splat-" ln " "))
+        (x (mx-in w ln 0)) (y (mx-in w ln 1)))
+    (list
+      (make-mxop (cat "rmadd" nm) ln w (cat "(" sh "relaxed-madd " x " " y " " (mx-in w ln 2) ")") nil t)
+      (make-mxop (cat "ext" nm) ln w
+        (cat sp "(" ln "+ (" sh "extract " x " " (str (fx- (mx-lanes w ln) 1)) ") (" sh "extract " y " 0)))") t t)
+      (make-mxop (cat "hsum" nm) ln w (cat "(" sh "add " x " " sp "(" sh "hsum " y ")))") t t)
+      (make-mxop (cat "splat" nm) ln w (cat "(" sh "mul " x " " sp "1.5))") t t))))
+
+;; Rows for `i32` lanes: extract, splats, immediate shifts (128/256-bit), and the four 8-bit dot products.
+(def- mx-ints ((w i64)) -> (list MxOp)
+  (let* ((ws (str w)) (sh (mx-sh w "i32")) (nm (cat "_" ws "i32")) (sp (cat "(v" ws "-splat-i32 "))
+         (x (mx-in w "i32" 0)) (y (mx-in w "i32" 1))
+         (dot (lambda ((op str) (b str)) -> MxOp
+                (make-mxop (cat (s/replace-all op "-" "_") "_" ws) "i32" w
+                  (cat "(v" ws "-" op " " x " " (mx-ld w "u8" 64 0) " " b ")") t t)))
+         (imm (lambda ((op str)) -> MxOp (make-mxop (cat op "i" nm) "i32" w (cat "(" sh op "-imm " x " 7)") t t)))
+         (var (lambda ((op str)) -> MxOp
+                (make-mxop (cat op "v" nm) "i32" w (cat "(" sh op " " x " " (mx-ld w "i32" (mx-off-sc) 0) ")") t t))))
+    (append
+      (list
+        (make-mxop (cat "ext" nm) "i32" w (cat sp "(+ (" sh "extract " x " " (str (fx- (mx-lanes w "i32") 1)) ") (" sh "extract " y " 1)))") t t)
+        (make-mxop (cat "splat" nm) "i32" w (cat "(" sh "xor " x " " sp "(load-u32 a 5)))") t t)
+        (make-mxop (cat "splatk" nm) "i32" w (cat "(" sh "add " x " " sp "77))") t t)
+        (dot "sdot-i8" (mx-ld w "u8" 128 0)) (dot "udot-u8" (mx-ld w "u8" 128 0)) (dot "usdot-u8i8" (mx-ld w "u8" 128 0))
+        (dot "relaxed-sdot-i8i7" (mx-ld w "u8" (mx-off-i7) 0)))
+      (if (fx= w 512) nil (list (imm "shl") (imm "shr") (imm "sar") (var "shl") (var "shr") (var "sar"))))))
+
+;; Rows for one vector width.
+(def- mx-width ((w i64)) -> (list MxOp)
+  (let ((ws (str w)) (ar '("add" "sub" "mul" "min" "max")) (bits '("and" "or" "xor")))
+    (append (mx-bins ar w "f32")
+      (append (mx-floats w "f32")
+        (append (mx-bins ar w "f64")
+          (append (mx-floats w "f64")
+            (append (mx-bins ar w "i32")
+              (append (mx-bins bits w "i32")
+                (append (mx-ints w)
+                  (append
+                    (if (fx= w 128) nil
+                      (append (mx-bins '("add-sat" "sub-sat" "min" "max" "and" "or" "xor") w "u8")
+                        (list
+                          (make-mxop (cat "splat_" ws "u8") "u8" w (cat "(" (mx-sh w "u8") "xor " (mx-in w "u8" 0) " (v" ws "-splat-u8 (at a 5)))") t t)
+                          (make-mxop (cat "splatk_" ws "u8") "u8" w (cat "(" (mx-sh w "u8") "min " (mx-in w "u8" 0) " (v" ws "-splat-u8 77))") t t))))
+                    (list
+                      (make-mxop (cat "bf16dot_" ws) "f32" w
+                        (cat "(v" ws "-bf16-dot " (mx-ld w "f32" (mx-off-fw) 0) " " (mx-ld w "u16" (mx-off-bw) 0) " " (mx-ld w "u8" (mx-off-bw) 1) ")") t nil))))))))))))
+
+;; Rows for the f16/bf16 vector and scalar conversions.
+(def- mx-cvts () -> (list MxOp)
+  (let ((f4 (mx-ld 128 "f32" (mx-off-fw) 0)) (f8 (mx-ld 256 "f32" (mx-off-fw) 0)) (h (mx-ld 128 "u16" (mx-off-hw) 0)))
+    (list
+      (make-mxop "f16w4" "f32" 128 (cat "(v128-f16x4->f32x4 " h ")") t t)
+      (make-mxop "f16w8" "f32" 256 (cat "(v256-f16x8->f32x8 " h ")") t t)
+      (make-mxop "f16n4" "u16" 128 (cat "(v128-f32x4->f16x4 " f4 ")") t t)
+      (make-mxop "f16n8" "u16" 128 (cat "(v256-f32x8->f16x8 " f8 ")") t t)
+      (make-mxop "bf16n4" "u16" 128 (cat "(v128-f32x4->bf16x4 " f4 ")") t nil)
+      (make-mxop "bf16n8" "u16" 128 (cat "(v256-f32x8->bf16x8 " f8 ")") t nil)
+      (make-mxop "f16s" "i32" 128 "(v128-splat-i32 (f32->f16-bits (bits->f32 (load-u32 a 704))))" t t)
+      (make-mxop "bf16s" "i32" 128 "(v128-splat-i32 (f32->bf16-bits-rne (bits->f32 (load-u32 a 704))))" t nil)
+      (make-mxop "f16ws" "i32" 128 "(v128-splat-i32 (f32->bits (f16-bits->f32 (load-u16 a 896))))" t t)
+      (make-mxop "bf16ws" "i32" 128 "(v128-splat-i32 (f32->bits (bf16-bits->f32 (load-u16 a 768))))" t t))))
+
+(def- mx-ops () -> (list MxOp)
+  (append (mx-width 128) (append (mx-width 256) (append (mx-width 512) (mx-cvts)))))
+
+;;; ============================================================================
+;;; 2. Alien-S Source & C Table Generation
+;;; ============================================================================
+
+;; Tag sets per architecture. Partial AVX-512 sets check that no lowering leans on an undeclared feature.
+(def- mx-isas ((x64 bool)) -> (list str)
+  (if x64
+    (list "" "sse4.1" "avx2" "fma" "f16c" "avx2 fma" "avx2 f16c" "avx512f" "avx512bw" "avx512vnni avx512vl" "avx512bf16 avx512vl"
+      "avx2 avx512f" "avx512f avx512bw" "avx512f avx512dq" "avx512f avx512vnni" "avx512f avx512bf16" "avx2 avx512bf16 avx512vl"
+      "avx2 fma f16c avx512f avx512bw avx512dq avx512vl avx512vnni avx512bf16")
+    (list "" "neon-dotprod" "neon-i8mm" "neon-bf16" "neon-fp16" "neon-dotprod neon-fp16 neon-i8mm neon-bf16")))
+
+(def- mx-attr ((isa str)) -> str (if (equal isa "") "" (cat " (attrs (isa " isa "))")))
+
+;; One matrix leaf: evaluate `op` under tag set number `k`, inside `with-fp-ctrl` when `scoped`.
+(def- mx-leaf ((op MxOp) (isa str) (k i64) (scoped bool)) -> str
+  (let* ((w (mxop-w op)) (ln (mxop-lane op))
+         (put (cat "(" (if (and (fx= w 128) (equal ln "u8")) "put-v128!" (cat "put-v" (str w) "-" ln "!")) " o 0 " (mxop-expr op) ")")))
+    (cat "(def " (if scoped "m_" "p_") (mxop-name op) "_" (str k)
+      " ((mode i64) (a (slice u8)) (o (slice u8 mut))) -> i64" (mx-attr isa) "\n  "
+      (if scoped (cat "(with-fp-ctrl mode " put ")") put) " (return 0))\n")))
+
+;; All matrix leaves for `isas`.
+;; Matrix leaf evaluating `op` twice while 18 other vectors of the widest native width stay live, then folding them
+;; into the 64 bytes at `o + 64`: any lowering that leaks a borrowed register or a partial lane shows up there.
+(def- mx-live-leaf ((op MxOp) (isa str) (k i64)) -> str
+  (let* ((w (mxop-w op)) (ln (mxop-lane op)) (vw (if (s/contains isa "avx512f") 512 256)) (vs (str vw)) (n 18)
+         (put (if (and (fx= w 128) (equal ln "u8")) "put-v128!" (cat "put-v" (str w) "-" ln "!"))) (sh (mx-sh vw "i32"))
+         (out (lambda ((pre str)) -> str
+                (cat "(put-v" vs "-i32! o 64 " pre (mx-reps (fx- n 1) (lambda ((i i64)) -> str (cat "(" sh "add ")))
+                  "(" sh "mul y0 y1)" (mx-reps (fx- n 1) (lambda ((i i64)) -> str (cat " (" sh "xor y" (str i) " y" (str (fx+ i 1)) "))"))) ")\n"))))
+    (cat "(def q_" (mxop-name op) "_" (str k) " ((mode i64) (a (slice u8)) (o (slice u8 mut))) -> i64" (mx-attr isa) "\n  (let* ("
+      (mx-reps n (lambda ((i i64)) -> str (cat "(y" (str i) " v" vs " (load-v" vs "-i32 a " (str (fx* i 24)) ")) "))) ")\n    ("
+      put " o 0 " (mxop-expr op) ")\n    " (out "") "    (" put " o 0 " (mxop-expr op) ")\n    " (out "") "    (return 0)))\n")))
+
+(def- mx-matrix-src ((ops (list MxOp)) (isas (list str)) (scopes bool)) -> str
+  (bytes-concat
+    (mx-map (lambda ((op MxOp)) -> str
+                (mx-reps (len isas)
+                  (lambda ((k i64)) -> str
+                    (cat (mx-leaf op (nth k isas) k nil)
+                      (if scopes (mx-live-leaf op (nth k isas) k) "")
+                      (if (and scopes (mxop-scoped op)) (mx-leaf op (nth k isas) k t) "")))))
+      ops)))
+
+;; C row table: `{name, portable, {plain fns}, {register-pressure fns}, {scoped fns}}`.
+(def- mx-table-c ((ops (list MxOp)) (isas (list str))) -> str
+  (let ((n (len isas)))
+    (cat "#define NISA " (str n) "\nstatic const char *const ISAS[NISA] = {"
+      (mx-reps n (lambda ((k i64)) -> str (cat "\"" (nth k isas) "\",")))
+      "};\nstatic const struct { const char *name; int portable; leaf_fn p[NISA], q[NISA], m[NISA]; } ROWS[] = {\n"
+      (bytes-concat
+        (mx-map (lambda ((op MxOp)) -> str
+                    (cat "  {\"" (mxop-name op) "\", " (if (mxop-portable op) "1" "0") ", {"
+                      (mx-reps n (lambda ((k i64)) -> str (cat "p_" (mxop-name op) "_" (str k) ",")))
+                      "}, {"
+                      (mx-reps n (lambda ((k i64)) -> str (cat "q_" (mxop-name op) "_" (str k) ",")))
+                      "}, {"
+                      (if (mxop-scoped op) (mx-reps n (lambda ((k i64)) -> str (cat "m_" (mxop-name op) "_" (str k) ","))) "0")
+                      "}},\n"))
+          ops))
+      "};\n")))
+
+;; Leaf holding `n` live `w`-bit vectors at once: optional loop-carried updates, an optional `call-leaf` across them.
+(def- mx-press ((name str) (w i64) (ln str) (n i64) (isa str) (call bool)) -> str
+  (let* ((ws (str w)) (b (/ w 8)) (sh (mx-sh w ln)) (off (lambda ((i i64)) -> str (str (fx* i b)))))
+    (cat "(def " name " ((n i64) (a (slice u8)) (o (slice u8 mut))) -> i64" (mx-attr isa) "\n  (let* ("
+      (mx-reps n (lambda ((i i64)) -> str (cat "(x" (str i) " v" ws " (load-v" ws "-" ln " a " (off i) "))\n         ")))
+      "(k i64 0))\n    (while (< k n)\n"
+      (mx-reps n (lambda ((i i64)) -> str
+                   (cat "      (set! x" (str i) " (" sh "add x" (str i) " x" (str (mod (fx+ i 1) n)) "))\n")))
+      "      (set! k (+ k 1)))\n"
+      (if call "    (set! k (+ k (call-leaf clob n a o)))\n" "")
+      (mx-reps n (lambda ((i i64)) -> str
+                   (cat "    (put-v" ws "-" ln "! o " (off i) " (" sh "sub x" (str i) " x" (str (fx- (fx- n 1) i)) "))\n")))
+      "    (return k)))\n")))
+
+;; Leaf keeping `n` i64 locals live across nested, sequential, and early-exit `with-fp-ctrl` scopes.
+(def- mx-fpc-src ((n i64)) -> str
+  (let ((mix (mx-reps n (lambda ((i i64)) -> str
+                          (cat "      (set! g" (str i) " (+ g" (str i) " (bit-xor g" (str (mod (fx+ i 1) n)) " r)))\n")))))
+    (cat "(def fpc_press ((m1 i64) (m2 i64) (s (slice u8)) (x f64) (y f64)) -> i64\n  (let* ("
+      (mx-reps n (lambda ((i i64)) -> str (cat "(g" (str i) " i64 (load-u64 s " (str (fx* i 8)) ")) ")))
+      "(r i64 0))\n    (with-fp-ctrl m1\n      (set! r (f64->bits (f64/ x y)))\n" mix
+      "      (with-fp-ctrl m2\n        (set! r (+ r (f64->bits (f64/ x y))))\n" mix ")\n"
+      "      (set! r (+ r (f64->bits (f64/ y x)))))\n"
+      "    (with-fp-ctrl m2\n      (set! r (+ r (f64->bits (f64/ x y))))\n" mix ")\n    (return "
+      (mx-reps (fx- n 1) (lambda ((i i64)) -> str "(+ ")) "g0"
+      (mx-reps (fx- n 1) (lambda ((i i64)) -> str (cat " g" (str (fx+ i 1)) ")"))) ")))\n"
+      "(def fpc_loop ((m i64) (n i64) (x f64) (y f64)) -> i64\n"
+      "  (let* ((i i64 0) (r i64 0))\n"
+      "    (while (< i n)\n"
+      "      (set! i (+ i 1))\n"
+      "      (with-fp-ctrl (bit-and (+ m i) 15)\n"
+      "        (if (= i 5) (continue))\n"
+      "        (if (= i 9) (break))\n"
+      "        (set! r (+ (+ r r) (f64->bits (f64/ x y))))))\n"
+      "    (return r)))\n")))
+
+;; Pressure leaves for one architecture: 40 live v256 / 22 live v512 values exceed both register files.
+(def- mx-press-rows ((x64 bool)) -> (list (list any))
+  (if x64
+    '(("q256_i32" 256 "i32" "" nil) ("q256_f32" 256 "f32" "avx2" nil) ("q256_i32c" 256 "i32" "avx2" t) ("q512_i32" 512 "i32" "avx512f" nil)
+      ("q512_f32c" 512 "f32" "avx512f" t) ("q512_i32s" 512 "i32" "avx2" nil))
+    '(("q256_i32" 256 "i32" "" nil) ("q256_f32c" 256 "f32" "" t) ("q512_i32" 512 "i32" "" nil))))
+
+(def- mx-press-src ((rows (list (list any)))) -> str
+  (cat "(def- clob ((n i64) (a (slice u8)) (o (slice u8 mut))) -> i64\n"
+    "  (let ((v v256 (load-v256-i32 a 0))) (put-v256-i32! o 0 (v256-i32x8-add v v)) (return 1)))\n"
+    (bytes-concat (mx-map (lambda ((r (list any))) -> str
+                              (mx-press (nth 0 r) (nth 1 r) (nth 2 r) 22 (nth 3 r) (nth 4 r))) rows))))
+
+(def- mx-press-c ((rows (list (list any)))) -> str
+  (cat "static const struct { const char *name, *isa; leaf_fn f; int wb, fp, call; } PRESS[] = {\n"
+    (bytes-concat (mx-map (lambda ((r (list any))) -> str
+                              (cat "  {\"" (nth 0 r) "\", \"" (nth 3 r) "\", " (nth 0 r) ", " (str (/ (nth 1 r) 8)) ", "
+                                (if (equal (nth 2 r) "f32") "1" "0") ", " (if (nth 4 r) "1" "0") "},\n")) rows))
+    "};\n"))
+
+;;; ============================================================================
+;;; 3. Freestanding C Harness (shared by x86-64 and AArch64)
+;;; ============================================================================
+
+;; Target shims: raw syscalls, FP control access, and ISA detection.
+(def- mx-harness-head () -> str
+  (cat
+    "typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef unsigned long u64; typedef long i64;\n"
+    "typedef i64 (*leaf_fn)(i64, const u8 *, i64, u8 *, i64);\n"
+    "void *memcpy(void *d, const void *s, u64 n) { for (u64 i = 0; i < n; i++) ((volatile u8 *)d)[i] = ((const u8 *)s)[i]; return d; }\n"
+    "void *memset(void *d, int c, u64 n) { for (u64 i = 0; i < n; i++) ((volatile u8 *)d)[i] = (u8)c; return d; }\n"
+    "#if defined(__x86_64__)\n"
+    "static i64 sys(i64 nx, i64 na, i64 a, i64 b, i64 c) { i64 r; (void)na; __asm__ volatile(\"syscall\" : \"=a\"(r) : \"a\"(nx), \"D\"(a), \"S\"(b), \"d\"(c) : \"rcx\", \"r11\", \"memory\"); return r; }\n"
+    "#define NW 1, 64\n#define NE 60, 93\n#define NG 14\n"
+    "static u64 fpc(void) { u32 v; __asm__ volatile(\"stmxcsr %0\" : \"=m\"(v)); return v; }\n"
+    "static void set_fpc(u64 q) { u32 v = (u32)q; __asm__ volatile(\"ldmxcsr %0\" :: \"m\"(v)); }\n"
+    "static u64 mode_fpc(int m) { return 0x1f80 | (u64)(m & 3) << 13 | (m & 4 ? 0x8000 : 0) | (m & 8 ? 0x40 : 0); }\n"
+    "static double fdiv(double x, double y) { __asm__ volatile(\"divsd %1, %0\" : \"+x\"(x) : \"x\"(y)); return x; }\n"
+    "static int tag_ok(const char *s) {\n"
+    "#define T(n) { const char *t = n; int i = 0; while (t[i] && t[i] == s[i]) i++; if (!t[i] && (!s[i] || s[i] == ' ')) return __builtin_cpu_supports(n) != 0; }\n"
+    "  T(\"sse4.1\") T(\"avx2\") T(\"fma\") T(\"f16c\") T(\"avx512f\") T(\"avx512bw\") T(\"avx512dq\") T(\"avx512vl\") T(\"avx512vnni\") T(\"avx512bf16\")\n"
+    "  return 0;\n}\n"
+    "#else\n"
+    "static i64 sys(i64 nx, i64 na, i64 a, i64 b, i64 c) { (void)nx; register i64 x0 __asm__(\"x0\") = a, x1 __asm__(\"x1\") = b, x2 __asm__(\"x2\") = c, x8 __asm__(\"x8\") = na; __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x1), \"r\"(x2), \"r\"(x8) : \"memory\"); return x0; }\n"
+    "#define NW 1, 64\n#define NE 60, 93\n#define NG 26\n"
+    "static u64 fpc(void) { u64 v; __asm__ volatile(\"mrs %0, fpcr\" : \"=r\"(v)); return v; }\n"
+    "static void set_fpc(u64 v) { __asm__ volatile(\"msr fpcr, %0\" :: \"r\"(v)); }\n"
+    "static u64 mode_fpc(int m) { int r = m & 3; return (u64)(r == 1 ? 2 : r == 2 ? 1 : r) << 22 | (m & 12 ? 1ul << 24 : 0); }\n"
+    "static double fdiv(double x, double y) { __asm__ volatile(\"fdiv %d0, %d0, %d1\" : \"+w\"(x) : \"w\"(y)); return x; }\n"
+    "static int tag_ok(const char *s) { (void)s; return 1; }\n"
+    "#endif\n"
+    "static void out(const char *s) { i64 n = 0; while (s[n]) n++; sys(NW, 1, (i64)s, n); }\n"
+    "static void hex(u64 v, int d) { char b[20]; for (int i = 0; i < d; i++) b[i] = \"0123456789abcdef\"[v >> 4 * (d - 1 - i) & 15]; b[d] = ' '; b[d + 1] = 0; out(b); }\n"
+    "static int isa_ok(const char *s) { while (*s) { if (!tag_ok(s)) return 0; while (*s && *s != ' ') s++; if (*s) s++; } return 1; }\n"))
+
+;; Deterministic inputs (mirrored by the Wasm32 harness): wild f32/bf16 values cluster on rounding and flush edges.
+(def- mx-harness-inputs () -> str
+  (cat
+    "static u32 S = 2463534242u;\n"
+    "static int wide(const char *s) { for (; *s; s++) if (s[0] == '5' && s[1] == '1' && s[2] == '2' && s[3] == 'f') return 1; return 0; }\n"
+    "static u32 R(void) { S ^= S << 13; S ^= S >> 17; S ^= S << 5; return S; }\n"
+    "static const u32 EDGE[16] = {0, 0x80000000, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0xffc12345, 0x7f7fffff, 0x00800000, 0x007fffff, 0x387fe000, 0x477ff000, 0x33000001, 0x7f7f8000, 0x7f7f7fff, 0x80800000};\n"
+    "static u32 wild(void) {\n"
+    "  u32 k = R() & 7, x = R();\n"
+    "  if (k == 0) return x & 0x807fffff;\n"
+    "  if (k == 1) return (x & 0x807fffff) | (100 + (R() & 63)) << 23;\n"
+    "  if (k == 2) return (x & 0x807fffff) | (1 + (R() & 31)) << 23;\n"
+    "  if (k == 3) return x & 0xffff8000;\n"
+    "  if (k == 4) return EDGE[x & 15];\n"
+    "  if (k == 5) return (x & 0x80ffffff) | 0x3f000000;\n"
+    "  return x;\n}\n"
+    "static u32 wbf(void) {\n"
+    "  u32 k = R() & 7, x = R() & 0xffff;\n"
+    "  if (k == 0) return x & 0x807f;\n"
+    "  if (k < 3) return (x & 0x807f) | (55 + (R() & 31)) << 7;\n"
+    "  if (k == 3) return (x & 0x807f) | (120 + (R() & 15)) << 7;\n"
+    "  if (k == 4) return EDGE[x & 15] >> 16;\n"
+    "  if (k == 5) return (x & 0x807f) | (R() & 7) << 7;\n"
+    "  return x;\n}\n"
+    "static u8 A[1024] __attribute__((aligned(64))), O[128], O2[128];\n"
+    "static void w32(int o, u32 v) { memcpy(A + o, &v, 4); }\n"
+    "static void fill(void) {\n"
+    "  for (int i = 0; i < 80; i++) w32(4 * i, R());\n"
+    "  for (int i = 0; i < 64; i++) A[256 + i] &= 127;\n"
+    "  for (int i = 0; i < 48; i++) { float f = (float)((int)(R() & 4095) - 2048) / 16; memcpy(A + 320 + 4 * i, &f, 4); }\n"
+    "  for (int i = 0; i < 24; i++) { double f = (double)((int)(R() & 4095) - 2048) / 16; memcpy(A + 512 + 8 * i, &f, 8); }\n"
+    "  for (int i = 0; i < 16; i++) w32(704 + 4 * i, wild());\n"
+    "  for (int i = 0; i < 64; i++) { u32 b = wbf(); memcpy(A + 768 + 2 * i, &b, 2); }\n"
+    "  for (int i = 0; i < 4; i++) w32(896 + 4 * i, R());\n"
+    "  for (int i = 0; i < 16; i++) w32(912 + 4 * i, R() & 63);\n"
+    "}\n"
+    "static int bad = 0;\n"
+    "static void fail(const char *what, const char *nm, const char *isa, int mode) { if (bad++ < 40) { out(\"DIFF \"); out(what); out(\" \"); out(nm); out(\" [\"); out(isa); out(\"] mode \"); hex((u64)mode, 2); out(\"\\n\"); } }\n"))
+
+;; Matrix loop, pressure references, `with-fp-ctrl` references, and the entry point.
+(def- mx-harness-main () -> str
+  (cat
+    "static void matrix(void) {\n"
+    "  int ok[NISA], live = 0; u32 h = 2166136261u;\n"
+    "  for (int k = 0; k < NISA; k++) live += ok[k] = isa_ok(ISAS[k]);\n"
+    "  for (int t = 0; t < 640; t++) {\n"
+    "    int mode = t & 15; fill();\n"
+    "    for (unsigned r = 0; r < sizeof ROWS / sizeof *ROWS; r++)\n"
+    "      for (int sc = 0; sc < 2; sc++) {\n"
+    "        const leaf_fn *f = sc ? ROWS[r].m : ROWS[r].p; u64 q = fpc();\n"
+    "        if (!f[0]) continue;\n"
+    "        memset(O, 0xA5, 128); f[0](mode, A, 1024, O, 128);\n"
+    "        if (!sc && ROWS[r].portable) for (int i = 0; i < 64; i++) h = (h ^ O[i]) * 16777619u;\n"
+    "        for (int k = 1; k < NISA; k++) {\n"
+    "          if (!ok[k]) continue;\n"
+    "          memset(O2, 0xA5, 128); f[k](mode, A, 1024, O2, 128);\n"
+    "          for (int i = 0; i < 128; i++) if (O[i] != O2[i]) { fail(sc ? \"scoped\" : \"plain\", ROWS[r].name, ISAS[k], sc ? mode : 0); break; }\n"
+    "        }\n"
+    "        for (int k = 0; !sc && k < NISA; k++) {\n"
+    "          if (!ok[k]) continue;\n"
+    "          int wb = wide(ISAS[k]) ? 64 : 32, d = 0; u32 e[16], y[18][16];\n"
+    "          for (int i = 0; i < 18; i++) memcpy(y[i], A + 24 * i, 64);\n"
+    "          for (int l = 0; l < 16; l++) { e[l] = y[0][l] * y[1][l]; for (int i = 0; i < 17; i++) e[l] += y[i][l] ^ y[i + 1][l]; }\n"
+    "          memset(O2, 0xA5, 128); ROWS[r].q[k](mode, A, 1024, O2, 128);\n"
+    "          for (int i = 0; i < 64; i++) d |= O[i] != O2[i] || (i < wb && O2[64 + i] != ((u8 *)e)[i]);\n"
+    "          if (d) fail(\"live\", ROWS[r].name, ISAS[k], 0);\n"
+    "        }\n"
+    "        if ((fpc() & ~63ul) != (q & ~63ul)) fail(\"fp-control\", ROWS[r].name, \"\", mode);\n"
+    "        set_fpc(q);\n"
+    "      }\n"
+    "  }\n"
+    "  out(\"LIVE_ISAS=\"); hex((u64)live / 10 << 4 | (u64)live % 10, 2); out(\"\\nPORTABLE_HASH=\"); hex(h, 8); out(\"\\n\");\n}\n"
+    "static u8 PA[22 * 64 + 8], PO[22 * 64 + 16], PR[22 * 64];\n"
+    "static void press(void) {\n"
+    "  for (unsigned r = 0; r < sizeof PRESS / sizeof *PRESS; r++) {\n"
+    "    if (!isa_ok(PRESS[r].isa)) continue;\n"
+    "    for (int t = 0; t < 64; t++) {\n"
+    "      int wb = PRESS[r].wb, n = 22 * wb / 4, L = wb / 4; u8 *a = PA + (t & 1) * 8, *o = PO + (t & 2) * 4; u32 x[22 * 16]; float xf[22 * 16];\n"
+    "      for (int i = 0; i < n; i++) { u32 v = R(); if (PRESS[r].fp) { float f = (float)((int)(v & 4095) - 2048) / 8; memcpy(&v, &f, 4); } memcpy(a + 4 * i, &v, 4); }\n"
+    "      memcpy(x, a, 4 * (u64)n); memcpy(xf, a, 4 * (u64)n);\n"
+    "      for (int k = 0; k < 3; k++) for (int i = 0; i < 22; i++) for (int l = 0; l < L; l++) { int p = i * L + l, q = (i + 1) % 22 * L + l; if (PRESS[r].fp) xf[p] += xf[q]; else x[p] += x[q]; }\n"
+    "      for (int i = 0; i < 22; i++) for (int l = 0; l < L; l++) { int p = i * L + l, q = (21 - i) * L + l; u32 v = x[p] - x[q]; float f = xf[p] - xf[q]; if (PRESS[r].fp) memcpy(&v, &f, 4); memcpy(PR + 4 * p, &v, 4); }\n"
+    "      memset(o, 0xA5, 22 * (u64)wb + 8); i64 k = PRESS[r].f(3, a, 22 * wb, o, 22 * wb);\n"
+    "      int d = k != 3 + PRESS[r].call || o[22 * wb] != 0xA5; for (int i = 0; i < 22 * wb; i++) d |= o[i] != PR[i];\n"
+    "      if (d) { fail(\"pressure\", PRESS[r].name, PRESS[r].isa, t); break; }\n"
+    "    }\n  }\n}\n"
+    "static u64 divm(int m, double x, double y) { u64 q = fpc(), v; set_fpc(mode_fpc(m)); double d = fdiv(x, y); set_fpc(q); memcpy(&v, &d, 8); return v; }\n"
+    "#define MIX for (int i = 0; i < NG; i++) g[i] += g[(i + 1) % NG] ^ r\n"
+    "static void scopes(void) {\n"
+    "  for (int t = 0; t < 4096; t++) {\n"
+    "    u64 s[NG], g[NG], r, e = 0, q = fpc(); int m1 = R() & 15, m2 = R() & 15; double x = (double)(R() % 1000 + 1), y = (double)(R() % 1000 + 3);\n"
+    "    for (int i = 0; i < NG; i++) g[i] = s[i] = (u64)R() << 32 | R();\n"
+    "    r = divm(m1, x, y); MIX; r += divm(m2, x, y); MIX; r += divm(m1, y, x); r += divm(m2, x, y); MIX;\n"
+    "    for (int i = 0; i < NG; i++) e += g[i];\n"
+    "    set_fpc(mode_fpc(t & 15)); u64 in = fpc();\n"
+    "    if ((u64)fpc_press(m1, m2, (const u8 *)s, 8 * NG, x, y) != e || fpc() != in) fail(\"nested scopes\", \"fpc_press\", \"\", m1);\n"
+    "    u64 z = (u64)fpc_loop(m1, 14, x, y), zin = fpc(), w = 0; set_fpc(q);\n"
+    "    for (int i = 0; i < 14;) { i++; if (i == 5) continue; if (i == 9) break; w = w + w + divm((m1 + i) & 15, x, y); }\n"
+    "    if (z != w || zin != in) fail(\"loop scopes\", \"fpc_loop\", \"\", m1);\n"
+    "  }\n}\n"
+    "__attribute__((used)) static void run(void) { matrix(); press(); scopes(); out(bad ? \"MATRIX_BAD\\n\" : \"MATRIX_ALL_OK\\n\"); sys(NE, bad != 0, 0, 0); }\n"
+    "#if defined(__x86_64__)\n"
+    "int main(void) { __builtin_cpu_init(); run(); return 1; }\n"
+    "#else\n"
+    "__attribute__((naked)) void _start(void) { __asm__(\"bl run\"); }\n"
+    "#endif\n"))
+
+;; Node harness hashing the portable plain rows with the same generator as the C harness.
+(def- mx-wasm-js ((ops (list MxOp))) -> str
+  (cat
+    "const fs = require('fs');\nconst mem = new WebAssembly.Memory({ initial: 4 });\n"
+    "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), { env: { memory: mem } }).exports;\n"
+    "const A = 131072, O = 132160, dv = new DataView(mem.buffer), u8 = new Uint8Array(mem.buffer);\n"
+    "let S = 2463534242;\nconst R = () => { S ^= S << 13; S ^= S >>> 17; S ^= S << 5; S >>>= 0; return S; };\n"
+    "const EDGE = [0, 0x80000000, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0xffc12345, 0x7f7fffff, 0x00800000, 0x007fffff, 0x387fe000, 0x477ff000, 0x33000001, 0x7f7f8000, 0x7f7f7fff, 0x80800000];\n"
+    "const wild = () => { const k = R() & 7, x = R(); return (k === 0 ? x & 0x807fffff : k === 1 ? (x & 0x807fffff) | (100 + (R() & 63)) << 23 : k === 2 ? (x & 0x807fffff) | (1 + (R() & 31)) << 23 : k === 3 ? x & 0xffff8000 : k === 4 ? EDGE[x & 15] : k === 5 ? (x & 0x80ffffff) | 0x3f000000 : x) >>> 0; };\n"
+    "const wbf = () => { const k = R() & 7, x = R() & 0xffff; return k === 0 ? x & 0x807f : k < 3 ? (x & 0x807f) | (55 + (R() & 31)) << 7 : k === 3 ? (x & 0x807f) | (120 + (R() & 15)) << 7 : k === 4 ? EDGE[x & 15] >>> 16 : k === 5 ? (x & 0x807f) | (R() & 7) << 7 : x; };\n"
+    "const w32 = (o, v) => dv.setUint32(A + o, v, true);\n"
+    "const fill = () => {\n"
+    "  for (let i = 0; i < 80; i++) w32(4 * i, R());\n"
+    "  for (let i = 0; i < 64; i++) u8[A + 256 + i] &= 127;\n"
+    "  for (let i = 0; i < 48; i++) dv.setFloat32(A + 320 + 4 * i, ((R() & 4095) - 2048) / 16, true);\n"
+    "  for (let i = 0; i < 24; i++) dv.setFloat64(A + 512 + 8 * i, ((R() & 4095) - 2048) / 16, true);\n"
+    "  for (let i = 0; i < 16; i++) w32(704 + 4 * i, wild());\n"
+    "  for (let i = 0; i < 64; i++) dv.setUint16(A + 768 + 2 * i, wbf(), true);\n"
+    "  for (let i = 0; i < 4; i++) w32(896 + 4 * i, R());\n"
+    "  for (let i = 0; i < 16; i++) w32(912 + 4 * i, R() & 63);\n"
+    "};\n"
+    "const NAMES = ["
+    (bytes-concat (mx-map (lambda ((op MxOp)) -> str (if (mxop-portable op) (cat "'p_" (mxop-name op) "_0',") "")) ops))
+    "];\nlet h = 2166136261;\n"
+    "for (let t = 0; t < 640; t++) {\n  fill();\n"
+    "  for (const n of NAMES) { u8.fill(0xa5, O, O + 128); e[n](BigInt(t & 15), A, 1024n, O, 128n); for (let i = 0; i < 64; i++) h = Math.imul(h ^ u8[O + i], 16777619) >>> 0; }\n"
+    "}\nconsole.log('PORTABLE_HASH=' + h.toString(16).padStart(8, '0') + ' ');\n"))
+
+;;; ============================================================================
+;;; 4. Drivers
+;;; ============================================================================
+
+;; Extract the 8-hex-digit `PORTABLE_HASH` from harness output.
+(def- mx-hash ((o str)) -> str
+  (let ((p (string-find o "PORTABLE_HASH=" 0)))
+    (if (fx< p 0) (error (cat "[FAIL] no PORTABLE_HASH in:\n" o)) (sub o (fx+ p 14) (fx+ p 22)))))
+
+;; Write generated sources for one native architecture, compile the leaves at `opt`, and return the object path.
+(def- mx-compile ((alien str) (irv str) (td str) (x64 bool) (opt str)) -> str (!io !fs !exec)
+  (let* ((ops (mx-ops)) (isas (mx-isas x64)) (rows (mx-press-rows x64)) (tgt (if x64 "x86-64-none" "aarch64-none"))
+         (base (sh/path-join td (cat "mx_" tgt))) (aln (cat base ".aln")) (obj (cat base ".o")))
+    (write-file aln (cat (mx-matrix-src ops isas t) (mx-press-src rows) (mx-fpc-src (if x64 14 26))))
+    (write-file (cat base ".c")
+      (cat (mx-harness-head) "#include \"" (sh/basename base) ".h\"\n" (mx-harness-inputs) (mx-table-c ops isas) (mx-press-c rows) (mx-harness-main)))
+    (mx-ok (cat tgt " " opt " matrix of " (str (len ops)) " ops x " (str (len isas)) " tag sets compiles under --verify-ir")
+      (list alien "--target" tgt "--allow-fp-simd" "--allow-isa"
+        (if x64 "sse4.1,avx2,fma,f16c,avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,avx512bf16" "neon-dotprod,neon-fp16,neon-i8mm,neon-bf16")
+        opt "--file" aln "--out-obj" obj "--emit-header" (cat base ".h") "--verify-ir" "--ir-verify-bin" irv))
+    base))
+
+;; Run the x86-64 matrix on the live CPU at `opt`, returning its portable hash.
+(def- mx-run-x64 ((alien str) (irv str) (td str) (opt str)) -> str (!io !fs !exec)
+  (let* ((base (mx-compile alien irv td t opt)) (exe (cat base ".exe")))
+    (mx-ok (cat "x86-64 " opt " link harness")
+      (list "gcc" "-O1" "-fno-builtin" "-ffp-contract=off" "-w" "-I" td (cat base ".c") (cat base ".o") "-o" exe))
+    (let ((o (mx-ok (cat "x86-64 " opt " live matrix, pressure, and scope references") (list exe))))
+      (mx-check (cat "x86-64 " opt " reports MATRIX_ALL_OK") (s/contains o "MATRIX_ALL_OK"))
+      (print (cat "[INFO] x86-64 " (s/trim (sub o 0 13)) " of " (str (len (mx-isas t))) " tag sets supported by this CPU"))
+      (mx-hash o))))
+
+;; Run the AArch64 matrix under qemu at `opt`, returning its portable hash or "" when a tool is missing.
+(def- mx-run-a64 ((alien str) (irv str) (td str) (opt str)) -> str (!io !fs !exec)
+  (let* ((base (mx-compile alien irv td nil opt))
+         (exe (cat base ".elf"))
+         (cobj (cat base ".c.o"))
+         (qemu (mx-tool "qemu-aarch64"))
+         (lld (mx-tool "ld.lld"))
+         (clang (mx-tool "clang")))
+    (if (or (equal qemu "") (equal lld "") (equal clang ""))
+      (progn (print "[SKIP] AArch64 live matrix (qemu-aarch64, ld.lld, or clang missing)") "")
+      (progn
+        (mx-ok (cat "AArch64 " opt " compile harness")
+          (list clang "--target=aarch64-linux-gnu" "-O1" "-ffreestanding" "-ffp-contract=off" "-w" "-I" td "-c" (cat base ".c") "-o" cobj))
+        (mx-ok (cat "AArch64 " opt " link harness") (list lld "-static" "-e" "_start" cobj (cat base ".o") "-o" exe))
+        (let ((o (mx-ok (cat "AArch64 " opt " qemu matrix, pressure, and scope references") (list qemu "-cpu" "max" exe))))
+          (mx-check (cat "AArch64 " opt " reports MATRIX_ALL_OK") (s/contains o "MATRIX_ALL_OK"))
+          (mx-hash o))))))
+
+;; Run the baseline matrix as Wasm32 SIMD128 under node, returning its portable hash or "" when a tool is missing.
+(def- mx-run-wasm ((alien str) (td str)) -> str (!io !fs !exec)
+  (let* ((ops (mx-ops)) (aln (sh/path-join td "mx_w32.aln")) (obj (sh/path-join td "mx_w32.o")) (js (sh/path-join td "mx_w32.js"))
+         (wasm (sh/path-join td "mx_w32.wasm")) (wld (mx-tool "wasm-ld")) (node (mx-tool "node")))
+    (write-file aln (mx-matrix-src ops (list "") nil))
+    (write-file js (mx-wasm-js ops))
+    (mx-ok "wasm32-none matrix compiles under --verify-ir"
+      (list alien "--target" "wasm32-none" "--allow-fp-simd" "-O2" "--file" aln "--out-obj" obj "--verify-ir" "--ir-verify-bin" (mx-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify")))
+    (if (or (equal wld "") (equal node ""))
+      (progn (print "[SKIP] Wasm32 live matrix (wasm-ld or node missing)") "")
+      (progn
+        (mx-ok "Wasm32 link matrix" (list wld "--no-entry" "--export-all" "--import-memory" obj "-o" wasm))
+        (mx-hash (mx-ok "Wasm32 node matrix" (list node js wasm)))))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (mx-bin "ALIEN_BIN" "build/alien")) (irv (mx-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
+         (td (sh/mktemp-dir "alien-simd-ml-matrix-"))
+         (x2 (mx-run-x64 alien irv td "-O2")) (x1 (mx-run-x64 alien irv td "-O1"))
+         (a2 (mx-run-a64 alien irv td "-O2")) (a1 (mx-run-a64 alien irv td "-O1"))
+         (w (mx-run-wasm alien td)))
+    (mx-check "x86-64 -O1 and -O2 portable hashes match" (equal x1 x2))
+    (if (equal a2 "") nil
+      (mx-check (cat "AArch64 portable hashes match x86-64 (" x2 ")") (and (equal a2 x2) (equal a1 x2))))
+    (if (equal w "") nil (mx-check (cat "Wasm32 portable hash matches x86-64 (" x2 ")") (equal w x2)))
+    (sh/rm-rf td)
+    (print "ALL_SIMD_ML_MATRIX_TESTS_PASSED")
+    0))

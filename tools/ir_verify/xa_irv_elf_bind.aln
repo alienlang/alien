@@ -218,7 +218,7 @@
        (xav-fs-elf-bind-form-rt elf form0 comp td rt-tbls))
       ((not (and (pairp form0) (pairp ri) (xav-mir-dump-len-ok-p ri form0) (equal (nth 0 ri) "x64")))
        "ELF binding requires a nonempty x86-64 MIR dump")
-      ((fx= (xav-list-len form0) 6) "rt-air-v1 requires linked-image verification, not packed ELF binding")
+      ((and (fx= (xav-list-len form0) 6) (not (xav-s3-meta-elem-p (nth 5 form0)))) "rt-air-v1 requires linked-image verification, not packed ELF binding")
       ((fx= (car (xav-elf-packed-layout elf)) 0) "unsupported ELF layout (expected closed packed x86-64 ELF)")
       ((not (pairp (nth 4 form0))) "ELF binding requires a nonempty x86-64 MIR dump")
       ((not (null (xav-mir-dump-ev-err (nth 1 ri) (nth 4 form0)))) (str (xav-mir-dump-ev-err (nth 1 ri) (nth 4 form0))))

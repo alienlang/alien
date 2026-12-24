@@ -2688,27 +2688,6 @@
          (e8 (if (equal e7 "") (xav-r6-t2-spill-unit-a) e7)))
     (if (equal e8 "") (xav-r6-t2-spill-unit-b) e8)))
 
-;; CLI `--arch aarch64 --file <aln>` mode: verify AArch64 MIR at both `-O1` and `-O2` for the requested `--target` / `--minos`.
-(def xav-a64-run-file-mode ((cfg xai-cfg-map) (td str) t0) -> i64 (!io !fs-ro !exec !try)
-  (let ((comp (get cfg "compiler"))
-        (lp (get cfg "file")) (lbl (xav-file-label cfg)))
-    (if (not (xav-file-exists-p lp))
-      (xav-finish td t0 nil (cat "source file not found: " lp))
-      (let* ((tv (get cfg "target-val"))
-             (mv (get cfg "minos"))
-             (rt0 (xav-make-rt-tables-opts (get cfg "strict-unpriv")))
-             (rt-tbls (if (stringp tv) (xav-rt-with-a64-target rt0 tv mv) rt0)))
-        (bind (ok1 m1 af1 mf1 mi1) (xav-a64-verify-lisp-rt-tgt comp lp td "file_a64_o1" nil rt-tbls tv mv)
-          (if (null ok1)
-            (xav-finish td t0 nil (cat lbl " (AArch64 -O1): " m1))
-            (bind (ok2 m2 af2 mf2 mi2) (xav-a64-verify-lisp-rt-tgt comp lp td "file_a64_o2" t rt-tbls tv mv)
-              (if (null ok2)
-                (xav-finish td t0 nil (cat lbl " (AArch64 -O2): " m2))
-                (xav-finish td t0 t
-                  (cat "file=" lbl
-                       " a64-o1(air_fns=" (str af1) ",mir_fns=" (str mf1) ",mir_insts=" (str mi1) ")"
-                       " a64-o2(air_fns=" (str af2) ",mir_fns=" (str mf2) ",mir_insts=" (str mi2) ")"))))))))))
-
 ;; Record `(100 -> k-err, 101 -> 1<<d, 102 -> d1)` in `nc` when `imap[idx-1..idx]` is a paired same-condition `csel`
 ;; (`csel d1 t1 f1 cc; csel d s1 s2 cc`) choosing between two distinct 48-bit constants `(kt, kf)` in `d1` and one
 ;; static-tainted vs one clean arm in `d`.

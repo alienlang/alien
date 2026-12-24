@@ -649,7 +649,7 @@ The register allocator and frame builder implement R1-R4; the front end never th
   on AArch64, so other caller-saved registers stay live across allocations on the hot path. The out-of-line
   [`rt_alloc`](../src/air/rt/xa_air_rt_core.aln#L315) slow path saves every caller-saved register live
   across the safepoint into RA-planned save slots
-  ([`xa-air-ra-res-save-plan`](../src/air/xa_air_ra_alloc.aln#L325): counted GC slots for `val`, raw slots
+  ([`xa-air-ra-res-save-plan`](../src/air/xa_air_ra_alloc.aln#L321): counted GC slots for `val`, raw slots
   otherwise), calls `rt_alloc`, reloads those registers, and resets the GC save slots to `nil` (`7`).
 - **Cold-block calls (x86-64 & AArch64):** a `call`, `call.u`, `call.rt` (and `call.clo` on x86-64) inside a
   `cold` block (a slow path) is a cold safepoint too (MIR flag `256`, no clobber set) in any function
@@ -662,7 +662,7 @@ The register allocator and frame builder implement R1-R4; the front end never th
   resets the GC save slots to `nil` after receiving its results. An `f64` loop variable that a cold slow
   path (such as a packed setter's FBIP fallback) crosses therefore stays in an XMM or D register instead of
   being spilled for its whole lifetime. Before allocation, the x86-64 RA also marks loop-exit call blocks
-  `cold` ([`xa-air-ra-xc-mark-exit-calls`](../src/air/xa_air_ra.aln#L1862)): a call block that no loop
+  `cold` ([`xa-air-ra-xc-mark-exit-calls`](../src/air/xa_air_ra.aln#L1864)): a call block that no loop
   contains, that every path from the entry reaches through a loop (so it runs at most once per invocation),
   and that reads a raw (`f64` or raw integer) value from outside the exit region after its first call has
   its calls turned into cold safepoints when such blocks hold at most two calls in all (blocks ending in
@@ -834,7 +834,7 @@ Instruction selection runs **before** register allocation and produces target MI
   offsets on AArch64) and parallel-copy cycle breaking: AArch64 `x16`, `x17` (also veneer temps;
   never live across instructions); x86-64 uses memory operands for spills where legal plus one temp register
   (`r11` outside `call.clo` staging). x86-64 parallel copies break cycles in registers
-  ([`xa-air-ra-resolve-parcopy-fp`](../src/air/xa_air_ra_alloc.aln#L237)): a GPR cycle through `r11` unless
+  ([`xa-air-ra-resolve-parcopy-fp`](../src/air/xa_air_ra_alloc.aln#L231)): a GPR cycle through `r11` unless
   one of its copies is slot-to-slot (which needs `r11` itself; a frame scratch slot then holds the broken
   value), and, in a function without SIMD values
   ([`xa-be-x64-parcopy-fpo`](../src/be/x64/xa_be_x64_peep_b.aln#L153)), a scalar FP cycle through the
@@ -856,24 +856,24 @@ Instruction selection runs **before** register allocation and produces target MI
 - At a safepoint or call, live `val`s are in `root` registers or GC slots, and live raws in `rawsave`/`fpsave` or the raw area (except across a cold safepoint, an `l.alloc` or on x86-64 and AArch64 a call in a `cold` block, whose slow path spills and reloads live caller-saved registers per the RA save plan; §6.3). Spill slots are typed and recycled; 16-byte SIMD raw slots are tracked separately. SIMD values always spill around calls (only the low 64 bits of AArch64 `d8..d15` are callee-saved).
 - Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (Section 6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1093) resets them to `nil` before it can rewind the heap over the region.
 - **Loop-weighted spill costs and eviction:** every operand, block parameter and edge-copy end of a vreg
-  costs its block's weight ([`xa-air-ra-compute-weights-tgt`](../src/air/xa_air_ra_alloc.aln#L963)): 1 in a
+  costs its block's weight ([`xa-air-ra-compute-weights-tgt`](../src/air/xa_air_ra_alloc.aln#L967)): 1 in a
   cold block, else `10^(min(d, 4) + 1)` at natural-loop nesting depth `d`
-  ([`xa-air-ra-loop-depths`](../src/air/xa_air_ra.aln#L1587); a loop with several latches counts once, and
+  ([`xa-air-ra-loop-depths`](../src/air/xa_air_ra.aln#L1589); a loop with several latches counts once, and
   an exit path laid out inside a loop counts not at all). When no candidate register is free, the scan first
   moves a lone blocking occupant to another register of its own pool that stays free for the occupant's
   whole life ([`xa-air-ra-lx-reloc-pick`](../src/air/xa_air_ra_live.aln#L2711), for example a `val` into a
   free root register). Failing that, it evicts the occupant with the lowest spill cost per register time it
   frees from the current position, provided that density is no higher than the interval's and its cost is at
-  most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2507)); a fixed-register
+  most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2509)); a fixed-register
   hint is only a preference and shields no occupant. Inside loops where the raws and the `val`s live across
   no call or safepoint outnumber the registers raws may use, a `val` takes the root registers first
-  ([`xa-air-ra-raw-pressure-maxp`](../src/air/xa_air_ra_alloc.aln#L1251)), leaving the caller-saved
+  ([`xa-air-ra-raw-pressure-maxp`](../src/air/xa_air_ra_alloc.aln#L1255)), leaving the caller-saved
   registers to the raws. Elsewhere a `val` whose copy class has a raw member (an `l.val.bits` copy) takes
   only caller-saved register hints and is never relocated into a root register, so the raw copy keeps
   sharing its register.
 - Block-parameter edges become parallel copies on MIR edges, resolved by a class-partitioned, cycle-safe
   resolver using the reserved temp. Edge-copy partner maps (`ein`/`eout`) guide coalescing
-  ([`xa-air-ra-lx-partner-pick`](../src/air/xa_air_ra.aln#L2096)): among the registers of already allocated
+  ([`xa-air-ra-lx-partner-pick`](../src/air/xa_air_ra.aln#L2098)): among the registers of already allocated
   partners that fit the interval (its candidate class, unclobbered at its crossed positions, free over its
   live ranges), the allocator prefers the one whose copies carry the largest total edge weight, each copy
   weighing its source block's spill weight (so a loop backedge outranks the preheader copy and a hot join
@@ -884,9 +884,9 @@ Instruction selection runs **before** register allocation and produces target MI
   in-place tag mask) prefers its source's register on both targets, AArch64 three-address ALU and float ops
   prefer their first, then second operand's register (soft hints, taken only when the interval fits there,
   that is when the operand dies at the update)
-  ([`xa-air-ra-a64-hint-kind`](../src/air/xa_air_ra.aln#L2136)), and on AArch64 (no two-address ties) an
+  ([`xa-air-ra-a64-hint-kind`](../src/air/xa_air_ra.aln#L2138)), and on AArch64 (no two-address ties) an
   edge-copy partner outranks those soft hints. When an interval's own hints fail, a lookahead hint
-  ([`xa-air-ra-lx-chain-partner-core`](../src/air/xa_air_ra.aln#L2455)) takes the register of the block parameter
+  ([`xa-air-ra-lx-chain-partner-core`](../src/air/xa_air_ra.aln#L2457)) takes the register of the block parameter
   that a value tied to it (transitively) is copied into. An interval live across a call or cold safepoint
   prefers a callee-saved edge-copy partner over a caller-saved tie (no save-plan traffic around the call),
   and a free register that would be a fresh callee-saved one gives way to a free callee-saved register
@@ -903,7 +903,7 @@ Instruction selection runs **before** register allocation and produces target MI
   sign-extended imm32 on x86-64, one `movz`/`movn` on AArch64) is cloned right before each of its uses when
   its value is live across a call or safepoint, so it takes no root register, GC slot or spill store.
   `f64` constants (`(l.bitcast (type f64) (i bits))`) that one register instruction rebuilds are
-  rematerialized too ([`xa-air-ra-remat-f64-p`](../src/air/xa_air_ra.aln#L2111)): `+0.0` on both targets
+  rematerialized too ([`xa-air-ra-remat-f64-p`](../src/air/xa_air_ra.aln#L2113)): `+0.0` on both targets
   (`pxor`, `movi`) and every AArch64 `fmov` 8-bit immediate; before allocation only on x86-64, which has no
   callee-saved FP register, while AArch64 keeps such a constant in a callee-saved FP register unless the
   scan spills it. If the linear scan still spills such a constant, the function is lowered once more with

@@ -2230,7 +2230,7 @@
                    (put seen j t) tok-vids (put used sidx t)))))))))))
 
 ;; Verify all `(calls ...)` records against derived `air-calls` (1-to-1) and reject any stray `[sp + 8*J]` store.
-(def- xav-t2-check-calls ((arch str) (fn-name str) cs air-calls (out-bytes i64) (tot-bytes i64) imap pset snaps (pool vec))
+(def- xav-t2-check-calls ((arch str) (fn-name str) cs air-calls (out-bytes i64) (tot-bytes i64) imap pset snaps (pool vec) fent)
   (if (not (and (pairp cs) (equal (xav-air-id (car cs)) "calls")))
     (values nil (cat fn-name ": malformed tier2-v1 calls clause"))
     (let ((recs (cdr cs))
@@ -2245,9 +2245,13 @@
         (t
          (bind (ok msg _uc used _pool1)
            (xav-t2-check-calls-loop arch fn-name recs air-calls imap n out-bytes pset snaps pool (map) (map))
-           (if (not ok)
-             (values nil msg)
-             (xav-t2-check-no-stray-out-stores arch fn-name imap 0 n out-bytes used))))))))
+           (cond
+             ((not ok) (values nil msg))
+             ((fx<= out-bytes 0) (values t "OK"))
+             (t
+              (bind (ok-sp msg-sp sp-at) (xav-raw-s-compute-sp-at arch fn-name fent imap)
+                (if ok-sp (xav-t2-check-no-stray-out-stores arch fn-name imap n out-bytes used sp-at)
+                  (values nil msg-sp)))))))))))
 
 ;; Tail loop checking each `(calls ...)` record in `recs` paired with its derived AIR-L call spec `acs`.
 (def- xav-t2-check-calls-loop ((arch str) (fn-name str) recs acs imap (n i64) (out-bytes i64) pset snaps (pool vec) uc us)
@@ -2258,29 +2262,35 @@
         (if (not ok) (values nil msg uc1 us1 pool1)
           (xav-t2-check-calls-loop arch fn-name (cdr recs) (if (pairp acs) (cdr acs) nil) imap n out-bytes pset snaps pool1 uc1 us1))))))
 
-;; Reject any `[sp + disp]` overlapping `[0, out-bytes)` store at base `sp` depth not covered by `used` (ignoring
-;; AArch64 temporary `(sub-i 31 31 16) (str-x 16 31 0)` scratch spills).
-(def xav-t2-check-no-stray-out-stores ((arch str) (fn-name str) imap (i i64) (n i64) (out-bytes i64) used)
+;; Anchor the outgoing area to the verified argument stores, not to untrusted frame-size metadata.
+;; An ambiguous depth never earns a scratch exemption.
+(def xav-t2-check-no-stray-out-stores ((arch str) (fn-name str) imap (n i64) (out-bytes i64) used (sp-at vec))
+  (if (fx<= out-bytes 0) (values t "OK")
+    (let ((base (map-fold (lambda ((old i64) i _v) -> i64
+                            (let ((sp (at sp-at i))) (if (or (fx= old 3) (fx= sp old)) sp 2))) 3 used)))
+      (xav-t2-stray-loop arch fn-name imap 0 n out-bytes used sp-at base))))
+
+;; Compare full byte spans at each CFG-derived SP, including partial overlaps reaching up from scratch.
+(def- xav-t2-stray-loop ((arch str) (fn-name str) imap (i i64) (n i64) (out-bytes i64) used (sp-at vec) (base-sp i64))
   (cond
-    ((or (fx<= out-bytes 0) (fx>= i n)) (values t "OK"))
-    ((has used i) (xav-t2-check-no-stray-out-stores arch fn-name imap (fx+ i 1) n out-bytes used))
+    ((fx>= i n) (values t "OK"))
+    ((has used i) (xav-t2-stray-loop arch fn-name imap (fx+ i 1) n out-bytes used sp-at base-sp))
     (t
-     (let* ((ins (vec-ref imap i))
-            (prev (if (fx> i 0) (vec-ref imap (fx- i 1)) nil))
-            (a64-tmp-spill (and (equal arch "a64") (equal ins '(str-x 16 31 0)) (equal prev '(sub-i 31 31 16))))
-            (hit
-              (cond
-                ((or a64-tmp-spill (not (pairp ins))) nil)
-                ((equal arch "a64")
-                 (bind (is-st base lo hi) (xav-t2-a64-store-span ins)
-                   (and is-st (fx= base 31) (fx< lo out-bytes) (fx> hi 0))))
-                (t
-                 (bind (mk base disp w) (xav-amir-mem-info ins)
-                   (and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (fx= base 4)
-                        (fx< disp out-bytes) (fx> (fx+ disp w) 0)))))))
+     (let* ((ins (vec-ref imap i)) (sp (at sp-at i))
+            (lo-out (if (and (fx<= base-sp 0) (fx< sp base-sp)) (fx- base-sp sp) 0))
+            (hi-out (fx+ lo-out out-bytes))
+            (hit (cond
+                   ((not (pairp ins)) nil)
+                   ((equal arch "a64")
+                    (bind (is-st base lo hi) (xav-t2-a64-store-span ins)
+                      (and is-st (fx= base 31) (fx< lo hi-out) (fx> hi lo-out))))
+                   (t
+                    (bind (mk base disp w) (xav-amir-mem-info ins)
+                      (and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (fx= base 4)
+                           (fx< disp hi-out) (fx> (fx+ disp w) lo-out)))))))
        (if hit
          (values nil (cat fn-name "@" (str i) ": stray store into Tier-2 outgoing stack area"))
-         (xav-t2-check-no-stray-out-stores arch fn-name imap (fx+ i 1) n out-bytes used))))))
+         (xav-t2-stray-loop arch fn-name imap (fx+ i 1) n out-bytes used sp-at base-sp))))))
 
 ;; True when `imap` contains at least one call instruction (`bl`/`blr` on a64, op `9`/`59` on x64).
 (def- xav-t2-has-any-call-p ((arch str) imap (i i64) (n i64)) -> bool
@@ -2449,7 +2459,7 @@
                                     (if (xav-t2-pool-ovf-p pool2)
                                       (values nil (cat fn-name ": Tier-2 token interner budget exceeded"))
                                       (bind (ok2 msg2)
-                                        (xav-t2-check-calls arch fn-name cs air-call-list out-b tot-bytes imap1 air-toks snaps pool2)
+                                        (xav-t2-check-calls arch fn-name cs air-call-list out-b tot-bytes imap1 air-toks snaps pool2 fent)
                                         (cond
                                           ((not ok2) (values nil msg2))
                                           (raw-mv-p

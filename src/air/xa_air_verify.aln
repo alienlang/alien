@@ -1223,14 +1223,14 @@
 
 ;; True for opcodes handled by xa-air-v-check-inst-typing-vec-a.
 (def- xa-air-v-typing-vec-a-op-p (opstr) -> bool
-  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.umin|v.umax|v.uadd.sat|v.usub.sat|v.fma|v.cmpeq|v.cmpgt|v.select|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|v.sar|v.shufb|v.unpcklq|"))
+  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.umin|v.umax|v.uadd.sat|v.usub.sat|v.fma|v.rmadd|v.cmpeq|v.cmpgt|v.select|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|v.sar|v.shr.v|v.shl.v|v.sar.v|v.shufb|v.unpcklq|"))
 
-;; Check unsigned byte-vector SIMD ops (`v.umin`/`v.umax`: any `(vec i8 N)`; `v.uadd.sat`/`v.usub.sat`: exact `(vec i8 16)`).
+;; Check unsigned byte-vector SIMD ops (`v.umin`/`v.umax`: any `(vec i8 N)`; `v.uadd.sat`/`v.usub.sat`: `(vec i8 16|32|64)`).
 (def- xa-air-v-check-u8-vec-op (opstr ndsts d0ty args valtbl fn-name blk-name src errs)
   (let* ((sat (or (equal opstr "v.uadd.sat") (equal opstr "v.usub.sat")))
          (ok (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty) (equal (str (nth 1 d0ty)) "i8")
-                  (or (not sat) (equal (nth 2 d0ty) 16))))
-         (msg (cat opstr (if sat " must produce one (vec i8 16) dst" " must produce one (vec i8 N) dst")))
+                  (or (not sat) (equal (nth 2 d0ty) 16) (equal (nth 2 d0ty) 32) (equal (nth 2 d0ty) 64))))
+         (msg (cat opstr (if sat " must produce one (vec i8 16|32|64) dst" " must produce one (vec i8 N) dst")))
          (e1 (if ok errs (xa-air-v-push-err errs fn-name blk-name src msg))))
     (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
 
@@ -1291,7 +1291,7 @@
                         (fx= (xa-air-type-bytes d0ty) 32)))
               (e1 (if ok0 errs (xa-air-v-push-err errs fn-name blk-name src "v.unpcklq expects 32-byte integer vectors"))))
          (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
-      ((xa-air-v-tok-in-p opstr "|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|")
+      ((xa-air-v-tok-in-p opstr "|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.rmadd|v.shl.v|v.shr.v|v.sar.v|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|")
        (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty))
                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce vec dst")))))
          (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
@@ -1727,6 +1727,7 @@
     (case c0
       (108
        (cond
+         ((xa-fs-s3-air-op-p opstr) (xa-fs-s3-air-check-inst inst valtbl fn-name blk-name errs))
          ((xa-air-v-typing-mem-op-p opstr)
           (xa-air-v-check-inst-typing-mem inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
          ((xa-air-v-typing-conv-op-p opstr)
@@ -1773,6 +1774,7 @@
          (t (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "No typing rule for AIR opcode " opstr)))))
       (118
        (cond
+         ((xa-fs-s3-air-op-p opstr) (xa-fs-s3-air-check-inst inst valtbl fn-name blk-name errs))
          ((xa-air-v-typing-vec-a-op-p opstr)
           (xa-air-v-check-inst-typing-vec-a inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
          ((xa-air-v-typing-vec-b-op-p opstr)

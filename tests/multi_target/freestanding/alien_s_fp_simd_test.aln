@@ -979,8 +979,8 @@
       (list irv "--verify-elf-mir" elf-bin "--target" "x86-64-none" "--strict-unpriv" "--air-file" elf-mir "--compiler" comp))
     (fp-ok "M5b pos: --verify-elf-mir --target x86-64-none --strict-unpriv --allow-fp-simd passes baseline SSE2 packed ELF"
       (list irv "--verify-elf-mir" elf-bin "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" elf-mir "--compiler" comp))
-    ;; M4: Saturation width parity -- reject 8, 32, and 64 lanes on v.uadd.sat / v.usub.sat in both Tier A and Tier B.
-    (run-sat-width-neg-checks comp irv d (list 8 32 64))
+    ;; M4: Saturation width parity -- reject invalid lane counts (8, 128) on v.uadd.sat / v.usub.sat in both Tier A and Tier B.
+    (run-sat-width-neg-checks comp irv d (list 8 128))
     t))
 
 ;; Reject non-16-byte lane counts (8, 32, 64) on v.uadd.sat and v.usub.sat in both Tier A (compiler) and Tier B (IRV).
@@ -996,14 +996,14 @@
            (m2 (cat "(air-module \"v\" (func sat_s" ws " " params " -> ((vec i8 " ws ")) (attrs) (block b0 " params " (= (r1 (vec i8 " ws ")) (v.usub.sat a b)) (ret r1))))\n")))
       (write-file p1 m1)
       (write-file p2 m2)
-      (fp-fail (cat "M4 Tier-B neg: v.uadd.sat rejects (vec i8 " ws ")") "vec i8 16" (list irv "--air-file" p1))
-      (fp-fail (cat "M4 Tier-B neg: v.usub.sat rejects (vec i8 " ws ")") "vec i8 16" (list irv "--air-file" p2))
+      (fp-fail (cat "M4 Tier-B neg: v.uadd.sat rejects (vec i8 " ws ")") "vec i8 16|32|64" (list irv "--air-file" p1))
+      (fp-fail (cat "M4 Tier-B neg: v.usub.sat rejects (vec i8 " ws ")") "vec i8 16|32|64" (list irv "--air-file" p2))
       (let ((r1 (sys-exec (list comp "--call" "xa-air-verify-str" "--arg" m1) ""))
             (r2 (sys-exec (list comp "--call" "xa-air-verify-str" "--arg" m2) "")))
         (fp-check (cat "M4 Tier-A neg: xa-air-verify-str rejects v.uadd.sat (vec i8 " ws ")")
-          (and (fx= (at r1 0) 0) (s/contains (at r1 1) "must produce one (vec i8 16) dst")))
+          (and (fx= (at r1 0) 0) (s/contains (at r1 1) "must produce one (vec i8 16|32|64) dst")))
         (fp-check (cat "M4 Tier-A neg: xa-air-verify-str rejects v.usub.sat (vec i8 " ws ")")
-          (and (fx= (at r2 0) 0) (s/contains (at r2 1) "must produce one (vec i8 16) dst"))))
+          (and (fx= (at r2 0) 0) (s/contains (at r2 1) "must produce one (vec i8 16|32|64) dst"))))
       (run-sat-width-neg-checks comp irv d (cdr widths)))))
 
 ;; Run forged symbol-name and forged string-mode MIR negative checks on x86-64 and AArch64.
@@ -1036,8 +1036,8 @@
         (bad-sha (cat d "/bad_a64_sha.mir")) (bad-isr-x64 (cat d "/bad_isr_x64.mir"))
         (bad-isr-a64 (cat d "/bad_isr_a64.mir")) (bsw-src (cat d "/bswap_only.aln"))
         (air-ok (cat d "/sat_ok.air")) (air-bad1 (cat d "/sat_bad_add.air")) (air-bad2 (cat d "/sat_bad_sub.air")))
-    (write-file bad-ro "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"bad_ro\" 0 nil nil ((0 \"bad_ro\") (180 0 \"d0\") (4 0 0) (21)))))\n")
-    (write-file bad-avx "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"bad_avx\" 0 nil nil ((0 \"bad_avx\") (123 0 0 1) (4 0 0) (21)))))\n")
+    (write-file bad-ro "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn_bad_ro\" 0 0 t ((0 \"xfn_bad_ro\") (180 0 \"xbx_dfk_0\") (4 0 7) (21)) nil)))\n")
+    (write-file bad-avx "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn_bad_avx\" 0 0 t ((0 \"xfn_bad_avx\") (123 0 0 1) (4 0 7) (21)) nil)))\n")
     (write-file bad-a64 "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"bad_x28\" 0 nil nil ((lbl \"bad_x28\") (fmov-dx 0 28) (ret)))))\n")
     (write-file bad-sha "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"bad_sha\" 0 0 t ((lbl \"bad_sha\") (v-sha256h 0 1 2) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls))))))\n")
     (write-file bad-isr-x64 "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:bad_isr\" 0 0 isr ((0 \"xfn:bad_isr\") (118 0 0) (4 0 0) (21)) nil)))\n")

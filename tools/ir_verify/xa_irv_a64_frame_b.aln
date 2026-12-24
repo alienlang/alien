@@ -1489,6 +1489,24 @@
                 (if (fx= (fxand fl 2) 0) fp-ic (cons nm fp-ic))
                 (if (fx= (fxand fl 2048) 0) hof-ic (cons nm hof-ic))))))))))
 
+;; Precompute proven return upper bounds `callee -> U > 0` strictly for direct callees of `ro-set` functions in `cfgm`.
+(def xav-a64-build-ret-ubs ((cfgm map) (ro-set xai-str-set)) -> xai-str-int-map
+  (if (fx= (map-len ro-set) 0)
+    (map)
+    (let ((cands (map-fold
+                   (lambda ((acc xai-str-set) (nm str) _v) -> xai-str-set
+                     (let ((cfg (get-or cfgm nm nil)))
+                       (if (pairp cfg)
+                         (xav-list-fold (lambda ((a xai-str-set) (t0 str)) -> xai-str-set
+                                          (if (and (stringp t0) (has cfgm t0)) (put a t0 t) a))
+                           acc (nth 6 cfg))
+                         acc)))
+                   (map) ro-set)))
+      (map-fold (lambda ((m xai-str-int-map) (cn str) _v) -> xai-str-int-map
+                  (let ((u (xav-a64-fn-ret-ubnd (get cfgm cn))))
+                    (if (fx> u 0) (put m cn u) m)))
+        (map) cands))))
+
 ;; Precompute once per module `(vec sums clo-gen icalls fpfns clo-stin clo-astin t5-preds ro-set has-tcout xstr-lens
 ;; clo-cs ret-ubs clo-rno clo-oc param-ubs clo-aoc clo-agen rat sclo-m)` (slot 18 = HOF closure-specialization cache).
 (def xav-a64-build-sa-ret ((cfgs list) (cfgm map) (mv-sets vec) (rmv-m xai-str-int-map) (mir-fns list) lmod (raw-s-p bool)) -> vec

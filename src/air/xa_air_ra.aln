@@ -819,11 +819,12 @@
                      (102 (if (equal ty "f64") "f64" (xa-air-ra-norm-rep ty)))
                      (98 (if (equal ty "b1") "b1" (xa-air-ra-norm-rep ty)))
                      (else (xa-air-ra-norm-rep ty))))
-                  (t (xa-air-ra-norm-rep ty)))))
+                  (t (xa-air-ra-norm-rep ty))))
+           (sb (if (equal rep "simd") (xa-air-ra-vec-ty-bytes ty) 8)))
       (xa-air-ra-bridge-vregs-scan (cdr vars) valtbl (fx+ vid 1)
         (and ok (pairp ent) (eq (car ent) vid))
         (cons rep reps)
-        (cons (vec vid nm rep) acc)))))
+        (cons (if (fx> sb 16) (vec vid nm rep sb) (vec vid nm rep)) acc)))))
 
 ;; AIR -> Mock-MIR Bridge (xa-air-ra-from-air-fn)
 ;; Assigns dense sequential vreg IDs to ordered AIR variables and builds name-to-vid and vid-to-rep maps.
@@ -832,14 +833,15 @@
     (list vmap vrep-m (xa-air-list-to-vec (reverse acc)))
     (let* ((nm (car vars))
            (ty (nth 1 (if (null valtbl) nil (get valtbl nm))))
-           (rep (xa-air-ra-norm-rep (if (null ty) "val" ty))))
+           (rep (xa-air-ra-norm-rep (if (null ty) "val" ty)))
+           (sb (if (equal rep "simd") (xa-air-ra-vec-ty-bytes ty) 8)))
       (xa-air-ra-bridge-vregs-loop
         (cdr vars)
         valtbl
         (fx+ vid 1)
         (put vmap nm vid)
         (put vrep-m vid rep)
-        (cons (vec vid nm rep) acc)))))
+        (cons (if (fx> sb 16) (vec vid nm rep sb) (vec vid nm rep)) acc)))))
 
 ;; Maps every AIR block label name to its dense integer block ID.
 (def xa-air-ra-bridge-blk-map-loop (blocks i n (bmap !map)) -> !map

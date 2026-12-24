@@ -1147,6 +1147,7 @@
           (if (xa-air-rt-s-form-p x 3) (cons 'i64 (xa-air-rt-s-mmio-form x env fs nil)) (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
          (else
           (cond
+            ((xa-fs-s3-simd-expr-op-p op) (xa-fs-s3-simd-expand-expr x env fs))
             ((xa-fs-at-expr-op-p op) (cons 'i64 (xa-fs-at-expand-form x env fs nil)))
             ((xa-fs-s3-expr-op-p op) (xa-fs-s3-expand-expr x env fs))
             ((xa-air-rt-s-fp-expr-op-p op) (xa-air-rt-s-expand-fp-expr x env fs))
@@ -1415,7 +1416,8 @@
                     (xa-cl3 (cat "xa-s-al2-" lnm) z 0
                       (xa-cl3 lnm z n (xa-cl3 z lnm (- 0 n) fs))))))
            (env1 (xa-sb-put "xa-s-lb-id" (fx+ id 1)
-                   (xa-sb-put nm (list psym lsym t bsym 'u8 (cat "xa-s-lb:" (str id)) psym n 0) env)))
+                   (xa-sb-put (cat "xa-s-orig-param:" nm) nil
+                     (xa-sb-put nm (list psym lsym t bsym 'u8 (cat "xa-s-lb:" (str id)) psym n 0) env))))
            (r (xa-air-rt-s-stmts rest env1 fs1 brk nil nil))
            (zstmts (xa-air-rt-s-zero-init psym n id (xa-sb-get-val "xa-s-opt-size" env)))
            (wrapped (cons 'let* (cons (list (list psym 'ptr (list 'alloca n))
@@ -1459,7 +1461,7 @@
                     (list psym lsym mut-p bsym 'u8 root (nth 6 sl) (nth 7 sl) tsym)
                     (list psym lsym mut-p bsym 'u8 root)))
            (fs3 (xa-cl3 (xa-air-rt-s-zero) lnm 0 fs2))
-           (env1 (xa-sb-put "xa-s-lb-id" (fx+ id 1) (xa-sb-put nm sub-b env)))
+           (env1 (xa-sb-put "xa-s-lb-id" (fx+ id 1) (xa-sb-put (cat "xa-s-orig-param:" nm) nil (xa-sb-put nm sub-b env))))
            (r (xa-air-rt-s-stmts rest env1 fs3 brk nil nil))
            (inner-bs (if (and is-lb (not (equal p-off 0)))
                        (list (list tsym 'i64 (list '+ p-off osym))
@@ -1683,7 +1685,8 @@
          (if (fx= n 1) (list (list 'fence (cond ((eq op 'fence-acq) 'io-acq) ((eq op 'fence-rel) 'io-rel) (t 'io-seq))) fs nil brk)
            (error "Alien-S: unsupported statement or wrong operand count")))
         (atomic-fence (xa-fs-at-expand-fence x env fs brk))
-        (else (cond ((xa-fs-at-stmt-op-p op)
+        (else (cond ((xa-fs-s3-simd-stmt-op-p op) (xa-fs-s3-simd-expand-stmt x env fs brk))
+                    ((xa-fs-at-stmt-op-p op)
                      (let* ((info (xa-fs-at-info op)) (w (nth 0 info)) (ba (nth 4 info))
                             (_ok (if (xa-fs-at-arity-ok-p x info) t (error "Alien-S: unsupported statement or wrong operand count")))
                             (b (xa-air-rt-s-binding (nth 1 x) env)) (exp (xa-fs-at-expand-form x env fs t)))
@@ -1715,7 +1718,8 @@
        (if want-mut
          (error "Alien-S: (bytes ...) literal is read-only and cannot be bound as (slice u8 mut)")
          (let* ((sl (xa-air-rt-s-slice rhs env))
-                (r (xa-air-rt-s-stmts body (xa-sb-put (xa-air-rt-s-name nm) sl env) fs brk nil nil)))
+                (snm (xa-air-rt-s-name nm))
+                (r (xa-air-rt-s-stmts body (xa-sb-put (cat "xa-s-orig-param:" snm) nil (xa-sb-put snm sl env)) fs brk nil nil)))
            (list (cons 'progn (nth 0 r)) (nth 1 r) (nth 2 r) (nth 3 r)))))
       (t (error "Alien-S: slice let-binding initializer must be (slice-sub ...) or (bytes ...)")))))
 
@@ -2533,10 +2537,12 @@
                           seen-sl)))
             (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen1 (fx+ widx 1) (cons ev acc))))
          (t (error "Alien-S: internal invalid call-leaf parameter kind")))))))
-;; Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
-;; Enforces call-free `fpu-state-transfer`, rejects calling `hw-isr`/`hw-isr-err`, and closes `isr` calls.
-(def- xa-air-rt-s-expand-call-leaf (callee args env fs)
-  (let* ((cnm (xa-air-rt-s-name callee))
+;; Public bridge for `isa-dispatch` (`via-disp = t`) and direct `call-leaf` (`via-disp = nil`).
+;; Enforces call-free `fpu-state-transfer`, forbids calling `hw-isr`/`hw-isr-err`, closes `isr` calls, and forbids `call-leaf` inside `with-fp-ctrl`.
+(def xa-air-rt-s-expand-call-leaf-isa (callee args env fs via-disp)
+  (let* ((_nf (if (xa-sb-get-val "xa-s-in-fp-ctrl" env)
+                (error "Alien-S: call-leaf is forbidden inside (with-fp-ctrl ...)") t))
+         (cnm (xa-air-rt-s-name callee))
          (ftbl (xa-sb-get-val "xa-s-fns" env))
          (e (if (null ftbl) nil (xa-sb-get cnm ftbl))))
     (if (null e)
@@ -2549,6 +2555,11 @@
                     (error (cat "Alien-S: (attrs fpu-state-transfer) leaf must be call-free; cannot call-leaf " cnm)) t))
              (_hw (if (or (eq callee-isr 'hw-isr) (eq callee-isr 'hw-isr-err))
                     (error (cat "Alien-S: cannot call-leaf hardware ISR entry " cnm "; use (isr-addr " cnm ")")) t))
+             (callee-isas (if (fx>= (xa-list-len info) 8) (nth 7 info) nil))
+             (caller-isas (xa-sb-get-val "xa-s-fn-isas" env))
+             (_iok (if (or via-disp (null callee-isas) (xa-fs-s3-isa-subset-p callee-isas caller-isas)) t
+                     (error (cat "Alien-S: unguarded direct call-leaf into higher-ISA leaf " cnm " (use isa-dispatch)"))))
+             (_fok (xa-fs-s3-check-call-feat-args cnm args env))
              (_isr (if (and (xa-sb-get-val "xa-s-isr" env) (not (eq callee-isr t)))
                      (error (cat "Alien-S: ISR leaf cannot call non-ISR leaf " cnm))
                      (xa-fs-s3-check-isr-args callee-isr args env cnm)))
@@ -2563,6 +2574,10 @@
                    (t (if sync-p 'xa-s-call-leaf-sync 'xa-s-call-leaf)))))
         (cons (if (or (xa-air-rt-s-ptr-ast-p ret-ty) (xa-air-rt-s-cfn-ty-p ret-ty)) ret-ty v2rt)
               (cons op (cons cnm (xa-air-rt-s-call-args args kinds env fs (map) 0 nil))))))))
+;; Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
+;; Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
+(def- xa-air-rt-s-expand-call-leaf (callee args env fs)
+  (xa-air-rt-s-expand-call-leaf-isa callee args env fs nil))
 ;; Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`.
 (def- xa-air-rt-s-scan-mod (forms extc-m stbl ftbl edges defs names ptr-bytes)
   (if (null forms)
@@ -2591,11 +2606,12 @@
                 (ap (xa-fs-p3-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
                 (isr-p (nth 0 ap))
                 (_hwchk (xa-fs-s3-check-hw-isr-sig nm isr-p (nth 2 f) (nth 4 f)))
+                (isas (nth 3 ap))
                 (src (nth 2 ap))
                 (dep0 (xa-air-rt-s-collect-deps src nil nil))
                 (dep (cons (car dep0) (or (cdr dep0) (xa-air-rt-s-uses-extc-p src extc-m)))))
            (xa-air-rt-s-scan-mod (cdr forms) extc-m stbl
-             (xa-sb-put nm (list isr-p rty kinds nm nil (car abi-sig) (cdr abi-sig)) ftbl)
+             (xa-sb-put nm (list isr-p rty kinds nm nil (car abi-sig) (cdr abi-sig) isas) ftbl)
              (xa-sb-put nm dep edges) (cons f defs) (cons nm names) ptr-bytes)))
         (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), (extern-c ...), or (def name (params...) -> i64|u64|f32|f64|(ptr ...)|(values T0 T1) ...) in module"))))))
 ;; Expands a typed Alien-S leaf with struct-layout, sibling-leaf, extern-c, rodata, `-Os`, syscall, and static context.
@@ -2616,10 +2632,12 @@
              (p (xa-air-rt-s-params (nth 2 form) (map) nil nil))
              (ap (xa-fs-p3-parse-def-attrs (cdr (cdr (cdr (cdr (cdr form)))))))
              (isr-p (nth 0 ap)) (md (nth 1 ap)) (src (nth 2 ap))
-             (env0 (xa-sb-put "xa-s-ret-ty" rty
+             (fn-isas (nth 3 ap))
+             (env0 (xa-fs-s3-init-fn-env opt-size src (nth 2 form) fn-isas rty
                      (xa-sb-put "xa-s-rel" (xa-air-rt-s-relevant src (xa-air-rt-s-slice-syms (nth 2 form) nil)) (nth 0 p))))
              (env1 (if (null stbl) env0 (xa-sb-put "xa-s-structs" stbl env0)))
-             (env2 (if (null ftbl) env1 (xa-sb-put "xa-s-syncs" syncs (xa-sb-put "xa-s-fns" ftbl env1))))
+             (env2 (if (null ftbl) env1 (xa-sb-put "xa-s-feat-reqs" (cdr syncs)
+                                          (xa-sb-put "xa-s-syncs" (car syncs) (xa-sb-put "xa-s-fns" ftbl env1)))))
              (env2a (if allow-sys (xa-sb-put "xa-s-syscall-abi" allow-sys env2) env2))
              (env2b (if (and (mapp extc-m) (fx> (map-len extc-m) 0)) (xa-sb-put "xa-s-extc" extc-m env2a) env2a))
              (env2c (if allow-ext (xa-sb-put "xa-s-allow-ext" t env2b) env2b))
@@ -2645,16 +2663,17 @@
              (ngpr (xa-air-rt-s-gpr-param-count (nth 1 p) 0))
              (fs-stk (and (not (null ftbl)) (fx> ngpr 6)))
              (ra0 (cond
-                    ((eq isr-p 'hw-isr) '(noguard no-tc isr hw-isr))
-                    ((eq isr-p 'hw-isr-err) '(noguard no-tc isr hw-isr-err))
-                    ((and (eq isr-p 'fpu-xfer) fs-stk) '(noguard no-tc noinline fpu-state-transfer fs-stack))
-                    ((eq isr-p 'fpu-xfer) '(noguard no-tc noinline fpu-state-transfer))
-                    ((and isr-p fs-stk) '(noguard no-tc isr fs-stack))
-                    (isr-p '(noguard no-tc isr))
+                    ((eq isr-p 'hw-isr) '(noguard no-tc isr hw-isr fs-leaf))
+                    ((eq isr-p 'hw-isr-err) '(noguard no-tc isr hw-isr-err fs-leaf))
+                    ((and (eq isr-p 'fpu-xfer) fs-stk) '(noguard no-tc noinline fpu-state-transfer fs-stack fs-leaf))
+                    ((eq isr-p 'fpu-xfer) '(noguard no-tc noinline fpu-state-transfer fs-leaf))
+                    ((and isr-p fs-stk) '(noguard no-tc isr fs-stack fs-leaf))
+                    (isr-p '(noguard no-tc isr fs-leaf))
                     ((null ftbl) '(noguard))
-                    (fs-stk '(noguard no-tc fs-stack))
-                    (t '(noguard no-tc))))
-             (rattrs (cons 'attrs (if mv-p (xa-append-fast ra0 '(raw-mv)) ra0)))
+                    (fs-stk '(noguard no-tc fs-stack fs-leaf))
+                    (t '(noguard no-tc fs-leaf))))
+             (ra1 (if mv-p (xa-append-fast ra0 '(raw-mv)) ra0))
+             (rattrs (cons 'attrs (xa-fs-s3-fn-rattrs form src fn-isas ra1)))
              (rout-rtys (if (or (xa-air-rt-s-ptr-ast-p rty) (xa-air-rt-s-cfn-ty-p rty)) '(i64) (xa-fs-p3-v2-ret-tys rty))))
         ;; Module leaves use the raw scalar ABI. Standalone runtime leaves keep Alien's multiple-value protocol.
         (append (list 'routine name (nth 1 p) '-> rout-rtys rattrs) stmts)))))
@@ -2668,6 +2687,9 @@
       (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs extc-m ctbl lmap opt-size allow-ext allow-sys sctx) acc))))
 ;; Expands a typed Alien-S module using pre-collected `ro`, `-Os`, `--allow-extern-c`, `--allow-fp-simd`, `allow-br`, syscall policy, and `sctx`.
 (def xa-air-rt-s-expand-mod-full-ro-st-p3 (forms opt-size ro allow-extc allow-fp allow-br allow-sys sctx)
+  (xa-air-rt-s-expand-mod-ro-st-reqs forms opt-size ro allow-extc allow-fp allow-br allow-sys sctx (car (xa-fs-s3-compute-feat-reqs forms))))
+;; Share the source closure with MIR metadata generation.
+(def xa-air-rt-s-expand-mod-ro-st-reqs (forms opt-size ro allow-extc allow-fp allow-br allow-sys sctx reqs)
   (let* ((_st (if (and (null sctx) (xa-fs-s3-has-statics-p forms))
                 (error "Alien-S: static-buf/static-data/static-i64/static-u32 require the freestanding Typed Alien-S compiler") t))
          (ec (xa-air-rt-s-collect-extc forms allow-extc allow-fp))
@@ -2684,7 +2706,7 @@
          (names (nth 4 sc))
          (_vref (xa-air-rt-s-validate-mod-refs stbl ftbl extc-m))
          (cg (xa-fs-p3-check-call-graph names defs edges nil allow-br))
-         (syncs (nth 0 cg))
+         (syncs (cons (nth 0 cg) reqs))
          (sctx1 (xa-fs-s3-with-psums sctx defs ftbl)))
     (cons (xa-air-rt-s-expand-defs defs stbl ftbl syncs extc-m ctbl lmap opt-size allow-extc allow-sys sctx1 nil) cg)))
 (def xa-air-rt-s-expand-mod-full-st-p3 (forms opt-size allow-extc allow-fp allow-br allow-sys sctx)
@@ -2875,7 +2897,7 @@
                   (error "Alien-S: let-mv binding must be (name i64|u64)")))
            (nm (xa-air-rt-s-name (car b)))
            (_dup (if (null (xa-sb-get nm seen)) t (error (cat "Alien-S: duplicate let-mv binding " nm)))))
-      (xa-air-rt-s-mv-binds (cdr bs) (xa-fs-p3-put-nty nm 'i64 (xa-sb-put nm 'i64 env)) (xa-air-rt-s-elim-shadow fs nm env)
+      (xa-air-rt-s-mv-binds (cdr bs) (xa-sb-put (cat "xa-s-orig-param:" nm) nil (xa-fs-p3-put-nty nm 'i64 (xa-sb-put nm 'i64 env))) (xa-air-rt-s-elim-shadow fs nm env)
         (xa-sb-put nm t seen) (xa-cl2 (car b) 'i64 acc) (cons nm names)))))
 ;; Expands `(let-mv ((name ty) ...) <mv-isa-form | (call-leaf ...)> body...)` into Alien-S v2 `let-mv`.
 (def- xa-air-rt-s-expand-let-mv (x env fs brk)

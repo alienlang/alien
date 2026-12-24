@@ -1,4 +1,4 @@
-;;; src/ir/xa_ir_asm_enc_p3.aln -- x86-64 privileged ISA opcode sizing/encoding/GAS (opcodes 421..439)
+;;; src/ir/xa_ir_asm_enc_p3.aln -- x86-64 privileged ISA (opcodes 421..439), wide/ML SIMD & MXCSR (opcodes 455..477),
 ;;; and factored scalar ALU32 / CRC32C / AVX2-int helpers keeping xa_ir_asm.aln and xa_ir_asm_enc.aln <= 2,950 LOC.
 ;;; Pure Stage-0 Alien dialect (zero defvar/setq/while).
 
@@ -296,3 +296,144 @@
       ((401 402) (cons (xa-pk6 98 (xa-evex-p0 2 d 0 1) (if (fx= op 401) 126 254) 72 56 (xa-modrm 3 (xa-reg-lo d) 1)) acc))
       ((403 404) (cons (xa-pk6 98 (xa-evex-p0 2 1 0 d) (if (fx= op 403) 126 254) 72 57 (xa-modrm 3 1 (xa-reg-lo d))) acc))
       (else (xa-x64-mir-unknown-err op)))))
+
+;;; ============================================================================
+;;; Wide/ML SIMD & MXCSR Opcodes (`455..477`)
+;;; ============================================================================
+
+;; True when x86-64 MIR opcode `op` is a Wave S3-3 SIMD/ML/MXCSR opcode (`455..477`).
+(def xa-p3-x64-op-p ((op i64)) -> bool (and (fx>= op 455) (fx<= op 477)))
+
+;; Format ZMM register name `zmm0..zmm15` for GAS listings.
+(def- xa-p3-zmm-name ((r i64)) -> str (cat "zmm" (str r)))
+
+;; Format `[base + disp]` memory operand for GAS listings.
+(def- xa-p3-gas-mem ((base i64) (disp i64)) -> str
+  (cond
+    ((fx= disp 0) (xa-cat3 "[" (xa-reg-name base) "]"))
+    ((fx> disp 0) (xa-cat5 "[" (xa-reg-name base) " + " (str disp) "]"))
+    (t (xa-cat5 "[" (xa-reg-name base) " - " (str (fx- 0 disp)) "]"))))
+
+;; Exact encoded byte size of x86-64 opcodes `455..477`.
+(def xa-p3-inst-size (ins) -> i64
+  (let ((op (car ins)))
+    (case op
+      ;; stmxcsr-m (476), ldmxcsr-m (477): [REX.B] 0F AE /3|/2 mem-tail
+      ((476 477)
+       (let ((b (nth 1 ins)) (d (nth 2 ins)))
+         (fx+ (if (fx>= b 8) 3 2) (xa-mem-tail-len b d))))
+      ;; EVEX (455..460 vpdpbusd/vdpbf16ps, 468..469 vpaddusb/vpsubusb zmm, 473 vcvtneps2bf16-xy) and VEX+imm8 (465 vcvtps2ph-xyi): 6 B
+      ((455 456 457 458 459 460 465 468 469 473) 6)
+      ;; 3-byte VEX 2/3-reg (461..463 shifts, 464 vcvtph2ps-yx, 466..467 vpaddusb/vpsubusb ymm, 470 vpbroadcastd-yx, 471..472 fma128, 474..475 vpmadd*): 5 B
+      ((461 462 463 464 466 467 470 471 472 474 475) 5)
+      (else (xa-x64-mir-unknown-err op)))))
+
+;; Encode a 6-byte EVEX 3-operand register instruction (`62 P0 P1 P2 opc ModRM`) for `xmm`/`ymm`/`zmm` 0..15.
+(def- xa-p3-enc-evex-rrr ((mm i64) (pp i64) (w i64) (ll i64) (opc i64) (d i64) (s1 i64) (s2 i64) acc)
+  (let* ((dr (xa-chk-reg16 d "evex-p3"))
+         (v1 (xa-chk-reg16 s1 "evex-p3"))
+         (r2 (xa-chk-reg16 s2 "evex-p3"))
+         (p0 (xa-evex-p0 mm dr 0 r2))
+         (p1 (fxor (fxshl w 7) (fxor (fxshl (fx- 15 (fxand v1 15)) 3) (fxor 4 pp))))
+         (p2 (fxor (fxshl ll 5) 8))
+         (mrm (xa-modrm 3 (xa-reg-lo dr) (xa-reg-lo r2))))
+    (cons (xa-pk6 98 p0 p1 p2 opc mrm) acc)))
+
+;; Encode `[REX.B] 0F AE /ext [base + disp]` for `stmxcsr-m` (`ext=3`) and `ldmxcsr-m` (`ext=2`).
+(def- xa-p3-enc-mxcsr ((ext i64) (base i64) (disp i64) acc)
+  (let* ((b (xa-chk-reg16 base "mxcsr"))
+         (a0 (if (fx>= b 8) (cons (xa-pk3 65 15 174) acc) (cons (xa-pk2 15 174) acc))))
+    (xa-enc-mem-tail-raw ext (xa-reg-lo b) disp a0)))
+
+;; Encode 5-byte 3-byte VEX.128 3-operand `xmm` instruction (`C4 b1 b2 opc ModRM`).
+(def- xa-p3-enc-vex128-rrr ((mm i64) (pp i64) (w i64) (opc i64) (d i64) (s1 i64) (s2 i64) acc)
+  (let* ((dr (xa-chk-reg16 d "vex128-p3"))
+         (v1 (xa-chk-reg16 s1 "vex128-p3"))
+         (r2 (xa-chk-reg16 s2 "vex128-p3"))
+         (b1 (xa-vex-b1 (xa-reg-hi dr) (xa-reg-hi r2) mm))
+         (b2 (xa-vex-b2-pp w v1 0 pp))
+         (mrm (xa-modrm 3 (xa-reg-lo dr) (xa-reg-lo r2))))
+    (cons (xa-pk5 196 b1 b2 opc mrm) acc)))
+
+;; Encode x86-64 opcodes `455..477` into packed raw byte chunks.
+(def xa-p3-enc-inst-raw ((op i64) ins acc)
+  (case op
+    (476 (xa-p3-enc-mxcsr 3 (nth 1 ins) (nth 2 ins) acc))
+    (477 (xa-p3-enc-mxcsr 2 (nth 1 ins) (nth 2 ins) acc))
+    ;; AVX-512 VNNI vpdpbusd (EVEX.{128,256,512}.66.0F38.W0 50 /r)
+    (455 (xa-p3-enc-evex-rrr 2 1 0 0 80 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (456 (xa-p3-enc-evex-rrr 2 1 0 1 80 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (457 (xa-p3-enc-evex-rrr 2 1 0 2 80 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    ;; AVX-512 BF16 vdpbf16ps (EVEX.{128,256,512}.F3.0F38.W0 52 /r)
+    (458 (xa-p3-enc-evex-rrr 2 2 0 0 82 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (459 (xa-p3-enc-evex-rrr 2 2 0 1 82 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (460 (xa-p3-enc-evex-rrr 2 2 0 2 82 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    ;; AVX2 variable i32x8 shifts: vpsllvd (0x47=71), vpsrlvd (0x45=69), vpsravd (0x46=70)
+    (461 (xa-enc-vex-yyy-pp-raw 2 1 0 71 (xa-chk-reg16 (nth 1 ins) "vpsllvd") (xa-chk-reg16 (nth 2 ins) "vpsllvd") (xa-chk-reg16 (nth 3 ins) "vpsllvd") acc))
+    (462 (xa-enc-vex-yyy-pp-raw 2 1 0 69 (xa-chk-reg16 (nth 1 ins) "vpsrlvd") (xa-chk-reg16 (nth 2 ins) "vpsrlvd") (xa-chk-reg16 (nth 3 ins) "vpsrlvd") acc))
+    (463 (xa-enc-vex-yyy-pp-raw 2 1 0 70 (xa-chk-reg16 (nth 1 ins) "vpsravd") (xa-chk-reg16 (nth 2 ins) "vpsravd") (xa-chk-reg16 (nth 3 ins) "vpsravd") acc))
+    ;; 256-bit F16C: vcvtph2ps ymm, xmm (VEX.256.66.0F38.W0 13 /r)
+    (464 (xa-enc-vex-yy-pp-raw 2 1 19 (xa-chk-reg16 (nth 1 ins) "vcvtph2ps-yx") (xa-chk-reg16 (nth 2 ins) "vcvtph2ps-yx") acc))
+    ;; 256-bit F16C: vcvtps2ph xmm, ymm, imm8 (VEX.256.66.0F3A.W0 1D /r ib)
+    (465
+     (let* ((d (xa-chk-reg16 (nth 1 ins) "vcvtps2ph-xyi"))
+            (s (xa-chk-reg16 (nth 2 ins) "vcvtps2ph-xyi"))
+            (imm (xa-chk-u8 (nth 3 ins) "vcvtps2ph-xyi"))
+            (b1 (xa-vex-b1 (xa-reg-hi s) (xa-reg-hi d) 3))
+            (b2 (xa-vex-b2-pp 0 0 1 1))
+            (mrm (xa-modrm 3 (xa-reg-lo s) (xa-reg-lo d))))
+       (cons (xa-pk6 196 b1 b2 29 mrm imm) acc)))
+    ;; AVX2 256-bit unsigned saturating byte add/sub: vpaddusb (0xDC=220), vpsubusb (0xD8=216)
+    (466 (xa-enc-vex-yyy-pp-raw 1 1 0 220 (xa-chk-reg16 (nth 1 ins) "vpaddusb-yyy") (xa-chk-reg16 (nth 2 ins) "vpaddusb-yyy") (xa-chk-reg16 (nth 3 ins) "vpaddusb-yyy") acc))
+    (467 (xa-enc-vex-yyy-pp-raw 1 1 0 216 (xa-chk-reg16 (nth 1 ins) "vpsubusb-yyy") (xa-chk-reg16 (nth 2 ins) "vpsubusb-yyy") (xa-chk-reg16 (nth 3 ins) "vpsubusb-yyy") acc))
+    ;; AVX-512BW 512-bit unsigned saturating byte add/sub: vpaddusb (0xDC=220), vpsubusb (0xD8=216)
+    (468 (xa-p3-enc-evex-rrr 1 1 0 2 220 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (469 (xa-p3-enc-evex-rrr 1 1 0 2 216 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    ;; AVX2 256-bit i32 splat: vpbroadcastd ymm, xmm (VEX.256.66.0F38.W0 58 /r)
+    (470 (xa-enc-vex-yy-pp-raw 2 1 88 (xa-chk-reg16 (nth 1 ins) "vpbroadcastd-yx") (xa-chk-reg16 (nth 2 ins) "vpbroadcastd-yx") acc))
+    ;; FMA3 128-bit packed: vfmadd231ps (W0), vfmadd231pd (W1) (VEX.128.66.0F38 B8 /r)
+    (471 (xa-p3-enc-vex128-rrr 2 1 0 184 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (472 (xa-p3-enc-vex128-rrr 2 1 1 184 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    ;; AVX-512 BF16+VL: vcvtneps2bf16 xmm, ymm (EVEX.256.F3.0F38.W0 72 /r)
+    (473 (xa-p3-enc-evex-rrr 2 2 0 1 114 (nth 1 ins) 0 (nth 2 ins) acc))
+    ;; AVX2 256-bit dot-product helpers: vpmaddubsw (0F38 04), vpmaddwd (0F F5)
+    (474 (xa-enc-vex-yyy-pp-raw 2 1 0 4 (xa-chk-reg16 (nth 1 ins) "vpmaddubsw-yyy") (xa-chk-reg16 (nth 2 ins) "vpmaddubsw-yyy") (xa-chk-reg16 (nth 3 ins) "vpmaddubsw-yyy") acc))
+    (475 (xa-enc-vex-yyy-pp-raw 1 1 0 245 (xa-chk-reg16 (nth 1 ins) "vpmaddwd-yyy") (xa-chk-reg16 (nth 2 ins) "vpmaddwd-yyy") (xa-chk-reg16 (nth 3 ins) "vpmaddwd-yyy") acc))
+    (else (xa-x64-mir-unknown-err op))))
+
+;; Render Intel-syntax GAS listing lines for x86-64 opcodes `455..477`.
+(def xa-p3-gas-inst ((op i64) ins) -> str
+  (case op
+    (476 (xa-cat3 "  stmxcsr dword ptr " (xa-p3-gas-mem (nth 1 ins) (nth 2 ins)) "\n"))
+    (477 (xa-cat3 "  ldmxcsr dword ptr " (xa-p3-gas-mem (nth 1 ins) (nth 2 ins)) "\n"))
+    ((455 458)
+     (xa-cat5 (if (fx= op 455) "  vpdpbusd " "  vdpbf16ps ")
+       (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins))
+       (xa-cat3 ", " (xa-xmm-name (nth 3 ins)) "\n")))
+    ((456 459 461 462 463 466 467 474 475)
+     (xa-gas-yyy
+       (case op
+         (456 "  vpdpbusd ") (459 "  vdpbf16ps ") (461 "  vpsllvd ") (462 "  vpsrlvd ")
+         (463 "  vpsravd ") (466 "  vpaddusb ") (467 "  vpsubusb ") (474 "  vpmaddubsw ")
+         (else "  vpmaddwd "))
+       (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+    ((457 460 468 469)
+     (xa-cat5
+       (case op
+         (457 "  vpdpbusd ") (460 "  vdpbf16ps ") (468 "  vpaddusb ") (else "  vpsubusb "))
+       (xa-p3-zmm-name (nth 1 ins)) ", " (xa-p3-zmm-name (nth 2 ins))
+       (xa-cat3 ", " (xa-p3-zmm-name (nth 3 ins)) "\n")))
+    (464 (xa-cat5 "  vcvtph2ps " (xa-ymm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) "\n"))
+    (465 (xa-cat5 "  vcvtps2ph " (xa-xmm-name (nth 1 ins)) ", " (xa-ymm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
+    (470 (xa-cat5 "  vpbroadcastd " (xa-ymm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) "\n"))
+    ((471 472)
+     (xa-cat5 (if (fx= op 471) "  vfmadd231ps " "  vfmadd231pd ")
+       (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins))
+       (xa-cat3 ", " (xa-xmm-name (nth 3 ins)) "\n")))
+    (473 (xa-cat5 "  vcvtneps2bf16 " (xa-xmm-name (nth 1 ins)) ", " (xa-ymm-name (nth 2 ins)) "\n"))
+    (else (xa-x64-mir-unknown-err op))))
+
+;; True when `lbl` names an external non-`rt_` function symbol (disallowed as a conditional `jcc` target).
+(def xa-o2-ext-fn-lbl-p (lbl) -> bool
+  (and (stringp lbl) (fx> (len lbl) 0) (not (fx= (byte lbl 0) 46))
+       (not (and (fx>= (len lbl) 3) (string-eq-at lbl 0 "rt_")))))

@@ -976,7 +976,7 @@
 
 ;; Append `(sdata-table ...)` as the trailing root element of a canonical MIR dump `mir` (unchanged without statics).
 (def xa-fs-s3-mir (mir ro-pack)
-  (if (fx<= (xa-list-len ro-pack) 4)
+  (if (or (fx<= (xa-list-len ro-pack) 4) (null (nth 4 ro-pack)))
     mir
     (let* ((t1 (xa-fs-s3-trim-right mir (len mir))))
       (cat (sub mir 0 (fx- t1 1)) "\n(sdata-table" (xa-fs-s3-sdata-rows (vec-ref (nth 4 ro-pack) 1) nil) "))\n"))))
@@ -988,7 +988,7 @@
 
 ;; TLS label set of an extended ro-pack (nil when none).
 (def- xa-fs-s3-tls-set (ro-pack)
-  (if (fx<= (xa-list-len ro-pack) 4) nil
+  (if (or (fx<= (xa-list-len ro-pack) 4) (null (nth 4 ro-pack))) nil
     (xa-fs-s3-tls-set-rs (vec-ref (vec-ref (nth 4 ro-pack) 0) 0) nil)))
 ;; Collect the MIR labels of every `:tls` record into a set (nil when none).
 (def- xa-fs-s3-tls-set-rs (rs m)
@@ -1060,7 +1060,7 @@
 
 ;; Build the static-bearing relocatable object (ELF64 or Mach-O64), or nil when the module has no statics.
 (def xa-fs-s3-static-obj (cfg enc has-oob lay ro-pack)
-  (if (fx<= (xa-list-len ro-pack) 4)
+  (if (or (fx<= (xa-list-len ro-pack) 4) (null (nth 4 ro-pack)))
     nil
     (let* ((td (vec-ref cfg 0))
            (is-x64 (vec-ref cfg 2))
@@ -1270,7 +1270,7 @@
 
 ;; Scrub every leaf of a static-bearing module before `ret` (returns `prepped` unchanged when the module has no statics).
 (def xa-fs-s3-scrub-rets (prepped leaves call-m is-x64 ro-pack)
-  (if (fx<= (xa-list-len ro-pack) 4)
+  (if (or (fx<= (xa-list-len ro-pack) 4) (null (nth 4 ro-pack)))
     prepped
     (xa-fs-s3-scrub-loop prepped leaves call-m is-x64 nil)))
 

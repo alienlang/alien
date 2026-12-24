@@ -234,21 +234,8 @@
 ;; Parse a 256-bit "ymmN" edge-copy location name (tagged by `xa-be-x64-ymm-loc` for 32-byte vector vregs) to its
 ;; register id, or -1.
 (def xa-be-x64-ymm-id (rname) (xa-be-x64-simd-id rname 121))
-;; Retag an XMM register location of a 32-byte vector vreg as "ymmN" so parallel copies move all 256 bits; a
-;; 256-bit vector is never spilled (its 16-byte slots cannot hold it), so any other location fails closed.
-(def xa-be-x64-ymm-loc (loc)
-  (let ((xid (xa-be-x64-xmm-id loc)))
-    (if (fx>= xid 0)
-      (cat "ymm" (str xid))
-      (error (cat "x64 SIMD: 256-bit vector not register-resident at a block edge: " (format-sexp loc))))))
 ;; Parse a 512-bit "zmmN" edge-copy location name (tagged by `xa-be-x64-zmm-loc` for 64-byte vector vregs) to its id, or -1.
 (def xa-be-x64-zmm-id (rname) (xa-be-x64-simd-id rname 122))
-;; Retag an XMM register location of a 64-byte vector vreg as "zmmN" so parallel copies move all 512 bits; fails closed if spilled.
-(def xa-be-x64-zmm-loc (loc)
-  (let ((xid (xa-be-x64-xmm-id loc)))
-    (if (fx>= xid 0)
-      (cat "zmm" (str xid))
-      (error (cat "x64 SIMD: 512-bit vector not register-resident at a block edge: " (format-sexp loc))))))
 ;; Frame descriptor:
 ;; (vec 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
 ;;      stage-start saved-roots-regs saved-raw-offs raw-off-map
@@ -360,7 +347,9 @@
       (if (xa-air-ra-raw-slot-p loc)
         (let* ((sidx (nth 1 loc))
                (nmax (if (fx> sidx max-idx) sidx max-idx))
-               ((nsm !map) (if simd-p (put simd-m sidx t) simd-m)))
+               (vb (if simd-p (xa-air-ra-vreg-bytes vr) 8))
+               (prev (if simd-p (get simd-m sidx) nil))
+               ((nsm !map) (if simd-p (put simd-m sidx (if (and (numberp prev) (fx> prev vb)) prev vb)) simd-m)))
           (xa-be-x64-scan-raw-slots vregs (fx+ i 1) n loc-map loc-vec nsm nmax (or has-simd simd-p) xm1 (cons loc locs)))
         (xa-be-x64-scan-raw-slots vregs (fx+ i 1) n loc-map loc-vec simd-m max-idx (or has-simd simd-p) xm1 (cons loc locs))))))
 ;; Count cold-safepoint save-plan occurrences per `(raw-slot idx)` in `pairs` into linear `!map` `m`.
@@ -374,20 +363,19 @@
 ;; Count cold-safepoint save-plan occurrences per raw slot across `plan` into linear `!map` `m`.
 (def- xa-be-x64-csp-raw-cnts (plan (m !map)) -> !map
   (if (null plan) m (xa-be-x64-csp-raw-cnts (cdr plan) (xa-be-x64-csp-raw-pairs (cdr (car plan)) m))))
-;; Partition raw spill slot indices 0..max into 16B SIMD and 8B scalar slots, placing multi-site CSP save slots first in compact `disp8`.
-(def- xa-be-x64-split-raw-slots ((i i64) (max-idx i64) simd-m csp-m (s16-acc xa-be-x64-i64-list) (s8-hot xa-be-x64-i64-list) (s8-acc xa-be-x64-i64-list)) -> (pair xa-be-x64-i64-list xa-be-x64-i64-list)
+;; Partition raw spill slot indices 0..max into 64B/32B/16B SIMD and 8B scalar slots (multi-site CSP slots first in compact `disp8`).
+(def- xa-be-x64-split-raw-slots ((i i64) (max-idx i64) simd-m csp-m (s64 xa-be-x64-i64-list) (s32 xa-be-x64-i64-list) (s16 xa-be-x64-i64-list) (s8-hot xa-be-x64-i64-list) (s8-acc xa-be-x64-i64-list))
   (cond
-    ((fx> i max-idx) (cons (reverse s16-acc) (xa-append-fast (reverse s8-hot) (reverse s8-acc))))
-    ((has simd-m i) (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m (cons i s16-acc) s8-hot s8-acc))
+    ((fx> i max-idx) (vec (reverse s64) (reverse s32) (reverse s16) (xa-append-fast (reverse s8-hot) (reverse s8-acc))))
+    ((has simd-m i)
+     (let ((w (get simd-m i)))
+       (cond
+         ((and (numberp w) (fx>= w 64)) (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m (cons i s64) s32 s16 s8-hot s8-acc))
+         ((and (numberp w) (fx>= w 32)) (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m s64 (cons i s32) s16 s8-hot s8-acc))
+         (t (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m s64 s32 (cons i s16) s8-hot s8-acc)))))
     ((and (not (null csp-m)) (let ((c (get csp-m i))) (and (numberp c) (fx>= c 2))))
-     (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m s16-acc (cons i s8-hot) s8-acc))
-    (t (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m s16-acc s8-hot (cons i s8-acc)))))
-;; Assign 16-byte-aligned negative rbp offsets to each SIMD raw spill slot.
-(def- xa-be-x64-map-16b-slots ((slots xa-be-x64-i64-list) (base-pos i64) (m !map)) -> !map
-  (if (null slots)
-    m
-    (let ((npos (fx+ base-pos 16)))
-      (xa-be-x64-map-16b-slots (cdr slots) npos (put m (car slots) (fx- 0 npos))))))
+     (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m s64 s32 s16 (cons i s8-hot) s8-acc))
+    (t (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m s64 s32 s16 s8-hot (cons i s8-acc)))))
 ;; Assign 8-byte negative rbp offsets to each scalar raw spill slot.
 (def- xa-be-x64-map-8b-slots ((slots xa-be-x64-i64-list) (base-pos i64) (m !map)) -> !map
   (if (null slots)
@@ -454,9 +442,13 @@
     ((null movs) nil)
     ((let ((d (nth 1 (car movs))) (s (nth 2 (car movs))))
        (or (and (pairp d) (or (eq (car d) 'scratch-slot) (eq (car d) 'fp-tmp) (eq (car d) 'fp-tmp2)
-                              (eq (car d) 'simd-tmp) (eq (car d) 'simd-tmp2) (eq (car d) 'ymm-tmp) (eq (car d) 'zmm-tmp)))
+                              (eq (car d) 'simd-tmp) (eq (car d) 'simd-tmp2)
+                              (eq (car d) 'ymm-tmp) (eq (car d) 'ymm-tmp2)
+                              (eq (car d) 'zmm-tmp) (eq (car d) 'zmm-tmp2)))
            (and (pairp s) (or (eq (car s) 'scratch-slot) (eq (car s) 'fp-tmp) (eq (car s) 'fp-tmp2)
-                              (eq (car s) 'simd-tmp) (eq (car s) 'simd-tmp2) (eq (car s) 'ymm-tmp) (eq (car s) 'zmm-tmp)))))
+                              (eq (car s) 'simd-tmp) (eq (car s) 'simd-tmp2)
+                              (eq (car s) 'ymm-tmp) (eq (car s) 'ymm-tmp2)
+                              (eq (car s) 'zmm-tmp) (eq (car s) 'zmm-tmp2)))))
      t)
     (t (xa-be-x64-movs-need-tmp-p (cdr movs)))))
 ;; Check whether any RA-generated parallel copy in the function requires frame scratch slots.
@@ -494,6 +486,7 @@
     (or (xa-set-has op " l.isa l.bzhi l.select l.bswap l.rotr32 l.crc32c l.fence l.sys l.xchg l.xadd l.xbor l.xband l.cas l.fma l.fmsub l.fsqrt l.fneg l.fabs l.ffloor l.fceil l.ftrunc l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax l.fcmp l.cvt.i64.f64 l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.load l.load.imm l.load.vol l.load.acq l.load.sc l.loadx l.store l.store.vol l.store.rel l.store.sc l.storex l.tc.load l.tc.store v.load v.store v.add v.mul v.min v.max v.div v.sqrt v.fma v.umulhs v.shr v.shl v.sar v.shufb v.unpcklq v.cmpeq v.cmpgt v.select v.movemask v.broadcast v.pack v.packh v.reduce l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
         (and (or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar"))
              (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "bmi2"))
+        (equal op "l.isa.probe")
         (and (equal op "l.cpu.has") (not (xa-be-x64-cpu-has-flag-p (xa-air-inst-args ins)))))))
 ;; Conservatively detect terminators (multi-arg tailcalls, jump-table switches, MV ret)
 ;; that may require rbp-relative scratch slots.
@@ -654,8 +647,15 @@
          ((eq tag 'gc-slot) (cons 'mem (fx- -16 (fx* 8 (nth 1 loc)))))
          ((eq tag 'raw-slot)
           (let ((off (get rmap1 (nth 1 loc))))
-            (if (null off) nil (cons (if (equal (vec-ref vr 2) "simd") 'mem-simd 'mem) off))))
+            (cond
+              ((null off) nil)
+              ((equal (vec-ref vr 2) "simd")
+               (let ((vb (xa-air-ra-vreg-bytes vr)))
+                 (cons (cond ((fx>= vb 64) 'mem-zmm) ((fx>= vb 32) 'mem-ymm) (t 'mem-simd)) off)))
+              (t (cons 'mem off)))))
          ((eq tag 'simd-slot) (let ((off (get rmap1 (nth 1 loc)))) (if (null off) nil (cons 'mem-simd off))))
+         ((eq tag 'ymm-slot) (let ((off (get rmap1 (nth 1 loc)))) (if (null off) nil (cons 'mem-ymm off))))
+         ((eq tag 'zmm-slot) (let ((off (get rmap1 (nth 1 loc)))) (if (null off) nil (cons 'mem-zmm off))))
          ((eq tag 'scratch-slot) (cons 'mem tmp0))
          ((eq tag 'fp-tmp) (cons 'mem-16tmp tmp0))
          ((eq tag 'fp-tmp2) (cons 'mem-16tmp tmp1))
@@ -734,7 +734,7 @@
          (t2-out (xa-be-x64-tier2-out-bytes air-fn))
          (can-frameless-base (and (not eff-counted) (fx= t2-out 0) (not (xa-be-x64-tier2-in-p air-fn)) (not isr-p) (not fpu-xfer-p)
                                   (not has-call) (null saved-roots) (not has-raw) (null prof-fid) (not has-alloca)
-                                  (not has-mv-extras)))
+                                  (not has-mv-extras) (not (xa-fs-s3-fn-needs-frame-p air-fn))))
          (frameless-p
            (cond
              ((eq frameless-mode 'force-frame) nil)
@@ -746,9 +746,13 @@
                        (and (fx<= (car pk) 6) (fx< (cdr pk) 2)))
                      (not (xa-be-x64-fn-uses-tmp-p blks 0 nb valtbl (xa-be-leaf-nojt-p air-fn)))))))
          (csp-m (if (and has-raw (pairp splan)) (xa-be-x64-csp-raw-cnts splan (map)) nil))
-         (rsplit (if has-raw (xa-be-x64-split-raw-slots 0 max-raw-idx simd-m csp-m nil nil nil) (cons nil nil)))
-         (s16 (car rsplit))
-         (s8 (cdr rsplit))
+         (rsplit (if has-raw (xa-be-x64-split-raw-slots 0 max-raw-idx simd-m csp-m nil nil nil nil nil) (vec nil nil nil nil)))
+         (s64 (vec-ref rsplit 0))
+         (s32 (vec-ref rsplit 1))
+         (s16 (vec-ref rsplit 2))
+         (s8 (vec-ref rsplit 3))
+         (n64 (xa-list-len s64))
+         (n32 (xa-list-len s32))
          (n16 (xa-list-len s16))
          (n8 (xa-list-len s8))
          ;; Bottom of pushed header+GC slots: 8*(1 + n-tot) below rbp
@@ -762,27 +766,34 @@
          ;; Saved roots first right below [rbp - 8] in uncounted frames (compact disp8 -16..-48, q in 2..6)
          (saved-raw-offs (xa-be-x64-map-saved-regs saved-raw-regs top-used nil))
          (pos-after-saved (fx+ top-used (fx* 8 n-saved-raw)))
-         ;; Allocate 16B SIMD slots next (aligned up to 16)
-         (pos-after-16
-           (if (fx> n16 0)
-             (let ((first16 (xa-be-x64-align-up pos-after-saved 16))) (fx+ first16 (fx* 16 n16)))
-             pos-after-saved))
-         ((rmap0 !map) (if (fx> n16 0) (xa-be-x64-map-16b-slots s16 (xa-be-x64-align-up pos-after-saved 16) (map)) (map)))
+         ;; Allocate 64B, 32B, and 16B SIMD raw spill slots in descending alignment order (non-overlapping below [rbp-8]).
+         (b64 (if (fx> n64 0) (xa-be-x64-align-up pos-after-saved 64) pos-after-saved))
+         (pos-after-64 (if (fx> n64 0) (fx+ b64 (fx* 64 n64)) pos-after-saved))
+         ((rmap-64 !map) (if (fx> n64 0) (xa-be-x64-map-wb-slots s64 64 b64 (map)) (map)))
+         (b32 (if (fx> n32 0) (xa-be-x64-align-up pos-after-64 32) pos-after-64))
+         (pos-after-32 (if (fx> n32 0) (fx+ b32 (fx* 32 n32)) pos-after-64))
+         ((rmap-32 !map) (if (fx> n32 0) (xa-be-x64-map-wb-slots s32 32 b32 rmap-64) rmap-64))
+         (b16 (if (fx> n16 0) (xa-be-x64-align-up pos-after-32 16) pos-after-32))
+         (pos-after-16 (if (fx> n16 0) (fx+ b16 (fx* 16 n16)) pos-after-32))
+         ((rmap0 !map) (if (fx> n16 0) (xa-be-x64-map-wb-slots s16 16 b16 rmap-32) rmap-32))
          ;; Scalar 8B raw slots
          (rmap1 (xa-be-x64-map-8b-slots s8 pos-after-16 rmap0))
          (pos-after-8 (fx+ pos-after-16 (fx* 8 n8)))
          ;; Optional 8B profile entry timestamp slot
          (prof-off (if (null prof-fid) 0 (fx- 0 (fx+ pos-after-8 8))))
          (pos-after-prof (if (null prof-fid) pos-after-8 (fx+ pos-after-8 8)))
-         ;; 4 disjoint 16B-aligned scratch regions (64B normally; 112B when ZMM is present so tmp3 holds a disjoint 64B zmm-tmp).
-         (has-zmm (and has-simd (mapp valtbl)
-                       (map-fold (lambda (acc _k ent) (or acc (and (pairp ent) (pairp (cdr ent)) (fx>= (xa-be-x64-v-bytes (cadr ent)) 64))))
-                         nil valtbl)))
-         (tmp-sz (if has-zmm 112 64))
-         (tmp-base (xa-be-x64-align-up pos-after-prof 16))
-         (tmp0-off (fx- 0 (fx+ tmp-base 16)))
-         (tmp1-off (fx- 0 (fx+ tmp-base 32)))
-         (tmp2-off (fx- 0 (fx+ tmp-base 48)))
+         ;; 4 disjoint scratch regions: 16B each, tmp3 64B when ZMM is present, and all as wide as the widest vector once one is spilled.
+         (wide-b (if (and has-simd (mapp valtbl))
+                   (map-fold (lambda (acc _k ent)
+                               (let ((b (if (and (pairp ent) (pairp (cdr ent))) (xa-be-x64-v-bytes (cadr ent)) 0))) (if (fx> b acc) b acc)))
+                     0 valtbl)
+                   0))
+         (tmp-stride (cond ((fx= (fx+ n32 n64) 0) 16) ((fx>= wide-b 64) 64) (t 32)))
+         (tmp-sz (if (and (fx= tmp-stride 16) (fx>= wide-b 64)) 112 (fx* tmp-stride 4)))
+         (tmp-base (xa-be-x64-align-up pos-after-prof tmp-stride))
+         (tmp0-off (fx- 0 (fx+ tmp-base tmp-stride)))
+         (tmp1-off (fx- 0 (fx+ tmp-base (fx* tmp-stride 2))))
+         (tmp2-off (fx- 0 (fx+ tmp-base (fx* tmp-stride 3))))
          (tmp3-off (fx- 0 (fx+ tmp-base tmp-sz)))
          ;; Stack-allocated raw scratch buffers (l.alloca) below tmp0..tmp3, 16B aligned
          (alloca-start-pos (xa-be-x64-align-up (fx+ tmp-base tmp-sz) 16))
@@ -825,17 +836,26 @@
          ((eq tag 'simd-slot)
           (let ((off (get (xa-be-x64-fr-raw-map fr) (nth 1 loc))))
             (if (null off) (error (cat "Missing simd-slot offset: " (str (nth 1 loc)))) (cons 'mem-simd off))))
+         ((eq tag 'ymm-slot)
+          (let ((off (get (xa-be-x64-fr-raw-map fr) (nth 1 loc)))) (if (null off) (error (cat "Missing ymm-slot offset: " (str (nth 1 loc)))) (cons 'mem-ymm off))))
+         ((eq tag 'zmm-slot)
+          (let ((off (get (xa-be-x64-fr-raw-map fr) (nth 1 loc)))) (if (null off) (error (cat "Missing zmm-slot offset: " (str (nth 1 loc)))) (cons 'mem-zmm off))))
          ((eq tag 'scratch-slot) (cons 'mem (xa-be-x64-fr-tmp0 fr)))
          ((eq tag 'fp-tmp) (cons 'mem-16tmp (xa-be-x64-fr-tmp0 fr)))
          ((eq tag 'fp-tmp2) (cons 'mem-16tmp (xa-be-x64-fr-tmp1 fr)))
          ((eq tag 'simd-tmp) (cons 'mem-simd (xa-be-x64-fr-tmp0 fr)))
          ((eq tag 'simd-tmp2) (cons 'mem-simd (xa-be-x64-fr-tmp1 fr)))
-         ;; 32/64-byte parallel-copy cycle temps anchored at tmp3 (disjoint from tmp0/tmp1/tmp2; fail closed if <64B reserved).
+         ;; 32/64-byte parallel-copy cycle & mem-to-mem temps anchored at disjoint tmp3/tmp1 slots.
          ((eq tag 'ymm-tmp) (cons 'mem-ymm (xa-be-x64-fr-tmp3 fr)))
+         ((eq tag 'ymm-tmp2) (cons 'mem-ymm (xa-be-x64-fr-tmp1 fr)))
          ((eq tag 'zmm-tmp)
           (if (fx< (fx- (xa-be-x64-fr-tmp2 fr) (xa-be-x64-fr-tmp3 fr)) 64)
             (error "x64 frame: zmm-tmp requires 64B tmp3 slot (missing valtbl ZMM reservation)")
             (cons 'mem-zmm (xa-be-x64-fr-tmp3 fr))))
+         ((eq tag 'zmm-tmp2)
+          (if (fx< (fx- (xa-be-x64-fr-tmp0 fr) (xa-be-x64-fr-tmp1 fr)) 64)
+            (error "x64 frame: zmm-tmp2 requires 64B tmp1 slot (missing valtbl ZMM reservation)")
+            (cons 'mem-zmm (xa-be-x64-fr-tmp1 fr))))
          ((eq tag 'alloca) (cons 'alloca (nth 1 loc)))
          (t (error (cat "Unsupported loc: " (format-sexp loc)))))))
     (t (error (cat "Invalid loc: " (format-sexp loc))))))
@@ -1158,9 +1178,6 @@
 ;; XMM temporary candidate list of frame fr (slot 29 when present, else the shared `(15 14 0 1 2 3)`).
 (def xa-be-x64-fr-xmm-cands (fr) -> xa-be-x64-i64-list
   (if (and (vecp fr) (fx> (vec-len fr) 29) (pairp (vec-ref fr 29))) (vec-ref fr 29) '(15 14 0 1 2 3)))
-;; Frame fr with slot 29 set to the XMM temporary candidate list cands (fr unchanged when cands is nil).
-(def xa-be-x64-fr-with-xmm-cands (fr cands)
-  (if (or (null cands) (not (fx= (vec-len fr) 29))) fr (xa-air-list-to-vec (append (xa-be-x64-vec-to-list fr) (list cands)))))
 ;; Emit a move loading a resolved GPR, any rbp-relative slot (8 bytes), or XMM operand into a target GPR; a dead
 ;; (nil) location is a no-op and any other location fails closed.
 (def xa-be-x64-load-gpr (xloc reg st)
@@ -1203,7 +1220,9 @@
       (t st))))
 ;; True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
 ;; assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore.
-(def xa-be-x64-xmm-free-p (fr x) (and (fx= x 15) (fx> (vec-len fr) 28) (not (null (vec-ref fr 28)))))
+(def xa-be-x64-xmm-free-p (fr x)
+  (and (fx> (vec-len fr) 28) (not (null (vec-ref fr 28)))
+       (or (fx= x 15) (and (fx>= x 11) (fx> (vec-len fr) 29) (pairp (vec-ref fr 29)) (fx= (car (vec-ref fr 29)) 15)))))
 ;; Save XMM temporary `x` to `[base + disp]` before a lowering clobbers it, unless it is the free FP scratch.
 (def xa-be-x64-emit-xmm-tmp-save (fr base disp x st)
   (if (xa-be-x64-xmm-free-p fr x) st (xa-be-x64-emit (list (if (xa-be-x64-fr-has-simd fr) 98 96) base disp x) st)))
@@ -1246,9 +1265,18 @@
     ((or (eq (car xloc) 'ymm) (eq (car xloc) 'zmm)) (cons 'xmm (cdr xloc)))
     ((or (eq (car xloc) 'mem-ymm) (eq (car xloc) 'mem-zmm)) (cons 'mem-simd (cdr xloc)))
     (t xloc)))
+;; Copy `nq` consecutive 8-byte qwords from `[rbp + sv]` to `[rbp + dv]` via unallocated scratch `r11`.
+(def- xa-be-x64-mov-qwords (dv sv (k i64) (nq i64) st)
+  (if (fx>= k nq)
+    st
+    (let ((d (fx* k 8)))
+      (xa-be-x64-mov-qwords dv sv (fx+ k 1) nq
+        (->> st
+          (xa-be-x64-emit (list 2 11 5 (fx+ sv d)))
+          (xa-be-x64-emit (list 3 5 (fx+ dv d) 11)))))))
 ;; Emit a move between any two resolved x86-64 locations, routing mem-to-mem copies through
-;; unallocated scratch r11 (two 8-byte moves for 16-byte SIMD slots). 256-bit `ymm` and 512-bit `zmm` registers move to
-;; each other (`vmovapd`) and to their 32/64-byte cycle temps (`vmovupd`); any other wide move is narrowed to XMM width.
+;; unallocated scratch r11 (2/4/8 qword moves for 16/32/64-byte SIMD slots). 256-bit `ymm` and 512-bit `zmm`
+;; registers move to each other (`vmovapd`) and to their 32/64-byte stack slots (`vmovupd`).
 (def xa-be-x64-mov-xloc (dst-xloc src-xloc fr st)
   (if (equal dst-xloc src-xloc)
     st
@@ -1257,18 +1285,18 @@
         ((or (eq dt 'zmm) (eq s-t 'zmm) (eq dt 'mem-zmm) (eq s-t 'mem-zmm))
          (cond
            ((and (eq dt 'zmm) (eq s-t 'zmm)) (xa-be-x64-emit (list 295 dv sv) st))
-           ((and (eq dt 'zmm) (eq s-t 'mem-zmm)) (xa-be-x64-emit (list 291 dv 5 sv) st))
-           ((and (eq dt 'mem-zmm) (eq s-t 'zmm)) (xa-be-x64-emit (list 292 5 dv sv) st))
-           ((and (eq dt 'mem-zmm) (eq s-t 'mem-zmm)) (error "x64 SIMD: 512-bit cycle temp copied onto itself"))
+           ((and (or (eq dt 'zmm) (eq dt 'xmm)) (eq s-t 'mem-zmm)) (xa-be-x64-emit (list 291 dv 5 sv) st))
+           ((and (eq dt 'mem-zmm) (or (eq s-t 'zmm) (eq s-t 'xmm))) (xa-be-x64-emit (list 292 5 dv sv) st))
+           ((and (eq dt 'mem-zmm) (eq s-t 'mem-zmm)) (xa-be-x64-mov-qwords dv sv 0 8 st))
+           ((and (eq dt 'zmm) (eq s-t 'mem-ymm)) (xa-be-x64-emit (list 106 dv 5 sv) st))
+           ((and (eq dt 'mem-ymm) (eq s-t 'zmm)) (xa-be-x64-emit (list 107 5 dv sv) st))
            (t (xa-be-x64-mov-xloc (xa-be-x64-narrow-xloc dst-xloc) (xa-be-x64-narrow-xloc src-xloc) fr st))))
         ((or (eq dt 'ymm) (eq s-t 'ymm) (eq dt 'mem-ymm) (eq s-t 'mem-ymm))
          (cond
            ((and (eq dt 'ymm) (eq s-t 'ymm)) (xa-be-x64-emit (list 164 dv sv) st))
-           ((and (eq dt 'ymm) (eq s-t 'mem-ymm)) (xa-be-x64-emit (list 106 dv 5 sv) st))
-           ((and (eq dt 'mem-ymm) (eq s-t 'ymm)) (xa-be-x64-emit (list 107 5 dv sv) st))
-           ((and (eq dt 'mem-ymm) (eq s-t 'mem-ymm)) (error "x64 SIMD: 256-bit cycle temp copied onto itself"))
-           ;; A widened edge register moving to or from a slot holds a value of at most 16 bytes (256-bit values
-           ;; are register-resident at edges): move it at its XMM width.
+           ((and (or (eq dt 'ymm) (eq dt 'xmm)) (eq s-t 'mem-ymm)) (xa-be-x64-emit (list 106 dv 5 sv) st))
+           ((and (eq dt 'mem-ymm) (or (eq s-t 'ymm) (eq s-t 'xmm))) (xa-be-x64-emit (list 107 5 dv sv) st))
+           ((and (eq dt 'mem-ymm) (eq s-t 'mem-ymm)) (xa-be-x64-mov-qwords dv sv 0 4 st))
            (t (xa-be-x64-mov-xloc (xa-be-x64-narrow-xloc dst-xloc) (xa-be-x64-narrow-xloc src-xloc) fr st))))
         ((eq dt 'gpr) (xa-be-x64-load-gpr src-xloc dv st))
         ((eq s-t 'gpr) (xa-be-x64-store-gpr dst-xloc sv st))
@@ -1277,11 +1305,7 @@
         ((eq dt 'xmm) (xa-be-x64-load-xmm src-xloc dv fr st))
         ((eq s-t 'xmm) (xa-be-x64-store-xmm dst-xloc sv fr st))
         ((and (or (eq dt 'mem-simd) (eq dt 'mem-16tmp)) (or (eq s-t 'mem-simd) (eq s-t 'mem-16tmp)))
-         (->> st
-           (xa-be-x64-emit (list 2 11 5 sv))
-           (xa-be-x64-emit (list 3 5 dv 11))
-           (xa-be-x64-emit (list 2 11 5 (fx+ sv 8)))
-           (xa-be-x64-emit (list 3 5 (fx+ dv 8) 11))))
+         (xa-be-x64-mov-qwords dv sv 0 2 st))
         (t (->> st (xa-be-x64-emit (list 2 11 5 sv)) (xa-be-x64-emit (list 3 5 dv 11))))))))
 ;; Lower a cycle-free sequence of RA parallel-copy moves into concrete x86-64 instructions.
 (def xa-be-x64-emit-parcopy-movs (movs fr st)
@@ -2963,25 +2987,3 @@
 
 ;; Emit only `rt_aead_aes256_cbc_hw` so non-CBC AEAD binaries incur zero CBC leaf code bloat.
 (def xa-rt-aes256-cbc-x64-ir () (reverse (xa-rt-aead-aes256-cbc-onto nil)))
-
-;; Emit BMI2 `mulx hi, lo, src` (`410`: `rdx * src -> hi:lo`, 1 ALU uop, preserves RFLAGS) for unsigned 64x64->128 multiply.
-(def xa-be-x64-emit-mulx (op-a op-b d-lo-xloc d-hi-xloc loc-map vmap fr data-map st)
-  (let* ((ag (xa-be-x64-sel-op-gpr op-a loc-map vmap fr))
-         (bg (xa-be-x64-sel-op-gpr op-b loc-map vmap fr))
-         (lg (if (null d-lo-xloc) -1 (xa-be-x64-op-gpr-id d-lo-xloc)))
-         (hg (xa-be-x64-op-gpr-id d-hi-xloc))
-         (dlo (cond ((null d-lo-xloc) 11) ((fx>= lg 0) lg) ((fx= hg 0) 2) (t 0)))
-         (dhi (cond ((and (fx>= hg 0) (not (fx= hg dlo))) hg) ((fx= dlo 2) 0) (t 2)))
-         (st1 (cond
-                ((and (fx= ag 2) (fx>= bg 0)) (xa-be-x64-emit (list 410 dhi dlo bg) st))
-                ((and (fx= bg 2) (fx>= ag 0)) (xa-be-x64-emit (list 410 dhi dlo ag) st))
-                ((and (fx>= bg 0) (not (fx= bg 2)))
-                 (->> st (xa-be-x64-load-op-gpr op-a 2 loc-map vmap fr nil data-map) (xa-be-x64-emit (list 410 dhi dlo bg))))
-                ((and (fx>= ag 0) (not (fx= ag 2)))
-                 (->> st (xa-be-x64-load-op-gpr op-b 2 loc-map vmap fr nil data-map) (xa-be-x64-emit (list 410 dhi dlo ag))))
-                (t (->> st (xa-be-x64-load-op-gpr op-b 11 loc-map vmap fr nil data-map)
-                     (xa-be-x64-load-op-gpr op-a 2 loc-map vmap fr nil data-map) (xa-be-x64-emit (list 410 dhi dlo 11)))))))
-    (if (null d-lo-xloc)
-      (if (fx= hg dhi) st1 (xa-be-x64-store-gpr d-hi-xloc dhi st1))
-      (let ((st2 (if (fx= lg dlo) st1 (xa-be-x64-store-gpr d-lo-xloc dlo st1))))
-        (if (fx= hg dhi) st2 (xa-be-x64-store-gpr d-hi-xloc dhi st2))))))

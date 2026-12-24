@@ -798,10 +798,9 @@
 
 (def- xav-s3-manifest-of (form0) -> list
   (let ((n (if (pairp form0) (xav-list-len form0) 0)))
-    (cond
-      ((and (fx= n 6) (xav-fs-elf-manifest-elem-p (nth 5 form0))) (nth 5 form0))
-      ((and (fx= n 7) (xav-fs-elf-manifest-elem-p (nth 6 form0))) (nth 6 form0))
-      (t nil))))
+    (if (and (fx>= n 6) (fx<= n 9) (xav-fs-elf-manifest-elem-p (nth (fx- n 1) form0)))
+      (nth (fx- n 1) form0)
+      nil)))
 
 (def- xav-s3-norm-tgt ((t0 str)) -> str
   (cond

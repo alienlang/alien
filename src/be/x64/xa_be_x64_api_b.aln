@@ -352,23 +352,24 @@
     (if (or (null ipra-m) (fx= (map-len ipra-m) 0)
             (xa-air-ra-blocks-have-handler-p blocks 0 (xa-air-v-nblks blocks)))
       mir
-      (let ((mfn (nth 0 mir)))
+      (let ((mfn (nth 0 mir)) (vzu-p (xa-be-x64-p3-fn-needs-vzu-p air-fn)))
         (cons (vec-set mfn 3 (xa-be-x64-ipra-apply-blks blocks 0 (xa-air-v-nblks blocks) (xa-air-ra-mfn-blks mfn) ipra-m
-                              (xa-air-fn-valtbl air-fn)))
+                              (xa-air-fn-valtbl air-fn) vzu-p))
               (cdr mir))))))
 ;; Rewrites the MIR blocks for xa-be-x64-ipra-apply, returning the updated block vector.
-(def- xa-be-x64-ipra-apply-blks (blocks i n mblks ipra-m valtbl)
+(def- xa-be-x64-ipra-apply-blks (blocks i n mblks ipra-m valtbl vzu-p)
   (if (fx>= i n)
     mblks
     (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks i)))
            (mb (vec-ref mblks i))
            (ms (xa-air-ra-mblk-minsts mb))
-           (ms1 (xa-be-x64-ipra-apply-insts insts 0 (xa-air-v-ninsts insts) ms ipra-m valtbl)))
+           (ms1 (xa-be-x64-ipra-apply-insts insts 0 (xa-air-v-ninsts insts) ms ipra-m valtbl vzu-p)))
       (xa-be-x64-ipra-apply-blks blocks (fx+ i 1) n (if (eq ms1 ms) mblks (vec-set mblks i (vec-set mb 4 ms1)))
-        ipra-m valtbl))))
+        ipra-m valtbl vzu-p))))
 ;; Replaces each eligible call minst by a plain (non-call) instruction with the narrowed explicit clobbers, returning
-;; the updated instruction vector.
-(def- xa-be-x64-ipra-apply-insts (insts j n minsts ipra-m valtbl)
+;; the updated instruction vector. When `vzu-p` is true (`vzeroupper` will be inserted before every call), always model
+;; XMM/YMM/ZMM clobbers so RA never keeps a live v256/v512 value across `vzeroupper; call`.
+(def- xa-be-x64-ipra-apply-insts (insts j n minsts ipra-m valtbl vzu-p)
   (if (fx>= j n)
     minsts
     (let* ((mi (vec-ref minsts j))
@@ -379,11 +380,11 @@
             (vec-set minsts j
               (xa-air-ra-mk-minst (vec-ref mi 0) (vec-ref mi 1) (vec-ref mi 2)
                 (cons "flags"
-                  (if (fx= (fxand mask 65536) 0) gprs
+                  (if (and (not vzu-p) (fx= (fxand mask 65536) 0)) gprs
                     (xa-append-fast gprs '("xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15"))))
                 0)))
           minsts)
-        ipra-m valtbl))))
+        ipra-m valtbl vzu-p))))
 ;; Clobbered GPR mask of an eligible site, or -1: a `nogc` call.rt (no GC/alloc/io effects) with at most six
 ;; integer/pointer arguments and results to a recorded leaf, whose MIR is a plain call (flag 2 only: no safepoint,
 ;; cold-call or other bits). Clearing that flag only changes the allocator's crossing and clobber sets: frame layout,
@@ -1741,7 +1742,7 @@
          (r15b-p (and r15b-ok (xa-be-x64-r15b-cand-p air-l-fn0 target1 td cmod data-map)))
          (target (if r15b-p
                    (if (xa-air-ra-tgt-is-pinned-p target1 "r12") (xa-air-ra-target-x64) (xa-air-ra-target-x64-nhr))
-                   target1))
+                   (xa-be-x64-p3-mixed-width-target air-l-fn0 target1)))
          (eff-nogc (cond
                      ((not is-nhr) (if (and (null nogc-fns) (not fast-ra-p) (xa-cmod-o2-strict-p cmod)) (put (map) '__o2_err_nogc__ t) nogc-fns))
                      ((null nogc-fns) (let ((m1 (if (xa-cmod-map-p nhr-tag) nhr-tag (put (map) fn0-name t)))) (if (xa-cmod-o2-strict-p cmod) (put m1 '__o2_err_nogc__ t) m1)))
@@ -1804,7 +1805,7 @@
                              ((not (null pgo-lo)) pgo-lo)
                              (t (xa-be-x64-r3-latch-fallthrough (xa-be-x64-order-shallow-dag emit-ord0 blks air-l-fn) blks air-l-fn))))
              (leaf-plan (xa-be-leaf-c-abi-plan data-map))
-             (xcands (if (and (not (null td)) (xa-tgt-win64-abi-p td) (not (null (xa-be-leaf-ctx-of data-map)))) '(5 4 3 2 1 0) nil))
+             (xcands (xa-be-x64-p3-pick-xmm-cands td data-map target))
              (fmode0 (if (not (null leaf-plan)) 'force-frame 'try-frameless))
              (fr00 (xa-be-x64-fr-with-xmm-cands (xa-be-x64-fr-with-scratch (xa-be-x64-build-frame-opts air-l-fn mfn ra-res vrep-m fmode0) target) xcands))
              (al0 (xa-be-remat-spilled-allocas ra-res fr00 air-l-fn mfn vmap target
@@ -2490,7 +2491,7 @@
   (and (fx>= op 79)
        (case op
          ((79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121 122 123 124 125 126 127 128 129 130 131 133 134 161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 181 184 185 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226
-           249 250 251 252 253 254 255 256 257 258 259 262 264 265 268 269 270 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 387 388 390 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 419 447 448 449 450 451 452 453 454)
+           249 250 251 252 253 254 255 256 257 258 259 262 264 265 268 269 270 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 387 388 390 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 419 476 477 455 456 457 458 459 460 461 462 463 464 465 466 467 468 469 470 471 472 473 474 475 447 448 449 450 451 452 453 454)
           t)
          (else nil))))
 ;; True when non-control-flow instruction `ins` preserves `r11`, `b`, and `i` of tracked `(148 11 b i sc d)`.

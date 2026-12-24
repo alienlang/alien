@@ -1,0 +1,1917 @@
+;;; tools/ir_verify/xa_irv_fs_simd.aln -- Independent Tier-B wide/ML SIMD verifier for Typed Alien-S:
+;;; CLI --allow-isa policy authority, compiler-owned STB_LOCAL profile-symbol provenance (O43/O54/O55),
+;;; encoding-level ISA membership, dominating isa-dispatch + AArch64 FPCR.EBF==0 guard proofs,
+;;; with-fp-ctrl MXCSR/FPCR+FPSR restore checks, and self-tests. Concatenated in IR_VERIFY_MODULES.
+
+;;; ============================================================================
+;;; 1. CLI --allow-isa Carrier & Feature Bitmask Tables
+;;; ============================================================================
+
+;; Compiler-owned profile symbol name and cold-probe function base name.
+(def xav-s3-profile-sym () -> str "xa_s3_profile_cpu_features")
+(def xav-s3-probe-base () -> str "xa_s3_isa_probe_cold")
+
+;; True when function label `nm` is the synthesized cold-probe leaf (`xfn:xa_s3_isa_probe_cold` or `xa_s3_isa_probe_cold`).
+(def xav-s3-probe-fn-p ((nm str)) -> bool
+  (or (equal nm "xa_s3_isa_probe_cold") (equal nm "xfn:xa_s3_isa_probe_cold")))
+
+;; Map x86-64 ISA tag to canonical feature bitmask, or 0 if invalid.
+(def xav-s3-x64-isa-bit ((tag str)) -> i64
+  (cond
+    ((equal tag "sse4.1") 2) ((equal tag "avx2") 4) ((equal tag "fma") 8) ((equal tag "f16c") 16)
+    ((equal tag "avx512f") 32) ((equal tag "avx512bw") 64) ((equal tag "avx512dq") 128)
+    ((equal tag "avx512vl") 256) ((equal tag "avx512vnni") 512) ((equal tag "avx512bf16") 1024)
+    (t 0)))
+
+;; Map AArch64 ISA tag to canonical feature bitmask, or 0 if invalid.
+(def xav-s3-a64-isa-bit ((tag str)) -> i64
+  (cond
+    ((equal tag "neon-dotprod") 2) ((equal tag "neon-fp16") 4)
+    ((equal tag "neon-i8mm") 8) ((equal tag "neon-bf16") 16)
+    (t 0)))
+
+;; Map ISA tag for arch ("x86-64" or "aarch64") to canonical bitmask, or 0.
+(def xav-s3-isa-bit ((arch str) (tag str)) -> i64
+  (if (equal arch "x86-64") (xav-s3-x64-isa-bit tag) (xav-s3-a64-isa-bit tag)))
+
+;; Split comma-separated `--allow-isa` string into tokens (returns `(cons ok toks-or-err)`).
+(def- xav-s3-split-csv ((s str) (i i64) (n i64) (st i64) (acc xai-str-list)) -> (pair bool any)
+  (cond
+    ((fx>= i n)
+     (let ((tok (sub s st n)))
+       (if (fx= (len tok) 0) (cons nil (cat "empty token in --allow-isa: " s)) (cons t (reverse (cons tok acc))))))
+    ((fx= (char-code-at s i) 44)
+     (let ((tok (sub s st i)))
+       (if (fx= (len tok) 0) (cons nil (cat "empty token in --allow-isa: " s))
+         (xav-s3-split-csv s (fx+ i 1) n (fx+ i 1) (cons tok acc)))))
+    (t (xav-s3-split-csv s (fx+ i 1) n st acc))))
+
+;; Validate `--allow-isa` token list for `arch`, returning `(cons ok map-or-err)`.
+(def- xav-s3-check-toks ((toks xai-str-list) (arch str) (m xai-str-set)) -> (pair bool any)
+  (if (null toks)
+    (cons t m)
+    (let ((tk (car toks)))
+      (if (fx= (xav-s3-isa-bit arch tk) 0)
+        (cons nil (cat "unsupported --allow-isa feature for " arch ": " tk))
+        (xav-s3-check-toks (cdr toks) arch (put m tk t))))))
+
+;; Parse `--allow-isa <list>` against `arch`, returning `(cons ok map-or-err)`.
+(def xav-s3-parse-allow-isa ((raw str) (arch str)) -> (pair bool any)
+  (if (fx= (len raw) 0)
+    (cons nil "--allow-isa requires a non-empty comma-separated feature list")
+    (let ((sp (xav-s3-split-csv raw 0 (len raw) 0 nil)))
+      (if (null (car sp)) sp (xav-s3-check-toks (cdr sp) arch (map))))))
+
+;; Attach `(allow-isa . map)` marker onto `rt-tbls`.
+(def xav-rt-with-allow-isa ((rt-tbls list) (isa-m xai-str-set)) -> list
+  (append rt-tbls (list (cons 'allow-isa isa-m))))
+
+;; Extract the CLI `--allow-isa` map from `rt-tbls` (empty map if absent).
+(def xav-rt-allow-isa-map ((rt-tbls any)) -> xai-str-set
+  (if (pairp rt-tbls)
+    (xav-list-fold (lambda ((acc xai-str-set) x) -> xai-str-set
+                     (if (and (pairp x) (eq (car x) 'allow-isa) (mapp (cdr x))) (cdr x) acc))
+      (map) rt-tbls)
+    (map)))
+
+;; True when `x` is a well-formed `(fs-s3-meta (sdata-table ...) (fn-isas ...) [(feat-fns ...)])` root metadata clause.
+(def xav-s3-meta-elem-p (x) -> bool
+  (and (pairp x) (eq (car x) 'fs-s3-meta) (or (fx= (xav-list-len x) 3) (fx= (xav-list-len x) 4))
+       (pairp (nth 1 x)) (eq (car (nth 1 x)) 'sdata-table) (fx= (xav-list-len (nth 1 x)) 2)
+       (pairp (nth 2 x)) (eq (car (nth 2 x)) 'fn-isas) (fx= (xav-list-len (nth 2 x)) 2)
+       (or (fx= (xav-list-len x) 3)
+           (and (pairp (nth 3 x)) (eq (car (nth 3 x)) 'feat-fns) (fx= (xav-list-len (nth 3 x)) 2)))))
+
+;; Metadata is an ordered suffix, not a fixed sixth field. Reject duplicates and trailing garbage.
+(def xav-s3-mir-dump-len-ok-p (ri form) -> bool
+  (let* ((n (xav-list-len form)) (v2 (and (pairp ri) (equal (nth 1 ri) 2)))
+         (a64 (and v2 (equal (car ri) "a64"))) (el (if (fx>= n 6) (nth 5 form) nil))
+         (fs-m (and (pairp form) (pairp (cdr form))
+                    (or (equal (nth 1 form) "x64-alien-s") (equal (nth 1 form) "a64-alien-s"))))
+         (i (if (and a64 (xav-a64-dump-target-elem-p el)) 6 5))
+         (j (if (and v2 (fx> n i) (xav-s3-meta-elem-p (nth i form))) (fx+ i 1) i))
+         (k0 (if (and (fx> n j) (xav-dump-syscall-abi-elem-p (nth j form))) (fx+ j 1) j))
+         (k (if (and (fx> n k0) (xav-mir-extc-elem-p (nth k0 form))) (fx+ k0 1) k0))
+         (m (if (and fs-m (pairp ri) (fx> n k) (xav-fs-elf-manifest-elem-p (nth k form))) (fx+ k 1) k)))
+    (or (fx= n m)
+        (and v2 (equal (car ri) "x64") (fx= n 6) (pairp el) (eq (car el) 'rt-air-v1)))))
+
+;; Locate one optional metadata clause, never descending into the code or evidence sections.
+(def xav-s3-find-clause (form (tag str)) -> any
+  (let ((n (xav-list-len form)))
+    (cond
+      ((and (fx>= n 6) (pairp (nth 5 form)) (equal (xav-air-id (car (nth 5 form))) tag)) (nth 5 form))
+      ((and (fx>= n 7) (pairp (nth 6 form)) (equal (xav-air-id (car (nth 6 form))) tag)) (nth 6 form))
+      ((and (fx>= n 8) (pairp (nth 7 form)) (equal (xav-air-id (car (nth 7 form))) tag)) (nth 7 form))
+      ((and (fx>= n 9) (pairp (nth 8 form)) (equal (xav-air-id (car (nth 8 form))) tag)) (nth 8 form))
+      (t nil))))
+
+(def xav-s3-find-meta (form) -> any (xav-s3-find-clause form "fs-s3-meta"))
+
+;; True when dump root `core` declares the compiler-owned 8-byte `.bss` cached ISA profile word in `fs-s3-meta`.
+(def xav-s3-core-has-profile-p (core) -> bool
+  (let ((meta (xav-s3-find-meta core)))
+    (and (pairp meta) (fx>= (xav-list-len meta) 2) (pairp (nth 1 meta)) (eq (car (nth 1 meta)) 'sdata-table)
+         (pairp (nth 1 (nth 1 meta)))
+         (let ((e (car (nth 1 (nth 1 meta)))))
+           (and (pairp e) (fx= (xav-list-len e) 4) (equal (nth 0 e) (xav-s3-profile-sym))
+                (eq (nth 1 e) 'profile) (equal (nth 2 e) 8) (equal (nth 3 e) 8))))))
+
+;; The AIR parser checks opcode arity separately. Keep mixed-width shape checks independent of the compiler.
+(def xav-s3-air-op-p ((op str)) -> bool
+  (or (equal op "v.udot") (equal op "v.usdot") (equal op "v.rsdot") (equal op "v.bfdot")
+      (equal op "v.shl.v") (equal op "v.shr.v") (equal op "v.sar.v") (equal op "v.rmadd")
+      (equal op "v.bf16.narrow") (equal op "l.bf16.narrow") (equal op "l.bf16.widen")
+      (equal op "l.fp.ctrl.save") (equal op "l.fp.ctrl.set") (equal op "l.fp.ctrl.restore")
+      (equal op "l.isa.probe") (equal op "l.isa.profile.load") (equal op "l.isa.profile.store") (equal op "l.a64.read.fpcr")))
+
+;; Accept only full architectural vectors with a known element size.
+(def xav-s3-vector-p (ty) -> bool
+  (or (equal ty "vec:i8:16") (equal ty "vec:i8:32") (equal ty "vec:i8:64")
+      (equal ty "vec:i16:8") (equal ty "vec:i16:16") (equal ty "vec:i16:32")
+      (equal ty "vec:i32:4") (equal ty "vec:i32:8") (equal ty "vec:i32:16")
+      (equal ty "vec:i64:2") (equal ty "vec:i64:4") (equal ty "vec:i64:8")
+      (equal ty "vec:f32:4") (equal ty "vec:f32:8") (equal ty "vec:f32:16")
+      (equal ty "vec:f64:2") (equal ty "vec:f64:4") (equal ty "vec:f64:8")))
+
+;; BF16 inputs may independently be byte views or packed halfwords, but must cover the accumulator width.
+(def- xav-s3-dot-arg-p (ty dst (bf bool)) -> bool
+  (cond
+    ((equal dst (if bf "vec:f32:4" "vec:i32:4")) (or (equal ty "vec:i8:16") (and bf (equal ty "vec:i16:8"))))
+    ((equal dst (if bf "vec:f32:8" "vec:i32:8")) (or (equal ty "vec:i8:32") (and bf (equal ty "vec:i16:16"))))
+    ((equal dst (if bf "vec:f32:16" "vec:i32:16")) (or (equal ty "vec:i8:64") (and bf (equal ty "vec:i16:32"))))
+    (t nil)))
+
+(def xav-s3-air-typing-err ((dsts xai-str-pair-list) (op str) args (val-ty xai-str-str-map)) -> (? str)
+  (let* ((d (if (and (pairp dsts) (null (cdr dsts))) (cdr (car dsts)) nil))
+         (n (xav-list-len args)) (a (xav-air-opnd-ty (xav-air-nth-opnd args 0) val-ty))
+         (b (xav-air-opnd-ty (xav-air-nth-opnd args 1) val-ty)) (c (xav-air-opnd-ty (xav-air-nth-opnd args 2) val-ty))
+         (bf (equal op "v.bfdot"))
+         (ok (cond
+               ((or bf (equal op "v.udot") (equal op "v.usdot") (equal op "v.rsdot"))
+                (and (fx= n 3) (equal d a) (xav-s3-dot-arg-p b d bf) (xav-s3-dot-arg-p c d bf)))
+               ((equal op "v.rmadd")
+                (and (fx= n 3) (equal a d) (equal b d) (equal c d) (xav-s3-vector-p d) (string-eq-at d 0 "vec:f")))
+               ((or (equal op "v.shl.v") (equal op "v.shr.v") (equal op "v.sar.v"))
+                (and (fx= n 2) (equal a d) (equal b d) (or (equal d "vec:i32:4") (equal d "vec:i32:8"))))
+               ((equal op "v.bf16.narrow")
+                (and (equal d "vec:i16:8") (or (and (fx= n 1) (or (equal a "vec:f32:4") (equal a "vec:f32:8")))
+                                                (and (fx= n 2) (equal a "vec:f32:4") (equal a b)))))
+               ((equal op "l.bf16.widen") (and (fx= n 1) (equal a "i64") (equal d "f32")))
+               ((equal op "l.bf16.narrow") (and (fx= n 1) (equal a "f32") (equal d "i64")))
+               ((or (equal op "l.fp.ctrl.set") (equal op "l.fp.ctrl.restore"))
+                (and (null dsts) (fx= n 2) (equal a "i64") (equal b "i64")))
+               ((equal op "l.isa.profile.store") (and (null dsts) (fx= n 1) (equal a "i64")))
+               (t (and (fx= n 0) (equal d "i64"))))))
+    (if ok nil (cat op ": invalid SIMD/ML operand or destination types"))))
+
+;; Parse `(fn-isas ((fn-name (tag ...)) ...))` into `fn-name -> list-of-tag-strs` and verify every tag is in `allow-isa-m`.
+(def- xav-s3-parse-fn-isas ((xs list) (arch str) (allow-isa-m xai-str-set) (m map)) -> (values (? str) map)
+  (if (not (pairp xs))
+    (values nil m)
+    (let ((e (car xs)))
+      (if (not (and (pairp e) (fx= (xav-list-len e) 2) (stringp (nth 0 e)) (pairp (nth 1 e))))
+        (values "malformed (fn-isas ...) entry in fs-s3-meta" m)
+        (let* ((fnm (nth 0 e)) (tags (nth 1 e))
+               (terr (xav-s3-check-tag-list tags fnm arch allow-isa-m)))
+          (if (not (null terr))
+            (values terr m)
+            (xav-s3-parse-fn-isas (cdr xs) arch allow-isa-m (put m fnm tags))))))))
+
+;; Verify every tag string in `tags` is valid for `arch` and authorized by CLI `allow-isa-m`.
+(def- xav-s3-check-tag-list ((tags list) (fnm str) (arch str) (allow-isa-m xai-str-set)) -> (? str)
+  (if (not (pairp tags))
+    nil
+    (let ((tk (car tags)))
+      (cond
+        ((not (stringp tk)) (cat fnm ": non-string ISA tag in fs-s3-meta"))
+        ((fx= (xav-s3-isa-bit arch tk) 0) (cat fnm ": unknown ISA tag for " arch ": " tk))
+        ((not (has allow-isa-m tk))
+         (cat fnm ": leaf declares ISA feature '" tk "' not authorized by CLI --allow-isa"))
+        (t (xav-s3-check-tag-list (cdr tags) fnm arch allow-isa-m))))))
+
+;; Validate `(sdata-table (...))` entries: only compiler-owned non-exported `profile` symbol allowed under `--allow-isa`.
+(def- xav-s3-check-sdata ((xs list) (allow-isa-m xai-str-set) (seen bool)) -> (values (? str) bool)
+  (if (not (pairp xs))
+    (values nil seen)
+    (let ((e (car xs)))
+      (cond
+        ((not (and (pairp e) (fx= (xav-list-len e) 4) (stringp (nth 0 e))))
+         (values "malformed sdata-table entry in fs-s3-meta" seen))
+        ((not (eq (nth 1 e) 'profile))
+         (values (cat "sdata-table: forbidden non-profile class/export on symbol " (nth 0 e) ": " (str (nth 1 e))) seen))
+        ((not (equal (nth 0 e) (xav-s3-profile-sym)))
+         (values (cat "sdata-table: unauthorized profile symbol name: " (nth 0 e)) seen))
+        ((fx= (map-len allow-isa-m) 0)
+         (values (cat "sdata-table: compiler profile symbol " (nth 0 e) " requires CLI --allow-isa") seen))
+        ((or (not (equal (nth 2 e) 8)) (not (equal (nth 3 e) 8)))
+         (values (cat "sdata-table: profile symbol " (nth 0 e) " must be 8B aligned, 8B size") seen))
+        (seen (values "sdata-table: duplicate profile symbol entry" seen))
+        (t (xav-s3-check-sdata (cdr xs) allow-isa-m t))))))
+
+;; Compute combined canonical bitmask for ISA tag list `tags` on `arch`.
+(def- xav-s3-tags-mask ((tags list) (arch str) (acc i64)) -> i64
+  (if (not (pairp tags)) acc
+    (xav-s3-tags-mask (cdr tags) arch (fxor acc (xav-s3-isa-bit arch (car tags))))))
+
+;; True when `tags` contains string `want`.
+(def- xav-s3-tags-has-p ((tags list) (want str)) -> bool
+  (cond ((not (pairp tags)) nil) ((equal (car tags) want) t) (t (xav-s3-tags-has-p (cdr tags) want))))
+
+;; True when every tag in `sub` appears in `sup`.
+(def- xav-s3-tags-sub-p ((sub list) (sup list)) -> bool
+  (cond ((not (pairp sub)) t) ((xav-s3-tags-has-p sup (car sub)) (xav-s3-tags-sub-p (cdr sub) sup)) (t nil)))
+
+;;; ============================================================================
+;;; 2. Encoding-Level ISA Feature Membership Tables (x86-64 & AArch64)
+;;; ============================================================================
+
+;; Validate x86-64 MIR operands for opcodes `476`/`477` (MXCSR mem) and `465` (vcvtps2ph-xyi).
+(def xav-s3-check-x64-inst-bounds ((ins list) (fn-name str) (idx i64) (op i64) (alen i64)) -> (? str)
+  (cond
+    ((fx= op 465)
+     (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins))
+              (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0) (fx<= (xav-i3 ins) 255))
+       nil (cat fn-name "@" (str idx) ": invalid vcvtps2ph-xyi operand in op 465")))
+    ((and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-i32-ok-p (xav-i2 ins)))
+     nil)
+    (t
+     (cat fn-name "@" (str idx) ": invalid mxcsr mem operand in op " (str op)))))
+
+;; Return required x86-64 ISA tags for opcode `op`, `nil` for baseline SSE2/MXCSR, `'any-avx` for AVX-only ops,
+;; `'vsib` for indexed vector moves (`210`/`211`, checked by kind), or `'unknown`.
+(def xav-s3-x64-op-req-isas ((op i64)) -> any
+  (case op
+    ((476 477 217 220 222) nil)
+    ((210 211) 'vsib)
+    ;; VEX.128 vmovq (259/260) and vzeroupper need only AVX, which every AVX2 or AVX-512* tag guarantees
+    ((105 259 260) 'any-avx)
+    ((471 472 161 162 215 216) (list "fma"))
+    ((110 125 175 176 406 407) (list "avx2" "fma"))
+    ((225 226) (list "f16c"))
+    ((464 465) (list "f16c" "avx2"))
+    ;; EVEX.256 vpmullq needs DQ+VL; EVEX.256 vprolq needs F+VL
+    (264 (list "avx512dq" "avx512vl"))
+    (265 (list "avx512f" "avx512vl"))
+    ((106 107 108 109 111 112 113 121 122 123 124 126 127 128 129 130 131 132 133 134
+      164 165 166 167 171 172 173 174 212 213 214 249 250 251 252 253 254 255 256 257 258
+      268 269 270 271 272 273 274 275 276 277 278 289 290 321 322 323 324 325
+      358 359 360 366 367 368 369 370 387 419 461 462 463 466 467 470 474 475)
+     (list "avx2"))
+    ;; EVEX.512 vpmullq needs DQ
+    (348 (list "avx512f" "avx512dq"))
+    ((291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312
+      313 314 315 316 317 318 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341
+      342 343 344 345 346 347 349 350 351 352 353 354 355 356 357 361 408 409)
+     (list "avx512f"))
+    ((371 372 373 374 375 376 377 378 379 380 381 382 383 468 469)
+     (list "avx512f" "avx512bw"))
+    ((455 456) (list "avx512vnni" "avx512vl"))
+    ((457) (list "avx512vnni" "avx512f"))
+    ((458 459 473) (list "avx512bf16" "avx512vl"))
+    ((460) (list "avx512bf16" "avx512f"))
+    (else 'unknown)))
+
+;; Return required ISA tags for x86-64 indexed vector move (`210`/`211`) kind `k` (`2..3` v256/avx2, `4..7` v512/avx512f, `8` any-avx).
+(def- xav-s3-x64-vsib-req-isas ((k i64)) -> any
+  (cond
+    ((or (fx= k 2) (fx= k 3)) (list "avx2"))
+    ((and (fx>= k 4) (fx<= k 7)) (list "avx512f"))
+    ((fx= k 8) 'any-avx)
+    (t 'unknown)))
+
+;; True when required ISA spec `req` is satisfied by `(fn-isas, allow-isa-m)`.
+(def- xav-s3-x64-req-ok-p (req (fn-isas list) (allow-isa-m xai-str-set)) -> bool
+  (cond
+    ((or (eq req 'unknown) (eq req 'vsib)) nil)
+    ((eq req 'any-avx) (xav-s3-any-avx-ok-p fn-isas allow-isa-m))
+    ((null req) t)
+    (t (and (xav-s3-tags-sub-p req fn-isas) (xav-s3-all-in-set-p req allow-isa-m)))))
+
+;; True when x86-64 FP/SIMD op `op` is authorized in function with `fn-isas` under CLI `allow-isa-m`.
+(def xav-s3-x64-fp-op-ok-p ((op i64) (fn-isas list) (allow-isa-m xai-str-set)) -> bool
+  (xav-s3-x64-req-ok-p (xav-s3-x64-op-req-isas op) fn-isas allow-isa-m))
+
+;; True when x86-64 FP/SIMD instruction `ins` is authorized: checks opcode + kind for indexed vector moves `210`/`211`
+;; (`2..3` avx2, `4..7` avx512f, `8` any-avx) and FMA3 kinds (`6..8`, `18..20`) of memory-operand op `419`.
+(def xav-s3-x64-fp-ins-ok-p ((ins list) (fn-isas list) (allow-isa-m xai-str-set)) -> bool
+  (let* ((op (car ins))
+         (req0 (if (fixnump op) (xav-s3-x64-op-req-isas op) 'unknown))
+         (req (if (eq req0 'vsib)
+                (let ((k (if (fx= (xav-list-len ins) 7) (nth 6 ins) -1)))
+                  (if (fixnump k) (xav-s3-x64-vsib-req-isas k) 'unknown))
+                req0))
+         (k419 (if (and (equal op 419) (fx= (xav-list-len ins) 8)) (nth 7 ins) -1)))
+    (and (fixnump op) (xav-s3-x64-req-ok-p req fn-isas allow-isa-m)
+         (or (not (fx= op 419))
+             (and (fixnump k419) (fx>= k419 0) (fx<= k419 23)
+                  (or (not (or (and (fx>= k419 6) (fx<= k419 8)) (and (fx>= k419 18) (fx<= k419 20)))) (xav-s3-x64-fp-op-ok-p 471 fn-isas allow-isa-m)))))))
+
+;; True when `tags` holds an AVX2 or AVX-512* tag that the CLI `allow-isa-m` also authorizes.
+(def- xav-s3-any-avx-ok-p ((tags list) (allow-isa-m xai-str-set)) -> bool
+  (cond
+    ((not (pairp tags)) nil)
+    ((and (stringp (car tags)) (has allow-isa-m (car tags))
+          (or (equal (car tags) "avx2") (string-eq-at (car tags) 0 "avx512"))) t)
+    (t (xav-s3-any-avx-ok-p (cdr tags) allow-isa-m))))
+
+;; True when AArch64 `mrs-sysreg`/`msr-sysreg` `ins` is an authorized FP control (`FPCR`/`FPSR`) or cold-probe `ID_AA64*` op.
+(def xav-s3-a64-sysreg-ok-p ((ins list) (fn-name str) (ctx vec)) -> bool
+  (let ((op (car ins)) (enc (if (fx>= (xav-list-len ins) 3) (nth 2 ins) -1))
+        (allow-fp (and (fx> (vec-len ctx) 18) (not (null (at ctx 18))))))
+    (and allow-fp (fixnump enc)
+         (or (and (or (eq op 'mrs-sysreg) (eq op 'msr-sysreg)) (or (fx= enc 23072) (fx= enc 23073)))
+             (and (eq op 'mrs-sysreg) (xav-s3-probe-fn-p fn-name)
+                  (or (fx= enc 16432) (fx= enc 16433) (fx= enc 16416)))))))
+
+;; Validate system register forms before the CFG interpreter reads their operands.
+(def xav-s3-a64-chk-sysreg-op ((ins list) (fn-name str) (idx i64) (strict-p bool) (allow-priv bool) (el1-ok bool)) -> str
+  (let ((enc (if (fx= (xav-list-len ins) 3) (nth 2 ins) nil)))
+    (if (and (or (eq (car ins) 'mrs-sysreg) (eq (car ins) 'msr-sysreg))
+             (or (equal enc 23072) (equal enc 23073)
+                 (and (eq (car ins) 'mrs-sysreg) (xav-s3-probe-fn-p fn-name)
+                      (or (equal enc 16432) (equal enc 16433) (equal enc 16416)))))
+      (if (and (xav-reg-ok-p-a64-s3 (nth 1 ins)) (not (equal (nth 1 ins) 28))) ""
+        (cat fn-name "@" (str idx) ": invalid FP-control or CPU-feature sysreg operand"))
+      (xav-a64-chk-d4a-op ins fn-name idx strict-p allow-priv el1-ok))))
+
+(def- xav-reg-ok-p-a64-s3 (r) -> bool (and (fixnump r) (fx>= r 0) (fx<= r 30)))
+
+(def xav-s3-a64-fp-sysreg-err (ins (fn-name str) (idx i64) (allow-fp bool) (isr-p bool)) -> (? str)
+  (if (and (or isr-p (not allow-fp)) (pairp ins) (or (eq (car ins) 'mrs-sysreg) (eq (car ins) 'msr-sysreg))
+           (fx= (xav-list-len ins) 3) (or (equal (nth 2 ins) 23072) (equal (nth 2 ins) 23073)))
+    (cat fn-name "@" (str idx) ": forbidden FP/SIMD control register access " (if isr-p "in (attrs isr) function" "without --allow-fp-simd")) nil))
+
+;; Validate operands before following branches or indexing the feature-word register set.
+(def- xav-s3-a64-precheck ((fns list) (allow-priv bool) (allow-sys bool) (el1-ok bool)) -> (? str)
+  (if (null fns) nil
+    (let* ((f (car fns)) (xs (if (fx>= (xav-list-len f) 5) (nth 4 f) nil)) (n (xav-list-len xs)))
+      (if (fx<= n 0) "malformed AArch64 MIR function or instruction list"
+        (bind (e _crc) (xav-a64-precheck-loop-opts (apply vec xs) 0 n nil nil (str (car f)) t allow-priv allow-sys el1-ok)
+          (if (equal e "") (xav-s3-a64-precheck (cdr fns) allow-priv allow-sys el1-ok) e))))))
+
+;; Pass 1 of AArch64 freestanding FP/SIMD audit: validate direct ops/pools and collect `'isr` function set in O(V+I).
+(def- xav-a64-check-fs-fp-pass1-s3 ((mir-fns list) (allow-fp bool) (fi-m map) (allow-isa-m xai-str-set) (isr-set xai-str-set)) -> (values (? str) xai-str-set)
+  (if (not (pairp mir-fns)) (values nil isr-set)
+    (let* ((f (car mir-fns)) (ok-f (and (pairp f) (fx>= (xav-list-len f) 5) (pairp (nth 4 f))))
+           (fnm (if ok-f (str (car f)) ""))
+           (fn-isas (if (and ok-f (has fi-m fnm)) (get fi-m fnm) nil))
+           (e (if ok-f
+                (cond
+                  ((not (or (stringp (car f)) (symbolp (car f)))) (cat fnm ": malformed AArch64 MIR function name"))
+                  ((not (or (null (nth 3 f)) (eq (nth 3 f) t) (eq (nth 3 f) 'isr)))
+                   (cat fnm ": invalid AArch64 MIR function mode tag (expected t, nil, or isr): " (str (nth 3 f))))
+                  (t (xav-a64-check-fs-fp-insts-s3 (nth 4 f) fnm 0 allow-fp (eq (nth 3 f) 'isr) fn-isas allow-isa-m)))
+                nil)))
+      (if (not (null e)) (values e isr-set)
+        (xav-a64-check-fs-fp-pass1-s3 (cdr mir-fns) allow-fp fi-m allow-isa-m (if (and ok-f (eq (nth 3 f) 'isr)) (put isr-set fnm t) isr-set))))))
+
+;; Scan all AArch64 MIR functions enforcing `--allow-fp-simd`, `--allow-isa`, no FP pools, and closed ISR reachability.
+(def xav-a64-check-fs-fp-fns-s3 ((mir-fns list) (allow-fp bool) (fi-m map) (allow-isa-m xai-str-set)) -> (? str)
+  (bind (e isr-set) (xav-a64-check-fs-fp-pass1-s3 mir-fns allow-fp fi-m allow-isa-m (map))
+    (cond ((not (null e)) e) ((fx= (map-len isr-set) 0) nil) (t (xav-a64-check-isr-graph mir-fns isr-set)))))
+
+(def xav-s3-a64-mod-check (form (mir-fns list) rt-tbls (allow-priv bool)) -> (? str)
+  (let* ((ai (xav-rt-allow-isa-map rt-tbls)) (atgt (xav-rt-a64-target rt-tbls))
+         (apple-p (and (pairp atgt) (stringp (car atgt)) (string-eq-at (car atgt) 0 "aarch64-apple-"))))
+    (or (xav-s3-a64-precheck mir-fns allow-priv (xav-rt-allow-syscall-p rt-tbls) (xav-a64-rt-el1-ok-p rt-tbls))
+        (bind (e fi) (xav-s3-verify-a64-mod-ex form mir-fns ai allow-priv apple-p)
+          (or e (xav-a64-check-fs-fp-fns-s3 mir-fns (xav-rt-allow-fp-simd-p rt-tbls) fi ai))))))
+
+;; Return required AArch64 ISA tags for MIR op `op`, `nil` for baseline ARMv8.0 FP/NEON, or `'unknown`.
+(def xav-s3-a64-op-req-isas (op) -> any
+  (case op
+    ((v-fmla v-smull-h8 v-smull2-h8 v-umull-h8 v-umull2-h8 v-uxtl-h8 v-uxtl2-h8
+      v-sxtl-h8 v-sxtl2-h8 v-mul-h8 v-saddlp-s4 v-uaddlp-s4 v-addp-s4
+      fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h
+      v-shl v-ushr v-sshr v-sshl-s4 v-ushl-s4 v-neg-s4) nil)
+    ((v-sdot-s4 v-udot-s4) (list "neon-dotprod"))
+    ((v-usdot-s4) (list "neon-i8mm"))
+    ((v-bfdot-s4 v-bfcvtn-h v-bfcvtn2-h v-bfmmla-s4) (list "neon-bf16"))
+    (else 'unknown)))
+
+;; True when AArch64 FP/NEON op `op` is authorized in function with `fn-isas` under CLI `allow-isa-m`.
+(def xav-s3-a64-fp-op-ok-p (op (fn-isas list) (allow-isa-m xai-str-set)) -> bool
+  (let ((req (xav-s3-a64-op-req-isas op)))
+    (cond
+      ((eq req 'unknown) nil)
+      ((null req) t)
+      (t (and (xav-s3-tags-sub-p req fn-isas) (xav-s3-all-in-set-p req allow-isa-m))))))
+
+;; True when every tag in `xs` is present in set `m`.
+(def xav-s3-all-in-set-p ((xs list) (m xai-str-set)) -> bool
+  (cond ((not (pairp xs)) t) ((has m (car xs)) (xav-s3-all-in-set-p (cdr xs) m)) (t nil)))
+
+;;; ============================================================================
+;;; 3. Forward Must-Analysis CFG Worklist (shared by the x86-64 and AArch64 proofs)
+;;; ============================================================================
+;;
+;; State vector `st` (17 slots, 0..16):
+;;   0: mask (proven ISA bits, AND)
+;;   1: facts (bit0=probe-read, bit1=osxsave, bit2=saved-fp, bit3=hw-fpcr/mx-clean,
+;;             bit5=ebf0, bit6=hw-fpsr-clean, bit7=saved-fpsr, bit8=fpsr-unarmed; AND)
+;;   2: feat (GPR bitmask of unmodified feature word, AND)
+;;   3: feat-slots (8B-bucketed canonical fp-offset map -> 8B feature-word spills, O(1) kill)
+;;   4: and-regs (map reg -> positive mask for `(feat & M)` across multi-arm loops)
+;;   5: and-slots (8B-bucketed canonical fp-offset map -> spilled `(feat & M)` words, O(1) kill)
+;;   6: cmp-mask (block-local)   7: cmp-inv (block-local)   8: imm (map reg -> i64)
+;;   9: fpcr-reg (block-local)  10: ebf-reg (block-local)  11: prof-reg (block-local)
+;;  12: fpc-regs (map reg -> 'mx|'fpcr|'fpsr|'both)
+;;  13: fpc-slots (8B-bucketed UNIFIED canonical fp-offset map when fp-sp-off >= 0, O(1) kill)
+;;  14: fpc-sp (8B-bucketed fallback sp-relative map ONLY when fp-sp-off < 0)
+;;  15: fp-sp-off (canonical `fp - sp` >= 0, or -1 when unknown/mismatched at CFG join)
+;;  16: fp-alias (MAY-alias map reg -> exact fp-offset i64 | 'any)
+
+;; Exact floor division `floor(k / 8)` for any fixnum `k` (independent of signed right-shift behavior).
+(def- xav-s3-bkt ((k i64)) -> i64
+  (if (fx>= k 0) (fxshr k 3) (fx- 0 (fx+ (fxshr (fx- -1 k) 3) 1))))
+
+;; Build an initial state vector with entry `facts` = `328` (`8|64|256`: clean FPCR/MXCSR, clean FPSR, FPSR unarmed).
+(def- xav-s3-st0 ((mask i64) (facts i64) (feat i64) (slots map)) -> vec
+  (vec mask facts feat slots (map) (map) 0 nil (map) -1 -1 -1 (map) (map) (map) -1 (map)))
+
+;; True when must-fact bit `b` holds in `st`.
+(def- xav-s3-fact-p ((st vec) (b i64)) -> bool (not (fx= (fxand (at st 1) b) 0)))
+
+;; True when GPR `r` provably holds the feature word (from profile load, cold probe, or declared `:features` param).
+(def- xav-s3-feat-p ((st vec) r) -> bool
+  (and (fixnump r) (fx>= r 0) (fx< r 32) (not (fx= (fxand (at st 2) (fxshl 1 r)) 0))))
+
+;; `mask` without the bits of `clr`.
+(def- xav-s3-clr ((mask i64) (clr i64)) -> i64 (fxxor mask (fxand mask clr)))
+
+;; Keep only entries `(k -> v)` where both maps `a` and `b` bind `k` to an equal value.
+(def- xav-s3-map-meet ((a map) (b map)) -> map
+  (if (or (fx= (map-len a) 0) (fx= (map-len b) 0))
+    (map)
+    (map-fold (lambda ((acc map) k v) -> map (if (and (has b k) (equal (get b k) v)) (put acc k v) acc)) (map) a)))
+
+;; MAY-alias join of `fp-alias` maps (`reg -> i64 | 'any`): equal ints stay int, any conflict or one-sided entry -> `'any`.
+(def- xav-s3-fpal-join ((a map) (b map)) -> (values map bool)
+  (let* ((r1 (map-fold (lambda ((st pair) k va) -> pair
+                         (let* ((m (car st)) (chg (cdr st))
+                                (nv (if (and (has b k) (fixnump va) (equal (get b k) va)) va 'any)))
+                           (cons (put m k nv) (or chg (not (equal nv va))))))
+               (cons (map) nil) a))
+         (r2 (map-fold (lambda ((st pair) k _vb) -> pair
+                         (if (has a k) st (cons (put (car st) k 'any) t)))
+               r1 b)))
+    (values (car r2) (cdr r2))))
+
+;; Look up exact byte offset `off` inside 8B-bucketed slot map `m` (O(1) bounded bucket scan).
+(def- xav-s3-bkt-find ((xs list) (off i64)) -> any
+  (cond
+    ((not (pairp xs)) nil)
+    ((fx= (car (car xs)) off) (cdr (cdr (car xs))))
+    (t (xav-s3-bkt-find (cdr xs) off))))
+
+(def- xav-s3-bmap-get ((m map) (off i64)) -> any
+  (if (fx= (map-len m) 0) nil (xav-s3-bkt-find (get-or m (xav-s3-bkt off) nil) off)))
+
+;; Filter out entries `(k . (sw . v))` overlapping `[lo, hi)` from one bucket list.
+(def- xav-s3-bkt-kill ((xs list) (lo i64) (hi i64) (acc list)) -> list
+  (if (not (pairp xs))
+    (reverse acc)
+    (let* ((e (car xs)) (k (car e)) (sw (car (cdr e))))
+      (xav-s3-bkt-kill (cdr xs) lo hi (if (and (fx< lo (fx+ k sw)) (fx< k hi)) acc (cons e acc))))))
+
+;; O(1) bounded overlap invalidation over buckets `[b0 .. b1]` (`<= 10` probes even for 64B ZMM stores).
+(def- xav-s3-bmap-kill-loop ((m map) (b i64) (b1 i64) (lo i64) (hi i64)) -> map
+  (cond
+    ((fx> b b1) m)
+    ((not (has m b)) (xav-s3-bmap-kill-loop m (fx+ b 1) b1 lo hi))
+    (t
+     (let ((rem (xav-s3-bkt-kill (get m b) lo hi nil)))
+       (xav-s3-bmap-kill-loop (if (null rem) (del m b) (put m b rem)) (fx+ b 1) b1 lo hi)))))
+
+(def- xav-s3-bmap-kill ((m map) (lo i64) (w i64)) -> map
+  (cond
+    ((fx= (map-len m) 0) m)
+    ((or (fx<= w 0) (fx> w 64)) (map))
+    (t (xav-s3-bmap-kill-loop m (xav-s3-bkt (fx- lo 7)) (xav-s3-bkt (fx+ lo (fx- w 1))) lo (fx+ lo w)))))
+
+;; Insert `(off . (w . val))` into 8B-bucketed map `m` after O(1) overlap invalidation.
+(def- xav-s3-bmap-put ((m map) (off i64) (w i64) val) -> map
+  (let ((m1 (xav-s3-bmap-kill m off w)))
+    (if (null val)
+      m1
+      (let ((b (xav-s3-bkt off)))
+        (put m1 b (cons (cons off (cons w val)) (get-or m1 b nil)))))))
+
+;; Drop any incoming caller stack-arg entries (`off >= 0`, `off < 128`) in O(1) while preserving local negative slots `< 0`.
+(def- xav-s3-bmap-drop-nonneg ((m map)) -> map
+  (if (fx= (map-len m) 0) m (xav-s3-bmap-kill-loop m 0 16 0 136)))
+
+;; Meet two bucket entry lists, returning `(cons kept-list same-as-a)`.
+(def- xav-s3-bkt-has-eq-p ((xs list) e) -> bool
+  (cond ((not (pairp xs)) nil) ((equal (car xs) e) t) (t (xav-s3-bkt-has-eq-p (cdr xs) e))))
+
+(def- xav-s3-bkt-meet ((as list) (bs list) (acc list) (same bool)) -> (pair list bool)
+  (cond
+    ((not (pairp as)) (cons (reverse acc) same))
+    ((xav-s3-bkt-has-eq-p bs (car as))
+     (xav-s3-bkt-meet (cdr as) bs (cons (car as) acc) same))
+    (t (xav-s3-bkt-meet (cdr as) bs acc nil))))
+
+;; Meet two 8B-bucketed slot maps, returning `(values out-map unchanged-from-a)`.
+(def- xav-s3-bmap-meet ((a map) (b map)) -> (values map bool)
+  (cond
+    ((fx= (map-len a) 0) (values a t))
+    ((fx= (map-len b) 0) (values (map) nil))
+    (t (let ((r (map-fold (lambda ((st pair) bk as) -> pair
+                            (if (not (has b bk))
+                              (cons (car st) nil)
+                              (let ((mr (xav-s3-bkt-meet as (get b bk) nil t)))
+                                (cons (if (null (car mr)) (car st) (put (car st) bk (car mr)))
+                                      (and (cdr st) (cdr mr))))))
+                  (cons (map) t) a)))
+         (values (car r) (cdr r))))))
+
+;; Shift every entry in fallback `fpc-sp` map by `delta` (dropping negative keys); used only when `fp-sp-off < 0`.
+(def- xav-s3-bmap-shift-list ((xs list) (delta i64) (acc map)) -> map
+  (if (not (pairp xs))
+    acc
+    (let* ((e (car xs)) (nk (fx+ (car e) delta)) (w (car (cdr e))) (v (cdr (cdr e))))
+      (xav-s3-bmap-shift-list (cdr xs) delta (if (fx>= nk 0) (xav-s3-bmap-put acc nk w v) acc)))))
+
+(def- xav-s3-bmap-shift ((m map) (delta i64)) -> map
+  (if (or (fx= delta 0) (fx= (map-len m) 0))
+    m
+    (map-fold (lambda ((acc map) _bk xs) -> map (xav-s3-bmap-shift-list xs delta acc)) (map) m)))
+
+;; Merge all entries of `src` bucketed map into `dst` (used when `mov fp, sp` establishes `fp == sp`).
+(def- xav-s3-bmap-merge ((dst map) (src map)) -> map
+  (if (fx= (map-len src) 0)
+    dst
+    (map-fold (lambda ((acc map) _bk xs) -> map (xav-s3-bmap-shift-list xs 0 acc)) dst src)))
+
+;; Reset block-local flags and transient registers when crossing a CFG edge.
+(def- xav-s3-edge-state ((st vec)) -> vec
+  (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) 0 nil (at st 8) -1 -1 -1
+       (at st 12) (at st 13) (at st 14) (at st 15) (at st 16)))
+
+;; Join `st` into the state recorded for node `key`, returning `(values states changed)`.
+(def- xav-s3-join ((states map) key (st vec)) -> (values map bool)
+  (if (not (has states key))
+    (values (put states key (xav-s3-edge-state st)) t)
+    (let* ((o (get states key))
+           (m (fxand (at o 0) (at st 0))) (f (fxand (at o 1) (at st 1))) (g (fxand (at o 2) (at st 2)))
+           (ar (xav-s3-map-meet (at o 4) (at st 4)))
+           (imm (xav-s3-map-meet (at o 8) (at st 8)))
+           (fr (xav-s3-map-meet (at o 12) (at st 12)))
+           (fso (if (and (fx>= (at o 15) 0) (fx= (at o 15) (at st 15))) (at o 15) -1)))
+      (bind (s s-eq) (xav-s3-bmap-meet (at o 3) (at st 3))
+        (bind (as as-eq) (xav-s3-bmap-meet (at o 5) (at st 5))
+          (bind (ffp ffp-eq) (xav-s3-bmap-meet (at o 13) (at st 13))
+            (bind (fsp fsp-eq) (if (fx>= fso 0) (values (map) (fx= (map-len (at o 14)) 0)) (xav-s3-bmap-meet (at o 14) (at st 14)))
+              (bind (fpa fpa-chg) (xav-s3-fpal-join (at o 16) (at st 16))
+                (if (and (fx= m (at o 0)) (fx= f (at o 1)) (fx= g (at o 2)) s-eq as-eq
+                         (fx= (map-len ar) (map-len (at o 4))) (fx= (map-len imm) (map-len (at o 8)))
+                         (fx= (map-len fr) (map-len (at o 12))) ffp-eq fsp-eq (fx= fso (at o 15)) (not fpa-chg))
+                  (values states nil)
+                  (values (put states key (vec m f g s ar as 0 nil imm -1 -1 -1 fr ffp fsp fso fpa)) t))))))))))
+
+;; Map every local label key of `imap[i..n)` to its instruction index.
+(def- xav-s3-lbl-map ((imap vec) (i i64) (n i64) (x64-p bool) (m map)) -> map
+  (if (fx>= i n)
+    m
+    (let ((ins (at imap i)))
+      (xav-s3-lbl-map imap (fx+ i 1) n x64-p
+        (if (and (pairp ins) (pairp (cdr ins)) (if x64-p (equal (car ins) 0) (eq (car ins) 'lbl)))
+          (put m (xav-lbl-key (nth 1 ins)) i)
+          m)))))
+
+;; Instruction indices of every local label in `lbls`.
+(def- xav-s3-lbl-idxs ((lbls map)) -> list (map-fold (lambda ((acc list) _k i) -> list (cons i acc)) nil lbls))
+
+;; Join `st` into every label index in `idxs`, queueing the changed ones.
+(def- xav-s3-join-all ((idxs list) (st vec) (states map) (work list)) -> (values map list)
+  (if (not (pairp idxs))
+    (values states work)
+    (bind (s2 chg) (xav-s3-join states (car idxs) st)
+      (xav-s3-join-all (cdr idxs) st s2 (if chg (cons (car idxs) work) work)))))
+
+;; Join each `(target-index . state)` of `edges` (index `-1`: an indirect jump, routed through one hub node into every
+;; label so a jump table costs O(labels) per state change).
+(def- xav-s3-join-edges ((edges list) (lbls map) (states map) (work list)) -> (values map list)
+  (if (not (pairp edges))
+    (values states work)
+    (let* ((e (car edges)) (k (car e)))
+      (bind (s2 chg) (xav-s3-join states k (cdr e))
+        (cond
+          ((not chg) (xav-s3-join-edges (cdr edges) lbls s2 work))
+          ((fx>= k 0) (xav-s3-join-edges (cdr edges) lbls s2 (cons k work)))
+          (t (bind (s3 w3) (xav-s3-join-all (xav-s3-lbl-idxs lbls) (get s2 -1) s2 work)
+               (xav-s3-join-edges (cdr edges) lbls s3 w3))))))))
+
+;; Run one basic block from index `i` in state `st` (`first` marks its leading label), propagating states into successors.
+(def- xav-s3-run-blk ((imap vec) (i i64) (n i64) (first bool) (st vec) (cx vec) (states map) (work list))
+  -> (values (? str) map list)
+  (if (fx>= i n)
+    (values nil states work)
+    (let ((ins (at imap i)) (lbls (at cx 1)))
+      (if (and (not first) (pairp ins) (if (at cx 0) (equal (car ins) 0) (eq (car ins) 'lbl)))
+        (bind (s2 chg) (xav-s3-join states i st) (values nil s2 (if chg (cons i work) work)))
+        (bind (err st2 edges stop) (if (at cx 0) (xav-s3-x64-step ins i st cx) (xav-s3-a64-step ins i st cx))
+          (if (not (null err))
+            (values err states work)
+            (bind (s3 w3) (if (pairp edges) (xav-s3-join-edges edges lbls states work) (values states work))
+              (if stop (values nil s3 w3) (xav-s3-run-blk imap (fx+ i 1) n nil st2 cx s3 w3)))))))))
+
+;; Drain the worklist from reachable entry `0` (never merging unreachable dead blocks into live blocks).
+(def- xav-s3-run-work ((imap vec) (n i64) (cx vec) (states map) (work list)) -> (? str)
+  (if (not (pairp work))
+    nil
+    (let ((k (car work)))
+      (bind (err s2 w2) (xav-s3-run-blk imap k n t (get states k) cx states (cdr work))
+        (if (not (null err)) err (xav-s3-run-work imap n cx s2 w2))))))
+
+;; Seed initial `(cons feat-reg-mask feat-stack-slots)` from declared explicit `:features` GPR parameter indices `gidxs`.
+(def- xav-s3-init-feat ((x64-p bool) (gidxs list) (rm i64) (sm map)) -> (pair i64 map)
+  (if (not (pairp gidxs))
+    (cons rm sm)
+    (let ((gi (car gidxs)))
+      (cond
+        (x64-p
+         (if (and (fx>= gi 0) (fx< gi 6))
+           (xav-s3-init-feat x64-p (cdr gidxs) (fxor rm (fxshl 1 (nth gi '(7 6 2 1 8 9)))) sm)
+           (xav-s3-init-feat x64-p (cdr gidxs) rm (xav-s3-bmap-put sm (fx+ 16 (fx* 8 (fx- gi 6))) 8 t))))
+        ((and (fx>= gi 0) (fx< gi 8))
+         (xav-s3-init-feat x64-p (cdr gidxs) (fxor rm (fxshl 1 gi)) sm))
+        (t
+         (xav-s3-init-feat x64-p (cdr gidxs) rm (xav-s3-bmap-put sm (fx+ 16 (fx* 8 (fx- gi 8))) 8 t)))))))
+
+;; Prove guard dominance and probe / FP-control ordering over one function. `callees` maps leaf names to required ISA
+;; masks, `feat-gidxs` lists this function's declared `:features` GPR parameter index(es), and `ff-m` maps every
+;; explicit `:features` dispatcher (exported or private) to its required GPR parameter index(es).
+(def- xav-s3-check-cfg ((x64-p bool) (insts list) (fn-nm str) (is-probe bool) (caller-mask i64)
+                        (callees map) (feat-gidxs list) (ff-m map) (writes map)) -> (? str)
+  (let* ((imap (xav-t2-list-to-vec insts)) (n (vec-len imap))
+         (lbls (xav-s3-lbl-map imap 0 n x64-p (map)))
+         (ifp (xav-s3-init-feat x64-p feat-gidxs 0 (map)))
+         (entry (xav-s3-st0 caller-mask 328 (car ifp) (cdr ifp)))
+         (cx (vec x64-p lbls fn-nm is-probe caller-mask callees feat-gidxs ff-m writes)))
+    (xav-s3-run-work imap n cx (put (map) 0 entry) (list 0))))
+
+;; Required ISA mask of branch or call target `tgt` (0 for a local label, runtime trap, or baseline leaf).
+(def- xav-s3-tgt-req ((cx vec) tgt) -> i64
+  (let ((cm (at cx 5)))
+    (cond
+      ((not (stringp tgt)) 0)
+      ((has cm tgt) (get cm tgt))
+      ((and (at cx 0) (has cm (cat "xfn:" tgt))) (get cm (cat "xfn:" tgt)))
+      (t 0))))
+
+;; Required `:features` GPR argument index list of internal call/jump target `tgt`, or nil.
+(def- xav-s3-tgt-feat-reqs ((cx vec) tgt) -> list
+  (let ((fm (at cx 7)))
+    (cond
+      ((not (stringp tgt)) nil)
+      ((has fm tgt) (get fm tgt))
+      ((and (at cx 0) (has fm (cat "xfn:" tgt))) (get fm (cat "xfn:" tgt)))
+      (t nil))))
+
+;; Verify that every required `:features` GPR parameter index in `gidxs` holds a proven feature word at an internal call/jump.
+(def- xav-s3-check-feat-call-args ((x64-p bool) (st vec) (gidxs list) (at-s str) tgt) -> (? str)
+  (if (not (pairp gidxs))
+    nil
+    (let* ((gi (car gidxs))
+           (ok (cond
+                 (x64-p
+                  (if (fx< gi 6)
+                    (xav-s3-feat-p st (nth gi '(7 6 2 1 8 9)))
+                    (and (fx>= (at st 15) 0)
+                         (not (null (xav-s3-bmap-get (at st 3) (fx- (fx* 8 (fx- gi 6)) (at st 15))))))))
+                 ((fx< gi 8) (xav-s3-feat-p st gi))
+                 (t (and (fx>= (at st 15) 0)
+                         (not (null (xav-s3-bmap-get (at st 3) (fx- (fx* 8 (fx- gi 8)) (at st 15))))))))))
+      (if ok
+        (xav-s3-check-feat-call-args x64-p st (cdr gidxs) at-s tgt)
+        (cat at-s "internal call/jump to :features dispatcher " (str tgt) " passes unproven feature word in arg #" (str gi))))))
+
+;; Check a transfer out of the function (call, tail-call, conditional tail branch, or return) in state `st`: the callee's
+;; ISA mask is proven, any `:features` dispatcher arg holds a proven feature word, a `neon-bf16` callee has `FPCR.EBF == 0`
+;; proven, and exact entry MXCSR / FPCR+FPSR are restored.
+(def- xav-s3-exit-err ((cx vec) (idx i64) (st vec) tgt) -> (? str)
+  (let* ((req (if (null tgt) 0 (xav-s3-tgt-req cx tgt)))
+         (freqs (if (null tgt) nil (xav-s3-tgt-feat-reqs cx tgt)))
+         (at-s (cat (at cx 2) "@" (str idx) ": ")) (x64-p (at cx 0)))
+    (cond
+      ((not (fx= (fxand (at st 0) req) req))
+       (cat at-s (if x64-p "unguarded internal call/jump to higher-ISA leaf " "unguarded AArch64 call/branch to higher-ISA leaf ")
+         (str tgt) " (missing dominating isa-dispatch guard)"))
+      ((and (pairp freqs) (not (null (xav-s3-check-feat-call-args x64-p st freqs at-s tgt))))
+       (xav-s3-check-feat-call-args x64-p st freqs at-s tgt))
+      ((and (not x64-p) (not (fx= (fxand req 16) 0)) (fx= (fxand (at cx 4) 16) 0) (not (xav-s3-fact-p st 32)))
+       (cat at-s "AArch64 call to neon-bf16 leaf " (str tgt) " missing dominating FPCR.EBF==0 check"))
+      ((not (xav-s3-fact-p st 8))
+       (cat at-s (if x64-p "MXCSR" "FPCR") " not restored on every path before leaving the function"))
+      ((and (not x64-p) (not (xav-s3-fact-p st 64)))
+       (cat at-s "FPSR not restored on every path before leaving the function"))
+      (t nil))))
+
+;; Establish `fp == sp` (`fp-sp-off = 0`) and unify any prior `fpc-sp` entries into canonical `fpc-slots`.
+(def- xav-s3-set-fp-eq-sp ((st vec)) -> vec
+  (let* ((fso (at st 15))
+         (f13 (if (fx< fso 0) (xav-s3-bmap-merge (at st 13) (at st 14)) (at st 13))))
+    (put (put (put st 13 f13) 14 (map)) 15 0)))
+
+;; Adjust stack pointer by signed growth `delta` (`+k` for `sub sp, k` / `push`, `-k` for `add sp, k` / `pop`).
+;; When `fp-sp-off >= 0`, only `fp-sp-off` updates (unified canonical `fpc-slots` stays invariant!).
+(def- xav-s3-sp-adj ((st vec) (delta i64)) -> vec
+  (let ((fso (at st 15)))
+    (if (fx>= fso 0)
+      (let ((nfso (fx+ fso delta)))
+        (if (fx>= nfso 0) (put st 15 nfso) (put (put st 14 (map)) 15 -1)))
+      (put st 14 (xav-s3-bmap-shift (at st 14) delta)))))
+
+;; Clear every key in `m` whose bit is set in GPR write mask `wm`.
+(def- xav-s3-map-kill-regs ((m map) (wm i64)) -> map
+  (if (or (fx= wm 0) (fx= (map-len m) 0))
+    m
+    (map-fold (lambda ((acc map) k v) -> map
+                (if (and (fixnump k) (fx>= k 0) (not (fx= (fxand wm (fxshl 1 k)) 0))) acc (put acc k v)))
+      (map) m)))
+
+;; Kill feature-word copies, `and-regs`, compare facts, constants, FP-ctrl reg provenance, and tracked registers for `wm`.
+(def- xav-s3-kill ((st vec) (wm i64)) -> vec
+  (let ((dead (lambda ((r i64)) -> bool (and (fx>= r 0) (not (fx= (fxand wm (fxshl 1 r)) 0))))))
+    (vec (at st 0) (at st 1) (xav-s3-clr (at st 2) wm) (at st 3)
+      (xav-s3-map-kill-regs (at st 4) wm) (at st 5) 0 nil
+      (xav-s3-map-kill-regs (at st 8) wm)
+      (if (dead (at st 9)) -1 (at st 9)) -1 (if (dead (at st 11)) -1 (at st 11))
+      (xav-s3-map-kill-regs (at st 12) wm)
+      (at st 13) (at st 14) (at st 15) (at st 16))))
+
+;; `st` after GPR `d` is written, holding the feature word when `feat` is true. `keep-cmp` preserves pending flags.
+(def- xav-s3-def ((st vec) (d i64) (feat bool) (keep-cmp bool)) -> vec
+  (let* ((cm (at st 6)) (ci (at st 7)) (s1 (xav-s3-kill st (fxshl 1 d)))
+         (s2 (if feat (put s1 2 (fxor (at s1 2) (fxshl 1 d))) s1)))
+    (if keep-cmp
+      (let ((s3 (if (fx> cm 0) (put (put s2 6 cm) 7 ci) s2)))
+        (if (or (fx< (at st 10) 0) (fx= (at st 10) d)) s3 (put s3 10 (at st 10))))
+      s2)))
+
+;; Set `fpc-regs[d]` in `st` when `tag` is non-nil.
+(def- xav-s3-fpc-reg-set ((st vec) (d i64) tag) -> vec
+  (if (null tag) st (put st 12 (put (at st 12) d tag))))
+
+;; Set `and-regs[d]` in `st` when `m > 0`.
+(def- xav-s3-and-reg-set ((st vec) (d i64) (m i64)) -> vec
+  (if (fx> m 0) (put st 4 (put (at st 4) d m)) st))
+
+;; Set or clear `fp-alias[d]` (`val` = `i64` exact fp offset, `'any`, or `nil` to remove).
+(def- xav-s3-fpal-put ((st vec) (d i64) val) -> vec
+  (let ((m (at st 16)))
+    (cond
+      ((not (null val)) (put st 16 (put m d val)))
+      ((has m d) (put st 16 (del m d)))
+      (t st))))
+
+;; Resolve base register `r` relative to `fp`: returns exact `i64` fp-offset, `'sp-unk`, `'any`, or `'non-frame`.
+(def- xav-s3-base-off ((st vec) (r i64) (fp-r i64) (sp-r i64)) -> any
+  (cond
+    ((fx= r fp-r) 0)
+    ((fx= r sp-r) (let ((fso (at st 15))) (if (fx>= fso 0) (fx- 0 fso) 'sp-unk)))
+    ((has (at st 16) r) (get (at st 16) r))
+    (t 'non-frame)))
+
+;; True when `r` is `fp-r`, `sp-r`, or present in `fp-alias`.
+(def- xav-s3-is-fpal-p ((st vec) (r i64) (fp-r i64) (sp-r i64)) -> bool
+  (or (fx= r fp-r) (fx= r sp-r) (has (at st 16) r)))
+
+;; Add exact displacement `d` to a resolved base offset (`i64` -> `i64`, `'sp-unk`/`'any` -> `'any`, `'non-frame` -> `nil`).
+(def- xav-s3-off-add (boff (d i64)) -> any
+  (cond
+    ((fixnump boff) (fx+ boff d))
+    ((or (eq boff 'any) (eq boff 'sp-unk)) 'any)
+    (t nil)))
+
+;; Unified canonical-frame store handler for `[base + off]` of width `w` bytes (carrying optional `feat-v`, `and-m`, `fpc-v`).
+(def- xav-s3-store-mem ((st vec) (base i64) (off i64) (w i64) (fp-r i64) (sp-r i64) (feat-v bool) (and-m i64) fpc-v) -> vec
+  (let ((boff (xav-s3-base-off st base fp-r sp-r)))
+    (cond
+      ((fixnump boff)
+       (let ((c (fx+ boff off)))
+         (put (put (put st 3 (xav-s3-bmap-put (at st 3) c w (if feat-v t nil)))
+                5 (xav-s3-bmap-put (at st 5) c w (if (fx> and-m 0) and-m nil)))
+           13 (xav-s3-bmap-put (at st 13) c w fpc-v))))
+      ((eq boff 'sp-unk)
+       ;; `fp - sp` unknown: SP store updates fallback `fpc-sp` and conservatively clears `fp`-relative slot maps!
+       (put (put (put (put st 3 (map)) 5 (map)) 13 (map)) 14 (xav-s3-bmap-put (at st 14) off w fpc-v)))
+      ((eq boff 'any)
+       (put (put (put (put st 3 (map)) 5 (map)) 13 (map)) 14 (map)))
+      (t
+       ;; Provably non-frame store: cannot alias local negative frame slots `< 0`, only drop incoming `[0..128)`.
+       (put st 3 (xav-s3-bmap-drop-nonneg (at st 3)))))))
+
+;; Read `(values feat-p and-m fpc-tag)` from `[base + off]` through unified canonical coordinates.
+(def- xav-s3-load-mem ((st vec) (base i64) (off i64) (fp-r i64) (sp-r i64) (w8 bool)) -> (values bool i64 any)
+  (let ((boff (xav-s3-base-off st base fp-r sp-r)))
+    (cond
+      ((fixnump boff)
+       (let* ((c (fx+ boff off))
+              (fv (and w8 (not (null (xav-s3-bmap-get (at st 3) c)))))
+              (am (if w8 (let ((v (xav-s3-bmap-get (at st 5) c))) (if (fixnump v) v 0)) 0))
+              (fp (xav-s3-bmap-get (at st 13) c)))
+         (values fv am fp)))
+      ((eq boff 'sp-unk)
+       (values nil 0 (xav-s3-bmap-get (at st 14) off)))
+      (t (values nil 0 nil)))))
+
+;; Clear all canonical frame-relative slot maps when `fp` itself is overwritten with an unknown value.
+(def- xav-s3-clobber-fp ((st vec)) -> vec
+  (put (put (put (put st 3 (map)) 5 (map)) 13 (map)) 15 -1))
+
+;; Add the fact proven by a successful compare `m` to `st`: OSXSAVE inside the x86-64 cold probe, else ISA bits.
+(def- xav-s3-prove ((cx vec) (st vec) (m i64)) -> vec
+  (if (at cx 3)
+    (if (fx= m 402653184) (put st 1 (fxor (at st 1) 2)) st)
+    (put st 0 (fxor (at st 0) m))))
+
+;; `st` with every block-local compare fact cleared.
+(def- xav-s3-no-cmp ((st vec)) -> vec (put (put (put st 6 0) 7 nil) 10 -1))
+
+;; Route a conditional branch: `take` flows to `tgt` (a local label, or an exit to check) and `fall` continues.
+(def- xav-s3-branch ((cx vec) (idx i64) tgt (take vec) (fall vec)) -> (values (? str) vec list bool)
+  (let ((ti (get-or (at cx 1) (xav-lbl-key tgt) -1)))
+    (if (fx>= ti 0)
+      (values nil fall (list (cons ti take)) nil)
+      (values (xav-s3-exit-err cx idx take tgt) fall nil nil))))
+
+;; Route an unconditional jump to `tgt`.
+(def- xav-s3-jump ((cx vec) (idx i64) tgt (st vec)) -> (values (? str) vec list bool)
+  (let ((ti (get-or (at cx 1) (xav-lbl-key tgt) -1)))
+    (if (fx>= ti 0)
+      (values nil st (list (cons ti st)) t)
+      (values (xav-s3-exit-err cx idx st tgt) st nil t))))
+
+;;; ============================================================================
+;;; 4. x86-64 Transfer Function & Profile-Symbol Provenance
+;;; ============================================================================
+
+;; Transfer the compare and branch instructions of x86-64 MIR (`and`/`test`/`cmp`/`jcc`), or nil for any other `op`.
+(def- xav-s3-x64-step-cmp ((ins list) (op i64) (idx i64) (st vec) (cx vec)) -> any
+  (let ((r (xav-i1 ins)) (m (if (pairp (cdr (cdr ins))) (nth 2 ins) nil)))
+    (case op
+      ;; `and r, M` consumes the feature word in `r` and records `and-regs[r] = M` without clobbering other masked regs
+      (31 (let* ((ok (and (fixnump m) (fx> m 0) (xav-s3-feat-p st r)))
+                 (s1 (xav-s3-fpal-put (xav-s3-def st r nil nil) r nil)))
+            (list nil (if ok (xav-s3-and-reg-set s1 r m) s1) nil nil)))
+      ;; `cmp r, M` after `and r, M` (or `cmp r, 0` for single-bit mask): proves every bit of `M`
+      (10 (let* ((am (get-or (at st 4) r 0))
+                 (eq-hit (and (fx> am 0) (equal m am)))
+                 (z-hit (and (fx> am 0) (equal m 0) (fx= (fxand am (fx- am 1)) 0))))
+            (list nil (put (put st 6 (if (or eq-hit z-hit) am 0)) 7 z-hit) nil nil)))
+      ;; `test r, M` on a single bit: a nonzero result proves it
+      (13 (let ((hit (and (fixnump m) (fx> m 0) (fx= (fxand m (fx- m 1)) 0) (xav-s3-feat-p st r))))
+            (list nil (put (put st 6 (if hit m 0)) 7 hit) nil nil)))
+      ;; `test r, r` on a hoisted single-bit masked register in `and-regs`
+      (28 (let* ((am (if (equal r m) (get-or (at st 4) r 0) 0))
+                 (hit (and (fx> am 0) (fx= (fxand am (fx- am 1)) 0))))
+            (list nil (put (put st 6 (if hit am 0)) 7 hit) nil nil)))
+      ((5 6)
+       (let* ((cc (str (nth 1 ins))) (cm (at st 6)) (inv (at st 7))
+              (eq-p (or (equal cc "e") (equal cc "z"))) (ne-p (or (equal cc "ne") (equal cc "nz")))
+              (s0 (xav-s3-no-cmp st))
+              (take (if (and (fx> cm 0) (if inv ne-p eq-p)) (xav-s3-prove cx s0 cm) s0))
+              (fall (if (and (fx> cm 0) (if inv eq-p ne-p)) (xav-s3-prove cx s0 cm) s0)))
+         (bind (e s ed stop) (xav-s3-branch cx idx (nth 2 ins) take fall) (list e s ed stop))))
+      (else nil))))
+
+;; Apply the ABI kill first. Only feature and masked-word facts may survive on proven unwritten registers.
+;; Unknown or indirect calls have no summary. BL always writes the link register, even for a leaf.
+(def- xav-s3-after-call ((st vec) tgt (cx vec)) -> vec
+  (let* ((x64 (at cx 0)) (abi (if x64 4039 (fxor 524287 (xav-bit 30))))
+         (wm (if (stringp tgt) (get-or (at cx 8) tgt abi) abi))
+         (kill (fxand abi (if x64 wm (fxor wm (xav-bit 30)))))
+         (s0 (put (xav-s3-kill st abi) 16 (xav-s3-map-kill-regs (at st 16) abi)))
+         (s1 (if (fx= kill abi) s0
+               (put (put s0 2 (xav-s3-clr (at st 2) kill)) 4 (xav-s3-map-kill-regs (at st 4) kill)))))
+    (if (and (stringp tgt) (xav-s3-probe-fn-p tgt)) (put s1 2 (fxor (at s1 2) 1)) s1)))
+
+;; Build bitmask of registers in `fp-alias` (plus `fp-r` and `sp-r` when < 32).
+(def- xav-s3-fpal-mask ((m map) (fixed i64)) -> i64
+  (map-fold (lambda ((acc i64) r _v) -> i64 (if (and (fixnump r) (fx>= r 0) (fx< r 32)) (fxor acc (fxshl 1 r)) acc)) fixed m))
+
+;; Mark all registers in `wm` as `'any` in `fp-alias` (when an unknown op reads a frame-aliased reg).
+(def- xav-s3-fpal-mark-any ((m map) (wm i64) (r i64) (lim i64)) -> map
+  (cond
+    ((or (fx= wm 0) (fx>= r lim)) m)
+    ((fx= (fxand wm (fxshl 1 r)) 0) (xav-s3-fpal-mark-any m wm (fx+ r 1) lim))
+    (t (xav-s3-fpal-mark-any (put m r 'any) wm (fx+ r 1) lim))))
+
+;; Conservatively clobber frame/stack state when x86-64 GPR `d` is `rbp` (`5`) or `rsp` (`4`).
+(def- xav-s3-x64-clob-fsp ((st vec) (d i64)) -> vec
+  (cond
+    ((fx= d 5) (xav-s3-clobber-fp st))
+    ((fx= d 4) (put (put st 14 (map)) 15 -1))
+    (t st)))
+
+;; Generic fallback transfer for any other x86-64 MIR instruction `ins` (`op`).
+(def- xav-s3-x64-step-else (ins (op i64) (st vec)) -> (values (? str) vec list bool)
+  (bind (rm wm _xrm _xwm) (if (fx< op 0) (values 65535 65535 0 0) (xav-amir-rw-masks ins))
+    (let* ((w2 (if (fx< op 0) 65535 (fxor wm (xav-gpr-write-superset ins))))
+           (s0 (xav-s3-kill st w2))
+           (s0a (if (not (fx= (fxand w2 32) 0)) (xav-s3-clobber-fp s0) s0))
+           (s0b (if (not (fx= (fxand w2 16) 0)) (put (put s0a 14 (map)) 15 -1) s0a))
+           (fm (xav-s3-fpal-mask (at st 16) 48))
+           (fpa1 (if (fx= (fxand rm fm) 0)
+                   (xav-s3-map-kill-regs (at st 16) w2)
+                   (xav-s3-fpal-mark-any (at st 16) (xav-s3-clr w2 48) 0 16)))
+           (s1 (put s0b 16 fpa1)))
+      (if (and (fx= (map-len (at s1 3)) 0) (fx= (map-len (at s1 5)) 0)
+               (fx= (map-len (at s1 13)) 0) (fx= (map-len (at s1 14)) 0))
+        (values nil s1 nil nil)
+        (bind (mk base disp width) (xav-amir-mem-info ins)
+          (cond
+            ((not (or (fx= mk 3) (fx= mk 4) (fx= mk 5) (fx= mk 7))) (values nil s1 nil nil))
+            ((fx= mk 7)
+             (if (fx= (fxand rm fm) 0)
+               (values nil (put s1 3 (xav-s3-bmap-drop-nonneg (at s1 3))) nil nil)
+               (values nil (put (put (put (put s1 3 (map)) 5 (map)) 13 (map)) 14 (map)) nil nil)))
+            (t (values nil (xav-s3-store-mem s1 base disp (if (fx> width 0) width 8) 5 4 nil 0 nil) nil nil))))))))
+
+;; Transfer one x86-64 MIR instruction, returning `(values err state edges stop)`.
+(def- xav-s3-x64-step (ins (idx i64) (st vec) (cx vec)) -> (values (? str) vec list bool)
+  (let* ((op (if (and (pairp ins) (fixnump (car ins))) (car ins) -1))
+         (at-s (cat (at cx 2) "@" (str idx) ": ")))
+    (case op
+      ((0 46 47 48 49 50 51 75 191 267) (values nil st nil nil))
+      ((5 6 10 13 28 31) (let ((r (xav-s3-x64-step-cmp ins op idx st cx))) (values (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r))))
+      (4 (let* ((d (xav-i1 ins)) (iv (nth 2 ins))
+                (s1 (xav-s3-fpal-put (xav-s3-def (xav-s3-x64-clob-fsp st d) d nil t) d nil)))
+           (values nil (if (fixnump iv) (put s1 8 (put (at s1 8) d iv)) s1) nil nil)))
+      ((1 56)
+       (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
+         (if (and (fx= op 1) (or (and (fx= d 5) (fx= s 4)) (and (fx= d 4) (fx= s 5))))
+           (values nil (xav-s3-set-fp-eq-sp (xav-s3-def st d nil t)) nil nil)
+           (let* ((am (if (fx= op 1) (get-or (at st 4) s 0) 0))
+                  (fpc (get-or (at st 12) s nil))
+                  (boff (if (fx= op 1) (xav-s3-off-add (xav-s3-base-off st s 5 4) 0) nil))
+                  (s1 (xav-s3-and-reg-set (xav-s3-fpc-reg-set (xav-s3-def (xav-s3-x64-clob-fsp st d) d (xav-s3-feat-p st s) t) d fpc) d am))
+                  (s2 (xav-s3-fpal-put s1 d boff))
+                  (iv (if (and (fx= op 1) (has (at st 8) s)) (get (at st 8) s) nil)))
+             (values nil (if (null iv) s2 (put s2 8 (put (at s2 8) d iv))) nil nil)))))
+      ((27 163)
+       (let* ((d (xav-i1 ins)) (s (xav-i2 ins))
+              (s1 (xav-s3-fpal-put (xav-s3-def (xav-s3-x64-clob-fsp st d) d nil nil) d nil)))
+         (values nil (if (fx= d s) (put s1 8 (put (at s1 8) d 0)) s1) nil nil)))
+      ((11 12)
+       (let ((d (xav-i1 ins)) (k (nth 2 ins)))
+         (cond
+           ((and (fx= d 4) (fixnump k) (fx> k 0))
+            (values nil (xav-s3-sp-adj (xav-s3-no-cmp st) (if (fx= op 12) k (fx- 0 k))) nil nil))
+           ((fx= d 5) (values nil (xav-s3-clobber-fp (xav-s3-def st d nil nil)) nil nil))
+           (t
+            (let* ((old (get-or (at st 16) d nil))
+                   (nf (cond ((and (fixnump old) (fixnump k)) (if (fx= op 11) (fx+ old k) (fx- old k))) ((eq old 'any) 'any) (t nil))))
+              (values nil (xav-s3-fpal-put (xav-s3-def st d nil nil) d nf) nil nil))))))
+      (18 (let* ((r (xav-i1 ins)) (tag (get-or (at st 12) r nil)) (fv (xav-s3-feat-p st r)) (am (get-or (at st 4) r 0))
+                 (s1 (xav-s3-sp-adj st 8)))
+            (if (fx>= (at s1 15) 0)
+              (values nil (xav-s3-store-mem s1 4 0 8 5 4 fv am tag) nil nil)
+              (values nil (if (null tag) s1 (put s1 14 (xav-s3-bmap-put (at s1 14) 0 8 tag))) nil nil))))
+      (20 (let ((s1 (xav-s3-sp-adj st 8)))
+            (if (fx>= (at s1 15) 0) (values nil (xav-s3-store-mem s1 4 0 8 5 4 nil 0 nil) nil nil) (values nil s1 nil nil))))
+      (19 (let ((d (xav-i1 ins)))
+            (bind (fv am tag) (xav-s3-load-mem st 4 0 5 4 t)
+              (let ((s1 (xav-s3-sp-adj (xav-s3-fpal-put (xav-s3-and-reg-set (xav-s3-fpc-reg-set (xav-s3-def st d fv t) d tag) d am) d nil) -8)))
+                (values nil (if (fx= d 5) (xav-s3-clobber-fp s1) s1) nil nil)))))
+      ((14 288)
+       (let* ((d (xav-i1 ins)) (b (xav-i2 ins)) (disp (xav-i3 ins))
+              (nf (cond ((and (fx= op 14) (fixnump disp)) (xav-s3-off-add (xav-s3-base-off st b 5 4) disp))
+                        ((xav-s3-is-fpal-p st b 5 4) 'any) (t nil))))
+         (values nil (xav-s3-fpal-put (xav-s3-def (if (fx= d 5) (xav-s3-clobber-fp st) st) d nil t) d nf) nil nil)))
+      ((148 287)
+       (let* ((d (xav-i1 ins)) (b (xav-i2 ins)) (ix (xav-i3 ins))
+              (nf (if (or (xav-s3-is-fpal-p st b 5 4) (xav-s3-is-fpal-p st ix 5 4)) 'any nil)))
+         (values nil (xav-s3-fpal-put (xav-s3-def (if (fx= d 5) (xav-s3-clobber-fp st) st) d nil t) d nf) nil nil)))
+      ((2 135)
+       (let ((d (xav-i1 ins)) (b (xav-i2 ins)) (o (xav-i3 ins)))
+         (bind (fv am fpc) (xav-s3-load-mem st b o 5 4 (fx= op 2))
+           (values nil (xav-s3-fpal-put (xav-s3-and-reg-set (xav-s3-fpc-reg-set (xav-s3-def (xav-s3-x64-clob-fsp st d) d fv t) d fpc) d am) d nil) nil nil))))
+      ((3 136)
+       (let* ((b (xav-i1 ins)) (o (xav-i2 ins)) (s (xav-i3 ins)) (w8 (fx= op 3)))
+         (values nil (xav-s3-store-mem st b o (if w8 8 4) 5 4 (and w8 (xav-s3-feat-p st s)) (if w8 (get-or (at st 4) s 0) 0) (get-or (at st 12) s nil)) nil nil)))
+      (16 (values nil (xav-s3-fpal-put (xav-s3-def st (xav-i1 ins) (equal (nth 2 ins) (xav-s3-profile-sym)) nil) (xav-i1 ins) nil) nil nil))
+      (17 (if (and (equal (nth 1 ins) (xav-s3-profile-sym)) (not (xav-s3-fact-p st 1)))
+            (values (cat at-s "profile symbol write lacks preceding cpuid provenance") st nil t)
+            (values nil st nil nil)))
+      (103 (let* ((leaf1-p (equal (get-or (at st 8) 0 -1) 1))
+                  (s1 (put (xav-s3-kill st 15) 16 (xav-s3-map-kill-regs (at st 16) 15))))
+             (values nil (put (put s1 1 (fxor (at s1 1) 1)) 2 (fxor (at s1 2) (if (and (at cx 3) leaf1-p) 2 0))) nil nil)))
+      (104 (if (or (not (at cx 3)) (and (xav-s3-fact-p st 1) (xav-s3-fact-p st 2)))
+             (values nil (put (xav-s3-kill st 5) 16 (xav-s3-map-kill-regs (at st 16) 5)) nil nil)
+             (values (cat at-s "xgetbv must be dominated by CPUID OSXSAVE check") st nil t)))
+      (476 (let* ((b (xav-i1 ins)) (o (xav-i2 ins))
+                  (s1 (xav-s3-store-mem st b o 4 5 4 nil 0 (if (xav-s3-fact-p st 8) 'mx nil))))
+             (values nil (put s1 1 (fxor (at s1 1) 4)) nil nil)))
+      (477 (let ((b (xav-i1 ins)) (o (xav-i2 ins)))
+             (cond
+               ((not (or (fx= b 4) (fx= b 5))) (values (cat at-s "ldmxcsr from non-stack/frame pointer") st nil t))
+               ((not (xav-s3-fact-p st 4)) (values (cat at-s "ldmxcsr without prior stmxcsr save in function") st nil t))
+               (t (bind (_fv _am tag) (xav-s3-load-mem st b o 5 4 nil)
+                    (let ((f0 (xav-s3-clr (at st 1) 8)))
+                      (values nil (put st 1 (if (eq tag 'mx) (fxor f0 8) f0)) nil nil)))))))
+      ((9 59) (let* ((tgt (if (fx= op 9) (nth 1 ins) nil)) (e (xav-s3-exit-err cx idx st tgt)))
+                (values e (xav-s3-after-call st tgt cx) nil (and (stringp tgt) (xav-amir-ipra-noreturn-p tgt)))))
+      ((7 8) (xav-s3-jump cx idx (nth 1 ins) st))
+      (60 (values nil st (list (cons -1 st)) t))
+      (21 (values (xav-s3-exit-err cx idx st nil) st nil t))
+      (else (xav-s3-x64-step-else ins op st)))))
+
+;; Linear structural scan of one x86-64 function: bans profile-symbol & private `:features` dispatcher aliases,
+;; unauthorized reads and writes, a second writer, and `cpuid`/`xgetbv` outside the cold probe.
+(def- xav-s3-x64-scan-fn ((insts list) (fn-nm str) (idx i64) (is-probe bool) (has-allow-isa bool)
+                          (allow-priv bool) (has-sdata bool) (priv-ff map) (pstores i64) (need bool)) -> (values (? str) i64 bool)
+  (if (not (pairp insts))
+    (values nil pstores need)
+    (let* ((ins (car insts)) (op (if (and (pairp ins) (fixnump (car ins))) (car ins) -1))
+           (psym (xav-s3-profile-sym)) (n (if (pairp ins) (xav-list-len ins) 0))
+           (err (case op
+                  (15 (cond
+                        ((and (fx>= n 3) (equal (nth 2 ins) psym))
+                         (cat "forbidden user address-of alias (lea-rip) on compiler profile symbol " psym))
+                        ((and (fx>= n 3) (stringp (nth 2 ins))
+                              (or (has priv-ff (nth 2 ins)) (has priv-ff (cat "xfn:" (nth 2 ins)))))
+                         (cat "forbidden address-of alias on private :features dispatcher " (nth 2 ins)))
+                        (t nil)))
+                  (16 (if (and (fx>= n 3) (equal (nth 2 ins) psym) (not (and has-allow-isa has-sdata)))
+                        "unauthorized profile symbol read without --allow-isa / sdata-table" nil))
+                  (17
+                   (cond
+                     ((not (and (fx>= n 3) (equal (nth 1 ins) psym))) nil)
+                     ((not (and has-allow-isa has-sdata)) "unauthorized profile symbol write without --allow-isa / sdata-table")
+                     ((not is-probe) (cat "forbidden profile symbol write outside cold probe function " (xav-s3-probe-base)))
+                     ((fx>= pstores 1) "duplicate profile symbol store site (must be exactly one)")
+                     (t nil)))
+                  (103 (if (or allow-priv is-probe (not has-allow-isa)) nil
+                         "forbidden cpuid outside cold probe (hot isa-dispatch must contain 0 cpuid)"))
+                  (104 (if (or allow-priv (and is-probe has-allow-isa)) nil "forbidden xgetbv outside cold probe"))
+                  (else nil))))
+      (if (not (null err))
+        (values (cat fn-nm "@" (str idx) ": " err) pstores need)
+        (xav-s3-x64-scan-fn (cdr insts) fn-nm (fx+ idx 1) is-probe has-allow-isa allow-priv has-sdata priv-ff
+          (if (and (fx= op 17) (fx>= n 3) (equal (nth 1 ins) psym)) (fx+ pstores 1) pstores)
+          (or need (fx= op 104) (fx= op 476) (fx= op 477) (and (fx= op 17) (fx>= n 3) (equal (nth 1 ins) psym))))))))
+
+;;; ============================================================================
+;;; 5. AArch64 Transfer Function, `FPCR.EBF == 0` Proof & Profile-Symbol Provenance
+;;; ============================================================================
+
+;; Low contiguous mask denoted by 64-bit logical-immediate fields `(immr imms)`, or 0 when it leaves bits `0..20`.
+(def- xav-s3-a64-bm ((immr i64) (imms i64)) -> i64
+  (let ((sh (if (fx= immr 0) 0 (fx- 64 immr))) (w (fx+ imms 1)))
+    (if (and (fx>= sh 0) (fx>= w 1) (fx<= (fx+ sh w) 21)) (fxshl (fx- (fxshl 1 w) 1) sh) 0)))
+
+;; Transfer `rd = rn & m` (`rd < 0`: a flag-setting test) for constant `m`: tracks an EBF test on the live FPCR copy
+;; and multi-arm feature tests in `and-regs`.
+(def- xav-s3-a64-and ((st vec) (cx vec) (rd i64) (rn i64) (m i64)) -> vec
+  (let* ((ebf (and (fx= m 8192) (fx>= (at st 9) 0) (fx= rn (at st 9))))
+         (feat (and (not ebf) (fx> m 0) (xav-s3-feat-p st rn)))
+         (one (fx= (fxand m (fx- m 1)) 0))
+         (s1 (if (fx>= rd 0) (xav-s3-fpal-put (xav-s3-def st rd nil nil) rd nil) (xav-s3-no-cmp st))))
+    (cond
+      (ebf (if (fx>= rd 0) (put s1 10 rd) (put s1 10 99)))
+      ((not feat) s1)
+      ((fx>= rd 0) (xav-s3-and-reg-set s1 rd m))
+      (one (put (put s1 6 m) 7 t))
+      (t s1))))
+
+;; Transfer the AArch64 zero-compare and bit-test branches.
+(def- xav-s3-a64-zbr ((cx vec) (idx i64) (st vec) tgt (nz bool) (nz-m i64) (z-e bool)) -> (values (? str) vec list bool)
+  (let* ((s0 (xav-s3-no-cmp st))
+         (sz (if z-e (put s0 1 (fxor (at s0 1) 32)) s0))
+         (sn (if (fx> nz-m 0) (xav-s3-prove cx s0 nz-m) s0)))
+    (xav-s3-branch cx idx tgt (if nz sn sz) (if nz sz sn))))
+
+;; Transfer AArch64 compares and conditional branches, or nil for any other `op`.
+(def- xav-s3-a64-step-cmp ((ins list) op (idx i64) (st vec) (cx vec)) -> any
+  (let* ((r (xav-i1 ins))
+         (imm (at st 8))
+         (wrap (lambda (e s ed stop) (list e s ed stop))))
+    (case op
+      ((cmp-i cmp-r)
+       (let* ((cv (if (eq op 'cmp-i) (nth 2 ins) (get-or imm (nth 2 ins) -1)))
+              (am (get-or (at st 4) r 0))
+              (eq-hit (and (fx> am 0) (equal cv am)))
+              (z-hit (and (fx> am 0) (equal cv 0) (fx= (fxand am (fx- am 1)) 0)))
+              (ebf (and (fx>= (at st 10) 0) (equal r (at st 10)) (equal cv 0))))
+         (list nil (put (put (put st 6 (if (or eq-hit z-hit) am 0)) 7 z-hit) 10 (if ebf 99 -1)) nil nil)))
+      ((cbz cbnz cbz-far cbnz-far)
+       (let* ((am (get-or (at st 4) r 0)) (hit (and (fx> am 0) (fx= (fxand am (fx- am 1)) 0))))
+         (bind (e s ed stop) (xav-s3-a64-zbr cx idx st (nth 2 ins) (or (eq op 'cbnz) (eq op 'cbnz-far)) (if hit am 0)
+                               (and (fx>= (at st 10) 0) (fx= r (at st 10))))
+           (wrap e s ed stop))))
+      ((tbz tbnz tbz-far tbnz-far)
+       (let* ((b (nth 2 ins)) (ebf (and (fx>= (at st 9) 0) (fx= r (at st 9)) (equal b 13)))
+              (hit (and (not ebf) (fixnump b) (fx>= b 1) (fx<= b 4) (xav-s3-feat-p st r))))
+         (bind (e s ed stop) (xav-s3-a64-zbr cx idx st (nth 3 ins) (or (eq op 'tbnz) (eq op 'tbnz-far)) (if hit (fxshl 1 b) 0) ebf)
+           (wrap e s ed stop))))
+      ((bcond bcond-far)
+        (let* ((cc (str (nth 1 ins)))
+               (eq-p (equal cc "eq"))
+               (ne-p (equal cc "ne"))
+               (cm (at st 6))
+               (inv (at st 7))
+               (ebf (fx= (at st 10) 99))
+               (s0 (xav-s3-no-cmp st))
+               (sz
+                 (cond
+                   (ebf (put s0 1 (fxor (at s0 1) 32)))
+                   ((and (fx> cm 0) (not inv)) (xav-s3-prove cx s0 cm))
+                   (t s0)))
+               (sn (if (and (fx> cm 0) inv) (xav-s3-prove cx s0 cm) s0)))
+          (bind (e s ed stop)
+              (xav-s3-branch cx idx (nth 2 ins) (cond (eq-p sz) (ne-p sn) (t s0)) (cond (eq-p sn) (ne-p sz) (t s0)))
+            (wrap e s ed stop))))
+      (else nil))))
+
+;; Handle an AArch64 store to `[base + off]` of width `w` bytes through unified canonical coordinates.
+(def- xav-s3-a64-store ((st vec) (base i64) (off i64) (w i64) (feat-v bool) (and-m i64) fpc-v) -> vec
+  (xav-s3-store-mem st base off w 29 31 feat-v and-m fpc-v))
+
+;; Compute exact `fp`-offset for AArch64 `add-r`/`sub-r` when one operand is frame-based and the other is a known `imm`.
+(def- xav-s3-a64-addr-off ((st vec) (rn i64) (rm i64) (is-sub bool)) -> any
+  (let* ((bn (xav-s3-base-off st rn 29 31)) (bm (xav-s3-base-off st rm 29 31))
+         (in (get-or (at st 8) rn nil)) (im (get-or (at st 8) rm nil)))
+    (cond
+      ((and (fixnump bn) (fixnump im)) (if is-sub (fx- bn im) (fx+ bn im)))
+      ((and (not is-sub) (fixnump bm) (fixnump in)) (fx+ bm in))
+      ((or (xav-s3-is-fpal-p st rn 29 31) (xav-s3-is-fpal-p st rm 29 31)) 'any)
+      (t nil))))
+
+;; Transfer AArch64 moves, frame spills and reloads, bitfield pack/unpack for FPCR+FPSR, and any other straight-line op.
+(def- xav-s3-a64-step-data ((ins list) op (st vec) (cx vec)) -> vec
+  (let ((d (xav-i1 ins)))
+    (case op
+      (movz
+        (let* ((s0 (if (fx= d 29) (xav-s3-clobber-fp st) st))
+               (s1 (xav-s3-fpal-put (xav-s3-def s0 d nil t) d nil)))
+          (if (and (fx>= (xav-list-len ins) 4) (equal (nth 3 ins) 0)) (put s1 8 (put (at s1 8) d (nth 2 ins))) s1)))
+      (mov-rr
+        (let ((s (xav-i2 ins)))
+          (cond
+            ((or (and (fx= d 29) (fx= s 31)) (and (fx= d 31) (fx= s 29)))
+             (xav-s3-set-fp-eq-sp (if (fx< d 31) (xav-s3-def st d nil t) st)))
+            ((fx>= d 31) (put (put st 14 (map)) 15 -1))
+            (t
+             (let* ((s0 (if (fx= d 29) (xav-s3-clobber-fp st) st))
+                    (v (get-or (at st 8) s -1)) (feat (and (fx< s 31) (xav-s3-feat-p st s)))
+                    (am (if (fx< s 31) (get-or (at st 4) s 0) 0))
+                    (fpc (if (fx< s 31) (get-or (at st 12) s nil) nil))
+                    (nf (xav-s3-off-add (xav-s3-base-off st s 29 31) 0))
+                    (s1 (xav-s3-fpal-put (xav-s3-and-reg-set (xav-s3-fpc-reg-set (xav-s3-def s0 d feat t) d fpc) d am) d nf)))
+               (if (fx>= v 0) (put s1 8 (put (at s1 8) d v)) s1))))))
+      (ubfm
+        (let* ((s (xav-i2 ins)) (immr (xav-i3 ins)) (imms (xav-i4 ins))
+               (st-tag (get-or (at st 12) s nil))
+               (nt (cond
+                     ((and (fx= immr 0) (fx= imms 31) (or (eq st-tag 'fpcr) (eq st-tag 'both))) 'fpcr)
+                     ((and (fx= immr 32) (fx= imms 63) (eq st-tag 'both)) 'fpsr)
+                     (t nil))))
+          (if (fx>= d 31) st (xav-s3-fpal-put (xav-s3-fpc-reg-set (xav-s3-def (if (fx= d 29) (xav-s3-clobber-fp st) st) d nil t) d nt) d nil))))
+      (orr-r-lsl
+        (let* ((rn (xav-i2 ins)) (rm (xav-i3 ins)) (sh (xav-i4 ins))
+               (nt (if (and (fx= sh 32) (eq (get-or (at st 12) rn nil) 'fpcr) (eq (get-or (at st 12) rm nil) 'fpsr)) 'both nil)))
+          (if (fx>= d 31) st (xav-s3-fpal-put (xav-s3-fpc-reg-set (xav-s3-def (if (fx= d 29) (xav-s3-clobber-fp st) st) d nil t) d nt) d nil))))
+      ((add-i sub-i add-i12 sub-i12)
+        (let* ((rn (xav-i2 ins))
+               (raw (xav-i3 ins))
+               (k (if (and (fixnump raw) (or (eq op 'add-i12) (eq op 'sub-i12))) (fxshl raw 12) raw))
+               (is-sub (or (eq op 'sub-i) (eq op 'sub-i12))))
+          (cond
+            ((and (fx= d 31) (fx= rn 31) (fixnump k) (fx> k 0))
+             (xav-s3-sp-adj st (if is-sub k (fx- 0 k))))
+            ((fx>= d 31) (put (put st 14 (map)) 15 -1))
+            ((fx= d 29) (xav-s3-clobber-fp (xav-s3-def st d nil t)))
+            (t
+             (let* ((boff (xav-s3-base-off st rn 29 31))
+                    (nf
+                      (cond
+                        ((fixnump k)
+                         (xav-s3-off-add boff (if is-sub (fx- 0 k) k)))
+                        ((xav-s3-is-fpal-p st rn 29 31) 'any)
+                        (t nil))))
+               (xav-s3-fpal-put (xav-s3-def st d nil t) d nf))))))
+      ((add-r sub-r)
+       (cond
+         ((fx>= d 31) (put (put st 14 (map)) 15 -1))
+         ((fx= d 29) (xav-s3-clobber-fp (xav-s3-def st d nil t)))
+         (t (xav-s3-fpal-put (xav-s3-def st d nil t) d (xav-s3-a64-addr-off st (xav-i2 ins) (xav-i3 ins) (eq op 'sub-r))))))
+      (stp-pre
+        (let* ((d2 (xav-i2 ins)) (b (xav-i3 ins)) (k (fx* 8 (xav-i4 ins)))
+               (s0 (if (and (fx= b 31) (fx< k 0)) (xav-s3-sp-adj st (fx- 0 k)) st)))
+          (if (and (fx= d 29) (fx= d2 30) (fx= b 31) (fx= k -16))
+            ;; Canonical prologue `stp x29, x30, [sp, #-16]!` writes [x29+0..15], disjoint from incoming stack params [x29+16..].
+            (put s0 3 (xav-s3-bmap-kill (at s0 3) 0 16))
+            (xav-s3-a64-store
+              (xav-s3-a64-store s0 b 0 8 (and (fx< d 31) (xav-s3-feat-p s0 d)) (if (fx< d 31) (get-or (at s0 4) d 0) 0)
+                (if (fx< d 31) (get-or (at s0 12) d nil) nil))
+              b 8 8 (and (fx< d2 31) (xav-s3-feat-p s0 d2)) (if (fx< d2 31) (get-or (at s0 4) d2 0) 0)
+              (if (fx< d2 31) (get-or (at s0 12) d2 nil) nil)))))
+      (ldp-post
+        (let* ((d2 (xav-i2 ins)) (b (xav-i3 ins)) (k (fx* 8 (xav-i4 ins)))
+               (s1 (if (fx< d 31) (xav-s3-fpal-put (xav-s3-def st d nil t) d nil) st))
+               (s2 (if (fx< d2 31) (xav-s3-fpal-put (xav-s3-def s1 d2 nil t) d2 nil) s1))
+               (s3 (if (and (fx= b 31) (fx> k 0)) (xav-s3-sp-adj s2 (fx- 0 k)) s2)))
+          (if (or (fx= d 29) (fx= d2 29)) (xav-s3-clobber-fp s3) s3)))
+      ((ldr-x ldur-x)
+       (let ((b (xav-i2 ins)) (o (xav-i3 ins)))
+         (if (fx>= d 31) st
+           (bind (fv0 am fpc) (xav-s3-load-mem st b o 29 31 t)
+             (let* ((fv (or fv0 (and (fx>= (at st 11) 0) (fx= b (at st 11)) (fx= o 0))))
+                    (s0 (if (fx= d 29) (xav-s3-clobber-fp st) st)))
+               (xav-s3-fpal-put (xav-s3-and-reg-set (xav-s3-fpc-reg-set (xav-s3-def s0 d fv t) d fpc) d am) d nil))))))
+      (ldp-off
+        (let ((d2 (xav-i2 ins)) (b (xav-i3 ins)) (o (fx* 8 (xav-i4 ins))))
+          (bind (f1 a1 p1) (xav-s3-load-mem st b o 29 31 t)
+            (bind (f2 a2 p2) (xav-s3-load-mem st b (fx+ o 8) 29 31 t)
+              (let* ((s0 (if (or (fx= d 29) (fx= d2 29)) (xav-s3-clobber-fp st) st))
+                     (s1 (if (fx< d 31) (xav-s3-fpal-put (xav-s3-and-reg-set (xav-s3-fpc-reg-set (xav-s3-def s0 d f1 t) d p1) d a1) d nil) s0)))
+                (if (fx< d2 31) (xav-s3-fpal-put (xav-s3-and-reg-set (xav-s3-fpc-reg-set (xav-s3-def s1 d2 f2 t) d2 p2) d2 a2) d2 nil) s1))))))
+      ((str-x stur-x)
+       (xav-s3-a64-store st (xav-i2 ins) (xav-i3 ins) 8
+         (and (fx< d 31) (xav-s3-feat-p st d)) (if (fx< d 31) (get-or (at st 4) d 0) 0) (if (fx< d 31) (get-or (at st 12) d nil) nil)))
+      (stp-off
+        (let ((b (xav-i3 ins)) (o (fx* 8 (xav-i4 ins))) (d2 (xav-i2 ins)))
+          (xav-s3-a64-store
+            (xav-s3-a64-store st b o 8 (and (fx< d 31) (xav-s3-feat-p st d)) (if (fx< d 31) (get-or (at st 4) d 0) 0)
+              (if (fx< d 31) (get-or (at st 12) d nil) nil))
+            b (fx+ o 8) 8 (and (fx< d2 31) (xav-s3-feat-p st d2)) (if (fx< d2 31) (get-or (at st 4) d2 0) 0)
+            (if (fx< d2 31) (get-or (at st 12) d2 nil) nil))))
+      (else
+        (let* ((wm (xav-a64-gpr-write-mask ins))
+               (s0 (xav-s3-kill st wm))
+               (s0a (if (not (fx= (fxand wm (fxshl 1 29)) 0)) (xav-s3-clobber-fp s0) s0))
+               (s1 (put s0a 16 (xav-s3-map-kill-regs (at st 16) wm))))
+          (cond
+            ((and (fx= (map-len (at s1 3)) 0) (fx= (map-len (at s1 5)) 0)
+                  (fx= (map-len (at s1 13)) 0) (fx= (map-len (at s1 14)) 0)) s1)
+            ((xav-t2-a64-dyn-store-p ins)
+             (let ((b (xav-a64-any-mem-base ins)) (ix (xav-a64-any-mem-idx-reg ins)))
+               (if (or (xav-s3-is-fpal-p s1 b 29 31) (and (fx>= ix 0) (xav-s3-is-fpal-p s1 ix 29 31)))
+                 (put (put (put (put s1 3 (map)) 5 (map)) 13 (map)) 14 (map))
+                 (put s1 3 (xav-s3-bmap-drop-nonneg (at s1 3))))))
+            (t
+             (bind (is-st base lo hi) (xav-t2-a64-store-span ins)
+               (if is-st (xav-s3-a64-store s1 base lo (if (fx> hi lo) (fx- hi lo) 8) nil 0 nil) s1)))))))))
+
+;; Transfer one AArch64 MIR instruction, returning `(values err state edges stop)`.
+(def- xav-s3-a64-step (ins (idx i64) (st vec) (cx vec)) -> (values (? str) vec list bool)
+  (let ((op (if (pairp ins) (car ins) nil)) (at-s (cat (at cx 2) "@" (str idx) ": ")))
+    (case op
+      ((lbl nop align32) (values nil st nil nil))
+      ((cmp-i cmp-r cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far bcond bcond-far)
+       (let ((r (xav-s3-a64-step-cmp ins op idx st cx))) (values (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r))))
+      (and-bm (values nil (xav-s3-a64-and st cx (xav-i1 ins) (xav-i2 ins) (xav-s3-a64-bm (xav-i3 ins) (xav-i4 ins))) nil nil))
+      (tst-bm (values nil (xav-s3-a64-and st cx -1 (xav-i1 ins) (xav-s3-a64-bm (xav-i2 ins) (xav-i3 ins))) nil nil))
+      (and-r
+        (let* ((rn (xav-i2 ins)) (rm (xav-i3 ins)) (imm (at st 8)) (rm-c (has imm rm)))
+          (values nil (xav-s3-a64-and st cx (xav-i1 ins) (if rm-c rn rm) (get-or imm (if rm-c rm rn) 0)) nil nil)))
+      (tst-r
+        (let* ((rn (xav-i1 ins)) (rm (xav-i2 ins)) (imm (at st 8)) (rm-c (has imm rm)))
+          (values nil (xav-s3-a64-and st cx -1 (if rm-c rn rm) (get-or imm (if rm-c rm rn) 0)) nil nil)))
+      (adr-lbl
+        (let ((s1 (xav-s3-fpal-put (xav-s3-def st (xav-i1 ins) nil t) (xav-i1 ins) nil)))
+          (values nil (if (equal (nth 2 ins) (xav-s3-profile-sym)) (put s1 11 (xav-i1 ins)) s1) nil nil)))
+      (mrs-sysreg
+        (let* ((d (xav-i1 ins)) (e (xav-i2 ins))
+               (s1 (xav-s3-fpal-put (xav-s3-def st d nil t) d nil)))
+          (values nil
+            (cond
+              ((fx= e 23072)
+               (let ((s2 (put (put s1 1 (fxor (at s1 1) 4)) 9 d)))
+                 (if (xav-s3-fact-p st 8) (xav-s3-fpc-reg-set s2 d 'fpcr) s2)))
+              ((fx= e 23073)
+               ;; `mrs FPSR` arms the active FPSR restoration obligation by clearing bit 256 (`fpsr-unarmed`)
+               (let ((s2 (put s1 1 (xav-s3-clr (fxor (at s1 1) 128) 256))))
+                 (if (xav-s3-fact-p st 64) (xav-s3-fpc-reg-set s2 d 'fpsr) s2)))
+              ((or (fx= e 16432) (fx= e 16433) (fx= e 16416)) (put s1 1 (fxor (at s1 1) 1)))
+              (t s1))
+            nil nil)))
+      (msr-sysreg
+        (let ((r (xav-i1 ins)) (e (xav-i2 ins)))
+          (cond
+            ((not (or (fx= e 23072) (fx= e 23073))) (values nil st nil nil))
+            ((and (fx= e 23072) (not (xav-s3-fact-p st 4)))
+             (values (cat at-s "msr FPCR/FPSR without prior mrs FPCR save") st nil t))
+            ((and (fx= e 23073) (not (and (xav-s3-fact-p st 4) (xav-s3-fact-p st 128))))
+             (values (cat at-s "msr FPSR without prior mrs FPSR save") st nil t))
+            ((fx= e 23072)
+             (let* ((tag (get-or (at st 12) r nil))
+                    (f0 (xav-s3-clr (at st 1) 40)) ;; clear hw-fpcr-clean (8) and EBF (32)
+                    (f1 (cond
+                          ((eq tag 'fpcr) (fxor f0 8))
+                          ;; Only dirty FPSR (64) when an FPSR restoration obligation is actively armed (`fpsr-unarmed` 256 == 0)!
+                          ((not (xav-s3-fact-p st 256)) (xav-s3-clr f0 64))
+                          (t f0))))
+               (values nil (put (put (put st 1 f1) 9 -1) 10 -1) nil nil)))
+            (t
+             (let* ((tag (get-or (at st 12) r nil))
+                    (f0 (xav-s3-clr (at st 1) 64))
+                    ;; Restoring exact entry `'fpsr` restores hw-fpsr-clean (64) AND clears active obligation (sets 256)!
+                    (f1 (if (eq tag 'fpsr) (fxor f0 320) f0)))
+               (values nil (put st 1 f1) nil nil))))))
+      ((bl blr)
+       (let* ((tgt (if (eq op 'bl) (nth 1 ins) nil)) (e (xav-s3-exit-err cx idx st tgt)))
+         (values e (xav-s3-after-call st tgt cx) nil (and (stringp tgt) (xav-amir-ipra-noreturn-p tgt)))))
+      ((b b-far) (xav-s3-jump cx idx (nth 1 ins) st))
+      (br (values nil st (list (cons -1 st)) t))
+      (ret (values (xav-s3-exit-err cx idx st nil) st nil t))
+      (brk (values nil st nil t))
+      (else
+        (if (and (eq op 'str-x) (fx>= (at st 11) 0) (equal (xav-i2 ins) (at st 11)) (not (xav-s3-fact-p st 1)))
+          (values (cat at-s "AArch64 profile symbol store lacks preceding ID_AA64* feature-register read") st nil t)
+          (values nil (if (pairp ins) (xav-s3-a64-step-data ins op st cx) st) nil nil))))))
+
+;; Linear structural scan of one AArch64 function (profile-symbol access and store sites, private `:features` aliases, `ID_AA64*` reads).
+(def- xav-s3-a64-scan-fn ((insts list) (fn-nm str) (idx i64) (is-probe bool) (has-allow-isa bool) (allow-priv bool)
+                          (has-sdata bool) (apple-p bool) (priv-ff map) (pstores i64) (prof-reg i64) (need bool)) -> (values (? str) i64 bool)
+  (if (not (pairp insts))
+    (values nil pstores need)
+    (let* ((ins (car insts)) (op (if (pairp ins) (car ins) nil)) (n (if (pairp ins) (xav-list-len ins) 0))
+           (a2 (if (fx>= n 3) (nth 2 ins) nil))
+           (is-adr (and (eq op 'adr-lbl) (equal a2 (xav-s3-profile-sym))))
+           (is-pff (and (eq op 'adr-lbl) (stringp a2) (has priv-ff a2)))
+           (is-str (and (eq op 'str-x) (fx>= prof-reg 0) (equal a2 prof-reg)))
+           (is-id (and (eq op 'mrs-sysreg) (or (equal a2 16432) (equal a2 16433) (equal a2 16416))))
+           (is-fpc (and (or (eq op 'mrs-sysreg) (eq op 'msr-sysreg)) (or (equal a2 23072) (equal a2 23073))))
+           (err
+             (cond
+               (is-pff (cat "forbidden address-of alias on private :features dispatcher " (str a2)))
+               ((and is-adr (not (and has-allow-isa has-sdata)))
+                "unauthorized AArch64 profile symbol access without --allow-isa / sdata-table")
+               ((and is-str (not is-probe)) "forbidden AArch64 profile symbol store outside cold probe")
+               ((and is-str (fx>= pstores 1)) "duplicate AArch64 profile symbol store site (must be exactly one)")
+               ((and is-id apple-p)
+                "forbidden ID_AA64* read on Apple AArch64 (XNU traps EL0 feature-register reads; use isa-dispatch :features)")
+               ((and is-id (not (or allow-priv (and is-probe has-allow-isa)))) "forbidden ID_AA64* feature probe outside cold probe")
+               (t nil))))
+      (if (not (null err))
+        (values (cat fn-nm "@" (str idx) ": " err) pstores need)
+        (xav-s3-a64-scan-fn (cdr insts) fn-nm (fx+ idx 1) is-probe has-allow-isa allow-priv has-sdata apple-p priv-ff
+          (if is-str (fx+ pstores 1) pstores)
+          (cond
+            (is-adr (nth 1 ins))
+            ((or (fx< prof-reg 0) (null op)) prof-reg)
+            ((and (eq op 'mov-rr) (equal a2 prof-reg)) (nth 1 ins))
+            ((fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit prof-reg)) 0) prof-reg)
+            (t -1))
+          (or need is-str is-fpc))))))
+
+;; True when GPR `cur` at instruction index `idx` of `imap` comes directly (within one basic block, optionally
+;; forwarded through `mov-rr`) from `(adr-lbl _ "xa_s3_profile_cpu_features")`.
+(def- xav-a64-s3-prof-base-ok-p ((imap vec) (idx i64) (cur i64)) -> bool
+  (if (or (fx<= idx 0) (fx< cur 0) (fx>= cur 31))
+    nil
+    (let* ((pi (fx- idx 1)) (ins (at imap pi)) (op (if (pairp ins) (car ins) nil)))
+      (case op
+        ((lbl b b-far bcond bcond-far cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far bl blr br ret brk) nil)
+        (else
+          (cond
+            ((null op) nil)
+            ((and (eq op 'adr-lbl) (fx>= (xav-list-len ins) 3) (equal (nth 1 ins) cur)) (equal (nth 2 ins) (xav-s3-profile-sym)))
+            ((and (eq op 'mov-rr) (fx>= (xav-list-len ins) 3) (equal (nth 1 ins) cur) (fixnump (nth 2 ins)))
+             (xav-a64-s3-prof-base-ok-p imap pi (nth 2 ins)))
+            ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit cur)) 0)) nil)
+            (t (xav-a64-s3-prof-base-ok-p imap pi cur))))))))
+
+;; True when `ins` at `idx` is the cold probe's own `str-x r base 0` whose `base` provably addresses the profile symbol.
+(def xav-s3-a64-prof-store-p ((ins list) (fn-name str) (imap any) (idx i64)) -> bool
+  (and (eq (car ins) 'str-x) (vecp imap) (equal (xav-i3 ins) 0) (xav-s3-probe-fn-p fn-name)
+       (xav-a64-s3-prof-base-ok-p imap idx (xav-i2 ins))))
+
+;;; ============================================================================
+;;; 6. Module-Level Entrypoints Called by the x86-64 and AArch64 Verifiers
+;;; ============================================================================
+
+;; Build `fn-name -> required-bitmask` map from `fn-isas-map` for `arch`.
+(def- xav-s3-build-mask-map ((ks xai-str-list) (fn-isas-m map) (arch str) (acc map)) -> map
+  (if (null ks) acc
+    (let* ((k (car ks)) (tags (get fn-isas-m k)))
+      (xav-s3-build-mask-map (cdr ks) fn-isas-m arch (put acc k (xav-s3-tags-mask tags arch 0))))))
+
+;; Validate non-empty list of GPR parameter indices `0..15` in a `(feat-fns ...)` entry.
+(def- xav-s3-gidxs-ok-p ((xs any)) -> bool
+  (cond
+    ((null xs) nil)
+    ((not (pairp xs)) nil)
+    ((not (and (fixnump (car xs)) (fx>= (car xs) 0) (fx< (car xs) 16))) nil)
+    ((null (cdr xs)) t)
+    (t (xav-s3-gidxs-ok-p (cdr xs)))))
+
+;; Collect `(feat-fns (("fn" [priv] gidx ...) ...))` leaves into `(values err ff-m priv-m)`.
+;; Every name must be a live function of the dump and carry explicit declared GPR parameter index(es).
+;; Internal callers of ANY function in `ff-m` (exported or private) must pass a proven feature word in every `gidx`.
+(def- xav-s3-parse-feat-fns ((xs any) (fns map) (m map) (pm map)) -> (values (? str) map map)
+  (cond
+    ((null xs) (values nil m pm))
+    ((not (and (pairp xs) (pairp (car xs)) (stringp (car (car xs))) (pairp (cdr (car xs)))))
+     (values "malformed (feat-fns ...) entry in fs-s3-meta (expected (\"fn\" [priv] gidx ...))" m pm))
+    (t
+     (let* ((ent (car xs)) (fnm (car ent)) (rest (cdr ent))
+            (is-priv (eq (car rest) 'priv))
+            (gis (if is-priv (cdr rest) rest)))
+       (cond
+         ((not (xav-s3-gidxs-ok-p gis))
+          (values "malformed (feat-fns ...) entry in fs-s3-meta (expected (\"fn\" [priv] gidx ...))" m pm))
+         ((not (has fns fnm)) (values (cat "feat-fns names unknown function " fnm) m pm))
+         (t (xav-s3-parse-feat-fns (cdr xs) fns (put m fnm gis) (if is-priv (put pm fnm t) pm))))))))
+
+;; Set of every function name in `mir-fns`.
+(def- xav-s3-fn-names ((mir-fns list)) -> map
+  (xav-list-fold (lambda ((acc map) f) -> map (if (pairp f) (put acc (str (car f)) t) acc)) (map) mir-fns))
+
+;; Summarize every instruction, including implicit writes. Unresolved transfers disqualify the entire function.
+(def- xav-s3-local-writes ((xs list) (x64 bool) (fns map) (wm i64)) -> i64
+  (if (null xs) wm
+    (let* ((ins (car xs)) (op (car ins)) (direct (if x64 (equal op 9) (eq op 'bl))))
+      (cond
+        ((or (if x64 (case op ((48 53 59 60 103 104 435 436 437 438) t) (else nil))
+                     (case op ((br blr svc hvc smc) t) (else nil)))
+             (and direct (not (and (stringp (nth 1 ins)) (has fns (nth 1 ins)))))) -1)
+        (t (xav-s3-local-writes (cdr xs) x64 fns
+             (fxor wm (cond (direct 0) (x64 (xav-gpr-write-superset ins)) (t (xav-a64-gpr-write-mask ins))))))))))
+
+;; Reuse the Tier-2 call/tail-edge classifier and IPRA reverse worklist. Opaque callees prune all callers.
+(def- xav-s3-write-map ((xs list) (arch str) (fns map) (local xai-str-int-map) (edges list)) -> map
+  (if (null xs) (xav-amir-ipra-solve-wl edges local)
+    (let* ((fe (car xs)) (nm (car fe)) (ins (nth 4 fe)) (x64 (equal arch "x64"))
+           (wm (if (or (null ins) (xav-fs-p3-calls-ext-p arch ins fns nil)) -1 (xav-s3-local-writes ins x64 fns 0))))
+      (if (fx< wm 0) (xav-s3-write-map (cdr xs) arch fns local edges)
+        (let ((ds (xav-fs-p3-extract-callees arch ins fns nil (map))))
+          (xav-s3-write-map (cdr xs) arch fns (put local nm (fxand wm (if x64 4039 524287)))
+            (if (null ds) edges (cons (cons nm ds) edges))))))))
+
+;; Shared module check: validates `fs-s3-meta`, then scans and proves every function of `mir-fns`.
+(def- xav-s3-verify-mod ((arch str) form (mir-fns list) (allow-isa-m xai-str-set) (allow-priv bool) (apple-p bool)) -> (values (? str) map)
+  (let* ((meta (xav-s3-find-meta form)) (has-ai (fx> (map-len allow-isa-m) 0)) (ff (if (null meta) nil (cdr (cdr (cdr meta))))))
+    (bind (e-sd has-sd) (if (null meta) (values nil nil) (xav-s3-check-sdata (nth 1 (nth 1 meta)) allow-isa-m nil))
+      (bind (e-fi fi-m) (if (null meta) (values nil (map)) (xav-s3-parse-fn-isas (nth 1 (nth 2 meta)) arch allow-isa-m (map)))
+        (bind (e-ff ff-m priv-ff) (if (pairp ff) (xav-s3-parse-feat-fns (nth 1 (car ff)) (xav-s3-fn-names mir-fns) (map) (map)) (values nil (map) (map)))
+          (cond
+            ((not (null e-sd)) (values e-sd (map)))
+            ((not (null e-fi)) (values e-fi fi-m))
+            ((not (null e-ff)) (values e-ff fi-m))
+            ((and has-sd apple-p)
+             (values "sdata-table: cached CPU profile symbol is forbidden on Apple AArch64 (use isa-dispatch :features)" fi-m))
+            (t
+             (let* ((cm (xav-s3-build-mask-map (map-keys fi-m) fi-m arch (map))) (x64 (equal arch "x86-64"))
+                    (writes (if (or (fx> (map-len ff-m) 0) has-sd)
+                              (xav-s3-write-map mir-fns (if x64 "x64" "a64") (xav-s3-fn-names mir-fns) (map) nil) (map))))
+               (values (xav-s3-verify-loop x64 mir-fns has-ai allow-priv apple-p has-sd cm ff-m priv-ff writes 0) fi-m)))))))))
+
+;; Check each function: structural scan, then the CFG proof when the module has higher-ISA leaves, `:features` dispatchers, or FP-ctrl/probe ops.
+(def- xav-s3-verify-loop ((x64-p bool) (fns list) (has-ai bool) (allow-priv bool) (apple-p bool) (has-sd bool) (cm map)
+                          (ff-m map) (priv-ff map) (writes map) (tot-stores i64)) -> (? str)
+  (if (not (pairp fns))
+    (if (and has-sd (not (fx= tot-stores 1)))
+      (cat "sdata-table: compiler profile symbol " (xav-s3-profile-sym) " must have exactly 1 cold-probe store site (found " (str tot-stores) ")")
+      nil)
+    (let* ((f (car fns)) (fnm (str (car f))) (insts (nth 4 f)) (is-pr (xav-s3-probe-fn-p fnm)))
+      (bind (e1 ps need)
+          (if x64-p
+            (xav-s3-x64-scan-fn insts fnm 0 is-pr has-ai allow-priv has-sd priv-ff 0 nil)
+            (xav-s3-a64-scan-fn insts fnm 0 is-pr has-ai allow-priv has-sd apple-p priv-ff 0 -1 nil))
+        (let ((e2 (cond
+                    ((not (null e1)) e1)
+                    ((or need (fx> (map-len cm) 0) (fx> (map-len ff-m) 0))
+                     (xav-s3-check-cfg x64-p insts fnm is-pr (get-or cm fnm 0) cm (get-or ff-m fnm nil) ff-m writes))
+                    (t nil))))
+          (if (not (null e2)) e2
+            (xav-s3-verify-loop x64-p (cdr fns) has-ai allow-priv apple-p has-sd cm ff-m priv-ff writes (fx+ tot-stores ps))))))))
+
+;; Run every module-level SIMD/ML check over x86-64 `mir-fns` using CLI `allow-isa-m` and `allow-priv`.
+(def xav-s3-verify-x64-mod-ex ((form any) (mir-fns list) (allow-isa-m xai-str-set) (allow-priv bool)) -> (values (? str) map)
+  (xav-s3-verify-mod "x86-64" form mir-fns allow-isa-m allow-priv nil))
+
+;; Run every module-level SIMD/ML check over AArch64 `mir-fns`. `apple-p` (or an Apple `(a64-target ...)` root clause)
+;; rejects the cached CPU profile and every `ID_AA64*` read, because XNU traps them at EL0.
+(def xav-s3-verify-a64-mod-ex ((form any) (mir-fns list) (allow-isa-m xai-str-set) (allow-priv bool) (apple-p bool)) -> (values (? str) map)
+  (let* ((dt (xav-a64-dump-target-of form)) (dt-apple (and (pairp dt) (string-eq-at (car dt) 0 "aarch64-apple-"))))
+    (xav-s3-verify-mod "aarch64" form mir-fns allow-isa-m allow-priv (or apple-p dt-apple))))
+
+;;; ============================================================================
+;;; 7. Built-In SIMD/ML Verifier Self-Tests (Positive & Forged-MIR Negatives)
+;;; ============================================================================
+;;
+;; Each case is `(label want fns sdata fn-isas feat-fns)`: `want` is nil for an accepted module or the required
+;; diagnostic substring, and each element of `fns` is `(name inst...)`. `P` stands for the profile symbol.
+
+;; `f` applied to every element of `xs`, in order.
+(def- xav-s3-map1 (f (xs list)) -> list (reverse (xav-list-fold (lambda ((acc list) x) -> list (cons (f x) acc)) nil xs)))
+
+;; Substitute the profile symbol for the operand `P` in instruction `ins`.
+(def- xav-s3-st-ins (ins) -> list
+  (xav-s3-map1 (lambda (x) (if (eq x 'P) (xav-s3-profile-sym) x)) ins))
+
+;; Expand one case into `(cons form mir-fns)` for `arch`.
+(def- xav-s3-st-form ((c list) (x64-p bool)) -> pair
+  (let* ((fns (xav-s3-map1 (lambda (f) (list (car f) 0 0 t (xav-s3-map1 (lambda (i) (xav-s3-st-ins i)) (cdr f)) nil)) (nth 2 c)))
+         (sd (if (null (nth 3 c)) nil (list (list (xav-s3-profile-sym) (nth 3 c) 8 8))))
+         (m0 (list 'fs-s3-meta (list 'sdata-table sd) (list 'fn-isas (nth 4 c))))
+         (meta (if (null (nth 5 c)) m0 (append m0 (list (list 'feat-fns (nth 5 c)))))))
+    (cons (list (if x64-p 'xa-air-mir-dump-v2 'xa-air-a64-mir-dump-v2) (if x64-p "x64-alien-s" "a64-alien-s") nil nil fns meta) fns)))
+
+;; Run `cases` in order, returning the first unexpected outcome or nil.
+(def- xav-s3-st-run ((cases list) (x64-p bool) (ai xai-str-set) (apple-p bool)) -> (? str)
+  (if (not (pairp cases))
+    nil
+    (let* ((c (car cases)) (want (nth 1 c)) (fm (xav-s3-st-form c x64-p)))
+      (bind (err _m)
+          (if x64-p (xav-s3-verify-x64-mod-ex (car fm) (cdr fm) ai nil) (xav-s3-verify-a64-mod-ex (car fm) (cdr fm) ai nil apple-p))
+        (cond
+          ((and (null want) (not (null err))) (cat (str (car c)) ": rejected a valid module: " (str err)))
+          ((and (stringp want) (null err)) (cat (str (car c)) ": accepted a forged module"))
+          ((and (stringp want) (fx< (string-find (str err) want 0) 0)) (cat (str (car c)) ": wrong diagnostic: " (str err)))
+          (t (xav-s3-st-run (cdr cases) x64-p ai apple-p)))))))
+
+;; x86-64 guard-dominance and feature-word provenance cases (`fma` = mask 8, `avx2` = mask 4).
+(def- xav-s3-st-x64-guards () -> list
+  '(("probe + guarded dispatch" nil
+      (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 1) (103) (1 11 1) (31 11 402653184) (10 11 402653184) (5 "ne" ".Ld") (104)
+         (0 ".Ld") (17 P 0) (21))
+       ("xfn:ff" (0 "ff") (471 0 1 2) (21))
+       ("xfn:d" (0 "d") (16 0 P) (13 0 1) (6 "e" 1) (0 2) (31 0 8) (10 0 8) (6 "e" 3) (21) (0 3) (9 "xfn:ff") (21)
+         (0 1) (9 "xfn:xa_s3_isa_probe_cold") (7 2)))
+      profile (("xfn:ff" ("fma"))) nil)
+     ("unwritten feature register survives internal call" nil
+       (("xfn:ff" (0 "ff") (21)) ("xfn:k" (0 "k") (4 0 0) (21))
+        ("xfn:d" (0 "d") (9 "xfn:k") (31 7 8) (10 7 8) (5 "ne" 1) (9 "xfn:ff") (0 1) (21))) nil (("xfn:ff" ("fma"))) (("xfn:d" 0)))
+     ("transitive tail write kills feature register" "unguarded"
+       (("xfn:ff" (0 "ff") (21)) ("xfn:k" (0 "k") (7 "xfn:w")) ("xfn:w" (0 "w") (4 7 8) (21))
+        ("xfn:d" (0 "d") (9 "xfn:k") (31 7 8) (10 7 8) (5 "ne" 1) (9 "xfn:ff") (0 1) (21))) nil (("xfn:ff" ("fma"))) (("xfn:d" 0)))
+     ("opaque callee kills masked register" "unguarded"
+       (("xfn:ff" (0 "ff") (21)) ("xfn:d" (0 "d") (31 7 8) (9 "external") (10 7 8) (5 "ne" 1) (9 "xfn:ff") (0 1) (21)))
+       nil (("xfn:ff" ("fma"))) (("xfn:d" 0)))
+     ("unguarded call" "unguarded" (("xfn:ff" (0 "ff") (21)) ("xfn:c" (0 "c") (9 "ff") (21))) nil (("xfn:ff" ("fma"))) nil)
+     ("pause is not a terminator" "unguarded" (("xfn:ff" (0 "ff") (21)) ("xfn:c" (0 "c") (75) (9 "xfn:ff") (21))) nil (("xfn:ff" ("fma"))) nil)
+     ("conditional tail branch" "unguarded" (("xfn:ff" (0 "ff") (21)) ("xfn:c" (0 "c") (10 7 0) (5 "e" "xfn:ff") (21))) nil (("xfn:ff" ("fma"))) nil)
+     ("join with an unproven fallthrough" "unguarded"
+       (("xfn:ff" (0 "ff") (21)) ("xfn:d" (0 "d") (31 7 8) (10 7 8) (5 "e" 1) (0 1) (9 "xfn:ff") (21))) nil (("xfn:ff" ("fma"))) (("xfn:d" 0)))
+     ("unproven edge from a later block" "unguarded"
+       (("xfn:ff" (0 "ff") (21))
+        ("xfn:d" (0 "d") (31 7 8) (10 7 8) (5 "e" 1) (7 2) (0 1) (9 "xfn:ff") (21) (0 2) (7 1))) nil (("xfn:ff" ("fma"))) (("xfn:d" 0)))
+     ("indirect jump into a guarded arm" "unguarded"
+       (("xfn:ff" (0 "ff") (21))
+        ("xfn:d" (0 "d") (31 7 8) (10 7 8) (5 "e" 1) (60 0) (0 1) (9 "xfn:ff") (21))) nil (("xfn:ff" ("fma"))) (("xfn:d" 0)))
+     ("guarded loop" nil
+       (("xfn:ff" (0 "ff") (21))
+        ("xfn:d" (0 "d") (31 7 8) (10 7 8) (5 "ne" 2) (0 1) (9 "xfn:ff") (12 3 1) (5 "ne" 1) (0 2) (21))) nil (("xfn:ff" ("fma"))) (("xfn:d" 0)))
+     ("guard covers too few features" "unguarded"
+       (("xfn:ff" (0 "ff") (21)) ("xfn:d" (0 "d") (31 7 8) (10 7 8) (5 "ne" 2) (9 "xfn:ff") (0 2) (21))) nil (("xfn:ff" ("avx2" "fma"))) (("xfn:d" 0)))
+     ("tested value is not the feature word" "unguarded"
+       (("xfn:ff" (0 "ff") (21)) ("xfn:d" (0 "d") (31 7 8) (10 7 8) (5 "ne" 2) (9 "xfn:ff") (0 2) (21))) nil (("xfn:ff" ("fma"))) nil)
+     ("explicit :features leaf" nil
+       (("xfn:ff" (0 "ff") (21)) ("xfn:d" (0 "d") (31 7 8) (10 7 8) (5 "ne" 2) (9 "xfn:ff") (0 2) (21))) nil (("xfn:ff" ("fma"))) (("xfn:d" 0)))
+     ("spoofed unrelated GPR in feat-fns leaf" "unguarded"
+       (("xfn:ff" (0 "ff") (21)) ("xfn:d" (0 "d") (31 6 8) (10 6 8) (5 "ne" 2) (9 "xfn:ff") (0 2) (21))) nil (("xfn:ff" ("fma"))) (("xfn:d" 0)))
+     ("hoisted mask lost on one edge" "unguarded"
+       (("xfn:ff" (0 "ff") (21)) ("xfn:d" (0 "d") (31 7 8) (10 0 0) (5 "e" 1) (4 7 8) (0 1) (10 7 8) (5 "ne" 2) (9 "ff") (0 2) (21))) nil (("xfn:ff" ("fma"))) (("xfn:d" 0)))
+     ("stale feat-fns name" "unknown function" (("xfn:ff" (0 "ff") (21))) nil (("xfn:ff" ("fma"))) (("xfn:gone" 0)))
+     ("test of two bits proves neither" "unguarded"
+       (("xfn:ff" (0 "ff") (21)) ("xfn:d" (0 "d") (13 7 12) (5 "e" 2) (9 "xfn:ff") (0 2) (21))) nil (("xfn:ff" ("fma"))) (("xfn:d" 0)))
+     ("private feat-fns dispatcher called with constant 4" "unproven feature word"
+       (("xfn:fa" (0 "fa") (21))
+        ("xfn:pick" (0 "pick") (31 6 4) (10 6 4) (5 "ne" 1) (9 "xfn:fa") (0 1) (21))
+        ("xfn:entry" (0 "entry") (4 6 4) (9 "xfn:pick") (21)))
+       nil (("xfn:fa" ("avx2"))) (("xfn:pick" priv 1)))
+     ("private feat-fns dispatcher called with forwarded feat" nil
+       (("xfn:fa" (0 "fa") (21))
+        ("xfn:pick" (0 "pick") (31 6 4) (10 6 4) (5 "ne" 1) (9 "xfn:fa") (0 1) (21))
+        ("xfn:entry" (0 "entry") (9 "xfn:pick") (21)))
+       nil (("xfn:fa" ("avx2"))) (("xfn:entry" 1) ("xfn:pick" priv 1)))
+     ("private feat-fns dispatcher address-of alias" "address-of alias"
+       (("xfn:fa" (0 "fa") (21))
+        ("xfn:pick" (0 "pick") (31 6 4) (10 6 4) (5 "ne" 1) (9 "xfn:fa") (0 1) (21))
+        ("xfn:entry" (0 "entry") (15 0 "xfn:pick") (21)))
+       nil (("xfn:fa" ("avx2"))) (("xfn:pick" priv 1)))
+     ("2-arm loop with hoisted and spilled masked regs" nil
+       (("xfn:fa" (0 "fa") (21)) ("xfn:ff" (0 "ff") (21))
+        ("xfn:d" (0 "d") (18 5) (1 5 4) (12 4 32) (1 12 7) (31 12 4) (1 13 7) (31 13 8) (3 5 -16 13) (4 13 0)
+         (0 1) (10 12 4) (5 "ne" 2) (9 "xfn:fa") (0 2) (2 13 5 -16) (10 13 8) (5 "ne" 3) (9 "xfn:ff")
+         (0 3) (12 3 1) (5 "ne" 1) (11 4 32) (19 5) (21)))
+       nil (("xfn:fa" ("avx2")) ("xfn:ff" ("fma"))) (("xfn:d" 0)))))
+
+;; x86-64 profile-symbol, feature-word spill/aliasing, cold-probe CPUID leaf 1, and exact MXCSR provenance cases.
+(def- xav-s3-st-x64-order () -> list
+  '(("spilled feature word" nil
+      (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 1) (103) (17 P 0) (21)) ("xfn:ff" (0 "ff") (21))
+       ("xfn:d" (0 "d") (16 0 P) (3 5 -16 0) (4 0 0) (2 0 5 -16) (31 0 8) (10 0 8) (5 "ne" 2) (9 "xfn:ff") (0 2) (21)))
+      profile (("xfn:ff" ("fma"))) nil)
+     ("overwritten feature-word slot" "unguarded"
+       (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 1) (103) (17 P 0) (21)) ("xfn:ff" (0 "ff") (21))
+        ("xfn:d" (0 "d") (16 0 P) (3 5 -16 0) (3 5 -16 7) (2 0 5 -16) (31 0 8) (10 0 8) (5 "ne" 2) (9 "xfn:ff") (0 2) (21)))
+       profile (("xfn:ff" ("fma"))) nil)
+     ("overlapping rbp store (-28 over -24)" "unguarded"
+       (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 1) (103) (17 P 0) (21)) ("xfn:ff" (0 "ff") (21))
+        ("xfn:d" (0 "d") (16 0 P) (3 5 -24 0) (3 5 -28 7) (2 0 5 -24) (31 0 8) (10 0 8) (5 "ne" 2) (9 "xfn:ff") (0 2) (21)))
+       profile (("xfn:ff" ("fma"))) nil)
+     ("rsp store aliases rbp spill slot" "unguarded"
+       (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 1) (103) (17 P 0) (21)) ("xfn:ff" (0 "ff") (21))
+        ("xfn:d" (0 "d") (16 0 P) (3 5 -24 0) (3 4 0 7) (2 0 5 -24) (31 0 8) (10 0 8) (5 "ne" 2) (9 "xfn:ff") (0 2) (21)))
+       profile (("xfn:ff" ("fma"))) nil)
+     ("lea alias store clobbers rbp spill slot" "unguarded"
+       (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 1) (103) (17 P 0) (21)) ("xfn:ff" (0 "ff") (21))
+        ("xfn:d" (0 "d") (16 0 P) (3 5 -24 0) (14 6 5 -24) (3 6 0 7) (2 0 5 -24) (31 0 8) (10 0 8) (5 "ne" 2) (9 "xfn:ff") (0 2) (21)))
+       profile (("xfn:ff" ("fma"))) nil)
+     ("clobbered feature word" "unguarded"
+       (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 1) (103) (17 P 0) (21)) ("xfn:ff" (0 "ff") (21))
+        ("xfn:d" (0 "d") (16 0 P) (4 0 8) (31 0 8) (10 0 8) (5 "ne" 2) (9 "xfn:ff") (0 2) (21)))
+       profile (("xfn:ff" ("fma"))) nil)
+     ("second profile writer" "duplicate profile symbol store" (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 1) (103) (17 P 0) (17 P 0) (21))) profile () nil)
+     ("exported profile symbol" "non-profile" (("xfn:xa_s3_isa_probe_cold" (0 "p") (21))) export () nil)
+     ("profile symbol alias" "address-of alias"
+       (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 1) (103) (17 P 0) (21)) ("xfn:a" (0 "a") (15 0 P) (21))) profile () nil)
+     ("profile write outside the probe" "outside cold probe" (("xfn:w" (0 "w") (17 P 0) (21))) profile () nil)
+     ("cpuid in a hot leaf" "forbidden cpuid" (("xfn:h" (0 "h") (103) (21))) nil () nil)
+     ("profile write skips cpuid on one path" "lacks preceding cpuid"
+       (("xfn:xa_s3_isa_probe_cold" (0 "p") (10 7 0) (5 "e" 1) (4 0 1) (103) (0 1) (17 P 0) (21))) profile () nil)
+     ("xgetbv after an untested OSXSAVE mask" "dominated by CPUID OSXSAVE"
+       (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 1) (103) (1 11 1) (31 11 402653184) (104) (17 P 0) (21))) profile () nil)
+     ("xgetbv after a test of the wrong register" "dominated by CPUID OSXSAVE"
+       (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 1) (103) (31 3 402653184) (10 3 402653184) (5 "ne" 1) (104) (0 1) (17 P 0) (21))) profile () nil)
+     ("xgetbv after cpuid with eax != 1" "dominated by CPUID OSXSAVE"
+       (("xfn:xa_s3_isa_probe_cold" (0 "p") (4 0 0) (103) (1 11 1) (31 11 402653184) (10 11 402653184) (5 "ne" 1) (104) (0 1) (17 P 0) (21))) profile () nil)
+     ("balanced MXCSR scope" nil
+       (("xfn:m" (0 "m") (18 5) (1 5 4) (12 4 16) (476 4 0) (135 11 4 0) (3 5 -8 11) (136 4 0 0) (477 4 0) (10 7 0) (5 "e" 1)
+         (2 11 5 -8) (136 4 0 11) (477 4 0) (11 4 16) (19 5) (21)
+         (0 1) (2 11 5 -8) (136 4 0 11) (477 4 0) (11 4 16) (19 5) (9 "rt_prim_oob") (75))) nil () nil)
+     ("cross-base alias rsp->rbp clobbers saved MXCSR" "MXCSR not restored"
+       (("xfn:m" (0 "m") (18 5) (1 5 4) (12 4 16) (476 4 0) (135 11 4 0) (3 5 -16 11) (136 4 0 0) (477 4 0)
+         (2 11 5 -16) (136 4 0 11) (477 4 0) (11 4 16) (19 5) (21))) nil () nil)
+     ("cross-base alias rbp->rsp clobbers saved MXCSR" "MXCSR not restored"
+       (("xfn:m" (0 "m") (18 5) (1 5 4) (12 4 16) (476 4 0) (136 5 -16 0) (477 4 0) (11 4 16) (19 5) (21))) nil () nil)
+     ("MXCSR leaked on one path" "MXCSR not restored"
+       (("xfn:m" (0 "m") (12 4 16) (476 4 0) (135 11 4 0) (136 4 0 0) (477 4 0) (10 7 0) (5 "e" 1) (136 4 0 11) (477 4 0) (0 1) (11 4 16) (21))) nil () nil)
+     ("MXCSR leaked into a trap" "MXCSR not restored"
+       (("xfn:m" (0 "m") (12 4 16) (476 4 0) (135 11 4 0) (136 4 0 0) (477 4 0) (28 1 1) (5 "s" "rt_prim_oob") (136 4 0 11) (477 4 0) (11 4 16) (21))) nil () nil)
+     ("MXCSR restored from wrong register" "MXCSR not restored"
+       (("xfn:m" (0 "m") (12 4 16) (476 4 0) (135 11 4 0) (136 4 0 0) (477 4 0) (136 4 0 7) (477 4 0) (11 4 16) (21))) nil () nil)
+     ("MXCSR restored from user pointer" "non-stack/frame pointer"
+       (("xfn:m" (0 "m") (12 4 16) (476 4 0) (477 7 0) (11 4 16) (21))) nil () nil)
+     ("MXCSR two sets with no restore" "MXCSR not restored"
+       (("xfn:m" (0 "m") (12 4 16) (476 4 0) (136 4 0 0) (477 4 0) (136 4 0 2) (477 4 0) (11 4 16) (21))) nil () nil)
+     ("unreachable dead block does not corrupt MXCSR scope" nil
+       (("xfn:m" (0 "m") (12 4 16) (476 4 0) (135 11 4 0) (136 4 0 0) (477 4 0) (7 2)
+         (0 1) (7 2) (0 2) (136 4 0 11) (477 4 0) (11 4 16) (21))) nil () nil)
+     ("ldmxcsr before the save on one path" "ldmxcsr without prior"
+       (("xfn:m" (0 "m") (10 7 0) (5 "e" 1) (476 4 0) (0 1) (477 4 0) (477 4 0) (21))) nil () nil)))
+
+;; AArch64 guard, live `FPCR.EBF`, exact FPCR+FPSR provenance, spill aliasing, and cold-probe cases (`neon-bf16` = 16, `neon-dotprod` = 2).
+(def- xav-s3-st-a64-cases () -> list
+  '(("bf16 guard with live EBF check" nil
+      (("fb" (lbl "fb") (v-bfdot-s4 0 1 2) (ret))
+       ("d" (lbl "d") (movz 1 16 0) (and-r 2 0 1) (cmp-r 2 1) (bcond "ne" 1) (mrs-sysreg 3 23072) (movz 4 8192 0) (and-r 5 3 4)
+         (cbnz 5 1) (bl "fb") (lbl 1) (ret))) nil (("fb" ("neon-bf16"))) (("d" 0)))
+     ("bit-test guard with live EBF check" nil
+       (("fb" (lbl "fb") (ret))
+        ("d" (lbl "d") (tbz 0 4 1) (mrs-sysreg 0 23072) (tbz 0 13 2) (lbl 1) (ret) (lbl 2) (b "fb"))) nil (("fb" ("neon-bf16"))) (("d" 0)))
+     ("multi-bit immediate guard" nil
+       (("fd" (lbl "fd") (ret))
+        ("d" (lbl "d") (and-bm 1 0 63 1) (cmp-i 1 6) (bcond "ne" 1) (bl "fd") (lbl 1) (ret))) nil (("fd" ("neon-dotprod"))) (("d" 0)))
+     ("spoofed unrelated GPR in AArch64 feat-fns leaf" "unguarded AArch64"
+       (("fd" (lbl "fd") (ret)) ("d" (lbl "d") (tbz 1 1 1) (bl "fd") (lbl 1) (ret))) nil (("fd" ("neon-dotprod"))) (("d" 0)))
+     ("subs replaces EBF test flags" "FPCR.EBF==0"
+       (("fb" (lbl "fb") (ret)) ("d" (lbl "d") (tbz 0 4 1) (mrs-sysreg 3 23072) (tst-bm 3 51 0)
+         (subs-i 4 4 1) (bcond "eq" 2) (lbl 1) (ret) (lbl 2) (bl "fb") (ret))) nil (("fb" ("neon-bf16"))) (("d" 0)))
+     ("restore invalidates EBF register from modified FPCR" "FPCR.EBF==0"
+       (("fb" (lbl "fb") (ret)) ("d" (lbl "d") (tbz 0 4 1) (mrs-sysreg 3 23072) (msr-sysreg 2 23072)
+         (mrs-sysreg 4 23072) (and-bm 5 4 51 0) (msr-sysreg 3 23072) (cbz 5 2) (lbl 1) (ret) (lbl 2) (bl "fb") (ret)))
+       nil (("fb" ("neon-bf16"))) (("d" 0)))
+     ("restore invalidates pending EBF flags" "FPCR.EBF==0"
+       (("fb" (lbl "fb") (ret)) ("d" (lbl "d") (tbz 0 4 1) (mrs-sysreg 3 23072) (msr-sysreg 2 23072)
+         (mrs-sysreg 4 23072) (tst-bm 4 51 0) (msr-sysreg 3 23072) (bcond "eq" 2) (lbl 1) (ret) (lbl 2) (bl "fb") (ret)))
+       nil (("fb" ("neon-bf16"))) (("d" 0)))
+     ("missing EBF check" "FPCR.EBF==0"
+       (("fb" (lbl "fb") (ret)) ("d" (lbl "d") (tbz 0 4 1) (bl "fb") (lbl 1) (ret))) nil (("fb" ("neon-bf16"))) (("d" 0)))
+     ("EBF check on one path only" "FPCR.EBF==0"
+       (("fb" (lbl "fb") (ret))
+        ("d" (lbl "d") (tbz 0 4 1) (cbz 7 2) (mrs-sysreg 3 23072) (tbnz 3 13 1) (lbl 2) (bl "fb") (lbl 1) (ret))) nil (("fb" ("neon-bf16"))) (("d" 0)))
+     ("inverted EBF check" "FPCR.EBF==0"
+       (("fb" (lbl "fb") (ret))
+        ("d" (lbl "d") (tbz 0 4 1) (mrs-sysreg 3 23072) (tbz 3 13 1) (bl "fb") (lbl 1) (ret))) nil (("fb" ("neon-bf16"))) (("d" 0)))
+     ("unguarded branch" "unguarded AArch64" (("fd" (lbl "fd") (ret)) ("d" (lbl "d") (b "fd"))) nil (("fd" ("neon-dotprod"))) nil)
+     ("unproven edge from a later block" "unguarded AArch64"
+       (("fd" (lbl "fd") (ret)) ("d" (lbl "d") (tbnz 0 1 1) (b 2) (lbl 1) (bl "fd") (ret) (lbl 2) (b 1))) nil (("fd" ("neon-dotprod"))) (("d" 0)))
+     ("tested value is not the feature word" "unguarded AArch64"
+       (("fd" (lbl "fd") (ret)) ("d" (lbl "d") (tbz 0 1 1) (bl "fd") (lbl 1) (ret))) nil (("fd" ("neon-dotprod"))) nil)
+     ("cached profile, probe, and frame spill" nil
+       (("xa_s3_isa_probe_cold" (lbl "p") (mrs-sysreg 11 16432) (mov-rr 0 11) (adr-lbl 16 P) (str-x 0 16 0) (ret))
+        ("fd" (lbl "fd") (ret))
+        ("d" (lbl "d") (adr-lbl 16 P) (ldr-x 0 16 0) (stur-x 0 29 -16) (movz 0 0 0) (ldur-x 0 29 -16) (tbz 0 1 1) (bl "fd") (lbl 1) (ret)))
+       profile (("fd" ("neon-dotprod"))) nil)
+     ("AArch64 overlapping x29 store (-28 over -24)" "unguarded AArch64"
+       (("xa_s3_isa_probe_cold" (lbl "p") (mrs-sysreg 11 16432) (mov-rr 0 11) (adr-lbl 16 P) (str-x 0 16 0) (ret))
+        ("fd" (lbl "fd") (ret))
+        ("d" (lbl "d") (adr-lbl 16 P) (ldr-x 0 16 0) (stur-x 0 29 -24) (stur-x 1 29 -28) (ldur-x 0 29 -24) (tbz 0 1 1) (bl "fd") (lbl 1) (ret)))
+       profile (("fd" ("neon-dotprod"))) nil)
+     ("AArch64 sp store aliases x29 spill slot" "unguarded AArch64"
+       (("xa_s3_isa_probe_cold" (lbl "p") (mrs-sysreg 11 16432) (mov-rr 0 11) (adr-lbl 16 P) (str-x 0 16 0) (ret))
+        ("fd" (lbl "fd") (ret))
+        ("d" (lbl "d") (adr-lbl 16 P) (ldr-x 0 16 0) (stur-x 0 29 -24) (str-x 1 31 0) (ldur-x 0 29 -24) (tbz 0 1 1) (bl "fd") (lbl 1) (ret)))
+       profile (("fd" ("neon-dotprod"))) nil)
+     ("AArch64 alias pointer store clobbers x29 spill slot" "unguarded AArch64"
+       (("xa_s3_isa_probe_cold" (lbl "p") (mrs-sysreg 11 16432) (mov-rr 0 11) (adr-lbl 16 P) (str-x 0 16 0) (ret))
+        ("fd" (lbl "fd") (ret))
+        ("d" (lbl "d") (adr-lbl 16 P) (ldr-x 0 16 0) (stur-x 0 29 -24) (sub-i 6 29 24) (str-x 1 6 0) (ldur-x 0 29 -24) (tbz 0 1 1) (bl "fd") (lbl 1) (ret)))
+       profile (("fd" ("neon-dotprod"))) nil)
+     ("profile store skips the ID read on one path" "lacks preceding ID_AA64"
+       (("xa_s3_isa_probe_cold" (lbl "p") (cbz 0 1) (mrs-sysreg 11 16432) (lbl 1) (adr-lbl 16 P) (str-x 0 16 0) (ret))) profile () nil)
+     ("ID register read in a hot leaf" "outside cold probe" (("h" (lbl "h") (mrs-sysreg 0 16432) (ret))) nil () nil)
+     ("balanced FPCR+FPSR scope" nil
+       (("m" (lbl "m") (mrs-sysreg 16 23072) (mrs-sysreg 17 23073) (ubfm 16 16 0 31) (orr-r-lsl 1 16 17 32)
+         (msr-sysreg 2 23072) (ubfm 17 1 32 63) (ubfm 16 1 0 31) (msr-sysreg 16 23072) (msr-sysreg 17 23073) (ret))) nil () nil)
+     ("dropped AArch64 FPSR restore" "FPSR not restored"
+       (("m" (lbl "m") (mrs-sysreg 16 23072) (mrs-sysreg 17 23073) (ubfm 16 16 0 31) (orr-r-lsl 1 16 17 32)
+         (msr-sysreg 2 23072) (ubfm 16 1 0 31) (msr-sysreg 16 23072) (ret))) nil () nil)
+     ("FPCR restored from wrong register" "FPCR not restored"
+       (("m" (lbl "m") (mrs-sysreg 1 23072) (msr-sysreg 2 23072) (msr-sysreg 3 23072) (ret))) nil () nil)
+     ("FPSR restored from wrong register" "FPSR not restored"
+       (("m" (lbl "m") (mrs-sysreg 1 23072) (mrs-sysreg 2 23073) (msr-sysreg 3 23072) (msr-sysreg 1 23072) (msr-sysreg 4 23073) (ret))) nil () nil)
+     ("FPCR two sets with no restore" "FPCR not restored"
+       (("m" (lbl "m") (mrs-sysreg 1 23072) (msr-sysreg 2 23072) (msr-sysreg 3 23072) (ret))) nil () nil)
+     ("FPCR leaked on one path" "FPCR not restored"
+       (("m" (lbl "m") (mrs-sysreg 1 23072) (msr-sysreg 2 23072) (cbz 0 1) (msr-sysreg 1 23072) (lbl 1) (ret))) nil () nil)
+     ("unreachable dead block does not corrupt AArch64 FPCR+FPSR scope" nil
+       (("m" (lbl "m") (mrs-sysreg 1 23072) (mrs-sysreg 2 23073) (msr-sysreg 3 23072) (b 2)
+         (lbl 1) (b 2) (lbl 2) (msr-sysreg 1 23072) (msr-sysreg 2 23073) (ret))) nil () nil)
+     ("msr FPCR without a save" "without prior mrs FPCR" (("m" (lbl "m") (msr-sysreg 1 23072) (ret))) nil () nil)
+     ("AArch64 private feat-fns dispatcher called with constant 2" "unproven feature word"
+       (("fd" (lbl "fd") (ret))
+        ("pick" (lbl "pick") (tbz 1 1 1) (bl "fd") (lbl 1) (ret))
+        ("entry" (lbl "entry") (movz 1 2 0) (bl "pick") (ret)))
+       nil (("fd" ("neon-dotprod"))) (("pick" priv 1)))
+     ("AArch64 private feat-fns dispatcher called with forwarded feat" nil
+       (("fd" (lbl "fd") (ret))
+        ("pick" (lbl "pick") (tbz 1 1 1) (bl "fd") (lbl 1) (ret))
+        ("entry" (lbl "entry") (bl "pick") (ret)))
+       nil (("fd" ("neon-dotprod"))) (("entry" 1) ("pick" priv 1)))
+     ("AArch64 cross-base alias sp->x29 clobbers saved FPCR" "FPCR not restored"
+       (("m" (lbl "m") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (mrs-sysreg 16 23072)
+         (stur-x 16 29 -16) (str-x 1 31 0) (msr-sysreg 2 23072) (ldur-x 16 29 -16) (msr-sysreg 16 23072)
+         (add-i 31 31 16) (ldp-post 29 30 31 2) (ret))) nil () nil)
+     ("AArch64 cross-base alias x29->sp clobbers saved FPCR" "FPCR not restored"
+       (("m" (lbl "m") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (mrs-sysreg 16 23072)
+         (str-x 16 31 0) (stur-x 1 29 -16) (msr-sysreg 2 23072) (ldr-x 16 31 0) (msr-sysreg 16 23072)
+         (add-i 31 31 16) (ldp-post 29 30 31 2) (ret))) nil () nil)
+     ("AArch64 far-spill sub x17,x29,#272 disjoint from saved FPCR" nil
+       (("m" (lbl "m") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 304) (mrs-sysreg 16 23072)
+         (stur-x 16 29 -16) (msr-sysreg 2 23072) (sub-i 17 29 272) (str-q 30 17 0)
+         (ldur-x 16 29 -16) (msr-sysreg 16 23072) (add-i 31 31 304) (ldp-post 29 30 31 2) (ret))) nil () nil)
+     ("AArch64 far-spill sub x17,x29,#272 clobbers saved FPCR at -272" "FPCR not restored"
+       (("m" (lbl "m") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 304) (mrs-sysreg 16 23072)
+         (sub-i 17 29 272) (str-x 16 17 0) (msr-sysreg 2 23072) (str-q 30 17 0)
+         (ldr-x 16 17 0) (msr-sysreg 16 23072) (add-i 31 31 304) (ldp-post 29 30 31 2) (ret))) nil () nil)
+     ("AArch64 dynamic indexed store via x29 clobbers saved FPCR" "FPCR not restored"
+       (("m" (lbl "m") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (mrs-sysreg 16 23072)
+         (stur-x 16 29 -16) (msr-sysreg 2 23072) (str-rx 1 29 2)
+         (ldur-x 16 29 -16) (msr-sysreg 16 23072) (add-i 31 31 32) (ldp-post 29 30 31 2) (ret))) nil () nil)
+     ("AArch64 FPCR-only RNE bracket after with-fp-ctrl" nil
+       (("m" (lbl "m") (mrs-sysreg 16 23072) (mrs-sysreg 17 23073) (ubfm 16 16 0 31) (orr-r-lsl 1 16 17 32)
+         (msr-sysreg 2 23072) (ubfm 17 1 32 63) (ubfm 16 1 0 31) (msr-sysreg 16 23072) (msr-sysreg 17 23073)
+         (mrs-sysreg 16 23072) (msr-sysreg 3 23072) (msr-sysreg 16 23072) (ret))) nil () nil)
+     ("AArch64 2-arm loop with hoisted and spilled masked regs" nil
+       (("fd" (lbl "fd") (ret)) ("fb" (lbl "fb") (ret))
+        ("d" (lbl "d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+         (movz 10 2 0) (and-r 19 0 10) (movz 11 16 0) (and-r 20 0 11) (stur-x 20 29 -16) (movz 20 0 0)
+         (lbl 1) (cbz 19 2) (bl "fd") (lbl 2) (ldur-x 20 29 -16) (cbz 20 3)
+         (mrs-sysreg 3 23072) (tbnz 3 13 3) (bl "fb") (lbl 3) (cbnz 1 1)
+         (add-i 31 31 32) (ldp-post 29 30 31 2) (ret)))
+       nil (("fd" ("neon-dotprod")) ("fb" ("neon-bf16"))) (("d" 0)))))
+
+;; Apple AArch64 cases: XNU traps EL0 `ID_AA64*` reads, so only explicit `:features` dispatch is accepted.
+(def- xav-s3-st-apple-cases () -> list
+  '(("Apple explicit :features dispatch" nil
+      (("fd" (lbl "fd") (ret)) ("d" (lbl "d") (tbz 0 1 1) (bl "fd") (lbl 1) (ret))) nil (("fd" ("neon-dotprod"))) (("d" 0)))
+     ("Apple ID register read" "XNU traps" (("xa_s3_isa_probe_cold" (lbl "p") (mrs-sysreg 11 16432) (ret))) nil () nil)
+     ("Apple cached profile symbol" "forbidden on Apple"
+       (("xa_s3_isa_probe_cold" (lbl "p") (mrs-sysreg 11 16432) (adr-lbl 16 P) (str-x 11 16 0) (ret))) profile () nil)))
+
+;; Check the exact GPR/XMM read and write masks of x86-64 opcodes `op..477`, returning the first mismatch or nil.
+(def- xav-s3-st-rw-masks ((op i64)) -> (? str)
+  (if (fx> op 477)
+    nil
+    (let ((want (case op
+                  ((476 477) (list 16 0 0 0))
+                  ((455 456 457 458 459 460 471 472) (list 0 0 14 2))
+                  ((464 465 470 473) (list 0 0 4 2))
+                  (else (list 0 0 12 2)))))
+      (bind (r w xr xw) (xav-amir-rw-masks (if (fx>= op 476) (list op 4 8) (list op 1 2 3)))
+        (if (equal (list r w xr xw) want)
+          (xav-s3-st-rw-masks (fx+ op 1))
+          (cat "rw-masks of op " (str op) " are " (str (list r w xr xw)) ", want " (str want)))))))
+
+;; Check ISA membership rows `(op tags want)`: `op` is authorized exactly when `want` under `tags`.
+(def- xav-s3-st-isa-rows ((rows list)) -> (? str)
+  (if (not (pairp rows))
+    nil
+    (let* ((r (car rows)) (tags (nth 1 r)) (ai (xav-list-fold (lambda ((acc xai-str-set) (x str)) -> xai-str-set (put acc x t)) (map) tags))
+           (got (xav-s3-x64-fp-op-ok-p (nth 0 r) tags ai)))
+      (if (eq (if got t nil) (nth 2 r))
+        (xav-s3-st-isa-rows (cdr rows))
+        (cat "x86-64 op " (str (nth 0 r)) " ISA membership is wrong under " (str tags))))))
+
+;; Check that every malformed `--allow-isa` string in `xs` is refused for x86-64.
+(def- xav-s3-st-bad-isa ((xs xai-str-list)) -> (? str)
+  (cond
+    ((null xs) nil)
+    ((car (xav-s3-parse-allow-isa (car xs) "x86-64")) (cat "--allow-isa accepted malformed list '" (car xs) "'"))
+    (t (xav-s3-st-bad-isa (cdr xs)))))
+
+;; Check exact access widths including indexed SIMD moves. An unknown memory op must not count as a pass.
+(def- xav-s3-st-mem ((rows list)) -> (? str)
+  (if (null rows) nil
+    (let* ((row (car rows)) (ins (car row)))
+      (bind (mk base _disp width) (xav-amir-mem-info ins)
+        (if (and (equal mk (nth 1 row)) (equal width (nth 2 row)) (fx= base 5))
+          (xav-s3-st-mem (cdr rows)) (cat "incorrect vector memory classification: " (str row)))))))
+
+;; Exercise the independent AIR typing dispatch with both valid and invalid SSA operand shapes.
+(def- xav-s3-st-air ((rows list)) -> (? str)
+  (if (null rows) nil
+    (let* ((r (car rows)) (dst (nth 1 r)) (ds (if (null dst) nil (list (cons "%d" dst))))
+           (types (put (put (put (map) "%a" (nth 2 r)) "%b" (nth 3 r)) "%c" (nth 4 r)))
+           (e (xav-air-op-typing-err ds (car r) (nth 5 r) types (map) (map))))
+      (if (eq (null e) (nth 6 r)) (xav-s3-st-air (cdr rows)) (cat "SIMD typing mismatch: " (str r) " / " (str e))))))
+
+;; Check instruction-level ISA membership rows `(ins tags want)` (for kind-sensitive ops like `210`/`211`).
+(def- xav-s3-st-ins-isa-rows ((rows list)) -> (? str)
+  (if (not (pairp rows))
+    nil
+    (let* ((r (car rows)) (tags (nth 1 r)) (ai (xav-list-fold (lambda ((acc xai-str-set) (x str)) -> xai-str-set (put acc x t)) (map) tags))
+           (got (xav-s3-x64-fp-ins-ok-p (nth 0 r) tags ai)))
+      (if (eq (if got t nil) (nth 2 r))
+        (xav-s3-st-ins-isa-rows (cdr rows))
+        (cat "x86-64 ins " (str (nth 0 r)) " ISA membership is wrong under " (str tags))))))
+
+;; Check O(1) bucketed slot-map invalidation with 4096 distinct frame spills (must run in linear O(N) time).
+(def- xav-s3-st-o1-spills ((i i64) (n i64) (m map)) -> (? str)
+  (if (fx>= i n)
+    (if (and (equal (xav-s3-bmap-get m -8) 'mx) (null (xav-s3-bmap-get m -16))) nil "O(1) bucketed spill map integrity mismatch")
+    (let* ((off (fx- 0 (fx* (fx+ i 1) 8)))
+           (m1 (xav-s3-bmap-put m off 8 (if (fx= i 0) 'mx t)))
+           (m2 (if (fx= i 1) (xav-s3-bmap-kill m1 -20 8) m1)))
+      (xav-s3-st-o1-spills (fx+ i 1) n m2))))
+
+;; Pin the post-fold CFG directly, independent of whether a particular optimizer keeps the dead restore.
+(def- xav-s3-st-dead-restore ((disp i64) (release i64)) -> bool
+  (let* ((xs (list '(0 "d") '(7 2) '(0 1) '(12 4 32) (list 136 4 disp 11) '(477 4 0) (list 11 4 release) '(0 2) '(21)))
+         (im (xav-t2-list-to-vec xs)) (fe (list "d" 0 0 t xs nil)))
+    (bind (ok _msg sp) (xav-raw-s-compute-sp-at "x64" "d" fe im)
+      (and ok (fx= (at sp 4) 3)))))
+
+;; A store can start inside temporary scratch yet overwrite part of the first outgoing slot.
+(def- xav-s3-st-out-store ((arch str) (off i64)) -> bool
+  (let* ((x (equal arch "x64")) (store (lambda ((d i64)) (if x (list 3 4 d 1) (list 'stur-x 1 31 d))))
+         (im (vec (store off) (store 0))))
+    (bind (ok _msg) (xav-t2-check-no-stray-out-stores arch "d" im 2 16 (put (map) 1 t) (vec -64 -32)) ok)))
+
+;; Run every SIMD/ML verifier unit self-test. Returns `(values ok msg)`.
+(def xav-s3-run-selftests () -> (values bool str)
+  (let* ((ai-x64 (put (put (map) "avx2" t) "fma" t))
+         (ai-a64 (put (put (map) "neon-bf16" t) "neon-dotprod" t))
+         (xc (append (xav-s3-st-x64-guards) (xav-s3-st-x64-order))) (ac (xav-s3-st-a64-cases)) (pc (xav-s3-st-apple-cases))
+         (err (or (xav-s3-st-run xc t ai-x64 nil)
+                  (xav-s3-st-run ac nil ai-a64 nil)
+                  (xav-s3-st-run pc nil ai-a64 t)
+                  (if (and (xav-s3-st-dead-restore 0 32) (not (xav-s3-st-dead-restore 32 32))
+                           (not (xav-s3-st-dead-restore 0 16))) nil "dead restore scratch bounds or balance")
+                  (if (and (xav-s3-st-out-store "x64" 24) (not (xav-s3-st-out-store "x64" 28))
+                           (xav-s3-st-out-store "a64" 24) (not (xav-s3-st-out-store "a64" 28))) nil "Tier-2 scratch overlap")
+                  (xav-s3-st-rw-masks 455)
+                  (xav-s3-st-o1-spills 0 4096 (map))
+                  (xav-s3-st-mem '(((106 0 5 -32) 2 32) ((128 5 -32 0) 5 32) ((326 0 5 -64) 2 64) ((340 5 -64 0) 5 64)
+                                   ((210 0 5 1 0 1 3) 6 32) ((211 5 1 0 0 1 7) 7 64)))
+                  (xav-s3-st-air '(("v.bfdot" "vec:f32:4" "vec:f32:4" "vec:i16:8" "vec:i8:16" (%a %b %c) t)
+                                   ("v.bfdot" "vec:f32:4" "vec:f32:4" "vec:f32:4" "vec:i8:16" (%a %b %c) nil)
+                                   ("v.rmadd" "vec:i32:4" "vec:i32:4" "vec:i32:4" "vec:i32:4" (%a %b %c) nil)
+                                   ("v.shl.v" "vec:i32:8" "vec:i32:8" "vec:i32:4" nil (%a %b) nil)
+                                   ("v.uadd.sat" "vec:i8:64" "vec:i8:64" "vec:i8:64" nil (%a %b) t)
+                                   ("v.bf16.narrow" "vec:i16:8" "vec:f32:4" "vec:f32:8" nil (%a %b) nil)
+                                   ("v.f16.widen" "vec:f32:4" "vec:i16:8" nil nil (%a (i 2)) nil)
+                                   ("l.fp.ctrl.set" nil "i64" "f32" nil (%a %b) nil)
+                                   ("l.isa.profile.store" nil "f32" nil nil (%a) nil)))
+                  (xav-s3-st-isa-rows
+                    '((105 ("avx2") t) (105 ("avx512f") t) (105 ("fma") nil) (105 () nil)
+                      (259 ("avx512f") t) (260 ("avx2") t) (259 ("fma" "f16c") nil) (259 () nil)
+                      (264 ("avx512dq" "avx512vl") t) (264 ("avx2") nil) (264 ("avx512dq") nil)
+                      (265 ("avx512f" "avx512vl") t) (265 ("avx512dq" "avx512vl") nil) (265 ("avx2") nil)
+                      (348 ("avx512f" "avx512dq") t) (348 ("avx512f") nil) (418 ("avx512f") nil)
+                      (419 ("avx2") t) (419 ("avx512f") nil) (420 ("avx2" "fma" "avx512f") nil)))
+                  (xav-s3-st-ins-isa-rows
+                    '(((210 0 7 6 0 1 2) ("avx2") t) ((210 0 7 6 0 1 3) ("avx2") t)
+                      ((210 0 7 6 0 1 2) ("fma") nil) ((210 0 7 6 0 1 3) () nil)
+                      ((211 7 6 0 0 1 2) ("avx2") t) ((211 7 6 0 0 1 3) ("avx2") t)
+                      ((211 7 6 0 0 1 2) ("avx512f") nil)
+                      ((210 0 7 6 0 1 4) ("avx512f") t) ((210 0 7 6 0 1 7) ("avx512f") t)
+                      ((210 0 7 6 0 1 4) ("avx2") nil) ((211 7 6 0 0 1 7) ("avx512f") t)
+                      ((211 7 6 0 0 1 7) ("avx2") nil) ((210 0 7 6 0 1 8) ("avx2") t)
+                      ((210 0 7 6 0 1 8) () nil)))
+                  (xav-s3-st-bad-isa '("" "avx2," ",avx2" "avx2,,fma" "AVX2" "avx2 " "avx3" "neon-bf16"))
+                  (if (car (xav-s3-parse-allow-isa "avx2,fma" "x86-64")) nil "--allow-isa refused avx2,fma"))))
+    (if (stringp err)
+      (values nil err)
+      (values t (cat (str (fx+ (xav-list-len xc) (fx+ (xav-list-len ac) (xav-list-len pc)))) " forged-MIR cases passed")))))

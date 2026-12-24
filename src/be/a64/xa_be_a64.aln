@@ -860,7 +860,7 @@
     (v-shl-s2 (xa-be-a64-dproc2-word (fxor 253776896 (fxshl (xa-be-a64-chk-u a3 31 "shl imm") 16)) a1 a2 0))
     (raw-u32 a1)
     (else (let ((w (xa-fs-a64-ord-atomic-word op a1 a2 a3)))
-            (if (not (null w)) w (error (cat "Unknown AArch64 opcode: " (str op))))))))
+            (if (not (null w)) w (xa-be-a64-p3-inst-word op a1 a2 a3 a4))))))
 ;;; Smart AArch64 instruction emitter helpers (imm64, bitmask, add/sub-off, load/store-off)
 ;; Split a 64-bit integer into its four 16-bit unsigned halfwords (hw0..hw3) for MOVZ/MOVN/MOVK synthesis.
 (def xa-be-a64-u64-chunks (n)
@@ -2745,6 +2745,7 @@
           v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32
           v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
           v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-zip1-s4 v-zip2-s4 v-zip2-d v-zip1-b16 v-zip2-b16 v-zip1-h8 v-zip2-h8 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4
+          v-udot-s4 v-usdot-s4 v-bfdot-s4 v-uxtl-h8 v-uxtl2-h8 v-sxtl-h8 v-sxtl2-h8 v-mul-h8 v-bfcvtn-h v-bfcvtn2-h v-bfmmla-s4 v-fmlal-s4 v-fmlal2-s4 v-sshl-s4 v-ushl-s4 v-neg-s4
           v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt) nil)
         (else (let ((d (nth 1 ins))) (or (equal d 29) (equal d 31))))))))
 ;; Rewrite raw callee-saved `x23..x25` restore off `x29` to SP-relative `[sp, #sp_off]` (`0 <= sp_off <= 128`), else nil.

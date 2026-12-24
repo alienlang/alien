@@ -1873,6 +1873,8 @@
            (error (cat "freestanding wasm32-none: unsupported AIR-L op " op))))
     (else (error (cat "freestanding wasm32-none: unsupported AIR-L op " op)))))
 
+;; Shared token emitter bridge for the SIMD128 lowering module.
+(def xa-fs-wasm-set-dst-pub (d0 vt fx acc) (xa-fs-wasm-set-dst d0 vt fx acc))
 ;; Lower one verified freestanding AIR-L instruction onto reversed token accumulator `acc`.
 (def- xa-fs-wasm-emit-inst (ins fx acc)
   (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
@@ -1880,7 +1882,8 @@
          (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil))
          (rty (if (pairp dsts) (xa-air-v-param-type (car dsts)) "i64"))
          (dt (if (pairp rty) rty (str rty))))
-    (case (if (fx> (len op) 0) (char-code-at op 0) 0)
+    (if (xa-fs-wasm-p3-op-p op) (xa-fs-wasm-p3-emit-inst op args d0 dt fx acc)
+      (case (if (fx> (len op) 0) (char-code-at op 0) 0)
       (108 (xa-fs-wasm-emit-inst-l ins op args d0 dt (get fx "allow-fp") fx acc))
       (118 (xa-fs-wasm-emit-inst-v op args d0 dt fx acc))
       (99 (cond
@@ -1907,7 +1910,7 @@
                           (rvts (nth 2 ei)))
                      (cond ((null rvts) a1) ((null d0) (xa-obj-wasm-drop a1)) (t (xa-fs-wasm-set-dst d0 (car rvts) fx a1))))))))
             (t (error (cat "freestanding wasm32-none: unsupported AIR-L op " op)))))
-      (else (error (cat "freestanding wasm32-none: unsupported AIR-L op " op))))))
+      (else (error (cat "freestanding wasm32-none: unsupported AIR-L op " op)))))))
 
 ;; Lower a wasm32-none `l.isa`: `memory.size 0` (zero-extended) or `memory.grow 0` after a `0..65535` page trap
 ;; check, sign-extending the `i32` result so a failed grow returns `-1`.
@@ -2456,14 +2459,6 @@
         (nth 0 r1) (nth 1 r1) (nth 2 r1) (nth 3 r1) (nth 4 r1) (nth 5 r1)
         (put bidxm bnm bi) (put bparm bi bps) (nth 6 r1) (nth 7 r1) (nth 8 r1)))))
 
-;; Reversed virtual-local valtypes `lrev` extended with the scratch locals at `n0..n0+10` (`ta`..`td` i64, `pc` and
-;; `sp` i32, `tf64`/`tf64b` f64, `tf32`/`tf32b` f32, `sp-save` i32); `xa-fs-wasm-renum` drops whichever stay unused.
-(def- xa-fs-wasm-scratch-vts (lrev)
-  (cons 127 (cons 125 (cons 125 (cons 124 (cons 124 (cons 127 (cons 127 (cons 126 (cons 126 (cons 126 (cons 126 lrev))))))))))))
-
-;; Set of function parameter names (stable for copy aliasing when the entry block has no predecessors).
-(def- xa-fs-wasm-param-set (ps m) (if (null ps) m (xa-fs-wasm-param-set (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
-
 ;; Emit prologue `i64.extend_i32_u` (`173`) or `i64.extend_i32_s` (`172`) copies for `i32` parameters.
 (def- xa-fs-wasm-emit-i32p-pro (ps acc)
   (if (null ps)
@@ -2473,7 +2468,7 @@
         (xa-fs-wasm-lset (nth 1 p) (cons (if (nth 2 p) 172 173) (xa-fs-wasm-lget (nth 0 p) acc)))))))
 
 ;; Compile one freestanding Typed Alien-S AIR-L function into `(list locals-fwd body-toks-fwd has-simd)`.
-(def- xa-fs-wasm-compile-fn (fn lf fn-map extc-map ro-map ext-trap-p allow-fp-in out-chk sp-unwind-p)
+(def- xa-fs-wasm-compile-fn (fn lf fn-map extc-map ro-map ext-trap-p allow-fp-in out-chk sp-unwind-p relaxed-p)
   (let* ((allow-at (and (pairp allow-fp-in) (cdr allow-fp-in)))
          (allow-fp (if (pairp allow-fp-in) (car allow-fp-in) allow-fp-in))
          (_nmc (if (equal (xa-air-fn-name fn) (nth 0 lf)) t
@@ -2526,10 +2521,12 @@
                 (xa-be-wasm-mput "aoffs" (cdr al)) (xa-be-wasm-mput "ro-map" ro-map) (xa-be-wasm-mput "fn-map" fn-map)
                 (xa-be-wasm-mput "extc-map" extc-map)
                 (xa-be-wasm-mput "ext-trap" ext-trap-p) (xa-be-wasm-mput "zx" (if (null zx) (map) zx))
-                (xa-be-wasm-mput "allow-fp" allow-fp) (xa-be-wasm-mput "allow-atomics" allow-at) (xa-be-wasm-mput "rvt" rvt) (xa-be-wasm-mput "rvts" rvts)
+                (xa-be-wasm-mput "allow-fp" allow-fp) (xa-be-wasm-mput "relaxed-simd" relaxed-p) (xa-be-wasm-mput "allow-atomics" allow-at) (xa-be-wasm-mput "rvt" rvt) (xa-be-wasm-mput "rvts" rvts)
                 (xa-be-wasm-mput "tf64" (fx+ n0 6)) (xa-be-wasm-mput "tf64b" (fx+ n0 7))
                 (xa-be-wasm-mput "tf32" (fx+ n0 8)) (xa-be-wasm-mput "tf32b" (fx+ n0 9))
                 (xa-be-wasm-mput "sp-unwind" sp-unwind-p)
+                (xa-be-wasm-mput "tv0" (fx+ n0 11)) (xa-be-wasm-mput "tv1" (fx+ n0 12))
+                (xa-be-wasm-mput "ti0" (fx+ n0 13)) (xa-be-wasm-mput "ti1" (fx+ n0 14))
                 (xa-be-wasm-mput "i32p" (if entry-p (nth 11 sr) (map))) (xa-be-wasm-mput "stk" (map))
                 (xa-be-wasm-mput "dfr" (map)) (xa-be-wasm-mput "swp" (map)) (xa-be-wasm-mput "inv" (map))
                 (xa-be-wasm-mput "wkey" (nth 2 alr)) (xa-be-wasm-mput "lastb" (fx- nb 1))
@@ -2537,7 +2534,7 @@
          (rng (xa-fs-wasm-range-plan blks nb preds cfg fx0))
          (fxr (->> fx0 (xa-be-wasm-mput "gub" (nth 0 rng)) (xa-be-wasm-mput "sub-def" (nth 1 rng))
                 (xa-be-wasm-mput "aff-def" (nth 2 rng)) (xa-be-wasm-mput "blk-rng" (nth 3 rng))))
-         (wpr (xa-fs-wasm-wplan blks nb preds (fx+ n0 11) fxr))
+         (wpr (xa-fs-wasm-wplan blks nb preds (fx+ n0 15) fxr))
          (wp (car wpr)) (n-ea (cdr wpr))
          (fxw (put fxr "wplan" wp))
          (uc (xa-fs-wasm-count-blks blks 0 nb wp (cons (map) (map))))
@@ -2558,12 +2555,12 @@
     (list (nth 0 rn) (nth 1 rn) has-simd)))
 
 ;; Compile all leaves in `lfuncs` / `leaves` into forward list of `(list locals body-toks has-simd)`.
-(def- xa-fs-wasm-compile-all (lfuncs leaves fn-map extc-map ro-map ext-trap-p allow-fp out-chk sp-unwind-p acc)
+(def- xa-fs-wasm-compile-all (lfuncs leaves fn-map extc-map ro-map ext-trap-p allow-fp out-chk sp-unwind-p relaxed-p acc)
   (cond
     ((and (null lfuncs) (null leaves)) (reverse acc))
     ((or (null lfuncs) (null leaves)) (error "freestanding wasm32-none: leaf count mismatch"))
-    (t (xa-fs-wasm-compile-all (cdr lfuncs) (cdr leaves) fn-map extc-map ro-map ext-trap-p allow-fp out-chk sp-unwind-p
-         (cons (xa-fs-wasm-compile-fn (car lfuncs) (car leaves) fn-map extc-map ro-map ext-trap-p allow-fp out-chk sp-unwind-p) acc)))))
+    (t (xa-fs-wasm-compile-all (cdr lfuncs) (cdr leaves) fn-map extc-map ro-map ext-trap-p allow-fp out-chk sp-unwind-p relaxed-p
+         (cons (xa-fs-wasm-compile-fn (car lfuncs) (car leaves) fn-map extc-map ro-map ext-trap-p allow-fp out-chk sp-unwind-p relaxed-p) acc)))))
 
 ;; Serialize one function body's tokens into reversed `CODE` bytes + reversed `relocs` list, advancing `pos`.
 (def- xa-fs-wasm-ser-toks (toks pos fbase chk-si trap-si sp-si spr-si tbl-si ro-sb extc-idx-m ind-ti-m acc rels)
@@ -2741,7 +2738,7 @@
 ;; Compile verified Typed Alien-S AIR-L module `lmod` into a standard LLVM Wasm32 relocatable `.o` object,
 ;; emitting typed `env.<csym>` function imports for used `extern-c` declarations in `ext-recs`.
 ;; Returns `(list obj-bytes code-bytes has-oob lay r4s)`.
-(def xa-fs-wasm-compile-mod-ext (lmod leaves ro-raw trap-mode trap-sym hidden-p allow-fp-in ext-recs hb-src-p allow-br)
+(def xa-fs-wasm-compile-mod-ext (lmod leaves ro-raw trap-mode trap-sym hidden-p allow-fp-in ext-recs hb-src-p allow-br relaxed-p)
   (let* ((allow-at (and (pairp allow-fp-in) (cdr allow-fp-in)))
          (allow-fp (if (pairp allow-fp-in) (car allow-fp-in) allow-fp-in))
          (ext-p (not (eq trap-mode 'inline)))
@@ -2755,7 +2752,7 @@
          (extc-map (xa-fs-wasm-build-extc-map ext-recs allow-fp (map)))
          (lfuncs (xa-air-mod-funcs lmod))
          (sp-unwind-p (and allow-br (xa-fs-wasm-any-alloca-p lfuncs)))
-         (bodies0 (xa-fs-wasm-compile-all lfuncs leaves fn-map extc-map ro-map ext-p (if allow-at (cons allow-fp t) allow-fp) (and opt-sz (not ext-p)) sp-unwind-p nil))
+         (bodies0 (xa-fs-wasm-compile-all lfuncs leaves fn-map extc-map ro-map ext-p (if allow-at (cons allow-fp t) allow-fp) (and opt-sz (not ext-p)) sp-unwind-p relaxed-p nil))
          (wb (if sp-unwind-p (xa-be-wasm-p3-wrap-exports leaves bodies0 allow-fp) (cons leaves bodies0)))
          (all-leaves (car wb)) (bodies1 (cdr wb))
          (sc (xa-fs-wasm-scan-bodies-ext bodies1 nil nil nil nil 0 (map) nil))
@@ -2823,7 +2820,7 @@
                   (xa-fs-wasm-enc-relocs rels (cdr rsym)
                     (xa-obj-wasm-uleb (xa-list-len rels) (xa-obj-wasm-uleb code-sec-idx nil)) nil)))
          (has-mv (xa-be-wasm-p3-any-mv-p leaves))
-         (tf-rev (xa-be-wasm-p3-target-features has-simd has-mv has-tbl allow-at))
+         (tf-rev (xa-be-wasm-p3-target-features has-simd has-mv has-tbl allow-at relaxed-p))
          (a0 (xa-obj-wasm-bs '(0 97 115 109 1 0 0 0) nil))
          (a1 (xa-fs-wasm-sec 1 (xa-fs-wasm-enc-types types-fwd (xa-obj-wasm-uleb (xa-list-len types-fwd) nil)) a0))
          (a2 (xa-fs-wasm-sec 2 imp2 a1))
@@ -2842,10 +2839,10 @@
 
 ;; Wrapper preserving 9-arg signature for non-extern-c callers.
 (def xa-fs-wasm-compile-mod-ex (lmod leaves ro-raw trap-mode trap-sym hidden-p allow-fp hb-src-p allow-br)
-  (xa-fs-wasm-compile-mod-ext lmod leaves ro-raw trap-mode trap-sym hidden-p allow-fp nil hb-src-p allow-br))
+  (xa-fs-wasm-compile-mod-ext lmod leaves ro-raw trap-mode trap-sym hidden-p allow-fp nil hb-src-p allow-br nil))
 ;; Wrapper preserving 8-arg signature for non-bounded-recursion callers.
 (def xa-fs-wasm-compile-mod (lmod leaves ro-raw trap-mode trap-sym hidden-p allow-fp hb-src-p)
-  (xa-fs-wasm-compile-mod-ext lmod leaves ro-raw trap-mode trap-sym hidden-p allow-fp nil hb-src-p nil))
+  (xa-fs-wasm-compile-mod-ext lmod leaves ro-raw trap-mode trap-sym hidden-p allow-fp nil hb-src-p nil nil))
 
 ;; Encode `FUNCTION` section type-index vector onto reversed byte acc.
 (def- xa-fs-wasm-enc-fsec (tis acc)

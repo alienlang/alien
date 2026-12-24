@@ -40,7 +40,7 @@
 ;; Tests one attribute entry (an atom, or a list headed by its key) against eff/effects/safepoint/reuse.
 (def- xa-air-opt-gvn-special-key-p (it)
   (let ((k (str (if (pairp it) (car it) it))))
-    (or (equal k "eff") (equal k "effects") (equal k "safepoint") (equal k "reuse"))))
+    (or (equal k "eff") (equal k "effects") (equal k "safepoint") (equal k "reuse") (equal k "fp-ctrl"))))
 ;; Tests whether an attribute or fact list has an entry keyed `key` (an atom, or a list headed by it), fast-pathing strings.
 (def xa-air-opt-tags-has-p (items key)
   (if (not (pairp items))

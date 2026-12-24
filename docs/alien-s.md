@@ -56,8 +56,8 @@ Typed Alien-S intentionally keeps its type universe minimal so every value maps 
 - **Default scalar type (`i64`):**
   - Unboxed 64-bit two's-complement integer (wrapping arithmetic, no BigInt promotion); by default all local variables, intermediate expressions, and return values are `i64` (with `u64` parameter/local annotations for explicit unsigned intent).
   - Integer literals must fit within signed 64-bit range (`-2^63 .. 2^63 - 1`, or full unsigned 64-bit `0x...` hex literals).
-- **Opt-in unboxed FP and portable `v128` SIMD (`--allow-fp-simd`, non-ISR leaves only):**
-  - Enables unboxed `f32`/`f64` scalar parameters, locals, and returns (up to 8 FP params), `(slice f32|f64 [mut])` and `(ptr f32|f64 [mut])`, and portable 128-bit `v128`/`f32x4`/`u8x16` SIMD locals across x86-64 (SSE2), AArch64 (NEON), and `wasm32-none` (SIMD128); see the opt-in `--allow-fp-simd` specification under [Freestanding Bare-Metal Targets & Direct Lean 4 Extraction](#freestanding-bare-metal-targets--direct-lean-4-extraction).
+- **Opt-in unboxed FP, wide/ML SIMD, `isa-dispatch`, and `with-fp-ctrl` (`--allow-fp-simd`, `--allow-isa`, `--wasm-feature relaxed-simd`, non-ISR leaves only):**
+  - Enables unboxed `f32`/`f64` scalar parameters, locals, and returns (up to 8 FP params), `(slice f32|f64 [mut])` and `(ptr f32|f64 [mut])`, portable `v128` and wide `v256`/`v512` SIMD locals across x86-64 (SSE2 baseline), AArch64 (NEON), and `wasm32-none` (SIMD128), `f16`/`bf16` conversions, and ML dot products, plus cached `isa-dispatch` and scoped `with-fp-ctrl` on x86-64 and AArch64; see the opt-in `--allow-fp-simd` specification under [Freestanding Bare-Metal Targets & Direct Lean 4 Extraction](#freestanding-bare-metal-targets--direct-lean-4-extraction).
 - **Borrowed byte slices (`(slice u8)` and `(slice u8 mut)`):**
   - Valid in parameter positions only (never stored in locals or returned).
   - `(slice u8)` is read-only: any `put*!`, `field-put!`, `mmio-put-*!`, or mutating `atomic-*!` form on it is rejected at expansion time.
@@ -811,6 +811,66 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
         (`--verify-wasm-fs`). On `wasm32-none`, `f64->i64` / `f32->i64` use guarded total truncation
         returning `INT64_MIN` on NaN, infinity, or out-of-range inputs without trapping (matching x86-64
         and AArch64 bit-for-bit).
+    - **Wide and ML SIMD:**
+      - `let`/`let*` locals of type `v256` (`f32x8`, `f64x4`, `u8x32`, `i16x16`, `i32x8`) and `v512` (`f32x16`,
+        `f64x8`, `u8x64`, `i16x32`, `i32x16`), plus `f64x2`, `i16x8`, and `i32x4` views of `v128`. Loads and stores
+        are bounds-checked (`load-v256-f32`, `put-v256-f32!`, `load-v512-u8`, `ptr-load-v256-i32`, and the
+        other `-f32`/`-f64`/`-u8`/`-i32`/`-u16` forms). Wide values are locals only, never ABI parameters or
+        returns.
+      - Lane ops are `v{128,256,512}-<shape>-{add,sub,mul,min,max,extract,hsum}` on float shapes,
+        `{add,sub,mul,and,or,xor,min,max,extract}` on `i32` shapes, `{add-sat,sub-sat,and,or,xor,min,max}` on
+        `u8` shapes, and immediate (`-shl-imm`, `-shr-imm`, `-sar-imm`) or per-lane (`-shl`, `-shr`, `-sar`)
+        shifts on `i32x4`/`i32x8`. A vector wider than the leaf's ISA set is split into narrower halves, so
+        every op also runs on baseline SSE2, NEON, and SIMD128. Under register pressure a wide value spills
+        to its own 32-byte or 64-byte slot through unaligned moves.
+      - `v*-<shape>-fma` is strict single-rounding FMA: it needs `(attrs (isa fma))` on x86-64, is baseline on
+        AArch64, and is rejected on `wasm32-none`. `v*-<shape>-relaxed-madd` may round once or twice.
+      - `f16-bits->f32`, `f32->f16-bits`, `bf16-bits->f32`, and `f32->bf16-bits-rne` convert scalars;
+        `v128-f16x4->f32x4`, `v256-f16x8->f32x8`, `v256-f32x8->f16x8`, `v256-f32x8->bf16x8`, and their 128-bit
+        forms convert vectors. All narrow with round-to-nearest-even, even inside `with-fp-ctrl`. AArch64
+        temporarily clears rounding, FZ, FZ16, DN, AHP, AH and FIZ for hardware half conversions, then restores
+        the prior FPCR. NaNs narrow to quiet NaNs; do not rely on a portable payload. On x86-64, f32-to-bf16 flushes subnormal inputs to
+        signed zero, as AVX-512 BF16 does; AArch64 and `wasm32-none` keep them.
+      - `v*-sdot-i8`, `v*-udot-u8`, and `v*-usdot-u8i8` are exact wrapping 4-way 8-bit dot products, bit-identical
+        on every target. `v*-relaxed-sdot-i8i7` requires its second operand in `[0, 127]`.
+      - `v*-bf16-dot` takes `u16`/`u8` lanes and follows the target instruction: x86-64 matches `vdpbf16ps` and
+        AArch64 matches `bfdot` at `FPCR.EBF == 0`, in hardware or in the inline fallback, including inside
+        `with-fp-ctrl`; `wasm32-none` sums each pair first. Results can differ across architectures.
+    - **Higher-ISA leaves (`--allow-isa <list>`, `(attrs (isa <tag> ...))`):**
+      - x86-64 tags: `sse4.1`, `avx2`, `fma`, `f16c`, `avx512f`, `avx512bw`, `avx512dq`, `avx512vl`,
+        `avx512vnni`, `avx512bf16`. AArch64 tags: `neon-dotprod`, `neon-fp16`, `neon-i8mm`, `neon-bf16`. A leaf
+        may only use tags the command line allows, and AVX2/AVX-512 leaves run `vzeroupper` before every return,
+        call, and tail call.
+      - Tags do not imply each other: list every feature a leaf relies on (for example `avx2 avx512f`).
+      - `wasm32-none` rejects `--allow-isa`. Its separate `--wasm-feature relaxed-simd` build lowers
+        `relaxed-madd` and `v128-relaxed-sdot-i8i7` to Relaxed SIMD opcodes and marks the object `+relaxed-simd`.
+    - **`(isa-dispatch [:features word] ((tag ...) leaf args ...) ... (t base args ...))`:**
+      - Calls the first arm whose tags are all present, else the baseline arm. A higher-ISA leaf can only be
+        called this way or from a leaf that already declares the same tags.
+      - Without `:features`, one compiler-owned cold leaf probes the CPU once and caches the result in a private
+        `.bss` word, so the hot path runs no `cpuid`. Because this form allocates a private `.bss` profile word,
+        cached `isa-dispatch` is incompatible with `static-*` storage, `--out-elf`, and `--out-bin`, and is also
+        rejected on Apple targets (where XNU traps EL0 reads of `ID_AA64*` registers); use explicit
+        `(isa-dispatch :features word ...)` for `static-*` modules, `--out-elf`, `--out-bin`, and Apple targets.
+      - With `:features`, the caller supplies a trusted runtime word. Zero forces the baseline; a nonzero
+        constant requires the caller to declare every arm's ISA. Bits on x86-64: `sse4.1`
+        2, `avx2` 4, `fma` 8, `f16c` 16, `avx512f` 32, `avx512bw` 64, `avx512dq` 128, `avx512vl` 256,
+        `avx512vnni` 512, `avx512bf16` 1024. Bits on AArch64: `neon-dotprod` 2, `neon-fp16` 4, `neon-i8mm` 8,
+        `neon-bf16` 16. `--emit-header` defines them as `ALIEN_S_ISA_*` when `--allow-isa` is set.
+      - A `neon-bf16` arm also checks that the live `FPCR.EBF` bit is 0 and otherwise falls through.
+    - **`(with-fp-ctrl mode body ...)` (x86-64 and AArch64 only):**
+      - `mode` is 0..15: bits 0-1 select rounding (0 nearest-even, 1 down, 2 up, 3 toward zero), bit 2 is
+        flush-to-zero, and bit 3 is denormals-are-zero (AArch64 sets both `FPCR.FZ` and `FPCR.FZ16` if either
+        is requested and clears both otherwise). Other bits trap, or
+        fail to compile when `mode` is a literal.
+      - Saves `MXCSR`, or `FPCR` and `FPSR`, and restores it on fallthrough, `return`, `break`, `continue`, and
+        checked traps. `-O2` does not fold or move FP operations across the scope. Scopes nest.
+      - `call-leaf`, indirect calls, `isa-dispatch`, and `relaxed-madd` are rejected inside the scope.
+    - **Independent verification:** `alien-ir-verify --allow-isa <list>` checks every instruction against its
+      leaf's tags and the allowed list, that only the cold leaf writes the cached feature word, and by a
+      control-flow fixed point over all paths that each call into a higher-ISA leaf is guarded by a test of the
+      feature word, that `xgetbv` follows the CPUID leaf 1 OSXSAVE test, and that `MXCSR` or `FPCR`+`FPSR`
+      exact saved values are restored at every exit.
     - At `-O2` (excluding `-Os`), general-purpose loop check hoisting (LICM) lifts loop-invariant pointer-NULL
       and slice-length guards plus range-proven monotonic affine bounds and index-overflow checks
       (`c0 + k * stride`, including nested loops and strided `v128` loops) once into guarded loop preheaders
@@ -867,9 +927,11 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
     hosted `--alien-s` targets reject both `--out-bin` and `--out-elf`). `wasm32-none` emits relocatable
     Wasm32 `.o` via `--out-obj` (accepting `--lib`, `--freestanding`, `--hidden`, `--emit-header`,
     `--emit-symmap`, `--trap-mode`, `--sym-prefix`, `--quoted-def`, `--allow-fp-simd`, `--allow-extern-c`,
-    `--verify-ir` (independent `alien-ir-verify --verify-wasm-fs` audit of the staged `.o`), `-O1`/`-O2`/`-Os`,
-    and failing closed on `--out-elf`, `--out-bin`, `--section`, `--leaf-align`, `--header-size-t`,
-    `--allow-priv-isa`, `--allow-crc32`, `--emit-mir`, MMIO, atomics, hardware I/O fences, `(attrs isr)`,
+    `--wasm-feature relaxed-simd`, `--verify-ir`
+    (independent `alien-ir-verify --verify-wasm-fs` audit of the staged `.o`), `-O1`/`-O2`/`-Os`, and
+    failing closed on `--out-elf`, `--out-bin`, `--section`, `--leaf-align`, `--header-size-t`,
+    `--allow-priv-isa`, `--allow-crc32`, `--allow-isa`, `--emit-mir`, MMIO, atomics, hardware I/O fences,
+    `(attrs isr)`, `isa-dispatch`, `with-fp-ctrl`,
     and hosted `wasm32`/`wasm32-wasi` targets).
   - Support `--quoted-def <d1,d2,...>`, repeatable `--embed-blob <sym>=<path>` (binding `(extern-blob sym)`
     as a read-only `(slice u8)` with compile-time length, validating non-empty regular files `<= 64 MiB`,
@@ -878,9 +940,9 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
     exports `STV_HIDDEN` on ELF64, `N_PEXT` private external on Mach-O64, or `WASM_SYM_VISIBILITY_HIDDEN` on
     `wasm32-none` with `--out-obj`, while `def-` private helpers stay `STB_LOCAL` / non-external `N_SECT` /
     `WASM_SYM_BINDING_LOCAL` and are omitted from `--emit-header`), `--header-size-t` (with `--emit-header`
-    on 64-bit native targets), opt-in `--allow-priv-isa`, `--allow-fp-simd`, `--allow-crc32`, and
+    on 64-bit native targets), opt-in `--allow-priv-isa`, `--smap`, `--allow-fp-simd`, `--allow-isa <list>`, `--allow-crc32`, and
     `--allow-extern-c`, and full Tier-B verification via `--verify-ir` (invoking
-    `build/alien-ir-verify --target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32] [--allow-extern-c]`
+    `build/alien-ir-verify --target <target> --strict-unpriv [--allow-priv-isa] [--smap] [--allow-fp-simd] [--allow-isa <list>] [--allow-crc32] [--allow-extern-c]`
     on native targets, and the independent Wasm32 object verifier
     `build/alien-ir-verify --target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o>` on
     `wasm32-none`, before atomic publication, supporting full 3-target (`x86-64`, `AArch64`, `Wasm32`)
@@ -968,18 +1030,19 @@ Typed Alien-S is designed so that host runtime, driver, GPU-plan, and mobile-bri
   independent bounded-recursion verification (`alien-ir-verify --strict-unpriv` on native targets and
   `--verify-wasm-fs` on `wasm32-none`), `-Os` cost-gated small `def-` inlining + frameless true leaves,
   signed `/` and `mod` + checked `udiv`/`urem`/`sdiv`/`srem`, hardware `crc32c*`, `secure-wipe!`, checked
-  MMIO + fences + 32/64-bit atomics + `(attrs isr)`, opt-in `--allow-fp-simd` (`f32`/`f64`/`v128`) across
-  x86-64/AArch64/`wasm32-none`, opt-in `--allow-syscall` (`linux-syscall` on Linux/Android, `a64-svc0` on
-  `aarch64-none`, `x64-syscall0` on `x86-64-none`), opt-in `--allow-priv-isa` OS boot / `(attrs hw-isr)` /
-  `(attrs hw-isr-err)` + `--smap` / `(attrs fpu-state-transfer)` FXSAVE+XSAVE / AArch64 EL1 + SMP TLBI
-  intrinsics, multi-segment strict-W^X `--out-elf` (`--rodata-addr`/`--rodata-phys-addr`) +
-  `--verify-elf-mir`, `--emit-header` / `--header-size-t` / `--hidden`, `--verify-ir` (which invokes
-  `alien-ir-verify --strict-unpriv` internally on native targets and `--verify-wasm-fs` on `wasm32-none`),
-  and direct `alien-lean --alien-s` Lean 4 extraction.
+  MMIO + fences + 32/64-bit atomics + `(attrs isr)`, opt-in `--allow-fp-simd` (`f32`/`f64`,
+  `v128`/`v256`/`v512`, `f16`/`bf16`, 8-bit and BF16 dots, `--allow-isa`, cached `isa-dispatch`, scoped
+  `with-fp-ctrl`, and `--wasm-feature relaxed-simd`) across x86-64/AArch64/`wasm32-none`, opt-in
+  `--allow-syscall` (`linux-syscall` on Linux/Android, `a64-svc0` on `aarch64-none`, `x64-syscall0` on
+  `x86-64-none`), opt-in `--allow-priv-isa` OS boot / `(attrs hw-isr)` / `(attrs hw-isr-err)` + `--smap` /
+  `(attrs fpu-state-transfer)` FXSAVE+XSAVE / AArch64 EL1 + SMP TLBI intrinsics, multi-segment strict-W^X
+  `--out-elf` (`--rodata-addr`/`--rodata-phys-addr`) + `--verify-elf-mir`, `--emit-header` /
+  `--header-size-t` / `--hidden`, `--verify-ir` (which invokes `alien-ir-verify --strict-unpriv` internally
+  on native targets and `--verify-wasm-fs` on `wasm32-none`), and direct `alien-lean --alien-s` Lean 4
+  extraction.
 - **Wave S3-1 stack & FFI extensions:** scoped `alloca-fixed` (`:align 1..64`), `slot-addr`, `:borrowed`, `alloca-ptr-table`/`ptr-table-set!`, `ptr-addr<`/`ptr-addr<=`/`ptr-addr-diff`/`ptr-diff`, `(leaf-addr f)`, unified FP `(call-fn-ptr ...)`, and 4-byte `wasm32-none` FFI.
 - **Not yet supported in `--alien-s`:**
   - A slice from an integer address (`mmap` result, `argv` string), and the integer address of a slice or `static-buf` as a system-call argument. A C caller must supply both.
   - An exported `main`, and CPUID on hosted targets (`x64-cpuid` needs `--allow-priv-isa`, which only `x86-64-none` accepts).
   - Starting a thread with a raw `clone` system call, because `linux-syscall` may not return on another stack.
-  - Wider SIMD and low-precision lanes (`v256`/`v512`, `f16`/`bf16`, NEON `SDOT`) beyond portable 128-bit `v128`.
   - Cross-module Typed Alien-S imports (`extern-leaf`).

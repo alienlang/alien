@@ -4,7 +4,7 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
 
 ## 1. Compiler Structure & Stage-0 Self-Hosting Rules
 
-- **Stage-0 Compliance (`src/**/*.aln`):** All 274 compiler modules (254 core + 20 opt-in ACR `src/acr/xa_acr_*.aln`) must compile cleanly through `tools/bootstrap/stage0_vm.c`: use Stage-0 forms (`def`, `let`/`let*`, `->>`, `cond`), zero non-tail direct self-recursion, `xa-` namespace prefixes, and zero sibling symbol collisions.
+- **Stage-0 Compliance (`src/**/*.aln`):** All 278 compiler modules (258 core + 20 opt-in ACR `src/acr/xa_acr_*.aln`) must compile cleanly through `tools/bootstrap/stage0_vm.c`: use Stage-0 forms (`def`, `let`/`let*`, `->>`, `cond`), zero non-tail direct self-recursion, `xa-` namespace prefixes, and zero sibling symbol collisions.
 - **Size Caps & Module-List Parity:** Keep every `src/**/*.aln` file `<= 3,000` LOC and every function/macro
   `<= 150` LOC (target `<= 80-100`; thin 1-3 LOC `case`/`cond` arms delegating to named helpers).
   Update `tools/size_ratchet.sexp` downward (no new entries; mechanical splits via
