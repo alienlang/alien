@@ -58,7 +58,7 @@ theorem closed_native_pipeline_refines :
     MirBehav x64Abi posAdd3Mir "add3" [10, 12] (.fin (.ret [42] [])) := by
   refine ⟨source_to_mir_sound posAdd3Src posAdd3Opt posAdd3Mir x64Abi {} {} (by decide) (by decide), ?_⟩
   refine ⟨1, ?_⟩
-  simp [evalMirFnSt, posAdd3Mir, findMirFn?, regBindList, regSet, evalMirInsts, x64Abi, evalPureBin,
+  simp [evalMirFnSt, posAdd3Mir, findMirFn?, mirBindEntryArgs, regBindList, regSet, evalMirInsts, x64Abi, evalPureBin,
         tvShl64, tvSub64, tvAdd64]
   decide
 
@@ -335,7 +335,7 @@ theorem m13_flag_clobber_universal :
     ∀ wit : Stage2Witness, checkStage2Mod m13Opt m13BadMir x64Abi wit = false := by
   exact stage2_reject_of_witness m13Opt m13BadMir x64Abi "f" [1, 2] (.ret [1] []) .ub (by decide) 2 2
     (by simp [evalAirFn, m13Opt, findFn?, envBindList, evalAirInsts, envSet, evalPureBin, tvLtS64, findBlk?, evalVars])
-    (by simp [evalMirFnSt, m13BadMir, findMirFn?, regBindList, seedCalleeRegs, seedCalleeRegsWith, regSet,
+    (by simp [evalMirFnSt, m13BadMir, findMirFn?, mirBindEntryArgs, regBindList, seedCalleeRegs, seedCalleeRegsWith, regSet,
       evalMirInsts, x64Abi, evalPureBin, tvAdd64])
 
 -- M16 (Stage 2): Cyclic parallel-copy swap clobber `[(7, 6), (6, 7)]`!
@@ -350,7 +350,7 @@ theorem m16_parcopy_swap_clobber_universal :
     ∀ wit : Stage2Witness, checkStage2Mod m16Opt m16BadMir x64Abi wit = false := by
   exact stage2_reject_of_witness m16Opt m16BadMir x64Abi "f" [10, 30] (.ret [20] []) (.ret [0] []) (by decide) 1 1
     (by simp [evalAirFn, m16Opt, findFn?, envBindList, evalAirInsts, envSet, evalPureBin, tvSub64, evalVars])
-    (by simp [evalMirFnSt, m16BadMir, findMirFn?, regBindList, seedCalleeRegs, seedCalleeRegsWith, regSet,
+    (by simp [evalMirFnSt, m16BadMir, findMirFn?, mirBindEntryArgs, regBindList, seedCalleeRegs, seedCalleeRegsWith, regSet,
       evalMirInsts, execParCopy, x64Abi, evalPureBin, tvSub64])
 
 -- M19a (Stage 3 Wasm32): `i64.shr_u` (`0x88`) mutated to `i64.shr_s` (`0x87`) in real Wasm32 binary!
@@ -1994,6 +1994,82 @@ theorem elf_bool_on_error_true_and_full_sigs_gate :
 #print axioms elf_local_undef_symbol_rejected
 #print axioms elf_export_abi_arity_mismatch_rejected
 #print axioms wasm_sync_memlim_unrelated_guard_rejected
+
+/-- Wave 2B Stage-2 wide-arity (`tcParamCount > 0`) positive acceptance (including calling frame with
+    `clearTcArgc` before call and boundary `tcParamCount = 1024`) and 10 isolated soundness mutants:
+    wrong TC slot, OOB TC slot, post-clear load, missing `clearTcArgc`, overlapping `.tcStore` at 512
+    and partial overlap at 516 before `loadTcParam`, post-clear/post-call load (`mirPostCall`),
+    `.callDirect` while `tcInfo` is still active (`mirCallBeforeClear`), short `paramRegs`, and
+    isolated `checkMirFnAbi` rejection at `tcParamCount = 1025` (with `1024` accepted). -/
+theorem stage2_wide_tc_param_positive_and_mutants :
+    let opt8 : AirMod := { funcs := [
+      { name := "id", params := [0], blks := [{ blkId := 0, params := [], insts := [], term := .ret [0] }] },
+      { name := "w8", params := [0, 1, 2, 3, 4, 5, 6, 7], blks := [{
+          blkId := 0, params := [], insts := [{ dst := 8, op := .bin .add 6 7 }], term := .ret [8] }] }] }
+    let opt8Call : AirMod := { funcs := [
+      { name := "id", params := [0], blks := [{ blkId := 0, params := [], insts := [], term := .ret [0] }] },
+      { name := "w8", params := [0, 1, 2, 3, 4, 5, 6, 7], blks := [{
+          blkId := 0, params := [],
+          insts := [{ dst := 8, op := .call "id" [0] }, { dst := 9, op := .bin .add 6 7 }, { dst := 10, op := .bin .add 8 9 }],
+          term := .ret [10] }] }] }
+    let mirId : MirFn :=
+      { name := "id", paramRegs := [7], frameBytes := 0, savedCalleeRegs := [],
+        blks := [{ blkId := 0, paramRegs := [7], insts := [.movReg 0 7], term := .ret 0 }] }
+    let mkW8 (pregs : List RegId) (tcCnt : Nat) (ins : List MirInst) : MirMod :=
+      { funcs := [mirId,
+          { name := "w8", paramRegs := pregs, frameBytes := 0, savedCalleeRegs := [],
+            tcParamCount := tcCnt, blks := [{ blkId := 0, paramRegs := pregs, insts := ins, term := .ret 0 }] }] }
+    let mkW8Call (ins : List MirInst) : MirMod :=
+      { funcs := [mirId,
+          { name := "w8", paramRegs := [7, 6, 2, 1, 8, 9], frameBytes := 0, savedCalleeRegs := [3],
+            tcParamCount := 2, blks := [{ blkId := 0, paramRegs := [7, 6, 2, 1, 8, 9], insts := ins, term := .ret 0 }] }] }
+    let mirOk := mkW8 [7, 6, 2, 1, 8, 9] 2 [.loadTcParam 0 0, .loadTcParam 10 1, .clearTcArgc, .aluBin .add 0 0 10 true]
+    let mirCallOk := mkW8Call
+      [.spill 0 3, .loadTcParam 3 0, .loadTcParam 10 1, .clearTcArgc, .spill 1 10,
+       .callDirect "id" [7] 0, .reload 10 1, .aluBin .add 10 3 10 true, .aluBin .add 0 0 10 true, .reload 3 0]
+    let mirPostCall := mkW8Call
+      [.spill 0 3, .loadTcParam 3 0, .clearTcArgc,
+       .callDirect "id" [7] 0, .loadTcParam 10 1, .aluBin .add 10 3 10 true, .aluBin .add 0 0 10 true, .reload 3 0]
+    let mirCallBeforeClear := mkW8Call
+      [.spill 0 3, .loadTcParam 3 0, .loadTcParam 10 1, .spill 1 10,
+       .callDirect "id" [7] 0, .clearTcArgc, .reload 10 1, .aluBin .add 10 3 10 true, .aluBin .add 0 0 10 true, .reload 3 0]
+    let mirWrongSlot := mkW8 [7, 6, 2, 1, 8, 9] 2 [.loadTcParam 0 0, .loadTcParam 10 0, .clearTcArgc, .aluBin .add 0 0 10 true]
+    let mirOobSlot := mkW8 [7, 6, 2, 1, 8, 9] 2 [.loadTcParam 0 0, .loadTcParam 10 2, .clearTcArgc, .aluBin .add 0 0 10 true]
+    let mirPostClear := mkW8 [7, 6, 2, 1, 8, 9] 2 [.loadTcParam 0 0, .clearTcArgc, .loadTcParam 10 1, .aluBin .add 0 0 10 true]
+    let mirMissingClear := mkW8 [7, 6, 2, 1, 8, 9] 2 [.loadTcParam 0 0, .loadTcParam 10 1, .aluBin .add 0 0 10 true]
+    let mirOverlapTcStore := mkW8 [7, 6, 2, 1, 8, 9] 2 [.tcStore 512 8 7, .loadTcParam 0 0, .loadTcParam 10 1, .clearTcArgc, .aluBin .add 0 0 10 true]
+    let mirOverlapTcPartial := mkW8 [7, 6, 2, 1, 8, 9] 2 [.tcStore 516 8 7, .loadTcParam 0 0, .loadTcParam 10 1, .clearTcArgc, .aluBin .add 0 0 10 true]
+    let mirShortRegs := mkW8 [7, 6, 2, 1, 8] 3 [.loadTcParam 0 1, .loadTcParam 10 2, .clearTcArgc, .aluBin .add 0 0 10 true]
+    let mirCapOkFn : MirFn :=
+      { name := "w1030", paramRegs := [7, 6, 2, 1, 8, 9], frameBytes := 0, savedCalleeRegs := [],
+        tcParamCount := 1024, blks := [{ blkId := 0, paramRegs := [7, 6, 2, 1, 8, 9], insts := [.clearTcArgc], term := .ret 0 }] }
+    let mirOobTcCountFn : MirFn := { mirCapOkFn with tcParamCount := 1025 }
+    let optA10 : AirMod := { funcs := [{ name := "w10", params := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], blks := [{
+        blkId := 0, params := [], insts := [{ dst := 10, op := .bin .sub 8 9 }], term := .ret [10] }] }] }
+    let mirA10Ok : MirMod :=
+      { funcs := [
+          { name := "w10", paramRegs := [0, 1, 2, 3, 4, 5, 6, 7], frameBytes := 0, savedCalleeRegs := [],
+            tcParamCount := 2, blks := [
+              { blkId := 0, paramRegs := [0, 1, 2, 3, 4, 5, 6, 7],
+                insts := [.loadTcParam 8 0, .loadTcParam 9 1, .clearTcArgc, .aluBin .sub 0 8 9 false],
+                term := .ret 0 }] }] }
+    checkStage2Mod opt8 mirOk x64Abi {} = true ∧
+    checkStage2Mod opt8Call mirCallOk x64Abi {} = true ∧
+    checkStage2Mod optA10 mirA10Ok a64Abi {} = true ∧
+    checkMirFnAbi x64Abi mirCapOkFn = true ∧
+    checkStage2Mod opt8 mirWrongSlot x64Abi {} = false ∧
+    checkStage2Mod opt8 mirOobSlot x64Abi {} = false ∧
+    checkStage2Mod opt8 mirPostClear x64Abi {} = false ∧
+    checkStage2Mod opt8 mirMissingClear x64Abi {} = false ∧
+    checkStage2Mod opt8 mirOverlapTcStore x64Abi {} = false ∧
+    checkStage2Mod opt8 mirOverlapTcPartial x64Abi {} = false ∧
+    checkStage2Mod opt8Call mirPostCall x64Abi {} = false ∧
+    checkStage2Mod opt8Call mirCallBeforeClear x64Abi {} = false ∧
+    checkStage2Mod opt8 mirShortRegs x64Abi {} = false ∧
+    checkMirFnAbi x64Abi mirOobTcCountFn = false := by
+  decide
+
+#print axioms stage2_wide_tc_param_positive_and_mutants
 
 #print axioms closed_native_pipeline_refines
 #print axioms closed_wasm_pipeline_refines

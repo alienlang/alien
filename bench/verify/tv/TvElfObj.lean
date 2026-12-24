@@ -1449,7 +1449,7 @@ def checkCertifiedExportsBind (srcMod : AirMod) (mirMod : MirMod) (spec : Elf64O
           | some ce =>
               match srcMap.find? ce.airFn, mirMap.find? ce.airFn with
               | some fH, some fM =>
-                  fH.params.length == sig.params.length && fM.paramRegs.length == sig.params.length
+                  fH.params.length == sig.params.length && fM.arity == sig.params.length
               | _, _ => false
           | none => false)
   exportsOk && sigArityOk
@@ -1583,7 +1583,7 @@ theorem checkElf64ObjBind_export_sig_arity (srcMod : AirMod) (mirMod : MirMod) (
     (sig : ExportAbiSig) (hSig : sig ∈ spec.exportSigs) :
     ∃ ce ∈ spec.certifiedExports, ce.cSym = sig.cSym ∧
       (∃ fH ∈ srcMod.funcs, fH.name = ce.airFn ∧ fH.params.length = sig.params.length) ∧
-      (∃ fM ∈ mirMod.funcs, fM.name = ce.airFn ∧ fM.paramRegs.length = sig.params.length) := by
+      (∃ fM ∈ mirMod.funcs, fM.name = ce.airFn ∧ fM.arity = sig.params.length) := by
   have hExp := (Bool.and_eq_true_iff.mp h).2
   simp only [checkCertifiedExportsBind, Bool.and_eq_true] at hExp
   have hAr := hExp.2

@@ -733,7 +733,7 @@ build/alien-pkg: $(PKG_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 
 # Native compiled Translation Validation (`--verify-compile`) driver tool.
 TV_CLI_SRCS := tools/tv/alien_tv_driver.aln tools/tv/tv_snap_conv.aln tools/tv/tv_native_bind.aln \
-	tools/tv/tv_elf_obj_bind.aln tools/tv/tv_elf_obj_arch.aln tools/tv/tv_elf_obj_abi.aln tools/tv/tv_wasm_validate.aln \
+	tools/tv/tv_elf_obj_bind.aln tools/tv/tv_elf_obj_arch.aln tools/tv/tv_elf_obj_abi.aln tools/tv/tv_elf_obj_a64_abi.aln tools/tv/tv_wasm_validate.aln \
 	tools/tv/tv_witness_s1.aln tools/tv/tv_witness_s2.aln tools/tv/tv_witness_s3.aln \
 	lib/str.aln lib/sh.aln lib/result.aln lib/crypto.aln lib/crypto_hash.aln \
 	lib/crypto_field25519.aln lib/crypto_scalar25519.aln lib/crypto_ecc_vm.aln

@@ -100,9 +100,9 @@ Rather than trying to formally verify the entire optimizing compiler (`src/**/*.
 
 ### Standalone Diagnostic Modes (`build/alien-tv`)
 
-- **`build/alien-tv --check-tcb-closure [--strict]` / `--print-tcb-closure`:** Audits the exact 31-file pinned
-  driver TCB closure (including `tools/tv/tv_elf_obj_abi.aln` and `lib/internal_util.aln`; rejecting unpinned
-  imports, `src/` imports, and symlinks outside the repo).
+- **`build/alien-tv --check-tcb-closure [--strict]` / `--print-tcb-closure`:** Audits the exact 32-file pinned
+  driver TCB closure (including `tools/tv/tv_elf_obj_abi.aln`, `tools/tv/tv_elf_obj_a64_abi.aln`, and
+  `lib/internal_util.aln`; rejecting unpinned imports, `src/` imports, and symlinks outside the repo).
 - **`build/alien-tv --check-obj-cert <obj.o> <cert-dir> [--integrity-only]`:** Standalone native ELF64 `.o`
   certificate checker. Re-parses `<obj.o>` against the strict 12-section positive allowlist and ELF policy,
   verifies `tv_obj_manifest.sexp` (including `tmpl-shards-sha256` and `cpu-isa-profile`), `tv_report.sexp`
@@ -114,7 +114,7 @@ Rather than trying to formally verify the entire optimizing compiler (`src/**/*.
   Note that standalone checking proves the `.o` matches the Lean-committed `certObjSpec` and that Lean
   proves `MirRefinesAirH_ElfCommitted`; machine-code correspondence between MIR and `.o` bytes is
   established during `--verify-compile` by the trusted binary binder (`tv_elf_obj_bind.aln` +
-  `tv_elf_obj_arch.aln` + `tv_elf_obj_abi.aln`).
+  `tv_elf_obj_arch.aln` + `tv_elf_obj_abi.aln` + `tv_elf_obj_a64_abi.aln`).
 - **`build/alien-tv --check-wasm-bin <path.wasm>`:** Runs the embedded pure-Alien Wasm32 structural and linear-time stack/type validator standalone (enforcing the Wasm 2.0 baseline SIMD128 allowlist and 65,536-page memory limit).
 - **`build/alien-tv --check-x64-bind <elf> <rt_air> <img> <data> <gas> <meta> <lmod> <hmod>`:** Runs the x86-64 GNU binutils + `alien-ir-verify --image` + ELF64 static-data/exports/BTBL3 binding check standalone (requiring verified `tv_meta.sexp`, `tv_lmod.sexp`, and `tv_hmod_src.sexp`).
 - **`build/alien-tv --check-witness <wit.sexp>`:** Validates a serialized witness file.
@@ -158,10 +158,21 @@ Rather than trying to formally verify the entire optimizing compiler (`src/**/*.
     across both structural and symbolic paths, return-address and aligned stack-slot isolation, width-exact
     flags & `QWORD PTR gs:[224]` scoping, manifest-pinned & suffix-locked `exportSigs`/`requireFullExportSigs`
     certificate integrity, and bounded symbolic leaf-clone equivalence (covering mixed-width
-    `i32`/`u32`/`i64`, boxed `f64` selection, and x86-64 `>6` stack-arg wrappers at the TCB layer while
-    failing closed on unmodeled float arithmetic and `>6`-arg Stage-2 MIR), and proves 100%
-    static-data/`.bss`/relocation coverage.
-  - **AArch64 C-ABI library (`--lib --out-obj --target aarch64-linux`, tag `A64_ELF64_OBJ_BIN_AND_LEAN_TCB`, CPU profile `aarch64-v8.0`):** `AlienTV.MirRefinesAirH_ElfCommitted certSrcMod certMirMod AlienTV.a64Abi certObjBT certObjLen certObjSpec`, paired with the TCB 32-bit word-exact AArch64 instruction, operand-range, relocation-target, per-branch CFG wrapper-ABI, leaf-clone, and static-data binder in `tv_elf_obj_arch.aln` plus `alien-ir-verify --arch aarch64`.
+    `i32`/`u32`/`i64`, boxed `f64` selection, and x86-64 `7..10` stack-arg wide-arity libraries certified
+    end-to-end via Lean Stage-2 `.loadTcParam`/`.clearTcArgc` while failing closed on unmodeled float
+    arithmetic), and proves 100% static-data/`.bss`/relocation coverage.
+  - **AArch64 C-ABI library (`--lib --out-obj --target aarch64-linux`, tag `A64_ELF64_OBJ_BIN_AND_LEAN_TCB`,
+    CPU profile `aarch64-v8.0`):**
+    `AlienTV.MirRefinesAirH_ElfCommitted certSrcMod certMirMod AlienTV.a64Abi certObjBT certObjLen certObjSpec`,
+    paired with the TCB 32-bit word-exact AArch64 instruction (`fcsel-d`/`fmov-dx` included), operand-range,
+    relocation-target, pure-leaf & symbolic C-ABI leaf-clone (`tv_elf_obj_a64_abi.aln`, covering mixed-width
+    `i32`/`u32`/`i64` `-O2`/`-O1`, boxed `f64` selection `-O2`, and `7..10`-arg wide-arity `-O2`/`-O1` with
+    mandatory `rt_lib_leaf_gate == 1`, `rt_leaf_slow_enter` status gate, `d8..d15`/`x19..x30` callee-saved
+    preservation, and bounded symbolic `bcond` diamonds), physical-label cycle-rejecting hybrid trampoline
+    CFG (with canonical caller-SP callee-saved save/restore slot tracking, exact TC/heap provenance,
+    counted GC-frame header & slot isolation, mandatory `__xa_a64_tramp_exit`/`__xa_a64_tramp_catch_{f,r}`
+    cleanup, and TC `[x28, #512+8*(p-8)]` / `TC[200]` extra-arg marshaling), and static-data binder plus
+    `alien-ir-verify --arch aarch64`.
   - **AArch64 executable (`aarch64-linux`):** `AlienTV.RefinesModH2Mir certSrcMod certMirMod AlienTV.a64Abi`.
   - **Wasm32 (`wasm32`, `wasm32-unknown-unknown`):** `AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles` over the exact candidate `.wasm` bytes, including whole-module Section 0..13 structural/type validation, Section 6 global roles, Section 11 static data, verified runtime stubs, and verified export wrappers.
 - **Direct-only v1 subset (fail-closed rejection with exit `1`):**
@@ -175,7 +186,7 @@ Rather than trying to formally verify the entire optimizing compiler (`src/**/*.
   - Rejects closure creation/calls (`h.clo.new`, `call.clo`, `apply`, `funcall`), exception handling (`xa-try`), `with-arena` regions, unguarded BMI1 `tzcnt`, untyped/BigInt `rt_b_i64_{popcnt,clz,ctz}`, Wasm/AArch64 static `xq_*` quoted aggregates, and user mutable globals (`xa_mut_globals`).
 - **Trusted Computing Base (TCB):**
   - Lean 4.36.0 kernel, the 8 Init-only proof modules in [`bench/verify/tv/`](../bench/verify/tv/), the
-    exact 31-file pinned driver import closure (`build/alien-tv --check-tcb-closure --strict`, `0` `src/`
+    exact 32-file pinned driver import closure (`build/alien-tv --check-tcb-closure --strict`, `0` `src/`
     imports), the SHA-256-pinned x86-64 template shard tables
     (`src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_*.aln`), the frontend parser/typechecker producing
     `tv_hmod_src.sexp`, GNU binutils (`as`, `ld`, `objdump -d -z --insn-width=16`) for x86-64 native binding
@@ -196,14 +207,33 @@ Rather than trying to formally verify the entire optimizing compiler (`src/**/*.
 
 ## 5. Verification Gates and Test Suites
 
-- **`make verify-tv`:** Kernel-checks and `#print axioms`-audits all 8 Init-only Lean 4.36.0 modules in [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`; **178 public / 495 total theorems**, `0 sorry`, `0` custom axioms; also run automatically by `make verify` and `make check`).
+- **`make verify-tv`:** Kernel-checks and `#print axioms`-audits all 8 Init-only Lean 4.36.0 modules in [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`; **179 public / 501 total theorems**, `0 sorry`, `0` custom axioms; also run automatically by `make verify` and `make check`).
 - **`make test-tv`:** Runs all end-to-end Translation Validation suites including [`tests/tv/tv_lib_obj_test.aln`](../tests/tv/tv_lib_obj_test.aln), [`tests/tv/tv_lib_obj_tamper_test.aln`](../tests/tv/tv_lib_obj_tamper_test.aln), [`tests/tv/tv_real_lib_cert_test.aln`](../tests/tv/tv_real_lib_cert_test.aln), [`tests/tv/tv_lib_obj_f64_gt6_test.aln`](../tests/tv/tv_lib_obj_f64_gt6_test.aln), and [`tests/tv/tv_cross_target_lib_test.aln`](../tests/tv/tv_cross_target_lib_test.aln) (requiring Lean 4.36.0, GNU binutils, `qemu-aarch64`, and `node`; `make check` always runs `verify-tv` and runs `test-tv` when optional runtime oracles are installed):
   - [`tests/tv/tv_suite_test.aln`](../tests/tv/tv_suite_test.aln): 72 CLI, security, `-O1`/`-O2` parity, `umask`, timeout/process-group reaping, `k=32` sequential-branch scaling, 70-function parallel `pmap`, and live Stage 1/2/3 miscompile-rejection checks across x86-64, AArch64, and Wasm32.
   - [`tests/tv/tv_diff_fidelity_test.aln`](../tests/tv/tv_diff_fidelity_test.aln): 58 exact per-vector cross-target observations checking bit-for-bit parity across `TvSemantics`, `TvStage2` (x86-64/AArch64), `TvStage3Wasm`, native x86-64 ELF, `qemu-aarch64`, and Node.js Wasm32.
   - [`tests/tv/run_tv_negatives.aln`](../tests/tv/run_tv_negatives.aln): Gate A (`51/51` frozen catalog mutants + live binary/GAS/ELF/certificate/TCB exploits killed at `100%`) and Gate B (positive 200-cycle Wasm32 EH recovery + `4/4` type-preserving runtime-premise mutations).
   - [`tests/tv/run_tv_pilots.aln`](../tests/tv/run_tv_pilots.aln): Pilot Groups 1 to 4 ([`lib/crypto_mlkem_ntt.aln`](../lib/crypto_mlkem_ntt.aln) all 5 roots, [`lib/crypto_aes_ct.aln`](../lib/crypto_aes_ct.aln) on all 3 targets, [`lib/zstd_fse.aln`](../lib/zstd_fse.aln), `K1..K4` incl. `--wasm-compact` and `export-c`, and 70-function scaling) verifying exact byte parity and runtime output equality across x86-64, AArch64, and Wasm32.
   - [`tests/tv/tv_real_lib_cert_test.aln`](../tests/tv/tv_real_lib_cert_test.aln): Live-certifies 4 real stdlib modules imported under `--lib-dir lib` ([`lib/webp_riff_geom.aln`](../lib/webp_riff_geom.aln), [`lib/db_mobile/segment.aln`](../lib/db_mobile/segment.aln), [`lib/crypto_mlkem_ntt.aln`](../lib/crypto_mlkem_ntt.aln), [`lib/crypto_mldsa_ntt.aln`](../lib/crypto_mldsa_ntt.aln)) across 10 x86-64 (`-O1`/`-O2`) and AArch64 (`-O2`) `--lib --out-obj` builds with Lean 4.36.0 replay, 6 live host `cc` C-ABI runs, and 2 single-byte tamper kills.
-  - [`tests/tv/tv_lib_obj_f64_gt6_test.aln`](../tests/tv/tv_lib_obj_f64_gt6_test.aln): End-to-end mixed-width (`i32`/`u32`/`i64`) and boxed `f64` selection x86-64 `--lib --out-obj` certifications with Lean 4.36.0 replay (emitting manifest-pinned `ExportAbiSig` and `requireFullExportSigs` commitments), TCB symbolic leaf-clone validation for `f64` and `7..10`-arg wide wrappers, `41/41` live `E18` matched `.o` + GAS binder tamper kills (including callee-saved `rbx` leaf-entry clobber, unproven & duplicate slow-path overflow, `i64` `movsxd` truncation, CFG self-loop, unscaled raw-param `cmp`, fast-clone `BYTE PTR gs:[224]` store, `gs_rest` slot redirect/skip/stale-`r10`, skipped `sysv_exit` teardown, Phase-2 bracketed & bracketless-segment memory-RHS `cmp`, Phase-0 out-of-frame `movq`, catch-reg swap, inverted `host_gs` & return-tag branches, wrong range-cmp register, wild memory load, 32-bit flag backdoor, return-address hijack & `[rsp]` / `[rbp + 208]` overwrite, callee-saved pop swap, `[rsp + 216]` / `[rbp - 0xc0]` / `[rbp - 72]` stack-depth aliasing, overlapping/wild stack stores, inverted lifecycle gate / slow-enter protocol, and `BYTE PTR gs:[200]` width tamper), `3/3` standalone `exportSigs` certificate tamper kills (`M24c..M24e`, incl. trailing `|>` pipeline override), `6/6` fail-closed rejections (float arithmetic, wide-arity Stage-2, `E18f` AArch64), and live `cc` C-ABI runs (including IEEE-754 `-0.0` and NaN payload bit-pattern preservation).
+  - [`tests/tv/tv_lib_obj_f64_gt6_test.aln`](../tests/tv/tv_lib_obj_f64_gt6_test.aln): End-to-end cross-target
+    (`10/10`: `5` x86-64 + `5` AArch64) `--lib --out-obj` certifications with Lean 4.36.0 replay covering
+    mixed-width (`i32`/`u32`/`i64`, `-O2`/`-O1`), boxed `f64` selection (`-O2`), and wide-arity (`7..10`
+    stack-arg C-ABI, `-O2`/`-O1`, backed by Lean Stage-2 `.loadTcParam`/`.clearTcArgc` and manifest-pinned
+    `ExportAbiSig`/`requireFullExportSigs`), `41/41` live x86-64 `E18` matched `.o` + GAS binder tamper
+    kills, `67/67` AArch64 `E19` kills (`24` live matched `.o` word + `code-ir` binder tampers + `43` direct
+    TCB regression kills via [`tests/tv/tv_a64_abi_exploit_driver.aln`](../tests/tv/tv_a64_abi_exploit_driver.aln):
+    `f64` arg swap, return zeroing, wrong & `2^64`-congruent `f64` `:on-error`, SP-vs-XZR leak, `d8`/`x18`/`x19`
+    callee-saved and platform-reg clobbers, inverted leaf gate & `rt_leaf_slow_enter`, `u32` mask & mixed constant
+    tampers, missing/unproven/duplicate/unframed overflow calls, narrow-param i64-check & `'bias`/`'hi` conflation
+    rejection, `oss_wide10` stack-arg & TC slot/argc tampers, wrong TC/LR/GC-count/`x19..x22` root-init/`x27`
+    rewind/`TC[200]` lifetime/`x9`/`rslot` trampoline mutations, epilogue `x18`/misaligned-SP OOB checks,
+    synthetic `"__fent"` label-aliasing rejection, non-fixnum `nil=7`/mixed-`ite` integer return rejection on both
+    symbolic and structural paths, structural fast-clone tailcall/loop-escape/`raw61`/RMW-`movk`/
+    no-`ret`/incoming-NZCV-`csel`/`ldar-x`/`d8` rejection, callee-saved restore & catch-helper swaps, wild
+    Phase-1 `ldr-x`, physical-label cycle rejection, budget-exceeded & 64-bit bitmask/flag guards, and
+    duplicate-label rejection), `3/3`
+    standalone `exportSigs` certificate tamper kills (`M24c..M24e`), `3/3` fail-closed rejections (x86-64 &
+    AArch64 float arithmetic + x86-64 `-O1` boxed `f64`), and `5/5` live x86-64 `cc` C-ABI runs (including
+    IEEE-754 `-0.0`, NaN payload bit-pattern preservation, and 7..10 stack args).
   - [`tests/tv/tv_cross_target_lib_test.aln`](../tests/tv/tv_cross_target_lib_test.aln): Cross-target 3-architecture `--lib --out-obj` parity over [`tests/tv/oss_cross_target_lib.aln`](../tests/tv/oss_cross_target_lib.aln) and [`tests/tv/oss_pure_leaf_lib.aln`](../tests/tv/oss_pure_leaf_lib.aln) (`15/15` full-scope + `3/3` partial-scope `4/5`-export Wasm32 `-O2` certifications excluding `oss_classify_tier`, `1,008` live Node-vs-`cc` bit-exact runtime parity checks across `168` vectors, positive control + `11/11` Wasm32 binary tamper kills).
 
 ---
