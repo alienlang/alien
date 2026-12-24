@@ -960,7 +960,7 @@
 (def- apgo-starts-dash ((s str)) -> bool
   (and (fx> (len s) 0) (fx= (at s 0) 45)))
 
-;; Map singleton value-taking CLI flags to their option map key, or nil if not a singleton value flag.
+;; Map value-taking CLI flags to their option map key.
 (def- apgo-val-flag-key ((a str)) -> any
   (cond
     ((equal a "--out") "out")
@@ -982,11 +982,12 @@
     ((equal a "--approx-merge") "approx")
     (t nil)))
 
-;; Store a singleton value flag into option map o, rejecting duplicates and empty values.
-(def- apgo-put-singleton ((o (map str any)) (flg str) (key str) (val str)) -> (r/Result (map str any) str)
+;; Both value spellings accumulate library arguments in reverse and reject duplicate singletons.
+(def- apgo-put-value ((o (map str any)) (flg str) (key str) (val str)) -> (r/Result (map str any) str)
   (cond
-    ((has o key) (r/Err (cat "duplicate " flg " flag")))
     ((fx= (len val) 0) (r/Err (cat "empty value for " flg)))
+    ((equal key "lib-dir") (r/Ok (put o key (cons val (cons flg (get o key))))))
+    ((has o key) (r/Err (cat "duplicate " flg " flag")))
     (t (r/Ok (put o key val)))))
 
 ;; Parse CLI arguments into an option map, rejecting duplicate singletons and option-like space-form values.
@@ -1006,7 +1007,7 @@
               (if (fx= (len val) 0) (r/Err "empty value for --in")
                 (apgo-parse-cli r (put o "ins" (cons val (or (get o "ins") nil))))))
              ((stringp sk)
-              (match (apgo-put-singleton o flg sk val)
+              (match (apgo-put-value o flg sk val)
                 ((r/Err e) (r/Err e))
                 ((r/Ok o1) (apgo-parse-cli r o1))))
              (t (r/Err (cat "unknown or invalid option: " a))))))
@@ -1023,12 +1024,12 @@
            (cond
              ((stringp sk)
               (cond
-                ((has o sk) (r/Err (cat "duplicate " a " flag")))
                 ((null r) (r/Err (cat "missing value for " a)))
-                ((fx= (len (car r)) 0) (r/Err (cat "empty value for " a)))
                 ((apgo-starts-dash (car r))
                  (r/Err (cat a " requires a value not starting with '-' (use " a "=<value> for leading '-')")))
-                (t (apgo-parse-cli (cdr r) (put o sk (car r))))))
+                (t (match (apgo-put-value o a sk (car r))
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok o1) (apgo-parse-cli (cdr r) o1))))))
              ((stringp bk)
               (if (has o bk) (r/Err (cat "duplicate " a " flag"))
                 (apgo-parse-cli r (put o bk t))))
@@ -1045,7 +1046,7 @@
        (apgo-die "--emit-marks requires --target <x64-m4b|a64|wasm32> --out <marks.alnpgo>"))
       (t
        (let* ((c0 (list (apgo-find-alien) (cat "--pgo-emit-marks=" out) "--pgo-anchor" tgt "--file" src))
-              (c1 (if (stringp ld) (append c0 (list "--lib-dir" ld)) c0))
+              (c1 (append c0 (reverse ld)))
               (c2 (if (stringp pp) (append c1 (list (cat "--pgo-profile=" pp))) c1))
               (c3 (if (stringp comp) (append c2 (list "--compiler" comp)) c2))
               (c4 (if (get o "no-macro-cache") (append c3 (list "--no-macro-cache")) c3))
@@ -1142,7 +1143,7 @@
          ((get o "help")
           (progn
             (print "Usage: alien-pgo-profile.aln [--in <p>]... [--bin <elf>] [--merge] [--allow-mixed-units] [--approx-merge] --out <o>")
-            (print "       alien-pgo-profile.aln --emit-marks <src.aln> --target <x64-m4b|a64|wasm32> [--lib-dir <d>] [--pgo-profile <p>] --out <o>")
+            (print "       alien-pgo-profile.aln --emit-marks <src.aln> --target <x64-m4b|a64|wasm32> [--lib-dir <d>]... [--pgo-profile <p>] --out <o>")
             (print "       alien-pgo-profile.aln --validate <file.alnpgo>")
             0))
          ((stringp (get o "validate"))

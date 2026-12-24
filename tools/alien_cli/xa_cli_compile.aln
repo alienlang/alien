@@ -1535,14 +1535,7 @@
                   (t
                    (let ((o2 (cdr onr)))
                      (if (get o2 "check-only")
-                       (progn
-                         (if (and (get o2 "json") (stringp (get o2 "_on-json")))
-                           (let ((src (or (get o2 "orig-file") (get o2 "orig-manifest") (get o2 "file") (get o2 "manifest") ""))
-                                 (ms (xac-format-ms (- (sys-time-ns) t0))))
-                             (print (cat "{\"ok\":true,\"stage\":\"check\",\"file\":" (xac-json-str src)
-                                         ",\"opt_notes\":" (get o2 "_on-json") ",\"ms\":" ms "}")))
-                           nil)
-                         0)
+                       (if (and (get o2 "json") (stringp (get o2 "_on-json"))) (xac-emit-check-ok o2 t0) 0)
                        (xac-finish-build-sized o2 bin-path bname err t0 emit-ok (nth 0 st))))))))))))))
 
 ;; Compile an Alien source or manifest to an x86-64 ELF64 binary under the `x86-64` backend label.
@@ -2151,7 +2144,7 @@
                (progn
                  (xac-forward-io out err)
                  (xac-err "compiler produced no object output"))))
-            ((not (null out-obj))
+            ((or (not (null out-obj)) (xac-lib-check-p opts))
              (let ((onr (xac-on-post-compile opts1 (xac-on-expected-route opts1 "obj") nil t0)))
                (cond
                  ((eq (car onr) 'gate)
@@ -2162,6 +2155,9 @@
                   (xac-on-cleanup-sidecars opts1)
                   (xac-rm-temp-dir tmp-dir)
                   (xac-err-opts opts1 "opt-notes" (cdr onr) 1 t0))
+                 ((xac-lib-check-p opts)
+                  (xac-rm-temp-dir tmp-dir)
+                  (xac-emit-check-ok (cdr onr) t0))
                  (t
                   (let ((pub-ok (sys-rename staged-obj out-obj)))
                     (xac-rm-temp-dir tmp-dir)
@@ -2311,20 +2307,8 @@
            (xac-err-opts opts "compile" perr 1 t0))
           ((xac-alien-s-compile-p opts)
            (xac-dispatch-freestanding opts self-dir t0))
-          ((and (xac-alienos-target-p opts) (get opts "check-only"))
-           (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-             ((tmp-dir (xac-mktemp-dir "xa_cli_aos_chk")))
-             (let* ((tmp-obj (xac-path-join tmp-dir "check.o"))
-                    (c-opts (put (put opts "lib" t) "out-obj" tmp-obj))
-                    (res (xa-try (lambda () (xac-do-compile-obj c-opts compiler t0)))))
-               (xac-rm-temp-dir tmp-dir)
-               (if (not (and (vecp res) (eq (at res 0) 'ok)))
-                 (error (if (and (vecp res) (fx>= (len res) 2)) (at res 1) "compile failed"))
-                 (let ((rc (at res 1)))
-                   (if (and (fx= rc 0) (not (and (get opts "json") (xac-on-active-p opts))))
-                     (xac-emit-check-ok opts t0) rc))))))
           ((xac-obj-mode-p opts)
-           (xac-do-compile-obj opts compiler t0))
+           (xac-do-compile-obj (if (xac-lib-check-p opts) (put opts "lib" t) opts) compiler t0))
           (t
            (let* ((destination (get opts "bin"))
                  ;; An explicit XAO destination is published by the linker, including
@@ -2392,10 +2376,10 @@
         (ms (xac-format-ms (- (sys-time-ns) t0))))
     (progn
       (if (get opts "json")
-        (let ((wjson (get opts "warn-json")))
-          (if (stringp wjson)
-            (print (cat "{\"ok\":true,\"stage\":\"check\",\"file\":" (xac-json-str src) ",\"warnings\":" wjson ",\"ms\":" ms "}"))
-            (print (cat "{\"ok\":true,\"stage\":\"check\",\"file\":" (xac-json-str src) ",\"ms\":" ms "}"))))
+        (let ((wjson (get opts "warn-json")) (notes (get opts "_on-json")))
+          (print (cat "{\"ok\":true,\"stage\":\"check\",\"file\":" (xac-json-str src)
+                      (if (stringp wjson) (cat ",\"warnings\":" wjson) "")
+                      (if (stringp notes) (cat ",\"opt_notes\":" notes) "") ",\"ms\":" ms "}")))
         (print (cat "Checked " src " (no errors, no artifact) in " ms " ms")))
       0)))
 

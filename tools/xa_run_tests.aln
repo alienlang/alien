@@ -1882,8 +1882,7 @@
 
 ;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 (def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
-  (append
-    (xrt-wave1-dwarf-jobs repo need-cd env-s)
+  (append (xrt-wave1-dwarf-jobs repo need-cd env-s)
     (list
       (xrt-cmd-job "alien-runner summary-selftest" "" (list self-exe "summary-selftest")
         (list (cons "PATH" script-path) (cons "ALIEN_TEST_JOBS" nil)) wd nil)
@@ -1891,6 +1890,7 @@
       (xrt-mk-job 'dup-defs "no-duplicate-toplevel-defs" "" repo)
       (xrt-cmd-job "cli-flag-handling" "" (xrt-aln-script repo "tests/tooling/t2_cli_flags.aln" nil) env-s wd nil)
       (xrt-cmd-job "lib-dir-search-order" "" (xrt-aln-script repo "tests/tooling/lib_dir_search_test.aln" nil) env-s wd nil)
+      (xrt-cmd-job "cli-libdir-checkonly" "" (xrt-aln-script repo "tests/multi_target/cli_libdir_checkonly_test.aln" nil) env-s wd nil)
       (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap" "" (vec repo need-cd script-path "wire" "x86-64"))
       (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap (aarch64)" "" (vec repo need-cd script-path "wire" "aarch64"))
       (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth" "" (vec repo need-cd script-path "auth" "x86-64"))

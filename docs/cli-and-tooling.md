@@ -1801,7 +1801,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--no-typecheck`:** Skip offline static type checking and type-inference rounds for fast scripting/JIT iteration (see [`--no-typecheck` Reference](#--no-typecheck-reference--compatibility)).
 - **`--check-only`:**
   - Run all compile checks on `--file` / `--aln-manifest` (reader, macros, name/arity, static types, `--strict-types`, `!T`, `--caps`, codegen) into a temp directory and discard the artifact without running it.
-  - Prints `Checked <file> (no errors, no artifact) in <ms> ms` (or JSON `stage: "check"`); rejected with `--bin`/`--out-elf`, `--out-obj`, `--link-*`, `--run`, `--acr`, `--lib`, `--strict-c-abi`, `--a64-lse`/`--no-a64-lse`, `--a64-dotprod`/`--no-a64-dotprod`, `--assemble`, and non-compile modes.
+  - Use `--check-only --lib` to validate `export-c` declarations without a program entrypoint. The driver checks the selected target's library object (including `--target wasm32-web`) and discards it.
+  - Prints `Checked <file> (no errors, no artifact) in <ms> ms` (or JSON `stage: "check"`); rejected with `--bin`/`--out-elf`, `--out-obj`, `--link-*`, `--emit-header`, `--emit-modulemap`, `--run`, `--acr`, `--strict-c-abi`, `--a64-lse`/`--no-a64-lse`, `--a64-dotprod`/`--no-a64-dotprod`, `--assemble`, and non-compile modes.
 - **`--strict-types`:** Require explicit type annotations on all top-level user defs and forbid implicit/explicit `any`, bare containers/generics, and unconstrained untyped lambdas (see [`--strict-types` Reference](#--strict-types-reference--compatibility)).
 - **`--opt`:** Run proof-carrying E-Graph AST optimizer (`alien-opt`) before compile or verify.
 - **`--opt-laws <path>`:** Custom agent rewrite laws file for `--opt` (disallowed with `--verify` / `--verify-native`).
@@ -1854,7 +1855,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--max-bytes <N>`:** Sandbox heap limit in bytes (defaults: `--eval-fast` `1048576`, `--sandbox`/`--safe-jit` `4194304`).
 - **`--max-steps <N>`:** Sandbox fuel/step limit (default: `1000000`).
 - **`--timeout-ms <N>`:** Wall-clock timeout in milliseconds for `--safe-jit` (default: `5000`).
-- **`--lib-dir <dir>`:** Additional trusted search root for `(import ...)` modules. Repeatable.
+- **`--lib-dir <dir>` or `--lib-dir=<dir>`:** Additional trusted search root for `(import ...)` modules. Repeatable; both spellings can be mixed.
+  - **`--verify-compile`:** accepts only the space-separated `--lib-dir <dir>` spelling; `--lib-dir=<dir>` is rejected.
   - **Search order:** the entry file's directory first, then each `--lib-dir` root from left to right. The first match wins.
   - **Repeated roots:** the same root (ignoring trailing slashes) counts once, at its first position. Roots are compared as written, so `a` and `./a` count as two.
   - **Missing module:** the error names the entry directory and every searched root in order.
