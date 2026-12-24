@@ -845,9 +845,9 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       [`4.56x` C / `6.14x` Rust], all 18 arms `med/min <= 1.050`), `plasma_mhd` (`3/3 #1`, CPU 22, `3.22x`
       suite geomean: `brio` `2.46` [`4.54x` Rust / `5.52x` C], `vay` `8.57` [`4.03x` C / `4.17x` Rust],
       `disp` `1.72 ms` [`1.82x` C / `2.15x` Rust], all 18 arms `med/min <= 1.031`), `textfmt` (`4/4 #1`, CPU
-      6, 7 reps, C sanitizer runtime unavailable on host [skipped], `1.26x` wall / `1.76x` op suite geomean:
-      `yaml` `8.21` [`1.23x` C wall / `1.40x` op], `toml` `8.16` [`1.45x` C wall / `2.11x` op], `xml` `9.91`
-      [`1.20x` C wall / `1.56x` op], `markdown` `6.88 ms` [`1.19x` Rust wall / `2.10x` op]), `pelec_motor`
+      14, 7 reps, C sanitizer runtime unavailable on host [skipped], `1.40x` wall / `1.95x` op suite geomean:
+      `yaml` `7.45` [`1.41x` C wall / `1.74x` op], `toml` `7.46` [`1.57x` C wall / `2.11x` op], `xml` `8.86`
+      [`1.34x` C wall / `1.78x` op], `markdown` `6.47 ms` [`1.27x` Rust wall / `2.21x` op]), `pelec_motor`
       (`3/3 #1`, CPU 66, `3.43x` suite geomean: converter `25.06` [`4.73x` Rust / `5.90x` C], inverter
       `2.63` [`1.24x` C / `1.39x` Rust], IPMSM `8.93` [`6.89x` C / `6.97x` Rust], all 18 arms
       `med/min <= 1.065`), `nurbs` (`3/3 #1`, CPU 66, `2.41x` suite geomean: `surface_grid` `5.49` [`1.69x`

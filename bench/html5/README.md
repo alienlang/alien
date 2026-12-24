@@ -23,25 +23,25 @@ PATH="$PWD/build:$PATH" ./bench/html5/run.aln /tmp/html5-bench [cpu] [rounds]
 
 ## Measured results
 
-[Median times](results.json) over nine interleaved rounds on CPU 1 (GCC 15.2.1 `-O3`, Go 1.27.4, Node v24.19.0, Python 3.12.16; symmetric THP policy; exact SHA-256 parity across all five arms). The one-minute host load average ran from 29.25 down to 25.83 on a 166-CPU host. C sanitizer runtimes (`libasan`/`libclang_rt.asan`) were unavailable on the measurement host (`c_sanitizers: skip` recorded in `results.json`; all timed rival baselines ran 100%).
+[Median times](results.json) over nine interleaved rounds on CPU 100 (GCC 15.2.1 `-O3`, Go 1.27.4, Node v24.19.0, Python 3.12.15; symmetric THP policy; exact SHA-256 parity across all five arms). The one-minute host load average ran from 25.47 down to 22.17 on a 166-CPU host. C sanitizer runtimes (`libasan`/`libclang_rt.asan`) were unavailable on the measurement host (`c_sanitizers: skip` recorded in `results.json`; all timed rival baselines ran 100%). All arms have `med/min <= 1.095` except Alien `query` (`1.162`, `37.379 ms` median / `32.154 ms` min; Alien's 9 `query` samples span `32.154..93.797 ms` with `8/9` faster than every C sample [`min 93.240 ms`, `max 170.855 ms`]). Note that absolute millisecond deltas vs the prior CPU-1 run reflect the CPU/host shift as well as Pass-5 changes, so interleaved per-round ratios are the fair cross-run comparison.
 
-Alien sweeps **3/3 (`100%`) `#1`** (`1.655x` geometric mean vs best native / C, compared with `1.681x` prior), with `parse` flipping from `0.86x` to **1.11x `#1`** against GCC 15.2.1 `-O3` (`6.825 ms` vs `7.561 ms`).
+Alien sweeps **3/3 (`100%`) `#1`** (**2.012x** geometric mean vs best native / C, up from `1.655x`; Go `4.664x` up from `3.983x`, Node `12.264x` up from `10.162x`, Python `124.271x` up from `109.780x`), led by `query` jumping from `1.646x` to **2.582x `#1`** against GCC 15.2.1 `-O3` (`37.379 ms` vs `96.522 ms`). Per-workload Python ratios on `parse` (`117.357x -> 102.260x`, `-12.9%`) and `sanitize` (`149.599x -> 133.923x`, `-10.5%`) dipped with the CPU-100 / Python `3.12.16 -> 3.12.15` shift while `query` rose `75.359x -> 140.135x`.
 
-- **`parse`** (`#1` overall; `1.11x` vs C):
-  - Alien: 6.825 ms
-  - C: 7.561 ms
-  - Go: 20.544 ms
-  - Node: 74.219 ms
-  - Python: 800.960 ms
-- **`query`** (`#1` overall; `1.65x` vs C):
-  - Alien: 95.778 ms
-  - C: 157.636 ms
-  - Go: 443.471 ms
-  - Node: 416.837 ms
-  - Python: 7,217.722 ms
-- **`sanitize`** (`#1` overall; `2.49x` vs C):
-  - Alien: 6.692 ms
-  - C: 16.630 ms
-  - Go: 30.345 ms
-  - Node: 148.372 ms
-  - Python: 1,001.114 ms
+- **`parse`** (`#1` overall; **1.148x** vs C, up from `1.108x`; `med/min 1.079` Alien / `1.024` C):
+  - Alien: 5.459 ms
+  - C: 6.268 ms
+  - Go: 18.665 ms
+  - Node: 58.065 ms
+  - Python: 558.236 ms
+- **`query`** (`#1` overall; **2.582x** vs C, up from `1.646x`; `med/min 1.162` Alien / `1.035` C):
+  - Alien: 37.379 ms
+  - C: 96.522 ms
+  - Go: 223.607 ms
+  - Node: 285.068 ms
+  - Python: 5,238.088 ms
+- **`sanitize`** (`#1` overall; **2.746x** vs C, up from `2.485x`; `med/min 1.023` Alien / `1.009` C):
+  - Alien: 5.176 ms
+  - C: 14.214 ms
+  - Go: 25.671 ms
+  - Node: 117.689 ms
+  - Python: 693.185 ms
