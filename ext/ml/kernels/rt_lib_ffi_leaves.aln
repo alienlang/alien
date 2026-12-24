@@ -1,0 +1,641 @@
+;;; ext/ml/kernels/rt_lib_ffi_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/alien_ml_rt_lib.c.
+;;;
+;;; Ports pure FFI production logic out of ext/ml/alien_ml_rt_lib.c into 16 GLOBAL HIDDEN
+;;; freestanding Typed Alien-S leaves (0 UND, 0 relocs, --strict-unpriv, standalone), including
+;;; internal response/handle parsing, protocol request formatting, and context slot lookup:
+;;;   - Error-code status & backend classification (code_status, backend_kind)
+;;;   - SHM verb classification, internal OK/ERR response parser, and strict one-pass handle-list parser
+;;;   - Protocol request encoders (KV_POOL_APPLY / PAGED_ATTN, QGEMM)
+;;;   - Non-trapping TensorView population, full DLPack export planner, async DMA policy planner,
+;;;     unified plan/multi-I/O argument validator, and CG reuse-output metadata validator
+;;;   - Context registry lookup + create pre-checks and pinned host cleanup/lookup bookkeeping.
+;;; Bulk RPC framing stays on libc memcpy/memchr in C (zero throughput regression); dtype sizes and
+;;; env u64 parsing reuse rt_common_leaves.aln (cmn_as_dtype_size / cmn_as_parse_u64) via C callers.
+
+;; Shared flat C-ABI struct layouts (pinned with _Static_assert in ext/ml/alien_ml_rt_lib.c).
+(def xa-c7a-layout-src ()
+  '(
+    ;; Tracked pinned host allocation entry matching C FfiPinnedEntry (24 bytes).
+    (struct-layout C7aPinnedEntry
+      (ptr u64)
+      (sid u64)
+      (is_cu_host u8)
+      (orphaned u8)
+      (pad0 u16)
+      (pad1 u32))
+
+    ;; Per-context in-process runtime slot matching C FfiCtxSlot (72 bytes).
+    (struct-layout C7aCtxSlot
+      (in_use u8)
+      (is_singleton u8)
+      (closed u8)
+      (pad0 u8)
+      (pad1 u32)
+      (session_id u64)
+      (handle u64)
+      (st u64)
+      (line u64)
+      (line_cap u64)
+      (req u64)
+      (resp u64)
+      (dw u64))
+
+    ;; Validated tensor view matching C RtFfiTensorView (64 bytes).
+    (struct-layout C7aTensorView
+      (data u64)
+      (dev_ptr u64)
+      (handle u64)
+      (numel i64)
+      (nbytes u64)
+      (dtype u32)
+      (elem_bytes u32)
+      (device_type u32)
+      (device_id u32)
+      (read_only u32)
+      (reserved u32))
+
+    ;; Parsed internal OK/ERR response span matching C C7aRespInfo (16 bytes).
+    (struct-layout C7aRespInfo
+      (trimmed_len i64)
+      (payload_off i64))
+
+    ;; Validated DLPack export descriptor template matching C C7aDlpackOut (120 bytes:
+    ;; embedded 48-byte RtDLTensor, dims[8] at +48, prod at +112).
+    (struct-layout C7aDlpackOut
+      (data u64)
+      (dev_type u32)
+      (dev_id u32)
+      (ndim u32)
+      (dl_code u8)
+      (dl_bits u8)
+      (dl_lanes u16)
+      (shape_ptr u64)
+      (strides_ptr u64)
+      (byte_offset u64)
+      (d0 i64) (d1 i64) (d2 i64) (d3 i64)
+      (d4 i64) (d5 i64) (d6 i64) (d7 i64)
+      (prod i64))))
+
+;; Private shared helpers plus status-code and backend classifiers.
+(def xa-c7a-core-src ()
+  '(
+    ;; @fs-helpers: c7a_ parse_u64_span fmt_u64_at
+
+    ;; Returns 1 iff slice has negative length or non-empty NULL base pointer.
+    (def- c7a_bad_sl ((s (slice u8))) -> i64
+      (if (or (< (len s) 0) (and (> (len s) 0) (slice-null? s))) (return 1))
+      (return 0))
+
+    ;; Matches daemon error code span s[off..off+n) to RT_FFI_E_* status (is_gpu != 0 enables GPU codes).
+    (def- c7a_match_code_span ((s (slice u8)) (off i64) (n i64) (is_gpu i64)) -> i64
+      (if (and (= n 20)
+               (= (load-u64 s off) 6004218952598835781)
+               (= (load-u64 s (+ off 8)) 6001415185062842185)
+               (= (load-u32 s (+ off 16)) 1145392719))
+        (return -10))
+      (if (and (= n 16)
+               (= (load-u64 s off) 5494765737426965061)
+               (= (load-u64 s (+ off 8)) 4993441189740437317))
+        (return -7))
+      (if (and (= n 7)
+               (= (load-u32 s off) 1599230533)
+               (= (load-u16 s (+ off 4)) 20303)
+               (= (at s (+ off 6)) 77))
+        (return -6))
+      (if (!= is_gpu 0)
+        (progn
+          (if (and (= n 15)
+                   (= (load-u64 s off) 4708036537501241925)
+                   (= (load-u32 s (+ off 8)) 1598310732)
+                   (= (load-u16 s (+ off 12)) 21057)
+                   (= (at s (+ off 14)) 71))
+            (return -1))
+          (if (or (and (= n 15)
+                       (= (load-u64 s off) 6148344044869276229)
+                       (= (load-u32 s (+ off 8)) 1380929616)
+                       (= (load-u16 s (+ off 12)) 17748)
+                       (= (at s (+ off 14)) 68))
+                  (and (= n 11)
+                       (= (load-u64 s off) 6075427654940643909)
+                       (= (load-u16 s (+ off 8)) 21077)
+                       (= (at s (+ off 10)) 69)))
+            (return -9))
+          (if (and (= n 8) (= (load-u64 s off) 4702977658732040773))
+            (return -11))))
+      (return -5))
+
+    ;; Appends " <u64>" (is_signed=0) or " <i64>" (is_signed!=0, INT64_MIN-safe) into dst[pos..len-1).
+    ;; Returns new pos or -1 on overflow.
+    (def- c7a_append_sp_num ((dst (slice u8 mut)) (pos i64) (v i64) (is_signed i64)) -> i64
+      (let ((neg i64 (if (and (!= is_signed 0) (< v 0)) 1 0)))
+        (if (or (< pos 0) (> (+ pos (+ 22 neg)) (len dst))) (return -1))
+        (if (and (= neg 0) (u< v 10))
+          (progn
+            (put-u16! dst pos (bit-and (bit-or 32 (shl (+ 48 v) 8)) 65535))
+            (return (+ pos 2))))
+        (put-u8! dst pos 32)
+        (let ((start i64 (+ pos 1)) (cur i64 v))
+          (if (!= neg 0)
+            (progn
+              (put-u8! dst start 45)
+              (set! start (+ start 1))
+              (set! cur (- 0 v))))
+          (let ((cnt i64 (call-leaf c7a_fmt_u64_at dst start cur)))
+            (if (<= cnt 0) (return -1))
+            (return (+ start cnt))))))
+
+    ;; Maps daemon error code string to RT_FFI_E_* status (is_gpu=0 -> legacy RPC; is_gpu!=0 -> GPU/CGraph).
+    (def c7a_ffi_code_status ((code (slice u8)) (is_gpu i64)) -> i64
+      (if (or (!= (call-leaf c7a_bad_sl code) 0) (= (len code) 0)) (return -5))
+      (return (call-leaf c7a_match_code_span code 0 (len code) is_gpu)))
+
+    ;; Classifies backend string: "auto"->0, "cpu"->1, "cuda"->2, "vulkan"->3, invalid->-1.
+    (def c7a_ffi_backend_kind ((be (slice u8))) -> i64
+      (if (!= (call-leaf c7a_bad_sl be) 0) (return -1))
+      (let ((n i64 (len be)))
+        (if (and (= n 4) (= (load-u32 be 0) 1869903201)) (return 0))
+        (if (and (= n 3) (= (load-u16 be 0) 28771) (= (at be 2) 117)) (return 1))
+        (if (and (= n 4) (= (load-u32 be 0) 1633973603)) (return 2))
+        (if (and (= n 6) (= (load-u32 be 0) 1802270070) (= (load-u16 be 4) 28257)) (return 3))
+        (return -1)))))
+
+;; Parsers: SHM verb classifier, internal OK/ERR response parser, and space-separated handle list parser.
+(def xa-c7a-parse-src ()
+  '(
+    ;; Match rt_verb_bytes_ok after the known SHM_ prefix. Malformed verbs must reach handle_line
+    ;; for ERR_PARSE, not get intercepted as unsupported in-process transport operations.
+    (def- c7a_shm_verb_ok ((line (slice u8)) (start i64)) -> i64
+      (let ((p i64 (+ start 4)))
+        (while (< p (len line))
+          (let ((c i64 (at line p)))
+            (if (or (= c 32) (= c 9)) (break))
+            (if (or (>= (- p start) 64) (and (u> (- c 65) 25) (u> (- c 48) 9) (!= c 95))) (return 0)))
+          (set! p (+ p 1)))
+        (return (if (= (at line (- p 1)) 95) 0 1))))
+
+    ;; Classifies "V1 <id> SHM_*": 0=NOT_SHM, 1=SHM_VERB (writes req_id), 2=SHM_BAD_ID, -1=hostile slice.
+    (def c7a_ffi_shm_verb_kind ((line (slice u8)) (out_req_id (slice u8 mut))) -> i64
+      (let ((n i64 (len line)))
+        (if (or (< n 0) (and (> n 0) (slice-null? line)) (slice-null? out_req_id) (< (len out_req_id) 8))
+          (return -1))
+        (let ((p i64 0))
+          (if (and (> n 0) (or (= (at line 0) 32) (= (at line 0) 9)))
+            (while (and (< p n) (or (= (at line p) 32) (= (at line p) 9))) (set! p (+ p 1))))
+          (if (or (> (+ p 3) n) (!= (load-u16 line p) 12630)) (return 0))
+          (set! p (+ p 2))
+          (let ((c2 i64 (at line p)))
+            (if (and (!= c2 32) (!= c2 9)) (return 0)))
+          (set! p (+ p 1))
+          (while (and (< p n) (or (= (at line p) 32) (= (at line p) 9))) (set! p (+ p 1)))
+          (if (>= p n) (return 0))
+          (let ((t1_off i64 p))
+            (while (and (< p n) (!= (at line p) 32) (!= (at line p) 9)) (set! p (+ p 1)))
+            (let ((t1_len i64 (- p t1_off)))
+              (while (and (< p n) (or (= (at line p) 32) (= (at line p) 9))) (set! p (+ p 1)))
+              (if (or (< (- n p) 4) (!= (load-u32 line p) 1598900307) (= (call-leaf c7a_shm_verb_ok line p) 0))
+                (return 0))
+              (if (= (call-leaf c7a_parse_u64_span line t1_off t1_len out_req_id) 1)
+                (return 1)
+                (return 2)))))))
+
+    ;; Parses internal daemon reply "OK <id> <payload>" or "ERR <id> <op> <code> <msg>".
+    ;; Writes C7aRespInfo (trimmed_len, payload_off; payload_off=-1 on unexpected format).
+    ;; Returns RT_FFI_OK (0) or negative RT_FFI_E_* status.
+    (def c7a_ffi_parse_internal_resp ((resp (slice u8)) (out_info (slice u8 mut))) -> i64
+      (let ((n0 i64 (len resp)))
+        (if (or (< n0 0) (and (> n0 0) (slice-null? resp))
+                (slice-null? out_info)
+                (< (len out_info) (sizeof C7aRespInfo)))
+          (return -1))
+        (let ((n i64 (if (and (> n0 0) (= (at resp (- n0 1)) 10)) (- n0 1) n0)))
+          (field-put! C7aRespInfo trimmed_len out_info 0 n)
+          (if (and (>= n 3) (= (load-u16 resp 0) 19279) (= (at resp 2) 32))
+            (let ((p i64 3))
+              (while (and (< p n) (u<= (- (at resp p) 48) 9))
+                (set! p (+ p 1)))
+              (while (and (< p n) (= (at resp p) 32))
+                (set! p (+ p 1)))
+              (field-put! C7aRespInfo payload_off out_info 0 p)
+              (return 0)))
+          (if (and (>= n 4) (= (load-u32 resp 0) 542265925))
+            (let ((p i64 4) (sk i64 0))
+              (while (< sk 2)
+                (while (and (< p n) (!= (at resp p) 32))
+                  (set! p (+ p 1)))
+                (while (and (< p n) (= (at resp p) 32))
+                  (set! p (+ p 1)))
+                (set! sk (+ sk 1)))
+              (let ((ce i64 p))
+                (while (and (< ce n) (!= (at resp ce) 32))
+                  (set! ce (+ ce 1)))
+                (field-put! C7aRespInfo payload_off out_info 0 p)
+                (return (call-leaf c7a_match_code_span resp p (- ce p) 0)))))
+          (field-put! C7aRespInfo payload_off out_info 0 -1)
+          (return -5))))
+
+    ;; Parses space-separated decimal u64 handles in one overflow-safe pass into out_hs (cap x u64),
+    ;; writing count to out_n (u64).
+    ;; Returns RT_FFI_OK (0), RT_FFI_E_RPC (-5, malformed/overflow), RT_FFI_E_OVERFLOW (-4), or RT_FFI_E_INVAL (-1).
+    (def c7a_ffi_parse_handles ((payload (slice u8)) (out_hs (slice u8 mut)) (cap i64)
+                                (out_n (slice u8 mut))) -> i64
+      (let ((n i64 (len payload)))
+        (if (or (< n 0) (and (> n 0) (slice-null? payload))
+                (slice-null? out_n) (< (len out_n) 8)
+                (< cap 0) (> cap 288230376151711743))
+          (return -1))
+        (let ((cap8 i64 (shl cap 3)))
+          (if (and (> cap 0) (or (slice-null? out_hs) (< (len out_hs) cap8))) (return -1))
+          (put-u64! out_n 0 0)
+          (let ((p i64 0) (out_off i64 0) (n4 i64 (- n 4)))
+            (while (< p n)
+              (while (and (< p n) (= (at payload p) 32))
+                (set! p (+ p 1)))
+              (if (>= p n) (break))
+              (let ((v i64 0) (got i64 0))
+                (while (and (< got 4) (<= p n4))
+                  (let ((d i64 (bit-xor (load-u32 payload p) 808464432)))
+                    (if (!= (bit-and (bit-or (+ d 101058054) d) 4042322160) 0)
+                      (break))
+                    (let* ((d1 i64 (bit-and (shr (* d 2561) 8) 16711935))
+                           (cv i64 (bit-and (shr (* d1 6553601) 16) 65535)))
+                      (set! v (+ (* v 10000) cv))
+                      (set! p (+ p 4))
+                      (set! got (+ got 1)))))
+                (if (= got 0)
+                  (let ((d0 i64 (- (at payload p) 48)))
+                    (if (u> d0 9)
+                      (progn (put-u64! out_n 0 0) (return -5)))
+                    (set! v d0)
+                    (set! p (+ p 1))))
+                (while (< p n)
+                  (let ((c i64 (at payload p)))
+                    (if (= c 32) (break))
+                    (let ((d i64 (- c 48)))
+                      (if (u> d 9)
+                        (progn (put-u64! out_n 0 0) (return -5)))
+                      (if (u>= v 1844674407370955161)
+                        (if (or (u> v 1844674407370955161) (> d 5))
+                          (progn (put-u64! out_n 0 0) (return -5))))
+                      (set! v (+ (* v 10) d))))
+                  (set! p (+ p 1)))
+                (if (>= out_off cap8)
+                  (progn (put-u64! out_n 0 0) (return -4)))
+                (put-u64! out_hs out_off v)
+                (set! out_off (+ out_off 8))))
+            (put-u64! out_n 0 (shr out_off 3))
+            (return 0)))))))
+
+;; Request encoders for paged attention and quantized matrix products.
+(def xa-c7a-fmt-ops-src ()
+  '(
+    ;; Formats KV_POOL_APPLY (phase=0) or PAGED_ATTN (phase=1) from 9 x u64 hs[] into dst.
+    ;; Returns byte length (excl. NUL) or -1 on invalid/overflow.
+    (def c7a_ffi_fmt_paged_attn ((dst (slice u8 mut)) (hs (slice u8)) (phase i64)
+                                 (num_new_tokens i64) (batch i64) (n_heads i64) (n_kv_heads i64)
+                                 (max_blocks i64) (causal i64) (scale_bits i64)) -> i64
+      (if (or (slice-null? dst) (< (len dst) 20) (slice-null? hs) (< (len hs) 72)) (return -1))
+      (if (= phase 0)
+        (progn
+          (put-u64! dst 0 6869760883235500374)
+          (put-u64! dst 8 5787197398729051984)
+          (put-u16! dst 16 22860)
+          (let ((pos i64 (call-leaf c7a_append_sp_num dst 18 (load-u64 hs 8) 0)))
+            (if (< pos 0) (return -1))
+            (set! pos (call-leaf c7a_append_sp_num dst pos (load-u64 hs 16) 0))
+            (if (or (< pos 0) (> (+ pos 5) (len dst))) (return -1))
+            (put-u32! dst pos 807415840)
+            (set! pos (+ pos 4))
+            (set! pos (call-leaf c7a_append_sp_num dst pos (load-u64 hs 48) 0))
+            (if (< pos 0) (return -1))
+            (set! pos (call-leaf c7a_append_sp_num dst pos (load-u64 hs 56) 0))
+            (if (< pos 0) (return -1))
+            (set! pos (call-leaf c7a_append_sp_num dst pos (load-u64 hs 64) 0))
+            (if (< pos 0) (return -1))
+            (set! pos (call-leaf c7a_append_sp_num dst pos num_new_tokens 1))
+            (if (or (< pos 0) (>= pos (len dst))) (return -1))
+            (put-u8! dst pos 0)
+            (return pos))))
+      (if (!= phase 1) (return -1))
+      (put-u64! dst 0 5134473149389222230)
+      (put-u32! dst 8 1096762437)
+      (put-u16! dst 12 21588)
+      (put-u8! dst 14 78)
+      (let ((pos i64 15) (i i64 0))
+        (while (< i 6)
+          (set! pos (call-leaf c7a_append_sp_num dst pos (load-u64 hs (shl i 3)) 0))
+          (if (< pos 0) (return -1))
+          (set! i (+ i 1)))
+        (set! pos (call-leaf c7a_append_sp_num dst pos batch 1))
+        (if (< pos 0) (return -1))
+        (set! pos (call-leaf c7a_append_sp_num dst pos n_heads 1))
+        (if (< pos 0) (return -1))
+        (set! pos (call-leaf c7a_append_sp_num dst pos n_kv_heads 1))
+        (if (< pos 0) (return -1))
+        (set! pos (call-leaf c7a_append_sp_num dst pos max_blocks 1))
+        (if (or (< pos 0) (> (+ pos 14) (len dst))) (return -1))
+        (put-u16! dst pos (if (!= causal 0) 12576 12320))
+        (set! pos (+ pos 2))
+        (put-u16! dst pos 12320)
+        (put-u8! dst (+ pos 2) 120)
+        (set! pos (+ pos 3))
+        (let ((sh i64 28))
+          (while (>= sh 0)
+            (let ((nib i64 (bit-and (shr scale_bits sh) 15)))
+              (put-u8! dst pos (if (< nib 10) (+ 48 nib) (+ 87 nib))))
+            (set! pos (+ pos 1))
+            (set! sh (- sh 4))))
+        (put-u8! dst pos 0)
+        (return pos)))
+
+    ;; Validates mode (1..32 non-control ASCII bytes) and formats "V1 1 QGEMM <mode> <a> <qw> <s> <m> <n> <k>\0".
+    ;; Returns byte length on ok, -2 on bad mode length, -3 on control byte, -1 on buffer/hostile error.
+    (def c7a_ffi_fmt_qgemm ((dst (slice u8 mut)) (mode (slice u8))
+                            (a i64) (qw i64) (s i64) (m i64) (n i64) (k i64)) -> i64
+      (if (or (slice-null? dst) (< (len dst) 16) (!= (call-leaf c7a_bad_sl mode) 0)) (return -1))
+      (let ((ml i64 (len mode)))
+        (if (or (= ml 0) (> ml 32)) (return -2))
+        (let ((i i64 0))
+          (while (< i ml)
+            (let ((c i64 (at mode i)))
+              (if (or (<= c 32) (= c 127)) (return -3)))
+            (set! i (+ i 1))))
+        (if (< (len dst) (+ 12 ml)) (return -1))
+        (put-u64! dst 0 4992047910668480854)
+        (put-u16! dst 8 19789)
+        (put-u8! dst 10 32)
+        (let ((i i64 0))
+          (while (< i ml)
+            (put-u8! dst (+ 11 i) (at mode i))
+            (set! i (+ i 1))))
+        (let ((pos i64 (call-leaf c7a_append_sp_num dst (+ 11 ml) a 0)))
+          (if (< pos 0) (return -1))
+          (set! pos (call-leaf c7a_append_sp_num dst pos qw 0))
+          (if (< pos 0) (return -1))
+          (set! pos (call-leaf c7a_append_sp_num dst pos s 0))
+          (if (< pos 0) (return -1))
+          (set! pos (call-leaf c7a_append_sp_num dst pos m 1))
+          (if (< pos 0) (return -1))
+          (set! pos (call-leaf c7a_append_sp_num dst pos n 1))
+          (if (< pos 0) (return -1))
+          (set! pos (call-leaf c7a_append_sp_num dst pos k 1))
+          (if (or (< pos 0) (>= pos (len dst))) (return -1))
+          (put-u8! dst pos 0)
+          (return pos))))))
+
+;; Non-trapping TensorView population and full DLPack export planner.
+(def xa-c7a-tensor-src ()
+  '(
+    ;; Populates 64-byte RtFfiTensorView into out_view; masks all 32-bit fields so arbitrary i32/i64 values never trap.
+    ;; elem_bytes is supplied by C from cmn_as_dtype_size. Returns 0 ok, -1 on null/short slice.
+    (def c7a_ffi_fill_view ((out_view (slice u8 mut)) (host_ptr i64) (dev_ptr i64) (handle i64)
+                            (numel i64) (nbytes i64) (dtype i64) (elem_bytes i64) (is_cuda i64)
+                            (device_id i64) (read_only i64)) -> i64
+      (if (or (slice-null? out_view) (< (len out_view) (sizeof C7aTensorView))) (return -1))
+      (let ((cu i64 (if (!= is_cuda 0) 1 0)))
+        (field-put! C7aTensorView data out_view 0 (if (!= cu 0) 0 host_ptr))
+        (field-put! C7aTensorView dev_ptr out_view 0 (if (!= cu 0) dev_ptr 0))
+        (field-put! C7aTensorView handle out_view 0 handle)
+        (field-put! C7aTensorView numel out_view 0 numel)
+        (field-put! C7aTensorView nbytes out_view 0 nbytes)
+        (field-put! C7aTensorView dtype out_view 0 (bit-and dtype 4294967295))
+        (field-put! C7aTensorView elem_bytes out_view 0 (bit-and elem_bytes 4294967295))
+        (field-put! C7aTensorView device_type out_view 0 (if (!= cu 0) 2 1))
+        (field-put! C7aTensorView device_id out_view 0 (if (!= cu 0) (bit-and device_id 4294967295) 0))
+        (field-put! C7aTensorView read_only out_view 0 (if (!= read_only 0) 1 0))
+        (field-put! C7aTensorView reserved out_view 0 0)
+        (return 0)))
+
+    ;; Validates DLPack export in exact base-C precedence and builds 120-byte C7aDlpackOut (RtDLTensor + dims + prod).
+    ;; slot_flags: bit0=readonly, bit1=arena_owned, bit2=is_metal, bit3=is_external, bit4=refs_overflow, bit5=is_cuda.
+    ;; Returns: 0 ok, -1 bad ndim/shape/out, -2 bad dtype, -3 readonly, -4 arena, -5 metal, -6 external,
+    ;;          -7 neg/overflow shape, -8 prod!=numel, -9 refs overflow (BEFORE stride!), -10 stride overflow.
+    (def c7a_ffi_dlpack_export_plan ((dtype i64) (elem_bytes i64) (numel i64) (slot_flags i64)
+                                     (device_id i64) (data_ptr i64) (ndim i64) (shape (slice u8))
+                                     (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof C7aDlpackOut))
+              (< ndim 0) (> ndim 8) (< (len shape) 0)
+              (and (slice-null? shape) (> ndim 1))
+              (and (not (slice-null? shape)) (< (len shape) (shl ndim 3))))
+        (return -1))
+      (if (or (< dtype 0) (> dtype 9) (<= elem_bytes 0) (> elem_bytes 8)) (return -2))
+      (if (!= (bit-and slot_flags 1) 0) (return -3))
+      (if (!= (bit-and slot_flags 2) 0) (return -4))
+      (if (!= (bit-and slot_flags 4) 0) (return -5))
+      (if (!= (bit-and slot_flags 8) 0) (return -6))
+      (let ((i i64 0))
+        (while (< i 8)
+          (put-u64! out (+ 48 (shl i 3)) 0)
+          (set! i (+ i 1))))
+      (let ((prod i64 1) (j i64 0) (has_sh i64 (if (slice-null? shape) 0 1)))
+        (while (< j ndim)
+          (let ((d i64 (if (!= has_sh 0) (load-u64 shape (shl j 3)) numel)))
+            (if (< d 0) (return -7))
+            (if (and (> prod 0) (> d 0) (> prod (udiv 9223372036854775807 d))) (return -7))
+            (set! prod (* prod d))
+            (put-u64! out (+ 48 (shl j 3)) d))
+          (set! j (+ j 1)))
+        (field-put! C7aDlpackOut prod out 0 prod)
+        (if (!= prod numel) (return -8))
+        (if (!= (bit-and slot_flags 16) 0) (return -9))
+        (let ((stride i64 elem_bytes) (k i64 (- ndim 1)))
+          (while (> k 0)
+            (let* ((dk i64 (load-u64 out (+ 48 (shl k 3))))
+                   (f i64 (if (> dk 1) dk 1)))
+              (if (> stride (udiv 9223372036854775807 f)) (return -10))
+              (set! stride (* stride f)))
+            (set! k (- k 1))))
+        (let ((cu i64 (if (!= (bit-and slot_flags 32) 0) 1 0))
+              (code i64 (if (or (= dtype 0) (= dtype 1) (= dtype 7)) 2
+                          (if (= dtype 8) 4
+                            (if (= dtype 6) 6
+                              (if (or (= dtype 2) (= dtype 4)) 0 1)))))
+              (bits i64 (bit-and (shl elem_bytes 3) 255)))
+          (field-put! C7aDlpackOut data out 0 data_ptr)
+          (field-put! C7aDlpackOut dev_type out 0 (if (!= cu 0) 2 1))
+          (field-put! C7aDlpackOut dev_id out 0 (if (!= cu 0) (bit-and device_id 4294967295) 0))
+          (field-put! C7aDlpackOut ndim out 0 (bit-and ndim 4294967295))
+          (field-put! C7aDlpackOut dl_code out 0 code)
+          (field-put! C7aDlpackOut dl_bits out 0 bits)
+          (field-put! C7aDlpackOut dl_lanes out 0 1)
+          (field-put! C7aDlpackOut shape_ptr out 0 0)
+          (field-put! C7aDlpackOut strides_ptr out 0 0)
+          (field-put! C7aDlpackOut byte_offset out 0 0)
+          (return 0))))))
+
+;; Async DMA policy, unified API argument validator, and CG reuse-output check.
+(def xa-c7a-policy-src ()
+  '(
+    ;; Plans upload_async / download_async execution path.
+    ;; stream_flags: bit0=is_cuda, bit1=dlpack_active, bit2=has_user_streams, bit3=aux_forked,
+    ;;               bit4=streams_nonnull, bit5=stream_is_default, bit6=has_async_fn.
+    ;; Returns: 0=CPU/noop (nbytes==0 -> return OK), 1=CUDA async DMA, 2=CUDA sync fallback,
+    ;;          -1=ERR_CAPTURE (cap_st>0), -2=ERR_SESSION_POISONED (cap_st<0), -3=ERR_UNSUPPORTED (stream).
+    (def c7a_ffi_async_dma_plan ((nbytes i64) (cap_st i64) (stream_flags i64)) -> i64
+      (if (= (bit-and stream_flags 1) 0) (return 0))
+      (if (> cap_st 0) (return -1))
+      (if (< cap_st 0) (return -2))
+      (if (or (!= (bit-and stream_flags 2) 0)
+              (!= (bit-and stream_flags 4) 0)
+              (!= (bit-and stream_flags 8) 0)
+              (and (!= (bit-and stream_flags 16) 0) (= (bit-and stream_flags 32) 0)))
+        (return -3))
+      (if (= nbytes 0) (return 0))
+      (if (!= (bit-and stream_flags 64) 0) (return 1))
+      (return 2))
+
+    ;; Unified pre-lock argument validation:
+    ;;   op_kind 0=plan_run, 1=plan_run_handles, 2=plan_run_repeat, 3=plan_sync_io,
+    ;;           4=upload_multi (n_in=count, ptr_mask bits 0..3),
+    ;;           5=upload_multi_into (n_in=count, ptr_mask bits 0..2),
+    ;;           6=download_multi (n_in=count, ptr_mask bits 0..2).
+    ;; Returns 0 ok, -1 invalid count/range/plan args, -2 NULL required pointer (multi ops).
+    (def c7a_ffi_validate_args ((op_kind i64) (plan_id i64) (n_steps i64)
+                                (n_in i64) (max_out i64) (per_step i64)
+                                (flags i64) (ptr_mask i64)) -> i64
+      (if (= op_kind 0)
+        (progn
+          (if (or (u> n_in 4096) (u> n_steps 4096) (< max_out 0)
+                  (and (> n_in 0) (= (bit-and ptr_mask 1) 0))
+                  (and (> n_steps 0) (= (bit-and ptr_mask 2) 0))
+                  (and (> max_out 0) (= (bit-and ptr_mask 4) 0))
+                  (= (bit-and ptr_mask 8) 0))
+            (return -1))
+          (return 0)))
+      (if (u<= (- op_kind 4) 2)
+        (progn
+          (if (u> n_in 4096) (return -1))
+          (if (> n_in 0)
+            (let ((need i64 (if (= op_kind 4) 15 7)))
+              (if (!= (bit-and ptr_mask need) need) (return -2))))
+          (return 0)))
+      (if (or (u> (- op_kind 1) 2)
+              (<= plan_id 0) (u> n_in 4096) (u> max_out 4096)
+              (and (> n_in 0) (= (bit-and ptr_mask 1) 0))
+              (and (> max_out 0) (= (bit-and ptr_mask 4) 0))
+              (= (bit-and ptr_mask 8) 0)
+              (!= (bit-and flags -8) 0))
+        (return -1))
+      (if (= op_kind 2)
+        (if (or (u> (- n_steps 1) 999999) (u> per_step 1))
+          (return -1)))
+      (if (= op_kind 3)
+        (if (or (and (> n_in 0) (= (bit-and ptr_mask 18) 2))
+                (and (> max_out 0) (= (bit-and ptr_mask 96) 32)))
+          (return -1)))
+      (return 0))
+
+    ;; Validates one reuse-output slot against CG/plan output metadata: 0=ok, -1=dtype, -2=size.
+    (def c7a_ffi_plan_check_cg_out ((slot_dt i64) (slot_numel i64) (slot_nbytes i64)
+                                    (cg_dt i64) (cg_numel i64) (cg_nbytes i64)) -> i64
+      (if (!= slot_dt cg_dt) (return -1))
+      (if (or (!= slot_numel cg_numel) (!= slot_nbytes cg_nbytes)) (return -2))
+      (return 0))))
+
+;; Context slot registry (FfiCtxSlot) and pinned host registry (FfiPinnedEntry) bookkeeping leaves.
+(def xa-c7a-reg-src ()
+  '(
+    ;; Looks up opaque handle in C7aCtxSlot[max_ctxs] (slot 0 fast path).
+    ;; Returns index 0..max_ctxs-1, -1 if not found, -2 on hostile/undersized slice.
+    (def c7a_ffi_ctx_find_slot ((ctxs (slice u8)) (max_ctxs i64) (live_count i64)
+                                (handle i64)) -> i64
+      (if (or (<= max_ctxs 0) (> max_ctxs 65536) (slice-null? ctxs)
+              (< (len ctxs) (* max_ctxs (sizeof C7aCtxSlot))))
+        (return -2))
+      (if (or (= handle 0) (<= live_count 0)) (return -1))
+      (if (and (!= (field-get C7aCtxSlot in_use ctxs 0) 0)
+               (= (field-get C7aCtxSlot handle ctxs 0) handle))
+        (return 0))
+      (let ((i i64 1) (off i64 (sizeof C7aCtxSlot)))
+        (while (< i max_ctxs)
+          (if (and (!= (field-get C7aCtxSlot in_use ctxs off) 0)
+                   (= (field-get C7aCtxSlot handle ctxs off) handle))
+            (return i))
+          (set! i (+ i 1))
+          (set! off (+ off (sizeof C7aCtxSlot))))
+        (return -1)))
+
+    ;; Runs locked ffi_create_impl pre-checks in exact base-C precedence and finds free slot index.
+    ;; Returns: 0 ok, 1 ok + drop abandoned fork state, -2 busy singleton, -3 busy max ctxs,
+    ;;          -4 session ids exhausted, -5 fork unusable, -6 fork vulkan, -1 hostile slice.
+    (def c7a_ffi_create_check ((ctxs (slice u8)) (max_ctxs i64) (singleton i64) (singleton_live i64)
+                               (next_sid i64) (fork_state i64) (out_slot (slice u8 mut))) -> i64
+      (if (or (<= max_ctxs 0) (> max_ctxs 65536) (slice-null? ctxs)
+              (< (len ctxs) (* max_ctxs (sizeof C7aCtxSlot)))
+              (slice-null? out_slot) (< (len out_slot) 8))
+        (return -1))
+      (put-u64! out_slot 0 -1)
+      (if (and (!= singleton 0) (!= singleton_live 0)) (return -2))
+      (let ((i i64 0) (off i64 0) (found i64 -1))
+        (while (< i max_ctxs)
+          (if (= (field-get C7aCtxSlot in_use ctxs off) 0)
+            (progn (set! found i) (break)))
+          (set! i (+ i 1))
+          (set! off (+ off (sizeof C7aCtxSlot))))
+        (if (< found 0) (return -3))
+        (if (>= next_sid 576460752303423487) (return -4))
+        (if (= fork_state 2) (return -5))
+        (if (= fork_state 3) (return -6))
+        (put-u64! out_slot 0 found)
+        (if (= fork_state 1) (return 1))
+        (return 0)))
+
+    ;; Prepares session teardown on C7aPinnedEntry[count] in O(N):
+    ;;   1. If mark_orphan != 0, sets orphaned=1 on every CUDA host entry.
+    ;;   2. Computes has_live_cu_host (1 iff any sid entry has is_cu_host!=0 && orphaned==0).
+    ;;   3. Partitions in-place: [0..keep) have sid != target, [keep..count) have sid == target.
+    ;; Writes keep to out_keep[0..8) and returns has_live_cu_host (0/1), or -1 on hostile slice.
+    (def c7a_ffi_pinned_prep_cleanup ((entries (slice u8 mut)) (count i64) (sid i64)
+                                      (mark_orphan i64) (out_keep (slice u8 mut))) -> i64
+      (if (or (< count 0) (> count 1073741824) (slice-null? out_keep) (< (len out_keep) 8))
+        (return -1))
+      (if (= count 0)
+        (progn (put-u64! out_keep 0 0) (return 0)))
+      (if (or (slice-null? entries) (< (len entries) (* count (sizeof C7aPinnedEntry)))) (return -1))
+      (let ((has_live i64 0) (i i64 0) (off i64 0))
+        (while (< i count)
+          (let ((is_cu i64 (field-get C7aPinnedEntry is_cu_host entries off)))
+            (if (and (!= mark_orphan 0) (!= is_cu 0))
+              (field-put! C7aPinnedEntry orphaned entries off 1))
+            (if (and (= (field-get C7aPinnedEntry sid entries off) sid)
+                     (!= is_cu 0)
+                     (= (field-get C7aPinnedEntry orphaned entries off) 0))
+              (set! has_live 1)))
+          (set! i (+ i 1))
+          (set! off (+ off (sizeof C7aPinnedEntry))))
+        (let ((lo i64 0) (hi i64 count))
+          (while (< lo hi)
+            (let ((lo_off i64 (* lo (sizeof C7aPinnedEntry))))
+              (if (!= (field-get C7aPinnedEntry sid entries lo_off) sid)
+                (set! lo (+ lo 1))
+                (progn
+                  (set! hi (- hi 1))
+                  (if (< lo hi)
+                    (let* ((hi_off i64 (* hi (sizeof C7aPinnedEntry)))
+                           (a0 i64 (load-u64 entries lo_off))
+                           (a1 i64 (load-u64 entries (+ lo_off 8)))
+                           (a2 i64 (load-u64 entries (+ lo_off 16)))
+                           (b0 i64 (load-u64 entries hi_off))
+                           (b1 i64 (load-u64 entries (+ hi_off 8)))
+                           (b2 i64 (load-u64 entries (+ hi_off 16))))
+                      (put-u64! entries lo_off b0)
+                      (put-u64! entries (+ lo_off 8) b1)
+                      (put-u64! entries (+ lo_off 16) b2)
+                      (put-u64! entries hi_off a0)
+                      (put-u64! entries (+ hi_off 8) a1)
+                      (put-u64! entries (+ hi_off 16) a2)))))))
+          (put-u64! out_keep 0 lo)
+          (return has_live))))
+
+    ;; Finds index in C7aPinnedEntry[count] matching (ptr, sid); returns index, -1 not found, -2 hostile.
+    (def c7a_ffi_pinned_find ((entries (slice u8)) (count i64) (ptr i64) (sid i64)) -> i64
+      (if (or (< count 0) (> count 1073741824)) (return -2))
+      (if (= count 0) (return -1))
+      (if (or (slice-null? entries) (< (len entries) (* count (sizeof C7aPinnedEntry)))) (return -2))
+      (let ((i i64 0) (off i64 0))
+        (while (< i count)
+          (if (and (= (field-get C7aPinnedEntry ptr entries off) ptr)
+                   (= (field-get C7aPinnedEntry sid entries off) sid))
+            (return i))
+          (set! i (+ i 1))
+          (set! off (+ off (sizeof C7aPinnedEntry))))
+        (return -1)))))

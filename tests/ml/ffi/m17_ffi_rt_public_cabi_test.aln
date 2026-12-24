@@ -4,6 +4,7 @@
 ;;; (st_session, st_mmap_truncated, st_large_plan, st_large_batch,
 ;;; st_dlpack_mode, st_dlpack_edges, st_bmm_ex; ~600 C LOC) with full assertion parity
 ;;; (run under plain -O3, ASan+UBSan+LSan when available, and Valgrind in m13_ffi_inproc_rt_test).
+;;; Also pins one PLAN_RUN contract (donation, array overlap, epochs, error order) for text RPC and the direct C ABI.
 
 (import str :as s)
 (import ml_ffi_pure_helpers :only (push-repeat!))
@@ -554,7 +555,30 @@
     sb
     (push-range! (strbuf-push-str! (strbuf-push-byte! sb 32) (str i)) (fx+ i 1) hi)))
 
-;; Exact port of st_large_plan: 4096 inputs, 4096 outputs, 16384 ops across plan_run, plan_run_handles, plan_sync_io.
+;; Clear both destinations so a stale value or count from an earlier download cannot satisfy this check.
+(def- check-last-output! ((st int) (outs int) (nio i64) (sc int) (label str)) -> bool (!io !ffi)
+  (ffi-write-i32 sc 24 0)
+  (ffi-write-i64 sc 32 0)
+  (check! (and (fx= (ffi-download-f32 st (ffi-read-u64 outs (fx* (fx- nio 1) 8)) (+ sc 24) 1 (+ sc 32)) 0)
+               (fx= (ffi-read-i64-fx sc 32) 1) (fx= (ffi-read-u32 sc 24) (ffi-read-u32 sc 0)))
+          label)
+  t)
+
+;; At the output limit the text formatter must borrow register scratch to append the epoch. Read the last handle
+;; and release every returned handle before the next run reuses the same scratch.
+(def- check-large-reply! ((st int) (pid int) (ins int) (outs int) (nio i64) (olen int) (sc int)) -> bool (!io !ffi)
+  (let* ((cap 90128) (ob (alloc! cap 1 "lp_reply"))
+         (cmd (cat "V1 7 PLAN_RUN " (str pid) " " (plan-count-str (read-cells ins nio)) " 0"))
+         (reply (rpc-expect! st cmd ob cap olen "OK 7 " "full text PLAN_RUN"))
+         (hs (strs->ints (cdr (cdr (s/split-ws reply))))))
+    (check! (fx= (length hs) nio) "4096 handles in text reply")
+    (write-cells! outs hs)
+    (check-last-output! st outs nio sc "read last text PLAN_RUN output")
+    (free-handle-arr! st outs 0 nio)
+    (c-free ob)
+    t))
+
+;; 4096 inputs, 4096 outputs, 16384 ops across text RPC, plan_run, plan_run_handles and plan_sync_io.
 (def- test-large-plan! () -> bool (!io !ffi)
   (let* ((nio 4096) (nops 16384)
          (line (let* (((sb0 !strbuf) (strbuf-new 262144))
@@ -576,13 +600,12 @@
       (check! (fx= (ffi-upload-f32 st sc 1 (+ sc 8)) 0) "large plan upload x")
       (let ((h (ffi-read-u64 sc 8)))
         (fill-handle-pair! ins ins-s h 0 nio)
+        (check-large-reply! st pid ins outs nio olen sc)
+        (check-large-reply! st pid ins outs nio olen sc)
         (check! (and (fx= (ffi-plan-run st pid ins nio 0 0 outs nio (+ sc 16)) 0)
                      (fx= (ffi-read-i32 sc 16) nio))
                 "run plan with 4096 inputs, 4096 outputs, 16384 ops")
-        (check! (and (fx= (ffi-download-f32 st (ffi-read-u64 outs (fx* (fx- nio 1) 8)) (+ sc 24) 1 (+ sc 32)) 0)
-                     (fx= (ffi-read-i64-fx sc 32) 1)
-                     (fx= (ffi-read-u32 sc 24) (ffi-read-u32 sc 0)))
-                "read final large-plan output")
+        (check-last-output! st outs nio sc "read final large-plan output")
         (free-handle-arr! st outs 0 nio)
         (check! (and (fx= (ffi-plan-handles st pid32 ins-s nio outs-s nio (+ sc 16) 0) 0)
                      (fx= (ffi-read-i32 sc 16) nio))
@@ -591,11 +614,7 @@
         (check! (and (fx= (ffi-plan-sync-io st pid32 ins-s 0 0 nio outs-s 0 0 0 nio (+ sc 16) 0) 0)
                      (fx= (ffi-read-i32 sc 16) nio))
                 "plan_sync_io at 4096 IO")
-        (ffi-write-i32 sc 24 0)
-        (check! (and (fx= (ffi-download-f32 st (ffi-read-u64 outs-s (fx* (fx- nio 1) 8)) (+ sc 24) 1 (+ sc 32)) 0)
-                     (fx= (ffi-read-i64-fx sc 32) 1)
-                     (fx= (ffi-read-u32 sc 24) (ffi-read-u32 sc 0)))
-                "read final 4096-IO plan_sync_io output")
+        (check-last-output! st outs-s nio sc "read final 4096-IO plan_sync_io output")
         (free-handle-arr! st outs-s 0 nio)))
     (check! (fx= (ffi-destroy st) 0) "large plan teardown")
     (c-free ob) (c-free olen) (c-free ins) (c-free outs) (c-free ins-s) (c-free outs-s) (c-free sc)
@@ -845,6 +864,353 @@
     (c-free abf) (c-free bf16) (c-free got) (c-free pgot) (c-free ref) (c-free sc) (c-free ob) (c-free olen)
     t))
 
+;; ---------------------------------------------------------------------------
+;; PLAN_RUN contract: text RPC and alien_ml_ffi_plan_run checked against the same literal rows
+;; ---------------------------------------------------------------------------
+
+;; Session, reply buffers, 64 u64 cells (0-15 caller arrays, 16-31 their snapshot, 32+ scratch), mmap file and plan ids.
+(struct PlanFix
+  (st int) (ob int) (olen int) (a int) (map str) (pair int) (late int) (view int) (gone int))
+
+;; One run: operands name plan-case-open! tensors, err is "<op index> <diagnostic>" ("" = OK), outs are fill values.
+(struct PlanRow (tag str) (plan int) (ins str) (dons str) (rc i64) (err str) (outs (list i64)))
+
+;; Returns the handle named by one letter: f32[4] A=3 B=5 C=7, f32[2] T=9, freed X, read-only mmap M, 0 Z, UINT64_MAX U.
+(def- plan-h ((hs (vec int)) (letter str)) -> int
+  (at hs (string-find "ABCTXMZU" letter 0)))
+
+;; Maps operand letters xs[i..] to handles.
+(def- plan-hs ((hs (vec int)) (xs str) (i i64)) -> (list int)
+  (if (fx>= i (len xs)) nil (cons (plan-h hs (sub xs i (fx+ i 1))) (plan-hs hs xs (fx+ i 1)))))
+
+;; Formats each integer in xs.
+(def- ints->strs ((xs (list int))) -> (list str)
+  (if (null xs) nil (cons (str (car xs)) (ints->strs (cdr xs)))))
+
+;; Parses each word in xs as a handle.
+(def- strs->ints ((xs (list str))) -> (list int)
+  (if (null xs) nil (cons (int (car xs)) (strs->ints (cdr xs)))))
+
+;; Formats a PLAN_RUN count and its handles.
+(def- plan-count-str ((hs (list int))) -> str
+  (string-join (ints->strs (cons (length hs) hs)) " "))
+
+;; Uploads n copies of the integer v as f32 and returns the handle.
+(def- plan-upload! ((f PlanFix) (v i64) (n i64)) -> int (!io !ffi)
+  (let ((p (+ (planfix-a f) 256)))
+    (fill-f32-const! p 0 n (f64->f32-bits (f64 v)))
+    (check! (fx= (ffi-upload-f32 (planfix-st f) p n (+ p 32)) 0) "plan contract upload")
+    (ffi-read-u64 p 32)))
+
+;; Returns the session's live handle count.
+(def- plan-active! ((f PlanFix)) -> i64 (!io !ffi)
+  (let ((p (+ (planfix-a f) 320)))
+    (check! (fx= (ffi-stats (planfix-st f) p 0 0) 0) "plan contract stats")
+    (ffi-read-i64-fx p 0)))
+
+;; Sends one request with id 7 and requires the exact reply line.
+(def- plan-rpc! ((f PlanFix) (tag str) (cmd str) (want str)) -> bool (!io !ffi)
+  (let ((r (rpc! (planfix-st f) (cat "V1 7 " cmd) (planfix-ob f) 4096 (planfix-olen f))))
+    (check! (and (fx= (car r) 0) (equal (cdr r) (cat want "\n"))) (cat tag ": want " want ", got " (cdr r)))))
+
+;; Opens epoch 1 with fresh operands. M is mapped only when used: a live mapping selects the slower admission path.
+(def- plan-case-open! ((f PlanFix) (used str)) -> (vec int) (!io !ffi)
+  (plan-rpc! f "epoch" "EPOCH_PUSH" "OK 7 1")
+  (let* ((a (plan-upload! f 3 4)) (b (plan-upload! f 5 4)) (c (plan-upload! f 7 4)) (short (plan-upload! f 9 2))
+         (x (plan-upload! f 9 4))
+         (m (if (s/contains used "M")
+              (rpc-op! (planfix-st f) (cat "V1 7 TBE_MMAP_OPEN " (planfix-map f) " f32 4")
+                       (planfix-ob f) 4096 (planfix-olen f))
+              0)))
+    (check! (fx= (ffi-free (planfix-st f) x) 0) "plan contract stale handle")
+    (vec a b c short x m 0 (u64-not (u64 0)))))
+
+;; Runs PLAN_RUN args as text and requires the exact error reply, or returns the OK reply's handles.
+(def- plan-run-text! ((f PlanFix) (tag str) (args str) (err str)) -> (list int) (!io !ffi)
+  (if (not (equal err ""))
+    (progn (plan-rpc! f tag (cat "PLAN_RUN " args) (cat "ERR 7 " err)) nil)
+    (let ((r (rpc! (planfix-st f) (cat "V1 7 PLAN_RUN " args) (planfix-ob f) 4096 (planfix-olen f))))
+      (check! (and (fx= (car r) 0) (s/starts-with (cdr r) "OK 7 ")) (cat tag ": want OK, got " (cdr r)))
+      (strs->ints (cdr (cdr (s/split-ws (cdr r))))))))
+
+;; Stores hs in consecutive u64 cells at p.
+(def- write-cells! ((p int) (hs (list int))) -> bool !ffi
+  (if (null hs) t (progn (ffi-write-u64 p 0 (car hs)) (write-cells! (+ p 8) (cdr hs)))))
+
+;; Reads n u64 cells at p.
+(def- read-cells ((p int) (n i64)) -> (list int) !ffi
+  (if (fx<= n 0) nil (cons (ffi-read-u64 p 0) (read-cells (+ p 8) (fx- n 1)))))
+
+;; Requires a binary call's rc, *n_out and, on failure, the text path's diagnostic without its op index.
+(def- check-plan-rc! ((tag str) (rc i64) (want-rc i64) (err str) (n-out i64) (want-n i64)) -> bool (!io !ffi)
+  (let ((e (last-err)))
+    (check! (and (fx= rc want-rc) (fx= n-out want-n)) (cat tag ": rc=" (str rc) " n_out=" (str n-out) " " e))
+    (check! (or (fx= rc 0) (equal e (sub err 2 (len err)))) (cat tag ": last_error=" e))))
+
+;; Runs a row through the C ABI with inputs at cell 4 and donors and outputs d and o cells later, so the arrays may
+;; overlap. Outputs are the only caller memory a run may change, and only on success. Returns them.
+(def- plan-run-bin! ((f PlanFix) (hs (vec int)) (r PlanRow) (d i64) (o i64) (cap i64)) -> (list int) (!io !ffi)
+  (let* ((a (planfix-a f)) (in-p (+ a 32)) (out-p (+ in-p (fx* 8 o))) (np (+ a 336))
+         (ins (plan-hs hs (planrow-ins r) 0)) (dons (plan-hs hs (planrow-dons r) 0)))
+    (fill-f32-const! a 0 32 1515870810)
+    (write-cells! in-p ins)
+    (write-cells! (+ in-p (fx* 8 d)) dons)
+    (c-copy-u32 (+ a 128) a 32)
+    (ffi-write-i32 np 0 -777)
+    (let* ((rc (ffi-plan-run (planfix-st f) (planrow-plan r) in-p (length ins)
+                             (+ in-p (fx* 8 d)) (length dons) out-p cap np))
+           (n (ffi-read-i32 np 0)))
+      (check-plan-rc! (planrow-tag r) rc (planrow-rc r) (planrow-err r) n
+                      (cond ((fx= rc 0) (length (planrow-outs r))) ((fx= rc -4) 2) (t 0)))
+      (let ((outs (if (fx= rc 0) (read-cells out-p n) nil)))
+        (write-cells! (+ out-p 128) outs)
+        (check! (mem-eq? a (+ a 128) 128) (cat (planrow-tag r) ": caller cells outside the outputs changed"))
+        outs))))
+
+;; Requires each output to be a live f32[4] holding its expected fill value.
+(def- check-plan-outs! ((f PlanFix) (tag str) (hs (list int)) (vals (list i64))) -> bool (!io !ffi)
+  (if (null vals)
+    (check! (null hs) (cat tag ": extra outputs"))
+    (let ((p (+ (planfix-a f) 256)))
+      (check! (and (pairp hs) (fx= (ffi-download-f32 (planfix-st f) (car hs) p 4 (+ p 32)) 0)
+                   (fx= (ffi-read-i64-fx p 32) 4)
+                   (fx= (count-ne-f32 p 0 4 (fxand (f64->f32-bits (f64 (car vals))) 4294967295) 0) 0))
+              (cat tag ": output is not f32[4] of " (str (car vals))))
+      (check-plan-outs! f tag (cdr hs) (cdr vals)))))
+
+;; Requires every named operand in names[i..] to be stale when consumed lists it, else still live.
+(def- check-plan-live! ((f PlanFix) (tag str) (hs (vec int)) (names str) (consumed str) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i (len names))
+    t
+    (let ((c (sub names i (fx+ i 1))))
+      (check! (fx= (ffi-view (planfix-st f) (plan-h hs c) (+ (planfix-a f) 384)) (if (s/contains consumed c) -7 0))
+              (cat tag ": wrong liveness for operand " c))
+      (check-plan-live! f tag hs names consumed (fx+ i 1)))))
+
+;; Checks what a finished run left behind: donors are consumed on success only, and nothing else leaks or dies.
+(def- plan-case-close! ((f PlanFix) (r PlanRow) (hs (vec int)) (before i64) (outs (list int))) -> bool (!io !ffi)
+  (let* ((tag (planrow-tag r)) (ok (equal (planrow-err r) ""))
+         (names (if (= (plan-h hs "M") 0) "ABCT" "ABCTM"))
+         (after (if ok (fx+ (fx- before (len (planrow-dons r))) (length (planrow-outs r))) before)))
+    (check! (fx= (plan-active! f) after) (cat tag ": live handle count"))
+    (check-plan-outs! f tag outs (planrow-outs r))
+    (check-plan-live! f tag hs names (if ok (planrow-dons r) "") 0)
+    (plan-rpc! f tag "EPOCH_POP 0" (cat "OK 7 " (str after)))
+    (check! (fx= (plan-active! f) 0) (cat tag ": epoch pop leaves no handle"))))
+
+;; Runs one row through the C ABI with the given array layout.
+(def- plan-bin-case! ((f PlanFix) (r PlanRow) (d i64) (o i64) (cap i64)) -> bool (!io !ffi)
+  (let* ((hs (plan-case-open! f (cat (planrow-ins r) (planrow-dons r)))) (before (plan-active! f)))
+    (plan-case-close! f r hs before (plan-run-bin! f hs r d o cap))))
+
+;; Runs each row through text RPC and then, on fresh operands, the C ABI.
+(def- check-plan-rows! ((f PlanFix) (rows (list PlanRow))) -> bool (!io !ffi)
+  (if (null rows)
+    t
+    (let* ((r (car rows)) (hs (plan-case-open! f (cat (planrow-ins r) (planrow-dons r)))) (before (plan-active! f))
+           (args (cat (str (planrow-plan r)) " " (plan-count-str (plan-hs hs (planrow-ins r) 0)) " "
+                      (plan-count-str (plan-hs hs (planrow-dons r) 0)))))
+      (plan-case-close! f r hs before (plan-run-text! f (cat "text " (planrow-tag r)) args (planrow-err r)))
+      (plan-bin-case! f r 4 8 2)
+      (check-plan-rows! f (cdr rows)))))
+
+;; Donation, view, rollback and admission-order rows. Where a row has several faults, err names the one that must win.
+(def- plan-shared-rows ((f PlanFix)) -> (list PlanRow)
+  (let ((p (planfix-pair f)) (gone (planfix-gone f))
+        (dup "0 ERR_INVALID_ARG duplicate donate handle")
+        (don "0 ERR_STALE_HANDLE invalid PLAN_RUN donate handle")
+        (in "0 ERR_STALE_HANDLE invalid PLAN_RUN input handle")
+        (arity "0 ERR_INVALID_ARG PLAN_RUN input count mismatch")
+        (ro "0 ERR_INVALID_ARG mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD"))
+    (list
+      (make-planrow "no donors" p "AB" "" 0 "" (list 15 -2))
+      (make-planrow "both donors, reversed" p "AB" "BA" 0 "" (list 15 -2))
+      (make-planrow "unrelated donor" p "AB" "C" 0 "" (list 15 -2))
+      (make-planrow "repeated input, one donor" p "AA" "A" 0 "" (list 9 0))
+      (make-planrow "view of donated input" (planfix-view f) "A" "A" 0 "" (list 3))
+      (make-planrow "mmap donor only" p "AB" "M" 0 "" (list 15 -2))
+      (make-planrow "duplicate donor" p "AB" "BAB" -5 dup nil)
+      (make-planrow "duplicate unrelated donor" p "AB" "CC" -5 dup nil)
+      (make-planrow "stale donor after live" p "AB" "AX" -7 don nil)
+      (make-planrow "zero donor" p "AB" "Z" -7 don nil)
+      (make-planrow "max donor" p "AB" "U" -7 don nil)
+      (make-planrow "stale input, duplicate donor" p "AX" "AA" -7 in nil)
+      (make-planrow "zero input" p "ZB" "B" -7 in nil)
+      (make-planrow "max input" p "AU" "A" -7 in nil)
+      (make-planrow "count, stale input, duplicate donor" p "X" "AA" -5 arity nil)
+      (make-planrow "unknown plan, count, duplicate donor" gone "XA" "AA" -5 "0 ERR_INVALID_ARG unknown plan_id" nil)
+      (make-planrow "second op fails" (planfix-late f) "ABT" "AB" -5 "1 SHAPE_MISMATCH binary numel mismatch" nil)
+      (make-planrow "mmap input, stale input, duplicate donor" p "XM" "AA" -5 ro nil)
+      (make-planrow "count, mmap input" p "M" "M" -5 arity nil)
+      (make-planrow "unknown plan, mmap input" gone "MA" "A" -5 "0 ERR_INVALID_ARG unknown plan_id" nil)
+      (make-planrow "success after errors" p "BA" "A" 0 "" (list 15 2)))))
+
+;; Expands a token row's words: "P" is the pair plan, an operand letter is its handle, anything else is literal.
+(def- plan-words ((f PlanFix) (hs (vec int)) (words (list str))) -> (list str)
+  (if (null words)
+    nil
+    (let ((w (car words)))
+      (cons (cond ((equal w "P") (str (planfix-pair f)))
+                  ((and (fx= (len w) 1) (fx>= (string-find "ABCTXMZU" w 0) 0)) (str (plan-h hs w)))
+                  (t w))
+            (plan-words f hs (cdr words))))))
+
+;; Runs #(args consumed-donors error) token rows that only the text parser can see, against the pair plan.
+(def- check-plan-tokens! ((f PlanFix) (rows (list (vec str)))) -> bool (!io !ffi)
+  (if (null rows)
+    t
+    (let* ((args (at (car rows) 0)) (dons (at (car rows) 1)) (err (at (car rows) 2)) (tag (cat "text " args))
+           (hs (plan-case-open! f args)) (before (plan-active! f))
+           (outs (plan-run-text! f tag (string-join (plan-words f hs (s/split-ws args)) " ") err)))
+      (plan-case-close! f (make-planrow tag 0 "" dons 0 err (if (equal err "") (list 15 -2) nil)) hs before outs)
+      (check-plan-tokens! f (cdr rows)))))
+
+;; Pins the text parser's error order around the shared core: plan, count, mmap, inputs, donor list, donors.
+(def- plan-token-rows () -> (list (vec str))
+  (let ((arity "0 ERR_INVALID_ARG PLAN_RUN input count mismatch")
+        (in "0 ERR_STALE_HANDLE invalid PLAN_RUN input handle")
+        (bad "0 ERR_PARSE malformed PLAN_RUN donate handles")
+        (don "0 ERR_STALE_HANDLE invalid PLAN_RUN donate handle"))
+    (list
+      (vec "P 2" "" "0 ERR_PARSE PLAN_RUN expects plan_id ni ... nd ...")
+      (vec "1x 9x A" "" "0 ERR_INVALID_ARG unknown plan_id")
+      (vec "P 2x A B 0" "" arity)
+      (vec "P 2 X B" "" arity)
+      (vec "P 2 A 5x 1x" "" in)
+      (vec "P 2 A M 1x" "" "0 ERR_INVALID_ARG mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+      (vec "P 2 A B 1x" "" bad)
+      (vec "P 2 A B 1" "" bad)
+      (vec "P 2 A B 0 A" "" bad)
+      (vec "P 2 A B 4097 A" "" bad)
+      (vec "P 2 A B 1 A async" "" bad)
+      (vec "P 2 A B 1 A ASYNC ASYNC" "" bad)
+      (vec "P 2 A B 1 ASYNC" "" don)
+      (vec "P 2 A B 2 A 5x" "" don)
+      (vec "P 2 A B 1 A ASYNC" "A" "")
+      (vec "P 2 A B 0 ASYNC" "" ""))))
+
+;; Requires a call refused before session entry to leave *n_out alone. Donor cells hold no live handle.
+(def- check-plan-refused! ((f PlanFix) (tag str) (st int) (ins int) (ni i64) (don int) (nd i64) (cap i64)
+                           (rc i64) (err str)) -> bool (!io !ffi)
+  (let* ((a (planfix-a f)) (np (+ a 336)))
+    (ffi-write-i32 np 0 -777)
+    (let ((got (ffi-plan-run st (planfix-pair f) ins ni don nd (+ a 96) cap np)))
+      (check-plan-rc! tag got rc (cat "0 " err) (ffi-read-i32 np 0) -777))))
+
+;; Covers what only the C ABI has: overlapping caller arrays, output capacity, and argument checks before the session.
+(def- check-plan-abi! ((f PlanFix)) -> bool (!io !ffi)
+  (let* ((p (planfix-pair f)) (st (planfix-st f)) (a (planfix-a f)) (outs (list 15 -2))
+         (bad "ERR_INVALID_ARG bad PLAN_RUN buffers or counts")
+         (cap1 "0 ERR_TOO_LARGE plan has 2 outputs, out_cap is 1")
+         (dup "0 ERR_INVALID_ARG duplicate donate handle"))
+    (plan-bin-case! f (make-planrow "outputs over inputs" p "AB" "A" 0 "" outs) 4 0 2)
+    (plan-bin-case! f (make-planrow "outputs one cell before inputs" p "AB" "B" 0 "" outs) 4 -1 2)
+    (plan-bin-case! f (make-planrow "outputs over donors" p "AB" "BA" 0 "" outs) 4 4 2)
+    (plan-bin-case! f (make-planrow "outputs across inputs and donors" p "AB" "BA" 0 "" outs) 2 1 2)
+    (plan-bin-case! f (make-planrow "one array for all" p "AB" "AB" 0 "" outs) 0 0 2)
+    (plan-bin-case! f (make-planrow "overlap, duplicate donor" p "AB" "BB" -5 dup nil) 1 0 2)
+    (plan-bin-case! f (make-planrow "spare capacity" p "AB" "B" 0 "" outs) 4 8 4)
+    (plan-bin-case! f (make-planrow "capacity, one array for all" p "AB" "AB" -4 cap1 nil) 0 0 1)
+    (plan-bin-case! f (make-planrow "capacity, stale input, duplicate donor" p "AX" "AA" -4 cap1 nil) 4 8 1)
+    (plan-bin-case! f (make-planrow "capacity, count" p "A" "A" -4 cap1 nil) 4 8 1)
+    (plan-bin-case! f (make-planrow "capacity, mmap input" p "MB" "B" -4 cap1 nil) 4 8 1)
+    (check-plan-refused! f "NULL inputs" st 0 2 0 0 2 -1 bad)
+    (check-plan-refused! f "NULL donors" st a 2 0 1 2 -1 bad)
+    (check-plan-refused! f "negative donor count" st a 2 a -1 2 -1 bad)
+    (check-plan-refused! f "donor count above 4096" st a 2 a 4097 2 -1 bad)
+    (check-plan-refused! f "bad capacity before dead session" 0 a 2 0 0 -1 -1 bad)
+    (check-plan-refused! f "dead session" 0 a 2 0 0 2 -3 "ERR_CLOSED not a live in-process runtime")))
+
+;; Runs the pair plan in epoch 2 by route 0 (text), 1 (plan_run) or 2 (plan_run_handles over its own input array).
+;; Popping must free the second output, promote the first to epoch 1, and count each survivor exactly once.
+(def- check-plan-epochs! ((f PlanFix) (route i64)) -> bool (!io !ffi)
+  (if (fx>= route 3)
+    t
+    (let* ((tag (cat "epoch route " (str route))) (p (planfix-pair f)) (a (planfix-a f)) (hs (plan-case-open! f ""))
+           (dons (if (fx= route 2) "" "A"))
+           (_p (plan-rpc! f tag "EPOCH_PUSH" "OK 7 2"))
+           (outs (cond
+                   ((fx= route 0) (plan-run-text! f tag (cat (str p) " " (plan-count-str (plan-hs hs "AB" 0)) " "
+                                                             (plan-count-str (plan-hs hs "A" 0))) ""))
+                   ((fx= route 1) (plan-run-bin! f hs (make-planrow tag p "AB" "A" 0 "" (list 15 -2)) 4 8 2))
+                   (t (write-cells! a (plan-hs hs "AB" 0))
+                      (ffi-write-u64 (+ a 344) 0 p)
+                      (check! (and (fx= (ffi-plan-handles (planfix-st f) (ffi-read-i32 (+ a 344) 0)
+                                                          a 2 a 2 (+ a 336) 0) 0)
+                                   (fx= (ffi-read-i32 (+ a 336) 0) 2))
+                              (cat tag ": " (last-err)))
+                      (read-cells a 2)))))
+      (check-plan-outs! f tag outs (list 15 -2))
+      (plan-rpc! f tag (cat "EPOCH_POP 1 " (str (car outs))) "OK 7 1")
+      (check-plan-outs! f tag (list (car outs)) (list 15))
+      (check! (fx= (ffi-view (planfix-st f) (car (cdr outs)) (+ a 384)) -7) (cat tag ": unkept output is freed"))
+      (check-plan-live! f tag hs "ABCT" dons 0)
+      (plan-rpc! f tag "EPOCH_POP 0" (if (fx= route 2) "OK 7 5" "OK 7 4"))
+      (check! (fx= (plan-active! f) 0) (cat tag ": epoch pop leaves no handle"))
+      (check-plan-epochs! f (fx+ route 1)))))
+
+;; Uploads scalars i..n-1 and stores their handles in consecutive cells at p.
+(def- upload-scalars! ((f PlanFix) (p int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (progn (ffi-write-u64 p (fx* i 8) (plan-upload! f i 1)) (upload-scalars! f p (fx+ i 1) n))))
+
+;; Fills the handle limit on both sides, 4096 inputs plus 4096 donors: a duplicate in the last donor consumes nothing,
+;; then all are consumed. The output reads the first and last input, so a truncated or shifted array shows.
+(def- check-plan-max-io! ((f PlanFix) (text bool)) -> bool (!io !ffi)
+  (let* ((n 4096) (st (planfix-st f)) (a (planfix-a f)) (np (+ a 336))
+         (ins (alloc! n 8 "pm_ins")) (don (alloc! n 8 "pm_don"))
+         (tag (if text "text max io" "max io")) (dup "0 ERR_INVALID_ARG duplicate donate handle")
+         (pid (plan-create! st (planfix-ob f) (planfix-olen f)
+                            "INPUTS 4096;OUTPUTS 1 0;NOPS 1;EW_BINARY sub p:4095 p:0"))
+         (_e (plan-rpc! f tag "EPOCH_PUSH" "OK 7 1"))
+         (_u (upload-scalars! f ins 0 n))
+         (hs (read-cells ins n)) (head (cat (str pid) " " (plan-count-str hs) " ")))
+    (c-copy-u32 don ins (fx* n 2))
+    (ffi-write-u64 don (fx* (fx- n 1) 8) (car hs))
+    (if text
+      (plan-run-text! f tag (cat head (plan-count-str (read-cells don n))) dup)
+      (check-plan-rc! tag (ffi-plan-run st pid ins n don n a 1 np) -5 dup (ffi-read-i32 np 0) 0))
+    (check! (fx= (plan-active! f) n) (cat tag ": failure consumes nothing"))
+    (let ((h (if text
+               (car (plan-run-text! f tag (cat head (plan-count-str hs)) ""))
+               (progn (check-plan-rc! tag (ffi-plan-run st pid ins n ins n a 1 np) 0 "" (ffi-read-i32 np 0) 1)
+                      (ffi-read-u64 a 0)))))
+      (check! (and (fx= (plan-active! f) 1) (fx= (ffi-download-f32 st h np 1 (+ np 8)) 0)
+                   (fx= (ffi-read-u32 np 0) (f64->f32-bits 4095.0)))
+              (cat tag ": every donor consumed and output exact")))
+    (plan-rpc! f tag "EPOCH_POP 0" "OK 7 1")
+    (plan-rpc! f tag (cat "PLAN_FREE " (str pid)) "OK 7")
+    (c-free ins) (c-free don)
+    t))
+
+;; Compiles an inline plan body and returns its id.
+(def- plan-create! ((st int) (ob int) (olen int) (body str)) -> int (!io !ffi)
+  (rpc-op! st (cat "V1 7 PLAN_CREATE_INLINE " body) ob 4096 olen))
+
+;; Runs the PLAN_RUN contract on one CPU session, ending with no live handle.
+(def- test-plan-run-contract! ((tmp-dir str)) -> bool (!io !ffi)
+  (let* ((st (ffi-create "cpu" 1)) (ob (alloc! 4096 1 "pr_ob")) (olen (alloc! 1 8 "pr_ol")) (a (alloc! 64 8 "pr_a"))
+         (map (cat tmp-dir "/plan_ro.bin"))
+         (_c (check! (and (not (= st 0)) (fx= (c-write-f32-file map a 4) 0)) "plan contract create"))
+         (f (make-planfix
+              st ob olen a map
+              (plan-create! st ob olen "INPUTS 2;OUTPUTS 2 1 0;NOPS 2;EW_BINARY sub p:0 p:1;EW_BINARY mul p:0 p:1")
+              (plan-create! st ob olen "INPUTS 3;OUTPUTS 1 1;NOPS 2;EW_BINARY mul p:0 p:1;EW_BINARY sub r:0 p:2")
+              (plan-create! st ob olen "INPUTS 1;OUTPUTS 1 0;NOPS 1;VIEW p:0 f32 0 4")
+              (plan-create! st ob olen "INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_UNARY relu p:0"))))
+    (plan-rpc! f "retire plan" (cat "PLAN_FREE " (str (planfix-gone f))) "OK 7")
+    (check-plan-rows! f (plan-shared-rows f))
+    (check-plan-tokens! f (plan-token-rows))
+    (check-plan-abi! f)
+    (check-plan-epochs! f 0)
+    (check-plan-max-io! f t)
+    (check-plan-max-io! f nil)
+    (check! (fx= (ffi-destroy st) 0) "plan contract destroy")
+    (c-unlink map)
+    (c-free ob) (c-free olen) (c-free a)
+    t))
+
 ;; Runs all 5 DLPack detach modes for one tensor size n.
 (def- run-dlpack-modes! ((n i64) (mode i64)) -> bool (!io !ffi)
   (if (fx>= mode 5)
@@ -863,11 +1229,12 @@
     (check! (fx= (ffi-abi-ver) 1) "ABI version == 1")
     (check! (and (= (ffi-create "tpu" 0) 0) (s/contains (last-err) "invalid backend")) "unknown backend rejected")
     (test-sessions! tmp-dir 0 0)
+    (test-plan-run-contract! tmp-dir)
     (test-large-plan!)
     (test-large-batch!)
     (test-bmm-ex!)
     (run-dlpack-modes! 1024 0)
     (run-dlpack-modes! 5242880 0)
     (test-dlpack-edges! tmp-dir)
-    (print "[PASS] m17_ffi_rt_public: sessions, mmap-trunc, large-plan(16384), large-batch(4096), bmm_ex, dlpack(10+edges)")
+    (print "[PASS] m17_ffi_rt_public: sessions, mmap-trunc, plan-run-contract, large-plan(16384), large-batch(4096), bmm_ex, dlpack(10+edges)")
     0))

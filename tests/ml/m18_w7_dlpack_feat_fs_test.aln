@@ -136,7 +136,7 @@
                           "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
                           "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
                           "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
-                          "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"))
+                          "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"))
          (cases (list (list "dlpack" "#include \"ext/ml/alien_ml_dlpack.c\"\n")
                       (list "featprep" "#include \"ext/ml/rt_featprep_ops.h\"\n")
                       (list "interact" "#include \"ext/ml/rt_interact_ops.h\"\n"))))
@@ -925,8 +925,8 @@
       (print "[PASS] Gate 3: all 35 W7 leaves direct C-ABI parity + M2/L1/L3/Astra-L1/C1 hostile tests + 200x fuzz (valgrind not installed)"))
     t))
 
-;; C11 runtime integration harness source for Gate 4 (Part 1: policy, M3 parity, H1 hardware-FP tests).
-(def- gate4-ubsan-c-src-a () -> str
+;; Gate 4 runtime includes, CUDA stubs and graph patch policy checks.
+(def- gate4-ubsan-c-policy () -> str
   (string-join
     (list
       "#define _GNU_SOURCE"
@@ -981,7 +981,14 @@
       "  rc = dlp_apply_plan_policy(st, pl, ds, 0, RT_DLPACK_RUN_CG_PATCH, &use_cg);"
       "  assert(rc == RT_FFI_E_POISONED && !pl->cg_patch_enable && !pl->cg_patch_release);"
       "  free(ds); free(pl); free(st);"
-      "}"
+      "}")
+    "\n"))
+
+;; Append the hardware floating-point parity probes after the policy setup.
+(def- gate4-ubsan-c-src-a () -> str
+  (string-join
+    (list
+      (gate4-ubsan-c-policy)
       "static void test_h1_hardware_fp_parity(void) {"
       "  RtFfiState *fh = alien_ml_ffi_create(\"cpu\", 0); assert(fh != NULL);"
       "  float *arr = (float *)calloc(4097, sizeof(float)); assert(arr != NULL);"
@@ -1254,6 +1261,7 @@
            (sh/file-p "ext/ml/build/rt_w10d_cuda_shampoo_cg_leaves_a.o")
            (sh/file-p "ext/ml/build/rt_w10d_cuda_shampoo_cg_leaves_b.o")
            (sh/file-p "ext/ml/build/rt_c9e_leaves.o")
+           (sh/file-p "ext/ml/build/rt_lib_ffi_leaves.o")
            (sh/file-p "ext/ml/build/rt_c8b_conv1d_leaves.o")
            (sh/file-p "ext/ml/build/rt_c8b_tts_leaves.o")
            (sh/file-p "ext/ml/build/rt_c8b_audio_omni_leaves.o"))
@@ -1302,7 +1310,7 @@
                           "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
                           "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
                           "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
-                          "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-DALIEN_ML_NO_GEN_MSL=1"
+                          "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-DALIEN_ML_NO_GEN_MSL=1"
                           "-I." "-Iext/ml" "-fPIC"))
          (o2-obj (sh/path-join tmp "prod_lib_o2.o"))
          (nat-obj (sh/path-join tmp "prod_lib_nat.o"))
@@ -1335,7 +1343,7 @@
                            "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
                            "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
                            "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
-                           "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-I." "-Iext/ml"))
+                           "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-I." "-Iext/ml"))
          (all-jobs (if (stringp cl)
                      (append base-jobs
                              (list (vec "ubsan_rt" (append (cons (str cl) ubsan-defs) (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-o)) nil nil nil)

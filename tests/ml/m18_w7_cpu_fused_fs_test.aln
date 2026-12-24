@@ -618,8 +618,8 @@
       "  return rt_ls_optimal_k(acc, dr, km, td, tv); }")
     "\n"))
 
-;; C11 Clang trapping-UBSan boundary tests (C2, H1, H2, R3 M2/M3, M4, M5, M6, M7).
-(def- ubsan-c-tests () -> str
+;; C11 trapping-UBSan boundary tests for metadata, scheduling and workspace limits.
+(def- ubsan-c-boundaries () -> str
   (string-join
     (list
       "static int test_c2_h1_h2_m2_m3(void) {"
@@ -680,7 +680,14 @@
       "  CHK(w7cf_ls_fill_target_slots((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)pr, 128, 0, 2, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0, \"H2 fill big pend\");"
       "  st[19] = 1; pr[0] = -1;"
       "  CHK(w7cf_ls_fill_target_slots((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)pr, 128, 0, 2, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0, \"H2 fill neg prop\");"
-      "  return 0; }"
+      "  return 0; }")
+    "\n"))
+
+;; Append M4-M7 and the remaining parity checks in the same translation unit.
+(def- ubsan-c-tests () -> str
+  (string-join
+    (list
+      (ubsan-c-boundaries)
       "static int test_m4_m5_m6_m7(void) {"
       "  /* M4: call production rt_ls_optimal_k from ext/ml/rt_cpu_fused_ops.h (2, 3, 15, 216, 1000) -> 3 */"
       "  int64_t ko = w7cf_call_prod_optimal_k(2, 3, 15, 216.0, 1000.0);"
@@ -890,7 +897,7 @@
                         "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
                         "-DALIEN_ML_HAVE_W4A_LEAVES" "-DALIEN_ML_HAVE_W4B_LEAVES"
                         "-DALIEN_ML_HAVE_W4C_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES"
-                        "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-c" osrc "-o" oobj)
+                        "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-c" osrc "-o" oobj)
                   ""))
            (_oc (chk! (cat "compile prod rt_ls_optimal_k shim: " (at or1 1) (at or1 2)) (fx= (at or1 0) 0)))
            (csrc (sh/path-join tmp "w7cf_ubsan.c"))

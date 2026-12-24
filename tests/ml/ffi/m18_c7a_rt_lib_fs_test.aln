@@ -1,0 +1,1166 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/m18_c7a_rt_lib_fs_test.aln -- Wave C7A freestanding Alien-S leaf certification suite.
+;;;
+;;; Verifies ext/ml/kernels/rt_lib_ffi_leaves.aln (16 GLOBAL HIDDEN c7a_ffi_* exports, 0 UND, 0 relocs)
+;;; wired into ext/ml/alien_ml_rt_lib.c across Linux (x86-64/AArch64 ELF64) and Darwin (AArch64 Mach-O 64):
+;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_C7A_RT_LIB_LEAVES -> #error (zero fallback stubs)
+;;;   Gate 2: 3-target cross-compile (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O 64), byte-identical
+;;;           determinism, hardened Pure-Alien ELF64 + Mach-O 64 parsers (dyld export trie, ULEB128
+;;;           60-bit overflow, cycle/DAG visit cap, empty-edge/duplicate-export rejection, SHT_NOBITS,
+;;;           sh_entsize == 24, positive symbol evidence, and synthetic positive/negative controls),
+;;;           16/16 live callers in alien_ml_rt_lib.o (-O2 & -march=native), 0 dynamic leaks in
+;;;           isolated fresh libc7a_audit and isolated tmp libalien_ml_rt (plus repo libalien_ml_rt
+;;;           when present, never mutating ext/ml/build on a clean checkout)
+;;;   Gate 3: 16/16 Pure-Alien C-ABI differential + edge/SIGILL/precedence/hostile-slice + 512-round
+;;;           fuzz (tests/ml/ffi/m18_c7a_rt_lib_cabi_test.aln) executed directly AND under Valgrind
+;;;           Memcheck (linked freestanding leaf machine code, 0 errors, 0 leaks)
+;;;   Gate 4: Live -DALIEN_ML_RT_FFI_SELFTEST compiled under Clang trapping-UBSan (C runtime code)
+;;;           + Pure-Alien 1 MiB alien_ml_ffi_rpc framing guard vs the same in-process memcpy + 3 memchr
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
+
+;; Aborts with a tagged failure message when ok is nil.
+(def- chk! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_c7a_rt_lib_fs_test FAIL: " label))))
+
+;; Resolves a build tool in ./build/<name> or on PATH.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((loc (sh/path-join "build" name)))
+    (if (sh/file-p loc)
+      loc
+      (let ((w (sh/which name)))
+        (if (null w) (error (cat "missing required tool: " name)) (str w))))))
+
+;; Detects host OS via uname -s.
+(def- host-os () -> str !exec
+  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Detects host CPU architecture via uname -m.
+(def- host-arch () -> str !exec
+  (let ((r (sh/exec-cmd (list "uname" "-m") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; True when host OS is macOS (Darwin).
+(def- darwin-p () -> bool !exec
+  (s/starts-with (host-os) "Darwin"))
+
+;; True when host architecture is AArch64 / arm64.
+(def- aarch64-p () -> bool !exec
+  (let ((m (host-arch)))
+    (or (equal m "aarch64") (equal m "arm64"))))
+
+;; Strips a single leading underscore (Darwin Mach-O C symbol prefix).
+(def- strip-us ((sym str)) -> str
+  (if (and (fx> (len sym) 0) (fx= (byte sym 0) 95))
+    (sub sym 1 (len sym))
+    sym))
+
+;; All 16 expected Wave C7A hidden exports, sorted.
+(def- c7a-all-syms () -> (list str)
+  (s/sort-strings
+    (list "c7a_ffi_async_dma_plan"
+          "c7a_ffi_backend_kind"
+          "c7a_ffi_code_status"
+          "c7a_ffi_create_check"
+          "c7a_ffi_ctx_find_slot"
+          "c7a_ffi_dlpack_export_plan"
+          "c7a_ffi_fill_view"
+          "c7a_ffi_fmt_paged_attn"
+          "c7a_ffi_fmt_qgemm"
+          "c7a_ffi_parse_handles"
+          "c7a_ffi_parse_internal_resp"
+          "c7a_ffi_pinned_find"
+          "c7a_ffi_pinned_prep_cleanup"
+          "c7a_ffi_plan_check_cg_out"
+          "c7a_ffi_shm_verb_kind"
+          "c7a_ffi_validate_args")))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien exact little-endian binary readers, encoders & ULEB128 decoder
+;; ---------------------------------------------------------------------------
+
+;; Decode a bounded little-endian halfword.
+(def- rd-u16 ((b str) (o i64)) -> i64
+  (if (or (fx< o 0) (fx> 2 (fx- (len b) o)))
+    (error "binary read u16 out of bounds")
+    (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8))))
+
+;; Combine two checked halfwords into a little-endian word.
+(def- rd-u32 ((b str) (o i64)) -> i64
+  (if (or (fx< o 0) (fx> 4 (fx- (len b) o)))
+    (error "binary read u32 out of bounds")
+    (fxor (rd-u16 b o) (fxshl (rd-u16 b (fx+ o 2)) 16))))
+
+;; Test a full-width field for nonzero bits without narrowing to a fixnum.
+(def- rd-u64-nz ((b str) (o i64)) -> bool
+  (if (or (fx< o 0) (fx> 8 (fx- (len b) o)))
+    (error "binary read u64 out of bounds")
+    (or (not (fx= (rd-u32 b o) 0)) (not (fx= (rd-u32 b (fx+ o 4)) 0)))))
+
+;; Reads unsigned 64-bit LE integer bounded by [0, lim], rejecting 61-bit fixnum wraparound.
+(def- rd-u64-bounded ((b str) (o i64) (lim i64) (tag str)) -> i64
+  (if (or (fx< o 0) (fx> 8 (fx- (len b) o)) (fx< lim 0))
+    (error (cat tag ": u64 out of bounds"))
+    (let ((lo (rd-u32 b o)) (hi (rd-u32 b (fx+ o 4))))
+      (if (fx> hi 268435455)
+        (error (cat tag ": u64 exceeds 60-bit bound"))
+        (let ((v (fxor lo (fxshl hi 32))))
+          (if (or (fx< v 0) (fx> v lim))
+            (error (cat tag ": u64 exceeds bound"))
+            v))))))
+
+;; Encode a little-endian halfword for the synthetic object fixtures.
+(def- enc-u16 ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255)))))
+
+;; Encode a little-endian word for a synthetic header.
+(def- enc-u32 ((v i64)) -> str
+  (bytes-concat (list (enc-u16 (fxand v 65535)) (enc-u16 (fxand (fxshr v 16) 65535)))))
+
+;; Write a fixture offset or size into a 64-bit little-endian field.
+(def- enc-u64 ((v i64)) -> str
+  (bytes-concat (list (enc-u32 (fxand v 4294967295)) (enc-u32 (fxand (fxshr v 32) 4294967295)))))
+
+;; Fill reserved fields and alignment gaps with zero bytes.
+(def- zpad ((n i64)) -> str
+  (let ((go (lambda (self rem acc)
+              (if (fx<= rem 0) (bytes-concat acc) (self self (fx- rem 1) (cons (bytes-byte 0) acc))))))
+    (go go n nil)))
+
+;; Encode a nonnegative trie offset using unsigned LEB128.
+(def- enc-uleb128 ((v i64)) -> str
+  (let ((lo (fxand v 127))
+        (rest (fxshr v 7)))
+    (if (fx= rest 0)
+      (bytes-byte lo)
+      (bytes-concat (list (bytes-byte (fxor lo 128)) (enc-uleb128 rest))))))
+
+;; Mutate one halfword while retaining every other byte of the control.
+(def- patch-u16 ((b str) (off i64) (val i64)) -> str
+  (bytes-concat (list (sub b 0 off) (enc-u16 val) (sub b (fx+ off 2) (len b)))))
+
+;; Mutate a 32-bit fixture field without changing the image size.
+(def- patch-u32 ((b str) (off i64) (val i64)) -> str
+  (bytes-concat (list (sub b 0 off) (enc-u32 val) (sub b (fx+ off 4) (len b)))))
+
+;; Locate the terminator without crossing the containing string table.
+(def- find-nul-bounded ((b str) (pos i64) (lim i64)) -> i64
+  (cond
+    ((fx>= pos lim) -1)
+    ((fx= (byte b pos) 0) pos)
+    (t (find-nul-bounded b (fx+ pos 1) lim))))
+
+;; Reject offsets and unterminated names outside the indicated string table.
+(def- rd-cstr-bounded ((b str) (soff i64) (slen i64) (idx i64) (tag str)) -> str
+  (if (or (fx< soff 0) (fx<= slen 0) (fx> slen (fx- (len b) soff))
+          (not (fx= (byte b (fx+ soff (fx- slen 1))) 0))
+          (fx< idx 0) (fx>= idx slen))
+    (error (cat tag ": invalid strtab or index"))
+    (let* ((start (fx+ soff idx))
+           (nul (find-nul-bounded b start (fx+ soff slen))))
+      (if (fx< nul start) (error (cat tag ": unterminated string")) (sub b start nul)))))
+
+;; Decodes unsigned LEB128 in b[pos..lim); rejects shift > 56 and at shift == 56 rejects
+;; continuation bit or payload > 15 so val <= 2^60 - 1 never wraps signed 61-bit fixnums.
+(def- rd-uleb128 ((b str) (pos i64) (lim i64) (shift i64) (acc i64)) -> (vec i64)
+  (cond
+    ((fx>= pos lim) (error "ULEB128 truncated"))
+    ((fx> shift 56) (error "ULEB128 60-bit fixnum overflow"))
+    (t
+     (let* ((bt (byte b pos))
+            (lo (fxand bt 127))
+            (cont (not (fx= (fxand bt 128) 0))))
+       (if (and (fx= shift 56) (or cont (fx> lo 15)))
+         (error "ULEB128 60-bit fixnum overflow")
+         (let ((nv (fxor acc (fxshl lo shift))))
+           (if (not cont)
+             (vec nv (fx+ pos 1))
+             (rd-uleb128 b (fx+ pos 1) lim (fx+ shift 7) nv))))))))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien fail-closed ELF64 ET_REL & ET_DYN parsers
+;; ---------------------------------------------------------------------------
+
+;; Scans ELF64 ET_REL section headers: exempts SHT_NOBITS (8) BEFORE clamping sh_size against file_len,
+;; rejects any non-empty relocation section, validates file bounds in subtraction form, and pins SHT_SYMTAB.
+(def- elf-scan-shdrs ((b str) (shoff i64) (shnum i64) (shstr-off i64) (shstr-len i64)
+                      (i i64) (sym-idx i64) (text-idx i64)) -> (vec i64)
+  (if (fx>= i shnum)
+    (if (or (fx< sym-idx 0) (fx< text-idx 0))
+      (error "ELF64 missing SHT_SYMTAB or .text")
+      (vec sym-idx text-idx))
+    (let* ((n (len b))
+           (p (fx+ shoff (fx* i 64)))
+           (sh-name (rd-u32 b p))
+           (sh-type (rd-u32 b (fx+ p 4)))
+           (sh-off (rd-u64-bounded b (fx+ p 24) n "elf sh_offset"))
+           (sh-sz (if (fx= sh-type 8)
+                    (rd-u64-bounded b (fx+ p 32) 1152921504606846975 "elf nobits sh_size")
+                    (rd-u64-bounded b (fx+ p 32) n "elf sh_size")))
+           (nm (rd-cstr-bounded b shstr-off shstr-len sh-name "elf shstrtab")))
+      (cond
+        ((and (or (fx= sh-type 4) (fx= sh-type 9)) (rd-u64-nz b (fx+ p 32)))
+         (error (cat "ELF64 non-empty relocation section: " nm)))
+        ((and (not (fx= sh-type 0)) (not (fx= sh-type 8)) (fx> sh-sz (fx- n sh-off)))
+         (error (cat "ELF64 section out of file bounds: " nm)))
+        ((fx= sh-type 2)
+         (if (fx>= sym-idx 0)
+           (error "ELF64 duplicate SHT_SYMTAB")
+           (elf-scan-shdrs b shoff shnum shstr-off shstr-len (fx+ i 1) i text-idx)))
+        ((equal nm ".text")
+         (if (not (fx= sh-type 1))
+           (error "ELF64 .text is not SHT_PROGBITS")
+           (elf-scan-shdrs b shoff shnum shstr-off shstr-len (fx+ i 1) sym-idx i)))
+        (t (elf-scan-shdrs b shoff shnum shstr-off shstr-len (fx+ i 1) sym-idx text-idx))))))
+
+;; Accept only defined hidden functions in the audited ELF text section as leaf exports.
+(def- elf-scan-leaf-syms ((b str) (sym-off i64) (nsyms i64) (str-off i64) (str-len i64)
+                          (shnum i64) (text-idx i64) (text-sz i64) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i nsyms)
+    (s/sort-strings acc)
+    (let* ((p (fx+ sym-off (fx* i 24)))
+           (st-name (rd-u32 b p))
+           (st-info (byte b (fx+ p 4)))
+           (st-other (byte b (fx+ p 5)))
+           (st-shndx (rd-u16 b (fx+ p 6)))
+           (bind (fxshr st-info 4))
+           (stype (fxand st-info 15))
+           (vis (fxand st-other 3)))
+      (cond
+        ((fx= i 0) (elf-scan-leaf-syms b sym-off nsyms str-off str-len shnum text-idx text-sz 1 acc))
+        ((fx= st-shndx 0)
+         (error (cat "ELF64 forbidden UND symbol: " (rd-cstr-bounded b str-off str-len st-name "elf sym"))))
+        ((or (fx< st-shndx 1) (fx>= st-shndx shnum)) (error "ELF64 invalid st_shndx"))
+        ((fx= bind 2) (error "ELF64 forbidden STB_WEAK symbol"))
+        ((fx= bind 0) (elf-scan-leaf-syms b sym-off nsyms str-off str-len shnum text-idx text-sz (fx+ i 1) acc))
+        ((not (fx= bind 1)) (error "ELF64 unexpected symbol binding"))
+        ((not (fx= vis 2))
+         (error (cat "ELF64 global symbol not STV_HIDDEN: " (rd-cstr-bounded b str-off str-len st-name "elf sym"))))
+        ((not (and (fx= st-shndx text-idx) (fx= stype 2))) (error "ELF64 global symbol not .text STT_FUNC"))
+        (t
+         (let* ((sv (rd-u64-bounded b (fx+ p 8) text-sz "elf st_value"))
+                (ss (rd-u64-bounded b (fx+ p 16) text-sz "elf st_size"))
+                (nm (rd-cstr-bounded b str-off str-len st-name "elf sym")))
+           (if (or (fx>= sv text-sz) (fx> ss (fx- text-sz sv)))
+             (error (cat "ELF64 st_value out of .text: " nm))
+             (elf-scan-leaf-syms b sym-off nsyms str-off str-len shnum text-idx text-sz (fx+ i 1) (cons nm acc)))))))))
+
+;; Parses and strictly audits a freestanding ELF64 ET_REL leaf object for exact e_machine (62=x86-64, 183=AArch64).
+(def- parse-elf64-leaf ((b str) (want-mach i64)) -> (list str)
+  (let ((n (len b)))
+    (if (or (fx< n 64) (not (fx= (byte b 0) 127)) (not (fx= (byte b 1) 69))
+            (not (fx= (byte b 2) 76)) (not (fx= (byte b 3) 70))
+            (not (fx= (byte b 4) 2)) (not (fx= (byte b 5) 1))
+            (not (fx= (rd-u16 b 16) 1)) (not (fx= (rd-u16 b 18) want-mach)))
+      (error "ELF64 invalid header, non-ET_REL, or wrong e_machine")
+      (let* ((shoff (rd-u64-bounded b 40 n "elf e_shoff"))
+             (shent (rd-u16 b 58))
+             (shnum (rd-u16 b 60))
+             (shstr (rd-u16 b 62)))
+        (if (or (not (fx= shent 64)) (fx<= shnum 0) (fx< shoff 64)
+                (fx>= shstr shnum) (fx> shnum (fx/ (fx- n shoff) 64)))
+          (error "ELF64 invalid section header table")
+          (let* ((sp (fx+ shoff (fx* shstr 64)))
+                 (shstr-off (rd-u64-bounded b (fx+ sp 24) n "elf shstr off"))
+                 (shstr-len (rd-u64-bounded b (fx+ sp 32) n "elf shstr len"))
+                 (_shs (if (or (not (fx= (rd-u32 b (fx+ sp 4)) 3))
+                               (fx<= shstr-len 0) (fx> shstr-len (fx- n shstr-off)))
+                         (error "ELF64 invalid shstrtab")
+                         t))
+                 (idxs (elf-scan-shdrs b shoff shnum shstr-off shstr-len 0 -1 -1))
+                 (sym-idx (at idxs 0)) (text-idx (at idxs 1))
+                 (txtp (fx+ shoff (fx* text-idx 64)))
+                 (text-sz (rd-u64-bounded b (fx+ txtp 32) n "elf text sz"))
+                 (symp (fx+ shoff (fx* sym-idx 64)))
+                 (sym-off (rd-u64-bounded b (fx+ symp 24) n "elf sym off"))
+                 (sym-sz (rd-u64-bounded b (fx+ symp 32) n "elf sym sz"))
+                 (sym-link (rd-u32 b (fx+ symp 40)))
+                 (sym-ent (rd-u64-bounded b (fx+ symp 56) 256 "elf sym entsize")))
+            (if (or (fx<= text-sz 0) (not (fx= sym-ent 24)) (fx<= sym-sz 0)
+                    (not (fx= (fxmod sym-sz 24) 0)) (fx> sym-sz (fx- n sym-off))
+                    (fx<= sym-link 0) (fx>= sym-link shnum))
+              (error "ELF64 empty .text or malformed SHT_SYMTAB")
+              (let* ((strp (fx+ shoff (fx* sym-link 64)))
+                     (str-off (rd-u64-bounded b (fx+ strp 24) n "elf str off"))
+                     (str-len (rd-u64-bounded b (fx+ strp 32) n "elf str len")))
+                (if (or (not (fx= (rd-u32 b (fx+ strp 4)) 3))
+                        (fx<= str-len 0) (fx> str-len (fx- n str-off)))
+                  (error "ELF64 invalid SHT_STRTAB linked from SHT_SYMTAB")
+                  (elf-scan-leaf-syms b sym-off (fx/ sym-sz 24) str-off str-len shnum text-idx text-sz 0 nil))))))))))
+
+;; Check every .dynsym name for leaks, but only count defined, externally visible globals/weaks.
+(def- elf-scan-dynsym-all ((b str) (soff i64) (cnt i64) (sto i64) (stl i64) (shnum i64) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i cnt)
+    (s/sort-strings acc)
+    (let* ((p (fx+ soff (fx* i 24)))
+           (name (rd-cstr-bounded b sto stl (rd-u32 b p) "dynsym"))
+           (shndx (rd-u16 b (fx+ p 6)))
+           (bind (fxshr (byte b (fx+ p 4)) 4))
+           (vis (fxand (byte b (fx+ p 5)) 3))
+           (public (and (fx> i 0) (not (fx= shndx 0)) (or (fx= bind 1) (fx= bind 2))
+                        (or (fx= vis 0) (fx= vis 3)))))
+      ;; SHN_ABS is a valid definition; extended indices need a side table we do not parse.
+      (cond
+        ((and (not (fx= shndx 65521)) (or (fx>= shndx shnum) (fx>= shndx 65280)))
+         (error "ELF64 invalid .dynsym section index"))
+        ((s/starts-with name "c7a_ffi_") (error (cat "ELF64 leaked .dynsym name: " name)))
+        (t (elf-scan-dynsym-all b soff cnt sto stl shnum (fx+ i 1) (if public (cons name acc) acc)))))))
+
+;; Locate the first section of the requested type, or return -1 if absent.
+(def- elf-find-shdr-type ((b str) (shoff i64) (shnum i64) (want-type i64) (i i64)) -> i64
+  (cond
+    ((fx>= i shnum) -1)
+    ((fx= (rd-u32 b (fx+ (fx+ shoff (fx* i 64)) 4)) want-type) i)
+    (t (elf-find-shdr-type b shoff shnum want-type (fx+ i 1)))))
+
+;; Validate the ELF64 ET_DYN section and symbol tables before collecting public definitions.
+(def- elf64-collect-dyn-exports ((b str)) -> (list str)
+  (let ((n (len b)))
+    (if (or (fx< n 64) (not (fx= (byte b 0) 127)) (not (fx= (byte b 1) 69))
+            (not (fx= (byte b 2) 76)) (not (fx= (byte b 3) 70))
+            (not (fx= (byte b 4) 2)) (not (fx= (byte b 5) 1))
+            (not (fx= (rd-u16 b 16) 3)))
+      (error "ELF64 invalid ET_DYN header")
+      (let* ((shoff (rd-u64-bounded b 40 n "dyn e_shoff"))
+             (shent (rd-u16 b 58))
+             (shnum (rd-u16 b 60)))
+        (if (or (not (fx= shent 64)) (fx<= shnum 0) (fx< shoff 64)
+                (fx> shnum (fx/ (fx- n shoff) 64)))
+          (error "ELF64 invalid ET_DYN section header table")
+          (let ((di (elf-find-shdr-type b shoff shnum 11 0)))
+            (if (fx< di 0)
+              (error "ELF64 shared object missing SHT_DYNSYM")
+              (let* ((dp (fx+ shoff (fx* di 64)))
+                     (doff (rd-u64-bounded b (fx+ dp 24) n "dynsym off"))
+                     (dsz (rd-u64-bounded b (fx+ dp 32) n "dynsym sz"))
+                     (dlink (rd-u32 b (fx+ dp 40)))
+                     (dent (rd-u64-bounded b (fx+ dp 56) 256 "dynsym entsize")))
+                (if (or (not (fx= dent 24)) (fx<= dsz 0) (not (fx= (fxmod dsz 24) 0))
+                        (fx> dsz (fx- n doff)) (fx<= dlink 0) (fx>= dlink shnum))
+                  (error "ELF64 malformed SHT_DYNSYM bounds or sh_entsize")
+                  (let* ((sp (fx+ shoff (fx* dlink 64)))
+                         (soff (rd-u64-bounded b (fx+ sp 24) n "dynstr off"))
+                         (ssz (rd-u64-bounded b (fx+ sp 32) n "dynstr sz")))
+                    (if (or (not (fx= (rd-u32 b (fx+ sp 4)) 3))
+                            (fx<= ssz 0) (fx> ssz (fx- n soff))
+                            (not (fx= (byte b (fx+ soff (fx- ssz 1))) 0)))
+                      (error "ELF64 invalid SHT_STRTAB linked from SHT_DYNSYM")
+                      (elf-scan-dynsym-all b doff (fx/ dsz 24) soff ssz shnum 0 nil))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien fail-closed Mach-O 64 MH_OBJECT & MH_DYLIB (incl. dyld trie)
+;; ---------------------------------------------------------------------------
+
+;; Check the section records of a Mach-O segment for forbidden relocations.
+(def- macho-check-sects ((b str) (p i64) (nsects i64) (i i64)) -> bool
+  (if (fx>= i nsects)
+    t
+    (let* ((sp (fx+ p (fx* i 80)))
+           (s-sz (rd-u64-bounded b (fx+ sp 40) (len b) "macho sect size"))
+           (s-off (rd-u32 b (fx+ sp 48)))
+           (reloff (rd-u32 b (fx+ sp 56)))
+           (nreloc (rd-u32 b (fx+ sp 60))))
+      (cond
+        ((or (not (fx= reloff 0)) (not (fx= nreloc 0))) (error "Mach-O section has forbidden relocations"))
+        ((fx> s-sz (fx- (len b) s-off)) (error "Mach-O section payload out of bounds"))
+        (t (macho-check-sects b p nsects (fx+ i 1)))))))
+
+;; Walk bounded object load commands to locate sections and the symbol table.
+(def- macho-scan-obj-cmds ((b str) (off i64) (end i64) (ncmds i64) (i i64) (saw-seg i64)
+                           (sym-off i64) (nsyms i64) (str-off i64) (str-sz i64) (saw-sym i64)) -> (vec i64)
+  (cond
+    ((fx>= i ncmds)
+     (if (or (not (fx= off end)) (fx< saw-seg 1) (not (fx= saw-sym 1)))
+       (error "Mach-O invalid load command table")
+       (vec sym-off nsyms str-off str-sz)))
+    ((fx> 8 (fx- end off)) (error "Mach-O load command truncated"))
+    (t
+     (let ((cmd (rd-u32 b off)) (cmdsz (rd-u32 b (fx+ off 4))))
+       (cond
+         ((or (fx< cmdsz 8) (not (fx= (fxand cmdsz 3) 0)) (fx> cmdsz (fx- end off)))
+          (error "Mach-O invalid cmdsize"))
+         ((fx= cmd 25)
+          (let ((nsects (if (fx>= cmdsz 72) (rd-u32 b (fx+ off 64)) -1)))
+            (if (or (fx< nsects 0) (not (fx= cmdsz (fx+ 72 (fx* nsects 80)))))
+              (error "Mach-O LC_SEGMENT_64 bad cmdsize")
+              (progn
+                (macho-check-sects b (fx+ off 72) nsects 0)
+                (macho-scan-obj-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1) (fx+ saw-seg 1)
+                                     sym-off nsyms str-off str-sz saw-sym)))))
+         ((fx= cmd 2)
+          (if (not (fx= cmdsz 24))
+            (error "Mach-O LC_SYMTAB bad cmdsize")
+            (macho-scan-obj-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1) saw-seg
+                                 (rd-u32 b (fx+ off 8)) (rd-u32 b (fx+ off 12))
+                                 (rd-u32 b (fx+ off 16)) (rd-u32 b (fx+ off 20)) (fx+ saw-sym 1))))
+         ((fx= cmd 11)
+          (if (or (not (fx= cmdsz 80))
+                  (not (fx= (rd-u32 b (fx+ off 28)) 0)) (not (fx= (rd-u32 b (fx+ off 56)) 0))
+                  (not (fx= (rd-u32 b (fx+ off 64)) 0)) (not (fx= (rd-u32 b (fx+ off 72)) 0)))
+            (error "Mach-O LC_DYSYMTAB invalid or forbids undef/reloc entries")
+            (macho-scan-obj-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1) saw-seg sym-off nsyms str-off str-sz saw-sym)))
+         (t (macho-scan-obj-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1) saw-seg sym-off nsyms str-off str-sz saw-sym)))))))
+
+;; Collect private external Mach-O leaf definitions and reject undefined dependencies.
+(def- macho-scan-leaf-syms ((b str) (sym-off i64) (nsyms i64) (str-off i64) (str-sz i64)
+                            (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i nsyms)
+    (s/sort-strings acc)
+    (let* ((p (fx+ sym-off (fx* i 16)))
+           (strx (rd-u32 b p))
+           (nt (byte b (fx+ p 4)))
+           (nsect (byte b (fx+ p 5)))
+           (ndesc (rd-u16 b (fx+ p 6)))
+           (n-type (fxand nt 14))
+           (is-ext (not (fx= (fxand nt 1) 0)))
+           (is-pext (not (fx= (fxand nt 16) 0)))
+           (nm (rd-cstr-bounded b str-off str-sz strx "macho sym")))
+      (cond
+        ((not (fx= (fxand nt 224) 0)) (error "Mach-O unexpected STAB"))
+        ((fx= n-type 0) (error (cat "Mach-O forbidden N_UNDF: " nm)))
+        ((not (fx= (fxand ndesc 192) 0)) (error (cat "Mach-O forbidden weak symbol: " nm)))
+        ((not is-ext) (macho-scan-leaf-syms b sym-off nsyms str-off str-sz (fx+ i 1) acc))
+        ((or (not is-pext) (not (fx= n-type 14)) (not (fx= nsect 1)))
+         (error (cat "Mach-O external missing N_PEXT or not N_SECT(1): " nm)))
+        (t (macho-scan-leaf-syms b sym-off nsyms str-off str-sz (fx+ i 1) (cons (strip-us nm) acc)))))))
+
+;; Parses and strictly audits a freestanding Mach-O 64 MH_OBJECT leaf (want-cpu 16777228 = ARM64).
+(def- parse-macho64-leaf ((b str) (want-cpu i64)) -> (list str)
+  (let ((n (len b)))
+    (if (or (fx< n 32) (not (fx= (rd-u32 b 0) 4277009103)) (not (fx= (rd-u32 b 12) 1))
+            (not (fx= (rd-u32 b 4) want-cpu)))
+      (error "Mach-O invalid header, non-MH_OBJECT, or wrong cputype")
+      (let* ((ncmds (rd-u32 b 16)) (szcmds (rd-u32 b 20)))
+        (if (or (fx<= ncmds 0) (fx< szcmds 0) (fx> szcmds (fx- n 32)))
+          (error "Mach-O load commands out of bounds")
+          (let* ((st (macho-scan-obj-cmds b 32 (fx+ 32 szcmds) ncmds 0 0 0 0 0 0 0))
+                 (so (at st 0)) (ns (at st 1)) (sto (at st 2)) (sts (at st 3)))
+            (if (or (fx< so 32) (fx> so n) (fx> ns (fx/ (fx- n so) 16))
+                    (fx< sto 32) (fx> sto n) (fx<= sts 0) (fx> sts (fx- n sto)))
+              (error "Mach-O LC_SYMTAB out of file bounds")
+              (macho-scan-leaf-syms b so ns sto sts 0 nil))))))))
+
+;; Hardened Mach-O dyld export trie walker state:
+;; tracks remaining visit budget (cap 65536), visited node offsets (rejects shared-node DAGs/cycles),
+;; seen terminal export names (rejects duplicate exports), and collected underscore-stripped symbols.
+(struct TrieState (budget i64) (visited (map i64 bool)) (seen (map str bool)) (syms (list str)))
+
+;; Decode each outgoing edge and extend the current export name for its child.
+(def- walk-export-children ((b str) (base i64) (lim i64) (pos i64) (rem i64) (cur str)
+                            (depth i64) (st TrieState)) -> TrieState
+  (if (fx<= rem 0)
+    st
+    (let ((nul (find-nul-bounded b pos lim)))
+      (cond
+        ((fx< nul pos) (error "dyld export trie: unterminated edge label"))
+        ((fx= nul pos) (error "dyld export trie: empty edge label refused"))
+        (t
+         (let* ((edge (sub b pos nul))
+                (cu (rd-uleb128 b (fx+ nul 1) lim 0 0))
+                (child-off (at cu 0))
+                (next-pos (at cu 1)))
+           (if (or (fx< child-off 0) (fx>= child-off (fx- lim base)))
+             (error "dyld export trie: child offset OOB")
+             (let ((st1 (walk-export-node b base lim (fx+ base child-off) (cat cur edge) (fx+ depth 1) st)))
+               (walk-export-children b base lim next-pos (fx- rem 1) cur depth st1)))))))))
+
+;; Bound all fields by the terminal, never borrowing a NUL or ULEB byte from the child count.
+;; Accepted flags (Apple <mach-o/loader.h> EXPORT_SYMBOL_FLAGS_*): KIND_MASK 0x03, WEAK_DEFINITION 0x04,
+;; REEXPORT 0x08 and STUB_AND_RESOLVER 0x10. FUNCTION_VARIANT 0x20 is also defined by Apple, but its extra
+;; payload is not modeled here and the runtime exports no variants, so it stays refused.
+(def- check-export-terminal! ((b str) (start i64) (end i64)) -> bool
+  (let* ((fu (rd-uleb128 b start end 0 0))
+         (flags (at fu 0))
+         (mode (fxand flags 24)))
+    ;; Kinds REGULAR, THREAD_LOCAL and ABSOLUTE only; REEXPORT and STUB_AND_RESOLVER are exclusive.
+    (if (or (fx= (fxand flags 3) 3) (not (fx= (fxand flags 31) flags)) (fx= mode 24))
+      (error "dyld export trie: invalid terminal flags or kind")
+      (let* ((field (rd-uleb128 b (at fu 1) end 0 0))
+             (pos (at field 1))
+             (next (cond
+                     ((fx= mode 8)
+                      (let ((nul (find-nul-bounded b pos end)))
+                        (if (fx< nul 0) (error "dyld export trie: unterminated import name") (fx+ nul 1))))
+                     ((fx= mode 16) (at (rd-uleb128 b pos end 0 0) 1))
+                     (t pos))))
+        (if (fx= next end) t (error "dyld export trie: trailing terminal bytes"))))))
+
+;; Validate the terminal before admitting its name as public export evidence.
+(def- walk-export-node ((b str) (base i64) (lim i64) (pos i64) (cur str)
+                        (depth i64) (st TrieState)) -> TrieState
+  (cond
+    ((fx<= (triestate-budget st) 0) (error "dyld export trie: visit budget (65536) exceeded"))
+    ((or (fx> depth 128) (fx< pos base) (fx>= pos lim))
+     (error "dyld export trie: node OOB or max depth exceeded"))
+    ((not (null (get (triestate-visited st) pos)))
+     (error "dyld export trie: cycle or shared node refused"))
+    (t
+     (let* ((tu (rd-uleb128 b pos lim 0 0))
+            (term-sz (at tu 0))
+            (p1 (at tu 1)))
+       (if (or (fx< term-sz 0) (fx>= p1 lim) (fx>= term-sz (fx- lim p1)))
+         (error "dyld export trie: terminal payload OOB")
+         (let* ((p2 (fx+ p1 term-sz))
+                (_terminal (if (fx> term-sz 0) (check-export-terminal! b p1 p2) t))
+                (vis1 (put (triestate-visited st) pos t))
+                (seen0 (triestate-seen st))
+                (syms0 (triestate-syms st))
+                (nm (strip-us cur))
+                (_dup (if (and (fx> term-sz 0) (not (null (get seen0 nm))))
+                        (error (cat "dyld export trie: duplicate export: " nm))
+                        t))
+                (seen1 (if (fx> term-sz 0) (put seen0 nm t) seen0))
+                (syms1 (if (fx> term-sz 0) (cons nm syms0) syms0))
+                (nch (byte b p2))
+                (st1 (make-triestate (fx- (triestate-budget st) 1) vis1 seen1 syms1)))
+           (walk-export-children b base lim (fx+ p2 1) nch cur depth st1)))))))
+
+;; Walk from the dyld trie root using fresh traversal and export-name sets.
+(def- walk-dyld-trie ((b str) (base i64) (lim i64)) -> (list str)
+  (triestate-syms (walk-export-node b base lim base "" 0 (make-triestate 65536 (map) (map) nil))))
+
+;; Strictly scans Mach-O 64 MH_DYLIB load commands within [32, end):
+;; validates alignment, exact/min cmdsize, final off == end, and every export-trie command immediately
+;; (rejecting duplicate/conflicting, zero-length, or OOB tries fail-closed without LC_SYMTAB fallback).
+;; Returns (vec tr-off tr-sz sym-off nsyms str-off str-sz).
+(def- macho-scan-dylib-cmds ((b str) (off i64) (end i64) (ncmds i64) (i i64)
+                             (tr-off i64) (tr-sz i64) (tcnt i64)
+                             (sym-off i64) (nsyms i64) (str-off i64) (str-sz i64) (scnt i64)) -> (vec i64)
+  (let ((n (len b)))
+    (cond
+      ((fx>= i ncmds)
+       (if (not (fx= off end))
+         (error "Mach-O MH_DYLIB load command span mismatch")
+         (vec tr-off tr-sz sym-off nsyms str-off str-sz)))
+      ((fx> 8 (fx- end off)) (error "Mach-O MH_DYLIB truncated load command"))
+      (t
+       (let ((cmd (rd-u32 b off))
+             (cmdsz (rd-u32 b (fx+ off 4))))
+         (cond
+           ((or (fx< cmdsz 8) (not (fx= (fxand cmdsz 3) 0)) (fx> cmdsz (fx- end off)))
+            (error "Mach-O MH_DYLIB invalid cmdsize or alignment"))
+           ((fx= cmd 2147483699)
+            (if (not (fx= cmdsz 16))
+              (error "Mach-O MH_DYLIB invalid LC_DYLD_EXPORTS_TRIE cmdsize")
+              (let ((eo (rd-u32 b (fx+ off 8))) (es (rd-u32 b (fx+ off 12))))
+                (cond
+                  ((fx<= es 0) (error "Mach-O MH_DYLIB zero-length LC_DYLD_EXPORTS_TRIE"))
+                  ((or (fx< eo end) (fx> eo n) (fx> es (fx- n eo)))
+                   (error "Mach-O MH_DYLIB LC_DYLD_EXPORTS_TRIE out of bounds"))
+                  ((fx> tcnt 0) (error "Mach-O MH_DYLIB duplicate or conflicting export trie"))
+                  (t (macho-scan-dylib-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1)
+                                            eo es (fx+ tcnt 1) sym-off nsyms str-off str-sz scnt))))))
+           ((or (fx= cmd 2147483682) (fx= cmd 34))
+            (if (not (fx= cmdsz 48))
+              (error "Mach-O MH_DYLIB invalid LC_DYLD_INFO cmdsize")
+              (let ((eo (rd-u32 b (fx+ off 40))) (es (rd-u32 b (fx+ off 44))))
+                (cond
+                  ((and (fx= eo 0) (fx= es 0))
+                   (macho-scan-dylib-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1)
+                                          tr-off tr-sz tcnt sym-off nsyms str-off str-sz scnt))
+                  ((fx<= es 0) (error "Mach-O MH_DYLIB zero-length LC_DYLD_INFO export trie"))
+                  ((or (fx< eo end) (fx> eo n) (fx> es (fx- n eo)))
+                   (error "Mach-O MH_DYLIB LC_DYLD_INFO export trie out of bounds"))
+                  ((fx> tcnt 0) (error "Mach-O MH_DYLIB duplicate or conflicting export trie"))
+                  (t (macho-scan-dylib-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1)
+                                            eo es (fx+ tcnt 1) sym-off nsyms str-off str-sz scnt))))))
+           ((fx= cmd 2)
+            (cond
+              ((not (fx= cmdsz 24))
+               (error "Mach-O MH_DYLIB invalid LC_SYMTAB cmdsize"))
+              ((fx> scnt 0) (error "Mach-O MH_DYLIB duplicate LC_SYMTAB"))
+              (t
+               (macho-scan-dylib-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1) tr-off tr-sz tcnt
+                                      (rd-u32 b (fx+ off 8)) (rd-u32 b (fx+ off 12))
+                                      (rd-u32 b (fx+ off 16)) (rd-u32 b (fx+ off 20)) (fx+ scnt 1)))))
+           ((fx= cmd 11)
+            (if (fx< cmdsz 80)
+              (error "Mach-O MH_DYLIB invalid LC_DYSYMTAB cmdsize")
+              (macho-scan-dylib-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1)
+                                     tr-off tr-sz tcnt sym-off nsyms str-off str-sz scnt)))
+           (t (macho-scan-dylib-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1)
+                                     tr-off tr-sz tcnt sym-off nsyms str-off str-sz scnt))))))))
+
+;; Validate every nlist string, including locals. Non-private externals can disprove isolation,
+;; but even a defined N_EXT symbol is not proof that dyld exports the name.
+(def- check-dylib-symtab! ((b str) (sym-off i64) (nsyms i64) (str-off i64) (str-sz i64) (i i64)) -> bool
+  (if (fx>= i nsyms)
+    t
+    (let* ((p (fx+ sym-off (fx* i 16)))
+           (name (rd-cstr-bounded b str-off str-sz (rd-u32 b p) "dylib sym"))
+           (nt (byte b (fx+ p 4))))
+      (if (and (fx= (fxand nt 241) 1) (s/starts-with (strip-us name) "c7a_ffi_"))
+        (error (cat "Mach-O leaked external LC_SYMTAB name: " name))
+        (check-dylib-symtab! b sym-off nsyms str-off str-sz (fx+ i 1))))))
+
+;; Only the dyld trie certifies public MH_DYLIB exports; LC_SYMTAB is optional.
+(def- macho64-collect-dylib-exports ((b str)) -> (list str)
+  (let ((n (len b)))
+    (if (or (fx< n 32) (not (fx= (rd-u32 b 0) 4277009103)) (not (fx= (rd-u32 b 12) 6)))
+      (error "Mach-O invalid MH_DYLIB header")
+      (let* ((ncmds (rd-u32 b 16)) (szcmds (rd-u32 b 20)))
+        (if (or (fx<= ncmds 0) (fx< szcmds 0) (fx> szcmds (fx- n 32)))
+          (error "Mach-O MH_DYLIB load command bounds invalid")
+          (let* ((st (macho-scan-dylib-cmds b 32 (fx+ 32 szcmds) ncmds 0 -1 0 0 -1 0 0 0 0))
+                 (tr-off (at st 0)) (tr-sz (at st 1))
+                 (so (at st 2)) (ns (at st 3)) (sto (at st 4)) (sts (at st 5))
+                 (end (fx+ 32 szcmds))
+                 (_sym (cond
+                         ((fx< so 0) t)
+                         ((or (fx< so end) (fx> so n) (fx> ns (fx/ (fx- n so) 16))
+                              (fx< sto end) (fx> sto n) (fx<= sts 0) (fx> sts (fx- n sto))
+                              (not (fx= (byte b (fx- (fx+ sto sts) 1)) 0)))
+                          (error "Mach-O MH_DYLIB invalid LC_SYMTAB bounds or string table"))
+                         (t (check-dylib-symtab! b so ns sto sts 0))))
+                 (exports (if (fx> tr-sz 0) (walk-dyld-trie b tr-off (fx+ tr-off tr-sz)) nil)))
+            (if (null exports)
+              (error "Mach-O MH_DYLIB missing or empty dyld export trie")
+              (s/sort-strings exports))))))))
+
+;; Collect symbols with the audited private prefix for leak diagnostics.
+(def- filter-prefix ((xs (list str)) (pfx str) (acc (list str))) -> (list str)
+  (if (null xs)
+    (s/sort-strings acc)
+    (filter-prefix (cdr xs) pfx (if (s/starts-with (car xs) pfx) (cons (car xs) acc) acc))))
+
+;; Require positive evidence for each expected public entry point.
+(def- check-required-syms! ((exports (list str)) (req (list str)) (label str)) -> bool
+  (if (null req)
+    t
+    (let ((want (car req)))
+      (chk! (cat label " missing required positive export: " want)
+            (not (null (member want exports))))
+      (check-required-syms! exports (cdr req) label))))
+
+;; Format-dispatching shared library dynamic-export audit:
+;; verifies 0 leaked c7a_ffi_* exports AND positive presence of every required public symbol.
+(def- audit-so-exports! ((b str) (label str) (req-pubs (list str))) -> bool
+  (let* ((n (len b))
+         (is-elf (and (fx>= n 4) (fx= (byte b 0) 127) (fx= (byte b 1) 69)
+                      (fx= (byte b 2) 76) (fx= (byte b 3) 70)))
+         (is-macho (and (fx>= n 4) (fx= (rd-u32 b 0) 4277009103)))
+         (_fmt (chk! (cat label " unknown binary format (neither ELF64 nor Mach-O 64)") (or is-elf is-macho)))
+         (exports (if is-elf (elf64-collect-dyn-exports b) (macho64-collect-dylib-exports b)))
+         (leaks (filter-prefix exports "c7a_ffi_" nil)))
+    (chk! (cat label " leaked c7a_ffi_* dynamic exports: " (string-join leaks ",")) (null leaks))
+    (check-required-syms! exports req-pubs label)
+    t))
+
+;; Apply the in-memory export checks to a linked library on disk.
+(def- audit-so-zero-leaks! ((so-path str) (label str) (req-pubs (list str))) -> bool !fs-ro
+  (audit-so-exports! (read-file so-path) (cat label " (" so-path ")") req-pubs))
+
+;; ---------------------------------------------------------------------------
+;; Synthetic positive & negative self-tests for ELF64 & Mach-O 64 parsers
+;; ---------------------------------------------------------------------------
+
+;; Fail the control if a malformed image is accepted without an error.
+(def- expect-reject! ((label str) (thunk any)) -> bool !try
+  (let ((tr (xa-try thunk)))
+    (chk! (cat "negative parser self-test must fail (" label "), got: " (str tr))
+          (not (eq (at tr 0) 'ok)))))
+
+;; Wrap synthetic load commands with a minimal Mach-O dylib header.
+(def- mk-macho-dylib ((ncmds i64) (szcmds i64) (body str)) -> str
+  (bytes-concat (list (enc-u32 4277009103) (enc-u32 16777228) (enc-u32 0) (enc-u32 6)
+                      (enc-u32 ncmds) (enc-u32 szcmds) (enc-u32 0) (enc-u32 0) body)))
+
+;; Builds a synthetic ELF64 ET_DYN binary with [0]=NULL, [1]=SHT_DYNSYM, [2]=SHT_STRTAB.
+(def- mk-synth-elf64-dyn ((etype i64) (sym-off i64) (sym-sz i64) (sym-ent i64) (dlink i64) (pad i64)
+                          (name str) (other i64)) -> str
+  (let* ((hdr (bytes-concat
+                (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (zpad 9)
+                      (enc-u16 etype) (enc-u16 62) (enc-u32 1) (enc-u64 0) (enc-u64 0) (enc-u64 64)
+                      (enc-u32 0) (enc-u16 64) (enc-u16 0) (enc-u16 0) (enc-u16 64) (enc-u16 3) (enc-u16 2))))
+         (sh0 (zpad 64))
+         (sh1 (bytes-concat (list (enc-u32 0) (enc-u32 11) (enc-u64 0) (enc-u64 0)
+                                  (enc-u64 sym-off) (enc-u64 sym-sz) (enc-u32 dlink) (enc-u32 0)
+                                  (enc-u64 8) (enc-u64 sym-ent))))
+         (strtab (bytes-concat (list (bytes-byte 0) name (bytes-byte 0))))
+         (sh2 (bytes-concat (list (enc-u32 0) (enc-u32 3) (enc-u64 0) (enc-u64 0)
+                                  (enc-u64 256) (enc-u64 (len strtab)) (enc-u32 0) (enc-u32 0)
+                                  (enc-u64 1) (enc-u64 0))))
+         (sym0 (zpad 24))
+         (sym1 (bytes-concat (list (enc-u32 1) (bytes-byte 18) (bytes-byte other) (enc-u16 1)
+                                   (enc-u64 0) (enc-u64 0)))))
+    (bytes-concat (list hdr sh0 sh1 sh2 strtab (zpad (fx- 24 (len strtab))) sym0 sym1 (zpad pad)))))
+
+;; Builds a synthetic ELF64 ET_REL leaf with SHT_NOBITS (.bss) of size bss-sz > file_len.
+(def- mk-synth-elf64-rel ((bss-sz i64) (sym-ent i64)) -> str
+  (let* ((shstr (bytes-concat (list (bytes-byte 0) ".text" (bytes-byte 0) ".bss" (bytes-byte 0)
+                                    ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0))))
+         ;; offsets: hdr=0..64, shdrs=64..384 (5*64), text=384..392, shstr=392..421, strtab=424..440, sym=440..488
+         (hdr (bytes-concat
+                (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (zpad 9)
+                      (enc-u16 1) (enc-u16 62) (enc-u32 1) (enc-u64 0) (enc-u64 0) (enc-u64 64)
+                      (enc-u32 0) (enc-u16 64) (enc-u16 0) (enc-u16 0) (enc-u16 64) (enc-u16 5) (enc-u16 3))))
+         (sh0 (zpad 64))
+         (sh1 (bytes-concat (list (enc-u32 1) (enc-u32 1) (enc-u64 6) (enc-u64 0)
+                                  (enc-u64 384) (enc-u64 8) (enc-u32 0) (enc-u32 0) (enc-u64 8) (enc-u64 0))))
+         (sh2 (bytes-concat (list (enc-u32 12) (enc-u32 2) (enc-u64 0) (enc-u64 0)
+                                  (enc-u64 440) (enc-u64 48) (enc-u32 3) (enc-u32 1) (enc-u64 8) (enc-u64 sym-ent))))
+         (sh3 (bytes-concat (list (enc-u32 20) (enc-u32 3) (enc-u64 0) (enc-u64 0)
+                                  (enc-u64 392) (enc-u64 (len shstr)) (enc-u32 0) (enc-u32 0) (enc-u64 1) (enc-u64 0))))
+         (sh4 (bytes-concat (list (enc-u32 7) (enc-u32 8) (enc-u64 3) (enc-u64 0)
+                                  (enc-u64 488) (enc-u64 bss-sz) (enc-u32 0) (enc-u32 0) (enc-u64 16) (enc-u64 0))))
+         (sym0 (zpad 24))
+         (sym1 (bytes-concat (list (enc-u32 1) (bytes-byte 18) (bytes-byte 2) (enc-u16 1) (enc-u64 0) (enc-u64 8)))))
+    (bytes-concat (list hdr sh0 sh1 sh2 sh3 sh4 (zpad 8) shstr (zpad (fx- 440 (fx+ 392 (len shstr)))) sym0 sym1))))
+
+;; Single-edge trie whose terminal is followed by a zero child count, outside the payload.
+(def- walk-synth-terminal ((payload str)) -> (list str)
+  (let ((b (bytes-concat (list (bytes-byte 0) (bytes-byte 1) "x" (bytes-byte 0) (bytes-byte 5)
+                               (enc-uleb128 (len payload)) payload (bytes-byte 0)))))
+    (walk-dyld-trie b 0 (len b))))
+
+;; Exercise each terminal layout with well-formed and independently malformed payloads.
+(def- selftest-terminals! () -> bool !try
+  (let ((reexport (bytes-concat (list (bytes-byte 8) (bytes-byte 1) "import")))
+        (stub (bytes-concat (list (bytes-byte 16) (enc-uleb128 128)))))
+    (chk! "dyld TLV" (equal (walk-synth-terminal (enc-u16 1)) (list "x")))
+    (chk! "dyld absolute" (equal (walk-synth-terminal (enc-u16 2)) (list "x")))
+    (chk! "dyld re-export" (equal (walk-synth-terminal (bytes-concat (list reexport (bytes-byte 0)))) (list "x")))
+    (chk! "dyld resolver" (equal (walk-synth-terminal (bytes-concat (list stub (enc-uleb128 256)))) (list "x")))
+    (chk! "dyld weak definition" (equal (walk-synth-terminal (enc-u16 4)) (list "x")))
+    (chk! "dyld weak TLV" (equal (walk-synth-terminal (enc-u16 5)) (list "x")))
+    (expect-reject! "invalid kind" (lambda () (walk-synth-terminal (enc-u16 3))))
+    (expect-reject! "invalid weak kind" (lambda () (walk-synth-terminal (enc-u16 7))))
+    (expect-reject! "undefined flag 0x40" (lambda () (walk-synth-terminal (enc-u16 64))))
+    (expect-reject! "undefined flag 0x80"
+                    (lambda () (walk-synth-terminal (bytes-concat (list (enc-uleb128 128) (bytes-byte 0))))))
+    (expect-reject! "conflicting flags" (lambda () (walk-synth-terminal (bytes-concat (list (enc-u16 24) (bytes-byte 0))))))
+    (expect-reject! "missing address" (lambda () (walk-synth-terminal (bytes-byte 0))))
+    (expect-reject! "missing import NUL" (lambda () (walk-synth-terminal reexport)))
+    (expect-reject! "missing resolver" (lambda () (walk-synth-terminal stub)))
+    (expect-reject! "trailing terminal byte" (lambda () (walk-synth-terminal (zpad 3))))))
+
+;; Mutate real leaf objects and exercise isolated shared-library fixtures.
+(def- selftest-parsers! ((elf-b str) (mac-b str)) -> bool (!io !try)
+  ;; Existing ET_REL / MH_OBJECT mutation controls
+  (expect-reject! "ELF64 wrong e_machine" (lambda () (parse-elf64-leaf (patch-u16 elf-b 18 183) 62)))
+  (expect-reject! "ELF64 non-ET_REL" (lambda () (parse-elf64-leaf (patch-u16 elf-b 16 3) 62)))
+  (expect-reject! "Mach-O wrong cputype" (lambda () (parse-macho64-leaf (patch-u32 mac-b 4 16777223) 16777228)))
+  (expect-reject! "Mach-O non-MH_OBJECT" (lambda () (parse-macho64-leaf (patch-u32 mac-b 12 6) 16777228)))
+  ;; ELF64 ET_REL SHT_NOBITS (.bss > file_len) positive control + bad symtab sh_entsize negative control
+  (let ((rel-bss (mk-synth-elf64-rel 1048576 24))
+        (rel-bad-ent (mk-synth-elf64-rel 0 16)))
+    (chk! "ELF64 ET_REL SHT_NOBITS > file_len accepted" (equal (parse-elf64-leaf rel-bss 62) (list ".text")))
+    (expect-reject! "ELF64 ET_REL bad symtab sh_entsize" (lambda () (parse-elf64-leaf rel-bad-ent 62))))
+  ;; ELF64 ET_DYN positive control + isolated negative controls (e_type, entsize, misaligned, OOB, dlink, missing pos)
+  (let* ((name "alien_ml_ffi_create")
+         (dyn-ok (mk-synth-elf64-dyn 3 280 48 24 2 16 name 0))
+         (protected (mk-synth-elf64-dyn 3 280 48 24 2 16 name 3))
+         (hidden (mk-synth-elf64-dyn 3 280 48 24 2 16 name 2))
+         (leak (mk-synth-elf64-dyn 3 280 48 24 2 16 "c7a_ffi_code_status" 2))
+         (dyn-etrel (mk-synth-elf64-dyn 1 280 48 24 2 16 name 0))
+         (dyn-bad-ent (mk-synth-elf64-dyn 3 280 48 16 2 16 name 0))
+         (dyn-misalign (mk-synth-elf64-dyn 3 280 50 24 2 16 name 0))
+         (dyn-oob (mk-synth-elf64-dyn 3 280 72 24 2 0 name 0))
+         (dyn-bad-link (mk-synth-elf64-dyn 3 280 48 24 9 16 name 0)))
+    (chk! "ELF64 STV_DEFAULT" (audit-so-exports! dyn-ok "synth-elf-ok" (list name)))
+    (chk! "ELF64 STV_PROTECTED" (audit-so-exports! protected "synth-elf-protected" (list name)))
+    ;; The second symbol starts at 280 + 24 and st_shndx is at byte 6.
+    (chk! "ELF64 SHN_ABS" (audit-so-exports! (patch-u16 dyn-ok 310 65521) "synth-elf-abs" (list name)))
+    (expect-reject! "ELF64 invalid definition index"
+                    (lambda () (audit-so-exports! (patch-u16 dyn-ok 310 15) "synth-elf-oob" (list name))))
+    (expect-reject! "ELF64 missing extended index table"
+                    (lambda () (elf64-collect-dyn-exports (patch-u16 dyn-ok 310 65535))))
+    (chk! "ELF64 hidden definition is well-formed but not public" (null (elf64-collect-dyn-exports hidden)))
+    (expect-reject! "ELF64 STV_HIDDEN" (lambda () (audit-so-exports! hidden "synth-elf-hidden" (list name))))
+    (expect-reject! "ELF64 hidden leak" (lambda () (audit-so-exports! leak "synth-elf-leak" nil)))
+    (expect-reject! "ELF64 ET_DYN missing positive symbol"
+                    (lambda () (audit-so-exports! dyn-ok "synth-elf-missing" (list "alien_ml_ffi_rpc"))))
+    (expect-reject! "ELF64 ET_DYN wrong e_type" (lambda () (elf64-collect-dyn-exports dyn-etrel)))
+    (expect-reject! "ELF64 ET_DYN sh_entsize != 24" (lambda () (elf64-collect-dyn-exports dyn-bad-ent)))
+    (expect-reject! "ELF64 ET_DYN misaligned dynsym" (lambda () (elf64-collect-dyn-exports dyn-misalign)))
+    (expect-reject! "ELF64 ET_DYN sh_offset+sh_size OOB" (lambda () (elf64-collect-dyn-exports dyn-oob)))
+    (expect-reject! "ELF64 ET_DYN dlink OOB" (lambda () (elf64-collect-dyn-exports dyn-bad-link))))
+  ;; Mach-O 64 dyld export trie positive/leak + ULEB128 60-bit overflow + cycle + empty edge + dup export
+  (selftest-terminals!)
+  (let* ((edge "_c7a_ffi_code_status")
+         (child-off (fx+ 2 (fx+ (len edge) 2)))
+         (trie-leak (bytes-concat (list (bytes-byte 0) (bytes-byte 1) edge (bytes-byte 0) (bytes-byte child-off)
+                                        (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+         (u8-cont (bytes-concat (list (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128)
+                                      (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128))))
+         (uleb-2p60 (bytes-concat (list u8-cont (bytes-byte 16) (bytes-byte 0))))
+         (uleb-cont56 (bytes-concat (list u8-cont (bytes-byte 128) (bytes-byte 1) (bytes-byte 0))))
+         (trie-cycle (bytes-concat (list (bytes-byte 0) (bytes-byte 1) "a" (bytes-byte 0) (bytes-byte 0))))
+         (trie-empty-edge (bytes-concat (list (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 4)
+                                              (bytes-byte 2) (zpad 3))))
+         ;; Duplicate export via two distinct nodes: "a"+"b" (off 15) and "ab" (off 19)
+         (trie-dup (bytes-concat (list (bytes-byte 0) (bytes-byte 2)
+                                       "a" (bytes-byte 0) (bytes-byte 10)
+                                       "ab" (bytes-byte 0) (bytes-byte 19)
+                                       (bytes-byte 0)
+                                       (bytes-byte 0) (bytes-byte 1) "b" (bytes-byte 0) (bytes-byte 15)
+                                       (bytes-byte 2) (zpad 3) (bytes-byte 2) (zpad 3))))
+         ;; Valid MH_DYLIB + load-command negative controls
+         (st1 (bytes-concat (list (bytes-byte 0) "_alien_ml_ffi_create" (bytes-byte 0))))
+         (lc-sym (bytes-concat (list (enc-u32 2) (enc-u32 24) (enc-u32 104) (enc-u32 1) (enc-u32 120) (enc-u32 (len st1)))))
+         (nl1 (bytes-concat (list (enc-u32 1) (bytes-byte 15) (bytes-byte 1) (enc-u16 0) (enc-u64 0))))
+         (ok-trie (bytes-concat (list (bytes-byte 0) (bytes-byte 1) "_c7a_audit_entry" (bytes-byte 0) (bytes-byte 20)
+                                      (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+         (lc-tr-ok (bytes-concat (list (enc-u32 2147483699) (enc-u32 16) (enc-u32 144) (enc-u32 (len ok-trie)))))
+         (lc-tr-oob (bytes-concat (list (enc-u32 2147483699) (enc-u32 16) (enc-u32 4096) (enc-u32 16))))
+         (lc-tr-zero (bytes-concat (list (enc-u32 2147483699) (enc-u32 16) (enc-u32 0) (enc-u32 0))))
+         (lc-inf-ok (bytes-concat (list (enc-u32 2147483682) (enc-u32 48) (zpad 32) (enc-u32 144) (enc-u32 (len ok-trie)))))
+         (dy-ok (mk-macho-dylib 2 40 (bytes-concat (list lc-sym lc-tr-ok (zpad 32) nl1 st1 (zpad 2) ok-trie))))
+         (dy-no-trie (mk-macho-dylib 1 24 (bytes-concat (list lc-sym (zpad 48) nl1 st1))))
+         (st-leak (bytes-concat (list (bytes-byte 0) "_c7a_ffi_code_status" (bytes-byte 0))))
+         (dy-leak (mk-macho-dylib 2 40 (bytes-concat (list lc-sym lc-tr-ok (zpad 32) nl1 st-leak (zpad 2) ok-trie))))
+         (dy-trunc (mk-macho-dylib 2 24 (bytes-concat (list lc-sym (zpad 48) nl1 st1))))
+         (dy-oob (mk-macho-dylib 2 40 (bytes-concat (list lc-sym lc-tr-oob (zpad 32) nl1 st1))))
+         (dy-zero (mk-macho-dylib 2 40 (bytes-concat (list lc-sym lc-tr-zero (zpad 32) nl1 st1))))
+         (dy-dup (mk-macho-dylib 2 64 (bytes-concat (list lc-tr-ok lc-inf-ok (zpad 48) ok-trie)))))
+    (chk! "dyld trie leak detection" (equal (walk-dyld-trie trie-leak 0 (len trie-leak)) (list "c7a_ffi_code_status")))
+    (chk! "Mach-O MH_DYLIB positive control" (audit-so-exports! dy-ok "synth-macho-ok" (list "c7a_audit_entry")))
+    (expect-reject! "Mach-O create only in LC_SYMTAB"
+                    (lambda () (audit-so-exports! dy-ok "symtab-only" (list "alien_ml_ffi_create"))))
+    (expect-reject! "Mach-O no export trie"
+                    (lambda () (audit-so-exports! dy-no-trie "no-trie" (list "alien_ml_ffi_create"))))
+    (expect-reject! "Mach-O missing trie even without required names"
+                    (lambda () (audit-so-exports! dy-no-trie "no-trie" nil)))
+    (expect-reject! "Mach-O LC_SYMTAB leak"
+                    (lambda () (audit-so-exports! dy-leak "symtab-leak" (list "c7a_audit_entry"))))
+    (expect-reject! "ULEB128 2^60 fixnum wrap" (lambda () (walk-dyld-trie uleb-2p60 0 (len uleb-2p60))))
+    (expect-reject! "ULEB128 shift-56 continuation" (lambda () (walk-dyld-trie uleb-cont56 0 (len uleb-cont56))))
+    (expect-reject! "dyld trie cycle/shared node" (lambda () (walk-dyld-trie trie-cycle 0 (len trie-cycle))))
+    (expect-reject! "dyld trie empty edge label" (lambda () (walk-dyld-trie trie-empty-edge 0 (len trie-empty-edge))))
+    (expect-reject! "dyld trie duplicate export" (lambda () (walk-dyld-trie trie-dup 0 (len trie-dup))))
+    (expect-reject! "Mach-O MH_DYLIB truncated cmds" (lambda () (macho64-collect-dylib-exports dy-trunc)))
+    (expect-reject! "Mach-O MH_DYLIB OOB export trie" (lambda () (macho64-collect-dylib-exports dy-oob)))
+    (expect-reject! "Mach-O MH_DYLIB zero-len export trie" (lambda () (macho64-collect-dylib-exports dy-zero)))
+    (expect-reject! "Mach-O MH_DYLIB duplicate export trie" (lambda () (macho64-collect-dylib-exports dy-dup))))
+  (print "[PASS] Gate 2a: hardened Pure-Alien ELF64 & Mach-O 64 (incl. dyld trie, SHT_NOBITS, entsize, positive-evidence) self-tests passed")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_C7A_RT_LIB_LEAVES -> #error
+;; ---------------------------------------------------------------------------
+
+;; Use the runtime's complete guard set and undefine only C7A for the negative compile.
+(def- gate1-fail-closed! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((obj (sh/path-join tmp "no_c7a.o"))
+         (r (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror")
+                                 (append (rb/cpu-leaf-defs) (list "-UALIEN_ML_HAVE_C7A_RT_LIB_LEAVES"
+                                                                  "-Iext/ml" "-c" "ext/ml/alien_ml_rt_lib.c" "-o" obj))) ""))
+         (diag (cat (at r 1) "\n" (at r 2))))
+    (chk! (cat "Gate 1 must fail closed without -DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES: " diag)
+          (and (not (fx= (at r 0) 0)) (s/contains diag "ALIEN_ML_HAVE_C7A_RT_LIB_LEAVES")))
+    (print "[PASS] Gate 1: ext/ml/alien_ml_rt_lib.c fails closed (#error) without -DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: 3-target cross-compile, determinism, 16/16 live callers, 0 .so leaks
+;; ---------------------------------------------------------------------------
+
+;; Extract C7A undefined references from the native symbol listing.
+(def- collect-und-c7a-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (s/sort-strings acc)
+    (let* ((toks (s/split-ws (car lines)))
+           (n (len toks))
+           (sym (if (fx>= n 2) (strip-us (nth (fx- n 1) toks)) "")))
+      (collect-und-c7a-lines (cdr lines)
+                             (if (and (s/starts-with sym "c7a_ffi_") (null (member sym acc)))
+                               (cons sym acc)
+                               acc)))))
+
+;; Verify the production object calls the exact expected leaf set.
+(def- check-live-callers! ((nm str) (obj str) (label str) (expected (list str))) -> bool !exec
+  (let* ((r (sh/exec-cmd (list nm "-u" obj) ""))
+         (_ok (chk! (cat "nm -u failed for " label ": " (at r 2)) (fx= (at r 0) 0)))
+         (got (collect-und-c7a-lines (s/split-lines (at r 1)) nil)))
+    (chk! (cat label " live c7a_ffi_* caller mismatch: got=" (string-join got ",")
+               " want=" (string-join expected ","))
+          (equal got expected))
+    t))
+
+;; Report the label, exit code and diagnostics of a failed parallel job.
+(def- check-par-ok! ((res (list any))) -> bool
+  (if (null res)
+    t
+    (let* ((r (car res)) (lbl (str (at r 0))) (rc (at r 1)) (err (str (at r 3))))
+      (chk! (cat lbl " failed (rc=" (str rc) "): " err) (fx= rc 0))
+      (check-par-ok! (cdr res)))))
+
+;; Select compile definitions or linker inputs without changing their order.
+(def- split-def-flags ((xs (list str)) (want-defs bool) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let* ((x (car xs)) (is-d (s/starts-with x "-D")))
+      (split-def-flags (cdr xs) want-defs (if (eq is-d want-defs) (cons x acc) acc)))))
+
+;; Seed only regular objects and their digests. A failed copy must not leave a partial cache hit.
+(def- seed-objects! ((names (list str)) (ov-dir str)) -> bool (!fs !fs-ro !exec)
+  (if (null names) t
+    (let* ((name (car names)) (src (sh/path-join "ext/ml/build" name)) (dst (sh/path-join ov-dir name)))
+      (if (and (or (s/ends-with name ".o") (s/ends-with name ".o.sha256"))
+               (not (sh/symlink-p src)) (sh/file-p src) (not (sh/cp-file src dst)))
+        (sys-unlink dst))
+      (seed-objects! (cdr names) ov-dir))))
+
+;; Missing or symlinked shared build directories fall back to a fresh private build.
+(def- seed-leaf-cache-ro! ((ov-dir str)) -> bool (!fs !fs-ro !exec)
+  (if (and (not (sh/symlink-p "ext/ml/build")) (sh/dir-p "ext/ml/build"))
+    (seed-objects! (sys-readdir "ext/ml/build") ov-dir)
+    t))
+
+;; Keeps non-empty lines (order preserved).
+(def- nonempty-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((fx= (len (car ls)) 0) (nonempty-lines (cdr ls) acc))
+    (t (nonempty-lines (cdr ls) (cons (car ls) acc)))))
+
+;; Returns the guards and objects of every leaf built inside ov-dir. rb/emit-ptx-overlays-into "w2+w4" would cache
+;; the W1C CPU leaf under ext/ml/build, so this runs the same batch builder and gives that leaf a private cache root.
+(def- isolated-leaf-flags! ((ar str) (alien str) (vf str) (ov-dir str)) -> (list str) (!io !fs !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln" "--batch-w2" "w2+w4"
+                               "--repo-root" "." "--out-dir" ov-dir "--visibility" "hidden"
+                               "--alien" alien "--verifier" vf) ""))
+         (_ok (chk! (cat "isolated w2+w4 leaf batch failed: " (at r 2)) (fx= (at r 0) 0)))
+         (cpu (rb/cpu-leaf-link-flags-at "." (sh/path-join ov-dir "cpu_leaves"))))
+    (chk! (cat "isolated W1C CPU leaf failed: " (str (cdr cpu))) (eq (car cpu) 'ok))
+    (append (nonempty-lines (s/split-lines (at r 1)) nil) (cdr cpu))))
+
+;; Builds an isolated libalien_ml_rt.{so,dylib} strictly inside tmp (never touches ext/ml/build).
+;; Returns (vec iso-so defs objs mtl-o).
+(def- build-isolated-rt-so! ((ar str) (alien str) (vf str) (cc str) (tmp str)) -> (vec any) (!io !fs !fs-ro !exec)
+  (let* ((ov-dir (sh/path-join tmp "ov"))
+         (_mk (sh/mkdir-p ov-dir))
+         (_seed (seed-leaf-cache-ro! ov-dir))
+         (all-flags (isolated-leaf-flags! ar alien vf ov-dir))
+         (r-rt (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                  "--out-dir" ov-dir "--alien" alien) ""))
+         (_ok-rt (chk! (cat "isolated build_rt_lib_leaves failed: " (at r-rt 2)) (fx= (at r-rt 0) 0)))
+         (defs (split-def-flags all-flags t nil))
+         (objs (append (list (sh/path-join ov-dir "rt_dlpack_leaves.o")
+                             (sh/path-join ov-dir "rt_dw_stream_leaves.o"))
+                       (split-def-flags all-flags nil nil)))
+         (darwin (darwin-p))
+         (mtl-o (sh/path-join tmp "rt_metal_ops.o"))
+         (_mtl (if darwin
+                 (let ((rm (sh/exec-cmd (append (list cc "-O1" "-fobjc-arc" "-fPIC" "-DALIEN_ML_NO_GEN_MSL=1")
+                                                defs (list "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" mtl-o)) "")))
+                   (chk! (cat "isolated Metal compile failed: " (at rm 2)) (fx= (at rm 0) 0)))
+                 t))
+         (iso-so (sh/path-join tmp (if darwin "libalien_ml_rt.dylib" "libalien_ml_rt.so")))
+         (leaf-a (sh/path-join tmp "libiso_leaves.a"))
+         (r-lk (if darwin
+                 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                            "-Wall" "-Wextra" "-Werror" "-fPIC" "-dynamiclib" "-fvisibility=hidden"
+                                            "-DALIEN_ML_NO_GEN_MSL=1")
+                                      defs
+                                      (list "-Iext/ml" "ext/ml/alien_ml_rt_lib.c" mtl-o)
+                                      objs
+                                      (list "-Wl,-unexported_symbol,_c7a_ffi_*" "-o" iso-so
+                                            "-framework" "Metal" "-framework" "Foundation" "-pthread" "-ldl" "-lm")) "")
+                 (let ((ra (sh/exec-cmd (append (list "ar" "rcs" leaf-a) objs) "")))
+                   (chk! (cat "ar rcs iso leaves failed: " (at ra 2)) (fx= (at ra 0) 0))
+                   (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                              "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-fvisibility=hidden"
+                                              "-DALIEN_ML_NO_GEN_MSL=1")
+                                        defs
+                                        (list "-Iext/ml" "ext/ml/alien_ml_rt_lib.c" leaf-a
+                                              "-Wl,--exclude-libs,libiso_leaves.a" "-o" iso-so
+                                              "-pthread" "-ldl" "-lm")) "")))))
+    (chk! (cat "isolated libalien_ml_rt link failed: " (at r-lk 2)) (fx= (at r-lk 0) 0))
+    (vec iso-so defs objs mtl-o)))
+
+;; Audit cross-target objects, linked visibility, deterministic builds and live C callers.
+(def- gate2-binary-and-liveness! ((ar str) (alien str) (comp str) (vf str) (cc str) (tmp str)) -> (vec any) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((src "ext/ml/kernels/rt_lib_ffi_leaves.aln")
+         (x64-o (sh/path-join tmp "c7a_x64.o"))
+         (x64-o2 (sh/path-join tmp "c7a_x64_det.o"))
+         (a64-o (sh/path-join tmp "c7a_a64.o"))
+         (mac-o (sh/path-join tmp "c7a_mac.o"))
+         (base-args (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                          "--src" src "--quoted-def" "auto" "--visibility" "hidden" "--no-cache"
+                          "--alien" alien "--compiler" comp "--verifier" vf))
+         (r1 (sh/exec-cmd (append base-args (list "--target" "x86-64-none" "--format" "elf64" "--out" x64-o)) ""))
+         (_c1 (chk! (cat "x86-64 ELF64 build failed: " (at r1 2)) (fx= (at r1 0) 0)))
+         (r1b (sh/exec-cmd (append base-args (list "--target" "x86-64-none" "--format" "elf64" "--out" x64-o2)) ""))
+         (_c1b (chk! (cat "x86-64 ELF64 det rebuild failed: " (at r1b 2)) (fx= (at r1b 0) 0)))
+         (r2 (sh/exec-cmd (append base-args (list "--target" "aarch64-none" "--format" "elf64" "--out" a64-o)) ""))
+         (_c2 (chk! (cat "AArch64 ELF64 build failed: " (at r2 2)) (fx= (at r2 0) 0)))
+         (r3 (sh/exec-cmd (append base-args (list "--target" "aarch64-none" "--format" "macho64" "--out" mac-o)) ""))
+         (_c3 (chk! (cat "AArch64 Mach-O 64 build failed: " (at r3 2)) (fx= (at r3 0) 0)))
+         (x64-b (read-file x64-o))
+         (a64-b (read-file a64-o))
+         (mac-b (read-file mac-o))
+         (expected (c7a-all-syms)))
+    (chk! "x86-64 ELF64 leaf object is not byte-deterministic" (equal x64-b (read-file x64-o2)))
+    (selftest-parsers! x64-b mac-b)
+    (chk! "x86-64 ELF64 exports mismatch" (equal (parse-elf64-leaf x64-b 62) expected))
+    (chk! "AArch64 ELF64 exports mismatch" (equal (parse-elf64-leaf a64-b 183) expected))
+    (chk! "AArch64 Mach-O 64 exports mismatch" (equal (parse-macho64-leaf mac-b 16777228) expected))
+    (print "[PASS] Gate 2b: 3-target cross-compile (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O 64) + determinism + 16/16 hidden exports, 0 UND, 0 relocs")
+    (let* ((darwin (darwin-p))
+           (arm64 (aarch64-p))
+           (native (if (and darwin arm64) "-mcpu=native" "-march=native"))
+           (host-o (cond (darwin mac-o) (arm64 a64-o) (t x64-o)))
+           (nm (find-tool "nm"))
+           (defs (append (rb/cpu-leaf-defs) (list "-Iext/ml")))
+           (lib-o (sh/path-join tmp "rt_lib_o2.o"))
+           (lib-nat-o (sh/path-join tmp "rt_lib_nat.o"))
+           (j1 (vec "alien_ml_rt_lib.c -O2"
+                    (append (list cc "-std=c11" "-O2" "-fPIC" "-ffp-contract=off" "-fno-fast-math"
+                                  "-Wall" "-Wextra" "-Werror")
+                            (append defs (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" lib-o)))
+                    nil nil 600))
+           (jobs (list j1
+                       (vec (cat "alien_ml_rt_lib.c -O2 " native)
+                            (append (list cc "-std=c11" "-O2" native "-fPIC"
+                                          "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
+                                    defs (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" lib-nat-o))
+                            nil nil 600)))
+           (_ok (check-par-ok! (sh/run-parallel 2 jobs)))
+           (_l1 (check-live-callers! nm lib-o "alien_ml_rt_lib.o (-O2)" expected))
+           (_l2 (check-live-callers! nm lib-nat-o (cat "alien_ml_rt_lib.o (-O2 " native ")") expected)))
+      (print (cat "[PASS] Gate 2c: 16/16 live c7a_ffi_* callers verified in alien_ml_rt_lib.o (-O2 & " native ")"))
+      ;; Link isolated fresh libc7a_audit.{so,dylib} and audit 0 leaks + positive c7a_audit_entry evidence.
+      (let* ((stub-src (sh/path-join tmp "fresh_so_stub.aln"))
+             (stub-o (sh/path-join tmp "fresh_so_stub.o"))
+             (so-path (sh/path-join tmp (if darwin "libc7a_audit.dylib" "libc7a_audit.so")))
+             (ar-a (sh/path-join tmp "libc7a_audit.a"))
+             (_ws (write-file stub-src "(def c7a_audit_entry () -> i64 (return 1))\n"))
+             (rs (sh/exec-cmd (list alien "--alien-s" "--target" (ch/host-target) "--file" stub-src
+                                    "--out-obj" stub-o) ""))
+             (_cs (chk! (cat "Alien-S audit stub compile failed: " (at rs 2)) (fx= (at rs 0) 0)))
+             (r-lk (if darwin
+                     (sh/exec-cmd (list cc "-dynamiclib" stub-o host-o "-Wl,-unexported_symbol,_c7a_ffi_*" "-o" so-path) "")
+                     (let ((ra (sh/exec-cmd (list "ar" "rcs" ar-a host-o) "")))
+                       (chk! (cat "ar rcs failed: " (at ra 2)) (fx= (at ra 0) 0))
+                       (sh/exec-cmd (list cc "-shared" stub-o "-Wl,--whole-archive" ar-a "-Wl,--no-whole-archive"
+                                          "-Wl,--exclude-libs,libc7a_audit.a" "-o" so-path) "")))))
+        (chk! (cat "fresh shared library link failed: " (at r-lk 2)) (fx= (at r-lk 0) 0))
+        (audit-so-zero-leaks! so-path "fresh tmp libc7a_audit" (list "c7a_audit_entry"))
+        ;; Build isolated tmp libalien_ml_rt.{so,dylib} (never writes ext/ml/build on clean checkout!).
+        (let* ((iso (build-isolated-rt-so! ar alien vf cc tmp))
+               (iso-so (str (at iso 0)))
+               (req-rt (list "alien_ml_ffi_create" "alien_ml_ffi_rpc"))
+               (_ai (audit-so-zero-leaks! iso-so "isolated tmp libalien_ml_rt" req-rt))
+               (repo-so (cond ((sh/file-p "ext/ml/build/libalien_ml_rt.so") "ext/ml/build/libalien_ml_rt.so")
+                              ((sh/file-p "ext/ml/build/libalien_ml_rt.dylib") "ext/ml/build/libalien_ml_rt.dylib")
+                              (t ""))))
+          (if (fx> (len repo-so) 0)
+            (progn
+              (audit-so-zero-leaks! repo-so "repo libalien_ml_rt" req-rt)
+              (print "[PASS] Gate 2d: 0 of 16 c7a_ffi_* dynamic leaks + positive public exports verified in libc7a_audit, isolated tmp libalien_ml_rt, and repo libalien_ml_rt"))
+            (progn
+              (print "[SKIP] Gate 2d: ext/ml/build/libalien_ml_rt not built yet on clean checkout (working tree left untouched)")
+              (print "[PASS] Gate 2d: 0 of 16 c7a_ffi_* dynamic leaks + positive public exports verified in libc7a_audit and isolated tmp libalien_ml_rt")))
+          (vec host-o iso-so (at iso 1) (at iso 2) (at iso 3)))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: Pure-Alien C-ABI 16/16 differential + 512-round fuzz + Valgrind
+;; ---------------------------------------------------------------------------
+
+;; Locates a built leaf object by basename in objs, failing closed if absent.
+(def- find-leaf-obj ((objs (list str)) (base str)) -> str
+  (cond
+    ((null objs) (error (cat "Gate 3 missing required leaf object: " base)))
+    ((or (equal (car objs) base) (s/ends-with (car objs) (cat "/" base))) (car objs))
+    (t (find-leaf-obj (cdr objs) base))))
+
+;; Exercise the standalone C ABI driver natively and under Memcheck.
+(def- gate3-cabi-and-valgrind! ((alien str) (cc str) (host-o str) (cmn-o str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((target (ch/host-target))
+         (drv-o (sh/path-join tmp "c7a_cabi_drv.o"))
+         (drv-bin (sh/path-join tmp "c7a_cabi_drv"))
+         (rc1 (sh/exec-cmd (list alien "--target" target "-O2" "--lib-dir" "lib"
+                                 "--file" "tests/ml/ffi/m18_c7a_rt_lib_cabi_test.aln"
+                                 "--out-obj" drv-o) ""))
+         (_c1 (chk! (cat "Gate 3 Pure-Alien C-ABI driver compile failed: " (at rc1 2)) (fx= (at rc1 0) 0)))
+         (rl1 (sh/exec-cmd (list cc "-O2" drv-o host-o cmn-o "-lpthread" "-ldl" "-lm" "-o" drv-bin) ""))
+         (_l1 (chk! (cat "Gate 3 Pure-Alien C-ABI driver link failed: " (at rl1 2)) (fx= (at rl1 0) 0)))
+         (rr1 (sh/exec-cmd (list drv-bin) ""))
+         (_r1 (chk! (cat "Gate 3a Pure-Alien C-ABI differential run failed: " (at rr1 1) " " (at rr1 2))
+                    (and (fx= (at rr1 0) 0) (s/contains (at rr1 1) "GATE3_ALL_16_OK"))))
+         (vg-w (sh/which "valgrind")))
+    (print "[PASS] Gate 3a: Pure-Alien C-ABI 16/16 differential + edge/SIGILL/precedence/hostile + 512-round fuzz passed")
+    (if (not (null vg-w))
+      (let ((rv (sh/exec-cmd (list (str vg-w) "--quiet" "--error-exitcode=99" "--leak-check=full" drv-bin) "")))
+        (chk! (cat "Gate 3b Valgrind Memcheck on linked leaf machine code failed: " (at rv 2))
+              (and (fx= (at rv 0) 0) (s/contains (at rv 1) "GATE3_ALL_16_OK")))
+        (print "[PASS] Gate 3b: Valgrind Memcheck on linked freestanding leaf machine code passed (0 errors, 0 leaks)"))
+      (print "[SKIP] Gate 3b: valgrind not present on host"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: Clang trapping-UBSan -DALIEN_ML_RT_FFI_SELFTEST + relative 1 MiB RPC guard
+;; ---------------------------------------------------------------------------
+
+;; Run the instrumented runtime selftest and the RPC framing performance controls.
+(def- gate4-ubsan-selftest-and-perf! ((alien str) (cc str) (tmp str) (iso-so str)
+                                      (defs (list str)) (objs (list str)) (mtl-o str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((darwin (darwin-p))
+         (clang-w (sh/which "clang"))
+         (ub-cc (if (null clang-w) cc (str clang-w)))
+         (trap-flag (if (null clang-w) "-fsanitize-undefined-trap-on-error" "-fsanitize-trap=undefined"))
+         (st-bin (sh/path-join tmp "rt_ffi_selftest_ubsan"))
+         (st-cmd (append (list ub-cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
+                               "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" trap-flag
+                               "-DALIEN_ML_RT_FFI_SELFTEST" "-DALIEN_ML_NO_GEN_MSL=1")
+                         defs
+                         (list "-Iext/ml" "ext/ml/alien_ml_rt_lib.c")
+                         (if darwin (list mtl-o) nil)
+                         objs
+                         (if darwin
+                           (list "-o" st-bin "-framework" "Metal" "-framework" "Foundation" "-pthread" "-ldl" "-lm")
+                           (list "-o" st-bin "-pthread" "-ldl" "-lm"))))
+         (rc-b (sh/exec-cmd st-cmd ""))
+         (_ok-b (chk! (cat "Gate 4a trapping-UBSan selftest compile failed: " (at rc-b 2)) (fx= (at rc-b 0) 0)))
+         (rc-r (sh/exec-cmd (list st-bin) "")))
+    (chk! (cat "Gate 4a trapping-UBSan -DALIEN_ML_RT_FFI_SELFTEST failed: " (at rc-r 1) "\n" (at rc-r 2))
+          (fx= (at rc-r 0) 0))
+    (print (cat "[PASS] Gate 4a: live -DALIEN_ML_RT_FFI_SELFTEST passed under trapping-UBSan on C runtime (" ub-cc "; all C OS/PathGuard selftests intact)"))
+    ;; Gate 4b: time a live plan as well as rejected-line framing. Release runs provide a matched base batch.
+    (let* ((target (ch/host-target))
+           (perf-o (sh/path-join tmp "c7a_rpc_perf.o"))
+           (perf-bin (sh/path-join tmp "c7a_rpc_perf"))
+           (rc-p (sh/exec-cmd (list alien "--target" target "-O2" "--lib-dir" "lib"
+                                    "--file" "tests/ml/ffi/m18_c7a_rt_lib_rpc_perf_cabi_test.aln"
+                                    "--out-obj" perf-o) ""))
+           (_cp (chk! (cat "Gate 4b Pure-Alien RPC perf compile failed: " (at rc-p 2)) (fx= (at rc-p 0) 0)))
+           (rl-p (sh/exec-cmd (list cc "-O2" perf-o iso-so (cat "-Wl,-rpath," tmp)
+                                    "-lpthread" "-ldl" "-lm" "-o" perf-bin) ""))
+           (_lp (chk! (cat "Gate 4b RPC perf link failed: " (at rl-p 2)) (fx= (at rl-p 0) 0)))
+           (base-ns (sh/getenv-or "ALIEN_ML_C7A_BASE_BATCH_NS" ""))
+           (rr-p (sh/exec-env (list (cons "LD_LIBRARY_PATH" tmp) (cons "DYLD_LIBRARY_PATH" tmp))
+                              (if (equal base-ns "") (list perf-bin) (list perf-bin base-ns)) "")))
+      (chk! (cat "Gate 4b PLAN_RUN or framing guard failed: " (at rr-p 1) " " (at rr-p 2))
+            (and (fx= (at rr-p 0) 0) (s/contains (at rr-p 1) "PLAN_RUN_BATCH_NS=")
+                 (s/contains (at rr-p 1) "FRAME_1MIB_NS=")))
+      (print (cat "[PASS] Gate 4b: tiny PLAN_RUN and 1 MiB RPC framing (" (s/trim (at rr-p 1)) ")"))
+      t)))
+
+;; Run all four gates in a private directory and report any failed assertion.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ar (find-tool "alien-run"))
+         (alien (find-tool "alien"))
+         (comp (find-tool "alien-compiler"))
+         (vf (find-tool "alien-ir-verify"))
+         (cc (find-tool "cc"))
+         (tmp (sh/mktemp-dir "m18_c7a_"))
+         (tr (xa-try (lambda ()
+                       (gate1-fail-closed! cc tmp)
+                       (let* ((g2 (gate2-binary-and-liveness! ar alien comp vf cc tmp))
+                              (host-o (str (at g2 0)))
+                              (iso-so (str (at g2 1)))
+                              (defs (at g2 2))
+                              (objs (at g2 3))
+                              (mtl-o (str (at g2 4))))
+                         (gate3-cabi-and-valgrind! alien cc host-o (find-leaf-obj objs "rt_common_leaves.o") tmp)
+                         (gate4-ubsan-selftest-and-perf! alien cc tmp iso-so defs objs mtl-o)
+                         t))))
+         (_rm (sh/rm-rf tmp)))
+    (if (eq (at tr 0) 'ok)
+      (progn (print "M18_C7A_RT_LIB_FS_OK") 0)
+      (progn (print-err (str (at tr 1))) 1))))

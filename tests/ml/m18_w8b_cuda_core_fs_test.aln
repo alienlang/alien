@@ -586,7 +586,7 @@
         "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
         "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
         "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
-        "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"))
+        "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"))
 
 (def- gate1-loop! ((cc str) (dir str) (cases (list (pair str str)))) -> bool (!io !fs !exec)
   (if (null cases) t
@@ -1072,7 +1072,8 @@
     "}\n"
     "int main(void) { test_leaves_a(); test_leaves_bc(); test_hostile_edge_cases(); fuzz_all_38(); printf(\"W8B_PARITY_FUZZ_OK\\n\"); return 0; }\n"))
 
-(def- c-header-diff-src () -> str
+;; Set up the real runtime headers and mock CUDA and NCCL calls for the differential probe.
+(def- c-header-diff-mocks () -> str
   (cat
     "#define _GNU_SOURCE\n"
     "#define ALIEN_ML_RT_LIBRARY 1\n"
@@ -1097,7 +1098,12 @@
     "static CUresult mock_graph_destroy(CUgraph g) { (void)g; return CUDA_SUCCESS; }\n"
     "static ncclResult_t mock_nccl_ar(const void *s, void *r, size_t c, ncclDataType_t dt, ncclRedOp_t op, ncclComm_t cm, CUstream st) {\n"
     "  (void)s; (void)r; (void)c; (void)dt; (void)op; (void)cm; (void)st; ++g_nccl_calls; return ncclSuccess;\n"
-    "}\n"
+    "}\n"))
+
+;; Run header parity and fault-injection checks against the mock driver.
+(def- c-header-diff-src () -> str
+  (cat
+    (c-header-diff-mocks)
     "int main(void) {\n"
     "  HCHK(RT_CU_CARVEOUT_MIN_SMEM_BYTES == 48640u);\n"
     "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); HCHK(st != NULL);\n"

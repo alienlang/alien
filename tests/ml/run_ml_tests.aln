@@ -2633,6 +2633,7 @@
              (list "Wave C7E freestanding Typed Alien-S mock CUDA/cuBLAS/NCCL leaves (m18_c7e)" '("tests/ml/ffi/m18_c7e_mock_cuda_fs_test.aln") "M18_C7E_MOCK_CUDA_FS_OK")
              (list "Wave 8E IO/Ckpt/Xform/MoE freestanding Typed Alien-S leaves (m18_w8e_io_ckpt_fs_test)" '("tests/ml/m18_w8e_io_ckpt_fs_test.aln") "M18_W8E_IO_CKPT_FS_OK")
              (list "Wave C7B freestanding Typed Alien-S interact+recsys leaves (m18_c7b)" '("tests/ml/ffi/m18_c7b_interact_recsys_fs_test.aln") "M18_C7B_INTERACT_RECSYS_FS_OK")
+             (list "Wave C7A alien_ml_rt_lib.c FFI freestanding Typed Alien-S leaves (m18_c7a)" '("tests/ml/ffi/m18_c7a_rt_lib_fs_test.aln") "M18_C7A_RT_LIB_FS_OK")
              (list "OSS Wave 4B GPU TBE Philox-4x32-10 SR suite (m18_w4b)" '("tests/ml/recsys/m18_w4b_gpu_tbe_sr_test.aln") "M18_W4B_GPU_TBE_SR_PASSED")
              (list "Wave 8D NCCL/TP4/EP8/8GPU freestanding Typed Alien-S leaves (m18_w8d_nccl_tp_ep_fs_test)" '("tests/ml/m18_w8d_nccl_tp_ep_fs_test.aln") "M18_W8D_NCCL_TP_EP_FS_OK")
              (list "Wave 8D bounded teardown & no-ncclCommDestroy probes (m18_w8d_teardown_probes_test)" '("tests/ml/m18_w8d_teardown_probes_test.aln") "M18_W8D_TEARDOWN_PROBES_OK")
