@@ -187,7 +187,8 @@
 (def- oracle-leaves ((dir str) (label str)) -> (list str) (!exec !io)
   (let ((base (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"))
         (core (cat dir "/am_core_leaf_s.o")) (aot (cat dir "/am_core_aot_leaf_s.o"))
-        (reload (cat dir "/am_core_reload_leaf_s.o")) (layout (cat dir "/am_layout_leaf_s.o")))
+        (reload (cat dir "/am_core_reload_leaf_s.o")) (layout (cat dir "/am_layout_leaf_s.o"))
+        (delta (cat dir "/am_reload_leaf_s.o")))
     (time-cmd-us (append base (list "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core))
                  (cat label " am_core_leaf_s"))
     (time-cmd-us (append base (list "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot))
@@ -197,7 +198,10 @@
     (time-cmd-us (append base (list "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj"
       layout))
                  (cat label " am_layout_leaf_s"))
-    (list core aot reload layout)))
+    (time-cmd-us (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-Os" "--verify-ir"
+                       "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta)
+                 (cat label " am_reload_leaf_s"))
+    (list core aot reload layout delta)))
 
 ;; Core C11 sources for oracle compilation.
 (def- core-srcs () -> (list str)

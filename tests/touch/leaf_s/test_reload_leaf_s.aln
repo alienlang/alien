@@ -1,0 +1,588 @@
+#!/usr/bin/env alien-run
+;;; Exercise the live C-ABI delta applicator over bounded AMBC/AMDP v1 inputs: parity, limit boundaries,
+;;; exact-exit source mutants and a fail-closed 8-target object ABI audit at -O2 and -Os.
+(import sh :as sh)
+(import str :as s)
+(import leaf_obj_audit :as oa)
+
+;; Each record carries two wire buffers, the output cap, and the expected status.
+(def- row ((base str) (patch str) (cap i64) (rc i64)) -> str
+  (cat (bytes-u32 (len base)) (bytes-u32 (len patch)) (bytes-u32 cap)
+       (bytes-u32 (fxand rc 4294967295)) base patch))
+
+;; Encode a u16 in the same little-endian order as a wire u32.
+(def- bytes-u16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+
+;; Write a changed scalar without modifying the rest of the fixture.
+(def- poke ((b str) (p i64) (v str)) -> str
+  (cat (sub b 0 p) v (sub b (+ p (len v)) (len b))))
+
+;; Build an AMBC header with two functions, both deliberately using opaque code words.
+(def- header ((size i64) (nc i64) (ns i64) (nw i64)) -> str
+  (cat "AMBC" (bytes-u32 1) (bytes-u32 size) (bytes-u32 3) (bytes-u64 7123)
+       (bytes-u32 nc) (bytes-u32 ns) (bytes-u16 2)
+       (bytes-u16 0) (bytes-u16 1) (bytes-u16 1) (bytes-u16 65535) (bytes-u16 65535) (bytes-u32 nw)))
+
+;; Append a matching wire digest to a base or target.
+(def- sign ((b str)) -> str (cat b (sha256 b)))
+
+;; Construct the AMDP header with the original and rebuilt AMBC digests.
+(def- delta-head ((b str) (target str) (nc i64) (ns i64) (nf i64)) -> str
+  (cat "AMDP" (bytes-u32 1) (sub b (- (len b) 32) (len b))
+       (sub target (- (len target) 32) (len target)) (bytes-u32 nc) (bytes-u32 ns) (bytes-u32 nf)))
+
+;; Exercise every proper truncation of a valid patch.
+(def- truncations ((b str) (p str) (n i64) (acc !strbuf)) -> str
+  (if (= n (len p)) (strbuf-to-str acc)
+    (truncations b p (+ n 1) (strbuf-push-str! acc (row b (sub p 0 n) 256 -1)))))
+
+;; Convert table-driven one-site edits into exact-status test rows.
+(def- edits ((b str) (p str) (cases (list (tuple i64 str i64))) (acc !strbuf)) -> str
+  (if (null cases) (strbuf-to-str acc)
+    (let ((e (car cases)))
+      (edits b p (cdr cases) (strbuf-push-str! acc (row b (poke p (at e 0) (at e 1)) 256 (at e 2)))))))
+
+;; Change base header and layout fields independently of the patch.
+(def- base-edits ((b str) (p str) (cases (list (tuple i64 str))) (acc !strbuf)) -> str
+  (if (null cases) (strbuf-to-str acc)
+    (let ((e (car cases)))
+      (base-edits b p (cdr cases) (strbuf-push-str! acc (row (poke b (at e 0) (at e 1)) p 256 -22))))))
+
+;; Byte flips have no fixed expected status; use them only when comparing two implementations.
+(def- flips ((b str) (p str) (i i64) (acc !strbuf)) -> str
+  (if (= i (len p)) (strbuf-to-str acc)
+    (let ((v (bytes-u16 (fxor (byte p i) 255))))
+      (flips b p (+ i 1) (strbuf-push-str! acc (row b (poke p i (sub v 0 1)) 256 1))))))
+
+;; Combine valid wire data, malformed fields, truncations, and overflow-focused variants.
+(def- corpus ((diff bool)) -> str
+  (let* ((f0 (cat (bytes-u32 0) (bytes-u32 1) (bytes-u32 0)))
+         (f1 (cat (bytes-u32 1) (bytes-u32 2) (bytes-u32 0)))
+         (z (bytes-u32 0)) (w0 (bytes-u32 11)) (w1 (bytes-u32 22))
+         (b (sign (cat (header 120 0 0 2) z f0 f1 w0 w1 z)))
+         (k (cat (bytes-u32 2) (bytes-u64 0)))
+         (string-wire (cat (bytes-u32 1) "x"))
+         (replace-fn (cat (bytes-u32 1) (bytes-u32 0) (bytes-u32 1) w0))
+         (target (sign (cat (header 144 1 1 2) k (bytes-u32 1) z (bytes-u32 1)
+                            (poke z 0 "x") f0 f1 w0 w0 z)))
+         (p (cat (delta-head b target 1 1 1) k string-wire replace-fn))
+         (bad-base (list (vec 0 "BAD!") (vec 4 (bytes-u32 2)) (vec 8 (bytes-u32 119))
+                         (vec 24 (bytes-u32 65537)) (vec 28 (bytes-u32 4294967295))
+                         (vec 32 (bytes-u16 0)) (vec 32 (bytes-u16 4097))
+                         (vec 44 z) (vec 44 (bytes-u32 524289)) (vec 48 (bytes-u32 2097153))
+                         (vec 52 (bytes-u32 1)) (vec 56 (bytes-u32 3)) (vec 84 (bytes-u32 1))))
+         (bad-patch (list (vec 0 "BAD!" -1) (vec 4 (bytes-u32 2) -1) (vec 6 (bytes-u16 1) -1)
+                          (vec 8 "!" -22) (vec 40 "!" -22) (vec 72 (bytes-u32 4294967295) -1)
+                          (vec 76 (bytes-u32 65537) -1) (vec 80 (bytes-u16 3) -1)
+                          (vec 82 (bytes-u16 1) -1) (vec 84 (bytes-u32 256) -1)
+                          (vec 88 (bytes-u64 -1) -1) (vec 96 (bytes-u32 65536) -1)
+                          (vec 100 (sub (bytes-u16 255) 0 1) -24) (vec 101 (bytes-u16 2) -1)
+                          (vec 103 (bytes-u16 17) -1) (vec 103 (bytes-u16 1) -1)
+                          (vec 105 (bytes-u16 65) -1) (vec 107 (bytes-u16 1) -1)
+                          (vec 109 z -1) (vec 109 (bytes-u32 4294967295) -1))))
+    (cat (row b p 256 0) (row b (delta-head b b 0 0 0) 256 0)
+         (row b p 143 -7) (row b (cat p "x") 256 -1)
+         (row b (cat (delta-head b target 1 1 2) k string-wire replace-fn replace-fn) 256 -1)
+         (row (sub b 0 79) p 256 -22)
+         (base-edits b p bad-base (strbuf-new 4096))
+         (edits b p bad-patch (strbuf-new 4096)) (truncations b p 0 (strbuf-new 32768))
+         (if diff (flips b p 0 (strbuf-new 32768)) ""))))
+
+;; Generate static ABI comparisons between the C mirror and generated layout.
+(def- field-checks ((fields (list str)) (parts (list str))) -> str
+  (if (null fields) (string-join (reverse parts) "")
+    (let* ((f (car fields))
+           (check (cat "_Static_assert(offsetof(AmReloadLayout, " f ") == amreloadbase_OFF_" f
+                       ", \"layout offset: " f "\");\n"
+                       "_Static_assert(_Generic(((AmReloadLayout *)0)->" f
+                       ", uint32_t: 1, default: 0), \"layout field type: " f "\");\n")))
+      (field-checks (cdr fields) (cons check parts)))))
+
+;; Record fields in declaration order; every one is a u32.
+(def- layout-fields () -> (list str)
+  (list "const_count" "str_count" "fn_count" "span_words" "str_pool_bytes" "str_entries_off" "str_bytes_off"
+        "fn_table_off" "code_off" "desc_len" "desc_off"))
+
+;; Report size, alignment and field drift at compile time; function declarations must also agree.
+(def- layout-checks () -> str
+  (cat "_Static_assert(sizeof(amreloadbase) == sizeof(AmReloadLayout), \"struct size\");\n"
+       "_Static_assert(_Alignof(amreloadbase) == _Alignof(AmReloadLayout), \"struct alignment\");\n"
+       (field-checks (layout-fields) nil)))
+
+;; C-ABI caller: keep input buffers exactly sized, check statuses, and record the output including sentinels.
+(def- caller () -> str
+  (cat "#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+       "#include \"am_runtime.h\"\n"
+       "static char trap_msg[48];\n"
+       "static unsigned trap_case;\n"
+       "static void trapped(int sig) { (void)sig; fputs(trap_msg, stderr); _Exit((int)trap_case); }\n"
+       "#ifndef PROBE_PARENT\n"
+       "#include \"am_reload_leaf_s.h\"\n"
+       (layout-checks)
+       "static int direct(const uint8_t *b, uint32_t nb, const uint8_t *p, uint32_t np, uint32_t mode) {\n"
+       "  amreloadbase layout;\n"
+       "  static uint32_t offsets[4096];\n"
+       "  memset(offsets, 0, sizeof(offsets));\n"
+       "  if (mode == 0) return (int)am_reload_s_base(b, nb, (uint32_t *)(void *)&layout);\n"
+       "  if (mode == 1) return (int)am_reload_s_consts(p, np, 1);\n"
+       "  if (mode < 200) return (int)am_reload_s_patch_words(p, np, 4, b + 52, 24, mode - 2, 2, offsets);\n"
+       "  if (am_reload_s_base(b, nb, (uint32_t *)(void *)&layout) != 0) return 249;\n"
+       "  return (int)am_reload_s_patch_words(p, np, 4, b + layout.fn_table_off, (int64_t)layout.fn_count * 12,\n"
+       "                                      mode - 200, layout.span_words, offsets);\n"
+       "}\n"
+       "#endif\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc != 2 && argc != 3) return 250;\n"
+       "  FILE *f = fopen(argv[1], \"rb\");\n"
+       "  if (!f) return 251;\n"
+       "  uint8_t hdr[16], out[256];\n"
+       "  unsigned i = 0;\n"
+       "  signal(SIGILL, trapped);\n"
+       "  signal(SIGTRAP, trapped);\n"
+       "  while (fread(hdr, sizeof(hdr), 1, f) == 1) {\n"
+       "    trap_case = ++i;\n"
+       "    snprintf(trap_msg, sizeof(trap_msg), \"case %u: got trap\\n\", i);\n"
+       "    uint32_t nb = am_rd_u32(hdr), np = am_rd_u32(hdr + 4), cap = am_rd_u32(hdr + 8);\n"
+       "    int32_t expected = am_rd_i32(hdr + 12);\n"
+       "    uint8_t *base = malloc(nb ? nb : 1), *patch = malloc(np ? np : 1);\n"
+       "    if (!base || !patch || cap > sizeof(out)) return 252;\n"
+       "    if (fread(base, 1, nb, f) != nb || fread(patch, 1, np, f) != np) return 253;\n"
+       "    memset(out, 0xa5, sizeof(out));\n"
+       "    size_t n = 999;\n"
+       "    int rc;\n"
+       "#ifndef PROBE_PARENT\n"
+       "    if (argc == 3) rc = direct(base, nb, patch, np, cap);\n"
+       "    else\n"
+       "#endif\n"
+       "      rc = am_bc_apply_delta(base, nb, patch, np, out, cap, &n);\n"
+       "    free(patch);\n"
+       "    free(base);\n"
+       "    if ((argc == 3 || expected != 1) && rc != expected) {\n"
+       "      fprintf(stderr, \"case %u: got %d, expected %d\\n\", i, rc, expected);\n"
+       "      return (int)i;\n"
+       "    }\n"
+       "    if (argc == 3) continue;\n"
+       "    if ((rc != 0 && n != 0) || n > cap) return 254;\n"
+       "    for (size_t j = cap; j < sizeof(out); ++j) if (out[j] != 0xa5) return 254;\n"
+       "    printf(\"%d %zu \", rc, n);\n"
+       "    for (size_t j = 0; j < sizeof(out); ++j) printf(\"%02x\", (unsigned)out[j]);\n"
+       "    putchar('\\n');\n"
+       "  }\n"
+       "  if (ferror(f) || !i || fclose(f)) return 255;\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Directly check validation statuses before hashes or downstream guards can mask a missed check.
+(def- mutant-inputs () -> str
+  (let* ((z (bytes-u32 0)) (one (bytes-u32 1)) (two (bytes-u32 2))
+         (f0 (cat z one z)) (f1 (cat one two z))
+         (b (sign (cat (header 120 0 0 2) z f0 f1 one two z)))
+         (fn1 (cat one z one two)) (p (cat z fn1)))
+    (cat (row b "" 0 0)
+         (row (poke b 8 (bytes-u32 119)) "" 0 -22)
+         (row (poke b 52 one) "" 0 -22)
+         (row (poke b 84 one) "" 0 -22)
+         (row b p 3 2)
+         (row b (poke p 6 (cat (bytes-u16 17) (bytes-u16 17))) 3 -1)
+         (row b (poke p 8 (bytes-u16 65)) 3 -1)
+         (row b (poke p 6 (bytes-u16 1)) 3 -1)
+         (row b (sub (poke p 12 z) 0 16) 3 -1)
+         (row b (cat p fn1) 4 -1)
+         (row b (cat p "x") 3 -1)
+         (row b (cat one (bytes-u64 288230376151711743)) 1 0)
+         (row b (cat one (bytes-u64 288230376151711744)) 1 -1)
+         (row b (cat two (bytes-u64 0)) 1 0)
+         (row b (cat two (bytes-u64 1)) 1 -1)
+         (row b (cat (bytes-u32 3) (bytes-u64 2)) 1 0)
+         (row b (cat (bytes-u32 3) (bytes-u64 3)) 1 -1)
+         (row b (cat (bytes-u32 258) (bytes-u64 0)) 1 -1)
+         (row b (cat z one z two one two) 3 3))))
+
+;; `n` zero bytes.
+(def- zeros ((n i64)) -> str (s/repeat (sub (bytes-u32 0) 0 1) n))
+
+;; One function-table entry spanning code words [start, stop).
+(def- span ((start i64) (stop i64)) -> str (cat (bytes-u32 start) (bytes-u32 stop) (bytes-u32 0)))
+
+;; A base whose section sizes all agree with its header, so only the leaf's own limits can reject it.
+(def- shaped ((nc i64) (ns i64) (nf i64) (nw i64) (pool i64) (dlen i64) (spans str)) -> str
+  (let* ((pad (fxand (+ pool 3) -4))
+         (size (+ 48 (* nc 12) 4 (* ns 8) pad (len spans) (* nw 4) 4 dlen 32)))
+    (cat "AMBC" (bytes-u32 1) (bytes-u32 size) (bytes-u32 3) (bytes-u64 7123) (bytes-u32 nc) (bytes-u32 ns)
+         (bytes-u16 nf) (bytes-u16 0) (bytes-u16 1) (bytes-u16 1) (bytes-u16 65535) (bytes-u16 65535)
+         (bytes-u32 nw) (zeros (* nc 12)) (bytes-u32 pool) (zeros (+ (* ns 8) pad)) spans (zeros (* nw 4))
+         (bytes-u32 dlen) (zeros (+ dlen 32)))))
+
+;; Rows 20..36: section limits at the cap and one past it, the padded pool, an overlong span and the size cap.
+(def- limit-rows () -> str
+  (let* ((one (s/repeat (span 0 1) 1)) (two (s/repeat (span 0 1) 2))
+         (base (lambda ((b str) (rc i64)) -> str (row b "" 0 rc))))
+    (cat (base (shaped 0 0 4096 1 0 0 (s/repeat (span 0 1) 4096)) 0)
+         (base (shaped 0 0 4097 1 0 0 (s/repeat (span 0 1) 4097)) -22)
+         (base (shaped 0 0 0 1 0 0 "") -22)
+         (base (shaped 0 0 0 0 0 0 "") -22)
+         (base (shaped 65536 0 1 1 0 0 one) 0)
+         (base (shaped 65537 0 1 1 0 0 one) -22)
+         (base (shaped 0 65536 1 1 0 0 one) 0)
+         (base (shaped 0 65537 1 1 0 0 one) -22)
+         (base (shaped 0 0 2 524288 0 0 (cat (span 0 524287) (span 524287 524288))) 0)
+         (base (shaped 0 0 2 524289 0 0 two) -22)
+         (base (shaped 0 0 2 2 2097152 0 two) 0)
+         (base (shaped 0 0 2 2 2097153 0 two) -22)
+         (base (shaped 0 0 2 2 5 0 two) 0)
+         (base (shaped 0 0 2 2 0 0 (cat (span 0 1) (span 0 3))) -22)
+         (base (shaped 0 0 2 2 0 (- 4194304 120) two) 0)
+         (base (shaped 0 0 2 2 0 (- 4194305 120) two) -22)
+         (base (shaped 0 0 1 0 0 0 one) -22))))
+
+;; Rows 37..44: the final word limit, the arity/locals limits and the constant tag and i59 edges.
+(def- value-rows () -> str
+  (let* ((z (bytes-u32 0)) (one (bytes-u32 1)) (two (bytes-u32 2))
+         (big (shaped 0 0 2 524288 0 0 (cat (span 0 524287) (span 524287 524288))))
+         (small (shaped 0 0 2 2 0 0 (cat (span 0 1) (span 1 2))))
+         (const (lambda ((tag i64) (v i64) (rc i64)) -> str (row small (cat (bytes-u32 tag) (bytes-u64 v)) 1 rc))))
+    (cat (row big (cat z one z one two) 201 524288)
+         (row big (cat z one z two one two) 201 -1)
+         (row small (cat z (bytes-u16 0) (bytes-u16 16) (bytes-u32 64) one two) 3 2)
+         (const 3 -1 -1)
+         (const 257 0 -1)
+         (const 259 0 -1)
+         (const 1 -288230376151711744 0)
+         (const 1 -288230376151711745 -1))))
+
+;; Rows 45..47: a 47 B base and a 120 B base claiming 65536 constants must be rejected before any load past
+;; the end, so dropping either guard traps on that exact row; then the empty base.
+(def- boundary-rows () -> str
+  (cat (row (sub (header 47 0 0 2) 0 47) "" 0 -22)
+       (row (cat (header 120 65536 0 1) (zeros 72)) "" 0 -22)
+       (row "" "" 0 -22)))
+
+;; Each one-site change must produce a semantic mismatch at its exact numbered fixture.
+(def- mutations () -> (list (tuple str str i64))
+  (list (vec "(< n 80)" "(< n 121)" 1)
+        (vec "(> n 4194304)" "(> n 119)" 1)
+        (vec "5423385921" "5423385922" 1)
+        (vec "(!= (load-u32 blob 8) n)" "(!= n n)" 2)
+        (vec "(> nc 65536)" "(>= nc 0)" 1)
+        (vec "(> ns 65536)" "(>= ns 0)" 1)
+        (vec "(u> (- nf 1) 4095)" "(u> (- nf 1) 0)" 1)
+        (vec "(u> (- nw 1) 524287)" "(u> (- nw 1) 0)" 1)
+        (vec "(> pool 2097152)" "(>= pool 0)" 1)
+        (vec "(> desc end)" "(>= desc end)" 1)
+        (vec "(!= dlen (- end desc))" "(< dlen (- end desc))" 4)
+        (vec "(>= start stop)" "(> start stop)" 3)
+        (vec "(> stop nw)" "(>= stop nw)" 1)
+        (vec "(> (+ fe 12) (len fns))" "(>= (+ fe 12) (len fns))" 5)
+        (vec "(> arity 16)" "(> arity 17)" 6)
+        (vec "(> local_word 64)" "(> local_word 65)" 7)
+        (vec "(> arity local_word)" "(> arity (+ local_word 1))" 8)
+        (vec "(u> (- wc 1) 524287)" "(> wc 524288)" 9)
+        (vec "(> next end)" "(>= next end)" 5)
+        (vec "(!= (ptr-load-u32 offsets idx) 0)" "(< (ptr-load-u32 offsets idx) 0)" 10)
+        (vec "(!= p end)" "(> p end)" 11)
+        (vec "(u> (- words 1) 524287)" "(u> (- words 1) 0)" 5)
+        (vec "(sar v 58)" "(sar v 57)" 12)
+        (vec "(u> (+ sign 1) 1)" "(u> (+ sign 1) 2)" 13)
+        (vec "(u< v out_strs)" "(u<= v out_strs)" 15)
+        (vec "(u<= v 2)" "(u<= v 3)" 17)
+        (vec "(= tag 2)" "(= (bit-and tag 255) 2)" 18)
+        (vec "(set! words (+ words (- wc base_wc)))" "(set! words words)" 19)))
+
+;; Loosened limits: each admits the first out-of-range (or rejects the last odd-sized) input of one bound.
+(def- loosened-mutations () -> (list (tuple str str i64))
+  (list (vec "(u> (- nf 1) 4095)" "(u> (- nf 1) 4096)" 21)
+        (vec "(u> (- nf 1) 4095)" "(u> nf 4096)" 22)
+        (vec "(> nc 65536)" "(> nc 65537)" 25)
+        (vec "(> ns 65536)" "(> ns 65537)" 27)
+        (vec "(u> (- nw 1) 524287)" "(u> (- nw 1) 524288)" 29)
+        (vec "(> pool 2097152)" "(> pool 2097153)" 31)
+        (vec "(bit-and (+ pool 3) -4)" "pool" 32)
+        (vec "(> stop nw)" "(> stop (+ nw 1))" 33)
+        (vec "(> n 4194304)" "(> n 4194305)" 35)
+        (vec "(u> (- words 1) 524287)" "(u> (- words 1) 524288)" 38)
+        (vec "(> arity 16)" "(>= arity 16)" 39)
+        (vec "(> local_word 64)" "(>= local_word 64)" 39)
+        (vec "(u<= v 2)" "(<= v 2)" 40)
+        (vec "(= tag 1)" "(= (bit-and tag 255) 1)" 41)
+        (vec "(= tag 3)" "(= (bit-and tag 255) 3)" 42)
+        (vec "(u> (+ sign 1) 1)" "(u> (+ sign 2) 2)" 44)
+        (vec "(< n 80)" "(< n 47)" 45)
+        (vec "(> (+ pool_size_off 4) end)" "(> (+ pool_size_off 4) 4194304)" 46)))
+
+;; Stop on any tool failure; in particular, a crashed test is not a semantic kill.
+(def- checked ((args (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd args "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat (str args) ": exit " (str (at r 0)) "\n" (at r 2))))))
+
+;; Demand fresh non-empty outputs: an exit 0 that wrote nothing must never pass.
+(def- need-written ((paths (list str))) -> bool !fs-ro
+  (if (oa/outputs-written paths) t (error (cat "missing or empty output: " (string-join paths " ")))))
+
+;; Create and return a private output subdirectory, so one leg can never read another leg's outputs.
+(def- subdir ((dir str) (name str)) -> str !fs
+  (let ((d (cat dir "/" name)))
+    (if (not (sh/mkdir-p d)) (error (cat "cannot create " d)) nil)
+    d))
+
+;; The per-optimization-level output directory.
+(def- opt-dir ((dir str) (opt str)) -> str !fs
+  (subdir dir (if (equal opt "-O2") "o2" "os")))
+
+;; Link just the real C ABI function with dead section stripping, not a copied parser.
+(def- link-probe ((cc str) (flags (list str)) (src str) (reload str) (leaf (list str)) (bin str))
+  -> str (!io !exec !fs-ro)
+  (oa/need-absent (list bin))
+  (let ((out (checked (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
+                                    "-ffunction-sections" "-fdata-sections" "-Iext/touch/core"
+                                    (cat "-I" (sh/dirname src)) "-Wl,--gc-sections")
+                              flags (list src reload) leaf (list "-o" bin)))))
+    (need-written (list bin))
+    out))
+
+;; Recompile and run each independent one-site mutant in the foreground, at paths unique to index `k`.
+;; Only the boundary rows (45 on) may be killed by a trap; every other mutant needs a wrong status.
+(def- mutate-loop ((dir str) (cc str) (target str) (source str) (cases (list (tuple str str i64))) (k i64))
+  -> i64 (!io !exec !fs !fs-ro)
+  (if (null cases) k
+    (let* ((m (car cases)) (old (at m 0)) (new (at m 1)) (want (at m 2))
+           (stem (cat dir "/mutant-" (str k)))
+           (path (cat stem ".aln")) (obj (cat stem ".o")) (bin (cat stem ".bin")))
+      (if (not (= (len (s/split-str source old)) 2)) (error (cat "AMDP mutant site ambiguous: " old)) nil)
+      (oa/need-absent (list path obj bin))
+      (write-file path (s/replace-all source old new))
+      (checked (list "build/alien" "--alien-s" "--hidden" "--target" target "-Os" "--verify-ir"
+                     "--file" path "--out-obj" obj))
+      (need-written (list obj))
+      (link-probe cc nil (cat dir "/caller.c") "ext/touch/core/am_reload.c" (list obj) bin)
+      (let ((r (sh/exec-cmd (list bin (cat dir "/mutant-cases") "direct") "")))
+        (if (and (= (at r 0) want) (s/starts-with (at r 2) (cat "case " (str want) ": got "))
+                 (if (>= want 45) (s/contains (at r 2) "got trap") (not (s/contains (at r 2) "got trap"))))
+          (mutate-loop dir cc target source (cdr cases) (+ k 1))
+          (error (cat "AMDP mutant " old " expected exit " (str want) ", got " (str (at r 0)) "\n" (at r 2))))))))
+
+;; Verify the unmodified probe first, then require semantic (not crash) exits for all mutants.
+(def- mutation-test ((dir str) (cc str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((source (read-file "ext/touch/core/am_reload_leaf_s.aln"))
+         (n (mutate-loop dir cc target source (append (mutations) (loosened-mutations)) 0)))
+    (print (cat "[PASS] AMDP " (str n) " exact-exit source mutants"))
+    0))
+
+;; Generate the ABI header in scratch; compiling the hosted probe verifies the C declarations.
+(def- build-leaf ((target str) (opt str) (dir str)) -> str (!io !exec !fs-ro)
+  (let* ((obj (cat dir "/am_reload_leaf_s.o")) (hdr (cat dir "/am_reload_leaf_s.h")))
+    (oa/need-absent (list obj hdr))
+    (checked (list "build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir"
+                   "--file" "ext/touch/core/am_reload_leaf_s.aln" "--emit-struct-defs" "--emit-header" hdr
+                   "--out-obj" obj))
+    (need-written (list obj hdr))
+    obj))
+
+;; Job for the shared 8-target object audit at one optimization level.
+(def- abi-job ((opt str)) -> (tuple str str (tuple str (list str)) (list str))
+  (vec "ext/touch/core/am_reload_leaf_s.aln" "am_reload_leaf_s"
+       (vec "am_reload_s_" (list "am_reload_s_base" "am_reload_s_patch_words" "am_reload_s_consts"))
+       (list opt "--emit-struct-defs")))
+
+;; Clang triple for one audit target.
+(def- clang-triple ((tgt str)) -> str
+  (cond ((equal tgt "x86-64-linux") "x86_64-linux-gnu")
+        ((equal tgt "aarch64-linux") "aarch64-linux-gnu")
+        ((equal tgt "x86-64-linux-android") "x86_64-linux-android28")
+        ((equal tgt "aarch64-linux-android") "aarch64-linux-android28")
+        ((equal tgt "aarch64-apple-ios") "arm64-apple-ios17.0")
+        ((equal tgt "aarch64-apple-ios-sim") "arm64-apple-ios17.0-simulator")
+        ((equal tgt "aarch64-apple-darwin") "arm64-apple-macos14.0")
+        (t "wasm32-unknown-unknown")))
+
+;; The production dev-ABI block of am_runtime.h (record and prototypes) without the visibility macro.
+(def- runtime-abi () -> str (!fs-ro)
+  (let* ((h (read-file "ext/touch/core/am_runtime.h"))
+         (a (string-find h "typedef struct {\n    uint32_t const_count;" 0))
+         (b (if (< a 0) -1 (string-find h "#endif" a))))
+    (if (< b 0) (error "am_runtime.h AMDP ABI block not found")
+      (s/replace-all (sub h a b) "AM_CORE_LEAF_HIDDEN " ""))))
+
+;; Count llvm-readobj lines whose trimmed text is `want`.
+(def- count-lines ((ls (list str)) (want str) (n i64)) -> i64
+  (if (null ls) n (count-lines (cdr ls) want (if (equal (s/trim (car ls)) want) (+ n 1) n))))
+
+;; llvm-readobj must exit 0 and list exactly three exports, each hidden (private extern on Mach-O).
+(def- readobj-exports ((readobj str) (obj str) (fmt i64)) -> i64 (!io !exec)
+  (let* ((ls (s/split-lines (checked (list readobj "--symbols" obj))))
+         (want (cond ((= fmt 0) (vec "Binding: Global (0x1)" "STV_HIDDEN (0x2)"))
+                     ((= fmt 1) (vec "Extern" "PrivateExtern"))
+                     (t (vec "Type: FUNCTION (0x0)" "VISIBILITY_HIDDEN (0x4)")))))
+    (if (and (= (count-lines ls (at want 0) 0) 3) (= (count-lines ls (at want 1) 0) 3)) 0
+      (error (cat "AMDP leaf export set drift: " obj)))))
+
+;; The three prototypes every generated header must declare, verbatim and in order.
+(def- leaf-protos () -> (list str)
+  (list "int64_t am_reload_s_base(const uint8_t *blob_base, int64_t blob_len, uint32_t *layout);"
+        (cat "int64_t am_reload_s_patch_words(const uint8_t *patch_base, int64_t patch_len, int64_t pos, "
+             "const uint8_t *fns_base, int64_t fns_len, int64_t count, int64_t base_words, uint32_t *offsets);")
+        "int64_t am_reload_s_consts(const uint8_t *entries_base, int64_t entries_len, int64_t out_strs);"))
+
+;; The twelve generated layout constants: the size, then one 4-byte-stride offset per field.
+(def- layout-defines ((fields (list str)) (off i64) (acc str)) -> str
+  (if (null fields) acc
+    (layout-defines (cdr fields) (+ off 4) (cat acc "#define amreloadbase_OFF_" (car fields) " " (str off) "\n"))))
+
+;; Header lines minus the per-target include guard, which is the only part allowed to differ.
+(def- header-body ((ls (list str)) (acc (list str))) -> str
+  (cond ((null ls) (string-join (reverse acc) "\n"))
+        ((s/contains (car ls) "_H_H") (header-body (cdr ls) acc))
+        (t (header-body (cdr ls) (cons (car ls) acc)))))
+
+;; Require the exact constant block, no thirteenth constant, and a body identical to the reference header.
+(def- need-same-header ((hdr str) (ref str)) -> bool !fs-ro
+  (let ((body (header-body (s/split-lines (read-file hdr)) nil))
+        (defines (layout-defines (layout-fields) 0 "#define amreloadbase_SIZEOF 44\n")))
+    (if (and (equal body ref) (s/contains body defines)
+             (= (len (s/split-str body "#define amreloadbase_")) 13))
+      t
+      (error (cat "AMDP generated header layout or prototype drift: " hdr)))))
+
+;; Per target: exact exports, header identity, then the header against am_runtime.h under strict C99 and C11.
+(def- audit-headers ((dir str) (cc str) (readobj str) (specs (list (tuple str (list str) i64 i64))) (abi str)
+                     (ref str) (done i64)) -> i64 (!io !exec !fs !fs-ro)
+  (if (null specs) done
+    (let* ((sp (car specs))
+           (stem (cat dir "/am_reload_leaf_s_" (at sp 0)))
+           (tu (cat stem ".c"))
+           (cmd (list cc (cat "--target=" (clang-triple (at sp 0))) "-ffreestanding" "-fsyntax-only"
+                      "-Wall" "-Wextra" "-Wpedantic" "-Werror" tu)))
+      (readobj-exports readobj (cat stem ".o") (at sp 2))
+      (need-same-header (cat stem ".h") ref)
+      (write-file tu (cat "#include <stdint.h>\n#include \"" stem ".h\"\n" abi))
+      (checked (append cmd (list "-std=c99")))
+      (checked (append cmd (list "-std=c11")))
+      (audit-headers dir cc readobj (cdr specs) abi ref (+ done 1)))))
+
+;; One optimization level: 0 UND and exact hidden leaves, headers, reserved registers and Wasm32 shadow stack.
+(def- audit-opt ((dir str) (cc str) (readobj str) (opt str) (ref str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((specs (oa/target-specs)))
+    (if (> (oa/run-targets "build/alien" (abi-job opt) dir specs 0) 0)
+      (error (cat "AMDP leaf object audit failed at " opt)) nil)
+    (let ((drift (oa/header-drift (abi-job opt) dir specs (leaf-protos))))
+      (if (not (null drift)) (error (cat "AMDP --emit-header prototype drift at " opt " on " (at drift 0))) nil))
+    (let ((n (audit-headers dir cc readobj specs (runtime-abi) ref 0)))
+      (if (not (= (oa/check-a64-regs dir "am_reload_leaf_s") 0))
+        (error (cat "AMDP leaf AArch64 reserved-register audit failed or llvm-objdump missing at " opt)))
+      (checked (list "build/alien-ir-verify" "--target" "wasm32-none" "--strict-unpriv" "--max-stack-bytes" "0"
+                     "--verify-wasm-fs" (cat dir "/am_reload_leaf_s_wasm32-none.o")))
+      n)))
+
+;; Fail-closed 16/16 gate: all 8 shipped targets at both -O2 and -Os, each level in its own directory.
+(def- abi-gate ((dir str) (cc str) (ref str)) -> i64 (!io !exec !fs !fs-ro)
+  (if-some (readobj (oa/find-tool "llvm-readobj"))
+    (let ((n (+ (audit-opt (opt-dir dir "-O2") cc readobj "-O2" ref)
+                (audit-opt (opt-dir dir "-Os") cc readobj "-Os" ref))))
+      (if (not (= n 16)) (error (cat "AMDP ABI audit covered " (str n) "/16 objects")) nil)
+      (print "[PASS] AMDP 16/16 8-target ABI audit (-O2, -Os): 3 hidden exports, 3 identical prototypes,"
+             "12 layout constants, 0 UND, 0 x18/x28, C99/C11, Wasm32 0 B shadow stack")
+      0)
+    (error "AMDP ABI audit requires llvm-readobj")))
+
+;; Freestanding C-ABI caller over the same corpus, linked with a read-only incbin fixture.
+(def- bare-caller () -> str
+  (cat "#include \"am_runtime.h\"\n"
+       "extern const uint8_t cases[], cases_end[];\n"
+       "static int run(void) {\n"
+       "  const uint8_t *p = cases;\n"
+       "  static uint8_t out[256];\n"
+       "  unsigned i = 0;\n"
+       "  while (p < cases_end) {\n"
+       "    ++i;\n"
+       "    uint32_t nb = am_rd_u32(p), np = am_rd_u32(p + 4), cap = am_rd_u32(p + 8);\n"
+       "    int32_t expected = am_rd_i32(p + 12);\n"
+       "    p += 16;\n"
+       "    am_memset(out, 0xa5, sizeof(out));\n"
+       "    size_t n = 999;\n"
+       "    int rc = am_bc_apply_delta(p, nb, p + nb, np, out, cap, &n);\n"
+       "    if (rc != expected || (rc != 0 && n != 0) || n > cap) return (int)i;\n"
+       "    for (size_t j = cap; j < sizeof(out); ++j) if (out[j] != 0xa5) return 254;\n"
+       "    p += nb + np;\n"
+       "  }\n"
+       "  return 0;\n"
+       "}\n"
+       "void _start(void) {\n"
+       "  register long x0 __asm__(\"x0\") = run();\n"
+       "  register long x8 __asm__(\"x8\") = 93;\n"
+       "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8) : \"memory\");\n"
+       "  __builtin_unreachable();\n"
+       "}\n"))
+
+;; Run the same fixed results against the statically linked AArch64 ELF without a sysroot.
+(def- qemu-test ((dir str) (cc str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((qemu (sh/find-qemu-aarch64)) (lld (sh/which "ld.lld")))
+    (if (and qemu lld)
+      (let* ((obj (build-leaf "aarch64-linux" "-Os" dir)) (bin (cat dir "/a64"))
+             (src (cat dir "/bare.c")) (asm-file (cat dir "/cases.S")) (data (cat dir "/fixed")))
+        (write-file data (corpus nil))
+        (write-file src (bare-caller))
+        (write-file asm-file (cat ".section .rodata\n.globl cases,cases_end\ncases:\n.incbin \"" data
+                                  "\"\ncases_end:\n.section .note.GNU-stack,\"\",@progbits\n"))
+        (oa/need-absent (list bin))
+        (checked (list cc "--target=aarch64-linux-gnu" (cat "--ld-path=" lld) "-nostdlib" "-static" "-ffreestanding"
+                       "-fno-builtin" "-std=c11" "-O2" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-Wl,--gc-sections"
+                       "-ffunction-sections" "-fdata-sections" "-Iext/touch/core" src asm-file
+                       "ext/touch/core/am_reload.c" obj "-o" bin))
+        (need-written (list bin))
+        (checked (list qemu bin))
+        (print "[PASS] AMDP AArch64 QEMU: fixed corpus and output bounds")
+        0)
+      (progn (print "[SKIP] AMDP AArch64 QEMU: qemu-aarch64 or ld.lld not found") 0))))
+
+;; Direct-mode boundary rows (checked before any hash) on one built probe, optionally under Valgrind.
+(def- direct-rows ((bin str) (rows str) (vg (? str))) -> str (!io !exec)
+  (checked (append (if vg (list vg "--leak-check=full" "--errors-for-leak-kinds=all" "--error-exitcode=99") nil)
+                   (list bin rows "direct"))))
+
+;; Check hosted, instrumented C and Valgrind paths sequentially on one isolated corpus.
+(def- hosted ((dir str) (cc str) (target str) (parent str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((od (opt-dir dir "-Os")) (src (cat od "/caller.c")) (obj (build-leaf target "-Os" od))
+         (data (cat od "/cases")) (bin (cat od "/probe")) (rows (cat od "/mutant-cases"))
+         (reload "ext/touch/core/am_reload.c") (compare (not (equal parent "")))
+         (_ (write-file src (caller))) (_ (write-file data (corpus compare)))
+         (_ (write-file rows (cat (mutant-inputs) (limit-rows) (value-rows) (boundary-rows))))
+         (_ (link-probe cc nil src reload (list obj) bin))
+         (got (checked (list bin data))))
+    (direct-rows bin rows nil)
+    (if compare
+      (let ((ref (cat od "/parent")))
+        (link-probe cc (list "-DPROBE_PARENT") src parent nil ref)
+        (if (equal got (checked (list ref data))) (print "[PASS] AMDP parent differential and byte-flip fuzz")
+          (error "AMDP parent status/output mismatch")))
+      (print "[SKIP] AMDP parent differential: no ALIEN_TOUCH_RELOAD_BASE source supplied"))
+    (let ((san (cat od "/san")))
+      (link-probe cc (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") src reload (list obj) san)
+      (checked (list san data))
+      (direct-rows san rows nil)
+      (print "[PASS] AMDP ASan+UBSan (instrumented C boundary): corpus and 47 boundary rows"))
+    (if-some (vg (sh/sys-which "valgrind"))
+      (progn (checked (list vg "--leak-check=full" "--errors-for-leak-kinds=all" "--error-exitcode=99" bin data))
+             (direct-rows bin rows vg)
+             (print "[PASS] AMDP Valgrind: zero errors and leaks"))
+      (print "[SKIP] AMDP Valgrind: valgrind not found"))
+    (let* ((od2 (opt-dir dir "-O2")) (src2 (cat od2 "/caller.c")) (o2 (build-leaf target "-O2" od2))
+           (o2-bin (cat od2 "/probe")))
+      (write-file src2 (caller))
+      (link-probe cc nil src2 reload (list o2) o2-bin)
+      (if (not (equal got (checked (list o2-bin data)))) (error "AMDP -Os/-O2 output mismatch") nil)
+      (direct-rows o2-bin rows nil))
+    (print "[PASS] AMDP -Os/-O2 statuses, truncations, output bounds, limit boundaries and generated host header")
+    (qemu-test (subdir dir "qemu") cc)
+    (abi-gate (subdir dir "abi") cc (header-body (s/split-lines (read-file (cat od "/am_reload_leaf_s.h"))) nil))
+    (mutation-test od cc target)))
+
+;; Run on Linux with the host's Typed Alien-S ABI.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((os (s/trim (checked (list "uname" "-s"))))
+         (arch (s/trim (checked (list "uname" "-m"))))
+         (cc (sh/sys-which "clang"))
+         (target (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
+         (parent (sh/getenv-or "ALIEN_TOUCH_RELOAD_BASE" "")))
+    (if (and (equal os "Linux") (or (equal arch "x86_64") (equal arch "aarch64")) cc)
+      (sh/with-temp-dir "amdp-leaf" (lambda ((dir str)) (hosted dir cc target parent)))
+      (progn (print "[SKIP] AMDP ELF host checks: Linux x86-64/AArch64 with clang required") 0))))

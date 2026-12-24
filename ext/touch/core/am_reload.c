@@ -218,141 +218,57 @@ int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
 /* Wave 10 Track B: AMDP v1 delta-patch applicator                           */
 /* ========================================================================= */
 
-/* Minimal non-allocating parse of a base AMBC: validates the top-level
- * section offsets against AM_BC_MAX_* ceilings. The trailing SHA-256 is
- * checked separately (and cross-checked against the AMDP header). */
-typedef struct {
-    uint32_t       const_count;
-    uint32_t       str_count;
-    uint16_t       fn_count;
-    uint16_t       entry_init, entry_update, entry_view;
-    uint16_t       entry_migrate, entry_render_row;
-    uint32_t       code_words;
-    uint32_t       str_pool_bytes;
-    uint32_t       cap_mask;
-    uint64_t       schema_hash;
-    uint32_t       consts_off;
-    uint32_t       str_entries_off;
-    uint32_t       str_bytes_off;
-    uint32_t       fn_table_off;
-    uint32_t       code_off;
-    uint32_t       desc_len;
-    uint32_t       desc_off;
-} BaseBc;
+_Static_assert(AM_MAGIC_AMBC == 0x43424D41U && AM_PROTO_VERSION == 1U && AM_AMBC_HDR_SIZE == 48U &&
+               AM_BC_SHA256_BYTES == 32U && AM_BC_MAX_BYTES == 4194304U && AM_BC_MAX_CONSTS == 65536U &&
+               AM_BC_MAX_STRS == 65536U && AM_BC_MAX_STR_POOL == 2097152U && AM_BC_MAX_FNS == 4096U &&
+               AM_BC_MAX_CODE_WORDS == 524288U && AM_BC_MAX_ARITY == 16U && AM_BC_MAX_LOCALS == 64U &&
+               AM_BC_CONST_WIRE_SIZE == 12U && AM_BC_STR_ENT_WIRE_SIZE == 8U && AM_BC_FN_ENT_WIRE_SIZE == 12U &&
+               AM_CONST_I59 == 1 && AM_CONST_STR == 2 && AM_CONST_IMM == 3 && AM_BC_IMM_NIL == 0 &&
+               AM_BC_IMM_TRUE == 2 && AM_I_MOB_MIN == -(INT64_C(1) << 58) && AM_I_MOB_MAX == (INT64_C(1) << 58) - 1 &&
+               AM_ERR_INVALID == -1 && AM_ERR_VERIFY == -22, "AMDP leaf protocol drift");
 
-static int parse_base_ambc(const uint8_t *buf, size_t len, BaseBc *b) {
-    if (buf == NULL || b == NULL) return AM_ERR_INVALID;
-    if (len < (size_t)AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES || len > AM_BC_MAX_BYTES) return AM_ERR_VERIFY;
-    am_memset(b, 0, sizeof(*b));
-    if (am_rd_u32(buf) != AM_MAGIC_AMBC || am_rd_u16(buf + 4) != AM_PROTO_VERSION ||
-        am_rd_u16(buf + 6) != 0U || (size_t)am_rd_u32(buf + 8) != len) return AM_ERR_VERIFY;
-    b->cap_mask = am_rd_u32(buf + 12); b->schema_hash = am_rd_u64(buf + 16);
-    b->const_count = am_rd_u32(buf + 24); b->str_count = am_rd_u32(buf + 28);
-    b->fn_count = am_rd_u16(buf + 32); b->entry_init = am_rd_u16(buf + 34);
-    b->entry_update = am_rd_u16(buf + 36); b->entry_view = am_rd_u16(buf + 38);
-    b->entry_migrate = am_rd_u16(buf + 40); b->entry_render_row = am_rd_u16(buf + 42);
-    b->code_words = am_rd_u32(buf + 44);
-    if (b->const_count > AM_BC_MAX_CONSTS || b->str_count > AM_BC_MAX_STRS ||
-        b->fn_count < 1U || b->fn_count > AM_BC_MAX_FNS ||
-        b->code_words < 1U || b->code_words > AM_BC_MAX_CODE_WORDS) return AM_ERR_VERIFY;
-    uint64_t end = (uint64_t)len - AM_BC_SHA256_BYTES, p = AM_AMBC_HDR_SIZE;
-    b->consts_off = (uint32_t)p;
-    p += (uint64_t)b->const_count * AM_BC_CONST_WIRE_SIZE;
-    if (p > end || end - p < 4U) return AM_ERR_VERIFY;
-    b->str_pool_bytes = am_rd_u32(buf + p); p += 4U;
-    if (b->str_pool_bytes > AM_BC_MAX_STR_POOL) return AM_ERR_VERIFY;
-    b->str_entries_off = (uint32_t)p; p += (uint64_t)b->str_count * AM_BC_STR_ENT_WIRE_SIZE;
-    if (p > end) return AM_ERR_VERIFY;
-    b->str_bytes_off = (uint32_t)p; p += ((uint64_t)b->str_pool_bytes + 3U) & ~(uint64_t)3U;
-    if (p > end) return AM_ERR_VERIFY;
-    b->fn_table_off = (uint32_t)p; p += (uint64_t)b->fn_count * AM_BC_FN_ENT_WIRE_SIZE;
-    if (p > end) return AM_ERR_VERIFY;
-    b->code_off = (uint32_t)p; p += (uint64_t)b->code_words * 4U;
-    if (p > end || end - p < 4U) return AM_ERR_VERIFY;
-    for (uint32_t i = 0; i < b->fn_count; ++i) {
-        const uint8_t *fe = buf + b->fn_table_off + (size_t)i * AM_BC_FN_ENT_WIRE_SIZE;
-        uint32_t pc_s = am_rd_u32(fe), pc_e = am_rd_u32(fe + 4U);
-        if (pc_s >= pc_e || pc_e > b->code_words) return AM_ERR_VERIFY;
-    }
-    b->desc_len = am_rd_u32(buf + p); p += 4U;
-    b->desc_off = (uint32_t)p;
-    return (end - p == b->desc_len) ? AM_OK : AM_ERR_VERIFY;
-}
-
-static bool amdp_u32_add_le(uint32_t a, uint32_t b, uint32_t limit) {
-    return b <= limit && a <= limit - b;
-}
+/* am_reload_s_base writes this record as native u32 words at the offsets of its AmReloadBase layout. */
+#define AMR_U32_AT(f, off) (offsetof(AmReloadLayout, f) == (off) && \
+                            _Generic(((AmReloadLayout *)0)->f, uint32_t: 1, default: 0))
+_Static_assert(sizeof(AmReloadLayout) == 44U && _Alignof(AmReloadLayout) == 4U &&
+               AMR_U32_AT(const_count, 0U) && AMR_U32_AT(str_count, 4U) && AMR_U32_AT(fn_count, 8U) &&
+               AMR_U32_AT(span_words, 12U) && AMR_U32_AT(str_pool_bytes, 16U) && AMR_U32_AT(str_entries_off, 20U) &&
+               AMR_U32_AT(str_bytes_off, 24U) && AMR_U32_AT(fn_table_off, 28U) && AMR_U32_AT(code_off, 32U) &&
+               AMR_U32_AT(desc_len, 36U) && AMR_U32_AT(desc_off, 40U), "AmReloadLayout ABI drift");
+#undef AMR_U32_AT
 
 typedef struct {
-    uint32_t new_const_count, new_str_count, new_consts_off, total_new_str_bytes, out_code_words;
-    size_t   new_strs_off;
+    uint32_t new_const_count, new_str_count, out_pool_bytes, out_code_words;
     uint32_t patch_off[AM_BC_MAX_FNS];
 } AmdpPlan;
 
-static int amdp_validate_body(const uint8_t *base_ambc, const BaseBc *base,
+static int amdp_validate_body(const uint8_t *base_ambc, const AmReloadLayout *base,
                               const uint8_t *amdp, size_t amdp_len, AmdpPlan *pl) {
     pl->new_const_count = am_rd_u32(amdp + 72);
     pl->new_str_count = am_rd_u32(amdp + 76);
-    pl->total_new_str_bytes = 0;
-    pl->out_code_words = 0;
+    uint32_t pool = base->str_pool_bytes;
     uint16_t patched_fn_count = am_rd_u16(amdp + 80);
-    if (patched_fn_count > base->fn_count ||
-        !amdp_u32_add_le(base->const_count, pl->new_const_count, AM_BC_MAX_CONSTS) ||
-        !amdp_u32_add_le(base->str_count, pl->new_str_count, AM_BC_MAX_STRS)) {
-        return AM_ERR_INVALID;
-    }
-    am_memset(pl->patch_off, 0, (size_t)base->fn_count * sizeof(uint32_t));
-    size_t pos = AM_AMDP_HDR_SIZE;
-    if (amdp_len - pos < (uint64_t)pl->new_const_count * AM_BC_CONST_WIRE_SIZE) return AM_ERR_INVALID;
-    pl->new_consts_off = (uint32_t)pos;
-    pos += (size_t)pl->new_const_count * AM_BC_CONST_WIRE_SIZE;
-    pl->new_strs_off = pos;
+    if (patched_fn_count > base->fn_count || pl->new_const_count > AM_BC_MAX_CONSTS - base->const_count ||
+        pl->new_str_count > AM_BC_MAX_STRS - base->str_count) return AM_ERR_INVALID;
+    size_t pos = AM_AMDP_HDR_SIZE + (size_t)pl->new_const_count * AM_BC_CONST_WIRE_SIZE;
+    if (pos > amdp_len) return AM_ERR_INVALID;
     for (uint32_t i = 0; i < pl->new_str_count; ++i) {
         if (amdp_len - pos < 4U) return AM_ERR_INVALID;
         uint32_t sl = am_rd_u32(amdp + pos);
         if (sl > AM_STR_MAX_BYTES || amdp_len - pos - 4U < sl) return AM_ERR_INVALID;
         if (!am_utf8_valid(amdp + pos + 4U, sl)) return AM_ERR_UTF8;
-        if (!amdp_u32_add_le(pl->total_new_str_bytes, sl, AM_BC_MAX_STR_POOL)) return AM_ERR_INVALID;
-        pl->total_new_str_bytes += sl;
+        pool += sl;
+        if (pool - base->str_pool_bytes > AM_BC_MAX_STR_POOL) return AM_ERR_INVALID;
         pos += 4U + (size_t)sl;
     }
-    if (!amdp_u32_add_le(base->str_pool_bytes, pl->total_new_str_bytes, AM_BC_MAX_STR_POOL))
-        return AM_ERR_INVALID;
-    uint32_t new_words_sum = 0;
-    for (uint32_t i = 0; i < patched_fn_count; ++i) {
-        if (amdp_len - pos < 12U) return AM_ERR_INVALID;
-        uint16_t fn_idx = am_rd_u16(amdp + pos), arity = am_rd_u16(amdp + pos + 2U);
-        uint16_t locals = am_rd_u16(amdp + pos + 4U), res = am_rd_u16(amdp + pos + 6U);
-        uint32_t wc = am_rd_u32(amdp + pos + 8U);
-        if (res != 0U || fn_idx >= base->fn_count || arity > AM_BC_MAX_ARITY ||
-            locals > AM_BC_MAX_LOCALS || arity > locals || wc < 1U || wc > AM_BC_MAX_CODE_WORDS ||
-            pl->patch_off[fn_idx] != 0U || amdp_len - pos - 12U < (uint64_t)wc * 4U ||
-            !amdp_u32_add_le(new_words_sum, wc, AM_BC_MAX_CODE_WORDS)) return AM_ERR_INVALID;
-        pl->patch_off[fn_idx] = (uint32_t)pos;
-        new_words_sum += wc;
-        pos += 12U + (size_t)wc * 4U;
-    }
-    if (pos != amdp_len) return AM_ERR_INVALID;
-    for (uint32_t i = 0; i < base->fn_count; ++i) {
-        uint32_t pm = pl->patch_off[i];
-        const uint8_t *fe = base_ambc + base->fn_table_off + (size_t)i * 12U;
-        uint32_t wc = pm != 0U ? am_rd_u32(amdp + pm + 8U) : (am_rd_u32(fe + 4U) - am_rd_u32(fe));
-        if (!amdp_u32_add_le(pl->out_code_words, wc, AM_BC_MAX_CODE_WORDS)) return AM_ERR_INVALID;
-        pl->out_code_words += wc;
-    }
-    return pl->out_code_words >= 1U ? AM_OK : AM_ERR_INVALID;
-}
-
-static int amdp_validate_consts(const uint8_t *amdp, uint32_t off, uint32_t cnt, uint32_t out_strs) {
-    for (uint32_t i = 0; i < cnt; ++i) {
-        const uint8_t *c = amdp + off + 12U * i;
-        if (c[1] != 0U || c[2] != 0U || c[3] != 0U) return AM_ERR_INVALID;
-        int64_t v = am_rd_i64(c + 4);
-        bool ok = (c[0] == AM_CONST_I59) ? am_i_mob_in_range(v) :
-                  (c[0] == AM_CONST_STR) ? (v >= 0 && v < (int64_t)out_strs) :
-                  (c[0] == AM_CONST_IMM) ? (v >= AM_BC_IMM_NIL && v <= AM_BC_IMM_TRUE) : false;
-        if (!ok) return AM_ERR_INVALID;
-    }
+    if (pool > AM_BC_MAX_STR_POOL) return AM_ERR_INVALID;
+    am_memset(pl->patch_off, 0, base->fn_count * sizeof(uint32_t));
+    int64_t words = am_reload_s_patch_words(amdp, (int64_t)amdp_len, (int64_t)pos,
+                                            base_ambc + base->fn_table_off, base->fn_count * 12U,
+                                            patched_fn_count, base->span_words, pl->patch_off);
+    if (words < 0) return (int)words;
+    pl->out_code_words = (uint32_t)words;
+    pl->out_pool_bytes = pool;
     return AM_OK;
 }
 
@@ -365,8 +281,9 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
         am_rd_u32(amdp) != AM_AMDP_MAGIC || am_rd_u16(amdp + 4) != AM_AMDP_VERSION ||
         am_rd_u16(amdp + 6) != 0U || am_rd_u16(amdp + 82) != 0U) return AM_ERR_INVALID;
 
-    BaseBc base;
-    int rc = parse_base_ambc(base_ambc, base_len, &base);
+    AmReloadLayout base;
+    if (base_len > AM_BC_MAX_BYTES) return AM_ERR_VERIFY;
+    int rc = (int)am_reload_s_base(base_ambc, (int64_t)base_len, (uint32_t *)(void *)&base);
     if (rc != AM_OK) return rc;
     uint8_t digest[AM_BC_SHA256_BYTES];
     am_sha256(base_ambc, base_len - AM_BC_SHA256_BYTES, digest);
@@ -378,7 +295,7 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
 
     uint32_t out_consts = base.const_count + pl.new_const_count;
     uint32_t out_strs = base.str_count + pl.new_str_count;
-    uint32_t out_pool = base.str_pool_bytes + pl.total_new_str_bytes;
+    uint32_t out_pool = pl.out_pool_bytes;
     uint32_t out_pool_pad = (out_pool + 3U) & ~3U;
     uint64_t need = (uint64_t)AM_AMBC_HDR_SIZE + (uint64_t)out_consts * AM_BC_CONST_WIRE_SIZE + 4U +
                     (uint64_t)out_strs * AM_BC_STR_ENT_WIRE_SIZE + out_pool_pad +
@@ -386,38 +303,38 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
                     (uint64_t)pl.out_code_words * 4U + 4U + base.desc_len + AM_BC_SHA256_BYTES;
     if (need > AM_BC_MAX_BYTES) return AM_ERR_INVALID;
     if (need > out_cap) return AM_ERR_OOM;
-    if ((rc = amdp_validate_consts(amdp, pl.new_consts_off, pl.new_const_count, out_strs)) != AM_OK)
-        return rc;
+    rc = (int)am_reload_s_consts(amdp + AM_AMDP_HDR_SIZE, pl.new_const_count * 12U, out_strs);
+    if (rc != AM_OK) return rc;
 
-    am_memset(out_ambc, 0, (size_t)need);
-    am_wr_u32(out_ambc, AM_MAGIC_AMBC); am_wr_u16(out_ambc + 4, AM_PROTO_VERSION);
-    am_wr_u32(out_ambc + 8, (uint32_t)need); am_wr_u32(out_ambc + 12, base.cap_mask);
-    am_wr_u64(out_ambc + 16, base.schema_hash); am_wr_u32(out_ambc + 24, out_consts);
-    am_wr_u32(out_ambc + 28, out_strs); am_wr_u16(out_ambc + 32, base.fn_count);
-    am_wr_u16(out_ambc + 34, base.entry_init); am_wr_u16(out_ambc + 36, base.entry_update);
-    am_wr_u16(out_ambc + 38, base.entry_view); am_wr_u16(out_ambc + 40, base.entry_migrate);
-    am_wr_u16(out_ambc + 42, base.entry_render_row); am_wr_u32(out_ambc + 44, pl.out_code_words);
+    uint32_t base_prefix = AM_AMBC_HDR_SIZE + base.const_count * 12U;
+    /* The constant prefix can be hundreds of KiB; use the hosted bulk copy. */
+#if __STDC_HOSTED__ && !defined(AM_NO_HOST_ALLOC) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_memcpy(out_ambc, base_ambc, base_prefix);
+#else
+    am_memcpy(out_ambc, base_ambc, base_prefix);
+#endif
+    am_wr_u32(out_ambc + 8, (uint32_t)need);
+    am_wr_u32(out_ambc + 24, out_consts);
+    am_wr_u32(out_ambc + 28, out_strs);
+    am_wr_u32(out_ambc + 44, pl.out_code_words);
 
-    uint32_t op = AM_AMBC_HDR_SIZE;
-    if (base.const_count != 0U) am_memcpy(out_ambc + op, base_ambc + base.consts_off, (size_t)base.const_count * 12U);
-    op += base.const_count * 12U;
-    if (pl.new_const_count != 0U) am_memcpy(out_ambc + op, amdp + pl.new_consts_off, (size_t)pl.new_const_count * 12U);
-    op += pl.new_const_count * 12U;
-
+    am_memcpy(out_ambc + base_prefix, amdp + AM_AMDP_HDR_SIZE, pl.new_const_count * 12U);
+    uint32_t op = AM_AMBC_HDR_SIZE + out_consts * 12U;
     am_wr_u32(out_ambc + op, out_pool);
     op += 4U;
     uint32_t pool_start = op + out_strs * 8U;
-    if (base.str_count != 0U) am_memcpy(out_ambc + op, base_ambc + base.str_entries_off, (size_t)base.str_count * 8U);
+    am_memcpy(out_ambc + op, base_ambc + base.str_entries_off, base.str_count * 8U);
     op += base.str_count * 8U;
     uint32_t cur_off = base.str_pool_bytes;
-    size_t sp = pl.new_strs_off;
+    size_t sp = AM_AMDP_HDR_SIZE + pl.new_const_count * 12U;
     for (uint32_t i = 0; i < pl.new_str_count; ++i) {
         uint32_t sl = am_rd_u32(amdp + sp);
         am_wr_u32(out_ambc + op, cur_off); am_wr_u32(out_ambc + op + 4U, sl);
-        if (sl != 0U) am_memcpy(out_ambc + pool_start + cur_off, amdp + sp + 4U, sl);
+        am_memcpy(out_ambc + pool_start + cur_off, amdp + sp + 4U, sl);
         op += 8U; cur_off += sl; sp += 4U + (size_t)sl;
     }
-    if (base.str_pool_bytes != 0U) am_memcpy(out_ambc + pool_start, base_ambc + base.str_bytes_off, base.str_pool_bytes);
+    am_memcpy(out_ambc + pool_start, base_ambc + base.str_bytes_off, base.str_pool_bytes);
+    am_memset(out_ambc + pool_start + out_pool, 0, out_pool_pad - out_pool);
     op = pool_start + out_pool_pad;
 
     uint32_t code_op = op + base.fn_count * 12U, pc = 0;
@@ -425,18 +342,17 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
         uint32_t pm = pl.patch_off[i];
         const uint8_t *fe = base_ambc + base.fn_table_off + (size_t)i * 12U;
         uint32_t wc = pm != 0U ? am_rd_u32(amdp + pm + 8U) : (am_rd_u32(fe + 4U) - am_rd_u32(fe));
-        uint16_t arity = pm != 0U ? am_rd_u16(amdp + pm + 2U) : am_rd_u16(fe + 8U);
-        uint16_t locals = pm != 0U ? am_rd_u16(amdp + pm + 4U) : am_rd_u16(fe + 10U);
+        uint32_t arity_locals = am_rd_u32(pm != 0U ? amdp + pm + 2U : fe + 8U);
         const uint8_t *src = pm != 0U ? (amdp + pm + 12U) : (base_ambc + base.code_off + (size_t)am_rd_u32(fe) * 4U);
         am_wr_u32(out_ambc + op, pc); am_wr_u32(out_ambc + op + 4U, pc + wc);
-        am_wr_u16(out_ambc + op + 8U, arity); am_wr_u16(out_ambc + op + 10U, locals);
+        am_wr_u32(out_ambc + op + 8U, arity_locals);
         am_memcpy(out_ambc + code_op, src, (size_t)wc * 4U);
         op += 12U; code_op += wc * 4U; pc += wc;
     }
     op = code_op;
     am_wr_u32(out_ambc + op, base.desc_len);
     op += 4U;
-    if (base.desc_len != 0U) am_memcpy(out_ambc + op, base_ambc + base.desc_off, base.desc_len);
+    am_memcpy(out_ambc + op, base_ambc + base.desc_off, base.desc_len);
     op += base.desc_len;
 
     am_sha256(out_ambc, (size_t)op, digest);

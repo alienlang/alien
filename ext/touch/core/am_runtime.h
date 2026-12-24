@@ -825,7 +825,8 @@ int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
  * rebuilds the full target AMBC into caller-owned out_ambc (appending new
  * consts/strings, splicing patched function code, updating pc_start/pc_end
  * and header counts, preserving AMSD descriptor verbatim, writing trailing
- * SHA-256) and verifies the result matches amdp.target_sha256 before
+ * SHA-256). The output buffer must not overlap either input buffer. The
+ * applicator verifies that the result matches amdp.target_sha256 before
  * returning AM_OK. Returns AM_ERR_INVALID on malformed AMDP, AM_ERR_VERIFY
  * on bad base SHA-256 or any AMBC limit violation, AM_ERR_UTF8 on invalid
  * new string, AM_ERR_OOM when out_cap is too small. */
@@ -903,16 +904,39 @@ int  am_dev_tape_replay_reload(AmApp *app, const AmDevTape *tape,
                                AmTapeReplayReport *out_report);
 #endif
 
-#ifndef __wasm__
-#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "am_core_leaf_s requires a little-endian target"
-#endif
 #ifndef AM_CORE_LEAF_HIDDEN
 #if defined(__GNUC__) || defined(__clang__)
 #define AM_CORE_LEAF_HIDDEN __attribute__((visibility("hidden")))
 #else
 #define AM_CORE_LEAF_HIDDEN
 #endif
+#endif
+
+/* Private dev ABI. test_reload_leaf_s checks all offsets and types against --emit-header. */
+#ifndef ALIEN_TOUCH_RELEASE
+typedef struct {
+    uint32_t const_count;
+    uint32_t str_count;
+    uint32_t fn_count;
+    uint32_t span_words;
+    uint32_t str_pool_bytes;
+    uint32_t str_entries_off;
+    uint32_t str_bytes_off;
+    uint32_t fn_table_off;
+    uint32_t code_off;
+    uint32_t desc_len;
+    uint32_t desc_off;
+} AmReloadLayout;
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_base(const uint8_t *blob, int64_t len, uint32_t *layout);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_patch_words(const uint8_t *patch, int64_t len, int64_t pos,
+                                                 const uint8_t *fns, int64_t fns_len, int64_t count,
+                                                 int64_t base_words, uint32_t *offsets);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_consts(const uint8_t *entries, int64_t len, int64_t out_strs);
+#endif
+
+#ifndef __wasm__
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "am_core_leaf_s requires a little-endian target"
 #endif
 AM_CORE_LEAF_HIDDEN int64_t am_core_s_rd_le(const uint8_t *b, int64_t off, int64_t w);
 AM_CORE_LEAF_HIDDEN int64_t am_core_s_wr_le(uint8_t *b, int64_t off, int64_t val, int64_t w);

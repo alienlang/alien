@@ -1,0 +1,103 @@
+;;; Dev-only, allocation-free AMBC/AMDP v1 layout validation for am_bc_apply_delta.
+;;; The C caller owns authentication, UTF-8 validation and output emission.
+
+;; C-ABI record shared with am_reload.c. Every field is a native u32.
+(struct-layout AmReloadBase
+  (const_count u32)
+  (str_count u32)
+  (fn_count u32)
+  (span_words u32)
+  (str_pool_bytes u32)
+  (str_entries_off u32)
+  (str_bytes_off u32)
+  (fn_table_off u32)
+  (code_off u32)
+  (desc_len u32)
+  (desc_off u32))
+
+;; Parse the base's section extents before hashing it or reading any AMDP body.
+(def am_reload_s_base ((blob (slice u8)) (layout (ptr u32 mut))) -> i64
+  (let ((n i64 (len blob)))
+    (if (< n 80) (return -22))
+    (if (> n 4194304) (return -22))
+    (if (or (!= (load-u64 blob 0) 5423385921) (!= (load-u32 blob 8) n))
+      (return -22))
+    (let* ((end i64 (- n 32))
+           (counts i64 (load-u64 blob 24))
+           (nc i64 (bit-and counts 4294967295))
+           (ns i64 (shr counts 32))
+           (nf i64 (load-u16 blob 32))
+           (nw i64 (load-u32 blob 44)))
+      (if (or (> nc 65536) (> ns 65536) (u> (- nf 1) 4095) (u> (- nw 1) 524287))
+        (return -22))
+      (let ((pool_size_off i64 (+ 48 (* nc 12))))
+        (if (> (+ pool_size_off 4) end) (return -22))
+        (let* ((pool i64 (load-u32 blob pool_size_off))
+               (entries i64 (+ pool_size_off 4))
+               (strings i64 (+ entries (* ns 8)))
+               (fns i64 (+ strings (bit-and (+ pool 3) -4)))
+               (code i64 (+ fns (* nf 12)))
+               (desc_size_off i64 (+ code (shl nw 2)))
+               (desc i64 (+ desc_size_off 4)))
+          ;; The four section increments are nonnegative and fit well within i64.
+          (if (or (> pool 2097152) (> desc end)) (return -22))
+          (let ((dlen i64 (load-u32 blob desc_size_off)))
+            (if (!= dlen (- end desc)) (return -22))
+            (ptr-put-u32! layout (shr (offsetof AmReloadBase const_count) 2) nc)
+            (ptr-put-u32! layout (shr (offsetof AmReloadBase str_count) 2) ns)
+            (ptr-put-u32! layout (shr (offsetof AmReloadBase fn_count) 2) nf)
+            (ptr-put-u32! layout (shr (offsetof AmReloadBase str_pool_bytes) 2) pool)
+            (ptr-put-u32! layout (shr (offsetof AmReloadBase str_entries_off) 2) entries)
+            (ptr-put-u32! layout (shr (offsetof AmReloadBase str_bytes_off) 2) strings)
+            (ptr-put-u32! layout (shr (offsetof AmReloadBase fn_table_off) 2) (bit-and fns 4194303))
+            (ptr-put-u32! layout (shr (offsetof AmReloadBase code_off) 2) (bit-and code 4194303))
+            (ptr-put-u32! layout (shr (offsetof AmReloadBase desc_len) 2) dlen)
+            (ptr-put-u32! layout (shr (offsetof AmReloadBase desc_off) 2) (bit-and desc 4194303)))
+          (let ((i i64 fns) (sum i64 0))
+            (while (< i code)
+              (let* ((span i64 (load-u64 blob i)) (start i64 (bit-and span 4294967295))
+                     (stop i64 (shr span 32)))
+                (if (or (>= start stop) (> stop nw)) (return -22))
+                (set! sum (+ sum (- stop start))))
+              (set! i (+ i 12)))
+            ;; At most 4096 spans of at most 524288 words fit in a u32.
+            (ptr-put-u32! layout (shr (offsetof AmReloadBase span_words) 2) (bit-and sum 4294967295))))))
+    (return 0)))
+
+;; Index replacement functions and compute the final word count. The base table and
+;; its count come from am_reload_s_base. The C caller supplies a zeroed offset table.
+(def am_reload_s_patch_words ((patch (slice u8)) (pos i64) (fns (slice u8)) (count i64)
+                             (base_words i64) (offsets (ptr u32 mut))) -> i64
+  (let ((end i64 (len patch)) (p i64 pos) (i i64 0) (words i64 base_words))
+    (while (< i count)
+      (if (< end 12) (return -1))
+      (if (u> p (- end 12)) (return -1))
+      (let* ((sig i64 (load-u64 patch p)) (idx i64 (bit-and sig 65535))
+             (arity i64 (bit-and (shr sig 16) 65535)) (local_word i64 (shr sig 32))
+             (wc i64 (load-u32 patch (+ p 8)))
+             (next i64 (+ (+ p 12) (shl wc 2))) (fe i64 (* idx 12)))
+        ;; The locals word includes the reserved u16, which must be zero.
+        (if (or (> (+ fe 12) (len fns)) (> arity 16) (> local_word 64) (> arity local_word)
+                (u> (- wc 1) 524287) (> next end) (!= (ptr-load-u32 offsets idx) 0))
+          (return -1))
+        (ptr-put-u32! offsets idx (bit-and p 4194303))
+        (let* ((span i64 (load-u64 fns fe)) (base_wc i64 (- (shr span 32) (bit-and span 4294967295))))
+          (set! words (+ words (- wc base_wc))))
+        (set! p next))
+      (set! i (+ i 1)))
+    ;; Positive spans bound the new-only sum too, once each replacement is counted once.
+    (return (if (or (!= p end) (u> (- words 1) 524287)) -1 words))))
+
+;; Called after the output-capacity check to preserve public error precedence.
+(def am_reload_s_consts ((entries (slice u8)) (out_strs i64)) -> i64
+  (let ((p i64 0) (last i64 (- (len entries) 12)))
+    (while (<= p last)
+      (let ((tag i64 (load-u32 entries p)) (v i64 (load-u64 entries (+ p 4))))
+        ;; A 32-bit read folds the three reserved zero bytes into the tag check.
+        (if (= tag 1)
+          (let ((sign i64 (sar v 58)))
+            (if (u> (+ sign 1) 1) (return -1)))
+          (if (not (or (and (= tag 2) (u< v out_strs)) (and (= tag 3) (u<= v 2))))
+            (return -1))))
+      (set! p (+ p 12)))
+    (return 0)))

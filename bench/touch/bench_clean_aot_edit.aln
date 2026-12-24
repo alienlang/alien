@@ -471,6 +471,7 @@
          (aot-o (cat work-dir "/am_core_aot_leaf_s.o"))
          (rl-o (cat work-dir "/am_core_reload_leaf_s.o"))
          (layout-o (cat work-dir "/am_layout_leaf_s.o"))
+         (delta-o (cat work-dir "/am_reload_leaf_s.o"))
          (os (at (sh/exec-cmd (list "uname" "-s") "") 1))
          (m (at (sh/exec-cmd (list "uname" "-m") "") 1))
          (tgt (cond ((>= (string-find os "Darwin" 0) 0) "aarch64-apple-darwin")
@@ -494,13 +495,17 @@
             "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" layout-o)
       "compile am_layout_leaf_s")
     (must-exec-to 30
+      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+            "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o)
+      "compile am_reload_leaf_s")
+    (must-exec-to 30
       (list (toolenv-clang-bin te) "-std=c11" "-O2" "-Wall" "-Wextra" "-Iext/touch/core"
             src-p
             "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
             "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
             "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
             "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-            "ext/touch/core/am_vm.c" core-o aot-o rl-o layout-o
+            "ext/touch/core/am_vm.c" core-o aot-o rl-o layout-o delta-o
             "-o" bin-p)
       "compile verify_amdp_reload")
     bin-p))

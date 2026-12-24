@@ -22,6 +22,8 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
      --file lib/touch/<leaf>.aln --out-obj /tmp/<leaf>.o` (use `--target aarch64-apple-ios-sim` for iOS Simulator)
    - Link `am_layout_leaf_s.o` whenever you compile `am_layout.c`. Use the same target and flags as above with
      `--file ext/touch/core/am_layout_leaf_s.aln --out-obj /tmp/am_layout_leaf_s.o`.
+   - `am_reload_leaf_s.o` for dev builds only. Use the same target with
+     `-Os --file ext/touch/core/am_reload_leaf_s.aln --out-obj /tmp/am_reload_leaf_s.o`.
    - `am_uikit_leaf_s.o` for the UIKit host and SDK measurements. Use the same target and flags as above, adding
      `--allow-fp-simd` and using `--file ext/touch/ios/am_uikit_leaf_s.aln --out-obj /tmp/am_uikit_leaf_s.o`.
      Keep `am_ios_leaf_s.h` in sync with both iOS objects.

@@ -1,6 +1,6 @@
 ;;; tests/touch/leaf_s/leaf_obj_audit.aln -- Shared 8-target object audit for Touch Typed Alien-S leaf tests
-;;; (test_anim_leaf_s.aln, test_layout_leaf_s.aln): ELF64 / Mach-O64 / Wasm32 symbol tables (0 UND, exact hidden
-;;; leaf set), --emit-header prototype parity and the AArch64 reserved-register disassembly scan.
+;;; (test_anim_leaf_s.aln, test_layout_leaf_s.aln, test_reload_leaf_s.aln): ELF64 / Mach-O64 / Wasm32 symbol
+;;; tables (0 UND, exact hidden leaf set), --emit-header prototype parity and the AArch64 reserved-register scan.
 ;;; A leaf set is `(prefix names)`; a compile job is `(src stem leaf-set flags)`.
 
 (module leaf_obj_audit

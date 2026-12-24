@@ -45,18 +45,10 @@
   (list "./build/alien" "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir"
         "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" obj))
 
-;; Compile a C harness and the freestanding core for the local Linux host.
-(def- c-build ((cc str) (source str) (core-o str) (aot-o str) (lay-o str) (bin str)) -> (list str)
-  (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"
-                source "-pthread" "-o" bin core-o aot-o lay-o)
-          (core-srcs)))
-
 ;; Link a Pure-Alien FFI object + ABI bridge against the freestanding core.
-(def- aln-link ((cc str) (obj str) (core-o str) (aot-o str) (rl-o str) (lay-o str) (defs (list str)) (bin str)) -> (list
-  str)
+(def- aln-link ((cc str) (obj str) (leaves (list str)) (defs (list str)) (bin str)) -> (list str)
   (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core")
-          (append defs (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o "-pthread" "-o" bin)
-            (core-srcs)))))
+          defs (list obj "tests/touch/touch_test_abi.c" "-pthread" "-o" bin) leaves (core-srcs)))
 
 ;; Capture the replay output in binary-safe form without dumping its full byte stream.
 (def- replay ((bin str) (input str) (output str)) -> i64 (!exec !io !fs)
@@ -89,23 +81,26 @@
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
          (lay-o (cat dir "/am_layout_leaf_s.o"))
+         (delta-o (cat dir "/am_reload_leaf_s.o"))
+         (leaves (list core-o aot-o rl-o lay-o delta-o))
          (rc (run-stages
                (list (leaf-build "lib/touch/am_core_leaf_s.aln" core-o)
                      (leaf-build "lib/touch/am_core_aot_leaf_s.aln" aot-o)
                      (leaf-build "lib/touch/am_core_reload_leaf_s.aln" rl-o)
                      (layout-leaf-build lay-o)
+                     (leaf-build "ext/touch/core/am_reload_leaf_s.aln" delta-o)
                      (alien-build "tests/touch/unit/test_wave1a_alien.aln" "io" wave1a)
                      (list wave1a "--call" "main")
                      (alien-obj "tests/touch/c11/test_wave1b_core.aln" "ffi,io" wave1b-o)
-                     (aln-link cc wave1b-o core-o aot-o rl-o lay-o (list "-DAM_TEST_WITH_PTHREAD") wave1b)
+                     (aln-link cc wave1b-o leaves (list "-DAM_TEST_WITH_PTHREAD") wave1b)
                      (list wave1b)
                      (alien-build "examples/touch/emit_bytecode.aln" "io,fs" emit)
                      (list emit "examples/touch/counter.aln" counter)
                      (alien-obj "tests/touch/c11/test_counter_smoke.aln" "ffi,io,fs-ro" test-count-o)
-                     (aln-link cc test-count-o core-o aot-o rl-o lay-o nil test-count)
+                     (aln-link cc test-count-o leaves nil test-count)
                      (list test-count counter)
                      (alien-obj "tests/touch/c11/test_phase1_diff_fuzz_c.aln" "ffi,io" diff-c-o)
-                     (aln-link cc diff-c-o core-o aot-o rl-o lay-o nil diff-c)
+                     (aln-link cc diff-c-o leaves nil diff-c)
                      (alien-build "tests/touch/unit/test_phase1_diff_fuzz.aln" "io,fs-ro" diff-alien)
                      (list diff-c "generate" corpus)))))
     (if (not (= rc 0)) rc
