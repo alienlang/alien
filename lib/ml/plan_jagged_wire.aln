@@ -71,17 +71,16 @@
   ;; Formats a KERNEL_LAUNCH plan line from kid, grid, block, and arg tokens.
   (def- fmt-klaunch ((kid i64) (g (list i64)) (bx i64) (args (list str))) -> str
     (string-join
-      (append (list "KERNEL_LAUNCH" (str kid) (str (car g)) (str (cadr g)) (str (at g 2))
-                    (str bx) "1" "1" "0" (str (length args)))
-              args)
+      (cons "KERNEL_LAUNCH" (cons (str kid) (cons (str (car g)) (cons (str (cadr g)) (cons (str (at g 2))
+        (cons (str bx) (cons "1" (cons "1" (cons "0" (cons (str (length args)) args))))))))))
       " "))
 
   ;; Tail loop checking CSR offsets[i..b-cnt] for monotonicity, [0, total-l] bounds, and optional max-seq-len bound.
-  (def- check-offs-loop ((offs i64-vec) (i i64) (b-cnt i64) (total-l i64) (max-seq-len i64)) -> str
+  ;; @opt-hot
+  (def- check-offs-loop ((offs i64-vec) (i i64) (b-cnt i64) (total-l i64) (max-seq-len i64) (a i64)) -> str
     (if (fx>= i b-cnt)
       ""
-      (let ((a (at offs i))
-            (e (at offs (fx+ i 1))))
+      (let ((e (at offs (fx+ i 1))))
         (cond
           ((or (fx< a 0) (fx> a total-l))
            (cat "offset out of [0, total-l] at batch " (str i) ": " (str a)))
@@ -90,7 +89,7 @@
           ((fx< e a) (cat "non-monotonic offsets at batch " (str i) ": " (str a) " > " (str e)))
           ((and (fx> max-seq-len 0) (fx> (fx- e a) max-seq-len))
            (cat "sequence length " (str (fx- e a)) " at batch " (str i) " exceeds max-seq-len " (str max-seq-len)))
-          (t (check-offs-loop offs (fx+ i 1) b-cnt total-l max-seq-len))))))
+          (t (check-offs-loop offs (fx+ i 1) b-cnt total-l max-seq-len e))))))
 
   ;; Pure host-side CSR offsets validator: checks length B+1, offsets[0]==0, monotonic,
   ;; offsets[B]==total-l, and optional max sequence length <= max-seq-len (pass 0 to skip max check).
@@ -105,9 +104,10 @@
        (cat "offsets[0] must be 0, got " (str (at offs 0))))
       ((not (fx= (at offs b-cnt) total-l))
        (cat "offsets[b-cnt] must equal total-l (" (str total-l) "), got " (str (at offs b-cnt))))
-      (t (check-offs-loop offs 0 b-cnt total-l max-seq-len))))
+      (t (check-offs-loop offs 0 b-cnt total-l max-seq-len 0))))
 
   ;; Tail loop checking sequence lengths for non-negativity, max-seq-len bound, and overflow-safe total sum.
+  ;; @opt-hot
   (def- check-lens-loop ((lens (list i64)) (i i64) (acc i64) (total-l i64) (max-seq-len i64)) -> str
     (if (null lens)
       (if (fx= acc total-l) "" (cat "sum(lens)=" (str acc) " does not equal total-l=" (str total-l)))
@@ -120,7 +120,8 @@
            (cat "sequence length sum exceeds total-l=" (str total-l) " at index " (str i)))
           (t (check-lens-loop (cdr lens) (fx+ i 1) (fx+ acc l) total-l max-seq-len))))))
 
-  ;; Tail loop checking i32 cu_seqlens[i..b-cnt] for monotonicity and max-seq-len bound.
+  ;; Tail loop checking i32 cu_seqlens[i..b-cnt]; the caller maps an absent bound to the widest i32 span.
+  ;; @opt-hot
   (def- check-cu-i32-loop ((cu i32-vec) (i i64) (b-cnt i64) (max-seq-len i64)) -> str
     (if (fx>= i b-cnt)
       ""
@@ -129,7 +130,7 @@
              (slen (fx- e a)))
         (cond
           ((fx< e a) (cat "non-monotonic cu_seqlens at batch " (str i) ": " (str a) " > " (str e)))
-          ((and (fx> max-seq-len 0) (fx> slen max-seq-len))
+          ((fx> slen max-seq-len)
            (cat "sequence length " (str slen) " at batch " (str i) " exceeds max-seq-len " (str max-seq-len)))
           (t (check-cu-i32-loop cu (fx+ i 1) b-cnt max-seq-len))))))
 
@@ -145,7 +146,8 @@
          (cat "cu_seqlens[0] must be 0, got " (str (i32-vec-ref cu 0))))
         ((not (fx= (i32-vec-ref cu (fx- n 1)) total-l))
          (cat "cu_seqlens[B] must equal total-l (" (str total-l) "), got " (str (i32-vec-ref cu (fx- n 1)))))
-        (t (check-cu-i32-loop cu 0 (fx- n 1) max-seq-len)))))
+        (t (check-cu-i32-loop cu 0 (fx- n 1)
+                            (if (fx= max-seq-len 0) 4294967295 max-seq-len))))))
 
   ;; Pure host-side sequence-lengths validator: checks non-empty, non-negative, max <= max-seq-len, sum == total-l.
   (def jagged-cu-seqlens-error ((lens (list i64)) (total-l i64) (max-seq-len i64)) -> str

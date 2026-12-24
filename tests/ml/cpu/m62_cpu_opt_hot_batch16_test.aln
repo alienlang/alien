@@ -1,0 +1,493 @@
+;;; CPU-only ordering, validation and optimizer checks for batch 16. No device or daemon.
+(import sh :as sh)
+(import sjson :as j)
+(import str :as sx)
+(import ml.ple_cpu :as ple)
+(import ml.plan_jagged_wire :as jw)
+(import ml.recsys_layers :as lay)
+(import ml.recsys_serve_bundle_raw :as bun)
+(import ml.recsys_serve_plan :as pln)
+(import ml.serve_gpu_pack :as pack)
+(import ml.soak_chaos :as soak)
+(import ml.triton_pat :as pat)
+(import ml.recsys_dlrm_cfg :as rec)
+(import ml.recsys_serve :as rs)
+(import ml.tensor :as ten)
+
+;; Identify the failed invariant even in a multi-mode package run.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M62: " label))))
+
+;; Errors must keep their exact public message, not merely fail.
+(defmacro fails (label f msg)
+  `(let ((r (xa-try ,f))) (check ,label (and (not (eq (at r 0) 'ok)) (equal (at r 1) ,msg)))))
+
+;; Match standalone targets exactly, so removed annotations and inactive loops both fail.
+(def- targets () -> (list (list str))
+  '(("plan_jagged_wire" "check-cu-i32-loop" "check-lens-loop" "check-offs-loop")
+    ("ple_cpu" "extract-col-loop" "merge-run")
+    ("recsys_layers" "validate-param-specs-res" "verify-bucket-entries")
+    ("recsys_serve_bundle_raw" "check-key-prefixes-loop" "extract-dense-ks-loop")
+    ("recsys_serve_plan" "hstu-layers" "index-param-refs" "plan-sparse-items")
+    ("serve_gpu_pack" "parsed-scan" "sb-push-ids")
+    ("soak_chaos" "f32-lists-exact-p" "lat-minmax-sum")
+    ("triton_pat" "classify-tile-flags" "count-tag-go")))
+
+;; Build one check-only job per source file, not per transitive import.
+(def- jobs ((specs (list (list str)))) -> (list any)
+  (if (null specs) nil
+    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+           (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
+                       "--opt-notes" "--json" "--fail-on-opt-fallback")))
+      (cons (vec m args nil nil 300) (jobs (cdr specs))))))
+
+;; Require the sorted target names and status records to agree one for one.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((name (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
+           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+
+;; A timeout, a compiler error and bad JSON need different, readable diagnostics.
+(def- job-error ((m str) (r any)) -> str
+  (cond ((fx= (at r 1) 124) (cat m ": optimizer check timed out after 300s"))
+        ((not (fx= (at r 1) 0)) (cat m ": optimizer check exited " (str (at r 1)) ": " (at r 3) (at r 2)))
+        (t (cat m ": optimizer check returned malformed JSON: " (at r 2)))))
+
+;; Fail closed on compiler errors, missing jobs, malformed JSON or fallback.
+(def- verify ((specs (list (list str))) (rs (list any))) -> bool
+  (if (null specs) (check "extra result" (null rs))
+    (let* ((spec (car specs)) (m (car spec)) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (job-error m r) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check (job-error m r) (eq (car doc) 'ok)))
+           (notes (get (cdr doc) "opt_notes")))
+      (check m (and (fx= (get notes "target_bailout_count") 0)
+                    (active m (cdr spec) (get notes "targets") (get notes "target_status") 0)))
+      (verify (cdr specs) (cdr rs)))))
+
+;; Dotted and malformed lists, kept untyped on purpose.
+(def- dotted (x y) (cons x y))
+
+;; A positive head with a dotted tail must still fail in the walk.
+(def- imp1 () -> any (cons 3 7))
+
+;; Deterministic PLE matrix values, row major over four columns.
+(def- ple-vals ((i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc
+    (ple-vals (fx- i 1)
+              (cons (f64 (fx- (fxmod (fx+ (fx* i 37) (fx* (fxmod i 4) 1009)) 2011) 1005)) acc))))
+
+;; Bin edges come from a sort that alternates two buffers, so both parities of pass count matter:
+;; 17 rows land back in the column buffer and 9 rows land in the scratch buffer.
+(def- ple-checks () -> bool !try
+  (let* ((m (f64-vec-from-list (ple-vals 67 nil))) (sp (ple/ple-fit-quantiles-cpu m 17 4 8 0.0)))
+    (check "ple odd passes"
+           (equal (list (ple/plecpuspec-in-dim sp) (ple/plecpuspec-out-dim sp) (ple/plecpuspec-col-idx sp))
+                  '(4 32 (0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 2 2 2 2 2 2 2 2 3 3 3 3 3 3 3 3))))
+    (check "ple edges"
+           (equal (ple/plecpuspec-bin-lo sp)
+                  '(-1005.0 -857.0 -709.0 -561.0 -265.0 31.0 327.0 623.0 -934.0 -638.0 -342.0 -46.0
+                    102.0 250.0 398.0 633.0 -924.0 -776.0 -628.0 -480.0 -184.0 112.0 408.0 704.0
+                    -1001.0 -705.0 -409.0 -113.0 122.0 270.0 418.0 566.0)))
+    (check "ple widths"
+           (and (f64= (car (ple/plecpuspec-bin-inv-w sp)) 0.006756756756756757)
+                (f64= (nth 14 (ple/plecpuspec-bin-inv-w sp)) 0.00425531914893617))))
+  (let* ((mix (f64-vec-from-list '(0.0 1.0 0.0 0.0 1.0 1.0 0.0 1.0 4.0 0.0 1.0 9.0 0.0 1.0 16.0
+                                   0.0 1.0 25.0 0.0 0.0 36.0 0.0 0.0 49.0 0.0 0.0 64.0)))
+         (sp (ple/ple-fit-quantiles-cpu mix 9 3 4 0.0)) (w (ple/ple-fit-quantiles-cpu mix 9 3 4 10.0)))
+    (check "ple skips constant and binary"
+           (equal (list (ple/plecpuspec-out-dim sp) (ple/plecpuspec-col-idx sp) (ple/plecpuspec-bin-lo sp)
+                        (ple/plecpuspec-bin-inv-w sp))
+                  '(4 (2 2 2 2) (0.0 4.0 16.0 36.0) (0.25 0.08333333333333333 0.05 0.03571428571428571))))
+    (check "ple eps merges edges"
+           (equal (list (ple/plecpuspec-out-dim w) (ple/plecpuspec-bin-lo w)) '(3 (0.0 16.0 36.0))))
+    (fails "ple rows" (lambda () (ple/ple-fit-quantiles-cpu mix 1 3 4 0.0))
+           "ple-fit-quantiles: n-rows must be >= 2 and d-in >= 1")
+    (fails "ple bins overflow" (lambda () (ple/ple-fit-quantiles-cpu mix 9 3 1152921504606846975 0.0))
+           "ple-fit-quantiles: n-bins must be >= 2 without index overflow")
+    (fails "ple bins just over" (lambda () (ple/ple-fit-quantiles-cpu mix 9 3 144115188075855872 0.0))
+           "ple-fit-quantiles: n-bins must be >= 2 without index overflow")
+    (fails "ple eps" (lambda () (ple/ple-fit-quantiles-cpu mix 9 3 4 (f64/ 1.0 0.0)))
+           "ple-fit-quantiles: eps must be finite and non-negative")
+    (fails "ple length" (lambda () (ple/ple-fit-quantiles-cpu mix 8 3 4 0.0))
+           "ple-fit-quantiles: x length must equal n-rows * d-in")
+    (fails "ple nonfinite"
+           (lambda () (ple/ple-fit-quantiles-cpu (f64-vec-from-list (list 1.0 (f64/ 1.0 0.0) 3.0 4.0)) 4 1 2 0.0))
+           "ple-fit-quantiles: values must be finite and within f32 safe range")
+    (fails "ple none continuous"
+           (lambda () (ple/ple-fit-quantiles-cpu (f64-vec-from-list '(3.0 1.0)) 2 1 2 0.0))
+           "ple-fit-quantiles: no non-binary continuous columns found")))
+
+;; Parameter specs in forward order across three groups.
+(def- specs ((i i64) (acc (list any))) -> (list any)
+  (if (fx< i 0) acc
+    (specs (fx- i 1)
+           (cons (lay/grad-param-spec (cat "p" (str i)) (fx+ 3 (fxmod (fx* i 29) 61)) 4
+                                      (cat "g" (str (fxmod i 3)))) acc))))
+
+;; Bucket identities, order and readiness as plain data.
+(def- buckets-show ((bs (list any)) (acc (list any))) -> (list any)
+  (if (null bs) (reverse acc)
+    (let ((b (car bs)))
+      (buckets-show (cdr bs)
+                    (cons (list (lay/gradbucket-bucket-id b) (lay/gradbucket-group b) (lay/gradbucket-cap-bytes b)
+                                (lay/gradbucket-total-numel b) (lay/gradbucket-total-bytes b)
+                                (lay/gradbucket-first-bwd-index b) (lay/gradbucket-last-bwd-index b)
+                                (lay/gradbucketentry-name (car (lay/gradbucket-entries b)))
+                                (lay/gradbucketentry-offset-bytes (car (lay/gradbucket-entries b)))) acc)))))
+
+;; Bucket verification now counts entries through the seen map, so empty, singleton,
+;; multi-entry and dotted buckets all need their exact verdict pinned.
+(def- layers-checks () -> bool !try
+  (let* ((ss (specs 23 nil)) (p (lay/plan-reverse-backward-buckets ss 256 512 64))
+         (one (specs 0 nil)) (e (lay/make-gradbucketentry "p0" 3 12 16 0 0)))
+    (check "plan totals"
+           (equal (list (lay/bucketplan-total-bytes p) (lay/bucketplan-total-params p)
+                        (lay/bucket-plan-utilization p) (lay/verify-bucket-plan ss p))
+                  '(3968 24 0.8157894736842105 (ok . t))))
+    (check "plan bucket order"
+           (equal (buckets-show (lay/bucketplan-buckets p) nil)
+                  '((0 "g2" 256 60 256 0 0 "p23" 0) (1 "g0" 256 63 256 2 2 "p21" 0)
+                    (2 "g1" 256 36 192 1 4 "p22" 0) (3 "g2" 512 85 448 3 9 "p20" 0)
+                    (4 "g0" 512 94 448 5 11 "p18" 0) (5 "g1" 512 103 512 7 13 "p16" 0)
+                    (6 "g2" 512 95 512 12 18 "p11" 0) (7 "g0" 512 104 512 14 20 "p9" 0)
+                    (8 "g2" 512 61 256 21 21 "p2" 0) (9 "g1" 512 113 512 16 22 "p7" 0)
+                    (10 "g0" 512 3 64 23 23 "p0" 0))))
+    (check "plan empty"
+           (let ((z (lay/plan-reverse-backward-buckets nil 8 16 8)))
+             (and (null (lay/bucketplan-buckets z)) (equal (lay/verify-bucket-plan nil z) '(ok . t)))))
+    (fails "plan align three" (lambda () (lay/plan-reverse-backward-buckets ss 8 16 3))
+           "plan-reverse-backward-buckets: align-bytes must be a valid power of two")
+    (fails "plan align negative" (lambda () (lay/plan-reverse-backward-buckets ss 8 16 -8))
+           "plan-reverse-backward-buckets: align-bytes must be a valid power of two")
+    (fails "plan align huge" (lambda () (lay/plan-reverse-backward-buckets ss 8 16 134217728))
+           "plan-reverse-backward-buckets: align-bytes must be a valid power of two")
+    (fails "plan dup first" (lambda () (lay/plan-reverse-backward-buckets (cons (car ss) ss) 8 16 8))
+           "plan-reverse-backward-buckets: duplicate parameter p0")
+    (fails "plan dup last" (lambda () (lay/plan-reverse-backward-buckets (append ss (list (car ss))) 8 16 8))
+           "plan-reverse-backward-buckets: duplicate parameter p0")
+    (fails "plan dotted" (lambda () (lay/plan-reverse-backward-buckets (dotted (car ss) 7) 8 16 8))
+           "Runtime type error\n")
+    (let ((mk (lambda (bs tb tp) (lay/make-bucketplan bs tb tp 8 16 8)))
+          (bk (lambda (id cap es tn tb) (lay/make-gradbucket id "g0" cap es tn tb 0 0))))
+      (check "verify verdicts"
+             (equal (list (lay/verify-bucket-plan one (mk (list (bk 1 8 (list e) 3 16)) 16 1))
+                          (lay/verify-bucket-plan one (mk (list (bk 0 16 (list e) 3 16)) 16 1))
+                          (lay/verify-bucket-plan one (mk (list (bk 0 8 nil 0 0)) 0 0))
+                          (lay/verify-bucket-plan one (mk (list (bk 0 8 (list e e) 6 32)) 32 2))
+                          (lay/verify-bucket-plan one (mk (list (bk 0 8 (list e) 3 16)) 99 1))
+                          (lay/verify-bucket-plan one (mk (list (bk 0 8 (list e) 3 16)) 16 99))
+                          (lay/verify-bucket-plan one (mk nil 0 0)))
+                    '((err . "non-sequential bucket-id")
+                      (err . "bucket cap-bytes does not match plan first-cap/cap policy")
+                      (err . "empty bucket in plan")
+                      (err . "multi-entry bucket exceeds its capacity")
+                      (err . "plan total-bytes mismatch") (err . "plan total-params mismatch")
+                      (err . "plan parameter count does not match input specs"))))
+      (fails "verify dotted entries"
+             (lambda () (lay/verify-bucket-plan one (mk (list (bk 0 8 (dotted e 7) 3 16)) 16 1)))
+             "Runtime type error\n"))))
+
+;; Table names t0..t(n-1).
+(def- tnames ((i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (tnames (fx- i 1) (cons (cat "t" (str i)) acc))))
+
+;; Copies of x.
+(def- copies ((n i64) (x any) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (copies (fx- n 1) x (cons x acc))))
+
+;; DLRM config with n tables.
+(def- cfg ((n i64)) -> rec/DlrmCfg
+  (rec/make-dlrmcfg 2 4 (tnames (fx- n 1) nil) (copies n 10 nil) '(4) '(1) 'sum))
+
+;; Sparse shapes onto a shape map.
+(def- shapes-go ((i i64) (m (map str (list i64)))) -> (map str (list i64))
+  (if (fx< i 0) m (shapes-go (fx- i 1) (put m (cat "sparse.t" (str i)) '(10 4)))))
+
+;; Valid shape map for cfg n.
+(def- shapes ((n i64)) -> (map str (list i64))
+  (let ((over (fx+ 4 (fx/ (fx* n (fx+ n 1)) 2))))
+    (shapes-go (fx- n 1)
+               (map "dense.dense_arch.0.w" '(4 2) "dense.dense_arch.0.b" '(4)
+                    "dense.over_arch.0.w" (list 1 over) "dense.over_arch.0.b" '(1)))))
+
+;; Seen map for finish-shape-check.
+(def- seen-of ((ks (list str)) (m (map str bool))) -> (map str bool)
+  (if (null ks) m (seen-of (cdr ks) (put m (car ks) t))))
+
+;; One sorted key list now serves prefix, extra-key and dense-key passes, so the
+;; first offending key in sorted order must stay exactly where it was.
+(def- bundle-checks () -> bool !try
+  (let* ((c (cfg 3)) (sh (shapes 3))
+         (hdr "{\"dense.x\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"sparse.y\":{\"dtype\":\"F32\",\"shape\":[1,2],\"data_offsets\":[8,16]}}")
+         (ok (bytes-concat (list (bytes-u64 (len hdr)) hdr (bytes-u32 1065353216) (bytes-u32 1073741824)
+                                 (bytes-u32 1080033280) (bytes-u32 1082130432))))
+         (big (bytes-concat (list (bytes-u32 67108865) (bytes-u32 0) "01234567")))
+         (hi (bytes-concat (list (bytes-u32 8) (bytes-u32 1) "01234567"))))
+    (check "bundle valid"
+           (equal (bun/validate-dlrm-raw-shapes-impl c sh)
+                  '(ok "dense_arch.0.b" "dense_arch.0.w" "over_arch.0.b" "over_arch.0.w")))
+    (check "bundle verdicts"
+           (equal (list (bun/validate-dlrm-raw-shapes-impl c (put sh "sparse.zzz" '(1 4)))
+                        (bun/validate-dlrm-raw-shapes-impl c (put sh "other.x" '(1)))
+                        (bun/validate-dlrm-raw-shapes-impl c (put sh "dense." '(1)))
+                        (bun/validate-dlrm-raw-shapes-impl c (map))
+                        (bun/validate-dlrm-raw-shapes-impl c (put sh "sparse.t1" '(9 4)))
+                        (bun/finish-shape-check sh (map)) (bun/finish-shape-check (map) (map)))
+                  '((err . "bundle contains unexpected weight key: sparse.zzz")
+                    (err . "bundle contains unexpected weight key prefix: other.x")
+                    (err . "bundle contains unexpected weight key prefix: dense.")
+                    (err . "bundle missing sparse weight: sparse.t0")
+                    (err . "bundle sparse weight shape mismatch for sparse.t1")
+                    (err . "bundle contains unexpected weight key: dense.dense_arch.0.b") (ok))))
+    (check "bundle finish"
+           (equal (bun/finish-shape-check sh (seen-of (map-keys sh) (map)))
+                  '(ok "dense_arch.0.b" "dense_arch.0.w" "over_arch.0.b" "over_arch.0.w")))
+    (fails "bundle dotted keys" (lambda () (bun/check-key-prefixes-loop (dotted "dense.a" 7)))
+           "Runtime type error\n")
+    (let ((r (bun/decode-safetensors-raw-shard-impl ok (sx/bytes-to-hex (sha256 ok)))))
+      (check "shard decode"
+             (and (eq (car r) 'ok) (equal (get (car (cdr r)) "dense.x") '(2))
+                  (equal (get (car (cdr r)) "sparse.y") '(1 2))
+                  (fx= (bytes-u32-at (get (cdr (cdr r)) "dense.x") 4) 1073741824))))
+    (check "shard header bounds"
+           (equal (list (bun/decode-safetensors-raw-shard-impl "abc" (sx/bytes-to-hex (sha256 "abc")))
+                        (bun/decode-safetensors-raw-shard-impl big (sx/bytes-to-hex (sha256 big)))
+                        (bun/decode-safetensors-raw-shard-impl hi (sx/bytes-to-hex (sha256 hi))))
+                  '((err . "safetensors: truncated 8-byte header length")
+                    (err . "safetensors: header length exceeds 64 MiB limit")
+                    (err . "safetensors: header length exceeds 64 MiB limit"))))))
+
+;; Layer weights onto a weight map.
+(def- ws-go ((i i64) (m (map str str))) -> (map str str)
+  (if (fx< i 0) m
+    (let ((p (cat "hstu." (str i) ".")))
+      (ws-go (fx- i 1)
+             (put (put (put (put (put m (cat p "wq") "h:10") (cat p "wk") "h:11")
+                            (cat p "wv") "h:12") (cat p "wu") "h:13") (cat p "wo") "h:14")))))
+
+;; HSTU weights for n layers.
+(def- ws ((n i64)) -> (map str str)
+  (ws-go (fx- n 1) (map "tbe.w" "h:1" "tbe.row_offs" "h:2" "head.w" "h:3" "head.b" "h:4")))
+
+;; Register numbers come from the layer index now, never from measuring the line list.
+(def- plan-checks () -> bool !try
+  (check "hstu no layers"
+         (equal (pln/hstu-jagged-plan (ws 0) 32 4 16 0 8 2)
+                '(1 "TBE_FWD h:1 h:2 p:0 p:0 none 16 1 32 0" "GEMM_EPI none r:0 h:3 h:4 none 16 1 32 0 0")))
+  (check "hstu negative layers"
+         (equal (pln/hstu-jagged-plan (ws 0) 32 4 16 -3 8 2) (pln/hstu-jagged-plan (ws 0) 32 4 16 0 8 2)))
+  (check "hstu one layer"
+         (equal (pln/hstu-jagged-plan (ws 1) 32 4 16 1 8 2)
+                '(8 "TBE_FWD h:1 h:2 p:0 p:0 none 16 1 32 0"
+                  "GEMM_EPI none r:0 h:10 none none 16 64 32 0 0"
+                  "GEMM_EPI none r:0 h:11 none none 16 64 32 0 0"
+                  "GEMM_EPI none r:0 h:12 none none 16 64 32 0 0"
+                  "GEMM_EPI none r:0 h:13 none none 16 64 32 0 0"
+                  "HSTU_ATTN_FWD r:1 r:2 r:3 p:1 none 4 16 4 16 8 0 0.25 0 1"
+                  "EW_BINARY mul r:5 r:4" "GEMM_EPI none r:6 h:14 none r:0 16 32 64 0 0"
+                  "GEMM_EPI none r:7 h:3 h:4 none 16 1 32 0 0")))
+  (let ((p (pln/hstu-jagged-plan (ws 3) 32 2 64 3 5 3)))
+    (check "hstu three layers"
+           (and (fx= (car p) 22) (fx= (len (cdr p)) 23)
+                (equal (nth 9 (cdr p)) "GEMM_EPI none r:7 h:11 none none 15 128 32 0 0")
+                (equal (nth 12 (cdr p)) "HSTU_ATTN_FWD r:8 r:9 r:10 p:1 none 6 15 2 64 5 0 0.125 0 1")
+                (equal (nth 22 (cdr p)) "GEMM_EPI none r:21 h:3 h:4 none 15 1 32 0 0"))))
+  (fails "hstu missing layer" (lambda () (pln/hstu-jagged-plan (ws 1) 32 4 16 2 8 2)) "Expected string\n")
+  (fails "hstu missing wo"
+         (lambda () (pln/hstu-jagged-plan (map "tbe.w" "h:1" "tbe.row_offs" "h:2" "head.w" "h:3" "head.b" "h:4"
+                                               "hstu.0.wq" "h:10" "hstu.0.wk" "h:11" "hstu.0.wv" "h:12"
+                                               "hstu.0.wu" "h:13")
+                                          32 4 16 1 8 2))
+         "Expected string\n")
+  (let ((sh (pln/hstu-jagged-shapes (vec 1000 32 4 16 3 8 2))))
+    (check "hstu shapes"
+           (and (fx= (len sh) 18) (equal (get sh "dense.hstu.2.wo") '(64 32))
+                (equal (get sh "dense.hstu.0.wq") (get sh "dense.hstu.0.wu")))))
+  (check "dlrm sparse order"
+         (equal (pln/compile-dlrm-plan-spec-impl (cfg 3)
+                                                  '("dense_arch.0.w" "dense_arch.0.b" "over_arch.0.w" "over_arch.0.b") 2)
+                '(9 14 ("GEMM p:0 p:5 2 4 2 0 1" "COPY_STRIDED p:6 2 0 2,4 0,1 8 0 4,1" "EW_BINARY add r:0 r:1"
+                        "EW_UNARY relu r:2" "CONCAT2 r:3 p:1 2 4 4" "CONCAT2 p:2 p:3 2 4 4"
+                        "CONCAT2 r:4 r:5 2 8 8" "BMM r:6 r:6 2 4 4 4 0 1"
+                        "COPY_STRIDED r:7 2 0 16,2 1,16 32 0 2,1" "GATHER r:8 p:4 16 2"
+                        "COPY_STRIDED r:9 2 0 2,6 1,2 12 0 6,1" "CONCAT2 r:3 r:10 2 4 6"
+                        "GEMM r:11 p:7 2 1 10 0 1" "COPY_STRIDED p:8 2 0 2,1 0,1 2 0 1,1"
+                        "EW_BINARY add r:12 r:13"))))
+  (check "quant names"
+         (equal (pln/quant-dense-names '("a.0.w" "a.0.b" "w" ".w" "") nil)
+                '("a.0.w.q" "a.0.w.s" "a.0.b" "w" ".w.q" ".w.s" ""))))
+
+;; Offsets 0,3,6,... with n batches.
+(def- offs ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (offs (fx- i 1) (cons (fx* i 3) acc))))
+
+;; Validators carry the previous offset, so every boundary verdict needs pinning.
+(def- jagged-checks () -> bool !try
+  (check "offsets verdicts"
+         (equal (list (jw/jagged-offsets-error (i64-vec-from-list '(0 3 7 12)) 3 12 8)
+                      (jw/jagged-offsets-error (i64-vec-from-list '(0)) 0 0 0)
+                      (jw/jagged-offsets-error (i64-vec-from-list '(0 3)) 3 12 8)
+                      (jw/jagged-offsets-error (i64-vec-from-list '(1 3 7 12)) 3 12 8)
+                      (jw/jagged-offsets-error (i64-vec-from-list '(0 3 7 11)) 3 12 8)
+                      (jw/jagged-offsets-error (i64-vec-from-list '(0 7 3 12)) 3 12 8)
+                      (jw/jagged-offsets-error (i64-vec-from-list '(0 9 10 12)) 3 12 8)
+                      (jw/jagged-offsets-error (i64-vec-from-list '(0 3 20 12)) 3 12 0)
+                      (jw/jagged-offsets-error (i64-vec-from-list '(0 -1 7 12)) 3 12 0)
+                      (jw/jagged-offsets-error (i64-vec-from-list '(0 0 0)) 2 0 0))
+                '("" "b-cnt must be >= 1" "offsets length must be b-cnt + 1 (4), got 2"
+                  "offsets[0] must be 0, got 1" "offsets[b-cnt] must equal total-l (12), got 11"
+                  "non-monotonic offsets at batch 1: 7 > 3"
+                  "sequence length 9 at batch 0 exceeds max-seq-len 8"
+                  "offset out of [0, total-l] at batch 2: 20" "offset out of [0, total-l] at batch 1: -1" "")))
+  (check "cu verdicts"
+         (equal (list (jw/jagged-cu-i32-error (i32-vec-from-list '(0 3 7 12)) 12 8)
+                      (jw/jagged-cu-i32-error (i32-vec-from-list '(0 7 3 12)) 12 8)
+                      (jw/jagged-cu-i32-error (i32-vec-from-list '(0 9 10 12)) 12 8)
+                      (jw/jagged-cu-i32-error (i32-vec-from-list '(0 9 10 12)) 12 0)
+                      (jw/jagged-cu-i32-error (i32-vec-from-list '(0 2147483647)) 2147483647 0)
+                      (jw/jagged-cu-i32-error (i32-vec-from-list '(0 -2147483648 0)) 0 0)
+                      (jw/jagged-cu-seqlens-error '(3 4 5) 12 8) (jw/jagged-cu-seqlens-error '(0 8) 8 8)
+                      (jw/jagged-cu-seqlens-error nil 0 0))
+                '("" "non-monotonic cu_seqlens at batch 1: 7 > 3"
+                  "sequence length 9 at batch 0 exceeds max-seq-len 8" "" ""
+                  "non-monotonic cu_seqlens at batch 0: 0 > -2147483648" "" "" "lens must be non-empty")))
+  (fails "lens dotted" (lambda () (jw/jagged-cu-seqlens-error (imp1) 3 8)) "Runtime type error\n")
+  (check "launch line"
+         (equal (jw/jagged-dense-bmm-plan-lines (jw/make-jaggeddensebmmcfg 'bf16 'i32 4 64 32 16 t) 7)
+                '("ALLOC bf16 1024 UNINIT"
+                  "KERNEL_LAUNCH 7 1 4 1 256 1 1 0 10 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 r:i32:p:3 w:bf16:r:0 s:i64:4 s:i64:64 s:i64:32 s:i64:16 s:i32:1")))
+  (check "launch empty"
+         (equal (jw/jagged-dense-bmm-plan-lines (jw/make-jaggeddensebmmcfg 'f32 'i64 4 0 32 16 nil) 7)
+                '("ALLOC f32 0")))
+  (check "offsets long"
+         (equal (jw/jagged-offsets-error (i64-vec-from-list (offs 50000 nil)) 50000 150000 8) "")))
+
+;; Bags for one item.
+(def- bags ((t i64) (i i64) (acc (list any))) -> (list any)
+  (if (fx< t 0) acc (bags (fx- t 1) i (cons (list (fx+ i t) (fx+ i 100) (fx+ t 7)) acc))))
+
+;; Items with nt bags of three ids.
+(def- items ((i i64) (nt i64) (acc (list any))) -> (list any)
+  (if (fx< i 0) acc
+    (items (fx- i 1) nt (cons (rs/make-predictitem (list (f64 i) 0.5) (bags (fx- nt 1) i nil)) acc))))
+
+;; Shared zero block.
+(def- zeros () -> str (sx/repeat (bytes-u64 0) 4096))
+
+;; CSR offsets as plain integers.
+(def- words ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (words s (fx+ i 1) n (cons (bytes-i64-at s (fx* i 8)) acc))))
+
+;; The offset walk hands its running total to the next table, for wire and parsed
+;; sources alike, including padding rows and a source with no items at all.
+(def- pack-checks () -> bool !try
+  (let* ((it (items 4 3 nil)) (req (rs/make-predictrequest it "r"))
+         (wire (rs/encode-predict-binary req 2 3)) (w (pack/wire-source wire 2 3))
+         (p (pack/parsed-source req))
+         (one (pack/parsed-source (rs/make-predictrequest (items 0 3 nil) "r"))))
+    (check "wire source" (equal (list (at w 0) (at w 2) (at w 3) (at w 4)) '(w 5 #(60 228 396) 45)))
+    (check "parsed source" (equal (list (at p 0) (at p 2) (at p 4)) '(p 5 45)))
+    (check "csr parsed equals wire" (equal (pack/pack-csr (list p) 3 8 64 (zeros))
+                                           (pack/pack-csr (list w) 3 8 64 (zeros))))
+    (check "csr offsets"
+           (equal (words (pack/pack-csr (list p) 3 8 64 (zeros)) 0 25 nil)
+                  '(25 28 31 34 37 40 40 40 40 43 46 49 52 55 55 55 55 58 61 64 67 70 70 70 70)))
+    (check "csr ids"
+           (equal (words (pack/pack-csr (list p) 3 8 64 (zeros)) 25 34 nil)
+                  '(0 100 7 1 101 7 2 102 7)))
+    (check "csr mixed"
+           (equal (words (pack/pack-csr (list w p one) 3 16 128 (zeros)) 0 17 nil)
+                  '(49 52 55 58 61 64 67 70 73 76 79 82 82 82 82 82 82)))
+    (check "csr singleton"
+           (equal (words (pack/pack-csr (list one) 3 1 9 (zeros)) 0 13 nil)
+                  '(4 7 10 13 0 100 7 1 100 8 2 100 9)))
+    (check "csr no sources" (equal (words (pack/pack-csr nil 3 4 16 (zeros)) 0 13 nil)
+                                   '(13 13 13 13 13 13 13 13 13 13 13 13 13)))
+    (check "hstu rows" (equal (pack/hstu-last-rows it) '(5 11 17 23 29)))
+    (fails "csr dotted" (lambda () (pack/pack-csr (dotted p 7) 3 8 64 (zeros))) "Runtime type error\n")))
+
+;; Tensor map with n keys.
+(def- tmap ((i i64) (m (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (fx< i 0) m
+    (tmap (fx- i 1) (put m (cat "k" (str i)) (ten/tensor-from-f32-list '(2) (list (f64 i) 0.5))))))
+
+;; Size checks come before any key list, and a slash-heavy path gets sliced once.
+(def- soak-checks () -> bool
+  (let ((a (tmap 9 (map))))
+    (check "params exact"
+           (and (soak/params-bit-exact-p a (tmap 9 (map))) (soak/params-bit-exact-p (map) (map))
+                (not (soak/params-bit-exact-p a (put a "k3" (ten/tensor-from-f32-list '(2) '(99.0 0.5)))))
+                (not (soak/params-bit-exact-p a (tmap 8 (map)))) (not (soak/params-bit-exact-p (map) a))))
+    (check "pid paths"
+           (equal (list (soak/parse-daemon-pid-from-dir "/") (soak/parse-daemon-pid-from-dir "///")
+                        (soak/parse-daemon-pid-from-dir "")
+                        (soak/parse-daemon-pid-from-dir "/tmp/alien-ml-1000-4242-abc////")
+                        (soak/parse-daemon-pid-from-dir "alien-ml-4242.sock")
+                        (soak/parse-daemon-pid-from-dir "alien-ml-42-43")
+                        (soak/parse-daemon-pid-from-dir (cat "/tmp/alien-ml-1000-4242-abc" (sx/repeat "/" 50000))))
+                  '(-1 -1 -1 4242 4242 -1 4242)))
+    (check "pid units" (eq (car (soak/verify-pid-parsing-unit-tests)) 'ok))
+    (check "oversized"
+           (equal (list (soak/make-oversized-predict-json (cfg 2) 0)
+                        (soak/make-oversized-predict-json (cfg 2) 1))
+                  '("{\"items\":[]}" "{\"items\":[{\"dense\":[0.25,0.25],\"sparse\":[[1],[1]]}]}")))
+    (let ((s (soak/compute-latency-stats '(9 1 5 3 7 3) 2000000)))
+      (check "latency"
+             (equal (list (soak/latencystats-count s) (soak/latencystats-min-us s) (soak/latencystats-p50-us s)
+                          (soak/latencystats-p95-us s) (soak/latencystats-max-us s)
+                          (soak/latencystats-mean-us s) (soak/latencystats-req-per-sec s))
+                    '(6 1 3 9 9 4.666666666666667 3.0))))))
+
+;; Flat statement list.
+(def- ast ((i i64) (acc (list any))) -> (list any)
+  (if (fx< i 0) acc
+    (ast (fx- i 1) (cons (list 'tl-load 'x (list 'tl-add 'i i) ':mask (list '< 'i 'n) ':other 0.0) acc))))
+
+;; Counting walks each cdr in tail position, so a flat half-million-statement
+;; body stays at constant stack while nested and dotted forms keep their counts.
+(def- triton-checks () -> bool
+  (let ((a (ast 5 nil))
+        (nested '((tl-let ((x (tl-load a (i) :mask (< i n))))
+                    (tl-store o (i) (tl-relu (tl-add x (tl-load b (i) :mask t))))))))
+    (check "counts"
+           (equal (list (pat/count-tag-in-ast a 'tl-load) (pat/count-masked-ops a) (pat/count-loads a)
+                        (pat/count-tag-in-ast nested 'tl-load) (pat/count-masked-ops nested)
+                        (pat/count-tag-in-ast nil 'tl-load) (pat/count-tag-in-ast 7 'tl-load)
+                        (pat/count-tag-in-ast 'tl-load 'tl-load)
+                        (pat/count-tag-in-ast (dotted 'tl-load 7) 'tl-load)
+                        (pat/count-tag-in-ast (dotted (list 'tl-load 'x) 'tl-load) 'tl-load)
+                        (pat/count-masked-ops (dotted ':mask ':mask)))
+                  '(6 6 6 2 2 0 0 0 1 1 1)))
+    (check "counts long" (fx= (pat/count-loads (ast 499999 nil)) 500000))
+    (check "classify"
+           (equal (list (pat/classify-tile-body nested)
+                        (pat/classify-tile-body '((tl-dot a b) (tl-max x) (tl-exp y) (tl-dot c d)))
+                        (pat/classify-tile-body nil))
+                  '(generic-tile flash-attn-fwd generic-tile)))
+    (check "epilogue order"
+           (equal (list (pat/collect-epilogue-ops nested nil)
+                        (pat/collect-epilogue-ops '((tl-silu (tl-relu (tl-add x y))) (tl-relu z)) nil))
+                  '((tl-add tl-relu) (tl-add tl-relu tl-silu))))
+    (check "params"
+           (equal (list (pat/param-names '((a (slice f32 global)) junk (n i32))) (pat/param-names nil)
+                        (pat/param-names (dotted '(a i32) 7)))
+                  '((a n) nil (a))))
+    (check "recognizer rejects"
+           (and (eq (car (pat/recognize-matmul "k" 'matmul-epilogue '((a (slice f32 global))) '(BLOCK_M)
+                                                '((junk)))) 'err)
+                (eq (car (pat/recognize-rmsnorm "k" 'rmsnorm-silu nil nil nil)) 'err)))))
+
+;; Run all CPU checks and the standalone optimization gate.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (ple-checks)
+  (layers-checks)
+  (bundle-checks)
+  (plan-checks)
+  (jagged-checks)
+  (pack-checks)
+  (soak-checks)
+  (triton-checks)
+  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (print "M62_CPU_OPT_HOT_BATCH16_OK")
+  0)

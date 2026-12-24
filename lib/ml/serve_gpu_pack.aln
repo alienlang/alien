@@ -36,6 +36,7 @@
     (if (fx<= n 0) sb (let (((s1 !strbuf) (strbuf-push-str! sb chunk))) (sb-repeat-str s1 chunk (fx- n 1)))))
 
   ;; Appends an i64 id list as little-endian u64 words directly into sb.
+  ;; @opt-hot
   (def- sb-push-ids ((sb !strbuf) (ids (list i64))) -> !strbuf
     (if (null ids) sb (let (((s1 !strbuf) (strbuf-push-u64! sb (car ids)))) (sb-push-ids s1 (cdr ids)))))
 
@@ -48,19 +49,16 @@
   (def wire-source ((raw str) (nd i64) (nt i64)) -> (vec any)
     (let* ((b (bytes-u32-at raw 8))
            (pos0 (fx+ 20 (fx* (fx* b nd) 4)))
-           (fp (wire-fpos raw b 0 nt pos0 nil)))
+           (fp (wire-fpos raw b 0 nt pos0 nil 0)))
       (vec 'w raw b (apply vec (car fp)) (cdr fp))))
 
   ;; Collects (positions . total-nnz) of every table block of a validated wire body.
-  (def- wire-fpos ((raw str) (b i64) (t-idx i64) (nt i64) (pos i64) (acc (list i64))) -> (pair (list i64) i64)
+  (def- wire-fpos ((raw str) (b i64) (t-idx i64) (nt i64) (pos i64) (acc (list i64)) (tot i64)) -> (pair (list i64) i64)
     (if (fx>= t-idx nt)
-      (cons (reverse acc) (wire-nnz raw b acc 0))
+      (cons (reverse acc) tot)
       (let ((nnz (bytes-i64-at raw (fx+ pos (fx* b 8)))))
-        (wire-fpos raw b (fx+ t-idx 1) nt (fx+ (fx+ pos (fx* (fx+ b 1) 8)) (fx* nnz 8)) (cons pos acc)))))
-
-  ;; Sums the final CSR offset (bag total) of every table block position in ps.
-  (def- wire-nnz ((raw str) (b i64) (ps (list i64)) (acc i64)) -> i64
-    (if (null ps) acc (wire-nnz raw b (cdr ps) (fx+ acc (bytes-i64-at raw (fx+ (car ps) (fx* b 8)))))))
+        (wire-fpos raw b (fx+ t-idx 1) nt (fx+ (fx+ pos (fx* (fx+ b 1) 8)) (fx* nnz 8)) (cons pos acc)
+                   (fx+ tot nnz)))))
 
   ;; Packing source of a parsed PredictRequest: #('p items b sparse-vecs nnz) in one pass over items.
   (def parsed-source ((req rs/PredictRequest)) -> (vec any)
@@ -69,6 +67,7 @@
       (vec 'p items (nth 0 r) (apply vec (nth 1 r)) (nth 2 r))))
 
   ;; Single-pass scan of items collecting (count sparse-vecs-list total-nnz).
+  ;; @opt-hot
   (def- parsed-scan ((items (list rs/PredictItem)) (b i64) (svs (list any)) (nnz i64)) -> (list any)
     (if (null items)
       (list b (reverse svs) nnz)
@@ -107,16 +106,6 @@
   ;; Id count of a packing source.
   (def source-nnz ((src (vec any))) -> i64
     (at src 4))
-
-  ;; Ids that table t contributes from src.
-  (def- src-table-nnz ((src (vec any)) (t-idx i64)) -> i64
-    (if (eq (at src 0) 'w)
-      (bytes-i64-at (at src 1) (fx+ (at (at src 3) t-idx) (fx* (at src 2) 8)))
-      (sv-table-nnz (at src 3) t-idx 0 (at src 2) 0)))
-
-  ;; Sums bag t lengths over items [i, n) of a parsed source.
-  (def- sv-table-nnz ((sv (vec any)) (t-idx i64) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (sv-table-nnz sv t-idx (fx+ i 1) n (fx+ acc (len (at (at sv i) t-idx))))))
 
   ;; Dense f32 bytes [bucket, nd]: wire blocks are copied verbatim, parsed rows rounded to binary32, the tail
   ;; rows zero-filled from the shared zero block.
@@ -246,28 +235,23 @@
   (def srcs-nnz ((srcs (list (vec any))) (acc i64)) -> i64
     (if (null srcs) acc (srcs-nnz (cdr srcs) (fx+ acc (at (car srcs) 4)))))
 
-  ;; Appends table-major offsets for tables [t, nt) carrying the running absolute offset cur.
+  ;; Appends table-major offsets for tables [t, nt). The table, source and item walks hand the
+  ;; running offset straight to each other, because values cannot carry the affine buffer back
+  ;; out and parsed bags must not get measured a second or third time.
   (def- sb-offs-tables ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (nt i64) (pad i64) (cur i64)) -> !strbuf
-    (if (fx>= t-idx nt)
-      sb
-      (let* (((s1 !strbuf) (sb-offs-srcs sb srcs t-idx cur))
-             (cur2 (fx+ cur (tbl-nnz srcs t-idx 0)))
-             ((s2 !strbuf) (sb-repeat-u64 s1 cur2 pad)))
-        (sb-offs-tables s2 srcs (fx+ t-idx 1) nt pad cur2))))
+    (if (fx>= t-idx nt) sb (sb-offs-srcs sb srcs srcs t-idx nt pad cur)))
 
-  ;; Ids of table t over every source.
-  (def- tbl-nnz ((srcs (list (vec any))) (t-idx i64) (acc i64)) -> i64
-    (if (null srcs) acc (tbl-nnz (cdr srcs) t-idx (fx+ acc (src-table-nnz (car srcs) t-idx)))))
-
-  ;; Appends table t offsets of every source starting from the running absolute offset cur.
-  (def- sb-offs-srcs ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (cur i64)) -> !strbuf
+  ;; Appends table t offsets of the remaining sources, then pads and moves to the next table.
+  (def- sb-offs-srcs ((sb !strbuf) (all (list (vec any))) (srcs (list (vec any)))
+                      (t-idx i64) (nt i64) (pad i64) (cur i64)) -> !strbuf
     (if (null srcs)
-      sb
-      (let* ((src (car srcs))
-             ((s1 !strbuf) (if (eq (at src 0) 'w)
-                             (sb-wire-offs sb (at src 1) (at (at src 3) t-idx) 1 (at src 2) cur)
-                             (sb-item-offs sb (at src 3) t-idx 0 (at src 2) cur))))
-        (sb-offs-srcs s1 (cdr srcs) t-idx (fx+ cur (src-table-nnz src t-idx))))))
+      (let (((s1 !strbuf) (sb-repeat-u64 sb cur pad))) (sb-offs-tables s1 all (fx+ t-idx 1) nt pad cur))
+      (let ((src (car srcs)))
+        (if (eq (at src 0) 'w)
+          (let* ((raw (at src 1)) (opos (at (at src 3) t-idx)) (b (at src 2))
+                 ((s1 !strbuf) (sb-wire-offs sb raw opos 1 b cur)))
+            (sb-offs-srcs s1 all (cdr srcs) t-idx nt pad (fx+ cur (bytes-i64-at raw (fx+ opos (fx* b 8))))))
+          (sb-item-offs sb (at src 3) t-idx 0 (at src 2) cur all (cdr srcs) nt pad)))))
 
   ;; Appends cur + offs[i] for wire offsets i in [i, b] at byte position opos.
   (def- sb-wire-offs ((sb !strbuf) (raw str) (opos i64) (i i64) (b i64) (cur i64)) -> !strbuf
@@ -277,12 +261,13 @@
         (sb-wire-offs s1 raw opos (fx+ i 1) b cur))))
 
   ;; Appends running offsets of bag t for parsed items [i, n).
-  (def- sb-item-offs ((sb !strbuf) (sv (vec any)) (t-idx i64) (i i64) (n i64) (cur i64)) -> !strbuf
+  (def- sb-item-offs ((sb !strbuf) (sv (vec any)) (t-idx i64) (i i64) (n i64) (cur i64)
+                      (all (list (vec any))) (rest (list (vec any))) (nt i64) (pad i64)) -> !strbuf
     (if (fx>= i n)
-      sb
+      (sb-offs-srcs sb all rest t-idx nt pad cur)
       (let* ((nxt (fx+ cur (len (at (at sv i) t-idx))))
              ((s1 !strbuf) (strbuf-push-u64! sb nxt)))
-        (sb-item-offs s1 sv t-idx (fx+ i 1) n nxt))))
+        (sb-item-offs s1 sv t-idx (fx+ i 1) n nxt all rest nt pad))))
 
   ;; Appends the ids of tables [t, nt) in source order (wire value blocks copied verbatim).
   (def- sb-ids-tables ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (nt i64)) -> !strbuf

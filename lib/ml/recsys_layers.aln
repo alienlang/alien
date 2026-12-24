@@ -587,21 +587,13 @@
       (error (cat where ": aggregate byte count exceeds planner limit"))
       (fx+ a b)))
 
-  ;; Recursive helper checking whether positive integer n is a power of two.
-  (def- pow2-loop ((n i64)) -> bool
-    (cond
-      ((fx= n 1) t)
-      ((not (fx= (fxmod n 2) 0)) nil)
-      (t (pow2-loop (fx/ n 2)))))
-
   ;; True when n is a positive power of two within [1, max-align-bytes].
   (def- pow2-p ((n i64)) -> bool
-    (and (fx> n 0) (fx<= n (max-align-bytes)) (pow2-loop n)))
+    (and (fx> n 0) (fx<= n (max-align-bytes)) (fx= (fxand n (fx- n 1)) 0)))
 
   ;; Rounds nbytes upward to the next multiple of power-of-two align.
   (def- align-up ((nbytes i64) (align i64)) -> i64
-    (let ((rem (fxmod nbytes align)))
-      (if (fx= rem 0) nbytes (fx+ nbytes (fx- align rem)))))
+    (fxand (fx+ nbytes (fx- align 1)) (fx- 0 align)))
 
   ;; Constructs and validates a GradParamSpec.
   (def grad-param-spec ((name str) (numel i64) (elem-bytes i64) (group str)) -> GradParamSpec
@@ -614,6 +606,7 @@
       (t (make-gradparamspec name numel elem-bytes group))))
 
   ;; Validates every parameter spec and rejects duplicate parameter names (returns (ok . t) or (err . msg)).
+  ;; @opt-hot
   (def- validate-param-specs-res ((specs (list GradParamSpec)) (seen (map str bool))) -> (pair sym any)
     (if (null specs)
       (cons 'ok t)
@@ -750,6 +743,7 @@
                          (put acc (gradparamspec-name sp) (cons sp bwd-idx))))))
 
   ;; Verifies contiguous aligned offsets, numel, group, overflow bounds, and reverse-backward indices in one bucket.
+  ;; @opt-hot
   (def- verify-bucket-entries ((entries (list GradBucketEntry)) (grp str) (align i64) (off i64)
                                (numel-acc i64) (prev-bwd i64)
                                (spec-map (map str (pair GradParamSpec i64)))
@@ -784,27 +778,26 @@
                                         (fx+ numel-acc (gradbucketentry-numel e)) got-bwd spec-map
                                         (put seen nm t)))))))))
 
-  ;; Verifies all buckets sequentially: IDs, per-group caps, per-group order, readiness monotonicity, and safe sums.
+  ;; Verifies buckets sequentially; seen holds each entry once, so its size is the parameter count.
   (def- verify-buckets-loop ((bs (list GradBucket)) (exp-id i64) (first-cap i64) (cap i64)
-                             (align i64) (prev-ready i64) (bytes-acc i64) (params-acc i64)
+                             (align i64) (prev-ready i64) (bytes-acc i64)
                              (grp-last (map str i64))
                              (spec-map (map str (pair GradParamSpec i64)))
                              (seen (map str bool))) -> (pair sym any)
     (if (null bs)
-      (cons 'ok (list bytes-acc params-acc seen))
+      (cons 'ok (list bytes-acc (len seen)))
       (let* ((b (car bs))
              (grp (gradbucket-group b))
              (prev-grp-last (map-get-or grp-last grp -1))
              (has-grp (fx>= prev-grp-last 0))
              (exp-cap (if has-grp cap first-cap))
-             (es (gradbucket-entries b))
-             (ne (len es)))
+             (es (gradbucket-entries b)))
         (cond
           ((not (fx= (gradbucket-bucket-id b) exp-id))
            (cons 'err "non-sequential bucket-id"))
           ((not (fx= (gradbucket-cap-bytes b) exp-cap))
            (cons 'err "bucket cap-bytes does not match plan first-cap/cap policy"))
-          ((fx<= ne 0) (cons 'err "empty bucket in plan"))
+          ((null es) (cons 'err "empty bucket in plan"))
           ((not (fx= (gradbucket-first-bwd-index b) (gradbucketentry-bwd-index (car es))))
            (cons 'err "bucket first-bwd-index does not match first entry"))
           ((and has-grp (fx<= (gradbucket-first-bwd-index b) prev-grp-last))
@@ -813,7 +806,7 @@
            (cons 'err "inverted bucket backward index span"))
           ((fx<= (gradbucket-last-bwd-index b) prev-ready)
            (cons 'err "buckets are not in strictly increasing backward readiness order"))
-          ((and (fx> ne 1) (fx> (gradbucket-total-bytes b) (gradbucket-cap-bytes b)))
+          ((and (pairp (cdr es)) (fx> (gradbucket-total-bytes b) (gradbucket-cap-bytes b)))
            (cons 'err "multi-entry bucket exceeds its capacity"))
           (t
            (let ((er (verify-bucket-entries es grp align 0 0 -1 spec-map seen)))
@@ -834,7 +827,7 @@
                    ((fx> tot-b (fx- (max-total-bytes) bytes-acc))
                     (cons 'err "plan aggregate byte count overflow"))
                    (t (verify-buckets-loop (cdr bs) (fx+ exp-id 1) first-cap cap align last-bwd
-                                           (fx+ bytes-acc tot-b) (fx+ params-acc ne)
+                                           (fx+ bytes-acc tot-b)
                                            (put grp-last grp last-bwd) spec-map seen1)))))))))))
 
   ;; Independently verifies plan metadata, bijection, alignment, per-group cap, and readiness invariants.
@@ -854,7 +847,7 @@
            (if (eq (car vr) 'err)
              vr
              (let* ((spec-map (index-rev-specs (reverse fwd-params) 0 (map)))
-                    (res (verify-buckets-loop (bucketplan-buckets plan) 0 fc bc al -1 0 0
+                    (res (verify-buckets-loop (bucketplan-buckets plan) 0 fc bc al -1 0
                                               (map) spec-map (map))))
                (if (eq (car res) 'err)
                  res
@@ -866,7 +859,7 @@
                       (cons 'err "plan total-bytes mismatch"))
                      ((not (fx= tot-p (bucketplan-total-params plan)))
                       (cons 'err "plan total-params mismatch"))
-                     ((not (fx= tot-p (len fwd-params)))
+                     ((not (fx= tot-p (len spec-map)))
                       (cons 'err "plan parameter count does not match input specs"))
                      (t (cons 'ok t))))))))))))
 

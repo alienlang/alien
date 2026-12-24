@@ -407,6 +407,7 @@
     (max-abs-diff-loop xs ys 0.0))
 
   ;; Checks IEEE-754 f32 bit equality element-by-element across two value lists.
+  ;; @opt-hot
   (def- f32-lists-exact-p ((xs (list any)) (ys (list any))) -> bool
     (cond
       ((and (null xs) (null ys)) t)
@@ -431,10 +432,8 @@
 
   ;; Returns t iff flat-a and flat-b contain bit-identical tensors across all keys.
   (def params-bit-exact-p ((flat-a (map str ten/Tensor)) (flat-b (map str ten/Tensor))) -> bool
-    (let ((ka (map-keys flat-a))
-          (kb (map-keys flat-b)))
-      (and (fx= (len ka) (len kb))
-           (params-exact-loop ka flat-a flat-b))))
+    (and (fx= (len flat-a) (len flat-b))
+         (params-exact-loop (map-keys flat-a) flat-a flat-b)))
 
   ;; ---------------------------------------------------------------------------
   ;; Serving JSON formatting and adversarial/chaos payload builders
@@ -503,7 +502,7 @@
   ;; Builds a JSON array of n copies of tok.
   (def- repeat-tok-json ((n i64) (tok str) (acc (list str))) -> str
     (if (fx<= n 0)
-      (cat "[" (string-join (reverse acc) ",") "]")
+      (cat "[" (string-join acc ",") "]")
       (repeat-tok-json (fx- n 1) tok (cons tok acc))))
 
   ;; Builds a JSON /v1/predict body with a finite, f32-overflow, or non-finite dense value.
@@ -559,16 +558,15 @@
   ;; Process metrics parsing, soak bounds, latency quantiles & report formatters
   ;; ---------------------------------------------------------------------------
 
-  ;; Strips trailing '/' characters from a path while preserving root "/".
-  (def- strip-trailing-slashes ((p str)) -> str
-    (let ((n (len p)))
-      (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
-        (strip-trailing-slashes (sub p 0 (fx- n 1)))
-        p)))
+  ;; Drops trailing slashes from p[0, n) by index, preserving root "/" and slicing once.
+  (def- strip-trailing-slashes ((p str) (n i64)) -> str
+    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47)) (strip-trailing-slashes p (fx- n 1)) (sub p 0 n)))
 
-  ;; Returns the final path component (basename) after the last '/'.
+  ;; Final path component after the last '/', leaving a path without a trailing slash untouched.
   (def- path-basename ((p str)) -> str
-    (let* ((clean (strip-trailing-slashes p))
+    (let* ((n (len p))
+           (clean (if (or (fx<= n 1) (not (fx= (byte p (fx- n 1)) 47))) p
+                    (strip-trailing-slashes p n)))
            (slash (s/last-index-of clean "/")))
       (if (fx< slash 0) clean (sub clean (fx+ slash 1) (len clean)))))
 
@@ -581,10 +579,7 @@
         (let* ((tail0 (sub base 9 (len base)))
                (tail (if (s/ends-with tail0 ".sock") (sub tail0 0 (fx- (len tail0) 5)) tail0))
                (parts (s/split-char tail "-"))
-               (cand (cond
-                       ((fx>= (len parts) 3) (at parts 1))
-                       ((fx= (len parts) 1) (at parts 0))
-                       (t ""))))
+               (cand (cond ((pairp (cddr parts)) (cadr parts)) ((null (cdr parts)) (car parts)) (t ""))))
           (if (fx= (len cand) 0)
             -1
             (let ((pid (s/parse-int-strict cand)))
@@ -731,6 +726,7 @@
            (t idx))))))
 
   ;; Computes min, max, f64 sum (overflow-free across 61-bit fixnums), and count of a non-empty sample list.
+  ;; @opt-hot
   (def- lat-minmax-sum ((xs (list i64)) (mn i64) (mx i64) (tot f64) (n i64)) -> (values i64 i64 f64 i64)
     (if (null xs)
       (values mn mx tot n)
