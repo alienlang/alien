@@ -10,11 +10,11 @@
 (module mvc.schema
   (export
     defschema
-    mvc__permit mvc__p-i64 mvc__p-bool mvc__chk-i64 mvc__chk-bool
+    mvc__permit mvc__permit1 mvc__permit2 mvc__permit3 mvc__permit4 mvc__p-i64 mvc__p-bool mvc__chk-i64 mvc__chk-bool
     mvc__row-check mvc__row-i64 mvc__row-str mvc__row-bool
     mvc__pk-check mvc__pk-err mvc__pk-i64 mvc__pk-str mvc__pk-bool
-    mvc__jv-i64! mvc__jv-i64-fast! mvc__jv-str! mvc__jv-strq-open!
-    mvc__jv-str-slice-open! mvc__jv-str-slice-fast! mvc__jv-bool!
+    mvc__jv-i64! mvc__jv-i64-fast! mvc__jv-i64-val! mvc__jv-str! mvc__jv-strq-open!
+    mvc__jv-str-slice-open! mvc__jv-str-slice-fast! mvc__jv-str-slice-val! mvc__jv-bool!
     mvc__json-i64-len mvc__json-esc-rem
     mvc__json-list mvc__json-cap mvc__chunk-kind2-p mvc__chunks-json-cap
     mvc__col-name-error mvc__schema-symbols mvc__collision-error mvc__col-in-p)
@@ -44,6 +44,46 @@
   ;; supplied more than once with Err 'ambiguous-key (a 400 at the controller).
   (def mvc__permit ((raw core/RawParams) (keys (list str))) -> (res/Result core/PermittedParams core/ParamErr)
     (permit-loop raw keys (map)))
+
+  ;; Zero-list-alloc strong-parameter fast paths for 1..4 allowlisted keys.
+  (def- permit-add1 ((raw core/RawParams) (k str) (acc (map str str))) -> (res/Result (map str str) core/ParamErr)
+    (match (core/rawparams-get-scalar raw k)
+      ((res/Err e) (res/Err e))
+      ((res/Ok v) (res/Ok (if (null v) acc (put acc k v))))))
+  (def mvc__permit1 ((raw core/RawParams) (k0 str)) -> (res/Result core/PermittedParams core/ParamErr)
+    (match (permit-add1 raw k0 (map))
+      ((res/Err e) (res/Err e))
+      ((res/Ok m) (res/Ok (core/make-permittedparams m (map))))))
+  (def mvc__permit2 ((raw core/RawParams) (k0 str) (k1 str)) -> (res/Result core/PermittedParams core/ParamErr)
+    (match (permit-add1 raw k0 (map))
+      ((res/Err e) (res/Err e))
+      ((res/Ok m0)
+       (match (permit-add1 raw k1 m0)
+         ((res/Err e) (res/Err e))
+         ((res/Ok m1) (res/Ok (core/make-permittedparams m1 (map))))))))
+  (def mvc__permit3 ((raw core/RawParams) (k0 str) (k1 str) (k2 str)) -> (res/Result core/PermittedParams core/ParamErr)
+    (match (permit-add1 raw k0 (map))
+      ((res/Err e) (res/Err e))
+      ((res/Ok m0)
+       (match (permit-add1 raw k1 m0)
+         ((res/Err e) (res/Err e))
+         ((res/Ok m1)
+          (match (permit-add1 raw k2 m1)
+            ((res/Err e) (res/Err e))
+            ((res/Ok m2) (res/Ok (core/make-permittedparams m2 (map))))))))))
+  (def mvc__permit4 ((raw core/RawParams) (k0 str) (k1 str) (k2 str) (k3 str)) -> (res/Result core/PermittedParams core/ParamErr)
+    (match (permit-add1 raw k0 (map))
+      ((res/Err e) (res/Err e))
+      ((res/Ok m0)
+       (match (permit-add1 raw k1 m0)
+         ((res/Err e) (res/Err e))
+         ((res/Ok m1)
+          (match (permit-add1 raw k2 m1)
+            ((res/Err e) (res/Err e))
+            ((res/Ok m2)
+             (match (permit-add1 raw k3 m2)
+               ((res/Err e) (res/Err e))
+               ((res/Ok m3) (res/Ok (core/make-permittedparams m3 (map))))))))))))
 
   ;; Permitted integer k, or dflt when absent or malformed (mvc__chk-i64 records the malformed case).
   (def mvc__p-i64 ((p core/PermittedParams) (k str) (dflt i64)) -> i64
@@ -135,38 +175,45 @@
   (def- DEC-PAIRS () -> str
     "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
 
-  ;; Push a 4-digit zero-padded block 0..9999 as one u32 store.
-  (def- push-dec4! ((sb !strbuf) (v i64) (tbl str)) -> !strbuf
-    (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
-      (strbuf-push-u32! sb (fxor (bytes-u16-at tbl (fxshl hi 1)) (fxshl (bytes-u16-at tbl (fxshl lo 1)) 16)))))
+  ;; Pack 4 decimal digits (0..9999) into one little-endian u32 word via DEC-PAIRS.
+  (defmacro dec4-u32 (v tbl)
+    `(let* ((__dv ,v) (__hi (fxshr (fx* __dv 5243) 19)) (__lo (fx- __dv (fx* __hi 100))))
+       (fxor (bytes-u16-at ,tbl (fxshl __hi 1)) (fxshl (bytes-u16-at ,tbl (fxshl __lo 1)) 16))))
 
-  ;; Push 0..9999 without leading zeros.
-  (def- push-dec-small! ((sb !strbuf) (v i64) (tbl str)) -> !strbuf
+  ;; Internal defschema macro-expansion helper ONLY: appends decimal i64 assuming caller already emitted prefix and verified 64 MiB cap.
+  ;; Fully inlined DEC-PAIRS with single u64 store for 8 trailing digits of 9..10-digit values (zero bare (u64), zero idiv for 0..10^10-1).
+  (def mvc__jv-i64-val! ((sb !strbuf) (v i64)) -> !strbuf
     (cond
+      ((fx< v 0) (strbuf-push-i64! sb v))
       ((fx< v 10) (strbuf-push-byte! sb (fx+ 48 v)))
-      ((fx< v 100) (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl v 1))))
+      ((fx< v 100) (strbuf-push-u16! sb (bytes-u16-at (DEC-PAIRS) (fxshl v 1))))
       ((fx< v 1000)
        (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
-         (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 hi)) (bytes-u16-at tbl (fxshl lo 1)))))
-      (t (push-dec4! sb v tbl))))
+         (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 hi)) (bytes-u16-at (DEC-PAIRS) (fxshl lo 1)))))
+      ((fx< v 10000)
+       (let ((tbl (DEC-PAIRS))) (strbuf-push-u32! sb (dec4-u32 v tbl))))
+      ((fx< v 100000000)
+       (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* v 109951163) 40)) (lo (fx- v (fx* hi 10000)))
+              (dlo (dec4-u32 lo tbl)))
+         (cond
+           ((fx< hi 10) (strbuf-push-u32! (strbuf-push-byte! sb (fx+ 48 hi)) dlo))
+           ((fx< hi 100) (strbuf-push-u32! (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl hi 1))) dlo))
+           ((fx< hi 1000)
+            (let* ((h1 (fxshr (fx* hi 5243) 19)) (h2 (fx- hi (fx* h1 100))))
+              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 h1)) (bytes-u16-at tbl (fxshl h2 1))) dlo)))
+           (t (strbuf-push-u64! sb (u64-or (dec4-u32 hi tbl) (u64-shl dlo 32)))))))
+      ((fx< v 10000000000)
+       (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* (fxshr v 8) 90071993) 45)) (r1 (fx- v (fx* hi 100000000)))
+              (mid (fxshr (fx* r1 109951163) 40)) (lo (fx- r1 (fx* mid 10000)))
+              (d8 (u64-or (dec4-u32 mid tbl) (u64-shl (dec4-u32 lo tbl) 32))))
+         (if (fx< hi 10)
+           (strbuf-push-u64! (strbuf-push-byte! sb (fx+ 48 hi)) d8)
+           (strbuf-push-u64! (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl hi 1))) d8))))
+      (t (strbuf-push-i64! sb v))))
 
   ;; Internal defschema macro-expansion helper ONLY: appends prefix and decimal i64 assuming caller already verified the 64 MiB cap.
-  ;; Zero check-json-cap! overhead and zero idiv for all 0 <= v < 10^10 (all ids and Unix timestamps through year 2286).
   (def mvc__jv-i64-fast! ((sb !strbuf) (prefix str) (v i64)) -> !strbuf
-    (let (((sb1 !strbuf) (strbuf-push-str! sb prefix)))
-      (cond
-        ((fx< v 0) (strbuf-push-i64! sb1 v))
-        ((fx< v 10) (strbuf-push-byte! sb1 (fx+ 48 v)))
-        ((fx< v 100) (strbuf-push-u16! sb1 (bytes-u16-at (DEC-PAIRS) (fxshl v 1))))
-        ((fx< v 10000) (push-dec-small! sb1 v (DEC-PAIRS)))
-        ((fx< v 100000000)
-         (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* v 109951163) 40)) (lo (fx- v (fx* hi 10000))))
-           (push-dec4! (push-dec-small! sb1 hi tbl) lo tbl)))
-        ((fx< v 10000000000)
-         (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* (fxshr v 8) 90071993) 45)) (r1 (fx- v (fx* hi 100000000)))
-                (mid (fxshr (fx* r1 109951163) 40)) (lo (fx- r1 (fx* mid 10000))))
-           (push-dec4! (push-dec4! (push-dec-small! sb1 hi tbl) mid tbl) lo tbl)))
-        (t (strbuf-push-i64! sb1 v)))))
+    (mvc__jv-i64-val! (strbuf-push-str! sb prefix) v))
 
   ;; Append a pre-rendered JSON member prefix ({"k": or ,"k":) and an integer value via json's fast digit emitter.
   (def mvc__jv-i64! ((sb !strbuf) (prefix str) (v i64)) -> !strbuf
@@ -199,35 +246,75 @@
          (strbuf-push-u16! (strbuf-push-u32! sb 808482140)
            (fxor (byte h (fxshr b 4)) (fxshl (byte h (fxand b 15)) 8)))))))
 
-  ;; Stream JSON-escaped s[i..hi) into sb without redundant cap/idiv checks (caller already verified 64 MiB budget & slice bounds).
-  (def- push-json-slice-body! ((sb !strbuf) (s str) (i i64) (hi i64)) -> !strbuf
+  ;; Fast inline ASCII/quote scanner for short JSON escape tails (<= 16 B) avoiding SIMD call + push-slice overhead.
+  (def- push-json-tail-short! ((sb !strbuf) (s str) (i i64) (hi i64)) -> !strbuf
     (if (fx>= i hi)
       sb
-      (let ((j0 (bytes-find-json-special s i hi)))
+      (let ((b (byte s i)))
+        (cond
+          ((fx>= b 128) (push-json-slice-body! sb s i hi))
+          ((fx= b 34) (push-json-tail-short! (strbuf-push-u16! sb 8796) s (fx+ i 1) hi))
+          ((or (fx< b 32) (fx= b 92)) (push-json-tail-short! (push-json-esc-byte! sb b) s (fx+ i 1) hi))
+          (t (push-json-tail-short! (strbuf-push-byte! sb b) s (fx+ i 1) hi))))))
+
+  ;; Stream JSON-escaped s[i..hi) into sb without redundant cap/idiv checks (caller already verified 64 MiB budget & slice bounds).
+  (def- push-json-slice-body! ((sb !strbuf) (s str) (i i64) (hi i64)) -> !strbuf
+    (let ((rem (fx- hi i)))
+      (cond
+        ((fx<= rem 0) sb)
+        ((fx<= rem 16)
+         (let ((b0 (byte s i)))
+           (cond
+             ((fx>= b0 128)
+              (let* ((j (scan/scan-plain s i hi))
+                     ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
+                (if (fx>= j hi) sb1
+                  (let* ((bj (byte s j))
+                         ((sb2 !strbuf) (if (fx= bj 34) (strbuf-push-u16! sb1 8796) (push-json-esc-byte! sb1 bj))))
+                    (push-json-slice-body! sb2 s (fx+ j 1) hi)))))
+             ((fx= b0 34) (push-json-tail-short! (strbuf-push-u16! sb 8796) s (fx+ i 1) hi))
+             ((or (fx< b0 32) (fx= b0 92)) (push-json-tail-short! (push-json-esc-byte! sb b0) s (fx+ i 1) hi))
+             (t (push-json-tail-short! (strbuf-push-byte! sb b0) s (fx+ i 1) hi)))))
+        (t
+         (let ((j0 (bytes-find-json-special s i hi)))
+           (if (fx>= j0 hi)
+             (strbuf-push-slice! sb s i hi)
+             (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 hi)))
+                    ((sb1 !strbuf) (cond
+                                     ((fx> j (fx+ i 1)) (strbuf-push-slice! sb s i j))
+                                     ((fx> j i) (strbuf-push-byte! sb (byte s i)))
+                                     (t sb))))
+               (if (fx>= j hi)
+                 sb1
+                 (let* ((bj (byte s j))
+                        ((sb2 !strbuf) (if (fx= bj 34) (strbuf-push-u16! sb1 8796) (push-json-esc-byte! sb1 bj)))
+                        (nxt (fx+ j 1)))
+                   (if (fx<= (fx- hi nxt) 16)
+                     (push-json-tail-short! sb2 s nxt hi)
+                     (push-json-slice-body! sb2 s nxt hi)))))))))))
+
+  ;; Internal defschema macro-expansion helper ONLY: caller already emitted prefix-q and pre-verified slice bounds & 64 MiB budget.
+  (def mvc__jv-str-slice-val! ((sb !strbuf) (s str) (lo i64) (hi i64)) -> !strbuf
+    (if (fx= lo hi)
+      sb
+      (let ((j0 (bytes-find-json-special s lo hi)))
         (if (fx>= j0 hi)
-          (strbuf-push-slice! sb s i hi)
+          (strbuf-push-slice! sb s lo hi)
           (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 hi)))
-                 ((sb1 !strbuf) (cond
-                                  ((fx> j (fx+ i 1)) (strbuf-push-slice! sb s i j))
-                                  ((fx> j i) (strbuf-push-byte! sb (byte s i)))
-                                  (t sb))))
+                 ((sb2 !strbuf) (if (fx> j lo) (strbuf-push-slice! sb s lo j) sb)))
             (if (fx>= j hi)
-              sb1
-              (push-json-slice-body! (push-json-esc-byte! sb1 (byte s j)) s (fx+ j 1) hi)))))))
+              sb2
+              (let* ((bj (byte s j))
+                     ((sb3 !strbuf) (if (fx= bj 34) (strbuf-push-u16! sb2 8796) (push-json-esc-byte! sb2 bj)))
+                     (nxt (fx+ j 1)))
+                (cond
+                  ((fx>= nxt hi) sb3)
+                  ((fx<= (fx- hi nxt) 16) (push-json-tail-short! sb3 s nxt hi))
+                  (t (push-json-slice-body! sb3 s nxt hi))))))))))
 
   ;; Internal defschema macro-expansion helper ONLY: caller MUST pre-verify slice bounds and 64 MiB budget before calling.
   (def mvc__jv-str-slice-fast! ((sb !strbuf) (prefix-q str) (s str) (lo i64) (hi i64)) -> !strbuf
-    (let (((sb1 !strbuf) (strbuf-push-str! sb prefix-q)))
-      (if (fx= lo hi)
-        sb1
-        (let ((j0 (bytes-find-json-special s lo hi)))
-          (if (fx>= j0 hi)
-            (strbuf-push-slice! sb1 s lo hi)
-            (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 hi)))
-                   ((sb2 !strbuf) (if (fx> j lo) (strbuf-push-slice! sb1 s lo j) sb1)))
-              (if (fx>= j hi)
-                sb2
-                (push-json-slice-body! (push-json-esc-byte! sb2 (byte s j)) s (fx+ j 1) hi))))))))
+    (mvc__jv-str-slice-val! (strbuf-push-str! sb prefix-q) s lo hi))
 
   ;; Initial capacity for the JSON array of n serialized records, sized to avoid regrowth while staying nursery-friendly.
   (def mvc__json-cap ((n i64)) -> i64 (if (fx> n 6144) 1048576 (fx+ 64 (fx* 160 n))))
@@ -308,7 +395,7 @@
   (def mvc__schema-symbols ((n str) (fs (list str))) -> (list str)
     (append fs (struct-names n fs
                  (list (cat n "-table-id") (cat n "-schema") (cat n "-unique-cols") (cat n "->dbrow") (cat "dbrow->" n)
-                       (cat "packed->" n) (cat "packed->" n "-json!")
+                       (cat "packed->" n) (cat "packed->" n "-decode-rows") (cat "packed->" n "-json!")
                        (cat "packed->" n "-json-at!")
                        (cat "packed->" n "-rows-json!") (cat "packed->" n "-chunks-json")
                        (cat n "-permit-create") (cat n "-permit-update") (cat n "-changeset-create")
@@ -842,8 +929,20 @@
             (cons (list (mksym "mvc_l" (str i)) `(if (and (fx>= ,o 0) (fx<= ,o (fx- mvc_end 5))) (bytes-u32-at ,s (fx+ ,o 1)) -1)) rest))
           rest))))
 
+  ;; Macro-time helper: emit inline strbuf-push-u56!/u32!/u16!/byte! for compile-time ASCII literal s[i..n) (zero rt_fbip_strbuf_push_str).
+  (def- emit-push-lit-le (s i k)
+    (if (= k 1) (byte s i) (+ (byte s i) (* 256 (emit-push-lit-le s (+ i 1) (- k 1))))))
+  (def- emit-push-const-str (sb s i n)
+    (let ((rem (- n i)))
+      (cond
+        ((<= rem 0) sb)
+        ((>= rem 7) (emit-push-const-str `(strbuf-push-u56! ,sb ,(emit-push-lit-le s i 7)) s (+ i 7) n))
+        ((>= rem 4) (emit-push-const-str `(strbuf-push-u32! ,sb ,(emit-push-lit-le s i 4)) s (+ i 4) n))
+        ((>= rem 2) (emit-push-const-str `(strbuf-push-u16! ,sb ,(emit-push-lit-le s i 2)) s (+ i 2) n))
+        (t `(strbuf-push-byte! ,sb ,(byte s i))))))
+
   ;; Build let* bindings streaming every exposed column from validated packed-row offsets mvc_o<col-i>, fusing str closing quotes.
-  ;; When row-first-sym is non-nil, the first exposed column conditionally emits "{" (first row) or ",{" (subsequent rows).
+  ;; When row-first-sym is non-nil, emits inline u56/u32/u16/byte literal prefixes (zero strbuf-push-str! calls) + val-only streamers.
   ;; Returns (bindings . (count . last-was-str)).
   (def- packed-json-binds (cols s col-i sb-i first prev-str row-first-sym acc)
     (cond
@@ -857,21 +956,34 @@
               (lsym (mksym "mvc_l" (str col-i)))
               (prev (mksym "mvc_sb" (str sb-i)))
               (tail (cat (col-str c) (if is-str "\":\"" "\":")))
-              (prefix (if (and first (not (null row-first-sym)))
-                        `(if ,row-first-sym ,(cat "{\"" tail) ,(cat ",{\"" tail))
-                        (cat (cond (first "{\"") (prev-str "\",\"") (t ",\"")) tail)))
+              (lit-s (cat (cond (first "{\"") (prev-str "\",\"") (t ",\"")) tail))
+              (sb-pfx
+                (cond
+                  ((null row-first-sym) prev)
+                  (first
+                   (let ((s-f (cat "{\"" tail)) (s-n (cat ",{\"" tail)))
+                     `(if ,row-first-sym
+                        ,(emit-push-const-str prev s-f 0 (len s-f))
+                        ,(emit-push-const-str prev s-n 0 (len s-n)))))
+                  (t (emit-push-const-str prev lit-s 0 (len lit-s)))))
               (expr (cond
                       ((eq ty 'i64)
                        (if (null row-first-sym)
-                         `(mvc.schema/mvc__jv-i64! ,prev ,prefix (bytes-i64-at ,s (fx+ ,o 1)))
-                         `(mvc.schema/mvc__jv-i64-fast! ,prev ,prefix (bytes-i64-at ,s (fx+ ,o 1)))))
+                         `(mvc.schema/mvc__jv-i64! ,prev ,lit-s (bytes-i64-at ,s (fx+ ,o 1)))
+                         `(mvc.schema/mvc__jv-i64-val! ,sb-pfx (bytes-i64-at ,s (fx+ ,o 1)))))
                       (is-str
                        (if (null row-first-sym)
                          `(let ((mvc_lo (fx+ ,o 5)))
-                            (mvc.schema/mvc__jv-str-slice-open! ,prev ,prefix ,s mvc_lo (fx+ mvc_lo ,lsym)))
+                            (mvc.schema/mvc__jv-str-slice-open! ,prev ,lit-s ,s mvc_lo (fx+ mvc_lo ,lsym)))
                          `(let ((mvc_lo (fx+ ,o 5)))
-                            (mvc.schema/mvc__jv-str-slice-fast! ,prev ,prefix ,s mvc_lo (fx+ mvc_lo ,lsym)))))
-                      (t `(mvc.schema/mvc__jv-bool! ,prev ,prefix (fx= (byte ,s (fx+ ,o 1)) 1))))))
+                            (mvc.schema/mvc__jv-str-slice-val! ,sb-pfx ,s mvc_lo (fx+ mvc_lo ,lsym)))))
+                      (t
+                       (if (null row-first-sym)
+                         `(mvc.schema/mvc__jv-bool! ,prev ,lit-s (fx= (byte ,s (fx+ ,o 1)) 1))
+                         `(let (((mvc_sbp !strbuf) ,sb-pfx))
+                            (if (fx= (byte ,s (fx+ ,o 1)) 1)
+                              (strbuf-push-u32! mvc_sbp 1702195828)
+                              (strbuf-push-byte! (strbuf-push-u32! mvc_sbp 1936482662) 101))))))))
          (packed-json-binds (cdr cols) s (+ col-i 1) (+ sb-i 1) nil is-str row-first-sym
            (cons (list (list (mksym "mvc_sb" (str (+ sb-i 1))) '!strbuf) expr) acc))))))
 
@@ -949,9 +1061,54 @@
           (strbuf-to-str (strbuf-push-byte! (,(mksym n "s->json!")
             (strbuf-push-byte! (strbuf-new (mvc.schema/mvc__json-cap (len mvc_xs))) 91) mvc_xs t) 93))))))
 
+  ;; Emit zero-list-alloc strong-parameter call for 0..4 keys, falling back to mvc__permit for 5+.
+  (def- emit-permit-call (raw ks)
+    (case (len ks)
+      (0 `(result/Ok (mvc.core/permitted-empty)))
+      (1 `(mvc.schema/mvc__permit1 ,raw ,(nth 0 ks)))
+      (2 `(mvc.schema/mvc__permit2 ,raw ,(nth 0 ks) ,(nth 1 ks)))
+      (3 `(mvc.schema/mvc__permit3 ,raw ,(nth 0 ks) ,(nth 1 ks) ,(nth 2 ks)))
+      (4 `(mvc.schema/mvc__permit4 ,raw ,(nth 0 ks) ,(nth 1 ks) ,(nth 2 ks) ,(nth 3 ks)))
+      (else `(mvc.schema/mvc__permit ,raw (list ,@ks)))))
+
+  ;; Generate monomorphic batch packed-row decoder packed-><n>-decode-rows for zero-funcall list/group chunk decoding.
+  (def- gen-packed-decode-rows (name n cols)
+    `(def ,(mksym "packed->" n "-decode-rows") ((mvc_s str) (mvc_p i64) (mvc_k i64) (mvc_acc (list ,name)))
+         -> (result/Result (pair (list ,name) i64) mvc.core/RepoErr)
+       (if (fx<= mvc_k 0)
+         (result/Ok (cons mvc_acc mvc_p))
+         (let* ((mvc_slen (len mvc_s))
+                (mvc_end (if (or (fx< mvc_p 0) (fx> mvc_p (fx- mvc_slen 16))) -1
+                           (let ((mvc_e0 (bytes-u32-at mvc_s (fx+ mvc_p 12))))
+                             (if (and (fx> mvc_e0 mvc_p) (fx<= mvc_e0 mvc_slen)) mvc_e0 -1)))))
+           (if (fx< mvc_end 0)
+             (result/Err (mvc.core/RepoErrInternal "truncated packed row"))
+             ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
+                `(if (or (fx< (fx- mvc_end mvc_p) ,(+ 16 (* 4 (len cols))))
+                         (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
+                         (not (fx<= (fxand (fx+ (byte mvc_s (fx+ mvc_p 7)) 16) 255) 31)))
+                   (let ((mvc_em (mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
+                     (result/Err (mvc.core/RepoErrDecode (if (equal mvc_em "") "rowpack: malformed row" mvc_em))))
+                   (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
+                          ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0)
+                          ,@(gen-packed-str-lens cols 'mvc_s 0))
+                     (if (and ,@(gen-packed-checks-fast cols 'mvc_s 'mvc_hdr 'mvc_end 0)
+                              (fx= (bytes-i64-at mvc_s (fx+ mvc_o0 1)) (bytes-i64-at mvc_s mvc_p)))
+                       (,(mksym "packed->" n "-decode-rows") mvc_s mvc_end (fx- mvc_k 1)
+                         (cons (,(mksym "make-" n) ,@(gen-packed-direct-reads cols 'mvc_s 0)) mvc_acc))
+                       (let ((mvc_em (mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
+                         (result/Err (mvc.core/RepoErrDecode (if (equal mvc_em "") "rowpack: malformed row" mvc_em)))))))
+                `(let ((mvc_why (mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
+                   (if (equal mvc_why "")
+                     (,(mksym "packed->" n "-decode-rows") mvc_s mvc_end (fx- mvc_k 1)
+                       (cons (,(mksym "make-" n) ,@(gen-packed-reads cols 'mvc_s 'mvc_p 0)) mvc_acc))
+                     (result/Err (mvc.core/RepoErrDecode mvc_why))))))))))
+
   ;; Metadata, codec and permit definitions.
   (def- gen-meta (name n tid ver cols us)
-    (let ((pkc (car cols)))
+    (let ((pkc (car cols))
+          (pc-ks (permitted-names cols 'create))
+          (pu-ks (permitted-names cols 'update)))
       `((def ,(mksym n "-table-id") () -> i64 ,tid)
         (def ,(mksym n "-pk-auto-p") () -> bool ,(if (col-auto pkc) t nil))
         (def ,(mksym n "-schema") () -> db.types/TableSchema
@@ -987,6 +1144,7 @@
                 (if (equal mvc_why "")
                   (result/Ok (,(mksym "make-" n) ,@(gen-packed-reads cols 'mvc_s 'mvc_p 0)))
                   (result/Err mvc_why)))))
+        ,(gen-packed-decode-rows name n cols)
         (def ,(mksym "packed->" n "-json-at!") ((mvc_sb0 !strbuf) (mvc_s str) (mvc_p i64) (mvc_end i64)) -> !strbuf
           ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
              (let* ((pjb (packed-json-binds cols 'mvc_s 0 0 t nil nil nil))
@@ -1085,10 +1243,10 @@
                       mvc_s0 9 (bytes-u32-at mvc_s0 5) t (cdr mvc_cs))))))))
         (def ,(mksym n "-permit-create") ((mvc_raw mvc.core/RawParams))
             -> (result/Result mvc.core/PermittedParams mvc.core/ParamErr)
-          (mvc.schema/mvc__permit mvc_raw (list ,@(permitted-names cols 'create))))
+          ,(emit-permit-call 'mvc_raw pc-ks))
         (def ,(mksym n "-permit-update") ((mvc_raw mvc.core/RawParams))
             -> (result/Result mvc.core/PermittedParams mvc.core/ParamErr)
-          (mvc.schema/mvc__permit mvc_raw (list ,@(permitted-names cols 'update)))))))
+          ,(emit-permit-call 'mvc_raw pu-ks)))))
 
   ;; Collect literal field descriptors and a separate name-only audit list at expansion time.
   (def- api-projection (cols fields secrets)
