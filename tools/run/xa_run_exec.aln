@@ -762,7 +762,7 @@
   (progn
     (print "Usage: alien-run [options] [--] <script.aln> [script-args...]")
     (print "Options:")
-    (print "  --lib-dir <dir>       Module library root; repeatable, searched in order after the script dir (default: auto-detected <repo>/lib from runner/CLI build/ parent)")
+    (print "  --lib-dir <dir>       Module library root; repeatable, searched in order after the script dir (default: installed or checkout lib/)")
     (print "  --compiler <path>     Path to alien-compiler (default: sibling of alien-run or PATH)")
     (print "  --cli <path>          Path to alien CLI (default: sibling of alien-run or PATH)")
     (print "  --cache-dir <dir>     Binary cache directory (default: $ALIEN_SCRIPT_CACHE, else <repo>/.build_cache/scripts, else ${TMPDIR:-/tmp}/alien-script-cache-<uid>)")

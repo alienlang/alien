@@ -1,0 +1,20 @@
+{
+  "name": "@alienlang/cli",
+  "version": "@VERSION@",
+  "description": "Alien compiler, script runner and formatter",
+  "license": "(MIT OR Apache-2.0)",
+  "repository": { "type": "git", "url": "git+https://github.com/alienlang/alien.git" },
+  "publishConfig": { "access": "public" },
+  "files": ["bin", "LICENSE-APACHE", "LICENSE-MIT"],
+  "bin": {
+    "alien": "bin/alien.js",
+    "alien-fmt": "bin/alien-fmt.js",
+    "alien-run": "bin/alien-run.js",
+    "cli": "bin/alien.js"
+  },
+  "optionalDependencies": {
+    "@alienlang/linux-x64": "@VERSION@",
+    "@alienlang/linux-arm64": "@VERSION@",
+    "@alienlang/darwin-arm64": "@VERSION@"
+  }
+}
