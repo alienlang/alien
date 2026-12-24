@@ -1,0 +1,345 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/par_pool_cold_boot_test.aln
+;;; Deterministic multi-target regression suite for cold worker-pool bootstrap optimization:
+;;;   (a) Cold worker-pool mmap/mprotect/madvise syscall budget (consolidated Linux batch mmap,
+;;;       first-2 MiB small-page worker nurseries with 14 MiB MADV_HUGEPAGE tail, zero worker
+;;;       mmap storm on 90 KiB graph + 4.2 KiB vec pmap-vec returns).
+;;;   (b) Heavy parallel allocation per worker forcing dynamic soft-nursery growth (128 KiB ->
+;;;       >= 4 MiB), old-gen creation, GC, xa-try error unwind recovery, and multi-round reuse.
+;;;   (c) --lib-tc=r15 + --lib-shared-rt multi-cycle init/pmap/detach/shutdown teardown parity
+;;;       and worker stack-overflow guard-page isolation inside the consolidated batch mapping.
+;;;   (d) AArch64 (--target aarch64-linux --verify-ir + qemu-aarch64) pmap-vec/par-let/pfold parity.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (first-line))
+
+;; True when ALIEN_NO_SKIP, ALIEN_STRICT_TESTS, or CI demands fail-closed errors instead of skips.
+(def- strict-no-skip-p () -> bool !exec
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP"))
+        (st (sh/getenv "ALIEN_STRICT_TESTS"))
+        (ci (sh/getenv "CI")))
+    (or (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
+        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+;; Executes argv and raises with stdout/stderr on non-zero exit.
+(def- run-ok ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (nth 1 r)
+      (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
+
+;; Counts lines containing needle in list xs (tail-recursive, O(N)).
+(def- count-lines-with ((xs (list str)) (needle str) (acc i64)) -> i64
+  (if (null xs) acc
+    (count-lines-with (cdr xs) needle
+      (if (fx>= (string-find (car xs) needle 0) 0) (fx+ acc 1) acc))))
+
+;; Counts lines containing BOTH n1 and n2 in list xs (tail-recursive, O(N)).
+(def- count-lines-both ((xs (list str)) (n1 str) (n2 str) (acc i64)) -> i64
+  (if (null xs) acc
+    (let ((ln (car xs)))
+      (count-lines-both (cdr xs) n1 n2
+        (if (and (fx>= (string-find ln n1 0) 0) (fx>= (string-find ln n2 0) 0))
+          (fx+ acc 1) acc)))))
+
+;; Checks that every mprotect PROT_NONE call precedes the first clone() call in trace lines.
+(def- mprotect-before-clone-p ((xs (list str)) (seen-clone bool)) -> bool
+  (if (null xs) t
+    (let* ((ln (car xs))
+           (is-clone (fx>= (string-find ln "clone(" 0) 0))
+           (is-guard (and (fx>= (string-find ln "mprotect(" 0) 0)
+                          (fx>= (string-find ln "PROT_NONE" 0) 0))))
+      (if (and seen-clone is-guard) nil
+        (mprotect-before-clone-p (cdr xs) (or seen-clone is-clone))))))
+
+;; Pure-.aln fixture covering immediate pmap-vec/par-let, 90 KiB graph + 4.2 KiB vec pmap-vec,
+;; heavy multi-round worker nursery/GC growth, xa-try error unwind, and stack-overflow guard isolation.
+(def- src-cold-boot-fixture () -> str
+  (cat
+    "(def- imm-work ((x i64)) -> i64 (fx+ (fx* x x) 1))\n"
+    "(def- med-graph ((x i64)) -> (pair f64-vec f32-vec)\n"
+    "  (cons (f64-vec-make 1250 (f64 x)) (f32-vec-make 20000 (f64 x))))\n"
+    "(def- small-vec ((x i64)) -> f64-vec (f64-vec-make 525 (f64 x)))\n"
+    "(def- churn-live ((k i64) (tag i64) (acc (list u8-vec))) -> (list u8-vec)\n"
+    "  (if (fx<= k 0) acc\n"
+    "    (churn-live (fx- k 1) tag (cons (u8-vec-make 65536 (fxand (fx+ k tag) 255)) acc))))\n"
+    "(def- sum-live ((xs (list u8-vec)) (acc i64)) -> i64\n"
+    "  (if (null xs) acc\n"
+    "    (let ((v (car xs)))\n"
+    "      (sum-live (cdr xs) (fx+ acc (fx+ (u8-vec-ref v 0) (u8-vec-ref v 65535)))))))\n"
+    "(def- heavy-worker ((x i64)) -> i64\n"
+    "  (let ((kept (churn-live 68 x nil)))\n"
+    "    (fx+ (len kept) (sum-live kept 0))))\n"
+    "(def- heavy-rounds ((r i64) (v (vec i64)) (acc i64)) -> i64\n"
+    "  (if (fx<= r 0) acc\n"
+    "    (let* ((out (pmap-vec heavy-worker v))\n"
+    "           (s (+ (vec-ref out 0) (vec-ref out 1) (vec-ref out 2) (vec-ref out 3)\n"
+    "                 (vec-ref out 4) (vec-ref out 5) (vec-ref out 6) (vec-ref out 7))))\n"
+    "      (heavy-rounds (fx- r 1) v (fx+ acc s)))))\n"
+    "(def- deep-rec ((n i64)) -> i64\n"
+    "  (if (fx<= n 0) 0 (fx+ 1 (deep-rec (fx- n 1)))))\n"
+    "(def- run-imm () -> i64 !io\n"
+    "  (let* ((v (vec 1 2 3 4 5 6 7 8))\n"
+    "         (r1 (pmap-vec imm-work v))\n"
+    "         (r2 (pmap-vec imm-work v))\n"
+    "         (p1 (par-let ((a 1) (b 2) (c 3) (d 4) (e 5) (f 6) (g 7) (h 8))\n"
+    "               (+ a b c d e f g h)))\n"
+    "         (tot (+ (vec-ref r1 0) (vec-ref r1 7) (vec-ref r2 3) p1)))\n"
+    "    (print (cat \"IMM_OK \" (str tot))) 0))\n"
+    "(def- run-graph () -> i64 !io\n"
+    "  (let* ((v (vec 1 2 3 4 5 6 7 8))\n"
+    "         (g1 (pmap-vec med-graph v))\n"
+    "         (s1 (pmap-vec small-vec v))\n"
+    "         (g2 (pmap-vec med-graph v))\n"
+    "         (s2 (pmap-vec small-vec v))\n"
+    "         (chk (+ (f64->int (f64-vec-ref (car (vec-ref g1 7)) 1249))\n"
+    "                 (f64->int (f32-vec-ref (cdr (vec-ref g2 5)) 19999))\n"
+    "                 (f64->int (f64-vec-ref (vec-ref s1 3) 524))\n"
+    "                 (f64->int (f64-vec-ref (vec-ref s2 6) 0)))))\n"
+    "    (print (cat \"GRAPH_OK \" (str chk))) 0))\n"
+    "(def- check-med ((gs vec) (i i64)) -> bool\n"
+    "  (if (fx= i 126) t\n"
+    "    (let ((g (vec-ref gs i)))\n"
+    "      (and (fx= (f64->int (f64-vec-ref (car g) 1249)) 7)\n"
+    "           (fx= (f64->int (f32-vec-ref (cdr g) 19999)) 7)\n"
+    "           (check-med gs (fx+ i 1))))))\n"
+    "(def- run-tight () -> i64 !io\n"
+    "  (let ((gs (pmap-vec med-graph (vec-make 126 7))))\n"
+    "    (if (and (fx= (len gs) 126) (check-med gs 0))\n"
+    "      (progn (print \"TIGHT_OK\") 0) (error \"bad graph\"))))\n"
+    "(def- run-heavy () -> i64 (!io !try)\n"
+    "  (let* ((v (vec 1 2 3 4 5 6 7 8))\n"
+    "         (h1 (heavy-rounds 4 v 0))\n"
+    "         (err-r (xa-try (lambda ()\n"
+    "                          (pmap-vec (lambda ((x i64)) -> i64\n"
+    "                                      (if (fx= x 5) (error \"worker-trap\") (heavy-worker x))) v))))\n"
+    "         (stk-r (xa-try (lambda ()\n"
+    "                          (pmap-vec (lambda ((x i64)) -> i64\n"
+    "                                      (if (fx= x 3) (deep-rec 200000) (imm-work x))) v))))\n"
+    "         (h2 (heavy-rounds 2 v 0))\n"
+    "         (pf (pfold imm-work (lambda ((a i64) (b i64)) -> i64 (fx+ a b)) 0\n"
+    "                    (i64-vec-make 512 3)))\n"
+    "         (ok (and (eq (at err-r 0) 'err) (eq (at stk-r 0) 'err))))\n"
+    "    (print (cat (if ok \"HEAVY_OK \" \"HEAVY_BAD \") (str h1) \" \" (str h2) \" \" (str pf)))\n"
+    "    (if ok 0 1)))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let* ((args (cli-args))\n"
+    "         (cmd (if (pairp args) (car args) \"imm\")))\n"
+    "    (cond ((equal cmd \"imm\") (run-imm))\n"
+    "          ((equal cmd \"graph\") (run-graph))\n"
+    "          ((equal cmd \"heavy\") (run-heavy))\n"
+    "          ((equal cmd \"tight\") (run-tight))\n"
+    "          (t (error (cat \"unknown cmd: \" cmd))))))\n"))
+
+;; Part (a): pins consolidated cold-boot mmap/mprotect/madvise counts via strace -f.
+(def- check-cold-boot-syscalls ((td str) (bin str)) -> i64 (!io !fs-ro !exec)
+  (let ((st (sh/which "strace")))
+    (if (null st)
+      (if (strict-no-skip-p)
+        (error "par_pool_cold_boot_test: strace missing under ALIEN_NO_SKIP=1")
+        (progn (print "[SKIP] par_pool_cold_boot strace check: strace not found") 0))
+      (let* ((limm (sh/path-join td "imm.strace"))
+             (lgrp (sh/path-join td "graph.strace"))
+             (oimm (first-line (run-ok
+                                 (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=8" "ALIEN_PAR_WORKERS=8"
+                                       st "-f" "-e" "trace=mmap,mprotect,madvise,clone" "-o" limm
+                                       bin "--call" "main" "--" "imm")
+                                 "strace imm")))
+             (ogrp (first-line (run-ok
+                                 (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=8" "ALIEN_PAR_WORKERS=8"
+                                       st "-f" "-e" "trace=mmap,mprotect,madvise,clone" "-o" lgrp
+                                       bin "--call" "main" "--" "graph")
+                                 "strace graph")))
+             (ti (s/split-lines (read-file limm)))
+             (tg (s/split-lines (read-file lgrp)))
+             (mi (count-lines-with ti "mmap(" 0))
+             (mg (count-lines-with tg "mmap(" 0))
+             (ci (count-lines-with ti "clone(" 0))
+             (gi (count-lines-both ti "mprotect(" "PROT_NONE" 0))
+             (bad16 (count-lines-both ti "madvise(" "16777216, MADV_HUGEPAGE" 0))
+             (ok14 (count-lines-both ti "madvise(" "14680064, MADV_HUGEPAGE" 0)))
+        (if (not (and (equal oimm "IMM_OK 120") (equal ogrp "GRAPH_OK 25")))
+          (error (cat "cold_boot output mismatch: imm=" oimm " graph=" ogrp)))
+        (if (not (and (fx>= ci 1) (fx= gi ci) (mprotect-before-clone-p ti nil)))
+          (error (cat "cold_boot guard-page ordering mismatch: clones=" (str ci) " guards=" (str gi))))
+        (if (or (fx> mi 8) (fx> mg 8))
+          (error (cat "cold_boot mmap budget regression: imm=" (str mi) " (<=8) graph=" (str mg) " (<=8)")))
+        (if (or (fx> bad16 0) (fx< ok14 (fx+ ci 1)))
+          (error (cat "cold_boot THP skip-2MiB regression: bad16=" (str bad16) " ok14=" (str ok14) " clones=" (str ci))))
+        (print (cat "PASS cold_boot syscalls (clones=" (str ci) " guards=" (str gi)
+                    " imm_mmap=" (str mi) " graph_mmap=" (str mg)
+                    " thp_14m=" (str ok14) " thp_16m_bad=" (str bad16) ")"))
+        0))))
+
+;; A 256 KiB spill retained per result exhausts this limit before all 126 images can be decoded.
+(def- check-tight-graphs ((bin str) (left i64)) -> i64 (!io !exec)
+  (if (fx= left 0)
+    (progn (print "PASS 126 med-graph results under RLIMIT_AS=135168 KiB (10/10)") 0)
+    (let ((out (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4"
+                             "/bin/sh" "-c" "ulimit -v 135168 && exec \"$1\" --call main -- tight" "_" bin)
+                       "tight med-graph")))
+      (if (not (equal (first-line out) "TIGHT_OK")) (error (cat "tight graph mismatch: " out)))
+      (check-tight-graphs bin (fx- left 1)))))
+
+;; Include startup in the mapping budget. The benchmark checks every payload on every iteration.
+(def- check-handoff ((alien str) (td str) (st str)) -> i64 (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join td "handoff"))
+         (log (sh/path-join td "handoff.trace")))
+    (run-ok (list alien "-O2" "--file" "bench/pmap_handoff.aln" "--bin" bin) "compile pmap_handoff")
+    (let* ((out (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=8" "ALIEN_PAR_WORKERS=8"
+                              st "-f" "-e" "trace=mmap,clone" "-o" log bin "--call" "main" "--args"
+                              "(7 100000 40 64)") "warm graph handoff"))
+           (rows (s/split-lines out))
+           (trace (s/split-lines (read-file log)))
+           (maps (count-lines-with trace "mmap(" 0)))
+      (if (not (and (fx= (len rows) 41) (equal (nth 40 rows) "0")
+                    (fx= (count-lines-with trace "clone(" 0) 7) (fx<= maps 80)))
+        (error (cat "warm graph handoff: mmap=" (str maps) " (<=80), output=" out)))
+      (print (cat "PASS warm graph handoff (40 x 64 x 100000 B, mmap=" (str maps) ")")))
+    (let* ((out (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=8" "ALIEN_PAR_WORKERS=8"
+                              st "-f" "-e" "trace=mmap,clone" "-o" log bin "--call" "main" "--args"
+                              "(4 524288 1 8)") "cold flat handoff"))
+           (trace (s/split-lines (read-file log))))
+      (if (not (and (equal (nth 1 (s/split-lines out)) "0") (fx= (count-lines-with trace "clone(" 0) 7)
+                    (fx<= (count-lines-with trace "mmap(" 0) 8)))
+        (error (cat "cold 512 KiB handoff regression: " (read-file log))))
+      (print "PASS cold 512 KiB flat handoff") 0)))
+
+;; A 68 KiB nursery is page aligned on x86-64, but cannot precede a guard on 16/64 KiB kernels.
+(def- check-split-guards ((td str) (bin str) (st str)) -> i64 (!io !fs-ro !exec)
+  (let* ((log (sh/path-join td "split.trace"))
+         (out (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4"
+                            st "-f" "-e" "trace=mmap,mprotect,clone" "-o" log bin
+                            "--gc-size" "69632" "--call" "main" "--" "imm") "split worker guards"))
+         (trace (s/split-lines (read-file log)))
+         (n (count-lines-with trace "clone(" 0)))
+    (if (not (and (equal (first-line out) "IMM_OK 120") (fx= n 3)
+                  (fx= (count-lines-with trace "mmap(NULL, 2228224," 0) n)
+                  (fx= (count-lines-with trace "mmap(NULL, 69632," 0) (fx+ n 1))
+                  (fx= (count-lines-both trace "mprotect(" "PROT_NONE" 0) n)
+                  (mprotect-before-clone-p trace nil)))
+      (error (cat "--gc-size 69632 split mapping regression: " (read-file log))))
+    (print "PASS --gc-size 69632 separate worker stacks and nurseries") 0))
+
+;; Part (c): compiles --lib-tc=r15 and --lib-shared-rt --lib-tc=r15 parallel modules and runs
+;; 3 full init -> pmap-vec/par-let -> detach -> shutdown lifecycle cycles via minimal C-ABI host.
+(def- check-lib-r15-shared-rt ((alien str) (td str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (if (null cc)
+      (if (strict-no-skip-p)
+        (error "par_pool_cold_boot_test: cc missing under ALIEN_NO_SKIP=1")
+        (progn (print "[SKIP] par_pool_cold_boot --lib-tc=r15 check: cc not found") 0))
+      (let* ((lsrc (sh/path-join td "lib_par.aln"))
+             (csrc (sh/path-join td "host.c"))
+             (o1 (sh/path-join td "lib_r15.o"))
+             (om (sh/path-join td "lib_sr_m.o"))
+             (ort (sh/path-join td "lib_sr_rt.o"))
+             (e1 (sh/path-join td "host_r15"))
+             (e2 (sh/path-join td "host_sr")))
+        (write-file lsrc
+          (cat "(def- mk-g ((x i64)) -> (pair f64-vec f32-vec)\n"
+               "  (cons (f64-vec-make 1250 (f64 x)) (f32-vec-make 20000 (f64 x))))\n"
+               "(def par-cold-sum ((base i64)) -> i64\n"
+               "  (let* ((v (vec base (fx+ base 1) (fx+ base 2) (fx+ base 3)\n"
+               "                 (fx+ base 4) (fx+ base 5) (fx+ base 6) (fx+ base 7)))\n"
+               "         (gs (pmap-vec mk-g v))\n"
+               "         (ps (par-let ((a 10) (b 20) (c 30) (d 40)) (+ a b c d))))\n"
+               "    (fx+ ps (f64->int (f32-vec-ref (cdr (vec-ref gs 7)) 19999)))))\n"
+               "(export-c \"par_cold_sum\" par-cold-sum ((base i64)) -> i64)\n"))
+        (write-file csrc
+          (cat "#include <stdint.h>\n#include <stdio.h>\n"
+               "extern int32_t alien_lib_init(void);\n"
+               "extern int32_t alien_lib_thread_detach(void);\n"
+               "extern int32_t alien_lib_shutdown(void);\n"
+               "extern int64_t par_cold_sum(int64_t);\n"
+               "int main(int argc, char **argv) {\n"
+               "  int cycles = (argc > 1 && argv[1][0] == '3') ? 3 : 1;\n"
+               "  for (int i = 0; i < cycles; i++) {\n"
+               "    int32_t rc = alien_lib_init();\n"
+               "    if (rc != 0) { fprintf(stderr, \"init[%d]=%d\\n\", i, rc); return 10 + i; }\n"
+               "    for (int j = 0; j < 3; j++) {\n"
+               "      int64_t r = par_cold_sum(5 + i + j);\n"
+               "      if (r != 112 + i + j) { fprintf(stderr, \"sum[%d,%d]=%lld\\n\", i, j, (long long)r); return 20 + i; }\n"
+               "    }\n"
+               "    if (alien_lib_thread_detach() != 0) return 30 + i;\n"
+               "    if (alien_lib_shutdown() != 0) return 40 + i;\n"
+               "  }\n"
+               "  puts(\"LIB_R15_OK\");\n"
+               "  return 0;\n"
+               "}\n"))
+        (run-ok (list alien "-O2" "--lib" "--lib-tc=r15" "--file" lsrc "--out-obj" o1)
+                "compile --lib --lib-tc=r15")
+        (run-ok (list alien "-O2" "--lib" "--lib-shared-rt" "--lib-tc=r15" "--file" lsrc "--out-obj" om)
+                "compile --lib-shared-rt --lib-tc=r15")
+        (run-ok (list alien "-O2" "--lib" "--emit-lib-rt" "--lib-tc=r15" "--rt-from" om "--out-obj" ort)
+                "compile --emit-lib-rt --lib-tc=r15")
+        (run-ok (list cc "-O2" csrc o1 "-o" e1 "-lpthread" "-lm") "link host_r15")
+        (run-ok (list cc "-O2" csrc om ort "-o" e2 "-lpthread" "-lm") "link host_sr")
+        (let ((r1 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4" e1 "1")
+                                      "run host_r15")))
+              (r2 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4" e2 "3")
+                                      "run host_sr"))))
+          (if (not (and (equal r1 "LIB_R15_OK") (equal r2 "LIB_R15_OK")))
+            (error (cat "lib r15/shared-rt mismatch: r1=" r1 " r2=" r2)))
+          (print "PASS --lib-tc=r15 + --lib-shared-rt (3x init/pmap-90KiB+par-let/detach/shutdown)")
+          0)))))
+
+;; Entry point verifying cold-boot syscall budget, heavy dynamic worker growth/GC/unwind,
+;; --lib-tc=r15/--lib-shared-rt lifecycle teardown, and AArch64 qemu-aarch64 parity.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((cwd (sys-getcwd))
+         (alien (sh/path-join cwd "build/alien"))
+         (qemu (or (sh/find-qemu-aarch64) (sh/which "qemu-aarch64"))))
+    (sh/with-temp-dir "par-pool-cold-boot-"
+      (lambda ((td str)) -> i64
+        (let* ((src (sh/path-join td "cold_boot.aln"))
+               (bx64 (sh/path-join td "cold_boot_x64"))
+               (ba64 (sh/path-join td "cold_boot_a64")))
+          (write-file src (src-cold-boot-fixture))
+          (run-ok (list alien "-O2" "--verify-ir" "--file" src "--bin" bx64) "compile x64 -O2 --verify-ir")
+          (run-ok (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src "--bin" ba64)
+                  "compile a64 -O2 --verify-ir")
+          (check-cold-boot-syscalls td bx64)
+          (check-tight-graphs bx64 10)
+          (let ((st (sh/which "strace")))
+            (if st (progn (check-split-guards td bx64 st) (check-handoff alien td st))))
+          (let* ((hx (first-line (run-ok
+                                   (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=8" "ALIEN_PAR_WORKERS=8"
+                                         bx64 "--call" "main" "--" "heavy")
+                                   "run x64 heavy")))
+                 (h64k (first-line (run-ok
+                                     (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4"
+                                           bx64 "--gc-size" "65536" "--call" "main" "--" "heavy")
+                                     "run x64 heavy GC64K"))))
+            (if (not (and (s/starts-with hx "HEAVY_OK ") (equal hx h64k)))
+              (error (cat "x64 heavy/GC64K mismatch: hx=" hx " h64k=" h64k)))
+            (print (cat "PASS x86-64 heavy growth/GC/unwind/stack-guard (default==GC64K): " hx))
+            (check-lib-r15-shared-rt alien td)
+            (if (null qemu)
+              (if (strict-no-skip-p)
+                (error "par_pool_cold_boot_test: qemu-aarch64 missing under ALIEN_NO_SKIP=1")
+                (print "[SKIP] par_pool_cold_boot aarch64: qemu-aarch64 not found"))
+              (let ((ai (first-line (run-ok
+                                      (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4"
+                                            qemu ba64 "--call" "main" "--" "imm")
+                                      "run a64 imm")))
+                    (ag (first-line (run-ok
+                                      (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4"
+                                            qemu ba64 "--call" "main" "--" "graph")
+                                      "run a64 graph")))
+                    (ah (first-line (run-ok
+                                      (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4"
+                                            qemu ba64 "--call" "main" "--" "heavy")
+                                      "run a64 heavy")))
+                    (split (first-line (run-ok
+                                         (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4"
+                                               qemu ba64 "--gc-size" "69632" "--call" "main" "--" "imm")
+                                         "run a64 split guards"))))
+                (if (not (equal split "IMM_OK 120")) (error (cat "a64 --gc-size 69632: " split)))
+                (if (not (and (equal ai "IMM_OK 120") (equal ag "GRAPH_OK 25") (equal ah hx)))
+                  (error (cat "a64 parity mismatch: imm=" ai " graph=" ag " heavy=" ah " want=" hx)))
+                (print (cat "PASS aarch64 qemu-aarch64 parity (imm/graph/heavy/pfold/unwind): " ah)))))
+          (print "PASS par_pool_cold_boot_test: all checks verified")
+          0)))))

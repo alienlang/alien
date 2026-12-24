@@ -176,11 +176,11 @@
     (parse-s "rt_w2p_poa_alloc" (($x7 st need)) (i64) (attrs noguard)
       "(routine\"rt_w2p_poa_alloc\"(($x7 st need))->(i64)(attrs noguard)($x9(sz(and(+ need 63)-64))($x14(or(
   == st 0)(u> sz 1398080))0)($x9(ch($x6 st 0)top($x6 st 8))($x15(and(!= ch 0)(==(load-acq i64(i64->ptr ch)0
-  )1))top 64)(if(or(== ch 0)(u>(+ top sz)($x6 ch 8)))($x8(cb(if(u<= sz 349504)1048576 4194304)c0(call
-  \"rt_w2p_xf_blk_get\"cb)c(if(!= c0 0)c0(sys mmap 0 cb 3 34 -1 0)))($x14(or(<= c 0)(u> c -4096))0)(
-  call-void\"rt_w2p_poa_drop\"st)($x45 c 8 cb)($x45 st 0 c)($x10 ch c top 64)))(if(== top 64)(
-  $x45 ch 0 2)(xadd i64(i64->ptr ch)0 1))($x45 st 8(+ top sz))($x9(m(+ ch top))($x3(i64->ptr m)0 ch 8 1 16 0
-  )(ret m)))))")
+  )1))top 64)(if(or(== ch 0)(u>(+ top sz)($x6 ch 8)))($x8(cb(if(u<= sz 16384)65536(if(u<= sz 65536)262144(
+  if(or(u<= sz 349504)(and(== ch 0)(u<= sz 524352)))1048576 4194304)))c0(call\"rt_w2p_xf_blk_get\"cb)c(if(!= c0 0)c0(sys mmap 0 cb 3 34 -1 0
+  )))($x14(or(<= c 0)(u> c -4096))0)(call-void\"rt_w2p_poa_drop\"st)($x45 c 8 cb)($x45 st 0 c)($x10 ch c top
+  64)))(if(== top 64)($x45 ch 0 2)(xadd i64(i64->ptr ch)0 1))($x45 st 8(+ top sz))($x9(m(+ ch top))($x3(
+  i64->ptr m)0 ch 8 1 16 0)(ret m)))))")
     (routine "rt_w2p_xf_small_msg" (($x7 poa allow_small plen)) i64
       ($x9 (am (call "rt_w2p_poa_alloc" poa (+ 24 plen))) ($x12 am (ret am)))
       ($x16 (and (!= allow_small 0) (u<= plen 232)) "rt_w2p_smsg_alloc")
@@ -234,13 +234,14 @@
   (i64->ptr vobj)vtotb)($x3 mp 16(or(+ 24 vtotb)576460752303423488)24(or vtg -9223372036854775808)32 vtotb
   40 0)(ret msg1 0))))))($x16(and(u> vtotb 4048)(u< vtotb 1048576)(or(== vsub 16)(== vsub 56)(== vsub 88)(==
   vsub 136)(== vsub 184)(== vsub 248)))\"rt_w2p_xf_pack_medium\"vobj vtg vtotb poa)))
-  ))(let((slim i64(tc-load stack-limit)))(if(or(== slim 0)(and(u<= slim -20481)(u>(fp-get)(+ slim 20480))))(
-  tailcall\"rt_w2p_xf_pack_graph_big\"v allow_small)(tailcall\"rt_w2p_xf_pack_graph_small\"v allow_small)))
+  ))(impl(windows(tailcall\"rt_w2p_xf_pack_graph_small\"v allow_small))(portable(let((slim i64(tc-load
+  stack-limit)))(if(or(== slim 0)(and(u<= slim -81921)(u>(fp-get)(+ slim 81920))))(tailcall
+  \"rt_w2p_xf_pack_graph_big\"v allow_small)(tailcall\"rt_w2p_xf_pack_graph_small\"v allow_small)))))
   )")
     (parse-s "rt_w2p_xf_pack_graph_big" ((v val) (allow_small i64)) (i64 i64) (attrs noguard)
       "(routine\"rt_w2p_xf_pack_graph_big\"((v val)(allow_small i64))->(i64 i64)(attrs noguard)(let*(($x2 st
-  (ptr->i64(alloca 120))sbuf(ptr->i64(alloca 4096))sht0(ptr->i64(alloca 512))sht1(ptr->i64(alloca 8192))sref
-  (ptr->i64(alloca 256)))(stp ptr(i64->ptr st)))($x3 stp 0 sbuf 8 4096 16 0 24 sht0 32 32 40 0 48 0 56 0 64
+  (ptr->i64(alloca 120))sbuf(ptr->i64(alloca 65536))sht0(ptr->i64(alloca 512))sht1(ptr->i64(alloca 8192))sref
+  (ptr->i64(alloca 256)))(stp ptr(i64->ptr st)))($x3 stp 0 sbuf 8 65536 16 0 24 sht0 32 32 40 0 48 0 56 0 64
   0 72 sref 80 32 88 0 96 0 104 sht1 112 0)(let-mv((msg i64)(status i64))(call\"rt_w2p_xf_pack_graph_run\"v
   allow_small st)(ret msg status))))")
     (parse-s "rt_w2p_xf_pack_graph_small" ((v val) (allow_small i64)) (i64 i64) (attrs noguard)
@@ -666,7 +667,7 @@
   wsz0 i64)(mfl0 i64))(call\"rt_w2p_pool_nursery_sz\")($x9(nw(load-acq i64(i64->ptr(sym-addr
   \"rt_pool_nworkers\"))0)nid(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)gen0(shl(load-acq i64(i64->ptr
   (sym-addr\"rt_pool_l0_gen\"))0)8)failed 0)(while(< nw tgt)($x8(blk(call\"rt_w2p_pool_alloc_worker\"wsz0
-  mfl0 131072 nid 0))(if(== blk 0)(progn(set! failed 1)(break)))($x8(tc(+ blk 2097152)ns($x6 tc 16)wsz($x6 tc
+  mfl0 131072 nid))(if(== blk 0)(progn(set! failed 1)(break)))($x8(tc(+ blk 2097152)ns($x6 tc 16)wsz($x6 tc
   32))($x48(sym-addr\"rt_pool_nworkers\")0(+ nw 1))($x9(tid 0)(impl(apple($x8(hout(ptr->i64(alloca 8))rc(call
   \"rt_pal_thread_spawn_tc_lib\"(sym-addr\"rt_pool_worker_entry\")(or gen0(+ nw 1))tc hout 0))(set! tid(if(<
   rc 0)rc($x13(load-acq i64(i64->ptr(sym-addr\"rt_lib_init_state\"))0)0($x20($x6 hout 0)1 63))))))(android(

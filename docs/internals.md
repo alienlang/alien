@@ -955,9 +955,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   and slices avoid copying large payloads. Only a collection drops a thread's holds on the binaries and
   future results it no longer references, and a thread that takes holds from off-heap images (task results,
   mailbox messages, spawn arguments) may allocate too little to ever collect. So before taking new holds,
-  [`rt_w2p_hold_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L176) runs a major collection once the
+  [`rt_w2p_hold_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L178) runs a major collection once the
   holds registered since the last sweep reach 128 MiB or 256 mappings, and
-  [`rt_w2p_fut_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L174), which every future creation
+  [`rt_w2p_fut_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L176), which every future creation
   (stock and `--acr`) also runs, collects once the weak future table holds 64 entries and twice the
   survivors of its last major sweep. Tier-1 sandboxes skip both collections and only free the result images
   earlier sweeps deferred.
@@ -1009,21 +1009,22 @@ Pure-by-default semantics unlock **zero-copy borrowed fork-join parallelism**:
 - Workers directly borrow read-only inputs with **zero `mmap`/`munmap` for `<= 126` items**.
 - Caller scratch-heap swap + [`with-arena`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) frame isolation keep worker allocations isolated while returning results cleanly to the caller.
 - Traps in parallel workers are reconciled with **deterministic lowest-index trap capture**.
-- **Per-context task output arenas**: a task result that needs an image (anything but a fixnum or `nil`) is
-  bump-allocated, 64-byte aligned and exactly sized, from its pool context's open arena chunk
-  ([`rt_w2p_poa_alloc`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L176)): each pool worker owns one in its
-  thread context, and the L0 stealing caller uses one in the L0 steal scratch block. Chunks come from the
-  transfer block cache (1 MiB for images up to a third of it, 4 MiB up to a third of that) and carry a
-  reference count of their live images plus one while open; freeing the last image returns the chunk to the
-  cache. A batch of medium results therefore takes no global lock, no 4x size-class rounding and no
-  `mmap`/`munmap` per item, where every 16 KiB result used to take a 64 KiB block from a 32-entry global
-  cache and the rest of a 64-item batch was mapped, faulted in and unmapped every call (mmap-lock contention
-  and TLB shootdowns made 8 cores slower than 1 on the 16 KiB handoff benchmark). Nested L1 callers keep the
+- **Per-context task output arenas**: each pool worker owns an open chunk in its thread context. The L0
+  stealing caller uses one in its scratch block. [`rt_w2p_poa_alloc`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L176)
+  rounds each request including headers to 64 bytes. When it needs a new chunk, it requests 64 KiB, 256 KiB,
+  1 MiB or 4 MiB from the transfer block cache for aligned requests up to 16 KiB, 64 KiB, 349504 bytes or
+  1398080 bytes, respectively. An empty arena can start with a seeded 1 MiB chunk for a flat result up to
+  512 KiB plus 64 bytes of headers. Requests above 1398080 bytes bypass the arena. A chunk holds one
+  reference while open and one per live image. An idle open chunk rewinds; a closed chunk returns to the
+  cache on its last release.
+  For eligible graphs with no shared references, the packer copies stack images and spilled images with
+  `plen <= 256 KiB` into the arena. This lets the worker reuse its spill block immediately instead of holding
+  one mapping per result until decode. Larger spills transfer the block directly. Nested L1 callers keep the
   small-message slab and block paths.
 - **Parallel result decode**: after a `pmap-vec` or `par-let` job, when the reference-free result images
   hold at least 512 KiB and the pool has two or more workers, the caller reserves one heap block for all
   their payloads and a second L0 job copies and relocates every image into place across the pool
-  ([`rt_w2p_pool_decode_par`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L156)). The caller stores every placed
+  ([`rt_w2p_pool_decode_par`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L158)). The caller stores every placed
   value before it allocates again (nothing else roots the block), then decodes the remaining images (those
   holding shared leaves) one by one.
 - **Idle-worker grace period**: a parked worker trims its dead heap with `MADV_DONTNEED` (and closes its output arena) only after 250 ms without a new job ([`rt_w2p_pool_park`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L129)), so back-to-back jobs no longer fault the trimmed huge pages back in on every call; an idle pool still returns its memory.
