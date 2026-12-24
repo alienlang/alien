@@ -372,32 +372,31 @@
   (def- ref-of ((refs (map str str)) (k str)) -> str (u/pe-ref-of "wukong-plan-build" refs k))
   ;; Per-layer parameter or gradient key "l<l>_<name>".
   (def wukong-layer-key ((l i64) (name str)) -> str (cat "l" (str l) "_" name))
-  ;; Appends per-layer keys for layers [l, total).
-  (def- layer-keys-acc ((l i64) (total i64) (names (list str)) (acc (list str))) -> (list str)
-    (if (fx>= l total) (reverse acc)
-      (layer-keys-acc (fx+ l 1) total names (append-layer-names l names acc))))
-
+  ;; Layers count down and names arrive reversed, so keys need no reversal.
+  ;; @opt-hot
+  (def- layer-keys-acc ((n i64) (names (list str)) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (let ((l (fx- n 1))) (layer-keys-acc l names (append-layer-names l names acc)))))
   ;; Prepends l<l>_<name> for each name in names onto acc.
+  ;; @opt-hot
   (def- append-layer-names ((l i64) (names (list str)) (acc (list str))) -> (list str)
-    (if (null names) acc
-      (append-layer-names l (cdr names) (cons (wukong-layer-key l (car names)) acc))))
-  ;; Ordered input keys for forward plan: x + per-layer weights/biases.
-  (def wukong-fwd-input-keys ((c WukongCfg)) -> (list str)
+    (if (null names) acc (append-layer-names l (cdr names) (cons (wukong-layer-key l (car names)) acc))))
+  ;; Forward input keys ending in tail, keeping the forward validator's name.
+  (def- fwd-input-keys ((c WukongCfg) (tail (list str))) -> (list str)
     (let ((_c (check-cfg! "wukong-fwd-input-keys" c)))
-      (cons "x" (layer-keys-acc 0 (wukongcfg-layers c)
-                                (list "w_y" "w_c" "w_proj" "w_fmb" "b_fmb" "w_out" "b_out") nil))))
+      (cons "x" (layer-keys-acc (wukongcfg-layers c)
+                                (list "b_out" "w_out" "b_fmb" "w_fmb" "w_proj" "w_c" "w_y") tail))))
+  ;; Ordered input keys for forward plan: x + per-layer weights/biases.
+  (def wukong-fwd-input-keys ((c WukongCfg)) -> (list str) (fwd-input-keys c nil))
   ;; Ordered output keys for forward plan.
   (def wukong-fwd-output-keys ((c WukongCfg)) -> (list str)
     (let ((_c (check-cfg! "wukong-fwd-output-keys" c))) (list "x_out")))
   ;; Ordered input keys for training (forward + backward) plan: forward inputs + dx_out.
-  (def wukong-train-input-keys ((c WukongCfg)) -> (list str)
-    (append (wukong-fwd-input-keys c) (list "dx_out")))
+  (def wukong-train-input-keys ((c WukongCfg)) -> (list str) (fwd-input-keys c (list "dx_out")))
   ;; Ordered output keys for training plan: x_out, dx, + per-layer parameter gradients.
   (def wukong-train-output-keys ((c WukongCfg)) -> (list str)
     (let ((_c (check-cfg! "wukong-train-output-keys" c)))
-      (append (list "x_out" "dx")
-              (layer-keys-acc 0 (wukongcfg-layers c)
-                              (list "dw_y" "dw_c" "dw_proj" "dw_fmb" "db_fmb" "dw_out" "db_out") nil))))
+      (cons "x_out" (cons "dx" (layer-keys-acc (wukongcfg-layers c)
+                              (list "db_out" "dw_out" "db_fmb" "dw_fmb" "dw_proj" "dw_c" "dw_y") nil)))))
 
   ;; Forward PTX kernels required by wukong-fwd-plan-build for cfg targeting arch.
   (def wukong-fwd-kernels-for ((arch str) (c WukongCfg)) -> (list WukongKSpec)

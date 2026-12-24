@@ -111,12 +111,10 @@
   (def- pos-f64-p ((x f64)) -> bool
     (and (nonneg-f64-p x) (f64> x 0.0)))
 
-  ;; True iff every element of xs is strictly positive.
-  (def- all-pos-i64-p ((xs (list i64))) -> bool
-    (cond
-      ((null xs) t)
-      ((fx<= (car xs) 0) nil)
-      (t (all-pos-i64-p (cdr xs)))))
+  ;; Count of xs, stopping with -1 at the first non-positive element.
+  ;; @opt-hot
+  (def- count-pos-i64 ((xs (list i64)) (n i64)) -> i64
+    (cond ((null xs) n) ((fx<= (car xs) 0) -1) (t (count-pos-i64 (cdr xs) (fx+ n 1)))))
 
   ;; Sums an i64 list with tail recursion.
   (def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
@@ -127,6 +125,7 @@
     (if (or (fx<= n 0) (null xs)) xs (drop-i64 (cdr xs) (fx- n 1))))
 
   ;; Takes n elements from an i64 list preserving order.
+  ;; @opt-hot
   (def- take-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
     (if (or (fx<= n 0) (null xs))
       (reverse acc)
@@ -225,7 +224,6 @@
            (w (overlapspec-world-size spec))
            (bg (overlapspec-b-global spec))
            (ts (overlapspec-table-sizes spec))
-           (nt (length ts))
            (d (overlapspec-emb-dim spec))
            (dp (overlapspec-dense-param-counts spec))
            (cap (overlapspec-bucket-cap-elems spec))
@@ -238,7 +236,9 @@
          "overlap-spec: world-size must be in 1..64")
         ((or (fx<= bg 0) (not (fx= (fxmod bg w) 0)))
          "overlap-spec: b-global must be > 0 and divisible by world-size")
-        ((or (fx<= nt 0) (not (all-pos-i64-p ts)))
+        (t (let ((nt (count-pos-i64 ts 0)))
+      (cond
+        ((fx<= nt 0)
          "overlap-spec: table-sizes must be non-empty positive integers")
         ((not (fx= (fxmod nt w) 0))
          "overlap-spec: table count must be divisible by world-size")
@@ -259,9 +259,10 @@
              ((fx< ds 0) "overlap-spec: dense-param-counts sum overflows 61-bit fixnum")
              ((not (dense-bytes-fit-p w ds eb))
               "overlap-spec: dense AllReduce byte count overflows 61-bit fixnum")
-             (t "")))))))
+             (t ""))))))))))
 
   ;; Slices table-sizes into world-size equal contiguous shards, one list per rank.
+  ;; @opt-hot
   (def- shard-splits-loop ((ts (list i64)) (t-loc i64) (r i64) (w i64)
                           (acc (list (list i64)))) -> (list (list i64))
     (if (fx>= r w)
@@ -271,15 +272,15 @@
 
   ;; Partitions table-sizes across world-size ranks with fail-closed validation.
   (def overlap-table-shard-splits ((table-sizes (list i64)) (world-size i64)) -> (pair sym any)
-    (let ((nt (length table-sizes)))
-      (cond
-        ((or (fx< world-size 1) (fx> world-size 64))
-         (cons 'err "overlap-table-shard-splits: world-size must be in 1..64"))
-        ((or (fx<= nt 0) (not (all-pos-i64-p table-sizes)))
+    (if (or (fx< world-size 1) (fx> world-size 64))
+      (cons 'err "overlap-table-shard-splits: world-size must be in 1..64")
+      (let ((nt (count-pos-i64 table-sizes 0)))
+        (cond
+          ((fx<= nt 0)
          (cons 'err "overlap-table-shard-splits: table-sizes must be non-empty positive integers"))
         ((not (fx= (fxmod nt world-size) 0))
          (cons 'err "overlap-table-shard-splits: table count must be divisible by world-size"))
-        (t (cons 'ok (shard-splits-loop table-sizes (fx/ nt world-size) 0 world-size nil))))))
+        (t (cons 'ok (shard-splits-loop table-sizes (fx/ nt world-size) 0 world-size nil)))))))
 
   ;; Attaches original layer indices [0..n-1] to dense-param-counts in reverse (backward) order.
   (def- index-layers-rev ((counts (list i64)) (idx i64) (acc (list (pair i64 i64))))

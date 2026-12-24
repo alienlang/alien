@@ -107,39 +107,41 @@
   (def advance-line ((flag str) (state str) (c AdamCfg)) -> str
     (cat "GRAD_GUARD_STEP_ADVANCE " flag " " state " " (fmt-f64 (adamcfg-beta1 c)) " " (fmt-f64 (adamcfg-beta2 c))))
 
-  ;; Grad refs of the AdamW and Adagrad tensors, in order.
-  (def- grad-refs ((ap (list AdamParam)) (gp (list AdagradParam))) -> (list str)
-    (append (adam-grads ap nil) (adagrad-grads gp nil)))
+  ;; Walk to the end, so an improper tail fails before line formatting.
+  (def- proper ((xs (list any))) -> bool (if (null xs) t (proper (cdr xs))))
+  ;; Plan sections cons onto one reversed accumulator, reversed once at the end.
+  ;; One check line per AdamW grad, reversed onto acc.
+  ;; @opt-hot
+  (def- adam-checks ((ps (list AdamParam)) (flag str) (acc (list str))) -> (list str)
+    (if (null ps) acc (adam-checks (cdr ps) flag (cons (check-line (adamparam-grad (car ps)) flag) acc))))
 
-  ;; Grad refs of AdamW tensors.
-  (def- adam-grads ((ps (list AdamParam)) (acc (list str))) -> (list str)
-    (if (null ps) (reverse acc) (adam-grads (cdr ps) (cons (adamparam-grad (car ps)) acc))))
+  ;; One check line per Adagrad grad, reversed onto acc.
+  ;; @opt-hot
+  (def- adagrad-checks ((ps (list AdagradParam)) (flag str) (acc (list str))) -> (list str)
+    (if (null ps) acc (adagrad-checks (cdr ps) flag (cons (check-line (adagradparam-grad (car ps)) flag) acc))))
 
-  ;; Grad refs of Adagrad tables.
-  (def- adagrad-grads ((ps (list AdagradParam)) (acc (list str))) -> (list str)
-    (if (null ps) (reverse acc) (adagrad-grads (cdr ps) (cons (adagradparam-grad (car ps)) acc))))
-
-  ;; One check line per grad.
-  (def- check-lines ((grads (list str)) (flag str) (acc (list str))) -> (list str)
-    (if (null grads) (reverse acc) (check-lines (cdr grads) flag (cons (check-line (car grads) flag) acc))))
-
-  ;; One AdamW line per tensor.
+  ;; One AdamW line per tensor, reversed onto acc.
+  ;; @opt-hot
   (def- adamw-lines ((ps (list AdamParam)) (flag str) (c AdamCfg) (step str) (inv str) (acc (list str))) -> (list str)
-    (if (null ps) (reverse acc) (adamw-lines (cdr ps) flag c step inv (cons (adamw-line (car ps) flag c step inv) acc))))
+    (if (null ps) acc (adamw-lines (cdr ps) flag c step inv (cons (adamw-line (car ps) flag c step inv) acc))))
 
-  ;; One Adagrad line per table.
+  ;; One Adagrad line per table, reversed onto acc.
+  ;; @opt-hot
   (def- adagrad-lines ((ps (list AdagradParam)) (flag str) (c AdagradCfg) (inv str) (acc (list str))) -> (list str)
-    (if (null ps) (reverse acc) (adagrad-lines (cdr ps) flag c inv (cons (adagrad-line (car ps) flag c inv) acc))))
+    (if (null ps) acc (adagrad-lines (cdr ps) flag c inv (cons (adagrad-line (car ps) flag c inv) acc))))
 
   ;; Full guarded step: pre (fwd / bwd lines producing the grads), INIT, one CHECK per grad, the conditional
   ;; updates and, when state is a ref and AdamW tensors exist, the step-state advance. The verdict register is
   ;; the last line; extra-outs (registers of pre) are appended after it in the plan outputs.
   (def guarded-step-lines ((pre (list str)) (flag str) (state str) (inv str) (ac AdamCfg) (ap (list AdamParam))
                            (gc AdagradCfg) (gp (list AdagradParam)) (extra-outs (list i64))) -> GuardStep
+    (proper ap) (proper gp)
     (let* ((adv (and (not (null ap)) (or (s/starts-with state "h:") (s/starts-with state "r:"))))
-           (body (append (cons (init-line flag) (check-lines (grad-refs ap gp) flag nil))
-                         (append (adamw-lines ap flag ac state inv nil) (adagrad-lines gp flag gc inv nil))))
-           (lines (append pre (if adv (append body (list (advance-line flag state ac))) body)))
+           (rev (adagrad-lines gp flag gc inv
+                               (adamw-lines ap flag ac state inv
+                                            (adagrad-checks gp flag (adam-checks ap flag nil)))))
+           (lines (append pre (cons (init-line flag)
+                                     (reverse (if adv (cons (advance-line flag state ac) rev) rev)))))
            (vr (fx- (length lines) 1)))
       (make-guardstep lines (cons vr extra-outs) vr)))
 
