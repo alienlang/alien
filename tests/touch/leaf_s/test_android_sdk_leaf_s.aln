@@ -7,6 +7,7 @@
 (import str :as s)
 (import android_sdk_leaf_s_fixtures :as sfx)
 (import android_sdk_leaf_s_fixtures_b :as sfx2)
+(import android_sdk_leaf_s_fixtures_c :as sfx3)
 
 ;; Walk upward from `dir` looking for `ext/touch/android/sdk/am_sdk_leaf_s.aln`.
 (def- find-root-up ((dir (? str))) -> str (!fs-ro)
@@ -2221,7 +2222,8 @@
       (cat "package com.alien.touch.sdk;\n"
            "/** Test-only JNI crossing counter exported by the instrumented test .so. */\n"
            "final class SdkLeafJniProbe {\n  private SdkLeafJniProbe() {}\n  static native long calls();\n"
-           "  static native long roleIdCalls();\n}\n"))
+           "  static native long roleIdCalls();\n  static native long themeCalls();\n"
+           "  static native void reject(long op, long arg, long skip, long reply);\n}\n"))
     (emit-java dir "com/alien/touch/sdk/SdkLeafExplicitLoadProbe.java"
       (cat "package com.alien.touch.sdk;\n"
            "public final class SdkLeafExplicitLoadProbe {\n"
@@ -2320,13 +2322,14 @@
                      (str (fx- n-cls 1)) " (void)cls markers, " (str (fx- n-role 1)) " chromeRoleId entries\n"))
       (let ((src2 (s/replace-all src role-hdr "jstring role) {\n    am_jni_role_calls++; (void)cls;")))
         (write-file jni-c
-          (cat "static long am_jni_calls, am_jni_role_calls;\n"
-               (s/replace-all src2 "(void)cls;" "(void)cls; am_jni_calls++;")
-               "JNIEXPORT jlong JNICALL\nJava_com_alien_touch_sdk_SdkLeafJniProbe_calls(JNIEnv *env, jclass c) {\n"
-               "    (void)env; (void)c;\n    return (jlong)am_jni_calls;\n}\n"
-               "JNIEXPORT jlong JNICALL\n"
-               "Java_com_alien_touch_sdk_SdkLeafJniProbe_roleIdCalls(JNIEnv *env, jclass c) {\n"
-               "    (void)env; (void)c;\n    return (jlong)am_jni_role_calls;\n}\n"))
+          (sfx3/add-reject-hook
+            (cat "static long am_jni_calls, am_jni_role_calls;\n"
+                 (s/replace-all src2 "(void)cls;" "(void)cls; am_jni_calls++;")
+                 "JNIEXPORT jlong JNICALL\nJava_com_alien_touch_sdk_SdkLeafJniProbe_calls(JNIEnv *env, jclass c) {\n"
+                 "    (void)env; (void)c;\n    return (jlong)am_jni_calls;\n}\n"
+                 "JNIEXPORT jlong JNICALL\n"
+                 "Java_com_alien_touch_sdk_SdkLeafJniProbe_roleIdCalls(JNIEnv *env, jclass c) {\n"
+                 "    (void)env; (void)c;\n    return (jlong)am_jni_role_calls;\n}\n")))
         (vec 0 "" "")))))
 
 ;; Compile and run live JVM tests (BackendReuseTest + AndroidWave3ImageLoaderTest) over real .so.

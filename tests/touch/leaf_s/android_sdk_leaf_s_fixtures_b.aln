@@ -3,6 +3,7 @@
 (module android_sdk_leaf_s_fixtures_b
   (import sh :as sh)
   (import str :as s)
+  (import android_sdk_leaf_s_fixtures_c :as deco)
   (export c11-unit-src-13 jvm-runner-part-26 jvm-runner-part-27 jvm-runner-part-28 jvm-runner-part-29
           jvm-runner-part-30 jvm-runner-part-31 c11-style jvm-style check-style-mutants button-stub)
 
@@ -348,7 +349,7 @@
       "      int code = 95 + i;\n"
       "      try {\n"
       "        texts[i].setTextColor(42);\n"
-      "        AndroidViewChromeStyle.walkChrome(tops[i], 7, null, null, null, 1);\n"
+      "        AndroidViewChromeStyle.walkChrome(tops[i], 7, null, null, null, 1, null, 0L);\n"
       "        if (texts[i].getCurrentTextColor() != 7) {\n"
       "          return code;\n"
       "        }\n"
@@ -413,7 +414,7 @@
       "      return 89;\n"
       "    }\n"
       "    seen.put(text, true);\n"
-      "    AndroidViewChromeStyle.walkChrome(root, 12, null, index, seen, 1);\n"
+      "    AndroidViewChromeStyle.walkChrome(root, 12, null, index, seen, 1, null, 0L);\n"
       "    if (!seen.containsKey(root) || text.getCurrentTextColor() != rec.fgColorArgb) {\n"
       "      return 90;\n"
       "    }\n"
@@ -428,7 +429,7 @@
       "        box.addView(late);\n"
       "      }\n"
       "    });\n"
-      "    AndroidViewChromeStyle.walkChrome(box, 7, null, index, null, 1);\n"
+      "    AndroidViewChromeStyle.walkChrome(box, 7, null, index, null, 1, null, 0L);\n"
       "    if (late.getCurrentTextColor() != 42 || box.getChildCount() != 2) {\n"
       "      return 91;\n"
       "    }\n"
@@ -439,7 +440,7 @@
       "    }\n"
       "    android.widget.ImageView image = new android.widget.ImageView(ctx);\n"
       "    root.addView(image);\n"
-      "    AndroidViewChromeStyle.walkChrome(root, 7, AndroidViewTypes.M3_TINT_DARK, index, null, 1);\n"
+      "    AndroidViewChromeStyle.walkChrome(root, 7, AndroidViewTypes.M3_TINT_DARK, index, null, 1, null, 0L);\n"
       "    if (text.getCurrentTextColor() != 7) {\n"
       "      return 93;\n"
       "    }\n"
@@ -1003,6 +1004,7 @@
       "    long[] save = rec.binds.clone();\n"
       "    Runnable pending = rec.pendingLongPressRunnable;\n"
       "    try {\n"
+      "      chk(android.os.Handler.DELAYED.remove(pending), \"pending timer not queued\");\n"
       "      pending.run();\n"
       "    } catch (UnsatisfiedLinkError e) {\n"
       "      if (!\"Invalid SDK timer plan\".equals(e.getMessage())) throw e;\n"
@@ -1072,6 +1074,8 @@
       "    try {\n"
       "      new TextMeasureCache();\n"
       "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (\"Incompatible SDK decoration plan\".equals(e.getMessage())\n"
+      "          && \"<clinit>\".equals(e.getStackTrace()[0].getMethodName())) return 177;\n"
       "      if (\"Incompatible SDK animation plan\".equals(e.getMessage())\n"
       "          && \"<clinit>\".equals(e.getStackTrace()[0].getMethodName())) return 116;\n"
       "      if (\"Incompatible SDK pool plan\".equals(e.getMessage())\n"
@@ -1086,6 +1090,8 @@
       "      return 41;\n"
       "    }\n"
       "    Context ctx = new Context();\n"
+      "    int decoration = decorationProbes(ctx);\n"
+      "    if (decoration != 0) return decoration;\n"
       "    int frame = frameProbe(ctx);\n"
       "    if (frame != 0) return frame;\n"
       "    int pool = poolProbe(ctx);\n"
@@ -1150,10 +1156,17 @@
       "    if (et.getInputType() != 2 || !field.textField.suppressCallback) return 55;\n"
       "    int code = textProbe(b, et);\n"
       "    if (code == 0) code = bindProbe(b);\n"
+      "    chk(android.os.Handler.DELAYED.isEmpty(), \"queued before motion probe\");\n"
       "    if (code == 0) code = motionProbe(ctx, b);\n"
       "    b.destroy();\n"
+      "    if (code == 0) chk(android.os.Handler.DELAYED.isEmpty(), \"queued after destroy\");\n"
+      "    if (code == 0) code = rollbackProbe(ctx);\n"
+      "    if (code == 0) code = depthProbe(ctx);\n"
+      "    if (code == 0) code = publishTintProbe(ctx);\n"
+      "    if (code == 0) code = reentryProbes(ctx);\n"
       "    return code;\n"
       "  }\n"
+      (deco/jvm-decoration-probe)
       (jvm-motion-probe)
       (jvm-scroll-probe)
       (jvm-motion-parity)
@@ -1510,7 +1523,7 @@
       (vec "host" "(act & 4)" "(act & 32)" "49")
       (vec "host" "(act & 8)" "(act & 32)" "50")
       (vec "host" "(act & 64)" "(act & 32)" "51")
-      (vec "host" "(act & 2) != 0) syncSystemBarsForTheme" "(act & 32) != 0) syncSystemBarsForTheme" "52")
+      (vec "host" "(act & 2) != 0) applyThemePlan" "(act & 32) != 0) applyThemePlan" "52")
       (vec "host" "st.suppressCallback = prevSup;" "st.suppressCallback = false;" "55")
       (vec "leaf" "(= op 9) (return (call-leaf" "(= op -9) (return (call-leaf" "56")
       (vec "leaf" "(set! action 12)" "(set! action -244)" "57")
@@ -1607,7 +1620,8 @@
                           target "-O2")))
       (if (style-run java cls so "0")
         (style-loop java javac wd cls so leaf hosts compile link
-          (append (motion-specs) (append (frame-specs) (append (pool-specs) (append (walk-specs) (style-specs))))) 0)
+          (append (deco/decoration-specs)
+            (append (motion-specs) (append (frame-specs) (append (pool-specs) (append (walk-specs) (style-specs)))))) 0)
         -1)))
 
   ;; Emit the C11 exhaustive sweep of am_sdk_s_m3_tint_plan against the replaced Java branch shapes.

@@ -101,13 +101,14 @@ final class AndroidViewChromeStyle {
 
     /** Restore the app-authored fgColorArgb (or default), skipping surviving nested tinted chrome. */
     static void clearM3ChildTints(View v, IdentityHashMap<View, NodeRecord> index) {
-        walkChrome(v, 0, null, index, null, walkPlan(1, 0));
+        walkChrome(v, 0, null, index, null, walkPlan(1, 0), null, 0L);
     }
 
-    /** Inherit the plan through plain children. Only roles encountered on restore need a new decision. */
+    /** Inherit the plan through plain children; restores replan. Stops once owner is superseded. */
     static void walkChrome(View v, int color, ColorStateList tint, IdentityHashMap<View, NodeRecord> index,
-                           IdentityHashMap<View, Boolean> visited, int action) {
-        if (action == 0 || v == null || (visited != null && visited.put(v, Boolean.TRUE) != null)) {
+                           IdentityHashMap<View, Boolean> visited, int action, NodeRecord owner, long seq) {
+        if (action == 0 || v == null || (owner != null && owner.roleSeq != seq)
+                || (visited != null && visited.put(v, Boolean.TRUE) != null)) {
             return;
         }
         if (v instanceof TextView || v instanceof ImageView) {
@@ -119,7 +120,7 @@ final class AndroidViewChromeStyle {
                 View child = group.getChildAt(i);
                 NodeRecord rec = action == 2 ? (index == null ? null : index.get(child)) : null;
                 int next = rec == null || rec.chromeRoleId() == 0 ? action : walkPlan(2, rec.chromeRoleId());
-                walkChrome(child, color, tint, index, visited, next);
+                walkChrome(child, color, tint, index, visited, next, owner, seq);
             }
         }
     }
@@ -137,18 +138,18 @@ final class AndroidViewChromeStyle {
      * Apply M3 chrome role styling via Typed Alien-S (8dp/16dp radii and 1dp/0.75dp outlines are derived
      * from density in float32/float64 math inside the leaf); returns true when background/clip needs flushing.
      */
-    static boolean applyChromeRole(NodeRecord rec, int roleId, boolean isDarkSurface,
+    static boolean applyChromeRole(NodeRecord rec, int roleId, boolean isDarkSurface, long lightPlan, long darkPlan,
                                    float density, AndroidViewBackend host,
                                    IdentityHashMap<View, NodeRecord> viewIndex,
                                    IdentityHashMap<View, Boolean> visited) {
         long[] out = new long[3];
         int act = TextMeasureCache.chromeApply(rec.state, roleId, isDarkSurface ? 1 : 0, density, out);
         if ((act & 2) != 0) {
-            host.syncSystemBarsForTheme(out[2] != 0L);
+            host.applyThemePlan(out[2] != 0L, out[2] != 0L ? darkPlan : lightPlan);
         }
         if ((act & 4) != 0) {
             walkChrome(rec.view, (int) out[1], out[2] != 0L ? AndroidViewTypes.M3_TINT_DARK
-                : AndroidViewTypes.M3_TINT_LIGHT, viewIndex, visited, 1);
+                : AndroidViewTypes.M3_TINT_LIGHT, viewIndex, visited, 1, rec, rec.roleSeq);
         }
         if ((act & 8) != 0) {
             rec.view.setElevation((out[0] * 0.25f) * density);

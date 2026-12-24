@@ -1,0 +1,641 @@
+;;; Live JVM probes and mutants for test_android_sdk_leaf_s: batch drains, theme latches, reentry and rejected replies.
+
+(module android_sdk_leaf_s_fixtures_c
+  (import str :as s)
+  (export add-reject-hook jvm-decoration-probe decoration-specs)
+
+  ;; Fault one scalar-plan op after `skip` matches (arg -1 = any second arg) with a chosen reply; count op 12 calls.
+  (def add-reject-hook ((jni-c str)) -> str
+    (let ((gate "    if (fn == 6) return (jlong)am_sdk_s_scalar_plan("))
+      (cat "static long am_jni_reject_op = -1, am_jni_reject_arg, am_jni_reject_skip, am_jni_reject_reply;\n"
+           "static long am_jni_theme_calls;\n"
+           (s/replace-all jni-c gate
+             (cat "    if (fn == 6 && a0 == 12) am_jni_theme_calls++;\n"
+                  "    if (fn == 6 && a0 == am_jni_reject_op && (am_jni_reject_arg < 0 || a2 == am_jni_reject_arg)\n"
+                  "        && am_jni_reject_skip-- <= 0) return (jlong)am_jni_reject_reply;\n"
+                  gate))
+           "JNIEXPORT void JNICALL\n"
+           "Java_com_alien_touch_sdk_SdkLeafJniProbe_reject(JNIEnv *env, jclass c, jlong op, jlong arg,\n"
+           "                                               jlong skip, jlong reply) {\n"
+           "    (void)env; (void)c;\n    am_jni_reject_op = (long)op;\n    am_jni_reject_arg = (long)arg;\n"
+           "    am_jni_reject_skip = (long)skip;\n    am_jni_reject_reply = (long)reply;\n}\n"
+           "JNIEXPORT jlong JNICALL\n"
+           "Java_com_alien_touch_sdk_SdkLeafJniProbe_themeCalls(JNIEnv *env, jclass c) {\n"
+           "    (void)env; (void)c;\n    return (jlong)am_jni_theme_calls;\n}\n")))
+
+  ;; Record both Android setters. A rejected transition must leave the latches and the current palette untouched.
+  (def- jvm-theme-probe () -> str
+    (cat
+      "  private static int decorationProbe() {\n"
+      "    int[] writes = new int[4];\n"
+      "    android.app.Activity ctx = new android.app.Activity() {\n"
+      "      public android.view.Window getWindow() {\n"
+      "        android.view.View decor = new android.view.View(this) {\n"
+      "          public android.view.WindowInsetsController getWindowInsetsController() {\n"
+      "            return (a, m) -> {\n"
+      "              writes[0]++;\n"
+      "              writes[1] = m == 24 ? a : -1;\n"
+      "            };\n"
+      "          }\n"
+      "        };\n"
+      "        return new android.view.Window() {\n"
+      "          public android.view.View getDecorView() { return decor; }\n"
+      "        };\n"
+      "      }\n"
+      "    };\n"
+      "    FrameLayout root = new FrameLayout(ctx) {\n"
+      "      public void setBackgroundColor(int c) {\n"
+      "        writes[2]++;\n"
+      "        writes[3] = c;\n"
+      "      }\n"
+      "    };\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, root);\n"
+      "    int count = 0;\n"
+      "    for (boolean dark : new boolean[]{false, false, true, true, false}) {\n"
+      "      boolean init = (Boolean) field(b, \"hasThemeInit\");\n"
+      "      boolean prev = (Boolean) field(b, \"isDarkSurface\");\n"
+      "      boolean change = !init || prev != dark;\n"
+      "      int[] before = writes.clone();\n"
+      "      try {\n"
+      "        b.applyThemePlan(dark, b.planTheme(dark));\n"
+      "      } catch (UnsatisfiedLinkError e) {\n"
+      "        if (!\"Invalid SDK theme plan\".equals(e.getMessage())) throw e;\n"
+      "        if (init != (Boolean) field(b, \"hasThemeInit\") || prev != (Boolean) field(b, \"isDarkSurface\")\n"
+      "            || (Boolean) field(b, \"chromeDirty\") || !java.util.Arrays.equals(before, writes)) return 165;\n"
+      "        return dark ? 163 : 164;\n"
+      "      }\n"
+      "      if (change) count++;\n"
+      "      if (writes[0] != count || writes[1] != (dark ? 0 : 24) || writes[2] != count\n"
+      "          || writes[3] != (dark ? 0xFF1D1B20 : 0xFFF3EDF7)) return 166;\n"
+      "      if (change != (Boolean) field(b, \"chromeDirty\") || !(Boolean) field(b, \"hasThemeInit\")\n"
+      "          || dark != (Boolean) field(b, \"isDarkSurface\")) return 167;\n"
+      "      b.onCommitPublished(1, 1, count);\n"
+      "    }\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; Every close mode over mounted nodes; a rejected publish keeps epochs, staged image and worklists.
+  (def- jvm-batch-probe () -> str
+    (cat
+      "  private static Object stageImage(AndroidViewBackend b, String asset) {\n"
+      "    b.setPropString(608, AmProtocol.PROP_ASSET_ID, asset);\n"
+      "    com.alien.touch.AlienImageLruCache.Key key = recOf(b, 608).pendingImageKey;\n"
+      "    AndroidWave3ImageLoader loader = (AndroidWave3ImageLoader) field(b, \"imageLoader\");\n"
+      "    com.alien.touch.AlienImageLruCache cache = loader.getCache();\n"
+      "    synchronized (cache) {\n"
+      "      chk(key != null && cache.reserveInFlight(key, 4096L, 0, 0L)\n"
+      "          && cache.releaseInFlight(key, true, new android.graphics.Bitmap(8, 8)), \"seed \" + asset);\n"
+      "    }\n"
+      "    return key;\n"
+      "  }\n"
+      "  /* Modes: 0 deferred end, 1 abort, 2 publish, 3 closing end, 4 unmatched end, 5 bridge-rejected publish. */\n"
+      "  private static int batchProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    b.setProfile(AmProtocol.PROFILE_WAVE3_V1);\n"
+      "    b.createView(606, AmProtocol.VIEW_BOX);\n"
+      "    b.createView(607, AmProtocol.VIEW_IMAGE);\n"
+      "    b.createView(608, AmProtocol.VIEW_IMAGE);\n"
+      "    b.setFrame(608, 0, 0, 160, 160);\n"
+      "    AndroidViewTypes.NodeRecord rec = recOf(b, 606), asset = recOf(b, 607), image = recOf(b, 608);\n"
+      "    /* The leaf rejects this id, so a flush restamps the request at once without starting a decode thread. */\n"
+      "    asset.assetId = \"../607\";\n"
+      "    AmProtocol.LongSet bg = (AmProtocol.LongSet) field(b, \"dirtyBackgroundNodes\");\n"
+      "    AmProtocol.LongSet assets = (AmProtocol.LongSet) field(b, \"pendingAssetNodes\");\n"
+      "    for (int mode : new int[]{0, 1, 2, 3, 4, 5}) {\n"
+      "      int depth = mode == 1 || mode == 3 ? 1 : mode == 4 ? 0 : 2;\n"
+      "      if (mode != 1) for (int i = 0; i < depth; i++) b.beginApplyBatch();\n"
+      "      boolean publish = mode == 2 || mode == 5;\n"
+      "      Object staged = publish ? stageImage(b, \"photo_\" + mode) : null;\n"
+      "      bg.add(606);\n"
+      "      assets.add(607);\n"
+      "      rec.setFlag(TextMeasureCache.NF_BG_DIRTY, true);\n"
+      "      long gen = asset.imageRequestGen, imageGen = image.imageRequestGen;\n"
+      "      Object held = image.committedImageKey;\n"
+      "      Object code = field(b, \"liveCodeEpoch\"), view = field(b, \"liveViewEpoch\");\n"
+      "      if (mode == 5) SdkLeafJniProbe.reject(13, 2, 0, 0);\n"
+      "      boolean rejected = false;\n"
+      "      try {\n"
+      "        if (mode == 1) b.onCandidateAborted();\n"
+      "        else if (publish) b.onCommitPublished(mode + 5, mode + 6, mode);\n"
+      "        else b.endApplyBatch();\n"
+      "      } catch (UnsatisfiedLinkError e) {\n"
+      "        if (!\"Invalid SDK batch plan\".equals(e.getMessage())) throw e;\n"
+      "        boolean kept = (Integer) field(b, \"applyBatchDepth\") == depth && bg.contains(606)\n"
+      "            && assets.contains(607) && rec.hasFlag(TextMeasureCache.NF_BG_DIRTY)\n"
+      "            && asset.imageRequestGen == gen\n"
+      "            && code.equals(field(b, \"liveCodeEpoch\")) && view.equals(field(b, \"liveViewEpoch\"));\n"
+      "        if (publish) kept &= (Integer) field(b, \"dirtyImageCount\") == 1 && image.dirtyImageSlot == 0\n"
+      "            && image.pendingImageKey == staged && image.committedImageKey == held\n"
+      "            && image.imageRequestGen == imageGen && image.hasFlag(TextMeasureCache.NF_IMAGE_DIRTY)\n"
+      "            && ((android.widget.ImageView) image.view).getDrawable() == null;\n"
+      "        if (!kept) return 173;\n"
+      "        if (mode != 5) return 168 + mode;\n"
+      "        rejected = true;\n"
+      "        SdkLeafJniProbe.reject(-1, 0, 0, 0);\n"
+      "        b.onCommitPublished(mode + 5, mode + 6, mode);\n"
+      "      }\n"
+      "      if (mode == 5 && !rejected) return 180;\n"
+      "      boolean defer = mode == 0;\n"
+      "      if ((Integer) field(b, \"applyBatchDepth\") != (defer ? 1 : 0) || bg.contains(606) != defer\n"
+      "          || assets.contains(607) != defer || rec.hasFlag(TextMeasureCache.NF_BG_DIRTY) != defer) return 174;\n"
+      "      if ((asset.imageRequestGen != gen) != (mode >= 2)) return 178;\n"
+      "      if (publish && (image.committedImageKey != staged || image.pendingImageKey != null\n"
+      "          || (Integer) field(b, \"dirtyImageCount\") != 0 || (Long) field(b, \"liveCodeEpoch\") != mode + 5\n"
+      "          || (Long) field(b, \"liveViewEpoch\") != mode + 6)) return 179;\n"
+      "    }\n"
+      "    b.destroy();\n"
+      "    long[] edges = {Long.MIN_VALUE, -2, -1, 0, 1, 2, 3, Integer.MAX_VALUE, 2147483648L, Long.MAX_VALUE};\n"
+      "    for (long d : edges) for (long m : edges) {\n"
+      "      if ((d < 0 || d > 1) && TextMeasureCache.scalarOp(6, 12, d, m, 0, 0) != 0)\n"
+      "        return 175;\n"
+      "      long want = d < 0 || d > Integer.MAX_VALUE || m < 0 || m > 2 ? 0\n"
+      "          : m == 1 ? 255 : m == 2 ? 256 : 256 + Math.max(0, d - 1);\n"
+      "      if (TextMeasureCache.scalarOp(6, 13, d, m, 0, 0) != want) return 176;\n"
+      "    }\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; In-range but wrong end replies at depth 4, then a publish while every op 10 reply would be rejected.
+  (def- jvm-drain-probe () -> str
+    (cat
+      "  /* Depth 4 rejects end replies that leave depth 0, 1 or 2; the leaf's own reply pops one level. */\n"
+      "  private static int depthProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    for (int i = 0; i < 4; i++) b.beginApplyBatch();\n"
+      "    for (int next = 0; next < 3; next++) {\n"
+      "      SdkLeafJniProbe.reject(13, 0, 0, 256 + next);\n"
+      "      try {\n"
+      "        b.endApplyBatch();\n"
+      "        return 192 + next;\n"
+      "      } catch (UnsatisfiedLinkError e) {\n"
+      "        if (!\"Invalid SDK batch plan\".equals(e.getMessage())) throw e;\n"
+      "      }\n"
+      "      if ((Integer) field(b, \"applyBatchDepth\") != 4) return 195;\n"
+      "    }\n"
+      "    SdkLeafJniProbe.reject(-1, 0, 0, 0);\n"
+      "    b.endApplyBatch();\n"
+      "    int depth = (Integer) field(b, \"applyBatchDepth\");\n"
+      "    b.destroy();\n"
+      "    return depth == 3 ? 0 : 196;\n"
+      "  }\n"
+      "  /* The tint index already holds the tinted nodes, so a publish has no op 10 reply to reject midway. */\n"
+      "  private static int publishTintProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    b.setProfile(AmProtocol.PROFILE_WAVE3_V1);\n"
+      "    b.createView(630, AmProtocol.VIEW_BOX);\n"
+      "    b.setPropString(630, AmProtocol.PROP_A11Y_ROLE, \"chrome:tab_active\");\n"
+      "    b.createView(631, AmProtocol.VIEW_TEXT);\n"
+      "    b.insertChild(630, 631, 0);\n"
+      "    b.createView(608, AmProtocol.VIEW_IMAGE);\n"
+      "    b.setFrame(608, 0, 0, 160, 160);\n"
+      "    b.beginApplyBatch();\n"
+      "    Object staged = stageImage(b, \"walk\");\n"
+      "    android.widget.TextView tv = (android.widget.TextView) recOf(b, 631).view;\n"
+      "    chk(tv.getCurrentTextColor() != 0xFF1D192B, \"child tinted before publish\");\n"
+      "    SdkLeafJniProbe.reject(10, -1, 0, 0);\n"
+      "    try {\n"
+      "      b.onCommitPublished(9, 10, 1);\n"
+      "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (!\"Invalid SDK chrome walk\".equals(e.getMessage())) throw e;\n"
+      "      return 197;\n"
+      "    }\n"
+      "    SdkLeafJniProbe.reject(-1, 0, 0, 0);\n"
+      "    AndroidViewTypes.NodeRecord image = recOf(b, 608);\n"
+      "    boolean done = tv.getCurrentTextColor() == 0xFF1D192B && image.committedImageKey == staged\n"
+      "        && image.pendingImageKey == null && (Integer) field(b, \"dirtyImageCount\") == 0\n"
+      "        && (Integer) field(b, \"applyBatchDepth\") == 0 && (Long) field(b, \"liveCodeEpoch\") == 9L\n"
+      "        && (Long) field(b, \"liveViewEpoch\") == 10L\n"
+      "        && ((AmProtocol.LongSet) field(b, \"dirtyBackgroundNodes\")).isEmpty();\n"
+      "    b.destroy();\n"
+      "    return done ? 0 : 198;\n"
+      "  }\n"))
+
+  ;; Depth saturation, then rejected chrome:root assignment and color write with clean retries.
+  (def- jvm-rollback-probe () -> str
+    (cat
+      "  /* A saturated depth must stay usable by end, abort and publish. */\n"
+      "  private static int overflowProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    for (int mode : new int[]{0, 1, 2}) {\n"
+      "      try {\n"
+      "        java.lang.reflect.Field f = AndroidViewBackend.class.getDeclaredField(\"applyBatchDepth\");\n"
+      "        f.setAccessible(true);\n"
+      "        f.setInt(b, Integer.MAX_VALUE);\n"
+      "      } catch (ReflectiveOperationException e) {\n"
+      "        throw new AssertionError(e);\n"
+      "      }\n"
+      "      b.beginApplyBatch();\n"
+      "      if ((Integer) field(b, \"applyBatchDepth\") != Integer.MAX_VALUE) return 181;\n"
+      "      if (mode == 0) b.endApplyBatch();\n"
+      "      else if (mode == 1) b.onCandidateAborted();\n"
+      "      else b.onCommitPublished(1, 1, 1);\n"
+      "      if ((Integer) field(b, \"applyBatchDepth\") != (mode == 0 ? Integer.MAX_VALUE - 1 : 0)) return 182;\n"
+      "    }\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  private static int colorOf(android.graphics.drawable.Drawable d) {\n"
+      "    return d instanceof android.graphics.drawable.GradientDrawable\n"
+      "        ? ((android.graphics.drawable.GradientDrawable) d).color\n"
+      "        : ((android.graphics.drawable.ColorDrawable) d).getColor();\n"
+      "  }\n"
+      "  private static void rootWrite(AndroidViewBackend b, int step) {\n"
+      "    if (step == 0) b.setPropString(620, AmProtocol.PROP_A11Y_ROLE, \"chrome:root\");\n"
+      "    else b.setPropInt(620, AmProtocol.PROP_BG_RGBA, -1);\n"
+      "  }\n"
+      "  /* Step 0 moves a tinted tab with a dark app color to chrome:root (dark); step 1 writes white to that root.\n"
+      "   * Rejecting either theme reply leaves node, a11y role, view, tint index and latches untouched. The same\n"
+      "   * write then succeeds with a third theme reply armed to fail, so it crosses op 12 exactly twice. */\n"
+      "  private static int rollbackProbe(Context ctx) {\n"
+      "    FrameLayout root = new FrameLayout(ctx);\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, root);\n"
+      "    AmProtocol.LongSet tinted = (AmProtocol.LongSet) field(b, \"tintedChromeNodes\");\n"
+      "    AmProtocol.LongSet bg = (AmProtocol.LongSet) field(b, \"dirtyBackgroundNodes\");\n"
+      "    b.createView(620, AmProtocol.VIEW_BOX);\n"
+      "    b.setPropString(620, AmProtocol.PROP_A11Y_ROLE, \"chrome:tab_active\");\n"
+      "    b.setPropInt(620, AmProtocol.PROP_BG_RGBA, 0x101010FF);\n"
+      "    AndroidViewTypes.NodeRecord rec = recOf(b, 620);\n"
+      "    b.onCommitPublished(1, 1, 1);\n"
+      "    for (int step = 0; step < 2; step++) {\n"
+      "      b.beginApplyBatch();\n"
+      "      long[] words = rec.state.clone();\n"
+      "      android.graphics.drawable.Drawable drawn = rec.view.getBackground();\n"
+      "      int color = colorOf(drawn);\n"
+      "      Object init = field(b, \"hasThemeInit\"), dark = field(b, \"isDarkSurface\");\n"
+      "      Object dirty = field(b, \"chromeDirty\");\n"
+      "      String role = rec.a11yRole;\n"
+      "      for (int skip = 0; skip < 2; skip++) {\n"
+      "        SdkLeafJniProbe.reject(12, -1, skip, 0);\n"
+      "        try {\n"
+      "          rootWrite(b, step);\n"
+      "          return 183 + 3 * step;\n"
+      "        } catch (UnsatisfiedLinkError e) {\n"
+      "          if (!\"Invalid SDK theme plan\".equals(e.getMessage())) throw e;\n"
+      "        }\n"
+      "        boolean kept = java.util.Arrays.equals(words, rec.state) && tinted.contains(620) == (step == 0)\n"
+      "            && !bg.contains(620) && rec.view.getBackground() == drawn && colorOf(drawn) == color\n"
+      "            && init.equals(field(b, \"hasThemeInit\")) && dark.equals(field(b, \"isDarkSurface\"))\n"
+      "            && dirty.equals(field(b, \"chromeDirty\"));\n"
+      "        if (!role.equals(rec.a11yRole)) return 189;\n"
+      "        if (!kept) return 184 + 3 * step;\n"
+      "      }\n"
+      "      long themes = SdkLeafJniProbe.themeCalls();\n"
+      "      SdkLeafJniProbe.reject(12, -1, 2, 0);\n"
+      "      try {\n"
+      "        rootWrite(b, step);\n"
+      "      } catch (UnsatisfiedLinkError e) {\n"
+      "        if (!\"Invalid SDK theme plan\".equals(e.getMessage())) throw e;\n"
+      "        return 190 + step;\n"
+      "      }\n"
+      "      if (SdkLeafJniProbe.themeCalls() - themes != 2) return 190 + step;\n"
+      "      SdkLeafJniProbe.reject(-1, 0, 0, 0);\n"
+      "      b.endApplyBatch();\n"
+      "      if (rec.chromeRoleId() != 1 || !\"chrome:root\".equals(rec.a11yRole) || tinted.contains(620)\n"
+      "          || (Boolean) field(b, \"isDarkSurface\") != (step == 0)\n"
+      "          || colorOf(rec.view.getBackground()) != (step == 0 ? -15461864 : -1)\n"
+      "          || colorOf(root.getBackground()) != (step == 0 ? 0xFF1D1B20 : 0xFFF3EDF7)) return 185 + 3 * step;\n"
+      "    }\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  private static int decorationProbes(Context ctx) {\n"
+      "    int code = batchProbe(ctx);\n"
+      "    if (code == 0) code = overflowProbe(ctx);\n"
+      "    if (code == 0) code = decorationProbe();\n"
+      "    return code;\n"
+      "  }\n"))
+
+  ;; A tint callback writes a newer role or destroys the node, then darkens another root mid-transition.
+  (def- jvm-supersede-probe () -> str
+    (cat
+      "  /* Adds a child to id's view whose next color write runs the armed hook once. */\n"
+      "  private static Runnable[] armTint(AndroidViewBackend b, Context ctx, long id) {\n"
+      "    Runnable[] hook = new Runnable[1];\n"
+      "    ((android.view.ViewGroup) recOf(b, id).view).addView(new android.widget.TextView(ctx) {\n"
+      "      @Override\n"
+      "      public void setTextColor(int color) {\n"
+      "        super.setTextColor(color);\n"
+      "        Runnable h = hook[0];\n"
+      "        hook[0] = null;\n"
+      "        if (h != null) h.run();\n"
+      "      }\n"
+      "    });\n"
+      "    return hook;\n"
+      "  }\n"
+      "  private static AndroidViewTypes.NodeRecord tab(AndroidViewBackend b, long id) {\n"
+      "    b.createView(id, AmProtocol.VIEW_BOX);\n"
+      "    b.setPropString(id, AmProtocol.PROP_A11Y_ROLE, \"chrome:tab_active\");\n"
+      "    return recOf(b, id);\n"
+      "  }\n"
+      "  private static int supersedeProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    AmProtocol.LongSet tinted = (AmProtocol.LongSet) field(b, \"tintedChromeNodes\");\n"
+      "    AndroidViewTypes.NodeRecord rec = tab(b, 660);\n"
+      "    armTint(b, ctx, 660)[0] = () -> b.setPropString(660, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "    b.setPropString(660, AmProtocol.PROP_A11Y_ROLE, \"chrome:chip_active\");\n"
+      "    if (!rec.a11yRole.equals(\"button\")) return 204;\n"
+      "    if (rec.chromeRoleId() != 0 || tinted.contains(660)) return 207;\n"
+      "    AndroidViewTypes.NodeRecord gone = tab(b, 661);\n"
+      "    armTint(b, ctx, 661)[0] = () -> b.destroyView(661);\n"
+      "    try {\n"
+      "      b.setPropString(661, AmProtocol.PROP_A11Y_ROLE, \"chrome:chip_active\");\n"
+      "    } catch (NullPointerException e) {\n"
+      "      return 205;\n"
+      "    }\n"
+      "    if (recOf(b, 661) != null || !gone.a11yRole.isEmpty() || gone.chromeRoleId() != 0 || tinted.contains(661))\n"
+      "      return 205;\n"
+      "    /* Destroyed by the new role's own tint walk: no background flush may touch the pooled record. */\n"
+      "    b.createView(662, AmProtocol.VIEW_BOX);\n"
+      "    AndroidViewTypes.NodeRecord pooled = recOf(b, 662);\n"
+      "    armTint(b, ctx, 662)[0] = () -> b.destroyView(662);\n"
+      "    try {\n"
+      "      b.setPropString(662, AmProtocol.PROP_A11Y_ROLE, \"chrome:tab_active\");\n"
+      "    } catch (NullPointerException e) {\n"
+      "      return 206;\n"
+      "    }\n"
+      "    if (recOf(b, 662) != null || !pooled.a11yRole.isEmpty() || tinted.contains(662)) return 206;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  /* Restoring a tab's tint darkens another root; the tab then becomes a light root. */\n"
+      "  private static int relightProbe(Context ctx) {\n"
+      "    FrameLayout root = new FrameLayout(ctx);\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, root);\n"
+      "    for (long id : new long[]{650, 651}) {\n"
+      "      b.createView(id, AmProtocol.VIEW_BOX);\n"
+      "      b.setPropInt(id, AmProtocol.PROP_BG_RGBA, -1);\n"
+      "    }\n"
+      "    b.setPropString(650, AmProtocol.PROP_A11Y_ROLE, \"chrome:root\");\n"
+      "    b.setPropString(651, AmProtocol.PROP_A11Y_ROLE, \"chrome:tab_active\");\n"
+      "    boolean[] darkened = new boolean[1];\n"
+      "    armTint(b, ctx, 651)[0] = () -> {\n"
+      "      b.setPropInt(650, AmProtocol.PROP_BG_RGBA, 0x101010FF);\n"
+      "      darkened[0] = (Boolean) field(b, \"isDarkSurface\");\n"
+      "    };\n"
+      "    b.setPropString(651, AmProtocol.PROP_A11Y_ROLE, \"chrome:root\");\n"
+      "    chk(darkened[0], \"callback did not darken the theme\");\n"
+      "    if (recOf(b, 651).chromeRoleId() != 1 || (Boolean) field(b, \"isDarkSurface\")\n"
+      "        || colorOf(root.getBackground()) != 0xFFF3EDF7) return 203;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; A callback replaces the node being re-themed, during tint clear or from createView's own teardown.
+  (def- jvm-recreate-probe () -> str
+    (cat
+      "  private static void appText(AndroidViewBackend b, long parent) {\n"
+      "    b.createView(parent + 1, AmProtocol.VIEW_TEXT);\n"
+      "    b.setPropInt(parent + 1, AmProtocol.PROP_FG_RGBA, 0x123456FF);\n"
+      "    b.insertChild(parent, parent + 1, 0);\n"
+      "  }\n"
+      "  private static int textColor(AndroidViewBackend b, long id) {\n"
+      "    return ((android.widget.TextView) recOf(b, id).view).getCurrentTextColor();\n"
+      "  }\n"
+      "  /* The replacement is a plain node, then a card; it reuses the record the stale move still holds. */\n"
+      "  private static int recreateProbe(Context ctx) {\n"
+      "    for (boolean card : new boolean[]{false, true}) {\n"
+      "      AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "      AmProtocol.LongSet tinted = (AmProtocol.LongSet) field(b, \"tintedChromeNodes\");\n"
+      "      AndroidViewTypes.NodeRecord old = tab(b, 640);\n"
+      "      armTint(b, ctx, 640)[0] = () -> {\n"
+      "        b.destroyView(640);\n"
+      "        b.createView(640, AmProtocol.VIEW_BOX);\n"
+      "        if (card) b.setPropString(640, AmProtocol.PROP_A11Y_ROLE, \"chrome:card\");\n"
+      "        appText(b, 640);\n"
+      "      };\n"
+      "      b.setPropString(640, AmProtocol.PROP_A11Y_ROLE, \"chrome:chip_active\");\n"
+      "      chk(recOf(b, 640) == old, \"record not recycled\");\n"
+      "      b.onCommitPublished(1, 1, 1);\n"
+      "      if (textColor(b, 641) != 0xFF123456) return 199;\n"
+      "      if (tinted.contains(640) || old.chromeRoleId() != (card ? 9 : 0)\n"
+      "          || !old.a11yRole.equals(card ? \"chrome:card\" : \"\")) return 200;\n"
+      "      if (card && old.state[3] != -527622) return 201;\n"
+      "      b.destroy();\n"
+      "    }\n"
+      "    return 0;\n"
+      "  }\n"
+      "  /* Destroying a native node inside createView recreates its id as tinted chrome. */\n"
+      "  private static int teardownProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    b.getNativeViewRegistry().register(\"teardown\",\n"
+      "        new com.alien.touch.AlienNativeRegistries.NativeViewFactory<android.view.View>() {\n"
+      "          public android.view.View create(String kind, String config,\n"
+      "              com.alien.touch.AlienNativeRegistries.NativeEventEmitter emitter) {\n"
+      "            return new android.view.View(ctx);\n"
+      "          }\n"
+      "          public void updateConfig(android.view.View v, String config) {}\n"
+      "          public void destroy(android.view.View v) { tab(b, 642); }\n"
+      "        });\n"
+      "    b.createView(642, AmProtocol.VIEW_NATIVE);\n"
+      "    b.setPropString(642, AmProtocol.PROP_NATIVE_KIND, \"teardown\");\n"
+      "    b.createView(642, AmProtocol.VIEW_BOX);\n"
+      "    appText(b, 642);\n"
+      "    b.onCommitPublished(1, 1, 1);\n"
+      "    if (((AmProtocol.LongSet) field(b, \"tintedChromeNodes\")).contains(642)\n"
+      "        || textColor(b, 643) != 0xFF123456) return 202;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  private static int reentryProbes(Context ctx) {\n"
+      "    int code = supersedeProbe(ctx);\n"
+      "    if (code == 0) code = relightProbe(ctx);\n"
+      "    if (code == 0) code = recreateProbe(ctx);\n"
+      "    if (code == 0) code = teardownProbe(ctx);\n"
+      "    if (code == 0) code = siblingProbe(ctx);\n"
+      "    if (code == 0) code = rejectedNestedProbe(ctx);\n"
+      "    if (code == 0) code = staleProgressProbe(ctx);\n"
+      "    return code;\n"
+      "  }\n"))
+
+  ;; A superseded restore or tint walk stops before the next sibling; a rejected nested write supersedes nothing.
+  (def- jvm-sibling-probe () -> str
+    (cat
+      "  /* An armed first child and an app-colored second child. */\n"
+      "  private static Runnable[] pair(AndroidViewBackend b, Context ctx, long id) {\n"
+      "    Runnable[] hook = armTint(b, ctx, id);\n"
+      "    b.createView(id + 1, AmProtocol.VIEW_TEXT);\n"
+      "    b.setPropInt(id + 1, AmProtocol.PROP_FG_RGBA, 0x123456FF);\n"
+      "    b.insertChild(id, id + 1, 1);\n"
+      "    return hook;\n"
+      "  }\n"
+      "  /* The pair under a tab, tinted by one publish. */\n"
+      "  private static Runnable[] pairTab(AndroidViewBackend b, Context ctx, long id) {\n"
+      "    tab(b, id);\n"
+      "    Runnable[] hook = pair(b, ctx, id);\n"
+      "    b.onCommitPublished(1, 1, 1);\n"
+      "    chk(textColor(b, id + 1) == 0xFF1D192B, \"sibling not tinted\");\n"
+      "    return hook;\n"
+      "  }\n"
+      "  private static int siblingProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    Runnable[] restore = pairTab(b, ctx, 670);\n"
+      "    restore[0] = () -> {\n"
+      "      b.setPropString(670, AmProtocol.PROP_A11Y_ROLE, \"chrome:action_btn\");\n"
+      "      b.onCommitPublished(2, 2, 2);\n"
+      "    };\n"
+      "    b.setPropString(670, AmProtocol.PROP_A11Y_ROLE, \"chrome:chip_active\");\n"
+      "    if (textColor(b, 671) != 0xFF1D192B || recOf(b, 670).chromeRoleId() != 7\n"
+      "        || !recOf(b, 670).a11yRole.equals(\"chrome:action_btn\")) return 208;\n"
+      "    b.createView(672, AmProtocol.VIEW_BOX);\n"
+      "    Runnable[] tint = pair(b, ctx, 672);\n"
+      "    tint[0] = () -> b.setPropString(672, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "    b.setPropString(672, AmProtocol.PROP_A11Y_ROLE, \"chrome:chip_active\");\n"
+      "    if (textColor(b, 673) != 0xFF123456) return 209;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  private static boolean rejectedWrite(AndroidViewBackend b, long id, String role, int op) {\n"
+      "    SdkLeafJniProbe.reject(op, -1, 0, 0);\n"
+      "    try {\n"
+      "      b.setPropString(id, AmProtocol.PROP_A11Y_ROLE, role);\n"
+      "      return false;\n"
+      "    } catch (UnsatisfiedLinkError e) {\n"
+      "      return e.getMessage().startsWith(\"Invalid SDK \");\n"
+      "    } finally {\n"
+      "      SdkLeafJniProbe.reject(-1, 0, 0, 0);\n"
+      "    }\n"
+      "  }\n"
+      "  /* The callback sees the outer role recorded, then catches a rejected theme (12) and clear walk (10). */\n"
+      "  private static int rejectedNestedProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    Runnable[] hook = pairTab(b, ctx, 674);\n"
+      "    AndroidViewTypes.NodeRecord rec = recOf(b, 674);\n"
+      "    boolean[] kept = new boolean[1];\n"
+      "    hook[0] = () -> {\n"
+      "      boolean early = rec.a11yRole.equals(\"chrome:chip_active\");\n"
+      "      boolean closed = rejectedWrite(b, 674, \"chrome:root\", 12) && rejectedWrite(b, 674, \"button\", 10);\n"
+      "      kept[0] = early && closed && rec.a11yRole.equals(\"chrome:chip_active\");\n"
+      "    };\n"
+      "    b.setPropString(674, AmProtocol.PROP_A11Y_ROLE, \"chrome:chip_active\");\n"
+      "    if (rec.chromeRoleId() != 6 || textColor(b, 675) != 0xFF1D192B\n"
+      "        || !((AmProtocol.LongSet) field(b, \"tintedChromeNodes\")).contains(674)) return 210;\n"
+      "    if (!kept[0]) return 211;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  /* A superseded plain role must not apply its own follow-up: no progress bar lands in the emptied box. */\n"
+      "  private static int staleProgressProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    Runnable[] hook = pairTab(b, ctx, 676);\n"
+      "    android.view.ViewGroup box = (android.view.ViewGroup) recOf(b, 676).view;\n"
+      "    hook[0] = () -> {\n"
+      "      box.removeAllViews();\n"
+      "      b.setPropString(676, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "    };\n"
+      "    b.setPropString(676, AmProtocol.PROP_A11Y_ROLE, \"progressbar\");\n"
+      "    if (box.getChildCount() != 0) return 212;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; Join the probes. styleProbe runs rollback, drain and reentry probes last, so earlier probes own failures.
+  (def jvm-decoration-probe () -> str
+    (cat (jvm-theme-probe) (jvm-batch-probe) (jvm-drain-probe) (jvm-rollback-probe) (jvm-supersede-probe)
+         (jvm-recreate-probe) (jvm-sibling-probe)))
+
+  ;; The chrome:root theme preflight in applyChromeRole.
+  (def- preflight () -> str
+    "long lightPlan = newId == 1 ? planTheme(false) : 0, darkPlan = newId == 1 ? planTheme(true) : 0;")
+
+  ;; The chrome:root theme preflight in setPropInt, then the style write it must precede.
+  (def- int-preflight () -> str "long lightPlan = root ? planTheme(false) : 0, darkPlan = root ? planTheme(true) : 0;")
+  (def- int-style () -> str "int act = TextMeasureCache.styleOp(rec.state, propId, value, density, out);")
+
+  ;; The end / abort / publish reply check in planBatch, accepting one extra in-range end reply.
+  (def- pop-rule () -> str "mode == 0 && applyBatchDepth > 1 ? 255L + applyBatchDepth : 256")
+  (def- pop-also ((reply str)) -> str
+    (cat "mode == 0 && applyBatchDepth > 1 ? (plan == " reply " ? plan : 255L + applyBatchDepth) : 256"))
+
+  ;; The clear-walk preflight, the public write's a11y role record and the clear walk, in that order.
+  (def- clear-plan () -> str "int clear = (tr & 1) != 0 ? AndroidViewChromeStyle.walkPlan(1, 0) : 0;")
+  (def- role-write () -> str "if (role != null) rec.a11yRole = role;")
+  (def- clear-walk () -> str
+    "AndroidViewChromeStyle.walkChrome(rec.view, 0, null, viewToNode, null, clear, rec, seq);")
+
+  ;; A public write that stamps before its preflights have succeeded.
+  (def- early-stamp () -> str "if (role != null) ++rec.roleSeq;\n        ")
+
+  ;; The superseded exit of a public role write.
+  (def- stale-exit () -> str
+    "if (!applyChromeRole(id, rec, chrome ? TextMeasureCache.chromeRoleId(text) : 0, text, null)) break;")
+
+  ;; The return of planTheme, after its reply check.
+  (def- theme-reply () -> str "throw new UnsatisfiedLinkError(\"Invalid SDK theme plan\");\n        return ")
+
+  ;; The end of createView: register the fresh record, then drop any tint entry left under its id.
+  (def- put-record () -> str "viewToNode.put(v, rec);")
+  (def- drop-tint () -> str
+    "/* Teardown callbacks may have recreated id as tinted chrome. */\n        tintedChromeNodes.remove(id);")
+
+  ;; Stale dispatch, corrupted words, valid-but-wrong actions, early writes and removed preflights.
+  (def decoration-specs () -> (list (vec str))
+    (list
+      (vec "leaf" "(= op 12) (return" "(= op -12) (return" "164")
+      (vec "leaf" "(= op 13)\n    (progn\n      (if (or (< a0 0)"
+           "(= op -13)\n    (progn\n      (if (or (< a0 0)" "177")
+      (vec "leaf" "((= a0 0) -791049)" "((<= a0 0) -791049)" "175")
+      (vec "leaf" "((= a0 1) -14869728)" "((>= a0 1) -14869728)" "175")
+      (vec "leaf" "((= a0 1) -14869728)" "((= a0 1) -791049)" "166")
+      (vec "leaf" "((= a0 1) -14869728)" "((= a0 1) 4280097568)" "163")
+      (vec "leaf" "((= a0 0) -791049)" "((= a0 0) 4294176247)" "164")
+      (vec "host" "long plan = TextMeasureCache.scalarOp(6, 12"
+           "hasThemeInit = true;\n        long plan = TextMeasureCache.scalarOp(6, 12" "166")
+      (vec "types" "dark ? 0 : mask" "dark ? mask : 0" "166")
+      (vec "host" "isDarkSurface = dark;" "isDarkSurface = !dark;" "167")
+      (vec "leaf" "(< a0 0) (> a0 2147483647))" "(< a0 -1) (> a0 2147483647))" "176")
+      (vec "leaf" "(< a0 0) (> a0 2147483647))" "(< a0 0) (> a0 2147483648))" "176")
+      (vec "leaf" "(+ 255 a0) 256" "(+ (if (= a0 2) 4294967551 255) a0) 256" "168")
+      (vec "leaf" "(= a1 1) (return 255)" "(= a1 1) (return 256)" "169")
+      (vec "leaf" "(= a1 2) (return 256)" "(= a1 2) (return 257)" "170")
+      (vec "leaf" "(+ 255 a0) 256" "(+ 255 a0) 255" "171")
+      (vec "leaf" "(> a0 1) (+ 255 a0)" "(!= a0 1) (+ 255 a0)" "172")
+      (vec "leaf" "(= a1 2) (return 256)" "(>= a1 2) (return 256)" "176")
+      (vec "host" "if (plan == 255) pendingAssetNodes.clear();" "" "174")
+      (vec "host" "if (plan == 256) flushNodes(pendingAssetNodes);" "" "174")
+      (vec "host" "if (plan != (mode == 1" "applyBatchDepth = 0;\n        if (plan != (mode == 1" "173")
+      (vec "host" "if (applyBatchDepth != 0) return;" "" "174")
+      (vec "host" "final long plan = planBatch(2);\n        liveCodeEpoch = codeEpoch;"
+           "liveCodeEpoch = codeEpoch;\n        final long plan = planBatch(2);" "173")
+      (vec "host" "final long plan = planBatch(2);" "final long plan = 256;" "180")
+      (vec "host" "} else if (rec.view instanceof ImageView && !rec.isIcon"
+           "} else if (rec.view instanceof ImageView && rec.isIcon" "178")
+      (vec "host" "if (applyBatchDepth != Integer.MAX_VALUE) applyBatchDepth++;" "applyBatchDepth++;" "181")
+      (vec "host" (preflight)
+           (cat "if ((tr & 2) != 0) AndroidViewChromeStyle.restoreAppChromeProps(rec, oldId);\n        " (preflight))
+           "184")
+      (vec "host" "darkPlan = newId == 1 ? planTheme(true)" "darkPlan = newId == 1 ? planTheme(false)" "185")
+      (vec "chrome" "out[2] != 0L ? darkPlan : lightPlan" "out[2] != 0L ? lightPlan : darkPlan" "185")
+      (vec "chrome" "host.applyThemePlan(out[2] != 0L, out[2] != 0L ? darkPlan : lightPlan);"
+           "host.applyThemePlan(out[2] != 0L, host.planTheme(out[2] != 0L));" "190")
+      (vec "host" (cat (int-preflight) "\n            " (int-style))
+           (cat (int-style) "\n            " (int-preflight)) "187")
+      (vec "host" "propOut[1] != 0L ? darkPlan : lightPlan" "propOut[1] != 0L ? lightPlan : darkPlan" "188")
+      (vec "host" "applyThemePlan(propOut[1] != 0L, propOut[1] != 0L ? darkPlan : lightPlan);"
+           "applyThemePlan(propOut[1] != 0L, planTheme(propOut[1] != 0L));" "191")
+      (vec "host" "boolean chrome = text.startsWith(\"chrome:\");"
+           "rec.a11yRole = text;\n                boolean chrome = text.startsWith(\"chrome:\");" "189")
+      (vec "host" (pop-rule) (pop-also "256") "192")
+      (vec "host" (pop-rule) (pop-also "257") "193")
+      (vec "host" (pop-rule) (pop-also "258") "194")
+      (vec "host" "AndroidViewChromeStyle.walkChrome(rec.view, tint"
+           "if (AndroidViewTypes.isTintedChrome(rec)) AndroidViewChromeStyle.walkChrome(rec.view, tint" "197")
+      (vec "host" "if (hasThemeInit && isDarkSurface == dark) return;" "" "166")
+      (vec "host" (theme-reply) (cat (theme-reply) "hasThemeInit && isDarkSurface == dark ? 0 : ") "203")
+      (vec "host" "rec.roleSeq++;\n" "\n" "205")
+      (vec "host" "final long seq = role == null ? rec.roleSeq : ++rec.roleSeq;" "final long seq = rec.roleSeq;" "207")
+      (vec "host" (stale-exit)
+           "applyChromeRole(id, rec, chrome ? TextMeasureCache.chromeRoleId(text) : 0, text, null);" "212")
+      (vec "host" "if (rec.roleSeq != seq) return false;" "" "207")
+      (vec "host" "if (flush && rec.roleSeq == seq)" "if (flush)" "206")
+      (vec "host" "(tr & 2) != 0 && rec.roleSeq == seq" "(tr & 2) != 0" "201")
+      (vec "host" (cat (put-record) "\n        " (drop-tint)) (put-record) "202")
+      (vec "chrome" "(owner != null && owner.roleSeq != seq)" "false" "208")
+      (vec "host" "viewToNode, null, clear, rec, seq);" "viewToNode, null, clear, null, seq);" "208")
+      (vec "chrome" "visited, 1, rec, rec.roleSeq);" "visited, 1, null, 0L);" "209")
+      (vec "host" (preflight) (cat (early-stamp) (preflight)) "210")
+      (vec "host" (clear-plan) (cat (early-stamp) (clear-plan)) "210")
+      (vec "host" (clear-plan) (cat (role-write) "\n        " (clear-plan)) "211")
+      (vec "host" (cat (role-write) "\n        " (clear-walk))
+           (cat (clear-walk) "\n        if (role != null && rec.roleSeq == seq) rec.a11yRole = role;") "211")))
+)
