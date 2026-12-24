@@ -768,10 +768,10 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       `med/min <= 1.018`), `geo` (`5/5 #1`, CPU 54, 7r, `2.15x` suite geomean: `hull` `2.63` [`8.16x` C /
       `9.18x` Rust], `pip` `52.25` [`2.73x` C / `3.12x` Rust], `wkb` `6.92` [`1.56x` C / `1.93x` Rust],
       `delaunay` `18.88` [`1.16x` Rust / `1.22x` C], `rtree` `27.17 ms` [`1.14x` C / `1.47x` Rust], all 29
-      arms `med/min <= 1.084`), `bzip2_xz` (`4/4 #1`, CPU 14, 7r, `1.80x` [`1.796x`] suite geomean vs system CLIs:
-      `bzip2_enc` `97.62` [`2.11x` CLI `205.93`], `bzip2_dec` `25.70` [`1.99x` CLI `51.23` / `2.29x` Go
-      `58.77`], `xz_enc` `13.19` [`2.10x` CLI `27.67`, smaller `29,548` vs `29,988 B`], `xz_dec` `11.02 ms`
-      [`1.18x` CLI `12.99`], all 13 arms `med/min <= 1.150`), `interp_rbf` (`3/3 #1`, CPU 54, 7r, `1.53x`
+      arms `med/min <= 1.084`), `bzip2_xz` (`4/4 #1`, CPU 132, 7r, `1.95x` [`1.950x`] suite geomean vs system CLIs:
+      `bzip2_enc` `87.85` [`2.18x` CLI `191.47`], `bzip2_dec` `21.43` [`2.20x` CLI `47.23` / `2.54x` Go
+      `54.50`], `xz_enc` `10.50` [`2.20x` CLI `23.12`, smaller `29,548` vs `29,988 B`], `xz_dec` `8.32 ms`
+      [`1.37x` CLI `11.38`], all 13 arms `med/min <= 1.135`), `interp_rbf` (`3/3 #1`, CPU 54, 7r, `1.53x`
       suite geomean: `spline` `2.12` [`1.06x` C / `1.14x` Rust], `bicubic` `7.03` [`2.04x` C / `2.21x`
       Rust], `rbf` `49.75 ms` [`1.65x` C / `1.93x` Rust], all 18 arms `med/min <= 1.092`), `combust_cea`
       (`2/2 #1`, CPU 38, 7r, `6.03x` suite geomean: `w0` `6.07` [`1.32x` Rust / `1.91x` C], `w1` `3.06 ms`
@@ -845,9 +845,9 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       [`4.56x` C / `6.14x` Rust], all 18 arms `med/min <= 1.050`), `plasma_mhd` (`3/3 #1`, CPU 22, `3.22x`
       suite geomean: `brio` `2.46` [`4.54x` Rust / `5.52x` C], `vay` `8.57` [`4.03x` C / `4.17x` Rust],
       `disp` `1.72 ms` [`1.82x` C / `2.15x` Rust], all 18 arms `med/min <= 1.031`), `textfmt` (`4/4 #1`, CPU
-      14, 7 reps, C sanitizer runtime unavailable on host [skipped], `1.40x` wall / `1.95x` op suite geomean:
-      `yaml` `7.45` [`1.41x` C wall / `1.74x` op], `toml` `7.46` [`1.57x` C wall / `2.11x` op], `xml` `8.86`
-      [`1.34x` C wall / `1.78x` op], `markdown` `6.47 ms` [`1.27x` Rust wall / `2.21x` op]), `pelec_motor`
+      130, 9 reps, C sanitizer runtime unavailable on host [skipped], `1.58x` wall / `1.77x` op suite geomean:
+      `yaml` `5.70` [`1.25x` C wall / `1.56x` op], `toml` `4.44` [`1.95x` C wall / `2.12x` op], `xml` `5.07`
+      [`1.69x` C wall / `1.69x` op], `markdown` `4.15 ms` [`1.51x` C wall / `1.74x` op]), `pelec_motor`
       (`3/3 #1`, CPU 66, `3.43x` suite geomean: converter `25.06` [`4.73x` Rust / `5.90x` C], inverter
       `2.63` [`1.24x` C / `1.39x` Rust], IPMSM `8.93` [`6.89x` C / `6.97x` Rust], all 18 arms
       `med/min <= 1.065`), `nurbs` (`3/3 #1`, CPU 66, `2.41x` suite geomean: `surface_grid` `5.49` [`1.69x`
