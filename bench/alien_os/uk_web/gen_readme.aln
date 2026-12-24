@@ -357,7 +357,7 @@
              (f2 uk1-f2) " ms** (VMM `UK_READY` " (f2 (req-pos! uk1 "uk_boot_ready_ms" "uk-1v-halt-1c/w1"))
              " ms); Linux `c-1` " (f2 c1-f2) " ms, `go-4` (4-core reference) " (f2 g4-f2)
              " ms, `alienweb-1` " (f2 al1-f2) " ms, `node-4` (4-core reference) " (f2 n4-f2) " ms.")
-        (cat "- **Prefault counterfactual ablation (`--prefault 1` vs `--prefault 0`):** enabling zero-preserving host-touch (`MADV_POPULATE_WRITE`) + `KVM_PRE_FAULT_MEMORY` cut `aw-1v-halt-1c` cold `first200_ms` from "
+        (cat "- **Prefault counterfactual ablation (`--prefault 1` vs `--prefault 0`):** enabling zero-preserving host-touch (`MADV_POPULATE_WRITE`) + `KVM_PRE_FAULT_MEMORY` (with post-ready lazy 64 KiB heap backfill in both halt and poll modes) cut `aw-1v-halt-1c` cold `first200_ms` from "
              (f2 np1-f2) " ms to **" (f2 aw1-f2) " ms** on W1 ("
              (ratio-s np1-f2 aw1-f2) " faster; VMM `UK_READY` "
              (f2 (req-pos! np1 "uk_boot_ready_ms" "aw-1v-halt-1c-nopf/w1")) " ms -> "
@@ -367,7 +367,7 @@
         (cat "- **1-vCPU AlienWeb-on-AlienOS boot phase breakdown (W1 median, from VMM `main`):** "
              "`KVM_CREATE_VM` + memory slot " (f2 (req-nonneg! aw1 "uk_boot_kvm_vm_ms" "aw-1v-halt-1c/w1")) " ms, `KVM_CREATE_VCPU` "
              (f2 (req-nonneg! aw1 "uk_boot_vcpu_created_ms" "aw-1v-halt-1c/w1")) " ms, parallel `prefault` "
-             (f2 (req-nonneg! aw1 "uk_boot_prefault_ms" "aw-1v-halt-1c/w1")) " ms, `uk_main` prologue (entry stamp to boot-parameter reads; the shared router and KV table are built after readiness) "
+             (f2 (req-nonneg! aw1 "uk_boot_prefault_ms" "aw-1v-halt-1c/w1")) " ms, `uk_main` prologue (entry stamp to boot-parameter reads; router and KV table init complete before `aos-ready`, reported as `guest_app_init_us` in `UK_BOOT`) "
              (f2 (req-nonneg! aw1 "uk_boot_guest_kv_ms" "aw-1v-halt-1c/w1")) " ms, virtio-net bring-up "
              (f2 (req-nonneg! aw1 "uk_boot_guest_vnet_ms" "aw-1v-halt-1c/w1")) " ms, ARP/ready "
              (f2 (req-nonneg! aw1 "uk_boot_guest_net_ms" "aw-1v-halt-1c/w1")) " ms (total VMM ready "
