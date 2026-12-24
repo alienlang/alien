@@ -1,0 +1,121 @@
+;;; tests/stdlib/codec/archive_wasm32_test.aln -- Wasm32 --wasm-compact --wasm-no-tail-call gate for compress.archive.
+(import compress.archive :as arc)
+(import compress.tar_num :as tn)
+(import internal_util :only (u64->fx))
+(import result :as res)
+
+;; Builds n distinct regular file entries to prove O(1) Wasm32 stack safety across tar-pack & tar-unpack.
+(def- mk-many ((i i64) (n i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx>= i n) (reverse acc)
+    (let ((p (if (fx= (fxand i 31) 0)
+               (cat "long-dir/long-dir/long-dir/long-dir/long-dir/long-dir/long-dir/long-dir/long-dir/long-dir/f-" (str i) ".bin")
+               (cat "d/part-" (str i) ".bin"))))
+      (mk-many (fx+ i 1) n (cons (arc/archive-file p "wasm32-payload-0123456789") acc)))))
+
+;; Verifies single-file roundtrip for every filename length in lo..hi inclusive (sum-u8-name32 & tar-scan-fast-name).
+(def- check-lens ((lo i64) (hi i64)) -> bool
+  (if (fx> lo hi) t
+    (let ((nm (sub "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0" 0 lo)))
+      (match (arc/tar-pack (list (arc/archive-file nm "x")))
+        ((res/Err _) nil)
+        ((res/Ok raw)
+         (match (arc/tar-unpack raw)
+           ((res/Ok xs)
+            (if (and (fx= (len xs) 1) (equal (arc/archiveentry-path (car xs)) nm))
+              (check-lens (fx+ lo 1) hi) nil))
+           ((res/Err _) nil)))))))
+
+;; Mirrors archive.aln 52-bit golden-ratio hash mix to build deterministic rehash-fallback archives under Wasm32.
+(def- w-hash-mix ((h i64) (w int)) -> i64
+  (let ((x (u64* (u64+ (u64 h) w) (u64 11400714819323198485))))
+    (u64->fx (u64-and (u64-xor x (u64-shr x 31)) 4503599627370495))))
+
+;; Packs short string bytes s[0..i] into a little-endian fixnum for < 8-byte names.
+(def- w-hash-small ((s str) (i i64) (acc i64)) -> i64
+  (if (fx< i 0) acc (w-hash-small s (fx- i 1) (fxor (fxshl acc 8) (byte s i)))))
+
+;; Mirrors archive.aln tar-hash-str for short names (1..7 B).
+(def- w-hash-short ((s str) (seed i64)) -> i64
+  (let ((n (len s))) (w-hash-mix (w-hash-mix seed (u64 (w-hash-small s (fx- n 1) 0))) (u64 n))))
+
+;; Collects need distinct short regular-file entries "<pfx><i>" hashing to bucket bkt mod (mask+1).
+(def- w-bucket-ents ((pfx str) (i i64) (need i64) (seed i64) (mask i64) (bkt i64) (acc (list arc/ArchiveEntry)))
+  -> (list arc/ArchiveEntry)
+  (if (fx<= need 0) (reverse acc)
+    (let ((nm (cat pfx (str i))))
+      (if (and (fx< (len nm) 8) (fx= (fxand (w-hash-short nm seed) mask) bkt))
+        (w-bucket-ents pfx (fx+ i 1) (fx- need 1) seed mask bkt (cons (arc/archive-file nm "") acc))
+        (w-bucket-ents pfx (fx+ i 1) need seed mask bkt acc)))))
+
+;; Verifies 1st re-salt -> 2nd fallback (src[2] odd) -> plain USTAR tf=48 "boom.txt" and duplicate detection under Wasm32.
+(def- check-rehash-fallback () -> bool
+  (match (arc/tar-pack (list (arc/archive-file "z0.txt" "")))
+    ((res/Err _) nil)
+    ((res/Ok h0)
+     (let* ((seed-of (lambda ((n-ents i64))
+                       (let ((n (fx+ (fx* n-ents 512) 1024)))
+                         (fxand (w-hash-mix (w-hash-mix (w-hash-mix (fxand n 2147483647) (bytes-u64-at h0 0))
+                                                        (bytes-u64-at h0 124))
+                                            (bytes-u64-at h0 148))
+                                4503599627370494))))
+            (mk (lambda ((extra (list arc/ArchiveEntry)))
+                  (let* ((s1 (seed-of (fx+ 68 (length extra))))
+                         (b1 (fxand (fx+ (w-hash-short "z0.txt" s1) 64) 127))
+                         (c1 (w-bucket-ents "a" 0 33 s1 127 b1 nil))
+                         (sec (tn/tar-secret-seed (fxor s1 33)))
+                         (c2 (w-bucket-ents "b" 0 33 sec 511 0 nil)))
+                    (arc/tar-pack (cons (arc/archive-file "z0.txt" "")
+                                        (append c1 (append c2 (cons (arc/archive-file "boom.txt" "") extra))))))))
+            (ok-post
+              (match (mk nil)
+                ((res/Err _) nil)
+                ((res/Ok raw)
+                 (match (arc/tar-unpack raw)
+                   ((res/Ok xs) (and (fx= (length xs) 68) (equal (arc/archiveentry-path (nth 67 xs)) "boom.txt")))
+                   ((res/Err _) nil)))))
+            (ok-dup
+              (match (mk (list (arc/archive-file "boom.txt" "")))
+                ((res/Err _) nil)
+                ((res/Ok raw)
+                 (match (arc/tar-unpack raw)
+                   ((res/Err m) (fx>= (string-find m "duplicate path" 0) 0))
+                   ((res/Ok _) nil))))))
+       (and ok-post ok-dup)))))
+
+;; Verifies 1500-entry O(1)-stack TAR roundtrip, PAX/USTAR-prefix/UTF-8, rehash fallback, dup/path checks, and ZIP roundtrip.
+(def main () -> i64 !io
+  (let* ((es (mk-many 0 1500 nil))
+         (ok-many
+           (match (arc/tar-pack es)
+             ((res/Err _) nil)
+             ((res/Ok raw)
+              (match (arc/tar-unpack raw)
+                ((res/Ok out) (fx= (len out) 1500))
+                ((res/Err _) nil)))))
+         (dup-ok
+           (match (arc/tar-pack (list (arc/archive-file "dup.txt" "1") (arc/archive-file "dup.txt" "2")))
+             ((res/Err _) nil)
+             ((res/Ok raw)
+              (match (arc/tar-unpack raw)
+                ((res/Err m) (fx>= (string-find m "duplicate path" 0) 0))
+                ((res/Ok _) nil)))))
+         (meta-es (list (arc/archive-dir-meta "sub" 493 1700000000)
+                        (arc/archive-file-meta (cat "sub/caf" (bytes-byte 195) (bytes-byte 169) ".txt") "hi" 420 -42)))
+         (meta-ok
+           (match (arc/tar-pack meta-es)
+             ((res/Err _) nil)
+             ((res/Ok raw)
+              (match (arc/tar-unpack raw)
+                ((res/Ok out) (fx= (len out) 2))
+                ((res/Err _) nil)))))
+         (zip-ok
+           (match (arc/zip-pack (list (arc/archive-file "z.txt" "zip-data")))
+             ((res/Err _) nil)
+             ((res/Ok raw)
+              (match (arc/zip-unpack raw)
+                ((res/Ok out) (and (fx= (len out) 1) (equal (arc/archiveentry-data (car out)) "zip-data")))
+                ((res/Err _) nil)))))
+         (all-ok (and ok-many dup-ok meta-ok zip-ok (check-lens 1 34) (check-rehash-fallback)
+                      (not (arc/archive-safe-path? "../escape"))
+                      (not (arc/archive-safe-path? "a//b")))))
+    (if all-ok (progn (print "ARCHIVE_WASM32_OK") 0) (progn (print "ARCHIVE_WASM32_FAIL") 1))))
