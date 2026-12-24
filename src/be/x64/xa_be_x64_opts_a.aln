@@ -1069,7 +1069,7 @@
                  (t nil))))
             (15
              (let ((r (nth 1 ins)))
-               (if (and (fx= (fxand l0 (fxshl 1 r)) 0)
+               (if (and (fx= (fxand l0 (fxshl 1 r)) 0) (not (xa-fs-s3-nofold-lbl-p (nth 2 ins)))
                         (or (and (fx= o0-op 2) (fx= (nth 2 o0) r) (fx= (nth 3 o0) 0))
                             (and (fx= o0-op 3) (fx= (nth 1 o0) r) (fx= (nth 2 o0) 0) (not (fx= (nth 3 o0) r))
                                  (not (fx= (nth 3 o0) 11)) (fx= (fxand l0 2048) 0))))

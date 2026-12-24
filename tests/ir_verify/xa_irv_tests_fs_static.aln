@@ -1,0 +1,621 @@
+;;; tests/ir_verify/xa_irv_tests_fs_static.aln -- Typed Alien-S static-storage audit self-test suite (`alien-ir-verify
+;;; --self-test`): sdata-table row validation, bounds/alignment/atomic proofs, escape and laundering bans, frame-slot
+;;; aliasing, interprocedural context calls (regular and tail), stack-passed slice arguments, ISR transitivity, and
+;;; positive loop/slice-sub/atomic shapes, each as a positive/negative kill-case pair on x86-64 and AArch64 MIR dumps.
+;;; Case dump texts spell double quotes as `'` (see xav-sd-q).
+
+;; Dump text `s` with every `'` replaced by a double quote.
+(def- xav-sd-q ((s str)) -> str (bytes-concat (xav-sd-q-loop s 0 0 (len s) nil)))
+;; Collect the chunks of `s` between quote marks (reversed into order at the end).
+(def- xav-sd-q-loop ((s str) (start i64) (i i64) (n i64) (acc list)) -> list
+  (cond
+    ((fx>= i n) (reverse (cons (sub s start n) acc)))
+    ((fx= (at s i) 39) (xav-sd-q-loop s (fx+ i 1) (fx+ i 1) n (cons (bytes-byte 34) (cons (sub s start i) acc))))
+    (t (xav-sd-q-loop s start (fx+ i 1) n acc))))
+
+;; Parse one dump text and run the static audit, returning the error string ("" on success).
+(def- xav-sd-run ((txt str) (sdf vec)) -> str
+  (let ((pr (try-parse-lisp txt)))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1))))
+      "parse error"
+      (cdr (xav-sd-audit (car (at pr 1)) sdf)))))
+
+;; x86-64 module dump of `fns` = `((name mode body) ...)` with sdata-table rows `rs`.
+(def- xav-sd-xm ((fns list) (rs str)) -> str
+  (xav-sd-q (cat "(xa-air-mir-dump 'x64-alien-s' nil nil (" (xav-sd-xm-fns fns "") ") (sdata-table " rs "))")))
+;; Serialize x86-64 function entries.
+(def- xav-sd-xm-fns ((fns list) (acc str)) -> str
+  (if (null fns) acc
+    (let ((f (car fns)))
+      (xav-sd-xm-fns (cdr fns) (cat acc " ('xfn:" (nth 0 f) "' 0 0 " (nth 1 f) " ((0 'xfn:" (nth 0 f) "') " (nth 2 f) ") nil)")))))
+
+;; AArch64 module dump of `fns` with rows `rs`.
+(def- xav-sd-am ((fns list) (rs str)) -> str
+  (xav-sd-q (cat "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil (" (xav-sd-am-fns fns "") ") (sdata-table " rs "))")))
+;; Serialize AArch64 function entries.
+(def- xav-sd-am-fns ((fns list) (acc str)) -> str
+  (if (null fns) acc
+    (let ((f (car fns)))
+      (xav-sd-am-fns (cdr fns) (cat acc " ('" (nth 0 f) "' 0 0 " (nth 1 f) " ((lbl '" (nth 0 f) "') " (nth 2 f) ") nil)")))))
+
+;; Single-function x86-64 dump (`f`).
+(def- xav-sd-x1 ((b str) (rs str)) -> str (xav-sd-xm (list (list "f" "t" b)) rs))
+;; Single-function AArch64 dump (`f`).
+(def- xav-sd-a1 ((b str) (rs str)) -> str (xav-sd-am (list (list "f" "t" b)) rs))
+
+;; sdata-table rows used by the cases: `c` i64 word, `a` :atomic i64, `u` :atomic u32, `b` 16-byte buffer, `p` 64-byte
+;; buffer aligned 64, `t` :tls word.
+(def- xav-sd-rc () -> str "('xsd_c' '.bss' 8 8 (i64 rw zero (off 0) (sym 'c')))")
+;; Atomic i64 row.
+(def- xav-sd-ra () -> str "('xsd_a' '.bss' 8 8 (i64 rw zero atomic (off 0) (sym 'a')))")
+;; Atomic u32 row.
+(def- xav-sd-ru () -> str "('xsd_u' '.bss' 4 4 (u32 rw zero atomic (off 0) (sym 'u')))")
+;; 16-byte buffer row.
+(def- xav-sd-rb () -> str "('xsd_b' '.bss' 16 16 (buf rw zero (off 0) (sym 'b')))")
+;; 64-byte buffer row.
+(def- xav-sd-rp () -> str "('xsd_p' '.bss' 64 64 (buf rw zero (off 0) (sym 'p')))")
+;; 64-byte buffer row named `b`.
+(def- xav-sd-rb64 () -> str "('xsd_b' '.bss' 64 64 (buf rw zero (off 0) (sym 'b')))")
+;; TLS row.
+(def- xav-sd-rt () -> str "('xsd_t' '.tbss' 8 8 (i64 rw zero tls (off 0) (sym 't')))")
+
+;; Capability vectors: freestanding with/without --allow-static-mut, hosted TLS, Android API 28/29.
+(def- xav-sd-ok () -> vec (vec t t nil "x86-64-none" t nil nil nil))
+;; Freestanding without --allow-static-mut.
+(def- xav-sd-no () -> vec (vec t nil nil "x86-64-none" t nil nil nil))
+
+;; Row-table, label-binding, capability, and TLS cases.
+(def- xav-sd-cases-rows () -> list
+  (let ((ok (xav-sd-ok)) (c (xav-sd-rc)) (b (xav-sd-rb)) (tr (xav-sd-rt))
+        (tls (vec t t t "x86_64-linux" nil nil nil nil))
+        (and28 (vec t t t "aarch64-linux-android" nil 28 nil nil))
+        (and29 (vec t t t "aarch64-linux-android" nil 29 nil nil)))
+    (list
+      (list "sd-x64-nomut" (xav-sd-x1 "(15 3 'xsd_c') (2 0 3 0) (21)" c) (xav-sd-no) "--allow-static-mut")
+      (list "sd-x64-unknown" (xav-sd-x1 "(15 3 'xsd_d') (21)" c) ok "unknown or undeclared")
+      (list "sd-x64-forged-no-table" (xav-sd-q "(xa-air-mir-dump 'x64-alien-s' nil nil (('xfn:f' 0 0 t ((0 'xfn:f') (15 3 'xsd_c') (21)) nil)))") ok "unknown or undeclared")
+      (list "sd-x64-misuse" (xav-sd-x1 "(16 0 'xsd_c') (21)" c) ok "outside lea-rip")
+      (list "sd-exec-sec" (xav-sd-x1 "(21)" "('xsd_c' '.text.x' 8 8 (buf rw zero (off 0) (sym 'c')))") ok "not allowlisted")
+      (list "sd-relro-sec" (xav-sd-x1 "(21)" "('xsd_c' '.data.rel.ro.x' 8 8 (data rw (off 0) (sym 'c')))") ok "not allowlisted")
+      (list "sd-preinit-sec" (xav-sd-x1 "(21)" "('xsd_c' '.preinit_array' 8 8 (data rw (off 0) (sym 'c')))") ok "not allowlisted")
+      (list "sd-ro-row" (xav-sd-x1 "(21)" "('xsd_c' '.rodata' 8 8 (buf zero (off 0) (sym 'c')))") ok "must be rw")
+      (list "sd-misaligned-row" (xav-sd-x1 "(21)" (cat c " ('xsd_d' '.bss' 8 8 (i64 rw zero (off 4) (sym 'd')))")) ok "alignment")
+      (list "sd-overlap" (xav-sd-x1 "(21)" (cat b " ('xsd_d' '.bss' 8 8 (i64 rw zero (off 8) (sym 'd')))")) ok "overlap")
+      (list "sd-noncontig" (xav-sd-x1 "(21)" (cat c " ('xsd_e' '.data' 8 8 (i64 rw (off 0) (sym 'e'))) ('xsd_d' '.bss' 8 8 (i64 rw zero (off 8) (sym 'd')))")) ok "not contiguous")
+      (list "sd-tls-gate" (xav-sd-x1 "(21)" tr) ok "TLS static")
+      (list "sd-tls-ok" (xav-sd-x1 "(15 3 'xsd_t') (2 0 3 0) (21)" tr) tls "")
+      (list "sd-tls-android-28" (xav-sd-a1 "(adr-lbl 19 'xsd_t') (ldr-x 0 19 0) (ret)" tr) and28 "--android-api 29")
+      (list "sd-tls-android-29" (xav-sd-a1 "(adr-lbl 19 'xsd_t') (ldr-x 0 19 0) (ret)" tr) and29 "")
+      (list "sd-tls-model" (xav-sd-x1 "(21)" c) (vec t t nil "x86-64-none" t nil "initial-exec" nil) "local-exec"))))
+
+;; Bounds, arithmetic, escape, and basic call cases.
+(def- xav-sd-cases-basic () -> list
+  (let ((ok (xav-sd-ok)) (c (xav-sd-rc)) (b (xav-sd-rb)) (a (xav-sd-ra)))
+    (list
+      (list "sd-x64-ok" (xav-sd-x1 "(15 3 'xsd_c') (2 0 3 0) (21)" c) ok "")
+      (list "sd-x64-oob" (xav-sd-x1 "(15 3 'xsd_c') (2 0 3 8) (21)" c) ok "provably inside [0, ")
+      (list "sd-x64-oob-lea" (xav-sd-x1 "(15 3 'xsd_c') (14 2 3 4) (2 0 2 0) (21)" c) ok "provably inside [0, ")
+      (list "sd-label-reset" (xav-sd-x1 "(15 3 'xsd_c') (14 2 3 4096) (0 7) (3 2 0 1) (21)" c) ok "provably inside [0, ")
+      (list "sd-alu-add" (xav-sd-x1 "(15 3 'xsd_c') (4 2 4096) (23 3 2) (3 3 0 1) (21)" c) ok "provably inside [0, ")
+      (list "sd-alu-or" (xav-sd-x1 "(15 3 'xsd_c') (25 3 2) (3 3 0 1) (21)" c) ok "unknown row or offset")
+      (list "sd-sib-const" (xav-sd-x1 "(15 3 'xsd_c') (4 2 4096) (41 3 2 1) (21)" c) ok "provably inside [0, ")
+      (list "sd-sib-runtime" (xav-sd-x1 "(15 3 'xsd_c') (41 3 7 1) (21)" c) ok "provably inside [0, ")
+      (list "sd-sib-checked" (xav-sd-x1 "(15 3 'xsd_b') (10 7 16) (5 'ae' 'rt_prim_oob') (40 0 3 7) (21)" b) ok "")
+      (list "sd-loop" (xav-sd-x1 "(15 3 'xsd_b') (163 6 6) (8 7) (0 8) (41 3 6 1) (11 6 1) (0 7) (10 6 16) (6 'l' 8) (21)" b) ok "")
+      (list "sd-loop-oob" (xav-sd-x1 "(15 3 'xsd_b') (163 6 6) (8 7) (0 8) (41 3 6 1) (11 6 1) (0 7) (10 6 17) (6 'l' 8) (21)" b) ok "provably inside [0, ")
+      (list "sd-wrap" (xav-sd-x1 "(15 3 'xsd_c') (4 2 9223372036854775807) (23 3 2) (11 3 9) (2 0 3 0) (21)" c) ok "unknown row or offset")
+      (list "sd-escape" (xav-sd-x1 "(15 3 'xsd_c') (3 7 0 3) (21)" c) ok "escapes")
+      (list "sd-atomic-plain-word" (xav-sd-x1 "(15 3 'xsd_c') (4 0 1) (72 3 0 0) (21)" c) ok "requires an :atomic static word")
+      (list "sd-atomic-ok" (xav-sd-x1 "(15 3 'xsd_a') (4 0 1) (72 3 0 0) (21)" a) ok "")
+      (list "sd-x64-misaligned-atomic" (xav-sd-x1 "(15 3 'xsd_b') (4 0 1) (72 3 4 0) (21)" b) ok "naturally aligned")
+      (list "sd-a64-plain-on-atomic" (xav-sd-a1 "(adr-lbl 19 'xsd_a') (ldr-x 0 19 0) (ret)" a) ok "plain access to :atomic")
+      (list "sd-a64-ok" (xav-sd-a1 "(adr-lbl 19 'xsd_c') (ldr-x 0 19 0) (ret)" c) ok "")
+      (list "sd-a64-oob" (xav-sd-a1 "(adr-lbl 19 'xsd_c') (add-i 2 19 8) (str-x 0 2 0) (ret)" c) ok "provably inside [0, ")
+      (list "sd-a64-regidx" (xav-sd-a1 "(adr-lbl 19 'xsd_c') (str-rb 0 19 2 0) (ret)" c) ok "provably inside [0, ")
+      (list "sd-a64-ldp-q" (xav-sd-a1 "(adr-lbl 19 'xsd_b') (ldp-q-off 0 2 19 1) (ret)" b) ok "provably inside [0, ")
+      (list "sd-a64-checked" (xav-sd-a1 "(adr-lbl 19 'xsd_b') (cmp-i 0 15) (bcond 'hi' 'rt_prim_oob') (ldr-rb 0 19 0 0) (ret)" b) ok "")
+      (list "sd-a64-misuse" (xav-sd-a1 "(adr-ldr-x 0 'xsd_c') (ret)" c) ok "outside lea-rip")
+      (list "sd-indirect-jump" (xav-sd-x1 "(15 3 'xsd_c') (60 0)" c) ok "indirect jump"))))
+
+;; A compare fact dies when either compared register is overwritten (mov, lea, load, ALU), on both ISAs.
+(def- xav-sd-cases-cmp () -> list
+  (let ((ok (xav-sd-ok)) (p (xav-sd-rp)))
+    (list
+      (list "sd-cmp-pos" (xav-sd-x1 "(15 3 'xsd_p') (10 7 64) (5 'ae' 'rt_prim_oob') (40 0 3 7) (21)" p) ok "")
+      (list "sd-cmp-kill-mov" (xav-sd-x1 "(15 3 'xsd_p') (10 7 64) (1 7 6) (5 'ae' 'rt_prim_oob') (40 0 3 7) (21)" p) ok "provably inside [0, ")
+      (list "sd-cmp-kill-lea" (xav-sd-x1 "(15 3 'xsd_p') (10 7 64) (14 7 6 0) (5 'ae' 'rt_prim_oob') (40 0 3 7) (21)" p) ok "provably inside [0, ")
+      (list "sd-cmp-kill-load" (xav-sd-x1 "(15 3 'xsd_p') (10 7 64) (2 7 6 0) (5 'ae' 'rt_prim_oob') (40 0 3 7) (21)" p) ok "provably inside [0, ")
+      (list "sd-cmp-kill-right" (xav-sd-x1 "(15 3 'xsd_p') (4 6 4096) (22 7 6) (4 6 64) (5 'ae' 'rt_prim_oob') (40 0 3 7) (21)" p) ok "provably inside [0, ")
+      (list "sd-cmp-right-pos" (xav-sd-x1 "(15 3 'xsd_p') (4 6 64) (22 7 6) (5 'ae' 'rt_prim_oob') (40 0 3 7) (21)" p) ok "")
+      (list "sd-a64-cmp-pos" (xav-sd-a1 "(adr-lbl 19 'xsd_p') (cmp-i 0 64) (bcond 'hs' 'rt_prim_oob') (ldr-rb 2 19 0 0) (ret)" p) ok "")
+      (list "sd-a64-cmp-kill-mov" (xav-sd-a1 "(adr-lbl 19 'xsd_p') (cmp-i 0 64) (mov-rr 0 1) (bcond 'hs' 'rt_prim_oob') (ldr-rb 2 19 0 0) (ret)" p) ok "provably inside [0, ")
+      (list "sd-cmp-kill-alu" (xav-sd-x1 "(15 3 'xsd_p') (4 6 4160) (22 7 6) (12 6 4096) (5 'ae' 'rt_prim_oob') (40 0 3 7) (21)" p) ok "provably inside [0, ")
+      (list "sd-a64-cmp-kill-alu" (xav-sd-a1 "(adr-lbl 19 'xsd_p') (movz 1 4160 0) (cmp-r 0 1) (sub-i 1 1 4096) (bcond 'hs' 'rt_prim_oob') (ldr-rb 2 19 0 0) (ret)" p) ok "provably inside [0, ")
+      (list "sd-a64-cmp-reg-pos" (xav-sd-a1 "(adr-lbl 19 'xsd_p') (movz 1 64 0) (cmp-r 0 1) (bcond 'hs' 'rt_prim_oob') (ldr-rb 2 19 0 0) (ret)" p) ok ""))))
+
+;; Interprocedural calls: laundering helpers, tail calls, every caller-saved register at a return, transitive
+;; `(attrs isr)` targets, unchecked callees, unknown/indirect callees, and call-graph cycles.
+(def- xav-sd-cases-call () -> list
+  (let ((ok (xav-sd-ok)) (c (xav-sd-rc)) (b (xav-sd-rb))
+        (g (list "g" "t" "(1 0 6) (2 1 7 0) (21)"))
+        (id (list "id" "t" "(1 0 7) (1 2 6) (21)"))
+        (gu (list "gu" "t" "(41 7 2 6) (21)"))
+        (h (list "h" "isr" "(38 0 7 0) (1 2 6) (21)"))
+        (mid (list "mid" "t" "(9 'xfn:h') (21)")))
+    (list
+      (list "sd-call-len" (xav-sd-xm (list g (list "f" "t" "(15 7 'xsd_c') (4 6 16) (9 'xfn:g') (163 7 7) (21)")) c) ok "slice argument length")
+      (list "sd-call-ok" (xav-sd-xm (list g (list "f" "t" "(15 7 'xsd_c') (4 6 8) (9 'xfn:g') (163 7 7) (21)")) c) ok "")
+      (list "sd-call-dead-arg" (xav-sd-xm (list g (list "f" "t" "(15 2 'xsd_c') (4 6 8) (9 'xfn:g') (2 0 2 0) (163 2 2) (21)")) c) ok "")
+      (list "sd-callee-leak" (xav-sd-xm (list (list "g2" "t" "(15 10 'xsd_c') (4 0 0) (21)") (list "f" "t" "(9 'xfn:g2') (3 10 4096 7) (4 0 0) (21)")) c) ok "caller-saved register 10")
+      (list "sd-unknown-callee" (xav-sd-x1 "(15 7 'xsd_c') (4 6 8) (9 'xfn:ext') (163 7 7) (21)" c) ok "unknown or indirect callee")
+      (list "sd-unknown-callee-pos" (xav-sd-x1 "(15 3 'xsd_c') (9 'xfn:ext') (2 0 3 0) (21)" c) ok "")
+      (list "sd-indirect-call" (xav-sd-x1 "(15 3 'xsd_c') (59 3) (21)" c) ok "indirect call through")
+      (list "sd-launder-oob" (xav-sd-xm (list id (list "f" "t" "(15 7 'xsd_b') (4 6 16) (9 'xfn:id') (3 0 4096 6) (163 7 7) (4 0 0) (21)")) b) ok "provably inside [0, ")
+      (list "sd-launder-ret" (xav-sd-xm (list id (list "f" "t" "(15 7 'xsd_b') (4 6 16) (9 'xfn:id') (163 7 7) (21)")) b) ok "caller-saved register 0")
+      (list "sd-launder-pos" (xav-sd-xm (list (list "id2" "t" "(4 0 0) (21)") (list "f" "t" "(15 7 'xsd_b') (4 6 16) (9 'xfn:id2') (163 7 7) (21)")) b) ok "")
+      (list "sd-a64-launder-oob" (xav-sd-am (list (list "id" "t" "(add-i 0 0 0) (add-i 2 1 0) (ret)")
+                                                  (list "f" "t" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 'xsd_b') (movz 1 16 0) (bl 'id') (movz 2 1 0) (str-x 2 0 4096) (movz 0 0 0) (ldp-post 29 30 31 2) (ret)")) b)
+            ok "provably inside [0, ")
+      (list "sd-tail-oob" (xav-sd-xm (list gu (list "f" "t" "(15 7 'xsd_b') (4 6 16) (4 2 1000) (7 'xfn:gu')")) b) ok "provably inside [0, ")
+      (list "sd-tail-leak" (xav-sd-xm (list (list "h0" "t" "(4 0 0) (21)") (list "f" "t" "(15 7 'xsd_b') (4 6 16) (7 'xfn:h0')")) b) ok "caller-saved register 7")
+      (list "sd-tail-pos" (xav-sd-xm (list (list "h2" "t" "(38 0 7 15) (1 2 6) (163 7 7) (21)") (list "f" "t" "(15 7 'xsd_b') (4 6 16) (7 'xfn:h2')")) b) ok "")
+      (list "sd-tail-unknown" (xav-sd-x1 "(15 7 'xsd_b') (7 'xfn:ext')" b) ok "unknown or indirect callee")
+      (list "sd-a64-tail-oob" (xav-sd-am (list (list "gu" "t" "(str-rb 1 0 2 0) (ret)") (list "f" "t" "(adr-lbl 0 'xsd_b') (movz 1 16 0) (movz 2 1000 0) (b 'gu')")) b) ok "provably inside [0, ")
+      (list "sd-ret-rdx" (xav-sd-x1 "(15 2 'xsd_c') (2 0 2 0) (21)" c) ok "caller-saved register 2")
+      (list "sd-ret-r11" (xav-sd-x1 "(15 11 'xsd_c') (4 0 0) (21)" c) ok "caller-saved register 11")
+      (list "sd-ret-escape" (xav-sd-x1 "(15 0 'xsd_c') (21)" c) ok "caller-saved register 0")
+      (list "sd-ret-scrubbed" (xav-sd-x1 "(15 2 'xsd_c') (2 0 2 0) (163 2 2) (21)" c) ok "")
+      (list "sd-a64-ret-x9" (xav-sd-a1 "(adr-lbl 9 'xsd_c') (ldr-x 0 9 0) (ret)" c) ok "caller-saved register 9")
+      (list "sd-a64-ret-scrubbed" (xav-sd-a1 "(adr-lbl 9 'xsd_c') (ldr-x 0 9 0) (movz 9 0 0) (ret)" c) ok "")
+      (list "sd-isr-transitive" (xav-sd-xm (list h mid (list "f" "t" "(15 7 'xsd_b') (4 6 16) (9 'xfn:mid') (163 7 7) (21)")) b) ok "passed to (attrs isr) function")
+      (list "sd-isr-direct" (xav-sd-xm (list h (list "f" "t" "(15 7 'xsd_b') (4 6 16) (9 'xfn:h') (163 7 7) (21)")) b) ok "passed to (attrs isr) function")
+      (list "sd-isr-pos" (xav-sd-xm (list h mid (list "f" "t" "(4 7 0) (9 'xfn:mid') (21)")) b) ok "")
+      (list "sd-isr-calls-normal" (xav-sd-xm (list (list "g3" "t" "(4 0 0) (21)") (list "h" "isr" "(9 'xfn:g3') (21)")) b) ok "(attrs isr) function calls non-ISR function")
+      (list "sd-unchecked-callee" (xav-sd-xm (list (list "gu2" "t" "(1 1 6) (40 0 7 2) (21)") (list "f" "t" "(15 7 'xsd_b') (4 6 16) (4 2 100) (9 'xfn:gu2') (163 7 7) (21)")) b) ok "provably inside [0, ")
+      (list "sd-checked-callee" (xav-sd-xm (list (list "gc" "t" "(22 2 6) (5 'ae' 'rt_prim_oob') (40 0 7 2) (21)") (list "f" "t" "(15 7 'xsd_b') (4 6 16) (9 'xfn:gc') (163 7 7) (21)")) b) ok "")
+      (list "sd-cycle" (xav-sd-xm (list (list "f" "t" "(9 'xfn:g') (21)") (list "g" "t" "(15 3 'xsd_c') (9 'xfn:f') (21)")) c) ok "cyclic"))))
+
+;; Stack-passed and register/stack split slice arguments (x86-64 7th/8th and AArch64 9th/10th words).
+(def- xav-sd-cases-stack () -> list
+  (let ((ok (xav-sd-ok)) (b (xav-sd-rb))
+        (gs (list "gs" "t" "(2 1 4 8) (2 2 4 16) (40 0 1 2 -1) (163 1 1) (21)"))
+        (gsp (list "gsp" "t" "(2 2 4 8) (40 0 9 2 -1) (21)"))
+        (gsa (list "gsa" "t" "(ldr-x 9 31 0) (ldr-x 10 31 8) (sub-i 10 10 1) (ldr-rb 0 9 10 0) (movz 9 0 0) (ret)"))
+        (af (lambda ((n str)) -> str
+              (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (adr-lbl 9 'xsd_b') (str-x 9 31 0) (movz 10 " n " 0) (str-x 10 31 8) "
+                   "(bl 'gsa') (add-i 31 31 16) (movz 9 0 0) (ldp-post 29 30 31 2) (ret)"))))
+    (list
+      (list "sd-stack-forged" (xav-sd-xm (list gs (list "f" "t" "(12 4 16) (15 0 'xsd_b') (3 4 0 0) (4 0 999999) (3 4 8 0) (9 'xfn:gs') (11 4 16) (21)")) b) ok "slice argument length")
+      (list "sd-stack-pos" (xav-sd-xm (list gs (list "f" "t" "(12 4 16) (15 0 'xsd_b') (3 4 0 0) (4 0 16) (3 4 8 0) (9 'xfn:gs') (11 4 16) (21)")) b) ok "")
+      (list "sd-stack-split-pos" (xav-sd-xm (list gsp (list "f" "t" "(15 9 'xsd_b') (12 4 8) (4 0 16) (3 4 0 0) (9 'xfn:gsp') (11 4 8) (163 9 9) (21)")) b) ok "")
+      (list "sd-stack-split-forged" (xav-sd-xm (list gsp (list "f" "t" "(15 9 'xsd_b') (12 4 8) (4 0 4096) (3 4 0 0) (9 'xfn:gsp') (11 4 8) (163 9 9) (21)")) b) ok "slice argument length")
+      (list "sd-a64-stack-forged" (xav-sd-am (list gsa (list "f" "t" (funcall af "4096"))) b) ok "slice argument length")
+      (list "sd-a64-stack-pos" (xav-sd-am (list gsa (list "f" "t" (funcall af "16"))) b) ok ""))))
+
+;; Frame slots keyed by canonical offset: overlapping stores, rbp/rsp moves, cross-base aliases, lea-aliased
+;; writes, push/pop, and frame-address escapes.
+(def- xav-sd-cases-frame () -> list
+  (let ((ok (xav-sd-ok)) (c (xav-sd-rc)) (b (xav-sd-rb)))
+    (list
+      (list "sd-frame-spill-ok" (xav-sd-x1 "(18 5) (1 5 4) (15 3 'xsd_c') (3 5 -16 3) (2 2 5 -16) (2 0 2 0) (163 2 2) (19 5) (21)" c) ok "")
+      (list "sd-frame-spill-oob" (xav-sd-x1 "(18 5) (1 5 4) (15 3 'xsd_c') (3 5 -16 3) (2 2 5 -16) (2 0 2 8) (163 2 2) (19 5) (21)" c) ok "provably inside [0, ")
+      (list "sd-frame-overlap" (xav-sd-x1 "(18 5) (1 5 4) (15 1 'xsd_c') (3 5 -24 1) (142 5 -20 4096) (2 2 5 -24) (2 0 2 0) (163 1 1) (163 2 2) (19 5) (21)" c) ok "unknown row or offset")
+      (list "sd-frame-rbp-move" (xav-sd-x1 "(18 5) (1 5 4) (15 1 'xsd_c') (3 5 -16 1) (12 5 8) (2 2 5 -8) (3 2 4096 0) (163 1 1) (163 2 2) (19 5) (21)" c) ok "provably inside [0, ")
+      (list "sd-frame-cross-base" (xav-sd-x1 "(18 5) (1 5 4) (12 4 16) (142 4 0 0) (15 1 'xsd_c') (3 5 -16 1) (2 2 4 0) (3 2 4096 0) (11 4 16) (163 1 1) (163 2 2) (19 5) (21)" c) ok "provably inside [0, ")
+      (list "sd-frame-lea-alias" (xav-sd-x1 "(18 5) (1 5 4) (15 3 'xsd_b') (4 1 5) (3 5 -16 1) (14 6 5 -16) (142 6 0 4096) (2 1 5 -16) (40 0 3 1) (19 5) (21)" b) ok "provably inside [0, ")
+      (list "sd-frame-lea-pos" (xav-sd-x1 "(18 5) (1 5 4) (15 3 'xsd_b') (4 1 5) (3 5 -16 1) (14 6 5 -32) (142 6 0 4096) (2 1 5 -16) (40 0 3 1) (19 5) (21)" b) ok "")
+      (list "sd-frame-pushpop" (xav-sd-x1 "(15 1 'xsd_c') (18 1) (19 2) (2 0 2 0) (163 1 1) (163 2 2) (21)" c) ok "")
+      (list "sd-frame-escape" (xav-sd-x1 "(18 5) (1 5 4) (15 1 'xsd_c') (3 5 -16 1) (14 6 5 -32) (3 7 0 6) (163 1 1) (19 5) (21)" c) ok "spilled to a stack frame whose address escapes")
+      (list "sd-frame-below-sp-call" (xav-sd-xm (list (list "g" "t" "(18 3) (19 3) (21)")
+                                                      (list "f" "t" "(15 1 'xsd_c') (3 4 -16 1) (9 'xfn:g') (2 2 4 -16) (2 0 2 0) (163 1 1) (163 2 2) (21)")) c)
+            ok "unknown row or offset")
+      (list "sd-trap-path-caller-read" (xav-sd-xm (list (list "g" "t" "(10 7 0) (5 'e' 'rt_prim_oob') (2 1 4 8) (2 2 4 16) (3 1 4096 6) (9 'rt_prim_oob') (75)")
+                                                        (list "f" "t" "(18 5) (1 5 4) (12 4 16) (15 1 'xsd_c') (3 4 0 1) (4 2 8) (3 4 8 2) (4 7 1) (9 'xfn:g') (11 4 16) (163 1 1) (19 5) (21)")) c)
+            ok "provably inside [0, ")
+      (list "sd-a64-frame-overlap" (xav-sd-a1 "(stp-pre 29 30 31 -4) (mov-rr 29 31) (adr-lbl 9 'xsd_c') (str-x 9 29 16) (str-w 10 29 20) (ldr-x 11 29 16) (ldr-x 0 11 0) (movz 9 0 0) (movz 11 0 0) (ldp-post 29 30 31 4) (ret)" c) ok "unknown row or offset")
+      (list "sd-a64-frame-ok" (xav-sd-a1 "(stp-pre 29 30 31 -4) (mov-rr 29 31) (adr-lbl 9 'xsd_c') (str-x 9 29 16) (ldr-x 11 29 16) (ldr-x 0 11 0) (movz 9 0 0) (movz 11 0 0) (ldp-post 29 30 31 4) (ret)" c) ok "")
+      (list "sd-a64-frame-sp-alias" (xav-sd-a1 "(stp-pre 29 30 31 -4) (mov-rr 29 31) (adr-lbl 9 'xsd_c') (str-x 9 29 16) (ldr-x 11 31 16) (ldr-x 0 11 8) (movz 9 0 0) (movz 11 0 0) (ldp-post 29 30 31 4) (ret)" c) ok "provably inside [0, "))))
+
+;; GPR-to-FP/SIMD transfers and FP loads of spilled pointers fail closed.
+(def- xav-sd-cases-fp () -> list
+  (let ((ok (xav-sd-ok)) (c (xav-sd-rc)))
+    (list
+      (list "sd-fp-movq" (xav-sd-x1 "(15 7 'xsd_c') (79 0 7) (80 0 0) (3 0 4096 6) (163 7 7) (21)" c) ok "moved into an FP/SIMD register")
+      (list "sd-fp-cvt" (xav-sd-x1 "(15 7 'xsd_c') (92 0 7) (163 7 7) (21)" c) ok "moved into an FP/SIMD register")
+      (list "sd-fp-spill" (xav-sd-x1 "(18 5) (1 5 4) (15 1 'xsd_c') (3 5 -16 1) (95 0 5 -16) (163 1 1) (19 5) (21)" c) ok "FP/SIMD load of a frame slot")
+      (list "sd-fp-pos" (xav-sd-x1 "(4 1 5) (79 0 1) (15 3 'xsd_c') (2 0 3 0) (21)" c) ok "")
+      (list "sd-a64-fmov" (xav-sd-a1 "(adr-lbl 19 'xsd_c') (fmov-dx 0 19) (fmov-xd 1 0) (str-x 2 1 4096) (ret)" c) ok "moved into an FP/SIMD register")
+      (list "sd-a64-scvtf" (xav-sd-a1 "(adr-lbl 19 'xsd_c') (scvtf-dx 0 19) (ret)" c) ok "moved into an FP/SIMD register"))))
+
+;; x86-64 `-O2` compiler shapes of a guarded forward loop, a count-down loop, and a dynamic `slice-sub` access over a
+;; 64-byte static (`fwd`, `down`, `sub`), with the guard constant `k` (64 is safe, 65 admits an out-of-bounds index).
+(def- xav-sd-x64-shape ((nm str) (k str)) -> str
+  (cond
+    ((equal nm "fwd") (cat "(1 0 7) (15 1 'xsd_p') (10 7 " k ") (6 'g' 2) (163 2 2) (8 3) (51) (0 4) (4 6 1) (41 1 2 6) (11 2 1) (0 3) (22 2 0) (6 'l' 4) (163 1 1) (21) (0 2) (163 0 0) (163 1 1) (21)"))
+    ((equal nm "down") (cat "(1 0 7) (15 1 'xsd_p') (10 7 " k ") (6 'g' 10) (28 7 7) (6 's' 10) (14 2 7 -1) (4 6 2) (8 11) (0 10) (163 0 0) (163 1 1) (21) (51) (0 12) (41 1 2 6) (12 2 1) (0 11) (28 2 2) (6 'ns' 12) (0 1001) (163 1 1) (21)"))
+    (t (cat "(15 0 'xsd_p') (28 7 7) (5 's' 'rt_prim_oob') (10 6 64) (5 'a' 'rt_prim_oob') (4 1 " k ") (24 1 6) (22 7 1) (5 'g' 'rt_prim_oob') (23 0 7) (22 2 6) (5 'ae' 'rt_prim_oob') (40 0 0 2) (21)"))))
+
+;; AArch64 `-O2` compiler shapes of the same loops and `slice-sub` access.
+(def- xav-sd-a64-shape ((nm str) (k str)) -> str
+  (cond
+    ((equal nm "fwd") (cat "(adr-lbl 1 'xsd_p') (cmp-i 0 " k ") (bcond 'gt' 2) (movz 2 0 0) (b 3) (lbl 4) (movz 3 1 0) (str-rb 3 1 2 0) (add-i 2 2 1) (lbl 3) (cmp-r 2 0) (bcond 'lt' 4) (movz 1 0 0) (ret) (lbl 2) (movz 0 0 0) (movz 1 0 0) (ret)"))
+    ((equal nm "down") (cat "(adr-lbl 1 'xsd_p') (cmp-i 0 " k ") (bcond 'gt' 7) (tbz 0 63 9) (movz 0 0 0) (movz 1 0 0) (ret) (lbl 9) (sub-i 2 0 1) (movz 3 2 0) (b 11) (lbl 12) (str-rb 3 1 2 0) (sub-i 2 2 1) (lbl 11) (tbz 2 63 12) (movz 1 0 0) (ret) (lbl 7) (movz 0 0 0) (movz 1 0 0) (ret)"))
+    (t (cat "(adr-lbl 3 'xsd_p') (tbnz 0 63 17) (cmp-i 1 64) (bcond 'hi' 17) (movz 16 " k " 0) (sub-r 4 16 1) (cmp-r 0 4) (bcond 'gt' 17) (add-r 3 3 0) (cmp-r 2 1) (bcond 'cs' 17) (ldr-rb 0 3 2 0) (movz 3 0 0) (ret) (lbl 17) (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl 'rt_prim_oob') (brk 0)"))))
+
+;; Nested-loop compiler shapes over a 64-byte static `xsd_b`: x86-64 `-O1` (row offset `i * 8` hoisted above the outer
+;; guard, refined through its symbolic bound), x86-64 `-O2`, and AArch64 `-O2` (inner loop unrolled by four against
+;; `m - 3`, resolved by the wrap guard); `k` is the outer (`-O1`) or inner (`-O2`) bound (8 is safe, 9 is not).
+(def- xav-sd-nest-shape ((nm str) (k str)) -> str
+  (cond
+    ((equal nm "x1") (cat "(15 0 'xsd_b') (10 7 " k ") (6 'g' 2) (10 6 8) (6 'g' 4) (163 1 1) (163 2 2) (0 5) (1 8 2) (34 8 3) (22 2 7) (6 'ge' 9) (163 9 9) (8 6) (0 7) "
+                          "(148 10 8 9 0 0) (40 10 0 10) (23 1 10) (11 9 1) (0 6) (22 9 6) (6 'l' 7) (11 2 1) (8 5) (0 9) (1 0 1) (21) (0 4) (163 0 0) (21) (0 2) (163 0 0) (21)"))
+    ((equal nm "x2") (cat "(15 0 'xsd_b') (10 7 8) (5 'g' 17) (14 1 6 -3) (10 6 " k ") (5 'g' 17) (163 2 2) (163 8 8) (7 5) (51) (0 10) (1 9 8) (34 9 3) (22 1 6) (6 'ge' 16) "
+                          "(163 10 10) (8 11) (0 16) (163 10 10) (8 6) (0 11) (22 10 1) (6 'ge' 6) (0 12) (148 11 9 10 0 0) (40 11 0 11) (23 2 11) (148 11 9 10 0 1) "
+                          "(40 11 0 11) (23 2 11) (148 11 9 10 0 2) (40 11 0 11) (23 2 11) (148 11 9 10 0 3) (40 11 0 11) (23 2 11) (11 10 4) (22 10 1) (6 'l' 12) (8 6) "
+                          "(0 8) (148 11 9 10 0 0) (40 11 0 11) (23 2 11) (11 10 1) (0 6) (22 10 6) (6 'l' 8) (11 8 1) (0 5) (22 8 7) (5 'l' 10) (1 0 2) (21) (0 17) (163 0 0) (21)"))
+    (t (cat "(adr-lbl 2 'xsd_b') (cmp-i 0 8) (bcond 'gt' 4) (sub-i 3 1 3) (cmp-i 1 " k ") (bcond 'gt' 4) (movz 4 0 0) (movz 5 0 0) (b 5) (lbl 10) (ubfm 6 5 61 60) (cmp-r 3 1) "
+            "(bcond 'ge' 16) (movz 7 0 0) (b 11) (lbl 16) (movz 7 0 0) (b 6) (lbl 11) (cmp-r 7 3) (bcond 'ge' 6) (add-r 8 6 7) (ldr-rb 8 2 8 0) (add-r 4 4 8) "
+            "(add-i 8 7 1) (add-r 8 6 8) (ldr-rb 8 2 8 0) (add-r 4 4 8) (add-i 8 7 2) (add-r 8 6 8) (ldr-rb 8 2 8 0) (add-r 4 4 8) (add-i 8 7 3) (add-r 8 6 8) "
+            "(ldr-rb 8 2 8 0) (add-r 4 4 8) (add-i 7 7 4) (b 11) (lbl 8) (add-r 8 6 7) (ldr-rb 8 2 8 0) (add-r 4 4 8) (add-i 7 7 1) (lbl 6) (cmp-r 7 1) "
+            "(bcond 'lt' 8) (add-i 5 5 1) (lbl 5) (cmp-r 5 0) (bcond 'lt' 10) (mov-rr 0 4) (movz 2 0 0) (ret) (lbl 4) (movz 0 0 0) (movz 2 0 0) (ret)"))))
+
+;; Relational register-vs-register refinement, sign tests, and `slice-sub` offset+length facts (loops,
+;; count-down loops, dynamic `slice-sub` accesses and calls, an unrolled callee loop) on both ISAs.
+(def- xav-sd-cases-rel () -> list
+  (let ((ok (xav-sd-ok)) (p (xav-sd-rp))
+        (getat (list "getat" "t" "(28 2 2) (5 's' 'rt_prim_oob') (22 2 6) (5 'ge' 'rt_prim_oob') (40 0 7 2) (21)"))
+        (sc (lambda ((k str)) -> str
+              (cat "(15 0 'xsd_p') (28 7 7) (5 's' 'rt_prim_oob') (10 6 64) (5 'a' 'rt_prim_oob') (4 1 " k ") (24 1 6) (22 7 1) (5 'g' 'rt_prim_oob') "
+                   "(148 7 0 7 0 0) (12 4 8) (9 'xfn:getat') (163 7 7) (11 4 8) (21)")))
+        (sum (list "sum" "t" (cat "(14 0 6 -3) (22 0 6) (6 'ge' 10) (163 1 1) (163 2 2) (8 5) (0 10) (163 0 0) (163 2 2) (8 2) (0 5) (22 2 0) (6 'ge' 11) (51) (0 6) "
+                                  "(40 8 7 2) (23 1 8) (40 8 7 2 1) (23 1 8) (40 8 7 2 2) (23 1 8) (40 8 7 2 3) (23 1 8) (11 2 4) (22 2 0) (6 'l' 6) (1 0 1) (8 2) "
+                                  "(0 3) (40 1 7 2) (23 0 1) (11 2 1) (0 2) (22 2 6) (6 'l' 3) (21) (0 11) (1 0 1) (8 2)"))))
+    (list
+      (list "sd-rel-fwd" (xav-sd-x1 (xav-sd-x64-shape "fwd" "64") p) ok "")
+      (list "sd-rel-fwd-oob" (xav-sd-x1 (xav-sd-x64-shape "fwd" "65") p) ok "provably inside [0, ")
+      (list "sd-rel-down" (xav-sd-x1 (xav-sd-x64-shape "down" "64") p) ok "")
+      (list "sd-rel-down-oob" (xav-sd-x1 (xav-sd-x64-shape "down" "65") p) ok "provably inside [0, ")
+      (list "sd-rel-sub" (xav-sd-x1 (xav-sd-x64-shape "sub" "64") p) ok "")
+      (list "sd-rel-sub-oob" (xav-sd-x1 (xav-sd-x64-shape "sub" "65") p) ok "provably inside [0, ")
+      (list "sd-rel-subcall" (xav-sd-xm (list getat (list "f" "t" (funcall sc "64"))) p) ok "")
+      (list "sd-rel-subcall-oob" (xav-sd-xm (list getat (list "f" "t" (funcall sc "65"))) p) ok "slice argument length")
+      (list "sd-rel-unrolled" (xav-sd-xm (list sum (list "f" "t" "(15 7 'xsd_p') (4 6 64) (12 4 8) (9 'xfn:sum') (163 7 7) (11 4 8) (21)")) p) ok "")
+      (list "sd-rel-unrolled-oob" (xav-sd-xm (list sum (list "f" "t" "(15 7 'xsd_p') (4 6 65) (12 4 8) (9 'xfn:sum') (163 7 7) (11 4 8) (21)")) p) ok "slice argument length")
+      (list "sd-rel-unbounded" (xav-sd-x1 "(15 1 'xsd_p') (163 2 2) (8 3) (0 4) (41 1 2 6) (11 2 1) (0 3) (22 2 7) (6 'l' 4) (163 1 1) (21)" p) ok "provably inside [0, ")
+      (list "sd-rel-nest-hoisted" (xav-sd-x1 (xav-sd-nest-shape "x1" "8") (xav-sd-rb64)) ok "")
+      (list "sd-rel-nest-hoisted-oob" (xav-sd-x1 (xav-sd-nest-shape "x1" "9") (xav-sd-rb64)) ok "provably inside [0, ")
+      (list "sd-rel-nest-unrolled" (xav-sd-x1 (xav-sd-nest-shape "x2" "8") (xav-sd-rb64)) ok "")
+      (list "sd-rel-nest-unrolled-oob" (xav-sd-x1 (xav-sd-nest-shape "x2" "9") (xav-sd-rb64)) ok "provably inside [0, ")
+      (list "sd-a64-rel-nest-unrolled" (xav-sd-a1 (xav-sd-nest-shape "a2" "8") (xav-sd-rb64)) ok "")
+      (list "sd-a64-rel-nest-unrolled-oob" (xav-sd-a1 (xav-sd-nest-shape "a2" "9") (xav-sd-rb64)) ok "provably inside [0, ")
+      (list "sd-a64-rel-fwd" (xav-sd-a1 (xav-sd-a64-shape "fwd" "64") p) ok "")
+      (list "sd-a64-rel-fwd-oob" (xav-sd-a1 (xav-sd-a64-shape "fwd" "65") p) ok "provably inside [0, ")
+      (list "sd-a64-rel-down" (xav-sd-a1 (xav-sd-a64-shape "down" "64") p) ok "")
+      (list "sd-a64-rel-down-oob" (xav-sd-a1 (xav-sd-a64-shape "down" "65") p) ok "provably inside [0, ")
+      (list "sd-a64-rel-sub" (xav-sd-a1 (xav-sd-a64-shape "sub" "64") p) ok "")
+      (list "sd-a64-rel-sub-oob" (xav-sd-a1 (xav-sd-a64-shape "sub" "65") p) ok "provably inside [0, "))))
+
+;; Dynamic naturally aligned atomics (stride and `test` guards) and strict x86-64/AArch64 `:atomic` words.
+(def- xav-sd-cases-atomic () -> list
+  (let ((ok (xav-sd-ok)) (p (xav-sd-rp)) (a (xav-sd-ra)) (u (xav-sd-ru))
+        (atom (lambda ((sh str)) -> str
+                (cat "(15 0 'xsd_p') (13 0 7) (5 'ne' 'rt_prim_oob') (34 7 " sh ") (10 7 56) (5 'a' 'rt_prim_oob') (148 11 0 7 0 0) (4 0 1) (72 11 0 0) (163 11 11) (21)")))
+        (og (lambda ((m str)) -> str
+              (cat "(15 0 'xsd_p') (1 1 0) (25 1 7) (13 1 " m ") (5 'ne' 'rt_prim_oob') (10 7 56) (5 'a' 'rt_prim_oob') (148 11 0 7 0 0) (4 0 1) (72 11 0 0) "
+                   "(163 1 1) (163 11 11) (21)")))
+        (tg (lambda ((m str)) -> str
+              (cat "(15 0 'xsd_p') (13 7 " m ") (5 'ne' 'rt_prim_oob') (10 7 56) (5 'a' 'rt_prim_oob') (148 11 0 7 0 0) (4 0 1) (72 11 0 0) (163 11 11) (21)"))))
+    (list
+      (list "sd-atom-stride" (xav-sd-x1 (funcall atom "3") p) ok "")
+      (list "sd-atom-stride-bad" (xav-sd-x1 (funcall atom "2") p) ok "naturally aligned")
+      (list "sd-atom-test-guard" (xav-sd-x1 (funcall tg "7") p) ok "")
+      (list "sd-atom-test-guard-bad" (xav-sd-x1 (funcall tg "3") p) ok "naturally aligned")
+      (list "sd-a64-atom-stride"
+            (xav-sd-a1 (cat "(adr-lbl 1 'xsd_p') (ubfm 0 0 61 60) (cmp-i 0 56) (bcond 'hi' 'rt_prim_oob') (add-r 0 1 0) (movz 11 1 0) (mov-rr 13 0) (lbl 25) (ldaxr-x 14 13) "
+                            "(add-r 17 14 11) (stlxr-x 16 17 13) (cbnz 16 25) (mov-rr 0 14) (movz 1 0 0) (movz 13 0 0) (ret)") p) ok "")
+      (list "sd-a64-atom-stride-bad"
+            (xav-sd-a1 (cat "(adr-lbl 1 'xsd_p') (ubfm 0 0 62 61) (cmp-i 0 56) (bcond 'hi' 'rt_prim_oob') (add-r 0 1 0) (movz 11 1 0) (mov-rr 13 0) (lbl 25) (ldaxr-x 14 13) "
+                            "(add-r 17 14 11) (stlxr-x 16 17 13) (cbnz 16 25) (mov-rr 0 14) (movz 1 0 0) (movz 13 0 0) (ret)") p) ok "naturally aligned")
+      (list "sd-atom-or-guard" (xav-sd-x1 (funcall og "7") p) ok "")
+      (list "sd-atom-or-guard-bad" (xav-sd-x1 (funcall og "3") p) ok "naturally aligned")
+      (list "sd-atom-or-guard-lowrow" (xav-sd-x1 (funcall og "7") "('xsd_p' '.bss' 64 4 (buf rw zero (off 0) (sym 'p')))") ok "naturally aligned")
+      (list "sd-a64-atom-or-guard"
+            (xav-sd-a1 (cat "(adr-lbl 1 'xsd_p') (orr-r 2 1 0) (tst-bm 2 0 2) (bcond 'ne' 'rt_prim_oob') (cmp-i 0 56) (bcond 'hi' 'rt_prim_oob') (add-r 0 1 0) "
+                            "(movz 11 1 0) (mov-rr 13 0) (lbl 5) (ldaxr-x 14 13) (add-r 17 14 11) (stlxr-x 16 17 13) (cbnz 16 5) (mov-rr 0 14) "
+                            "(movz 1 0 0) (movz 2 0 0) (movz 13 0 0) (ret)") p) ok "")
+      (list "sd-atomic-byte" (xav-sd-x1 "(15 3 'xsd_a') (38 0 3 1) (21)" a) ok "plain access to :atomic")
+      (list "sd-atomic-sib" (xav-sd-x1 "(15 3 'xsd_a') (4 1 0) (40 0 3 1) (21)" a) ok "plain access to :atomic")
+      (list "sd-atomic-narrow-lock" (xav-sd-x1 "(15 3 'xsd_a') (4 0 1) (146 3 4 0) (21)" a) ok "not a full-width offset-0")
+      (list "sd-atomic-u32-on-i64" (xav-sd-x1 "(15 3 'xsd_a') (135 0 3 0) (21)" a) ok "not a full-width offset-0")
+      (list "sd-atomic-store16" (xav-sd-x1 "(15 3 'xsd_u') (144 3 0 6) (21)" u) ok "plain access to :atomic")
+      (list "sd-atomic-u32-ok" (xav-sd-x1 "(15 3 'xsd_u') (135 0 3 0) (136 3 0 6) (4 0 1) (146 3 0 0) (21)" u) ok "")
+      (list "sd-atomic-i64-ok" (xav-sd-x1 "(15 3 'xsd_a') (2 0 3 0) (3 3 0 6) (4 0 1) (72 3 0 0) (21)" a) ok "")
+      (list "sd-a64-atomic-narrow" (xav-sd-a1 "(adr-lbl 19 'xsd_a') (ldar-w 0 19) (ret)" a) ok "not a full-width offset-0")
+      (list "sd-a64-atomic-ok" (xav-sd-a1 "(adr-lbl 19 'xsd_a') (ldar-x 0 19) (stlr-x 0 19) (ret)" a) ok ""))))
+
+;; ISR exclusivity (per-label sharing rules).
+(def- xav-sd-cases-isr () -> list
+  (let ((ok (xav-sd-ok)) (c (xav-sd-rc)) (a (xav-sd-ra)) (tr (xav-sd-rt))
+        (tls (vec t t t "x86_64-linux" nil nil nil nil))
+        (d (lambda ((rs str) (l1 str) (l2 str)) -> str
+             (xav-sd-xm (list (list "f" "isr" (cat "(15 3 '" l1 "') (2 0 3 0) (21)")) (list "g" "t" (cat "(15 3 '" l2 "') (2 0 3 0) (21)"))) rs))))
+    (list
+      (list "sd-isr-tls" (funcall d tr "xsd_t" "xsd_t") tls ":tls static")
+      (list "sd-isr-shared-plain" (funcall d c "xsd_c" "xsd_c") ok "not an :atomic static word")
+      (list "sd-isr-shared-atomic" (funcall d a "xsd_a" "xsd_a") ok ""))))
+
+;; R3 adversarial regressions: frame-pointer laundering (C1), VSIB store 211 (C2), AArch64 ldp-off base clobber (C3),
+;; x86-64 141/391 provenance (C4), immediate stack store 142 (H2), x86-64 tail delta (H3), AArch64 orr-r xzr & unknown
+;; callee leaks (M2), chained modular offset >= 2^63 (L1), interprocedural id collision (O1), conditional tail jumps
+;; (O2), non-terminating context callee (O3), and may-clobber caller-saved leak (A2).
+(def- xav-sd-cases-r3 () -> list
+  (let ((ok (xav-sd-ok)) (c (xav-sd-rc)) (b (xav-sd-rb)) (p (xav-sd-rp))
+        (xp "(18 5) (1 5 4) (12 4 24) ") (xe "(1 4 5) (19 5) (21)")
+        (ap "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) ") (ae "(mov-rr 31 29) (ldp-post 29 30 31 2) (ret)")
+        (gu (list "gu" "t" "(41 7 2 6) (163 0 0) (21)"))
+        (gua (list "gu" "t" "(str-rb 1 0 2 0) (movz 0 0 0) (ret)"))
+        (s8inf (list "s8" "t" "(2 3 4 8) (2 2 4 16) (3 3 4096 6) (0 777) (8 777)")))
+    (list
+      (list "sd-r3-c1-x64-read"
+            (xav-sd-xm (list (list "g" "t" "(2 1 7 0) (3 1 4096 6) (163 0 0) (163 1 1) (21)")
+                             (list "f" "t" (cat xp "(15 0 'xsd_b') (3 5 -24 0) (14 7 5 -24) (4 6 4096) (9 'xfn:g') (163 0 0) " xe))) b)
+            ok "provably inside [0, ")
+      (list "sd-r3-c1-x64-write"
+            (xav-sd-xm (list (list "g" "t" "(3 7 0 6) (163 0 0) (21)")
+                             (list "f" "t" (cat xp "(4 0 5) (3 5 -24 0) (14 7 5 -24) (4 6 4096) (9 'xfn:g') (2 1 5 -24) (15 2 'xsd_b') (40 0 2 1) (163 2 2) " xe))) b)
+            ok "provably inside [0, ")
+      (list "sd-r3-c1-a64-read"
+            (xav-sd-am (list (list "g" "t" "(ldr-x 2 0 0) (str-x 1 2 4096) (movz 0 0 0) (movz 2 0 0) (ret)")
+                             (list "f" "t" (cat ap "(adr-lbl 3 'xsd_b') (stur-x 3 29 -16) (sub-i 0 29 16) (movz 1 4096 0) (bl 'g') (movz 3 0 0) " ae))) b)
+            ok "provably inside [0, ")
+      (list "sd-r3-c1-a64-write"
+            (xav-sd-am (list (list "g" "t" "(str-x 1 0 0) (movz 0 0 0) (ret)")
+                             (list "f" "t" (cat ap "(movz 3 5 0) (stur-x 3 29 -16) (sub-i 0 29 16) (movz 1 4096 0) (bl 'g') (ldur-x 1 29 -16) (adr-lbl 2 'xsd_b') (ldr-rb 0 2 1 0) (movz 2 0 0) " ae))) b)
+            ok "provably inside [0, ")
+      (list "sd-r3-c2-vsib-negdisp" (xav-sd-x1 "(15 1 'xsd_b') (163 2 2) (211 1 2 0 -8 0 0) (163 1 1) (21)" b) ok "provably inside [0, ")
+      (list "sd-r3-c2-vsib-scale3" (xav-sd-x1 "(15 1 'xsd_b') (4 2 2) (211 1 2 0 0 3 0) (163 1 1) (21)" b) ok "provably inside [0, ")
+      (list "sd-r3-c3-a64-ldp-base" (xav-sd-a1 "(adr-lbl 0 'xsd_c') (ldp-off 0 1 0 0) (ret)" c) ok "provably inside [0, ")
+      (list "sd-r3-c4-x64-141" (xav-sd-x1 "(15 0 'xsd_b') (141 0) (21)" b) ok "caller-saved register 0")
+      (list "sd-r3-c4-x64-391-leak" (xav-sd-x1 "(15 0 'xsd_b') (391 0 7 0) (21)" b) ok "caller-saved register 0")
+      (list "sd-r3-c4-x64-391-oob" (xav-sd-x1 "(15 0 'xsd_b') (391 0 7 0) (3 0 4096 6) (163 0 0) (21)" b) ok "unknown row or offset")
+      (list "sd-r3-h2-x64-142-stk"
+            (xav-sd-xm (list (list "g" "t" "(2 0 4 8) (2 1 4 16) (28 1 1) (5 'le' 'rt_prim_oob') (38 0 0 0) (21)")
+                             (list "f" "t" "(12 4 24) (15 7 'xsd_b') (3 4 0 7) (142 4 8 16) (163 7 7) (9 'xfn:g') (11 4 24) (21)")) b)
+            ok "")
+      (list "sd-r3-h3-x64-tail-stk"
+            (xav-sd-xm (list (list "g" "t" "(2 0 4 8) (2 1 4 16) (28 1 1) (5 'le' 'rt_prim_oob') (38 0 0 0) (21)")
+                             (list "f" "t" "(15 0 'xsd_b') (3 4 8 0) (142 4 16 100) (163 0 0) (7 'xfn:g')")) b)
+            ok "slice argument length")
+      (list "sd-r3-h3-x64-tail-delta"
+            (xav-sd-xm (list (list "g" "t" "(2 1 4 8) (2 2 4 16) (3 1 4096 6) (163 0 0) (163 1 1) (21)")
+                             (list "f" "t" "(15 0 'xsd_b') (3 4 8 0) (142 4 16 16) (163 0 0) (7 'xfn:g')")) b)
+            ok "provably inside [0, ")
+      (list "sd-r3-m2-a64-orr-xzr"
+            (xav-sd-a1 "(sub-i 31 31 16) (adr-lbl 0 'xsd_c') (str-x 0 31 0) (orr-r 31 0 0) (ldr-x 1 31 0) (ldr-x 0 1 8) (movz 1 0 0) (add-i 31 31 16) (ret)" c)
+            ok "provably inside [0, ")
+      (list "sd-r3-m2-unk-r10" (xav-sd-x1 "(15 10 'xsd_c') (9 'xfn:ext') (163 10 10) (21)" c) ok "unknown or indirect callee")
+      (list "sd-r3-m2-unk-stk" (xav-sd-x1 "(12 4 16) (15 7 'xsd_c') (3 4 0 7) (163 7 7) (9 'xfn:ext') (11 4 16) (21)" c) ok "unknown or indirect callee")
+      (list "sd-r3-m2-unk-tail-rbx" (xav-sd-x1 "(15 3 'xsd_c') (7 'xfn:ext')" c) ok "unknown or indirect callee")
+      (list "sd-r3-l1-modk-chain"
+            (xav-sd-x1 "(15 0 'xsd_b') (1 1 7) (11 1 4611686018427387904) (11 1 4611686018427387904) (22 1 7) (6 'le' 2) (40 0 0 1) (21) (0 2) (163 0 0) (21)" b)
+            ok "provably inside [0, ")
+      (list "sd-r3-o1-id-collision"
+            (xav-sd-xm (list (list "g" "t" "(1 0 7) (1 1 6) (4 1 0) (4 1 0) (25 0 2) (21)")
+                             (list "f" "t" (cat xp "(1 1 2) (3 5 -24 1) (2 2 8 0) (15 7 'xsd_p') (4 6 64) (9 'xfn:g') (13 0 7) (5 'ne' 'rt_prim_oob') "
+                                                "(2 1 5 -24) (10 1 56) (5 'a' 'rt_prim_oob') (15 2 'xsd_p') (148 11 2 1 0 0) (4 0 1) (72 11 0 0) "
+                                                "(163 11 11) (163 2 2) (163 7 7) " xe))) p)
+            ok "naturally aligned")
+      (list "sd-r3-o2-x64-cond5-tail"
+            (xav-sd-xm (list gu (list "f" "t" "(15 7 'xsd_b') (4 6 16) (4 2 1000) (28 6 6) (5 'ne' 'xfn:gu') (163 7 7) (163 0 0) (21)")) b)
+            ok "provably inside [0, ")
+      (list "sd-r3-o2-x64-cond6-tail"
+            (xav-sd-xm (list gu (list "f" "t" "(15 7 'xsd_b') (4 6 16) (4 2 1000) (28 6 6) (6 'ne' 'xfn:gu') (163 7 7) (163 0 0) (21)")) b)
+            ok "provably inside [0, ")
+      (list "sd-r3-o2-a64-cbnz-tail"
+            (xav-sd-am (list gua (list "f" "t" "(adr-lbl 0 'xsd_b') (movz 1 16 0) (movz 2 1000 0) (cbnz 1 'gu') (movz 0 0 0) (ret)")) b)
+            ok "provably inside [0, ")
+      (list "sd-r3-o2-a64-bcond-tail"
+            (xav-sd-am (list gua (list "f" "t" "(adr-lbl 0 'xsd_b') (movz 1 16 0) (movz 2 1000 0) (cmp-i 1 0) (bcond 'ne' 'gu') (movz 0 0 0) (ret)")) b)
+            ok "provably inside [0, ")
+      (list "sd-r3-o3-ctx-infloop"
+            (xav-sd-xm (list s8inf (list "f" "t" "(12 4 24) (15 7 'xsd_b') (3 4 0 7) (142 4 8 16) (163 7 7) (9 'xfn:s8') (11 4 24) (21)")) b)
+            ok "provably inside [0, ")
+      (list "sd-r3-a2-may-clob-leak"
+            (xav-sd-xm (list (list "g" "t" "(28 7 7) (6 'e' 1) (4 10 0) (0 1) (4 0 0) (21)")
+                             (list "f" "t" "(15 10 'xsd_c') (12 4 8) (9 'xfn:g') (11 4 8) (21)")) c)
+            ok "caller-saved register 10"))))
+
+;; R4 adversarial and precision regressions: AArch64 xav-sd-a64-rmask shifted/bm0 read-mask preservation (C1),
+;; may-clobber liveness sound kill (Astra may0), x86-64 immediate ALU 32/33/285/286 (H1), and bit-or/bit-xor/ubfiz
+;; bounds precision (M4).
+(def- xav-sd-cases-r4 () -> list
+  (let ((ok (xav-sd-ok)) (b (xav-sd-rb)) (p (xav-sd-rp)))
+    (list
+      (list "sd-r4-c1-orr-r-lsr" (xav-sd-a1 "(adr-lbl 0 'xsd_b') (movz 1 0 0) (orr-r-lsr 0 0 1 4) (str-x 1 0 4096) (movz 0 0 0) (ret)" b) ok "unknown row or offset")
+      (list "sd-r4-c1-eor-r-lsr" (xav-sd-a1 "(adr-lbl 0 'xsd_b') (movz 1 0 0) (eor-r-lsr 0 0 1 4) (str-x 1 0 4096) (movz 0 0 0) (ret)" b) ok "unknown row or offset")
+      (list "sd-r4-c1-orr-r-asr" (xav-sd-a1 "(adr-lbl 0 'xsd_b') (movz 1 0 0) (orr-r-asr 0 0 1 4) (str-x 1 0 4096) (movz 0 0 0) (ret)" b) ok "unknown row or offset")
+      (list "sd-r4-c1-and-r-lsr" (xav-sd-a1 "(adr-lbl 0 'xsd_b') (movz 1 0 0) (and-r-lsr 0 0 1 4) (str-x 1 0 4096) (movz 0 0 0) (ret)" b) ok "unknown row or offset")
+      (list "sd-r4-c1-and-bm0" (xav-sd-a1 "(adr-lbl 0 'xsd_b') (movz 1 0 0) (and-bm0 0 0 0 3) (str-x 1 0 4096) (movz 0 0 0) (ret)" b) ok "unknown row or offset")
+      (list "sd-r4-c1-eor-r-asr" (xav-sd-a1 "(adr-lbl 0 'xsd_b') (movz 1 0 0) (eor-r-asr 0 0 1 4) (str-x 1 0 4096) (movz 0 0 0) (ret)" b) ok "unknown row or offset")
+      (list "sd-r4-may-clob-livein"
+            (xav-sd-xm (list (list "h" "t" "(28 7 7) (6 'e' 1) (4 0 0) (0 1) (21)")
+                             (list "g" "t" "(12 4 8) (9 'xfn:h') (11 4 8) (3 0 4096 6) (163 0 0) (21)")
+                             (list "f" "t" "(15 0 'xsd_b') (12 4 8) (9 'xfn:g') (11 4 8) (163 0 0) (21)")) b)
+            ok "unknown row or offset")
+      (list "sd-r4-h1-x64-or-imm4" (xav-sd-x1 "(15 0 'xsd_b') (1 1 7) (32 1 4) (31 1 15) (40 0 0 1) (21)" b) ok "")
+      (list "sd-r4-h1-x64-xor-imm5" (xav-sd-x1 "(15 0 'xsd_b') (1 1 7) (33 1 5) (31 1 15) (40 0 0 1) (21)" b) ok "")
+      (list "sd-r4-h1-x64-shl32-imm4" (xav-sd-x1 "(15 0 'xsd_b') (1 1 7) (31 1 1) (285 1 4) (31 1 15) (40 0 0 1) (21)" b) ok "")
+      (list "sd-r4-h1-x64-shr32-imm5" (xav-sd-x1 "(15 0 'xsd_b') (1 1 7) (31 1 15) (286 1 5) (40 0 0 1) (21)" b) ok "")
+      (list "sd-r4-m4-a64-ubfiz" (xav-sd-a1 "(adr-lbl 2 'xsd_p') (ubfm 1 0 61 1) (ldr-rx 0 2 1 0) (movz 2 0 0) (ret)" p) ok "")
+      (list "sd-r4-m4-x64-xor-ub" (xav-sd-x1 "(15 2 'xsd_p') (1 0 7) (31 0 31) (1 1 6) (31 1 31) (27 0 1) (40 0 2 0) (163 2 2) (21)" p) ok "")
+      (list "sd-r4-m4-a64-eor-ub" (xav-sd-a1 "(adr-lbl 2 'xsd_p') (and-bm 0 0 0 4) (and-bm 1 1 0 4) (eor-r 0 0 1) (ldr-rb 0 2 0 0) (movz 2 0 0) (ret)" p) ok ""))))
+
+;; R5 adversarial and soundness regressions: x86-64 op 190 non-atomic RMW (Neon C1), full-width RMW frame-slot
+;; pointer-residue preservation across x86-64 op 190/72/74 and AArch64 stlxr-x/ldaddal-x (Neon C2), unaligned
+;; cross-boundary 8-byte frame slots at k in [rf-7, rf-1] across call/ISR/context boundaries (Neon M1), x86-64
+;; adc-rr/sbb-rr (ops 29/30) RHS static taint (Opus H1), AArch64 stp-off distinct value ids per register (Opus H2),
+;; and --obj-file rejection on non-MIR AIR dumps on hosted targets (Astra M1).
+(def- xav-sd-cases-r5 () -> list
+  (let ((ok (xav-sd-ok)) (a (xav-sd-ra)) (b (xav-sd-rb))
+        (xp "(18 5) (1 5 4) (12 4 24) ") (xe "(1 4 5) (19 5) (21)")
+        (hosted-obj (vec t nil nil "x86_64-linux" nil nil nil "dummy"))
+        (hosted-a64-obj (vec t nil nil "aarch64-linux" nil nil nil "dummy")))
+    (list
+      (list "sd-r5-c1-op190-oob" (xav-sd-x1 "(15 1 'xsd_b') (163 2 2) (4 0 1) (190 1 2 0 16 23) (163 1 1) (21)" b) ok "provably inside [0, ")
+      (list "sd-r5-c1-op190-atomic" (xav-sd-x1 "(15 1 'xsd_a') (163 2 2) (4 0 1) (190 1 2 0 0 23) (163 1 1) (21)" a) ok "plain access to :atomic static")
+      (list "sd-r5-c1-op190-pos" (xav-sd-x1 "(15 1 'xsd_b') (163 2 2) (4 0 1) (190 1 2 0 0 23) (163 1 1) (21)" b) ok "")
+      (list "sd-r5-c1-op190-launder"
+            (xav-sd-x1 (cat xp "(15 0 'xsd_b') (3 5 -8 0) (163 0 0) (163 1 1) (163 2 2) (190 5 1 2 -8 23) (2 0 5 -8) " xe) b)
+            ok "caller-saved register 0")
+      (list "sd-r5-c2-op72-launder"
+            (xav-sd-x1 (cat xp "(15 0 'xsd_b') (3 5 -8 0) (163 0 0) (163 1 1) (72 5 -8 1) (163 1 1) (2 0 5 -8) " xe) b)
+            ok "caller-saved register 0")
+      (list "sd-r5-c2-op74-launder"
+            (xav-sd-x1 (cat xp "(15 0 'xsd_b') (3 5 -8 0) (4 0 1) (163 1 1) (74 5 -8 1) (163 0 0) (2 0 5 -8) " xe) b)
+            ok "caller-saved register 0")
+      (list "sd-r5-c2-op72-const-kill"
+            (xav-sd-x1 (cat xp "(4 0 5) (3 5 -8 0) (72 5 -8 7) (2 1 5 -8) (15 2 'xsd_b') (40 0 2 1) (163 2 2) " xe) b)
+            ok "provably inside [0, ")
+      (list "sd-r5-c2-a64-stlxr-launder"
+            (xav-sd-a1 "(sub-i 31 31 16) (adr-lbl 0 'xsd_b') (str-x 0 31 0) (movz 0 0 0) (movz 1 0 0) (stlxr-x 2 1 31) (movz 2 0 0) (ldr-x 0 31 0) (add-i 31 31 16) (ret)" b)
+            ok "caller-saved register 0")
+      (list "sd-r5-c2-a64-ldaddal-launder"
+            (xav-sd-a1 "(sub-i 31 31 16) (adr-lbl 0 'xsd_b') (str-x 0 31 0) (movz 0 0 0) (movz 1 0 0) (ldaddal-x 1 2 31) (movz 2 0 0) (ldr-x 0 31 0) (add-i 31 31 16) (ret)" b)
+            ok "caller-saved register 0")
+      (list "sd-r5-m1-x64-unk-unaligned"
+            (xav-sd-x1 "(12 4 16) (15 7 'xsd_b') (3 4 -4 7) (163 7 7) (9 'xfn:ext') (11 4 16) (21)" b)
+            ok "unknown or indirect callee")
+      (list "sd-r5-m1-x64-isr-unaligned"
+            (xav-sd-xm (list (list "ih" "isr" "(2 0 4 8) (21)")
+                             (list "f" "t" "(12 4 16) (15 7 'xsd_b') (3 4 -4 7) (163 7 7) (9 'xfn:ih') (11 4 16) (21)")) b)
+            ok "(attrs isr) function")
+      (list "sd-r5-m1-x64-ctx-unaligned"
+            (xav-sd-xm (list (list "g" "t" "(2 0 4 8) (21)")
+                             (list "f" "t" "(12 4 16) (15 7 'xsd_b') (3 4 -4 7) (163 7 7) (9 'xfn:g') (11 4 16) (21)")) b)
+            ok "caller-saved register 0")
+      (list "sd-r5-m1-a64-unk-unaligned"
+            (xav-sd-a1 "(sub-i 31 31 16) (adr-lbl 0 'xsd_b') (stur-x 0 31 -4) (movz 0 0 0) (bl 'ext') (add-i 31 31 16) (ret)" b)
+            ok "unknown or indirect callee")
+      (list "sd-r5-m1-a64-isr-unaligned"
+            (xav-sd-am (list (list "ih" "isr" "(ldr-x 0 31 0) (ret)")
+                             (list "f" "t" "(sub-i 31 31 16) (adr-lbl 0 'xsd_b') (stur-x 0 31 -4) (movz 0 0 0) (bl 'ih') (add-i 31 31 16) (ret)")) b)
+            ok "(attrs isr) function")
+      (list "sd-r5-m1-a64-ctx-unaligned"
+            (xav-sd-am (list (list "g" "t" "(ldr-x 0 31 0) (ret)")
+                             (list "f" "t" "(sub-i 31 31 16) (adr-lbl 0 'xsd_b') (stur-x 0 31 -4) (movz 0 0 0) (bl 'g') (add-i 31 31 16) (ret)")) b)
+            ok "caller-saved register 0")
+      (list "sd-r5-h1-x64-op29-rhs" (xav-sd-x1 "(15 1 'xsd_b') (4 0 0) (29 0 1) (163 1 1) (21)" b) ok "caller-saved register 0")
+      (list "sd-r5-h1-x64-op30-rhs" (xav-sd-x1 "(15 1 'xsd_b') (4 0 0) (30 0 1) (163 1 1) (21)" b) ok "caller-saved register 0")
+      (list "sd-r5-h2-a64-stp-id"
+            (xav-sd-a1 "(sub-i 31 31 16) (stp-off 0 1 31 0) (cmp-i 0 16) (bcond 'hs' 'rt_prim_oob') (ldr-x 2 31 8) (adr-lbl 3 'xsd_b') (ldr-rb 0 3 2 0) (movz 3 0 0) (add-i 31 31 16) (ret)" b)
+            ok "provably inside [0, ")
+      (list "sd-r5-m1-obj-air-x64" "(air-module \"t\" () () ())" hosted-obj "--obj-file requires an x86-64 or AArch64 MIR dump")
+      (list "sd-r5-m1-obj-air-a64" "(air-module \"t\" () () ())" hosted-a64-obj "--obj-file requires an x86-64 or AArch64 MIR dump"))))
+
+;; R6 regressions: Opus M1 per-head/per-register loop widening (unrelated compares never exhaust the counter's
+;; widening budget, while OOB loops still fail closed) and Opus L1 context-call escaped-frame propagation,
+;; post-call escaped-slot clearing, and transitive caller-frame-read / stack-extent propagation across calls.
+(def- xav-sd-cases-r6 () -> list
+  (let ((ok (xav-sd-ok)) (b (xav-sd-rb)) (p (xav-sd-rp))
+        (xp "(18 5) (1 5 4) (12 4 24) ") (xe "(1 4 5) (19 5) (21)"))
+    (list
+      (list "sd-r6-l1-ctx-escaped-spill"
+            (xav-sd-xm (list (list "g" "t" "(12 4 16) (3 4 0 7) (163 7 7) (1 0 6) (11 4 16) (21)")
+                             (list "f" "t" (cat xp "(14 7 5 -8) (9 'xfn:ext') (15 7 'xsd_b') (4 6 16) (9 'xfn:g') (163 7 7) " xe))) b)
+            ok "frame whose address escapes")
+      (list "sd-r6-l1-ctx-escaped-stale-slot"
+            (xav-sd-xm (list (list "g" "t" "(1 0 6) (40 0 7 0) (163 7 7) (21)")
+                             (list "f" "t" (cat xp "(14 7 5 -16) (9 'xfn:ext') (4 0 5) (3 5 -8 0) (15 7 'xsd_b') (4 6 16) (9 'xfn:g') (2 1 5 -8) (15 2 'xsd_b') (40 0 2 1) (163 2 2) (163 7 7) " xe))) b)
+            ok "provably inside [0, ")
+      (list "sd-r6-l1-x64-call-reads-caller-frame"
+            (xav-sd-xm (list (list "leaf" "t" "(2 1 4 8) (2 2 4 16) (3 1 4096 6) (163 0 0) (163 1 1) (21)")
+                             (list "mid" "t" "(7 'xfn:leaf')")
+                             (list "f" "t" "(12 4 24) (15 7 'xsd_b') (3 4 0 7) (142 4 8 16) (163 7 7) (9 'xfn:mid') (11 4 24) (21)")) b)
+            ok "provably inside [0, ")
+      (list "sd-r6-l1-x64-call-stk-contract"
+            (xav-sd-xm (list (list "leaf" "t" "(2 0 4 8) (2 1 4 16) (163 0 0) (21)")
+                             (list "mid" "t" "(7 'xfn:leaf')")
+                             (list "f" "t" "(12 4 24) (15 7 'xsd_b') (3 4 0 7) (142 4 8 100) (163 7 7) (9 'xfn:mid') (11 4 24) (21)")) b)
+            ok "slice argument length")
+      (list "sd-r6-l1-a64-call-reads-caller-frame"
+            (xav-sd-am (list (list "leaf" "t" "(ldr-x 1 31 0) (ldr-x 2 31 8) (str-x 2 1 4096) (movz 0 0 0) (movz 1 0 0) (ret)")
+                             (list "mid" "t" "(b 'leaf')")
+                             (list "f" "t" "(sub-i 31 31 16) (adr-lbl 0 'xsd_b') (str-x 0 31 0) (movz 1 16 0) (str-x 1 31 8) (movz 0 0 0) (bl 'mid') (add-i 31 31 16) (ret)")) b)
+            ok "provably inside [0, ")
+      (list "sd-r6-m1-unrelated-cmp-x64"
+            (xav-sd-x1 "(15 0 'xsd_p') (163 2 2) (0 2) (40 6 0 2) (10 6 5) (6 'l' 3) (0 3) (10 6 10) (6 'l' 4) (0 4) (10 6 20) (6 'l' 5) (0 5) (10 6 30) (6 'l' 6) (0 6) (11 2 1) (10 2 60) (6 'l' 2) (163 0 0) (21)" p)
+            ok "")
+      (list "sd-r6-m1-unrelated-cmp-a64"
+            (xav-sd-a1 "(adr-lbl 0 'xsd_p') (movz 2 0 0) (lbl 2) (ldr-rb 3 0 2 0) (cmp-i 3 5) (bcond 'lt' 3) (lbl 3) (cmp-i 3 10) (bcond 'lt' 4) (lbl 4) (cmp-i 3 20) (bcond 'lt' 5) (lbl 5) (cmp-i 3 30) (bcond 'lt' 6) (lbl 6) (add-i 2 2 1) (cmp-i 2 60) (bcond 'lt' 2) (movz 0 0 0) (ret)" p)
+            ok "")
+      (list "sd-r6-m1-oob-loop-still-killed"
+            (xav-sd-x1 "(15 0 'xsd_p') (163 2 2) (0 2) (40 6 0 2) (10 6 5) (6 'l' 3) (0 3) (10 6 10) (6 'l' 4) (0 4) (10 6 20) (6 'l' 5) (0 5) (10 6 30) (6 'l' 6) (0 6) (11 2 1) (10 2 70) (6 'l' 2) (163 0 0) (21)" p)
+            ok "provably inside [0, "))))
+
+;; R7 regressions: Opus M1 x86-64 constant-start count-down loops (`sub r, imm` SF-only `s`/`ns` refinement,
+;; never ordering/unsigned `l`/`ge`/`b`/`ae`, plus `test r, r` and `sub r, imm` zero thresholds) and Opus L1
+;; (`cmov`/`csel` compare-refined join and exact no-wrap `lea [r+k]` offset-guard carry-back with wrap attacks).
+(def- xav-sd-cases-r7 () -> list
+  (let ((ok (xav-sd-ok)) (p (xav-sd-rp)))
+    (list
+      (list "sd-r7-m1-sub-jns-pos"
+            (xav-sd-x1 "(15 0 'xsd_p') (163 1 1) (4 2 63) (0 2) (40 6 0 2) (23 1 6) (12 2 1) (6 'ns' 2) (1 0 1) (21)" p)
+            ok "")
+      (list "sd-r7-m1-sub-jge-neg"
+            (xav-sd-x1 "(15 0 'xsd_p') (12 7 1) (6 'l' 2) (10 7 64) (6 'ge' 2) (40 0 0 7) (21) (0 2) (163 0 0) (21)" p)
+            ok "provably inside [0, ")
+      (list "sd-r7-m1-sub-jb-neg"
+            (xav-sd-x1 "(15 0 'xsd_p') (12 7 1) (6 'ae' 2) (10 7 64) (6 'ge' 2) (40 0 0 7) (21) (0 2) (163 0 0) (21)" p)
+            ok "provably inside [0, ")
+      (list "sd-r7-m1-test-jg-pos"
+            (xav-sd-x1 "(15 0 'xsd_p') (4 1 64) (163 2 2) (0 2) (12 1 1) (40 6 0 1) (23 2 6) (28 1 1) (6 'g' 2) (1 0 2) (21)" p)
+            ok "")
+      (list "sd-r7-m1-sub-jns-oob"
+            (xav-sd-x1 "(15 0 'xsd_p') (163 1 1) (4 2 64) (0 2) (40 6 0 2) (23 1 6) (12 2 1) (6 'ns' 2) (1 0 1) (21)" p)
+            ok "provably inside [0, ")
+      (list "sd-r7-l1-cmov-clamp-pos"
+            (xav-sd-x1 "(15 0 'xsd_p') (28 7 7) (6 's' 4) (1 1 7) (10 7 64) (4 11 63) (76 'ge' 1 11) (0 3) (40 0 0 1) (21) (0 4) (163 1 1) (8 3)" p)
+            ok "")
+      (list "sd-r7-l1-cmov-clamp-oob"
+            (xav-sd-x1 "(15 0 'xsd_p') (28 7 7) (6 's' 4) (1 1 7) (10 7 64) (4 11 64) (76 'ge' 1 11) (0 3) (40 0 0 1) (21) (0 4) (163 1 1) (8 3)" p)
+            ok "provably inside [0, ")
+      (list "sd-r7-l1-csel-clamp-pos"
+            (xav-sd-a1 "(adr-lbl 1 'xsd_p') (tbz 0 63 2) (movz 0 0 0) (b 3) (lbl 2) (cmp-i 0 64) (movz 16 63 0) (csel 0 16 0 'ge') (lbl 3) (ldr-rb 0 1 0 0) (movz 1 0 0) (ret)" p)
+            ok "")
+      (list "sd-r7-l1-csel-clamp-oob"
+            (xav-sd-a1 "(adr-lbl 1 'xsd_p') (tbz 0 63 2) (movz 0 0 0) (b 3) (lbl 2) (cmp-i 0 64) (movz 16 64 0) (csel 0 16 0 'ge') (lbl 3) (ldr-rb 0 1 0 0) (movz 1 0 0) (ret)" p)
+            ok "provably inside [0, ")
+      (list "sd-r7-l1-lea-signed-pos"
+            (xav-sd-x1 "(15 0 'xsd_p') (31 7 127) (14 1 7 7) (10 1 64) (6 'ge' 2) (187 0 0 7) (21) (0 2) (163 0 0) (21)" p)
+            ok "")
+      (list "sd-r7-l1-lea-unsigned-pos"
+            (xav-sd-x1 "(15 0 'xsd_p') (28 7 7) (6 's' 2) (14 1 7 7) (10 1 64) (6 'ae' 2) (187 0 0 7) (21) (0 2) (163 0 0) (21)" p)
+            ok "")
+      (list "sd-r7-l1-lea-signed-wrap-neg"
+            (xav-sd-x1 "(15 0 'xsd_p') (28 7 7) (6 's' 2) (14 1 7 7) (10 1 64) (6 'ge' 2) (187 0 0 7) (21) (0 2) (163 0 0) (21)" p)
+            ok "provably inside [0, ")
+      (list "sd-r7-l1-lea-unsigned-negwrap-neg"
+            (xav-sd-x1 "(15 0 'xsd_p') (14 1 7 7) (10 1 64) (6 'ae' 2) (187 0 0 7) (21) (0 2) (163 0 0) (21)" p)
+            ok "provably inside [0, ")
+      (list "sd-r7-l1-lea-offby1-neg"
+            (xav-sd-x1 "(15 0 'xsd_p') (28 7 7) (6 's' 2) (14 1 7 6) (10 1 64) (6 'ae' 2) (187 0 0 7) (21) (0 2) (163 0 0) (21)" p)
+            ok "provably inside [0, "))))
+
+;; Every self-test case `(label dump-text sdf want-substring)` ("" = must pass).
+(def- xav-sd-cases () -> list
+  (append (xav-sd-cases-rows) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
+          (xav-sd-cases-frame) (xav-sd-cases-fp) (xav-sd-cases-rel) (xav-sd-cases-atomic) (xav-sd-cases-isr)
+          (xav-sd-cases-r3) (xav-sd-cases-r4) (xav-sd-cases-r5) (xav-sd-cases-r6) (xav-sd-cases-r7)))
+
+;; Run every self-test case.
+(def- xav-sd-self-loop ((cs list) (n i64)) -> (pair bool str)
+  (if (null cs)
+    (cons t (cat "static-audit " (str n) "/" (str n)))
+    (let* ((c (car cs)) (want (nth 3 c))
+           (got (xav-sd-run (nth 1 c) (nth 2 c))))
+      (if (if (equal want "") (equal got "") (and (not (equal got "")) (fx>= (string-find got want 0) 0)))
+        (xav-sd-self-loop (cdr cs) (fx+ n 1))
+        (cons nil (cat "static-audit self-test " (nth 0 c) " expected '" want "', got '" got "'"))))))
+
+;; Entry point for the validator suite.
+(def xav-sd-selftest () -> (pair bool str) (xav-sd-self-loop (xav-sd-cases) 0))

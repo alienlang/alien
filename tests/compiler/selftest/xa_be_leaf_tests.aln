@@ -1433,7 +1433,7 @@
                        (list "rotr_loads" "rotr_loads" (list (list "p" '(ptr u8))) 1 nil nil 'i64)
                        (list "rotr_bswap" "rotr_bswap" (list (list "a" 'i64) (list "b" 'i64)) 2 nil nil 'i64)
                        (list "loadx_neg" "loadx_neg" (list (list "p" '(ptr u8)) (list "idx" 'i64)) 2 nil nil 'i64))))
-    (xa-obj-write-file (car av) (car (xa-fs-wasm-compile-mod m leaves nil 'inline "" nil nil)))
+    (xa-obj-write-file (car av) (car (xa-fs-wasm-compile-mod m leaves nil 'inline "" nil nil t)))
     0))
 
 ;; Raw AIR-L `--trap-mode sym:s7_trap` fixture: unguarded `l.sdiv` followed by two literal-offset loads, proving
@@ -1455,7 +1455,7 @@
          (chk (xa-air-verify-mod-opts m t))
          (_v (if (car chk) t (error (xa-air-drv-join-errs (nth 1 chk) ""))))
          (leaves (list (list "div_then_wrap" "div_then_wrap" (list (list "p" '(ptr u8)) (list "d" 'i64)) 2 nil nil 'i64))))
-    (xa-obj-write-file (car av) (car (xa-fs-wasm-compile-mod m leaves nil 'sym "s7_trap" nil nil)))
+    (xa-obj-write-file (car av) (car (xa-fs-wasm-compile-mod m leaves nil 'sym "s7_trap" nil nil t)))
     0))
 
 ;; Accumulate `n` synthetic `l.store` lines writing `stv` to `p` at offsets `0, 8, ...` in O(n) via list accumulator.

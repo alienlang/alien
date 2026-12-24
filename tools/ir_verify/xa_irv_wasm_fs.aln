@@ -291,10 +291,10 @@
   (let ((wfs (get cfg "wasm-fs"))
         (tv (get cfg "target-val")))
     (cond
-      ((and (null wfs) (or (get cfg "allow-static-mut") (get cfg "allow-wasm-grow") (get cfg "allow-bounded-recursion")
+      ((and (null wfs) (or (get cfg "allow-wasm-grow") (get cfg "allow-bounded-recursion")
                            (has cfg "allow-extern-c") (get cfg "wasm-relaxed-simd") (has cfg "max-stack-bytes")
                            (has cfg "max-recursion-depth") (has cfg "wasm-trap-import") (has cfg "wasm-kind")))
-       "Wasm32 policy flags (--allow-static-mut, --allow-wasm-grow, --allow-extern-c, --wasm-feature, --allow-bounded-recursion, --max-stack-bytes, --max-recursion-depth, --wasm-trap-import, --wasm-kind) require --verify-wasm-fs")
+       "Wasm32 policy flags (--allow-wasm-grow, --allow-extern-c, --wasm-feature, --allow-bounded-recursion, --max-stack-bytes, --max-recursion-depth, --wasm-trap-import, --wasm-kind) require --verify-wasm-fs (--allow-static-mut is shared with the MIR static-storage audit)")
       ((get cfg "allow-bounded-recursion")
        "bounded recursion is unsupported; --allow-bounded-recursion fails closed")
       ((has cfg "max-recursion-depth") "--max-recursion-depth is unsupported and fails closed")
@@ -1206,6 +1206,10 @@
        (xwf-die (cat "data symbol " nm " must be local (BINDING_LOCAL) or hidden (VISIBILITY_HIDDEN)")))
       (t fl))))
 
+;; True when `sy` is the linker-defined `__heap_base` data symbol imported as a plain undefined name (flags exactly
+;; `UNDEFINED`): the only undefined data symbol a `wasm32-none` object may carry, read as a value by `(wasm-heap-base)`.
+(def- xwf-heap-base-sym-p ((sy vec)) -> bool (and (equal (at sy 2) "__heap_base") (fx= (at sy 1) 16)))
+
 ;; Validate one linking symbol `sy` (flags first) and fold its name facts into `m`.
 (def- xwf-check-sym ((sy vec) (m any) (pol any) (names any)) -> any
   (let* ((kind (at sy 0)) (fl (at sy 1)) (nm (at sy 2)) (undef (not (fx= (fxand fl 16) 0)))
@@ -1218,6 +1222,7 @@
          (if undef (progn (xwf-undef-name sy 0 f m "function") m) (put m "fname" (put (get m "fname") f nm)))))
       ((fx= kind 1)
        (cond
+         ((and undef (xwf-heap-base-sym-p sy)) m)
          (undef
           (xwf-die (cat "undefined data symbol " nm " is forbidden (--allow-extern-c allowlists function imports only)")))
          ((fx>= (at sy 4) (xwf-mget m "ndata")) (xwf-die (cat "data symbol " nm " segment out of range")))
@@ -1564,17 +1569,16 @@
             (let ((epi (progn (xwf-check-frame-shape fr fnm) (xwf-check-commit iv sc fr k fnm m))))
               (vec (xwf-frame-bytes fr) 1 (xwf-protect iv (xwf-epi-consts fr epi) (xwf-protect iv (at fr 7) pr)))))))))))
 
-;; Audit one decoded body `(vec fidx insts nparams nlocals)` with the running stack-pass state `st` (`(vec fd kb lv
-;; acc bud)`: feed map, constant-base map, and merge budget carry across bodies) and protected-offset set `pr`:
-;; `(vec node frame-bytes edges opaque kind st protected)`, where `opaque` covers foreign-import, `call_indirect`, and
-;; imported `--wasm-trap-import` call sites (the handler's own shadow-stack use is unbounded and unknown).
-(def- xwf-audit-body ((bd vec) (m any) (pol any) (st vec) (pr any)) -> vec
+;; Audit one decoded body `(vec fidx insts nparams nlocals)` for opcode policy, call edges, and balanced frames,
+;; folding protected frame-immediate offsets into `pr`: `(vec node frame-bytes edges opaque kind protected)`, where
+;; `opaque` covers foreign-import, `call_indirect`, and imported `--wasm-trap-import` call sites (the handler's own
+;; shadow-stack use is unbounded and unknown).
+(def- xwf-audit-body ((bd vec) (m any) (pol any) (pr any)) -> vec
   (let* ((f (at bd 0)) (iv (at bd 1)) (fnm (xwf-fname m f))
          (sc (xwf-audit-loop iv 0 (vec-len iv) 0 m pol fnm (xwf-mput "lw" (map) (map))))
-         (fb (xwf-check-frame iv sc m fnm pr))
-         (sk (xwf-stk-loop iv 0 nil 0 nil m (vec (at st 0) (at st 1) (map) (map) (at st 4)))))
+         (fb (xwf-check-frame iv sc m fnm pr)))
     (vec (fx- f (xwf-mget m "nfimp")) (at fb 0) (get sc "edges") (not (and (null (get sc "opaque")) (null (get sc "traps"))))
-         (at fb 1) sk (at fb 2))))
+         (at fb 1) (at fb 2))))
 
 ;;; ============================================================================
 ;;; Section 8b: O(N) Abstract Operand-Stack Pass Binding Merged `i32.const` Provenance to Every Memory Consumer
@@ -1643,19 +1647,173 @@
   (cond ((fx= bt 64) (cons 0 0)) ((fx>= bt 0) (cons 0 1))
         (t (let ((ty (at (get m "types") (fx- -1 bt)))) (cons (at ty 2) (at ty 3))))))
 
-;; Provenance of one `i32.const v` at padded CODE site `s` (-1 when unpadded): `(vec sites kmin kmax nsites)`, where
-;; `sites` lists the distinct relocatable (5-byte padded) constant sites merged into a value and `kmin`/`kmax` bound
-;; every merged constant.
-(def- xwf-pv-const ((v i64) (s i64)) -> vec
-  (if (fx>= s 0) (vec (list s) v v 1) (vec nil v v 0)))
+;; Bitwise OR of two i64 bitmasks without overflow.
+(def- xwf-bor ((a i64) (b i64)) -> i64
+  (fxor a (fxand b (fx- -1 a))))
 
-;; Union of provenances `a` and `b` (nil when untracked): deduplicated sites and the joint value range.
+;; Parameter provenance set `ps`: `0` or a 60-bit fixnum bitmask for params `0..59`, or `(cons lo-mask hi-list)` when
+;; any parameter index `>= 60` is present (avoiding 61-bit fixnum shift overflow on high-arity functions).
+(def- xwf-ps-empty-p ((ps any)) -> bool
+  (or (null ps) (and (fixnump ps) (fx= ps 0))))
+
+;; True when parameter set `ps` contains at least one parameter index.
+(def- xwf-ps-any-p ((ps any)) -> bool
+  (not (xwf-ps-empty-p ps)))
+
+;; Singleton parameter set `{p}` for any non-negative parameter index `p`.
+(def- xwf-ps-single ((p i64)) -> any
+  (if (fx< p 60) (fxshl 1 p) (cons 0 (list p))))
+
+;; True when parameter index `p` belongs to parameter set `ps`.
+(def- xwf-ps-has-p ((ps any) (p i64)) -> bool
+  (cond
+    ((xwf-ps-empty-p ps) nil)
+    ((fixnump ps) (and (fx< p 60) (not (fx= (fxand ps (fxshl 1 p)) 0))))
+    ((fx< p 60) (not (fx= (fxand (car ps) (fxshl 1 p)) 0)))
+    (t (xwf-memq p (cdr ps)))))
+
+;; Deduplicated union of two high-parameter index lists.
+(def- xwf-hi-union ((xs list) (acc list)) -> list
+  (cond
+    ((null xs) acc)
+    ((xwf-memq (car xs) acc) (xwf-hi-union (cdr xs) acc))
+    (t (xwf-hi-union (cdr xs) (cons (car xs) acc)))))
+
+;; Union of two parameter sets `a` and `b` (O(1) fixnum fast path when both stay below param 60).
+(def- xwf-ps-or ((a any) (b any)) -> any
+  (cond
+    ((xwf-ps-empty-p a) (if (null b) 0 b))
+    ((xwf-ps-empty-p b) a)
+    ((and (fixnump a) (fixnump b)) (xwf-bor a b))
+    (t (let* ((lo (xwf-bor (if (fixnump a) a (car a)) (if (fixnump b) b (car b))))
+              (hi (xwf-hi-union (if (fixnump a) nil (cdr a)) (if (fixnump b) nil (cdr b)))))
+         (if (null hi) lo (cons lo hi))))))
+
+;; True when every parameter index in `a` is already present in `b`.
+(def- xwf-ps-sub-p ((a any) (b any)) -> bool
+  (cond
+    ((xwf-ps-empty-p a) t)
+    ((xwf-ps-empty-p b) nil)
+    ((and (fixnump a) (fixnump b)) (fx= (fxand a (fx- -1 b)) 0))
+    ((fixnump a) (fx= (fxand a (fx- -1 (car b))) 0))
+    ((fixnump b) nil)
+    (t (and (fx= (fxand (car a) (fx- -1 (car b))) 0) (xwf-sites-sub-p (cdr a) (cdr b))))))
+
+;; Provenance carrying parameter pair `pp` = `(cons pset epset)` (nil when empty).
+(def- xwf-ps-pv ((pp any)) -> any
+  (if (and (pairp pp) (xwf-ps-any-p (car pp))) (vec nil 0 0 0 t (car pp) nil (cdr pp)) nil))
+
+;; Provenance of one `i32.const v` at padded CODE site `s` (-1 when unpadded):
+;; `(vec sites kmin kmax nsites no-k pset esites epset)`, where `sites` lists distinct relocatable (5-byte padded)
+;; constant sites, `kmin`/`kmax` bound known constant origins when `no-k` is nil, `pset` tracks parameter indices
+;; flowing into the value, `esites` lists sites whose exact address value was preserved unchanged across identity
+;; transfers (`local.set`/`tee`/`get`, `global.set`/`get`, `select`, structured block/if/loop, identity calls), and
+;; `epset` lists parameter indices preserved unchanged across identity transfers.
+(def- xwf-pv-const ((v i64) (s i64)) -> vec
+  (if (fx>= s 0) (vec (list s) v v 1 nil 0 (list s) 0) (vec nil v v 0 nil 0 nil 0)))
+
+;; Derived provenance carrying only sites and parameter indices (drops constant bounds, exact-site status, and
+;; exact-parameter status after arithmetic/conversions); nil when empty.
+(def- xwf-pv-derive ((pv any)) -> any
+  (if (and (vecp pv) (or (pairp (at pv 0)) (xwf-ps-any-p (at pv 5))))
+    (vec (at pv 0) 0 0 (at pv 3) t (at pv 5) nil 0)
+    nil))
+
+;; Identity-preserving provenance copy (`local.set`/`local.tee`, returns, identity calls): preserves constant bounds
+;; `kmin`/`kmax`, `esites`, and `epset`.
+(def- xwf-pv-copy ((pv any)) -> any
+  (if (and (vecp pv) (or (not (at pv 4)) (pairp (at pv 0)) (xwf-ps-any-p (at pv 5))))
+    pv
+    nil))
+
+;; Derived provenance carrying only real CODE sites (strips constant bounds, exact status, and parameter indices).
+(def- xwf-pv-sites-only ((pv any)) -> any
+  (if (and (vecp pv) (pairp (at pv 0))) (vec (at pv 0) 0 0 (at pv 3) t 0 nil 0) nil))
+
+;; Identity-preserving site+constant provenance (strips parameter indices for global/memarg tables and call returns),
+;; preserving `kmin`/`kmax` and `esites`.
+(def- xwf-pv-sites-copy ((pv any)) -> any
+  (if (and (vecp pv) (or (not (at pv 4)) (pairp (at pv 0))))
+    (vec (at pv 0) (at pv 1) (at pv 2) (at pv 3) (at pv 4) 0 (at pv 6) 0)
+    nil))
+
+;; Union of provenances `a` and `b` (nil when untracked): deduplicated sites, joint constant bounds (retaining known
+;; constant origins even when joined with a derived/parameter operand), `pset`, `esites`, and `epset`.
 (def- xwf-pv-or ((a any) (b any)) -> any
   (cond
     ((null a) b)
     ((null b) a)
-    (t (let ((u (xwf-sites-union (at b 0) (at a 0) (at a 3))))
-         (vec (car u) (if (fx< (at a 1) (at b 1)) (at a 1) (at b 1)) (xwf-max (at a 2) (at b 2)) (cdr u))))))
+    (t (let* ((u (xwf-sites-union (at b 0) (at a 0) (at a 3)))
+              (eu (xwf-sites-union (at b 6) (at a 6) 0))
+              (ka (not (at a 4))) (kb (not (at b 4)))
+              (kmin (cond ((and ka kb) (if (fx< (at a 1) (at b 1)) (at a 1) (at b 1))) (ka (at a 1)) (kb (at b 1)) (t 0)))
+              (kmax (cond ((and ka kb) (xwf-max (at a 2) (at b 2))) (ka (at a 2)) (kb (at b 2)) (t 0))))
+         (vec (car u) kmin kmax (cdr u) (not (or ka kb)) (xwf-ps-or (at a 5) (at b 5)) (car eu)
+              (xwf-ps-or (at a 7) (at b 7)))))))
+
+;; True when every constant bound, site, exact-site, parameter, and exact-parameter index of `a` is subsumed by `b`.
+(def- xwf-pv-sub-p ((a any) (b any)) -> bool
+  (cond
+    ((null a) t)
+    ((null b) nil)
+    ((and (not (at a 4)) (or (at b 4) (fx< (at a 1) (at b 1)) (fx> (at a 2) (at b 2)))) nil)
+    ((not (xwf-ps-sub-p (at a 5) (at b 5))) nil)
+    ((not (xwf-ps-sub-p (at a 7) (at b 7))) nil)
+    ((not (xwf-sites-sub-p (at a 6) (at b 6))) nil)
+    (t (xwf-sites-sub-p (at a 0) (at b 0)))))
+
+;; Join two `(cons pset epset)` parameter pairs.
+(def- xwf-pp-or ((a any) (b any)) -> any
+  (cond
+    ((null a) b)
+    ((null b) a)
+    (t (cons (xwf-ps-or (car a) (car b)) (xwf-ps-or (cdr a) (cdr b))))))
+
+;; True when `(cons pset epset)` pair `a` is subsumed by `b`.
+(def- xwf-pp-sub-p ((a any) (b any)) -> bool
+  (cond
+    ((null a) t)
+    ((null b) nil)
+    (t (and (xwf-ps-sub-p (car a) (car b)) (xwf-ps-sub-p (cdr a) (cdr b))))))
+
+;; Pointwise join of two `key -> (cons pset epset)` maps `a` and `b`.
+(def- xwf-pmap-join ((a any) (b any)) -> any
+  (cond
+    ((null a) (if (null b) (map) b))
+    ((null b) a)
+    (t (map-fold (lambda (acc k v) (put acc k (xwf-pp-or (get acc k) v))) a b))))
+
+;; True when every `key -> (cons pset epset)` entry of `a` is subsumed by `b`.
+(def- xwf-pmap-sub-p ((a any) (b any)) -> bool
+  (if (or (null a) (fx= (map-len a) 0)) t
+    (map-fold (lambda (ok k v) (and ok (xwf-pp-sub-p v (if (null b) nil (get b k))))) t a)))
+
+;; Join two access-extent records `(vec width offset wr)`, keeping the worst `width + offset` and any write.
+(def- xwf-ac-join ((o any) (ac vec)) -> vec
+  (if (not (vecp o))
+    ac
+    (let ((w (if (fx>= (fx+ (at o 0) (at o 1)) (fx+ (at ac 0) (at ac 1))) o ac)))
+      (vec (at w 0) (at w 1) (or (at ac 2) (at o 2))))))
+
+;; True when access-extent record `a` is subsumed by `b`.
+(def- xwf-ac-sub-p ((a vec) (b any)) -> bool
+  (and (vecp b) (fx<= (fx+ (at a 0) (at a 1)) (fx+ (at b 0) (at b 1))) (or (not (at a 2)) (at b 2))))
+
+;; Pointwise join of two `param-idx -> (vec width offset wr)` maps.
+(def- xwf-pac-join ((a any) (b any)) -> any
+  (cond
+    ((null a) (if (null b) (map) b))
+    ((null b) a)
+    (t (map-fold (lambda (acc k v) (put acc k (xwf-ac-join (get acc k) v))) a b))))
+
+;; True when every `param-idx -> (vec width offset wr)` entry of `a` is subsumed by `b`.
+(def- xwf-pac-sub-p ((a any) (b any)) -> bool
+  (if (or (null a) (fx= (map-len a) 0)) t
+    (map-fold (lambda (ok k v) (and ok (xwf-ac-sub-p v (if (null b) nil (get b k))))) t a)))
+
+;; True when every site in `xs` occurs in `ys`.
+(def- xwf-sites-sub-p ((xs list) (ys list)) -> bool
+  (cond ((null xs) t) ((not (xwf-memq (car xs) ys)) nil) (t (xwf-sites-sub-p (cdr xs) ys))))
 
 ;; Add the sites `xs` missing from `acc` (`n` sites): `(sites . count)`, failing closed past 16 distinct sites so
 ;; every merge and every consumer check stays O(1).
@@ -1666,6 +1824,24 @@
     ((fx>= n 16) (xwf-die "more than 16 relocatable i32.const addresses merge into one operand (select/block results)"))
     (t (xwf-sites-union (cdr xs) (cons (car xs) acc) (fx+ n 1)))))
 
+;; Pointwise join of two local-taint maps `a` and `b`.
+(def- xwf-loc-join ((a any) (b any)) -> any
+  (cond
+    ((null a) (if (null b) (map) b))
+    ((null b) a)
+    (t (map-fold (lambda (acc k v) (put acc k (xwf-pv-or (get acc k) v))) a b))))
+
+;; True when every local-taint entry of `a` is subsumed by `b`.
+(def- xwf-loc-sub-p ((a any) (b any)) -> bool
+  (if (null a) t
+    (map-fold (lambda (ok k v) (and ok (xwf-pv-sub-p v (if (null b) nil (get b k))))) t a)))
+
+;; Seed initial local-taint map with exact parameter markers for params `0 .. np - 1`.
+(def- xwf-seed-params ((i i64) (np i64) (acc any)) -> any
+  (if (fx>= i np) acc
+    (let ((s (xwf-ps-single i)))
+      (xwf-seed-params (fx+ i 1) np (put acc i (vec nil 0 0 0 t s nil s))))))
+
 ;; Drop tracked entries at or above stack height `nh` (amortized O(1): each entry is dropped once), merging the
 ;; provenance of those at heights `lo .. hi`: `(provenance-or-nil . rest)`.
 (def- xwf-trk-take ((trk list) (nh i64) (lo i64) (hi i64) (pv any)) -> (pair any list)
@@ -1674,35 +1850,111 @@
       (xwf-trk-take (cdr trk) nh lo hi (if (and (fx>= (at e 0) lo) (fx<= (at e 0) hi)) (xwf-pv-or pv (at e 1)) pv)))
     (cons pv trk)))
 
+;; Provenance at exact stack height `pos`, or nil.
+(def- xwf-trk-at ((trk list) (pos i64)) -> any
+  (cond
+    ((not (pairp trk)) nil)
+    ((fx= (at (car trk) 0) pos) (at (car trk) 1))
+    ((fx< (at (car trk) 0) pos) nil)
+    (t (xwf-trk-at (cdr trk) pos))))
+
 ;; Tracked entries strictly below height `nh`.
 (def- xwf-trk-below ((trk list) (nh i64)) -> list
   (cdr (xwf-trk-take trk nh -1 -1 nil)))
 
-;; Bind the provenance `pv` of the address operand of memory record `r` (`ar` operands) into state `st`: every
-;; relocatable site folds the access `(vec width offset write-p)` into `fd` (bulk destinations `(vec 0 0 t)`), and a
-;; memarg access maps its offset site `moff` to `pv` in `kb`, so each merged origin is checked against each consumer.
-(def- xwf-bind-addr ((r vec) (ar i64) (pv vec) (st vec)) -> vec
-  (let* ((bulk-p (fx= ar 3))
-         (ac (if bulk-p (vec 0 0 t) (vec (at r 1) (at r 2) (xwf-mem-write-p (at r 0))))))
-    (vec (xwf-bind-sites (at pv 0) ac (at st 0)) (if bulk-p (at st 1) (put (at st 1) (at r 3) pv)) (at st 2) (at st 3)
-         (at st 4))))
+;; Push `pv` onto `trk` at heights `nh .. nh + np - 1` (highest height ends on top).
+(def- xwf-trk-push-n ((trk list) (nh i64) (np i64) (pv any)) -> list
+  (if (or (null pv) (fx<= np 0)) trk (xwf-trk-push-n (cons (vec nh pv) trk) (fx+ nh 1) (fx- np 1) pv)))
 
-;; Fold access `ac` into the `fd` record of every site in `ss` (the worst `offset + width`, and any write).
-(def- xwf-bind-sites ((ss list) (ac vec) (fd any)) -> any
+;; True when `trk` has a tracked `i32.const`, site-carrying, or parameter-derived value at height `>= fl`.
+(def- xwf-trk-has-const-p ((trk list) (fl i64)) -> bool
+  (cond
+    ((not (and (pairp trk) (fx>= (at (car trk) 0) fl))) nil)
+    ((let ((pv (at (car trk) 1))) (or (not (at pv 4)) (pairp (at pv 0)) (xwf-ps-any-p (at pv 5)))) t)
+    (t (xwf-trk-has-const-p (cdr trk) fl))))
+
+;; True when `off` is a 5-byte padded memarg offset site in `m` (eligible for `R_WASM_MEMORY_ADDR_LEB`).
+(def- xwf-padded-memarg-p ((off i64) (m any)) -> bool
+  (let ((st (get (get m "sites") off)))
+    (and (vecp st) (fx= (at st 0) 4) (fx= (at st 1) 5))))
+
+;; Update body-state `bs` fields cleanly (13-slot vector).
+(def- xwf-bs-with ((bs vec) (i i64) v) -> vec
+  (vec (if (fx= i 0) v (at bs 0)) (if (fx= i 1) v (at bs 1)) (if (fx= i 2) v (at bs 2))
+       (if (fx= i 3) v (at bs 3)) (if (fx= i 4) v (at bs 4)) (if (fx= i 5) v (at bs 5))
+       (if (fx= i 6) v (at bs 6)) (if (fx= i 7) v (at bs 7)) (if (fx= i 8) v (at bs 8))
+       (at bs 9) (at bs 10) (if (fx= i 11) v (at bs 11)) (if (fx= i 12) v (at bs 12))))
+
+;; Bind the provenance `pv` of an address operand into `(cons ms bs)`: relocatable sites fold into `fd`, parameter
+;; indices fold into `pac` (preserving exact `(width, offset, wr)` for unmodified params in `epset`, and into `pmem`
+;; when feeding a 5-byte padded memarg site), and known constant/relocatable memarg bases merge into `kb`. `wr-mode`
+;; is -1 to infer from `r`, 0 to force a read, or 1 to force a write.
+(def- xwf-bind-addr ((r vec) (ar i64) (pv vec) (wr-mode i64) (m any) (ms vec) (bs vec)) -> (pair vec vec)
+  (let* ((bulk-p (fx= ar 3))
+         (wr (cond ((fx= wr-mode 1) t) ((fx= wr-mode 0) nil) (bulk-p t) (t (xwf-mem-write-p (at r 0)))))
+         (ac-dr (vec 0 0 wr))
+         (ac-ex (if (or bulk-p (fx>= wr-mode 0)) ac-dr (vec (at r 1) (at r 2) wr)))
+         (fd2 (xwf-bind-sites (at pv 0) (at pv 6) ac-ex ac-dr (at ms 0)))
+         (kb0 (at ms 1))
+         (kb2 (if (and (not bulk-p) (fx< wr-mode 0) (or (not (at pv 4)) (pairp (at pv 0))))
+                (put kb0 (at r 3) (xwf-pv-or (get kb0 (at r 3)) (xwf-pv-sites-copy pv))) kb0))
+         (pm (at pv 5)) (epm (at pv 7))
+         (pac0 (at bs 5))
+         (pac2 (if (xwf-ps-empty-p pm) pac0 (xwf-bind-params pm epm ac-ex ac-dr pac0)))
+         (pmem0 (at bs 12))
+         (pmem2 (if (and (not bulk-p) (fx< wr-mode 0) (xwf-ps-any-p pm) (xwf-padded-memarg-p (at r 3) m))
+                  (put pmem0 (at r 3) (xwf-pp-or (get pmem0 (at r 3)) (cons pm epm))) pmem0))
+         (bs2 (if (and (eq pac2 pac0) (eq pmem2 pmem0)) bs
+                (vec (at bs 0) (at bs 1) (at bs 2) (at bs 3) (at bs 4) pac2 (at bs 6)
+                     (at bs 7) (at bs 8) (at bs 9) (at bs 10) (at bs 11) pmem2))))
+    (cons (vec fd2 kb2 (at ms 2) (at ms 3) (at ms 4) (at ms 5)) bs2)))
+
+;; Bind a callee's parameter access extent `cac` = `(vec width offset wr)` onto caller argument provenance `pv`.
+(def- xwf-bind-call-ac ((pv vec) (cac vec) (ms vec) (bs vec)) -> (pair vec vec)
+  (let* ((ac-dr (vec 0 0 (at cac 2)))
+         (fd2 (xwf-bind-sites (at pv 0) (at pv 6) cac ac-dr (at ms 0)))
+         (pac2 (xwf-bind-params (at pv 5) (at pv 7) cac ac-dr (at bs 5))))
+    (cons (vec fd2 (at ms 1) (at ms 2) (at ms 3) (at ms 4) (at ms 5)) (xwf-bs-with bs 5 pac2))))
+
+;; Fold access `ac-ex` (for exact unmodified sites in `es`) or `ac-dr` (for arithmetic-derived sites) into the `fd`
+;; record of every site in `ss`.
+(def- xwf-bind-sites ((ss list) (es list) (ac-ex vec) (ac-dr vec) (fd any)) -> any
   (if (null ss)
     fd
-    (let* ((o (get fd (car ss)))
-           (w (if (and (vecp o) (fx>= (fx+ (at o 0) (at o 1)) (fx+ (at ac 0) (at ac 1)))) o ac)))
-      (xwf-bind-sites (cdr ss) ac (put fd (car ss) (vec (at w 0) (at w 1) (or (at ac 2) (and (vecp o) (at o 2)))))))))
+    (let* ((s (car ss)) (ac (if (xwf-memq s es) ac-ex ac-dr)))
+      (xwf-bind-sites (cdr ss) es ac-ex ac-dr (put fd s (xwf-ac-join (get fd s) ac))))))
+
+;; Fold access `ac-ex` (for exact unmodified params in `eps`) or `ac-dr` into `pac` for every param in `ps`.
+(def- xwf-bind-params ((ps any) (eps any) (ac-ex vec) (ac-dr vec) (pac any)) -> any
+  (cond
+    ((xwf-ps-empty-p ps) pac)
+    ((fixnump ps) (xwf-bind-ps-lo ps 0 eps ac-ex ac-dr pac))
+    (t (xwf-bind-ps-hi (cdr ps) eps ac-ex ac-dr (xwf-bind-ps-lo (car ps) 0 eps ac-ex ac-dr pac)))))
+
+;; Fold set bits of low-param mask `m` (starting at index `i`) into `pac`.
+(def- xwf-bind-ps-lo ((m i64) (i i64) (eps any) (ac-ex vec) (ac-dr vec) (pac any)) -> any
+  (if (fx= m 0)
+    pac
+    (let ((p2 (if (fx= (fxand m 1) 0) pac
+                (put pac i (xwf-ac-join (get pac i) (if (xwf-ps-has-p eps i) ac-ex ac-dr))))))
+      (xwf-bind-ps-lo (fxshr m 1) (fx+ i 1) eps ac-ex ac-dr p2))))
+
+;; Fold high-param list `xs` into `pac`.
+(def- xwf-bind-ps-hi ((xs list) (eps any) (ac-ex vec) (ac-dr vec) (pac any)) -> any
+  (if (null xs)
+    pac
+    (let ((p (car xs)))
+      (xwf-bind-ps-hi (cdr xs) eps ac-ex ac-dr (put pac p (xwf-ac-join (get pac p) (if (xwf-ps-has-p eps p) ac-ex ac-dr)))))))
 
 ;; Merge every tracked value at height `>= max(lo, floor)` of `trk` (top first) into result slot `height - lo` of
-;; the branch provenance of frame level `lvl` in state `st`, charging the module-wide merge budget once per value.
-(def- xwf-carry ((trk list) (lo i64) (floor i64) (lvl i64) (st vec)) -> vec
+;; frame level `lvl`, charging the module-wide merge budget once per value: `(cons ms bs)`.
+(def- xwf-carry ((trk list) (lo i64) (floor i64) (lvl i64) (ms vec) (bs vec)) -> (pair vec vec)
   (let ((fl (xwf-max lo floor)))
     (if (and (pairp trk) (fx>= (at (car trk) 0) fl))
-      (let ((r (xwf-carry-loop trk lo fl (get (at st 3) lvl) (at st 4))))
-        (vec (at st 0) (at st 1) (at st 2) (put (at st 3) lvl (car r)) (cdr r)))
-      st)))
+      (let ((r (xwf-carry-loop trk lo fl (get (at bs 1) lvl) (at ms 2))))
+        (cons (vec (at ms 0) (at ms 1) (cdr r) (at ms 3) (at ms 4) (at ms 5))
+              (xwf-bs-with bs 1 (put (at bs 1) lvl (car r)))))
+      (cons ms bs))))
 
 ;; Fold the tracked values of `trk` at heights `>= fl` into slot map `am` (slot -> provenance): `(am . budget)`.
 (def- xwf-carry-loop ((trk list) (lo i64) (fl i64) (am any) (bud i64)) -> (pair any i64)
@@ -1712,22 +1964,36 @@
     (t (let ((k (fx- (at (car trk) 0) lo)))
          (xwf-carry-loop (cdr trk) lo fl (put am k (xwf-pv-or (get am k) (at (car trk) 1))) (fx- bud 1))))))
 
-;; Merge the values a branch to label `l` (taken at depth `d`, current frame base `base`, stack height `h`) carries
-;; into its target: a block/`if` frame accumulates its top `results` values, a loop frame with parameters fails
-;; closed on any tracked value (back-edges are not re-iterated), and the function label carries nothing.
-(def- xwf-carry-label ((l i64) (trk list) (h i64) (base i64) (d i64) (st vec)) -> vec
-  (let* ((lvl (fx- d l)) (fr (if (fx> lvl 0) (get (at st 2) lvl) nil)))
+;; Fold top `nrets` tracked stack values into the body's return provenance `rret` in `bs`, preserving identity
+;; constant bounds, `esites`, and `epset`.
+(def- xwf-fold-ret ((trk list) (h i64) (base i64) (bs vec)) -> vec
+  (let ((nr (at bs 9)))
+    (if (fx<= nr 0) bs
+      (let* ((lo (xwf-max base (fx- h nr)))
+             (rv (xwf-pv-copy (car (xwf-trk-take trk lo lo (fx- h 1) nil)))))
+        (if (null rv) bs (xwf-bs-with bs 7 (xwf-pv-or (at bs 7) rv)))))))
+
+;; Merge the values and local taint a branch to label `l` carries into its target: block/`if` accumulates stack
+;; results and `eloc[lvl]`; a loop fails closed on tracked `i32.const`/param loop params and records `loc` in
+;; `lbk[lvl]` for bounded fixpoint re-entry; the function label folds into `rret`.
+(def- xwf-carry-label ((l i64) (trk list) (h i64) (base i64) (d i64) (ms vec) (bs vec)) -> (pair vec vec)
+  (let* ((lvl (fx- d l)) (fr (if (fx> lvl 0) (get (at bs 0) lvl) nil)) (loc (at bs 2)))
     (cond
-      ((not (vecp fr)) st)
+      ((fx= lvl 0) (cons ms (xwf-fold-ret trk h base bs)))
+      ((not (vecp fr)) (cons ms bs))
       ((fx= (at fr 3) 3)
-       (if (and (fx> (at fr 1) 0) (pairp trk) (fx>= (at (car trk) 0) (xwf-max base (fx- h (at fr 1)))))
+       (if (and (fx> (at fr 1) 0) (xwf-trk-has-const-p trk (xwf-max base (fx- h (at fr 1)))))
          (xwf-die "tracked i32.const value carried into loop parameters by a back-edge (loop-carried addresses are not re-iterated)")
-         st))
-      (t (xwf-carry trk (fx- h (at fr 2)) base lvl st)))))
+         (cons ms (xwf-bs-with bs 4 (put (at bs 4) lvl (xwf-loc-join (get (at bs 4) lvl) loc))))))
+      (t
+       (let* ((c (xwf-carry trk (fx- h (at fr 2)) base lvl ms bs)) (b1 (cdr c)))
+         (cons (car c) (xwf-bs-with b1 3 (put (at b1 3) lvl (xwf-loc-join (get (at b1 3) lvl) loc)))))))))
 
 ;; Carry the values of a `br_table` to every label in `ls`.
-(def- xwf-carry-labels ((ls list) (trk list) (h i64) (base i64) (d i64) (st vec)) -> vec
-  (if (null ls) st (xwf-carry-labels (cdr ls) trk h base d (xwf-carry-label (car ls) trk h base d st))))
+(def- xwf-carry-labels ((ls list) (trk list) (h i64) (base i64) (d i64) (ms vec) (bs vec)) -> (pair vec vec)
+  (if (null ls) (cons ms bs)
+    (let ((r (xwf-carry-label (car ls) trk h base d ms bs)))
+      (xwf-carry-labels (cdr ls) trk h base d (car r) (cdr r)))))
 
 ;; Tracked result entries `(vec (base + k) provenance)` for the ascending result slots `ks` (below `nr`) of slot map
 ;; `am`, pushed onto `below` so the highest slot ends on top.
@@ -1741,70 +2007,274 @@
 (def- xwf-ctl-depth ((ctl list)) -> i64
   (if (pairp ctl) (at (car ctl) 4) 0))
 
-;; `end` of frame `fr` (top of `ctl`) at height `h`: the fall-through results (plus, for an `if` without `else`, the
-;; parameters its implicit else arm passes through) join the provenance branches carried to it, and the merged result
-;; slots `base .. base + results - 1` replace everything above `base`.
-(def- xwf-stk-end ((iv vec) (j i64) (trk list) (h i64) (ctl list) (m any) (st vec)) -> vec
+;; `end` of frame `fr` (top of `ctl`) at height `h`: for a `loop` whose back-edges added new local or global-param
+;; taint beyond its entry state, re-enter the loop body (capped at 64 re-entries per distinct loop start index);
+;; otherwise join fall-through results, branch results, and local taint across all exits.
+(def- xwf-stk-end ((iv vec) (j i64) (trk list) (h i64) (ctl list) (m any) (ms vec) (bs vec)) -> (pair vec vec)
   (let* ((fr (car ctl)) (base (at fr 0)) (nr (at fr 2)) (lvl (at fr 4))
-         (s1 (xwf-carry trk (fx- h nr) base lvl st))
-         (s2 (if (and (fx= (at fr 3) 4) (not (at fr 6))) (xwf-carry (at fr 5) base base lvl s1) s1))
-         (am (get (at s2 3) lvl)))
-    (xwf-stk-loop iv j (xwf-trk-results (map-keys am) am base nr (xwf-trk-below trk base)) (fx+ base nr) (cdr ctl) m s2)))
+         (bk (if (fx= (at fr 3) 3) (get (at bs 4) lvl) nil))
+         (gch (and (fx= (at fr 3) 3) (not (null bk)) (not (xwf-pmap-sub-p (at bs 11) (at fr 9))))))
+    (if (and (fx= (at fr 3) 3) (or (and (not (null bk)) (not (xwf-loc-sub-p bk (at fr 7)))) gch))
+      (let* ((ls (at fr 8)) (lc (get-or (at bs 8) ls 0)))
+        (if (fx>= lc 64)
+          (xwf-die "loop local-taint propagation exceeded 64 iterations")
+          (let* ((loc2 (xwf-loc-join (at fr 7) bk)) (gwr2 (at bs 11))
+                 (fr2 (vec base (at fr 1) nr 3 lvl (at fr 5) nil loc2 ls gwr2))
+                 (bs2 (vec (put (at bs 0) lvl fr2) (put (at bs 1) lvl (map)) loc2 (put (at bs 3) lvl nil)
+                           (put (at bs 4) lvl nil) (at bs 5) (at bs 6) (at bs 7) (put (at bs 8) ls (fx+ lc 1))
+                           (at bs 9) (at bs 10) gwr2 (at bs 12))))
+            (xwf-stk-loop iv ls (at fr 5) (fx+ base (at fr 1)) (cons fr2 (cdr ctl)) m ms bs2))))
+      (let* ((c1 (xwf-carry trk (fx- h nr) base lvl ms bs))
+             (c2 (if (and (fx= (at fr 3) 4) (not (at fr 6))) (xwf-carry (at fr 5) base base lvl (car c1) (cdr c1)) c1))
+             (b2 (cdr c2)) (am (get (at b2 1) lvl))
+             (l1 (xwf-loc-join (at b2 2) (get (at b2 3) lvl)))
+             (l2 (if (and (fx= (at fr 3) 4) (not (at fr 6))) (xwf-loc-join l1 (at fr 7)) l1))
+             (b3 (xwf-bs-with b2 2 l2)))
+        (xwf-stk-loop iv j (xwf-trk-results (map-keys am) am base nr (xwf-trk-below trk base)) (fx+ base nr) (cdr ctl) m (car c2) b3)))))
 
-;; `br`/`br_if`/`br_table` record `r` at height `h`: pop the `br_if`/`br_table` operand, merge the carried values into
-;; every target, then continue (`br_if`) or cut to the frame base (stack-polymorphic `br`/`br_table`).
-(def- xwf-stk-branch ((iv vec) (j i64) (r vec) (trk list) (h i64) (ctl list) (m any) (st vec)) -> vec
+;; `br`/`br_if`/`br_table` record `r` at height `h`: pop the `br_if`/`br_table` operand, merge the carried values and
+;; local taint into every target, then continue (`br_if`) or cut to the frame base (unconditional exit).
+(def- xwf-stk-branch ((iv vec) (j i64) (r vec) (trk list) (h i64) (ctl list) (m any) (ms vec) (bs vec)) -> (pair vec vec)
   (let* ((op (at r 0)) (base (if (pairp ctl) (at (car ctl) 0) 0)) (d (xwf-ctl-depth ctl))
          (h1 (if (fx= op 12) h (xwf-max base (fx- h 1))))
          (trk1 (if (fx= op 12) trk (xwf-trk-below trk h1)))
-         (st2 (if (fx= op 14) (xwf-carry-labels (at r 3) trk1 h1 base d st) (xwf-carry-label (at r 1) trk1 h1 base d st))))
+         (cr (if (fx= op 14) (xwf-carry-labels (at r 3) trk1 h1 base d ms bs) (xwf-carry-label (at r 1) trk1 h1 base d ms bs))))
     (if (fx= op 13)
-      (xwf-stk-loop iv j trk1 h1 ctl m st2)
-      (xwf-stk-loop iv j (xwf-trk-below trk1 base) base ctl m st2))))
+      (xwf-stk-loop iv j trk1 h1 ctl m (car cr) (cdr cr))
+      (xwf-stk-loop iv j (xwf-trk-below trk1 base) base ctl m (car cr) (xwf-bs-with (cdr cr) 2 (map))))))
 
-;; Open `block`/`loop`/`if` record `r` at height `h`: frame `(vec base params results op level entry-trk else-p)`
-;; (the `if` operand popped first; `entry-trk` restores the parameters for the `else` arm), indexed by level in `lv`
-;; with a fresh branch-provenance slot map in `acc`.
-(def- xwf-stk-open ((iv vec) (j i64) (r vec) (trk list) (h i64) (ctl list) (m any) (st vec)) -> vec
+;; Open `block`/`loop`/`if` record `r` at height `h`: frame `(vec base params results op level entry-trk else-p
+;; entry-loc start-idx entry-gwr)` indexed by level in `lv` with fresh branch-provenance maps.
+(def- xwf-stk-open ((iv vec) (j i64) (r vec) (trk list) (h i64) (ctl list) (m any) (ms vec) (bs vec)) -> (pair vec vec)
   (let* ((op (at r 0)) (base (if (pairp ctl) (at (car ctl) 0) 0)) (be (xwf-bt-effect (at r 1) m))
          (h1 (if (fx= op 4) (xwf-max base (fx- h 1)) h))
          (trk1 (if (fx= op 4) (xwf-trk-below trk h1) trk))
          (lvl (fx+ (xwf-ctl-depth ctl) 1))
-         (fr (vec (xwf-max base (fx- h1 (car be))) (car be) (cdr be) op lvl trk1 nil)))
-    (xwf-stk-loop iv j trk1 h1 (cons fr ctl) m
-      (vec (at st 0) (at st 1) (put (at st 2) lvl fr) (put (at st 3) lvl (map)) (at st 4)))))
+         (fr (vec (xwf-max base (fx- h1 (car be))) (car be) (cdr be) op lvl trk1 nil (at bs 2) j (at bs 11))))
+    (xwf-stk-loop iv j trk1 h1 (cons fr ctl) m ms
+      (vec (put (at bs 0) lvl fr) (put (at bs 1) lvl (map)) (at bs 2) (put (at bs 3) lvl nil) (put (at bs 4) lvl nil)
+           (at bs 5) (at bs 6) (at bs 7) (at bs 8) (at bs 9) (at bs 10) (at bs 11) (at bs 12)))))
 
-;; Abstract operand-stack interpretation of body `iv` from record `i`: `trk` holds the tracked values as `(vec height
-;; provenance)` (top first) over stack height `h`, `ctl` the open frames, and `st` the state `(vec fd kb lv acc bud)`.
-;; Each record pops and pushes by its exact Wasm arity (block params stay in place and reach the `else` arm,
-;; `local.tee` keeps its value, stack-polymorphic exits cut to the frame base); `select` merges its two value
-;; operands, and branch, `else`, and `end` merges carry provenance into block and `if` results, so every
-;; `i32.const` origin is bound to each memory access that pops it as operand 0. Returns the final `st` in O(n).
-(def- xwf-stk-loop ((iv vec) (i i64) (trk list) (h i64) (ctl list) (m any) (st vec)) -> vec
+;; Propagate caller argument `pv` (and its derived copy `dpv`) at parameter index `p` through callee per-global param
+;; writes `cgwr`.
+(def- xwf-call-gwr ((cgwr any) (p i64) (pv vec) (dpv any) (ms vec) (bs vec)) -> (pair vec vec)
+  (if (or (null cgwr) (fx= (map-len cgwr) 0))
+    (cons ms bs)
+    (map-fold (lambda (acc g pp)
+                (cond
+                  ((xwf-ps-has-p (cdr pp) p)
+                   (cons (xwf-ms-set-glob (car acc) g pv) (xwf-bs-add-gwr (cdr acc) g (at pv 5) (at pv 7))))
+                  ((and (vecp dpv) (xwf-ps-has-p (car pp) p))
+                   (cons (xwf-ms-set-glob (car acc) g dpv) (xwf-bs-add-gwr (cdr acc) g (at dpv 5) 0)))
+                  (t acc)))
+              (cons ms bs) cgwr)))
+
+;; Propagate caller argument `pv` (and its derived copy `dpv`) at parameter index `p` through callee padded-memarg
+;; param map `cpmem`.
+(def- xwf-call-pmem ((cpmem any) (p i64) (pv vec) (dpv any) (ms vec) (bs vec)) -> (pair vec vec)
+  (if (or (null cpmem) (fx= (map-len cpmem) 0))
+    (cons ms bs)
+    (map-fold (lambda (acc moff pp)
+                (let ((ex-p (xwf-ps-has-p (cdr pp) p)))
+                  (if (not (or ex-p (xwf-ps-has-p (car pp) p)))
+                    acc
+                    (let* ((m0 (car acc)) (b0 (cdr acc)) (kb0 (at m0 1))
+                           (spv (if ex-p (xwf-pv-sites-copy pv) (if (vecp dpv) (xwf-pv-sites-only dpv) nil)))
+                           (m1 (if (vecp spv)
+                                 (vec (at m0 0) (put kb0 moff (xwf-pv-or (get kb0 moff) spv))
+                                      (at m0 2) (at m0 3) (at m0 4) (at m0 5))
+                                 m0))
+                           (pm (if ex-p (at pv 5) (if (vecp dpv) (at dpv 5) 0)))
+                           (epm (if ex-p (at pv 7) 0)) (pm0 (at b0 12))
+                           (b1 (if (xwf-ps-any-p pm) (xwf-bs-with b0 12 (put pm0 moff (xwf-pp-or (get pm0 moff) (cons pm epm)))) b0)))
+                      (cons m1 b1)))))
+              (cons ms bs) cpmem)))
+
+;; Apply a defined callee's summary `csum` = `(vec crret cpac cgwr cpmem)` to arguments at heights `[p0, h)` of
+;; `trk`, binding exact/derived parameter access extents, globals, memargs, and return provenance into `ms`/`bs`,
+;; returning `(vec ms bs ret-pv)`.
+(def- xwf-call-args ((trk list) (p0 i64) (csum vec) (m any) (ms vec) (bs vec) (ret any)) -> vec
+  (if (not (and (pairp trk) (fx>= (at (car trk) 0) p0)))
+    (let* ((cr (at csum 0)) (r1 (xwf-pv-or ret (xwf-pv-sites-copy cr))))
+      (vec ms bs r1))
+    (let* ((e (car trk)) (pv (at e 1)) (dpv (xwf-pv-derive pv)) (p (fx- (at e 0) p0))
+           (cr (at csum 0)) (cac (get (at csum 1) p))
+           (c1 (if (vecp cac) (xwf-bind-call-ac pv cac ms bs) (cons ms bs)))
+           (c2 (xwf-call-gwr (at csum 2) p pv dpv (car c1) (cdr c1)))
+           (c3 (xwf-call-pmem (at csum 3) p pv dpv (car c2) (cdr c2)))
+           (ret2 (cond
+                   ((and (vecp cr) (xwf-ps-has-p (at cr 7) p)) (xwf-pv-or ret (xwf-pv-copy pv)))
+                   ((and (vecp dpv) (vecp cr) (xwf-ps-has-p (at cr 5) p)) (xwf-pv-or ret dpv))
+                   (t ret))))
+      (xwf-call-args (cdr trk) p0 csum m (car c3) (cdr c3) ret2))))
+
+;; Conservatively handle an opaque call (`call_indirect`, `return_call_indirect`, or foreign import): every tracked
+;; argument in `[lo, hi)` is bound with `wr-mode = 1` (rejecting `__heap_base`/`.rodata`/undefined provenance) and
+;; propagated to the return value.
+(def- xwf-call-opaque ((trk list) (lo i64) (hi i64) (m any) (ms vec) (bs vec) (ret any)) -> vec
+  (if (not (and (pairp trk) (fx>= (at (car trk) 0) lo)))
+    (vec ms bs ret)
+    (let* ((e (car trk)) (pos (at e 0)) (dpv (if (fx< pos hi) (xwf-pv-derive (at e 1)) nil))
+           (c1 (if (vecp dpv) (xwf-bind-addr (vec 0 0 0 0) 1 dpv 1 m ms bs) (cons ms bs))))
+      (xwf-call-opaque (cdr trk) lo hi m (car c1) (cdr c1) (if (vecp dpv) (xwf-pv-or ret dpv) ret)))))
+
+;; Handle `call` (16), `call_indirect` (17), `return_call` (18), and `return_call_indirect` (19).
+(def- xwf-stk-call ((iv vec) (j i64) (r vec) (trk list) (h i64) (ctl list) (m any) (ms vec) (bs vec)) -> (pair vec vec)
+  (let* ((op (at r 0)) (ind-p (or (fx= op 17) (fx= op 19))) (tail-p (or (fx= op 18) (fx= op 19)))
+         (base (if (pairp ctl) (at (car ctl) 0) 0))
+         (ty (at (get m "types") (if ind-p (at r 1) (at (get m "ftv") (at r 1)))))
+         (k (at ty 2)) (nr (at ty 3)) (npop (if ind-p (fx+ k 1) k))
+         (p0 (fx- h npop)) (nh (xwf-max base p0)) (nfi (xwf-mget m "nfimp"))
+         (csum (if (and (not ind-p) (fx>= (at r 1) nfi)) (get (at ms 4) (fx- (at r 1) nfi)) nil))
+         (cr (if (vecp csum)
+               (xwf-call-args trk (xwf-max base p0) csum m ms bs nil)
+               (xwf-call-opaque trk (xwf-max base p0) (fx+ p0 k) m ms bs nil)))
+         (ms2 (at cr 0)) (bs2 (at cr 1)) (rv (at cr 2)) (rest (xwf-trk-below trk nh)))
+    (if tail-p
+      (let ((b3 (if (null rv) bs2 (xwf-bs-with bs2 7 (xwf-pv-or (at bs2 7) rv)))))
+        (xwf-stk-loop iv j (xwf-trk-below rest base) base ctl m ms2 (xwf-bs-with b3 2 (map))))
+      (xwf-stk-loop iv j (xwf-trk-push-n rest nh nr rv) (fx+ nh nr) ctl m ms2 bs2))))
+
+;; Update local `l` in `bs` to derived provenance `spv` (removing when nil).
+(def- xwf-bs-set-loc ((bs vec) (l i64) (spv any)) -> vec
+  (xwf-bs-with bs 2 (if (null spv) (del (at bs 2) l) (put (at bs 2) l spv))))
+
+;; Record parameter pair `(cons ps eps)` written to non-SP global `g` in `bs[11]` (`gwr`).
+(def- xwf-bs-add-gwr ((bs vec) (g i64) (ps any) (eps any)) -> vec
+  (if (xwf-ps-empty-p ps) bs
+    (xwf-bs-with bs 11 (put (at bs 11) g (xwf-pp-or (get (at bs 11) g) (cons ps eps))))))
+
+;; Record a site-carrying store to non-SP global `g` in `ms` (flagging change when new sites or exact-sites are added).
+(def- xwf-ms-set-glob ((ms vec) (g i64) (pv any)) -> vec
+  (let ((spv (xwf-pv-sites-copy pv)))
+    (if (null spv) ms
+      (let* ((gm (at ms 3)) (old (get gm g)))
+        (if (xwf-pv-sub-p spv old) ms
+          (vec (at ms 0) (at ms 1) (at ms 2) (put gm g (xwf-pv-or old spv)) (at ms 4) t))))))
+
+;; Abstract operand-stack interpretation of body `iv` from record `i`: propagates relocatable `i32.const` and parameter
+;; provenance through arithmetic, bitwise, conversions, SIMD (including `v128.load*_lane`), `select`, locals, non-SP
+;; globals (sites + per-global param summaries), structured control flow (per-loop local/global fixpoint), `memory.copy`
+;; src+dest, and direct/indirect/foreign calls, rejecting direct, stack/register, local, global, and call-propagated
+;; memory-access bases derived from `__heap_base` and writes to `.rodata` (values stored into and reloaded from linear
+;; memory, such as allocator metadata, are not tracked through linear memory).
+(def- xwf-stk-loop ((iv vec) (i i64) (trk list) (h i64) (ctl list) (m any) (ms vec) (bs vec)) -> (pair vec vec)
   (let* ((r (at iv i)) (op (at r 0)) (base (if (pairp ctl) (at (car ctl) 0) 0)) (j (fx+ i 1)))
     (cond
-      ((and (fx= op 11) (null ctl)) st)
-      ((fx= op 11) (xwf-stk-end iv j trk h ctl m st))
+      ((and (fx= op 11) (null ctl)) (cons ms (xwf-fold-ret trk h 0 bs)))
+      ((fx= op 11) (xwf-stk-end iv j trk h ctl m ms bs))
       ((fx= op 5)
-       (let ((fr (car ctl)))
+       (let* ((fr (car ctl)) (lvl (at fr 4))
+              (c1 (xwf-carry trk (fx- h (at fr 2)) base lvl ms bs)) (b1 (cdr c1))
+              (b2 (vec (at b1 0) (at b1 1) (at fr 7) (put (at b1 3) lvl (xwf-loc-join (get (at b1 3) lvl) (at b1 2)))
+                       (at b1 4) (at b1 5) (at b1 6) (at b1 7) (at b1 8) (at b1 9) (at b1 10) (at b1 11) (at b1 12))))
          (xwf-stk-loop iv j (at fr 5) (fx+ base (at fr 1))
-           (cons (vec base (at fr 1) (at fr 2) 4 (at fr 4) (at fr 5) t) (cdr ctl)) m (xwf-carry trk (fx- h (at fr 2)) base (at fr 4) st))))
-      ((and (fx>= op 2) (fx<= op 4)) (xwf-stk-open iv j r trk h ctl m st))
-      ((and (fx>= op 12) (fx<= op 14)) (xwf-stk-branch iv j r trk h ctl m st))
-      ((fx= op 34) (xwf-stk-loop iv j trk (if (fx> h base) h (fx+ h 1)) ctl m st))
-      ((fx= op 65) (xwf-stk-loop iv j (cons (vec h (xwf-pv-const (at r 1) (at r 2))) trk) (fx+ h 1) ctl m st))
+           (cons (vec base (at fr 1) (at fr 2) 4 lvl (at fr 5) t (at fr 7) (at fr 8) (at fr 9)) (cdr ctl)) m (car c1) b2)))
+      ((and (fx>= op 2) (fx<= op 4)) (xwf-stk-open iv j r trk h ctl m ms bs))
+      ((and (fx>= op 12) (fx<= op 14)) (xwf-stk-branch iv j r trk h ctl m ms bs))
+      ((fx= op 15)
+       (let ((b2 (xwf-fold-ret trk h base bs)))
+         (xwf-stk-loop iv j (xwf-trk-below trk base) base ctl m ms (xwf-bs-with b2 2 (map)))))
+      ((and (fx>= op 16) (fx<= op 19)) (xwf-stk-call iv j r trk h ctl m ms bs))
+      ((fx= op 32)
+       (let ((lpv (get (at bs 2) (at r 1))))
+         (xwf-stk-loop iv j (if (vecp lpv) (cons (vec h lpv) trk) trk) (fx+ h 1) ctl m ms bs)))
+      ((fx= op 33)
+       (let* ((nh (xwf-max base (fx- h 1))) (tk (xwf-trk-take trk nh (if (fx> h base) nh -1) nh nil)))
+         (xwf-stk-loop iv j (cdr tk) nh ctl m ms (xwf-bs-set-loc bs (at r 1) (xwf-pv-copy (car tk))))))
+      ((fx= op 34)
+       (let* ((h1 (if (fx> h base) h (fx+ h 1))) (top (xwf-trk-at trk (fx- h1 1))))
+         (xwf-stk-loop iv j trk h1 ctl m ms (xwf-bs-set-loc bs (at r 1) (xwf-pv-copy top)))))
+      ((fx= op 35)
+       (let ((gpv (if (fx= (at r 1) (at bs 10)) nil
+                    (xwf-pv-or (get (at ms 3) (at r 1)) (xwf-ps-pv (get (at bs 11) (at r 1)))))))
+         (xwf-stk-loop iv j (if (vecp gpv) (cons (vec h gpv) trk) trk) (fx+ h 1) ctl m ms bs)))
+      ((fx= op 36)
+       (let* ((nh (xwf-max base (fx- h 1))) (tk (xwf-trk-take trk nh (if (fx> h base) nh -1) nh nil))
+              (tv (car tk)))
+         (xwf-stk-loop iv j (cdr tk) nh ctl m
+           (if (fx= (at r 1) (at bs 10)) ms (xwf-ms-set-glob ms (at r 1) tv))
+           (if (or (fx= (at r 1) (at bs 10)) (not (vecp tv))) bs (xwf-bs-add-gwr bs (at r 1) (at tv 5) (at tv 7))))))
+      ((fx= op 65) (xwf-stk-loop iv j (cons (vec h (xwf-pv-const (at r 1) (at r 2))) trk) (fx+ h 1) ctl m ms bs))
       ((or (fx= op 27) (fx= op 28))
        (let* ((p0 (fx- h 3)) (nh (xwf-max base p0)) (tk (xwf-trk-take trk nh (xwf-max p0 base) (fx+ p0 1) nil)))
-         (xwf-stk-loop iv j (if (null (car tk)) (cdr tk) (cons (vec nh (car tk)) (cdr tk))) (fx+ nh 1) ctl m st)))
+         (xwf-stk-loop iv j (if (null (car tk)) (cdr tk) (cons (vec nh (car tk)) (cdr tk))) (fx+ nh 1) ctl m ms bs)))
       (t
-       (let* ((ef (xwf-effect r m)) (k (car ef)))
+       (let* ((ef (xwf-effect r m)) (k (car ef)) (np (cdr ef)))
          (if (fx< k 0)
-           (xwf-stk-loop iv j (xwf-trk-below trk base) base ctl m st)
-           (let* ((p0 (fx- h k)) (nh (xwf-max base p0))
-                  (tk (xwf-trk-take trk nh (if (and (fx> k 0) (fx>= p0 base)) p0 -1) p0 nil))
-                  (ar (xwf-mem-arity op)))
-             (xwf-stk-loop iv j (cdr tk) (fx+ nh (cdr ef)) ctl m
-               (if (and (fx> ar 0) (vecp (car tk))) (xwf-bind-addr r ar (car tk) st) st)))))))))
+           (xwf-stk-loop iv j (xwf-trk-below trk base) base ctl m ms (xwf-bs-with bs 2 (map)))
+           (let* ((p0 (fx- h k)) (nh (xwf-max base p0)) (ar (xwf-mem-arity op)))
+             (if (fx> ar 0)
+               (let* ((a0 (if (and (fx> k 0) (fx>= p0 base)) (xwf-trk-at trk p0) nil))
+                      (a1 (if (and (fx= op 65546) (fx>= (fx+ p0 1) base)) (xwf-trk-at trk (fx+ p0 1)) nil))
+                      (l1 (if (and (fx>= op 131156) (fx<= op 131159) (fx>= (fx+ p0 1) base))
+                            (xwf-pv-derive (xwf-trk-at trk (fx+ p0 1))) nil))
+                      (c1 (if (vecp a0) (xwf-bind-addr r ar a0 -1 m ms bs) (cons ms bs)))
+                      (c2 (if (vecp a1) (xwf-bind-addr r ar a1 0 m (car c1) (cdr c1)) c1))
+                      (rest (xwf-trk-below trk nh))
+                      (trk2 (if (null l1) rest (cons (vec nh l1) rest))))
+                 (xwf-stk-loop iv j trk2 (fx+ nh np) ctl m (car c2) (cdr c2)))
+               (let* ((tk (xwf-trk-take trk nh (if (and (fx> k 0) (fx>= p0 base)) p0 -1) (fx- h 1) nil))
+                      (spv (xwf-pv-derive (car tk))))
+                 (xwf-stk-loop iv j (xwf-trk-push-n (cdr tk) nh np spv) (fx+ nh np) ctl m ms bs))))))))))
+
+;; Run one pass of the stack provenance interpreter over every body in `bodies`, updating `ms` (including `fsum`).
+(def- xwf-stk-pass ((bodies list) (m any) (ms vec)) -> vec
+  (if (null bodies)
+    ms
+    (let* ((bd (car bodies)) (f (at bd 0)) (iv (at bd 1)) (np (at bd 2))
+           (node (fx- f (xwf-mget m "nfimp")))
+           (nrets (at (at (get m "types") (at (get m "ftv") f)) 3))
+           (bs0 (vec (map) (map) (xwf-seed-params 0 np (map)) (map) (map) (map) nil nil (map) nrets (get m "sp") (map) (map)))
+           (res (xwf-stk-loop iv 0 nil 0 nil m ms bs0))
+           (ms1 (car res)) (bs1 (cdr res))
+           (old (get (at ms1 4) node))
+           (nrret (at bs1 7)) (npac (at bs1 5)) (ngwr (at bs1 11)) (npmem (at bs1 12))
+           (ch (or (at ms1 5)
+                   (if (null old)
+                     (or (not (null nrret)) (fx> (map-len npac) 0)
+                         (fx> (map-len ngwr) 0) (fx> (map-len npmem) 0))
+                     (or (not (xwf-pv-sub-p nrret (at old 0)))
+                         (not (xwf-pac-sub-p npac (at old 1)))
+                         (not (xwf-pmap-sub-p ngwr (at old 2)))
+                         (not (xwf-pmap-sub-p npmem (at old 3)))))))
+           (nsum (if (null old) (vec nrret npac ngwr npmem)
+                   (vec (xwf-pv-or (at old 0) nrret) (xwf-pac-join (at old 1) npac)
+                        (xwf-pmap-join (at old 2) ngwr) (xwf-pmap-join (at old 3) npmem))))
+           (ms2 (vec (at ms1 0) (at ms1 1) (at ms1 2) (at ms1 3) (put (at ms1 4) node nsum) ch)))
+      (xwf-stk-pass (cdr bodies) m ms2))))
+
+;; Index bodies by defined-function node id into vector `bv`.
+(def- xwf-body-vec ((bodies list) (nfi i64) (bv !vec)) -> vec
+  (if (null bodies) bv
+    (let ((bd (car bodies))) (xwf-body-vec (cdr bodies) nfi (vec-set bv (fx- (at bd 0) nfi) bd)))))
+
+;; Flatten bottom-up SCC list `sccs` into an ordered list of body vectors (callees before callers).
+(def- xwf-order-sccs ((sccs list) (bv vec) (acc list)) -> list
+  (if (null sccs) (reverse acc)
+    (xwf-order-sccs (cdr sccs) bv (xwf-order-mem (car sccs) bv acc))))
+;; Append SCC member bodies onto reversed `acc`.
+(def- xwf-order-mem ((mem list) (bv vec) (acc list)) -> list
+  (if (null mem) acc (xwf-order-mem (cdr mem) bv (cons (at bv (car mem)) acc))))
+
+;; Order `bodies` bottom-up (callees before callers) via Tarjan SCCs on `aud` so acyclic call chains converge in 1 pass.
+(def- xwf-order-bodies ((bodies list) (aud list) (m any)) -> list
+  (let ((nd (xwf-mget m "ndef")))
+    (if (fx<= nd 1)
+      bodies
+      (let* ((g (xwf-graph aud (vec-make nd nil) (i64-vec-make nd 0) (map)))
+             (tr (xwf-tj (at g 0) nd 0 nil nil (i64-vec-make nd -1) (i64-vec-make nd -1) (i64-vec-make nd -1) 0 0 nil -1 nil))
+             (bv (xwf-body-vec bodies (xwf-mget m "nfimp") (vec-make nd nil))))
+        (xwf-order-sccs (reverse (at tr 0)) bv nil)))))
+
+;; Iterate stack provenance passes until globals and interprocedural summaries converge (1 pass for straight modules;
+;; fail closed past 32 passes).
+(def- xwf-stk-fix ((bodies list) (m any) (ms vec) (it i64)) -> vec
+  (let ((ms1 (xwf-stk-pass bodies m (vec (at ms 0) (at ms 1) (at ms 2) (at ms 3) (at ms 4) nil))))
+    (cond
+      ((not (at ms1 5)) ms1)
+      ((fx>= it 31) (xwf-die "interprocedural address-provenance fixpoint exceeded 32 passes"))
+      (t (xwf-stk-fix bodies m ms1 (fx+ it 1))))))
 
 ;;; ============================================================================
 ;;; Section 9: O(V + E) Tarjan SCCs, Fail-Closed Recursion Policy, and Shadow-Stack Certificate
@@ -1957,10 +2427,12 @@
       (t (at sv x)))))
 
 ;; Data-symbol addend bound: `0 <= addend` first, then a defined symbol with `addend <= size` (undefined data symbols
-;; are always rejected; `--allow-extern-c` never authorizes them).
+;; are rejected and `--allow-extern-c` never authorizes them, except a zero-addend value read of the linker-defined
+;; `__heap_base`, which xwf-check-access still forbids as a memory-access base).
 (def- xwf-check-addend ((sy vec) (ad i64) (pol any)) -> i64
   (cond
     ((fx< ad 0) (xwf-die (cat "relocation addend " (str ad) " is negative (data symbol " (at sy 2) ")")))
+    ((and (not (fx= (fxand (at sy 1) 16) 0)) (xwf-heap-base-sym-p sy) (fx= ad 0)) 0)
     ((not (fx= (fxand (at sy 1) 16) 0)) (xwf-die (cat "relocation against undefined data symbol " (at sy 2) " is forbidden")))
     ((fx> ad (at sy 6))
      (xwf-die (cat "relocation addend " (str ad) " is outside data symbol " (at sy 2) " (size " (str (at sy 6)) ")")))
@@ -1971,7 +2443,7 @@
 ;; (`offset` is the memarg offset for a relocated `i32.const` base, or the constant base `K` for a relocated memarg).
 (def- xwf-check-access ((sy vec) (ad i64) (off i64) (nb i64) (wr bool) (m any) (pol any)) -> i64
   (cond
-    ((not (fx= (fxand (at sy 1) 16) 0)) (xwf-check-addend sy ad pol))
+    ((not (fx= (fxand (at sy 1) 16) 0)) (xwf-die (cat "memory access through undefined data symbol " (at sy 2) " is forbidden")))
     ((fx> (fx+ (xwf-check-addend sy ad pol) (fx+ off nb)) (at sy 6))
      (xwf-die (cat "relocated " (str nb) "-byte access at addend " (str ad) " + offset " (str off) " overruns data symbol "
                    (at sy 2) " (size " (str (at sy 6)) ")")))
@@ -1991,9 +2463,9 @@
       ((fx>= ds 0)
        (xwf-die (cat "relocated i32.const address at CODE offset " (str ds) " and relocated memarg offset at "
                      (str off) " double-relocate one access")))
-      ((fx< (at kb 1) 0)
+      ((and (not (at kb 4)) (fx< (at kb 1) 0))
        (xwf-die (cat "negative i32.const base " (str (at kb 1)) " under the relocated memarg offset at CODE offset " (str off))))
-      (t (xwf-check-access sy ad (at kb 2) (at site 3) (at site 4) m pol)))))
+      (t (xwf-check-access sy ad (if (at kb 4) 0 (at kb 2)) (at site 3) (at site 4) m pol)))))
 
 ;; First site of `ss` already relocated (in `rel`), or -1.
 (def- xwf-first-rel ((ss list) (rel any)) -> i64
@@ -2047,6 +2519,7 @@
            ((and (fx= ty 2) (fx= (at sy 3) (get m "trap")))
             (xwf-die "R_WASM_TABLE_INDEX_I32 of the --wasm-trap-import handler is forbidden"))
            ((fx= ty 2) 0)
+           ((not (fx= (fxand (at sy 1) 16) 0)) (xwf-die (cat "reloc.DATA against undefined data symbol " (at sy 2) " is forbidden")))
            (t (progn (xwf-check-addend sy ad pol) 0))))))))
 
 ;; Decode and validate `n` relocation entries in strictly increasing, non-overlapping offset order, collecting the
@@ -2072,6 +2545,18 @@
            (xwf-data-reloc ty off (car xr) (car ar) d2 m pol)
            (xwf-reloc-loop b (cdr ar) e (fx- n 1) code-p (fx+ off w) d2 cov rel m pol)))))))
 
+;; Pre-collect all `reloc.CODE` offsets into `rel` before validating entries so reverse-order interprocedural and
+;; loop-carried double relocations (`R_WASM_MEMORY_ADDR_LEB` at a lower CODE offset than its `i32.const` origin)
+;; are always caught.
+(def- xwf-reloc-collect ((b u8-vec) (p i64) (e i64) (n i64) (rel any)) -> any
+  (if (fx<= n 0)
+    rel
+    (let* ((ty (xwf-byte b p e))
+           (orr (xwf-u32 b (fx+ p 1) e))
+           (xr (xwf-u32 b (cdr orr) e))
+           (ar (if (or (fx= ty 3) (fx= ty 4) (fx= ty 5)) (xwf-s32 b (cdr xr) e) (cons 0 (cdr xr)))))
+      (xwf-reloc-collect b (cdr ar) e (fx- n 1) (put rel (car orr) t)))))
+
 ;; Validate every stored relocation section, returning `m` with the covered index-site count in `covered`.
 (def- xwf-check-relocs ((b u8-vec) (rs list) (m any) (pol any) (seen any)) -> any
   (if (null rs)
@@ -2083,7 +2568,8 @@
         ((has seen (at r 0)) (xwf-die (cat "duplicate " (at r 0) " section")))
         ((not (fx= (car sr) want)) (xwf-die (cat (at r 0) " targets section " (str (car sr)) " (expected " (str want) ")")))
         (t
-         (let ((lr (xwf-reloc-loop b (cdr cr) e (car cr) code-p 0 0 0 (map) m pol)))
+         (let* ((rel0 (if code-p (xwf-reloc-collect b (cdr cr) e (car cr) (map)) (map)))
+                (lr (xwf-reloc-loop b (cdr cr) e (car cr) code-p 0 0 0 rel0 m pol)))
            (xwf-end-at (at lr 0) e (at r 0))
            (xwf-check-relocs b (cdr rs) (put m "covered" (fx+ (xwf-mget m "covered") (at lr 1))) pol
              (put seen (at r 0) t))))))))
@@ -2103,15 +2589,12 @@
     (xwf-mput "inm" (map)) (xwf-mput "sites" (map)) (xwf-mput "gl" nil) (xwf-mput "gv" (vec)) (xwf-mput "fty" nil)
     (xwf-mput "ibud" 2000000) (xwf-mput "bodies" nil) (xwf-mput "relocs" nil) (xwf-mput "datas" (vec)) (xwf-mput "types" (vec)) (xwf-mput "data-idx" -1) (xwf-mput "code-idx" -1)))
 
-;; Audit every decoded body (O(N) total): `(vec audited-bodies feeds protected kbase commits leaves)`, where `feeds`
-;; maps relocatable `i32.const` sites to the worst access they address, `protected` holds frame-immediate CODE
-;; offsets, `kbase` maps memarg offset sites to the merged `i32.const` base provenance, and the committed and leaf
-;; frame counts accumulate in the same pass.
-(def- xwf-audit-all ((bodies list) (m any) (pol any) (acc list) (st vec) (pr any) (nc i64) (nl i64)) -> vec
+;; Audit every decoded body (O(N) total): `(vec audited-bodies protected commits leaves)`.
+(def- xwf-audit-all ((bodies list) (m any) (pol any) (acc list) (pr any) (nc i64) (nl i64)) -> vec
   (if (null bodies)
-    (vec acc (at st 0) pr (at st 1) nc nl)
-    (let* ((a (xwf-audit-body (car bodies) m pol st pr)) (k (at a 4)))
-      (xwf-audit-all (cdr bodies) m pol (cons a acc) (at a 5) (at a 6) (if (fx= k 1) (fx+ nc 1) nc) (if (fx= k 2) (fx+ nl 1) nl)))))
+    (vec acc pr nc nl)
+    (let* ((a (xwf-audit-body (car bodies) m pol pr)) (k (at a 4)))
+      (xwf-audit-all (cdr bodies) m pol (cons a acc) (at a 5) (if (fx= k 1) (fx+ nc 1) nc) (if (fx= k 2) (fx+ nl 1) nl)))))
 
 ;; Full pipeline over decoded context `m`: symbols, data policy, bodies, relocations, recursion, and stack budget.
 (def- xwf-post ((b u8-vec) (m0 any) (pol any)) -> str
@@ -2119,9 +2602,11 @@
          (m1 (xwf-post-structure m0 pol))
          (m2 (if obj-p (xwf-check-syms (get m1 "syms") 0 m1 pol (map)) m1))
          (m3 (xwf-check-data-policy m2 pol))
-         (av (xwf-audit-all (get m3 "bodies") m3 pol nil (vec (map) (map) nil nil 4000000) (map) 0 0))
+         (av (xwf-audit-all (get m3 "bodies") m3 pol nil (map) 0 0))
          (aud (at av 0))
-         (m3b (->> m3 (xwf-mput "feeds" (at av 1)) (xwf-mput "prot" (at av 2)) (xwf-mput "kbase" (at av 3))))
+         (ob (xwf-order-bodies (get m3 "bodies") aud m3))
+         (sv (xwf-stk-fix ob m3 (vec (map) (map) 4000000 (map) (map) nil) 0))
+         (m3b (->> m3 (xwf-mput "feeds" (at sv 0)) (xwf-mput "prot" (at av 1)) (xwf-mput "kbase" (at sv 1))))
          (m4 (if obj-p (xwf-check-relocs b (reverse (get m3b "relocs")) m3b pol (map)) m3b))
          (need (if obj-p (xwf-need-cover m4) 0))
          (_cov (if (and obj-p (not (fx= need (xwf-mget m4 "covered"))))
@@ -2132,7 +2617,7 @@
     (cat "wasm32-none " (get pol "kind") " verified: funcs=" (str (xwf-mget m4 "ndef"))
          " imports=" (str (fx+ (xwf-mget m4 "nfimp") (fx+ (xwf-mget m4 "ngimp") (fx+ (xwf-mget m4 "ntimp") (xwf-mget m4 "nmimp")))))
          " foreign=" (str (map-len (get m4 "foreign"))) " relocs=" (str (xwf-mget m4 "covered"))
-         " frames(commit/leaf)=" (str (at av 4)) "/" (str (at av 5))
+         " frames(commit/leaf)=" (str (at av 2)) "/" (str (at av 3))
          (if (fx>= stk 0) (cat " shadow-stack<=" (str stk) "B") ""))))
 
 ;; Decode and audit module bytes `s` under `pol`, aborting through `xwf-die` on the first violation. The size cap

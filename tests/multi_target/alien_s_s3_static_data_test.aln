@@ -1,0 +1,1511 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s_s3_static_data_test.aln
+;;; Typed Alien-S module-level static storage end-to-end suite:
+;;;   1. x86-64-none (-O1/-O2/-Os, --verify-ir --allow-static-mut, which also checks the staged object): ELF64 audit
+;;;      (.bss NOBITS WA align 4096, .data PROGBITS WA, 0 W+X sections, only R_X86_64_PC32 static references, every
+;;;      :export STB_GLOBAL+STV_HIDDEN, module-private statics STB_LOCAL), zero-check static BCE/alignment MIR, and live
+;;;      clang links as a non-PIE executable, a `-fPIE -pie` executable, and a `-shared -Wl,-z,defs` library reached
+;;;      only through exported leaves (plus `-static` when a static libc exists): zero-init, data initializers,
+;;;      alignment, offset-0 -O2 stores, table-set!, call-leaf visibility, 4-thread static atomics, trap parity, and
+;;;      a linked W^X check (no RWX PT_LOAD).
+;;;   2. Hosted ELF64 Local-Exec TLS (`--alien-s --target x86_64-linux --allow-tls --tls-model local-exec`):
+;;;      STT_TLS/.tbss/.tdata/TPOFF32 against the exact symbol (also under --sym-prefix and --trap-mode sym:), the
+;;;      flag-preserving `lea` sequence, compare-across-TLS at -O2, 4-pthread isolation, PIE + non-PIE links,
+;;;      `-shared` rejected by the linker, and the Android API 29 gate.
+;;;   3. aarch64-none + aarch64-linux TLS: ADRP+ADD / TLSLE relocations, PT_TLS p_align >= 64, live qemu-aarch64
+;;;      freestanding harness with raw clone(CLONE_SETTLS) threads (atomics contention and TPIDR_EL0 TLS isolation).
+;;;   4. aarch64-apple-none Mach-O64: __DATA,__bss S_ZEROFILL (align 2^12), __DATA,__data, N_EXT|N_PEXT :export,
+;;;      PAGE21/PAGEOFF12 relocations, optional ld64.lld dylib link.
+;;;   5. wasm32-none: .bss./.data. segments, wasm-ld + Node execution, __heap_base, memory.size, the --allow-wasm-grow
+;;;      gate (sign-extended -1 failure, 0..65535 page traps), the 4 MiB zero-fill budget, and --verify-ir through the
+;;;      independent --verify-wasm-fs object audit.
+;;;   6. f32/f64 static-data and allowlisted `.data.*`/`.bss.*`/`.alien.*` sections at runtime; ISR exclusivity.
+;;;   7. alien-ir-verify --strict-unpriv --allow-static-mut positives, forged-MIR mutant kills, and forged staged
+;;;      objects (wrong symbol kind, preemptible export, out-of-bounds relocation); compile-time fail-closed negatives
+;;;      (including transitive `(attrs isr)` and `at-unchecked` reach through middle leaves and slice-sub views).
+;;;   8. Guarded forward/count-down/nested loops, dynamic slice-sub accesses and calls, and dynamic aligned atomics at
+;;;      -O1/-O2/-Os on x86-64-none and aarch64-none under --verify-ir (live x86-64 runs), plus forged-guard mutants.
+;;;   9. Forged ELF64/Mach-O64 staged objects (ISA-gated relocation types, SHT_REL, site bytes, section flags and
+;;;      allowlist, undeclared symbols, table bounds, Mach-O load-command/section/relocation hardening) and verifier
+;;;      timing benchmarks (800 compare arms in a loop, 16,000 statics).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print PASS or abort immediately with a diagnostic message.
+(def- s3-check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Resolve a repo-relative build binary, honoring an environment variable override.
+(def- s3-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; True when missing optional host tools must fail closed (ALIEN_NO_SKIP=1).
+(def- s3-no-skip-p () -> bool !exec (equal (sh/getenv "ALIEN_NO_SKIP") "1"))
+
+;; Print a [SKIP] (or fail when ALIEN_NO_SKIP=1).
+(def- s3-skip ((msg str)) -> bool (!io !exec)
+  (if (s3-no-skip-p) (error (cat "[FAIL] missing optional tool under ALIEN_NO_SKIP=1: " msg)) (progn (print (cat "[SKIP] " msg)) t)))
+
+;; Locate an optional tool from `env`, `PATH`, or a fallback path.
+(def- s3-tool ((env str) (name str) (fallback str)) -> (? str) (!fs-ro !exec)
+  (let ((ev (sh/getenv env)) (w (sh/which name)))
+    (cond
+      ((and (stringp ev) (fx> (len ev) 0) (sh/exec-p ev)) ev)
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((and (fx> (len fallback) 0) (sh/exec-p fallback)) fallback)
+      (t nil))))
+
+;; Locate `ld.lld` (a multi-flavor lld usable as `-flavor wasm` / `-flavor darwin`) across PATH and toolchains.
+(def- s3-find-lld () -> (? str) (!fs-ro !exec)
+  (let ((d (s3-tool "LLD" "ld.lld" "/usr/bin/ld.lld")))
+    (if (not (null d))
+      d
+      (let* ((cmd "for f in \"$HOME\"/.local/opt/*/bin/ld.lld \"$HOME\"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/ld.lld \"$HOME\"/.elan/toolchains/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done")
+             (r (sys-exec (list "/bin/sh" "-c" cmd) ""))
+             (p (if (fx= (at r 0) 0) (at r 1) "")))
+        (if (and (fx> (len p) 0) (sh/exec-p p)) p nil)))))
+
+;; Locate qemu-aarch64 via PATH, /usr/local/bin, or $HOME/bin.
+(def- s3-find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((w (sh/which "qemu-aarch64")) (home (sh/getenv-or "HOME" ""))
+         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
+    (cond
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
+      (t nil))))
+
+;; Run a command expecting exit code 0, returning combined stdout+stderr.
+(def- s3-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (s3-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Run a command expecting failure with substring `need` in its output.
+(def- s3-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((fx= (at r 0) 0) (error (cat "[FAIL] " label ": expected failure, got rc=0\n" out)))
+      ((and (fx> (len need) 0) (not (s/contains out need)))
+       (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
+      (t (s3-check label t)))))
+
+;; Run a command expecting an exact SIGILL (x86-64 ud2) or SIGTRAP (AArch64 brk) exit with core dumps disabled.
+(def- s3-trap ((label str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec (cons "sh" (cons "-c" (cons "ulimit -c 0; exec \"$@\"" (cons "_" argv)))) "")) (rc (at r 0)))
+    (if (or (fx= rc -4) (fx= rc 132) (fx= rc -5) (fx= rc 133))
+      (s3-check label t)
+      (error (cat "[FAIL] " label ": expected SIGILL/SIGTRAP, got rc=" (str rc) "\n" (at r 1) (at r 2))))))
+
+;; Little-endian readers over binary strings.
+(def- rd16 ((b str) (p i64)) -> i64 (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+;; Little-endian 32-bit read.
+(def- rd32 ((b str) (p i64)) -> i64 (fxor (rd16 b p) (fxshl (rd16 b (fx+ p 2)) 16)))
+;; Little-endian 64-bit read.
+(def- rd64 ((b str) (p i64)) -> i64 (+ (rd32 b p) (* (rd32 b (fx+ p 4)) 4294967296)))
+;; NUL-terminated string at `p`.
+(def- rd-cstr ((b str) (p i64)) -> str
+  (let ((e (s3-cstr-end b p (len b)))) (sub b p e)))
+;; Index of the NUL terminating the string at `p` (bounded by `lim`).
+(def- s3-cstr-end ((b str) (p i64) (lim i64)) -> i64 (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (s3-cstr-end b (fx+ p 1) lim))))
+
+;; ELF64 section headers as `#(name type flags align size)` (index order).
+(def- s3-elf-secs ((b str)) -> (list (vec any))
+  (let* ((shoff (rd64 b 40)) (shnum (rd16 b 60)) (shstr (rd16 b 62))
+         (stroff (rd64 b (fx+ (fx+ shoff (fx* 64 shstr)) 24))))
+    (s3-elf-secs-loop b shoff stroff 0 shnum nil)))
+;; Decode section headers `i..n`.
+(def- s3-elf-secs-loop ((b str) (shoff i64) (stroff i64) (i i64) (n i64) (acc (list (vec any)))) -> (list (vec any))
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((h (fx+ shoff (fx* 64 i))))
+      (s3-elf-secs-loop b shoff stroff (fx+ i 1) n
+        (cons (vec (rd-cstr b (fx+ stroff (rd32 b h))) (rd32 b (fx+ h 4)) (rd64 b (fx+ h 8)) (rd64 b (fx+ h 48)) (rd64 b (fx+ h 32))) acc)))))
+;; Section header named `nm`, or nil.
+(def- s3-elf-sec ((secs (list (vec any))) (nm str)) -> any
+  (cond ((null secs) nil) ((equal (at (car secs) 0) nm) (car secs)) (t (s3-elf-sec (cdr secs) nm))))
+;; True when no section is both writable and executable.
+(def- s3-elf-no-wx ((secs (list (vec any)))) -> bool
+  (cond ((null secs) t) ((fx= (fxand (at (car secs) 2) 5) 5) nil) (t (s3-elf-no-wx (cdr secs)))))
+
+;; ELF64 relocation type counts over `.rela<text>` (map type -> count).
+(def- s3-elf-rel-types ((b str) (secs (list (vec any)))) -> (map i64 i64)
+  (let* ((shoff (rd64 b 40)) (idx (s3-elf-sec-idx secs ".rela.text" 0)) (h (fx+ shoff (fx* 64 idx)))
+         (off (rd64 b (fx+ h 24))) (sz (rd64 b (fx+ h 32))))
+    (s3-elf-rel-loop b off (fx+ off sz) (map))))
+;; Index of the section named `nm`, or -1.
+(def- s3-elf-sec-idx ((secs (list (vec any))) (nm str) (i i64)) -> i64
+  (cond ((null secs) -1) ((equal (at (car secs) 0) nm) i) (t (s3-elf-sec-idx (cdr secs) nm (fx+ i 1)))))
+;; Count relocation types over `.rela.text` entries.
+(def- s3-elf-rel-loop ((b str) (p i64) (e i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (fx>= p e) m (let ((t0 (rd32 b (fx+ p 8)))) (s3-elf-rel-loop b (fx+ p 24) e (put m t0 (fx+ 1 (map-get-or m t0 0)))))))
+
+;; ELF64 symbol `(info other shndx)` for symbol name `nm`, or nil.
+(def- s3-elf-sym ((b str) (secs (list (vec any))) (nm str)) -> any
+  (let* ((shoff (rd64 b 40)) (si (s3-elf-sec-idx secs ".symtab" 0)) (h (fx+ shoff (fx* 64 si)))
+         (off (rd64 b (fx+ h 24))) (sz (rd64 b (fx+ h 32))) (link (rd32 b (fx+ h 40)))
+         (stro (rd64 b (fx+ (fx+ shoff (fx* 64 link)) 24))))
+    (s3-elf-sym-loop b off (fx+ off sz) stro nm)))
+;; Scan symbol entries for `nm`.
+(def- s3-elf-sym-loop ((b str) (p i64) (e i64) (stro i64) (nm str)) -> any
+  (cond
+    ((fx>= p e) nil)
+    ((equal (rd-cstr b (fx+ stro (rd32 b p))) nm) (list (byte b (fx+ p 4)) (byte b (fx+ p 5)) (rd16 b (fx+ p 6))))
+    (t (s3-elf-sym-loop b (fx+ p 24) e stro nm))))
+
+;; True when the linked ELF64 executable at `path` has no PT_LOAD that is both writable and executable.
+(def- s3-no-rwx ((path str)) -> bool !fs-ro
+  (let* ((b (read-file path)) (phoff (rd64 b 32)) (n (rd16 b 56))) (s3-no-rwx-loop b phoff 0 n)))
+;; Scan program headers for a writable and executable PT_LOAD.
+(def- s3-no-rwx-loop ((b str) (p i64) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((and (fx= (rd32 b p) 1) (fx= (fxand (rd32 b (fx+ p 4)) 3) 3)) nil)
+        (t (s3-no-rwx-loop b (fx+ p 56) (fx+ i 1) n))))
+
+;; `p_align` of the PT_TLS program header of the linked ELF64 at `path`, or -1.
+(def- s3-tls-palign ((path str)) -> i64 !fs-ro
+  (let* ((b (read-file path)) (phoff (rd64 b 32)) (n (rd16 b 56))) (s3-tls-palign-loop b phoff 0 n)))
+;; Scan program headers for PT_TLS.
+(def- s3-tls-palign-loop ((b str) (p i64) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) -1) ((fx= (rd32 b p) 7) (rd64 b (fx+ p 48))) (t (s3-tls-palign-loop b (fx+ p 56) (fx+ i 1) n))))
+
+;; Relocations of `.rela.text` as `(off type symidx addend-low32)` tuples.
+(def- s3-elf-relas ((b str) (secs (list (vec any)))) -> list
+  (let* ((shoff (rd64 b 40)) (idx (s3-elf-sec-idx secs ".rela.text" 0)) (h (fx+ shoff (fx* 64 idx)))
+         (off (rd64 b (fx+ h 24))) (sz (rd64 b (fx+ h 32))))
+    (s3-elf-relas-loop b off (fx+ off sz) nil)))
+;; Decode `.rela.text` entries.
+(def- s3-elf-relas-loop ((b str) (p i64) (e i64) (acc list)) -> list
+  (if (fx>= p e) (reverse acc) (s3-elf-relas-loop b (fx+ p 24) e (cons (list (rd64 b p) (rd32 b (fx+ p 8)) (rd32 b (fx+ p 12)) (rd32 b (fx+ p 16))) acc))))
+
+;; Name and `st_info` of symbol index `i` as `(name info other)`.
+(def- s3-elf-sym-at ((b str) (secs (list (vec any))) (i i64)) -> list
+  (let* ((shoff (rd64 b 40)) (si (s3-elf-sec-idx secs ".symtab" 0)) (h (fx+ shoff (fx* 64 si)))
+         (off (rd64 b (fx+ h 24))) (link (rd32 b (fx+ h 40))) (stro (rd64 b (fx+ (fx+ shoff (fx* 64 link)) 24))) (p (fx+ off (fx* 24 i))))
+    (list (rd-cstr b (fx+ stro (rd32 b p))) (byte b (fx+ p 4)) (byte b (fx+ p 5)))))
+
+;; File offset of the symbol table entry named `nm`, or -1.
+(def- s3-elf-sym-off ((b str) (secs (list (vec any))) (nm str)) -> i64
+  (let* ((shoff (rd64 b 40)) (si (s3-elf-sec-idx secs ".symtab" 0)) (h (fx+ shoff (fx* 64 si)))
+         (off (rd64 b (fx+ h 24))) (sz (rd64 b (fx+ h 32))) (link (rd32 b (fx+ h 40))) (stro (rd64 b (fx+ (fx+ shoff (fx* 64 link)) 24))))
+    (s3-elf-sym-off-loop b off (fx+ off sz) stro nm)))
+;; Scan symbol entries for `nm`, returning its file offset.
+(def- s3-elf-sym-off-loop ((b str) (p i64) (e i64) (stro i64) (nm str)) -> i64
+  (cond ((fx>= p e) -1) ((equal (rd-cstr b (fx+ stro (rd32 b p))) nm) p) (t (s3-elf-sym-off-loop b (fx+ p 24) e stro nm))))
+
+;; File offset of the first `.rela.text` entry of type `rt`, or -1.
+(def- s3-elf-rela-off ((b str) (secs (list (vec any))) (rt i64)) -> i64
+  (let* ((shoff (rd64 b 40)) (idx (s3-elf-sec-idx secs ".rela.text" 0)) (h (fx+ shoff (fx* 64 idx)))
+         (off (rd64 b (fx+ h 24))) (sz (rd64 b (fx+ h 32))))
+    (s3-elf-rela-off-loop b off (fx+ off sz) rt)))
+;; Scan `.rela.text` entries for the first of type `rt`.
+(def- s3-elf-rela-off-loop ((b str) (p i64) (e i64) (rt i64)) -> i64
+  (cond ((fx>= p e) -1) ((fx= (rd32 b (fx+ p 8)) rt) p) (t (s3-elf-rela-off-loop b (fx+ p 24) e rt))))
+
+;; True when every R_X86_64_TPOFF32 site in `text` is `lea r, [r+disp32]` (0x8D; SIB form for r12) after `mov fs:[0]`.
+(def- s3-tls-lea-p ((text str) (rels list)) -> bool
+  (cond
+    ((null rels) t)
+    ((not (fx= (nth 1 (car rels)) 23)) (s3-tls-lea-p text (cdr rels)))
+    (t (let ((o (nth 0 (car rels))))
+         (and (or (fx= (byte text (fx- o 2)) 141) (and (fx= (byte text (fx- o 3)) 141) (fx= (byte text (fx- o 1)) 36)))
+              (or (fx= (byte text (fx- o 12)) 100) (fx= (byte text (fx- o 13)) 100))
+              (s3-tls-lea-p text (cdr rels)))))))
+
+;; True when TPOFF32 targets STT_TLS symbol `tv`, PC32 targets STT_SECTION, and PLT32/PC32 to the trap targets `mytrap`.
+(def- s3-rel-kinds-ok ((b str) (secs (list (vec any))) (rels list)) -> bool
+  (cond
+    ((null rels) t)
+    (t (let* ((r (car rels)) (sy (s3-elf-sym-at b secs (nth 2 r))) (ty (fxand (nth 1 sy) 15)))
+         (and (cond
+                ((fx= (nth 1 r) 23) (and (equal (nth 0 sy) "tv") (fx= ty 6)))
+                ((equal (nth 0 sy) "mytrap") t)
+                ((fx= (nth 1 r) 2) (fx= ty 3))
+                (t t))
+              (s3-rel-kinds-ok b secs (cdr rels)))))))
+
+;; True when the wasm object's symbol table carries data symbol `nm` with flags byte `fl` (scanning the linking section).
+(def- s3-wasm-sym-flags-p ((b str) (nm str) (fl i64)) -> bool
+  (let ((i (s/index-of b (cat (bytes-byte (len nm)) nm))))
+    (and (fx> i 1) (fx= (byte b (fx- i 1)) fl) (fx= (byte b (fx- i 2)) 1))))
+
+;; Replace byte `p` of `b` with `v`.
+(def- s3-poke ((b str) (p i64) (v i64)) -> str (cat (sub b 0 p) (bytes-byte v) (sub b (fx+ p 1) (len b))))
+
+;; ---------------------------------------------------------------------------
+;; Typed Alien-S sources
+;; ---------------------------------------------------------------------------
+
+;; Main static-storage module (x86-64-none, aarch64-none, aarch64-apple-none).
+(def- s3-src-main () -> str
+  (cat
+    "(static-buf page 4096 :align 4096 :mut :export)\n"
+    "(static-buf line 64 :align 64 :mut :export)\n"
+    "(static-buf scratch 256 :mut)\n"
+    "(static-buf rozero 32)\n"
+    "(static-data u8d (array u8 4) (1 2 3 4) :mut)\n"
+    "(static-data u32t (array u32 4) (10 20 30 0xFFFFFFFF) :mut)\n"
+    "(static-data u64t (array u64 2) (0xFFFFFFFFFFFFFFFF 5) :export)\n"
+    "(static-data rot (array u16 3) (100 200 300))\n"
+    "(static-i64 ctr 0 :atomic)\n"
+    "(static-u32 flags 7 :export)\n"
+    "(static-u32 ucnt 0 :atomic)\n"
+    "(static-i64 neg -5)\n"
+    "(static-i64 hid 9 :export)\n"
+    "(static-i64 bits 0 :atomic)\n"
+    "(def bits_or ((m i64)) -> i64 (return (static-atomic-fetch-or! bits m)))\n"
+    "(def bits_and ((m i64)) -> i64 (return (static-atomic-fetch-and! bits m)))\n"
+    "(def bits_get () -> i64 (return (static-atomic-load-acq bits)))\n"
+    "(def page_put ((i i64) (v i64)) -> i64 (put! page i v) (return (at page i)))\n"
+    "(def page_sum () -> i64 (let ((acc i64 0) (i i64 0)) (while (< i (len page)) (set! acc (+ acc (at page i))) (set! i (+ i 1))) (return acc)))\n"
+    "(def page_atomic () -> i64 (return (atomic-xadd-u64! page 16 1)))\n"
+    "(def line_fill ((v i64)) -> i64 (let ((i i64 0)) (while (< i (len line)) (put! line i v) (set! i (+ i 1)))) (return (len line)))\n"
+    "(def scratch_get ((i i64)) -> i64 (return (at scratch i)))\n"
+    "(def u8d_get ((i i64)) -> i64 (return (at u8d i)))\n"
+    "(def u8d_set ((i i64) (v i64)) -> i64 (put! u8d i v) (return (at u8d i)))\n"
+    "(def u32t_get ((i i64)) -> i64 (return (table-ref u32t i)))\n"
+    "(def u32t_set ((i i64) (v i64)) -> i64 (table-set! u32t i v) (return (table-ref u32t i)))\n"
+    "(def u64t_get ((i i64)) -> i64 (return (table-ref u64t i)))\n"
+    "(def rot_get ((i i64)) -> i64 (return (table-ref rot i)))\n"
+    "(def rot_len () -> i64 (return (len rot)))\n"
+    "(def rozero_get ((i i64)) -> i64 (return (at rozero i)))\n"
+    "(def ctr_add ((d i64)) -> i64 (return (static-atomic-xadd! ctr d)))\n"
+    "(def ctr_get () -> i64 (return (static-atomic-load-acq ctr)))\n"
+    "(def ctr_rel0 ((v i64)) -> i64 (static-atomic-store-rel! ctr v) (return 0))\n"
+    "(def neg_set ((v i64)) -> i64 (static-set! neg v) (return 0))\n"
+    "(def page_w64 ((v i64)) -> i64 (put-i64! page 0 v) (return (load-i64 page 0)))\n"
+    "(def ctr_cas ((e i64) (d i64)) -> i64 (return (static-atomic-cas! ctr e d)))\n"
+    "(def ctr_or ((m i64)) -> i64 (return (static-atomic-fetch-or! ctr m)))\n"
+    "(def ctr_and ((m i64)) -> i64 (return (static-atomic-fetch-and! ctr m)))\n"
+    "(def ctr_store ((v i64)) -> i64 (static-atomic-store-rel! ctr v) (return (static-atomic-load-acq ctr)))\n"
+    "(def flags_set ((v i64)) -> i64 (static-set! flags v) (return (static-get flags)))\n"
+    "(def ucnt_add ((d i64)) -> i64 (return (static-atomic-xadd! ucnt d)))\n"
+    "(def ucnt_or ((m i64)) -> i64 (return (static-atomic-fetch-or! ucnt m)))\n"
+    "(def ucnt_and ((m i64)) -> i64 (return (static-atomic-fetch-and! ucnt m)))\n"
+    "(def ucnt_cas ((e i64) (d i64)) -> i64 (return (static-atomic-cas! ucnt e d)))\n"
+    "(def ucnt_store ((v i64)) -> i64 (static-atomic-store-rel! ucnt v) (return (static-atomic-load-acq ucnt)))\n"
+    "(def neg_get () -> i64 (return (static-get neg)))\n"
+    "(def hid_get () -> i64 (return (static-get hid)))\n"
+    "(def- neg_bump () -> i64 (static-set! neg (+ (static-get neg) 100)) (return 0))\n"
+    "(def call_sees_write () -> i64 (let ((a i64 (static-get neg)) (z i64 (call-leaf neg_bump))) (return (+ z (- (static-get neg) a)))))\n"
+    "(def- sum_slice ((sl (slice u8))) -> i64 (let ((acc i64 0) (i i64 0)) (while (< i (len sl)) (set! acc (+ acc (at sl i))) (set! i (+ i 1))) (return acc)))\n"
+    "(def line_sum_via_call () -> i64 (return (call-leaf sum_slice line)))\n"
+    "(def- fill_slice ((sl (slice u8 mut)) (v i64)) -> i64 (let ((i i64 0)) (while (< i (len sl)) (put! sl i v) (set! i (+ i 1)))) (return (len sl)))\n"
+    "(def scratch_fill_via_call ((v i64)) -> i64 (let ((n i64 (call-leaf fill_slice scratch v))) (return (+ n (at scratch 255)))))\n"))
+
+;; Hosted ELF64 Local-Exec TLS module.
+(def- s3-src-tls () -> str
+  (cat
+    "(static-i64 tctr 0 :tls)\n"
+    "(static-u32 tinit 42 :tls :export)\n"
+    "(static-i64 tshared 0 :atomic)\n"
+    "(def tl_bump ((d i64)) -> i64 (static-set! tctr (+ (static-get tctr) d)) (static-atomic-xadd! tshared 1) (return (static-get tctr)))\n"
+    "(def tl_init () -> i64 (return (static-get tinit)))\n"
+    "(def tl_set_init ((v i64)) -> i64 (static-set! tinit v) (return (static-get tinit)))\n"
+    "(def tl_shared () -> i64 (return (static-atomic-load-acq tshared)))\n"
+    "(def tl_cmp ((a i64) (b i64)) -> i64 (if (< a b) (return (static-get tctr))) (return (+ (static-get tctr) 1000)))\n"))
+
+;; wasm32-none static storage + intrinsics module.
+(def- s3-src-wasm () -> str
+  (cat
+    "(static-buf wbuf 256 :align 64 :mut)\n"
+    "(static-data wtab (array u32 3) (7 8 9) :mut :export)\n"
+    "(static-i64 wctr 5)\n"
+    "(static-u32 wflags 0 :export)\n"
+    "(def w_put ((i i64) (v i64)) -> i64 (put! wbuf i v) (return (at wbuf i)))\n"
+    "(def w_zero_sum () -> i64 (let ((acc i64 0) (i i64 0)) (while (< i (len wbuf)) (set! acc (+ acc (at wbuf i))) (set! i (+ i 1))) (return acc)))\n"
+    "(def w_tab ((i i64)) -> i64 (return (table-ref wtab i)))\n"
+    "(def w_tab_set ((i i64) (v i64)) -> i64 (table-set! wtab i v) (return (table-ref wtab i)))\n"
+    "(def w_ctr ((d i64)) -> i64 (static-set! wctr (+ (static-get wctr) d)) (return (static-get wctr)))\n"
+    "(def w_flags ((v i64)) -> i64 (static-set! wflags v) (return (static-get wflags)))\n"
+    "(def w_heap () -> i64 (return (wasm-heap-base)))\n"
+    "(def w_size () -> i64 (return (wasm-memory-size)))\n"))
+
+;; wasm32-none memory.grow module (requires --allow-wasm-grow).
+(def- s3-src-grow () -> str
+  "(def w_grow ((p i64)) -> i64 (return (wasm-memory-grow p)))\n(def w_size () -> i64 (return (wasm-memory-size)))\n")
+
+;; Stateless module (zero-impact check: --allow-static-mut must not change its object bytes).
+(def- s3-src-stateless () -> str
+  "(const-table t4 (array u64 2) (5 6))\n(def g0 () -> i64 (return (table-ref t4 0)))\n(def g1 ((i i64)) -> i64 (return (+ i 1)))\n")
+
+;; ---------------------------------------------------------------------------
+;; C harnesses
+;; ---------------------------------------------------------------------------
+
+;; x86-64 glibc harness for the main module (argv[1] selects trap cases).
+(def- s3-c-x64 () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <pthread.h>\n"
+    "#define D(n,...) int64_t n(__VA_ARGS__);\n"
+    "D(page_put,int64_t,int64_t) D(page_sum,void) D(page_atomic,void) D(line_fill,int64_t) D(scratch_get,int64_t)\n"
+    "D(u8d_get,int64_t) D(u8d_set,int64_t,int64_t) D(u32t_get,int64_t) D(u32t_set,int64_t,int64_t) D(u64t_get,int64_t)\n"
+    "D(rot_get,int64_t) D(rot_len,void) D(rozero_get,int64_t) D(ctr_add,int64_t) D(ctr_get,void) D(ctr_cas,int64_t,int64_t)\n"
+    "D(ctr_or,int64_t) D(ctr_and,int64_t) D(ctr_store,int64_t) D(flags_set,int64_t) D(ucnt_add,int64_t) D(ucnt_or,int64_t)\n"
+    "D(ucnt_and,int64_t) D(ucnt_cas,int64_t,int64_t) D(ucnt_store,int64_t) D(neg_get,void) D(hid_get,void) D(call_sees_write,void)\n"
+    "D(line_sum_via_call,void) D(scratch_fill_via_call,int64_t) D(bits_or,int64_t) D(bits_and,int64_t) D(bits_get,void)\n"
+    "D(ctr_rel0,int64_t) D(neg_set,int64_t) D(page_w64,int64_t)\n"
+    "#ifndef NODATA\nextern uint8_t page[4096]; extern uint8_t line[64]; extern uint32_t flags;\n#define DCHK(c) CHK(c)\n#else\n#define DCHK(c) do{}while(0)\n#endif\n"
+    "#define CHK(c) do{ if(!(c)){ printf(\"FAIL %d %s\\n\",__LINE__,#c); return 1;} }while(0)\n"
+    "static void *thr(void *a){ (void)a; for(int i=0;i<20000;i++){ ctr_add(1); ucnt_add(1); ucnt_or(1u<<((i&7)+8)); }\n"
+    "  for(int i=0;i<2000;i++){ int64_t o; do { o = ctr_get(); } while (ctr_cas(o, o + 2) != o); } return 0; }\n"
+    "static void *thr_or(void *a){ int64_t k = (int64_t)(intptr_t)a; for(int i=0;i<20000;i++) bits_or((int64_t)(1ULL << (k*16 + (i&15)))); return 0; }\n"
+    "static void *thr_and(void *a){ int64_t k = (int64_t)(intptr_t)a; for(int i=0;i<20000;i++) bits_and((int64_t)~(1ULL << (k*16 + (i&15)))); return 0; }\n"
+    "int main(int argc, char **argv){\n"
+    "  if (argc > 1) { int k = atoi(argv[1]); if (k==1) flags_set(0x100000000LL); if (k==2) u32t_set(4,1); if (k==3) u32t_set(0,-1);\n"
+    "    if (k==4) page_put(4096,1); if (k==5) u8d_set(-1,0); if (k==6) ucnt_store(-1); if (k==7) ucnt_cas(0x100000000LL,0); if (k==8) u8d_set(0,256); return 0; }\n"
+    "  DCHK(((uintptr_t)page % 4096) == 0); DCHK(((uintptr_t)line % 64) == 0);\n"
+    "  CHK(page_sum() == 0); CHK(scratch_get(255) == 0); CHK(rozero_get(31) == 0); CHK(ctr_get() == 0);\n"
+    "  CHK(page_put(4095, 200) == 200); DCHK(page[4095] == 200); CHK(page_sum() == 200);\n"
+    "  CHK(page_atomic() == 0); CHK(page_atomic() == 1); DCHK(page[16] == 2);\n"
+    "  CHK(line_fill(3) == 64); DCHK(line[63] == 3); CHK(line_sum_via_call() == 192);\n"
+    "  CHK(scratch_fill_via_call(5) == 261); CHK(scratch_get(0) == 5);\n"
+    "  CHK(u8d_get(0) == 1); CHK(u8d_get(3) == 4); CHK(u8d_set(2, 99) == 99); CHK(u8d_get(2) == 99);\n"
+    "  CHK(u32t_get(1) == 20); CHK(u32t_get(3) == 0xFFFFFFFFLL); CHK(u32t_set(0, 0xFFFFFFFFLL) == 0xFFFFFFFFLL);\n"
+    "  CHK(u64t_get(0) == -1); CHK(u64t_get(1) == 5); CHK(rot_get(2) == 300); CHK(rot_len() == 3);\n"
+    "  DCHK(flags == 7); CHK(flags_set(0xFFFFFFFFLL) == 0xFFFFFFFFLL); DCHK(flags == 0xFFFFFFFFu);\n"
+    "  CHK(neg_get() == -5); CHK(hid_get() == 9); CHK(call_sees_write() == 100); CHK(neg_get() == 95);\n"
+    "  CHK(ctr_store(40) == 40); CHK(ctr_or(3) == 40); CHK(ctr_and(1) == 43); CHK(ctr_get() == 1); CHK(ctr_store(0) == 0);\n"
+    "  CHK(ucnt_store(0xFFFFFFFFLL) == 0xFFFFFFFFLL); CHK(ucnt_add(1) == 0xFFFFFFFFLL); CHK(ucnt_store(0) == 0);\n"
+    "  pthread_t t[4]; for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, thr, 0); for (int i = 0; i < 4; i++) pthread_join(t[i], 0);\n"
+    "  CHK(ctr_get() == 4 * 20000 + 4 * 2000 * 2); CHK((ucnt_and(0xFF) & 0xFF) == (80000 & 0xFF));\n"
+    "  CHK(ucnt_cas(80000 & 0xFF, 7) == (80000 & 0xFF)); CHK(ucnt_store(9) == 9);\n"
+    "  for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, thr_or, (void *)(intptr_t)i); for (int i = 0; i < 4; i++) pthread_join(t[i], 0);\n"
+    "  CHK(bits_get() == -1);\n"
+    "  for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, thr_and, (void *)(intptr_t)i); for (int i = 0; i < 4; i++) pthread_join(t[i], 0);\n"
+    "  CHK(bits_get() == 0);\n"
+    "  CHK(neg_set(-77) == 0); CHK(neg_get() == -77); CHK(ctr_rel0(123) == 0); CHK(ctr_get() == 123);\n"
+    "  CHK(page_w64(0x0102030405060708LL) == 0x0102030405060708LL); DCHK(page[0] == 8 && page[7] == 1);\n"
+    "  printf(\"S3-STATIC-OK\\n\"); return 0; }\n"))
+
+;; x86-64 glibc pthread harness for hosted Local-Exec TLS.
+(def- s3-c-tls () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n#include <pthread.h>\n"
+    "int64_t tl_bump(int64_t); int64_t tl_init(void); int64_t tl_set_init(int64_t); int64_t tl_shared(void); int64_t tl_cmp(int64_t, int64_t);\n"
+    "extern __thread uint32_t tinit; static int bad = 0;\n"
+    "static void *thr(void *a){ int64_t k = (int64_t)(intptr_t)a, s = 0; if (tl_init() != 42) bad = 1;\n"
+    "  for (int i = 0; i < 10000; i++) s = tl_bump(k); if (s != 10000 * k) bad = 2;\n"
+    "  if (tl_set_init(k) != k || tinit != (uint32_t)k) bad = 3; return 0; }\n"
+    "int main(void){ pthread_t t[4]; for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, thr, (void *)(intptr_t)(i + 1));\n"
+    "  for (int i = 0; i < 4; i++) pthread_join(t[i], 0);\n"
+    "  if (tl_init() != 42) bad = 4; if (tl_bump(7) != 7) bad = 5; if (tl_shared() != 40001) bad = 6;\n"
+    "  if (tl_cmp(1, 2) != 7 || tl_cmp(2, 1) != 1007 || tl_cmp(-5, -4) != 7 || tl_cmp(3, 3) != 1007) bad = 7;\n"
+    "  printf(bad ? \"TLS-FAIL %d\\n\" : \"S3-TLS-OK\\n\", bad); return bad; }\n"))
+
+;; Freestanding AArch64 Linux harness (raw svc syscalls, clone(CLONE_SETTLS) threads, PT_TLS blocks via __ehdr_start).
+(def- s3-c-a64 () -> str
+  (cat
+    "typedef long i64; typedef unsigned long u64; typedef unsigned int u32;\n"
+    "#define D(n,...) i64 n(__VA_ARGS__);\n"
+    "D(page_put,i64,i64) D(page_sum,void) D(page_atomic,void) D(line_fill,i64) D(u32t_get,i64) D(u32t_set,i64,i64)\n"
+    "D(u64t_get,i64) D(rot_get,i64) D(ctr_add,i64) D(ctr_get,void) D(ctr_cas,i64,i64) D(ucnt_add,i64) D(ucnt_or,i64)\n"
+    "D(ucnt_and,i64) D(neg_get,void) D(call_sees_write,void) D(line_sum_via_call,void) D(flags_set,i64)\n"
+    "D(tl_bump,i64) D(tl_init,void) D(tl_set_init,i64) D(tl_shared,void) D(bits_or,i64) D(bits_and,i64) D(bits_get,void)\n"
+    "extern unsigned char page[4096]; extern unsigned char line[64];\n"
+    "static long sc(long n, long a, long b, long c, long d, long e) { register long x8 __asm__(\"x8\") = n; register long x0 __asm__(\"x0\") = a;\n"
+    "  register long x1 __asm__(\"x1\") = b; register long x2 __asm__(\"x2\") = c; register long x3 __asm__(\"x3\") = d; register long x4 __asm__(\"x4\") = e;\n"
+    "  __asm__ volatile(\"svc 0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2), \"r\"(x3), \"r\"(x4) : \"memory\"); return x0; }\n"
+    "static void out(const char *s) { long n = 0; while (s[n]) n++; sc(64, 1, (long)s, n, 0, 0); }\n"
+    "static void die(int c) { sc(94, c, 0, 0, 0, 0); for (;;) {} }\n"
+    "#define CHK(x) do { if (!(x)) { out(\"A64-FAIL \" #x \"\\n\"); die(1); } } while (0)\n"
+    "typedef struct { u32 t, f; u64 off, va, pa, fsz, msz, al; } Ph; extern const char __ehdr_start[];\n"
+    "static const Ph *tls_ph(void) { const char *e = __ehdr_start; const Ph *p = (const Ph *)(e + *(const u64 *)(e + 32));\n"
+    "  int n = *(const unsigned short *)(e + 56); for (int i = 0; i < n; i++) if (p[i].t == 7) return &p[i]; return 0; }\n"
+    "static unsigned char blk[5][512] __attribute__((aligned(64)));\n"
+    "static void *tls_init(int k) { const Ph *p = tls_ph(); unsigned char *b = blk[k]; if (!p) return b;\n"
+    "  u64 al = p->al < 16 ? 16 : p->al, o = (16 + al - 1) & ~(al - 1); for (int i = 0; i < 512; i++) b[i] = 0;\n"
+    "  for (u64 i = 0; i < p->fsz; i++) b[o + i] = ((const unsigned char *)p->va)[i]; return b; }\n"
+    "static long spawn(void (*fn)(long), long arg, void *sp, void *tls, int *ctid) {\n"
+    "  register long x8 __asm__(\"x8\") = 220; register long x0 __asm__(\"x0\") = 0x2D0F00; register long x1 __asm__(\"x1\") = (long)sp;\n"
+    "  register long x2 __asm__(\"x2\") = 0; register long x3 __asm__(\"x3\") = (long)tls; register long x4 __asm__(\"x4\") = (long)ctid;\n"
+    "  register long x9 __asm__(\"x9\") = (long)fn; register long x10 __asm__(\"x10\") = arg;\n"
+    "  __asm__ volatile(\"svc 0\\n cbnz x0, 1f\\n mov x0, x10\\n blr x9\\n mov x8, #93\\n mov x0, #0\\n svc 0\\n1:\"\n"
+    "    : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2), \"r\"(x3), \"r\"(x4), \"r\"(x9), \"r\"(x10) : \"memory\", \"x30\"); return x0; }\n"
+    "static unsigned char stk[4][65536] __attribute__((aligned(16))); static volatile int ctid[4]; static volatile int bad;\n"
+    "static void worker(long k) { if (tl_init() != 42) bad = 1; i64 s = 0;\n"
+    "  for (int i = 0; i < 20000; i++) { ctr_add(1); ucnt_add(1); ucnt_or(1L << ((i & 7) + 8)); s = tl_bump(k); }\n"
+    "  if (s != 20000 * k) bad = 2; if (tl_set_init(k) != k) bad = 3;\n"
+    "  for (int i = 0; i < 20000; i++) bits_or((i64)(1UL << ((k - 1) * 16 + (i & 15))));\n"
+    "  for (int i = 0; i < 2000; i++) { i64 o; do { o = ctr_get(); } while (ctr_cas(o, o + 2) != o); } }\n"
+    "static void clr(long k) { for (int i = 0; i < 20000; i++) bits_and((i64)~(1UL << (k * 16 + (i & 15)))); }\n"
+    "void _start(void) {\n"
+    "  void *t0 = tls_init(4); __asm__ volatile(\"msr tpidr_el0, %0\" :: \"r\"(t0));\n"
+    "  CHK(((u64)page % 4096) == 0); CHK(((u64)line % 64) == 0); CHK(page_sum() == 0); CHK(ctr_get() == 0);\n"
+    "  CHK(page_put(4095, 200) == 200); CHK(page_sum() == 200); CHK(page_atomic() == 0); CHK(page_atomic() == 1);\n"
+    "  CHK(line_fill(3) == 64); CHK(line_sum_via_call() == 192); CHK(u32t_get(3) == 0xFFFFFFFFL); CHK(u32t_set(1, 5) == 5);\n"
+    "  CHK(u64t_get(0) == -1); CHK(rot_get(1) == 200); CHK(neg_get() == -5); CHK(call_sees_write() == 100);\n"
+    "  CHK(flags_set(0xFFFFFFFFL) == 0xFFFFFFFFL); CHK(tl_init() == 42);\n"
+    "  for (int i = 0; i < 4; i++) { ctid[i] = 1; CHK(spawn(worker, i + 1, stk[i] + 65536, tls_init(i), (int *)&ctid[i]) > 0); }\n"
+    "  for (int i = 0; i < 4; i++) while (ctid[i]) sc(98, (long)&ctid[i], 0, 1, 0, 0);\n"
+    "  CHK(bad == 0); CHK(ctr_get() == 4 * 20000 + 4 * 2000 * 2); CHK((ucnt_and(0xFF) & 0xFF) == (80000 & 0xFF));\n"
+    "  CHK(tl_init() == 42); CHK(tl_bump(7) == 7); CHK(tl_shared() == 80001); CHK(bits_get() == -1);\n"
+    "  for (int i = 0; i < 4; i++) { ctid[i] = 1; CHK(spawn(clr, i, stk[i] + 65536, tls_init(i), (int *)&ctid[i]) > 0); }\n"
+    "  for (int i = 0; i < 4; i++) while (ctid[i]) sc(98, (long)&ctid[i], 0, 1, 0, 0);\n"
+    "  CHK(bits_get() == 0);\n"
+    "  out(\"S3-A64-OK\\n\"); die(0); }\n"))
+
+;; Node ESM runner for the wasm32-none module.
+(def- s3-node-wasm () -> str
+  (cat
+    "import fs from 'fs';\n"
+    "const m = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {});\n"
+    "const e = m.instance.exports; const f = (n) => e[n];\n"
+    "const chk = (c, s) => { if (!c) { console.log('WASM-FAIL ' + s); process.exit(1); } };\n"
+    "chk(f('w_zero_sum')() === 0n, 'bss zero'); chk(f('w_put')(255n, 200n) === 200n, 'put');\n"
+    "let trapped = false; try { f('w_put')(256n, 1n); } catch (x) { trapped = true; } chk(trapped, 'oob trap');\n"
+    "chk(f('w_tab')(2n) === 9n, 'data init'); chk(f('w_tab_set')(0n, 77n) === 77n, 'table-set');\n"
+    "chk(f('w_ctr')(3n) === 8n, 'i64 data init'); chk(f('w_flags')(9n) === 9n, 'u32 bss');\n"
+    "const hb = f('w_heap')(); chk(hb > 0n && hb % 16n === 0n, 'heap base ' + hb);\n"
+    "chk(f('w_size')() * 65536n >= hb, 'memory.size covers heap base');\n"
+    "console.log('S3-WASM-OK heap_base=' + hb);\n"))
+
+;; Node runner for the memory.grow module.
+(def- s3-node-grow () -> str
+  (cat
+    "import fs from 'fs';\n"
+    "const m = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {}); const e = m.instance.exports;\n"
+    "const s0 = e['w_size'](); const r = e['w_grow'](2n); const s1 = e['w_size']();\n"
+    "const big = e['w_grow'](65535n);\n"
+    "let t1 = false; try { e['w_grow'](65536n); } catch (x) { t1 = true; } let t2 = false; try { e['w_grow'](-1n); } catch (x) { t2 = true; }\n"
+    "if (r !== s0 || s1 !== s0 + 2n || big !== -1n || !t1 || !t2) { console.log('GROW-FAIL', s0, r, s1, big, t1, t2); process.exit(1); }\n"
+    "console.log('S3-GROW-OK');\n"))
+
+;; ---------------------------------------------------------------------------
+;; Suites
+;; ---------------------------------------------------------------------------
+
+;; Compile `src` for `tgt` with extra flags into `obj`, returning the object bytes.
+(def- s3-compile ((label str) (alien str) (tgt str) (opt str) (src str) (obj str) (extra (list str))) -> str (!io !fs !exec)
+  (progn
+    (s3-ok label (append (list alien "--target" tgt opt "--file" src "--out-obj" obj) extra))
+    (read-file obj)))
+
+;; Section 1: x86-64-none ELF64 audit + live clang links (non-PIE, PIE, shared, static).
+(def- s3-x64-suite ((alien str) (clang (? str)) (wd str) (src str) (opt str)) -> bool (!io !fs !exec)
+  (let* ((obj (cat wd "/st_x64" opt ".o")) (mir (cat wd "/st_x64" opt ".mir"))
+         (b (s3-compile (cat "x86-64-none " opt " --verify-ir --allow-static-mut compile") alien "x86-64-none" opt src obj
+              (list "--verify-ir" "--allow-static-mut" "--emit-mir" mir)))
+         (secs (s3-elf-secs b)) (bss (s3-elf-sec secs ".bss")) (dat (s3-elf-sec secs ".data"))
+         (rt (s3-elf-rel-types b secs)) (mt (read-file mir)))
+    (s3-check (cat "x64 " opt " .bss is NOBITS SHF_ALLOC|SHF_WRITE aligned 4096")
+      (and (vecp bss) (fx= (at bss 1) 8) (fx= (at bss 2) 3) (fx= (at bss 3) 4096)))
+    (s3-check (cat "x64 " opt " .data is PROGBITS SHF_ALLOC|SHF_WRITE") (and (vecp dat) (fx= (at dat 1) 1) (fx= (at dat 2) 3)))
+    (s3-check (cat "x64 " opt " zero sections are both writable and executable") (s3-elf-no-wx secs))
+    (s3-check (cat "x64 " opt " static refs are R_X86_64_PC32 only (no GOT, no TPOFF)")
+      (and (fx> (map-get-or rt 2 0) 0) (fx= (map-get-or rt 42 0) 0) (fx= (map-get-or rt 9 0) 0) (fx= (map-get-or rt 23 0) 0)))
+    (s3-check (cat "x64 " opt " every :export static is STB_GLOBAL+STV_HIDDEN, module-private statics STB_LOCAL")
+      (let ((h (s3-elf-sym b secs "u64t")) (l (s3-elf-sym b secs "ctr")) (e (s3-elf-sym b secs "flags")) (p (s3-elf-sym b secs "page")))
+        (and (pairp h) (fx= (fxshr (nth 0 h) 4) 1) (fx= (nth 1 h) 2) (pairp p) (fx= (fxshr (nth 0 p) 4) 1) (fx= (nth 1 p) 2)
+             (pairp l) (fx= (fxshr (nth 0 l) 4) 0) (pairp e) (fx= (fxshr (nth 0 e) 4) 1) (fx= (nth 1 e) 2))))
+    (s3-check (cat "x64 " opt " MIR carries the verified (sdata-table ...) with exact page/word rows")
+      (and (s/contains mt "(sdata-table") (s/contains mt "(\"xsd_page\" \".bss\" 4096 4096 (buf rw zero export (off 0) (sym \"page\")))")
+           (s/contains mt "\"xsd_ctr\" \".bss\" 8 8") (s/contains mt "(\"xsd_rot\" \".data\"") (not (s/contains mt "xbx_dr_sd_"))))
+    (if (null clang)
+      (s3-skip "x86-64 live static-storage links: clang not found")
+      (let* ((c (cat wd "/hx64.c")) (_w (write-file c (s3-c-x64)))
+             (e1 (cat wd "/hx64_nopie" opt)) (e2 (cat wd "/hx64_pie" opt)) (so (cat wd "/libst" opt ".so")) (e3 (cat wd "/hx64_so" opt)))
+        (s3-ok (cat "x64 " opt " link non-PIE executable") (list clang "-O2" "-pthread" "-no-pie" "-fno-pic" c obj "-o" e1))
+        (s3-check (cat "x64 " opt " non-PIE: zero-init, data-init, alignment, table-set!, call-leaf, 4-thread i64/u32 xadd/cas/or/and")
+          (s/contains (s3-ok (cat "x64 " opt " run non-PIE") (list e1)) "S3-STATIC-OK"))
+        (s3-ok (cat "x64 " opt " link -fPIE -pie executable") (list clang "-O2" "-pthread" "-fPIE" "-pie" c obj "-o" e2))
+        (s3-check (cat "x64 " opt " PIE executable passes the static-storage harness") (s/contains (s3-ok (cat "x64 " opt " run PIE") (list e2)) "S3-STATIC-OK"))
+        (s3-ok (cat "x64 " opt " link -shared -Wl,-z,defs library") (list clang "-shared" "-fPIC" "-Wl,-z,defs" obj "-o" so))
+        (s3-ok (cat "x64 " opt " link executable against the shared library (leaves only)") (list clang "-O2" "-pthread" "-DNODATA" c (cat "-L" wd) (cat "-lst" opt) (cat "-Wl,-rpath," wd) "-o" e3))
+        (s3-check (cat "x64 " opt " shared-library statics pass the harness through exported leaves") (s/contains (s3-ok (cat "x64 " opt " run shared") (list e3)) "S3-STATIC-OK"))
+        (s3-fail (cat "x64 " opt " hidden :export statics are not reachable across the DSO boundary") "page"
+          (list clang "-O2" "-pthread" c (cat "-L" wd) (cat "-lst" opt) (cat "-Wl,-rpath," wd) "-o" (cat wd "/hx64_so_bad" opt)))
+        (s3-check (cat "x64 " opt " linked executables have no writable+executable PT_LOAD (W^X)") (and (s3-no-rwx e1) (s3-no-rwx e2)))
+        (let ((lo (cat wd "/st_lnx" opt ".o")) (le (cat wd "/hx64_lnx" opt)))
+          (s3-ok (cat "x86_64-linux --alien-s " opt " --verify-ir compile (offset-0 static/atomic/put-i64! stores)")
+            (list alien "--alien-s" "--target" "x86_64-linux" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" lo))
+          (s3-ok (cat "x86_64-linux " opt " link") (list clang "-O2" "-pthread" c lo "-o" le))
+          (s3-check (cat "x86_64-linux " opt " object passes the static-storage harness") (s/contains (s3-ok (cat "x86_64-linux " opt " run") (list le)) "S3-STATIC-OK")))
+        (let ((rs (sys-exec (list clang "-O2" "-static" "-pthread" c obj "-o" (cat wd "/hx64_static" opt)) "")))
+          (if (fx= (at rs 0) 0)
+            (s3-check (cat "x64 " opt " -static executable passes the harness")
+              (s/contains (s3-ok "run static" (list (cat wd "/hx64_static" opt))) "S3-STATIC-OK"))
+            (print (cat "[SKIP] x64 " opt " -static link: no static libc on this host"))))
+        (s3-trap (cat "x64 " opt " trap: static-u32 set 0x100000000") (list e1 "1"))
+        (s3-trap (cat "x64 " opt " trap: table-set! index 4 of 4") (list e1 "2"))
+        (s3-trap (cat "x64 " opt " trap: table-set! u32 value -1") (list e1 "3"))
+        (s3-trap (cat "x64 " opt " trap: static-buf put! index 4096") (list e1 "4"))
+        (s3-trap (cat "x64 " opt " trap: static-data put! index -1") (list e1 "5"))
+        (s3-trap (cat "x64 " opt " trap: atomic store-rel u32 -1") (list e1 "6"))
+        (s3-trap (cat "x64 " opt " trap: atomic cas u32 expected 0x100000000") (list e1 "7"))
+        (s3-trap (cat "x64 " opt " trap: u8 static-data value 256") (list e1 "8"))
+        t))))
+
+;; Section 1b: BCE/alignment facts: a constant in-bounds aligned static atomic needs no bounds/alignment check.
+(def- s3-bce-suite ((alien str) (wd str)) -> bool (!io !fs !exec)
+  (let* ((src (cat wd "/bce.aln"))
+         (_w (write-file src (cat "(static-buf b 64 :align 64 :mut)\n(static-i64 w 0)\n"
+                                  "(def f () -> i64 (return (+ (atomic-xadd-u64! b 48 1) (+ (load-u32 b 60) (static-get w)))))\n"
+                                  "(def g ((i i64)) -> i64 (return (at b i)))\n")))
+         (mir (cat wd "/bce.mir")) (amir (cat wd "/bce_a64.mir")))
+    (s3-ok "BCE module x86-64 compile" (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--file" src "--out-obj" (cat wd "/bce.o") "--emit-mir" mir "--verify-ir"))
+    (s3-ok "BCE module aarch64 compile" (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--file" src "--out-obj" (cat wd "/bce_a.o") "--emit-mir" amir "--verify-ir"))
+    (let* ((m (read-file mir)) (fpart (sub m 0 (s/index-of m "\"xfn:g\""))) (am (read-file amir)) (afp (sub am 0 (s/index-of am "(\"g\""))))
+      (s3-check "x64 constant static atomic/load/word access emits zero bounds or alignment checks" (not (s/contains fpart "rt_prim_oob")))
+      (s3-check "a64 constant static atomic/load/word access emits zero bounds or alignment checks" (not (s/contains afp "rt_prim_oob")))
+      (s3-check "x64 dynamic static index keeps its bounds check" (s/contains (sub m (s/index-of m "\"xfn:g\"") (len m)) "rt_prim_oob")))))
+
+;; Static/slice aliasing module: a leaf writing through a slice parameter (mutable or read-only view) that aliases a
+;; static it also reads directly must observe its own and the caller's writes at every optimization level; `h` and `rd`
+;; re-read a read-only slice alias of a static-buf / u8 static-data after a write through the static's own name.
+(def- s3-src-alias () -> str
+  (cat
+    "(static-buf page 64 :align 64 :mut)\n"
+    "(static-data tab (array u32 4) (1 2 3 4) :mut)\n"
+    "(static-data bd (array u8 8) (1 2 3 4 5 6 7 8) :mut)\n"
+    "(def- rd ((s (slice u8))) -> i64 (let ((a i64 (at s 2))) (put! bd 2 50) (return (+ (* a 100) (at s 2)))))\n"
+    "(def q () -> i64 (return (call-leaf rd bd)))\n"
+    "(def- g ((s (slice u8 mut))) -> i64 (put! s 0 7) (return (at page 0)))\n"
+    "(def- h ((s (slice u8))) -> i64 (let ((a i64 (at s 1))) (put! page 1 9) (return (+ (* a 100) (at s 1)))))\n"
+    "(def f () -> i64 (return (call-leaf g page)))\n"
+    "(def k () -> i64 (put! page 1 3) (return (call-leaf h page)))\n"
+    "(def m ((i i64)) -> i64 (let ((a i64 (table-ref tab 2))) (table-set! tab 2 i) (return (+ (* a 1000) (table-ref tab 2)))))\n"
+    "(def- loopw ((s (slice u8 mut))) -> i64 (let ((i i64 0) (acc i64 0)) (while (< i 8) (put! s i i) (set! acc (+ acc (at page i))) (set! i (+ i 1))) (return acc)))\n"
+    "(def n () -> i64 (return (call-leaf loopw page)))\n"))
+
+;; Section 1c: -O1/-O2/-Os aliasing differential (x86-64 live, AArch64 via a raw-exit qemu harness).
+(def- s3-alias-suite ((alien str) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str)) -> bool (!io !fs !exec)
+  (let ((src (s3-write wd "alias.aln" (s3-src-alias)))
+        (cx (s3-write wd "alias.c" "#include <stdint.h>\nint64_t f(void); int64_t k(void); int64_t m(int64_t); int64_t n(void); int64_t q(void);\nint main(void){ return !(f() == 7 && k() == 309 && m(5) == 3005 && n() == 28 && q() == 350); }\n"))
+        (ca (s3-write wd "alias_a.c" "typedef long i64; i64 f(void); i64 k(void); i64 m(i64); i64 n(void); i64 q(void);\nvoid _start(void){ long r = !(f() == 7 && k() == 309 && m(5) == 3005 && n() == 28 && q() == 350); register long x8 __asm__(\"x8\") = 94; register long x0 __asm__(\"x0\") = r; __asm__ volatile(\"svc 0\" :: \"r\"(x8), \"r\"(x0)); for(;;){} }\n")))
+    (s3-alias-opt alien clang lld qemu wd src cx ca "-O1")
+    (s3-alias-opt alien clang lld qemu wd src cx ca "-O2")
+    (s3-alias-opt alien clang lld qemu wd src cx ca "-Os")))
+;; Compile, link, and run the aliasing module at one optimization level.
+(def- s3-alias-opt ((alien str) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str) (src str) (cx str) (ca str) (opt str)) -> bool (!io !fs !exec)
+  (let ((ox (cat wd "/alias_x" opt ".o")) (oa (cat wd "/alias_a" opt ".o")))
+    (s3-ok (cat "alias module x86-64 " opt) (list alien "--target" "x86-64-none" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" ox))
+    (s3-ok (cat "alias module aarch64 " opt) (list alien "--target" "aarch64-none" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" oa))
+    (if (null clang)
+      (s3-skip "aliasing live runs: clang not found")
+      (progn
+        (s3-ok (cat "alias x86-64 link " opt) (list clang "-O2" cx ox "-o" (cat wd "/alias_x" opt)))
+        (s3-ok (cat "x86-64 " opt " static/slice aliasing (mutable + read-only views, table-set!, loop)") (list (cat wd "/alias_x" opt)))
+        (if (or (null lld) (null qemu))
+          (s3-skip "aarch64 aliasing run: ld.lld or qemu-aarch64 not found")
+          (progn
+            (s3-ok (cat "alias a64 harness " opt) (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-pic" "-c" ca "-o" (cat wd "/alias_h" opt ".o")))
+            (s3-ok (cat "alias a64 link " opt) (list lld "-static" "-e" "_start" (cat wd "/alias_h" opt ".o") oa "-o" (cat wd "/alias_a" opt)))
+            (s3-ok (cat "aarch64 qemu " opt " static/slice aliasing") (list qemu (cat wd "/alias_a" opt)))))))
+    t))
+
+;; Section 2: hosted ELF64 Local-Exec TLS (x86_64-linux).
+(def- s3-tls-suite ((alien str) (clang (? str)) (wd str)) -> bool (!io !fs !exec)
+  (let* ((src (cat wd "/tls.aln")) (_w (write-file src (s3-src-tls))) (obj (cat wd "/tls.o"))
+         (b (s3-compile "x86_64-linux --alien-s --allow-tls --tls-model local-exec --verify-ir compile" alien "x86_64-linux" "-O2" src obj
+              (list "--alien-s" "--allow-static-mut" "--allow-tls" "--tls-model" "local-exec" "--verify-ir")))
+         (secs (s3-elf-secs b)) (tb (s3-elf-sec secs ".tbss")) (td (s3-elf-sec secs ".tdata")) (rt (s3-elf-rel-types b secs))
+         (text (let ((sh (fx+ (rd64 b 40) (fx* 64 (s3-elf-sec-idx secs ".text" 0))))) (sub b (rd64 b (fx+ sh 24)) (fx+ (rd64 b (fx+ sh 24)) (rd64 b (fx+ sh 32)))))))
+    (s3-check "TLS .tbss is NOBITS SHF_ALLOC|SHF_WRITE|SHF_TLS" (and (vecp tb) (fx= (at tb 1) 8) (fx= (at tb 2) 1027)))
+    (s3-check "TLS .tdata is PROGBITS SHF_ALLOC|SHF_WRITE|SHF_TLS" (and (vecp td) (fx= (at td 1) 1) (fx= (at td 2) 1027)))
+    (s3-check "TLS references are R_X86_64_TPOFF32 Local-Exec" (fx>= (map-get-or rt 23 0) 3))
+    (s3-check "TLS symbols are STT_TLS" (let ((x (s3-elf-sym b secs "tctr"))) (and (pairp x) (fx= (fxand (nth 0 x) 15) 6))))
+    (s3-check "TLS TPOFF32 sites are flag-preserving lea r, [r+disp32] after mov r, fs:[0] (never add r, imm32)"
+      (s3-tls-lea-p text (s3-elf-relas b secs)))
+    (s3-fail "--tls-model initial-exec is rejected" "only local-exec"
+      (list alien "--alien-s" "--target" "x86_64-linux" "-O2" "--allow-static-mut" "--allow-tls" "--tls-model" "initial-exec" "--file" src "--out-obj" (cat wd "/tls_ie.o")))
+    (s3-fail "--tls-model without --allow-tls is rejected" "--tls-model requires --allow-tls"
+      (list alien "--alien-s" "--target" "x86_64-linux" "-O2" "--allow-static-mut" "--tls-model" "local-exec" "--file" src "--out-obj" (cat wd "/tls_nt.o")))
+    (s3-fail "Android TLS with --android-api 28 is rejected" "--android-api 29"
+      (list alien "--alien-s" "--target" "aarch64-linux-android" "--android-api" "28" "-O2" "--allow-static-mut" "--allow-tls" "--file" src "--out-obj" (cat wd "/tls_a28.o")))
+    (s3-fail "Android TLS without --android-api is rejected" "--android-api 29"
+      (list alien "--alien-s" "--target" "aarch64-linux-android" "-O2" "--allow-static-mut" "--allow-tls" "--file" src "--out-obj" (cat wd "/tls_a0.o")))
+    (s3-ok "Android TLS with --android-api 29 compiles and verifies"
+      (list alien "--alien-s" "--target" "aarch64-linux-android" "--android-api" "29" "-O2" "--allow-static-mut" "--allow-tls" "--verify-ir" "--file" src "--out-obj" (cat wd "/tls_a29.o")))
+    (s3-check "Android API 29 TLS sections align to 64 bytes"
+      (let* ((ab (read-file (cat wd "/tls_a29.o"))) (as (s3-elf-secs ab)) (x (s3-elf-sec as ".tbss")) (y (s3-elf-sec as ".tdata")))
+        (and (vecp x) (fx>= (at x 3) 64) (vecp y) (fx>= (at y 3) 64))))
+    (let* ((psrc (s3-write wd "tls_pfx.aln" "(static-i64 tv 0 :tls)\n(static-buf bb 16)\n(def probe ((i i64)) -> i64 (return (+ (at bb i) (static-get tv))))\n"))
+           (pobj (cat wd "/tls_pfx.o"))
+           (pb (s3-compile "TLS module with --sym-prefix and --trap-mode sym: compiles and verifies" alien "x86_64-linux" "-O2" psrc pobj
+                 (list "--alien-s" "--allow-static-mut" "--allow-tls" "--sym-prefix" "pfx_" "--trap-mode" "sym:mytrap" "--verify-ir")))
+           (ps (s3-elf-secs pb)) (rels (s3-elf-relas pb ps)))
+      (s3-check "--sym-prefix/--trap-mode sym: TPOFF32 resolves to the exact STT_TLS static symbol, PC32 to a section symbol, the trap to its own symbol"
+        (s3-rel-kinds-ok pb ps rels)))
+    (s3-fail "TLS without --allow-tls is rejected" "--allow-tls"
+      (list alien "--alien-s" "--target" "x86_64-linux" "-O2" "--allow-static-mut" "--file" src "--out-obj" (cat wd "/tls_no.o")))
+    (s3-fail "TLS on freestanding x86-64-none is rejected" "--allow-tls is only supported"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--allow-tls" "--file" src "--out-obj" (cat wd "/tls_none.o")))
+    (s3-fail "TLS on Apple Mach-O is rejected" "--allow-tls is only supported"
+      (list alien "--alien-s" "--target" "aarch64-apple-darwin" "-O2" "--allow-static-mut" "--allow-tls" "--file" src "--out-obj" (cat wd "/tls_m.o")))
+    (let ((isrc (cat wd "/tls_isr.aln")))
+      (write-file isrc "(static-i64 tv 0 :tls)\n(def h () -> i64 (attrs isr) (return (static-get tv)))\n")
+      (s3-fail "(attrs isr) leaf touching a :tls static is rejected" "cannot access :tls static"
+        (list alien "--alien-s" "--target" "x86_64-linux" "-O2" "--allow-static-mut" "--allow-tls" "--file" isrc "--out-obj" (cat wd "/tls_isr.o"))))
+    (if (null clang)
+      (s3-skip "x86-64 TLS live runs: clang not found")
+      (let ((c (cat wd "/htls.c")))
+        (write-file c (s3-c-tls))
+        (s3-ok "TLS link PIE executable" (list clang "-O2" "-pthread" c obj "-o" (cat wd "/htls_pie")))
+        (s3-check "TLS 4-pthread isolation + per-thread .tdata init (PIE)" (s/contains (s3-ok "run TLS PIE" (list (cat wd "/htls_pie"))) "S3-TLS-OK"))
+        (s3-ok "TLS link non-PIE executable" (list clang "-O2" "-pthread" "-no-pie" c obj "-o" (cat wd "/htls_np")))
+        (s3-check "TLS 4-pthread isolation (non-PIE)" (s/contains (s3-ok "run TLS non-PIE" (list (cat wd "/htls_np"))) "S3-TLS-OK"))
+        (s3-fail "TLS Local-Exec object is rejected by the linker in -shared (documented model)" ""
+          (list clang "-shared" "-fPIC" obj "-o" (cat wd "/libtls.so")))))))
+
+;; Section 3: aarch64-none + aarch64-linux TLS, live qemu-aarch64 with raw clone(CLONE_SETTLS) threads.
+(def- s3-a64-suite ((alien str) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str) (src str)) -> bool (!io !fs !exec)
+  (let* ((obj (cat wd "/st_a64.o"))
+         (b (s3-compile "aarch64-none -O2 --verify-ir --allow-static-mut compile" alien "aarch64-none" "-O2" src obj (list "--verify-ir" "--allow-static-mut")))
+         (secs (s3-elf-secs b)) (rt (s3-elf-rel-types b secs))
+         (tsrc (cat wd "/tls_a.aln")) (_w (write-file tsrc (s3-src-tls))) (tobj (cat wd "/tls_a64.o"))
+         (tb (s3-compile "aarch64-linux --alien-s TLS compile" alien "aarch64-linux" "-O2" tsrc tobj (list "--alien-s" "--allow-static-mut" "--allow-tls" "--verify-ir")))
+         (trt (s3-elf-rel-types tb (s3-elf-secs tb))))
+    (s3-check "a64 statics use ADR_PREL_PG_HI21 + ADD_ABS_LO12_NC only (never ADR_GOT_PAGE / LD64_GOT_LO12_NC)"
+      (and (fx> (map-get-or rt 275 0) 0) (fx> (map-get-or rt 277 0) 0) (fx= (map-get-or rt 311 0) 0) (fx= (map-get-or rt 312 0) 0)))
+    (s3-check "a64 TLS sections align to at least 64 bytes" (let ((x (s3-elf-sec (s3-elf-secs tb) ".tbss"))) (and (vecp x) (fx>= (at x 3) 64))))
+    (s3-check "a64 .bss align 4096 and no W+X section" (let ((x (s3-elf-sec secs ".bss"))) (and (vecp x) (fx= (at x 3) 4096) (s3-elf-no-wx secs))))
+    (s3-check "a64 TLS uses TLSLE_ADD_TPREL_HI12 + LO12_NC" (and (fx>= (map-get-or trt 549 0) 3) (fx>= (map-get-or trt 551 0) 3)))
+    (s3-ok "aarch64-none -Os compile" (list alien "--target" "aarch64-none" "-Os" "--verify-ir" "--allow-static-mut" "--file" src "--out-obj" (cat wd "/st_a64s.o")))
+    (cond
+      ((null clang) (s3-skip "aarch64 qemu static-storage run: clang not found"))
+      ((null lld) (s3-skip "aarch64 qemu static-storage run: ld.lld not found"))
+      ((null qemu) (s3-skip "aarch64 qemu static-storage run: qemu-aarch64 not found"))
+      (t
+       (let ((c (cat wd "/ha64.c")) (ho (cat wd "/ha64.o")) (exe (cat wd "/ha64")))
+         (write-file c (s3-c-a64))
+         (s3-ok "a64 freestanding harness compile" (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-pic" "-c" c "-o" ho))
+         (s3-ok "a64 static link (ld.lld -static)" (list lld "-static" "-e" "_start" ho obj tobj "-o" exe))
+         (s3-check "a64 linked PT_TLS p_align >= 64" (fx>= (s3-tls-palign exe) 64))
+         (s3-check "a64 qemu: zero/data init, alignment, call-leaf, 4-thread i64/u32 xadd/cas/or/and, per-thread TLS isolation"
+           (s/contains (s3-ok "a64 qemu run" (list qemu exe)) "S3-A64-OK")))))))
+
+;; Mach-O64 sections `(seg sect align flags)` and symbols `(name type sect)`.
+(def- s3-macho ((b str)) -> (pair any any)
+  (s3-macho-lc b 32 (rd32 b 16) nil nil))
+;; Walk Mach-O load commands collecting sections and symbols.
+(def- s3-macho-lc ((b str) (off i64) (n i64) (secs list) (syms list)) -> (pair any any)
+  (if (fx<= n 0) (cons secs syms)
+    (let* ((cmd (rd32 b off)) (cs (rd32 b (fx+ off 4))))
+      (cond
+        ((fx= cmd 25) (s3-macho-lc b (fx+ off cs) (fx- n 1) (s3-macho-secs b (fx+ off 72) (rd32 b (fx+ off 64)) secs) syms))
+        ((fx= cmd 2) (s3-macho-lc b (fx+ off cs) (fx- n 1) secs (s3-macho-syms b (rd32 b (fx+ off 8)) (rd32 b (fx+ off 12)) (rd32 b (fx+ off 16)) nil)))
+        (t (s3-macho-lc b (fx+ off cs) (fx- n 1) secs syms))))))
+;; Decode Mach-O section headers as `(seg sect align flags)`.
+(def- s3-macho-secs ((b str) (p i64) (n i64) (acc list)) -> list
+  (if (fx<= n 0) acc
+    (s3-macho-secs b (fx+ p 80) (fx- n 1) (cons (list (rd-cstr b (fx+ p 16)) (rd-cstr b p) (rd32 b (fx+ p 52)) (rd32 b (fx+ p 64))) acc))))
+;; Decode Mach-O nlist_64 entries as `(name type sect)`.
+(def- s3-macho-syms ((b str) (p i64) (n i64) (stro i64) (acc list)) -> list
+  (if (fx<= n 0) acc
+    (s3-macho-syms b (fx+ p 16) (fx- n 1) stro (cons (list (rd-cstr b (fx+ stro (rd32 b p))) (byte b (fx+ p 4)) (byte b (fx+ p 5))) acc))))
+;; First list in `xs` whose element `i` equals `k`.
+(def- s3-find3 ((xs list) (k str) (i i64)) -> any (cond ((null xs) nil) ((equal (nth i (car xs)) k) (car xs)) (t (s3-find3 (cdr xs) k i))))
+
+;; Section 4: Apple ARM64 Mach-O64.
+(def- s3-macho-suite ((alien str) (lld (? str)) (wd str) (src str)) -> bool (!io !fs !exec)
+  (let* ((obj (cat wd "/st_m.o"))
+         (b (s3-compile "aarch64-apple-none --verify-ir --allow-static-mut compile" alien "aarch64-apple-none" "-O2" src obj (list "--verify-ir" "--allow-static-mut")))
+         (m (s3-macho b))
+         (secs (car m))
+         (syms (cdr m))
+         (bss (s3-find3 secs "__bss" 1))
+         (dat (s3-find3 secs "__data" 1))
+         (cst (s3-find3 secs "__const" 1)))
+    (s3-check "Mach-O __DATA,__bss is S_ZEROFILL with 2^12 alignment" (and (pairp bss) (equal (nth 0 bss) "__DATA") (fx= (nth 2 bss) 12) (fx= (nth 3 bss) 1)))
+    (s3-check "Mach-O __DATA,__data present and no __TEXT,__const without const tables" (and (pairp dat) (equal (nth 0 dat) "__DATA") (null cst)))
+    (s3-check "Mach-O every :export static is N_EXT|N_PEXT, module-private statics non-external N_SECT"
+      (let ((h (s3-find3 syms "_u64t" 0)) (e (s3-find3 syms "_flags" 0)) (l (s3-find3 syms "_ctr" 0)))
+        (and (pairp h) (fx= (nth 1 h) 31) (pairp e) (fx= (nth 1 e) 31) (pairp l) (fx= (nth 1 l) 14))))
+    (s3-check "Mach-O --emit-symmap names the real static symbols in relocations"
+      (progn (s3-ok "Mach-O symmap compile" (list alien "--target" "aarch64-apple-none" "-O2" "--allow-static-mut" "--file" src "--out-obj" (cat wd "/st_m2.o") "--emit-symmap" (cat wd "/st_m2.json")))
+             (let ((j (read-file (cat wd "/st_m2.json")))) (and (s/contains j "\"target_sym\": \"_ctr\"") (not (s/contains j "xsd_"))))))
+    (s3-fail "Mach-O rejects :section" "only supported on ELF64"
+      (list alien "--target" "aarch64-apple-none" "-O2" "--allow-static-mut" "--file" (s3-write wd "msec.aln" "(static-buf b 8 :mut :section \".bss.x\")\n(def f () -> i64 (return (len b)))\n") "--out-obj" (cat wd "/msec.o")))
+    (if (null lld)
+      (s3-skip "Mach-O ld64.lld link: ld.lld not found")
+      (let ((r (sys-exec (list lld "-flavor" "darwin" "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0" "-dylib" "-undefined" "dynamic_lookup" obj "-o" (cat wd "/st.dylib")) "")))
+        (cond
+          ((and (fx= (at r 0) 0) (sh/file-p (cat wd "/st.dylib")))
+           (s3-check "Mach-O static-storage object links into an arm64 dylib (ld64.lld)" t))
+          ((s/contains (cat (at r 1) (at r 2)) "unknown")
+           (s3-skip "ld.lld lacks the darwin flavor"))
+          (t (error (cat "[FAIL] Mach-O ld64.lld link:\n" (at r 1) (at r 2)))))))))
+
+;; Write `txt` to `wd/name` and return the path.
+(def- s3-write ((wd str) (name str) (txt str)) -> str !fs (let ((p (cat wd "/" name))) (progn (write-file p txt) p)))
+
+;; Section 5: wasm32-none static segments + intrinsics, live wasm-ld + Node.
+(def- s3-wasm-suite ((alien str) (lld (? str)) (node (? str)) (wd str)) -> bool (!io !fs !exec)
+  (let* ((src (s3-write wd "w.aln" (s3-src-wasm))) (obj (cat wd "/w.o"))
+         (b (s3-compile "wasm32-none --allow-static-mut --verify-ir compile (data segments, __heap_base, memory.size)" alien "wasm32-none" "-O2" src obj
+              (list "--allow-static-mut" "--verify-ir")))
+         (gsrc (s3-write wd "g.aln" (s3-src-grow))))
+    (s3-check "wasm32 object names .bss.<sym> and .data.<sym> segments" (and (s/contains b ".bss.wbuf") (s/contains b ".data.wtab")))
+    (s3-check "wasm32 object imports linker-defined __heap_base" (s/contains b "__heap_base"))
+    (s3-check "wasm32 --emit-symmap names emitted static symbols (never MIR labels)"
+      (progn (s3-ok "wasm32 symmap compile" (list alien "--target" "wasm32-none" "-O2" "--allow-static-mut" "--file" src "--out-obj" (cat wd "/w2.o") "--emit-symmap" (cat wd "/w2.json")))
+             (let ((j (read-file (cat wd "/w2.json")))) (and (s/contains j "\"target_sym\": \"wbuf\"") (not (s/contains j "xsd_"))))))
+    (s3-fail "wasm32 memory.grow without --allow-wasm-grow is rejected" "--allow-wasm-grow"
+      (list alien "--target" "wasm32-none" "-O2" "--file" gsrc "--out-obj" (cat wd "/g_no.o")))
+    (s3-fail "--allow-wasm-grow on x86-64-none is rejected" "--allow-wasm-grow requires --target wasm32-none"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-wasm-grow" "--file" gsrc "--out-obj" (cat wd "/g_x.o")))
+    (s3-fail "wasm32 static-buf storage above 4 MiB is rejected (zero bytes would be materialized)" "exceeds 4194304"
+      (list alien "--target" "wasm32-none" "-O2" "--allow-static-mut" "--file" (s3-write wd "wbig.aln" "(static-buf big 67108864)\n(def f () -> i64 (return (len big)))\n") "--out-obj" (cat wd "/wbig.o")))
+    (s3-check "wasm32 :export statics are WASM_SYM_VISIBILITY_HIDDEN (flags 4)" (s3-wasm-sym-flags-p b "wflags" 4))
+    (s3-fail "wasm32 :atomic static is rejected" "not supported on wasm32-none"
+      (list alien "--target" "wasm32-none" "-O2" "--allow-static-mut" "--file" (s3-write wd "wa.aln" "(static-i64 a 0 :atomic)\n(def f () -> i64 (return (static-get a)))\n") "--out-obj" (cat wd "/wa.o")))
+    (s3-ok "wasm32 memory.grow compile with --allow-wasm-grow --verify-ir" (list alien "--target" "wasm32-none" "-O2" "--allow-wasm-grow" "--verify-ir" "--file" gsrc "--out-obj" (cat wd "/g.o")))
+    (cond
+      ((null lld) (s3-skip "wasm32 live run: wasm-ld/ld.lld not found"))
+      ((null node) (s3-skip "wasm32 live run: node not found"))
+      (t
+       (s3-ok "wasm-ld link (static storage)" (list lld "-flavor" "wasm" "--no-entry" "--export-dynamic" "--export=w_put" "--export=w_zero_sum" "--export=w_tab"
+                                                "--export=w_tab_set" "--export=w_ctr" "--export=w_flags" "--export=w_heap" "--export=w_size" obj "-o" (cat wd "/w.wasm")))
+       (s3-check "wasm32 Node: .bss zero, .data init, table-set!, OOB trap, __heap_base, memory.size"
+         (s/contains (s3-ok "node run static storage" (list node (s3-write wd "w.mjs" (s3-node-wasm)) (cat wd "/w.wasm"))) "S3-WASM-OK"))
+       (s3-ok "wasm-ld link (memory.grow)" (list lld "-flavor" "wasm" "--no-entry" "--export=w_grow" "--export=w_size" (cat wd "/g.o") "-o" (cat wd "/g.wasm")))
+       (s3-check "wasm32 Node: memory.grow returns old pages, -1 (sign-extended) on failure, traps outside 0..65535"
+         (s/contains (s3-ok "node run memory.grow" (list node (s3-write wd "g.mjs" (s3-node-grow)) (cat wd "/g.wasm"))) "S3-GROW-OK"))))))
+
+;; Run alien-ir-verify on `mir` with flags, expecting pass (`want` "") or a failure containing `want`.
+(def- s3-irv ((label str) (irv str) (tgt str) (mir str) (flags (list str)) (want str)) -> bool (!io !exec)
+  (let ((argv (append (list irv "--target" tgt "--air-file" mir "--strict-unpriv") flags)))
+    (if (equal want "") (progn (s3-ok label argv) t) (s3-fail label want argv))))
+
+;; Section 6a: alien-ir-verify positives and forged-MIR mutant kills.
+(def- s3-irv-suite ((alien str) (irv str) (wd str) (src str)) -> bool (!io !fs !exec)
+  (let* ((mir (cat wd "/irv.mir")) (amir (cat wd "/irv_a.mir"))
+         (_c1 (s3-ok "emit x86-64 MIR" (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--file" src "--out-obj" (cat wd "/irv.o") "--emit-mir" mir)))
+         (_c2 (s3-ok "emit aarch64 MIR" (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--file" src "--out-obj" (cat wd "/irv_a.o") "--emit-mir" amir)))
+         (m (read-file mir)) (am (read-file amir))
+         (mut (lambda ((name str) (old str) (new str) (txt str)) -> str
+                (if (not (s/contains txt old)) (error (cat "[FAIL] mutant anchor missing: " name " / " old))
+                  (s3-write wd (cat name ".mir") (s/replace-all txt old new))))))
+    (s3-irv "IRV x86-64 positive --strict-unpriv --allow-static-mut" irv "x86-64-none" mir (list "--allow-static-mut") "")
+    (s3-irv "IRV aarch64 positive --strict-unpriv --allow-static-mut" irv "aarch64-none" amir (list "--allow-static-mut") "")
+    (s3-irv "IRV rejects mutable statics without --allow-static-mut (x64)" irv "x86-64-none" mir nil "--allow-static-mut")
+    (s3-irv "IRV rejects mutable statics without --allow-static-mut (a64)" irv "aarch64-none" amir nil "--allow-static-mut")
+    (s3-fail "IRV --allow-static-mut requires --strict-unpriv" "requires --strict-unpriv" (list irv "--target" "x86-64-none" "--air-file" mir "--allow-static-mut"))
+    (s3-irv "mutant: OOB static size shrink" irv "x86-64-none" (mut "m_shrink" "(\"xsd_ctr\" \".bss\" 8 8" "(\"xsd_ctr\" \".bss\" 4 8" m) (list "--allow-static-mut") "not a naturally aligned")
+    (s3-irv "mutant: executable section" irv "x86-64-none" (mut "m_exec" "(\"xsd_scratch\" \".bss\"" "(\"xsd_scratch\" \".text\"" m) (list "--allow-static-mut") "not allowlisted")
+    (s3-irv "mutant: dropped sdata-table row" irv "x86-64-none" (mut "m_drop" "(\"xsd_neg\" " "(\"xsd_neg_gone\" " m) (list "--allow-static-mut") "unknown or undeclared")
+    (s3-irv "mutant: forged static label" irv "x86-64-none" (mut "m_forge" "\"xsd_neg\")" "\"xsd_forged\")" m) (list "--allow-static-mut") "unknown or undeclared")
+    (s3-irv "mutant: row without rw (retired read-only statics)" irv "x86-64-none" (mut "m_ro" "(buf rw zero (off 4160)" "(buf zero (off 4160)" m) (list "--allow-static-mut") "must be rw")
+    (s3-irv "mutant: overlapping rows" irv "x86-64-none" (mut "m_ovl" "(buf rw zero (off 4160)" "(buf rw zero (off 4096)" m) (list "--allow-static-mut") "overlap")
+    (s3-irv "mutant: TLS flag without --allow-tls" irv "x86-64-none" (mut "m_tls" "(\"xsd_ctr\" \".bss\" 8 8 (i64 rw zero atomic" "(\"xsd_ctr\" \".tbss\" 8 8 (i64 rw zero tls atomic" m) (list "--allow-static-mut") "TLS static")
+    (s3-irv "mutant: out-of-bounds constant displacement (x64)" irv "x86-64-none" (mut "m_disp" "(\"xsd_neg\" " "(\"xsd_neg\" " (s3-x64-oob-mutant m)) (list "--allow-static-mut") "not provably inside [0, 8)")
+    (s3-irv "mutant: out-of-bounds constant displacement (a64)" irv "aarch64-none" (mut "m_adisp" "(adr-lbl" "(adr-lbl" (s3-a64-oob-mutant am)) (list "--allow-static-mut") "not provably inside [0, 8)")
+    (s3-irv "mutant: static label outside lea-rip" irv "x86-64-none" (mut "m_rip" "(15 0 \"xsd_neg\")" "(16 0 \"xsd_neg\")" m) (list "--allow-static-mut") "outside lea-rip")
+    (s3-irv "staged object binds to the verified MIR (x64)" irv "x86-64-none" mir (list "--allow-static-mut" "--obj-file" (cat wd "/irv.o")) "")
+    (s3-irv "staged object binds to the verified MIR (a64)" irv "aarch64-none" amir (list "--allow-static-mut" "--obj-file" (cat wd "/irv_a.o")) "")
+    (let* ((ob (read-file (cat wd "/irv.o"))) (secs (s3-elf-secs ob))
+           (so (s3-elf-sym-off ob secs "ctr")) (eo (s3-elf-sym-off ob secs "flags")) (ro (s3-elf-rela-off ob secs 2))
+           (kind (s3-write wd "f_kind.o" (s3-poke ob (fx+ so 4) (fxor (fxand (byte ob (fx+ so 4)) 240) 2))))
+           (pre (s3-write wd "f_pre.o" (s3-poke ob (fx+ eo 5) 0)))
+           (oob (s3-write wd "f_oob.o" (s3-poke ob (fx+ ro 16) (fxand (fx+ (byte ob (fx+ ro 16)) 1) 255)))))
+      (s3-irv "forged object: static symbol kind STT_FUNC" irv "x86-64-none" mir (list "--allow-static-mut" "--obj-file" kind) "wrong kind")
+      (s3-irv "forged object: preemptible STV_DEFAULT export" irv "x86-64-none" mir (list "--allow-static-mut" "--obj-file" pre) "STB_GLOBAL+STV_HIDDEN")
+      (s3-irv "forged object: in-range MIR with an out-of-bounds relocation addend" irv "x86-64-none" mir (list "--allow-static-mut" "--obj-file" oob) "does not target the base of a declared static"))
+    t))
+
+;; Mutate the x86-64 dump so `neg_get` loads [xsd_neg + 8] (one word past the 8-byte static).
+(def- s3-x64-oob-mutant ((m str)) -> str
+  (let* ((k (s/index-of m "\"xfn:neg_get\"")) (tail (sub m k (len m))) (a (s/index-of tail "(15 ")) (a1 (sub tail a (len tail)))
+         (r (sub a1 4 (s/index-of a1 " \"xsd_neg\""))))
+    (if (fx< a 0) (error "[FAIL] neg_get lea anchor missing")
+      (cat (sub m 0 (fx+ k a)) "(15 " r " \"xsd_neg\") (2 0 " r " 8) " (sub a1 (fx+ (s/index-of a1 ")") 1) (len a1))))))
+
+;; Mutate the AArch64 dump so `neg_get` loads [xsd_neg + 8].
+(def- s3-a64-oob-mutant ((m str)) -> str
+  (let* ((k (s/index-of m "(\"neg_get\"")) (tail (sub m k (len m))) (a (s/index-of tail "(adr-lbl ")) (a1 (sub tail a (len tail)))
+         (r (sub a1 9 (s/index-of a1 " \"xsd_neg\""))))
+    (cat (sub m 0 (fx+ k a)) "(adr-lbl " r " \"xsd_neg\") (ldr-x 0 " r " 8) " (sub a1 (fx+ (s/index-of a1 ")") 1) (len a1)))))
+
+;; Section 6b: compile-time fail-closed negatives and zero-impact checks.
+(def- s3-neg-suite ((alien str) (wd str) (src str)) -> bool (!io !fs !exec)
+  (let ((neg (lambda ((label str) (need str) (txt str) (extra (list str))) -> bool
+               (s3-fail label need (append (list alien "--target" "x86-64-none" "-O2" "--file" (s3-write wd "neg.aln" txt) "--out-obj" (cat wd "/neg.o")) extra))))
+        (m (list "--allow-static-mut"))
+        (f "(def f () -> i64 (return 0))\n"))
+    (s3-fail "static storage without --allow-static-mut" "requires --allow-static-mut"
+      (list alien "--target" "x86-64-none" "-O2" "--file" src "--out-obj" (cat wd "/neg0.o")))
+    (neg "static-buf without :mut still requires --allow-static-mut (always mutable)" "requires --allow-static-mut" (cat "(static-buf z 16)\n" f) nil)
+    (neg "static-data without :mut still requires --allow-static-mut" "requires --allow-static-mut" (cat "(static-data d (array u16 2) (1 2))\n" f) nil)
+    (neg "static-buf size 0" "1..67108864" (cat "(static-buf b 0 :mut)\n" f) m)
+    (neg "static-buf size above 64 MiB" "1..67108864" (cat "(static-buf b 67108865 :mut)\n" f) m)
+    (neg ":align not a power of two" "power of two" (cat "(static-buf b 8 :align 3 :mut)\n" f) m)
+    (neg ":align above 4096" "power of two" (cat "(static-buf b 8 :align 8192 :mut)\n" f) m)
+    (neg ":section .text rejected" ":section must be" (cat "(static-buf b 8 :section \".text.hot\")\n" f) m)
+    (neg ":section .got rejected" ":section must be" (cat "(static-buf b 8 :section \".got\")\n" f) m)
+    (neg ":section .rodata rejected" ":section must be" (cat "(static-buf b 8 :section \".rodata.x\")\n" f) m)
+    (neg ":section .preinit_array rejected" ":section must be" (cat "(static-data d (array u8 1) (1) :section \".preinit_array\")\n" f) m)
+    (neg ":section .init_array rejected" ":section must be" (cat "(static-data d (array u8 1) (1) :section \".init_array.x\")\n" f) m)
+    (neg ":section .data.rel.ro rejected (RELRO)" ":section must be" (cat "(static-data d (array u8 1) (1) :section \".data.rel.ro.x\")\n" f) m)
+    (neg ":section .bss.rel.ro rejected (RELRO)" ":section must be" (cat "(static-buf b 8 :section \".bss.rel.ro\")\n" f) m)
+    (neg "static-data in a .bss.* zero-fill section rejected" ":section must be" (cat "(static-data d (array u8 1) (1) :section \".bss.x\")\n" f) m)
+    (neg "static-buf in a .data.* section rejected (never materialized)" ":section must be" (cat "(static-buf b 8 :section \".data.x\")\n" f) m)
+    (neg "bare .bss. prefix rejected" ":section must be" (cat "(static-buf b 8 :section \".bss.\")\n" f) m)
+    (neg "code --section under .data rejected when statics exist (W^X)" "W^X" (cat "(static-buf b 8)\n" f) (list "--allow-static-mut" "--section" ".data.code"))
+    (neg "code --section under .bss rejected when statics exist (W^X)" "W^X" (cat "(static-buf b 8)\n" f) (list "--allow-static-mut" "--section" ".bss.code"))
+    (neg "code --section sharing an .alien static output section rejected" "W^X" (cat "(static-buf b 8 :section \".alien.x\")\n" f) (list "--allow-static-mut" "--section" ".alien.x"))
+    (neg ".alien section mixing zero-fill and data rejected" "mixes zero-fill" (cat "(static-buf b 8 :section \".alien.x\")\n(static-data d (array u8 1) (1) :section \".alien.x\")\n" f) m)
+    (neg "reserved name prefix rt_" "reserved compiler prefix" (cat "(static-buf rt_b 8 :mut)\n" f) m)
+    (neg "reserved name prefix xbx_" "reserved compiler prefix" (cat "(static-i64 xbx_c 0)\n" f) m)
+    (neg "static name colliding with a leaf" "collides with a leaf" "(static-i64 f 0)\n(def f () -> i64 (return 0))\n" m)
+    (neg "exported static colliding with the --trap-mode symbol" "collides with a leaf, trap, runtime, or reserved symbol"
+      "(static-i64 mytrap 0 :export)\n(static-buf b 4 :mut)\n(def f ((i i64)) -> i64 (return (at b i)))\n" (list "--allow-static-mut" "--trap-mode" "sym:mytrap"))
+    (neg "module-private static colliding with the --trap-mode symbol" "collides with a leaf, trap, runtime, or reserved symbol"
+      "(static-i64 mytrap 0)\n(static-buf b 4 :mut)\n(def f ((i i64)) -> i64 (return (+ (static-get mytrap) (at b i))))\n" (list "--allow-static-mut" "--trap-mode" "sym:mytrap"))
+    (neg "module-private static colliding with a --sym-prefix leaf symbol" "collides with a leaf, trap, runtime, or reserved symbol"
+      "(static-i64 pfx_f 0)\n(def f () -> i64 (return (static-get pfx_f)))\n" (list "--allow-static-mut" "--sym-prefix" "pfx_"))
+    (neg "duplicate static" "duplicate static" (cat "(static-i64 a 0)\n(static-u32 a 0)\n" f) m)
+    (neg "static-u32 init out of range" "0..0xFFFFFFFF" (cat "(static-u32 a 4294967296)\n" f) m)
+    (neg "static-i64 :align below 8" "natural alignment" (cat "(static-i64 a 0 :align 4)\n" f) m)
+    (neg "static-data count mismatch" "initializer count" (cat "(static-data d (array u32 3) (1 2) :mut)\n" f) m)
+    (neg "static-data element out of range" "out of range" (cat "(static-data d (array u8 2) (1 256) :mut)\n" f) m)
+    (neg "f32 static-data without --allow-fp-simd" "--allow-fp-simd" (cat "(static-data d (array f32 2) (1.0 2.5))\n" f) m)
+    (neg ":hidden is not a static option (use :export, always hidden)" "unsupported static option" (cat "(static-i64 a 0 :hidden)\n" f) m)
+    (neg "table-set! on a const-table" "expects a (static-data" "(const-table d (array u32 2) (1 2))\n(def f () -> i64 (table-set! d 0 1) (return 0))\n" m)
+    (neg "static-get on a buffer" "expects a static-i64 or static-u32" "(static-buf b 8 :mut)\n(def f () -> i64 (return (static-get b)))\n" m)
+    (neg "plain static-get on an :atomic word" "cannot access :atomic static" "(static-i64 a 0 :atomic)\n(def f () -> i64 (return (static-get a)))\n" m)
+    (neg "plain static-set! on an :atomic word" "cannot access :atomic static" "(static-u32 a 0 :atomic)\n(def f () -> i64 (static-set! a 1) (return 0))\n" m)
+    (neg "static-atomic-xadd! on a non-atomic word" "requires an :atomic static word" "(static-i64 a 0)\n(def f () -> i64 (return (static-atomic-xadd! a 1)))\n" m)
+    (neg "static-atomic-load-acq on a non-atomic word" "requires an :atomic static word" "(static-u32 a 0)\n(def f () -> i64 (return (static-atomic-load-acq a)))\n" m)
+    (neg "|static-word NAME| source spelling rejected" "reserved static binding name" "(static-i64 tv 0)\n(def f () -> i64 (return (load-i64 |static-word tv| 0)))\n" m)
+    (neg "at-unchecked on static storage rejected" "at-unchecked cannot index static storage" "(static-buf b 8)\n(def f ((i i64)) -> i64 (return (at-unchecked b i)))\n" m)
+    (neg "static slice passed into a callee that reaches at-unchecked" "reaches at-unchecked"
+      "(static-buf b 8)\n(static-buf sec 8)\n(def- gg ((q (slice u8)) (i i64)) -> i64 (return (at-unchecked q i)))\n(def f ((i i64)) -> i64 (return (call-leaf gg b i)))\n" m)
+    (neg "static slice through a middle leaf into at-unchecked on a slice-sub view" "reaches at-unchecked"
+      (cat "(static-buf b 8)\n(def- gg2 ((q (slice u8)) (i i64)) -> i64 (let ((w (slice u8) (slice-sub q 1 4))) (return (at-unchecked w i))))\n"
+           "(def- mid2 ((q (slice u8)) (i i64)) -> i64 (return (call-leaf gg2 q i)))\n(def f ((i i64)) -> i64 (return (call-leaf mid2 b i)))\n") m)
+    (s3-ok "static slice through a middle leaf into a checked callee compiles and verifies"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--verify-ir" "--out-obj" (cat wd "/chk.o") "--file"
+            (s3-write wd "chk.aln" (cat "(static-buf b 8)\n(def- gg ((q (slice u8)) (i i64)) -> i64 (return (at q i)))\n"
+                                        "(def- mid ((q (slice u8)) (i i64)) -> i64 (slice-sub v q 0 4) (return (call-leaf gg v i)))\n"
+                                        "(def f ((i i64)) -> i64 (return (call-leaf mid b i)))\n"))))
+    (neg "wasm intrinsic on x86-64" "only supported on --target wasm32-none" "(def f () -> i64 (return (wasm-memory-size)))\n" nil)
+    (neg "--allow-tls without --allow-static-mut" "--allow-tls requires --allow-static-mut" f (list "--allow-tls"))
+    (s3-fail "static storage with --out-elf is rejected" "requires --out-obj"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--file" src "--out-elf" (cat wd "/neg.elf")))
+    (s3-fail "static storage with --out-bin is rejected" "requires --out-obj"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--file" src "--out-bin" (cat wd "/neg.bin")))
+    (s3-fail "alien-lean --alien-s rejects static storage" "not supported by alien-lean"
+      (list alien "--lean" "--alien-s" "--file" (s3-write wd "lean.aln" (cat "(static-i64 a 0)\n" f)) "--out" (cat wd "/lean.lean")))
+    (let ((big (s3-compile "64 MiB static-buf compiles as NOBITS without materializing zero bytes" alien "x86-64-none" "-O2"
+                 (s3-write wd "big.aln" "(static-buf big 67108864 :align 4096)\n(def f ((i i64)) -> i64 (return (at big i)))\n") (cat wd "/big.o")
+                 (list "--allow-static-mut" "--verify-ir"))))
+      (s3-check "64 MiB static-buf object stays small and .bss is SHT_NOBITS of 64 MiB"
+        (let ((x (s3-elf-sec (s3-elf-secs big) ".bss"))) (and (fx< (len big) 65536) (vecp x) (fx= (at x 1) 8) (fx= (at x 4) 67108864)))))
+    (let* ((sl (s3-write wd "stateless.aln" (s3-src-stateless)))
+           (a (s3-compile "stateless module compile" alien "x86-64-none" "-O2" sl (cat wd "/sl1.o") nil))
+           (b (s3-compile "stateless module compile with --allow-static-mut" alien "x86-64-none" "-O2" sl (cat wd "/sl2.o") (list "--allow-static-mut"))))
+      (s3-check "capability flags leave stateless objects byte-identical (and (table-ref t 0) folds stay audit-clean)" (equal a b))
+      (s3-ok "stateless x86-64 object with empty .data/.bss placeholders passes --verify-ir --obj-file"
+        (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" sl "--out-obj" (cat wd "/sl3.o")))
+      (s3-ok "stateless AArch64 object passes --verify-ir --obj-file"
+        (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" sl "--out-obj" (cat wd "/sl4.o")))
+      (s3-ok "stateless Mach-O object passes --verify-ir --obj-file"
+        (list alien "--target" "aarch64-apple-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" sl "--out-obj" (cat wd "/sl5.o")))
+      t)))
+
+;; ISR exclusivity module positive: only `:atomic` words are shared between `(attrs isr)` and normal leaves.
+(def- s3-src-isr-ok () -> str
+  (cat "(static-i64 hits 0 :atomic)\n(static-buf ring 16)\n"
+       "(def tick () -> i64 (attrs isr) (return (static-atomic-xadd! hits 1)))\n"
+       "(def isr_ring ((i i64)) -> i64 (attrs isr) (put! ring 0 i) (return (at ring 0)))\n"
+       "(def get () -> i64 (return (static-atomic-load-acq hits)))\n"))
+
+;; Section 6c: ISR exclusivity (compile-time and verifier).
+(def- s3-isr-suite ((alien str) (wd str)) -> bool (!io !fs !exec)
+  (let ((neg (lambda ((label str) (need str) (txt str)) -> bool
+               (s3-fail label need (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--file" (s3-write wd "isrn.aln" txt) "--out-obj" (cat wd "/isrn.o"))))))
+    (s3-ok "ISR: :atomic word shared with normal leaves and an ISR-private buffer compile and verify (x64)"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" (s3-write wd "isr.aln" (s3-src-isr-ok)) "--out-obj" (cat wd "/isr.o")))
+    (s3-ok "ISR: :atomic word shared with normal leaves compiles and verifies (a64)"
+      (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" (cat wd "/isr.aln") "--out-obj" (cat wd "/isr_a.o")))
+    (neg "ISR: plain static word shared between ISR and normal leaves" "shared between (attrs isr) and normal leaves"
+      "(static-i64 n 0)\n(def h () -> i64 (attrs isr) (return (static-get n)))\n(def g () -> i64 (static-set! n 1) (return 0))\n")
+    (neg "ISR: static-buf shared between ISR and normal leaves" "shared between (attrs isr) and normal leaves"
+      "(static-buf b 8)\n(def h () -> i64 (attrs isr) (return (at b 0)))\n(def g () -> i64 (put! b 0 1) (return 0))\n")
+    (neg "ISR: mutable static-derived slice passed to an ISR callee" "cannot be passed to (attrs isr) leaf"
+      "(static-buf b 8)\n(def h ((s (slice u8 mut))) -> i64 (attrs isr) (put! s 0 1) (return 0))\n(def g () -> i64 (return (call-leaf h b)))\n")
+    (neg "ISR: read-only static-derived slice alias passed to an ISR callee" "cannot be passed to (attrs isr) leaf"
+      "(static-buf b 8)\n(def h ((s (slice u8))) -> i64 (attrs isr) (return (at s 0)))\n(def g () -> i64 (return (call-leaf h b)))\n")
+    (neg "ISR: slice-sub of static storage passed to an ISR callee" "cannot be passed to (attrs isr) leaf"
+      "(static-buf b 8)\n(def h ((s (slice u8))) -> i64 (attrs isr) (return (at s 0)))\n(def g () -> i64 (slice-sub v b 0 4) (return (call-leaf h v)))\n")
+    (neg "ISR: static slice through a normal middle leaf (slice-sub view) into an ISR leaf" "reaches an (attrs isr) leaf"
+      (cat "(static-buf b 8)\n(def h ((s (slice u8))) -> i64 (attrs isr) (return (at s 0)))\n"
+           "(def- mid ((s (slice u8))) -> i64 (slice-sub v s 0 4) (return (call-leaf h v)))\n(def g () -> i64 (return (call-leaf mid b)))\n"))
+    t))
+
+;; f32/f64 static-data and allowlisted custom sections, linked and run.
+(def- s3-src-fpsec () -> str
+  (cat "(static-data fd (array f64 3) (1.5 2.25 -3.0))\n(static-data ff (array f32 2) (0.5 8.0))\n"
+       "(static-buf sb 64 :align 64 :section \".bss.mine\")\n(static-data sd (array u8 4) (9 8 7 6) :section \".data.mine\")\n"
+       "(static-buf ab 32 :section \".alien.zone\")\n"
+       "(def fd_bits ((i i64)) -> i64 (return (f64->bits (load-f64 fd i))))\n"
+       "(def ff_bits ((i i64)) -> i64 (return (f32->bits (load-f32 ff i))))\n"
+       "(def fd_set ((i i64) (b i64)) -> i64 (put-f64! fd i (bits->f64 b)) (return (f64->bits (load-f64 fd i))))\n"
+       "(def sec_mix ((v i64)) -> i64 (put! sb 63 v) (put! ab 31 (+ v 1)) (return (+ (+ (at sb 63) (at ab 31)) (at sd 0))))\n"))
+
+;; Section 6d: f32/f64 static-data and `.bss.*` / `.data.*` / `.alien.*` sections at runtime (x86-64-none + clang).
+(def- s3-fpsec-suite ((alien str) (clang (? str)) (wd str)) -> bool (!io !fs !exec)
+  (let* ((src (s3-write wd "fpsec.aln" (s3-src-fpsec))) (obj (cat wd "/fpsec.o"))
+         (b (s3-compile "f32/f64 static-data + custom sections compile (--allow-fp-simd --verify-ir)" alien "x86-64-none" "-O2" src obj
+              (list "--allow-static-mut" "--allow-fp-simd" "--verify-ir")))
+         (secs (s3-elf-secs b)) (m1 (s3-elf-sec secs ".bss.mine")) (m2 (s3-elf-sec secs ".data.mine")) (m3 (s3-elf-sec secs ".alien.zone")))
+    (s3-check ".bss.mine is SHT_NOBITS WA, .data.mine SHT_PROGBITS WA, .alien.zone zero-fill SHT_NOBITS WA"
+      (and (vecp m1) (fx= (at m1 1) 8) (fx= (at m1 2) 3) (vecp m2) (fx= (at m2 1) 1) (fx= (at m2 2) 3) (vecp m3) (fx= (at m3 1) 8) (fx= (at m3 2) 3)))
+    (if (null clang)
+      (s3-skip "f32/f64 + custom section live run: clang not found")
+      (let ((c (s3-write wd "fpsec.c" (cat "#include <stdint.h>\n#include <string.h>\nint64_t fd_bits(int64_t); int64_t ff_bits(int64_t); int64_t fd_set(int64_t,int64_t); int64_t sec_mix(int64_t);\n"
+                                            "static int64_t b64(double d){ int64_t r; memcpy(&r,&d,8); return r; } static int64_t b32(float f){ uint32_t r; memcpy(&r,&f,4); return r; }\n"
+                                            "int main(void){ return !(fd_bits(0)==b64(1.5) && fd_bits(1)==b64(2.25) && fd_bits(2)==b64(-3.0) && ff_bits(0)==b32(0.5f) && ff_bits(1)==b32(8.0f)\n"
+                                            "  && fd_set(1,b64(7.75))==b64(7.75) && fd_bits(1)==b64(7.75) && sec_mix(5)==(5+6+9)); }\n"))))
+        (s3-ok "f32/f64 + custom section link" (list clang "-O2" c obj "-o" (cat wd "/fpsec")))
+        (s3-ok "f32/f64 static-data initializers/stores and .bss.mine/.data.mine/.alien.zone statics run" (list (cat wd "/fpsec")))
+        (s3-check "custom-section executable keeps W^X" (s3-no-rwx (cat wd "/fpsec")))))))
+
+;; ---------------------------------------------------------------------------
+;; Loops, slice-sub views, dynamic atomics, and interprocedural shapes across -O1/-O2/-Os on both ISAs
+;; ---------------------------------------------------------------------------
+
+;; Guarded forward/count-down/nested loops, dynamic `slice-sub` accesses and (non-tail) calls, a slice loop, and dynamic
+;; naturally aligned atomics over one 64-byte static.
+(def- s3-src-loops () -> str
+  (cat
+    "(static-buf b 64 :align 64 :mut)\n"
+    "(def fwd ((n i64)) -> i64 (if (> n 64) (return 0)) (let ((i i64 0)) (while (< i n) (put! b i 1) (set! i (+ i 1)))) (return n))\n"
+    "(def down ((n i64)) -> i64 (if (> n 64) (return 0)) (if (< n 0) (return 0)) (let ((i i64 (- n 1))) (while (>= i 0) (put! b i 2) (set! i (- i 1)))) (return n))\n"
+    "(def nest ((n i64) (m i64)) -> i64 (if (> n 8) (return 0)) (if (> m 8) (return 0)) (let ((i i64 0) (acc i64 0)) "
+    "(while (< i n) (let ((j i64 0)) (while (< j m) (set! acc (+ acc (at b (+ (* i 8) j)))) (set! j (+ j 1)))) (set! i (+ i 1))) (return acc)))\n"
+    "(def sub ((off i64) (n i64) (i i64)) -> i64 (slice-sub v b off n) (return (at v i)))\n"
+    "(def- getat ((s (slice u8)) (i i64)) -> i64 (return (at s i)))\n"
+    "(def subcall ((off i64) (n i64) (i i64)) -> i64 (slice-sub v b off n) (return (+ 1 (call-leaf getat v i))))\n"
+    "(def- sumv ((s (slice u8))) -> i64 (let ((acc i64 0) (i i64 0)) (while (< i (len s)) (set! acc (+ acc (at s i))) (set! i (+ i 1))) (return acc)))\n"
+    "(def subsum ((off i64) (n i64)) -> i64 (slice-sub v b off n) (return (+ 1 (call-leaf sumv v))))\n"
+    "(def subloop ((off i64) (n i64)) -> i64 (slice-sub v b off n) (let ((i i64 0) (acc i64 0)) (while (< i (len v)) (set! acc (+ acc (at v i))) (set! i (+ i 1))) (return acc)))\n"
+    "(def atom ((idx i64)) -> i64 (return (atomic-xadd-u64! b (* idx 8) 1)))\n"
+    "(def atom_off ((off i64)) -> i64 (return (atomic-xadd-u64! b off 1)))\n"))
+
+;; x86-64 harness for the loop module (exit status 0 on success).
+(def- s3-c-loops () -> str
+  (cat "#include <stdint.h>\n#define D(n,...) int64_t n(__VA_ARGS__);\n"
+       "D(fwd,int64_t) D(down,int64_t) D(nest,int64_t,int64_t) D(sub,int64_t,int64_t,int64_t) D(subcall,int64_t,int64_t,int64_t)\n"
+       "D(subsum,int64_t,int64_t) D(subloop,int64_t,int64_t) D(atom,int64_t) D(atom_off,int64_t)\n"
+       "int main(void){ if (fwd(64) != 64 || fwd(65) != 0 || sub(0, 64, 63) != 1) return 1; if (down(10) != 10 || sub(5, 8, 4) != 2) return 2;\n"
+       "  if (nest(8, 8) != 2 * 10 + 54) return 3; if (subcall(60, 4, 3) != 2 || subsum(0, 10) != 21 || subloop(10, 54) != 54) return 4;\n"
+       "  if (atom(7) != 0x0101010101010101LL || atom_off(56) != 0x0101010101010102LL) return 5; return 0; }\n"))
+
+;; Compile the loop module for both ISAs at `opt` with --verify-ir (and run it live on x86-64 when clang exists).
+(def- s3-loops-opt ((alien str) (clang (? str)) (wd str) (src str) (opt str)) -> bool (!io !fs !exec)
+  (let ((ox (cat wd "/loops_x" opt ".o")) (oa (cat wd "/loops_a" opt ".o")))
+    (s3-ok (cat "loops/slice-sub/atomics x86-64 " opt " --verify-ir")
+      (list alien "--target" "x86-64-none" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" ox "--emit-mir" (cat wd "/loops_x" opt ".mir")))
+    (s3-ok (cat "loops/slice-sub/atomics aarch64 " opt " --verify-ir")
+      (list alien "--target" "aarch64-none" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" oa "--emit-mir" (cat wd "/loops_a" opt ".mir")))
+    (if (null clang)
+      (s3-skip "loop module live run: clang not found")
+      (progn
+        (s3-ok (cat "loops x86-64 " opt " link") (list clang "-O2" (s3-write wd "loops.c" (s3-c-loops)) ox "-o" (cat wd "/loops_x" opt)))
+        (s3-ok (cat "loops x86-64 " opt " live run (fwd/down/nest/slice-sub/call/atomic results)") (list (cat wd "/loops_x" opt)))))
+    t))
+
+;; Loop module at every optimization level, plus forged-guard mutants of the verified MIR (one each per ISA).
+(def- s3-loops-suite ((alien str) (irv str) (clang (? str)) (wd str)) -> bool (!io !fs !exec)
+  (let ((src (s3-write wd "loops.aln" (s3-src-loops))))
+    (s3-loops-opt alien clang wd src "-O1")
+    (s3-loops-opt alien clang wd src "-O2")
+    (s3-loops-opt alien clang wd src "-Os")
+    (let* ((mx (read-file (cat wd "/loops_x-O2.mir"))) (ma (read-file (cat wd "/loops_a-O2.mir"))))
+      (s3-check "x86-64 loop MIR carries the 64-element guard" (s/contains mx "(10 7 64)"))
+      (s3-irv "mutant: loop guard 64 -> 65 (x86-64)" irv "x86-64-none"
+        (s3-write wd "m_guard_x.mir" (s/replace-all mx "(10 7 64)" "(10 7 65)")) (list "--allow-static-mut") "is not provably inside [0, 64)")
+      (s3-check "AArch64 loop MIR carries the 64-element guard" (s/contains ma "(cmp-i 0 64)"))
+      (s3-irv "mutant: loop guard 64 -> 65 (AArch64)" irv "aarch64-none"
+        (s3-write wd "m_guard_a.mir" (s/replace-all ma "(cmp-i 0 64)" "(cmp-i 0 65)")) (list "--allow-static-mut") "is not provably inside [0, 64)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Forged staged objects (ELF64 and Mach-O64 decoder hardening)
+;; ---------------------------------------------------------------------------
+
+;; Replace the `n` little-endian bytes at `p` of `b` with `v`.
+(def- s3-poke-n ((b str) (p i64) (v i64) (n i64)) -> str
+  (if (fx<= n 0) b (s3-poke-n (s3-poke b p (fxand v 255)) (fx+ p 1) (fxshr v 8) (fx- n 1))))
+
+;; Replace the bytes of `b` starting at `p` with string `x`.
+(def- s3-poke-str ((b str) (p i64) (x str)) -> str (cat (sub b 0 p) x (sub b (fx+ p (len x)) (len b))))
+
+;; File offset of the ELF64 section header named `nm`, or -1.
+(def- s3-sh-off ((b str) (nm str)) -> i64
+  (let ((i (s3-elf-sec-idx (s3-elf-secs b) nm 0))) (if (fx< i 0) -1 (fx+ (rd64 b 40) (fx* 64 i)))))
+
+;; File offset of the `k`-th (0-based) `.rela.text` entry of type `rt`, or -1.
+(def- s3-rela-nth ((b str) (rt i64) (k i64)) -> i64
+  (let ((h (s3-sh-off b ".rela.text"))) (s3-rela-nth-loop b (rd64 b (fx+ h 24)) (fx+ (rd64 b (fx+ h 24)) (rd64 b (fx+ h 32))) rt k)))
+;; Scan relocation entries.
+(def- s3-rela-nth-loop ((b str) (p i64) (e i64) (rt i64) (k i64)) -> i64
+  (cond ((fx>= p e) -1) ((not (fx= (rd32 b (fx+ p 8)) rt)) (s3-rela-nth-loop b (fx+ p 24) e rt k))
+        ((fx= k 0) p) (t (s3-rela-nth-loop b (fx+ p 24) e rt (fx- k 1)))))
+
+;; File offset of the first `.rela.text` entry with the type of the entry at `q` but a different symbol or addend.
+(def- s3-rela-other ((b str) (q i64)) -> i64
+  (let ((h (s3-sh-off b ".rela.text"))) (s3-rela-other-loop b (rd64 b (fx+ h 24)) (fx+ (rd64 b (fx+ h 24)) (rd64 b (fx+ h 32))) q)))
+;; Scan relocation entries for a differently keyed one of the same type.
+(def- s3-rela-other-loop ((b str) (p i64) (e i64) (q i64)) -> i64
+  (cond ((fx>= p e) -1)
+        ((and (equal (sub b (fx+ p 8) (fx+ p 16)) (sub b (fx+ q 8) (fx+ q 16)))
+              (not (equal (sub b (fx+ p 16) (fx+ p 24)) (sub b (fx+ q 16) (fx+ q 24))))) p)
+        ((and (fx= (rd32 b (fx+ p 8)) (rd32 b (fx+ q 8))) (not (fx= (rd32 b (fx+ p 12)) (rd32 b (fx+ q 12))))) p)
+        (t (s3-rela-other-loop b (fx+ p 24) e q))))
+
+;; File offset of the STT_SECTION symbol of section index `si`, or -1.
+(def- s3-secsym-off ((b str) (si i64)) -> i64
+  (let ((h (s3-sh-off b ".symtab"))) (s3-secsym-loop b (rd64 b (fx+ h 24)) (fx+ (rd64 b (fx+ h 24)) (rd64 b (fx+ h 32))) si)))
+;; Scan symbol entries.
+(def- s3-secsym-loop ((b str) (p i64) (e i64) (si i64)) -> i64
+  (cond ((fx>= p e) -1) ((and (fx= (fxand (byte b (fx+ p 4)) 15) 3) (fx= (rd16 b (fx+ p 6)) si)) p) (t (s3-secsym-loop b (fx+ p 24) e si))))
+
+;; Swap the 8-byte `r_offset` fields of the relocation entries at `p` and `q`.
+(def- s3-swap-off ((b str) (p i64) (q i64)) -> str (s3-poke-n (s3-poke-n b p (rd64 b q) 8) q (rd64 b p) 8))
+
+;; File offset of the first non-section symbol in `.symtab` whose `st_shndx == shn`, or -1.
+(def- s3-sym-in-sec ((b str) (shn i64)) -> i64
+  (let ((h (s3-sh-off b ".symtab")))
+    (s3-sym-in-sec-loop b (fx+ (rd64 b (fx+ h 24)) 24) (fx+ (rd64 b (fx+ h 24)) (rd64 b (fx+ h 32))) shn)))
+;; Scan symbol table entries.
+(def- s3-sym-in-sec-loop ((b str) (p i64) (e i64) (shn i64)) -> i64
+  (cond ((fx>= p e) -1)
+        ((and (not (fx= (fxand (byte b (fx+ p 4)) 15) 3)) (fx= (rd16 b (fx+ p 6)) shn)) p)
+        (t (s3-sym-in-sec-loop b (fx+ p 24) e shn))))
+
+;; Forged ELF64 objects derived from the verified x86-64 (`ob`) and AArch64 (`ab`) objects: `(label bytes want a64-p)`.
+(def- s3-elf-forgeries ((ob str) (ab str)) -> list
+  (let* ((r2 (s3-rela-nth ob 2 0)) (r2b (s3-rela-other ob r2)) (rs (s3-sh-off ob ".rela.text")) (bs (s3-sh-off ob ".bss")) (ts (s3-sh-off ob ".text"))
+         (ns (s3-sh-off ob ".note.GNU-stack")) (ss (s3-sh-off ob ".symtab"))
+         (bsym (s3-secsym-off ob (s3-elf-sec-idx (s3-elf-secs ob) ".bss" 0)))
+         (tsym (s3-sym-in-sec ob (s3-elf-sec-idx (s3-elf-secs ob) ".text" 0)))
+         (txo (rd64 ob (fx+ ts 24))) (a1 (s3-rela-nth ab 277 0)) (a2 (s3-rela-other ab a1)) (a0 (s3-rela-nth ab 275 0))
+         (atxt (rd64 ab (fx+ (s3-sh-off ab ".text") 24))) (aw (fx+ atxt (rd64 ab a1))))
+    (list
+      (list "x86-64 static relocation retyped to R_X86_64_PLT32" (s3-poke-n ob (fx+ r2 8) 4 4) "is not an allowed x86-64 direct" nil)
+      (list "SHT_REL relocation section" (s3-poke-n ob (fx+ rs 4) 9 4) "disallowed sh_type 9" nil)
+      (list "direct relocation site is a mov, not a lea" (s3-poke ob (fx- (fx+ txo (rd64 ob r2)) 2) 139) "is not a zero-displacement lea" nil)
+      (list "SHF_EXCLUDE on .bss" (s3-poke-n ob (fx+ bs 8) (fxor 3 2147483648) 8) "unexpected sh_flags" nil)
+      (list "writable .text" (s3-poke-n ob (fx+ ts 8) 7 8) "both writable and executable" nil)
+      (list "executable .note.GNU-stack" (s3-poke-n ob (fx+ ns 8) 4 8) "extra or invalid executable section" nil)
+      (list "undeclared global object symbol in .bss" (s3-poke ob (fx+ bsym 4) 17) "undeclared symbol" nil)
+      (list ".symtab sh_link out of range" (s3-poke-n ob (fx+ ss 40) 65535 4) "invalid link" nil)
+      (list ".symtab size not a multiple of 24" (s3-poke-n ob (fx+ ss 32) (fx- (rd64 ob (fx+ ss 32)) 1) 8) "bad entry size" nil)
+      (list "AArch64 ADD relocation site with a nonzero immediate" (s3-poke-n ab aw (fxor (rd32 ab aw) 1024) 4) "invalid instruction bytes" t)
+      (list "AArch64 ADRP relocation retyped to R_X86_64_PC32" (s3-poke-n ab (fx+ a0 8) 2 4) "is not an allowed AArch64 direct" t)
+      (list "AArch64 LO relocations of two statics swapped" (s3-swap-off ab a1 a2) "lacks a matching LO relocation" t)
+      (list "ELF object with zero executable sections" (s3-poke-n ob (fx+ ts 8) 2 8) "no executable code section" nil)
+      (list "SHN_COMMON tentative common symbol" (s3-poke-n ob (fx+ tsym 6) 65522 2) "SHN_COMMON" nil)
+      (list "SHN_ABS non-STT_FILE symbol" (s3-poke-n ob (fx+ tsym 6) 65521 2) "SHN_ABS" nil)
+      (list "SHN_UNDEF symbol with non-zero st_size" (s3-poke-n (s3-poke-n (s3-poke-n ob (fx+ tsym 6) 0 2) (fx+ tsym 8) 0 8) (fx+ tsym 16) 8 8) "SHN_UNDEF" nil)
+      (list "undeclared STT_TLS symbol outside TLS static section" (s3-poke ob (fx+ tsym 4) 22) "STT_TLS" nil)
+      (list "x86-64 static relocations of two statics swapped" (s3-swap-off ob r2 r2b) "relocation binding mismatch" nil))))
+
+;; File offset of the Mach-O section_64 header `(seg, sect)` and of its LC_SEGMENT_64 command: `(cons sect-off lc-off)`.
+(def- s3-mo-sect ((b str) (sect str)) -> (pair i64 i64) (s3-mo-sect-lc b 32 (rd32 b 16) sect))
+;; Walk load commands.
+(def- s3-mo-sect-lc ((b str) (off i64) (n i64) (sect str)) -> (pair i64 i64)
+  (cond ((fx<= n 0) (cons -1 -1))
+        ((fx= (rd32 b off) 25) (let ((p (s3-mo-sect-scan b (fx+ off 72) (rd32 b (fx+ off 64)) sect)))
+                                 (if (fx>= p 0) (cons p off) (s3-mo-sect-lc b (fx+ off (rd32 b (fx+ off 4))) (fx- n 1) sect))))
+        (t (s3-mo-sect-lc b (fx+ off (rd32 b (fx+ off 4))) (fx- n 1) sect))))
+;; Scan section_64 headers for `sect`.
+(def- s3-mo-sect-scan ((b str) (p i64) (n i64) (sect str)) -> i64
+  (cond ((fx<= n 0) -1) ((equal (rd-cstr b p) sect) p) (t (s3-mo-sect-scan b (fx+ p 80) (fx- n 1) sect))))
+
+;; Mach-O LC_SYMTAB `(symoff nsyms stroff)`.
+(def- s3-mo-symtab ((b str)) -> list (s3-mo-symtab-lc b 32 (rd32 b 16)))
+;; Walk load commands for LC_SYMTAB.
+(def- s3-mo-symtab-lc ((b str) (off i64) (n i64)) -> list
+  (cond ((fx<= n 0) nil) ((fx= (rd32 b off) 2) (list (rd32 b (fx+ off 8)) (rd32 b (fx+ off 12)) (rd32 b (fx+ off 16))))
+        (t (s3-mo-symtab-lc b (fx+ off (rd32 b (fx+ off 4))) (fx- n 1)))))
+
+;; File offset of the first nlist_64 entry whose name does not start with `_` followed by a static name in `stat`
+;; (a leaf function symbol), or -1.
+(def- s3-mo-leaf-sym ((b str) (p i64) (n i64) (stro i64)) -> i64
+  (cond ((fx<= n 0) -1) ((fx= (byte b (fx+ p 5)) 1) p) (t (s3-mo-leaf-sym b (fx+ p 16) (fx- n 1) stro))))
+
+;; Set the r_length field of every relocation of the section at `sh` to 3.
+(def- s3-mo-rlen3 ((b str) (p i64) (n i64)) -> str
+  (if (fx<= n 0) b (s3-mo-rlen3 (s3-poke-n b (fx+ p 4) (fxor (rd32 b (fx+ p 4)) 100663296) 4) (fx+ p 8) (fx- n 1))))
+
+;; Offsets of the `k`-th Mach-O relocation of type `ty` with r_extern among `n` entries at `p`, or -1.
+(def- s3-mo-rel-nth ((b str) (p i64) (n i64) (ty i64) (k i64)) -> i64
+  (cond ((fx<= n 0) -1)
+        ((not (and (fx= (fxshr (rd32 b (fx+ p 4)) 28) ty) (fx= (fxand (fxshr (rd32 b (fx+ p 4)) 27) 1) 1))) (s3-mo-rel-nth b (fx+ p 8) (fx- n 1) ty k))
+        ((fx= k 0) p) (t (s3-mo-rel-nth b (fx+ p 8) (fx- n 1) ty (fx- k 1)))))
+
+;; First of `n` Mach-O relocations at `p` with the type of the one at `q` but another symbol, or -1.
+(def- s3-mo-rel-other ((b str) (p i64) (n i64) (q i64)) -> i64
+  (cond ((fx<= n 0) -1)
+        ((and (fx= (fxshr (rd32 b (fx+ p 4)) 28) (fxshr (rd32 b (fx+ q 4)) 28))
+              (not (fx= (fxand (rd32 b (fx+ p 4)) 16777215) (fxand (rd32 b (fx+ q 4)) 16777215)))) p)
+        (t (s3-mo-rel-other b (fx+ p 8) (fx- n 1) q))))
+
+;; File offset of the Mach-O load command with `cmd == want`, or -1.
+(def- s3-mo-lc-find ((b str) (off i64) (n i64) (want i64)) -> i64
+  (cond ((fx<= n 0) -1) ((fx= (rd32 b off) want) off) (t (s3-mo-lc-find b (fx+ off (rd32 b (fx+ off 4))) (fx- n 1) want))))
+
+;; First Mach-O relocation at `p` of type `ty` at `r_address == want-addr`, or -1.
+(def- s3-mo-rel-at ((b str) (p i64) (n i64) (ty i64) (want-addr i64)) -> i64
+  (cond ((fx<= n 0) -1)
+        ((and (fx= (rd32 b p) want-addr) (fx= (fxshr (rd32 b (fx+ p 4)) 28) ty)) p)
+        (t (s3-mo-rel-at b (fx+ p 8) (fx- n 1) ty want-addr))))
+
+;; Forged Mach-O64 objects derived from the verified Apple ARM64 object `mb`: `(label bytes want)`.
+(def- s3-macho-forgeries ((mb str)) -> list
+  (let* ((dt (s3-mo-sect mb "__data")) (bs (s3-mo-sect mb "__bss")) (tx (s3-mo-sect mb "__text"))
+         (tro (rd32 mb (fx+ (car tx) 56))) (trn (rd32 mb (fx+ (car tx) 60)))
+         (p1 (s3-mo-rel-nth mb tro trn 4 0)) (p2 (s3-mo-rel-other mb tro trn p1))
+         (h1 (s3-mo-rel-at mb tro trn 3 (fx- (rd32 mb p1) 4)))
+         (h2 (s3-mo-rel-at mb tro trn 3 (fx- (rd32 mb p2) 4)))
+         (st (s3-mo-symtab mb)) (ls (s3-mo-leaf-sym mb (nth 0 st) (nth 1 st) (nth 2 st)))
+         (bv (s3-mo-lc-find mb 32 (rd32 mb 16) 50))
+         (dord (fx+ 1 (/ (fx- (car dt) (fx+ (cdr dt) 72)) 80)))
+         (tord (fx+ 1 (/ (fx- (car tx) (fx+ (cdr tx) 72)) 80))))
+    (list
+      (list "LC_SEGMENT_64 nsects inflated" (s3-poke-n mb (fx+ (cdr dt) 64) (fx+ (rd32 mb (fx+ (cdr dt) 64)) 1) 4) "nsects disagrees with cmdsize")
+      (list "duplicate __DATA,__data section" (s3-poke-str mb (car bs) (sub mb (car dt) (fx+ (car dt) 16))) "duplicate Mach-O section")
+      (list "__DATA_DIRTY segment" (s3-poke-str mb (fx+ (car dt) 16) "__DATA_DIRTY") "unexpected Mach-O section")
+      (list "relocations on __DATA,__data" (s3-poke-n mb (fx+ (car dt) 60) 1 4) "must have 0 relocations")
+      (list "static relocations with r_length 3" (s3-mo-rlen3 mb tro trn) "r_length != 2")
+      (list "__DATA,__bss alignment shift 13" (s3-poke-n mb (fx+ (car bs) 52) 13 4) "exceeds 12")
+      (list "PAGEOFF12 relocations of two statics swapped" (s3-swap-off4 mb p1 p2) "lacks a matching LO relocation")
+      (list "ARM64_RELOC_ADDEND with r_symbolnum = tord" (s3-poke-n mb (fx+ p1 4) (fxor (fxshl 10 28) (fxor (fxshl 2 25) tord)) 4) "ARM64_RELOC_ADDEND")
+      (list "undeclared symbol moved into __DATA,__data" (s3-poke mb (fx+ ls 5) dord) "undeclared symbol")
+      (list "first load command size out of bounds" (s3-poke-n mb 36 1048576 4) "load command size out of bounds")
+      (list "tentative common N_UNDF symbol with non-zero n_value"
+            (s3-poke-n (s3-poke (s3-poke mb (fx+ ls 4) 1) (fx+ ls 5) 0) (fx+ ls 8) 16 8) "tentative common")
+      (list "disallowed LC_LINKER_OPTION load command (0x2d)" (s3-poke-n mb bv 45 4) "disallowed load command 45")
+      (list "PAGE21+PAGEOFF12 pairs of two statics swapped" (s3-swap-off4 (s3-swap-off4 mb h1 h2) p1 p2) "relocation binding mismatch"))))
+
+;; Swap the 4-byte `r_address` fields of the Mach-O relocations at `p` and `q`.
+(def- s3-swap-off4 ((b str) (p i64) (q i64)) -> str (s3-poke-n (s3-poke-n b p (rd32 b q) 4) q (rd32 b p) 4))
+
+;; Section 6e: every forged object must fail the staged-object check with its specific diagnostic.
+(def- s3-forge-suite ((alien str) (irv str) (wd str) (src str)) -> bool (!io !fs !exec)
+  (let* ((mm (cat wd "/fm.mir")) (mo (cat wd "/fm.o"))
+         (_m (s3-ok "emit Apple ARM64 MIR + staged object" (list alien "--target" "aarch64-apple-none" "-O2" "--allow-static-mut" "--file" src "--out-obj" mo "--emit-mir" mm)))
+         (ob (read-file (cat wd "/irv.o"))) (ab (read-file (cat wd "/irv_a.o"))) (mb (read-file mo)))
+    (s3-irv "staged Mach-O object binds to the verified MIR" irv "aarch64-apple-none" mm (list "--allow-static-mut" "--obj-file" mo) "")
+    (s3-forge-elf irv wd (s3-elf-forgeries ob ab) 0)
+    (s3-forge-mo irv wd mm (s3-macho-forgeries mb) 0)))
+;; Run ELF forgeries.
+(def- s3-forge-elf ((irv str) (wd str) (cs list) (i i64)) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let* ((c (car cs)) (a64 (nth 3 c)) (f (s3-write wd (cat "fe" (str i) ".o") (nth 1 c))))
+      (s3-irv (cat "forged ELF object: " (nth 0 c)) irv (if a64 "aarch64-none" "x86-64-none") (cat wd (if a64 "/irv_a.mir" "/irv.mir"))
+        (list "--allow-static-mut" "--obj-file" f) (nth 2 c))
+      (s3-forge-elf irv wd (cdr cs) (fx+ i 1)))))
+;; Run Mach-O forgeries.
+(def- s3-forge-mo ((irv str) (wd str) (mm str) (cs list) (i i64)) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let* ((c (car cs)) (f (s3-write wd (cat "fm" (str i) ".o") (nth 1 c))))
+      (s3-irv (cat "forged Mach-O object: " (nth 0 c)) irv "aarch64-apple-none" mm (list "--allow-static-mut" "--obj-file" f) (nth 2 c))
+      (s3-forge-mo irv wd mm (cdr cs) (fx+ i 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Verifier complexity benchmarks
+;; ---------------------------------------------------------------------------
+
+;; Wall-clock milliseconds of running `argv`, failing unless it exits 0.
+(def- s3-time-ms ((label str) (argv (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-timed argv nil)))
+    (if (fx= (at r 0) 0) (at r 3) (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; `n` distinct `(if (= i K) (put! b ...))` arms inside one counted loop over a 64-byte static.
+(def- s3-src-arms ((n i64)) -> str
+  (cat "(static-buf b 64 :align 64 :mut)\n(def big () -> i64 (let ((i i64 0)) (while (< i 64) " (s3-arms 0 n nil) " (put! b i 1) (set! i (+ i 1)))) (return 0))\n"))
+;; Arm texts `k..n-1`.
+(def- s3-arms ((k i64) (n i64) (acc list)) -> str
+  (if (fx>= k n) (s/join-nonempty (reverse acc) "")
+    (s3-arms (fx+ k 1) n (cons (cat "(if (= i " (str k) ") (put! b " (str (fxand k 63)) " " (str (fxand k 127)) "))") acc))))
+
+;; `n` static words plus one leaf touching the first and last.
+(def- s3-src-many ((n i64)) -> str
+  (cat (s3-many-lines 0 n nil) "(def g0 () -> i64 (return (+ (static-get s0) (static-get s" (str (fx- n 1)) "))))\n"))
+;; Declaration lines `k..n-1`.
+(def- s3-many-lines ((k i64) (n i64) (acc list)) -> str
+  (if (fx>= k n) (s/join-nonempty (reverse acc) "") (s3-many-lines (fx+ k 1) n (cons (cat "(static-i64 s" (str k) " " (str k) ")\n") acc))))
+
+;; Generate a relocation-dense module with `nf` leaves x 32 static reads (`32 * nf` static relocations).
+(def- s3-src-relocs ((nf i64)) -> str
+  (cat (s3-many-lines 0 32 nil) (s3-reloc-fns 0 nf nil)))
+;; Leaves `k..nf-1`, each reading all 32 statics.
+(def- s3-reloc-fns ((k i64) (nf i64) (acc list)) -> str
+  (if (fx>= k nf) (s/join-nonempty (reverse acc) "")
+    (s3-reloc-fns (fx+ k 1) nf
+      (cons (cat "(def rf" (str k) " () -> i64 (let ((s i64 0)) " (s3-reloc-adds 0 32 nil) " (return s)))\n") acc))))
+;; Sum lines `(set! s (+ s (static-get s<i>)))` for `i..m-1`.
+(def- s3-reloc-adds ((i i64) (m i64) (acc list)) -> str
+  (if (fx>= i m) (s/join-nonempty (reverse acc) " ")
+    (s3-reloc-adds (fx+ i 1) m (cons (cat "(set! s (+ s (static-get s" (str i) ")))") acc))))
+
+;; Permute the 24-byte `Elf64_Rela` entries of the first `SHT_RELA` section of ELF64 object `s` into an unsorted
+;; even/odd interleave (exercising the O(R) base-256 LSD radix sort path on real objects).
+(def- s3-shuffle-elf-rela ((s str)) -> str
+  (let* ((shoff (rd64 s 40)) (shn (rd16 s 60))
+         (ri (s3-find-rela-sec s shoff 0 shn)))
+    (if (fx< ri 0) s
+      (let* ((h (fx+ shoff (fx* ri 64)))
+             (roff (rd64 s (fx+ h 24))) (rsz (rd64 s (fx+ h 32)))
+             (nr (/ rsz 24))
+             (shuf (s3-interleave-rela s roff 0 nr nil nil)))
+        (cat (sub s 0 roff) shuf (sub s (fx+ roff rsz) (len s)))))))
+;; Find first `SHT_RELA` (sh_type == 4) section index, or -1.
+(def- s3-find-rela-sec ((s str) (shoff i64) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) -1) ((= (rd32 s (fx+ (fx+ shoff (fx* i 64)) 4)) 4) i) (t (s3-find-rela-sec s shoff (fx+ i 1) n))))
+;; Interleave odd-indexed entries before reversed even-indexed entries (`nr` entries of 24 bytes starting at `roff`).
+(def- s3-interleave-rela ((s str) (roff i64) (i i64) (nr i64) (ev list) (od list)) -> str
+  (if (fx>= i nr)
+    (bytes-concat (append (reverse od) ev))
+    (let ((ent (sub s (fx+ roff (fx* i 24)) (fx+ roff (fx* (fx+ i 1) 24)))))
+      (if (fx= (fxand i 1) 0)
+        (s3-interleave-rela s roff (fx+ i 1) nr (cons ent ev) od)
+        (s3-interleave-rela s roff (fx+ i 1) nr ev (cons ent od))))))
+
+;; Section 6f: the CFG dataflow stays linear in practice (800 compare arms in a loop) and the staged-object audit stays
+;; strictly O(sections + symbols + relocations) (16,000 statics, plus 4,096 and 8,192 static relocations, including an
+;; adversarially shuffled `.rela.text` table, and hosted `--obj-file` non-MIR rejection); all finish well under 5 s.
+(def- s3-bigo-suite ((alien str) (irv str) (wd str)) -> bool (!io !fs !exec)
+  (let* ((asrc (s3-write wd "arms.aln" (s3-src-arms 800)))
+         (msrc (s3-write wd "many.aln" (s3-src-many 16000)))
+         (r4src (s3-write wd "rel4k.aln" (s3-src-relocs 128)))
+         (r8src (s3-write wd "rel8k.aln" (s3-src-relocs 256)))
+         (airf (s3-write wd "hosted_air.dump" "(air-module \"t\" () () ())\n")))
+    (s3-ok "800-arm loop compile (x86-64 -O2)" (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--file" asrc "--out-obj" (cat wd "/arms.o") "--emit-mir" (cat wd "/arms.mir")))
+    (s3-ok "800-arm loop compile (AArch64 -O2)" (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--file" asrc "--out-obj" (cat wd "/arms_a.o") "--emit-mir" (cat wd "/arms_a.mir")))
+    (s3-ok "16,000-static module compile" (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--file" msrc "--out-obj" (cat wd "/many.o") "--emit-mir" (cat wd "/many.mir")))
+    (s3-ok "4,096-reloc module compile (x86-64 -O1)" (list alien "--target" "x86-64-none" "-O1" "--allow-static-mut" "--file" r4src "--out-obj" (cat wd "/rel4k.o") "--emit-mir" (cat wd "/rel4k.mir")))
+    (s3-ok "8,192-reloc module compile (x86-64 -O1)" (list alien "--target" "x86-64-none" "-O1" "--allow-static-mut" "--file" r8src "--out-obj" (cat wd "/rel8k.o") "--emit-mir" (cat wd "/rel8k.mir")))
+    (s3-fail "hosted x86_64-linux --obj-file rejects non-MIR AIR dump"
+      "--obj-file requires an x86-64 or AArch64 MIR dump"
+      (list irv "--target" "x86_64-linux" "--air-file" airf "--strict-unpriv" "--obj-file" (cat wd "/many.o")))
+    (s3-fail "hosted aarch64-linux --obj-file rejects non-MIR AIR dump"
+      "--obj-file requires an x86-64 or AArch64 MIR dump"
+      (list irv "--target" "aarch64-linux" "--air-file" airf "--strict-unpriv" "--obj-file" (cat wd "/many.o")))
+    (let* ((shuf-o (s3-write wd "rel4k_shuf.o" (s3-shuffle-elf-rela (read-file (cat wd "/rel4k.o")))))
+           (t1 (s3-time-ms "800-arm loop dataflow (x86-64)" (list irv "--target" "x86-64-none" "--air-file" (cat wd "/arms.mir") "--strict-unpriv" "--allow-static-mut")))
+           (t2 (s3-time-ms "800-arm loop dataflow (AArch64)" (list irv "--target" "aarch64-none" "--air-file" (cat wd "/arms_a.mir") "--strict-unpriv" "--allow-static-mut")))
+           (t3 (s3-time-ms "16,000-static staged-object audit"
+                 (list irv "--target" "x86-64-none" "--air-file" (cat wd "/many.mir") "--strict-unpriv" "--allow-static-mut" "--obj-file" (cat wd "/many.o"))))
+           (t4 (s3-time-ms "4,096-reloc staged-object audit (ordered)"
+                 (list irv "--target" "x86-64-none" "--air-file" (cat wd "/rel4k.mir") "--strict-unpriv" "--allow-static-mut" "--obj-file" (cat wd "/rel4k.o"))))
+           (t4s (s3-time-ms "4,096-reloc staged-object audit (shuffled O(R) radix)"
+                  (list irv "--target" "x86-64-none" "--air-file" (cat wd "/rel4k.mir") "--strict-unpriv" "--allow-static-mut" "--obj-file" shuf-o)))
+           (t8 (s3-time-ms "8,192-reloc staged-object audit (ordered)"
+                 (list irv "--target" "x86-64-none" "--air-file" (cat wd "/rel8k.mir") "--strict-unpriv" "--allow-static-mut" "--obj-file" (cat wd "/rel8k.o")))))
+      (print (cat "[INFO] verifier timings: 800-arm loop x86-64 " (str t1) " ms, AArch64 " (str t2)
+                  " ms; 16,000-static object audit " (str t3) " ms; 4,096-reloc ordered " (str t4)
+                  " ms, shuffled " (str t4s) " ms; 8,192-reloc ordered " (str t8) " ms"))
+      (s3-check "800-arm loop dataflow verifies in under 5 s on both ISAs" (and (fx< t1 5000) (fx< t2 5000)))
+      (s3-check "16,000-static staged-object audit verifies in under 5 s" (fx< t3 5000))
+      (s3-check "relocation-dense 4,096/8,192-reloc audits (ordered + shuffled) verify in under 5 s"
+        (and (fx< t4 5000) (fx< t4s 5000) (fx< t8 5000))))))
+
+;; Section 6g: end-to-end --verify-ir tests for stack-passed and split-slice static arguments across x86-64 (H2) and
+;; AArch64 (H1, including multi-slice stack arguments).
+(def- s3-stack-slice-suite ((alien str) (wd str)) -> bool (!io !fs !exec)
+  (let* ((src-x64 (s3-write wd "stk_x64.aln"
+                    (cat "(static-buf b 64)\n"
+                         "(def- r5 ((a i64) (c i64) (d i64) (e i64) (f i64) (s (slice u8))) -> i64 (return (+ a (at s 0))))\n"
+                         "(def- r6 ((a i64) (c i64) (d i64) (e i64) (f i64) (g i64) (s (slice u8))) -> i64 (return (+ g (at s 0))))\n"
+                         "(def call5 () -> i64 (return (call-leaf r5 1 2 3 4 5 b)))\n"
+                         "(def call6 () -> i64 (return (call-leaf r6 1 2 3 4 5 6 b)))\n")))
+         (src-a64 (s3-write wd "stk_a64.aln"
+                    (cat "(static-buf b 64)\n"
+                         "(static-buf c 32)\n"
+                         "(def- r8 ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64) (p7 i64) (z (slice u8))) -> i64 (return (+ p7 (at z 0))))\n"
+                         "(def- r8b ((p0 i64) (p1 (slice u8)) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64) (z1 (slice u8)) (z2 (slice u8))) -> i64 (return (+ (at z1 0) (at z2 0))))\n"
+                         "(def call8 () -> i64 (return (+ (call-leaf r8 1 2 3 4 5 6 7 8 b) (call-leaf r8b 1 b 2 3 4 5 6 b c))))\n"))))
+    (s3-ok "x86-64 split-slice + stack-slice --verify-ir (-O1)" (list alien "--target" "x86-64-none" "-O1" "--allow-static-mut" "--verify-ir" "--file" src-x64 "--out-obj" (cat wd "/skx1.o")))
+    (s3-ok "x86-64 split-slice + stack-slice --verify-ir (-O2)" (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" src-x64 "--out-obj" (cat wd "/skx2.o")))
+    (s3-ok "x86-64 split-slice + stack-slice --verify-ir (-Os)" (list alien "--target" "x86-64-none" "-Os" "--allow-static-mut" "--verify-ir" "--file" src-x64 "--out-obj" (cat wd "/skxs.o")))
+    (s3-ok "AArch64 8-scalar + stack static slice --verify-ir (-O1)" (list alien "--target" "aarch64-none" "-O1" "--allow-static-mut" "--verify-ir" "--file" src-a64 "--out-obj" (cat wd "/ska1.o")))
+    (s3-ok "AArch64 8-scalar + stack static slice --verify-ir (-O2)" (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" src-a64 "--out-obj" (cat wd "/ska2.o")))
+    (s3-ok "AArch64 8-scalar + stack static slice --verify-ir (-Os)" (list alien "--target" "aarch64-none" "-Os" "--allow-static-mut" "--verify-ir" "--file" src-a64 "--out-obj" (cat wd "/skas.o")))
+    t))
+
+;; Section 6h: R4 positive E2E --verify-ir precision regressions across x86-64 and AArch64 at -O1/-O2/-Os:
+;; immediate or/xor (`(bit-or x 4)`/`(bit-xor x 5)`), non-negative bit-xor/bit-or upper bounds, AArch64 `ubfiz`
+;; (`(bit-and (bit-and 21 x) 3)` on an i64 table), per-register widening with 4 live masked values, and spilled loop
+;; counter alias refinement across a call.
+(def- s3-r4-precision-suite ((alien str) (wd str)) -> bool (!io !fs !exec)
+  (let* ((src (s3-write wd "r4_prec.aln"
+                (cat "(static-buf b 64)\n"
+                     "(static-buf st 256)\n"
+                     "(static-buf sbox 256)\n"
+                     "(static-data i64tbl (array i64 4) (11 22 33 44))\n"
+                     "(def- mix ((a i64) (c i64) (d i64) (e i64)) -> i64 (return (bit-xor (+ a c) (+ d e))))\n"
+                     "(def r4_imm_or_xor ((x i64)) -> i64\n"
+                     "  (return (+ (at b (bit-and (bit-or x 4) 63)) (at b (bit-and (bit-xor x 5) 63)))))\n"
+                     "(def r4_sbox_xor_or ((x i64) (y i64)) -> i64\n"
+                     "  (let ((a i64 (at st (bit-and x 255))) (c i64 (at st (bit-and y 255))))\n"
+                     "    (return (+ (at sbox (bit-and (bit-xor a c) 255)) (+ (at sbox (bit-xor a c)) (at sbox (bit-or a c)))))))\n"
+                     "(def r4_ubfiz_i64 ((x i64)) -> i64\n"
+                     "  (return (table-ref i64tbl (bit-and (bit-and 21 x) 3))))\n"
+                     "(def r4_per_reg_widen ((x i64) (y i64) (z i64)) -> i64\n"
+                     "  (let ((i i64 0) (m1 i64 (bit-and x 255)) (m2 i64 (bit-and y 255)) (m3 i64 (bit-and z 255)) (acc i64 0))\n"
+                     "    (while (< i 256)\n"
+                     "      (set! acc (+ acc (+ (at sbox i) (+ (at st m1) (+ (at st m2) (at st m3))))))\n"
+                     "      (set! m1 (bit-and (+ m1 3) 255))\n"
+                     "      (set! m2 (bit-and (+ m2 5) 255))\n"
+                     "      (set! m3 (bit-and (+ m3 7) 255))\n"
+                     "      (set! i (+ i 1)))\n"
+                     "    (return acc)))\n"
+                     "(def r4_spilled_cnt ((x i64) (y i64) (z i64) (w i64)) -> i64\n"
+                     "  (let ((i i64 0) (a i64 x) (c i64 y) (d i64 z) (e i64 w) (f i64 (+ x y)) (g i64 (+ z w)) (acc i64 0))\n"
+                     "    (while (< i 64)\n"
+                     "      (set! acc (+ acc (at b i)))\n"
+                     "      (set! a (call-leaf mix a c d e))\n"
+                     "      (set! c (call-leaf mix c d e f))\n"
+                     "      (set! d (call-leaf mix d e f g))\n"
+                     "      (set! i (+ i 1)))\n"
+                     "    (return (+ acc (+ a (+ c d))))))\n"))))
+    (s3-ok "R4 precision E2E --verify-ir (x86-64 -O1)" (list alien "--target" "x86-64-none" "-O1" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" (cat wd "/r4x1.o")))
+    (s3-ok "R4 precision E2E --verify-ir (x86-64 -O2)" (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" (cat wd "/r4x2.o")))
+    (s3-ok "R4 precision E2E --verify-ir (x86-64 -Os)" (list alien "--target" "x86-64-none" "-Os" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" (cat wd "/r4xs.o")))
+    (s3-ok "R4 precision E2E --verify-ir (AArch64 -O1)" (list alien "--target" "aarch64-none" "-O1" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" (cat wd "/r4a1.o")))
+    (s3-ok "R4 precision E2E --verify-ir (AArch64 -O2)" (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" (cat wd "/r4a2.o")))
+    (s3-ok "R4 precision E2E --verify-ir (AArch64 -Os)" (list alien "--target" "aarch64-none" "-Os" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" (cat wd "/r4as.o")))
+    t))
+
+;; Section 6i: R6 Opus M1 positive --verify-ir widening regressions across x86-64 and AArch64 at -O1/-O2/-Os:
+;; Repro A (static-buf loop `< 3000` followed by 3 unrelated `if (< n 10/100/1000)` compares) and Repro B (byte
+;; classifier `cond` `< 32/48/58/65` inside `while (< i 4096)`), plus many ordering branches on the loop counter.
+(def- s3-r6-widen-suite ((alien str) (wd str)) -> bool (!io !fs !exec)
+  (let* ((src-a (s3-write wd "r6_repro_a.aln"
+                  (cat "(static-buf buf 4096 :align 64 :mut)\n"
+                       "(def repro_a ((n i64)) -> i64\n"
+                       "  (let ((i i64 0) (s i64 0))\n"
+                       "    (while (< i 3000)\n"
+                       "      (put! buf i 1)\n"
+                       "      (set! s (+ s (at buf i)))\n"
+                       "      (set! i (+ i 1)))\n"
+                       "    (if (< n 10) (set! s (+ s 1)))\n"
+                       "    (if (< n 100) (set! s (+ s 2)))\n"
+                       "    (if (< n 1000) (set! s (+ s 4)))\n"
+                       "    (return s)))\n")))
+         (src-b (s3-write wd "r6_repro_b.aln"
+                  (cat "(static-buf buf 4096 :align 64 :mut)\n"
+                       "(def repro_b () -> i64\n"
+                       "  (let ((i i64 0) (acc i64 0))\n"
+                       "    (while (< i 4096)\n"
+                       "      (let ((c i64 (at buf i)))\n"
+                       "        (cond\n"
+                       "          ((< c 32) (set! acc (+ acc 1)))\n"
+                       "          ((< c 48) (set! acc (+ acc 2)))\n"
+                       "          ((< c 58) (set! acc (+ acc 3)))\n"
+                       "          ((< c 65) (set! acc (+ acc 4)))\n"
+                       "          (t (set! acc (+ acc 5)))))\n"
+                       "      (set! i (+ i 1)))\n"
+                       "    (return acc)))\n"
+                       "(def repro_c () -> i64\n"
+                       "  (let ((i i64 0) (acc i64 0))\n"
+                       "    (while (< i 4096)\n"
+                       "      (if (< i 10) (put! buf i 1))\n"
+                       "      (if (< i 20) (put! buf i 2))\n"
+                       "      (if (< i 30) (put! buf i 3))\n"
+                       "      (if (< i 40) (put! buf i 4))\n"
+                       "      (if (< i 50) (put! buf i 5))\n"
+                       "      (set! acc (+ acc (at buf i)))\n"
+                       "      (set! i (+ i 1)))\n"
+                       "    (return acc)))\n"))))
+    (s3-ok "R6 M1 Repro A --verify-ir (x86-64 -O1)" (list alien "--target" "x86-64-none" "-O1" "--allow-static-mut" "--verify-ir" "--file" src-a "--out-obj" (cat wd "/r6ax1.o")))
+    (s3-ok "R6 M1 Repro A --verify-ir (x86-64 -O2)" (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" src-a "--out-obj" (cat wd "/r6ax2.o")))
+    (s3-ok "R6 M1 Repro A --verify-ir (x86-64 -Os)" (list alien "--target" "x86-64-none" "-Os" "--allow-static-mut" "--verify-ir" "--file" src-a "--out-obj" (cat wd "/r6axs.o")))
+    (s3-ok "R6 M1 Repro A --verify-ir (AArch64 -O1)" (list alien "--target" "aarch64-none" "-O1" "--allow-static-mut" "--verify-ir" "--file" src-a "--out-obj" (cat wd "/r6aa1.o")))
+    (s3-ok "R6 M1 Repro A --verify-ir (AArch64 -O2)" (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" src-a "--out-obj" (cat wd "/r6aa2.o")))
+    (s3-ok "R6 M1 Repro A --verify-ir (AArch64 -Os)" (list alien "--target" "aarch64-none" "-Os" "--allow-static-mut" "--verify-ir" "--file" src-a "--out-obj" (cat wd "/r6aas.o")))
+    (s3-ok "R6 M1 Repro B+C --verify-ir (x86-64 -O1)" (list alien "--target" "x86-64-none" "-O1" "--allow-static-mut" "--verify-ir" "--file" src-b "--out-obj" (cat wd "/r6bx1.o")))
+    (s3-ok "R6 M1 Repro B+C --verify-ir (x86-64 -O2)" (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" src-b "--out-obj" (cat wd "/r6bx2.o")))
+    (s3-ok "R6 M1 Repro B+C --verify-ir (x86-64 -Os)" (list alien "--target" "x86-64-none" "-Os" "--allow-static-mut" "--verify-ir" "--file" src-b "--out-obj" (cat wd "/r6bxs.o")))
+    (s3-ok "R6 M1 Repro B+C --verify-ir (AArch64 -O1)" (list alien "--target" "aarch64-none" "-O1" "--allow-static-mut" "--verify-ir" "--file" src-b "--out-obj" (cat wd "/r6ba1.o")))
+    (s3-ok "R6 M1 Repro B+C --verify-ir (AArch64 -O2)" (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--verify-ir" "--file" src-b "--out-obj" (cat wd "/r6ba2.o")))
+    (s3-ok "R6 M1 Repro B+C --verify-ir (AArch64 -Os)" (list alien "--target" "aarch64-none" "-Os" "--allow-static-mut" "--verify-ir" "--file" src-b "--out-obj" (cat wd "/r6bas.o")))
+    t))
+
+;; Compile one R7 loop/precision source at `(target opt)` with `--verify-ir` and `--emit-mir`, then verify that
+;; shrinking the declared buffer size by 1 byte (`sz` -> `sz-1`) in the emitted MIR is still rejected by `irv`.
+(def- s3-r7-pair ((alien str) (irv str) (wd str) (tag str) (src str) (target str) (opt str) (from str) (to str) (want str)) -> bool (!io !fs !exec)
+  (let* ((stem (cat wd "/r7_" tag "_" target "_" opt))
+         (mir (cat stem ".mir")))
+    (s3-ok (cat "R7 " tag " --verify-ir (" target " " opt ")")
+      (list alien "--target" target opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" (cat stem ".o") "--emit-mir" mir))
+    (let ((txt (read-file mir)))
+      (s3-check (cat "R7 " tag " MIR has " from " (" target " " opt ")") (s/contains txt from))
+      (s3-irv (cat "R7 " tag " 1-byte-short OOB mutant (" target " " opt ")") irv target
+        (s3-write wd (cat "r7_m_" tag "_" target "_" opt ".mir") (s/replace-all txt from to))
+        (list "--allow-static-mut") want))
+    t))
+
+;; Section 6j: R7 Opus M1 constant-start count-down loops (`(>= i 0)` from 99 and `(> i 0)` from 100) + Opus L1
+;; (`cmov`/`csel` clamp and `lea [r+7]; cmp r, 1024` masked offset guard) across x86-64 and AArch64 at -O1/-O2/-Os,
+;; each paired with its 1-byte-short OOB mutant (`100 -> 99` / `1024 -> 1023`).
+(def- s3-r7-countdown-suite ((alien str) (irv str) (wd str)) -> bool (!io !fs !exec)
+  (let* ((cd1 (s3-write wd "r7_cd1.aln"
+                "(static-buf b 100)\n(def f () -> i64 (let ((i i64 99) (s i64 0)) (while (>= i 0) (set! s (+ s (at b i))) (set! i (- i 1))) (return s)))\n"))
+         (cd2 (s3-write wd "r7_cd2.aln"
+                "(static-buf b 100)\n(def f () -> i64 (let ((i i64 100) (s i64 0)) (while (> i 0) (set! i (- i 1)) (set! s (+ s (at b i)))) (return s)))\n"))
+         (l1 (s3-write wd "r7_l1.aln"
+               (cat "(static-buf b 1024 :align 8)\n"
+                    "(def f_cmov ((x i64)) -> i64 (let ((i i64 (if (< x 0) 0 (if (>= x 1024) 1023 x)))) (return (at b i))))\n"
+                    "(def f_lea ((x i64)) -> i64 (let ((i i64 (bit-and x 2047))) (if (< (+ i 7) 1024) (return (load-u64 b i)) (return 0))))\n"))))
+    (s3-r7-pair alien irv wd "cd1" cd1 "x86-64-none" "-O1" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "cd1" cd1 "x86-64-none" "-O2" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "cd1" cd1 "x86-64-none" "-Os" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "cd1" cd1 "aarch64-none" "-O1" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "cd1" cd1 "aarch64-none" "-O2" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "cd1" cd1 "aarch64-none" "-Os" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "cd2" cd2 "x86-64-none" "-O1" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "cd2" cd2 "x86-64-none" "-O2" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "cd2" cd2 "x86-64-none" "-Os" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "cd2" cd2 "aarch64-none" "-O1" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "cd2" cd2 "aarch64-none" "-O2" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "cd2" cd2 "aarch64-none" "-Os" " 100 16 " " 99 16 " "is not provably inside [0, 99)")
+    (s3-r7-pair alien irv wd "l1" l1 "x86-64-none" "-O1" " 1024 8 " " 1023 8 " "is not provably inside [0, 1023)")
+    (s3-r7-pair alien irv wd "l1" l1 "x86-64-none" "-O2" " 1024 8 " " 1023 8 " "is not provably inside [0, 1023)")
+    (s3-r7-pair alien irv wd "l1" l1 "x86-64-none" "-Os" " 1024 8 " " 1023 8 " "is not provably inside [0, 1023)")
+    (s3-r7-pair alien irv wd "l1" l1 "aarch64-none" "-O1" " 1024 8 " " 1023 8 " "is not provably inside [0, 1023)")
+    (s3-r7-pair alien irv wd "l1" l1 "aarch64-none" "-O2" " 1024 8 " " 1023 8 " "is not provably inside [0, 1023)")
+    (s3-r7-pair alien irv wd "l1" l1 "aarch64-none" "-Os" " 1024 8 " " 1023 8 " "is not provably inside [0, 1023)")
+    t))
+
+;; Entrypoint: run every static storage suite inside a private temp dir.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien (s3-bin "ALIEN_BIN" "build/alien"))
+        (irv (s3-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
+        (clang (s3-tool "CLANG" "clang" "/usr/bin/clang"))
+        (lld (s3-find-lld))
+        (qemu (s3-find-qemu))
+        (node (s3-tool "NODE" "node" "/usr/local/bin/node")))
+    (sh/with-temp-dir "alien-s-s3-static"
+      (lambda (wd)
+        (let ((src (s3-write wd "st.aln" (s3-src-main))))
+          (s3-x64-suite alien clang wd src "-O2")
+          (s3-x64-suite alien clang wd src "-Os")
+          (s3-x64-suite alien clang wd src "-O1")
+          (s3-bce-suite alien wd)
+          (s3-alias-suite alien clang lld qemu wd)
+          (s3-tls-suite alien clang wd)
+          (s3-a64-suite alien clang lld qemu wd src)
+          (s3-macho-suite alien lld wd src)
+          (s3-wasm-suite alien lld node wd)
+          (s3-irv-suite alien irv wd src)
+          (s3-neg-suite alien wd src)
+          (s3-isr-suite alien wd)
+          (s3-fpsec-suite alien clang wd)
+          (s3-loops-suite alien irv clang wd)
+          (s3-forge-suite alien irv wd src)
+          (s3-stack-slice-suite alien wd)
+          (s3-r4-precision-suite alien wd)
+          (s3-r6-widen-suite alien wd)
+          (s3-r7-countdown-suite alien irv wd)
+          (s3-bigo-suite alien irv wd)
+          (print "[PASS] Typed Alien-S module-level static storage: ALL CHECKS PASSED")
+          0)))))

@@ -14,6 +14,9 @@
     ((equal a "--allow-fp-simd") "allow-fp-simd")
     ((equal a "--allow-syscall") "allow-syscall")
     ((equal a "--allow-crc32") "allow-crc32")
+    ((equal a "--allow-static-mut") "allow-static-mut")
+    ((equal a "--allow-tls") "allow-tls")
+    ((equal a "--allow-wasm-grow") "allow-wasm-grow")
     ((equal a "--standalone-leaves") "standalone-leaves")
     ((equal a "--emit-prelude") "emit-prelude")
     ((equal a "--import-prelude") "import-prelude")
@@ -22,6 +25,12 @@
     ((equal a "--hidden") "hidden")
     ((equal a "--header-size-t") "header-size-t")
     ((equal a "--verify-lean") "verify-lean")
+    (t nil)))
+
+;; Map freestanding-only string-valued CLI flags to their options map key, or nil.
+(def xac-fs-str-flag-key ((a str)) -> any
+  (cond
+    ((equal a "--tls-model") "tls-model")
     (t nil)))
 
 ;; Consume a repeatable non-empty string flag (--quoted-def, --source), rejecting control chars.
@@ -56,6 +65,10 @@
     (print "  --allow-fp-simd           Permit unboxed f32/f64, portable v128 SIMD, and hardware popcnt in non-ISR leaves (off by default)")
     (print "  --allow-syscall           Permit target-specific raw syscalls in non-ISR Typed Alien-S leaves (off by default)")
     (print "  --allow-crc32             Permit HW CRC32C (SSE4.2 / ARMv8.1 CRC32; implicit on Apple ARM64)")
+    (print "  --allow-static-mut        Permit static-buf/static-data/static-i64/static-u32 module state (.bss/.data; always mutable)")
+    (print "  --allow-tls               Permit :tls static-i64/static-u32 (ELF64 Local-Exec on hosted Linux/Android API>=29; needs --allow-static-mut)")
+    (print "  --tls-model <local-exec>  TLS access model for :tls statics (only local-exec is supported; requires --allow-tls)")
+    (print "  --allow-wasm-grow         Permit (wasm-memory-grow pages) on wasm32-none (memory.grow stays forbidden by default)")
     (print "  --ir-verify-bin <path>    Path to native alien-ir-verify binary for --verify-ir (wasm32-none: --verify-wasm-fs .o audit)")
     (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
     (print "  --standalone-leaves       Allow standalone runtime-leaf quoted defs in --lean --alien-s")
@@ -93,6 +106,7 @@
     ((equal k "freestanding") "--freestanding")
     ((equal k "lib") "--lib")
     ((equal k "hidden") "--hidden")
+    ((equal k "tls-model") "--tls-model")
     (t (xac-flag-for-key opts k))))
 
 ;; True when CLI options select Typed Alien-S native compilation (`*-none` target or `--alien-s` without `--lean`).
@@ -117,6 +131,7 @@
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32") (equal k "allow-syscall")
+      (equal k "allow-static-mut") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "tls-model")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
 
@@ -136,7 +151,8 @@
   (let ((fs-f (xac-first-active-key opts
                 (list "out-bin" "header-size-t" "emit-symmap" "emit-mir" "base-addr" "phys-addr" "entry"
                       "section" "sym-prefix" "leaf-align" "trap-mode"
-                      "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall" "ir-verify-bin")))
+                      "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall"
+                      "allow-static-mut" "allow-tls" "allow-wasm-grow" "tls-model" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "roots" "emit-prelude" "import-prelude"
                       "prelude-module" "mmio-model" "isa-oracle" "model-unchecked-as-checked"
@@ -239,6 +255,15 @@
       ((and wasm-none-p (get opts "allow-crc32")) "--allow-crc32 is not supported on wasm32-none")
       ((and wasm-none-p (not (null (get opts "emit-mir")))) "--emit-mir is not supported on wasm32-none")
       ((and (not fs-none-p) (get opts "allow-priv-isa")) "--allow-priv-isa requires a *-none freestanding target")
+      ((and (not wasm-none-p) (get opts "allow-wasm-grow")) "--allow-wasm-grow requires --target wasm32-none")
+      ((and (get opts "allow-tls") (not (get opts "allow-static-mut"))) "--allow-tls requires --allow-static-mut")
+      ((and (get opts "allow-tls") (or wasm-none-p apple-p fs-none-p))
+       (cat "--allow-tls is only supported on hosted ELF64 Linux/Android --alien-s targets, not " tgt))
+      ((and (not (null (get opts "tls-model"))) (not (equal (get opts "tls-model") "local-exec")))
+       (cat "invalid --tls-model value: " (get opts "tls-model") " (only local-exec is supported)"))
+      ((and (not (null (get opts "tls-model"))) (not (get opts "allow-tls"))) "--tls-model requires --allow-tls")
+      ((and (get opts "allow-tls") android-p (let ((n (xac-parse-uint (map-get-or opts "android-api" "0")))) (or (null n) (< n 29))))
+       "--allow-tls on Android requires --android-api 29 or newer (native ELF TLS)")
       ((and (not apple-p) (not (null (get opts "minos")))) "--minos requires an Apple AArch64 target")
       ((and (not apple-p) (not (null (get opts "sdk-version")))) "--sdk-version requires an Apple AArch64 target")
       ((and (not android-p) (not (null (get opts "android-api")))) "--android-api requires an Android target")
@@ -455,7 +480,8 @@
               (cons "entry" "--entry") (cons "section" "--section")
               (cons "sym-prefix" "--sym-prefix") (cons "leaf-align" "--leaf-align")
               (cons "trap-mode" "--trap-mode") (cons "minos" "--minos")
-              (cons "sdk-version" "--sdk-version") (cons "android-api" "--android-api")))
+              (cons "sdk-version" "--sdk-version") (cons "android-api" "--android-api")
+              (cons "tls-model" "--tls-model")))
       (xac-fs-push-flags (if (xac-fs-wasm-p opts) (put opts "verify-ir" nil) opts)
         (list (cons "allow-priv-isa" "--allow-priv-isa")
               (cons "allow-fp-simd" "--allow-fp-simd")
@@ -463,6 +489,9 @@
               (cons "header-size-t" "--header-size-t")
               (cons "allow-crc32" "--allow-crc32")
               (cons "allow-syscall" "--allow-syscall")
+              (cons "allow-static-mut" "--allow-static-mut")
+              (cons "allow-tls" "--allow-tls")
+              (cons "allow-wasm-grow" "--allow-wasm-grow")
               (cons "verify-ir" "--verify-ir")))
       reverse)))
 
@@ -494,19 +523,30 @@
       ((and (stringp tm) (xac-starts-with-p tm "sym:")) (sub tm 4 (len tm)))
       (t nil))))
 
-;; Independent alien-ir-verify argv: `--verify-wasm-fs` over the staged `.o` on wasm32-none, else the MIR dump.
-(def- xac-fs-ir-verify-argv0 ((opts xac-Opts) (irv-bin str) (path str)) -> xac-StrList
+;; Independent alien-ir-verify argv: `--verify-wasm-fs` over the staged `.o` on wasm32-none (with the static-storage and
+;; memory.grow opt-ins), else the MIR dump plus, for `--out-obj`, the staged relocatable object via `--obj-file`.
+(def- xac-fs-ir-verify-argv0 ((opts xac-Opts) (irv-bin str) (path str) (obj-path any)) -> xac-StrList
   (if (xac-fs-wasm-p opts)
-    (xac-push-opt-kv (reverse (list irv-bin "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" path "--wasm-kind" "obj"))
-      "--wasm-trap-import" (xac-fs-wasm-trap-sym opts))
-    (reverse (list irv-bin "--target" (xac-target-name opts) "--air-file" path "--strict-unpriv"))))
+    (xac-push-opt-flag
+      (xac-push-opt-flag
+        (xac-push-opt-kv (reverse (list irv-bin "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" path "--wasm-kind" "obj"))
+          "--wasm-trap-import" (xac-fs-wasm-trap-sym opts))
+        "--allow-static-mut" (get opts "allow-static-mut"))
+      "--allow-wasm-grow" (get opts "allow-wasm-grow"))
+    (let ((r0 (reverse (list irv-bin "--target" (xac-target-name opts) "--air-file" path "--strict-unpriv"))))
+      (xac-push-opt-flag
+        (xac-push-opt-flag
+          (xac-push-opt-kv (xac-push-opt-kv (xac-push-opt-kv r0 "--obj-file" obj-path) "--android-api" (get opts "android-api"))
+            "--tls-model" (get opts "tls-model"))
+          "--allow-static-mut" (get opts "allow-static-mut"))
+        "--allow-tls" (get opts "allow-tls")))))
 
 ;; Run independent Tier-B alien-ir-verify over the staged MIR dump (or staged wasm32-none `.o`) before publishing.
-(def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
+(def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (obj-path any) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
   (if (not (xac-regular-file-p mir-path))
     (cons nil (xac-err-opts opts "verify-ir" (if (xac-fs-wasm-p opts) "compiler produced no .o for --verify-ir"
                                                "compiler produced no MIR dump for --verify-ir") 1 t0))
-    (let* ((r0 (xac-fs-ir-verify-argv0 opts irv-bin mir-path))
+    (let* ((r0 (xac-fs-ir-verify-argv0 opts irv-bin mir-path obj-path))
            (r1 (xac-push-opt-kv r0 "--minos" (get opts "minos")))
            (r2 (xac-push-opt-kv r1 "--sdk-version" (get opts "sdk-version")))
            (r3 (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa")))
@@ -545,7 +585,7 @@
           (let* ((mir-path (if (xac-fs-wasm-p opts) (xac-fs-find-staged staged "out-obj")
                              (or tmp-mir (xac-fs-find-staged staged "emit-mir"))))
                  (iv-res (if (get opts "verify-ir")
-                           (xac-fs-run-ir-verify opts irv-bin mir-path t0)
+                           (xac-fs-run-ir-verify opts irv-bin mir-path (xac-fs-find-staged staged "out-obj") t0)
                            (cons t 0))))
             (if (null (car iv-res))
               (progn (xac-fs-rm-dirs all-dirs) (cdr iv-res))

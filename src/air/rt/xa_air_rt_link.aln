@@ -2309,7 +2309,8 @@
     (if (and abi (equal abi (xa-fs-syscall-abi-for-target td))) t
       (error "freestanding: raw l.sys ABI does not match the target"))))
 
-;; Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, volatile wipe, or atomic synchronization.
+;; Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, volatile wipe, atomic synchronization,
+;; static atomics, or Wasm32 linear-memory size/grow effects.
 (def- xa-air-rt-s-io-op-p (op)
   (or (eq op 'fence-acq) (eq op 'fence-rel) (eq op 'fence-seq) (eq op 'secure-wipe!)
       (xa-air-rt-s-syscall-op-p op) (eq op 'mmio-load-u8) (eq op 'mmio-load-u16)
@@ -2318,7 +2319,7 @@
       (eq op 'atomic-cas-u64!) (eq op 'atomic-xadd-u64!) (eq op 'atomic-load-acq-u32) (eq op 'atomic-store-rel-u32!)
       (eq op 'atomic-cas-u32!) (eq op 'atomic-xadd-u32!) (eq op 'atomic-fetch-or-u32!) (eq op 'atomic-fetch-and-u32!)
       (xa-air-rt-s-isa-expr-p op) (xa-air-rt-s-isa-stmt-p op)
-      (xa-air-rt-s-isa-mv-p op)))
+      (xa-air-rt-s-isa-mv-p op) (xa-fs-s3-io-op-p op)))
 ;; Pushes let initializers, not bindings themselves: a variable name is not an operator.
 (def- xa-air-rt-s-push-inits (bindings stk)
   (if (not (pairp bindings))

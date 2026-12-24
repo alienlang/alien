@@ -48,7 +48,7 @@ failing closed without `lean`). See [CLI & Tooling](cli-and-tooling.md) for the 
 
 ### Compiler Source Layout (`src/`)
 
-The compiler source is organized into **261 modular `.aln` files** (241 core modules plus 20 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into build-time `build/xa_compiler_all.aln` via `make assemble` (for out-of-tree scratch assembly into `<dir>/xa_compiler_all.aln`, `build/alien --assemble <dir>`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
+The compiler source is organized into **263 modular `.aln` files** (243 core modules plus 20 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into build-time `build/xa_compiler_all.aln` via `make assemble` (for out-of-tree scratch assembly into `<dir>/xa_compiler_all.aln`, `build/alien --assemble <dir>`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
 
 - **x86-64 Encoder & Object Emitters:**
   - **Module:** [`src/ir/xa_ir_asm.aln`](../src/ir/xa_ir_asm.aln)
@@ -305,7 +305,7 @@ The compiler source is organized into **261 modular `.aln` files** (241 core mod
   - **Module:** [`src/acr/xa_acr_compile_a64.aln`](../src/acr/xa_acr_compile_a64.aln)
   - **Responsibility:** AArch64 ACR compile pipeline
 
-The list above groups the main compiler modules by subsystem rather than listing all 261 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
+The list above groups the main compiler modules by subsystem rather than listing all 263 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
 
 *(Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
 

@@ -110,7 +110,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   futures, pool chunk entries) is selected at link time from the live units' relocations, failing closed if
   the final live set needs a family the selection did not see.
 - **`make tools`:** Builds all 17 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
-- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 261 modules in `COMPILER_MODULES` (`241` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
+- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 263 modules in `COMPILER_MODULES` (`243` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
   ([`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering core
@@ -1882,7 +1882,11 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
   - **`--allow-priv-isa`:** Opt-in permission for target-matching privileged `l.isa` intrinsics (`x64-*` on `x86-64-none`, `a64-*` on `aarch64-none`; off by default).
   - **`--allow-fp-simd`:** Opt-in permission for unboxed `f32`/`f64` scalars (up to 8 FP parameters uniformly across x86-64, AArch64, and `wasm32-none`), float literals, typed `(ptr|slice f32|f64 [mut])`, portable 128-bit baseline SSE2/NEON/Wasm SIMD128 `v128` SIMD locals (`f32x4` and `u8x16`; locals and computations only, not ABI parameters or returns), and hardware `(popcnt x)` in non-ISR leaves (off by default; `(attrs isr)` leaves always forbid FP/SIMD and require `(popcnt-swar x)`).
   - **`--allow-syscall`:** Off by default. Requires an explicit `--target` and enables the matching [Typed Alien-S syscall form](alien-s.md): `linux-syscall` on Linux and Linux Android x86-64/AArch64, `x64-syscall0` on `x86-64-none`, or `a64-svc0` on `aarch64-none`. ISR leaves and Lean extraction cannot use these forms. The result is a raw kernel return value without libc or TLS `errno`.
-  - **`--ir-verify-bin <path>`:** Override path to `alien-ir-verify` invoked by `--verify-ir` (`--target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-syscall]` over the staged MIR dump on native targets; on `wasm32-none`, `--target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o> --wasm-kind obj [--allow-fp-simd] [--wasm-trap-import <sym>]` over the staged object, see [Freestanding Wasm32 verification](#freestanding-wasm32-verification)) prior to atomic output publication.
+  - **`--allow-static-mut`:** Opt-in permission for module state: every `static-buf` (zero-fill `.bss`), `static-data` (`.data`), and `static-i64` / `static-u32` word is mutable and requires it (off by default, so stateless leaves stay fail-closed; immutable tables use `const-table` / `const-bytes`). Static storage requires `--out-obj` (see [Typed Alien-S static storage](alien-s.md#module-level-static-storage-tls-and-wasm32-linear-memory)).
+  - **`--allow-tls`:** With `--allow-static-mut`, permit `:tls` static words as ELF64 Local-Exec TLS (`.tbss`/`.tdata`, `R_X86_64_TPOFF32` via a flag-preserving `lea` / `R_AARCH64_TLSLE_ADD_TPREL_HI12`+`LO12_NC`) on hosted `--alien-s --target x86_64-linux|aarch64-linux|aarch64-linux-android` only (Android requires `--android-api 29` or newer); rejected on `*-none`, Apple Mach-O64, `wasm32-none`, `(attrs isr)` leaves, and `--out-elf`/`--out-bin`. Link the object into an executable (static, non-PIE, or PIE); `-shared` links fail by design.
+  - **`--tls-model <local-exec>`:** With `--allow-tls`, select the TLS access model; `local-exec` is the only accepted value and is forwarded to `alien-ir-verify`.
+  - **`--allow-wasm-grow`:** On `--target wasm32-none`, permit `(wasm-memory-grow pages)` (`memory.grow 0`, `0..65535` page trap, `-1` on failure); without it `wasm32-none` keeps its zero-`memory.grow` invariant.
+  - **`--ir-verify-bin <path>`:** Override path to `alien-ir-verify` invoked by `--verify-ir` (`--target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-syscall] [--allow-static-mut] [--allow-tls] [--tls-model local-exec] [--android-api N] [--obj-file <staged.o>]` over the staged MIR dump on native targets; on `wasm32-none`, `--target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o> --wasm-kind obj [--allow-fp-simd] [--allow-static-mut] [--allow-wasm-grow] [--wasm-trap-import <sym>]` over the staged object, see [Freestanding Wasm32 verification](#freestanding-wasm32-verification)) prior to atomic output publication; with `--out-obj` on native targets the staged object is checked against the verified MIR before it is published.
 - **Direct Lean 4 extraction passthrough (`build/alien --lean --alien-s`):**
   - Accepts `--out <path>` only (rejecting `--lean-out`, `--render-out`, `--opt`, `--no-typecheck`, `--strict-types`, and hosted `--target` triples). Passing `--target x86-64-none` or `--target aarch64-none` automatically forwards `--isa-oracle x86-64` or `--isa-oracle aarch64` (rejecting conflicting pairs).
   - **`--source <file[:d1,d2,...]>`:** Repeatable multi-source input (mutually exclusive with `--file` and `--quoted-def`).
@@ -2490,16 +2494,26 @@ All 17 native tools are written in pure-by-default Alien, compile to zero-libc s
     target selects the ABI's register kill set, not a target or capability declared by the dump. Plain
     `--strict-unpriv` rejects `syscall` and `svc`; ISR code and nonzero `svc` immediates are rejected even
     with opt-in.
-  - **IR & MIR Verification:** `--file <aln>` checks `-O1` and `-O2` (flattening imports via sibling
-    `alien --expand-macros` and repeatable `--lib-dir <dir>`); `--air-file <dump>` checks AIR/MIR dumps;
-    `--strict-unpriv` enforces Tier B capability-free MIR policy (rejecting FFI, JIT, I/O, effectful
-    closures); `--allow-priv-isa` (valid only with `--strict-unpriv`) permits strictly the narrow Typed
-    Alien-S `l.isa` MIR lowering matrix while retaining all capability-free, no-FFI, no-JIT, and no-GC
-    checks; `--allow-fp-simd` (valid only with `--strict-unpriv`) permits baseline SSE2/NEON FP/SIMD and
-    `popcnt` instructions in freestanding / Typed Alien-S MIR dumps (rejecting FP/SIMD MIR fail-closed on
-    freestanding / Alien-S dumps when omitted, and still rejecting `.rodata` pools, non-baseline AVX/crypto
-    ops, `gs:`, `x18`, and `x28`). AArch64 MIR dumps use the versioned `xa-air-a64-mir-dump-v2` root with
-    per-function `csp-v1` cold-safepoint evidence; `--legacy-dump` accepts a historical `-v1` root (no gate
+  - **IR & MIR Verification:** `--file <aln>` checks `-O1` and `-O2` (flattening imports via sibling `alien
+    --expand-macros` and repeatable `--lib-dir <dir>`); `--air-file <dump>` checks AIR/MIR dumps;
+    `--strict-unpriv` enforces Tier B capability-free MIR policy (rejecting FFI, JIT, I/O, effectful closures);
+    `--allow-priv-isa` (valid only with `--strict-unpriv`) permits strictly the narrow Typed Alien-S `l.isa` MIR
+    lowering matrix while retaining all capability-free, no-FFI, no-JIT, and no-GC checks; `--allow-static-mut`
+    (valid only with `--strict-unpriv`) validates a dump's trailing `(sdata-table ...)` static-storage metadata
+    (allowlisted sections, canonical non-overlapping layout), binds every `lea-rip`/`adr-lbl` static reference
+    to a declared row, runs a fail-closed interprocedural provenance dataflow (canonical frame slots, relational
+    and alignment refinement, Kahn-ordered summaries, and memoized context re-analysis of callees that receive
+    static or frame pointers through calls, tail calls, or stack arguments) proving every static-derived access
+    inside `[0, size)` with exact arithmetic and natural atomic alignment, enforces `:atomic` and transitive
+    ISR/TLS exclusivity, and rejects static pointer escapes (memory, FP/SIMD registers, unknown callees, any
+    caller-saved register at a return) and writable statics when omitted (`--allow-tls`, `--tls-model
+    local-exec`, and `--android-api N` admit Local-Exec TLS rows on hosted Linux/Android targets; `--obj-file
+    <path>` additionally decodes the staged ELF64/Mach-O64 object and binds its sections, symbols, and
+    relocations to the verified rows); `--allow-fp-simd` (valid only with `--strict-unpriv`) permits baseline
+    SSE2/NEON FP/SIMD and `popcnt` instructions in freestanding / Typed Alien-S MIR dumps (rejecting FP/SIMD MIR
+    fail-closed on freestanding / Alien-S dumps when omitted, and still rejecting `.rodata` pools, non-baseline
+    AVX/crypto ops, `gs:`, `x18`, and `x28`). AArch64 MIR dumps use the versioned `xa-air-a64-mir-dump-v2` root
+    with per-function `csp-v1` cold-safepoint evidence; `--legacy-dump` accepts a historical `-v1` root (no gate
     passes it), and `--strict-binding` rejects any `csp-v1` AIR binding the post-emission passes left
     inconsistent (see [Verification and Security](verification-and-security.md)).
   - **Constant-Time Taint (`--ct-check` / `--ct-check-all`):** Audits AIR-L and post-RA x86-64/AArch64 MIR (`--arch aarch64`, `--ct-declassify <fn>`, `--ct-level a\|b\|both`, per-field struct specs `<fn>:<i[s\|v\|n\|x\|[fields]\|r[fields]],...>`, or `;; ct-check:` docblocks) with remediation hints and `CT-CHECK SUMMARY` (see [Constant-Time Taint Verification](cryptography.md#constant-time-taint-verification---ct-check)).
@@ -2706,11 +2720,13 @@ From the repository root, run [`tests/os/run_os_sip_test.aln`](../tests/os/run_o
   `.rodata.*`, even with `--allow-static-mut`. A relocated memarg offset (`R_WASM_MEMORY_ADDR_LEB`) whose
   address operand is tracked must have no relocated origin (an access whose base and memarg offset are both
   relocated is rejected), and every constant origin `K` must satisfy `K >= 0` and
-  `K + addend + width <= size` (an untracked address checks `addend + width <= size`). This check is
-  intra-expression only: an address that escapes through `local.set`, a `local.tee` copy read back later, a
-  store of the address into linear memory and a later reload of it (for example a `.rodata` address spilled
-  to a stack slot), a call, or pointer arithmetic such as `i32.add` (normal for indexed `.rodata` table
-  reads) is not tracked further, so stores through such derived pointers are outside what it proves.
+  `K + addend + width <= size` (an untracked address checks `addend + width <= size`). Provenance also
+  propagates across arithmetic, bitwise, conversion, and SIMD operations (including `v128.load*_lane`),
+  `local.set`/`local.tee`/`local.get`, non-SP globals (including per-global parameter summaries), per-loop
+  local/global back-edge fixpoints, `memory.copy` source and destination, direct/indirect/foreign calls
+  (ordered bottom-up over the direct call graph, with exact parameter sets above arity 60), and pre-collected
+  `reloc.CODE` offsets for reverse-order double-relocation detection; only an address stored into untyped
+  linear memory and reloaded later is outside what this abstract stack pass tracks.
 - **Tests:** `alien-ir-verify --wasm-fs-self-test` (also part of `--self-test`) and [`tests/multi_target/alien_s_wasm_verifier_test.aln`](../tests/multi_target/alien_s_wasm_verifier_test.aln). Operand-stack typing is left to the engine's own validator (the arity pass above only tracks values, it does not type-check), and a linked module's data segments carry no names, so their static-data policy is audited on the input objects.
 
 ### Executable Alien Scripts (`build/alien-run`)
