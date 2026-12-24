@@ -1,0 +1,1528 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/m18_c8b_audio_omni_tts_fs_test.aln
+;;; Comprehensive Wave C8B certification suite for freestanding zero-UND hidden Typed Alien-S leaves:
+;;;   - ext/ml/kernels/rt_c8b_conv1d_leaves.aln      (8 hidden c8b_c1d_* exports)
+;;;   - ext/ml/kernels/rt_c8b_tts_leaves.aln         (8 hidden c8b_tts_* exports)
+;;;   - ext/ml/kernels/rt_c8b_audio_omni_leaves.aln (11 hidden c8b_{wh,om,ot}_* exports)
+;;; Gates:
+;;;   1. 3-target cross-compile (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64) + Pure-Alien
+;;;      lib/elf + lib/macho audit: 0 UND, 0 relocs, 100% STV_HIDDEN / N_PEXT, exact 27-symbol census.
+;;;   2. Strict Pure-Alien ELF64 (ET_EXEC / ET_DYN) and Mach-O64 (MH_EXECUTE / MH_DYLIB) export auditors with a
+;;;      synthetic positive or negative control per check, a fresh shared-lib probe, and an independent freshness and
+;;;      leak audit of alien-ml-rt, libalien_ml_rt.so and libalien_ml_rt.dylib ([SKIP] when not built).
+;;;   3. Fail-closed #error header checks on all 5 C8B headers when PTX enabled without C8B leaves.
+;;;   4. Differential C11 oracle for all 27 leaves under runtime-free trapping UBSan (SIGILL / SIGTRAP verified):
+;;;      pre-port C models, golden bindings of all 71 device verbs, and hostile overflow inputs.
+;;;   5. Non-PTX -Werror builds with gcc and clang, then the real C dispatchers from ext/ml/alien_ml_rt.c against a fake
+;;;      driver (launches, uploads, diagnostics, error precedence, bounded verb scans) under the same UBSan.
+;;; Never creates ext/ml/build (asserted on clean checkouts). C8B_TEST_CC (path or bare PATH name) selects the UBSan compiler and fails closed.
+
+(import sh :as sh)
+(import str :as s)
+(import elf :as elf)
+(import macho :as macho)
+(import result :as r)
+(import ml.runtime_build :as rb)
+
+;; Resolves a repo-local tool under build/ or falls back to PATH.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (sh/path-join "build" name)))
+    (if (sh/exec-p local) local (or (sh/which name) name))))
+
+;; Asserts cond is true, raising a diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_c8b_audio_omni_tts_fs_test FAIL: " msg))))
+
+;; Exact expected symbol census for all 3 C8B modules (8 + 8 + 11 = 27 exports).
+(def- c1d-syms () -> (list str)
+  (list "c8b_c1d_classify_verb" "c8b_c1d_parse_force_tile" "c8b_c1d_smem_bk" "c8b_c1d_pick"
+        "c8b_c1d_plan_conv" "c8b_c1d_plan_final" "c8b_c1d_plan_wattn" "c8b_c1d_plan_res"))
+
+(def- tts-syms () -> (list str)
+  (list "c8b_tts_fill_rope_table" "c8b_tts_fill_resample_taps" "c8b_tts_mega_reg_find"
+        "c8b_tts_mega_table_plan" "c8b_tts_mega_prep" "c8b_tts_verb_spec_by_id"
+        "c8b_tts_pack_args" "c8b_tts_classify_verb"))
+
+(def- ao-syms () -> (list str)
+  (list "c8b_wh_fill_mel_tables" "c8b_wh_decode_wav_pcm" "c8b_wh_classify_verb"
+        "c8b_om_decode_wav_pcm" "c8b_om_fill_mel_filters" "c8b_om_audio_pos_ninc"
+        "c8b_om_classify_verb" "c8b_om_check_moe_expert" "c8b_om_plan_w4_tensors"
+        "c8b_ot_check_floats" "c8b_ot_classify_verb"))
+
+;; Strips a single leading '_' from a Mach-O symbol name if present.
+(def- strip-us ((nm str)) -> str
+  (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
+
+;; Verifies every name in want exists in got and map-len == len(want).
+(def- chk-symset-loop ((tag str) (xs (list str)) (got (map str bool))) -> bool
+  (if (null xs) t
+    (progn
+      (chk! (cat tag ": missing symbol " (car xs)) (get-or got (car xs) nil))
+      (chk-symset-loop tag (cdr xs) got))))
+
+(def- assert-exact-symset! ((tag str) (want (list str)) (got (map str bool))) -> bool
+  (chk-symset-loop tag want got)
+  (chk! (cat tag ": symbol count got=" (str (map-len got)) " want=" (str (len want)))
+        (fx= (map-len got) (len want)))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure-Alien lib/elf + lib/macho 3-target leaf object auditors
+;; ---------------------------------------------------------------------------
+
+;; Scans ElfSym vector: asserts 0 UND, 0 WEAK, 100% STV_HIDDEN STT_FUNC globals.
+(def- elf-audit-vec ((tag str) (syms (vec elf/ElfSym)) (i i64) (n i64) (acc (map str bool))) -> (map str bool)
+  (if (fx>= i n) acc
+    (let* ((sym (at syms i))
+           (bind (elf/elfsym-bind sym))
+           (ty (elf/elfsym-type sym))
+           (vis (fxand (elf/elfsym-other sym) 3))
+           (shndx (elf/elfsym-shndx sym))
+           (nm (elf/elfsym-name sym)))
+      (cond
+        ((fx= i 0) (elf-audit-vec tag syms (fx+ i 1) n acc))
+        ((fx= bind 0) (elf-audit-vec tag syms (fx+ i 1) n acc))
+        ((fx= shndx 0) (error (cat tag ": unexpected UND symbol " nm)))
+        (t
+         (chk! (cat tag ": non-GLOBAL bind=" (str bind) " for " nm) (fx= bind 1))
+         (chk! (cat tag ": non-HIDDEN vis=" (str vis) " for " nm) (fx= vis 2))
+         (chk! (cat tag ": non-FUNC type=" (str ty) " for " nm) (fx= ty 2))
+         (elf-audit-vec tag syms (fx+ i 1) n (put acc nm t)))))))
+
+;; Audits an ELF64 ET_REL leaf object via Pure-Alien lib/elf (0 UND, 0 relocs, 100% HIDDEN, exact set).
+(def- audit-elf-leaf! ((tag str) (obj str) (want-mach i64) (want (list str))) -> bool !fs-ro
+  (let ((res (elf/elf-parse (read-file obj))))
+    (chk! (cat tag ": lib/elf parse failed") (r/ok-p res))
+    (let* ((ef (r/ok-val res))
+           (eh (elf/elffile-ehdr ef))
+           (relas (elf/elffile-relas ef))
+           (syms (elf/elffile-symtab ef)))
+      (chk! (cat tag ": expected ET_REL") (fx= (elf/elfehdr-type eh) 1))
+      (chk! (cat tag ": unexpected e_machine") (fx= (elf/elfehdr-machine eh) want-mach))
+      (chk! (cat tag ": expected 0 relocs, got " (str (len relas))) (fx= (len relas) 0))
+      (assert-exact-symset! tag want (elf-audit-vec tag syms 0 (len syms) (map))))))
+
+;; Sums nreloc across all Mach-O64 sections in all segments.
+(def- macho-sum-sect-relocs ((sects (vec macho/MachoSection64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (macho-sum-sect-relocs sects (fx+ i 1) n (fx+ acc (macho/machosection64-nreloc (at sects i))))))
+
+(def- macho-sum-seg-relocs ((segs (vec macho/MachoSegment64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((sects (macho/machosegment64-sections (at segs i))))
+      (macho-sum-seg-relocs segs (fx+ i 1) n (fx+ acc (macho-sum-sect-relocs sects 0 (len sects) 0))))))
+
+;; Scans MachoSym vector: asserts 0 N_UNDF, 0 N_STAB, 100% N_EXT => N_PEXT.
+(def- macho-audit-vec ((tag str) (syms (vec macho/MachoSym)) (i i64) (n i64) (acc (map str bool))) -> (map str bool)
+  (if (fx>= i n) acc
+    (let* ((sym (at syms i))
+           (nt (macho/machosym-n-type sym))
+           (nm (strip-us (macho/machosym-name sym)))
+           (ty (fxand nt 14))
+           (is-ext (not (fx= (fxand nt 1) 0)))
+           (is-pext (not (fx= (fxand nt 16) 0))))
+      (cond
+        ((not (fx= (fxand nt 224) 0)) (error (cat tag ": Mach-O N_STAB symbol " nm)))
+        ((fx= ty 0) (error (cat tag ": Mach-O N_UNDF symbol " nm)))
+        (is-ext
+         (chk! (cat tag ": Mach-O external missing N_PEXT: " nm) is-pext)
+         (macho-audit-vec tag syms (fx+ i 1) n (put acc nm t)))
+        (t (macho-audit-vec tag syms (fx+ i 1) n acc))))))
+
+;; Audits an AArch64 Mach-O64 MH_OBJECT leaf via Pure-Alien lib/macho (0 UND, 0 relocs, 100% N_PEXT).
+(def- audit-macho-leaf! ((tag str) (obj str) (want (list str))) -> bool !fs-ro
+  (let ((res (macho/macho-parse (read-file obj))))
+    (chk! (cat tag ": lib/macho parse failed") (r/ok-p res))
+    (let* ((mf (r/ok-val res))
+           (hd (macho/machofile-header mf))
+           (segs (macho/machofile-segments mf))
+           (syms (macho/machofile-syms mf))
+           (nrel (macho-sum-seg-relocs segs 0 (len segs) 0)))
+      (chk! (cat tag ": expected MH_OBJECT") (fx= (macho/machoheader-filetype hd) 1))
+      (chk! (cat tag ": expected ARM64 cputype") (fx= (macho/machoheader-cputype hd) 16777228))
+      (chk! (cat tag ": expected 0 relocs, got " (str nrel)) (fx= nrel 0))
+      (assert-exact-symset! tag want (macho-audit-vec tag syms 0 (len syms) (map))))))
+
+;; Compiles one C8B leaf across all 3 targets via build_fs_leaf_obj.aln and audits each object.
+;; Returns the host-native object path.
+(def- build-and-audit-3targets! ((ar str) (al str) (vf str) (tmp str) (name str) (src str) (want (list str))) -> str (!io !fs !fs-ro !exec)
+  (let* ((o-x64 (sh/path-join tmp (cat name "_x64.o")))
+         (o-a64 (sh/path-join tmp (cat name "_a64.o")))
+         (o-mac (sh/path-join tmp (cat name "_mac.o")))
+         (r1 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" src "--quoted-def" "auto" "--target" "x86-64-none" "--format" "elf64"
+                                "--visibility" "hidden" "--allow-fp-simd" "--no-cache"
+                                "--alien" al "--verifier" vf "--out" o-x64) ""))
+         (r2 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" src "--quoted-def" "auto" "--target" "aarch64-none" "--format" "elf64"
+                                "--visibility" "hidden" "--allow-fp-simd" "--no-cache"
+                                "--alien" al "--verifier" vf "--out" o-a64) ""))
+         (r3 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" src "--quoted-def" "auto" "--target" "aarch64-none" "--format" "macho64"
+                                "--visibility" "hidden" "--allow-fp-simd" "--no-cache"
+                                "--alien" al "--verifier" vf "--out" o-mac) "")))
+    (chk! (cat name " x86-64-none build: " (at r1 2)) (fx= (at r1 0) 0))
+    (chk! (cat name " aarch64-none elf64 build: " (at r2 2)) (fx= (at r2 0) 0))
+    (chk! (cat name " aarch64-none macho64 build: " (at r3 2)) (fx= (at r3 0) 0))
+    (audit-elf-leaf! (cat name " x86-64 ELF64") o-x64 62 want)
+    (audit-elf-leaf! (cat name " aarch64 ELF64") o-a64 183 want)
+    (audit-macho-leaf! (cat name " aarch64 Mach-O64") o-mac want)
+    (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+           (ma (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+      (cond
+        ((equal os "Darwin") o-mac)
+        ((or (equal ma "aarch64") (equal ma "arm64")) o-a64)
+        (t o-x64)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Fail-closed Pure-Alien ELF64 .dynsym/.symtab + Mach-O64 LC_SYMTAB /
+;;         dyld export trie auditors + synthetic positive/negative controls
+;; ---------------------------------------------------------------------------
+
+(def- rd-u16 ((b str) (o i64)) -> i64
+  (if (or (fx< o 0) (fx> (fx+ o 2) (len b))) (error "OOB u16")
+    (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8))))
+
+(def- rd-u32 ((b str) (o i64)) -> i64
+  (if (or (fx< o 0) (fx> (fx+ o 4) (len b))) (error "OOB u32")
+    (fxor (rd-u16 b o) (fxshl (rd-u16 b (fx+ o 2)) 16))))
+
+;; Reads a u64 bounded by [0, hi]; returns -1 when it is OOB, exceeds hi, or cannot be a 60-bit fixnum.
+(def- rd-u64-lim ((b str) (o i64) (hi i64)) -> i64
+  (if (or (fx< o 0) (fx> (fx+ o 8) (len b)) (fx< hi 0)) -1
+    (let ((lo (rd-u32 b o)) (hi32 (rd-u32 b (fx+ o 4))))
+      (if (fx> hi32 268435455) -1
+        (let ((v (fxor lo (fxshl hi32 32))))
+          (if (or (fx< v 0) (fx> v hi)) -1 v))))))
+
+(def- find-nul ((b str) (pos i64) (lim i64)) -> i64
+  (cond ((fx>= pos lim) -1) ((fx= (byte b pos) 0) pos) (t (find-nul b (fx+ pos 1) lim))))
+
+;; Reads a NUL-terminated name at idx of string table [soff, soff+slen), which must itself end in NUL.
+(def- rd-cstr ((b str) (soff i64) (slen i64) (idx i64)) -> str
+  (if (or (fx< soff 0) (fx<= slen 0) (fx> slen (fx- (len b) soff))
+          (not (fx= (byte b (fx+ soff (fx- slen 1))) 0)) (fx< idx 0) (fx>= idx slen))
+    (error "invalid strtab/index")
+    (let ((nul (find-nul b (fx+ soff idx) (fx+ soff slen))))
+      (if (fx< nul (fx+ soff idx)) (error "unterminated cstr") (sub b (fx+ soff idx) nul)))))
+
+;; Decodes ULEB128 with 60-bit fixnum-wrap guard (rejects shift > 56 or payload > 15 at shift 56).
+(def- rd-uleb128 ((b str) (pos i64) (lim i64) (shift i64) (acc i64)) -> (pair i64 i64)
+  (cond
+    ((fx>= pos lim) (error "Mach-O export trie: truncated ULEB128"))
+    ((fx> shift 56) (error "Mach-O export trie: ULEB128 60-bit overflow"))
+    (t
+     (let* ((c (byte b pos)) (lo (fxand c 127)) (cont (not (fx= (fxand c 128) 0))))
+       (if (and (fx= shift 56) (or cont (fx> lo 15)))
+         (error "Mach-O export trie: ULEB128 60-bit overflow")
+         (let ((nacc (fxor acc (fxshl lo shift))))
+           (if (not cont) (cons nacc (fx+ pos 1))
+             (rd-uleb128 b (fx+ pos 1) lim (fx+ shift 7) nacc))))))))
+
+;; Public exports, plus every internal c8b_* name that is visible, imported or otherwise reachable by the loader.
+(struct ExportScan (exports (list str)) (leaks (list str)))
+
+;; Scans ELF64 section headers. SHT_NULL / SHT_NOBITS occupy no file bytes and are exempt from the file-size clamp;
+;; SHT_SYMTAB / SHT_DYNSYM need exactly 24-byte entries. Returns the unique section index of type want, or -1.
+(def- elf-find-symsec ((b str) (shoff i64) (shnum i64) (want i64) (i i64) (found i64)) -> i64
+  (if (fx>= i shnum) found
+    (let* ((p (fx+ shoff (fx* i 64)))
+           (st (rd-u32 b (fx+ p 4))))
+      (if (or (fx= st 0) (fx= st 8))
+        (elf-find-symsec b shoff shnum want (fx+ i 1) found)
+        (let ((soff (rd-u64-lim b (fx+ p 24) (len b)))
+              (sz (rd-u64-lim b (fx+ p 32) (len b)))
+              (ent (rd-u64-lim b (fx+ p 56) 4096)))
+          (cond
+            ((or (fx< soff 0) (fx< sz 0) (fx> sz (fx- (len b) soff)))
+             (error "ELF64 section offset/size OOB"))
+            ((and (or (fx= st 2) (fx= st 11))
+                  (or (not (fx= ent 24)) (fx<= sz 0) (not (fx= (fxmod sz 24) 0))))
+             (error "ELF64 symtab/dynsym needs sh_entsize == 24 and sh_size % 24 == 0"))
+            ((and (fx= st want) (fx>= found 0)) (error "ELF64 duplicate symbol table section"))
+            (t (elf-find-symsec b shoff shnum want (fx+ i 1) (if (fx= st want) i found)))))))))
+
+;; Collects one symbol table. An export is defined, non-LOCAL and STV_DEFAULT / STV_PROTECTED. In .dynsym any c8b_*
+;; entry at all is a leak (exported, hidden-but-listed, or an unresolved import of an unlinked leaf).
+(def- elf-scan-syms ((b str) (soff i64) (cnt i64) (stroff i64) (strsz i64) (dyn bool)
+                     (k i64) (ex (list str)) (lk (list str))) -> ExportScan
+  (if (fx>= k cnt) (make-exportscan ex lk)
+    (let* ((p (fx+ soff (fx* k 24)))
+           (nm (rd-cstr b stroff strsz (rd-u32 b p)))
+           (bind (fxshr (byte b (fx+ p 4)) 4))
+           (vis (fxand (byte b (fx+ p 5)) 3))
+           (shndx (rd-u16 b (fx+ p 6)))
+           (pub (and (not (fx= shndx 0)) (not (fx= bind 0)) (or (fx= vis 0) (fx= vis 3))))
+           (leak (and (s/starts-with nm "c8b_") (or dyn pub (fx= shndx 0)))))
+      (elf-scan-syms b soff cnt stroff strsz dyn (fx+ k 1) (if pub (cons nm ex) ex) (if leak (cons nm lk) lk)))))
+
+;; Strictly audits the .dynsym (want = 11) or .symtab (want = 2) of an ELF64 ET_EXEC / ET_DYN image.
+(def- elf64-scan ((b str) (tag str) (want i64)) -> ExportScan
+  (let ((n (len b)))
+    (if (or (fx< n 64) (not (equal (sub b 0 4) (cat (bytes-byte 127) "ELF")))
+            (not (fx= (byte b 4) 2)) (not (fx= (byte b 5) 1)) (not (fx= (byte b 6) 1)))
+      (error (cat "ELF64 bad ident: " tag))
+      (let ((etype (rd-u16 b 16)) (shoff (rd-u64-lim b 40 n)) (shent (rd-u16 b 58)) (shnum (rd-u16 b 60)))
+        (cond
+          ((not (or (fx= etype 2) (fx= etype 3))) (error (cat "ELF64 bad e_type (need ET_EXEC or ET_DYN): " tag)))
+          ((or (fx< shoff 64) (not (fx= shent 64)) (fx<= shnum 0) (fx> shnum (fx/ (fx- n shoff) 64)))
+           (error (cat "ELF64 bad section header table: " tag)))
+          (t
+           (let ((si (elf-find-symsec b shoff shnum want 0 -1)))
+             (if (fx< si 0) (error (cat "ELF64 missing symbol table section: " tag))
+               (let* ((so (fx+ shoff (fx* si 64)))
+                      (li (rd-u32 b (fx+ so 40)))
+                      (lo (fx+ shoff (fx* li 64))))
+                 (if (or (fx<= li 0) (fx>= li shnum) (not (fx= (rd-u32 b (fx+ lo 4)) 3)))
+                   (error (cat "ELF64 linked string table is not a file-backed SHT_STRTAB: " tag))
+                   (elf-scan-syms b (rd-u64-lim b (fx+ so 24) n) (fx/ (rd-u64-lim b (fx+ so 32) n) 24)
+                                  (rd-u64-lim b (fx+ lo 24) n) (rd-u64-lim b (fx+ lo 32) n)
+                                  (fx= want 11) 1 nil nil)))))))))))
+
+;; Validates one export-trie terminal payload [pos, lim): flags plus the fields its kind requires, consumed exactly.
+(def- macho-terminal-ok! ((b str) (pos i64) (lim i64)) -> bool
+  (let* ((fr (rd-uleb128 b pos lim 0 0))
+         (fl (car fr))
+         (reexp (not (fx= (fxand fl 8) 0)))
+         (stub (not (fx= (fxand fl 16) 0))))
+    (cond
+      ;; Kinds: 0 REGULAR, 1 THREAD_LOCAL, 2 ABSOLUTE; modifiers: 4 WEAK_DEFINITION, 8 REEXPORT, 16 STUB_AND_RESOLVER.
+      ((or (fx> fl 31) (fx= (fxand fl 3) 3) (and reexp stub)) (error "Mach-O export trie: unknown terminal flags"))
+      (reexp
+       (let* ((r (rd-uleb128 b (cdr fr) lim 0 0)) (nul (find-nul b (cdr r) lim)))
+         (if (fx= nul (fx- lim 1)) t (error "Mach-O export trie: bad REEXPORT payload"))))
+      (t
+       (let* ((r1 (rd-uleb128 b (cdr fr) lim 0 0))
+              (end (if stub (cdr (rd-uleb128 b (cdr r1) lim 0 0)) (cdr r1))))
+         (if (fx= end lim) t (error "Mach-O export trie: terminal payload not consumed exactly")))))))
+
+(def- int-member-p ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (int-member-p x (cdr xs)))))
+
+;; Walks the dyld export trie: ancestors reject cycles while shared DAG nodes stay legal under a 65536-visit budget.
+(def- macho-trie-edges ((b str) (base i64) (lim i64) (pos i64) (rem i64) (pfx str) (anc (list i64))
+                        (budget i64) (acc (list str))) -> (pair (list str) i64)
+  (if (fx<= rem 0) (cons acc budget)
+    (let ((nul (find-nul b pos lim)))
+      (if (fx< nul pos) (error "Mach-O export trie: unterminated edge")
+        (let* ((cr (rd-uleb128 b (fx+ nul 1) lim 0 0)) (coff (car cr)))
+          (if (fx>= coff (fx- lim base)) (error "Mach-O export trie: child offset OOB")
+            (let ((r (macho-trie-node b base lim (fx+ base coff) (cat pfx (sub b pos nul)) anc budget acc)))
+              (macho-trie-edges b base lim (cdr cr) (fx- rem 1) pfx anc (cdr r) (car r)))))))))
+
+(def- macho-trie-node ((b str) (base i64) (lim i64) (pos i64) (pfx str) (anc (list i64))
+                       (budget i64) (acc (list str))) -> (pair (list str) i64)
+  (cond
+    ((fx<= budget 0) (error "Mach-O export trie: visited-node cap exceeded"))
+    ((int-member-p pos anc) (error "Mach-O export trie: cycle"))
+    (t
+     (let* ((tr (rd-uleb128 b pos lim 0 0)) (tsz (car tr)) (at0 (cdr tr)))
+       (if (fx>= tsz (fx- lim at0)) (error "Mach-O export trie: terminal payload OOB")
+         (let* ((at1 (fx+ at0 tsz))
+                (acc1 (cond ((fx= tsz 0) acc)
+                            ((fx= (len pfx) 0) (error "Mach-O export trie: unnamed export"))
+                            (t (macho-terminal-ok! b at0 at1) (cons pfx acc)))))
+           (macho-trie-edges b base lim (fx+ at1 1) (byte b at1) pfx (cons pos anc) (fx- budget 1) acc1)))))))
+
+;; Load-command scan result: symtab (symoff nsyms stroff strsz) and export trie (off size); offsets are -1 when absent.
+(struct MachoCmds (so i64) (ns i64) (sto i64) (sts i64) (to i64) (ts i64))
+
+;; Records an export-trie range, rejecting OOB and duplicate or conflicting declarations.
+(def- macho-with-trie ((c MachoCmds) (n i64) (lim i64) (off i64) (sz i64)) -> MachoCmds
+  (cond
+    ((or (fx<= sz 0) (fx< off lim) (fx> off n) (fx> sz (fx- n off))) (error "Mach-O export trie range empty or OOB"))
+    ((fx>= (machocmds-to c) 0) (error "Mach-O duplicate export trie"))
+    (t (make-machocmds (machocmds-so c) (machocmds-ns c) (machocmds-sto c) (machocmds-sts c) off sz))))
+
+;; Walks all ncmds load commands inside [32, lim) and requires them to end exactly at lim.
+(def- macho-scan-cmds ((b str) (lim i64) (left i64) (off i64) (c MachoCmds)) -> MachoCmds
+  (let ((n (len b)))
+    (cond
+      ((fx<= left 0) (if (fx= off lim) c (error "Mach-O load command span mismatch")))
+      ((fx> 8 (fx- lim off)) (error "Mach-O truncated load command"))
+      (t
+       (let ((cmd (rd-u32 b off)) (csz (rd-u32 b (fx+ off 4))) (nxt (fx- left 1)))
+         (cond
+           ((or (fx< csz 8) (not (fx= (fxand csz 7) 0)) (fx> csz (fx- lim off))) (error "Mach-O invalid cmdsize"))
+           ((fx= cmd 2)
+            (let ((so (if (fx= csz 24) (rd-u32 b (fx+ off 8)) (error "Mach-O bad LC_SYMTAB cmdsize")))
+                  (ns (rd-u32 b (fx+ off 12))) (sto (rd-u32 b (fx+ off 16))) (sts (rd-u32 b (fx+ off 20))))
+              (cond
+                ((fx>= (machocmds-so c) 0) (error "Mach-O duplicate LC_SYMTAB"))
+                ((or (fx< so lim) (fx> so n) (fx> ns (fx/ (fx- n so) 16))
+                     (fx< sto lim) (fx> sto n) (fx< sts 1) (fx> sts (fx- n sto)))
+                 (error "Mach-O LC_SYMTAB OOB"))
+                (t (macho-scan-cmds b lim nxt (fx+ off csz)
+                                    (make-machocmds so ns sto sts (machocmds-to c) (machocmds-ts c)))))))
+           ;; LC_DYLD_EXPORTS_TRIE
+           ((fx= cmd 2147483699)
+            (if (not (fx= csz 16)) (error "Mach-O bad LC_DYLD_EXPORTS_TRIE cmdsize")
+              (macho-scan-cmds b lim nxt (fx+ off csz)
+                               (macho-with-trie c n lim (rd-u32 b (fx+ off 8)) (rd-u32 b (fx+ off 12))))))
+           ;; LC_DYLD_INFO / LC_DYLD_INFO_ONLY: export_off/export_size may both be zero when a trie command follows.
+           ((or (fx= cmd 34) (fx= cmd 2147483682))
+            (if (not (fx= csz 48)) (error "Mach-O bad LC_DYLD_INFO cmdsize")
+              (let ((eo (rd-u32 b (fx+ off 40))) (es (rd-u32 b (fx+ off 44))))
+                (macho-scan-cmds b lim nxt (fx+ off csz)
+                                 (if (and (fx= eo 0) (fx= es 0)) c (macho-with-trie c n lim eo es))))))
+           (t (macho-scan-cmds b lim nxt (fx+ off csz) c))))))))
+
+;; Scans every nlist_64 (names bounds- and NUL-checked even for stabs): public = N_EXT, not N_PEXT, not N_STAB.
+(def- macho-scan-nlist ((b str) (c MachoCmds) (k i64) (ex (list str)) (lk (list str))) -> ExportScan
+  (if (fx>= k (machocmds-ns c)) (make-exportscan ex lk)
+    (let* ((p (fx+ (machocmds-so c) (fx* k 16)))
+           (nm (strip-us (rd-cstr b (machocmds-sto c) (machocmds-sts c) (rd-u32 b p))))
+           (nt (byte b (fx+ p 4)))
+           (ext (and (fx= (fxand nt 224) 0) (fx= (fxand nt 17) 1)))
+           (def-p (not (fx= (fxand nt 14) 0))))
+      (macho-scan-nlist b c (fx+ k 1) (if (and ext def-p) (cons nm ex) ex)
+                        (if (and ext (s/starts-with nm "c8b_")) (cons nm lk) lk)))))
+
+(def- c8b-names ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) acc) ((s/starts-with (car xs) "c8b_") (c8b-names (cdr xs) (cons (car xs) acc)))
+        (t (c8b-names (cdr xs) acc))))
+
+(def- map-strip-us ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (map-strip-us (cdr xs) (cons (strip-us (car xs)) acc))))
+
+;; Strictly audits a Mach-O64 MH_EXECUTE (2) or MH_DYLIB (6). Dylib exports come only from the export trie: a trie-less
+;; dylib is rejected rather than falling back to LC_SYMTAB. Executables may lack a trie, so LC_SYMTAB counts there.
+(def- macho64-scan ((b str) (tag str)) -> ExportScan
+  (let ((n (len b)))
+    (if (or (fx< n 32) (not (fx= (rd-u32 b 0) 4277009103))
+            (not (or (fx= (rd-u32 b 12) 2) (fx= (rd-u32 b 12) 6))))
+      (error (cat "Mach-O64 is not MH_EXECUTE / MH_DYLIB: " tag))
+      (let* ((dylib (fx= (rd-u32 b 12) 6)) (ncmds (rd-u32 b 16)) (szc (rd-u32 b 20)))
+        (if (or (fx<= ncmds 0) (fx<= szc 0) (fx> szc (fx- n 32))) (error (cat "Mach-O64 bad ncmds/sizeofcmds: " tag))
+          (let* ((c (macho-scan-cmds b (fx+ 32 szc) ncmds 32 (make-machocmds -1 0 0 0 -1 0)))
+                 (to (machocmds-to c)))
+            (cond
+              ((fx< (machocmds-so c) 0) (error (cat "Mach-O64 missing LC_SYMTAB: " tag)))
+              ((and dylib (fx< to 0)) (error (cat "Mach-O64 MH_DYLIB without an export trie: " tag)))
+              (t
+               (let* ((sy (macho-scan-nlist b c 0 nil nil))
+                      (tr (if (fx< to 0) nil
+                            (map-strip-us (car (macho-trie-node b to (fx+ to (machocmds-ts c)) to "" nil 65536 nil)) nil))))
+                 (make-exportscan (if dylib tr (append tr (exportscan-exports sy)))
+                                  (append (c8b-names tr nil) (exportscan-leaks sy))))))))))))
+
+;; --- Synthetic binary builders ---------------------------------------------------------------------------------
+
+(def- le16 ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+(def- le32 ((v i64)) -> str (cat (le16 (fxand v 65535)) (le16 (fxand (fxshr v 16) 65535))))
+(def- le64 ((v i64)) -> str (cat (le32 (fxand v 4294967295)) (le32 (fxand (fxshr v 32) 4294967295))))
+(def- zb ((n i64)) -> str (if (fx<= n 0) "" (cat (bytes-byte 0) (zb (fx- n 1)))))
+(def- bs ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (bs (cdr xs)))))
+
+;; Overrides (k v k v ...) applied on top of a default field map.
+(def- cfg ((base (map str i64)) (kvs (list any))) -> (map str i64)
+  (if (null kvs) base (cfg (put base (str (car kvs)) (fx+ 0 (cadr kvs))) (cddr kvs))))
+
+(def- shdr ((ty i64) (off i64) (sz i64) (link i64) (ent i64)) -> str
+  (bytes-concat (list (le32 0) (le32 ty) (le64 0) (le64 0) (le64 off) (le64 sz) (le32 link) (le32 1) (le64 8) (le64 ent))))
+
+;; Builds an ELF64 image: header, symbols (null + one per name), string table, then 5 section headers
+;; [NULL, symbol table, .dynstr, SHT_NOBITS .bss larger than the file, extra]. Keys: etype, symty, ent, symsz
+;; (-1 = actual), other, info, shndx, strty, link, nobits, dup (1 = extra SHT_DYNSYM), pad.
+(def- mk-elf ((nm str) (kvs (list any))) -> str
+  (let* ((c (cfg (map "etype" 3 "symty" 11 "ent" 24 "symsz" -1 "other" 0 "info" 18 "shndx" 1 "strty" 3 "link" 2
+                      "bss" 1099511627776 "dup" 0 "pad" 0 "strcut" 0) kvs))
+         (g (lambda ((k str)) -> i64 (get-or c k 0)))
+         (strtab (cat (bytes-byte 0) nm (bytes-byte 0)))
+         (strsz (fx- (len strtab) (g "strcut")))
+         (syms (bytes-concat (list (zb 24) (le32 1) (bytes-byte (g "info")) (bytes-byte (g "other")) (le16 (g "shndx"))
+                                   (le64 4096) (le64 16) (zb (g "pad")))))
+         (symsz (if (fx< (g "symsz") 0) (len syms) (g "symsz")))
+         (stroff (fx+ 64 (len syms)))
+         (shoff (fx+ stroff (len strtab))))
+    (bytes-concat
+      (list (bytes-byte 127) "ELF" (bs '(2 1 1)) (zb 9) (le16 (g "etype")) (le16 62) (le32 1) (le64 0) (le64 0) (le64 shoff)
+            (le32 0) (le16 64) (le16 0) (le16 0) (le16 64) (le16 5) (le16 0)
+            syms strtab
+            (zb 64)
+            (shdr (g "symty") 64 symsz (g "link") (g "ent"))
+            (shdr (g "strty") stroff strsz 0 0)
+            (shdr 8 shoff (g "bss") 0 0)
+            (if (fx= (g "dup") 1) (shdr 11 64 (len syms) 2 24) (zb 64))))))
+
+;; Builds a Mach-O64 image: header, load commands (extra-cmds first), one nlist_64, string table, then the trie.
+;; Keys: ftype, ntype, strx, nsyms, symtab / triecmd (0 omits the command), triesz (-1 = actual), trieoff (-1 = actual),
+;; ncmds / szcmds (deltas), infoexp (1 adds LC_DYLD_INFO_ONLY naming the same trie), strcut (drops trailing NUL).
+(def- mk-macho ((nm str) (trie str) (kvs (list any))) -> str
+  (let* ((c (cfg (map "ftype" 6 "ntype" 15 "strx" 1 "nsyms" 1 "symtab" 1 "triecmd" 1 "triesz" -1 "trieoff" -1
+                      "ncmds" 0 "szcmds" 0 "info" 0 "dupsym" 0 "strcut" 0 "csz" 16) kvs))
+         (g (lambda ((k str)) -> i64 (get-or c k 0)))
+         (strtab (cat (bytes-byte 0) nm (bytes-byte 0)))
+         (nsc (fx+ (g "symtab") (g "dupsym")))
+         (cmdsz (fx+ (fx* 24 nsc) (fx+ (fx* 16 (g "triecmd")) (fx* 48 (if (fx> (g "info") 0) 1 0)))))
+         (symoff (fx+ 32 cmdsz)) (stroff (fx+ symoff 16)) (trieoff (fx+ stroff (len strtab)))
+         (to (if (fx< (g "trieoff") 0) trieoff (g "trieoff")))
+         (ts (if (fx< (g "triesz") 0) (len trie) (g "triesz")))
+         (lcs (bytes-concat (list (le32 2) (le32 24) (le32 symoff) (le32 (g "nsyms")) (le32 stroff)
+                                  (le32 (fx- (len strtab) (g "strcut"))))))
+         (cnt (fx+ nsc (fx+ (g "triecmd") (if (fx> (g "info") 0) 1 0)))))
+    (bytes-concat
+      (list (le32 4277009103) (le32 16777228) (le32 0) (le32 (g "ftype")) (le32 (fx+ cnt (g "ncmds")))
+            (le32 (fx+ cmdsz (g "szcmds"))) (le32 0) (le32 0)
+            (if (fx> (g "symtab") 0) lcs "") (if (fx> (g "dupsym") 0) lcs "")
+            (if (fx> (g "triecmd") 0) (bytes-concat (list (le32 2147483699) (le32 (g "csz")) (le32 to) (le32 ts))) "")
+            ;; info = 1: conflicting second trie; info = 2: legal all-zero LC_DYLD_INFO_ONLY export range.
+            (if (fx> (g "info") 0)
+              (bytes-concat (list (le32 2147483682) (le32 48) (zb 32) (if (fx= (g "info") 1) (cat (le32 to) (le32 ts)) (zb 8))))
+              "")
+            (le32 (g "strx")) (bytes-byte (g "ntype")) (bytes-byte 1) (le16 0) (le64 4096)
+            strtab trie))))
+
+;; Single-export trie: root (one edge nm) -> terminal node with the given payload bytes.
+(def- mk-trie ((nm str) (payload str)) -> str
+  (bytes-concat (list (bs '(0 1)) nm (bytes-byte 0) (bytes-byte (fx+ (len nm) 4))
+                      (bytes-byte (len payload)) payload (bytes-byte 0))))
+
+;; Layered diamond DAG: n two-edge nodes that both point at the next layer (2^n paths), ending in one terminal.
+(def- mk-dag ((i i64) (n i64)) -> str
+  (if (fx>= i n) (bs '(2 0 0 0))
+    (let ((nx (fx* (fx+ i 1) 10)))
+      (bytes-concat (list (bs '(0 2)) "a" (bytes-byte 0) (bs (list (fxor 128 (fxand nx 127)) (fxshr nx 7)))
+                          "b" (bytes-byte 0) (bs (list (fxor 128 (fxand nx 127)) (fxshr nx 7))) (mk-dag (fx+ i 1) n))))))
+
+;; --- Controls --------------------------------------------------------------------------------------------------
+
+(def- has-sym-p ((xs (list str)) (want str)) -> bool
+  (cond ((null xs) nil) ((equal (car xs) want) t) (t (has-sym-p (cdr xs) want))))
+
+;; Asserts that fn fails with an error mentioning needle, so each control proves the check it is named after.
+(def- must-fail! ((tag str) (needle str) (fn (fn () ExportScan))) -> bool !try
+  (let ((tr (xa-try fn)))
+    (chk! (cat tag " must fail closed") (not (eq (at tr 0) 'ok)))
+    (chk! (cat tag " must fail with '" needle "', got: " (str (at tr 1))) (s/contains (str (at tr 1)) needle))))
+
+;; ELF64 (.dynsym) control: k v overrides must be rejected with needle.
+(def- elf-neg! ((tag str) (needle str) (kvs (list any))) -> bool !try
+  (must-fail! (cat "ELF64 " tag) needle (lambda () -> ExportScan (elf64-scan (mk-elf "ok" kvs) tag 11))))
+
+(def- mac-neg! ((tag str) (needle str) (trie str) (kvs (list any))) -> bool !try
+  (must-fail! (cat "Mach-O64 " tag) needle (lambda () -> ExportScan (macho64-scan (mk-macho "_ok" trie kvs) tag))))
+
+;; Asserts whether nm is reported as an export and whether it is reported as a leak.
+(def- expect-scan! ((tag str) (sc ExportScan) (nm str) (exported bool) (leaked bool)) -> bool
+  (chk! (cat tag ": export evidence for " nm) (eq (has-sym-p (exportscan-exports sc) nm) exported))
+  (chk! (cat tag ": leak verdict for " nm) (eq (not (null (exportscan-leaks sc))) leaked)))
+
+(def- run-elf-controls! () -> bool !try
+  (let ((pub "alien_ml_rt_session_create") (lk "c8b_c1d_pick"))
+    ;; Positive: ET_DYN and ET_EXEC, STV_DEFAULT and STV_PROTECTED, with a .bss far larger than the file.
+    (expect-scan! "ELF64 good" (elf64-scan (mk-elf pub nil) "good" 11) pub t nil)
+    (expect-scan! "ELF64 ET_EXEC" (elf64-scan (mk-elf pub (list "etype" 2)) "exec" 11) pub t nil)
+    (expect-scan! "ELF64 STV_PROTECTED" (elf64-scan (mk-elf pub (list "other" 3)) "prot" 11) pub t nil)
+    (expect-scan! "ELF64 STB_WEAK" (elf64-scan (mk-elf pub (list "info" 34)) "weak" 11) pub t nil)
+    ;; Not export evidence: UND import, STB_LOCAL, STV_HIDDEN, STV_INTERNAL, or a leading underscore.
+    (expect-scan! "ELF64 UND" (elf64-scan (mk-elf pub (list "shndx" 0)) "und" 11) pub nil nil)
+    (expect-scan! "ELF64 LOCAL" (elf64-scan (mk-elf pub (list "info" 2)) "local" 11) pub nil nil)
+    (expect-scan! "ELF64 STV_HIDDEN" (elf64-scan (mk-elf pub (list "other" 2)) "hid" 11) pub nil nil)
+    (expect-scan! "ELF64 STV_INTERNAL" (elf64-scan (mk-elf pub (list "other" 1)) "int" 11) pub nil nil)
+    (expect-scan! "ELF64 keeps '_'" (elf64-scan (mk-elf (cat "_" pub) nil) "us" 11) pub nil nil)
+    ;; Leaks: exported, hidden-but-listed and unresolved c8b_*; hidden .symtab leaves are fine, public ones are not.
+    (expect-scan! "ELF64 leak" (elf64-scan (mk-elf lk nil) "leak" 11) lk t t)
+    (expect-scan! "ELF64 hidden leak" (elf64-scan (mk-elf lk (list "other" 2)) "hleak" 11) lk nil t)
+    (expect-scan! "ELF64 unresolved leak" (elf64-scan (mk-elf lk (list "shndx" 0)) "uleak" 11) lk nil t)
+    (expect-scan! "ELF64 .symtab hidden" (elf64-scan (mk-elf lk (list "symty" 2 "other" 2)) "st" 2) lk nil nil)
+    (expect-scan! "ELF64 .symtab public" (elf64-scan (mk-elf lk (list "symty" 2)) "stp" 2) lk t t)
+    (elf-neg! "sh_entsize 48 hiding a 24-byte slot" "sh_entsize == 24" (list "ent" 48 "symsz" 96 "pad" 48))
+    (elf-neg! "sh_entsize 0" "sh_entsize == 24" (list "ent" 0))
+    (elf-neg! "misaligned sh_size" "sh_size % 24" (list "pad" 1))
+    (elf-neg! "empty .dynsym" "sh_size % 24" (list "symsz" 0))
+    (elf-neg! "OOB .dynsym" "OOB" (list "symsz" 24000))
+    (elf-neg! "duplicate SHT_DYNSYM" "duplicate" (list "dup" 1))
+    (elf-neg! "missing SHT_DYNSYM" "missing symbol table" (list "symty" 2))
+    (elf-neg! "ET_REL" "e_type" (list "etype" 1))
+    (elf-neg! "SHT_NOBITS .dynstr" "SHT_STRTAB" (list "strty" 8))
+    (elf-neg! ".dynstr link OOB" "SHT_STRTAB" (list "link" 9))
+    (elf-neg! "unterminated .dynstr" "strtab" (list "strcut" 1))
+    (must-fail! "ELF64 bad magic" "bad ident" (lambda () -> ExportScan (elf64-scan (zb 128) "magic" 11)))
+    (must-fail! "ELF64 truncated" "section header table"
+                (lambda () -> ExportScan (let ((e (mk-elf "ok" nil))) (elf64-scan (sub e 0 (fx- (len e) 8)) "trunc" 11))))
+    t))
+
+(def- run-macho-controls! () -> bool !try
+  (let* ((pub "alien_ml_rt_session_create") (upub (cat "_" pub)) (lk "_c8b_tts_classify_verb")
+         (reg (bs '(0 0)))
+         (tr (lambda ((payload str)) -> str (mk-trie "_ok" payload)))
+         (ok-tr (mk-trie "_ok" reg))
+         (rx (bytes-concat (list (bs '(8 1)) "_x" (bytes-byte 0))))
+         (pay! (lambda ((tag str) (payload str)) -> bool
+                 (expect-scan! (cat "Mach-O64 " tag) (macho64-scan (mk-macho "_ok" (mk-trie "_ok" payload) nil) tag) "ok" t nil))))
+    ;; Positive: MH_DYLIB via trie, MH_EXECUTE with and without a trie, zero LC_DYLD_INFO_ONLY, every terminal kind.
+    (expect-scan! "Mach-O64 dylib" (macho64-scan (mk-macho upub (mk-trie upub reg) nil) "dylib") pub t nil)
+    (expect-scan! "Mach-O64 MH_EXECUTE" (macho64-scan (mk-macho upub (mk-trie upub reg) (list "ftype" 2)) "exe") pub t nil)
+    (expect-scan! "Mach-O64 trie-less MH_EXECUTE"
+                  (macho64-scan (mk-macho upub "" (list "ftype" 2 "triecmd" 0)) "exe0") pub t nil)
+    (expect-scan! "Mach-O64 zero LC_DYLD_INFO" (macho64-scan (mk-macho upub (mk-trie upub reg) (list "info" 2)) "info0") pub t nil)
+    (pay! "REGULAR" reg)
+    (pay! "THREAD_LOCAL" (bs '(1 5)))
+    (pay! "ABSOLUTE" (bs '(2 5)))
+    (pay! "WEAK_DEFINITION" (bs '(4 5)))
+    (pay! "REEXPORT" rx)
+    (pay! "STUB_AND_RESOLVER" (bs '(16 5 6)))
+    ;; A symtab-only name is no export evidence for a dylib; a hidden (N_PEXT) leaf is not a leak.
+    (expect-scan! "Mach-O64 symtab-only" (macho64-scan (mk-macho upub ok-tr nil) "symonly") pub nil nil)
+    (expect-scan! "Mach-O64 N_PEXT leaf" (macho64-scan (mk-macho lk ok-tr (list "ntype" 31)) "pext") "c8b_tts_classify_verb" nil nil)
+    ;; Leaks through the trie alone, the symtab alone, an unresolved import, and an executable.
+    (expect-scan! "Mach-O64 trie leak" (macho64-scan (mk-macho "_ok" (mk-trie lk reg) nil) "tleak") "c8b_tts_classify_verb" t t)
+    (expect-scan! "Mach-O64 symtab leak" (macho64-scan (mk-macho lk ok-tr nil) "sleak") "ok" t t)
+    (expect-scan! "Mach-O64 unresolved leak" (macho64-scan (mk-macho lk ok-tr (list "ntype" 1)) "uleak") "ok" t t)
+    (expect-scan! "Mach-O64 exe leak"
+                  (macho64-scan (mk-macho lk "" (list "ftype" 2 "triecmd" 0)) "eleak") "c8b_tts_classify_verb" t t)
+    ;; Shared DAG nodes are legal (2^3 paths); a 2^20-path DAG bomb hits the visit cap.
+    (chk! "Mach-O64 shared DAG nodes accepted"
+          (fx= (len (exportscan-exports (macho64-scan (mk-macho "_ok" (mk-dag 0 3) nil) "dag"))) 8))
+    (mac-neg! "DAG bomb" "cap exceeded" (mk-dag 0 20) nil)
+    (mac-neg! "cycle" "cycle" (bytes-concat (list (bs '(0 1)) "a" (bs '(0 0)))) nil)
+    (mac-neg! "MH_OBJECT" "not MH_EXECUTE" ok-tr (list "ftype" 1))
+    (mac-neg! "trie-less MH_DYLIB" "without an export trie" "" (list "triecmd" 0))
+    (mac-neg! "missing LC_SYMTAB" "missing LC_SYMTAB" ok-tr (list "symtab" 0))
+    (mac-neg! "duplicate LC_SYMTAB" "duplicate LC_SYMTAB" ok-tr (list "dupsym" 1))
+    (mac-neg! "zero-length trie" "empty or OOB" ok-tr (list "triesz" 0))
+    (mac-neg! "OOB trie" "empty or OOB" ok-tr (list "trieoff" 99999))
+    (mac-neg! "trie inside load commands" "empty or OOB" ok-tr (list "trieoff" 40))
+    (mac-neg! "duplicate trie" "duplicate export trie" ok-tr (list "info" 1))
+    (mac-neg! "ncmds too small" "span mismatch" ok-tr (list "ncmds" -1))
+    (mac-neg! "ncmds too large" "truncated load command" ok-tr (list "ncmds" 1))
+    (mac-neg! "sizeofcmds past EOF" "bad ncmds" ok-tr (list "szcmds" 99999))
+    (mac-neg! "cmdsize 0" "invalid cmdsize" ok-tr (list "csz" 0))
+    (mac-neg! "cmdsize misaligned" "invalid cmdsize" ok-tr (list "csz" 12))
+    (mac-neg! "nsyms OOB" "LC_SYMTAB OOB" ok-tr (list "nsyms" 999))
+    (mac-neg! "n_strx OOB" "strtab/index" ok-tr (list "strx" 999))
+    (mac-neg! "n_strx OOB on a stab" "strtab/index" ok-tr (list "strx" 999 "ntype" 36))
+    (mac-neg! "unterminated string table" "strtab/index" ok-tr (list "strcut" 1))
+    (mac-neg! "unknown terminal kind" "unknown terminal flags" (tr (bs '(3 0))) nil)
+    (mac-neg! "unknown terminal flag" "unknown terminal flags" (tr (bs '(32 0))) nil)
+    (mac-neg! "REEXPORT with resolver" "unknown terminal flags" (tr (bs '(24 0))) nil)
+    (mac-neg! "REEXPORT without a name" "bad REEXPORT" (tr (bs '(8 1))) nil)
+    (mac-neg! "REEXPORT trailing bytes" "bad REEXPORT" (tr (cat rx (bytes-byte 7))) nil)
+    (mac-neg! "terminal trailing byte" "consumed exactly" (tr (bs '(0 0 0))) nil)
+    (mac-neg! "terminal missing address" "truncated ULEB128" (tr (bs '(0))) nil)
+    (mac-neg! "resolver missing" "truncated ULEB128" (tr (bs '(16 5))) nil)
+    (mac-neg! "terminal size OOB" "payload OOB" (bs '(120 0 0)) nil)
+    (mac-neg! "unnamed export" "unnamed export" (bs '(2 0 0 0)) nil)
+    (mac-neg! "child offset OOB" "child offset OOB" (bytes-concat (list (bs '(0 1)) "a" (bs '(0 99)))) nil)
+    (mac-neg! "unterminated edge" "unterminated edge" (bytes-concat (list (bs '(0 1)) "abc")) nil)
+    (mac-neg! "ULEB128 2^60" "60-bit overflow" (bs '(128 128 128 128 128 128 128 128 16 0)) nil)
+    (mac-neg! "ULEB128 continued past shift 56" "60-bit overflow" (bs '(128 128 128 128 128 128 128 128 129 0)) nil)
+    t))
+
+;; Runs synthetic positive + negative controls for BOTH ELF64 and Mach-O64 auditors.
+(def- run-synth-binary-auditor-controls! () -> bool (!io !try)
+  (run-elf-controls!)
+  (run-macho-controls!)
+  (print "[OK] Gate 2a: Pure-Alien ELF64 + Mach-O64 (MH_EXECUTE, MH_DYLIB) auditors passed all synthetic controls")
+  t)
+
+;; Returns max mtime among file paths in xs.
+(def- max-mtime ((xs (list str)) (cur i64)) -> i64 !fs-ro
+  (if (null xs) cur
+    (let* ((st (sys-stat (car xs)))
+           (mt (if (pairp st) (nth 1 st) 0)))
+      (max-mtime (cdr xs) (if (fx> mt cur) mt cur)))))
+
+;; Loader-visible exports and leaks of a linked image in either format.
+(def- scan-image ((b str) (path str)) -> ExportScan
+  (if (and (fx>= (len b) 4) (fx= (rd-u32 b 0) 4277009103)) (macho64-scan b path) (elf64-scan b path 11)))
+
+;; Audits one built artifact independently: freshness, zero c8b_* leaks, and a defined public want-sym. An ELF
+;; executable exports nothing by design, so its positive evidence is a defined global main in .symtab.
+(def- audit-built-artifact! ((path str) (want-sym str) (src-mt i64)) -> bool (!io !fs-ro)
+  (if (not (sh/file-p path))
+    (progn (print (cat "[SKIP] Artifact absent (clean checkout): " path)) t)
+    (let* ((st (sys-stat path))
+           (mt (if (pairp st) (nth 1 st) 0))
+           (b (read-file path))
+           (sc (scan-image b path))
+           (elf-exe (and (equal want-sym "main") (fx= (byte b 0) 127)))
+           (ev (if elf-exe (elf64-scan b path 2) sc)))
+      (chk! (cat path " is stale relative to C8B leaf sources (rebuild make ml-runtime)") (fx>= mt src-mt))
+      (chk! (cat path " leaked internal c8b_* symbols: " (str (exportscan-leaks sc))) (null (exportscan-leaks sc)))
+      (chk! (cat path " exposes public c8b_* symbols: " (str (exportscan-leaks ev))) (null (exportscan-leaks ev)))
+      (chk! (cat path " positive control missing " want-sym) (has-sym-p (exportscan-exports ev) want-sym))
+      (print (cat "[OK] Artifact fresh, 0 c8b_* leaks, defines " want-sym ": " path))
+      t)))
+
+;; Compiles a fresh temp shared library linking all 3 C8B leaf objects + 1 public symbol to prove
+;; zero c8b_* dynamic leaks even on a clean checkout.
+(def- audit-fresh-shlib-probe! ((cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((darwin (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin"))
+         (csrc (sh/path-join tmp "c8b_shlib_probe.c"))
+         (so (sh/path-join tmp (if darwin "libc8b_probe.dylib" "libc8b_probe.so")))
+         (_w (write-file csrc
+               (cat "#include <stdint.h>\n"
+                    "extern int64_t c8b_c1d_smem_bk(int64_t,int64_t,int64_t,int64_t);\n"
+                    "extern int64_t c8b_tts_mega_table_plan(int64_t,int64_t,int64_t);\n"
+                    "extern int64_t c8b_om_audio_pos_ninc(int64_t);\n"
+                    "__attribute__((visibility(\"default\"))) int64_t alien_probe_public(int64_t x) {\n"
+                    "  return c8b_c1d_smem_bk(0,1,1,16) + c8b_tts_mega_table_plan(4,0,8) + c8b_om_audio_pos_ninc(x);\n}\n")))
+         ;; Objects are linked directly (no --exclude-libs / -unexported_symbol): STV_HIDDEN / N_PEXT alone must hide them.
+         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" (if darwin "-dynamiclib" "-shared") csrc)
+                                  (append objs (list "-o" so))) "")))
+    (chk! (cat "fresh shlib probe build failed: " (at rc 2)) (fx= (at rc 0) 0))
+    (let ((sc (scan-image (read-file so) so)))
+      (chk! (cat "fresh shlib probe leaked " (str (exportscan-leaks sc))) (null (exportscan-leaks sc)))
+      (chk! "fresh shlib probe positive control missing alien_probe_public"
+            (has-sym-p (exportscan-exports sc) "alien_probe_public"))
+      (print "[OK] Gate 2b: Fresh shared-lib probe exports alien_probe_public and 0 c8b_* leaves")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: Fail-closed #error header checks on all 5 C8B headers
+;; ---------------------------------------------------------------------------
+
+(def- check-fc-loop! ((cc str) (tmp str) (hdrs (list str)) (i i64)) -> bool (!fs !exec)
+  (if (null hdrs) t
+    (let* ((h (car hdrs))
+           (src (sh/path-join tmp (cat "fc_" (str i) ".c")))
+           (_w (write-file src (cat "#include \"" h "\"\n")))
+           (r (sh/exec-cmd (list cc "-std=c11" "-D_GNU_SOURCE" "-fsyntax-only" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                 "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W4B_LEAVES"
+                                 "-DALIEN_ML_HAVE_W4C_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES"
+                                 "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                                 "-I." "-Iext/ml" src) "")))
+      (chk! (cat h " must fail closed without -DALIEN_ML_HAVE_C8B_LEAVES")
+            (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_C8B_LEAVES")))
+      (check-fc-loop! cc tmp (cdr hdrs) (fx+ i 1)))))
+
+(def- check-fail-closed-headers! ((cc str) (tmp str)) -> bool (!io !fs !exec)
+  (check-fc-loop! cc tmp (list "ext/ml/rt_cuda_conv1d_direct.h" "ext/ml/rt_cuda_tts.h" "ext/ml/rt_cuda_whisper.h"
+                               "ext/ml/rt_cuda_omni.h" "ext/ml/rt_cuda_omni_talker.h") 0)
+  (print "[OK] Gate 3: All 5 C8B headers fail closed with #error on PTX builds without -DALIEN_ML_HAVE_C8B_LEAVES")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: Differential C11 + trapping-UBSan oracle across all 27/27 leaves
+;; ---------------------------------------------------------------------------
+
+;; Resolves a compiler name (absolute / relative path or bare PATH name) to an executable, or nil.
+(def- cc-path ((nm str)) -> (? str) (!fs-ro !exec)
+  (if (s/contains nm "/") (if (sh/exec-p nm) nm nil) (sh/which nm)))
+
+;; Compiles and runs a one-line main body; returns the exit code (128 + signal when killed), or -1 if the build failed.
+(def- cc-run-main ((cc str) (tmp str) (flags (list str)) (body str)) -> i64 (!fs !exec)
+  (let* ((src (sh/path-join tmp "ub_probe.c")) (exe (sh/path-join tmp "ub_probe"))
+         (_w (write-file src (cat "#include <limits.h>\nint main(void) { " body " }\n")))
+         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O1") (append flags (list src "-o" exe))) "")))
+    (if (fx= (at rc 0) 0) (at (sh/exec-cmd (list exe) "") 0) -1)))
+
+;; True iff flags give a runtime-free trapping UBSan: clean code exits 0, and deliberate signed overflow and an
+;; oversized shift both die by SIGILL (132) or SIGTRAP (133) rather than by any other nonzero exit.
+(def- traps-ub-p ((cc str) (tmp str) (flags (list str))) -> bool (!fs !exec)
+  (let ((trap-p (lambda ((body str)) -> bool
+                  (let ((rc (cc-run-main cc tmp flags body))) (or (fx= rc 132) (fx= rc 133))))))
+    (and (fx= (cc-run-main cc tmp flags "volatile int x = 1; return x - 1;") 0)
+         (trap-p "volatile int x = INT_MAX; volatile int y = x + 1; (void)y; return 0;")
+         (trap-p "volatile int x = 40; volatile int y = 1 << x; (void)y; return 0;"))))
+
+;; First (cc . flags) among candidate compilers whose trapping UBSan needs no sanitizer runtime library.
+(def- probe-ubsan-ccs ((ccs (list str)) (tmp str)) -> (? (pair str (list str))) (!fs-ro !fs !exec)
+  (if (null ccs) nil
+    (let ((cc (cc-path (car ccs)))
+          (f1 (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+          (f2 (list "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error")))
+      (cond
+        ((null cc) (probe-ubsan-ccs (cdr ccs) tmp))
+        ((traps-ub-p (str cc) tmp f1) (cons (str cc) f1))
+        ((traps-ub-p (str cc) tmp f2) (cons (str cc) f2))
+        (t (probe-ubsan-ccs (cdr ccs) tmp))))))
+
+;; Resolves trapping UBSan. An explicit C8B_TEST_CC is used exclusively and fails closed when missing or unable to trap.
+(def- resolve-trapping-ubsan! ((tmp str)) -> (pair str (list str)) (!io !fs-ro !fs !exec)
+  (let* ((ov (sh/getenv-or "C8B_TEST_CC" ""))
+         (ub (probe-ubsan-ccs (if (fx> (len ov) 0) (list ov) (list "clang" "gcc" "cc")) tmp)))
+    (if (null ub)
+      (error (cat "m18_c8b_audio_omni_tts_fs_test FAIL: no runtime-free trapping UBSan from "
+                  (if (fx> (len ov) 0) (cat "explicit C8B_TEST_CC=" ov) "clang, gcc or cc")))
+      (progn
+        (chk! "unsanitized build must not trap (probe control)"
+              (fx= (cc-run-main (car ub) tmp nil "volatile unsigned x = 1; volatile unsigned y = x << 3; return y == 8 ? 0 : 1;") 0))
+        (print (cat "[OK] Gate 4a: runtime-free trapping UBSan verified by SIGILL/SIGTRAP: " (car ub) " " (string-join (cdr ub) " ")))
+        ub))))
+
+;; Generates the complete C11 differential oracle covering ALL 27/27 C8B leaves.
+(def- diff-oracle-src () -> str
+  (string-join
+    (list
+      "#include <assert.h>"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      ""
+      "typedef struct { int64_t dev_ptr, numel, nbytes, dtype, present, slot_id; } Slot;"
+      "typedef struct { int64_t T,L,Ci,N,K,dil,pad,oc,epi,mode,sms,max_smem,force_tile,rsv; } C1dReq;"
+      "typedef struct { int64_t fn,gx,gy,nsplit,smem,ocv,rb,tile; } C1dPlan;"
+      ""
+      "extern int64_t c8b_c1d_classify_verb(const uint8_t *, int64_t, int64_t);"
+      "extern int64_t c8b_c1d_parse_force_tile(const uint8_t *, int64_t);"
+      "extern int64_t c8b_c1d_smem_bk(int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t c8b_c1d_pick(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_c1d_plan_conv(const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_c1d_plan_final(int64_t,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_c1d_plan_wattn(int64_t,int64_t,int64_t,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_c1d_plan_res(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
+      ""
+      "extern int64_t c8b_tts_fill_rope_table(int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_tts_fill_resample_taps(uint8_t*,int64_t);"
+      "extern int64_t c8b_tts_mega_reg_find(const uint8_t*,int64_t,int64_t,int64_t,int64_t);"
+      "extern int64_t c8b_tts_mega_table_plan(int64_t,int64_t,int64_t);"
+      "extern int64_t c8b_tts_mega_prep(const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_tts_verb_spec_by_id(int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_tts_pack_args(const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_tts_classify_verb(const uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
+      ""
+      "extern int64_t c8b_wh_fill_mel_tables(uint8_t*,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_wh_decode_wav_pcm(const uint8_t*,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_wh_classify_verb(const uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_om_decode_wav_pcm(const uint8_t*,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_om_fill_mel_filters(int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_om_audio_pos_ninc(int64_t);"
+      "extern int64_t c8b_om_classify_verb(const uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_om_check_moe_expert(const uint8_t*,int64_t,int64_t,int64_t,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_om_plan_w4_tensors(const uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t c8b_ot_check_floats(int64_t,int64_t,int64_t,int64_t);"
+      "extern int64_t c8b_ot_classify_verb(const uint8_t*,int64_t,int64_t,uint8_t*,int64_t);"
+      ""
+      "static const int k_tile[4][2] = {{128,96},{128,64},{64,128},{64,64}};"
+      "static const double k_eff[4] = {1.0, 0.9, 0.85, 0.7};"
+      "static int64_t ref_smem_bk(int t, int K, int dil, int bk) {"
+      "  int64_t na = K == 1 ? 3 : 2;"
+      "  return (na * ((int64_t)k_tile[t][0] + (int64_t)(K - 1) * dil) + 3 * (int64_t)k_tile[t][1]) * 4 * bk;"
+      "}"
+      "static int ref_pick(int sms, int max_smem, int ft, int64_t T, int64_t N, int Ci, int K, int dil, int64_t ny, int64_t ws_cap, int *nsplit) {"
+      "  double slots = 2.0 * (double)(sms > 0 ? sms : 108), per_slot = 25e12 / 216.0;"
+      "  int nck = Ci / 16; int64_t max_s_ws = (ny > 0 && ws_cap > 0) ? (ws_cap / ny) : 0;"
+      "  int best = -1; double best_ns = 0.0; *nsplit = 1;"
+      "  for (int pass = 0; pass < 2 && best < 0; ++pass)"
+      "    for (int t = 0; t < 4; ++t) {"
+      "      int bm = k_tile[t][0], bn = k_tile[t][1];"
+      "      if (ft >= 0 && t != ft && ref_smem_bk(ft, K, dil, 16) <= max_smem) continue;"
+      "      if ((pass == 0 && N % bn != 0) || ref_smem_bk(t, K, dil, 16) > max_smem) continue;"
+      "      double ctas = (double)(((uint64_t)T + (uint64_t)bm - 1u) / (uint64_t)bm) * (double)(((uint64_t)N + (uint64_t)bn - 1u) / (uint64_t)bn);"
+      "      for (int s = 1; s <= (t == 0 ? 1 : 16) && s <= nck; ++s) {"
+      "        if (s > 1 && (int64_t)s > max_s_ws) break;"
+      "        double macs = (double)bm * (double)bn * (double)K * (double)Ci / (double)s;"
+      "        double ns = ceil(ctas * s / slots) * 2.0 * macs / (k_eff[t] * per_slot) * 1e9;"
+      "        if (s > 1) ns += (double)(s + 2) * (double)T * (double)N * 4.0 / 1.3e12 * 1e9 + 4000.0;"
+      "        if (best < 0 || ns < best_ns) { best = t; best_ns = ns; *nsplit = s; }"
+      "      }"
+      "    }"
+      "  return best;"
+      "}"
+      "static uint16_t ref_bf16(float x) {"
+      "  uint32_t u = 0; memcpy(&u, &x, 4);"
+      "  if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);"
+      "  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);"
+      "}"
+      "static uint32_t f32b(float x) { uint32_t u = 0; memcpy(&u, &x, 4); return u; }"
+      "static float bf32(uint32_t u) { float x = 0; memcpy(&x, &u, 4); return x; }"
+      ""
+      "/* Verb bindings transcribed from the pre-port C switches: arity, header fields, then slot tokens (s), int tokens (i),"
+      " * plan-dim indices (d), float tokens (f) and stage-1 / stage-2 kernel parameter codes (p / q). */"
+      "static const struct { char fam; const char *n; int na; const char *want; } k_gold[] = {"
+      "  {'T', \"TTS_GEMV\", 18, \"3 s0,1,3,7,8,9,10,17/i2,4,5,6,11,12,13,14,15/x255,255,16,255/f1/m1/p12,14,22,23,3,4,5,6,0,24,25,26,27,28,42,7\"},"
+      "  {'T', \"TTS_ATTN\", 22, \"4 s0,2,3,4,5,7,8,9,10,11,20/i1,6,12,13,14,15,16,17,21/x255,255,18,19/f5/m0/p0,20,1,2,3,4,21,5,6,7,8,9,22,23,24,25,26,27,42,43,10\"},"
+      "  {'T', \"TTS_SAMPLE\", 19, \"5 s0,10,15,17/i1,2,3,6,7,8,11,12,13,14,16,18/x255,5,4,9/f6/m2/p0,20,21,22,42,41,23,24,25,43,1,26,27,28,29,2,30,3\"},"
+      "  {'T', \"TTS_FRAME_EMBED\", 12, \"6 s0,1,3,5,6,8,10/i2,4,7,9,11/x255,255,255,255/f0/m0/p0,1,20,2,21,3,4,22,5,23,6\"},"
+      "  {'T', \"TTS_ADVANCE\", 3, \"7 s0,1/i2/x255,255,255,255/f0/m0/p0,1,20\"},"
+      "  {'T', \"TTS_GATHER\", 7, \"8 s0,1,3/i2,5,6,4/x255,255,255,255/f0/m3/p0,1,20,13,22\"},"
+      "  {'T', \"TTS_SILU\", 2, \"11 s0/i/x1,255,255,255/f0/m7/p0,44\"},"
+      "  {'T', \"TTS_ADD_ROWS\", 6, \"8 s1,2,0/i3,4,5/x255,255,255,255/f0/m4/p2,0,1,20,22\"},"
+      "  {'T', \"TTS_ADD_RMSNORM\", 7, \"9 s0,1,2,3/i4,5/x255,255,6,255/f1/m3/p0,1,2,3,21,42\"},"
+      "  {'T', \"TTS_SWIGLU\", 4, \"10 s0,1/i2,3/x255,255,255,255/f0/m3/p0,1,20,21\"},"
+      "  {'T', \"TTS_RVQ\", 9, \"12 s0,3,4,7/i1,2,5,6,8/x255,255,255,255/f0/m0/p11,20,1,2,22,23,3\"},"
+      "  {'T', \"TTS_IM2COL\", 9, \"13 s0,1,7,8/i2,3,4,5,6/x255,255,255,255/f0/m0/p0,1,20,21,22,23,24,2,3\"},"
+      "  {'T', \"TTS_RMSNORM_F32\", 6, \"9 s0,1,2/i3,4/x255,255,5,255/f1/m4/p0,1,2,21,42\"},"
+      "  {'T', \"TTS_ROPE_F32\", 6, \"14 s0,4,5/i1,2,3/x255,255,255,255/f0/m0/p0,20,21,22,1,2\"},"
+      "  {'T', \"TTS_CODEC_ATTN\", 6, \"15 s0,1/i2,3,4/x255,255,5,255/f1/m0/p0,1,20,21,22,42\"},"
+      "  {'T', \"TTS_SWIGLU_F32\", 4, \"10 s0,1/i2,3/x255,255,255,255/f0/m4/p0,1,20,21\"},"
+      "  {'T', \"TTS_SCALE_ADD\", 5, \"16 s0,1,2/i4/x3,255,255,255/f0/m6/p0,1,2,40,20\"},"
+      "  {'T', \"TTS_GELU\", 2, \"11 s0/i/x1,255,255,255/f0/m8/p0,40\"},"
+      "  {'T', \"TTS_DWCONV_LN\", 8, \"17 s0,1,4,5,6,7/i2,3/x255,255,255,255/f0/m0/p0,1,20,21,2,3,4,5\"},"
+      "  {'T', \"TTS_FINAL_CONV\", 8, \"18 s0,1,4,5,6,7/i2,3/x255,255,255,255/f0/m0/p0,1,20,21,2,3,4,5\"},"
+      "  {'T', \"TTS_RESAMPLE\", 5, \"19 s0,1,4/i2,3/x255,255,255,255/f0/m0/p0,1,20,21,2\"},"
+      "  {'T', \"TTS_CONV_WPREP\", 5, \"20 s0,1/i2,3,4/x255,255,255,255/f0/m5/p0,1,20,21,22\"},"
+      "  {'T', \"TTS_TCONV_WPREP\", 8, \"20 s0,1,2,3/i4,5,6,7/x255,255,255,255/f0/m4/p0,1,2,3,20,21,22,23\"},"
+      "  {'T', \"TTS_CB_NORM\", 6, \"21 s0,1,2/i3,4/x255,255,5,255/f1/m0/p0,1,2,20,21,42\"},"
+      "  {'T', \"TTS_SNAKE_PREP\", 5, \"22 s0,1,2,3/i4/x255,255,255,255/f0/m0/p0,1,2,3,20\"},"
+      "  {'T', \"TTS_COPY_COLS\", 7, \"23 s0,2/i1,3,4,5,6/x255,255,255,255/f0/m0/p11,1,21,22,23,24\"},"
+      "  {'T', \"TTS_BF16_TO_F32\", 3, \"24 s0,1/i/x2,255,255,255/f0/m6/p0,1,40\"},"
+      "  {'W', \"WHISPER_AUDIO_FRAME\", 5, \"1,2,0,3,0,0,0,0/p0,1,10,11,12\"},"
+      "  {'W', \"WHISPER_DFT_POWER\", 3, \"2,2,0,1,0,0,0,0/p0,1,17\"},"
+      "  {'W', \"WHISPER_LOG_MEL_NORM\", 5, \"3,2,0,3,0,0,0,0/p0,8,10,11,12,15\"},"
+      "  {'W', \"WHISPER_CONV1D_WPREP\", 5, \"4,2,0,3,0,0,0,0/p0,1,10,11,12\"},"
+      "  {'W', \"WHISPER_IM2COL_CONV1\", 5, \"5,2,0,3,0,0,0,0/p0,1,10,11,12\"},"
+      "  {'W', \"WHISPER_GELU_IM2COL_S2\", 5, \"6,2,0,3,0,0,0,0/p0,1,10,11,12\"},"
+      "  {'W', \"WHISPER_GELU_EXACT\", 3, \"7,2,0,1,1,0,0,0/p0,1,17\"},"
+      "  {'W', \"WHISPER_GELU_ADD_POS\", 6, \"8,3,0,3,0,0,0,0/p0,1,2,10,11,15\"},"
+      "  {'W', \"WHISPER_LAYERNORM_F16\", 10, \"9,7,38,2,0,1,1,0/p0,1,2,3,4,5,6,10,11,18\"},"
+      "  {'W', \"WHISPER_SPLIT_QKV_BHSD\", 8, \"10,4,0,4,0,0,0,0/p0,1,2,3,10,11,12,15\"},"
+      "  {'W', \"WHISPER_SPLIT_KV_BHSD\", 7, \"11,3,0,4,0,0,0,0/p0,1,2,10,11,12,15\"},"
+      "  {'W', \"WHISPER_BHSD_TO_BSD\", 6, \"12,2,0,4,0,0,0,0/p0,1,10,11,12,15\"},"
+      "  {'W', \"WHISPER_ENC_ATTN_F16\", 9, \"13,4,0,4,0,1,0,0/p0,1,2,3,15,12,18\"},"
+      "  {'W', \"WHISPER_DEC_EMBED_LN\", 13, \"14,8,0,4,0,1,1,0/p0,1,2,3,4,5,6,7,10,11,12,13,18\"},"
+      "  {'W', \"WHISPER_SELF_ATTN_DECODE\", 10, \"15,5,0,4,0,1,0,0/p0,1,2,3,4,10,11,12,18\"},"
+      "  {'W', \"WHISPER_CROSS_ATTN_DECODE\", 11, \"16,5,16,5,0,1,0,0/p0,1,2,3,4,10,11,12,14,18\"},"
+      "  {'W', \"WHISPER_F16_GEMM_SMALLM\", 8, \"17,4,4,4,0,0,0,0/p0,1,2,3,10,11,15,13\"},"
+      "  {'W', \"WHISPER_ARGMAX_STEP\", 9, \"18,4,12,5,0,0,0,0/p0,1,2,3,10,11,12,13,15,16\"},"
+      "  {'W', \"WHISPER_CAST_F16_TO_F32\", 3, \"19,2,0,1,1,0,0,0/p0,1,17\"},"
+      "  {'W', \"WHISPER_RANDN_F16\", 4, \"20,1,0,1,0,2,0,0/p0,17,10,18,19\"},"
+      "  {'W', \"WHISPER_POS_SET\", 2, \"21,1,0,1,0,0,0,0/p0,20\"},"
+      "  {'W', \"WHISPER_POS_ADVANCE\", 2, \"21,1,0,1,0,0,0,1/p0,20\"},"
+      "  {'O', \"OMNI_MEL\", 7, \"1,4,3,0,8,0,1,10,3,34/p0,10,1,2,11,12/q2,20,3\"},"
+      "  {'O', \"OMNI_AUDIO_CONV1\", 8, \"2,4,4,2,7,0,0,0,4,0/p0,10,11,12,20,1,2,3,21,22,13/q\"},"
+      "  {'O', \"OMNI_IM2COL_S2\", 7, \"3,2,5,3,8,0,0,0,2,0/p0,1,11,12,13,20,21,14/q\"},"
+      "  {'O', \"OMNI_FEAT_CF\", 6, \"4,2,4,4,8,0,0,0,2,0/p0,1,11,12,13/q\"},"
+      "  {'O', \"OMNI_AUDIO_POS\", 4, \"5,1,3,5,8,0,0,0,1,0/p0,10,11,12,30/q\"},"
+      "  {'O', \"OMNI_WIN_ATTN\", 8, \"6,4,4,6,7,1,0,0,4,0/p0,1,2,3,10,12,13,30/q\"},"
+      "  {'O', \"OMNI_MOE_GROUP\", 6, \"8,3,3,7,8,2,0,0,3,0/p0,1,2,20,11/q\"},"
+      "  {'O', \"OMNI_MOE_W4_GU\", 11, \"9,6,5,8,7,1,0,0,6,0/p0,1,2,3,4,5,11,12,14,20/q\"},"
+      "  {'O', \"OMNI_MOE_W4_DOWN\", 13, \"10,8,5,9,7,1,10,8,7,98/p0,1,2,3,4,5,6,11,12,20/q6,7,11,14\"},"
+      "  {'O', \"OMNI_VIT_POS\", 7, \"11,2,5,11,8,0,0,0,2,0/p0,1,10,11,12,13,14/q\"},"
+      "  {'K', \"OT_ATTN_DEC\", 17, \"0,0,255,0,1/s0,1,2,3,4,5,6,7,8,9,16/i10,11,12,13/d0,1,2,3/f14,15/p0,1,2,3,4,5,6,7,8,9,20,21,22,23,42,43,10\"},"
+      "  {'K', \"OT_MOE_ROUTE\", 12, \"1,1,255,0,2/s0,1,2,3,8,9,10,11/i4,5,6/d0,1,2/f7/p0,1,2,3,20,21,22,42,4,5,6,7\"},"
+      "  {'K', \"OT_MOE_DEC_GU\", 11, \"2,2,255,0,0/s0,1,2,3,4,10/i5,6,7,8,9/d0,1,2,3,4/f/p0,1,2,3,4,20,21,22,23,24,5\"},"
+      "  {'K', \"OT_MOE_DEC_DOWN\", 13, \"3,3,255,0,0/s0,1,2,3,4,5,6,12/i7,8,9,10,11/d0,1,2,3,4/f/p0,1,2,3,4,5,6,20,21,22,23,24,7\"},"
+      "  {'K', \"OT_ROUTE_ROWS\", 8, \"4,4,255,0,0/s0,4,5,6/i1,2,3,7/d0,1,2,3/f/p0,20,21,22,1,2,3,23\"},"
+      "  {'K', \"OT_MOE_GU\", 10, \"5,5,255,0,0/s0,1,2,3,4/i5,6,7,8,9/d0,1,2,3,4/f/p0,1,2,3,4,31,32,34,41\"},"
+      "  {'K', \"OT_MOE_DOWN\", 11, \"6,6,255,0,0/s0,1,2,3,4,5/i6,7,8,9,10/d0,1,2,3,4/f/p0,1,2,3,4,5,31,32,41\"},"
+      "  {'K', \"OT_MOE_COMBINE\", 8, \"7,7,255,0,0/s0,1,2,3,4/i5,6,7/d0,1,2/f/p0,1,2,3,4,21,22\"},"
+      "  {'K', \"OT_CP_INPUT\", 10, \"8,8,255,0,0/s0,1,2,4,6,9/i3,5,7,8/d0,1,2,3/f/p0,1,2,20,3,21,4,22,23,5\"},"
+      "  {'K', \"OT_FRAME_EMBED\", 14, \"9,9,255,0,0/s0,1,3,5,6,8,9,11,13/i2,4,7,10,12/d0,1,2,3,4/f/p0,1,20,2,21,3,4,22,5,6,23,7,24,8\"},"
+      "  {'K', \"OT_SAMPLE\", 17, \"10,10,5,2,3/s0,10,14,16/i1,2,6,7,8,11,12,13,15/d0,1,3,4,5,6,7,8,9/f3,4,9/p0,20,21,42,43,40,22,23,24,44,1,25,26,27,2,3\"},"
+      "  {'K', \"OT_C2W_EMBED\", 9, \"11,11,255,0,0/s0,3,6/i1,2,4,5,7,8/d0,1,2,3,4,5/f/p0,20,21,1,22,23,2,25\"},"
+      "};"
+      "static char *put_list(char *o, const char *tag, const uint8_t *b, int n) {"
+      "  o += sprintf(o, \"%s\", tag);"
+      "  for (int i = 0; i < n; ++i) o += sprintf(o, i ? \",%d\" : \"%d\", b[i]);"
+      "  return o;"
+      "}"
+      "static void test_verb_bindings(void) {"
+      "  for (size_t g = 0; g < sizeof(k_gold) / sizeof(k_gold[0]); ++g) {"
+      "    const uint8_t *v = (const uint8_t *)k_gold[g].n; const int64_t L = (int64_t)strlen(k_gold[g].n); const int na = k_gold[g].na;"
+      "    uint8_t a[64]; char got[256], *o = got; memset(a, 0xEE, sizeof(a));"
+      "    if (k_gold[g].fam == 'T') {"
+      "      assert(c8b_tts_classify_verb(v, L, na, a, 64) == a[0] && a[0] >= 6 && a[0] <= 32);"
+      "      o += sprintf(o, \"%d \", a[1]); o = put_list(o, \"s\", a + 12, a[2]); o = put_list(o, \"/i\", a + 23, a[3]);"
+      "      o = put_list(o, \"/x\", a + 4, 4); o += sprintf(o, \"/f%d/m%d\", a[8], a[9]); o = put_list(o, \"/p\", a + 35, a[10]);"
+      "      for (int i = 0; i < a[2]; ++i) assert(a[12 + i] < na);"
+      "      for (int i = 0; i < a[3]; ++i) assert(a[23 + i] < na);"
+      "    } else if (k_gold[g].fam == 'W') {"
+      "      assert(c8b_wh_classify_verb(v, L, na, a, 32) == a[0]);"
+      "      o = put_list(o, \"\", a, 8); o = put_list(o, \"/p\", a + 9, a[8]);"
+      "    } else if (k_gold[g].fam == 'O') {"
+      "      assert(c8b_om_classify_verb(v, L, na + 3, a, 32) > 0);"
+      "      o = put_list(o, \"\", a, 6); o = put_list(o, \",\", a + 8, 4); o = put_list(o, \"/p\", a + 12, a[6]); o = put_list(o, \"/q\", a + 24, a[7]);"
+      "    } else {"
+      "      assert(c8b_ot_classify_verb(v, L, na, a, 64) == a[0] + 1);"
+      "      o += sprintf(o, \"%d,%d,%d,%d,%d\", a[0], a[1], a[4], a[5], a[7]); o = put_list(o, \"/s\", a + 10, a[2]);"
+      "      o = put_list(o, \"/i\", a + 21, a[3]); o = put_list(o, \"/d\", a + 30, a[3]); o = put_list(o, \"/f\", a + 39, a[6]); o = put_list(o, \"/p\", a + 42, a[8]);"
+      "    }"
+      "    if (strcmp(got, k_gold[g].want) != 0) { fprintf(stderr, \"%s: got %s want %s\\n\", k_gold[g].n, got, k_gold[g].want); exit(1); }"
+      "  }"
+      "}"
+      ""
+      "static void test_conv1d(void) {"
+      "  assert(c8b_c1d_classify_verb((const uint8_t*)\"C1D_PREPARE\", 11, 0) == 1);"
+      "  assert(c8b_c1d_classify_verb((const uint8_t*)\"C1D_PREPARE\", 11, 1) == -1);"
+      "  assert(c8b_c1d_classify_verb((const uint8_t*)\"C1D_CONV\", 8, 22) == 2);"
+      "  assert(c8b_c1d_classify_verb((const uint8_t*)\"C1D_CONV\", 8, 21) == -2);"
+      "  assert(c8b_c1d_classify_verb((const uint8_t*)\"C1D_RES\", 7, 16) == 3);"
+      "  assert(c8b_c1d_classify_verb((const uint8_t*)\"C1D_WATTN\", 9, 6) == 4);"
+      "  assert(c8b_c1d_classify_verb((const uint8_t*)\"C1D_FINAL\", 9, 6) == 5);"
+      "  assert(c8b_c1d_classify_verb((const uint8_t*)\"C1D_NOPE\", 8, 0) == 0);"
+      "  assert(c8b_c1d_classify_verb((const uint8_t*)\"OTHER\", 5, 0) == 0);"
+      "  assert(c8b_c1d_parse_force_tile((const uint8_t*)\"0\", 1) == 0);"
+      "  assert(c8b_c1d_parse_force_tile((const uint8_t*)\"3\", 1) == 3);"
+      "  assert(c8b_c1d_parse_force_tile((const uint8_t*)\"4\", 1) == -1);"
+      "  assert(c8b_c1d_parse_force_tile((const uint8_t*)\"01\", 2) == -1);"
+      "  for (int t = 0; t < 4; ++t) for (int K = 1; K <= 7; K += 3) for (int d = 1; d <= 9; d += 4)"
+      "    assert(c8b_c1d_smem_bk(t, K, d, 16) == ref_smem_bk(t, K, d, 16));"
+      "  assert(c8b_c1d_smem_bk(4, 1, 1, 16) == -1 && c8b_c1d_smem_bk(0, 0, 1, 16) == -1);"
+      "  /* Differential c8b_c1d_pick across 240 shapes, sms, force_tile, ws_cap. */"
+      "  const int Ts[] = {1, 64, 129, 512, 4096}, Ns[] = {8, 64, 96, 128, 192, 384};"
+      "  const int Cis[] = {16, 64, 256, 512}, Ks[] = {1, 3, 7}, dils[] = {1, 3, 9};"
+      "  for (int it = 0; it < 5; ++it) for (int in = 0; in < 6; ++in) for (int ic = 0; ic < 4; ++ic)"
+      "    for (int ik = 0; ik < 3; ++ik) for (int id = 0; id < 3; ++id) {"
+      "      int T = Ts[it], N = Ns[in], Ci = Cis[ic], K = Ks[ik], dil = dils[id];"
+      "      int64_t ny = (int64_t)T * N; int64_t ws = (it & 1) ? ny * 16 : 0;"
+      "      int ft = (ik == 2 && id == 0) ? 1 : -1; int rs = 0; int64_t out[2] = {0, 0};"
+      "      int rt = ref_pick(108, 163840, ft, T, N, Ci, K, dil, ny, ws, &rs);"
+      "      int64_t gt = c8b_c1d_pick(108, 163840, ft, T, N, Ci, K, dil, ny, ws, (uint8_t*)out, 16);"
+      "      assert(gt == rt && out[0] == rt && out[1] == rs);"
+      "    }"
+      "  /* c8b_c1d_plan_conv: valid plans, in-place residual, and every reachable error code in base precedence order. */"
+      "  Slot sl[12]; memset(sl, 0, sizeof(sl));"
+      "  for (int i = 0; i < 12; ++i) { sl[i].dev_ptr = 0x10000000LL + (int64_t)i * 0x1000000LL; sl[i].numel = 1000000; sl[i].nbytes = 4000000; sl[i].dtype = 0; sl[i].present = 1; sl[i].slot_id = i + 1; }"
+      "  C1dReq req = {256, 256, 64, 192, 3, 1, 2, 64, 1, 3, 108, 163840, -1, 0}; C1dPlan pl = {0};"
+      "  assert(c8b_c1d_plan_conv((const uint8_t*)&req, sizeof(req), (const uint8_t*)sl, sizeof(sl), (uint8_t*)&pl, sizeof(pl)) == 0);"
+      "  { int rs = 0, rt = ref_pick(108, 163840, -1, 256, 192, 64, 3, 1, 256*192, 1000000, &rs);"
+      "    assert(pl.tile == rt && pl.nsplit == rs && pl.gx == (256 + k_tile[rt][0] - 1) / k_tile[rt][0] && pl.gy == (192 + k_tile[rt][1] - 1) / k_tile[rt][1] && pl.ocv == 64); }"
+      "  sl[11].present = 0; req.force_tile = 0;"
+      "  assert(c8b_c1d_plan_conv((const uint8_t*)&req, sizeof(req), (const uint8_t*)sl, sizeof(sl), (uint8_t*)&pl, sizeof(pl)) == 0);"
+      "  assert(pl.fn == 8 && pl.nsplit == 1 && pl.gx == 2 && pl.gy == 2 && pl.ocv == 64);"
+      "  sl[11].present = 1; req.force_tile = -1;"
+      "  /* In-place res == y allowed, partial overlap rejected (-12). */"
+      "  sl[10].present = 0; sl[3] = sl[9];"
+      "  assert(c8b_c1d_plan_conv((const uint8_t*)&req, sizeof(req), (const uint8_t*)sl, sizeof(sl), (uint8_t*)&pl, sizeof(pl)) == 0);"
+      "  sl[3].dev_ptr += 4;"
+      "  assert(c8b_c1d_plan_conv((const uint8_t*)&req, sizeof(req), (const uint8_t*)sl, sizeof(sl), (uint8_t*)&pl, sizeof(pl)) == -12);"
+      "  sl[3].dev_ptr = 0x13000000LL; sl[5].present = 0;"
+      "  assert(c8b_c1d_plan_conv((const uint8_t*)&req, sizeof(req), (const uint8_t*)sl, sizeof(sl), (uint8_t*)&pl, sizeof(pl)) == -4);"
+      "  sl[5].present = 1; sl[10].present = 1; sl[7].present = 0; sl[8].present = 0;"
+      "  assert(c8b_c1d_plan_conv((const uint8_t*)&req, sizeof(req), (const uint8_t*)sl, sizeof(sl), (uint8_t*)&pl, sizeof(pl)) == -7);"
+      "  /* Each step repairs exactly the previous failure, so later checks never outrank earlier ones. */"
+      "  {"
+      "    Slot q[12]; memset(q, 0, sizeof(q)); C1dReq r = {256, 256, 64, 192, 3, 1, 99, 63, 1, 3, 108, 64, -1, 0}; C1dPlan p;"
+      "#define PC() c8b_c1d_plan_conv((const uint8_t*)&r, sizeof(r), (const uint8_t*)q, sizeof(q), (uint8_t*)&p, sizeof(p))"
+      "#define ON(i) (q[i].present = 1, q[i].numel = 1000000, q[i].nbytes = 4000000, q[i].dev_ptr = 0x10000000LL + (i) * 0x1000000LL)"
+      "    assert(PC() == -1); r.pad = 2; assert(PC() == -3); ON(0); ON(1); ON(9); ON(5); ON(4); ON(10); assert(PC() == -4); ON(6); ON(7);"
+      "    assert(PC() == -5); ON(8); assert(PC() == -6); q[7].present = q[8].present = 0; r.oc = 64; assert(PC() == -7); ON(7); ON(8); assert(PC() == -8);"
+      "    ON(3); q[9].dev_ptr = q[0].dev_ptr; assert(PC() == -9); ON(9); q[10].dev_ptr = q[9].dev_ptr; assert(PC() == -10); ON(10);"
+      "    ON(11); q[11].dev_ptr = q[3].dev_ptr; assert(PC() == -11); ON(11); q[3].dev_ptr = q[9].dev_ptr + 4; assert(PC() == -12); ON(3);"
+      "    assert(PC() == -13); r.max_smem = 163840; assert(PC() == 0);"
+      "#undef PC"
+      "#undef ON"
+      "  }"
+      "  /* c8b_c1d_plan_final, c8b_c1d_plan_wattn, c8b_c1d_plan_res */"
+      "  int64_t gx = 0, rout[2] = {0, 0};"
+      "  assert(c8b_c1d_plan_final(100, 64, (const uint8_t*)sl, 4*48, (uint8_t*)&gx, 8) == 0 && gx == 13);"
+      "  assert(c8b_c1d_plan_final(0, 64, (const uint8_t*)sl, 4*48, (uint8_t*)&gx, 8) == -1);"
+      "  assert(c8b_c1d_plan_wattn(32, 4, 16, f32b(0.125f), (const uint8_t*)sl, 2*48, (uint8_t*)&gx, 8) == 0 && gx == 32);"
+      "  assert(c8b_c1d_plan_wattn(32, 4, 16, f32b(0.0f), (const uint8_t*)sl, 2*48, (uint8_t*)&gx, 8) == -1);"
+      "  assert(c8b_c1d_plan_wattn(32, 4, 16, f32b(NAN), (const uint8_t*)sl, 2*48, (uint8_t*)&gx, 8) == -1);"
+      "  assert(c8b_c1d_plan_res(129, 96, 7, 3, 18, 163840, (const uint8_t*)sl, 11*48, (uint8_t*)rout, 16) == -3);"
+      "  sl[7].present = 1; sl[8].present = 1; sl[9].present = 1; sl[10].present = 1;"
+      "  assert(c8b_c1d_plan_res(129, 96, 7, 3, 18, 163840, (const uint8_t*)sl, 11*48, (uint8_t*)rout, 16) == 0 && rout[0] == 3);"
+      "  assert(c8b_c1d_plan_res(129, 96, 7, 3, 18, 1024, (const uint8_t*)sl, 11*48, (uint8_t*)rout, 16) == -6);"
+      "}"
+      ""
+      "static void test_tts(void) {"
+      "  /* Differential RoPE f32 + bf16 tables vs libm pow/cos/sin. */"
+      "  enum { MP = 128, HF = 64 };"
+      "  float gc[MP*HF], gs[MP*HF]; uint16_t bc[MP*HF], bs[MP*HF];"
+      "  assert(c8b_tts_fill_rope_table(MP, HF, f32b(1000000.0f), 0, (uint8_t*)gc, sizeof(gc), (uint8_t*)gs, sizeof(gs)) == 0);"
+      "  assert(c8b_tts_fill_rope_table(MP, HF, f32b(1000000.0f), 1, (uint8_t*)bc, sizeof(bc), (uint8_t*)bs, sizeof(bs)) == 0);"
+      "  for (int f = 0; f < HF; ++f) {"
+      "    float inv = (float)(1.0 / pow(1000000.0, (double)(2 * f) / (double)(2 * HF)));"
+      "    for (int p = 0; p < MP; ++p) {"
+      "      float ang = inv * (float)p, rc = (float)cos((double)ang), rs = (float)sin((double)ang);"
+      "      assert(fabsf(gc[p*HF+f] - rc) <= 2e-6f && fabsf(gs[p*HF+f] - rs) <= 2e-6f);"
+      "      assert(bc[p*HF+f] == ref_bf16(gc[p*HF+f]) && bs[p*HF+f] == ref_bf16(gs[p*HF+f]));"
+      "    }"
+      "  }"
+      "  assert(c8b_tts_fill_rope_table(0, HF, f32b(10000.0f), 0, (uint8_t*)gc, sizeof(gc), (uint8_t*)gs, sizeof(gs)) == -1);"
+      "  /* Differential 128-tap 24k->16k windowed-sinc resample taps vs libm. */"
+      "  float taps[128]; assert(c8b_tts_fill_resample_taps((uint8_t*)taps, sizeof(taps)) == 0);"
+      "  const double pi = 3.14159265358979323846, fc = 7600.0 / 24000.0;"
+      "  for (int ph = 0; ph < 2; ++ph) {"
+      "    double sum = 0.0, tmp[64];"
+      "    for (int i = 0; i < 64; ++i) {"
+      "      double dt = 0.5 * ph + 31.0 - (double)i, arg = 2.0 * pi * fc * dt;"
+      "      double sinc = dt == 0.0 ? 1.0 : sin(arg) / arg;"
+      "      double win = fabs(dt) >= 32.0 ? 0.0 : 0.5 + 0.5 * cos(pi * dt / 32.0);"
+      "      tmp[i] = 2.0 * fc * sinc * win; sum += tmp[i];"
+      "    }"
+      "    for (int i = 0; i < 64; ++i) assert(fabsf(taps[ph*64+i] - (float)(tmp[i]/sum)) <= 1e-6f);"
+      "  }"
+      "  /* Mega registry, table plan, mega prep, pack_args, and all 35 TTS_* verbs. */"
+      "  uint64_t tabs[8] = {10, 20, 0, 0, 0, 0, 0, 0};"
+      "  assert(c8b_tts_mega_reg_find((const uint8_t*)tabs, 64, 3, 20, 0) == 1);"
+      "  assert(c8b_tts_mega_reg_find((const uint8_t*)tabs, 64, 1, 20, 1) == 9);"
+      "  assert(c8b_tts_mega_reg_find((const uint8_t*)tabs, 64, 255, 99, 1) == 10);"
+      "  assert(c8b_tts_mega_table_plan(10, 0, 8) == 8 && c8b_tts_mega_table_plan(10, 635, 640) == -1);"
+      "  int64_t md[18] = {256,256,2,2,16,256,256,2,1,16,64,4,4,0,0,1,0,42};"
+      "  float mf[5] = {0.0f, 0.0f, 1.0f, 1e-5f, 1.0f}; int64_t sp20[20] = {0};"
+      "  assert(c8b_tts_mega_prep((const uint8_t*)md, sizeof(md), (const uint8_t*)mf, sizeof(mf), 74, (uint8_t*)sp20, sizeof(sp20)) == 74 && sp20[18] == 1);"
+      "  mf[0] = -1.0f;"
+      "  assert(c8b_tts_mega_prep((const uint8_t*)md, sizeof(md), (const uint8_t*)mf, sizeof(mf), 74, (uint8_t*)sp20, sizeof(sp20)) == 74 && sp20[18] == 0);"
+      "  uint8_t vsp[64];"
+      "  static const struct { const char *n; int na; int id; } tv[] = {"
+      "    {\"TTS_PREPARE\",0,100},{\"TTS_ZERO\",1,1},{\"TTS_SET_I32\",3,2},{\"TTS_ROPE_TABLE\",6,3},"
+      "    {\"TTS_RESAMPLE_TAPS\",1,4},{\"TTS_WAV_SAVE\",4,5},{\"TTS_GEMV\",18,6},{\"TTS_ATTN\",22,7},"
+      "    {\"TTS_SAMPLE\",19,8},{\"TTS_FRAME_EMBED\",12,9},{\"TTS_ADVANCE\",3,10},{\"TTS_GATHER\",7,11},"
+      "    {\"TTS_SILU\",2,12},{\"TTS_ADD_ROWS\",6,13},{\"TTS_ADD_RMSNORM\",7,14},{\"TTS_SWIGLU\",4,15},"
+      "    {\"TTS_RVQ\",9,16},{\"TTS_IM2COL\",9,17},{\"TTS_RMSNORM_F32\",6,18},{\"TTS_ROPE_F32\",6,19},"
+      "    {\"TTS_CODEC_ATTN\",6,20},{\"TTS_SWIGLU_F32\",4,21},{\"TTS_SCALE_ADD\",5,22},{\"TTS_GELU\",2,23},"
+      "    {\"TTS_DWCONV_LN\",8,24},{\"TTS_FINAL_CONV\",8,25},{\"TTS_RESAMPLE\",5,26},{\"TTS_CONV_WPREP\",5,27},"
+      "    {\"TTS_TCONV_WPREP\",8,28},{\"TTS_CB_NORM\",6,29},{\"TTS_SNAKE_PREP\",5,30},{\"TTS_COPY_COLS\",7,31},"
+      "    {\"TTS_BF16_TO_F32\",3,32},{\"TTS_MEGA_TABLE\",5,33},{\"TTS_MEGA\",24,34}"
+      "  };"
+      "  for (size_t i = 0; i < sizeof(tv)/sizeof(tv[0]); ++i) {"
+      "    assert(c8b_tts_classify_verb((const uint8_t*)tv[i].n, (int64_t)strlen(tv[i].n), tv[i].na, vsp, 64) == tv[i].id);"
+      "    assert(c8b_tts_classify_verb((const uint8_t*)tv[i].n, (int64_t)strlen(tv[i].n), 999, vsp, 64) == -1);"
+      "  }"
+      "  for (int id = 6; id <= 32; ++id) assert(c8b_tts_verb_spec_by_id(id, vsp, 64) == 0);"
+      "  assert(c8b_tts_verb_spec_by_id(5, vsp, 64) == -1 && c8b_tts_verb_spec_by_id(33, vsp, 64) == -1);"
+      "  /* c8b_tts_pack_args: GEMV (ar_mode 1), SAMPLE (ar_mode 2), CONV_WPREP (ar_mode 5), GELU (ar_mode 8). */"
+      "  int64_t iv12[12] = {1,2,3,4,5,6,7,8,9,10,11,12}, ar18[18] = {0};"
+      "  assert(c8b_tts_verb_spec_by_id(6, vsp, 64) == 0);"
+      "  assert(c8b_tts_pack_args(vsp, 64, (const uint8_t*)iv12, 96, 0, 0, f32b(1.0f), 0, 1, (uint8_t*)ar18, 144) == 0 && ar18[0] == 3 && ar18[10] == 1);"
+      "  assert(c8b_tts_pack_args(vsp, 64, (const uint8_t*)iv12, 96, 0, 0, f32b(0.0f), 0, 1, (uint8_t*)ar18, 144) == -1);"
+      "  assert(c8b_tts_verb_spec_by_id(8, vsp, 64) == 0);"
+      "  assert(c8b_tts_pack_args(vsp, 64, (const uint8_t*)iv12, 96, 0, 42, f32b(0.0f), f32b(1.0f), 0, (uint8_t*)ar18, 144) == 0 && ar18[13] == 1);"
+      "  assert(c8b_tts_pack_args(vsp, 64, (const uint8_t*)iv12, 96, 0, 42, f32b(-0.1f), f32b(1.0f), 0, (uint8_t*)ar18, 144) == -1);"
+      "}"
+      ""
+      "static double ref_hz2mel(double f) { return f >= 1000.0 ? 15.0 + log(f / 1000.0) * (27.0 / log(6.4)) : 3.0 * f / 200.0; }"
+      "static double ref_mel2hz(double m) { return m >= 15.0 ? 1000.0 * exp(log(6.4) / 27.0 * (m - 15.0)) : 200.0 * m / 3.0; }"
+      ""
+      "static void test_audio_omni_talker(void) {"
+      "  /* 1. Whisper DFT[402*400] + Mel[128*201] differential vs libm. */"
+      "  float *dft = (float*)malloc(402u*400u*4u), *fb = (float*)malloc(128u*201u*4u); assert(dft && fb);"
+      "  assert(c8b_wh_fill_mel_tables((uint8_t*)dft, 402*400*4, (uint8_t*)fb, 128*201*4) == 0);"
+      "  const double two_pi = 6.283185307179586476925286766559;"
+      "  for (int k = 0; k < 201; ++k) for (int n = 0; n < 400; ++n) {"
+      "    double hann = 0.5 * (1.0 - cos(two_pi * n / 400.0)), ang = two_pi * k * n / 400.0;"
+      "    assert(fabsf(dft[k*400+n] - (float)(hann * cos(ang))) <= 2e-6f);"
+      "    assert(fabsf(dft[(201+k)*400+n] - (float)(-hann * sin(ang))) <= 2e-6f);"
+      "  }"
+      "  const double f_sp = 200.0/3.0, min_log_mel = 1000.0/f_sp, logstep = log(6.4)/27.0;"
+      "  double m_max = min_log_mel + log(8000.0/1000.0)/logstep, hz[130];"
+      "  for (int i = 0; i < 130; ++i) { double m = m_max * i / 129.0; hz[i] = m < min_log_mel ? f_sp*m : 1000.0*exp(logstep*(m-min_log_mel)); }"
+      "  for (int m = 0; m < 128; ++m) for (int k = 0; k < 201; ++k) {"
+      "    double ff = 8000.0*k/200.0, lo = (ff-hz[m])/(hz[m+1]-hz[m]), hi = (hz[m+2]-ff)/(hz[m+2]-hz[m+1]);"
+      "    double v = lo < hi ? lo : hi; float rv = (float)((v > 0.0 ? v : 0.0) * (2.0/(hz[m+2]-hz[m])));"
+      "    assert(fabsf(fb[m*201+k] - rv) <= 1e-6f);"
+      "  }"
+      "  free(dft); free(fb);"
+      "  /* 2. Bit-exact Whisper multi-channel PCM16/PCM32/F32 WAV decode + Omni mono WAV decode. */"
+      "  int16_t s16[4] = {-32768, 32767, 16384, -16384}; float wout[4] = {0};"
+      "  assert(c8b_wh_decode_wav_pcm((const uint8_t*)s16, sizeof(s16), 0, 4, 1, 2, 16, 2, 4, (uint8_t*)wout, sizeof(wout)) == 0);"
+      "  assert(f32b(wout[0]) == f32b((float)((-32768.0/32768.0 + 32767.0/32768.0)/2.0)) && wout[1] == 0.0f && wout[2] == 0.0f && wout[3] == 0.0f);"
+      "  float inf_s[3] = {NAN, INFINITY, -0.5f};"
+      "  assert(c8b_wh_decode_wav_pcm((const uint8_t*)inf_s, sizeof(inf_s), 0, 4, 3, 1, 32, 3, 3, (uint8_t*)wout, sizeof(wout)) == 0);"
+      "  assert(wout[0] == 0.0f && wout[1] == 0.0f && wout[2] == -0.5f);"
+      "  assert(c8b_om_decode_wav_pcm((const uint8_t*)s16, sizeof(s16), 0, 4, 1, (uint8_t*)wout, sizeof(wout)) == 0);"
+      "  assert(wout[0] == -1.0f && f32b(wout[1]) == f32b(32767.0f/32768.0f));"
+      "  assert(c8b_om_decode_wav_pcm((const uint8_t*)inf_s, sizeof(inf_s), 0, 3, 3, (uint8_t*)wout, sizeof(wout)) == 0);"
+      "  assert(wout[0] == 0.0f && wout[1] == 0.0f && wout[2] == -0.5f);"
+      "  /* 3. Omni Slaney Mel filterbank [201][128] differential vs libm + audio_pos_ninc. */"
+      "  float *ob = (float*)malloc(201u*128u*4u); assert(ob);"
+      "  assert(c8b_om_fill_mel_filters(400, 128, 16000, 8000, (uint8_t*)ob, 201*128*4) == 0);"
+      "  double m0 = ref_hz2mel(0.0), m1 = ref_hz2mel(8000.0);"
+      "  for (int i = 0; i < 130; ++i) hz[i] = ref_mel2hz(m0 + (m1 - m0) * i / 129.0);"
+      "  for (int k = 0; k < 201; ++k) for (int m = 0; m < 128; ++m) {"
+      "    double fk = 8000.0*k/200.0, dn = (fk-hz[m])/(hz[m+1]-hz[m]), up = (hz[m+2]-fk)/(hz[m+2]-hz[m+1]);"
+      "    double w = dn < up ? dn : up; float rv = (float)((w < 0.0 ? 0.0 : w) * 2.0 / (hz[m+2] - hz[m]));"
+      "    assert(fabsf(ob[k*128+m] - rv) <= 1e-6f);"
+      "  }"
+      "  free(ob);"
+      "  for (int D = 64; D <= 1280; D *= 4) {"
+      "    int64_t nb = c8b_om_audio_pos_ninc(D); float rf = (float)(-(log(10000.0) / (double)(D/2 - 1)));"
+      "    assert(nb >= 0 && fabsf(bf32((uint32_t)nb) - rf) <= 1e-7f);"
+      "  }"
+      "  assert(c8b_om_audio_pos_ninc(2) == -1);"
+      "  /* 4. Whisper 26 verbs, Omni 15 verbs + MoE/W4 tensor checks, OT 13 verbs + float checks. */"
+      "  uint8_t sp64[64];"
+      "  assert(c8b_wh_classify_verb((const uint8_t*)\"WHISPER_PREPARE\", 15, 0, sp64, 32) == 100);"
+      "  assert(c8b_wh_classify_verb((const uint8_t*)\"WHISPER_PREPARE\", 15, 1, sp64, 32) == -1);"
+      "  assert(c8b_wh_classify_verb((const uint8_t*)\"WHISPER_ZERO\", 12, 1, sp64, 32) == 101);"
+      "  assert(c8b_wh_classify_verb((const uint8_t*)\"WHISPER_ZERO\", 12, 2, sp64, 32) == -3);"
+      "  assert(c8b_wh_classify_verb((const uint8_t*)\"WHISPER_DFT_POWER\", 17, 2, sp64, 32) == -2);"
+      "  assert(c8b_wh_classify_verb((const uint8_t*)\"WHISPER_NOPE\", 12, 2, sp64, 32) == 0);"
+      "  assert(c8b_wh_classify_verb((const uint8_t*)\"WHISPER_LOG_MEL_NORM\", 20, 5, sp64, 32) == 3);"
+      "  assert(c8b_wh_classify_verb((const uint8_t*)\"WHISPER_LOG_MEL_NORM\", 20, 6, sp64, 32) == 3);"
+      "  assert(c8b_wh_classify_verb((const uint8_t*)\"WHISPER_POS_ADVANCE\", 19, 2, sp64, 32) == 21 && sp64[7] == 1);"
+      "  assert(c8b_wh_classify_verb((const uint8_t*)\"WHISPER_CROSS_ATTN_DECODE\", 25, 11, sp64, 32) == 16);"
+      "  assert(c8b_om_classify_verb((const uint8_t*)\"OMNI_PREPARE\", 12, 3, sp64, 32) == 100);"
+      "  assert(c8b_om_classify_verb((const uint8_t*)\"OMNI_LOAD_W4\", 12, 7, sp64, 32) == 104);"
+      "  assert(c8b_om_classify_verb((const uint8_t*)\"OMNI_LOAD_W4\", 12, 6, sp64, 32) == -2);"
+      "  assert(c8b_om_classify_verb((const uint8_t*)\"OMNI_NOPE\", 9, 3, sp64, 32) == -1);"
+      "  assert(c8b_om_classify_verb((const uint8_t*)\"OMNI_MOE_W4_DOWN\", 16, 16, sp64, 32) == 9 && sp64[7] == 4);"
+      "  int64_t mmeta[12] = {2,0,256,512, 2,0,256,512, 2,0,512,256}; uint64_t mw[4] = {100,200,10,20}, mo[6] = {0};"
+      "  assert(c8b_om_check_moe_expert((const uint8_t*)mmeta, 96, 256, 512, 3, (const uint8_t*)mw, 32, (uint8_t*)mo, 48) == 0);"
+      "  assert(mo[0] == 1200 && mo[1] == 120 && mo[2] == 2400 && mo[3] == 240 && mo[4] == 32768 && mo[5] == 32768);"
+      "  int64_t w4m[10] = {2,0,128,512,131072, 2,1,256,512,262144}; uint64_t w4o[3] = {0};"
+      "  assert(c8b_om_plan_w4_tensors((const uint8_t*)w4m, 80, 2, (uint8_t*)w4o, 24) == 0 && w4o[0] == 384 && w4o[1] == 512 && w4o[2] == 262144);"
+      "  w4m[8] = 256; assert(c8b_om_plan_w4_tensors((const uint8_t*)w4m, 80, 2, (uint8_t*)w4o, 24) == -1);"
+      "  assert(c8b_ot_check_floats(0, 0, 0, 0) == 1);"
+      "  assert(c8b_ot_check_floats(1, f32b(1e-5f), f32b(0.125f), 0) == 1 && c8b_ot_check_floats(1, f32b(0.0f), f32b(0.125f), 0) == 0);"
+      "  assert(c8b_ot_check_floats(3, f32b(0.95f), f32b(0.0f), f32b(1.1f)) == 1);"
+      "  assert(c8b_ot_check_floats(3, f32b(1.01f), f32b(0.0f), f32b(1.1f)) == 0);"
+      "  assert(c8b_ot_check_floats(3, f32b(NAN), f32b(0.0f), f32b(1.1f)) == 0);"
+      "  static const struct { const char *n; int na; int id; } otv[] = {"
+      "    {\"OT_PREPARE\",0,100},{\"OT_ATTN_DEC\",17,1},{\"OT_MOE_ROUTE\",12,2},{\"OT_MOE_DEC_GU\",11,3},"
+      "    {\"OT_MOE_DEC_DOWN\",13,4},{\"OT_ROUTE_ROWS\",8,5},{\"OT_MOE_GU\",10,6},{\"OT_MOE_DOWN\",11,7},"
+      "    {\"OT_MOE_COMBINE\",8,8},{\"OT_CP_INPUT\",10,9},{\"OT_FRAME_EMBED\",14,10},{\"OT_SAMPLE\",17,11},{\"OT_C2W_EMBED\",9,12}"
+      "  };"
+      "  for (size_t i = 0; i < sizeof(otv)/sizeof(otv[0]); ++i) {"
+      "    assert(c8b_ot_classify_verb((const uint8_t*)otv[i].n, (int64_t)strlen(otv[i].n), otv[i].na, sp64, 64) == otv[i].id);"
+      "    assert(c8b_ot_classify_verb((const uint8_t*)otv[i].n, (int64_t)strlen(otv[i].n), 99, sp64, 64) == -1);"
+      "  }"
+      "}"
+      ""
+      "/* Hostile C-ABI inputs whose naive byte-size arithmetic wraps to [2^63, 2^64) (umulh == 0) or overflows off + span."
+      " * Every one must return -1 instead of dying on a bounds trap. */"
+      "static void test_hostile_overflow(void) {"
+      "  const int64_t MX = INT64_MAX, MN = INT64_MIN, P61 = 1LL << 61, P62 = 1LL << 62;"
+      "  uint8_t raw[64] = {0}; float f[16]; uint8_t *o = (uint8_t *)f; const int64_t ob = (int64_t)sizeof(f);"
+      "  /* wh(raw, len, data_off, frame_bytes, fmt, nch, bps, lim, n_samples, out, olen) */"
+      "  static const int64_t wh[][9] = {"
+      "    {64, INT64_MAX, 4, 1, 1, 32, 2, 2, 64}, {64, INT64_MAX - 7, 4, 1, 1, 32, 2, 2, 64}, {64, 65, 4, 1, 1, 32, 0, 0, 64},"
+      "    {64, 0, INT64_MAX, 1, 1LL << 61, 32, 1, 1, 64}, {64, 0, INT64_MAX, 1, 1LL << 62, 16, 1, 1, 64},"
+      "    {64, 0, 1LL << 32, 1, 1, 32, 1LL << 31, 1LL << 31, 64}, {64, 0, 1LL << 62, 1, 1, 32, 2, 2, 64},"
+      "    {64, 0, 4, 1, 1, 32, 1, 1LL << 61, 64}, {64, 0, 4, 1, 1, 32, 0, (1LL << 61) + 1, 64}, {64, 0, 4, 1, 1, 32, 1, 1LL << 62, 64},"
+      "    {-1, 0, 4, 1, 1, 32, 0, 0, 64}, {64, 0, 4, 1, 1, 32, 0, 0, -1}, {64, -1, 4, 1, 1, 32, 1, 1, 64},"
+      "    {64, 0, INT64_MIN, 1, 1, 32, 1, 1, 64}, {64, 0, 4, 1, 1, 32, INT64_MIN, 1, 64}, {64, 0, 4, 1, 1, 32, 1, INT64_MIN, 64},"
+      "    {64, 0, 4, 1, INT64_MIN, 32, 1, 1, 64}"
+      "  };"
+      "  for (size_t i = 0; i < sizeof(wh) / sizeof(wh[0]); ++i)"
+      "    assert(c8b_wh_decode_wav_pcm(raw, wh[i][0], wh[i][1], wh[i][2], wh[i][3], wh[i][4], wh[i][5], wh[i][6], wh[i][7], o, wh[i][8]) == -1);"
+      "  /* om(raw, len, data_off, ns, fmt, out, olen) */"
+      "  assert(c8b_om_decode_wav_pcm(raw, 64, MX, 1, 1, o, ob) == -1 && c8b_om_decode_wav_pcm(raw, 64, MX - 3, 1, 3, o, ob) == -1);"
+      "  assert(c8b_om_decode_wav_pcm(raw, 64, 0, P62, 1, o, ob) == -1 && c8b_om_decode_wav_pcm(raw, 64, 0, P61, 3, o, ob) == -1);"
+      "  assert(c8b_om_decode_wav_pcm(raw, MX, 0, P61, 1, o, ob) == -1 && c8b_om_decode_wav_pcm(raw, 64, 0, MX, 3, o, ob) == -1);"
+      "  assert(c8b_om_decode_wav_pcm(raw, -1, 0, 1, 1, o, ob) == -1 && c8b_om_decode_wav_pcm(raw, 64, 0, 1, 1, o, -4) == -1);"
+      "  assert(c8b_om_decode_wav_pcm(raw, 64, MN, 1, 1, o, ob) == -1 && c8b_om_decode_wav_pcm(raw, 64, 62, 1, 3, o, ob) == -1);"
+      "  /* mel(n_fft, n_mels, sr, fmax, out, olen): nf * n_mels and (nf * n_mels) << 2 in [2^63, 2^64). */"
+      "  assert(c8b_om_fill_mel_filters(P62, 4, 16000, 8000, o, ob) == -1 && c8b_om_fill_mel_filters(P61, 2, 16000, 8000, o, ob) == -1);"
+      "  assert(c8b_om_fill_mel_filters(MX, 1024, 16000, 8000, o, ob) == -1 && c8b_om_fill_mel_filters(400, 128, 16000, 8000, o, -1) == -1);"
+      "  assert(c8b_om_fill_mel_filters(MX, 1, 16000, 8000, o, ob) == -1 && c8b_om_fill_mel_filters(MN, 4, 16000, 8000, o, ob) == -1);"
+      "  /* mega_table_plan(na, off, numel): na - 2 underflow and off + nh overflow. */"
+      "  const int64_t mt[][3] = {{MN, 0, MX}, {MN + 1, 0, MX}, {MX, 0, MX}, {3, MX, MX}, {642, MX - 639, MX}, {3, MN, MX}, {-5, 0, MX},"
+      "                           {2, 0, MX}, {643, 0, MX}, {3, 640, MX}, {3, 641, MX}, {642, 1, MX}, {3, 0, MN}, {3, 0, 0}};"
+      "  for (size_t i = 0; i < sizeof(mt) / sizeof(mt[0]); ++i) assert(c8b_tts_mega_table_plan(mt[i][0], mt[i][1], mt[i][2]) == -1);"
+      "  assert(c8b_tts_mega_table_plan(642, 0, 640) == 640 && c8b_tts_mega_table_plan(3, 639, 640) == 1);"
+      "  /* check_moe_expert: each of e * words[i] << 2 and both launch-count products, plus negative words. */"
+      "  for (int w = 0; w < 4; ++w) {"
+      "    static const uint64_t bad[] = {1ULL << 60, 1ULL << 61, 1ULL << 62, 1ULL << 63, UINT64_MAX, 0x2000000000000001ULL};"
+      "    const int64_t m[12] = {2,0,256,512, 2,0,256,512, 2,0,512,256};"
+      "    for (size_t b = 0; b < sizeof(bad) / sizeof(bad[0]); ++b) {"
+      "      uint64_t mw[4] = {8, 8, 8, 8}, mo[6] = {7, 7, 7, 7, 7, 7}; mw[w] = bad[b];"
+      "      assert(c8b_om_check_moe_expert((const uint8_t*)m, 96, 256, 512, 8, (const uint8_t*)mw, 32, (uint8_t*)mo, 48) == -1);"
+      "      for (int k = 0; k < 6; ++k) assert(mo[k] == 7);"
+      "    }"
+      "    uint64_t mw[4] = {8, 8, 8, 8}, mo[6]; mw[w] = 1ULL << 60;"
+      "    assert(c8b_om_check_moe_expert((const uint8_t*)m, 96, 256, 512, MX, (const uint8_t*)mw, 32, (uint8_t*)mo, 48) == -1);"
+      "    assert(c8b_om_check_moe_expert((const uint8_t*)m, 96, 256, 512, 1, (const uint8_t*)mw, 32, (uint8_t*)mo, 48) == 0);"
+      "  }"
+      "  static const int64_t dim[][2] = {{1LL << 62, 256}, {256, 1LL << 62}, {1LL << 33, 1LL << 32}, {1LL << 32, 1LL << 33}, {INT64_MAX, INT64_MAX}, {INT64_MIN, 256}};"
+      "  for (size_t i = 0; i < sizeof(dim) / sizeof(dim[0]); ++i) {"
+      "    const int64_t u = dim[i][0], d = dim[i][1], m[12] = {2,0,u,d, 2,0,u,d, 2,0,d,u}; const uint64_t mw[4] = {1, 1, 1, 1}; uint64_t mo[6];"
+      "    assert(c8b_om_check_moe_expert((const uint8_t*)m, 96, u, d, 1, (const uint8_t*)mw, 32, (uint8_t*)mo, 48) == -1);"
+      "  }"
+      "  /* pick: (K - 1) * dil and stage-row overflow leave no feasible tile. */"
+      "  int64_t out[2];"
+      "  static const int64_t kd[][2] = {{INT64_MAX, 1}, {INT64_MAX, INT64_MAX}, {2, INT64_MAX}, {1LL << 32, 1LL << 31}, {1LL << 32, 1LL << 32}, {(1LL << 62) + 1, 2}};"
+      "  for (size_t i = 0; i < sizeof(kd) / sizeof(kd[0]); ++i) {"
+      "    assert(c8b_c1d_pick(108, MX, -1, 256, 192, 64, kd[i][0], kd[i][1], 256 * 192, 0, (uint8_t*)out, 16) == -1 && out[0] == -1 && out[1] == 1);"
+      "    assert(c8b_c1d_smem_bk(0, kd[i][0], kd[i][1], 16) == -1);"
+      "  }"
+      "  assert(c8b_c1d_pick(108, 163840, -1, MN, 192, 64, 3, 1, 1, 0, (uint8_t*)out, 16) == -1);"
+      "  /* Huge T / N: wave counts above 2^52 take the ceil fast path and still match the C cost model. */"
+      "  static const int64_t huge[] = {1LL << 31, 1LL << 52, (1LL << 53) + 1, 1LL << 60, INT64_MAX};"
+      "  for (size_t a = 0; a < 5; ++a) for (size_t b = 0; b < 5; ++b) for (int sms = 1; sms <= 109; sms += 108) {"
+      "    int rs = 0; const int rt = ref_pick(sms, 163840, -1, huge[a], huge[b], 256, 3, 1, MX, MX, &rs);"
+      "    assert(c8b_c1d_pick(sms, 163840, -1, huge[a], huge[b], 256, 3, 1, MX, MX, (uint8_t*)out, 16) == rt && out[0] == rt && out[1] == rs);"
+      "  }"
+      "  /* RoPE: maxp * half * esz wraps. */"
+      "  assert(c8b_tts_fill_rope_table(P61, 1, f32b(10000.0f), 0, o, MX, o, MX) == -1 && c8b_tts_fill_rope_table(P62, 2, f32b(10000.0f), 1, o, MX, o, MX) == -1);"
+      "}"
+      ""
+      "int main(void) {"
+      "  test_verb_bindings();"
+      "  test_hostile_overflow();"
+      "  test_conv1d();"
+      "  test_tts();"
+      "  test_audio_omni_talker();"
+      "  printf(\"C8B_DIFF_UBSAN_OK\\n\");"
+      "  return 0;"
+      "}")
+    "\n"))
+
+(def- run-diff-ubsan-oracle! ((ub (pair str (list str))) (tmp str) (objs (list str))) -> bool (!io !fs !exec)
+  (let* ((csrc (sh/path-join tmp "c8b_diff_oracle.c"))
+         (exe (sh/path-join tmp "c8b_diff_oracle"))
+         (_w (write-file csrc (diff-oracle-src)))
+         (rc (sh/exec-cmd (append (list (car ub) "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                        "-Wall" "-Wextra" "-Werror")
+                                  (append (cdr ub) (append (list csrc) (append objs (list "-o" exe "-lm"))))) "")))
+    (chk! (cat "differential UBSan oracle compile failed: " (at rc 2)) (fx= (at rc 0) 0))
+    (let ((rr (sh/exec-cmd (list exe) "")))
+      (chk! (cat "differential UBSan oracle run failed (exit " (str (at rr 0)) "): " (at rr 1) (at rr 2))
+            (and (fx= (at rr 0) 0) (s/contains (at rr 1) "C8B_DIFF_UBSAN_OK")))
+      (print "[OK] Gate 4b: Differential C11 + trapping-UBSan oracle passed across all 27/27 C8B leaves")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 5: End-to-end runtime/caller integration test against alien_ml_rt.c
+;; ---------------------------------------------------------------------------
+
+;; C11 driver that includes the real daemon translation unit and calls all 5 C8B dispatchers against a fake driver.
+(def- e2e-caller-src () -> str
+  (string-join
+    (list
+      "#define main rt_daemon_main"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "#include <assert.h>"
+      "#include <sys/mman.h>"
+      "/* Fake driver: records every launch and host-to-device copy made by the real C callers. */"
+      "static struct { int n, fn; unsigned gx, gy, gz, bx, smem; uint32_t p[4]; } g_l;"
+      "static struct { int n; size_t sz[4]; uint32_t w0[4]; } g_h;"
+      "static CUresult fk_h2d(CUdeviceptr d, const void *s, size_t n) {"
+      "  (void)d; assert(g_h.n < 4); g_h.sz[g_h.n] = n; memcpy(&g_h.w0[g_h.n], s, 4); g_h.n++; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult fk_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,"
+      "                          unsigned smem, CUstream s, void **p, void **x) {"
+      "  (void)by; (void)bz; (void)s; (void)x;"
+      "  g_l.n++; g_l.fn = (int)(uintptr_t)f - 1; g_l.gx = gx; g_l.gy = gy; g_l.gz = gz; g_l.bx = bx; g_l.smem = smem;"
+      "  for (int i = 0; i < 2; ++i) memcpy(&g_l.p[i], p[i], 4);"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "static RtState *st; static char ec[64], eb[512], pl[256]; static int g_ns;"
+      "/* Allocates a CUDA slot of n elements and returns its handle token. Slot k starts at k << 24. */"
+      "static char *H(RtDtype dt, int64_t n) {"
+      "  static char tok[96][32]; const int k = ++g_ns; assert(k < 96);"
+      "  RtSlot *s = &st->slots[k]; memset(s, 0, sizeof(*s));"
+      "  s->in_use = true; s->gen = 1; s->is_cuda = true; s->dtype = dt; s->numel = n;"
+      "  s->nbytes = (size_t)n * rt_dtype_size(dt); s->alloc_bytes = s->nbytes; s->dev_ptr = (CUdeviceptr)k << 24;"
+      "  snprintf(tok[k], sizeof(tok[k]), \"%llu\", (unsigned long long)rt_make_handle(k, 1)); return tok[k];"
+      "}"
+      "static uint32_t P(int k) { return (uint32_t)k << 24; }"
+      "typedef int (*Disp)(RtState *, const char *, char **, int, char *, size_t, char *, char *, size_t);"
+      "/* Dispatches \"verb args...\" exactly like the daemon: toks = {id, EXT, verb, args...}. */"
+      "static int D(Disp d, const char *verb, char **a, int na) {"
+      "  char *t[40] = {\"1\", \"EXT\", (char *)verb}; assert(na <= 36);"
+      "  for (int i = 0; i < na; ++i) t[3 + i] = a[i];"
+      "  memset(ec, 0, sizeof(ec)); memset(eb, 0, sizeof(eb)); memset(&g_l, 0, sizeof(g_l)); memset(&g_h, 0, sizeof(g_h));"
+      "  return d(st, verb, t, 3 + na, pl, sizeof(pl), ec, eb, sizeof(eb));"
+      "}"
+      "#define C1D rt_cuda_conv1d_try_dispatch"
+      "#define TTS rt_cuda_tts_try_dispatch"
+      "#define WH rt_cuda_whisper_try_dispatch"
+      "#define OMNI rt_cuda_omni_try_dispatch"
+      "#define OT rt_cuda_omni_talker_try_dispatch"
+      "#define A(...) (char *[]){__VA_ARGS__}, (int)(sizeof((char *[]){__VA_ARGS__}) / sizeof(char *))"
+      "#define FAILS(call, code) do { if ((call) != -1 || strcmp(ec, code) != 0) { \\"
+      "  fprintf(stderr, \"line %d: want %s, got %s (%s)\\n\", __LINE__, code, ec, eb); exit(1); } } while (0)"
+      "#define OKAY(call) do { if ((call) != 1) { fprintf(stderr, \"line %d: %s (%s)\\n\", __LINE__, ec, eb); exit(1); } } while (0)"
+      ""
+      "/* CPU state: arity errors outrank a missing backend exactly where the pre-port dispatchers put them. */"
+      "static void test_cpu_precedence(void) {"
+      "  FAILS(D(C1D, \"C1D_CONV\", A(\"1\")), \"ERR_PARSE\"); FAILS(D(C1D, \"C1D_PREPARE\", NULL, 0), \"ERR_NO_CUDA\");"
+      "  FAILS(D(TTS, \"TTS_GEMV\", A(\"1\")), \"ERR_PARSE\"); FAILS(D(TTS, \"TTS_SILU\", A(\"1\", \"2\")), \"ERR_NO_CUDA\");"
+      "  FAILS(D(OMNI, \"OMNI_NOPE\", NULL, 0), \"ERR_PARSE\"); FAILS(D(OMNI, \"OMNI_LOAD_W4\", A(\"1\", \"2\", \"3\")), \"ERR_PARSE\");"
+      "  FAILS(D(OMNI, \"OMNI_LOAD_W4\", A(\"1\", \"2\", \"3\", \"n\")), \"ERR_UNSUPPORTED\");"
+      "  FAILS(D(OT, \"OT_SAMPLE\", A(\"1\")), \"ERR_PARSE\"); FAILS(D(OT, \"OT_PREPARE\", NULL, 0), \"ERR_NO_CUDA\");"
+      "  assert(D(C1D, \"C1D_NOPE\", NULL, 0) == 0 && D(TTS, \"TTS_NOPE\", NULL, 0) == 0 && D(OT, \"OT_NOPE\", NULL, 0) == 0);"
+      "  /* WHISPER_*: host verbs check arity first, kernel verbs (known or not) check the module first. */"
+      "  FAILS(D(WH, \"WHISPER_PREPARE\", A(\"x\")), \"ERR_PARSE\"); FAILS(D(WH, \"WHISPER_MEL_TABLES\", A(\"1\")), \"ERR_PARSE\");"
+      "  FAILS(D(WH, \"WHISPER_WAV_LOAD_F32\", A(\"1\")), \"ERR_PARSE\"); FAILS(D(WH, \"WHISPER_ZERO\", A(\"1\", \"2\")), \"ERR_INVALID_ARG\");"
+      "  FAILS(D(WH, \"WHISPER_ZERO\", A(\"0\")), \"ERR_INVALID_ARG\"); FAILS(D(WH, \"WHISPER_PREPARE\", NULL, 0), \"ERR_NO_CUDA\");"
+      "  FAILS(D(WH, \"WHISPER_NOPE\", NULL, 0), \"ERR_NO_CUDA\"); FAILS(D(WH, \"WHISPER_\", NULL, 0), \"ERR_NO_CUDA\");"
+      "  FAILS(D(WH, \"WHISPER_DFT_POWER\", A(\"1\")), \"ERR_NO_CUDA\"); FAILS(D(WH, \"WHISPER_DFT_POWER\", A(\"1\", \"2\", \"3\")), \"ERR_NO_CUDA\");"
+      "}"
+      "/* A verb with no NUL before an unmapped page: scanning past the longest known verb faults. */"
+      "static void test_bounded_verb_scan(void) {"
+      "  static const struct { Disp d; const char *pfx; int rc; } v[] = {{C1D, \"C1D_\", 0}, {TTS, \"TTS_\", 0}, {WH, \"WHISPER_\", 0}, {OMNI, \"OMNI_\", -1}, {OT, \"OT_\", 0}};"
+      "  const size_t pg = (size_t)sysconf(_SC_PAGESIZE);"
+      "  char *m = (char *)mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);"
+      "  assert(m != MAP_FAILED && mprotect(m + pg, pg, PROT_NONE) == 0);"
+      "  memset(m, 'A', pg);"
+      "  for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); ++i) {"
+      "    char *verb = m + pg - 32; memset(verb, 'A', 32); memcpy(verb, v[i].pfx, strlen(v[i].pfx));"
+      "    assert(D(v[i].d, verb, NULL, 0) == v[i].rc);"
+      "  }"
+      "  munmap(m, 2 * pg);"
+      "}"
+      "static void test_c1d(void) {"
+      "  enum { N = 1 << 20 };"
+      "  char *s[12]; const int b = g_ns + 1; for (int i = 0; i < 12; ++i) s[i] = H(DT_F32, N);"
+      "  st->cu.c1d_force_tile = 0;"
+      "#define CONV(ws, pad, oc) A(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], ws, \"256\", \"256\", \"64\", \"192\", \"3\", \"1\", pad, oc, \"1\", \"3\")"
+      "  OKAY(D(C1D, \"C1D_CONV\", CONV(\"0\", \"2\", \"64\")));"
+      "  assert(g_l.n == 1 && g_l.fn == RT_C1D_FN_K32 && g_l.gx == 2 && g_l.gy == 2 && g_l.gz == 1 && g_l.bx == 256 && g_l.smem == 70144u);"
+      "  assert(g_l.p[0] == P(b) && g_l.p[1] == P(b + 1));"
+      "  FAILS(D(C1D, \"C1D_CONV\", CONV(\"0\", \"3\", \"64\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"C1D_CONV: need 1<=T,L<=2^26\"));"
+      "  FAILS(D(C1D, \"C1D_CONV\", CONV(\"999999\", \"3\", \"64\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"need 1<=T,L<=2^26\"));"
+      "  FAILS(D(C1D, \"C1D_CONV\", CONV(\"999999\", \"2\", \"64\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"C1D_CONV: slot dtype/size mismatch\"));"
+      "  FAILS(D(C1D, \"C1D_CONV\", CONV(\"0\", \"2\", \"7\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"even oc dividing N\"));"
+      "  FAILS(D(C1D, \"C1D_CONV\", CONV(s[0], \"2\", \"64\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"ws aliases an operand\"));"
+      "  st->cu.c1d_max_smem = 64; FAILS(D(C1D, \"C1D_CONV\", CONV(\"0\", \"2\", \"64\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"too large for shared memory\"));"
+      "  st->cu.c1d_max_smem = 163840;"
+      "  OKAY(D(C1D, \"C1D_FINAL\", A(s[0], s[1], \"100\", \"64\", s[2], s[3]))); assert(g_l.fn == RT_C1D_FN_FINAL && g_l.gx == 13);"
+      "  FAILS(D(C1D, \"C1D_FINAL\", A(s[0], s[0], \"100\", \"64\", s[2], s[3])), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"C1D_FINAL: slot dtype/size/aliasing mismatch\"));"
+      "  OKAY(D(C1D, \"C1D_WATTN\", A(s[0], s[1], \"32\", \"4\", \"16\", \"0.125\"))); assert(g_l.fn == RT_C1D_FN_WATTN && g_l.gx == 32 && g_l.bx == 128);"
+      "  FAILS(D(C1D, \"C1D_WATTN\", A(s[0], s[1], \"32\", \"4\", \"16\", \"0\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"finite scale>0\"));"
+      "#define RES(y2, na) A(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], na, s[9], y2, \"129\", \"96\", \"7\", \"3\", \"18\")"
+      "  OKAY(D(C1D, \"C1D_RES\", RES(s[10], s[8]))); assert(g_l.fn == RT_C1D_FN_RES && g_l.gx == 3);"
+      "  FAILS(D(C1D, \"C1D_RES\", RES(s[7], s[8])), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"C1D_RES: y2 aliases x\"));"
+      "  FAILS(D(C1D, \"C1D_RES\", RES(s[10], \"0\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"na/nib together\"));"
+      "}"
+      "static void test_tts(void) {"
+      "  enum { N = 1 << 20 };"
+      "  const int b = g_ns; char *f = H(DT_F32, N), *g = H(DT_F32, N), *p = H(DT_BF16, N), *q = H(DT_BF16, N), *i = H(DT_I32, N), *j = H(DT_I32, N);"
+      "  /* All 9 device verbs with fewer than 3 slots: ds[2] is never loaded, so it must read as zero. */"
+      "  static const struct { const char *v; int fn; } k[9] = {"
+      "    {\"TTS_ADVANCE\", RT_TTS_FN_ADVANCE}, {\"TTS_SILU\", RT_TTS_FN_SILU}, {\"TTS_SWIGLU\", RT_TTS_FN_SWIGLU}, {\"TTS_CODEC_ATTN\", RT_TTS_FN_CODEC_ATTN},"
+      "    {\"TTS_SWIGLU_F32\", RT_TTS_FN_SWIGLU_F32}, {\"TTS_GELU\", RT_TTS_FN_GELU}, {\"TTS_CONV_WPREP\", RT_TTS_FN_CONV_WPREP},"
+      "    {\"TTS_COPY_COLS\", RT_TTS_FN_COPY_COLS}, {\"TTS_BF16_TO_F32\", RT_TTS_FN_BF16_TO_F32}};"
+      "  char **a[9] = {(char *[]){i, j, \"4\"}, (char *[]){p, \"1000\"}, (char *[]){p, q, \"8\", \"16\"}, (char *[]){f, g, \"32\", \"4\", \"16\", \"0.125\"},"
+      "                 (char *[]){f, g, \"8\", \"16\"}, (char *[]){f, \"1000\"}, (char *[]){f, g, \"8\", \"16\", \"3\"},"
+      "                 (char *[]){f, \"2\", g, \"4\", \"8\", \"16\", \"3\"}, (char *[]){p, f, \"1000\"}};"
+      "  static const int na[9] = {3, 2, 4, 6, 4, 2, 5, 7, 3};"
+      "  const uint32_t p0[9] = {P(b + 5), P(b + 3), P(b + 3), P(b + 1), P(b + 1), P(b + 1), P(b + 1), P(b + 1) + 8u, P(b + 3)};"
+      "  for (int c = 0; c < 9; ++c) {"
+      "    OKAY(D(TTS, k[c].v, a[c], na[c])); assert(g_l.n == 1 && g_l.fn == k[c].fn && g_l.p[0] == p0[c]);"
+      "    char *sv = a[c][0]; a[c][0] = \"999999\"; FAILS(D(TTS, k[c].v, a[c], na[c]), \"ERR_INVALID_ARG\"); assert(strstr(eb, k[c].v)); a[c][0] = sv;"
+      "  }"
+      "  FAILS(D(TTS, \"TTS_CODEC_ATTN\", A(f, g, \"32\", \"4\", \"16\", \"-1\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"TTS_CODEC_ATTN\"));"
+      "  OKAY(D(TTS, \"TTS_ROPE_TABLE\", A(f, g, \"128\", \"64\", \"10000\", \"f32\")));"
+      "  assert(g_h.n == 2 && g_h.sz[0] == 32768u && g_h.sz[1] == 32768u && g_h.w0[0] == 0x3f800000u && g_h.w0[1] == 0u);"
+      "  OKAY(D(TTS, \"TTS_ROPE_TABLE\", A(p, q, \"128\", \"64\", \"10000\", \"bf16\")));"
+      "  assert(g_h.n == 2 && g_h.sz[0] == 16384u && g_h.w0[0] == 0x3f803f80u && g_h.w0[1] == 0u);"
+      "  FAILS(D(TTS, \"TTS_ROPE_TABLE\", A(f, g, \"128\", \"64\", \"1\", \"f32\")), \"ERR_INVALID_ARG\");"
+      "  OKAY(D(TTS, \"TTS_RESAMPLE_TAPS\", A(f))); assert(g_h.n == 1 && g_h.sz[0] == 512u);"
+      "  OKAY(D(TTS, \"TTS_SET_I32\", A(i, \"0\", \"7\", \"8\", \"9\", \"10\"))); assert(g_h.n == 1 && g_h.sz[0] == 16u && g_h.w0[0] == 7u);"
+      "  char *tab = H(DT_U64, 640);"
+      "  OKAY(D(TTS, \"TTS_MEGA_TABLE\", A(tab, \"0\", f, g))); assert(g_h.n == 1 && g_h.sz[0] == 16u && g_h.w0[0] == P(b + 1));"
+      "  OKAY(D(TTS, \"TTS_MEGA_TABLE\", A(tab, \"638\", f, g))); FAILS(D(TTS, \"TTS_MEGA_TABLE\", A(tab, \"639\", f, g)), \"ERR_INVALID_ARG\");"
+      "  FAILS(D(TTS, \"TTS_MEGA_TABLE\", A(tab, \"2147483647\", f, g)), \"ERR_INVALID_ARG\"); FAILS(D(TTS, \"TTS_MEGA_TABLE\", A(tab, \"-1\", f, g)), \"ERR_INVALID_ARG\");"
+      "}"
+      "static void test_whisper_omni_talker(void) {"
+      "  const int b = g_ns; char *f = H(DT_F32, 1 << 20), *g = H(DT_F32, 1 << 20), *h = H(DT_F32, 1 << 20), *p = H(DT_BF16, 1 << 20), *i = H(DT_I32, 1 << 20);"
+      "  /* With the module loaded, unknown WHISPER_* falls through and wrong arity is ERR_INVALID_ARG. */"
+      "  assert(D(WH, \"WHISPER_NOPE\", NULL, 0) == 0); FAILS(D(WH, \"WHISPER_DFT_POWER\", A(\"1\")), \"ERR_INVALID_ARG\");"
+      "  FAILS(D(WH, \"WHISPER_POS_SET\", A(\"999999\", \"1\")), \"ERR_INVALID_ARG\"); assert(strcmp(eb, \"WHISPER_POS_SET bad args\") == 0);"
+      "  void *ws = st->wh_state; st->wh_state = NULL; st->cu.is_capturing = true;"
+      "  FAILS(D(WH, \"WHISPER_NOPE\", NULL, 0), \"ERR_CAPTURE\"); FAILS(D(WH, \"WHISPER_DFT_POWER\", A(\"1\")), \"ERR_CAPTURE\");"
+      "  st->cu.is_capturing = false; st->wh_state = ws;"
+      "  OKAY(D(WH, \"WHISPER_MEL_TABLES\", A(f, g))); assert(g_h.n == 2 && g_h.sz[0] == 643200u && g_h.sz[1] == 102912u);"
+      "  OKAY(D(OMNI, \"OMNI_MEL_FILTERS\", A(f, \"400\", \"128\", \"16000\", \"8000\"))); assert(g_h.n == 1 && g_h.sz[0] == 102912u);"
+      "  FAILS(D(OMNI, \"OMNI_VIT_POS\", A(f, \"999999\", \"2\", \"2\", \"2\", \"4\", \"8\")), \"ERR_INVALID_ARG\"); assert(strcmp(eb, \"OMNI_VIT_POS expects x pos grid_h grid_w merge side D\") == 0);"
+      "  FAILS(D(OMNI, \"OMNI_VIT_POS\", A(f, g, \"0\", \"2\", \"2\", \"4\", \"8\")), \"ERR_INVALID_ARG\"); assert(strcmp(eb, \"OMNI_VIT_POS: dims/dtype/shape/aliasing mismatch\") == 0);"
+      "  OKAY(D(OT, \"OT_ROUTE_ROWS\", A(p, \"16\", \"8\", \"4\", i, f, g, \"8\"))); assert(g_l.n == 1 && g_l.fn == RT_OT_FN_ROUTE_ROWS && g_l.gx == 2 && g_l.p[0] == P(b + 4) && g_l.p[1] == 16u);"
+      "  FAILS(D(OT, \"OT_ROUTE_ROWS\", A(p, \"16\", \"8\", \"4\", i, f, f, \"8\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"OT_ROUTE_ROWS: invalid dims\"));"
+      "  FAILS(D(OT, \"OT_MOE_ROUTE\", A(p, p, p, p, \"8\", \"8\", \"4\", \"0\", i, f, g, \"0\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"OT_MOE_ROUTE: parse/slot error\"));"
+      "  /* OMNI_LOAD_W4 checks tensors in name order: malformed #0 beats missing #9, missing #9 beats malformed #2 after it. */"
+      "  static RtStTensor t[3]; static uint32_t by[3]; static char pool[4];"
+      "  RtStState *ss = rt_st_state(st); assert(ss); ss->files[0].in_use = true; ss->files[0].tensors = t; ss->files[0].n = 3; ss->files[0].by_name = by; ss->files[0].name_pool = pool;"
+      "  int f32 = 0; while (strcmp(rt_st_dtypes[f32].name, \"F32\") != 0) ++f32;"
+      "  for (int k = 0; k < 3; ++k) { t[k].rank = 2; t[k].dtype = (uint8_t)f32; t[k].shape[0] = 128; t[k].shape[1] = 256; t[k].end = 131072; }"
+      "  t[2].rank = 1;"
+      "  FAILS(D(OMNI, \"OMNI_LOAD_W4\", A(\"1\", f, h, \"#9\")), \"ERR_NOT_FOUND\"); FAILS(D(OMNI, \"OMNI_LOAD_W4\", A(\"1\", f, h, \"#0\", \"#9\")), \"ERR_NOT_FOUND\"); assert(strstr(eb, \"tensor 1 not found\"));"
+      "  FAILS(D(OMNI, \"OMNI_LOAD_W4\", A(\"1\", f, h, \"#2\", \"#9\")), \"ERR_INVALID_ARG\"); FAILS(D(OMNI, \"OMNI_LOAD_W4\", A(\"1\", f, h, \"#0\", \"#9\", \"#2\")), \"ERR_NOT_FOUND\");"
+      "  FAILS(D(OMNI, \"OMNI_LOAD_W4\", A(\"1\", f, h, \"#0\", \"#2\", \"#9\")), \"ERR_INVALID_ARG\"); FAILS(D(OMNI, \"OMNI_LOAD_W4\", A(\"7\", f, h, \"#0\")), \"ERR_INVALID_ARG\");"
+      "  t[1].shape[1] = 512; FAILS(D(OMNI, \"OMNI_LOAD_W4\", A(\"1\", f, h, \"#0\", \"#1\", \"#9\")), \"ERR_INVALID_ARG\"); assert(strstr(eb, \"sharing K\"));"
+      "  free(rt_st_side_take(st));"
+      "}"
+      "int main(void) {"
+      "  st = (RtState *)calloc(1, sizeof(RtState)); assert(st);"
+      "  test_cpu_precedence();"
+      "  st->is_cuda = true; st->cu.loaded = true; st->cu.ctx = (CUcontext)(uintptr_t)16; strcpy(st->sm_arch, \"sm_80\");"
+      "  st->cu.cuMemcpyHtoD_v2 = fk_h2d; st->cu.cuLaunchKernel = fk_launch;"
+      "  RtTtsState *ts = (RtTtsState *)calloc(1, sizeof(*ts)); RtWhisperState *ws = (RtWhisperState *)calloc(1, sizeof(*ws));"
+      "  RtOmniState *os = (RtOmniState *)calloc(1, sizeof(*os)); RtOtState *ot = (RtOtState *)calloc(1, sizeof(*ot)); assert(ts && ws && os && ot);"
+      "  ts->owner_ctx = ws->owner_ctx = os->owner_ctx = ot->owner_ctx = st->cu.ctx; ts->mod = ws->mod = os->mod = ot->mod = st->cu.c1d_mod = (CUmodule)(uintptr_t)32;"
+      "#define FNS(arr) for (size_t i = 0; i < sizeof(arr) / sizeof((arr)[0]); ++i) (arr)[i] = (CUfunction)(uintptr_t)(i + 1)"
+      "  FNS(ts->fn); FNS(ws->fn); FNS(os->fn); FNS(ot->fn); FNS(st->cu.c1d_fn);"
+      "  st->tts_state = ts; st->wh_state = ws; st->omni_state = os; st->ot_state = ot; st->cu.c1d_max_smem = 163840; st->cu.c1d_sms = 108;"
+      "  test_bounded_verb_scan(); test_c1d(); test_tts(); test_whisper_omni_talker();"
+      "  free(ts); free(ws); free(os); free(ot); free(st);"
+      "  printf(\"C8B_E2E_CALLER_OK\\n\");"
+      "  return 0;"
+      "}")
+    "\n"))
+
+(def- drop-c8b-flag ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((equal (car xs) "-DALIEN_ML_HAVE_C8B_LEAVES") (drop-c8b-flag (cdr xs) acc))
+        (t (drop-c8b-flag (cdr xs) (cons (car xs) acc)))))
+
+(def- only-defs ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((s/starts-with (car xs) "-D") (only-defs (cdr xs) (cons (car xs) acc)))
+        (t (only-defs (cdr xs) acc))))
+
+;; Compiles (codegen included: gcc -fsyntax-only hides -Wunused-function) the non-PTX daemon with and without the C8B
+;; define under every installed compiler, so sibling suites with either flag list stay warning-free.
+(def- check-nonptx-werror! ((ccs (list str)) (tmp str) (defs (list str))) -> bool (!io !fs-ro !exec)
+  (if (null ccs) t
+    (let ((cc (cc-path (car ccs))))
+      (if (null cc) (print (cat "[SKIP] non-PTX -Werror check: " (car ccs) " not installed"))
+        (let ((run! (lambda ((tag str) (fl (list str))) -> bool
+                      (let ((r (sh/exec-cmd (append (list (str cc) "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
+                                                          "-Wall" "-Wextra" "-Werror" "-Iext/ml")
+                                                    (append fl (list "-c" "ext/ml/alien_ml_rt.c" "-o" (sh/path-join tmp "nonptx.o")))) "")))
+                        (chk! (cat (str cc) " non-PTX -Werror build " tag ": " (at r 2)) (fx= (at r 0) 0))))))
+          (run! "with C8B leaves" defs)
+          (run! "without C8B leaves" (drop-c8b-flag defs nil))
+          (print (cat "[OK] Gate 5a: non-PTX alien_ml_rt.c is -Wall -Wextra -Werror clean with and without C8B: " (str cc)))))
+      (check-nonptx-werror! (cdr ccs) tmp defs))))
+
+;; Emits each leaf batch selector into dir and concatenates the resulting -D defines and object paths.
+(def- emit-batches! ((sels (list str)) (dir str) (acc (list str))) -> (list str) (!fs !fs-ro !exec)
+  (if (null sels) acc
+    (let ((r (rb/emit-ptx-overlays-into "." dir (car sels))))
+      (chk! (cat "emit " (car sels) " leaves failed: " (str (cdr r))) (eq (car r) 'ok))
+      (emit-batches! (cdr sels) dir (append acc (cdr r))))))
+
+;; Flags of every freestanding leaf the daemon links. The "w2+w4" shorthand would cache the rt_ops CPU leaf under
+;; ext/ml/build, so this unions the subset selectors and gives that leaf a cache root inside dir.
+(def- private-leaf-flags! ((dir str)) -> (list str) (!fs !fs-ro !exec)
+  (let ((cpu (rb/cpu-leaf-link-flags-at "." (sh/path-join dir "cpu_leaves"))))
+    (chk! (cat "build rt_ops CPU leaf failed: " (str (cdr cpu))) (eq (car cpu) 'ok))
+    (emit-batches! (list "w2only" "w3" "w4" "w4-batch1") dir (cdr cpu))))
+
+(def- run-e2e-caller! ((ub (pair str (list str))) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((ldir (sh/path-join tmp "e2e_leaves"))
+         (_mk (sh/mkdir-p ldir))
+         (rflags (private-leaf-flags! ldir))
+         (_nw (check-nonptx-werror! (list "gcc" "clang") tmp (only-defs rflags nil)))
+         (csrc (sh/path-join tmp "c8b_e2e_caller.c"))
+         (exe (sh/path-join tmp "c8b_e2e_caller"))
+         (_w (write-file csrc (e2e-caller-src)))
+         (rc (sh/exec-cmd (append (list (car ub) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                        "-Wall" "-Wextra" "-Werror")
+                                  (append (cdr ub)
+                                          (append (list "-I." "-Iext/ml" csrc)
+                                                  (append rflags (list "-o" exe "-pthread" "-ldl" "-lm"))))) "")))
+    (chk! (cat "E2E caller build failed: " (at rc 2)) (fx= (at rc 0) 0))
+    (let ((rr (sh/exec-cmd (list exe) "")))
+      (chk! (cat "E2E caller run failed (exit " (str (at rr 0)) "): " (at rr 1) (at rr 2))
+            (and (fx= (at rr 0) 0) (s/contains (at rr 1) "C8B_E2E_CALLER_OK")))
+      (print "[OK] Gate 5b: all 5 real C dispatchers passed launch, upload and error-precedence checks under trapping UBSan")
+      t)))
+
+;; Main certification entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((clean (null (sys-lstat "ext/ml/build")))
+         (tmp (sh/mktemp-dir "m18_c8b_fs_"))
+         (_t (chk! "mktemp-dir failed" (stringp tmp)))
+         (tr (xa-try
+               (lambda () -> i64
+                 (let* ((ar (find-tool "alien-run"))
+                        (al (find-tool "alien"))
+                        (vf (find-tool "alien-ir-verify"))
+                        (ub (resolve-trapping-ubsan! tmp))
+                        (cc (car ub))
+                        (o1 (build-and-audit-3targets! ar al vf tmp "rt_c8b_conv1d_leaves"
+                                                       "ext/ml/kernels/rt_c8b_conv1d_leaves.aln" (c1d-syms)))
+                        (o2 (build-and-audit-3targets! ar al vf tmp "rt_c8b_tts_leaves"
+                                                       "ext/ml/kernels/rt_c8b_tts_leaves.aln" (tts-syms)))
+                        (o3 (build-and-audit-3targets! ar al vf tmp "rt_c8b_audio_omni_leaves"
+                                                       "ext/ml/kernels/rt_c8b_audio_omni_leaves.aln" (ao-syms)))
+                        (objs (list o1 o2 o3))
+                        (src-mt (max-mtime (list "ext/ml/kernels/rt_c8b_conv1d_leaves.aln"
+                                                 "ext/ml/kernels/rt_c8b_tts_leaves.aln"
+                                                 "ext/ml/kernels/rt_c8b_audio_omni_leaves.aln") 0)))
+                   (print "[OK] Gate 1: All 3 C8B modules (27 exports) verified across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64")
+                   (run-synth-binary-auditor-controls!)
+                   (audit-fresh-shlib-probe! cc tmp objs)
+                   (audit-built-artifact! "ext/ml/build/alien-ml-rt" "main" src-mt)
+                   (audit-built-artifact! "ext/ml/build/libalien_ml_rt.so" "alien_ml_ffi_abi_version" src-mt)
+                   (audit-built-artifact! "ext/ml/build/libalien_ml_rt.dylib" "alien_ml_ffi_abi_version" src-mt)
+                   (check-fail-closed-headers! cc tmp)
+                   (run-diff-ubsan-oracle! ub tmp objs)
+                   (run-e2e-caller! ub tmp)
+                   (chk! "a clean checkout must stay clean: this suite created ext/ml/build"
+                         (or (not clean) (null (sys-lstat "ext/ml/build"))))
+                   (print "M18_C8B_AUDIO_OMNI_TTS_FS_OK")
+                   0)))))
+    (sh/rm-rf tmp)
+    (if (eq (at tr 0) 'ok) 0 (error (str (at tr 1))))))

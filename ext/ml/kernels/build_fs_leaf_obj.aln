@@ -1203,6 +1203,19 @@
                 "rt_w8e_io_ckpt_leaves_c.o"))
     nil))
 
+;; Returns true iff batch selector sel includes Wave C8B (Conv1D/TTS/Whisper/Omni/Omni-Talker) leaves.
+(def- c8b-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "c8b") (equal sel "fs-leaves")))
+
+;; Returns Wave C8B freestanding Typed Alien-S leaf specs (all built with --allow-fp-simd).
+(def- c8b-leaf-specs ((sel str)) -> (list (list str))
+  (if (c8b-selected-p sel)
+    (list (list "ext/ml/kernels/rt_c8b_conv1d_leaves.aln" "auto" "rt_c8b_conv1d_leaves.o" "" "fp-simd")
+          (list "ext/ml/kernels/rt_c8b_tts_leaves.aln" "auto" "rt_c8b_tts_leaves.o" "" "fp-simd")
+          (list "ext/ml/kernels/rt_c8b_audio_omni_leaves.aln" "auto" "rt_c8b_audio_omni_leaves.o" "" "fp-simd"))
+    nil))
+
 ;; Returns Wave W6-Plan (ext/ml/rt_plan.h) freestanding Typed Alien-S leaf specs matching sel.
 (def- w6-plan-leaf-specs ((sel str)) -> (list (list str))
   (if (w6-plan-selected-p sel)
@@ -1453,7 +1466,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7b-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (c7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (w8f-leaf-specs sel) (append (w8e-io-ckpt-leaf-specs sel) (append (w7-dlpack-feat-leaf-specs sel) (append (w10-hopper-flash-leaf-specs sel) (append (c7b-leaf-specs sel) (append (w8d-nccl-tp-ep-leaf-specs sel) (w11-cuda-dist-graph-leaf-specs sel))))))))))))))))))))))))))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7b-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (c7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (w8f-leaf-specs sel) (append (w8e-io-ckpt-leaf-specs sel) (append (w7-dlpack-feat-leaf-specs sel) (append (append (w10-hopper-flash-leaf-specs sel) (append (c7b-leaf-specs sel) (append (w8d-nccl-tp-ep-leaf-specs sel) (w11-cuda-dist-graph-leaf-specs sel) (c8b-leaf-specs sel)))))))))))))))))))))))))))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1537,7 +1550,8 @@
       (if (w10-hopper-flash-selected-p sel) (list "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES") nil)
       (if (or (c7b-interact-selected-p sel) (c7b-recsys-selected-p sel)) (list "-DALIEN_ML_HAVE_C7B_LEAVES") nil)
       (if (w8d-nccl-tp-ep-selected-p sel) (list "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES") nil)
-      (if (w11-cuda-dist-graph-selected-p sel) (list "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES") nil))))
+      (if (w11-cuda-dist-graph-selected-p sel) (list "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES") nil)
+      (if (c8b-selected-p sel) (list "-DALIEN_ML_HAVE_C8B_LEAVES") nil))))
 
 ;; Tail-recursively builds each leaf in specs and collects its output object path.
 (def- run-batch-loop ((rem (list (list str))) (repo str) (out-dir str) (alien str) (comp str) (verifier str)
