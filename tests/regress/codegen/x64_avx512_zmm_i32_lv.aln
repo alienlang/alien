@@ -254,7 +254,7 @@
     (reps-r-iv (add-k-iv-pass a 0 n r) (fx+ r 1) reps n)))
 
 ;; Compact 16-wide AVX-512 `v.shl` multiply-SR loop (`* 15` and `* 2147483647`); `alien-ir-verify` parity is pinned by
-;; `air-pos-vshl16-i32` and `air-neg-vshl-*` in `tools/ir_verify/xa_irv_tests_neg_c.aln`.
+;; `air-pos-vshl16-i32` and `air-neg-vshl-*` in `tests/ir_verify/xa_irv_tests_neg_c.aln`.
 (def- zmm-vshl-sr ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
   (if (fx>= i n) a
     (let* ((v (i32-vec-ref a i))

@@ -1,4 +1,4 @@
-;;; tools/ir_verify/xa_irv_tests_neg_c.aln -- Contiguous companion shard split from tools/ir_verify/xa_irv_tests_neg_b.aln.
+;;; tests/ir_verify/xa_irv_tests_neg_c.aln -- Contiguous companion shard split from tests/ir_verify/xa_irv_tests_neg_b.aln.
 
 ;; Negative suite group 32, suite entries 518-540 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-32 () -> list

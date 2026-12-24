@@ -475,7 +475,7 @@
                     (xa-append-fast (xa-be-leaf-st-replay-cases-a) (xa-append-fast (xa-be-leaf-st-replay-cases-b) (xa-be-leaf-st-r2-rw-cases))) 0))))
 
 ;;; ============================================================================
-;;; D. Verifier Rejections (compiler side; the standalone fixtures live in tools/ir_verify/xa_irv_tests_leaf.aln)
+;;; D. Verifier Rejections (compiler side; the standalone fixtures live in tests/ir_verify/xa_irv_tests_leaf.aln)
 ;;; ============================================================================
 
 ;; `(ok . joined-errors)` of the compiler verifier on the first function of AIR text src through the 5-argument

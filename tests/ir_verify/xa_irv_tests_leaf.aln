@@ -1,4 +1,4 @@
-;;; tools/ir_verify/xa_irv_tests_leaf.aln -- alien-ir-verify negative fixtures for the Wave 4A-1 leaf verifier rules
+;;; tests/ir_verify/xa_irv_tests_leaf.aln -- alien-ir-verify negative fixtures for the Wave 4A-1 leaf verifier rules
 ;;; (docs/ALIEN-LEAF-CABI-DESIGN.md Section 5.1): unprivileged `noguard` and `no-tc` function attributes are rejected
 ;;; as SEPARATE fixtures, and the compiler-internal trap kind `leaf_bail` is rejected in every accepted spelling.
 

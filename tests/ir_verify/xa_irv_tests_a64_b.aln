@@ -1,4 +1,4 @@
-;;; tools/ir_verify/xa_irv_tests_a64_b.aln -- Contiguous companion shard split from tools/ir_verify/xa_irv_tests_a64.aln.
+;;; tests/ir_verify/xa_irv_tests_a64_b.aln -- Contiguous companion shard split from tests/ir_verify/xa_irv_tests_a64.aln.
 
 ;; Negative W7-4 fixtures (W6-A open R3): the sandbox fuel word [x28 + 328] takes only the compiler fuel tick (the
 ;; current fuel minus a positive immediate, stored right after its subs-i and right before its b.lt trap), so guest
