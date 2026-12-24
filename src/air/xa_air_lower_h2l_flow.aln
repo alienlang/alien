@@ -2829,15 +2829,24 @@
          (sz-p (or (xa-air-v-has-attr-p fattrs "opt-size") (xa-air-v-has-attr-p fattrs "wasm-compact")))
          (wasm-p (xa-air-v-has-attr-p fattrs "tgt-wasm"))
          (ns-p (and wasm-p (xa-air-v-has-attr-p fattrs "no-loop-vec")))
-         (o2-p (cond ((and sz-p wasm-p) (if ns-p 'size-wasm-ns 'size-wasm))
-                     ((and sz-p (or (xa-air-v-has-attr-p fattrs "ffi-export") (xa-air-v-has-attr-p fattrs "leaf-exp"))
-                           (fx<= nb 3) (fx<= (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) 12)) 'size-exp)
-                     ((and sz-p (fx<= nb 14) (fx<= (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) 80)
-                           (not (xa-air-opt-h-inline-acyclic-p blocks blkidx))) 'size-loop)
-                     (sz-p 'size)
-                     ((and wasm-p (xa-air-v-has-attr-p fattrs "loop-opt")) (if ns-p 'o2-wasm-ns 'o2-wasm))
-                     (ns-p 'wasm-ns)
-                     ((xa-air-v-has-attr-p fattrs "loop-opt") t) (t nil)))
+         (lo-p (xa-air-v-has-attr-p fattrs "loop-opt"))
+         (skip-o1-p (or fs-p (xa-air-v-has-attr-p fattrs "ffi-lib") (string-eq-at (str (xa-air-fn-name fn)) 0 "__air_lam")))
+         (o1-big-p (and (not sz-p) (not lo-p) (not skip-o1-p) (fx> nb 14) (fx<= nb 2048)
+                        (not (xa-air-opt-loop-attr-any-p blocks 0 nb "loop-header"))
+                        (or (xa-air-h2l-fwd-cfg-p blocks 0 nb blkidx) (xa-air-opt-h-inline-acyclic-p blocks blkidx))))
+         (o2-p
+           (cond
+             ((and sz-p wasm-p) (if ns-p 'size-wasm-ns 'size-wasm))
+             ((and sz-p (or (xa-air-v-has-attr-p fattrs "ffi-export") (xa-air-v-has-attr-p fattrs "leaf-exp"))
+                   (fx<= nb 3) (fx<= (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) 12)) 'size-exp)
+             ((and sz-p (fx<= nb 14) (fx<= (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) 80)
+                   (not (xa-air-opt-h-inline-acyclic-p blocks blkidx))) 'size-loop)
+             (sz-p 'size)
+             ((and wasm-p lo-p) (if ns-p 'o2-wasm-ns 'o2-wasm))
+             (ns-p (if o1-big-p 'o1-big-wasm-ns 'wasm-ns))
+             (lo-p t)
+             (o1-big-p 'o1-big)
+             (t nil)))
          (uvals0 (if (nth 6 sr) (xa-air-h2l-reserve-params fparams valtbl) nil))
          (st0a (xa-air-h2l-st-set-x64
                  (xa-air-h2l-st-set-o2
@@ -2909,7 +2918,19 @@
 ;; True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm` / `'size-wasm-ns`).
 (def xa-air-h2l-st-sz-wasm-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size-wasm) (eq v 'size-wasm-ns))))
 ;; True when H->L lowering targets Wasm32 with `--wasm-no-simd` active (no `v.*` SIMD ops allowed).
-(def xa-air-h2l-st-nosimd-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size-wasm-ns) (eq v 'o2-wasm-ns) (eq v 'wasm-ns))))
+(def xa-air-h2l-st-nosimd-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size-wasm-ns) (eq v 'o2-wasm-ns) (eq v 'wasm-ns) (eq v 'o1-big-wasm-ns))))
+;; True when every block index in `ss` is strictly greater than `b` (strictly forward CFG edges).
+(def- xa-air-h2l-succs-gt-p (ss (b i64)) -> bool
+  (cond ((null ss) t) ((fx> (car ss) b) (xa-air-h2l-succs-gt-p (cdr ss) b)) (t nil)))
+;; Zero-alloc O(B+E) fast check proving `blocks[b..nb)` has only forward CFG edges (`succ > b`, hence acyclic).
+(def- xa-air-h2l-fwd-cfg-p (blocks (b i64) (nb i64) blkidx) -> bool
+  (cond ((fx>= b nb) t)
+        ((xa-air-h2l-succs-gt-p (xa-air-opt-blk-succs (vec-ref blocks b) blkidx) b)
+         (xa-air-h2l-fwd-cfg-p blocks (fx+ b 1) nb blkidx))
+        (t nil)))
+;; True when H->L is lowering a mid-sized (`14 < nb <= 2048`) structurally acyclic non-`-O2`, non-`-Os`/`--wasm-compact`,
+;; non-`fs-h2l`, non-`ffi-lib`, non-lambda `-O0`/`-O1` function.
+(def- xa-air-h2l-st-o1-big-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'o1-big) (eq v 'o1-big-wasm-ns))))
 ;; Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,
 ;; followed by `(hdr & 248) == 152`, eliminating one basic block and branch on every `(h.is (kind vec) x)`.
 (def xa-air-h2l-emit-subtag-vec (hdrv jblk src st)
