@@ -419,7 +419,11 @@
          (check-spsc-stale-slot-unit work)
          (check-spsc-direct-txb-unit work)
          (check-spsc-secondary-rings-unit work)
-         (check-multidev-fairness-unit work))))
+         (check-multidev-fairness-unit work)
+         (check-kv-table-pure-exact work)
+         (check-ready-claim-wrap-partial-zc work)
+         (check-rx-wrap-and-window-reopen-ack work)
+         (check-rx-duplicate-and-unowned-trap work))))
 
 ;; Host-linked unit test of the AlienOS PAL page allocator (uk_os.o): recycled pages (whole, partial-middle and
 ;; multi-page) come back strictly zeroed after being dirtied and freed, while a virgin page above the fresh
@@ -505,6 +509,21 @@
          (bf (cat work "/" name))
          (_w (write-file sf src))
          (c (sh/exec-timeout 120 nil (list "build/alien" "--target" "x86-64-linux" "--strict-types"
+                                           "--lib-dir" "lib" "--lib-dir" (cat work "/app")
+                                           "--out-obj" of "--file" sf) nil))
+         (l (if (= (at c 0) 0)
+              (sh/exec-timeout 60 nil (append (list (sh/which "gcc") "-no-pie" of) (append objs (list "-lpthread" "-lm" "-o" bf))) nil)
+              c))
+         (r (if (= (at l 0) 0) (sh/exec-timeout 30 nil (list bf) nil) l)))
+    (list c l r)))
+
+;; Compiles `src` importing the production `uk_alienweb.aln` + `lib/` modules at `-O2` and links it with `objs`.
+(def- host-unit-app-o2 ((work str) (name str) (src str) (objs (list str))) -> list (!fs-ro !fs !exec !io)
+  (let* ((sf (cat work "/" name ".aln"))
+         (of (cat work "/" name ".o"))
+         (bf (cat work "/" name))
+         (_w (write-file sf src))
+         (c (sh/exec-timeout 120 nil (list "build/alien" "--target" "x86-64-linux" "--strict-types" "-O2"
                                            "--lib-dir" "lib" "--lib-dir" (cat work "/app")
                                            "--out-obj" of "--file" sf) nil))
          (l (if (= (at c 0) 0)
@@ -1460,19 +1479,29 @@
            "                     (wn (uaw/worker-run-one s 2097152 7 0 100000000 hh))\n"
            "                     (big-job-slab-p (and (fx= wn 1) (= (aos-smeta s 2097152 7 0 1) 16240)\n"
            "                                          (= (ffi-read-u64 d 0) 0) (= (ffi-read-u64 d 16128) 0)\n"
-           "                                          (not (= (ffi-read-u64 s (fx+ 65536 (fxshl 28 15))) 0)))))\n"
-           "                (cond ((not (and (fx= p1 1) (fx= p2 2) (fx= p3 3) (fx= p4 4) (fx= p5 -1) (fx= m0 11))) 1)\n"
-           "                      ((not (and (not h-sb) h-idle (not h-inf) h-after)) 2)\n"
-           "                      ((not (and (fx= g1 1) (fx= sp1 5) (fx= c3 c1) (fx= g3 3))) 3)\n"
-           "                      ((not (and (null nc1) (not lv1) cw1 (fx>= vp1 0) (fx= vp2 -1) (fx>= vp3 0)\n"
-           "                                 (fx= (fxand vp3 255) 0) (fx= (fxand (fxshr vp3 8) 4095) 32)\n"
-           "                                 (fx= (fxand (fxshr vp3 33) 16777215) 3))) 4)\n"
-           "                      ((not (and (null nc2) (not lv2) cw2 (fx= g5 5) (fx>= vf1 0) (fx= vf2 -1) (fx>= vf3 0)\n"
-           "                                 (fx= (fxand vf3 255) 0) (fx= (fxand (fxshr vf3 32) 1) 1)\n"
-           "                                 (fx= (fxand (fxshr vf3 33) 16777215) 5))) 5)\n"
-           "                      ((not (fx= vf0 -1)) 6)\n"
-           "                      ((not big-job-slab-p) 7)\n"
-           "                      (t 0))))))))))\n")
+           "                                          (not (= (ffi-read-u64 s (fx+ 65536 (fxshl 28 15))) 0))))\n"
+           "                     ;; 7. High-word cgen reuse check: same low-32 bits as g1 but high bit set (g1 + 2^32)\n"
+           "                     (c7 (k-cnew q 8388608 167772164 40004))\n"
+           "                     (gh (fx+ g1 4294967296))\n"
+           "                     (_s7 (progn (ffi-write-u64 q (fx+ c7 0) 2) (ffi-write-u64 q (fx+ c7 296) gh)\n"
+           "                                 (ffi-write-u64 q (fx+ c7 88) 16) (ffi-write-u64 q (fx+ c7 120) 0)))\n"
+           "                     (cur7 (h1/web-h1-conn-new 0 0 g1 \"10.0.0.4\" 0 opts)))\n"
+           "                (mv-let (nc4 _cr4 lv4 cw4 _fr4) (uaw/finish-spsc-one q s 2097152 0 g1 1 4 64 cur7 hh cr2 opts 0)\n"
+           "                  (let ((vhi (aos-rpop q 8388608 m 4096 0)))\n"
+           "                    (cond ((not (and (fx= p1 1) (fx= p2 2) (fx= p3 3) (fx= p4 4) (fx= p5 -1) (fx= m0 11))) 1)\n"
+           "                          ((not (and (not h-sb) h-idle (not h-inf) h-after)) 2)\n"
+           "                          ((not (and (fx= g1 1) (fx= sp1 5) (fx= c3 c1) (fx= g3 3))) 3)\n"
+           "                          ((not (and (null nc1) (not lv1) cw1 (fx>= vp1 0) (fx= vp2 -1) (fx>= vp3 0)\n"
+           "                                     (fx= (fxand vp3 255) 0) (fx= (fxand (fxshr vp3 8) 4095) 32)\n"
+           "                                     (fx= (fxand (fxshr vp3 33) 16777215) 3))) 4)\n"
+           "                          ((not (and (null nc2) (not lv2) cw2 (fx= g5 5) (fx>= vf1 0) (fx= vf2 -1) (fx>= vf3 0)\n"
+           "                                     (fx= (fxand vf3 255) 0) (fx= (fxand (fxshr vf3 32) 1) 1)\n"
+           "                                     (fx= (fxand (fxshr vf3 33) 16777215) 5))) 5)\n"
+           "                          ((not (fx= vf0 -1)) 6)\n"
+           "                          ((not big-job-slab-p) 7)\n"
+           "                          ((not (and (null nc4) (not lv4) cw4 (fx>= vhi 0)\n"
+           "                                     (fx= (fxand vhi 255) 0) (fx= (fxand (fxshr vhi 33) 16777215) 0))) 8)\n"
+           "                          (t 0))))))))))))\n")
       (list (cat work "/uk_os.o")))))
 
 ;; Exercise both primary (7v1q) and secondary (5v3q) direct-TXB SPSC pinning, fused poll/prep,
@@ -1845,6 +1874,220 @@
            "          ((not (and (fx>= v1 0) (fx= (fxand (fxshr v1 57) 7) 0) (fx= (fxand v1 255) 64)\n"
            "                     (fx= td2 0) (fx= ntf2 1) (fx= kck2 1))) 203)\n"
            "          ((not (and (fx= p0-1 0) (fx= p0-3 0) (fx= p1-1 1) (fx= h1 0) (fx= p1-3 1) (fx= h3 0) (fx= halts 0))) 204)\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Deterministic native -O2 unit test verifying `bwh/build-kv-table-pure` matches the exact naive formula
+;; `"val-<i>-tier<i&7>"` + 1-byte length + strict zero-pad across every trailing byte of every 32-byte slot
+;; for all digit-width boundaries and fallback sizes (-5..2097152), plus fail-closed `n = 2097153` rejection.
+(def- check-kv-table-pure-exact ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7/kv-table-pure-exact"
+    (host-unit-app-o2 work "kv_table_pure_unit"
+      (cat "(import bench_web_handlers :as bwh)\n"
+           "(def- zeros-p ((tbl str) (off i64) (k i64)) -> bool\n"
+           "  (cond ((fx>= k 32) t)\n"
+           "        ((not (fx= (byte tbl (fx+ off k)) 0)) nil)\n"
+           "        (t (zeros-p tbl off (fx+ k 1)))))\n"
+           "(def- check-slots ((tbl str) (i i64) (n i64)) -> bool\n"
+           "  (if (fx>= i n) t\n"
+           "    (let* ((off (fxshl i 5))\n"
+           "           (want (cat \"val-\" (str i) \"-tier\" (str (fxand i 7))))\n"
+           "           (wl (len want)))\n"
+           "      (if (and (fx= (byte tbl off) wl)\n"
+           "               (equal (sub tbl (fx+ off 1) (fx+ (fx+ off 1) wl)) want)\n"
+           "               (equal (bwh/kv-get tbl i) want)\n"
+           "               (zeros-p tbl off (fx+ 1 wl)))\n"
+           "        (check-slots tbl (fx+ i 1) n)\n"
+           "        nil))))\n"
+           "(def- check-one ((n i64)) -> bool\n"
+           "  (let ((tbl (bwh/build-kv-table-pure n)))\n"
+           "    (if (fx<= n 0)\n"
+           "      (and (equal tbl \"\") (equal (bwh/kv-get tbl 0) \"missing\"))\n"
+           "      (and (fx= (len tbl) (fxshl n 5))\n"
+           "           (check-slots tbl 0 n)\n"
+           "           (equal (bwh/kv-get tbl -1) \"missing\")\n"
+           "           (equal (bwh/kv-get tbl n) \"missing\")))))\n"
+           "(def- check-all ((ns (list i64)) (idx i64)) -> i64\n"
+           "  (cond ((null ns) 0)\n"
+           "        ((check-one (car ns)) (check-all (cdr ns) (fx+ idx 1)))\n"
+           "        (t (fx+ idx 1))))\n"
+           "(def main () -> i64 !try\n"
+           "  (let* ((rc (check-all (list -5 0 1 9 10 11 99 100 101 999 1000 1001 9999 10000 10001 10050 100005 1000001 2097152) 0))\n"
+           "         (er (xa-try (lambda () -> str (bwh/build-kv-table-pure 2097153)))))\n"
+           "    (cond ((not (fx= rc 0)) rc)\n"
+           "          ((not (and (eq (at er 0) 'err) (fx>= (string-find (str (at er 1)) \"kv table too large\" 0) 0))) 77)\n"
+           "          (t 0))))\n")
+      nil)))
+
+;; Production-linked unit test (`uk_os.o`) verifying ready-view RX wrap FIN suppression and K-P-HOST rebinding,
+;; circular TX ring claim wrap via `aos_tcp_tx_claim_cur`, and partial ZC backpressure + reclaim wake (`zc_busy`/`tx_reclaim`).
+(def- check-ready-claim-wrap-partial-zc ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7/ready-claim-wrap-partial-zc"
+    (host-unit-app work "ready_claim_wrap_zc_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c k-cnew \"conn_new\" ((q i64) (ql i64) (pip i64) (pp i64)) -> i64)\n"
+           "(extern-c k-rset \"rdy_set\" ((q i64) (ql i64) (cid i64)) -> i64)\n"
+           "(extern-c aos-rpop \"aos_rdy_pop_view_or_flush\" ((q i64) (ql i64) (m i64) (ml i64) (dev i64)) -> i64)\n"
+           "(extern-c aos-claim \"aos_tcp_tx_claim_cur\" ((q i64) (ql i64) (want i64)) -> i64)\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let* ((q (c-calloc 1 8388608)) (m (c-calloc 1 4096))\n"
+           "         (_q0 (progn (ffi-write-u64 q 48 12582912) (ffi-write-u64 q 1512 1) (ffi-write-u64 q 1288 128)\n"
+           "                     (ffi-write-u64 q 112 254) (ffi-write-u64 q 144 1) (ffi-write-u16 q 30720 0)\n"
+           "                     (ffi-write-u64 q 248 7)))\n"
+           "         (c1 (k-cnew q 8388608 167772161 40001))\n"
+           "         ;; ESTAB, rxoff=1700 rxlen=40 (wraps RXCAP=1728: contig=28, PEERFIN suppressed), txoff=16000 txlen=100\n"
+           "         (_s1 (progn (ffi-write-u64 q (fx+ c1 0) 2) (ffi-write-u64 q (fx+ c1 304) 1700)\n"
+           "                     (ffi-write-u64 q (fx+ c1 88) 40) (ffi-write-u64 q (fx+ c1 120) 4)\n"
+           "                     (ffi-write-u64 q (fx+ c1 256) 16000) (ffi-write-u64 q (fx+ c1 80) 100)\n"
+           "                     (k-rset q 8388608 0)))\n"
+           "         ;; 1. rdy_pop_view returns contig=28, rxoff=1700, pf=0 (FIN suppressed across wrap) and rebinds K-P-HOST 7 -> 0\n"
+           "         (v0 (aos-rpop q 8388608 m 4096 0))\n"
+           "         (ph0 (ffi-read-u64 q 248))\n"
+           "         ;; 2. TX claim at tail=16100 wraps cleanly across TXCAP=16384: 1st claim=284, 2nd claim=500 at off 0\n"
+           "         (r1 (aos-claim q 8388608 500))\n"
+           "         (tl1 (ffi-read-u64 q (fx+ c1 80)))\n"
+           "         (r2 (aos-claim q 8388608 500))\n"
+           "         (tl2 (ffi-read-u64 q (fx+ c1 80)))\n"
+           "         ;; 3. Partial ZC backpressure: 1 ZC head desc 0 + payload desc 1 in flight -> claim returns 0 + sets ZCWAIT\n"
+           "         (_zc (progn (ffi-write-u64 q (fx+ c1 312) 1) (ffi-write-u64 q 640 1)\n"
+           "                     (ffi-write-u16 q 8192000 1) (ffi-write-u16 q 8192512 2)))\n"
+           "         (r3 (aos-claim q 8388608 64))\n"
+           "         (zw1 (ffi-read-u64 q 1544))\n"
+           "         (fl1 (ffi-read-i64-fx q (fx+ c1 120)))\n"
+           "         ;; 4. Device completes ZC head desc 0 -> next claim reclaims ZC, clears ZCWAIT, re-arms RDY, claims 64 B\n"
+           "         (_cm (progn (ffi-write-u64 q 24580 0) (ffi-write-u16 q 24578 1)))\n"
+           "         (r4 (aos-claim q 8388608 64))\n"
+           "         (zc2 (ffi-read-u64 q (fx+ c1 312)))\n"
+           "         (zw2 (ffi-read-u64 q 1544))\n"
+           "         (fl2 (ffi-read-i64-fx q (fx+ c1 120)))\n"
+           "         (nf2 (ffi-read-u64 q 112))\n"
+           "         (tl4 (ffi-read-u64 q (fx+ c1 80)))\n"
+           "         (v1 (aos-rpop q 8388608 m 4096 0)))\n"
+           "    (cond ((not (and (fx>= v0 0) (fx= (fxand v0 255) 0) (fx= (fxand (fxshr v0 8) 4095) 28)\n"
+           "                     (fx= (fxand (fxshr v0 20) 4095) 1700) (fx= (fxand (fxshr v0 32) 1) 0) (= ph0 0))) 1)\n"
+           "          ((not (and (fx= (fxshr r1 36) 284) (fx= (fxand r1 68719476735) (fx+ 12582912 (fx+ c1 (fx+ 2048 16100))))\n"
+           "                     (= tl1 384))) 2)\n"
+           "          ((not (and (fx= (fxshr r2 36) 500) (fx= (fxand r2 68719476735) (fx+ 12582912 (fx+ c1 2048))) (= tl2 884))) 3)\n"
+           "          ((not (and (fx= r3 0) (= zw1 1) (not (fx= (fxand fl1 256) 0)))) 4)\n"
+           "          ((not (and (fx= (fxshr r4 36) 64) (fx= (fxand r4 68719476735) (fx+ 12582912 (fx+ c1 (fx+ 2048 500))))\n"
+           "                     (= zc2 0) (= zw2 0) (fx= (fxand fl2 256) 0) (= nf2 256) (= tl4 948)\n"
+           "                     (fx>= v1 0) (fx= (fxand v1 255) 0))) 5)\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Production-linked unit test (`uk_os.o`) verifying 1-frame and 2-frame 16-bit RX used/avail wrap across
+;; 65535 -> 0 in `rx_poll_os` (including reposted avail entries and published `K-RXA+2`), RX circular wrap
+;; exposing PEERFIN on tail, and SWS window-reopen pure TCP ACK wire bytes (`flags=0x10`, BE `wnd=1628`).
+(def- check-rx-wrap-and-window-reopen-ack ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7/rx-wrap-and-window-reopen-ack"
+    (host-unit-app work "rx_wrap_window_ack_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c k-cnew \"conn_new\" ((q i64) (ql i64) (pip i64) (pp i64)) -> i64)\n"
+           "(extern-c k-rset \"rdy_set\" ((q i64) (ql i64) (cid i64)) -> i64)\n"
+           "(extern-c k-rxpoll \"rx_poll_os\" ((q i64) (ql i64) (m i64) (ml i64)) -> i64)\n"
+           "(extern-c aos-rpop \"aos_rdy_pop_view_or_flush\" ((q i64) (ql i64) (m i64) (ml i64) (dev i64)) -> i64)\n"
+           "(extern-c aos-rcons \"aos_tcp_rx_consume\" ((q i64) (ql i64) (cid i64) (n i64)) -> i64)\n"
+           "(extern-c aos-done \"aos_tcp_step_done\" ((q i64) (ql i64) (cid i64) (cons i64) (hc i64) (fl i64)) -> i64)\n"
+           "(def- init-txf ((q i64) (i i64)) -> i64 !ffi\n"
+           "  (if (fx>= i 256) 0 (progn (ffi-write-u16 q (fx+ 31232 (fx* i 2)) i) (init-txf q (fx+ i 1)))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let* ((q (c-calloc 1 8388608)) (m (c-calloc 1 4096))\n"
+           "         (_tx (init-txf q 0))\n"
+           "         (_q0 (progn (ffi-write-u64 q 48 q) (ffi-write-u64 q 112 256) (ffi-write-u64 q 1288 128)\n"
+           "                     (ffi-write-u64 q 712 2) (ffi-write-u64 q 144 1) (ffi-write-u16 q 30720 0)\n"
+           "                     (ffi-write-u64 q 672 18446744073709551615) (ffi-write-u64 q 680 18446744073709551615)\n"
+           "                     (ffi-write-u64 q 688 18446744073709551615) (ffi-write-u64 q 696 18446744073709551615)))\n"
+           "         ;; 1a. Single-frame 16-bit RX wrap across 65535 -> 0 (avail=1 fast path, id=3)\n"
+           "         (_r1 (progn (ffi-write-u64 q 80 65535) (ffi-write-u64 q 88 65535)\n"
+           "                     (ffi-write-u16 q 8194 65535) (ffi-write-u16 q 12290 0)\n"
+           "                     (ffi-write-u64 q (fx+ 12292 (fx* 255 8)) (fxor 3 (fxshl 10 32)))))\n"
+           "         (nrx1 (k-rxpoll q 8388608 m 4096))\n"
+           "         (rxl0 (ffi-read-u64 q 80)) (rxa0 (ffi-read-u64 q 88))\n"
+           "         (ra1e (ffi-read-u16 q (fx+ 8196 (fx* 255 2)))) (ra1p (ffi-read-u16 q 8194))\n"
+           "         (deth1 (ffi-read-u64 q 344)) (post1 (ffi-read-u64 q 672))\n"
+           "         ;; 1b. Multi-frame 16-bit RX wrap across 65535 -> 0 -> 1 (avail=2, ids 0 and 1)\n"
+           "         (_r2 (progn (ffi-write-u64 q 80 65535) (ffi-write-u64 q 88 65535)\n"
+           "                     (ffi-write-u16 q 8194 65535) (ffi-write-u16 q 12290 1)\n"
+           "                     (ffi-write-u64 q (fx+ 12292 (fx* 255 8)) (fxshl 10 32))\n"
+           "                     (ffi-write-u64 q 12292 (fxor 1 (fxshl 10 32)))))\n"
+           "         (nrx2 (k-rxpoll q 8388608 m 4096))\n"
+           "         (rxl1 (ffi-read-u64 q 80)) (rxa1 (ffi-read-u64 q 88))\n"
+           "         (ra2a (ffi-read-u16 q (fx+ 8196 (fx* 255 2)))) (ra2b (ffi-read-u16 q 8196))\n"
+           "         (ra2p (ffi-read-u16 q 8194)) (deth2 (ffi-read-u64 q 344)) (post2 (ffi-read-u64 q 672))\n"
+           "         ;; 2. RX circular wrap: consume 28 B from rxoff=1700/rxlen=40 -> wraps to rxoff=0/rxlen=12 with PEERFIN=1\n"
+           "         (c1 (k-cnew q 8388608 167772161 40001))\n"
+           "         (_s1 (progn (ffi-write-u64 q (fx+ c1 0) 2) (ffi-write-u64 q (fx+ c1 72) 1460)\n"
+           "                     (ffi-write-u64 q (fx+ c1 160) 0) (ffi-write-u64 q (fx+ c1 304) 1700)\n"
+           "                     (ffi-write-u64 q (fx+ c1 88) 40) (ffi-write-u64 q (fx+ c1 120) 4)))\n"
+           "         (_c1 (aos-rcons q 8388608 0 28))\n"
+           "         (_rs (k-rset q 8388608 0))\n"
+           "         (vtail (aos-rpop q 8388608 m 4096 0))\n"
+           "         ;; 3. SWS window reopen (rxlen=1600 -> oldw=128 < MSS=1460; consume 1500 -> neww=1628=0x065C >= 1460)\n"
+           "         (_s2 (progn (ffi-write-u64 q (fx+ c1 304) 0) (ffi-write-u64 q (fx+ c1 88) 1600)\n"
+           "                     (ffi-write-u64 q (fx+ c1 120) 0) (ffi-write-u64 q (fx+ c1 80) 0)))\n"
+           "         (_d2 (aos-done q 8388608 0 1500 0 0))\n"
+           "         (txs (ffi-read-u64 q 264)) (txav (ffi-read-u64 q 96))\n"
+           "         (fl2 (ffi-read-i64-fx q (fx+ c1 120)))\n"
+           "         (txid (ffi-read-u16 q 20484))\n"
+           "         (tb (fx+ 589824 (fxshl txid 11)))\n"
+           "         (tflg (ffi-read-u8 q (fx+ tb 59)))\n"
+           "         (whi (ffi-read-u8 q (fx+ tb 60)))\n"
+           "         (wlo (ffi-read-u8 q (fx+ tb 61))))\n"
+           "    (cond ((not (and (fx= nrx1 1) (= rxl0 0) (= rxa0 0) (= ra1e 3) (= ra1p 0)\n"
+           "                     (= deth1 1) (= post1 18446744073709551615))) 1)\n"
+           "          ((not (and (fx= nrx2 2) (= rxl1 1) (= rxa1 1) (= ra2a 0) (= ra2b 1) (= ra2p 1)\n"
+           "                     (= deth2 3) (= post2 18446744073709551615))) 2)\n"
+           "          ((not (and (fx>= vtail 0) (fx= (fxand (fxshr vtail 8) 4095) 12)\n"
+           "                     (fx= (fxand (fxshr vtail 20) 4095) 0) (fx= (fxand (fxshr vtail 32) 1) 1))) 3)\n"
+           "          ((not (and (= txs 1) (= txav 1) (fx= (fxand fl2 64) 0)\n"
+           "                     (= tflg 16) (= whi 6) (= wlo 92))) 4)\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Production-linked trap test (`uk_os.o`) verifying via POSIX fork+waitpid that:
+;; (a) valid owned RX descriptor ("ok") exits cleanly with WIFEXITED && WEXITSTATUS == 0,
+;; (b) unowned (avail=1) and duplicate (avail=2) RX descriptors die strictly by SIGILL (WIFSIGNALED && WTERMSIG == 4),
+;; (c) a child calling _exit(132) does NOT satisfy WIFSIGNALED (eliminating exit-code spoofing).
+(def- check-rx-duplicate-and-unowned-trap ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7/rx-duplicate-and-unowned-trap"
+    (host-unit-app work "rx_trap_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c c-fork \"fork\" () -> i32)\n"
+           "(extern-c c-waitpid \"waitpid\" ((pid i32) (st i64) (opts i32)) -> i32)\n"
+           "(extern-c c-exit \"_exit\" ((code i32)) -> void)\n"
+           "(extern-c k-rxpoll \"rx_poll_os\" ((q i64) (ql i64) (m i64) (ml i64)) -> i64)\n"
+           "(def- sig-p ((w i64)) -> bool (let ((s (fxand w 127))) (and (fx> s 0) (fx< s 127))))\n"
+           "(def- exit-p ((w i64)) -> bool (fx= (fxand w 127) 0))\n"
+           "(def- run-case ((mode i64)) -> i64 !ffi\n"
+           "  (let* ((st (c-calloc 1 8))\n"
+           "         (pid (c-fork)))\n"
+           "    (if (fx= pid 0)\n"
+           "      (let* ((q (c-calloc 1 8388608)) (m (c-calloc 1 4096)))\n"
+           "        (cond\n"
+           "          ((fx= mode 0)\n"
+           "           (progn (ffi-write-u64 q 712 2) (ffi-write-u64 q 672 1)\n"
+           "                  (ffi-write-u16 q 12290 1) (ffi-write-u64 q 12292 (fxshl 10 32))\n"
+           "                  (let ((n (k-rxpoll q 8388608 m 4096)))\n"
+           "                    (c-exit (if (and (fx= n 1) (= (ffi-read-u16 q 8194) 1)) 0 9)) 0)))\n"
+           "          ((fx= mode 1)\n"
+           "           (progn (ffi-write-u64 q 672 18446744073709551583)\n"
+           "                  (ffi-write-u16 q 12290 1) (ffi-write-u64 q 12292 (fxor 5 (fxshl 64 32)))\n"
+           "                  (k-rxpoll q 8388608 m 4096) (c-exit 0) 0))\n"
+           "          ((fx= mode 2)\n"
+           "           (progn (ffi-write-u64 q 672 18446744073709551615) (ffi-write-u16 q 12290 2)\n"
+           "                  (ffi-write-u64 q 12292 (fxor 7 (fxshl 64 32)))\n"
+           "                  (ffi-write-u64 q 12300 (fxor 7 (fxshl 64 32)))\n"
+           "                  (k-rxpoll q 8388608 m 4096) (c-exit 0) 0))\n"
+           "          (t (progn (c-exit 132) 0))))\n"
+           "      (if (fx<= pid 0)\n"
+           "        -1\n"
+           "        (if (fx= (c-waitpid pid st 0) pid) (fxand (ffi-read-i64-fx st 0) 65535) -1)))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let* ((w0 (run-case 0)) (w1 (run-case 1)) (w2 (run-case 2)) (w3 (run-case 3)))\n"
+           "    (cond ((not (and (fx>= w0 0) (exit-p w0) (fx= (fxand (fxshr w0 8) 255) 0))) 1)\n"
+           "          ((not (and (fx>= w1 0) (sig-p w1) (fx= (fxand w1 127) 4))) 2)\n"
+           "          ((not (and (fx>= w2 0) (sig-p w2) (fx= (fxand w2 127) 4))) 3)\n"
+           "          ((not (and (fx>= w3 0) (not (sig-p w3)) (exit-p w3) (fx= (fxand (fxshr w3 8) 255) 132))) 4)\n"
            "          (t 0))))\n")
       (list (cat work "/uk_os.o")))))
 
