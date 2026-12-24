@@ -2345,3 +2345,445 @@
 ;; True when x86-64 MIR list `is` contains an instruction with numeric opcode `op`.
 (def- xa-be-leaf-st-mir-has-op (is op)
   (cond ((null is) nil) ((and (pairp (car is)) (equal (car (car is)) op)) t) (t (xa-be-leaf-st-mir-has-op (cdr is) op))))
+
+;;; Native binary32 transport across a private leaf ABI. Verify both the input and the rewritten module.
+
+;; All callers share the same private relay. The ABI must change on both sides or on neither side.
+(def- xa-air-nf-st-fns (body)
+  (let ((pr (xa-air-parse-str (cat "(air-module nf
+    (func relay ((x f64)) -> (f64) (attrs loop-opt) (block e ((x f64)) (ret x))) " body ")"))))
+    (if (car pr) (xa-obj-add-fn-attr-fns (xa-air-mod-funcs (cdr pr)) "mod-local" nil) (error (str (cdr pr))))))
+
+;; Recompute effects after inserting the call and optional closure allocation.
+(def- xa-air-nf-st-mod (fs)
+  (let* ((m (xa-air-mk-mod "nf" nil (xa-air-l-fix-effects-opts fs nil) nil)) (vr (xa-air-verify-mod m)))
+    (if (car vr) m (error (str (cdr vr))))))
+
+;; Even a closed program must not forward raw bits. Check also that a stale cached opcode cannot turn the raw
+;; 0x7f800001 bitcast into a proven quiet source.
+(def- xa-air-nf-st-sink (ty body)
+  (let* ((fs (xa-air-nf-st-fns (cat "(func test () -> (" ty ") (attrs loop-opt)
+           (block e () (= (bits i32) (l.trunc (type i32) (i 2139095041)))
+             (= (x f32) (l.bitcast (type f32) bits)) (= (w f64) (l.cvt.f64.f32 x))
+             (= (r f64) (call (sym relay) w)) (= (s f32) (l.cvt.f32.f64 r)) " body " (ret out)))")))
+         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil))
+         (u (cadr input)) (vt (xa-air-fn-valtbl u))
+         (stale (put vt "x" (xa-air-uiv-set-nth (get vt "x") 5 "l.fadd" nil)))
+         (test (xa-air-uiv-set-nth u 7 stale nil))
+         (out (xa-air-opt-narrow-f32-mod (list (car input) test) (map) nil 'closed-x64)))
+    (and (xa-air-nf-st-mod input) (xa-air-nf-st-mod out)
+         (equal (xa-air-fn-rets (car out)) '("f64")) (has (xa-air-fn-valtbl (cadr out)) "s"))))
+
+;; Exercise the same PTW scan as production, including the non-caller branch for a foreign sibling.
+(def- xa-air-nf-st-closed (fs)
+  (xa-air-nf32-closed (xa-air-pwf-ptw-scan-module fs (map) (map) nil (xa-air-nf32-policy) nil)))
+
+;; A sibling outside the selected partition invalidates the proof for every arithmetic sink. No change
+;; to the private calls themselves, so a function-local or partition-only check would fail this test.
+(def- xa-air-nf-st-arith (ty body)
+  (let* ((fs (xa-air-nf-st-fns (cat "(func use ((x f32)) -> (" ty ") (attrs loop-opt)
+            (block e ((x f32)) (= (w f64) (l.cvt.f64.f32 x)) (= (r f64) (call (sym relay) w))
+              (= (s f32) (l.cvt.f32.f64 r)) " body " (ret out)))")))
+         (part (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil))
+         (arm (xa-obj-add-fn-attr-fns fs "tgt-a64" nil))
+         (closed (nth 4 (xa-air-pwf-ptw-par-prep-kd part (map) nil (map) nil nil t)))
+         (out (xa-air-opt-narrow-f32-mod part (map) 'partition closed)))
+    (and (eq closed 'closed-x64) (null (nth 4 (xa-air-pwf-ptw-par-prep part (map) nil (map))))
+         (xa-air-nf-st-mod part) (xa-air-nf-st-mod out)
+         (equal (xa-air-fn-rets (car out)) '("f32")) (not (has (xa-air-fn-valtbl (cadr out)) "s"))
+         (eq part (xa-air-opt-narrow-f32 part (map) 'partition)) (eq part (xa-air-opt-narrow-f32 part (map) nil))
+         (eq part (xa-air-opt-narrow-f32-mod part (map) 'partition t))
+         (eq arm (xa-air-opt-narrow-f32-mod arm (map) 'partition 'closed-x64))
+         (xa-air-nf-st-foreign part
+           '("(attrs ffi-export) (block e () (ret))" "(attrs ffi-cb) (block e () (ret))"
+             "(attrs c-abi) (block e () (ret))" "(attrs ffi-lib) (block e () (ret))"
+             "(attrs extern) (block e () (ret))" "(block e () (l.call.c (sym ext)) (ret))"
+             "(block e () (call.ext.ind (sym fn)) (ret))" "(block e () (h.asm) (ret))"
+             "(block e () (call.ext.raw (sym ext)) (ret))" "(block e () (call.ffi (sym ext)) (ret))"
+             "(block e () (h.call.c (sym ext)) (ret))" "(block e () (l.call.ind (sym ext)) (ret))"
+             "(block e () (l.asm) (ret))" "(block e () (h.const (sym rt_ffi_read_f32)) (ret))"
+             "(block e () (call.rt (sym rt_b_print) (cap ffi)) (ret))" "(block e () (tailcall.rt (sym rt_dlopen)))"
+             "(block e () (call (sym unresolved)) (ret))" "(block e () (tailcall (sym unresolved)))"
+             "(block e () (call.rt (sym rt_ffi_read_f32)) (ret))" "(block e () (call.rt (sym rt_dlopen)) (ret))"
+             "(block e () (call.rt (sym rt_c_unknown)) (ret))" "(block e () (call.rt (sym rt_b_unknown)) (ret))")))))
+
+;; Check the real no-seeds return as well as the cross-partition gate. These synthetic negative
+;; fixtures intentionally include opcodes not accepted by the verifier to catch permissive defaults.
+(def- xa-air-nf-st-foreign (part cases)
+  (if (null cases) t
+    (let* ((other (cadr (xa-air-nf-st-fns (cat "(func external () -> () " (car cases) ")"))))
+           (input (append part (xa-obj-add-fn-attr-fns (list other) "tgt-x64-sysv" nil)))
+           (ptw (xa-air-pwf-ptw-par-prep-kd input (map) nil (map) nil nil t))
+           (closed (nth 4 ptw)) (out (xa-air-opt-narrow-f32-mod part (map) 'partition closed)))
+      (and (null closed) (eq part out) (has (xa-air-fn-valtbl (cadr out)) "s")
+           (xa-air-nf-st-foreign part (cdr cases))))))
+
+;; Only Linux SysV executables may certify the absence of a foreign FP environment observer.
+(def- xa-air-nf-st-targets (cm targets)
+  (if (null targets) t
+    (let* ((td (xa-tgt-lookup (car targets))) (mo (xa-mt-opts-mk td nil nil "" 0 0)))
+      (and td (not (xa-air-nf32-standalone-p (xa-cmod-set-cflags cm (xa-cflags-with-mt nil mo))))
+           (xa-air-nf-st-targets cm (cdr targets))))))
+
+;; Even an empty AIR body cannot certify an object, library or a declaration-only FFI boundary.
+(def- xa-air-nf-st-standalone-p ()
+  (let* ((cm (xa-cmod-set-o2 (xa-cmod-new) t)) (x64 (xa-tgt-lookup "x86-64-linux"))
+         (obj (xa-cmod-set-cflags cm (xa-cflags-with-mt nil (xa-mt-opts-mk x64 t nil "" 0 0))))
+         (lib (xa-cmod-set-cflags cm (xa-cflags-with-mt nil (xa-mt-opts-mk x64 nil t "" 0 0)))))
+    (and (xa-air-nf32-standalone-p cm) (not (xa-air-nf32-standalone-p obj)) (not (xa-air-nf32-standalone-p lib))
+         (xa-air-nf-st-targets cm '("android-x64" "win64" "x86-64-alienos" "x86-64-none" "aarch64-linux" "wasm32-wasi"))
+         (not (xa-air-nf32-standalone-p (xa-cmod-set-cflags cm '(nil nil t))))
+         (not (xa-air-nf32-standalone-p (xa-cmod-with-otel cm t)))
+         (not (xa-air-nf32-standalone-p (xa-cmod-set-typtbl cm (list nil (xa-sb-put " ?ffi_cb_used" t nil)))))
+         (not (xa-air-nf32-standalone-p (xa-cmod-set-typtbl cm (list nil (xa-sb-put " ?ffi_ind_used" t nil)))))
+         (not (xa-air-nf32-standalone-p (xa-cmod-set-ffi cm '((external)))))
+         (not (xa-air-nf32-standalone-p (xa-cmod-set-ffi cm '(nil exported)))))))
+
+;; Every arithmetic sink folds in a closed program only. Both splat encodings and a bitcast forward raw bits.
+(def xa-air-nf-st-sinks-p () -> bool
+  (let ((v "(v f32 4)") (bc "(= (b (v f32 4)) (v.broadcast s)) "))
+    (and (xa-air-nf-st-standalone-p)
+         (xa-air-nf-st-arith "f32" "(= (out f32) (l.fadd s s))")
+         (xa-air-nf-st-arith v (cat bc "(= (out (v f32 4)) (v.add b b))"))
+         (xa-air-nf-st-arith "f32" "(= (out f32) (l.fma s s s))")
+         (xa-air-nf-st-arith "f32" "(= (out f32) (l.fmsub s s s))")
+         (xa-air-nf-st-arith v (cat bc "(= (out (v f32 4)) (v.fma b b b))"))
+         (xa-air-nf-st-sink v "(= (out (v f32 4)) (v.broadcast s))")
+         (xa-air-nf-st-sink v "(= (out (v f32 4)) (v.broadcast (type (v f32 4)) s))")
+         (xa-air-nf-st-sink "i32" "(= (out i32) (l.bitcast (type i32) s))"))))
+
+;; A foreign call can read MXCSR after widening 0x7f800001 but before the quieting arithmetic.
+;; In the second case the selected operand is finite, so the sink never sees the signaling arm.
+(def- xa-air-nf-st-observer (select-p)
+  (let* ((read-flags " (= (flags i64) (call.ext (sym read_mxcsr) (i 0)) (cap ffi)) ")
+         (add " (= (out f32) (l.fadd s s)) ")
+         (fs (xa-air-nf-st-fns (cat "(func test () -> (f32) (attrs loop-opt (caps ffi))
+           (block e () (= (bits i32) (l.trunc (type i32) (i 2139095041)))
+             (= (x f32) (l.bitcast (type f32) bits)) (= (w f64) (l.cvt.f64.f32 x)) "
+           (if select-p "(= (c b1) (l.eq (i 0) (i 0))) (= (zero f64) (l.bitcast (type f64) (i 0)))
+             (= (f f32) (l.cvt.f32.f64 zero)) (= (z f64) (l.cvt.f64.f32 f)) (= (a f64) (l.select c z w))" "")
+           " (= (r f64) (call (sym relay) " (if select-p "a" "w") ")) (= (s f32) (l.cvt.f32.f64 r))"
+           (if select-p (cat add read-flags) (cat read-flags add)) " (ret out)))")))
+         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil))
+         (out (xa-air-opt-narrow-f32-mod input (map) nil (xa-air-nf-st-closed input))))
+    (and (xa-air-nf-st-mod input) (xa-air-nf-st-mod out) (eq input out)
+         (has (xa-air-fn-valtbl (cadr out)) "w") (has (xa-air-fn-valtbl (cadr out)) "s"))))
+
+;; A quiet product of normal inputs can be subnormal: 2^-126 * 0.5 = 2^-127 (0x00400000). Widening it sets
+;; MXCSR.DE before the foreign read, so quiet arithmetic needs the module proof as much as raw bits do.
+(def- xa-air-nf-st-subnormal-p ()
+  (let* ((read-flags "(= (flags i64) (call.ext (sym read_mxcsr) (i 0)) (cap ffi)) ")
+         (fs (xa-air-nf-st-fns (cat "(func test () -> (i32) (attrs loop-opt (caps ffi))
+           (block e () (= (xb i32) (l.trunc (type i32) (i 8388608))) (= (x f32) (l.bitcast (type f32) xb))
+             (= (yb i32) (l.trunc (type i32) (i 1056964608))) (= (y f32) (l.bitcast (type f32) yb))
+             (= (m f32) (l.fmul x y)) (= (w f64) (l.cvt.f64.f32 m)) (= (r f64) (call (sym relay) w)) "
+           read-flags "(= (s f32) (l.cvt.f32.f64 r)) (= (out i32) (l.bitcast (type i32) s)) (ret out)))
+           (func local ((x f32) (y f32)) -> (f32) (attrs loop-opt (caps ffi))
+             (block e ((x f32) (y f32)) (= (m f32) (l.fmul x y)) (= (w f64) (l.cvt.f64.f32 m)) "
+           read-flags "(= (s f32) (l.cvt.f32.f64 w)) (ret s)))")))
+         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil)) (open (xa-air-nf-st-closed input))
+         (local (nth 2 input)) (out (xa-air-opt-narrow-f32-mod input (map) nil 'closed-x64))
+         (vt (xa-air-fn-valtbl (cadr out))) (folded (xa-air-opt-narrow-local-f32 local 'closed-x64)))
+    (and (null open) (xa-air-nf-st-mod input) (xa-air-nf-st-mod out)
+         (eq input (xa-air-opt-narrow-f32-mod input (map) nil open))
+         (eq input (xa-air-opt-narrow-f32-mod input (map) 'partition open))
+         (eq input (xa-air-opt-narrow-f32 input (map) nil)) (eq local (xa-air-opt-narrow-local-f32 local open))
+         (equal (xa-air-fn-rets (car out)) '("f32")) (not (has vt "w")) (not (has vt "s"))
+         (fx= (xa-air-opt-st-count-op folded "l.cvt.f64.f32") 0) (fx= (xa-air-opt-st-count-op folded "l.cvt.f32.f64") 0))))
+
+;; Feed the same full module into the small-module context and parallel prepass. Run the latter's
+;; actual worker on a local select, not a test-built context or a direct invocation of the fold.
+(def- xa-air-nf-st-route (foreign)
+  (let* ((cm (xa-cmod-set-o2 (xa-cmod-new) t))
+         (fs (xa-air-nf-st-fns (cat "(func use ((x f32)) -> (f32) (attrs loop-opt)
+            (block e ((x f32)) (= (w f64) (l.cvt.f64.f32 x)) (= (r f64) (call (sym relay) w))
+              (= (s f32) (l.cvt.f32.f64 r)) (= (v f32) (l.fadd s s)) (ret v)))
+          (func worker ((x f32) (y f32) (n i64)) -> (f32) (attrs loop-opt)
+            (block e ((x f32) (y f32) (n i64)) (= (c b1) (l.ne n (i 0)))
+              (= (a f64) (l.cvt.f64.f32 x)) (= (b f64) (l.cvt.f64.f32 y)) (= (p f64) (l.select c a b))
+              (= (s f32) (l.cvt.f32.f64 p)) (= (v f32) (l.fadd s s)) (ret v))) "
+           (if foreign "(func other () -> (i64) (attrs (caps ffi)) (block e ()
+             (= (flags i64) (call.ext (sym read_mxcsr) (i 0)) (cap ffi)) (ret flags)))" ""))))
+         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil)) (m (xa-air-nf-st-mod input))
+         (cw (xa-air-ptw-cw-mk-ctx cm m "use" nil nil t)) (out (xa-air-opt-narrow-f32 input (map) cw))
+         (seeds (xa-air-opt-kd-collect-seeds input nil))
+         (prep (xa-air-m4b-par-ptw-ctx cm nil (cons input (map)) nil (map) seeds nil nil nil))
+         (kd (cadr prep)) (worker (nth 2 (car (car prep)))) (token (if foreign nil 'closed-x64))
+         (local (car (xa-lvf-par-reuse-or-opt-on worker nil (map) kd nil nil))))
+    (and (vecp cw) (eq (vec-ref cw 6) token) (xa-air-nf-st-mod out)
+         (equal (xa-air-fn-rets (car out)) (if foreign '("f64") '("f32")))
+         (eq (get (car kd) '__nf32_closed__) token) (xa-air-nf-st-mod (list local))
+         (fx= (xa-air-opt-st-count-op local "l.cvt.f64.f32") (if foreign 2 0))
+         (fx= (xa-air-opt-st-count-op local "l.cvt.f32.f64") (if foreign 1 0)))))
+
+;;; An in-place writer and its calling loop seed the partition, so the prepass splits the module and rewrites the
+;;; selected half. `top` also sends a rounded square through the private relay `rly`, which joins the selected half
+;;; and is not inlined because of its self tailcall. A foreign sibling stays in the other half. Only the token can
+;;; tell the partition apart from one in a closed program, so any other proof narrows `rly` in both cases.
+
+;; Build the seeded module, with a sibling that reads the FP flags when `foreign`.
+(def- xa-air-nf-st-seeded-fns (foreign)
+  (let ((fs (xa-air-nf-st-fns (cat "(func fill ((i val) (n val) (x val) (o val)) -> (val) (attrs loop-opt)
+             (block e ((i val) (n val) (x val) (o val)) (= (i0 val) (h.check (kind fix) i)) (= (n0 val) (h.check (kind fix) n))
+               (= (x0 val) (h.check (kind f64) x)) (= (o0 val) (h.check (kind f32-vec) o)) (jump (hdr i0 o0)))
+             (block hdr ((k val) (v val)) (attrs loop-header) (= (c b1) (h.fx.ge k n0)) (br c done body))
+             (block body () (= (one val) (h.const (i 1))) (= (k1 val) (h.fx.add k one))
+               (= (v1 val) (call.rt (sym rt_fbip_f32_vec_set) v k x0)) (jump (hdr k1 v1)))
+             (block done () (ret v)))
+           (func rows ((j val) (n val) (x val) (o val)) -> (val) (attrs loop-opt)
+             (block e ((j val) (n val) (x val) (o val)) (= (j0 val) (h.check (kind fix) j)) (= (n0 val) (h.check (kind fix) n))
+               (= (o0 val) (h.check (kind f32-vec) o)) (jump (hdr j0 o0)))
+             (block hdr ((k val) (v val)) (attrs loop-header) (= (c b1) (h.fx.ge k n0)) (br c done body))
+             (block body () (= (one val) (h.const (i 1))) (= (k1 val) (h.fx.add k one))
+               (= (v1 val) (call (sym fill) k n0 x v)) (jump (hdr k1 v1)))
+             (block done () (ret v)))
+           (func rly ((x f64) (m i64)) -> (f64) (attrs loop-opt)
+             (block e ((x f64) (m i64)) (= (c b1) (l.ne m (i 0))) (br c again done))
+             (block again () (= (m1 i64) (l.sub m (i 1))) (tailcall (sym rly) x m1)) (block done () (ret x)))
+           (func top ((j val) (n val) (x val) (o val) (q i64)) -> (val) (attrs loop-opt)
+             (block e ((j val) (n val) (x val) (o val) (q i64)) (= (x0 val) (h.check (kind f64) x))
+               (= (u f64) (h.f64.unbox x0)) (= (a f32) (l.cvt.f32.f64 u)) (= (b f32) (l.fmul a a)) (= (w f64) (l.cvt.f64.f32 b))
+               (= (r f64) (call (sym rly) w q)) (= (s f32) (l.cvt.f32.f64 r)) (= (z f32) (l.fadd s s))
+               (= (zw f64) (l.cvt.f64.f32 z)) (= (bx val) (h.f64.box zw)) (= (v val) (call (sym rows) j n bx o)) (ret v))) "
+           (if foreign "(func other () -> (i64) (attrs (caps ffi)) (block e ()
+             (= (flags i64) (call.ext (sym read_mxcsr) (i 0)) (cap ffi)) (ret flags)))" "")))))
+    (xa-air-mod-funcs (xa-air-nf-st-mod (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil)))))
+
+;; Find the function `nm` in a partition, or return nil.
+(def- xa-air-nf-st-find (fs nm)
+  (cond ((null fs) nil) ((equal (xa-air-fn-name (car fs)) nm) (car fs)) (t (xa-air-nf-st-find (cdr fs) nm))))
+
+;; Check a prepass result: `rly` is in the selected half with both ends of type `ty`, and that half verifies.
+(def- xa-air-nf-st-seeded-rly (ptw token ty) -> bool
+  (let ((f (xa-air-nf-st-find (nth 1 ptw) "rly")))
+    (and (pairp (nth 0 ptw)) (pairp (nth 2 ptw)) (eq (nth 4 ptw) token) f (xa-air-nf-st-mod (nth 1 ptw))
+         (equal (cadr (car (xa-air-fn-params f))) ty) (equal (xa-air-fn-rets f) (list ty)))))
+
+;; The prepass and the production worker context must narrow `rly` exactly when neither half can observe FP flags.
+;; Then run the worker itself on `top`, which may drop only the two conversions around the relay.
+(def- xa-air-nf-st-seeded (foreign) -> bool
+  (let* ((input (xa-air-nf-st-seeded-fns foreign)) (kd (xa-air-opt-kd-collect-seeds input nil))
+         (token (if foreign nil 'closed-x64)) (ty (if foreign "f64" "f32"))
+         (ptw (xa-air-pwf-ptw-par-prep-kd input (map) nil (map) kd nil t))
+         (open (xa-air-pwf-ptw-par-prep-kd input (map) nil (map) kd nil nil))
+         (prep (xa-air-m4b-par-ptw-ctx (xa-cmod-set-o2 (xa-cmod-new) t) nil (cons input (map)) nil (map) kd nil nil nil))
+         (kd1 (cadr prep)) (top (xa-air-nf-st-find (nth 1 (car prep)) "top"))
+         (out (car (xa-lvf-par-reuse-or-opt-on (cons nil top) t (map) kd1 nil nil))))
+    (and (pairp (nth 2 (xa-air-pwf-ptw-scan-all input (map) (map) nil)))
+         (xa-air-nf-st-seeded-rly ptw token ty) (xa-air-nf-st-seeded-rly open nil "f64")
+         (xa-air-nf-st-seeded-rly (car prep) token ty) (eq (get (car kd1) '__nf32_closed__) token)
+         (fx= (xa-air-opt-st-count-op out "l.cvt.f64.f32") (if foreign 2 1))
+         (fx= (xa-air-opt-st-count-op out "l.cvt.f32.f64") (if foreign 2 1)))))
+
+;; Require a narrow relay with every function pure Alien, and a wide one as soon as a foreign sibling is present.
+(def xa-air-nf-st-seeded-p () -> bool (and (xa-air-nf-st-seeded nil) (xa-air-nf-st-seeded t)))
+
+;; A sibling that can read FP flags invalidates both module-wide and per-worker closure.
+(def xa-air-nf-st-routes-p () -> bool
+  (and (xa-air-nf-st-observer nil) (xa-air-nf-st-observer t) (xa-air-nf-st-subnormal-p)
+       (xa-air-nf-st-route nil) (xa-air-nf-st-route t)))
+
+;; The first conversion pair quiets arbitrary bits and must stay. Fold the second pair, but not a
+;; separate conversion cycle across two unreachable blocks (same-block forward uses are illegal).
+(def xa-air-nf-st-local-p () -> bool
+  (let* ((pr (xa-air-parse-str "(air-module nf (func test ((x f32)) -> (f32) (attrs loop-opt)
+            (block e ((x f32)) (= (w f64) (l.cvt.f64.f32 x)) (= (q f32) (l.cvt.f32.f64 w))
+              (= (r f64) (l.cvt.f64.f32 q)) (= (s f32) (l.cvt.f32.f64 r)) (ret s))
+            (block dead1 () (= (a f64) (l.cvt.f64.f32 b)) (jump dead2))
+            (block dead2 () (= (b f32) (l.cvt.f32.f64 a)) (ret b))))"))
+         (fs (xa-air-mod-funcs (cdr pr))) (f (car fs))
+         (wasm (car (xa-obj-add-fn-attr-fns fs "tgt-wasm" nil)))
+         (x64 (car (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil)))
+         (out (xa-air-opt-narrow-local-f32 x64 'closed-x64)) (vt (xa-air-fn-valtbl out)))
+    (and (car pr) (xa-air-nf-st-mod fs) (xa-air-nf-st-mod (list out))
+         (eq f (xa-air-opt-narrow-local-f32 f 'closed-x64)) (eq wasm (xa-air-opt-narrow-local-f32 wasm 'closed-x64))
+         (eq x64 (xa-air-opt-narrow-local-f32 x64 nil)) (eq x64 (xa-air-opt-narrow-local-f32 x64 t))
+         (has vt "w") (has vt "q") (not (has vt "r")) (not (has vt "s"))
+         (equal (xa-air-v-val-type "a" vt) "f64") (equal (xa-air-v-val-type "b" vt) "f32"))))
+
+;; l.copy is an optimizer pseudo-op, not a public AIR opcode. Run the verifier's dominance check
+;; directly on that form (only entry is reachable); verify the call and select forms in full.
+(def- xa-air-nf-st-dead-verify (fs)
+  (let* ((f (cadr fs)) (bs (xa-air-fn-blocks f)))
+    (if (fx= (xa-air-opt-st-count-op f "l.copy") 0) (xa-air-nf-st-mod fs)
+      (null (xa-air-v-check-dom-blks bs 0 (vec-len bs) (put (map) 0 0) (xa-air-fn-valtbl f)
+              (put (map) 0 0) (map) (xa-air-fn-name f) nil)))))
+
+;; Cross-block references in dead code are verifier-legal, but redirecting a use to a later
+;; instruction in its own block is not. Require an unrelated live fold and identical dead blocks.
+(def- xa-air-nf-st-dead (first second)
+  (let* ((fs (xa-air-nf-st-fns (cat "(func test ((x f32)) -> (f32) (attrs loop-opt)
+           (block e ((x f32)) (= (w f64) (l.cvt.f64.f32 x)) (= (s f32) (l.cvt.f32.f64 w))
+             (= (out f32) (l.fadd s s)) (ret out))
+           (block dead1 () " first " (jump dead2)) (block dead2 () " second "))")))
+         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil)) (bs (xa-air-fn-blocks (cadr input)))
+         (out (xa-air-opt-narrow-f32-mod input (map) nil 'closed-x64)) (ns (xa-air-fn-blocks (cadr out))))
+    (and (xa-air-nf-st-dead-verify input) (xa-air-nf-st-dead-verify out) (not (has (xa-air-fn-valtbl (cadr out)) "s"))
+         (equal (xa-air-fn-rets (car out)) '("f64"))
+         (eq (at bs 1) (at ns 1)) (eq (at bs 2) (at ns 2)))))
+
+;; A dead operand can name a live wide relay or a quiet narrowing. Either name must survive, and
+;; an unreachable call or tailcall alone must suffice to pin the private signature.
+(def- xa-air-nf-st-pin (dead)
+  (let* ((fs (xa-air-nf-st-fns (cat "(func test ((d f64)) -> (f32) (attrs loop-opt)
+           (block e ((d f64)) (= (x f32) (l.cvt.f32.f64 d)) (= (w f64) (l.cvt.f64.f32 x))
+             (= (r f64) (call (sym relay) w)) (= (s f32) (l.cvt.f32.f64 r)) (ret s)) " dead ")
+           (func other ((z f64)) -> (f64) (attrs loop-opt) (block e ((z f64)) (ret z)) "
+           (if (equal dead "") "(block dead () (tailcall (sym relay) z))" "") ")")))
+         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil))
+         (out (xa-air-opt-narrow-f32-mod input (map) nil 'closed-x64)))
+    (and (xa-air-nf-st-mod input) (xa-air-nf-st-mod out) (eq input out))))
+
+;; Reject stale block numbering before the incremental rebuilder can silently fall back to renumbering.
+(def- xa-air-nf-st-bad-index ()
+  (let* ((fs (xa-air-nf-st-fns "(func test ((x f32)) -> (f32) (attrs loop-opt)
+           (block e ((x f32)) (= (w f64) (l.cvt.f64.f32 x)) (jump (j w)))
+           (block j ((a f64)) (= (s f32) (l.cvt.f32.f64 a)) (= (out f32) (l.fadd s s)) (ret out)))"))
+         (f (cadr (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil))) (bs (xa-air-fn-blocks f))
+         (bad (xa-air-uiv-set-nth f 6 (put bs 1 (put (at bs 1) 1 77)) nil)) (missing (xa-air-uiv-set-nth f 9 nil nil)))
+    (and (not (eq f (xa-air-opt-narrow-local-f32 f 'closed-x64))) (eq bad (xa-air-opt-narrow-local-f32 bad 'closed-x64))
+         (eq missing (xa-air-opt-narrow-local-f32 missing 'closed-x64)))))
+
+;; Cover a cycle through either relay form and an acyclic use that would jump forward past its def.
+(def xa-air-nf-st-dead-p () -> bool
+  (let ((cycle "(= (a f64) (l.cvt.f64.f32 b)) (= (v f32) (l.fadd b b)) (ret v)"))
+    (and (xa-air-nf-st-dead "(= (r f64) (l.copy a)) (= (b f32) (l.cvt.f32.f64 r))" cycle)
+         (xa-air-nf-st-dead "(= (r f64) (call (sym relay) a)) (= (b f32) (l.cvt.f32.f64 r))" cycle)
+         (xa-air-nf-st-dead "(= (c b1) (l.eq (i 0) (i 0))) (= (r f64) (l.select c a a)) (= (q f32) (l.fadd x x))"
+           "(= (a f64) (l.cvt.f64.f32 q)) (= (b f32) (l.cvt.f32.f64 r)) (ret b)")
+         (xa-air-nf-st-pin "(block dead () (= (a f64) (l.fadd w w)) (ret x))")
+         (xa-air-nf-st-pin "(block dead () (ret s))")
+         (xa-air-nf-st-pin "(block dead () (= (a f64) (call (sym relay) d)) (ret x))")
+         (xa-air-nf-st-pin "") (xa-air-nf-st-bad-index))))
+
+;; A caller that narrows the shared relay end to end unless something else pins it.
+(def- xa-air-nf-st-use () -> str
+  "(func use ((d f64)) -> (f32) (attrs loop-opt)
+     (block e ((d f64)) (= (x f32) (l.cvt.f32.f64 d)) (= (w f64) (l.cvt.f64.f32 x))
+       (= (r f64) (call (sym relay) w)) (= (s f32) (l.cvt.f32.f64 r)) (ret s))) ")
+
+;; A real caller of the same callee, outside the partition or profile, must pin the entire component.
+(def- xa-air-nf-st-boundary (mode narrow)
+  (let* ((outside (or (eq mode 'outside) (eq mode 'str-call) (eq mode 'str-tail)))
+         (other (cond ((eq mode 'closure) "(func escape () -> (val) (block e () (= (cl val) (h.clo.new (sym relay))) (ret cl)))")
+                      ((eq mode 'str-tail) "(func other ((d f64)) -> (f64) (attrs loop-opt)
+                         (block e ((d f64)) (tailcall (str \"relay\") d)))")
+                      ((or (stringp mode) outside)
+                       (cat "(func other ((d f64)) -> (f32) (attrs loop-opt " (if (stringp mode) mode "") ")
+                          (block e ((d f64)) (= (q f32) (l.cvt.f32.f64 d)) (= (a f64) (l.cvt.f64.f32 q))
+                            (= (v f64) (call " (if (eq mode 'str-call) "(str \"relay\")" "(sym relay)") " a))
+                            (= (z f32) (l.cvt.f32.f64 v)) (ret z)))"))
+                      (t "")))
+         (fs (xa-air-nf-st-fns (cat (xa-air-nf-st-use) other)))
+         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil)) (exp (put (map) "relay" t))
+         (part (or outside (eq mode 'inside)))
+         (pt (if part (xa-air-pwf-ptw-part input (put exp "use" t) nil nil) (cons input nil)))
+         (ext (xa-air-pwf-ext-refs-hfns (cdr pt) (map)))
+         (cw (if part 'partition (vec t (if (eq mode 'export) exp (map)) nil t nil (map))))
+         (out (xa-air-opt-narrow-f32-mod (car pt) ext cw 'closed-x64)))
+    (and (xa-air-nf-st-mod input) (xa-air-nf-st-mod (append out (cdr pt)))
+         (eq (has ext "relay") outside)
+         (equal (cadr (car (xa-air-fn-params (car out)))) (if narrow "f32" "f64"))
+         (equal (xa-air-fn-rets (car out)) (if narrow '("f32") '("f64"))))))
+
+;; Positive controls exercise identical call shapes with the only pin removed.
+(def xa-air-nf-st-boundaries-p () -> bool
+  (and (xa-air-nf-st-boundary nil t) (xa-air-nf-st-boundary 'export nil)
+       (xa-air-nf-st-boundary 'inside t) (xa-air-nf-st-boundary 'outside nil)
+       (xa-air-nf-st-boundary 'str-call nil) (xa-air-nf-st-boundary 'str-tail nil)
+       (xa-air-nf-st-boundary "" t) (xa-air-nf-st-boundary "opt-size" nil) (xa-air-nf-st-boundary "ffi-export" nil)
+       (xa-air-nf-st-boundary 'closure nil)))
+
+;;; The reference is in a live, unreachable or off-profile body, or in a function left out of the partition. Repeat
+;;; with unrelated conversions in the same body, since the pass skips most operands without any.
+
+;; Reference the relay only through a runtime opcode, never through a direct call. The name of another routine
+;; must not pin it.
+(def- xa-air-nf-st-rt-case (ref where mixed)
+  (let* ((body (if (string-eq-at ref 0 "tailcall") (cat "(" ref " d)") (cat "(= (v f64) (" ref " d)) (ret v)")))
+         (pre (if mixed "(= (q f32) (l.cvt.f32.f64 d)) (= (a f64) (l.cvt.f64.f32 q)) (= (z f32) (l.cvt.f32.f64 a)) " ""))
+         (fs (xa-air-nf-st-fns (cat (xa-air-nf-st-use) "(func other ((d f64)) -> (f64) (attrs loop-opt"
+               (if (eq where 'size) " opt-size" "") ") (block e ((d f64)) " pre
+               (if (eq where 'dead) "(ret d)) (block dead () " "") body "))")))
+         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil)) (part (eq where 'outside))
+         (pt (if part (xa-air-pwf-ptw-part input (put (put (map) "relay" t) "use" t) nil nil) (cons input nil)))
+         (pin (fx>= (string-find ref "relay" 0) 0)) (ty (if pin "f64" "f32"))
+         (ext (xa-air-pwf-ext-refs-hfns (cdr pt) (map)))
+         (out (xa-air-opt-narrow-f32-mod (car pt) ext (if part 'partition nil) 'closed-x64)))
+    (and (xa-air-nf-st-mod input) (xa-air-nf-st-mod (append out (cdr pt))) (eq (has ext "relay") (and part pin))
+         (or mixed (eq (eq (car pt) out) pin)) (equal (cadr (car (xa-air-fn-params (car out)))) ty)
+         (equal (xa-air-fn-rets (car out)) (list ty)))))
+
+;; Try every runtime reference in every kind of body.
+(def- xa-air-nf-st-rt-all (refs wheres) -> bool
+  (cond ((null refs) t)
+        ((null wheres) (xa-air-nf-st-rt-all (cdr refs) '(live dead size outside)))
+        ((not (and (xa-air-nf-st-rt-case (car refs) (car wheres) nil) (xa-air-nf-st-rt-case (car refs) (car wheres) t))) nil)
+        (t (xa-air-nf-st-rt-all refs (cdr wheres)))))
+
+;; An unreachable exit of the relay itself also fixes its result type. The constant operand ensures that no
+;; tracked value pins the component instead. Only an exit that returns nothing leaves the relay free to change.
+(def- xa-air-nf-st-rt-exit (exit narrow)
+  (let* ((fs (xa-air-nf-st-fns (cat "(func use ((d f64)) -> (f32) (attrs loop-opt)
+            (block e ((d f64)) (= (x f32) (l.cvt.f32.f64 d)) (= (w f64) (l.cvt.f64.f32 x))
+              (= (r f64) (call (sym inner) w)) (= (s f32) (l.cvt.f32.f64 r)) (ret s)))
+          (func inner ((x f64)) -> (f64) (attrs loop-opt) (block e ((x f64)) (ret x)) (block dead () " exit "))")))
+         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil))
+         (out (xa-air-opt-narrow-f32-mod input (map) nil 'closed-x64)))
+    (and (xa-air-nf-st-mod input) (xa-air-nf-st-mod out) (eq (eq input out) (not narrow))
+         (equal (xa-air-fn-rets (nth 2 out)) (if narrow '("f32") '("f64"))))))
+
+;; The verifier checks a `tailcall.rt` result by symbol or string, but a `call.rt` only by symbol (W13-B ABI). Pinning
+;; the relay for a string-encoded `call.rt` is conservative.
+(def xa-air-nf-st-rt-targets-p () -> bool
+  (and (xa-air-nf-st-rt-exit "(unreachable)" t) (xa-air-nf-st-rt-exit "(ret (f 1.0))" nil)
+       (xa-air-nf-st-rt-exit "(tailcall (sym relay) (f 1.0))" nil)
+       (xa-air-nf-st-rt-exit "(tailcall.rt (sym relay) (f 1.0))" nil)
+       (xa-air-nf-st-rt-exit "(tailcall.rt (str \"relay\") (f 1.0))" nil)
+       (xa-air-nf-st-rt-all '("tailcall.rt (str \"relay\")" "tailcall.rt (sym relay)" "call.rt (str \"relay\")"
+                         "call.rt (sym relay)" "tailcall.rt (str \"rt_other\")" "call.rt (str \"rt_other\")")
+         '(live dead size outside))))
+
+;;; The verifier accepts a stray block operand in two places: as a surplus operand of `v.broadcast`, and in a direct
+;;; call or tailcall whose target is not in the module. It then checks that edge like any other, so the block
+;;; parameter must keep the type of the operand.
+
+;; Narrow the join `p` unless `inst`, or the exit of the other branch, also passes it an f64 literal.
+(def- xa-air-nf-st-blk-use (inst exit narrow)
+  (let* ((fs (xa-air-nf-st-fns (cat "(func test ((d f64)) -> (f32) (attrs loop-opt)
+           (block e ((d f64)) (= (x f32) (l.cvt.f32.f64 d)) (= (w f64) (l.cvt.f64.f32 x))
+             (= (c b1) (l.eq (i 0) (i 0))) " inst " (br c (j w) (k)))
+           (block j ((p f64)) (= (s f32) (l.cvt.f32.f64 p)) (ret s)) (block k () " exit "))")))
+         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil))
+         (out (xa-air-opt-narrow-f32-mod input (map) nil 'closed-x64)) (vt (xa-air-fn-valtbl (cadr out))))
+    (and (xa-air-nf-st-mod input) (xa-air-nf-st-mod out) (eq (eq input out) (not narrow))
+         (equal (xa-air-v-val-type "p" vt) (if narrow "f32" "f64")) (eq (has vt "s") (not narrow)))))
+
+;; Both canonical splats and a call without a block operand leave `p` free. Every block operand pins it.
+(def xa-air-nf-st-blk-uses-p () -> bool
+  (and (xa-air-nf-st-blk-use "(= (b (v f32 4)) (v.broadcast x))" "(ret x)" t)
+       (xa-air-nf-st-blk-use "(= (b (v f32 4)) (v.broadcast (type (v f32 4)) x))" "(ret x)" t)
+       (xa-air-nf-st-blk-use "(= (v f64) (call (sym absent) (f 1.0)))" "(ret x)" t)
+       (xa-air-nf-st-blk-use "" "(tailcall (sym absent) (f 1.0))" t)
+       (xa-air-nf-st-blk-use "(= (b (v f32 4)) (v.broadcast x (blk j (f 1.0))))" "(ret x)" nil)
+       (xa-air-nf-st-blk-use "(= (v f64) (call (sym absent) (blk j (f 1.0))))" "(ret x)" nil)
+       (xa-air-nf-st-blk-use "(= (v f64) (call.u (str \"absent\") (blk j (f 1.0))))" "(ret x)" nil)
+       (xa-air-nf-st-blk-use "" "(tailcall (sym absent) (blk j (f 1.0)))" nil)
+       (xa-air-nf-st-blk-use "" "(tailcall.u (sym absent) (blk j (f 1.0)))" nil)))
+
+;; Emit verified AIR for the native parity suite. Refuse a vacuous test where the call stayed wide.
+(def xa-air-nf-st-emit-cli () (!io !fs-rw)
+  (let* ((args (xa-obj-cli-after-dd (sys-argv)))
+         (fs (xa-air-nf-st-fns (read-file (car args))))
+         (input (xa-obj-add-fn-attr-fns fs (nth 2 args) nil))
+         (ref (nth 3 args))
+         (out (xa-air-opt-narrow-f32-mod input (map) nil (xa-air-nf-st-closed input))))
+    (if (and (xa-air-nf-st-mod input) (equal (xa-air-fn-rets (car out)) '("f32"))
+             (equal (cadr (car (xa-air-fn-params (car out)))) "f32"))
+      ;; The standalone ELF stubs have no stack-error runtime. Add noguard only after the ABI proof.
+      (let* ((checked (xa-air-nf-st-mod out)) (fns (xa-obj-add-fn-attr-fns (xa-air-mod-funcs checked) "noguard" nil))
+             (m (xa-air-mk-mod "nf" nil fns '("privileged"))))
+        (if ref (xa-obj-write-file ref (xa-air-print-mod (xa-air-mk-mod "nf" nil
+                  (xa-obj-add-fn-attr-fns (xa-air-mod-funcs (xa-air-nf-st-mod input)) "noguard" nil) '("privileged")))) nil)
+        (xa-obj-write-file (cadr args) (xa-air-print-mod m)) 0)
+      (error "expected a narrowed f32 argument and result"))))

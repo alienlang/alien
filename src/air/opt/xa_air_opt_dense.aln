@@ -1404,3 +1404,494 @@
     (t (let* ((blk (vec-ref blocks b)) (niv (vec-ref blk 4)) (tm (vec-ref blk 5))
               ((m1 !map) (if (or (null tm) (null (vec-ref tm 2))) m (xa-air-r2jt-ub-ops (vec-ref tm 2) nil b m))))
          (xa-air-r2jt-use-blks blocks (fx+ b 1) nb niv 0 (vec-len niv) b m1)))))
+
+;;; Closed-world binary32 transport. Every rewrite needs the whole-module token `'closed-x64`. No source
+;;; is exempt, not even one known to be quiet: without the token the module is left untouched.
+;;; Connect slots which must change representation together, including both directions of recursive calls.
+;;; A component needs a real widening and narrowing and no opaque f64 edge. If one of its sources may
+;;; signal, all of its sinks must also quiet. Both f32 and f64 already have the same native FP locations.
+;;; Do not change the Wasm signature or size profiles.
+
+;; Only the standalone M4b ELF driver can supply a closed program. In particular, an object can
+;; acquire an external observer at link time even if none of its own definitions is an export.
+(def xa-air-nf32-standalone-p (cm)
+  (and cm (xa-cmod-o2-strict-p cm) (xa-tgt-x64-p (xa-cmod-target-desc cm)) (xa-tgt-linux-p (xa-cmod-target-desc cm))
+       (not (xa-cmod-out-obj-p cm)) (not (xa-cmod-lib-mode-p cm)) (not (xa-cmod-sandbox-p cm))
+       (not (xa-cmod-otel-p cm)) (not (xa-ffi-cmod-cb-used-p cm)) (not (xa-ffi-cmod-ind-used-p cm))
+       (let ((ffi (xa-cmod-ffi cm))) (or (null ffi) (and (pairp ffi) (null (car ffi)) (null (cdr ffi)))))))
+
+;; List every op, runtime entry and attribute that a closed program may contain. Anything else withholds the
+;; token, including asm, indirect, closure and external calls. These are exact names, not prefixes.
+(def xa-air-nf32-policy ()
+  ;; Runtime entries are limited to arithmetic, containers, data processing, kernel I/O and actor primitives.
+  (vec
+    (xa-air-ptw-cw-to-map
+      '(jump br switch ret trap unreachable h.const h.refine h.is h.check h.null? h.eq h.equal h.car h.cdr h.cons
+        h.f64.box h.f64.unbox h.fx.add h.fx.sub h.fx.mul h.fx.div h.fx.mod h.fx.shl h.fx.shr h.fx.and h.fx.or h.fx.xor
+        h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq h.add h.sub h.mul h.div h.mod h.lt h.le h.ge h.gt h.num.eq
+        h.str.cat h.str.len h.str.byte h.vec.len h.vec.new h.vec.ref h.vec.set h.map.get h.arena.enter h.arena.exit
+        l.copy l.select l.trunc l.bitcast l.zext l.sext l.eq l.ne l.lt l.le l.ge l.gt l.uge l.ule l.ult l.ugt
+        l.and l.or l.xor l.sar l.shl l.shr l.add l.sub l.mul l.mul.ovf l.load l.store l.alloc l.tag l.val.bits
+        l.fix.word l.clo.self l.cvt.f64.f32 l.cvt.f32.f64 l.fmul l.fadd l.fsub l.fdiv l.fsqrt l.fma l.fmsub
+        v.broadcast v.extract v.add v.sub v.mul v.div v.sqrt v.fma) (map))
+    (xa-air-ptw-cw-to-map
+      '(rt_b_bits_to_f64 rt_b_f32_bits_to_f64 rt_b_f32_fma rt_b_f32_round rt_b_f64 rt_b_f64_add rt_b_f64_div
+        rt_b_f64_eq rt_b_f64_floor rt_b_f64_ceil rt_b_f64_fma rt_b_f64_gt rt_b_f64_lt rt_b_f64_mul rt_b_f64_sqrt
+        rt_b_f64_sub rt_b_f64_to_bits rt_b_f64_to_f32_bits rt_b_f64_to_int rt_b_f64_to_str rt_b_f64_trunc
+        rt_b_i64_clz rt_b_i64_ctz rt_b_i64_popcnt rt_b_int rt_b_u64 rt_b_u64_add rt_b_u64_and rt_b_u64_lt
+        rt_b_u64_mul rt_b_u64_or rt_b_u64_shl rt_b_u64_shr rt_b_u64_sub rt_b_u64_xor rt_i64_to_val rt_val_to_raw_i64
+        rt_b_f32_vec_dot_at rt_b_f32_vec_len rt_b_f32_vec_make rt_b_f32_vec_ref rt_b_f64_vec_len rt_b_f64_vec_make
+        rt_b_f64_vec_ref rt_b_i32_vec_from_list rt_b_i32_vec_len rt_b_i32_vec_make rt_b_i32_vec_ref rt_b_i64_vec_len
+        rt_b_i64_vec_make rt_b_i64_vec_ref rt_b_u8_vec_make rt_b_u8_vec_ref rt_b_vec_make rt_b_vec_ref rt_b_list_to_vec
+        rt_fbip_f32_vec_set rt_fbip_f64_vec_set rt_fbip_i32_vec_set rt_fbip_i64_vec_set rt_fbip_u8_vec_set rt_fbip_vec_set
+        rt_b_len rt_b_length rt_b_make_map rt_b_map_has rt_b_nth rt_b_reverse rt_fbip_map_put rt_fbip_reverse
+        rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_f64_at rt_b_bytes_u32 rt_b_bytes_u32_at rt_fbip_bytes_from_tvec
+        rt_b_sha256 rt_b_str rt_b_strbuf_new rt_fbip_strbuf_push_byte rt_fbip_strbuf_push_slice rt_fbip_strbuf_push_str
+        rt_fbip_strbuf_to_str rt_b_bytes_write_file rt_b_print rt_b_sys_argv rt_b_sys_time_ns
+        rt_b_pmap_vec rt_b_recv rt_b_self rt_b_send rt_b_spawn) (map))
+    (xa-air-ptw-cw-to-map
+      '(target-independent tgt-x64-sysv loop-opt mod-local closed-world crf-notrap sv-nomv sv-nomv-a64 h-final raw-f64-v2 raw-mv
+        ipa-owner effects loop-header cold bmask catch-result-count f64-zero fix61 k0 k1 mv-exact non-nil slen tag0
+        pure vfold) (map))))
+
+;; Reject FFI (512) and JIT (64) capabilities even on inlined operations. Only internal W13-B conventions
+;; are admissible; an unknown ABI is not a promise that the callee is pure Alien.
+(def xa-air-nf32-attrs-ok-p (attrs policy)
+  (if (null attrs) t
+    (let* ((a (car attrs)) (key (str (if (pairp a) (car a) a))))
+      (and (cond ((or (equal key "cap") (equal key "caps"))
+                  (and (pairp a) (fx= 0 (fxand 576 (xa-air-v-req-mask (cdr a) 0)))))
+                 ((equal key "abi") (and (pairp a) (pairp (cadr a))
+                   (member (car (cadr a)) '(legacy (raw-f64-v2) (raw-mv) (raw-f64-v2 raw-mv)))))
+                 (t (has (vec-ref policy 2) key)))
+           (xa-air-nf32-attrs-ok-p (cdr attrs) policy)))))
+
+;; Check the whole function header, even for functions PTW would normally skip.
+(def xa-air-nf32-header-ok-p (f policy)
+  (let ((at (xa-air-fn-attrs f)) (bs (xa-air-fn-blocks f)))
+    (and (vecp bs) (fx> (vec-len bs) 0) (xa-air-v-has-attr-p at "tgt-x64-sysv")
+         (not (string-eq-at (xa-air-fn-name f) 0 "rt_")) (not (xa-air-v-clo-builtin-name-p (xa-air-fn-name f)))
+         (fx= 0 (fxand 576 (xa-air-v-req-mask (xa-air-fn-caps f) 0))) (xa-air-nf32-attrs-ok-p at policy))))
+
+;; Direct targets are resolved against all definitions at the end of the fused PTW scan. Includes
+;; closure creation, but not indirect invocation. No assumption that an rt_* spelling is trustworthy.
+(def xa-air-nf32-op-ok-p (op cn attrs policy)
+  (and (or (null attrs) (xa-air-nf32-attrs-ok-p attrs policy))
+       (cond ((or (equal op "call.rt") (equal op "tailcall.rt")) (and (stringp cn) (has (vec-ref policy 1) cn)))
+             ((and (equal op "h.const") cn) (and (not (string-eq-at cn 0 "rt_")) (not (xa-air-v-clo-builtin-name-p cn))))
+             ((or (xa-air-v-call-op-p op) (equal op "h.clo.new"))
+              (and (stringp cn) (not (string-eq-at cn 0 "rt_")) (not (xa-air-v-clo-builtin-name-p cn))))
+             (t (has (vec-ref policy 0) op)))))
+
+;; Check targets of PTW-ineligible callers without injecting false edges into the PTW graph.
+(def- xa-air-nf32-outside-p (cs defs)
+  (cond ((null cs) nil) ((not (has defs (car cs))) t) (t (xa-air-nf32-outside-p (cdr cs) defs))))
+
+;; Return the proof token `'closed-x64` for a whole standalone x86-64 Linux program, else nil. A missing or
+;; partial scan, foreign header/op, or any unresolved direct call disqualifies the entire program.
+(def xa-air-nf32-closed (scan)
+  ;; Resolve forward references from the existing reverse index, never by rewalking AIR.
+  (if (or (not (eq (nth 3 scan) t)) (fx= (map-len (car scan)) 0)
+          (xa-air-nf32-outside-p (nth 4 scan) (car scan))
+          (and (cadr scan) (map-fold (lambda (bad nm _callers) (or bad (not (has (car scan) nm)))) nil (cadr scan))))
+    nil 'closed-x64))
+
+;; Only a body tagged for the SysV ABI can inherit the module proof. An absent target is not evidence.
+(def- xa-air-nf-x64-p (at)
+  (and (xa-air-v-has-attr-p at "tgt-x64-sysv") (not (xa-air-v-has-attr-p at "tgt-win64"))
+       (not (xa-air-v-has-attr-p at "tgt-a64")) (not (xa-air-v-has-attr-p at "tgt-wasm"))))
+
+;; Exclude foreign and exceptional control flow. Require positional ids and a complete name index
+;; before following edges or changing a signature: the SSA rebuilder must never renumber a block.
+(def- xa-air-nf-body-p (f)
+  (let ((at (xa-air-fn-attrs f)) (bs (xa-air-fn-blocks f)) (bi (xa-air-fn-blkidx f)))
+    (and (xa-air-o2-only-fn-p f) (xa-air-nf-x64-p at)
+         (not (xa-f32q-foreign-attr-p at)) (not (xa-air-v-has-attr-p at "fs-stack"))
+         (fx> (vec-len bs) 0) (mapp bi) (fx= (map-len bi) (vec-len bs))
+         (xa-air-opt-same-blkidx-p bs bs bi 0 (vec-len bs)) (not (xa-air-opt-has-handler-p bs 0 (vec-len bs))))))
+
+;; Only eligible bodies pay for a conversion scan.
+(def- xa-air-nf-any-p (fs) -> bool
+  (if (null fs) nil
+    (let ((bs (xa-air-fn-blocks (car fs))))
+      (if (and (xa-air-nf-body-p (car fs)) (xa-air-f32c-has-cvt-p bs 0 (vec-len bs))) t
+        (xa-air-nf-any-p (cdr fs))))))
+
+;; Only unrefined f64 slots can travel as single precision.
+(def- xa-air-nf-slot-p (p) (and (equal (cadr p) "f64") (null (xa-air-v-param-facts p))))
+
+;; Assign positive node numbers to matching signature and entry parameters. A nil slot stays wide.
+(def- xa-air-nf-params (ps bp (id i64) acc)
+  (cond ((null ps) (if (null bp) (cons id (reverse acc)) nil))
+        ((or (null bp) (not (equal (cadr (car ps)) (cadr (car bp))))) nil)
+        (t (let ((ok (and (xa-air-nf-slot-p (car ps)) (xa-air-nf-slot-p (car bp)))))
+             (xa-air-nf-params (cdr ps) (cdr bp) (if ok (fx+ id 1) id) (cons (if ok id nil) acc))))))
+
+;; Seed (result-id . argument-ids) only for private, directly called functions. Never assume the inputs
+;; of a callerless entry are narrow just because they meet a narrow value downstream.
+(def- xa-air-nf-sigs (fs bad called exp top (id i64) acc)
+  (if (null fs) (cons id acc)
+    (let* ((f (car fs)) (nm (xa-air-fn-name f)) (at (xa-air-fn-attrs f))
+           (ok (and (has called nm) (not (has bad nm)) (xa-air-r9al-vis-ok-p at (map) nm)
+                    (not (xa-air-ptw-cw-fn-exported-p f exp top)) (not (xa-air-v-has-attr-p at "escaped"))
+                    (not (xa-air-v-has-attr-p at "var-results")) (not (xa-air-v-has-attr-p at "wproof-calls"))
+                    (not (xa-air-wproof-worker-sym-p nm)) (not (xa-air-ipa-top-init-p f))
+                    (or (null (xa-air-fn-caps f)) (equal (xa-air-fn-caps f) 0)) (xa-air-nf-body-p f)))
+           (p (if ok (xa-air-nf-params (xa-air-fn-params f) (xa-air-blk-params (vec-ref (xa-air-fn-blocks f) 0)) id nil) nil))
+           (r (if (and p (equal (xa-air-fn-rets f) '("f64"))) (car p) nil)))
+      (if (or (null p) (and (null r) (fx= id (car p))))
+        (xa-air-nf-sigs (cdr fs) bad called exp top id acc)
+        (xa-air-nf-sigs (cdr fs) bad called exp top (if r (fx+ r 1) (car p)) (put acc nm (cons r (cdr p))))))))
+
+;; Bind argument ids to the actual entry SSA names, not necessarily the names printed in the header.
+(def- xa-air-nf-entry (ps ids (m !map)) -> !map
+  (if (null ids) m
+    (xa-air-nf-entry (cdr ps) (cdr ids) (if (car ids) (put m (caar ps) (car ids)) m))))
+
+;; Assign fresh ids to f64 join parameters, including backedges to loop headers.
+(def- xa-air-nf-phis (ps (base i64) (m !map)) -> !map
+  (if (null ps) m
+    (xa-air-nf-phis (cdr ps) base (if (xa-air-nf-slot-p (car ps)) (put m (caar ps) (fx+ base (map-len m))) m))))
+
+;; Return the candidate signature named by the first operand. The caller decides whether the opcode uses it.
+(def- xa-air-nf-target (as sigs)
+  (let ((nm (xa-air-v-callee-name as))) (if nm (get sigs nm) nil)))
+
+;; Immediates (including f64 literals) do not establish a narrow value.
+(def- xa-air-nf-id (a m) (if (eq (car a) 'var) (get m (cadr a)) nil))
+
+;;; A negative id marks an f32 consumer, including a canonical vector splat. It is not retyped, but its
+;;; downstream uses determine whether the value must already be quiet. Unreachable definitions lack
+;;; cross-block dominance: never use one as a substitution or relay.
+
+;; Return the scalar of a canonical splat, `(src)` or `(imm-type src)`, else nil. The verifier also accepts other
+;; operand lists, which can even name a block, so the caller must scan those as opaque uses.
+(def- xa-air-nf-splat-src (as)
+  (cond ((null as) nil) ((null (cdr as)) (car as))
+        ((and (null (cdr (cdr as))) (eq (car (car as)) 'imm-type)) (cadr as)) (t nil)))
+
+;; Index only relays and conversion endpoints of reachable blocks, as `(name -> id . conversions)`.
+(def- xa-air-nf-index ((bs vec) (b i64) (nb i64) (iv vec) (i i64) (n i64) reach sigs (base i64) (m !map) cvts)
+  (if (fx>= i n)
+    (cond ((fx>= b nb) (cons m cvts))
+          ((and reach (not (has reach b))) (xa-air-nf-index bs (fx+ b 1) nb iv i n reach sigs base m cvts))
+          (t (let* ((blk (vec-ref bs b)) (niv (vec-ref blk 4)))
+               (xa-air-nf-index bs (fx+ b 1) nb niv 0 (vec-len niv) reach sigs base
+                 (if (fx= b 0) m (xa-air-nf-phis (vec-ref blk 3) base m)) cvts))))
+    (let* ((ins (vec-ref iv i)) (ds (vec-ref ins 1)) (op (vec-ref ins 2))
+           (one (and (pairp ds) (null (cdr ds)) (null (vec-ref ins 4)) (null (xa-air-v-param-facts (car ds)))))
+           (kind (cond
+                   ((not one) nil)
+                   ((equal (cadr (car ds)) "f64")
+                    (cond ((xa-air-r18-call-op-p op) (if (car (xa-air-nf-target (vec-ref ins 3) sigs)) 1 nil))
+                          ((and (null (vec-ref ins 6)) (or (equal op "l.select") (equal op "l.copy")
+                                  (and (equal op "l.cvt.f64.f32") (xa-air-vsum-var (car (vec-ref ins 3)))))) 1)
+                          (t nil)))
+                   ((and (equal op "l.cvt.f32.f64") (xa-f32q-plain-cvt32-var ins)) -1)
+                   ((and (equal op "v.broadcast") (pairp (cadr (car ds))) (equal (cadr (cadr (car ds))) "f32")
+                         (xa-air-nf-splat-src (vec-ref ins 3))) -1)
+                   (t nil))))
+      (xa-air-nf-index bs b nb iv (fx+ i 1) n reach sigs base
+        (if kind (put m (caar ds) (fx* kind (fx+ base (map-len m)))) m)
+        (if (and kind (or (equal op "l.cvt.f64.f32") (equal op "l.cvt.f32.f64")))
+          (cons (cons (caar ds) (cadr (car (vec-ref ins 3)))) cvts) cvts)))))
+
+;; Graph entries are positive neighbor ids or negative flag masks: 1 = blocked, 2 = quiet source,
+;; 4 = potentially signaling source, 8 = narrow sink, 16 = bit-sensitive or non-quieting sink.
+(def- xa-air-nf-add (id x (g !map)) -> !map
+  (let ((xs (get g id))) (put g id (cons x xs))))
+
+;; A missing endpoint means arbitrary precision or an unknown use. A narrow value at such a use needs
+;; quiet inputs, whereas an f64 relay cannot be changed at all. No implicit cast is ever introduced.
+(def- xa-air-nf-stop (id (g !map)) -> !map
+  (cond ((null id) g) ((fx< id 0) (xa-air-nf-add (fx- 0 id) -16 g)) (t (xa-air-nf-add id -1 g))))
+
+;; Join two endpoints symmetrically, so one failing caller, exit or consumer rejects the whole component.
+(def- xa-air-nf-join (x y (g !map)) -> !map
+  (cond ((null x) (xa-air-nf-stop y g)) ((null y) (xa-air-nf-stop x g))
+        (t (let ((a (if (fx< x 0) (fx- 0 x) x)) (b (if (fx< y 0) (fx- 0 y) y)))
+             (if (fx= a b) g (xa-air-nf-add a b (xa-air-nf-add b a g)))))))
+
+;; Connect actual arguments to formal ids or block parameters. Missing and surplus lanes fail closed.
+(def- xa-air-nf-args (as ps ids-p m (g !map)) -> !map
+  (if (and (null as) (null ps)) g
+    (let ((a (xa-air-nf-id (car as) m))
+          (p (cond ((null ps) nil) (ids-p (car ps)) (t (get m (caar ps))))))
+      (xa-air-nf-args (if as (cdr as) nil) (if ps (cdr ps) nil) ids-p m (xa-air-nf-join a p g)))))
+
+;; Reject all lanes of a candidate reached by a caller outside the enabled profile.
+(def- xa-air-nf-pin (sig (g !map)) -> !map
+  (if (null sig) g (xa-air-nf-pin (cdr sig) (xa-air-nf-stop (car sig) g))))
+
+;;; Only ordinary terminator edges transport values. A block named by an instruction (a catch handler, or
+;;; a stray operand) has its formals pinned independently of the actual arguments. Opaque users pin even
+;;; a quiet narrowing: its SSA name must survive in the untouched block.
+
+;; Constrain every operand without a known signature, including switch arms and the arguments of block operands.
+(def- xa-air-nf-uses (ops edge quiet m opaque f (g !map)) -> !map
+  (if (null ops) g
+    (let* ((a (car ops)) (tag (car a)) (rest (cdr ops)))
+      (cond
+        ((eq tag 'var)
+         (let ((x (get m (cadr a))))
+           (xa-air-nf-uses rest edge quiet m opaque f
+             (cond ((or (null x) (and quiet (fx< x 0))) g)
+                   ((and opaque (fx< x 0)) (xa-air-nf-stop (fx- 0 x) g))
+                   (t (xa-air-nf-stop x g))))))
+        ((eq tag 'sw-arm) (xa-air-nf-uses (cons (nth 2 a) rest) edge quiet m opaque f g))
+        ((eq tag 'blk-ref)
+         (let* ((bi (xa-air-fn-blkidx f)) (b (if (mapp bi) (get bi (cadr a)) nil))
+                (ps (if (numberp b) (xa-air-blk-params (vec-ref (xa-air-fn-blocks f) b)) nil)))
+           (if edge (xa-air-nf-uses rest edge quiet m opaque f (xa-air-nf-args (nth 2 a) ps nil m g))
+             (xa-air-nf-uses (xa-rev-prepend (nth 2 a) rest) nil nil m opaque f (xa-air-nf-args nil ps nil m g)))))
+        (t (xa-air-nf-uses rest edge quiet m opaque f g))))))
+
+;;; The verifier checks the operands of a direct call only against a target it can resolve. Those of any
+;;; other target can have any shape, including a block, so scan them like an opaque instruction.
+
+;; Both normal and tail calls use the same argument proof. Tailcalls also tie the two result ABIs. A call to an
+;; unknown target or one with no result destination cannot silently change either end.
+(def- xa-air-nf-call (as ret m sigs f (g !map)) -> !map
+  (let ((s (xa-air-nf-target as sigs)))
+    (if s (xa-air-nf-join ret (car s) (xa-air-nf-args (cdr as) (cdr s) t m g))
+      (xa-air-nf-stop ret (xa-air-nf-uses as nil nil m nil f g)))))
+
+;;; The verifier checks the signature of a direct call or tailcall, and the results of a `tailcall.rt`, against a
+;;; target given as a symbol or a string. The W13-B check covers a `call.rt` only when it names a symbol. No
+;;; check covers a `call.rt` with a string: pinning its target too is merely conservative.
+
+;; Pin the signature named by an operation that this pass does not rewrite, whether by symbol or string.
+;; An ordinary string operand is not a reference.
+(def- xa-air-nf-ref (op as sigs (g !map)) -> !map
+  (let ((s (xa-air-nf-target as sigs)))
+    (if (and s (xa-air-v-callee-op-p (str op))) (xa-air-nf-pin s g) g)))
+
+;; Off-profile and unreachable calls cannot change ABI. Pin both the target and any live actuals.
+(def- xa-air-nf-opaque (op as m sigs f (g !map)) -> !map
+  (let (((g1 !map) (xa-air-nf-ref op as sigs g)))
+    (if (fx= (map-len m) 0) g1 (xa-air-nf-uses as nil nil m t f g1))))
+
+;;; SSE/AVX arithmetic quiets a signaling input with the same payload and operand priority as a quiet input.
+;;; x86 rt_fmx_nan mode 0, like FMA3, picks the first NaN in a,b,c order and sets bit 22, even for
+;;; 0*inf + NaN. Exception flags can still differ. Only the closed-module token makes that unobservable.
+
+;; Identify exact x86 arithmetic sinks. Neither min/max, comparisons, bitcasts, stores nor splats are sinks.
+(def- xa-air-nf-quiet-p (op) -> bool
+  (or (equal op "l.fma") (equal op "l.fmsub") (equal op "v.fma")
+      (equal op "l.fmul") (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fdiv") (equal op "l.fsqrt")
+      (equal op "v.mul") (equal op "v.add") (equal op "v.sub") (equal op "v.div") (equal op "v.sqrt")))
+
+;; Build constraints for a single instruction. Pin the input of a widening if it is itself a candidate
+;; narrowing, so a second fold cannot invalidate a quiet-source proof in a chain of conversions.
+(def- xa-air-nf-inst (ins m sigs f enabled (g !map)) -> !map
+  (let* ((op (vec-ref ins 2)) (as (vec-ref ins 3)) (ds (vec-ref ins 1))
+         (d (if (and ds (null (cdr ds))) (get m (caar ds)) nil)))
+    (cond
+      ((not enabled) (xa-air-nf-opaque op as m sigs f g))
+      ((xa-air-r18-call-op-p op) (xa-air-nf-call as d m sigs f g))
+      ((and d (equal op "l.cvt.f64.f32"))
+       (let* ((src (cadr (car as)))
+              ;; Check the actual destination and opcode, not a cached valtbl opcode.
+              (defn (xa-air-opt-licm-def-inst src (xa-air-fn-valtbl f) (xa-air-fn-blocks f)))
+              (q (and defn (xa-lvf-quiet-f32-op-p (vec-ref defn 2)))))
+         (xa-air-nf-add d (if q -2 -4) (xa-air-nf-stop (get m src) g))))
+      ((and d (equal op "l.cvt.f32.f64"))
+       (xa-air-nf-join d (xa-air-nf-id (car as) m) (xa-air-nf-add (fx- 0 d) -8 g)))
+      ((and d (equal op "v.broadcast"))
+       (xa-air-nf-join d (xa-air-nf-id (xa-air-nf-splat-src as) m) g))
+      ((and d (equal op "l.select"))
+       (xa-air-nf-join d (xa-air-nf-id (nth 1 as) m) (xa-air-nf-join d (xa-air-nf-id (nth 2 as) m) g)))
+      ((and d (equal op "l.copy")) (xa-air-nf-join d (xa-air-nf-id (car as) m) g))
+      (t (xa-air-nf-uses as nil (xa-air-nf-quiet-p op) m nil f (xa-air-nf-ref op as sigs g))))))
+
+;; Walk AIR-L instructions. Without any tracked definitions only the targets of calls can matter.
+(def- xa-air-nf-iv ((iv vec) (i i64) (n i64) m sigs f enabled empty (g !map)) -> !map
+  (if (fx>= i n) g
+    (let* ((ins (vec-ref iv i)) (op (vec-ref ins 2)))
+      (xa-air-nf-iv iv (fx+ i 1) n m sigs f enabled empty
+        (if (and empty (not (xa-air-r18-call-op-p op))) (xa-air-nf-ref op (vec-ref ins 3) sigs g)
+          (xa-air-nf-inst ins m sigs f enabled g))))))
+
+;; Check all exits and all predecessors. Neither an indirect tail exit nor an open-world return is a relay.
+;; Any other way out of the function fixes its result type, even when unreachable: the verifier checks it too.
+(def- xa-air-nf-blocks ((bs vec) (b i64) (nb i64) reach m sigs f enabled empty ret (g !map)) -> !map
+  (if (fx>= b nb) g
+    (let* ((blk (vec-ref bs b)) (iv (vec-ref blk 4)) (tm (vec-ref blk 5))
+           (op (if tm (vec-ref tm 1) nil)) (as (if tm (vec-ref tm 2) nil))
+           (live (and enabled (or (null reach) (has reach b))))
+           (edge (or (equal op "jump") (equal op "br") (equal op "switch")))
+           ((g1 !map) (xa-air-nf-iv iv 0 (vec-len iv) m sigs f live empty g))
+           ((g2 !map) (cond ((and live (xa-air-r18-tcall-op-p op)) (xa-air-nf-call as ret m sigs f g1))
+                     ((and live (equal op "ret")) (xa-air-nf-args as (if ret (list ret) nil) t m g1))
+                     (t (let (((g3 !map) (if (or edge (equal op "unreachable") (equal op "trap")) g1 (xa-air-nf-stop ret g1))))
+                          (if live (xa-air-nf-uses as edge nil m nil f (xa-air-nf-ref op as sigs g3))
+                            (xa-air-nf-opaque op as m sigs f g3)))))))
+      (xa-air-nf-blocks bs (fx+ b 1) nb reach m sigs f enabled empty ret g2))))
+
+;; Defensively reject cyclic conversion aliases even if the caller supplied unverified AIR.
+(def- xa-air-nf-rewiden-p (cvts m)
+  (if (null cvts) nil
+    (let ((src (get m (cdr (car cvts)))))
+      (if (and src (fx< src 0)) t (xa-air-nf-rewiden-p (cdr cvts) m)))))
+
+;; Pin every unresolved conversion and its component. Resolved chains may still end at a pinned lane.
+(def- xa-air-nf-pin-cycles (cvts drop m (g !map)) -> !map
+  (if (null cvts) g
+    (let ((d (caar cvts)))
+      (xa-air-nf-pin-cycles (cdr cvts) drop m
+        (if (has drop d) g (let ((x (get m d))) (xa-air-nf-add (if (fx< x 0) (fx- 0 x) x) -1 g)))))))
+
+;; Reserve a disjoint interval of node ids per function. Keep the sparse conversion list for rewriting.
+(def- xa-air-nf-build (fs sigs (base i64) (g !map) acc)
+  (if (null fs) (cons g (reverse acc))
+    (let* ((f (car fs)) (bs (xa-air-fn-blocks f)) (nb (vec-len bs)) (s (get sigs (xa-air-fn-name f)))
+           (on (xa-air-nf-body-p f))
+           ;; No exceptional edges in eligible bodies. One linear terminator walk, shared by both scans.
+           (reach (if (and on (fx> nb 1)) (xa-air-r2eq-reach '(0) bs (xa-air-fn-blkidx f) (map)) nil))
+           ((m0 !map) (if s (xa-air-nf-entry (vec-ref (vec-ref bs 0) 3) (cdr s) (map)) (map)))
+           (idx (if on (xa-air-nf-index bs 0 nb (vec) 0 0 reach sigs base m0 nil) (cons m0 nil))) (m (car idx))
+           ((g0 !map) (if (xa-air-nf-rewiden-p (cdr idx) m)
+                        (xa-air-nf-pin-cycles (cdr idx) (cdr (xa-air-nf-aliases (cdr idx) m nil (map) nil)) m g) g))
+           ((g1 !map) (xa-air-nf-blocks bs 0 nb reach m sigs f on (fx= (map-len m) 0) (car s) g0)))
+      (xa-air-nf-build (cdr fs) sigs (fx+ base (map-len m)) g1 (cons idx acc)))))
+
+;; Flood a connected component once, accumulating the union of its constraints. No iteration cap,
+;; optimistic recursion seed, or block-order dependency. Each adjacency list is consumed exactly once.
+(def- xa-air-nf-flood (wl g seen members (flags i64))
+  (if (null wl) (list seen members flags)
+    (let ((x (car wl)))
+      (cond ((fx< x 0) (xa-air-nf-flood (cdr wl) g seen members (fxor flags (fx- 0 x))))
+            ((has seen x) (xa-air-nf-flood (cdr wl) g seen members flags))
+            (t (xa-air-nf-flood (xa-rev-prepend (get g x) (cdr wl)) g (put seen x t) (cons x members) flags))))))
+
+;; Accumulate approved ids in a set, independent of hash iteration order.
+(def- xa-air-nf-approve (xs (acc !map)) -> !map
+  (if (null xs) acc (xa-air-nf-approve (cdr xs) (put acc (car xs) t))))
+
+;; Before loop vectorization only rewrite components crossing a signature. Local folding runs late.
+(def- xa-air-nf-crosses-p (xs (limit i64))
+  (cond ((fx= limit 0) t) ((null xs) nil) ((fx< (car xs) limit) t)
+        (t (xa-air-nf-crosses-p (cdr xs) limit))))
+
+;; Require a widening (2 or 4) and a narrowing (8), and reject blocked (1) or raw + observable (4 + 16).
+(def- xa-air-nf-solve (ks g seen (limit i64) (good !map)) -> !map
+  (cond ((null ks) good) ((has seen (car ks)) (xa-air-nf-solve (cdr ks) g seen limit good))
+        (t (let* ((r (xa-air-nf-flood (list (car ks)) g seen nil 0)) (fl (nth 2 r))
+                  (ok (and (fx= (fxand fl 9) 8) (fx> (fxand fl 6) 0) (not (fx= (fxand fl 20) 20)))))
+             (xa-air-nf-solve (cdr ks) g (car r) limit
+               (if (and ok (xa-air-nf-crosses-p (cadr r) limit)) (xa-air-nf-approve (cadr r) good) good))))))
+
+;; Test an indexed SSA name or signature slot for membership in the final rewrite set.
+(def- xa-air-nf-live (x good) (and x (has good (if (fx< x 0) (fx- 0 x) x))))
+
+;; Test for any approved signature lane before rebuilding it.
+(def- xa-air-nf-hit (xs good)
+  (cond ((null xs) nil) ((xa-air-nf-live (car xs) good) t) (t (xa-air-nf-hit (cdr xs) good))))
+
+;; Rewrite scalar type lists in a W13-B ABI descriptor, preserving every other lane and convention.
+(def- xa-air-nf-types (ts ids good acc)
+  (if (null ts) (reverse acc)
+    (xa-air-nf-types (cdr ts) (cdr ids) good (cons (if (xa-air-nf-live (car ids) good) "f32" (car ts)) acc))))
+
+;; Keep the existing physical convention, including Tier-1, Tier-2 and raw-mv. Only rewrite its types.
+(def- xa-air-nf-abi (at as sigs good)
+  (let ((s (xa-air-nf-target as sigs)) (av (cdr (xa-air-v-get-attr at "abi"))))
+    (if (and av s (xa-air-nf-hit s good))
+      (xa-air-w13b-put-attr at "abi"
+        (list (car av) (cons 'params (xa-air-nf-types (cdr (nth 1 av)) (cdr s) good nil))
+          (if (xa-air-nf-live (car s) good) '(rets "f32") (nth 2 av))) nil) at)))
+
+;; Retype definitions (signature, block parameters or call/select results) in their original order.
+(def- xa-air-nf-retype (ps ids m good acc changed)
+  (if (null ps) (if changed (reverse acc) nil)
+    (let* ((p (car ps)) (id (if m (get m (car p)) (car ids))) (hit (and id (fx> id 0) (has good id))))
+      (xa-air-nf-retype (cdr ps) (cdr ids) m good (cons (if hit (list (car p) "f32") p) acc) (or hit changed)))))
+
+;; Check all aliases before solving (nil good), then resolve only approved ones for substitution:
+;; a retained conversion must remain a root, even when another component downstream is narrowed.
+(def- xa-air-nf-aliases (cvts m good (sm !map) ks)
+  (if (null cvts) (xa-air-f32c-resolve-sm ks sm (map) (map) (map))
+    (let ((a (car cvts)))
+      (if (or (null good) (xa-air-nf-live (get m (car a)) good))
+        (xa-air-nf-aliases (cdr cvts) m good (put sm (car a) (cdr a)) (cons (car a) ks))
+        (xa-air-nf-aliases (cdr cvts) m good sm ks)))))
+
+;; Only erase definitions that have a resolved replacement. Leave loads, bitcasts and sinks intact.
+(def- xa-air-nf-rewrite-iv ((iv vec) (i i64) (n i64) m sigs good drop acc changed)
+  (if (fx>= i n) (if changed (xa-air-list-to-vec (reverse acc)) iv)
+    (let* ((ins (vec-ref iv i)) (op (vec-ref ins 2)) (ds (vec-ref ins 1)) (as (vec-ref ins 3))
+           (d (if (and ds (null (cdr ds))) (caar ds) nil))
+           (hit (and d (xa-air-nf-live (get m d) good))))
+      (if (and hit (has drop d))
+        (xa-air-nf-rewrite-iv iv (fx+ i 1) n m sigs good drop acc t)
+        (let* ((at (vec-ref ins 6)) (nat (if (xa-air-r18-call-op-p op) (xa-air-nf-abi at as sigs good) at))
+               (nds (if hit (xa-air-nf-retype ds nil m good nil nil) nil))
+               (ni (if (and (null nds) (eq nat at)) ins
+                     (xa-air-mk-inst (if nds nds ds) op as (vec-ref ins 4) (vec-ref ins 5) nat))))
+          (xa-air-nf-rewrite-iv iv (fx+ i 1) n m sigs good drop (cons ni acc) (or changed (not (eq ni ins)))))))))
+
+;; Rewrite entry, loop parameters, instructions and tail ABI annotations as one transaction.
+(def- xa-air-nf-rewrite-bs ((bs vec) (b i64) (nb i64) m sigs good drop acc)
+  (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref bs b)) (ps (vec-ref blk 3)) (iv (vec-ref blk 4)) (tm (vec-ref blk 5))
+           (nps (xa-air-nf-retype ps nil m good nil nil))
+           (niv (xa-air-nf-rewrite-iv iv 0 (vec-len iv) m sigs good drop nil nil))
+           (ntm (if (and tm (xa-air-r18-tcall-op-p (vec-ref tm 1)))
+                  (let* ((as (vec-ref tm 2)) (at (vec-ref tm 4)) (nat (xa-air-nf-abi at as sigs good)))
+                    (if (eq nat at) tm (xa-air-mk-term (vec-ref tm 1) as (vec-ref tm 3) nat))) tm))
+           (nb1 (if (and (eq iv niv) (eq tm ntm) (null nps)) blk
+                  (xa-air-mk-blk (vec-ref blk 1) (vec-ref blk 2) (if nps nps ps) niv ntm (vec-ref blk 6)))))
+      (xa-air-nf-rewrite-bs bs (fx+ b 1) nb m sigs good drop (cons nb1 acc)))))
+
+;; Update the header and use the existing transitive f32 alias resolver and SSA index rebuilder.
+(def- xa-air-nf-rewrite (f idx sigs good)
+  (let* ((m (car idx)) (nm (xa-air-fn-name f)) (s (get sigs nm)) (bs (xa-air-fn-blocks f)) (nb (vec-len bs)))
+    (if (not (or (xa-air-nf-hit s good) (map-fold (lambda (ok _k x) (or ok (xa-air-nf-live x good))) nil m))) f
+      (let* ((ps (xa-air-fn-params f)) (nps (xa-air-nf-retype ps (cdr s) nil good nil nil))
+             (rs (if (xa-air-nf-live (car s) good) '("f32") (xa-air-fn-rets f)))
+             (r (xa-air-nf-aliases (cdr idx) m good (map) nil))
+             (body (xa-air-nf-rewrite-bs bs 0 nb m sigs good (cdr r) nil))
+             (bs1 (if (fx= (map-len (car r)) 0) body (xa-air-opt-apply-subst-blks body 0 nb (car r) nil)))
+             (bi (xa-air-fn-blkidx f))
+             (nf (xa-air-mk-fn nm (if nps nps ps) rs (xa-air-fn-effects f) (xa-air-fn-caps f) bs
+                   (xa-air-fn-valtbl f) (xa-air-fn-valord f) bi (xa-air-fn-attrs f))))
+        (xa-air-opt-rebuild-fn-bi nf bs1 bi)))))
+
+;; Visit functions and their sparse SSA indices in lockstep, preserving module order.
+(def- xa-air-nf-apply (fs ms sigs good acc)
+  (if (null fs) (reverse acc)
+    (xa-air-nf-apply (cdr fs) (cdr ms) sigs good (cons (xa-air-nf-rewrite (car fs) (car ms) sigs good) acc))))
+
+;; Shared graph driver. With no signatures, all function boundaries (including recursive calls) are opaque.
+(def- xa-air-nf-run (fs sigs (base i64) (limit i64))
+  (let* ((r (xa-air-nf-build fs sigs base (map) nil)) (g (car r))
+         (ks (map-fold (lambda (xs k _v) (cons k xs)) nil g))
+         (good (xa-air-nf-solve ks g (map) limit (map))))
+    (if (fx= (map-len good) 0) fs (xa-air-nf-apply fs (cdr r) sigs good nil))))
+
+;; Late intra-procedural fold for independently compiled parallel chunks. No signature can change here.
+;; One function never proves its own module closed: the worker must receive the token from the prepass.
+(def xa-air-opt-narrow-local-f32 (f closed)
+  (let ((bs (xa-air-fn-blocks f)))
+    (if (and (eq closed 'closed-x64) (xa-air-nf-body-p f) (xa-air-f32c-has-cvt-p bs 0 (vec-len bs)))
+      (car (xa-air-nf-run (list f) (map) 1 0)) f)))
+
+;;; Removing any widening can move FE_INVALID (signaling input) or MXCSR.DE (subnormal input) past a foreign
+;;; observer, or lose it on an unselected arm. No source is exempt, not even quiet arithmetic: 2^-126 * 0.5
+;;; is subnormal. Require the whole-module token before looking at a single function. Never infer coverage
+;;; from an arbitrary function subset or specialize a proof-checked partner.
+
+;; Final x86-64 Linux -O2 pass, or the large-module PTW partition with all external references pinned by its
+;; caller. Return `fs` itself unless `closed` is the token.
+(def xa-air-opt-narrow-f32-mod (fs bad cw closed)
+  (if (or (not (eq closed 'closed-x64)) (eq cw 'subset) (not (xa-air-nf-any-p fs))) fs
+    (let* ((exp (if (vecp cw) (vec-ref cw 1) (map))) (top (if (vecp cw) (vec-ref cw 2) nil))
+           (refs (xa-air-ipa2-scan-fns fs (xa-air-ptw-seed-wproof-fns fs bad) (map)))
+           (sr (xa-air-nf-sigs fs (car refs) (cdr refs) exp top 1 (map))) (sigs (cdr sr)))
+      (if (and (eq cw 'partition) (fx= (car sr) 1)) fs
+        (xa-air-nf-run fs sigs (car sr) (if (eq cw 'partition) (car sr) 0))))))
+
+;; Older six-slot contexts and arbitrary subsets do not carry a whole-module proof.
+(def xa-air-opt-narrow-f32 (fs bad cw)
+  (xa-air-opt-narrow-f32-mod fs bad cw (if (and (vecp cw) (fx= (vec-len cw) 7) (eq (vec-ref cw 0) t)
+                                              (eq (vec-ref cw 3) t)) (vec-ref cw 6) nil)))

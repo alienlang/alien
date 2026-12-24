@@ -478,30 +478,109 @@
              (fx+ (ck (car i1) "wasm32 -O1 omits fast rt_fma_soft_f32" (cdr i1))
                   (ck (car is) "wasm32 -Os omits fast rt_fma_soft_f32" (cdr is))))))))
 
-;; Run x86-64 hardware/software AIR-L `f32 l.fmsub` cross-check using `selftest-comp` (when x86_64 host).
+;; Start from raw bits, not an already-quiet host float. The first conversion pair must quiet the
+;; sNaN; the next pair travels through a real, non-inlined f32 argument and result. Check all 32 bits.
+(def- narrow-bits-src () -> str
+  "(func bits ((word i64)) -> (i64) (attrs loop-opt)
+     (block e ((word i64))
+       (= (i32bits i32) (l.trunc (type i32) word)) (= (raw f32) (l.bitcast (type f32) i32bits))
+       (= (wide f64) (l.cvt.f64.f32 raw)) (= (quiet f32) (l.cvt.f32.f64 wide))
+       (= (x f64) (l.cvt.f64.f32 quiet)) (= (r f64) (call (sym relay) x))
+       (= (s f32) (l.cvt.f32.f64 r)) (= (out i32) (l.bitcast (type i32) s))
+       (= (z i64) (l.zext (type i64) out)) (ret z)))
+   (func main () -> (i64) (attrs loop-opt)
+     (block e () (= (neg i64) (call (sym bits) (i 2147483648)))
+       (= (nan i64) (call (sym bits) (i 2139095041)))
+       (= (sign b1) (l.eq neg (i 2147483648))) (= (payload b1) (l.eq nan (i 2143289345)))
+       (= (rc i64) (l.select payload (i 0) (i 2))) (= (result i64) (l.select sign rc (i 1))) (ret result)))")
+
+;; Use the production narrowing pass and require it to change the signature before compiling the ELF.
+(def- check-narrow-bits ((sc str) (src str) (work str)) -> i64 (!io !exec)
+  (let* ((air (join-path work "narrow_x64.air")) (exe (join-path work "narrow_x64.elf"))
+         (opt (run-cmd (list sc "--call" "xa-air-nf-st-emit-cli" "--" src air "tgt-x64-sysv")))
+         (bin (if (car opt) (run-cmd (list sc "--call" "xa-be-x64-air-elf-cli" "--" air exe)) opt))
+         (cx (if (car bin) (run-cmd (list "chmod" "+x" exe)) bin))
+         (res (if (car cx) (sh/exec-cmd (list exe) "") (vec -1 "" (cdr cx)))))
+    (ck (fx= (at res 0) 0) "x64 narrowed call: -0.0 and 0x7f800001 -> 0x7fc00001"
+      (cat "exit=" (str (at res 0)) " (1: sign, 2: payload) " (at res 2)))))
+
+;; Only a closed x86-64 Linux program may drop a widening. The same quiet module must stay wide on AArch64.
+(def- check-narrow-calls ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((sc (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest")))
+    (if (not (sh/exec-p sc))
+      (progn (print "[SKIP] narrowed call fixture: build/alien-compiler-selftest not found") 0)
+      (let* ((src (join-path work "narrow.in")) (_ (write-file src (narrow-bits-src))) (a64 (join-path work "narrow_a64.air"))
+             (arm (run-cmd (list sc "--call" "xa-air-nf-st-emit-cli" "--" src a64 "tgt-a64"))))
+        (fx+ (ck (and (not (car arm)) (s/contains (cdr arm) "expected a narrowed f32 argument and result"))
+               "a64 call keeps its f64 ABI" (cdr arm))
+             (if (host-x86-64-p) (check-narrow-bits sc src work)
+               (progn (print "[SKIP] narrowed call: host arch is not x86_64") 0)))))))
+
+;; Force the runtime dispatch word, not a compiler feature flag. Each ELF checks all 32 result bits.
+(def- run-x64-fma ((sc str) (work str) (air str) (tag str) (hw bool)) -> i64 (!io !fs !exec)
+  (let* ((name (cat tag (if hw "_fma3" "_soft"))) (base (join-path work name))
+         (src (cat base ".aln")) (exe (cat base ".elf"))
+         (_ (write-file src (cat air "\n((\"label\" \"_start\") (\"sub-ri\" 4 512) (\"mov-ri\" 0 158) (\"mov-ri\" 7 4097) (\"mov-rr\" 6 4) (\"syscall\")"
+              " (\"call\" \"xfn_fmsub_check\") (\"mov-rr\" 7 0) (\"mov-ri\" 0 60) (\"syscall\") (0 \"rt_has_avx2_fma\") (46 " (if hw "1" "0") "))\n()\nt\n")))
+         (bin (run-cmd (list sc "--call" "xa-be-x64-emit-air-raw-elf" "--aln-file-arg" src "--out-elf" exe)))
+         (cx (if (car bin) (run-cmd (list "chmod" "+x" exe)) bin))
+         (res (if (car cx) (sh/exec-cmd (list exe) "") (vec -1 "" (cdr cx)))))
+    (ck (fx= (at res 0) 42) (cat "x86-64 " name) (cat "exit=" (str (at res 0)) " " (at res 2)))))
+
+;; Force the same raw input through an actual f64 parameter and result before each fused operation.
+(def- nf-operand ((x str)) -> str
+  (cat " (= (i" x " i32) (l.trunc (type i32) " x ")) (= (f" x " f32) (l.bitcast (type f32) i" x "))"
+       " (= (w" x " f64) (l.cvt.f64.f32 f" x ")) (= (r" x " f64) (call (sym relay) w" x "))"
+       " (= (s" x " f32) (l.cvt.f32.f64 r" x "))\n"))
+
+;; All operations share the relay, so failing to narrow any one of the nine operands pins the ABI.
+(def- nf-fused ((name str) (body str)) -> str
+  (cat "(func " name " ((a i64) (b i64) (c i64)) -> (i64) (attrs loop-opt) (block e ((a i64) (b i64) (c i64))\n"
+       (nf-operand "a") (nf-operand "b") (nf-operand "c") body
+       " (= (bits i32) (l.bitcast (type i32) result)) (= (out i64) (l.zext (type i64) bits)) (ret out)))\n"))
+
+;; Distinct payloads catch priority reversals. sNaNs in the addend also outrank invalid 0*inf.
+(def- nf-checks (xs (i i64) acc) -> str
+  (if (null xs) (string-join (reverse (cons (cat " (ret e" (str i) ")))\n") acc)) "")
+    (let* ((v (car xs)) (args (cat " (i " (str (car v)) ") (i " (str (nth 1 v)) ") (i " (str (nth 2 v)) ")"))
+           (n (str (fx+ i 1))) (want (str (nth 3 v))) (subwant (if (nth 4 v) (str (nth 4 v)) want))
+           (row (cat " (= (a" n " i64) (call (sym madd)" args ")) (= (b" n " i64) (call (sym msub)" args "))"
+           " (= (c" n " i64) (call (sym packed)" args ")) (= (ka" n " b1) (l.eq a" n " (i " want ")))"
+           " (= (kb" n " b1) (l.eq b" n " (i " subwant "))) (= (kc" n " b1) (l.eq c" n " (i " want ")))"
+           " (= (ea" n " i64) (l.select ka" n " e" (str i) " (i " n ")))"
+           " (= (eb" n " i64) (l.select kb" n " ea" n " (i 1" n ")))"
+           " (= (e" n " i64) (l.select kc" n " eb" n " (i 2" n ")))\n")))
+      (nf-checks (cdr xs) (fx+ i 1) (cons row acc)))))
+
+;; Include negative sNaN, two signaling inputs, all qNaN/sNaN orders, and signed-zero cancellation.
+(def- nf-fma-src () -> str
+  (let ((s 2139095041) (q 2143289346) (quiet 2143289345) (one 1065353216) (inf 2139095040) (neg 2147483648))
+    (cat (nf-fused "madd" " (= (result f32) (l.fma sa sb sc))") (nf-fused "msub" " (= (result f32) (l.fmsub sa sb sc))")
+         (nf-fused "packed" " (= (x (v f32 4)) (v.broadcast sa)) (= (y (v f32 4)) (v.broadcast sb))
+           (= (z (v f32 4)) (v.broadcast sc)) (= (p (v f32 4)) (v.fma x y z)) (= (result f32) (v.extract (type f32) p (i 0)))")
+         "(func fmsub_check () -> (i64) (attrs loop-opt) (block e () (= (e0 i64) (l.add (i 42) (i 0)))\n"
+         (nf-checks (list (list s one one quiet) (list one s one quiet) (list one one s quiet)
+                       (list s q one quiet) (list q s one q) (list s one q quiet) (list q one s q)
+                       (list one s q quiet) (list one q s q) (list 0 inf s quiet) (list inf 0 s quiet)
+                       (list 4286578691 s q 4290772995) (list neg one neg neg 0) (list 0 one neg 0 neg)) 0 nil))))
+
+;; Always exercise the integer fallback, even on an FMA3 host.
+(def- both-x64-fma ((sc str) (work str) (air str) (tag str) (hw bool)) -> i64 (!io !fs !exec)
+  (fx+ (run-x64-fma sc work air tag nil) (if hw (run-x64-fma sc work air tag t) 0)))
+
+;; Compile the unmodified and narrowed modules independently against both runtime paths.
 (def- check-x64-f32-fmsub ((sc str) (work str) (air-x64 str)) -> i64 (!io !fs-ro !fs !exec)
   (if (not (host-x86-64-p))
-    (progn (print "[SKIP] x86-64 direct l.fmsub fixture: host arch is not x86_64") 0)
-    (let* ((chmod (sh/which "chmod"))
-           (grep-bin (sh/which "grep"))
-           (drv "((\"label\" \"_start\") (\"sub-ri\" 4 512) (\"mov-ri\" 0 158) (\"mov-ri\" 7 4097) (\"mov-rr\" 6 4) (\"syscall\") (\"call\" \"xfn_fmsub_check\") (\"mov-rr\" 7 0) (\"mov-ri\" 0 60) (\"syscall\") ")
-           (p-sw (join-path work "fmsub_x64_sw.aln"))
-           (e-sw (join-path work "fmsub_x64_sw.elf"))
-           (_ (write-file p-sw (cat air-x64 drv "(0 \"rt_has_avx2_fma\") (46 0))\n()\nt\n")))
-           (bsw (run-cmd (list sc "--call" "xa-be-x64-emit-air-raw-elf" "--aln-file-arg" p-sw "--out-elf" e-sw)))
-           (_ (if (and (car bsw) (stringp chmod)) (sh/exec-cmd (list chmod "+x" e-sw) "") nil))
-           (rsw (if (car bsw) (sh/exec-cmd (list e-sw) "") (vec 1 "" "build failed")))
-           (f0 (ck (and (car bsw) (fx= (at rsw 0) 42)) "x86-64 software rt_fmsub_soft_f32 (33 cases)" (cat (str (at rsw 0)) " " (cdr bsw))))
-           (has-fma (and (stringp grep-bin) (fx= (at (sh/exec-cmd (list grep-bin "-qw" "fma" "/proc/cpuinfo") "") 0) 0))))
-      (if (not has-fma)
-        (progn (print "[SKIP] x86-64 FMA3 direct l.fmsub fixture: host lacks fma") f0)
-        (let* ((p-hw (join-path work "fmsub_x64_hw.aln"))
-               (e-hw (join-path work "fmsub_x64_hw.elf"))
-               (_ (write-file p-hw (cat air-x64 drv "(0 \"rt_has_avx2_fma\") (46 1))\n()\nt\n")))
-               (bhw (run-cmd (list sc "--call" "xa-be-x64-emit-air-raw-elf" "--aln-file-arg" p-hw "--out-elf" e-hw)))
-               (_ (if (and (car bhw) (stringp chmod)) (sh/exec-cmd (list chmod "+x" e-hw) "") nil))
-               (rhw (if (car bhw) (sh/exec-cmd (list e-hw) "") (vec 1 "" "build failed"))))
-          (fx+ f0 (ck (and (car bhw) (fx= (at rhw 0) 42)) "x86-64 hardware FMA3 l.fmsub (33 cases)" (cat (str (at rhw 0)) " " (cdr bhw)))))))))
+    (progn (print "[SKIP] x86-64 direct FMA fixture: host arch is not x86_64") 0)
+    (let* ((src (join-path work "nf.in")) (opt (join-path work "nf.air")) (ref (join-path work "nf.ref"))
+           (_ (write-file src (nf-fma-src)))
+           (built (run-cmd (list sc "--call" "xa-air-nf-st-emit-cli" "--" src opt "tgt-x64-sysv" ref)))
+           (hw (and (sh/which "grep") (fx= (at (sh/exec-cmd (list "grep" "-qw" "fma" "/proc/cpuinfo") "") 0) 0)))
+           (_ (if hw nil (print "[SKIP] x86-64 FMA3 fixture: host lacks fma")))
+           (f0 (both-x64-fma sc work air-x64 "fmsub_33" hw)))
+      (if (not (car built)) (fx+ f0 (ck nil "narrowed FMA ABI" (cdr built)))
+        (fx+ f0 (fx+ (both-x64-fma sc work (read-file ref) "fma_reference" hw)
+                     (both-x64-fma sc work (read-file opt) "fma_narrowed" hw)))))))
 
 ;; Check direct `f32 l.fmsub` (`rt_fmsub_soft_f32`) live execution & bytecode gating across Wasm32 -O1/-O2/-Os and x86-64.
 (def- check-f32-fmsub ((work str)) -> i64 (!io !fs-ro !fs !exec)
@@ -619,7 +698,7 @@
                (fo (check-oob alien nt oob work))
                (fx (if (car g1) (check-cross alien irv src work gold-body) 1))
                (fw (check-wasm-perf alien work))
-               (ffm (check-f32-fmsub work))
+               (ffm (fx+ (check-f32-fmsub work) (check-narrow-calls work)))
                (tot (fx+ (fx+ fb fp) (fx+ (fx+ fd fo) (fx+ (fx+ fx fw) ffm)))))
           (if (fx= tot 0)
             (progn (print "ALL f32_cvt_fma_parity_test CHECKS PASSED") 0)

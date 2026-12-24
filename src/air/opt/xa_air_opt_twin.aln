@@ -667,9 +667,8 @@
          (r1 (put (put r0e "main" t) "xa-cli-main" t)))
     (if (and (stringp top-fn) (fx> (len top-fn) 0)) (put r1 top-fn t) r1)))
 
-;; Build closed-world pruning context `(vec t exp-m top-fn can-shk mod-data root-m)` when all safety gates pass, else nil.
-;; Strictly requires `-O2` (rejects `-Os`, `-O0`, `-O1`), x86-64 target, shaking enabled (`--no-shake`/`"no-shake"` -> nil),
-;; non-sandbox/non-obj/non-lib/non-prof/non-freestanding, and no-JIT.
+;; Build closed-world pruning context `(vec t exp-m top-fn can-shk mod-data root-m closed)` or nil. Requires strict `-O2`,
+;; x86-64, shaking enabled, and neither sandbox, object, library, profiled, freestanding nor JIT output.
 (def xa-air-ptw-cw-mk-ctx (cmod hmod top-fn prof o0-p o2-p)
   (if (or o0-p (not o2-p) (not (xa-cmod-o2-strict-p cmod)) (not (null prof))
           (not (xa-tgt-x64-p (xa-cmod-target-desc cmod)))
@@ -687,8 +686,11 @@
       (if (or hjit (xa-air-m4b-any-full-runtime-ref-p (cdr d-sc)))
         nil
         (let* ((exp-m (xa-air-ptw-cw-to-map (xa-host-export-names-for cmod) (map)))
-               (md (xa-air-mod-data hmod)))
-          (vec t exp-m top-fn t md (xa-air-ptw-build-roots md exp-m top-fn)))))))
+               (md (xa-air-mod-data hmod))
+               (policy (if (and (null (cdr d-sc)) (xa-air-nf32-standalone-p cmod)) (xa-air-nf32-policy) nil))
+               (closed (if (and policy (xa-air-nf32-attrs-ok-p (xa-air-mod-attrs hmod) policy))
+                         (xa-air-nf32-closed (xa-air-pwf-ptw-scan-module hfns (map) nil nil policy nil)) nil)))
+          (vec t exp-m top-fn t md (xa-air-ptw-build-roots md exp-m top-fn) closed))))))
 
 ;; Collect base wrapper names for every live `<base>__pwf` twin in `fns` (explicit twin-attribute pin).
 (def- xa-air-ptw-twin-base-set (fns acc)
@@ -705,7 +707,7 @@
       (xa-air-ptw-pin-wproof-list (cdr ws) (if (null pt) a1 (put a1 pt t))))))
 
 ;; Pin checked `xa-air-wproof-partner` symbols for every function in `fns` and every worker in `wproof-calls`.
-(def- xa-air-ptw-seed-wproof-fns (fns acc)
+(def xa-air-ptw-seed-wproof-fns (fns acc)
   (if (null fns) acc
     (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn)))
            (pt (xa-air-wproof-partner nm))

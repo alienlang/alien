@@ -2629,7 +2629,7 @@
         (xa-air-f32c-memo-path (cdr path) vop subst drop-m (put bad-m k t))))))
 
 ;; Resolve transitive chains in `raw-sm` in strictly O(K) time into `(cons subst drop-m)` using `ks` (no `map-keys`).
-(def- xa-air-f32c-resolve-sm (ks raw-sm subst drop-m bad-m)
+(def xa-air-f32c-resolve-sm (ks raw-sm subst drop-m bad-m)
   (if (null ks)
     (cons subst drop-m)
     (let ((dn (car ks)))

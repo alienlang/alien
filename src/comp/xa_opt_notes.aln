@@ -752,11 +752,11 @@
          (same1 (and (eq f1a f0) (eq f1 f1a)))
          (bad1 (if same1 bad0 (cdr (xa-air-r3lp-scan-c-fns f1 (map) dref))))
          (f2a (xa-air-opt-r18-prop-arg-len-fns-ex f1 (if (eq f1 f1a) ptw-1 (xa-air-r3-ptw-twins-map f1)) lp-m dead-m dref bad1 (if same1 ref0 nil)))
-         (f2 (xa-air-opt-prop-sym-len-fns f2a bad1 dref)))
-    (xa-on-ret (xa-air-opt-o2-final-polish-fns (xa-air-opt-mod-slf-fns
-                 (xa-air-opt-rec-guard-peel-fns
-                   (xa-air-opt-r18-post-r10-len-data (xa-air-opt-r10-post-mod-fns (xa-air-opt-r17-ret-param-fns f2) nil) mod-data))) nil)
-      ev1 on-p)))
+         (f2 (xa-air-opt-prop-sym-len-fns f2a bad1 dref))
+         (f3 (xa-air-opt-o2-final-polish-fns (xa-air-opt-mod-slf-fns
+               (xa-air-opt-rec-guard-peel-fns
+                 (xa-air-opt-r18-post-r10-len-data (xa-air-opt-r10-post-mod-fns (xa-air-opt-r17-ret-param-fns f2) nil) mod-data))) nil)))
+    (xa-on-ret (xa-air-opt-narrow-f32 f3 bad1 cw-ctx) ev1 on-p)))
 ;; Single implementation of `xa-air-opt-r5-post-mod-data` without closed-world context.
 (def xa-air-opt-r5-post-mod-data-on (fns mod-data on-p) (xa-air-opt-r5-post-mod-data-gw-on fns mod-data nil (map) on-p))
 ;; Single implementation of `xa-air-opt-r4-post-mod-data` threading optional `cw-ctx` and shared `gw-m` to `r5`.

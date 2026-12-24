@@ -17,26 +17,27 @@
          (xa-air-pwf-ptw-val-param-p (xa-air-blk-params (vec-ref bs 0))))))
 ;; Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
 ;; Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
-(def- xa-air-pwf-ptw-scan-insts (insts i n fb cs)
-  (if (fx>= i n) (cons fb cs)
-    (let* ((ins (xa-air-v-inst-at insts i)) (op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins)))
-      (cond
-        ((equal op "call.rt")
-         (let* ((k (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
-                (fb1 (cond ((fx< fb 0) fb) ((null k) fb) ((eq k 'strbuf) (fx+ fb 1)) (t -1))))
-           (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb1 cs)))
-        ((or (xa-air-v-call-op-p op) (equal op "h.clo.new"))
-         (let ((cn (xa-air-v-callee-name args)))
-           (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb (if (stringp cn) (cons cn cs) cs))))
-        (t (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb cs))))))
+(def- xa-air-pwf-ptw-scan-insts (insts i n fb cs policy)
+  (if (fx>= i n) (list fb cs policy)
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (xa-air-pwf-op ins)) (rt (equal op "call.rt"))
+           (direct (or (xa-air-v-call-op-p op) (equal op "h.clo.new")))
+           (cn (if (or rt direct (and policy (equal op "h.const"))) (xa-air-v-callee-name (xa-air-inst-args ins)) nil))
+           (k (if rt (xa-air-pwf-rt-kind cn) nil))
+           (fb1 (cond ((or (fx< fb 0) (null k)) fb) ((eq k 'strbuf) (fx+ fb 1)) (t -1)))
+           (p (if (and policy (xa-air-nf32-op-ok-p op cn (xa-air-inst-attrs ins) policy)) policy nil)))
+      (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb1 (if (and direct (stringp cn)) (cons cn cs) cs) p))))
 ;; Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
-(def- xa-air-pwf-ptw-scan-blks (blks b nb fb cs)
-  (if (fx>= b nb) (cons fb cs)
-    (let* ((blk (vec-ref blks b)) (ins (xa-air-blk-insts blk)) (ir (xa-air-pwf-ptw-scan-insts ins 0 (xa-air-v-ninsts ins) fb cs))
-           (term (xa-air-blk-term blk))
-           (cn (if (and (not (null term)) (xa-air-v-call-op-p (str (xa-air-term-op term))))
-                 (xa-air-v-callee-name (xa-air-term-args term)) nil)))
-      (xa-air-pwf-ptw-scan-blks blks (fx+ b 1) nb (car ir) (if (stringp cn) (cons cn (cdr ir)) (cdr ir))))))
+(def- xa-air-pwf-ptw-scan-blks (blks b nb fb cs policy)
+  (if (fx>= b nb) (list fb cs policy)
+    (let* ((blk (vec-ref blks b)) (ins (xa-air-blk-insts blk))
+           (ir (xa-air-pwf-ptw-scan-insts ins 0 (xa-air-v-ninsts ins) fb cs policy))
+           (term (xa-air-blk-term blk)) (op (if term (str (xa-air-term-op term)) nil))
+           (direct (xa-air-v-call-op-p op)) (p (nth 2 ir))
+           (cn (if (or direct (equal op "tailcall.rt")) (xa-air-v-callee-name (xa-air-term-args term)) nil))
+           (p1 (if (and p term (xa-air-nf32-attrs-ok-p (xa-air-blk-attrs blk) p)
+                        (xa-air-nf32-op-ok-p op cn (xa-air-term-attrs term) p)) p nil)))
+      (xa-air-pwf-ptw-scan-blks blks (fx+ b 1) nb (car ir)
+        (if (and direct (stringp cn)) (cons cn (cadr ir)) (cadr ir)) p1))))
 ;; Record `caller` in the reverse-call adjacency map `rev` for each callee in `cs`.
 (def- xa-air-pwf-ptw-add-rev (cs caller rev)
   (if (null cs) rev
@@ -49,15 +50,24 @@
          (not (xa-air-v-has-attr-p at "acr-preempt")) (not (xa-air-v-has-attr-p at "ffi-export"))
          (not (xa-air-v-has-attr-p at "opt-size")) (not (xa-air-v-has-attr-p at "wasm-compact"))
          (not (and (fx>= nl 5) (string-eq-at nm (fx- nl 5) "__pwf"))))))
-;; Single-pass AIR-H module scan: builds `(all-names rev-calls fbip-seeds)` in O(insts).
+;; Fold exception observability into the existing O(instructions + edges) scan. Once a boundary is
+;; found, resume the original PTW-only walk. Never drop calls in skipped, cold or non-seed functions.
+(def xa-air-pwf-ptw-scan-module (fns all-m rev seeds policy outside)
+  (if (null fns) (list all-m rev seeds (not (null policy)) outside)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (am (put all-m nm t))
+           (caller (and rev (xa-air-pwf-ptw-caller-p fn)))
+           (p (if (and policy (not (has all-m nm)) (xa-air-nf32-header-ok-p fn policy)) policy nil)))
+      (if (not (or caller p)) (xa-air-pwf-ptw-scan-module (cdr fns) am rev seeds nil outside)
+        (let* ((bs (xa-air-fn-blocks fn)) (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) 0 nil p))
+               (fb (car sr)) (cs (cadr sr))
+               (is-seed (and caller (xa-air-pwf-ptw-elig-p fn)
+                          (or (fx< fb 0) (fx>= fb 6) (and (fx>= fb 2) (xa-air-ptw-has-loop-p bs 0 (vec-len bs)))))))
+          (xa-air-pwf-ptw-scan-module (cdr fns) am (if caller (xa-air-pwf-ptw-add-rev cs nm rev) rev)
+            (if is-seed (cons nm seeds) seeds) (nth 2 sr) (if caller outside (xa-rev-prepend cs outside))))))))
+
+;; Re-scans of candidate subsets are never evidence of a closed program.
 (def xa-air-pwf-ptw-scan-all (fns all-m rev seeds)
-  (if (null fns) (list all-m rev seeds)
-    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (am (put all-m nm t)))
-      (if (not (xa-air-pwf-ptw-caller-p fn)) (xa-air-pwf-ptw-scan-all (cdr fns) am rev seeds)
-        (let* ((elig (xa-air-pwf-ptw-elig-p fn)) (bs (xa-air-fn-blocks fn))
-               (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) 0 nil)) (fb (car sr))
-               (is-seed (and elig (or (fx< fb 0) (fx>= fb 6) (and (fx>= fb 2) (xa-air-ptw-has-loop-p bs 0 (vec-len bs)))))))
-          (xa-air-pwf-ptw-scan-all (cdr fns) am (xa-air-pwf-ptw-add-rev (cdr sr) nm rev) (if is-seed (cons nm seeds) seeds)))))))
+  (xa-air-pwf-ptw-scan-module fns all-m rev seeds nil nil))
 ;; Reverse-call BFS from packed-vector FBIP seeds, excluding names whose `<name>__pwf` collides with `all-m` or `flm0`.
 (def xa-air-pwf-ptw-bfs (wl rev all-m flm0 sel)
   (if (null wl) sel
@@ -90,9 +100,11 @@
   (if (null cs) acc
     (let ((c (car cs)))
       (xa-air-pwf-ptw-mark-cs (cdr cs) nm twm (if (has twm c) (put (put acc nm t) c t) acc)))))
-;; Keep twins participating in a multi-callee/recursive twin call edge, plus standalone loop twins with >= 2 writable
-;; params (`ptw_tg_1`), large bodies (>= 60 blocks), or high-register-pressure loops (>= 6 params and >= 48 blocks on
-;; native non-opt-size targets) where a separate `nogc` twin avoids RA GC-root pollution without wrapping tiny loops.
+;;; A standalone loop twin is worth keeping with >= 2 writable params (`ptw_tg_1`), a large body (>= 60 blocks), or
+;;; high register pressure (>= 6 params and >= 48 blocks on native non-opt-size targets), where a separate `nogc`
+;;; twin avoids RA GC-root pollution without wrapping tiny loops.
+
+;; Keep twins participating in a multi-callee/recursive twin call edge, plus standalone loop twins worth their size.
 (def xa-air-pwf-ptw-chained (fns twm acc)
   (if (null fns) acc
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (bs (xa-air-fn-blocks fn)) (nb (vec-len bs)))
@@ -104,8 +116,8 @@
                (keep-st (and (has twm twn) (xa-air-ptw-has-loop-p bs 0 nb)
                              (or (has (xa-air-fn-blkidx fn) "ptw_tg_1") (fx>= nb lim)))))
           (xa-air-pwf-ptw-chained (cdr fns) twm (if keep-st (put acc twn t) acc)))
-        (let ((sr (xa-air-pwf-ptw-scan-blks bs 0 nb 0 nil)))
-          (xa-air-pwf-ptw-chained (cdr fns) twm (xa-air-pwf-ptw-mark-cs (cdr sr) nm twm acc)))))))
+        (let ((sr (xa-air-pwf-ptw-scan-blks bs 0 nb 0 nil nil)))
+          (xa-air-pwf-ptw-chained (cdr fns) twm (xa-air-pwf-ptw-mark-cs (cadr sr) nm twm acc)))))))
 ;; Keep wrapped originals for twins in `keep` (restoring unwrapped `prem` fns for dropped standalone twins) and tag
 ;; kept twins with `("ipa-owner" orig)` for exact backtraces and `-g` symbols. Returns `(marked-fns . new-twins)`.
 (def xa-air-pwf-ptw-filter-mark (fns all-m keep prem macc tacc)

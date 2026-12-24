@@ -811,7 +811,7 @@
            (stk0 (reverse all-rev)))
       (xa-ffi-collect-cbs-loop stk0 (map) 0 nil))))
 ;; Return true when the scanner recorded at least one `ffi-callback` in `cmod` (the `" ?ffi_cb_used"` stypes marker).
-(def- xa-ffi-cmod-cb-used-p (cmod)
+(def xa-ffi-cmod-cb-used-p (cmod)
   (let ((tt (xa-cmod-typtbl cmod)))
     (and (pairp tt) (pairp (cdr tt)) (not (null (xa-sb-get-val " ?ffi_cb_used" (car (cdr tt))))))))
 ;; Return true when the scanner recorded at least one `call-c-fn` in `cmod` (the `" ?ffi_ind_used"` stypes marker).
