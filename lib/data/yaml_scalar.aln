@@ -615,9 +615,9 @@
                (values 2 0 0.0) (values 0 0 0.0)))
             (t (values 0 0 0.0)))))))
 
-  ;; Broadcasts byte c (0..255) across all 8 lanes of an untagged u64.
+  ;; Broadcasts byte c (0..255) across all 8 lanes of an untagged u64 (compile-time fold on literal c).
   (defmacro swar8-u64 (c)
-    `(u64* (u64 72340172838076673) (u64 ,c)))
+    (if (numberp c) (* 72340172838076673 c) `(u64* 72340172838076673 (u64-or ,c 0))))
 
   ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) directly to exact first byte offset 0..7 via unboxed l.ctz.
   (defmacro swar8-hit (m)
@@ -651,12 +651,17 @@
                         (u64+ (u64-xor bs--w (swar8-u64 92)) (swar8-u64 127))))))
          (swar8-u64 128))))
 
-  ;; Compact 8-byte u64 SWAR '\n' (10) finder using direct unboxed l.ctz (returns offset or -1 if absent, zero loads >= n).
+  ;; 8B->16B u64 SWAR '\n' (10) finder: checks 8B first (zero wasted 2nd load on short lines), 16B on long lines.
   (def- find-nl-swar ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
-       (let ((m (nl-mask-u64 (bytes-u64-at s i))))
-         (if (u64= m (u64 0)) (find-nl-swar s (fx+ i 8) n) (fx+ i (swar8-hit m)))))
+       (let ((m0 (nl-mask-u64 (bytes-u64-at s i))))
+         (if (not (u64= m0 0)) (fx+ i (swar8-hit m0))
+           (let ((i1 (fx+ i 8)))
+             (if (fx<= (fx+ i1 8) n)
+               (let ((m1 (nl-mask-u64 (bytes-u64-at s i1))))
+                 (if (u64= m1 0) (find-nl-swar s (fx+ i 16) n) (fx+ i1 (swar8-hit m1))))
+               (find-nl-swar s i1 n))))))
       ((fx< i n) (if (fx= (byte s i) 10) i (find-nl-swar s (fx+ i 1) n)))
       (t -1)))
 
@@ -665,7 +670,7 @@
     (cond
       ((fx<= (fx+ i 8) n)
        (let ((m (sq-nl-u64 (bytes-u64-at s i))))
-         (if (u64= m (u64 0))
+         (if (u64= m 0)
            (find-sq-nl-swar s (fx+ i 8) n)
            (let* ((hit (fx+ i (swar8-hit m))) (b (byte s hit)))
              (if (fx>= b 128) (find-sq-nl-swar s (fx+ hit 1) n) hit)))))
@@ -677,7 +682,7 @@
     (cond
       ((fx<= (fx+ i 8) n)
        (let ((m (dq-spec-u64 (bytes-u64-at s i))))
-         (if (u64= m (u64 0)) (scan-dq-swar s (fx+ i 8) n) (fx+ i (swar8-hit m)))))
+         (if (u64= m 0) (scan-dq-swar s (fx+ i 8) n) (fx+ i (swar8-hit m)))))
       ((fx< i n)
        (let ((b (byte s i)))
          (if (or (fx< b 32) (fx>= b 128) (fx= b 34) (fx= b 92)) i (scan-dq-swar s (fx+ i 1) n))))
@@ -842,7 +847,7 @@
   (def- scan-pnl-swar ((s str) (i i64) (n i64)) -> i64
     (if (fx<= (fx+ i 8) n)
       (let ((m (pnl-spec-u64 (bytes-u64-at s i))))
-        (if (u64= m (u64 0))
+        (if (u64= m 0)
           (scan-pnl-swar s (fx+ i 8) n)
           (let ((h (fx+ i (swar8-hit m))))
             (if (fx>= (byte s h) 128) (scan-pnl-run s h n (pnl-lut)) h))))
@@ -1044,8 +1049,8 @@
              (eol (if (fx< nl 0) n nl))
              (nxt (if (fx< nl 0) n (fx+ nl 1)))
              (fast6? (and (fx= cind 6) (fx< (fx+ p 6) eol)
-                          (fx= (bytes-u32-at s p) 538976288) (fx= (bytes-u16-at s (fx+ p 4)) 8224)
-                          (let ((b6 (byte s (fx+ p 6)))) (and (not (fx= b6 32)) (not (fx= b6 9))))))
+                          (let* ((w7 (bytes-u56-at s p)) (b6 (fxshr w7 48)))
+                            (and (fx= (fxand w7 281474976710655) 35322350018592) (not (fx= b6 32)) (not (fx= b6 9))))))
              (sp (if fast6? (fx+ p 6) (lex/skip-spaces-idx s p eol)))
              (ind (fx- sp p)))
         (cond
