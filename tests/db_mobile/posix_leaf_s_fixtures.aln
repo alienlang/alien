@@ -1216,7 +1216,7 @@
          "  if (rc == 0) rc = wb_w12z_log(st, tree);\n"
          "  return rc;\n}\n"))
 
-  ;; Slim W12Z to W13S whitebox main (after the whitebox prelude, z-wb, q-wb, h-wb, and n-wb) that the C adapter mutant
+  ;; Slim W12Z to W14F whitebox main (after the whitebox prelude, z-wb, q-wb, h-wb, and n-wb) that the C adapter mutant
   ;; gate rebuilds against each mutated adm_store_posix.c: a store rooted under argv[1], then wb_w12z, wb_w13c, wb_w13h,
   ;; and wb_w13s; prints one [PASS] or [FAIL] line.
   (def z-main () -> str
@@ -1232,10 +1232,10 @@
          "  if (rc == 0) rc = wb_w13s(&st, argv[1]);\n"
          "  adm_store_destroy(&st);\n"
          "  if (rc != 0) {\n"
-         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s check %d\\n\", rc);\n"
+         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f check %d\\n\", rc);\n"
          "    return 1;\n"
          "  }\n"
-         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s whitebox\\n\");\n"
+         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f whitebox\\n\");\n"
          "  return 0;\n}\n"))
 
   ;; Wave 12Z leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
@@ -1263,7 +1263,7 @@
                "w12l errno_status case 8556 got -7 want -1")))
 
   ;; Wave 12Z C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
-  ;; exact first "[FAIL] posix_leaf_s w12z+w13c+w13h+w13s check <n>" line the slim whitebox driver must print for it).
+  ;; exact first failure line the slim whitebox driver must print for it).
   (def z-c-mutants () -> (list (vec any))
     (list (vec "unknown boot keeps its pointer" "*out = ok ? (const uint8_t *)src : NULL;"
                "*out = (const uint8_t *)src;" "304")
@@ -1467,7 +1467,7 @@
          "  if (fd < 0) return false;\n"
          "  char buf[ADM_MAX_BOOT_BYTES + 8];\n"
          "  size_t len = 0u;\n"
-         "  int rc = read_fd_into(fd, (uint8_t *)buf, sizeof(buf) - 1u, false, &len);\n"
+         "  int rc = pread_all(fd, (uint8_t *)buf, sizeof(buf) - 1u, k_off_cur, &len, NULL);\n"
          "  close(fd);\n"
          "  if (rc < 0) return false;\n"
          "  int64_t tlen = adm_s_boot_id_op((uint8_t *)buf, (int64_t)sizeof(buf), NULL, 0, 0, (int64_t)len);\n"
@@ -1811,7 +1811,7 @@
   (def- q-dscope () -> str "    AdmStatus st = store_open_locked_name_dir(&nd, raw_name, 2")
 
   ;; Wave 13C C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
-  ;; exact first "[FAIL] posix_leaf_s w12z+w13c+w13h+w13s check <n>" code the slim whitebox driver must print for it).
+  ;; exact first failure code the slim whitebox driver must print for it).
   (def q-c-mutants () -> (list (vec any))
     (list (vec "write on a read-only hit keeps its fd" "reopen = miss || (for_write && !sl->writable);" "reopen = miss;"
                "413")
@@ -1822,7 +1822,8 @@
           (vec "the LRU clock never advances" "sl->lru_tick = ++h->lru_clock;" "sl->lru_tick = h->lru_clock;" "355")
           (vec "create keeps its name-dir scope" "fail_unlock:\n    name_dir_scope_close(&nd);"
                "fail_unlock:\n    (void)nd;" "422")
-          (vec "destroy keeps its name-dir scope" "out:\n    name_dir_scope_close(&nd);" "out:\n    (void)nd;" "426")
+          (vec "destroy keeps its name-dir scope" "&batch, false);\n    name_dir_scope_close(&nd);"
+               "&batch, false);" "426")
           (vec "create holds a 4,736-byte handle on its frame" "    AdmStatus st = adm_encode_name(raw_name, enc_name"
                (cat (q-big) "    AdmStatus st = adm_encode_name(raw_name, enc_name") "483")
           (vec "destroy holds a 4,736-byte handle on its frame" (q-dscope) (cat (q-big) (q-dscope)) "483")
