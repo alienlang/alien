@@ -1370,14 +1370,15 @@
          "  if (rc == 0) rc = wb_w13h(&st, argv[1]);\n"
          "  if (rc == 0) rc = wb_w13s(&st, argv[1]);\n"
          "  if (rc == 0) rc = wb_w16e(argv[1]);\n"
+         "  if (rc == 0) rc = wb_w16k(&st, argv[1]);\n"
          "  if (rc == 0) rc = wb_w15d_destroy(&st);\n"
          "  if (rc == 0 && q_trapped) rc = 490; /* an Alien runtime trap anywhere fails the run */\n"
          "  adm_store_destroy(&st);\n"
          "  if (rc != 0) {\n"
-         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e check %d\\n\", rc);\n"
+         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k check %d\\n\", rc);\n"
          "    return 1;\n"
          "  }\n"
-         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e whitebox\\n\");\n"
+         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k whitebox\\n\");\n"
          "  return 0;\n}\n"))
 
   ;; Wave 12Z leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact

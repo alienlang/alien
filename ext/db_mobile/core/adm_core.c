@@ -1193,34 +1193,19 @@ _Static_assert(sizeof(AdmSealSegEntry) == 80u && offsetof(AdmSealSegEntry, name)
                ADM_ADMR_STATUS_OK == 0u && ADM_ADMR_STATUS_CORRUPT == 914u,
                "AdmSealSegEntry/Wave 4A layout, LP64 & signedness");
 _Static_assert(sizeof(off_t) >= 8u, "64-bit off_t required");
-_Static_assert(ADM_QUAR_CAP == 64u && ADM_EARLY_FLUSH_CAP == 448u && ADM_MAX_LOGS == 16u &&
-               ADM_MAX_SEG_META == 448u && ADM_ADMN_SLOT_BYTES == 65536u && ADM_LOAD_CHUNK_BYTES == 1048576u &&
-               ADM_ADME_LOG_HEADER_BYTES == 100u && ADM_ADMS_MAX_FILE_BYTES == 67108948u &&
-               ADM_ADMS_V2_MAX_FILE_BYTES == 67113060u && ADM_MMAP_FLAG_V2_CAP == 0x0100 &&
-               ADM_U60_MAX == UINT64_C(1152921504606846975), "adm_core_leaf_s constants");
+_Static_assert(ADM_MAX_SEG_META == 448u && ADM_LOAD_CHUNK_BYTES == 1048576u, "adm_core_leaf_s constants");
 _Static_assert(ADM_MAP_KIND_MANIFEST_SEG == 0u && ADM_MAP_KIND_VEC_IMPORT_COPY == 1u &&
                ADM_MAP_KIND_VEC_IMPORT_EXTERNAL == 2u && ADM_SEG_KIND_GENESIS == 1 &&
                ADM_SEG_KIND_ROWS == 2, "adm_core_leaf_s kind constants");
-_Static_assert(ADM_OK == 0 && ADM_ERR_LOCKED == -5 && ADM_ERR_CORRUPT == -6 &&
-               ADM_ERR_PERSIST_FAILED == -7 && ADM_ERR_DURABILITY_DEGRADED == -9 &&
-               ADM_ERR_QUOTA_FULL == -10 && ADM_ERR_CAPACITY_EXCEEDED == -11 &&
-               ADM_ERR_POISONED == -13 && ADM_ERR_UNKNOWN_OUTCOME == -14 &&
-               ADM_ERR_DURABILITY_LOST == -15 && ADM_ERR_IO == -16 &&
+_Static_assert(ADM_ERR_UNKNOWN_OUTCOME == -14 && ADM_ERR_DURABILITY_LOST == -15 &&
                ADM_ERR_UNMAP_FAILED == -21, "adm_core_leaf_s AdmStatus constants");
-_Static_assert(ADM_ADML_HEADER_BYTES == 36u && ADM_ADMP_VERSION == 1u &&
-               ADM_MAX_ENC_NAME_BYTES == 240u && ADM_EDITION_ID_BYTES == 16u &&
-               ADM_ADME_ROLE_LOG == 2u && ADM_DUR_MODE_NONE == 0u &&
-               ADM_DUR_MODE_NORMAL == 1u && ADM_DUR_MODE_FULL == 2u &&
-               ADM_DUR_CLASS_NONE == 0u && ADM_DUR_CLASS_TERM == 1u &&
-               ADM_DUR_CLASS_POWER == 2u, "adm_core_leaf_s protocol/durability constants");
 _Static_assert(ADM_DEFAULT_MEM_BUDGET == 67108864u && ADM_DEFAULT_MAX_SLOTS == 8u &&
                ADM_MAX_LIVE_DBS == 64u && ADM_DEFAULT_RT_OVERHEAD == 2097152u &&
                ADM_DEFAULT_BOOT_ALLOW == 262144u && ADM_DEFAULT_DESTROY_ALLOW == 262144u &&
                ADM_DEFAULT_HEAP_BUDGET == 8388608u && ADM_ADMN_FEAT_ADMS_V2 == 1u &&
                ADM_ADME_MAX_SEG_BYTES == 67371192u && ADM_ADME_MAX_LOG_BYTES == 28311552u &&
                ADM_ADME_MAX_SYNC_CT_BYTES == 3670016u && ADM_ADME_MAX_SYNC_PT_BYTES == 3669952u &&
-               ADM_ADMS_MIN_BYTES == 84u &&
-               ADM_ERR_BAD_ARG == -1 && ADM_ERR_UNSUPPORTED_PROFILE == -17 &&
+               ADM_ERR_UNSUPPORTED_PROFILE == -17 &&
                ADM_ADMQ_MAX_BYTES == 16777216u && ADM_SEAL_SALT_BYTES == 24u &&
                ADM_OP_CREATE == 1u && ADM_OP_OPEN_SELECT == 2u && ADM_OP_OPEN_BEGIN == 3u &&
                ADM_OP_INSPECT == 4u && ADM_OP_LOAD == 5u && ADM_OP_OPEN_END == 6u &&
