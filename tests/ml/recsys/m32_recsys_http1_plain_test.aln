@@ -925,6 +925,11 @@
     (check-allow (cat "HEAD " path) (r6 c root "HEAD" path) allow)
     (check-allow (cat "PUT " path) (r6 c root "PUT" path) allow)))
 
+;; Read routes must reject both a method used elsewhere and an unsupported method.
+(def- check-read-route! ((c pid) (root str) (path str)) -> bool (!io !fs-ro !actors !try)
+  (check-allow (cat "POST " path) (r6 c root "POST" path) "GET, HEAD")
+  (check-allow (cat "PUT " path) (r6 c root "PUT" path) "GET, HEAD"))
+
 ;; Gate 6a: exact 405 Allow on every endpoint, 404 on unknown paths, disabled recommend route.
 (def- gate6-methods! ((c pid) (root str)) -> bool (!io !fs-ro !actors !try)
   (check-single-method! c root "/v1/predict" "POST")
@@ -932,10 +937,10 @@
   (check-single-method! c root "/v1/reload" "POST")
   (check-single-method! c root "/v1/shutdown" "POST")
   (check-single-method! c root "/v1/bench-rpc" "GET")
-  (check-allow "POST /healthz" (r6 c root "POST" "/healthz") "GET, HEAD")
-  (check-allow "POST /readyz" (r6 c root "POST" "/readyz") "GET, HEAD")
-  (check-allow "POST /v1/workers" (r6 c root "POST" "/v1/workers") "GET, HEAD")
-  (check-allow "POST /metrics" (r6 c root "POST" "/metrics") "GET, HEAD")
+  (check-read-route! c root "/healthz")
+  (check-read-route! c root "/readyz")
+  (check-read-route! c root "/v1/workers")
+  (check-read-route! c root "/metrics")
   (check-resp "GET /nope" (r6 c root "GET" "/nope") 404 "not found")
   (check-resp "POST /v1/recommend without retrieval" (r6 c root "POST" "/v1/recommend") 404
               "not enabled"))

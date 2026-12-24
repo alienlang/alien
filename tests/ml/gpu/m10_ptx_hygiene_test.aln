@@ -141,14 +141,14 @@
                            (list (cons "s1.h" (list "B" "C")) (cons "s2.h" (list "D")))
                            (list (cons "g1.h" (list "E" "F")) (cons "g2.h" (list "G" "H"))))
                          8)))
-  (let ((flags (list "-D" "-" "" "-I/x" "a.o" "-DX=1" "x-D" "-D" "a.o" "x" ".o.bak")))
+  (let ((flags (list "-D" "-" "" "-I/xo" "a.o" "-DX=1" "x-D" "-D" "a.o" "x" ".o.bak")))
     (assert-true "only the exact -D prefix selects defines, including duplicates"
                  (equal (rb/leaf-define-flags flags) (list "-D" "-DX=1" "-D")))
     (assert-true "only nonempty positional arguments link, in builder order"
                  (equal (rb/leaf-obj-paths flags) (list "a.o" "x-D" "a.o" "x" ".o.bak")))
     (assert-true "overlay compile drops only .o suffixes"
                  (equal (rb/overlay-compile-flags flags)
-                        (list "-D" "-" "" "-I/x" "-DX=1" "x-D" "-D" "x" ".o.bak"))))
+                        (list "-D" "-" "" "-I/xo" "-DX=1" "x-D" "-D" "x" ".o.bak"))))
   (assert-true "symbol scanner catches non-RT_CUDA PTX names and skips locals/pointers/empty stubs"
                (let ((found (extract-c-char-arrays-lines
                               (list "static const char RT_L3_PTX[] ="
@@ -542,12 +542,52 @@
                     (ptxas-jobs-p ".target\r\n\tsm_89\n" (list "sm_89" "sm_90"))))
   (assert-true "comments separate tokens even without surrounding spaces"
                (and (ptxas-jobs-p ".target // note\nsm_87" (list "sm_87" "sm_90"))
-                    (ptxas-jobs-p ".target//sm_80\rsm_90a" (list "sm_90a"))
+                    (ptxas-jobs-p ".target//sm_80\rsm_90a" (list "sm_80" "sm_90"))
                     (ptxas-jobs-p ".target/*sm_80\n*/sm_100f, debug" (list "sm_100f"))
                     (ptxas-jobs-p ".target\t/*x*/ // y\r\n sm_86" (list "sm_86" "sm_90"))))
-  (assert-true "the first real target wins, not a string or a later directive"
-               (ptxas-jobs-p "\"// .target sm_90\" .target\tsm_89\n.target sm_86"
-                             (list "sm_89" "sm_90")))
+  (assert-true "ptxas ends a line comment at LF, not bare CR"
+               (and (ptxas-jobs-p ".target//text\rsm_86\nsm_89\n" (list "sm_89" "sm_90"))
+                    (ptxas-jobs-p "//comment\r.target sm_86\n.target sm_89\n"
+                                  (list "sm_89" "sm_90"))
+                    (equal (ptx-target-token ".target sm_87 //x\r.target sm_90") "sm_87")))
+  (assert-true "ptxas uses the last target, even when it lowers the architecture"
+               (and (ptxas-jobs-p ".target sm_86\n.target sm_89" (list "sm_89" "sm_90"))
+                    (ptxas-jobs-p ".target sm_89\n.target sm_86" (list "sm_86" "sm_90"))
+                    (ptxas-jobs-p ".target sm_86.target sm_87" (list "sm_87" "sm_90"))
+                    (ptxas-jobs-p ".target sm_80\n.target sm_90a" (list "sm_90a"))
+                    (ptxas-jobs-p ".target sm_80\n.target sm_100f" (list "sm_100f"))))
+  (assert-true "comments, strings and incomplete directives do not replace a target"
+               (equal (ptx-target-token (cat ".target sm_89 /* .target sm_87 */\n"
+                                             ".file 1 \"a\\\" .target sm_90\"\n"
+                                             ".target sm_bad /* .target sm_86")) "sm_89"))
+  (assert-true "a number can end immediately before a directive, unlike an identifier"
+               (and (ptxas-jobs-p ".version 8.8.target sm_90a" (list "sm_90a"))
+                    (ptxas-jobs-p ".version 8.8.target sm_100f" (list "sm_100f"))
+                    (equal (ptx-target-token ".version 08.08.target sm_87") "sm_87")
+                    (equal (ptx-target-token ".version 8.08.target sm_87") "sm_87")
+                    (equal (ptx-target-token ".version 8.08.8.target sm_87") "sm_80")
+                    (equal (ptx-target-token ".version 8.x.target sm_87") "sm_80")
+                    (equal (ptx-target-token ".version 8.8") "sm_80")
+                    (equal (ptx-target-token ".version 8.") "sm_80")
+                    (equal (ptx-target-token "id.target sm_87") "sm_80")
+                    (equal (ptx-target-token "id.8.target sm_87") "sm_80")
+                    (equal (ptx-target-token "id8.target sm_87") "sm_80")
+                    (equal (ptx-target-token "\"a\".target sm_87") "sm_80")))
+  (assert-true "a quoted target is inert, and an escape skips exactly one byte"
+               (and (equal (ptx-target-token "\"a .target sm_87\"") "sm_80")
+                    (equal (ptx-target-token "\"a\\\"\" .target sm_87") "sm_87")))
+  (assert-true "empty comments and non-overlapping block delimiters"
+               (and (equal (ptx-target-token "//\n.target sm_87//x\n") "sm_87")
+                    (equal (ptx-target-token "/**/.target sm_87/*x*/") "sm_87")
+                    (equal (ptx-target-token "/*/ .target sm_90 */.target sm_87{") "sm_87")
+                    (equal (ptx-target-token "/*/ .target sm_90 */") "sm_80")))
+  (assert-true "suffix bounds, lone slash and non-whitespace controls"
+               (and (equal (ptx-target-token ".target sm_87`") "sm_87")
+                    (equal (ptx-target-token ".target /") "sm_80")
+                    (equal (ptx-target-token ".target sm_/") "sm_80")
+                    (equal (ptx-target-token ".target sm_:") "sm_80")
+                    (equal (ptx-target-token (cat (bytes-byte 8) ".target sm_87")) "sm_80")
+                    (equal (ptx-target-token (cat (bytes-byte 14) ".target sm_87")) "sm_80")))
   (assert-true "floor only targets below 80; preserve suffixes at the boundary"
                (and (ptxas-jobs-p ".target sm_79" (list "sm_80" "sm_90"))
                     (ptxas-jobs-p ".target sm_80a" (list "sm_80a" "sm_90"))
@@ -587,40 +627,54 @@
 ;; Scan once, starting at a token boundary. Comments act as separators; each search
 ;; resumes after the terminator, never inside the range just searched.
 (def- ptx-target-token ((txt str)) -> str
-  (scan-ptx-target txt 0 (len txt) 'start))
+  (scan-ptx-target txt 0 (len txt) 'start "sm_80"))
 
-;; A line comment ends at CR, LF or EOF. Leave any following whitespace to the scanner.
+;; Only LF or EOF ends a ptxas line comment. A bare CR is whitespace outside comments.
 (def- after-line-comment ((txt str) (i i64) (n i64)) -> i64
   (cond
     ((fx>= i n) n)
-    ((or (fx= (byte txt i) 10) (fx= (byte txt i) 13)) (fx+ i 1))
+    ((fx= (byte txt i) 10) (fx+ i 1))
     (t (after-line-comment txt (fx+ i 1) n))))
 
-;; Whitespace and comments separate `.target` from its architecture, even across lines.
-(def- scan-ptx-target ((txt str) (i i64) (n i64) (state sym)) -> str
+;; After the first digit, consume digits and at most one decimal fraction. In
+;; `.version 8.8.target` the second dot belongs to the directive, not the number.
+(def- ptx-number-end ((txt str) (i i64) (n i64) (fraction bool)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((ascii-digit-p (byte txt i)) (ptx-number-end txt (fx+ i 1) n fraction))
+    ((and (not fraction) (fx= (byte txt i) 46) (fx< (fx+ i 1) n)
+          (ascii-digit-p (byte txt (fx+ i 1))))
+     (ptx-number-end txt (fx+ i 2) n t))
+    (t i)))
+
+;; Keep the last complete target. Whitespace and comments separate it from its SM token.
+(def- scan-ptx-target ((txt str) (i i64) (n i64) (state sym) (last-sm str)) -> str
   (if (fx>= i n)
-    "sm_80"
+    last-sm
     (let* ((b (byte txt i)) (j (fx+ i 1))
            (sep (if (or (eq state 'directive) (eq state 'arch)) 'arch 'start)))
       (cond
         ((eq state 'quoted)
          (scan-ptx-target txt (if (fx= b 92) (fx+ j 1) j) n
-                          (if (fx= b 34) 'word 'quoted)))
-        ((fx= b 34) (scan-ptx-target txt j n 'quoted))
+                          (if (fx= b 34) 'word 'quoted) last-sm))
+        ((fx= b 34) (scan-ptx-target txt j n 'quoted last-sm))
         ((and (fx= b 47) (fx< j n) (fx= (byte txt j) 47))
-         (scan-ptx-target txt (after-line-comment txt (fx+ j 1) n) n sep))
+         (scan-ptx-target txt (after-line-comment txt (fx+ j 1) n) n sep last-sm))
         ((and (fx= b 47) (fx< j n) (fx= (byte txt j) 42))
          (let ((end (string-find txt "*/" (fx+ j 1))))
-           (if (fx< end 0) "sm_80" (scan-ptx-target txt (fx+ end 2) n sep))))
+           (if (fx< end 0) last-sm (scan-ptx-target txt (fx+ end 2) n sep last-sm))))
         ((or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))
-         (scan-ptx-target txt j n sep))
+         (scan-ptx-target txt j n sep last-sm))
+        ((and (eq state 'start) (ascii-digit-p b))
+         (scan-ptx-target txt (ptx-number-end txt j n nil) n 'start last-sm))
         ((and (eq state 'start) (fx= b 46) (fx<= (fx+ i 7) n)
               (equal (sub txt i (fx+ i 7)) ".target"))
-         (scan-ptx-target txt (fx+ i 7) n 'directive))
+         (scan-ptx-target txt (fx+ i 7) n 'directive last-sm))
         ((and (eq state 'arch) (fx< (fx+ i 3) n) (equal (sub txt i (fx+ i 3)) "sm_")
               (ascii-digit-p (byte txt (fx+ i 3))))
-         (sub txt i (ptx-target-end txt (fx+ i 3) n)))
-        (t (scan-ptx-target txt j n 'word))))))
+         (let ((end (ptx-target-end txt (fx+ i 3) n)))
+           (scan-ptx-target txt end n 'start (sub txt i end))))
+        (t (scan-ptx-target txt j n 'word last-sm))))))
 
 ;; Return the end index of the `[0-9a-z]` SM suffix that starts at byte i of txt.
 (def- ptx-target-end ((txt str) (i i64) (n i64)) -> i64
