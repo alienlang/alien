@@ -590,8 +590,6 @@ private theorem inverseFinal_eq (f g : Poly) (hfg : Agrees f g) (hg : Bounded (2
     rw [subInt_eq, MlKemProofs.fxSub_eq _ _ (by unfold Q at *; omega) (by unfold Q at *; omega)]
     exact (fqmul_layer_exact 1397 _ (by decide) (by omega)).1
 
-set_option maxHeartbeats 900000 in
-set_option maxRecDepth 2048 in
 private theorem inverse_eq (f g : Poly) (e0 : Agrees f g) (hg : Bounded Q g) :
     Agrees (layeredInverse f) (MlKemProofs.invnttFused g) := by
   have b j hj := MlKemProofs.invnttFused_bounds g hg j hj
