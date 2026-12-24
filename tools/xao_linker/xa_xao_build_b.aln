@@ -53,8 +53,9 @@
         (if (fx< mo 0) nil
           (vec (sub ln 0 p1) ms mo (sub ln (fx+ p2 1) p3) (sub ln (fx+ p3 1) p4) (sub ln (fx+ p4 1) n)))))))
 
-;; True when stat `%F` describes a regular file (empty or non-empty).
-(def- xal-pf-reg-ftype-p ((ft str)) -> bool (or (equal ft "regular file") (equal ft "regular empty file")))
+;; True when GNU stat `%F` or BSD stat `%HT` describes a regular file (empty or non-empty).
+(def- xal-pf-reg-ftype-p ((ft str)) -> bool
+  (or (equal ft "regular file") (equal ft "regular empty file") (equal ft "Regular File")))
 
 ;; Validate `cnt` ancestor stat lines for ownership (`me` or root) and safe permissions; returns `'ok`, `bad-sym`, or `'fallback` (for UPG pgsafe).
 (def- xal-pf-check-ancs ((lines xal-StrList) (cnt i64) (me str) (bad-sym sym)) -> (pair sym xal-StrList) (cond
@@ -297,18 +298,59 @@
     (reverse acc)
     (let ((ln (get smap (car ps)))) (if (null ln) nil (xal-expand-stat-lines (cdr ps) smap (cons ln acc))))))
 
+;; ALIEN_XAO_TMP_AGE_MIN as the stale-temp reap script reads it: the value when it is all
+;; digits, else "60" (unset = nil, whose `len` is 0; empty or non-numeric).
+(def- xal-reap-age ((a any)) -> str
+  (if (and (fx> (len a) 0) (xal-all-digits-slice a 0 (len a))) a "60"))
+
+;; Add every NUL-terminated name of `s` from `i` to the set `acc`.
+(def- xal-nul-name-set ((s str) (i i64) (acc xal-StrSet)) -> xal-StrSet
+  (let ((e (bytes-find-byte s i 0)))
+    (if (fx< e 0) acc (xal-nul-name-set s (fx+ e 1) (put acc (sub s i e) t)))))
+
+;; Names of `names` missing from the set `ok`, consed onto `acc`.
+(def- xal-names-not-in ((names xal-StrList) (ok xal-StrSet) (acc xal-StrList)) -> xal-StrList
+  (if (null names)
+    acc
+    (xal-names-not-in (cdr names) ok (if (has ok (car names)) acc (cons (car names) acc)))))
+
+;; While `.tmp_*` entries exist, vet EVERY cache entry with one direct `fbin` find (no shell).
+;; It prints the entries it proved good (regular, owned by `me`, no group/world write, nlink
+;; 1, no `.tmp_*` older than `age` minutes), so a lookup or directory read that failed inside
+;; find proves nothing and its exit status does not matter: each name of the checked listing
+;; `ents` must be printed, or be gone from a second checked listing. Live temps keep the fast
+;; path; anything else falls back to the shell path.
+(def- xal-pf-entries-find-ok-p ((fbin str) (cdir str) (me str) (age str) (ents xal-StrList))
+  -> bool (!fs-ro !exec)
+  (let ((r (sys-exec (list fbin cdir "-maxdepth" "1" "-type" "f" "-uid" me
+                           "!" "-perm" "/022" "!" "-links" "+1"
+                           "!" "(" "-name" ".tmp_*" "-mmin" (cat "+" age) ")"
+                           "-printf" "%f\\0")
+                     "")))
+    (xal-names-gone-p cdir (xal-names-not-in ents (xal-nul-name-set (cadr r) 0 (map)) nil))))
+
 ;; Zero-shell Linux fast-path preflight using one direct deduplicated `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
+;; With `.tmp_*` entries present, one direct `fbin` find (not the stat batch) vets the entries.
+;; A cache directory that cannot be listed in full is `'bad-cache`.
 ;; Returns `(values status private-dir key-path secret stage-info comp-sfp)`.
-(def- xal-preflight-linux-fast ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str) (kf-r str) (od-r str) (comp-r any) (me str) (rk bool)) (!fs-ro !exec !try)
-  (let* ((rd (xa-try (lambda () (sys-readdir cdir-r))))
+(def- xal-preflight-linux-fast ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str)
+                                (kf-r str) (od-r str) (comp-r any) (me str) (rk bool)
+                                (fbin str)) (!fs-ro !exec !try)
+  (let* ((ents (xal-cache-names cdir-r))
          (bad-pfx (or (and (not (equal cdir-r cdir-clean)) (not (null (xal-path-symlink-hit cdir-r))))
                       (not (null (xal-path-symlink-hit raw-kd)))
                       (and (not (equal kdir-r raw-kd)) (not (null (xal-path-symlink-hit kdir-r)))))))
-    (if (or bad-pfx (not (eq (at rd 0) 'ok))) (values 'fallback nil nil nil nil nil) (let ((ents (at rd 1)))
-        (bind (need-tmp need-old) (xal-scan-reap-needs-loop ents nil nil) (if (or need-tmp need-old)
+    (cond (bad-pfx (values 'fallback nil nil nil nil nil))
+      ((eq ents 'bad-cache) (values 'bad-cache nil nil nil nil nil))
+      (t (bind (need-tmp need-old) (xal-scan-reap-needs-loop ents nil nil)
+          (if (or need-old
+                  (and need-tmp
+                       (not (xal-pf-entries-find-ok-p fbin cdir-r me
+                              (xal-reap-age (xal-getenv "ALIEN_XAO_TMP_AGE_MIN")) ents))))
             (values 'fallback nil nil nil nil nil)
             (let* ((anc-c (xal-ancestors-list cdir-r nil)) (anc-k (xal-ancestors-list kdir-r nil))
-                   (anc-o (xal-ancestors-list od-r nil)) (epaths (xal-join-dir-entries cdir-r ents nil))
+                   (anc-o (xal-ancestors-list od-r nil))
+                   (epaths (if need-tmp nil (xal-join-dir-entries cdir-r ents nil)))
                    (has-c (and (stringp comp-r) (fx> (len comp-r) 0)))
                    (core (if has-c (list cdir-r kdir-r kf-r od-r comp-r) (list cdir-r kdir-r kf-r od-r)))
                    (all-p (append core (append anc-c (append anc-k (append anc-o epaths)))))
@@ -347,34 +389,42 @@
                     (null od-r) (null od-st) (not (nth 3 od-st)))
                 (values 'fallback nil nil nil nil nil))
                (t (let ((me (xal-read-proc-euid))) (if (stringp me) (bind (lst ldir lkp lsec lsinfo lcfp)
-                        (xal-preflight-linux-fast cdir-clean cdir-r raw-kd kdir-r kf-r od-r comp-r me (not (eq comp-r 'fd)))
+                        (xal-preflight-linux-fast cdir-clean cdir-r raw-kd kdir-r kf-r od-r
+                          comp-r me (not (eq comp-r 'fd)) "/usr/bin/find")
                       (if (not (eq lst 'fallback)) (values lst ldir lkp lsec lsinfo lcfp)
                         (xal-preflight-build-sh cdir-clean cdir-r raw-kd kdir-r kf-r od-r (not (eq comp-r 'fd)))))
                     (xal-preflight-build-sh cdir-clean cdir-r raw-kd kdir-r kf-r od-r (not (eq comp-r 'fd))))))))))))))
 
 ;; Single-shell portable preflight fallback (used on macOS/BSD, UPG ancestors, reaping, or concurrent stat races).
 (def- xal-preflight-build-sh ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str) (kf-r str) (od-r str) (rk bool)) (!fs-ro !exec !try)
-  (bind (need-tmp need-old) (xal-cache-reap-needs cdir-r) (let* ((script (cat
+  (let ((ents (xal-cache-names cdir-r)))
+    (if (eq ents 'bad-cache) (values 'bad-cache nil nil nil nil nil)
+      (xal-preflight-sh-run cdir-clean cdir-r raw-kd kdir-r kf-r od-r rk ents))))
+
+;; Run the shell preflight over the checked entry list `ents` of `cdir-r`; more than 200
+;; entries (`_over`: its loop is quadratic) or a vanished entry fall back to
+;; xal-prepare-cache-dir.
+(def- xal-preflight-sh-run ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str) (kf-r str)
+                            (od-r str) (rk bool) (ents xal-StrList)) (!fs-ro !exec !try)
+  (bind (need-tmp need-old) (xal-scan-reap-needs-loop ents nil nil) (let* ((script (cat
                "set -eu; umask 077; LC_ALL=C; export LC_ALL; "
-               "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; "
-               (xal-bsd-host-script) (xal-chk-pfx-script) (xal-sh-me-script) (xal-pgsafe-defs-script)
+               "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; _over=$7; shift 7; "
+               ;; in a function: the uid snippet overwrites the positional parameters
+               "_sm() { " (xal-sh-me-script) "}; _sm; "
+               (xal-bsd-host-script) (xal-chk-pfx-script) (xal-pgsafe-defs-script)
                "chk_pfx \"$rc\" && { [ \"$rc\" = \"$cdir\" ] || chk_pfx \"$cdir\"; } || exit 11; "
                "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; "
                "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; "
                "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; "
-               "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; "
+               "_n_e=$#; _bad=0; set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\" \"$@\"; "
                "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
                "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
-               "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
-               "_n_e=0; _over=0; "
-               "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do "
-               "case \"${_e##*/}\" in '*'|'.[!.]*'|'..?*') [ -e \"$_e\" ] || [ -L \"$_e\" ] || continue;; esac; "
-               "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; "
-               "set -- \"$@\" \"$_e\"; done; "
+               "_p=$odir; while :; do set -- \"$@\" \"$_p\"; [ \"$_p\" != / ] || break; "
+               "_p=${_p%/*}; _p=${_p:-/}; done; "
                "if [ \"$_over\" -eq 1 ]; then exit 10; fi; "
                "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; "
                "_nl=$(printf '\\n_'); _nl=${_nl%_}; "
-               "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; "
+               "_k=0; _e0=$((4+_n_e)); _e1=$((_e0+_n_c)); _e2=$((_e1+_n_k)); _ou=; _oa=; "
                "chk_anc() { [ \"$_f\" = directory ] || exit $2; "
                "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; "
                "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; "
@@ -385,19 +435,24 @@
                "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && "
                "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; "
                "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; "
+               "elif [ \"$_k\" -le \"$_e0\" ]; then [ \"$_u\" = \"$me\" ] && "
+               "[ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && "
+               "{ [ \"$_f\" = 'regular file' ] || "
+               "[ \"$_f\" = 'regular empty file' ]; } || _bad=1; "
                "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; "
                "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; "
-               "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; "
-               "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && "
-               "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 14; fi; "
-               "shift; done; unset IFS; set +f; "
-               "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; "
+               "else chk_anc \"$1\" 13; fi; shift; done; unset IFS; set +f; "
+               "[ \"$_bad\" -eq 0 ] || exit 14; "
+               "[ $# -eq 0 ] || exit 10; "
                "directory=$cdir; "
                (if need-tmp (xal-reap-stale-tmps-script) "") (if need-old (xal-reap-old-format-script) "")
                "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then "
                "printf 'P%s' \"$odir\"; "
                "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi"))
-           (res (sys-exec (list "/bin/sh" "-c" script "_" cdir-clean cdir-r raw-kd kdir-r kf-r od-r) ""))
+           (over (fx> (xal-list-len ents) 200))
+           (eps (if over nil (xal-join-dir-entries cdir-r ents nil)))
+           (av (list "_" cdir-clean cdir-r raw-kd kdir-r kf-r od-r (if over "1" "0")))
+           (res (sys-exec (append (list "/bin/sh" "-c" script) (append av eps)) ""))
            (rc (car res)) (out (cadr res)))
       (cond ((fx= rc 11) (values 'bad-cache nil nil nil nil nil)) ((fx= rc 12) (values 'bad-key nil nil nil nil nil))
         ((fx= rc 13) (values 'bad-out nil nil nil nil nil)) ((fx= rc 14) (values 'bad-entry nil nil nil nil nil))

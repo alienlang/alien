@@ -1,0 +1,184 @@
+;; regress: modes=o1,noa64
+;; GitHub #15: warm alien-link runs on a shared --cache-dir holding > 200 entries while 3
+;; detached loops create and unlink batches of `.tmp_*` entries (GNU find
+;; -ignore_readdir_race turned an entry gone between readdir and lstat into "XAO cache must
+;; be a private ..." refusals) must all pass with every module a cache hit while the loops
+;; complete >= 20 cycles, and a live symlink, dangling symlink, subdirectory, FIFO, 0620,
+;; 0602, 0666, hard-linked (nlink 2 or 3) or `.tmp_*` symlink entry must still be refused
+;; under the same churn, the nlink 3 ones also beside one live temp (so the fast path's find
+;; decides) and with an old-format file that forces the shell path. Afterwards, on a
+;; fast-path-eligible fixture, a warm link beside a live `.tmp_*` entry stays on the fast
+;; path (it rewrites the `_compfp_` compiler fingerprint that only the fast path writes), and
+;; a valid 5-minute-old `.tmp_*` stays at the default reap age and is reaped at
+;; ALIEN_XAO_TMP_AGE_MIN=1. Last, 900 more entries with 240-byte names make 256 KiB of stat
+;; arguments too many for exec under `ulimit -s 1024`: a warm link passes there all the same,
+;; and still refuses a FIFO.
+
+;; Run argv, returning (rc . stdout+stderr).
+(def- xk-run ((argv (list str))) -> any !exec
+  (let ((r (sys-exec argv ""))) (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; Run `sh -c` script `s` with $1 = d, failing loudly on a non-zero status.
+(def- xk-sh ((d str) (s str)) -> any !exec
+  (let ((r (xk-run (list "/bin/sh" "-c" s "_" d))))
+    (if (= (car r) 0) (cdr r) (error (cat "xao churn: fixture failed: " s ": " (cdr r))))))
+
+;; Whether `sh -c` test `s` (with $1 = d) succeeds.
+(def- xk-sh-p ((d str) (s str)) -> bool !exec
+  (= (car (xk-run (list "/bin/sh" "-c" s "_" d))) 0))
+
+;; Arguments that link the fixture manifest into d/out against cache d/cache under a 120 s
+;; watchdog, with ALIEN_XAO_TMP_AGE_MIN=age.
+(def- xk-argv ((d str) (out str) (age str)) -> (list str)
+  (list "/usr/bin/timeout" "120" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" d "/key/k")
+        (cat "ALIEN_XAO_TMP_AGE_MIN=" age)
+        "./build/alien-link" "--compiler" "./build/alien-compiler"
+        "--manifest" (cat d "/list") "--out-elf" (cat d "/" out)
+        "--cache-dir" (cat d "/cache") "--workers" "1"))
+
+;; Link at reap age `age`.
+(def- xk-link-age ((d str) (out str) (age str)) -> any !exec (xk-run (xk-argv d out age)))
+
+;; Link at the default reap age.
+(def- xk-link ((d str) (out str)) -> any !exec (xk-link-age d out ""))
+
+;; Link with at most 256 KiB of arguments and environment per exec (a quarter of the stack
+;; limit), 60 KB of it taken by one variable.
+(def- xk-link-low ((d str) (out str)) -> any !exec
+  (xk-run (append (list "/bin/sh" "-c" (cat "ulimit -s 1024 && XK_PAD=$(printf %060000d 0) && "
+                                            "export XK_PAD && exec \"$@\"") "_")
+                  (xk-argv d out ""))))
+
+;; Whether link output `s` reports every module as a cache hit (`cache H/N hits`, H = N > 0).
+(def- xk-all-hits-p ((s str)) -> bool
+  (let* ((a (string-find s ", cache " 0)) (b (if (< a 0) -1 (string-find s " hits)" a)))
+         (hn (if (< b 0) "" (sub s (+ a 8) b))) (sl (string-find hn "/" 0)))
+    (and (> sl 0) (equal (sub hn 0 sl) (sub hn (+ sl 1) (len hn)))
+         (not (equal (sub hn 0 sl) "0")))))
+
+;; Whether a link at reap age `age` passes and leaves the 5-minute-old cache/.tmp_aged.
+(def- xk-aged ((d str) (age str)) -> any (!fs !exec)
+  (xk-sh d "f=\"$1/cache/.tmp_aged\"; printf x >\"$f\"; chmod 600 \"$f\"")
+  (xk-sh d "touch -d '5 minutes ago' \"$1/cache/.tmp_aged\"")
+  (let ((r (xk-link-age d "aged" age)))
+    (if (= (car r) 0) (not (null (sys-lstat (cat d "/cache/.tmp_aged")))) 'failed)))
+
+;; Number of failing or not fully cached links among k warm links (plus acc).
+(def- xk-warm ((d str) (k i64) (acc i64)) -> i64 !exec
+  (if (<= k 0)
+    acc
+    (let ((r (xk-link d "warm")))
+      (xk-warm d (- k 1) (if (and (= (car r) 0) (xk-all-hits-p (cdr r))) acc (+ acc 1))))))
+
+;; Each bad entry kind must make the link fail with an XAO cache diagnostic; returns the
+;; first kind a link accepted, or "".
+(def- xk-kinds ((d str) (kinds (list any))) -> str !exec
+  (if (null kinds)
+    ""
+    (let* ((k (car kinds)) (_m (xk-sh d (cat "cd \"$1/cache\" && " (cdr k))))
+           (r (xk-link d "bad"))
+           (_r (xk-sh d "cd \"$1/cache\" && rm -rf zz zz3 _plan_v1.bin .tmp_evil")))
+      (if (and (not (= (car r) 0)) (>= (string-find (cdr r) "XAO cache" 0) 0))
+        (xk-kinds d (cdr kinds))
+        (car k)))))
+
+;; Iteration cap of each churn loop.
+(def- xk-churn-max () -> i64 20000)
+
+;; 3 detached churn loops on $1/cache; each cycle creates 16 `.tmp_churn_*` entries, unlinks
+;; them with one rm and appends one byte to $1/cnt, until $1/stop exists (or $1/cache is
+;; gone, or the cap); loop w then leaves $1/done<w>.
+(def- xk-churn () -> str
+  (cat "for w in 1 2 3; do (umask 077; i=0; c=$1/cache; while [ ! -e \"$1/stop\" ] && "
+       "[ -d \"$c\" ] && [ $i -lt " (str (xk-churn-max)) " ]; do i=$((i+1)); "
+       "for j in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do : > \"$c/.tmp_churn_${w}_${i}_$j\"; "
+       "done; /bin/rm -f \"$c\"/.tmp_churn_${w}_${i}_*; printf x >> \"$1/cnt\"; done; "
+       ": > \"$1/done$w\") >/dev/null 2>&1 </dev/null & done"))
+
+;; Churn cycles completed so far (the size of d/cnt).
+(def- xk-cycles ((d str)) -> i64 !fs-ro
+  (let ((s (sys-lstat (cat d "/cnt")))) (if (null s) 0 (car s))))
+
+;; Bad entry kinds as (name . command creating cache entry zz or .tmp_evil).
+(def- xk-bad-kinds () -> (list any)
+  (list (cons "live symlink" "ln -s p1 zz") (cons "dangling symlink" "ln -s nowhere zz")
+        (cons "subdirectory" "mkdir zz") (cons "FIFO" "mkfifo zz")
+        (cons "0620" "printf x > zz; chmod 620 zz") (cons "0602" "printf x > zz; chmod 602 zz")
+        (cons "0666" "printf x > zz; chmod 666 zz") (cons "hard-linked" "ln p1 zz")
+        (cons ".tmp_ symlink" "ln -s p1 .tmp_evil")))
+
+;; Entries with three links: `-links 2` or `nlink != 2` would accept them. An old-format
+;; `_plan_v1.bin` without its sidecar is never reaped, but forces the shell path.
+(def- xk-nlink3-kinds () -> (list any)
+  (list (cons "nlink 3" "ln p1 zz && ln p1 zz3")
+        (cons "nlink 3 forced shell"
+              "ln p1 zz && ln p1 zz3 && printf x > _plan_v1.bin && chmod 600 _plan_v1.bin")))
+
+;; Whether a warm link after deleting the `_compfp_<hex>` compiler fingerprints wrote one
+;; again (only the fast path writes it); fails loudly when the link fails.
+(def- xk-fast-p ((d str)) -> bool (!fs !exec)
+  (xk-sh d "rm -f \"$1\"/cache/_compfp_[0-9a-f]*")
+  (let ((r (xk-link d "fp")))
+    (if (= (car r) 0)
+      (xk-sh-p d "set -- \"$1\"/cache/_compfp_[0-9a-f]*.fp; [ -f \"$1\" ]")
+      (error (cat "xao churn: fast-path probe link failed: " (cdr r))))))
+
+;; Cold link, pad the cache past 200 entries, run warm and refused links under churn, stop it,
+;; then pin the fast path and the reap age.
+(def- xk-body ((d str)) -> i64 (!fs !exec)
+  (xk-sh d "mkdir -m 700 \"$1/key\" \"$1/cache\"")
+  (bytes-write-file "0123456789abcdef0123456789abcdef" (cat d "/key/k") 384)
+  (write-file (cat d "/main.aln") "(def main () -> i64 15)\n")
+  (write-file (cat d "/list") (cat d "/main.aln\n"))
+  (let ((cold (xk-link d "cold")))
+    (if (= (car cold) 0) t (error (cat "xao churn: cold link failed: " (cdr cold)))))
+  (xk-sh d "umask 077; i=0; while [ $i -lt 220 ]; do i=$((i+1)); : >\"$1/cache/p$i\"; done")
+  (xk-sh d (xk-churn))
+  (let* ((c0 (xk-cycles d))
+         (fails (xk-warm d 20 0))
+         (took (xk-kinds d (append (xk-bad-kinds) (xk-nlink3-kinds))))
+         (cyc (- (xk-cycles d) c0))
+         (_s (xk-sh d (cat ": > \"$1/stop\"; for w in 1 2 3; do i=0; "
+                           "while [ ! -e \"$1/done$w\" ] && [ $i -lt 1000 ]; "
+                           "do sleep 0.01; i=$((i+1)); done; done")))
+         (stopped (xk-sh-p d (cat "[ -e \"$1/done1\" ] && [ -e \"$1/done2\" ] && "
+                                  "[ -e \"$1/done3\" ]")))
+         (_c (xk-sh d "rm -f \"$1\"/cache/.tmp_churn_*"))
+         (out (xk-run (list (cat d "/warm") "--call" "main")))
+         (elig (xk-fast-p d))
+         (_l (xk-sh d "f=\"$1/cache/.tmp_live\"; printf x >\"$f\"; chmod 600 \"$f\""))
+         (live (xk-fast-p d))
+         (took3 (xk-kinds d (xk-nlink3-kinds)))
+         (_r (xk-sh d "rm -f \"$1/cache/.tmp_live\""))
+         (kept60 (xk-aged d "60")) (kept1 (xk-aged d "1"))
+         (_p (xk-sh d (cat "umask 077; i=0; while [ $i -lt 900 ]; do i=$((i+1)); "
+                           ": > \"$1/cache/$(printf %0240d $i)\"; done")))
+         (low (xk-link-low d "low")) (_f (xk-sh d "mkfifo \"$1/cache/zz\""))
+         (low-bad (xk-link-low d "low")))
+    (cond
+      ((> fails 0) (error (cat "xao churn: " (str fails) " of 20 warm links failed/missed")))
+      ((not (equal took "")) (error (cat "xao churn: a link accepted a " took " entry")))
+      ((not (equal took3 "")) (error (cat "xao churn: beside a temp, accepted " took3)))
+      ((< cyc 20) (error (cat "xao churn: only " (str cyc) " churn cycles during the links")))
+      ((not stopped) (error "xao churn: the churn loops did not stop"))
+      ((not (equal (cdr out) "15\n")) (error (cat "xao churn: warm output: " (cdr out))))
+      ((and elig (not live)) (error "xao churn: a live .tmp_ entry left the fast path"))
+      ((not (eq kept60 t)) (error "xao churn: a 5-minute-old temp was reaped at age 60"))
+      ((not (null kept1)) (error "xao churn: a 5-minute-old temp survived at age 1"))
+      ((not (and (= (car low) 0) (xk-all-hits-p (cdr low))))
+       (error (cat "xao churn: warm link under ulimit -s 1024: " (cdr low))))
+      ((or (= (car low-bad) 0) (< (string-find (cdr low-bad) "XAO cache" 0) 0))
+       (error (cat "xao churn: a FIFO under ulimit -s 1024: " (cdr low-bad))))
+      (t 15))))
+
+;; Scope cache, key and outputs to a private scratch directory under $TMPDIR (else /tmp),
+;; removed on success and failure.
+(def main () -> i64 (!fs !exec !try)
+  (let* ((mk (sys-exec (list "/bin/sh" "-c" "mktemp -d \"${TMPDIR:-/tmp}/xao-churn.XXXXXXXX\"")
+                       ""))
+         (o (cadr mk)) (d (if (> (len o) 1) (sub o 0 (- (len o) 1)) "")))
+    (if (or (not (= (car mk) 0)) (= (len d) 0) (null (sys-lstat d)))
+      (error (cat "xao churn: mktemp -d failed: " (nth 2 mk)))
+      (let ((r (xa-try (lambda () (xk-body d)))))
+        (sys-exec (list "/bin/sh" "-c" ": > \"$1/stop\"; /bin/rm -rf -- \"$1\"" "_" d) "")
+        (if (eq (at r 0) 'ok) (at r 1) (error (at r 1)))))))
