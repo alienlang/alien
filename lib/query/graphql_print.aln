@@ -33,11 +33,18 @@
     (list 'let (list (list '__olen (list 'strbuf-len out)))
           (list 'or (list 'fx= '__olen 0) (list 'fx> '__olen cap))))
 
-  ;; Appends a line break indented to level lvl (2 spaces per level) in one branchless slice for lvl <= 32.
+  ;; Appends a line break indented to level lvl (2 spaces per level) with inline word pushes for lvl 0..4 (zero slice calls!).
   (def- nl ((out !strbuf) (lvl i64)) -> !strbuf
-    (if (and (fx>= lvl 0) (fx<= lvl 32))
-      (strbuf-push-slice! out (nl-spaces64) 0 (fx+ 1 (fx* 2 lvl)))
-      (push-spaces (strbuf-push-byte! out 10) (fx* 2 lvl))))
+    (case lvl
+      (0 (strbuf-push-byte! out 10))
+      (1 (strbuf-push-byte! (strbuf-push-u16! out 8202) 32))
+      (2 (strbuf-push-byte! (strbuf-push-u32! out 538976266) 32))
+      (3 (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u32! out 538976266) 8224) 32))
+      (4 (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32! out 538976266) 538976288) 32))
+      (else
+       (if (and (fx> lvl 4) (fx<= lvl 32))
+         (strbuf-push-slice! out (nl-spaces64) 0 (fx+ 1 (fx* 2 lvl)))
+         (push-spaces (strbuf-push-byte! out 10) (fx* 2 lvl))))))
 
   ;; Facts about a block-string value: (values line-breaks triple-quotes lines-after-first-blank-or-indented
   ;; ends-with-escaped-triple-quote utf16-length), replacing """ left to right as printBlockString does.
@@ -60,19 +67,37 @@
   ;; add a line break after the opening and before the closing quotes; minimize drops the optional ones.
   (def- bs-plan ((v str) (minimize bool)) -> (values bool bool i64 i64 i64)
     (let ((n (len v)))
-      (bind (nls tqs lead-ok tq-end u16) (bs-scan v 0 n 0 0 t nil 0)
-        (let* ((single (fx= nls 0))
-               (force-lead (and (not single) lead-ok))
-               (last (if (fx> n 0) (byte v (fx- n 1)) -1))
-               (force-trail (or (and (fx= last 34) (not tq-end)) (fx= last 92)))
-               (multi (and (not minimize) (or (not single) (fx> u16 70) force-trail force-lead tq-end)))
-               (skip-lead (and single (fx> n 0) (or (fx= (byte v 0) 32) (fx= (byte v 0) 9))))
-               (lead (or (and multi (not skip-lead)) force-lead)))
-          (values lead (or multi force-trail) nls tqs u16)))))
+      (if (fx>= (bytes-find-json-special v 0 n) n)
+        (let* ((multi (and (not minimize) (fx> n 70)))
+               (skip-lead (and (fx> n 0) (fx= (byte v 0) 32)))
+               (lead (and multi (not skip-lead))))
+          (values lead multi 0 0 n))
+        (bind (nls tqs lead-ok tq-end u16) (bs-scan v 0 n 0 0 t nil 0)
+          (let* ((single (fx= nls 0))
+                 (force-lead (and (not single) lead-ok))
+                 (last (if (fx> n 0) (byte v (fx- n 1)) -1))
+                 (force-trail (or (and (fx= last 34) (not tq-end)) (fx= last 92)))
+                 (multi (and (not minimize) (or (not single) (fx> u16 70) force-trail force-lead tq-end)))
+                 (skip-lead (and single (fx> n 0) (or (fx= (byte v 0) 32) (fx= (byte v 0) 9))))
+                 (lead (or (and multi (not skip-lead)) force-lead)))
+            (values lead (or multi force-trail) nls tqs u16))))))
 
   ;; One if b holds, else zero.
   (def- b01 ((b bool)) -> i64
     (if b 1 0))
+
+  ;; SIMD newline-jumping block-string emitter when v has zero """ escapes (tqs == 0).
+  (def- e-bs-body-nl ((v str) (i i64) (n i64) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx> (strbuf-len out) cap) out)
+      ((fx>= i n) out)
+      (t
+       (let ((j (bytes-find-byte v i 10)))
+         (if (or (fx< j 0) (fx>= j n))
+           (strbuf-push-slice! out v i n)
+           (let* (((o1 !strbuf) (strbuf-push-slice! out v i j))
+                  ((o2 !strbuf) (nl o1 lvl)))
+             (e-bs-body-nl v (fx+ j 1) n lvl cap o2)))))))
 
   ;; Appends the body of printBlockString(v), escaping """ and indenting each line break to lvl, stopping past cap.
   (def- e-bs-body ((v str) (i i64) (run i64) (n i64) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
@@ -102,7 +127,12 @@
             (if (fx> exact rem)
               (trip-cap out)
               (let* (((o1 !strbuf) (strbuf-push-str! out "\"\"\""))
-                     ((o3 !strbuf) (e-bs-body v 0 0 n lvl cap (if lead (nl o1 lvl) o1))))
+                     ((o2 !strbuf) (if lead (nl o1 lvl) o1))
+                     ((o3 !strbuf)
+                      (cond
+                        ((and (fx= nls 0) (fx= tqs 0)) (strbuf-push-str! o2 v))
+                        ((fx= tqs 0) (e-bs-body-nl v 0 n lvl cap o2))
+                        (t (e-bs-body v 0 0 n lvl cap o2)))))
                 (if (over? o3 cap)
                   (trip-cap o3)
                   (strbuf-push-str! (if trail (nl o3 lvl) o3) "\"\"\"")))))))))
@@ -282,12 +312,36 @@
              (val-nl-work (cons (WVVal (ast/garg-value (car as)) nil) (if (null (cdr as)) rest (cons (WVArgs (cdr as) 0 nil) rest))))))
           ((WVClose _) (val-nl-work rest))))))
 
-  ;; True when the printed value contains a line break (only block strings can; zero-alloc for scalars).
+  ;; Zero-alloc line-break predicate over flat list items; only falls back to val-nl-work on nested lists/objects.
+  (def- vlist-nl-fast ((vs (list ast/GVal))) -> bool
+    (if (null vs)
+      nil
+      (match (car vs)
+        ((ast/VStr val block)
+         (if (and block (bind (lead trail nls _tqs _u16) (bs-plan val nil) (or lead trail (fx> nls 0))))
+           t (vlist-nl-fast (cdr vs))))
+        ((ast/VList items) (if (and (pairp items) (val-nl-work (list (WVList items 0 nil)))) t (vlist-nl-fast (cdr vs))))
+        ((ast/VObj fields) (if (and (pairp fields) (val-nl-work (list (WVArgs fields 0 nil)))) t (vlist-nl-fast (cdr vs))))
+        (_ (vlist-nl-fast (cdr vs))))))
+
+  ;; Zero-alloc line-break predicate over flat input-object fields; only falls back to val-nl-work on nested lists/objects.
+  (def- vobj-nl-fast ((as (list ast/GArg))) -> bool
+    (if (null as)
+      nil
+      (match (ast/garg-value (car as))
+        ((ast/VStr val block)
+         (if (and block (bind (lead trail nls _tqs _u16) (bs-plan val nil) (or lead trail (fx> nls 0))))
+           t (vobj-nl-fast (cdr as))))
+        ((ast/VList items) (if (and (pairp items) (val-nl-work (list (WVList items 0 nil)))) t (vobj-nl-fast (cdr as))))
+        ((ast/VObj fields) (if (and (pairp fields) (val-nl-work (list (WVArgs fields 0 nil)))) t (vobj-nl-fast (cdr as))))
+        (_ (vobj-nl-fast (cdr as))))))
+
+  ;; True when the printed value contains a line break (only block strings can; zero-alloc for scalars and flat values).
   (def- val-nl? ((v ast/GVal)) -> bool
     (match v
       ((ast/VStr val block) (and block (bind (lead trail nls _tqs _u16) (bs-plan val nil) (or lead trail (fx> nls 0)))))
-      ((ast/VList items) (and (pairp items) (val-nl-work (list (WVList items 0 nil)))))
-      ((ast/VObj fields) (and (pairp fields) (val-nl-work (list (WVArgs fields 0 nil)))))
+      ((ast/VList items) (and (pairp items) (vlist-nl-fast items)))
+      ((ast/VObj fields) (and (pairp fields) (vobj-nl-fast fields)))
       (_ nil)))
 
   ;; True when any argument value prints a line break (zero-alloc for scalar arguments).
@@ -424,75 +478,70 @@
       ((ast/VEnum name) (strbuf-push-str! out name))
       (_ out)))
 
-  ;; Self-tail-recursive canonical value/argument emitter over explicit ValW stack (O(1) Wasm32 stack).
-  (def- e-val-work ((stk (list ValW)) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
-    (if (or (null stk) (over? out cap))
-      out
-      (let ((rest (cdr stk)))
-        (match (car stk)
-          ((WVClose b) (e-val-work rest lvl cap (strbuf-push-byte! out b)))
-          ((WVList vs k _)
-           (if (null vs)
-             (e-val-work rest lvl cap out)
-             (let* (((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out ", ") out))
-                    (hd (car vs))
-                    (tl (cdr vs))
-                    (s1 (if (null tl) rest (cons (WVList tl (fx+ k 1) nil) rest))))
-               (match hd
-                 ((ast/VList items)
-                  (let (((o2 !strbuf) (strbuf-push-byte! o1 91)))
-                    (if (null items) (e-val-work s1 lvl cap (strbuf-push-byte! o2 93))
-                      (e-val-work (cons (WVList items 0 nil) (cons (WVClose 93) s1)) lvl cap o2))))
-                 ((ast/VObj fields)
-                  (let (((o2 !strbuf) (strbuf-push-byte! o1 123)))
-                    (if (null fields) (e-val-work s1 lvl cap (strbuf-push-byte! o2 125))
-                      (e-val-work (cons (WVArgs fields 0 nil) (cons (WVClose 125) s1)) lvl cap o2))))
-                 (_ (e-val-work s1 lvl cap (e-scalar hd lvl cap o1)))))))
-          ((WVArgs as k _)
-           (if (null as)
-             (e-val-work rest lvl cap out)
-             (let* ((a (car as))
-                    ((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out ", ") out))
-                    ((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 (ast/garg-name a)) ": "))
-                    (av (ast/garg-value a))
-                    (tl (cdr as))
-                    (s1 (if (null tl) rest (cons (WVArgs tl (fx+ k 1) nil) rest))))
-               (match av
-                 ((ast/VList items)
-                  (let (((o3 !strbuf) (strbuf-push-byte! o2 91)))
-                    (if (null items) (e-val-work s1 lvl cap (strbuf-push-byte! o3 93))
-                      (e-val-work (cons (WVList items 0 nil) (cons (WVClose 93) s1)) lvl cap o3))))
-                 ((ast/VObj fields)
-                  (let (((o3 !strbuf) (strbuf-push-byte! o2 123)))
-                    (if (null fields) (e-val-work s1 lvl cap (strbuf-push-byte! o3 125))
-                      (e-val-work (cons (WVArgs fields 0 nil) (cons (WVClose 125) s1)) lvl cap o3))))
-                 (_ (e-val-work s1 lvl cap (e-scalar av lvl cap o2)))))))
-          ((WVVal v _)
-           (match v
-             ((ast/VList items)
-              (let (((o1 !strbuf) (strbuf-push-byte! out 91)))
-                (if (null items) (e-val-work rest lvl cap (strbuf-push-byte! o1 93))
-                  (e-val-work (cons (WVList items 0 nil) (cons (WVClose 93) rest)) lvl cap o1))))
-             ((ast/VObj fields)
-              (let (((o1 !strbuf) (strbuf-push-byte! out 123)))
-                (if (null fields) (e-val-work rest lvl cap (strbuf-push-byte! o1 125))
-                  (e-val-work (cons (WVArgs fields 0 nil) (cons (WVClose 125) rest)) lvl cap o1))))
-             (_ (e-val-work rest lvl cap (e-scalar v lvl cap out)))))))))
+  ;; Inline 2-byte push macro for ": ", ", ", " {", " @" using one strbuf-push-u16! store (zero runtime str call!).
+  (defmacro push-2b (out b0 b1)
+    `(strbuf-push-u16! ,out ,(+ b0 (* b1 256))))
 
-  ;; Appends value v at level lvl with zero worklist allocation for scalars.
+  ;; Strictly self-tail-recursive canonical value/argument emitter (mode 0=pop stk, 1=vs, 2=as; O(1) Wasm32 stack at depth 512!).
+  (def- e-val-work ((mode i64) (vs (list ast/GVal)) (as (list ast/GArg)) (k i64) (stk (list ValW))
+                    (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((over? out cap) out)
+      ((fx= mode 1)
+       (if (null vs)
+         (e-val-work 0 nil nil 0 stk lvl cap (strbuf-push-byte! out 93))
+         (let* (((o1 !strbuf) (if (fx> k 0) (push-2b out 44 32) out))
+                (hd (car vs)) (tl (cdr vs)))
+           (match hd
+             ((ast/VList items)
+              (let* (((o2 !strbuf) (strbuf-push-byte! o1 91))
+                     (s0 (if (null tl) (cons (WVClose 93) stk) (cons (WVList tl (fx+ k 1) nil) stk))))
+                (if (null items) (e-val-work 0 nil nil 0 s0 lvl cap (strbuf-push-byte! o2 93))
+                  (e-val-work 1 items nil 0 s0 lvl cap o2))))
+             ((ast/VObj fields)
+              (let* (((o2 !strbuf) (strbuf-push-byte! o1 123))
+                     (s0 (if (null tl) (cons (WVClose 93) stk) (cons (WVList tl (fx+ k 1) nil) stk))))
+                (if (null fields) (e-val-work 0 nil nil 0 s0 lvl cap (strbuf-push-byte! o2 125))
+                  (e-val-work 2 nil fields 0 s0 lvl cap o2))))
+             (_ (e-val-work 1 tl nil (fx+ k 1) stk lvl cap (e-scalar hd lvl cap o1)))))))
+      ((fx= mode 2)
+       (if (null as)
+         (e-val-work 0 nil nil 0 stk lvl cap (strbuf-push-byte! out 125))
+         (let* ((a (car as)) (tl (cdr as))
+                ((o1 !strbuf) (if (fx> k 0) (push-2b out 44 32) out))
+                ((o2 !strbuf) (push-2b (strbuf-push-str! o1 (ast/garg-name a)) 58 32))
+                (av (ast/garg-value a)))
+           (match av
+             ((ast/VList items)
+              (let* (((o3 !strbuf) (strbuf-push-byte! o2 91))
+                     (s0 (if (null tl) (cons (WVClose 125) stk) (cons (WVArgs tl (fx+ k 1) nil) stk))))
+                (if (null items) (e-val-work 0 nil nil 0 s0 lvl cap (strbuf-push-byte! o3 93))
+                  (e-val-work 1 items nil 0 s0 lvl cap o3))))
+             ((ast/VObj fields)
+              (let* (((o3 !strbuf) (strbuf-push-byte! o2 123))
+                     (s0 (if (null tl) (cons (WVClose 125) stk) (cons (WVArgs tl (fx+ k 1) nil) stk))))
+                (if (null fields) (e-val-work 0 nil nil 0 s0 lvl cap (strbuf-push-byte! o3 125))
+                  (e-val-work 2 nil fields 0 s0 lvl cap o3))))
+             (_ (e-val-work 2 nil tl (fx+ k 1) stk lvl cap (e-scalar av lvl cap o2)))))))
+      ((null stk) out)
+      (t
+       (let ((rest (cdr stk)))
+         (match (car stk)
+           ((WVClose b) (e-val-work 0 nil nil 0 rest lvl cap (strbuf-push-byte! out b)))
+           ((WVList lvs lk _) (e-val-work 1 lvs nil lk rest lvl cap out))
+           ((WVArgs las lk _) (e-val-work 2 nil las lk rest lvl cap out))
+           (_ out))))))
+
+  ;; Appends value v at level lvl with zero worklist allocation for scalars and flat lists/objects.
   (def- e-val ((v ast/GVal) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
     (match v
       ((ast/VList items)
        (let (((o1 !strbuf) (strbuf-push-byte! out 91)))
-         (if (null items) (strbuf-push-byte! o1 93) (e-val-work (list (WVList items 0 nil) (WVClose 93)) lvl cap o1))))
+         (if (null items) (strbuf-push-byte! o1 93) (e-val-work 1 items nil 0 nil lvl cap o1))))
       ((ast/VObj fields)
        (let (((o1 !strbuf) (strbuf-push-byte! out 123)))
-         (if (null fields) (strbuf-push-byte! o1 125) (e-val-work (list (WVArgs fields 0 nil) (WVClose 125)) lvl cap o1))))
+         (if (null fields) (strbuf-push-byte! o1 125) (e-val-work 2 nil fields 0 nil lvl cap o1))))
       (_ (e-scalar v lvl cap out))))
-
-  ;; Inline 2-byte push macro for ": " and ", " using inlined strbuf-push-byte! (avoids rt_fbip_strbuf_push_str call!).
-  (defmacro push-2b (out b0 b1)
-    `(strbuf-push-byte! (strbuf-push-byte! ,out ,b0) ,b1))
 
   ;; Appends one `name: value` item in O(1) call stack.
   (def- e-arg ((a ast/GArg) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
@@ -515,12 +564,12 @@
       (let* (((o1 !strbuf) (nl out lvl)) ((o2 !strbuf) (e-arg (car as) lvl cap o1)))
         (e-args-lines (cdr as) lvl cap o2))))
 
-  ;; Appends directives joined by spaces.
+  ;; Appends directives joined by spaces (k > 0 emits leading " @" via one u16 store).
   (def- e-dirs ((ds (list ast/GDir)) (lvl i64) (k i64) (cap i64) (out !strbuf)) -> !strbuf
     (if (or (null ds) (over? out cap))
       out
       (let* ((d (car ds))
-             ((o3 !strbuf) (strbuf-push-str! (strbuf-push-byte! (if (fx> k 0) (strbuf-push-byte! out 32) out) 64)
+             ((o3 !strbuf) (strbuf-push-str! (if (fx> k 0) (push-2b out 32 64) (strbuf-push-byte! out 64))
                              (ast/gdir-name d))))
         (e-dirs (cdr ds) lvl (fx+ k 1) cap
           (if (null (ast/gdir-args d)) o3
@@ -529,7 +578,7 @@
 
   ;; Appends " @d ..." when ds is non-empty.
   (def- e-dirs-sp ((ds (list ast/GDir)) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
-    (if (null ds) out (e-dirs ds lvl 0 cap (strbuf-push-byte! out 32))))
+    (if (null ds) out (e-dirs ds lvl 1 cap out)))
 
   ;; Appends closing type suffix bytes (']' or '!') from close onto out.
   (def- push-bytes ((bs (list i64)) (out !strbuf)) -> !strbuf
@@ -597,7 +646,7 @@
             (if (and (fx= (string-length alias) 0) (null args) (null dirs) (null sub))
               (e-sel-work tl lvl stk cap (strbuf-push-str! o1 name))
               (let* (((o2 !strbuf) (strbuf-push-str! (if (fx> (string-length alias) 0)
-                                                       (strbuf-push-str! (strbuf-push-str! o1 alias) ": ")
+                                                       (push-2b (strbuf-push-str! o1 alias) 58 32)
                                                        o1)
                                      name))
                      ((o3 !strbuf) (if (null args) o2 (e-field-args alias name args lvl cap o2)))
@@ -606,7 +655,7 @@
                   ((over? o4 cap) o4)
                   ((null sub) (e-sel-work tl lvl stk cap o4))
                   (t (let ((s1 (if (null tl) stk (cons (WSels tl lvl nil) stk))))
-                       (e-sel-work sub (fx+ lvl 1) (cons (WSelClose lvl) s1) cap (strbuf-push-byte! (strbuf-push-byte! o4 32) 123))))))))
+                       (e-sel-work sub (fx+ lvl 1) (cons (WSelClose lvl) s1) cap (push-2b o4 32 123))))))))
            ((ast/SSpread name dirs)
             (let (((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 "...") name)))
               (e-sel-work tl lvl stk cap (if (null dirs) o2 (e-dirs-sp dirs lvl cap o2)))))
@@ -617,7 +666,7 @@
               (if (over? o4 cap)
                 o4
                 (let ((s1 (if (null tl) stk (cons (WSels tl lvl nil) stk))))
-                  (e-sel-work sub (fx+ lvl 1) (cons (WSelClose lvl) s1) cap (strbuf-push-byte! (strbuf-push-byte! o4 32) 123)))))))))))
+                  (e-sel-work sub (fx+ lvl 1) (cons (WSelClose lvl) s1) cap (push-2b o4 32 123)))))))))))
 
   ;; Appends a `{ ... }` selection block opened at level lvl in O(1) call stack.
   (def- e-selset ((sels (list ast/GSel)) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
