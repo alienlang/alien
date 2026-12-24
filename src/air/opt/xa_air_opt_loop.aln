@@ -1718,15 +1718,13 @@
       (xa-air-opt-loop-tag-bce-fh (cdr blks) fh (cons b1 acc)))))
 ;; Emit dispatch blocks + fast clone for one BCE'd loop.
 (def- xa-air-opt-loop-bce-apply (fn (fx vec) lp (iv vec) cks fcks rm dk cr rids wf)
-  (let* ((blocks (vec-ref fx 0))
-         (ms (vec-ref cr 3))
+  (let* ((blocks (vec-ref fx 0)) (ms (vec-ref cr 3))
          (cl (xa-air-opt-loop-clone (xa-air-opt-loop-cur-blks rids rm blocks nil) fx "_lf" (vec-ref ms 1)))
          (bmap (vec-ref cl 1))
          (cb1 (xa-air-opt-loop-ffi-force fcks
                 (xa-air-opt-loop-force (vec-ref cl 0) (xa-air-opt-loop-ck-bids cks nil) blocks bmap 1) blocks bmap))
          (cb2 (xa-air-opt-loop-force cb1 (append (vec-ref iv 9) (xa-air-opt-loop-siv-slow-rs cks fcks)) blocks bmap 2))
-         (hn (vec-ref lp 5))
-         (fh (get bmap hn))
+         (hn (vec-ref lp 5)) (fh (get bmap hn))
          (cb3a0 (if (null wf)
                   cb2
                   (xa-air-opt-loop-wf-expand-clone
@@ -1735,13 +1733,17 @@
     (if (eq cb3a0 'fail) nil
       (let* ((cb3a (if (null wf) cb3a0 (xa-air-opt-loop-mark-fh cb3a0 fh)))
              (cb3b (xa-air-opt-loop-eq-to-u cb3a lp iv dk fx blocks bmap (vec-ref cl 2)))
-             (cb3c (xa-air-opt-loop-fold-iv-sar cb3b fh iv fn fx rids bmap (vec-ref cl 3)))
-             (cb3d (xa-air-opt-loop-fold-cks-sar cb3c fh (get bmap (nth 1 (vec-ref iv 6))) cks (vec-ref cl 2) fx))
+             ;; At -O2 fold far offsets before the IV fold rewrites the near checks. Compact Wasm32 modules keep their code.
+             (o2-p (xa-air-o2-only-fn-p fn)) (cg (get bmap (nth 1 (vec-ref iv 6))))
+             (far-p (and o2-p (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact-mod"))))
+             (cb3c (if far-p (xa-air-opt-loop-fold-cks-sar cb3b fh cg cks (vec-ref cl 2) fx t) cb3b))
+             (cb3i (xa-air-opt-loop-fold-iv-sar cb3c fh iv fn fx rids bmap (vec-ref cl 3)))
+             (cb3d (if far-p cb3i (xa-air-opt-loop-fold-cks-sar cb3i fh cg cks (vec-ref cl 2) fx nil)))
              (cb3 (xa-air-opt-loop-tag-bce-fh cb3d fh nil))
              (dps (xa-air-sroa-param-vars (vec-ref dk 1) nil))
              (sp (xa-air-opt-loop-split (reverse (vec-ref ms 0)) (vec-ref cr 2) nil))
              (fbr0 (xa-air-opt-loop-fold-ffi-base cb3 (cdr sp) fcks fn fx (vec-ref cl 3)))
-             (fbr (if (xa-air-o2-only-fn-p fn) (xa-air-opt-loop-fold-inv-sar (car fbr0) (cdr fbr0) cks lp (vec-ref dk 2) fx (vec-ref cl 3)) fbr0))
+             (fbr (if o2-p (xa-air-opt-loop-fold-inv-sar (car fbr0) (cdr fbr0) cks lp (vec-ref dk 2) fx (vec-ref cl 3)) fbr0))
              (tn (xa-air-opt-loop-fresh-blk (vec-ref dk 0) "_t" 0 (vec-ref fx 1) (vec-ref cl 3))))
         (xa-air-opt-loop-bce-finish fn fx lp dk rm cr sp fbr0 fbr tn cl dps wf hn fh)))))
 

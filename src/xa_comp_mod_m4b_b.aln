@@ -2364,16 +2364,17 @@
 ;; Selective module-wide PTW pre-pass for parallel M4b `-O2` builds (wrapper over `xa-air-pwf-ptw-par-prep-on`).
 (def xa-air-pwf-ptw-par-prep (hfuncs data-kinds mod-data flm0)
   (xa-air-pwf-ptw-par-prep-on hfuncs data-kinds mod-data flm0 nil))
-;; Collect cloned `l.sar(_, 3)` index names from BCE checks `cks` whose preheader proved `>= 0` and no overflow.
-(def- xa-air-opt-l-cks-set (cks vmap fx acc)
+;; Collect the cloned index names of the proven unsigned `idx < len` checks `cks`: only tagged proofs without `o2-p`.
+;; In whatever form it was proved, an index `(l.sar s 3)` in range makes the machine word `s` nonnegative.
+(def- xa-air-opt-l-cks-set (cks vmap fx o2-p acc)
   (if (null cks) acc
-    (let* ((ck (car cks)) (cn (nth 1 ck)) (sp (nth 3 ck))
-           (ok (and (eq (nth 1 sp) 'x) (nth 2 sp)
+    (let* ((cn (nth 1 (car cks))) (sp (nth 3 (car cks)))
+           (ok (and (or o2-p (and (eq (nth 1 sp) 'x) (nth 2 sp)))
                     (equal (xa-air-opt-loop-def-op (list 'var cn) fx) "l.ult")))
            (ca (if ok (xa-air-opt-loop-def-args (list 'var cn) fx) nil))
            (mv (if (and (pairp ca) (eq (xa-air-v-op-tag (car ca)) 'var)) (get vmap (xa-air-v-op-arg1 (car ca))) nil))
            (iv (cond ((stringp mv) mv) ((and (pairp mv) (eq (xa-air-v-op-tag mv) 'var)) (xa-air-v-op-arg1 mv)) (t nil))))
-      (xa-air-opt-l-cks-set (cdr cks) vmap fx (if (stringp iv) (put acc iv t) acc)))))
+      (xa-air-opt-l-cks-set (cdr cks) vmap fx o2-p (if (stringp iv) (put acc iv t) acc)))))
 ;; Lexicographic `a > b` comparator local to this compiler unit for canonical pair keys.
 (def- xa-air-opt-l-cks-str-gt ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
   (cond ((fx>= i na) nil) ((fx>= i nb) t)
@@ -2384,6 +2385,9 @@
   (if (xa-air-opt-l-cks-str-gt a b 0 (len a) (len b))
     (cat "P" (cat (str (len b)) (cat ":" (cat b (cat ":" a)))))
     (cat "P" (cat (str (len a)) (cat ":" (cat a (cat ":" b)))))))
+;; True when byte offset `n` stays within the limit kept in `am`: `2^30` at `-O2`, so that an index scaled by at most 8
+;; plus the header fits a signed disp32, else `2^15`. The interval proof below holds for any span under `2^63`.
+(def- xa-air-opt-l-cks-off-p (n am) -> bool (let ((lim (get am 'lim))) (and (>= n (- 0 lim)) (<= n lim))))
 ;; Record constant multiple-of-8 `l.add`/`l.sub` offsets into `am` and var+var `l.add` pairs into `a2m`.
 (def- xa-air-opt-l-cks-add-insts ((insts vec) (i i64) (n i64) am a2m)
   (if (fx>= i n) (cons am a2m)
@@ -2404,7 +2408,7 @@
                         (cons (xa-air-v-op-arg1 a0) (- 0 k)) nil)))
                    (t nil)))
            (am1 (if (and (pairp pair) (numberp (cdr pair)) (not (f64p (cdr pair))) (xa-air-l-fixnum-fits (cdr pair))
-                         (= (mod (cdr pair) 8) 0) (>= (cdr pair) -32768) (<= (cdr pair) 32768))
+                         (= (mod (cdr pair) 8) 0) (xa-air-opt-l-cks-off-p (cdr pair) am))
                   (put am (xa-air-v-dst-name (car ds)) pair) am))
            (a2m1 (if (and ok (equal op "l.add") (eq t0 'var) (eq t1 'var))
                    (put a2m (xa-air-v-dst-name (car ds)) (cons (xa-air-v-op-arg1 a0) (xa-air-v-op-arg1 a1))) a2m)))
@@ -2415,15 +2419,15 @@
     (let* ((blk (car cblks)) (ins (xa-air-blk-insts blk))
            (r (xa-air-opt-l-cks-add-insts ins 0 (vec-len ins) am a2m)))
       (xa-air-opt-l-cks-maps (cdr cblks) (put bm (xa-air-blk-name blk) blk) (car r) (cdr r)))))
-;; Chase constant-offset `am` hops from `vn` returning `(base . byte-off)` with `|byte-off| <= 32768`.
+;; Chase constant-offset `am` hops from `vn` returning `(base . byte-off)` with `|byte-off|` in the limit.
 (def- xa-air-opt-l-cks-chase (vn am (off i64) (fuel i64))
   (let ((hit (if (fx> fuel 0) (get am vn) nil)))
     (if (null hit) (cons vn off)
       (let ((ns (+ off (cdr hit))))
-        (if (and (>= ns -32768) (<= ns 32768))
+        (if (xa-air-opt-l-cks-off-p ns am)
           (xa-air-opt-l-cks-chase (car hit) am ns (fx- fuel 1))
           (cons vn off))))))
-;; Resolve SSA variable `vn` through `am` and commutative var+var `a2m` into `(root-key . k)` with `|8*k| <= 32768`.
+;; Resolve SSA variable `vn` through `am` and commutative var+var `a2m` into `(root-key . k)` with `|8*k|` in the limit.
 (def- xa-air-opt-l-cks-resolve (vn am a2m)
   (let* ((c0 (xa-air-opt-l-cks-chase vn am 0 8)) (v0 (car c0)) (o0 (cdr c0)) (p2 (get a2m v0)))
     (if (null p2)
@@ -2431,7 +2435,7 @@
       (let* ((ca (xa-air-opt-l-cks-chase (car p2) am 0 8))
              (cb (xa-air-opt-l-cks-chase (cdr p2) am 0 8))
              (ns (+ o0 (+ (cdr ca) (cdr cb)))))
-        (if (and (>= ns -32768) (<= ns 32768))
+        (if (xa-air-opt-l-cks-off-p ns am)
           (cons (xa-air-opt-l-cks-pair-key (car ca) (car cb)) (/ ns 8))
           (cons v0 (/ o0 8)))))))
 ;; Collect proven `(k_lo . k_hi)` intervals per `root` across `ck-set` `l.sar(_, 3)` defs in `insts[i..n)`.
@@ -2457,10 +2461,10 @@
     (let ((ins (xa-air-blk-insts (car cblks))))
       (xa-air-opt-l-cks-bnds (cdr cblks) ck-set am a2m (xa-air-opt-l-cks-bnds-insts ins 0 (vec-len ins) ck-set am a2m bm)))))
 ;; Rewrite any `(l.sar (l.add root 8*k) 3)` in `insts[i..n)` whose `k` lies inside a proven `[k_lo, k_hi]` interval
-;; (`k_hi - k_lo <= 4096`) of `bnds` to `(l.add v0 (- k k0))`.
-;; Soundness: `d1` proved `s_lo, s_hi in [0, INT64_MAX]` with `s_hi = s_lo + 8*(k_hi - k_lo)`, so every `k in [k_lo, k_hi]`
-;; satisfies `0 <= s_lo <= root + 8*k <= s_hi <= INT64_MAX` with zero signed 64-bit wraparound possible.
+;; (`8 * (k_hi - k_lo)` in the limit) of `bnds` to `(l.add v0 (- k k0))`.
 (def- xa-air-opt-l-cks-rw-insts ((insts vec) (i i64) (n i64) bnds am a2m base-m acc chg)
+  ;; Soundness: `d1` proved `s_lo, s_hi in [0, INT64_MAX]` with `s_hi = s_lo + 8*(k_hi - k_lo)`, so every `k in [k_lo, k_hi]`
+  ;; satisfies `0 <= s_lo <= root + 8*k <= s_hi <= INT64_MAX` with zero signed 64-bit wraparound possible.
   (if (fx>= i n)
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) base-m chg)
     (let* ((ins (vec-ref insts i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
@@ -2474,7 +2478,7 @@
         (let* ((dn (xa-air-v-dst-name (car ds)))
                (rk (xa-air-opt-l-cks-resolve (xa-air-v-op-arg1 (nth 0 as)) am a2m))
                (rt (car rk)) (k (cdr rk)) (iv (get bnds rt))
-               (in-iv (and (pairp iv) (< (car iv) (cdr iv)) (<= (- (cdr iv) (car iv)) 4096)
+               (in-iv (and (pairp iv) (< (car iv) (cdr iv)) (xa-air-opt-l-cks-off-p (* 8 (- (cdr iv) (car iv))) am)
                            (>= k (car iv)) (<= k (cdr iv)))))
           (if (not in-iv)
             (xa-air-opt-l-cks-rw-insts insts (fx+ i 1) n bnds am a2m base-m (if chg (cons ins acc) acc) chg)
@@ -2516,12 +2520,12 @@
   (if (null cblks) (reverse acc)
     (let* ((blk (car cblks)) (hit (get rwm (xa-air-blk-name blk))))
       (xa-air-opt-l-cks-apply (cdr cblks) rwm (cons (if (null hit) blk hit) acc)))))
-;; Inside a loop-versioned fast clone `cblks`, fold `(l.sar (l.add root 8*k) 3)` onto `(l.add v0 diff)` for `k`
-;; inside proven `[k_lo, k_hi]` check intervals across blocks dominated by the guard's continuing arm `cgn`.
-(def xa-air-opt-loop-fold-cks-sar (cblks fh cgn cks vmap fx)
-  (let ((ck-set (xa-air-opt-l-cks-set cks vmap fx (map))))
+;; In a fast clone `cblks`, fold `(l.sar (l.add root 8*k) 3)` onto `(l.add v0 diff)` for `k` inside proven check
+;; intervals, in blocks dominated by the guard's arm `cgn`. Only `o2-p` takes checks of any form and far offsets.
+(def xa-air-opt-loop-fold-cks-sar (cblks fh cgn cks vmap fx o2-p)
+  (let ((ck-set (xa-air-opt-l-cks-set cks vmap fx o2-p (map))))
     (if (or (fx< (map-len ck-set) 2) (not (stringp cgn))) cblks
-      (let* ((ms (xa-air-opt-l-cks-maps cblks (map) (map) (map))) (am (nth 1 ms)) (a2m (nth 2 ms))
+      (let* ((ms (xa-air-opt-l-cks-maps cblks (map) (put (map) 'lim (if o2-p 1073741824 32768)) (map))) (am (nth 1 ms)) (a2m (nth 2 ms))
              (bnds (xa-air-opt-l-cks-bnds cblks ck-set am a2m (map)))
              (ord (if (fx= (map-len bnds) 0) nil (xa-air-opt-l-cks-fh0 cblks fh nil nil))))
         (if (null ord) cblks

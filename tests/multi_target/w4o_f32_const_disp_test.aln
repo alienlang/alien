@@ -1,0 +1,252 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w4o_f32_const_disp_test.aln -- Wave-4O-1 parity of f32 copies, narrowed constants and far offsets.
+;;; Copies signed zeros, NaN payloads, subnormals and infinities, narrows f64 constants which round, overflow or
+;;; underflow, and gathers and scatters at large constant offsets. A negative index counts from the end, so it must not
+;;; pass for a proven one, and an index that leaves the vector or wraps around must trap at every level. Compare x86-64
+;;; (-O1, -O2, -Os, no AVX2), `alien-eval`, AArch64 and Wasm32.
+;;; Usage: [ALIEN=...] [EVAL=...] [IRV=...] [SELFTEST_COMPILER=...] ./tests/multi_target/w4o_f32_const_disp_test.aln
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck count-of env-or find-qemu-a64-or-nil join-path run-cmd))
+
+;; Return the program under test. Its first argument selects the parity report or one trap case.
+(def- fixture-src () -> str
+  "(def- gather ((tk !f32-vec) (rp &f32-vec) (ids &i32-vec) (j i64) (n i64)) -> !f32-vec
+  (if (fx>= j n) tk
+    (let* ((i (i32-vec-ref ids j)) (k (i32-vec-ref ids (fx+ j 1)))
+           ((a !f32-vec) (f32-vec-set tk (fx+ j 5200) (f32-vec-ref rp (fx+ i 5200))))
+           ((b !f32-vec) (f32-vec-set a (fx+ j 1040) (f32-vec-ref rp (fx+ i 1040))))
+           ((c !f32-vec) (f32-vec-set b j (f32-vec-ref rp i))) (j1 (fx+ j 1))
+           ((d !f32-vec) (f32-vec-set c (fx+ j1 5200) (f32-vec-ref rp (fx+ k 5200))))
+           ((e !f32-vec) (f32-vec-set d (fx+ j1 1040) (f32-vec-ref rp (fx+ k 1040)))))
+      (gather (f32-vec-set e j1 (f32-vec-ref rp k)) rp ids (fx+ j 2) n))))
+(def- shift ((dst !f32-vec) (src &f32-vec) (i i64) (n i64) (k i64)) -> f32-vec
+  (if (fx>= i n) dst
+    (let* (((a !f32-vec) (f32-vec-set dst i (f64+ (f32-vec-ref src (fx+ i k)) -0.0)))
+           ((b !f32-vec) (f32-vec-set a (fx+ i 5200) (f64- (f32-vec-ref src (fx+ i k)) 0.0))))
+      (shift b src (fx+ i 1) n k))))
+(def- plus-zero ((dst !f32-vec) (src &f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) dst (plus-zero (f32-vec-set dst i (f64+ (f32-vec-ref src i) 0.0)) src (fx+ i 1) n)))
+(def- scale ((dst !f32-vec) (src &f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) dst (scale (f32-vec-set dst i (f32-fma (f32-vec-ref src i) 0.1 1.0)) src (fx+ i 1) n)))
+(def- consts ((v !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) v
+    (let* (((a !f32-vec) (f32-vec-set v i -0.0)) ((b !f32-vec) (f32-vec-set a (fx+ i 1) 0.1))
+           ((c !f32-vec) (f32-vec-set b (fx+ i 2) 1.0e300)) ((d !f32-vec) (f32-vec-set c (fx+ i 3) -1.0e-40))
+           ((e !f32-vec) (f32-vec-set d (fx+ i 4) 1.0e-60)) ((f !f32-vec) (f32-vec-set e (fx+ i 5) 16777217.0)))
+      (consts f (fx+ i 6) n))))
+(def- fill-ids ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) v (fill-ids (i32-vec-set v i (fxand (fx* i 37) 63)) (fx+ i 1) n)))
+(def- fill-bits ((v !f32-vec) (ps (list i64)) (all (list i64)) (i i64) (n i64)) -> f32-vec
+  (cond ((fx>= i n) v) ((null ps) (fill-bits v all all i n))
+        (t (fill-bits (f32-vec-set v i (f32-bits->f64 (fxxor (car ps) (fxshl (fxand (fxshr i 4) 7) 3)))) (cdr ps) all (fx+ i 1) n))))
+(def- hash ((v &f32-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash v (fx+ i 1) n (fxand (fx+ (fx* h 31) (f64->f32-bits (f32-vec-ref v i))) 1099511627775))))
+(def- bits ((v &f32-vec) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) \",\")
+    (bits v (fx+ i 1) n (cons (str (f64->f32-bits (f32-vec-ref v i))) acc))))
+(def- source ((ps (list i64))) -> f32-vec (fill-bits (f32-vec-make 5264 0.0) ps ps 0 5264))
+(def- special () -> (list i64)
+  (list 0 2147483648 1 2147483649 8388607 2155872255 8388608 2139095040 4286578688 2139095041 4286578689 2143363909
+    4291117857 1065353216 3226468352 2139095039))
+(def- neg-ids () -> i32-vec
+  (i32-vec-set (i32-vec-set (i32-vec-set (fill-ids (i32-vec-make 64 0) 0 64) 0 -5264) 9 -1040) 40 -5201))
+(def run-all () -> str
+  (let* ((rp (source (special))) (ids (fill-ids (i32-vec-make 64 0) 0 64)) (g (gather (f32-vec-make 5264 0.0) rp ids 0 64))
+         (gn (gather (f32-vec-make 5264 0.0) rp (neg-ids) 0 64)) (sh (shift (f32-vec-make 5264 0.0) rp 0 64 5200))
+         (sn (shift (f32-vec-make 5264 0.0) rp -5264 -5200 64)) (pz (plus-zero (f32-vec-make 64 1.0) rp 0 64))
+         (sc (scale (f32-vec-make 64 0.0) (source (list 0 2147483648 1 2155872255 1065353216 3226468352 2130706432)) 0 64)))
+    (string-join (list (bits rp 0 16 nil) (bits pz 0 16 nil) (bits rp 5200 5216 nil) (bits sh 0 16 nil) (bits sh 5200 5216 nil)
+      (bits (consts (f32-vec-make 12 0.0) 0 12) 0 12 nil) (bits sc 0 16 nil) (bits gn 0 16 nil)
+      (str (hash g 0 5264 0)) (str (hash gn 0 5264 0)) (str (hash sh 0 5264 0)) (str (hash sn 0 5264 0))) \"\\n\")))
+(def- trap-case ((c i64)) -> f32-vec
+  (let* ((rp (source (special))) ((z !f32-vec) (f32-vec-make 5264 0.0)) ((ids !i32-vec) (fill-ids (i32-vec-make 65 0) 0 65)))
+    (case c
+      (1 (gather z rp ids 0 65)) (2 (gather z rp (i32-vec-set ids 63 64) 0 64))
+      (3 (gather z rp (i32-vec-set ids 0 -5265) 0 64)) (4 (gather z rp (i32-vec-set ids 40 2147483647) 0 64))
+      (5 (shift z rp 0 64 1152921504606846975)) (6 (shift z rp 0 64 -1152921504606846976))
+      (7 (shift z rp -5265 0 0)) (else (shift z rp 0 64 5201)))))
+(def xa-cli-main () -> i64 !io
+  (let ((args (sys-argv)))
+    (print (if (and (pairp (cdr args)) (equal (nth 1 args) \"case\"))
+             (bits (trap-case (int (nth 2 args))) 0 1 nil) (run-all))) 0))
+")
+
+;; Expected bits of the first source row: signaling NaNs become quiet, and nothing else changes.
+(def- want-row ((neg-zero str)) -> str
+  (cat "0," neg-zero ",1,2147483649,8388607,2155872255,8388608,2139095040,4286578688,2143289345,4290772993,2143363909,"
+       "4291117857,1065353216,3226468352,2139095039"))
+
+;; Expected narrowed constants: -0.0, 0.1, overflow to +inf, a negative subnormal, underflow to +0.0, and a tie to even.
+(def- want-consts () -> str "2147483648,1036831949,2139095040,2147555010,0,1266679808")
+
+;; Run every trap case of `cmd` from case `c` on, counting those without the bounds diagnostic.
+(def- count-untrapped ((cmd (list str)) (c i64) (bad i64)) -> i64 !exec
+  (if (fx> c 8) bad
+    (let ((r (sh/exec-cmd (append cmd (list "case" (str c))) "")))
+      (count-untrapped cmd (fx+ c 1)
+        (if (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "Index out of bounds")) bad (fx+ bad 1))))))
+
+;; Build with the options `opts` and run with the prefix `pre`: the report must equal `want`, and all bad offsets trap.
+(def- check-build ((alien str) (src str) (out str) (lbl str) (opts (list str)) (pre (list str)) (want str)) -> i64 (!io !exec)
+  (let* ((b (run-cmd (append (list alien "--file" src "--verify-ir" "--bin" out) opts))) (cmd (append pre (list out)))
+         (r (if (car b) (run-cmd cmd) b)) (bad (if (car b) (count-untrapped cmd 1 0) 8)))
+    (fx+ (ck (and (car r) (equal (s/trim (cdr r)) want)) (cat lbl " output") (cdr r))
+         (ck (fx= bad 0) (cat lbl " traps") (cat (str bad) " of 8 cases did not trap")))))
+
+;;; `closed-src` uses no operation outside `xa-air-nf32-policy`. It gathers two elements per iteration, the far ones
+;;; first, so that only the proven bounds checks can fold the offset 5200 into a displacement. It also seeds every kind of
+;;; NaN and infinity from raw bits, once by scalar code and once from an `i32-vec`, and copies the second vector with -0.0.
+
+;; Return the closed program with the expression `extra` in its `main`.
+(def- closed-src ((extra str)) -> str
+  (cat "(def- gather ((j i64) (n i64) (rp &f32-vec) (ids &i32-vec) (tk !f32-vec)) -> !f32-vec
+  (if (fx>= j n) tk
+    (let* ((i (fxand (i32-vec-ref ids j) 1023)) (k (fxand (i32-vec-ref ids (fx+ j 1)) 1023)) (j1 (fx+ j 1))
+           ((a !f32-vec) (f32-vec-set tk (fx+ j 5200) (f32-vec-ref rp (fx+ i 5200))))
+           ((b !f32-vec) (f32-vec-set a (fx+ j 1040) (f32-vec-ref rp (fx+ i 1040))))
+           ((c !f32-vec) (f32-vec-set b j (f32-vec-ref rp i)))
+           ((d !f32-vec) (f32-vec-set c (fx+ j1 5200) (f32-vec-ref rp (fx+ k 5200))))
+           ((e !f32-vec) (f32-vec-set d (fx+ j1 1040) (f32-vec-ref rp (fx+ k 1040)))))
+      (gather (fx+ j 2) n rp ids (f32-vec-set e j1 (f32-vec-ref rp k))))))
+(def- seed ((i i64)) -> i64
+  (case i (0 2139095041) (1 4286578689) (2 2143289345) (3 2139095040) (4 4286578688) (5 1) (6 2147483648) (7 0)
+    (else (fxxor (fxshl i 18) 2147483648))))
+(def- fill ((v !f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) v (fill (f32-vec-set v i (f32-bits->f64 (seed i))) (fx+ i 1) n)))
+(def- words ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) v (let ((s (seed i))) (words (i32-vec-set v i (if (fx>= s 2147483648) (fx- s 4294967296) s)) (fx+ i 1) n))))
+(def- unpack ((v !f32-vec) (w &i32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) v (unpack (f32-vec-set v i (f32-bits->f64 (fxand (i32-vec-ref w i) 4294967295))) w (fx+ i 1) n)))
+(def- copy ((v !f32-vec) (s &f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) v (copy (f32-vec-set v i (f64+ (f32-vec-ref s i) -0.0)) s (fx+ i 1) n)))
+(def- show ((v &f32-vec) (i i64) (acc str)) -> str
+  (if (fx>= i 8) acc (show v (fx+ i 1) (cat acc (str (f64->f32-bits (f32-vec-ref v i))) \",\"))))
+(def- hash ((v &f32-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash v (fx+ i 1) n (fxand (fx+ (fx* h 31) (f64->f32-bits (f32-vec-ref v i))) 1099511627775))))
+(def xa-cli-main () -> i64 !io
+  (let* ((n (fx* 1024 (len (sys-argv)))) (rp (fill (f32-vec-make 6224 0.0) 0 6224))
+         (g (gather 0 n rp (i32-vec-make n 0) (f32-vec-make 6224 0.0)))
+         (u (unpack (f32-vec-make 6224 0.0) (words (i32-vec-make 6224 0) 0 6224) 0 6224)) (c (copy (f32-vec-make 6224 0.0) u 0 6224)))
+    (print (show rp 0 \"\")) (print (show u 0 \"\")) (print (show c 0 \"\"))" extra "
+    (print (cat (str (f64->f32-bits (f32-vec-ref g 0))) \" \" (str (hash g 0 6224 0)) \" \" (str (hash u 0 6224 0)) \" \" (str (hash c 0 6224 0)))) 0))\n"))
+
+;; An expression whose runtime entry is outside the policy, although it has nothing to do with binary32.
+(def- open-extra () -> str " (print (str (string-find (show c 0 \"\") \"9\" 0)))")
+
+;; Expected row of the seeded cells: both signaling NaNs are quiet, a quiet NaN and the infinities keep their bits.
+(def- want-seeds () -> str "2143289345,4290772993,2143289345,2139095040,4286578688,1,2147483648,0,")
+
+;; Return the raw x86-64 disassembly of `bin`, which is stripped.
+(def- raw-dis ((objd str) (bin str)) -> str (!io !exec)
+  (cdr (run-cmd (list objd "-D" "-b" "binary" "-m" "i386:x86-64" "--no-show-raw-insn" bin))))
+
+;; Count the scalar and packed binary32 sums in `d`.
+(def- count-sums ((d str)) -> i64 (+ (count-of d "addss " 0 0) (count-of d "addps " 0 0)))
+
+;; Compile `src` and return whether -O1 and -O2 print the same report with three rows of `want-seeds`, and that report.
+(def- run-closed ((alien str) (src str) (o1 str) (o2 str)) -> (pair bool str) (!io !exec)
+  (let* ((b1 (run-cmd (list alien "--file" src "-O1" "--bin" o1))) (b2 (run-cmd (list alien "--file" src "-O2" "--bin" o2)))
+         (r1 (if (car b1) (run-cmd (list o1)) b1)) (r2 (if (car b2) (run-cmd (list o2)) b2)) (ls (s/split-lines (cdr r2))) (w (want-seeds)))
+    (cons (and (car r1) (car r2) (equal (cdr r1) (cdr r2)) (equal (nth 0 ls) w) (equal (nth 1 ls) w) (equal (nth 2 ls) w))
+          (cat (cdr r1) "\n" (cdr r2)))))
+
+;; Check the code of the closed program and of its open twin. Both stores of an iteration have a displacement of
+;; 4 * 5200 + 11 bytes (0x514b) or one element more, and none computes the tagged offset 8 * 5200 (0xa280).
+(def- check-disasm ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((objd (sh/which "objdump")) (src (join-path work "closed.aln")) (osrc (join-path work "open.aln"))
+         (_1 (write-file src (closed-src ""))) (_2 (write-file osrc (closed-src (open-extra))))
+         (o2 (join-path work "c2")) (p2 (join-path work "p2"))
+         (r (run-closed alien src (join-path work "c1") o2)) (p (run-closed alien osrc (join-path work "p1") p2))
+         (f (+ (ck (car r) "closed program seeds and copies NaN and infinity bits" (cdr r))
+               (ck (car p) "open twin seeds and copies NaN and infinity bits" (cdr p)))))
+    (if (null objd) (progn (print "[SKIP] x86-64 disassembly: objdump not found") f)
+      (let* ((d (raw-dis objd o2)) (far (count-of d ",0x514b(" 0 0)) (lea (count-of d "0xa280(" 0 0)) (sums (count-sums d))
+             (open (count-sums (raw-dis objd p2))))
+        (+ f (ck (and (fx> far 0) (fx= lea 0)) "x86-64 -O2 folds every far store offset" (cat (str far) " stores, " (str lea) " lea"))
+           ;; Without the token the copy in `copy` keeps its sums as well.
+           (ck (and (fx= sums 2) (fx> open 2)) "x86-64 -O2 adds -0.0 only to raw bits, and only in a closed program"
+             (cat (str sums) " sums, open " (str open))))))))
+
+;; Run the closure scan of the selftest compiler `sc` on the AIR-H text `air`: it must print `want`.
+(def- check-token ((sc str) (path str) (air str) (want str) (lbl str)) -> i64 (!io !fs !exec)
+  (let* ((_ (write-file path air)) (r (run-cmd (list sc "--call" "xa-air-nf-st-closed-cli" "--" path))))
+    (ck (and (car r) (equal (s/trim (cdr r)) want)) lbl (cdr r))))
+
+;; Run the scan of `xa-air-nf32-policy` on the AIR-H of the closed program, of its open twin, and with a raw store added.
+(def- check-policy ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((sc (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest")))
+    (if (not (sh/file-p sc)) (progn (print "[SKIP] closure scan: build/alien-compiler-selftest not found") 0)
+      (let* ((air (cdr (run-cmd (list alien "--file" (join-path work "closed.aln") "--emit-air"))))
+             (open (cdr (run-cmd (list alien "--file" (join-path work "open.aln") "--emit-air")))) (path (join-path work "scan.air"))
+             (at "(= (c0 b1) (h.fx.ge j n))") (raw (s/replace-all air at (cat at " (l.store (type i32) rp (i 11) (i 1))"))))
+        (+ (check-token sc path air "\"closed-x64\"" "the scan closes the pure program")
+           (check-token sc path open "\"nil\"" "the scan refuses an entry outside the policy")
+           (ck (not (equal raw air)) "raw store fixture" "anchor not found")
+           (check-token sc path raw "\"nil\"" "the scan refuses a raw store"))))))
+
+;; Return a tiny Node.js WASI runner passing optional argv[3] on stdin and forwarding stdout, stderr, and proc_exit.
+(def- wasm-runner-js () -> str
+  (cat "import fs from 'fs';\n"
+       "const b=fs.readFileSync(process.argv[2]),enc=new TextEncoder(),dec=new TextDecoder();\n"
+       "const inp=enc.encode(process.argv[3]||'');let off=0,mem;\n"
+       "const base={\n"
+       "  fd_read(fd,iov,cnt,nr){const dv=new DataView(mem.buffer),u8=new Uint8Array(mem.buffer);let t=0;for(let i=0;i<cnt&&off<inp.length;i++){const p=dv.getUint32(iov+i*8,true),l=dv.getUint32(iov+i*8+4,true),n=Math.min(l,inp.length-off);u8.set(inp.subarray(off,off+n),p);off+=n;t+=n;}dv.setUint32(nr,t,true);return 0;},\n"
+       "  fd_write(fd,iov,cnt,nw){const dv=new DataView(mem.buffer);let t=0;for(let i=0;i<cnt;i++){const p=dv.getUint32(iov+i*8,true),l=dv.getUint32(iov+i*8+4,true),s=dec.decode(new Uint8Array(mem.buffer,p,l));if(fd===1)process.stdout.write(s);else if(fd===2)process.stderr.write(s);t+=l;}dv.setUint32(nw,t,true);return 0;},\n"
+       "  proc_exit(c){process.exit(c);}};\n"
+       "const wasi=new Proxy(base,{get:(t,k)=>k in t?t[k]:()=>0});\n"
+       "const {instance}=await WebAssembly.instantiate(b,{wasi_snapshot_preview1:wasi});\n"
+       "mem=instance.exports.memory;\n"
+       "instance.exports._start();\n"))
+
+;; Count the Wasm32 trap cases from `c` through 8 that fail to exit non-zero with the bounds diagnostic.
+(def- count-wasm-untrapped ((cmd (list str)) (c i64) (bad i64)) -> i64 !exec
+  (if (fx> c 8) bad
+    (let ((r (sh/exec-cmd (append cmd (list (cat (str c) "\n"))) "")))
+      (count-wasm-untrapped cmd (fx+ c 1)
+        (if (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "Index out of bounds")) bad (fx+ bad 1))))))
+
+;; Build and run the fixture on Wasm32 (-O2) via Node.js, verifying both output parity and all 8 trap cases.
+(def- check-wasm ((alien str) (work str) (want str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((nd (sh/which "node")))
+    (if (not (and (stringp nd) (fx> (len nd) 0)))
+      (progn (print "[SKIP] Wasm32: node not found") 0)
+      (let* ((wsrc (join-path work "w4o_wasm.aln"))
+             (wbody (s/replace-all (fixture-src)
+                      "(let ((args (sys-argv)))\n    (print (if (and (pairp (cdr args)) (equal (nth 1 args) \"case\"))\n             (bits (trap-case (int (nth 2 args))) 0 1 nil) (run-all))) 0))"
+                      "(let ((ln (read-line)))\n    (print (if (and (stringp ln) (fx> (len ln) 0))\n             (bits (trap-case (int ln)) 0 1 nil) (run-all))) 0))"))
+             (_1 (write-file wsrc wbody))
+             (w2 (join-path work "w2.wasm")) (js (join-path work "run_wasm.mjs")) (_2 (write-file js (wasm-runner-js)))
+             (b (run-cmd (list alien "--file" wsrc "-O2" "--target" "wasm32-wasi" "--verify-ir" "--out-obj" w2)))
+             (cmd (list nd js w2)) (r (if (car b) (run-cmd cmd) b)) (bad (if (car b) (count-wasm-untrapped cmd 1 0) 8)))
+        (fx+ (ck (and (car r) (equal (s/trim (cdr r)) want)) "Wasm32 -O2 output" (cdr r))
+             (ck (fx= bad 0) "Wasm32 -O2 traps" (cat (str bad) " of 8 cases did not trap")))))))
+
+;; Compare every engine and level with the -O1 report, after checking its rows against the expected bits.
+(def- run-suite ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (join-path work "w4o.aln")) (_ (write-file src (fixture-src))) (o1 (join-path work "ref"))
+         (b (run-cmd (list alien "--file" src "-O1" "--bin" o1))) (r (if (car b) (run-cmd (list o1)) b)) (want (s/trim (cdr r)))
+         (ls (s/split-lines want)) (qemu (find-qemu-a64-or-nil)) (irv (env-or "IRV" "build/alien-ir-verify"))
+         (ev (run-cmd (list (env-or "EVAL" "build/alien-eval") "--eval-file" src "--call" "run-all" "--raw")))
+         (iv (run-cmd (list irv "--file" src)))
+         (native (lambda ((lbl str) (name str) (opts (list str)) (pre (list str))) -> i64
+                   (check-build alien src (join-path work name) lbl opts pre want))))
+    (+ (ck (and (car r) (equal (nth 0 ls) (want-row "2147483648")) (equal (nth 1 ls) (want-row "0"))
+                (equal (nth 3 ls) (nth 2 ls)) (equal (nth 4 ls) (nth 2 ls)) (equal (nth 5 ls) (cat (want-consts) "," (want-consts))))
+         "x86-64 -O1 matches the expected bits" want)
+       (native "x86-64 -O1" "o1" (list "-O1") nil) (native "x86-64 -O2" "o2" (list "-O2") nil)
+       (native "x86-64 -Os" "os" (list "-Os") nil) (native "x86-64 -O2 without AVX2" "o2" (list "-O2") (list "env" "ALIEN_NO_AVX2=1"))
+       (ck (and (car ev) (equal (s/trim (cdr ev)) want)) "alien-eval output" (cdr ev)) (ck (car iv) "alien-ir-verify" (cdr iv))
+       (check-disasm alien work) (check-policy alien work) (check-wasm alien work want)
+       (if (null qemu) (progn (print "[SKIP] AArch64: qemu-aarch64 not found") 0)
+         (+ (native "AArch64 -O1" "a1" (list "-O1" "--target" "aarch64-linux") (list qemu))
+            (native "AArch64 -O2" "a2" (list "-O2" "--target" "aarch64-linux") (list qemu)))))))
+
+;; Run natively on x86-64 Linux only, inside a scratch directory.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (if (not (equal (s/trim (cdr (run-cmd (list "uname" "-sm")))) "Linux x86_64"))
+    (progn (print "[SKIP] w4o_f32_const_disp_test: host is not x86-64 Linux") 0)
+    (let ((f (sh/with-temp-dir "w4o_f32_" (lambda ((work str)) (run-suite (env-or "ALIEN" "build/alien") work)))))
+      (print (if (fx= f 0) "w4o_f32_const_disp_test: ALL PASSED" (cat "w4o_f32_const_disp_test: FAILED " (str f))))
+      (if (fx= f 0) 0 1))))

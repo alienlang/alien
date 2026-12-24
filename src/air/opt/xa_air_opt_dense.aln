@@ -1420,18 +1420,19 @@
        (not (xa-cmod-otel-p cm)) (not (xa-ffi-cmod-cb-used-p cm)) (not (xa-ffi-cmod-ind-used-p cm))
        (let ((ffi (xa-cmod-ffi cm))) (or (null ffi) (and (pairp ffi) (null (car ffi)) (null (cdr ffi)))))))
 
-;; List every op, runtime entry and attribute that a closed program may contain. Anything else withholds the
-;; token, including asm, indirect, closure and external calls. These are exact names, not prefixes.
+;; List every op, runtime entry and attribute allowed in a closed program (assuming valid AIR and facts; exact
+;; names, not prefixes). Anything else withholds the token, including asm, indirect, closure and external calls.
 (def xa-air-nf32-policy ()
   ;; Runtime entries are limited to arithmetic, containers, data processing, kernel I/O and actor primitives.
+  ;; Every one which writes binary32 cells narrows an f64. No raw store, bitcast or allocation is admitted.
   (vec
     (xa-air-ptw-cw-to-map
       '(jump br switch ret trap unreachable h.const h.refine h.is h.check h.null? h.eq h.equal h.car h.cdr h.cons
         h.f64.box h.f64.unbox h.fx.add h.fx.sub h.fx.mul h.fx.div h.fx.mod h.fx.shl h.fx.shr h.fx.and h.fx.or h.fx.xor
         h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq h.add h.sub h.mul h.div h.mod h.lt h.le h.ge h.gt h.num.eq
         h.str.cat h.str.len h.str.byte h.vec.len h.vec.new h.vec.ref h.vec.set h.map.get h.arena.enter h.arena.exit
-        l.copy l.select l.trunc l.bitcast l.zext l.sext l.eq l.ne l.lt l.le l.ge l.gt l.uge l.ule l.ult l.ugt
-        l.and l.or l.xor l.sar l.shl l.shr l.add l.sub l.mul l.mul.ovf l.load l.store l.alloc l.tag l.val.bits
+        l.copy l.select l.trunc l.zext l.sext l.eq l.ne l.lt l.le l.ge l.gt l.uge l.ule l.ult l.ugt
+        l.and l.or l.xor l.sar l.shl l.shr l.add l.sub l.mul l.mul.ovf l.val.bits
         l.fix.word l.clo.self l.cvt.f64.f32 l.cvt.f32.f64 l.fmul l.fadd l.fsub l.fdiv l.fsqrt l.fma l.fmsub
         v.broadcast v.extract v.add v.sub v.mul v.div v.sqrt v.fma) (map))
     (xa-air-ptw-cw-to-map
@@ -1475,12 +1476,14 @@
 
 ;; Direct targets are resolved against all definitions at the end of the fused PTW scan. Includes
 ;; closure creation, but not indirect invocation. No assumption that an rt_* spelling is trustworthy.
-(def xa-air-nf32-op-ok-p (op cn attrs policy)
+(def xa-air-nf32-op-ok-p (op as cn attrs policy)
   (and (or (null attrs) (xa-air-nf32-attrs-ok-p attrs policy))
        (cond ((or (equal op "call.rt") (equal op "tailcall.rt")) (and (stringp cn) (has (vec-ref policy 1) cn)))
              ((and (equal op "h.const") cn) (and (not (string-eq-at cn 0 "rt_")) (not (xa-air-v-clo-builtin-name-p cn))))
              ((or (xa-air-v-call-op-p op) (equal op "h.clo.new"))
               (and (stringp cn) (not (string-eq-at cn 0 "rt_")) (not (xa-air-v-clo-builtin-name-p cn))))
+             ;; AIR-H reads closure slots and header words. A load of any other type could read raw bits as binary32.
+             ((equal op "l.load") (or (equal (car as) '(imm-type "val")) (equal (car as) '(imm-type "i64"))))
              (t (has (vec-ref policy 0) op)))))
 
 ;; Check targets of PTW-ineligible callers without injecting false edges into the PTW graph.
@@ -1501,11 +1504,14 @@
   (and (xa-air-v-has-attr-p at "tgt-x64-sysv") (not (xa-air-v-has-attr-p at "tgt-win64"))
        (not (xa-air-v-has-attr-p at "tgt-a64")) (not (xa-air-v-has-attr-p at "tgt-wasm"))))
 
+;; Only an eligible x86-64 body can take part in the transport.
+(def- xa-air-nf-body-p (f) (and (xa-air-nf-x64-p (xa-air-fn-attrs f)) (xa-air-nf-shape-p f)))
+
 ;; Exclude foreign and exceptional control flow. Require positional ids and a complete name index
 ;; before following edges or changing a signature: the SSA rebuilder must never renumber a block.
-(def- xa-air-nf-body-p (f)
+(def- xa-air-nf-shape-p (f)
   (let ((at (xa-air-fn-attrs f)) (bs (xa-air-fn-blocks f)) (bi (xa-air-fn-blkidx f)))
-    (and (xa-air-o2-only-fn-p f) (xa-air-nf-x64-p at)
+    (and (xa-air-o2-only-fn-p f)
          (not (xa-f32q-foreign-attr-p at)) (not (xa-air-v-has-attr-p at "fs-stack"))
          (fx> (vec-len bs) 0) (mapp bi) (fx= (map-len bi) (vec-len bs))
          (xa-air-opt-same-blkidx-p bs bs bi 0 (vec-len bs)) (not (xa-air-opt-has-handler-p bs 0 (vec-len bs))))))
@@ -1893,5 +1899,181 @@
 
 ;; Older six-slot contexts and arbitrary subsets do not carry a whole-module proof.
 (def xa-air-opt-narrow-f32 (fs bad cw)
-  (xa-air-opt-narrow-f32-mod fs bad cw (if (and (vecp cw) (fx= (vec-len cw) 7) (eq (vec-ref cw 0) t)
-                                              (eq (vec-ref cw 3) t)) (vec-ref cw 6) nil)))
+  (let* ((closed (if (and (vecp cw) (fx= (vec-len cw) 7) (eq (vec-ref cw 0) t) (eq (vec-ref cw 3) t)) (vec-ref cw 6) nil))
+         (r (xa-air-opt-narrow-f32-mod fs bad cw closed)))
+    (xa-air-f32k-fns r r closed nil nil)))
+
+;;; Binary32 identities and constants, after vectorization. `xa-air-nf32-policy` admits no raw store or bitcast in
+;;; AIR-H, loads of whole words only, and no entry which writes raw bits to binary32 memory: not `rt_b_bytes_to_f32_vec`,
+;;; `rt_b_fd_mmap_read_f32_vec`, nor `rt_b_bytes_f32_at` as a load of its own. Lowering stores only narrowed values, so
+;;; every binary32 cell of a closed program is quiet. A bitcast, parameter or call result can still signal. Without
+;;; the token no load is known to be quiet.
+
+;; Return integer `v` as a signed 64-bit word, reading [2^63, 2^64) as an unsigned spelling, or nil when out of range.
+(def- xa-air-f32k-word (v)
+  (cond ((or (not (numberp v)) (f64p v)) nil) ((xa-air-opt-kb-word-p v) v)
+        ((and (> v 0) (< v 18446744073709551616)) (xa-be-a64-u64-to-i64 v)) (t nil)))
+
+;; Return the signed bits of an f64 constant operand: a literal, or `K` of its definition `(l.bitcast (type f64) (i K))`.
+(def- xa-air-f32k-bits (a vt blks)
+  (let* ((tg (xa-air-v-op-tag a))
+         (d (if (eq tg 'var) (xa-air-opt-licm-def-inst (xa-air-v-op-arg1 a) vt blks) nil))
+         (as (if (and d (equal (str (vec-ref d 2)) "l.bitcast") (null (cdr (vec-ref d 1)))
+                      (equal (cadr (car (vec-ref d 1))) "f64")) (vec-ref d 3) nil)))
+    (cond ((eq tg 'imm-f) (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 a)))
+          ((and (pairp as) (pairp (cdr as)) (null (cddr as)) (equal (car as) '(imm-type "f64"))
+                (eq (xa-air-v-op-tag (cadr as)) 'imm-i)) (xa-air-f32k-word (xa-air-v-op-arg1 (cadr as))))
+          (t nil))))
+
+;; True when f64 bits `b` may narrow at compile time. An exact value raises no flag under any rounding mode, but
+;; rounding one needs the token. Never fold a NaN: the conversion of a signaling one is not just a truncation.
+(def- xa-air-f32k-fold-p (b closed) -> bool
+  (let* ((r (if (< b 0) (+ b 9223372036854775808) b)) (e (/ r 4503599627370496)) (m (mod r 4503599627370496)))
+    (cond ((= r 0) t)
+          ((= e 2047) (= m 0))
+          ((eq closed 'closed-x64) t)
+          (t (and (>= e 897) (<= e 1150) (= (mod m 536870912) 0))))))
+
+;; Render unsigned 64-bit `u` as the `#x` literal of an AIR f64 immediate, keeping every bit.
+(def- xa-air-f32k-hex (u (k i64) (acc str)) -> str
+  (if (fx= k 0) (cat "#x" acc)
+    (let ((d (mod u 16))) (xa-air-f32k-hex (/ u 16) (fx- k 1) (cat (sub "0123456789abcdef" d (+ d 1)) acc)))))
+
+;; Return the literal operand for foldable f64 bits, spelling +0.0 so that the backend selects a zeroing idiom.
+(def- xa-air-f32k-imm (b closed)
+  (cond ((or (null b) (not (xa-air-f32k-fold-p b closed))) nil)
+        ((= b 0) (list 'imm-f "0.0"))
+        (t (list 'imm-f (xa-air-f32k-hex (if (< b 0) (+ b 18446744073709551616) b) 16 "")))))
+
+;; Return the f64 operand narrowed by the definition of scalar `a`, else nil.
+(def- xa-air-f32k-narrowed (a vt blks)
+  (let ((d (if (eq (xa-air-v-op-tag a) 'var) (xa-air-opt-licm-def-inst (xa-air-v-op-arg1 a) vt blks) nil)))
+    (if (and d (equal (str (vec-ref d 2)) "l.cvt.f32.f64")) (car (vec-ref d 3)) nil)))
+
+;; True when operand `a` is -0.0f or a splat of it, the right and left identity of a binary32 sum.
+(def- xa-air-f32k-nz-p (a vt blks) -> bool
+  (let* ((d (if (eq (xa-air-v-op-tag a) 'var) (xa-air-opt-licm-def-inst (xa-air-v-op-arg1 a) vt blks) nil))
+         (s (if (and d (equal (str (vec-ref d 2)) "v.broadcast")) (xa-air-nf-splat-src (vec-ref d 3)) a))
+         (k (cond ((null s) nil) ((eq (xa-air-v-op-tag s) 'imm-f) s) (t (xa-air-f32k-narrowed s vt blks))))
+         (b (if k (xa-air-f32k-bits k vt blks) nil)))
+    (and b (= b -9223372036854775808))))
+
+;; True when a binary32 operand of a closed program cannot signal: an arithmetic result or a load, or a splat of one.
+(def- xa-air-f32k-quiet-p (a vt blks (splat bool)) -> bool
+  (let* ((d (if (eq (xa-air-v-op-tag a) 'var) (xa-air-opt-licm-def-inst (xa-air-v-op-arg1 a) vt blks) nil))
+         (op (if d (str (vec-ref d 2)) "")))
+    (cond ((or (equal op "l.load") (equal op "l.loadx") (equal op "v.load")) t)
+          ((or (xa-lvf-quiet-f32-op-p op) (xa-air-nf-quiet-p op)) t)
+          ((and splat (equal op "v.broadcast"))
+           (let ((s (xa-air-nf-splat-src (vec-ref d 3)))) (and s (xa-air-f32k-quiet-p s vt blks nil))))
+          (t nil))))
+
+;; Return the name which `ins` merely copies: a widened and narrowed quiet value, or its sum with -0.0f, else nil.
+(def- xa-air-f32k-copy-of (ins vt blks)
+  (let* ((op (str (vec-ref ins 2))) (as (vec-ref ins 3)) (v (xa-f32q-plain-cvt32-var ins))
+         (w (if v (xa-air-opt-licm-def-inst v vt blks) nil))
+         (sum (and (or (equal op "l.fadd") (equal op "v.add")) (fx= (xa-list-len as) 2) (null (vec-ref ins 4)) (null (vec-ref ins 6))
+                   (null (xa-air-v-param-facts (car (vec-ref ins 1))))
+                   (let ((ty (cadr (car (vec-ref ins 1))))) (equal (str (if (pairp ty) (cadr ty) ty)) "f32"))))
+         (x (cond ((and w (equal (str (vec-ref w 2)) "l.cvt.f64.f32")) (car (vec-ref w 3)))
+                  ((not sum) nil)
+                  ((xa-air-f32k-nz-p (cadr as) vt blks) (car as))
+                  ((xa-air-f32k-nz-p (car as) vt blks) (cadr as))
+                  (t nil))))
+    (if (and x (xa-air-f32k-quiet-p x vt blks t)) (xa-air-v-op-arg1 x) nil)))
+
+;; Replace the operand of a constant narrowing or 256-bit splat by a literal, which needs neither conversion nor slot.
+(def- xa-air-f32k-lit (ins vt blks closed)
+  (let* ((op (str (vec-ref ins 2))) (as (vec-ref ins 3)) (v (xa-f32q-plain-cvt32-var ins))
+         (s (if (and (equal op "v.broadcast") (equal (cadr (car (vec-ref ins 1))) '(vec "f32" 8))) (xa-air-nf-splat-src as) nil))
+         (k (cond (v (car as)) (s (xa-air-f32k-narrowed s vt blks)) (t nil)))
+         (imm (if k (xa-air-f32k-imm (xa-air-f32k-bits k vt blks) closed) nil)))
+    (if (null imm) ins
+      (xa-air-mk-inst (vec-ref ins 1) (vec-ref ins 2) (if v (list imm) (list (list 'imm-type '(vec "f32" 8)) imm))
+        (vec-ref ins 4) (vec-ref ins 5) (vec-ref ins 6)))))
+
+;; Fold the instructions of one block, collecting `(copy -> source)` and its keys. Return nil for unchanged code.
+(def- xa-air-f32k-iv ((iv vec) (i i64) (n i64) vt blks closed sm ks acc changed)
+  (if (fx>= i n) (list (if changed (xa-air-list-to-vec (reverse acc)) nil) sm ks)
+    (let* ((ins (vec-ref iv i)) (op (vec-ref ins 2)) (ds (vec-ref ins 1))
+           (hit (and (pairp ds) (null (cdr ds))
+                     (or (equal op "l.cvt.f32.f64") (equal op "l.fadd") (equal op "v.add") (equal op "v.broadcast"))))
+           (x (if (and hit (eq closed 'closed-x64)) (xa-air-f32k-copy-of ins vt blks) nil))
+           (ni (if (and hit (null x)) (xa-air-f32k-lit ins vt blks closed) ins)))
+      (xa-air-f32k-iv iv (fx+ i 1) n vt blks closed (if x (put sm (caar ds) x) sm) (if x (cons (caar ds) ks) ks)
+        (cons ni acc) (or changed (not (eq ni ins)))))))
+
+;; Fold every block against the definitions of the original body, before any substitution.
+(def- xa-air-f32k-blks ((blks vec) (b i64) (nb i64) vt closed sm ks acc changed)
+  (if (fx>= b nb) (list (xa-air-list-to-vec (reverse acc)) sm ks changed)
+    (let* ((blk (vec-ref blks b)) (iv (vec-ref blk 4))
+           (r (xa-air-f32k-iv iv 0 (vec-len iv) vt blks closed sm ks nil nil)) (niv (car r)))
+      (xa-air-f32k-blks blks (fx+ b 1) nb vt closed (cadr r) (nth 2 r)
+        (cons (if niv (xa-air-mk-blk (vec-ref blk 1) (vec-ref blk 2) (vec-ref blk 3) niv (vec-ref blk 5) (vec-ref blk 6)) blk) acc)
+        (or changed (not (null niv)))))))
+
+;;; A fact can name a value at a distance: that of an entry parameter must equal the one in the signature, which no
+;;; substitution visits, and no fact may name a private `nt:` value. Keep each copy which some fact names, or whose
+;;; source is private. Binary32 values have neither a length nor a range, so this costs no real program anything.
+
+;; Add every name inside the trees `stk` to `m`.
+(def- xa-air-f32k-names (stk (m !map)) -> !map
+  (cond ((null stk) m)
+        ((pairp (car stk)) (xa-air-f32k-names (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) m))
+        (t (xa-air-f32k-names (cdr stk) (if (null (car stk)) m (put m (str (car stk)) t))))))
+
+;; Add every name in the facts of the parameters or destinations `ps`.
+(def- xa-air-f32k-pin-ps (ps (m !map)) -> !map
+  (if (null ps) m
+    (let ((fs (xa-air-v-param-facts (car ps)))) (xa-air-f32k-pin-ps (cdr ps) (if (null fs) m (xa-air-f32k-names fs m))))))
+
+;; Add every name in the fact operands among `ops`.
+(def- xa-air-f32k-pin-ops (ops (m !map)) -> !map
+  (if (null ops) m
+    (xa-air-f32k-pin-ops (cdr ops) (if (eq (xa-air-v-op-tag (car ops)) 'imm-fact) (xa-air-f32k-names (cdr (car ops)) m) m))))
+
+;; Add every name in the facts of the instructions `iv[i..n)` and then of the blocks `blks[b..nb)`.
+(def- xa-air-f32k-pins ((iv vec) (i i64) (n i64) (blks vec) (b i64) (nb i64) (m !map)) -> !map
+  (cond ((fx< i n)
+         (let ((ins (vec-ref iv i)))
+           (xa-air-f32k-pins iv (fx+ i 1) n blks b nb
+             (xa-air-f32k-pin-ops (vec-ref ins 3) (xa-air-f32k-names (vec-ref ins 4) (xa-air-f32k-pin-ps (vec-ref ins 1) m))))))
+        ((fx>= b nb) m)
+        (t (let* ((blk (vec-ref blks b)) (niv (vec-ref blk 4)) (tm (vec-ref blk 5))
+                  ((m1 !map) (xa-air-f32k-pin-ps (vec-ref blk 3) m)))
+             (xa-air-f32k-pins niv 0 (vec-len niv) blks (fx+ b 1) nb
+               (if (null tm) m1 (xa-air-f32k-pin-ops (xa-air-term-args tm) m1)))))))
+
+;; Select the erasable copies: `(keys . sources)` without any pinned key or private source.
+(def- xa-air-f32k-keep (ks sm pins nks nsm)
+  (if (null ks) (cons nks nsm)
+    (let* ((k (car ks)) (s (get sm k)) (ok (not (or (has pins k) (string-eq-at s 0 "nt:")))))
+      (xa-air-f32k-keep (cdr ks) sm pins (if ok (cons k nks) nks) (if ok (put nsm k s) nsm)))))
+
+;; Only a native body can profit: x86-64 SysV, or AArch64 without the attribute of any other target.
+(def- xa-air-f32k-native-p (at)
+  (or (xa-air-nf-x64-p at)
+      (and (xa-air-v-has-attr-p at "tgt-a64") (not (xa-air-v-has-attr-p at "tgt-x64-sysv"))
+           (not (xa-air-v-has-attr-p at "tgt-win64")) (not (xa-air-v-has-attr-p at "tgt-wasm")))))
+
+;; Erase binary32 copies in a closed x86-64 program and materialize narrowed constants as literals in any native `-O2`
+;; body. Runs last, so that vectorized loops lose their own quieting sums as well.
+(def xa-air-opt-l-f32k-fn (f closed)
+  (let* ((blks (xa-air-fn-blocks f)) (nb (vec-len blks)) (at (xa-air-fn-attrs f)))
+    (if (not (and (xa-air-f32k-native-p at) (xa-air-f32c-has-cvt-p blks 0 nb) (xa-air-nf-shape-p f))) f
+      (let* ((r (xa-air-f32k-blks blks 0 nb (xa-air-fn-valtbl f) (if (xa-air-nf-x64-p at) closed nil) (map) nil nil nil))
+             (ks (nth 2 r)) (bi (xa-air-fn-blkidx f))
+             (kp (if (null ks) nil
+                   (xa-air-f32k-keep ks (cadr r)
+                     (xa-air-f32k-pins (vec) 0 0 blks 0 nb (xa-air-f32k-pin-ps (xa-air-fn-params f) (map))) nil (map)))))
+        (if (and (null (car kp)) (not (nth 3 r))) f
+          (let* ((sr (xa-air-f32c-resolve-sm (car kp) (cdr kp) (map) (map) (map)))
+                 (b1 (if (fx= (map-len (car sr)) 0) (car r)
+                       (xa-air-opt-apply-subst-blks (xa-air-f32c-drop-blks (car r) 0 nb (cdr sr) nil) 0 nb (car sr) nil))))
+            (xa-air-opt-rebuild-fn-bi f (car (xa-air-opt-dce-with-rpo b1 bi nil)) bi)))))))
+
+;; Apply `xa-air-opt-l-f32k-fn` to a small module in order. Return `orig` itself if no function changes.
+(def- xa-air-f32k-fns (orig fs closed acc changed)
+  (if (null fs) (if changed (reverse acc) orig)
+    (let ((f (xa-air-opt-l-f32k-fn (car fs) closed)))
+      (xa-air-f32k-fns orig (cdr fs) closed (cons f acc) (or changed (not (eq f (car fs))))))))

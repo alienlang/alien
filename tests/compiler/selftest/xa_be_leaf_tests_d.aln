@@ -2399,7 +2399,7 @@
              "(attrs c-abi) (block e () (ret))" "(attrs ffi-lib) (block e () (ret))"
              "(attrs extern) (block e () (ret))" "(block e () (l.call.c (sym ext)) (ret))"
              "(block e () (call.ext.ind (sym fn)) (ret))" "(block e () (h.asm) (ret))"
-             "(block e () (call.ext.raw (sym ext)) (ret))" "(block e () (call.ffi (sym ext)) (ret))"
+             "(block e () (= (flags i64) (call.ext (sym read_mxcsr) (i 0))) (ret))" "(block e () (call.ext.raw (sym ext)) (ret))" "(block e () (call.ffi (sym ext)) (ret))"
              "(block e () (h.call.c (sym ext)) (ret))" "(block e () (l.call.ind (sym ext)) (ret))"
              "(block e () (l.asm) (ret))" "(block e () (h.const (sym rt_ffi_read_f32)) (ret))"
              "(block e () (call.rt (sym rt_b_print) (cap ffi)) (ret))" "(block e () (tailcall.rt (sym rt_dlopen)))"
@@ -2771,13 +2771,319 @@
        (xa-air-nf-st-blk-use "" "(tailcall (sym absent) (blk j (f 1.0)))" nil)
        (xa-air-nf-st-blk-use "" "(tailcall.u (sym absent) (blk j (f 1.0)))" nil)))
 
+;;; Binary32 identities and constants. Every body goes through the last native -O2 pass and is verified afterwards.
+
+;; Build one function over a vector `v`, raw bits `raw` and an unproven f32 `x`, with the attributes `tags`.
+(def- xa-air-f32k-st-fn (ty body tags)
+  (cadr (xa-air-nf-st-tags (xa-air-nf-st-fns (cat "(func test ((v val) (raw i32) (x f32)) -> (" ty ") (attrs loop-opt)
+    (block e ((v val) (raw i32) (x f32)) " body " (ret out)))")) tags)))
+
+;; Without the token only an exact constant may become a literal: the callee, all conversions and the types survive.
+(def xa-air-nf-st-wide-p (input out) -> bool
+  (let ((f (cadr input)) (g (cadr out)))
+    (and (eq (car input) (car out)) (xa-air-nf-st-mod out) (equal (xa-air-fn-rets f) (xa-air-fn-rets g))
+         (fx= (xa-air-opt-st-count-op f "l.cvt.f64.f32") (xa-air-opt-st-count-op g "l.cvt.f64.f32"))
+         (fx= (xa-air-opt-st-count-op f "l.cvt.f32.f64") (xa-air-opt-st-count-op g "l.cvt.f32.f64"))
+         (equal (xa-air-v-val-type "p" (xa-air-fn-valtbl g)) "f64") (has (xa-air-fn-valtbl g) "s"))))
+
+;; Attach every attribute of `tags` to the functions `fs`.
+(def- xa-air-nf-st-tags (fs tags)
+  (if (null tags) fs (xa-air-nf-st-tags (xa-obj-add-fn-attr-fns fs (car tags) nil) (cdr tags))))
+
+;; Count the `op` instructions which are left with the proof token `closed`.
+(def- xa-air-f32k-st-n (ty body tag closed op) -> i64
+  (let ((out (xa-air-opt-l-f32k-fn (xa-air-f32k-st-fn ty body (list tag)) closed)))
+    (if (xa-air-nf-st-mod (list out)) (xa-air-opt-st-count-op out op) -1)))
+
+;; Check `(type op body . count)` rows. Only the exact token may remove anything, and never on another target.
+(def- xa-air-f32k-st-rows (rows) -> bool
+  (if (null rows) t
+    (let* ((r (car rows)) (ty (car r)) (op (nth 1 r)) (b (nth 2 r)) (k (xa-air-opt-st-count-op (xa-air-f32k-st-fn ty b nil) op)))
+      (and (fx= (xa-air-f32k-st-n ty b "tgt-x64-sysv" 'closed-x64 op) (nth 3 r))
+           (fx= (xa-air-f32k-st-n ty b "tgt-x64-sysv" nil op) k) (fx= (xa-air-f32k-st-n ty b "tgt-x64-sysv" t op) k)
+           (fx= (xa-air-f32k-st-n ty b "tgt-a64" nil op) k) (fx= (xa-air-f32k-st-n ty b "tgt-a64" 'closed-x64 op) k)
+           (fx= (xa-air-f32k-st-n ty b "tgt-wasm" 'closed-x64 op) k)
+           (xa-air-f32k-st-rows (cdr rows))))))
+
+;; A sum with -0.0 copies a loaded or computed value, but quiets a bitcast or a parameter. +0.0 also changes -0.0.
+(def- xa-air-f32k-st-copies-p () -> bool
+  (let ((nz "(= (nb f64) (l.bitcast (type f64) (i -9223372036854775808))) (= (nz f32) (l.cvt.f32.f64 nb)) ")
+        (pz "(= (nb f64) (l.bitcast (type f64) (i 0))) (= (nz f32) (l.cvt.f32.f64 nb)) ")
+        (ld "(= (a f32) (l.load (type f32) v (i 11))) ") (bc "(= (a f32) (l.bitcast (type f32) raw)) ")
+        (add "(= (out f32) (l.fadd a nz))") (v8 "(v f32 8)") (v4 "(v f32 4)")
+        (cvt "(= (w f64) (l.cvt.f64.f32 a)) (= (out f32) (l.cvt.f32.f64 w))"))
+    (xa-air-f32k-st-rows
+      (list (list "f32" "l.fadd" (cat nz ld add) 0) (list "f32" "l.fadd" (cat nz ld "(= (out f32) (l.fadd nz a))") 0)
+            (list "f32" "l.fadd" (cat nz "(= (a f32) (l.fmul x x)) " add) 0)
+            (list "f32" "l.fadd" (cat nz bc add) 1) (list "f32" "l.fadd" (cat nz "(= (out f32) (l.fadd x nz))") 1)
+            (list "f32" "l.fadd" (cat pz ld add) 1)
+            (list "f32" "l.fadd" (cat nz bc "(= (b f32) (l.fadd a nz)) (= (c f32) (l.fadd b nz)) (= (out f32) (l.fadd nz c))") 1)
+            (list "f32" "l.fsub" (cat nz ld "(= (out f32) (l.fsub a nz))") 1)
+            (list "f32" "l.cvt.f64.f32" (cat ld cvt) 0) (list "f32" "l.cvt.f64.f32" (cat bc cvt) 1)
+            (list v8 "v.add" (cat nz "(= (a (v f32 8)) (v.load (type (v f32 8)) v (i 11))) (= (s (v f32 8)) (v.broadcast nz))
+              (= (out (v f32 8)) (v.add s a))") 0)
+            (list v4 "v.add" (cat nz ld "(= (b (v f32 4)) (v.broadcast a)) (= (s (v f32 4)) (v.broadcast (type (v f32 4)) nz))
+              (= (out (v f32 4)) (v.add b s))") 0)
+            (list v4 "v.add" (cat nz bc "(= (b (v f32 4)) (v.broadcast a)) (= (s (v f32 4)) (v.broadcast nz))
+              (= (out (v f32 4)) (v.add b s))") 1)))))
+
+;; Narrow the constant `bits`: return its binary32 bits when it became a literal, or nil when the conversion stayed.
+(def- xa-air-f32k-st-const (bits tag closed)
+  (let* ((f (xa-air-f32k-st-fn "f32" (cat "(= (z f64) (l.bitcast (type f64) (i " bits "))) (= (out f32) (l.cvt.f32.f64 z))") (list tag)))
+         (out (xa-air-opt-l-f32k-fn f closed)) (iv (vec-ref (vec-ref (xa-air-fn-blocks out) 0) 4))
+         (a (car (vec-ref (vec-ref iv (- (vec-len iv) 1)) 3))))
+    (if (and (xa-air-nf-st-mod (list out)) (eq (car a) 'imm-f)) (xa-be-x64-f64-to-f32-bits (xa-be-a64-imm-f-bits (cadr a))) nil)))
+
+;; Check `(f64-bits f32-bits exact)` rows. Rounding, overflow and underflow raise flags, so they need the token.
+(def- xa-air-f32k-st-consts (rows) -> bool
+  (if (null rows) t
+    (let* ((r (car rows)) (b (car r)) (w (nth 1 r)) (o (if (nth 2 r) w nil)))
+      (and (equal (xa-air-f32k-st-const b "tgt-x64-sysv" 'closed-x64) w) (equal (xa-air-f32k-st-const b "tgt-x64-sysv" nil) o)
+           (equal (xa-air-f32k-st-const b "tgt-a64" nil) o) (equal (xa-air-f32k-st-const b "tgt-a64" 'closed-x64) o)
+           (null (xa-air-f32k-st-const b "tgt-wasm" 'closed-x64))
+           (xa-air-f32k-st-consts (cdr rows))))))
+
+;; Only `(l.bitcast (type f64) (i K))` is a constant, and no body is native which also has the tag of another target.
+(def- xa-air-f32k-st-shapes-p () -> bool
+  (let ((bits (lambda (def) (let ((f (xa-air-f32k-st-fn "f32" (cat def " (= (out f32) (l.cvt.f32.f64 z))") '("tgt-x64-sysv"))))
+                              (eq f (xa-air-opt-l-f32k-fn f 'closed-x64)))))
+        (tags (lambda (ts) (let ((f (xa-air-f32k-st-fn "f32" "(= (z f64) (l.bitcast (type f64) (i 0))) (= (out f32) (l.cvt.f32.f64 z))" ts)))
+                             (eq f (xa-air-opt-l-f32k-fn f 'closed-x64))))))
+    (and (not (funcall bits "(= (z f64) (l.bitcast (type f64) (i 0)))")) (funcall bits "(= (z f64) (l.bitcast x (i 0)))")
+         (funcall bits "(= (z f64) (l.bitcast (type i64) (i 0)))") (funcall bits "(= (z f64) (l.bitcast (type f64) (i 0) (i 0)))")
+         (funcall bits "(= (z f64) (l.bitcast (type f64)))") (funcall bits "(= (z f64) (l.bitcast (type f64) x))")
+         (not (funcall tags '("tgt-a64"))) (funcall tags '("tgt-a64" "tgt-wasm")) (funcall tags '("tgt-a64" "tgt-win64"))
+         (funcall tags '("tgt-a64" "tgt-x64-sysv")))))
+
+;; Build a body which sums the loaded value `a` with -0.0, given facts `pf` of the parameter `n` and `df` of the sum.
+(def- xa-air-f32k-st-fact-fn (pf a df body)
+  (let* ((p (cat "((v val) (n i64" pf "))"))
+         (f (cadr (xa-obj-add-fn-attr-fns (xa-air-nf-st-fns (cat "(func test " p " -> (f32) (attrs loop-opt) (block e " p "
+              (= (nb f64) (l.bitcast (type f64) (i -9223372036854775808))) (= (nz f32) (l.cvt.f32.f64 nb))
+              (= (" a " f32) (l.load (type f32) v (i 11))) (= (c f32) (l.fadd " a " nz)) " body "))")) "tgt-x64-sysv" nil)))
+         (bs (xa-air-fn-blocks f)) (b (vec-ref bs 0)) (iv (vec-ref b 4)))
+    ;; The text form has no facts on a destination.
+    (if (null df) f
+      (xa-air-uiv-set-nth f 6 (vec-set bs 0 (vec-set b 4 (vec-set iv 3 (vec-set (vec-ref iv 3) 1 (list (list "c" "f32" df)))))) nil))))
+
+;; Return `(sums signature-facts entry-facts)` of such a body after the pass.
+(def- xa-air-f32k-st-fact (pf a df body)
+  (let ((f (xa-air-opt-l-f32k-fn (xa-air-f32k-st-fact-fn pf a df body) 'closed-x64)))
+    (list (xa-air-opt-st-count-op f "l.fadd") (xa-air-v-param-facts (cadr (xa-air-fn-params f)))
+      (xa-air-v-param-facts (cadr (vec-ref (vec-ref (xa-air-fn-blocks f) 0) 3))))))
+
+;; True when some instruction in `iv[i..n)` defines the SSA name `nm`.
+(def- xa-air-f32k-st-has-def-p ((iv vec) (i i64) (n i64) (nm str)) -> bool
+  (cond ((fx>= i n) nil)
+        ((let ((ds (vec-ref (vec-ref iv i) 1))) (and (pairp ds) (equal (caar ds) nm))) t)
+        (t (xa-air-f32k-st-has-def-p iv (fx+ i 1) n nm))))
+
+;; Build a closed x86-64 test body starting with `nb = bitcast(-0.0)`, `nz = narrow(nb)`, `a = load(v, 11)`, and `body`.
+(def- xa-air-f32k-st-raw-fn (body)
+  (cadr (xa-obj-add-fn-attr-fns (xa-air-nf-st-fns (cat "(func test ((v val) (n i64)) -> (f32) (attrs loop-opt)
+    (block e ((v val) (n i64)) (= (nb f64) (l.bitcast (type f64) (i -9223372036854775808)))
+      (= (nz f32) (l.cvt.f32.f64 nb)) (= (a f32) (l.load (type f32) v (i 11))) " body "))")) "tgt-x64-sysv" nil)))
+
+;; Replace instruction `idx`'s destination list in block 0 of `f` and rebuild `f`'s metadata.
+(def- xa-air-f32k-st-set-dsts (f (idx i64) dsts)
+  (let* ((bs (xa-air-fn-blocks f)) (b0 (vec-ref bs 0)) (iv (vec-ref b0 4)))
+    (xa-air-opt-rebuild-fn f (vec-set bs 0 (vec-set b0 4 (vec-set iv idx (vec-set (vec-ref iv idx) 1 dsts)))))))
+
+;; Append an unreachable block to `f` so `xa-air-opt-dce-with-rpo` exercises the fallback use-count DCE path.
+(def- xa-air-f32k-st-add-dead (f)
+  (xa-air-opt-rebuild-fn f (vec (vec-ref (xa-air-fn-blocks f) 0)
+    (xa-air-mk-blk 1 "dead" nil (vec) (xa-air-mk-term "unreachable" nil nil nil) nil))))
+
+;; Verify `xa-air-opt-l-f32k-fn` keeps `want-adds` `l.fadd`s and `peer` in blocks+valtbl while removing dead `nb`.
+(def- xa-air-f32k-st-pin-ok-p (f tok (want-adds i64) (peer str)) -> bool
+  (let* ((o (xa-air-opt-l-f32k-fn f tok)) (iv (vec-ref (vec-ref (xa-air-fn-blocks o) 0) 4))
+         (n (vec-len iv)) (vt (xa-air-fn-valtbl o)))
+    (and (fx= (xa-air-opt-st-count-op o "l.fadd") want-adds)
+         (xa-air-f32k-st-has-def-p iv 0 n peer) (has vt peer)
+         (not (xa-air-f32k-st-has-def-p iv 0 n "nb")) (not (has vt "nb")))))
+
+;; Verify dead instruction `d` carrying destination facts on `l_dead` drops both `d` and `l_dead` cleanly under DCE.
+(def- xa-air-f32k-st-dead-ok-p (f) -> bool
+  (let* ((o (xa-air-opt-l-f32k-fn f 'closed-x64)) (iv (vec-ref (vec-ref (xa-air-fn-blocks o) 0) 4))
+         (n (vec-len iv)) (vt (xa-air-fn-valtbl o)))
+    (and (fx= (xa-air-opt-st-count-op o "l.fadd") 1)
+         (xa-air-f32k-st-has-def-p iv 0 n "k") (has vt "k")
+         (not (xa-air-f32k-st-has-def-p iv 0 n "d")) (not (has vt "d"))
+         (not (xa-air-f32k-st-has-def-p iv 0 n "l_dead")) (not (has vt "l_dead"))
+         (not (xa-air-f32k-st-has-def-p iv 0 n "nb")) (not (has vt "nb")))))
+
+;; Destination-fact pins (`len-of`, `len-lin`, forward-referenced `l_1`, multi-dst `dst>0`, dead-peer cleanup) and
+;; terminator `imm-fact` pins must behave identically on both fast and fallback DCE when `nz` folding triggers DCE.
+(def- xa-air-f32k-st-dce-pin-p () -> bool
+  (let* ((df '(("len-of" "c"))) (dl '(("len-lin" 1 (2 "c")))) (dl1 '(("len-of" "l_1")))
+         (base (xa-air-f32k-st-fact-fn "" "a" nil "(= (k f32) (l.fadd a a)) (ret k)"))
+         (f-dst (xa-air-f32k-st-set-dsts base 4 (list (list "k" "f32" df))))
+         (f-lin (xa-air-f32k-st-set-dsts base 4 (list (list "k" "f32" dl))))
+         (od (xa-air-opt-l-f32k-fn f-dst 'closed-x64))
+         (od-iv (vec-ref (vec-ref (xa-air-fn-blocks od) 0) 4))
+         (od-k (vec-ref od-iv (fx- (vec-len od-iv) 1)))
+         (f-term (xa-air-f32k-st-fact-fn "" "a" nil "(trap (sym bounds) (fact (len-of c)))"))
+         (ot (xa-air-opt-l-f32k-fn f-term 'closed-x64))
+         (ot-b0 (vec-ref (xa-air-fn-blocks ot) 0))
+         (f-fwd (xa-air-f32k-st-set-dsts
+                  (xa-air-f32k-st-raw-fn "(= (k f32) (l.fadd a a)) (= (l_1 f32) (l.fadd a nz)) (ret k)")
+                  3 (list (list "k" "f32" dl1))))
+         (mdsts (list (list "k0" "f32") (list "k1" "f32" dl1)))
+         (f-m1 (xa-air-f32k-st-set-dsts
+                 (xa-air-f32k-st-raw-fn "(= (l_1 f32) (l.fadd a nz)) (= (k1 f32) (l.fadd a a)) (ret k1)") 4 mdsts))
+         (f-m0 (xa-air-f32k-st-set-dsts
+                 (xa-air-f32k-st-raw-fn "(= (l_1 f32) (l.fadd a nz)) (= (k0 f32) (l.fadd a a)) (ret k0)") 4 mdsts))
+         (f-dead (xa-air-f32k-st-set-dsts
+                   (xa-air-f32k-st-raw-fn "(= (l_dead f32) (l.fadd a a)) (= (d f32) (l.fadd a a)) (= (k f32) (l.fadd a a)) (ret k)")
+                   4 (list (list "d" "f32" '(("len-of" "l_dead") ("len-lin" 1 (2 "l_dead"))))))))
+    (and (xa-air-f32k-st-pin-ok-p f-dst 'closed-x64 2 "c")
+         (xa-air-f32k-st-pin-ok-p (xa-air-f32k-st-add-dead f-dst) 'closed-x64 2 "c")
+         (equal (xa-air-v-param-facts (car (vec-ref od-k 1))) df)
+         (xa-air-f32k-st-pin-ok-p f-lin 'closed-x64 2 "c")
+         (xa-air-f32k-st-pin-ok-p (xa-air-f32k-st-add-dead f-lin) 'closed-x64 2 "c")
+         (xa-air-f32k-st-pin-ok-p f-term 'closed-x64 1 "c")
+         (xa-air-f32k-st-pin-ok-p (xa-air-f32k-st-add-dead f-term) 'closed-x64 1 "c")
+         (equal (xa-air-term-args (xa-air-blk-term ot-b0)) '((imm-sym "bounds") (imm-fact ("len-of" "c"))))
+         (xa-air-f32k-st-pin-ok-p f-fwd 'closed-x64 2 "l_1")
+         (xa-air-f32k-st-pin-ok-p f-fwd nil 2 "l_1")
+         (xa-air-f32k-st-pin-ok-p (xa-air-f32k-st-add-dead f-fwd) 'closed-x64 2 "l_1")
+         (xa-air-f32k-st-pin-ok-p f-m1 'closed-x64 2 "l_1")
+         (xa-air-f32k-st-pin-ok-p (xa-air-f32k-st-add-dead f-m1) 'closed-x64 2 "l_1")
+         (xa-air-f32k-st-pin-ok-p f-m0 'closed-x64 2 "l_1")
+         (xa-air-f32k-st-pin-ok-p (xa-air-f32k-st-add-dead f-m0) 'closed-x64 2 "l_1")
+         (xa-air-f32k-st-dead-ok-p f-dead)
+         (xa-air-f32k-st-dead-ok-p (xa-air-f32k-st-add-dead f-dead)))))
+
+;; Erase a copy which no fact mentions. Keep one named in a signature, block, instruction or operand fact, one with a
+;; fact of its own, and one of a private `nt:` value: no substitution may reach a fact.
+(def- xa-air-f32k-st-facts-p () -> bool
+  (let ((r "(ret c)") (len '(("len-of" "c"))) (rng '(("range" 0 9))))
+    (and (equal (xa-air-f32k-st-fact "" "a" nil r) '(0 nil nil)) (equal (xa-air-f32k-st-fact " ((range 0 9))" "a" nil r) (list 0 rng rng))
+         (equal (xa-air-f32k-st-fact " ((len-of c))" "a" nil r) (list 1 len len))
+         (equal (xa-air-f32k-st-fact " ((len-of c))" "nt:a" nil r) (list 1 len len))
+         (equal (xa-air-f32k-st-fact " ((len-lin 1 (2 c)))" "a" nil r) '(1 (("len-lin" 1 (2 "c"))) (("len-lin" 1 (2 "c")))))
+         (equal (xa-air-f32k-st-fact "" "nt:a" nil r) '(1 nil nil)) (equal (xa-air-f32k-st-fact "" "a" rng r) '(1 nil nil))
+         (equal (xa-air-f32k-st-fact "" "a" nil "(= (k i64) (l.add n (i 1)) (facts (len-of c))) (ret c)") '(1 nil nil))
+         (equal (xa-air-f32k-st-fact "" "a" nil "(= (k val) (h.refine v (len-of c))) (ret c)") '(1 nil nil))
+         (equal (xa-air-f32k-st-fact "" "a" nil "(jump (j n))) (block j ((k i64 ((len-of c)))) (ret c)") '(1 nil nil))
+         (xa-air-f32k-st-dce-pin-p))))
+
+;;; The scan itself must refuse a module that could put raw bits into binary32 memory: only then is a load quiet.
+
+;; Check that each body in `rows` alone changes the token of the closed module `base` to `want`.
+(def- xa-air-f32k-st-scan (base rows want) -> bool
+  (if (null rows) t
+    (let ((fs (xa-obj-add-fn-attr-fns (cdr (xa-air-nf-st-fns (cat "(func other ((v val) (p ptr) (x f32) (y i32) (w (v f32 8)))
+            -> () (attrs loop-opt) (block e ((v val) (p ptr) (x f32) (y i32) (w (v f32 8))) " (car rows) " (ret)))"))) "tgt-x64-sysv" nil)))
+      (and (eq (xa-air-nf-st-closed (append base fs)) want) (xa-air-f32k-st-scan base (cdr rows) want)))))
+
+;; Store the bits of a signaling NaN, load them as binary32, and return the bits of their sum with -0.0. The scan denies
+;; the token, so the sum stays. The same body with a forged token shows that nothing else would have kept it.
+(def- xa-air-f32k-st-raw-p () -> bool
+  (let* ((fs (xa-air-nf-st-fns "(func test ((v val)) -> (i32) (attrs loop-opt) (block e ((v val))
+            (= (k i32) (l.trunc (type i32) (i 2139095041))) (l.store (type i32) v (i 11) k) (= (a f32) (l.load (type f32) v (i 11)))
+            (= (nb f64) (l.bitcast (type f64) (i -9223372036854775808))) (= (nz f32) (l.cvt.f32.f64 nb))
+            (= (b f32) (l.fadd a nz)) (= (out i32) (l.bitcast (type i32) b)) (ret out)))"))
+         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil)) (f (cadr input)) (base (list (car input)))
+         (token (xa-air-nf-st-closed input)) (cm (xa-cmod-set-o2 (xa-cmod-new) t)) (m (xa-air-nf-st-mod input))
+         (cw (xa-air-ptw-cw-mk-ctx cm m "test" nil nil t)))
+    (and (null token) (vecp cw) (null (vec-ref cw 6)) (eq (xa-air-nf-st-closed base) 'closed-x64)
+         (fx= (xa-air-opt-st-count-op (xa-air-opt-l-f32k-fn f token) "l.fadd") 1)
+         (fx= (xa-air-opt-st-count-op (cadr (xa-air-opt-narrow-f32 input (map) cw)) "l.fadd") 1)
+         (fx= (xa-air-opt-st-count-op (xa-air-opt-l-f32k-fn f 'closed-x64) "l.fadd") 0)
+         (xa-air-f32k-st-scan base '("(= (a val) (l.load (type val) v (i 3)))" "(= (a i64) (l.load (type i64) v (i 3)))"
+           "(= (a val) (call.rt (sym rt_fbip_f32_vec_set) v v v))" "(= (a f32) (l.fadd x x))") 'closed-x64)
+         (xa-air-f32k-st-scan base '("(l.store (type i32) v (i 11) y)" "(l.store (type f32) v (i 11) x)" "(l.store (type val) v (i 3) v)"
+           "(l.storex (type i32) v (i 0) (i 4) (i 11) y)" "(v.store (type (v f32 8)) v (i 11) w)"
+           "(= (a f32) (l.load (type f32) v (i 11)))" "(= (a i32) (l.load (type i32) v (i 11)))" "(= (a f64) (l.load (type f64) v (i 3)))"
+           "(= (a f32) (l.loadx (type f32) v (i 0) (i 4) (i 11)))" "(= (a (v f32 8)) (v.load (type (v f32 8)) v (i 11)))"
+           "(= (a f32) (l.bitcast (type f32) y))" "(= (a i32) (l.bitcast (type i32) x))" "(= (a f64) (l.bitcast (type f64) (i 0)))"
+           "(= (a ptr) (l.alloc (i 24) (i 6152)))" "(= (a val) (l.tag p (i 5)))" "(= (a ptr) (l.i64.to.ptr (i 8)))"
+           "(= (a val) (call.rt (sym rt_b_bytes_to_f32_vec) v v v))" "(= (a val) (call.rt (sym rt_b_fd_mmap_read_f32_vec) v v v))"
+           "(= (a val) (call.rt (sym rt_b_bytes_f32_at) v v))") nil))))
+
+;; Print the token which the scan grants to the AIR-H module in the first argument, compiled for standalone x86-64.
+(def xa-air-nf-st-closed-cli () (!io !fs-rw)
+  (let* ((pr (xa-air-parse-str (read-file (car (xa-obj-cli-after-dd (sys-argv)))))) (fs (if (car pr) (xa-air-mod-funcs (cdr pr)) nil)))
+    (str (xa-air-nf-st-closed (xa-obj-add-fn-attr-fns (xa-obj-add-fn-attr-fns fs "loop-opt" nil) "tgt-x64-sysv" nil)))))
+
+;; Splat a narrowed 1.0: only a 256-bit splat has a literal form. Return the tag of its scalar operand.
+(def- xa-air-f32k-st-splat (ty)
+  (let* ((f (xa-air-f32k-st-fn ty (cat "(= (z f64) (l.bitcast (type f64) (i 4607182418800017408))) (= (k f32) (l.cvt.f32.f64 z))
+              (= (out " ty ") (v.broadcast k))") '("tgt-x64-sysv")))
+         (out (xa-air-opt-l-f32k-fn f nil)) (iv (vec-ref (vec-ref (xa-air-fn-blocks out) 0) 4)))
+    (if (xa-air-nf-st-mod (list out)) (car (xa-air-nf-st-last (vec-ref (vec-ref iv (- (vec-len iv) 1)) 3))) nil)))
+
+;; Return the last element of a nonempty list.
+(def- xa-air-nf-st-last (xs) (if (null (cdr xs)) (car xs) (xa-air-nf-st-last (cdr xs))))
+
+;; Cover copies, constants at every rounding boundary, both NaN kinds, splats, and the profiles which must not change.
+(def xa-air-f32k-st-ok-p () -> bool
+  (let* ((body "(= (z f64) (l.bitcast (type f64) (i 0))) (= (out f32) (l.cvt.f32.f64 z))")
+         (size (xa-air-f32k-st-fn "f32" body '("tgt-x64-sysv" "opt-size"))) (bare (xa-air-f32k-st-fn "f32" body nil))
+         (win (xa-air-f32k-st-fn "f32" body '("tgt-win64"))) (wc (xa-air-f32k-st-fn "f32" body '("tgt-wasm" "wasm-compact"))))
+    (and (xa-air-f32k-st-copies-p)
+         (xa-air-f32k-st-consts
+           '(("0" 0 t) ("-9223372036854775808" 2147483648 t) ("4607182418800017408" 1065353216 t)
+             ("4591870180066957722" 1036831949 nil) ("4607182419068452864" 1065353216 nil) ("4607182419605323776" 1065353218 nil)
+             ("9218868437227405312" 2139095040 t) ("-4503599627370496" 4286578688 t) ("5183643170566569984" 2139095039 t)
+             ("9094988921128908188" 2139095040 nil) ("4039728865751334912" 8388608 t) ("4035225266123964416" 4194304 nil)
+             ("9221120237041090560" nil nil) ("9218868437227405313" nil nil) ("-4503599627370495" nil nil)
+             ("9223372036854775808" 2147483648 t) ("18442240474082181120" 4286578688 t) ("18442240474082181121" nil nil)
+             ("18446744073709551616" nil nil) ("36893488147419103232" nil nil) ("-9223372036854775809" nil nil)
+             ("-18446744073709551617" nil nil) ("-36893488147419103232" nil nil)))
+         (xa-air-f32k-st-shapes-p) (xa-air-f32k-st-facts-p) (xa-air-f32k-st-raw-p)
+         (eq (xa-air-f32k-st-splat "(v f32 8)") 'imm-f) (eq (xa-air-f32k-st-splat "(v f32 4)") 'var)
+         (eq size (xa-air-opt-l-f32k-fn size 'closed-x64)) (eq bare (xa-air-opt-l-f32k-fn bare 'closed-x64))
+         (eq win (xa-air-opt-l-f32k-fn win 'closed-x64)) (eq wc (xa-air-opt-l-f32k-fn wc 'closed-x64)))))
+
+;;; Far constant offsets inside a loop whose bounds checks the dispatch has proved.
+
+;; Fold the element offsets `k1` and `k2` of a loop body which checks `x` and, with `op`, `x + k2`, given the proven
+;; check names `cks`. Return both folded offsets, or nil for an unfolded index. Size profiles pass `o2-p` as nil.
+(def- xa-air-opt-st-cks-at (k1 k2 op cks o2-p)
+  (let* ((pr (xa-air-parse-str (cat "(air-module cks (func f ((n i64) (len i64)) -> (i64) (attrs loop-opt)
+            (block e ((n i64) (len i64)) (jump (h (i 0))))
+            (block h ((x i64)) (attrs loop-header) (= (g b1) (l.lt x n)) (br g b d))
+            (block b () (= (i0 i64) (l.sar x (i 3))) (= (c0 b1) (l.ult i0 len))
+              (= (x1 i64) (l.add x (i " (str (* 8 k1)) "))) (= (i1 i64) (l.sar x1 (i 3))) (= (c1 b1) (l.ult i1 len))
+              (= (x2 i64) (l.add x (i " (str (* 8 k2)) "))) (= (i2 i64) (l.sar x2 (i 3))) (= (c2 b1) (" op " i2 len))
+              (= (y i64) (l.add x (i 8))) (jump (h y)))
+            (block d () (ret x))))")))
+         (f (car (xa-air-mod-funcs (cdr pr)))) (bs (xa-air-fn-blocks f)) (vm (put (put (put (map) "i0" "i0") "i1" "i1") "i2" "i2"))
+         (loop (list (vec-ref bs 1) (vec-ref bs 2)))
+         (out (xa-air-opt-loop-fold-cks-sar loop "h" "b" cks vm (xa-air-opt-loop-fcx f) o2-p))
+         (iv (vec-ref (cadr out) 4)))
+    (list (eq out loop) (xa-air-opt-st-cks-k (vec-ref iv 3)) (xa-air-opt-st-cks-k (vec-ref iv 6)))))
+
+;; Fold at `-O2`.
+(def- xa-air-opt-st-cks (k1 k2 op cks) (xa-air-opt-st-cks-at k1 k2 op cks t))
+
+;; Return the constant K of an index folded to `(l.add i0 K)`, or nil.
+(def- xa-air-opt-st-cks-k (ins)
+  (let ((as (vec-ref ins 3)))
+    (if (and (equal (str (vec-ref ins 2)) "l.add") (equal (car as) '(var "i0"))) (cadr (cadr as)) nil)))
+
+;; Two proven checks bound every offset between them, up to a displacement of 2^30 bytes. An offset outside of them can
+;; wrap around, as can all offsets if just one check, or a comparison other than `l.ult`, was proved.
+(def xa-air-opt-st-cks-ok-p () -> bool
+  (let ((both '((2 "c0" (var "len") nil) (2 "c2" (var "len") nil))) (one '((2 "c0" (var "len") nil))) (lt "l.ult")
+        (tagged '((2 "c0" (var "len") (nil x t)) (2 "c2" (var "len") (nil x t)))))
+    (and (equal (xa-air-opt-st-cks 1 5200 lt both) '(nil 1 5200)) (equal (xa-air-opt-st-cks 4097 134217728 lt both) '(nil 4097 134217728))
+         (equal (xa-air-opt-st-cks 1 134217729 lt both) '(t nil nil))
+         (equal (xa-air-opt-st-cks 5201 5200 lt both) '(nil nil 5200)) (equal (xa-air-opt-st-cks -1 5200 lt both) '(nil nil 5200))
+         (equal (xa-air-opt-st-cks 1 5200 lt one) '(t nil nil)) (equal (xa-air-opt-st-cks 1 5200 "l.ne" both) '(t nil nil))
+         (equal (xa-air-opt-st-cks-at 1 4096 lt tagged nil) '(nil 1 4096)) (equal (xa-air-opt-st-cks-at 1 4097 lt tagged nil) '(t nil nil))
+         (equal (xa-air-opt-st-cks-at 1 4096 lt both nil) '(t nil nil)))))
+
 ;; Emit verified AIR for the native parity suite. Refuse a vacuous test where the call stayed wide.
 (def xa-air-nf-st-emit-cli () (!io !fs-rw)
+  ;; The fixtures observe raw bits with bitcasts, which the scan refuses. Test only the transform itself here.
   (let* ((args (xa-obj-cli-after-dd (sys-argv)))
          (fs (xa-air-nf-st-fns (read-file (car args))))
          (input (xa-obj-add-fn-attr-fns fs (nth 2 args) nil))
          (ref (nth 3 args))
-         (out (xa-air-opt-narrow-f32-mod input (map) nil (xa-air-nf-st-closed input))))
+         (out (xa-air-opt-narrow-f32-mod input (map) nil 'closed-x64)))
     (if (and (xa-air-nf-st-mod input) (equal (xa-air-fn-rets (car out)) '("f32"))
              (equal (cadr (car (xa-air-fn-params (car out)))) "f32"))
       ;; The standalone ELF stubs have no stack-error runtime. Add noguard only after the ABI proof.

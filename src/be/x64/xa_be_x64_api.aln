@@ -1453,7 +1453,7 @@
            (if (or isr-p (xa-cmod-sandbox-p (cdr fx-res)) (xa-air-v-has-attr-p fattrs "ffi-export") rt-p)
              ir-clean0
              (let* ((no-eh (not has-eh))
-                    (o2-reloc (if (and no-eh (xa-cmod-o2-p cmod1) (not leaf-cabi-p)) 'o2 no-eh))
+                    (o2-reloc (xa-be-x64-o2-reloc-tok cmod1 no-eh sz-p leaf-cabi-p))
                     (rets (xa-air-fn-rets air-l-fn))
                     (sr0 (and (not mv-ret-p) (fx<= (xa-list-len rets) 1)
                               (or (xa-air-v-has-attr-p fattrs "sv-nomv") (not (null (xa-be-leaf-ctx-of data-map))))))
@@ -1957,9 +1957,9 @@
 
 ;; Cached fast-path entry of `xa-be-x64-pp-hoist-bt-mask-ex` reusing R2 scan metadata `sc0` and `bk0`.
 ;; Precondition: caller already verified `(not (xa-be-x64-lv-has-lcall-p ir nil nil))` (no local-label `op 9` calls).
-(def xa-be-x64-pp-hoist-bt-mask-cached (ir no-mv-ret-p reloc-ok-p sc0 bk0)
-  (let* ((fl0 (if (null sc0) -1 (nth 4 sc0)))
-         (ir0 (if (and (not (null sc0)) (fx= (fxand fl0 8) 0)) ir (xa-be-x64-pp-inv-br-rw ir nil)))
+(def xa-be-x64-pp-hoist-bt-mask-cached (ir no-mv-ret-p rl-tok sc0 bk0)
+  (let* ((fl0 (if (null sc0) -1 (nth 4 sc0))) (reloc-ok-p (if (eq rl-tok 'o2-strict) 'o2 rl-tok))
+         (ir0 (if (and (not (null sc0)) (fx= (fxand fl0 8) 0)) ir (xa-be-x64-pp-inv-br-rw ir (eq rl-tok 'o2-strict))))
          (sc1 (if (eq ir0 ir) sc0 nil))
          (fl1 (if (null sc1) -1 (nth 4 sc1)))
          (hbm (if (if (not (null sc1)) (fx= (fxand fl1 4) 0) (not (xa-be-x64-pp-hbm-has-bt-p ir0))) (cons ir0 nil)
@@ -2322,26 +2322,6 @@
            (xa-be-x64-pp-cp-rw-win b a (cdr xs) (fx- k 1) (cons (list 136 (nth 1 ins) (nth 2 ins) a) acc) t)
            (xa-be-x64-pp-cp-rw-win b a (cdr xs) (fx- k 1) (cons ins acc) chg)))
         (t (cons chg (xa-rev-prepend acc xs)))))))
-
-;; True when `lbl` appears in the leading run of `(0 Lx)` labels of `xs` (never crosses `(51)`/`(191)` align NOPs).
-(def- xa-be-x64-pp-inv-lead-lbl-p (xs lbl) -> bool
-  (if (null xs) nil
-    (let ((op (car (car xs))))
-      (if (fx= op 0) (if (equal (nth 1 (car xs)) lbl) t (xa-be-x64-pp-inv-lead-lbl-p (cdr xs) lbl)) nil))))
-
-;; Invert conditional-over-unconditional jump `(5|6 cc L1) (7|8 L2) (0 Lx)* (0 L1)` -> `(5 inv(cc) L2) ...`
-;; for local targets `L2`; returns `orig` unchanged (zero allocations) when no site matches.
-(def- xa-be-x64-pp-inv-br-rw (xs acc) (xa-be-x64-pp-inv-br-loop xs xs acc nil))
-
-;; Tail-recursive worker for `xa-be-x64-pp-inv-br-rw`; returns `orig` untouched when `chg` stays nil.
-(def- xa-be-x64-pp-inv-br-loop (orig xs acc chg)
-  (if (null xs) (if chg (reverse acc) orig)
-    (let* ((i0 (car xs)) (r1 (cdr xs)) (o0 (car i0)))
-      (if (and (or (fx= o0 5) (fx= o0 6)) (xa-be-x64-invertible-cc-p (nth 1 i0)) (pairp r1)
-               (or (fx= (car (car r1)) 7) (fx= (car (car r1)) 8)) (xa-be-x64-peep-local-lbl-p (nth 1 (car r1)))
-               (not (equal (nth 2 i0) (nth 1 (car r1)))) (xa-be-x64-pp-inv-lead-lbl-p (cdr r1) (nth 2 i0)))
-        (xa-be-x64-pp-inv-br-loop orig (cdr r1) (cons (list 5 (xa-be-x64-invert-cc (nth 1 i0)) (nth 1 (car r1))) acc) t)
-        (xa-be-x64-pp-inv-br-loop orig r1 (cons i0 acc) chg)))))
 
 ;; Pick a caller-saved scratch register dead at `xs` (all rewritten sites kill `tr` before reading it, preserving `live_in`).
 (def- xa-be-x64-pp-pick-dead-cs (cands (forb-m i64) xs lt-m no-mv-ret-p lv-ctx) -> i64

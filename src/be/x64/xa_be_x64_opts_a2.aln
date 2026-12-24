@@ -1135,8 +1135,10 @@
          (let ((lbl (nth 2 ins)))
            (xa-be-x64-collect-ref-lbls (cdr xs) (if (xa-be-x64-peep-local-lbl-p lbl) (put m lbl t) m))))
         ((7 8 9 17 47)
-         (let ((lbl (cadr ins)))
-           (xa-be-x64-collect-ref-lbls (cdr xs) (if (xa-be-x64-peep-local-lbl-p lbl) (put m lbl t) m))))
+         ;; Only `(47 L base)` names a second label. Its other modes are symbols.
+         (let* ((lbl (cadr ins)) (b (if (and (fx= op 47) (pairp (cddr ins))) (nth 2 ins) nil))
+                ((m1 !map) (if (xa-be-x64-peep-local-lbl-p lbl) (put m lbl t) m)))
+           (xa-be-x64-collect-ref-lbls (cdr xs) (if (xa-be-x64-peep-local-lbl-p b) (put m1 b t) m1))))
         (else (xa-be-x64-collect-ref-lbls (cdr xs) m))))))
 
 ;; Collect the labels targeted by an unconditional `(7 L)` into map `m`.

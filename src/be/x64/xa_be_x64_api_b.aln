@@ -2923,3 +2923,29 @@
         ((fx= op 6) (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons (list 5 (nth 1 ins) (nth 2 ins)) acc) stubs))
         ((fx= op 8) (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons (list 7 (nth 1 ins)) acc) stubs))
         (t (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons ins acc) stubs))))))
+;; True when `lbl` appears in the leading run of `(0 Lx)` labels of `xs` (never crosses `(51)`/`(191)` align NOPs).
+(def- xa-be-x64-pp-inv-lead-lbl-p (xs lbl) -> bool
+  (cond ((or (null xs) (not (fx= (car (car xs)) 0))) nil)
+        ((equal (nth 1 (car xs)) lbl) t)
+        (t (xa-be-x64-pp-inv-lead-lbl-p (cdr xs) lbl))))
+;; Relocation token of the final MIR passes: `no-eh` itself, `'o2` for size-optimized code, or `'o2-strict` for `-O2`.
+(def xa-be-x64-o2-reloc-tok (cmod no-eh sz-p leaf-p)
+  (cond ((or (not no-eh) leaf-p (not (xa-cmod-o2-p cmod))) no-eh)
+        ((and (not sz-p) (xa-cmod-o2-strict-p cmod)) 'o2-strict) (t 'o2)))
+;; Invert `(5|6 cc L1) [(0 Lu)] (7|8 L2) (0 Lx)* (0 L1)` to `(5 inv(cc) L2) ...` for a local `L2`, or return `xs` itself.
+;; Only strict `-O2` (`o2-p`) crosses an unreferenced label `Lu`, left by a split guard and kept for debug records.
+(def xa-be-x64-pp-inv-br-rw (xs o2-p) (xa-be-x64-pp-inv-br-loop xs xs o2-p nil nil nil))
+;; Tail-recursive worker for `xa-be-x64-pp-inv-br-rw`; `ref-m` stays nil until a site first needs the referenced labels.
+(def- xa-be-x64-pp-inv-br-loop (orig xs o2-p ref-m acc chg)
+  (if (null xs) (if chg (reverse acc) orig)
+    (let* ((i0 (car xs)) (r1 (cdr xs)) (jcc (or (fx= (car i0) 5) (fx= (car i0) 6)))
+           (lb (and o2-p jcc (pairp r1) (fx= (car (car r1)) 0) (xa-be-x64-peep-local-lbl-p (nth 1 (car r1)))))
+           (rj (if lb (cdr r1) r1))
+           (ok (and jcc (pairp rj) (or (fx= (car (car rj)) 7) (fx= (car (car rj)) 8)) (xa-be-x64-invertible-cc-p (nth 1 i0))
+                    (xa-be-x64-peep-local-lbl-p (nth 1 (car rj))) (not (equal (nth 2 i0) (nth 1 (car rj))))
+                    (xa-be-x64-pp-inv-lead-lbl-p (cdr rj) (nth 2 i0)))))
+      (cond
+        ((and ok lb (null ref-m)) (xa-be-x64-pp-inv-br-loop orig xs o2-p (xa-be-x64-collect-ref-lbls orig (map)) acc chg))
+        ((or (not ok) (and lb (has ref-m (nth 1 (car r1))))) (xa-be-x64-pp-inv-br-loop orig r1 o2-p ref-m (cons i0 acc) chg))
+        (t (let ((j (list 5 (xa-be-x64-invert-cc (nth 1 i0)) (nth 1 (car rj)))))
+             (xa-be-x64-pp-inv-br-loop orig (cdr rj) o2-p ref-m (if lb (cons (car r1) (cons j acc)) (cons j acc)) t)))))))

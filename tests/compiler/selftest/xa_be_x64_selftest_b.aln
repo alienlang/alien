@@ -1842,7 +1842,52 @@
                    (cons (put (map) 10 t) (map)) -1000000000 nil nil nil nil nil nil)
                  '(28 2 2))
                t))))
-    (xa-be-x64-tsc-loop (xa-append-fast cases (xa-append-fast (xa-be-x64-scg-cases) (xa-be-x64-lcall-lv-cases))) 0)))
+    (xa-be-x64-tsc-loop (xa-append-fast cases (xa-append-fast (xa-be-x64-scg-cases) (xa-append-fast (xa-be-x64-inv-br-cases) (xa-be-x64-lcall-lv-cases)))) 0)))
+;; Build one `-O2` inversion case around the branch `br`, the instructions `mid` before the jump, and the suffix `post`.
+;; Below `-O2` it must have the same result without `mid`, and leave the code as it is otherwise.
+(def- xa-be-x64-inv-br-case (name br mid jmp post want)
+  (let* ((pre (list '(0 "xfn_f") '(22 1 2) br)) (tail (list '(1 0 1) '(21) '(0 ".L2") '(1 0 2) '(21)))
+         (ir (append pre (append mid (cons jmp (append post tail))))) (out (xa-be-x64-pp-inv-br-rw ir t)) (o1 (xa-be-x64-pp-inv-br-rw ir nil)))
+    (list name (and (if mid (eq o1 ir) (equal o1 out))
+                 (if want (equal out (append (list '(0 "xfn_f") '(22 1 2) want) (append mid (append post tail)))) (eq out ir))) t)))
+;; Count the labels which `ir` references, and check that `.La` to `.Le` are among them.
+(def- xa-be-x64-st-lbls (ir)
+  (let ((m (xa-be-x64-collect-ref-lbls ir (map))))
+    (list (map-len m) (and (has m ".La") (has m ".Lb") (has m ".Lc") (has m ".Ld") (has m ".Le")))))
+;; Return the relocation token of a function, and whether the final MIR passes invert across a label with it.
+(def- xa-be-x64-st-inv-tok (cm no-eh sz-p leaf-p)
+  (let* ((tok (xa-be-x64-o2-reloc-tok cm no-eh sz-p leaf-p))
+         (ir '((0 "xfn_f") (22 7 6) (5 "ge" ".L1") (0 ".Lu") (7 ".L2") (0 ".L1") (4 0 9) (21) (0 ".L2") (4 0 17) (21))))
+    (list tok (xa-be-x64-ir-has-exact-op-p (xa-be-x64-pp-hoist-bt-mask-ex ir t tok) '(5 "l" ".L2")))))
+;; A conditional branch over a jump inverts, also across the unreferenced label of a split guard. A label with another
+;; reference, padding before the target, an external jump and a parity condition all leave the code as it is.
+(def xa-be-x64-inv-br-cases ()
+  (let ((ge '(5 "ge" ".L1")) (j2 '(7 ".L2")) (l1 '((0 ".L1"))) (lu '((0 ".Lu"))) (lt '(5 "l" ".L2")))
+    (list
+      (xa-be-x64-inv-br-case "inv-br-plain" ge nil j2 l1 lt)
+      (xa-be-x64-inv-br-case "inv-br-short" '(6 "ge" ".L1") nil '(8 ".L2") l1 lt)
+      (xa-be-x64-inv-br-case "inv-br-split-guard" ge lu j2 l1 lt)
+      (xa-be-x64-inv-br-case "inv-br-second-label" ge lu j2 '((0 ".L0") (0 ".L1")) lt)
+      (xa-be-x64-inv-br-case "inv-br-referenced-label" ge lu j2 '((0 ".L1") (5 "e" ".Lu")) nil)
+      (xa-be-x64-inv-br-case "inv-br-address-taken-label" ge lu j2 '((0 ".L1") (15 10 ".Lu")) nil)
+      (xa-be-x64-inv-br-case "inv-br-table-base-label" ge lu j2 '((0 ".L1") (47 "tab" ".Lu")) nil)
+      (xa-be-x64-inv-br-case "inv-br-table-entry-label" ge lu j2 '((0 ".L1") (47 ".Lu" "tab")) nil)
+      (xa-be-x64-inv-br-case "inv-br-table-mode" ge lu j2 '((0 ".L1") (47 "tab" rel32)) lt)
+      (list "ref-lbls-op47" (xa-be-x64-st-lbls '((47 ".La" ".Lb") (47 ".Lc" u32) (47 "g" ".Ld") (47 ".Le") (47 "g" "h"))) '(5 t))
+      (list "inv-br-strict-o2" (xa-be-x64-st-inv-tok (xa-cmod-set-o2 (xa-cmod-new) t) t nil nil) '(o2-strict t))
+      (list "inv-br-size-module" (xa-be-x64-st-inv-tok (xa-cmod-set-o2 (xa-cmod-new) 'size) t nil nil) '(o2 nil))
+      (list "inv-br-size-function" (xa-be-x64-st-inv-tok (xa-cmod-set-o2 (xa-cmod-new) t) t t nil) '(o2 nil))
+      (list "inv-br-leaf-cabi" (xa-be-x64-st-inv-tok (xa-cmod-set-o2 (xa-cmod-new) t) t nil t) '(t nil))
+      (list "inv-br-handler" (xa-be-x64-st-inv-tok (xa-cmod-set-o2 (xa-cmod-new) t) nil nil nil) '(nil nil))
+      (list "inv-br-o1" (xa-be-x64-st-inv-tok (xa-cmod-new) t nil nil) '(t nil))
+      (xa-be-x64-inv-br-case "inv-br-two-labels" ge '((0 ".Lu") (0 ".Lw")) j2 l1 nil)
+      (xa-be-x64-inv-br-case "inv-br-code-between" ge '((1 3 4)) j2 l1 nil)
+      (xa-be-x64-inv-br-case "inv-br-padding" ge nil j2 '((191 16) (0 ".L1")) nil)
+      (xa-be-x64-inv-br-case "inv-br-other-target" ge nil j2 '((0 ".L3")) nil)
+      (xa-be-x64-inv-br-case "inv-br-external-jump" ge nil '(7 "rt_err_type") l1 nil)
+      (xa-be-x64-inv-br-case "inv-br-parity" '(5 "p" ".L1") nil j2 l1 nil)
+      (list "inv-br-scan-flag"
+        (fxand (nth 4 (xa-be-x64-pp-r2-scan (append (cons ge lu) (cons j2 l1)) 0 t nil (map) (map) (map) (map) (map) nil 0)) 8) 8))))
 ;; Local-label call liveness & sibling lv-ctx regression cases (preserve GPRs and RFLAGS across direct/indirect local calls).
 (def xa-be-x64-lcall-lv-cases ()
   (let* ((ir-lv (list '(0 "xfn_lc_lv") '(4 11 42) '(9 ".Lsub") '(21) '(0 ".Lsub") '(1 0 11) '(21)))
