@@ -1278,7 +1278,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       `1.15-2.37 us` 128-node legality-only vs `0.62-1.12` / `0.78-1.30 us`).
     - Hopper `sm_90a` trailing cells in
       [`bench/ml/results_msl_2xh100_sm90a_oss.json`](../bench/ml/results_msl_2xh100_sm90a_oss.json)
-      (`0.898x-0.967x` FA3/grouped-GEMM/RMSNorm), the Batch 1 inference suite
+      (`0.898x-0.967x` FA3/grouped-GEMM/RMSNorm), the core Hopper inference suite
       ([`results_h100_fp8_quant_fused.json`](../bench/ml/results_h100_fp8_quant_fused.json)
       `quant_rowwise_16384x1024` `0.966x` / `dequant_tensor_4096x4096` `0.985x` vs `torch.compile`, and
       WGMMA `4096^3`/`8192x4096x4096` `0.851x-0.907x` plus `4096x4096x11008` mm-only `0.975x` vs
@@ -1288,10 +1288,15 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       `pytorch_sorted_compile_cg` `0.826x-0.950x` offline losses), Hopper RecSys
       ([`bench/ml/results/results_h100_recsys.json`](../bench/ml/results/results_h100_recsys.json), `33/43`
       WIN, `10` trailing Hopper cells), Hopper OSS LLM frameworks
-      ([`bench/ml/results_h100_oss_frameworks.json`](../bench/ml/results_h100_oss_frameworks.json);
-      Wave A
+      ([`bench/ml/results_h100_oss_frameworks.json`](../bench/ml/results_h100_oss_frameworks.json),
+      Pure-Alien `.aln -> PTX` **45W/0T/0L** vs PyTorch native CG and **24W/9T/12L** vs strongest
+      compiled/dequant/gptfast/int4pack CG across all `114` required arms under 3 alternating matched
+      subpairs on `PyTorch 2.11.0+cu128` / `Triton 3.6.0` [`16/45` cells `pure_alien` GEMMs, `16/45`
+      `pure_alien_dequant_cublaslt`, `13/45` `cublaslt_bf16`, `45/45` Pure-Alien attention/epilogues], with
+      all `21` non-WIN cells marked `Active WIP (optimization in progress)`; standalone H100 W4A16 Llama-3
+      8B
       [`bench/ml/results_h100_w4a16_llama3_8b_oss.json`](../bench/ml/results_h100_w4a16_llama3_8b_oss.json)
-      is closed at **7/7 WIN**, `0 Active WIP`), and Pure-Alien Tier P1-B A100
+      is closed at **7/7 WIN**, `0 Active WIP`), and Pure-Alien A100 core ML kernels
       ([`bench/ml/results/results_a100_p1b_pure_aln.json`](../bench/ml/results/results_a100_p1b_pure_aln.json),
       `51/54` WIN + `1` tie; `sdpa_full_bf16` `0.937x` and `dlrm_t26_b4096_d64_bf16_train` `0.868x`, while
       H100 sweeps `53/54` WIN + `1` tie, `0` WIP) remain **Active WIP (optimization in progress)**.
