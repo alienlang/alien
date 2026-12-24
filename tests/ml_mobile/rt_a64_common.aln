@@ -5,7 +5,7 @@
   (export
     c-guarded c-guarded-free c-free-guarded c-buf-alloc c-buf-free c-free-bufs c-find-tier c-tier-valid
     c-tier-self-check c-fpcr-get c-fpcr-set
-    c-scale-f32 c-slab-new c-slab-free c-open-pkg c-meta32
+    c-scale-f32 c-slab-new c-slab-free c-open-pkg c-meta32 c-meta32-self-check c-reopen-self-check
     c-xxh-init c-xxh-update c-xxh-final c-prefill c-decode c-reset c-append
     c-logits-hash c-kv-hash hash-buf-hex
     lcg32 hex8 hex64-buf eq-u64-buf eq-u32-span nth-str)
@@ -222,6 +222,17 @@
     (let ((meta (if (= m 0) 0 (ffi-read-ptr m 672))))
       (if (or (= meta 0) (fx< key 0) (fx> key 508)) 0 (ffi-read-u32 meta key))))
 
+  ;; True iff c-meta32 reads offsets 64 (vocab) and 508 of the live model m and answers 0 for a NULL model and for
+  ;; offsets -1, 509 and 2^32 + 64. The last META word is nonzero meanwhile, so an unchecked read is visible.
+  (def c-meta32-self-check ((m int) (vocab i64)) -> bool !ffi
+    (let* ((meta (ffi-read-ptr m 672)) (last (ffi-read-u32 meta 508))
+           (_ (ffi-write-i32 meta 508 305419896))
+           (ok (and (fx> vocab 0) (fx= (c-meta32 m 64) vocab) (fx= (c-meta32 m 508) 305419896)
+                    (fx= (c-meta32 0 64) 0) (fx= (c-meta32 m -1) 0) (fx= (c-meta32 m 509) 0)
+                    (fx= (c-meta32 m 4294967360) 0))))
+      (ffi-write-i32 meta 508 last)
+      ok))
+
   ;; Return base plus the uint64_t region offset stored at byte offset fld of ampk_layout lay.
   (def- region ((base int) (lay int) (fld i64)) -> int !ffi (ffi-ptr-add base (ffi-read-u64 lay fld)))
 
@@ -295,6 +306,20 @@
            (m (if (or (= sc 0) (= tr 0) (= own 0)) 0 (open-with path tr own sc))))
       (c-buf-free sc 976)
       m))
+
+  ;; True iff own still holds mapping map and its model m still reads vocab from META.
+  (def- still-live-p ((own int) (map int) (m int) (vocab i64)) -> bool !ffi
+    (and (= (ffi-read-ptr own 0) map) (fx= (c-meta32 m 64) vocab)))
+
+  ;; True iff reopening through own fails for a slab capacity that is too small and for a missing file, and each
+  ;; failure keeps the live model m. The capacity is restored because it also sizes the unmap.
+  (def c-reopen-self-check ((own int) (m int) (vocab i64) (path str) (tr int)) -> bool !ffi
+    (let* ((map (ffi-read-ptr own 0)) (cap (ffi-read-u64 own 8))
+           (_ (ffi-write-u64 own 8 4096))
+           (small (c-open-pkg path tr own))
+           (_ (ffi-write-u64 own 8 cap)))
+      (and (= small 0) (still-live-p own map m vocab)
+           (= (c-open-pkg (cat path ".missing") tr own) 0) (still-live-p own map m vocab))))
 
   ;; Initialize an ampk_xxh64_state buffer (128 bytes).
   (def c-xxh-init ((st int)) -> void !ffi (x-xxh-init st))

@@ -16,13 +16,24 @@ function instantiate(file) {
   return [new WebAssembly.Instance(mod, {}).exports, WebAssembly.Module.imports(mod).length];
 }
 const [a, imports] = instantiate(alienPath);
-const init = a.alien_lib_init?.() ?? 0;
 const [c, cImports] = cPath === '-' ? [null, 0] : instantiate(cPath);
 const cDot = c?.ampk_dot_q8_0_a8_32_wasm;
-const cw = c ? c.memory.grow(8) * 65536 : 0, ca = cw + capacity[0] + 64;
-const allocs = capacity.map(n => a.alien_wasm_alloc(n) >>> 0), [w, x, out] = allocs;
-if (allocs.some((p, i) => (capacity[i] > 0 && p === 0) || p + capacity[i] > a.memory.buffer.byteLength)) {
-  throw new Error('Wasm allocation failed');
+const allocs = [];
+let w, x, out, cw = -1, ca = 0;
+function allocate() {
+  if (c) {
+    // JS grow throws a RangeError where the Wasm instruction returns -1.
+    const pages = Math.max(8, Math.ceil((capacity[0] + 64 + capacity[1]) / 65536));
+    try { cw = c.memory.grow(pages) * 65536; } catch {}
+    ca = cw + capacity[0] + 64;
+    if (cw < 0 || ca + capacity[1] > c.memory.buffer.byteLength) throw new Error('C11 Wasm allocation failed');
+  }
+  for (const n of capacity) {
+    const p = a.alien_wasm_alloc(n) >>> 0;
+    if ((n > 0 && p === 0) || p + n > a.memory.buffer.byteLength) throw new Error('Wasm allocation failed');
+    allocs.push([p, n]);
+  }
+  [w, x, out] = allocs.map(([p]) => p);
 }
 const put = (e, p, b) => new Uint8Array(e.memory.buffer, p, b.length).set(b);
 const words = n => new Uint32Array(a.memory.buffer, out, n);
@@ -113,8 +124,12 @@ function time([op, count, m, nb, mode]) {
 }
 ops.batch = run;
 ops.time = time;
-const results = { imports, init, cImports, hasDot: typeof cDot === 'function', maxNb: Number(fn('max_nb_i32')()),
-  cases: cases.map(run), timing: run(timing), tail: run(tail) };
-for (let i = allocs.length - 1; i >= 0; i--) a.alien_wasm_free(allocs[i], capacity[i]);
-a.alien_lib_shutdown?.();
-console.log(JSON.stringify(results));
+const init = a.alien_lib_init?.() ?? 0;
+try {
+  allocate();
+  console.log(JSON.stringify({ imports, init, cImports, hasDot: typeof cDot === 'function',
+    maxNb: Number(fn('max_nb_i32')()), cases: cases.map(run), timing: run(timing), tail: run(tail) }));
+} finally {
+  while (allocs.length) a.alien_wasm_free(...allocs.pop());
+  if (init === 0) a.alien_lib_shutdown?.();
+}

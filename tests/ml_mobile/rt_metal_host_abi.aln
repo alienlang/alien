@@ -253,10 +253,11 @@
     (ffi-write-ptr op 0 p)
     (ffi-write-u64 os 0 n)
     (if (= p 0) 0 1))
-  ;; Store the section whose slot index is the i32 at m + idx-off and whose pointer is at m + ptr-off; 0 if absent.
+  ;; Store the section whose slot index is the i32 at m + idx-off and whose pointer is at m + ptr-off. Returns 0
+  ;; when the section is absent or the index lies outside the AMPK_SLOTS = 16 entries of ampk_prefix_info.sec.
   (def- put-indexed-sec ((m int) (op int) (os int) (idx-off i64) (ptr-off i64)) -> i64 (!ffi)
     (let ((i (ffi-read-i32 m idx-off)))
-      (if (fx< i 0) 0 (put-sec op os (ffi-read-ptr m ptr-off) (ffi-read-u64 m (fx+ 136 (fx* i 32)))))))
+      (if (or (fx< i 0) (fx>= i 16)) 0 (put-sec op os (ffi-read-ptr m ptr-off) (ffi-read-u64 m (fx+ 136 (fx* i 32)))))))
   ;; Query internal section pointer and byte size (0=META, 1=TENSORS, 2=PLAN).
   (def wb-sec-info ((m int) (sid i64) (op int) (os int)) -> i64 (!ffi)
     (cond

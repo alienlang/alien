@@ -1,4 +1,4 @@
-/* Minimal C11 ABI pin & static-slot bridge for Pure-Alien format/plan harness (rt_format_core.aln)
+/* C11 ABI pins and the Wasm32 staging arena for the Pure-Alien format/plan harness (rt_format_core.aln)
  * across hosted x86-64, AArch64, and Wasm32. */
 #include "ampk_internal.h"
 #include "ampk_plan.h"
@@ -12,52 +12,14 @@ _Static_assert(AMPK_PREFIX_BYTES == 1152u && AMPK_META_OFFSET == 640u &&
                (16u + 32u * AMPK_BUFFER_COUNT_MAX + 8u * AMPK_ROLE_COUNT_MAX) == 33040u,
                "format/plan capacity and META offset ABI pin");
 _Static_assert(sizeof(ampk_diag) == 16u && offsetof(ampk_diag, check) == 0u && offsetof(ampk_diag, where) == 8u &&
-               sizeof(ampk_prefix_info) <= 1024u,
-               "ampk_diag and ampk_prefix_info ABI pin");
+               sizeof(ampk_prefix_info) == 576u && sizeof(size_t) == sizeof(void *) && AMPK_ERR_ARG == 1,
+               "ampk_diag, ampk_prefix_info and size_t ABI pin");
 
 #if defined(__wasm__)
-_Alignas(16) static uint8_t g_fh_pre[1152u];
-_Alignas(16) static uint8_t g_fh_ten[1064976u];
-_Alignas(16) static uint8_t g_fh_plan[6291600u];
-_Alignas(16) static uint8_t g_fh_mem[33040u];
-static ampk_prefix_info g_fh_pi;
-static ampk_diag g_fh_diag;
+/* The prefix, TENSORS, PLAN and MEMPLAN bytes, then the two structs the validators store with their own types. */
+typedef struct { _Alignas(16) uint8_t sec[7390768]; ampk_prefix_info pi; ampk_diag diag; } fh_arena;
+_Static_assert(offsetof(fh_arena, pi) == 7390768u && offsetof(fh_arena, diag) == 7391344u, "fh_arena slices");
+static fh_arena g_fh_wasm_arena;
+void *fh_wasm_arena(void);
+void *fh_wasm_arena(void) { return &g_fh_wasm_arena; }
 #endif
-
-uint32_t fh_prefix_info_size(void);
-uint32_t fh_diag_size(void);
-void *fh_alloc_untyped(int32_t slot, uint32_t bytes);
-int32_t fh_plan_call(const void *plan, uint64_t pllen, const void *mem, uint64_t mlen,
-                     const void *ten, uint64_t tlen, const void *pi, void *work, uint32_t r1_ws, void *diag);
-
-uint32_t fh_prefix_info_size(void) { return (uint32_t)sizeof(ampk_prefix_info); }
-uint32_t fh_diag_size(void) { return (uint32_t)sizeof(ampk_diag); }
-void *fh_alloc_untyped(int32_t slot, uint32_t bytes) {
-#if defined(__wasm__)
-    if (slot == 0) return bytes <= sizeof g_fh_pre ? g_fh_pre : 0;
-    if (slot == 1) return bytes <= sizeof g_fh_ten ? g_fh_ten : 0;
-    if (slot == 2) return bytes <= sizeof g_fh_plan ? g_fh_plan : 0;
-    if (slot == 3) return bytes <= sizeof g_fh_mem ? g_fh_mem : 0;
-    if (slot == 5) {
-        if (bytes != sizeof g_fh_pi) return 0;
-        AMPK_MEMSET(&g_fh_pi, 0, sizeof g_fh_pi);
-        return &g_fh_pi;
-    }
-    if (slot == 6) {
-        if (bytes != sizeof g_fh_diag) return 0;
-        AMPK_MEMSET(&g_fh_diag, 0, sizeof g_fh_diag);
-        return &g_fh_diag;
-    }
-    return 0;
-#else
-    (void)slot;
-    return hx_alloc_untyped(bytes);
-#endif
-}
-int32_t fh_plan_call(const void *plan, uint64_t pllen, const void *mem, uint64_t mlen,
-                     const void *ten, uint64_t tlen, const void *pi, void *work, uint32_t r1_ws, void *diag) {
-    if (!work) return AMPK_ERR_ARG;
-    return ampk_validate_plan_full((const uint8_t *)plan, pllen, (const uint8_t *)mem, mlen, (const uint8_t *)ten,
-                                   tlen, (const ampk_prefix_info *)pi, ((uint8_t *)work) + 1u, (size_t)r1_ws,
-                                   (ampk_diag *)diag);
-}

@@ -336,8 +336,16 @@
 ;; Model slab capacity in bytes (3 MiB) for every text package.
 (def- slab-cap () -> i64 3145728)
 
+;; True iff the loader self-checks pass on the live merge model m of own and m still tokenizes and prefills.
+(def- loader-checks-ok ((own int) (m int) (pkg str) (tr int) (out int) (out-n int)) -> bool !ffi
+  (and (merge-model-ok m out out-n)
+       (a/c-meta32-self-check m 258)
+       (a/c-reopen-self-check own m 258 pkg tr)
+       (merge-model-ok m out out-n)))
+
 ;; Open the merge fixture twice in one process, so the second open must release the first mapping and build the
-;; vocabulary index again in fresh untyped storage. Neither model pointer is used after the next open.
+;; vocabulary index again in fresh untyped storage. The first pointer is not used after the second open. The
+;; second model then has to survive two failed opens.
 (def- run-check-merges ((pkg str)) -> i64 (!io !ffi)
   (let* ((tr (a/c-find-tier "scalar")) (out (a/c-guarded 16)) (out-n (a/c-buf-alloc 4))
          (own (a/c-slab-new (slab-cap)))
@@ -346,9 +354,10 @@
                 (progn (print-err "[FAIL] a64 merges setup") 1))
                ((not (merge-model-ok (a/c-open-pkg pkg tr own) out out-n))
                 (progn (print-err "[FAIL] a64 merges first open") 1))
-               ((not (merge-model-ok (a/c-open-pkg pkg tr own) out out-n))
-                (progn (print-err "[FAIL] a64 merges reopen") 1))
-               (t (progn (print "[PASS] a64-merges vocab=258 merges=1 reopen=1 index=257") 0)))))
+               ((not (loader-checks-ok own (a/c-open-pkg pkg tr own) pkg tr out out-n))
+                (progn (print-err "[FAIL] a64 merges reopen, META bounds or failed-reopen checks") 1))
+               (t (print "[PASS] a64-merges vocab=258 merges=1 reopen=1 index=257 meta32=bounded failed-reopen=kept")
+                  0))))
     (a/c-slab-free own)
     (a/c-buf-free out-n 4)
     (a/c-guarded-free out 16)

@@ -5,9 +5,25 @@
 (import rt_wasm_alloc :as wa)
 
 (extern-c x-wasm-buf "hx_wasm_buffer" () -> c-ptr)
+(extern-c x-arena "fh_wasm_arena" () -> c-ptr)
+(extern-c x-plan-full "ampk_validate_plan_full"
+  ((plan c-ptr) (pllen u64) (mem c-ptr) (mlen u64) (ten c-ptr) (tlen u64) (pi c-ptr) (work c-ptr) (r1-ws u32)
+   (diag c-ptr)) -> i32)
+
+;; Return the 16-byte-aligned slice of the static arena for slot, clearing the two structs as each run starts.
+(def- arena-slot ((slot i64) (bytes i64)) -> int !ffi
+  (let ((p (ffi-ptr-add (x-arena) (at (vec 0 1152 1066128 7357728 7390768 7391344) slot))))
+    (if (fx>= slot 4) (ffi-memset p 0 bytes) nil)
+    p))
+
+;; ILP32 ampk_validate_plan_full: size_t is u32.
+(def- plan-full ((plan int) (pllen i64) (mem int) (mlen i64) (ten int) (tlen i64) (pi int) (work int)
+                 (r1-ws i64) (diag int)) -> i64 !ffi
+  (x-plan-full plan pllen mem mlen ten tlen pi work r1-ws diag))
 
 ;; Wasm32 entry called by wasm_harness.js --dual with loaded fixture byte length flen.
 (def wasm-format-run ((arg-ptr int) (flen i64)) -> i64 !ffi
-  (if (or (fx<= flen 0) (< arg-ptr -1)) 2 (fc/format-run-buf wa/wasm-buf-alloc wa/wasm-buf-free (x-wasm-buf) flen)))
+  (if (or (fx<= flen 0) (< arg-ptr -1)) 2
+    (fc/format-run-buf wa/wasm-buf-alloc wa/wasm-buf-free arena-slot plan-full (x-wasm-buf) flen)))
 
 (export-c "aln_wasm_run_arg" wasm-format-run ((arg-ptr c-ptr) (flen i64)) -> i64)

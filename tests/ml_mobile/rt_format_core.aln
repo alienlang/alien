@@ -1,25 +1,21 @@
 ;;; tests/ml_mobile/rt_format_core.aln -- Shared Pure-Alien structural format & plan validator
 ;;; harness core (tests/ml_mobile/test_format.aln, test_plan.aln, tests/tooling/run_sanitizers_test.aln).
-;;; Runs identically on hosted x86-64, freestanding AArch64, and Wasm32 via format_bridge.c.
+;;; Runs identically on hosted x86-64, freestanding AArch64, and Wasm32. format_bridge.c pins the C ABI, and each
+;;; entry point supplies slot-fn (staging storage by slot) and plan-fn (ampk_validate_plan_full, which takes a size_t).
 
 (module rt_format_core
   (export format-run-buf format-run-cli)
 
   (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
-  (extern-c x-pi-size "fh_prefix_info_size" () -> u32)
-  (extern-c x-diag-size "fh_diag_size" () -> u32)
   ;; Fixed-width guard ABI on every target. Wasm returns no mapping and uses static slots instead.
   (extern-c x-trailing "hx_guarded" ((bytes u64)) -> c-ptr)
   (extern-c x-leading "hx_guarded_lead" ((bytes u64)) -> c-ptr)
   (extern-c x-guarded-free "hx_guarded_free" ((ptr c-ptr) (bytes u64) (lead i32)) -> void)
   (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
   (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
-  (extern-c x-alloc-untyped "fh_alloc_untyped" ((slot i32) (bytes u32)) -> c-ptr)
   (extern-c x-read-file "hx_read_file" ((path c-str) (out8 c-ptr)) -> i64)
   (extern-c x-val-prefix "ampk_validate_prefix" ((pre c-ptr) (obs u64) (w32 i32) (pi c-ptr) (diag c-ptr)) -> i32)
   (extern-c x-val-tensors "ampk_validate_tensors" ((ten c-ptr) (tlen u64) (pi c-ptr) (diag c-ptr)) -> i32)
-  (extern-c x-val-plan "fh_plan_call" ((plan c-ptr) (pllen u64) (mem c-ptr) (mlen u64) (ten c-ptr) (tlen u64)
-                                       (pi c-ptr) (work c-ptr) (r1-ws u32) (diag c-ptr)) -> i32)
 
   ;; Place the inaccessible page before or after the native buffer as requested by the canary.
   (def- x-guarded ((n i64) (lead i64)) -> int !ffi (if (fx= lead 0) (x-trailing n) (x-leading n)))
@@ -32,6 +28,9 @@
   (def- k-plan-cap () -> i64 6291600)
   ;; Pinned MEMPLAN section capacity (verified by _Static_assert in tests/ml_mobile/format_bridge.c).
   (def- k-memplan-cap () -> i64 33040)
+  ;; sizeof(ampk_prefix_info) and sizeof(ampk_diag), equal on LP64 and ILP32 (pinned in format_bridge.c).
+  (def- k-pi-size () -> i64 576)
+  (def- k-diag-size () -> i64 16)
   ;; Pinned plan-validation workspace capacity (4 MiB).
   (def- k-work-cap () -> i64 4194304)
 
@@ -56,20 +55,28 @@
     (if (not (= p-tr 0)) (x-guarded-free p-tr (k-prefix-cap) 0) nil)
     0)
 
-  ;; Allocate staging buffers (guarded on native, static slots + lazy work on Wasm32); native passes pi/diag slots.
-  (def- init-state ((need-guards bool) (pi0-in int) (pi1-in int) (d0-in int) (d1-in int)) -> (? FhState) !ffi
-    (let* ((p-tr (if need-guards (x-guarded (k-prefix-cap) 0) (x-alloc-untyped 0 (k-prefix-cap))))
+  ;; Validate PLAN and MEMPLAN with a deliberately misaligned workspace; AMPK_ERR_ARG (1) without one.
+  (def- val-plan ((plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
+                  (plan int) (pllen i64) (mem int) (mlen i64) (ten int) (tlen i64)
+                  (pi int) (work int) (r1-ws i64) (diag int)) -> i64 !ffi
+    (if (= work 0) 1 (funcall plan-fn plan pllen mem mlen ten tlen pi (ffi-ptr-add work 1) r1-ws diag)))
+
+  ;; Allocate staging buffers (guarded on native, slot-fn storage + lazy work on Wasm32); native passes pi/diag.
+  ;; Slots: 0 prefix, 1 TENSORS, 2 PLAN, 3 MEMPLAN, 4 ampk_prefix_info, 5 ampk_diag, 6 native workspace.
+  (def- init-state ((slot-fn (fn (i64 i64) int !ffi)) (need-guards bool)
+                    (pi0-in int) (pi1-in int) (d0-in int) (d1-in int)) -> (? FhState) !ffi
+    (let* ((p-tr (if need-guards (x-guarded (k-prefix-cap) 0) (funcall slot-fn 0 (k-prefix-cap))))
            (p-ld (if need-guards (x-guarded (k-prefix-cap) 1) p-tr))
-           (t-tr (if need-guards (x-guarded (k-tensors-cap) 0) (x-alloc-untyped 1 (k-tensors-cap))))
+           (t-tr (if need-guards (x-guarded (k-tensors-cap) 0) (funcall slot-fn 1 (k-tensors-cap))))
            (t-ld (if need-guards (x-guarded (k-tensors-cap) 1) t-tr))
-           (pl-tr (if need-guards (x-guarded (k-plan-cap) 0) (x-alloc-untyped 2 (k-plan-cap))))
+           (pl-tr (if need-guards (x-guarded (k-plan-cap) 0) (funcall slot-fn 2 (k-plan-cap))))
            (pl-ld (if need-guards (x-guarded (k-plan-cap) 1) pl-tr))
-           (m-tr (if need-guards (x-guarded (k-memplan-cap) 0) (x-alloc-untyped 3 (k-memplan-cap))))
+           (m-tr (if need-guards (x-guarded (k-memplan-cap) 0) (funcall slot-fn 3 (k-memplan-cap))))
            (m-ld (if need-guards (x-guarded (k-memplan-cap) 1) m-tr))
-           (work (if need-guards (x-alloc-untyped 4 (k-work-cap)) 0))
-           (pi0 (if need-guards pi0-in (x-alloc-untyped 5 (x-pi-size))))
+           (work (if need-guards (funcall slot-fn 6 (k-work-cap)) 0))
+           (pi0 (if need-guards pi0-in (funcall slot-fn 4 (k-pi-size))))
            (pi1 (if need-guards pi1-in pi0))
-           (d0 (if need-guards d0-in (x-alloc-untyped 6 (x-diag-size))))
+           (d0 (if need-guards d0-in (funcall slot-fn 5 (k-diag-size))))
            (d1 (if need-guards d1-in d0)))
       (if (or (= p-tr 0) (= p-ld 0) (= t-tr 0) (= t-ld 0) (= pl-tr 0) (= pl-ld 0)
               (= m-tr 0) (= m-ld 0) (= pi0 0) (= pi1 0) (= d0 0) (= d1 0) (and need-guards (= work 0)))
@@ -112,7 +119,8 @@
         (take-dec-digits exp n pos 0 want q r))))
 
   ;; Run prefix, tensors (mode != 1), and plan (mode == 2, lazily allocating 4 MiB work); returns (rc . work).
-  (def- (run-parts !e) ((alloc-fn (fn (i64) int !e)) (st FhState) (work int) (lead bool) (mode i64) (w32 i64)
+  (def- (run-parts !e) ((alloc-fn (fn (i64) int !e)) (plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
+                        (st FhState) (work int) (lead bool) (mode i64) (w32 i64)
                         (obs int) (pre int) (plen i64) (ten int) (tlen i64) (plan int) (pllen i64)
                         (mem int) (mlen i64)) -> (pair i64 int) (!ffi !e)
     (let* ((pbuf (if lead (FhState-p-ld st) (FhState-p-tr st)))
@@ -141,17 +149,18 @@
                            (r1-ws (fx+ (fx+ (fx* 8 (fx* np nb)) (fx* 256 nb)) (fx* 32 nv))))
                       (if (fx> pllen 0) (ffi-memcpy plbuf plan pllen) nil)
                       (if (fx> mlen 0) (ffi-memcpy mbuf mem mlen) nil)
-                      (cons (x-val-plan plbuf pllen mbuf mlen tbuf tlen pi w r1-ws diag) w)))))))))))
+                      (cons (val-plan plan-fn plbuf pllen mbuf mlen tbuf tlen pi w r1-ws diag) w)))))))))))
 
   ;; Run trailing-guard placement, then (when guard pages exist) leading-guard placement; returns (rc . work).
-  (def- (run-record !e) ((alloc-fn (fn (i64) int !e)) (st FhState) (work int) (mode i64) (w32 i64) (obs int)
+  (def- (run-record !e) ((alloc-fn (fn (i64) int !e)) (plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
+                         (st FhState) (work int) (mode i64) (w32 i64) (obs int)
                          (pre int) (plen i64) (ten int) (tlen i64) (plan int) (pllen i64)
                          (mem int) (mlen i64)) -> (pair i64 int) (!ffi !e)
-    (let* ((r1 (run-parts alloc-fn st work nil mode w32 obs pre plen ten tlen plan pllen mem mlen))
+    (let* ((r1 (run-parts alloc-fn plan-fn st work nil mode w32 obs pre plen ten tlen plan pllen mem mlen))
            (rc (car r1)) (w1 (cdr r1)))
       (if (or (fx< rc 0) (not (FhState-has-guards st)))
         r1
-        (let* ((r2 (run-parts alloc-fn st w1 t mode w32 obs pre plen ten tlen plan pllen mem mlen))
+        (let* ((r2 (run-parts alloc-fn plan-fn st w1 t mode w32 obs pre plen ten tlen plan pllen mem mlen))
                (rc2 (car r2)) (w2 (cdr r2))
                (d0 (FhState-d0 st)) (d1 (FhState-d1 st)))
           (cond
@@ -163,7 +172,8 @@
             (t (cons -1 w2)))))))
 
   ;; Replay all fixture records in fix[0..size), printing or checking against exp[0..elen); returns (rc . work).
-  (def- (replay-loop !e) ((alloc-fn (fn (i64) int !e)) (st FhState) (work int) (fix int) (size i64)
+  (def- (replay-loop !e) ((alloc-fn (fn (i64) int !e)) (plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
+                          (st FhState) (work int) (fix int) (size i64)
                           (pos i64) (idx i64) (has-exp bool) (exp int) (elen i64) (epos i64))
     -> (pair i64 int) (!ffi !e)
     (cond
@@ -196,7 +206,7 @@
                   (ten (ffi-ptr-add pre plen))
                   (plan (ffi-ptr-add ten tlen))
                   (mem (ffi-ptr-add plan pllen))
-                  (rr (run-record alloc-fn st work mode w32 obs pre plen ten tlen plan pllen mem mlen))
+                  (rr (run-record alloc-fn plan-fn st work mode w32 obs pre plen ten tlen plan pllen mem mlen))
                   (rc (car rr)) (w1 (cdr rr)))
              (cond
                ((fx= rc -2)
@@ -211,7 +221,7 @@
                 (let* ((d0 (FhState-d0 st)) (chk (ffi-read-u32 d0 0)) (wh (ffi-read-u64 d0 8)))
                   (if (not has-exp)
                     (progn (x-puts 1 (bytes-concat (list (str idx) " "))) (put-verdict 1 rc chk wh) (x-puts 1 "\n")
-                           (replay-loop alloc-fn st w1 fix size (fx+ p1 tot) (fx+ idx 1) nil 0 0 0))
+                           (replay-loop alloc-fn plan-fn st w1 fix size (fx+ p1 tot) (fx+ idx 1) nil 0 0 0))
                     (let* ((e1 (take-dec exp elen epos rc))
                            (e2 (if (fx>= e1 0) (take-dec exp elen e1 chk) -1))
                            (e3 (if (fx>= e2 0) (take-dec exp elen e2 wh) -1)))
@@ -219,7 +229,7 @@
                         (progn (x-puts 2 (bytes-concat (list "[FAIL] format harness: record " (str idx) " gave ")))
                                (put-verdict 2 rc chk wh)
                                (x-puts 2 ", unlike the expected verdict\n") (cons 1 w1))
-                        (replay-loop alloc-fn st w1 fix size (fx+ p1 tot) (fx+ idx 1) t exp elen e3)))))))))))))
+                        (replay-loop alloc-fn plan-fn st w1 fix size (fx+ p1 tot) (fx+ idx 1) t exp elen e3)))))))))))))
 
   ;; Trigger the deliberate leading (lead=1) or trailing (lead=0) guard-page SIGSEGV canary.
   (def- run-canary ((lead i64)) -> i64 !ffi
@@ -245,16 +255,20 @@
 
   ;; Run directly over an in-memory fixture buffer (used by Wasm32 entry with lazy workspace alloc/free).
   (def (format-run-buf !e) ((alloc-fn (fn (i64) int !e)) (free-fn (fn (int i64) i64 !ffi))
+                            (slot-fn (fn (i64 i64) int !ffi))
+                            (plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
                             (fix int) (flen i64)) -> i64 (!ffi !e)
-    (let ((st (init-state nil 0 0 0 0)))
+    (let ((st (init-state slot-fn nil 0 0 0 0)))
       (if (null st)
         (progn (x-puts 2 "[FAIL] format harness: scratch allocation failed\n") 2)
-        (let ((res (replay-loop alloc-fn st (FhState-work st) fix flen 0 0 nil 0 0 0)))
+        (let ((res (replay-loop alloc-fn plan-fn st (FhState-work st) fix flen 0 0 nil 0 0 0)))
           (if (not (= (cdr res) 0)) (funcall free-fn (cdr res) (k-work-cap)) 0)
           (car res)))))
 
   ;; Native / freestanding CLI entry: FIXTURES [EXPECTED] | --canary lead|trail.
-  (def format-run-cli ((argc i64) (a1 str) (a2 str)) -> i64 !ffi
+  (def format-run-cli ((slot-fn (fn (i64 i64) int !ffi))
+                       (plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
+                       (argc i64) (a1 str) (a2 str)) -> i64 !ffi
     (cond
       ((and (fx= argc 3) (equal a1 "--canary"))
        (cond
@@ -265,8 +279,8 @@
        (x-puts 2 "usage: format_harness FIXTURES [EXPECTED] | format_harness --canary lead|trail\n") 2)
       (t
        (let* ((has-exp (fx= argc 3))
-              (pi-sz (x-pi-size))
-              (d-sz (x-diag-size))
+              (pi-sz (k-pi-size))
+              (d-sz (k-diag-size))
               (pbox (x-buf-alloc 8))
               (pi0 (x-buf-alloc pi-sz))
               (pi1 (x-buf-alloc pi-sz))
@@ -282,7 +296,7 @@
                       (progn (x-puts 2 "[FAIL] cannot read the fixture file\n") 2)
                       (let* ((raw (ffi-read-ptr pbox 0))
                              (fix (x-guarded flen 0))
-                             (st (if (= fix 0) nil (init-state t pi0 pi1 d0 d1))))
+                             (st (if (= fix 0) nil (init-state slot-fn t pi0 pi1 d0 d1))))
                         (if (or (= fix 0) (null st))
                           (progn
                             (if (not (null st)) (free-state st) 0)
@@ -292,11 +306,11 @@
                                   (progn
                                     (if (fx> flen 0) (ffi-memcpy fix raw flen) nil)
                                     (if (not has-exp)
-                                      (car (replay-loop no-alloc st (FhState-work st) fix flen 0 0 nil 0 0 0))
+                                      (car (replay-loop no-alloc plan-fn st (FhState-work st) fix flen 0 0 nil 0 0 0))
                                       (let ((elen (x-read-file a2 pbox)))
                                         (if (fx< elen 0)
                                           (progn (x-puts 2 "[FAIL] cannot read the expected verdicts\n") 2)
-                                          (car (replay-loop no-alloc st (FhState-work st) fix flen 0 0 t
+                                          (car (replay-loop no-alloc plan-fn st (FhState-work st) fix flen 0 0 t
                                                             (ffi-read-ptr pbox 0) elen 0))))))))
                             (free-state st)
                             (x-guarded-free fix flen 0)

@@ -11,8 +11,6 @@
   (extern-c x-guarded-free "hx_guarded_free" ((ptr c-ptr) (bytes u64) (lead i32)) -> void)
   (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
   (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
-  (extern-c x-ap-bytes "kh_ap_bytes" () -> u32)
-  (extern-c x-ap-set "kh_ap_set" ((ap c-ptr) (i u32) (p c-ptr)) -> void)
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
   (extern-c x-fenv-beg "kh_fenv_begin" ((hostile i32) (regs32 c-ptr)) -> void)
   (extern-c x-fenv-end "kh_fenv_end" ((regs32 c-ptr)) -> void)
@@ -34,7 +32,7 @@
   ;; Guarded input buffers and individually allocated C-facing scratch buffers.
   (struct KhBufs
     (xb int) (yb int) (wb int) (ab int) (aux0 int) (aux1 int) (out-f int)
-    (wq3 int) (wh3 int) (ws2 int) (got int) (want int) (ap int) (ap-sz i64) (regs int))
+    (wq3 int) (wh3 int) (ws2 int) (got int) (want int) (ap int) (is32 bool) (regs int))
 
   ;; Copy n bytes via ffi-memcpy (guarded against n == 0).
   (def- x-memcpy ((d int) (s int) (n i64)) -> i64 !ffi (if (fx> n 0) (ffi-memcpy d s n) nil) 0)
@@ -195,12 +193,16 @@
                         (if (fx= r3 want) nf1 (report nf1 (if q6 "DQ6K_L3" "DQ4K_L3") idx r3 want))))))
           (cons (fx+ pos pay) nf2)))))
 
-  ;; Populate ap[0..m) via typed C setter kh_ap_set (strict C11 effective-type compliance).
-  (def- fill-l2-ap ((ap int) (ga int) (abytes i64) (t0 i64) (m i64)) -> i64 !ffi
+  ;; Bytes in the 16-entry activation-pointer array ap: 4-byte pointers on Wasm32, 8-byte elsewhere.
+  (def- ap-bytes ((is32 bool)) -> i64 (fx* 16 (if is32 4 8)))
+
+  ;; Store the target-width activation pointers ap[0..m); ap has no declared C type, so each store sets it.
+  (def- fill-l2-ap ((ap int) (is32 bool) (ga int) (abytes i64) (t0 i64) (m i64)) -> i64 !ffi
     (if (fx>= t0 m) 0
       (progn
-        (x-ap-set ap t0 (ffi-ptr-add ga (fx* t0 abytes)))
-        (fill-l2-ap ap ga abytes (fx+ t0 1) m))))
+        (let ((p (ffi-ptr-add ga (fx* t0 abytes))))
+          (if is32 (ffi-write-i32 ap (fx* t0 4) p) (ffi-write-ptr ap (fx* t0 8) p)))
+        (fill-l2-ap ap is32 ga abytes (fx+ t0 1) m))))
 
   ;; Run DL18/DL14 (is-l2=0) or DL28/DL24 (is-l2=1).
   (def- run-dot-l12 ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (idx i64) (m i64) (nb i64)
@@ -226,7 +228,7 @@
                  (_ (x-memcpy gw (ffi-ptr-add buf pos) qbytes))
                  (_ (x-memcpy (KhBufs-ws2 bs) (ffi-ptr-add buf (fx+ pos qbytes)) sbytes))
                  (_ (x-memcpy ga (ffi-ptr-add buf (fx+ pos (fx+ qbytes sbytes))) tot-a))
-                 (_ (if (fx= is-l2 1) (fill-l2-ap (KhBufs-ap bs) ga abytes 0 m) 0))
+                 (_ (if (fx= is-l2 1) (fill-l2-ap (KhBufs-ap bs) (KhBufs-is32 bs) ga abytes 0 m) 0))
                  (_ (x-dot-l12 tr q4 is-l2 gw (KhBufs-ws2 bs) ga (KhBufs-ap bs) m nb (KhBufs-out-f bs)))
                  (nm
                    (cond
@@ -468,9 +470,9 @@
 
   ;; Release all 10 individually allocated C-facing scratch buffers in reverse acquisition order.
   (def- release-scratch ((free-fn (fn (int i64) i64 !ffi)) (aux0 int) (aux1 int) (out-f int) (wq3 int) (wh3 int)
-                         (ws2 int) (got int) (want int) (ap int) (ap-sz i64) (regs int)) -> i64 !ffi
+                         (ws2 int) (got int) (want int) (ap int) (is32 bool) (regs int)) -> i64 !ffi
     (if (not (= regs 0)) (funcall free-fn regs 32) 0)
-    (if (not (= ap 0)) (funcall free-fn ap ap-sz) 0)
+    (if (not (= ap 0)) (funcall free-fn ap (ap-bytes is32)) 0)
     (if (not (= want 0)) (funcall free-fn want (k-a-sz)) 0)
     (if (not (= got 0)) (funcall free-fn got (k-got-sz)) 0)
     (if (not (= ws2 0)) (funcall free-fn ws2 512) 0)
@@ -484,22 +486,21 @@
   (def- free-bufs ((free-fn (fn (int i64) i64 !ffi)) (in-free-fn (fn (int i64) i64 !ffi)) (bs KhBufs)) -> i64 !ffi
     (release-in-bufs in-free-fn (KhBufs-xb bs) (KhBufs-yb bs) (KhBufs-wb bs) (KhBufs-ab bs))
     (release-scratch free-fn (KhBufs-aux0 bs) (KhBufs-aux1 bs) (KhBufs-out-f bs) (KhBufs-wq3 bs) (KhBufs-wh3 bs)
-                     (KhBufs-ws2 bs) (KhBufs-got bs) (KhBufs-want bs) (KhBufs-ap bs) (KhBufs-ap-sz bs)
+                     (KhBufs-ws2 bs) (KhBufs-got bs) (KhBufs-want bs) (KhBufs-ap bs) (KhBufs-is32 bs)
                      (KhBufs-regs bs)))
 
   ;; Allocate 10 independent C-facing scratch buffers (incl. 16-ptr ap) before input buffers; prints exact OOM reason.
   (def- init-bufs ((alloc-fn (fn (i64) int !ffi)) (free-fn (fn (int i64) i64 !ffi))
                    (in-alloc-fn (fn (i64) int !ffi)) (in-free-fn (fn (int i64) i64 !ffi))
-                   (in-err str)) -> (? KhBufs) !ffi
-    (let* ((ap-sz (x-ap-bytes))
-           (aux0 (funcall alloc-fn 1024)) (aux1 (funcall alloc-fn 1024)) (out-f (funcall alloc-fn 8320))
+                   (in-err str) (is32 bool)) -> (? KhBufs) !ffi
+    (let* ((aux0 (funcall alloc-fn 1024)) (aux1 (funcall alloc-fn 1024)) (out-f (funcall alloc-fn 8320))
            (wq3 (funcall alloc-fn 49152)) (wh3 (funcall alloc-fn 4608)) (ws2 (funcall alloc-fn 512))
            (got (funcall alloc-fn (k-got-sz))) (want (funcall alloc-fn (k-a-sz)))
-           (ap (funcall alloc-fn ap-sz)) (regs (funcall alloc-fn 32)))
+           (ap (funcall alloc-fn (ap-bytes is32))) (regs (funcall alloc-fn 32)))
       (if (or (= aux0 0) (= aux1 0) (= out-f 0) (= wq3 0) (= wh3 0) (= ws2 0)
               (= got 0) (= want 0) (= ap 0) (= regs 0))
         (progn
-          (release-scratch free-fn aux0 aux1 out-f wq3 wh3 ws2 got want ap ap-sz regs)
+          (release-scratch free-fn aux0 aux1 out-f wq3 wh3 ws2 got want ap is32 regs)
           (puts 2 "[FAIL] kernels harness: scratch allocation failed\n")
           nil)
         (let* ((xb (funcall in-alloc-fn 262144))
@@ -509,16 +510,16 @@
           (if (or (= xb 0) (= yb 0) (= wb 0) (= ab 0))
             (progn
               (release-in-bufs in-free-fn xb yb wb ab)
-              (release-scratch free-fn aux0 aux1 out-f wq3 wh3 ws2 got want ap ap-sz regs)
+              (release-scratch free-fn aux0 aux1 out-f wq3 wh3 ws2 got want ap is32 regs)
               (puts 2 in-err)
               nil)
-            (make-KhBufs xb yb wb ab aux0 aux1 out-f wq3 wh3 ws2 got want ap ap-sz regs))))))
+            (make-KhBufs xb yb wb ab aux0 aux1 out-f wq3 wh3 ws2 got want ap is32 regs))))))
 
   ;; Run a KHV1 binary vector buffer ("KHV1" + u32 count + records). Returns 0, 1 (mismatch), or 2 (format/setup).
   (def kh-harness-run ((alloc-fn (fn (i64) int !ffi)) (free-fn (fn (int i64) i64 !ffi))
                        (in-alloc-fn (fn (i64) int !ffi)) (in-free-fn (fn (int i64) i64 !ffi))
                        (in-err str) (buf int) (nlen i64) (tier-name str) (hostile bool) (is32 bool)) -> i64 !ffi
-    (let ((tr (x-find-tier tier-name)) (bs (init-bufs alloc-fn free-fn in-alloc-fn in-free-fn in-err)))
+    (let ((tr (x-find-tier tier-name)) (bs (init-bufs alloc-fn free-fn in-alloc-fn in-free-fn in-err is32)))
       (if (null bs)
         2
         (let ((rc

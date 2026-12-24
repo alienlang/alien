@@ -123,9 +123,7 @@ void w7b_bracket_leave(void *out_regs32) {
     uint64_t *r = (uint64_t *)out_regs32;
     ampk_fenv_leave(&g_brk_env);
     ampk_fenv_read(&r[2], &r[3]);
-#if !defined(HX_NO_FENV)
-    hx_fenv_set(HX_CONTRACT_CONTROL, 0);
-#endif
+    w7b_fenv_reset();
 }
 /* Unbracketed hostile mode for one full hostile-subset pack pass (rows + ABI guards), then contract reset. */
 void w7b_fenv_set(uint64_t mode) {

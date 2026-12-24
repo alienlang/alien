@@ -555,6 +555,13 @@
         (fc/xfree pcopy)
         ok))))
 
+;; True iff a TENSORS slot index of AMPK_SLOTS (16) or -1 in a copy of m reads as an absent section.
+(def- sec-index-bounded ((m int) (msz i64) (fake int) (op int) (os int)) -> bool (!ffi)
+  (ffi-memcpy fake m msz)
+  (ffi-write-i32 fake 640 16)
+  (and (fx= (ma/wb-sec-info fake 1 op os) 0)
+       (progn (ffi-write-i32 fake 640 -1) (fx= (ma/wb-sec-info fake 1 op os) 0))))
+
 ;; Run white-box ampk_metal_plan_eligible checks mutating eff_ctx, Q4_0/Q8_0 K, op0, kind, head_dim, and Q8_0 KV.
 (def- run-direct-plan-mut-checks ((m int) (msz i64) (gen int) (rej int)) -> bool (!ffi)
   (let ((fake (fc/xalloc msz))
@@ -600,9 +607,10 @@
                         (ffi-write-i32 rej 0 99)
                         (and (fx= (ma/metal-plan-eligible fake gen (ffi-null-ptr) rej) 0)
                              (fx= (ffi-read-u32 rej 0) (ma/k-rej-red-len))))
-                      nil)))
+                      nil))
+               (ok7 (and ok6 (sec-index-bounded m msz fake op os))))
           (fc/xfree mcopy) (fc/xfree os) (fc/xfree op) (fc/xfree fake)
-          ok6)))))
+          ok7)))))
 
 ;; Test 10: Direct white-box ampk_metal_plan_eligible checks mutating an in-memory ampk_model copy.
 (def- test-direct-plan-mut ((q-path str) (cbox int)) -> i64 (!io !ffi)

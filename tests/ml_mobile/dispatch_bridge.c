@@ -4,7 +4,6 @@
 #include "ampk_kernels.h"
 
 int32_t dt_target_kind(void);
-int32_t dt_ptr_size(void);
 const void *dt_scalar_tier(void);
 int32_t dt_detect_feats(void);
 const void *dt_select_detected(void);
@@ -37,24 +36,20 @@ int32_t dt_target_kind(void) {
     return 0;
 #endif
 }
-int32_t dt_ptr_size(void) { return (int32_t)sizeof(void *); }
 const void *dt_scalar_tier(void) { return (const void *)&ampk_tier_scalar; }
 int32_t dt_detect_feats(void) {
     ampk_cpu_features f = ampk_cpu_detect();
     return (f.dotprod ? 1 : 0) | (f.i8mm ? 2 : 0);
 }
 const void *dt_select_detected(void) { return (const void *)ampk_select_tier(ampk_cpu_detect()); }
-const void *dt_select_forced(int32_t mask) {
-    unsigned long h1 = (mask & 1) ? AMPK_HWCAP_ASIMDDP : 0ul;
-    unsigned long h2 = (mask & 2) ? AMPK_HWCAP2_I8MM : 0ul;
-    return (const void *)ampk_select_tier(ampk_cpu_from_hwcap(h1, h2));
+/* CPU features for hwcap mask bit 0 = ASIMDDP, bit 1 = I8MM. */
+static ampk_cpu_features dt_feats(int32_t mask) {
+    return ampk_cpu_from_hwcap((mask & 1) ? AMPK_HWCAP_ASIMDDP : 0ul, (mask & 2) ? AMPK_HWCAP2_I8MM : 0ul);
 }
-/* Raw ampk_tier_supported probe for tier t (NULL allowed) under hwcap mask bit 0 = ASIMDDP, bit 1 = I8MM; the
- * expected feature matrix lives in rt_dispatch_core.aln. */
+const void *dt_select_forced(int32_t mask) { return (const void *)ampk_select_tier(dt_feats(mask)); }
+/* Raw ampk_tier_supported probe for tier t (NULL allowed); the expected matrix lives in rt_dispatch_core.aln. */
 int32_t dt_tier_supported(const void *t, int32_t mask) {
-    unsigned long h1 = (mask & 1) ? AMPK_HWCAP_ASIMDDP : 0ul;
-    unsigned long h2 = (mask & 2) ? AMPK_HWCAP2_I8MM : 0ul;
-    return ampk_tier_supported((const ampk_tier *)t, ampk_cpu_from_hwcap(h1, h2)) ? 1 : 0;
+    return ampk_tier_supported((const ampk_tier *)t, dt_feats(mask)) ? 1 : 0;
 }
 #define DT_FN(f) ((void (*)(void))(f))
 /* Symbol table (name, address) of every kernel compiled into this build, so rt_dispatch_core.aln resolves the
