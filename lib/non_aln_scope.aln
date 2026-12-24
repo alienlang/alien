@@ -268,5 +268,5 @@
     (let ((lo (ascii-lower path)))
       (and (or (s/starts-with lo "ext/") (s/starts-with lo "examples/") (s/starts-with lo "tests/")
                (s/starts-with lo "lib/") (s/starts-with lo "tools/") (s/starts-with lo "src/")
-               (s/starts-with lo "bench/"))
+               (s/starts-with lo "bench/") (s/starts-with lo "packaging/"))
            (or (s/contains lo "/node_modules/") (s/contains lo "/build/"))))))
