@@ -662,8 +662,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     See [verification and limits](verification-and-security.md) and the [proof suite](../bench/verify/tiff_checked/).
 - **`make verify-tv`:** Kernel-checks and `#print axioms`-audits all 8 Init-only Lean 4.36.0 Translation Validation kernel modules under [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`; 178 public / 495 total theorems, `0 sorry` (zero skipped proof steps inside Lean), standard axioms only; also run by `make verify` and `make check`; see [Translation Validation](translation-validation.md)).
 - **`make verify-acr` / `verify-ml` / `verify-moe` / `verify-diffusion` / `verify-crypto-lean` / `verify-crypto` / `verify-mvc` / `verify-wave6`:**
-  - `verify-acr` (`bench/verify/acr/*.lean`, 19 files), `verify-ml` (`bench/verify/ml/*.lean`, 6 files,
-    including `ServingSafetyProofs.lean`, `RecSysProofs.lean`, and `PureAlnGpuProofs.lean` plus pure
+  - `verify-acr` (`bench/verify/acr/*.lean`, 19 files), `verify-ml` (`bench/verify/ml/*.lean`, 11 files, 721 public / 759 total theorems,
+    including `ServingSafetyProofs.lean`, `RecSysProofs.lean`, the extracted RecSys serving and
+    OCP MXFP/CDNA4 contract pairs with their production-fault gates, and `PureAlnGpuProofs.lean` plus pure
     Lean+Alien `pure_aln_gpu_bridge_test.aln`), `verify-moe` (`bench/verify/moe/*.lean`, 4 Init-only Lean
     4.36.0 modules, 113 public / 113 total theorems covering AlienMoE router tie-break/NaN order,
     zero-atomic chunked dispatch bijection, OOB fault safety, and 5-step `__shfl_up_sync` 4-warp `C == 1`
@@ -1233,7 +1234,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make check-test-hygiene`:** Runs [`tools/scripts/check-test-hygiene.aln`](../tools/scripts/check-test-hygiene.aln) (v2, `< 1 s`): audits test execution wiring across compiler/web/browser/touch/mvc/audio_rt/multi_target/`ml_mobile`, all Lean proofs across `bench/verify/**` and `lib/{browser,touch}/`, and `Makefile` `verify:` prerequisites.
 - **`make check-lean-extraction`:** Runs
   [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`~5-10 s` full
-  parallel across 138 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).
+  parallel across 139 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).
   Uses only `build/alien`, `build/alien-lean`, and `build/alien-run` to verify byte-exact freshness of all
   `alien-lean` `*Extracted.lean` / `*Contracts.lean` files, Typed Alien-S / OS extractions,
   `AlienOsWholeSystemCert.lean`, `AdspCertificates.lean`, `AlienPicPrivacyCert.lean`, browser SHA-256/caller

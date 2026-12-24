@@ -8,6 +8,7 @@
   (import ml.num :as num)
   (import ml.bin_codec :as bc)
   (import ml.math_pure :as mp)
+  (import ml.ocp_mxfp_cdna4_contracts :as omc)
   (export ue8m0-encode-block ue8m0-decode e2m1-decode-nibble e2m1-encode-f64 e2m3-decode-code e2m3-encode-f64
           mxfp4-quantize-block32 mxfp4-dequantize-block32 mxfp6-quantize-block32 mxfp6-dequantize-block32
           ptx-mxfp-reg-decls ptx-emit-ue8m0-to-f32 ptx-emit-e2m1-lut-decode ptx-emit-e2m3-decode
@@ -41,11 +42,11 @@
              (mag (if (num/f64-ge a (small-mag (fx- limit 1) mb)) (fx- limit 1) (rne-loop a mb limit 1 0 a))))
         (fx+ mag (if (fx= (num/f64-signbit x) 1) limit 0)))))
   ;; Decodes an OCP E2M1 nibble: the 16 exact values {+-0, +-0.5, +-1, +-1.5, +-2, +-3, +-4, +-6}.
-  (def e2m1-decode-nibble ((code i64)) -> f64 (if (check-code "e2m1-decode-nibble" code 16) (small-decode code 1) 0.0))
+  (def e2m1-decode-nibble ((code i64)) -> f64 (if (omc/omc-e2m1-code-ok-p code) (small-decode code 1) (error (cat "e2m1-decode-nibble: code out of range: " (str code)))))
   ;; Encodes to the nearest E2M1 nibble, ties to even, saturating overflow to +-6.0.
   (def e2m1-encode-f64 ((x f64)) -> i64 (small-encode "e2m1-encode-f64" x 1))
   ;; Decodes an OCP E2M3 code: subnormals {0..7}/8, then {1.0..1.875} * 2^(exp-1) up to +-7.5.
-  (def e2m3-decode-code ((code i64)) -> f64 (if (check-code "e2m3-decode-code" code 64) (small-decode code 3) 0.0))
+  (def e2m3-decode-code ((code i64)) -> f64 (if (omc/omc-e2m3-code-ok-p code) (small-decode code 3) (error (cat "e2m3-decode-code: code out of range: " (str code)))))
   ;; Encodes to the nearest E2M3 code, ties to even, saturating overflow to +-7.5.
   (def e2m3-encode-f64 ((x f64)) -> i64 (small-encode "e2m3-encode-f64" x 3))
   ;; Scans a block once returning (saw-nan . max-abs); tracking NaN separately keeps a max fold from swallowing it.
@@ -60,10 +61,9 @@
     (if (not (fx= (length xs) 32)) (error (cat "ue8m0-encode-block: a block is 32 elements, got " (str (length xs))))
       (let* ((scan (block-scan xs nil 0.0)) (mx (cdr scan)))
         (cond ((car scan) 255) ((f64= mx 0.0) 127) ((num/f64-inf-p mx) 254)
-              (t (let ((e (fx+ (fx- (fxand (fxshr (cdr (bc/f64-to-bits mx)) 20) 2047) 1023) 125)))
-                   (cond ((fx< e 0) 0) ((fx> e 254) 254) (t e))))))))
+              (t (omc/omc-ue8m0-clamp (fx+ (fx- (fxand (fxshr (cdr (bc/f64-to-bits mx)) 20) 2047) 1023) 125)))))))
   ;; Decodes a UE8M0 scale byte: 255 is NaN, every other code is the exact 2^(e-127).
-  (def ue8m0-decode ((e i64)) -> f64 (if (check-code "ue8m0-decode" e 256) (if (fx= e 255) (num/f64-nan) (pow2 (fx- e 127))) 0.0))
+  (def ue8m0-decode ((e i64)) -> f64 (if (check-code "ue8m0-decode" e 256) (if (omc/omc-ue8m0-nan-p e) (num/f64-nan) (pow2 (fx- e 127))) 0.0))
   ;; Encodes each block element after dividing out the shared scale, in order.
   ;; @opt-hot
   (def- codes-loop ((xs (list f64)) (scale f64) (mb i64) (acc (list i64))) -> (list i64)
@@ -73,10 +73,10 @@
   ;; Packs E2M1 nibbles two per byte, low nibble first, so 32 elements take 16 bytes.
   ;; @opt-hot
   (def- pack4 ((codes (list i64)) (acc (list i64))) -> (list i64)
-    (if (null codes) (reverse acc) (pack4 (cddr codes) (cons (fxor (car codes) (fxshl (cadr codes) 4)) acc))))
+    (if (null codes) (reverse acc) (pack4 (cddr codes) (cons (omc/omc-pack-pair-byte (car codes) (cadr codes)) acc))))
   ;; Unpacks low-nibble-first bytes back into E2M1 nibbles in element order.
   (def- unpack4 ((bytes (list i64)) (acc (list i64))) -> (list i64)
-    (if (null bytes) (reverse acc) (unpack4 (cdr bytes) (cons (fxshr (car bytes) 4) (cons (fxand (car bytes) 15) acc)))))
+    (if (null bytes) (reverse acc) (unpack4 (cdr bytes) (cons (omc/omc-unpack-hi (car bytes)) (cons (omc/omc-unpack-lo (car bytes)) acc)))))
   ;; Packs E2M3 codes tightly, four 6-bit codes per three bytes little-endian, so 32 take 24.
   ;; @opt-hot
   (def- pack6 ((codes (list i64)) (acc (list i64))) -> (list i64)
@@ -91,7 +91,7 @@
                  (cons (fxand (fxshr w 18) 63) (cons (fxand (fxshr w 12) 63) (cons (fxand (fxshr w 6) 63) (cons (fxand w 63) acc))))))))
   ;; Quantizes a block at mantissa width mb, returning the scale byte then the packed elements.
   (def- quantize-block ((xs (list f64)) (mb i64)) -> (list i64)
-    (let* ((e (ue8m0-encode-block xs)) (codes (if (fx= e 255) (zero-codes 32 nil) (codes-loop xs (ue8m0-decode e) mb nil))))
+    (let* ((e (ue8m0-encode-block xs)) (codes (if (omc/omc-ue8m0-nan-p e) (zero-codes 32 nil) (codes-loop xs (ue8m0-decode e) mb nil))))
       (cons e (if (fx= mb 1) (pack4 codes nil) (pack6 codes nil)))))
   ;; Raises unless every entry is a byte, since a stray 256 would alias a valid code once masked.
   (def- check-bytes ((who str) (bytes (list i64))) -> bool
@@ -177,8 +177,8 @@
              "    or.b32 " r3 ", " r3 ", " r4 ";\n    mov.b32 " dst ", " r3 ";\n")) ""))
   ;; Rounds K up to a multiple of 128 for CDNA4 16x16x128 scaled MFMA tiles (gfx950 also has 32x32x64); rejects bad K.
   (def cdna4-align-k128 ((k i64)) -> i64
-    (if (or (fx<= k 0) (fx> k 1125899906842624)) (error (cat "cdna4-align-k128: K must be in [1, 2^50], got " (str k)))
-      (fx* (fx/ (fx+ k 127) 128) 128)))
+    (let ((a (omc/omc-cdna4-align-k128 k)))
+      (if (fx< a 0) (error (cat "cdna4-align-k128: K must be in [1, 2^50], got " (str k))) a)))
   ;; Reports whether K needs padding at all, so aligned matrices can skip the copy entirely.
   (def cdna4-needs-k128-pad-p ((k i64)) -> bool (not (fx= (cdna4-align-k128 k) k)))
   ;; Raises unless n flat values are rows by cols, checked by division so a hostile row count cannot overflow the product.
@@ -210,14 +210,14 @@
   ;; @opt-hot
   (def- run-scan ((xs (list i64)) (user i64) (n i64)) -> (pair i64 (list i64))
     (if (or (null xs) (not (fx= (car xs) user))) (cons n xs) (run-scan (cdr xs) user (fx+ n 1))))
-  ;; Splits one user's run into CTAs of at most block-m rows, the last one taking the remainder.
-  (def- emit-ctas ((user i64) (start i64) (left i64) (block-m i64) (acc (list any))) -> (list any)
-    (if (fx<= left 0) acc
-      (let ((take (if (fx< left block-m) left block-m))) (emit-ctas user (fx+ start take) (fx- left take) block-m (cons (list user start take) acc)))))
+  ;; Emits the counted CTAs for one user's run, at most block-m rows each, the last taking the remainder.
+  (def- emit-ctas ((user i64) (start i64) (left i64) (block-m i64) (ctas i64) (acc (list any))) -> (list any)
+    (if (fx<= ctas 0) acc
+      (let ((take (if (fx< left block-m) left block-m))) (emit-ctas user (fx+ start take) (fx- left take) block-m (fx- ctas 1) (cons (list user start take) acc)))))
   ;; Walks user runs left to right, accumulating CTA descriptors in reverse.
   (def- partition-loop ((xs (list i64)) (idx i64) (block-m i64) (acc (list any))) -> (list any)
     (if (null xs) (reverse acc)
-      (let* ((run (run-scan xs (car xs) 0)) (n (car run))) (partition-loop (cdr run) (fx+ idx n) block-m (emit-ctas (car xs) idx n block-m acc)))))
+      (let* ((run (run-scan xs (car xs) 0)) (n (car run))) (partition-loop (cdr run) (fx+ idx n) block-m (emit-ctas (car xs) idx n block-m (omc/omc-xattn-cta-count n block-m) acc)))))
   ;; Partitions sorted per-row batch-indices into (list user-id row-start row-count) CTAs, each inside one user, covering [0, N) once.
   (def xattn-partition-user-ctas ((batch-indices (list i64)) (block-m i64)) -> (list any)
     (cond ((fx<= block-m 0) (error (cat "xattn-partition-user-ctas: block-m must be positive, got " (str block-m))))
@@ -225,7 +225,7 @@
   ;; Raises unless every KV length lies in [0, max-kv], users with no rows included.
   (def- check-kv-lens ((lens (list i64)) (max-kv i64)) -> bool
     (cond ((null lens) t)
-          ((or (fx< (car lens) 0) (fx> (car lens) max-kv))
+          ((not (omc/omc-xattn-kv-ok-p (car lens) max-kv))
            (error (cat "xattn-tail-k-mask-scores: kv-len " (str (car lens)) " outside [0, " (str max-kv) "]")))
           (t (check-kv-lens (cdr lens) max-kv))))
   ;; Masks one score row: keys below kv-len pass through untouched, the tail becomes -Inf.

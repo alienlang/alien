@@ -445,6 +445,11 @@
       (list "lib/ml/recsys_serving_contracts.aln")
       (list "bench/verify/ml/RecSysServingKernelProofs.lean")
       "./bench/verify/ml/check-recsys-serving-extraction.aln --generate")
+    (script-entry "ocp-mxfp-cdna4" "bench/verify/ml/check-ocp-mxfp-cdna4-extraction.aln" (list "--check")
+      (list "bench/verify/ml/OcpMxfpCdna4Extracted.lean")
+      (list "lib/ml/ocp_mxfp_cdna4_contracts.aln")
+      (list "bench/verify/ml/OcpMxfpCdna4Proofs.lean")
+      "./bench/verify/ml/check-ocp-mxfp-cdna4-extraction.aln --generate")
     (script-entry "web-w7-vectors" "tools/scripts/gen-w7-vectors.aln" (list "--check")
       nil
       (list "tests/web/w7_vectors.sexp" "bench/verify/rv_w7_vectors.aln"

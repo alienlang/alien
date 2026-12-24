@@ -1,0 +1,55 @@
+;;; lib/ml/ocp_mxfp_cdna4_contracts.aln -- Scalar OCP microscaling and CDNA planner contracts.
+;;; lib/ml/ocp_mxfp.aln and lib/ml/cdna4_plan.aln make their small safety decisions here: which scale
+;;; byte is NaN, which codes and shapes pass, how tiles cover a dimension, and which LDS bank a
+;;; fragment lands in. Callers keep their errors and state, so bench/verify/ml extracts the decisions.
+(module ml.ocp_mxfp_cdna4_contracts
+  (export omc-ue8m0-nan-p omc-ue8m0-clamp omc-e2m1-code-ok-p omc-e2m3-code-ok-p omc-pack-pair-byte
+          omc-unpack-lo omc-unpack-hi omc-cdna4-align-k128 omc-xattn-cta-count omc-xattn-kv-ok-p
+          omc-lds-banks omc-lds-phase-rows omc-lds-cap-bytes omc-lds-stride-elems omc-lds-tile-bytes
+          omc-lds-bank-index omc-hip-i32-ok-p omc-hip-prio-ok-p omc-mfma-tiles omc-mfma-k-iters)
+  ;; 255 is the only UE8M0 NaN scale; every other byte is an exact power of two.
+  (def omc-ue8m0-nan-p ((e i64)) -> bool (fx= e 255))
+  ;; Clamp a finite biased exponent into [0, 254], so a finite block never reaches the NaN scale.
+  (def omc-ue8m0-clamp ((e i64)) -> i64 (cond ((fx< e 0) 0) ((fx> e 254) 254) (t e)))
+  ;; An E2M1 element code is one nibble.
+  (def omc-e2m1-code-ok-p ((c i64)) -> bool (and (fx>= c 0) (fx< c 16)))
+  ;; An E2M3 element code is six bits.
+  (def omc-e2m3-code-ok-p ((c i64)) -> bool (and (fx>= c 0) (fx< c 64)))
+  ;; Pack two nibbles low-first, or return -1 rather than aliasing a code that doesn't fit.
+  (def omc-pack-pair-byte ((lo i64) (hi i64)) -> i64
+    (if (and (fx>= lo 0) (fx< lo 16) (fx>= hi 0) (fx< hi 16)) (fx+ lo (fx* hi 16)) -1))
+  ;; Low nibble of a real byte; anything outside [0, 255] fails closed as -1.
+  (def omc-unpack-lo ((b i64)) -> i64 (if (and (fx>= b 0) (fx<= b 255)) (fxmod b 16) -1))
+  ;; High nibble of a real byte, with the same fail-closed byte check.
+  (def omc-unpack-hi ((b i64)) -> i64 (if (and (fx>= b 0) (fx<= b 255)) (fx/ b 16) -1))
+  ;; Round K up to the CDNA4 128 alignment, or -1 outside [1, 2^50] where a copy couldn't be trusted.
+  (def omc-cdna4-align-k128 ((k i64)) -> i64
+    (if (and (fx>= k 1) (fx<= k 1125899906842624)) (fx* (fx/ (fx+ k 127) 128) 128) -1))
+  ;; CTAs covering one positive user run; the division form can't overflow on a huge tile width.
+  (def omc-xattn-cta-count ((run i64) (block i64)) -> i64
+    (fx+ (fx/ run block) (if (fx= (fxmod run block) 0) 0 1)))
+  ;; A KV length the tail mask can use: no keys is fine, past the compiled maximum isn't.
+  (def omc-xattn-kv-ok-p ((kv i64) (max-kv i64)) -> bool (and (fx>= kv 0) (fx<= kv max-kv)))
+  ;; Four-byte LDS banks; CDNA4 (gfx950) doubles CDNA3 (gfx942), the only archs callers pass.
+  (def omc-lds-banks ((gfx i64)) -> i64 (if (fx= gfx 950) 64 32))
+  ;; Rows one phase reads at once, sixteen on gfx950 and eight on gfx942.
+  (def omc-lds-phase-rows ((gfx i64)) -> i64 (if (fx= gfx 950) 16 8))
+  ;; Per-CU LDS capacity: 160 KiB on gfx950, 64 KiB on gfx942.
+  (def omc-lds-cap-bytes ((gfx i64)) -> i64 (if (fx= gfx 950) 163840 65536))
+  ;; The eight-element BF16 row skew that spreads a phase across the banks.
+  (def omc-lds-stride-elems ((tile-k i64)) -> i64 (fx+ tile-k 8))
+  ;; Padded BF16 tile bytes when they fit the cap; over it, the negative count the caller reports.
+  (def omc-lds-tile-bytes ((rows i64) (stride i64) (cap i64)) -> i64
+    (let ((n (fx* rows (fx* stride 2)))) (if (fx<= n cap) n (fx- 0 n))))
+  ;; Bank of fragment j of one row at one column, in four-byte words, as the conflict counter sees it.
+  (def omc-lds-bank-index ((lane i64) (stride-w i64) (col-w i64) (j i64) (banks i64)) -> i64
+    (fxmod (fx+ (fx+ (fx* lane stride-w) col-w) j) banks))
+  ;; A signed 32-bit C int, the type HIP uses for stream priorities.
+  (def omc-hip-i32-ok-p ((x i64)) -> bool (and (fx>= x -2147483648) (fx<= x 2147483647)))
+  ;; One stream priority inside the device bounds and equal to the capture's first stream.
+  (def omc-hip-prio-ok-p ((p i64) (lo i64) (hi i64) (first i64)) -> bool
+    (and (fx>= p lo) (fx<= p hi) (fx= p first)))
+  ;; MFMA tiles covering one validated dimension, tail tile included.
+  (def omc-mfma-tiles ((dim i64) (tile i64)) -> i64 (fx+ (fx/ dim tile) (if (fx= (fxmod dim tile) 0) 0 1)))
+  ;; MFMA K iterations covering the validated reduction, tail iteration included.
+  (def omc-mfma-k-iters ((k i64) (tk i64)) -> i64 (fx+ (fx/ k tk) (if (fx= (fxmod k tk) 0) 0 1))))
