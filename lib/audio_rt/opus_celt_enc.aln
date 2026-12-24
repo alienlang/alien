@@ -145,11 +145,13 @@
       (norm-band-bins freq base (f64-vec-set x (fx+ base j) (f64* (f64-vec-ref freq (fx+ base j)) inv-e))
                       (fx+ j 1) j1 inv-e)))
 
-  ;; Compute `bandE`, `bandLogE`, and normalized `X` across bands `0..end-1` for channel `c`.
-  (def- analyze-bands-ch ((i i64) (end i64) (c i64) (n i64) (m i64) (eb i64-vec) (em f64-vec) (freq f64-vec)
-                          (be !f64-vec) (ble !f64-vec) (x !f64-vec)) -> (values f64-vec f64-vec f64-vec)
+  ;; Compute `bandE`, `bandLogE`, and normalized `X` across bands `0..end-1` for channel `c` (in-place `!f64-vec` chain).
+  (def- analyze-bands-ch! ((i i64) (end i64) (c i64) (n i64) (m i64) (eb i64-vec) (em f64-vec) (freq f64-vec)
+                           (be !f64-vec) (ble !f64-vec) (x !f64-vec) (ch i64)) -> (values f64-vec f64-vec f64-vec)
     (if (fx>= i end)
-      (values be ble x)
+      (if (and (fx= c 0) (fx= ch 2))
+        (analyze-bands-ch! 0 end 1 n m eb em freq be ble x ch)
+        (values be ble x))
       (let* ((j0 (fx* m (i64-vec-ref eb i)))
              (j1 (fx* m (i64-vec-ref eb (fx+ i 1))))
              (s (f64+ 1e-27 (band-sq-sum freq (fx* c n) j0 j1 0.0)))
@@ -157,9 +159,9 @@
              (lg (fmax -28.0 (f64- (cc/celt-log2 amp) (f64-vec-ref em i))))
              (inv-e (f64/ 1.0 (f64+ 1e-27 amp)))
              (ei (fx+ (fx* c 21) i)))
-        (analyze-bands-ch (fx+ i 1) end c n m eb em freq
-                          (f64-vec-set be ei amp) (f64-vec-set ble ei lg)
-                          (norm-band-bins freq (fx* c n) x j0 j1 inv-e)))))
+        (analyze-bands-ch! (fx+ i 1) end c n m eb em freq
+                           (f64-vec-set be ei amp) (f64-vec-set ble ei lg)
+                           (norm-band-bins freq (fx* c n) x j0 j1 inv-e) ch))))
 
   ;; ===========================================================================
   ;; Coarse, Fine, and Finalise Energy Encoding (`celt/quant_bands.c`)
@@ -208,21 +210,21 @@
                (np (f64- (f64+ prev qf) (f64* beta qf))))
           (values ne err-c np e1)))))
 
-  ;; Encode coarse band energies over `i = start .. end - 1`.
+  ;; Encode coarse band energies over `i = start .. end - 1` mutating `!f64-vec` `obe` and `err` in-place (zero per-band clones).
   (def- quant-coarse-loop ((i i64) (end i64) (ch i64) (enc rc/EcEnc) (budget i64)
                            (pm i64-vec) (pm-base i64) (s-icdf i64-vec) (coef f64) (beta f64)
-                           (max-decay f64) (p0 f64) (p1 f64) (ble f64-vec) (obe f64-vec) (err f64-vec))
+                           (max-decay f64) (p0 f64) (p1 f64) (ble f64-vec) (obe !f64-vec) (err !f64-vec))
     -> (values f64-vec f64-vec rc/EcEnc)
     (if (fx>= i end)
       (values obe err enc)
       (bind (ne0 er0 np0 e1)
         (quant-coarse-ch enc budget pm pm-base s-icdf i end ch (f64-vec-ref ble i) (f64-vec-ref obe i) p0 coef beta max-decay)
-        (let* (((o1 !f64-vec) (f64-vec-set (clone-f64 obe (f64-vec-make 42 0.0) 0 42) i ne0))
-               ((r1 !f64-vec) (f64-vec-set (clone-f64 err (f64-vec-make 42 0.0) 0 42) i er0)))
+        (let* (((o1 !f64-vec) (f64-vec-set obe i ne0))
+               ((r1 !f64-vec) (f64-vec-set err i er0)))
           (if (fx= ch 2)
             (bind (ne1 er1 np1 e2)
               (quant-coarse-ch e1 budget pm pm-base s-icdf i end ch (f64-vec-ref ble (fx+ 21 i))
-                               (f64-vec-ref obe (fx+ 21 i)) p1 coef beta max-decay)
+                               (f64-vec-ref o1 (fx+ 21 i)) p1 coef beta max-decay)
               (quant-coarse-loop (fx+ i 1) end ch e2 budget pm pm-base s-icdf coef beta max-decay np0 np1
                                  ble (f64-vec-set o1 (fx+ 21 i) ne1) (f64-vec-set r1 (fx+ 21 i) er1)))
             (quant-coarse-loop (fx+ i 1) end ch e1 budget pm pm-base s-icdf coef beta max-decay np0 p1 ble o1 r1))))))
@@ -239,7 +241,7 @@
            (max-decay (if (f64< max-d0 16.0) max-d0 16.0))
            (budget (fxshl stor 3)))
       (quant-coarse-loop start end ch enc budget pm pm-base (ct/celttables-small-energy-icdf tbl) coef beta max-decay
-                         0.0 0.0 ble obe (f64-vec-make 42 0.0))))
+                         0.0 0.0 ble (clone-f64 obe (f64-vec-make 42 0.0) 0 42) (f64-vec-make 42 0.0))))
 
   ;; Encode fine energy bits over `i = start .. end - 1`, `c = 0 .. ch - 1` (`quant_fine_energy`), mutating cloned buffers.
   (def- quant-fine-loop-mut ((i i64) (end i64) (ch i64) (c i64) (fq i64-vec) (obe !f64-vec) (err !f64-vec) (enc rc/EcEnc))
@@ -336,9 +338,9 @@
                    enc)))
         (encode-dynalloc-zero (fx+ i 1) end cap tot-bits e1))))
 
-  ;; Backward skip-band decision loop (encode mode) in `interp_bits2pulses`.
+  ;; Backward skip-band decision loop (encode mode) in `interp_bits2pulses`, mutating unique `!i64-vec` `bits` in place.
   (def- skip-bands-enc ((cb i64) (start i64) (eb i64-vec) (th i64-vec) (fl i64) (lm i64)
-                        (total i64) (psum i64) (skip-rsv i64) (int-rsv i64) (bits i64-vec) (enc rc/EcEnc))
+                        (total i64) (psum i64) (skip-rsv i64) (int-rsv i64) (bits !i64-vec) (enc rc/EcEnc))
     -> (values i64 i64 i64 i64 i64-vec rc/EcEnc)
     (let ((j (fx- cb 1)))
       (if (fx<= j start)
@@ -362,9 +364,9 @@
                    (ps2 (fx- ps1 (fx+ (i64-vec-ref bits j) int-rsv)))
                    (nir (if (fx> int-rsv 0) (ct/celt-log2-frac (fx- j start)) 0))
                    (ps3 (fx+ ps2 nir))
-                   (nbj (if (fx>= bb1 fl) fl 0))
-                   ((b1 !i64-vec) (i64-vec-set (clone-i64 bits (i64-vec-make 21 0) 0 21) j nbj)))
-              (skip-bands-enc (fx- cb 1) start eb th fl lm total (fx+ ps3 nbj) skip-rsv nir b1 e1)))))))
+                   (nbj (if (fx>= bb1 fl) fl 0)))
+              (skip-bands-enc (fx- cb 1) start eb th fl lm total (fx+ ps3 nbj) skip-rsv nir
+                              (i64-vec-set bits j nbj) e1)))))))
 
   ;; Exact `clt_compute_allocation` (encode mode).
   (def- compute-allocation-enc ((tbl ct/CeltTables) (start i64) (end i64) (cap i64-vec) (trim i64) (tot-in i64)
@@ -374,7 +376,8 @@
       (bind (skip-rsv int-rsv ds-rsv tot3 th _skip-st bits0 psum0)
         (cc/alloc-pre-skip tbl start end (i64-vec-make 21 0) cap trim tot-in ch lm 21)
         (bind (cb tot4 psum1 ir1 bits1 e1)
-          (skip-bands-enc end start eb th (fxshl ch 3) lm tot3 psum0 skip-rsv int-rsv bits0 enc)
+          (skip-bands-enc end start eb th (fxshl ch 3) lm tot3 psum0 skip-rsv int-rsv
+                          (clone-i64 bits0 (i64-vec-make 21 0) 0 21) enc)
           (let* ((intens (if (fx> ir1 0) cb 0))
                  (e2 (if (fx> ir1 0) (rc/ec-enc-uint e1 (fx- intens start) (fx- (fx+ cb 1) start)) e1))
                  (tot5 (if (fx<= intens start) (fx+ tot4 ds-rsv) tot4))
@@ -724,15 +727,9 @@
                  (new-im (if (fx= ch 2) (cc/copy-f64-slice im1 120 in1 n 0 120) im1))
                  (new-pm (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 m0) 1 m1)))
             (bind (be0 ble0 x0)
-              (analyze-bands-ch 0 end 0 n m eb em freq (f64-vec-make 42 0.0) (f64-vec-make 42 0.0)
-                                (f64-vec-make (fx* ch n) 0.0))
-              (if (fx= ch 2)
-                (bind (be1 ble1 x1)
-                  (analyze-bands-ch 0 end 1 n m eb em freq (clone-f64 be0 (f64-vec-make 42 0.0) 0 42)
-                                    (clone-f64 ble0 (f64-vec-make 42 0.0) 0 42)
-                                    (clone-f64 x0 (f64-vec-make (fx* ch n) 0.0) 0 (fx* ch n)))
-                  (values is-tr be1 ble1 x1 new-im new-pm))
-                (values is-tr be0 ble0 x0 new-im new-pm))))))))
+              (analyze-bands-ch! 0 end 0 n m eb em freq (f64-vec-make 42 0.0) (f64-vec-make 42 0.0)
+                                 (f64-vec-make (fx* ch n) 0.0) ch)
+              (values is-tr be0 ble0 x0 new-im new-pm)))))))
 
   ;; Compute band spectral flatness ratio `sum(|X|)` over `[j0, j1)`.
   (def- spread-band-ratio ((x f64-vec) (base i64) (j i64) (lim i64) (acc f64)) -> f64

@@ -157,26 +157,21 @@
         (t (let ((v (true-pixel s (fx+ p (fx* x (fxshr bits 3))) bits m keep-alpha)))
              (raster sp tab m indices keep-alpha (c/put-rgba out i v) (fx+ x 1) y p (fx+ i 4)))))))
 
-  ;; 5-register-param 8-pixel-unrolled 24-bit BGR->RGBA row loop (zero stack spills, 1 compare per 8 px, single-pass u64 stores).
-  ;; Opaque second pixel's top byte is 0xFF, so (p - 2^32) << 32 fits in a signed 61-bit fixnum.
-  (def- bgr24-row8 ((s str) (p-lim i64) (p i64) (d i64) (out !u8-vec)) -> !u8-vec
+  ;; 16-byte SSSE3/NEON/SIMD128 PSHUFB mask converting 4 BGR24 pixels (12 B) -> 4 RGB0 pixels (16 B).
+  (def- bgr24-shuf-mask () -> u8-vec
+    (u8-vec-from-list '(2 1 0 128 5 4 3 128 8 7 6 128 11 10 9 128)))
+
+  ;; 6-register-param 16-pixel-unrolled SIMD BGR24->RGB0 row loop (4 inline pshufb/tbl/swizzle per 16 px).
+  (def- bgr24-row16 ((s str) (mask u8-vec) (p-lim i64) (p i64) (d i64) (out !u8-vec)) -> !u8-vec
     (if (fx> p p-lim)
       out
-      (let* ((p0 (fxor 4278190080 (fxshr (bytes-u32be-at s p) 8)))
-             (p1 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 3)) 8)))
-             ((o1 !u8-vec) (u8-vec-set-u64 out d (fxor p0 (fxshl (fx- p1 4294967296) 32))))
-             (p2 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 6)) 8)))
-             (p3 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 9)) 8)))
-             ((o2 !u8-vec) (u8-vec-set-u64 o1 (fx+ d 8) (fxor p2 (fxshl (fx- p3 4294967296) 32))))
-             (p4 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 12)) 8)))
-             (p5 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 15)) 8)))
-             ((o3 !u8-vec) (u8-vec-set-u64 o2 (fx+ d 16) (fxor p4 (fxshl (fx- p5 4294967296) 32))))
-             (p6 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 18)) 8)))
-             (p7 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 21)) 8)))
-             ((o4 !u8-vec) (u8-vec-set-u64 o3 (fx+ d 24) (fxor p6 (fxshl (fx- p7 4294967296) 32)))))
-        (bgr24-row8 s p-lim (fx+ p 24) (fx+ d 32) o4))))
+      (let* (((o1 !u8-vec) (u8-vec-swizzle16 out d s p mask 0))
+             ((o2 !u8-vec) (u8-vec-swizzle16 o1 (fx+ d 16) s (fx+ p 12) mask 0))
+             ((o3 !u8-vec) (u8-vec-swizzle16 o2 (fx+ d 32) s (fx+ p 24) mask 0))
+             ((o4 !u8-vec) (u8-vec-swizzle16 o3 (fx+ d 48) s (fx+ p 36) mask 0)))
+        (bgr24-row16 s mask p-lim (fx+ p 48) (fx+ d 64) o4))))
 
-  ;; Scalar tail for remaining < 8 pixels at end of a 24-bit BGR row.
+  ;; Scalar tail for remaining < 16 pixels at end of a 24-bit BGR row.
   (def- bgr24-tail ((s str) (end i64) (p-end i64) (p i64) (d i64) (out !u8-vec)) -> !u8-vec
     (if (fx>= p p-end)
       out
@@ -185,20 +180,22 @@
                   (bgr s p))))
         (bgr24-tail s end p-end (fx+ p 3) (fx+ d 4) (u8-vec-set-u32 out d px)))))
 
-  ;; Single-pass 8x-unrolled 24-bit BGR raster decoder (5-reg inner loop + scalar tail, exact bg/bmp-source-row contract).
-  (def- raster-bgr24 ((s str) (w i64) (h i64) (first i64) (stride i64) (end i64) (top bool)
+  ;; SIMD 16-pixel-unrolled 24-bit BGR raster decoder: inline pshufb BGR->RGB0 + L1d-hot AVX2 swizzle4 alpha=0xFF.
+  (def- raster-bgr24 ((s str) (mask u8-vec) (w i64) (h i64) (first i64) (stride i64) (end i64) (top bool)
                       (y i64) (p i64) (d i64) (out !u8-vec)) -> u8-vec
     (if (fx= y h)
       out
       (let* ((p-end (fx+ p (fx* w 3)))
-             (lim-w (fx- p-end 24))
-             (lim-e (fx- end 25))
+             (lim-w (fx- p-end 48))
+             (lim-e (fx- end 52))
              (p-lim (if (fx< lim-w lim-e) lim-w lim-e))
-             (nblk (if (fx>= p-lim p) (fx+ (fx/ (fx- p-lim p) 24) 1) 0))
-             ((o1 !u8-vec) (bgr24-row8 s p-lim p d out))
-             ((o2 !u8-vec) (bgr24-tail s end p-end (fx+ p (fx* nblk 24)) (fx+ d (fxshl nblk 5)) o1))
+             (nblk (if (fx>= p-lim p) (fx+ (fx/ (fx- p-lim p) 48) 1) 0))
+             (px-done (fxshl nblk 4))
+             ((o1 !u8-vec) (bgr24-row16 s mask p-lim p d out))
+             ((o2 !u8-vec) (if (fx> px-done 0) (u8-vec-swizzle4 o1 d o1 d 2696 px-done) o1))
+             ((o3 !u8-vec) (bgr24-tail s end p-end (fx+ p (fx* nblk 48)) (fx+ d (fxshl px-done 2)) o2))
              (ny (fx+ y 1)) (row (bg/bmp-source-row h top ny)))
-        (raster-bgr24 s w h first stride end top ny (fx+ first (fx* row stride)) (fx+ d (fxshl w 2)) o2))))
+        (raster-bgr24 s mask w h first stride end top ny (fx+ first (fx* row stride)) (fx+ d (fxshl w 2)) o3))))
 
   ;; Fast L1d-hot per-row SIMD path for 32-bit BGRA rows: native row copy + immediate in-L1d AVX2/NEON swizzle4 (zero 2nd RAM pass).
   (def- raster-bgra32 ((s str) (w i64) (h i64) (first i64) (stride i64) (top bool) (perm i64)
@@ -241,7 +238,7 @@
          (cond
            ((fx= bits 24)
             (img/image-make w h 4 8
-              (raster-bgr24 s w h (spec-first sp) (spec-stride sp) (spec-end sp) (spec-top-down sp)
+              (raster-bgr24 s (bgr24-shuf-mask) w h (spec-first sp) (spec-stride sp) (spec-end sp) (spec-top-down sp)
                             0 (row-offset sp indices 0) 0 (u8-vec-make bytes 0))))
            ((and (fx= bits 32) (canonical-bgra? m))
             (let* ((perm (if (or alpha (fx= (field-max (masks-a m)) 255)) 1546 2570))
