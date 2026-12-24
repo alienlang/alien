@@ -7,6 +7,7 @@
 ;;;   Swarm 5 (700 trials): live 4x3 replicated reactive change streams + leaderless-window failover.
 
 (import result :as res)
+(import sh :as sh)
 (import acr_net :as net)
 (import db.types :as dbt)
 (import db.store :as st)
@@ -84,15 +85,12 @@
 (def- fsize ((path str)) -> i64 !fs-ro
   (let ((st (sys-stat path))) (if (null st) -1 (car st))))
 
-;; Return preferred absolute path when present, else resolve name via PATH, or "" when missing.
-(def- find-tool ((preferred str) (name str)) -> str (!fs-ro !exec)
-  (if (not (null (sys-stat preferred)))
-    preferred
-    (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " name)) ""))
-           (out (at r 1)))
-      (if (and (fx= (at r 0) 0) (fx> (len out) 1))
-        (sub out 0 (fx- (len out) 1))
-        ""))))
+;; Honor a vetted PATH hit before sh/which, which searches system directories first.
+(def- find-node () -> (? str) (!fs-ro !exec)
+  (let* ((probe (sh/exec-cmd (list "/bin/sh" "-c" "command -v node") ""))
+         (out (at probe 1))
+         (path (if (fx> (len out) 1) (sub out 0 (fx- (len out) 1)) "")))
+    (if (and (fx= (at probe 0) 0) (sh/safe-exe-p path)) path (sh/which "node"))))
 
 ;; Key space upper bound for distributed clusters.
 (def- KMAX () -> i64 1048575)
@@ -367,8 +365,8 @@
          (pl (s1-pschema-loop s3 d1 m0 14001 350 t2))
          (t2b (s1-wb-vac-loop (pg/pager-open-wb d2 64 0 256) (map) (at pl 1) 68 (at pl 2)))
          (t3 (s1-codec-loop 0 270 14099 t2b))
-         (strace-bin (find-tool "/usr/bin/strace" "strace")))
-    (if (fx= (len strace-bin) 0)
+         (strace-bin (sh/which "strace")))
+    (if (null strace-bin)
       (progn (print "[SKIP] s1-strace: strace not found") t3)
       (let* ((_m3 (sys-exec (list "mkdir" "-p" d3) ""))
              (_c3 (ps/pschema-close (s1-del75 (s1-load-init (s1-create-tbl (cat d3 "/base")) 0 600) 0 600)))
@@ -665,8 +663,8 @@
 
 ;; Run the natively stripped driver's 200 wasm32 trials in Node.
 (def- s2-run-wasm32 ((base str) (stripped str) (tal Tally)) -> Tally (!fs !fs-ro !io !exec)
-  (let ((node-bin (find-tool "/usr/local/bin/node" "node")))
-    (if (fx= (len node-bin) 0)
+  (let ((node-bin (find-node)))
+    (if (null node-bin)
       (progn (print "[SKIP] s2-wasm32: node not found") tal)
       (let* ((cjs (cat base "/s2_wasm/run.cjs")) (_w2 (write-file cjs (s2-node-runner-src)))
              (run (sys-exec (list node-bin cjs stripped) ""))
@@ -1074,7 +1072,8 @@
 
 ;; Open file descriptor count of this process.
 (def- s5-fd-count () -> i64 !fs-ro
-  (len (sys-readdir "/proc/self/fd")))
+  (len (or (sys-readdir "/proc/self/fd") (sys-readdir "/dev/fd")
+           (error "cannot count open descriptors"))))
 
 ;; Execute Swarm 5 (700 trials): 4x3 live cluster, 220 writes, leaderless failover + 180 writes,
 ;; 120 cursor-resume writes, gap rejection, stream-apply & FD stability.
@@ -1125,9 +1124,13 @@
 ;; Run all 5 chaos swarms and print per-swarm timings; returns combined Tally.
 (def- run-all-swarms ((exe str) (base str)) -> Tally (!fs !fs-ro !io !actors !try !exec)
   (let* ((a0 (net/acr-monotonic-ns)) (s1 (run-swarm1 exe base))
-         (_1 (print (cat "[SWARM 1] pager_vacuum + inline codec + strace: " (str (tally-pass s1)) "/700 PASS (" (str (elapsed-ms a0)) " ms)")))
+         (_1 (print (cat "[SWARM 1] pager_vacuum + inline codec + strace: "
+                         (str (tally-pass s1)) "/" (str (fx+ (tally-pass s1) (tally-fail s1)))
+                         " PASS (" (str (elapsed-ms a0)) " ms)")))
          (a1 (net/acr-monotonic-ns)) (s2 (run-swarm2 base))
-         (_2 (print (cat "[SWARM 2] --wasm-strip + lanes + wal + wasm32: " (str (tally-pass s2)) "/701 PASS (" (str (elapsed-ms a1)) " ms)")))
+         (_2 (print (cat "[SWARM 2] --wasm-strip + lanes + wal + wasm32: "
+                         (str (tally-pass s2)) "/" (str (fx+ (tally-pass s2) (tally-fail s2)))
+                         " PASS (" (str (elapsed-ms a1)) " ms)")))
          (a2 (net/acr-monotonic-ns)) (s3 (run-swarm3))
          (_3 (print (cat "[SWARM 3] dw_dist_htap + backup_enc S1/S2: " (str (tally-pass s3)) "/700 PASS (" (str (elapsed-ms a2)) " ms)")))
          (a3 (net/acr-monotonic-ns)) (s4 (run-swarm4 exe base))
@@ -1138,11 +1141,13 @@
 
 ;; Own the scratch directory, guarantee pkill + rm -rf cleanup, and report final summary.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
-  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "alndb-w14-c10.XXXXXXXX") "")) ((out str) (at mk 1)))
+  (let* ((exe (car (sys-argv)))
+         (mk (sys-exec (list "mktemp" "-d" "-t" "alndb-w14-c10.XXXXXXXX") ""))
+         ((out str) (at mk 1)))
     (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
       (error "mktemp -d failed")
       (let* ((base (sub out 0 (fx- (len out) 1)))
-             (r (res/from-try (xa-try (lambda () -> Tally (run-all-swarms (sys-readlink "/proc/self/exe") base)))))
+             (r (res/from-try (xa-try (lambda () -> Tally (run-all-swarms exe base)))))
              (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) ""))))
              (_n (nap 200))
              (left (da/dist-alnr-lingering base))
