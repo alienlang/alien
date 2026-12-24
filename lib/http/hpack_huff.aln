@@ -250,21 +250,18 @@
     (if (fx< v 128) (strbuf-push-byte! sb v)
       (push-int7-tail (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7))))
 
-  ;; Inline compact zero-jump-table 1..55-bit (1..7 byte) big-endian EOS-padded tail flush (0 indirect jmp, 0 call overhead!).
+  ;; Inline compact zero-jump-table 1..55-bit (1..7 byte) big-endian EOS-padded tail flush via 1 u64-bswap (0 boxed bools, 0 manual bswap!).
   (defmacro push-tail56-fx! (sb acc nb)
-    `(let* (((sb0# !strbuf) ,sb)
-            (nb# ,nb)
+    `(let* ((nb# ,nb)
             (nbytes# (fxshr (fx+ nb# 7) 3))
             (pad# (fx- (fxshl nbytes# 3) nb#))
             (p# (fxor (fxshl ,acc pad#) (fx- (fxshl 1 pad#) 1)))
-            (hi4# (fx>= nbytes# 4))
-            (r# (if hi4# (fx- nbytes# 4) nbytes#))
-            ((sb1# !strbuf) (if hi4# (strbuf-push-u32! sb0# (bswap32-inline (fxshr p# (fxshl r# 3)))) sb0#))
-            ((sb2# !strbuf) (if (fx>= r# 2)
-                              (let ((w# (fxshr p# (fxshl (fx- r# 2) 3))))
-                                (strbuf-push-u16! sb1# (fxor (fxshl (fxand w# 255) 8) (fxand (fxshr w# 8) 255))))
-                              sb1#)))
-       (if (fx= (fxand r# 1) 1) (strbuf-push-byte! sb2# (fxand p# 255)) sb2#)))
+            (be0# (u64-bswap (u64-shl (u64-or p# 0) (fxshl (fx- 8 nbytes#) 3))))
+            ((sb1# !strbuf) (if (fx>= nbytes# 4) (strbuf-push-u32! ,sb (u64-fx be0# 4294967295)) ,sb))
+            (be1# (if (fx>= nbytes# 4) (u64-shr be0# 32) be0#))
+            ((sb2# !strbuf) (if (not (fx= (fxand nbytes# 2) 0)) (strbuf-push-u16! sb1# (u64-fx be1# 65535)) sb1#))
+            (be2# (if (not (fx= (fxand nbytes# 2) 0)) (u64-shr be1# 16) be1#)))
+       (if (not (fx= (fxand nbytes# 1) 0)) (strbuf-push-byte! sb2# (u64-fx be2# 255)) sb2#)))
 
   ;; Compact zero-jump-table 0..55-bit tail flusher: sb FIRST -> zero-COW __pwf!.
   (def- enc-tail56 ((sb !strbuf) (acc i64) (nb i64)) -> !strbuf
