@@ -10,6 +10,7 @@
 ;;; (Wave 13C) the zero-GC /proc boot id intake, (Wave 13H) the zero-GC edition evidence of use + 6-state verdict, and
 ;;; (Wave 13S) the manifest open plan and log ledger step, (Wave 14F) the ordered S4/S9 retirement schedule,
 ;;; (Wave 14S) engine-file deletion and log descriptor routing, and (Wave 14W) S7 edition selection and fd adoption.
+;;; Waves 15D, 16E and 16K cover bounded reads, vector ancestry, directory scans/listing and vector file admission.
 ;;; Syscalls stay in adm_store_posix.c. All C11 prototypes are verbatim --emit-header lines in adm_leaf_s.h.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
@@ -602,3 +603,15 @@
   (if (!= marker 0) (return (if (u> sz cap) 1 0)))
   (if (or (< sz 0) (u> sz max)) (return -6))
   (return (if (u> sz cap) -11 0)))
+
+;; ADMH stat policy: op 0 borrow, 1 stage, 2 verify reopened copy, 3 export. File kind: -2 missing,
+;; -1 stat error, 0 nonregular, 1 regular. arg is usable staging name capacity or the original size.
+(def adm_sp_s_vec_stat ((op i64) (kind i64) (sz i64) (arg i64)) -> i64
+  (if (u>= op 4) (return -1))
+  (if (= op 2) (return (if (and (= kind 1) (= sz arg)) 0 -6)))
+  (if (and (= op 3) (= kind -2)) (return 0))
+  (if (< kind 0) (return -16))
+  (if (!= kind 1) (return -1))
+  (if (= op 3) (return 0))
+  (if (or (< sz 84) (> sz 67108864)) (return -6))
+  (return (if (and (= op 1) (u< arg 64)) -1 op)))
