@@ -186,8 +186,8 @@
   ;; Dense dtype format from torch_dtype / dtype (top level or text_config); bf16 when absent.
   (def- dtype-format ((m any)) -> (pair bool str)
     (let* ((tc (j/jget-map m "text_config" nil))
-           (ps (append (list (cons m "torch_dtype") (cons m "dtype"))
-                       (if (null tc) nil (list (cons tc "torch_dtype") (cons tc "dtype")))))
+           (ps (cons (cons m "torch_dtype") (cons (cons m "dtype")
+                     (if (null tc) nil (list (cons tc "torch_dtype") (cons tc "dtype"))))))
            (dr (first-dtype ps)))
       (if (not (car dr))
         dr
@@ -198,16 +198,15 @@
             ((equal d "float32") (cons t "fp32"))
             (t (cons nil (cat "unsupported dtype '" d "'"))))))))
 
-  ;; True when name has the given lowercase extension.
-  (def- has-ext-p ((name str) (ext str)) -> bool
-    (s/ends-with (string-downcase name) ext))
+  ;; True when a lowercased name has ext and is not an adapter, sharing one downcase.
+  (def- weight-cand-p ((lc str) (ext str)) -> bool
+    (and (s/ends-with lc ext) (not (adapter-p lc))))
 
   ;; Counts weight files (adapters excluded) in fs whose name ends with ext.
+  ;; @opt-hot
   (def- count-ext ((fs (list (pair str i64))) (ext str) (acc i64)) -> i64
-    (cond
-      ((null fs) acc)
-      ((and (has-ext-p (car (car fs)) ext) (not (adapter-p (car (car fs))))) (count-ext (cdr fs) ext (fx+ acc 1)))
-      (t (count-ext (cdr fs) ext acc))))
+    (if (null fs) acc
+      (count-ext (cdr fs) ext (if (weight-cand-p (string-downcase (car (car fs))) ext) (fx+ acc 1) acc))))
 
   ;; Detects the weight format from the config, hf_quant_config.json (hfq, may be nil) and file list:
   ;; (t . format) or (nil . message). Rejects non-object quantization_config / text_config / hfq.
@@ -233,17 +232,16 @@
   (def- shard-ext ((fmt str)) -> str
     (if (equal fmt "gguf") ".gguf" ".safetensors"))
 
-  ;; True for non-weight files that share the weight extension (LoRA adapters).
-  (def- adapter-p ((name str)) -> bool
-    (let ((lc (string-downcase name)))
-      (or (s/starts-with lc "adapter_") (s/contains lc "adapter_model"))))
+  ;; True for lowercased non-weight files that share the weight extension (LoRA adapters).
+  (def- adapter-p ((lc str)) -> bool
+    (or (s/starts-with lc "adapter_") (s/contains lc "adapter_model")))
 
   ;; Weight candidates: files with the format's extension that are not adapters.
+  ;; @opt-hot
   (def- weight-cands ((fs (list (pair str i64))) (ext str) (acc (list (pair str i64)))) -> (list (pair str i64))
     (cond
       ((null fs) (reverse acc))
-      ((and (has-ext-p (car (car fs)) ext) (not (adapter-p (car (car fs)))))
-       (weight-cands (cdr fs) ext (cons (car fs) acc)))
+      ((weight-cand-p (string-downcase (car (car fs))) ext) (weight-cands (cdr fs) ext (cons (car fs) acc)))
       (t (weight-cands (cdr fs) ext acc))))
 
   ;; True when s contains no path separator ('/' or '\') or NUL byte.
@@ -267,11 +265,9 @@
           (validate-cands (cdr cs) ext)))))
 
   ;; Returns the first duplicate filename in ps, or "" when all names are distinct.
-  (def- first-dup-name ((ps (list (pair str i64))) (seen (map str bool))) -> str
-    (if (null ps)
-      ""
-      (let ((nm (car (car ps))))
-        (if (has seen nm) nm (first-dup-name (cdr ps) (put seen nm t))))))
+  (def- first-dup-name ((ps (list (pair str i64))) (seen (!map str bool))) -> str
+    (if (null ps) ""
+      (let ((nm (car (car ps)))) (if (has seen nm) nm (first-dup-name (cdr ps) (put seen nm t))))))
 
   ;; Fixnum value of a 1..9 digit run, else -1 (longer runs would be BigInts).
   (def- small-digits ((d str)) -> i64
@@ -332,14 +328,14 @@
 
   ;; Picks shards from plain (non-indexed) candidates: exactly one, or a unique canonical one (no duplicate names).
   (def- select-plain ((ps (list (pair str i64))) (ext str)) -> (pair bool any)
-    (let ((dup (first-dup-name ps (map)))
-          (cs (canonical-plains ps nil)))
-      (cond
-        ((null ps) (cons nil (cat "zero weight shards (" ext ")")))
-        ((fx> (len dup) 0) (cons nil (cat "duplicate weight shard name '" dup "'")))
-        ((null (cdr ps)) (cons t ps))
-        ((and (not (null cs)) (null (cdr cs))) (cons t cs))
-        (t (cons nil (cat "ambiguous weight files: " (str (length ps)) " non-indexed " ext " files"))))))
+    (if (null ps) (cons nil (cat "zero weight shards (" ext ")"))
+      (let* (((seen (!map str bool)) (make-map)) (dup (first-dup-name ps seen)))
+        (cond
+          ((fx> (len dup) 0) (cons nil (cat "duplicate weight shard name '" dup "'")))
+          ((null (cdr ps)) (cons t ps))
+          (t (let ((cs (canonical-plains ps nil)))
+               (if (and (not (null cs)) (null (cdr cs))) (cons t cs)
+                 (cons nil (cat "ambiguous weight files: " (str (length ps)) " non-indexed " ext " files")))))))))
 
   ;; Selects the weight shards for a format: one complete "-of-N" set (distinct indices 1..N, one prefix; plain
   ;; duplicates such as consolidated.safetensors ignored), else exactly one plain file; adapters never count.
@@ -364,6 +360,7 @@
 
   ;; Sum of selected shard sizes: >0 when all sizes are positive and sum <= 2^56, 0 when all sizes are 0
   ;; (synthetic unknown), or -2 when any size is negative, mixed with 0, or exceeds 2^56 (must fail closed).
+  ;; @opt-hot
   (def- shard-bytes ((fs (list (pair str i64))) (acc i64) (seen-pos bool) (seen-zero bool)) -> i64
     (if (null fs)
       (if seen-zero (if seen-pos -2 0) acc)
@@ -426,15 +423,20 @@
 
   ;; Weight bytes: exact selected-shard sizes when positive, else BigInt-safe params x storage cost when all
   ;; shard sizes are 0 (unknown); -1 on negative, mixed-zero, oversized (> 2^56) or unknown sizes.
+  (def- weight-bytes-of ((exact i64) (fmt str) (params i64)) -> i64
+    (cond
+      ((fx> exact 0) exact) ((fx< exact 0) -1)
+      ((fx> params 0)
+       (let ((qb (quarter-bits fmt)))
+         (if (fx> qb 0)
+           (let (((est int) (/ (* params qb) 32)))
+             (if (and (fixnump est) (> est 0) (<= est 72057594037927936)) est -1))
+           -1)))
+      (t -1)))
+
+  ;; Weight bytes of shards, by the shard-bytes rule above.
   (def md-weight-bytes ((shards (list (pair str i64))) (fmt str) (params i64)) -> i64
-    (let ((exact (shard-bytes shards 0 nil nil)))
-      (cond
-        ((fx> exact 0) exact)
-        ((fx< exact 0) -1)
-        ((and (fx> params 0) (fx> (quarter-bits fmt) 0))
-         (let (((est int) (/ (* params (quarter-bits fmt)) 32)))
-           (if (and (fixnump est) (> est 0) (<= est 72057594037927936)) est -1)))
-        (t -1))))
+    (weight-bytes-of (shard-bytes shards 0 nil nil) fmt params))
 
   ;; ---------------------------------------------------------------------------
   ;; Recommendations
@@ -512,7 +514,7 @@
            (nkv (cfg-int m "num_key_value_heads" 0))
            (sbytes (shard-bytes shards 0 nil nil))
            (params (md-estimate-params m arch))
-           (bytes (md-weight-bytes shards fmt params))
+           (bytes (weight-bytes-of sbytes fmt params))
            (gguf (equal fmt "gguf"))
            (mem-tp (if gguf 1 (md-recommend-tp bytes vram-gib nheads)))
            (eng (md-recommend-engine arch fmt mem-tp))
@@ -571,7 +573,8 @@
 
   ;; True when name looks like a weight candidate (safetensors or gguf, not an adapter).
   (def- weight-name-p ((name str)) -> bool
-    (and (not (adapter-p name)) (or (has-ext-p name ".safetensors") (has-ext-p name ".gguf"))))
+    (let ((lc (string-downcase name)))
+      (and (not (adapter-p lc)) (or (s/ends-with lc ".safetensors") (s/ends-with lc ".gguf")))))
 
   ;; Lists (name . bytes) for regular files in dir; maps 0-byte files to -1 so truncated on-disk shards
   ;; fail closed instead of falling back to config estimates, and rejects non-regular files (FIFOs, sockets).

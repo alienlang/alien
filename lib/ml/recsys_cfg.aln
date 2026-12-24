@@ -61,7 +61,7 @@
     (if (null lens)
       (reverse acc)
       (let ((l (car lens)))
-        (if (or (fx< l 0) (fx> l (fx- 1152921504606846975 cur)))
+        (if (or (fx< l 0) (fx< (fx+ cur l) cur))
           (error "jagged-bag-from-lengths: invalid or overflowing bag length")
           (let ((nxt (fx+ cur l)))
             (lengths-to-offsets-loop (cdr lens) nxt (cons nxt acc)))))))
@@ -85,7 +85,7 @@
        (error "csr-bag-from-offsets: first offset must be 0"))
       (t
        (let* ((total-len (validate-csr-offsets-loop 0 (cdr offsets)))
-              (b (fx- (len offsets) 1))
+              (n (len offsets))
               (val-len (len values)))
          (cond
            ((not (fx= total-len val-len))
@@ -93,9 +93,9 @@
            ((and (not (null weights-opt)) (not (fx= (len weights-opt) val-len)))
             (error "csr-bag-from-offsets: weights length must equal values length"))
            (t
-            (make-csrbag b
+            (make-csrbag (fx- n 1)
                          (ten/tensor-from-i64-list (list val-len) values)
-                         (ten/tensor-from-i64-list (list (fx+ b 1)) offsets)
+                         (ten/tensor-from-i64-list (list n) offsets)
                          (if (null weights-opt)
                            nil
                            (ten/tensor-from-f32-list (list val-len) weights-opt)))))))))
@@ -107,34 +107,31 @@
 
   ;; Returns flat upper-triangular indices for F sparse features and one dense feature.
   (def dlrm-triu-indices ((num-sparse i64)) -> ten/Tensor
-    (let* ((idxs (dcfg/dlrm-triu-indices-list num-sparse))
-           (m (fx+ num-sparse 1)))
-      (ten/tensor-from-i64-list (list (fx/ (fx* m num-sparse) 2)) idxs)))
+    (ten/tensor-from-i64-list (list (fx/ (fx* (fx+ num-sparse 1) num-sparse) 2))
+                             (dcfg/dlrm-triu-indices-list num-sparse)))
 
   ;; Inserts all entries from sub-map into flat map acc with string prefix.
+  ;; @opt-hot
   (def- flatten-sub-loop ((prefix str) (sub (map str ten/Tensor))
-                          (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-    (if (null ks)
-      acc
-      (let ((k (car ks)))
-        (flatten-sub-loop prefix sub (cdr ks)
-                          (put acc (cat prefix k) (get sub k))))))
+                          (ks (list str)) (acc (!map str ten/Tensor))) -> (!map str ten/Tensor)
+    (if (null ks) acc
+      (let ((k (car ks))) (flatten-sub-loop prefix sub (cdr ks) (put acc (cat prefix k) (get sub k))))))
 
   ;; Flattens a 2-level {"sparse": {...}, "dense": {...}} PyTree into flat "sparse.*" / "dense.*" keys.
   (def flatten-param-tree ((params (map str (map str ten/Tensor)))) -> (map str ten/Tensor)
-    (let* ((sp (map-get-or params "sparse" (map)))
-           (dn (map-get-or params "dense" (map)))
-           (m1 (flatten-sub-loop "sparse." sp (map-keys sp) (map))))
+    (let* ((sp (or (get params "sparse") (map)))
+           (dn (or (get params "dense") (map)))
+           ((m0 (!map str ten/Tensor)) (make-map))
+           ((m1 (!map str ten/Tensor)) (flatten-sub-loop "sparse." sp (map-keys sp) m0)))
       (flatten-sub-loop "dense." dn (map-keys dn) m1)))
 
   ;; Splits flat "sparse.*" and "dense.*" keys back into a 2-level {"sparse": {...}, "dense": {...}} PyTree.
+  ;; @opt-hot
   (def- unflatten-loop ((flat (map str ten/Tensor)) (ks (list str))
                         (sp (map str ten/Tensor)) (dn (map str ten/Tensor))) -> (map str (map str ten/Tensor))
     (if (null ks)
       (put (put (map) "sparse" sp) "dense" dn)
-      (let* ((k (car ks))
-             (v (get flat k))
-             (n (len k)))
+      (let* ((k (car ks)) (v (get flat k)) (n (len k)))
         (cond
           ((and (fx> n 7) (equal (sub k 0 7) "sparse."))
            (unflatten-loop flat (cdr ks) (put sp (sub k 7 n) v) dn))

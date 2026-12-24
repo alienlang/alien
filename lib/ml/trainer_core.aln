@@ -131,10 +131,6 @@
   ;; Small internal helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns pi in IEEE-754 f64.
-  (def- pi-f64 () -> f64
-    3.141592653589793)
-
   ;; Returns t iff x is a finite non-negative f64.
   (def- finite-nonneg-p ((x f64)) -> bool
     (and (num/f64-finite-p x) (num/f64-ge x 0.0)))
@@ -149,7 +145,7 @@
 
   ;; Returns t iff v is an exact integer within the non-negative 61-bit fixnum range [0, 2^60 - 1].
   (def- fixnum-nonneg-p ((v any)) -> bool
-    (and (exact-int-p v) (>= v 0) (<= v 1152921504606846975)))
+    (and (fixnump v) (fx>= v 0)))
 
   ;; Converts an exact integer or finite f64 value to f64, or returns nil.
   (def- as-finite-f64 ((v any)) -> (? f64)
@@ -183,14 +179,13 @@
       (cons 'err (cat "trainer_core: field " field " must be a JSON array"))
       (json-vec-to-str-list-loop v (fx- (len v) 1) nil)))
 
-  ;; Validates that every entry in a JSON object map has string keys and string values.
-  (def- validate-str-map-loop ((m any) (ks (list any)) (acc (map str str))) -> (pair sym any)
-    (if (null ks)
-      (cons 'ok acc)
-      (let* ((k (car ks))
-             (v (get m k)))
-        (if (and (stringp k) (stringp v))
-          (validate-str-map-loop m (cdr ks) (put acc k v))
+  ;; Validates string keys and values in place, returning the map itself, not a rebuilt copy.
+  ;; @opt-hot
+  (def- validate-str-map-loop ((m any) (ks (list any))) -> (pair sym any)
+    (if (null ks) (cons 'ok m)
+      (let ((k (car ks)))
+        (if (and (stringp k) (stringp (get m k)))
+          (validate-str-map-loop m (cdr ks))
           (cons 'err "trainer_core: sha256_map must map string filenames to string digests")))))
 
   ;; ---------------------------------------------------------------------------
@@ -249,7 +244,7 @@
   ;; Cosine interpolates smoothly from start-lr down to end-lr over progress in [0.0, 1.0].
   (def- cosine-interp ((start-lr f64) (end-lr f64) (progress f64)) -> f64
     (let* ((p (cond ((f64< progress 0.0) 0.0) ((f64> progress 1.0) 1.0) (t progress)))
-           (coeff (f64* 0.5 (f64+ 1.0 (mp/cos (f64* (pi-f64) p))))))
+           (coeff (f64* 0.5 (f64+ 1.0 (mp/cos (f64* 3.141592653589793 p))))))
       (f64+ end-lr (f64* coeff (f64- start-lr end-lr)))))
 
   ;; Evaluates Smith & Topin 2019 3-phase OneCycleLR (warm-up -> cosine cool-down -> final anneal).
@@ -274,15 +269,7 @@
            (t
             (let* ((max-p1 (fx- total-steps 2))
                    (raw-f (num/f64-floor (f64* pct-start (f64 total-steps))))
-                   (p1 (cond
-                         ((f64< raw-f 1.0) 1)
-                         ((num/f64-ge raw-f (f64 max-p1)) max-p1)
-                         ((num/f64-ge raw-f 1152921504606846975.0) max-p1)
-                         (t (let ((raw-p1 (f64->int raw-f)))
-                              (cond
-                                ((fx< raw-p1 1) 1)
-                                ((fx> raw-p1 max-p1) max-p1)
-                                (t raw-p1))))))
+                   (p1 (cond ((f64< raw-f 1.0) 1) ((num/f64-ge raw-f (f64 max-p1)) max-p1) (t (f64->int raw-f))))
                    (rem-steps (fx- total-steps p1))
                    (p2-end (if (fx< p1 rem-steps)
                              (fx* 2 p1)
@@ -457,16 +444,11 @@
 
   ;; Serializes a TrainStepMetric to a compact deterministic JSON object string.
   (def train-metric-to-json ((m TrainStepMetric)) -> str
-    (let ((obj (put (put (put (put (put (put (put (put (map)
-                                                       "step" (trainstepmetric-step m))
-                                                  "loss" (f64-or-null (trainstepmetric-loss m)))
-                                             "grad_norm" (f64-or-null (trainstepmetric-grad-norm m)))
-                                        "lr" (f64-or-null (trainstepmetric-lr m)))
-                                   "loss_scale" (f64-or-null (trainstepmetric-loss-scale m)))
-                              "skipped" (sjson/json-bool (trainstepmetric-skipped-p m)))
-                         "step_ms" (f64-or-null (trainstepmetric-step-ms m)))
-                    "samples_per_sec" (f64-or-null (trainstepmetric-samples-per-sec m)))))
-      (sjson/encode obj)))
+    (sjson/encode (map "step" (trainstepmetric-step m) "loss" (f64-or-null (trainstepmetric-loss m))
+      "grad_norm" (f64-or-null (trainstepmetric-grad-norm m)) "lr" (f64-or-null (trainstepmetric-lr m))
+      "loss_scale" (f64-or-null (trainstepmetric-loss-scale m)) "skipped" (sjson/json-bool (trainstepmetric-skipped-p m))
+      "step_ms" (f64-or-null (trainstepmetric-step-ms m))
+      "samples_per_sec" (f64-or-null (trainstepmetric-samples-per-sec m)))))
 
   ;; Parses a single JSONL line into (ok . TrainStepMetric) or (err . reason).
   (def train-metric-from-json ((line str)) -> (pair sym any)
@@ -515,17 +497,10 @@
           (best (earlystopstate-best-loss state))
           (bad (earlystopstate-bad-epochs state))
           (has-b (earlystopstate-has-best state)))
-      (cond
-        ((not (num/f64-finite-p eval-loss))
-         (let* ((bad1 (fx+ bad 1))
-                (stop-p (and (fx> pat 0) (fx>= bad1 pat))))
-           (cons (make-earlystopstate pat md best bad1 has-b) stop-p)))
-        ((or (not has-b) (f64< eval-loss (f64- best md)))
-         (cons (make-earlystopstate pat md eval-loss 0 t) nil))
-        (t
-         (let* ((bad1 (fx+ bad 1))
-                (stop-p (and (fx> pat 0) (fx>= bad1 pat))))
-           (cons (make-earlystopstate pat md best bad1 has-b) stop-p))))))
+      (if (and (num/f64-finite-p eval-loss) (or (not has-b) (f64< eval-loss (f64- best md))))
+        (cons (make-earlystopstate pat md eval-loss 0 t) nil)
+        (let ((bad1 (fx+ bad 1)))
+          (cons (make-earlystopstate pat md best bad1 has-b) (and (fx> pat 0) (fx>= bad1 pat)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Checkpoint Manifest Serialization and Sharding Helpers
@@ -541,22 +516,14 @@
 
   ;; Serializes a CkptManifest to a deterministic RFC 8259 JSON string.
   (def ckpt-manifest-to-json ((m CkptManifest)) -> str
-    (let ((obj (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
-                                                                                      "format_version" (ckptmanifest-format-version m))
-                                                                                 "step" (ckptmanifest-step m))
-                                                                            "epoch" (ckptmanifest-epoch m))
-                                                                       "shard_idx" (ckptmanifest-shard-idx m))
-                                                                  "row_cursor" (ckptmanifest-row-cursor m))
-                                                             "lr" (f64-or-null (ckptmanifest-lr m)))
-                                                        "loss_scale" (f64-or-null (ckptmanifest-loss-scale m)))
-                                                   "best_eval_loss" (f64-or-null (ckptmanifest-best-eval-loss m)))
-                                              "shard_files" (str-list-to-vec (ckptmanifest-shard-files m)))
-                                         "opt_shard_files" (str-list-to-vec (ckptmanifest-opt-shard-files m)))
-                                    "sha256_map" (ckptmanifest-sha256-map m))
-                               "opt_step" (ckptmanifest-opt-step m))
-                          "scaler_good_steps" (ckptmanifest-scaler-good-steps m))
-                     "early_stop_bad_epochs" (ckptmanifest-early-stop-bad-epochs m))))
-      (sjson/encode obj)))
+    (sjson/encode (map "format_version" (ckptmanifest-format-version m) "step" (ckptmanifest-step m)
+      "epoch" (ckptmanifest-epoch m) "shard_idx" (ckptmanifest-shard-idx m) "row_cursor" (ckptmanifest-row-cursor m)
+      "lr" (f64-or-null (ckptmanifest-lr m)) "loss_scale" (f64-or-null (ckptmanifest-loss-scale m))
+      "best_eval_loss" (f64-or-null (ckptmanifest-best-eval-loss m))
+      "shard_files" (str-list-to-vec (ckptmanifest-shard-files m))
+      "opt_shard_files" (str-list-to-vec (ckptmanifest-opt-shard-files m)) "sha256_map" (ckptmanifest-sha256-map m)
+      "opt_step" (ckptmanifest-opt-step m) "scaler_good_steps" (ckptmanifest-scaler-good-steps m)
+      "early_stop_bad_epochs" (ckptmanifest-early-stop-bad-epochs m))))
 
   ;; Parses a deterministic JSON string into (ok . CkptManifest) or (err . reason).
   (def ckpt-manifest-from-json ((raw str)) -> (pair sym any)
@@ -566,8 +533,10 @@
         (let ((obj (cdr jr)))
           (if (not (mapp obj))
             (cons 'err "ckpt-manifest-from-json: expected JSON object")
-            (let ((fv (get obj "format_version"))
-                  (step (get obj "step"))
+            (let ((fv (get obj "format_version")))
+              (if (not (and (fixnump fv) (fx= fv 1)))
+                (cons 'err "ckpt-manifest-from-json: unsupported or missing format_version")
+                (let* ((step (get obj "step"))
                   (epoch (get obj "epoch"))
                   (sidx (get obj "shard_idx"))
                   (rc (get obj "row_cursor"))
@@ -580,13 +549,11 @@
                   (ost
                     (cond
                       ((has obj "opt_step") (get obj "opt_step"))
-                      ((exact-int-p (get obj "step")) (get obj "step"))
+                      ((exact-int-p step) step)
                       (t -1)))
                   (sgs (if (has obj "scaler_good_steps") (get obj "scaler_good_steps") 0))
                   (esb (if (has obj "early_stop_bad_epochs") (get obj "early_stop_bad_epochs") 0)))
               (cond
-                ((not (and (exact-int-p fv) (= fv 1)))
-                 (cons 'err "ckpt-manifest-from-json: unsupported or missing format_version"))
                 ((or (not (fixnum-nonneg-p step))
                      (not (fixnum-nonneg-p epoch))
                      (not (fixnum-nonneg-p sidx))
@@ -613,31 +580,27 @@
                           (let ((osfr (json-vec-to-str-list osf-raw "opt_shard_files")))
                             (if (not (eq (car osfr) 'ok))
                               osfr
-                              (let ((shmr (validate-str-map-loop sha-raw (map-keys sha-raw) (map))))
+                              (let ((shmr (validate-str-map-loop sha-raw (map-keys sha-raw))))
                                 (if (not (eq (car shmr) 'ok))
                                   shmr
                                   (cons 'ok (make-ckptmanifest step epoch sidx rc lr ls bel
                                                                (cdr sfr) (cdr osfr) (cdr shmr)
-                                                               ost sgs fv esb)))))))))))))))))))
+                                                               ost sgs fv esb)))))))))))))))))))))
 
-  ;; Assigns sorted parameter keys round-robin into a map of bucket index to shard map.
+  ;; Assigns sorted keys round-robin, wrapping the bucket index instead of dividing per key.
+  ;; @opt-hot
   (def- shard-assign-loop ((ks (list str)) (params (map str ten/Tensor))
                            (buckets (map i64 (map str ten/Tensor)))
-                           (idx i64) (k i64)) -> (map i64 (map str ten/Tensor))
-    (if (null ks)
-      buckets
-      (let* ((name (car ks))
-             (bidx (fxmod idx k))
-             (cur (map-get-or buckets bidx (map)))
-             (upd (put cur name (get params name))))
-        (shard-assign-loop (cdr ks) params (put buckets bidx upd) (fx+ idx 1) k))))
+                           (bidx i64) (k i64)) -> (map i64 (map str ten/Tensor))
+    (if (null ks) buckets
+      (let* ((name (car ks)) (cur (map-get-or buckets bidx (map))) (upd (put cur name (get params name))))
+        (shard-assign-loop (cdr ks) params (put buckets bidx upd)
+                           (if (fx= (fx+ bidx 1) k) 0 (fx+ bidx 1)) k))))
 
   ;; Converts a bucket map into a list of k shard maps in shard index order 0..k-1.
   (def- buckets-to-shard-list ((buckets (map i64 (map str ten/Tensor))) (i i64)
                                (acc (list (map str ten/Tensor)))) -> (list (map str ten/Tensor))
-    (if (fx< i 0)
-      acc
-      (buckets-to-shard-list buckets (fx- i 1) (cons (map-get-or buckets i (map)) acc))))
+    (if (fx< i 0) acc (buckets-to-shard-list buckets (fx- i 1) (cons (map-get-or buckets i (map)) acc))))
 
   ;; Deterministically partitions a parameter map into num-shards balanced shard maps by sorted key order.
   (def shard-param-map ((params (map str ten/Tensor)) (num-shards i64)) -> (list (map str ten/Tensor))

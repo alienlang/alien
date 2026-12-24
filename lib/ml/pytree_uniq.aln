@@ -101,6 +101,7 @@
                           (cons (list 'visit (car rev-xs) (join-path path (cat "l" (str i)))) stk))))
 
   ;; Iterative explicit-stack PyTree flattener (O(1) call stack, Wasm32 --wasm-compact safe).
+  ;; @opt-hot
   (def- flatten-worklist ((stk (list any)) (vals (list PyTreeDef))
                           (leaves (list (pair str ten/Tensor)))) -> (pair PyTreeDef (list (pair str ten/Tensor)))
     (if (null stk)
@@ -160,6 +161,7 @@
                 (flatten-worklist rest (cons (make-pytreedef 'const x nil 0) vals) leaves)))))))))
 
   ;; Strips path strings from (path . tensor) pairs, preserving order.
+  ;; @opt-hot
   (def- strip-paths ((ps (list (pair str ten/Tensor))) (acc (list ten/Tensor))) -> (list ten/Tensor)
     (if (null ps)
       (reverse acc)
@@ -194,6 +196,7 @@
       (zip-put-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
 
   ;; Iterative explicit-stack PyTree unflattener (O(1) call stack, Wasm32 --wasm-compact safe).
+  ;; @opt-hot
   (def- unflatten-worklist ((stk (list any)) (vals (list any)) (leaves (list any))) -> (pair sym any)
     (if (null stk)
       (mk-ok (cons (car vals) leaves))

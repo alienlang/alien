@@ -128,9 +128,9 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Inserts idx into an ascending list, keeping cluster bindings in topological order.
+  ;; @opt-hot
   (def insert-asc ((idx i64) (xs (list i64)) (prev (list i64))) -> (list i64)
-    (if (or (null xs) (fx< idx (car xs)))
-      (append (reverse prev) (cons idx xs))
+    (if (or (null xs) (fx< idx (car xs))) (append (reverse prev) (cons idx xs))
       (insert-asc idx (cdr xs) (cons (car xs) prev))))
 
   ;; Sorts node indices ascending (topological order) by insertion.
@@ -208,6 +208,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Drops unit dimensions and merges dimension pairs that are contiguous with each other.
+  ;; @opt-hot
   (def- collapse ((dims (list i64)) (strides (list i64)) (acc-d (list i64)) (acc-s (list i64)))
     -> (pair (list i64) (list i64))
     (cond
@@ -259,7 +260,7 @@
   (def- scalar-part-p ((nmap vec) (n gr/MlNode)) -> bool
     (let ((ins (gr/mlnode-input-idxs n)))
       (and (eq (gr/mlnode-kind n) 'op) (eq (gr/mlnode-op n) 'expand) (pairp ins)
-           (null (gr/mlnode-shape (at nmap (car ins)))) (materialized-p (at nmap (car ins))))))
+           (let ((src (at nmap (car ins)))) (and (null (gr/mlnode-shape src)) (materialized-p src))))))
 
   ;; True for a positive-zero f32 fill, which a concat part emits as a literal.
   (def- zero-fill-p ((n gr/MlNode)) -> bool
@@ -290,21 +291,22 @@
            (ax (if (and (pairp a) (fixnump (car a))) (if (fx< (car a) 0) (fx+ (car a) rank) (car a)) -1)))
       (if (and (eq (gr/mlnode-dtype n) 'f32) (equal shape target-sh) (fx>= ax 0) (fx< ax rank)
                (fx> (_cu/prod-2 shape 1) 0) (fx<= (_cu/prod-2 shape 1) (i32-max)))
-        (let ((parts (concat-parts (gr/mlnode-input-idxs n) nmap ax 0 nil)))
-          (if (and (pairp parts) (fx> (concat-nparams parts 0) 0) (fx<= (concat-nparams parts 0) (max-parts)))
+        (let* ((parts (concat-parts (gr/mlnode-input-idxs n) nmap ax 0 nil))
+               (np (if (pairp parts) (concat-nparams parts 0) 0)))
+          (if (and (pairp parts) (fx> np 0) (fx<= np (max-parts)))
             (list (gr/mlnode-idx n)
-                  (list 'concat (gr/mlnode-idx n) (_cu/prod-2 (take ax shape nil) 1) (nth ax shape)
-                        (_cu/prod-2 (nthcdr-i (fx+ ax 1) shape) 1) parts))
+                  (list 'concat (gr/mlnode-idx n) (prod-n ax shape 1) (nth ax shape)
+                        (prod-n (fx- -2 ax) shape 1) parts))
             nil))
         nil)))
 
-  ;; The first k elements of xs.
-  (def- take ((k i64) (xs (list i64)) (acc (list i64))) -> (list i64)
-    (if (or (fx<= k 0) (null xs)) (reverse acc) (take (fx- k 1) (cdr xs) (cons (car xs) acc))))
-
-  ;; xs without its first k elements.
-  (def- nthcdr-i ((k i64) (xs (list i64))) -> (list i64)
-    (if (or (fx<= k 0) (null xs)) xs (nthcdr-i (fx- k 1) (cdr xs))))
+  ;; Product of the first k elements, or of the suffix after -k-1 skips when k is negative.
+  ;; @opt-hot
+  (def- prod-n ((k i64) (xs (list i64)) (acc i64)) -> i64
+    (cond
+      ((or (fx= k 0) (null xs)) acc)
+      ((fx< k -1) (prod-n (fx+ k 1) (cdr xs) acc))
+      (t (prod-n (if (fx< k 0) k (fx- k 1)) (cdr xs) (fx* acc (car xs))))))
 
   ;; Classifies an outside cluster input as a strided view, concat or exclusive axis sum read in place.
   ;; A slice stored by its source's kernel is read from its own buffer.
@@ -342,8 +344,8 @@
                (fixnump (cadr a)) (fixnump (at a 2))
                (fx>= (cadr a) 0) (fx< (cadr a) (at a 2)) (fx<= (at a 2) (nth ax ssh))
                (fx> (_cu/prod-2 ssh 1) 0) (fx<= (_cu/prod-2 ssh 1) (i32-max)))
-        (list (car (gr/mlnode-input-idxs n)) (_cu/prod-2 (take ax ssh nil) 1) (nth ax ssh)
-              (_cu/prod-2 (nthcdr-i (fx+ ax 1) ssh) 1) (cadr a) (at a 2))
+        (list (car (gr/mlnode-input-idxs n)) (prod-n ax ssh 1) (nth ax ssh)
+              (prod-n (fx- -2 ax) ssh 1) (cadr a) (at a 2))
         nil)))
 
   ;; Writes a store member's value(s) into its output parameter p: the source value (first of syms) into a
@@ -577,7 +579,7 @@
       (if (and (eq (gr/mlnode-dtype n) 'f32) (pairp ins) (pairp (cdr ins)) (fx>= ax 0) (fx< ax rank)
                (fx= (length psh) rank) (same-parts-p ins nmap psh) (fx> (_cu/prod-2 psh 1) 0)
                (fx<= (_cu/prod-2 shape 1) (i32-max)))
-        (list 'concat (_cu/prod-2 (take ax psh nil) 1) (nth ax psh) (_cu/prod-2 (nthcdr-i (fx+ ax 1) psh) 1) (nth ax shape))
+        (list 'concat (prod-n ax psh 1) (nth ax psh) (prod-n (fx- -2 ax) psh 1) (nth ax shape))
         nil)))
 
   ;; Writes part value j of syms at its concat offset: part element e lands at

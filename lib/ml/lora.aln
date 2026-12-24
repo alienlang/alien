@@ -56,12 +56,6 @@
          (error "lora: alpha / rank must be finite in f32"))
         (t t))))
 
-  ;; Converts an integer seed or Philox key pair into a normalized Philox key pair.
-  (def- seed-to-key ((seed any)) -> (pair i64 i64)
-    (if (pairp seed)
-      (ph/rng-key (car seed) (cdr seed))
-      (ph/rng-key-from-int seed)))
-
   ;; Returns t iff string key ends with any suffix in suffixes.
   (def- matches-any-suffix-p ((k str) (suffixes (list str))) -> bool
     (cond
@@ -77,8 +71,7 @@
   ;; no adapters, and d0 > 0 keeps the 1/sqrt(d0) init scale finite).
   (def- adaptable-weight-p ((w ten/Tensor)) -> bool
     (and (fx= (ten/tensor-rank w) 2)
-         (fx> (car (ten/tensor-shape w)) 0)
-         (fx> (cadr (ten/tensor-shape w)) 0)))
+         (let ((sh (ten/tensor-shape w))) (and (fx> (car sh) 0) (fx> (cadr sh) 0)))))
 
   ;; Initializes LoRA A/B adapter tensors for all matching non-empty 2D weights in sorted key order.
   (def- init-adapters-loop ((ks (list str)) (base-params (map str ten/Tensor))
@@ -94,7 +87,7 @@
                  (d1 (car (cdr sh)))
                  (dt (ten/tensor-dtype w))
                  (r (loraconfig-rank lora-cfg))
-                 (std (if (fx<= d0 0) 0.0 (f64/ 1.0 (f64sqrt (f64 d0)))))
+                 (std (f64/ 1.0 (f64sqrt (f64 d0))))
                  (a-f32 (nn/init-normal-tensor (ph/rng-split key idx) (list d0 r) std))
                  (a (if (eq dt 'f32) a-f32 (ten/ml-eval-pure (ops/t-cast a-f32 dt))))
                  (b (ten/ml-eval-pure (ten/tensor-zeros (list r d1) dt)))
@@ -117,19 +110,18 @@
         (t t))))
 
   ;; Rounds f64 to IEEE f32 via zero-alloc bin_codec (bit-identical to num/f32-round).
-  (def- f32-round-fast ((x f64)) -> f64
-    (bc/bits-to-f32 (bc/f32-to-bits x)))
+  (defmacro f32-round-fast (x) `(bc/bits-to-f32 (bc/f32-to-bits ,x)))
 
-  ;; Packs a contiguous pure buffer (f32-vec or pvec) of f64 values into a flat f64-vec for fast inner loops.
-  (def- pvec-to-f64-vec-loop ((pv any) (i i64) (acc (list f64))) -> f64-vec
-    (if (fx< i 0)
-      (f64-vec-from-list acc)
-      (pvec-to-f64-vec-loop pv (fx- i 1) (cons (if (f32-vecp pv) (f32-vec-ref pv i) (pvec-ref pv i)) acc))))
+  ;; Fills a pre-sized f64-vec from a pure buffer, with no intermediate list.
+  (def- pvec-to-f64-vec-loop ((pv any) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx< i 0) out
+      (let ((v (if (f32-vecp pv) (f32-vec-ref pv i) (pvec-ref pv i))))
+        (pvec-to-f64-vec-loop pv (fx- i 1) (f64-vec-set out i v)))))
 
   ;; Computes exact left-to-right f64 dot product A[row, :] . B[:, col] matching tensor.aln/eval-matmul.
+  ;; @opt-hot
   (def- lora-dot-loop ((av f64-vec) (bv f64-vec) (ai i64) (bi i64) (d1 i64) (left i64) (acc f64)) -> f64
-    (if (fx<= left 0)
-      acc
+    (if (fx<= left 0) acc
       (lora-dot-loop av bv (fx+ ai 1) (fx+ bi d1) d1 (fx- left 1)
                      (f64+ acc (f64* (f64-vec-ref av ai) (f64-vec-ref bv bi))))))
 
@@ -191,8 +183,10 @@
               (r (car (cdr (ten/tensor-shape a))))
               (apv (car (cdr (ten/tensor-storage a))))
               (bpv (car (cdr (ten/tensor-storage b))))
-              (av (pvec-to-f64-vec-loop apv (fx- (if (f32-vecp apv) (f32-vec-len apv) (pvec-len apv)) 1) nil))
-              (bv (pvec-to-f64-vec-loop bpv (fx- (if (f32-vecp bpv) (f32-vec-len bpv) (pvec-len bpv)) 1) nil))
+              (an (if (f32-vecp apv) (f32-vec-len apv) (pvec-len apv)))
+              (bn (if (f32-vecp bpv) (f32-vec-len bpv) (pvec-len bpv)))
+              ((a0 !f64-vec) (f64-vec-make an 0.0)) ((b0 !f64-vec) (f64-vec-make bn 0.0))
+              (av (pvec-to-f64-vec-loop apv (fx- an 1) a0)) (bv (pvec-to-f64-vec-loop bpv (fx- bn 1) b0))
               (w-is-fill (lazy-fill-f32-p w))
               (wpv (if w-is-fill nil (car (cdr (ten/tensor-storage w)))))
               (w-fill (if w-is-fill (car (car (cdr (cdr (cdr (ten/tensor-node w)))))) 0.0))
@@ -250,7 +244,7 @@
   (def lora-init-adapters ((base-params (map str ten/Tensor)) (lora-cfg LoraConfig) (seed any))
     -> (map str ten/Tensor)
     (let* ((_ (validate-lora-cfg lora-cfg))
-           (key (seed-to-key seed))
+           (key (if (pairp seed) (ph/rng-key (car seed) (cdr seed)) (ph/rng-key-from-int seed)))
            (sorted-ks (map-keys base-params))
            ((acc (!map str ten/Tensor)) (make-map)))
       (init-adapters-loop sorted-ks base-params lora-cfg key 0 acc)))
@@ -292,20 +286,23 @@
 
   ;; Converts PEFT <module>.lora_A.weight (r, in) / <module>.lora_B.weight (out, r) entries
   ;; into this module's <module>.weight.lora_A (out, r) / .lora_B (r, in) pairs, accumulating.
-  (def- from-peft-loop ((ks (list str)) (peft (map str ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  ;; @opt-hot
+  (def- from-peft-loop ((ks (list str)) (peft (map str ten/Tensor)) (acc (!map str ten/Tensor))) -> (!map str ten/Tensor)
     (if (null ks)
       acc
       (let* ((k (car ks))
-             (module (sub k 0 (if (fx> (len k) 14) (fx- (len k) 14) 0))))
+             (kn (len k)))
         (cond
-          ((s/ends-with k ".lora_A.weight")
-           (let ((kb (cat module ".lora_B.weight")))
-             (if (not (has peft kb))
+          ((and (fx>= kn 14) (string-eq-at k (fx- kn 14) ".lora_A.weight"))
+           (let* ((module (sub k 0 (fx- kn 14))) (kb (cat module ".lora_B.weight")) (b (get peft kb)))
+             (if (null b)
                (error (cat "lora: PEFT adapter " k " has no matching " kb))
                (let* ((base (cat module ".weight"))
-                      (acc1 (put acc (cat base ".lora_A") (get peft kb))))
+                      ((acc1 (!map str ten/Tensor)) (put acc (cat base ".lora_A") b)))
                  (from-peft-loop (cdr ks) peft (put acc1 (cat base ".lora_B") (get peft k)))))))
-          ((and (s/ends-with k ".lora_B.weight") (not (has peft (cat module ".lora_A.weight"))))
+          ((and (fx>= kn 14)
+             (string-eq-at k (fx- kn 14) ".lora_B.weight")
+             (not (has peft (cat (sub k 0 (fx- kn 14)) ".lora_A.weight"))))
            (error (cat "lora: PEFT adapter " k " has no matching lora_A")))
           (t (from-peft-loop (cdr ks) peft acc))))))
 
@@ -313,31 +310,33 @@
   ;; <module>.lora_B.weight (out, r)) into adapters for base keys <module>.weight; the
   ;; PEFT delta B @ A equals this module's A @ B, so tensors are reused without copies.
   (def lora-adapters-from-peft ((peft (map str ten/Tensor))) -> (map str ten/Tensor)
-    (from-peft-loop (map-keys peft) peft (map)))
+    (let (((acc (!map str ten/Tensor)) (make-map))) (from-peft-loop (map-keys peft) peft acc)))
 
   ;; Converts this module's <base>.lora_A / .lora_B pairs into PEFT keys, accumulating.
-  (def- to-peft-loop ((ks (list str)) (adapters (map str ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-    (if (null ks)
-      acc
-      (let* ((k (car ks))
-             (base (sub k 0 (if (fx> (len k) 7) (fx- (len k) 7) 0))))
+  ;; @opt-hot
+  (def- to-peft-loop ((ks (list str)) (adapters (map str ten/Tensor)) (acc (!map str ten/Tensor))) -> (!map str ten/Tensor)
+    (if (null ks) acc
+      (let* ((k (car ks)) (kn (len k)))
         (cond
-          ((s/ends-with k ".lora_A")
-           (let ((kb (cat base ".lora_B")))
+          ((and (fx>= kn 7) (string-eq-at k (fx- kn 7) ".lora_A"))
+           (let* ((base (sub k 0 (fx- kn 7))) (kb (cat base ".lora_B")) (b (get adapters kb)))
              (cond
-               ((not (has adapters kb)) (error (cat "lora: missing A or B adapter for " base)))
+               ((null b) (error (cat "lora: missing A or B adapter for " base)))
                ((not (s/ends-with base ".weight"))
                 (error (cat "lora: PEFT keys need a <module>.weight base key, got " base)))
                (t
                 (let* ((module (sub base 0 (fx- (len base) 7)))
-                       (acc1 (put acc (cat module ".lora_A.weight") (get adapters kb))))
+                       ((acc1 (!map str ten/Tensor)) (put acc (cat module ".lora_A.weight") b)))
                   (to-peft-loop (cdr ks) adapters
                                 (put acc1 (cat module ".lora_B.weight") (get adapters k))))))))
-          ((and (s/ends-with k ".lora_B") (not (has adapters (cat base ".lora_A"))))
-           (error (cat "lora: missing A or B adapter for " base)))
+          ((and (fx>= kn 7) (string-eq-at k (fx- kn 7) ".lora_B"))
+           (let ((base (sub k 0 (fx- kn 7))))
+             (if (not (has adapters (cat base ".lora_A")))
+               (error (cat "lora: missing A or B adapter for " base))
+               (to-peft-loop (cdr ks) adapters acc))))
           (t (to-peft-loop (cdr ks) adapters acc))))))
 
   ;; Converts adapters for HF-style <module>.weight base keys into a PEFT adapter state dict
   ;; (<module>.lora_A.weight = this B (r, in), <module>.lora_B.weight = this A (out, r)).
   (def lora-adapters-to-peft ((adapters (map str ten/Tensor))) -> (map str ten/Tensor)
-    (to-peft-loop (map-keys adapters) adapters (map))))
+    (let (((acc (!map str ten/Tensor)) (make-map))) (to-peft-loop (map-keys adapters) adapters acc))))

@@ -290,6 +290,8 @@
         nil (vec 'strict-tail "M58_OCP_MXFP_CDNA4_XATTN_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m59_cdna4_rocm7_plan_test" "tests/ml/cpu/m59_cdna4_rocm7_plan_test.aln"
         nil (vec 'strict-tail "M59_CDNA4_ROCM7_PLAN_OK" "0") (ml-modes))
+      (run-modes repo-dir alien "m60_cpu_opt_hot_batch14_test" "tests/ml/cpu/m60_cpu_opt_hot_batch14_test.aln"
+        nil (vec 'strict-tail "M60_CPU_OPT_HOT_BATCH14_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m61_cpu_opt_hot_batch15_test" "tests/ml/cpu/m61_cpu_opt_hot_batch15_test.aln"
         nil (vec 'strict-tail "M61_CPU_OPT_HOT_BATCH15_OK" "0") (ml-modes)))))
 

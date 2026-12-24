@@ -43,9 +43,7 @@
 
   ;; Appends elements of xs in reverse order onto acc (tail-recursive).
   (def- rev-append ((xs (list any)) (acc (list any))) -> (list any)
-    (if (null xs)
-      acc
-      (rev-append (cdr xs) (cons (car xs) acc))))
+    (if (null xs) acc (rev-append (cdr xs) (cons (car xs) acc))))
 
   ;; Takes the first n elements of xs, returning (pair taken-rev rest).
   (def- take-split-loop ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
@@ -211,11 +209,10 @@
       0
       (clamp-i64 (floor-i64 (f64+ (f64/ (f64- x (nth 0 prm)) (nth 1 prm)) 0.5)) 0 qmax)))
 
-  ;; Quantizes one row of f32-rounded values to u8 codes in [0, 255] using row-wise affine params.
+  ;; Quantizes one row onto the reversed output, so no row is reversed twice.
+  ;; @opt-hot
   (def- quant-row-int8-loop ((xs (list f64)) (prm (list f64)) (acc (list i64))) -> (list i64)
-    (if (null xs)
-      (reverse acc)
-      (quant-row-int8-loop (cdr xs) prm (cons (quant-code (to-f64 (car xs)) prm 255) acc))))
+    (if (null xs) acc (quant-row-int8-loop (cdr xs) prm (cons (quant-code (to-f64 (car xs)) prm 255) acc))))
 
   ;; Share row framing and (scale, bias) accumulation while specializing the pack loop by bit width.
   (defmacro quant-rows-body (again pack-row qmax who rem rows-left d q-rev p-rev)
@@ -225,9 +222,8 @@
               (row (car sp))
               (rest (cdr sp))
               (prm (quant-row-params row ,qmax ,who))
-              (qrow (,pack-row row prm '())))
-         (,again rest (fx- ,rows-left 1) ,d
-                 (rev-append qrow ,q-rev)
+              (qrow (,pack-row row prm ,q-rev)))
+         (,again rest (fx- ,rows-left 1) ,d qrow
                  (cons (nth 0 prm) (cons (nth 2 prm) ,p-rev))))))
 
   ;; Raise the same extent error from either quantizer without embedding the error special form in a macro.
@@ -262,11 +258,10 @@
       ((and (fx>= (car xs) 0) (fx<= (car xs) 255)) (all-u8-p (cdr xs)))
       (t nil)))
 
-  ;; Dequantizes one row of INT8 codes using scale and bias.
+  ;; Dequantizes one row onto the reversed output using scale and bias.
+  ;; @opt-hot
   (def- dequant-row-int8-loop ((qs (list i64)) (scale f64) (bias f64) (acc (list f64))) -> (list f64)
-    (if (null qs)
-      (reverse acc)
-      (dequant-row-int8-loop (cdr qs) scale bias
+    (if (null qs) acc (dequant-row-int8-loop (cdr qs) scale bias
                              (cons (f64+ (f64* (f64 (car qs)) scale) bias) acc))))
 
   ;; Iterates over rows to dequantize INT8 codes and (scale, bias) pairs back to f64.
@@ -279,9 +274,8 @@
              (qrest (cdr qsp))
              (scale (to-f64 (car prem)))
              (bias (to-f64 (car (cdr prem))))
-             (drow (dequant-row-int8-loop qrow scale bias '())))
-        (dequant-int8-rows-loop qrest (cdr (cdr prem)) (fx- rows-left 1) d
-                                (rev-append drow out-rev)))))
+             (drow (dequant-row-int8-loop qrow scale bias out-rev)))
+        (dequant-int8-rows-loop qrest (cdr (cdr prem)) (fx- rows-left 1) d drow))))
 
   ;; Pure reference row-wise affine INT8 dequantization back to flat f64 list of length rows * d.
   (def tbe-dequantize-int8-ref ((q-bytes (list i64)) (q-params (list f64))
@@ -298,10 +292,10 @@
       (t
        (dequant-int8-rows-loop q-bytes q-params rows d '()))))
 
-  ;; Packs one row of f32-rounded values into 4-bit nibble pairs: (q0 & 0xF) | ((q1 & 0xF) << 4).
+  ;; Packs one row onto the reversed output as nibble pairs: (q0 & 0xF) | ((q1 & 0xF) << 4).
+  ;; @opt-hot
   (def- quant-row-int4-loop ((xs (list f64)) (prm (list f64)) (acc (list i64))) -> (list i64)
-    (if (null xs)
-      (reverse acc)
+    (if (null xs) acc
       (let* ((q0 (quant-code (to-f64 (car xs)) prm 15))
              (rest1 (cdr xs))
              (q1 (if (null rest1) 0 (quant-code (to-f64 (car rest1)) prm 15)))
@@ -321,17 +315,17 @@
     (quantize-ref-body "tbe-quantize-int4-ref"
       (quant-int4-rows-loop (round-f32-loop weights '()) rows d '() '()) weights rows d))
 
-  ;; Unpacks and dequantizes one row of packed INT4 bytes into exactly d-left f64 elements.
+  ;; Unpacks exactly d-left f64 elements of one packed INT4 row onto the reversed output.
+  ;; @opt-hot
   (def- dequant-row-int4-loop ((qs (list i64)) (d-left i64) (scale f64) (bias f64)
                                (acc (list f64))) -> (list f64)
-    (if (or (fx<= d-left 0) (null qs))
-      (reverse acc)
+    (if (or (fx<= d-left 0) (null qs)) acc
       (let* ((byte (car qs))
              (q0 (fxmod byte 16))
              (q1 (fx/ byte 16))
              (v0 (f64+ (f64* (f64 q0) scale) bias)))
         (if (fx= d-left 1)
-          (reverse (cons v0 acc))
+          (cons v0 acc)
           (let ((v1 (f64+ (f64* (f64 q1) scale) bias)))
             (dequant-row-int4-loop (cdr qs) (fx- d-left 2) scale bias
                                    (cons v1 (cons v0 acc))))))))
@@ -346,9 +340,8 @@
              (qrest (cdr qsp))
              (scale (to-f64 (car prem)))
              (bias (to-f64 (car (cdr prem))))
-             (drow (dequant-row-int4-loop qrow d scale bias '())))
-        (dequant-int4-rows-loop qrest (cdr (cdr prem)) (fx- rows-left 1) d q-stride
-                                (rev-append drow out-rev)))))
+             (drow (dequant-row-int4-loop qrow d scale bias out-rev)))
+        (dequant-int4-rows-loop qrest (cdr (cdr prem)) (fx- rows-left 1) d q-stride drow))))
 
   ;; Pure reference row-wise affine INT4 dequantization back to flat f64 list of length rows * d.
   (def tbe-dequantize-int4-ref ((q-bytes (list i64)) (q-params (list f64))
@@ -556,11 +549,11 @@
       ((equal (tbetablespec-name (car specs)) name) (car specs))
       (t (find-spec-by-name name (cdr specs)))))
 
-  ;; Collects all ShardPlacements matching table-name.
+  ;; Collects matching placements latest first: coverage sorts intervals and
+  ;; rejects any mixed strategy, so encounter order cannot change its answer.
   (def- filter-placements-for ((name str) (plan (list ShardPlacement))
                                (acc (list ShardPlacement))) -> (list ShardPlacement)
-    (if (null plan)
-      (reverse acc)
+    (if (null plan) acc
       (let ((p (car plan)))
         (filter-placements-for name (cdr plan)
                                (if (equal (shardplacement-table-name p) name) (cons p acc) acc)))))
