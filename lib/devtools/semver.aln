@@ -256,9 +256,23 @@
         (bind (pk _end _err) (scan-strict-pre rw pre-off (len rw))
           (mk-semver-ex ma mi pa (if (fx= pk -1) (fx- -2 pre-off) pk) rw)))))
 
-  ;; Tight 3-register [0-9A-Za-z-]+ scanner for build metadata (no all-digits tracking needed).
+  ;; 4x-unrolled 3-register [0-9A-Za-z-]+ scanner for build metadata (zero stack spill!).
   (def- scan-build-ident ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (fx= (byte (ident-lut-str) (byte s i)) 48)) i (scan-build-ident s (fx+ i 1) n)))
+    (let ((lut (ident-lut-str)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((w (bytes-u32-at s i))
+                (c0 (byte lut (fxand w 255))) (c1 (byte lut (fxand (fxshr w 8) 255)))
+                (c2 (byte lut (fxand (fxshr w 16) 255))) (c3 (byte lut (fxshr w 24))))
+           (cond
+             ((and (not (fx= c0 48)) (not (fx= c1 48)) (not (fx= c2 48)) (not (fx= c3 48)))
+              (scan-build-ident s (fx+ i 4) n))
+             ((fx= c0 48) i)
+             ((fx= c1 48) (fx+ i 1))
+             ((fx= c2 48) (fx+ i 2))
+             (t (fx+ i 3)))))
+        ((or (fx>= i n) (fx= (byte lut (byte s i)) 48)) i)
+        (t (scan-build-ident s (fx+ i 1) n)))))
 
   ;; Validates dot-separated build identifiers in s[i..n) directly in one tight loop (zero all-d tracking, zero MV return!).
   (def- check-build-ids ((s str) (i i64) (n i64)) -> (values i64 str)
@@ -343,9 +357,37 @@
           (dot2 (finish-raw-pre s i1 (fx+ j2 1) n))
           (t (values (fx- -2 i1) j2 ""))))))
 
-  ;; Scans and validates strict -pre starting at i1 (after '-') in one fused pass via 256-byte LUT + inline 1..2-digit 2nd id!
+  ;; Fast alpha-only tail scanner for pre-release identifiers after 4 leading alpha/alnum bytes (zero numeric/all-d tracking).
+  (def- scan-pack-alpha ((s str) (i i64) (n i64) (sh i64) (acc i64)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values i acc)
+      (let ((r (fx- (byte (ident-lut-str) (byte s i)) 48)))
+        (if (fx= r 0)
+          (values i acc)
+          (scan-pack-alpha s (fx+ i 1) n (fx- sh 6) (if (fx>= sh 11) (fxor acc (fxshl r sh)) acc))))))
+
+  ;; Scans and validates strict -pre starting at i1 (after '-') in one fused pass via 256-byte LUT + alpha fast path + inline 1..2-digit 2nd id!
   (def- scan-strict-pre ((s str) (i1 i64) (n i64)) -> (values i64 i64 str)
-    (bind (j1 pk1 v1 all-d1) (scan-pack-id s i1 n 107 576460752303423488 0)
+    (bind (j1 pk1 v1 all-d1)
+      (if (fx>= i1 n)
+        (values i1 576460752303423488 0 t)
+        (let* ((lut (ident-lut-str)) (r0 (fx- (byte lut (byte s i1)) 48)))
+          (if (or (fx>= r0 12) (fx= r0 1))
+            (let ((a0 (fxor 576460752303423488 (fxshl r0 53))) (p1 (fx+ i1 1)))
+              (if (fx>= p1 n) (values p1 a0 0 nil)
+                (let ((r1 (fx- (byte lut (byte s p1)) 48)))
+                  (if (fx= r1 0) (values p1 a0 0 nil)
+                    (let ((a1 (fxor a0 (fxshl r1 47))) (p2 (fx+ i1 2)))
+                      (if (fx>= p2 n) (values p2 a1 0 nil)
+                        (let ((r2 (fx- (byte lut (byte s p2)) 48)))
+                          (if (fx= r2 0) (values p2 a1 0 nil)
+                            (let ((a2 (fxor a1 (fxshl r2 41))) (p3 (fx+ i1 3)))
+                              (if (fx>= p3 n) (values p3 a2 0 nil)
+                                (let ((r3 (fx- (byte lut (byte s p3)) 48)))
+                                  (if (fx= r3 0) (values p3 a2 0 nil)
+                                    (bind (je ae) (scan-pack-alpha s (fx+ i1 4) n 29 (fxor a2 (fxshl r3 35)))
+                                      (values je ae 0 nil))))))))))))))
+            (scan-pack-id s i1 n 107 576460752303423488 0))))
       (let ((l1 (fx- j1 i1))
             (dot1 (and (fx< j1 n) (fx= (byte s j1) 46))))
         (cond

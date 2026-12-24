@@ -790,16 +790,34 @@
           (scan-dig-1 s (fx+ i 1) lim (fx+ (fx* acc 10) d))
           (values i acc)))))
 
-  ;; Tight 4-register SWAR4 digit scanner (zero st pack/unpack, zero sig/frac branches!): scans digits in s[i..lim).
+  ;; Tight 4-register SWAR8/SWAR4 digit scanner (Lemire parallel mul, zero st pack/unpack): scans digits in s[i..lim).
   (def- scan-dig-swar ((s str) (i i64) (lim i64) (acc i64)) -> (values i64 i64)
-    (if (fx<= (fx+ i 4) lim)
-      (let* ((w (bytes-u32-at s i)) (dw (fx- w 808464432)))
-        (if (fx= (fxand (fxor w (fxor dw (fx+ w 1179010630))) 2155905152) 0)
-          (let* ((p1 (fx+ (fx* (fxand dw 255) 10) (fxand (fxshr dw 8) 255)))
-                 (p2 (fx+ (fx* (fxand (fxshr dw 16) 255) 10) (fxshr dw 24))))
-            (scan-dig-swar s (fx+ i 4) lim (fx+ (fx* acc 10000) (fx+ (fx* p1 100) p2))))
-          (scan-dig-1 s i lim acc)))
-      (scan-dig-1 s i lim acc)))
+    (cond
+      ((fx<= (fx+ i 8) lim)
+       (let* ((w (bytes-u64-at s i)) (dw (u64- w 3472328296227680304)))
+         (if (u64= (u64-and (u64-or w (u64-xor dw (u64+ w 5063812098665367110))) 9259542123273814144) 0)
+           (let* ((m1 (u64-shr (u64+ (u64* (u64-and dw 71777214294589695) 2560) (u64-and dw 18374966859414961920)) 8))
+                  (m2 (u64-shr (u64+ (u64* (u64-and m1 281470681808895) 6553600) (u64-and m1 18446462603027742720)) 16))
+                  (v8 (ix (u64->i64 (u64-and (u64+ (u64* (u64-and m2 4294967295) 10000) (u64-shr m2 32)) 134217727)))))
+             (scan-dig-swar s (fx+ i 8) lim (fx+ (fx* acc 100000000) v8)))
+           (let* ((w4 (bytes-u32-at s i)) (d4 (fx- w4 808464432)))
+             (if (fx= (fxand (fxor w4 (fxor d4 (fx+ w4 1179010630))) 2155905152) 0)
+               (let* ((m4 (fxshr (fx+ (fx* (fxand d4 16711935) 2560) (fxand d4 4278255360)) 8))
+                      (v4 (fx+ (fx* (fxand m4 65535) 100) (fxshr m4 16))))
+                 (scan-dig-1 s (fx+ i 4) lim (fx+ (fx* acc 10000) v4)))
+               (scan-dig-1 s i lim acc))))))
+      ((fx<= (fx+ i 4) lim)
+       (let* ((w4 (bytes-u32-at s i)) (d4 (fx- w4 808464432)))
+         (if (fx= (fxand (fxor w4 (fxor d4 (fx+ w4 1179010630))) 2155905152) 0)
+           (let* ((m4 (fxshr (fx+ (fx* (fxand d4 16711935) 2560) (fxand d4 4278255360)) 8))
+                  (v4 (fx+ (fx* (fxand m4 65535) 100) (fxshr m4 16))))
+             (scan-dig-1 s (fx+ i 4) lim (fx+ (fx* acc 10000) v4)))
+           (scan-dig-1 s i lim acc))))
+      (t (scan-dig-1 s i lim acc))))
+
+  ;; Fast leading-zero skipper for "0.000...digits" literals in dec-parse.
+  (def- skip-ascii-zeros ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 48)) (skip-ascii-zeros s (fx+ i 1) n) i))
 
   ;; Single-function 6-arg register-only 2-limb digit scanner with 4-digit SWAR (handles leading zeros, >18 int digits, exponents).
   ;; Packs state word st = (sig << 16) | ((frac + 1) << 1) | seen (frac = -1 before '.', >= 0 after '.').
@@ -895,6 +913,24 @@
                                        (parse-2limb-gen ctx s sgn i0 n)))))
                                 (t (parse-2limb-gen ctx s sgn i0 n))))))))
                      (t (parse-2limb-gen ctx s sgn i0 n)))))))
+            ((and (fx= (byte s i0) 48) (fx< (fx+ i0 1) n) (fx= (byte s (fx+ i0 1)) 46))
+             (let* ((p0 (fx+ i0 2))
+                    (p1 (skip-ascii-zeros s p0 n)))
+               (if (fx= p1 n)
+                 (dec-fix-2 ctx sgn 0 0 (fx- p0 n) 1)
+                 (let ((lim1 (let ((l1 (fx+ p1 18))) (if (fx< l1 n) l1 n))))
+                   (bind ((j1 i64) (lo1 i64)) (scan-dig-swar s p1 lim1 0)
+                     (let ((n1 (fx- j1 p1)))
+                       (cond
+                         ((fx= n1 0) (parse-2limb-gen ctx s sgn i0 n))
+                         ((fx= j1 n) (fix2-fast-fx ctx sgn 0 lo1 (fx- p0 n) n1))
+                         ((fx= n1 18)
+                          (let ((lim2 (let ((l2 (fx+ j1 18))) (if (fx< l2 n) l2 n))))
+                            (bind ((j2 i64) (lo2 i64)) (scan-dig-swar s j1 lim2 0)
+                              (if (fx= j2 n)
+                                (finish-parse-2limb ctx sgn lo1 lo2 (fx+ 18 (fx- j2 j1)) (fx- p0 n))
+                                (parse-2limb-gen ctx s sgn i0 n)))))
+                         (t (parse-2limb-gen ctx s sgn i0 n)))))))))
             (t (parse-2limb-gen ctx s sgn i0 n))))
         (dec-parse-slow ctx s))))
 
@@ -1443,18 +1479,67 @@
          (div9-fix (fx+ q 1) (fx- t4 b3) n3 n2 n1 n0 d3 d2 d1 d0)))
       (t (values q t3 t2 t1 t0))))
 
-  ;; Tail-recursive 3-or-4-step base-10^9 quotient accumulator with 4-way parallel div-1e9 carry-break, 1-cvt inv-d9, and zero-call f64->bits!
-  (def- div9-loop ((steps i64) (qh i64) (ql i64) (r4 i64) (r3 i64) (r2 i64) (r1 i64) (r0 i64)
-                   (d3 i64) (d2 i64) (d1 i64) (d0 i64) (inv-d9 f64)) -> (values i64 i64 i64 i64 i64 i64)
-    (let* ((qf (ix (u64->i64 (u64-and (f64->bits (f64+ (f64- (f64* (f64 (fx+ (fx* r4 1000000000) r3)) inv-d9) 0.4999999) 6755399441055744.0)) 2147483647))))
+  ;; Inline 1-limb base-10^9 quotient+remainder step for d2=d1=d0=0 (nb <= 9): 1 mulsd + 1 imul, zero div-1e9!
+  (def- div9-step-1 ((r43 i64) (d3 i64) (inv-d f64)) -> (values i64 i64)
+    (let* ((qf (ix (u64->i64 (u64-and (f64->bits (f64+ (f64- (f64* (f64 r43) inv-d) 0.4999999) 6755399441055744.0)) 2147483647))))
            (q0 (if (fx> qf 999999999) 999999999 qf))
+           (rem0 (fx- r43 (fx* q0 d3))))
+      (cond
+        ((fx< rem0 0) (values (fx- q0 1) (fx+ rem0 d3)))
+        ((fx>= rem0 d3) (values (fx+ q0 1) (fx- rem0 d3)))
+        (t (values q0 rem0)))))
+
+  ;; 3-or-4-step 1-limb base-10^9 division (nb <= 9, d2=d1=d0=0): zero div-1e9, zero TLS spills!
+  (def- div9-run-1 ((steps i64) (r43 i64) (r2 i64) (r1 i64) (r0 i64) (d3 i64) (inv-d f64)) -> (values i64 i64 i64 i64 i64 i64)
+    (bind ((q1 i64) (rem1 i64)) (div9-step-1 r43 d3 inv-d)
+      (bind ((q2 i64) (rem2 i64)) (div9-step-1 (fx+ (fx* rem1 1000000000) r2) d3 inv-d)
+        (bind ((q3 i64) (rem3 i64)) (div9-step-1 (fx+ (fx* rem2 1000000000) r1) d3 inv-d)
+          (if (fx= steps 3)
+            (values q1 (fx+ (fx* q2 1000000000) q3) rem3 r0 0 0)
+            (bind ((q4 i64) (rem4 i64)) (div9-step-1 (fx+ (fx* rem3 1000000000) r0) d3 inv-d)
+              (values (fx+ (fx* q1 1000000000) q2) (fx+ (fx* q3 1000000000) q4) rem4 0 0 0)))))))
+
+  ;; 4-GP-arg 2-limb base-10^9 step for d1=d0=0 (10 <= nb <= 18): zero TLS spills, only 2 div-1e9!
+  (def- div9-step-2 ((r43 i64) (r2 i64) (d3 i64) (d2 i64) (inv-d f64)) -> (values i64 i64 i64)
+    (let* ((qf (ix (u64->i64 (u64-and (f64->bits (f64+ (f64- (f64* (f64 r43) inv-d) 0.4999999) 6755399441055744.0)) 2147483647))))
+           (q0 (if (fx> qf 999999999) 999999999 qf))
+           (r4 (div-1e9 r43)) (r3 (fx- r43 (fx* r4 1000000000)))
+           (p2 (fx* q0 d2)) (h2 (div-1e9 p2)) (l2 (fx- p2 (fx* h2 1000000000)))
+           (p3 (fx* q0 d3)) (h3 (div-1e9 p3)) (l3 (fx- p3 (fx* h3 1000000000)))
+           (m2 (fx- r2 l2)) (b2 (if (fx< m2 0) 1 0)) (t2 (if (fx< m2 0) (fx+ m2 1000000000) m2))
+           (m3 (fx- (fx- (fx- r3 l3) h2) b2))
+           (b3 (if (fx< m3 0) (if (fx< m3 -1000000000) 2 1) 0))
+           (t3 (fx+ m3 (if (fx< m3 0) (if (fx< m3 -1000000000) 2000000000 1000000000) 0)))
+           (t4 (fx- (fx- r4 h3) b3)))
+      (if (and (fx= t4 0) (fx< t3 d3))
+        (values q0 t3 t2)
+        (bind ((q i64) (u3 i64) (u2 i64) (_u1 i64) (_u0 i64)) (div9-fix q0 t4 t3 t2 0 0 d3 d2 0 0)
+          (values q u3 u2)))))
+
+  ;; 3-or-4-step 2-limb base-10^9 division (10 <= nb <= 18, d1=d0=0): zero TLS spills, half the div-1e9 ops!
+  (def- div9-run-2 ((steps i64) (r43 i64) (r2 i64) (r1 i64) (r0 i64) (d3 i64) (d2 i64) (inv-d f64)) -> (values i64 i64 i64 i64 i64 i64)
+    (bind ((q1 i64) (u31 i64) (u21 i64)) (div9-step-2 r43 r2 d3 d2 inv-d)
+      (bind ((q2 i64) (u32 i64) (u22 i64)) (div9-step-2 (fx+ (fx* u31 1000000000) u21) r1 d3 d2 inv-d)
+        (bind ((q3 i64) (u33 i64) (u23 i64)) (div9-step-2 (fx+ (fx* u32 1000000000) u22) r0 d3 d2 inv-d)
+          (if (fx= steps 3)
+            (values q1 (fx+ (fx* q2 1000000000) q3) u33 u23 0 0)
+            (bind ((q4 i64) (u34 i64) (u24 i64)) (div9-step-2 (fx+ (fx* u33 1000000000) u23) 0 d3 d2 inv-d)
+              (values (fx+ (fx* q1 1000000000) q2) (fx+ (fx* q3 1000000000) q4) u34 u24 0 0)))))))
+
+  ;; 5-GP-arg + 1-FP-arg packed 4-limb base-10^9 step (ZERO TLS %gs:0x200 spills!): d32=(d3<<30)|d2, d10=(d1<<30)|d0, r21=(r2<<30)|r1.
+  ;; Returns (values q next-r43 next-r21) where next-r43 = u3*10^9+u2 and next-r21 = (u1<<30)|u0.
+  (def- div9-step-4 ((r43 i64) (r21 i64) (r0 i64) (d32 i64) (d10 i64) (inv-d f64)) -> (values i64 i64 i64)
+    (let* ((qf (ix (u64->i64 (u64-and (f64->bits (f64+ (f64- (f64* (f64 r43) inv-d) 0.4999999) 6755399441055744.0)) 2147483647))))
+           (q0 (if (fx> qf 999999999) 999999999 qf))
+           (r4 (div-1e9 r43)) (r3 (fx- r43 (fx* r4 1000000000)))
+           (r2 (fxshr r21 30)) (r1 (fxand r21 1073741823))
+           (d3 (fxshr d32 30)) (d2 (fxand d32 1073741823))
+           (d1 (fxshr d10 30)) (d0 (fxand d10 1073741823))
            (p0 (fx* q0 d0)) (h0 (div-1e9 p0)) (l0 (fx- p0 (fx* h0 1000000000)))
            (p1 (fx* q0 d1)) (h1 (div-1e9 p1)) (l1 (fx- p1 (fx* h1 1000000000)))
            (p2 (fx* q0 d2)) (h2 (div-1e9 p2)) (l2 (fx- p2 (fx* h2 1000000000)))
            (p3 (fx* q0 d3)) (h3 (div-1e9 p3)) (l3 (fx- p3 (fx* h3 1000000000)))
-           (m0 (fx- r0 l0))
-           (b0 (if (fx< m0 0) 1 0))
-           (t0 (if (fx< m0 0) (fx+ m0 1000000000) m0))
+           (m0 (fx- r0 l0)) (b0 (if (fx< m0 0) 1 0)) (t0 (if (fx< m0 0) (fx+ m0 1000000000) m0))
            (m1 (fx- (fx- (fx- r1 l1) h0) b0))
            (b1 (if (fx< m1 0) (if (fx< m1 -1000000000) 2 1) 0))
            (t1 (fx+ m1 (if (fx< m1 0) (if (fx< m1 -1000000000) 2000000000 1000000000) 0)))
@@ -1466,17 +1551,21 @@
            (t3 (fx+ m3 (if (fx< m3 0) (if (fx< m3 -1000000000) 2000000000 1000000000) 0)))
            (t4 (fx- (fx- r4 h3) b3)))
       (if (and (fx= t4 0) (fx< t3 d3))
-        (let* ((nh (if (fx>= steps 3) (fx+ (fx* qh 1000000000) q0) qh))
-               (nl (if (fx<= steps 2) (fx+ (fx* ql 1000000000) q0) ql)))
-          (if (fx<= steps 1)
-            (values nh nl t3 t2 t1 t0)
-            (div9-loop (fx- steps 1) nh nl t3 t2 t1 t0 0 d3 d2 d1 d0 inv-d9)))
+        (values q0 (fx+ (fx* t3 1000000000) t2) (fxor (fxshl t1 30) t0))
         (bind ((q i64) (u3 i64) (u2 i64) (u1 i64) (u0 i64)) (div9-fix q0 t4 t3 t2 t1 t0 d3 d2 d1 d0)
-          (let* ((nh (if (fx>= steps 3) (fx+ (fx* qh 1000000000) q) qh))
-                 (nl (if (fx<= steps 2) (fx+ (fx* ql 1000000000) q) ql)))
-            (if (fx<= steps 1)
-              (values nh nl u3 u2 u1 u0)
-              (div9-loop (fx- steps 1) nh nl u3 u2 u1 u0 0 d3 d2 d1 d0 inv-d9)))))))
+          (values q (fx+ (fx* u3 1000000000) u2) (fxor (fxshl u1 30) u0))))))
+
+  ;; 3-or-4-step full 4-limb base-10^9 division (nb > 18) calling zero-TLS-spill div9-step-4 directly.
+  (def- div9-run-4 ((steps i64) (r43 i64) (r21 i64) (r0 i64) (d32 i64) (d10 i64) (inv-d f64)) -> (values i64 i64 i64 i64 i64 i64)
+    (bind ((q1 i64) (a1 i64) (b1 i64)) (div9-step-4 r43 r21 r0 d32 d10 inv-d)
+      (bind ((q2 i64) (a2 i64) (b2 i64)) (div9-step-4 a1 b1 0 d32 d10 inv-d)
+        (bind ((q3 i64) (a3 i64) (b3 i64)) (div9-step-4 a2 b2 0 d32 d10 inv-d)
+          (if (fx= steps 3)
+            (let* ((x3 (div-1e9 a3)) (x2 (fx- a3 (fx* x3 1000000000))))
+              (values q1 (fx+ (fx* q2 1000000000) q3) x3 x2 (fxshr b3 30) (fxand b3 1073741823)))
+            (bind ((q4 i64) (a4 i64) (b4 i64)) (div9-step-4 a3 b3 0 d32 d10 inv-d)
+              (let* ((x3 (div-1e9 a4)) (x2 (fx- a4 (fx* x3 1000000000))))
+                (values (fx+ (fx* q1 1000000000) q2) (fx+ (fx* q3 1000000000) q4) x3 x2 (fxshr b4 30) (fxand b4 1073741823)))))))))
 
   ;; Shifts 4-limb (a3..a0) left by sh0 (0..9) digits into 5-limb (r4..r0) with hoisted magic/shift (1 lookup vs 4!).
   (def- shl4-9 ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (sh0 i64)) -> (values i64 i64 i64 i64 i64)
@@ -1491,7 +1580,7 @@
                 (q0 (fxshr (fxmulhi (fxshr a0 d) dm) ds)) (x0 (fx- a0 (fx* q0 pc))))
            (values q3 (fx+ (fx* x3 p) q2) (fx+ (fx* x2 p) q1) (fx+ (fx* x1 p) q0) (fx* x0 p))))))
 
-  ;; Zero-BigInt 3/4-step base-10^9 division for arbitrary <=36-digit a / b at prec in 19..35 (zero hardware idiv!).
+  ;; Zero-BigInt 3-tier (1-limb / 2-limb / packed-4-limb) base-10^9 division for <=36d a / b at prec in 19..35 (zero idiv, zero TLS spills!).
   (def- div-2limb-full ((ctx DecCtx) (s i64) (a Dec) (b Dec) (ideal i64)) -> (r/Result Dec str)
     (let* ((prec (decctx-prec ctx)) (na (d-nd a)) (nb (d-nd b)))
       (bind ((ah i64) (al i64)) (shl-2limb (dec-hi a) (d-lo-fx a) (fx- 36 na))
@@ -1499,7 +1588,7 @@
           (let* ((a3 (div-1e9 ah)) (a2 (fx- ah (fx* a3 1000000000)))
                  (a1 (div-1e9 al)) (a0 (fx- al (fx* a1 1000000000)))
                  (d3 (div-1e9 bh)) (d2 (fx- bh (fx* d3 1000000000)))
-                 (d1 (div-1e9 bl)) (d0 (fx- bl (fx* d1 1000000000)))
+                 (d1 (if (fx= bl 0) 0 (div-1e9 bl))) (d0 (if (fx= bl 0) 0 (fx- bl (fx* d1 1000000000))))
                  (adj (if (or (fx> a3 d3) (and (fx= a3 d3) (fx>= (cmp4-9 a3 a2 a1 a0 d3 d2 d1 d0) 0))) 0 1))
                  (eq (fx- (fx- (fx+ ideal (fx- na nb)) (fx- prec 1)) adj)))
             (if (or (fx< eq (decctx-etiny-v ctx)) (fx> eq (decctx-etop-v ctx)))
@@ -1509,17 +1598,21 @@
                      (k0 (if (fx= steps 4) (fx- prec 27) (fx- prec 18)))
                      (sh0 (fx+ (fx- k0 1) adj)))
                 (bind ((r4 i64) (r3 i64) (r2 i64) (r1 i64) (r0 i64)) (shl4-9 a3 a2 a1 a0 sh0)
-                  (bind ((qh i64) (ql i64) (x3 i64) (x2 i64) (x1 i64) (x0 i64))
-                    (div9-loop steps 0 0 r4 r3 r2 r1 r0 d3 d2 d1 d0 inv-d)
-                    (let ((x32 (fxshl x3 1)))
+                  (let ((r43 (fx+ (fx* r4 1000000000) r3)))
+                    (bind ((qh i64) (ql i64) (x3 i64) (x2 i64) (x1 i64) (x0 i64))
                       (cond
-                        ((and (fx= x3 0) (fx= x2 0) (fx= x1 0) (fx= x0 0))
-                         (div-2limb-finish ctx s qh ql t 0 (if (fx> ideal eq) (fx- ideal eq) 0) eq))
-                        ((fx< (fx+ x32 1) d3) (div-2limb-finish ctx s qh ql nil -1 0 eq))
-                        ((fx> x32 d3) (div-2limb-finish ctx s qh ql nil 1 0 eq))
-                        (t
-                         (bind ((c3 i64) (w3 i64) (w2 i64) (w1 i64) (w0 i64)) (add4-9 x3 x2 x1 x0 x3 x2 x1 x0)
-                           (div-2limb-finish ctx s qh ql nil (if (fx> c3 0) 1 (cmp4-9 w3 w2 w1 w0 d3 d2 d1 d0)) 0 eq))))))))))))))
+                        ((and (fx= bl 0) (fx= d2 0)) (div9-run-1 steps r43 r2 r1 r0 d3 inv-d))
+                        ((fx= bl 0) (div9-run-2 steps r43 r2 r1 r0 d3 d2 inv-d))
+                        (t (div9-run-4 steps r43 (fxor (fxshl r2 30) r1) r0 (fxor (fxshl d3 30) d2) (fxor (fxshl d1 30) d0) inv-d)))
+                      (let ((x32 (fxshl x3 1)))
+                        (cond
+                          ((and (fx= x3 0) (fx= x2 0) (fx= x1 0) (fx= x0 0))
+                           (div-2limb-finish ctx s qh ql t 0 (if (fx> ideal eq) (fx- ideal eq) 0) eq))
+                          ((fx< (fx+ x32 1) d3) (div-2limb-finish ctx s qh ql nil -1 0 eq))
+                          ((fx> x32 d3) (div-2limb-finish ctx s qh ql nil 1 0 eq))
+                          (t
+                           (bind ((c3 i64) (w3 i64) (w2 i64) (w1 i64) (w0 i64)) (add4-9 x3 x2 x1 x0 x3 x2 x1 x0)
+                             (div-2limb-finish ctx s qh ql nil (if (fx> c3 0) 1 (cmp4-9 w3 w2 w1 w0 d3 d2 d1 d0)) 0 eq)))))))))))))))
 
   ;; a / b rounded to ctx (direct O(1) fast-ctx check + zero-BigInt 3/4-step base-10^9 full 2-limb division!).
   (def dec-div ((ctx DecCtx) (a Dec) (b Dec)) -> (r/Result Dec str)
