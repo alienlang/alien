@@ -1,12 +1,11 @@
-;;; ML llm tests: shared harness helpers.
-
+;; ML llm tests: shared harness helpers.
 (module ml_llm_test_helpers
   (export
-    abs-f64 after-dd all-true all-zero arg-has arg-opt arg-or check check! cli-get const-f64
-    count-sub f64-abs f64-list-diff f64abs f64ge fill-f32 fill-i32 find-alien find-alien-run
-    flag-val gpu-count has-flag has-str has? i64-csv int-or iota jn jn-go jn-strs max-abs-diff
-    must parse-dec-at parse-f64-lines parse-i64 pow2 ptxas-has-arch? range resolve-tool rid! say0
-    spawn-all! spawn-ranks! spawn-workers! vec-l2-go verify-workers! wait-all!)
+    abs-f64 after-dd all-true all-zero arg-has arg-opt arg-or check check! cli-get const-f64 count-sub f64-abs
+    f64-list-diff f64abs f64ge fill-f32 fill-i32 find-alien find-alien-run flag-val gpu-count has-flag has-str
+    has? i64-csv int-or iota jn jn-go jn-strs max-abs-diff must parse-dec-at parse-f64-lines parse-i64 pow2
+    ptxas-has-arch? range resolve-cands resolve-tool rid! say0 spawn-all! spawn-ranks! spawn-workers! vec-l2-go
+    verify-workers! wait-all!)
 
   (import str :as s)
   (import sh :as sh)
@@ -225,7 +224,7 @@
     (if (fx< i lo) acc (range-acc lo (fx- i 1) (cons i acc))))
 
   ;; Resolves the first executable candidate path from cands.
-  (def- resolve-cands ((cands (list str))) -> str (!fs-ro !exec)
+  (def resolve-cands ((cands (list str))) -> str (!fs-ro !exec)
     (if (null cands) ""
       (let ((c (car cands)))
         (cond

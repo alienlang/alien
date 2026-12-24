@@ -11,6 +11,7 @@
 (import str :as s)
 (import sh)
 (import ml.runtime :as rt)
+(import ml_cpu_pure_helpers :only (abs-f64))
 
 ;; Unwraps (ok . val), errors on failure.
 (def- ok! ((label str) (r (pair sym any))) -> any
@@ -85,9 +86,6 @@
     (let* ((raw (f64* scale (f64* 0.01 (f64 (fx- (fxmod (fx+ (fx* i 7) seed) 199) 99)))))
            ((v2 !f64-vec) (put v i raw)))
       (gen-loop v2 n seed scale (fx+ i 1)))))
-
-;; f64 absolute value.
-(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Sum of squares over x[base..base+d-1].
 (def- rms-ss ((x f64-vec) (base i64) (d i64) (j i64) (acc f64)) -> f64
@@ -177,7 +175,7 @@
 ;; Max absolute error between two f64-vecs over 0..n-1.
 (def- max-abs-err ((a f64-vec) (b f64-vec) (n i64) (i i64) (m f64)) -> f64
   (if (fx>= i n) m
-    (let ((d (f64-abs (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))
+    (let ((d (abs-f64 (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))
       (max-abs-err a b n (fx+ i 1) (if (f64> d m) d m)))))
 
 ;; Checks full-tensor 0..N-1 parity within tolerance.

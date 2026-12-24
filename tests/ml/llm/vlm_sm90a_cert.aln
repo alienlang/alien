@@ -8,6 +8,7 @@
 (import vlm_ptx_all :as va)
 (import vlm_ptx_bench_sm80 :as vb)
 (import vlm_ptx_sm90_ext :as ve)
+(import ml_llm_test_helpers :only (f64-abs has-flag))
 
 ;; ---------------------------------------------------------------------------
 ;; Direct CUDA Driver API FFI (libcuda.so.1; zero libcudart, zero ext/ edits)
@@ -66,9 +67,6 @@
 (def- cu-ok! ((who str) (rc i64)) -> i64
   (if (fx= rc 0) 0 (error (cat "CUDA FAIL [" who "]: rc=" (str rc)))))
 
-(def- has-flag ((args (list str)) (f str)) -> bool
-  (cond ((null args) nil) ((equal (car args) f) t) (t (has-flag (cdr args) f))))
-
 (def- flag-val ((args (list str)) (pfx str)) -> str
   (cond
     ((null args) "")
@@ -102,7 +100,6 @@
              (r (fxand (fxshr (fx+ u (fx+ 32767 lsb)) 16) 65535)))
         (if (fx= r 32768) 0 r)))))
 
-(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 (def- f64-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
 
 (def- read-cstr-go ((p i64) (i i64) (sb any)) -> str !ffi

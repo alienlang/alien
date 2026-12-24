@@ -1,0 +1,56 @@
+;; ML recsys_perf tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_recsys_perf_common_pure_helpers
+  (export
+    fill-vec! gen-f32 gen-targets gen-vec ids labels rnd rnd-lens)
+
+  (import ml_common_helpers :as mh)
+
+  ;; Generates n deterministic binary targets (0.0 or 1.0) in f32-vec.
+  (def- fill-bin! ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
+    (if (fx>= i n) v
+      (let* ((nx (mh/lcg seed))
+             ((v1 !f32-vec) (put v i (if (fx= (fxand (fxshr nx 4) 1) 1) 1.0 0.0))))
+        (fill-bin! v1 (fx+ i 1) n nx))))
+
+  ;; Fills v[i..n) with values in (-scale, scale).
+  (def fill-vec! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+    (if (fx>= i n) v
+      (let* ((nx (mh/lcg seed)) (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0)) ((v1 !f32-vec) (put v i (f64* scale u))))
+        (fill-vec! v1 (fx+ i 1) n nx scale))))
+
+  ;; Generates n deterministic f32 values in (-scale, scale).
+  (def gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+    (mh/fill-f32! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 19)) scale))
+
+  ;; Generates n deterministic 0/1 targets.
+  (def gen-targets ((n i64) (seed i64)) -> f32-vec
+    (fill-bin! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 31))))
+
+  ;; Generates n deterministic f32 values in (-scale, scale).
+  (def gen-vec ((n i64) (seed i64) (scale f64)) -> f32-vec
+    (fill-vec! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 17)) scale))
+
+  ;; n ids in [0, m).
+  (def ids ((x i64) (n i64) (m i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (ids (mh/lcg x) (fx- n 1) m (cons (fxmod (fxshr x 5) m) acc))))
+
+  ;; n labels in {0, 1}.
+  (def labels ((x i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (labels (mh/lcg x) (fx- n 1) (cons (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0) acc))))
+
+  ;; n f32 values in (-scale, scale), or in [0, scale) when pos is true.
+  (def rnd ((seed i64) (n i64) (scale f64) (pos bool)) -> f32-vec
+    (let (((v !f32-vec) (f32-vec-make n 0.0)))
+      (rnd-fill! v 0 n (mh/lcg (fx+ seed 7)) scale pos)))
+
+  ;; Tail loop of rnd.
+  (def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64) (pos bool)) -> !f32-vec
+    (if (fx>= i n)
+      v
+      (let* ((u (f64/ (f64 x) 2147483647.0))
+             ((v1 !f32-vec) (put v i (f64* scale (if pos u (f64- (f64* 2.0 u) 1.0))))))
+        (rnd-fill! v1 (fx+ i 1) n (mh/lcg x) scale pos))))
+
+  ;; n lengths in [1, s] (deterministic).
+  (def rnd-lens ((seed i64) (n i64) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (rnd-lens (mh/lcg seed) (fx- n 1) s (cons (fx+ 1 (fxmod (fx/ seed 13) s)) acc)))))

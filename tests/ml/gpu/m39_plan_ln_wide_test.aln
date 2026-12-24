@@ -53,6 +53,7 @@
 (import ml.plan_ln_wide :as wln)
 (import ml_gpu_test_helpers :only (abs-f64))
 (import ml_gpu_numeric_helpers :only (gen-f32-loop))
+(import ml_gpu_pure_helpers :only (const-list count-sub dump-kid-of f32-vec->list-loop split-nul))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -148,21 +149,12 @@
 (def- take-n ((xs (list any)) (n i64)) -> (list any)
   (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
 
-;; Constant list of n copies of v.
-(def- const-list ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (const-list (fx- n 1) v (cons v acc))))
-
 ;; Evaluates a lazy Tensor to a flat f64 list via pure CPU evaluator.
 (def- eval-list ((tn ten/Tensor)) -> (list any)
   (ten/tensor-to-list (ten/ml-eval-pure tn)))
 
 ;; Verified GirKernel of ast.
 (def- kern ((label str) (ast any)) -> ir/GirKernel (assert-ok label (sln/swish-ln-verify-gir ast)))
-
-;; Counts non-overlapping occurrences of pat in txt.
-(def- count-sub ((txt str) (pat str) (from i64) (acc i64)) -> i64
-  (let ((i (string-find txt pat from)))
-    (if (fx< i 0) acc (count-sub txt pat (fx+ i (len pat)) (fx+ acc 1)))))
 
 ;; Runs a SIMT launch and returns the output buffer map, asserting a zero error flag.
 (def- run-sim! ((label str) (k ir/GirKernel) (grid (list i64)) (args (list any))) -> any
@@ -1033,14 +1025,6 @@
          (_ch (sh/exec-cmd (list "chmod" "+x" lp) "")))
     lp))
 
-;; Extracts the kid string assigned to kernel name kname in a plan dump.
-(def- dump-kid-of ((dump str) (kname str)) -> str
-  (let* ((needle (cat " " kname "=")) (i (string-find dump needle 0)))
-    (if (fx< i 0) ""
-      (let* ((vs (fx+ i (len needle))) (sp (string-find dump " " vs)) (nl (string-find dump "\n" vs))
-             (ve (cond ((and (fx>= sp 0) (or (fx< nl 0) (fx< sp nl))) sp) ((fx>= nl 0) nl) (t (len dump)))))
-        (sub dump vs ve)))))
-
 ;; Asserts a plan dump launches kernel kname with exact grid and block dims.
 (def- assert-dump-launch ((label str) (dump str) (kname str) (grid-blk str)) -> bool
   (let* ((kid (dump-kid-of dump kname))
@@ -1086,13 +1070,6 @@
     (compile-save! sess dump-src dump-dir "sln_bf16_1024_fwd" (list xb1k wb1k bb1k)
                    (list (ops/t-mul xb1k (ops/t-sigmoid (ops/t-layernorm xb1k wb1k bb1k 1e-5)))))
     t))
-
-;; Splits NUL-separated /proc/self/cmdline into an argv list.
-(def- split-nul ((raw str) (i i64) (st i64) (n i64) (acc (list str))) -> (list str)
-  (cond
-    ((fx>= i n) (reverse (if (fx> i st) (cons (sub raw st i) acc) acc)))
-    ((fx= (byte raw i) 0) (split-nul raw (fx+ i 1) (fx+ i 1) n (if (fx> i st) (cons (sub raw st i) acc) acc)))
-    (t (split-nul raw (fx+ i 1) st n acc))))
 
 ;; Returns current process argv.
 (def- self-argv () -> (list str) !fs-ro
@@ -1190,10 +1167,6 @@
 ;; ---------------------------------------------------------------------------
 ;; T8: Live physical non-mock CUDA Gate (compiled PLAN_RUN + true VIEWs + CGRAPH=1 changing inputs)
 ;; ---------------------------------------------------------------------------
-
-;; Converts an f32-vec to a list of f64 values.
-(def- f32v-to-list ((fv f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0) acc (f32v-to-list fv (fx- i 1) (cons (f32-vec-ref fv i) acc))))
 
 ;; Uploads a host f32 or bf16 Tensor to the daemon session (realizing bf16 cast on device if needed).
 (def- upload-dt! ((sess rt/RtSession) (dt sym) (shape (list i64)) (vals (list f64))) -> ten/Tensor (!io !fs !fs-ro !net !try)
@@ -1298,8 +1271,8 @@
                       (put (put (put (map) "x" tx) "w" tw) "b" tb)))
          (ref-dx (eval-list (get rg "x")))
          (tol (if nat 1.5e-2 1e-4)))
-    (assert-allclose (cat tag ":fwd") (f32v-to-list vf (fx- (f32-vec-len vf) 1) nil) ref-y tol tol 0)
-    (assert-allclose (cat tag ":bwd") (f32v-to-list vb (fx- (f32-vec-len vb) 1) nil) ref-dx tol tol 0)))
+    (assert-allclose (cat tag ":fwd") (f32-vec->list-loop vf (fx- (f32-vec-len vf) 1) nil) ref-y tol tol 0)
+    (assert-allclose (cat tag ":bwd") (f32-vec->list-loop vb (fx- (f32-vec-len vb) 1) nil) ref-dx tol tol 0)))
 
 ;; Verifies physical CUDA Graph capture + replay with CHANGING inputs (x1 then x2) numerically vs CPU reference.
 (def- run-live-cgraph-changing! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)

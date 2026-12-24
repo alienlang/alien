@@ -1,0 +1,307 @@
+;; ML llm tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_llm_pure_helpers
+  (export
+    arg-after arg-or argmax-vec assert-true bad-blocks cb check check! check-allreduce-elems! check-finite-vec!
+    cli-has codes-ok-rest compute-ref-gemm cosine-sim count-sub count-sub-lp del-rid det-val drop-n f32-equal
+    f64-lines f64-pow2 f64-zero-list f64abs fill-varying-w! fill-varying-x! has-sub-line-p ins-asc int-strs
+    iota-list last-of lcg lcg-f32-loop line list-slice mark-add max-abs-err mem-i64 member-p opt param-refs
+    prompt rep-str rev-app scan-back-digits shape-elems sp-sum1 synth-tokens take take-n toks-text tp-d tp-dh
+    vec-bits)
+
+  ;; Value after flag in argv, or "".
+  (def arg-after ((argv (list str)) (flag str)) -> str
+    (cond ((or (null argv) (null (cdr argv))) "") ((equal (car argv) flag) (car (cdr argv))) (t (arg-after (cdr argv) flag))))
+
+  ;; Returns the CLI option value after flag, or fallback.
+  (def arg-or ((args (list str)) (flag str) (fallback str)) -> str
+    (cond
+      ((or (null args) (null (cdr args))) fallback)
+      ((equal (car args) flag) (cadr args))
+      (t (arg-or (cdr args) flag fallback))))
+
+  ;; Returns argmax index over f32-vec elements [i, n).
+  (def argmax-vec ((v f32-vec) (i i64) (n i64) (best-i i64) (best-v f64)) -> i64
+    (if (fx>= i n) best-i
+      (let ((vi (at v i)))
+        (if (or (fx= i 0) (f64< best-v vi))
+          (argmax-vec v (fx+ i 1) n i vi)
+          (argmax-vec v (fx+ i 1) n best-i best-v)))))
+
+  ;; Asserts cond-val is truthy, raising a descriptive error otherwise.
+  (def assert-true ((name str) (cond-val bool)) -> bool
+    (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
+
+  ;; Counts blocks whose tag is not exactly 1 (free xor one private owner) or 1000 (one radix node).
+  (def bad-blocks ((cnt i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((v (at cnt i))) (bad-blocks cnt (fx+ i 1) n (if (or (fx= v 1) (fx= v 1000)) acc (fx+ acc 1))))))
+
+  ;; /v1/completions body with prompt "hi" plus raw extra JSON members.
+  (def cb ((extra str)) -> str (cat "{\"prompt\":\"hi\"" extra "}"))
+
+  ;; Stops the test at the first violated invariant.
+  (def check ((label str) (passed bool)) -> bool
+    (if passed t (error label)))
+
+  ;; Asserts cond-v is true, raising label otherwise.
+  (def check! ((name str) (c bool)) -> bool
+    (if c t (error (cat "ASSERTION FAILED: " name))))
+
+  ;; Checks n consecutive elements match expected value.
+  (def check-allreduce-elems! ((vals f32-vec) (i i64) (n i64) (expected f64)) -> bool
+    (if (fx>= i n) t
+      (let ((err (f64abs (f64- (at vals i) expected))))
+        (check! (cat "AR elem " (str i) " within 0.1") (f64< err 0.1))
+        (check-allreduce-elems! vals (fx+ i 1) n expected))))
+
+  ;; Iterates over all elements checking finiteness.
+  (def- check-finite-go! ((vals f32-vec) (i i64) (n i64) (any-nz (? bool)) (label str)) -> bool
+    (if (fx>= i n)
+      (progn (check! (cat label " has nonzero element") any-nz) t)
+      (let* ((v (at vals i))
+             (finite (and (not (f64< v (f64- 0.0 1e30))) (not (f64< 1e30 v)))))
+        (check! (cat label " elem " (str i) " finite") finite)
+        (check-finite-go! vals (fx+ i 1) n (or any-nz (not (f64= v 0.0))) label))))
+
+  ;; Verifies all n f32 elements of a downloaded vector are finite and nonzero in at least 1 position.
+  (def check-finite-vec! ((vals f32-vec) (n i64) (label str)) -> bool
+    (check-finite-go! vals 0 n nil label))
+
+  ;; True when flag is present in args.
+  (def cli-has ((args (list str)) (flag str)) -> bool
+    (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
+
+  ;; True when every row is in [0, n).
+  (def codes-ok-rest ((xs (list i64)) (hi i64)) -> bool
+    (cond ((null xs) t) ((or (fx< (car xs) 0) (fx>= (car xs) hi)) nil) (t (codes-ok-rest (cdr xs) hi))))
+
+  ;; Computes f64 reference: ref[j] = scale * sum_k(x[k] * W[j*d+k]) for each j.
+  (def compute-ref-gemm ((rv !f32-vec) (xv f32-vec) (wv f32-vec) (j i64) (n i64) (d i64) (scale f64)) -> f32-vec
+    (if (fx>= j n) rv
+      (let* ((dot (dot-row xv wv j 0 d 0.0))
+             ((rv2 !f32-vec) (put rv j (f64* scale dot))))
+        (compute-ref-gemm rv2 xv wv (fx+ j 1) n d scale))))
+
+  ;; Accumulates dot product and norms.
+  (def- cosine-go ((a f32-vec) (b f32-vec) (i i64) (n i64) (dot f64) (na f64) (nb f64)) -> f64
+    (if (fx>= i n)
+      (let ((denom (f64* (f64sqrt na) (f64sqrt nb))))
+        (if (f64< denom 1e-30) 0.0 (f64/ dot denom)))
+      (let ((va (at a i)) (vb (at b i)))
+        (cosine-go a b (fx+ i 1) n
+          (f64+ dot (f64* va vb)) (f64+ na (f64* va va)) (f64+ nb (f64* vb vb))))))
+
+  ;; Computes cosine similarity between two f32 vectors (first n elements).
+  (def cosine-sim ((a f32-vec) (b f32-vec) (n i64)) -> f64
+    (cosine-go a b 0 n 0.0 0.0 0.0))
+
+  ;; Counts non-overlapping occurrences of needle in hay.
+  (def count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find hay needle pos)))
+      (if (or (fx< i 0) (fx= (len needle) 0)) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+  ;; Adds to acc the number of non-overlapping occurrences of sub in s from pos.
+  (def count-sub-lp ((s str) (sub str) (pos i64) (acc i64)) -> i64
+    (let ((idx (string-find s sub pos)))
+      (if (or (fx< idx 0) (fx= (len sub) 0)) acc (count-sub-lp s sub (fx+ idx (len sub)) (fx+ acc 1)))))
+
+  ;; Filters target out of an i64 list.
+  (def del-rid ((xs (list i64)) (target i64) (acc (list i64))) -> (list i64)
+    (cond ((null xs) (reverse acc))
+          ((fx= (car xs) target) (del-rid (cdr xs) target acc))
+          (t (del-rid (cdr xs) target (cons (car xs) acc)))))
+
+  ;; Deterministic pseudo-random value in [-sc, sc) for index i and seed.
+  (def det-val ((i i64) (seed i64) (sc f64)) -> f64
+    (let* ((x (fxmod (fx+ (fx* i 1103515245) (fx* seed 12345)) 65536))
+           (u (f64- (f64* (f64 x) (f64/ 2.0 65536.0)) 1.0)))
+      (f64* u sc)))
+
+  ;; Dot product of x[0..d) with W[j*d..j*d+d).
+  (def- dot-row ((xv f32-vec) (wv f32-vec) (j i64) (k i64) (d i64) (acc f64)) -> f64
+    (if (fx>= k d) acc
+      (dot-row xv wv j (fx+ k 1) d (f64+ acc (f64* (at xv k) (at wv (fx+ (fx* j d) k)))))))
+
+  ;; Drops the first n elements of xs.
+  (def drop-n ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; Bitwise equality of f32-vecs over [i, n).
+  (def f32-equal ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((not (equal (str (at a i)) (str (at b i)))) nil) (t (f32-equal a b (fx+ i 1) n))))
+
+  ;; Formats f64 list one per line after acc, joining once so the cost stays linear in the output.
+  (def f64-lines ((xs (list f64)) (acc str)) -> str
+    (cat acc (string-join (f64-line-parts xs nil) "")))
+
+  ;; Collects the "<x>\n" line of each element of xs, in order.
+  (def- f64-line-parts ((xs (list f64)) (parts (list str))) -> (list str)
+    (if (null xs) (reverse parts) (f64-line-parts (cdr xs) (cons (cat (str (car xs)) "\n") parts))))
+
+  ;; Pure CPU power of 2 for integer exponent e in [-9, 8].
+  (def f64-pow2 ((e i64)) -> f64
+    (cond
+      ((fx= e 0) 1.0)
+      ((fx> e 0) (f64* 2.0 (f64-pow2 (fx- e 1))))
+      (t (f64* 0.5 (f64-pow2 (fx+ e 1))))))
+
+  ;; Builds a list of n zeros.
+  (def f64-zero-list ((n i64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (f64-zero-list (fx- n 1) (cons 0.0 acc))))
+
+  ;; Absolute value of f64.
+  (def f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Fills W[j,k] = 0.01 * (((j*67+k*31+17) mod 29) - 14) for varying non-constant weights.
+  (def fill-varying-w! ((v !f32-vec) (idx i64) (n i64) (d i64)) -> f32-vec
+    (if (fx>= idx (fx* n d)) v
+      (let* ((j (fx/ idx d)) (k (fxmod idx d))
+             (val (f64* 0.01 (f64 (fx- (fxmod (fx+ (fx+ (fx* j 67) (fx* k 31)) 17) 29) 14))))
+             ((v2 !f32-vec) (put v idx val)))
+        (fill-varying-w! v2 (fx+ idx 1) n d))))
+
+  ;; Fills x[k] = 0.02 * (((k*43+7) mod 19) - 9) for varying non-constant input.
+  (def fill-varying-x! ((v !f32-vec) (i i64) (d i64)) -> f32-vec
+    (if (fx>= i d) v
+      (let* ((val (f64* 0.02 (f64 (fx- (fxmod (fx+ (fx* i 43) 7) 19) 9))))
+             ((v2 !f32-vec) (put v i val)))
+        (fill-varying-x! v2 (fx+ i 1) d))))
+
+  ;; True when some line in ls contains needle.
+  (def has-sub-line-p ((ls (list str)) (needle str)) -> bool
+    (cond
+      ((null ls) nil)
+      ((fx>= (string-find (car ls) needle 0) 0) t)
+      (t (has-sub-line-p (cdr ls) needle))))
+
+  ;; Inserts x into ascending list ys.
+  (def ins-asc ((x i64) (ys (list i64))) -> (list i64)
+    (cond ((null ys) (list x)) ((fx<= x (car ys)) (cons x ys)) (t (cons (car ys) (ins-asc x (cdr ys))))))
+
+  ;; Decimal strings of xs.
+  (def int-strs ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Build a list (i i+1 ... n-1).
+  (def iota-list ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (iota-list (fx+ i 1) n (cons i acc))))
+
+  ;; Last element of a non-empty i64 list.
+  (def last-of ((xs (list i64))) -> i64
+    (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+
+  ;; Advances a 31-bit LCG state.
+  (def lcg ((s i64)) -> i64
+    (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  ;; Deterministic pseudo-random f32 values in [-scale, scale) from a 31-bit LCG.
+  (def lcg-f32-loop ((n i64) (state i64) (scale f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0)
+      (reverse acc)
+      (let* ((s2 (fxmod (fx+ (fx* state 1103515245) 12345) 2147483648))
+             (u (f64/ (f64 s2) 2147483648.0)))
+        (lcg-f32-loop (fx- n 1) s2 scale (cons (f64* scale (f64- (f64* 2.0 u) 1.0)) acc)))))
+
+  ;; Formats integers as one line.
+  (def line ((xs (list i64))) -> str
+    (string-join (map-strs xs) " "))
+
+  ;; Slices elements [start, start+count) from an integer list.
+  (def list-slice ((xs (list i64)) (start i64) (count i64) (i i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((or (null xs) (fx>= i (fx+ start count))) (reverse acc))
+      ((fx< i start) (list-slice (cdr xs) start count (fx+ i 1) acc))
+      (t (list-slice (cdr xs) start count (fx+ i 1) (cons (car xs) acc)))))
+
+  ;; Decimal strings of xs.
+  (def- map-strs ((xs (list i64))) -> (list str)
+    (if (null xs) nil (cons (str (car xs)) (map-strs (cdr xs)))))
+
+  ;; Adds k to cnt[b] for every block b in bs.
+  (def mark-add ((bs (list i64)) (k i64) (cnt !i64-vec)) -> !i64-vec
+    (if (null bs) cnt
+      (let* ((b (car bs)) (old (at cnt b)))
+        (mark-add (cdr bs) k (i64-vec-set cnt b (fx+ old k))))))
+
+  ;; Max absolute error between two f32 vectors.
+  (def max-abs-err ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n) mx
+      (let ((e (f64abs (f64- (at a i) (at b i)))))
+        (max-abs-err a b (fx+ i 1) n (if (f64< mx e) e mx)))))
+
+  ;; True when x is an element of xs.
+  (def mem-i64 ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= x (car xs)) t) (t (mem-i64 x (cdr xs)))))
+
+  ;; t iff x is in xs.
+  (def member-p ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-p x (cdr xs)))))
+
+  ;; Value after key in args, or fallback.
+  (def opt ((args (list str)) (key str) (fallback str)) -> str
+    (cond ((null args) fallback)
+          ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
+          (t (opt (cdr args) key fallback))))
+
+  ;; Maps each key in ks to its parameter ref "p:<i>", numbering from i.
+  (def param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+    (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+  ;; The 37-token prompt of the prefill check.
+  (def prompt ((i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i 37) (reverse acc) (prompt (fx+ i 1) (cons (fxmod (fx+ 11 (fx* i 97)) 1024) acc))))
+
+  ;; Repeats st n times onto acc, joining once so the cost stays linear in the output.
+  (def rep-str ((st str) (n i64) (acc str)) -> str
+    (cat acc (string-join (rep-str-parts st n nil) "")))
+
+  ;; Builds a list of n copies of st.
+  (def- rep-str-parts ((st str) (n i64) (parts (list str))) -> (list str)
+    (if (fx<= n 0) parts (rep-str-parts st (fx- n 1) (cons st parts))))
+
+  ;; Prepends elements of xs onto acc.
+  (def rev-app ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) acc (rev-app (cdr xs) (cons (car xs) acc))))
+
+  ;; Walks backward from idx while preceding byte is an ASCII digit.
+  (def scan-back-digits ((line str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx>= (byte line (fx- i 1)) 48) (fx<= (byte line (fx- i 1)) 57))
+      (scan-back-digits line (fx- i 1))
+      i))
+
+  ;; Product of shape dimensions.
+  (def shape-elems ((dims (list i64)) (acc i64)) -> i64
+    (if (null dims) acc (shape-elems (cdr dims) (fx* acc (car dims)))))
+
+  ;; Sum of an f64 list.
+  (def sp-sum1 ((xs (list f64)) (a f64)) -> f64 (if (null xs) a (sp-sum1 (cdr xs) (f64+ a (car xs)))))
+
+  ;; Builds deterministic synthetic tokens of length n modulo vocab.
+  (def synth-tokens ((i i64) (n i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (synth-tokens (fx+ i 1) n v seed (cons (fxmod (fx+ (fx* i 37) seed) v) acc))))
+
+  ;; First n elements of xs.
+  (def take ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+  ;; Returns first n elements of an i64 list.
+  (def take-n ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs))
+      (reverse acc)
+      (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Formats i64 list as space-separated string.
+  (def toks-text ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) " ") (toks-text (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Full Llama-3 70B model width.
+  (def tp-d () -> i64 8192)
+
+  ;; Head dimension (128 for 70B).
+  (def tp-dh () -> i64 128)
+
+  ;; Values of v[i..n) scaled to exact integers (bf16 values times 2^24), reversed onto acc.
+  (def vec-bits ((v f32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) acc (vec-bits v (fx+ i 1) n (cons (f64->int (f64* (f32-vec-ref v i) 16777216.0)) acc)))))

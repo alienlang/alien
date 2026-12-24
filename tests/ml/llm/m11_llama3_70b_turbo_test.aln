@@ -21,6 +21,7 @@
 (import ml.llama3_70b_tp4 :as l3)
 (import ml.llama3_70b_spec :as sp)
 (import ml_llm_test_helpers :only (has-flag say0))
+(import ml_llm_pure_helpers :only (int-strs sp-sum1))
 
 ;; Unwraps (ok . v) or raises with the step label.
 (def- must ((what str) (r (pair sym any))) -> any !try
@@ -374,9 +375,7 @@
       (check (cat "spec alpha=1 at " (str p) ": logits rows not bit-identical to the B=1 engine (per row differing / max |d|: "
                   (rows-diff-text (cdr v) (lslice lg p r) 0 nil) ")")
              (rows-eq (cdr v) (lslice lg p r) 0))
-      (spec-alpha1! sess rank r seq lg (fx+ p r) end (cons (string-join (map-str (cdr rep) nil) " ") acc)))))
-(def- map-str ((xs (list i64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (map-str (cdr xs) (cons (str (car xs)) acc))))
+      (spec-alpha1! sess rank r seq lg (fx+ p r) end (cons (string-join (int-strs (cdr rep) nil) " ") acc)))))
 
 ;; C2 rollback: a wrong second draft at p = 0 accepts exactly one draft; the verify at p = 2 must then match B = 1
 ;; bit for bit (the rejected position's KV was rewritten).
@@ -561,8 +560,6 @@
                       (eq (car (car s6p)) 'err) (equal (cdr s6p) "")
                       (eq (car (car s6m)) 'err) (equal (cdr s6m) "")))
           t)))))
-;; Sum of an f64 list.
-(def- sp-sum1 ((xs (list f64)) (a f64)) -> f64 (if (null xs) a (sp-sum1 (cdr xs) (f64+ a (car xs)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Driver

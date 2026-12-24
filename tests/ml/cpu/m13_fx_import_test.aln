@@ -37,10 +37,6 @@
 ;; JSON and safetensors fixture builders
 ;; ---------------------------------------------------------------------------
 
-;; Returns |x| for f64.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Renders a list of strings as a JSON string array.
 (def- json-str-list ((xs (list str)) (acc str)) -> str
   (if (null xs)

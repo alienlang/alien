@@ -1,0 +1,26 @@
+;; ML llm tests: shared typed effectful helpers (deduplicated from sibling suites).
+(module ml_llm_str_effect_helpers
+  (export
+    count-cuda-gpus probe-gpus req-int)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Counts visible CUDA GPUs via nvidia-smi (0 when absent or ALIEN_ML_SKIP_GPU=1).
+  (def count-cuda-gpus () -> i64 (!io !exec !try)
+    (if (equal (sh/getenv-or "ALIEN_ML_SKIP_GPU" "") "1")
+      0
+      (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | wc -l || echo 0") "")))
+        (if (fx= (at r 0) 0)
+          (let ((v (s/parse-int-strict (s/trim (at r 1))))) (if (null v) 0 v))
+          0))))
+
+  ;; Probes available CUDA GPU count via nvidia-smi.
+  (def probe-gpus () -> i64 (!exec)
+    (let ((r (sh/exec-cmd (list "/usr/bin/nvidia-smi" "--query-gpu=index" "--format=csv,noheader") "")))
+      (if (fx= (at r 0) 0) (len (s/split-lines (s/trim (at r 1)))) 0)))
+
+  ;; Parses integer in [lo, hi] strictly or raises.
+  (def req-int ((label str) (text str) (lo i64) (hi i64)) -> i64 !try
+    (let ((n (s/parse-int-strict text)))
+      (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label ": " text))))))

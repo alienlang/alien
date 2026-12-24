@@ -1,6 +1,9 @@
 ;;; tests/ml/fixtures/m13_bp_bug14_driver.aln -- Pure-Alien BP-Bug14 CPU RecSys FP-trap probes
 ;;; (CPU_FUSED relu, BUCKETIZE, ROWWISE_ADAGRAD_PARAM; retires m13_bp_bug14_driver.c).
 
+(import ml_fixtures_effect_helpers :only (eq64-at? nan64-at?))
+(import ml_fixtures_pure_helpers :only (nan32? selected?))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
@@ -35,20 +38,6 @@
 (def- wr-u64-lh! ((p int) (off i64) (lo i64) (hi i64)) -> nil !ffi
   (wr-u32! p off lo)
   (wr-u32! p (fx+ off 4) hi))
-
-;; True iff binary32 bit pattern u is NaN.
-(def- nan32? ((u i64)) -> bool (fx> (fxand u 2147483647) 2139095040))
-
-;; True iff the f64 stored at p+off is NaN (pure integer bit check, trap-safe).
-(def- nan64-at? ((p int) (off i64)) -> bool !ffi
-  (let ((lo (ffi-read-u32 p off))
-        (hi (fxand (ffi-read-u32 p (fx+ off 4)) 2147483647)))
-    (or (fx> hi 2146435072) (and (fx= hi 2146435072) (not (fx= lo 0))))))
-
-;; Bitwise equality of two f64s stored at a+oa and b+ob (trap-safe).
-(def- eq64-at? ((a int) (oa i64) (b int) (ob i64)) -> bool !ffi
-  (and (fx= (ffi-read-u32 a oa) (ffi-read-u32 b ob))
-       (fx= (ffi-read-u32 a (fx+ oa 4)) (ffi-read-u32 b (fx+ ob 4)))))
 
 ;; Records one failed expectation (capped at 20 lines).
 (def- fail! ((fp int) (cs str) (what str) (a i64) (b i64)) -> nil (!io !ffi)
@@ -326,10 +315,6 @@
             (print (cat "[FAIL] " name ": exit status " (str code)))
             nil)
            (t t)))))))
-
-;; True iff name appears in args.
-(def- selected? ((name str) (args (list str))) -> bool
-  (cond ((null args) nil) ((equal name (car args)) t) (t (selected? name (cdr args)))))
 
 ;; Runs selected cases and returns (ran . bad).
 (def- run-cases! ((cases (list (pair str i64))) (args (list str)) (all? bool) (ran i64) (bad i64))

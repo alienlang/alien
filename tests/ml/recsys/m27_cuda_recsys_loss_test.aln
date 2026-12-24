@@ -16,9 +16,8 @@
 (import ml.runtime :as rt)
 (import ml.cuda_recsys_loss :as rl)
 (import ml_recsys_test_helpers :only (assert-true fill-det-loop find-ptxas param-refs unwrap))
-
-;; True when needle appears in hay.
-(def- str-contains ((hay str) (needle str)) -> bool (fx>= (s/index-of hay needle) 0))
+(import ml_recsys_pure_helpers :only (exact-eq-f32 f64->f32 u32m))
+(import ml_recsys_str_pure_helpers :only (str-contains))
 
 ;; Validates non-empty PTX, entry symbol presence, and zero warp-unsafe bra.uni.
 (def- check-kspecs ((ks (list rl/RlKSpec))) -> bool
@@ -115,9 +114,6 @@
   (let* ((inn (strip-br tok)) (p (s/index-of inn "+")))
     (if (fx< p 0) (emu-ival st inn gx gy)
       (fx+ (emu-ival st (s/trim (sub inn 0 p)) gx gy) (int (s/trim (sub inn (fx+ p 1) (len inn))))))))
-
-;; Mask to unsigned 32-bit value.
-(def- u32m ((v i64)) -> i64 (fxand v 4294967295))
 
 ;; Evaluates an IEEE-754 f32 setp comparison opcode.
 (def- emu-setp-f32 ((op str) (a f64) (b f64)) -> bool
@@ -559,12 +555,6 @@
 (def- mk-row-w ((n i64)) -> f64-vec
   (let (((v !f64-vec) (f64-vec-make n 0.0))) (fill-w-loop v 0 n)))
 
-(def- f64->f32-loop ((a f64-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
-  (if (fx>= i n) out (f64->f32-loop a (f32-vec-set out i (f64-vec-ref a i)) (fx+ i 1) n)))
-
-(def- f64->f32 ((a f64-vec)) -> f32-vec
-  (let* ((n (len a)) ((o !f32-vec) (f32-vec-make n 0.0))) (f64->f32-loop a o 0 n)))
-
 (def- oracle-loop ((z f64-vec) (y f64-vec) (rw f64-vec) (tw f64-vec) (bb i64) (tt i64)
                    (gscale f64) (gamma f64) (b i64) (t-i i64)
                    (dl !f64-vec) (st !f64-vec)) -> (pair f64-vec f64-vec)
@@ -645,13 +635,6 @@
            (den (if (f64> ar 1.0) ar 1.0))
            (rd (f64/ ad den)))
       (max-rel-diff got ref (fx+ i 1) n (if (f64> rd mx) rd mx)))))
-
-(def- exact-eq-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((f64= (f32-vec-ref a i) (f32-vec-ref b i))
-     (exact-eq-f32 a b (fx+ i 1) n))
-    (t nil)))
 
 (def- run-live-case! ((sess rt/RtSession) (lbl str) (dt sym) (focal bool) (gamma f64) (gbits i64)
                       (bb i64) (tt i64) (tol f64)) -> bool (!io !fs !fs-ro !net !try)

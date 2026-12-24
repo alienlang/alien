@@ -28,14 +28,11 @@
 (import ml.infer_model :as mdl)
 (import ml.infer_openai :as oai)
 (import ml.infer_engine :as eng)
+(import ml_llm_pure_helpers :only (assert-true drop-n mem-i64 shape-elems))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and utility helpers
 ;; ---------------------------------------------------------------------------
-
-;; Asserts cond-val is truthy, raising a descriptive error otherwise.
-(def- assert-true ((name str) (cond-val bool)) -> bool
-  (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Asserts structural equality between expected and actual values.
 (def- assert-eq ((name str) (expected any) (actual any)) -> bool
@@ -67,10 +64,6 @@
 (def- take-n ((xs (list i64)) (n i64)) -> (list i64)
   (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
 
-;; Returns xs without its first n elements.
-(def- drop-n ((xs (list i64)) (n i64)) -> (list i64)
-  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
-
 ;; Appends two i64 lists.
 (def- app ((a (list i64)) (b (list i64))) -> (list i64)
   (if (null a) b (cons (car a) (app (cdr a) b))))
@@ -95,12 +88,12 @@
 
 ;; Creates a tensor filled with pseudo-random small values.
 (def- make-rand-tensor ((shape (list i64)) (seed i64)) -> ten/Tensor
-  (let ((n (shape-numel shape 1)))
+  (let ((n (shape-elems shape 1)))
     (ten/tensor-from-f32-list shape (make-rand-list n seed nil))))
 
 ;; Creates a tensor filled with pseudo-random values in [-1, 1).
 (def- make-big-rand-tensor ((shape (list i64)) (seed i64)) -> ten/Tensor
-  (ten/tensor-from-f32-list shape (make-big-rand-list (shape-numel shape 1) seed nil)))
+  (ten/tensor-from-f32-list shape (make-big-rand-list (shape-elems shape 1) seed nil)))
 
 ;; Creates a tensor of all ones.
 (def- make-ones-tensor ((shape (list i64))) -> ten/Tensor
@@ -109,10 +102,6 @@
 ;; Creates a tensor of all zeros.
 (def- make-zeros-tensor ((shape (list i64))) -> ten/Tensor
   (ten/tensor-zeros shape 'f32))
-
-;; Computes product of shape dimensions.
-(def- shape-numel ((dims (list i64)) (acc i64)) -> i64
-  (if (null dims) acc (shape-numel (cdr dims) (fx* acc (car dims)))))
 
 ;; Asserts active_handles equals expected-str in rt-info for sess.
 (def- assert-handles! ((label str) (sess rt/RtSession) (expected str)) -> bool (!io !net !try)
@@ -1102,10 +1091,6 @@
     (assert-ok "spec edge teardown target" (eng/infer-engine-teardown! step))
     (print "  [OK] Gate 5d: Live spec edges (prompt commit, vocab mismatch, zero budget, draft-only EOS)")
     t))
-
-;; Returns t iff tok appears in ids.
-(def- mem-i64 ((tok i64) (ids (list i64))) -> bool
-  (cond ((null ids) nil) ((fx= tok (car ids)) t) (t (mem-i64 tok (cdr ids)))))
 
 ;; Returns the smallest token id >= tok absent from ids (a request eos id that never fires).
 (def- absent-token ((ids (list i64)) (tok i64)) -> i64

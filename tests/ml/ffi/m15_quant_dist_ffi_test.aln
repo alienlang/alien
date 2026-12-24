@@ -7,47 +7,16 @@
 ;;;   ALIEN_BIN=build/alien build/alien-run --lib-dir lib tests/ml/ffi/m15_quant_dist_ffi_test.aln
 
 (import sh :as sh)
-(import str :as s)
 (import testkit :as tk)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rtbuild)
+(import ml_ffi_effect_helpers :only (prepend-ld))
+(import ml_ffi_pure_helpers :only (c-flags c-libs))
+(import ml_ffi_str_effect_helpers :only (run-step!))
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m15_quant_dist_ffi_test: " label))))
-
-;; Prints each line of txt with prefix pfx.
-(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
-
-;; Relays non-empty output lines with prefix pfx.
-(def- relay ((pfx str) (txt str)) -> bool !io
-  (if (fx= (len txt) 0) t (relay-lines pfx (s/split-lines (s/rstrip-nl txt)))))
-
-;; Strict C11 warning and FP flags matching libalien_ml_rt.so builds.
-(def- c-flags () -> (list str)
-  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
-
-;; Standard link libraries for libalien_ml_rt.so and C test binaries.
-(def- c-libs () -> (list str)
-  (list "-pthread" "-ldl" "-lm"))
-
-;; Prepends dir to LD_LIBRARY_PATH.
-(def- prepend-ld ((dir str)) -> str !exec
-  (let ((cur (sh/getenv "LD_LIBRARY_PATH")))
-    (if (and (stringp cur) (fx> (len cur) 0)) (cat dir ":" cur) dir)))
-
-;; Runs one command, prints [PASS]/[FAIL], relays output on failure or show-out.
-(def- run-step! ((label str) (argv (list str)) (env (list (pair str str))) (show-out bool)) -> bool (!io !exec)
-  (let* ((res (sh/exec-env env argv ""))
-         (ok (fx= (at res 0) 0)))
-    (print (cat (if ok "[PASS] " "[FAIL] ") label))
-    (if (or show-out (not ok))
-      (progn
-        (relay "  " (at res 1))
-        (relay "  [err] " (at res 2)))
-      nil)
-    ok))
 
 ;; Minimal portable C helper providing errno EAGAIN check and lazy dlopen mock CUDA calls
 ;; so CPU-only runs never depend on libmock_cuda.so at startup.

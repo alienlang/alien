@@ -31,23 +31,20 @@
 (import ml.qwen3_vl_235b_tp8 :as v8)
 (import ml_root_test_helpers :only (check collect! consensus emit f32-strs int-strs member-p ms-since must opt req-int spawn!))
 (import ml_root_runtime_helpers :only (check-no-leaks gpu-count))
+(import ml_root_pure_helpers :only (abs-f64 rep))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
 ;; ---------------------------------------------------------------------------
 
-;; Absolute value.
-(def- fabs1 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Max |a[i] - b[i]| over [i, n).
 (def- mad ((a f32-vec) (b f32-vec) (i i64) (n i64) (best f64)) -> f64
   (if (fx>= i n) best
-      (let ((d (fabs1 (f64- (f32-vec-ref a i) (f32-vec-ref b i))))) (mad a b (fx+ i 1) n (if (f64> d best) d best)))))
+      (let ((d (abs-f64 (f64- (f32-vec-ref a i) (f32-vec-ref b i))))) (mad a b (fx+ i 1) n (if (f64> d best) d best)))))
 
 ;; Max |v[i]| over [i, n).
 (def- amax ((v f32-vec) (i i64) (n i64) (best f64)) -> f64
-  (if (fx>= i n) best (amax v (fx+ i 1) n (let ((a (fabs1 (f32-vec-ref v i)))) (if (f64> a best) a best)))))
+  (if (fx>= i n) best (amax v (fx+ i 1) n (let ((a (abs-f64 (f32-vec-ref v i)))) (if (f64> a best) a best)))))
 
 ;; Fills v[i..n) with f(i) bytes.
 (def- fill-u8 ((v !u8-vec) (i i64) (n i64) (f (fn (i64) i64))) -> !u8-vec
@@ -69,11 +66,7 @@
 ;; The 32 x 32 image covers an 8 x 8 patch grid (patch 4) = 16 merged visual tokens; the prompt wraps them in
 ;; <|vision_start|> (248) / <|vision_end|> (249) with text before and after (23 tokens: the grouped MoE prefill path).
 (def- mm-prompt () -> (list i64)
-  (append (list 1 7 248) (append (rep-i 250 16 nil) (list 249 13 29 41))))
-
-;; Repeats v n times.
-(def- rep-i ((v i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) acc (rep-i v (fx- n 1) (cons v acc))))
+  (append (list 1 7 248) (append (rep 250 16 nil) (list 249 13 29 41))))
 
 ;; Number of generated tokens per run.
 (def- n-gen () -> i64 8)
@@ -257,7 +250,7 @@
 ;; Live prompt: user turn with the image (196 visual tokens) and the question, then the assistant header.
 (def- live-prompt () -> (list i64)
   (append (list 151644 872 198 151652)
-          (append (rep-i 151655 196 nil)
+          (append (rep 151655 196 nil)
                   (list 151653 3838 1894 374 279 9334 304 419 2168 30 21806 448 825 3409 13 151645 198 151644 77091 198))))
 
 ;; Live Qwen3-VL-235B-A22B-Instruct smoke: "Red" (6033 / 1151 / 3731 / 2518) within 8 tokens on every rank.

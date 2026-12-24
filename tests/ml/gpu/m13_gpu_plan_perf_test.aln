@@ -46,6 +46,7 @@
 (import sh :as sh)
 (import san_probe :as sp)
 (import str :as s)
+(import ml_gpu_pure_helpers :only (cli-has count-sub drop-n))
 
 ;; Raises a tagged error when ok is false.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -54,10 +55,6 @@
 ;; Unwraps (ok . v) or raises with the error.
 (def- expect-ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "M13-PERF " label ": " (format-sexp r)))))
-
-;; True when flag appears in argv.
-(def- has-flag ((argv (list str)) (flag str)) -> bool
-  (cond ((null argv) nil) ((equal (car argv) flag) t) (t (has-flag (cdr argv) flag))))
 
 ;; Raw value of KEY=V in a space-separated key=value payload, or nil when the key is absent.
 (def- field-str ((payload str) (key str)) -> (? str)
@@ -773,10 +770,6 @@
 (def- after-first ((xs (list str)) (needle str)) -> (list str)
   (cond ((null xs) nil) ((equal (car xs) needle) (cdr xs)) (t (after-first (cdr xs) needle))))
 
-;; Drops the first n elements of xs.
-(def- drop-n ((xs (list str)) (n i64)) -> (list str)
-  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
-
 ;; True when a mock log line is a stream/device submission (kernel, graph, sync/async copy or memset).
 (def- submission-p ((l str)) -> bool
   (or (equal l "cuLaunchKernel") (equal l "cuGraphLaunch")
@@ -1098,11 +1091,6 @@
       ((sh/which "ptxas"))
       ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
       (t nil))))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; True when ptxas output is the specific unknown-target diagnostic for arch (an older toolkit), as
 ;; opposed to an assembly or resource error on a supported target.
@@ -1428,7 +1416,7 @@
 
 ;; True when flag is in argv or the environment variable env is "1".
 (def- flag-or-env ((argv (list str)) (flag str) (env str)) -> bool !exec
-  (or (has-flag argv flag) (equal (sh/getenv env) "1")))
+  (or (cli-has argv flag) (equal (sh/getenv env) "1")))
 
 ;; Gate 5 under the run's gating: skipped on request, and a required GPU that is absent fails.
 ;; Returns 1 when the physical gate ran, 0 when it was skipped.

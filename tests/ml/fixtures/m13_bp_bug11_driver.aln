@@ -1,6 +1,8 @@
 ;;; tests/ml/fixtures/m13_bp_bug11_driver.aln -- Pure-Alien BP-Bug11 elementwise / reduce /
 ;;; GEMM-epilogue NaN FP-trap probes (retires tests/ml/fixtures/m13_bp_bug11_driver.c).
 
+(import ml_fixtures_pure_helpers :only (selected?))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
@@ -314,10 +316,6 @@
                         (if (fx= sig 8) " (SIGFPE: an FP exception was raised)" "")))
             nil)
            (t (fx= code 0))))))))
-
-;; True iff name appears in args.
-(def- selected? ((name str) (args (list str))) -> bool
-  (cond ((null args) nil) ((equal name (car args)) t) (t (selected? name (cdr args)))))
 
 ;; Runs selected cases and returns (ran . bad).
 (def- run-cases! ((cases (list (pair str i64))) (args (list str)) (all? bool) (ran i64) (bad i64))

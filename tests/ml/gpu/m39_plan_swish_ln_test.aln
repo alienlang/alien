@@ -25,6 +25,7 @@
 (import ml.plan_swish_ln :as sln)
 (import ml_gpu_test_helpers :only (abs-f64))
 (import ml_gpu_numeric_helpers :only (gen-f32-loop))
+(import ml_gpu_pure_helpers :only (f32-to-list-lp))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -484,12 +485,8 @@
       t)))
 
 ;; Converts an f32-vec to a list of f64 values.
-(def- f32-vec-list-loop ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc) (f32-vec-list-loop v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
-
-;; Converts an f32-vec to a list of f64 values.
 (def- f32-vec-list ((v f32-vec)) -> (list f64)
-  (f32-vec-list-loop v 0 (f32-vec-len v) nil))
+  (f32-to-list-lp v 0 (f32-vec-len v) nil))
 
 ;; Verifies multi-chunk offset f32 cat and split SIMT roundtrip across 2 chunks (3+2 inputs) into [rows, full_c].
 (def- sim-check-off-cat-split-f32 () -> bool

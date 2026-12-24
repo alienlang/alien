@@ -16,14 +16,12 @@
 (import ml.runtime :as rt)
 (import ml.static_plan :as sp)
 (import ml.tensor :as ten)
+(import ml_llm_pure_helpers :only (check))
+(import ml_llm_tensor_pure_helpers :only (bind-next map-vals-by-keys))
 
 ;; Unwraps a daemon/application result and preserves the failing stage in the diagnostic.
 (def- ok! ((label str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (format-sexp (cdr r))))))
-
-;; Fails immediately if the test condition does not hold.
-(def- check ((label str) (p bool)) -> bool
-  (if p t (error label)))
 
 ;; Fetches the live slot count from the daemon to detect leaked outputs and constants.
 (def- active! ((sess rt/RtSession)) -> str (!io !net !try)
@@ -269,21 +267,13 @@
     (let* ((k (car ks)) (x (ok! "upload parameter" (xrt/ml-upload-tensor! sess (get m k)))))
       (upload-params! sess m (cdr ks) (put out k x)))))
 
-;; Collects optimizer outputs in name order so they can be compared with the static outputs.
-(def- params-list ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
-  (if (null ks) nil (cons (get m (car ks)) (params-list m (cdr ks)))))
-
 ;; Rebuilds the eager MiniGPT graph, then executes its portable primitives with one BATCH_RUN.
 (def- eager-train! ((sess rt/RtSession) (cfg nn/MiniGptCfg) (params (map str ten/Tensor))
                       (ks (list str)) (x ten/Tensor) (y ten/Tensor)) -> (list ten/Tensor) (!io !fs !net !try)
   (let* ((vg (ag/value-and-grad (lambda (p) (nn/minigpt-loss cfg p x y -100)) params))
          (u (opt/sgd-step params (cdr vg) (opt/sgd-init params) 0.01 0.0 0.0)))
     (ok! "eager portable train"
-         (xrt/ml-run-with-cpu-fusion! sess (cons (car vg) (params-list (car u) ks)) nil (map)))))
-
-;; Builds the next eager parameter map from the realized update outputs.
-(def- bind-next ((ks (list str)) (xs (list ten/Tensor)) (out (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null ks) out (bind-next (cdr ks) (cdr xs) (put out (car ks) (car xs)))))
+         (xrt/ml-run-with-cpu-fusion! sess (cons (car vg) (map-vals-by-keys (car u) ks)) nil (map)))))
 
 ;; Checks loss/weight buffers byte-for-byte after each step.
 (def- compare! ((sess rt/RtSession) (xs (list ten/Tensor)) (ys (list ten/Tensor)) (labels (list str)))
@@ -315,7 +305,7 @@
            (t2 (sys-time-ns))
            (er (if e-first first second))
            (sr (if e-first second first)))
-      (compare! sess er (cons (car sr) (params-list (cdr sr) ks)) (cons (cat "step " (str i) " loss") ks))
+      (compare! sess er (cons (car sr) (map-vals-by-keys (cdr sr) ks)) (cons (cat "step " (str i) " loss") ks))
       (free-tensor! sess (car er))
       (free-tensor! sess (car sr))
       (free-tensor! sess x)

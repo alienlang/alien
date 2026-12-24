@@ -13,6 +13,7 @@
 (import ml.bin_codec :as bc)
 (import sh :as sh)
 (import str :as s)
+(import ml_llm_pure_helpers :only (count-sub))
 
 ;; Fails with a useful diagnostic instead of accepting an empty or failed emission.
 (def- expect ((name str) (want any) (got any)) -> i64
@@ -125,15 +126,10 @@
                                     "st.release.sys.global.u32") 0)
   (check-op-order (nth 10 entries) '("ld.acquire.sys.global.u64" "ld.acquire.sys.global.u32"
                                      "ld.acquire.sys.global.u64") 0)
-  (expect "spin-delay timer" 2 (count-log (nth 7 entries) "%globaltimer;" 0 0))
-  (expect "DMA wait timer" 2 (count-log (nth 8 entries) "%globaltimer;" 0 0))
+  (expect "spin-delay timer" 2 (count-sub (nth 7 entries) "%globaltimer;" 0 0))
+  (expect "DMA wait timer" 2 (count-sub (nth 8 entries) "%globaltimer;" 0 0))
   (expect "DMA peer stride" t (fx>= (string-find (nth 8 entries) ", 64;" 0) 0))
-  (expect "qualification reader timer" 2 (count-log (nth 10 entries) "%globaltimer;" 0 0)))
-
-;; Counts nonoverlapping instances of a fixed assembler diagnostic.
-(def- count-log ((log str) (needle str) (pos i64) (count i64)) -> i64
-  (let ((i (string-find log needle pos)))
-    (if (fx< i 0) count (count-log log needle (fx+ i (len needle)) (fx+ count 1)))))
+  (expect "qualification reader timer" 2 (count-sub (nth 10 entries) "%globaltimer;" 0 0)))
 
 ;; Checks assembler resource reports, including exact zero rather than an accidental 10-byte suffix.
 (def- zero-spill-lines ((lines (list str)) (count i64)) -> i64
@@ -156,7 +152,7 @@
                    (list exe "-O3" "-v" (cat "-arch=" arch) out "-o" (cat out ".cubin")) ""))
              (log (cat (at r 1) "\n" (at r 2))))
         (expect log 0 (at r 0))
-        (expect "ptxas entries" count (count-log log "Compiling entry function " 0 0))
+        (expect "ptxas entries" count (count-sub log "Compiling entry function " 0 0))
         (expect "ptxas zero-spill entries" count (zero-spill-lines (s/split-lines log) 0))))))
 
 ;; Checks the exact ABI and runs the strict static ISA and CFG gates for one architecture.

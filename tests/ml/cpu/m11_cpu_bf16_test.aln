@@ -26,6 +26,7 @@
 (import ml.plan_opt_rt :as popt)
 (import ml.exec_rt :as ex)
 (import ml_cpu_test_helpers :only (assert-eq assert-true))
+(import ml_cpu_pure_helpers :only (abs-f64))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, bit helpers, and deterministic generators
@@ -42,10 +43,6 @@
   (if (and (pairp res) (eq (car res) 'err) (stringp (cdr res)) (strx/contains (cdr res) needle))
     t
     (error (cat "ASSERTION FAILED in " name ": expected err containing '" needle "', got " (format-sexp res)))))
-
-;; Returns the absolute value of an f64.
-(def f64-abs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Converts numeric value to f64.
 (def num-to-f64 ((v any)) -> f64
@@ -66,7 +63,7 @@
 (def- max-abs-diff-v-loop ((a any) (b any) (i i64) (n i64) (acc f64)) -> f64
   (if (fx>= i n)
     acc
-    (let ((d (f64-abs (f64- (num-to-f64 (at a i)) (num-to-f64 (at b i))))))
+    (let ((d (abs-f64 (f64- (num-to-f64 (at a i)) (num-to-f64 (at b i))))))
       (if (num/f64-finite-p d)
         (max-abs-diff-v-loop a b (fx+ i 1) n (if (f64> d acc) d acc))
         (error (cat "Non-finite absolute error at index " (str i)))))))
@@ -85,8 +82,8 @@
     (cons mrel mabs)
     (let* ((rv (num-to-f64 (at ref i)))
            (av (num-to-f64 (at act i)))
-           (d (f64-abs (f64- rv av)))
-           (ar (f64-abs rv))
+           (d (abs-f64 (f64- rv av)))
+           (ar (abs-f64 rv))
            (small (f64< ar min-mag))
            (na (if (and small (f64> d mabs)) d mabs))
            (rel (if small 0.0 (f64/ d ar)))

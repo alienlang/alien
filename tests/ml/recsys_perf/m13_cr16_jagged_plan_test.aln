@@ -25,10 +25,11 @@
 (import ml.plan_jagged_wire :as pw)
 (import ml.cuda_jagged_plan :as jp)
 (import ml.ptx_emit :as pe)
-(import ml.math_pure :as mp)
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_math_pure_helpers :only (silu64))
+(import ml_recsys_perf_pure_helpers :only (fill-i64-vec max-rel-n tol-bmm))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -69,25 +70,6 @@
 ;; Frees a list of daemon handles.
 (def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
   (if (null hs) t (let ((_f (if (fx> (car hs) 0) (rt/rt-free sess (car hs)) nil))) (free-all! sess (cdr hs)))))
-
-;; Largest relative error |a[i] - b[i]| / max(1, |b[i]|) over [0, n); 1e30 on NaN.
-(def- max-rel-n ((a f32-vec) (b f32-vec) (n i64) (i i64) (m f64)) -> f64
-  (if (fx>= i n)
-    m
-    (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d (f64- x y))
-           (ad (if (f64< d 0.0) (f64- 0.0 d) d))
-           (ay (if (f64< y 0.0) (f64- 0.0 y) y))
-           (r (f64/ ad (if (f64> ay 1.0) ay 1.0))))
-      (max-rel-n a b n (fx+ i 1)
-                 (if (or (f64> r m) (not (f64= r r))) (if (f64= r r) r 1.0e30) m)))))
-
-;; Tolerance of an output dtype against the FP64 reference.
-(def- tol-bmm ((dt sym)) -> f64
-  (cond ((eq dt 'bf16) 2.5e-2) ((eq dt 'f16) 5.0e-3) (t 2.0e-4)))
-
-;; Tail helper filling an i64-vec from a list.
-(def- fill-i64-vec ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
-  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (fill-i64-vec (cdr xs) v1 (fx+ i 1)))))
 
 ;; Builds an i64-vec directly from a list of integers.
 (def- list->i64v ((xs (list i64))) -> i64-vec
@@ -420,10 +402,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Pure-Alien CPU FP64 Reference for 1 Full Jagged HSTU Layer (M2)
 ;; ---------------------------------------------------------------------------
-
-;; Pure FP64 SiLU(x) = x / (1 + exp(-x)).
-(def- silu64 ((x f64)) -> f64
-  (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
 
 ;; Clamps i64 x to [lo, hi].
 (def- clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64

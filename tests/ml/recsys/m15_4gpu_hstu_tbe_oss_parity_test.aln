@@ -10,12 +10,13 @@
 ;;;
 ;;; Requires at least 1 CUDA GPU. Skips gracefully on CPU-only hosts.
 
-(import str :as s)
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.multimodal_hstu_recsys :as mm)
 (import ml_recsys_test_helpers :only (cli-get))
+(import ml_recsys_pure_helpers :only (f64-abs))
+(import ml_recsys_str_pure_helpers :only (int-or))
 
 ;; Unwraps (ok . v) or fails with context label.
 (def- ok! ((label str) (res (pair sym any))) -> any
@@ -26,18 +27,9 @@
 (def- check! ((label str) (cond-v bool)) -> bool
   (if cond-v t (error (cat "ASSERTION FAILED: " label))))
 
-;; Parses i64 from string with default.
-(def- parse-i64 ((st str) (dflt i64)) -> i64
-  (let ((v (s/parse-int-strict st)))
-    (if (null v) dflt v)))
-
-;; Absolute value of f64.
-(def- f64abs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Returns active handle count.
 (def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
-  (parse-i64 (get (ok! "info" (rt/rt-info sess))
+  (int-or (get (ok! "info" (rt/rt-info sess))
                   "active_handles") -1))
 
 ;; Frees every positive handle in xs.
@@ -209,7 +201,7 @@
 ;; Max abs error of two f32-vecs.
 (def- mae-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
   (if (fx>= i n) mx
-    (let ((e (f64abs (f64- (fv a i) (fv b i)))))
+    (let ((e (f64-abs (f64- (fv a i) (fv b i)))))
       (mae-f32 a b (fx+ i 1) n (if (f64> e mx) e mx)))))
 
 ;; Argmax of f32-vec.

@@ -26,25 +26,15 @@
 (import ml.cuda_graph :as cg)
 (import ml.cuda_xform_ops :as xf)
 (import ml_gpu_test_helpers :only (cli-get))
+(import ml_gpu_pure_helpers :only (check! cli-has f64-abs))
 
 ;; Unwraps (ok . v) or fails with context label.
 (def- must ((label str) (res (pair sym any))) -> any
   (if (eq (car res) 'ok) (cdr res) (error (cat "FAIL [" label "]: " (str (cdr res))))))
 
-;; Asserts cond-v is true, raising label otherwise.
-(def- check! ((label str) (cond-v bool)) -> bool
-  (if cond-v t (error (cat "ASSERTION FAILED: " label))))
-
-;; Returns t when flag appears anywhere in argv.
-(def- cli-has ((args (list str)) (flag str)) -> bool
-  (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
-
 ;; Parses i64 from string with default.
 (def- parse-i64 ((st str) (dflt i64)) -> i64
   (let ((v (s/parse-int-strict st))) (if (null v) dflt v)))
-
-;; Absolute value of f64.
-(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Returns t if needle appears in hay.
 (def- str-has ((hay str) (needle str)) -> bool (not (fx< (string-find hay needle 0) 0)))
@@ -111,8 +101,8 @@
 (def- chain-check! ((sess rt/RtSession) (h i64) (n i64) (want f64) (label str)) -> bool (!io !fs !fs-ro !net !try)
   (let ((v (must "dl" (rt/rt-download-f32 sess h))))
     (check! (cat label ": exact chain sum " (str want) " (got " (str (at v 0)) ", " (str (at v (fx- n 1))) ")")
-            (and (f64< (f64abs (f64- (at v 0) want)) (f64* want 0.0000001))
-                 (f64< (f64abs (f64- (at v (fx- n 1)) want)) (f64* want 0.0000001))))))
+            (and (f64< (f64-abs (f64- (at v 0) want)) (f64* want 0.0000001))
+                 (f64< (f64-abs (f64- (at v (fx- n 1)) want)) (f64* want 0.0000001))))))
 
 ;; Section 1: exact 20-collective chained replays for one stride (3 replays, inputs reset before each).
 (def- stride-case! ((sess rt/RtSession) (rank i64) (w i64) (stride i64) (bufs (list i64)) (n i64) (k i64))

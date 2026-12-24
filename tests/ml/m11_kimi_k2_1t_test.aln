@@ -45,6 +45,7 @@
 (import m11_ref_runner :as ref)
 (import ml_root_test_helpers :only (check collect! consensus emit f32-strs fixture-prompt int-strs member-p ms-since must opt req-int route-ids slices spawn! trace-tokens))
 (import ml_root_runtime_helpers :only (check-no-leaks gpu-count))
+(import ml_root_deepseek_helpers :only (trace-steps))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -168,20 +169,6 @@
          (st (trace-steps sess e 1 steps vl nmoe k sl
                           (list (cat "STEP 0 " (str first) " " (string-join (f32-strs l0 (fx- vl 1) nil) " "))) nil)))
     (append (car st) (route-lines r0 nmoe sl k 0 0 0 (cdr st)))))
-
-;; Decode steps k..steps of trace!: (step lines . route lines); step k's input token sits at position sl + k - 1.
-(def- trace-steps ((sess rt/RtSession) (e ds/DsEngine) (k i64) (steps i64) (vl i64) (nmoe i64) (tk i64) (sl i64)
-                   (acc (list str)) (racc (list str))) -> (pair (list str) (list str))
-  (!io !fs-ro !net !try)
-  (if (fx> k steps)
-    (cons (reverse acc) racc)
-    (let* ((tok (car (ds/ds-decode-step! sess e 1)))
-           (lg (must "download logits" (rt/rt-download-f32 sess (ds/dsengine-logits e))))
-           (rv (if (fx> nmoe 0) (must "download routing" (rt/rt-download-i32 sess (ds/ds-engine-route-rec e)))
-                   (i32-vec-make 1 0))))
-      (trace-steps sess e (fx+ k 1) steps vl nmoe tk sl
-                   (cons (cat "STEP " (str k) " " (str tok) " " (string-join (f32-strs lg (fx- vl 1) nil) " ")) acc)
-                   (route-lines rv nmoe 1 tk (fx+ sl (fx- k 1)) 0 0 racc)))))
 
 ;; Loads the fixture on one rank of world and runs the graph trace into dir/<name>.trace and, unless eager is "", an
 ;; eager-engine trace into dir/<eager>.trace (bit-identical on one GPU; on several ranks the eager all-reduces take

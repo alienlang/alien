@@ -8,6 +8,9 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.bin_codec :as bc)
+(import ml_ffi_test_helpers :only (has?))
+(import ml_ffi_effect_helpers :only (put-u32-le!))
+(import ml_ffi_pure_helpers :only (dt-bf16 dt-f32 rt-e-inval rt-e-poisoned rt-e-stale rt-e-unsupported rt-ok))
 
 ;; ---------------------------------------------------------------------------
 ;; C ABI imports (libalien_ml_rt.so + libmock_cuda.so + POSIX helpers)
@@ -62,16 +65,7 @@
 ;; Constants & core helpers
 ;; ---------------------------------------------------------------------------
 
-(def- rt-ok () -> i64 0)
-(def- rt-e-inval () -> i64 -1)
 (def- rt-e-overflow () -> i64 -4)
-(def- rt-e-stale () -> i64 -7)
-(def- rt-e-unsupported () -> i64 -9)
-(def- rt-e-poisoned () -> i64 -10)
-
-(def- dt-f32 () -> i64 0)
-(def- dt-bf16 () -> i64 8)
-
 (def- plan-async () -> i64 1)
 (def- plan-cg-patch () -> i64 2)
 (def- plan-reuse-outs () -> i64 4)
@@ -85,9 +79,6 @@
     (progn (print (cat "[PASS] " msg)) t)
     (error (cat "[FAIL] " msg " (last_err=" (last-err) ")"))))
 
-(def- has? ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
 (def- count-lines-loop ((lines (list str)) (needle str) (acc i64)) -> i64
   (if (null lines)
     acc
@@ -98,13 +89,6 @@
     0
     (let ((txt (read-file path)))
       (if (fx= (len txt) 0) 0 (count-lines-loop (s/split-lines txt) needle 0)))))
-
-(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
-  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
-  t)
 
 (def- read-i32 ((p i64) (off i64)) -> i64 !ffi
   (let ((u (ffi-read-u32 p off)))

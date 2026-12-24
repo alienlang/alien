@@ -36,6 +36,7 @@
 (import ml.gpu_ir :as ir)
 (import ml_recsys_test_helpers :only (arg-after count-sub fabs field launcher! lcg))
 (import ml_recsys_runtime_helpers :only (free-all!))
+(import ml_recsys_pure_helpers :only (exact-eq-f32 iv r16-reps))
 
 ;; Raises a tagged error when ok is false.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -169,15 +170,6 @@
     (reverse acc)
     (let ((ns (fx+ s (fx+ lo (fxmod (fx/ x 13) (fx+ 1 (fx- hi lo)))))))
       (bag-offs-at (lcg x) (fx- n 1) lo hi ns (cons ns acc)))))
-
-;; i64-vec from a list.
-(def- iv ((xs (list i64))) -> i64-vec
-  (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
-    (iv-fill! v 0 xs)))
-
-;; Tail loop of iv.
-(def- iv-fill! ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
-  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (iv-fill! v1 (fx+ i 1) (cdr xs)))))
 
 ;; i32-vec from a list.
 (def- iv32 ((xs (list i64))) -> i32-vec
@@ -670,13 +662,6 @@
     ((let ((x (f32-vec-ref v i))) (and (f64= x x) (f64< (fabs x) 1.0e30))) (all-finite v (fx+ i 1) n))
     (t nil)))
 
-;; True when lanes [i, e) of a and b are bitwise-equal values.
-(def- same-span ((a f32-vec) (b f32-vec) (i i64) (e i64)) -> bool
-  (cond
-    ((fx>= i e) t)
-    ((f64= (f32-vec-ref a i) (f32-vec-ref b i)) (same-span a b (fx+ i 1) e))
-    (t nil)))
-
 ;; True when row r lies in one of the half-open ranges.
 (def- in-ranges ((r i64) (rs (list (pair i64 i64)))) -> bool
   (cond
@@ -689,7 +674,7 @@
   -> (pair i64 i64)
   (if (fx>= r n)
     (cons chg bad)
-    (let ((c (not (same-span a b (fx* r d) (fx* (fx+ r 1) d)))))
+    (let ((c (not (exact-eq-f32 a b (fx* r d) (fx* (fx+ r 1) d)))))
       (row-diff a b d allowed (fx+ r 1) n (if c (fx+ chg 1) chg) (if (and c (not (in-ranges r allowed))) (fx+ bad 1) bad)))))
 
 ;; C-1 inputs: T=2, B=2, D=8, R=100, ro=[0,50,100], indices 0..4 and bag offsets [0,5,0,5,0]. Bags (t=0,b=0)
@@ -938,10 +923,6 @@
 ;; "0" .. "i" in order.
 (def- r16-ints ((i i64) (acc (list str))) -> (list str)
   (if (fx< i 0) acc (r16-ints (fx- i 1) (cons (str i) acc))))
-
-;; n copies of s.
-(def- r16-reps ((s str) (n i64) (acc (list str))) -> (list str)
-  (if (fx<= n 0) acc (r16-reps s (fx- n 1) (cons s acc))))
 
 ;; Parses handle tokens onto acc.
 (def- r16-handles ((toks (list str)) (acc (list i64))) -> (list i64)

@@ -1,0 +1,140 @@
+;; ML recsys tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_recsys_pure_helpers
+  (export
+    abs-f64 check count-diff-i32 count-f32-bit-diffs count-sub-lp diff-f32-f64 diff-i64 dt-tol exact-eq-f32
+    f32-list f64->f32 f64->f32-loop f64-abs insert-i64 iv iv-fill! list-to-f32-lp make-refs make-uniform-offsets
+    max-abs-diff mk-f64 mk-f64-loop parse-hex-go r16-reps sort-i64 strict-flags to-f64! u32m)
+
+  ;; Returns |x| for f64 x.
+  (def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64* -1.0 x) x))
+
+  ;; Raises a labeled error unless ok holds, so the first broken invariant names itself.
+  (def check ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "ASSERTION FAILED: " label))))
+
+  ;; Adds to c the number of indices in [i, n) where a and b differ.
+  (def count-diff-i32 ((a i32-vec) (b i32-vec) (i i64) (n i64) (c i64)) -> i64
+    (if (fx>= i n) c
+      (count-diff-i32 a b (fx+ i 1) n (if (fx= (i32-vec-ref a i) (i32-vec-ref b i)) c (fx+ c 1)))))
+
+  ;; Counts differing f32 lanes (f64= treats +0 and -0 as equal; NaN never appears in results).
+  (def count-f32-bit-diffs ((a f32-vec) (b f32-vec) (i i64) (n i64) (bad i64)) -> i64
+    (if (fx>= i n)
+      bad
+      (count-f32-bit-diffs a b (fx+ i 1) n (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) bad (fx+ bad 1)))))
+
+  ;; Counts non-overlapping occurrences of needle in hay starting at pos.
+  (def count-sub-lp ((s str) (sub str) (pos i64) (acc i64)) -> i64
+    (let ((idx (string-find s sub pos)))
+      (if (or (fx< idx 0) (fx= (len sub) 0)) acc (count-sub-lp s sub (fx+ idx (len sub)) (fx+ acc 1)))))
+
+  ;; Counts positions where daemon f32 distances differ from reference f64 distances (exact compare).
+  (def diff-f32-f64 ((a f32-vec) (b f64-vec) (i i64) (n i64) (bad i64)) -> i64
+    (if (fx>= i n)
+      bad
+      (diff-f32-f64 a b (fx+ i 1) n (if (f64= (f32-vec-ref a i) (f64-vec-ref b i)) bad (fx+ bad 1)))))
+
+  ;; Counts positions where two i64-vecs differ.
+  (def diff-i64 ((a i64-vec) (b i64-vec) (i i64) (n i64) (bad i64)) -> i64
+    (if (fx>= i n)
+      bad
+      (diff-i64 a b (fx+ i 1) n (if (fx= (i64-vec-ref a i) (i64-vec-ref b i)) bad (fx+ bad 1)))))
+
+  ;; Relative L2 tolerance by storage dtype.
+  (def dt-tol ((dt sym)) -> f64
+    (cond ((eq dt 'f32) 1e-4) ((eq dt 'f16) 2e-2) (t 4e-2)))
+
+  ;; True when lanes [i, e) of a and b are bitwise-equal values.
+  (def exact-eq-f32 ((a f32-vec) (b f32-vec) (i i64) (e i64)) -> bool
+    (cond
+      ((fx>= i e) t)
+      ((f64= (f32-vec-ref a i) (f32-vec-ref b i)) (exact-eq-f32 a b (fx+ i 1) e))
+      (t nil)))
+
+  ;; Lists the f32 elements of a downloaded vector.
+  (def f32-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (f32-list v (fx- i 1) (cons (at v i) acc))))
+
+  ;; Converts an f64-vec to a fresh f32-vec.
+  (def f64->f32 ((a f64-vec)) -> f32-vec
+    (let* ((n (len a)) ((o !f32-vec) (f32-vec-make n 0.0))) (f64->f32-loop a o 0 n)))
+
+  ;; Copies a[i..n) into out as f32 values and returns out.
+  (def f64->f32-loop ((a f64-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
+    (if (fx>= i n) out (f64->f32-loop a (f32-vec-set out i (f64-vec-ref a i)) (fx+ i 1) n)))
+
+  ;; Returns |x| for f64 x.
+  (def f64-abs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Inserts v into ascending xs.
+  (def insert-i64 ((v i64) (xs (list i64))) -> (list i64)
+    (cond ((null xs) (list v)) ((fx<= v (car xs)) (cons v xs)) (t (cons (car xs) (insert-i64 v (cdr xs))))))
+
+  ;; i64-vec from a list.
+  (def iv ((xs (list i64))) -> i64-vec
+    (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
+      (iv-fill! v 0 xs)))
+
+  ;; Tail loop of iv.
+  (def iv-fill! ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
+    (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (iv-fill! v1 (fx+ i 1) (cdr xs)))))
+
+  ;; Build an f32-vec from a list of f64 values.
+  (def list-to-f32-lp ((xs (list f64)) (i i64) (v !f32-vec)) -> f32-vec
+    (if (null xs) v (list-to-f32-lp (cdr xs) (fx+ i 1) (f32-vec-set v i (car xs)))))
+
+  ;; Maps input keys to positional p:0..n-1 plan refs.
+  (def make-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+    (if (null ks) acc (make-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+  ;; Builds uniform table_row_offsets [0, v, 2v, ..., t*v].
+  (def make-uniform-offsets ((i i64) (n i64) (step i64) (acc (list i64))) -> (list i64)
+    (if (fx> i n) (reverse acc) (make-uniform-offsets (fx+ i 1) n step (cons (fx* i step) acc))))
+
+  ;; Max of mx and |a[j] - b[j]| for j in [i, n).
+  (def max-abs-diff ((a f32-vec) (b f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n) mx
+      (let* ((d (f64- (f32-vec-ref a i) (f64-vec-ref b i)))
+             (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+        (max-abs-diff a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
+
+  ;; Builds an f64-vec from xs.
+  (def mk-f64 ((xs (list f64))) -> f64-vec
+    (let* ((n (length xs))
+           ((v !f64-vec) (f64-vec-make n 0.0)))
+      (mk-f64-loop xs 0 v)))
+
+  ;; Build an f64-vec from a list of f64 values.
+  (def mk-f64-loop ((rem (list f64)) (i i64) (acc !f64-vec)) -> f64-vec
+    (if (null rem) acc (mk-f64-loop (cdr rem) (fx+ i 1) (f64-vec-set acc i (car rem)))))
+
+  ;; Parses an unsigned hex digit string starting at index i into an i64.
+  (def parse-hex-go ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((c (byte s i))
+             (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                      (t 0))))
+        (parse-hex-go s (fx+ i 1) n (fx+ (fxshl acc 4) d)))))
+
+  ;; Repeats string s count times into a list.
+  (def r16-reps ((s str) (count i64) (acc (list str))) -> (list str)
+    (if (fx<= count 0) acc (r16-reps s (fx- count 1) (cons s acc))))
+
+  ;; Insertion sort of a short i64 list.
+  (def sort-i64 ((xs (list i64))) -> (list i64)
+    (if (null xs) nil (insert-i64 (car xs) (sort-i64 (cdr xs)))))
+
+  ;; Strict flags shared by every daemon build (C11, no _GNU_SOURCE, warnings are errors).
+  (def strict-flags () -> (list str)
+    (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
+
+  ;; Copies f32-vec to f64-vec.
+  (def to-f64! ((d !f64-vec) (src f32-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) d
+      (let (((d1 !f64-vec) (put d i (at src i)))) (to-f64! d1 src (fx+ i 1) n))))
+
+  ;; Mask to unsigned 32-bit value.
+  (def u32m ((v i64)) -> i64 (fxand v 4294967295)))

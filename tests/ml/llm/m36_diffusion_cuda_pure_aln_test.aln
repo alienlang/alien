@@ -12,10 +12,8 @@
 
 (import sh :as sh)
 (import diffusion_ptx_all :as dptx)
-(import ml_llm_test_helpers :only (count-sub resolve-tool))
-
-;; True iff s contains sub.
-(def- has? ((s str) (sub str)) -> bool (fx>= (string-find s sub 0) 0))
+(import ml_llm_test_helpers :only (count-sub has? resolve-tool))
+(import ml_llm_pure_helpers :only (shape-elems))
 
 ;; Fails the test with msg unless ok; returns 0 on success.
 (def- check! ((msg str) (ok bool)) -> i64 !io
@@ -360,10 +358,6 @@
     ((null dims) (strbuf-to-str (strbuf-push-byte! sb 93)))
     (first (fmt-shape-go (cdr dims) nil (strbuf-push-str! sb (str (car dims)))))
     (t (fmt-shape-go (cdr dims) nil (strbuf-push-str! (strbuf-push-byte! sb 44) (str (car dims)))))))
-
-;; Product of shape dimensions.
-(def- shape-elems ((dims (list i64)) (acc i64)) -> i64
-  (if (null dims) acc (shape-elems (cdr dims) (fx* acc (car dims)))))
 
 ;; Builds a BF16 safetensors JSON header and total payload byte size from ((name . dims) ...).
 (def- build-st-hdr ((specs (list any)) (first bool) (cur i64) (sb !strbuf)) -> any

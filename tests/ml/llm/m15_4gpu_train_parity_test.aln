@@ -16,14 +16,11 @@
 (import ml.cuda_streams :as cs)
 (import ml_llm_test_helpers :only (cli-get parse-i64 wait-all!))
 (import ml_llm_runtime_helpers :only (expect-err! free-list! rpc!))
+(import ml_llm_pure_helpers :only (check! f64abs))
 
 ;; Unwraps (ok . v) or fails with context label.
 (def- ok! ((label str) (res (pair sym any))) -> any
   (if (eq (car res) 'ok) (cdr res) (error (cat "FAIL [" label "]: " (str (cdr res))))))
-
-;; Asserts cond-v is true, raising label otherwise.
-(def- check! ((label str) (cond-v bool)) -> bool
-  (if cond-v t (error (cat "ASSERTION FAILED: " label))))
 
 ;; Parses i64 from RPC response.
 (def- rpc-i64! ((sess rt/RtSession) (cmd str) (label str)) -> i64 (!io !net !try)
@@ -42,9 +39,6 @@
 ;; Returns active_handles count.
 (def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
   (parse-i64 (get (ok! "info" (rt/rt-info sess)) "active_handles") -1))
-
-;; Absolute value of f64.
-(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 1: ReduceScatter numerical accuracy (NCCL path)

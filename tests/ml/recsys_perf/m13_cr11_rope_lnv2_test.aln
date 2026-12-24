@@ -21,6 +21,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_pure_helpers :only (exact-f32-eq f32->f64-loop f64-ln-s12 f64-row-sq f64-row-sum ref-ln-db-row! ref-ln-dg-row! ref-ln-dx-row! ref-rms-dg-row!))
 
 ;; Fails the test with a descriptive message.
 (def- check ((label str) (pass bool)) -> bool
@@ -165,12 +166,6 @@
 ;; Tolerance for dtype dt.
 (def- tol-for ((dt sym)) -> f64
   (cond ((eq dt 'f32) 5.0e-5) ((eq dt 'f16) 6.0e-3) (t 3.0e-2)))
-
-;; True iff two f32-vecs are bit-for-bit identical over [0, n).
-(def- exact-f32-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((not (f64= (at a i) (at b i))) nil)
-        (t (exact-f32-eq a b (fx+ i 1) n))))
 
 ;; Checks canary sentinel 7.0 at index n and parity over [0, n).
 (def- check-canary ((label str) (got f32-vec) (ref f64-vec) (n i64) (tol f64)) -> bool
@@ -424,14 +419,6 @@
            ((dx1 !f64-vec) (put dx j dxv)))
       (ref-rms-dx-row! du x w dx1 eb invr coef (fx+ c 1) cols))))
 
-;; Accumulates RMSNorm backward dgamma for one row in FP64.
-(def- ref-rms-dg-row! ((du f64-vec) (x f32-vec) (dg !f64-vec)
-                       (eb i64) (invr f64) (c i64) (cols i64)) -> !f64-vec
-  (if (fx>= c cols) dg
-    (let* ((j (fx+ eb c))
-           ((dg1 !f64-vec) (put dg c (f64+ (at dg c) (f64* (at du j) (f64* (at x j) invr))))))
-      (ref-rms-dg-row! du x dg1 eb invr (fx+ c 1) cols))))
-
 ;; Computes FP64 reference for RMSNorm+RoPE backward over [0, nt) -> (dx-ref . dg-ref).
 (def- ref-rms-rope-bwd-loop ((du f64-vec) (x f32-vec) (w f32-vec) (rstd f32-vec)
                              (dx !f64-vec) (dg !f64-vec) (tok i64) (nt i64) (cols i64)) -> (pair f64-vec f64-vec)
@@ -442,47 +429,6 @@
            ((dx1 !f64-vec) (ref-rms-dx-row! du x w dx eb invr coef 0 cols))
            ((dg1 !f64-vec) (ref-rms-dg-row! du x dg eb invr 0 cols)))
       (ref-rms-rope-bwd-loop du x w rstd dx1 dg1 (fx+ tok 1) nt cols))))
-
-;; Computes row sum of x[eb..eb+cols) in FP64.
-(def- f64-row-sum ((x f32-vec) (eb i64) (c i64) (cols i64) (acc f64)) -> f64
-  (if (fx>= c cols) acc (f64-row-sum x eb (fx+ c 1) cols (f64+ acc (at x (fx+ eb c))))))
-
-;; Computes sum of (x[eb+c] - mu)^2 in FP64.
-(def- f64-row-sq ((x f32-vec) (eb i64) (mu f64) (c i64) (cols i64) (acc f64)) -> f64
-  (if (fx>= c cols) acc
-    (let ((d (f64- (at x (fx+ eb c)) mu))) (f64-row-sq x eb mu (fx+ c 1) cols (f64+ acc (f64* d d))))))
-
-;; Computes (s1 . s2) for one LN row in FP64.
-(def- f64-ln-s12 ((dy f64-vec) (x f32-vec) (g f32-vec) (eb i64) (mu f64) (invs f64)
-                  (c i64) (cols i64) (s1 f64) (s2 f64)) -> (pair f64 f64)
-  (if (fx>= c cols) (cons s1 s2)
-    (let* ((gv (f64* (at dy (fx+ eb c)) (at g c)))
-           (xh (f64* (f64- (at x (fx+ eb c)) mu) invs)))
-      (f64-ln-s12 dy x g eb mu invs (fx+ c 1) cols (f64+ s1 gv) (f64+ s2 (f64* gv xh))))))
-
-;; Writes one LN+Res backward row into dx in FP64.
-(def- ref-ln-dx-row! ((dy f64-vec) (dres f64-vec) (x f32-vec) (g f32-vec) (dx !f64-vec)
-                      (eb i64) (mu f64) (invs f64) (m1 f64) (m2 f64) (c i64) (cols i64)) -> !f64-vec
-  (if (fx>= c cols) dx
-    (let* ((j (fx+ eb c)) (gv (f64* (at dy j) (at g c)))
-           (xh (f64* (f64- (at x j) mu) invs))
-           (dxv (f64+ (f64* invs (f64- (f64- gv m1) (f64* xh m2))) (at dres j)))
-           ((dx1 !f64-vec) (put dx j dxv)))
-      (ref-ln-dx-row! dy dres x g dx1 eb mu invs m1 m2 (fx+ c 1) cols))))
-
-;; Accumulates one LN backward row into dg in FP64.
-(def- ref-ln-dg-row! ((dy f64-vec) (x f32-vec) (dg !f64-vec)
-                      (eb i64) (mu f64) (invs f64) (c i64) (cols i64)) -> !f64-vec
-  (if (fx>= c cols) dg
-    (let* ((j (fx+ eb c)) (xh (f64* (f64- (at x j) mu) invs))
-           ((dg1 !f64-vec) (put dg c (f64+ (at dg c) (f64* (at dy j) xh)))))
-      (ref-ln-dg-row! dy x dg1 eb mu invs (fx+ c 1) cols))))
-
-;; Accumulates one LN backward row into db in FP64.
-(def- ref-ln-db-row! ((dy f64-vec) (db !f64-vec) (eb i64) (c i64) (cols i64)) -> !f64-vec
-  (if (fx>= c cols) db
-    (let (((db1 !f64-vec) (put db c (f64+ (at db c) (at dy (fx+ eb c))))))
-      (ref-ln-db-row! dy db1 eb (fx+ c 1) cols))))
 
 ;; Computes FP64 LN+Res backward reference over [0, rows) -> (list dx dg db).
 (def- ref-ln-bwd-loop ((dy f64-vec) (dres f64-vec) (x f32-vec) (g f32-vec)
@@ -498,11 +444,6 @@
            ((dg1 !f64-vec) (ref-ln-dg-row! dy x dg eb mu invs 0 cols))
            ((db1 !f64-vec) (ref-ln-db-row! dy db eb 0 cols)))
       (ref-ln-bwd-loop dy dres x g dx1 dg1 db1 (fx+ r 1) rows cols eps))))
-
-;; Widens an f32-vec to an f64-vec.
-(def- f32->f64-loop ((src f32-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
-  (if (fx>= i n) dst
-    (let (((d1 !f64-vec) (put dst i (at src i)))) (f32->f64-loop src d1 (fx+ i 1) n))))
 
 ;; Converts an f32-vec to an f64-vec.
 (def- f32->f64 ((v f32-vec)) -> f64-vec

@@ -29,6 +29,7 @@
 (import ml.runtime_build :as rb)
 (import ml.ann :as ann)
 (import ml.ann_rt :as art)
+(import ml_core_pure_helpers :only (const-f32-list))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and small helpers
@@ -53,13 +54,9 @@
 ;; +inf as an f32-representable f64.
 (def- inf-val () -> f64 (f64/ 1.0 0.0))
 
-;; Builds a list of n copies of v.
-(def- rep-list ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (rep-list (fx- n 1) v (cons v acc))))
-
 ;; Builds a list of n copies of v as an f32-vec.
 (def- rep-f32 ((n i64) (v f64)) -> f32-vec
-  (f32-vec-from-list (rep-list n v nil)))
+  (f32-vec-from-list (const-f32-list n v nil)))
 
 ;; Flattened [n x 2] list of n copies of the vector (big, 0.0).
 (def- big-rows ((i i64) (n i64) (big f64) (acc (list f64))) -> (list f64)

@@ -4,10 +4,12 @@
 ;;; against a required ext/ml/build/libalien_ml_rt.{so,dylib}, fail-closed #error header checks,
 ;;; and Pure-Alien --out-obj C-ABI direct runner helpers for m18_w2{e,f,h}_*_fs_test.aln.
 
+;; Freestanding Alien-S leaf audit and C-ABI direct runner helpers for the m18_w2 suites.
 (module w2_leaf_audit
   (import str :as s)
   (import sh :as sh)
-  (export chk! dedup-strs build-leaf! audit-so-leaks! audit-fail-closed-hdr! run-direct-cabi!)
+  (export
+    audit-fail-closed-hdr! audit-so-leaks! build-leaf! chk! darwin-p dedup-strs run-direct-cabi!)
 
   ;; Deduplicates a list of paths by basename preserving first-occurrence order (fresh tmp .o beats cached .o).
   (def- dedup-loop ((xs (list str)) (seen any) (acc (list str))) -> (list str)
@@ -27,7 +29,7 @@
     (if ok t (error (cat "FAIL: " msg))))
 
   ;; Returns t when running on Darwin (macOS).
-  (def- darwin-p () -> bool (!exec)
+  (def darwin-p () -> bool (!exec)
     (let ((r (sh/exec-cmd (list "uname" "-s") "")))
       (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
 

@@ -10,6 +10,7 @@
 ;;;   7. st_w32b_cg_patch_bigo
 
 (import str :as s)
+(import ml_ffi_pure_helpers :only (push-repeat! umax))
 
 ;; Standard C heap helpers.
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
@@ -280,9 +281,6 @@
                 0)))
     (c-free bp)
     res))
-
-;; Returns UINT64_MAX (2^64 - 1).
-(def- umax () -> int (u64- 0 1))
 
 ;; Exact 64-bit xorshift64 PRNG step matching st_w32b_xorshift64.
 (def- xs64 ((s int)) -> int
@@ -1387,17 +1385,13 @@
 (def- push-idx-range! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
   (if (fx>= i n) sb (push-idx-range! (strbuf-push-str! sb (cat " " (str i))) (fx+ i 1) n)))
 
-;; Appends n copies of tok to sb.
-(def- push-repeat-str! ((sb !strbuf) (tok str) (n i64)) -> !strbuf
-  (if (fx<= n 0) sb (push-repeat-str! (strbuf-push-str! sb tok) tok (fx- n 1))))
-
 ;; Builds "V1 1 PLAN_CREATE_INLINE INPUTS n;OUTPUTS n 0..n-1;NOPS n;ALLOC f32 1..." in O(n).
 (def- build-scale-plan-cmd ((n i64)) -> str
   (let* (((sb0 !strbuf) (strbuf-new (fx+ 128 (fx* n 20))))
          ((sb1 !strbuf) (strbuf-push-str! sb0 (cat "V1 1 PLAN_CREATE_INLINE INPUTS " (str n) ";OUTPUTS " (str n))))
          ((sb2 !strbuf) (push-idx-range! sb1 0 n))
          ((sb3 !strbuf) (strbuf-push-str! sb2 (cat ";NOPS " (str n))))
-         ((sb4 !strbuf) (push-repeat-str! sb3 ";ALLOC f32 1" n)))
+         ((sb4 !strbuf) (push-repeat! sb3 ";ALLOC f32 1" n)))
     (strbuf-to-str sb4)))
 
 ;; Appends nops ";EW_UNARY silu h:<hs[k % nh]>" entries to sb.
