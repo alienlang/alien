@@ -279,35 +279,30 @@
             (emit-match-binds (cdr bvs) sc-reg (fx+ fidx 1) st1
                               (cons (make-varslot v top) env) (fx+ top 1)))))))
 
-  ;; Map MIR binary operator string to AMBC opcode (-1 for > and >= which swap operands).
+  ;; Map MIR binary operator string to AMBC opcode via 1-byte case dispatch (-1 for > and >= which swap operands).
   (def- binop-opcode ((op str)) -> i64
-    (cond
-      ((equal op "+") (p/AM-OP-ADD))
-      ((equal op "-") (p/AM-OP-SUB))
-      ((equal op "*") (p/AM-OP-MUL))
-      ((equal op "/") (p/AM-OP-DIV))
-      ((equal op "%") (p/AM-OP-MOD))
-      ((equal op "shl") (p/AM-OP-SHL))
-      ((equal op "shr-a") (p/AM-OP-SHR-A))
-      ((equal op "shr-l") (p/AM-OP-SHR-L))
-      ((equal op "bit-and") (p/AM-OP-BIT-AND))
-      ((equal op "bit-or") (p/AM-OP-BIT-OR))
-      ((equal op "bit-xor") (p/AM-OP-BIT-XOR))
-      ((equal op "=") (p/AM-OP-CMP-EQ))
-      ((equal op "<") (p/AM-OP-CMP-LT))
-      ((equal op "<=") (p/AM-OP-CMP-LE))
-      (t -1)))
+    (let ((n (len op)))
+      (cond
+        ((fx= n 1)
+         (case (byte op 0)
+           (43 (p/AM-OP-ADD)) (45 (p/AM-OP-SUB)) (42 (p/AM-OP-MUL)) (47 (p/AM-OP-DIV))
+           (37 (p/AM-OP-MOD)) (61 (p/AM-OP-CMP-EQ)) (60 (p/AM-OP-CMP-LT)) (else -1)))
+        ((fx= n 2) (if (equal op "<=") (p/AM-OP-CMP-LE) -1))
+        ((fx= n 3) (if (equal op "shl") (p/AM-OP-SHL) -1))
+        ((fx= n 5) (cond ((equal op "shr-a") (p/AM-OP-SHR-A)) ((equal op "shr-l") (p/AM-OP-SHR-L)) (t -1)))
+        (t (cond ((equal op "bit-and") (p/AM-OP-BIT-AND)) ((equal op "bit-or") (p/AM-OP-BIT-OR))
+                 ((equal op "bit-xor") (p/AM-OP-BIT-XOR)) (t -1))))))
 
-  ;; Map MIR string op name to AM_OP_STR_OP sub-opcode.
+  ;; Map MIR string op name to AM_OP_STR_OP sub-opcode via 1-byte case dispatch (hottest cat/from-int first!).
   (def- strop-subcode ((op str)) -> i64
-    (cond
-      ((equal op "byte-len") (p/AM-STR-BYTE-LEN))
-      ((equal op "codepoints") (p/AM-STR-CODEPOINTS))
-      ((equal op "eq") (p/AM-STR-EQ))
-      ((equal op "cat") (p/AM-STR-CAT))
-      ((equal op "slice") (p/AM-STR-SLICE))
-      ((equal op "from-int") (p/AM-STR-FROM-INT))
-      (t -1)))
+    (if (fx= (len op) 0) -1
+      (case (byte op 0)
+        (99 (cond ((equal op "cat") (p/AM-STR-CAT)) ((equal op "codepoints") (p/AM-STR-CODEPOINTS)) (t -1)))
+        (102 (if (equal op "from-int") (p/AM-STR-FROM-INT) -1))
+        (98 (if (equal op "byte-len") (p/AM-STR-BYTE-LEN) -1))
+        (101 (if (equal op "eq") (p/AM-STR-EQ) -1))
+        (115 (if (equal op "slice") (p/AM-STR-SLICE) -1))
+        (else -1))))
 
   ;; Map MIR primitive name to AM_OP_PRIM sub-opcode.
   (def- prim-subcode ((op str)) -> i64
@@ -587,7 +582,7 @@
   (def- w-push-grow! ((words !i64-vec) (pc i64) (w i64)) -> !i64-vec
     (if (fx< pc -1) (w-push-grow! words pc w) (i64-vec-set (ensure-words! words pc (fx+ pc 1)) pc w)))
 
-  ;; Write one 32-bit instruction word at words[pc], growing words only on cold overflow (out-of-line for compact Wasm32).
+  ;; Write one 32-bit instruction word at words[pc], growing words only on cold overflow (out-of-line for compact Wasm32 & L1i).
   (def- w-push! ((words !i64-vec) (pc i64) (w i64)) -> !i64-vec
     (cond
       ((fx< pc 0) (w-push! words 0 w))
@@ -625,13 +620,20 @@
         ((fe/MEBool v) (enc-abc (p/AM-OP-LOAD-BOOL) dst (if v 1 0) 0))
         (_ -1))))
 
-  ;; Encode one binary op instruction word for (op, dst, a, b), or -1 if op is unknown (out-of-line for compact Wasm32).
+  ;; Encode one binary op instruction word for (op, dst, a, b) via 1-byte fast path, or -1 if unknown.
   (def- binop-word ((op str) (dst i64) (a i64) (b i64)) -> i64
-    (cond
-      ((fx< dst 0) (binop-word op 0 a b))
-      ((equal op ">") (enc-abc (p/AM-OP-CMP-LT) dst b a))
-      ((equal op ">=") (enc-abc (p/AM-OP-CMP-LE) dst b a))
-      (t (let ((opc (binop-opcode op))) (if (fx< opc 0) -1 (enc-abc opc dst a b))))))
+    (if (fx< dst 0) (binop-word op 0 a b)
+      (let ((n (len op)))
+        (cond
+          ((fx= n 1)
+           (case (byte op 0)
+             (43 (enc-abc (p/AM-OP-ADD) dst a b)) (45 (enc-abc (p/AM-OP-SUB) dst a b))
+             (42 (enc-abc (p/AM-OP-MUL) dst a b)) (62 (enc-abc (p/AM-OP-CMP-LT) dst b a))
+             (60 (enc-abc (p/AM-OP-CMP-LT) dst a b)) (61 (enc-abc (p/AM-OP-CMP-EQ) dst a b))
+             (47 (enc-abc (p/AM-OP-DIV) dst a b)) (37 (enc-abc (p/AM-OP-MOD) dst a b))
+             (else -1)))
+          ((and (fx= n 2) (fx= (byte op 0) 62) (fx= (byte op 1) 61)) (enc-abc (p/AM-OP-CMP-LE) dst b a))
+          (t (let ((opc (binop-opcode op))) (if (fx< opc 0) -1 (enc-abc opc dst a b))))))))
 
   ;; Push up to 3 instruction words (skipping lw/rw < 0) with a single capacity check (out-of-line for compact Wasm32).
   (def- w-push-bin3! ((words !i64-vec) (pc i64) (lw i64) (rw i64) (w i64)) -> !i64-vec
@@ -674,7 +676,7 @@
        (bc-run-buf (w-push! ,words bw--pc ,w) ,pools (fx+ bw--pc 1) bw--r1 ,rest)))
 
   ;; Direct self-tail-recursive 5-GPR AMBC work-stack driver writing into affine !i64-vec (words FIRST -> PWF!, O(1) Wasm32 stack).
-  ;; Reordered BtExpr avoids double leaf-word calls; direct emit-const-word eliminates FnEmit churn for large ints/strings.
+  ;; Compact L1i-hot BtArgs handles 2 leaf args + pool-const args directly without BtExpr bounces.
   (def- bc-run-buf ((words !i64-vec) (pools BcPools) (pc i64) (mr i64) (stk (list BcTask))) -> BufEmitRes
     (if (null stk)
       (BeOk pools words pc mr)
@@ -683,24 +685,37 @@
           ((BtArgs args env reg w t0 t1)
            (if (null args)
              (bt-emit-w! words pools pc mr w t0 t1 rest)
-             (let* ((a0 (car args)) (m1 (cdr args)) (l0 (leaf-word a0 env reg)))
-               (if (fx= l0 -1)
-                 (bc-run-buf words pools pc mr
-                             (cons (BtExpr a0 env reg (fx+ reg 1) nil)
-                                   (if (null m1) (cons (BtWord w t0 t1) rest) (cons (BtArgs m1 env (fx+ reg 1) w t0 t1) rest))))
-                 (let* (((w1 !i64-vec) (if (fx>= l0 0) (w-push! words pc l0) words))
-                        (p1 (if (fx>= l0 0) (fx+ pc 1) pc)) (mr1 (if (fx> reg mr) reg mr)) (r1 (fx+ reg 1)))
+             (let* ((a0 (car args)) (m1 (cdr args)) (l0 (leaf-word a0 env reg)) (r1 (fx+ reg 1)))
+               (if (not (fx= l0 -1))
+                 (let ((mr1 (if (fx> reg mr) reg mr)))
                    (if (null m1)
-                     (bt-emit-w! w1 pools p1 mr1 w t0 t1 rest)
-                     (let* ((a1 (car m1)) (m2 (cdr m1)) (l1 (leaf-word a1 env r1)))
-                       (if (fx= l1 -1)
-                         (bc-run-buf w1 pools p1 mr1
-                                     (cons (BtExpr a1 env r1 (fx+ r1 1) nil)
-                                           (if (null m2) (cons (BtWord w t0 t1) rest) (cons (BtArgs m2 env (fx+ r1 1) w t0 t1) rest))))
-                         (let* (((w2 !i64-vec) (if (fx>= l1 0) (w-push! w1 p1 l1) w1))
-                                (p2 (if (fx>= l1 0) (fx+ p1 1) p1)) (mr2 (if (fx> r1 mr1) r1 mr1)))
-                           (if (null m2) (bt-emit-w! w2 pools p2 mr2 w t0 t1 rest)
-                             (bc-run-buf w2 pools p2 mr2 (cons (BtArgs m2 env (fx+ r1 1) w t0 t1) rest))))))))))))
+                     (let* ((r0 (if (fx> t0 mr1) t0 mr1)) (rf (if (fx> t1 r0) t1 r0)))
+                       (bc-run-buf (w-push-bin3! words pc l0 -2 w) pools (bin3-pc pc l0 -2) rf rest))
+                     (let* ((a1 (car m1)) (m2 (cdr m1)) (l1 (leaf-word a1 env r1)) (r2 (fx+ r1 1)))
+                       (if (not (fx= l1 -1))
+                         (let ((mr2 (if (fx> r1 mr1) r1 mr1)))
+                           (if (null m2)
+                             (let* ((r0 (if (fx> t0 mr2) t0 mr2)) (rf (if (fx> t1 r0) t1 r0)))
+                               (bc-run-buf (w-push-bin3! words pc l0 l1 w) pools (bin3-pc pc l0 l1) rf rest))
+                             (let* (((w1 !i64-vec) (if (fx>= l0 0) (w-push! words pc l0) words))
+                                    (p1 (if (fx>= l0 0) (fx+ pc 1) pc))
+                                    ((w2 !i64-vec) (if (fx>= l1 0) (w-push! w1 p1 l1) w1)))
+                               (bc-run-buf w2 pools (if (fx>= l1 0) (fx+ p1 1) p1) mr2 (cons (BtArgs m2 env r2 w t0 t1) rest)))))
+                         (let (((w1 !i64-vec) (if (fx>= l0 0) (w-push! words pc l0) words))
+                               (p1 (if (fx>= l0 0) (fx+ pc 1) pc)))
+                           (bc-run-buf w1 pools p1 mr1
+                                       (cons (BtExpr a1 env r1 r2 nil)
+                                             (if (null m2) (cons (BtWord w t0 t1) rest) (cons (BtArgs m2 env r2 w t0 t1) rest)))))))))
+                 (bind ((pp0 BcPools) (cw0 i64)) (emit-const-word pools a0 reg)
+                   (if (fx>= cw0 0)
+                     (let ((mr1 (if (fx> reg mr) reg mr)))
+                       (if (null m1)
+                         (let* ((r0 (if (fx> t0 mr1) t0 mr1)) (rf (if (fx> t1 r0) t1 r0)))
+                           (bc-run-buf (w-push-bin3! words pc cw0 -2 w) pp0 (fx+ pc 2) rf rest))
+                         (bc-run-buf (w-push! words pc cw0) pp0 (fx+ pc 1) mr1 (cons (BtArgs m1 env r1 w t0 t1) rest))))
+                     (bc-run-buf words pools pc mr
+                                 (cons (BtExpr a0 env reg r1 nil)
+                                       (if (null m1) (cons (BtWord w t0 t1) rest) (cons (BtArgs m1 env r1 w t0 t1) rest))))))))))
           ((BtWord w t0 t1) (bt-emit-w! words pools pc mr w t0 t1 rest))
           ((BtTouch reg) (bc-run-buf words pools pc (if (fx> reg mr) reg mr) rest))
           ((BtPatch jpc op reg)
@@ -768,7 +783,7 @@
                     (bc-run-buf (w-push! w1 pc1 (enc-abc (p/AM-OP-STRUCT-GET) dst top fidx)) pools
                                 (fx+ pc1 1) (if (fx> dst mr1) dst mr1) rest)))))
              ((fe/MECall _ fn-idx args is-tail _)
-              (let* ((argc (len args))
+              (let* ((argc (cond ((null args) 0) ((null (cdr args)) 1) ((null (cdr (cdr args))) 2) (t (len args))))
                      (w (if (and in-tail is-tail) (enc-call (p/AM-OP-TAIL-CALL) 0 top fn-idx) (enc-call (p/AM-OP-CALL) dst top fn-idx))))
                 (bc-run-buf words pools pc mr (cons (BtArgs args env top w dst (if (fx= argc 0) -1 (fx+ top (fx- argc 1)))) rest))))
              ((fe/MEMkStruct tidx cid args)
@@ -793,7 +808,8 @@
              ((fe/MEStrOp op args)
               (let ((subc (strop-subcode op)))
                 (if (fx< subc 0) (BeErr (p/AM-ERR-VERIFY) (cat "unknown str op: " op))
-                  (bc-run-buf words pools pc mr (cons (BtArgs args env top (enc-abc (p/AM-OP-STR-OP) dst top subc) dst (fx+ top (fx- (len args) 1))) rest)))))
+                  (let ((argc (cond ((null args) 0) ((null (cdr args)) 1) ((null (cdr (cdr args))) 2) (t (len args)))))
+                    (bc-run-buf words pools pc mr (cons (BtArgs args env top (enc-abc (p/AM-OP-STR-OP) dst top subc) dst (fx+ top (fx- argc 1))) rest))))))
              (_
               (let ((lw0 (leaf-word e env dst)))
                 (if (not (fx= lw0 -1))

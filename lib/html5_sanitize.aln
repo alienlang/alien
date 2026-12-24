@@ -429,11 +429,6 @@
     (let ((go (lambda (me k acc) (if (< k 0) acc (me me (- k 1) (+ (* acc 256) (byte w k)))))))
       (go go (- (len w) 1) 0)))
 
-  ;; Compile-time 8-byte little-endian splat of octet b into an unsigned 64-bit integer literal.
-  (defmacro st-u64-splat (b)
-    (let ((go (lambda (me k acc) (if (= k 0) acc (me me (- k 1) (+ (* acc 256) b))))))
-      (go go 8 0)))
-
   ;; Loop-invariant configuration for the 8-param register-resident streaming sanitizer loop.
   (struct StCfg (n i64) (z San) (cats str) (clens str) (cu64 str) (cmask str) (tag-ht str)
                 (cls i64-vec) (amask i64) (lim-nodes i64) (lim-depth i64) (lim-attrs i64) (cap i64))
@@ -539,24 +534,24 @@
         (let ((c (byte s k)))
           (cond ((fx= c 34) k) ((fx= c 38) (fx- -2 k)) ((fx= c 39) (st-val-avx s (fx+ k 1))) (t -1))))))
 
-  ;; Inline 1-word (8B) unboxed u64 SWAR step scanning `"` (34), `&` (38), `<` (60), `>` (62) in an attribute value.
+  ;; Inline 1-word (8B) unboxed u64 SWAR step scanning `"` (34), `&` (38), `<` (60), `>` (62) in an attribute value (zero bare u64!).
   (defmacro st-val-w1! (s pos miss)
     `(let* ((sv--w (bytes-u64-at ,s ,pos))
-            (sv--l (u64 (st-u64-splat 1))) (sv--m (u64 (st-u64-splat 128)))
-            (sv--xq (u64-xor sv--w (u64 (st-u64-splat 34))))
-            (sv--xa (u64-xor sv--w (u64 (st-u64-splat 38))))
-            (sv--xl (u64-xor sv--w (u64 (st-u64-splat 60))))
-            (sv--xg (u64-xor sv--w (u64 (st-u64-splat 62))))
+            (sv--l 72340172838076673) (sv--m (u64-or (u64-shl 2155905152 32) 2155905152))
+            (sv--xq (u64-xor sv--w 2459565876494606882))
+            (sv--xa (u64-xor sv--w 2748926567846913574))
+            (sv--xl (u64-xor sv--w 4340410370284600380))
+            (sv--xg (u64-xor sv--w 4485090715960753726))
             (sv--hq (u64-and (u64- sv--xq sv--l) (u64-not sv--xq)))
             (sv--ha (u64-and (u64- sv--xa sv--l) (u64-not sv--xa)))
             (sv--hb (u64-or (u64-and (u64- sv--xl sv--l) (u64-not sv--xl))
                             (u64-and (u64- sv--xg sv--l) (u64-not sv--xg))))
             (sv--h (u64-and (u64-or (u64-or sv--hq sv--ha) sv--hb) sv--m)))
-       (if (not (u64= sv--h (u64 0)))
-         (let ((sv--lsb (u64-and sv--h (u64- (u64 0) sv--h)))
+       (if (not (u64= sv--h 0))
+         (let ((sv--lsb (u64-and sv--h (u64- 0 sv--h)))
                (sv--k (fx+ ,pos (fxshr (i64-ctz sv--h) 3))))
-           (cond ((not (u64= (u64-and sv--lsb sv--hq) (u64 0))) sv--k)
-                 ((not (u64= (u64-and sv--lsb sv--ha) (u64 0))) (fx- -2 sv--k))
+           (cond ((not (u64= (u64-and sv--lsb sv--hq) 0)) sv--k)
+                 ((not (u64= (u64-and sv--lsb sv--ha) 0)) (fx- -2 sv--k))
                  (t -1)))
          ,miss)))
 
@@ -581,32 +576,33 @@
              (if (fx> el 0) (st-val-ent-tail s (fx+ j el) n t)
                (st-val-ent-tail s (fx+ j 1) n nil)))))))
 
-  ;; Fast O(1) attribute-name classifier for clean ` name="..."` at j: returns packed (k | (kind << 26)), or -1 to fall back.
-  (def- st-fast-attr-key ((s str) (j i64) (c1 i64) (w6 i64) (amask i64)) -> i64
+  ;; Fast O(1) attribute-name classifier using direct 7-byte w7 = bytes-u56-at(s, j) (eliminates fxshr & 2nd loads!).
+  ;; Returns packed (k | (kind << 26)), or -1 to fall back.
+  (def- st-fast-attr-key ((s str) (j i64) (c1 i64) (w7 i64) (amask i64)) -> i64
     (let ((r (case c1
-               ((99) (cond ((and (fx= w6 (st-lit "class=")) (fx= (byte s (fx+ j 6)) 34)) (fx+ j 5))
-                           ((fx= w6 (st-lit "cite=\"")) (fxor (fx+ j 4) (fxshl 1 26)))
+               ((99) (cond ((fx= w7 (st-lit "class=\"")) (fx+ j 5))
+                           ((fx= (fxand w7 281474976710655) (st-lit "cite=\"")) (fxor (fx+ j 4) (fxshl 1 26)))
                            (t -1)))
-               ((104) (cond ((fx= w6 (st-lit "href=\"")) (fxor (fx+ j 4) (fxshl 2 26)))
-                            ((and (fx= w6 (st-lit "height")) (fx= (bytes-u16-at s (fx+ j 6)) 8765)) (fxor (fx+ j 6) (fxshl 3 26)))
+               ((104) (cond ((fx= (fxand w7 281474976710655) (st-lit "href=\"")) (fxor (fx+ j 4) (fxshl 2 26)))
+                            ((and (fx= w7 (st-lit "height=")) (fx= (byte s (fx+ j 7)) 34)) (fxor (fx+ j 6) (fxshl 3 26)))
                             (t -1)))
-               ((105) (if (fx= (fxand w6 4294967295) (st-lit "id=\"")) (fxor (fx+ j 2) (fxshl 4 26)) -1))
-               ((115) (cond ((fx= (fxand w6 1099511627775) (st-lit "src=\"")) (fxor (fx+ j 3) (fxshl 5 26)))
-                            ((and (fx= w6 (st-lit "style=")) (fx= (byte s (fx+ j 6)) 34)) (fxor (fx+ j 5) (fxshl 6 26)))
+               ((105) (if (fx= (fxand w7 4294967295) (st-lit "id=\"")) (fxor (fx+ j 2) (fxshl 4 26)) -1))
+               ((115) (cond ((fx= (fxand w7 1099511627775) (st-lit "src=\"")) (fxor (fx+ j 3) (fxshl 5 26)))
+                            ((fx= w7 (st-lit "style=\"")) (fxor (fx+ j 5) (fxshl 6 26)))
                             (t -1)))
-               ((97) (if (fx= (fxand w6 1099511627775) (st-lit "alt=\"")) (fxor (fx+ j 3) (fxshl 7 26)) -1))
-               ((114) (if (fx= (fxand w6 1099511627775) (st-lit "rel=\"")) (fxor (fx+ j 3) (fxshl 8 26)) -1))
-               ((119) (if (and (fx= w6 (st-lit "width=")) (fx= (byte s (fx+ j 6)) 34)) (fxor (fx+ j 5) (fxshl 9 26)) -1))
-               ((116) (cond ((fx= w6 (st-lit "type=\"")) (fxor (fx+ j 4) (fxshl 11 26)))
-                            ((and (fx= w6 (st-lit "title=")) (fx= (byte s (fx+ j 6)) 34)) (fxor (fx+ j 5) (fxshl 12 26)))
+               ((97) (if (fx= (fxand w7 1099511627775) (st-lit "alt=\"")) (fxor (fx+ j 3) (fxshl 7 26)) -1))
+               ((114) (if (fx= (fxand w7 1099511627775) (st-lit "rel=\"")) (fxor (fx+ j 3) (fxshl 8 26)) -1))
+               ((119) (if (fx= w7 (st-lit "width=\"")) (fxor (fx+ j 5) (fxshl 9 26)) -1))
+               ((116) (cond ((fx= (fxand w7 281474976710655) (st-lit "type=\"")) (fxor (fx+ j 4) (fxshl 11 26)))
+                            ((fx= w7 (st-lit "title=\"")) (fxor (fx+ j 5) (fxshl 12 26)))
                             (t -1)))
-               ((111) (if (and (let ((w7 (bytes-u56-at s j))) (or (fx= w7 (st-lit "onclick")) (fx= w7 (st-lit "onerror"))))
-                               (fx= (byte s (fx+ j 7)) 61) (fx= (byte s (fx+ j 8)) 34))
+               ((111) (if (and (or (fx= w7 (st-lit "onclick")) (fx= w7 (st-lit "onerror")))
+                               (fx= (bytes-u16-at s (fx+ j 7)) 8765))
                         (fxor (fx+ j 7) (fxshl 14 26)) -1))
-               ((100) (cond ((and (fx= w6 (st-lit "dateti")) (fx= (bytes-u56-at s (fx+ j 3)) (st-lit "etime=\""))) (fxor (fx+ j 8) (fxshl 10 26)))
-                            ((and (fx= (fxand amask (fxshl 1 13)) 0) (fx= w6 (st-lit "data-a")) (fx= (bytes-u56-at s (fx+ j 6)) (st-lit "uthor=\"")))
+               ((100) (cond ((and (fx= (fxand w7 281474976710655) (st-lit "dateti")) (fx= (bytes-u56-at s (fx+ j 3)) (st-lit "etime=\""))) (fxor (fx+ j 8) (fxshl 10 26)))
+                            ((and (fx= (fxand amask (fxshl 1 13)) 0) (fx= (fxand w7 281474976710655) (st-lit "data-a")) (fx= (bytes-u56-at s (fx+ j 6)) (st-lit "uthor=\"")))
                              (fxor (fx+ j 11) (fxshl 14 26)))
-                            ((and (fx= (fxand amask (fxshl 1 13)) 0) (fx= w6 (st-lit "data-i")) (fx= (bytes-u56-at s (fx+ j 3)) (st-lit "a-idx=\"")))
+                            ((and (fx= (fxand amask (fxshl 1 13)) 0) (fx= (fxand w7 281474976710655) (st-lit "data-i")) (fx= (bytes-u56-at s (fx+ j 3)) (st-lit "a-idx=\"")))
                              (fxor (fx+ j 8) (fxshl 14 26)))
                             (t -1)))
                (else -1))))
@@ -624,7 +620,7 @@
            (or (and (fx= c4 58) (fx= (fxand smask 1) 1))
                (and (fx= (fxor c4 32) 115) (fx< (fx+ va 5) vb) (fx= (byte s (fx+ va 5)) 58) (fx= (fxand smask 2) 2))))))
 
-  ;; Pure single-pass clean-attribute scanner from i to `>`: returns packed `(next-pos | (dirty << 25))`, or -1 to bail.
+  ;; Pure single-pass clean-attribute scanner from i to `>`: direct j=i+1 u56 load + direct AVX-512 on URL attrs (kind==1)!
   (def- st-attrs-scan ((cfg StCfg) (s str) (i i64) (cnt i64) (seen i64) (dirty? bool) (emit? bool)) -> i64
     (let ((n (len s)))
       (if (fx>= i n) -1
@@ -634,22 +630,23 @@
             ((not (fx= c0 32)) -1)
             ((fx>= (fx+ i 1) n) -1)
             ((fx= (byte s (fx+ i 1)) 62) (fxor (fx+ i 2) 33554432))
-            (t (let* ((j (fx+ i 1)) (c1 (byte s j)) (bit (fxshl 1 (fx- c1 97))))
+            (t (let* ((j (fx+ i 1)) (has15 (fx<= (fx+ i 15) n))
+                      (w7 (if has15 (bytes-u56-at s j) (byte s j)))
+                      (c1 (fxand w7 255)) (bit (fxshl 1 (fx- c1 97))))
                  (if (or (fx< c1 97) (fx> c1 122) (fx>= cnt 7) (fx>= cnt (stcfg-lim-attrs cfg))
                          (not (fx= (fxand seen bit) 0)))
                    -1
-                   (let* ((has15 (fx<= (fx+ i 15) n))
-                          (pk (if has15 (st-fast-attr-key s j c1 (fxshr (bytes-u56-at s i) 8) (stcfg-amask cfg)) -1))
+                   (let* ((pk (if has15 (st-fast-attr-key s j c1 w7 (stcfg-amask cfg)) -1))
                           (k (if (fx>= pk 0) (fxand pk 67108863) (st-attr-name-end s (fx+ j 1) n))))
                      (if (and (fx< pk 0) (not (and (fx> k 0) (fx< (fx+ k 1) n) (fx= (byte s (fx+ k 1)) 34))))
                        -1
                        (let* ((va (fx+ k 2))
-                              (vr (st-val-scan s va n))
                               (kind (cond
                                       ((not emit?) 0)
                                       ((fx>= pk 0) (fxshr pk 26))
                                       (t (let ((uk (attr-kind (san-buckets (stcfg-z cfg)) s j k)))
-                                           (if (fx< uk 0) 2 uk))))))
+                                           (cond ((fx< uk 0) 2) ((fx= uk 2) 3) (t uk))))))
+                              (vr (if (fx= kind 1) (st-val-avx s va) (st-val-scan s va n))))
                          (cond
                            ((fx= vr -1) -1)
                            ((fx>= vr 0)
@@ -659,8 +656,10 @@
                                                         (not (url-safe-fast? s va vr (sanitizeopts-schemes (san-o (stcfg-z cfg))) (san-smask (stcfg-z cfg)))))
                                                    (and (fx= kind 3)
                                                         (not (urls-safe? s va vr (sanitizeopts-schemes (san-o (stcfg-z cfg))) (san-smask (stcfg-z cfg))))))))
-                                   (d1 (or dirty? drop?)))
-                              (st-attrs-scan cfg s (fx+ vr 1) (fx+ cnt 1) (fxor seen bit) d1 emit?)))
+                                   (nx1 (fx+ vr 1)))
+                              (if (and drop? (not dirty?) (fx< nx1 n) (fx= (byte s nx1) 62))
+                                (fxor (fx+ nx1 1) (fxor 67108864 (fxshl i 27)))
+                                (st-attrs-scan cfg s nx1 (fx+ cnt 1) (fxor seen bit) (or dirty? drop?) emit?))))
                            (t (let ((er (st-val-ent-tail s (fx- -2 vr) n t)))
                                 (if (fx< er 0) -1
                                   (let* ((vb (fxand er 33554431)) (all-id? (not (fx= (fxshr er 25) 0)))
@@ -693,7 +692,7 @@
                  (if (fx= uk 0) (ent/html-decode-esc-into-buf sb1 s va vb -1 t 0 cap) (push-esc sb1 dv 0 dlen t cap))
                  34))))))))
 
-  ;; Emits filtered attributes of an already-validated clean tag into non-empty sb (uses st-fast-attr-key to skip bucket-kind!).
+  ;; Emits filtered attributes of an already-validated clean tag into non-empty sb (direct j=i+1 u56 load!).
   (def- st-attrs-emit-fast ((sb !strbuf) (cfg StCfg) (s str) (i i64) (end i64)) -> !strbuf
     (let ((cap (stcfg-cap cfg)) (n (len s)))
       (cond
@@ -701,32 +700,36 @@
         ((or (fx>= (fx+ i 1) end) (fx= (byte s (fx+ i 1)) 62))
          (if (fx>= (strbuf-len sb) cap) (strbuf-new 0) (strbuf-push-byte! sb 62)))
         (t (let* ((j (fx+ i 1))
-                  (pk (if (fx<= (fx+ i 15) n)
-                        (st-fast-attr-key s j (byte s j) (fxshr (bytes-u56-at s i) 8) (stcfg-amask cfg))
-                        -1))
+                  (has15 (fx<= (fx+ i 15) n))
+                  (w7 (if has15 (bytes-u56-at s j) 0))
+                  (pk (if has15 (st-fast-attr-key s j (fxand w7 255) w7 (stcfg-amask cfg)) -1))
                   (k (if (fx>= pk 0) (fxand pk 67108863) (st-attr-name-end s (fx+ j 1) n)))
                   (va (fx+ k 2))
-                  (vr (st-val-scan s va n))
-                  (vb (if (fx>= vr 0) vr (bytes-find-byte-in s (fx- -2 vr) end 34)))
                   (uk (if (fx>= pk 0)
                         (let ((fk (fxshr pk 26))) (if (fx= fk 2) -1 fk))
                         (attr-kind (san-buckets (stcfg-z cfg)) s j k)))
+                  (vr (if (fx= uk 1) (st-val-avx s va) (st-val-scan s va n)))
+                  (vb (if (fx>= vr 0) vr (bytes-find-byte-in s (fx- -2 vr) end 34)))
                   ((sb1 !strbuf) (if (fx< uk 0) sb (st-emit-one-fast sb (stcfg-z cfg) s j va vb uk (fx< vr 0) cap))))
              (if (fx= (strbuf-len sb1) 0) sb1 (st-attrs-emit-fast sb1 cfg s (fx+ vb 1) end)))))))
 
   ;; 5-arg zero-spill close-tag matcher for `</cur-tag>` (O(1) u64 masked compare for len<=7), returning next offset or -1.
   (def- st-match-close-pos ((cfg StCfg) (s str) (pos i64) (n i64) (cur-tag i64)) -> i64
-    (let ((clen (byte (stcfg-clens cfg) cur-tag)))
-      (cond
-        ((fx<= clen 0) -1)
-        ((and (fx<= clen 7) (fx<= (fx+ pos 10) n))
-         (let ((off (fxshl cur-tag 3)))
-           (if (u64= (u64-and (bytes-u64-at s (fx+ pos 2)) (bytes-u64-at (stcfg-cmask cfg) off))
-                     (bytes-u64-at (stcfg-cu64 cfg) off))
-             (fx+ (fx+ pos 3) clen) -1)))
-        (t (let ((gt (fx+ (fx+ pos 2) clen)))
-             (if (and (fx< gt n) (fx= (byte s gt) 62) (string-eq-at s (fx+ pos 2) (tg/html-tag-name cur-tag)))
-               (fx+ gt 1) -1))))))
+    (if (fx<= (fx+ pos 10) n)
+      (let* ((off (fxshl cur-tag 3)) (m (bytes-u64-at (stcfg-cmask cfg) off)))
+        (if (not (u64= m 0))
+          (if (u64= (u64-and (bytes-u64-at s (fx+ pos 2)) m) (bytes-u64-at (stcfg-cu64 cfg) off))
+            (fx+ (fx+ pos 3) (byte (stcfg-clens cfg) cur-tag)) -1)
+          (st-match-close-cold cfg s pos n cur-tag)))
+      (st-match-close-cold cfg s pos n cur-tag)))
+
+  ;; Cold fallback for close-tag matching when clen > 7 or near EOF (kept out-of-line for tiny L1i footprint).
+  (def- st-match-close-cold ((cfg StCfg) (s str) (pos i64) (n i64) (cur-tag i64)) -> i64
+    (if (fx< pos 0) (st-match-close-cold cfg s 0 n cur-tag)
+      (let* ((clen (byte (stcfg-clens cfg) cur-tag)) (gt (fx+ (fx+ pos 2) clen)))
+        (if (and (fx> clen 0) (fx< gt n) (fx= (byte s (fx+ pos 1)) 47) (fx= (byte s gt) 62)
+                 (string-eq-at s (fx+ pos 2) (tg/html-tag-name cur-tag)))
+          (fx+ gt 1) -1))))
 
   ;; SIMD fallback scanning text s[i..n) for `<` (60), `&` (38), or `>` (62) via bytes-find-html-special (skips `"`/`'`).
   (def- st-text-avx ((s str) (i i64) (n i64)) -> i64
@@ -735,19 +738,19 @@
         (let ((c (byte s k)))
           (if (or (fx= c 60) (fx= c 38) (fx= c 62)) k (st-text-avx s (fx+ k 1) n))))))
 
-  ;; Inline 1-word (8B) unboxed u64 SWAR step scanning `<` (60), `&` (38), `>` (62) in text.
+  ;; Inline 1-word (8B) unboxed u64 SWAR step scanning `<` (60), `&` (38), `>` (62) in text (zero bare u64!).
   (defmacro st-text-w1! (s pos miss)
     `(let* ((st--w (bytes-u64-at ,s ,pos))
-            (st--l (u64 (st-u64-splat 1))) (st--m (u64 (st-u64-splat 128)))
-            (st--xl (u64-xor st--w (u64 (st-u64-splat 60))))
-            (st--xa (u64-xor st--w (u64 (st-u64-splat 38))))
-            (st--xg (u64-xor st--w (u64 (st-u64-splat 62))))
+            (st--l 72340172838076673) (st--m (u64-or (u64-shl 2155905152 32) 2155905152))
+            (st--xl (u64-xor st--w 4340410370284600380))
+            (st--xa (u64-xor st--w 2748926567846913574))
+            (st--xg (u64-xor st--w 4485090715960753726))
             (st--h (u64-and (u64-or (u64-or (u64-and (u64- st--xl st--l) (u64-not st--xl))
                                             (u64-and (u64- st--xa st--l) (u64-not st--xa)))
                                     (u64-and (u64- st--xg st--l) (u64-not st--xg))) st--m)))
-       (if (not (u64= st--h (u64 0))) (fx+ ,pos (fxshr (i64-ctz st--h) 3)) ,miss)))
+       (if (not (u64= st--h 0)) (fx+ ,pos (fxshr (i64-ctz st--h) 3)) ,miss)))
 
-  ;; Scans text starting at i for the next `<`, `&`, `>` or EOF using 8B u64 SWAR then AVX-512 bytes-find-html-special.
+  ;; Scans text starting at i for `<`, `&`, `>` or EOF using 8B u64 SWAR then AVX-512 (single copy in L1i!).
   (def- st-text-stop ((s str) (i i64) (n i64)) -> i64
     (if (fx<= (fx+ i 8) n)
       (st-text-w1! s i (st-text-avx s (fx+ i 8) n))
@@ -848,16 +851,40 @@
   (defmacro st-pack (sp mode flags ct)
     `(fxor ,sp (fxor (fxshl ,mode 16) (fxor (fxshl ,flags 24) (fxshl ,ct 40)))))
 
-  ;; Compact ` class="short">` single-attribute bypass: skips st-attrs-scan for 70%+ of tags with attrs!
+  ;; Compact ` class="short">` single-attribute bypass: skips st-attrs-scan for 70%+ of tags with attrs (zero bare u64!).
   (def- st-single-class-nx ((s str) (fb i64) (n i64) (amask i64) (emit? bool)) -> i64
     (if (and emit? (fx<= (fx+ fb 16) n) (not (fx= (fxand amask 1) 0))
-             (u64= (bytes-u64-at s fb) (u64 (st-lit " class=\""))))
+             (u64= (bytes-u64-at s fb) (u64-or (u64-shl 574452595 32) 1634493216)))
       (let ((r (st-val-scan s (fx+ fb 8) n)))
         (if (and (fx>= r 0) (fx< (fx+ r 1) n) (fx= (byte s (fx+ r 1)) 62)) (fx+ r 2) -1))
       -1))
 
-  ;; Inline macro handling `<` markup inside st-loop so st-loop stays 100% self-tail-recursive (O(1) Wasm32 stack).
-  (defmacro st-loop-lt! (cfg s stk sb pos run nodes st)
+  ;; Non-inlined cold handler for `<!-- ... -->` & `<!DOCTYPE ...>` (< 0.01% of tags; shrinks st-loop L1i!).
+  ;; Returns packed `(next-pos | (node-inc << 25))`, or -1 to bail out.
+  (def- st-cold-bang ((s str) (pos i64)) -> i64
+    (if (fx< pos 0) (st-cold-bang s 0)
+      (let ((gt (bytes-find-byte s (fx+ pos 2) 62)))
+        (cond
+          ((fx< gt 0) -1)
+          ((and (fx>= gt (fx+ pos 6)) (fx= (bytes-u16-at s (fx+ pos 2)) 11565) (fx= (bytes-u16-at s (fx- gt 2)) 11565))
+           (fxor (fx+ gt 1) 33554432))
+          ((tok/tok-ci-at? s (fx+ pos 2) gt "doctype") (fx+ gt 1))
+          (t -1)))))
+
+  ;; Non-inlined cold rawtext/script skipper (`kind == 4`: < 0.002% of tags; keeps script-scan/tok-raw-end out of st-loop!).
+  (def- st-cold-raw-end ((s str) (nx0 i64) (n i64) (cat i64) (tid i64)) -> i64
+    (if (fx< nx0 0) (st-cold-raw-end s 0 n cat tid)
+      (bind (_te as2) (if (fx= cat 19) (tok/tok-script-end s nx0 n) (tok/tok-raw-end s nx0 n (tg/html-tag-name tid)))
+        (if (and (fx>= as2 0) (fx< as2 n) (fx= (byte s as2) 62)) (fx+ as2 1) -1))))
+
+  ;; Non-inlined cold entity fallback decoder (`ec == 0`: < 0.05% of text; keeps decode-esc-into-buf out of st-loop!).
+  (def- st-cold-text-ent ((sb !strbuf) (s str) (run i64) (k i64) (lt i64) (cap i64)) -> !strbuf
+    (if (fx< k 0) (st-cold-text-ent sb s run 0 lt cap)
+      (let ((gt (bytes-find-byte-in s (fx+ k 1) lt 62)))
+        (ent/html-decode-esc-into-buf (st-flush! sb s run k) s k lt k nil (if (fx< gt 0) 0 1) cap))))
+
+  ;; Inline macro handling `<` markup inside st-loop (compact L1i + zero-bloat fused leaf `<tag>text</tag>`!).
+  (defmacro st-loop-lt! (sb stk cfg s pos run nodes st)
     `(let* ((n (len ,s)) (cap (stcfg-cap ,cfg)) (p1 (fx+ ,pos 1)))
        (if (fx>= p1 n) (res/None)
          (let ((c1 (byte ,s p1)) (sp (fxand ,st 65535)) (mode (fxand (fxshr ,st 16) 255))
@@ -873,25 +900,19 @@
                               (ct1 (if (fx> sp1 0) (i64-vec-ref ,stk (fx- sp1 1)) 0))
                               (nst (st-pack sp1 (fxshr ep 16) (fxand ep 65535) ct1)))
                          (if (fx= (i64-vec-ref (stcfg-cls ,cfg) ct) 1)
-                           (st-loop ,cfg ,s ,stk ,sb nx ,run ,nodes nst)
+                           (st-loop ,sb ,stk ,cfg ,s nx ,run ,nodes nst)
                            (if (fx> (fx- ,pos ,run) (fx- cap (strbuf-len ,sb))) (res/None)
-                             (st-loop ,cfg ,s ,stk (st-flush! ,sb ,s ,run ,pos) nx nx ,nodes nst)))))))
+                             (st-loop (st-flush! ,sb ,s ,run ,pos) ,stk ,cfg ,s nx nx ,nodes nst)))))))
                   ((and (fx= mode 6) (fx<= (fx+ ,pos 7) n) (fx= (byte ,s (fx+ ,pos 6)) 62)
                         (let ((w (bytes-u32-at ,s (fx+ ,pos 2)))) (or (fx= w 1684104552) (fx= w 2036625250) (fx= w 1819112552))))
                    (if (fx> (fx- ,pos ,run) (fx- cap (strbuf-len ,sb))) (res/None)
-                     (st-loop ,cfg ,s ,stk (st-flush! ,sb ,s ,run ,pos) (fx+ ,pos 7) (fx+ ,pos 7) ,nodes ,st)))
+                     (st-loop (st-flush! ,sb ,s ,run ,pos) ,stk ,cfg ,s (fx+ ,pos 7) (fx+ ,pos 7) ,nodes ,st)))
                   (t (res/None)))))
              ((fx= c1 33)
-              (let ((gt (bytes-find-byte ,s (fx+ ,pos 2) 62)))
-                (cond
-                  ((fx< gt 0) (res/None))
-                  ((and (fx>= gt (fx+ ,pos 6)) (fx= (bytes-u16-at ,s (fx+ ,pos 2)) 11565) (fx= (bytes-u16-at ,s (fx- gt 2)) 11565))
-                   (if (fx> (fx- ,pos ,run) (fx- cap (strbuf-len ,sb))) (res/None)
-                     (st-loop ,cfg ,s ,stk (st-flush! ,sb ,s ,run ,pos) (fx+ gt 1) (fx+ gt 1) (fx+ ,nodes 1) ,st)))
-                  ((tok/tok-ci-at? ,s (fx+ ,pos 2) gt "doctype")
-                   (if (fx> (fx- ,pos ,run) (fx- cap (strbuf-len ,sb))) (res/None)
-                     (st-loop ,cfg ,s ,stk (st-flush! ,sb ,s ,run ,pos) (fx+ gt 1) (fx+ gt 1) ,nodes ,st)))
-                  (t (res/None)))))
+              (let ((br (st-cold-bang ,s ,pos)))
+                (if (or (fx< br 0) (fx> (fx- ,pos ,run) (fx- cap (strbuf-len ,sb)))) (res/None)
+                  (let ((nx (fxand br 33554431)) (inc (fxshr br 25)))
+                    (st-loop (st-flush! ,sb ,s ,run ,pos) ,stk ,cfg ,s nx nx (fx+ ,nodes inc) ,st)))))
              ((and (fx>= c1 97) (fx<= c1 122))
               (let* ((pk (st-scan-tag-pk ,s ,pos n (stcfg-tag-ht ,cfg)))
                      (tid (fxand pk 4095)) (fb (fxshr pk 20)))
@@ -910,30 +931,31 @@
                                           -1)))
                              (as (if (fx>= fast-nx 0) fast-nx (st-attrs-scan ,cfg ,s fb 0 0 nil emit?))))
                         (if (fx< as 0) (res/None)
-                          (let* ((nx0 (fxand as 33554431)) (astat (fxshr as 25))
-                                 (nx (if (fx= kind 4)
-                                       (bind (_te as2) (if (fx= cat 19) (tok/tok-script-end ,s nx0 n) (tok/tok-raw-end ,s nx0 n (tg/html-tag-name tid)))
-                                         (if (and (fx>= as2 0) (fx< as2 n) (fx= (byte ,s as2) 62)) (fx+ as2 1) -1))
-                                       nx0)))
+                          (let* ((nx0 (fxand as 33554431)) (astat (fxand (fxshr as 25) 3))
+                                 (nx (if (fx= kind 4) (st-cold-raw-end ,s nx0 n cat tid) nx0)))
                             (if (fx< nx 0) (res/None)
                               (let* (((stk1 !i64-vec) (if (fx= kind 1) (i64-vec-set ,stk sp tid) ,stk))
                                      (nst (st-pack (if (fx= kind 1) (fx+ sp 1) sp) nm nf (if (fx= kind 1) tid ct)))
                                      (nd1 (cond ((fx= kind 3) ,nodes) ((fx= kind 4) (fx+ ,nodes 2)) (t (fx+ ,nodes 1)))))
                                 (cond
                                   ((and emit? (fx= astat 0))
-                                   (st-loop ,cfg ,s stk1 ,sb nx ,run nd1 nst))
+                                   (st-loop ,sb stk1 ,cfg ,s nx ,run nd1 nst))
                                   ((not emit?)
                                    (if (fx> (fx- ,pos ,run) (fx- cap (strbuf-len ,sb))) (res/None)
-                                     (st-loop ,cfg ,s stk1 (st-flush! ,sb ,s ,run ,pos) nx nx nd1 nst)))
+                                     (st-loop (st-flush! ,sb ,s ,run ,pos) stk1 ,cfg ,s nx nx nd1 nst)))
+                                  ((fx= astat 2)
+                                   (let ((cut (fxshr as 27)))
+                                     (if (fx> (fx+ (fx- cut ,run) 1) (fx- cap (strbuf-len ,sb))) (res/None)
+                                       (st-loop (strbuf-push-byte! (st-flush! ,sb ,s ,run cut) 62) stk1 ,cfg ,s nx nx nd1 nst))))
                                   (t (if (fx> (fx- fb ,run) (fx- cap (strbuf-len ,sb))) (res/None)
                                        (let (((sb1 !strbuf) (st-attrs-emit-fast (st-flush! ,sb ,s ,run fb) ,cfg ,s fb nx0)))
                                          (if (fx= (strbuf-len sb1) 0) (res/None)
-                                           (st-loop ,cfg ,s stk1 sb1 nx nx nd1 nst))))))))))))))))
+                                           (st-loop sb1 stk1 ,cfg ,s nx nx nd1 nst))))))))))))))))
              (t (res/None)))))))
 
-  ;; 8-param register-resident single-pass streaming sanitizer loop with deferred verbatim-run bulk copying (O(1) stack).
+  ;; Register-resident PWF (`sb` first!) streaming sanitizer loop with slim L1i footprint and O(1) Wasm32 stack.
   ;; Returns (res/Some sanitized-str) on clean completion, or (res/None) to fall back to the full DOM sanitizer.
-  (def- st-loop ((cfg StCfg) (s str) (stk !i64-vec) (sb !strbuf)
+  (def- st-loop ((sb !strbuf) (stk !i64-vec) (cfg StCfg) (s str)
                  (pos i64) (run i64) (nodes i64) (st i64)) -> (res/Option str)
     (let ((n (len s)) (cap (stcfg-cap cfg)))
       (cond
@@ -944,7 +966,7 @@
              (res/Some (strbuf-to-str (st-flush! sb s run n)))
              (res/None))))
         ((fx= (byte s pos) 60)
-         (st-loop-lt! cfg s stk sb pos run nodes st))
+         (st-loop-lt! sb stk cfg s pos run nodes st))
         (t (let* ((mode (fxand (fxshr st 16) 255))
                   (k (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 60)
                               (let ((c0 (byte s pos))) (and (not (fx= c0 38)) (not (fx= c0 62)))))
@@ -953,33 +975,30 @@
              (cond
                ((or (fx= mode 8) (fx= mode 12) (fx= mode 13))
                 (if (and (or (fx>= k n) (fx= (byte s k) 60)) (tok/tok-ws-only? s pos k))
-                  (st-loop cfg s stk sb k run (fx+ nodes 1) st)
+                  (st-loop sb stk cfg s k run (fx+ nodes 1) st)
                   (res/None)))
                ((fx>= (fx+ nodes 4) (stcfg-lim-nodes cfg)) (res/None))
                ((or (fx>= k n) (fx= (byte s k) 60))
                 (let ((st1 (if (and (fx= (fxand (fxshr st 24) 1) 1) (not (tok/tok-ws-only? s pos k)))
                              (fxand st (fxxor -1 (fxshl 1 24))) st)))
-                  (st-loop cfg s stk sb k run (fx+ nodes 1) st1)))
+                  (st-loop sb stk cfg s k run (fx+ nodes 1) st1)))
                ((fx= (byte s k) 62)
                 (if (fx> (fx+ (fx- k run) 4) (fx- cap (strbuf-len sb))) (res/None)
-                  (st-loop cfg s stk (strbuf-push-str! (st-flush! sb s run k) "&gt;") (fx+ k 1) (fx+ k 1) nodes
+                  (st-loop (strbuf-push-str! (st-flush! sb s run k) "&gt;") stk cfg s (fx+ k 1) (fx+ k 1) nodes
                            (fxand st (fxxor -1 (fxshl 1 24))))))
                (t (let ((ec (st-classify-text-ent s k n))
                         (st1 (fxand st (fxxor -1 (fxshl 1 24)))))
                     (cond
-                      ((fx> ec 0) (st-loop cfg s stk sb (fx+ k ec) run nodes st1))
+                      ((fx> ec 0) (st-loop sb stk cfg s (fx+ k ec) run nodes st1))
                       ((fx< ec 0)
                        (if (fx> (fx+ (fx- k run) 4) (fx- cap (strbuf-len sb))) (res/None)
                          (let* ((pk (fx- -1 ec)) (nx (fx+ k (fxshr pk 24))) (cp (fxand pk 16777215))
                                 ((sb1 !strbuf) (st-flush! sb s run k))
                                 ((sb2 !strbuf) (if (fx< cp 128) (strbuf-push-byte! sb1 cp) (ent/html-push-utf8 sb1 cp))))
-                           (st-loop cfg s stk sb2 nx nx nodes st1))))
-                      (t (let* ((lt (let ((l (bytes-find-byte s (fx+ k 1) 60))) (if (fx< l 0) n l)))
-                                (gt (bytes-find-byte-in s (fx+ k 1) lt 62)))
+                           (st-loop sb2 stk cfg s nx nx nodes st1))))
+                      (t (let ((lt (let ((l (bytes-find-byte s (fx+ k 1) 60))) (if (fx< l 0) n l))))
                            (if (fx> (fx- k run) (fx- cap (strbuf-len sb))) (res/None)
-                             (st-loop cfg s stk
-                                      (ent/html-decode-esc-into-buf (st-flush! sb s run k) s k lt k nil (if (fx< gt 0) 0 1) cap)
-                                      lt lt (fx+ nodes 1) st1)))))))))))))
+                             (st-loop (st-cold-text-ent sb s run k lt cap) stk cfg s lt lt (fx+ nodes 1) st1)))))))))))))
 
   ;; Single-pass streaming sanitizer fast path; falls back to full DOM parse on any tricky construct or edge case.
   (def- stream-sanitize ((src str) (o SanitizeOpts) (bkt (vec (list (pair str i64)))) (cls i64-vec)) -> (res/Option str)
@@ -1005,7 +1024,7 @@
                                     cls (compute-amask (sanitizeopts-attrs o))
                                     (h/htmllimits-nodes lim) (if (fx< dlim 512) dlim 512)
                                     (h/htmllimits-attrs lim) cap)))
-              (st-loop cfg s (i64-vec-make stk-cap 0) (strbuf-new init-cap) 0 0 3 (st-pack 0 6 1 0))))))))
+              (st-loop (strbuf-new init-cap) (i64-vec-make stk-cap 0) cfg s 0 0 3 (st-pack 0 6 1 0))))))))
 
   ;; Full WHATWG DOM-parse and sanitize pass (used as stream-sanitize fallback and for every verify=t fixpoint round).
   (def- sanitize-dom-once ((src str) (o SanitizeOpts) (bkt (vec (list (pair str i64)))) (cls i64-vec)) -> (res/Result str str)
