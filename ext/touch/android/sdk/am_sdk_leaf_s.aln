@@ -1292,6 +1292,15 @@
     (let ((m i64 (shl mag (- e 1075))))
       (return (if (!= neg_p 0) (neg m) m)))))
 
+;; Chrome walk: publish only active roots (0), restore the departing root (1), but prune surviving tinted
+;; descendants (2). Tagged actions: 256 skip, 257 tint with snapshot count, 258 restore with live count.
+(def am_sdk_s_chrome_walk ((mode i64) (role i64)) -> i64
+  (if (= mode 1) (return 258))
+  (let ((tinted i64 (bit-and (call-leaf am_sdk_s_chrome_flags role) 16)))
+    (if (= mode 0) (return (if (!= tinted 0) 257 256)))
+    (if (= mode 2) (return (if (= tinted 0) 258 256))))
+  (return 0))
+
 ;; Density-aware unit & scalar planner with float32 math matching Java bit-for-bit (a0/a1 carry Java int32
 ;; values: int32->f64 is exact, so i64->f32 via f64 rounds once like Java int->float, zero double rounding;
 ;; x/16f is computed as x*0.0625f, bit-identical since a power-of-two reciprocal is exact):
@@ -1300,6 +1309,7 @@
 ;; 5=assetBucketPx(a0=wQ4, a1=hQ4), 6=scrollVelQ4(a0=dyPx, a1=dtNs), 7=refreshDensityBits(a0=densityDpi,
 ;; a1=dmDensityBits, d=current), 8=scrollPhysPx(a0=logicalYQ4, a1=windowBaseYQ4) `q4ToPx(clampQ4Long(max(0,
 ;; a0 - a1)))` with a saturating difference. Op 9 uses a0=property, a1=value and db=current input type.
+;; Op 10 selects the chrome walk from a0=mode and a1=role ID.
 (def am_sdk_s_scalar_plan ((op i64) (a0 i64) (a1 i64) (db i64)) -> i64
   (if (= op 0)
     (let ((v f32 (f32* (f32* (i64->f32 a0) 0.0625) (bits->f32 db))))
@@ -1343,6 +1353,7 @@
       (let ((v f32 (f32* (f32* (i64->f32 (if (< dq 0) 0 dq)) 0.0625) (bits->f32 db))))
         (return (call-leaf am_sdk_s_f32_round (f32->bits v))))))
   (if (= op 9) (return (call-leaf am_sdk_s_text_prop_plan a0 a1 db)))
+  (if (= op 10) (return (call-leaf am_sdk_s_chrome_walk a0 a1)))
   (return 0))
 
 ;; stateOp 4: extra's high word 1 selects style dispatch with raw density bits below. Untagged signed int extras

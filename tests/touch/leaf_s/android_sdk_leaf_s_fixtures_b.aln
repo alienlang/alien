@@ -91,9 +91,29 @@
       "    }\n"
       "  }\n"))
 
+  ;; Sweep all chrome roles and walk modes, including malformed modes and IDs with aliased low words.
+  (def- c11-chrome-walk () -> str
+    (cat
+      "  {\n"
+      "    const int64_t roles[] = {INT64_MIN, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,\n"
+      "        INT64_C(4294967300), INT64_MAX};\n"
+      "    const int64_t modes[] = {INT64_MIN, -1, 0, 1, 2, 3, INT64_C(4294967297), INT64_MAX};\n"
+      "    for (size_t i = 0; i < sizeof roles / sizeof roles[0]; ++i) {\n"
+      "      int64_t role = roles[i];\n"
+      "      int active = role == 4 || role == 6 || role == 7;\n"
+      "      for (size_t j = 0; j < sizeof modes / sizeof modes[0]; ++j) {\n"
+      "        int64_t mode = modes[j];\n"
+      "        int want = mode == 0 ? 256 + active : mode == 1 ? 258 : mode == 2 ? 258 - 2 * active : 0;\n"
+      "        assert(am_sdk_s_chrome_walk(mode, role) == want);\n"
+      "        assert(am_sdk_s_scalar_plan(10, mode, role, 0) == want);\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"))
+
   ;; Compare tagged plans to the old raw writes with independent Java rounding, including invalid IDs and buffers.
   (def c11-style () -> str
     (cat
+      (c11-chrome-walk)
       (c11-bind-plan)
       (c11-text-plan)
       "  {\n"
@@ -122,6 +142,177 @@
       "    }\n"
       "  }\n"))
 
+  ;; Compare tagged JNI actions and every root/group/leaf role triple against the former nested-restore rules.
+  (def- jvm-walk-parity () -> str
+    (cat
+      "  /** Roles that own the subtree's tint, independent of the native chrome flags. */\n"
+      "  private static boolean ownsTint(long role) {\n"
+      "    return role == 4 || role == 6 || role == 7;\n"
+      "  }\n"
+      "  /** Check both setter effects and traversal boundaries, including roots that are still active. */\n"
+      "  private static void walkParity() {\n"
+      "    long[] roles = {Long.MIN_VALUE, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,\n"
+      "        0x100000004L, Long.MAX_VALUE};\n"
+      "    for (long role : roles) {\n"
+      "      for (long mode : new long[]{Long.MIN_VALUE, -1, 0, 1, 2, 3, 0x100000001L, Long.MAX_VALUE}) {\n"
+      "        long want = 0;\n"
+      "        if (mode == 0) {\n"
+      "          want = ownsTint(role) ? 257 : 256;\n"
+      "        } else if (mode == 1 || mode == 2) {\n"
+      "          want = mode == 2 && ownsTint(role) ? 256 : 258;\n"
+      "        }\n"
+      "        chk(TextMeasureCache.scalarOp(6, 10, mode, role, 0, 0) == want, \"walk mode/role\");\n"
+      "      }\n"
+      "    }\n"
+      "    Context ctx = new Context();\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    b.createView(1, AmProtocol.VIEW_BOX);\n"
+      "    b.createView(2, AmProtocol.VIEW_BOX);\n"
+      "    b.createView(3, AmProtocol.VIEW_TEXT);\n"
+      "    b.insertChild(2, 3, 0);\n"
+      "    b.setPropInt(3, AmProtocol.PROP_FG_RGBA, 0x112233FF);\n"
+      "    android.widget.TextView tv = (android.widget.TextView) b.getMountedView(3);\n"
+      "    String[] names = {\"\", \"root\", \"nav\", \"tabbar\", \"tab_active\", \"chip\", \"chip_active\",\n"
+      "        \"action_btn\", \"fab\", \"card\", \"glass_pill\", \"heart_burst\"};\n"
+      "    for (int outer = 0; outer < names.length; ++outer) {\n"
+      "      b.setPropString(1, AmProtocol.PROP_A11Y_ROLE, \"chrome:\" + names[outer]);\n"
+      "      for (int group = 0; group < names.length; ++group) {\n"
+      "        b.setPropString(2, AmProtocol.PROP_A11Y_ROLE, \"chrome:\" + names[group]);\n"
+      "        for (int leaf = 0; leaf < names.length; ++leaf) {\n"
+      "          b.setPropString(3, AmProtocol.PROP_A11Y_ROLE, \"chrome:\" + names[leaf]);\n"
+      "          chk(recOf(b, 1).chromeRoleId() == outer && recOf(b, 2).chromeRoleId() == group\n"
+      "              && recOf(b, 3).chromeRoleId() == leaf, \"walk role IDs\");\n"
+      "          b.insertChild(1, 2, 0);\n"
+      "          b.onCommitPublished(1, 1, 1);\n"
+      "          boolean nested = ownsTint(group) || ownsTint(leaf);\n"
+      "          int authored = 0xFF112233;\n"
+      "          int tint = 0xFF1D192B;\n"
+      "          chk(tv.getCurrentTextColor() == (ownsTint(outer) || nested ? tint : authored), \"publish\");\n"
+      "          b.removeChild(1, 2);\n"
+      "          chk(tv.getCurrentTextColor() == (nested ? tint : authored), \"restore after detach\");\n"
+      "        }\n"
+      "      }\n"
+      "    }\n"
+      "    b.destroy();\n"
+      "    System.out.println(\"[OK] SDK chrome walk: 136 JNI checks and 1728 publish/detach role triples\");\n"
+      "  }\n"))
+
+  ;; A null identity index tints and restores without records: direct leaf (exit 95), then nested child (exit 96).
+  (def- jvm-null-index-probe () -> str
+    (cat
+      "  /** Require exact tint and fallback colors for both lookup sites when the index is null. */\n"
+      "  private static int nullIndexProbe(Context ctx) {\n"
+      "    android.widget.TextView leaf = new android.widget.TextView(ctx);\n"
+      "    FrameLayout root = new FrameLayout(ctx);\n"
+      "    FrameLayout nested = new FrameLayout(ctx);\n"
+      "    android.widget.TextView deep = new android.widget.TextView(ctx);\n"
+      "    nested.addView(deep);\n"
+      "    root.addView(nested);\n"
+      "    android.view.View[] tops = {leaf, root};\n"
+      "    android.widget.TextView[] texts = {leaf, deep};\n"
+      "    for (int i = 0; i < 2; i++) {\n"
+      "      int code = 95 + i;\n"
+      "      try {\n"
+      "        texts[i].setTextColor(42);\n"
+      "        AndroidViewChromeStyle.walkChrome(tops[i], 7, null, null, null, 1);\n"
+      "        if (texts[i].getCurrentTextColor() != 7) {\n"
+      "          return code;\n"
+      "        }\n"
+      "        AndroidViewChromeStyle.clearM3ChildTints(tops[i], null);\n"
+      "        if (texts[i].getCurrentTextColor() != android.graphics.Color.BLACK) {\n"
+      "          return code;\n"
+      "        }\n"
+      "      } catch (NullPointerException e) {\n"
+      "        return code;\n"
+      "      }\n"
+      "    }\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; Fail on the first wrong native action or host effect. Appending during a setter distinguishes live and snapshot.
+  (def- jvm-walk-probe () -> str
+    (cat
+      "  /** Isolate malformed plans from other linkage failures. */\n"
+      "  private static int walkProbe(Context ctx) {\n"
+      "    int code = 82;\n"
+      "    try {\n"
+      "      int active = AndroidViewChromeStyle.walkPlan(0, 4);\n"
+      "      code = 83;\n"
+      "      AndroidViewChromeStyle.walkPlan(1, 0);\n"
+      "      code = 84;\n"
+      "      AndroidViewChromeStyle.walkPlan(2, 5);\n"
+      "      if (AndroidViewChromeStyle.walkPlan(0, 5) != 0) {\n"
+      "        return 85;\n"
+      "      }\n"
+      "      if (active != 1) {\n"
+      "        return 86;\n"
+      "      }\n"
+      "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (!\"Invalid SDK chrome walk\".equals(e.getMessage())) {\n"
+      "        throw e;\n"
+      "      }\n"
+      "      return code;\n"
+      "    }\n"
+      "    java.util.IdentityHashMap<android.view.View, AndroidViewTypes.NodeRecord> index =\n"
+      "        new java.util.IdentityHashMap<>();\n"
+      "    java.util.IdentityHashMap<android.view.View, Boolean> seen = new java.util.IdentityHashMap<>();\n"
+      "    FrameLayout root = new FrameLayout(ctx);\n"
+      "    android.widget.TextView text = new android.widget.TextView(ctx);\n"
+      "    root.addView(text);\n"
+      "    AndroidViewTypes.NodeRecord rec = new AndroidViewTypes.NodeRecord(text, AmProtocol.VIEW_TEXT);\n"
+      "    rec.hasFgColor = true;\n"
+      "    rec.fgColorArgb = 0xFF123456;\n"
+      "    index.put(text, rec);\n"
+      "    AndroidViewChromeStyle.clearM3ChildTints(root, index);\n"
+      "    if (text.getCurrentTextColor() != rec.fgColorArgb) {\n"
+      "      return 87;\n"
+      "    }\n"
+      "    rec.state[2] = 6;\n"
+      "    text.setTextColor(42);\n"
+      "    AndroidViewChromeStyle.clearM3ChildTints(root, index);\n"
+      "    if (text.getCurrentTextColor() != 42) {\n"
+      "      return 88;\n"
+      "    }\n"
+      "    rec.state[2] = 5;\n"
+      "    AndroidViewChromeStyle.clearM3ChildTints(root, index);\n"
+      "    if (text.getCurrentTextColor() != rec.fgColorArgb) {\n"
+      "      return 89;\n"
+      "    }\n"
+      "    seen.put(text, true);\n"
+      "    AndroidViewChromeStyle.walkChrome(root, 12, null, index, seen, 1);\n"
+      "    if (!seen.containsKey(root) || text.getCurrentTextColor() != rec.fgColorArgb) {\n"
+      "      return 90;\n"
+      "    }\n"
+      "    FrameLayout box = new FrameLayout(ctx);\n"
+      "    android.widget.TextView late = new android.widget.TextView(ctx);\n"
+      "    late.setTextColor(42);\n"
+      "    box.addView(new android.widget.TextView(ctx) {\n"
+      "      /** Reenter the walk by extending the current group during a setter. */\n"
+      "      @Override\n"
+      "      public void setTextColor(int color) {\n"
+      "        super.setTextColor(color);\n"
+      "        box.addView(late);\n"
+      "      }\n"
+      "    });\n"
+      "    AndroidViewChromeStyle.walkChrome(box, 7, null, index, null, 1);\n"
+      "    if (late.getCurrentTextColor() != 42 || box.getChildCount() != 2) {\n"
+      "      return 91;\n"
+      "    }\n"
+      "    box.removeView(late);\n"
+      "    AndroidViewChromeStyle.clearM3ChildTints(box, index);\n"
+      "    if (late.getCurrentTextColor() != android.graphics.Color.BLACK || box.getChildCount() != 2) {\n"
+      "      return 92;\n"
+      "    }\n"
+      "    android.widget.ImageView image = new android.widget.ImageView(ctx);\n"
+      "    root.addView(image);\n"
+      "    AndroidViewChromeStyle.walkChrome(root, 7, AndroidViewTypes.M3_TINT_DARK, index, null, 1);\n"
+      "    if (text.getCurrentTextColor() != 7) {\n"
+      "      return 93;\n"
+      "    }\n"
+      "    return image.getImageTintList() == AndroidViewTypes.M3_TINT_DARK ? nullIndexProbe(ctx) : 94;\n"
+      "  }\n"
+      (jvm-null-index-probe)))
+
   ;; Exercise the same real JNI and backend paths in the baseline and mutants. Only the exact probe error counts.
   (def jvm-style () -> str
     (cat
@@ -129,12 +320,20 @@
       "    try {\n"
       "      new TextMeasureCache();\n"
       "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (\"Incompatible SDK chrome walk\".equals(e.getMessage())\n"
+      "          && \"<clinit>\".equals(e.getStackTrace()[0].getMethodName())) {\n"
+      "        return 81;\n"
+      "      }\n"
       "      if (\"Incompatible SDK bind plan\".equals(e.getMessage())) return 67;\n"
       "      if (\"Incompatible SDK text plan\".equals(e.getMessage())) return 56;\n"
       "      if (!\"Incompatible SDK style plan\".equals(e.getMessage())) throw e;\n"
       "      return 41;\n"
       "    }\n"
       "    Context ctx = new Context();\n"
+      "    int walk = walkProbe(ctx);\n"
+      "    if (walk != 0) {\n"
+      "      return walk;\n"
+      "    }\n"
       "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
       "    b.setProfile(AmProtocol.PROFILE_WAVE3_V1);\n"
       "    b.createView(1, AmProtocol.VIEW_IMAGE);\n"
@@ -194,6 +393,8 @@
       "    b.destroy();\n"
       "    return code;\n"
       "  }\n"
+      (jvm-walk-probe)
+      (jvm-walk-parity)
       (jvm-text-plan)
       (jvm-bind-plan)
       (jvm-bind-probe)
@@ -366,6 +567,7 @@
       "  private static void styleParity() {\n"
       "    textParity();\n"
       "    bindParity();\n"
+      "    walkParity();\n"
       "    long[] a = new long[36], b = new long[36], x = new long[2], y = new long[2];\n"
       "    java.util.Random random = new java.util.Random(2113);\n"
       "    for (int p : new int[]{1,5,6,7,9,18,19,20,21,22,23,24,25,26,27,28,29}) {\n"
@@ -386,6 +588,26 @@
       "    chk(TextMeasureCache.styleOp(a, 18, 1, 1f, a) == -1, \"alias style output\");\n"
       "    System.out.println(\"[OK] SDK tagged vs raw style plans: 17 x 4096 state, output and action checks\");\n"
       "  }\n"))
+
+  ;; One exact exit per fault, starting with a stale DSO whose scalar dispatch lacks the walk operation.
+  (def- walk-specs () -> (list (vec str))
+    (list
+      (vec "leaf" "(if (= op 10) (return (call-leaf am_sdk_s_chrome_walk a0 a1)))" "" "81")
+      (vec "leaf" "(!= tinted 0) 257 256" "(!= tinted 0) 4294967553 256" "82")
+      (vec "leaf" "(= mode 1) (return 258)" "(= mode 1) (return 256)" "83")
+      (vec "leaf" "(= tinted 0) 258 256" "(= tinted 0) 257 256" "84")
+      (vec "leaf" "(!= tinted 0) 257 256" "(!= tinted 0) 257 257" "85")
+      (vec "leaf" "(!= tinted 0) 257 256" "(!= tinted 0) 256 256" "86")
+      (vec "chrome" "index == null ? null : index.get(v)" "null" "87")
+      (vec "chrome" "action == 2 ? (index" "action == 1 ? (index" "88")
+      (vec "leaf" "(= tinted 0) 258 256" "(= tinted 0) 256 256" "89")
+      (vec "chrome" "index, visited, next" "index, null, next" "90")
+      (vec "chrome" "action == 1 ? group.getChildCount() : -1" "-1" "91")
+      (vec "chrome" "action == 1 ? group.getChildCount() : -1" "group.getChildCount()" "92")
+      (vec "chrome" "walkChrome(child, color, tint" "walkChrome(child, 0, tint" "93")
+      (vec "chrome" "walkChrome(child, color, tint" "walkChrome(child, color, null" "94")
+      (vec "chrome" "index == null ? null : index.get(v)" "index.get(v)" "95")
+      (vec "chrome" "index == null ? null : index.get(child)" "index.get(child)" "96")))
 
   ;; Each unique source edit must reach its own normal exit and exact stdout, never a build or JNI failure.
   (def- style-specs () -> (list (vec str))
@@ -439,9 +661,9 @@
       (if (= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] SDK mutant build: " (at r 1) (at r 2))) -1))))
 
   ;; Use a fresh class directory per host mutant, ahead of the unmodified class path.
-  (def- style-host ((javac str) (cls str) (dir str) (src str)) -> i64 (!io !fs !exec)
+  (def- style-host ((javac str) (cls str) (dir str) (src str) (chrome bool)) -> i64 (!io !fs !exec)
     (let* ((_ (sh/mkdir-p dir))
-           (mj (sh/path-join dir "AndroidViewBackend.java"))
+           (mj (sh/path-join dir (if chrome "AndroidViewChromeStyle.java" "AndroidViewBackend.java")))
            (_ (write-file mj src))
            (r (sh/exec-cmd (list javac "-cp" cls "-d" dir mj) "")))
       (if (= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] SDK host build: " (at r 1) (at r 2))) -1))))
@@ -460,13 +682,14 @@
                nil))))
 
   ;; The stale-leaf edit sends tagged requests through the old untagged path, so class initialization must reject it.
-  (def- style-loop ((java str) (javac str) (wd str) (cls str) (so str) (leaf str) (host str)
+  (def- style-loop ((java str) (javac str) (wd str) (cls str) (so str) (leaf str) (hosts (vec str))
                     (compile (list str)) (link (list str)) (specs (list (vec str))) (n i64)) -> i64 (!io !fs !exec)
     (if (null specs)
       (progn (print (cat "[OK] SDK style: " (str n) " exact-exit mutants killed")) 0)
       (let* ((m (car specs))
              (native (equal (at m 0) "leaf"))
-             (src (if native leaf host))
+             (chrome (equal (at m 0) "chrome"))
+             (src (if native leaf (at hosts (if chrome 1 0))))
              (once (= (len (s/split-str src (at m 1))) 2))
              (body (s/replace-all src (at m 1) (at m 2)))
              (dir (sh/path-join wd (cat "style-" (str n))))
@@ -474,10 +697,10 @@
              (cp (if native cls (cat dir ":" cls)))
              (rc (cond ((not once) -1)
                        (native (style-leaf wd body compile link lib))
-                       (t (style-host javac cls dir body)))))
+                       (t (style-host javac cls dir body chrome)))))
         (if (and (= rc 0) (style-run java cp lib (at m 3)))
           (progn (print (cat "[OK] SDK " (at m 0) " mutant killed: " (at m 1) " (exit " (at m 3) ")"))
-                 (style-loop java javac wd cls so leaf host compile link (cdr specs) (+ n 1)))
+                 (style-loop java javac wd cls so leaf hosts compile link (cdr specs) (+ n 1)))
           (progn (print-err (cat "[FAIL] SDK style mutant survived or drifted: " (at m 1))) -1)))))
 
   ;; Reject a failing baseline before trying either family of single-site production mutants.
@@ -485,11 +708,13 @@
                             (link (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((sdk (sh/path-join root "ext/touch/android/sdk"))
            (leaf (read-file (sh/path-join sdk "am_sdk_leaf_s.aln")))
-           (host (read-file (sh/path-join sdk "java/com/alien/touch/sdk/AndroidViewBackend.java")))
+           (dir (sh/path-join sdk "java/com/alien/touch/sdk"))
+           (hosts (vec (read-file (sh/path-join dir "AndroidViewBackend.java"))
+                       (read-file (sh/path-join dir "AndroidViewChromeStyle.java"))))
            (compile (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "--target"
                           target "-O2")))
       (if (style-run java cls so "0")
-        (style-loop java javac wd cls so leaf host compile link (style-specs) 0)
+        (style-loop java javac wd cls so leaf hosts compile link (append (walk-specs) (style-specs)) 0)
         -1)))
 
   ;; Emit the C11 exhaustive sweep of am_sdk_s_m3_tint_plan against the replaced Java branch shapes.

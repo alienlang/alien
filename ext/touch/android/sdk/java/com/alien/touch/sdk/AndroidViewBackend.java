@@ -498,25 +498,21 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return modalPresenter.handleBackPressed();
     }
 
-    private boolean hasTintedChromeAncestor(View view) {
-        if (view == null || tintedChromeNodes.isEmpty()) {
+    /** Test the node and its ancestors for tinted chrome, stopping before the root container. */
+    private boolean inTintedChrome(NodeRecord rec) {
+        if (tintedChromeNodes.isEmpty()) {
             return false;
         }
-        android.view.ViewParent p = view.getParent();
-        while (p instanceof View && p != rootContainer) {
-            View pv = (View) p;
-            if (AndroidViewTypes.isTintedChrome(viewToNode.get(pv))) {
-                return true;
+        View v = rec.view;
+        while (!AndroidViewTypes.isTintedChrome(rec)) {
+            android.view.ViewParent parent = v == null ? null : v.getParent();
+            if (!(parent instanceof View) || parent == rootContainer) {
+                return false;
             }
-            p = pv.getParent();
+            v = (View) parent;
+            rec = viewToNode.get(v);
         }
-        return false;
-    }
-
-    /** True when `rec` is (or sits under) tinted chrome while any tinted chrome node is mounted. */
-    private boolean inTintedChrome(NodeRecord rec) {
-        return !tintedChromeNodes.isEmpty()
-            && (AndroidViewTypes.isTintedChrome(rec) || hasTintedChromeAncestor(rec.view));
+        return true;
     }
 
     private void markBackgroundDirty(long nodeId, NodeRecord rec) {
@@ -868,7 +864,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
-    /* Step 3 enqueues under the live epochs, which a nested publish may advance. */
+    /** Step 3 enqueues under the live epochs, which a nested publish may advance. */
     private void publishCommit(boolean owner) {
         Throwable thrown = null;
         try {
@@ -888,7 +884,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                         if (!tintedChromeNodes.isSlotOccupied(i)) continue;
                         NodeRecord r = nodes.get(tintedChromeNodes.keyAt(i));
                         if (AndroidViewTypes.isTintedChrome(r)) {
-                            AndroidViewChromeStyle.tintM3Children(r.view, tint, tintList, viewToNode, visited);
+                            AndroidViewChromeStyle.walkChrome(r.view, tint, tintList, viewToNode, visited, 1);
                         }
                     }
                 }
