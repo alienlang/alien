@@ -1688,10 +1688,10 @@
   (xa-os-s-check-scan-unroll)
   (xa-os-s-check-s2-opt-passes)
   (xa-os-s-assert-reject "direct-cycle"
-    '((def rec ((x i64)) -> i64 (return (call-leaf rec x)))) "recursive call-leaf cycle")
+    '((def rec ((x i64)) -> i64 (return (call-leaf rec x)))) "cyclic call-leaf graph")
   (xa-os-s-assert-reject "mutual-cycle"
     '((def fa ((x i64)) -> i64 (return (call-leaf fb x)))
-      (def fb ((x i64)) -> i64 (return (call-leaf fa x)))) "recursive call-leaf cycle")
+      (def fb ((x i64)) -> i64 (return (call-leaf fa x)))) "cyclic call-leaf graph")
   (xa-os-s-assert-reject "ro-to-mut"
     '((def mutf ((s (slice u8 mut))) -> i64 (return (len s)))
       (def caller ((s (slice u8))) -> i64 (return (call-leaf mutf s))))

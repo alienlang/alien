@@ -319,7 +319,7 @@
           "(def f ((a (slice u8)) (b (slice u8)) (c (slice u8)) (d (slice u8)) (e (slice u8)) (f (slice u8)) (g (slice u8)) (h (slice u8)) (k i64)) -> i64 (return k))"
           "exceeds 16" "exceeds 16")
     (list "recursive call-leaf cycle" "x86-64-none" nil t
-          "(def f ((x i64)) -> i64 (return (call-leaf f x)))" "cycle" "cycle")
+          "(def f ((x i64)) -> i64 (return (call-leaf f x)))" "cyclic call-leaf graph" "cycle")
     (list "same mut slice aliased in call-leaf" "x86-64-none" nil t
           "(def g ((a (slice u8 mut)) (b (slice u8 mut))) -> i64 (put! a 0 1) (put! b 0 2) (return 0))\n(def f ((s (slice u8 mut))) -> i64 (return (call-leaf g s s)))"
           "same slice twice" "same slice twice")
