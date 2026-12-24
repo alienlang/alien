@@ -1,0 +1,501 @@
+#!/usr/bin/env alien-run
+;;; flac_checked runtime checks for bench/verify/run-mutants.aln.
+(import flac_checked :as flc)
+
+;; Marsaglia xorshift32 (full period 2^32-1, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let* ((x0 (if (fx= (fxand s 4294967295) 0) 2463534242 (fxand s 4294967295)))
+         (x1 (fxand (fxxor x0 (fxshl x0 13)) 4294967295))
+         (x2 (fxxor x1 (fxshr x1 17))))
+    (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+
+;; Splitmix-style 32-bit avalanche mixer (multipliers <= 2^25, zero 61-bit overflow).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((y0 (fxxor x (fxshr x 16)))
+         (y1 (fxand (fx* y0 11924339) 4294967295))
+         (y2 (fxxor y1 (fxshr y1 13)))
+         (y3 (fxand (fx* y2 16777619) 4294967295)))
+    (fxxor y3 (fxshr y3 16))))
+
+;; High-entropy uniform byte in [0..255] taken from upper bits of mixed state.
+(def- rng-byte ((s i64)) -> i64
+  (fxand (fxshr (rng-mix s) 16) 255))
+
+;; High-entropy uniform integer in [0..bound-1] taken from upper bits of mixed state.
+(def- rng-range ((s i64) (bound i64)) -> i64
+  (fxmod (fxshr (rng-mix s) 8) bound))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Advance PRNG state by k draws cleanly past byte-fill loops.
+(def- rng-advance ((s i64) (k i64)) -> i64
+  (if (fx<= k 0) s (rng-advance (rng-next s) (fx- k 1))))
+
+;; Fill k random bytes at b[o..o+k) from PRNG state s.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (rng-byte s1)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- copy-u8 ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    (copy-u8 (u8-vec-set dst dp (u8-vec-ref src sp)) (fx+ dp 1) src (fx+ sp 1) (fx- k 1))))
+
+(def- w-be16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand (fxshr v 8) 255)) (fx+ o 1) (fxand v 255)))
+
+(def- w-be24 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (w-be16 b o (fxshr v 8)) (fx+ o 2) (fxand v 255)))
+
+(def- w-be32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (w-be16 (w-be16 b o (fxshr v 16)) (fx+ o 2) (fxand v 65535)))
+
+(def- w-le32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255))
+      (fx+ o 2) (fxand (fxshr v 16) 255))
+    (fx+ o 3) (fxand (fxshr v 24) 255)))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+;; Independent bit-by-bit MSB-first RFC 9639 CRC-8 (poly 0x07) reference oracle.
+(def- ref-crc8-bits ((c i64) (k i64)) -> i64
+  (if (fx<= k 0)
+    c
+    (let* ((hi (fxand c 128))
+           (sh (fxand (fxshl c 1) 255))
+           (nc (if (not (fx= hi 0)) (fxxor sh 7) sh)))
+      (ref-crc8-bits nc (fx- k 1)))))
+
+(def- ref-crc8-loop ((buf &u8-vec) (i i64) (end i64) (c i64)) -> i64
+  (if (fx>= i end)
+    c
+    (ref-crc8-loop buf (fx+ i 1) end (ref-crc8-bits (fxxor c (u8-vec-ref buf i)) 8))))
+
+(def- ref-crc8 ((buf &u8-vec) (pos i64) (n i64)) -> i64
+  (if (or (fx< pos 0) (fx< n 0) (fx> (fx+ pos n) (u8-vec-len buf)))
+    -1
+    (ref-crc8-loop buf pos (fx+ pos n) 0)))
+
+;; Independent bit-by-bit MSB-first RFC 9639 CRC-16 (poly 0x8005) reference oracle.
+(def- ref-crc16-bits ((c i64) (k i64)) -> i64
+  (if (fx<= k 0)
+    c
+    (let* ((hi (fxand c 32768))
+           (sh (fxand (fxshl c 1) 65535))
+           (nc (if (not (fx= hi 0)) (fxxor sh 32773) sh)))
+      (ref-crc16-bits nc (fx- k 1)))))
+
+(def- ref-crc16-loop ((buf &u8-vec) (i i64) (end i64) (c i64)) -> i64
+  (if (fx>= i end)
+    c
+    (ref-crc16-loop buf (fx+ i 1) end (ref-crc16-bits (fxxor c (fxshl (u8-vec-ref buf i) 8)) 8))))
+
+(def- ref-crc16 ((buf &u8-vec) (pos i64) (n i64)) -> i64
+  (if (or (fx< pos 0) (fx< n 0) (fx> (fx+ pos n) (u8-vec-len buf)))
+    -1
+    (ref-crc16-loop buf pos (fx+ pos n) 0)))
+
+;; Fuzz Suite 1: differential CRC-8 (0x07) & CRC-16 (0x8005) over random slices + OOB spans.
+(def- fuzz-crc-loop ((rem i64) (s i64) (buf !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (oob (fx= (rng-range s1 16) 0))
+           (pos (if oob (if (fx= (rng-range s2 2) 0) -1 24) (rng-range s3 8)))
+           (n (if oob (fx+ 17 (rng-range s4 16)) (rng-range s4 25)))
+           ((b1 !u8-vec) (if oob buf (fill-rand-u8 buf pos n s4)))
+           (s5 (if oob (rng-next s4) (rng-advance s4 (fx+ n 1))))
+           (got8 (flc/flac-crc8 b1 pos n))
+           (exp8 (ref-crc8 b1 pos n))
+           (got16 (flc/flac-crc16 b1 pos n))
+           (exp16 (ref-crc16 b1 pos n)))
+      (if (and (fx= got8 exp8) (fx= got16 exp16))
+        (fuzz-crc-loop (fx- rem 1) s5 b1)
+        (values 1 s5)))))
+
+;; Fuzz Suite 2: flac-encode-silent-into -> flac-validate-into round-trips into 0xAA buffers at wp=0..15.
+(def- fuzz-enc-rt-loop ((rem i64) (s i64) (dst !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (mode (rng-range s1 10))
+           (rate (fx+ 1 (rng-range s2 192000)))
+           (ch (fx+ 1 (rng-range s3 8)))
+           (bps (fx+ 4 (rng-range s4 29)))
+           (bs (fx+ 16 (rng-range s5 65520)))
+           (wp (rng-range s6 16)))
+      (cond
+        ((fx= mode 0)
+         ;; Undersized dst returns -12 from check and leaves 0xAA completely untouched
+         (let* ((sz (flc/flac-encode-silent-size rate ch bps bs))
+                ((d0 !u8-vec) (fill-u8 dst 0 112 170))
+                (bad-wp (fx- 112 (fx- sz 1)))
+                (chk (flc/flac-encode-silent-check rate ch bps bs 112 bad-wp))
+                ((d1 !u8-vec) (flc/flac-encode-silent-into rate ch bps bs d0 bad-wp)))
+           (if (and (fx= chk -12) (all-u8-eq? d1 0 112 170))
+             (fuzz-enc-rt-loop (fx- rem 1) (rng-next s6) d1 meta)
+             (values 2 s6))))
+        ((fx= mode 1)
+         ;; Invalid param returns -1 from size/check and leaves 0xAA completely untouched
+         (let* ((s7 (rng-next s6))
+                (which (rng-range s7 4))
+                (r0 (if (fx= which 0) 0 rate))
+                (c0 (if (fx= which 1) 9 ch))
+                (b0 (if (fx= which 2) 3 bps))
+                (k0 (if (fx= which 3) 15 bs))
+                ((d0 !u8-vec) (fill-u8 dst 0 112 170))
+                (chk (flc/flac-encode-silent-check r0 c0 b0 k0 112 wp))
+                ((d1 !u8-vec) (flc/flac-encode-silent-into r0 c0 b0 k0 d0 wp)))
+           (if (and (fx= chk -1) (all-u8-eq? d1 0 112 170))
+             (fuzz-enc-rt-loop (fx- rem 1) (rng-next s7) d1 meta)
+             (values 3 s7))))
+        (t
+         ;; Full encode -> validate round-trip with 0xAA prefix/suffix canary & exact 10-slot check
+         (let* ((sz (flc/flac-encode-silent-size rate ch bps bs))
+                ((d0 !u8-vec) (fill-u8 dst 0 112 170))
+                ((d1 !u8-vec) (flc/flac-encode-silent-into rate ch bps bs d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                ((m1 !i64-vec) (flc/flac-validate-into d1 wp (fx+ wp sz) 1 16 1048575 8 65535 1000000 16 1024 m0))
+                (ok (and (fx= (flc/flac-meta-rc m1) (fx+ wp 50))
+                         (fx= (i64-vec-ref m1 1) rate)
+                         (fx= (i64-vec-ref m1 2) ch)
+                         (fx= (i64-vec-ref m1 3) bps)
+                         (fx= (i64-vec-ref m1 4) bs)
+                         (fx= (i64-vec-ref m1 5) bs)
+                         (fx= (i64-vec-ref m1 6) bs)
+                         (fx= (i64-vec-ref m1 7) 1)
+                         (fx= (i64-vec-ref m1 8) (fx+ wp 42))
+                         (fx= (i64-vec-ref m1 9) 257)
+                         (flc/flac-valid? d1 wp (fx+ wp sz) 1 16 1048575 8 65535 1000000 16 1024)
+                         (all-u8-eq? d1 0 wp 170)
+                         (all-u8-eq? d1 (fx+ wp sz) 112 170))))
+           (if ok
+             (fuzz-enc-rt-loop (fx- rem 1) (rng-next s6) d1 m1)
+             (values 4 s6))))))))
+
+;; Helper: write valid 42-byte "fLaC" + STREAMINFO at b[0..42) with given is-last flag.
+(def- write-si-base ((b !u8-vec) (is-last bool) (rate i64) (ch i64) (bps i64)
+                    (minb i64) (maxb i64) (total i64)) -> !u8-vec
+  (let* ((w (fxor (fxor (fxshl rate 12) (fxshl (fx- ch 1) 9))
+                  (fxor (fxshl (fx- bps 1) 4) (fxand (fxshr total 32) 15))))
+         ((b0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 102) 1 76) 2 97) 3 67))
+         ((b1 !u8-vec) (w-be24 (u8-vec-set b0 4 (if is-last 128 0)) 5 34))
+         ((b2 !u8-vec) (w-be16 (w-be16 b1 8 minb) 10 maxb))
+         ((b3 !u8-vec) (w-be24 (w-be24 b2 12 0) 15 0)))
+    (fill-u8 (w-be32 (w-be32 b3 18 w) 22 (fxand total 4294967295)) 26 16 0)))
+
+;; Fuzz Suite 3a: metadata block chain mutations (SEEKTABLE, VORBIS_COMMENT, PICTURE, APP, CUESHEET).
+(def- fuzz-meta-blocks-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (kind (rng-range s1 6))
+           ((w0 !u8-vec) (write-si-base work nil 44100 2 16 1152 4096 8192))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 777)))
+      (cond
+        ((fx= kind 0)
+         ;; SEEKTABLE: valid 2-entry monotonic vs non-monotonic / badlen / zero frame_samples (-7)
+         (let* ((bad (rng-range s2 4))
+                (s0-val (rng-range s3 1000))
+                (s1-val (if (fx= bad 1) s0-val (fx+ s0-val (fx+ 1 (rng-range s4 1000)))))
+                (blen (if (fx= bad 2) 17 36))
+                (fs (if (fx= bad 3) 0 1024))
+                ((w1 !u8-vec) (fill-u8 (w-be24 (u8-vec-set w0 42 131) 43 blen) 46 36 0))
+                ((w2 !u8-vec) (w-be16 (w-be32 w1 50 s0-val) 62 fs))
+                ((w3 !u8-vec) (w-be16 (w-be32 w2 68 s1-val) 80 1024))
+                ((m1 !i64-vec) (flc/flac-validate-into w3 0 (fx+ 46 blen) 0 16 192000 8 65535 1000000 16 1024 m0))
+                (rc (flc/flac-meta-rc m1)))
+           (if (if (fx= bad 0) (fx= rc 82) (and (fx= rc -7) (all-i64-eq? m1 1 10 -1)))
+             (fuzz-meta-blocks-loop (fx- rem 1) (rng-next s4) w3 m1)
+             (values 5 s4))))
+        ((fx= kind 1)
+         ;; VORBIS_COMMENT: valid vs FLAG-FORBID-VORBIS / max-comments / truncated entry (-8)
+         (let* ((bad (rng-range s2 4))
+                (fl (if (fx= bad 1) 4 0))
+                (mc (if (fx= bad 2) 0 4))
+                (clen (if (fx= bad 3) 99 3))
+                ((w1 !u8-vec) (fill-u8 (w-be24 (u8-vec-set w0 42 132) 43 18) 46 18 65))
+                ((w2 !u8-vec) (w-le32 (w-le32 (w-le32 w1 46 3) 53 1) 57 clen))
+                ((m1 !i64-vec) (flc/flac-validate-into w2 0 64 fl 16 192000 8 65535 1000000 mc 1024 m0))
+                (rc (flc/flac-meta-rc m1)))
+           (if (if (fx= bad 0) (fx= rc 64) (and (fx= rc -8) (all-i64-eq? m1 1 10 -1)))
+             (fuzz-meta-blocks-loop (fx- rem 1) (rng-next s4) w2 m1)
+             (values 6 s4))))
+        ((fx= kind 2)
+         ;; PICTURE: valid vs ptype>20 / FLAG-FORBID-PICTURE / datalen>max-pic (-9)
+         (let* ((bad (rng-range s2 4))
+                (fl (if (fx= bad 1) 8 0))
+                (pt (if (fx= bad 2) (fx+ 21 (rng-range s3 10)) (rng-range s3 21)))
+                (mp (if (fx= bad 3) 3 64))
+                ((w1 !u8-vec) (fill-u8 (w-be24 (u8-vec-set w0 42 134) 43 36) 46 36 0))
+                ((w2 !u8-vec) (w-be32 (w-be32 (w-be32 w1 46 pt) 50 0) 74 4))
+                ((m1 !i64-vec) (flc/flac-validate-into w2 0 82 fl 16 192000 8 65535 1000000 16 mp m0))
+                (rc (flc/flac-meta-rc m1)))
+           (if (if (fx= bad 0) (fx= rc 82) (and (fx= rc -9) (all-i64-eq? m1 1 10 -1)))
+             (fuzz-meta-blocks-loop (fx- rem 1) (rng-next s4) w2 m1)
+             (values 7 s4))))
+        ((fx= kind 3)
+         ;; APPLICATION (<4 -> -11, >=4 -> ok) & CUESHEET (<396 or 0 tracks -> -11, 432+1 track -> ok)
+         (let* ((is-cue (fx= (rng-range s2 2) 1))
+                (bad (fx= (rng-range s3 2) 1))
+                (ty (if is-cue 133 130))
+                (blen
+                  (cond
+                    (is-cue (if bad (if (fx= (rng-range s4 2) 0) 395 396) 432))
+                    (bad (rng-range s4 4))
+                    (t (fx+ 4 (rng-range s4 8)))))
+                ((w1 !u8-vec) (fill-u8 (w-be24 (u8-vec-set w0 42 ty) 43 blen) 46 blen 0))
+                ((w2 !u8-vec) (if (and is-cue (not bad)) (u8-vec-set w1 441 1) w1))
+                ((m1 !i64-vec) (flc/flac-validate-into w2 0 (fx+ 46 blen) 0 16 192000 8 65535 1000000 16 1024 m0))
+                (rc (flc/flac-meta-rc m1)))
+           (if (if bad (and (fx= rc -11) (all-i64-eq? m1 1 10 -1)) (fx= rc (fx+ 46 blen)))
+             (fuzz-meta-blocks-loop (fx- rem 1) (rng-next s4) w2 m1)
+             (values 8 s4))))
+        ((fx= kind 4)
+         ;; Type 127 (-5 even with flag 16), reserved 7..126 (-5 without flag 16, ok with flag 16), dup SI (-3)
+         (let* ((sub (rng-range s2 3))
+                (ty (cond ((fx= sub 0) 0) ((fx= sub 1) 127) (t (fx+ 7 (rng-range s3 120)))))
+                (fl (if (fx= (rng-range s4 2) 1) 16 0))
+                ((w1 !u8-vec) (fill-u8 (w-be24 (u8-vec-set w0 42 (fxor 128 ty)) 43 4) 46 4 0))
+                ((m1 !i64-vec) (flc/flac-validate-into w1 0 50 fl 16 192000 8 65535 1000000 16 1024 m0))
+                (rc (flc/flac-meta-rc m1))
+                (exp (cond ((fx= sub 0) -3) ((fx= sub 1) -5) ((fx= fl 16) 50) (t -5))))
+           (if (and (fx= rc exp) (or (fx>= exp 0) (all-i64-eq? m1 1 10 -1)))
+             (fuzz-meta-blocks-loop (fx- rem 1) (rng-next s4) w1 m1)
+             (values 9 s4))))
+        (t
+         ;; Metadata block storm (-6 when max-meta-blocks=1 and 2nd block present) vs accepted when max=2
+         (let* ((mb (fx+ 1 (rng-range s2 2)))
+                ((w1 !u8-vec) (fill-u8 (w-be24 (u8-vec-set w0 42 129) 43 4) 46 4 0))
+                ((m1 !i64-vec) (flc/flac-validate-into w1 0 50 0 mb 192000 8 65535 1000000 16 1024 m0))
+                (rc (flc/flac-meta-rc m1)))
+           (if (if (fx= mb 1) (and (fx= rc -6) (all-i64-eq? m1 1 10 -1)) (fx= rc 50))
+             (fuzz-meta-blocks-loop (fx- rem 1) (rng-next s4) w1 m1)
+             (values 10 s4))))))))
+
+;; Fuzz Suite 4a: valid audio frame headers (incl. 32-bit bp_code=7), corrupt CRC-8, bad sync/reserved & non-zero/illegal first frame numbers.
+(def- fuzz-frame-hdr-a-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (s7 (rng-next s6))
+           (s8 (rng-next s7))
+           (kind (rng-range s1 4))
+           (ch (fx+ 1 (rng-range s2 8)))
+           ((w0 !u8-vec) (write-si-base work t 44100 ch 16 1152 65535 8192))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 888)))
+      (cond
+        ((fx= kind 0)
+         ;; Valid first frame: bs-code (1..15), rt-code (0..14), bp-code in {0,1,2,4,5,6,7}, strat (0..1), coded_num=0 + exact CRC-8
+         (let* ((strat (rng-range s3 2))
+                (bs-c (fx+ 1 (rng-range s4 15)))
+                (rt-c (rng-range s5 15))
+                (bp-idx (rng-range s6 7))
+                (bp-c (if (fx>= bp-idx 3) (fx+ bp-idx 1) bp-idx))
+                (b2 (fxor (fxshl bs-c 4) rt-c))
+                (b3 (fxor (fxshl (fx- ch 1) 4) (fxshl bp-c 1)))
+                ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 42 255) 43 (fxor 248 strat)) 44 b2) 45 b3))
+                ((w2 !u8-vec) (u8-vec-set w1 46 0))
+                (q0 47)
+                (nb (cond ((fx= bs-c 6) 1) ((fx= bs-c 7) 2) (t 0)))
+                (nr (cond ((fx= rt-c 12) 1) ((or (fx= rt-c 13) (fx= rt-c 14)) 2) (t 0)))
+                (crcp (fx+ (fx+ q0 nb) nr))
+                ((w3 !u8-vec) (fill-u8 w2 q0 (fx+ nb nr) 1))
+                (c8 (ref-crc8 w3 42 (fx- crcp 42)))
+                ((w4 !u8-vec) (u8-vec-set w3 crcp c8))
+                ((m1 !i64-vec) (flc/flac-validate-into w4 0 (fx+ crcp 1) 1 16 192000 8 65535 1000000 16 1024 m0)))
+           (if (and (fx= (flc/flac-meta-rc m1) (fx+ crcp 1)) (fx= (i64-vec-ref m1 9) 257))
+             (fuzz-frame-hdr-a-loop (fx- rem 1) (rng-next s8) w4 m1)
+             (values 11 s8))))
+        ((fx= kind 1)
+         ;; Corrupt CRC-8 byte -> -10 + dirty meta cleared
+         (let* (((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 42 255) 43 248) 44 192) 45 (fxshl (fx- ch 1) 4)))
+                ((w2 !u8-vec) (u8-vec-set w1 46 0))
+                (c8 (ref-crc8 w2 42 5))
+                ((w3 !u8-vec) (u8-vec-set w2 47 (fxxor c8 (fx+ 1 (rng-range s3 255)))))
+                ((m1 !i64-vec) (flc/flac-validate-into w3 0 48 1 16 192000 8 65535 1000000 16 1024 m0)))
+           (if (and (fx= (flc/flac-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))
+             (fuzz-frame-hdr-a-loop (fx- rem 1) (rng-next s8) w3 m1)
+             (values 12 s8))))
+        ((fx= kind 2)
+         ;; Bad sync / reserved bs=0 / rt=15 / ch>=11 / bp=3 / res-bit=1 -> -10
+         (let* ((sub (rng-range s3 6))
+                (b0 (if (fx= sub 0) (rng-range s4 255) 255))
+                (b2 (cond ((fx= sub 1) 1) ((fx= sub 2) 31) (t 192)))
+                (b3 (cond ((fx= sub 3) 176) ((fx= sub 4) 6) ((fx= sub 5) 1) (t (fxshl (fx- ch 1) 4))))
+                ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 42 b0) 43 248) 44 b2) 45 b3))
+                ((w2 !u8-vec) (u8-vec-set w1 46 0))
+                ((w3 !u8-vec) (u8-vec-set w2 47 (ref-crc8 w2 42 5)))
+                ((m1 !i64-vec) (flc/flac-validate-into w3 0 48 0 16 192000 8 65535 1000000 16 1024 m0)))
+           (if (and (fx= (flc/flac-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))
+             (fuzz-frame-hdr-a-loop (fx- rem 1) (rng-next s8) w3 m1)
+             (values 13 s8))))
+        (t
+         ;; Non-zero (1B/2B with independent fresh PRNG draws s6/s7/s8) or illegal UTF-8 first frame number -> -10
+         (let* ((sub (rng-range s3 4))
+                (use2 (fx= (rng-range s6 2) 1))
+                ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 42 255) 43 248) 44 192) 45 (fxshl (fx- ch 1) 4)))
+                ((w2 !u8-vec)
+                 (cond
+                   ((fx= sub 0)
+                    (if use2
+                      (u8-vec-set (u8-vec-set w1 46 (fx+ 194 (rng-range s7 30))) 47 (fx+ 128 (rng-range s8 64)))
+                      (u8-vec-set w1 46 (fx+ 1 (rng-range s7 127)))))
+                   ((fx= sub 1) (u8-vec-set w1 46 (fx+ 128 (rng-range s4 64))))
+                   ((fx= sub 2) (u8-vec-set w1 46 255))
+                   (t (fill-u8 (u8-vec-set w1 46 254) 47 6 191))))
+                ((m1 !i64-vec) (flc/flac-validate-into w2 0 56 0 16 192000 8 65535 1000000 16 1024 m0)))
+           (if (and (fx= (flc/flac-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))
+             (fuzz-frame-hdr-a-loop (fx- rem 1) (rng-next s8) w2 m1)
+             (values 14 s8))))))))
+
+;; Fuzz Suite 4b: FLAG-METADATA-ONLY / FLAG-REQUIRE-FRAME policy, bs7=0xFFFF & channel mismatch.
+(def- fuzz-frame-hdr-b-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (kind (rng-range s1 3))
+           (ch (fx+ 1 (rng-range s2 8)))
+           ((w0 !u8-vec) (write-si-base work t 44100 ch 16 1152 4096 8192))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 888)))
+      (cond
+        ((fx= kind 0)
+         ;; FLAG-METADATA-ONLY (2) rejects trailing frame bytes (-11), FLAG-REQUIRE-FRAME (1) rejects missing frame (-10)
+         (let* (((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 42 255) 43 248) 44 192) 45 (fxshl (fx- ch 1) 4)))
+                ((w2 !u8-vec) (u8-vec-set w1 46 0))
+                ((w3 !u8-vec) (u8-vec-set w2 47 (ref-crc8 w2 42 5)))
+                ((m1 !i64-vec) (flc/flac-validate-into w3 0 48 2 16 192000 8 65535 1000000 16 1024 m0))
+                (r1 (flc/flac-meta-rc m1))
+                ((m2 !i64-vec) (flc/flac-validate-into w3 0 42 1 16 192000 8 65535 1000000 16 1024 m1)))
+           (if (and (fx= r1 -11) (fx= (flc/flac-meta-rc m2) -10) (all-i64-eq? m2 1 10 -1))
+             (fuzz-frame-hdr-b-loop (fx- rem 1) (rng-next s2) w3 m2)
+             (values 15 s2))))
+        ((fx= kind 1)
+         ;; bs-code=7 with forbidden 0xFFFF extended blocksize -> -10
+         (let* (((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 42 255) 43 248) 44 112) 45 (fxshl (fx- ch 1) 4)))
+                ((w2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set w1 46 0) 47 255) 48 255))
+                ((w3 !u8-vec) (u8-vec-set w2 49 (ref-crc8 w2 42 7)))
+                ((m1 !i64-vec) (flc/flac-validate-into w3 0 50 0 16 192000 8 65535 1000000 16 1024 m0)))
+           (if (and (fx= (flc/flac-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))
+             (fuzz-frame-hdr-b-loop (fx- rem 1) (rng-next s2) w3 m1)
+             (values 16 s2))))
+        (t
+         ;; Channel count mismatch between frame header and STREAMINFO -> -10
+         (let* ((bad-ch (if (fx= ch 1) 2 1))
+                ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set w0 42 255) 43 248) 44 192) 45 (fxshl (fx- bad-ch 1) 4)))
+                ((w2 !u8-vec) (u8-vec-set w1 46 0))
+                ((w3 !u8-vec) (u8-vec-set w2 47 (ref-crc8 w2 42 5)))
+                ((m1 !i64-vec) (flc/flac-validate-into w3 0 48 0 16 192000 8 65535 1000000 16 1024 m0)))
+           (if (and (fx= (flc/flac-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))
+             (fuzz-frame-hdr-b-loop (fx- rem 1) (rng-next s2) w3 m1)
+             (values 17 s2))))))))
+
+;; Fuzz Suite 4 wrapper: runs 50/50 split of frame header A and B loops.
+(def- fuzz-frame-hdr-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (let* ((half (fx/ rem 2))
+         (rest (fx- rem half)))
+    (bind ((e1 i64) (s1 i64)) (fuzz-frame-hdr-a-loop half s work meta)
+      (if (not (fx= e1 0))
+        (values e1 s1)
+        (fuzz-frame-hdr-b-loop rest s1 (u8-vec-make 64 0) (flc/flac-meta-new))))))
+
+;; Fuzz Suite 5: flac-flags-valid?, flac-has-magic?, 0..9-slot short meta clearing & cap monotonicity.
+(def- fuzz-props-loop ((rem i64) (s i64) (work !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (fl (fx- (rng-range s1 96) 32))
+           (exp-fl (and (fx>= fl 0) (fx<= fl 31) (not (fx= (fxand fl 3) 3))))
+           (rate (fx+ 1 (rng-range s2 192000)))
+           (ch (fx+ 1 (rng-range s3 8)))
+           (bs (fx+ 16 (rng-range s4 8192)))
+           (short-n (rng-range s5 10))
+           ((w0 !u8-vec) (write-si-base work t rate ch 16 bs bs 4096))
+           ;; Cap monotonicity: lo-cap <= hi-cap => valid(lo) implies valid(hi)
+           (cap-lo (fx+ 1 (rng-range s6 192000)))
+           (cap-hi (if (fx< cap-lo 192000) (fx+ cap-lo (rng-range (rng-next s6) (fx- 192001 cap-lo))) 192000))
+           (ok-lo (flc/flac-valid? w0 0 42 0 16 cap-lo 8 65535 1000000 16 1024))
+           (ok-hi (flc/flac-valid? w0 0 42 0 16 cap-hi 8 65535 1000000 16 1024))
+           ((sm !i64-vec) (flc/flac-validate-into w0 0 42 0 16 192000 8 65535 1000000 16 1024 (i64-vec-make short-n 555))))
+      (if (and (equal (flc/flac-flags-valid? fl) exp-fl)
+               (flc/flac-has-magic? w0 0 42)
+               (or (not ok-lo) ok-hi)
+               (fx= (flc/flac-meta-rc sm) -1)
+               (all-i64-eq? sm 0 short-n -1))
+        (fuzz-props-loop (fx- rem 1) (rng-next (rng-next s6)) w0)
+        (values 18 s6)))))
+
+;; Run all 5 decorrelated fuzz suites totaling `total-iters` iterations and report 0 violations.
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 4))))
+    (bind ((e1 i64) (s1 i64)) (fuzz-crc-loop per 2463534242 (u8-vec-make 40 0))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] flac fuzz suite 1 (crc8/crc16) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64))
+          (fuzz-enc-rt-loop per s1 (u8-vec-make 112 170) (flc/flac-meta-new))
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] flac fuzz suite 2 (encode-rt) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64))
+              (fuzz-meta-blocks-loop per s2 (u8-vec-make 512 0) (flc/flac-meta-new))
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] flac fuzz suite 3 (meta-blocks) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64))
+                  (fuzz-frame-hdr-loop per s3 (u8-vec-make 64 0) (flc/flac-meta-new))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] flac fuzz suite 4 (frame-hdr) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (s5 i64))
+                      (fuzz-props-loop rem-last s4 (u8-vec-make 48 0))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] flac fuzz suite 5 (props/caps) violation code=" (str e5))) 1)
+                        (progn
+                          (if (not json-p)
+                            (print (cat "[PASS] flac decorrelated fuzzer: " (str total-iters)
+                                        " iterations, 0 violations (seed_out=" (str s5) ")"))
+                            0)
+                          0)))))))))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))

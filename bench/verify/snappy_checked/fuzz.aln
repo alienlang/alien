@@ -1,0 +1,496 @@
+#!/usr/bin/env alien-run
+;;; snappy_checked runtime checks for bench/verify/run-mutants.aln.
+(import snappy_checked :as sn)
+
+;; xorshift32 state advance (strictly unsigned 32-bit inside 61-bit fixnums, period 2^32 - 1).
+(def- rng-step ((st i64)) -> i64
+  (let* ((x (if (fx= st 0) 2463534242 st))
+         (x1 (fxxor x (fxand (fxshl x 13) 4294967295)))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxxor x2 (fxand (fxshl x2 5) 4294967295))))
+    (if (fx= x3 0) 2463534242 x3)))
+
+;; Full-avalanche 32-bit splitmix bijection (multiplier 0x45d9f3b = 73244475 < 2^27, 61-bit safe).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Advance PRNG state k steps to decorrelate past variable-length byte-fill loops.
+(def- rng-advance ((st i64) (k i64)) -> i64
+  (if (fx<= k 0) st (rng-advance (rng-step st) (fx- k 1))))
+
+;; Set coverage bit idx in i64 bitmask cov.
+(def- cov-set ((cov i64) (bit i64)) -> i64
+  (fxor cov (fxshl 1 bit)))
+
+;; Exact popcount over non-negative i64 coverage bitmask.
+(def- popcount-loop ((x i64) (acc i64)) -> i64
+  (if (fx<= x 0) acc (popcount-loop (fxshr x 1) (fx+ acc (fxand x 1)))))
+
+(def- popcount ((x i64)) -> i64
+  (popcount-loop x 0))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (st i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-step st)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- w-le24 ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set b p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255))
+              (fx+ p 2) (fxand (fxshr v 16) 255)))
+
+(def- w-le32 ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b p (fxand v 255))
+                                      (fx+ p 1) (fxand (fxshr v 8) 255))
+                          (fx+ p 2) (fxand (fxshr v 16) 255))
+              (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+;; Write 10-byte Snappy Framing Stream Identifier `0xFF 0x06 0x00 0x00 "sNaPpY"` at b[p..p+10).
+(def- w-stream-id ((b !u8-vec) (p i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set
+          (u8-vec-set
+            (u8-vec-set
+              (u8-vec-set
+                (u8-vec-set (u8-vec-set (u8-vec-set b p 255) (fx+ p 1) 6) (fx+ p 2) 0)
+                (fx+ p 3) 0)
+              (fx+ p 4) 115)
+            (fx+ p 5) 78)
+          (fx+ p 6) 97)
+        (fx+ p 7) 80)
+      (fx+ p 8) 112)
+    (fx+ p 9) 89))
+
+;; Reference bit-by-bit reflected CRC-32C Castagnoli (0x82F63B78 = 2197175160).
+(def- crc32c-ref-bits ((c i64) (bits i64)) -> i64
+  (if (fx<= bits 0)
+    c
+    (let* ((lo (fxand c 1))
+           (sh (fxshr c 1))
+           (nx (if (fx= lo 1) (fxxor sh 2197175160) sh)))
+      (crc32c-ref-bits nx (fx- bits 1)))))
+
+(def- crc32c-ref-loop ((b &u8-vec) (i i64) (end i64) (c i64)) -> i64
+  (if (fx>= i end)
+    (fxxor c 4294967295)
+    (crc32c-ref-loop b (fx+ i 1) end (crc32c-ref-bits (fxxor c (u8-vec-ref b i)) 8))))
+
+(def- crc32c-byte ((pay i64)) -> i64
+  (fxxor (crc32c-ref-bits (fxxor 4294967295 pay) 8) 4294967295))
+
+;; Suite 1 (bits 0..4): short 0..9-slot meta clearing, MAX_FIXNUM caps, bad args (-1), magic (-2), flags/err-msg.
+(def- fuzz-suite1-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov i64))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (mode (fxmod (rng-mix s1) 5))
+           (sk (fxmod (rng-mix s2) 10))
+           (pos (fxmod (rng-mix s3) 5)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s4 (rng-step s3))
+                (raw? (fx= (fxand (rng-mix s4) 1) 0))
+                ((sm0 !i64-vec) (i64-vec-make sk 888))
+                ((sm1 !i64-vec) (if raw?
+                                  (sn/snappy-validate-raw-into buf 0 1 1024 sm0)
+                                  (sn/snappy-validate-frame-into buf 0 10 0 1024 8 sm0))))
+           (if (and (fx= (i64-vec-len sm1) sk) (fx= (sn/snappy-meta-rc sm1) -1) (all-i64-eq? sm1 0 sk -1))
+             (fuzz-suite1-loop (fx- rem 1) s4 buf meta (cov-set cov 0))
+             (values 101 s4 cov))))
+        ((fx= mode 1)
+         (let* ((s4 (rng-step s3))
+                (raw? (fx= (fxand (rng-mix s4) 1) 0))
+                ((b0 !u8-vec) (if raw? (u8-vec-set buf pos 0) (w-stream-id buf pos)))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                ((m1 !i64-vec) (if raw?
+                                 (sn/snappy-validate-raw-into b0 pos (fx+ pos 1) 1152921504606846975 m0)
+                                 (sn/snappy-validate-frame-into b0 pos (fx+ pos 10) 0 1152921504606846975 1000000 m0)))
+                (exp (if raw? (fx+ pos 1) (fx+ pos 10))))
+           (if (and (fx= (sn/snappy-meta-rc m1) exp)
+                    (or raw? (sn/snappy-has-frame-magic? b0 pos (fx+ pos 10))))
+             (fuzz-suite1-loop (fx- rem 1) s4 b0 m1 (cov-set cov 1))
+             (values 102 s4 cov))))
+        ((fx= mode 2)
+         (let* ((s4 (rng-step s3))
+                (which (fxmod (rng-mix s4) 6))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+                ((m1 !i64-vec)
+                 (case which
+                   (0 (sn/snappy-validate-raw-into buf -1 1 100 m0))
+                   (1 (sn/snappy-validate-raw-into buf 0 1 -1 m0))
+                   (2 (sn/snappy-validate-frame-into buf 0 10 16 100 8 m0))
+                   (3 (sn/snappy-validate-frame-into buf 0 10 0 -1 8 m0))
+                   (4 (sn/snappy-validate-frame-into buf 0 10 0 100 0 m0))
+                   (else (sn/snappy-validate-frame-into buf 0 10 0 100 1000001 m0)))))
+           (if (and (fx= (sn/snappy-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite1-loop (fx- rem 1) s4 buf m1 (cov-set cov 2))
+             (values 103 s4 cov))))
+        ((fx= mode 3)
+         (let* ((s4 (rng-step s3))
+                (idx (fxmod (rng-mix s4) 10))
+                ((b0 !u8-vec) (w-stream-id buf pos))
+                ((b1 !u8-vec) (u8-vec-set b0 (fx+ pos idx) (fxxor (u8-vec-ref b0 (fx+ pos idx)) 1)))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (sn/snappy-validate-frame-into b1 pos (fx+ pos 10) 0 100 8 m0)))
+           (if (and (not (sn/snappy-has-frame-magic? b1 pos (fx+ pos 10)))
+                    (fx= (sn/snappy-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite1-loop (fx- rem 1) s4 b1 m1 (cov-set cov 3))
+             (values 104 s4 cov))))
+        (t
+         (let* ((s4 (rng-step s3))
+                (s5 (rng-step s4))
+                (fl (fx- (fxmod (rng-mix s4) 22) 3))
+                (ec (fx- (fxmod (rng-mix s5) 14) 12))
+                (ok-fl (if (sn/snappy-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 15)) (or (fx< fl 0) (fx> fl 15)))))
+           (if (and ok-fl (fx> (len (sn/snappy-err-msg ec)) 0))
+             (fuzz-suite1-loop (fx- rem 1) s5 buf meta (cov-set cov 4))
+             (values 105 s5 cov))))))))
+
+;; Build a valid raw Snappy block at b[0..end) with 4B literal + 1/2/4-byte copy (ck in 1..3).
+(def- w-raw-valid ((b !u8-vec) (ck i64) (off i64)) -> !u8-vec
+  (let (((b0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 8) 1 12) 2 65) 3 66) 4 67) 5 68)))
+    (cond
+      ((fx= ck 1) (u8-vec-set (u8-vec-set b0 6 1) 7 off))
+      ((fx= ck 2) (u8-vec-set (u8-vec-set (u8-vec-set b0 6 14) 7 off) 8 0))
+      (t (w-le32 (u8-vec-set b0 6 15) 7 off)))))
+
+;; Build a valid raw Snappy block with extended literal tag `c = 59 + w` (`w in 1..4`,
+;; tag = `240, 244, 248, 252`), length = `1` (encoded as `0` in `w` LE bytes), payload = `pay`.
+;; Total length = `3 + w` bytes: `[varint=1, tag, 0..0 (w bytes), pay]`.
+(def- w-raw-ext-lit ((b !u8-vec) (w i64) (pay i64)) -> !u8-vec
+  (let* ((tag (fxshl (fx+ 59 w) 2))
+         ((b0 !u8-vec) (u8-vec-set (u8-vec-set b 0 1) 1 tag))
+         ((b1 !u8-vec) (fill-u8 b0 2 (fx+ 2 w) 0)))
+    (u8-vec-set b1 (fx+ 2 w) pay)))
+
+;; Suite 2 (bits 5..16): raw Snappy blocks (copy1/2/4, valid ext lit 60..63, -4, -5, -6, -7).
+(def- fuzz-suite2-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (mode (fxmod (rng-mix s1) 7))
+           (ck (fx+ 1 (fxmod (rng-mix s2) 3)))
+           (end
+             (cond
+               ((fx= ck 1) 8)
+               ((fx= ck 2) 9)
+               (t 11))))
+      (cond
+        ((fx= mode 0)
+         (let* ((s3 (rng-step s2))
+                (off (fx+ 1 (fxmod (rng-mix s3) 4)))
+                ((b0 !u8-vec) (w-raw-valid buf ck off))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 444))
+                ((m1 !i64-vec) (sn/snappy-validate-raw-into b0 0 end 1024 m0)))
+           (if (and (fx= (sn/snappy-meta-rc m1) end) (fx= (i64-vec-ref m1 1) 0)
+                    (fx= (i64-vec-ref m1 2) 8) (fx= (i64-vec-ref m1 9) 2))
+             (fuzz-suite2-loop (fx- rem 1) s3 b0 m1 (cov-set cov (fx+ 4 ck)))
+             (values 201 s3 cov))))
+        ((fx= mode 1)
+         (let* ((s3 (rng-step s2))
+                (w (fx+ 1 (fxmod (rng-mix s2) 4)))
+                (pay (fxand (rng-mix s3) 255))
+                (el-end (fx+ 3 w))
+                ((b0 !u8-vec) (w-raw-ext-lit buf w pay))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 444))
+                ((m1 !i64-vec) (sn/snappy-validate-raw-into b0 0 el-end 1024 m0)))
+           (if (and (fx= (sn/snappy-meta-rc m1) el-end) (fx= (i64-vec-ref m1 1) 0)
+                    (fx= (i64-vec-ref m1 2) 1) (fx= (i64-vec-ref m1 9) 1))
+             (fuzz-suite2-loop (fx- rem 1) s3 b0 m1 (cov-set cov (fx+ 7 w)))
+             (values 207 s3 cov))))
+        ((fx= mode 2)
+         (let* ((s3 (rng-step s2))
+                (subm (fxmod (rng-mix s3) 3))
+                ((b0 !u8-vec) (if (fx= subm 0)
+                                (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf 0 128) 1 128) 2 128) 3 128) 4 16)
+                                (u8-vec-set buf 0 50)))
+                (vend
+                  (cond
+                    ((fx= subm 0) 5)
+                    ((fx= subm 1) 0)
+                    (t 1)))
+                (cap (if (fx= subm 2) 49 1024))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 444))
+                ((m1 !i64-vec) (sn/snappy-validate-raw-into b0 0 vend cap m0)))
+           (if (and (fx= (sn/snappy-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s3 b0 m1 (cov-set cov 12))
+             (values 202 s3 cov))))
+        ((fx= mode 3)
+         (let* ((s3 (rng-step s2))
+                (ext? (fx= (fxand (rng-mix s3) 1) 0))
+                ((b0 !u8-vec) (if ext?
+                                (u8-vec-set (u8-vec-set (u8-vec-set buf 0 10) 1 240) 2 20)
+                                (u8-vec-set (u8-vec-set (u8-vec-set buf 0 10) 1 12) 2 65)))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 444))
+                ((m1 !i64-vec) (sn/snappy-validate-raw-into b0 0 3 1024 m0)))
+           (if (and (fx= (sn/snappy-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s3 b0 m1 (cov-set cov 13))
+             (values 203 s3 cov))))
+        ((fx= mode 4)
+         (let* ((s3 (rng-step s2))
+                (bad-off (if (fx= (fxand (rng-mix s3) 1) 0) 0 5))
+                ((b0 !u8-vec) (w-raw-valid buf ck bad-off))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 444))
+                ((m1 !i64-vec) (sn/snappy-validate-raw-into b0 0 end 1024 m0)))
+           (if (and (fx= (sn/snappy-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s3 b0 m1 (cov-set cov 14))
+             (values 204 s3 cov))))
+        ((fx= mode 5)
+         (let* (((b0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf 0 5) 1 0) 2 65))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 444))
+                ((m1 !i64-vec) (sn/snappy-validate-raw-into b0 0 3 1024 m0)))
+           (if (and (fx= (sn/snappy-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s2 b0 m1 (cov-set cov 15))
+             (values 205 s2 cov))))
+        (t
+         (let* (((b0 !u8-vec) (u8-vec-set (u8-vec-set buf 0 0) 1 0))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 444))
+                ((m1 !i64-vec) (sn/snappy-validate-raw-into b0 0 2 1024 m0)))
+           (if (and (fx= (sn/snappy-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s2 b0 m1 (cov-set cov 16))
+             (values 206 s2 cov))))))))
+
+;; Suite 3 (bits 17..19): Differential CRC-32C Castagnoli + mask with rng-advance past byte-fill loops.
+(def- fuzz-suite3-loop ((rem i64) (st i64) (buf !u8-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (mode (fxmod (rng-mix s1) 6))
+           (pos (fxmod (rng-mix s2) 8))
+           (clen (fx+ 1 (fxmod (rng-mix s3) 24))))
+      (cond
+        ((fx= mode 0)
+         (let ((rc (sn/snappy-crc32c buf (fx+ pos 65) clen)))
+           (if (fx= rc -1)
+             (fuzz-suite3-loop (fx- rem 1) s3 buf (cov-set cov 17))
+             (values 301 s3 cov))))
+        ((fx= mode 1)
+         (let* ((c0 (sn/snappy-crc32c buf pos 0))
+                (m0 (sn/snappy-mask-crc32c c0)))
+           (if (and (fx= c0 0) (fx= m0 2726488792))
+             (fuzz-suite3-loop (fx- rem 1) s3 buf (cov-set cov 18))
+             (values 302 s3 cov))))
+        (t
+         (let* (((b0 !u8-vec) (fill-rand-u8 buf pos clen s3))
+                (s4 (rng-advance s3 clen))
+                (got (sn/snappy-crc32c b0 pos clen))
+                (exp (crc32c-ref-loop b0 pos (fx+ pos clen) 4294967295))
+                (rot (fxand (fxor (fxshr exp 15) (fxshl (fxand exp 32767) 17)) 4294967295))
+                (em (fxand (fx+ rot 2726488792) 4294967295)))
+           (if (and (fx= got exp) (fx= (sn/snappy-mask-crc32c got) em))
+             (fuzz-suite3-loop (fx- rem 1) s4 b0 (cov-set cov 19))
+             (values 303 s4 cov))))))))
+
+;; Suite 4 (bits 20..24): Encoder round-trip, 0xAA canaries at non-zero wp, -1, -12, size bounds.
+(def- fuzz-suite4-loop ((rem i64) (st i64) (src !u8-vec) (dst !u8-vec) (meta !i64-vec) (cov i64))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (mode (fxmod (rng-mix s1) 5))
+           (wp (fx+ 1 (fxmod (rng-mix s2) 6)))
+           (slen (fx+ 1 (fxmod (rng-mix s3) 20))))
+      (cond
+        ((fx= mode 0)
+         (let* (((sr0 !u8-vec) (fill-rand-u8 src 2 slen s3))
+                (s4 (rng-advance s3 slen))
+                (sz (sn/snappy-encode-frame-size slen))
+                ((d0 !u8-vec) (fill-u8 dst 0 48 170))
+                ((d1 !u8-vec) (sn/snappy-encode-frame-into sr0 2 slen d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 333))
+                ((m1 !i64-vec) (sn/snappy-validate-frame-into d1 wp (fx+ wp sz) 14 1024 8 m0)))
+           (if (and (fx= (sn/snappy-encode-frame-check slen 48 wp) sz)
+                    (all-u8-eq? d1 0 wp 170) (all-u8-eq? d1 (fx+ wp sz) 48 170)
+                    (fx= (sn/snappy-meta-rc m1) (fx+ wp sz)) (fx= (i64-vec-ref m1 2) slen)
+                    (sn/snappy-valid? d1 wp (fx+ wp sz) 14 1024 8))
+             (fuzz-suite4-loop (fx- rem 1) s4 sr0 d1 m1 (cov-set cov 20))
+             (values 401 s4 cov))))
+        ((fx= mode 1)
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 48 170))
+                ((d1 !u8-vec) (sn/snappy-encode-frame-into src 0 0 d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 333))
+                ((m1 !i64-vec) (sn/snappy-validate-frame-into d1 wp (fx+ wp 10) 2 1024 8 m0)))
+           (if (and (fx= (sn/snappy-encode-frame-size 0) 10)
+                    (all-u8-eq? d1 0 wp 170) (all-u8-eq? d1 (fx+ wp 10) 48 170)
+                    (fx= (sn/snappy-meta-rc m1) (fx+ wp 10)) (fx= (i64-vec-ref m1 3) 1))
+             (fuzz-suite4-loop (fx- rem 1) s3 src d1 m1 (cov-set cov 21))
+             (values 402 s3 cov))))
+        ((fx= mode 2)
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 48 170))
+                ((d1 !u8-vec) (sn/snappy-encode-frame-into src -1 slen d0 wp)))
+           (if (and (fx= (sn/snappy-encode-frame-check -1 48 wp) -1) (all-u8-eq? d1 0 48 170))
+             (fuzz-suite4-loop (fx- rem 1) s3 src d1 meta (cov-set cov 22))
+             (values 403 s3 cov))))
+        ((fx= mode 3)
+         (let* ((wp-hi (fx- 48 (fx+ 10 (fxmod (rng-mix s2) 8))))
+                ((d0 !u8-vec) (fill-u8 dst 0 48 170))
+                ((d1 !u8-vec) (sn/snappy-encode-frame-into src 0 slen d0 wp-hi)))
+           (if (and (fx= (sn/snappy-encode-frame-check slen 48 wp-hi) -12) (all-u8-eq? d1 0 48 170))
+             (fuzz-suite4-loop (fx- rem 1) s3 src d1 meta (cov-set cov 23))
+             (values 404 s3 cov))))
+        (t
+         (let* ((s4 (rng-step s3))
+                (n (fx+ 1 (fxmod (rng-mix s4) 200000)))
+                (exp (fx+ (fx+ 10 n) (fx* (fx+ (fx/ (fx- n 1) 65536) 1) 8))))
+           (if (and (fx= (sn/snappy-encode-frame-size -1) -1)
+                    (fx= (sn/snappy-encode-frame-size 67108865) -1)
+                    (fx= (sn/snappy-encode-frame-size n) exp))
+             (fuzz-suite4-loop (fx- rem 1) s4 src dst meta (cov-set cov 24))
+             (values 405 s4 cov))))))))
+
+;; Build valid mixed framed stream: StreamID(10) + Comp(9: 4B CRC + 1B raw empty) + Uncomp(9: 4B CRC + 1B payload) + Skip(4).
+(def- w-framed-valid ((b !u8-vec) (pay i64) (rep? bool)) -> !u8-vec
+  (let* ((mc (sn/snappy-mask-crc32c (crc32c-byte pay)))
+         ((b0 !u8-vec) (w-stream-id b 0))
+         ((b1 !u8-vec) (u8-vec-set (w-le24 (u8-vec-set b0 10 0) 11 5) 18 0))
+         ((b2 !u8-vec) (u8-vec-set (w-le24 (u8-vec-set b1 19 1) 20 5) 27 pay))
+         ((b3 !u8-vec) (w-le32 b2 23 mc))
+         ((b4 !u8-vec) (w-le24 (u8-vec-set b3 28 128) 29 0)))
+    (if rep? (w-stream-id b4 32) b4)))
+
+;; Suite 5 (bits 25..34): Framing v1.1 valid + every framed error code -3/-4/-5/-6/-7/-8/-9/-10/-11.
+(def- fuzz-suite5-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov i64))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (mode (fxmod (rng-mix s1) 10))
+           (pay (fxand (rng-mix s2) 255)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s3 (rng-step s2))
+                (rep? (fx= (fxand (rng-mix s3) 1) 1))
+                (end (if rep? 42 32))
+                ((b0 !u8-vec) (w-framed-valid buf pay rep?))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 444))
+                ((m1 !i64-vec) (sn/snappy-validate-frame-into b0 0 end (if rep? 3 2) 1024 16 m0)))
+           (if (and (fx= (sn/snappy-meta-rc m1) end) (fx= (i64-vec-ref m1 1) 1)
+                    (fx= (i64-vec-ref m1 2) 1) (fx= (i64-vec-ref m1 8) (if rep? 2 1)))
+             (fuzz-suite5-loop (fx- rem 1) s3 b0 m1 (cov-set cov 25))
+             (values 501 s3 cov))))
+        ((fx= mode 1)
+         (let* ((s3 (rng-step s2))
+                (ct (fx+ 2 (fxmod (rng-mix s3) 126)))
+                ((b0 !u8-vec) (w-le24 (u8-vec-set (w-stream-id buf 0) 10 ct) 11 0)))
+           (if (fx= (sn/snappy-validate b0 0 14 0 1024 8) -3)
+             (fuzz-suite5-loop (fx- rem 1) s3 b0 meta (cov-set cov 26))
+             (values 502 s3 cov))))
+        ((fx= mode 2)
+         (let* (((b0 !u8-vec) (w-le24 (u8-vec-set (w-stream-id buf 0) 10 0) 11 7))
+                ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b0 18 129) 19 128) 20 4)))
+           (if (fx= (sn/snappy-validate b1 0 21 0 100000 8) -4)
+             (fuzz-suite5-loop (fx- rem 1) s2 b1 meta (cov-set cov 27))
+             (values 503 s2 cov))))
+        ((fx= mode 3)
+         (let* (((b0 !u8-vec) (w-le24 (u8-vec-set (w-stream-id buf 0) 10 0) 11 7))
+                ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b0 18 8) 19 12) 20 65)))
+           (if (fx= (sn/snappy-validate b1 0 21 0 1024 8) -5)
+             (fuzz-suite5-loop (fx- rem 1) s2 b1 meta (cov-set cov 28))
+             (values 504 s2 cov))))
+        ((fx= mode 4)
+         (let* (((b0 !u8-vec) (w-le24 (u8-vec-set (w-stream-id buf 0) 10 0) 11 7))
+                ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b0 18 8) 19 1) 20 0)))
+           (if (fx= (sn/snappy-validate b1 0 21 0 1024 8) -6)
+             (fuzz-suite5-loop (fx- rem 1) s2 b1 meta (cov-set cov 29))
+             (values 510 s2 cov))))
+        ((fx= mode 5)
+         (let* (((b0 !u8-vec) (w-le24 (u8-vec-set (w-stream-id buf 0) 10 1) 11 3)))
+           (if (fx= (sn/snappy-validate b0 0 17 0 1024 8) -7)
+             (fuzz-suite5-loop (fx- rem 1) s2 b0 meta (cov-set cov 30))
+             (values 505 s2 cov))))
+        ((fx= mode 6)
+         (let* ((mc (fxxor (sn/snappy-mask-crc32c (crc32c-byte pay)) 1))
+                ((b0 !u8-vec) (u8-vec-set (w-le24 (u8-vec-set (w-stream-id buf 0) 10 1) 11 5) 21 pay))
+                ((b1 !u8-vec) (w-le32 b0 17 mc)))
+           (if (fx= (sn/snappy-validate b1 0 22 2 1024 8) -8)
+             (fuzz-suite5-loop (fx- rem 1) s2 b1 meta (cov-set cov 31))
+             (values 506 s2 cov))))
+        ((fx= mode 7)
+         (let* ((s3 (rng-step s2))
+                (ct (fx+ 128 (fxmod (rng-mix s3) 127)))
+                ((b0 !u8-vec) (w-le24 (u8-vec-set (w-stream-id buf 0) 10 ct) 11 0)))
+           (if (fx= (sn/snappy-validate b0 0 14 4 1024 8) -9)
+             (fuzz-suite5-loop (fx- rem 1) s3 b0 meta (cov-set cov 32))
+             (values 507 s3 cov))))
+        ((fx= mode 8)
+         (let (((b0 !u8-vec) (w-stream-id buf 0)))
+           (if (fx= (sn/snappy-validate b0 0 10 8 1024 8) -10)
+             (fuzz-suite5-loop (fx- rem 1) s2 b0 meta (cov-set cov 33))
+             (values 508 s2 cov))))
+        (t
+         (let (((b0 !u8-vec) (w-le24 (u8-vec-set (w-stream-id buf 0) 10 0) 11 4)))
+           (if (fx= (sn/snappy-validate b0 0 18 0 1024 8) -11)
+             (fuzz-suite5-loop (fx- rem 1) s2 b0 meta (cov-set cov 34))
+             (values 509 s2 cov))))))))
+
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
+  (let* ((per (fx/ total-iters 5))
+         (n5 (fx- total-iters (fx* per 4)))
+         (chk-cov (fx>= total-iters 1000)))
+    (bind ((r1 i64) (st1 i64) (c1 i64))
+          (fuzz-suite1-loop per 314159265 (u8-vec-make 32 0) (sn/snappy-meta-new) 0)
+      (if (not (fx= r1 0))
+        (progn (print-err (cat "[FAIL] snappy fuzz suite 1 failed code=" (str r1))) 1)
+        (bind ((r2 i64) (st2 i64) (c2 i64))
+              (fuzz-suite2-loop per st1 (u8-vec-make 32 0) (sn/snappy-meta-new) c1)
+          (if (not (fx= r2 0))
+            (progn (print-err (cat "[FAIL] snappy fuzz suite 2 failed code=" (str r2))) 1)
+            (bind ((r3 i64) (st3 i64) (c3 i64))
+                  (fuzz-suite3-loop per st2 (u8-vec-make 64 0) c2)
+              (if (not (fx= r3 0))
+                (progn (print-err (cat "[FAIL] snappy fuzz suite 3 failed code=" (str r3))) 1)
+                (bind ((r4 i64) (st4 i64) (c4 i64))
+                      (fuzz-suite4-loop per st3 (u8-vec-make 32 0) (u8-vec-make 48 170) (sn/snappy-meta-new) c3)
+                  (if (not (fx= r4 0))
+                    (progn (print-err (cat "[FAIL] snappy fuzz suite 4 failed code=" (str r4))) 1)
+                    (bind ((r5 i64) (_st5 i64) (c5 i64))
+                          (fuzz-suite5-loop n5 st4 (u8-vec-make 64 0) (sn/snappy-meta-new) c4)
+                      (let ((hits (popcount c5)))
+                        (cond
+                          ((not (fx= r5 0))
+                           (progn (print-err (cat "[FAIL] snappy fuzz suite 5 failed code=" (str r5))) 1))
+                          ((and chk-cov (not (fx= hits 35)))
+                           (progn (print-err (cat "[FAIL] snappy fuzz scenario bucket coverage " (str hits) "/35 < 35/35")) 1))
+                          (else
+                           (progn
+                             (if (not json-p)
+                               (print (cat "[PASS] snappy decorrelated fuzzer: " (str total-iters)
+                                           " iterations across 5 suites (" (str hits) "/35 scenario buckets hit), 0 violations"))
+                               nil)
+                             0)))))))))))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))

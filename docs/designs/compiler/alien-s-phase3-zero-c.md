@@ -822,7 +822,7 @@ and AArch64 nested EL0 exception veneers
   mechanical extraction,
   [`bench/verify/elf_checked/ElfCheckedProof.lean`](../../../bench/verify/elf_checked/ElfCheckedProof.lean),
   and
-  [`bench/verify/elf_checked/test-elf-mutants.aln`](../../../bench/verify/elf_checked/test-elf-mutants.aln),
+  [`bench/verify/elf_checked/mutants.sexp`](../../../bench/verify/elf_checked/mutants.sexp),
   gating on `make verify-elf-checked`. Wave `S3-6` also extends `--verify-elf-mir` to invoke
   `elf64-validate-kernel-image` on the actual staged ELF and bind Typed Alien-S 1/2/3-load x86-64 and
   AArch64 `--out-elf` executable bytes to accepted MIR.

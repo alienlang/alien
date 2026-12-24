@@ -1,0 +1,495 @@
+#!/usr/bin/env alien-run
+;;; gif_checked runtime checks for bench/verify/run-mutants.aln.
+(import gif_checked :as gif)
+
+;; xorshift32 state advance (strictly unsigned 32-bit inside 61-bit fixnums, period 2^32 - 1).
+(def- rng-step ((st i64)) -> i64
+  (let* ((x (if (fx= st 0) 2463534242 st))
+         (x1 (fxxor x (fxand (fxshl x 13) 4294967295)))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxxor x2 (fxand (fxshl x2 5) 4294967295))))
+    (if (fx= x3 0) 2463534242 x3)))
+
+;; Full-avalanche 32-bit splitmix bijection (multiplier 0x45d9f3b = 73244475 < 2^27, 61-bit safe).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (st i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-step st)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+;; Advance xorshift32 state `st` by `k` steps so caller stream never overlaps `fill-rand-u8`.
+(def- rng-skip ((st i64) (k i64)) -> i64
+  (if (fx<= k 0) st (rng-skip (rng-step st) (fx- k 1))))
+
+(def- copy-u8 ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    (copy-u8 (u8-vec-set dst dp (u8-vec-ref src sp)) (fx+ dp 1) src (fx+ sp 1) (fx- k 1))))
+
+(def- w-le16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255)))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- meta-eq? ((a &i64-vec) (b &i64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 10) t)
+    ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+    (t (meta-eq? a b (fx+ i 1)))))
+
+;; Independent reference oracles for color table size and uncompressed 3-bit LZW rect byte length.
+(def- ref-ct-entries ((packed i64)) -> i64
+  (if (fx= (fxand packed 128) 0) 0 (fxshl 2 (fxand packed 7))))
+
+(def- ref-rect-lzw ((n i64)) -> i64
+  (let* ((clears (fx/ (fx+ n 1) 2))
+         (codes (fx+ (fx+ clears n) 1)))
+    (fx/ (fx+ (fx* codes 3) 7) 8)))
+
+(def- ref-rect-size ((w i64) (h i64)) -> i64
+  (if (or (fx< w 1) (fx> w 65535) (fx< h 1) (fx> h 65535))
+    -1
+    (let* ((lzw (ref-rect-lzw (fx* w h)))
+           (nsb (fx/ (fx+ lzw 254) 255)))
+      (fx+ (fx+ 32 nsb) lzw))))
+
+;; Write a 13-byte GIF header + LSD into buf[0..13).
+(def- write-lsd ((b !u8-vec) (vbyte i64) (sw i64) (sh i64) (packed i64) (bg i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 71)
+                                                                                   1 73) 2 70) 3 56) 4 vbyte) 5 97))
+         ((b1 !u8-vec) (w-le16 (w-le16 b0 6 sw) 8 sh)))
+    (u8-vec-set (u8-vec-set (u8-vec-set b1 10 packed) 11 bg) 12 0)))
+
+;; Fuzz Suite 1: flags, color-table entries, magic version & LSD/GCT oracle.
+(def- fuzz-flags-lsd-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (s4 (rng-step s3))
+           (fl (fx- (fxmod (rng-mix s1) 40) 4))
+           (packed (fxand (rng-mix s2) 255))
+           (gct (ref-ct-entries packed))
+           (vpick (fxmod (rng-mix s3) 3))
+           (vbyte (case vpick (0 55) (1 57) (else 56)))
+           (sw (case (fxmod (rng-mix s4) 6) (0 0) (1 1) (2 16) (3 64) (4 256) (else 65535)))
+           (s5 (rng-step s4))
+           (sh (case (fxmod (rng-mix s5) 6) (0 0) (1 1) (2 16) (3 64) (4 256) (else 65535)))
+           (s6 (rng-step s5))
+           (bg (fxand (rng-mix s6) 255))
+           (s7 (rng-step s6))
+           (end-len (fx+ 10 (fxmod (rng-mix s7) 790)))
+           ((b0 !u8-vec) (write-lsd buf vbyte sw sh packed bg))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+           ((m1 !i64-vec) (gif/gif-parse-lsd-into b0 0 end-len 0 256 4096 m0))
+           (exp-ver (cond ((fx< end-len 13) -2) ((fx= vbyte 55) 87) ((fx= vbyte 57) 89) (t -2)))
+           (exp-rc (cond
+                     ((fx< exp-ver 0) -2)
+                     ((or (fx= sw 0) (fx= sh 0) (fx> sw 256) (fx> sh 256)) -3)
+                     ((fx> (fx* sw sh) 4096) -9)
+                     ((and (fx> gct 0) (fx>= bg gct)) -3)
+                     ((fx< (fx- end-len 13) (fx* 3 gct)) -4)
+                     (t (fx+ 13 (fx* 3 gct)))))
+           (rc (gif/gif-meta-rc m1))
+           (ok (and (equal (gif/gif-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 31)))
+                    (fx= (gif/gif-color-table-entries packed) gct)
+                    (fx= (gif/gif-version b0 0 end-len) exp-ver)
+                    (equal (gif/gif-has-magic? b0 0 end-len) (fx> exp-ver 0))
+                    (fx= rc exp-rc)
+                    (if (fx< exp-rc 0)
+                      (all-i64-eq? m1 1 10 -1)
+                      (and (fx= (i64-vec-ref m1 1) exp-ver)
+                           (fx= (i64-vec-ref m1 2) sw) (fx= (i64-vec-ref m1 3) sh)
+                           (fx= (i64-vec-ref m1 6) gct) (fx= (i64-vec-ref m1 9) exp-rc))))))
+      (if ok (fuzz-flags-lsd-loop (fx- rem 1) s7 b0 m1) (values 1 s7)))))
+
+;; Fuzz Suite 2: 0xAA-filled 1x1 encoder -> validator round-trips + -1/-13 dst canaries.
+(def- fuzz-enc1x1-loop ((rem i64) (st i64) (dst !u8-vec) (small !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (s4 (rng-step s3))
+           (s5 (rng-step s4))
+           (mode (fxmod (rng-mix s1) 8))
+           (r (fxand (rng-mix s2) 255))
+           (g (fxand (rng-mix s3) 255))
+           (b (fxand (rng-mix s4) 255))
+           (wp (fxmod (rng-mix s5) 25)))
+      (cond
+        ((fx= mode 0)
+         (let* (((sm1 !u8-vec) (fill-u8 small 0 34 170))
+                ((sm2 !u8-vec) (gif/gif-encode-1x1-into r g b sm1 0))
+                (chk (gif/gif-encode-1x1-check r g b 34 0)))
+           (if (and (fx= chk -13) (all-u8-eq? sm2 0 34 170))
+             (fuzz-enc1x1-loop (fx- rem 1) s5 dst sm2 meta)
+             (values 2 s5))))
+        ((fx= mode 1)
+         (let* (((sm1 !u8-vec) (fill-u8 small 0 34 170))
+                (bad-c (if (fx= (fxand (rng-mix s5) 1) 0) -1 256))
+                ((sm2 !u8-vec) (gif/gif-encode-1x1-into bad-c g b sm1 0))
+                (chk (gif/gif-encode-1x1-check bad-c g b 35 0)))
+           (if (and (fx= chk -1) (all-u8-eq? sm2 0 34 170))
+             (fuzz-enc1x1-loop (fx- rem 1) s5 dst sm2 meta)
+             (values 3 s5))))
+        (t
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 64 170))
+                ((d1 !u8-vec) (gif/gif-encode-1x1-into r g b d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+                ((m1 !i64-vec) (gif/gif-validate-into d1 wp (fx+ wp 35) 0 64 4096 16 4096 1024 64 m0))
+                (ok (and (fx= (gif/gif-encode-1x1-size) 35)
+                         (fx= (gif/gif-meta-rc m1) (fx+ wp 35))
+                         (fx= (i64-vec-ref m1 1) 89) (fx= (i64-vec-ref m1 2) 1)
+                         (fx= (i64-vec-ref m1 3) 1) (fx= (i64-vec-ref m1 4) 1)
+                         (fx= (i64-vec-ref m1 5) 1) (fx= (i64-vec-ref m1 6) 2)
+                         (fx= (i64-vec-ref m1 7) 2) (fx= (i64-vec-ref m1 8) 1)
+                         (fx= (i64-vec-ref m1 9) (fx+ wp 35))
+                         (all-u8-eq? d1 0 wp 170)
+                         (all-u8-eq? d1 (fx+ wp 35) 64 170))))
+           (if ok (fuzz-enc1x1-loop (fx- rem 1) s5 d1 small m1) (values 4 s5))))))))
+
+;; Fuzz Suite 3: 0xAA-filled rect encoder -> validator round-trips + size oracle + -1/-13 canaries.
+(def- fuzz-enc-rect-loop ((rem i64) (st i64) (pix !u8-vec) (dst !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (s4 (rng-step s3))
+           (s5 (rng-step s4))
+           (mode (fxmod (rng-mix s1) 8))
+           (w (fx+ 1 (fxmod (rng-mix s2) 8)))
+           (h (fx+ 1 (fxmod (rng-mix s3) 8)))
+           (wp (fxmod (rng-mix s4) 17))
+           (c0 (fxand (rng-mix s5) 255))
+           (s6 (rng-step s5))
+           (c1 (fxand (rng-mix s6) 255))
+           (sz (ref-rect-size w h)))
+      (cond
+        ((fx= mode 0)
+         (let* ((bad-w (if (fx= (fxand (rng-mix s6) 1) 0) 0 65536))
+                ((d0 !u8-vec) (fill-u8 dst 0 96 170))
+                ((d1 !u8-vec) (gif/gif-encode-rect-into bad-w h c0 c1 c0 c1 c0 c1 pix d0 0))
+                (chk (gif/gif-encode-rect-check bad-w h c0 c1 c0 c1 c0 c1 64 96 0)))
+           (if (and (fx= (gif/gif-encode-rect-size bad-w h) -1)
+                    (fx= chk -1) (all-u8-eq? d1 0 96 170))
+             (fuzz-enc-rect-loop (fx- rem 1) s6 pix d1 meta)
+             (values 5 s6))))
+        ((fx= mode 1)
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 96 170))
+                (tight-wp (fx- 97 sz))
+                ((d1 !u8-vec) (gif/gif-encode-rect-into w h c0 c1 c0 c1 c0 c1 pix d0 tight-wp))
+                (chk (gif/gif-encode-rect-check w h c0 c1 c0 c1 c0 c1 64 96 tight-wp)))
+           (if (and (fx= chk -13) (all-u8-eq? d1 0 96 170))
+             (fuzz-enc-rect-loop (fx- rem 1) s6 pix d1 meta)
+             (values 6 s6))))
+        (t
+         (let* ((n (fx* w h))
+                ((p1 !u8-vec) (fill-rand-u8 pix 0 n s6))
+                (s7 (rng-skip s6 n))
+                ((d0 !u8-vec) (fill-u8 dst 0 96 170))
+                ((d1 !u8-vec) (gif/gif-encode-rect-into w h c0 c1 12 34 c1 c0 p1 d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 888))
+                ((m1 !i64-vec) (gif/gif-validate-into d1 wp (fx+ wp sz) 0 64 4096 16 4096 1024 64 m0))
+                (ok (and (fx= (gif/gif-encode-rect-size w h) sz)
+                         (fx= (gif/gif-meta-rc m1) (fx+ wp sz))
+                         (fx= (i64-vec-ref m1 2) w) (fx= (i64-vec-ref m1 3) h)
+                         (fx= (i64-vec-ref m1 4) 1) (fx= (i64-vec-ref m1 5) (fx* w h))
+                         (fx= (i64-vec-ref m1 7) (ref-rect-lzw (fx* w h)))
+                         (all-u8-eq? d1 0 wp 170)
+                         (all-u8-eq? d1 (fx+ wp sz) 96 170))))
+           (if ok (fuzz-enc-rect-loop (fx- rem 1) s7 p1 d1 m1) (values 7 s7))))))))
+
+;; Fuzz Suite 4: adversarial GIF stream mutations covering -1..-12 + dirty meta[1..9] clear hygiene.
+(def- fuzz-mutated-gif-loop ((rem i64) (st i64) (base &u8-vec) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (kind (fxmod (rng-mix s1) 8))
+           ((w0 !u8-vec) (copy-u8 work 0 base 0 35))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 555)))
+      (cond
+        ((fx= kind 0)
+         ;; Flip magic byte -> -2
+         (let* ((idx (fxmod (rng-mix s2) 6))
+                (xor-b (fx+ 1 (fxmod (rng-mix s3) 255)))
+                (orig-b (u8-vec-ref w0 idx))
+                (new-b (fxxor orig-b xor-b))
+                (safe-b (if (and (fx= idx 4) (or (fx= new-b 55) (fx= new-b 57))) 56 new-b))
+                ((w1 !u8-vec) (u8-vec-set w0 idx safe-b))
+                ((m1 !i64-vec) (gif/gif-validate-into w1 0 35 0 64 4096 16 4096 1024 64 m0)))
+           (if (and (fx= (gif/gif-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-gif-loop (fx- rem 1) s3 base w1 m1)
+             (values 8 s3))))
+        ((fx= kind 1)
+         ;; Unknown block introducer at offset 19 -> -5
+         (let* ((b0 (fxand (rng-mix s2) 255))
+                (bad (if (or (fx= b0 44) (fx= b0 33) (fx= b0 59)) 65 b0))
+                ((w1 !u8-vec) (u8-vec-set w0 19 bad))
+                ((m1 !i64-vec) (gif/gif-validate-into w1 0 35 0 64 4096 16 4096 1024 64 m0)))
+           (if (and (fx= (gif/gif-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-gif-loop (fx- rem 1) s3 base w1 m1)
+             (values 9 s3))))
+        ((fx= kind 2)
+         ;; Truncate to [19..34] -> -6
+         (let* ((tlen (fx+ 19 (fxmod (rng-mix s2) 16)))
+                ((m1 !i64-vec) (gif/gif-validate-into w0 0 tlen 0 64 4096 16 4096 1024 64 m0)))
+           (if (and (fx= (gif/gif-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-gif-loop (fx- rem 1) s3 base w0 m1)
+             (values 10 s3))))
+        ((fx= kind 3)
+         ;; Invalid image descriptor (w=0, canvas escape, or forbidden interlace) -> -7
+         (let* ((subk (fxmod (rng-mix s2) 3))
+                ((w1 !u8-vec) (cond
+                                ((fx= subk 0) (w-le16 w0 24 0))
+                                ((fx= subk 1) (w-le16 w0 20 1))
+                                (t (u8-vec-set w0 28 64))))
+                (fl (if (fx= subk 2) 4 0))
+                ((m1 !i64-vec) (gif/gif-validate-into w1 0 35 fl 64 4096 16 4096 1024 64 m0)))
+           (if (and (fx= (gif/gif-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-gif-loop (fx- rem 1) s3 base w1 m1)
+             (values 11 s3))))
+        ((fx= kind 4)
+         ;; LZW min_code_size outside 2..8 or empty sub-block stream -> -8
+         (let* ((subk (fxmod (rng-mix s2) 3))
+                ((w1 !u8-vec) (cond
+                                ((fx= subk 0) (u8-vec-set w0 29 (fxmod (rng-mix s3) 2)))
+                                ((fx= subk 1) (u8-vec-set w0 29 (fx+ 9 (fxmod (rng-mix s3) 247))))
+                                (t (u8-vec-set w0 30 0))))
+                ((m1 !i64-vec) (gif/gif-validate-into w1 0 35 0 64 4096 16 4096 1024 64 m0)))
+           (if (and (fx= (gif/gif-meta-rc m1) -8) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-gif-loop (fx- rem 1) s3 base w1 m1)
+             (values 12 s3))))
+        ((fx= kind 5)
+         ;; Frame-count or total-pixels cap exceeded -> -9
+         (let* ((mf (if (fx= (fxand (rng-mix s2) 1) 0) 0 16))
+                (mtp (if (fx= mf 0) 4096 0))
+                ((m1 !i64-vec) (gif/gif-validate-into w0 0 35 0 64 4096 mf mtp 1024 64 m0)))
+           (if (and (fx= (gif/gif-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-gif-loop (fx- rem 1) s3 base w0 m1)
+             (values 13 s3))))
+        ((fx= kind 6)
+         ;; Trailing bytes after 0x3B -> -12 (flags=0) vs 35 (flags=1)
+         (let* ((tlen (fx+ 36 (fxmod (rng-mix s2) 8)))
+                ((w1 !u8-vec) (u8-vec-set w0 35 (fxand (rng-mix s3) 255)))
+                ((m1 !i64-vec) (gif/gif-validate-into w1 0 tlen 0 64 4096 16 4096 1024 64 m0))
+                (r0 (gif/gif-meta-rc m1))
+                (c0 (all-i64-eq? m1 1 10 -1))
+                ((m2 !i64-vec) (gif/gif-validate-into w1 0 tlen 1 64 4096 16 4096 1024 64 m1)))
+           (if (and (fx= r0 -12) c0 (fx= (gif/gif-meta-rc m2) 35))
+             (fuzz-mutated-gif-loop (fx- rem 1) s3 base w1 m2)
+             (values 14 s3))))
+        (t
+         ;; Invalid flags -> -1
+         (let* ((fl (if (fx= (fxand (rng-mix s2) 1) 0) -1 32))
+                ((m1 !i64-vec) (gif/gif-validate-into w0 0 35 fl 64 4096 16 4096 1024 64 m0)))
+           (if (and (fx= (gif/gif-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-mutated-gif-loop (fx- rem 1) s3 base w0 m1)
+             (values 15 s3))))))))
+
+;; Build a 49-byte GIF89a with GCE (8B) + Comment (6B) + 1x1 Image (15B) + Trailer (1B).
+(def- make-ext-base () -> !u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 49 0))
+         ((b1 !u8-vec) (write-lsd b0 57 1 1 128 0))
+         ((b2 !u8-vec) (u8-vec-set (u8-vec-set b1 13 255) 17 255))
+         ;; GCE at 19..27: 0x21 0xF9 0x04 0 10 0 0 0
+         ((b3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b2 19 33) 20 249) 21 4) 23 10))
+         ;; Comment at 27..33: 0x21 0xFE 0x02 'O' 'K' 0x00
+         ((b4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b3 27 33) 28 254) 29 2) 30 79) 31 75))
+         ;; Image at 33..48 + trailer at 48
+         ((b5 !u8-vec) (w-le16 (w-le16 (u8-vec-set b4 33 44) 38 1) 40 1)))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b5 43 2) 44 2) 45 68) 46 1) 47 0) 48 59)))
+
+;; Build a 54-byte GIF89a with Application Extension (19B) + 1x1 Image (15B) + Trailer (1B).
+(def- make-app-base () -> !u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 54 0))
+         ((b1 !u8-vec) (write-lsd b0 57 1 1 128 0))
+         ((b2 !u8-vec) (u8-vec-set (u8-vec-set b1 13 255) 17 255))
+         ;; App ext at 19..38: 0x21 0xFF 0x0B "NETSCAPE2.0" 0x03 0x01 0x00 0x00 0x00
+         ((b3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b2 19 33) 20 255) 21 11))
+         ((b4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b3 22 78) 23 69) 24 84) 25 83) 26 67))
+         ((b5 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b4 27 65) 28 80) 29 69) 30 50) 31 46) 32 48))
+         ((b6 !u8-vec) (u8-vec-set (u8-vec-set b5 33 3) 34 1))
+         ;; Image at 38..53 + trailer at 53
+         ((b7 !u8-vec) (w-le16 (w-le16 (u8-vec-set b6 38 44) 43 1) 45 1)))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b7 48 2) 49 2) 50 68) 51 1) 52 0) 53 59)))
+
+;; Build a 62-byte GIF89a with GCE (8B) + PlainText Extension (19B) + 1x1 Image (15B) + Trailer (1B).
+(def- make-pt-base () -> !u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 62 0))
+         ((b1 !u8-vec) (write-lsd b0 57 1 1 128 0))
+         ((b2 !u8-vec) (u8-vec-set (u8-vec-set b1 13 255) 17 255))
+         ;; GCE at 19..27: 0x21 0xF9 0x04 0 10 0 0 0
+         ((b3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b2 19 33) 20 249) 21 4) 23 10))
+         ;; PlainText at 27..46: 0x21 0x01 0x0C <12B> 0x02 'H' 'i' 0x00
+         ((b4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b3 27 33) 28 1) 29 12))
+         ((b5 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b4 42 2) 43 72) 44 105))
+         ;; Image at 46..61 + trailer at 61
+         ((b6 !u8-vec) (w-le16 (w-le16 (u8-vec-set b5 46 44) 51 1) 53 1)))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b6 56 2) 57 2) 58 68) 59 1) 60 0) 61 59)))
+
+;; Fuzz Suite 5: extensions (GCE/Comment/App/PlainText, -10), sub-block storm (-11), and cap monotonicity.
+(def- fuzz-ext-mono-loop ((rem i64) (st i64) (ext-base &u8-vec) (app-base &u8-vec) (pt-base &u8-vec)
+                          (work !u8-vec) (m1 !i64-vec) (m2 !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (mode (fxmod (rng-mix s1) 6)))
+      (cond
+        ((fx= mode 0)
+         ;; Extension policy: FLAG-FORBID-EXT (8) or FLAG-STRICT-GIF87A (16) on GIF87a -> -10
+         (let* (((w0 !u8-vec) (copy-u8 work 0 ext-base 0 49))
+                (use87 (fx= (fxand (rng-mix s2) 1) 0))
+                ((w1 !u8-vec) (if use87 (u8-vec-set w0 4 55) w0))
+                (fl (if use87 16 8))
+                ((r1 !i64-vec) (gif/gif-validate-into w1 0 49 fl 64 4096 16 4096 1024 64 m1)))
+           (if (and (fx= (gif/gif-meta-rc r1) -10) (all-i64-eq? r1 1 10 -1))
+             (fuzz-ext-mono-loop (fx- rem 1) s3 ext-base app-base pt-base w1 r1 m2)
+             (values 16 s3))))
+        ((fx= mode 1)
+         ;; Unknown extension label or bad GCE size/terminator -> -10
+         (let* (((w0 !u8-vec) (copy-u8 work 0 ext-base 0 49))
+                (subk (fxmod (rng-mix s2) 3))
+                ((w1 !u8-vec) (cond
+                                ((fx= subk 0) (u8-vec-set w0 20 123))
+                                ((fx= subk 1) (u8-vec-set w0 21 5))
+                                (t (u8-vec-set w0 26 1))))
+                ((r1 !i64-vec) (gif/gif-validate-into w1 0 49 0 64 4096 16 4096 1024 64 m1)))
+           (if (and (fx= (gif/gif-meta-rc r1) -10) (all-i64-eq? r1 1 10 -1))
+             (fuzz-ext-mono-loop (fx- rem 1) s3 ext-base app-base pt-base w1 r1 m2)
+             (values 17 s3))))
+        ((fx= mode 2)
+         ;; Sub-block storm cap (ext-base has 3 sub-blocks: GCE + comment + LZW; max-sb in {0, 1, 2} -> -11)
+         (let* ((msb (fxmod (rng-mix s2) 3))
+                ((r1 !i64-vec) (gif/gif-validate-into ext-base 0 49 0 64 4096 16 4096 1024 msb m1)))
+           (if (and (fx= (gif/gif-meta-rc r1) -11) (all-i64-eq? r1 1 10 -1))
+             (fuzz-ext-mono-loop (fx- rem 1) s3 ext-base app-base pt-base work r1 m2)
+             (values 18 s3))))
+        ((fx= mode 3)
+         ;; Application extension (0xFF): valid (flags_seen bit 64), bad block size (-10), or truncated (-6)
+         (let* (((w0 !u8-vec) (copy-u8 work 0 app-base 0 54))
+                (subk (fxmod (rng-mix s2) 3)))
+           (cond
+             ((fx= subk 0)
+              (let* (((r1 !i64-vec) (gif/gif-validate-into w0 0 54 0 64 4096 16 4096 1024 64 m1)))
+                (if (and (fx= (gif/gif-meta-rc r1) 54) (not (fx= (fxand (i64-vec-ref r1 8) 64) 0)))
+                  (fuzz-ext-mono-loop (fx- rem 1) s3 ext-base app-base pt-base w0 r1 m2)
+                  (values 20 s3))))
+             ((fx= subk 1)
+              (let* ((bad-sz (if (fx= (fxand (rng-mix s3) 1) 0) 10 12))
+                     ((w1 !u8-vec) (u8-vec-set w0 21 bad-sz))
+                     ((r1 !i64-vec) (gif/gif-validate-into w1 0 54 0 64 4096 16 4096 1024 64 m1)))
+                (if (and (fx= (gif/gif-meta-rc r1) -10) (all-i64-eq? r1 1 10 -1))
+                  (fuzz-ext-mono-loop (fx- rem 1) s3 ext-base app-base pt-base w1 r1 m2)
+                  (values 21 s3))))
+             (t
+              (let* ((tlen (fx+ 20 (fxmod (rng-mix s3) 18)))
+                     ((r1 !i64-vec) (gif/gif-validate-into w0 0 tlen 0 64 4096 16 4096 1024 64 m1)))
+                (if (and (fx= (gif/gif-meta-rc r1) -6) (all-i64-eq? r1 1 10 -1))
+                  (fuzz-ext-mono-loop (fx- rem 1) s3 ext-base app-base pt-base w0 r1 m2)
+                  (values 22 s3)))))))
+        ((fx= mode 4)
+         ;; PlainText extension (0x01) + dangling GCE: valid (bit 256), bad size (-10), trunc (-6), dangling GCE (-10)
+         (let* (((w0 !u8-vec) (copy-u8 work 0 pt-base 0 62))
+                (subk (fxmod (rng-mix s2) 4)))
+           (cond
+             ((fx= subk 0)
+              (let* (((r1 !i64-vec) (gif/gif-validate-into w0 0 62 0 64 4096 16 4096 1024 64 m1)))
+                (if (and (fx= (gif/gif-meta-rc r1) 62) (not (fx= (fxand (i64-vec-ref r1 8) 256) 0)))
+                  (fuzz-ext-mono-loop (fx- rem 1) s3 ext-base app-base pt-base w0 r1 m2)
+                  (values 23 s3))))
+             ((fx= subk 1)
+              (let* ((bad-sz (if (fx= (fxand (rng-mix s3) 1) 0) 11 13))
+                     ((w1 !u8-vec) (u8-vec-set w0 29 bad-sz))
+                     ((r1 !i64-vec) (gif/gif-validate-into w1 0 62 0 64 4096 16 4096 1024 64 m1)))
+                (if (and (fx= (gif/gif-meta-rc r1) -10) (all-i64-eq? r1 1 10 -1))
+                  (fuzz-ext-mono-loop (fx- rem 1) s3 ext-base app-base pt-base w1 r1 m2)
+                  (values 24 s3))))
+             ((fx= subk 2)
+              (let* ((tlen (fx+ 28 (fxmod (rng-mix s3) 18)))
+                     ((r1 !i64-vec) (gif/gif-validate-into w0 0 tlen 0 64 4096 16 4096 1024 64 m1)))
+                (if (and (fx= (gif/gif-meta-rc r1) -6) (all-i64-eq? r1 1 10 -1))
+                  (fuzz-ext-mono-loop (fx- rem 1) s3 ext-base app-base pt-base w0 r1 m2)
+                  (values 25 s3))))
+             (t
+              ;; Dangling GCE right before 0x3B trailer at offset 27 -> -10
+              (let* (((w1 !u8-vec) (u8-vec-set w0 27 59))
+                     ((r1 !i64-vec) (gif/gif-validate-into w1 0 28 0 64 4096 16 4096 1024 64 m1)))
+                (if (and (fx= (gif/gif-meta-rc r1) -10) (all-i64-eq? r1 1 10 -1))
+                  (fuzz-ext-mono-loop (fx- rem 1) s3 ext-base app-base pt-base w1 r1 m2)
+                  (values 26 s3)))))))
+        (t
+         ;; DoS cap monotonicity: tighter caps ok => looser caps produce identical 10-slot meta
+         (let* ((ml1 (fxmod (rng-mix s2) 5))
+                (ml2 (fx+ ml1 (fxmod (rng-mix s3) 5)))
+                (sb1 (fxmod (fxshr (rng-mix s2) 8) 5))
+                (sb2 (fx+ sb1 (fxmod (fxshr (rng-mix s3) 8) 5)))
+                ((r1 !i64-vec) (gif/gif-validate-into ext-base 0 49 0 64 4096 16 4096 ml1 sb1 m1))
+                ((r2 !i64-vec) (gif/gif-validate-into ext-base 0 49 0 64 4096 16 4096 ml2 sb2 m2))
+                (ok (if (fx>= (gif/gif-meta-rc r1) 0) (meta-eq? r1 r2 0) t)))
+           (if ok
+             (fuzz-ext-mono-loop (fx- rem 1) s3 ext-base app-base pt-base work r1 r2)
+             (values 19 s3))))))))
+
+;; Run all 5 decorrelated fuzz suites totaling `total-iters` iterations and report 0 violations.
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 4)))
+         ((base !u8-vec) (gif/gif-encode-1x1-into 255 128 64 (u8-vec-make 35 170) 0))
+         ((ext-base !u8-vec) (make-ext-base))
+         ((app-base !u8-vec) (make-app-base))
+         ((pt-base !u8-vec) (make-pt-base)))
+    (bind ((e1 i64) (s1 i64)) (fuzz-flags-lsd-loop per 314159265 (u8-vec-make 820 0) (gif/gif-meta-new))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] gif fuzz suite 1 (flags/lsd) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64)) (fuzz-enc1x1-loop per s1 (u8-vec-make 64 170) (u8-vec-make 34 170) (gif/gif-meta-new))
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] gif fuzz suite 2 (enc-1x1) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64)) (fuzz-enc-rect-loop per s2 (u8-vec-make 64 0) (u8-vec-make 96 170) (gif/gif-meta-new))
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] gif fuzz suite 3 (enc-rect) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64)) (fuzz-mutated-gif-loop per s3 base (u8-vec-make 48 0) (gif/gif-meta-new))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] gif fuzz suite 4 (mutated-gif) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (s5 i64)) (fuzz-ext-mono-loop rem-last s4 ext-base app-base pt-base (u8-vec-make 64 0)
+                                                                   (gif/gif-meta-new) (gif/gif-meta-new))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] gif fuzz suite 5 (ext/mono) violation code=" (str e5))) 1)
+                        (progn
+                          (if (not json-p)
+                            (print (cat "[PASS] gif decorrelated differential/property fuzzer: " (str total-iters)
+                                        " iterations, 0 violations (seed_out=" (str s5) ")"))
+                            0)
+                          0)))))))))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))
