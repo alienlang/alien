@@ -14,6 +14,7 @@
   (import ml.cuda_graph :as cg)
   (import ml.cuda_jagged_attn :as ja)
   (import ml.plan_jagged_wire :as pw)
+  (import ml.recsys_serving_contracts :as rsk)
   (export jagged-validate-offsets jagged-validate-cu-seqlens jagged-ensure-ptx-kernel!
           JaggedBmmPlan make-jaggedbmmplan jaggedbmmplan-p
           jaggedbmmplan-plan-id jaggedbmmplan-kind jaggedbmmplan-dt jaggedbmmplan-off-ty
@@ -584,10 +585,14 @@
          ((fx> i 65535) "batch count exceeds CUDA gridDim.z limit 65535")
          ((not (fx= acc tl)) (cat "sum(lens)=" (str acc) " != stack total-l=" (str tl)))
          (t "")))
-      ((fx< (car lens) 0) (cat "negative sequence length " (str (car lens)) " at index " (str i)))
-      ((fx> (car lens) ms) (cat "sequence length " (str (car lens)) " > max-seq-len " (str ms) " at index " (str i)))
-      ((fx> (car lens) (fx- tl acc)) (cat "sum(lens) exceeds stack total-l=" (str tl)))
-      (t (hstu-lens-error (cdr lens) (fx+ i 1) (fx+ acc (car lens)) tl ms))))
+      (t
+       (let ((code (rsk/rsk-seq-step-code acc (car lens) tl ms)))
+         (cond
+           ((fx= code 1) (cat "negative sequence length " (str (car lens)) " at index " (str i)))
+           ((fx= code 2)
+            (cat "sequence length " (str (car lens)) " > max-seq-len " (str ms) " at index " (str i)))
+           ((not (fx= code 0)) (cat "sum(lens) exceeds stack total-l=" (str tl)))
+           (t (hstu-lens-error (cdr lens) (fx+ i 1) (fx+ acc (car lens)) tl ms)))))))
 
   ;; Pure host-side validator for Jagged HSTU replay sequence lengths; returns "" on success or an error string.
   (def jagged-hstu-lens-error ((lens (list i64)) (total-l i64) (max-seq-len i64)) -> str

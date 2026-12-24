@@ -1225,7 +1225,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make check-test-hygiene`:** Runs [`tools/scripts/check-test-hygiene.aln`](../tools/scripts/check-test-hygiene.aln) (v2, `< 1 s`): audits test execution wiring across compiler/web/browser/touch/mvc/audio_rt/multi_target/`ml_mobile`, all Lean proofs across `bench/verify/**` and `lib/{browser,touch}/`, and `Makefile` `verify:` prerequisites.
 - **`make check-lean-extraction`:** Runs
   [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`~5-10 s` full
-  parallel across 136 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).
+  parallel across 137 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).
   Uses only `build/alien`, `build/alien-lean`, and `build/alien-run` to verify byte-exact freshness of all
   `alien-lean` `*Extracted.lean` / `*Contracts.lean` files, Typed Alien-S / OS extractions,
   `AlienOsWholeSystemCert.lean`, `AdspCertificates.lean`, `AlienPicPrivacyCert.lean`, browser SHA-256/caller

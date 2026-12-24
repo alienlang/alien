@@ -27,6 +27,7 @@
   (import ml.sparse24 :as sp)
   (import ml.llama3_serve :as l3)
   (import ml.w8a8_serve :as w8)
+  (import ml.recsys_serving_contracts :as rsk)
   (export AqProj make-aqproj aqproj-p aqproj-fmt aqproj-n aqproj-k aqproj-h0 aqproj-h1 aqproj-h2
           AqLayer make-aqlayer aqlayer-p aqlayer-in-norm aqlayer-post-norm
           aqlayer-wq aqlayer-wk aqlayer-wv aqlayer-wo aqlayer-wgate aqlayer-wup aqlayer-wdown
@@ -143,7 +144,8 @@
     (rpc! sess (j (list "QS_AWQ_FOLD_NORM" norm-in inv-scale norm-out k))))
   ;; Quantizes BF16 W[N, K] directly into native OCP MXFP4 blocks [N, K/2] + UE8M0 scales [N, K/32].
   (def qs-quant-mxfp4! ((sess rt/RtSession) (w-in i64) (blocks i64) (scales i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "QS_QUANT_MXFP4" w-in blocks scales n k))))
+    (if (not (rsk/rsk-mx-shape-ok-p n k t)) (cons 'err "QS_QUANT_MXFP4: invalid MXFP4 shape")
+      (rpc! sess (j (list "QS_QUANT_MXFP4" w-in blocks scales n k)))))
   ;; Quantizes BF16 W[N, K] directly into native NVFP4 w [N, K/2] + FP8 s1 [N, K/16] + FP32 s2 [1].
   (def qs-quant-nvfp4! ((sess rt/RtSession) (w-in i64) (w-u8 i64) (s1-u8 i64) (s2-f32 i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "QS_QUANT_NVFP4" w-in w-u8 s1-u8 s2-f32 n k))))
@@ -176,7 +178,8 @@
   (def mxfp4-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try) (rpc! sess "MXFP4_PREPARE"))
   ;; Dequantizes native MXFP4 weights into BF16[N, K].
   (def mxfp4-dequant-bf16! ((sess rt/RtSession) (blocks i64) (scales i64) (out i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (j (list "MXFP4_DEQUANT_BF16" blocks scales out n k))))
+    (if (not (rsk/rsk-mx-shape-ok-p n k nil)) (cons 'err "MXFP4_DEQUANT_BF16: invalid MXFP4 shape")
+      (rpc! sess (j (list "MXFP4_DEQUANT_BF16" blocks scales out n k)))))
   ;; Packs raw W4 nibble codes [N, K/8] into L3_W4_GEMM coalesced W4T layout.
   (def w4t-pack! ((sess rt/RtSession) (codes i64) (packed i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (j (list "W4T_PACK" codes packed n k))))

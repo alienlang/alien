@@ -17,6 +17,7 @@
   (import ml.recsys_serve_bundle_raw)
   (import ml.recsys_serve_plan)
   (import ml.recsys_serve_recommend)
+  (import ml.recsys_serving_contracts :as rsk)
   (export PredictItem make-predictitem predictitem-p
           predictitem-dense predictitem-sparse
           PredictRequest make-predictrequest predictrequest-p
@@ -178,7 +179,7 @@
   (def parse-predict-request-opts ((json-str str) (num-dense i64) (num-sparse i64)
                                    (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
     (cond
-      ((or (fx<= num-dense 0) (fx< num-sparse 0) (fx<= max-items 0))
+      ((not (rsk/rsk-serve-cfg-ok-p num-dense num-sparse max-items))
        (cons 'err "invalid server feature or batch configuration"))
       ((and (not (null table-sizes)) (not (valid-table-sizes-loop table-sizes num-sparse)))
        (cons 'err "invalid server table-sizes configuration"))
@@ -241,11 +242,11 @@
   (def- validate-sparse-ids-loop ((ids (list i64)) (vocab i64) (tidx i64) (idx i64)) -> (pair sym any)
     (if (null ids)
       (cons 'ok t)
-      (let ((el (car ids)))
+      (let* ((el (car ids)) (code (rsk/rsk-sparse-id-code el vocab)))
         (cond
-          ((fx< el 0)
+          ((fx= code 1)
            (cons 'err (cat "sparse[" (str tidx) "][" (str idx) "]: sparse ID must be non-negative")))
-          ((and (fx> vocab 0) (fx>= el vocab))
+          ((fx= code 2)
            (cons 'err (cat "sparse[" (str tidx) "][" (str idx) "]: sparse ID " (str el)
                            " out of table range [0, " (str vocab) ")")))
           (t (validate-sparse-ids-loop (cdr ids) vocab tidx (fx+ idx 1)))))))
@@ -258,7 +259,7 @@
       (let ((bag (car bags))
             (vocab (if (pairp tsizes) (car tsizes) 0))
             (next-ts (if (pairp tsizes) (cdr tsizes) nil)))
-        (if (fx> (len bag) 4096)
+        (if (not (rsk/rsk-bag-len-ok-p (len bag)))
           (cons 'err (cat "sparse[" (str tidx) "]: bag length exceeds maximum 4096"))
           (let ((rb (validate-sparse-ids-loop bag vocab tidx 0)))
             (if (eq (car rb) 'err)
@@ -295,7 +296,7 @@
     (let* ((items (predictrequest-items req))
            (n (len items)))
       (cond
-        ((or (fx<= num-dense 0) (fx< num-sparse 0) (fx<= max-items 0))
+        ((not (rsk/rsk-serve-cfg-ok-p num-dense num-sparse max-items))
          (cons 'err "invalid server feature or batch configuration"))
         ((and (not (null table-sizes)) (not (valid-table-sizes-loop table-sizes num-sparse)))
          (cons 'err "invalid server table-sizes configuration"))
@@ -830,7 +831,7 @@
                               (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
     (let ((total-len (len raw)))
       (cond
-        ((or (fx<= num-dense 0) (fx< num-sparse 0) (fx<= max-items 0))
+        ((not (rsk/rsk-serve-cfg-ok-p num-dense num-sparse max-items))
          (cons 'err "binary predict: invalid server feature or batch configuration"))
         ((fx< total-len 20) (cons 'err "binary predict: payload shorter than 20-byte header"))
         ((and (not (null table-sizes)) (not (fx= (len table-sizes) num-sparse)))

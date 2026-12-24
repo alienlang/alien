@@ -7,6 +7,7 @@
 ;;; and provides zero-pad dense/offset/index packers and active output slicers.
 
 (module ml.recsys_serve_pool
+  (import ml.recsys_serving_contracts :as rsk)
   (export BucketRoute make-bucketroute bucketroute-p
           bucketroute-bucket-cap bucketroute-actual-b bucketroute-pad-rows
           bucketroute-slice-start bucketroute-slice-end
@@ -557,11 +558,6 @@
   ;; Zero-Pad Request Packing & Active Output Slicing Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; True when a * b fits safely below 2^31 for packed vector lengths.
-  (def- safe-mul-p ((a i64) (b i64)) -> bool
-    (and (fx>= a 0) (fx>= b 0)
-         (or (fx= b 0) (fx<= a (fx/ 2147483647 b)))))
-
   ;; Copies n f32 elements from src[0..n) into dst[0..n).
   (def- copy-f32-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> f32-vec
     (if (fx>= i n)
@@ -574,7 +570,7 @@
     (cond
       ((or (fx< b 1) (fx< b-cap b) (fx< dense-in 1))
        (cons 'err "serve-pool-pad-dense-f32: require 1 <= b <= b-cap and dense-in >= 1"))
-      ((not (safe-mul-p b-cap dense-in))
+      ((not (rsk/rsk-safe-mul-p b-cap dense-in))
        (cons 'err "serve-pool-pad-dense-f32: padded element count overflow"))
       ((not (fx= (len x) (fx* b dense-in)))
        (cons 'err (cat "serve-pool-pad-dense-f32: expected len " (str (fx* b dense-in))
@@ -588,7 +584,7 @@
   (def- offsets-i32-ok-p ((offs i32-vec) (i i64) (n i64) (prev i64)) -> bool
     (if (fx>= i n) t
       (let ((cur (at offs i)))
-        (if (fx< cur prev) nil (offsets-i32-ok-p offs (fx+ i 1) n cur)))))
+        (if (not (rsk/rsk-offset-step-ok-p prev cur)) nil (offsets-i32-ok-p offs (fx+ i 1) n cur)))))
 
   ;; Copies b live offsets and b-cap - b empty trailing bag offsets for one table t in i32-vec.
   (def- pad-table-i32-loop ((src i32-vec) (dst !i32-vec) (sbase i64) (dbase i64)
@@ -604,8 +600,8 @@
                                 (n-tables i64) (b i64) (b-cap i64)) -> i32-vec
     (if (fx>= t-idx n-tables)
       (put dst (fx* n-tables b-cap) (at src (fx* n-tables b)))
-      (let* ((sbase (fx* t-idx b))
-             (dbase (fx* t-idx b-cap))
+      (let* ((sbase (rsk/rsk-row-index t-idx b 0))
+             (dbase (rsk/rsk-row-index t-idx b-cap 0))
              (end-val (at src (fx+ sbase b)))
              ((d1 !i32-vec) (pad-table-i32-loop src dst sbase dbase 0 b b-cap end-val)))
         (pad-offsets-i32-tables src d1 (fx+ t-idx 1) n-tables b b-cap))))
@@ -615,7 +611,7 @@
     (cond
       ((or (fx< n-tables 1) (fx< b 1) (fx< b-cap b))
        (cons 'err "serve-pool-pad-offsets-i32: require n-tables >= 1 and 1 <= b <= b-cap"))
-      ((not (safe-mul-p n-tables b-cap))
+      ((not (rsk/rsk-safe-mul-p n-tables b-cap))
        (cons 'err "serve-pool-pad-offsets-i32: padded offset count overflow"))
       ((not (fx= (len offsets) (fx+ (fx* n-tables b) 1)))
        (cons 'err (cat "serve-pool-pad-offsets-i32: expected len " (str (fx+ (fx* n-tables b) 1))
@@ -633,7 +629,7 @@
   (def- offsets-i64-ok-p ((offs i64-vec) (i i64) (n i64) (prev i64)) -> bool
     (if (fx>= i n) t
       (let ((cur (at offs i)))
-        (if (fx< cur prev) nil (offsets-i64-ok-p offs (fx+ i 1) n cur)))))
+        (if (not (rsk/rsk-offset-step-ok-p prev cur)) nil (offsets-i64-ok-p offs (fx+ i 1) n cur)))))
 
   ;; Copies b live offsets and b-cap - b empty trailing bag offsets for one table t in i64-vec.
   (def- pad-table-i64-loop ((src i64-vec) (dst !i64-vec) (sbase i64) (dbase i64)
@@ -649,8 +645,8 @@
                                 (n-tables i64) (b i64) (b-cap i64)) -> i64-vec
     (if (fx>= t-idx n-tables)
       (put dst (fx* n-tables b-cap) (at src (fx* n-tables b)))
-      (let* ((sbase (fx* t-idx b))
-             (dbase (fx* t-idx b-cap))
+      (let* ((sbase (rsk/rsk-row-index t-idx b 0))
+             (dbase (rsk/rsk-row-index t-idx b-cap 0))
              (end-val (at src (fx+ sbase b)))
              ((d1 !i64-vec) (pad-table-i64-loop src dst sbase dbase 0 b b-cap end-val)))
         (pad-offsets-i64-tables src d1 (fx+ t-idx 1) n-tables b b-cap))))
@@ -660,7 +656,7 @@
     (cond
       ((or (fx< n-tables 1) (fx< b 1) (fx< b-cap b))
        (cons 'err "serve-pool-pad-offsets-i64: require n-tables >= 1 and 1 <= b <= b-cap"))
-      ((not (safe-mul-p n-tables b-cap))
+      ((not (rsk/rsk-safe-mul-p n-tables b-cap))
        (cons 'err "serve-pool-pad-offsets-i64: padded offset count overflow"))
       ((not (fx= (len offsets) (fx+ (fx* n-tables b) 1)))
        (cons 'err (cat "serve-pool-pad-offsets-i64: expected len " (str (fx+ (fx* n-tables b) 1))
@@ -700,7 +696,7 @@
     (cond
       ((or (fx< b 1) (fx< b-cap b) (fx< out-cols 1))
        (cons 'err "serve-pool-slice-out-f32: require 1 <= b <= b-cap and out-cols >= 1"))
-      ((not (safe-mul-p b-cap out-cols))
+      ((not (rsk/rsk-safe-mul-p b-cap out-cols))
        (cons 'err "serve-pool-slice-out-f32: padded element count overflow"))
       ((not (fx= (len y) (fx* b-cap out-cols)))
        (cons 'err (cat "serve-pool-slice-out-f32: expected len " (str (fx* b-cap out-cols))

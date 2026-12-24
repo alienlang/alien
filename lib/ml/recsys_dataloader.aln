@@ -21,6 +21,7 @@
   (import ml.cuda_streams :as cs)
   (import ml.bin_codec :as bc)
   (import ml.math_pure :as mp)
+  (import ml.recsys_serving_contracts :as rsk)
   (export DlrmDataCfg make-dlrmdatacfg dlrmdatacfg-p
           dlrmdatacfg-num-samples dlrmdatacfg-batch-size dlrmdatacfg-in-dim
           dlrmdatacfg-nt dlrmdatacfg-vocab-size dlrmdatacfg-bag-len
@@ -664,7 +665,7 @@
   ;; Records stream-0 compute completion for slot sidx so h2d-stream waits before overwriting it.
   (def recsys-loader-mark-consumed! ((sess rt/RtSession) (ld RecSysLoader) (sidx i64))
     -> (pair sym any) (!io !net !try)
-    (if (not (or (fx= sidx 0) (fx= sidx 1)))
+    (if (not (rsk/rsk-ring-slot-ok-p sidx))
       (cons 'err (cat "recsys-loader-mark-consumed!: invalid slot index " (str sidx)))
       (let* ((h2d-s (recsysloader-h2d-stream ld))
              (cev (loader-comp-event ld sidx))
@@ -712,7 +713,7 @@
                (h2d-s (recsysloader-h2d-stream ld1))
                (ev (loader-event ld1 sidx))
                (cev (loader-comp-event ld1 sidx))
-               (need-wait (and (fx> h2d-s 0) (fx> cev 0) (loader-slot-used-p ld1 sidx)))
+               (need-wait (rsk/rsk-ring-wait-p h2d-s cev (loader-slot-used-p ld1 sidx)))
                (wr (if need-wait (cs/stream-wait-event! sess h2d-s cev) (cons 'ok ""))))
           (if (eq (car wr) 'err)
             wr
@@ -796,7 +797,7 @@
                     (cons 'ok (cons batch
                                     (loader-with-state ld1 (recsysloader-perm ld1)
                                                        (recsysloader-epoch ld1) (fx+ cur 1)
-                                                       (fx- 1 fs) nil nil
+                                                       (rsk/rsk-ring-next-slot fs) nil nil
                                                        (recsysloader-slot0-used ld1)
                                                        (recsysloader-slot1-used ld1) fs))))))))))))
 

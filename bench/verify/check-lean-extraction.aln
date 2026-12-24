@@ -437,6 +437,11 @@
       (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln")
       (list "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
       "./build/alien-lean --file lib/ml_mobile/verify_plan.aln --module MlMobilePlanContracts --import-prelude --out bench/verify/ml_mobile/MlMobilePlanContracts.lean")
+    (script-entry "recsys-serving" "bench/verify/ml/check-recsys-serving-extraction.aln" (list "--check")
+      (list "bench/verify/ml/RecSysServingKernelExtracted.lean")
+      (list "lib/ml/recsys_serving_contracts.aln")
+      (list "bench/verify/ml/RecSysServingKernelProofs.lean")
+      "./bench/verify/ml/check-recsys-serving-extraction.aln --generate")
     (script-entry "web-w7-vectors" "tools/scripts/gen-w7-vectors.aln" (list "--check")
       nil
       (list "tests/web/w7_vectors.sexp" "bench/verify/rv_w7_vectors.aln"

@@ -1,0 +1,271 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/ml/check_recsys_serving_mutants.aln -- Tier A production fault gate
+;;; Each case plants one semantic fault in a scratch copy of the shipped
+;;; lib/ml/recsys_serving_contracts.aln, re-runs build/alien --expand-macros and
+;;; build/alien-lean --typed --import-prelude on that copy, then asks Lean two
+;;; questions about the freshly extracted code. A concrete counterexample probe
+;;; must compile, proving the mutant really admits the bad behavior, and the
+;;; unchanged RecSysServingKernelProofs.lean must fail against the same mutant.
+;;; A stale pin, a syntax error, or a missing file therefore cannot count as a
+;;; kill. The clean extraction and proofs replay in the same run.
+;;; Run from the repo root:
+;;;   build/alien-run --lib-dir lib bench/verify/ml/check_recsys_serving_mutants.aln [--lean /abs/path] [--jobs N]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Shipped source the gate mutates in scratch copies.
+(def- source-path () -> str "lib/ml/recsys_serving_contracts.aln")
+;; Unchanged proof module compiled against each freshly extracted mutant.
+(def- proof-path () -> str "bench/verify/ml/RecSysServingKernelProofs.lean")
+
+;; Planted faults as #(id theorem anchor replacement counterexample), one per
+;; extracted function. The probe is a Lean example about the extracted
+;; AlienNative function, and the named theorem must be where Lean fails.
+(def- mutants () -> (list (tuple str str str str str))
+  (list
+    (vec "01-safe-mul" "safe_mul_iff" "(or (fx= b 0) (fx<= a (fx/ 2147483647 b)))" "t"
+         "example : AlienNative.ml_recsys_serving_contracts_rsk_safe_mul_p (Int64.ofInt 100000) (Int64.ofInt 100000) = true := by decide")
+    (vec "02-offset-step" "offset_step_iff" "(def rsk-offset-step-ok-p ((prev i64) (cur i64)) -> bool (fx<= prev cur))" "(def rsk-offset-step-ok-p ((prev i64) (cur i64)) -> bool (fx<= cur prev))"
+         "example : AlienNative.ml_recsys_serving_contracts_rsk_offset_step_ok_p (Int64.ofInt 5) (Int64.ofInt 3) = true := by decide")
+    (vec "03-row-index" "row_index_eq" "(fx+ (fx* row stride) off)" "(fx* row stride)"
+         "example : (AlienNative.ml_recsys_serving_contracts_rsk_row_index (Int64.ofInt 1) (Int64.ofInt 10) (Int64.ofInt 3)).toInt = 10 := by decide")
+    (vec "04-tile-count" "tile_count_eq" "(fx/ (fx+ len (fx- bm 1)) bm)" "(fx/ len bm)"
+         "example : (AlienNative.ml_recsys_serving_contracts_rsk_tile_count (Int64.ofInt 65) (Int64.ofInt 64)).toInt = 1 := by decide")
+    (vec "05-seq-step" "seq_step_code_eq" "((fx< len 0) 1)" "((fx< len 0) 0)"
+         "example : (AlienNative.ml_recsys_serving_contracts_rsk_seq_step_code (Int64.ofInt 0) (Int64.ofInt (-1)) (Int64.ofInt 10) (Int64.ofInt 10)).toInt = 0 := by decide")
+    (vec "06-serve-cfg" "serve_cfg_iff" "(fx> num-dense 0)" "(fx>= num-dense 0)"
+         "example : AlienNative.ml_recsys_serving_contracts_rsk_serve_cfg_ok_p (Int64.ofInt 0) (Int64.ofInt 0) (Int64.ofInt 1) = true := by decide")
+    (vec "07-reload-start" "reload_start_iff" "(fx= inflight 0)" "t"
+         "example : AlienNative.ml_recsys_serving_contracts_rsk_reload_start_ok_p (Int64.ofInt 1) (Int64.ofInt 0) (Int64.ofInt 0) (Int64.ofInt 0) (Int64.ofInt 1) (Int64.ofInt 0) = true := by decide")
+    (vec "08-reload-commit" "reload_commit_iff" "(fx= failed-len 0)" "t"
+         "example : AlienNative.ml_recsys_serving_contracts_rsk_reload_commit_ok_p true (Int64.ofInt 1) (Int64.ofInt 1) = true := by decide")
+    (vec "09-sparse-id" "sparse_id_code_eq" "(fx>= el vocab)" "(fx> el vocab)"
+         "example : (AlienNative.ml_recsys_serving_contracts_rsk_sparse_id_code (Int64.ofInt 16) (Int64.ofInt 16)).toInt = 0 := by decide")
+    (vec "10-bag-len" "bag_len_iff" "(fx<= n 4096)" "(fx<= n 4097)"
+         "example : AlienNative.ml_recsys_serving_contracts_rsk_bag_len_ok_p (Int64.ofInt 4097) = true := by decide")
+    (vec "11-mx-shape" "mx_shape_iff" "(fx= (fxmod k 32) 0)" "t"
+         "example : AlienNative.ml_recsys_serving_contracts_rsk_mx_shape_ok_p (Int64.ofInt 1) (Int64.ofInt 33) true = true := by decide")
+    (vec "12-pad128" "pad128_eq" "(fx+ n 127)" "n"
+         "example : (AlienNative.ml_recsys_serving_contracts_rsk_pad128 (Int64.ofInt 1)).toInt = 0 := by decide")
+    (vec "13-ring-slot" "ring_slot_iff" "(or (fx= s 0) (fx= s 1))" "(or (fx= s 0) (fx= s 2))"
+         "example : AlienNative.ml_recsys_serving_contracts_rsk_ring_slot_ok_p (Int64.ofInt 2) = true := by decide")
+    (vec "14-ring-next" "ring_next_slot" "(def rsk-ring-next-slot ((s i64)) -> i64 (fx- 1 s))" "(def rsk-ring-next-slot ((s i64)) -> i64 s)"
+         "example : (AlienNative.ml_recsys_serving_contracts_rsk_ring_next_slot (Int64.ofInt 0)).toInt = 0 := by decide")
+    (vec "15-ring-wait" "ring_wait_iff" "(and (fx> h2d 0) (fx> cev 0) used)" "(and (fx> h2d 0) (fx> cev 0))"
+         "example : AlienNative.ml_recsys_serving_contracts_rsk_ring_wait_p (Int64.ofInt 1) (Int64.ofInt 1) false = true := by decide")))
+
+;; Number of occurrences of needle in text from byte pos on.
+(def- count-from ((text str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((k (string-find text needle pos)))
+    (if (fx< k 0) acc (count-from text needle (fx+ k 1) (fx+ acc 1)))))
+
+;; First mutant whose anchor doesn't occur exactly once, or "" when every anchor is exact.
+(def- bad-anchor ((src str) (ms (list (tuple str str str str str)))) -> str
+  (if (null ms)
+    ""
+    (let ((m (car ms)))
+      (if (fx= (count-from src (at m 2) 0 0) 1)
+        (bad-anchor src (cdr ms))
+        (cat (at m 0) " (anchor occurs " (str (count-from src (at m 2) 0 0)) " times)")))))
+
+;; Run one command and return "" on success or its output on failure.
+(def- run-or-error ((argv (list str)) (env (list (pair str (? str))))) -> str (!fs-ro !exec !try)
+  (let ((r (sh/exec-timeout 300 env argv "")))
+    (if (fx= (at r 0) 0) "" (cat (str (at r 0)) ": " (at r 1) (at r 2)))))
+
+;; Compile the preludes once into shared/, so mutant cases only pay for their own modules.
+(def- build-preludes ((lean str) (tmp str)) -> str (!fs !exec !try)
+  (let* ((shared (sh/path-join tmp "shared"))
+         (_m (sh/mkdir-p shared))
+         (names (list "AlienPrelude" "AlienTypedPrelude" "AlienSimp")))
+    (build-preludes-loop lean shared names)))
+
+;; Copy and compile each prelude module in dependency order.
+(def- build-preludes-loop ((lean str) (shared str) (names (list str))) -> str (!fs !exec !try)
+  (if (null names)
+    ""
+    (let* ((n (car names))
+           (dst (sh/path-join shared (cat n ".lean")))
+           (_w (write-file dst (read-file (cat "bench/verify/" n ".lean"))))
+           (e (run-or-error (list lean "-DwarningAsError=true" (cat "--root=" shared) "-o" (sh/path-join shared (cat n ".olean")) dst)
+                            (list (cons "LEAN_PATH" shared)))))
+      (if (fx> (len e) 0) (cat n ": " e) (build-preludes-loop lean shared (cdr names))))))
+
+;; Prepare one case directory: mutated (or clean) Alien source, fresh typed extraction,
+;; the unchanged proofs, and the counterexample probe. Returns "" or an error.
+(def- prepare-case ((tmp str) (id str) (src str) (probe str)) -> str (!fs !exec !try)
+  (let* ((dir (sh/path-join tmp id))
+         (_m (sh/mkdir-p dir))
+         (aln (sh/path-join dir "recsys_serving_contracts.aln"))
+         (expanded (sh/path-join dir "expanded.aln"))
+         (_w (write-file aln src))
+         (_p (write-file (sh/path-join dir "RecSysServingKernelProofs.lean") (read-file (proof-path))))
+         (_q (write-file (sh/path-join dir "Probe.lean")
+                         (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\n"
+                              "import RecSysServingKernelExtracted\n"
+                              "open RecSysServingKernelExtracted\n" probe "\n")))
+         (e1 (run-or-error (list (sh/abs-path "build/alien") "--expand-macros" "--file" aln
+                                 "--lib-dir" "lib" "--out" expanded) nil)))
+    (if (fx> (len e1) 0)
+      (cat id " expand-macros " e1)
+      (let ((e2 (run-or-error (list (sh/abs-path "build/alien-lean") "--file" expanded
+                                    "--module" "RecSysServingKernelExtracted" "--import-prelude" "--typed"
+                                    "--out" (sh/path-join dir "RecSysServingKernelExtracted.lean")) nil)))
+        (if (fx> (len e2) 0) (cat id " alien-lean " e2) "")))))
+
+;; Prepare the clean case and every mutant in order; extraction is fast and sequential is clearer.
+(def- prepare-all ((tmp str) (src str) (ms (list (tuple str str str str str)))) -> str (!fs !exec !try)
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (e (prepare-case tmp (at m 0) (s/replace-all src (at m 2) (at m 3)) (at m 4))))
+      (if (fx> (len e) 0) e (prepare-all tmp src (cdr ms))))))
+
+;; One parallel Lean job compiling file in a case directory against the shared preludes.
+(def- lean-job ((lean str) (tmp str) (id str) (file str) (olean bool)) -> any
+  (let* ((dir (sh/path-join tmp id))
+         (env (list (cons "LEAN_PATH" (cat dir ":" (sh/path-join tmp "shared")))))
+         (argv (if olean
+                 (list lean "-DwarningAsError=true" (cat "--root=" dir) "-o"
+                       (sh/path-join dir "RecSysServingKernelExtracted.olean") (sh/path-join dir file))
+                 (list lean "-DwarningAsError=true" (cat "--root=" dir) (sh/path-join dir file)))))
+    (vec (cat id "/" file) argv env nil 600)))
+
+;; Jobs for one phase across case ids.
+(def- jobs-for ((lean str) (tmp str) (ids (list str)) (file str) (olean bool)
+                (acc (list any))) -> (list any)
+  (if (null ids) (reverse acc)
+    (jobs-for lean tmp (cdr ids) file olean (cons (lean-job lean tmp (car ids) file olean) acc))))
+
+;; Result vector for id, or a failing placeholder when the job never ran.
+(def- result-of ((rs (list any)) (id str)) -> any
+  (cond
+    ((null rs) (vec id 127 "" "job did not run" 0))
+    ((equal (at (car rs) 0) id) (car rs))
+    (t (result-of (cdr rs) id))))
+
+;; First extraction-compile failure among cases, or "".
+(def- extraction-error ((rs (list any)) (ids (list str))) -> str
+  (if (null ids)
+    ""
+    (let ((r (result-of rs (cat (car ids) "/RecSysServingKernelExtracted.lean"))))
+      (if (fx= (at r 1) 0)
+        (extraction-error rs (cdr ids))
+        (cat (car ids) " extracted module rc=" (str (at r 1)) ": "
+             (s/trunc (s/trim (cat (at r 2) (at r 3))) 600 "..."))))))
+
+;; First line index at or after i whose line starts with prefix, or the line count.
+(def- find-line ((lines (list str)) (i i64) (prefix str)) -> i64
+  (cond
+    ((null lines) i)
+    ((s/starts-with (car lines) prefix) i)
+    (t (find-line (cdr lines) (fx+ i 1) prefix))))
+
+;; Lines after the first n.
+(def- drop-lines ((n i64) (lines (list str))) -> (list str)
+  (if (or (fx<= n 0) (null lines)) lines (drop-lines (fx- n 1) (cdr lines))))
+
+;; Line range [start, end) of a named theorem in the proof module, 1-based.
+(def- theorem-range ((lines (list str)) (name str)) -> (pair i64 i64)
+  (let* ((start (find-line lines 1 (cat "theorem " name " ")))
+         (rest (drop-lines start lines))
+         (a (find-line rest (fx+ start 1) "theorem "))
+         (b (find-line rest (fx+ start 1) "private theorem ")))
+    (cons start (if (fx< a b) a b))))
+
+;; True when Lean output carries an error inside [start, end) of the proof module.
+(def- error-in-range-p ((out str) (pos i64) (start i64) (end i64)) -> bool
+  (let ((k (string-find out "RecSysServingKernelProofs.lean:" pos)))
+    (if (fx< k 0)
+      nil
+      (let* ((p (fx+ k 31))
+             (q (string-find out ":" p))
+             (n (if (fx> q p) (s/parse-pos-int (sub out p q)) nil)))
+        (or (and (not (null n)) (fx>= n start) (fx< n end)
+                 (s/contains (sub out q (fx+ q 40)) "error"))
+            (error-in-range-p out (fx+ k 1) start end))))))
+
+;; A kill needs both halves: the counterexample compiles and the proofs fail with a real error.
+(def- report-mutants ((rs (list any)) (ms (list (tuple str str str str str)))
+                      (lines (list str)) (killed i64)) -> i64 !io
+  (if (null ms)
+    killed
+    (let* ((m (car ms))
+           (proof (result-of rs (cat (at m 0) "/RecSysServingKernelProofs.lean")))
+           (probe (result-of rs (cat (at m 0) "/Probe.lean")))
+           (out (cat (at proof 2) (at proof 3)))
+           (range (theorem-range lines (at m 1)))
+           (named (error-in-range-p out 0 (car range) (cdr range)))
+           (ok (and (not (fx= (at proof 1) 0)) named (fx= (at probe 1) 0))))
+      (print (cat (if ok "[KILLED] " "[SURVIVED] ") (at m 0) " -> " (at m 1)
+                  " proof rc=" (str (at proof 1)) " named-theorem-error=" (str named)
+                  " counterexample rc=" (str (at probe 1))
+                  (if ok "" (cat ": " (s/trunc (s/trim (cat out (at probe 2) (at probe 3))) 600 "...")))))
+      (report-mutants rs (cdr ms) lines (if ok (fx+ killed 1) killed)))))
+
+;; Mutant ids in order.
+(def- mutant-ids ((ms (list (tuple str str str str str))) (acc (list str))) -> (list str)
+  (if (null ms) (reverse acc) (mutant-ids (cdr ms) (cons (at (car ms) 0) acc))))
+
+;; Value following flag in args, or nil when the flag is absent or last.
+(def- flag-value ((args (list str)) (flag str)) -> (? str)
+  (cond
+    ((or (null args) (null (cdr args))) nil)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (flag-value (cdr args) flag))))
+
+;; Worker count from --jobs N (default 4; sh/run-parallel clamps it to 1..16).
+(def- jobs-arg ((args (list str))) -> i64
+  (let* ((v (flag-value args "--jobs"))
+         (n (if (null v) nil (s/parse-pos-int v))))
+    (if (null n) 4 n)))
+
+;; Preludes once, then extractions, then proofs and probes in parallel batches.
+(def- run-batch ((tmp str) (lean str) (jobs i64) (src str)) -> i64
+  (!io !fs !exec !actors !try)
+  (let* ((bad (bad-anchor src (mutants)))
+         (ids (mutant-ids (mutants) nil))
+         (all (cons "0-clean" ids)))
+    (cond
+      ((fx> (len bad) 0)
+       (progn (print-err (cat "[FAIL] mutant anchor is not exact: " bad)) 1))
+      (t
+       (let* ((e0 (build-preludes lean tmp))
+              (e1 (if (fx> (len e0) 0) e0 (prepare-case tmp "0-clean" src "example : True := trivial")))
+              (e2 (if (fx> (len e1) 0) e1 (prepare-all tmp src (mutants)))))
+         (if (fx> (len e2) 0)
+           (progn (print-err (cat "[FAIL] " e2)) 1)
+           (let* ((ext (sh/run-parallel jobs
+                         (jobs-for lean tmp all "RecSysServingKernelExtracted.lean" t nil)))
+                  (ee (extraction-error ext all)))
+             (if (fx> (len ee) 0)
+               (progn (print-err (cat "[FAIL] " ee)) 1)
+               (let* ((specs (append
+                               (jobs-for lean tmp all "RecSysServingKernelProofs.lean" nil nil)
+                               (jobs-for lean tmp ids "Probe.lean" nil nil)))
+                      (rs (sh/run-parallel jobs specs))
+                      (clean (result-of rs "0-clean/RecSysServingKernelProofs.lean"))
+                      (clean-ok (and (fx= (at clean 1) 0)
+                                     (fx= (len (s/trim (cat (at clean 2) (at clean 3)))) 0)))
+                      (killed (report-mutants rs (mutants) (s/split-lines (read-file (proof-path))) 0)))
+                 (print (cat (if clean-ok "[PASS] " "[FAIL] ")
+                             "clean extraction and proofs replay silently rc=" (str (at clean 1))))
+                 (print (cat "check_recsys_serving_mutants: " (str killed) "/" (str (len ids))
+                             " production faults killed with checked counterexamples"))
+                 (if (and clean-ok (fx= killed (len ids)) (fx= (len ids) 15)) 0 1))))))))))
+
+;; Entry point: fail closed without lean, the shipped source, or the proofs.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (lean-arg (flag-value args "--lean"))
+         (lean (cond ((null lean-arg) (sh/find-lean))
+                     ((sh/safe-exe-p lean-arg) lean-arg)
+                     (t nil))))
+    (cond
+      ((not (and (sh/file-p (source-path)) (sh/file-p (proof-path))))
+       (progn (print-err "[FAIL] missing shipped contracts or proofs") 1))
+      ((null lean)
+       (progn (print-err "[FAIL] lean not found (the mutant gate is the point of this script)") 1))
+      (t (sh/with-temp-dir "recsys-mutants"
+           (lambda ((tmp str)) -> i64 (run-batch tmp lean (jobs-arg args) (read-file (source-path)))))))))
