@@ -881,12 +881,13 @@
   (let ((td (xac-getenv "TMPDIR")))
     (if (and (stringp td) (fx> (len td) 0)) td "/tmp")))
 
-;; Create a mode-0700 private temporary directory under $TMPDIR or /tmp using a single mktemp exec when possible.
+;; Create a mode-0700 directory under $TMPDIR or /tmp. The random suffix has no spaces, so only mktemp's newline is dropped.
 (def xac-mktemp-dir ((pfx str)) -> (xac-Result str) (!fs-ro !exec !try)
   (let* ((template (xac-path-join (xac-tmp-base) (cat pfx ".XXXXXX")))
          (ex (sys-exec (list "mktemp" "-d" "--" template) ""))
          (rc (nth 0 ex))
-         (out (xac-trim (nth 1 ex))))
+         (raw (nth 1 ex))
+         (out (sub raw 0 (xac-trim-right raw 0 (len raw)))))
     (if (and (fx= rc 0) (fx> (len out) 0))
       (let ((st (xac-try-lstat out)))
         (if (and (not (null st)) (fx= (fxand (nth 2 st) 4095) 448))
@@ -1268,7 +1269,7 @@
 ;; Print the --lib, --function-sections, --freestanding, and C-ABI flags of the Target & Output help section.
 (def xac-print-help-lib () -> i64 !io
   (progn
-    (print "  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
+    (print "  --lib                     Library mode with --out-obj, --link-shared, --link-staticlib or --check-only (implicit on iOS)")
     (print "  --lib-prefix <ident>      ASCII C prefix for emitted library lifecycle exports (6 core + hosted POSIX ext-bytes)")
     (print "  --lib-tc=gs|r15           x86-64-linux --lib TC base register: gs (default) or r15 (closed bundle, no %gs/arch_prctl)")
     (print "  --lib-shared-rt           --lib --out-obj: emit user code + module desc only (zero rt_* bodies; links with --emit-lib-rt)")
@@ -1449,21 +1450,15 @@
   (let ((tgt (get opts "target")))
     (and (not (null tgt)) (not (equal tgt "x86-64-linux")))))
 
-;; Check whether any object-emission or host-linking output flag is active (including the native macOS temporary
-;; link `darwin-tmp-link`).
+;; Include private library checks and temporary macOS links in object-mode validation.
 (def xac-obj-mode-p ((opts xac-Opts)) -> bool
-  (or (not (null (get opts "out-obj")))
-      (get opts "darwin-tmp-link")
-      (not (null (get opts "link-exe")))
-      (not (null (get opts "link-shared")))
-      (not (null (get opts "link-staticlib")))))
+  (or (not (null (get opts "out-obj"))) (get opts "darwin-tmp-link")
+      (not (null (xac-link-mode opts))) (xac-lib-check-p opts)))
 
 ;; Check whether library mode is active (explicit --lib, iOS target, or --link-shared/--link-staticlib).
 (def xac-effective-lib-p ((opts xac-Opts)) -> bool
-  (or (not (null (get opts "lib")))
-      (xac-ios-target-p opts)
-      (not (null (get opts "link-shared")))
-      (not (null (get opts "link-staticlib")))))
+  (or (get opts "lib") (xac-ios-target-p opts)
+      (not (null (or (get opts "link-shared") (get opts "link-staticlib"))))))
 
 ;; Normalize target aliases to canonical triples before invoking the compiler.
 (def xac-target-table () -> any
@@ -1980,6 +1975,7 @@
       (cond
         ((not (null bk)) (xac-parse-args-loop rest (put opts bk t)))
         ((equal sk "lib-dir") (xac-take-lib-dir rest opts))
+        ((xac-starts-with-p a "--lib-dir=") (xac-take-lib-dir (cons (sub a 10 (len a)) rest) opts))
         ((not (null sk)) (xac-take-str a rest opts sk))
         ((not (null uk)) (xac-take-uint a rest opts uk))
         ((equal a "--assemble") (xac-take-assemble rest opts))

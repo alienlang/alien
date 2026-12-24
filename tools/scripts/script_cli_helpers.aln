@@ -17,6 +17,8 @@
         (cond
           ((or (equal flag "-h") (equal flag "--help")) (put opts "help" t))
           ((not (null switch-key)) (parse-packager-args rest (put opts switch-key t) switches values bad-prefix missing-msg validate))
+          ((s/starts-with flag "--lib-dir=")
+           (parse-packager-args (cons "--lib-dir" (cons (sub flag 10 (len flag)) rest)) opts switches values bad-prefix missing-msg validate))
           ((not (s/starts-with flag "--")) (cons 'err (cat "unexpected argument: " flag)))
           (t
            (let ((key (get values flag)))
@@ -25,7 +27,8 @@
                ((or (null rest) (s/starts-with (car rest) bad-prefix)) (cons 'err (cat missing-msg flag)))
                (t (let* ((v (car rest)) (err (funcall validate flag v)))
                     (if (null err)
-                      (parse-packager-args (cdr rest) (put opts key v) switches values bad-prefix missing-msg validate)
+                      (let ((value (if (equal flag "--lib-dir") (cons v (cons flag (get opts key))) v)))
+                        (parse-packager-args (cdr rest) (put opts key value) switches values bad-prefix missing-msg validate))
                       (cons 'err err)))))))))))
 
   ;; Return the first usable command without changing candidate precedence or sh/exec-p errors.

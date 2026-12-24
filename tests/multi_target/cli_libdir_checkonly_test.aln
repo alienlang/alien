@@ -1,0 +1,121 @@
+#!/usr/bin/env alien-run
+;;; Exercise ordered import roots and artifact-free library checks through the public CLI.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Run in the fixture directory so even an implicit output in the working directory is visible.
+(def- expect ((dir str) (args (list str)) (success bool) (text str)) -> bool (!io !exec)
+  (let ((r (sh/exec-in-dir dir nil args "")))
+    (if (and (eq success (fx= (at r 0) 0)) (s/contains (if success (at r 1) (at r 2)) text))
+      t
+      (progn (print-err (cat "FAIL: " (string-join args " ") " (rc=" (str (at r 0)) ")\n" (at r 1) (at r 2))) nil))))
+
+;; The two roots each contribute a required module and compete for the third.
+(def- ordered ((dir str) (alien str) (first str) (second str) (want str)) -> bool (!io !fs !exec)
+  (let* ((args (list alien "--lib-dir" first "--lib-dir" second "--file" "app.aln"))
+         (bin (sh/path-join dir "app")))
+    (and (expect dir (append args (list "--check-only")) t "no artifact")
+         (expect dir (append args (list "--bin" bin)) t "Built")
+         (expect dir (list bin "--call" "main") t want)
+         (sys-unlink bin))))
+
+;; The runner resolves its own dependencies; the optimizer and IR verifier must see the same roots.
+(def- tools ((dir str) (bin str)) -> bool (!io !exec)
+  (let* ((roots (list "--lib-dir=a" "--lib-dir=b"))
+         (file (append roots (list "--file" "app.aln"))))
+    (and (expect dir (append (list (sh/path-join bin "alien-run") "--no-cache") roots (list "script.aln")) t "31\n")
+         (expect dir (cons (sh/path-join bin "alien-opt") file) t "(def main")
+         (expect dir (cons (sh/path-join bin "alien-ir-verify") file) t "IR-VERIFY PASS"))))
+
+;; Root a shadows fx*, so the optimizer must keep the call; root b does not, so it must reduce the multiplication.
+(def- optimizer ((dir str) (bin str)) -> bool (!io !exec)
+  (let ((opt (sh/path-join bin "alien-opt")) (file (list "--file" "opt.aln")))
+    (and (expect dir (append (list opt "--lib-dir=a" "--lib-dir=b") file) t "(fx* x 8)")
+         (expect dir (append (list opt "--lib-dir=b" "--lib-dir=a") file) t "(fxshl x 3)"))))
+
+;; Staging must work under a TMPDIR with a leading space and leave it empty after success and failure.
+(def- staging ((dir str) (alien str)) -> bool (!io !fs !exec)
+  (let* ((tmp (sh/path-join dir " tmp"))
+         (roots (list "--lib-dir=a" "--lib-dir=b" "--check-only"))
+         (args (append (list "env" "TMPDIR= tmp" alien) roots)))
+    (sh/mkdir-p tmp)
+    (and (expect dir (append args (list "--file" "app.aln")) t "no artifact")
+         (expect dir (append args (list "--lib" "--file" "entry.aln")) t "no artifact")
+         (expect dir (append args (list "--lib" "--file" "bad.aln")) nil "Type error")
+         (null (sys-readdir tmp)))))
+
+;; Use no main of either kind. A rejected output flag and a real type diagnostic guard against false successes.
+(def- library ((dir str) (alien str)) -> bool (!io !fs-ro !exec)
+  (let* ((args (list alien "--check-only" "--lib" "--lib-dir" "a" "--lib-dir" "b" "--file" "entry.aln"))
+         (before (sys-readdir dir)))
+    (and (expect dir args t "no artifact")
+         (expect dir (append args (list "--target" "wasm32-web" "--json")) t "\"stage\":\"check\"")
+         (expect dir (append args (list "--target" "wasm32-web" "--wasm-no-eh")) t "no artifact")
+         (expect dir (append args (list "--target" "wasm32-web" "--wasm-compact")) t "no artifact")
+         (expect dir (append args (list "--target" "wasm32-web" "--wasm-embedded" "--wasm-minimal-abi")) t "no artifact")
+         (expect dir (append args (list "-O2" "--opt-notes" "--json")) t "\"opt_notes\":")
+         (expect dir (list alien "--lib" "--check-only" "--file" "invalid.aln") nil "undefined target function")
+         (expect dir (list alien "--lib" "--check-only" "--file" "bad.aln") nil "Type error")
+         (expect dir (append args (list "--out-obj" "output.o")) nil "cannot be combined")
+         (expect dir (append args (list "--emit-header" "output.h")) nil "cannot be combined")
+         (equal before (sys-readdir dir)))))
+
+;; Only a check that resolves the shadowed module in the correct order can distinguish these inputs.
+(def- shadow ((dir str) (alien str) (bin str)) -> bool (!io !fs !exec)
+  (let ((args (list alien "--check-only" "--file" "app.aln"))
+        (verify (list (sh/path-join bin "alien-ir-verify") "--file" "app.aln")))
+    (write-file (sh/path-join dir "b/pick.aln") "(module pick (export chosen) (def chosen () -> str \"wrong\"))\n")
+    (and (expect dir (append args (list "--lib-dir=a" "--lib-dir=b")) t "no artifact")
+         (expect dir (append args (list "--lib-dir=b" "--lib-dir" "a")) nil "Type error")
+         (expect dir (append verify (list "--lib-dir=a" "--lib-dir=b")) t "IR-VERIFY PASS")
+         (expect dir (append verify (list "--lib-dir=b" "--lib-dir=a")) nil "Type error")
+         (expect dir (list (car verify) "--file" "plain.aln" "--lib-dir=") nil "missing value for --lib-dir"))))
+
+;; Exercise both value spellings on the PGO wrapper and use packaging plans without requiring mobile SDKs.
+(def- wrappers ((dir str) (bin str)) -> bool (!io !fs-ro !exec)
+  (let* ((run (list (sh/path-join bin "alien-run") "--lib-dir" "lib"))
+         (a (sh/path-join dir "a")) (b (sh/path-join dir "b"))
+         (out (sh/path-join dir "app.alnpgo"))
+         (pkg (list "--plan-only" "--name" "Total" "--alien" (sh/path-join bin "alien")
+                    "--file" (sh/path-join dir "entry.aln") "--lib-dir" a (cat "--lib-dir=" b)))
+         (plan (sh/path-join dir "apple/xcframework-plan.json")))
+    (and (expect "." (append run (list "tools/scripts/alien-pgo-profile.aln" "--emit-marks" (sh/path-join dir "app.aln")
+                                      "--target" "x64-m4b" (cat "--lib-dir=" a) "--lib-dir" b "--out" out)) t "")
+         (sh/file-p out)
+         (expect "." (append run (list "tools/scripts/build-xcframework.aln" "--out" (sh/path-join dir "apple")) pkg) t "plan:")
+         (s/contains (read-file plan) "\"--lib-dir\",\"../a\",\"--lib-dir\",\"../b\"")
+         (expect "." (append run (list "tools/scripts/build-android-aar.aln" "--package" "org.example.math"
+                                      "--out" (sh/path-join dir "android")) pkg) t "alien-android-aar-plan"))))
+
+;; Check that both the selected definition and the dependency set survive the driver/compiler boundary.
+(def- suite ((dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((bin (sh/realpath (or (sh/getenv "BUILD") "build")))
+         (alien (sh/path-join bin "alien"))
+         (imports "(import lhs)\n(import rhs)\n(import pick)\n")
+         (sum "(fx+ (left) (fx+ (right) (chosen)))")
+         (abi "(export-c \"total\" total () -> i32 :on-error -1)\n"))
+    (sh/mkdir-p (sh/path-join dir "a"))
+    (sh/mkdir-p (sh/path-join dir "b"))
+    (write-file (sh/path-join dir "a/lhs.aln") "(module lhs (export left) (def left () -> i64 10))\n")
+    (write-file (sh/path-join dir "b/rhs.aln") "(module rhs (export right) (def right () -> i64 20))\n")
+    (write-file (sh/path-join dir "a/pick.aln") "(module pick (export chosen) (def chosen () -> i64 1))\n")
+    (write-file (sh/path-join dir "b/pick.aln") "(module pick (export chosen) (def chosen () -> i64 2))\n")
+    (write-file (sh/path-join dir "app.aln") (cat imports "(def main () -> i64 " sum ")\n"))
+    (write-file (sh/path-join dir "a/ops.aln") "(module ops (export fx*) (def fx* ((x i64) (y i64)) -> i64 (fx- x y)))\n")
+    (write-file (sh/path-join dir "b/ops.aln") "(module ops (export other) (def other () -> i64 1))\n")
+    (write-file (sh/path-join dir "opt.aln") "(import ops)\n(def main ((x i64)) -> i64 (fx* x 8))\n")
+    (write-file (sh/path-join dir "plain.aln") "(def main () -> i64 7)\n")
+    (write-file (sh/path-join dir "script.aln") (cat imports "(def xa-cli-main () -> i64 !io (progn (print " sum ") 0))\n"))
+    (write-file (sh/path-join dir "entry.aln") (cat imports "(def- total () -> i64 " sum ")\n" abi))
+    (write-file (sh/path-join dir "bad.aln") (cat "(def- total () -> i64 \"wrong\")\n" abi))
+    (write-file (sh/path-join dir "invalid.aln") "(export-c \"total\" missing () -> i32 :on-error -1)\n")
+    (if (and (ordered dir alien "a" "b" "31\n") (ordered dir alien "b" "a" "32\n")
+             (tools dir bin) (optimizer dir bin) (library dir alien) (staging dir alien)
+             (wrappers dir bin) (shadow dir alien bin))
+      (progn (print "cli_libdir_checkonly_test: PASS") 0)
+      (progn (print-err "cli_libdir_checkonly_test: FAIL") 1))))
+
+;; Always remove generated sources and executables, including on a failed assertion.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "cli-roots" suite))

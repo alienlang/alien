@@ -5,7 +5,7 @@
 ;;; then runs `xcodebuild -create-xcframework` when xcodebuild exists; otherwise it writes a deterministic
 ;;; build plan/manifest (xcframework-plan.json) and prints [SKIP] xcodebuild not found.
 ;;; Usage: tools/scripts/build-xcframework.aln --file <src.aln> --name <Name> [--out <dir>] [--lib-prefix <pfx>]
-;;;        [--minos-macos <ver>] [--minos-ios <ver>] [--alien <path>] [--lib-dir <dir>] [-O2] [--plan-only | --dry-run]
+;;;        [--minos-macos <ver>] [--minos-ios <ver>] [--alien <path>] [--lib-dir <dir>]... [-O2] [--plan-only | --dry-run]
 ;;;        [--acr] [--gc-size <bytes|K|M|G>] [--slices <csv>] [--emit-swift-package <dir> [--swift-module <Name>]]
 
 (import str :as s)
@@ -24,7 +24,7 @@
 (def usage () -> i64 !io
   (progn
     (print-err "usage: build-xcframework.aln --file <src.aln> --name <Name> [--out <dir>] [--lib-prefix <pfx>]")
-    (print-err "       [--minos-macos <ver>] [--minos-ios <ver>] [--alien <path>] [--lib-dir <dir>] [-O2] [--plan-only | --dry-run]")
+    (print-err "       [--minos-macos <ver>] [--minos-ios <ver>] [--alien <path>] [--lib-dir <dir>]... [-O2] [--plan-only | --dry-run]")
     (print-err "       [--acr] [--gc-size <bytes|K|M|G>] [--slices <csv>] [--emit-swift-package <dir> [--swift-module <Name>]]")
     2))
 
@@ -112,13 +112,12 @@
          (mode (if acr (list "--acr") (list "--emit-header" hdr "--emit-modulemap" mm)))
          (pfx (get-or opts "lib-prefix" ""))
          (minos (get opts minos-key))
-         (gc (get opts "gc-size"))
-         (ld (get opts "lib-dir")))
+         (gc (get opts "gc-size")))
     (append base mode
       (if (fx> (len pfx) 0) (list "--lib-prefix" pfx) nil)
       (if (and (not acr) minos) (list "--minos" minos) nil)
       (if gc (list "--gc-size" gc) nil)
-      (if ld (list "--lib-dir" ld) nil)
+      (reverse (get opts "lib-dir"))
       (if (get opts "o2") (list "-O2") nil)
       (list "--file" (get opts "file")))))
 

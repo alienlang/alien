@@ -719,7 +719,7 @@
                  (xac-validate-out-path opts "--emit-modulemap" mm compiler))))
     (cond
       ((not (null e6)) e6)
-      ((and (xac-wasm-flags-p opts) (not (and (xac-wasm-target-p opts) (not (null out-obj)))))
+      ((and (xac-wasm-flags-p opts) (not (and (xac-wasm-target-p opts) (or out-obj (xac-lib-check-p opts)))))
        "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>")
       ((and (get opts "wasm-import-memory") (not (equal (get opts "target") "wasm32-unknown-unknown")))
        "--wasm-import-memory requires --target wasm32-web (wasm32-unknown-unknown)")

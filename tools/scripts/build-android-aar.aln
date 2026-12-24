@@ -5,7 +5,7 @@
 ;;; Android NDK, and packages a standards-compliant .aar archive (plus an optional Gradle library module).
 ;;; Usage: tools/scripts/build-android-aar.aln --file <src.aln> --name <LibName> --package <pkg> --out <path>
 ;;;        [--abis arm64-v8a,x86_64] [--android-api 26] [--lib-prefix <pfx>] [--opt-level O1|O2]
-;;;        [--gc-size <bytes>] [--acr] [--no-classes-jar] [--lib-dir <dir>] [--alien <path>] [--ndk <dir>]
+;;;        [--gc-size <bytes>] [--acr] [--no-classes-jar] [--lib-dir <dir>]... [--alien <path>] [--ndk <dir>]
 ;;;        [--emit-gradle <dir>] [--emit-sources <dir>] [--dry-run | --plan-only] [--help]
 
 (import str :as s)
@@ -19,7 +19,7 @@
   (progn
     (print-err "usage: build-android-aar.aln --file <src.aln> --name <LibName> --package <pkg> --out <path>")
     (print-err "       [--abis arm64-v8a,x86_64] [--android-api 26] [--lib-prefix <pfx>] [--opt-level O1|O2]")
-    (print-err "       [--gc-size <bytes>] [--acr] [--no-classes-jar] [--lib-dir <dir>] [--alien <path>] [--ndk <dir>]")
+    (print-err "       [--gc-size <bytes>] [--acr] [--no-classes-jar] [--lib-dir <dir>]... [--alien <path>] [--ndk <dir>]")
     (print-err "       [--emit-gradle <dir>] [--emit-sources <dir>] [--dry-run | --plan-only] [--help]")
     2))
 
@@ -130,7 +130,9 @@
     (map "--file" "file" "--name" "name" "--package" "package" "--out" "out" "--abis" "abis"
          "--android-api" "android-api" "--lib-prefix" "lib-prefix" "--opt-level" "opt-level" "--gc-size" "gc-size"
          "--lib-dir" "lib-dir" "--alien" "alien" "--ndk" "ndk" "--emit-gradle" "emit-gradle" "--emit-sources" "emit-sources")
-    "-" "missing or invalid value for " (lambda ((_flag str) (_value str)) -> (? str) nil)))
+    "-" "missing or invalid value for " (lambda ((flag str) (value str)) -> (? str)
+      (if (and (equal flag "--lib-dir") (not (script/path-safe-p value)))
+        "--lib-dir must be a safe path without '..' traversal" nil))))
 
 ;; Guarded sh/exists-p failing closed on ELOOP/EACCES instead of trapping.
 (def- try-exists-p ((p str)) -> bool (!fs-ro !try)
@@ -189,8 +191,6 @@
        "--emit-sources must be a safe path without '..' traversal")
       ((and (not (null src)) (fs/symlink-ancestor-p src darwin))
        "--emit-sources must not be a symlink or traverse a symlinked directory")
-      ((and (not (null (get opts "lib-dir"))) (not (script/path-safe-p (get opts "lib-dir"))))
-       "--lib-dir must be a safe path without '..' traversal")
       ((and (not (null (get opts "ndk"))) (not (script/path-safe-p (get opts "ndk"))))
        "--ndk must be a safe path without '..' traversal")
       (t nil))))
@@ -1020,10 +1020,8 @@
          (b2 (if (and (stringp pfx) (fx> (len pfx) 0)) (append b1 (list "--lib-prefix" pfx)) b1))
          (gc (get opts "gc-size"))
          (b3 (if (stringp gc) (append b2 (list "--gc-size" gc)) b2))
-         (b4 (if acr (append b3 (list "--acr")) b3))
-         (ld (get opts "lib-dir"))
-         (b5 (if (stringp ld) (append b4 (list "--lib-dir" ld)) b4)))
-    (append b5 (list "--file" (get opts "file")))))
+         (b4 (if acr (append b3 (list "--acr")) b3)))
+    (append b4 (reverse (get opts "lib-dir")) (list "--file" (get opts "file")))))
 
 ;; Parse a hexadecimal string (with optional "0x" prefix) into an i64, or -1 on error.
 (def- parse-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
