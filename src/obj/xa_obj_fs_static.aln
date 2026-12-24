@@ -216,6 +216,12 @@
 ;; Find the position of section `name` in plan `secs`, or -1.
 (def- xa-fs-s3-sec-pos (secs name i) (cond ((null secs) -1) ((equal (at (car secs) 0) name) i) (t (xa-fs-s3-sec-pos (cdr secs) name (fx+ i 1)))))
 
+;; Build undefined external symbol records from `ext-p` (`nil`, `t` for `trap-sym`, or list of symbol strings).
+(def- xa-fs-s3-und-syms (ext-p trap-sym acc)
+  (cond ((null ext-p) (reverse acc))
+        ((eq ext-p t) (list (vec trap-sym 0 0 0 'none t nil nil)))
+        (t (xa-fs-s3-und-syms (cdr ext-p) trap-sym (cons (vec (car ext-p) 0 0 0 'none t nil nil) acc)))))
+
 ;; Emit and self-verify a multi-section ELF64 ET_REL object for a static-bearing freestanding module.
 (def xa-fs-s3-build-elf (is-x64 code-bytes r4s oob-off trap-sym ext-p lay sec-name leaf-align hidden-p ro-bytes ro-ldefs secs)
   (let* ((nsec (xa-list-len secs))
@@ -227,7 +233,7 @@
                  (xa-append-fast (if (fx>= ro-pos 0) (xa-fs-s3-ro-syms ro-ldefs (fx+ 2 ro-pos) nil) nil)
                    (xa-fs-s3-static-syms secs 0 2 t nil)))))
          (globs (xa-append-fast (xa-fs-s3-leaf-syms lay nil hidden-p nil) (xa-fs-s3-static-syms secs 0 2 nil nil)))
-         (unds (if ext-p (list (vec trap-sym 0 0 0 'none t nil nil)) nil))
+         (unds (xa-fs-s3-und-syms ext-p trap-sym nil))
          (first-g (fx+ (fx+ 2 nsec) (xa-list-len locs)))
          (named (xa-append-fast locs (xa-append-fast globs unds)))
          (sym-ix (xa-fs-s3-sym-index named (fx+ 2 nsec) (map)))
@@ -345,7 +351,7 @@
          (locs (xa-append-fast loc0 (xa-append-fast (xa-fs-s3-leaf-syms lay t nil nil)
                  (xa-append-fast (if (fx>= rp 0) (xa-fs-s3-ro-syms ro-ldefs rp nil) nil) (xa-fs-s3-static-syms secs 0 0 t nil)))))
          (globs (xa-fs-s3-sort-syms (xa-append-fast (xa-fs-s3-leaf-syms lay nil hidden-p nil) (xa-fs-s3-static-syms secs 0 0 nil nil))))
-         (unds (if ext-p (list (vec trap-sym 0 0 0 'none t nil nil)) nil))
+         (unds (xa-fs-s3-und-syms ext-p trap-sym nil))
          (named (xa-append-fast locs (xa-append-fast globs unds)))
          (sym-ix (xa-fs-s3-sym-index named 0 (map)))
          (lbl-ix (xa-fs-s3-lbl-index named 0 (map)))

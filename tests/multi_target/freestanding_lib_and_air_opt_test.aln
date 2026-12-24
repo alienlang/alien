@@ -2530,7 +2530,7 @@
          (v9c (compiler-call "xa-be-x64-chk-one-inst" "((419 0 1) 0 nil)"))
          (v9d (compiler-call "xa-be-x64-chk-one-inst" "((413 0 1) 0 nil)"))
          (v9e (compiler-call "xa-be-x64-chk-one-inst" "((418 0 1) 0 nil)"))
-         (v9x (compiler-call "xa-be-x64-chk-one-inst" "((440 0 1) 0 nil)"))
+         (v9x (compiler-call "xa-be-x64-chk-one-inst" "((447 0 1) 0 nil)"))
          (v9y (compiler-call "xa-be-x64-chk-one-inst" "((420 0 1) 0 nil)"))
          (v10 (compiler-call "xa-be-x64-chk-one-inst" "((257 0 1 2 4611686018427387904) 0 nil)"))
          (v11 (compiler-call "xa-be-x64-chk-one-inst" "((258 0 1 4611686018427387904) 0 nil)")))
@@ -2544,11 +2544,11 @@
          (fx= (at v8n 0) 0) (s/contains (at v8n 1) "invalid AVX2 int operand")
          (fx= (at v8s 0) 0) (s/contains (at v8s 1) "invalid AVX2 int operand")
          (fx= (at v8b 0) 0) (s/contains (at v8b 1) "invalid AVX2 int operand")
-         (fx= (at v9b 0) 0) (s/contains (at v9b 1) "0..439")
+         (fx= (at v9b 0) 0) (s/contains (at v9b 1) "0..446")
          (fx= (at v9c 0) 0) (s/contains (at v9c 1) "invalid vex-ym-op operand") (not (s/contains (at v9c 1) "out of range"))
          (fx= (at v9d 0) 0) (equal (s/trim (at v9d 1)) "nil")
          (fx= (at v9e 0) 0) (equal (s/trim (at v9e 1)) "nil")
-         (fx= (at v9x 0) 0) (s/contains (at v9x 1) "opcode out of range 0..439")
+         (fx= (at v9x 0) 0) (s/contains (at v9x 1) "opcode out of range 0..446")
          (fx= (at v9y 0) 0) (s/contains (at v9y 1) "invalid rip load operand") (not (s/contains (at v9y 1) "out of range"))
          (fx= (at v10 0) 0) (s/contains (at v10 1) "invalid AVX2 int operand")
          (fx= (at v11 0) 0) (s/contains (at v11 1) "invalid AVX2 int operand"))))
@@ -3649,15 +3649,15 @@
 (def- count-x64-dis-spills ((dis str)) -> i64
   (count-x64-list-spills (collect-objdump-insns dis 0 (len dis) nil) 0 0))
 
-;; Counts lines in `txt` containing `2097152, MADV_POPULATE_WRITE` or `2097152, 23`.
+;; A 2 MiB old-gen step covers 512 pages, or 511 when rt_w1s_thp_hint rounds an unaligned span inward on x64.
 (def- count-pf2m-lines ((txt str) (pos i64) (n i64) (acc i64)) -> i64
   (if (fx>= pos n)
     acc
     (let* ((nl (string-find txt "\n" pos))
            (end (if (fx< nl 0) n nl))
            (line (sub txt pos end))
-           (hit (if (or (fx>= (string-find line "2097152, MADV_POPULATE_WRITE" 0) 0)
-                        (fx>= (string-find line "2097152, 23)" 0) 0))
+           (hit (if (and (or (s/contains line ", 2097152, ") (s/contains line ", 2093056, "))
+                         (or (s/contains line ", MADV_POPULATE_WRITE)") (s/contains line ", 23)")))
                   1 0)))
       (count-pf2m-lines txt (fx+ end 1) n (fx+ acc hit)))))
 

@@ -350,8 +350,8 @@
          (amask (at st 3)) (rslots (at st 6)) (aux (at st 8)) (nfx (at st 9)) (fpm (at st 10))
          (base (xav-i1 ins)) (off (xav-i2 ins)) (src (xav-i3 ins))
          (be (xav-fp-base-ea base rsp framed fpm))
-         (is-cas (or (fx= op 74) (fx= op 147)))
-         (w (if (or (fx= op 146) (fx= op 147)) 4 8))
+         (is-cas (xav-x64-rmw-cas-p op))
+         (w (xav-x64-rmw-width op))
          (dst (if is-cas 0 src))
          (db (fxand (xav-bitm dst) 65487))
          (clr (fxor (fxshl wmask 21) (fxshl wmask 37)))
@@ -572,7 +572,7 @@
                   (xav-amir-adr-reg-p d (at st 3) (at st 8) (at st 10) cd))
            (fxor cd1 (fxshl (xav-bitm d) 21))
            cd1)))
-      ((72 73 74 146 147) (xav-amir-adr-cd-rmw ins op st cd (fxshr rw 16)))
+      ((72 73 74 146 147 440 441 442 443 444 445 446) (xav-amir-adr-cd-rmw ins op st cd (fxshr rw 16)))
       (19 (xav-amir-adr-cd-pop ins prev-ins st cd))
       ((11 12 14 32 33 34 35 36) (xav-amir-adr-cd-add-lea ins prev-ins op st cd code-lbls))
       (16
@@ -699,10 +699,10 @@
 ;; and mark overlapped/aligned slots `'adr` when `src` carries address/pointer provenance or `xadd`/`cmpxchg` updates an `'adr` slot.
 (def xav-amir-rmw-rslots ((op i64) (roff i64) (src i64) (amask i64) (aux i64) (nfx i64)
                           (rslots xai-rslots-map) (fpm xai-fp-map) (cd i64)) -> xai-rslots-map
-  (let* ((w (if (or (fx= op 146) (fx= op 147)) 4 8))
+  (let* ((w (xav-x64-rmw-width op))
          (r1 (xav-amir-taint-store-range roff (fx+ roff w) rslots))
          (src-adr (or (xav-amir-adr-reg-p src amask aux fpm cd) (xav-amir-nfx-ptr-p nfx cd src)))
-         (keep-old-adr (and (or (fx= op 72) (fx= op 74) (fx= op 146) (fx= op 147))
+         (keep-old-adr (and (or (fx= op 72) (fx= op 74) (fx= op 146) (fx= op 147) (fx= op 440) (fx= op 441) (fx= op 445) (fx= op 446))
                             (fx= (fxand roff 7) 0) (fx<= roff -16)
                             (eq (xav-rs-get rslots roff) 'adr))))
     (cond
@@ -2752,7 +2752,7 @@
               (xav-amir-utv-clr-slots s0 roff (fx+ roff 8)))))
          (t s0))))
     ((or (fx= mkind 3) (fx= mkind 4) (fx= mkind 5) (fx= mkind 7) (fx= op 39)
-         (fx= op 136) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 146) (fx= op 147))
+         (fx= op 136) (xav-x64-rmw-p op))
      (if (fx= s0 0)
        0
        (let ((be (xav-fp-base-ea base rsp framed fpm)))

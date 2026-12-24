@@ -2754,7 +2754,7 @@
       ldr-rd str-rd ldr-rs str-rs ldr-rq str-rq
       stp-pre stp-off stp-d-off stp-q-off ldp-post ldp-off ldp-d-off ldp-q-off
       ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b
-      ldaxr-x ldaxr-w ldaxr-h ldaxr-b stlxr-x stlxr-w stlxr-h stlxr-b
+      ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b
       casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
       swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w
       adr-lbl adr-lbl-add adr-ldr-x adr-str-x b bcond cbz cbnz tbz tbnz ret nop align32
@@ -2769,7 +2769,7 @@
       v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-sxtl v-addp-d v-faddp-d v-rev32
       v-sha1h v-sha1su1 v-sha256su0 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-addv v-sminv v-smaxv v-dup-gpr v-fsqrt
       v-ushr v-usra v-sshr v-shl v-dup-elt v-dup-s v-dup-d v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2) nil)
-    (else t)))
+    (else (not (xav-a64-ord-atomic-p op)))))
 
 ;; CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both: (pair passed failed).
 ;; With a64-p the dumps carry post-RA AArch64 MIR and the report tags are a64-O1 / a64-O2.

@@ -853,7 +853,8 @@
     (v-shl-d2 (xa-be-a64-dproc2-word (fxor 1329615872 (fxshl (xa-be-a64-chk-u a3 63 "shl imm") 16)) a1 a2 0))
     (v-shl-s2 (xa-be-a64-dproc2-word (fxor 253776896 (fxshl (xa-be-a64-chk-u a3 31 "shl imm") 16)) a1 a2 0))
     (raw-u32 a1)
-    (else (error (cat "Unknown AArch64 opcode: " (str op))))))
+    (else (let ((w (xa-fs-a64-ord-atomic-word op a1 a2 a3)))
+            (if (not (null w)) w (error (cat "Unknown AArch64 opcode: " (str op))))))))
 ;;; Smart AArch64 instruction emitter helpers (imm64, bitmask, add/sub-off, load/store-off)
 ;; Split a 64-bit integer into its four 16-bit unsigned halfwords (hw0..hw3) for MOVZ/MOVN/MOVK synthesis.
 (def xa-be-a64-u64-chunks (n)

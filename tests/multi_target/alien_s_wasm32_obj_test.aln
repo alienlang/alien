@@ -1645,8 +1645,8 @@
       (write-file f-v128 "(def v1 ((s (slice u8 mut))) -> i64 (let ((v v128 (v128-splat-u8 7))) (put-v128-u8! s 0 v) (return 0)))\n")
       (w32-fail "4j: reject MMIO on wasm32-none" "MMIO is not supported on wasm32"
         (list alien "--target" "wasm32-none" "--file" f-mmio "--out-obj" o))
-      (w32-fail "4k: reject atomic ops on wasm32-none" "not supported on wasm32"
-        (list alien "--target" "wasm32-none" "--file" f-atom "--out-obj" o))
+      (w32-ok "4k: accept atomic ops on wasm32-none via non-shared freestanding fallback + --verify-ir"
+        (list alien "--target" "wasm32-none" "--verify-ir" "--file" f-atom "--out-obj" o))
       (w32-fail "4l: reject hardware I/O fence on wasm32-none" "fence"
         (list alien "--target" "wasm32-none" "--file" f-fence "--out-obj" o))
       (w32-fail "4m: reject (attrs isr) on wasm32-none" "isr"

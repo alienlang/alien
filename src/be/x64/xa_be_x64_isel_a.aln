@@ -1006,32 +1006,8 @@
          (xa-be-x64-emit (list 2 dg base-reg disp) st)
          (->> st (xa-be-x64-emit (list 2 11 base-reg disp)) (xa-be-x64-store-gpr dst-xloc 11)))))))
 
-;; Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
-(def- xa-be-x64-load-i16-atomic (dst-xloc op-base op-off zext-p loc-map vmap fr data-map st)
-  (let* ((dg (xa-be-x64-op-gpr-id dst-xloc))
-         (need-save-rcx (not (fx= dg 1)))
-         (t0 (if (and (fx>= dg 0) (not (fx= dg 1))) dg (xa-be-x64-pick-gpr-temp-fr (list 1) fr)))
-         (need-save-t0 (not (fx= dg t0)))
-         (tmp1 (xa-be-x64-fr-tmp1 fr))
-         (tmp3 (xa-be-x64-fr-tmp3 fr))
-         (s0 (if need-save-rcx (xa-be-x64-emit (list 3 5 tmp1 1) st) st))
-         (s1 (if need-save-t0 (xa-be-x64-emit (list 3 5 tmp3 t0) s0) s0))
-         (s2a (->> s1
-                (xa-be-x64-emit-addr-add 11 op-base op-off loc-map vmap fr data-map)
-                (xa-be-x64-emit (list 1 1 11))
-                (xa-be-x64-emit (list 31 1 7))
-                (xa-be-x64-emit (list 34 1 3))
-                (xa-be-x64-emit (list 31 11 -8))
-                (xa-be-x64-emit (list 2 t0 11 0))
-                (xa-be-x64-emit (list 58 t0))
-                (xa-be-x64-emit (list 31 t0 65535))))
-         (s2 (if zext-p s2a (xa-be-x64-wrap-reg-width t0 "i16" t s2a)))
-         (s3 (if need-save-rcx (xa-be-x64-emit (list 2 1 5 tmp1) s2) s2))
-         (s4 (xa-be-x64-store-gpr dst-xloc t0 s3)))
-    (if need-save-t0 (xa-be-x64-emit (list 2 t0 5 tmp3) s4) s4)))
-
 ;; Lower l.load / l.load.imm / l.load.vol / l.load.acq / l.load.sc, dispatching base+disp32
-;; direct loads, computed addresses, and single-copy atomic 16-bit loads.
+;; direct loads and computed addresses.
 (def xa-be-x64-emit-load-ex (dst-xloc args dty atom-p zext-p loc-map vmap fr data-map st)
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (mty0 (if has-ty (xa-air-v-op-arg1 (car args)) dty))
@@ -1044,8 +1020,6 @@
          (off-imm-p (and (eq (xa-air-v-op-tag op-off) 'imm-i) (xa-be-x64-i32-fits (xa-air-v-op-arg1 op-off))))
          (dg (xa-be-x64-op-gpr-id dst-xloc)))
     (cond
-      ((and atom-p (equal mty "i16"))
-       (xa-be-x64-load-i16-atomic dst-xloc op-base op-off zext-p loc-map vmap fr data-map st))
       ((and off-imm-p
             (or (fx>= bg 0)
                 (and b-var-p (pairp b-xloc) (eq (car b-xloc) 'alloca)
@@ -1119,7 +1093,7 @@
     (->> st (xa-be-x64-emit (list 4 11 0)) (xa-be-x64-emit (list 3 5 tmp2 11)) (xa-be-x64-emit (list 73 5 tmp2 11)))))
 
 ;; Lower `l.fence`: emit hardware I/O fences via opcode 186 (0=lfence, 1=sfence, 2=mfence) for io-acq/io-rel/io-seq,
-;; preserving legacy `(ord ...)` lowering otherwise. On x86-64 sfence orders stores only (not a full release fence).
+;; `mfence` (186 2) for C11 seq-cst (`sc`), and 0-byte compiler barrier for TSO-satisfied `acq`/`rel`/`acqrel`.
 (def xa-be-x64-emit-fence (ins args fr st)
   (let ((io-ord (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins))))
     (cond
@@ -1129,9 +1103,7 @@
       (t
        (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
                     (if (null h) "sc" (str (cdr h))))))
-         (if (or (equal ord "sc") (equal ord "acqrel"))
-           (xa-be-x64-emit-sc-fence fr st)
-           st))))))
+         (if (equal ord "sc") (xa-be-x64-emit (list 186 2) st) st))))))
 
 ;; Emit a typed store (f64/f32/b1/i8/i16/i32/i64/val) to [base+disp], using xchg or a
 ;; trailing SC fence when sequential consistency is required.
@@ -1180,6 +1152,13 @@
                     (xa-be-x64-emit (list 141 t0))
                     (xa-be-x64-emit (list 39 base-reg disp t0))
                     (xa-be-x64-emit (list 2 t0 5 tmp1))))))
+             ((and sc-p (or (equal ty "i8") (equal ty "i16") (equal ty "i32")))
+              (let ((xop (cond ((equal ty "i8") 442) ((equal ty "i16") 443) (t 444))))
+                (if (not (fx= base-reg 11))
+                  (->> st (xa-be-x64-load-op-gpr op-val 11 loc-map vmap fr nil data-map) (xa-be-x64-emit (list xop base-reg disp 11)))
+                  (let ((t0 (xa-be-x64-pick-gpr-temp-fr (list base-reg) fr)) (tmp1 (xa-be-x64-fr-tmp1 fr)))
+                    (->> st (xa-be-x64-emit (list 3 5 tmp1 t0)) (xa-be-x64-load-op-gpr op-val t0 loc-map vmap fr nil data-map)
+                      (xa-be-x64-emit (list xop base-reg disp t0)) (xa-be-x64-emit (list 2 t0 5 tmp1)))))))
              ((equal ty "i8")
               (cond
                 ((fx>= vg 0) (xa-be-x64-emit (list 39 base-reg disp vg) st))
@@ -1250,7 +1229,7 @@
                          (xa-be-x64-load-op-gpr op-val t0 loc-map vmap fr nil data-map)
                          (xa-be-x64-emit (list 3 base-reg disp t0))
                          (xa-be-x64-emit (list 2 t0 5 tmp1))))))))))))
-    (if (and sc-p (or (equal ty "b1") (equal ty "i8") (equal ty "i16") (equal ty "i32") (equal ty "f32") (equal ty "f64")))
+    (if (and sc-p (or (equal ty "b1") (equal ty "f32") (equal ty "f64")))
       (xa-be-x64-emit-sc-fence fr st1)
       st1)))
 

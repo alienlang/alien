@@ -323,11 +323,11 @@
             (xav-sd-a1 (cat "(adr-lbl 1 'xsd_p') (orr-r 2 1 0) (tst-bm 2 0 2) (bcond 'ne' 'rt_prim_oob') (cmp-i 0 56) (bcond 'hi' 'rt_prim_oob') (add-r 0 1 0) "
                             "(movz 11 1 0) (mov-rr 13 0) (lbl 5) (ldaxr-x 14 13) (add-r 17 14 11) (stlxr-x 16 17 13) (cbnz 16 5) (mov-rr 0 14) "
                             "(movz 1 0 0) (movz 2 0 0) (movz 13 0 0) (ret)") p) ok "")
-      (list "sd-atomic-byte" (xav-sd-x1 "(15 3 'xsd_a') (38 0 3 1) (21)" a) ok "plain access to :atomic")
+      (list "sd-atomic-byte" (xav-sd-x1 "(15 3 'xsd_a') (38 0 3 1) (21)" a) ok "not a full-width offset-0")
       (list "sd-atomic-sib" (xav-sd-x1 "(15 3 'xsd_a') (4 1 0) (40 0 3 1) (21)" a) ok "plain access to :atomic")
       (list "sd-atomic-narrow-lock" (xav-sd-x1 "(15 3 'xsd_a') (4 0 1) (146 3 4 0) (21)" a) ok "not a full-width offset-0")
       (list "sd-atomic-u32-on-i64" (xav-sd-x1 "(15 3 'xsd_a') (135 0 3 0) (21)" a) ok "not a full-width offset-0")
-      (list "sd-atomic-store16" (xav-sd-x1 "(15 3 'xsd_u') (144 3 0 6) (21)" u) ok "plain access to :atomic")
+      (list "sd-atomic-store16" (xav-sd-x1 "(15 3 'xsd_u') (144 3 0 6) (21)" u) ok "not a full-width offset-0")
       (list "sd-atomic-u32-ok" (xav-sd-x1 "(15 3 'xsd_u') (135 0 3 0) (136 3 0 6) (4 0 1) (146 3 0 0) (21)" u) ok "")
       (list "sd-atomic-i64-ok" (xav-sd-x1 "(15 3 'xsd_a') (2 0 3 0) (3 3 0 6) (4 0 1) (72 3 0 0) (21)" a) ok "")
       (list "sd-a64-atomic-narrow" (xav-sd-a1 "(adr-lbl 19 'xsd_a') (ldar-w 0 19) (ret)" a) ok "not a full-width offset-0")

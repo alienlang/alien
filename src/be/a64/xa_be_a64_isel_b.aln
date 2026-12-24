@@ -544,35 +544,8 @@
     (let* ((mo (xa-cmod-mt-opts cmod)) (mode (if (pairp mo) (xa-nth-safe 8 mo) nil)))
       (and (not (null mode)) (not (eq mode 'off))))))
 
-;; Select the width-specific ARMv8.1-A LSE opcode for `kind` (`"cas"`, `"xadd"`, or `"xchg"`) and `mty`.
-(def- xa-be-a64-lse-op (kind mty)
-  (cond
-    ((equal kind "cas")
-     (cond ((or (equal mty "b1") (equal mty "i8")) 'casal-b)
-           ((equal mty "i16") 'casal-h)
-           ((or (equal mty "i32") (equal mty "f32")) 'casal-w)
-           (t 'casal-x)))
-    ((equal kind "xadd")
-     (cond ((or (equal mty "b1") (equal mty "i8")) 'ldaddal-b)
-           ((equal mty "i16") 'ldaddal-h)
-           ((or (equal mty "i32") (equal mty "f32")) 'ldaddal-w)
-           (t 'ldaddal-x)))
-    ((equal kind "xbor")
-     (cond ((equal mty "i32") 'ldsetal-w)
-           ((equal mty "i64") 'ldsetal-x)
-           (t (error (cat "l.xbor requires i32 or i64 type, got: " mty)))))
-    ((equal kind "xband")
-     (cond ((equal mty "i32") 'ldclral-w)
-           ((equal mty "i64") 'ldclral-x)
-           (t (error (cat "l.xband requires i32 or i64 type, got: " mty)))))
-    (t
-     (cond ((or (equal mty "b1") (equal mty "i8")) 'swpal-b)
-           ((equal mty "i16") 'swpal-h)
-           ((or (equal mty "i32") (equal mty "f32")) 'swpal-w)
-           (t 'swpal-x)))))
-
-;; Lower SC atomic `cas`, `xadd`, or `xchg` via ARMv8.1-A LSE (`casal`/`ldaddal`/`swpal`) + trailing `dmb ish`.
-(def- xa-be-a64-emit-atomic-lse (kind mty dsts args loc-map vmap fr data-map st)
+;; Lower ordered atomic `cas`, `xadd`, `xbor`, `xband`, or `xchg` via ARMv8.1-A LSE (`cas*`/`ldadd*`/`swp*`).
+(def- xa-be-a64-emit-atomic-lse (kind mty ord dsts args loc-map vmap fr data-map st)
   (let* ((op-base (nth 0 args))
          (op-off (nth 1 args))
          (is-cas (equal kind "cas"))
@@ -605,7 +578,8 @@
          (tmp1 (xa-be-a64-fr-tmp1 fr))
          (tmp2 (xa-be-a64-fr-tmp2 fr))
          (tmp3 (xa-be-a64-fr-tmp3 fr))
-         (lse-op (xa-be-a64-lse-op kind mty))
+         (lse-op (xa-fs-a64-lse-op kind mty ord))
+         (dmb-p (or (equal ord "acqrel") (equal ord "sc")))
          (s0 (->> st
                (xa-be-a64-emit-store-off 'x t0 29 tmp0 17)
                (xa-be-a64-emit-store-off 'x t1 29 tmp1 17)
@@ -640,15 +614,13 @@
                    (t st-o)))
                s1b))
          (s3 (xa-be-a64-emit-addr-add t2 op-base op-off loc-map vmap fr data-map s2))
-         (s4 (cond
-               (is-cas
-                (->> s3
-                  (xa-be-a64-e3 'mov-rr 16 t1) (xa-be-a64-e4 lse-op 16 t0 t2)
-                  (xa-be-a64-e1 'dmb-ish) (xa-be-a64-e3 'cmp-r 16 t1)
-                  (xa-be-a64-e3 'cset 17 "eq")))
-               ((equal kind "xband")
-                (->> s3 (xa-be-a64-e3 (if (equal mty "i32") 'mvn-w 'mvn-r) t0 t0) (xa-be-a64-e4 lse-op t0 16 t2) (xa-be-a64-e1 'dmb-ish)))
-               (t (->> s3 (xa-be-a64-e4 lse-op t0 16 t2) (xa-be-a64-e1 'dmb-ish)))))
+         (s4
+           (let* ((s4a (cond
+                         (is-cas (->> s3 (xa-be-a64-e3 'mov-rr 16 t1) (xa-be-a64-e4 lse-op 16 t0 t2)))
+                         ((equal kind "xband") (->> s3 (xa-be-a64-e3 (if (equal mty "i32") 'mvn-w 'mvn-r) t0 t0) (xa-be-a64-e4 lse-op t0 16 t2)))
+                         (t (xa-be-a64-e4 lse-op t0 16 t2 s3))))
+                  (s4b (if dmb-p (xa-be-a64-e1 'dmb-ish s4a) s4a)))
+             (if is-cas (->> s4b (xa-be-a64-e3 'cmp-r 16 t1) (xa-be-a64-e3 'cset 17 "eq")) s4b)))
          (s5a (->> s4 (xa-be-a64-e3 'mov-rr t2 16) (xa-be-a64-emit-store-off 'x t2 29 tmp3 16)))
          (s5b (if is-cas
                 (->> s5a
@@ -704,14 +676,18 @@
                   (t (->> s53 (xa-be-a64-wrap-reg-width 16 mty (not (equal mty "b1"))) (xa-be-a64-store-gpr d0-xloc 16))))))))
     (if (null d1-xloc) s6 (->> s6 (xa-be-a64-emit-load-off 'x 16 29 tmp0 17) (xa-be-a64-store-gpr d1-xloc 16)))))
 
-;; Atomic ops (<64b or 64b via ARMv8.1-A LSE when active, else baseline ARMv8.0 ldaxr/stlxr).
+;; Atomic ops (default `:seq-cst`), delegating to `xa-be-a64-emit-atomic-ord`.
 (def xa-be-a64-emit-atomic (kind mty dsts args loc-map vmap fr data-map st)
+  (xa-be-a64-emit-atomic-ord kind mty "sc" dsts args loc-map vmap fr data-map st))
+
+;; Atomic ops (<64b or 64b via ARMv8.1-A LSE when active, else baseline ARMv8.0 LL/SC), honoring C11 memory order `ord`.
+(def xa-be-a64-emit-atomic-ord (kind mty ord dsts args loc-map vmap fr data-map st)
   (cond
     ((and (or (equal kind "xbor") (equal kind "xband"))
           (not (or (equal mty "i32") (equal mty "i64"))))
      (error (cat "l." kind " requires i32 or i64 type, got: " mty)))
     ((xa-be-a64-use-lse-p (nth 2 st))
-     (xa-be-a64-emit-atomic-lse kind mty dsts args loc-map vmap fr data-map st))
+     (xa-be-a64-emit-atomic-lse kind mty ord dsts args loc-map vmap fr data-map st))
     (t (let* ((op-base (nth 0 args))
          (op-off (nth 1 args))
          (is-cas (equal kind "cas"))
@@ -746,14 +722,10 @@
          (tmp1 (xa-be-a64-fr-tmp1 fr))
          (tmp2 (xa-be-a64-fr-tmp2 fr))
          (tmp3 (xa-be-a64-fr-tmp3 fr))
-         (ldaxr-op (cond ((or (equal mty "b1") (equal mty "i8")) 'ldaxr-b)
-                         ((equal mty "i16") 'ldaxr-h)
-                         ((or (equal mty "i32") (equal mty "f32")) 'ldaxr-w)
-                         (t 'ldaxr-x)))
-         (stlxr-op (cond ((or (equal mty "b1") (equal mty "i8")) 'stlxr-b)
-                         ((equal mty "i16") 'stlxr-h)
-                         ((or (equal mty "i32") (equal mty "f32")) 'stlxr-w)
-                         (t 'stlxr-x)))
+         (llsc (xa-fs-a64-llsc-ops mty ord))
+         (ldaxr-op (nth 0 llsc))
+         (stlxr-op (nth 1 llsc))
+         (dmb-p (nth 2 llsc))
          (lloop-r (xa-be-a64-new-lbl ".Latlp_" st))
          (lloop (car lloop-r))
          (lfail-r (xa-be-a64-new-lbl ".Latfl_" (cdr lloop-r)))
@@ -807,15 +779,14 @@
                ((equal kind "xbor") (xa-be-a64-e4 'orr-r 17 t3 t0 s3))
                ((equal kind "xband") (xa-be-a64-e4 'and-r 17 t3 t0 s3))
                (t (xa-be-a64-e3 'mov-rr 17 t0 s3))))
-         (s5a (if is-cas
-                (->> s4
-                  (xa-be-a64-e4 stlxr-op 16 17 t2) (xa-be-a64-e3 'cbnz 16 lloop)
+         (s50 (->> s4 (xa-be-a64-e4 stlxr-op 16 17 t2) (xa-be-a64-e3 'cbnz 16 lloop)))
+         (s51 (if is-cas
+                (->> s50
                   (xa-be-a64-e4 'movz t1 1 0) (xa-be-a64-e2 'b ldone)
                   (xa-be-a64-e2 'lbl lfail) (xa-be-a64-e1 'clrex) (xa-be-a64-e4 'movz t1 0 0)
-                  (xa-be-a64-e2 'lbl ldone) (xa-be-a64-e1 'dmb-ish))
-                (->> s4
-                  (xa-be-a64-e4 stlxr-op 16 17 t2) (xa-be-a64-e3 'cbnz 16 lloop)
-                  (xa-be-a64-e1 'dmb-ish)))))
+                  (xa-be-a64-e2 'lbl ldone))
+                s50))
+         (s5a (if dmb-p (xa-be-a64-e1 'dmb-ish s51) s51)))
     (xa-be-a64-emit-atomic-finish is-cas mty d0-xloc d1-xloc t0 t1 t2 t3 tmp0 tmp1 tmp2 tmp3 fr s5a)))))
 
 ;; NEON arrangement of an AIR vector type: the Q form for vectors over 8 bytes, the 64-bit form otherwise (i64/f64
@@ -1959,8 +1930,8 @@
     (117 (xa-be-a64-lower-inst-op-u ins st opstr args data-map loc-map vmap fr d0 d0-ty d0-xloc))
     ((116 105) (xa-be-a64-lower-inst-op-g3 ins ctx st opstr args dsts data-map loc-map vmap fr valtbl d0-ty d0-xloc))
     ((102 122) (xa-be-a64-lower-inst-op-g4 ins ctx st opstr args dsts data-map loc-map vmap fr valtbl d0-ty d0-xloc))
-    ((109 120) (xa-be-a64-lower-inst-op-g5 ctx st opstr args dsts data-map loc-map vmap fr valtbl d0-ty d0-xloc))
-    ((99 98 114) (xa-be-a64-lower-inst-op-g6 st opstr args dsts data-map loc-map vmap fr valtbl d0-ty d0-xloc))
+    ((109 120) (xa-be-a64-lower-inst-op-g5 ins ctx st opstr args dsts data-map loc-map vmap fr valtbl d0-ty d0-xloc))
+    ((99 98 114) (xa-be-a64-lower-inst-op-g6 ins st opstr args dsts data-map loc-map vmap fr valtbl d0-ty d0-xloc))
     (else (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
 
 ;; Lower `l.s*` opcodes (`store*`, `sub*`, `sh*`, `sdiv`/`srem`, `sext`, `select`, `sym.addr`, `sys`, `spin-hint`).
@@ -2304,10 +2275,7 @@
              ((equal io-ord "io-acq") (xa-be-a64-e1 'dmb-oshld st))
              ((equal io-ord "io-rel") (xa-be-a64-e1 'dmb-osh st))
              ((equal io-ord "io-seq") (xa-be-a64-e1 'dsb-sy st))
-             (t
-              (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
-                           (if (null h) "sc" (str (cdr h))))))
-                (if (or (equal ord "sc") (equal ord "acqrel")) (xa-be-a64-e1 'dmb-ish st) st))))))
+             (t (xa-be-a64-e1 (xa-fs-a64-fence-op (xa-fs-a64-inst-ord ins)) st)))))
         (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (122 ;; 'z': l.zext
      (if (equal opstr "l.zext")
@@ -2435,7 +2403,7 @@
 
 ;; Dispatch group 5 of `xa-be-a64-lower-inst-op-low` covering the `109` through `120` arms, split out to
 ;; respect the function size cap; unmatched keys fall through to `xa-be-a64-lower-inst-op-g6`.
-(def- xa-be-a64-lower-inst-op-g5 (ctx st opstr args dsts data-map loc-map vmap fr valtbl d0-ty d0-xloc)
+(def- xa-be-a64-lower-inst-op-g5 (ins ctx st opstr args dsts data-map loc-map vmap fr valtbl d0-ty d0-xloc)
   (case (if (fx> (len opstr) 2) (char-code-at opstr 2) 0)
     (109 ;; 'm': mul, mul.ovf, mulh, memcpy, memset
      (cond
@@ -2485,7 +2453,7 @@
                (rem (if has-ty (cdr args) args))
                (akind (cond ((equal opstr "l.xadd") "xadd") ((equal opstr "l.xbor") "xbor")
                             ((equal opstr "l.xband") "xband") (t "xchg"))))
-          (xa-be-a64-emit-atomic akind mty dsts rem loc-map vmap fr data-map st)))
+          (xa-be-a64-emit-atomic-ord akind mty (xa-fs-a64-inst-ord ins) dsts rem loc-map vmap fr data-map st)))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (else (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
 
@@ -2532,7 +2500,7 @@
 
 ;; Dispatch group 6 of `xa-be-a64-lower-inst-op-low` covering the `99` through `114` arms, split out to
 ;; respect the function size cap; it also holds the original fallback.
-(def- xa-be-a64-lower-inst-op-g6 (st opstr args dsts data-map loc-map vmap fr valtbl d0-ty d0-xloc)
+(def- xa-be-a64-lower-inst-op-g6 (ins st opstr args dsts data-map loc-map vmap fr valtbl d0-ty d0-xloc)
   (case (if (fx> (len opstr) 2) (char-code-at opstr 2) 0)
     (99 ;; 'c': clo.self, cvt.*, ctz, clz, cycles, cpu.has, cas
      (cond
@@ -2618,7 +2586,7 @@
         (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
                (mty (if has-ty (str (xa-air-v-op-arg1 (car args))) (str d0-ty)))
                (rem (if has-ty (cdr args) args)))
-          (xa-be-a64-emit-atomic "cas" mty dsts rem loc-map vmap fr data-map st)))
+          (xa-be-a64-emit-atomic-ord "cas" mty (xa-fs-a64-inst-ord ins) dsts rem loc-map vmap fr data-map st)))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (98 ;; 'b': bitcast, bswap
      (cond

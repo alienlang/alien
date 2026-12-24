@@ -1634,7 +1634,7 @@
       stlr-x stlr-w stlr-h stlr-b stlxr-x stlxr-w stlxr-h stlxr-b
       casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
       swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w) t)
-    (else nil)))
+    (else (or (xav-a64-stxr-p (car ins)) (xav-a64-lse-cas-p (car ins)) (xav-a64-lse-rmw-p (car ins))))))
 
 ;; Resolve AArch64 base register `base` (`29`=x29, `31`=sp via `"sp"`, `28`=TC `'tc`, or `g:base` `"fp:D"`).
 (def- xav-t2-a64-base-fp-off ((base i64) tmap)

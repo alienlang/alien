@@ -696,7 +696,7 @@
   (xwt-flat (list (xwt-cases-obj) (xwt-cases-sym) (xwt-cases-decode) (xwt-cases-frame) (xwt-cases-data) (xwt-cases-stack)
                   (xwt-cases-merge) (xwt-cases-merge-b) (xwt-cases-reach) (xwt-cases-gates) (xwt-cases-trap-budget)
                   (xwt-cases-def-trap) (xwt-cases-def-trap-neg) (xwt-cases-bulk) (xwt-cases-r4) (xwt-cases-r5)
-                  (xwt-cases-r6-h1) (xwt-cases-r6-h2) (xwt-cases-linked) (xwt-cases-limits) (xwt-cases-names)
+                  (xwt-cases-r6-h1) (xwt-cases-r6-h2) (xwt-cases-fe-cmpxchg) (xwt-cases-linked) (xwt-cases-limits) (xwt-cases-names)
                   (xwt-cases-br) (xwt-cases-br-r6))
             nil))
 
@@ -1635,12 +1635,44 @@
       (vec "obj R6 H2 .bss direct-callee relocated memarg base=0 pos"
            (xwt-obj-r6-fns (list ldma (vec (list 0) (list 65 0 16 c0 11))) (list 2 0) ".bss.st" nil) sm nil))))
 
+;; S3-7 R2 regressions: `0xFE` `cmpxchg` (`196680..196683`, arity 3 with real memarg) must NOT be classified as
+;; bulk memory in `xwf-bind-addr`, so forged OOB memarg offsets, OOB relocated memargs, and double-relocations fail closed.
+(def- xwt-cases-fe-cmpxchg () -> list
+  (let* ((fl (list "--allow-static-mut" "--allow-wasm-atomics"))
+         (af (list (cons 43 (xwt-name "atomics"))))
+         (st-r (vec 4 0 2 0))
+         (ma (vec 3 0 2 0))
+         (oob "overruns data symbol st")
+         (dbl "double-relocate one access"))
+    (list
+      (vec "obj 0xFE cmpxchg .data direct OOB memarg offset=4"
+           (xwt-obj-r5-static (vec (list 0) (list 65 st-r 66 0 66 1 254 73 3 4 11)) 0 ".data.st" nil nil af) fl oob)
+      (vec "obj 0xFE cmpxchg .bss direct OOB memarg offset=4"
+           (xwt-obj-r5-static (vec (list 0) (list 65 st-r 66 0 66 1 254 73 3 4 11)) 0 ".bss.st" nil nil af) fl oob)
+      (vec "obj 0xFE cmpxchg .data relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 0) (list 65 4 66 0 66 1 254 73 3 ma 11)) 0 ".data.st" nil nil af) fl oob)
+      (vec "obj 0xFE cmpxchg .data double-relocation"
+           (xwt-obj-r5-static (vec (list 0) (list 65 st-r 66 0 66 1 254 73 3 ma 11)) 0 ".data.st" nil nil af) fl dbl)
+      (vec "obj 0xFE cmpxchg .data direct in-bounds offset=0 pos"
+           (xwt-obj-r5-static (vec (list 0) (list 65 st-r 66 0 66 1 254 73 3 0 11)) 0 ".data.st" nil nil af) fl nil)
+      (vec "obj 0xFE cmpxchg .data relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 0) (list 65 0 66 0 66 1 254 73 3 ma 11)) 0 ".data.st" nil nil af) fl nil))))
+
 ;; Linked-module cases (start, shared memory, tables, indirect calls, exports, globals, trap import, re-exports).
 (def- xwt-cases-linked () -> list
   (list
     (vec "linked strict module" (xwt-linked-leaf (xwt-leaf-items)) nil nil)
     (vec "linked forbidden start function" (xwt-linked (xwt-leaf-items) nil 0 nil t nil nil) nil "start function is forbidden")
     (vec "linked shared memory" (xwt-linked (xwt-leaf-items) nil 3 nil nil nil nil) nil "shared/atomic memory is forbidden")
+    (vec "linked shared memory with --allow-wasm-atomics" (xwt-linked (xwt-leaf-items) nil 3 nil nil nil nil)
+         (list "--allow-wasm-atomics") nil)
+    (vec "linked shared memory missing max with --allow-wasm-atomics" (xwt-linked (xwt-leaf-items) nil 2 nil nil nil nil)
+         (list "--allow-wasm-atomics") "must declare a maximum size")
+    (vec "obj shared memory import with --allow-wasm-atomics"
+         (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 3 (xwt-feats-base) nil 2) (list "--allow-wasm-atomics") nil)
+    (vec "obj shared memory import missing max with --allow-wasm-atomics"
+         (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 2 (xwt-feats-base) nil 2) (list "--allow-wasm-atomics")
+         "must declare a maximum size")
     (vec "linked table without --allow-extern-c" (xwt-linked (list 65 0 17 0 0 11) t 0 nil nil nil nil) nil
          "table section requires --allow-extern-c")
     (vec "linked call_indirect with --allow-extern-c" (xwt-linked (list 65 0 17 0 0 11) t 0 nil nil nil nil)

@@ -1817,22 +1817,24 @@
 ;;; 6. Relocated AArch64 Catch-Record & x86-64 fxret Helpers (LOC Cap Headroom)
 ;;; ============================================================================
 
+;; Bytes read by a single or paired load, including both lanes; zero for unknown opcodes.
 (def xav-a64-load-width (op) -> i64
   (case op
-    ((ldr-x ldur-x ldar-x ldaxr-x ldr-d ldur-d ldr-rx ldr-rd) 8)
-    ((ldr-w ldur-w ldrsw-x ldursw-x ldar-w ldaxr-w ldr-s ldur-s ldr-rw ldrsw-rx ldr-rs) 4)
-    ((ldr-h ldur-h ldrsh-x ldursh-x ldar-h ldaxr-h ldr-rh ldrsh-rx) 2)
-    ((ldr-b ldur-b ldrsb-x ldursb-x ldar-b ldaxr-b ldr-rb ldrsb-rx) 1)
+    ((ldr-x ldur-x ldar-x ldaxr-x ldxr-x ldr-d ldur-d ldr-rx ldr-rd) 8)
+    ((ldr-w ldur-w ldrsw-x ldursw-x ldar-w ldaxr-w ldxr-w ldr-s ldur-s ldr-rw ldrsw-rx ldr-rs) 4)
+    ((ldr-h ldur-h ldrsh-x ldursh-x ldar-h ldaxr-h ldxr-h ldr-rh ldrsh-rx) 2)
+    ((ldr-b ldur-b ldrsb-x ldursb-x ldar-b ldaxr-b ldxr-b ldr-rb ldrsb-rx) 1)
     ((ldr-q ldur-q ldr-rq ldp-off ldp-post ldp-d-off) 16)
     (ldp-q-off 32)
     (else 0)))
 
+;; Byte displacement at access time: scale pair offsets and ignore post-index writeback.
 (def xav-a64-load-off ((ins list)) -> i64
   (case (car ins)
     ((ldp-off ldp-d-off) (fx* 8 (xav-i4 ins)))
     (ldp-q-off (fx* 16 (xav-i4 ins)))
-    ((ldp-post ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b) 0)
-    (else (xav-i3 ins))))
+    ((ldp-post ldar-x ldar-w ldar-h ldar-b) 0)
+    (else (if (xav-a64-exclusive-load-p (car ins)) 0 (xav-i3 ins)))))
 
 (def xav-a64-code-lbl-mark () -> i64 -1152921504606846975)
 

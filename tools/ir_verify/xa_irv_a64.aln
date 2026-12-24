@@ -161,10 +161,10 @@
       ((mov-rr mvn-r mvn-w neg-r clz rbit rev rev32 fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmov-dd fmov-dx fmov-xd scvtf-dx fcvtzs-xd
                fsqrt-s fneg-s fabs-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b
                ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b
-               ldaxr-x ldaxr-w ldaxr-h ldaxr-b fcmp-d fcmp-s cmp-r cmp-sp cmp-r-asr63 tst-r)
+               ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b fcmp-d fcmp-s cmp-r cmp-sp cmp-r-asr63 tst-r)
        (if (and (fx= n 3) (xav-a64-reg31-p (xav-i1 ins)) (xav-a64-reg31-p (xav-i2 ins)))
          "" (cat fn-name "@" (str idx) ": invalid 2-reg operand")))
-      ((stlxr-x stlxr-w stlxr-h stlxr-b)
+      ((stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b)
        (if (and (fx= n 4) (xav-a64-reg31-p (xav-i1 ins)) (xav-a64-reg31-p (xav-i2 ins))
                 (xav-a64-reg31-p (xav-i3 ins))
                 (not (fx= (xav-i1 ins) (xav-i2 ins))) (not (fx= (xav-i1 ins) (xav-i3 ins))))
@@ -360,7 +360,10 @@
     ((fmov-di fmov-si v-movi-b16 v-fmov-s4 v-fmov-d2)
      (if (and (fx= n 3) (xav-a64-reg31-p (xav-i1 ins)) (xav-a64-fx-p (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 255))
        "" (cat fn-name "@" (str idx) (if (eq op 'v-movi-b16) ": invalid NEON movi-b16 immediate operand" ": invalid fmov immediate operand"))))
-    (else (cat fn-name "@" (str idx) ": unknown or disallowed AArch64 opcode: " (str op)))))
+    (else (if (or (xav-a64-lse-cas-p op) (xav-a64-lse-rmw-p op))
+            (if (and (fx= n 4) (xav-a64-reg31-p (xav-i1 ins)) (xav-a64-reg31-p (xav-i2 ins)) (xav-a64-reg31-p (xav-i3 ins)))
+              "" (cat fn-name "@" (str idx) ": invalid 3-reg LSE operand"))
+            (cat fn-name "@" (str idx) ": unknown or disallowed AArch64 opcode: " (str op))))))
 
 ;; Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
 (def xav-a64-check-inst-op (ins (fn-name str) (idx i64) (prev-trap-bl bool) (strict-p bool) (allow-priv bool) (allow-sys bool) (el1-ok bool)) -> str
@@ -439,6 +442,8 @@
        ((and strict-p (not (xav-amir-rt-strict-unpriv-p tgt)))
         (cat fn-name "@" (str idx) ": forbidden effectful runtime routine under --strict-unpriv: " tgt))
        (t "")))
+    ((equal tgt "__xa_tsan_on") (cat fn-name "@" (str idx) ": forbidden reserved target: " tgt))
+    ((and (xav-tsan-sym-p tgt) (has fn-entries "__xa_tsan_on")) "")
     ((has fn-entries tgt) "")
     (strict-p (cat fn-name "@" (str idx) ": forbidden cross-unit call/jump under --strict-unpriv: " tgt))
     ((not (xav-env-ext-call-p tgt))
@@ -540,13 +545,9 @@
       ((hvc smc) 262143)
       ((adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl)
        (let ((r2 (xav-i2 ins))) (if (fx< r2 31) (xav-bit r2) 0)))
-      ((casal-x casal-w casal-h casal-b)
-       (let ((rs (xav-i1 ins))) (if (fx< rs 31) (xav-bit rs) 0)))
-      ((ldaddal-x ldaddal-w ldaddal-h ldaddal-b
-                  swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
-       (let ((rt (xav-i2 ins))) (if (fx< rt 31) (xav-bit rt) 0)))
-      (else
-       (let ((r1 (xav-i1 ins))) (if (and (fixnump r1) (fx>= r1 0) (fx< r1 31)) (xav-bit r1) 0))))))
+      (else (cond ((xav-a64-lse-cas-p op) (let ((rs (xav-i1 ins))) (if (fx< rs 31) (xav-bit rs) 0)))
+                  ((xav-a64-lse-rmw-p op) (let ((rt (xav-i2 ins))) (if (fx< rt 31) (xav-bit rt) 0)))
+                  (t (let ((r1 (xav-i1 ins))) (if (and (fixnump r1) (fx>= r1 0) (fx< r1 31)) (xav-bit r1) 0))))))))
 
 ;; Return bitmask `(1 << r)` for GPR `r`, including bit 31 only when `sp-p` is true (`reg 31` is SP, not XZR).
 (def- xav-a64-reg-bit ((r i64) (sp-p bool)) -> i64
@@ -575,7 +576,7 @@
             tlbi-vmalle1 tlbi-vmalle1is msr-daifset msr-daifclr
             ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldr-d ldr-s ldr-q
             ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldur-d ldur-s ldur-q
-            ldp-d-off ldp-q-off ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
+            ldp-d-off ldp-q-off ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b
             ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
             fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-xd fcvtzs-xd
             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fmov-ss fmov-xs fcvt-ds fcvt-sd fcvt-sh fcvt-hs
@@ -612,13 +613,10 @@
        (xav-a64-reg-bit (xav-i1 ins) nil))
       ((stp-pre stp-post)
        (fxor (xav-a64-reg-bit (xav-i1 ins) nil) (xav-a64-reg-bit (xav-i2 ins) nil)))
-      ((stlxr-x stlxr-w stlxr-h stlxr-b) (xav-a64-reg-bit (xav-i2 ins) nil))
-      ((casal-x casal-w casal-h casal-b)
-       (fxor (xav-a64-reg-bit (xav-i1 ins) nil) (xav-a64-reg-bit (xav-i2 ins) nil)))
-      ((ldaddal-x ldaddal-w ldaddal-h ldaddal-b
-                  swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
-       (xav-a64-reg-bit (xav-i1 ins) nil))
-      (else 0))))
+      ((stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b) (xav-a64-reg-bit (xav-i2 ins) nil))
+      (else (cond ((xav-a64-lse-cas-p op) (fxor (xav-a64-reg-bit (xav-i1 ins) nil) (xav-a64-reg-bit (xav-i2 ins) nil)))
+                  ((xav-a64-lse-rmw-p op) (xav-a64-reg-bit (xav-i1 ins) nil))
+                  (t 0))))))
 
 ;;; ---- A3: Abstract State (Stack, Callee-Saved, Heap/TC, Bounds, Closure/Catch Provenance) ----
 
@@ -897,11 +895,8 @@
   (let ((op (car ins)))
     (case op
       ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq stlr-x stlr-w stlr-h stlr-b) (xav-i2 ins))
-      ((stlxr-x stlxr-w stlxr-h stlxr-b
-                casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
-                swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
-       (xav-i3 ins))
-      (else -1))))
+      ((stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b) (xav-i3 ins))
+      (else (if (or (xav-a64-lse-cas-p op) (xav-a64-lse-rmw-p op)) (xav-i3 ins) -1)))))
 
 ;; Return the bitmask of the GPR keys (0..30) of register map `m` (an unordered map-fold over its keys).
 (def- xav-a64-map-bitmask ((m xai-int-int-map)) -> i64
@@ -1666,7 +1661,7 @@
       (mov-rr (if (xav-a64-elig-reg-p (xav-i2 ins) em) rbit 0))
       (csel (if (and (xav-a64-elig-reg-p (xav-i2 ins) em) (xav-a64-elig-reg-p (xav-i3 ins) em)) rbit 0))
       ((ldr-x ldur-x) (if (xav-a64-load-elig-p (xav-i2 ins) (xav-i3 ins) st) rbit 0))
-      ((ldar-x ldaxr-x) (if (xav-a64-load-elig-p (xav-i2 ins) 0 st) rbit 0))
+      ((ldar-x ldaxr-x ldxr-x) (if (xav-a64-load-elig-p (xav-i2 ins) 0 st) rbit 0))
       (ldr-rx
        (let ((b (xav-i2 ins)) (x (xav-i3 ins)))
          (if (and (not (fx= b 31)) (not (fx= b 29)) (not (fx= b 28)) (not (has (at st 14) b)) (not (has (at st 15) b))
@@ -1685,7 +1680,7 @@
 (def- xav-a64-load-addr-mask ((ins list)) -> i64
   (case (car ins)
     ((ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x
-            ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+            ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
      (xav-a64-reg-bit (xav-i2 ins) nil))
     ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx)
      (fxor (xav-a64-reg-bit (xav-i2 ins) nil) (xav-a64-reg-bit (xav-i3 ins) nil)))
@@ -1985,10 +1980,8 @@
          (wmask (if (fx= sys-kill 0) (xav-a64-gpr-write-mask ins) sys-kill))
          (w30 (fxand wmask 1073741823))
          (is-call (or (eq op 'bl) (eq op 'blr)))
-         (nonst-gpr (and (not (fx= w30 0)) (not is-call)
-                         (not (case op ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b swpal-x swpal-w swpal-h swpal-b
-                                             ldaddal-x ldaddal-w ldaddal-h ldaddal-b ldsetal-x ldsetal-w ldclral-x ldclral-w
-                                             stp-pre adr-str-x) t) (else nil)))))
+         (nonst-gpr (and (not (fx= w30 0)) (not is-call) (not (xav-a64-stxr-p op)) (not (xav-a64-lse-cas-p op)) (not (xav-a64-lse-rmw-p op))
+                         (not (case op ((stlxr-x stlxr-w stlxr-h stlxr-b stp-pre adr-str-x) t) (else nil)))))
          (pure-alu (and nonst-gpr
                         (case op ((movn and-bm orr-bm eor-bm ubfm sbfm sub-i add-i12 sub-i12
                                         adds-i subs-i neg-r mvn-r mvn-w add-r sub-r orr-r eor-r and-r bic-r mul sdiv udiv) t)
@@ -2877,7 +2870,8 @@
                     (values nil (cat "[" mode " A64-MIR] " dup) (fx+ nf-h nf-l) 0 0)
                     (bind (cfgs env1 added)
                       (xav-a64-env-cfgs-opts mir-fns (xav-a64-collect-entries mir-fns (map)) (and strict-p (not allow-priv)) sys-kill)
-                      (let ((entries (if (fx= (map-len added) 0) env1 (xav-a64-env-fix-rounds cfgs env1 added 63))))
+                      (let* ((entries0 (if (fx= (map-len added) 0) env1 (xav-a64-env-fix-rounds cfgs env1 added 63)))
+                             (entries (if (xav-rt-tsan-atomics-p rt-tbls) (put entries0 "__xa_tsan_on" nil) entries0)))
                         (bind (roots am)
                           (xav-a64-alloc-roots-am cfgs entries (xav-a64-env-extents cfgs entries (map)) strict-p
                             (xav-a64-env-roots cfgs entries strict-p))
@@ -2908,8 +2902,9 @@
                                              ((and (fx>= (xav-list-len form) 6) (xav-dump-syscall-abi-elem-p (nth 5 form)))
                                               -1)
                                              (t 0)))
+                                         (sn-gc (let ((s0 (xav-rt-strict-noalloc-set))) (if (xav-rt-tsan-atomics-p rt-tbls) (put s0 "__xa_tsan_on" t) s0)))
                                          (ctx (vec am1 rmv-m1 cfgm nil mv-sets t2-pm 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv static-crc32 s-sum (xav-rt-allow-fp-simd-p rt-tbls) sys-info (xav-a64-rt-el1-ok-p rt-tbls))))
-                                    (bind (apfix rpfix clofix) (xav-a64-gc-mir-fix-mod mir-fns lmod cfgm (xav-rt-strict-noalloc-set))
+                                    (bind (apfix rpfix clofix) (xav-a64-gc-mir-fix-mod mir-fns lmod cfgm sn-gc)
                                       (bind (ok-m msg-m mf mi)
                                         (if (and allow-sys (null s-sum)) (values nil "--allow-syscall requires closed, no-TC Alien-S MIR" 0 0)
                                           (xav-a64-verify-fns-loop mir-fns entries strict-p roots cfgm ctx 0 0
@@ -2919,7 +2914,7 @@
                                           (bind (ok-t2 msg-t2) (if (or (not (null s-sum)) (and (equal mode "a64-alien-s") (null hmod) (null lmod))) (xav-raw-s-t2-verify-mod-p3 "a64" mir-fns v2-p (if (null am1) (xav-a64-arg-masks cfgs) am1) s-sum (xav-rt-allow-fp-simd-p rt-tbls) (xav-rt-p3-br-policy rt-tbls)) (xav-a64-tier2-verify-mod mir-fns lmod v2-p))
                                             (if (not ok-t2)
                                               (values nil (cat "[" mode " A64-MIR-T2] " msg-t2) (fx+ nf-h nf-l) mf mi)
-                                              (bind (ok-gc msg-gc) (xav-a64-gc-r14-verify-mod-fix mir-fns lmod cfgm (xav-rt-strict-noalloc-set) apfix rpfix clofix)
+                                              (bind (ok-gc msg-gc) (xav-a64-gc-r14-verify-mod-fix mir-fns lmod cfgm sn-gc apfix rpfix clofix)
                                                 (if (not ok-gc)
                                                   (values nil (cat "[" mode " A64-MIR-GC] " msg-gc) (fx+ nf-h nf-l) mf mi)
                                                   (values t "OK" (fx+ nf-h nf-l) mf mi)))))))))))))))))))))))))))

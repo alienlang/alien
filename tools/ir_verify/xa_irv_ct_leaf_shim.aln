@@ -2783,7 +2783,7 @@
   (if (fx> cur hi) t
     (let* ((p (at imap cur)) (op (if (and (pairp p) (fixnump (car p))) (car p) -1))
            (n (if (fx>= op 0) (xav-list-len p) -1))
-           (ok (and (fx>= op 0) (fx<= op 439) (fx>= n 1)
+           (ok (and (fx>= op 0) (fx<= op 446) (fx>= n 1)
                     (cond
                       ((or (fx= op 44) (fx= op 42)) (and (fx= n 4) (xav-amir-all-fixnums-p (cdr p))))
                       ((fx= op 15) (and (fx>= n 3) (fixnump (nth 1 p)) (stringp (nth 2 p))))

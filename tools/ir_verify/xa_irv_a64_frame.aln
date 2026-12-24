@@ -265,7 +265,7 @@
         (case op
           ((ldur-x ldr-x ldur-w ldr-w ldursw-x ldrsw-x ldur-h ldr-h ldursh-x ldrsh-x ldur-b ldr-b ldursb-x ldrsb-x
                    ldur-d ldr-d ldur-s ldr-s ldur-q ldr-q ldp-off ldp-post ldp-d-off ldp-q-off
-                   ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+                   ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
            (if (or (equal ins '(ldp-post 29 30 31 2)) (equal ins '(ldp-post 9 30 31 2)))
              ""
              (let ((b (if (or (eq op 'ldp-off) (eq op 'ldp-post) (eq op 'ldp-d-off) (eq op 'ldp-q-off)) (xav-i3 ins) (xav-i2 ins)))
@@ -362,6 +362,20 @@
          (pm (fxor pm-ptr (fxand (at st 33) 2147483647)))
          (pm8 (fxand pm 255)))
     (cond
+      ((xav-tsan-sym-p tgt)
+       (let* ((act (fx- (fxshl 1 (xav-tsan-hook-arity tgt)) 1))
+              (bad (fxand pm8 act))
+              (sa0 (at st 25))
+              (sa (if (fx= sa0 0) 0 (fxor (fxand sa0 1073741823) (fxshr sa0 30))))
+              (info (xav-tsan-hook-info tgt))
+              (ro-chk (if (and (fx> (car info) 0) (not (cdr info))) (fxand act -2) act))
+              (ro-bad (fxand sa ro-chk)))
+         (cond
+           ((not (fx= bad 0)) (xav-a64-arg-bad-msg bad pm-ptr tgt fn-name idx))
+           ((not (fx= ro-bad 0))
+            (cat fn-name "@" (str idx) ": read-only .rodata address passed in x"
+                 (str (xav-a64-first-bit ro-bad 0)) " to " tgt))
+           (t ""))))
       ((not (xav-str-starts-with-p tgt "rt_"))
        (let* ((sm (if (and (fx> (vec-len ctx) 14) (vecp (at ctx 14))) (at ctx 14) nil))
               (pe (if (fx= pm8 0)
@@ -544,9 +558,7 @@
 ;; into unchecked memory (dead scratch or `cd`-dead registers may only be spilled whole to an own aligned stack word).
 (def xav-a64-check-ptr-escape ((ins list) (st vec) (base i64) (lo i64) (fn-name str) (idx i64)) -> str
   (let* ((op (car ins))
-         (vrm (case op
-                ((casal-x casal-w casal-h casal-b) (xav-a64-reg-bit (xav-i2 ins) nil))
-                (else (xav-a64-gpr-val-read-mask ins))))
+         (vrm (if (xav-a64-lse-cas-p op) (xav-a64-reg-bit (xav-i2 ins) nil) (xav-a64-gpr-val-read-mask ins)))
          (pm (xav-a64-all-ptr-mask st))
          (esc (fxand vrm pm))
          (cd-esc (fxand vrm (at st 33))))
@@ -820,7 +832,7 @@
          (cat fn-name "@" (str idx) ": " (xav-a64-unwind-deliver-err (xav-i1 ins) st))
          (xav-a64-check-inst-policy ins st fn-entries local-lbls strict-p fn-name idx ctx)))
       ((ldur-x ldr-x ldur-w ldr-w ldursw-x ldrsw-x ldur-h ldr-h ldursh-x ldrsh-x ldur-b ldr-b ldursb-x ldrsb-x
-               ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldp-off ldp-post)
+               ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b ldp-off ldp-post)
        (let ((ue (if (null (at st 32)) "" (xav-a64-unwritten-read-err ins st fn-name idx)))
              (b (if (or (eq op 'ldp-off) (eq op 'ldp-post)) (xav-i3 ins) (xav-i2 ins))))
          (cond
@@ -1784,8 +1796,8 @@
   (let* ((sh (if (null so-in) 0 (get-or so-in 395 0)))
          (fp-st (or (xav-a64-fp-store-op-p op) (eq op 'str-rd) (eq op 'str-rs) (eq op 'str-rq)))
          (r1 (if fp-st -1 (xav-i1 ins)))
-         (r2 (if (or (eq op 'stp-off) (eq op 'stp-pre)
-                     (case op ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b) t) (else nil)))
+         (r2 (if (or (eq op 'stp-off) (eq op 'stp-pre) (xav-a64-stxr-p op) (xav-a64-lse-cas-p op)
+                     (case op ((stlxr-x stlxr-w stlxr-h stlxr-b) t) (else nil)))
                (xav-i2 ins) -1))
          (h1 (or fp-st (and (fixnump r1) (fx>= r1 0) (fx< r1 30) (not (fx= (fxand sh (xav-bit r1)) 0)))))
          (h2 (or fp-st (and (fixnump r2) (fx>= r2 0) (fx< r2 30) (not (fx= (fxand sh (xav-bit r2)) 0))))))

@@ -175,7 +175,7 @@
 ;; writes its return address below rsp: it writes every GPR in xav-gpr-write-superset, rbp included.
 (def- xav-amir-may-write-slot-p ((ins list) (off i64)) -> bool
   (let ((op (car ins)))
-    (or (fx= op 18) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 146) (fx= op 147)
+    (or (fx= op 18) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (xav-x64-rmw-p op)
         (not (fx= (fxand (xav-gpr-write-superset ins) 32) 0))
         (bind (mk b d w) (xav-amir-mem-info ins)
           (or (fx= mk 7)
@@ -292,6 +292,9 @@
                      ((or (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply") (equal tgt "rt_call_clo") (equal tgt "rt_b_unwind_protect")) 263)
                      (t 1))
                nil))
+      ((xav-tsan-sym-p tgt)
+       (let ((ar (xav-tsan-hook-arity tgt)))
+         (values (cond ((fx<= ar 1) 128) ((fx= ar 2) 192) ((fx= ar 3) 196) (t 454)) (if call-p 1 0) nil)))
       ((stringp tgt) (values 0 (if call-p 263 0) tgt))
       (t (values 966 (if call-p 263 0) nil)))))
 
@@ -360,7 +363,7 @@
          (op (car ins))
          (n (vec-len imap)))
     (cond
-      ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 146) (fx= op 147)) nil)
+      ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (xav-x64-rmw-p op)) nil)
       ((equal ins '(1 4 5))
        (and (fx< (fx+ i 2) n) (equal (at imap (fx+ i 1)) '(19 5)) (xav-amir-tsv-exit-p (at imap (fx+ i 2)) lmap)))
       ((equal ins '(19 5))
@@ -1392,8 +1395,8 @@
 (def- xav-env-x-store-src ((ins list) (op i64)) -> i64
   (let ((src (if (fixnump (xav-i3 ins)) (xav-bit (xav-i3 ins)) 0)))
     (case op
-      ((3 39 136 144 72 73 146) src)
-      ((74 147) (fxor 1 src))
+      ((3 39 136 144 72 73 146 440 441 442 443 444) src)
+      ((74 147 445 446) (fxor 1 src))
       (else 0))))
 
 ;; xav-env-x-step for an instruction reading an environment register (GPR read mask `rm`, write mask `wm`, XMM write
@@ -1500,19 +1503,20 @@
       (ldp-post (values (xav-i3 ins) 0 16 (fx* 8 (xav-i4 ins))))
       ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
         str-rx str-rw str-rh str-rb str-rd str-rs str-rq
-        ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b stlr-x stlr-w stlr-h stlr-b)
+        ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b stlr-x stlr-w stlr-h stlr-b)
        (values (xav-i2 ins) 0 -1 0))
-      ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
+      ((stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
         swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
        (values (xav-i3 ins) 0 -1 0))
-      (else
-       (bind (is-st base lo hi) (xav-a64-store-span ins)
-         (if is-st (values base lo (fx- hi lo) (if (eq op 'stp-pre) lo 0)) (values -1 0 0 0)))))))
+      (else (if (or (xav-a64-lse-cas-p op) (xav-a64-lse-rmw-p op)) (values (xav-i3 ins) 0 -1 0)
+              (bind (is-st base lo hi) (xav-a64-store-span ins)
+                (if is-st (values base lo (fx- hi lo) (if (eq op 'stp-pre) lo 0)) (values -1 0 0 0))))))))
 
 ;; AArch64 argument registers x0..x7 a direct call to `tgt` may read: the arguments of a runtime routine (its SysV
 ;; mask, xav-amir-rt-use-mask, mapped to x0..x5; a rax or r11 operand stands for all eight), else all eight.
 (def- xav-env-a-use-mask (tgt) -> i64
   (cond
+    ((xav-tsan-sym-p tgt) (fx- (fxshl 1 (xav-tsan-hook-arity tgt)) 1))
     ((not (and (stringp tgt) (string-eq-at tgt 0 "rt_"))) 255)
     ((equal tgt "rt_tail_guard_chk") 1)
     (t
@@ -1764,7 +1768,7 @@
          (let* ((avail (fxand 255 (fxxor def -1)))
                 (tgt (case op ((b bl) (xav-i1 ins)) ((bcond cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil)))
                 (far (and (stringp tgt) (not (has l2b (xav-lbl-key tgt)))))
-                (rt (and far (string-eq-at tgt 0 "rt_")))
+                (rt (and far (or (string-eq-at tgt 0 "rt_") (xav-tsan-sym-p tgt))))
                 (tg (if (and rt (equal tgt "rt_tail_guard")) (xav-a64-blk-reg-src imap (fx- i 1) 10 256 t) nil))
                 (tgu (and (stringp tg) (not (string-eq-at tg 0 "rt_"))))
                 (xu (if tgu 0 (xav-a64-arg-xfer-use imap s i ins op tgt rt)))
@@ -2036,14 +2040,16 @@
           ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
             str-rx str-rw str-rh str-rb str-rd str-rs str-rq)
            (or (equal (xav-i2 ins) 9) (equal (xav-i3 ins) 9)))
-          ((stp-pre stp-off stp-d-off stp-q-off ldp-post ldp-off ldp-d-off ldp-q-off stlxr-x stlxr-w stlxr-h stlxr-b
+          ((stp-pre stp-off stp-d-off stp-q-off ldp-post ldp-off ldp-d-off ldp-q-off stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b
             casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
             ldsetal-x ldsetal-w ldclral-x ldclral-w)
            (equal (xav-i3 ins) 9))
           ((b bl) (xav-a64-env-fn-p (xav-i1 ins) env))
           ((bcond cbz cbnz) (xav-a64-env-fn-p (xav-i2 ins) env))
           ((tbz tbnz) (xav-a64-env-fn-p (xav-i3 ins) env))
-          (else nil)))))
+          (else (cond ((xav-a64-ldxr-p op) (equal (xav-i2 ins) 9))
+                      ((or (xav-a64-lse-cas-p op) (xav-a64-lse-rmw-p op)) (equal (xav-i3 ins) 9))
+                      (t nil)))))))
 
 ;; Frame slot (x29-relative byte offset, at least -4096) a store `ins` spills x9 into (`stur-x 9 29 off`, or x9 in an
 ;; `stp-off` pair through x29), else -1000000: a spill the same block restores untouched (xav-a64-x9-restored-p) only
@@ -2089,7 +2095,7 @@
       casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
       ldsetal-x ldsetal-w ldclral-x ldclral-w)
      t)
-    (else nil)))
+    (else (xav-a64-ord-atomic-p (car ins)))))
 
 ;; Instruction index in `imap[i..e)` of the matching reload of x9 from frame slot `slot` (x29-relative), or -1 when
 ;; not cleanly restored: rejects any overlapping x29 load/store, any other memory op (blocking partial-width and
@@ -2181,7 +2187,7 @@
         ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
         stlr-x stlr-w stlr-h stlr-b)
        (xav-i2 ins))
-      (else -1))))
+      (else (cond ((xav-a64-ldxr-p op) (xav-i2 ins)) ((xav-a64-ord-atomic-p op) (xav-i3 ins)) (t -1))))))
 
 ;; True when `imap[i..n)` never escapes `x29` or aliases `[x29 + slot]` via `sp` (allowing strictly non-aliasing
 ;; `[sp + disp]` accesses below `[x29 + slot]` when `fdepth > 0` from a straight-line prologue and `depth == 0`), only

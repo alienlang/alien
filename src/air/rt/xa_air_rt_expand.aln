@@ -482,12 +482,10 @@
         (let* ((op (car f))
                (n (xa-list-len f))
                (r (cond
-                    ((and (xa-air-rt-in-list-p op '(at load-u16 load-u32 load-u64 put! put-u16! put-u32! put-u64!
-                                                    mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64
-                                                    mmio-put-u8! mmio-put-u16! mmio-put-u32! mmio-put-u64!
-                                                    atomic-load-acq-u64 atomic-store-rel-u64! atomic-cas-u64! atomic-xadd-u64!
-                                                    atomic-load-acq-u32 atomic-store-rel-u32! atomic-cas-u32! atomic-xadd-u32!
-                                                    atomic-fetch-or-u32! atomic-fetch-and-u32!))
+                    ((and (or (xa-air-rt-in-list-p op '(at load-u16 load-u32 load-u64 put! put-u16! put-u32! put-u64!
+                                                        mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64
+                                                        mmio-put-u8! mmio-put-u16! mmio-put-u32! mmio-put-u64!))
+                              (xa-fs-at-any-op-p op))
                           (fx>= n 3))
                      (xa-air-rt-s-rel-add (xa-air-rt-s-syms (list (nth 2 f)) nil) rel changed))
                     ((and (or (eq op 'field-get) (eq op 'field-put!)) (fx>= n 5))
@@ -1109,14 +1107,9 @@
             (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
          ((mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64)
           (if (xa-air-rt-s-form-p x 3) (cons 'i64 (xa-air-rt-s-mmio-form x env fs nil)) (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
-         ((atomic-load-acq-u64 atomic-load-acq-u32 atomic-xadd-u64! atomic-xadd-u32! atomic-fetch-or-u32! atomic-fetch-and-u32! atomic-cas-u64! atomic-cas-u32!)
-          (if (or (and (or (eq op 'atomic-load-acq-u64) (eq op 'atomic-load-acq-u32)) (xa-air-rt-s-form-p x 3))
-                  (and (or (eq op 'atomic-cas-u64!) (eq op 'atomic-cas-u32!)) (xa-air-rt-s-form-p x 5))
-                  (and (not (or (eq op 'atomic-load-acq-u64) (eq op 'atomic-load-acq-u32) (eq op 'atomic-cas-u64!) (eq op 'atomic-cas-u32!))) (xa-air-rt-s-form-p x 4)))
-            (cons 'i64 (xa-air-rt-s-atomic-form x env fs nil))
-            (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
          (else
           (cond
+            ((xa-fs-at-expr-op-p op) (cons 'i64 (xa-fs-at-expand-form x env fs nil)))
             ((xa-fs-s3-expr-op-p op) (xa-fs-s3-expand-expr x env fs))
             ((xa-air-rt-s-fp-expr-op-p op) (xa-air-rt-s-expand-fp-expr x env fs))
             ((xa-air-rt-s-isa-expr-p op) (cons 'i64 (xa-air-rt-s-expand-isa-expr x env fs)))
@@ -1299,31 +1292,25 @@
 (def- xa-air-rt-s-read-span (e env)
   (cond
     ((not (pairp e)) nil)
-        ((and (xa-air-rt-s-form-p e 3)
-              (let ((b (if (symbolp (nth 1 e)) (xa-sb-get (symbol-to-string (nth 1 e)) env) nil)))
-                (and (not (null b)) (xa-air-rt-s-slice-b-p (cdr b)))))
-         (let ((op (car e)))
-           (cond ((or (eq op 'at) (eq op 'load-u8) (eq op 'slice-ref)) (list (nth 1 e) (nth 2 e) 1 1))
-                 ((eq op 'load-u16) (list (nth 1 e) (nth 2 e) 2 2))
-                 ((eq op 'load-u32) (list (nth 1 e) (nth 2 e) 4 4))
-                 ((or (eq op 'load-u64) (eq op 'load-i64)) (list (nth 1 e) (nth 2 e) 8 8))
-                 ((eq op 'mmio-load-u8) (list (nth 1 e) (nth 2 e) 1 1))
-                 ((eq op 'mmio-load-u16) (list (nth 1 e) (nth 2 e) 2 2))
-                 ((eq op 'mmio-load-u32) (list (nth 1 e) (nth 2 e) 4 4))
-                 ((eq op 'mmio-load-u64) (list (nth 1 e) (nth 2 e) 8 8))
-                 ((eq op 'atomic-load-acq-u64) (list (nth 1 e) (nth 2 e) 8 8))
-                 ((eq op 'atomic-load-acq-u32) (list (nth 1 e) (nth 2 e) 4 4))
-                 (t nil))))
-    ((and (xa-air-rt-in-list-p (car e) '(atomic-xadd-u64! atomic-xadd-u32! atomic-fetch-or-u32! atomic-fetch-and-u32!))
-          (xa-air-rt-s-form-p e 4)
+    ;; Default-order atomic loads also match the three-element slice form below.
+    ((and (xa-fs-at-expr-op-p (car e)) (xa-air-proper-list-p e)
+          (let ((info (xa-fs-at-info (car e)))) (and (not (null info)) (xa-fs-at-arity-ok-p e info)))
           (let ((b (if (symbolp (nth 1 e)) (xa-sb-get (symbol-to-string (nth 1 e)) env) nil)))
             (and (not (null b)) (xa-air-rt-s-slice-b-p (cdr b)))))
-     (let ((w (if (eq (car e) 'atomic-xadd-u64!) 8 4))) (list (nth 1 e) (nth 2 e) w w)))
-    ((and (or (eq (car e) 'atomic-cas-u64!) (eq (car e) 'atomic-cas-u32!))
-          (xa-air-rt-s-form-p e 5)
+     (let ((w (nth 0 (xa-fs-at-info (car e))))) (list (nth 1 e) (nth 2 e) w w)))
+    ((and (xa-air-rt-s-form-p e 3)
           (let ((b (if (symbolp (nth 1 e)) (xa-sb-get (symbol-to-string (nth 1 e)) env) nil)))
             (and (not (null b)) (xa-air-rt-s-slice-b-p (cdr b)))))
-     (let ((w (if (eq (car e) 'atomic-cas-u64!) 8 4))) (list (nth 1 e) (nth 2 e) w w)))
+     (let ((op (car e)))
+       (cond ((or (eq op 'at) (eq op 'load-u8) (eq op 'slice-ref)) (list (nth 1 e) (nth 2 e) 1 1))
+             ((eq op 'load-u16) (list (nth 1 e) (nth 2 e) 2 2))
+             ((eq op 'load-u32) (list (nth 1 e) (nth 2 e) 4 4))
+             ((or (eq op 'load-u64) (eq op 'load-i64)) (list (nth 1 e) (nth 2 e) 8 8))
+             ((eq op 'mmio-load-u8) (list (nth 1 e) (nth 2 e) 1 1))
+             ((eq op 'mmio-load-u16) (list (nth 1 e) (nth 2 e) 2 2))
+             ((eq op 'mmio-load-u32) (list (nth 1 e) (nth 2 e) 4 4))
+             ((eq op 'mmio-load-u64) (list (nth 1 e) (nth 2 e) 8 8))
+             (t nil))))
     ((and (eq (car e) 'field-get) (xa-air-rt-s-form-p e 5))
      (let* ((fld (xa-air-rt-s-lookup-field (nth 1 e) (nth 2 e) env))
             (w (nth 1 fld))
@@ -1352,13 +1339,10 @@
                 (fs1 (xa-air-rt-s-after-access sl (nth 1 span) (nth 2 span) env entry fs))
                 (fs2 (cond
                        ((eq op 'mmio-load-u16) (xa-air-rt-s-add-mmio-align sl (nth 1 span) 2 fs1))
-                       ((or (eq op 'mmio-load-u32) (eq op 'atomic-load-acq-u32)
-                            (eq op 'atomic-xadd-u32!) (eq op 'atomic-cas-u32!)
-                            (eq op 'atomic-fetch-or-u32!) (eq op 'atomic-fetch-and-u32!))
-                        (xa-air-rt-s-add-mmio-align sl (nth 1 span) 4 fs1))
-                       ((or (eq op 'mmio-load-u64) (eq op 'atomic-load-acq-u64)
-                            (eq op 'atomic-xadd-u64!) (eq op 'atomic-cas-u64!))
-                        (xa-air-rt-s-add-mmio-align sl (nth 1 span) 8 fs1))
+                       ((eq op 'mmio-load-u32) (xa-air-rt-s-add-mmio-align sl (nth 1 span) 4 fs1))
+                       ((eq op 'mmio-load-u64) (xa-air-rt-s-add-mmio-align sl (nth 1 span) 8 fs1))
+                       ((and (not (null (xa-fs-at-info op))) (fx> (nth 0 (xa-fs-at-info op)) 1))
+                        (xa-air-rt-s-add-mmio-align sl (nth 1 span) (nth 0 (xa-fs-at-info op)) fs1))
                        (t fs1))))
            (xa-air-rt-s-after-read-loop (cons (nth 1 span) rest) env entry fs2)))
         ((and (pairp e) (xa-air-proper-list-p e))
@@ -1573,78 +1557,7 @@
              (xa-air-rt-s-room-p fs (nth 3 m) (- 0 (nth 1 m))))
       (list (car c) (nth 0 m) (list '- (nth 2 m) (nth 1 m)))
       c)))
-;; Returns `(list width kind is-load)` for a typed Alien-S 32-bit or 64-bit atomic operator, or `nil`.
-(def- xa-air-rt-s-atomic-info (op)
-  (cond
-    ((eq op 'atomic-load-acq-u64) '(8 load t))
-    ((eq op 'atomic-store-rel-u64!) '(8 store nil))
-    ((eq op 'atomic-cas-u64!) '(8 cas nil))
-    ((eq op 'atomic-xadd-u64!) '(8 xadd nil))
-    ((eq op 'atomic-load-acq-u32) '(4 load t))
-    ((eq op 'atomic-store-rel-u32!) '(4 store nil))
-    ((eq op 'atomic-cas-u32!) '(4 cas nil))
-    ((eq op 'atomic-xadd-u32!) '(4 xadd nil))
-    ((eq op 'atomic-fetch-or-u32!) '(4 xbor nil))
-    ((eq op 'atomic-fetch-and-u32!) '(4 xband nil))
-    (t nil)))
-;; Expands a checked aligned 32-bit or 64-bit atomic slice/ptr op, reusing BCE bounds and alignment facts from `fs`.
-(def- xa-air-rt-s-atomic-form (x env fs stmt-p)
-  (let* ((op (car x))
-         (info (xa-air-rt-s-atomic-info op))
-         (w (nth 0 info))
-         (kind (nth 1 info))
-         (is-ld (nth 2 info))
-         (b (xa-air-rt-s-binding (nth 1 x) env)))
-    (if (xa-air-rt-s-ptr-b-p b)
-      (let* ((_hw (xa-air-rt-s-forbid-hw-frame (nth 1 x) env "atomic pointer op"))
-             (pb (if is-ld (xa-air-rt-s-ptr (nth 1 x) env) (xa-air-rt-s-mut-ptr (nth 1 x) env)))
-             (_ew (xa-air-rt-s-ptr-check-elem pb (if (= w 4) 'u32 'u64) op))
-             (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
-             (bargs (list w (nth 1 pb) (nth 3 pb) idx)))
-        (cond
-          (is-ld (cons 'xa-s-ptr-atomic-load bargs))
-          ((eq kind 'store) (cons 'xa-s-ptr-atomic-store (append bargs (list (xa-air-rt-s-expr (nth 3 x) 'i64 env fs)))))
-          ((eq kind 'cas)
-           (cons 'xa-s-ptr-atomic-cas
-                 (append bargs (list (xa-air-rt-s-expr (nth 3 x) 'i64 env fs) (xa-air-rt-s-expr (nth 4 x) 'i64 env fs)))))
-          (t
-           (let ((hd (cond ((eq kind 'xadd) 'xa-s-ptr-atomic-xadd) ((eq kind 'xbor) 'xa-s-ptr-atomic-xbor) (t 'xa-s-ptr-atomic-xband))))
-             (cons hd (append bargs (list (xa-air-rt-s-expr (nth 3 x) 'i64 env fs))))))))
-      (let* ((sl (if is-ld (xa-air-rt-s-slice (nth 1 x) env) (xa-air-rt-s-mut-slice (nth 1 x) env)))
-             (_al4 (if (and (= w 4) (numberp (nth 2 x)) (not (f64p (nth 2 x))) (not (= (mod (nth 2 x) 4) 0)))
-                     (error (cat "Alien-S: " (symbol-to-string op) " offset must be 4-byte aligned"))
-                     t))
-             (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs))
-             (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
-             (al-p (xa-air-rt-s-mmio-aligned-p sl idx w fs))
-             (elide (and al-p (eq mode 'none)))
-             (mty (if (= w 4) 'i32 'i64))
-             (tag (list w al-p mode))
-             (base-args (list tag (car sl) (nth 1 sl) (nth 3 sl) idx)))
-        (cond
-          (is-ld
-           (if elide
-             (if (= w 4) (list 'zext 'i64 (list 'load-acq 'i32 (car sl) idx)) (list 'load-acq 'i64 (car sl) idx))
-             (cons 'xa-s-atomic-load base-args)))
-          ((eq kind 'store)
-           (let* ((val (xa-air-rt-s-expr (nth 3 x) 'i64 env fs))
-                  (val-ok (or (= w 8)
-                              (and (numberp val) (not (f64p val)) (>= val 0) (<= val 4294967295))
-                              (xa-air-rt-s-val-in-range-p (nth 3 x) 4294967295 env fs 8))))
-             (if (and elide val-ok)
-               (list 'store-rel mty (car sl) idx (if (= w 4) (list 'trunc 'i32 val) val))
-               (cons 'xa-s-atomic-store (append base-args (list val))))))
-          ((eq kind 'cas)
-           (let ((exp (xa-air-rt-s-expr (nth 3 x) 'i64 env fs))
-                 (des (xa-air-rt-s-expr (nth 4 x) 'i64 env fs)))
-             (cons 'xa-s-atomic-cas (append base-args (list exp des)))))
-          (t
-           (let ((arg (xa-air-rt-s-expr (nth 3 x) 'i64 env fs))
-                 (hd (cond ((eq kind 'xadd) 'xa-s-atomic-xadd) ((eq kind 'xbor) 'xa-s-atomic-xbor) (t 'xa-s-atomic-xband))))
-             (if elide
-               (let ((f (list kind mty (car sl) idx (if (= w 4) (list 'trunc 'i32 arg) arg))))
-                 (if (and (= w 4) (not stmt-p)) (list 'zext 'i64 f) f))
-               (cons hd (append base-args (list arg)))))))))))
+
 ;; Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
 ;; Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
 (def- xa-air-rt-s-mmio-form (x env fs write-p)
@@ -1806,20 +1719,22 @@
                  (sl (xa-air-rt-s-mut-slice (nth 1 x) env)))
              (list (xa-air-rt-s-mmio-form x env fs t)
                    (xa-air-rt-s-add-mmio-align sl (nth 2 x) w (xa-air-rt-s-after-access sl (nth 2 x) w env fs fs)) nil brk))))
-        ((atomic-store-rel-u64! atomic-xadd-u64! atomic-store-rel-u32! atomic-xadd-u32! atomic-fetch-or-u32! atomic-fetch-and-u32! atomic-cas-u64! atomic-cas-u32!)
-         (if (not (if (or (eq op 'atomic-cas-u64!) (eq op 'atomic-cas-u32!)) (fx= n 5) (fx= n 4)))
-           (error "Alien-S: unsupported statement or wrong operand count")
-           (let* ((w (nth 0 (xa-air-rt-s-atomic-info op))) (b (xa-air-rt-s-binding (nth 1 x) env)) (exp (xa-air-rt-s-atomic-form x env fs t)))
-             (if (xa-air-rt-s-ptr-b-p b)
-               (let* ((fs1 (xa-air-rt-s-after-read (nth 2 x) env fs fs)) (fs2 (xa-air-rt-s-after-read (nth 3 x) env fs1 fs1))
-                      (fs3 (if (fx= n 5) (xa-air-rt-s-after-read (nth 4 x) env fs2 fs2) fs2)))
-                 (list exp fs3 nil brk))
-               (let ((sl (xa-air-rt-s-mut-slice (nth 1 x) env)))
-                 (list exp (xa-air-rt-s-add-mmio-align sl (nth 2 x) w (xa-air-rt-s-after-access sl (nth 2 x) w env fs fs)) nil brk))))))
         ((fence-acq fence-rel fence-seq)
          (if (fx= n 1) (list (list 'fence (cond ((eq op 'fence-acq) 'io-acq) ((eq op 'fence-rel) 'io-rel) (t 'io-seq))) fs nil brk)
            (error "Alien-S: unsupported statement or wrong operand count")))
-        (else (cond ((xa-air-rt-s-fp-stmt-op-p op) (xa-air-rt-s-expand-fp-stmt x env fs brk))
+        (atomic-fence (xa-fs-at-expand-fence x env fs brk))
+        (else (cond ((xa-fs-at-stmt-op-p op)
+                     (let* ((info (xa-fs-at-info op)) (w (nth 0 info)) (ba (nth 4 info))
+                            (_ok (if (xa-fs-at-arity-ok-p x info) t (error "Alien-S: unsupported statement or wrong operand count")))
+                            (b (xa-air-rt-s-binding (nth 1 x) env)) (exp (xa-fs-at-expand-form x env fs t)))
+                       (if (xa-air-rt-s-ptr-b-p b)
+                         (let* ((fs1 (xa-air-rt-s-after-read (nth 2 x) env fs fs)) (fs2 (xa-air-rt-s-after-read (nth 3 x) env fs1 fs1))
+                                (fs3 (if (fx= ba 5) (xa-air-rt-s-after-read (nth 4 x) env fs2 fs2) fs2)))
+                           (list exp fs3 nil brk))
+                         (let* ((sl (xa-air-rt-s-mut-slice (nth 1 x) env))
+                                (fs1 (xa-air-rt-s-after-access sl (nth 2 x) w env fs fs)))
+                           (list exp (if (fx> w 1) (xa-air-rt-s-add-mmio-align sl (nth 2 x) w fs1) fs1) nil brk)))))
+                    ((xa-air-rt-s-fp-stmt-op-p op) (xa-air-rt-s-expand-fp-stmt x env fs brk))
                     ((xa-fs-s3-stmt-op-p op) (xa-fs-s3-expand-stmt x env fs brk))
                     ((xa-air-rt-s-isa-stmt-p op) (list (xa-air-rt-s-expand-isa-stmt x env fs) fs (xa-fs-s3-noreturn-stmt-p op) brk))
                     (t (error "Alien-S: unsupported statement or wrong operand count"))))))))
@@ -1965,7 +1880,7 @@
                           (pairp (cdr f)) (pairp (nth 1 f)))
                      (cdr (nth 1 f)))
                     ((and (xa-air-rt-in-list-p hd '(xa-s-atomic-load xa-s-atomic-store
-                                                    xa-s-atomic-cas xa-s-atomic-xadd xa-s-atomic-xbor xa-s-atomic-xband))
+                                                    xa-s-atomic-cas xa-s-atomic-xadd xa-s-atomic-xchg xa-s-atomic-xbor xa-s-atomic-xband))
                           (pairp (cdr f)) (pairp (nth 1 f)))
                      (let ((t1 (nth 1 f))) (if (numberp (car t1)) (nth 2 t1) (cdr t1))))
                     (t 'none))))
@@ -2135,14 +2050,12 @@
               ((and (or (eq hd 'field-get) (eq hd 'field-put!)) (fx>= (xa-list-len f) 4)
                     (or (eq (nth 1 f) v) (eq (nth 2 f) v) (eq (nth 3 f) v)))
                nil)
-              ((and (xa-air-rt-in-list-p hd '(sizeof offsetof len slice-null? ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
-                                              ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64
-                                              hw-isr-gpr hw-isr-err hw-isr-rip hw-isr-cs hw-isr-rflags hw-isr-rsp hw-isr-ss hw-isr-set-gpr!
-                                              put! put-u8! put-u16! put-u32! put-u64! put-i64!
-                                              ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!
-                                              atomic-load-acq-u64 atomic-store-rel-u64! atomic-xadd-u64! atomic-cas-u64!
-                                              atomic-load-acq-u32 atomic-store-rel-u32! atomic-xadd-u32! atomic-cas-u32!
-                                              atomic-fetch-or-u32! atomic-fetch-and-u32!))
+              ((and (or (xa-air-rt-in-list-p hd '(sizeof offsetof len slice-null? ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
+                                                  ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64
+                                                  hw-isr-gpr hw-isr-err hw-isr-rip hw-isr-cs hw-isr-rflags hw-isr-rsp hw-isr-ss hw-isr-set-gpr!
+                                                  put! put-u8! put-u16! put-u32! put-u64! put-i64!
+                                                  ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!))
+                        (not (null (xa-fs-at-info hd))))
                     (pairp (cdr f)) (eq (nth 1 f) v))
                nil)
               ((pairp hd) (xa-air-rt-s-unroll-body-ok-p (cons hd (xa-append-fast (cdr f) (cdr wl))) v (fx- lim 1)))
@@ -2152,14 +2065,12 @@
   (cond
     ((or (eq hd 'field-get) (eq hd 'field-put!)) 4)
     ((eq hd 'set!) 2)
-    ((xa-air-rt-in-list-p hd '(len slice-null? ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
-                               ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64
-                               hw-isr-gpr hw-isr-err hw-isr-rip hw-isr-cs hw-isr-rflags hw-isr-rsp hw-isr-ss hw-isr-set-gpr!
-                               put! put-u8! put-u16! put-u32! put-u64! put-i64!
-                               ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!
-                               atomic-load-acq-u64 atomic-store-rel-u64! atomic-xadd-u64! atomic-cas-u64!
-                               atomic-load-acq-u32 atomic-store-rel-u32! atomic-xadd-u32! atomic-cas-u32!
-                               atomic-fetch-or-u32! atomic-fetch-and-u32!)) 2)
+    ((or (xa-air-rt-in-list-p hd '(len slice-null? ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
+                                   ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64
+                                   hw-isr-gpr hw-isr-err hw-isr-rip hw-isr-cs hw-isr-rflags hw-isr-rsp hw-isr-ss hw-isr-set-gpr!
+                                   put! put-u8! put-u16! put-u32! put-u64! put-i64!
+                                   ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!))
+         (not (null (xa-fs-at-info hd)))) 2)
     (t 1)))
 ;; Pushes `('lit . elem)` for the first `keep` items of `xs` and `('down . elem)` for the remaining expression items.
 (def- xa-air-rt-s-push-form (xs (keep i64) rest) (xa-obj-wasm-bs (reverse (xa-air-rt-s-tag-form xs keep nil)) rest))
@@ -2571,7 +2482,7 @@
         (t (error "Alien-S: expected i64|u64|f32|f64, (slice u8|f32|f64 [mut]), or (ptr u8|u16|u32|u64|i64|f32|f64 [mut]) parameter"))))))
 ;; Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice/ptr mutability and double-mut lint.
 ;; Reject raw pointer operations, ptr-addr, or call-leaf escape on the hardware ISR frame parameter.
-(def- xa-air-rt-s-forbid-hw-frame (arg env why)
+(def xa-air-rt-s-forbid-hw-frame (arg env why)
   (let ((hwf (xa-sb-get-val "xa-s-hw-frame" env)))
     (if (and (stringp hwf) (symbolp arg) (equal (xa-air-rt-s-name arg) hwf))
       (error (cat "Alien-S: " why " is forbidden on hw-isr frame (hardware return frame pointer cannot escape; use hw-isr-* accessors)"))

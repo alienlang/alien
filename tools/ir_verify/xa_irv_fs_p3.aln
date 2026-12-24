@@ -529,13 +529,13 @@
   (if (and (fixnump r) (fx>= r 0) (fx< r 31)) (xav-bit r) 0))
 
 ;; Bitmask of ALL AArch64 GPRs `0..30` read by `ins` (both value operands AND memory base/index registers; fail-closed on unknown op).
-(def- xav-fs-p3-a64-all-read-mask (ins) -> i64
+(def xav-fs-p3-a64-all-read-mask (ins) -> i64
   (let* ((op (car ins))
          (vrm (fxand (xav-a64-gpr-val-read-mask ins) 2147483647))
          (am (case op
                ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
                  ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-x stur-x str-w stur-w str-h stur-h str-b stur-b
-                 str-d stur-d str-s stur-s str-q stur-q ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
+                 str-d stur-d str-s stur-s str-q stur-q ldar-x ldar-w ldar-h ldar-b
                  stlr-x stlr-w stlr-h stlr-b)
                 (xav-fs-p3-a64-rbit (xav-i2 ins)))
                ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
@@ -549,7 +549,9 @@
                  tlbi-aside1is tlbi-vae1is msr-daifset msr-daifclr wfi align32
                  b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret brk br)
                 0)
-               (else (if (xav-fs-p3-a64-no-mem-write-p op) 0 2147483647)))))
+               (else (cond ((xav-a64-exclusive-load-p op) (xav-fs-p3-a64-rbit (xav-i2 ins)))
+                           ((xav-fs-p3-a64-no-mem-write-p op) 0)
+                           (t 2147483647))))))
     (fxor vrm am)))
 
 ;; Extract `(values rm wm xw)` for `ins` on `arch`, recognizing x86-64 zero idioms (`xor/sub r, r`)
@@ -2294,7 +2296,7 @@
         cmp-i cmp-i12 cmn-i cmn-i12 cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-sp ccmp-i
         tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
         ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
-        ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldp-off ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
+        ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldp-off ldar-x ldar-w ldar-h ldar-b
         str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off
         stlr-x stlr-w stlr-h stlr-b stlxr-x stlxr-w stlxr-h stlxr-b
         casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
@@ -2317,7 +2319,7 @@
        (equal (xav-i1 ins) 31))
       ((stp-pre stp-post ldp-post)
        (equal (xav-i3 ins) 31))
-      (else t))))
+      (else (not (xav-a64-exclusive-load-p op))))))
 
 ;; Step `(fpo, ub, sp-rel)` inside `css` across one x86-64 MIR instruction `ins` (with written GPR mask `wm`).
 (def xav-p3-x64-css-step ((css vec) (ins list) (wm i64)) -> vec

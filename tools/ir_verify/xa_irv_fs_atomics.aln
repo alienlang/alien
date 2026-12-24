@@ -1,0 +1,148 @@
+;;; tools/ir_verify/xa_irv_fs_atomics.aln -- Independent IR verifier helpers for Typed Alien-S sub-word
+;;; (u8/u16) atomics, x86-64 MIR opcodes 440..446, AArch64 ordered LL/SC (`ldxr`/`stxr`) and LSE
+;;; (`cas`/`ldadd`/`swp`/`ldset`/`ldclr`), Wasm32 `0xFE` atomics (`--allow-wasm-atomics`), and `--tsan-atomics`.
+
+;;; ============================================================================
+;;; 1. x86-64 Native 8/16/32-bit LOCK Atomic Opcodes (440..446)
+;;; ============================================================================
+
+;; True when x86-64 MIR opcode `op` is any LOCK RMW instruction (`72..74`, `146..147`, `440..446`).
+(def xav-x64-rmw-p ((op i64)) -> bool
+  (case op ((72 73 74 146 147 440 441 442 443 444 445 446) t) (else nil)))
+
+;; True when `op` is a `lock xadd` or `lock xchg` (dst = `(nth 3 ins)`).
+(def xav-x64-rmw-reg-p ((op i64)) -> bool
+  (case op ((72 73 146 440 441 442 443 444) t) (else nil)))
+
+;; True when `op` is a `lock cmpxchg` (implicit `rax` compare/dst).
+(def xav-x64-rmw-cas-p ((op i64)) -> bool
+  (case op ((74 147 445 446) t) (else nil)))
+
+;; Byte width (1/2/4/8) of x86-64 LOCK RMW opcode `op`.
+(def xav-x64-rmw-width ((op i64)) -> i64
+  (case op ((440 442 445) 1) ((441 443 446) 2) ((146 147 444) 4) (else 8)))
+
+;;; ============================================================================
+;;; 2. AArch64 Ordered LL/SC (`ldxr`/`stxr`) & LSE (`cas*`/`ldadd*`/`swp*`/`ldset*`/`ldclr*`)
+;;; ============================================================================
+
+;; Exclusive loads have identical register and provenance effects regardless of acquire ordering.
+(def xav-a64-exclusive-load-p (op) -> bool
+  (case op ((ldaxr-x ldaxr-w ldaxr-h ldaxr-b) t) (else (xav-a64-ldxr-p op))))
+
+;; True when AArch64 opcode `op` is a relaxed ARMv8.0 exclusive load (`ldxr-{x,w,h,b}`).
+(def xav-a64-ldxr-p (op) -> bool
+  (case op ((ldxr-x ldxr-w ldxr-h ldxr-b) t) (else nil)))
+
+;; True when AArch64 opcode `op` is a relaxed ARMv8.0 exclusive store (`stxr-{x,w,h,b}`).
+(def xav-a64-stxr-p (op) -> bool
+  (case op ((stxr-x stxr-w stxr-h stxr-b) t) (else nil)))
+
+;; True when AArch64 opcode `op` is any ordered LSE CAS (`cas`/`casa`/`casl`/`casal` x `b/h/w/x`).
+(def xav-a64-lse-cas-p (op) -> bool
+  (case op ((cas-x cas-w cas-h cas-b casa-x casa-w casa-h casa-b casl-x casl-w casl-h casl-b
+             casal-x casal-w casal-h casal-b) t) (else nil)))
+
+;; True when AArch64 opcode `op` is any ordered LSE non-CAS RMW (`ldadd`/`swp`/`ldset`/`ldclr` x `rlx/a/l/al`).
+(def xav-a64-lse-rmw-p (op) -> bool
+  (case op ((ldadd-x ldadd-w ldadd-h ldadd-b ldadda-x ldadda-w ldadda-h ldadda-b ldaddl-x ldaddl-w ldaddl-h ldaddl-b
+             ldaddal-x ldaddal-w ldaddal-h ldaddal-b
+             swp-x swp-w swp-h swp-b swpa-x swpa-w swpa-h swpa-b swpl-x swpl-w swpl-h swpl-b
+             swpal-x swpal-w swpal-h swpal-b
+             ldset-x ldset-w ldseta-x ldseta-w ldsetl-x ldsetl-w ldsetal-x ldsetal-w
+             ldclr-x ldclr-w ldclra-x ldclra-w ldclrl-x ldclrl-w ldclral-x ldclral-w) t) (else nil)))
+
+;; True when AArch64 opcode `op` is any ordered atomic op (`ldxr`, `stxr`, or LSE CAS/RMW).
+(def xav-a64-ord-atomic-p (op) -> bool
+  (or (xav-a64-ldxr-p op) (xav-a64-stxr-p op) (xav-a64-lse-cas-p op) (xav-a64-lse-rmw-p op)))
+
+;; Byte width (1/2/4/8) of an AArch64 ordered atomic opcode `op`, or 0 if not an ordered atomic.
+(def xav-a64-ord-atomic-width (op) -> i64
+  (if (not (xav-a64-ord-atomic-p op)) 0
+    (let ((s (str op)))
+      (case (char-code-at s (fx- (len s) 1)) (98 1) (104 2) (119 4) (else 8)))))
+
+;;; ============================================================================
+;;; 3. Standard C11 `--tsan-atomics` Hook Allowlist & Static-Audit Metadata
+;;; ============================================================================
+
+;; True when `nm` is one of the 25 standard C11 TSan atomic ABI hook symbols.
+(def xav-tsan-sym-p ((nm any)) -> bool
+  (and (stringp nm)
+       (xav-rt-in-set-p
+         " __tsan_atomic8_load __tsan_atomic8_store __tsan_atomic8_fetch_add __tsan_atomic8_exchange __tsan_atomic8_compare_exchange_val __tsan_atomic16_load __tsan_atomic16_store __tsan_atomic16_fetch_add __tsan_atomic16_exchange __tsan_atomic16_compare_exchange_val __tsan_atomic32_load __tsan_atomic32_store __tsan_atomic32_fetch_add __tsan_atomic32_fetch_or __tsan_atomic32_fetch_and __tsan_atomic32_exchange __tsan_atomic32_compare_exchange_val __tsan_atomic64_load __tsan_atomic64_store __tsan_atomic64_fetch_add __tsan_atomic64_fetch_or __tsan_atomic64_fetch_and __tsan_atomic64_exchange __tsan_atomic64_compare_exchange_val __tsan_atomic_thread_fence "
+         nm)))
+
+;; Return `(cons width write-p)` for a TSan memory hook (`0` width for `__tsan_atomic_thread_fence`), or nil.
+(def xav-tsan-hook-info ((nm any)) -> any
+  (cond
+    ((not (xav-tsan-sym-p nm)) nil)
+    ((equal nm "__tsan_atomic_thread_fence") (cons 0 nil))
+    (t (let* ((c13 (char-code-at nm 13))
+              (w (cond ((fx= c13 56) 1) ((fx= c13 49) 2) ((fx= c13 51) 4) (t 8)))
+              (n (len nm))
+              (is-ld (and (fx>= n 5) (equal (sub nm (fx- n 5) n) "_load"))))
+         (cons w (not is-ld))))))
+
+;; Exact C-ABI argument count (`1..5`) of a TSan atomic hook, or -1.
+(def xav-tsan-hook-arity ((nm any)) -> i64
+  (cond
+    ((not (xav-tsan-sym-p nm)) -1)
+    ((equal nm "__tsan_atomic_thread_fence") 1)
+    ((and (fx>= (len nm) 5) (equal (sub nm (fx- (len nm) 5) (len nm)) "_load")) 2)
+    ((and (fx>= (len nm) 21) (equal (sub nm (fx- (len nm) 21) (len nm)) "_compare_exchange_val")) 5)
+    (t 3)))
+
+;; Per-function AArch64 static-audit summary vector for a TSan hook: writing hooks mark `x0` as a store sink
+;; (`meta = 1`), while read-only `*_load` and `__tsan_atomic_thread_fence` return `nil` (zero store sink).
+(def xav-a64-tsan-sa-sv ((nm any)) -> (? vec)
+  (let ((ti (xav-tsan-hook-info nm)))
+    (if (and (pairp ti) (cdr ti))
+      (vec 0 0 0 0 0 1 -281474976710658 0 0 0)
+      nil)))
+
+;; Interprocedural store-through parameter bitmask for a TSan hook (`1` = arg0 written on store/RMW, `0` on load/fence).
+(def xav-tsan-sum-cps ((nm any)) -> i64
+  (let ((ti (xav-tsan-hook-info nm)))
+    (if (and (pairp ti) (cdr ti)) 1 0)))
+
+;; Interprocedural parameter-escape bitmask for a TSan hook (`0` on load/fence, stored-value arg `2`/`4` on store/RMW).
+(def xav-tsan-sum-cpe ((nm any)) -> i64
+  (let ((ti (xav-tsan-hook-info nm)))
+    (if (and (pairp ti) (cdr ti))
+      (if (fx= (xav-tsan-hook-arity nm) 5) 4 2)
+      0)))
+
+;;; ============================================================================
+;;; 4. Wasm32 `0xFE` Atomic Sub-Opcode Tables (`--allow-wasm-atomics`)
+;;; ============================================================================
+
+;; Natural log2 alignment (`0/1/2/3`) for allowed Wasm32 `0xFE` memory sub-opcodes, or `-1` if unsupported.
+(def xwf-fe-align ((sub i64)) -> i64
+  (case sub
+    ((18 25 32 67 74) 0)
+    ((19 26 33 68 75) 1)
+    ((16 23 30 44 51 65 72) 2)
+    ((17 24 31 45 52 66 73) 3)
+    (else -1)))
+
+;; True when Wasm32 `0xFE` sub-opcode `sub` writes linear memory (stores & all RMWs).
+(def xwf-fe-write-p ((sub i64)) -> bool
+  (case sub ((23 24 25 26 30 31 32 33 44 45 51 52 65 66 67 68 72 73 74 75) t) (else nil)))
+
+;; Operand count of a Wasm32 `0xFE` memory sub-opcode (`1` load, `2` store/binary-RMW, `3` cmpxchg, `0` fence).
+(def xwf-fe-arity ((sub i64)) -> i64
+  (case sub
+    ((16 17 18 19) 1)
+    ((23 24 25 26 30 31 32 33 44 45 51 52 65 66 67 68) 2)
+    ((72 73 74 75) 3)
+    (else 0)))
+
+;; Stack effect `(pops . pushes)` for an allowed Wasm32 `0xFE` sub-opcode.
+(def xwf-fe-effect ((sub i64)) -> (pair i64 i64)
+  (case sub
+    (3 (cons 0 0))
+    ((16 17 18 19) (cons 1 1))
+    ((23 24 25 26) (cons 2 0))
+    ((30 31 32 33 44 45 51 52 65 66 67 68) (cons 2 1))
+    (else (cons 3 1))))

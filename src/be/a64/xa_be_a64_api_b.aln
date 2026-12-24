@@ -1534,7 +1534,11 @@
       ((adr-str-x ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
         ldsetal-x ldsetal-w ldclral-x ldclral-w)
        (xa-be-a64-ipra-rbit (nth 2 ins)))
-      (else -1))))
+      (else (cond ((xa-fs-a64-ldxr-p op) (xa-be-a64-ipra-rbit (nth 1 ins)))
+                  ((xa-fs-a64-stxr-p op) (xa-be-a64-ipra-rbit (nth 1 ins)))
+                  ((xa-fs-a64-lse-cas-p op) (xa-be-a64-ipra-rbit (nth 1 ins)))
+                  ((xa-fs-a64-lse-rmw-p op) (xa-be-a64-ipra-rbit (nth 2 ins)))
+                  (t -1))))))
 
 ;; Union of caller-saved `x0..x15` clobber bits across `ir`, or -1 if any instruction is outside the audited set.
 (def- xa-be-a64-ipra-ir-mask (ir own lbl-m acc)

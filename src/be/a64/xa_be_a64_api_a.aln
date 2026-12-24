@@ -246,7 +246,7 @@
       v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
       v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s adc)
      t)
-    (else nil)))
+    (else (xa-fs-a64-ord-atomic-p op))))
 
 ;; Verify every reference to a candidate callee-saved slot is strictly its canonical save/restore and check for
 ;; catch-handler `adr-lbl`, escaping `x29`, syscalls, or unknown ops; returns `(cons ok-p has-real-call-p)`.
@@ -526,7 +526,7 @@
       (adr-str-x
        (list 'adr-str-x (xa-air-ra-chk-cls (nth 1 ins) remap-m) (xa-air-ra-chk-cls (nth 2 ins) remap-m) (nth 3 ins)))
       ((mvn-r mvn-w neg-r clz rbit rev rev32 cmp-r cmp-sp cmp-r-asr63 tst-r
-        ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+        ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
        (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m) (xa-air-ra-chk-cls (nth 2 ins) remap-m)))
       ((fmov-dx fmov-sx scvtf-dx) (list op (nth 1 ins) (xa-air-ra-chk-cls (nth 2 ins) remap-m)))
       ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 ror-i32 ror-i64
@@ -560,7 +560,10 @@
       ((madd msub)
        (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m) (xa-air-ra-chk-cls (nth 2 ins) remap-m)
          (xa-air-ra-chk-cls (nth 3 ins) remap-m) (xa-air-ra-chk-cls (nth 4 ins) remap-m)))
-      (else ins))))
+      (else (if (or (xa-fs-a64-stxr-p op) (xa-fs-a64-lse-cas-p op) (xa-fs-a64-lse-rmw-p op))
+              (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m) (xa-air-ra-chk-cls (nth 2 ins) remap-m)
+                (xa-air-ra-chk-cls (nth 3 ins) remap-m))
+              ins)))))
 
 ;; Rewrite IR applying `remap-m`, dropping saves/restores in `drop-off-m`, and splitting mixed `stp-off`/`ldp-off` pairs.
 (def- xa-be-a64-rcs-rewrite (xs remap-m drop-off-m acc)
@@ -601,7 +604,7 @@
       ((cmp-sp stp-pre ldp-post) t)
       ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
         str-x stur-x str-w stur-w str-h stur-h str-b stur-b
-        ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+        ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
        (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx>= (nth 2 ins) 29)))
       ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-d stur-d str-s stur-s str-q stur-q)
        (fx>= (nth 2 ins) 29))
@@ -626,7 +629,7 @@
         and-r bic-r orr-r eor-r orn-r
         and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
         mul smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 csel csinc csinv csneg
-        stlxr-x stlxr-w stlxr-h stlxr-b)
+        stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b)
        (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30)
            (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 30)))
       ((madd msub)
@@ -640,7 +643,9 @@
         v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-tbl1-16b
         v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt)
        nil)
-      (else t))))
+      (else (if (or (xa-fs-a64-lse-cas-p op) (xa-fs-a64-lse-rmw-p op))
+              (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30) (fx>= (nth 3 ins) 29))
+              t)))))
 
 ;; Advance past optional canonical `sub sp` instructions `(sub-i|sub-i12 31 31 _)` right after `(mov-rr 29 31)`.
 (def- xa-be-a64-rcs-skip-subsp (xs)

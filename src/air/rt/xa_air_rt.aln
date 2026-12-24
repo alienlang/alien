@@ -1166,111 +1166,18 @@
                 (cons (car (car tr)) (cdr tr))))))
     (xa-air-rt-emit0 "l.store.vol" (list (xa-air-top ty) ptr idx (car v)) (cdr v))))
 
-;; Extracts width `w` (4 or 8) from an Alien-S atomic tag (`(w al-p mode)` or legacy `(al-p . mode)`).
-(def- xa-air-rt-s-atomic-w (extra) (if (and (pairp extra) (numberp (car extra))) (car extra) 8))
-
-;; Unsigned u32 range-guard specs for `atomic-store-rel-u32!` (`v0`) and `atomic-cas-u32!` (`v0`, `v1`).
-;; `xadd`/`xbor`/`xband` intentionally retain modulo-2^32 wrapping semantics.
-(def- xa-air-rt-s-atomic-vspecs (kind w v0 v1)
-  (if (not (= w 4))
-    nil
-    (let ((s1 (if (and (eq kind 'cas) (not (xa-air-rt-s-imm-fits-p v1 4294967295)))
-                (list (list "l.ugt" v1 (xa-air-iop 4294967295)))
-                nil)))
-      (if (and (or (eq kind 'store) (eq kind 'cas)) (not (xa-air-rt-s-imm-fits-p v0 4294967295)))
-        (cons (list "l.ugt" v0 (xa-air-iop 4294967295)) s1)
-        s1))))
-
-;; Checks natural `w`-byte alignment (unless already proven), bounds, and any `vspecs` value-range guards.
-(def- xa-air-rt-s-atomic-checked (extra len base idx vspecs st)
-  (let* ((w (xa-air-rt-s-atomic-w extra))
-         (al-p (if (and (pairp extra) (numberp (car extra))) (nth 1 extra) (car extra)))
-         (mode (xa-air-rt-kw-str (if (and (pairp extra) (numberp (car extra))) (nth 2 extra) (cdr extra))))
-         (mask (- w 1))
-         (_chk (if (xa-air-rt-in-list-p "wasm32" (xa-air-rt-target-chain (xa-air-rt-st-target st)))
-                 (error "Alien-S: atomic slice ops are not supported on wasm32") t))
-         (checks (xa-append-fast (xa-air-rt-s-idx-specs mode len idx w) vspecs)))
-    (if al-p
-      (if (null checks) st (xa-air-rt-s-guarded checks st))
-      (let* ((idx-al (and (eq (xa-air-v-op-tag idx) 'imm-i) (= (mod (xa-air-v-op-arg1 idx) w) 0)))
-             (low (if idx-al
-                    (xa-air-rt-emit1 "aa_" "i64" "l.and" (list base (xa-air-iop mask)) st)
-                    (let ((bits (xa-air-rt-emit1 "ao_" "i64" "l.or" (list base idx) st)))
-                      (xa-air-rt-emit1 "aa_" "i64" "l.and" (list (car (car bits)) (xa-air-iop mask)) (cdr bits))))))
-        (xa-air-rt-s-guarded (cons (list "l.ne" (car (car low)) (xa-air-iop 0)) checks) (cdr low))))))
-
 ;; `((base . off) . st)` for a checked atomic: a literal `w`-aligned index stays a `[ptr + imm]` operand, any other
-;; index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned
-;; immediate (a literal one the guard always traps, or a local the AIR-L optimizer later folds to a constant).
-(def- xa-air-rt-s-atomic-addr (w ptr idx st)
+;; index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned immediate.
+(def xa-air-rt-s-atomic-addr (w ptr idx st)
   (if (and (eq (xa-air-v-op-tag idx) 'imm-i) (= (mod (xa-air-v-op-arg1 idx) w) 0))
     (cons (cons ptr idx) st)
     (let ((r (xa-air-rt-emit1 "pa_" "ptr" "l.ptr.add" (list ptr idx) st)))
       (cons (cons (car (car r)) (xa-air-iop 0)) (cdr r)))))
 
-;; Guards non-null base, natural `w`-byte base alignment, non-negative non-overflowing element index, and `vspecs`.
-(def- xa-air-rt-s-ptr-atomic-addr (w ptr base idx vspecs st)
-  (let* ((_chk (if (xa-air-rt-in-list-p "wasm32" (xa-air-rt-target-chain (xa-air-rt-st-target st)))
-                 (error "Alien-S: atomic ptr ops are not supported on wasm32") t))
-         (low (xa-air-rt-emit1 "aa_" "i64" "l.and" (list base (xa-air-iop (- w 1))) st)))
-    (xa-air-rt-s-ptr-elem-addr w ptr base idx (cons (list "l.ne" (car (car low)) (xa-air-iop 0)) vspecs) (cdr low))))
-
-;; Truncates an `i64` operand to `i32` when `w == 4`, returning `(op . st)`.
-(def- xa-air-rt-s-atomic-trunc (w op st)
-  (if (= w 4)
-    (let ((r (xa-air-rt-emit1 "cv_" "i32" "l.trunc" (list (xa-air-top "i32") op) st)))
-      (cons (car (car r)) (cdr r)))
-    (cons op st)))
-
-;; Zero-extends an `i32` atomic result to `i64` when `w == 4`, preserving unsigned `0..0xFFFFFFFF`.
-(def- xa-air-rt-s-atomic-zext (w res)
-  (if (= w 4)
-    (xa-air-rt-emit1 "cv_" "i64" "l.zext" (list (xa-air-top "i64") (car (car res))) (cdr res))
-    res))
-
-;; Emits the underlying `w`-byte AIR-L atomic load/store/CAS/RMW at checked address `ad = ((base . off) . st)`.
-(def- xa-air-rt-s-atomic-emit (kind w ad v0 v1)
-  (let ((mty (if (= w 4) "i32" "i64"))
-        (b (car (car ad)))
-        (o (cdr (car ad)))
-        (st0 (cdr ad)))
-    (cond
-      ((eq kind 'load)
-       (xa-air-rt-s-atomic-zext w
-         (xa-air-rt-emit1-attrs "la_" mty "l.load.acq" (list (xa-air-top mty) b o) (list (list "ord" "acq")) st0)))
-      ((eq kind 'store)
-       (let ((tv (xa-air-rt-s-atomic-trunc w v0 st0)))
-         (xa-air-rt-emit0-attrs "l.store.rel" (list (xa-air-top mty) b o (car tv)) (list (list "ord" "rel")) (cdr tv))))
-      ((eq kind 'cas)
-       (let* ((te (xa-air-rt-s-atomic-trunc w v0 st0))
-              (td (xa-air-rt-s-atomic-trunc w v1 (cdr te))))
-         (xa-air-rt-s-atomic-zext w
-           (xa-air-rt-emit1-attrs "ac_" mty "l.cas" (list (xa-air-top mty) b o (car te) (car td))
-             (list (list "ord" "sc")) (cdr td)))))
-      (t
-       (let* ((tv (xa-air-rt-s-atomic-trunc w v0 st0))
-              (aop (cond ((eq kind 'xadd) "l.xadd") ((eq kind 'xbor) "l.xbor") (t "l.xband"))))
-         (xa-air-rt-s-atomic-zext w
-           (xa-air-rt-emit1-attrs "ax_" mty aop (list (xa-air-top mty) b o (car tv)) (list (list "ord" "sc")) (cdr tv))))))))
-
-;; Issues a checked 32- or 64-bit atomic slice operation (`load`, `store`, `cas`, `xadd`, `xbor`, `xband`).
-(def- xa-air-rt-s-atomic-slice (kind extra vals st)
-  (let* ((w (xa-air-rt-s-atomic-w extra))
-         (idx (car (nth 3 vals)))
-         (v0 (if (eq kind 'load) nil (car (nth 4 vals))))
-         (v1 (if (eq kind 'cas) (car (nth 5 vals)) nil))
-         (vspecs (xa-air-rt-s-atomic-vspecs kind w v0 v1))
-         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx vspecs st))
-         (ad (xa-air-rt-s-atomic-addr w (car (nth 0 vals)) idx st1)))
-    (xa-air-rt-s-atomic-emit kind w ad v0 v1)))
-
-;; Issues a checked 32- or 64-bit atomic pointer operation (`load`, `store`, `cas`, `xadd`, `xbor`, `xband`).
-(def- xa-air-rt-s-atomic-ptr (kind w vals st)
-  (let* ((v0 (if (eq kind 'load) nil (car (nth 3 vals))))
-         (v1 (if (eq kind 'cas) (car (nth 4 vals)) nil))
-         (vspecs (xa-air-rt-s-atomic-vspecs kind w v0 v1))
-         (ad (xa-air-rt-s-ptr-atomic-addr w (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) vspecs st)))
-    (xa-air-rt-s-atomic-emit kind w ad v0 v1)))
+;; Delegates checked 8/16/32/64-bit ordered atomic slice emission (and --tsan-atomics) to `xa_fs_s3_atomics.aln`.
+(def- xa-air-rt-s-atomic-slice (kind extra vals st) (xa-fs-at-emit-slice kind extra vals st))
+;; Delegates checked 8/16/32/64-bit ordered atomic pointer emission (and --tsan-atomics) to `xa_fs_s3_atomics.aln`.
+(def- xa-air-rt-s-atomic-ptr (kind extra vals st) (xa-fs-at-emit-ptr kind extra vals st))
 
 ;; Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
 (def- xa-air-rt-s-call-leaf (callee vals st)
@@ -1306,11 +1213,13 @@
     ((eq kind 's-atomic-load) (xa-air-rt-s-atomic-slice 'load extra vals st))
     ((eq kind 's-atomic-cas) (xa-air-rt-s-atomic-slice 'cas extra vals st))
     ((eq kind 's-atomic-xadd) (xa-air-rt-s-atomic-slice 'xadd extra vals st))
+    ((eq kind 's-atomic-xchg) (xa-air-rt-s-atomic-slice 'xchg extra vals st))
     ((eq kind 's-atomic-xbor) (xa-air-rt-s-atomic-slice 'xbor extra vals st))
     ((eq kind 's-atomic-xband) (xa-air-rt-s-atomic-slice 'xband extra vals st))
     ((eq kind 's-ptr-atomic-load) (xa-air-rt-s-atomic-ptr 'load extra vals st))
     ((eq kind 's-ptr-atomic-cas) (xa-air-rt-s-atomic-ptr 'cas extra vals st))
     ((eq kind 's-ptr-atomic-xadd) (xa-air-rt-s-atomic-ptr 'xadd extra vals st))
+    ((eq kind 's-ptr-atomic-xchg) (xa-air-rt-s-atomic-ptr 'xchg extra vals st))
     ((eq kind 's-ptr-atomic-xbor) (xa-air-rt-s-atomic-ptr 'xbor extra vals st))
     ((eq kind 's-ptr-atomic-xband) (xa-air-rt-s-atomic-ptr 'xband extra vals st))
     ((eq kind 's-call-leaf) (xa-air-rt-s-call-leaf extra vals st))
@@ -1379,6 +1288,12 @@
     ((eq kind 'load-acq)
      (xa-air-rt-emit1-attrs "la_" extra "l.load.acq"
        (list (xa-air-top extra) (car (nth 0 vals)) (car (nth 1 vals))) (list (list "ord" "acq")) st))
+    ((eq kind 'load-sc)
+     (xa-air-rt-emit1-attrs "ls_" extra "l.load.sc"
+       (list (xa-air-top extra) (car (nth 0 vals)) (car (nth 1 vals))) (list (list "ord" "sc")) st))
+    ((eq kind 'load-rlx)
+     (xa-air-rt-emit1 "lv_" extra "l.load.vol"
+       (list (xa-air-top extra) (car (nth 0 vals)) (car (nth 1 vals))) st))
     ((eq kind 'call-clo-expr)
      (let ((ops (xa-air-wproof-term-idxs vals nil))) (xa-air-rt-emit1 "cc_" "val" "call.clo" ops st)))
     ((eq kind 'call-clo-raw-expr)
@@ -1451,11 +1366,13 @@
     ((eq kind 's-atomic-store) (xa-air-rt-s-atomic-slice 'store extra vals st))
     ((eq kind 's-atomic-cas-void) (cdr (xa-air-rt-s-atomic-slice 'cas extra vals st)))
     ((eq kind 's-atomic-xadd-void) (cdr (xa-air-rt-s-atomic-slice 'xadd extra vals st)))
+    ((eq kind 's-atomic-xchg-void) (cdr (xa-air-rt-s-atomic-slice 'xchg extra vals st)))
     ((eq kind 's-atomic-xbor-void) (cdr (xa-air-rt-s-atomic-slice 'xbor extra vals st)))
     ((eq kind 's-atomic-xband-void) (cdr (xa-air-rt-s-atomic-slice 'xband extra vals st)))
     ((eq kind 's-ptr-atomic-store) (xa-air-rt-s-atomic-ptr 'store extra vals st))
     ((eq kind 's-ptr-atomic-cas-void) (cdr (xa-air-rt-s-atomic-ptr 'cas extra vals st)))
     ((eq kind 's-ptr-atomic-xadd-void) (cdr (xa-air-rt-s-atomic-ptr 'xadd extra vals st)))
+    ((eq kind 's-ptr-atomic-xchg-void) (cdr (xa-air-rt-s-atomic-ptr 'xchg extra vals st)))
     ((eq kind 's-ptr-atomic-xbor-void) (cdr (xa-air-rt-s-atomic-ptr 'xbor extra vals st)))
     ((eq kind 's-ptr-atomic-xband-void) (cdr (xa-air-rt-s-atomic-ptr 'xband extra vals st)))
     ((eq kind 's-call-leaf-void) (cdr (xa-air-rt-s-call-leaf extra vals st)))
@@ -1531,6 +1448,9 @@
     ((eq kind 'store-rel)
      (xa-air-rt-emit0-attrs "l.store.rel"
        (list (xa-air-top extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals))) (list (list "ord" "rel")) st))
+    ((eq kind 'store-sc)
+     (xa-air-rt-emit0-attrs "l.store.sc"
+       (list (xa-air-top extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals))) (list (list "ord" "sc")) st))
     ((eq kind 'memcpy) (xa-air-rt-emit0 "l.memcpy" (xa-air-wproof-term-idxs vals nil) st))
     ((eq kind 'memset) (xa-air-rt-emit0 "l.memset" (xa-air-wproof-term-idxs vals nil) st))
     ((eq kind 'call-clo-void)
@@ -2023,6 +1943,8 @@
                    (xa-air-rt-eval-args 'loadx (list mty (nth 3 fm) (nth 4 fm)) (list (nth 1 fm) (nth 2 fm)) nil kstk st)
                    (xa-air-rt-eval-args 'load mty (list (nth 1 fm) (nth 2 fm)) nil kstk st))))
               ((equal hd "load-acq") (xa-air-rt-eval-args 'load-acq (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form)) nil kstk st))
+              ((equal hd "load-sc") (xa-air-rt-eval-args 'load-sc (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form)) nil kstk st))
+              ((equal hd "load-rlx") (xa-air-rt-eval-args 'load-rlx (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form)) nil kstk st))
               ((equal hd "load-vol") (xa-air-rt-eval-args 'load-vol (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form)) nil kstk st))
               ((equal hd "loadx") (xa-air-rt-eval-args 'loadx (list (xa-air-rt-parse-ty (nth 1 form)) (nth 4 form) (nth 5 form)) (list (nth 2 form) (nth 3 form)) nil kstk st))
               (t (xa-air-rt-step-expr-alu hd form kstk st))))
@@ -2161,11 +2083,13 @@
     ((equal hd "xa-s-atomic-load") (xa-air-rt-eval-args 's-atomic-load (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-atomic-cas") (xa-air-rt-eval-args 's-atomic-cas (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-atomic-xadd") (xa-air-rt-eval-args 's-atomic-xadd (nth 1 form) (cdr (cdr form)) nil kstk st))
+    ((equal hd "xa-s-atomic-xchg") (xa-air-rt-eval-args 's-atomic-xchg (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-atomic-xbor") (xa-air-rt-eval-args 's-atomic-xbor (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-atomic-xband") (xa-air-rt-eval-args 's-atomic-xband (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-ptr-atomic-load") (xa-air-rt-eval-args 's-ptr-atomic-load (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-ptr-atomic-cas") (xa-air-rt-eval-args 's-ptr-atomic-cas (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-ptr-atomic-xadd") (xa-air-rt-eval-args 's-ptr-atomic-xadd (nth 1 form) (cdr (cdr form)) nil kstk st))
+    ((equal hd "xa-s-ptr-atomic-xchg") (xa-air-rt-eval-args 's-ptr-atomic-xchg (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-ptr-atomic-xbor") (xa-air-rt-eval-args 's-ptr-atomic-xbor (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-ptr-atomic-xband") (xa-air-rt-eval-args 's-ptr-atomic-xband (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((or (equal hd "xa-s-call-leaf") (equal hd "xa-s-call-leaf-sync")
@@ -2444,13 +2368,16 @@
     ((equal hd "xa-s-atomic-store") (xa-air-rt-eval-args 's-atomic-store (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-atomic-cas") (xa-air-rt-eval-args 's-atomic-cas-void (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-atomic-xadd") (xa-air-rt-eval-args 's-atomic-xadd-void (nth 1 form) (cdr (cdr form)) t kstk st))
+    ((equal hd "xa-s-atomic-xchg") (xa-air-rt-eval-args 's-atomic-xchg-void (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-atomic-xbor") (xa-air-rt-eval-args 's-atomic-xbor-void (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-atomic-xband") (xa-air-rt-eval-args 's-atomic-xband-void (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-ptr-atomic-store") (xa-air-rt-eval-args 's-ptr-atomic-store (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-ptr-atomic-cas") (xa-air-rt-eval-args 's-ptr-atomic-cas-void (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-ptr-atomic-xadd") (xa-air-rt-eval-args 's-ptr-atomic-xadd-void (nth 1 form) (cdr (cdr form)) t kstk st))
+    ((equal hd "xa-s-ptr-atomic-xchg") (xa-air-rt-eval-args 's-ptr-atomic-xchg-void (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-ptr-atomic-xbor") (xa-air-rt-eval-args 's-ptr-atomic-xbor-void (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-ptr-atomic-xband") (xa-air-rt-eval-args 's-ptr-atomic-xband-void (nth 1 form) (cdr (cdr form)) t kstk st))
+    ((equal hd "xa-s-tsan-fence") (xa-air-rt-apply-k-unit kstk (xa-fs-at-emit-tsan-fence (nth 1 form) st)))
     ((or (equal hd "xa-s-call-leaf") (equal hd "xa-s-call-leaf-sync")
          (equal hd "xa-s-call-leaf-f32") (equal hd "xa-s-call-leaf-f32-sync")
          (equal hd "xa-s-call-leaf-f64") (equal hd "xa-s-call-leaf-f64-sync"))
@@ -2467,6 +2394,7 @@
 (def- xa-air-rt-step-stmt-mem (hd form kstk st)
   (cond
     ((equal hd "store-rel") (xa-air-rt-eval-args 'store-rel (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form) (nth 4 form)) t kstk st))
+    ((equal hd "store-sc") (xa-air-rt-eval-args 'store-sc (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form) (nth 4 form)) t kstk st))
     ((equal hd "store-vol") (xa-air-rt-eval-args 'store-vol (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form) (nth 4 form)) t kstk st))
     ((equal hd "xadd") (xa-air-rt-eval-args 'xadd-void (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form) (nth 4 form)) t kstk st))
     ((equal hd "xbor") (xa-air-rt-eval-args 'xbor-void (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form) (nth 4 form)) t kstk st))

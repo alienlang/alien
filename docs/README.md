@@ -30,7 +30,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 
 - **[Why Alien Is Fast](why-alien-is-fast.md)**: Architecture, zero-dependency AIR/MIR compiler and direct backends, ACR green actors, zero-GC stdlib and SIMD crypto, all 9 vertical pillars, and honest ceilings.
 - **[Benchmarks & Performance](benchmarks.md)**: Reproducible benchmark suites across Core 7-language, AWFY, ACR concurrency, stdlib, ML/GPU, AlienDB, AlienWeb, AlienMVC, AlienDW, AlienOS, AlienBrowser, AlienTouch, Audio DSP, and Cryptography.
-- **[Compiler & Runtime Internals](internals.md)**: 270-module compiler layout, Stage-0 -> Stage-2 == Stage-3 deterministic self-hosting, typechecker, AIR pipeline, native ELF64/Mach-O/COFF/Wasm32 emitters, `-O1`/`-O2` optimization passes, adaptive 2-generation GC, and nestable `xa-try`.
+- **[Compiler & Runtime Internals](internals.md)**: 271-module compiler layout, Stage-0 -> Stage-2 == Stage-3 deterministic self-hosting, typechecker, AIR pipeline, native ELF64/Mach-O/COFF/Wasm32 emitters, `-O1`/`-O2` optimization passes, adaptive 2-generation GC, and nestable `xa-try`.
 - **[AIR Reference](air.md)**: The Alien Intermediate Representation (AIR-H and AIR-L), SSA invariants, optimization passes, and lowering contracts.
 - **[ACR Runtime Reference](acr.md)**: M:N green-actor runtime internals, zero-syscall context switching (`FSGSBASE` / `x28`), work-stealing, `epoll`/`kqueue` reactors, AIR-L preemption, and `ALIEN_ACR_*` knobs.
 - **[Typed Alien-S](alien-s.md)**: No-GC typed systems subset (`i64`, borrowed `(slice u8)`, checked `at`/`put!`) for freestanding runtime, OS, and hardware leaves.

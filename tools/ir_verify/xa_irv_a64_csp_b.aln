@@ -1923,10 +1923,12 @@
       ((ldur-q ldr-q) (let ((o (xav-i3 ins))) (values t t (xav-i1 ins) -1 (xav-i2 ins) o (fx+ o 16))))
       (ldp-d-off (let ((o (fx* 8 (xav-i4 ins)))) (values t t (xav-i1 ins) (xav-i2 ins) (xav-i3 ins) o (fx+ o 16))))
       (ldp-q-off (let ((o (fx* 16 (xav-i4 ins)))) (values t t (xav-i1 ins) (xav-i2 ins) (xav-i3 ins) o (fx+ o 32))))
-      ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
-       (values t nil (xav-i1 ins) -1 (xav-i2 ins) 1 0))
       ((ldr-rd ldr-rs ldr-rq) (values t t (xav-i1 ins) -1 (xav-i2 ins) 1 0))
-      (else (values nil nil -1 -1 -1 0 0)))))
+      (else
+       (if (or (xav-a64-exclusive-load-p op)
+               (case op ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldar-x ldar-w ldar-h ldar-b) t) (else nil)))
+         (values t nil (xav-i1 ins) -1 (xav-i2 ins) 1 0)
+         (values nil nil -1 -1 -1 0 0))))))
 
 ;; True when `ins` explicitly zeroes its GPR destination (`sub-r`/`eor-r` with identical sources).
 (def- xav-a64-xq-zero-g-p ((ins list)) -> bool

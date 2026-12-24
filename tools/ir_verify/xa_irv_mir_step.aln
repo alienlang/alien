@@ -217,7 +217,7 @@
                 ((and (fx= op 142) (eq (xav-i1 ins) 5) (eq (xav-i2 ins) -8))
                  (bind (cok cst cerr) (xav-amir-count-store ins st fn-name idx)
                    (if cok (values t (xav-amir-st-fin ins prev-ins st sw l2b code-lbls cst) nil) (values nil cst cerr))))
-                ((and (xav-flag-pm flags 1024) framed (or (fx= mkind 1) (fx= mkind 2) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 146) (fx= op 147))
+                ((and (xav-flag-pm flags 1024) framed (or (fx= mkind 1) (fx= mkind 2) (xav-x64-rmw-p op))
                       fb (fx> meta-ngc 0) (xav-amir-uninit-gc-read-p rslots rbp-off width meta-ngc))
                  (values nil st (cat fn-name "@" (str idx) ": read of a GC slot never written or left unscanned across a GC call")))
                 ((and (xav-flag-pm flags 1024) framed (fx= op 19)
@@ -450,7 +450,7 @@
     (let* ((rsp (at st 0))
            (framed (xav-flag-pm (at st 2) 1))
            (fpm (at st 10))
-           (be (if (or (fx= mkind 1) (fx= mkind 2) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 146) (fx= op 147))
+           (be (if (or (fx= mkind 1) (fx= mkind 2) (xav-x64-rmw-p op))
                  (xav-fp-base-ea base rsp framed fpm)
                  nil))
            (a (cond ((fx= op 19) rsp) ((numberp be) (fx+ be disp)) (t nil)))
@@ -1124,7 +1124,7 @@
            (t (cat fn-name "@" (str idx) ": R4 violation: unwinding/non-restorable trap " tnm " while r12/r13 borrowed"))))
         ((fx= op 59)
          (cat fn-name "@" (str idx) ": R4 violation: heap-register-clobbering call <indirect> while r12/r13 borrowed"))
-        ((and framed-nhr (stringp tgt) (xav-amir-rt-nhr-safe-p tgt strict-noalloc)) "")
+        ((and framed-nhr (stringp tgt) (or (xav-amir-rt-nhr-safe-p tgt strict-noalloc) (xav-tsan-sym-p tgt))) "")
         ((and is-local-nogc (stringp tgt))
          (let ((ctk (get-or mir-nhr tgt 2)))
            (cond
@@ -1153,7 +1153,7 @@
          (tgt (if (fx= op 9) (xav-i1 ins) nil))
          (is-trap (and (not (null tgt)) (xav-trap-label-p tgt)))
          (is-local-nogc (and (fx= op 9) (stringp tgt) (not (null mir-nhr)) (has mir-nhr tgt)))
-         (is-gc-call (and (not is-trap) (or (null tgt) (and (not (has strict-noalloc tgt)) (not is-local-nogc)))))
+         (is-gc-call (and (not is-trap) (or (null tgt) (and (not (has strict-noalloc tgt)) (not is-local-nogc) (not (xav-tsan-sym-p tgt))))))
          (perr (xav-amir-call-prov-err op (if (fx= op 59) (xav-i1 ins) tgt) st rt-tbls fn-name idx))
          (nhr-cerr (xav-amir-nhr-call-err op tgt framed fpm is-trap is-local-nogc rt-tbls fn-name idx)))
     (cond
@@ -1396,7 +1396,7 @@
               (at st 13))
             ;; R2-03: a word that is never an Alien value is raw, not "any" (xav-amir-raw-load-p).
             (let* ((nfl (xav-flag-clr f4 512))
-                   (raw-ld (and (or (fx= op 2) (fx= op 70) (fx= op 44) (fx= op 187) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 146) (fx= op 147))
+                   (raw-ld (and (or (fx= op 2) (fx= op 70) (fx= op 44) (fx= op 187) (xav-x64-rmw-p op))
                                 (xav-amir-raw-load-p ins st (xav-flag-pm f4 1024) aux1)))
                    (ldst (if raw-ld (xav-amir-load-dst ins) -1))
                    (nvk (if raw-ld (xav-vk-set nvk0 ldst 2) nvk0))
@@ -2397,7 +2397,7 @@
         (values nil msg nf ni)
         (xav-amir-verify-fns-loop (cdr fents) fn-entries rt-tbls code-lbls (fx+ nf 1) (fx+ ni cnt))))))
 
-;; Fused shape (`0..439` opcode list) and label pre-pass over `insts` of `fname`, collecting code labels, owners, dupes, and `ll`.
+;; Fused shape (`0..446` opcode list) and label pre-pass over `insts` of `fname`, collecting code labels, owners, dupes, and `ll`.
 ;; Returns `(values shape-err code-lbls owners dup-err ll)` without crashing on malformed instruction streams.
 (def- xav-amir-pre-insts (insts (idx i64) (fname str) (code-lbls xai-str-set) (owners xai-str-str-map) dup-err
                           (ll xai-str-set))
@@ -2408,8 +2408,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 439)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..439): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 446)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..446): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))
@@ -2525,7 +2525,8 @@
                    ((and (not (null mir-fns)) (fx< (xav-list-len mir-fns) 0))
                     (values nil (cat "[" (str mode) " MIR] malformed mir-fns list (dotted tail)") (fx+ nf-h nf-l) 0 0))
                    (t
-                    (let* ((fn-entries (xav-amir-collect-entries mir-fns (map)))
+                    (let* ((fn-entries0 (xav-amir-collect-entries mir-fns (map)))
+                           (fn-entries (if (xav-rt-tsan-atomics-p rt-tbls) (put fn-entries0 "__xa_tsan_on" t) fn-entries0))
                            (strict-p (xav-rt-strict-unpriv-p rt-tbls))
                            (is-x64-s (equal mode "x64-alien-s"))
                            (allow-sys (and is-x64-s (null hmod) (null lmod) (xav-rt-allow-syscall-p rt-tbls)))
@@ -2546,7 +2547,7 @@
                                            (xav-t2-seed-raw-mv-mvmin (nth 4 form) lmod fn-mvmin icache)
                                            fn-mvmin))
                               (mir-nhr (if (and (not (null mir-fns)) (null dup-err) (null b-err))
-                                         (xav-amir-compute-nhr-set mir-fns (xav-rt-tbl rt-tbls 0 (map)) icache allow-sys)
+                                         (xav-amir-compute-nhr-set mir-fns (xav-rt-tbl rt-tbls 0 (map)) icache allow-sys (xav-rt-tsan-atomics-p rt-tbls))
                                          (map)))
                               (mir-ipra (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                           (xav-amir-compute-ipra mir-fns mir-nhr icache)

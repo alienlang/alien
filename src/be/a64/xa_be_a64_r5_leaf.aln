@@ -1734,9 +1734,8 @@
                   (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31)))
              (and (case op ((stp-off stp-d-off stp-q-off stp-pre ldp-post) t) (else nil))
                   (or (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 31)))
-             (case op ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b
-                        ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
-                        ldsetal-x ldsetal-w ldclral-x ldclral-w adr-str-x) t) (else nil)))
+             (xa-fs-a64-ord-atomic-p op)
+             (case op ((stlxr-x stlxr-w stlxr-h stlxr-b adr-str-x) t) (else nil)))
          (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min (xa-be-a64-fp-clear-st rm-mask 0 st) 0 (cons ins acc) chg))
         (t (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
                   (dm0 (fxshr ud 29))

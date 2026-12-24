@@ -463,7 +463,7 @@
              (xav-i32-ok-p dp) (fixnump sc) (fx>= sc 0) (fx<= sc 3) (fixnump kd) (fx>= kd 0) (fx<= kd 23))
       nil (cat fn-name "@" (str idx) ": invalid vex-ym-op operand in op 419"))))
 
-;; Validate operands, register indices, and label bounds of one lowered x86-64 MIR instruction (0..439; rejects Win64
+;; Validate operands, register indices, and label bounds of one lowered x86-64 MIR instruction (0..446; rejects Win64
 ;; probe 182); label ops route to `xav-amir-check-inst-lbl-wrap` and SIB/SIMD/misc ops route to `xav-amir-check-inst-ext`.
 (def (xav-amir-check-inst-bounds v) (ins (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
                                      (code-lbls xai-str-set) (strict-p bool) bopts (all-insts xai-inst-vec))
@@ -471,8 +471,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 439) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..439: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 446) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..446: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180 420)
            (xav-amir-check-inst-lbl-wrap ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen all-insts))
@@ -565,6 +565,9 @@
               ((and strict-p (not (xav-amir-rt-strict-unpriv-fast-p tgt)))
                (cat fn-name "@" (str idx) ": forbidden effectful runtime routine under --strict-unpriv: " tgt))
               (t (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries))))
+           ((equal tgt "__xa_tsan_on")
+            (cat fn-name "@" (str idx) ": forbidden reserved target: " tgt))
+           ((and (xav-tsan-sym-p tgt) (has fn-entries "__xa_tsan_on")) nil)
            ((and strict-p (xav-amir-strict-cross-unit-lbl-p tgt fn-entries))
             (cat fn-name "@" (str idx) ": forbidden cross-unit call/jump under --strict-unpriv: " tgt))
            (t (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries))))
@@ -1248,7 +1251,7 @@
 ;; Scan MIR `insts` for no-heap-regs eligibility, returning `(values deps trap-kind)` (`0` none, `1` pure fatal, `2` framed).
 ;; Rejects bad/syscall/`rep`/indirect-call/FSGSBASE/cross-blk `op 60`/unframed `tk=2` (except entry `rt_sb_stack_err` at idx 3).
 (def- xav-amir-nhr-scan-insts ((insts list) (idx i64) (blk-start i64) imap (l2b xai-str-set) (strict-noalloc xai-str-set)
-                               (allow-r1213 i64) (has-framed-hdr bool) (has-entry-sg bool) jtbls deps (tk i64) (allow-sys bool))
+                               (allow-r1213 i64) (has-framed-hdr bool) (has-entry-sg bool) jtbls deps (tk i64) (allow-sys bool) (tsan-p bool))
   (cond
     ((or (null deps) (null insts)) (values deps tk))
     ((not (pairp (car insts))) (values nil 0))
@@ -1259,7 +1262,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60) (fx= op 426) (fx= op 427)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 439) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 446) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)
@@ -1292,15 +1295,17 @@
                      (if (and (or has-framed-hdr (fx= allow-r1213 0)) (xav-amir-rt-nhr-safe-p tgt strict-noalloc))
                        (values deps 2)
                        (values nil 0)))
+                    ((and tsan-p (xav-tsan-sym-p tgt))
+                     (if (or has-framed-hdr (fx= allow-r1213 0)) (values deps tk) (values nil 0)))
                     (t (values (cons tgt (if (eq deps t) nil deps)) tk)))))
                (t (values deps tk)))
-             (xav-amir-nhr-scan-insts (cdr insts) (fx+ idx 1) next-bs imap l2b strict-noalloc allow-r1213 has-framed-hdr has-entry-sg jtbls d1 tk1 allow-sys))))))))
+             (xav-amir-nhr-scan-insts (cdr insts) (fx+ idx 1) next-bs imap l2b strict-noalloc allow-r1213 has-framed-hdr has-entry-sg jtbls d1 tk1 allow-sys tsan-p))))))))
 
 ;; Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> body trap-kind `0`/`1`/`2`), user-callee edges,
 ;; `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header), and
 ;; `entry-sg-set` (compact candidates with a canonical pre-prologue `rt_sb_stack_err` guard, caller-visible `tk=2`).
 (def- xav-amir-nhr-init ((fents list) (strict-noalloc xai-str-set) (icache map) (cands xai-str-int-map)
-                         (edges list) (compact-set xai-str-set) (entry-sg-set xai-str-set) (allow-sys bool))
+                         (edges list) (compact-set xai-str-set) (entry-sg-set xai-str-set) (allow-sys bool) (tsan-p bool))
   -> (values xai-str-int-map list xai-str-set xai-str-set)
   (if (null fents)
     (values cands edges compact-set entry-sg-set)
@@ -1312,19 +1317,19 @@
            (jtbls (if (fx= flen 6) (nth 5 fe) nil))
            (imap (if (and (not (null nm)) (not (null icache)) (has icache nm)) (nth 1 (get icache nm)) nil)))
       (if (or (null nm) (not (fx= ngc 0)))
-        (xav-amir-nhr-init (cdr fents) strict-noalloc icache cands edges compact-set entry-sg-set allow-sys)
+        (xav-amir-nhr-init (cdr fents) strict-noalloc icache cands edges compact-set entry-sg-set allow-sys tsan-p)
         (let* ((has-framed-hdr (fx> (xav-amir-nhr-pro-hdr insts) 0))
                (allow-r1213 (xav-amir-nhr-allowed-mask insts))
                (is-compact (and (not has-framed-hdr) (not (fx= allow-r1213 0))))
                (has-entry-sg (and is-compact (xav-amir-nhr-entry-sguard-p insts nm))))
           (bind (deps tk)
             (xav-amir-nhr-scan-insts insts 0 0 imap (xav-amir-nhr-local-lbls insts (map))
-              strict-noalloc allow-r1213 has-framed-hdr has-entry-sg jtbls t 0 allow-sys)
+              strict-noalloc allow-r1213 has-framed-hdr has-entry-sg jtbls t 0 allow-sys tsan-p)
             (xav-amir-nhr-init (cdr fents) strict-noalloc icache
               (if deps (put cands nm tk) cands)
               (if (pairp deps) (cons (cons nm deps) edges) edges)
               (if (and deps is-compact) (put compact-set nm t) compact-set)
-              (if (and deps has-entry-sg) (put entry-sg-set nm t) entry-sg-set) allow-sys)))))))
+              (if (and deps has-entry-sg) (put entry-sg-set nm t) entry-sg-set) allow-sys tsan-p)))))))
 
 ;; True when every callee label in `ds` remains in `cands`.
 (def- xav-amir-nhr-deps-ok-p ((ds list) (cands xai-str-int-map)) -> bool
@@ -1410,8 +1415,8 @@
 ;; `r12`/`r13` use, mapping each qualifying function name to its caller-visible transitive trap kind (`0`=trap-free,
 ;; `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps or pre-prologue entry stack guard). Compact unframed
 ;; `r12`/`r13` candidates whose body transitive trap kind reaches `2` (and their cascading callers) are pruned.
-(def xav-amir-compute-nhr-set ((fents list) (strict-noalloc xai-str-set) (icache map) (allow-sys bool)) -> xai-str-int-map
-  (bind (c0 e0 cmp0 esg0) (xav-amir-nhr-init fents strict-noalloc icache (map) nil (map) (map) allow-sys)
+(def xav-amir-compute-nhr-set ((fents list) (strict-noalloc xai-str-set) (icache map) (allow-sys bool) (tsan-p bool)) -> xai-str-int-map
+  (bind (c0 e0 cmp0 esg0) (xav-amir-nhr-init fents strict-noalloc icache (map) nil (map) (map) allow-sys tsan-p)
     (let ((res (if (null e0)
                  (if (fx= (map-len cmp0) 0)
                    c0
@@ -1770,7 +1775,7 @@
            (not (null (xav-fp-base-ea (nth 3 ins) rsp framed fpm)))
            (not (null (xav-fpm-tc-prov fpm (nth 2 ins))))
            (not (null (xav-fpm-tc-prov fpm (nth 3 ins))))))
-      ((72 73 74 146 147)
+      ((72 73 74 146 147 440 441 442 443 444 445 446)
        (or (not (null (xav-fp-base-ea (nth 1 ins) rsp framed fpm)))
            (xav-tc-raw-load-p (xav-fpm-tc-prov fpm (nth 1 ins)) (nth 2 ins))))
       (else nil))))
@@ -1822,8 +1827,8 @@
 ;; Destination register of an xav-amir-raw-load-p load: cmpxchg (74) leaves the old value in rax.
 (def xav-amir-load-dst ((ins list)) -> i64
   (case (car ins)
-    ((74 147) 0)
-    ((72 73 146) (nth 3 ins))
+    ((74 147 445 446) 0)
+    ((72 73 146 440 441 442 443 444) (nth 3 ins))
     (else (nth 1 ins))))
 
 ;; Update value-kind, raw-slots & nfx for AIR MIR non-call instructions (handles R5 140..150 & l.tag add-ri on alloc-ptr!)
@@ -1988,10 +1993,10 @@
       ;; lock-xadd / xchg / cmpxchg (72 / 73 / 74): the destination reg receives the slot's previous contents, classified
       ;; like a load before the overlapped tracked AIR stack slots are tainted raw or `'adr`; for cmpxchg (74), rax stays
       ;; unchanged when [base+off]==rax, so join dk/dnfx with rax's prior value kind so raw rax (2) never downgrades to any (3).
-      ((72 73 74 146 147)
+      ((72 73 74 146 147 440 441 442 443 444 445 446)
        (let* ((base (xav-i1 ins)) (off (xav-i2 ins)) (src (xav-i3 ins))
-              (is-cas (or (fx= op 74) (fx= op 147)))
-              (is-32 (or (fx= op 146) (fx= op 147)))
+              (is-cas (xav-x64-rmw-cas-p op))
+              (is-32 (fx< (xav-x64-rmw-width op) 8))
               (d (if is-cas 0 src))
               (be (xav-fp-base-ea base rsp framed fpm))
               (fp (and framed (numberp be)))
@@ -2050,7 +2055,7 @@
 ;; GPR-to-XMM movq/cvtsi2sd (79/92). A frame address copied there would reload with no frame provenance.
 (def xav-amir-escape-src ((ins list)) -> i64
   (case (car ins)
-    ((3 39 41 43 45 188 190 248 389 72 73 74 136 144 146 147) (xav-i3 ins))
+    ((3 39 41 43 45 188 190 248 389 72 73 74 136 144 146 147 440 441 442 443 444 445 446) (xav-i3 ins))
     ((17 71 79 92 259 343 372) (xav-i2 ins))
     (18 (xav-i1 ins))
     ((243 244) 0)
@@ -2702,7 +2707,7 @@
 ;; `lock cmpxchg` (74), which keeps rax when the memory word equals it (xav-amir-elbl-step keeps rax's own mark).
 (def- xav-amir-addr-read-op-p ((op i64)) -> bool
   (or (fx= op 2) (fx= op 16) (fx= op 19) (fx= op 38) (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 187) (fx= op 53) (fx= op 70)
-      (fx= op 72) (fx= op 73) (fx= op 120) (fx= op 135) (fx= op 143) (fx= op 146) (fx= op 245) (fx= op 246) (fx= op 247) (fx= op 261)))
+      (xav-x64-rmw-reg-p op) (fx= op 120) (fx= op 135) (fx= op 143) (fx= op 245) (fx= op 246) (fx= op 247) (fx= op 261)))
 
 ;; True when `prev-ins` (the synthetic same-block lea-rip of xav-amir-lrip-prev) shows register `r` still holding the
 ;; raw address of a static .rodata object that `tag` tags (xav-static-data-tag-p): the only arithmetic AIR code does on
@@ -2730,7 +2735,7 @@
            (values (fxand e0 (fxand (fxxor b 65535) 65535)) 0)
            (values (fxor (fxand e0 (fxand (fxxor b 65535) 65535)) b) 0))))
       ((fx= e0 0) (values 0 0))
-      ((or (fx= op 74) (fx= op 147)) (values e0 0))
+      ((xav-x64-rmw-cas-p op) (values e0 0))
       ((xav-amir-setcc-zext-p ins prev-ins) (values (fxand e0 notw) 0))
       ((fx= op 1)
        (let ((b (xav-bit (nth 1 ins)))

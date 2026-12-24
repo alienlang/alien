@@ -18,6 +18,8 @@
     ((equal a "--allow-static-mut") "allow-static-mut")
     ((equal a "--allow-tls") "allow-tls")
     ((equal a "--allow-wasm-grow") "allow-wasm-grow")
+    ((equal a "--allow-wasm-atomics") "allow-wasm-atomics")
+    ((equal a "--tsan-atomics") "tsan-atomics")
     ((equal a "--standalone-leaves") "standalone-leaves")
     ((equal a "--emit-prelude") "emit-prelude")
     ((equal a "--import-prelude") "import-prelude")
@@ -79,6 +81,8 @@
     (print "  --allow-tls               Permit :tls static-i64/static-u32 (ELF64 Local-Exec on hosted Linux/Android API>=29; needs --allow-static-mut)")
     (print "  --tls-model <local-exec>  TLS access model for :tls statics (only local-exec is supported; requires --allow-tls)")
     (print "  --allow-wasm-grow         Permit (wasm-memory-grow pages) on wasm32-none (memory.grow stays forbidden by default)")
+    (print "  --allow-wasm-atomics      Emit native Wasm32 0xFE atomic opcodes + target feature +atomics on wasm32-none")
+    (print "  --tsan-atomics            Instrument Typed Alien-S atomics/fences with C11 __tsan_atomic* calls (--out-obj only)")
     (print "  --ir-verify-bin <path>    Path to native alien-ir-verify binary for --verify-ir (wasm32-none: --verify-wasm-fs .o audit)")
     (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
     (print "  --standalone-leaves       Allow standalone runtime-leaf quoted defs in --lean --alien-s")
@@ -144,7 +148,7 @@
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32") (equal k "allow-syscall")
-      (equal k "allow-static-mut") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "tls-model")
+      (equal k "allow-static-mut") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "allow-wasm-atomics") (equal k "tsan-atomics") (equal k "tls-model")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
 
@@ -166,7 +170,7 @@
                       "emit-symmap" "emit-mir" "base-addr" "phys-addr" "rodata-addr" "rodata-phys-addr" "entry"
                       "embed-blobs-rev" "smap" "section" "sym-prefix" "leaf-align" "trap-mode"
                       "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall"
-                      "allow-static-mut" "allow-tls" "allow-wasm-grow" "tls-model" "ir-verify-bin")))
+                      "allow-static-mut" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "roots" "emit-prelude" "import-prelude"
                       "prelude-module" "mmio-model" "isa-oracle" "model-unchecked-as-checked"
@@ -275,6 +279,9 @@
       ((and wasm-none-p (not (null (get opts "emit-mir")))) "--emit-mir is not supported on wasm32-none")
       ((and (not fs-none-p) (get opts "allow-priv-isa")) "--allow-priv-isa requires a *-none freestanding target")
       ((and (not wasm-none-p) (get opts "allow-wasm-grow")) "--allow-wasm-grow requires --target wasm32-none")
+      ((and (not wasm-none-p) (get opts "allow-wasm-atomics")) "--allow-wasm-atomics requires --target wasm32-none")
+      ((and (get opts "tsan-atomics") (or wasm-none-p (not (null (get opts "bin"))) (not (null (get opts "out-bin"))) (null (get opts "out-obj"))))
+       "--tsan-atomics requires --out-obj on a native ELF64 or Mach-O64 target")
       ((and (get opts "allow-tls") (not (get opts "allow-static-mut"))) "--allow-tls requires --allow-static-mut")
       ((and (get opts "allow-tls") (or wasm-none-p apple-p fs-none-p))
        (cat "--allow-tls is only supported on hosted ELF64 Linux/Android --alien-s targets, not " tgt))
@@ -537,6 +544,8 @@
               (cons "allow-static-mut" "--allow-static-mut")
               (cons "allow-tls" "--allow-tls")
               (cons "allow-wasm-grow" "--allow-wasm-grow")
+              (cons "allow-wasm-atomics" "--allow-wasm-atomics")
+              (cons "tsan-atomics" "--tsan-atomics")
               (cons "verify-ir" "--verify-ir")))
       reverse)))
 
@@ -574,17 +583,21 @@
   (if (xac-fs-wasm-p opts)
     (xac-push-opt-flag
       (xac-push-opt-flag
-        (xac-push-opt-kv (reverse (list irv-bin "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" path "--wasm-kind" "obj"))
-          "--wasm-trap-import" (xac-fs-wasm-trap-sym opts))
-        "--allow-static-mut" (get opts "allow-static-mut"))
-      "--allow-wasm-grow" (get opts "allow-wasm-grow"))
+        (xac-push-opt-flag
+          (xac-push-opt-kv (reverse (list irv-bin "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" path "--wasm-kind" "obj"))
+            "--wasm-trap-import" (xac-fs-wasm-trap-sym opts))
+          "--allow-static-mut" (get opts "allow-static-mut"))
+        "--allow-wasm-grow" (get opts "allow-wasm-grow"))
+      "--allow-wasm-atomics" (get opts "allow-wasm-atomics"))
     (let ((r0 (reverse (list irv-bin "--target" (xac-target-name opts) "--air-file" path "--strict-unpriv"))))
       (xac-push-opt-flag
         (xac-push-opt-flag
-          (xac-push-opt-kv (xac-push-opt-kv (xac-push-opt-kv r0 "--obj-file" obj-path) "--android-api" (get opts "android-api"))
-            "--tls-model" (get opts "tls-model"))
-          "--allow-static-mut" (get opts "allow-static-mut"))
-        "--allow-tls" (get opts "allow-tls")))))
+          (xac-push-opt-flag
+            (xac-push-opt-kv (xac-push-opt-kv (xac-push-opt-kv r0 "--obj-file" obj-path) "--android-api" (get opts "android-api"))
+              "--tls-model" (get opts "tls-model"))
+            "--allow-static-mut" (get opts "allow-static-mut"))
+          "--allow-tls" (get opts "allow-tls"))
+        "--tsan-atomics" (get opts "tsan-atomics")))))
 
 ;; Run independent Tier-B alien-ir-verify over the staged MIR dump (or staged wasm32-none `.o`) before publishing.
 (def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (obj-path any) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
