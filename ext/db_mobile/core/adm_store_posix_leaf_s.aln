@@ -8,7 +8,8 @@
 ;;; (Wave 12L) the table-driven POSIX errno -> AdmStatus policy and the no-follow path walk step, (Wave 12S) the
 ;;; zero-GC boot id check and .intent-failed-* marker policy, (Wave 12Z) the zero-GC .intent-failed-* marker name,
 ;;; (Wave 13C) the zero-GC /proc boot id intake, (Wave 13H) the zero-GC edition evidence of use + 6-state verdict, and
-;;; (Wave 13S) the manifest open plan and log ledger step, and (Wave 14F) the ordered S4/S9 retirement schedule.
+;;; (Wave 13S) the manifest open plan and log ledger step, (Wave 14F) the ordered S4/S9 retirement schedule,
+;;; and (Wave 14S) engine-file deletion and log descriptor routing.
 ;;; Syscalls stay in adm_store_posix.c. All C11 prototypes are verbatim --emit-header lines in adm_leaf_s.h.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
@@ -235,11 +236,9 @@
       (set! i (+ i 1)))
     (return 1)))
 
-;; Wave 12F zero-GC name class replacing the GC host-codec adm_edition_dir_valid / adm_engine_file_name_valid /
-;; adm_post_create_engine_file FFI round trips: 1 = "ed-<16 lowercase hex>", 2 = engine file written by S4 creation
-;; ("manifest.0", "manifest.1", "genesis.adms", "log-1.adml"), 3 = any other engine file ("log-<u60>.adml",
-;; "seg-<u60>-<u60 or 0>.adms", canonical, <= 32 bytes), 0 = anything else, NULL, or out-of-range length.
-(def adm_sp_s_name_class ((nm (slice u8))) -> i64
+;; Classify once for both listings and deletion. Logs retain their full sequence (negated); all other names
+;; have the public name_class value. In particular class 2 here means a protected manifest or genesis file.
+(def- adm_sp_s_entry ((nm (slice u8))) -> i64
   (let ((n i64 (len nm)))
     (if (or (slice-null? nm) (< n 10) (> n 32)) (return 0))
     (if (and (= (at nm 0) 101) (= (at nm 1) 100) (= (at nm 2) 45))
@@ -247,17 +246,32 @@
     (if (and (= n 10) (= (load-u64 nm 0) 8391162021251277165) (= (at nm 8) 46) (or (= (at nm 9) 48) (= (at nm 9) 49)))
       (return 2))
     (if (and (= n 12) (= (load-u64 nm 0) 3347134892410299751) (= (load-u32 nm 8) 1936548961)) (return 2))
-    (if (= (load-u32 nm 0) 761753452)
-      (progn
-        (if (or (> n 28) (!= (at nm (- n 5)) 46) (!= (load-u32 nm (- n 4)) 1819108449)) (return 0))
-        (if (= (call-leaf adm_sp_s_canon_u60 nm 4 (- n 5) 0) 0) (return 0))
-        (return (if (and (= n 10) (= (at nm 4) 49)) 2 3))))
+    (if (= (load-u32 nm 0) 761753452) (return (- 0 (call-leaf adm_sp_s_seq_name 0 nm))))
     (if (or (< n 12) (!= (load-u32 nm 0) 761750899) (!= (at nm (- n 5)) 46) (!= (load-u32 nm (- n 4)) 1936548961))
       (return 0))
     (let ((d i64 (call-leaf adm_sp_s_dec_end nm 4 (- n 5))))
       (if (or (<= d 4) (>= d (- n 5)) (!= (at nm d) 45)) (return 0))
       (if (= (call-leaf adm_sp_s_canon_u60 nm 4 d 0) 0) (return 0))
       (return (if (= (call-leaf adm_sp_s_canon_u60 nm (+ d 1) (- n 5) 1) 1) 3 0)))))
+
+;; Wave 12F zero-GC name class replacing the GC host-codec adm_edition_dir_valid / adm_engine_file_name_valid /
+;; adm_post_create_engine_file FFI round trips: 1 = "ed-<16 lowercase hex>", 2 = engine file written by S4 creation
+;; ("manifest.0", "manifest.1", "genesis.adms", "log-1.adml"), 3 = any other engine file ("log-<u60>.adml",
+;; "seg-<u60>-<u60 or 0>.adms", canonical, <= 32 bytes), 0 = anything else, NULL, or out-of-range length.
+(def adm_sp_s_name_class ((nm (slice u8))) -> i64
+  (let ((k i64 (call-leaf adm_sp_s_entry nm)))
+    (return (if (< k 0) (if (= k -1) 2 3) k))))
+
+;; Negative status or the ledger sequence to retire (0 for segments). Invalid names precede handle errors,
+;; protected names follow them. Even log-1 is deletable after rotation; the active sequence needs no open fd.
+(def adm_sp_s_delete ((nm (slice u8)) (active i64) (pois i64) (wr i64) (prep i64)) -> i64
+  (let ((k i64 (call-leaf adm_sp_s_entry nm)))
+    (if (or (= k 0) (= k 1)) (return -1))
+    (if (!= pois 0) (return -13))
+    (if (or (= wr 0) (= prep 0)) (return -9))
+    (if (= k 3) (return 0))
+    (if (or (= k 2) (= (- 0 k) active)) (return -1))
+    (return (- 0 k))))
 
 ;; Wave 12L: the errno table holds 17 int32 platform values in this slot order: ENOENT, ENOSPC, EDQUOT, ELOOP, ENOTDIR,
 ;; EISDIR, ENXIO, EINVAL, ENOMEM, EAGAIN, EWOULDBLOCK, EOPNOTSUPP, ENOLCK, EEXIST, ESPIPE, EBADF, EROFS. Returns the
@@ -545,3 +559,12 @@
       (put-u64! r 16 (+ eoff flen))
       (if (u> lsn alsn) (put-u64! r 24 lsn))
       (return (+ eoff flen)))))
+
+;; Log I/O validation and fd ownership. pin is zero without an open active fd. Return a negative AdmStatus,
+;; 0 to borrow the pin, 1 for a transient flush fd, or 2 to open/create and rotate after ledger admission.
+(def adm_sp_s_log_plan ((seq i64) (pin i64) (app i64) (lsn i64) (n i64) (pois i64) (wr i64)) -> i64
+  (if (or (= seq 0) (u> seq 1152921504606846975) (u> app 1)) (return -1))
+  (if (and (= app 1) (or (= n 0) (u> lsn 1152921504606846975))) (return -1))
+  (if (!= pois 0) (return -13))
+  (if (and (= app 1) (= wr 0)) (return -9))
+  (return (if (= seq pin) 0 (+ 1 app))))

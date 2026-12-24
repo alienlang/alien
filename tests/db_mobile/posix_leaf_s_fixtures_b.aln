@@ -8,7 +8,7 @@
 (module posix_leaf_s_fixtures_b
   (import posix_leaf_s_fixtures :as pf)
   (export h-tables h-bridge h-guard h-wb h-leaf-mutants h-c-mutants n-tables n-bridge n-guard n-wb n-leaf-mutants
-          n-c-mutants f-leaf-mutants f-c-mutants)
+          n-c-mutants f-leaf-mutants f-c-mutants io-leaf-mutants)
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 13H: the edition evidence + verdict table (each expectation from an Alien model of the retired
@@ -726,16 +726,12 @@
           (vec "no edition is ever finished" "else st = finish_destruction(store, nd->root_fd"
                "else if (op == 4) st = finish_destruction(store, nd->root_fd" "527")
           (vec "a failed pass keeps going" "p < end && st == ADM_OK; p++" "p < end; p++" "522")
-          (vec "delete ignores the prepared flag" "h->mutation_prepared, a0, a1, a2 };" "1, a0, a1, a2 };" "531")
+          (vec "delete ignores the prepared flag" "h->writable, h->mutation_prepared);" "h->writable, 1);" "531")
           (vec "a poisoned handle passes the guard" "{ sub, h->poisoned, h->writable," "{ sub, 0, h->writable," "540")
-          (vec "write_file skips its guard" "    if (st == ADM_OK) st = cache_get_fd(h, fname, true, create_if_missing"
-               "    st = cache_get_fd(h, fname, true, create_if_missing" "534")
-          (vec "append_log skips its guard" "    if (st == ADM_OK) st = activate_log_fd(h, log_seq, &idx"
-               "    st = activate_log_fd(h, log_seq, &idx" "535")
-          (vec "a manifest slot is guarded as a file write" "io_guard(h, 2, (int64_t)slot_idx"
-               "io_guard(h, 1, (int64_t)slot_idx" "533")
-          (vec "a segment map is guarded as a file write" "io_guard(h, 4, (int64_t)expected_len"
-               "io_guard(h, 1, (int64_t)expected_len" "536")
+          (vec "write_file skips its guard" "io_guard(h, 1, off, len, 0)" "ADM_OK" "534")
+          (vec "empty append skips its guard" "frame != NULL, lsn, n," "frame != NULL, lsn, 1," "535")
+          (vec "a manifest slot is guarded as a file write" "io_guard(h, 2, k," "io_guard(h, 1, k," "533")
+          (vec "a segment map is guarded as a file write" "io_guard(h, 4, n," "io_guard(h, 1, n," "536")
           (vec "the sweep runs only when the listing fails" "64u, &ed_cnt) != ADM_OK) ed_cnt = 0;"
                "64u, &ed_cnt) == ADM_OK) ed_cnt = 0;" "552")
           (vec "the sweep removes its own edition"
@@ -1091,9 +1087,55 @@
          "  return 0;\n"
          "}\n"))
 
-  ;; The W13S and W14F C bridges and their common runner.
+  ;; Reuse the Alien name oracle, retired classifier and guard on every name and all 16 handle combinations.
+  ;; Compare log routing to the old append guard and flush contract over signed and unsigned boundary words.
+  (def- io-bridge () -> str
+    (cat "static int io_names(void) {\n"
+         "  for (int64_t i = 0; i < W_N(k_cls); i++) {\n"
+         "    const uint8_t *s = (const uint8_t *)k_cls[i].s;\n"
+         "    int64_t n = k_cls[i].n;\n"
+         "    int64_t seq = adm_sp_s_seq_name(0, s, n);\n"
+         "    int64_t fk = s ? adm_s_ed_scan_classify_name(s, n) : 0;\n"
+         "    for (int j = 0; j < 16; j++) {\n"
+         "      int64_t active = j & 8 ? seq : 0;\n"
+         "      int64_t v[] = { 3, j & 1, (j >> 1) & 1, (j >> 2) & 1, fk, seq && seq == active, 0 };\n"
+         "      int64_t rc = k_cls[i].want < 2 ? -1 : adm_s_store_handle_guard(3, NULL, 0, NULL, 0, v);\n"
+         "      int64_t got = adm_sp_s_delete(s, n, active, v[1], v[2], v[3]);\n"
+         "      W_EQ(\"w14s delete\", i * 16 + j, got, rc ? rc : seq);\n"
+         "    }\n"
+         "  }\n"
+         "  return 0;\n"
+         "}\n"
+         "static int io_logs(void) {\n"
+         "  const int64_t top = 1152921504606846975LL;\n"
+         "  const int64_t vals[] = { 0, 1, top, top + 1, -1, INT64_MIN, INT64_MAX };\n"
+         "  W_EQ(\"w14s op\", 0, adm_sp_s_log_plan(1, 1, -1, 0, 1, 0, 1), -1);\n"
+         "  W_EQ(\"w14s op\", 1, adm_sp_s_log_plan(1, 1, 2, 0, 1, 0, 1), -1);\n"
+         "  int id = 0;\n"
+         "  for (int i = 0; i < W_N(vals); i++) {\n"
+         "    int64_t seq = vals[i];\n"
+         "    for (int j = 0; j < W_N(vals); j++) {\n"
+         "      for (int k = 0; k < W_N(vals); k++) {\n"
+         "        for (int mask = 0; mask < 16; mask++) {\n"
+         "          int app = mask & 1, pois = (mask >> 1) & 1, wr = (mask >> 2) & 1;\n"
+         "          int64_t pin = mask & 8 ? seq : 42;\n"
+         "          int64_t v[] = { 0, pois, wr, 0, seq, vals[j], vals[k] };\n"
+         "          int64_t rc = app ? adm_s_store_handle_guard(3, NULL, 0, NULL, 0, v)\n"
+         "                           : seq < 1 || seq > top ? -1 : pois ? -13 : 0;\n"
+         "          int64_t want = rc ? rc : pin == seq ? 0 : app ? 2 : 1;\n"
+         "          int64_t got = adm_sp_s_log_plan(seq, pin, app, vals[j], vals[k], pois, wr);\n"
+         "          W_EQ(\"w14s log\", id, got, want);\n"
+         "          id++;\n"
+         "        }\n"
+         "      }\n"
+         "    }\n"
+         "  }\n"
+         "  return 0;\n"
+         "}\n"))
+
+  ;; The W13S, W14F and W14S C bridges and their common runner.
   (def n-bridge () -> str
-    (cat (n-bridge-a) (n-bridge-b) (f-bridge)
+    (cat (n-bridge-a) (n-bridge-b) (f-bridge) (io-bridge)
          "static int n_run(void) {\n"
          "  int rc = n_run_man();\n"
          "  if (rc == 0) rc = n_run_row();\n"
@@ -1101,6 +1143,8 @@
          "  if (rc == 0) rc = n_run_edge();\n"
          "  if (rc == 0) rc = n_run_diff();\n"
          "  if (rc == 0) rc = f_run();\n"
+         "  if (rc == 0) rc = io_names();\n"
+         "  if (rc == 0) rc = io_logs();\n"
          "  return rc;\n"
          "}\n"))
 
@@ -1650,9 +1694,53 @@
          "  return rc ? rc : z_nfds() == before ? 0 : 741;\n"
          "}\n"))
 
-  ;; W13S and W14F whitebox C and their shared runner.
+  ;; Rotation consumes the cached descriptor, not the ledger. A transient flush must leave the new pin intact.
+  (def- io-wb () -> str
+    (cat "static int io_rotate(AdmStoreHandle *h) {\n"
+         "  const uint8_t *p = (const uint8_t *)\"data\";\n"
+         "  const char *first = \"log-1.adml\";\n"
+         "  h->mutation_prepared = true;\n"
+         "  int count = z_nfds();\n"
+         "  if (count < 0 || adm_store_handle_append_log(h, 1, 9, p, 4)) return 761;\n"
+         "  if (adm_store_handle_write_file(h, \"log-2.adml\", 0, p, 4, true)) return 762;\n"
+         "  if (adm_store_handle_append_log(h, 2, 7, p, 4) || h->active_log_seq != 2) return 763;\n"
+         "  int pin = h->active_log_fd;\n"
+         "  if (pin < 0 || z_nfds() != count + 1 || z_lend(h, 2) != 8) return 764;\n"
+         "  uint64_t target = 0;\n"
+         "  if (adm_store_handle_flush_log(h, 1, &target) || target != 9) return 765;\n"
+         "  if (h->active_log_fd != pin || z_nfds() != count + 1 || fcntl(pin, F_GETFD) < 0) return 766;\n"
+         "  if (adm_store_handle_delete_file(h, first) || n_led(h, 1) || n_fsize(h->ed_fd, first) != -1) return 767;\n"
+         "  if (adm_store_handle_delete_file(h, \"log-2.adml\") != ADM_ERR_BAD_ARG || !n_led(h, 2)) return 768;\n"
+         "  if (adm_store_handle_flush_log(h, 1, NULL) != ADM_ERR_NOT_FOUND) return 769;\n"
+         "  if (adm_store_handle_append_log(h, 2, 1, NULL, 4) != ADM_ERR_BAD_ARG) return 770;\n"
+         "  return 0;\n"
+         "}\n"
+         "static int io_map(AdmStoreHandle *h) {\n"
+         "  const char *name = \"seg-1-0.adms\";\n"
+         "  if (adm_store_handle_write_file(h, name, 83, (const uint8_t *)\"m\", 1, true)) return 771;\n"
+         "  int count = z_nfds();\n"
+         "  void *p = NULL;\n"
+         "  size_t n = 1;\n"
+         "  if (adm_store_handle_mmap_segment(h, name, 85, 0, &p, &n) != ADM_ERR_CORRUPT || p || n) return 772;\n"
+         "  if (adm_store_handle_mmap_segment(h, name, 84, ADM_MMAP_FLAG_RANDOM, &p, &n)) return 773;\n"
+         "  if (n != 84 || ((uint8_t *)p)[83] != 'm' || munmap(p, n) || z_nfds() != count) return 774;\n"
+         "  return 0;\n"
+         "}\n"
+         "static int io_wb(AdmStore *st, const char *tree) {\n"
+         "  int fd = z_dir(tree, \"w14s\");\n"
+         "  if (fd < 0) return 760;\n"
+         "  AdmStoreHandle h;\n"
+         "  z_handle(&h, st, fd, ADM_DUR_MODE_NORMAL);\n"
+         "  int rc = io_rotate(&h);\n"
+         "  if (!rc) rc = io_map(&h);\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(fd);\n"
+         "  return rc;\n"
+         "}\n"))
+
+  ;; W13S, W14F and W14S whitebox C and their shared runner.
   (def n-wb () -> str
-    (cat (n-wb-plan) (n-wb-pick) (n-wb-log) (n-wb-near) (n-wb-del) (f-wb)
+    (cat (n-wb-plan) (n-wb-pick) (n-wb-log) (n-wb-near) (n-wb-del) (f-wb) (io-wb)
          "/* Every W13S whitebox part, in order. */\n"
          "static int wb_w13s(AdmStore *st, const char *tree) {\n"
          "  int rc = wb_w13s_plan(tree);\n"
@@ -1663,6 +1751,7 @@
          "  if (rc == 0) rc = wb_w13s_del(st, tree);\n"
          "  if (rc == 0) rc = wb_w13s_premap(st);\n"
          "  if (rc == 0) rc = wb_w14f(st, tree);\n"
+         "  if (rc == 0) rc = io_wb(st, tree);\n"
          "  return rc;\n"
          "}\n"))
 
@@ -1745,21 +1834,23 @@
                "621")
           (vec "an armed fault trusts the scan" "== ADM_FAULT_NONE) ? saw : 0xFFu;" "== ADM_FAULT_NONE) ? saw : saw;"
                "614")
-          (vec "new append stats twice" "*out_idx = log_ledger_idx(h, log_seq, fd, size);"
-               "*out_idx = log_ledger_idx(h, log_seq, fd, UINT64_MAX);" "648")
-          (vec "inactive flush stats twice" "log_ledger_idx(h, log_seq, fd, size), tgt_lsn"
-               "log_ledger_idx(h, log_seq, fd, UINT64_MAX), tgt_lsn" "656")
-          (vec "a failed ledger fstat reads as full" "(*out_idx == -2) ? ADM_ERR_IO" "(*out_idx == -3) ? ADM_ERR_IO"
-               "655")
-          (vec "a refused new log leaks its fd" "if (st != ADM_OK) { close(fd); return st; }"
-               "if (st != ADM_OK) return st;" "652")
-          (vec "an overflowing append is written" "    if (eoff < 0) return ADM_ERR_BAD_ARG;\n" "" "647")
-          (vec "an append is never recorded" "    (void)log_step(h, idx, 1, frame_len, lsn);\n" "" "472")
-          (vec "a flush is never recorded" "    (void)log_step(h, idx, 3, 0u, 0u);\n" "" "646")
-          (vec "the flush target reads as 0" "tgt_lsn = log_step(h, idx, 2, 0u, 0u);" "tgt_lsn = 0;" "646")
-          (vec "a failed log flush reads as clean" "st = bad ? handle_persist_fail(h)"
-               "st = false ? handle_persist_fail(h)" "645")
-          (vec "flush_log leaks an inactive log fd" "    if (!is_active) close(fd);\n" "" "374")
+          (vec "new append stats twice" "log_ledger_idx(h, seq, fd, size)"
+               "log_ledger_idx(h, seq, fd, frame ? UINT64_MAX : size)" "648")
+          (vec "inactive flush stats twice" "log_ledger_idx(h, seq, fd, size)"
+               "log_ledger_idx(h, seq, fd, frame ? size : UINT64_MAX)" "656")
+          (vec "a failed ledger fstat reads as full" "idx == -2 ? ADM_ERR_IO" "idx == -3 ? ADM_ERR_IO" "655")
+          (vec "a refused new log leaks its fd" "if (plan) close(fd);" "" "652")
+          (vec "an overflowing append is written" "if (frame && pos < 0) return ADM_ERR_BAD_ARG;" "" "647")
+          (vec "an append is never recorded" "idx, op + 1, n, lsn" "idx, frame ? 0 : 3, n, lsn" "472")
+          (vec "a flush is never recorded" "idx, op + 1, n, lsn" "idx, frame ? 1 : 2, n, lsn" "646")
+          (vec "the flush target reads as 0" "if (out) *out = (uint64_t)pos;" "if (out) *out = 0;" "646")
+          (vec "a failed log flush reads as clean" "if (bad) return handle_persist_fail(h);\n    if (!dur)"
+               "if (!dur)" "645")
+          (vec "flush_log leaks an inactive log fd" "if (transient) close(fd);" "" "374")
+          (vec "rotation retains the LRU copy" "close_lru_slot_by_name(h, name);" "" "764")
+          (vec "rotation leaks old pin" "adm_store_handle_set_active_log(h, seq);" "h->active_log_seq = seq;" "764")
+          (vec "delete retains ledger" "if (seq) (void)adm_s_log_ledger_op" "if (!seq) (void)adm_s_log_ledger_op" "767")
+          (vec "map ignores size" "if (size != n) return ADM_ERR_CORRUPT;" "" "772")
           (vec "a file reads as the nearest dir" "(stat(out, &st) != 0 || !S_ISDIR(st.st_mode)))\n        n ="
                "stat(out, &st) != 0)\n        n =" "665")
           (vec "a missing root still has a nearest dir" "    return n > 0;" "    return true;" "670")
@@ -1821,8 +1912,34 @@
                "735")
           (vec "short reads report full" "return done != len;" "return 0;" "684")
           (vec "over-cap markers truncated" "got = max_len + 1;" "got = max_len;" "722")
-          (vec "short probe skips size" "*out_size = *out_read = fg;" "*out_read = fg;" "725")
+          (vec "short probe skips size" "        *size = n;\n        *got = n;" "        *got = n;" "725")
           (vec "fresh intent swaps mode and class" "mc[2 * i], mc[2 * i + 1]" "mc[2 * i + 1], mc[2 * i]" "749")
           (vec "replacement unlink sync failure reads as done"
                "flush_dir_fd(s, fd, tag, NULL) < 0) return ADM_ERR_PERSIST_FAILED;"
-               "flush_dir_fd(s, fd, tag, NULL) < 0) return ADM_OK;" "736"))))
+               "flush_dir_fd(s, fd, tag, NULL) < 0) return ADM_OK;" "736")))
+
+  ;; Each mutant must return raw exit 3 and identify the precise first divergent handle and name or log tuple.
+  (def io-leaf-mutants () -> (list (vec any))
+    (list (vec "edition admitted" "(or (= k 0) (= k 1)) (return -1)" "(= k 0) (return -1)"
+               "w14s delete case 0 got -9 want -1")
+          (vec "poisoned delete" "(if (!= pois 0) (return -13))\n    (if (or (= wr" "(if (or (= wr"
+               "w14s delete case 33 got -9 want -13")
+          (vec "unprepared delete" "(or (= wr 0) (= prep 0))" "(= wr 0)" "w14s delete case 34 got 42 want -9")
+          (vec "read-only delete" "(or (= wr 0) (= prep 0))" "(= prep 0)" "w14s delete case 36 got 42 want -9")
+          (vec "active log removed" "(or (= k 2) (= (- 0 k) active))" "(= k 2)" "w14s delete case 46 got 42 want -1")
+          (vec "protected file removed" "(or (= k 2) (= (- 0 k) active))" "(= (- 0 k) active)"
+               "w14s delete case 134 got -2 want -1")
+          (vec "segment retires ledger" "(if (= k 3) (return 0))" "(if (= k 3) (return 1))"
+               "w14s delete case 86 got 1 want 0")
+          (vec "invalid verb" "(u> app 1)" "(> app 1)" "w14s op case 0 got 0 want -1")
+          (vec "zero sequence" "(= seq 0) (u> seq" "(u> seq" "w14s log case 0 got 1 want -1")
+          (vec "pin not borrowed" "(if (= seq pin) 0 (+ 1 app))" "(+ 1 app)" "w14s log case 792 got 1 want 0")
+          (vec "flush rotates" "(+ 1 app)" "2" "w14s log case 784 got 2 want 1")
+          (vec "empty append" "(or (= n 0) (u> lsn 1152921504606846975))" "(u> lsn 1152921504606846975)"
+               "w14s log case 785 got -9 want -1")
+          (vec "read-only append" "(and (= app 1) (= wr 0))" "(and (= app 1) (= wr 2))"
+               "w14s log case 801 got 2 want -9")
+          (vec "flush ignores poison" "(if (!= pois 0) (return -13))\n  (if (and (= app" "(if (and (= app"
+               "w14s log case 786 got 1 want -13")
+          (vec "append LSN too large" "(u> lsn 1152921504606846975)" "(u> lsn 1152921504606846976)"
+               "w14s log case 1137 got -9 want -1"))))
