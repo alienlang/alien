@@ -129,6 +129,16 @@
           (all-safe-paths-p (cdr toks))
           nil))))
 
+  ;; True iff every whitespace-separated token in toks is a safe relative `.lean` path (no `/...`, no `..`).
+  (def- all-safe-lean-paths-p ((toks (list str))) -> bool
+    (if (null toks)
+      t
+      (let ((tk (car toks)))
+        (if (and (fx> (len tk) 5) (safe-path-p tk 0 (len tk)) (s/ends-with tk ".lean")
+                 (not (s/starts-with tk "/")) (not (s/contains tk "..")))
+          (all-safe-lean-paths-p (cdr toks))
+          nil))))
+
   ;; Strip leading ASCII spaces/tabs ONLY (preserving exact trailing spaces/tabs and continuations).
   (def- ltrim-ws ((s str) (i i64) (n i64)) -> str
     (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
@@ -201,6 +211,14 @@
              (and (fx>= b3 65) (fx<= b3 90)
                   (upper-ident-rest-p nm 4 (fx- n 9)))))))
 
+  ;; True iff nm matches `[A-Z][A-Z0-9_]*_LEAN_FILES` (strictly validated `.lean` file lists for `verify-*` prereqs).
+  (def- lean-files-var-p ((nm str)) -> bool
+    (let ((n (len nm)))
+      (and (fx>= n 12) (s/ends-with nm "_LEAN_FILES")
+           (let ((b0 (byte nm 0)))
+             (and (fx>= b0 65) (fx<= b0 90)
+                  (upper-ident-rest-p nm 1 (fx- n 11)))))))
+
   ;; Classify a Makefile variable name into its safe verification kind, or 'none if unallowed in verified recipes.
   (def- allowed-var-kind ((name str)) -> sym
     (cond
@@ -220,14 +238,7 @@
            (equal name "QUIC_MUTANT_JOBS") (equal name "TLS13_MUTANT_JOBS") (equal name "HTTP2_MUTANT_JOBS")
            (equal name "CBOR_MUTANT_JOBS") (equal name "PROTO_MUTANT_JOBS") (equal name "DB_MOBILE_TEST_JOBS"))
        'jobs)
-      ((or (equal name "ZSTD_LEAN_FILES") (equal name "CODEC_LEAN_FILES") (equal name "F32_MATH_LEAN_FILES")
-           (equal name "SWISS_MAP_LEAN_FILES") (equal name "WIRE_CHECKED_LEAN_FILES") (equal name "DNS_CHECKED_LEAN_FILES")
-           (equal name "WS_CHECKED_LEAN_FILES") (equal name "ASN1_CHECKED_LEAN_FILES") (equal name "QUIC_CHECKED_LEAN_FILES")
-           (equal name "TLS13_CHECKED_LEAN_FILES") (equal name "HTTP2_CHECKED_LEAN_FILES") (equal name "CBOR_CHECKED_LEAN_FILES")
-           (equal name "PROTO_CHECKED_LEAN_FILES") (equal name "TV_X86_LEAN_FILES") (equal name "TV_VALIDATORS_LEAN_FILES")
-           (equal name "FSM_LEAN_FILES") (equal name "MEDIA_LEAN_FILES") (equal name "TOUCH_LEAN_FILES")
-           (equal name "TOUCH_KIT_LEAN_FILES") (equal name "GAME_LEAN_FILES") (equal name "VAULT_LEAN_FILES")
-           (equal name "DB_MOBILE_LEAN_FILES") (equal name "VERIFY_DOMAIN_FILES"))
+      ((or (lean-files-var-p name) (equal name "VERIFY_DOMAIN_FILES"))
        'lean-files)
       ((or (equal name "ALIENFS_MODULARITY_BASE_ARGS") (equal name "BPK_MODULARITY_BASE_ARGS")) 'base-args)
       ((or (equal name "CC") (equal name "LEAN")) 'tool-bin)
@@ -366,7 +377,9 @@
            (clean (if is-hash "" (string-join (s/split-ws unfolded) " "))))
       (cond
         ((or (eq kind 'jobs) (eq kind 'no-cache)) (and (fx> (len clean) 0) (digits-p clean 0 (len clean))))
-        ((eq kind 'lean-files) (all-safe-paths-p (s/split-ws clean)))
+        ((eq kind 'lean-files)
+         (let ((toks (s/split-ws clean)))
+           (and (pairp toks) (all-safe-lean-paths-p toks))))
         ((eq kind 'base-args)
          (or (equal clean "")
              (equal clean "--base-ref \"$$ALIENFS_MODULARITY_BASE_REF_RAW\"")
@@ -542,7 +555,8 @@
                               (sub rest 0 eq-i)))))
                (nm (s/trim lhs-raw))
                (bad (or is-exp is-bang (not (valid-mk-var-name-p nm)) (special-poison-name-p nm)
-                        (eq (allowed-var-kind nm) 'ml-target-path))))
+                        (eq (allowed-var-kind nm) 'ml-target-path)
+                        (eq (allowed-var-kind nm) 'lean-files))))
           (vec nm bad)))))
 
   ;; Classify GNU Make conditional directives: 'open (ifeq/ifneq/ifdef/ifndef), 'else (else ...), 'endif, or 'none.
