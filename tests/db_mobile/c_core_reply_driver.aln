@@ -2,6 +2,10 @@
 
 (extern-c alloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c release "free" ((p c-ptr)) -> void)
+(extern-c seal-reply "adm_s_seal_reply" ((kind i64) (rc i64) (cap i64)) -> i64)
+(extern-c sync-io "adm_s_sync_io" ((kind i64) (dir i64) (n i64) (dst i64) (cap i64)) -> i64)
+(extern-c sync-cap "adm_s_sync_cap" ((pass i64) (peer i64) (raw i64)) -> i64)
+(extern-c lifecycle "adm_s_core_lifecycle_plan" ((mode i64) (v c-ptr) (out c-ptr)) -> i64)
 (extern-c slot-plan "adm_s_slot_plan" ((phase i64) (a i64) (b i64) (hint i64)) -> i64)
 (extern-c inspect "adm_s_admn_seg_meta_and_seal"
           ((mode i64) (p c-ptr) (n i64) (name c-ptr) (len i64) (crc c-ptr)) -> i64)
@@ -44,11 +48,12 @@
       (ffi-write-i64 p 0 -99)
       (and (= (read-rc rc bias cut cap mn p) want) (= (ffi-read-i64 p 0) size)))))
 
-;; Independently vary the stored checksum, generation, durability pair and feature bits of a full slot.
-(def- rank-ok ((p int) (gen int) (pair int) (flags int) (crc int) (want int) (candidate int)) -> bool !ffi
-  (let ((word (ffi-ptr-add p 65536)))
+;; Independently vary generation, durability pair, flags, checksum and version in a full slot.
+(def- rank-ok ((p int) (x (vec int))) -> bool !ffi
+  (let ((word (ffi-ptr-add p 65536)) (gen (at x 1)) (pair (at x 2)) (flags (at x 3))
+        (crc (at x 4)) (want (at x 5)) (candidate (at x 6)))
     (ffi-write-i32 p 0 1313686593)
-    (ffi-write-i32 p 4 1)
+    (ffi-write-i32 p 4 (if (= (len x) 8) (at x 7) 1))
     (ffi-write-i64 p 8 gen)
     (ffi-write-i32 p 16 (+ pair (* flags 65536)))
     (ffi-write-i32 p 65532 crc)
@@ -83,7 +88,41 @@
         (vec 4 2 0 65536 -11 2) (vec 4 2 0 65535 -6 -6) (vec 4 3 65536 0 -6 -1)
         (vec 5 42 257 1 123 42 0) (vec 5 42 257 3 123 -17 1) (vec 5 42 257 3 124 0 1)
         (vec 5 0 0 0 123 0 0) (vec 5 1152921504606846975 514 2 123 1152921504606846975 0)
-        (vec 5 1152921504606846976 0 0 123 0 0) (vec 5 1 256 0 123 0 0) (vec 5 1 0 9 123 -17 1)))
+        (vec 5 1152921504606846976 0 0 123 0 0) (vec 5 1 256 0 123 0 0) (vec 5 1 0 9 123 -17 1)
+        (vec 5 42 257 1 123 0 0 2) (vec 5 0 257 3 123 0 0)))
+
+;; Edges 83..: seal results, envelope routes, checked ADMQ capacities and step/pass directions.
+(def- seal-edges () -> (list (vec int))
+  (list (vec 6 11 0 0 0) (vec 6 11 1 0 -6) (vec 6 11 -3 0 -19) (vec 6 10 33 32 0)
+        (vec 6 10 0 32 -13) (vec 6 8 -7 32 -18) (vec 6 8 33 32 -13) (vec 6 8 32 32 0)
+        (vec 6 8 31 32 0) (vec 6 0 31 32 -6) (vec 6 0 32 32 0) (vec 6 0 33 32 -13)
+        (vec 7 8 1 1 0 1 -1) (vec 7 8 1 1 0 0 25) (vec 7 8 2 3669952 1 1 3669976)
+        (vec 7 8 1 3669953 1 1 -1) (vec 7 9 1 3670016 1 0 3670016) (vec 7 9 2 3670017 1 0 -1)
+        (vec 7 9 1 0 1 1 -1) (vec 7 8 0 1 1 1 -1) (vec 7 9 3 1 1 1 -1) (vec 7 7 1 1 1 1 -1)
+        (vec 7 0 0 0 0 0 0) (vec 7 0 0 3669952 1 3670016 1) (vec 7 0 0 3669953 1 3670017 -1)
+        (vec 7 0 0 1 1 64 2) (vec 7 0 0 1 1 -1 1) (vec 7 8 1 -1 1 0 -1) (vec 7 9 1 -2 1 0 -1)
+        (vec 7 0 0 -1 1 1 -1)
+        (vec 8 1 16777168 0 16777232) (vec 8 1 16777169 0 -11) (vec 8 1 -1 0 -11)
+        (vec 8 0 16777154 0 16777216) (vec 8 0 16777155 0 -11) (vec 8 0 3 16777152 -11)
+        (vec 8 0 3 16777151 16777216) (vec 8 0 0 -1 -11) (vec 8 0 -1 0 -11)
+        (vec 9 0 0 1 0 0 1 2) (vec 9 0 1 3670016 0 0 2 1) (vec 9 1 0 0 1 2 0 1)
+        (vec 9 0 -1 1 0 0) (vec 9 0 2 1 0 0) (vec 9 0 0 0 0 0) (vec 9 0 0 3670017 0 0)
+        (vec 9 1 0 0 -1 0) (vec 9 0 0 1 0 -1) (vec 9 0 0 1 0 0 0)))
+
+;; Negative and null-output requests must leave both direction words unchanged.
+(def- directions-ok ((p int) (x (vec int))) -> bool !ffi
+  (let ((out (ffi-ptr-add p 40)))
+    (ffi-write-i64 p 0 (at x 1))
+    (ffi-write-i64 p 8 (at x 2))
+    (ffi-write-i64 p 16 (at x 3))
+    (ffi-write-i64 p 24 (at x 4))
+    (ffi-write-i64 p 32 (at x 5))
+    (ffi-write-i64 out 0 -99)
+    (ffi-write-i64 out 8 -99)
+    (let ((rc (lifecycle 4 p (if (= (len x) 7) 0 out))))
+      (if (= (len x) 8)
+        (and (= rc 0) (= (ffi-read-i64 out 0) (at x 6)) (= (ffi-read-i64 out 8) (at x 7)))
+        (and (= rc -1) (= (ffi-read-i64 out 0) -99) (= (ffi-read-i64 out 8) -99))))))
 
 ;; Enumerate both shutdown protocols and every combination of state, transport and seal flags.
 (def- state-ok ((kind int) (a int) (b int) (c int) (d int) (e int)) -> bool !ffi
@@ -99,7 +138,11 @@
            (ok (cond ((= k 2) (= (plan a b c d) (expected a b c d)))
                      ((= k 3) (read-ok (if (= (len x) 7) 0 p) a b c d (at x 5)))
                      ((= k 4) (= (slot-plan a b c d) (at x 5)))
-                     ((= k 5) (rank-ok p a b c d (at x 5) (at x 6)))
+                     ((= k 5) (rank-ok p x))
+                     ((= k 6) (= (seal-reply a b c) d))
+                     ((= k 7) (= (sync-io a b c d (at x 5)) (at x 6)))
+                     ((= k 8) (= (sync-cap a b c) d))
+                     ((= k 9) (directions-ok p x))
                      (t (state-ok k a b c d (at x 5))))))
       (if ok (check-edges p (cdr xs) (fx+ i 1))
         (progn (print (cat "[FAIL] core_s reply edge " (str i))) nil)))))
@@ -130,7 +173,7 @@
 
 ;; One manifest and an aligned checksum word. Public read cases reuse the first word.
 (def main () -> i64 (!io !ffi)
-  (let* ((p (alloc 1 65544)) (cases (edges))
+  (let* ((p (alloc 1 65544)) (cases (append (edges) (seal-edges)))
          (sizes (vec -9223372036854775808 -4194369 -4194368 -4194305 -4194304 -1 0 1 15 16 17 4095 4096 4097
                      8191 8192 8193 4194303 4194304 4194305 9223372036854775807))
          (ok (and (not (= p 0)) (check-edges p cases 1) (states 0) (sweep p sizes 0))))
