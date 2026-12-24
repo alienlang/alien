@@ -1,0 +1,160 @@
+;;; CPU-only regression tests for GPU lowering and kernel generation. No driver or device required.
+(import sh :as sh)
+(import sjson :as j)
+(import ml.num :as num)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.cuda_fuse_lower :as fz)
+(import ml.cuda_ops :as cu)
+(import ml.cuda_node_tree :as node)
+(import ml.cuda_ln_warp :as ln)
+(import ml.cuda_mmoe_ple_fused :as ple)
+(import ml.cuda_mmoe_ple_packed :as pk)
+(import ml.cuda_dlrm_train_fused :as dl)
+
+;; Keep failure labels visible when launched by the package runner.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M52: " label))))
+
+;; Sorted target sets for standalone module checks, not the union of a probe's dependencies.
+(def- specs () -> (list any)
+  (list '("gpu_fe" "lower-nary-fold-rest" "lower-stmt-list" "rope-onto")
+        '("cuda_fuse_lower" "build-members" "count-edges" "grow-members" "use-count-walk")
+        '("cuda_ops" "f64-pow-nonneg" "make-indexed-i64-params" "make-strided-decomp-stmts")
+        '("cuda_node_tree" "node-num-splits" "route-bwd-s1-meta")
+        '("cuda_ln_warp" "lfor-acc" "ln-pk-bfly-n" "ln-pk-vecs")
+        '("cuda_mmoe_ple_fused" "mmoe-gate-combine-bwd-exp-grid" "mmoe-gate-combine-grid" "mmoe-ple-index-ok-p")
+        '("cuda_mmoe_ple_packed" "ceil-div" "mmoe-dwt0-splits" "mmoe-tower1-bwd-splits")
+        '("cuda_dlrm_train_fused" "dlrm-train-splits-for" "emit-di-vec-fmas" "emit-relu-bwd-lanes")))
+
+;; Run the compiler with a private scratch root so leaks cannot be hidden by unrelated jobs.
+(def- jobs ((xs (list any)) (dir str)) -> (list any)
+  (if (null xs) nil
+    (let* ((m (car (car xs))) (path (cat "lib/ml/" m ".aln"))
+           (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only" "--fail-on-opt-fallback" "--json")))
+      (cons (vec m args (list (cons "TMPDIR" dir)) nil 180) (jobs (cdr xs) dir)))))
+
+;; Match both name vectors one-to-one. An inlined-only or missing target is not active.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((fn (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal fn (at names i))
+           (equal fn (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+
+;; Never accept a truncated result list, a compiler error, or an unscoped fallback count.
+(def- verify ((xs (list any)) (rs (list any))) -> bool
+  (if (null xs) (check "extra compiler result" (null rs))
+    (let* ((m (car (car xs))) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (cat m ": " (at r 3)) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check m (eq (car doc) 'ok))) (on (get (cdr doc) "opt_notes")))
+      (check (cat m " fallback") (fx= (get on "target_bailout_count") 0))
+      (check (cat m " targets") (active m (cdr (car xs)) (get on "targets") (get on "target_status") 0))
+      (verify (cdr xs) (cdr rs)))))
+
+;; Check the directory before cleanup and the path after cleanup.
+(def- opt-gate () -> bool (!io !fs-ro !exec !actors !try)
+  (let ((path (sh/with-temp-dir "m52_opt"
+                (lambda (dir)
+                  (let* ((before (sys-readdir dir)) (xs (specs)) (rs (sh/run-parallel 3 (jobs xs dir))))
+                    (verify xs rs)
+                    (check "compiler TMPDIR leak" (equal before (sys-readdir dir)))
+                    dir)))))
+    (check "scratch removal" (and (stringp path) (not (sh/exists-p path))))))
+
+;; The reference lengths and hash pairs cover every byte of the pre-change output, including final newlines.
+(def- golden ((label str) (s str) (n i64) (a i64) (b i64)) -> bool
+  (check label (and (fx= (len s) n) (equal (num/hash120-mix-str (num/hash120-init) s) (cons a b)))))
+
+;; Generate a left-deep statement rope without relying on the compiler to unroll the fixture.
+(def- body ((n i64) (out (list any))) -> (list any)
+  (if (fx= n 0) out (body (fx- n 1) (cons '(put! y i (+ x 1.0)) out))))
+
+;; Exercise the same lowering at small and large statement counts.
+(def- lower ((n i64)) -> str
+  (let* ((form (append '(def-kernel demo ((x f32) (i i64) (y (slice f32 global mut))) (:block (32 1 1))) (body n nil)))
+         (r (fe/parse-kernel form)))
+    (check "lowering" (eq (car r) 'ok))
+    (ir/gir-format (cdr r))))
+
+;; Preserve malformed-list diagnostics and declaration errors ahead of option errors.
+(def- test-ir () -> bool !try
+  (check "improper" (equal (fe/parse-kernel '(def-kernel k nil nil . x))
+                           (cons 'err "expected (def-kernel name (params...) (opts...) body...)")))
+  (check "duplicate" (equal (fe/parse-kernel '(def-kernel k ((x i32) (x f32)) (:unknown)))
+                           (cons 'err "duplicate parameter name: x")))
+  (check "smem" (equal (fe/parse-kernel '(def-kernel k ((x i32)) (:smem ((x i32 4)))))
+                      (cons 'err "duplicate name between parameter and :smem: x")))
+  (check "rank" (equal (xa-try (lambda () (cu/cuda-op-copy-strided-kernel 'f32 0)))
+                      (vec 'err "cuda-op-copy-strided-kernel: unsupported dt/rank f32/0")))
+  (golden "short IR" (lower 4) 417 1133005194788639770 137994052607212135)
+  (golden "long IR" (lower 1024) 72837 898639862115674547 385730122740619589)
+  (golden "rank 1" (ir/gir-format (cu/cuda-op-copy-strided-kernel 'f32 1)) 822 614658508615146159 199745115831032476)
+  (golden "rank 6" (ir/gir-format (cu/cuda-op-copy-strided-kernel 'f32 6)) 2537 1084879844067883592 502767943474175771))
+
+;; End with a duplicate 1.0 operand, after accumulating distinct constants.
+(def- chain ((n i64) (x ten/Tensor)) -> ten/Tensor
+  (if (fx= n 0) x (chain (fx- n 1) (ops/t-add x (ten/tensor-full '(8) 'f32 (f64 n))))))
+
+;; Include the full plan, both AST and verified IR, not just the structural plan name.
+(def- plan ((n i64)) -> str
+  (let* ((x (chain n (ten/tensor-ones '(8) 'f32))) (p (fz/fz-plan-group x (fz/fz-use-counts (list x)) (map))))
+    (if (null p) (error "M52: no plan") (format-sexp (list p (fz/fz-kernel-ast p) (fz/fz-build-kernel p))))))
+
+;; Keep output multiplicity separate from consumer edges; deduplicate equal strided keys, not a plain leaf.
+(def- test-fusion () -> bool
+  (let* ((x (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0))) (v (ten/t-transpose x 0 1))
+         (a (ops/t-add v v)) (y (ops/t-add a x)) (ctx (fz/fz-use-counts (list y y a)))
+         (p (fz/fz-plan-group y ctx (map))))
+    (check "output uses" (and (fx= (get (cdr ctx) (ten/tensor-id y)) 2) (fx= (get (cdr ctx) (ten/tensor-id a)) 1)
+                              (not (has (cdr ctx) (ten/tensor-id v)))))
+    (check "edges" (and (fx= (get (car ctx) (ten/tensor-id a)) 2) (fx= (get (car ctx) (ten/tensor-id v)) 2)))
+    (check "strided leaves" (if (null p) nil (and (fx= (len (fz/fzplan-leaves p)) 2) (fx= (len (fz/fzplan-stored p)) 1))))
+    (let* ((c (ops/t-cast (ten/make-op-tensor-raw 'external 'bf16 '(8) nil (list 1)) 'f32))
+           (y (ops/t-add (ops/t-exp c) c)) (p (fz/fz-plan-group y (fz/fz-use-counts (list y)) (map))))
+      (check "dup DFS order" (and (not (null p)) (fx= (len (fz/fzplan-leaves p)) 1))))
+    (golden "small group" (plan 2) 1258 449117377283836661 530682034404023555)
+    (golden "large group" (plan 38) 8539 1066729252654095956 322613434017215068)))
+
+;; Compare each module assembler with the literal reference grammar, including empty entries and lines.
+(def- modules ((entries (list (list str))) (suffix str)) -> bool
+  (let ((h71 ".version 7.1\n.target sm_80\n.address_size 64\n\n") (h74 ".version 7.4\n.target sm_80\n.address_size 64\n\n")
+        (h80 ".version 8.0\n.target sm_90\n.address_size 64\n\n"))
+    (check "NODE" (equal (node/node-ptx-module entries) (cat h71 suffix)))
+    (check "DLRM fallback" (equal (dl/dlrm-train-ptx-module-for "bad" entries) (cat h71 suffix)))
+    (check "packed" (equal (pk/mmoe-packed-ptx-module-for "sm_80" entries) (cat h74 suffix)))
+    (check "fused" (equal (ple/mmoe-ple-ptx-module-for "sm_90" entries) (cat h80 suffix)))))
+
+;; Cover architecture errors, vector-width boundaries, masks, and both PTX target versions.
+(def- test-ptx () -> bool !try
+  (modules nil "")
+  (modules (list nil) "")
+  (modules '(("A" "" "B")) "A\n\nB\n")
+  (modules '(nil ("A") nil ("B" "C")) "A\nB\nC\n")
+  (check "NODE arch" (equal (xa-try (lambda () (node/node-ptx-module-for "bad" nil)))
+                           (vec 'err "node-ptx-module-for: unsupported arch bad (expected sm_80 or sm_90)")))
+  (check "PLE arch" (equal (xa-try (lambda () (ple/mmoe-ple-ptx-module-for "bad" nil)))
+                          (vec 'err "mmoe-packed-ptx-module-for: unsupported arch bad")))
+  (check "LN cols" (equal (xa-try (lambda () (ln/ln-pk-module 'f16 7))) (vec 'err "ln-pk-module: unsupported f16 cols 7")))
+  (check "vector" (equal (ple/mmoe-gate-combine-grid 'bf16 4 2048) '(4 1 1)))
+  (check "tail" (equal (ple/mmoe-gate-combine-bwd-exp-grid 'bf16 4 2049 3) '(12 9 1)))
+  (golden "route" (node/node-route-bwd-s1-ptx-for "sm_80" 'f32 nil 1) 10959 901546562763832483 3149655179182860)
+  (golden "masked" (node/node-route-bwd-s1-ptx-for "sm_90" 'bf16 t 10) 11167 249856774822627021 529855346056072615)
+  (golden "LN 128" (ln/ln-pk-module 'bf16 128) 9959 426127712389450014 1090643856009914975)
+  (golden "LN 1024" (ln/ln-pk-module 'f16 1024) 38669 1066861084315798108 700914320508837026)
+  (golden "ReLU" (ple/mmoe-relu-fwd-ptx-for "sm_80" 'f32) 3885 907485185423931781 462617230041413686)
+  (golden "gate" (ple/mmoe-gate-combine-ptx-for "sm_90" 'bf16) 10909 873397470500290867 658147929586069337)
+  (golden "split" (pk/mmoe-splitk-sum-ptx-for "sm_80" 'f32) 4176 716579153506919329 1146697790695339999)
+  (golden "packed bwd" (pk/mmoe-gate-combine-bwd-fused-ptx-for "sm_90" 'f16) 18738 195346344059830568 957637825352216144)
+  (golden "colsum" (dl/dlrm-relu-bwd-colsum-ptx-for "sm_80" 'f32) 6765 475763704309602806 205825746996215888)
+  (golden "dot" (dl/dlrm-dot-interact-bwd-ptx-for "sm_90" 'bf16) 21264 557353186309329182 912374749802741476))
+
+;; The runner checks both this marker and the returned zero.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (test-ir)
+  (test-fusion)
+  (test-ptx)
+  (opt-gate)
+  (print "M52_CPU_OPT_HOT_BATCH8_OK")
+  0)

@@ -10,7 +10,6 @@
 ;;;   * mmoe-gate-combine-bwd-exp-relu-ptx: 8-warp/CTA d_ExpertOut fused with ReLU backward mask.
 ;;;   * mmoe-gate-combine-bwd-gate-packed-ptx: 8-warp/CTA 128-bit vectorized fused ReLU + softmax
 ;;;     Jacobian d_gate reading pre-activation [B, E_total, D].
-
 (module ml.cuda_mmoe_ple_packed
   (import ml.cuda_ptx_util :as u)
   (export ceil-div dt-ok-p check-dt! check-arch! dt-vec-w dt-esz
@@ -45,6 +44,7 @@
   ;; Shared PTX helpers delegated to ml.cuda_ptx_util (0 bra.uni, 0 stack, 0 spill, sm_80/sm_90).
 
   ;; Ceiling division of positive a by positive b (0 if a <= 0 or b <= 0, overflow-safe near fixnum max).
+  ;; @opt-hot
   (def ceil-div ((a i64) (b i64)) -> i64
     (if (or (fx<= a 0) (fx<= b 0)) 0 (fx+ (fx/ (fx- a 1) b) 1)))
 
@@ -80,7 +80,11 @@
 
   ;; Joins entry line lists into a PTX module for arch ("sm_80" -> PTX 7.4, "sm_90" -> PTX 8.0).
   (def mmoe-packed-ptx-module-for ((arch str) (entries (list (list str)))) -> str
-    (u/ptx-mod-for "mmoe-packed-ptx-module-for" arch "7.4" "8.0" entries))
+    (let* ((_ (check-arch! "mmoe-packed-ptx-module-for" arch))
+           (hdr (if (equal arch "sm_90") ".version 8.0\n.target sm_90\n.address_size 64\n"
+                  ".version 7.4\n.target sm_80\n.address_size 64\n"))
+           (lines (cat-lines entries)))
+      (cat (string-join (cons hdr lines) "\n") "\n")))
 
   ;; Declares slice (ptr + len) and u32 scalar PTX kernel parameters.
   (def decl-params ((ps (list any))) -> (list str) (u/decl-params ps nil))
@@ -714,6 +718,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Deterministic split-row count S for mmoe-tower1-bwd-fused (1..54; S=54 gives 216 CTAs = 2/SM on A100).
+  ;; @opt-hot
   (def mmoe-tower1-bwd-splits ((bb i64)) -> i64
     (cond
       ((fx>= bb 2048) 54)
@@ -1064,6 +1069,7 @@
 
   ;; Split-K factor S for f32 d_wt0 = d_t0p^T @ y_mix BMM (raises CTA occupancy on tall-K f32
   ;; BMM while keeping 16-bit d_wt0 single-pass bit-identical with zero partial-sum rounding).
+  ;; @opt-hot
   (def mmoe-dwt0-splits ((dt sym) (bb i64) (tw i64) (dd i64)) -> i64
     (let ((mn (fx* tw dd)))
       (cond

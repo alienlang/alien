@@ -18,7 +18,6 @@
 ;;;   * mmoe-ple-plan-compile! / mmoe-ple-train-plan-compile! / mmoe-ple-plan-run! / mmoe-ple-plan-free!:
 ;;;     effect-polymorphic CUDA-Graph plan lifecycle compiling expert MLPs, gate projections, fused
 ;;;     gate-combine, per-task towers, and multi-task loss/backward into one replayable CUDA Graph.
-
 (module ml.cuda_mmoe_ple_fused
   (export MmoePleCfg make-mmoeplecfg mmoeplecfg-p
           mmoeplecfg-dt mmoeplecfg-loss-kind mmoeplecfg-b mmoeplecfg-in-dim
@@ -87,6 +86,7 @@
   ;; True when loss-kind is a supported multi-task loss ('bce or 'mse).
   (def mmoe-ple-loss-ok-p ((lk sym)) -> bool (or (eq lk 'bce) (eq lk 'mse)))
   ;; True when a * b is non-negative and fits in unsigned 32-bit element index math (< 2^32).
+  ;; @opt-hot
   (def mmoe-ple-index-ok-p ((a i64) (b i64)) -> bool
     (and (fx>= a 0) (fx>= b 0) (or (fx= a 0) (fx<= b (fx/ 4294967295 a)))))
 
@@ -186,12 +186,13 @@
       (cat "mmoe_gate_combine_" (str dt))))
   ;; Block thread count of mmoe-gate-combine.
   (def mmoe-gate-combine-threads () -> i64 256)
+  ;; Both launches vectorize exactly when D is divisible by the load width.
+  (def- combine-rows ((dt sym) (dd i64)) -> i64
+    (let ((vw (dt-vec-w dt))) (ceil-div dd (if (fx= (fxmod dd vw) 0) (fx* 256 vw) 256))))
   ;; Grid dims (B gy 1) for mmoe-gate-combine on (dt, B, D).
+  ;; @opt-hot
   (def mmoe-gate-combine-grid ((dt sym) (bb i64) (dd i64)) -> (list i64)
-    (let* ((_d (check-dt! "mmoe-gate-combine-grid" dt))
-           (vw (dt-vec-w dt))
-           (gy (if (fx= (fxmod dd vw) 0) (ceil-div dd (fx* 256 vw)) (ceil-div dd 256))))
-      (list bb gy 1)))
+    (let ((_d (check-dt! "mmoe-gate-combine-grid" dt))) (list bb (combine-rows dt dd) 1)))
 
   ;; Emits softmax stage inside mmoe-gate-combine: warps 0..7 compute FP32 softmax for all tasks t,
   ;; canonicalizing NaN -> -Inf and all--Inf -> uniform 1/E_k, storing to ple_smem and probs_out.
@@ -403,11 +404,10 @@
   ;; Block thread count of mmoe-gate-combine-bwd-exp.
   (def mmoe-gate-combine-bwd-exp-threads () -> i64 256)
   ;; Grid dims (B*E_total gy 1) for mmoe-gate-combine-bwd-exp.
+  ;; @opt-hot
   (def mmoe-gate-combine-bwd-exp-grid ((dt sym) (bb i64) (dd i64) (etot i64)) -> (list i64)
-    (let* ((_d (check-dt! "mmoe-gate-combine-bwd-exp-grid" dt))
-           (vw (dt-vec-w dt))
-           (gy (if (fx= (fxmod dd vw) 0) (ceil-div dd (fx* 256 vw)) (ceil-div dd 256))))
-      (list (fx* bb etot) gy 1)))
+    (let ((_d (check-dt! "mmoe-gate-combine-bwd-exp-grid" dt)))
+      (list (fx* bb etot) (combine-rows dt dd) 1)))
 
   ;; Emits 128-bit vectorized accumulation of d_ExpertOut for shared (%p1=true) or task-specific expert.
   ;; %r4=b, %r5=e_g, %r15=d0, %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t, %r85=E_k, %r86=E_total.
@@ -692,19 +692,19 @@
   (def- alloc ((p u/Pe) (dt sym) (n i64) (zero bool)) -> u/Pe (u/pe-alloc p dt n zero))
   ;; Emits GEMM a b m n k ta tb.
   (def- gemm ((p u/Pe) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> u/Pe
-    (u/pe-emit p (string-join (list "GEMM" a b (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0")) " ")))
+    (u/pe-emit p (cat "GEMM " a " " b " " (str m) " " (str n) " " (str k) (if ta " 1" " 0") (if tb " 1" " 0"))))
   ;; Emits BMM a b batch m n k ta tb.
   (def- bmm ((p u/Pe) (a str) (b str) (batch i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> u/Pe
     (u/pe-bmm p a b batch m n k ta tb))
   ;; Emits BMM_EX a b batch m n k ta tb out-dt 1 (bf16/f16 inputs -> f32/bf16/f16 output).
   (def- bmm-ex ((p u/Pe) (a str) (b str) (batch i64) (m i64) (n i64) (k i64)
                 (ta bool) (tb bool) (out-dt sym)) -> u/Pe
-    (u/pe-emit p (string-join (list "BMM_EX" a b (str batch) (str m) (str n) (str k)
-                                    (if ta "1" "0") (if tb "1" "0") (str out-dt) "1") " ")))
+    (u/pe-emit p (cat "BMM_EX " a " " b " " (str batch) " " (str m) " " (str n) " " (str k)
+                      (if ta " 1" " 0") (if tb " 1" " 0") " " (str out-dt) " 1")))
   ;; Emits cuBLASLt LT_GEMM ep a b none m n k ta tb.
   (def- lt-gemm ((p u/Pe) (ep str) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> u/Pe
-    (u/pe-emit p (string-join (list "LT_GEMM" ep a b "none" (str m) (str n) (str k)
-                                    (if ta "1" "0") (if tb "1" "0")) " ")))
+    (u/pe-emit p (cat "LT_GEMM " ep " " a " " b " none " (str m) " " (str n) " " (str k)
+                      (if ta " 1" " 0") (if tb " 1" " 0"))))
   ;; Emits KERNEL_LAUNCH for a named kernel in kids, failing closed if missing.
   (def- klaunch ((p u/Pe) (kids (map str i64)) (name str) (grid (list i64)) (bx i64) (args (list str))) -> u/Pe
     (u/pe-klaunch "mmoe-ple-plan-build" p kids name grid bx args))
