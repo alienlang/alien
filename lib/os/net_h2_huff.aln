@@ -186,6 +186,12 @@
     (h2-enc-raw-lut
       "# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 7X# # # # 8X[c# # # \\c# ]c9X:X;X#T$T%T<X=X>X?X@XAXBX?]^c# CX# # # DX@]A]B]C]D]E]F]G]H]I]J]K]L]M]N]O]P]Q]R]S]T]U]_cV]`c# # # # EX# &TFX'TGX(THXIXJX)TW]X]KXLXMX*TNXY]OX+T,TPXZ][]\\]]]^]# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # "))
 
+  ;; SROA-matched bswap32 macro (lowers to 1-cycle hardware bswap32 on x86-64/aarch64 instead of 15 shift/mask ops).
+  (defmacro bswap32-fx (x)
+    `(let ((bs--w ,x))
+       (fxor (fxor (fxshl (fxand bs--w 255) 24) (fxshl (fxand bs--w 65280) 8))
+             (fxor (fxand (fxshr bs--w 8) 65280) (fxand (fxshr bs--w 24) 255)))))
+
   ;; Branchless pure-fx flush of remaining 0..31 bits into uv[p..) via one u32 write, then patch uv[p0] or copy raw s.
   (def- u8-huff-finish! ((uv !u8-vec) (p0 i64) (p i64) (s str) (acc i64) (nb i64)) -> !u8-vec
     (let ((n (len s)))
@@ -203,9 +209,7 @@
            (if (and (fx< hlen n) (fx<= (fx+ p 4) (len uv)))
              (let* ((pad (fx- 32 nb))
                     (w32 (fxor (fxshl acc pad) (fx- (fxshl 1 pad) 1)))
-                    (bw (fxor (fxor (fxshl (fxand w32 255) 24) (fxshl (fxand (fxshr w32 8) 255) 16))
-                              (fxor (fxshl (fxand (fxshr w32 16) 255) 8) (fxand (fxshr w32 24) 255))))
-                    ((u1 !u8-vec) (u8-vec-set-u32 uv p bw)))
+                    ((u1 !u8-vec) (u8-vec-set-u32 uv p (bswap32-fx w32))))
                (u8-vec-set u1 p0 (fxor 128 hlen)))
              (u8-vec-copy-str (u8-vec-set uv p0 n) (fx+ p0 1) s)))))))
 
@@ -232,10 +236,7 @@
                (cond
                  ((fx>= nb1 32)
                   (let* ((sh (fx- nb1 32))
-                         (w (fxshr a1 sh))
-                         (bw (fxor (fxor (fxshl (fxand w 255) 24) (fxshl (fxand (fxshr w 8) 255) 16))
-                                   (fxor (fxshl (fxand (fxshr w 16) 255) 8) (fxand (fxshr w 24) 255))))
-                         ((u1 !u8-vec) (u8-vec-set-u32 uv p bw))
+                         ((u1 !u8-vec) (u8-vec-set-u32 uv p (bswap32-fx (fxshr a1 sh))))
                          (p2 (fx+ p 4)))
                     (if (fx> p2 (fx+ p0 n))
                       (if (has-ctl-smuggle-loop s (fx+ i 1) n)
@@ -256,9 +257,10 @@
                                          (fxand a1 (fx- (fxshl 1 sh) 1)) sh))))
                  (t (u8-huff-val-slow! uv (fx+ ppi 4294967296) s a1 nb1))))))))))
 
-  ;; Closed-world 6-arg pure-fx fast value encoder into !u8-vec using raw u16 LUT (zero u64 boxing, 1-insn bl/code unpack).
-  (def- u8-huff-val-fast! ((uv !u8-vec) (ppi i64) (s str) (n i64) (acc i64) (nb i64)) -> !u8-vec
+  ;; Closed-world 5-arg pure-fx fast value encoder into !u8-vec: constant-BCE raw u16 LUT, elided s bounds checks, hardware bswap32.
+  (def- u8-huff-val-fast! ((uv !u8-vec) (ppi i64) (s str) (acc i64) (nb i64)) -> !u8-vec
     (let ((i (fxshr ppi 32))
+          (n (len s))
           (enc (h2-huff-enc-fast-raw)))
       (cond
         ((fx<= (fx+ i 4) n)
@@ -277,35 +279,32 @@
                     (nb4 (fx+ nb lt)))
                (cond
                  ((fx>= nb4 32)
-                  (let* ((sh (fx- nb4 32)) (ww (fxshr a4 sh))
-                         (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
-                                   (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
-                         ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) bw)))
-                    (u8-huff-val-fast! u1 (fx+ ppi 17179869188) s n (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
+                  (let* ((sh (fx- nb4 32))
+                         ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) (bswap32-fx (fxshr a4 sh)))))
+                    (u8-huff-val-fast! u1 (fx+ ppi 17179869188) s (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
                  ((fx>= nb4 28)
                   (let* ((sh (fx- nb4 16)) (w16 (fxshr a4 sh))
                          ((u1 !u8-vec) (u8-vec-set-u16 uv (fxand ppi 65535)
                                                         (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
-                    (u8-huff-val-fast! u1 (fx+ ppi 17179869186) s n (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
-                 (t (u8-huff-val-fast! uv (fx+ ppi 17179869184) s n a4 nb4))))
+                    (u8-huff-val-fast! u1 (fx+ ppi 17179869186) s (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
+                 (t (u8-huff-val-fast! uv (fx+ ppi 17179869184) s a4 nb4))))
              (u8-huff-val-slow! uv ppi s acc nb))))
         ((fx< i n)
          (let ((u0 (bytes-u16-at enc (fxshl (byte s i) 1))))
            (if (fx= (fxand u0 32768) 0)
              (let* ((bl0 (fxshr u0 8)) (a1 (fxor (fxshl acc bl0) (fxand u0 255))) (nb1 (fx+ nb bl0)))
                (if (fx>= nb1 32)
-                 (let* ((sh (fx- nb1 32)) (ww (fxshr a1 sh))
-                        (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
-                                  (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
-                        ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) bw)))
-                   (u8-huff-val-fast! u1 (fx+ ppi 4294967300) s n (fxand a1 (fx- (fxshl 1 sh) 1)) sh))
-                 (u8-huff-val-fast! uv (fx+ ppi 4294967296) s n a1 nb1)))
+                 (let* ((sh (fx- nb1 32))
+                        ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) (bswap32-fx (fxshr a1 sh)))))
+                   (u8-huff-val-fast! u1 (fx+ ppi 4294967300) s (fxand a1 (fx- (fxshl 1 sh) 1)) sh))
+                 (u8-huff-val-fast! uv (fx+ ppi 4294967296) s a1 nb1)))
              (u8-huff-val-slow! uv ppi s acc nb))))
         (t (u8-huff-finish! uv (fxand (fxshr ppi 16) 65535) (fxand ppi 65535) s acc nb)))))
 
-  ;; Closed-world 6-arg pure-fx lowercase-tchar validate + 4B Huffman encode into !u8-vec using raw u16 LUT.
-  (def- u8-huff-name-fast! ((uv !u8-vec) (ppi i64) (s str) (n i64) (acc i64) (nb i64)) -> !u8-vec
+  ;; Closed-world 5-arg pure-fx lowercase-tchar validate + 4B Huffman encode into !u8-vec with hardware bswap32 & BCE.
+  (def- u8-huff-name-fast! ((uv !u8-vec) (ppi i64) (s str) (acc i64) (nb i64)) -> !u8-vec
     (let ((i (fxshr ppi 32))
+          (n (len s))
           (enc (h2-huff-enc-tchar-raw)))
       (cond
         ((fx<= (fx+ i 4) n)
@@ -324,29 +323,25 @@
                     (nb4 (fx+ nb lt)))
                (cond
                  ((fx>= nb4 32)
-                  (let* ((sh (fx- nb4 32)) (ww (fxshr a4 sh))
-                         (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
-                                   (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
-                         ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) bw)))
-                    (u8-huff-name-fast! u1 (fx+ ppi 17179869188) s n (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
+                  (let* ((sh (fx- nb4 32))
+                         ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) (bswap32-fx (fxshr a4 sh)))))
+                    (u8-huff-name-fast! u1 (fx+ ppi 17179869188) s (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
                  ((fx>= nb4 28)
                   (let* ((sh (fx- nb4 16)) (w16 (fxshr a4 sh))
                          ((u1 !u8-vec) (u8-vec-set-u16 uv (fxand ppi 65535)
                                                         (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
-                    (u8-huff-name-fast! u1 (fx+ ppi 17179869186) s n (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
-                 (t (u8-huff-name-fast! uv (fx+ ppi 17179869184) s n a4 nb4))))
+                    (u8-huff-name-fast! u1 (fx+ ppi 17179869186) s (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
+                 (t (u8-huff-name-fast! uv (fx+ ppi 17179869184) s a4 nb4))))
              (u8-vec-set uv (fxand (fxshr ppi 16) 65535) 255))))
         ((fx< i n)
          (let ((u0 (bytes-u16-at enc (fxshl (byte s i) 1))))
            (if (fx= (fxand u0 32768) 0)
              (let* ((bl0 (fxshr u0 8)) (a1 (fxor (fxshl acc bl0) (fxand u0 255))) (nb1 (fx+ nb bl0)))
                (if (fx>= nb1 32)
-                 (let* ((sh (fx- nb1 32)) (ww (fxshr a1 sh))
-                        (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
-                                  (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
-                        ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) bw)))
-                   (u8-huff-name-fast! u1 (fx+ ppi 4294967300) s n (fxand a1 (fx- (fxshl 1 sh) 1)) sh))
-                 (u8-huff-name-fast! uv (fx+ ppi 4294967296) s n a1 nb1)))
+                 (let* ((sh (fx- nb1 32))
+                        ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) (bswap32-fx (fxshr a1 sh)))))
+                   (u8-huff-name-fast! u1 (fx+ ppi 4294967300) s (fxand a1 (fx- (fxshl 1 sh) 1)) sh))
+                 (u8-huff-name-fast! uv (fx+ ppi 4294967296) s a1 nb1)))
              (u8-vec-set uv (fxand (fxshr ppi 16) 65535) 255))))
         (t (u8-huff-finish! uv (fxand (fxshr ppi 16) 65535) (fxand ppi 65535) s acc nb)))))
 
@@ -422,7 +417,7 @@
                            ((u2 !u8-vec)
                             (if (fx= vlen 0)
                               (u8-vec-set u1 vp0 0)
-                              (u8-huff-val-fast! u1 (fxor (fx+ vp0 1) (fxshl vp0 16)) val vlen 0 0)))
+                              (u8-huff-val-fast! u1 (fxor (fx+ vp0 1) (fxshl vp0 16)) val 0 0)))
                            (vtag (u8-vec-ref u2 vp0)))
                       (if (fx= vtag 255)
                         ""
@@ -437,7 +432,7 @@
                         ""
                         (let* ((np0 (fx+ pos 1))
                                ((u1 !u8-vec) (u8-vec-set uv pos 0))
-                               ((u2 !u8-vec) (u8-huff-name-fast! u1 (fxor (fx+ np0 1) (fxshl np0 16)) raw-nm nlen 0 0))
+                               ((u2 !u8-vec) (u8-huff-name-fast! u1 (fxor (fx+ np0 1) (fxshl np0 16)) raw-nm 0 0))
                                (ntag (u8-vec-ref u2 np0)))
                           (if (fx= ntag 255)
                             "F"
@@ -445,7 +440,7 @@
                                    ((u3 !u8-vec)
                                     (if (fx= vlen 0)
                                       (u8-vec-set u2 vp0 0)
-                                      (u8-huff-val-fast! u2 (fxor (fx+ vp0 1) (fxshl vp0 16)) val vlen 0 0)))
+                                      (u8-huff-val-fast! u2 (fxor (fx+ vp0 1) (fxshl vp0 16)) val 0 0)))
                                    (vtag (u8-vec-ref u3 vp0)))
                               (if (fx= vtag 255)
                                 ""
@@ -464,7 +459,7 @@
                 ((u0 !u8-vec) (u8-vec-make 512 0))
                 ((u1 !u8-vec) (u8-vec-set-u16 u0 0 (fxor mcode 34560)))
                 ((u2 !u8-vec) (u8-vec-set u1 2 1))
-                ((u3 !u8-vec) (u8-huff-val-fast! u2 196612 authority al 0 0))
+                ((u3 !u8-vec) (u8-huff-val-fast! u2 196612 authority 0 0))
                 (atag (u8-vec-ref u3 3)))
            (if (fx= atag 255)
              ""
@@ -473,7 +468,7 @@
                  (u8-encode-hdrs-inner headers base-used 4 (fx+ ppos 1) (u8-vec-set u3 ppos 132))
                  (let* (((u4 !u8-vec) (u8-vec-set u3 ppos 4))
                         (pp0 (fx+ ppos 1))
-                        ((u5 !u8-vec) (u8-huff-val-fast! u4 (fxor (fx+ pp0 1) (fxshl pp0 16)) path pl 0 0))
+                        ((u5 !u8-vec) (u8-huff-val-fast! u4 (fxor (fx+ pp0 1) (fxshl pp0 16)) path 0 0))
                         (ptag (u8-vec-ref u5 pp0)))
                    (if (fx= ptag 255)
                      ""
@@ -564,68 +559,78 @@
           (strbuf-push-byte! sb2 (fxor (fxshl (fxand acc (fx- (fxshl 1 nb2) 1)) pad) (fx- (fxshl 1 pad) 1))))
         sb2)))
 
-  ;; Private worker for push-huff-loop! (keeps 1 copy instead of 4 specializations at -O2).
+  ;; Private worker for push-huff-loop! (single i+4<=n check, hardware bswap32, constant BCE on enc LUT).
   (def- push-huff-loop-impl! ((s str) (i i64) (acc i64) (nb i64) (sb !strbuf)) -> !strbuf
     (let ((n (len s))
           (enc (h2-huff-enc-fast-raw)))
-      (if (fx>= i n)
-        (push-huff-flush! acc nb sb)
-        (let* ((w4 (if (fx<= (fx+ i 4) n) (bytes-u32-at s i) 0))
-               (u0 (bytes-u16-at enc (fxshl (if (fx<= (fx+ i 4) n) (fxand w4 255) (byte s i)) 1)))
-               (u1 (if (fx<= (fx+ i 4) n) (bytes-u16-at enc (fxshl (fxand (fxshr w4 8) 255) 1)) 0))
-               (u2 (if (fx<= (fx+ i 4) n) (bytes-u16-at enc (fxshl (fxand (fxshr w4 16) 255) 1)) 0))
-               (u3 (if (fx<= (fx+ i 4) n) (bytes-u16-at enc (fxshl (fxand (fxshr w4 24) 255) 1)) 0))
-               (ok4 (and (fx<= (fx+ i 4) n) (fx= (fxand (fxor (fxor u0 u1) (fxor u2 u3)) 32768) 0))))
-          (cond
-            (ok4
-             (let* ((bl0 (fxshr u0 8)) (bl1 (fxshr u1 8))
-                    (p01 (fxor (fxshl (fxand u0 255) bl1) (fxand u1 255))) (l01 (fx+ bl0 bl1))
-                    (bl2 (fxshr u2 8)) (bl3 (fxshr u3 8))
-                    (p23 (fxor (fxshl (fxand u2 255) bl3) (fxand u3 255))) (l23 (fx+ bl2 bl3))
-                    (lt (fx+ l01 l23))
-                    (a4 (fxor (fxshl acc lt) (fxor (fxshl p01 l23) p23)))
-                    (nb4 (fx+ nb lt)))
-               (cond
-                 ((fx>= nb4 32)
-                  (let* ((sh (fx- nb4 32)) (ww (fxshr a4 sh))
-                         (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
-                                   (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
-                         ((sb2 !strbuf) (strbuf-push-u32! sb bw)))
-                    (push-huff-loop-impl! s (fx+ i 4) (fxand a4 (fx- (fxshl 1 sh) 1)) sh sb2)))
-                 ((fx>= nb4 28)
-                  (let* ((sh (fx- nb4 16)) (w16 (fxshr a4 sh))
-                         ((sb2 !strbuf) (strbuf-push-u16! sb (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
-                    (push-huff-loop-impl! s (fx+ i 4) (fxand a4 (fx- (fxshl 1 sh) 1)) sh sb2)))
-                 (t (push-huff-loop-impl! s (fx+ i 4) a4 nb4 sb)))))
-            ((fx= (fxand u0 32768) 0)
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((w4 (bytes-u32-at s i))
+                (u0 (bytes-u16-at enc (fxshl (fxand w4 255) 1)))
+                (u1 (bytes-u16-at enc (fxshl (fxand (fxshr w4 8) 255) 1)))
+                (u2 (bytes-u16-at enc (fxshl (fxand (fxshr w4 16) 255) 1)))
+                (u3 (bytes-u16-at enc (fxshl (fxand (fxshr w4 24) 255) 1))))
+           (cond
+             ((fx= (fxand (fxor (fxor u0 u1) (fxor u2 u3)) 32768) 0)
+              (let* ((bl0 (fxshr u0 8)) (bl1 (fxshr u1 8))
+                     (p01 (fxor (fxshl (fxand u0 255) bl1) (fxand u1 255))) (l01 (fx+ bl0 bl1))
+                     (bl2 (fxshr u2 8)) (bl3 (fxshr u3 8))
+                     (p23 (fxor (fxshl (fxand u2 255) bl3) (fxand u3 255))) (l23 (fx+ bl2 bl3))
+                     (lt (fx+ l01 l23))
+                     (a4 (fxor (fxshl acc lt) (fxor (fxshl p01 l23) p23)))
+                     (nb4 (fx+ nb lt)))
+                (cond
+                  ((fx>= nb4 32)
+                   (let* ((sh (fx- nb4 32))
+                          ((sb2 !strbuf) (strbuf-push-u32! sb (bswap32-fx (fxshr a4 sh)))))
+                     (push-huff-loop-impl! s (fx+ i 4) (fxand a4 (fx- (fxshl 1 sh) 1)) sh sb2)))
+                  ((fx>= nb4 28)
+                   (let* ((sh (fx- nb4 16)) (w16 (fxshr a4 sh))
+                          ((sb2 !strbuf) (strbuf-push-u16! sb (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
+                     (push-huff-loop-impl! s (fx+ i 4) (fxand a4 (fx- (fxshl 1 sh) 1)) sh sb2)))
+                  (t (push-huff-loop-impl! s (fx+ i 4) a4 nb4 sb)))))
+             ((fx= (fxand u0 32768) 0)
+              (let* ((bl0 (fxshr u0 8)) (a1 (fxor (fxshl acc bl0) (fxand u0 255))) (nb1 (fx+ nb bl0)))
+                (if (fx>= nb1 32)
+                  (let* ((sh (fx- nb1 32))
+                         ((sb2 !strbuf) (strbuf-push-u32! sb (bswap32-fx (fxshr a1 sh)))))
+                    (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2))
+                  (push-huff-loop-impl! s (fx+ i 1) a1 nb1 sb))))
+             (t
+              (let* ((e0 (at (h2-huff-codes) (fxand w4 255))) (bl0 (fxand e0 31))
+                     (a1 (fxor (fxshl acc bl0) (fxshr e0 5))) (nb1 (fx+ nb bl0)))
+                (cond
+                  ((fx>= nb1 32)
+                   (let* ((sh (fx- nb1 32))
+                          ((sb2 !strbuf) (strbuf-push-u32! sb (bswap32-fx (fxshr a1 sh)))))
+                     (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2)))
+                  ((fx>= nb1 28)
+                   (let* ((sh (fx- nb1 16)) (w16 (fxshr a1 sh))
+                          ((sb2 !strbuf) (strbuf-push-u16! sb (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
+                     (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2)))
+                  (t (push-huff-loop-impl! s (fx+ i 1) a1 nb1 sb))))))))
+        ((fx< i n)
+         (let ((u0 (bytes-u16-at enc (fxshl (byte s i) 1))))
+           (if (fx= (fxand u0 32768) 0)
              (let* ((bl0 (fxshr u0 8)) (a1 (fxor (fxshl acc bl0) (fxand u0 255))) (nb1 (fx+ nb bl0)))
-               (cond
-                 ((fx>= nb1 32)
-                  (let* ((sh (fx- nb1 32)) (ww (fxshr a1 sh))
-                         (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
-                                   (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
-                         ((sb2 !strbuf) (strbuf-push-u32! sb bw)))
-                    (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2)))
-                 ((fx>= nb1 28)
-                  (let* ((sh (fx- nb1 16)) (w16 (fxshr a1 sh))
-                         ((sb2 !strbuf) (strbuf-push-u16! sb (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
-                    (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2)))
-                 (t (push-huff-loop-impl! s (fx+ i 1) a1 nb1 sb)))))
-            (t
+               (if (fx>= nb1 32)
+                 (let* ((sh (fx- nb1 32))
+                        ((sb2 !strbuf) (strbuf-push-u32! sb (bswap32-fx (fxshr a1 sh)))))
+                   (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2))
+                 (push-huff-loop-impl! s (fx+ i 1) a1 nb1 sb)))
              (let* ((e0 (at (h2-huff-codes) (byte s i))) (bl0 (fxand e0 31))
                     (a1 (fxor (fxshl acc bl0) (fxshr e0 5))) (nb1 (fx+ nb bl0)))
                (cond
                  ((fx>= nb1 32)
-                  (let* ((sh (fx- nb1 32)) (w (fxshr a1 sh))
-                         (bw (fxor (fxor (fxshl (fxand w 255) 24) (fxshl (fxand (fxshr w 8) 255) 16))
-                                   (fxor (fxshl (fxand (fxshr w 16) 255) 8) (fxand (fxshr w 24) 255))))
-                         ((sb2 !strbuf) (strbuf-push-u32! sb bw)))
+                  (let* ((sh (fx- nb1 32))
+                         ((sb2 !strbuf) (strbuf-push-u32! sb (bswap32-fx (fxshr a1 sh)))))
                     (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2)))
                  ((fx>= nb1 28)
                   (let* ((sh (fx- nb1 16)) (w16 (fxshr a1 sh))
                          ((sb2 !strbuf) (strbuf-push-u16! sb (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
                     (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2)))
-                 (t (push-huff-loop-impl! s (fx+ i 1) a1 nb1 sb))))))))))
+                 (t (push-huff-loop-impl! s (fx+ i 1) a1 nb1 sb)))))))
+        (t (push-huff-flush! acc nb sb)))))
 
   ;; Tight 5-arg tree-reduced 4-byte RFC 7541 Huffman encoder with inline 1-byte slow path.
   (def push-huff-loop! ((s str) (i i64) (acc i64) (nb i64) (sb !strbuf)) -> !strbuf
@@ -687,15 +692,16 @@
             ((fx= rem mask) sb)
             (t (strbuf-clear! sb)))))))
 
-  ;; Self-tail-recursive 6-arg left-aligned 48-bit pure-fx RFC 7541 Huffman decoder into !strbuf (zero u64 boxing,
-  ;; constant shr-36 LUT lookups, zero refill masking, 32-bit + 16-bit refill keeping nb>=33 on the hot burst).
-  (def- huff-dec-burst ((s str) (lut12 str) (pe i64) (buf i64) (nr i64) (sb !strbuf)) -> !strbuf
-    (let ((nb (fxand nr 127)))
+  ;; Self-tail-recursive 5-arg left-aligned 48-bit pure-fx RFC 7541 Huffman decoder into !strbuf:
+  ;; constant-hoisted 16 KiB lut12 (zero lut12 bounds checks/spills!) and 32-bit-first burst refills (avoids 16-bit refill trap).
+  (def- huff-dec-burst ((s str) (pe i64) (buf i64) (nr i64) (sb !strbuf)) -> !strbuf
+    (let ((nb (fxand nr 127))
+          (lut12 (h2-huff-fast12-str)))
       (if (and (fx>= nb 24) (fx>= nr 512))
-        (let* ((e0 (bytes-u32-at lut12 (fxshl (fxshr buf 36) 2)))
+        (let* ((e0 (bytes-u32-at lut12 (fxand (fxshr buf 34) 16380)))
                (bl0 (fxand (fxshr e0 16) 15))
                (b1 (fxand (fxshl buf bl0) 281474976710655))
-               (e1 (bytes-u32-at lut12 (fxshl (fxshr b1 36) 2)))
+               (e1 (bytes-u32-at lut12 (fxand (fxshr b1 34) 16380)))
                (both (fxand e0 e1)))
           (cond
             ((not (fx= (fxand both 2097152) 0))
@@ -705,15 +711,16 @@
                     (b2 (fxand (fxshl b1 bl1) 281474976710655))
                     (nr2 (fx- nr (fx+ 512 tot)))
                     (w4 (fxor (fxand e0 65535) (fxshl (fxand e1 65535) 16)))
-                    ((sb2 !strbuf) (strbuf-push-u32! sb w4))
-                    (pos (fxand pe 268435455))
-                    (end (fxshr pe 28)))
-               (cond
-                 ((and (fx<= nb2 16) (fx<= (fx+ pos 4) end))
-                  (huff-dec-burst s lut12 (fx+ pe 4) (fxor b2 (fxshl (bytes-u32be-at s pos) (fx- 16 nb2))) (fx+ nr2 32) sb2))
-                 ((and (fx<= nb2 32) (fx<= (fx+ pos 2) end))
-                  (huff-dec-burst s lut12 (fx+ pe 2) (fxor b2 (fxshl (bytes-u16be-at s pos) (fx- 32 nb2))) (fx+ nr2 16) sb2))
-                 (t (huff-dec-burst s lut12 pe b2 nr2 sb2)))))
+                    ((sb2 !strbuf) (strbuf-push-u32! sb w4)))
+               (if (fx>= nb2 24)
+                 (huff-dec-burst s pe b2 nr2 sb2)
+                 (let ((pos (fxand pe 268435455)) (end (fxshr pe 28)))
+                   (cond
+                     ((and (fx<= nb2 16) (fx<= (fx+ pos 4) end))
+                      (huff-dec-burst s (fx+ pe 4) (fxor b2 (fxshl (bytes-u32be-at s pos) (fx- 16 nb2))) (fx+ nr2 32) sb2))
+                     ((fx<= (fx+ pos 2) end)
+                      (huff-dec-burst s (fx+ pe 2) (fxor b2 (fxshl (bytes-u16be-at s pos) (fx- 32 nb2))) (fx+ nr2 16) sb2))
+                     (t (huff-dec-burst s pe b2 nr2 sb2)))))))
             ((not (fx= (fxand both 16777216) 0))
              (let* ((bl1 (fxand (fxshr e1 16) 15))
                     (tot (fx+ bl0 bl1))
@@ -726,19 +733,20 @@
                      (cond
                        (t0 (strbuf-push-byte! (strbuf-push-u16! sb (fxand e0 65535)) (fxand e1 255)))
                        (t1 (strbuf-push-u16! (strbuf-push-byte! sb (fxand e0 255)) (fxand e1 65535)))
-                       (t (strbuf-push-u16! sb (fxor (fxand e0 255) (fxshl (fxand e1 255) 8))))))
-                    (pos (fxand pe 268435455))
-                    (end (fxshr pe 28)))
-               (cond
-                 ((and (fx<= nb2 16) (fx<= (fx+ pos 4) end))
-                  (huff-dec-burst s lut12 (fx+ pe 4) (fxor b2 (fxshl (bytes-u32be-at s pos) (fx- 16 nb2))) (fx+ nr2 32) sb2))
-                 ((and (fx<= nb2 32) (fx<= (fx+ pos 2) end))
-                  (huff-dec-burst s lut12 (fx+ pe 2) (fxor b2 (fxshl (bytes-u16be-at s pos) (fx- 32 nb2))) (fx+ nr2 16) sb2))
-                 (t (huff-dec-burst s lut12 pe b2 nr2 sb2)))))
+                       (t (strbuf-push-u16! sb (fxor (fxand e0 255) (fxshl (fxand e1 255) 8)))))))
+               (if (fx>= nb2 24)
+                 (huff-dec-burst s pe b2 nr2 sb2)
+                 (let ((pos (fxand pe 268435455)) (end (fxshr pe 28)))
+                   (cond
+                     ((and (fx<= nb2 16) (fx<= (fx+ pos 4) end))
+                      (huff-dec-burst s (fx+ pe 4) (fxor b2 (fxshl (bytes-u32be-at s pos) (fx- 16 nb2))) (fx+ nr2 32) sb2))
+                     ((fx<= (fx+ pos 2) end)
+                      (huff-dec-burst s (fx+ pe 2) (fxor b2 (fxshl (bytes-u16be-at s pos) (fx- 32 nb2))) (fx+ nr2 16) sb2))
+                     (t (huff-dec-burst s pe b2 nr2 sb2)))))))
             ((not (fx= (fxand e0 16777216) 0))
              (let* ((t0 (not (fx= (fxand e0 2097152) 0)))
                     ((sb2 !strbuf) (if t0 (strbuf-push-u16! sb (fxand e0 65535)) (strbuf-push-byte! sb (fxand e0 255)))))
-               (huff-dec-burst s lut12 pe b1 (fx- nr (fx+ (if t0 256 128) bl0)) sb2)))
+               (huff-dec-burst s pe b1 (fx- nr (fx+ (if t0 256 128) bl0)) sb2)))
             (t
              (let* ((pos (fxand pe 268435455)) (end (fxshr pe 28))
                     (rbuf (fxshr buf (fx- 48 nb)))
@@ -750,27 +758,27 @@
                  (strbuf-clear! sb)
                  (let* ((nb3 (fx- nb2 (fxand m 31)))
                         (lbuf (if (fx= nb3 0) 0 (fxshl (fxand buf2 (fx- (fxshl 1 nb3) 1)) (fx- 48 nb3)))))
-                   (huff-dec-burst s lut12 (fxor pos2 (fxshl end 28)) lbuf
+                   (huff-dec-burst s (fxor pos2 (fxshl end 28)) lbuf
                                    (fxor nb3 (fx- (fxand nr -128) 128))
                                    (strbuf-push-byte! sb (fxshr m 5)))))))))
         (let ((pos (fxand pe 268435455)) (end (fxshr pe 28)))
           (cond
             ((and (fx<= nb 16) (fx<= (fx+ pos 4) end))
-             (huff-dec-burst s lut12 (fx+ pe 4) (fxor buf (fxshl (bytes-u32be-at s pos) (fx- 16 nb))) (fx+ nr 32) sb))
+             (huff-dec-burst s (fx+ pe 4) (fxor buf (fxshl (bytes-u32be-at s pos) (fx- 16 nb))) (fx+ nr 32) sb))
             ((and (fx<= nb 32) (fx<= (fx+ pos 2) end))
-             (huff-dec-burst s lut12 (fx+ pe 2) (fxor buf (fxshl (bytes-u16be-at s pos) (fx- 32 nb))) (fx+ nr 16) sb))
+             (huff-dec-burst s (fx+ pe 2) (fxor buf (fxshl (bytes-u16be-at s pos) (fx- 32 nb))) (fx+ nr 16) sb))
             ((and (fx<= nb 40) (fx< pos end))
-             (huff-dec-burst s lut12 (fx+ pe 1) (fxor buf (fxshl (byte s pos) (fx- 40 nb))) (fx+ nr 8) sb))
+             (huff-dec-burst s (fx+ pe 1) (fxor buf (fxshl (byte s pos) (fx- 40 nb))) (fx+ nr 8) sb))
             ((and (fx>= nb 12) (fx>= nr 256))
-             (let ((te0 (bytes-u32-at lut12 (fxshl (fxshr buf 36) 2))))
+             (let ((te0 (bytes-u32-at lut12 (fxand (fxshr buf 34) 16380))))
                (cond
                  ((not (fx= (fxand te0 2097152) 0))
                   (let ((bl0 (fxand (fxshr te0 16) 15)))
-                    (huff-dec-burst s lut12 pe (fxand (fxshl buf bl0) 281474976710655)
+                    (huff-dec-burst s pe (fxand (fxshl buf bl0) 281474976710655)
                                     (fx- nr (fx+ 256 bl0)) (strbuf-push-u16! sb (fxand te0 65535)))))
                  ((not (fx= (fxand te0 16777216) 0))
                   (let ((bl0 (fxand (fxshr te0 16) 15)))
-                    (huff-dec-burst s lut12 pe (fxand (fxshl buf bl0) 281474976710655)
+                    (huff-dec-burst s pe (fxand (fxshl buf bl0) 281474976710655)
                                     (fx- nr (fx+ 128 bl0)) (strbuf-push-byte! sb (fxand te0 255)))))
                  (t
                   (let* ((rbuf (fxshr buf (fx- 48 nb)))
@@ -782,7 +790,7 @@
                       (strbuf-clear! sb)
                       (let* ((nb3 (fx- nb2 (fxand m 31)))
                              (lbuf (if (fx= nb3 0) 0 (fxshl (fxand buf2 (fx- (fxshl 1 nb3) 1)) (fx- 48 nb3)))))
-                        (huff-dec-burst s lut12 (fxor pos2 (fxshl end 28)) lbuf
+                        (huff-dec-burst s (fxor pos2 (fxshl end 28)) lbuf
                                         (fxor nb3 (fx- (fxand nr -128) 128))
                                         (strbuf-push-byte! sb (fxshr m 5))))))))))
             ((fx>= nb 8)
@@ -791,7 +799,7 @@
                  (if (fx< nr 128)
                    (strbuf-clear! sb)
                    (let ((bl0 (fxand (fxshr ent 8) 15)))
-                     (huff-dec-burst s lut12 pe (fxand (fxshl buf bl0) 281474976710655)
+                     (huff-dec-burst s pe (fxand (fxshl buf bl0) 281474976710655)
                                      (fx- nr (fx+ 128 bl0)) (strbuf-push-byte! sb (fxand ent 255)))))
                  (let* ((rbuf (fxshr buf (fx- 48 nb)))
                         (rf (huff-refill-long s pos end rbuf nb))
@@ -802,29 +810,28 @@
                      (strbuf-clear! sb)
                      (let* ((nb3 (fx- nb2 (fxand m 31)))
                             (lbuf (if (fx= nb3 0) 0 (fxshl (fxand buf2 (fx- (fxshl 1 nb3) 1)) (fx- 48 nb3)))))
-                       (huff-dec-burst s lut12 (fxor pos2 (fxshl end 28)) lbuf
+                       (huff-dec-burst s (fxor pos2 (fxshl end 28)) lbuf
                                        (fxor nb3 (fx- (fxand nr -128) 128))
                                        (strbuf-push-byte! sb (fxshr m 5)))))))))
             (t (huff-dec-finish buf nr sb)))))))
 
   ;; Pre-load up to 6 bytes (48 bits, left-aligned in bits 47..0) and dispatch into self-tail-recursive huff-dec-burst.
   (def- huff-decode-dispatch ((s str) (start i64) (end i64) (in-len i64) (rem-hi i64) (sb !strbuf)) -> !strbuf
-    (let ((end-hi (fxshl end 28))
-          (lut12 (h2-huff-fast12-str)))
+    (let ((end-hi (fxshl end 28)))
       (cond
         ((fx>= in-len 6)
          (let ((w4 (bytes-u32be-at s start))
                (w2 (bytes-u16be-at s (fx+ start 4))))
-           (huff-dec-burst s lut12 (fxor (fx+ start 6) end-hi) (fxor (fxshl w4 16) w2) (fxor 48 rem-hi) sb)))
+           (huff-dec-burst s (fxor (fx+ start 6) end-hi) (fxor (fxshl w4 16) w2) (fxor 48 rem-hi) sb)))
         ((fx>= in-len 4)
          (let ((w4 (bytes-u32be-at s start)))
            (if (fx= in-len 5)
-             (huff-dec-burst s lut12 (fxor end end-hi) (fxor (fxshl w4 16) (fxshl (byte s (fx+ start 4)) 8)) (fxor 40 rem-hi) sb)
-             (huff-dec-burst s lut12 (fxor end end-hi) (fxshl w4 16) (fxor 32 rem-hi) sb))))
+             (huff-dec-burst s (fxor end end-hi) (fxor (fxshl w4 16) (fxshl (byte s (fx+ start 4)) 8)) (fxor 40 rem-hi) sb)
+             (huff-dec-burst s (fxor end end-hi) (fxshl w4 16) (fxor 32 rem-hi) sb))))
         ((fx= in-len 3)
          (let ((w3 (fxor (fxshl (bytes-u16be-at s start) 8) (byte s (fx+ start 2)))))
-           (huff-dec-burst s lut12 (fxor end end-hi) (fxshl w3 24) (fxor 24 rem-hi) sb)))
-        (t (huff-dec-burst s lut12 (fxor start end-hi) 0 rem-hi sb)))))
+           (huff-dec-burst s (fxor end end-hi) (fxshl w3 24) (fxor 24 rem-hi) sb)))
+        (t (huff-dec-burst s (fxor start end-hi) 0 rem-hi sb)))))
 
   ;; Closed-world RFC 7541 Huffman range decoder (clamps max-out to 2*in-len+8 so rem<<7 never wraps 61-bit fixnum).
   (def- huff-decode-range-inner ((s str) (start i64) (end i64) (max-out i64)) -> (? str)
