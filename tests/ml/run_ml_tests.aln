@@ -294,6 +294,8 @@
         nil (vec 'strict-tail "M60_CPU_OPT_HOT_BATCH14_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m61_cpu_opt_hot_batch15_test" "tests/ml/cpu/m61_cpu_opt_hot_batch15_test.aln"
         nil (vec 'strict-tail "M61_CPU_OPT_HOT_BATCH15_OK" "0") (ml-modes))
+      (run-modes repo-dir alien "m62_cpu_opt_hot_batch16_test" "tests/ml/cpu/m62_cpu_opt_hot_batch16_test.aln"
+        nil (vec 'strict-tail "M62_CPU_OPT_HOT_BATCH16_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m63_cpu_opt_hot_batch17_test" "tests/ml/cpu/m63_cpu_opt_hot_batch17_test.aln"
         nil (vec 'strict-tail "M63_CPU_OPT_HOT_BATCH17_OK" "0") (ml-modes)))))
 

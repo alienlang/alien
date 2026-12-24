@@ -153,6 +153,7 @@
           (cons 'err (cat "bundle contains unexpected weight key: " k))))))
 
   ;; Validates that all flat safetensors keys use valid sparse./dense. prefixes.
+  ;; @opt-hot
   (def check-key-prefixes-loop ((ks (list str))) -> (pair sym any)
     (if (null ks)
       (cons 'ok t)
@@ -167,21 +168,10 @@
   (def- read-u64-le-bounded ((bs str)) -> (pair sym any)
     (if (fx< (len bs) 8)
       (cons 'err "safetensors: truncated 8-byte header length")
-      (let* ((b0 (byte bs 0))
-             (b1 (byte bs 1))
-             (b2 (byte bs 2))
-             (b3 (byte bs 3))
-             (b4 (byte bs 4))
-             (b5 (byte bs 5))
-             (b6 (byte bs 6))
-             (b7 (byte bs 7)))
-        (if (or (not (fx= b4 0)) (not (fx= b5 0)) (not (fx= b6 0)) (not (fx= b7 0)))
+      (let ((hlen (bytes-u32-at bs 0)))
+        (if (or (not (fx= (bytes-u32-at bs 4) 0)) (fx> hlen 67108864))
           (cons 'err "safetensors: header length exceeds 64 MiB limit")
-          (let ((hlen (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
-            (if (fx> hlen 67108864)
-              (cons 'err "safetensors: header length exceeds 64 MiB limit")
-              (cons 'ok hlen)))))))
-
+          (cons 'ok hlen)))))
   ;; Validates that every value inside a safetensors __metadata__ object is a string.
   (def- validate-st-metadata-loop ((ks (list str)) (m (map str any))) -> (pair sym any)
     (if (null ks)
@@ -365,6 +355,7 @@
                                      (if (null bsh) (put seen wk t) (put (put seen wk t) bk t))))))))
 
   ;; Extracts sorted unprefixed dense parameter keys ("dense_arch.0.w", etc.) from flat shape keys.
+  ;; @opt-hot
   (def- extract-dense-ks-loop ((ks (list str)) (acc (list str))) -> (list str)
     (if (null ks)
       (reverse acc)
@@ -375,7 +366,7 @@
 
   ;; Validates all flat tensor shapes against DlrmCfg without unpacking tensor values, returning (ok . dense-ks).
   (def validate-dlrm-raw-shapes-impl ((cfg rec/DlrmCfg) (shapes (map str (list i64)))) -> (pair sym any)
-    (let ((rk (check-key-prefixes-loop (map-keys shapes))))
+    (let* ((ks (map-keys shapes)) (rk (check-key-prefixes-loop ks)))
       (if (eq (car rk) 'err)
         rk
         (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
@@ -393,9 +384,9 @@
                 (let ((ro (check-mlp-shapes-loop shapes "over_arch" 0 over-in (rec/dlrmcfg-over-arch-layers cfg) (cdr rd))))
                   (if (eq (car ro) 'err)
                     ro
-                    (let ((re (check-no-extra-keys-loop (map-keys shapes) (cdr ro))))
+                    (let ((re (check-no-extra-keys-loop ks (cdr ro))))
                       (if (eq (car re) 'err) re
-                        (cons 'ok (extract-dense-ks-loop (map-keys shapes) nil)))))))))))))
+                        (cons 'ok (extract-dense-ks-loop ks nil)))))))))))))
 
   ;; Pre-validates Phase-1 safetensors specs against expected sparse/dense shapes, prior keys, and dense byte cap
   ;; before Phase-2 slices, NaN-scans, or materializes any tensor bytes in the current shard.
@@ -694,8 +685,8 @@
 
   ;; Finishes a model shape validation: no unexpected keys, then (ok . sorted dense keys without "dense.").
   (def finish-shape-check ((shapes (map str (list i64))) (seen (map str bool))) -> (pair sym any)
-    (let ((re (check-no-extra-keys-loop (map-keys shapes) seen)))
-      (if (eq (car re) 'err) re (cons 'ok (extract-dense-ks-loop (map-keys shapes) nil)))))
+    (let* ((ks (map-keys shapes)) (re (check-no-extra-keys-loop ks seen)))
+      (if (eq (car re) 'err) re (cons 'ok (extract-dense-ks-loop ks nil)))))
 
   ;; Returns the [dense ; pooled sparse] input width of an embedding ranker.
   (def emb-ranker-in-dim ((nd i64) (d i64) (names (list str))) -> i64

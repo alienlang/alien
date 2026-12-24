@@ -36,14 +36,17 @@
       (t (cons (tl-normalize-ast (car x))
                (tl-normalize-ast (cdr x))))))
 
+  ;; Counts symbol tag as list head, tail-walking each cdr so only nesting depth uses stack.
+  ;; @opt-hot
+  (def- count-tag-go ((x any) (tag sym) (acc i64)) -> i64
+    (if (pairp x)
+      (let* ((h (car x))
+             (a (cond ((eq h tag) (fx+ acc 1)) ((pairp h) (count-tag-go h tag acc)) (t acc))))
+        (count-tag-go (cdr x) tag a))
+      acc))
+
   ;; Counts occurrences of symbol tag as list head anywhere inside tree x.
-  (def count-tag-in-ast ((x any) (tag sym)) -> i64
-    (cond
-      ((not (pairp x)) 0)
-      ((eq (car x) tag)
-       (fx+ 1 (count-tag-in-ast (cdr x) tag)))
-      (t (fx+ (count-tag-in-ast (car x) tag)
-              (count-tag-in-ast (cdr x) tag)))))
+  (def- count-tag-in-ast ((x any) (tag sym)) -> i64 (count-tag-go x tag 0))
 
   ;; Returns t iff symbol s appears anywhere inside tree x.
   (def ast-contains-sym-p ((x any) (s sym)) -> bool
@@ -81,8 +84,9 @@
          (sym-adjoin-end a1 (car x))))
       (t (collect-epilogue-ops (cdr x) (collect-epilogue-ops (car x) acc)))))
 
-  ;; Counts masked load/store ops (:mask keyword occurrences) inside AST x.
-  (def count-masked-ops ((x any)) -> i64
+  ;; Counts masked load/store ops (:mask keyword occurrences) inside AST x. It stays one
+  ;; self-recursive def- because a count-tag-go wrapper adds a descriptor to mask-only -Os callers.
+  (def- count-masked-ops ((x any)) -> i64
     (cond
       ((not (pairp x)) 0)
       ((eq (car x) ':mask) (fx+ 1 (count-masked-ops (cdr x))))
@@ -90,7 +94,7 @@
 
   ;; Counts total tl-load calls inside AST x.
   (def count-loads ((x any)) -> i64
-    (count-tag-in-ast x 'tl-load))
+    (count-tag-go x 'tl-load 0))
 
   ;; Looks up a keyword option value in a flat option tail list.
   (def kw-get ((xs any) (key sym) (default any)) -> any
@@ -101,6 +105,7 @@
 
   ;; Counts only the AST facts needed for family selection in a single traversal.
   ;; Flags 0..3 mark sum/max/rsqrt/exp, 4..5 count dots up to two, and 6..8 mark the M9 families.
+  ;; @opt-hot
   (def- classify-tile-flags ((x any) (flags i64)) -> i64
     (if (not (pairp x))
       flags
@@ -200,7 +205,7 @@
 
   ;; Builds the initial matcher environment with every parameter and meta name reserved.
   (def- pat-init-env ((params any) (meta-names (list sym))) -> any
-    (pat-reserve-names (append (param-names params) meta-names) (map)))
+    (pat-reserve-names meta-names (pat-reserve-names (param-names params) (map))))
 
   ;; Returns the declared type form of parameter pname, or nil when params does not declare it.
   (def- param-type-of ((params any) (pname any)) -> any

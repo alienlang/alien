@@ -102,6 +102,7 @@
         (plan-concat2-reduce (car p) rows (cdr p)))))
 
   ;; Maps parameter keys in ks to their plan input refs "p:<idx>" starting at idx.
+  ;; @opt-hot
   (def index-param-refs ((ks (list str)) (idx i64) (acc (map str str))) -> (map str str)
     (if (null ks)
       acc
@@ -143,11 +144,10 @@
         (plan-emit-mlp-loop pref-map prefix (fx+ idx 1) out-dim (cdr layers) b
                             final-relu-p (car a-res) (cdr a-res)))))
 
-  ;; Builds (ref . d) items for sparse embedding plan inputs p:1 .. p:f-cnt.
-  (def- plan-sparse-items ((i i64) (f-cnt i64) (d i64) (acc (list (pair str i64)))) -> (list (pair str i64))
-    (if (fx> i f-cnt)
-      (reverse acc)
-      (plan-sparse-items (fx+ i 1) f-cnt d (cons (cons (cat "p:" (str i)) d) acc))))
+  ;; Builds (ref . d) items for sparse inputs p:1 .. p:i, counting down onto the final list.
+  ;; @opt-hot
+  (def- plan-sparse-items ((i i64) (d i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (fx< i 1) acc (plan-sparse-items (fx- i 1) d (cons (cons (cat "p:" (str i)) d) acc))))
 
   ;; Compiles DLRM dense + interaction + over-arch into a daemon PLAN_CREATE_INLINE spec: (n-inputs out-reg op-lines).
   (def compile-dlrm-plan-spec-impl ((cfg rec/DlrmCfg) (dense-ks (list str)) (bucket-b i64)) -> (list any)
@@ -167,7 +167,7 @@
            (dn-ref (car r-dn))
            (st1 (cdr r-dn))
            ;; 2. Stack [dense_emb, sp_0..sp_{F-1}] -> combined [B, M, D] via balanced CONCAT2 tree
-           (stack-items (cons (cons dn-ref d) (plan-sparse-items 1 f-cnt d nil)))
+           (stack-items (cons (cons dn-ref d) (plan-sparse-items f-cnt d nil)))
            (r-comb (plan-concat2-reduce stack-items bucket-b st1))
            (comb-ref (car r-comb))
            (st2 (cdr r-comb))
@@ -212,7 +212,7 @@
 
   ;; Returns the optional plan ref bound to k, or "none" for an absent (optional) bias.
   (def- pref-opt ((pref-map (map str str)) (k str)) -> str
-    (if (has pref-map k) (get pref-map k) "none"))
+    (map-get-or pref-map k "none"))
 
   ;; Formats an f64 epsilon as the exact f32 hex scalar token the daemon plan parser expects.
   (def f32-hex-token ((v f64)) -> str
@@ -484,42 +484,42 @@
   ;; Jagged HSTU plan (CUDA-graph safe: TBE token lookup, causal SiLU attention, residual GEMMs)
   ;; ---------------------------------------------------------------------------
 
-  ;; Emits one line and returns (lines' . "r:<reg>").
-  (def- emit ((lines (list str)) (line str)) -> (pair (list str) str)
-    (cons (cons line lines) (cat "r:" (str (len lines)))))
+  ;; One q/k/v/u projection line of an HSTU layer.
+  (def- hstu-proj ((ws (map str str)) (p str) (k str) (x str) (lc i64) (hd i64) (dm i64)) -> str
+    (cat "GEMM_EPI none " x " " (get ws (cat p k)) " none none " (str lc) " " (str hd) " " (str dm) " 0 0"))
 
   ;; Builds the hstu_jagged plan for bucket sequences: p:0 token CSR, p:1 sequence offsets [2B + 1]. ws maps
   ;; weight names to h: refs. Output: per-token logits [B * s, 1]. Returns (out-reg . lines).
   (def hstu-jagged-plan ((ws (map str str)) (dm i64) (h i64) (d i64) (nl i64) (s i64) (bucket i64))
     -> (pair i64 (list str))
     (let* ((lc (fx* bucket s))
-           (e0 (emit nil (cat "TBE_FWD " (get ws "tbe.w") " " (get ws "tbe.row_offs") " p:0 p:0 none "
-                              (str lc) " 1 " (str dm) " 0")))
-           (r (hstu-layers ws dm h d s lc (fx* 2 bucket) 0 nl (car e0) (cdr e0)))
-           (o (emit (car r) (cat "GEMM_EPI none " (cdr r) " " (get ws "head.w") " " (get ws "head.b") " none "
-                                 (str lc) " 1 " (str dm) " 0 0"))))
-      (cons (fx- (len (car o)) 1) (reverse (car o)))))
+           (e0 (cat "TBE_FWD " (get ws "tbe.w") " " (get ws "tbe.row_offs") " p:0 p:0 none "
+                    (str lc) " 1 " (str dm) " 0"))
+           (r (hstu-layers ws dm h d s lc (fx* 2 bucket) 0 nl (list e0) "r:0"))
+           (o (cat "GEMM_EPI none " (cdr r) " " (get ws "head.w") " " (get ws "head.b") " none "
+                   (str lc) " 1 " (str dm) " 0 0")))
+      (cons (fx+ 1 (fx* 7 (if (fx> nl 0) nl 0))) (reverse (cons o (car r))))))
 
-  ;; Emits HSTU layers [l, nl): q/k/v/u projections, HSTU_ATTN_FWD, U gating and the residual projection.
+  ;; Emits HSTU layers [l, nl) onto reversed lines; layer l owns registers 1+7l .. 7+7l.
+  ;; @opt-hot
   (def- hstu-layers ((ws (map str str)) (dm i64) (h i64) (d i64) (s i64) (lc i64) (nseq i64) (l i64) (nl i64)
                      (lines (list str)) (x str)) -> (pair (list str) str)
     (if (fx>= l nl)
       (cons lines x)
-      (let* ((hd (fx* h d))
-             (p (cat "hstu." (str l) "."))
-             (proj (lambda ((ls (list str)) (k str)) -> (pair (list str) str)
-                     (emit ls (cat "GEMM_EPI none " x " " (get ws (cat p k)) " none none " (str lc) " " (str hd) " "
-                                   (str dm) " 0 0"))))
-             (q (proj lines "wq"))
-             (k (proj (car q) "wk"))
-             (v (proj (car k) "wv"))
-             (u (proj (car v) "wu"))
-             (a (emit (car u) (cat "HSTU_ATTN_FWD " (cdr q) " " (cdr k) " " (cdr v) " p:1 none " (str nseq) " " (str lc)
-                                   " " (str h) " " (str d) " " (str s) " 0 " (hstu-scale d) " 0 1")))
-             (g (emit (car a) (cat "EW_BINARY mul " (cdr a) " " (cdr u))))
-             (y (emit (car g) (cat "GEMM_EPI none " (cdr g) " " (get ws (cat p "wo")) " none " x " " (str lc) " "
-                                   (str dm) " " (str hd) " 0 0"))))
-        (hstu-layers ws dm h d s lc nseq (fx+ l 1) nl (car y) (cdr y)))))
+      ;; Weight lookups can reject the layer, so they all run before any register name gets formatted.
+      (let* ((hd (fx* h d)) (p (cat "hstu." (str l) "."))
+             (q (hstu-proj ws p "wq" x lc hd dm)) (k (hstu-proj ws p "wk" x lc hd dm))
+             (v (hstu-proj ws p "wv" x lc hd dm)) (u (hstu-proj ws p "wu" x lc hd dm))
+             (wo (get ws (cat p "wo"))) (n (fx+ 1 (fx* 7 l)))
+             (rq (cat "r:" (str n))) (rk (cat "r:" (str (fx+ n 1)))) (rv (cat "r:" (str (fx+ n 2))))
+             (ru (cat "r:" (str (fx+ n 3)))) (ra (cat "r:" (str (fx+ n 4)))) (rg (cat "r:" (str (fx+ n 5))))
+             (a (cat "HSTU_ATTN_FWD " rq " " rk " " rv " p:1 none " (str nseq) " " (str lc)
+                     " " (str h) " " (str d) " " (str s) " 0 " (hstu-scale d) " 0 1"))
+             (g (cat "EW_BINARY mul " ra " " ru))
+             (y (cat "GEMM_EPI none " rg " " wo " none " x " " (str lc) " " (str dm) " " (str hd) " 0 0")))
+        (hstu-layers ws dm h d s lc nseq (fx+ l 1) nl
+                     (cons y (cons g (cons a (cons u (cons v (cons k (cons q lines)))))))
+                     (cat "r:" (str (fx+ n 6)))))))
 
   ;; Exact 1 / sqrt(d) token for the supported head dims (powers of 4).
   (def- hstu-scale ((d i64)) -> str
@@ -550,9 +550,9 @@
   (def- hstu-shape-layers ((m (map str (list i64))) (dm i64) (hd i64) (l i64) (nl i64)) -> (map str (list i64))
     (if (fx>= l nl)
       m
-      (let ((p (cat "dense.hstu." (str l) ".")))
-        (hstu-shape-layers (put (put (put (put (put m (cat p "wq") (list dm hd)) (cat p "wk") (list dm hd))
-                                          (cat p "wv") (list dm hd)) (cat p "wu") (list dm hd)) (cat p "wo") (list hd dm))
+      (let ((p (cat "dense.hstu." (str l) ".")) (sh (list dm hd)))
+        (hstu-shape-layers (put (put (put (put (put m (cat p "wq") sh) (cat p "wk") sh)
+                                          (cat p "wv") sh) (cat p "wu") sh) (cat p "wo") (list hd dm))
                            dm hd (fx+ l 1) nl))))
 
   ;; Checks a shape map equals the expected one exactly (no missing, extra or mismatched tensors).

@@ -19,7 +19,8 @@
     (bin-inv-w (list f64)))
 
   ;; Merges two sorted f64-vec slices [l, m) and [m, r) into dst.
-  (def- merge-run ((src f64-vec) (dst !f64-vec) (l i64) (m i64) (r i64)
+  ;; @opt-hot
+  (def- merge-run ((src &f64-vec) (dst !f64-vec) (l i64) (m i64) (r i64)
                    (i i64) (j i64) (k i64)) -> !f64-vec
     (cond
       ((fx>= k r) dst)
@@ -35,7 +36,7 @@
            (merge-run src (f64-vec-set dst k vj) l m r i (fx+ j 1) (fx+ k 1)))))))
 
   ;; Performs one bottom-up merge pass of run width across [0, n).
-  (def- merge-pass ((src f64-vec) (dst !f64-vec) (n i64) (width i64) (l i64)) -> !f64-vec
+  (def- merge-pass ((src &f64-vec) (dst !f64-vec) (n i64) (width i64) (l i64)) -> !f64-vec
     (if (fx>= l n)
       dst
       (let* ((m0 (fx+ l width))
@@ -45,17 +46,14 @@
              ((d1 !f64-vec) (merge-run src dst l m r l m l)))
         (merge-pass src d1 n width r))))
 
-  ;; Sorts an f64-vec of length n in ascending order via deterministic bottom-up merge sort.
-  (def- sort-f64-loop ((a f64-vec) (n i64) (width i64)) -> f64-vec
-    (if (fx>= width n)
-      a
-      (let* (((b0 !f64-vec) (f64-vec-make n 0.0))
-             (b1 (merge-pass a b0 n width 0)))
-        (sort-f64-loop b1 n (fx+ width width)))))
+  ;; Bottom-up merge sort ping-ponging a and b, so its O(log n) passes allocate no fresh column.
+  (def- sort-f64-loop ((a !f64-vec) (b !f64-vec) (n i64) (width i64)) -> f64-vec
+    (if (fx>= width n) a (sort-f64-loop (merge-pass a b n width 0) a n (fx+ width width))))
 
   ;; Extracts column col into out while validating every entry is finite and within f32-safe range.
+  ;; @opt-hot
   (def- extract-col-loop ((x f64-vec) (out !f64-vec) (idx i64) (d-in i64)
-                          (row i64) (n-rows i64)) -> f64-vec
+                          (row i64) (n-rows i64)) -> !f64-vec
     (if (fx>= row n-rows)
       out
       (let ((v (f64-vec-ref x idx)))
@@ -74,13 +72,6 @@
         (if (and has-prev (not (f64> (f64- val prev) eps)))
           (collect-quantiles sv n (fx+ k 1) n-bins prev has-prev eps acc)
           (collect-quantiles sv n (fx+ k 1) n-bins val t eps (cons val acc))))))
-
-  ;; True when a >= 0, b >= 0, and a * b fits in signed 61-bit i64 fixnum without wraparound.
-  (def- mul-ok-i64 ((a i64) (b i64)) -> bool
-    (and (fx>= a 0) (fx>= b 0)
-         (or (and (fx<= a 1073741823) (fx<= b 1073741823))
-             (fx= a 0)
-             (fx<= b (fx/ 1152921504606846975 a)))))
 
   ;; Converts adjacent quantile edges for col into reversed (cols, los, inv-widths) accumulators.
   (def- append-bins-loop ((col i64) (es (list f64))
@@ -103,11 +94,12 @@
     (if (fx>= col d-in)
       (values (reverse cols) (reverse los) (reverse iws))
       (let* (((c0 !f64-vec) (f64-vec-make n-rows 0.0))
-             (cv (extract-col-loop x c0 col d-in 0 n-rows))
-             (sv (sort-f64-loop cv n-rows 1))
+             ((cv !f64-vec) (extract-col-loop x c0 col d-in 0 n-rows))
+             ((b0 !f64-vec) (f64-vec-make n-rows 0.0))
+             (sv (sort-f64-loop cv b0 n-rows 1))
              (edges (collect-quantiles sv n-rows 0 n-bins 0.0 nil eps nil)))
         ;; Skip constant or binary columns (< 3 distinct quantile edges).
-        (if (fx< (length edges) 3)
+        (if (null (cddr edges))
           (fit-ple-cols-loop x n-rows d-in n-bins eps (fx+ col 1) cols los iws)
           (bind ((cols2 (list i64)) (los2 (list f64)) (iws2 (list f64)))
                 (append-bins-loop col edges cols los iws)
@@ -122,7 +114,8 @@
       (cond
         ((or (fx<= n-rows 1) (fx<= d-in 0))
          (error "ple-fit-quantiles: n-rows must be >= 2 and d-in >= 1"))
-        ((or (fx< n-bins 2) (not (mul-ok-i64 n-bins (fx- n-rows 1))))
+        ;; n-rows >= 2 above and the first test gives n-bins >= 2, so one division bounds their product.
+        ((or (fx< n-bins 2) (fx> (fx- n-rows 1) (fx/ 1152921504606846975 n-bins)))
          (error "ple-fit-quantiles: n-bins must be >= 2 without index overflow"))
         ((or (not (f64= (f64- eps eps) 0.0)) (f64< eps 0.0))
          (error "ple-fit-quantiles: eps must be finite and non-negative"))
