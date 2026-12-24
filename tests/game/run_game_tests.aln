@@ -118,12 +118,13 @@
            (r6 (run-aln-script alien-run "tests/game/test_games_agmp_auditor.aln"))
            (r7 (run-aln-script alien-run "tests/game/test_games_wasm_e2e.aln"))
            (r15 (run-aln-script alien-run "tests/game/test_games_v10_wasm_simd.aln"))
+           (r16 (run-aln-script alien-run "tests/game/game_lean_mutants_test.aln"))
            (ok-skip-chk (and (has-skip-marker? "" "[SKIP] stderr-only notice")
                              (has-skip-marker? "[PASS] ok\n[SKIP] line2" "")
                              (not (has-skip-marker? "[PASS] mentions [SKIP] inline" ""))))
-           (any-skip (or (cdr r5) (cdr r6) (cdr r7) (cdr r15))))
+           (any-skip (or (cdr r5) (cdr r6) (cdr r7) (cdr r15) (cdr r16))))
       (if (and ok1 ok2 ok3 ok3b ok3c ok3d ok3e ok3f ok3g ok3h ok3i ok3j ok3k ok3l ok3m ok4 ok-skip-chk
-               (car r5) (car r6) (car r7) (car r15))
+               (car r5) (car r6) (car r7) (car r15) (car r16))
         (progn (print (if any-skip "[PASS-WITH-SKIPS] test-game: AlienGames suites green (optional runtime skipped)"
                         "[PASS] test-game: all AlienGames suites green")) 0)
         1))))

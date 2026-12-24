@@ -1,0 +1,94 @@
+;;; tests/touch_kit/touch_kit_lean_mutants_suite.aln -- Reviewed live semantic mutants of the two production modules behind TouchKitExtracted.
+;;; Run through touch_kit_lean_mutants_test.aln. Each script receives `h : TargetClaim`, the statement frozen in
+;;; bench/verify/touch_kit/TouchKitExtractedContract.txt, over definitions regenerated from the edited production source.
+
+(import lean_mutant_harness :as lm)
+
+;; Parser mutants: a rejected leading zero and an identifier one past the public maximum.
+(def- cases-nav () -> (list lm/Case)
+  (let ((kernel "lib/touch_kit/kernel.aln") (ids "lib/touch/proto_ids.aln") (nav6 "tk_nav_6_deep_link_pos_id_no_overflow"))
+    (list
+      (lm/make-Case "m01_deep_link_admit_leading_zero" kernel nav6 "touch_kit_kernel_deep_link_parse_pos_id"
+        "(if (or (fx< n 1) (fx> n 18) (fx= (byte s 0) 48)) -1 (dl-parse-loop s 0 n 0))"
+        "(if (or (fx< n 1) (fx> n 18) (fx= (byte s 0) 47)) -1 (dl-parse-loop s 0 n 0))" nil
+        "exact absurd ((h [48, 49] 19 (by fx) (by decide)).2.2 (Or.inr (Or.inr rfl))) (by decide)")
+      (lm/make-Case "m02_proto_i_mob_max_overflow" ids nav6 "touch_proto_ids_am_i_mob_max"
+        "(def AM-I-MOB-MAX () -> i64 288230376151711743)" "(def AM-I-MOB-MAX () -> i64 288230376151711744)"
+        (list "dl_parse_loop_safe")
+        (cat "cases (h [52] 19 (by fx) (by decide)).2.1 0 28823037615171174 (by decide) (by decide) (by decide) (by decide)\n"
+             "    (by decide) with\n"
+             "  | intro r hr =>\n"
+             "    have e : touch_kit_kernel_dl_parse_loop 19 (AVal.str [52]) (AVal.int 0) (AVal.int 1)\n"
+             "        (AVal.int 28823037615171174) = AVal.int 288230376151711744 := by decide\n"
+             "    have hv : AVal.int 288230376151711744 = AVal.int r := e.symm.trans hr.1\n"
+             "    injection hv with hv\n"
+             "    have hb := hr.2.1\n"
+             "    omega"))
+      (lm/make-Case "m03_proto_max_present_depth" ids "tk_nav_1_depth_bounded" "touch_proto_ids_am_max_present_depth_typed"
+        "(def AM-MAX-PRESENT-DEPTH () -> i64 8)" "(def AM-MAX-PRESENT-DEPTH () -> i64 9)" nil "refute_by h 8 0 1 1 false ..")
+      (lm/make-Case "m04_proto_pres_nav_const" ids "tk_nav_3_no_dup_and_z_order_safe" "touch_proto_ids_am_pres_nav_typed"
+        "(def AM-PRES-NAV () -> i64 1)" "(def AM-PRES-NAV () -> i64 4)" nil "refute_by h 0 0 1 false ..")
+      (lm/make-Case "m06_present_id_admit_zero" kernel "tk_nav_2_screen_id_u32_valid" "touch_kit_kernel_present_id_valid_p_typed"
+        "(def present-id-valid? ((sid i64)) -> bool (and (fx>= sid 1) (fx<= sid 4294967295)))"
+        "(def present-id-valid? ((sid i64)) -> bool (and (fx>= sid 0) (fx<= sid 4294967295)))" nil "refute_by h 0 .."))))
+
+;; Control, capability and collapsing-header mutants.
+(def- cases-ctrl () -> (list lm/Case)
+  (let ((kernel "lib/touch_kit/kernel.aln") (ids "lib/touch/proto_ids.aln"))
+    (list
+      (lm/make-Case "m05_proto_q4_coord_max" ids "tk_ctrl_1_slider_bounds_and_endpoints" "touch_proto_ids_am_q4_coord_max_typed"
+        "(def AM-Q4-COORD-MAX () -> i64 536870911)" "(def AM-Q4-COORD-MAX () -> i64 536870910)"
+        (list "slider_snap_clean")
+        "refute_by h 536870911 0 536870911 1 ..")
+      (lm/make-Case "m07_kit_cap_or_instead_of_and" kernel "tk_cap_1_zero_denies_required" "touch_kit_kernel_kit_cap_allowed_p_typed"
+        "(and (fx= (fxand am-mask req-am) req-am) (fx= (fxand kit-mask req-kit) req-kit))"
+        "(or (fx= (fxand am-mask req-am) req-am) (fx= (fxand kit-mask req-kit) req-kit))" nil "refute_by h 0 1 1 1 ..")
+      (lm/make-Case "m08_grid_row_count_floor_bug" kernel "tk_ctrl_4_grid_row_count_exact" "touch_kit_kernel_grid_row_count_typed"
+        "(fx/ (fx+ total-items (fx- cols 1)) cols)" "(fx/ total-items cols)" (list "grid_cases") "refute_by h 5 3 ..")
+      (lm/make-Case "m09_page_consume_keep_active" kernel "tk_ctrl_5_pagination_one_shot_consumption"
+        "touch_kit_kernel_page_consume_terminal_typed"
+        "(make-pageconsumeresult t nil) (make-pageconsumeresult nil req-active)"
+        "(make-pageconsumeresult t t) (make-pageconsumeresult nil req-active)" nil "refute_by h true 1 2 1 2 ..")
+      (lm/make-Case "m10_collapse_expand_nonzero" kernel "tk_scroll_3_bounds_preserved" "touch_kit_kernel_collapse_expand_explicit"
+        "(def collapse-expand-explicit ((st CollapseState)) -> CollapseState\n    (cs-with st 0 (collapsestate-feed-scroll-q4 st)))"
+        "(def collapse-expand-explicit ((st CollapseState)) -> CollapseState\n    (cs-with st 1 (collapsestate-feed-scroll-q4 st)))"
+        (list "collapse_expand_explicit_eq")
+        (cat "have hc := (h 100 40 30 0 1000 0 0 0 0 0 0 0 false (by unfold validCollapseFields inFix61; decide)\n"
+             "    (by fx) (by fx) (by fx) (by fx) (by fx) (by fx) (by fx)).2.2.2.1\n"
+             "  exact absurd hc (by decide)")))))
+
+;; Reviewed coverage: both production modules and the definitions probed in them.
+(def- inventory () -> (list lm/Slot)
+  (list
+    (lm/make-Slot "lib/touch/proto_ids.aln"
+      (list "touch_proto_ids_am_i_mob_max" "touch_proto_ids_am_max_present_depth_typed" "touch_proto_ids_am_pres_nav_typed"
+            "touch_proto_ids_am_q4_coord_max_typed"))
+    (lm/make-Slot "lib/touch_kit/kernel.aln"
+      (list "touch_kit_kernel_deep_link_parse_pos_id" "touch_kit_kernel_present_id_valid_p_typed"
+            "touch_kit_kernel_kit_cap_allowed_p_typed" "touch_kit_kernel_grid_row_count_typed"
+            "touch_kit_kernel_page_consume_terminal_typed" "touch_kit_kernel_collapse_expand_explicit"))))
+
+;; Adding zero to the screen id changes the extraction but not the claim; m06's counterexample must not refute it.
+(def- refactor () -> lm/Control
+  (lm/make-Control
+    (lm/make-Case "refactor_present_id_add_zero" "lib/touch_kit/kernel.aln" "tk_nav_2_screen_id_u32_valid"
+      "touch_kit_kernel_present_id_valid_p_typed"
+      "(def present-id-valid? ((sid i64)) -> bool (and (fx>= sid 1) (fx<= sid 4294967295)))"
+      "(def present-id-valid? ((sid i64)) -> bool (and (fx>= (fx+ sid 0) 1) (fx<= sid 4294967295)))" nil "refute_by h 0 ..")
+    (cat "intro _ n hn\n"
+         "  have ht : touch_kit_kernel_present_id_valid_p_typed n = (decide (n >= 1) && decide (n <= 4294967295)) := by\n"
+         "    simp only [touch_kit_kernel_present_id_valid_p_typed, fix_add_zero hn, fix_wrap hn,\n"
+         "      show aFxWrap 1 = 1 from rfl, show aFxWrap 4294967295 = 4294967295 from rfl]\n"
+         "  refine And.intro (by rw [ht]; simp) ?_\n"
+         "  rw [ht]\n"
+         "  simp only [touch_kit_kernel_present_id_valid_p, alien_in61_of_bounds hn, aFxAdd, aFxGe, aFxLe, fix_add_zero hn,\n"
+         "    alien_isFix_of_bounds hn, show aIsFix 0 = true from rfl, show aIsFix 1 = true from rfl,\n"
+         "    show aIsFix 4294967295 = true from rfl, Bool.and_self, reduceIte, aGuard, aTruth_aBool]\n"
+         "  by_cases h : n >= 1 <;> simp [h]")))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (lm/run-suite
+    (lm/make-Suite "TOUCH_KIT" "touch_kit" "TouchKitExtracted" "TouchKitExtractedProof" "TouchKitExtractedContract.txt"
+                   "--touch-kit-extract" "[AValModel]" 2 10 (inventory) (append (cases-nav) (cases-ctrl)) (refactor))
+    (cdr (sys-argv))))

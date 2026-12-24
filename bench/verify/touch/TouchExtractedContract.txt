@@ -241,7 +241,10 @@ theorem t29_varlist_clamp_height_and_lv2_len_bounds (h v : Int) (hv : inFix61 v)
     (16 <= touch_layout_v2_varlist_clamp_height_typed h /\
      touch_layout_v2_varlist_clamp_height_typed h <= 65536 /\
      touch_layout_v2_varlist_clamp_height_typed (touch_layout_v2_varlist_clamp_height_typed h) =
-       touch_layout_v2_varlist_clamp_height_typed h) /\
+       touch_layout_v2_varlist_clamp_height_typed h /\
+     (16 <= h /\ h <= 65536 -> touch_layout_v2_varlist_clamp_height_typed h = h) /\
+     (h < 16 -> touch_layout_v2_varlist_clamp_height_typed h = 16) /\
+     (h > 65536 -> touch_layout_v2_varlist_clamp_height_typed h = 65536)) /\
     (0 <= touch_layout_v2_lv2_len_typed v /\
      touch_layout_v2_lv2_len_typed v <= 536870911 /\
      (0 <= v /\ v <= 536870911 -> touch_layout_v2_lv2_len_typed v = v) /\
@@ -251,6 +254,8 @@ theorem t29_varlist_clamp_height_and_lv2_len_bounds (h v : Int) (hv : inFix61 v)
 theorem t30_layout_mirror_rtl_x_involutive (cw x w : Int)
     (hcw : inFix61 cw) (hx : inFix61 x) (hw : inFix61 w)
     (hm : inFix61 ((cw - x) - w)) :
+    touch_layout_v2_layout_mirror_rtl_x_typed cw x w = (cw - x) - w /\
+    touch_layout_v2_layout_mirror_rtl_x (AVal.int cw) (AVal.int x) (AVal.int w) = AVal.int ((cw - x) - w) /\
     touch_layout_v2_layout_mirror_rtl_x_typed cw
       (touch_layout_v2_layout_mirror_rtl_x_typed cw x w) w = x /\
     (0 <= x /\ x + w <= cw ->

@@ -722,20 +722,30 @@ private theorem lv2Mask {v : Int} (hv : inFix61 v) : aFxAndInt v (-536870912) = 
   simp only [aFxWrap, aFxModVal, aFxHalf, Int.ofNat_eq_natCast, em]
   split <;> omega
 
-/-- T29: `varlist-clamp-height` bounds every height into `[16, 65536]` and is idempotent; `lv2-len`
+/-- T29: `varlist-clamp-height` acts as the exact `[16, 65536]` clamp and is idempotent; `lv2-len`
     acts as the exact identity on `[0, 536870911]` and clamps out-of-range `inFix61` inputs to `0` / `536870911`. -/
 theorem t29_varlist_clamp_height_and_lv2_len_bounds (h v : Int) (hv : inFix61 v) :
     (16 <= touch_layout_v2_varlist_clamp_height_typed h /\
      touch_layout_v2_varlist_clamp_height_typed h <= 65536 /\
      touch_layout_v2_varlist_clamp_height_typed (touch_layout_v2_varlist_clamp_height_typed h) =
-       touch_layout_v2_varlist_clamp_height_typed h) /\
+       touch_layout_v2_varlist_clamp_height_typed h /\
+     (16 <= h /\ h <= 65536 -> touch_layout_v2_varlist_clamp_height_typed h = h) /\
+     (h < 16 -> touch_layout_v2_varlist_clamp_height_typed h = 16) /\
+     (h > 65536 -> touch_layout_v2_varlist_clamp_height_typed h = 65536)) /\
     (0 <= touch_layout_v2_lv2_len_typed v /\
      touch_layout_v2_lv2_len_typed v <= 536870911 /\
      (0 <= v /\ v <= 536870911 -> touch_layout_v2_lv2_len_typed v = v) /\
      (v < 0 -> touch_layout_v2_lv2_len_typed v = 0) /\
      (v > 536870911 -> touch_layout_v2_lv2_len_typed v = 536870911)) := by
-  refine And.intro (by simp only [touch_layout_v2_varlist_clamp_height_typed, touch_proto_ids_am_lazy_item_h_min_typed,
-    touch_proto_ids_am_lazy_item_h_max_typed]; exact t16_clamp_i64_bounds_and_idempotent h 16 65536 (by omega)) ?_
+  refine And.intro ?_ ?_
+  . have h1 := t16_clamp_i64_bounds_and_idempotent h 16 65536 (by omega)
+    simp only [touch_layout_v2_varlist_clamp_height_typed, touch_proto_ids_am_lazy_item_h_min_typed,
+      touch_proto_ids_am_lazy_item_h_max_typed]
+    refine And.intro h1.1 (And.intro h1.2.1 (And.intro h1.2.2 ?_))
+    simp only [touch_proto_ids_am_clamp_i64_typed]
+    refine And.intro (fun hr => by split <;> (try split) <;> omega)
+      (And.intro (fun hl => by split <;> (try split) <;> omega)
+        (fun hg => by split <;> (try split) <;> omega))
   have hm := lv2Mask hv
   have hc := t16_clamp_i64_bounds_and_idempotent v 0 536870911 (by omega)
   simp only [touch_layout_v2_lv2_len_typed, touch_proto_ids_am_q4_coord_max_typed]
@@ -751,11 +761,13 @@ private theorem subsub {a b c : Int} (ha : inFix61 a) (hb : inFix61 b) (hc : inF
   unfold inFix61 aFxHalf at ha hb hc hm; simp only [aFxWrap, aFxModVal, aFxHalf, em]
   split <;> split <;> omega
 
-/-- T30: `layout-mirror-rtl-x` is an exact involution preserving `[0, cw - w]` containment on both
-    `_typed` and shipped `AVal` entrypoints under `inFix61`. -/
+/-- T30: `layout-mirror-rtl-x` computes exact mirrored coordinates `(cw - x) - w`, is an exact involution,
+    and preserves `[0, cw - w]` containment on both `_typed` and shipped `AVal` entrypoints under `inFix61`. -/
 theorem t30_layout_mirror_rtl_x_involutive (cw x w : Int)
     (hcw : inFix61 cw) (hx : inFix61 x) (hw : inFix61 w)
     (hm : inFix61 ((cw - x) - w)) :
+    touch_layout_v2_layout_mirror_rtl_x_typed cw x w = (cw - x) - w /\
+    touch_layout_v2_layout_mirror_rtl_x (AVal.int cw) (AVal.int x) (AVal.int w) = AVal.int ((cw - x) - w) /\
     touch_layout_v2_layout_mirror_rtl_x_typed cw
       (touch_layout_v2_layout_mirror_rtl_x_typed cw x w) w = x /\
     (0 <= x /\ x + w <= cw ->
@@ -772,8 +784,10 @@ theorem t30_layout_mirror_rtl_x_involutive (cw x w : Int)
     have s3 : inFix61 (aFxSubInt cw u) := w61 _; have s4 : inFix61 (aFxSubInt (aFxSubInt cw u) w) := w61 _
     unfold touch_layout_v2_layout_mirror_rtl_x
     simp only [in61 hcw, in61 hu, in61 hw, alien_aGuard_true, (fxBin hcw hu).2.2.2.2, (fxBin s3 hw).2.2.2.2, ret61 s4]
-  refine And.intro (by simp only [touch_layout_v2_layout_mirror_rtl_x_typed, s1, s2])
-    (And.intro (by simp only [touch_layout_v2_layout_mirror_rtl_x_typed, s1]; omega) ?_)
+  refine And.intro (by simp only [touch_layout_v2_layout_mirror_rtl_x_typed, s1])
+    (And.intro (by rw [step x hx hm, s1])
+      (And.intro (by simp only [touch_layout_v2_layout_mirror_rtl_x_typed, s1, s2])
+        (And.intro (by simp only [touch_layout_v2_layout_mirror_rtl_x_typed, s1]; omega) ?_)))
   rw [step x hx hm, s1, step _ hm (by rw [show cw - (cw - x - w) - w = x by omega]; exact hx), s2]
 
 -- ===========================================================================

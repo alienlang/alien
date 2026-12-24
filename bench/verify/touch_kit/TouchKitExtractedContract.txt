@@ -225,7 +225,9 @@ theorem tk_nav_6_deep_link_pos_id_no_overflow (s : List UInt8) (fuel : Nat)
         touch_kit_kernel_dl_parse_loop fuel (AVal.str s) (AVal.int i) (AVal.int (Int.ofNat s.length)) (AVal.int acc) =
           AVal.int r /\
         (r = -1 \/ (1 <= r /\ r <= 288230376151711743)) /\
-        inIMob r)
+        inIMob r) /\
+    (s.length = 0 \/ s.length > 18 \/ s.head? = some (48 : UInt8) ->
+      touch_kit_kernel_deep_link_parse_pos_id fuel (AVal.str s) = AVal.int (-1))
 
 theorem tk_cap_1_zero_denies_required (am kit ram rkit : Int)
     (ham : 0 <= am /\ am < aFxHalf) (hkit : 0 <= kit /\ kit < aFxHalf)
