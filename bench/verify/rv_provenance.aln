@@ -2350,8 +2350,26 @@
            (_mk5 (write-file (sh/path-join tmp "Makefile")
                    (cat hdr "verify-ok:\n\t@set -eu; LEAN_BIN=\"\"; [ -n \"$$LEAN_BIN\" ] || LEAN_BIN=\"$$(command -v lean || true)\"; [ -n \"$$LEAN_BIN\" ] || { echo err >&2; exit 1; }; LEAN_BIN=\"\"; \"$$LEAN_BIN\" bench/verify/demo/r3_lean_check.lean\n")))
            (f12 (fx+ f11 (assert-st "r5 negative: destructive LEAN_BIN=\"\" after state 3 invalidates subsequent $$LEAN_BIN"
-                           (check-provenance-file tmp "bench/verify/demo/R3LeanPostPath.lean") nil))))
-      f12))
+                           (check-provenance-file tmp "bench/verify/demo/R3LeanPostPath.lean") nil)))
+           (mt-def (cat "MUTANT_SUITES := asn1 gzip\n"
+                        "MUTANT_SUITE_TARGETS := $(addprefix test-,$(addsuffix -mutants,$(MUTANT_SUITES)))\n"
+                        ".PHONY: $(MUTANT_SUITE_TARGETS)\n"
+                        "$(MUTANT_SUITE_TARGETS): test-%-mutants: build/alien\n\t@true\n"))
+           (f13 (fx+ f12 (assert-r14-mk tmp "mutant-targets positive: static MUTANT_SUITES + MUTANT_SUITE_TARGETS accepted"
+                           (cat hdr mt-def rec) t)))
+           (f14 (fx+ f13 (assert-r14-mk tmp "mutant-targets negative: verify in MUTANT_SUITES rejected"
+                           (cat hdr "MUTANT_SUITES := verify_foo\nMUTANT_SUITE_TARGETS := $(addprefix test-,$(addsuffix -mutants,$(MUTANT_SUITES)))\n" rec) nil)))
+           (f15 (fx+ f14 (assert-r14-mk tmp "mutant-targets negative: non-slug ../evil in MUTANT_SUITES rejected"
+                           (cat hdr "MUTANT_SUITES := ../evil\nMUTANT_SUITE_TARGETS := $(addprefix test-,$(addsuffix -mutants,$(MUTANT_SUITES)))\n" rec) nil)))
+           (f16 (fx+ f15 (assert-r14-mk tmp "mutant-targets negative: altered MUTANT_SUITE_TARGETS prefix rejected"
+                           (cat hdr "MUTANT_SUITES := asn1\nMUTANT_SUITE_TARGETS := $(addprefix verify-,$(addsuffix -mutants,$(MUTANT_SUITES)))\n" rec) nil)))
+           (f17 (fx+ f16 (assert-r14-mk tmp "mutant-targets negative: non-bare $(MUTANT_SUITE_TARGETS)/x target rejected"
+                           (cat hdr "MUTANT_SUITES := asn1\nMUTANT_SUITE_TARGETS := $(addprefix test-,$(addsuffix -mutants,$(MUTANT_SUITES)))\n$(MUTANT_SUITE_TARGETS)/x:\n\t@true\n" rec) nil)))
+           (f18 (fx+ f17 (assert-r14-mk tmp "mutant-targets negative: conditional MUTANT_SUITES rejected"
+                           (cat hdr "ifdef FOO\nMUTANT_SUITES := asn1\nendif\n" rec) nil)))
+           (f19 (fx+ f18 (assert-r14-mk tmp "mutant-targets negative: MUTANT_SUITE_TARGETS eager before MUTANT_SUITES rejected"
+                           (cat hdr "MUTANT_SUITE_TARGETS := $(addprefix test-,$(addsuffix -mutants,$(MUTANT_SUITES)))\nMUTANT_SUITES := asn1\n" rec) nil))))
+      f19))
 
   ;; Run positive and negative provenance-check unit tests in an isolated temp directory.
   (def run-provenance-selftest ((root str)) -> i64 (!io !fs !exec)
@@ -2498,5 +2516,5 @@
                (f25 (fx+ f24 (run-provenance-selftest-r10 root tmp d)))
                (_rm (sh/rm-rf tmp)))
           (if (fx= f25 0)
-            (progn (print "[PASS] provenance-selftest: 213/213 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 220/220 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str f25) " failure(s)")) 1)))))))

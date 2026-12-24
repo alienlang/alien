@@ -235,7 +235,8 @@
            (equal name "ML_GEN_PTX_NAMES") (equal name "ML_GEN_PTX_HEADERS") (equal name "ML_GEN_PTX_STAMP")
            (equal name "ML_GEN_SPIRV_HEADER") (equal name "ML_GEN_MSL_HEADER") (ml-leaf-obj-var-p name)
            (equal name "ML_HSOC_PTX_C") (equal name "ML_PTXZ_STAMP")
-           (equal name "ML_RECSYS_LEAF_TOOL_STAMP") (equal name "ML_RT_PACK_MODE"))
+           (equal name "ML_RECSYS_LEAF_TOOL_STAMP") (equal name "ML_RT_PACK_MODE")
+           (equal name "MUTANT_SUITES") (equal name "MUTANT_SUITE_TARGETS"))
        'ml-target-path)
       (t 'none)))
 
@@ -252,6 +253,26 @@
         (if (and (safe-fname-p tk) (not (s/starts-with tk ".")))
           (all-safe-fnames-p (cdr toks))
           nil))))
+
+  ;; True iff s[i..n) consists solely of lowercase ASCII letters, digits, or `_` (`[a-z0-9_]+`).
+  (def- lower-ident-rest-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
+          (lower-ident-rest-p s (fx+ i 1) n)
+          nil))))
+
+  ;; True iff s is a strict lowercase mutant suite slug `[a-z0-9_]+` that never contains `verify`.
+  (def- mutant-suite-name-p ((s str)) -> bool
+    (and (fx> (len s) 0) (lower-ident-rest-p s 0 (len s)) (not (s/contains s "verify"))))
+
+  ;; True iff every whitespace-separated token in toks is a valid mutant suite slug.
+  (def- all-mutant-suite-names-p ((toks (list str))) -> bool
+    (cond
+      ((null toks) t)
+      ((mutant-suite-name-p (car toks)) (all-mutant-suite-names-p (cdr toks)))
+      (t nil)))
 
   ;; True iff tk is a single safe static leaf-object path `$(ML_RT_BUILD)/<safe-fname>.o` (O(|tk|)).
   (def- leaf-obj-tok-safe-p ((tk str)) -> bool
@@ -279,6 +300,11 @@
          (and (pairp toks) (all-safe-fnames-p toks))))
       ((equal nm "ML_GEN_PTX_HEADERS")
        (equal clean "$(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))"))
+      ((equal nm "MUTANT_SUITES")
+       (let ((toks (s/split-ws clean)))
+         (and (pairp toks) (all-mutant-suite-names-p toks))))
+      ((equal nm "MUTANT_SUITE_TARGETS")
+       (equal clean "$(addprefix test-,$(addsuffix -mutants,$(MUTANT_SUITES)))"))
       ((equal nm "ML_RT_BUILD") (equal clean "$(ML_RT_DIR)/build"))
       ((equal nm "ML_PTXZ_DIR") (equal clean "$(ML_RT_BUILD)/ptx_z"))
       ((ml-leaf-obj-var-p nm) (leaf-obj-tok-safe-p clean))
@@ -650,18 +676,25 @@
            (i (norm-mk-target-idx tg 0 n)))
       (if (fx= i 0) tg (sub tg i n))))
 
-  ;; True iff nm is a static ML build-path target macro permitted in `$`-expanded rule targets.
+  ;; True iff nm is a static ML build-path or mutant-suite target macro permitted in `$`-expanded rule targets.
   (def- allowed-ml-target-var-p ((nm str)) -> bool
     (or (equal nm "MLM_BUILD") (equal nm "ML_RT_BUILD") (equal nm "ML_HSOC_PTX_C")
         (equal nm "ML_GEN_PTX_STAMP") (equal nm "ML_GEN_PTX_HEADERS") (equal nm "ML_GEN_SPIRV_HEADER")
         (equal nm "ML_GEN_MSL_HEADER") (ml-leaf-obj-var-p nm)
-        (equal nm "ML_PTXZ_STAMP") (equal nm "ML_RT_PACK_MODE") (equal nm "ML_RECSYS_LEAF_TOOL_STAMP")))
+        (equal nm "ML_PTXZ_STAMP") (equal nm "ML_RT_PACK_MODE") (equal nm "ML_RECSYS_LEAF_TOOL_STAMP")
+        (equal nm "MUTANT_SUITE_TARGETS")))
 
   ;; Prefix each filename in fnames with pfx and prepend normalized target to acc.
   (def- prefix-ml-targets ((pfx str) (fnames (list str)) (acc (list str))) -> (list str)
     (if (null fnames)
       acc
       (prefix-ml-targets pfx (cdr fnames) (cons (norm-mk-target (cat pfx "/" (car fnames))) acc))))
+
+  ;; Map each validated mutant suite slug to its exact `test-<suite>-mutants` target name.
+  (def- mutant-suite-targets ((suites (list str)) (acc (list str))) -> (list str)
+    (if (null suites)
+      acc
+      (mutant-suite-targets (cdr suites) (cons (norm-mk-target (cat "test-" (car suites) "-mutants")) acc))))
 
   ;; Expand a single ML target expression up to bounded depth <= 4 using recorded ml-defs; returns nil on error/unresolved `$`.
   (def- expand-ml-val ((val str) (ml-defs (map str str)) (depth i64)) -> (? (list str))
@@ -673,6 +706,10 @@
          (if (or (null b) (not (has ml-defs "ML_GEN_PTX_NAMES")))
            nil
            (reverse (prefix-ml-targets (car b) (s/split-ws (get ml-defs "ML_GEN_PTX_NAMES")) nil)))))
+      ((equal val "$(addprefix test-,$(addsuffix -mutants,$(MUTANT_SUITES)))")
+       (if (not (has ml-defs "MUTANT_SUITES"))
+         nil
+         (reverse (mutant-suite-targets (s/split-ws (get ml-defs "MUTANT_SUITES")) nil))))
       ((not (s/starts-with val "$(")) nil)
       (t
        (let ((rp (find-rparen val 2 (len val))))
@@ -716,7 +753,8 @@
           (t
            (let ((rp (find-rparen tg 2 (len tg))))
              (if (or (fx< rp 3) (not (allowed-ml-target-var-p (sub tg 2 rp)))
-                     (and (ml-leaf-obj-var-p (sub tg 2 rp)) (not (fx= (fx+ rp 1) (len tg)))))
+                     (and (or (ml-leaf-obj-var-p (sub tg 2 rp)) (equal (sub tg 2 rp) "MUTANT_SUITE_TARGETS"))
+                          (not (fx= (fx+ rp 1) (len tg)))))
                nil
                (let* ((nm (sub tg 2 rp))
                       (ex (expand-ml-val tg ml-defs 0)))
