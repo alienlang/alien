@@ -120,7 +120,7 @@
                (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))))
 
 ;; Compile and verify each target spec `(tgt extra kind minos)`; returns -1 on fail, else skip count.
-(def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str)) (lnm (? str))
+(def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (opt str) (nm (? str)) (lnm (? str))
                         (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
   (if (null xs)
     skips
@@ -128,7 +128,7 @@
            (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
            (obj (sh/path-join wd (cat "amm_core_leaf_s_" tgt ".o")))
            (hargs (if emit-h (list "--emit-header" hdr) nil))
-           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt opt "--verify-ir" "--caps" "none")
                         (append extra (append hargs (list "--file" src "--out-obj" obj)))))
            (rc (sh/exec-cmd cmd ""))
            (vr (if (fx= (at rc 0) 0)
@@ -137,8 +137,8 @@
       (if (fx< vr 0)
         (progn (print-err (cat "[FAIL] core_leaf_s_test target " tgt ":\n" (at rc 1) (at rc 2))) -1)
         (progn
-          (print (cat "[OK] core_leaf_s_test target " tgt " (" (str (len (read-file obj))) " B)"))
-          (run-target-specs alien src wd hdr nm lnm (cdr xs) nil (fx+ skips vr)))))))
+          (print (cat "[OK] core_leaf_s_test target " tgt " " opt " (" (str (len (read-file obj))) " B)"))
+          (run-target-specs alien src wd hdr opt nm lnm (cdr xs) nil (fx+ skips vr)))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
 (def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
@@ -653,6 +653,15 @@
             (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-san r-vg))))))
         (progn (print "[SKIP] core_leaf_s_test (host C11 checks): no C compiler found") 1)))))
 
+;; Audit the standalone SDK build and the exact size-optimized objects used by both mobile packagers.
+(def- check-profile ((alien str) (src str) (root str) (wd str) (opt str) (nm (? str)) (lnm (? str))
+                     (specs (list (vec any)))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((hdr (sh/path-join wd "amm_core_leaf_s_emit.h"))
+         (s1 (run-target-specs alien src wd hdr opt nm lnm specs t 0))
+         (s2 (if (fx>= s1 0) (audit-a64-disasm wd) -1))
+         (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1)))
+    (if (fx< s3 0) -1 (fx+ s1 (fx+ s2 s3)))))
+
 ;; Entry point: verify 7 targets, AArch64 disasm hygiene, C99/C11 header parity, 0 JUMP_SLOT, ASan/UBSan, Valgrind.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-root-up (sh/cwd)))
@@ -672,13 +681,11 @@
     (sh/with-temp-dir "amm-leaf-s"
       (lambda ((tmp str)) -> i64
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
-               (hdr (sh/path-join wd "amm_core_leaf_s_emit.h"))
-               (s1 (run-target-specs alien src wd hdr nm lnm specs t 0))
-               (s2 (if (fx>= s1 0) (audit-a64-disasm wd) -1))
-               (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1)))
+               (o2 (check-profile alien src root wd "-O2" nm lnm specs))
+               (os (if (fx>= o2 0) (check-profile alien src root wd "-Os" nm lnm specs) -1)))
           (cond
-            ((or (fx< s1 0) (fx< s2 0) (fx< s3 0)) 1)
-            ((fx= (fx+ s1 (fx+ s2 s3)) 0)
+            ((fx< os 0) 1)
+            ((fx= (fx+ o2 os) 0)
              (progn (print "[PASS] core_leaf_s_test (7 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind)")
                     (print "MEDIA_CORE_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] core_leaf_s_test (7 targets verified; see [SKIP] lines above)")

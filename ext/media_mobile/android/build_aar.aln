@@ -47,7 +47,7 @@
           (if (not (= (at r1 0) 0))
             (progn (print "build_aar: alien aarch64-linux-android compile failed") 1)
             (let ((rs (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android"
-                                         "--android-api" "35" "-O2" "--verify-ir"
+                                         "--android-api" "35" "-Os" "--verify-ir" "--caps" "none"
                                          "--file" "lib/media_core_leaf_s.aln" "--out-obj" s-obj) "")))
               (if (not (= (at rs 0) 0))
                 (progn (print "build_aar: alien-s leaf aarch64-linux-android compile failed") 1)
