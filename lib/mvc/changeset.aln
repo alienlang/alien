@@ -109,7 +109,9 @@
   (def- (check-length a) ((cs (core/Changeset a)) (field str) (n i64) (lo i64) (hi i64) (unit str))
       -> (core/Changeset a)
     (cond
-      ((fx< n lo) (cs-add-error cs field "length" (cat "must be at least " (str lo) unit)))
+      ((fx< n lo)
+       (cs-add-error cs field "length"
+         (if (and (fx= lo 1) (equal unit " bytes")) "must be at least 1 bytes" (cat "must be at least " (str lo) unit))))
       ((fx> n hi) (cs-add-error cs field "length" (cat "must be at most " (str hi) unit)))
       (t cs)))
 
