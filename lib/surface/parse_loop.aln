@@ -10,7 +10,7 @@
     env-new env-consts env-alias-mods env-val-decls env-all-decls env-type-defs env-enum-ctors env-wild-maps
     env-lex env-shadows env-scope-kind env-fn-meta env-loop-depth
     env-with-scope env-with-effs env-set-fn-meta env-enter-fn env-enter-loop env-bind env-bind-pat-vars
-    env-check-case-collision env-check-case-collision-folded env-lookup-loop env-lookup-local env-is-const-p env-note-use
+    env-check-case-collision env-check-case-collision-folded env-fast-bare-ident env-fast-call-head env-lookup-loop env-lookup-local env-is-const-p env-note-use
     prescan-scope finalize-loop)
 
   (import surface.lex :as lx)
@@ -419,6 +419,24 @@
                   (cat "case-folding collision: '" raw-name "' resolves to local '" binder-orig
                        "', shadowing value declaration '" outer-orig "'"))
                 t)))))))
+
+  ;; Single-call fast path for plain 'ident expressions when outside loops with empty consts and shadows maps:
+  ;; skips all 4 HAMT probes and skips sx/encode-sym-folded byte-scan (only escapes folded "nil" -> "|nil|").
+  (def env-fast-bare-ident ((e any) (fnm str) (l0 i64) (c0 i64) (c1 i64) (lead any) (trail any)) -> any
+    (if (and (fx= (vec-ref e 10) 0) (fx= (len (vec-ref e 0)) 0) (fx= (len (vec-ref e 6)) 0))
+      (let ((enc (if (and (fx= (len fnm) 3) (equal fnm "nil")) "|nil|" fnm))
+            (meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
+        (vec 'atom enc l0 c0 l0 c1 "U" fnm lead trail meta nil nil))
+      nil))
+
+  ;; Single-call fast path for plain 'ident(...) call-head atoms outside loops with empty consts and shadows maps:
+  ;; constructs the "C" atom PNode directly (zero "U" alloc, zero upgrade-call-head copy, zero byte-scan).
+  (def env-fast-call-head ((e any) (fnm str) (l0 i64) (c0 i64) (c1 i64) (trail any)) -> any
+    (if (and (fx= (vec-ref e 10) 0) (fx= (len (vec-ref e 0)) 0) (fx= (len (vec-ref e 6)) 0))
+      (let ((enc (if (and (fx= (len fnm) 3) (equal fnm "nil")) "|nil|" fnm))
+            (meta (if (null trail) 1 2097153)))
+        (vec 'atom enc l0 c0 l0 c1 "C" fnm nil trail meta nil nil))
+      nil))
 
   ;; Checks value-namespace ASCII case-folding collisions when referencing raw-name at (l0, c0).
   (def env-check-case-collision ((e any) (raw-name str) (l0 i64) (c0 i64)) -> any

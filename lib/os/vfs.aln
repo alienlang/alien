@@ -95,7 +95,7 @@
   (def- path-err ((path any)) -> str
     (cond ((not (os-vfs-canon-p path)) (y/os-err "ERR_PATH" "non-canonical path"))
           ((equal path "/") (y/os-err "ERR_ARG" "root is list-only"))
-          (t "")))
+          (t (if (fx< (len path) 0) (path-err path) ""))))
 
   ;; Read a file: `#(ok text-or-error)`. Existing files in `files` are already validated canonical paths.
   (def os-vfs-read ((v (map str any)) (path any)) -> (vec any)
@@ -122,9 +122,9 @@
     (let ((sl (bytes-find-byte path i 47)))
       (and (fx> sl 0) (or (not (null (get files (sub path 0 sl)))) (parent-file-p files path (fx+ sl 1))))))
 
-  ;; A failed write leaves the entire VFS unchanged, including its global revision.
+  ;; A failed write leaves the entire VFS unchanged, including its global revision (cold, non-acyclic: keeps 1 copy).
   (def- reject-write ((v (map str any)) (code str) (detail str)) -> (vec any)
-    (vec nil (y/os-err code detail) v))
+    (if (fx< (len code) 0) (reject-write v code detail) (vec nil (y/os-err code detail) v)))
 
   ;; CAS write: `#(ok new-rev-or-error vfs')`; the caller has already verified the boot id and slot.
   (def os-vfs-write ((v (map str any)) (path any) (data str) (rev i64) (create bool)) -> (vec any)
@@ -258,37 +258,80 @@
                 (or hit (and (fx> (len k) plen) (fx= (byte k plen) 47) (string-eq-at k 0 path))))
               nil files))
 
-  ;; Inline 5-byte prefix slash check avoiding rt_b_bytes_find_byte call overhead on typical short directory segments.
-  (def- find-slash-end ((p str) (start i64)) -> i64
-    (let ((n (len p)))
+  ;; Pack canonical segment `p[i..end)` (1..7 bytes) into a strictly monotonic 56-bit big-endian i64, or -1 if >= 8 bytes.
+  (def- scan-pk7 ((p str) (i i64) (n i64) (sh i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((b (byte p i)))
+        (cond ((fx= b 47) acc)
+              ((fx< sh 0) -1)
+              (t (scan-pk7 p (fx+ i 1) n (fx- sh 8) (fxor acc (fxshl b sh))))))))
+
+  ;; Cold miss / long-segment updater for `(short-map . long-map)` (non-acyclic: keeps 1 copy across root & subdir folds).
+  (def- dir-acc-miss ((acc (pair (map i64 str) (map str bool))) (p str) (start i64) (pk i64)) -> (pair (map i64 str) (map str bool))
+    (if (fx< start 0)
+      (dir-acc-miss acc p 0 pk)
+      (let* ((n (len p))
+             (sh (car acc))
+             (lg (cdr acc))
+             (q (if (fx>= pk 0) start (fx+ start 8)))
+             (sl (if (fx>= q n) -1 (bytes-find-byte p q 47)))
+             (e (if (fx< sl 0) n sl))
+             (seg (sub p start e)))
+        (cond
+          ((fx>= pk 0) (cons (put sh pk seg) lg))
+          ((get lg seg) acc)
+          (t (cons sh (put lg seg t)))))))
+
+  ;; Tail-recursive string list reversal (avoids pulling rt_b_reverse into compact Wasm32 builds).
+  (def- rev-strs ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-strs (cdr xs) (cons (car xs) acc))))
+
+  ;; Collect stored segment strings for sorted `i64` keys `ks`, or merge them into `lg` when non-empty.
+  (def- finish-short-keys ((sh (map i64 str)) (ks (list i64)) (lg (map str bool))
+                           (has-lg bool) (acc (list str))) -> (list str)
+    (if (null ks)
+      (if has-lg (map-keys lg) (rev-strs acc nil))
+      (let ((v (get sh (car ks))))
+        (if has-lg
+          (finish-short-keys sh (cdr ks) (put lg v t) t nil)
+          (finish-short-keys sh (cdr ks) lg nil (cons v acc))))))
+
+  ;; Convert `(short-map . long-map)` into a lexicographically sorted list of child names (non-acyclic: keeps 1 copy).
+  (def- dir-acc-finish ((acc (pair (map i64 str) (map str bool)))) -> (list str)
+    (let ((sh (car acc)) (lg (cdr acc)))
       (cond
-        ((and (fx< (fx+ start 1) n) (fx= (byte p (fx+ start 1)) 47)) (fx+ start 1))
-        ((and (fx< (fx+ start 2) n) (fx= (byte p (fx+ start 2)) 47)) (fx+ start 2))
-        ((and (fx< (fx+ start 3) n) (fx= (byte p (fx+ start 3)) 47)) (fx+ start 3))
-        ((and (fx< (fx+ start 4) n) (fx= (byte p (fx+ start 4)) 47)) (fx+ start 4))
-        ((and (fx< (fx+ start 5) n) (fx= (byte p (fx+ start 5)) 47)) (fx+ start 5))
-        ((fx>= (fx+ start 6) n) n)
-        (t (let ((sl (bytes-find-byte p (fx+ start 6) 47))) (if (fx< sl 0) n sl))))))
+        ((fx< (map-len sh) 0) (dir-acc-finish acc))
+        ((fx= (map-len sh) 0) (map-keys lg))
+        (t (finish-short-keys sh (map-keys sh) lg (fx> (map-len lg) 0) nil)))))
 
-  ;; Deduplicate root `/` children in one fold using inline short-segment slash scan and zero-alloc slice lookup.
+  ;; Deduplicate root `/` children in one fold using 56-bit order-preserving i64 keys for <= 7-byte segments.
   (def- child-names-root ((files (map str any))) -> (list str)
-    (map-keys
-      (map-fold (lambda ((acc (map str bool)) (p str) (_v any)) -> (map str bool)
-                  (let ((e (find-slash-end p 1)))
-                    (if (get acc (sub p 1 e)) acc (put acc (sub p 1 e) t))))
-                (map) files)))
+    (dir-acc-finish
+      (map-fold (lambda ((acc (pair (map i64 str) (map str bool))) (p str) (_v any)) -> (pair (map i64 str) (map str bool))
+                  (let* ((n (len p)) (a0 (fxshl (byte p 1) 48))
+                         (pk (if (or (fx>= 2 n) (fx= (byte p 2) 47))
+                               a0
+                               (let ((a1 (fxor a0 (fxshl (byte p 2) 40))))
+                                 (if (or (fx>= 3 n) (fx= (byte p 3) 47))
+                                   a1
+                                   (let ((a2 (fxor a1 (fxshl (byte p 3) 32))))
+                                     (if (or (fx>= 4 n) (fx= (byte p 4) 47))
+                                       a2
+                                       (scan-pk7 p 4 n 24 a2))))))))
+                    (if (and (fx>= pk 0) (has (car acc) pk)) acc (dir-acc-miss acc p 1 pk))))
+                (cons (map) (map)) files)))
 
-  ;; Deduplicate one non-root directory level's children; map-keys orders the resulting byte strings.
+  ;; Deduplicate one non-root directory level's children; returns lexicographically sorted names.
   (def- child-names ((files (map str any)) (prefix str)) -> (list str)
     (let ((plen (len prefix))
           (b1 (byte prefix 1)))
-      (map-keys
-        (map-fold (lambda ((acc (map str bool)) (p str) (_v any)) -> (map str bool)
+      (dir-acc-finish
+        (map-fold (lambda ((acc (pair (map i64 str) (map str bool))) (p str) (_v any)) -> (pair (map i64 str) (map str bool))
                     (if (and (fx> (len p) plen) (fx= (byte p 1) b1) (string-eq-at p 0 prefix))
-                      (let ((e (find-slash-end p plen)))
-                        (if (get acc (sub p plen e)) acc (put acc (sub p plen e) t)))
+                      (let ((pk (scan-pk7 p plen (len p) 48 0)))
+                        (if (and (fx>= pk 0) (has (car acc) pk)) acc (dir-acc-miss acc p plen pk)))
                       acc))
-                  (map) files))))
+                  (cons (map) (map)) files))))
 
   ;; A manifest quota is a non-negative fixnum; reject malformed runtime values before arithmetic.
   (def- quota-p ((x any)) -> bool

@@ -206,21 +206,18 @@
            ((sb !strbuf) (flush-chunks-loop fwd (strbuf-new cap))))
       (strbuf-to-str sb)))
 
-  ;; Scans bytes of s[i..n) updating line/col/prev-line-end/cr tracking (single >13 fast path for 99.9% of bytes).
+  ;; Scans bytes of s[i..n) via SIMD bytes-find-byte-in on LF, updating exact line/col/prev-line-end/cr tracking.
   (def- advance-pos-loop ((s str) (i i64) (n i64) (l i64) (c i64) (pl i64) (pc i64) (cr bool))
     -> (values i64 i64 i64 i64 bool)
     (if (fx>= i n)
       (values l c pl pc cr)
-      (let ((b (byte s i)))
-        (cond
-          ((fx> b 13)
-           (advance-pos-loop s (fx+ i 1) n l (fx+ c 1) pl pc nil))
-          ((fx= b 10)
-           (advance-pos-loop s (fx+ i 1) n (fx+ l 1) 1 l (if cr (fx- c 1) c) nil))
-          ((fx= b 13)
-           (advance-pos-loop s (fx+ i 1) n l (fx+ c 1) pl pc t))
-          (t
-           (advance-pos-loop s (fx+ i 1) n l (fx+ c 1) pl pc nil))))))
+      (let ((nl (bytes-find-byte-in s i n 10)))
+        (if (fx< nl 0)
+          (values l (fx+ c (fx- n i)) pl pc (fx= (byte s (fx- n 1)) 13))
+          (let* ((d (fx- nl i))
+                 (c-at-nl (fx+ c d))
+                 (was-cr (if (fx> d 0) (fx= (byte s (fx- nl 1)) 13) cr)))
+            (advance-pos-loop s (fx+ nl 1) n (fx+ l 1) 1 l (if was-cr (fx- c-at-nl 1) c-at-nl) nil))))))
 
   ;; Appends arbitrary string s to st and updates exact 1-based (line, col) coordinates.
   (def- push-str ((s str) (st EmitState)) -> EmitState
@@ -431,21 +428,23 @@
           (119 (and (fx> kmax 72) (or (equal hd "when-some") (equal hd "when-match") (equal hd "with-arena"))))
           (else nil)))))
 
-  ;; True iff node (already proven comment-free and <= kmax cols) contains no breaking list head or non-flat atom.
-  (def- flat-safe-node-p ((node any) (kmax i64)) -> bool
-    (let ((k (vec-ref node 0)) (p (vec-ref node 1)))
-      (cond
-        ((eq k 'atom) (atom-flat-p p))
-        ((eq k 'quote) (flat-safe-node-p p kmax))
-        ((eq k 'list) (and (not (block-head-for-kmax-p (head-atom p) kmax)) (flat-safe-list-p p kmax)))
-        ((eq k 'vec) (flat-safe-list-p p kmax))
-        ((eq k 'dotted) (and (flat-safe-list-p (car p) kmax) (flat-safe-node-p (cdr p) kmax)))
-        ((eq k 'raw) t)
-        (t nil))))
+  ;; True iff node (already proven comment-free and <= kmax cols) contains no breaking list head, non-flat atom, or needed ALMAP1 row.
+  (def- flat-safe-node-p ((node any) (kmax i64) (check-map bool)) -> bool
+    (if (and check-map (fx> (len (vec-ref node 6)) 0))
+      nil
+      (let ((k (vec-ref node 0)) (p (vec-ref node 1)))
+        (cond
+          ((eq k 'atom) (atom-flat-p p))
+          ((eq k 'quote) (flat-safe-node-p p kmax check-map))
+          ((eq k 'list) (and (not (block-head-for-kmax-p (head-atom p) kmax)) (flat-safe-list-p p kmax check-map)))
+          ((eq k 'vec) (flat-safe-list-p p kmax check-map))
+          ((eq k 'dotted) (and (flat-safe-list-p (car p) kmax check-map) (flat-safe-node-p (cdr p) kmax check-map)))
+          ((eq k 'raw) t)
+          (t nil)))))
 
-  ;; True iff every EmitNode in items satisfies flat-safe-node-p for width bound kmax.
-  (def- flat-safe-list-p ((items (list any)) (kmax i64)) -> bool
-    (if (null items) t (and (flat-safe-node-p (car items) kmax) (flat-safe-list-p (cdr items) kmax))))
+  ;; True iff every EmitNode in items satisfies flat-safe-node-p for width bound kmax and ALMAP1 check flag.
+  (def- flat-safe-list-p ((items (list any)) (kmax i64) (check-map bool)) -> bool
+    (if (null items) t (and (flat-safe-node-p (car items) kmax check-map) (flat-safe-list-p (cdr items) kmax check-map))))
 
   ;; Emits a proven flat comment-free EmitNode directly into affine !strbuf (zero EmitState/chunk allocations).
   (def- emit-flat-node-sb ((node any) (sb !strbuf)) -> !strbuf
@@ -476,16 +475,48 @@
       (let (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 32))))
         (emit-flat-list-sb (cdr items) nil (emit-flat-node-sb (car items) s1)))))
 
-  ;; Emits elements of items separated by single spaces on the current line (threading proven flat width bound kmax).
+  ;; Fuses optional leading space + flat commentless atom + ALMAP1 MapRow into 1 EmitState alloc instead of 3..4.
+  (def- emit-flat-atom-fast ((node any) (p str) (add-sp bool) (st EmitState)) -> EmitState
+    (let* ((pn (len p))
+           (l (emitstate-cur-line st))
+           (c0 (emitstate-cur-col st))
+           (sc (if add-sp (fx+ c0 1) c0))
+           (ec (fx+ sc pn))
+           (ch0 (if add-sp (cons " " (emitstate-chunks st)) (emitstate-chunks st)))
+           (ch1 (if (fx= pn 0) ch0 (cons p ch0)))
+           (nb1 (fx+ (emitstate-nbytes st) (fx+ pn (if add-sp 1 0))))
+           (src-idx (emitstate-src-idx st))
+           (mk (vec-ref node 6)))
+      (cond
+        ((and (not (null src-idx)) (fx> (len mk) 0) (want-row-p node src-idx))
+         (let* ((ni (emitstate-next-idx st))
+                (par (emitstate-cur-parent st))
+                (row (smap/mk-map-row par l sc l ec
+                                      (vec-ref node 2) (vec-ref node 3) (vec-ref node 4) (vec-ref node 5)
+                                      mk (vec-ref node 7))))
+           (make-emitstate l ec (emitstate-prev-l st) (emitstate-prev-c st) nil nil
+                           par (fx+ ni 1) (cons (cons ni row) (emitstate-rows st)) src-idx ch1 nb1)))
+        ((and (not add-sp) (fx= pn 0)) st)
+        (t
+         (make-emitstate l ec (emitstate-prev-l st) (emitstate-prev-c st) nil nil
+                         (emitstate-cur-parent st) (emitstate-next-idx st)
+                         (emitstate-rows st) src-idx ch1 nb1)))))
+
+  ;; Emits elements of items separated by single spaces on the current line (fuses sep + flat commentless atoms into 1 EmitState).
   (def- emit-inline-items ((items (list any)) (first bool) (indent i64) (kmax i64) (st EmitState)) -> EmitState
     (cond
       ((null items) st)
-      ((and first (null (emitstate-src-idx st)) (fx> kmax 0) (fx<= kmax 80) (flat-safe-list-p items kmax))
+      ((and first (fx> kmax 0) (fx<= kmax 80) (flat-safe-list-p items kmax (not (null (emitstate-src-idx st)))))
        (push-flat (strbuf-to-str (emit-flat-list-sb items t (strbuf-new kmax))) st))
       (t
-       (let* ((st1 (if first st (push-flat " " st)))
-              (st2 (emit-node (car items) indent kmax st1)))
-         (emit-inline-items (cdr items) nil indent kmax st2)))))
+       (let ((nd (car items)))
+         (if (and (eq (vec-ref nd 0) 'atom) (null (vec-ref nd 8)) (null (vec-ref nd 9))
+                  (or (not first) (fx> (emitstate-cur-col st) 1) (fx= indent 0))
+                  (atom-flat-p (vec-ref nd 1)))
+           (emit-inline-items (cdr items) nil indent kmax (emit-flat-atom-fast nd (vec-ref nd 1) (not first) st))
+           (let* ((st1 (if first st (push-flat " " st)))
+                  (st2 (emit-node nd indent kmax st1)))
+             (emit-inline-items (cdr items) nil indent kmax st2)))))))
 
   ;; Emits each element of items on its own line indented by child-indent.
   (def- emit-block-items ((items (list any)) (child-indent i64) (st EmitState)) -> EmitState
@@ -779,9 +810,9 @@
            (p (vec-ref node 1)))
       (cond
         ((and (eq k 'atom) (null lead) (null trail)
-              (or (null (emitstate-src-idx st)) (fx= (len (vec-ref node 6)) 0))
-              (or (fx> (emitstate-cur-col st) 1) (fx= indent 0)))
-         (if (atom-flat-p p) (push-flat p st) (push-str p st)))
+              (or (fx> (emitstate-cur-col st) 1) (fx= indent 0))
+              (atom-flat-p p))
+         (emit-flat-atom-fast node p nil st))
         ((eq k 'cmt)
          (let* ((st0 (ensure-bol st))
                 (st1 (if (null lead) st0 (emit-lead-loop lead indent st0)))

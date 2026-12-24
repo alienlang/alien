@@ -244,10 +244,10 @@
     (if (is-plain-ident-p name)
       name
       (let* ((n (len name))
-             (sl (string-find name "/" 0)))
+             (sl (bytes-find-byte name 0 47)))
         (if (and (fx> sl 0)
                  (fx< (fx+ sl 1) n)
-                 (fx< (string-find name "/" (fx+ sl 1)) 0))
+                 (fx< (bytes-find-byte name (fx+ sl 1) 47) 0))
           (let ((a (sub name 0 sl))
                 (b (sub name (fx+ sl 1) n)))
             (if (and (is-plain-ident-p a) (is-plain-ident-p b))
