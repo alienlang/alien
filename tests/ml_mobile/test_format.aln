@@ -532,19 +532,26 @@
 
 ;; Source mutations of ext/ml_mobile/ampk_validate.c.
 (def- mutations () -> (list (pair str str))
-  (list (cons "ampk_le32(p + AMPK_H_MAGIC) != AMPK_MAGIC" "0") (cons "ampk_le16(p + AMPK_H_MAJOR) != AMPK_MAJOR" "0")
-        (cons "ampk_le32(p + AMPK_H_HEADER_SIZE) != AMPK_HEADER_BYTES" "0") (cons "count < 5 || " "")
-        (cons "REJ(SECTION_COUNT, AMPK_H_SECTION_COUNT)" "REJ(SECTION_COUNT, count > AMPK_SLOTS ? 0 : 12)")
-        (cons "fsize != observed || " "") (cons " || fsize < AMPK_PREFIX_BYTES" "")
-        (cons ": AMPK_FILE_LIMIT)) return" ": UINT64_MAX)) return")
-        (cons "wasm32 ? AMPK_FILE_LIMIT_WASM32" "wasm32 ? AMPK_FILE_LIMIT")
-        (cons "out->idx[AMPK_SEC_TOKENIZER] >= 0" "0")
-        (cons "ampk_view_meta(p, AMPK_PREFIX_BYTES," "ampk_view_meta(p, 1151,")
-        (cons "prefix & 255" "AMPK_CHK_META_FIELD") (cons "prefix >> 8" "0")
+  (list (cons "ampk_view_prefix(p, AMPK_PREFIX_BYTES," "ampk_view_prefix(p, 1151,")
+        (cons "if (result >= 0) return ampk_reject(d, result & 255, result >> 8);"
+              "if (result >= 0) return ampk_reject(d, result & 255, 0);")
         (cons "if (len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size)" "if (0)")
         (cons "ampk_view_tensors(sec, len," "ampk_view_tensors(sec, 15,")
-        (cons "d, result & 255, result >> 8" "d, result & 255, 0")
-        (cons "count > AMPK_SLOTS" "count >= AMPK_SLOTS") (cons "if (fsize >= (wasm32" "if (fsize > (wasm32")))
+        (cons "return result ? ampk_reject(d, result & 255, result >> 8)"
+              "return result ? ampk_reject(d, result & 255, 0)")))
+
+;; Move the parent C header mutants with their checks; header priority precedes any table or META reads.
+(def- fixed-header-mutations () -> (list (pair str str))
+  (list (cons "(!= (load-u32 p 0) 0x4b504d41)" "(< count 0)")
+        (cons "(!= (load-u16 p 4) 1)" "(< count 0)") (cons "(!= (load-u32 p 8) 128)" "(< count 0)")
+        (cons "(u> (- count 5) 11)" "(> count 16)") (cons "(u> (- count 5) 11)" "(u>= (- count 5) 11)")
+        (cons "(+ 4 (* 256 12))" "(+ 4 (* 256 (if (> count 16) 0 12)))")
+        (cons "(or (!= size observed) (u< size 1152))" "(u< size 1152)")
+        (cons "(or (!= size observed) (u< size 1152))" "(!= size observed)")
+        (cons "(if (= wasm 0) 1099511627776 4294967296)" "1099511627776")
+        (cons "(if (= wasm 0) 1099511627776 4294967296)" "(if (= wasm 0) -1 4294967296)")
+        (cons "(u>= size (if (= wasm 0)" "(u> size (if (= wasm 0)")
+        (cons "(tok-present i64 (bit-and (shr indexes 30) 31))" "(tok-present i64 0)")))
 
 ;; Mutate the production header, section table and placement checks, including both sides of the caps.
 (def- prefix-mutations () -> (list (pair str str))
@@ -563,8 +570,9 @@
         (cons "(and (> b 128) (!= off" "(and (< b 0) (!= off") (cons "(!= after 0)" "(< after 0)")
         (cons "(!= prev file)" "(< count 0)") (cons "(!= over 0)" "(< count 0)")
         (cons "(+ unknown size)" "size") (cons "(u> unknown 16777216)" "(u>= unknown 16777216)")
-        (cons "(u> (- meta 512) (- 65536 512))" "(> meta 65536)")
-        (cons "(u> (- meta 512) (- 65536 512))" "(< meta 512)") (cons "(u> (- meta 512)" "(u>= (- meta 512)")
+        (cons "(u> (- meta-size 512) (- 65536 512))" "(> meta-size 65536)")
+        (cons "(u> (- meta-size 512) (- 65536 512))" "(< meta-size 512)")
+        (cons "(u> (- meta-size 512)" "(u>= (- meta-size 512)")
         (cons "(u> (- ten 96) (- 1064976 96))" "(> ten 1064976)")
         (cons "(u> (- ten 96) (- 1064976 96))" "(< ten 96)") (cons "(u> (- ten 96)" "(u>= (- ten 96)")
         (cons "(u> (- tok 32) (- 50331648 32))" "(> tok 50331648)")
@@ -666,7 +674,8 @@
       (tc/skip "format mutation self-check: no gcc or clang")
       (let* ((hosted (inputs-of "format-hosted"))
              (others (list "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"))
-             (leaves (append (prefix-mutations) (tensor-mutations) (count-mutations) (meta-mutations)))
+             (leaves (append (fixed-header-mutations) (prefix-mutations) (tensor-mutations)
+                             (count-mutations) (meta-mutations)))
              (failed (leaf-loop cc dir (fx/leaf-companions cc hosted dir) (list fix expected)
                                 (read-file "ext/ml_mobile/ampk_view_s.aln") leaves))
              (bad (+ failed (fx/run-c-mutations "format" cc "ext/ml_mobile/ampk_validate.c" others hosted

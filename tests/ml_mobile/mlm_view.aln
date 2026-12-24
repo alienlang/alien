@@ -18,12 +18,12 @@
   ;; Pin all public C11 signatures to the emitted declarations.
   (def- compile-leaf ((src str) (target str) (obj str)) -> str (!fs-ro !exec)
     (let ((h (cat obj ".h")))
-      (checked (list "build/alien" "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" target
+      (checked (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
                      "--file" src "--quoted-def" "xa-mlm-view-src" "--emit-header" h "--out-obj" obj))
       (let* ((header (read-file h)) (c (read-file "ext/ml_mobile/ampk_plan_ops.c"))
              (h0 (read-file "ext/ml_mobile/ampk_internal.h")) (format (read-file "ext/ml_mobile/ampk_validate.c"))
-             (meta (cat "int64_t ampk_view_meta(const uint8_t *a_base, int64_t a_len, "
-                        "int64_t plan, int64_t mem, int64_t tok);"))
+             (prefix "int64_t ampk_view_prefix(const uint8_t *p_base, int64_t p_len, int64_t observed, int64_t wasm);")
+             (tail "int64_t ampk_view_tail(const uint8_t *s_base, int64_t s_len, int64_t vocab, int64_t kind);")
              (tensors "int64_t ampk_view_tensors(const uint8_t *ts_base, int64_t ts_len, int64_t weights);")
              (check (cat "int64_t ampk_view_check(const uint8_t *e_base, int64_t e_len, "
                          "const uint8_t *v_base, int64_t v_len);"))
@@ -36,7 +36,8 @@
              (end "int64_t ampk_view_end(int64_t off, int64_t st, int64_t w, int64_t n);")
              (hit "int64_t ampk_view_hit(int64_t d, int64_t st, int64_t w, int64_t n, int64_t other);"))
         (if (and (s/contains header structure) (s/contains plan structure)
-                 (s/contains header meta) (s/contains format meta)
+                 (s/contains header prefix) (s/contains format prefix)
+                 (s/contains header tail) (s/contains (read-file "ext/ml_mobile/ampk_meta_tail.h") tail)
                  (s/contains header tensors) (s/contains format tensors)
                  (s/contains header scratch) (s/contains c scratch) (s/contains header memory) (s/contains plan memory)
                  (s/contains header check) (s/contains h0 check) (s/contains header end)
@@ -65,7 +66,7 @@
           (let ((dyn (checked (list re "-Wr" "--dyn-syms" so))) (syms (checked (list re "-Ws" ops)))
                 (plan (checked (list re "-Ws" pl))) (format (checked (list re "-Ws" ten))))
             (if (and (s/contains plan "UND ampk_view_plan") (s/contains plan "UND ampk_view_memory")
-                     (s/contains format "UND ampk_view_meta") (s/contains format "UND ampk_view_tensors")
+                     (s/contains format "UND ampk_view_prefix") (s/contains format "UND ampk_view_tensors")
                      (s/contains syms "UND ampk_view_scratch")
                      (s/contains syms "UND ampk_view_end") (s/contains syms "UND ampk_view_hit")
                      (s/contains dyn ".dynsym") (not (s/contains dyn "ampk_view_"))) 0
@@ -76,7 +77,7 @@
     (let ((dis (s/replace-all (checked (list od "-d" obj)) "0x" "#")))
       (and (s/contains dis "ampk_view_plan") (s/contains dis "ampk_view_scratch")
            (s/contains dis "ampk_view_check") (s/contains dis "ampk_view_hit")
-           (s/contains dis "ampk_view_meta") (s/contains dis "ampk_view_tensors")
+           (s/contains dis "ampk_view_prefix") (s/contains dis "ampk_view_tail") (s/contains dis "ampk_view_tensors")
            (s/contains dis "ampk_view_end") (s/contains dis "ampk_view_memory") (s/contains dis "ret")
            (not (or (s/contains dis "x18") (s/contains dis "w18") (s/contains dis "x28") (s/contains dis "w28")
                     (s/contains dis "<unknown>"))))))
@@ -84,7 +85,7 @@
   ;; Direct Alien-S Mach-O has three sections, unlike the single-section freestanding repacker.
   (def- private-exports ((nm str) (obj str)) -> bool !exec
     (let ((rows (s/split-lines (s/trim (checked (list nm "-gm" obj))))))
-      (and (fx= (len rows) 8) (all-private rows))))
+      (and (fx= (len rows) 9) (all-private rows))))
 
   ;; Reject even one visible Mach-O definition.
   (def- all-private ((rows (list str))) -> bool
@@ -104,19 +105,19 @@
                    (equal (s/split-ws (checked (list nm "-g" "--defined-only" "--just-symbol-name" obj)))
                           (list (cat p "ampk_view_check") (cat p "ampk_view_end")
                                 (cat p "ampk_view_hit") (cat p "ampk_view_memory")
-                                (cat p "ampk_view_meta") (cat p "ampk_view_plan")
-                                (cat p "ampk_view_scratch") (cat p "ampk_view_tensors")))
+                                (cat p "ampk_view_plan") (cat p "ampk_view_prefix")
+                                (cat p "ampk_view_scratch") (cat p "ampk_view_tail") (cat p "ampk_view_tensors")))
                    (or (not apple) (private-exports nm obj)) (or x64 (regs-ok od obj))) 0)
              (t (error (cat "view exports or reserved registers: " target)))))))
 
-  ;; Link without the replay harness's imported memory and logging. All eight shipped leaves must stand alone.
+  ;; Link without runtime memory or logging imports. All nine shipped leaves must stand alone.
   (def- wasm ((dir str)) -> i64 (!io !fs-ro !exec)
     (let ((ld (tc/find-wasm-ld)) (out (cat dir "/view.wasm")))
       (if (null ld) (tc/skip "plan view: wasm-ld not found")
         (let ((obj (compile-leaf (source) "wasm32-none" (cat dir "/view.wasm.o"))))
           (checked (list ld "--no-entry" "--export=ampk_view_check" "--export=ampk_view_end"
                          "--export=ampk_view_hit" "--export=ampk_view_memory"
-                         "--export=ampk_view_meta" "--export=ampk_view_tensors"
+                         "--export=ampk_view_prefix" "--export=ampk_view_tail" "--export=ampk_view_tensors"
                          "--export=ampk_view_plan" "--export=ampk_view_scratch" obj "-o" out))
           (let ((imports (wa/wasm-imports-of (read-file out))))
             (if (and (car imports) (null (cdr imports))) 0 (error "plan view: invalid wasm or imports")))))))
@@ -129,7 +130,7 @@
                 (audit cc dir "aarch64-linux-android" "aarch64-linux-android29")
                 (audit cc dir "aarch64-apple-darwin" "") (audit cc dir "aarch64-apple-ios" "")
                 (audit cc dir "aarch64-apple-ios-sim" "") (wasm dir))))
-      (if (= n 0) (print "[PASS] PLAN: 7 targets, 8 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
+      (if (= n 0) (print "[PASS] PLAN: 7 targets, 9 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
       n))
 
   ;; Move the former header and container mutants with their checks, including both product limits.
@@ -244,6 +245,25 @@
           (cons "(set! need (bit-and (+ need 63) -64))" "(set! need (bit-and need -64))")
           (cons "(udiv 281474976710655 need)" "(udiv 281474976710656 need)")))
 
+  ;; Mutate the META tail's production checks, including precedence on a duplicate out-of-bounds record.
+  (def- tail-mutations () -> (list (pair str str))
+    (list (cons "(if (< (len s) 4) (return 1))" "(if (<= (len s) 4) (return 1))")
+          (cons "(> cnt 64)" "(< cnt 0)")
+          (cons "(> blob (len s))" "(>= blob (len s))")
+          (cons "(u>= (- key 1) 16)" "(> key 16)")
+          (cons "(>= key 5) (!= kind 2)" "(> key 5) (!= kind 2)")
+          (cons "(if (!= (bit-and seen mask) 0) (return 5))" "(if (< seen 0) (return 5))")
+          (cons "(< off blob)" "(< off 0)") (cons "(> end (len s))" "(> off (len s))")
+          (cons "(!= (bit-and size 3) 0)" "(= size 3)")
+          (cons "(= vocab 0)) (return 8)" "(< vocab 0)) (return 8)")
+          (cons "(>= (load-u32 s off) vocab)" "(> (load-u32 s off) vocab)")
+          (cons "(< lead 194)" "(< lead 193)") (cons "(> lead 244)" "(> lead 245)")
+          (cons "(> next end)" "(>= next end)") (cons "(u< (- first 0xe080) 32)" "(u< (- first 0xe080) 31)")
+          (cons "(u< (- first 0xeda0) 32)" "(u< (- first 0xeda1) 31)")
+          (cons "(u< (- first 0xf080) 16)" "(u< (- first 0xf080) 15)")
+          (cons "(u< (- first 0xf490) 48)" "(u< (- first 0xf491) 47)")
+          (cons "(shr (at s off) 6)" "(shr (at s off) 7)")))
+
   ;; Require a diagnostic and exit 1. Failed compilation, missing symbols, and crashes fail this gate.
   (def- kill ((cc str) (dir str) (objs (list str)) (args (list str)) (ms (list (pair str str))) (idx i64))
     -> i64 (!io !fs !fs-ro !exec)
@@ -286,10 +306,11 @@
                                (cons "(< (len bound) 128)" "(<= (len bound) 128)")
                                (cons "(> nb 1024)) 8" "(>= nb 1024)) 8") (cons "(shr buf 3)" "(shr buf 4)")
                                (cons "(u> off (- region sz))" "(u>= off (- region sz))")))
-                 (ms (append guards (scratch-mutations) (storage-mutations) (byte-mutations) (row-mutations)))
+                 (ms (append guards (scratch-mutations) (storage-mutations) (byte-mutations) (row-mutations)
+                             (tail-mutations)))
                  (direct (if full (kill cc dir (list rt) nil ms 0) 0))
                  (kills (if full (kill cc dir (fx/leaf-companions cc hosted dir) (list fix expected)
                                        (append (plan-mutations) (memory-mutations)) direct) 0)))
-            (print (cat "[PASS] plan view: 100000 row pairs, 10000 tensor cases, boundary cases"
+            (print (cat "[PASS] plan view: 100000 row pairs, 10000 tensor cases, META tail and boundary cases"
                         (if full (cat ", " (str kills) " mutants killed") ""))))
           sk)))))

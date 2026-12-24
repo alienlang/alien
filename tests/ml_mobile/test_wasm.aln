@@ -282,6 +282,7 @@
         (cons "sizeof(g_pending.dst)" "1023")
         (cons "*out_reads = g_pending.reads;" "out_reads->count = 0;")
         (cons "g_pending.dst[request]" "g_pending.slab_bytes")
+        (cons "meta_end > AMPK_PREFIX_BYTES &&" "meta_end == 0 &&")
         (cons "*cursor += len;" "*cursor += len - 1;")
         (cons "if (gen == g_pending.gen)" "if (gen != g_pending.gen)")))
 

@@ -116,7 +116,7 @@
                 (out-w (cat dir "/ampk_text_simd128.wasm"))
                 (view (cat odir "/ampk_view_s.o"))
                 (vr (run "Build Wasm32 PLAN geometry"
-                      (list "build/alien" "--target" "wasm32-none" "--hidden" "-O2"
+                      (list "build/alien" "--target" "wasm32-none" "--hidden" "-Os"
                             "--file" "ext/ml_mobile/ampk_view_s.aln"
                             "--quoted-def" "xa-mlm-view-src" "--out-obj" view)))
                 (layout (cat odir "/layout.o"))
@@ -293,11 +293,11 @@
 (def- build-mlm-fs-leaves ((specs (list (list str))) (minos (list str))) -> i64 (!io !exec !fs-ro)
   (if (null specs)
     0
-    (let* ((s (car specs))
+    (let* ((s (car specs)) (size-opt (if (equal (nth 2 s) "xa-mlm-view-src") (list "--optimize-size") nil))
            (rc (run (cat "Build ml_mobile " (nth 0 s))
                  (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                "--src" (nth 1 s) "--quoted-def" (nth 2 s) "--visibility" "hidden" "--out" (nth 3 s))
-                         minos))))
+                         minos size-opt))))
       (if (= rc 0) (build-mlm-fs-leaves (cdr specs) minos) rc))))
 
 ;; Emit razor-thin studio_ml_abi_shim.c and compile Pure-Alien studio_ml_host.aln (--strict-types).

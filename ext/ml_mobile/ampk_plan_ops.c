@@ -64,6 +64,8 @@ uint64_t ampk_per_thread_scratch(const ampk_prefix_info *pi) {
 /* Reuse the log for the sweep, one bucket at a time. Its peak is 24 bytes per view (see covers_buffer). */
 size_t ampk_plan_work_bytes(const ampk_prefix_info *pi) {
     uint32_t nb = M32(AMPK_M_BUFFER_COUNT), nv = M32(AMPK_M_VIEW_COUNT);
+    /* A zero-buffer plan fails structural validation before it can use the workspace. */
+    if (!nb) return 8;
     size_t sweep = 24u * (nv < MAX_BUCKET ? nv : MAX_BUCKET) + 32u;
     return 7 + nb * sizeof(buf_state) + max_u64(nb * AMPK_INIT_RECENT_WRITES * 4, sweep) + 4 * nv;
 }

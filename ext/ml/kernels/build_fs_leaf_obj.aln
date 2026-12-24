@@ -544,7 +544,8 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Parses CLI flags (--src, --quoted-def, --out, --prelude, --stamp-key, --batch, --batch-w2, --w5a-all, --out-dir, --repo-root/--repo, --archive,
-;; --alien, --compiler, --verifier, --target/--fs-target, --format, --visibility, --platform, --minos, --allow-fp-simd, --cache, --no-cache).
+;; --alien, --compiler, --verifier, --target/--fs-target, --format, --visibility, --platform, --minos, --allow-fp-simd,
+;; --optimize-size (single leaf; default cache key), --cache, --no-cache).
 (def- parse-args ((av (list str)) (opts (map str str))) -> (map str str)
   (if (null av)
     opts
@@ -553,6 +554,7 @@
         ((or (equal k "--") (equal k "--cache")) (parse-args (cdr av) opts))
         ((equal k "--no-cache") (parse-args (cdr av) (put opts "--no-cache" "1")))
         ((equal k "--allow-fp-simd") (parse-args (cdr av) (put opts "--allow-fp-simd" "1")))
+        ((equal k "--optimize-size") (parse-args (cdr av) (put opts "--optimize-size" "1")))
         ((equal k "--w5a-all") (parse-args (cdr av) (put opts "--batch-w2" "w5a")))
         ((null (cdr av))
          (error (cat "build_fs_leaf_obj: missing value for option " k)))
@@ -817,12 +819,13 @@
 ;; Compiles eff-src, --strict-unpriv verifies, audits ELF64/Mach-O, and atomically publishes out + sidecar.
 (def- compile-verify-publish! ((eff-src str) (qdef str) (out str) (sc-path str) (in-hash str) (minos-opt str)
                                (alien str) (comp str) (verifier str) (tgt str) (fmt str) (hidden bool)
-                               (allow-fp-simd bool) (plat-id i64) (minos-u32 i64) (tok str)) -> i64 (!fs !fs-ro !exec !try)
+                               (allow-fp-simd bool) (plat-id i64) (minos-u32 i64) (tok str) (opt str))
+  -> i64 (!fs !fs-ro !exec !try)
   (let* ((tmp-elf (cat out ".tmp." tok ".elf.o"))
          (tmp-mir (cat out ".tmp." tok ".mir"))
          (tmp-out (cat out ".tmp." tok ".out.o"))
          (fp-flags (if allow-fp-simd (list "--allow-fp-simd") nil))
-         (r1 (sh/exec-cmd (append (list alien "--compiler" comp "--target" tgt "-O2")
+         (r1 (sh/exec-cmd (append (list alien "--compiler" comp "--target" tgt opt)
                                   (append fp-flags
                                           (list "--file" eff-src "--quoted-def" qdef "--trap-mode" "inline"
                                                 "--out-obj" tmp-elf "--emit-mir" tmp-mir
@@ -884,7 +887,7 @@
 (def- build-one-leaf! ((src str) (qdef-raw str) (out str) (prelude str) (stamp-key str)
                        (alien str) (comp str) (verifier str) (tgt str)
                        (fmt str) (hidden bool) (allow-fp-simd bool) (plat-id i64) (minos-opt str) (minos-u32 i64)
-                       (meta-key str) (no-cache bool)) -> i64 (!fs !fs-ro !exec !try)
+                       (meta-key str) (no-cache bool) (opt str)) -> i64 (!fs !fs-ro !exec !try)
   (if (not (reg-stat-p (sys-lstat src)))
     (error (cat "build_fs_leaf_obj: missing or symlinked freestanding leaf source refused: " src)))
   (if (and (fx> (len prelude) 0) (not (reg-stat-p (sys-lstat prelude))))
@@ -921,7 +924,7 @@
              (tr (xa-try (lambda () -> i64
                            (compile-verify-publish! eff-src eff-qdef out sc-path in-hash sc-minos
                                                     alien comp verifier tgt fmt hidden allow-fp-simd
-                                                    plat-id minos-u32 tok)))))
+                                                    plat-id minos-u32 tok opt)))))
         (if need-tmp (sys-unlink tmp-src) nil)
         (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))))
 
@@ -1615,7 +1618,8 @@
            (pre-rel (if (fx>= (length sp) 4) (nth 3 sp) ""))
            (pre (if (fx> (len pre-rel) 0) (sh/path-join repo pre-rel) ""))
            (sp-fp (or allow-fp-simd (and (fx>= (length sp) 5) (equal (nth 4 sp) "fp-simd")))))
-      (build-one-leaf! src (nth 1 sp) out pre "" alien comp verifier tgt fmt hidden sp-fp plat-id minos-opt minos-u32 meta-key no-cache)
+      (build-one-leaf! src (nth 1 sp) out pre "" alien comp verifier tgt fmt hidden sp-fp
+                       plat-id minos-opt minos-u32 meta-key no-cache "-O2")
       (run-batch-loop (cdr rem) repo out-dir alien comp verifier tgt fmt hidden allow-fp-simd plat-id minos-opt minos-u32 meta-key no-cache (cons out acc)))))
 
 ;; Walks up directory ancestors from dir looking for the repository root containing ext/ml/kernels/build_fs_leaf_obj.aln.
@@ -1710,6 +1714,9 @@
   (let* ((opts (parse-args (cdr (sys-argv)) (map)))
          (b1 (map-get-or opts "--batch" ""))
          (batch (if (fx> (len b1) 0) b1 (map-get-or opts "--batch-w2" "")))
+         (size-opt (equal (map-get-or opts "--optimize-size" "") "1"))
+         (_size (if (and size-opt (or (fx> (len batch) 0) (has opts "--stamp-key")))
+                  (error "build_fs_leaf_obj: --optimize-size requires a single leaf with the default cache key") nil))
          (self-raw (car (sys-argv)))
          (real-self (if (fx> (len self-raw) 0) (resolve-real-file self-raw) ""))
          (repo (resolve-repo-root (map-get-or opts "--repo-root" "") real-self
@@ -1784,4 +1791,6 @@
         (refuse-symlink-kernel-tree! repo)
         (refuse-symlink-ancestors! src 256)
         (if (fx> (len prelude) 0) (refuse-symlink-ancestors! prelude 256) 0)
-        (build-one-leaf! src qdef out prelude stamp-key alien comp verifier tgt fmt hidden allow-fp-simd plat-id minos-opt minos-u32 meta-key no-cache)))))
+        (build-one-leaf! src qdef out prelude stamp-key alien comp verifier tgt fmt hidden allow-fp-simd
+                         plat-id minos-opt minos-u32 (if size-opt (cat meta-key ":-Os") meta-key)
+                         no-cache (if size-opt "-Os" "-O2"))))))

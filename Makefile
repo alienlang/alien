@@ -2473,7 +2473,7 @@ $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_D
 		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/host_e3_native.o
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src $(MLM_DIR)/ampk_view_s.aln \
 		--quoted-def xa-mlm-view-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
-		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/ampk_view_s.o
+		$(MLM_FS_MINOS) --visibility hidden --optimize-size --out $(MLM_BUILD)/ampk_view_s.o
 	rm -f $@
 	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) \
 		$(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv.o \

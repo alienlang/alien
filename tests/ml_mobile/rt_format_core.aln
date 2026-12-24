@@ -146,7 +146,7 @@
                            (np (ffi-read-u32 pbuf 664))
                            (nb (ffi-read-u32 pbuf 656))
                            (nv (ffi-read-u32 pbuf 672))
-                           (r1-ws (fx+ (fx+ (fx* 8 (fx* np nb)) (fx* 256 nb)) (fx* 32 nv))))
+                           (r1-ws (if (fx= nb 0) 8 (fx+ (fx+ (fx* 8 (fx* np nb)) (fx* 256 nb)) (fx* 32 nv)))))
                       (if (fx> pllen 0) (ffi-memcpy plbuf plan pllen) nil)
                       (if (fx> mlen 0) (ffi-memcpy mbuf mem mlen) nil)
                       (cons (val-plan plan-fn plbuf pllen mbuf mlen tbuf tlen pi w r1-ws diag) w)))))))))))
