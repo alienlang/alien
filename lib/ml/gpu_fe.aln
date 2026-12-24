@@ -3,7 +3,6 @@
 ;;; Parses quoted (def-kernel ...) forms into canonical GirKernel IR with strict
 ;;; type checking, address-space checks, alpha-renaming, non-speculative value-if
 ;;; lowering, and short-circuiting and/or lowering. 100% pure (--caps none).
-
 (module ml.gpu_fe
   (import ml.num :as num)
   (import ml.bin_codec :as bc)
@@ -34,27 +33,26 @@
   (def- len3-p ((xs any)) -> bool (and (pairp xs) (pairp (cdr xs)) (pairp (cddr xs)) (null (cdr (cddr xs)))))
 
   ;; O(1) statement-sequence rope for prelude and statement lowering:
-  ;; nil | (cons 's-one stmt) | (cons 's-cat (cons left right)).
+  ;; nil | (cons 's-one stmt) | (cons left right); a nonempty left child is always a pair.
   (def- rope-one ((s any)) -> any (cons 's-one s))
 
   ;; Concatenates two statement ropes in O(1) without copying either side.
-  (def- rope-cat ((a any) (b any)) -> any (cond ((null a) b) ((null b) a) (t (cons 's-cat (cons a b)))))
+  (def- rope-cat ((a any) (b any)) -> any (cond ((null a) b) ((null b) a) (t (cons a b))))
 
-  ;; Tail-recursively pushes all statements in a stack of ropes onto acc-rev in O(N).
-  (def- rope-push-rev-loop ((stk any) (acc-rev any)) -> any
-    (if (null stk) acc-rev
-      (let ((top (car stk))
-            (rest (cdr stk)))
-        (cond
-          ((null top) (rope-push-rev-loop rest acc-rev))
-          ((eq (car top) 's-one) (rope-push-rev-loop rest (cons (cdr top) acc-rev)))
-          (t (rope-push-rev-loop (cons (car (cdr top)) (cons (cdr (cdr top)) rest)) acc-rev))))))
+  ;; Visit right first, stacking only pending left branches. Prepending leaves needs no final reverse.
+  ;; @opt-hot
+  (def- rope-onto ((r any) (pending (list any)) (tail (list any))) -> (list any)
+    (cond
+      ((null r) tail)
+      ((pairp (car r)) (rope-onto (cdr r) (cons (car r) pending) tail))
+      ((null pending) (cons (cdr r) tail))
+      (t (rope-onto (car pending) (cdr pending) (cons (cdr r) tail)))))
 
-  ;; Flattens a statement rope into a plain statement list in O(N) (every node visited once).
-  (def- rope-to-list ((r any)) -> any (if (null r) nil (reverse (rope-push-rev-loop (list r) nil))))
+  ;; Flatten a statement rope in source order.
+  (def- rope-to-list ((r any)) -> any (rope-onto r nil nil))
 
-  ;; Appends one trailing statement onto a rope and flattens into a plain statement list in O(N).
-  (def- rope-snoc-list ((r any) (s any)) -> any (rope-to-list (rope-cat r (rope-one s))))
+  ;; Seed the tail with the trailing statement instead of building a temporary branch.
+  (def- rope-snoc-list ((r any) (s any)) -> any (rope-onto r nil (list s)))
 
   ;; Returns t iff sym is a reserved boolean literal name.
   (def- reserved-name-p ((s any)) -> bool (or (null s) (eq s t) (eq s 'true) (eq s 'false)))
@@ -128,10 +126,9 @@
 
   ;; Parses a single parameter declaration into a GirParam.
   (def- parse-one-param ((spec any)) -> (pair sym any)
-    (if (or (not (proper-list-p spec)) (not (fx= (length spec) 2)))
+    (if (not (len2-p spec))
       (err (cat "invalid parameter declaration: " (format-sexp spec)))
-      (let ((pname (nth 0 spec))
-            (ptype (nth 1 spec)))
+      (let ((pname (car spec)) (ptype (cadr spec)))
         (cond
           ((not (ident-sym-p pname)) (err (cat "invalid parameter name: " (format-sexp pname))))
           ((ir/scalar-ty-p ptype) (ok (ir/make-girparam (str pname) 'scalar ptype)))
@@ -159,10 +156,9 @@
 
   ;; Parses a single shared memory declaration (name T count) into a GirSmem.
   (def- parse-one-smem ((spec any)) -> (pair sym any)
-    (if (or (not (proper-list-p spec)) (not (fx= (length spec) 3)))
+    (if (not (len3-p spec))
       (err (cat "invalid :smem declaration: " (format-sexp spec)))
-      (let ((sname (nth 0 spec))
-            (sty (nth 1 spec)) (scnt (nth 2 spec)))
+      (let ((sname (car spec)) (sty (cadr spec)) (scnt (car (cddr spec))))
         (cond
           ((not (ident-sym-p sname)) (err (cat "invalid :smem name: " (format-sexp sname))))
           ((not (ir/scalar-ty-p sty)) (err (cat "invalid :smem element type: " (format-sexp sty))))
@@ -185,10 +181,9 @@
   (def- parse-alias-loop ((specs any) (acc any)) -> (pair sym any)
     (if (null specs) (ok (reverse acc))
       (let ((item (car specs)))
-        (if (or (not (proper-list-p item))
-                (not (fx= (length item) 2)) (not (ident-sym-p (nth 0 item))) (not (ident-sym-p (nth 1 item))))
+        (if (or (not (len2-p item)) (not (ident-sym-p (car item))) (not (ident-sym-p (cadr item))))
           (err (cat "invalid :alias entry: " (format-sexp item)))
-          (parse-alias-loop (cdr specs) (cons (cons (str (nth 0 item)) (str (nth 1 item))) acc))))))
+          (parse-alias-loop (cdr specs) (cons (cons (str (car item)) (str (cadr item))) acc))))))
 
   ;; Parses kernel header options (:block, :smem, :alias, :checked).
   (def- parse-opts-loop ((opts any) (pmap any) (blk any) (smems any) (smap any) (has-smem bool) (aliases any)
@@ -204,9 +199,8 @@
            ((eq k ':block)
             (cond
               ((not (null blk)) (err "duplicate :block option"))
-              ((or (not (proper-list-p v))
-                   (not (fx= (length v) 3)) (not (i32-int-p (nth 0 v))) (not (i32-int-p (nth 1 v)))
-                   (not (i32-int-p (nth 2 v))))
+              ((or (not (len3-p v)) (not (i32-int-p (car v))) (not (i32-int-p (cadr v)))
+                   (not (i32-int-p (car (cddr v)))))
                (err (cat ":block requires 3 32-bit integer literals: " (format-sexp v))))
               (t (parse-opts-loop rest pmap v smems smap has-smem aliases has-alias checked has-checked))))
            ((eq k ':smem)
@@ -362,6 +356,7 @@
               (t (ok (list pre (ir/e-binop at op ae be) nid1 op-pure)))))))))
 
   ;; Lowers an n-ary left-folded numeric binary operation (+ or *).
+  ;; @opt-hot
   (def- lower-nary-fold-rest ((ctx any) (env any) (nid i64) (op sym) (acc-pre any) (acc-e any) (acc-pure bool) (ty sym) (rest any)) -> (pair sym any)
     (if (null rest) (ok (list acc-pre acc-e nid acc-pure))
       (let ((r (lower-expr ctx env nid (car rest) ty)))
@@ -978,6 +973,7 @@
                                                (nth 2 sb)))))))))))))))))))))
 
   ;; Lowers a list of statements in sequence in strict O(N) via statement rope into (ok (list stmt-rope next-id)).
+  ;; @opt-hot
   (def- lower-stmt-list ((ctx any) (env any) (nid i64) (forms any) (acc-rev any)) -> (pair sym any)
     (if (null forms) (ok (list acc-rev nid))
       (let ((r (lower-stmt ctx env nid (car forms))))
@@ -1200,7 +1196,8 @@
   ;; Parses a quoted (def-kernel ...) DSL form into (cons 'ok GirKernel) or (cons 'err msg).
   (def parse-kernel ((form any)) -> (pair sym any)
     (cond
-      ((or (not (proper-list-p form)) (fx< (length form) 4))
+      ((or (not (pairp form)) (not (pairp (cdr form))) (not (pairp (cddr form)))
+           (not (pairp (cdr (cddr form)))) (not (proper-list-p (cddr (cddr form)))))
        (err "expected (def-kernel name (params...) (opts...) body...)"))
       ((not (eq (nth 0 form) 'def-kernel)) (err (cat "expected def-kernel form, got: " (format-sexp (nth 0 form)))))
       ((not (ident-sym-p (nth 1 form))) (err (cat "invalid kernel name: " (format-sexp (nth 1 form)))))
