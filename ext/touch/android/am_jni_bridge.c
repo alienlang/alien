@@ -9,21 +9,18 @@
 
 #if defined(ALIEN_TOUCH_ANDROID_SHIM)
 void *malloc(size_t); void *calloc(size_t, size_t); void free(void *);
-typedef int am_mutex_t;
-#define AM_MUTEX_INIT 0
 #define g_thread_owner 1U
-static inline void am_mutex_lock(am_mutex_t *m) { (void)m; }
-static inline void am_mutex_unlock(am_mutex_t *m) { (void)m; }
+#define slots_lock() ((void)0)
+#define slots_unlock() ((void)0)
 #else
 #include <jni.h>
 #include <pthread.h>
 #include <stdlib.h>
-typedef pthread_mutex_t am_mutex_t;
-#define AM_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+static pthread_mutex_t g_slots_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local uint64_t g_thread_owner;
 static uint64_t g_last_owner;
-static inline void am_mutex_lock(am_mutex_t *m) { (void)pthread_mutex_lock(m); }
-static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m); }
+#define slots_lock() ((void)pthread_mutex_lock(&g_slots_mu))
+#define slots_unlock() ((void)pthread_mutex_unlock(&g_slots_mu))
 #endif
 
 #include "am_aot_rt.h"
@@ -32,11 +29,8 @@ static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m
 #include "am_primitives.h"
 #include "am_ambp_stream.h"
 #include "am_layout_v2.h"
-#include "am_jni_leaf_s.h"
 
-#define AM_JNI_STACK_COPY_BYTES 4096U
-#define AM_JNI_AMMR_MAX_BYTES (AM_AMMR_HDR_SIZE + 12U * AM_MAX_MEASURE_BATCH)
-#define JNI_FN(name) JNIEXPORT jint JNICALL Java_com_alien_touch_AlienJniBridge_##name
+#define JNI_FN(name) JNI_FN_T(jint, name)
 #define JNI_FN_T(ret, name) JNIEXPORT ret JNICALL Java_com_alien_touch_AlienJniBridge_##name
 
 #if defined(ALIEN_TOUCH_EMBED_AOT) || defined(ALIEN_TOUCH_ANDROID_EMBED_AOT)
@@ -45,7 +39,9 @@ static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m
 #define AM_ANDROID_EMBEDDED_AOT_SYMBOL am_aot_vtable
 #endif
 extern const AmAotVTable AM_ANDROID_EMBEDDED_AOT_SYMBOL;
+#define AM_JNI_EMBED (&AM_ANDROID_EMBEDDED_AOT_SYMBOL)
 #else
+#define AM_JNI_EMBED NULL
 #define AM_JNI_EMB_FLAG JNI_FALSE
 #endif
 #if !defined(ALIEN_TOUCH_WAVE3_SHELL) && !defined(ALIEN_TOUCH_AOT_ONLY)
@@ -72,66 +68,9 @@ typedef struct {
 #endif
 } AmJniSlot;
 
-static am_mutex_t g_slots_mu = AM_MUTEX_INIT;
+#define AM_JNI_BRIDGE_ABI
+#include "am_jni_leaf_s.h"
 static AmJniSlot g_slots[AM_JNI_MAX_SLOTS];
-
-/* Compile-time ABI pinning for all structs, fields, enums, and constants mirrored in lib/touch/am_jni_leaf_s.aln. */
-#define FIELD(T, f, off, bytes) (offsetof(T, f) == (off) && sizeof(((const T *)0)->f) == (bytes))
-#define TYPED(T, f, off, ty) (FIELD(T, f, off, sizeof(ty)) && _Generic(((const T *)0)->f, ty: 1, default: 0))
-_Static_assert(sizeof(uintptr_t) == 8U && sizeof(size_t) == 8U && sizeof(void *) == 8U &&
-               sizeof(bool) == 1U && sizeof(jint) == 4U && sizeof(jlong) == 8U &&
-               AM_JNI_MAX_SLOTS == 64U && AM_JNI_MAX_GEN == 0x7FFFFFFFU &&
-               AM_SLOT_OP_ACQUIRE == 0 && AM_SLOT_OP_DESTROY == 1 && AM_SLOT_OP_SET_APPLY_OFF == 2 &&
-               AM_SLOT_OP_SET_APPLY_ON == 3 && AM_SLOT_OP_FINISH_APPLY == 4 && AM_SLOT_OP_RELEASE == 5 &&
-               AM_SLOT_OP_RESET == 6 && AM_SLOT_OP_INSTALL == 7 &&
-               offsetof(AmJniSlot, in_use) == 0U && offsetof(AmJniSlot, busy) == 1U &&
-               offsetof(AmJniSlot, apply_in_progress) == 2U && offsetof(AmJniSlot, deferred_destroy) == 3U &&
-               FIELD(AmJniSlot, gen, 4, 4) && FIELD(AmJniSlot, owner_tid, 8, 8) && FIELD(AmJniSlot, app, 16, 8),
-               "LP64/AmJniSlot ABI drift");
-#ifdef AM_JNI_HAS_DEV_TAPE
-_Static_assert(sizeof(AmJniSlot) == 112U && AM_DEV_TAPE_BUF_BYTES == 65536U && sizeof(AmJniPendingTurn) >= 65548U &&
-               FIELD(AmJniPendingTurn, pending_token, 0, 8) && FIELD(AmJniPendingTurn, pending_len, 8, 4) &&
-               FIELD(AmJniPendingTurn, pending, 12, 65536), "DevTape ABI drift");
-#else
-_Static_assert(sizeof(AmJniSlot) == 96U, "AmJniSlot release stride ABI drift");
-#endif
-_Static_assert(AM_JNI_MAX_AOT_ENTRIES == 16 && AM_JNI_AOT_NAME_MAX == 128 && AM_MAX_EVENTS_PER_BATCH == 1024,
-               "JNI leaf capacity drift");
-_Static_assert(sizeof(AmPatchEnvelope) == 72 && sizeof(AmMeasureEnvelope) == 32 &&
-    FIELD(AmPatchEnvelope, pending_token, 0, 8) && FIELD(AmPatchEnvelope, code_epoch, 8, 4) &&
-    FIELD(AmPatchEnvelope, measure_env_gen, 12, 4) && FIELD(AmPatchEnvelope, patch_bytes, 16, 8) &&
-    FIELD(AmPatchEnvelope, patch_len, 24, 4) && FIELD(AmPatchEnvelope, consumed_count, 28, 4) &&
-    FIELD(AmPatchEnvelope, committed_text_rev_count, 40, 4) &&
-    FIELD(AmPatchEnvelope, committed_scroll_ack_count, 56, 4) && FIELD(AmMeasureEnvelope, pending_token, 0, 8) &&
-    FIELD(AmMeasureEnvelope, measure_env_gen, 8, 4) && FIELD(AmMeasureEnvelope, round, 12, 2) &&
-    FIELD(AmMeasureEnvelope, ammq_bytes, 16, 8) && FIELD(AmMeasureEnvelope, ammq_len, 24, 4) &&
-    sizeof(AmAsyncReceipt) == 8 && FIELD(AmAsyncReceipt, kind, 0, 1) && FIELD(AmAsyncReceipt, id, 4, 4) &&
-    sizeof(AmTextRevReceipt) == 8 && FIELD(AmTextRevReceipt, field_id, 0, 4) && FIELD(AmTextRevReceipt, rev, 4, 4) &&
-    sizeof(AmScrollAckReceipt) == 12 && FIELD(AmScrollAckReceipt, list_id, 0, 4) &&
-    FIELD(AmScrollAckReceipt, origin_scroll_gen, 4, 4) && FIELD(AmScrollAckReceipt, sample_seq, 8, 4),
-    "Envelope/Receipt ABI drift");
-_Static_assert(sizeof(AmAnimHandle) == 4 && FIELD(AmAnimHandle, slot, 0, 2) && FIELD(AmAnimHandle, generation, 2, 2) &&
-    AM_ANIM_MAX_SLOTS == 64 && AM_ANIM_INVALID_SLOT == 0xFFFF && AM_ANIM_FMT_Q4 == 0 && AM_ANIM_FMT_Q8 == 1 &&
-    sizeof(AmAnimOut) == 12 && FIELD(AmAnimOut, node_id, 0, 4) && FIELD(AmAnimOut, prop_kind, 4, 1) &&
-    FIELD(AmAnimOut, value_format, 5, 1) && FIELD(AmAnimOut, settled, 6, 1) && FIELD(AmAnimOut, value, 8, 4) &&
-    sizeof(AmVarListWindow) == 40 && TYPED(AmVarListWindow, first_idx, 0, uint32_t) &&
-    TYPED(AmVarListWindow, end_idx, 4, uint32_t) && FIELD(AmVarListWindow, window_origin_y_q4, 8, 8) &&
-    FIELD(AmVarListWindow, content_h_q4, 16, 8) && FIELD(AmVarListWindow, max_scroll_q4, 24, 8) &&
-    FIELD(AmVarListWindow, clamped_scroll_q4, 32, 8) && sizeof(AmPrimSection) == 24 &&
-    TYPED(AmPrimSection, id, 0, int64_t) && TYPED(AmPrimSection, top, 8, int64_t) &&
-    TYPED(AmPrimSection, height, 16, int64_t), "Anim/VarList/Prim ABI drift");
-#undef FIELD
-#undef TYPED
-_Static_assert(AM_OK == 0 && AM_STATUS_MEASURE_PENDING == 1 && AM_STATUS_PATCH_PENDING == 2 &&
-               AM_ERR_INVALID == -1 && AM_ERR_OOM == -7 && AM_ERR_WRONG_THREAD == -20 &&
-               AM_ERR_BUSY == -21 && AM_ERR_VERIFY == -22 && AM_ERR_PAYLOAD_TOO_LARGE == -27 &&
-               AM_PROFILE_LEGACY_V1 == 0 && AM_PROFILE_WAVE3_V1 == 1 && AM_PROFILE_UI_V1 == 2 && AM_PROFILE_MAX == 2 &&
-               AM_PATCH_BUF_BYTES == 4194304U && AM_BC_MAX_BYTES == 4194304U && AM_VARLIST_MAX_ITEMS == 65536U &&
-               AM_EFFECT_BUF_BYTES == 262144U && AM_EVENT_BUF_MAX_BYTES == 1048576U && AM_JNI_AMMR_MAX_BYTES == 6168U &&
-               AM_JNI_STACK_COPY_BYTES <= AM_JNI_AMMR_MAX_BYTES &&
-               AM_META_TOKEN == 1 && AM_META_PAYLOAD_LEN == 9 && AM_META_EXT_LEN == 10 &&
-               AM_VARLIST_COORD_MAX == INT64_C(70368744177664) && AM_PRIM_MAX_EXTENT_Q4 == INT64_C(1000000000),
-               "JNI constant ABI drift");
 
 static inline int64_t slot_op_code(int op) { return (int64_t)sizeof(AmJniSlot) | ((int64_t)op << 16); }
 static AmApp *slot_detach(uint32_t idx) {
@@ -145,36 +84,33 @@ static AmApp *slot_detach(uint32_t idx) {
 }
 
 #ifdef AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY
-static intptr_t lookup_aot_vtable(const uint8_t *name, const AmAotVTable *vt, bool reg) {
-  static _Alignas(8) uint8_t g_aot_entries[AM_JNI_MAX_AOT_ENTRIES * 144];
-  am_mutex_lock(&g_slots_mu);
-  intptr_t rc = am_jni_s_aot_op(g_aot_entries, sizeof(g_aot_entries), name, (intptr_t)vt, reg);
-  am_mutex_unlock(&g_slots_mu);
-#if AM_JNI_EMB_FLAG
 #ifndef AM_ANDROID_EMBEDDED_AOT_NAME
 #define AM_ANDROID_EMBEDDED_AOT_NAME NULL
 #endif
-  const uint8_t *en = (const uint8_t *)AM_ANDROID_EMBEDDED_AOT_NAME;
-  if (!reg && !rc && am_jni_s_aot_match(name, en)) return (intptr_t)&AM_ANDROID_EMBEDDED_AOT_SYMBOL;
-#endif
+static intptr_t lookup_aot_vtable(const char *name, const AmAotVTable *vt, bool reg) {
+  static _Alignas(8) uint8_t g_aot_entries[AM_JNI_MAX_AOT_ENTRIES * 144];
+  slots_lock();
+  intptr_t rc = am_jni_s_registry(g_aot_entries, sizeof(g_aot_entries), (const uint8_t *)name, (intptr_t)vt, reg,
+                                  (const uint8_t *)AM_ANDROID_EMBEDDED_AOT_NAME);
+  slots_unlock();
   return rc;
 }
 JNIEXPORT int JNICALL am_jni_register_aot_vtable(const char *name, const AmAotVTable *vtable) {
-  return (int)lookup_aot_vtable((const uint8_t *)name, vtable, true);
+  return (int)lookup_aot_vtable(name, vtable, true);
 }
 #endif
 
 /* Release already has the index; handle operations return it under the same lock as the detach decision. */
 static int slot_transition(jlong handle, int op, AmApp **app, uint32_t *idx) {
   int64_t i = handle;
-  am_mutex_lock(&g_slots_mu);
+  slots_lock();
   int rc = (int)am_jni_s_slot_op((uint8_t *)g_slots, sizeof(g_slots), slot_op_code(op), handle, g_thread_owner, &i);
   AmApp *td = rc == 1 ? slot_detach((uint32_t)i) : NULL;
   if (rc == AM_OK && app) {
     *app = g_slots[i].app;
     *idx = (uint32_t)i;
   }
-  am_mutex_unlock(&g_slots_mu);
+  slots_unlock();
   if (td) am_app_destroy(td);
   return rc == 1 ? AM_OK : rc;
 }
@@ -271,15 +207,15 @@ static jbyteArray finish_staged_core(JNIEnv *env, AmApp *app, int rc, const AmPa
   return out == op ? NULL : out;
 }
 
-static jlong jni_install_app(AmApp *app) {
+__attribute__((noinline)) static jlong jni_install_app(AmApp *app) {
   if (!app) return 0;
-  am_mutex_lock(&g_slots_mu);
+  slots_lock();
 #ifndef ALIEN_TOUCH_ANDROID_SHIM
   if (!g_thread_owner && g_last_owner != UINT64_MAX) g_thread_owner = ++g_last_owner;
 #endif
   jlong h = am_jni_s_slot_op((uint8_t *)g_slots, sizeof(g_slots), slot_op_code(AM_SLOT_OP_INSTALL),
                              (intptr_t)app, g_thread_owner, NULL);
-  am_mutex_unlock(&g_slots_mu);
+  slots_unlock();
   if (!h) am_app_destroy(app);
   return h;
 }
@@ -314,24 +250,20 @@ JNI_FN(nativeRegisterAot)(JNIEnv *env, jclass c, jlong h, jstring mod) {
     if (cl > 0) { (*env)->GetStringUTFRegion(env, mod, 0, cl, nb); if ((*env)->ExceptionCheck(env)) { slot_release(idx); return (jint)AM_ERR_INVALID; } }
     nb[ul] = '\0';
   }
-  const AmAotVTable *vt = (const AmAotVTable *)lookup_aot_vtable((const uint8_t *)nb, NULL, false);
+  const AmAotVTable *vt = (const AmAotVTable *)lookup_aot_vtable(nb, AM_JNI_EMBED, false);
   rc = vt ? am_app_register_aot(app, vt) : AM_ERR_INVALID;
   slot_release(idx); return (jint)rc;
 }
 #endif
 /* Shared slot-guarded simple app operations: 0=bind_embed, 1=commit, 2=ack_eff, 3=abort, 4=tape_stop, 5=tape_count. */
-static jint jni_slot_int_op(jlong h, int op, jlong a0, jint a1) {
+__attribute__((noinline)) static jint jni_slot_int_op(jlong h, int op, jlong a0, jint a1) {
   AmApp *app = NULL;
   uint32_t idx = 0;
   bool finish = op == 1 && a1;
   int rc = slot_transition(h, finish ? AM_SLOT_OP_FINISH_APPLY : AM_SLOT_OP_ACQUIRE, &app, &idx);
   if (!app) return rc;
   if (op == 0) {
-#if AM_JNI_EMB_FLAG
-    rc = am_app_register_aot(app, &AM_ANDROID_EMBEDDED_AOT_SYMBOL);
-#else
-    rc = AM_ERR_UNAVAILABLE;
-#endif
+    rc = AM_JNI_EMB_FLAG ? am_app_register_aot(app, AM_JNI_EMBED) : AM_ERR_UNAVAILABLE;
   } else if (op == 1) {
     rc = am_app_commit(app, (uint64_t)a0);
 #ifdef AM_JNI_HAS_DEV_TAPE
@@ -478,7 +410,7 @@ JNI_FN(nativeFinishApplyAndCommit)(JNIEnv *e, jclass c, jlong h, jlong tok) {
   return jni_slot_int_op(h, 1, tok, 1);
 }
 
-static jlong jni_query_u32(jlong h, uint32_t (*fn)(const AmApp *)) {
+__attribute__((noinline)) static jlong jni_query_u32(jlong h, uint32_t (*fn)(const AmApp *)) {
   AmApp *app = NULL; uint32_t idx = 0U; if (slot_acquire(h, &app, &idx) != AM_OK) return -1;
   jlong v = (jlong)fn(app); slot_release(idx); return v;
 }
@@ -492,5 +424,5 @@ JNI_FN_T(jboolean, nativeHasEmbeddedAot)(JNIEnv *e, jclass c) { (void)e; (void)c
 #include "am_jni_v2_prim.h"
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
 /* Prebuilt objects may lack --hidden; cover the leaves unused in release or AOT-only links too. */
-__asm__(".hidden am_jni_s_tape_turn\n.hidden am_jni_s_aot_op\n.hidden am_jni_s_cstr_eq\n.hidden am_jni_s_aot_match\n");
+__asm__(".hidden am_jni_s_tape_turn\n.hidden am_jni_s_registry\n.hidden am_jni_s_key_eq\n");
 #endif
