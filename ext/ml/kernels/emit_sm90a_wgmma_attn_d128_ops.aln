@@ -378,7 +378,7 @@
             (cat "  setp.eq.u32 %p0, " s-out ", 3; @%p0 mov.u32 " s-out ", 0; @%p0 xor.b32 " p-out ", " p-out ", 1;"))))
 
   ;; Emits one unrolled ping-pong KV pipeline step for D=128 FA3.
-  (def push-d128-step! ((sb !strbuf) (tag str) (pv-src str) (pk-dst str) (is-fp8 bool) (s-csv str) (o-csv str)) -> !strbuf
+  (def push-d128-step! ((sb !strbuf) (tag str) (pv-src str) (pk-dst str) (is-fp8 bool) (s-csv str) (o-csv str) (gap str)) -> !strbuf
     (let* ((mb-kf (if is-fp8 16 32))
            (mb-vf (fx+ mb-kf 24))
            (mb-ke (fx+ mb-vf 24))
@@ -387,7 +387,7 @@
            (v-tile-sh (if is-fp8 1024 2048))
            ((sb1 !strbuf)
             (c/push-lines! sb
-              '("  @!%p_is_wg1 bar.sync 1, 256;"
+              (list "  @!%p_is_wg1 bar.sync 1, 256;"
                 "  @%p_is_wg1  bar.sync 2, 256;"
                 "  add.u64 %rd_tnxt, %rd_tile, 1;")))
            ((sb2 !strbuf) (push-d128-adv-stg! sb1 "%r_stg" "%r_ph" "%r_stg2" "%r_ph2"))
@@ -401,7 +401,7 @@
            ((sb6 !strbuf) (push-d128-qk! sb5 is-fp8 s-csv))
            ((sb7 !strbuf) (if is-fp8 sb6 (push-d128-rescale-only! sb6 tag)))
            ((sb8 !strbuf)
-            (c/push-ln! sb7 (cat "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, " (str mb-vf) "; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+            (c/push-ln! sb7 (cat (cat (if is-fp8 gap "") "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, ") (str mb-vf) "; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
            ((sb9 !strbuf) (c/push-mbar-wait! sb8 (cat "L_WVF_" tag) "%r_mb_cur" "%r_ph"))
            ((sb10 !strbuf)
             (c/push-lines! sb9
@@ -424,7 +424,7 @@
                     "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];")))
            ((sb15 !strbuf) (if is-fp8 (push-d128-rescale-only! sb14 tag) sb14)))
       (c/push-lines! sb15
-        '("  mov.u64 %rd_tile, %rd_tnxt;"
+        (list (cat (if is-fp8 "" gap) "  mov.u64 %rd_tile, %rd_tnxt;")
           "  mov.u32 %r_stg, %r_stg2; mov.u32 %r_ph, %r_ph2;"))))
 
   ;; Emits 16 streaming global output stores for one row in D=128 FA3 epilogue.
@@ -447,7 +447,7 @@
         (push-ep-row! (c/push-lines! sb ls) (fx+ nt 1) q-base inv-r ob out-dt))))
 
   ;; Emits complete D=128 FA3 epilogue (jagged + dense BSHD LSE, optional norm, streaming O stores).
-  (def push-d128-epilogue! ((sb !strbuf) (is-fp8 bool) (out-dt str)) -> !strbuf
+  (def push-d128-epilogue! ((sb !strbuf) (is-fp8 bool) (out-dt str) (gap str)) -> !strbuf
     (let* ((lse-sub8 (if is-fp8 " @%p_l0v sub.f32 %ft0, %ft0, 0f41000000;" ""))
            (lse-sub8-1 (if is-fp8 " @%p_l1v sub.f32 %ft0, %ft0, 0f41000000;" ""))
            (o-al-mask (if (equal out-dt "bf16") "3" "1"))
@@ -471,15 +471,15 @@
                     "  setp.gtu.f32 %p_l0v, %f_l0, 0f00000000; setp.gtu.f32 %p_l1v, %f_l1, 0f00000000;"
                     "  mov.f32 %f_inv0, 0f00000000; mov.f32 %f_inv1, 0f00000000;"
                     "  @%p_l0v rcp.rn.f32 %f_inv0, %f_l0; @%p_l1v rcp.rn.f32 %f_inv1, %f_l1;"
-                    "  mov.f32 %f_rinv0, %f_inv0; mov.f32 %f_rinv1, %f_inv1;"
+                    (cat (if (not (equal gap "")) "  // Save raw inv_l before out_scale for optional training norm[2*row+1]\n" "") "  mov.f32 %f_rinv0, %f_inv0; mov.f32 %f_rinv1, %f_inv1;")
                     "  selp.f32 %f_inv0, %f_osc, %f_inv0, %p_hstu; selp.f32 %f_inv1, %f_osc, %f_inv1, %p_hstu;"
                     "  @!%p_hstu mul.f32 %f_inv0, %f_inv0, %f_osc; @!%p_hstu mul.f32 %f_inv1, %f_inv1, %f_osc;"
                     "  mov.u32 %r_t0, %tid.x; and.b32 %r_csub, %r_t0, 3; shl.b32 %r_csub2, %r_csub, 1;"
                     "  setp.eq.u32 %p_c0, %r_csub, 0; setp.ne.u64 %p_lse, %rd_lse, 0;"
                     "  and.pred %p_lse, %p_lse, %p_c0; not.pred %p_t1, %p_hstu; and.pred %p_lse, %p_lse, %p_t1;"
-                    "  setp.ne.u64 %p_norm, %rd_cuk, 0; and.pred %p_norm, %p_norm, %p_dense;"
+                    (cat (if (not (equal gap "")) "  // Optional dense-BSHD training norm (p_cu_q == 0 && p_cu_k != 0)\n" "") "  setp.ne.u64 %p_norm, %rd_cuk, 0; and.pred %p_norm, %p_norm, %p_dense;")
                     "  and.pred %p_norm, %p_norm, %p_c0; and.pred %p_norm, %p_norm, %p_t1;"
-                    "  and.pred %p_t1, %p_lse, %p_r0; @!%p_t1 bra L_SNRM0;"
+                    (cat (if (not (equal gap "")) "  // Row 0 LSE & optional norm\n" "") "  and.pred %p_t1, %p_lse, %p_r0; @!%p_t1 bra L_SNRM0;")
                     "  mov.f32 %ft0, 0fFF800000;"
                     (cat "  @%p_l0v lg2.approx.f32 %ft0, %f_l0;" lse-sub8 " @%p_l0v add.f32 %ft0, %ft0, %f_m0; @%p_l0v mul.f32 %ft0, %ft0, 0f3F317218;")
                     "  mad.lo.u64 %rd_t0, %rd_h, %rd_totQ, %rd_qr0;"

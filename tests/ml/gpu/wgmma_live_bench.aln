@@ -1,0 +1,6 @@
+;;; Optional benchmark entrypoint, linked only when cuBLAS is present.
+(import wgmma_live_cuda :as live)
+
+;; Preserve the original order: run numerical parity before measuring the same device.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (live/run! (lambda ((dev live/Device)) (live/benchmark! dev))))

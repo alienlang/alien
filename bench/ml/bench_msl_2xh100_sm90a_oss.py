@@ -24,9 +24,10 @@ import json
 import math
 import os
 import statistics
-import sys
+import subprocess
+import tempfile
 import time
-from dataclasses import dataclass
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -133,17 +134,77 @@ def bench_cg_pt_3x(fn, warmup: int = 8, iters: int = 30) -> List[float]:
 # ---------------------------------------------------------------------------
 
 
-def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
-    sys.path.insert(0, os.path.join(repo_root, "tools", "py"))
-    from alien_torch_backend import ptx_sm90a_wgmma as pm
-    from alien_torch_backend.test_ptx_sm90a_wgmma import _RawCudaCache
+def _wgmma_images(repo_root: str) -> dict:
+    """Compile once per suite, before CUDA graph capture. BF16 attention uses the runtime RPC."""
+    root = Path(repo_root).resolve()
+    images = {}
+    with tempfile.TemporaryDirectory(dir=root / "build", prefix="msl-wgmma-") as tmp:
+        cli = Path(tmp) / "wgmma-ptx"
+        # Hosted Alien programs export xa-cli-main as their argv entry automatically.
+        subprocess.run([
+            "build/alien", "--lib-dir", "lib", "--file", "ext/ml/kernels/wgmma_cli.aln",
+            "-O1", "--out-elf", cli,
+        ], cwd=root, check=True)
+        for dt, dim in [("e4m3", 128), ("bf16", 0), ("e4m3", 0)]:
+            data = subprocess.check_output([cli, "sm_90a", dt, "bf16", str(dim)], cwd=root)
+            name, smem, ptx = data.split(b"\n", 2)
+            if not name or not smem.isdigit() or not 0 < int(smem) <= 227 * 1024 or not ptx.strip():
+                raise ValueError(f"Invalid WGMMA CLI output for {dt}, dim={dim}")
+            images[dt, dim] = name, int(smem), ptx
+    return images
 
+
+def _cuda_check(rc: int, operation: str) -> None:
+    if rc:
+        raise RuntimeError(f"{operation} failed: CUDA error {rc}")
+
+
+def _load_wgmma(cu, cleanup: ExitStack, image):
+    """Load once and keep the module alive through the last graph replay."""
+    name, smem, ptx = image
+    module, fn = ctypes.c_void_p(), ctypes.c_void_p()
+    _cuda_check(cu.cuModuleLoadData(ctypes.byref(module), ptx), f"cuModuleLoadData({name!r})")
+    cleanup.callback(cu.cuModuleUnload, module)
+    _cuda_check(cu.cuModuleGetFunction(ctypes.byref(fn), module, name), f"cuModuleGetFunction({name!r})")
+    if smem > 49152:
+        # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+        _cuda_check(cu.cuFuncSetAttribute(fn, 8, smem), f"cuFuncSetAttribute({name!r})")
+
+    def launch(gx, gy, stream, args):
+        ptrs = (ctypes.c_void_p * len(args))(*(ctypes.addressof(arg) for arg in args))
+        _cuda_check(cu.cuLaunchKernel(fn, gx, gy, 1, 384, 1, 1, smem, ctypes.c_void_p(stream), ptrs, None),
+                    f"cuLaunchKernel({name!r})")
+
+    return launch
+
+
+def _tensor_map(cu, ptr: int, fp8: bool, dims: tuple, box: tuple, swizzle: int):
+    """Encode a contiguous, fastest-axis-first tensor as a 64-byte-aligned CUtensorMap."""
+    storage = ctypes.create_string_buffer(128 + 63)
+    desc = (ctypes.c_uint64 * 16).from_buffer(storage, -ctypes.addressof(storage) % 64)
+    rank = len(dims)
+    strides = [math.prod(dims[:i]) * (1 if fp8 else 2) for i in range(1, rank)]
+    # UINT8 for E4M3 bytes, BFLOAT16 otherwise; no interleave, 128B L2 promotion, no OOB fill.
+    _cuda_check(cu.cuTensorMapEncodeTiled(
+        ctypes.byref(desc), 0 if fp8 else 9, rank, ctypes.c_void_p(ptr),
+        (ctypes.c_uint64 * rank)(*dims), (ctypes.c_uint64 * (rank - 1))(*strides),
+        (ctypes.c_uint32 * rank)(*box), (ctypes.c_uint32 * rank)(*[1] * rank),
+        0, swizzle, 2, 0,
+    ), "cuTensorMapEncodeTiled")
+    return desc
+
+
+DT_BF16, DT_U8 = 8, 9
+
+
+def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
+    images = _wgmma_images(repo_root)
     configure_torch()
     dev = torch.device("cuda:0")
     torch.cuda.set_device(dev)
     torch.manual_seed(2026)
     num_sms = torch.cuda.get_device_properties(dev).multi_processor_count
-    cu = _RawCudaCache()
+    cu = ctypes.CDLL("libcuda.so.1")
 
     lib = ctypes.CDLL(lib_so)
     lib.alien_ml_ffi_gpu_create.argtypes = [ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32]
@@ -165,7 +226,6 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
     lib.alien_ml_ffi_download.argtypes = [
         ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64),
     ]
-    DT_F32, DT_BF16, DT_U8 = 0, 8, 9
     st = lib.alien_ml_ffi_gpu_create(b"cuda", 0, 1)
     assert st, "alien_ml_ffi_gpu_create failed"
 
@@ -209,38 +269,43 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
         lib.alien_ml_ffi_cgraph_free(st, gid.value)
         return reps
 
-    def bench_raw_cu_3x(launch_fn, warmup: int = 5, iters: int = 30) -> List[float]:
-        s = torch.cuda.Stream()
-        with torch.cuda.stream(s):
-            for _ in range(warmup):
-                launch_fn(s.cuda_stream)
-        s.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=s):
-            launch_fn(s.cuda_stream)
-        for _ in range(5):
-            g.replay()
-        torch.cuda.synchronize()
-        reps = []
-        for _ in range(3):
-            t0, t1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            t0.record()
-            for _ in range(iters):
-                g.replay()
-            t1.record()
-            torch.cuda.synchronize()
-            reps.append(round(t0.elapsed_time(t1) / iters, 4))
-        del g
-        return reps
+    def free(*handles):
+        for h in handles:
+            lib.alien_ml_ffi_free(st, h)
 
-    rpc("V1 1 FLASH_ATTN_PREPARE")
-    rpc("V1 1 FP8_LT_PREPARE 0")
+    try:
+        rpc("V1 1 FLASH_ATTN_PREPARE")
+        rpc("V1 1 FP8_LT_PREPARE 0")
+        with ExitStack() as cleanup:
+            kernels = {key: _load_wgmma(cu, cleanup, image) for key, image in images.items()}
+            fa3_res = _bench_fa3(dev, cu, kernels["e4m3", 128], upload_torch, download_bf16, rpc, free, bench_cg_aln_3x)
+            sa_h = int(rpc("V1 1 FILL f32 1 1.0"))
+            sb_h = int(rpc("V1 1 FILL f32 1 1.0"))
+            sa_pt = torch.tensor(1.0, device=dev, dtype=torch.float32)
+            sb_pt = torch.tensor(1.0, device=dev, dtype=torch.float32)
+            gemm_res = _bench_dense(dev, upload_torch, rpc, free, bench_cg_aln_3x, sa_h, sb_h, sa_pt, sb_pt)
+            gg_res = _bench_grouped(dev, cu, kernels, num_sms, sa_pt, sb_pt)
+            ew_res = _bench_elementwise(dev, upload_torch, rpc, free, bench_cg_aln_3x)
+            free(sa_h, sb_h)
+    finally:
+        lib.alien_ml_ffi_destroy(st)
+    torch.cuda.empty_cache()
+    gc.collect()
+    return {
+        "flash_attention_3_d128": fa3_res,
+        "dense_gemm_cublaslt": gemm_res,
+        "persistent_grouped_gemm_sm90a": gg_res,
+        "fused_elementwise_and_gemv": ew_res,
+    }
 
+
+def _bench_wgmma_3x(launch, gx, gy, args):
+    # bench_cg_pt_3x selects the same side stream for warmup and capture.
+    return bench_cg_pt_3x(lambda: launch(gx, gy, torch.cuda.current_stream().cuda_stream, args), warmup=5)
+
+
+def _bench_fa3(dev, cu, launch, upload_torch, download_bf16, rpc, free, bench_cg_aln_3x):
     fa3_res: Dict[str, Any] = {}
-    kn_bf, kp_bf = pm.emit_sm90a_jagged_attn_fwd_ptx("bf16", 128, "bf16")
-    kn_f8, kp_f8 = pm.emit_sm90a_jagged_attn_fwd_ptx("e4m3", 128, "bf16")
-    sm_bf = pm.sm90a_attn_smem_bytes("bf16", 128)
-    sm_f8 = pm.sm90a_attn_smem_bytes("e4m3", 128)
     for causal in [False, True]:
         for B, H, H_kv, S in [(4, 32, 8, 2048), (2, 32, 8, 8192), (1, 32, 8, 16384)]:
             D = 128
@@ -267,15 +332,14 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
                 lambda: rpc(f"V1 1 FLASH_ATTN_FWD {qh} {kh} {vh} {oh} {lh} 0 {B} {H} {H_kv} {S} {S} {D} {eff_sc} {c_flag} bshd")
             )
             o_aln_bf = download_bf16(oh, (B, S, H, D))
-            for h in [qh, kh, vh, oh, lh]:
-                lib.alien_ml_ffi_free(st, h)
+            free(qh, kh, vh, oh, lh)
 
             qf = q_j.to(torch.float8_e4m3fn)
             kf = k_j.to(torch.float8_e4m3fn)
             vf = v_j.to(torch.float8_e4m3fn)
-            tmq8 = cu.encode_tmap_3d(qf.data_ptr(), True, D, H, tot, 64, 1, 64, 2)
-            tmk8 = cu.encode_tmap_3d(kf.data_ptr(), True, D, H_kv, tot, 64, 1, 128, 2)
-            tmv8 = cu.encode_tmap_3d(vf.data_ptr(), True, D, H_kv, tot, 64, 1, 128, 0)
+            tmq8 = _tensor_map(cu, qf.data_ptr(), True, (D, H, tot), (64, 1, 64), 2)
+            tmk8 = _tensor_map(cu, kf.data_ptr(), True, (D, H_kv, tot), (64, 1, 128), 2)
+            tmv8 = _tensor_map(cu, vf.data_ptr(), True, (D, H_kv, tot), (64, 1, 128), 0)
             a_f8 = [
                 tmq8, tmk8, tmv8, ctypes.c_uint64(0), ctypes.c_uint64(0),
                 ctypes.c_uint64(out_j.data_ptr()), ctypes.c_uint64(lse_j.data_ptr()),
@@ -283,7 +347,7 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
                 ctypes.c_int64(H), ctypes.c_int64(H_kv), ctypes.c_float(eff_sc),
                 ctypes.c_float(1.0), ctypes.c_int32(mode),
             ]
-            r_f8 = bench_raw_cu_3x(lambda cs: cu.launch(kn_f8, kp_f8, gx, gy, 384, sm_f8, cs, a_f8))
+            r_f8 = _bench_wgmma_3x(launch, gx, gy, a_f8)
 
             q_pt = q_j.view(B, S, H, D).transpose(1, 2).contiguous()
             k_pt = k_j.view(B, S, H_kv, D).transpose(1, 2).contiguous()
@@ -317,11 +381,11 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
                 f"PT-SDPA={m_pt:.3f}ms ({fa3_res[key]['pytorch_sdpa_bf16_tflops']:.1f} TF)"
             )
 
+    return fa3_res
+
+
+def _bench_dense(dev, upload_torch, rpc, free, bench_cg_aln_3x, sa_h, sb_h, sa_pt, sb_pt):
     gemm_res: Dict[str, Any] = {}
-    sa_h = int(rpc("V1 1 FILL f32 1 1.0"))
-    sb_h = int(rpc("V1 1 FILL f32 1 1.0"))
-    sa_pt = torch.tensor(1.0, device=dev, dtype=torch.float32)
-    sb_pt = torch.tensor(1.0, device=dev, dtype=torch.float32)
     for M, K, N in [(4096, 4096, 4096), (8192, 8192, 8192), (8192, 8192, 28672)]:
         flops = 2.0 * M * K * N
         # Bit-exact SAME randn inputs uploaded to Alien & run on PyTorch (zero FILL confound!)
@@ -332,8 +396,7 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
         bh = upload_torch(xb_nk, DT_BF16)
         ch = int(rpc(f"V1 1 ALLOC bf16 {M * N}"))
         r_abf = bench_cg_aln_3x(lambda: rpc(f"V1 1 XFORM_GEMM {ah} {bh} {ch} 1 {M} {N} {K} 0 1 {K} {K} {N} 0 0 0 1.0 0.0"))
-        for h in [ah, bh, ch]:
-            lib.alien_ml_ffi_free(st, h)
+        free(ah, bh, ch)
         r_pbf = bench_cg_pt_3x(lambda: torch.matmul(xa, xb))
 
         # FP8 cuBLASLt on bit-exact SAME e4m3fn randn inputs
@@ -344,8 +407,7 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
         bh8 = upload_torch(xb8_nk.view(torch.uint8), DT_U8)
         dh8 = int(rpc(f"V1 1 ALLOC bf16 {M * N}"))
         r_af8 = bench_cg_aln_3x(lambda: rpc(f"V1 1 FP8_LT_GEMM {ah8} {bh8} {dh8} {sa_h} {sb_h} {M} {N} {K} 0"))
-        for h in [ah8, bh8, dh8]:
-            lib.alien_ml_ffi_free(st, h)
+        free(ah8, bh8, dh8)
         r_pf8 = bench_cg_pt_3x(
             lambda: torch._scaled_mm(xa8, xb8, scale_a=sa_pt, scale_b=sb_pt, out_dtype=torch.bfloat16, use_fast_accum=False)
         )
@@ -370,13 +432,16 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
             f"({gemm_res[key]['fp8_speedup_vs_pytorch']:.2f}x)"
         )
 
+    return gemm_res
+
+
+def _bench_grouped(dev, cu, kernels, num_sms, sa_pt, sb_pt):
     # SM90a 3-WG Warp-Specialized Persistent Grouped GEMM (MoE G=8 & dense 8192x8192x28672)
     gg_res: Dict[str, Any] = {}
-    sm_gg = pm.sm90a_ggemm_smem_bytes()
     for dt in ["bf16", "e4m3"]:
         is_fp8 = dt == "e4m3"
         bk = 128 if is_fp8 else 64
-        kn_g, kp_g = pm.emit_sm90a_persistent_grouped_gemm_ptx(dt, "bf16")
+        launch = kernels[dt, 0]
         for G, M, K, N in [(8, 8192, 4096, 4096), (1, 8192, 8192, 28672)]:
             gms = [M // G] * G
             offs = torch.tensor([0] + list(torch.cumsum(torch.tensor(gms), 0).tolist()), device=dev, dtype=torch.int32)
@@ -387,15 +452,15 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
                 x = torch.randn(M, K, device=dev, dtype=torch.bfloat16) * 0.25
                 w = torch.randn(G, N, K, device=dev, dtype=torch.bfloat16) * 0.25
             out = torch.empty(M, N, device=dev, dtype=torch.bfloat16)
-            tmx = cu.encode_tmap_2d(x.data_ptr(), is_fp8, K, M, bk, 128, 3)
-            tmw = cu.encode_tmap_3d(w.data_ptr(), is_fp8, K, N, G, bk, 128, 1, 3)
+            tmx = _tensor_map(cu, x.data_ptr(), is_fp8, (K, M), (bk, 128), 3)
+            tmw = _tensor_map(cu, w.data_ptr(), is_fp8, (K, N, G), (bk, 128, 1), 3)
             a_g = [
                 tmx, tmw, ctypes.c_uint64(offs.data_ptr()), ctypes.c_uint64(0), ctypes.c_uint64(0),
                 ctypes.c_uint64(out.data_ptr()), ctypes.c_int64(G), ctypes.c_int64(M),
                 ctypes.c_int64(K), ctypes.c_int64(N), ctypes.c_float(1.0), ctypes.c_float(1.0),
                 ctypes.c_int32(0), ctypes.c_int32(0),
             ]
-            r_ag = bench_raw_cu_3x(lambda cs: cu.launch(kn_g, kp_g, num_sms, 1, 384, sm_gg, cs, a_g))
+            r_ag = _bench_wgmma_3x(launch, num_sms, 1, a_g)
             if is_fp8:
                 r_pg = bench_cg_pt_3x(
                     lambda: [torch._scaled_mm(x[g * (M // G):(g + 1) * (M // G)], w[g].t(), scale_a=sa_pt, scale_b=sb_pt, out_dtype=torch.bfloat16, use_fast_accum=False) for g in range(G)]
@@ -416,6 +481,10 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
             }
             print(f"  [GroupedGEMM {key}] Alien={gg_res[key]['alien_tflops']} vs PT={gg_res[key]['pytorch_tflops']} TF ({gg_res[key]['speedup_vs_pytorch']:.2f}x)")
 
+    return gg_res
+
+
+def _bench_elementwise(dev, upload_torch, rpc, free, bench_cg_aln_3x):
     # Fused elementwise & Decode GEMV (bit-exact SAME randn inputs for Alien & PyTorch!)
     ew_res: Dict[str, Any] = {}
     M, D, FF = 8192, 8192, 28672
@@ -428,8 +497,7 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
     xsh = int(rpc(f"V1 1 ALLOC bf16 {M * D}"))
     yh = int(rpc(f"V1 1 ALLOC bf16 {M * D}"))
     r_rrn_a = bench_cg_aln_3x(lambda: rpc(f"V1 1 XFORM_RESIDUAL_RMSNORM_FWD {xh} {rh} 0 {wh} {xsh} {yh} 0 {M} {D} 1e-5"))
-    for h in [xh, rh, wh, xsh, yh]:
-        lib.alien_ml_ffi_free(st, h)
+    free(xh, rh, wh, xsh, yh)
     fn_rrn = torch.compile(lambda x, r, w: (x + r, F.rms_norm(x + r, (D,), w, 1e-5)))
     r_rrn_p = bench_cg_pt_3x(lambda: fn_rrn(xp, rp, wp))
     m_ra, m_rp = med3(r_rrn_a), med3(r_rrn_p)
@@ -443,8 +511,7 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
     gh = upload_torch(gp, DT_BF16)
     oh = int(rpc(f"V1 1 ALLOC bf16 {M * FF}"))
     r_sg_a = bench_cg_aln_3x(lambda: rpc(f"V1 1 XFORM_SWIGLU_FWD {gh} {gh}+{FF} {oh} {M} {FF} {2 * FF}"))
-    for h in [gh, oh]:
-        lib.alien_ml_ffi_free(st, h)
+    free(gh, oh)
     fn_sg = torch.compile(lambda g: F.silu(g[:, :FF]) * g[:, FF:])
     r_sg_p = bench_cg_pt_3x(lambda: fn_sg(gp))
     m_sa, m_sp = med3(r_sg_a), med3(r_sg_p)
@@ -461,8 +528,7 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
     bh = upload_torch(b1_nk, DT_BF16)
     ch = int(rpc("V1 1 ALLOC bf16 28672"))
     r_gv_a = bench_cg_aln_3x(lambda: rpc(f"V1 1 XFORM_BF16_GEMV {ah} {bh} {ch} 1 28672 8192"))
-    for h in [ah, bh, ch]:
-        lib.alien_ml_ffi_free(st, h)
+    free(ah, bh, ch)
     r_gv_p = bench_cg_pt_3x(lambda: torch.matmul(a1, b1))
     m_ga, m_gp = med3(r_gv_a), med3(r_gv_p)
     ew_res["decode_gemv_1x8192x28672"] = {
@@ -470,18 +536,7 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
         "pytorch_ms": m_gp, "pytorch_reps_ms": r_gv_p, "pytorch_hbm_tb_s": round((28672.0 * 8192 * 2) / (m_gp * 1e9), 2),
         "speedup_vs_pytorch": round(m_gp / m_ga, 3),
     }
-
-    lib.alien_ml_ffi_free(st, sa_h)
-    lib.alien_ml_ffi_free(st, sb_h)
-    lib.alien_ml_ffi_destroy(st)
-    torch.cuda.empty_cache()
-    gc.collect()
-    return {
-        "flash_attention_3_d128": fa3_res,
-        "dense_gemm_cublaslt": gemm_res,
-        "persistent_grouped_gemm_sm90a": gg_res,
-        "fused_elementwise_and_gemv": ew_res,
-    }
+    return ew_res
 
 
 # ---------------------------------------------------------------------------

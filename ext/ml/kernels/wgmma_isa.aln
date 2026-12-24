@@ -1,0 +1,172 @@
+;;; Register-scheduled lowering for the standalone benchmark ABI. Use the same
+;;; checked PTX backends as GIR, but preserve the benchmark's register names,
+;;; instruction ordering, predication and whitespace rather than allocating
+;;; fresh temporaries. No runtime daemon imports this module.
+(module wgmma_isa
+  (import ptx_emit_cabi :as cg)
+  (import ptx_emit_cabi_sm100 :as types)
+  (import ml.ptx_emit_sm80 :as sm)
+  (import ml.cuda_hopper_sm90a_isa :as hopper)
+  (import ptx_emit_sm90a :as wg)
+  (import str :as s)
+  (export nullary unary binary ternary quaternary guard reg param tensor-map entry func header
+          registers tma register-limit ss rs warp-mma copy16 copy-note shuffle)
+
+  ;; Propagate backend validation errors instead of producing a partial image.
+  (def- checked ((r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cat "WGMMA lowering: " (cdr r)))))
+
+  ;; Only single-instruction lowerings are legal inside a predicated slot.
+  (def- line ((r (pair sym any))) -> str
+    (let ((xs (checked r)))
+      (if (fx= (len xs) 1) (car xs) (error "expected a single instruction"))))
+
+  ;; Validate PTX version against the actual architecture, not the host GPU.
+  (def header ((version str) (target str)) -> str
+    (let ((arch (cond ((equal target "sm_90a") 'sm_90a) ((equal target "sm_89") 'sm_89)
+                      ((equal target "sm_80") 'sm_80) (t (error "unsupported target")))))
+      (checked (cg/cabi-module-header arch version nil))))
+
+  ;; The entry line is shared with the native Hopper ISA emitter. Parameters
+  ;; are grouped separately because the pointer and tensor-map ABIs differ.
+  (def entry ((name str)) -> str
+    (car (hopper/entry-hdr (sm/sanitize-kernel-name name) nil 128 nil)))
+
+  ;; Emit a declaration from storage, type and identifier fields.
+  (def- declaration ((storage sym) (ty sym) (names str)) -> str
+    (let ((suffix (if (eq storage 'param) (checked (types/param-ptx-ty-checked ty))
+                    (case ty ((pred) "pred") ((b16 b32 f32 u32 u64 s32 s64) (types/ptx-ty ty))
+                      (else (error "invalid physical register type"))))))
+      (string-join (list (cat "." (str storage)) (cat "." suffix) names) " ")))
+
+  ;; Reject duplicate registers in the same declaration group.
+  (def- unique! ((names (list str)) (seen any)) -> bool
+    (if (null names) t
+      (let ((r (car names)))
+        (if (or (fx= (len r) 0) (has seen r) (fx>= (string-find r ";" 0) 0))
+          (error (cat "invalid or duplicate register: " r)) (unique! (cdr names) (put seen r t))))))
+
+  ;; Physical registers are declared together by storage class, not individually.
+  (def reg ((ty sym) (names (list str))) -> str
+    (if (null names) (error "empty register declaration")
+      (progn (unique! names (map)) (cat "  " (declaration 'reg ty (string-join names ", ")) ";"))))
+
+  ;; Preserve raw parameter names so offsets agree with the driver arguments.
+  (def param ((ty sym) (name str)) -> str
+    (declaration 'param ty (sm/ptx-ident name)))
+
+  ;; By-value CUtensorMap arguments occupy 128 bytes with 64-byte alignment.
+  (def tensor-map ((name str)) -> str
+    (string-join (list ".param" ".align" "64" ".b8" (cat (sm/ptx-ident name) "[128]")) " "))
+
+  ;; Ampere software conversion functions use register rather than parameter ABI.
+  (def func ((name str) (out-type sym) (out str) (in-type sym) (arg str)) -> str
+    (cat ".func (" (declaration 'reg out-type out) ") " (sm/ptx-ident name) "("
+         (declaration 'reg in-type arg) ") {"))
+
+  ;; Construct ordered operand vectors for the tensor-core lowerings.
+  (def- reg-loop ((prefix str) (n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (reg-loop prefix (fx- n 1) (cons (cat prefix (str (fx- n 1))) acc))))
+
+  ;; A warp owns four accumulator registers, a warpgroup owns 32 or 128.
+  (def registers ((prefix str) (n i64)) -> (list str) (reg-loop prefix n nil))
+
+  ;; Hopper validates the number of coordinates against the tensor rank.
+  (def tma ((dst str) (map-reg str) (coords (list str)) (barrier str)) -> str
+    (line (wg/emit-tma-load-line (len coords) dst map-reg coords barrier nil)))
+
+  ;; Enforce the ISA's range and eight-register granularity.
+  (def register-limit ((dir sym) (n i64)) -> str (line (wg/emit-setmaxnreg-line dir n)))
+
+  ;; SS: both operands are shared-memory descriptors. K depth depends on dtype.
+  (def ss ((fp8 bool) (wide bool) (acc (list str)) (scale i64)) -> str
+    (let ((shape
+            (cond
+              (wide (if fp8 'm64n256k32 'm64n256k16))
+              (fp8 'm64n64k32)
+              (t 'm64n64k16)))
+          (ty (if fp8 'e4m3 'bf16)))
+      (line (wg/emit-wgmma-mma-async-line 'ss shape 'f32 ty ty acc "%rd_da" "%rd_db" scale 1 1 0 0))))
+
+  ;; RS: four packed probability registers and the V descriptor. Only BF16
+  ;; uses the transpose immediate; the FP8 producer transposes V explicitly.
+  (def rs ((fp8 bool) (acc (list str)) (stage str)) -> str
+    (let ((ty (if fp8 'e4m3 'bf16)) (a (registers (cat "%a" stage "_") 4)))
+      (line (wg/emit-wgmma-mma-async-line 'rs (if fp8 'm64n64k32 'm64n64k16) 'f32 ty ty
+              acc a "%rd_db" 1 1 1 0 (if fp8 0 1)))))
+
+  ;; Keep the legacy compact vector spelling while retaining backend checks
+  ;; on MMA shape, target, input types and the sizes of all four fragments.
+  (def warp-mma ((fp8 bool) (acc (list str)) (group str)) -> str
+    (let* ((ty (if fp8 'e4m3 'bf16)) (target (if fp8 'sm_89 'sm_80))
+           (a (registers (if (equal group "") "%a" (cat "%a" group "_")) 4))
+           (ins (line (sm/emit-mma-sync-line (if fp8 'm16n8k32 'm16n8k16) ty ty 'f32 'f32
+                          acc a (registers "%b" 2) acc nil nil target))))
+      (s/replace-all ins ", %" ",%")))
+
+  ;; Native fixed-width global to shared copies require a 16-byte aligned tile.
+  (def copy16 ((dst str) (src str)) -> str (line (sm/emit-cp-async-v2-line 'cg 16 dst src)))
+
+  ;; Document precisely the copy form selected by the backend.
+  (def copy-note () -> str
+    (let ((ins (copy16 "%r_dst" "%rd_idx")))
+      (cat "  // 16B alignment check for " (sub ins 0 (string-find ins " " 0)) " (both X and W base & row stride K*eb)")))
+
+  ;; Butterfly reductions use the full active warp mask and an explicit clamp.
+  (def shuffle ((dst str) (src str) (off str) (clamp str) (mask str)) -> str
+    (line (sm/emit-shfl-sync-line 'bfly dst src off clamp mask)))
+
+  ;; A predicate guards exactly one instruction, never a line group.
+  (def guard ((pred str) (ins str)) -> str
+    (if (or (fx= (len pred) 0) (not (fx= (string-find ins ";" 0) (fx- (len ins) 1))))
+      (error "invalid predicated instruction") (cat "@" pred " " ins)))
+
+  ;; Scalar slots have a closed opcode set per arity. An operand cannot
+  ;; introduce another instruction, line or label into a scheduled group.
+  (def- operand ((x str)) -> str
+    (if (or (fx= (len x) 0) (fx>= (string-find x ";" 0) 0) (fx>= (string-find x "\n" 0) 0)
+            (fx>= (string-find x ":" 0) 0)) (error (cat "invalid operand: " x)) x))
+
+  ;; Zero-operand completion and memory ordering instructions.
+  (def nullary ((op sym)) -> str
+    (case op
+      ((cp.async.commit_group fence.mbarrier_init.release.cluster fence.proxy.async.shared::cta
+        ret wgmma.commit_group.sync.aligned wgmma.fence.sync.aligned) (cat (str op) ";"))
+      (else (error "invalid nullary opcode"))))
+
+  ;; Control-flow labels and immediate barrier slots.
+  (def unary ((op sym) (a str)) -> str
+    (case op
+      ((bar.sync bra cp.async.wait_group wgmma.wait_group.sync.aligned) (cat (str op) " " (operand a) ";"))
+      (else (error "invalid unary opcode"))))
+
+  ;; Two operands: loads/stores, moves, conversions and unary math.
+  (def binary ((op sym) (a str) (b str)) -> str
+    (case op
+      ((clz.b32 cvt.rn.bf16.f32 cvt.u32.u16 cvt.u32.u64 cvt.u64.s32 cvt.u64.u32 cvta.param.u64
+        ex2.approx.ftz.f32 ld.global.b16 ld.global.f32 ld.global.s32 ld.global.u16 ld.global.u8
+        ld.param.f32 ld.param.s32 ld.param.u64 ld.shared.b32 ld.shared.u8 lg2.approx.f32
+        mbarrier.arrive.shared::cta.b64 mbarrier.init.shared::cta.b64 mov.b16 mov.b32 mov.b64 mov.f32
+        mov.u32 mov.u64 not.pred rcp.approx.ftz.f32 rcp.rn.f32 st.global.b16 st.global.b32 st.global.f32
+        st.global.u8 st.global.v2.f32 st.shared.b16 st.shared.b32 st.shared.u8 st.shared.v4.b32)
+       (cat (str op) " " (operand a) ", " (operand b) ";"))
+      (else (error "invalid binary opcode"))))
+
+  ;; Three operands: comparisons, ALU, packed conversions, calls and barriers.
+  (def ternary ((op sym) (a str) (b str) (c str)) -> str
+    (case op
+      ((add.f32 add.u32 add.u64 and.b32 and.b64 and.pred call cvt.rn.bf16x2.f32 cvt.rn.satfinite.e4m3x2.f32
+        div.u32 div.u64 max.f32 max.nan.f32 max.s32 mbarrier.arrive.expect_tx.shared::cta.b64
+        mbarrier.try_wait.parity.shared::cta.b64 min.f32 min.u32 min.u64 mul.f32 mul.lo.u32 mul.lo.u64
+        or.b32 or.b64 rem.u32 rem.u64 setp.eq.s32 setp.eq.u32 setp.eq.u64 setp.ge.u32 setp.ge.u64
+        setp.gt.u32 setp.gtu.f32 setp.le.u64 setp.lt.f32 setp.lt.u32 setp.lt.u64 setp.ne.u32 setp.ne.u64
+        shl.b32 shl.b64 shr.u32 shr.u64 sub.f32 sub.u32 sub.u64 xor.b32)
+       (cat (if (eq op 'max.nan.f32) "max.NaN.f32" (str op)) " " (operand a) ", " (operand b) ", " (operand c) ";"))
+      (else (error "invalid ternary opcode"))))
+
+  ;; Four operands: fused arithmetic and predicate selection.
+  (def quaternary ((op sym) (a str) (b str) (c str) (d str)) -> str
+    (case op
+      ((fma.rn.f32 mad.lo.u32 mad.lo.u64 selp.f32)
+       (cat (str op) " " (operand a) ", " (operand b) ", " (operand c) ", " (operand d) ";"))
+      (else (error "invalid quaternary opcode")))))

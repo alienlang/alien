@@ -1,0 +1,102 @@
+;;; Single-entry PTX for raw driver benchmarks. Unlike the runtime GIR bundles,
+;;; these have a fixed register schedule, textual layout and per-entry prelude.
+(module wgmma_standalone
+  (import wgmma_standalone_attn :as a)
+  (import wgmma_standalone_gemm :as g)
+  (import wgmma_standalone_fb_attn :as fa)
+  (import wgmma_standalone_fb_gemm :as fg)
+  (import wgmma_standalone_common :as sw)
+  (import wgmma_isa :as isa)
+  (import emit_sm90a_wgmma_common :as c)
+  (export valid? kernel-name smem ptx emit bundle)
+
+  ;; Both input formats are valid on every target.
+  (def- dtype? ((dt str)) -> bool (or (equal dt "bf16") (equal dt "e4m3")))
+
+  ;; DIM 0 selects grouped GEMM. Only GEMM permits an f32 output.
+  (def valid? ((arch str) (dt str) (out str) (d i64)) -> bool
+    (and (or (equal arch "sm_90a") (equal arch "sm_89") (equal arch "sm_80"))
+         (dtype? dt) (or (dtype? out) (and (fx= d 0) (equal out "f32")))
+         (or (fx= d 0) (fx= d 64) (fx= d 128) (fx= d 192) (fx= d 256))))
+
+  ;; Match the driver ABI, including the architecture suffix on fallback entries.
+  (def kernel-name ((arch str) (dt str) (out str) (d i64)) -> str
+    (let ((h (equal arch "sm_90a")))
+      (cat (if h "alien_sm90a_" "alien_fb_") (if (fx= d 0) "grouped_gemm_" "jag_attn_fwd_")
+           dt "_" out (if (fx= d 0) "" (cat "_d" (str d))) (if h "" (cat "_" arch)))))
+
+  ;; Dynamic bytes only. Fallback GEMM uses statically allocated shared memory.
+  (def smem ((arch str) (dt str) (d i64)) -> i64
+    (let ((h (equal arch "sm_90a")) (fp8 (equal dt "e4m3")))
+      (cond
+        ((fx= d 0) (if h 148480 0))
+        ((and h (fx= d 128)) (if fp8 148480 230400))
+        (h (fx+ 1024 (if fp8 (fx+ (fx* 256 d) 4096) (fx* 512 d))))
+        (t (let* ((native (and (equal arch "sm_89") fp8))
+                  (stride (if native (fx+ d 16) (fx* 2 (fx+ d 8))))
+                  (k (fx* 32 stride)) (v (fx* d (if native 48 80))))
+             (fx+ (fx* 64 stride) (if (fx> k v) k v)))))))
+
+  ;; Emit only the dynamic slab and conversion helpers used by this specialization.
+  (def- prelude! ((sb !strbuf) (arch str) (dt str) (out str) (d i64)) -> !strbuf
+    (let* ((h (equal arch "sm_90a"))
+           (sm80 (equal arch "sm_80"))
+           (version
+             (cond
+               (h "8.7")
+               (sm80 "7.8")
+               (t "8.4")))
+           ((hdr !strbuf) (strbuf-push-str! sb (isa/header version arch)))
+           ((funcs !strbuf) (if (and sm80 (or (equal dt "e4m3") (equal out "e4m3")))
+                              (c/push-ln! (sw/push-sw-ofp8-funcs! hdr) "") hdr)))
+      (if (or h (fx> d 0))
+        (strbuf-push-str! funcs (cat ".extern .shared .align " (if h "1024" "128") " .b8 dyn_smem[];\n\n"))
+        funcs)))
+
+  ;; Standalone GEMM expects monotone group offsets as in the benchmark.
+  ;; The hardened runtime GIR path has its own overlapping-group scheduler.
+  (def- body! ((sb !strbuf) (arch str) (dt str) (out str) (d i64)) -> !strbuf
+    (let ((h (equal arch "sm_90a")))
+      (cond ((and h (fx= d 0)) (g/emit-sm90a-grouped-gemm! sb dt out))
+            (h (a/emit-sm90a-jagged-attn-fwd! sb dt d out))
+            ((fx= d 0) (fg/emit-fb-grouped-gemm! sb dt arch out))
+            (t (fa/emit-fb-jagged-attn-fwd! sb dt d arch out)))))
+
+  ;; Reject unsupported combinations before allocating the single-entry buffer.
+  (def ptx ((arch str) (dt str) (out str) (d i64)) -> str
+    (if (not (valid? arch dt out d)) (error "unsupported WGMMA kernel")
+      (strbuf-to-str (body! (prelude! (strbuf-new 280000) arch dt out d) arch dt out d))))
+
+  ;; Reproduce the three PTX arrays of the old header without generating C.
+  ;; Stripping each per-entry declaration left its separating blank lines,
+  ;; including two extra lines for the software FP8 functions on Ampere.
+  (def- group! ((sb !strbuf) (arch str) (dt str) (out str) (dims (list i64))) -> !strbuf
+    (if (null dims) sb
+      (let* ((d (car dims))
+             (pad (if (and (fx= d 0) (not (equal arch "sm_90a"))) "\n" "\n\n"))
+             (sw (and (equal arch "sm_80") (equal dt "e4m3")))
+             ((start !strbuf) (strbuf-push-str! sb (if sw (cat pad "\n\n") pad))))
+        (group! (body! start arch dt out d) arch dt out (cdr dims)))))
+
+  ;; Build the 12 attention and five GEMM entries in header order.
+  (def bundle ((arch str)) -> str
+    (if (not (valid? arch "bf16" "bf16" 0)) (error "unsupported bundle target")
+      (let* ((dims '(64 128 192 256))
+             (version (cond ((equal arch "sm_90a") "8.7") ((equal arch "sm_89") "8.4") (t "7.8")))
+             (hdr (isa/header version arch))
+             ((sb !strbuf) (strbuf-new 2800000))
+             ((top !strbuf) (if (equal arch "sm_80") (sw/push-sw-ofp8-funcs! (strbuf-push-str! sb hdr))
+                              (strbuf-push-str! sb (sub hdr 0 (fx- (len hdr) 1)))))
+             ((start !strbuf) (c/push-ln! top ".extern .shared .align 1024 .b8 dyn_smem[];"))
+             ((a1 !strbuf) (group! start arch "bf16" "bf16" dims))
+             ((a2 !strbuf) (group! a1 arch "e4m3" "bf16" dims))
+             ((a3 !strbuf) (group! a2 arch "e4m3" "e4m3" dims))
+             ((g1 !strbuf) (group! a3 arch "bf16" "bf16" '(0)))
+             ((g2 !strbuf) (group! g1 arch "bf16" "f32" '(0)))
+             ((g3 !strbuf) (group! g2 arch "e4m3" "bf16" '(0)))
+             ((g4 !strbuf) (group! g3 arch "e4m3" "f32" '(0))))
+        (strbuf-to-str (group! g4 arch "e4m3" "e4m3" '(0))))))
+
+  ;; Frame the driver name, dynamic shared bytes and exact PTX for stdout.
+  (def emit ((arch str) (dt str) (out str) (d i64)) -> str
+    (cat (kernel-name arch dt out d) "\n" (str (smem arch dt d)) "\n" (ptx arch dt out d))))

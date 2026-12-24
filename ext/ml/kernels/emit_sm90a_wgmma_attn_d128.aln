@@ -3,9 +3,21 @@
 ;;; 100% pure (--caps none, zero effects, zero !dyn).
 
 (module emit_sm90a_wgmma_attn_d128
+  (import ptx_emit_cabi_sm100 :as backend)
   (import emit_sm90a_wgmma_common :as c)
   (import emit_sm90a_wgmma_attn_d128_ops :as ops)
-  (export emit-sm90a-ws-attn-d128!)
+  (export emit-sm90a-ws-attn-d128! emit-d128-layout!)
+
+  ;; Reuse the runtime's C ABI backend without pulling the full GIR graph into emit_ml_ptx.
+  (def- instruction ((result (pair sym any))) -> str
+    (if (eq (car result) 'ok) (cat "  " (cdr result)) (error (cdr result))))
+
+  ;; Drain every pending warpgroup before reusing the staged tiles.
+  (def- drain () -> str (instruction (backend/fmt-wgmma-sync-line 'wait 0 'sm_90a (cons 8 7))))
+
+  ;; Validate the tensor rank and Hopper PTX target before loading a slab.
+  (def- load-slab ((dst str) (desc str) (col str) (head str) (row str) (mbar str)) -> str
+    (instruction (backend/fmt-tma-load-line 3 dst desc (list col head row) mbar 'sm_90a (cons 8 7))))
 
   ;; Formats %<pfx>_<ks>_<ai> comma-space register list for ks in [0, n-ks), ai in [0, 4).
   (def- push-ab-decl! ((sb !strbuf) (pfx str) (ks i64) (n-ks i64) (ai i64)) -> !strbuf
@@ -89,88 +101,88 @@
            kh (fx+ j 1))))))
 
   ;; Emits FP8 WG2 producer body (3D TMA loads + 128-thread async V-transpose).
-  (def- push-fp8-producer! ((sb !strbuf)) -> !strbuf
+  (def- push-fp8-producer! ((sb !strbuf) (gap str)) -> !strbuf
     (let* (((sb1 !strbuf)
             (c/push-lines! sb
-              '("L_PRODUCER:"
-                "  setmaxnreg.dec.sync.aligned.u32 40;"
+              (list "L_PRODUCER:"
+                (instruction (backend/fmt-setmaxnreg-line 'dec 40 'sm_90a))
                 "  setp.eq.u64 %p0, %rd_ntiles, 0; @%p0 bra L_DONE;"
                 "  cvt.u32.u64 %r_h32, %rd_h; cvt.u32.u64 %r_hkv32, %rd_hkv;"
-                "  @!%p_lt0 bra L_P_START;"
+                (cat gap "  @!%p_lt0 bra L_P_START;")
                 "  add.u64 %rd_t0, %rd_qs, %rd_qtile; cvt.u32.u64 %r_qrow0, %rd_t0;"
                 "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb], 8192;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm], [%rd_tmq, {0, %r_h32, %r_qrow0}], [%r_mb];"
+                (load-slab "%r_sm" "%rd_tmq" "0" "%r_h32" "%r_qrow0" "%r_mb")
                 "  add.u32 %r_t0, %r_sm, 4096;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {64, %r_h32, %r_qrow0}], [%r_mb];"
+                (load-slab "%r_t0" "%rd_tmq" "64" "%r_h32" "%r_qrow0" "%r_mb")
                 "  add.u32 %r_qrow0, %r_qrow0, 64; add.u32 %r_mb_cur, %r_mb, 8;"
                 "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 8192;"
                 "  add.u32 %r_t0, %r_sm, 8192;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {0, %r_h32, %r_qrow0}], [%r_mb_cur];"
+                (load-slab "%r_t0" "%rd_tmq" "0" "%r_h32" "%r_qrow0" "%r_mb_cur")
                 "  add.u32 %r_t0, %r_sm, 12288;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {64, %r_h32, %r_qrow0}], [%r_mb_cur];"
-                "  cvt.u32.u64 %r_krow, %rd_ks;"
+                (load-slab "%r_t0" "%rd_tmq" "64" "%r_h32" "%r_qrow0" "%r_mb_cur")
+                (cat gap "  cvt.u32.u64 %r_krow, %rd_ks;")
                 "  add.u32 %r_mb_cur, %r_mb, 16;"
                 "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 16384;"
                 "  add.u32 %r_sm_off, %r_sm, 16384;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                (load-slab "%r_sm_off" "%rd_tmk" "0" "%r_hkv32" "%r_krow" "%r_mb_cur")
                 "  add.u32 %r_sm_off, %r_sm_off, 8192;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                (load-slab "%r_sm_off" "%rd_tmk" "64" "%r_hkv32" "%r_krow" "%r_mb_cur")
                 "  add.u32 %r_mb_cur, %r_mb, 112;"
                 "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 16384;"
                 "  add.u32 %r_sm_off, %r_sm, 114688;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                (load-slab "%r_sm_off" "%rd_tmv" "0" "%r_hkv32" "%r_krow" "%r_mb_cur")
                 "  add.u32 %r_sm_off, %r_sm_off, 8192;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
-                "L_P_START:"
+                (load-slab "%r_sm_off" "%rd_tmv" "64" "%r_hkv32" "%r_krow" "%r_mb_cur")
+                (cat gap "L_P_START:")
                 "  mov.u64 %rd_tile, 0;"
                 "L_PROD_LOOP:"
                 "  setp.ge.u64 %p0, %rd_tile, %rd_ntiles; @%p0 bra L_DONE;"
                 "  add.u64 %rd_tnxt, %rd_tile, 1;"
-                "  @!%p_lt0 bra L_P_TRANSPOSE;"
+                (cat gap "  @!%p_lt0 bra L_P_TRANSPOSE;")
                 "  setp.ge.u64 %p0, %rd_tnxt, %rd_ntiles; @%p0 bra L_P_TRANSPOSE;"
                 "  cvt.u32.u64 %r_t0, %rd_tnxt; rem.u32 %r_stg2, %r_t0, 3;"
                 "  mul.lo.u64 %rd_t0, %rd_tnxt, 128; add.u64 %rd_t0, %rd_ks, %rd_t0; cvt.u32.u64 %r_krow, %rd_t0;"
-                "  setp.lt.u64 %p0, %rd_tnxt, 3; @%p0 bra L_P_LDK;"
+                (cat gap "  setp.lt.u64 %p0, %rd_tnxt, 3; @%p0 bra L_P_LDK;")
                 "  sub.u32 %r_t1, %r_t0, 3; div.u32 %r_ph, %r_t1, 3; and.b32 %r_ph, %r_ph, 1;"
                 "  shl.b32 %r_t1, %r_stg2, 3; add.u32 %r_mb_cur, %r_mb, 64; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
            ((sb2 !strbuf) (c/push-mbar-wait! sb1 "L_P_WKE" "%r_mb_cur" "%r_ph"))
            ((sb3 !strbuf)
             (c/push-lines! sb2
-              '("L_P_LDK:"
+              (list "L_P_LDK:"
                 "  shl.b32 %r_t1, %r_stg2, 3; add.u32 %r_mb_cur, %r_mb, 16; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
                 "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 16384;"
                 "  mul.lo.u32 %r_sm_off, %r_stg2, 16384; add.u32 %r_sm_off, %r_sm_off, %r_sm; add.u32 %r_sm_off, %r_sm_off, 16384;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                (load-slab "%r_sm_off" "%rd_tmk" "0" "%r_hkv32" "%r_krow" "%r_mb_cur")
                 "  add.u32 %r_sm_off, %r_sm_off, 8192;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
-                "  and.b32 %r_vrs, %r_t0, 1;"
+                (load-slab "%r_sm_off" "%rd_tmk" "64" "%r_hkv32" "%r_krow" "%r_mb_cur")
+                (cat gap "  and.b32 %r_vrs, %r_t0, 1;")
                 "  setp.lt.u64 %p0, %rd_tnxt, 2; @%p0 bra L_P_LDVR;"
                 "  sub.u32 %r_t1, %r_t0, 2; shr.u32 %r_ph, %r_t1, 1; and.b32 %r_ph, %r_ph, 1;"
                 "  shl.b32 %r_t1, %r_vrs, 3; add.u32 %r_mb_cur, %r_mb, 128; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
            ((sb4 !strbuf) (c/push-mbar-wait! sb3 "L_P_WVRE" "%r_mb_cur" "%r_ph"))
            ((sb5 !strbuf)
             (c/push-lines! sb4
-              '("L_P_LDVR:"
+              (list "L_P_LDVR:"
                 "  shl.b32 %r_t1, %r_vrs, 3; add.u32 %r_mb_cur, %r_mb, 112; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
                 "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 16384;"
                 "  mul.lo.u32 %r_sm_off, %r_vrs, 16384; add.u32 %r_sm_off, %r_sm_off, %r_sm; add.u32 %r_sm_off, %r_sm_off, 114688;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                (load-slab "%r_sm_off" "%rd_tmv" "0" "%r_hkv32" "%r_krow" "%r_mb_cur")
                 "  add.u32 %r_sm_off, %r_sm_off, 8192;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
-                "L_P_TRANSPOSE:"
+                (load-slab "%r_sm_off" "%rd_tmv" "64" "%r_hkv32" "%r_krow" "%r_mb_cur")
+                (cat gap "L_P_TRANSPOSE:")
                 "  cvt.u32.u64 %r_t0, %rd_tile; rem.u32 %r_stg, %r_t0, 3;"
                 "  and.b32 %r_vrs, %r_t0, 1; shr.u32 %r_ph2, %r_t0, 1; and.b32 %r_ph2, %r_ph2, 1;"
                 "  shl.b32 %r_t1, %r_vrs, 3; add.u32 %r_mb_cur, %r_mb, 112; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
            ((sb6 !strbuf) (c/push-mbar-wait! sb5 "L_P_WVRF" "%r_mb_cur" "%r_ph2"))
            ((sb7 !strbuf)
             (c/push-lines! sb6
-              '("  setp.lt.u64 %p0, %rd_tile, 3; @%p0 bra L_P_DO_VTR;"
+              (list "  setp.lt.u64 %p0, %rd_tile, 3; @%p0 bra L_P_DO_VTR;"
                 "  sub.u32 %r_t1, %r_t0, 3; div.u32 %r_ph, %r_t1, 3; and.b32 %r_ph, %r_ph, 1;"
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 88; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
            ((sb8 !strbuf) (c/push-mbar-wait! sb7 "L_P_WVE" "%r_mb_cur" "%r_ph"))
            ((sb9 !strbuf)
             (c/push-lines! sb8
-              '("L_P_DO_VTR:"
+              (list "L_P_DO_VTR:"
                 "  mul.lo.u32 %r_sm_vr, %r_vrs, 16384; add.u32 %r_sm_vr, %r_sm_vr, %r_sm; add.u32 %r_sm_vr, %r_sm_vr, 114688;"
                 "  mul.lo.u32 %r_sm_vt, %r_stg, 16384; add.u32 %r_sm_vt, %r_sm_vt, %r_sm; add.u32 %r_sm_vt, %r_sm_vt, 65536;"
                 "  and.b32 %r_dglo, %r_ltid, 15; shr.u32 %r_t0, %r_ltid, 4; and.b32 %r_pair, %r_t0, 1;"
@@ -182,19 +194,19 @@
                 "  and.b32 %r_swe, %r_dglo, 1; shl.b32 %r_swe, %r_swe, 1; or.b32 %r_swo, %r_swe, 1;")))
            ((sb10 !strbuf) (push-fp8-vtr-go! sb9 0 0)))
       (c/push-lines! sb10
-        '("  shl.b32 %r_t1, %r_vrs, 3; add.u32 %r_mb_cur, %r_mb, 128; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+        (list "  shl.b32 %r_t1, %r_vrs, 3; add.u32 %r_mb_cur, %r_mb, 128; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
           "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
-          "  fence.proxy.async.shared::cta;"
+          (instruction (backend/fmt-fence-proxy-async-line 'cta 'sm_90a (cons 8 7)))
           "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 40; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
           "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
           "  mov.u64 %rd_tile, %rd_tnxt;"
           "  bra L_PROD_LOOP;"))))
 
   ;; Emits persistent work-tile decoder for BF16 D=128 FA3 (who is "P" or "C").
-  (def- push-bf16-decode! ((sb !strbuf) (who str)) -> !strbuf
+  (def- push-bf16-decode! ((sb !strbuf) (who str) (gap str)) -> !strbuf
     (c/push-lines! sb
       (list (cat "  @!%p_pers bra L_DEC_SINGLE_" who ";")
-            "  add.u32 %r_nqt, %r_qlen32, 127; shr.u32 %r_nqt, %r_nqt, 7;"
+            (cat (if (not (equal gap "")) "  // Recompute nqt & grid from %r_qlen32 and %nctaid.x to save live registers across L_LOOP!\n" "") "  add.u32 %r_nqt, %r_qlen32, 127; shr.u32 %r_nqt, %r_nqt, 7;")
             "  mov.u32 %r_grid, %nctaid.x;"
             "  mov.u32 %r_ew, %r_widx;"
             (cat "  @!%p_causal bra L_SN_OK_" who ";")
@@ -248,20 +260,20 @@
             "  add.u64 %rd_ntiles, %rd_kmax, 127; shr.u64 %rd_ntiles, %rd_ntiles, 7;")))
 
   ;; Emits persistent BF16 WG2 producer body (Q-prefetch overlap + 3-stage KV TMA ring).
-  (def- push-bf16-producer! ((sb !strbuf)) -> !strbuf
+  (def- push-bf16-producer! ((sb !strbuf) (gap str)) -> !strbuf
     (let* (((sb1 !strbuf)
             (c/push-lines! sb
-              '("L_PRODUCER:"
-                "  setmaxnreg.dec.sync.aligned.u32 40;"
+              (list "L_PRODUCER:"
+                (instruction (backend/fmt-setmaxnreg-line 'dec 40 'sm_90a))
                 "  setp.ne.u32 %p0, %r_ltid, 0; @%p0 bra L_DONE;"
                 "  mov.u32 %r_qph, 0; mov.u32 %r_qfirst, 1;"
                 "  mov.u32 %r_pstg, 0; mov.u32 %r_pph, 0; mov.u32 %r_gkv, 0;"
                 "L_P_WORK:"
                 "  setp.ge.u32 %p0, %r_widx, %r_nwork; @%p0 bra L_DONE;")))
-           ((sb2 !strbuf) (push-bf16-decode! sb1 "P"))
+           ((sb2 !strbuf) (push-bf16-decode! sb1 "P" gap))
            ((sb3 !strbuf)
             (c/push-lines! sb2
-              '("  setp.eq.u64 %p0, %rd_ntiles, 0; @%p0 bra L_P_NEXT_W;"
+              (list "  setp.eq.u64 %p0, %rd_ntiles, 0; @%p0 bra L_P_NEXT_W;"
                 "  cvt.u32.u64 %r_h32, %rd_h; cvt.u32.u64 %r_hkv32, %rd_hkv;"
                 "  setp.ne.u32 %p0, %r_qfirst, 0; @%p0 bra L_P_LDQ;"
                 "  add.u32 %r_mb_cur, %r_mb, 16;")))
@@ -270,76 +282,76 @@
            ((sb6 !strbuf) (c/push-mbar-wait! sb5 "L_P_WQE1" "%r_mb_cur" "%r_qph"))
            ((sb7 !strbuf)
             (c/push-lines! sb6
-              '("  xor.b32 %r_qph, %r_qph, 1;"
+              (list "  xor.b32 %r_qph, %r_qph, 1;"
                 "L_P_LDQ:"
                 "  mov.u32 %r_qfirst, 0;"
                 "  add.u64 %rd_t0, %rd_qs, %rd_qtile; cvt.u32.u64 %r_qrow0, %rd_t0;"
                 "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb], 16384;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm], [%rd_tmq, {0, %r_h32, %r_qrow0}], [%r_mb];"
+                (load-slab "%r_sm" "%rd_tmq" "0" "%r_h32" "%r_qrow0" "%r_mb")
                 "  add.u32 %r_t0, %r_sm, 8192;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {64, %r_h32, %r_qrow0}], [%r_mb];"
+                (load-slab "%r_t0" "%rd_tmq" "64" "%r_h32" "%r_qrow0" "%r_mb")
                 "  add.u32 %r_qrow0, %r_qrow0, 64; add.u32 %r_mb_cur, %r_mb, 8;"
                 "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 16384;"
                 "  add.u32 %r_t0, %r_sm, 16384;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {0, %r_h32, %r_qrow0}], [%r_mb_cur];"
+                (load-slab "%r_t0" "%rd_tmq" "0" "%r_h32" "%r_qrow0" "%r_mb_cur")
                 "  add.u32 %r_t0, %r_sm, 24576;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {64, %r_h32, %r_qrow0}], [%r_mb_cur];"
-                "  mov.u64 %rd_tile, 0;"
+                (load-slab "%r_t0" "%rd_tmq" "64" "%r_h32" "%r_qrow0" "%r_mb_cur")
+                (cat gap "  mov.u64 %rd_tile, 0;")
                 "L_PROD_LOOP:"
                 "  setp.ge.u64 %p0, %rd_tile, %rd_ntiles; @%p0 bra L_P_NEXT_W;"
                 "  mul.lo.u64 %rd_t0, %rd_tile, 128; add.u64 %rd_t0, %rd_ks, %rd_t0; cvt.u32.u64 %r_krow, %rd_t0;"
-                "  setp.lt.u32 %p0, %r_gkv, 3; @%p0 bra L_P_LDK;"
+                (cat gap "  setp.lt.u32 %p0, %r_gkv, 3; @%p0 bra L_P_LDK;")
                 "  xor.b32 %r_t0, %r_pph, 1;"
                 "  shl.b32 %r_t1, %r_pstg, 3; add.u32 %r_mb_cur, %r_mb, 80; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
            ((sb8 !strbuf) (c/push-mbar-wait! sb7 "L_P_WKE" "%r_mb_cur" "%r_t0"))
            ((sb9 !strbuf)
             (c/push-lines! sb8
-              '("L_P_LDK:"
+              (list "L_P_LDK:"
                 "  shl.b32 %r_t1, %r_pstg, 3; add.u32 %r_mb_cur, %r_mb, 32; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
                 "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 32768;"
                 "  mul.lo.u32 %r_sm_off, %r_pstg, 32768; add.u32 %r_sm_off, %r_sm_off, %r_sm; add.u32 %r_sm_off, %r_sm_off, 32768;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                (load-slab "%r_sm_off" "%rd_tmk" "0" "%r_hkv32" "%r_krow" "%r_mb_cur")
                 "  add.u32 %r_sm_off, %r_sm_off, 16384;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
-                "  setp.lt.u32 %p0, %r_gkv, 3; @%p0 bra L_P_LDV;"
+                (load-slab "%r_sm_off" "%rd_tmk" "64" "%r_hkv32" "%r_krow" "%r_mb_cur")
+                (cat gap "  setp.lt.u32 %p0, %r_gkv, 3; @%p0 bra L_P_LDV;")
                 "  xor.b32 %r_t0, %r_pph, 1;"
                 "  shl.b32 %r_t1, %r_pstg, 3; add.u32 %r_mb_cur, %r_mb, 104; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
            ((sb10 !strbuf) (c/push-mbar-wait! sb9 "L_P_WVE" "%r_mb_cur" "%r_t0"))
            ((sb11 !strbuf)
             (c/push-lines! sb10
-              '("L_P_LDV:"
+              (list "L_P_LDV:"
                 "  shl.b32 %r_t1, %r_pstg, 3; add.u32 %r_mb_cur, %r_mb, 56; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
                 "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 32768;"
                 "  mul.lo.u32 %r_sm_off, %r_pstg, 32768; add.u32 %r_sm_off, %r_sm_off, %r_sm; add.u32 %r_sm_off, %r_sm_off, 131072;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                (load-slab "%r_sm_off" "%rd_tmv" "0" "%r_hkv32" "%r_krow" "%r_mb_cur")
                 "  add.u32 %r_sm_off, %r_sm_off, 16384;"
-                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
-                "  add.u64 %rd_tile, %rd_tile, 1; add.u32 %r_gkv, %r_gkv, 1;")))
+                (load-slab "%r_sm_off" "%rd_tmv" "64" "%r_hkv32" "%r_krow" "%r_mb_cur")
+                (cat gap "  add.u64 %rd_tile, %rd_tile, 1; add.u32 %r_gkv, %r_gkv, 1;"))))
            ((sb12 !strbuf) (ops/push-d128-adv-stg! sb11 "%r_pstg" "%r_pph" "%r_pstg" "%r_pph")))
       (c/push-lines! sb12
-        '("  bra L_PROD_LOOP;"
+        (list "  bra L_PROD_LOOP;"
           "L_P_NEXT_W:"
           "  mov.u32 %r_t0, %nctaid.x; @!%p_pers mov.u32 %r_t0, 1;"
           "  add.u32 %r_widx, %r_widx, %r_t0;"
           "  bra L_P_WORK;"))))
 
   ;; Emits FP8 grid setup (L2-GQA grid, dense/jagged range) for D=128 FA3.
-  (def- push-fp8-grid! ((sb !strbuf)) -> !strbuf
+  (def- push-fp8-grid! ((sb !strbuf) (gap str)) -> !strbuf
     (c/push-lines! sb
-      '("  mov.u32 %r_t0, %ctaid.y; cvt.u64.u32 %rd_t0, %r_t0;"
+      (list "  mov.u32 %r_t0, %ctaid.y; cvt.u64.u32 %rd_t0, %r_t0;"
         "  div.u64 %rd_b, %rd_t0, %rd_Hkv; rem.u64 %rd_hkv, %rd_t0, %rd_Hkv;"
         "  setp.ge.u64 %p0, %rd_b, %rd_B; @%p0 bra L_DONE;"
         "  div.u64 %rd_G, %rd_H, %rd_Hkv;"
         "  mov.u32 %r_t0, %ctaid.x; cvt.u64.u32 %rd_t0, %r_t0;"
         "  div.u64 %rd_qt_ord, %rd_t0, %rd_G; rem.u64 %rd_gh, %rd_t0, %rd_G;"
         "  mad.lo.u64 %rd_h, %rd_hkv, %rd_G, %rd_gh;"
-        "  and.b32 %r_t0, %rs_mode, 1; setp.ne.u32 %p_causal, %r_t0, 0;"
+        (cat gap "  and.b32 %r_t0, %rs_mode, 1; setp.ne.u32 %p_causal, %r_t0, 0;")
         "  and.b32 %r_t0, %rs_mode, 2; setp.ne.u32 %p_hstu, %r_t0, 0;"
         "  mov.u32 %r_t1, %nctaid.x; cvt.u64.u32 %rd_t0, %r_t1; div.u64 %rd_nqt, %rd_t0, %rd_G;"
         "  @%p_causal sub.u64 %rd_t0, %rd_nqt, 1;"
         "  @%p_causal sub.u64 %rd_qt_ord, %rd_t0, %rd_qt_ord;"
         "  shl.b64 %rd_qtile, %rd_qt_ord, 7;"
-        "  setp.eq.u64 %p_dense, %rd_cuq, 0;"
+        (cat gap "  setp.eq.u64 %p_dense, %rd_cuq, 0;")
         "  @%p_dense bra L_DENSE_RANGE;"
         "  shl.b64 %rd_t0, %rd_b, 2;"
         "  add.u64 %rd_idx, %rd_cuq, %rd_t0;"
@@ -363,15 +375,15 @@
         "  cvt.s32.u64 %r_klen32, %rd_klen;")))
 
   ;; Emits BF16 grid setup (persistent dense or non-persistent jagged) for D=128 FA3.
-  (def- push-bf16-grid! ((sb !strbuf)) -> !strbuf
+  (def- push-bf16-grid! ((sb !strbuf) (gap str)) -> !strbuf
     (c/push-lines! sb
-      '("  div.u64 %rd_G, %rd_H, %rd_Hkv;"
+      (list "  div.u64 %rd_G, %rd_H, %rd_Hkv;"
         "  and.b32 %r_t0, %rs_mode, 1; setp.ne.u32 %p_causal, %r_t0, 0;"
         "  and.b32 %r_t0, %rs_mode, 2; setp.ne.u32 %p_hstu, %r_t0, 0;"
         "  setp.eq.u64 %p_dense, %rd_cuq, 0;"
         "  mov.u32 %r_t0, %nctaid.y; setp.eq.u32 %p_pers, %r_t0, 1;"
         "  and.pred %p_pers, %p_pers, %p_dense;"
-        "  @%p_pers bra L_PERS_SETUP;"
+        (cat "  @%p_pers bra L_PERS_SETUP;" (if (not (equal gap "")) "\n\n  // Non-persistent jagged / 2D-grid path (gx = G * qt, gy = B * H_kv): 1 work tile per CTA." ""))
         "  mov.u32 %r_t0, %ctaid.y; cvt.u64.u32 %rd_t0, %r_t0;"
         "  div.u64 %rd_b, %rd_t0, %rd_Hkv; rem.u64 %rd_hkv, %rd_t0, %rd_Hkv;"
         "  setp.ge.u64 %p0, %rd_b, %rd_B; @%p0 bra L_DONE;"
@@ -404,7 +416,7 @@
         "  setp.ge.u64 %p0, %rd_qtile, %rd_qlen; @%p0 bra L_DONE;"
         "  mov.u32 %r_widx, 0; mov.u32 %r_nwork, 1;"
         "  bra L_RANGE_OK;"
-        "L_PERS_SETUP:"
+        (cat gap "L_PERS_SETUP:")
         "  div.u64 %rd_qlen, %rd_totQ, %rd_B; div.u64 %rd_klen, %rd_totK, %rd_B;"
         "  setp.eq.u64 %p0, %rd_qlen, 0; @%p0 bra L_DONE;"
         "  add.u64 %rd_nqt, %rd_qlen, 127; shr.u64 %rd_nqt, %rd_nqt, 7;"
@@ -419,10 +431,10 @@
         "  cvt.u32.u64 %r_qlen32, %rd_qlen; cvt.s32.u64 %r_klen32, %rd_klen;")))
 
   ;; Emits FP8 consumer warpgroups body (WG0/WG1) + epilogue for D=128 FA3.
-  (def- push-fp8-consumer! ((sb !strbuf) (out-dt str) (s-csv str) (o-csv str)) -> !strbuf
+  (def- push-fp8-consumer! ((sb !strbuf) (out-dt str) (s-csv str) (o-csv str) (gap str)) -> !strbuf
     (let* (((sb1 !strbuf)
             (c/push-lines! sb
-              '("  mov.u64 %rd_kmax, %rd_klen;"
+              (list "  mov.u64 %rd_kmax, %rd_klen;"
                 "  @!%p_causal bra L_NT;"
                 "  add.u64 %rd_t0, %rd_qtile, 128; add.u64 %rd_t0, %rd_t0, %rd_klen;"
                 "  setp.le.u64 %p0, %rd_t0, %rd_qlen;"
@@ -431,13 +443,13 @@
                 "  @!%p0 min.u64 %rd_kmax, %rd_klen, %rd_t0;"
                 "L_NT:"
                 "  add.u64 %rd_ntiles, %rd_kmax, 127; shr.u64 %rd_ntiles, %rd_ntiles, 7;"
-                "  @%p_is_prod bra L_PRODUCER;"
-                "  setmaxnreg.inc.sync.aligned.u32 232;"
+                (cat gap "  @%p_is_prod bra L_PRODUCER;")
+                (cat gap (instruction (backend/fmt-setmaxnreg-line 'inc 232 'sm_90a)))
                 "  shr.u32 %r_wid, %r_ltid, 5; and.b32 %r_lane, %r_ltid, 31;"
                 "  shr.u32 %r_grp, %r_lane, 2; and.b32 %r_csub, %r_lane, 3; shl.b32 %r_csub2, %r_csub, 1;"
                 "  setp.gt.f32 %p_pos_sc, %f_scale, 0f00000000;"
                 "  mul.f32 %f_scl2e, %f_scale, 0f3FB8AA3B;"
-                "  mov.u64 %rd_qwg, %rd_qtile; @%p_is_wg1 add.u64 %rd_qwg, %rd_qwg, 64;"
+                (cat gap "  mov.u64 %rd_qwg, %rd_qtile; @%p_is_wg1 add.u64 %rd_qwg, %rd_qwg, 64;")
                 "  mov.u64 %rd_fast_kend, %rd_klen;"
                 "  @!%p_causal bra L_FK_OK;"
                 "  add.u64 %rd_t0, %rd_qwg, %rd_klen; add.u64 %rd_t0, %rd_t0, 1;"
@@ -456,45 +468,45 @@
                 "  cvt.s32.u64 %rs_s, %rd_qlen; sub.s32 %rs_e, %rs_e, %rs_s; add.s32 %rs_e, %rs_e, 1;"
                 "  min.s32 %r_elim0, %r_klen32, %rs_e; add.s32 %rs_e, %rs_e, 8; min.s32 %r_elim1, %r_klen32, %rs_e;"
                 "L_ELIM_OK:"
-                "  mov.f32 %f_m0, 0fFF800000; mov.f32 %f_m1, 0fFF800000;"
+                (cat gap "  mov.f32 %f_m0, 0fFF800000; mov.f32 %f_m1, 0fFF800000;")
                 "  mov.f32 %f_l0, 0f00000000; mov.f32 %f_l1, 0f00000000;")))
            ((sb2 !strbuf) (c/push-zero-range! sb1 "%o_" 0 64))
            ((sb3 !strbuf)
             (c/push-lines! sb2
               (list "  setp.eq.u64 %p0, %rd_ntiles, 0; @%p0 bra L_EPILOGUE;"
-                    (cat "  shr.u32 %r_t0, %r_sm, 4; cvt.u64.u32 %rd_dq0, %r_t0; or.b64 %rd_dq0, %rd_dq0, " (c/WGMMA-DESC-SWZ64) ";")
+                    (cat (cat gap "  shr.u32 %r_t0, %r_sm, 4; cvt.u64.u32 %rd_dq0, %r_t0; or.b64 %rd_dq0, %rd_dq0, ") (c/WGMMA-DESC-SWZ64) ";")
                     "  mov.u64 %rd_dq_my, %rd_dq0; @%p_is_wg1 add.u64 %rd_dq_my, %rd_dq_my, 512;"
                     "  add.u64 %rd_dk0, %rd_dq0, 1024;"
-                    "  add.u64 %rd_dv0, %rd_dq0, 4096;"
+                    (cat "  add.u64 %rd_dv0, %rd_dq0, 4096;" gap)
                     "  mov.u32 %r_mb_cur, %r_mb; @%p_is_wg1 add.u32 %r_mb_cur, %r_mb_cur, 8;")))
            ((sb4 !strbuf) (c/push-mbar-wait! sb3 "L_WQ" "%r_mb_cur" "0"))
            ((sb5 !strbuf)
             (c/push-lines! sb4
-              '("  @%p_is_wg1 bar.sync 2, 256;"
+              (list (cat gap "  @%p_is_wg1 bar.sync 2, 256;")
                 "  add.u32 %r_mb_cur, %r_mb, 16;")))
            ((sb6 !strbuf) (c/push-mbar-wait! sb5 "L_WKF0" "%r_mb_cur" "0"))
            ((sb7 !strbuf) (ops/push-d128-qk! (c/push-ln! sb6 "  mov.u64 %rd_dk_cur, %rd_dk0;") t s-csv))
            ((sb8 !strbuf)
             (c/push-lines! sb7
-              '("  wgmma.wait_group.sync.aligned 0;"
+              (list (drain)
                 "  add.u32 %r_mb_cur, %r_mb, 64; mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
                 "  @!%p_is_wg1 bar.arrive 2, 256;"
                 "  @%p_is_wg1  bar.arrive 1, 256;"
-                "  mov.u64 %rd_k0, 0;")))
+                (cat gap "  mov.u64 %rd_k0, 0;"))))
            ((sb9 !strbuf) (ops/push-d128-sm1-and-pack! sb8 "PRO" "%rd_k0" "%a" t))
            ((sb10 !strbuf)
             (c/push-lines! sb9
-              '("  sub.u64 %rd_ntm1, %rd_ntiles, 1;"
+              (list (cat gap "  sub.u64 %rd_ntm1, %rd_ntiles, 1;")
                 "  mov.u64 %rd_tile, 0; mov.u32 %r_stg, 0; mov.u32 %r_ph, 0;"
                 "L_LOOP:"
                 "  setp.ge.u64 %p0, %rd_tile, %rd_ntm1; @%p0 bra L_END_A;")))
-           ((sb11 !strbuf) (ops/push-d128-step! sb10 "EV" "%a" "%b" t s-csv o-csv))
+           ((sb11 !strbuf) (ops/push-d128-step! sb10 "EV" "%a" "%b" t s-csv o-csv gap))
            ((sb12 !strbuf) (c/push-ln! sb11 "  setp.ge.u64 %p0, %rd_tile, %rd_ntm1; @%p0 bra L_END_B;"))
-           ((sb13 !strbuf) (ops/push-d128-step! sb12 "OD" "%b" "%a" t s-csv o-csv))
+           ((sb13 !strbuf) (ops/push-d128-step! sb12 "OD" "%b" "%a" t s-csv o-csv gap))
            ((sb14 !strbuf)
             (c/push-lines! sb13
-              '("  bra L_LOOP;"
-                "L_END_A:"
+              (list "  bra L_LOOP;"
+                (cat gap "L_END_A:")
                 "  @!%p_is_wg1 bar.sync 1, 256; @%p_is_wg1 bar.sync 2, 256;"
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 40; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
            ((sb15 !strbuf) (c/push-mbar-wait! sb14 "L_WVF_EA" "%r_mb_cur" "%r_ph"))
@@ -504,13 +516,13 @@
               "%a" t o-csv))
            ((sb17 !strbuf)
             (c/push-lines! sb16
-              '("  wgmma.wait_group.sync.aligned 0;"
+              (list (drain)
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 88; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
                 "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
                 "  @!%p_is_wg1 bar.arrive 2, 256;"
                 "  @%p_is_wg1  bar.arrive 1, 256;"
                 "  bra L_EPILOGUE;"
-                "L_END_B:"
+                (cat gap "L_END_B:")
                 "  @!%p_is_wg1 bar.sync 1, 256; @%p_is_wg1 bar.sync 2, 256;"
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 40; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
            ((sb18 !strbuf) (c/push-mbar-wait! sb17 "L_WVF_EB" "%r_mb_cur" "%r_ph"))
@@ -520,21 +532,21 @@
               "%b" t o-csv))
            ((sb20 !strbuf)
             (c/push-lines! sb19
-              '("  wgmma.wait_group.sync.aligned 0;"
+              (list (drain)
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 88; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
                 "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
                 "  @!%p_is_wg1 bar.arrive 2, 256;"
                 "  @%p_is_wg1  bar.arrive 1, 256;"
-                "L_EPILOGUE:")))
-           ((sb21 !strbuf) (ops/push-d128-epilogue! sb20 t out-dt)))
-      (c/push-ln! sb21 "  bra L_DONE;")))
+                (cat gap "L_EPILOGUE:"))))
+           ((sb21 !strbuf) (ops/push-d128-epilogue! sb20 t out-dt gap)))
+      (c/push-ln! sb21 (cat "  bra L_DONE;" gap))))
 
   ;; Emits BF16 persistent consumer warpgroups body (WG0/WG1) + epilogue for D=128 FA3.
-  (def- push-bf16-consumer! ((sb !strbuf) (out-dt str) (s-csv str) (o-csv str)) -> !strbuf
+  (def- push-bf16-consumer! ((sb !strbuf) (out-dt str) (s-csv str) (o-csv str) (gap str)) -> !strbuf
     (let* (((sb1 !strbuf)
             (c/push-lines! sb
               (list "  @%p_is_prod bra L_PRODUCER;"
-                    "  setmaxnreg.inc.sync.aligned.u32 232;"
+                    (cat gap (instruction (backend/fmt-setmaxnreg-line 'inc 232 'sm_90a)))
                     "  mov.u32 %r_t0, %tid.x; and.b32 %r_t0, %r_t0, 3; shl.b32 %r_csub2, %r_t0, 1;"
                     "  setp.gt.f32 %p_pos_sc, %f_scale, 0f00000000;"
                     "  mul.f32 %f_scl2e, %f_scale, 0f3FB8AA3B;"
@@ -544,12 +556,12 @@
                     (cat "  add.u32 %r_t0, %r_sm, 131072; shr.u32 %r_t0, %r_t0, 4; cvt.u64.u32 %rd_dv0, %r_t0; or.b64 %rd_dv0, %rd_dv0, " (c/WGMMA-DESC-BF16-V128) ";")
                     "  mov.u32 %r_qph, 0; mov.u32 %r_stg, 0; mov.u32 %r_ph, 0;"
                     "  setp.ne.u32 %p_has_run, 0, 0;"
-                    "L_C_WORK:"
+                    (cat gap "L_C_WORK:")
                     "  setp.ge.u32 %p0, %r_widx, %r_nwork; @%p0 bra L_DONE;")))
-           ((sb2 !strbuf) (push-bf16-decode! sb1 "C"))
+           ((sb2 !strbuf) (push-bf16-decode! sb1 "C" gap))
            ((sb3 !strbuf)
             (c/push-lines! sb2
-              '("  mov.u64 %rd_qwg, %rd_qtile; @%p_is_wg1 add.u64 %rd_qwg, %rd_qwg, 64;"
+              (list "  mov.u64 %rd_qwg, %rd_qtile; @%p_is_wg1 add.u64 %rd_qwg, %rd_qwg, 64;"
                 "  mov.u64 %rd_fast_kend, %rd_klen;"
                 "  @!%p_causal bra L_FK_OK;"
                 "  add.u64 %rd_t0, %rd_qwg, %rd_klen; add.u64 %rd_t0, %rd_t0, 1;"
@@ -570,21 +582,21 @@
                 "  cvt.s32.u64 %rs_s, %rd_qlen; sub.s32 %rs_e, %rs_e, %rs_s; add.s32 %rs_e, %rs_e, 1;"
                 "  min.s32 %r_elim0, %r_klen32, %rs_e; add.s32 %rs_e, %rs_e, 8; min.s32 %r_elim1, %r_klen32, %rs_e;"
                 "L_ELIM_OK:"
-                "  mov.f32 %f_m0, 0fFF800000; mov.f32 %f_m1, 0fFF800000;"
+                (cat gap "  mov.f32 %f_m0, 0fFF800000; mov.f32 %f_m1, 0fFF800000;")
                 "  mov.f32 %f_l0, 0f00000000; mov.f32 %f_l1, 0f00000000;")))
            ((sb4 !strbuf) (c/push-zero-range! sb3 "%o_" 0 64))
            ((sb5 !strbuf)
             (c/push-lines! sb4
-              '("  setp.eq.u64 %p0, %rd_ntiles, 0; @%p0 bra L_EPILOGUE;"
-                "  not.pred %p0, %p_is_wg1; and.pred %p0, %p0, %p_has_run;"
+              (list "  setp.eq.u64 %p0, %rd_ntiles, 0; @%p0 bra L_EPILOGUE;"
+                (cat (if (not (equal gap "")) "\n  // Lockstep entry across persistent work tiles (zero deadlock even when ntiles==0 tiles are interspersed!):\n  // On tile>0 WG0 consumes WG1's prior L_END bar.arrive 1 before starting next Q@K; WG1 always waits on bar.sync 2.\n" "") "  not.pred %p0, %p_is_wg1; and.pred %p0, %p0, %p_has_run;")
                 "  @%p0 bar.sync 1, 256;"
-                "  setp.eq.u32 %p_has_run, 0, 0;"
+                (cat "  setp.eq.u32 %p_has_run, 0, 0;" gap)
                 "  mov.u32 %r_mb_cur, %r_mb; @%p_is_wg1 add.u32 %r_mb_cur, %r_mb_cur, 8;")))
            ((sb6 !strbuf) (c/push-mbar-wait! sb5 "L_WQ" "%r_mb_cur" "%r_qph"))
            ((sb7 !strbuf)
             (c/push-lines! sb6
-              '("  xor.b32 %r_qph, %r_qph, 1;"
-                "  @%p_is_wg1 bar.sync 2, 256;"
+              (list "  xor.b32 %r_qph, %r_qph, 1;"
+                (cat gap "  @%p_is_wg1 bar.sync 2, 256;")
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 32; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
            ((sb8 !strbuf) (c/push-mbar-wait! sb7 "L_WKF0" "%r_mb_cur" "%r_ph"))
            ((sb9 !strbuf)
@@ -593,26 +605,26 @@
               nil s-csv))
            ((sb10 !strbuf)
             (c/push-lines! sb9
-              '("  wgmma.wait_group.sync.aligned 0;"
+              (list (drain)
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 80; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
                 "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
                 "  @!%p_is_wg1 bar.arrive 2, 256;"
                 "  @%p_is_wg1  bar.arrive 1, 256;"
-                "  mov.u64 %rd_k0, 0;")))
+                (cat gap "  mov.u64 %rd_k0, 0;"))))
            ((sb11 !strbuf) (ops/push-d128-sm1-and-pack! sb10 "PRO" "%rd_k0" "%a" nil))
            ((sb12 !strbuf)
             (c/push-lines! sb11
-              '("  sub.u64 %rd_ntm1, %rd_ntiles, 1;"
+              (list (cat gap "  sub.u64 %rd_ntm1, %rd_ntiles, 1;")
                 "  mov.u64 %rd_tile, 0;"
                 "L_LOOP:"
                 "  setp.ge.u64 %p0, %rd_tile, %rd_ntm1; @%p0 bra L_END_A;")))
-           ((sb13 !strbuf) (ops/push-d128-step! sb12 "EV" "%a" "%b" nil s-csv o-csv))
+           ((sb13 !strbuf) (ops/push-d128-step! sb12 "EV" "%a" "%b" nil s-csv o-csv gap))
            ((sb14 !strbuf) (c/push-ln! sb13 "  setp.ge.u64 %p0, %rd_tile, %rd_ntm1; @%p0 bra L_END_B;"))
-           ((sb15 !strbuf) (ops/push-d128-step! sb14 "OD" "%b" "%a" nil s-csv o-csv))
+           ((sb15 !strbuf) (ops/push-d128-step! sb14 "OD" "%b" "%a" nil s-csv o-csv gap))
            ((sb16 !strbuf)
             (c/push-lines! sb15
-              '("  bra L_LOOP;"
-                "L_END_A:"
+              (list "  bra L_LOOP;"
+                (cat gap "L_END_A:")
                 "  add.u32 %r_mb_cur, %r_mb, 16; @%p_is_wg1 add.u32 %r_mb_cur, %r_mb_cur, 8;"
                 "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
                 "  @!%p_is_wg1 bar.sync 1, 256; @%p_is_wg1 bar.sync 2, 256;")))
@@ -625,16 +637,16 @@
               "%a" nil o-csv))
            ((sb21 !strbuf)
             (c/push-lines! sb20
-              '("  wgmma.wait_group.sync.aligned 0;"
+              (list (drain)
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 104; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
                 "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];")))
            ((sb22 !strbuf) (ops/push-d128-adv-stg! sb21 "%r_stg" "%r_ph" "%r_stg" "%r_ph"))
            ((sb23 !strbuf)
             (c/push-lines! sb22
-              '("  @!%p_is_wg1 bar.arrive 2, 256;"
+              (list "  @!%p_is_wg1 bar.arrive 2, 256;"
                 "  @%p_is_wg1  bar.arrive 1, 256;"
                 "  bra L_EPILOGUE;"
-                "L_END_B:"
+                (cat gap "L_END_B:")
                 "  add.u32 %r_mb_cur, %r_mb, 16; @%p_is_wg1 add.u32 %r_mb_cur, %r_mb_cur, 8;"
                 "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
                 "  @!%p_is_wg1 bar.sync 1, 256; @%p_is_wg1 bar.sync 2, 256;")))
@@ -647,24 +659,28 @@
               "%b" nil o-csv))
            ((sb28 !strbuf)
             (c/push-lines! sb27
-              '("  wgmma.wait_group.sync.aligned 0;"
+              (list (drain)
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 104; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
                 "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];")))
            ((sb29 !strbuf) (ops/push-d128-adv-stg! sb28 "%r_stg" "%r_ph" "%r_stg" "%r_ph"))
            ((sb30 !strbuf)
             (c/push-lines! sb29
-              '("  @!%p_is_wg1 bar.arrive 2, 256;"
+              (list "  @!%p_is_wg1 bar.arrive 2, 256;"
                 "  @%p_is_wg1  bar.arrive 1, 256;"
-                "L_EPILOGUE:")))
-           ((sb31 !strbuf) (ops/push-d128-epilogue! sb30 nil out-dt)))
+                (cat gap "L_EPILOGUE:"))))
+           ((sb31 !strbuf) (ops/push-d128-epilogue! sb30 nil out-dt gap)))
       (c/push-lines! sb31
-        '("L_C_NEXT_W:"
+        (list "L_C_NEXT_W:"
           "  mov.u32 %r_t0, %nctaid.x; @!%p_pers mov.u32 %r_t0, 1;"
           "  add.u32 %r_widx, %r_widx, %r_t0;"
-          "  bra L_C_WORK;"))))
+          (cat "  bra L_C_WORK;" gap)))))
 
   ;; Emits complete Hopper sm_90a D=128 3-WG Warp-Specialized Ping-Pong FA3 kernel into sb.
   (def emit-sm90a-ws-attn-d128! ((sb !strbuf) (dt str) (out-dt str)) -> !strbuf
+    (emit-d128-layout! sb dt out-dt ""))
+
+  ;; A newline gap preserves the standalone benchmark layout; runtime bundles stay compact.
+  (def emit-d128-layout! ((sb !strbuf) (dt str) (out-dt str) (gap str)) -> !strbuf
     (let* ((is-fp8 (equal dt "e4m3"))
            (n-mb (if is-fp8 "18" "16"))
            (n-k-pv (if is-fp8 4 8))
@@ -719,7 +735,7 @@
                     "  .reg .f32 %f_nm0, %f_nm1, %f_nml0, %f_nml1, %f_al0, %f_al1, %f_rs0, %f_rs0b, %f_rs1, %f_rs1b, %f_inv0, %f_inv1, %f_rinv0, %f_rinv1, %ft0;"
                     (cat "  .reg .f32 " s-decl ";")
                     (cat "  .reg .f32 " o-decl ";")
-                    "  mov.b64 %rd_t0, p_tmap_q; cvta.param.u64 %rd_tmq, %rd_t0;"
+                    (cat gap "  mov.b64 %rd_t0, p_tmap_q; cvta.param.u64 %rd_tmq, %rd_t0;")
                     "  mov.b64 %rd_t0, p_tmap_k; cvta.param.u64 %rd_tmk, %rd_t0;"
                     "  mov.b64 %rd_t0, p_tmap_v; cvta.param.u64 %rd_tmv, %rd_t0;"
                     "  ld.param.u64 %rd_cuq, [p_cu_q]; ld.param.u64 %rd_cuk, [p_cu_k];")))
@@ -730,27 +746,27 @@
            ((sb6 !strbuf) (c/push-ld-nonneg! sb5 "%rd_Hkv" "p_H_kv"))
            ((sb7 !strbuf)
             (c/push-lines! sb6
-              '("  ld.param.f32 %f_scale, [p_eff_scale];"
+              (list "  ld.param.f32 %f_scale, [p_eff_scale];"
                 "  ld.param.s32 %rs_mode, [p_mode];"
-                "  setp.eq.u64 %p0, %rd_B, 0; @%p0 bra L_DONE;"
+                (cat gap "  setp.eq.u64 %p0, %rd_B, 0; @%p0 bra L_DONE;")
                 "  setp.eq.u64 %p0, %rd_H, 0; @%p0 bra L_DONE;"
                 "  setp.eq.u64 %p0, %rd_Hkv, 0; @%p0 bra L_DONE;"
-                "  rem.u64 %rd_t0, %rd_H, %rd_Hkv; setp.ne.u64 %p0, %rd_t0, 0; @%p0 bra L_DONE;")))
-           ((sb8 !strbuf) (if is-fp8 (push-fp8-grid! sb7) (push-bf16-grid! sb7)))
+                (cat "  rem.u64 %rd_t0, %rd_H, %rd_Hkv; setp.ne.u64 %p0, %rd_t0, 0; @%p0 bra L_DONE;" (if (and (not (equal gap "")) is-fp8) "\n\n  // L2-GQA grid: gx = G * qt, gy = B * H_kv" gap)))))
+           ((sb8 !strbuf) (if is-fp8 (push-fp8-grid! sb7 gap) (push-bf16-grid! sb7 gap)))
            ((sb9 !strbuf)
             (c/push-lines! sb8
-              '("  mov.u32 %r_tid, %tid.x; shr.u32 %r_wg, %r_tid, 7; and.b32 %r_ltid, %r_tid, 127;"
+              (list (cat gap "  mov.u32 %r_tid, %tid.x; shr.u32 %r_wg, %r_tid, 7; and.b32 %r_ltid, %r_tid, 127;")
                 "  setp.eq.u32 %p_t0, %r_tid, 0; setp.eq.u32 %p_lt0, %r_ltid, 0;"
                 "  setp.eq.u32 %p_is_prod, %r_wg, 2; setp.eq.u32 %p_is_wg1, %r_wg, 1;"
-                "  mov.u32 %r_sm, dyn_smem; add.u32 %r_sm, %r_sm, 1023; and.b32 %r_sm, %r_sm, 0xfffffc00;"
+                (cat gap "  mov.u32 %r_sm, dyn_smem; add.u32 %r_sm, %r_sm, 1023; and.b32 %r_sm, %r_sm, 0xfffffc00;")
                 "  mov.u32 %r_mb, mbar;")))
            ((sb10 !strbuf) (push-init-mb! sb9 is-fp8))
            ((sb11 !strbuf)
             (c/push-lines! sb10
-              '("  fence.mbarrier_init.release.cluster;"
-                "  bar.sync 0;")))
+              (list "  fence.mbarrier_init.release.cluster;"
+                (cat "  bar.sync 0;" gap))))
            ((sb12 !strbuf)
             (if is-fp8
-              (push-fp8-producer! (push-fp8-consumer! sb11 out-dt s-csv o-csv))
-              (push-bf16-producer! (push-bf16-consumer! sb11 out-dt s-csv o-csv)))))
-      (c/push-lines! sb12 '("L_DONE:" "  ret;" "}")))))
+              (push-fp8-producer! (push-fp8-consumer! sb11 out-dt s-csv o-csv gap) gap)
+              (push-bf16-producer! (push-bf16-consumer! sb11 out-dt s-csv o-csv gap) gap))))
+      (c/push-lines! sb12 (list (cat gap "L_DONE:") "  ret;" "}")))))
