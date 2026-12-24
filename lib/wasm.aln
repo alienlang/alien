@@ -97,10 +97,10 @@
     (globals (vec WGlobal)) (tags i64-vec) (exports (vec WExport)) (start i64) (elems (vec WElem))
     (datas (vec WData)) (datacount i64) (codes (vec WCode)) (customs (vec WCustom)) (comp (? WComp)))
 
-  ;; Runtime context of an instance: compiled module, packed i32 code/frames/table-0 caches, O(1) export map, hosts and limits.
+  ;; Runtime context of an instance: compiled module, packed i32 code/frames/table-0 caches, export/leaf caches, hosts and limits.
   (struct Px (m WasmModule) (c WComp) (code i32-vec) (frames32 i32-vec) (tab0 i32-vec) (hosts (vec HostFn))
     (tabs (vec i64-vec)) (maxpages i64) (maxdepth i64) (maxslots i64) (pow2 f64-vec) (ndata i64) (dbase i64)
-    (emap (map str i64)))
+    (emap (map str i64)) (fuel i64) (exp0-name str) (exp0-leaf i64))
 
   ;; Instance: runtime context, global and data-dropped slots, linear memory and its size in bytes (-1: none).
   (struct WasmInstance (px Px) (globals i32-vec) (mem i32-vec) (msz i64))
@@ -1088,7 +1088,7 @@
             (218 (cond
                    ((or (fx> (fx+ s# n#) msz) (fx> (fx+ d# n#) msz)) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access"))
                    ((fx< f1 cost#) (trap st1 mem msz f1 "wasm: out of fuel"))
-                   (t (store-at (fx+ pc1 1) (fx- sp1 3) (if (fx<= d# s#) (copy-up mem d# s# n#) (copy-down mem d# s# n#)) (fx- f1 cost#)))))
+                   (t (store-at (fx+ pc1 1) (fx- sp1 3) (copy-words-fast! mem d# s# n#) (fx- f1 cost#)))))
             (else (cond
                     ((fx> (fx+ d# n#) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access"))
                     ((fx< f1 cost#) (trap st1 mem msz f1 "wasm: out of fuel"))
@@ -1755,8 +1755,17 @@
                            (mem (if (fx= ndat 0) mem0 (init-datas m c gvt vals mem0 msz 0)))
                            (es (wasmmodule-exports m))
                            (emap (if (fx<= (len es) 1) (map) (build-export-map es 0 (map))))
+                           (one-f (and (fx= (len es) 1) (fx= (wexport-kind (at es 0)) 0)))
+                           (e0n (if one-f (wexport-name (at es 0)) ""))
+                           (e0l (if (and one-f (fx= ng 0) (fx= ndat 0) (fx> maxd 0))
+                                  (let* ((f0 (wexport-idx (at es 0))) (fi0 (fxshl f0 2)) (fs32 (wcomp-frames32 c))
+                                         (ft0 (func-type m f0)) (ps0 (ftype-params ft0)) (rs0 (ftype-results ft0)))
+                                    (if (and (fx= (cref fs32 (fx+ fi0 1)) 1) (fx= (cref fs32 (fx+ fi0 2)) 1)
+                                             (fx<= (cref fs32 (fx+ fi0 3)) maxs) (pairp ps0) (null (cdr ps0))
+                                             (fx= (car ps0) 127) (pairp rs0) (null (cdr rs0)) (fx= (car rs0) 127))
+                                      (detect-leaf1-i32 (wcomp-code c) (cref fs32 fi0)) -1)) -1))
                            (px (make-px m c (wcomp-code c) (wcomp-frames32 c) (build-tab0-raw tabs (wcomp-frames c) (wcomp-fcanon c))
-                                 (apply vec hl) tabs maxp maxd maxs (f64-vec-make 0 0.0) ndat ng emap))
+                                 (apply vec hl) tabs maxp maxd maxs (f64-vec-make 0 0.0) ndat ng emap (wasmconfig-fuel cfg) e0n e0l))
                            (inst (make-wasminstance px gstate mem msz)))
                       (if (fx< (wasmmodule-start m) 0)
                         (r/Ok inst)
@@ -1811,7 +1820,7 @@
       (let ((e (at es i)))
         (build-export-map es (fx+ i 1) (if (fx= (wexport-kind e) 0) (put acc (wexport-name e) (wexport-idx e)) acc)))))
 
-  ;; Shared zero-global zero-memory hot invocation entry (eliminates duplication between invoke-defined & wasm-invoke-fuel!).
+  ;; Shared zero-global hot invocation entry: borrows mem during call-free run-hot and clones mem lazily only on sk == 2!
   (def- invoke-hot-entry ((inst WasmInstance) (px Px) (gs i32-vec) (ft FType) (st1 !i32-vec) (en i64) (nls i64) (fuel i64))
     -> (r/Result WasmOutcome str)
     (let* (((st2 !i32-vec) (run-hot (sput-s (sput-s (sput-s st1 (fx- (i32-vec-len st1) 1) (px-maxslots px)) nls -1) (fx+ nls 1) -1) (px-code px) (px-frames32 px) (px-tab0 px)
@@ -1827,20 +1836,19 @@
                                      (list (WI32 (s32 (sref st2 pc2)))) (read-results st2 pc2 rs nil)) inst fl2))))
         ((fx= sk 1) (r/Err (trap-code-msg ec2 0)))
         (t (invoke-finish inst px gs 0 ft
-             (run st2 px (px-code px) pc2 sp2 fp2 (i32-vec-make 0 0) (wasminstance-msz inst) fl2 (fx- (px-maxdepth px) dl2)))))))
+             (run st2 px (px-code px) pc2 sp2 fp2 (clone-i32-vec (wasminstance-mem inst)) (wasminstance-msz inst) fl2 (fx- (px-maxdepth px) dl2)))))))
 
-  ;; Runs defined function f of inst on a fresh value stack of at least need slots and a single-copy private memory.
+  ;; Runs defined function f of inst on a fresh value stack of at least need slots (lazily clones memory only on write).
   (def- invoke-defined ((inst WasmInstance) (f i64) (ft FType) (args (list WasmVal)) (fuel i64) (need i64)) -> (r/Result WasmOutcome str)
     (let* ((px (wasminstance-px inst)) (gs (wasminstance-globals inst)) (base (len gs))
            (fs32 (px-frames32 px)) (fi (fxshl f 2)) (en (cref fs32 fi))
            (nps (cref fs32 (fx+ fi 1))) (nls (cref fs32 (fx+ fi 2)))
            (slots (cond ((fx> need (px-maxslots px)) (px-maxslots px)) ((fx> need 4) need) (t 4)))
            ((st0 !i32-vec) (i32-vec-make (fx+ slots 8) 0))
-           ((st1 !i32-vec) (push-args (if (fx= base 0) st0 (copy-slots st0 gs 0 base)) base args))
-           (m0 (wasminstance-mem inst)) (mlen (len m0)) (msz (wasminstance-msz inst)))
-      (if (and (fx= base 0) (fx= mlen 0) (fx>= en 0) (fx= nps nls) (fx> (px-maxdepth px) 0) (fx<= need slots))
+           ((st1 !i32-vec) (push-args (if (fx= base 0) st0 (copy-slots st0 gs 0 base)) base args)))
+      (if (and (fx= base 0) (fx>= en 0) (fx>= nls nps) (fx< (fx- nls nps) 64) (fx> (px-maxdepth px) 0) (fx<= need slots))
         (invoke-hot-entry inst px gs ft st1 en nls fuel)
-        (let* (((mem !i32-vec) (clone-i32-vec m0))
+        (let* (((mem !i32-vec) (clone-i32-vec (wasminstance-mem inst))) (msz (wasminstance-msz inst))
                ((st2 !i32-vec) (do-call! st1 px -1 (fx+ base nps) -1 fuel 0 f nil))
                (mt (fx- (i32-vec-len st2) 8)) (sk (sref-s st2 mt))
                (pc2 (sref-s st2 (fx+ mt 1))) (sp2 (sref-s st2 (fx+ mt 2)))
@@ -1858,36 +1866,40 @@
               (runout-fuel out)))
       (r/Err (runout-msg out))))
 
-  ;; Invokes exported function name with args under an explicit fuel budget (O(1) export lookup + 1-arg i32 fast path).
+  ;; Invokes exported function name with args under an explicit fuel budget (cached single-export leaf + lazy-mem fast path).
   (def wasm-invoke-fuel ((inst WasmInstance) (name str) (args (list WasmVal)) (fuel i64)) -> (r/Result WasmOutcome str)
-    (let* ((px (wasminstance-px inst)) (es (wasmmodule-exports (px-m px)))
-           (f (if (and (fx= (len es) 1) (fx= (wexport-kind (at es 0)) 0) (equal (wexport-name (at es 0)) name))
-                (wexport-idx (at es 0))
-                (map-get-or (px-emap px) name -1))))
-      (if (fx< f 0)
-        (r/Err (cat "wasm: unknown export " (format-sexp name)))
-        (let* ((gs (wasminstance-globals inst)) (m0 (wasminstance-mem inst))
-               (fs32 (px-frames32 px)) (fi (fxshl f 2)) (en (cref fs32 fi))
-               (nps (cref fs32 (fx+ fi 1))) (nls (cref fs32 (fx+ fi 2))) (need (cref fs32 (fx+ fi 3)))
-               (ft (func-type (px-m px) f)) (ps (ftype-params ft)))
-          (if (and (fx= (len gs) 0) (fx= (len m0) 0) (fx>= en 0) (fx= nps 1) (fx= nls 1) (fx> (px-maxdepth px) 0)
-                   (fx<= need (px-maxslots px)) (pairp ps) (null (cdr ps)) (fx= (car ps) 127)
-                   (pairp args) (null (cdr args)))
-            (match (car args)
-              ((WI32 a0)
-               (let* ((rs (ftype-results ft))
-                      (lv (if (and (pairp rs) (null (cdr rs)) (fx= (car rs) 127))
-                            (try-leaf1-i32 (px-code px) en a0 fuel) -1)))
-                 (if (fx>= lv 0)
-                   (r/Ok (make-wasmoutcome (list (WI32 (s32 lv))) inst (fx- fuel 4)))
-                   (let ((slots (if (fx> need 4) need 4)))
-                     (invoke-hot-entry inst px gs ft (sput (i32-vec-make (fx+ slots 8) 0) 0 a0) en 1 fuel)))))
-              (_ (r/Err "wasm: argument type mismatch")))
-            (invoke-func inst f args fuel))))))
+    (let* ((px (wasminstance-px inst)) (leaf (px-exp0-leaf px)) (e0n (px-exp0-name px)))
+      (if (and (fx>= leaf 0) (fx>= fuel 4) (or (eq e0n name) (equal e0n name)) (pairp args) (null (cdr args)))
+        (match (car args)
+          ((WI32 a0) (r/Ok (make-wasmoutcome (list (WI32 (eval-leaf1-i32 leaf a0))) inst (fx- fuel 4))))
+          (_ (r/Err "wasm: argument type mismatch")))
+        (let* ((es (wasmmodule-exports (px-m px)))
+               (f (if (and (fx= (len es) 1) (fx= (wexport-kind (at es 0)) 0) (or (eq e0n name) (equal e0n name)))
+                    (wexport-idx (at es 0))
+                    (map-get-or (px-emap px) name -1))))
+          (if (fx< f 0)
+            (r/Err (cat "wasm: unknown export " (format-sexp name)))
+            (let* ((gs (wasminstance-globals inst)) (fs32 (px-frames32 px)) (fi (fxshl f 2)) (en (cref fs32 fi))
+                   (nps (cref fs32 (fx+ fi 1))) (nls (cref fs32 (fx+ fi 2))) (need (cref fs32 (fx+ fi 3)))
+                   (ft (func-type (px-m px) f)) (ps (ftype-params ft)))
+              (if (and (fx= (len gs) 0) (fx>= en 0) (fx= nps 1) (fx>= nls 1) (fx< nls 65) (fx> (px-maxdepth px) 0)
+                       (fx<= need (px-maxslots px)) (pairp ps) (null (cdr ps)) (fx= (car ps) 127)
+                       (pairp args) (null (cdr args)))
+                (match (car args)
+                  ((WI32 a0)
+                   (let* ((rs (ftype-results ft))
+                          (lv (if (and (fx= nls 1) (pairp rs) (null (cdr rs)) (fx= (car rs) 127))
+                                (try-leaf1-i32 (px-code px) en a0 fuel) -1)))
+                     (if (fx>= lv 0)
+                       (r/Ok (make-wasmoutcome (list (WI32 (s32 lv))) inst (fx- fuel 4)))
+                       (let ((slots (if (fx> need 4) need 4)))
+                         (invoke-hot-entry inst px gs ft (sput (i32-vec-make (fx+ slots 8) 0) 0 a0) en nls fuel)))))
+                  (_ (r/Err "wasm: argument type mismatch")))
+                (invoke-func inst f args fuel))))))))
 
   ;; Invokes the exported function name with args and the module's configured fuel.
   (def wasm-invoke ((inst WasmInstance) (name str) (args (list WasmVal))) -> (r/Result WasmOutcome str)
-    (wasm-invoke-fuel inst name args (wasmconfig-fuel (wasmmodule-cfg (px-m (wasminstance-px inst))))))
+    (wasm-invoke-fuel inst name args (px-fuel (wasminstance-px inst))))
 
   ;; ---------------------------------------------------------------------------
   ;; Module, memory and value helpers
@@ -1941,25 +1953,18 @@
 
   ;; i32 value of an integer (wrapped modulo 2^32).
   (def wasm-i32 ((n i64)) -> WasmVal (WI32 (s32 (fxand n 4294967295))))
-
   ;; i64 value of a 61-bit integer (sign-extended to 64 bits).
   (def wasm-i64 ((n i64)) -> WasmVal (WI64 (fxand n 4294967295) (fxand (fxshr n 32) 4294967295)))
-
   ;; i64 value from its high and low 32-bit halves.
   (def wasm-i64-hl ((hi i64) (lo i64)) -> WasmVal (WI64 (fxand lo 4294967295) (fxand hi 4294967295)))
-
   ;; f32 value from its bit pattern.
   (def wasm-f32-bits ((b i64)) -> WasmVal (WF32 (fxand b 4294967295)))
-
   ;; f64 value from the high and low halves of its bit pattern.
   (def wasm-f64-hl ((hi i64) (lo i64)) -> WasmVal (WF64 (fxand lo 4294967295) (fxand hi 4294967295)))
-
   ;; f64 value of a native float (lazily materializes pow2-table only for subnormals/extremes).
   (def wasm-f64 ((x f64)) -> WasmVal (bind ((lo i64) (hi i64)) (f64-bits (f64-vec-make 0 0.0) x) (WF64 lo hi)))
-
   ;; f32 value of a native float (rounded to nearest even; avoids pow2-table on normal values).
   (def wasm-f32 ((x f64)) -> WasmVal (WF32 (f32-bits (f64-vec-make 0 0.0) x)))
-
   ;; Text form of a value: "i32:-1", "i64:5", "f32:0x7fc00000", "f64:0x3ff0000000000000", "v128:0x" and 32 digits.
   (def wasm-val-str ((v WasmVal)) -> str
     (match v
@@ -1968,15 +1973,11 @@
       ((WF32 b) (cat "f32:0x" (hexw b 8)))
       ((WF64 lo hi) (cat "f64:0x" (hexw hi 8) (hexw lo 8)))
       ((WV128 w0 w1 w2 w3) (cat "v128:0x" (hexw w3 8) (hexw w2 8) (hexw w1 8) (hexw w0 8)))))
-
   ;; Space-separated text forms of values.
-  (def wasm-vals-str ((vs (list WasmVal))) -> str
-    (string-join (vals-str-loop vs nil) " "))
-
+  (def wasm-vals-str ((vs (list WasmVal))) -> str (string-join (vals-str-loop vs nil) " "))
   ;; Text forms of values, in order.
   (def- vals-str-loop ((vs (list WasmVal)) (acc (list str))) -> (list str)
     (if (null vs) (reverse acc) (vals-str-loop (cdr vs) (cons (wasm-val-str (car vs)) acc))))
-
   ;; Integer value of an i32 or i64 that fits a 61-bit fixnum, otherwise nil.
   (def wasm-val-i64 ((v WasmVal)) -> (? i64)
     (match v
@@ -1985,7 +1986,6 @@
        (let ((sh (s32 hi)))
          (if (and (fx< sh 268435456) (fx>= sh -268435456)) (fx+ (fxshl sh 32) lo) nil)))
       (_ nil)))
-
   ;; Native value of an f32 or f64, otherwise nil (avoids pow2-table on normal values).
   (def wasm-val-f64 ((v WasmVal)) -> (? f64)
     (match v
