@@ -156,21 +156,21 @@
                (list "#include <jni.h>" "#include \"adm_core.h\""
                      "JNIEXPORT type JNICALL Java_com_alien_dbmobile_AlienDBNative_##name(ADM_JNI_ARGS, __VA_ARGS__)"
                      "ADM_NATIVE(jlong, nativeShellCreate," "ADM_NATIVE(jint, nativeShellDestroy,"
-                     "ADM_NATIVE(jint, nativeSetMmapEnabled," "ADM_NATIVE(jboolean, nativeMmapEnabled,"
+                     "ADM_SCALAR(jint, nativeSetMmapEnabled," "ADM_SCALAR(jboolean, nativeMmapEnabled,"
                      "ADM_NATIVE(jbyteArray, nativeDbCreate," "ADM_NATIVE(jlong, nativeDbOpen,"
                      "ADM_NATIVE(jlong, nativeOpenWithOpts," "ADM_NATIVE(jlong, nativeOpenWithOpts2,"
-                     "ADM_NATIVE(void, nativeRequestCheckpointCancel," "ADM_NATIVE(jint, nativeMappedSegmentCount,"
-                     "ADM_NATIVE(jbyteArray, nativeDbExecRaw," "ADM_NATIVE(jbyteArray, nativeDbWriteRaw,"
-                     "ADM_NATIVE(jint, nativeDbFlush," "ADM_NATIVE(jbyteArray, nativeDbMaintainCheckpoint,"
-                     "ADM_NATIVE(jbyteArray, nativeDbSyncStepDurable," "ADM_NATIVE(jbyteArray, nativeRandomBytes,"
-                     "ADM_NATIVE(jint, nativeSetDurabilityLostCallback," "ADM_NATIVE(jint, nativePollDurabilityLoss,"
+                     "ADM_NATIVE(void, nativeRequestCheckpointCancel," "ADM_SCALAR(jint, nativeMappedSegmentCount,"
+                     "ADM_BYTES(nativeDbExecRaw," "ADM_BYTES(nativeDbWriteRaw,"
+                     "ADM_SCALAR(jint, nativeDbFlush," "ADM_BYTES(nativeDbMaintainCheckpoint,"
+                     "ADM_BYTES(nativeDbSyncStepDurable," "ADM_NATIVE(jbyteArray, nativeRandomBytes,"
+                     "ADM_SCALAR(jint, nativeSetDurabilityLostCallback," "ADM_NATIVE(jint, nativePollDurabilityLoss,"
                      "ADM_NATIVE(jint, nativeDbClose," "ADM_NATIVE(jint, nativeDbCloseWithLoss,"
-                     "ADM_NATIVE(jint, nativeDbDestroy," "ADM_NATIVE(jint, nativeProfileLevel,"
+                     "ADM_SCALAR(jint, nativeDbDestroy," "ADM_SCALAR(jint, nativeProfileLevel,"
                      "ADM_NATIVE(jint, nativeValidateBridgeStoreId," "ADM_NATIVE(jint, nativeEmitLiveHint,"
-                     "ADM_NATIVE(jint, nativeDetectDurabilityClass," "ADM_NATIVE(jint, nativeFreeSpaceBytes,"
+                     "ADM_SCALAR(jint, nativeDetectDurabilityClass," "ADM_SCALAR(jint, nativeFreeSpaceBytes,"
                      "ADM_NATIVE(jbyteArray, nativeDbCreateSealed," "ADM_NATIVE(jlong, nativeDbOpenSealed,"
-                     "ADM_NATIVE(jint, nativeDbManifestGeneration," "ADM_NATIVE(jint, nativeSetSegFormat,"
-                     "ADM_NATIVE(jbyteArray, nativeDbSyncSeal," "ADM_NATIVE(jbyteArray, nativeDbSyncOpen,"
+                     "ADM_SCALAR(jint, nativeDbManifestGeneration," "ADM_SCALAR(jint, nativeSetSegFormat,"
+                     "ADM_BYTES(nativeDbSyncSeal," "ADM_BYTES(nativeDbSyncOpen,"
                      "ADM_NATIVE(jbyteArray, nativeDbSyncPassSealed," "ADM_NATIVE(jbyteArray, nativeDbSyncStepSealed,"
                      "close_db_impl(NULL, handle, NULL)"
                      "ADM_JNI_LOSS_RECORD" "adm_jni_s_valid_jstr" "adm_jni_leaf_s.h" "ADM_JNI_ARGS"
@@ -464,19 +464,28 @@
     "    free(b);\n"
     "  }\n"
     "}\n"
+    "/* Mock strings contain modified UTF-8: one lead byte per UTF-16 unit, even in a surrogate pair. */\n"
     "static jsize m_slen(JNIEnv *e, jstring s) {\n"
     "  (void)e;\n"
-    "  return m_pending() ? 0 : (jsize)strlen((const char *)s);\n"
+    "  if (m_pending()) return 0;\n"
+    "  jsize n = 0;\n"
+    "  for (const unsigned char *p = (const unsigned char *)s; *p; p++) n += (*p & 0xc0) != 0x80;\n"
+    "  return n;\n"
     "}\n"
     "static int g_utflen_calls, g_utfreg_calls;\n"
+    "static jstring g_forbid_region;\n"
+    "static const char *g_expected_root;\n"
     "static jsize m_utflen(JNIEnv *e, jstring s) {\n"
+    "  (void)e;\n"
     "  g_utflen_calls++;\n"
-    "  return m_slen(e, s);\n"
+    "  return m_pending() ? 0 : (jsize)strlen((const char *)s);\n"
     "}\n"
     "static void m_sreg(JNIEnv *e, jstring s, jsize st, jsize ln, char *buf) {\n"
-    "  (void)e;\n"
+    "  if (m_pending()) return;\n"
     "  g_utfreg_calls++;\n"
-    "  if (!m_pending()) memcpy(buf, (const char *)s + st, (size_t)ln);\n"
+    "  if (s == g_forbid_region) _exit(111); /* Stop the mutant before an out-of-bounds write. */\n"
+    "  if (st != 0 || ln != m_slen(e, s)) _exit(110); /* JNI shim requests whole strings only. */\n"
+    "  memcpy(buf, s, strlen((const char *)s));\n"
     "}\n"
     "static void *g_alen_fault, *g_watch;\n"
     "static int g_reads;\n"
@@ -554,6 +563,7 @@
     "}\n"
     "int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out) {\n"
     "  if (!cfg || !cfg->root_dir || !out) return ADM_ERR_BAD_ARG;\n"
+    "  if (g_expected_root && strcmp(cfg->root_dir, g_expected_root)) return ADM_ERR_BAD_ARG;\n"
     "  *out = (AdmShell *)calloc(1, sizeof(AdmShell)); (*out)->alive = 1; (*out)->mmap_on = true;\n"
     "  g_live_shells++; return ADM_OK;\n"
     "}\n"
@@ -615,7 +625,7 @@
     "  memcpy(r, q, ql); *rl = ql; return ADM_OK;\n"
     "}\n"
     "int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *q, size_t ql, int32_t ef, uint8_t *r, size_t rc, size_t *rl) {\n"
-    "  (void)ef; if (!h || !q || ql == 0 || !r || rc < 4 || !rl) return ADM_ERR_BAD_ARG;\n"
+    "  if (ef != 1 || !h || !q || ql == 0 || !r || rc < 4 || !rl) return ADM_ERR_BAD_ARG;\n"
     "  memcpy(r, \"WRIT\", 4); *rl = 4; return ADM_OK;\n"
     "}\n"
     "int32_t adm_db_flush(AdmDbHandle *h, uint64_t *fl) { if (!h) return ADM_ERR_BAD_ARG; if (fl) *fl = 7ULL; return ADM_OK; }\n"
@@ -783,7 +793,7 @@
     "  m_del(&env, er);\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(&env, NULL, dbh, NULL, &st) != NULL) return 8;\n"
     "  if (st_arr[0] != ADM_ERR_BAD_ARG) return 8;\n"
-    "  MockBytes *wr = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbWriteRaw(&env, NULL, dbh, &req, JNI_TRUE, &st);\n"
+    "  MockBytes *wr = JN(nativeDbWriteRaw)(&env, NULL, dbh, &req, (jboolean)255, &st);\n"
     "  if (!wr || st_arr[0] != ADM_OK || wr->len != 4 || memcmp(wr->data, \"WRIT\", 4) != 0) return 33;\n"
     "  m_del(&env, wr);\n"
     "  /* A committed write whose response array cannot be allocated has an unknown outcome. */\n"
@@ -1564,6 +1574,16 @@
     "static int drv_shell_fault(void) {\n"
     "  int free0 = free_shell_slots(), live0 = g_live_shells;\n"
     "  if (free0 < 1 || free0 > 16) return 117;\n"
+    "  jint untouched = 77;\n"
+    "  MockInts empty = { 0, &untouched };\n"
+    "  for (int i = 0; i < 2; i++) {\n"
+    "    g_inject_sireg_exc = 2; /* No write is permitted for either absent or empty status. */\n"
+    "    jlong h = JN(nativeShellCreate)(&env, NULL, (jstring)\"/root\", (jstring)\"/data\", 1 << 20, 4,\n"
+    "                                     i ? &empty : NULL);\n"
+    "    if (h <= 0 || g_exc_pending || untouched != 77 || g_inject_sireg_exc != 2) return i ? 114 : 113;\n"
+    "    g_inject_sireg_exc = 0;\n"
+    "    if (JN(nativeShellDestroy)(&env, NULL, h) != ADM_OK || g_live_shells != live0) return 115;\n"
+    "  }\n"
     "  for (int i = 0; i < 40; i++) {\n"
     "    if (i < 20) g_inject_sireg_exc = 2;\n"
     "    else g_alen_fault = &st;\n"
@@ -1679,6 +1699,25 @@
     "    jlong h = JN(nativeShellCreate)(&env, NULL, (jstring)big, (jstring)\"/data\", 1 << 20, 4, &st);\n"
     "    if (h != 0 || st_arr[0] != ADM_ERR_BAD_ARG || g_utflen_calls || g_utfreg_calls) return 101;\n"
     "  }\n"
+    "  /* U+20AC: 1365 units fit with the NUL; 1366 pass the unit check but overflow in bytes. */\n"
+    "  for (int n = 1365; n <= 1366; n++) {\n"
+    "    for (int j = 0; j < n; j++) memcpy(big + 3*j, \"\\xe2\\x82\\xac\", 3);\n"
+    "    big[3*n] = 0;\n"
+    "    if (m_slen(&env, (jstring)big) != n) return 110;\n"
+    "    g_forbid_region = n == 1366 ? (jstring)big : NULL;\n"
+    "    g_expected_root = big;\n"
+    "    g_utflen_calls = 0;\n"
+    "    g_utfreg_calls = 0;\n"
+    "    st_arr[0] = 77;\n"
+    "    jlong h = JN(nativeShellCreate)(&env, NULL, (jstring)big, (jstring)\"/data\", 1 << 20, 4, &st);\n"
+    "    g_forbid_region = NULL;\n"
+    "    g_expected_root = NULL;\n"
+    "    if (n == 1365) {\n"
+    "      if (h <= 0 || st_arr[0] != ADM_OK || g_utflen_calls != 2 || g_utfreg_calls != 2) return 110;\n"
+    "      if (JN(nativeShellDestroy)(&env, NULL, h) != ADM_OK) return 110;\n"
+    "    } else if (h || st_arr[0] != ADM_ERR_BAD_ARG || g_utflen_calls != 1 || g_utfreg_calls) return 111;\n"
+    "  }\n"
+    "  puts(\"[PASS] JNI shell: NULL/empty status and 1365/1366 three-byte path boundary\");\n"
     "  return 0;\n"
     "}\n"))
 
@@ -1805,11 +1844,11 @@
              "ADM_JNI_OPEN_OPTS, mmap_override, seg_format,\n                          open_verify," "64")
         (vec "c.name, opts.require_writable, &c.keys.cfg" "c.name, opts.mmap_override + 1, &c.keys.cfg" "47")
         (vec "rc == ADM_OK && mode == ADM_JNI_OPEN_SEALED" "rc == ADM_OK && mode != ADM_JNI_OPEN_SEALED" "6")
-        (vec "c->name, x, y, p->resp, cap," "c->name, y, x, p->resp, cap," "58")
-        (vec "c->status + 1, c->status + 2);" "c->status + 2, c->status + 1);" "54")
+        (vec "c->name, x, y, RESP(c)" "c->name, y, x, RESP(c)" "58")
+        (vec "(c)->status + 1, (c)->status + 2" "(c)->status + 2, (c)->status + 1" "54")
         (vec "adm_jni_s_bytes_post(rc, ran," "adm_jni_s_bytes_post(rc, 1," "102")
-        (vec "    if (ran) rc = bytes_core(kind, &c, arg_i32, x, y);\n"
-             "    if (ran) rc = bytes_core(10, &c, arg_i32, x, y);\n" "5")
+        (vec "bytes_core(kind, &c, (jint)plan[4]," "bytes_core(10, &c, (jint)plan[4]," "5")
+        (vec "bytes_core(kind, &c, (jint)plan[4]," "bytes_core(kind, &c, arg," "33")
         (vec "return adm_db_manifest_generation(p->dbh, v);" "return ADM_OK;" "92")
         (vec "            *v = adm_db_mapped_segment_count(p->dbh);\n" "" "43")
         (vec "    if (dp != 0) adm_db_request" "    if (dp == 0) adm_db_request" "45")
@@ -1833,7 +1872,7 @@
 
 ;; Treat a negative length as an absent array, consume a loss too early, or leak a successful byte response.
 (def- region-host-mutants () -> (list (vec str))
-  (list (vec "kind, jarray_len(env, out), arg_i32" "kind, jarray_len(env, out) & INT32_MAX, arg_i32" "105")
+  (list (vec "kind, jarray_len(env, out), arg" "kind, jarray_len(env, out) & INT32_MAX, arg" "105")
         (vec "mode, jarray_len(env, out_flags)," "mode, jarray_len(env, out_flags) & INT32_MAX," "106")
         (vec "jarray_len(env, out_range) < 2" "jarray_len(env, out_range) < 1" "109")
         (vec "    if (res) (*env)->DeleteLocalRef(env, res);" "    if (res) return res;" "107")
@@ -1842,7 +1881,7 @@
 ;; The copy destination must be wiped and freed whether or not the core ran. Drop each obligation independently.
 (def- request-mutants () -> (list (vec str))
   (list (vec "pending(env) ? -2 : n;" "pending(env) ? -1 : n;" "44")
-        (vec "wipe_inputs(&c, plan[0]);" "if (ran || kind != ADM_JNI_OP_SYNC_SEAL) wipe_inputs(&c, plan[0]);" "59")
+        (vec "wipe_inputs(&c, plan[0]);" "if (ran || kind != BYTE_SYNC_SEAL) wipe_inputs(&c, plan[0]);" "59")
         (vec "wipe_inputs(&c, plan[0]);" "wipe_inputs(&c, plan[0]);\n    if (!ran) c.req = NULL;" "53")
         (vec "wipe_inputs(&c, plan[0]);" "wipe_inputs(&c, plan[0]);\n    if (ran) c.req = NULL;" "49")
         (vec "wipe_inputs(&c, plan[0]);" "wipe_inputs(&c, plan[0]);\n    wipe_inputs(&c, plan[0]);" "61")))
@@ -1855,7 +1894,11 @@
                   "    if (pending(env) || adm_jni_s_check_args(ADM_JNI_CHK_JSTR, chars, chars, cap)) "
                   "return ADM_ERR_BAD_ARG;\n")
              "100")
-        (vec "chars, chars, cap)" "chars, chars, cap + 1)" "100")))
+        (vec "chars, chars, cap)" "chars, chars, cap + 1)" "100")
+        (vec "chars, n, cap)" "chars, chars, cap)" "111")
+        (vec "chars, n, cap)" "chars, n, cap - (n > chars))" "110")
+        (vec "jarray_len(env, out_status) > 0" "jarray_len(env, out_status) >= 0" "113")
+        (vec "jarray_len(env, out_status) > 0" "out_status && jarray_len(env, out_status) >= 0" "114")))
 
 ;; Relink the Linux wrapped mock-JNI driver against each adm_jni.c host mutant and require its exact exit code (never
 ;; a signal, which `timeout` reports as >= 128, or a 124 timeout); returns 0 when every mutant dies exactly, else 1.
