@@ -1,0 +1,156 @@
+#!/usr/bin/env alien-run
+;;; Exercise real ACR heaps. Keep all instrumentation outside the production runtime.
+(import sh :as sh)
+(import str :as s)
+
+;; The short burst fits in two fills plus a 64 KiB spill. Monitor each exit before sampling or reusing a slot.
+(def- fixture () -> str
+  "(def- rss () -> i64 (!fs !fs-ro)
+  (let* ((fd (fd-open \"/proc/self/smaps_rollup\" 0 0)) (s (fd-pread fd 4096 0))
+         (p (string-find s \"\\nRss:\" 0)) (end (string-find s \" kB\" p)))
+    (if (or (< p 0) (< end 0) (not (fx= (fd-close fd) 0))) (error \"missing Rss\"))
+    (int (sub s (+ p 5) end))))
+
+(def- churn ((root str) (n i64) (sum i64)) -> i64
+  (if (fx= n 0) sum
+    (let ((s (cat root (str n))))
+      (churn root (fx- n 1) (fx+ sum (byte s 0))))))
+
+(def- worker ((parent pid) (seed str)) !actors
+  (let* ((root (cat seed \":live\")) (sum (churn root 256 0)))
+    (if (not (equal root (cat seed \":live\"))) (error \"lost root\"))
+    (send parent sum)))
+
+(def- cycles ((n i64) (seed str)) !actors
+  (if (fx> n 0)
+    (let ((p (spawn worker (list (self) seed))))
+      (monitor p)
+      (recv-match (16640 t) ((:after 5000) (error \"churn checksum\")))
+      (recv-match ((list 'down who reason) (if (not (equal p who)) (error \"wrong exit\")))
+        ((:after 5000) (error \"exit timeout\")))
+      (cycles (fx- n 1) seed))))
+
+(def- park ((parent pid)) !actors (send parent 'ready) (recv))
+
+(def- idle ((n i64)) !actors
+  (if (fx> n 0)
+    (progn (spawn park (list (self))) (recv) (idle (fx- n 1)))))
+
+(def- payload ((s str)) -> str
+  (if (fx>= (len s) 256) s (payload (cat s s))))
+
+(def xa-cli-main () -> i64 (!io !actors !fs !fs-ro)
+  (let ((mode (car (cli-args))) (seed (payload \"A\")))
+    (cond
+      ((equal mode \"idle\")
+       (idle 2000)
+       (let ((before (rss)))
+         (idle 100000)
+         (print (fx- (rss) before))))
+      ((equal mode \"single\") (cycles 1 seed))
+      (t (cycles 256 seed)
+         (let ((before (rss)))
+           (cycles 1000 seed)
+           (print (fx- (rss) before))))))
+  (print \"ok\") 0)
+")
+
+;; Fail closed on tool, compiler and guest errors, including a missing success marker.
+(def- run ((args (list str))) -> str !exec
+  (let ((r (sys-exec args "")))
+    (if (fx= (car r) 0) (nth 1 r) (error (cat (format-sexp args) ": " (nth 1 r) (nth 2 r))))))
+
+;; Disable growth in a fresh process for the control. A single worker makes slot reuse deterministic.
+(def- env ((fixed bool)) -> (list str)
+  (list "env" "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_SLAB=1" "ALIEN_ACR_GUARD_PAGES=0" "ALIEN_ACR_MAX_LIVE=110000"
+        "ALIEN_ACR_NURSERY_KB=16" (if fixed "ALIEN_ACR_NURSERY_MAX=0" "ALIEN_ACR_NURSERY_MAX=")))
+
+;; Track actual bytes taken from and returned to the slab allocator. Sample the live TC before actor teardown.
+(def- probe () -> str
+  "set pagination off
+set print thread-events off
+set $bytes=0
+set $calls=0
+break *rt_acr_nur_alloc
+commands
+silent
+set $bytes=$bytes+$rdi
+set $calls=$calls+1
+continue
+end
+break *rt_acr_nur_free
+commands
+silent
+set $bytes=$bytes-$rsi
+continue
+end
+break *rt_acr_actor_finish
+commands
+silent
+if $calls<=1
+printf \"TC %ld %ld %ld\\n\", *(long*)($gs_base+32), *(long*)($gs_base+144), *(long*)($gs_base+152)
+end
+continue
+end
+run
+printf \"balance %ld %ld\\n\", $calls, $bytes
+")
+
+;; Check every actor spilled, not just the first. Check a disabled run against the same allocation stream.
+(def- counters ((gdb str) (script str) (bin str) (fixed bool)) -> i64 (!io !exec)
+  (let* ((out (run (append (env fixed) (list gdb "-nx" "-batch" "-x" script "--args" bin "--" (if fixed "single" "cycles")))))
+         (p (string-find out "TC " 0))
+         (row (s/split-ws (sub out p (string-find out "\n" p))))
+         (size (int (nth 1 row))) (minors (int (nth 2 row))))
+    (if (not (and (s/contains out "exited normally") (s/contains out (if fixed "balance 0 0\n" "balance 1256 0\n"))
+                  (fx= size (if fixed 16384 65536)))) (error out))
+    (print (cat "nursery=" (str size) " minor=" (str minors) " major=" (nth 3 row) " outstanding bytes=0"))
+    minors))
+
+;; Compare resident deltas, not total process RSS including the emulator and toolchain. The PID table
+;; faults in pages as IDs advance, so check exact nursery byte balance separately from RSS.
+(def- delta ((cmd (list str)) (mode str) (fixed bool)) -> i64 !exec
+  (let ((out (run (append (env fixed) cmd (list "--gc-size" "65536" "--" mode)))))
+    (if (not (s/contains out "\nok\n")) (error out))
+    (int (car (s/split-lines out)))))
+
+;; Count only entries to the minor root scan. Disabling block chaining makes repeated calls visible.
+(def- a64-minors ((qemu str) (bin str) (pc str) (log str) (fixed bool)) -> i64 (!fs-ro !exec)
+  (let* ((args (list qemu "-d" "exec,nochain" "-dfilter" (cat "0x" pc "+1") "-D" log bin "--" "single"))
+         (out (run (append (env fixed) args))))
+    (if (not (equal out "ok\n")) (error out))
+    (len (s/split-lines (s/trim (read-file log))))))
+
+;; Resolve the filter from this exact debug ELF rather than relying on a particular runtime layout.
+(def- minor-pc ((rows (list str))) -> str
+  (cond
+    ((null rows) (error "no AArch64 minor scan symbol"))
+    ((s/ends-with (car rows) " rt_w1s_gc_scan_all_roots_minor") (car (s/split-ws (car rows))))
+    (t (minor-pc (cdr rows)))))
+
+;; Use native counters and repeat the full root and reclamation stress on the other backend.
+(def- check ((dir str) (gdb str) (qemu str) (nm str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/burst.aln")) (script (cat dir "/probe.gdb"))
+         (x (cat dir "/x")) (a (cat dir "/a")) (cc (list "build/alien" "--acr" "-O2" "-g" "--file" src)))
+    (write-file src (fixture))
+    (write-file script (probe))
+    (run (append cc (list "--bin" x)))
+    (run (append cc (list "--target" "aarch64-linux" "--bin" a)))
+    (let* ((fixed (counters gdb script x t)) (grown (counters gdb script x nil))
+           (pc (minor-pc (s/split-lines (run (list nm a)))))
+           (af (a64-minors qemu a pc (cat dir "/fixed.log") t)) (ag (a64-minors qemu a pc (cat dir "/auto.log") nil))
+           (idle (delta (list x) "idle" nil)) (base (delta (list x) "idle" t))
+           (dx (delta (list x) "cycles" nil)) (da (delta (list qemu a) "cycles" nil)))
+      (print (cat "100k idle KiB: " (str base) " -> " (str idle) "; churn KiB: x64=" (str dx) " a64=" (str da)))
+      (print (cat "AArch64 minor scans: " (str af) " -> " (str ag)))
+      (if (or (not (fx= af fixed)) (not (fx= ag grown)) (fx< fixed 3) (fx> (fx* grown 2) fixed)
+              (fx<= idle 0) (fx> idle 69000) (fx> idle base)
+              (fx> dx 512) (fx> da 1024)) (error "adaptive nursery regression")))
+    (print "PASS acr_adaptive_nursery") 0))
+
+;; Debugger and emulator are optional host tools, never silently count their absence as a pass.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((gdb (sh/which "gdb")) (qemu (sh/find-qemu-aarch64)) (nm (sh/which "nm")))
+    (if (or (null gdb) (null qemu) (null nm))
+      (progn (print "[SKIP] adaptive nursery requires gdb, nm and qemu-aarch64") 0)
+      (sh/with-temp-dir "acr-nursery" (lambda ((dir str)) (check dir gdb qemu nm))))))
