@@ -30,6 +30,7 @@
         (cons "format-wasm" (list "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/harness_wasm.c"
                                   "tests/ml_mobile/rt_format_wasm.aln"))
         (cons "view-oracle" (list "tests/ml_mobile/rt_view.aln"))
+        (cons "open-leaf" (list "tests/ml_mobile/test_open_leaf.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))))
 
 ;; The files of one input group; an unknown group is an error.
@@ -556,6 +557,13 @@
           nil)
         bad))))
 
+;; Run the standalone ABI oracle in its own workspace and preserve its per-profile evidence.
+(def- open-leaf ((dir str)) -> i64 (!exec !io)
+  (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" (input-of "open-leaf") dir) "")))
+    (print (at r 1))
+    (if (not (equal (at r 2) "")) (print-err (at r 2)) nil)
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] open leaf mutants:")) 0 1)))
+
 ;;; ---- Entry ----
 
 ;; Every plan fixture: the valid packages as mode-2 fixtures, targeted plan/memplan/op cases and n random plan mutants.
@@ -620,7 +628,7 @@
                                              (fx/run-wasm "plan" (inputs-of "format-wasm") (input-of "wasm-driver") fix want dir))
                                         (fx+ (fx+ (run-mutations fix expected dir) (fx+ archive vg))
                                              (if full (run-plan-shards dir bin-dir) (tc/skip "plan mutants: the 50,000 random plan mutants run in the full tier (--full)"))))))))
-             (fails (tc/fails-of (+ total views probes)))
+             (fails (fx+ (tc/fails-of (+ total views probes)) (open-leaf dir)))
              (skips (tc/skips-of (+ total views probes))))
         (cond
           ((not (fx= fails 0)) (print-err (cat "[FAIL] plan: " (cat (str fails) " check(s) failed"))) 1)

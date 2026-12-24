@@ -5,7 +5,7 @@
   (import mlm_test_common :as tc)
   (import mlm_fixture_lib :as fx)
   (import w7_wasm_audit :as wa)
-  (export run valgrind)
+  (export run valgrind matrix)
 
   ;; Use fresh object paths even for mutants: a compiler or linker error is never a kill.
   (def- checked ((argv (list str))) -> str !exec
@@ -16,18 +16,21 @@
   (def- source () -> str "ext/ml_mobile/ampk_view_s.aln")
 
   ;; Pin all public C11 signatures to the emitted declarations.
-  (def- compile-leaf ((src str) (target str) (obj str)) -> str (!fs-ro !exec)
+  (def- compile-leaf ((src str) (target str) (obj str) (opt str)) -> str (!fs-ro !exec)
     (let ((h (cat obj ".h")))
-      (checked (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
+      (checked (list "build/alien" "--alien-s" "--hidden" opt "--verify-ir" "--target" target
                      "--file" src "--quoted-def" "xa-mlm-view-src" "--emit-header" h "--out-obj" obj))
       (let* ((header (read-file h)) (c (read-file "ext/ml_mobile/ampk_plan_ops.c"))
-             (h0 (read-file "ext/ml_mobile/ampk_internal.h")) (format (read-file "ext/ml_mobile/ampk_validate.c"))
-             (prefix "int64_t ampk_view_prefix(const uint8_t *p_base, int64_t p_len, int64_t observed, int64_t wasm);")
+             (h0 (read-file "ext/ml_mobile/ampk_internal.h"))
+             (format (string-join (s/split-ws (read-file "ext/ml_mobile/ampk_validate.c")) " "))
+             (prefix (cat "int64_t ampk_view_prefix(const uint8_t *p_base, int64_t p_len, int64_t observed, "
+                          "int64_t wasm, uint8_t *pi_base, int64_t pi_len);"))
              (piece (cat "int64_t ampk_view_piece(const uint8_t *s_base, int64_t s_len, "
                          "const uint8_t *r_base, int64_t r_len, int64_t family);"))
              (tok (string-join (s/split-ws (read-file "ext/ml_mobile/ampk_tok.c")) " "))
              (tail "int64_t ampk_view_tail(const uint8_t *s_base, int64_t s_len, int64_t vocab, int64_t kind);")
-             (tensors "int64_t ampk_view_tensors(const uint8_t *ts_base, int64_t ts_len, int64_t weights);")
+             (tensors (cat "int64_t ampk_view_tensors(const uint8_t *ts_base, int64_t ts_len, "
+                           "const uint8_t *pi_base, int64_t pi_len);"))
              (check (cat "int64_t ampk_view_check(const uint8_t *e_base, int64_t e_len, "
                          "const uint8_t *v_base, int64_t v_len);"))
              (memory (cat "int64_t ampk_view_memory(const uint8_t *m_base, int64_t m_len, const uint8_t *a_base, "
@@ -79,7 +82,8 @@
 
   ;; Strip immediate prefixes before looking for reserved platform registers in decoded instructions.
   (def- regs-ok ((od str) (obj str)) -> bool !exec
-    (let ((dis (s/replace-all (checked (list od "-d" obj)) "0x" "#")))
+    (let* ((text (checked (list od "-d" "--no-show-raw-insn" obj)))
+           (dis (s/replace-all (s/replace-all text obj "") "0x" "#")))
       (and (s/contains dis "ampk_view_piece") (s/contains dis "ampk_view_plan") (s/contains dis "ampk_view_scratch")
            (s/contains dis "ampk_view_check") (s/contains dis "ampk_view_hit")
            (s/contains dis "ampk_view_prefix") (s/contains dis "ampk_view_tail") (s/contains dis "ampk_view_tensors")
@@ -97,8 +101,8 @@
     (or (null rows) (and (s/contains (car rows) " private external ") (all-private (cdr rows)))))
 
   ;; Reuse the raw ELF audit and check each N_PEXT via llvm-nm's Mach-O record display.
-  (def- audit ((cc str) (dir str) (target str) (triple str)) -> i64 (!io !fs-ro !exec)
-    (let* ((obj (compile-leaf (source) target (cat dir "/" target ".o")))
+  (def- audit ((cc str) (dir str) (opt str) (target str) (triple str)) -> i64 (!io !fs-ro !exec)
+    (let* ((obj (compile-leaf (source) target (cat dir "/" target ".o") opt))
            (apple (s/contains target "apple")) (x64 (s/starts-with target "x86"))
            (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
            (nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (p (if apple "_" "")))
@@ -112,14 +116,18 @@
                                 (cat p "ampk_view_hit") (cat p "ampk_view_memory")
                                 (cat p "ampk_view_piece") (cat p "ampk_view_plan") (cat p "ampk_view_prefix")
                                 (cat p "ampk_view_scratch") (cat p "ampk_view_tail") (cat p "ampk_view_tensors")))
-                   (or (not apple) (private-exports nm obj)) (or x64 (regs-ok od obj))) 0)
+                   (or (not apple) (private-exports nm obj)) (regs-ok od obj)) 0)
              (t (error (cat "view exports or reserved registers: " target)))))))
 
   ;; Link without runtime memory or logging imports. All ten shipped leaves must stand alone.
-  (def- wasm ((dir str)) -> i64 (!io !fs-ro !exec)
+  (def- wasm ((dir str) (opt str)) -> i64 (!io !fs-ro !exec)
     (let ((ld (tc/find-wasm-ld)) (out (cat dir "/view.wasm")))
       (if (null ld) (tc/skip "plan view: wasm-ld not found")
-        (let ((obj (compile-leaf (source) "wasm32-none" (cat dir "/view.wasm.o"))))
+        (let ((obj (compile-leaf (source) "wasm32-none" (cat dir "/view.wasm.o") opt)))
+          (let ((proof (checked (list "build/alien-ir-verify" "--target" "wasm32-none" "--strict-unpriv"
+                                      "--max-stack-bytes" "0" "--verify-wasm-fs" obj))))
+            (if (and (s/contains proof "IR-VERIFY PASS") (s/contains proof "shadow-stack<=0B")) nil
+              (error "view: missing zero-byte shadow stack certificate")))
           (checked (list ld "--no-entry" "--export=ampk_view_check" "--export=ampk_view_end"
                          "--export=ampk_view_hit" "--export=ampk_view_memory"
                          "--export=ampk_view_prefix" "--export=ampk_view_tail" "--export=ampk_view_tensors"
@@ -129,14 +137,14 @@
             (if (and (car imports) (null (cdr imports))) 0 (error "plan view: invalid wasm or imports")))))))
 
   ;; Each Android triple uses the same architecture as the corresponding Linux harness.
-  (def- matrix ((cc str) (dir str)) -> i64 (!io !fs-ro !exec)
-    (let ((n (+ (audit cc dir "x86-64-linux" "x86_64-linux-gnu")
-                (audit cc dir "aarch64-linux" "aarch64-linux-gnu")
-                (audit cc dir "x86-64-linux-android" "x86_64-linux-android29")
-                (audit cc dir "aarch64-linux-android" "aarch64-linux-android29")
-                (audit cc dir "aarch64-apple-darwin" "") (audit cc dir "aarch64-apple-ios" "")
-                (audit cc dir "aarch64-apple-ios-sim" "") (wasm dir))))
-      (if (= n 0) (print "[PASS] PLAN: 8 targets, 10 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
+  (def matrix ((cc str) (dir str) (opt str)) -> i64 (!io !fs-ro !exec)
+    (let ((n (+ (audit cc dir opt "x86-64-linux" "x86_64-linux-gnu")
+                (audit cc dir opt "aarch64-linux" "aarch64-linux-gnu")
+                (audit cc dir opt "x86-64-linux-android" "x86_64-linux-android29")
+                (audit cc dir opt "aarch64-linux-android" "aarch64-linux-android29")
+                (audit cc dir opt "aarch64-apple-darwin" "") (audit cc dir opt "aarch64-apple-ios" "")
+                (audit cc dir opt "aarch64-apple-ios-sim" "") (wasm dir opt))))
+      (if (= n 0) (print (cat "[PASS] PLAN " opt ": 8 targets, 10 hidden leaves, 0 UND/x18/x28, 0 B shadow stack")) nil)
       n))
 
   ;; Move the former header and container mutants with their checks, including both product limits.
@@ -307,7 +315,7 @@
       (let* ((m (car ms)) (text (tc/mutate-source (read-file (source)) (car m) (cdr m)))
              (bin (cat dir "/mut" (str idx))) (src (cat bin ".aln")))
         (if (null text) (error (cat "view mutation drift: " (car m))) (write-file src text))
-        (let ((obj (compile-leaf src (tc/host-alien-target) (cat bin ".o"))))
+        (let ((obj (compile-leaf src (tc/host-alien-target) (cat bin ".o") "-Os")))
           (checked (append (cons cc objs) (append (list obj "-o" bin "-lm") (tc/host-link-libs))))
           (let* ((r (sh/exec-cmd (cons bin args) ""))
                  (ok (if (null args) (and (fx= (at r 0) 1) (equal (s/trim (at r 1)) "view oracle mismatch"))
@@ -331,8 +339,8 @@
     -> i64 (!io !fs !fs-ro !exec)
     (let ((cc (sh/which "clang")) (target (tc/host-alien-target)))
       (if (or (null cc) (equal target "")) (tc/skip "plan view: clang not found or unsupported host")
-        (let* ((sk (if full (matrix cc dir) 0)) (path (cat dir "/" target ".o"))
-               (obj (if full path (compile-leaf (source) target path)))
+        (let* ((sk (if full (matrix cc dir "-Os") 0)) (path (cat dir "/" target ".o"))
+               (obj (if full path (compile-leaf (source) target path "-Os")))
                (rt (cat dir "/oracle.o")) (bin (cat dir "/oracle")))
           (checked (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                          "--target" target "--file" entry "--out-obj" rt))

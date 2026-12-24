@@ -1,0 +1,194 @@
+#!/usr/bin/env alien-run
+;;; Differential test of the production AMPK manifest boundary. No history, generated fixtures or cached objects.
+(import sh :as sh)
+(import str :as s)
+(import mlm_view :as view)
+(import mlm_test_common :as tc)
+
+;; Fail on missing tools, link failures, signals, or an unrelated mismatch in a mutant.
+(def- exact ((cmd (list str)) (want i64)) -> str !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (= (at r 0) want) (at r 1)
+      (error (cat (string-join cmd " ") " expected " (str want) " got " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Build canonical packages from the C constants, with optional records after WEIGHTS and a tokenizer before it.
+(def- reference () -> str
+  (cat
+    "#include \"ampk_internal.h\"\n"
+    "static uint8_t p[AMPK_PREFIX_BYTES+1], ts[128];\n"
+    "static ampk_prefix_info ref, got; static ampk_diag d;\n"
+    "static void put(uint8_t *a, uint64_t v, int n){for(int i=0;i<n;i++,v>>=8)a[i]=(uint8_t)v;}\n"
+    "#define W(off,v) put(p+(off),v,4)\n#define Q(off,v) put(p+(off),v,8)\n"
+    "static void package(unsigned count, unsigned swap){\n"
+    "  __builtin_memset(p,0,sizeof p); __builtin_memset(&ref,0,sizeof ref);\n"
+    "  W(0,AMPK_MAGIC); W(4,AMPK_MAJOR); W(8,AMPK_HEADER_BYTES); W(12,count);\n"
+    "  ref.meta=p+AMPK_META_OFFSET; ref.count=count;\n"
+    "  for(unsigned k=0;k<7;k++)ref.idx[k]=-1;\n"
+    "  uint64_t end=AMPK_META_OFFSET;\n"
+    "  for(unsigned i=0;i<count;i++){\n"
+    "    unsigned k=i==0?1:i==1?(swap?4:2):i==2?(swap?2:4):i==3?5:i==4&&count>6?6:i==(count>6?5:4)?3:i+10;\n"
+    "    const unsigned sz[]={17,512,96,65536,128,16,32};\n"
+    "    unsigned e=k==3?16:6, n=sz[k<7?k:0]; uint64_t a=1u<<e, o=((end+a-1)/a)*a;\n"
+    "    if(k<7)ref.idx[k]=(int)i;else ref.unknown_optional+=n;\n"
+    "    ref.sec[i]=(ampk_section){k,k>6,o,n,e}; end=o+n;\n"
+    "    unsigned b=AMPK_TABLE_OFFSET+i*AMPK_SLOT_BYTES; W(b,k); W(b+4,k>6); Q(b+8,o); Q(b+16,n); W(b+24,e);\n"
+    "  }\n"
+    "  ref.file_size=end; Q(16,end);\n"
+    "  const unsigned text[]={1,1,0,0,0,0,1,1,1,1,0,1,1,1,1,32,256,1,1,1,1,1};\n"
+    "  for(unsigned i=0;i<sizeof text/sizeof *text;i++)W(AMPK_META_OFFSET+4*i,text[i]);\n"
+    "  W(640+172,64); W(640+176,0x2b800000);\n"
+    "}\n"
+    "static int compare(void){\n"
+    "  if(ampk_validate_prefix(p,ref.file_size,0,&got,&d)||d.check||d.where)return 1;\n"
+    "  if(got.file_size!=ref.file_size||got.count!=ref.count||got.meta!=ref.meta)return 2;\n"
+    "  if(got.unknown_optional!=ref.unknown_optional)return 3;\n"
+    "  for(int k=0;k<7;k++)if(got.idx[k]!=ref.idx[k])return 4;\n"
+    "  return __builtin_memcmp(got.sec,p+AMPK_TABLE_OFFSET,sizeof got.sec)?5:0;\n"
+    "}\n"
+    "static int bad(unsigned check,uint64_t where,int wasm){\n"
+    "  __builtin_memset(&got,165,sizeof got); unsigned char saved[sizeof got];\n"
+    "  __builtin_memcpy(saved,&got,sizeof got);\n"
+    "  return ampk_validate_prefix(p,ref.file_size,wasm,&got,&d)!=AMPK_ERR_FORMAT||d.check!=check||\n"
+    "    d.where!=where||__builtin_memcmp(saved,&got,sizeof got);\n"
+    "}\n"))
+
+;; Each single-fault record pins the exact public check and location. The final slot tests unsigned wrap.
+(def- prefixes () -> str
+  (cat
+    "static int prefixes(void){\n"
+    "  for(unsigned n=5;n<=16;n++)for(unsigned j=0;j<2;j++){package(n,j);int r=compare();if(r)return r;}\n"
+    "  package(5,0); uint8_t *pi=(uint8_t *)&got;\n"
+    "  if(ampk_view_prefix(p,1151,131072,0,pi,576)!=4101)return 6;\n"
+    "  if(ampk_view_prefix(p,1152,131072,0,pi,575)!=4101)return 7;\n"
+    "  if(ampk_view_tensors(ts,96,pi,575)!=-1)return 8;\n"
+    "#define BAD(id,off,v,c,w) package(5,0);W(off,v);if(bad(AMPK_CHK_##c,w,0))return id\n"
+    "  BAD(10,0,0,MAGIC,0); BAD(11,4,2,VERSION,4); BAD(12,8,127,HEADER_SIZE,8);\n"
+    "  BAD(13,12,4,SECTION_COUNT,12); BAD(14,12,17,SECTION_COUNT,12); BAD(15,16,131071,FILE_SIZE,16);\n"
+    "  package(5,0);ref.file_size=AMPK_FILE_LIMIT;Q(16,ref.file_size);if(bad(AMPK_CHK_FILE_LIMIT,16,0))return 16;\n"
+    "  ref.file_size=AMPK_FILE_LIMIT_WASM32;Q(16,ref.file_size);if(bad(AMPK_CHK_FILE_LIMIT,16,1))return 17;\n"
+    "  BAD(18,24,1,HEADER_FLAGS,24); BAD(19,32,128,PACKER_ID,32); BAD(20,28,1,HEADER_RESERVED,28);\n"
+    "  BAD(21,124,1,HEADER_RESERVED,64); BAD(22,636,1,SLOT_UNUSED,15); BAD(23,188,1,SLOT_RESERVED,1);\n"
+    "  package(6,0);W(292,2);if(bad(AMPK_CHK_SLOT_FLAGS,5,0))return 24;\n"
+    "  BAD(25,164,1,SLOT_FLAGS,1); BAD(26,184,5,SLOT_ALIGN,1);\n"
+    "  BAD(27,184,17,SLOT_ALIGN,1); BAD(28,152,8,SLOT_ALIGN,0); BAD(29,280,15,SLOT_ALIGN,4);\n"
+    "  BAD(30,160,0,KIND_UNKNOWN,1); BAD(31,160,7,KIND_UNKNOWN,1); BAD(32,160,1,KIND_DUPLICATE,1);\n"
+    "  BAD(33,160,6,KIND_MISSING,2); BAD(34,136,704,META_FIRST,0); BAD(35,168,1153,PLACEMENT,1);\n"
+    "  package(5,0); Q(176,UINT64_MAX);if(bad(AMPK_CHK_SPAN,1,0))return 36;\n"
+    "  package(5,0); Q(168,UINT64_MAX);if(bad(AMPK_CHK_SPAN,1,0))return 37;\n"
+    "  BAD(38,272,65535,FILE_END,4); BAD(39,176,95,SECTION_CAP,2); BAD(40,208,127,PLAN_LENGTH,4);\n"
+    "  BAD(41,240,15,MEMPLAN_LENGTH,5); BAD(42,812,65,META_FIELD,172); BAD(43,816,0,META_FIELD,176);\n"
+    "  BAD(44,1148,1,META_RESERVED,180); BAD(45,640,0,META_KIND,0); BAD(46,644,8,META_ARCH,4);\n"
+    "  return 0;\n}\n"))
+
+;; One contiguous span holds one rank-one F32 tensor. Compare lengths and slot admission before reading payloads.
+(def- tensors () -> str
+  (cat
+    "static int verdict(int rc,unsigned check,uint64_t n){\n"
+    "  d=(ampk_diag){123,456};return ampk_validate_tensors(ts,n,&got,&d)!=rc||d.check!=check||d.where;\n}\n"
+    "static int tensors(void){\n"
+    "  package(5,0);if(compare())return 47;\n"
+    "  ts[0]=ts[4]=ts[24]=ts[32]=ts[36]=ts[40]=ts[44]=1; ts[56]=4;put(ts+88,65536,8);\n"
+    "  if(verdict(0,0,96))return 48;\n"
+    "  got.idx[2]=-1;if(verdict(AMPK_ERR_ARG,0,96))return 49;got.idx[2]=1;\n"
+    "  got.idx[3]=16;if(verdict(AMPK_ERR_ARG,0,96))return 50;got.idx[3]=4;\n"
+    "  got.sec[1].size=97;if(verdict(AMPK_ERR_FORMAT,60,96))return 51;got.sec[1].size=96;\n"
+    "  got.sec[4].size=65535;if(verdict(AMPK_ERR_FORMAT,67,96))return 52;got.sec[4].size=65536;\n"
+    "#define T(id,off,v,c) ts[off]=v;if(verdict(AMPK_ERR_FORMAT,AMPK_CHK_##c,96))return id;ts[off]=0\n"
+    "  T(53,8,1,TENSOR_RESERVED);T(54,80,1,SPAN_TABLE);T(55,16,1,TENSOR_ID);T(56,48,1,TENSOR_ALIGN);\n"
+    "  T(57,28,1,TENSOR_SPAN);T(58,50,1,TENSOR_SPAN);T(59,51,128,TENSOR_SPAN);\n"
+    "  return 0;\n}\n"
+    "#if defined(__aarch64__) && !__STDC_HOSTED__\nint main(int x,char **y,char **z){(void)x;(void)y;(void)z;\n"
+    "#else\nint main(void){\n#endif\n int r=prefixes();return r?r:tensors();\n}\n"))
+
+;; Substitute one guard only. The expected process code identifies the first differential witness, not a crash.
+(def- mu ((code i64) (old str) (new str)) -> (tuple i64 str str) (vec code old new))
+
+;; Reject a weakened policy, a changed inclusive edge, or a broken publication step independently.
+(def- changes () -> (list (tuple i64 str str))
+  (list (mu 2 "(put-u64! pi 0 observed)" "(put-u64! pi 0 0)") (mu 2 "(put-u32! pi 8 count)" "(put-u32! pi 8 5)")
+        (mu 3 "(put-u64! pi 560 unknown)" "(put-u64! pi 560 0)") (mu 4 "(> indexes 1)" "(> indexes 32)")
+        (mu 1 "(< (len p) 1152)" "(<= (len p) 1152)")
+        (mu 7 "(< (len pi) 576)) (return (+ 5" "(< (len pi) 575)) (return (+ 5")
+        (mu 8 "(< (len pi) 576) (return -1)" "(< (len pi) 575) (return -1)")
+        (mu 10 "(!= (load-u32 p 0) 0x4b504d41)" "(< count 0)") (mu 11 "(!= (load-u16 p 4) 1)" "(< count 0)")
+        (mu 12 "(!= (load-u32 p 8) 128)" "(< count 0)") (mu 13 "(u> (- count 5) 11)" "(> count 16)")
+        (mu 15 "(!= size observed)" "(< count 0)") (mu 16 "(u>= size (if (= wasm 0)" "(u> size (if (= wasm 0)")
+        (mu 17 "(if (= wasm 0) 1099511627776 4294967296)" "1099511627776")
+        (mu 18 "(!= (load-u32 p 24) 0)" "(< i 0)") (mu 19 "(u< (- (at p i) 1) 127)" "(!= (at p i) 0)")
+        (mu 20 "(!= (load-u32 p 28) 0)" "(< i 0)") (mu 21 "(!= (call-leaf ampk_skip_zero p 64 128) 128)" "(< i 0)")
+        (mu 22 "(< unused 640)" "(< unused 0)") (mu 23 "(!= (shr exp 32) 0)" "(< exp 0)")
+        (mu 24 "(> flags 1)" "(> flags 2)") (mu 25 "(u< (- k 1) 5)" "(< k 0)")
+        (mu 26 "(u> (- exp 6) 10)" "(> exp 16)") (mu 27 "(u> (- exp 6) 10)" "(< exp 6)")
+        (mu 28 "(> exp 7)" "(> exp 8)") (mu 29 "(!= exp 16)" "(< exp 15)")
+        (mu 30 "(= k 0)" "(< k 0)") (mu 31 "(and (> k 6) (= flags 0))" "(< k 0)")
+        (mu 32 "(!= (load-u32 p j) k)" "(>= k 0)") (mu 33 "(bit-and 62 (bit-not seen))" "0")
+        (mu 34 "(!= (load-u64 p 136) 640)" "(< count 0)") (mu 35 "(and (> b 128) (!= off" "(and (< b 0) (!= off")
+        (mu 36 "(u> size file)" "(< b 0)") (mu 37 "(u> off (- file size))" "(< b 0)")
+        (mu 38 "(!= prev file)" "(< count 0)") (mu 39 "(u> (- ten 96) (- 1064976 96))" "(> ten 1064976)")
+        (mu 40 "(!= plan (+ 16" "(> plan (+ 16") (mu 41 "(!= mem (+ 16" "(> mem (+ 16")
+        (mu 42 "(u< (- v 1) 64)" "(u<= (- v 1) 64)") (mu 43 "(u<= (- v 0x2b800000) 0x14000000)" "(>= v 0)")
+        (mu 44 "(while (< off 512)" "(while (< off 508)") (mu 45 "(if (u>= (- kind 1) 4)" "(if (> kind 4)")
+        (mu 49 "16) (return -1))\n        (if (!= (len ts)" "16) (return 60))\n        (if (!= (len ts)")
+        (mu 50 "(>= (bit-or ten w) 16)" "(>= ten 16)")
+        (mu 51 "(!= (len ts) (load-u64 pi" "(> (len ts) (load-u64 pi") (mu 52 "(u> (+ end size) weights)" "(< i 0)")
+        (mu 53 "(!= (load-u64 ts 8) 0)" "(< nt 0)") (mu 54 "(!= (field-get Span offset ts p) end)" "(< i 0)")
+        (mu 55 "(!= (load-u32 e 0) i)" "(< i 0)") (mu 56 "(bit-or q s)" "s")
+        (mu 48 "(>= id ns)" "(>= id (- ns 1))") (mu 58 "(u> (- q lo) (- size nq))" "(< nq 0)")))
+
+;; Unique paths even across profiles. Reuse only the unmutated C driver object.
+(def- mutants ((ms (list (tuple i64 str str))) (src str) (cc str) (dir str) (target str) (opt str) (i i64))
+  -> i64 (!fs !exec)
+  (if (null ms) i
+    (let* ((m (car ms)) (text (tc/mutate-source src (at m 1) (at m 2)))
+           (bin (cat dir "/mutant-" (str i))) (file (cat bin ".aln")) (obj (cat bin ".o")))
+      (if (null text) (error (cat "open leaf mutation drift: " (at m 1))) (write-file file text))
+      (exact (list "build/alien" "--alien-s" opt "--hidden" "--verify-ir" "--target" target "--file" file
+                   "--quoted-def" "xa-mlm-view-src" "--out-obj" obj) 0)
+      (exact (list cc (cat dir "/driver.o") obj "-o" bin) 0)
+      (exact (list bin) (at m 0))
+      (mutants (cdr ms) src cc dir target opt (+ i 1)))))
+
+;; Newer freestanding startup shims split out the byte operations. Always require the actual link to resolve them.
+(def- arm-memory ((dir str) (opt str)) -> (list str) (!fs-ro !exec)
+  (let ((src "tests/ml_mobile/rt_freestanding_mem.aln") (obj (cat dir "/memory.o")))
+    (if (not (sh/file-p src)) nil
+      (progn
+        (exact (list "build/alien" "--alien-s" "--target" "aarch64-linux" opt "--verify-ir" "--hidden"
+                     "--file" src "--out-obj" obj) 0)
+        (list obj)))))
+
+;; Reuse the audited host and ARM objects; the C driver includes the adapter against the emitted declaration.
+(def- profile ((dir str) (cc str) (opt str) (vg str) (qemu str)) -> i64 (!io !fs !fs-ro !exec)
+  (sh/mkdir-p dir)
+  (if (not (= (view/matrix cc dir opt) 0)) (error "incomplete open leaf ABI audit") nil)
+  (let* ((target (tc/host-alien-target)) (obj (cat dir "/" target ".o")) (drv (cat dir "/driver.c"))
+         (flags (list cc opt "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-Iext/ml_mobile"))
+         (bin (cat dir "/host")) (san (cat dir "/san")) (arm (cat dir "/arm")) (ao (cat arm ".o"))
+         (af (append flags (list "--target=aarch64-linux-gnu" "-ffreestanding" "-c"))) (ld (tc/find-lld)))
+    (write-file drv (cat "#include \"ampk_validate.c\"\n" (reference) (prefixes) (tensors)))
+    (exact (append flags (list "-include" (cat obj ".h") "-c" drv "-o" (cat dir "/driver.o"))) 0)
+    (exact (list cc (cat dir "/driver.o") obj "-o" bin) 0)
+    (exact (list bin) 0)
+    (exact (append flags (list "-include" (cat obj ".h") "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
+                               drv obj "-o" san)) 0)
+    (exact (list san) 0)
+    (exact (list vg "--quiet" "--error-exitcode=97" "--leak-check=full" bin) 0)
+    (exact (append af (list "-include" (cat dir "/aarch64-linux.o.h") drv "-o" ao)) 0)
+    (exact (append af (list "-ffunction-sections" "tests/ml_mobile/nolibc_start.c" "-o" (cat dir "/start.o"))) 0)
+    (if (null ld) (error "open leaf: ld.lld missing")
+      (exact (append (list ld "--gc-sections" "-static" (cat dir "/start.o") ao (cat dir "/aarch64-linux.o") "-o" arm)
+                     (arm-memory dir opt)) 0))
+    (exact (list qemu arm) 0)
+    (print (cat "[PASS] open leaf " opt ": C11, ASan+UBSan, Valgrind and AArch64 QEMU"))
+    (mutants (changes) (read-file "ext/ml_mobile/ampk_view_s.aln") cc dir target opt 0)))
+
+;; Preflight the required tools. Never turn missing tooling into a partial matrix pass.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+  (let* ((args (cdr (sys-argv))) (base (if args (car args) "/tmp")) (_ (sh/mkdir-p base))
+         (tmp (sh/resolve-scratch-dir base "open")) (cc (tc/find-llvm-bin "ALIEN_ML_SAN_CC" "clang"))
+         (vg (sh/which "valgrind")) (q (sh/find-qemu-aarch64)))
+    (if (or (null cc) (null vg) (null q) (null tmp)) (error "open leaf requires clang, valgrind, qemu and scratch")
+      (let* ((a (profile (cat (car tmp) "/o2") cc "-O2" vg q)) (b (profile (cat (car tmp) "/os") cc "-Os" vg q)))
+        (if (or (< a 30) (not (= a b))) (error "incomplete open leaf mutants") nil)
+        (print (cat "[PASS] open leaf mutants: " (str a) " exact exits per profile, 16/16 targets"))
+        0))))

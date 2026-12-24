@@ -37,7 +37,7 @@
            (list "guard canar") (list "layout rules") (list "through libampk.a") (list "mutation self-check") (list "format:")))
     ((equal id "plan")
      (list (list "plan expectations") (list "plan constants") (list "plan kind sets") (list "plan role sizes")
-           (list "plan view:")
+           (list "plan view:") (list "open leaf -o2") (list "open leaf -os") (list "open leaf mutants:")
            (list "plan packer:") (list "plan packer encoders")
            (list "plan checkers clang" "plan checkers agree clang-o2") (list "plan checkers gcc" "plan checkers agree gcc-o2") (list "trapping ubsan")
            (list "asan+ubsan") (list "aarch64") (list "wasm32 build") (list "wasm32 under node") (list "wasm32 under bun")

@@ -79,10 +79,16 @@
     ;; Contiguous weight intervals in the trailer of the TENSORS section.
     (struct-layout Span (offset u64) (size u64))
 
-    ;; Appendix A.3. As in PLAN, return the first failing check and its record index shifted by eight.
-    (def ampk_view_tensors ((ts (slice u8)) (weights i64)) -> i64
+    ;; Resolve both slots before touching the tensor bytes. Reject absent or invalid indexes as argument
+    ;; errors (-1), distinct from a length mismatch (60). The size of slot i is at 16 + 32*i + 16.
+    (def ampk_view_tensors ((ts (slice u8)) (pi (slice u8))) -> i64
+      (if (< (len pi) 576) (return -1))
+      (let ((ten i64 (load-u32 pi 536)) (w i64 (load-u32 pi 540)))
+        (if (>= (bit-or ten w) 16) (return -1))
+        (if (!= (len ts) (load-u64 pi (+ 32 (* 32 ten)))) (return 60)))
       (if (< (len ts) 16) (return 60))
-      (let* ((nt i64 (load-u32 ts 0)) (ns i64 (load-u32 ts 4)) (base i64 (+ 16 (* 64 nt)))
+      (let* ((weights i64 (load-u64 pi (+ 32 (* 32 (load-u32 pi 540)))))
+             (nt i64 (load-u32 ts 0)) (ns i64 (load-u32 ts 4)) (base i64 (+ 16 (* 64 nt)))
              (i i64 0) (end i64 0))
         (if (or (u>= (- nt 1) 16384) (u>= (- ns 1) 1024) (!= (len ts) (+ base (* 16 ns)))) (return 60))
         (if (!= (load-u64 ts 8) 0) (return 68))
@@ -276,10 +282,10 @@
       (while (and (< i end) (= (at p i) 0)) (set! i (+ i 1)))
       (return i))
 
-    ;; Return a packed diagnostic on failure, or the complemented section indexes on success.
-    ;; Header checks precede unused slots, active records, required kinds, placement, then caps and META.
-    (def ampk_view_prefix ((p (slice u8)) (observed i64) (wasm i64)) -> i64
-      (if (< (len p) 1152) (return (+ 5 (* 256 16))))
+    ;; Publish the integer manifest only after the entire prefix passes. The C boundary supplies the
+    ;; borrowed META pointer and copies the wire slots verbatim. Failure leaves the manifest untouched.
+    (def ampk_view_prefix ((p (slice u8)) (observed i64) (wasm i64) (pi (slice u8 mut))) -> i64
+      (if (or (< (len p) 1152) (< (len pi) 576)) (return (+ 5 (* 256 16))))
       (let ((count i64 (load-u32 p 12)) (size i64 (load-u64 p 16)))
         (if (!= (load-u32 p 0) 0x4b504d41) (return 1))
         (if (!= (load-u16 p 4) 1) (return (+ 2 (* 256 4))))
@@ -288,7 +294,7 @@
         (if (or (!= size observed) (u< size 1152)) (return (+ 5 (* 256 16))))
         (if (u>= size (if (= wasm 0) 1099511627776 4294967296)) (return (+ 6 (* 256 16)))))
       (let* ((count i64 (load-u32 p 12)) (limit i64 (+ 128 (* 32 count))) (file i64 observed)
-             (i i64 32) (b i64 128) (seen i64 0) (indexes i64 0) (prev i64 0) (unknown i64 0)
+             (i i64 32) (b i64 128) (seen i64 0) (indexes i64 (shl 1 35)) (prev i64 0) (unknown i64 0)
              (ten i64 0) (weights i64 0) (tok i64 32) (after i64 0) (over i64 0))
         (if (!= (load-u32 p 24) 0) (return (+ 7 (* 256 24))))
         (while (and (< i 56) (u< (- (at p i) 1) 127)) (set! i (+ i 1)))
@@ -299,15 +305,14 @@
           (if (< unused 640) (return (+ 20 (* 256 (- (shr unused 5) 4))))))
         (while (< b limit)
           (let* ((exp i64 (field-get Section alignment p b)) (k i64 (field-get Section kind p b))
-                 (flags i64 (field-get Section flags p b)) (j i64 128) (pos i64 (* 8 (- b 128)))
-                 (bad i64 (cond
-                            ((!= (shr exp 32) 0) 21)
-                            ((or (> flags 1) (and (u< (- k 1) 5) (!= flags 0))) 22)
-                            ((or (u> (- exp 6) 10) (and (= k 1) (> exp 7)) (and (= k 3) (!= exp 16))) 23)
-                            ((or (= k 0) (and (> k 6) (= flags 0))) 24)
-                            (t 0))))
+                 (flags i64 (field-get Section flags p b)) (j i64 128) (pos i64 (* 8 (- b 128))))
+            (if (!= (shr exp 32) 0) (return (+ pos 21)))
+            (if (or (> flags 1) (and (u< (- k 1) 5) (!= flags 0))) (return (+ pos 22)))
+            (if (or (u> (- exp 6) 10) (and (= k 1) (> exp 7)) (and (= k 3) (!= exp 16))) (return (+ pos 23)))
+            (if (or (= k 0) (and (> k 6) (= flags 0))) (return (+ pos 24)))
+            ;; At most 16 slots, including arbitrary vendor kinds. No auxiliary set or stack storage.
             (while (and (< j b) (!= (load-u32 p j) k)) (set! j (+ j 32)))
-            (if (or (!= bad 0) (< j b)) (return (+ pos (if (= bad 0) 25 bad))))
+            (if (< j b) (return (+ pos 25)))
             ;; Remember the first known section after WEIGHTS even when its size is zero.
             (if (<= k 6)
               (progn
@@ -323,11 +328,8 @@
           (let* ((exp i64 (field-get Section alignment p b)) (k i64 (field-get Section kind p b))
                  (off i64 (field-get Section offset p b)) (size i64 (field-get Section size p b))
                  (align i64 (shl 1 exp)) (pos i64 (* 8 (- b 128))))
-            (let ((bad i64 (cond
-                             ((or (u> size file) (u> off (- file size))) 30)
-                             ((and (> b 128) (!= off (bit-and (+ prev (- align 1)) (- 0 align)))) 28)
-                             (t 0))))
-              (if (!= bad 0) (return (+ bad pos))))
+            (if (or (u> size file) (u> off (- file size))) (return (+ 30 pos)))
+            (if (and (> b 128) (!= off (bit-and (+ prev (- align 1)) (- 0 align)))) (return (+ 28 pos)))
             (set! prev (+ off size))
             (cond
               ((= k 2) (set! ten size))
@@ -345,13 +347,23 @@
         (if (u> (- ten 96) (- 1064976 96)) (return (+ 33 512)))
         (if (u> (- tok 32) (- 50331648 32)) (return (+ 33 1536)))
         (if (or (= weights 0) (!= (bit-and weights 65535) 0)) (return (+ 36 768)))
-        ;; Five bits per known kind hold slot+1 (0 means absent); the high bits hold optional byte count.
+        ;; Five bits per known kind hold slot+1 (0 means absent). Decode to signed indexes below.
         (slice-sub meta p 640 512)
         (let* ((plan i64 (load-u64 p (+ 112 (* 32 (bit-and (shr indexes 20) 31)))))
                (mem i64 (load-u64 p (+ 112 (* 32 (bit-and (shr indexes 25) 31)))))
                (tok-present i64 (bit-and (shr indexes 30) 31))
                (bad i64 (call-leaf ampk_meta_fields meta plan mem tok-present)))
-          (return (if (!= bad 0) bad (bit-not (bit-or indexes (shl unknown 35))))))))))
+          (if (!= bad 0) (return bad)))
+        (put-u64! pi 0 observed)
+        (put-u32! pi 8 count)
+        (put-u64! pi 560 unknown)
+        (set! i 528)
+        ;; Bit 35 terminates the seven groups. Truncate absent slots to the int32 bit pattern for -1.
+        (while (> indexes 1)
+          (put-u32! pi i (bit-and (- (bit-and indexes 31) 1) 4294967295))
+          (set! indexes (shr indexes 5))
+          (set! i (+ i 4)))
+        (return 0)))))
 
 ;; META words 0..44 in wire order. Use immediates so the freestanding leaf needs no data relocations.
 (def xa-mlm-meta-src ()
@@ -361,23 +373,30 @@
     (def- ampk_meta_valid ((a (slice u8)) (i i64) (v i64) (kind i64) (tok i64)) -> i64
       (if (= i 5)
         (let ((heads i64 (load-u32 a 52)))
-          (return (if (and (!= v 0) (= (urem heads v) 0) (or (!= kind 4) (= heads v))) 1 0))))
+          (if (= v 0) (return 0))
+          (return (if (if (= kind 4) (= heads v) (= (urem heads v) 0)) 1 0))))
       (if (= i 6)
         (progn
           (if (= v 80) (return (if (or (= kind 4) (!= (load-u32 a 76) 8)) 1 0)))
-          (return (if (and (<= v 256) (= (bit-and v 31) 0) (!= (bit-and 0x11e (shl 1 (shr v 5))) 0)) 1 0))))
+          (if (or (> v 256) (!= (bit-and v 31) 0)) (return 0))
+          (return (bit-and (shr 0x11e (shr v 5)) 1))))
+      ;; Tokenizer sizes, worker count and epsilon occupy the last four words.
+      (if (>= i 32)
+        (return (cond
+                  ((= i 32) (if (<= v (if (and (!= tok 0) (= kind 1)) 1000000 0)) 1 0))
+                  ((= i 33) (if (<= v (if (= tok 0) 0 262144)) 1 0))
+                  ((= i 34) (if (u< (- v 1) 64) 1 0))
+                  (t (if (u<= (- v 0x2b800000) 0x14000000) 1 0)))))
       (if (= i 10) (return (if (or (= v 1) (= v 8)) 1 0)))
+      (if (= i 11) (return (if (u< (- v 1) 2) 1 0)))
       (if (= i 12) (return (if (u< (- v 1) 0x7f7fffff) 1 0)))
       (if (= i 14) (return (if (if (= kind 3) (= v 512) (u< (- v 1) 480000)) 1 0)))
       (if (= i 29) (return (if (= v 201) 1 0)))
       (if (= i 31) (return (if (= v 3) 1 0)))
-      (if (= i 32) (return (if (<= v (if (and (!= tok 0) (= kind 1)) 1000000 0)) 1 0)))
-      (if (= i 33) (return (if (<= v (if (= tok 0) 0 262144)) 1 0)))
-      (if (= i 35) (return (if (u<= (- v 0x2b800000) 0x14000000) 1 0)))
-      ;; Twelve 5-bit log2 maxima per word, low first. Exceptions above ignore their slots.
-      ;; 8 8 14 16 8 0 0 18 17 9 0 1 / 0 12 0 10 12 10 10 10 10 10 10 10 / 10 10 10 16 7 0 5 0 0 18 6 0.
-      (let* ((limits i64 (if (< i 12) 0x081319000883908 (if (< i 24) 0x5294a5294c50180 0x01a40014078294a)))
-             (hi i64 (shl 1 (bit-and (shr limits (* 5 (urem i 12))) 31))))
+      ;; Remaining fields: log2(maximum) minus three, one nibble per field, low first.
+      ;; 8 8 14 16 8 - - 18 17 9 - - - 12 - 10 / 12 10 10 10 10 10 10 10 10 10 10 16 7 - 5 -.
+      (let* ((limits i64 (if (< i 16) 0x7090006ef005db55 0x0204d77777777779))
+             (hi i64 (shl 8 (bit-and (shr limits (* 4 (bit-and i 15))) 15))))
         (return (if (and (<= v hi) (>= v (if (= i 7) 256 1))) 1 0))))
 
     ;; Appendix A.7. Check kind, architecture, counts and section lengths before model-specific fields.

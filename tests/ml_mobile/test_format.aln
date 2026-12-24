@@ -533,9 +533,8 @@
 ;; Source mutations of ext/ml_mobile/ampk_validate.c.
 (def- mutations () -> (list (pair str str))
   (list (cons "ampk_view_prefix(p, AMPK_PREFIX_BYTES," "ampk_view_prefix(p, 1151,")
-        (cons "if (result >= 0) return ampk_reject(d, result & 255, result >> 8);"
-              "if (result >= 0) return ampk_reject(d, result & 255, 0);")
-        (cons "if (len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size)" "if (0)")
+        (cons "if (result) return ampk_reject(d, result & 255, result >> 8);"
+              "if (result) return ampk_reject(d, result & 255, 0);")
         (cons "ampk_view_tensors(sec, len," "ampk_view_tensors(sec, 15,")
         (cons "return result ? ampk_reject(d, result & 255, result >> 8)"
               "return result ? ampk_reject(d, result & 255, 0)")))
@@ -599,7 +598,8 @@
 
 ;; Mutate the shipped span partition and record walk, including unsigned containment and check priority.
 (def- tensor-mutations () -> (list (pair str str))
-  (list (cons "(u>= (- nt 1) 16384)" "(> nt 16384)") (cons "(u>= (- nt 1) 16384)" "(= nt 0)")
+  (list (cons "(!= (len ts) (load-u64 pi (+ 32 (* 32 ten))))" "(< ten 0)")
+        (cons "(u>= (- nt 1) 16384)" "(> nt 16384)") (cons "(u>= (- nt 1) 16384)" "(= nt 0)")
         (cons "(u>= (- nt 1) 16384)" "(u>= (- nt 1) 16383)")
         (cons "(u>= (- ns 1) 1024)" "(> ns 1024)") (cons "(u>= (- ns 1) 1024)" "(= ns 0)")
         (cons "(u>= (- ns 1) 1024)" "(u>= (- ns 1) 1023)")
@@ -634,9 +634,9 @@
         (cons "(>= v (if (= i 7)" "(> v (if (= i 7)") (cons "(if (= i 7) 256 1)" "0")
         (cons "(if (= i 7) 256 1)" "1") (cons "0x7f7fffff" "0x7f800000")
         (cons "(u< (- v 1) 0x7f7fffff)" "(< v 0x7f800000)")
-        (cons "(and (!= v 0) (= (urem heads v) 0)" "(and (or (= v 0) (= (urem heads v) 0))")
-        (cons "(= (urem heads v) 0)" "(<= v heads)") (cons "(or (!= kind 4) (= heads v))" "(>= v 0)")
-        (cons "(<= v 256)" "(>= v 0)") (cons "(= (bit-and v 31) 0)" "(>= v 0)")
+        (cons "(if (= v 0) (return 0))" "(if (= v 0) (return 1))")
+        (cons "(= (urem heads v) 0)" "(<= v heads)") (cons "(= heads v)" "(>= v 0)")
+        (cons "(> v 256)" "(< v 0)") (cons "(!= (bit-and v 31) 0)" "(< v 0)")
         (cons "0x11e" "0x1e") (cons "0x11e" "0x13e")
         (cons "(or (= kind 4) (!= (load-u32 a 76) 8))" "(>= v 0)")
         (cons "(or (= kind 4) (!= (load-u32 a 76) 8))" "(!= (load-u32 a 76) 8)")
@@ -652,7 +652,7 @@
   -> i64 (!io !fs !fs-ro !exec)
   (if (null ms) 0
     (let* ((old (car (car ms))) (text (tc/mutate-source src old (cdr (car ms))))
-           (bin (cat dir "/meta-mut")) (file (cat bin ".aln")) (obj (cat bin ".o")))
+           (bin (cat dir "/meta-mutant-" (str (len ms)))) (file (cat bin ".aln")) (obj (cat bin ".o")))
       (if (null text) (error (cat "format leaf mutation drift: " old)) (write-file file text))
       (let ((c (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-O2" "--verify-ir" "--target"
                                   (tc/host-alien-target) "--file" file "--quoted-def" "xa-mlm-view-src"
