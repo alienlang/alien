@@ -1,5 +1,5 @@
 /* AMPK text STEP op executor (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5, 6.1, 6.2, 8, 9.1).
- * 100% freestanding C11 (zero OS headers, zero libm, zero heap allocations): bit-exact across all tiers. */
+ * Freestanding C11 and Typed Alien-S (zero OS headers, libm or heap allocations). */
 #include "ampk_math.h"
 #include "ampk_rt_internal.h"
 
@@ -15,13 +15,33 @@ AMPK_COLD_OP static void dot_mt_reduce(float p[][8], size_t mt, float *out) { fo
 #endif
 
 /* Cold outlined scalar/row helpers so cold paths share one compact code copy across all targets. */
-AMPK_COLD_OP static float text_exp_scalar(float x) { return ampk_exp_f32(x); }
+#define text_expdiff_scalar ampk_expdiff_f32
+#if !defined(__aarch64__)
 AMPK_COLD_OP static float text_f16_to_f32(uint16_t h) { return ampk_f16_to_f32(h); }
+#endif
 AMPK_COLD_OP static float text_sum_f32(const float *x, uint32_t n) { return ampk_sum_f32(x, n); }
 AMPK_COLD_OP static int text_quant_a8(const ampk_model *m, const float *src, uint32_t n, uint8_t *dst, int q32) { return q32 ? m->tier->quant_a8_32(src, n, dst) : m->tier->quant_a8_256(src, n, dst); }
-AMPK_COLD_OP static float text_sigmoid_scalar(float x) { AMPK_SIGMOID_WITH(x, text_exp_scalar); }
-AMPK_COLD_OP static float text_expdiff_scalar(float a, float b) { if (a == b) return 1.0f; float d = a - b; return (!ampk_is_finite(d) || d <= -103.972076f) ? 0.0f : text_exp_scalar(d); }
-AMPK_COLD_OP static void text_expdiff_scalar_n(float *sc, float m_t, uint32_t count) { for (uint32_t k = 0u; k < count; k++) sc[k] = text_expdiff_scalar(sc[k], m_t); }
+
+/* Validated rows cross by pointer, never by casting a tensor descriptor to an Alien struct. */
+AMPK_INTERNAL int64_t ampk_text_row(const float *src, const float *up, float *dst, int64_t n, int64_t kind, float peak);
+AMPK_INTERNAL int64_t ampk_text_embed(const uint8_t *q, const uint8_t *s, float *dst, int64_t n,
+                                      int64_t row, int64_t dt, int64_t lay);
+/* Modes 0..2 are the validated GELU variants. */
+enum { TX_SILU = 3, TX_EXPDIFF = 4 };
+_Static_assert(TX_SILU == 3 && TX_EXPDIFF == 4, "row modes");
+_Static_assert(AMPK_OK == 0 && AMPK_ERR_ARG == 1 && AMPK_ERR_UNSUPPORTED == 4 && AMPK_ERR_NONFINITE == 5, "status");
+_Static_assert(AMPK_DT_F32 == 0 && AMPK_DT_F16 == 1 && AMPK_DT_Q4_0 == 2 && AMPK_DT_Q8_0 == 8, "data types");
+_Static_assert(AMPK_DT_Q4_K == 12 && AMPK_DT_Q6_K == 14 && AMPK_LAYOUT_SPLIT == 3, "K blocks");
+_Static_assert(AMPK_LAYOUT_GGUF == 0 && AMPK_LAYOUT_I4 == 1 && AMPK_LAYOUT_I8 == 2, "layouts");
+_Static_assert(AMPK_Q4_0_BYTES == 18 && AMPK_Q8_0_BYTES == 34 && sizeof(float) == 4, "row elements");
+_Static_assert(AMPK_Q4_K_BYTES == 144 && AMPK_Q4_K_HDR_BYTES == 16 && AMPK_Q4_K_Q_BYTES == 128, "Q4_K");
+_Static_assert(AMPK_Q6_K_BYTES == 210 && AMPK_Q6_K_HDR_BYTES == 18 && AMPK_Q6_K_Q_BYTES == 192, "Q6_K");
+#define TX_PIN(f, t, o) _Static_assert(_Generic(&((ten_ref *)0)->f, t *: 1, default: 0) && \
+                                       offsetof(ten_ref, f) == (o), #f)
+TX_PIN(dt, uint32_t, 0); TX_PIN(layout, uint32_t, 4); TX_PIN(d0, uint32_t, 8); TX_PIN(rows, uint32_t, 12);
+TX_PIN(q, const uint8_t *, 16); TX_PIN(s, const uint8_t *, 16 + sizeof(void *));
+_Static_assert(sizeof(ten_ref) == 16 + 2 * sizeof(void *) && _Alignof(ten_ref) == _Alignof(void *), "tensor ref");
+#undef TX_PIN
 
 #if defined(AMPK_X64_SIMD)
 #define AMPK_HOT_X64 __attribute__((noinline))
@@ -34,36 +54,9 @@ AMPK_COLD_OP static void text_expdiff_scalar_n(float *sc, float m_t, uint32_t co
 #define TX_DOT16_ATTR __attribute__((noinline))
 #endif
 TX_DOT16_ATTR static float text_dot_f16_f32(const uint8_t *w_f16, const float *x, size_t n) { return ampk_dot_f16_f32(w_f16, x, n); }
-#if defined(AMPK_HAVE_V4)
-AMPK_HOT_X64 static ampk_v4f text_exp_f32x4_fast(ampk_v4f x) { return ampk_exp_f32x4_fast(x); }
-#if defined(__wasm_simd128__)
-static inline ampk_v4f text_sigmoid_v4(ampk_v4f x) { AMPK_SIGMOID_V4_WITH(x, text_exp_f32x4_fast); }
-#else
-#define text_sigmoid_v4 ampk_sigmoid_f32x4_fast
-#endif
-#endif
 
-/* Shared noinline 2x4-wide (4-wide on Wasm32) 0-ULP in-place expdiff(sc[j], m_t) across tlen scores. */
-__attribute__((noinline)) void ampk_expdiff_row_f32(float *sc, float m_t, uint32_t tlen) {
-    uint32_t j = 0u;
-#if defined(AMPK_HAVE_V4)
-    ampk_v4f vm = ampk_v4f_splat(m_t); ampk_v4u abs_m = ampk_v4u_splat(0x7FFFFFFFu), lim = ampk_v4u_splat(0x42AE0000u);
-#if defined(__wasm_simd128__)
-    for (; j + 4u <= tlen; j += 4u) {
-        ampk_v4f d = ampk_v4f_sub(ampk_v4f_ld(sc + j), vm);
-        if (__builtin_expect(ampk_v4u_any(ampk_v4u_ge(ampk_v4u_and(ampk_v4f_bits(d), abs_m), lim)), 0)) { text_expdiff_scalar_n(sc + j, m_t, 4u); continue; }
-        ampk_v4f_st(sc + j, ampk_exp_f32x4_fast(d));
-    }
-#else
-    for (; j + 8u <= tlen; j += 8u) {
-        ampk_v4f d0 = ampk_v4f_sub(ampk_v4f_ld(sc + j), vm), d1 = ampk_v4f_sub(ampk_v4f_ld(sc + j + 4u), vm);
-        ampk_v4u bad = ampk_v4u_or(ampk_v4u_ge(ampk_v4u_and(ampk_v4f_bits(d0), abs_m), lim), ampk_v4u_ge(ampk_v4u_and(ampk_v4f_bits(d1), abs_m), lim));
-        if (__builtin_expect(ampk_v4u_any(bad), 0)) { text_expdiff_scalar_n(sc + j, m_t, 8u); continue; }
-        ampk_v4f_st(sc + j, ampk_exp_f32x4_fast(d0)); ampk_v4f_st(sc + j + 4u, ampk_exp_f32x4_fast(d1));
-    }
-#endif
-#endif
-    if (j < tlen) text_expdiff_scalar_n(sc + j, m_t, tlen - j);
+void ampk_expdiff_row_f32(float *sc, float m_t, uint32_t tlen) {
+    (void)ampk_text_row(sc, NULL, sc, tlen, TX_EXPDIFF, m_t);
 }
 
 #include "ampk_text_gemm.h"
@@ -83,60 +76,13 @@ AMPK_COLD_OP static void matmul_qk_params(const ten_ref *wt, qk_params *p) {
     size_t qs = l3 ? (is_q4 ? AMPK_Q4_K_Q_BYTES : AMPK_Q6_K_Q_BYTES) : (is_q4 ? AMPK_Q4_K_BYTES : AMPK_Q6_K_BYTES);
     *p = (qk_params){l3 ? wt->s : (is_q4 ? wt->q : (wt->q + 192u)), l3 ? wt->q : (is_q4 ? (wt->q + 16u) : wt->q), hs, qs, (size_t)nb256 * hs, (size_t)nb256 * qs, nb256};
 }
-AMPK_COLD_OP static void dequant_row_k(const ten_ref *t, uint32_t r, float *dst) {
-    qk_params qp; matmul_qk_params(t, &qp); int is_q4 = (t->dt == AMPK_DT_Q4_K);
-    for (uint32_t s = 0; s < qp.nb256; s++) {
-        const uint8_t *hb = qp.hb + (uint64_t)r * qp.h_rs + (uint64_t)s * qp.hs, *qb = qp.qb + (uint64_t)r * qp.q_rs + (uint64_t)s * qp.qs;
-        float *out = dst + 256u * s;
-        if (is_q4) {
-            float d = text_f16_to_f32(ampk_load_u16(hb)), dmin = text_f16_to_f32(ampk_load_u16(hb + 2u));
-            for (uint32_t sub = 0u; sub < 8u; sub++) {
-                int32_t sc, mn; ampk_q4_k_decode_sc_m(hb + 4u, sub, &sc, &mn);
-                const uint8_t *qp_s = qb + (sub >> 1) * 32u; float ds = d * (float)sc, dm = dmin * (float)mn; uint32_t sh = (sub & 1u) * 4u;
-                for (uint32_t j = 0u; j < 32u; j++) out[sub * 32u + j] = ds * (float)((qp_s[j] >> sh) & 15u) - dm;
-            }
-        } else {
-            float d = text_f16_to_f32(ampk_load_u16(hb + 16u));
-            for (uint32_t half = 0u; half < 2u; half++) {
-                const uint8_t *ql = qb + half * 64u, *qh = qb + 128u + half * 32u, *sc = hb + half * 8u;
-                for (uint32_t l = 0u; l < 32u; l++) for (uint32_t g = 0u; g < 4u; g++) {
-                    uint8_t lb = ql[l + ((g & 1u) << 5)]; int32_t qv = (int32_t)(((g >= 2u) ? (lb >> 4) : (lb & 0x0Fu)) | (((qh[l] >> (g * 2u)) & 3u) << 4)) - 32;
-                    out[half * 128u + l + g * 32u] = (d * (float)(int8_t)sc[(l >> 4) + g * 2u]) * (float)qv;
-                }
-            }
-        }
-    }
-}
-AMPK_COLD_OP static int dequant_row(const ten_ref *t, uint32_t r, float *dst) {
-    uint32_t k = t->d0, dt = t->dt, lay = t->layout;
-    if (dt == AMPK_DT_F32 || dt == AMPK_DT_F16) {
-        if (lay != AMPK_LAYOUT_GGUF) return AMPK_ERR_UNSUPPORTED;
-        if (dt == AMPK_DT_F32) AMPK_MEMCPY(dst, t->q + (uint64_t)r * 4u * k, (size_t)k * 4u);
-        else { const uint8_t *p = t->q + (uint64_t)r * 2u * k; for (uint32_t j = 0u; j < k; j++) dst[j] = text_f16_to_f32(ampk_load_u16(p + 2u * j)); }
-        return AMPK_OK;
-    }
-    if (dt == AMPK_DT_Q4_K || dt == AMPK_DT_Q6_K) { if (lay != AMPK_LAYOUT_GGUF && lay != AMPK_LAYOUT_SPLIT) return AMPK_ERR_UNSUPPORTED; dequant_row_k(t, r, dst); return AMPK_OK; }
-    if ((dt != AMPK_DT_Q8_0 && dt != AMPK_DT_Q4_0) || (lay != AMPK_LAYOUT_GGUF && lay != AMPK_LAYOUT_I4 && lay != AMPK_LAYOUT_I8)) return AMPK_ERR_UNSUPPORTED;
-    int is_q4 = (dt == AMPK_DT_Q4_0), l0 = (lay == AMPK_LAYOUT_GGUF);
-    uint32_t nb = k / 32u, qb = is_q4 ? 16u : 32u, rf = l0 ? 1u : ((lay == AMPK_LAYOUT_I4) ? 4u : 8u), cw = (lay == AMPK_LAYOUT_I8) ? 8u : qb, rg = r / rf, lane = r % rf;
-    for (uint32_t b = 0u; b < nb; b++) {
-        uint64_t gblk = (uint64_t)rg * nb + b; const uint8_t *blk0 = t->q + gblk * (qb + 2u), *qbase = l0 ? (blk0 + 2u) : (t->q + gblk * rf * qb);
-        float d = text_f16_to_f32(ampk_load_u16(l0 ? blk0 : (t->s + (gblk * rf + lane) * 2u)));
-        for (uint32_t ch = 0u; ch < qb / cw; ch++) {
-            const uint8_t *ql = qbase + ((uint64_t)ch * rf + lane) * cw; float *oc = dst + 32u * b + ch * cw;
-            for (uint32_t j = 0u; j < cw; j++) {
-                if (is_q4) { uint8_t raw = l0 ? ql[j] : (uint8_t)(ql[j] ^ 0x88u); oc[j] = d * (float)((int32_t)(raw & 15u) - 8); oc[16u + j] = d * (float)((int32_t)(raw >> 4) - 8); }
-                else oc[j] = d * (float)(int8_t)ql[j];
-            }
-        }
-    }
-    return AMPK_OK;
-}
 AMPK_COLD_OP static int exec_embed(const ampk_model *m, const uint32_t *v, uint32_t n) {
     ten_ref wt; view_ten(m, v[0], &wt);
     for (uint32_t r = 0; r < n; r++) {
         int32_t tok; AMPK_MEMCPY(&tok, view_buf_row(m, v[1], r), 4); if (tok < 0 || (uint32_t)tok >= wt.rows) return AMPK_ERR_ARG;
-        int rc = dequant_row(&wt, (uint32_t)tok, view_f32_row(m, v[2], r)); if (rc != AMPK_OK) return rc;
+        const uint8_t *scales = wt.layout == AMPK_LAYOUT_GGUF ? wt.q : wt.s;
+        int rc = (int)ampk_text_embed(wt.q, scales, view_f32_row(m, v[2], r), wt.d0, tok, wt.dt, wt.layout);
+        if (rc != AMPK_OK) return rc;
     }
     return AMPK_OK;
 }
@@ -489,77 +435,13 @@ AMPK_COLD_OP static int exec_matmul_step_fused(const ampk_model *m, const uint8_
 }
 #endif
 
-/* Unified cold scalar fallback for GELU (kind 0=erf, 1=tanh, 2=quick) and SiLU/SwiGLU (kind 3). */
-AMPK_COLD_OP static int text_act_scalar_n(const float *x, const float *up, float *dst, uint32_t count, uint32_t kind) {
-    for (uint32_t k = 0u; k < count; k++) {
-        float xv = x[k]; if (!ampk_is_finite(xv)) return AMPK_ERR_NONFINITE;
-        if (kind >= 2u) {
-            float arg = (kind == 2u) ? (1.702f * xv) : xv; if (kind == 2u && !ampk_is_finite(arg)) return AMPK_ERR_NONFINITE;
-            float ys = xv * text_sigmoid_scalar(arg);
-            if (up) { float uv = up[k]; if (!ampk_is_finite(uv)) return AMPK_ERR_NONFINITE; ys = ys * uv; }
-            dst[k] = ys; continue;
-        }
-        int is_tanh = (kind == 1u);
-        float arg = is_tanh ? (0.7978845608f * (xv + 0.044715f * ((xv * xv) * xv))) : (xv * 0.7071067811865475f);
-        if (!ampk_is_finite(arg)) return AMPK_ERR_NONFINITE;
-        uint32_t ua = ampk_f32_bits(arg); float ax = ampk_bits_f32(ua & 0x7FFFFFFFu), y;
-        if (ax >= (is_tanh ? 9.0109138f : 4.0f)) y = 1.0f;
-        else if (is_tanh) { float e2 = text_exp_scalar(-2.0f * ax); y = (1.0f - e2) / (1.0f + e2); }
-        else { float t = 1.0f / (1.0f + 0.3275911f * ax); y = 1.0f - (AMPK_ERF_POLY_SC(t) * t) * text_exp_scalar(-(ax * ax)); }
-        dst[k] = 0.5f * xv * (1.0f + ((ua & 0x80000000u) ? -y : y));
-    }
-    return AMPK_OK;
-}
-
-/* Compact 4-wide SIMD 0-ULP SiLU (up==NULL, quick=0), SwiGLU (up!=NULL, quick=0), and GELU-quick (quick=1). */
-#if defined(__wasm_simd128__)
-#define TX_SILU_ATTR AMPK_COLD_OP
-#else
-#define TX_SILU_ATTR __attribute__((noinline))
-#endif
-TX_SILU_ATTR static int exec_silu_swiglu_row(const float *gate, const float *up, float *dst, uint32_t n, int quick) {
-    uint32_t j = 0u, kind = quick ? 2u : 3u;
-#if defined(AMPK_HAVE_V4)
-#define TEXT_SILU_FB(g, u, d, c) text_act_scalar_n((g), (u), (d), (c), kind)
-    AMPK_SILU_ROW_V4(gate, up, dst, n, quick, text_sigmoid_v4, TEXT_SILU_FB);
-#undef TEXT_SILU_FB
-#endif
-    return (j < n) ? text_act_scalar_n(gate + j, up ? (up + j) : NULL, dst + j, n - j, kind) : AMPK_OK;
-}
-AMPK_COLD_OP static int exec_gelu_erf_tanh_row(const float *x, float *dst, uint32_t n, int is_tanh) {
-    uint32_t j = 0u, variant = is_tanh ? 1u : 0u;
-#if defined(AMPK_HAVE_V4)
-#define V4F(v) ampk_v4f_splat(v)
-    const ampk_v4u abs_m = ampk_v4u_splat(0x7FFFFFFFu), sgn_m = ampk_v4u_splat(0x80000000u), inf_u = ampk_v4u_splat(0x7F800000u);
-    const ampk_v4f one = V4F(1.0f), half = V4F(0.5f), zero = V4F(0.0f), sat_lim = V4F(is_tanh ? 9.0109138f : 4.0f);
-    for (; j + 4u <= n; j += 4u) {
-        ampk_v4f vx = ampk_v4f_ld(x + j);
-        ampk_v4f arg = is_tanh ? ampk_v4f_mul(ampk_v4f_add(vx, ampk_v4f_mul(ampk_v4f_mul(ampk_v4f_mul(vx, vx), vx), V4F(0.044715f))), V4F(0.7978845608f)) : ampk_v4f_mul(vx, V4F(0.7071067811865475f));
-        ampk_v4u ux = ampk_v4u_and(ampk_v4f_bits(vx), abs_m), ua = ampk_v4f_bits(arg), ax_u = ampk_v4u_and(ua, abs_m);
-        if (__builtin_expect(ampk_v4u_any(ampk_v4u_or(ampk_v4u_ge(ux, inf_u), ampk_v4u_ge(ax_u, inf_u))), 0)) { int rc = text_act_scalar_n(x + j, NULL, dst + j, 4u, variant); if (rc != AMPK_OK) return rc; continue; }
-        ampk_v4f ax_raw = ampk_v4u_f32(ax_u); ampk_v4u sat = ampk_v4f_ge(ax_raw, sat_lim); ampk_v4f ax = ampk_v4f_bsl(sat, zero, ax_raw), y;
-        if (is_tanh) { ampk_v4f e2 = text_exp_f32x4_fast(ampk_v4f_mul(ax, V4F(-2.0f))); y = ampk_v4f_bsl(sat, one, ampk_v4f_div(ampk_v4f_sub(one, e2), ampk_v4f_add(one, e2))); }
-        else {
-            ampk_v4f t = ampk_v4f_div(one, ampk_v4f_add(one, ampk_v4f_mul(ax, V4F(0.3275911f))));
-            ampk_v4f p = ampk_v4f_add(ampk_v4f_mul(ampk_v4f_sub(ampk_v4f_mul(V4F(1.061405429f), t), V4F(1.453152027f)), t), V4F(1.421413741f));
-            p = ampk_v4f_add(ampk_v4f_mul(ampk_v4f_sub(ampk_v4f_mul(p, t), V4F(0.284496736f)), t), V4F(0.254829592f));
-            y = ampk_v4f_bsl(sat, one, ampk_v4f_sub(one, ampk_v4f_mul(ampk_v4f_mul(p, t), text_exp_f32x4_fast(ampk_v4f_neg(ampk_v4f_mul(ax, ax))))));
-        }
-        ampk_v4f_st(dst + j, ampk_v4f_mul(ampk_v4f_mul(half, vx), ampk_v4f_add(one, ampk_v4u_f32(ampk_v4u_xor(ampk_v4f_bits(y), ampk_v4u_and(ua, sgn_m))))));
-    }
-#undef V4F
-#endif
-    return (j < n) ? text_act_scalar_n(x + j, NULL, dst + j, n - j, variant) : AMPK_OK;
-}
-AMPK_COLD_OP static int exec_gelu_row(const float *x, float *dst, uint32_t n, uint32_t variant) { return (variant == 2u) ? exec_silu_swiglu_row(x, NULL, dst, n, 1) : exec_gelu_erf_tanh_row(x, dst, n, variant == 1u); }
-
 typedef struct { const ampk_model *m; const float *in; uint8_t *dst; uint32_t dim; int quant32; } swiglu_blk_ctx;
 AMPK_COLD_OP static int swiglu_blk_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     (void)tid; const swiglu_blk_ctx *c = (const swiglu_blk_ctx *)p;
     uint32_t bsz = c->quant32 ? 32u : 256u, obytes = c->quant32 ? AMPK_A8_32_BYTES : AMPK_A8_256_BYTES;
     for (uint32_t blk = begin; blk < end; blk++) {
         float tmp[256]; const float *in_b = c->in + (uint64_t)bsz * blk;
-        int rc = exec_silu_swiglu_row(in_b, in_b + c->dim, tmp, bsz, 0);
+        int rc = (int)ampk_text_row(in_b, in_b + c->dim, tmp, bsz, TX_SILU, 0);
         if (rc == AMPK_OK) rc = text_quant_a8(c->m, tmp, bsz, c->dst + (uint64_t)blk * obytes, c->quant32);
         if (rc != AMPK_OK) return rc;
     }
@@ -593,11 +475,12 @@ AMPK_COLD_OP static int row_op_worker(void *p, uint32_t tid, uint32_t begin, uin
             case AMPK_OP_QUANT_A8: rc = text_quant_a8(m, x, c->i0, view_buf_row(m, c->v1, r), (c->fl & AMPK_OPF_QUANT_A8_32) != 0u); break;
             case AMPK_OP_ADD: case AMPK_OP_POS_EMBED: ampk_add_row_f32(x, (c->op == AMPK_OP_ADD) ? view_f32_row(m, c->v1, r) : (c->t0 + (uint64_t)(c->pos + r) * emb), view_f32_row(m, c->v2, r), (c->op == AMPK_OP_ADD) ? c->i0 : emb); break;
             case AMPK_OP_MUL: ampk_mul_row_f32(x, view_f32_row(m, c->v1, r), view_f32_row(m, c->v2, r), c->i0); break;
-            case AMPK_OP_SILU: rc = exec_silu_swiglu_row(x, NULL, view_f32_row(m, c->v1, r), c->i0, 0); break;
-            case AMPK_OP_GELU: rc = exec_gelu_row(x, view_f32_row(m, c->v1, r), c->i0, c->i1); break;
+            case AMPK_OP_SILU: case AMPK_OP_GELU:
+                rc = (int)ampk_text_row(x, NULL, view_f32_row(m, c->v1, r), c->i0,
+                                        c->op == AMPK_OP_SILU ? TX_SILU : c->i1, 0); break;
             case AMPK_OP_SWIGLU: {
                 int q32 = (c->fl & AMPK_OPF_QUANT_A8_32) != 0u, q256 = (c->fl & AMPK_OPF_QUANT_A8_256) != 0u; uint8_t *dst = view_buf_row(m, c->v1, r);
-                if (!q32 && !q256) rc = exec_silu_swiglu_row(x, x + c->i0, (float *)(void *)dst, c->i0, 0);
+                if (!q32 && !q256) rc = (int)ampk_text_row(x, x + c->i0, (float *)(void *)dst, c->i0, TX_SILU, 0);
                 else { swiglu_blk_ctx sc = {m, x, dst, c->i0, q32}; rc = swiglu_blk_worker(&sc, 0u, 0u, c->i0 / (q32 ? 32u : 256u)); }
                 break;
             }

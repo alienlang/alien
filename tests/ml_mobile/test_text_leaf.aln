@@ -1,0 +1,244 @@
+#!/usr/bin/env alien-run
+;;; Differential checks for the two AMPK text entry points. The oracle needs no git history or model files.
+(import sh :as sh)
+(import str :as s)
+(import mlm_test_common :as tc)
+
+;; Never accept a failed compile, linker, signal or unrelated check in place of a semantic mismatch.
+(def- expect ((argv (list str)) (code i64)) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) code) (at r 1)
+      (error (cat (string-join argv " ") ": wanted " (str code) ", got " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Fail closed when an audit tool is absent; in particular, no successful empty disassembly.
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (or (tc/find-llvm-bin "" name) (error (cat "text leaf needs " name))))
+
+;; Exercise the old scalar equations independently of the Alien math object, including subnormal exp scaling.
+(def- ref-math () -> str
+  (cat
+    "#include \"ampk_numerics.h\"\n"
+    "#define F ampk_bits_f32\n#define U ampk_f32_bits\n"
+    "static float exp32(float x) {\n"
+    "  if (x <= -103.972076f) return 0;\n"
+    "  if (x >= F(0x42b17218)) return F(0x7f800000);\n"
+    "  float k=ampk_rne_small(x*F(0x3fb8aa3b)); int e=(int)k;\n"
+    "  float r=(x-k*F(0x3f317200))-k*F(0x35bfbe8e);\n"
+    "  float p=1.0f/720; p=p*r+1.0f/120; p=p*r+1.0f/24; p=p*r+1.0f/6;\n"
+    "  p=p*r+0.5f; p=p*r+1; p=p*r+1;\n"
+    "  if(e < -126){ p*=0x1p-64f; e+=64; }\n"
+    "  if(e > 127){ p*=0x1p64f; e-=64; }\n"
+    "  return p*F((unsigned)(127+e)<<23);\n}\n"
+    "static int reference(float x,const float *up,int kind,float peak,float *out){\n"
+    "  if(kind==4){float d=x-peak; *out=x==peak?1:!ampk_is_finite(d)?0:exp32(d); return 0;}\n"
+    "  if(!ampk_is_finite(x)) return 5;\n"
+    "  if(kind>=2){\n"
+    "    float a=kind==2?1.702f*x:x; if(!ampk_is_finite(a)) return 5;\n"
+    "    float e=exp32(F(U(a)|0x80000000u)), y=x*((a>=0?1:e)/(1+e));\n"
+    "    if(up){if(!ampk_is_finite(*up))return 5; y*=*up;} *out=y; return 0;\n  }\n"
+    "  float a=kind?0.7978845608f*(x+0.044715f*((x*x)*x)):x*0.7071067811865475f;\n"
+    "  if(!ampk_is_finite(a))return 5;\n"
+    "  float z=F(U(a)&0x7fffffff), y=1;\n"
+    "  if(kind && z<9.0109138f){float e=exp32(-2*z);y=(1-e)/(1+e);}\n"
+    "  if(!kind && z<4){float t=1/(1+0.3275911f*z);\n"
+    "    float p=(((1.061405429f*t-1.453152027f)*t+1.421413741f)*t-0.284496736f)*t+0.254829592f;\n"
+    "    y=1-p*t*exp32(-z*z);}\n"
+    "  *out=0.5f*x*(1+(U(a)>>31?-y:y)); return 0;\n}\n"))
+
+;; Include signed zeros, both exp cutoffs, large finite arguments, infinite ties and partial writes on error.
+(def- ref-rows () -> str
+  (cat
+    "static int rows(void){\n"
+    "  static const unsigned edge[]={0,0x80000000,1,0x80000001,0x3f000000,0xc0400000,\n"
+    "    0x42b17217,0x42b17218,0xc2cff1b3,0xc2cff1b4,0x7f7fffff,0xff7fffff,\n"
+    "    0x7f800000,0xff800000,0x7fc00001};\n"
+    "  float a[68],u[68],b[68];\n"
+    "  for(int k=0;k<=5;k++) for(int r=0;r<256;r++){\n"
+    "    int kind=k==5?3:k, n=r%67, rc=0; float peak=r<15?F(edge[r]):(float)(r%17-8);\n"
+    "    for(int i=0;i<68;i++){\n"
+    "      a[i]=b[i]=i==3?F(edge[r%15]):(float)((i*227+r*19)%8192-4096)/37;\n"
+    "      u[i]=i==5 && (r&1)?F(0x7f800000):(float)(i-23)*0.125f;\n"
+    "      if(i<n && !rc)rc=reference(b[i],k==5?u+i:NULL,kind,peak,b+i);\n    }\n"
+    "    if(ampk_text_row(a,k==5?u:NULL,a,n,kind,peak)!=rc)return 10+k;\n"
+    "    for(int i=0;i<68;i++)if(U(a[i])!=U(b[i]))return 10+k;\n  }\n"
+    "  return 0;\n}\n"))
+
+;; Index by output element, unlike the production block and group walks. Use the C wire-format primitives.
+(def- ref-element () -> str
+  (cat
+    "static float half_at(const uint8_t *p){return ampk_f16_to_f32(ampk_load_u16(p));}\n"
+    "static float element(const uint8_t *q,const uint8_t *s,int dt,int l,int r,int j){\n"
+    "  int ix=r*512+j;\n"
+    "  if(dt==0)return F(ampk_load_u32(q+4*ix));\n"
+    "  if(dt==1)return half_at(q+2*ix);\n"
+    "  if(dt==2 || dt==8){\n"
+    "    int w=dt==2?16:32, rf=l==0?1:l==1?4:8, chunk=l==2?8:w, lane=r%rf;\n"
+    "    int blk=r/rf*16+j/32, col=j%w;\n"
+    "    float d=half_at(l?s+2*(blk*rf+lane):q+blk*(w+2));\n"
+    "    int off=l?blk*rf*w+(col/chunk*rf+lane)*chunk+col%chunk:blk*(w+2)+2+col;\n"
+    "    unsigned v=q[off]; if(dt==8)return d*(int8_t)v;\n"
+    "    if(l)v^=0x88;\n"
+    "    return d*((int)((j%32<16?v:v>>4)&15)-8);\n  }\n"
+    "  int b=ix/256, g=j%256/32, t=j%32;\n"
+    "  if(dt==12){\n"
+    "    const uint8_t *h=l?s+16*b:q+144*b, *p=l?q+128*b:h+16;\n"
+    "    int32_t sc,m; ampk_q4_k_decode_sc_m(h+4,g,&sc,&m);\n"
+    "    return (half_at(h)*sc)*((p[g/2*32+t]>>(4*(g%2)))&15)-half_at(h+2)*m;\n  }\n"
+    "  const uint8_t *p=q+(l?192:210)*b, *h=l?s+18*b:p+192;\n"
+    "  int low=p[g/4*64+g%2*32+t], high=p[128+g/4*32+t];\n"
+    "  int v=((g%4<2?low&15:low>>4)|(((high>>(g%4*2))&3)<<4))-32;\n"
+    "  return (half_at(h+16)*(int8_t)h[j%256/16])*v;\n}\n"))
+
+;; Traverse two interleave groups and two K blocks per row, with unaligned sources and guard elements.
+(def- driver () -> str
+  (cat (ref-math) (ref-rows) (ref-element)
+    "static uint8_t weights[32769], scales[2049];\n"
+    "int run(void){\n"
+    "  int rc=rows(); if(rc)return rc;\n"
+    "  static const int types[]={0,1,2,8,12,14,7}; float out[514];\n"
+    "  uint8_t *q=weights+1,*s=scales+1; unsigned seed=17;\n"
+    "  for(int i=0;i<32768;i++){seed=seed*1664525+1013904223; q[i]=seed>>24;}\n"
+    "  for(int i=0;i<2048;i++)s[i]=q[8191-i];\n"
+    "  for(int k=0;k<7;k++)for(int l=0;l<4;l++)for(int r=0;r<16;r++){\n"
+    "    int dt=types[k],ok=k<2?l==0:k<4?l<3:k<6?(l==0 || l==3):0;\n"
+    "    for(int j=0;j<514;j++)out[j]=123.25f;\n"
+    "    if(ampk_text_embed(q,l?s:q,out+1,512,r,dt,l)!=(ok?0:4))return 30+k;\n"
+    "    for(int j=0;j<514;j++){\n"
+    "      float e=ok && j && j<=512?element(q,s,dt,l,r,j-1):123.25f;\n"
+    "      if(U(e)!=U(out[j]))return 40+k;\n    }\n  }\n"
+    "  return 0;\n}\n"
+    "#if defined(__aarch64__) && defined(BARE)\n"
+    "void _start(void){register long a __asm__(\"x0\")=run(), b __asm__(\"x8\")=93;\n"
+    "  __asm__ volatile(\"svc #0\"::\"r\"(a),\"r\"(b):\"memory\");__builtin_unreachable();}\n"
+    "#elif !defined(BARE)\nint main(void){return run();}\n#endif\n"))
+
+;; Compile each target to its own object and generated header with strict verification.
+(def- compile-leaf ((src str) (stem str) (tgt str) (opt str)) -> str (!io !exec)
+  (let ((extra (cond ((s/contains tgt "android") (list "--android-api" "28"))
+                     ((s/contains tgt "apple-ios") (list "--minos" "15.0"))
+                     ((s/contains tgt "darwin") (list "--minos" "14.0")) (t nil))))
+    (expect (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "--verify-ir" opt "--target" tgt
+                          "--file" src "--quoted-def" "xa-mlm-math-e10-src" "--out-obj" (cat stem ".o")
+                          "--emit-header" (cat stem ".h")) extra) 0)))
+
+;; Match complete operands, not hex addresses or instruction bytes. Require real code for both leaves.
+(def- registers ((obj str)) -> bool (!io !exec !fs-ro)
+  (let* ((dis (expect (list (tool "llvm-objdump") "-d" obj) 0))
+         (r (sh/exec-cmd (list "grep" "-E" "(^|[^[:alnum:]_])[wx](18|28)($|[^[:alnum:]_])") dis)))
+    (and (s/contains dis "ampk_text_row>:") (s/contains dis "ampk_text_embed>:") (s/contains dis "ret")
+         (not (s/contains dis "<unknown>")) (= (at r 0) 1))))
+
+;; Compare both complete declarations, allowing only whitespace and the caller's hidden-visibility macro.
+(def- prototypes ((text str)) -> (list str)
+  (let ((parts (s/split-str text "int64_t ampk_text_")))
+    (if (not (= (len parts) 3)) (error "expected two text prototypes"))
+    (s/split-ws (cat (car (s/split-str (cadr parts) ";")) "; " (car (s/split-str (nth 2 parts) ";"))))))
+
+;; Every target must have exactly the expected text declarations and both hidden, defined symbols.
+(def- audit ((dir str) (src str) (opt str) (targets (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null targets) 0
+    (let* ((tgt (car targets)) (stem (cat dir "/" tgt)) (obj (cat stem ".o"))
+           (_ (compile-leaf src stem tgt opt)) (hdr (read-file (cat stem ".h")))
+           (apple (s/contains tgt "apple")) (wasm (equal tgt "wasm32-none"))
+           (sym (expect (list (tool "llvm-readobj") "--symbols" obj) 0))
+           (hidden (cond (apple "PrivateExtern") (wasm "VISIBILITY_HIDDEN") (t "STV_HIDDEN")))
+           (names (expect (list (tool "llvm-nm") "-g" "--just-symbol-name" obj) 0))
+           (pfx (if apple "_ampk_text_" "ampk_text_")))
+      (if (not (and (equal (prototypes hdr) (prototypes (read-file "ext/ml_mobile/ampk_ops_text.c")))
+                    (s/contains hdr "int64_t ampk_text_row(") (s/contains hdr "int64_t ampk_text_embed(")
+                    (= (len (s/split-str sym hidden)) 11) (= (len (s/split-ws names)) 10)
+                    (equal (expect (list (tool "llvm-nm") "-u" obj) 0) "")
+                    (s/contains names (cat pfx "row\n")) (s/contains names (cat pfx "embed\n"))))
+        (error (cat "text leaf symbol/header drift: " tgt " " opt "\n" names)))
+      (if (and (s/starts-with tgt "aarch64") (not (registers obj))) (error (cat "register audit: " tgt)))
+      (if wasm
+        (let ((log (expect (list "build/alien-ir-verify" "--target" tgt "--allow-fp-simd" "--strict-unpriv"
+                                 "--max-stack-bytes" "0" "--verify-wasm-fs" obj) 0)))
+          (if (not (s/contains log "shadow-stack<=0B")) (error "missing zero-stack verification"))))
+      (+ 1 (audit dir src opt (cdr targets))))))
+
+;; Compile a strict C11 consumer of the actual generated header. No contraction, including under QEMU.
+(def- flags ((cc str) (dir str) (opt str) (target str)) -> (list str)
+  (list cc "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-ffp-contract=off" "-Iext/ml_mobile" opt
+        "-include" (cat dir "/" target ".h") (cat dir "/ref.c")))
+
+;; Run the same oracle freestanding on two architectures without a sysroot or any host C dependencies.
+(def- cross ((dir str) (cc str) (opt str)) -> i64 (!io !fs-ro !exec)
+  (let* ((a64 "aarch64-linux") (wasm "wasm32-none") (arm (cat dir "/arm")) (mod (cat dir "/test.wasm"))
+         (bare (list "-DBARE" "-ffreestanding" "-nostdlib"))
+         (qemu (or (sh/find-qemu-aarch64) (error "text leaf needs qemu-aarch64")))
+         (lld (or (tc/find-lld) (error "text leaf needs ld.lld")))
+         (wld (or (tc/find-wasm-ld) (error "text leaf needs wasm-ld"))))
+    (expect (append (flags cc dir opt a64) bare (list "--target=aarch64-linux-gnu" (cat "--ld-path=" lld)
+                    "-static" "-Wl,-e,_start" (cat dir "/" a64 ".o") "-o" arm)) 0)
+    (expect (list qemu arm) 0)
+    (expect (append (flags cc dir opt wasm) bare (list "--target=wasm32" "-c" "-o" (cat dir "/ref.o"))) 0)
+    (expect (list wld "--no-entry" "--export=run" (cat dir "/ref.o") (cat dir "/" wasm ".o") "-o" mod) 0)
+    (expect (list (tool "node") "-e" (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
+                                        "process.exit(new WebAssembly.Instance(m,{}).exports.run());") mod) 0)
+    (print (cat "[PASS] text leaf QEMU AArch64 + Wasm32 Node " opt)) 0))
+
+;; Use a fresh directory for each complete audit. The ordinary host link also provides the mutant oracle object.
+(def- matrix ((dir str) (src str) (cc str) (opt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((targets (list "x86-64-linux" "aarch64-linux" "aarch64-linux-android" "x86-64-linux-android"
+                        "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-darwin" "wasm32-none"))
+         (host (tc/host-alien-target)) (args (flags cc dir opt host)) (obj (cat dir "/" host ".o"))
+         (bin (cat dir "/native")) (san (cat dir "/san")) (ref (cat dir "/host.o")))
+    (sh/mkdir-p dir)
+    (if (not (= (audit dir src opt targets) 8)) (error "incomplete text leaf audit"))
+    (print (cat "[PASS] text leaf ABI " opt ": 8/8, 2 prototypes, 0 UND, 0 x18/x28, Wasm shadow stack 0 B"))
+    (write-file (cat dir "/ref.c") (driver))
+    (expect (append args (list "-c" "-o" ref)) 0)
+    (expect (list cc ref obj "-o" bin) 0)
+    (expect (list bin) 0)
+    (expect (append args (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" obj "-o" san)) 0)
+    (expect (list san) 0)
+    (expect (list (tool "valgrind") "--quiet" "--error-exitcode=97" bin) 0)
+    (print (cat "[PASS] text leaf C11 oracle " opt " + ASan/UBSan + Valgrind"))
+    (cross dir cc opt)))
+
+;; Mutate real formulas or guards, not the reference. Exit codes distinguish activation and tensor families.
+(def- mutations () -> (list (tuple i64 str str))
+  (list (vec 10 "0x3F3504F3" "0x3F000000") (vec 10 "0x3EA7BA05" "0x3E800000")
+        (vec 10 "0x3F87DC22" "0x3F800000") (vec 10 "0x3E827906" "0x3E800000")
+        (vec 11 "0x3F4C422A" "0x3F000000") (vec 11 "0x3D372713" "0x3D000000")
+        (vec 11 "0xC0000000" "0xBF800000") (vec 12 "0x3FD9DB23" "0x3F800000")
+        (vec 13 "(if (= kind 3) (return x))" "(if (= kind 3) (return (f32-neg x)))")
+        (vec 14 "ampk_math_e10_expdiff_f32 x peak" "ampk_math_e10_expdiff_f32 peak x")
+        (vec 14 "(f32-eq a b)" "(f32-lt a b)") (vec 14 "(f32- a b)" "(f32+ a b)")
+        (vec 15 "(f32* y u)" "(f32+ y u)") (vec 15 "(ptr-load-f32 up i)" "(ptr-load-f32 up 0)")
+        (vec 30 "(if (!= lay 0) (return 4))" "(if (!= lay 0) (return 1))")
+        (vec 32 "(u> lay 2)" "(u>= lay 2)") (vec 34 "(!= lay 3)" "(!= lay 2)")
+        (vec 40 "(shl (call-leaf ml_word q (+ p 2)) 16)" "(shl (call-leaf ml_word q (+ p 2)) 15)")
+        (vec 41 "(bit-and h 32768)" "(bit-and h 0)") (vec 41 "0x33800000" "0x33000000")
+        (vec 41 "114688" "114687") (vec 41 "229376" "229375")
+        (vec 42 "(bit-xor raw 136)" "(bit-xor raw 0)") (vec 42 "(shr v 4)" "(shr v 3)")
+        (vec 42 "(bit-and v 15)" "(bit-and v 7)") (vec 42 "(shr row lg)" "(shr row 4)")
+        (vec 42 "(bit-and row (- rf 1))" "(bit-and row 0)") (vec 43 "(bit-xor raw 128)" "raw")
+        (vec 44 "(bit-and a 63)" "(bit-and a 31)") (vec 44 "(bit-and b 63)" "(bit-and b 31)")
+        (vec 44 "(shr packed 4)" "(shr packed 5)") (vec 44 "(shl (shr a 6) 4)" "(shl (shr a 6) 3)")
+        (vec 44 "(shl (bit-and g 1) 2)" "(shl (bit-and g 1) 1)")
+        (vec 45 "(bit-xor sc 128)" "sc") (vec 45 "(bit-and sh 4)" "(bit-and sh 0)")
+        (vec 45 "(shl b 4)" "(shl b 3)") (vec 45 "(shr j 4)" "(shr j 5)")))
+
+;; Never reuse a mutant path. A compiler failure or a fault cannot count as an oracle kill.
+(def- kill ((cases (list (tuple i64 str str))) (dir str) (cc str) (host str) (src str) (i i64)) -> i64 (!io !fs !exec)
+  (if (null cases) i
+    (let* ((m (car cases)) (key (at m 1)) (stem (cat dir "/mutant-" (str i))) (path (cat stem ".aln")))
+      (if (or (equal key (at m 2)) (not (= (len (s/split-str src key)) 2))) (error (cat "bad anchor: " key)))
+      (write-file path (s/replace-all src key (at m 2)))
+      (compile-leaf path stem host "-O2")
+      (expect (list cc (cat dir "/host.o") (cat stem ".o") "-o" stem) 0)
+      (expect (list stem) (at m 0))
+      (kill (cdr cases) dir cc host src (+ i 1)))))
+
+;; Run each matrix to completion before creating the next one.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (or (sh/getenv "ALIEN_ML_SAN_CC") (tool "clang"))) (src "lib/ml_mobile_math_native.aln"))
+    (sh/with-temp-dir "mlm-text"
+      (lambda (dir) -> i64
+        (matrix (cat dir "/o2") src cc "-O2")
+        (matrix (cat dir "/os") src cc "-Os")
+        (let* ((cases (mutations)) (n (kill cases (cat dir "/o2") cc (tc/host-alien-target) (read-file src) 0)))
+          (if (or (< n 30) (not (= n (len cases)))) (error "incomplete mutation checks"))
+          (print (cat "[PASS] text leaf exact-exit mutants: " (str n) "/" (str n))) 0)))))

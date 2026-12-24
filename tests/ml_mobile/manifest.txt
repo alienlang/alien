@@ -43,6 +43,7 @@ tests/ml_mobile/nolibc_start.c kernels,builds,format,plan,runtime,tokenizer,spee
 tests/ml_mobile/test_format.aln format,fmt,size
 tests/ml_mobile/test_plan.aln plan,fmt,size
 tests/ml_mobile/test_runtime.aln runtime,fmt,size
+tests/ml_mobile/test_text_leaf.aln runtime,fmt,size
 tests/ml_mobile/test_packer_rt.aln packer,fmt,size
 tests/ml_mobile/test_tokenizer.aln builds,tokenizer,fmt,size
 tests/ml_mobile/tok_bridge.c tokenizer,size

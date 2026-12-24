@@ -73,7 +73,7 @@
     (def ampk_math_e10_exp_f32 ((x f32)) -> f32
       (let ((ux i64 (f32->bits x)))
         (if (> (bit-and ux 0x7FFFFFFF) 0x7F800000) (return (bits->f32 0x7FC00000)))
-        (if (= (f32-eq x (bits->f32 0)) 1) (return (bits->f32 0x3F800000)))
+        ;; Both signed zeros reduce to k=0 and a final Horner sum of exactly one.
         (if (= (f32-le x (bits->f32 0xC2CFF1B4)) 1) (return (bits->f32 0)))
         (if (= (f32-ge x (bits->f32 0x42B17218)) 1) (return (bits->f32 0x7F800000)))
         (let* ((magic f32 (bits->f32 0x4B400000))
@@ -91,12 +91,12 @@
           (if (u< (+ k 126) 254) (return (f32* p (bits->f32 (shl (+ k 127) 23)))))
           (return (call-leaf m_scale_pow2_f32 p k)))))
 
-    ;; Shifted exponential expdiff(a, b) = (a == b) ? 1.0f : ((!finite(a-b) || a-b <= -103.972076f) ? 0.0f : exp(a-b)).
+    ;; Equal infinities tie; reject non-finite differences and share exp's binary32 underflow cutoff.
     (def ampk_math_e10_expdiff_f32 ((a f32) (b f32)) -> f32
       (if (= (f32-eq a b) 1) (return (bits->f32 0x3F800000)))
       (let* ((d f32 (f32- a b))
              (ud i64 (f32->bits d)))
-        (if (or (= (bit-and ud 0x7F800000) 0x7F800000) (= (f32-le d (bits->f32 0xC2CFF1B4)) 1))
+        (if (= (bit-and ud 0x7F800000) 0x7F800000)
           (return (bits->f32 0)))
         (return (call-leaf ampk_math_e10_exp_f32 d))))
 
@@ -113,30 +113,20 @@
     (def ampk_math_e10_silu_f32 ((x f32)) -> f32
       (return (f32* x (call-leaf ampk_math_e10_sigmoid_f32 x))))
 
-    ;; Binary32 tanh.
-    (def- ampk_math_e10_tanh_f32 ((x f32)) -> f32
+    ;; GELU's tanh and erf factors share sign restoration and saturation.
+    (def- ml_odd_gate ((x f32) (kind i64)) -> f32
       (let* ((ux i64 (f32->bits x))
              (au i64 (bit-and ux 0x7FFFFFFF)))
         (if (> au 0x7F800000) (return (bits->f32 0x7FC00000)))
         (let ((ax f32 (bits->f32 au))
               (neg-p i64 (bit-and ux 0x80000000)))
-          (if (= (f32-ge ax (bits->f32 0x41102CB4)) 1)
-            (return (bits->f32 (if (!= neg-p 0) 0xBF800000 0x3F800000))))
-          (if (= (f32-eq ax (bits->f32 0)) 1) (return x))
-          (let* ((one f32 (bits->f32 0x3F800000))
-                 (e2 f32 (call-leaf ampk_math_e10_exp_f32 (f32* (bits->f32 0xC0000000) ax)))
-                 (r f32 (f32/ (f32- one e2) (f32+ one e2))))
-            (return (if (!= neg-p 0) (f32-neg r) r))))))
-
-    ;; Binary32 Abramowitz-Stegun erf.
-    (def- ampk_math_e10_erf_f32 ((x f32)) -> f32
-      (let* ((ux i64 (f32->bits x))
-             (au i64 (bit-and ux 0x7FFFFFFF)))
-        (if (> au 0x7F800000) (return (bits->f32 0x7FC00000)))
-        (let ((ax f32 (bits->f32 au))
-              (neg-p i64 (bit-and ux 0x80000000)))
-          (if (= (f32-ge ax (bits->f32 0x40800000)) 1)
-            (return (bits->f32 (if (!= neg-p 0) 0xBF800000 0x3F800000))))
+          (if (>= au (if (= kind 1) 0x41102CB4 0x40800000))
+            (return (bits->f32 (bit-or neg-p 0x3F800000))))
+          (if (= kind 1)
+            (let* ((one f32 (bits->f32 0x3F800000))
+                   (e f32 (call-leaf ampk_math_e10_exp_f32 (f32* (bits->f32 0xC0000000) ax)))
+                   (y f32 (f32/ (f32- one e) (f32+ one e))))
+              (return (if (!= neg-p 0) (f32-neg y) y))))
           (let* ((one f32 (bits->f32 0x3F800000))
                  (tv f32 (f32/ one (f32+ one (f32* (bits->f32 0x3EA7BA05) ax))))
                  (p f32 (f32+ (f32* (bits->f32 0x3F87DC22) tv) (bits->f32 0xBFBA00E3))))
@@ -147,19 +137,25 @@
                    (y f32 (f32- one (f32* (f32* p tv) ex))))
               (return (if (!= neg-p 0) (f32-neg y) y)))))))
 
-    ;; Binary32 GELU (variant 0=erf, 1=tanh, 2=quick sigmoid).
+    ;; Expose the rounded argument so row evaluation can reject overflow before saturation.
+    (def- ml_gate_arg ((x f32) (kind i64)) -> f32
+      (if (= kind 3) (return x))
+      (if (= kind 2) (return (f32* (bits->f32 0x3FD9DB23) x)))
+      (if (= kind 1)
+        (let ((x3 f32 (f32* (f32* x x) x)))
+          (return (f32* (bits->f32 0x3F4C422A) (f32+ x (f32* (bits->f32 0x3D372713) x3))))))
+      (return (f32* x (bits->f32 0x3F3504F3))))
+
+    ;; Finish an erf/tanh GELU or sigmoid gate using the same rounding as the scalar API.
+    (def- ml_gate ((x f32) (arg f32) (kind i64)) -> f32
+      (if (>= kind 2) (return (f32* x (call-leaf ampk_math_e10_sigmoid_f32 arg))))
+      (let ((y f32 (call-leaf ml_odd_gate arg kind)))
+        (return (f32* (f32* (bits->f32 0x3F000000) x) (f32+ (bits->f32 0x3F800000) y)))))
+
+    ;; Binary32 GELU (variant 0=erf, 1=tanh, 2=quick sigmoid, unknown defaults to erf).
     (def ampk_math_e10_gelu_f32 ((x f32) (variant i64)) -> f32
-      (let ((one f32 (bits->f32 0x3F800000))
-            (half f32 (bits->f32 0x3F000000)))
-        (if (= variant 1)
-          (let* ((x3 f32 (f32* (f32* x x) x))
-                 (arg f32 (f32* (bits->f32 0x3F4C422A) (f32+ x (f32* (bits->f32 0x3D372713) x3))))
-                 (th f32 (call-leaf ampk_math_e10_tanh_f32 arg)))
-            (return (f32* (f32* half x) (f32+ one th)))))
-        (if (= variant 2)
-          (return (f32* x (call-leaf ampk_math_e10_sigmoid_f32 (f32* (bits->f32 0x3FD9DB23) x)))))
-        (let ((ef f32 (call-leaf ampk_math_e10_erf_f32 (f32* x (bits->f32 0x3F3504F3)))))
-          (return (f32* (f32* half x) (f32+ one ef))))))))
+      (let ((kind i64 (if (u< variant 3) variant 0)))
+        (return (call-leaf ml_gate x (call-leaf ml_gate_arg x kind) kind))))))
 
 ;; Apply row transforms to caller-owned buffers without temporaries.
 (def- xa-mlm-math-e10-transforms ()
@@ -180,6 +176,117 @@
           (set! j (+ j 1)))
         (return 0)))))
 
+;; Text execution owns validated n-element rows. Read each lane before writing to permit in-place maps.
+(def- xa-mlm-text-rows ()
+  '(;; Modes 0..2: GELU, 3: SiLU with optional multiplier, 4: shifted exponential (including infinite ties).
+    (def ampk_text_row ((src (ptr f32)) (up (ptr f32)) (dst (ptr f32 mut)) (n i64) (kind i64) (peak f32)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (let ((x f32 (ptr-load-f32 src i)) (y f32 (bits->f32 0)))
+            (if (= kind 4)
+              (set! y (call-leaf ampk_math_e10_expdiff_f32 x peak))
+              (let ((arg f32 (call-leaf ml_gate_arg x kind)))
+                ;; Every non-finite input produces a non-finite argument, including the identity gate.
+                (if (= (bit-and (f32->bits arg) 0x7F800000) 0x7F800000) (return 5))
+                (set! y (call-leaf ml_gate x arg kind))
+                (if (not (ptr-null? up))
+                  (let ((u f32 (ptr-load-f32 up i)))
+                    (if (= (bit-and (f32->bits u) 0x7F800000) 0x7F800000) (return 5))
+                    (set! y (f32* y u))))))
+            (ptr-put-f32! dst i y))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Byte-addressed weights need not be naturally aligned.
+    (def- ml_word ((p (ptr u8)) (i i64)) -> i64
+      (return (bit-or (at p i) (shl (at p (+ i 1)) 8))))
+
+    ;; Binary16 subnormals are exact integer multiples of 2^-24. Preserve sign and all NaN payload bits.
+    (def- ml_half ((p (ptr u8)) (i i64)) -> f32
+      (let* ((h i64 (call-leaf ml_word p i)) (a i64 (bit-and h 32767)) (sign i64 (shl (bit-and h 32768) 16))
+             (mag i64 (if (< a 1024) (f32->bits (f32* (i64->f32 a) (bits->f32 0x33800000)))
+                        (shl (+ a (if (< a 31744) 114688 229376)) 13))))
+        (return (bits->f32 (bit-or sign mag)))))))
+
+;; Read K blocks from the same header and quant streams for both GGUF and split storage.
+(def- xa-mlm-text-k ()
+  '(;; Each K block yields eight 32-element groups. Q6_K changes signed scale every 16 lanes.
+    (def- ml_k_blocks ((q (ptr u8)) (s (ptr u8)) (dst (ptr f32 mut)) (n i64) (row i64) (dt i64) (lay i64)) -> i64
+      (let* ((hb i64 (if (= dt 12) 16 18)) (qb i64 (if (= dt 12) 128 192))
+             (hs i64 (if (= lay 0) (+ hb qb) hb)) (qs i64 (if (= lay 0) hs qb))
+             (block i64 (* row (shr n 8))) (out i64 0))
+        (while (<= (+ out 256) n)
+          (let* ((h i64 (+ (* block hs) (if (and (= lay 0) (= dt 14)) 192 0)))
+                 (base i64 (+ (* block qs) (if (and (= lay 0) (= dt 12)) 16 0)))
+                 (d f32 (call-leaf ml_half s (+ h (if (= dt 12) 0 16)))) (g i64 0))
+            (while (< g 8)
+              (let ((j i64 0))
+                (if (= dt 12)
+                  (let* ((i i64 (+ (+ h 4) (bit-and g 3))) (a i64 (at s i)) (b i64 (at s (+ i 4)))
+                         (start i64 (+ base (shl (shr g 1) 5))) (shift i64 (shl (bit-and g 1) 2)))
+                    ;; Upper groups borrow the high two bits from each lower group's scale/minimum.
+                    (if (>= g 4)
+                      (let ((packed i64 (at s (+ i 8))))
+                        (set! a (bit-or (shl (shr a 6) 4) (bit-and packed 15)))
+                        (set! b (bit-or (shl (shr b 6) 4) (shr packed 4)))))
+                    (let ((scale f32 (f32* d (i64->f32 (bit-and a 63))))
+                          (bias f32 (f32* (call-leaf ml_half s (+ h 2)) (i64->f32 (bit-and b 63)))))
+                      (while (< j 32)
+                        (let ((v i64 (bit-and (shr (at q (+ start j)) shift) 15)))
+                          (ptr-put-f32! dst (+ out j) (f32- (f32* scale (i64->f32 v)) bias)))
+                        (set! j (+ j 1)))))
+                  (let ((lo i64 (+ base (shl (bit-or (shr (bit-and g 4) 1) (bit-and g 1)) 5)))
+                        (hi i64 (+ (+ base 128) (shl (shr g 2) 5))) (sh i64 (shl (bit-and g 3) 1)))
+                    (while (< j 32)
+                      (let* ((sc i64 (at s (+ (+ h (shl g 1)) (shr j 4))))
+                             (ds f32 (f32* d (i64->f32 (- (bit-xor sc 128) 128))))
+                             (a i64 (bit-and (shr (at q (+ lo j)) (bit-and sh 4)) 15))
+                             (b i64 (bit-and (shr (at q (+ hi j)) sh) 3)) (v i64 (- (bit-or a (shl b 4)) 32)))
+                        (ptr-put-f32! dst (+ out j) (f32* ds (i64->f32 v))))
+                      (set! j (+ j 1))))))
+              (set! out (+ out 32)) (set! g (+ g 1))))
+          (set! block (+ block 1)))
+        (return 0)))))
+
+;; The planner validates tensor extents and block multiples; the caller checks the token against view rows.
+(def- xa-mlm-text-embed ()
+  '(;; Decode one row, sharing the interleaved block walk across Q4_0 and Q8_0.
+    (def ampk_text_embed ((q (ptr u8)) (s (ptr u8)) (dst (ptr f32 mut)) (n i64) (row i64) (dt i64) (lay i64)) -> i64
+      (if (u< dt 2)
+        (let ((i i64 0) (p i64 (* (* row n) (if (= dt 0) 4 2))))
+          (if (!= lay 0) (return 4))
+          (while (< i n)
+            (if (= dt 0)
+              (let ((u i64 (bit-or (call-leaf ml_word q p) (shl (call-leaf ml_word q (+ p 2)) 16))))
+                (ptr-put-f32! dst i (bits->f32 u)) (set! p (+ p 2)))
+              (ptr-put-f32! dst i (call-leaf ml_half q p)))
+            (set! p (+ p 2)) (set! i (+ i 1)))
+          (return 0)))
+      (if (or (= dt 12) (= dt 14))
+        (progn
+          (if (and (!= lay 0) (!= lay 3)) (return 4))
+          (return (call-leaf ml_k_blocks q s dst n row dt lay))))
+      (if (or (and (!= dt 2) (!= dt 8)) (u> lay 2)) (return 4))
+      (let* ((qb i64 (if (= dt 2) 16 32)) (lg i64 (if (= lay 0) 0 (+ lay 1))) (rf i64 (shl 1 lg))
+             (cw i64 (if (= lay 2) 8 qb)) (lane i64 (bit-and row (- rf 1)))
+             (block i64 (* (shr row lg) (shr n 5))) (out i64 0))
+        (while (<= (+ out 32) n)
+          (let* ((idx i64 (+ (* block rf) lane)) (head i64 (if (= lay 0) (* block (+ qb 2)) (* idx 2)))
+                 (base i64 (if (= lay 0) (+ head 2) (+ (* (* block rf) qb) (* lane cw))))
+                 (d f32 (call-leaf ml_half s head)) (j i64 0))
+            (while (< j qb)
+              (let* ((raw i64 (at q (+ base j))) (v i64 (if (= lay 0) raw (bit-xor raw 136))) (k i64 (+ out j)))
+                (if (= dt 2)
+                  (progn
+                    (ptr-put-f32! dst k (f32* d (i64->f32 (- (bit-and v 15) 8))))
+                    (ptr-put-f32! dst (+ k 16) (f32* d (i64->f32 (- (shr v 4) 8)))))
+                  (ptr-put-f32! dst k (f32* d (i64->f32 (- (bit-xor raw 128) 128))))))
+              (set! j (+ j 1))
+              (if (= (bit-and j (- cw 1)) 0) (set! base (+ base (* (- rf 1) cw))))))
+          (set! block (+ block 1)) (set! out (+ out 32)))
+        (return 0)))))
+
 ;; Combined freestanding Typed Alien-S source compiled with --alien-s --allow-fp-simd --hidden -Os.
 (def xa-mlm-math-e10-src ()
-  (append (xa-mlm-math-e10-log-src) (xa-mlm-math-e10-elem-f32) (xa-mlm-math-e10-transforms)))
+  (append (xa-mlm-math-e10-log-src) (xa-mlm-math-e10-elem-f32) (xa-mlm-math-e10-transforms)
+          (xa-mlm-text-rows) (xa-mlm-text-k) (xa-mlm-text-embed)))
