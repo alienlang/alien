@@ -157,21 +157,21 @@
                      "JNIEXPORT type JNICALL Java_com_alien_dbmobile_AlienDBNative_##name(ADM_JNI_ARGS, __VA_ARGS__)"
                      "ADM_NATIVE(jlong, nativeShellCreate," "ADM_NATIVE(jint, nativeShellDestroy,"
                      "ADM_SCALAR(jint, nativeSetMmapEnabled," "ADM_SCALAR(jboolean, nativeMmapEnabled,"
-                     "ADM_NATIVE(jbyteArray, nativeDbCreate," "ADM_NATIVE(jlong, nativeDbOpen,"
-                     "ADM_NATIVE(jlong, nativeOpenWithOpts," "ADM_NATIVE(jlong, nativeOpenWithOpts2,"
+                     "ADM_FORWARD(jbyteArray, nativeDbCreate," "ADM_OPEN(nativeDbOpen,"
+                     "ADM_OPEN(nativeOpenWithOpts," "ADM_OPEN(nativeOpenWithOpts2,"
                      "ADM_NATIVE(void, nativeRequestCheckpointCancel," "ADM_SCALAR(jint, nativeMappedSegmentCount,"
                      "ADM_BYTES(nativeDbExecRaw," "ADM_BYTES(nativeDbWriteRaw,"
                      "ADM_SCALAR(jint, nativeDbFlush," "ADM_BYTES(nativeDbMaintainCheckpoint,"
                      "ADM_BYTES(nativeDbSyncStepDurable," "ADM_NATIVE(jbyteArray, nativeRandomBytes,"
                      "ADM_SCALAR(jint, nativeSetDurabilityLostCallback," "ADM_NATIVE(jint, nativePollDurabilityLoss,"
-                     "ADM_NATIVE(jint, nativeDbClose," "ADM_NATIVE(jint, nativeDbCloseWithLoss,"
+                     "ADM_FORWARD(jint, nativeDbClose," "ADM_FORWARD(jint, nativeDbCloseWithLoss,"
                      "ADM_SCALAR(jint, nativeDbDestroy," "ADM_SCALAR(jint, nativeProfileLevel,"
                      "ADM_NATIVE(jint, nativeValidateBridgeStoreId," "ADM_NATIVE(jint, nativeEmitLiveHint,"
                      "ADM_SCALAR(jint, nativeDetectDurabilityClass," "ADM_SCALAR(jint, nativeFreeSpaceBytes,"
-                     "ADM_NATIVE(jbyteArray, nativeDbCreateSealed," "ADM_NATIVE(jlong, nativeDbOpenSealed,"
+                     "ADM_FORWARD(jbyteArray, nativeDbCreateSealed," "ADM_OPEN(nativeDbOpenSealed,"
                      "ADM_SCALAR(jint, nativeDbManifestGeneration," "ADM_SCALAR(jint, nativeSetSegFormat,"
                      "ADM_BYTES(nativeDbSyncSeal," "ADM_BYTES(nativeDbSyncOpen,"
-                     "ADM_NATIVE(jbyteArray, nativeDbSyncPassSealed," "ADM_NATIVE(jbyteArray, nativeDbSyncStepSealed,"
+                     "ADM_FORWARD(jbyteArray, nativeDbSyncPassSealed," "ADM_FORWARD(jbyteArray, nativeDbSyncStepSealed,"
                      "close_db_impl(NULL, handle, NULL)"
                      "ADM_JNI_LOSS_RECORD" "adm_jni_s_valid_jstr" "adm_jni_leaf_s.h" "ADM_JNI_ARGS"
                      "adm_jni_s_bytes_pre" "adm_jni_s_open_pre" "adm_jni_s_call_pre" "adm_jni_s_seal_plan"
@@ -816,7 +816,10 @@
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(&env, NULL, dbh, &lreq, &st) != NULL || st_arr[0] != ADM_ERR_DURABILITY_LOST) return 19;\n"
     "  jlong rng2[2] = { 0, 0 }; MockLongs lr2 = { 2, rng2 };\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativePollDurabilityLoss(&env, NULL, dbh, &lr2) != 1 || rng2[0] != 10 || rng2[1] != 12) return 20;\n"
-    "  if (Java_com_alien_dbmobile_AlienDBNative_nativePollDurabilityLoss(&env, NULL, dbh, &lr2) != 0) return 21;\n"
+    "  g_inject_slreg_exc = 1;\n"
+    "  if (JN(nativePollDurabilityLoss)(&env, NULL, dbh, &lr2) != 0) return 21;\n"
+    "  if (!g_inject_slreg_exc || g_exc_pending || rng2[0] != 10 || rng2[1] != 12) return 21;\n"
+    "  g_inject_slreg_exc = 0;\n"
     "  ThreadArg ta = { &env, dbh, 0 }; pthread_t th;\n"
     "  if (pthread_create(&th, NULL, wrong_thread_fn, &ta) != 0) return 10;\n"
     "  pthread_join(th, NULL);\n"
@@ -1787,9 +1790,9 @@
         (vec "if (c->pin.shell != NULL) (void)locked_op"
              "if (c->pin.shell != NULL && c->pin.is_shell != 0) (void)locked_op" "33")
         (vec "            c.pin.shell = NULL;\n" "" "97")
-        (vec "    call_end(&c);\n    if (write_ints(env, out_flags" "    if (write_ints(env, out_flags" "26")
-        (vec "    call_end(&c);\n    if (write_ints(env, out," "    if (write_ints(env, out," "33")
-        (vec "    call_end(&c);\n    int64_t width" "    int64_t width" "35")
+        (vec "    call_end(&c);\n    if (write_region(env, out_flags" "    if (write_region(env, out_flags" "26")
+        (vec "    call_end(&c);\n    if (write_region(env, out," "    if (write_region(env, out," "33")
+        (vec "    call_end(&c);\n    jsize n" "    jsize n" "35")
         (vec "    if ((plan & ADM_JNI_PLAN_WIPE) != 0) adm_seal_wipe_bytes(c->req, c->req_len);\n" "" "9")
         (vec "wipe_inputs(&c, plan[0]);" "int64_t saved = plan[0];" "9"
              "    adm_seal_wipe_bytes(c.pin.resp," "    wipe_inputs(&c, saved);\n    adm_seal_wipe_bytes(c.pin.resp,")
@@ -1811,8 +1814,12 @@
         (vec "if (plan & ADM_JNI_PLAN_SEAL) rc" "if (ka != NULL && ka->arr[2] != NULL) rc" "83")
         (vec "    return (*env)->ExceptionCheck(env) ? ADM_ERR_BAD_ARG : ADM_OK;\n}\n\n/* Wipe a sealed"
              "    return ADM_OK;\n}\n\n/* Wipe a sealed" "102")
-        (vec "vals[0] = locked_op" "vals[0] = 1 | locked_op" "68")
-        (vec "    vals[0] = locked_op(ADM_JNI_DB_CLOSE_END, db_handle, 0, (int64_t *)&vals[1]);" "" "22")
+        (vec "out_loss_range, -3, io)" "out_loss_range, -3, (jlong[]){1, io[1], io[2]})" "68")
+        (vec "locked_op(ADM_JNI_DB_CLOSE_END, db_handle, 0, io) >= 0" "false" "22")
+        (vec "out_loss_range, -3, io)" "out_loss_range, -2, io)" "22")
+        (vec "out_range, -2, io + 1)" "out_range, -2, io)" "20")
+        (vec "out_range, -2, io + 1)" "out_range, -1, io + 1)" "20")
+        (vec "lost > 0 && !write_region" "lost >= 0 && !write_region" "21")
         (vec "        g_thread_owner = pub[1];\n" "" "8")
         (vec "ADM_JNI_DB_PUBLISH, g_thread_owner, c.pin.handle, pub)"
              "ADM_JNI_DB_PUBLISH, 0, c.pin.handle, pub)" "27")
@@ -1825,8 +1832,8 @@
         (vec "    if (handle != 0) (void)close_db_impl(NULL, handle, NULL);\n" "" "60")
         (vec "            (void)adm_db_close(dbh);\n" "" "25")
         (vec "    if (rc == ADM_OK && dbh == NULL) rc = ADM_ERR_IO;\n" "" "72")
-        (vec "write_longs(env, out_range, vals, 2) ? ADM_ERR_IO : had_loss;"
-             "write_longs(env, out_range, vals, 2) ? ADM_OK : had_loss;" "123")
+        (vec "write_region(env, out_range, -2, io + 1) ? ADM_ERR_IO : lost;"
+             "write_region(env, out_range, -2, io + 1) ? ADM_OK : lost;" "123")
         (vec "(jbyte *)k->key[i])" "(jbyte *)k->key[i ^ (i >> 1)])" "82")
         (vec "GetByteArrayRegion(env, ka->arr[i], 0, ADM_SEAL"
              "GetByteArrayRegion(env, ka->arr[i & 1], 0, ADM_SEAL" "82")
@@ -1839,19 +1846,18 @@
              "require_writable | 1, mmap_override, open_verify, seg_format, io)" "47")
         (vec "require_writable, mmap_override, open_verify, seg_format, io)"
              "require_writable & 0, mmap_override, open_verify, seg_format, io)" "6")
-        (vec "ADM_JNI_OPEN_PLAIN, 0, 0, 0," "ADM_JNI_OPEN_OPTS, 0, 0, 0," "69")
-        (vec "ADM_JNI_OPEN_OPTS, mmap_override, open_verify,\n                          seg_format,"
-             "ADM_JNI_OPEN_OPTS, mmap_override, seg_format,\n                          open_verify," "64")
+        (vec "ADM_OPEN(nativeDbOpen, PLAIN," "ADM_OPEN(nativeDbOpen, OPTS," "69")
+        (vec "nativeOpenWithOpts2, OPTS, mm, verify, fmt," "nativeOpenWithOpts2, OPTS, mm, fmt, verify," "64")
         (vec "c.name, opts.require_writable, &c.keys.cfg" "c.name, opts.mmap_override + 1, &c.keys.cfg" "47")
         (vec "rc == ADM_OK && mode == ADM_JNI_OPEN_SEALED" "rc == ADM_OK && mode != ADM_JNI_OPEN_SEALED" "6")
-        (vec "c->name, x, y, RESP(c)" "c->name, y, x, RESP(c)" "58")
-        (vec "(c)->status + 1, (c)->status + 2" "(c)->status + 2, (c)->status + 1" "54")
+        (vec "c->name, x, y, RESP" "c->name, y, x, RESP" "58")
+        (vec "c->status + 1, c->status + 2" "c->status + 2, c->status + 1" "54")
         (vec "adm_jni_s_bytes_post(rc, ran," "adm_jni_s_bytes_post(rc, 1," "102")
         (vec "bytes_core(kind, &c, (jint)plan[4]," "bytes_core(10, &c, (jint)plan[4]," "5")
         (vec "bytes_core(kind, &c, (jint)plan[4]," "bytes_core(kind, &c, arg," "33")
         (vec "return adm_db_manifest_generation(p->dbh, v);" "return ADM_OK;" "92")
         (vec "            *v = adm_db_mapped_segment_count(p->dbh);\n" "" "43")
-        (vec "    if (dp != 0) adm_db_request" "    if (dp == 0) adm_db_request" "45")
+        (vec "ADM_JNI_CANCEL && r != 0" "ADM_JNI_CANCEL && r == 0" "45")
         (vec "(int32_t)plan[1]);" "(int32_t)plan[2]);" "33")
         (vec "(jsize)plan[3], c.status" "plan[3] ? 1 : 0, c.status" "54")
         (vec "(jsize)io[0], c.status" "io[0] == 1 ? 0 : (jsize)io[0], c.status" "52")
@@ -1863,8 +1869,8 @@
 ;; Wave 14E shell-create rollback mutants: a published handle after a failed status write, or a leaked core shell or
 ;; table slot.
 (def- shell-rollback-mutants () -> (list (vec str))
-  (list (vec "if (write_ints(env, out_status, jarray_len(env, out_status) > 0, &rc)) return handle;"
-             "write_ints(env, out_status, jarray_len(env, out_status) > 0, &rc);\n    return handle;" "117")
+  (list (vec "if (write_region(env, out_status, jarray_len(env, out_status) > 0, &rc)) return handle;"
+             "write_region(env, out_status, jarray_len(env, out_status) > 0, &rc);\n    return handle;" "117")
         (vec "    if (handle != 0) (void)destroy_shell(handle);" "" "118")
         (vec "(void)destroy_shell(handle);" "(void)adm_shell_destroy(shell);" "119")
         (vec "(void)destroy_shell(handle);" "(void)locked_op(ADM_JNI_SH_DESTROY, handle, 0, &(int64_t){ 0 });"

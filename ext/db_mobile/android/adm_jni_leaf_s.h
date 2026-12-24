@@ -15,8 +15,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_slot_op(uint8_t *st_base, int64_t st_len, int64_t op, int64_t a0, int64_t a1,
-                                              int64_t *io);
+/* Close-end and poll: io[3] = {lost, from, to}. */
+ADM_JNI_LEAF_HIDDEN
+int64_t adm_jni_s_slot_op(uint8_t *st_base, int64_t st_len, int64_t op, int64_t a0, int64_t a1, int64_t *io);
 ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_valid_jstr(const uint8_t *s_base, int64_t s_len, int64_t mode);
 ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_check_args(int64_t mode, int64_t a, int64_t b, int64_t c);
 ADM_JNI_LEAF_HIDDEN
@@ -29,7 +30,9 @@ ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_seal_plan(uint64_t *k, int64_t k_len, int6
                                                 int64_t min_gen);
 ADM_JNI_LEAF_HIDDEN
 int64_t adm_jni_s_call_pre(int64_t kind, int64_t has_env, int64_t out_len, int64_t arg, int64_t *io);
-ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_call_post(int64_t kind, int64_t rc, int64_t v, int64_t *io);
+/* Region: +1 int, -1 long, 0 skip. */
+ADM_JNI_LEAF_HIDDEN
+int64_t adm_jni_s_call_post(int64_t kind, int64_t rc, int64_t v, int64_t *io);
 #ifdef __cplusplus
 }
 #endif
