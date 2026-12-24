@@ -256,9 +256,13 @@
         (bind (pk _end _err) (scan-strict-pre rw pre-off (len rw))
           (mk-semver-ex ma mi pa (if (fx= pk -1) (fx- -2 pre-off) pk) rw)))))
 
-  ;; Validates dot-separated build identifiers in s[i..n) with zero allocations, returning (values end err).
+  ;; Tight 3-register [0-9A-Za-z-]+ scanner for build metadata (no all-digits tracking needed).
+  (def- scan-build-ident ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte (ident-lut-str) (byte s i)) 48)) i (scan-build-ident s (fx+ i 1) n)))
+
+  ;; Validates dot-separated build identifiers in s[i..n) directly in one tight loop (zero all-d tracking, zero MV return!).
   (def- check-build-ids ((s str) (i i64) (n i64)) -> (values i64 str)
-    (bind (j _all-d) (scan-ident s i n t)
+    (let ((j (scan-build-ident s i n)))
       (cond
         ((fx= j i) (values i "semver: empty build identifier"))
         ((and (fx< j n) (fx= (byte s j) 46)) (check-build-ids s (fx+ j 1) n))
@@ -274,31 +278,37 @@
         ((and (fx< j n) (fx= (byte s j) 46)) (check-pre-ids s (fx+ j 1) n))
         (t (values j "")))))
 
-  ;; Fused single-pass pre-release identifier scanner: scans [0-9A-Za-z-]+ while simultaneously accumulating
-  ;; 6-bit alnum8 key (acc, sh starting at 53) and decimal value (num, valid when all-d=t and len<=6).
-  (def- scan-pack-id ((s str) (i i64) (n i64) (sh i64) (acc i64) (num i64) (all-d bool))
+  ;; 6-register (zero stack spill!) fused single-pass pre-release identifier scanner: packs (sh << 1) | all-d in shd.
+  (def- scan-pack-id ((s str) (i i64) (n i64) (shd i64) (acc i64) (num i64))
     -> (values i64 i64 i64 bool)
     (if (fx>= i n)
-      (values i acc num all-d)
+      (values i acc num (not (fx= (fxand shd 1) 0)))
       (let ((r (fx- (byte (ident-lut-str) (byte s i)) 48)))
         (if (fx= r 0)
-          (values i acc num all-d)
-          (let ((acc1 (if (fx>= sh 11) (fxor acc (fxshl r sh)) acc))
-                (is-d (and (fx>= r 2) (fx<= r 11))))
-            (scan-pack-id s (fx+ i 1) n (fx- sh 6) acc1
-                          (if (and all-d is-d (fx< num 1000000)) (fx+ (fx* num 10) (fx- r 2)) num)
-                          (and all-d is-d)))))))
+          (values i acc num (not (fx= (fxand shd 1) 0)))
+          (let* ((sh (fxshr shd 1))
+                 (all-d (fxand shd 1))
+                 (acc1 (if (fx>= sh 11) (fxor acc (fxshl r sh)) acc))
+                 (is-d (and (fx>= r 2) (fx<= r 11)))
+                 (ad1 (if (and (fx= all-d 1) is-d) 1 0)))
+            (scan-pack-id s (fx+ i 1) n (fxor (fxshl (fx- sh 6) 1) ad1) acc1
+                          (if (and (fx= ad1 1) (fx< num 1000000)) (fx+ (fx* num 10) (fx- r 2)) num)))))))
 
   ;; Parses optional +build (zero-alloc validation, cached in raw=s) and checks EOF after major.minor.patch[-pre].
   (def- finish-strict-build ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64) (pk i64)) -> (r/Result SemVer str)
     (cond
-      ((fx= i n) (r/Ok (mk-semver-ex ma mi pa pk s)))
+      ((fx= i n)
+       (if (fx< (fxor ma (fxor mi pa)) 524288)
+         (r/Ok (make-semver (fxor (fxshl ma 39) (fxor (fxshl mi 20) (fxor (fxshl pa 1) (if (fx= pk -1) 1 0)))) pk s))
+         (r/Ok (make-semver -1 pk s))))
       ((fx= (byte s i) 43)
        (bind (i2 err) (check-build-ids s (fx+ i 1) n)
          (cond
            ((fx> (len err) 0) (r/Err err))
            ((fx< i2 n) (r/Err (cat "semver: unexpected character at offset " (str i2))))
-           (t (r/Ok (mk-semver-ex ma mi pa pk s))))))
+           ((fx< (fxor ma (fxor mi pa)) 524288)
+            (r/Ok (make-semver (fxor (fxshl ma 39) (fxor (fxshl mi 20) (fxor (fxshl pa 1) (if (fx= pk -1) 1 0)))) pk s)))
+           (t (r/Ok (make-semver -1 pk s))))))
       (t (r/Err (cat "semver: unexpected character at offset " (str i))))))
 
   ;; Validates remaining dot-separated pre-release idents in s[i..n) and returns (values -(i1+2) end err).
@@ -307,7 +317,7 @@
 
   ;; Scans 2nd and optional 3rd numeric pre-release identifiers after a numeric 1st id v1 <= 524287 (fused 1-pass scan).
   (def- scan-strict-pre-num ((s str) (i1 i64) (i2 i64) (n i64) (base i64)) -> (values i64 i64 str)
-    (bind (j2 _a2 v2 all-d2) (scan-pack-id s i2 n 0 0 0 t)
+    (bind (j2 _a2 v2 all-d2) (scan-pack-id s i2 n 1 0 0)
       (let ((l2 (fx- j2 i2)) (dot2 (and (fx< j2 n) (fx= (byte s j2) 46))))
         (cond
           ((fx= l2 0) (values -1 i2 "semver: empty pre-release identifier"))
@@ -318,7 +328,7 @@
              ((fx> v2 524287) (if dot2 (finish-raw-pre s i1 (fx+ j2 1) n) (values (fx- -2 i1) j2 "")))
              ((not dot2) (values (fxor base (fxshl (fx+ v2 1) 20)) j2 ""))
              (t (let ((i3 (fx+ j2 1)))
-                  (bind (j3 _a3 v3 all-d3) (scan-pack-id s i3 n 0 0 0 t)
+                  (bind (j3 _a3 v3 all-d3) (scan-pack-id s i3 n 1 0 0)
                     (let ((l3 (fx- j3 i3)) (dot3 (and (fx< j3 n) (fx= (byte s j3) 46))))
                       (cond
                         ((fx= l3 0) (values -1 i3 "semver: empty pre-release identifier"))
@@ -333,9 +343,9 @@
           (dot2 (finish-raw-pre s i1 (fx+ j2 1) n))
           (t (values (fx- -2 i1) j2 ""))))))
 
-  ;; Scans and validates strict -pre starting at i1 (after '-') in one fused pass via 256-byte LUT (zero double scan!).
+  ;; Scans and validates strict -pre starting at i1 (after '-') in one fused pass via 256-byte LUT + inline 1..2-digit 2nd id!
   (def- scan-strict-pre ((s str) (i1 i64) (n i64)) -> (values i64 i64 str)
-    (bind (j1 pk1 v1 all-d1) (scan-pack-id s i1 n 53 576460752303423488 0 t)
+    (bind (j1 pk1 v1 all-d1) (scan-pack-id s i1 n 107 576460752303423488 0)
       (let ((l1 (fx- j1 i1))
             (dot1 (and (fx< j1 n) (fx= (byte s j1) 46))))
         (cond
@@ -349,18 +359,27 @@
              (t (scan-strict-pre-num s i1 (fx+ j1 1) n (fxshl v1 40)))))
           ((and (not all-d1) (fx<= l1 8) (not dot1)) (values pk1 j1 ""))
           ((and (not all-d1) (fx<= l1 8) dot1)
-           (let ((i2 (fx+ j1 1)))
-             (bind (j2 _a2 v2 all-d2) (scan-pack-id s i2 n 0 0 0 t)
-               (let ((l2 (fx- j2 i2))
-                     (dot2 (and (fx< j2 n) (fx= (byte s j2) 46))))
-                 (cond
-                   ((fx= l2 0) (values -1 i2 "semver: empty pre-release identifier"))
-                   ((and all-d2 (fx> l2 1) (fx= (byte s i2) 48))
-                    (values -1 i2 "semver: leading zero in numeric pre-release identifier"))
-                   ((and all-d2 (fx<= l2 4) (not dot2))
-                    (values (if (fx<= v2 1022) (fxor pk1 (fx+ v2 1)) (fx- -2 i1)) j2 ""))
-                   (dot2 (finish-raw-pre s i1 (fx+ j2 1) n))
-                   (t (values (fx- -2 i1) j2 "")))))))
+           (let* ((i2 (fx+ j1 1))
+                  (d0 (if (fx< i2 n) (fx- (byte s i2) 48) -1))
+                  (k1 (fx+ i2 1)))
+             (cond
+               ((and (fx<= (fxand d0 255) 9) (or (fx= k1 n) (fx= (byte s k1) 43)))
+                (values (fxor pk1 (fx+ d0 1)) k1 ""))
+               ((and (fx>= d0 1) (fx<= d0 9) (fx< k1 n)
+                     (let ((d1 (fx- (byte s k1) 48)) (k2 (fx+ i2 2)))
+                       (and (fx<= (fxand d1 255) 9) (or (fx= k2 n) (fx= (byte s k2) 43)))))
+                (values (fxor pk1 (fx+ (fx+ (fx* d0 10) (fx- (byte s k1) 48)) 1)) (fx+ i2 2) ""))
+               (t (bind (j2 _a2 v2 all-d2) (scan-pack-id s i2 n 1 0 0)
+                    (let ((l2 (fx- j2 i2))
+                          (dot2 (and (fx< j2 n) (fx= (byte s j2) 46))))
+                      (cond
+                        ((fx= l2 0) (values -1 i2 "semver: empty pre-release identifier"))
+                        ((and all-d2 (fx> l2 1) (fx= (byte s i2) 48))
+                         (values -1 i2 "semver: leading zero in numeric pre-release identifier"))
+                        ((and all-d2 (fx<= l2 4) (not dot2))
+                         (values (if (fx<= v2 1022) (fxor pk1 (fx+ v2 1)) (fx- -2 i1)) j2 ""))
+                        (dot2 (finish-raw-pre s i1 (fx+ j2 1) n))
+                        (t (values (fx- -2 i1) j2 "")))))))))
           (dot1 (finish-raw-pre s i1 (fx+ j1 1) n))
           (t (values (fx- -2 i1) j1 ""))))))
 
@@ -390,43 +409,45 @@
           ((fx> acc 112589990684262) -1)
           (t (scan-fast-digits s (fx+ i 1) n (fx+ (fx* acc 10) d)))))))
 
-  ;; Fast single-value component scan for valid 0..2^50-1 numbers (len <= 256); inline 1-digit & 2-digit fast paths.
+  ;; Fast single-value component scan for valid 0..2^50-1 numbers (len <= 256); single-branch digit test + 1/2-digit fast path.
   (def- scan-fast-comp ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       -1
       (let ((d0 (fx- (byte s i) 48)))
         (cond
-          ((or (fx< d0 0) (fx> d0 9)) -1)
-          ((fx= d0 0) (if (and (fx< (fx+ i 1) n) (digit? (byte s (fx+ i 1)))) -1 (fx+ i 1)))
+          ((fx> (fxand d0 255) 9) -1)
+          ((fx= d0 0) (if (and (fx< (fx+ i 1) n) (fx<= (fxand (fx- (byte s (fx+ i 1)) 48) 255) 9)) -1 (fx+ i 1)))
           (t (let ((i1 (fx+ i 1)))
                (if (fx>= i1 n)
                  (fxor (fxshl d0 9) i1)
                  (let ((d1 (fx- (byte s i1) 48)))
-                   (if (or (fx< d1 0) (fx> d1 9))
+                   (if (fx> (fxand d1 255) 9)
                      (fxor (fxshl d0 9) i1)
                      (let ((i2 (fx+ i 2)) (v1 (fx+ (fx* d0 10) d1)))
-                       (if (or (fx>= i2 n) (not (digit? (byte s i2))))
+                       (if (or (fx>= i2 n) (fx> (fxand (fx- (byte s i2) 48) 255) 9))
                          (fxor (fxshl v1 9) i2)
                          (scan-fast-digits s i2 n v1))))))))))))
 
   ;; Reads one strict component at offset i for the cold error/61-bit path of semver-parse.
   (def- parse-slow-from ((s str) (i i64) (n i64) (k i64) (ma i64) (mi i64)) -> (r/Result SemVer str)
-    (if (and (fx< i n) (wild-byte? (byte s i)))
-      (r/Err "semver: wildcard not allowed in a version")
-      (bind (v j err) (scan-num-v s i n (cond ((fx= k 0) "major") ((fx= k 1) "minor") (t "patch")))
-        (cond
-          ((fx> (len err) 0) (r/Err err))
-          ((fx= k 2) (finish-strict-ver s j n ma mi v))
-          ((or (fx>= j n) (not (fx= (byte s j) 46))) (r/Err "semver: expected major.minor.patch"))
-          (t (parse-slow-from s (fx+ j 1) n (fx+ k 1) (if (fx= k 0) v ma) (if (fx= k 1) v mi)))))))
+    (cond
+      ((and (fx= k 0) (fx< i n) (let ((b0 (byte s i))) (or (fx= b0 118) (fx= b0 86))))
+       (r/Err "semver: leading v is not allowed"))
+      ((and (fx< i n) (wild-byte? (byte s i)))
+       (r/Err "semver: wildcard not allowed in a version"))
+      (t (bind (v j err) (scan-num-v s i n (cond ((fx= k 0) "major") ((fx= k 1) "minor") (t "patch")))
+           (cond
+             ((fx> (len err) 0) (r/Err err))
+             ((fx= k 2) (finish-strict-ver s j n ma mi v))
+             ((or (fx>= j n) (not (fx= (byte s j) 46))) (r/Err "semver: expected major.minor.patch"))
+             (t (parse-slow-from s (fx+ j 1) n (fx+ k 1) (if (fx= k 0) v ma) (if (fx= k 1) v mi))))))))
 
-  ;; Parses one strict SemVer 2.0.0 version (no leading v, no surrounding space) with zero closures on the fast path.
+  ;; Parses one strict SemVer 2.0.0 version (no leading v, no surrounding space) with inline packed SemVer construction.
   (def semver-parse ((s str)) -> (r/Result SemVer str)
     (let ((n (len s)))
       (cond
         ((fx= n 0) (r/Err "semver: empty version"))
         ((fx> n (max-version-len)) (r/Err "semver: version longer than 256 bytes"))
-        ((let ((b0 (byte s 0))) (or (fx= b0 118) (fx= b0 86))) (r/Err "semver: leading v is not allowed"))
         (t (let ((r1 (scan-fast-comp s 0 n)))
              (if (fx< r1 0)
                (parse-slow-from s 0 n 0 0 0)
@@ -445,7 +466,9 @@
                                (let ((i3 (fxand r3 511))
                                      (ma (fxshr r1 9)) (mi (fxshr r2 9)) (pa (fxshr r3 9)))
                                  (if (fx= i3 n)
-                                   (r/Ok (mk-semver-ex ma mi pa -1 s))
+                                   (if (fx< (fxor ma (fxor mi pa)) 524288)
+                                     (r/Ok (make-semver (fxor (fxshl ma 39) (fxor (fxshl mi 20) (fxor (fxshl pa 1) 1))) -1 s))
+                                     (r/Ok (make-semver -1 -1 s)))
                                    (finish-strict-ver s i3 n ma mi pa)))))))))))))))))
 
   ;; True for valid SemVer 2.0.0 text.
