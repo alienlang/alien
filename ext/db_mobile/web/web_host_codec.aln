@@ -321,7 +321,8 @@
                  (t nil)))
           1 0))))
 
-  ;; Encode a raw name directly after checking the whole input and output, leaving out untouched on failure.
+  ;; Encode a prevalidated name forward. Op 6 supplies disjoint input and output spans; an expanding
+  ;; escape can overwrite unread input if another caller aliases them. Validation failure leaves out untouched.
   (def web-encode-name ((ptr int) (n i64) (out int) (cap i64)) -> i64 !ffi
     (let ((size (raw-name-len ptr n)))
       (if (or (fx< size 0) (fx> size cap) (ffi-ptr-null? out)) -1 (encode-name-loop ptr 0 n out 0))))

@@ -68,7 +68,7 @@
                              (sh/path-join root "ext/db_mobile/web/dist")
                              raw-out)))
              (sh/mkdir-p out-dir)
-             (let ((rc (build-one-wasm root out-dir "ext/db_mobile/web/web_host_wasm.aln" "web_codec.wasm" "2" "-Os")))
+             (let ((rc (build-one-wasm root out-dir "ext/db_mobile/web/web_host_wasm.aln" "web_codec.wasm" "17" "-Os")))
                (if (fx= rc 0)
                  (build-all-profiles root out-dir (list "local" "core" "search" "full" "seal"))
                  rc)))))))))

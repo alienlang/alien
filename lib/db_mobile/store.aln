@@ -188,12 +188,12 @@
           nil))))
 
   ;; True iff s is a valid boot identifier (1..128 bytes of [A-Za-z0-9._:-], excluding "."/".." and reserved "unknown"
-  ;; in any ASCII case, which a case-insensitive filesystem would alias with the `.intent-failed-unknown` sentinel).
+  ;; in any ASCII case). Two overlapping words, ORed with ASCII spaces, check "unkn" and "nown" without allocation.
   (def boot-id-valid-p ((s str)) -> bool
     (let ((n (len s)))
-      (and (fx>= n 1) (fx<= n (STORE-MAX-BOOT-BYTES))
-           (not (equal s ".")) (not (equal s "..")) (not (equal (string-downcase s) "unknown"))
-           (boot-id-loop s 0 n))))
+      (and (fx>= n 1) (fx<= n (STORE-MAX-BOOT-BYTES)) (not (equal s ".")) (not (equal s "..")) (boot-id-loop s 0 n)
+           (not (and (fx= n 7) (fx= (fxor (bytes-u32-at s 0) 538976288) 1852534389)
+                     (fx= (fxor (bytes-u32-at s 3) 538976288) 1853321070))))))
 
   ;; Compare 19-digit decimal string s[off..off+19) against DB-U60-MAX ("1152921504606846975").
   (def- dec19-le-u60-p ((s str) (off i64) (idx i64)) -> bool

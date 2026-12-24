@@ -1,5 +1,5 @@
 /**
- * Wasm32 FFI bridges for AlienDB Mobile. Direct callers must initialize the ABI 14 `web_codec.wasm`
+ * Wasm32 FFI bridges for AlienDB Mobile. Direct callers must initialize the ABI 15 `web_codec.wasm`
  * with `initWebCodec(...)` from `admp_codec.mjs` before using either bridge outside the SDK.
  */
 import * as C from './admp_codec.mjs';
@@ -19,16 +19,13 @@ export function profileLevelFromName(p) {
 const sealU60 = (v) => {
   try { return C.assertU60(BigInt(v ?? 0n)); } catch { throw dbErr('bad-argument', 'seal u60'); }
 };
-const ta = Object.getPrototypeOf(Uint8Array.prototype), intrinsic = (k) => Object.getOwnPropertyDescriptor(ta, k).get;
-const tagOf = intrinsic(Symbol.toStringTag), taLen = intrinsic('byteLength');
-const bufOf = intrinsic('buffer'), offOf = intrinsic('byteOffset'), U8 = Uint8Array, { apply } = Reflect;
+const { tagOf, lenOf: taLen, sub8 } = C.toOwnedBytes.intrinsics, { apply } = Reflect;
 const u8 = (b) => (tagOf.call(b) === 'Uint8Array' ? b : null);
 // Null view: non-binary, detached or shrunk. set() reads slots, so live Uint8Arrays need none.
 const byteView = (b) => { try { return toView(b); } catch { return null; } };
 const src = (b) => (u8(b) && taLen.call(b) ? b : byteView(b));
 const salt = (s) => byteView(u8(s));
-// Not subarray(): it and its species are overridable.
-const head4 = (v) => (v && taLen.call(v) > 4 ? new U8(bufOf.call(v), offOf.call(v), 4) : v);
+const head4 = (v) => v && sub8(v, 0, 4);
 function spanLen(b, max = SEAL_MAX_BUF, min = 0, code = 'bad-argument') {
   const v = src(b), n = v ? taLen.call(v) : -1;
   return C.need(n < min || n > max ? null : n, n > max && max === SEAL_MAX_BUF ? 'capacity-exceeded' : code, 'span');
@@ -187,7 +184,7 @@ export class WasmSealBridge {
       dirty = n;
       const out = new Uint8Array(this._exports.memory.buffer, this._outPtr, n);
       if (!decode) return new Uint8Array(out);
-      // Op 52 checks the record before decoding. Only bad wire poisons the bridge.
+      // Ops 81 and 112 check the record before decoding. Only bad wire poisons the bridge.
       let res;
       try { res = C.wcCtl(decode, [out]); }
       catch (e) { if (!(e instanceof TypeError || e?.code === 'protocol-error')) throw e; }
@@ -219,8 +216,11 @@ export class WasmSealBridge {
   sealManifest(kr, slot, ms24, ls) {
     const n = Array.isArray(ls) ? ls.length : -1; // One read; no numeric setter.
     if (!Number.isInteger(n) || n < 0 || n > 16) throw dbErr('bad-argument', 'seal logs');
-    let xs = [salt(ms24), n]; // Holes fail the op 40 arity check.
-    for (let i = 0; i < n; i++) if (i in ls) xs = xs.concat([ls[i]].flatMap((l) => [l.seq, salt(l.salt)]));
+    let xs = [salt(ms24), n]; // Check each field at the point of use: a seq getter may delete salt.
+    for (let i = 0; i < n; i++) {
+      const l = Object.hasOwn(ls, i) && ls[i];
+      if (l && Object.hasOwn(l, 'seq')) xs = xs.concat([l.seq, Object.hasOwn(l, 'salt') && salt(l.salt)]);
+    }
     return this._packS('manifest_seal', [kr], slot, 65536, [40, xs], r => r === 65536n);
   }
   selectAndOpenManifest(kr, minGen, slot0, slot1) {
@@ -252,7 +252,7 @@ export class WasmSealBridge {
       [50, [seq, salt(s24), fL, cL, rL, end, eR ? 1 : 0, mF]]); // Negative: unbounded.
   }
   checkHigherUnlistedLog(kr, seq, raw) {
-    return this._packS('log_unseal', [kr], raw, 64, [49, [seq]], r => r === 36n);
+    return this._packS('log_unseal', [kr], raw, 64, [50, [seq]], r => r === 36n);
   }
   sealSync(kr, dir, s24, admc) {
     spanLen(s24, 24, 24);

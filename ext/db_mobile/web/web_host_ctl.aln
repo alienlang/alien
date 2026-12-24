@@ -2,7 +2,7 @@
 ;;; Reads raw Mv argument lists in-place from linear memory (zero GC copy for 64 KiB ADMN slots),
 ;;; dispatches probe/codec/OPFS/policy/planner/protocol/stats/seal ops, and encodes Mv or MvRec responses into out.
 (module web_host_ctl
-  (export web-ctl web-ctl-i)
+  (export web-ctl web-ctl-i web-ctl-wasm)
   (import web_host_codec :as wc)
   (import web_host_state :as ws)
   (import web_host_rpc :as wr)
@@ -35,9 +35,17 @@
       off
       (mv-skip-n ptr end (mv-skip ptr end off d) (fx- rem 1) d)))
 
-  ;; Skip one Mv value at ptr[off..end) with bounded recursion depth <= 16; returns next offset or -1.
+  ;; Reply record keys are short nonempty MvStrs. Exclude the prototype mutator before object construction.
+  (def- skip-fields ((ptr int) (end i64) (off i64) (rem i64) (d i64)) -> i64 !ffi
+    (if (or (fx< off 0) (fx= rem 0)) off
+      (let* ((k (wire-word ptr end off 5)) (s (fx+ off 5)) (p (fx+ s k)))
+        (if (or (fx< k 1) (fx> k 32) (fx> p end)
+                (and (fx= k 9) (ffi-span-eq ptr s "__proto__"))) -1
+          (skip-fields ptr end (mv-skip ptr end p d) (fx- rem 1) d)))))
+
+  ;; Low five bits count nesting. Bit 5 admits MvRec and MvU32 only on the control reply path.
   (def- mv-skip ((ptr int) (end i64) (off i64) (d i64)) -> i64 !ffi
-    (if (or (fx< off 0) (fx>= off end) (fx> d 16))
+    (if (or (fx< off 0) (fx>= off end) (fx> (fxand d 31) 16))
       -1
       (let ((tag (read-u8 ptr off)) (p (fx+ off 1)))
         (cond
@@ -46,10 +54,11 @@
           ((fx<= tag 6)
            (if (fx> (fx+ p 4) end) -1
              (let ((n (read-u32 ptr p))) (if (fx<= n (fx- end (fx+ p 4))) (fx+ (fx+ p 4) n) -1))))
-          ((fx= tag 7)
-           (if (or (fx>= d 16) (fx> (fx+ p 4) end))
-             -1
-             (mv-skip-n ptr end (fx+ p 4) (read-u32 ptr p) (fx+ d 1))))
+          ((fx> (fx+ p 4) end) -1)
+          ((and (fx>= d 32) (fx= tag 9)) (fx+ p 4))
+          ((fx= (fxand d 31) 16) -1)
+          ((fx= tag 7) (mv-skip-n ptr end (fx+ p 4) (read-u32 ptr p) (fx+ d 1)))
+          ((and (fx>= d 32) (fx= tag 8)) (skip-fields ptr end (fx+ p 4) (read-u32 ptr p) (fx+ d 1)))
           (t -1)))))
 
   ;; Return byte offset of element idx inside MvList at ptr[list-off..end), or -1 if OOB/truncated.
@@ -620,8 +629,20 @@
                     (p (kv-num out cap p (K "plen") (read-u32 sc 4))))
                (kv-i64 out cap p (K "flsn") (read-u64 sc 8)))))))))
 
-  ;; Legacy op 0 still reports the actual version so pre-14 hosts fail closed.
-  (defmacro ctl-abi () 14)
+  ;; Op 3 takes exactly [hasNext, curEnd, nextFirst, durableFrontier]. Validate before touching the output.
+  (def- seal-window ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
+    (if (or (not (fx= n 33)) (fx< cap 57) (not (fx= (wire-word in n 0 7) 4))) -1
+      (let ((more (mv-bool in n 5 -1)) (end (mv-int in n 6 -1))
+            (next (mv-int in n 15 -1)) (dur (mv-int in n 24 -1)))
+        (if (or (fx< more 0) (fx< end 0) (fx< next 0) (fx< dur 0)) -1
+          (progn
+            (ws/web-plan-seal-log-window more end next dur sc 24)
+            (let* ((p (kv-i64 out cap (mw-rec out cap 0 3) (K "reqLsn") (read-u64 sc 0)))
+                   (p (kv-i64 out cap p (K "endLsn") (read-i64 sc 8))))
+              (kv-bool out cap p (K "endRec") (fx= (read-u32 sc 16) 1))))))))
+
+  ;; Legacy op 0 still reports the actual version so old hosts fail closed.
+  (defmacro ctl-abi () 15)
 
   ;; Dispatch ops 0..10 (ABI probe, strings, enums, scalar queries, ADML frame check).
   (def- ctl-lo ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
@@ -634,14 +655,7 @@
        (let ((o1 (mv-at in n 0 1)))
          (mw-i64 out cap 0 (ws/web-plan-editions (mv-bool in n (mv-at in n 0 0) 0)
                                                  (mv-sp-ptr in n o1) (mv-sp-len in n o1)))))
-      ((fx= op 3)
-       (if (not (fx= (ws/web-plan-seal-log-window (mv-bool in n (mv-at in n 0 0) 0)
-                                                  (arg-int in n 1 0) (arg-int in n 2 0)
-                                                  (arg-int in n 3 0) sc 20) 0))
-         (mw-null out cap 0)
-         (let* ((p (kv-i64 out cap (mw-rec out cap 0 3) (K "reqLsn") (read-u64 sc 0)))
-                (p (kv-i64 out cap p (K "endLsn") (read-i64 sc 8))))
-           (kv-bool out cap p (K "endRec") (fx= (read-u32 sc 16) 1)))))
+      ((fx= op 3) (seal-window in n sc out cap))
       ((fx= op 4)
        (let ((o1 (mv-at in n 0 1)))
          (mw-i64 out cap 0 (wr/web-rpc-enum (arg-int in n 0 -1)
@@ -1036,7 +1050,7 @@
              (p (kv-i64 out cap p (K "firstLsn") (ffi-read-i64-fx in 18))))
         (kv-span out cap p (K "salt") 6 (ptr-at in 26) 24))))
 
-  ;; Op 49: the unlisted-log probe uses mode 2, a nonzero dummy salt and first LSN 1, never a replay range.
+  ;; One-argument op 50: probe an unlisted log with mode 2, a nonzero dummy salt and no replay range.
   (def- probe-prefix ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (let ((seq (arg-int in n 0 -1)))
       (if (or (fx< seq 0) (not (fx= n 14)) (not (fx= (read-u32 in 1) 1))) -1
@@ -1076,12 +1090,12 @@
                 (wc/copy-b! sc dst in (fx+ cur 5) 0 l)
                 (seal-fields in n (fx+ (fx+ cur 5) l) fmt (fx+ i 1) cnt sc (fx+ dst l)))))))))
 
-  ;; Ops 40..43,45..47,50: manifest seal/select, segment seal/open, frame seal, WAL replay and sync seal.
+  ;; Ops 40..43,45,47,50: manifest seal/select, segment seal/open, frame seal, sync seal and WAL replay.
   ;; Check exact arity (manifest count follows 5 list + 5 span + 24 salt bytes) before publishing any output.
   (def- seal-prefix ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (let* ((fmt (cond ((fx= op 40) "SIQSQSQSQSQSQSQSQSQSQSQSQSQSQSQSQS") ((fx= op 41) "LL")
                       ((fx= op 42) "SIN") ((fx= op 43) "N") ((fx= op 45) "QSQQI")
-                      ((fx= op 46) "QSQQQQMI") ((fx= op 50) "QSQQQEMI") (t "S")))
+                      ((fx= op 50) "QSQQQEMI") (t "S")))
            (cnt (if (list-ge-p in n 0 1) (read-u32 in 1) 0)))
       (if (or (fx= cnt 0) (fx> cnt (len fmt))
               (not (fx= cnt (if (fx= op 40) (fx+ 2 (fx* 2 (mv-f64-int in n 34 nil -1))) (len fmt)))))
@@ -1133,20 +1147,17 @@
              (41 (fx= l 8))
              (42 (and (fx>= l 32) (fx<= l 96) (fx= l (fx+ 32 (read-u32 in 33)))))
              (43 (and (fx<= l 68) (fx= l (fx+ 4 (read-u32 in 5)))))
-             (45 (fx= l 52)) ((46 49 50) (fx= l 72)) (47 (fx= l 24)) (else nil)))))
+             (45 (fx= l 52)) (50 (fx= l 72)) (47 (fx= l 24)) (else nil)))))
 
-  ;; Seal replies are checked raw before decoding, so inherited properties and duplicate keys cannot supply fields.
-  (def- seal-reply-p ((in int) (n i64) (op i64)) -> bool !ffi
-    (case op
-      (17 (selection-p in n))
-      (48 (and (fx= (wire-word in n 0 8) 3)
-               (let* ((p (seal-field in n 5 (K "logSeq") 0)) (p (seal-field in n p (K "firstLsn") 0)))
-                 (fx= (seal-field in n p (K "salt") 24) n))))
-      (else (prefix-p in n op))))
+  ;; Match every WAL header field in order. Neither inherited properties nor duplicate keys can supply fields.
+  (def- header-reply-p ((in int) (n i64)) -> bool !ffi
+    (and (fx= (wire-word in n 0 8) 3)
+         (let* ((p (seal-field in n 5 (K "logSeq") 0)) (p (seal-field in n p (K "firstLsn") 0)))
+           (fx= (seal-field in n p (K "salt") 24) n))))
 
   ;; These seal requests yield a validated MvBytes prefix that JS may copy into a borrowed destination.
   (def- seal-prefix-op-p ((op i64)) -> bool
-    (and (fx>= op 40) (fx<= op 50) (not (or (fx= op 44) (fx= op 48)))))
+    (case op ((40 41 42 43 45 47 50) t) (else nil)))
 
   ;; Issue an optional larger reply allocation for the four variable-size control encoders.
   (def- ctl-io-plan ((op i64) (n i64)) -> i64
@@ -1166,26 +1177,24 @@
   (def- open-reply-p ((in int) (n i64) (req int) (q i64)) -> bool !ffi
     (and (fx= n 9) (mv-int-p in n 0) (fx= (wc/canon-i61-val in 1) (open-seg-read req q))))
 
-  ;; Op + 64 validates a returned record against its request. Positive denotes a prefix length plus one.
+  ;; Op + 64 checks one complete reply tree. Specific checks also enforce request/field invariants.
+  ;; A positive result denotes a prefix length plus one.
   ;; Preserve a distinct open-read mismatch so the worker reports database-corrupt without retiring the codec.
   (def- ctl-reply ((op i64) (in int) (n i64) (req int) (q i64)) -> i64 !ffi
     (cond
       ((fx= op 38) (if (open-reply-p in n req q) 0 -2))
-      ((fx= op 20)
-       (if (or (not (fx= (wire-word req q 0 7) 9)) (check-plan-reply in n req q)) 0 -1))
-      ((or (fx= op 17) (fx= op 48)) (if (seal-reply-p in n op) 0 -1))
+      ((and (fx= op 20) (fx= (wire-word req q 0 7) 9)) (if (check-plan-reply in n req q) 0 -1))
+      ((fx= op 17) (if (selection-p in n) 0 -1))
+      ((fx= op 48) (if (header-reply-p in n) 0 -1))
       ((seal-prefix-op-p op) (if (prefix-p in n op) (fx- n 4) -1))
-      (t 0)))
+      (t (if (fx= (mv-skip in n 0 32) n) 0 -1))))
 
-  ;; Scratch prefix bytes op may write (op 20 wipes its own variable-size plan); web-ctl zeroizes it on every return.
+  ;; Scratch prefix bytes op may write (op 20 wipes its own variable-size plan).
   (def- sc-used ((op i64)) -> i64
-    (cond
-      ((fx= op 40) 540)
-      ((or (fx= op 49) (fx= op 50)) 72)
-      ((and (fx> op 40) (fx<= op 47) (not (fx= op 44))) 96)
-      ((fx= op 19) 136320) ((fx= op 12) 832) ((fx= op 39) 20)
-      ((or (fx= op 13) (fx= op 15) (fx= op 16) (fx= op 17)) 32) ((fx= op 3) 24) ((or (fx= op 10) (fx= op 24)) 16)
-      (t 0)))
+    (case op
+      (40 540) (50 72) ((41 42 43 45 47) 96)
+      (19 136320) (12 832) (39 20) ((13 15 16 17) 32) ((10 24) 16) (3 24)
+      (else 0)))
 
   ;; Route op to its dispatcher with scratch sc and output out[0..cap); returns Mv byte length or -1.
   (def- ctl-route ((op i64) (in-ptr int) (in-len i64) (sc int) (out int) (cap i64)) -> i64 !ffi
@@ -1197,13 +1206,13 @@
       ((fx= op 39) (ctl-replay in-ptr in-len sc out cap))
       ((fx= op 44) (shape-stats in-ptr in-len out cap))
       ((fx= op 48) (log-header in-ptr in-len out cap))
-      ((fx= op 49) (probe-prefix in-ptr in-len sc out cap))
-      ((fx<= op 50) (seal-prefix op in-ptr in-len sc out cap))
+      ((and (fx= op 50) (fx= in-len 14)) (probe-prefix in-ptr in-len sc out cap))
+      ((seal-prefix-op-p op) (seal-prefix op in-ptr in-len sc out cap))
       ((fx= op 54) (sync-policy-rec in-ptr in-len out cap))
       (t -1)))
 
   ;; Unified C-ABI control entrypoint: decodes the op's MvList (op 44: the raw stats body, also an MvList) at
-  ;; in-ptr[0..in-len), rejects unknown/retired ops (22, 23, 27..29, 31, 35, 36, 51..53) with -1, uses scratch sc
+  ;; in-ptr[0..in-len), rejects unknown/retired ops (22, 23, 27..29, 31, 35, 36, 46, 49, 51..53) and uses scratch sc
   ;; (spanning at least sc-used(op) bytes; op 20 uses at most its scCap, input arg 3 defaulting to and clamped at
   ;; the host's fixed 196608-byte = 192 KiB scratch, so sc must span min(scCap, 192 KiB) bytes, and stages its
   ;; 12 * count packed editions in out, so cap must exceed them), writes Mv to out, and zeroizes the scratch the op
@@ -1218,4 +1227,15 @@
                  ((fx< cap 16) -1)
                  (t (ctl-route op in-ptr in-len sc out cap)))))
         (ffi-zeroize! sc (sc-used op))
-        r))))
+        r)))
+
+  ;; The shipped codec reserves 17 initial pages for its control buffers. Op 3 never needs a grown span.
+  (def web-ctl-wasm ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
+    (if (and (fx= op 3)
+             (or (not (fixnump in)) (not (fixnump sc)) (not (fixnump out))
+                 (fx< in 4096) (fx> in 1114079) (fx< sc 4096) (fx> sc 1114088)
+                 (fx< out 4096) (fx> out (fx- 1114112 cap)) (fx< cap 57) (not (fx= n 33))
+                 (not (or (fx<= (fx+ in n) sc) (fx<= (fx+ sc 24) in)))
+                 (not (or (fx<= (fx+ in n) out) (fx<= (fx+ out cap) in)))
+                 (not (or (fx<= (fx+ sc 24) out) (fx<= (fx+ out cap) sc))))) -1
+      (web-ctl op in n sc out cap))))
