@@ -18,7 +18,8 @@ AlienOS networking is a capability-enforced, zero-ambient-authority stack spanni
   - [`lib/browser/net_tab.aln`](../lib/browser/net_tab.aln) and [`lib/browser/net_svc.aln`](../lib/browser/net_svc.aln) enforce per-tab origin confinement, strict CORS safelists, and host-authenticated capability slots for `wasm32` browser tabs.
 - **SMP + VirtIO-Net `/dev/kvm` Guests:**
   - Multi-vCPU x86-64 guests ([`examples/alien_os/smp_net_x64/`](../examples/alien_os/smp_net_x64/README.md)) run a virtio-mmio v2 driver with Ethernet, ARP, IPv4, UDP echo, HTTP/1.0, and framed RPC.
-  - The standalone pure [Typed Alien-S](alien-s.md) web unikernel ([`bench/alien_os/uk_web/`](../bench/alien_os/uk_web/README.md)) runs HTTP/1.1 over passive TCP on `/dev/kvm` + `vhost-net`, gated by `alien-ir-verify --strict-unpriv`.
+  - The [KVM web benchmark](../bench/alien_os/uk_web/README.md) runs GC-managed AlienWeb on AlienOS (`aw-*`) over `vhost-net`. The standalone [Typed Alien-S](alien-s.md) HTTP server (`uk-*`) remains a separate reference.
+    - The [VMM system-call layer](../bench/alien_os/uk_web/uk_vmm_sys.aln) uses freestanding Typed Alien-S with `--allow-syscall`. The [C shim](../bench/alien_os/uk_web/uk_vmm.c) coordinates threads and checks ABI layouts.
 
 ## Verification & Quickstart
 
@@ -26,7 +27,7 @@ AlienOS networking is a capability-enforced, zero-ambient-authority stack spanni
 export PATH="$PWD/build:$PATH"
 make verify-aliennet                                                       # Lean 4.36.0 proofs & MIR gates
 build/alien-run --lib-dir lib tests/os/run_os_smp_net_test.aln --require-kvm  # Fail-closed SMP + VirtIO-Net KVM checks
-make test-os-uk-web                                                        # Typed Alien-S web unikernel probe
+make test-os-uk-web                                                        # AlienWeb on AlienOS and Typed Alien-S compatibility tests
 ```
 
 - **Formal assurance:** Mechanized Lean 4.36.0 proofs cover the zero-import scalar decision kernels (`OsNetAccessSafety`, `OsNetAccessObligations`, `OsNetAccessBridge`, `AlienOsNetCert`, `OsNetTcpSafety`, and `OsNetFreestandingBridge`) with `0 sorry` (zero skipped proof steps inside Lean), paired with end-to-end integration and cut tests. All networking changes preserve `CRYPTO_HITS = 0` (zero edits to crypto-owned `lib/crypto*` modules; read-only consumption via explicit port contracts).

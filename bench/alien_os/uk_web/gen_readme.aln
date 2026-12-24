@@ -404,6 +404,7 @@
          (vmm-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm.c"))))
          (go-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_wire_probe.go"))))
          (leaves-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm_leaves.aln"))))
+         (sys-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm_sys.aln"))))
          (tot-loc (+ vmm-loc go-loc))
          (delta-loc (- tot-loc 2100)))
     (string-join
@@ -442,12 +443,12 @@
              (f2 (/ (req-pos! al8 "srv_hwm_kib" "alienweb-8/w1") 1024.0)) " MiB, `c-1` "
              (f2 (/ (req-pos! c1 "srv_hwm_kib" "c-1/w1") 1024.0)) " MiB, `node-4` "
              (f2 (/ (req-pos! n4 "srv_hwm_kib" "node-4/w1") 1024.0)) " MiB.")
-        (cat "- **Strict net non-.aln LOC reduction under `bench/alien_os/uk_web/`:** `uk_vmm.c` "
-             (f0 (f64 vmm-loc)) " LOC (down from 1,120 in Wave 2; " (f0 (f64 leaves-loc))
-             " LOC of parsing, ELF64 validation, page tables, rtnetlink, and prefault planning moved into `uk_vmm_leaves.aln`) + `uk_wire_probe.go` "
-             (f0 (f64 go-loc)) " LOC (down from 1,102; HTTP/1.1 conformance and W4 byte-exact oracle moved into pure-Alien `uk_http_probe.aln`) = **"
-             (f0 (f64 tot-loc)) " non-.aln LOC** vs 2,100 in Wave 3 (" (str delta-loc)
-             " LOC; 2,222 in Wave 2). The guest itself contains **0 C** and **0 hand-written assembly**."))
+        "- **Measurement scope:** The recorded sizes and timings predate the move of Linux system calls into `uk_vmm_sys.aln`. The source counts below describe the current tree."
+        (cat "- **Host C and Go source:** " (f0 (f64 tot-loc)) " lines vs 2,100 in Wave 3 (" (str delta-loc) " lines). The guest contains no C or hand-written assembly.")
+        (cat "  - `uk_vmm.c`: " (f0 (f64 vmm-loc)) " lines, down from 864 before the system-call split.")
+        (cat "  - `uk_wire_probe.go`: " (f0 (f64 go-loc)) " lines. `uk_http_probe.aln` checks HTTP/1.1 conformance and exact W4 bytes.")
+        (cat "- **Host Typed Alien-S source:** `uk_vmm_leaves.aln` handles pure operations (" (f0 (f64 leaves-loc))
+             " lines). `uk_vmm_sys.aln` handles Linux system calls and VMM setup (" (f0 (f64 sys-loc)) " lines)."))
       "\n")))
 
 ;; Number of arms recorded in a results document (`arm_cores` entries, O(1) map size).
@@ -518,12 +519,7 @@
         "- **General-purpose hosted AlienOS targets (`x86-64-alienos`, `aarch64-alienos`):** implemented in `src/xa_air_rt_pal_lib.aln` and compiler backends; compile ordinary GC-managed `.aln` libraries (`--lib --out-obj`) with zero `syscall`/`svc`, zero `%gs:`/`TPIDR_EL0`, zero `pthread_*`, and runtime imports restricted to a subset of the 13-function `alienos_pal_*` C-ABI (plus explicitly declared application `extern-c` kernel leaves). On `alienos`, `rt_w1s_ring_ok` / `rt_w1s_ring_cap` enable a bounded 2-slot old-gen ping-pong ring so steady-state major GCs avoid `mmap`/`munmap`/page-zeroing churn."
         "- **Shared pure HTTP/1.1 engine and benchmark handlers:** `lib/web/h1.aln` provides the transport-agnostic RFC 9112 parser, serializer, `H1Conn` state machine, and unified 2 MiB heap-footprint credit account (`--caps try`, zero `acr_net`/`!actors`/`!fs-ro`), re-exported by `lib/web/server.aln`. Both Linux `bench/web/bench_web_alien.aln` and AlienOS `bench/alien_os/uk_web/uk_alienweb.aln` import the exact same pure handlers from `bench/web/bench_web_handlers.aln`."
         "- **Freestanding Ring-0 kernel and static W^X ELF64 linking:** `uk_os.o` (`uk_guest_{layout,pal,virtio,l3,tcp,os}.aln`, strict-unpriv MIR verified) provides the 13 `alienos_pal_*` leaves (RFC 8439 ChaCha20 fast-key-erasure DRBG, per-vCPU 64 MiB lossless O(log P) segment-tree bitmap heap shard, atomic monotonic/realtime TSC clocks) and decoupled circular-ring multi-queue `aos_*` TCP/VirtIO leaves. `uk_elf_link.aln` statically links `uk_os.o` + `uk_alienweb.o` into 3 disjoint 4 KiB-aligned W^X `PT_LOAD` segments (`R E` `.text` at `0x400000`, `R` `.rodata` at `0x700000`, `RW` `.data/.bss` at `0x800000`, unmapped Page 0 and per-vCPU 4 KiB stack guard pages)."
-        (let* ((vmm-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm.c"))))
-               (leaves-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm_leaves.aln")))))
-          (cat "- **VMM hardening and pure-Alien leaves:** `uk_vmm_leaves.aln` (" (f0 (f64 leaves-loc))
-               " LOC freestanding Typed Alien-S, `--strict-unpriv`) owns CLI/IP parsing, linear-time ELF64 validation, W^X 4-level page-table construction, prefault planning, and `NETLINK_ROUTE` message packing/parsing. `uk_vmm.c` ("
-               (f0 (f64 vmm-loc))
-               " LOC) enforces index-addressed TAP altname locking (`uk_vmm.if<ifindex>` plus `IFLA_TUN_NUM_QUEUES == 0` and `IFLA_TUN_NUM_DISABLED_QUEUES == 0`), closing Wave 2's altname lock-bypass LOW."))
+        "- **VMM boundary:** `uk_vmm_leaves.aln` handles CLI/IP parsing, ELF64 validation, W^X page tables, prefault planning and `NETLINK_ROUTE` messages. `uk_vmm.c` coordinates threads and checks ABI layouts. The `vmm_sys_tap_claim` helper in `uk_vmm_sys.aln` locks the TAP interface by index, so alternate names cannot bypass the lock. Both active and disabled queue counts must be zero."
         ""
         "## Results (median of rounds, req/s, `[p25..p75]`, p50 / p99 us, server CPU us/req)"
         ""

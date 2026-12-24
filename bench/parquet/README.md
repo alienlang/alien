@@ -27,10 +27,12 @@ The before and after Alien workers use the same `-O2` compiler and driver. A
 flat pre-Wave-3J before library (`parquet.aln` at its top level) gets a scratch
 copy of the driver with `(import data.<mod>` spelled `(import <mod>`; a tree with
 both or neither layout is rejected before anything is timed. The
-1c runs use the first CPU and the 16c runs use the 16 contiguous CPUs starting
-there. The 16c label describes affinity, not a promise that every CPU is active:
-Alien uses `read-parallel` and its runtime-managed worker pool; PyArrow uses
-its dataset scanner with 16 CPU and I/O threads. The independent Go arm uses
+`1c` runs use the first logical CPU. Parallel runs use `ALIEN_PARQUET_CORES`
+consecutive logical CPUs starting there (1 to 64, default 16). The example and
+recorded run both use `8c`. This label describes affinity, not eight distinct
+physical cores or continuous use of every CPU. Alien uses `read-parallel` and
+its runtime-managed pool. PyArrow sets each of its CPU and I/O pools to the
+requested count. The independent Go arm uses
 `parquet-go`'s typed row reader and runs on one pinned CPU. Its row-oriented
 output may cost more to materialize than either column-oriented result.
 
@@ -52,9 +54,20 @@ build/alien -O2 --strict-types --caps none --lib-dir lib \
 "$d/hybrid-check" --call main
 ```
 
-## Latest Verified Results (`bench/parquet/results.json`, 1-core `72` / 8-core `72-79`, 5 reps; multi-run & noise caveats disclosed)
+## Latest Verified Results (`bench/parquet/results.json`, logical CPU `72` / CPUs `72-79`, 5 reps; multi-run & noise caveats disclosed)
 
-- **Alien `-O2` wins 11 of 11 projections by median in the committed run on 8-core (10 of 11 in Run 1 and an independent rerun; 10 of 11 at min-vs-min; `2.29x` [`2.287x`] equal-projection geomean vs PyArrow `27.0.0` 8-core, up from `1.987x` vs PyArrow `26.0.1`; 4-run 8c geomean range `[1.850x, 2.287x, 2.655x, 1.915x]`), 9 of 11 projections on 1-core (`1.49x` [`1.491x`] geomean, up from `1.418x`; `9/11` in Runs 1-3, `8/11` in Run 4 where `plain:j` 1c was `0.976x`), and `53.96x` geomean vs `parquet-go` 1-core** with exact 11/11 full-column SHA-256 parity (`Python 3.14.11`, PyArrow `27.0.0`, Go `1.27.4`). Across 4 independent quiet confirmatory runs (8-core blocks `120-127`, `72-79`, `144-151`, `32-39`), `snappy:i` 8c won 4/4 (`1.49x`, `1.05x`, `3.40x`, `1.25x`) and `zstd:i` 8c is a noise-sensitive near-tie that won 3/4 (`0.988x`, `1.828x`, `2.001x`, `1.009x`; min-vs-min `0.974x` at `8.36 vs 8.15 ms`; Alien 8c medians `8.53-8.65 ms` across Runs 1-4 vs prior `12.73 ms`). Variance disclosure: all 11 1-core Alien arms have `med/min <= 1.17`; 8c `med/min > 1.15` caveats on Alien (`plain:i` `1.25`, `plain:d` `1.32`, `plain:all` `1.57`, `snappy:i` `1.79`, `dict:i` `1.22`, `snappy:all` `1.30`) and PyArrow (`plain:i` `1.83`, `plain:d` `1.91`, `plain:j` `1.80`, `plain:s` `1.22`, `zstd:i` `1.92`, `dict:i` `1.19`, `snappy:all` `1.25`) disclosed:
+All 11 projections matched the full-column SHA-256 digests. Ratios give each projection equal weight. The recorded run used Python 3.14.11, PyArrow 27.0.0 and Go 1.27.4. One-minute load rose from `27.81` to `38.17`.
+
+- **PyArrow, `8c`:** Alien led on all 11 medians (`2.287x` geometric mean), but only 10 minimums. The earlier PyArrow 26.0.1 comparison gave `1.987x`.
+  - Four runs on CPU blocks `120-127`, `72-79`, `144-151` and `32-39` gave geometric means of `1.850x`, `2.287x`, `2.655x` and `1.915x`. The second run is checked in. Run 1 and a separate rerun each had 10 wins.
+  - `snappy:i` won all four runs (`1.49x`, `1.05x`, `3.40x`, `1.25x`).
+  - `zstd:i` won three. Alien medians ranged from `8.53` to `8.65 ms`, compared with `12.73 ms` previously. See the minimum-time caveat below.
+- **PyArrow, `1c`:** Alien led on nine medians (`1.491x` geometric mean, previously `1.418x`). The first three runs had nine wins. Run 4 had eight because `plain:j` fell to `0.976x`.
+- **parquet-go, `1c`:** Alien's geometric mean speedup was `53.96x`. The Go reader materializes rows rather than columns.
+- **Variation:** All Alien `1c` median-to-minimum ratios were at most `1.17`. The following `8c` ratios exceeded `1.15`:
+  - Alien: `plain:i` 1.25, `plain:d` 1.32, `plain:all` 1.57, `snappy:i` 1.79, `dict:i` 1.22, `snappy:all` 1.30.
+  - PyArrow: `plain:i` 1.83, `plain:d` 1.91, `plain:j` 1.80, `plain:s` 1.22, `zstd:i` 1.92, `dict:i` 1.19, `snappy:all` 1.25.
+- **Per-projection medians and minimums:**
   - `plain:i`: Alien 8c **2.09 ms** (`min 1.68 ms`) vs PyArrow 8c `6.45 ms` (`min 3.53 ms`, **3.08x**); Alien 1c **7.25 ms** vs PyArrow 1c `9.24 ms` (**1.27x**).
   - `plain:d`: Alien 8c **2.23 ms** (`min 1.69 ms`) vs PyArrow 8c `7.22 ms` (`min 3.78 ms`, **3.24x**); Alien 1c **7.33 ms** vs PyArrow 1c `10.06 ms` (**1.37x**).
   - `plain:j`: Alien 8c **0.61 ms** (`min 0.57 ms`) vs PyArrow 8c `4.95 ms` (`min 2.75 ms`, **8.18x**); Alien 1c **4.20 ms** vs PyArrow 1c `4.37 ms` (**1.04x**; `0.976x` in Run 4, `8/11` 1c vs `9/11` in Runs 1-3).
@@ -69,5 +82,7 @@ build/alien -O2 --strict-types --caps none --lib-dir lib \
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **1-core Zstd page decompression (`zstd:i` 1c `39.02` vs `27.99 ms` [`+39.4%`]; `zstd:all` 1c `187.07` vs `171.20 ms` [`+9.3%`]) and 8-core `zstd:i` min floor (`8.36` vs PyArrow min `8.15 ms`, `0.974x` min-vs-min; 3/4 median wins `0.988x`, `1.828x`, `2.001x`, `1.009x`):** Single-threaded Zstd page decompression in `lib/data/parquet.aln` + `lib/zstd.aln` remains Active WIP to flip 1-core Zstd projections to `#1` and widen the 8-core `zstd:i` margin past the `8.15 ms` min floor.
-- **8-core `dict:all` scaling (`13.07 -> 14.34 ms`, `+9.7%` vs prior load `15-20` capture; Active WIP):** While 1-core `dict:all` sped up `2.99x` (`61.77 -> 20.69 ms`, beating PyArrow 1c by `3.15x`), 8-core `dict:all` moved from `13.07` to `14.34 ms` (still `#1` vs PyArrow `17.37 ms` at `1.21x`, but reducing 8c scaling from `4.73x` to `1.44x`); flagged for matched-load bisect to recover full multi-core scaling.
+- **Zstd decompression:** Both single-CPU projections trail PyArrow. The `8c` median for `zstd:i` leads in the recorded run, but the minimum trails PyArrow. See the projection timings above.
+- **Dictionary scaling:** `dict:all` remains faster than PyArrow, but the speedup from `1c` to `8c` fell from `4.73x` to `1.44x`. Recheck at matched load before attributing the change to code.
+  - `1c` improved from `61.77 ms` to `20.69 ms`.
+  - `8c` slowed from `13.07 ms` to `14.34 ms`.

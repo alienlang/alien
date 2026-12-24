@@ -1688,6 +1688,9 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - `/updates?queries=20`: **279.6k req/s** (**1.92x** Bun, **2.23x** Go)
   - See [`bench/web/techempower/README.md`](../bench/web/techempower/README.md) and [`docs/assets/charts/alienweb-benchmarks.svg`](assets/charts/alienweb-benchmarks.svg).
 - **AlienOS (IPC, Layer-0, Bare-Metal `/dev/kvm`, K3 Multi-Domain MMU, K4 1,000-Domain Density & KVM Boot):**
+  - **[AlienWeb on AlienOS](../bench/alien_os/uk_web/README.md) vs Linux:** The [recorded results](../bench/alien_os/uk_web/results.json) compare the best standard `aw-*` configuration (excluding the no-prefault experiment) with the fastest Linux server at each reserved core count.
+    - Five of twelve workload and core-count combinations lead by median throughput. Only the single-core JSON API and key-value tests have non-overlapping interquartile ranges in Alien's favor.
+    - Seven combinations trail Linux and remain **Active WIP (optimization in progress)**. These measurements predate the move of VMM system calls to Typed Alien-S.
   - **IPC & Layer-0 ([`results.json`](../bench/alien_os/results/results.json), 7 pinned rounds on CPU `4` /
     CPUs `4,5,7,8`):** Pinned IPC **135.4 ns** (`13.54 ms` / 100k vs Go `375.3 ns` / `37.53 ms`, **2.77x**);
     4-CPU fan-out **14.66M req/s** (`17.88 ms` / 262,144 vs Go `7.23M` / `36.26 ms`, **2.03x**);
@@ -2009,11 +2012,13 @@ the 112 scientific and engineering suites live in
 </p>
 
 - **Language baselines (equal-suite geometric mean):**
-  - Fastest native rival per workload: **2.048x** suite geomean (**2.046x** workload geomean). Alien leads on `34/34` suite averages and `158/161` workloads. See [the three trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
-  - C `-O3`: **2.096x** (`34/34` suites, `146/149` workloads, `2.090x` workload geomean).
+  - Fastest eligible native rival per workload: **2.048x** suite geomean (**2.045x** workload geomean). Alien leads on `34/34` suite averages and `158/161` workloads. See [the three trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+  - C and native command-line tools: **2.095x** (`34/34` suites, `146/149` workloads, `2.089x` workload geomean).
+    - The C group includes the [Bzip2 and XZ command-line tools](../bench/bzip2_xz/README.md). The [query suite](../bench/query/README.md) scores `2.105x` with exact hashes and `2.058x` when the faster valid GNU diff patch on `diff-20pct` is included.
   - Rust `-O`: **2.157x** (`20/20` suites, `87/87` workloads, `2.235x` workload geomean).
   - Go: **3.884x** (`32/32` suites, `140/140` workloads, `3.991x` workload geomean).
-  - Node V8: **11.891x** (`30/30` suites, `126/126` workloads, `12.287x` workload geomean).
+  - Node V8: **11.839x** (`30/30` suites, `126/126` workloads, `12.197x` workload geomean).
+    - The Wasm component uses wall time, including Node startup. It does not measure steady-state execution alone.
   - Python and its libraries: **20.164x** (`34/35` suites, `153/159` workloads, `14.843x` workload geomean; [FFT and linear algebra](../bench/linalg_fft/README.md) remain Active WIP against NumPy).
 - **Production library baselines:**
   - OpenSSL `3.5.9`: **1.56x** across 27 workloads.
@@ -2029,21 +2034,23 @@ the 112 scientific and engineering suites live in
   1.99.1, Go 1.27.3, Node.js v24.19.0, Python 3.14.10; pinned CPU 59, 9 interleaved rounds, every model and
   UNSAT DRAT proof certified): **93.47 ms** total (**1.08x** faster than C `-O3` `100.72 ms`, **1.22x** Rust
   `113.64 ms`, **1.48x** Go `138.27 ms`, **2.77x** Node.js `259.11 ms`, **47.06x** Python `4,399.12 ms`).
-- **Pure-Alien WebAssembly Interpreter ([`bench/wasm/`](../bench/wasm/README.md), [`results.json`](../bench/wasm/results.json)):** `7/7 #1` sweep vs Node V8 JIT on both wall time (**20.5x-62.6x** faster, **35.48x** geomean: `tail-recursive` **62.6x**, `cold-rpc` **59.7x**, `recursive` **36.8x**, `reused-rpc` **30.8x**, `float` **30.3x**, `memory` **27.0x**, `mix` **20.5x**) and in-process `inside_ns` (**1.72x-13.50x** faster, **4.09x** geomean: `tail-recursive` **13.50x**, `cold-rpc` **6.61x**, `recursive` **6.59x**, `mix` **3.34x**, `float` **2.85x**, `memory` **1.99x**, `reused-rpc` **1.72x**).
+- **[Pure-Alien WebAssembly interpreter](../bench/wasm/README.md) vs Node V8 JIT:** These [seven workloads](../bench/wasm/results.json) exercise specialized loop and recursion paths. The optional wazero engine was not measured.
+  - In process: **2.904x** geometric mean. Alien leads on six medians but trails on `float` (`0.907x`, **Active WIP**). Native C runs six kernels faster without a Wasm engine.
+  - Wall time including process startup: **31.078x** geometric mean. Alien leads on all seven medians.
 - **Pure-Alien Zstd ([methodology](../bench/zstd/README.md), [results](../bench/zstd/results.json)):** The reusable `ZCtx` workspace allocates `0.00 B/iter` in steady state. Alien leads on eight of nine workloads against `libzstd 1.5.5`.
-  - Fastest C implementation per workload: **1.114x** geometric mean.
-  - Reused decompression context (`dctx`): **1.116x** geometric mean.
-  - Fresh allocation (`alloc`): **1.118x** geometric mean.
+  - Fastest C implementation per workload: **1.104x** geometric mean.
+  - Reused output buffer (`dctx`): **1.106x** geometric mean.
+  - Fresh output buffer per chunk (`alloc`): **1.107x** geometric mean.
   - Throughput and speed relative to the faster C implementation on each workload:
-    - `source_l3_nocheck`: **4,560.5 MB/s** (`1.082x`).
-    - `source_l3_check`: **3,623.6 MB/s** (`1.105x`).
-    - `source_l9_nocheck`: **5,715.5 MB/s** (`1.072x`).
-    - `json_l3_nocheck`: **3,074.5 MB/s** (`1.055x`).
-    - `int64_col_l3_nocheck`: **1,064.1 MB/s** (`1.391x`).
-    - `huff_heavy_l1_nocheck`: **1,562.8 MB/s** (`1.191x`).
-    - `match_heavy_l3_nocheck`: **14,668.0 MB/s** (`1.097x`).
-    - `pages_64k_l3_nocheck`: **2,469.5 MB/s** (`0.976x`; Active WIP).
-    - `dict_4k_l3_nocheck`: **1,613.4 MB/s** (`1.098x`).
+    - `source_l3_nocheck`: **4,002.8 MB/s** (`1.0830x`).
+    - `source_l3_check`: **3,166.1 MB/s** (`1.1283x`).
+    - `source_l9_nocheck`: **4,741.6 MB/s** (`1.0569x`).
+    - `json_l3_nocheck`: **2,575.3 MB/s** (`1.0421x`).
+    - `int64_col_l3_nocheck`: **887.5 MB/s** (`1.3325x`).
+    - `huff_heavy_l1_nocheck`: **1,419.0 MB/s** (`1.1379x`).
+    - `match_heavy_l3_nocheck`: **12,710.8 MB/s** (`1.1667x`).
+    - `pages_64k_l3_nocheck`: **2,274.9 MB/s** (`0.9965x`; Active WIP).
+    - `dict_4k_l3_nocheck`: **1,384.7 MB/s** (`1.0299x`).
 
 #### Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
 
