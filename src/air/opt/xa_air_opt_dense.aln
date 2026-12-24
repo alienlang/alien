@@ -894,9 +894,10 @@
           (xa-air-opt-l-f32-quiet-copy-core fn fa blks nb))))))
 
 ;; Combined single-prescan `-O2` f32 convert-fold + quiet-copy pass (skips redundant rescans when cvt-fold is a no-op).
+;; Wasm32 takes the convert-fold only: both quiet-copy entry points reject `tgt-wasm`.
 (def xa-air-opt-l-f32-cvt-and-quiet-fn (fn)
   (let ((fa (xa-air-fn-attrs fn)))
-    (if (or (not (xa-air-o2-only-fn-p fn)) (xa-air-v-has-attr-p fa "tgt-wasm")) fn
+    (if (not (xa-air-f32c-fold-target-p fn)) fn
       (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
         (if (or (fx<= nb 0) (not (xa-air-f32c-has-cvt-p blks 0 nb))) fn
           (let ((f1 (xa-air-opt-l-f32-cvt-fold-core fn blks nb)))
@@ -1925,13 +1926,13 @@
                 (eq (xa-air-v-op-tag (cadr as)) 'imm-i)) (xa-air-f32k-word (xa-air-v-op-arg1 (cadr as))))
           (t nil))))
 
-;; True when f64 bits `b` may narrow at compile time. An exact value raises no flag under any rounding mode, but
-;; rounding one needs the token. Never fold a NaN: the conversion of a signaling one is not just a truncation.
+;; True when f64 bits `b` may narrow at compile time: exactly, or rounded given the token or the literal set of Wasm32, which
+;; has one rounding mode and no flags. Never fold a NaN: converting one quiets it, and Wasm32 leaves the payload open.
 (def- xa-air-f32k-fold-p (b closed) -> bool
   (let* ((r (if (< b 0) (+ b 9223372036854775808) b)) (e (/ r 4503599627370496)) (m (mod r 4503599627370496)))
     (cond ((= r 0) t)
           ((= e 2047) (= m 0))
-          ((eq closed 'closed-x64) t)
+          ((or (eq closed 'closed-x64) (mapp closed)) t)
           (t (and (>= e 897) (<= e 1150) (= (mod m 536870912) 0))))))
 
 ;; Render unsigned 64-bit `u` as the `#x` literal of an AIR f64 immediate, keeping every bit.
@@ -1982,11 +1983,12 @@
                   (t nil))))
     (if (and x (xa-air-f32k-quiet-p x vt blks t)) (xa-air-v-op-arg1 x) nil)))
 
-;; Replace the operand of a constant narrowing or 256-bit splat by a literal, which needs neither conversion nor slot.
+;; Replace the operand of a constant narrowing or 256-bit splat by a literal, which needs neither conversion nor slot. Wasm32
+;; keeps its splats, since a literal takes more bytes than the local which holds the narrowed constant.
 (def- xa-air-f32k-lit (ins vt blks closed)
   (let* ((op (str (vec-ref ins 2))) (as (vec-ref ins 3)) (v (xa-f32q-plain-cvt32-var ins))
          (s (if (and (equal op "v.broadcast") (equal (cadr (car (vec-ref ins 1))) '(vec "f32" 8))) (xa-air-nf-splat-src as) nil))
-         (k (cond (v (car as)) (s (xa-air-f32k-narrowed s vt blks)) (t nil)))
+         (k (cond ((mapp closed) (if (and v (has closed v)) (car as) nil)) (v (car as)) (s (xa-air-f32k-narrowed s vt blks)) (t nil)))
          (imm (if k (xa-air-f32k-imm (xa-air-f32k-bits k vt blks) closed) nil)))
     (if (null imm) ins
       (xa-air-mk-inst (vec-ref ins 1) (vec-ref ins 2) (if v (list imm) (list (list 'imm-type '(vec "f32" 8)) imm))
@@ -2050,18 +2052,60 @@
     (let* ((k (car ks)) (s (get sm k)) (ok (not (or (has pins k) (string-eq-at s 0 "nt:")))))
       (xa-air-f32k-keep (cdr ks) sm pins (if ok (cons k nks) nks) (if ok (put nsm k s) nsm)))))
 
-;; Only a native body can profit: x86-64 SysV, or AArch64 without the attribute of any other target.
-(def- xa-air-f32k-native-p (at)
-  (or (xa-air-nf-x64-p at)
+;; True for a Wasm32 body with the attribute of no other target. No compact module may change, not even its `-O2` bodies.
+(def- xa-air-f32k-wasm-p (at)
+  (and (xa-air-v-has-attr-p at "tgt-wasm") (not (xa-air-v-has-attr-p at "wasm-compact-mod"))
+       (not (xa-air-v-has-attr-p at "tgt-x64-sysv")) (not (xa-air-v-has-attr-p at "tgt-win64")) (not (xa-air-v-has-attr-p at "tgt-a64"))))
+
+;; Only these bodies can profit: x86-64 SysV, Wasm32, or AArch64 without the attribute of any other target.
+(def- xa-air-f32k-target-p (at)
+  (or (xa-air-nf-x64-p at) (xa-air-f32k-wasm-p at)
       (and (xa-air-v-has-attr-p at "tgt-a64") (not (xa-air-v-has-attr-p at "tgt-x64-sysv"))
            (not (xa-air-v-has-attr-p at "tgt-win64")) (not (xa-air-v-has-attr-p at "tgt-wasm")))))
 
-;; Erase binary32 copies in a closed x86-64 program and materialize narrowed constants as literals in any native `-O2`
-;; body. Runs last, so that vectorized loops lose their own quieting sums as well.
+;; Count in `m` the narrowings of each variable over the instructions `iv[i..n)` and then the blocks `blks[b..nb)`, without
+;; those whose result is in `pins`.
+(def- xa-air-f32k-cvt-cnt ((iv vec) (i i64) (n i64) (blks vec) (b i64) (nb i64) pins (m !map)) -> !map
+  (cond ((fx< i n)
+         (let* ((ins (vec-ref iv i)) (v0 (xa-f32q-plain-cvt32-var ins)) (v (if (and v0 (not (has pins (caar (vec-ref ins 1))))) v0 nil))
+                (c (if v (get m v) nil)))
+           (xa-air-f32k-cvt-cnt iv (fx+ i 1) n blks b nb pins (if v (put m v (if (null c) 1 (fx+ c 1))) m))))
+        ((fx>= b nb) m)
+        (t (let ((niv (vec-ref (vec-ref blks b) 4))) (xa-air-f32k-cvt-cnt niv 0 (vec-len niv) blks (fx+ b 1) nb pins m)))))
+
+;; True when every block of `f` is reachable. A definition in a dead block dominates no other block, and DCE keeps it.
+(def- xa-air-f32k-live-p (f (blks vec) (nb i64)) -> bool
+  (let ((bi (xa-air-fn-blkidx f)))
+    (or (fx= nb 1) (and (mapp bi) (fx= (xa-list-len (xa-air-opt-blks-rpo-only blks bi)) nb)))))
+
+;; True when DCE deletes the definition of `v` once it is unused, and `v` is not private: an explicit effect keeps it.
+(def- xa-air-f32k-dies-p (v vt blks) -> bool
+  (let ((d (xa-air-opt-licm-def-inst v vt blks)))
+    (and d (not (string-eq-at v 0 "nt:")) (xa-air-opt-dce-dead-effects-p d t))))
+
+;; Return the set of f64 variables which nothing but at most `lim` narrowings uses, so that DCE deletes each once they are
+;; folded. Facts are uses too, no fact may name the variable or a narrowing of it, and any unreachable block empties the set.
+(def- xa-air-f32k-demoted (f (blks vec) (nb i64) (lim i64))
+  (if (not (xa-air-f32k-live-p f blks nb)) (map)
+    (let ((pins (xa-air-f32k-pins (vec) 0 0 blks 0 nb (xa-air-f32k-pin-ps (xa-air-fn-params f) (map))))
+          (um (xa-air-opt-dce-count-uses-u blks 0 nb (vec) 0 0 (map))) (vt (xa-air-fn-valtbl f)))
+      (map-fold (lambda (m v c)
+                  (if (and (fx<= c lim) (equal (get um v) c) (not (has pins v)) (xa-air-f32k-dies-p v vt blks)) (put m v t) m))
+        (map) (xa-air-f32k-cvt-cnt (vec) 0 0 blks 0 nb pins (map))))))
+
+;; Keep the entries `w -> q` of `cvt-m` whose conversion pairs Wasm32 may fold: `w` dies, and `q` is not private. While `w`
+;; lives, `q` would need a local of its own, and the program could compare the NaN of `w` with that of its narrowing.
+(def xa-air-f32k-dead-widens (f (blks vec) (nb i64) cvt-m)
+  (let ((ds (xa-air-f32k-demoted f blks nb 1152921504606846975)))
+    (map-fold (lambda (m w q) (if (and (has ds w) (stringp q) (not (string-eq-at q 0 "nt:"))) (put m w q) m)) (map) cvt-m)))
+
+;; Erase binary32 copies in a closed x86-64 program, and narrow constants to literals in `-O2` bodies. On Wasm32 at most 4
+;; share one: an `f32.const` takes 5 bytes, a shared `f64.const` at least 9, and each narrowing of its local 3.
 (def xa-air-opt-l-f32k-fn (f closed)
   (let* ((blks (xa-air-fn-blocks f)) (nb (vec-len blks)) (at (xa-air-fn-attrs f)))
-    (if (not (and (xa-air-f32k-native-p at) (xa-air-f32c-has-cvt-p blks 0 nb) (xa-air-nf-shape-p f))) f
-      (let* ((r (xa-air-f32k-blks blks 0 nb (xa-air-fn-valtbl f) (if (xa-air-nf-x64-p at) closed nil) (map) nil nil nil))
+    (if (not (and (xa-air-f32k-target-p at) (xa-air-f32c-has-cvt-p blks 0 nb) (xa-air-nf-shape-p f))) f
+      (let* ((tok (cond ((xa-air-nf-x64-p at) closed) ((xa-air-f32k-wasm-p at) (xa-air-f32k-demoted f blks nb 4)) (t nil)))
+             (r (xa-air-f32k-blks blks 0 nb (xa-air-fn-valtbl f) tok (map) nil nil nil))
              (ks (nth 2 r)) (bi (xa-air-fn-blkidx f))
              (kp (if (null ks) nil
                    (xa-air-f32k-keep ks (cadr r)

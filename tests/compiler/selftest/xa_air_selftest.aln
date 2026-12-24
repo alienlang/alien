@@ -2513,7 +2513,96 @@
          (fx>= (string-find tfms "l.cvt.f32.f64" 0) 0)
          (fx>= (string-find tfms "rt_fmx_soft_core" 0) 0))))
 
-;; Unit checks for A2a (`xa-air-opt-l-f32-cvt-fold-fn`: quiet fold, reverse-block chain, live widen, non-quiet/non-O2/tgt-wasm skip) and A2e (Wasm32 f32 FMA/FMSUB).
+;; Parse a Wasm32 function with the block `body`, the facts `pf` of its parameter `n`, and the extra attribute `tag`.
+(def- xa-air-opt-wasm-cvt-st-fn (pf body tag)
+  (let* ((ps (cat "((a f32) (v val) (r i32) (n i64" pf "))"))
+         (pr (xa-air-parse-str (cat "(air-module w (func f " ps " -> (f32) (attrs loop-opt tgt-wasm" tag ") (block e " ps " " body ")))"))))
+    (if (xa-air-err-p pr) (error (cdr pr)) (car (xa-air-mod-funcs (cdr pr))))))
+
+;; True when the verifier accepts `f`.
+(def- xa-air-opt-wasm-cvt-st-ver-p (f) -> bool
+  (not (null (car (xa-air-verify-mod (xa-air-mk-mod "w" nil (xa-air-l-fix-effects-opts (list f) nil) nil))))))
+
+;; Count the conversions left in `f`, or return -1 when the entry points differ, the verifier rejects the input or the result,
+;; or an unchanged function is not the input itself.
+(def- xa-air-opt-wasm-cvt-st-left (f) -> i64
+  (let* ((cnt (lambda (x) -> i64 (fx+ (xa-air-opt-st-count-op x "l.cvt.f64.f32") (xa-air-opt-st-count-op x "l.cvt.f32.f64"))))
+         (g (xa-air-opt-l-f32-cvt-fold-fn f)) (h (xa-air-opt-l-f32-cvt-and-quiet-fn f)) (n (funcall cnt g)))
+    (if (and (fx= n (funcall cnt h)) (xa-air-opt-wasm-cvt-st-ver-p f) (xa-air-opt-wasm-cvt-st-ver-p g)
+             (or (fx< n (funcall cnt f)) (and (eq g f) (eq h f)))) n -1)))
+
+;; Count the conversions left when Wasm32 narrows the widened f32 `op`, with the extra attribute `tag`.
+(def- xa-air-opt-wasm-cvt-st-n (op tag) -> i64
+  (xa-air-opt-wasm-cvt-st-left (xa-air-opt-wasm-cvt-st-fn ""
+    (cat "(= (q f32) " op ") (= (w1 f64) (l.cvt.f64.f32 q)) (= (n1 f32) (l.cvt.f32.f64 w1)) (ret n1)") tag)))
+
+;; Count the conversions left when `q` is the product `a * a`, `w1` widens it, `n1` narrows `w1`, and `rest` follows.
+(def- xa-air-opt-wasm-cvt-st-rest (pf q rest) -> i64
+  (xa-air-opt-wasm-cvt-st-left (xa-air-opt-wasm-cvt-st-fn pf
+    (cat "(= (" q " f32) (l.fmul a a)) (= (w1 f64) (l.cvt.f64.f32 " q ")) (= (n1 f32) (l.cvt.f32.f64 w1)) " rest) "")))
+
+;; Count the conversions left when the sum `k` has the destination facts `fs`, which the text form cannot express.
+(def- xa-air-opt-wasm-cvt-st-dst (fs) -> i64
+  (xa-air-opt-wasm-cvt-st-left (xa-air-f32k-st-set-dsts
+    (xa-air-opt-wasm-cvt-st-fn "" "(= (q f32) (l.fmul a a)) (= (w1 f64) (l.cvt.f64.f32 q)) (= (n1 f32) (l.cvt.f32.f64 w1))
+      (= (k f32) (l.fadd a a)) (= (s f32) (l.fadd k n1)) (ret s)" "") 3 (list (list "k" "f32" fs)))))
+
+;; Wasm32 folds the pair of an arithmetic result at strict `-O2`, but never of raw bits, a sign operation, a parameter or a
+;; call, or in a size profile.
+(def- xa-air-opt-wasm-cvt-st-p () -> bool
+  (and (fx= (xa-air-opt-wasm-cvt-st-n "(l.fmul a a)" "") 0) (fx= (xa-air-opt-wasm-cvt-st-n "(l.fdiv a a)" "") 0)
+       (fx= (xa-air-opt-wasm-cvt-st-n "(l.fsqrt a)" "") 0) (fx= (xa-air-opt-wasm-cvt-st-n "(l.fma a a a)" "") 0)
+       (fx= (xa-air-opt-wasm-cvt-st-n "(l.load (type f32) v (i 11))" "") 2) (fx= (xa-air-opt-wasm-cvt-st-n "(l.fneg a)" "") 2)
+       (fx= (xa-air-opt-wasm-cvt-st-n "(l.f16.widen n)" "") 2)
+       (fx= (xa-air-opt-wasm-cvt-st-n "(l.bitcast (type f32) r)" "") 2) (fx= (xa-air-opt-wasm-cvt-st-n "(call (sym f) a v r n)" "") 2)
+       (fx= (xa-air-opt-wasm-cvt-st-left (xa-air-opt-wasm-cvt-st-fn ""
+              "(= (w1 f64) (l.cvt.f64.f32 a)) (= (n1 f32) (l.cvt.f32.f64 w1)) (ret n1)" "")) 2)
+       (fx= (xa-air-opt-wasm-cvt-st-n "(l.fmul a a)" " wasm-compact-mod") 2) (fx= (xa-air-opt-wasm-cvt-st-n "(l.fmul a a)" " wasm-compact") 2)
+       (fx= (xa-air-opt-wasm-cvt-st-n "(l.fmul a a)" " opt-size") 2)))
+
+;; Wasm32 folds the pairs of a promotion only if that promotion then dies: any other use keeps all of its narrowings.
+(def- xa-air-opt-wasm-cvt-st-live-p () -> bool
+  (let ((go (lambda (rest) -> i64 (xa-air-opt-wasm-cvt-st-rest "" "q" rest))) (n2 "(= (n2 f32) (l.cvt.f32.f64 w1)) (= (s f32) (l.fadd n1 n2)) "))
+    (and (fx= (funcall go (cat n2 "(ret s)")) 0)
+         (fx= (funcall go "(= (b i64) (l.bitcast (type i64) w1)) (= (lo i32) (l.trunc (type i32) b)) (= (c f32) (l.bitcast (type f32) lo))
+                (= (s f32) (l.fadd n1 c)) (ret s)") 2)
+         (fx= (funcall go (cat n2 "(= (x f64) (l.fadd w1 w1)) (= (y f32) (l.cvt.f32.f64 x)) (= (z f32) (l.fadd s y)) (ret z)")) 4)
+         (fx= (funcall go "(jump (j w1))) (block j ((x f64)) (= (y f32) (l.cvt.f32.f64 x)) (= (s f32) (l.fadd n1 y)) (ret s)") 3)
+         (fx= (funcall go "(= (w2 f64) (l.cvt.f64.f32 n1)) (= (n2 f32) (l.cvt.f32.f64 w2)) (ret n2)") 0)
+         (fx= (funcall go "(= (w2 f64) (l.cvt.f64.f32 n1)) (= (n2 f32) (l.cvt.f32.f64 w2)) (= (x f64) (l.fadd w2 w2))
+                (= (y f32) (l.cvt.f32.f64 x)) (= (s f32) (l.fadd n2 y)) (ret s)") 3))))
+
+;; No substitution reaches a fact. Keep a promotion and all of its narrowings if a signature, block, instruction, operand or
+;; destination fact names one of them, or if the source is private. A fact about another value changes nothing.
+(def- xa-air-opt-wasm-cvt-st-facts-p () -> bool
+  (let ((go xa-air-opt-wasm-cvt-st-rest) (r "(ret n1)") (dst xa-air-opt-wasm-cvt-st-dst)
+        (n2 "(= (n2 f32) (l.cvt.f32.f64 w1)) (= (s f32) (l.fadd n1 n2)) (ret s)"))
+    (and (fx= (funcall go " ((range 0 9))" "q" r) 0) (fx= (funcall go " ((len-of q))" "q" r) 0) (fx= (funcall go "" "nt:q" r) 2)
+         (fx= (funcall go " ((len-of n1))" "q" r) 2) (fx= (funcall go " ((len-of w1))" "q" r) 2) (fx= (funcall go " ((len-of n2))" "q" n2) 3)
+         (fx= (funcall go "" "q" "(jump (j n))) (block j ((k i64 ((len-of n1)))) (ret n1)") 2)
+         (fx= (funcall go "" "q" "(= (k i64) (l.add n (i 1)) (facts (len-of n1))) (ret n1)") 2)
+         (fx= (funcall go "" "q" "(jump (j))) (block j () (= (k val) (h.refine v (len-of n1))) (ret n1)") 2)
+         (fx= (funcall dst '(("range" 0 9))) 0) (fx= (funcall dst '(("len-of" "q"))) 0)
+         (fx= (funcall dst '(("len-of" "n1"))) 2) (fx= (funcall dst '(("len-of" "w1"))) 2) (fx= (funcall dst '(("len-lin" 1 (2 "n1")))) 2))))
+
+;; DCE keeps a promotion with an explicit effect, so none of its narrowings folds. Neither does any next to a narrowing with
+;; such an effect, which stays and keeps the promotion alive.
+(def- xa-air-opt-wasm-cvt-st-eff-p () -> bool
+  (let ((go (lambda (e1 e2) -> i64 (xa-air-opt-wasm-cvt-st-left (xa-air-opt-wasm-cvt-st-fn ""
+              (cat "(= (q f32) (l.fmul a a)) (= (w1 f64) (l.cvt.f64.f32 q) " e1 ") (= (n1 f32) (l.cvt.f32.f64 w1))
+                (= (n2 f32) (l.cvt.f32.f64 w1) " e2 ") (= (s f32) (l.fadd n1 n2)) (ret s)") " (effects sync)")))))
+    (and (fx= (funcall go "" "") 0) (fx= (funcall go "(eff sync)" "") 3) (fx= (funcall go "" "(eff sync)") 3))))
+
+;; Cross-block uses in dead code need no dominance, but folding this pair would make `q` its own operand in `dead2`, which the
+;; verifier rejects. Any unreachable block keeps all pairs, even live ones.
+(def- xa-air-opt-wasm-cvt-st-dead-p () -> bool
+  (let ((go (lambda (body) -> i64 (xa-air-opt-wasm-cvt-st-left (xa-air-opt-wasm-cvt-st-fn "" body "")))))
+    (and (fx= (funcall go "(ret a)) (block dead1 () (= (w f64) (l.cvt.f64.f32 q)) (jump dead2))
+                (block dead2 () (= (m f32) (l.cvt.f32.f64 w)) (= (q f32) (l.fmul m m)) (ret q)") 2)
+         (fx= (xa-air-opt-wasm-cvt-st-rest "" "q" "(jump j)) (block j () (ret n1)") 0)
+         (fx= (xa-air-opt-wasm-cvt-st-rest "" "q" "(ret n1)) (block dead1 () (ret a)") 2))))
+
+;; Unit checks for A2a (`xa-air-opt-l-f32-cvt-fold-fn`: quiet fold, reverse-block chain, live widen, non-quiet/non-O2 skip; Wasm32 folds arithmetic only) and A2e (Wasm32 f32 FMA/FMSUB).
 (def xa-air-opt-f32-cvt-fold-diag ()
   (let* ((ir-s (cat "(air-module f32_cvt_st\n"
                     "  (func f_o2 ((a f32) (b f32) (c f32) (p f32) (bi i32)) -> (f64) (attrs loop-opt)\n"
@@ -2588,6 +2677,11 @@
             (xa-air-opt-licm-st-check (and (not (null vr)) (not (null (car vr)))) "vr")
             (xa-air-opt-licm-st-check (and (eq fn1f fn1) (eq fnsf fns)) "o1-os")
             (xa-air-opt-licm-st-check (and (not (null fnw)) (eq fnwf fnw)) "wasm-skip")
+            (xa-air-opt-licm-st-check (xa-air-opt-wasm-cvt-st-p) "wasm-cvt")
+            (xa-air-opt-licm-st-check (xa-air-opt-wasm-cvt-st-live-p) "wasm-cvt-live")
+            (xa-air-opt-licm-st-check (xa-air-opt-wasm-cvt-st-facts-p) "wasm-cvt-facts")
+            (xa-air-opt-licm-st-check (xa-air-opt-wasm-cvt-st-eff-p) "wasm-cvt-eff")
+            (xa-air-opt-licm-st-check (xa-air-opt-wasm-cvt-st-dead-p) "wasm-cvt-dead")
             (xa-air-opt-licm-st-check (and (fx< (string-find tr "l.cvt." 0) 0) (fx>= (string-find tr "(ret q)" 0) 0)) "rev-chain")
             (xa-air-opt-licm-st-check (fx< (string-find t2 "l.copy" 0) 0) "no-copy")
             (xa-air-opt-licm-st-check (and (fx< (string-find t2 "(= (n1 " 0) 0) (fx< (string-find t2 "(= (w1 " 0) 0)) "n1-w1")

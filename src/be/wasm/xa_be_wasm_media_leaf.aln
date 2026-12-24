@@ -2276,7 +2276,13 @@
        (let ((r (xa-be-wasm-op (car args) 126 nil fx mc (xa-be-wasm-slot-pre sk fx acc))))
          (cons (xa-be-wasm-set-pre d0 sk 126 fx (cons 131 (xa-obj-wasm-i64-const -8 (car r)))) (cdr r)))))))
 ;; Exact IEEE-754 RNE f64->f32 bits: 5B f32.const (+2B splat = 7B, beating 12B demote, 18B v128.const, 14-21B load_splat).
-(def xa-be-wasm-f32-exact-bits (f64-bits) (xa-be-x64-f64-to-f32-bits f64-bits))
+;; Return nil for a NaN: only the engine can tell which payload its `f32.demote_f64` gives.
+(def xa-be-wasm-f32-exact-bits (f64-bits)
+  (if (> (mod f64-bits 9223372036854775808) 9218868437227405312) nil (xa-be-x64-f64-to-f32-bits (mod f64-bits 18446744073709551616))))
+;; Push f64 `bits` narrowed to f32: one `f32.const`, or `f64.const; f32.demote_f64` for a NaN.
+(def xa-be-wasm-push-f32-bits (bits acc)
+  (let ((fb (xa-be-wasm-f32-exact-bits bits)))
+    (if (null fb) (cons 182 (xa-obj-wasm-f64-const-bits bits acc)) (xa-obj-wasm-f32-const-bits fb acc))))
 ;; True when this module reaches `rt_b_xa_try` (`!try`).
 (def xa-be-wasm-uses-try-p (mc)
   (let ((c (get mc "caps"))) (and (not (null c)) (not (null (get c "uses-try"))))))

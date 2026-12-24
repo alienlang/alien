@@ -933,12 +933,9 @@
                   (t (cons '(r-sp) (xa-obj-wasm-op 36 (xa-obj-wasm-op 106 (xa-obj-wasm-i32-const (get fx "fsz")
                        (xa-fs-wasm-lget (get fx "sp") acc)))))))))
     (if (get fx "ext-trap") (cons 0 (cons '(r-trap) (cons 16 a0))) (cons 0 a0))))
-;; Push an `f64` IEEE bit pattern rounded to `f32` via exact IEEE-754 RNE `f32.const`.
-(def- xa-fs-wasm-push-f32-bits (bits acc) (xa-obj-wasm-f32-const-bits (xa-be-wasm-f32-exact-bits bits) acc))
 
-;; Push an AIR-L operand `op` onto the Wasm stack with expected valtype `want` (`123`..`127`). A stackified
-;; single-use var (`fx["stk"]`) already sits on the operand stack, and a folded pure single-use var (`fx["dfr"]`)
-;; is computed in place by its defining instruction, so neither touches a local.
+;; Push an AIR-L operand `op` onto the Wasm stack with expected valtype `want` (`123`..`127`). No local holds a stackified
+;; single-use var (`fx["stk"]`, already on the stack) or a folded pure one (`fx["dfr"]`, computed here by its definition).
 (def- xa-fs-wasm-push-op (op want fx acc)
   (let ((tg (xa-air-v-op-tag op)) (a1 (xa-air-v-op-arg1 op)))
     (cond
@@ -961,7 +958,7 @@
          ((and (get fx "allow-fp") (fx= want 124))
           (xa-obj-wasm-f64-const-bits (xa-be-a64-f64-to-bits (f64 a1)) acc))
          ((and (get fx "allow-fp") (fx= want 125))
-          (xa-fs-wasm-push-f32-bits (xa-be-a64-f64-to-bits (f64 a1)) acc))
+          (xa-be-wasm-push-f32-bits (xa-be-a64-f64-to-bits (f64 a1)) acc))
          (t (error (cat "freestanding wasm32-none: invalid imm-i valtype " (str want))))))
       ((eq tg 'imm-f)
        (if (not (get fx "allow-fp"))
@@ -969,7 +966,7 @@
          (let ((bits (xa-be-a64-imm-f-bits a1)))
            (cond
              ((fx= want 124) (xa-obj-wasm-f64-const-bits bits acc))
-             ((fx= want 125) (xa-fs-wasm-push-f32-bits bits acc))
+             ((fx= want 125) (xa-be-wasm-push-f32-bits bits acc))
              ((fx= want 126) (xa-obj-wasm-i64-const bits acc))
              ((fx= want 127) (xa-obj-wasm-i32-const (mod bits 4294967296) acc))
              (t (error (cat "freestanding wasm32-none: invalid imm-f valtype " (str want))))))))

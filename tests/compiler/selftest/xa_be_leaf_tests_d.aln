@@ -2771,7 +2771,7 @@
        (xa-air-nf-st-blk-use "" "(tailcall (sym absent) (blk j (f 1.0)))" nil)
        (xa-air-nf-st-blk-use "" "(tailcall.u (sym absent) (blk j (f 1.0)))" nil)))
 
-;;; Binary32 identities and constants. Every body goes through the last native -O2 pass and is verified afterwards.
+;;; Binary32 identities and constants. Every body goes through the last -O2 pass and is verified afterwards.
 
 ;; Build one function over a vector `v`, raw bits `raw` and an unproven f32 `x`, with the attributes `tags`.
 (def- xa-air-f32k-st-fn (ty body tags)
@@ -2834,13 +2834,14 @@
          (a (car (vec-ref (vec-ref iv (- (vec-len iv) 1)) 3))))
     (if (and (xa-air-nf-st-mod (list out)) (eq (car a) 'imm-f)) (xa-be-x64-f64-to-f32-bits (xa-be-a64-imm-f-bits (cadr a))) nil)))
 
-;; Check `(f64-bits f32-bits exact)` rows. Rounding, overflow and underflow raise flags, so they need the token.
+;; Check `(f64-bits f32-bits exact)` rows. Rounding, overflow and underflow raise flags, so they need the token, except on
+;; Wasm32, which has neither flags nor rounding modes.
 (def- xa-air-f32k-st-consts (rows) -> bool
   (if (null rows) t
     (let* ((r (car rows)) (b (car r)) (w (nth 1 r)) (o (if (nth 2 r) w nil)))
       (and (equal (xa-air-f32k-st-const b "tgt-x64-sysv" 'closed-x64) w) (equal (xa-air-f32k-st-const b "tgt-x64-sysv" nil) o)
            (equal (xa-air-f32k-st-const b "tgt-a64" nil) o) (equal (xa-air-f32k-st-const b "tgt-a64" 'closed-x64) o)
-           (null (xa-air-f32k-st-const b "tgt-wasm" 'closed-x64))
+           (equal (xa-air-f32k-st-const b "tgt-wasm" nil) w) (equal (xa-air-f32k-st-const b "tgt-wasm" 'closed-x64) w)
            (xa-air-f32k-st-consts (cdr rows))))))
 
 ;; Only `(l.bitcast (type f64) (i K))` is a constant, and no body is native which also has the tag of another target.
@@ -2852,8 +2853,54 @@
     (and (not (funcall bits "(= (z f64) (l.bitcast (type f64) (i 0)))")) (funcall bits "(= (z f64) (l.bitcast x (i 0)))")
          (funcall bits "(= (z f64) (l.bitcast (type i64) (i 0)))") (funcall bits "(= (z f64) (l.bitcast (type f64) (i 0) (i 0)))")
          (funcall bits "(= (z f64) (l.bitcast (type f64)))") (funcall bits "(= (z f64) (l.bitcast (type f64) x))")
-         (not (funcall tags '("tgt-a64"))) (funcall tags '("tgt-a64" "tgt-wasm")) (funcall tags '("tgt-a64" "tgt-win64"))
+         (not (funcall tags '("tgt-a64"))) (not (funcall tags '("tgt-wasm"))) (funcall tags '("tgt-wasm" "wasm-compact-mod"))
+         (funcall tags '("tgt-wasm" "opt-size")) (funcall tags '("tgt-wasm" "tgt-x64-sysv")) (funcall tags '("tgt-wasm" "tgt-win64"))
+         (funcall tags '("tgt-wasm" "export-c")) (funcall tags '("tgt-a64" "tgt-wasm")) (funcall tags '("tgt-a64" "tgt-win64"))
          (funcall tags '("tgt-a64" "tgt-x64-sysv")))))
+
+;; Append sums `s1`..`sn`, each of which narrows `z` anew, to the body `acc`.
+(def- xa-air-f32k-st-sums ((i i64) (n i64) acc) -> str
+  (if (fx> i n) acc
+    (xa-air-f32k-st-sums (fx+ i 1) n
+      (cat acc "(= (k" (str i) " f32) (l.cvt.f32.f64 z)) (= (s" (str i) " f32) (l.fadd s" (str (fx- i 1)) " k" (str i) ")) "))))
+
+;; Narrow a shared 0.1 in `n` sums, and with `wide` use it as f64 too: return how many f64 constants Wasm32 keeps.
+(def- xa-air-f32k-st-shared ((n i64) wide) -> i64
+  (xa-air-f32k-st-n "f32"
+    (cat (xa-air-f32k-st-sums 1 n "(= (z f64) (l.bitcast (type f64) (i 4591870180066957722))) (= (s0 f32) (l.fmul x x)) ")
+      (if wide "(= (w f64) (l.cvt.f64.f32 x)) (= (y f64) (l.fmul w z)) (= (v32 f32) (l.cvt.f32.f64 y))" "(= (v32 f32) (l.fadd x x))")
+      " (= (out f32) (l.fadd s" (str n) " v32))") "tgt-wasm" nil "l.bitcast"))
+
+;; Narrow 0.1 twice next to the sum `k` with the destination facts `df`, in a Wasm32 body which ends with `rest`: return how many
+;; literals replace it, or -1 when the verifier rejects the result or a function without literals is not the input itself.
+(def- xa-air-f32k-st-pinned (df rest) -> i64 (xa-air-f32k-st-named "z" "" "" df rest))
+
+;; Do so for a constant named `z` with the attributes `e1`, whose second narrowing has the attributes `e2`.
+(def- xa-air-f32k-st-named (z e1 e2 df rest) -> i64
+  (let* ((f0 (xa-air-f32k-st-fn "f32" (cat "(= (" z " f64) (l.bitcast (type f64) (i 4591870180066957722)) " e1 ") (= (k f32) (l.fadd x x))
+               (= (n1 f32) (l.cvt.f32.f64 " z ")) (= (n2 f32) (l.cvt.f32.f64 " z ") " e2 ") (= (s f32) (l.fadd n1 n2)) " rest) '("tgt-wasm")))
+         (f (if (null df) f0 (xa-air-f32k-st-set-dsts f0 1 (list (list "k" "f32" df))))) (g (xa-air-opt-l-f32k-fn f nil))
+         (n (fx- 1 (xa-air-opt-st-count-op g "l.bitcast"))))
+    (if (and (xa-air-nf-st-mod (list f)) (xa-air-nf-st-mod (list g)) (or (fx= n 1) (eq g f))) n -1)))
+
+;; A fact which names the f64 constant or a narrowing keeps the constant alive, so literals would only add bytes.
+(def- xa-air-f32k-st-pinned-p () -> bool
+  (let ((r "(= (out f32) (l.fadd s k))"))
+    (and (fx= (xa-air-f32k-st-pinned nil r) 1) (fx= (xa-air-f32k-st-pinned '(("range" 0 9)) r) 1)
+         (fx= (xa-air-f32k-st-pinned '(("len-of" "z")) r) 0) (fx= (xa-air-f32k-st-pinned '(("len-lin" 1 (2 "z"))) r) 0)
+         (fx= (xa-air-f32k-st-pinned '(("len-of" "n1")) r) 0)
+         (fx= (xa-air-f32k-st-pinned nil (cat "(= (m i32) (l.add raw (i 1)) (facts (len-of z))) " r)) 0)
+         (fx= (xa-air-f32k-st-pinned nil (cat "(jump (j))) (block j () (= (m val) (h.refine v (len-of z))) " r)) 0)
+         (fx= (xa-air-f32k-st-pinned nil (cat "(jump (j raw))) (block j ((m i32 ((len-of z)))) " r)) 0)
+         (fx= (xa-air-f32k-st-pinned nil (cat "(jump (j raw))) (block j ((m i32)) " r)) 1))))
+
+;; No literal replaces a private constant, or one which DCE would keep: because of its own effect or that of a narrowing, or
+;; because some block is unreachable.
+(def- xa-air-f32k-st-kept-p () -> bool
+  (let ((r "(= (out f32) (l.fadd s k))"))
+    (and (fx= (xa-air-f32k-st-named "nt:z" "" "" nil r) 0) (fx= (xa-air-f32k-st-named "z" "(eff sync)" "" nil r) 0)
+         (fx= (xa-air-f32k-st-named "z" "" "(eff sync)" nil r) 0)
+         (fx= (xa-air-f32k-st-pinned nil "(ret s)) (block dead1 () (= (out f32) (l.fadd k k))") 0))))
 
 ;; Build a body which sums the loaded value `a` with -0.0, given facts `pf` of the parameter `n` and `df` of the sum.
 (def- xa-air-f32k-st-fact-fn (pf a df body)
@@ -2885,7 +2932,7 @@
       (= (nz f32) (l.cvt.f32.f64 nb)) (= (a f32) (l.load (type f32) v (i 11))) " body "))")) "tgt-x64-sysv" nil)))
 
 ;; Replace instruction `idx`'s destination list in block 0 of `f` and rebuild `f`'s metadata.
-(def- xa-air-f32k-st-set-dsts (f (idx i64) dsts)
+(def xa-air-f32k-st-set-dsts (f (idx i64) dsts)
   (let* ((bs (xa-air-fn-blocks f)) (b0 (vec-ref bs 0)) (iv (vec-ref b0 4)))
     (xa-air-opt-rebuild-fn f (vec-set bs 0 (vec-set b0 4 (vec-set iv idx (vec-set (vec-ref iv idx) 1 dsts)))))))
 
@@ -3007,10 +3054,10 @@
   (let* ((pr (xa-air-parse-str (read-file (car (xa-obj-cli-after-dd (sys-argv)))))) (fs (if (car pr) (xa-air-mod-funcs (cdr pr)) nil)))
     (str (xa-air-nf-st-closed (xa-obj-add-fn-attr-fns (xa-obj-add-fn-attr-fns fs "loop-opt" nil) "tgt-x64-sysv" nil)))))
 
-;; Splat a narrowed 1.0: only a 256-bit splat has a literal form. Return the tag of its scalar operand.
-(def- xa-air-f32k-st-splat (ty)
+;; Splat a narrowed 1.0: only a native 256-bit splat has a literal form. Return the tag of its scalar operand.
+(def- xa-air-f32k-st-splat (ty tag)
   (let* ((f (xa-air-f32k-st-fn ty (cat "(= (z f64) (l.bitcast (type f64) (i 4607182418800017408))) (= (k f32) (l.cvt.f32.f64 z))
-              (= (out " ty ") (v.broadcast k))") '("tgt-x64-sysv")))
+              (= (out " ty ") (v.broadcast k))") (list tag)))
          (out (xa-air-opt-l-f32k-fn f nil)) (iv (vec-ref (vec-ref (xa-air-fn-blocks out) 0) 4)))
     (if (xa-air-nf-st-mod (list out)) (car (xa-air-nf-st-last (vec-ref (vec-ref iv (- (vec-len iv) 1)) 3))) nil)))
 
@@ -3262,12 +3309,19 @@
              ("4591870180066957722" 1036831949 nil) ("4607182419068452864" 1065353216 nil) ("4607182419605323776" 1065353218 nil)
              ("9218868437227405312" 2139095040 t) ("-4503599627370496" 4286578688 t) ("5183643170566569984" 2139095039 t)
              ("9094988921128908188" 2139095040 nil) ("4039728865751334912" 8388608 t) ("4035225266123964416" 4194304 nil)
+             ("3936146074321813504" 1 nil) ("3931642474694443008" 0 nil) ("3931642474694443009" 1 nil)
+             ("3942901473762869248" 3 nil) ("4039728864677593088" 8388607 nil) ("4039728865214464000" 8388608 nil)
+             ("4039728865214463999" 8388607 nil) ("-9223372036854775807" 2147483648 nil) ("-5291729562160332800" 2147483648 nil)
+             ("5183643170835005440" 2139095040 nil) ("5183643170835005439" 2139095039 nil) ("-4039728866019770368" 4286578688 nil)
+             ("-5287225962532962305" 2147483649 nil) ("-4616189617786322944" 3212836864 nil) ("-4616189617249452032" 3212836866 nil)
              ("9221120237041090560" nil nil) ("9218868437227405313" nil nil) ("-4503599627370495" nil nil)
              ("9223372036854775808" 2147483648 t) ("18442240474082181120" 4286578688 t) ("18442240474082181121" nil nil)
              ("18446744073709551616" nil nil) ("36893488147419103232" nil nil) ("-9223372036854775809" nil nil)
              ("-18446744073709551617" nil nil) ("-36893488147419103232" nil nil)))
-         (xa-air-f32k-st-shapes-p) (xa-air-f32k-st-facts-p) (xa-air-f32k-st-raw-p)
-         (eq (xa-air-f32k-st-splat "(v f32 8)") 'imm-f) (eq (xa-air-f32k-st-splat "(v f32 4)") 'var)
+         (fx= (xa-air-f32k-st-shared 4 nil) 0) (fx= (xa-air-f32k-st-shared 5 nil) 1) (fx= (xa-air-f32k-st-shared 1 t) 1)
+         (xa-air-f32k-st-shapes-p) (xa-air-f32k-st-facts-p) (xa-air-f32k-st-pinned-p) (xa-air-f32k-st-kept-p) (xa-air-f32k-st-raw-p)
+         (eq (xa-air-f32k-st-splat "(v f32 8)" "tgt-x64-sysv") 'imm-f) (eq (xa-air-f32k-st-splat "(v f32 4)" "tgt-x64-sysv") 'var)
+         (eq (xa-air-f32k-st-splat "(v f32 8)" "tgt-wasm") 'var)
          (eq size (xa-air-opt-l-f32k-fn size 'closed-x64)) (eq bare (xa-air-opt-l-f32k-fn bare 'closed-x64))
          (eq win (xa-air-opt-l-f32k-fn win 'closed-x64)) (eq wc (xa-air-opt-l-f32k-fn wc 'closed-x64)))))
 

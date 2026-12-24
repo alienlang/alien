@@ -184,14 +184,14 @@
          (boxed (let ((r (xa-be-wasm-int-val a1 mc acc))) (cons (xa-be-wasm-conv 126 want (car r)) (cdr r))))
          ((fx= want 127) (cons (xa-obj-wasm-i32-const a1 acc) mc))
          ((fx= want 124) (cons (xa-obj-wasm-f64-const-bits (xa-be-a64-f64-to-bits (f64 a1)) acc) mc))
-         ((fx= want 125) (cons (cons 182 (xa-obj-wasm-f64-const-bits (xa-be-a64-f64-to-bits (f64 a1)) acc)) mc))
+         ((fx= want 125) (cons (xa-be-wasm-push-f32-bits (xa-be-a64-f64-to-bits (f64 a1)) acc) mc))
          (t (cons (xa-obj-wasm-i64-const a1 acc) mc))))
       ((eq tag 'imm-f)
        (let ((bits (xa-be-a64-imm-f-bits a1)))
          (cond
            (boxed (let ((r (xa-be-wasm-static-f64-box bits mc acc))) (cons (xa-be-wasm-conv 126 want (car r)) (cdr r))))
            ((fx= want 124) (cons (xa-obj-wasm-f64-const-bits bits acc) mc))
-           ((fx= want 125) (cons (xa-obj-wasm-f32-const-bits (xa-be-wasm-f32-exact-bits bits) acc) mc))
+           ((fx= want 125) (cons (xa-be-wasm-push-f32-bits bits acc) mc))
            ((fx= want 127) (cons (xa-obj-wasm-i32-const (mod bits 4294967296) acc) mc))
            (t (cons (xa-obj-wasm-i64-const bits acc) mc)))))
       ((eq tag 'imm-nil) (cons (xa-be-wasm-conv 126 want (xa-obj-wasm-i64-const 7 acc)) mc))
@@ -1339,18 +1339,18 @@
           (xa-obj-wasm-local-get (get fx "tsb"))
           (xa-obj-wasm-mem 41 3 (fx* 8 (fx+ (get fx "K") j))))))))
 ;; Lower conversion/bit ops with a single operand.
-;; Return exact IEEE-754 RNE f32 u32 bits when `src` is an `imm-f` or treed `(l.bitcast (type f64) (imm-i bits))`, else nil.
+;; Return exact IEEE-754 RNE f32 u32 bits when `src` is a non-NaN `imm-f` or treed `(l.bitcast (type f64) (imm-i bits))`, else nil.
 (def xa-be-wasm-cvt-f32-const-bits (src fx)
   (let ((tg (xa-air-v-op-tag src)))
     (cond
-      ((eq tg 'imm-f) (xa-be-x64-f64-to-f32-bits (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 src))))
+      ((eq tg 'imm-f) (xa-be-wasm-f32-exact-bits (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 src))))
       ((eq tg 'var)
        (let ((tr (xa-be-wasm-tree-of (xa-air-v-op-arg1 src) fx)))
          (if (and (not (null tr)) (equal (str (xa-air-inst-op tr)) "l.bitcast"))
            (let* ((as (xa-air-inst-args tr))
                   (a (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type)) (nth 1 as) (car as))))
              (if (and (not (null a)) (eq (xa-air-v-op-tag a) 'imm-i))
-               (xa-be-x64-f64-to-f32-bits (xa-air-v-op-arg1 a)) nil))
+               (xa-be-wasm-f32-exact-bits (xa-air-v-op-arg1 a)) nil))
            nil)))
       (t nil))))
 
