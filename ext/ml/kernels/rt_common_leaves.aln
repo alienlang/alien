@@ -115,21 +115,13 @@
 ;; Strict ASCII u64/i64/hex/scalar-int parsing and decimal u64 formatting.
 (def xa-cmn-parse-src ()
   '(
+    ;; @fs-helpers: cmn_ parse_u64_span fmt_u64_at
+
     ;; Parses strict unsigned decimal ASCII digits in s[start..len(s)); writes u64 to out[0..8), returns 1 ok / 0 fail.
     (def- cmn_parse_u64_from ((s (slice u8)) (start i64) (out (slice u8 mut))) -> i64
       (let ((n i64 (len s)))
-        (if (or (< start 0) (>= start n) (< (len out) 8)) (return 0))
-        (let ((i i64 start) (v i64 0))
-          (while (< i n)
-            (let ((d i64 (- (at s i) 48)))
-              (if (or (< d 0) (> d 9)) (return 0))
-              (if (or (u> v 1844674407370955161)
-                      (and (= v 1844674407370955161) (> d 5)))
-                (return 0))
-              (set! v (+ (* v 10) d)))
-            (set! i (+ i 1)))
-          (put-u64! out 0 v)
-          (return 1))))
+        (if (or (< start 0) (>= start n)) (return 0))
+        (return (call-leaf cmn_parse_u64_span s start (- n start) out))))
 
     ;; Parses strict unsigned 64-bit decimal integer (no sign, no whitespace); returns 1 ok / 0 fail.
     (def cmn_as_parse_u64 ((s (slice u8)) (out (slice u8 mut))) -> i64
@@ -173,23 +165,7 @@
 
     ;; Formats unsigned 64-bit integer v into dst[0..n) without NUL (requires len(dst) >= 20); returns n.
     (def cmn_as_fmt_u64 ((dst (slice u8 mut)) (v i64)) -> i64
-      (if (< (len dst) 20) (return 0))
-      (let ((cur i64 v) (cnt i64 0))
-        (while (= 1 1)
-          (let* ((q i64 (shr (umulh cur -3689348814741910323) 3))
-                 (r i64 (- cur (* q 10))))
-            (put! dst cnt (+ 48 r))
-            (set! cnt (+ cnt 1))
-            (set! cur q)
-            (if (= cur 0) (break))))
-        (let ((lo i64 0) (hi i64 (- cnt 1)))
-          (while (< lo hi)
-            (let ((a i64 (at dst lo)) (b i64 (at dst hi)))
-              (put! dst lo b)
-              (put! dst hi a))
-            (set! lo (+ lo 1))
-            (set! hi (- hi 1))))
-        (return cnt)))
+      (return (call-leaf cmn_fmt_u64_at dst 0 v)))
 
     ;; Parses integer/bool/u8 scalar tokens and fixed-width hex float bit tokens into out[0..8).
     ;; Returns: 1 = parsed into out[0..8), 0 = invalid, 2 = non-hex float token (caller uses strtof/strtod).

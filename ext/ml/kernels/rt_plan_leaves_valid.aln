@@ -766,8 +766,28 @@
               (set! j (+ j 1)))
             (return 1)))))
 
+    ;; @fs-helpers: w6v_ fmt_u64_at
+
+    ;; A short buffer keeps the least significant digits that fit, in decimal order. The runtime
+    ;; always reserves at least 20 digits per handle, but smaller direct callers rely on this truncation.
+    (def- w6v_fmt_short ((buf (slice u8 mut)) (start i64) (lim i64) (v i64)) -> i64
+      (let ((pos i64 start))
+        (while (< pos lim)
+          (let ((q i64 (shr (umulh v -3689348814741910323) 3)))
+            (put! buf pos (+ 48 (- v (* q 10))))
+            (set! pos (+ pos 1))
+            (if (= q 0) (break))
+            (set! v q)))
+        (let ((l i64 start) (rr i64 (- pos 1)))
+          (while (< l rr)
+            (let ((tmp i64 (at buf l)))
+              (put! buf l (at buf rr))
+              (put! buf rr tmp)
+              (set! l (+ l 1))
+              (set! rr (- rr 1)))))
+        (return pos)))
+
     ;; Stamps slot epochs and formats hs[0..n_out) into out_buf as space-separated decimal ASCII + NUL.
-    ;; Uses exact Hacker's Delight unsigned /10 magic constant (0xCCCCCCCCCCCCCCCD, shift 3) via umulh.
     ;; st_slots: st->slots[32768]. hs_ep: uint64_t[n_out + 1] (last u64 holds epoch_depth).
     (def w6v_format_u64_into ((st_slots (slice u8 mut)) (hs_ep (slice u8)) (out_buf (slice u8 mut))) -> i64
       (let ((sn i64 (len st_slots)) (hn i64 (len hs_ep)) (bn i64 (len out_buf)))
@@ -782,19 +802,9 @@
                   (if (and (!= (at st_slots so) 0) (= (load-u64 st_slots (+ so 8)) gn) (= (at st_slots (+ so 56)) 0))
                     (put-u32! st_slots (+ so 16) (bit-and ep 4294967295)))))
               (if (and (> i 0) (< pos lim)) (progn (put! out_buf pos 32) (set! pos (+ pos 1))))
-              (let ((ds i64 pos) (v i64 h))
-                (if (= v 0)
-                  (if (< pos lim) (progn (put! out_buf pos 48) (set! pos (+ pos 1))))
-                  (while (and (!= v 0) (< pos lim))
-                    (let ((q i64 (shr (umulh v -3689348814741910323) 3)))
-                      (put! out_buf pos (+ 48 (- v (* q 10))))
-                      (set! pos (+ pos 1))
-                      (set! v q))))
-                (let ((l i64 ds) (rr i64 (- pos 1)))
-                  (while (< l rr)
-                    (let ((tmp i64 (at out_buf l)))
-                      (put! out_buf l (at out_buf rr)) (put! out_buf rr tmp)
-                      (set! l (+ l 1)) (set! rr (- rr 1)))))))
+              (if (>= (- lim pos) 20)
+                (set! pos (+ pos (call-leaf w6v_fmt_u64_at out_buf pos h)))
+                (set! pos (call-leaf w6v_fmt_short out_buf pos lim h))))
             (set! i (+ i 1)))
           (put! out_buf pos 0)
           (return 1))))

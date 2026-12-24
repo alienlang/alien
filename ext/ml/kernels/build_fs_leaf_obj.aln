@@ -397,6 +397,123 @@
 ;; Shared Typed Alien-S @fs-helpers directive splicing
 ;; ---------------------------------------------------------------------------
 
+;; Returns the shared Typed Alien-S strict decimal u64 span parser template with __P__ prefix.
+(def- fs-helper-parse-u64-span () -> str
+  (string-join
+    (list
+      "    (def- __P__parse_u64_span ((s (slice u8)) (off i64) (n i64) (out (slice u8 mut))) -> i64"
+      "      (let ((slen i64 (len s)))"
+      "        (if (or (<= n 0) (< off 0) (< slen 0) (>= off slen) (> n (- slen off))"
+      "                (slice-null? s) (slice-null? out) (< (len out) 8))"
+      "          (return 0))"
+      "        (if (= n 1)"
+      "          (let ((d0 i64 (- (at s off) 48)))"
+      "            (if (u> d0 9) (return 0))"
+      "            (put-u64! out 0 d0)"
+      "            (return 1)))"
+      "        (let ((p i64 off) (end i64 (+ off n)) (v i64 0))"
+      "          (if (> end slen) (return 0))"
+      "          (if (<= n 19)"
+      "            (progn"
+      "              (let ((end4 i64 (- end 4)))"
+      "                (while (<= p end4)"
+      "                  (let ((d i64 (bit-xor (load-u32 s p) 808464432)))"
+      "                    (if (!= (bit-and (bit-or (+ d 101058054) d) 4042322160) 0)"
+      "                      (return 0))"
+      "                    (let* ((d1 i64 (bit-and (shr (* d 2561) 8) 16711935))"
+      "                           (cv i64 (bit-and (shr (* d1 6553601) 16) 65535)))"
+      "                      (set! v (+ (* v 10000) cv))))"
+      "                  (set! p (+ p 4))))"
+      "              (while (< p end)"
+      "                (let ((d i64 (- (at s p) 48)))"
+      "                  (if (u> d 9) (return 0))"
+      "                  (set! v (+ (* v 10) d)))"
+      "                (set! p (+ p 1))))"
+      "            (while (< p end)"
+      "              (let ((d i64 (- (at s p) 48)))"
+      "                (if (u> d 9) (return 0))"
+      "                (if (u>= v 1844674407370955161)"
+      "                  (if (or (u> v 1844674407370955161) (> d 5))"
+      "                    (return 0)))"
+      "                (set! v (+ (* v 10) d)))"
+      "              (set! p (+ p 1))))"
+      "          (put-u64! out 0 v)"
+      "          (return 1))))")
+    "\n"))
+
+;; Returns the shared Typed Alien-S decimal u64 formatter template with __P__ prefix.
+(def- fs-helper-fmt-u64-at () -> str
+  (string-join
+    (list
+      "    (def- __P__fmt_u64_at ((dst (slice u8 mut)) (start i64) (v i64)) -> i64"
+      "      (let ((dlen i64 (len dst)))"
+      "        (if (or (slice-null? dst) (< dlen 20) (u> start (- dlen 20)))"
+      "          (return 0))"
+      "        (if (u< v 10)"
+      "          (progn (put-u8! dst start (bit-and (+ 48 v) 255)) (return 1)))"
+      "        (if (u< v 100)"
+      "          (let* ((q i64 (shr (* v 205) 11))"
+      "                 (r i64 (- v (* q 10))))"
+      "            (put-u16! dst start (bit-and (bit-or (+ 48 q) (shl (+ 48 r) 8)) 65535))"
+      "            (return 2)))"
+      "        (let ((cur i64 v) (tail8 i64 0) (k8 i64 0) (mid4 i64 0) (has4 i64 0))"
+      "          (if (u>= cur 100000000)"
+      "            (let* ((q1 i64 (shr (umulh cur -6067343680855748867) 26))"
+      "                   (r1 i64 (- cur (* q1 100000000))))"
+      "              (set! tail8 r1)"
+      "              (set! k8 1)"
+      "              (set! cur q1)"
+      "              (if (u>= cur 100000000)"
+      "                (let* ((q2 i64 (shr (umulh cur -6067343680855748867) 26))"
+      "                       (r2 i64 (- cur (* q2 100000000))))"
+      "                  (set! tail8 (bit-or r2 (shl r1 32)))"
+      "                  (set! k8 2)"
+      "                  (set! cur q2)))))"
+      "          (if (u>= cur 10000)"
+      "            (let ((q3 i64 (shr (* cur 1759218605) 44)))"
+      "              (set! mid4 (- cur (* q3 10000)))"
+      "              (set! has4 1)"
+      "              (set! cur q3)))"
+      "          (let* ((h0 i64 (shr (* cur 5243) 19))"
+      "                 (p0 i64 (bit-or h0 (shl (- cur (* h0 100)) 16)))"
+      "                 (t0 i64 (bit-and (shr (* p0 205) 11) 983055))"
+      "                 (b4 i64 (bit-or t0 (shl (- p0 (* t0 10)) 8)))"
+      "                 (tz i64 (ctz b4))"
+      "                 (lead i64 (- 4 (shr tz 3)))"
+      "                 (w i64 (shr (bit-or b4 808464432) (bit-and tz -8))))"
+      "            (if (and (= has4 0) (= k8 0))"
+      "              (progn"
+      "                (if (= lead 4)"
+      "                  (progn (put-u32! dst start (bit-and w 4294967295)) (return 4)))"
+      "                (put-u16! dst start (bit-and w 65535))"
+      "                (put-u8! dst (+ start 2) (bit-and (shr w 16) 255))"
+      "                (return lead)))"
+      "            (put-u32! dst start (bit-and w 4294967295))"
+      "            (let ((p i64 (+ start lead)))"
+      "              (if (!= has4 0)"
+      "                (let* ((hc i64 (shr (* mid4 5243) 19))"
+      "                       (pc i64 (bit-or hc (shl (- mid4 (* hc 100)) 16)))"
+      "                       (tc i64 (bit-and (shr (* pc 205) 11) 983055))"
+      "                       (wc i64 (bit-or (bit-or tc (shl (- pc (* tc 10)) 8)) 808464432)))"
+      "                  (put-u32! dst p (bit-and wc 4294967295))"
+      "                  (set! p (+ p 4))))"
+      "              (while (> k8 0)"
+      "                (let* ((c8 i64 (bit-and tail8 4294967295))"
+      "                       (rh i64 (shr (* c8 1759218605) 44))"
+      "                       (rl i64 (- c8 (* rh 10000)))"
+      "                       (hh i64 (shr (* rh 5243) 19))"
+      "                       (lh i64 (shr (* rl 5243) 19))"
+      "                       (pk i64 (bit-or (bit-or hh (shl (- rh (* hh 100)) 16))"
+      "                                       (bit-or (shl lh 32) (shl (- rl (* lh 100)) 48))))"
+      "                       (ts i64 (bit-and (shr (* pk 205) 11) 4222189076152335))"
+      "                       (w8 i64 (bit-or (bit-or ts (shl (- pk (* ts 10)) 8)) 3472328296227680304)))"
+      "                  (put-u64! dst p w8)"
+      "                  (set! tail8 (shr tail8 32))"
+      "                  (set! p (+ p 8))"
+      "                  (set! k8 (- k8 1))))"
+      "              (return (- p start)))))))")
+    "\n"))
+
 ;; Returns one shared Typed Alien-S helper definition templated with __P__ prefix, or raises if unknown.
 (def- fs-helper-template ((name str)) -> str
   (cond
@@ -509,6 +626,8 @@
          "                (if (or (> rem half) (and (= rem half) (!= (bit-and q 1) 0))) (set! q (+ q 1)))"
          "                (return (bit-or s16 q))))))))")
        "\n"))
+    ((equal name "parse_u64_span") (fs-helper-parse-u64-span))
+    ((equal name "fmt_u64_at") (fs-helper-fmt-u64-at))
     (t (error (cat "build_fs_leaf_obj: unknown @fs-helpers entry: " name)))))
 
 ;; Joins non-empty helper templates for names with prefix substitution.
@@ -1507,6 +1626,17 @@
                 "rt_w10d_cuda_shampoo_cg_leaves_b.o"))
     nil))
 
+;; Returns true iff batch selector sel includes Wave C7A (alien_ml_rt_lib.c FFI) leaves.
+(def- c7a-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "c7a") (equal sel "c7a-rt-lib") (equal sel "fs-leaves")))
+
+;; Returns Wave C7A freestanding Typed Alien-S leaf specs.
+(def- c7a-leaf-specs ((sel str)) -> (list (list str))
+  (if (c7a-selected-p sel)
+    (list (list "ext/ml/kernels/rt_lib_ffi_leaves.aln" "auto" "rt_lib_ffi_leaves.o"))
+    nil))
+
 ;; Returns true iff batch selector sel includes Wave C8B (Conv1D/TTS/Whisper/Omni/Omni-Talker) leaves.
 (def- c8b-selected-p ((sel str)) -> bool
   (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
@@ -1520,7 +1650,7 @@
           (list "ext/ml/kernels/rt_c8b_audio_omni_leaves.aln" "auto" "rt_c8b_audio_omni_leaves.o" "" "fp-simd"))
     nil))
 
-;; Returns all selected Wave 1B..11 + Wave C7B/C8B + Wave 7B + Wave 8D + Wave 8A/8B/8C/8E/8F + Wave 7-DLPack-FeatPrep freestanding Typed Alien-S leaf specs.
+;; Returns all selected Wave 1B..11 + Wave C7A/C7B/C8B + Wave 7B + Wave 8D + Wave 8A/8B/8C/8E/8F + Wave 7-DLPack-FeatPrep freestanding Typed Alien-S leaf specs.
 (def- w2-leaf-specs ((sel str)) -> (list (list str))
   (let* ((want-b2 (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2b2")))
          (want-w5a (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w5a")))
@@ -1547,7 +1677,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7b-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (c7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (c9e-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (w8f-leaf-specs sel) (append (w8e-io-ckpt-leaf-specs sel) (append (w7-dlpack-feat-leaf-specs sel) (append (w10-hopper-flash-leaf-specs sel) (append (c7b-leaf-specs sel) (append (w8d-nccl-tp-ep-leaf-specs sel) (append (w11-cuda-dist-graph-leaf-specs sel) (append (w10a-plan-p2-leaf-specs sel) (w10b-path-cluster-leaf-specs sel) (w10c-cuda-attn-opt-leaf-specs sel) (w10d-shampoo-cg-leaf-specs sel) (c8b-leaf-specs sel))))))))))))))))))))))))))))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7b-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (c7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (c9e-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (w8f-leaf-specs sel) (append (w8e-io-ckpt-leaf-specs sel) (append (w7-dlpack-feat-leaf-specs sel) (append (w10-hopper-flash-leaf-specs sel) (append (c7b-leaf-specs sel) (append (w8d-nccl-tp-ep-leaf-specs sel) (append (w11-cuda-dist-graph-leaf-specs sel) (append (w10a-plan-p2-leaf-specs sel) (w10b-path-cluster-leaf-specs sel) (w10c-cuda-attn-opt-leaf-specs sel) (w10d-shampoo-cg-leaf-specs sel) (c7a-leaf-specs sel) (c8b-leaf-specs sel))))))))))))))))))))))))))))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1637,6 +1767,7 @@
       (if (w10b-path-cluster-selected-p sel) (list "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES") nil)
       (if (w10c-cuda-attn-opt-selected-p sel) (list "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES") nil)
       (if (w10d-shampoo-cg-selected-p sel) (list "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES") nil)
+      (if (c7a-selected-p sel) (list "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES") nil)
       (if (c8b-selected-p sel) (list "-DALIEN_ML_HAVE_C8B_LEAVES") nil))))
 
 ;; Tail-recursively builds each leaf in specs and collects its output object path.

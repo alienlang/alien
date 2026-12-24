@@ -703,6 +703,59 @@
   (chk! (cat bin " missing required public dynamic symbol: " pub)
         (and (not (null dyn-map)) (get-or dyn-map pub nil))))
 
+;; Exercise ELF symbol-table bounds, visibility, and exact public names independently of Mach-O.
+(def- selftest-elf-symbols! ((strtab1 str)) -> bool (!io !try)
+  (let* ((elf-rel-bss (mk-synth-elf64-rel 48 1048576 0))
+         (elf-rel-misalign (mk-synth-elf64-rel 50 0 16))
+         (elf-dyn-good (mk-synth-elf64-dyn 11 456 48 24 0 1048576 16))
+         ;; Replace only the 24-byte string table with "\0_alien_ml_ffi_create\0" plus padding.
+         (elf-dyn-underscore (bytes-concat (list (sub elf-dyn-good 0 384) strtab1 (zpad 2)
+                                                 (sub elf-dyn-good 408 (len elf-dyn-good)))))
+         (elf-dyn-prot (mk-synth-elf64-dyn 11 456 48 24 3 0 16))
+         (elf-dyn-hidden (mk-synth-elf64-dyn 11 456 48 24 2 0 16))
+         (elf-dyn-internal (mk-synth-elf64-dyn 11 456 48 24 1 0 16))
+         (elf-dyn-ent32 (mk-synth-elf64-dyn 11 456 64 32 0 0 32))
+         (elf-dyn-ent48 (mk-synth-elf64-dyn 11 456 96 48 0 0 48))
+         (elf-dyn-oob (mk-synth-elf64-dyn 11 456 72 24 0 0 0))
+         (elf-dyn-misalign (mk-synth-elf64-dyn 11 456 50 24 0 0 16))
+         (elf-dyn-zero-ent (mk-synth-elf64-dyn 11 456 48 0 0 0 16))
+         (elf-dyn-no-ds (mk-synth-elf64-dyn 1 456 48 0 0 0 16)))
+    (chk! "ELF64 ET_REL accepts SHT_NOBITS .bss sh_size (1048576) > file_len"
+          (equal (parse-elf64-leaf elf-rel-bss 62) (list "c7b_ok")))
+    (let ((eg (parse-elf64-bin-syms elf-dyn-good t)))
+      (chk! "ELF64 ET_DYN positive control with large .bss exports alien_ml_ffi_create (STV_DEFAULT)"
+            (get-or (at eg 1) "alien_ml_ffi_create" nil)))
+    (let ((ep (parse-elf64-bin-syms elf-dyn-prot t)))
+      (chk! "ELF64 ET_DYN positive control accepts STV_PROTECTED export"
+            (get-or (at ep 1) "alien_ml_ffi_create" nil)))
+    ;; Sol M2 + ELF64 ET_REL + ET_DYN negative controls (exact sh_entsize==24 and st_other visibility)
+    (expect-reject! "ELF64 ET_DYN sh_entsize=32 rejected" "bad sh_entsize"
+                    (lambda () (parse-elf64-bin-syms elf-dyn-ent32 t)))
+    ;; 96 is divisible by both 24 and 48, so alignment cannot explain rejection.
+    (expect-reject! "ELF64 ET_DYN sh_entsize=48 with sh_size=96 rejected" "bad sh_entsize"
+                    (lambda () (parse-elf64-bin-syms elf-dyn-ent48 t)))
+    (let ((eu (parse-elf64-bin-syms elf-dyn-underscore t)))
+      (chk! "ELF64 preserves the leading underscore in .dynsym" (get-or (at eu 1) "_alien_ml_ffi_create" nil))
+      (expect-reject! "ELF64 _alien_ml_ffi_create is a distinct export" "missing required public dynamic symbol"
+                      (lambda () (check-pub-dyn! "underscore.so" "alien_ml_ffi_create" (at eu 1)))))
+    (let ((eh (parse-elf64-bin-syms elf-dyn-hidden t)))
+      (expect-reject! "ELF64 ET_DYN STV_HIDDEN alien_ml_ffi_create rejected" "missing required public dynamic symbol"
+                      (lambda () (check-pub-dyn! "hidden.so" "alien_ml_ffi_create" (at eh 1)))))
+    (let ((ei (parse-elf64-bin-syms elf-dyn-internal t)))
+      (expect-reject! "ELF64 ET_DYN STV_INTERNAL alien_ml_ffi_create rejected" "missing required public dynamic symbol"
+                      (lambda () (check-pub-dyn! "internal.so" "alien_ml_ffi_create" (at ei 1)))))
+    (expect-reject! "ELF64 ET_REL misaligned SHT_SYMTAB" "misaligned sh_size"
+                    (lambda () (parse-elf64-leaf elf-rel-misalign 62)))
+    (expect-reject! "ELF64 ET_DYN OOB SHT_DYNSYM" "offset+size OOB"
+                    (lambda () (parse-elf64-bin-syms elf-dyn-oob t)))
+    (expect-reject! "ELF64 ET_DYN misaligned SHT_DYNSYM" "misaligned sh_size"
+                    (lambda () (parse-elf64-bin-syms elf-dyn-misalign t)))
+    (expect-reject! "ELF64 ET_DYN zero sh_entsize" "bad sh_entsize"
+                    (lambda () (parse-elf64-bin-syms elf-dyn-zero-ent t)))
+    (expect-reject! "ELF64 ET_DYN missing SHT_DYNSYM" "missing SHT_DYNSYM"
+                    (lambda () (parse-elf64-bin-syms elf-dyn-no-ds t)))
+    t))
+
 ;; Unconditional Pure-Alien positive + negative controls covering EVERY Mach-O 64 and ELF64 rejection path.
 (def- selftest-binary-parsers! ((eb str) (mb str)) -> bool (!io !try)
   (let* (;; 1. Mach-O ULEB128 overflows: 9-byte 2^60, 9-byte 2^61-40, shift-56 continuation, OOB term, OOB child, 20-layer DAG
@@ -770,23 +823,7 @@
          (macho-trie-dup (mk-macho-dylib 3 88 (bytes-concat (list lc-sym-160 lc-trie-200 lc-info-200 (zpad 40) nlist1 strtab1 (zpad 2) good-trie))))
          (lc-sym-oob (bytes-concat (list (enc-u32 2) (enc-u32 24) (enc-u32 4096) (enc-u32 2) (enc-u32 120) (enc-u32 22))))
          (macho-sym-oob (mk-macho-dylib 2 40 (bytes-concat (list lc-sym-oob lc-trie-ok (zpad 32) nlist1 strtab1 (zpad 2) good-trie))))
-         (macho-sym-unterm (mk-macho-dylib 2 40 (bytes-concat (list lc-sym lc-trie-ok (zpad 32) nlist1 strtab-unterm (zpad 2) good-trie))))
-         ;; 3. ELF64 ET_REL (.bss SHT_NOBITS > file_len) & ET_DYN (.dynsym bounds/alignment/exact entsize==24/visibility/missing)
-         (elf-rel-bss (mk-synth-elf64-rel 48 1048576 0))
-         (elf-rel-misalign (mk-synth-elf64-rel 50 0 16))
-         (elf-dyn-good (mk-synth-elf64-dyn 11 456 48 24 0 1048576 16))
-         ;; Replace only the 24-byte string table with "\0_alien_ml_ffi_create\0" plus padding.
-         (elf-dyn-underscore (bytes-concat (list (sub elf-dyn-good 0 384) strtab1 (zpad 2)
-                                                 (sub elf-dyn-good 408 (len elf-dyn-good)))))
-         (elf-dyn-prot (mk-synth-elf64-dyn 11 456 48 24 3 0 16))
-         (elf-dyn-hidden (mk-synth-elf64-dyn 11 456 48 24 2 0 16))
-         (elf-dyn-internal (mk-synth-elf64-dyn 11 456 48 24 1 0 16))
-         (elf-dyn-ent32 (mk-synth-elf64-dyn 11 456 64 32 0 0 32))
-         (elf-dyn-ent48 (mk-synth-elf64-dyn 11 456 96 48 0 0 48))
-         (elf-dyn-oob (mk-synth-elf64-dyn 11 456 72 24 0 0 0))
-         (elf-dyn-misalign (mk-synth-elf64-dyn 11 456 50 24 0 0 16))
-         (elf-dyn-zero-ent (mk-synth-elf64-dyn 11 456 48 0 0 0 16))
-         (elf-dyn-no-ds (mk-synth-elf64-dyn 1 456 48 0 0 0 16)))
+         (macho-sym-unterm (mk-macho-dylib 2 40 (bytes-concat (list lc-sym lc-trie-ok (zpad 32) nlist1 strtab-unterm (zpad 2) good-trie)))))
     ;; Real .o header negative checks
     (expect-reject! "ELF64 wrong e_machine" "e_machine" (lambda () (parse-elf64-leaf (patch-u16 eb 18 183) 62)))
     (expect-reject! "Mach-O wrong cputype" "cputype" (lambda () (parse-macho64-leaf (patch-u32 mb 4 16777223) 16777228)))
@@ -805,14 +842,6 @@
             (get-or (at ml 1) "c7b_interact_validate_op" nil))
       (expect-reject! "dyld export trie leak caught by audit" "dynamic export leak"
                       (lambda () (check-all-absent! "synthetic.dylib" "dynamic export leak" (all-c7b-syms) (at ml 1)))))
-    (chk! "ELF64 ET_REL accepts SHT_NOBITS .bss sh_size (1048576) > file_len"
-          (equal (parse-elf64-leaf elf-rel-bss 62) (list "c7b_ok")))
-    (let ((eg (parse-elf64-bin-syms elf-dyn-good t)))
-      (chk! "ELF64 ET_DYN positive control with large .bss exports alien_ml_ffi_create (STV_DEFAULT)"
-            (get-or (at eg 1) "alien_ml_ffi_create" nil)))
-    (let ((ep (parse-elf64-bin-syms elf-dyn-prot t)))
-      (chk! "ELF64 ET_DYN positive control accepts STV_PROTECTED export"
-            (get-or (at ep 1) "alien_ml_ffi_create" nil)))
     ;; Sol M1 negative controls: positive-export MUST come from dyld export trie (NEVER seeded from LC_SYMTAB),
     ;; and malformed/truncated/trailing-garbage terminal payloads MUST fail closed.
     (let ((mso (parse-macho64-bin-syms macho-symtab-only-pub)))
@@ -867,33 +896,7 @@
                     (lambda () (parse-macho64-bin-syms macho-sym-oob)))
     (expect-reject! "Mach-O unterminated LC_SYMTAB string" "unterminated string"
                     (lambda () (parse-macho64-bin-syms macho-sym-unterm)))
-    ;; Sol M2 + ELF64 ET_REL + ET_DYN negative controls (exact sh_entsize==24 and st_other visibility)
-    (expect-reject! "ELF64 ET_DYN sh_entsize=32 rejected" "bad sh_entsize"
-                    (lambda () (parse-elf64-bin-syms elf-dyn-ent32 t)))
-    ;; 96 is divisible by both 24 and 48, so alignment cannot explain rejection.
-    (expect-reject! "ELF64 ET_DYN sh_entsize=48 with sh_size=96 rejected" "bad sh_entsize"
-                    (lambda () (parse-elf64-bin-syms elf-dyn-ent48 t)))
-    (let ((eu (parse-elf64-bin-syms elf-dyn-underscore t)))
-      (chk! "ELF64 preserves the leading underscore in .dynsym" (get-or (at eu 1) "_alien_ml_ffi_create" nil))
-      (expect-reject! "ELF64 _alien_ml_ffi_create is a distinct export" "missing required public dynamic symbol"
-                      (lambda () (check-pub-dyn! "underscore.so" "alien_ml_ffi_create" (at eu 1)))))
-    (let ((eh (parse-elf64-bin-syms elf-dyn-hidden t)))
-      (expect-reject! "ELF64 ET_DYN STV_HIDDEN alien_ml_ffi_create rejected" "missing required public dynamic symbol"
-                      (lambda () (check-pub-dyn! "hidden.so" "alien_ml_ffi_create" (at eh 1)))))
-    (let ((ei (parse-elf64-bin-syms elf-dyn-internal t)))
-      (expect-reject! "ELF64 ET_DYN STV_INTERNAL alien_ml_ffi_create rejected" "missing required public dynamic symbol"
-                      (lambda () (check-pub-dyn! "internal.so" "alien_ml_ffi_create" (at ei 1)))))
-    (expect-reject! "ELF64 ET_REL misaligned SHT_SYMTAB" "misaligned sh_size"
-                    (lambda () (parse-elf64-leaf elf-rel-misalign 62)))
-    (expect-reject! "ELF64 ET_DYN OOB SHT_DYNSYM" "offset+size OOB"
-                    (lambda () (parse-elf64-bin-syms elf-dyn-oob t)))
-    (expect-reject! "ELF64 ET_DYN misaligned SHT_DYNSYM" "misaligned sh_size"
-                    (lambda () (parse-elf64-bin-syms elf-dyn-misalign t)))
-    (expect-reject! "ELF64 ET_DYN zero sh_entsize" "bad sh_entsize"
-                    (lambda () (parse-elf64-bin-syms elf-dyn-zero-ent t)))
-    (expect-reject! "ELF64 ET_DYN missing SHT_DYNSYM" "missing SHT_DYNSYM"
-                    (lambda () (parse-elf64-bin-syms elf-dyn-no-ds t)))
-    t))
+    (selftest-elf-symbols! strtab1)))
 
 ;; Verifies every symbol in ks is present in m.
 (def- check-all-present! ((bin str) (ks (list str)) (m (map str bool))) -> bool
@@ -994,7 +997,7 @@
                      "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
                      "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
                      "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES"
-                     "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"))
+                     "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"))
          (r1 (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Iext/ml") defs (list f1)) ""))
          (r2 (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Iext/ml") defs (list f2)) ""))
          (r3 (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Iext/ml") defs (list "ext/ml/alien_recsys_e2e.c")) ""))

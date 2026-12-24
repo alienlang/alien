@@ -1,0 +1,176 @@
+;;; tests/ml/ffi/m18_c7a_rt_lib_rpc_perf_cabi_test.aln
+;;; Pure-Alien C-ABI framing and tiny CPU PLAN_RUN throughput checks for Wave C7A.
+;;; The runner forwards ALIEN_ML_C7A_BASE_BATCH_NS for a matched 256-call baseline.
+;;; Without it, report timing only for PLAN_RUN. The framing guard always runs.
+;;; Links directly against isolated tmp libalien_ml_rt.{so,dylib}. A 1 MiB line whose only embedded LF is
+;;; its second to last byte makes alien_ml_ffi_rpc copy the line and run its NUL, CR and LF scans to the end,
+;;; then reply before dispatch, so no PING parsing is timed. The same memcpy and three memchr calls in this
+;;; process are the baseline. Any byte loop in the framer fails closed.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-memchr "memchr" ((s c-ptr) (c i32) (n u64)) -> c-ptr)
+
+(extern-c ffi-create "alien_ml_ffi_create" ((be c-str) (threads i32)) -> c-ptr)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c ffi-upload "alien_ml_ffi_upload_f32" ((st c-ptr) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-download "alien_ml_ffi_download_f32" ((st c-ptr) (h u64) (dst c-ptr) (n i64) (og c-ptr)) -> i32)
+(extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+(extern-c ffi-plan-run "alien_ml_ffi_plan_run"
+          ((st c-ptr) (pid i64) (ins c-ptr) (nin i32) (don c-ptr) (ndon i32) (outs c-ptr) (ocap i32) (nout c-ptr)) -> i32)
+(extern-c ffi-rpc "alien_ml_ffi_rpc"
+          ((st c-ptr) (cmd c-ptr) (cmd-len u64) (out c-ptr) (out-cap u64) (out-len c-ptr)) -> i32)
+
+;; Measured baseline/RPC pairs. One sample is far shorter than a scheduler slice, so each minimum is
+;; preemption-free on a busy shared host.
+(def- pair-count () -> i64 256)
+
+;; Fail when the fastest RPC exceeds this multiple of the fastest baseline. The libc framer measures 1.0x;
+;; replacing only the copy or only one scan with a byte loop measures 6.4x or more.
+(def- max-ratio () -> f64 2.5)
+
+;; Aborts with a tagged failure message when ok is false.
+(def- chk! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "C7A_RPC_PERF_FAIL: " msg))))
+
+;; Copies the first n bytes of s into the native buffer at p.
+(def- write-prefix! ((p i64) (s str) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn (ffi-write-u8 p i (byte s i)) (write-prefix! p s (fx+ i 1) n))))
+
+;; True when the n bytes at p equal s.
+(def- bytes-match-p ((p i64) (s str) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (ffi-read-u8 p i) (byte s i))) nil)
+    (t (bytes-match-p p s (fx+ i 1) n))))
+
+;; Asserts one RPC returned 0 and wrote exactly want (bytes and length).
+(def- chk-reply! ((label str) (rc i64) (out i64) (ol i64) (want str)) -> bool (!io !ffi)
+  (chk! (cat label " rc=" (str rc)) (fx= rc 0))
+  (chk! (cat label " reply length " (str (ffi-read-i64 ol 0))) (fx= (ffi-read-i64 ol 0) (len want)))
+  (chk! (cat label " reply bytes") (bytes-match-p out want 0 (len want))))
+
+;; Times one baseline: copy n bytes, terminate at n-1, then scan n-1 bytes for NUL, CR and LF. Every
+;; result is asserted: no NUL, no CR, first LF at n-2.
+(def- time-baseline ((cmd i64) (dst i64) (n i64)) -> i64 (!io !ffi)
+  (let* ((k (fx- n 1))
+         (t0 (sys-time-ns))
+         (_cp (c-memcpy dst cmd (u64 n)))
+         (_nt (ffi-write-u8 dst k 0))
+         (nul (c-memchr dst 0 (u64 k)))
+         (cr (c-memchr dst 13 (u64 k)))
+         (lf (c-memchr dst 10 (u64 k)))
+         (d (fx- (sys-time-ns) t0)))
+    (chk! "baseline scan results" (and (fx= nul 0) (fx= cr 0) (fx= lf (fx+ dst (fx- n 2)))))
+    d))
+
+;; Times one rejected RPC and asserts its exact reply. The reply buffer is cleared first, untimed.
+(def- time-rpc ((st i64) (cmd i64) (n i64) (out i64) (ol i64) (want str)) -> i64 (!io !ffi)
+  (let* ((_c (c-memset out 0 (u64 256)))
+         (t0 (sys-time-ns))
+         (rc (ffi-rpc st cmd (u64 n) out (u64 256) ol))
+         (d (fx- (sys-time-ns) t0)))
+    (chk-reply! "embedded LF" rc out ol want)
+    d))
+
+;; Runs `left` interleaved pairs, swapping the order each time; returns (min baseline ns . min RPC ns).
+(def- best-pair ((st i64) (cmd i64) (dst i64) (n i64) (out i64) (ol i64) (want str)
+                 (left i64) (bb i64) (br i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx<= left 0)
+    (cons bb br)
+    (let* ((rpc-first (fx= (fxand left 1) 0))
+           (r0 (if rpc-first (time-rpc st cmd n out ol want) 0))
+           (b (time-baseline cmd dst n))
+           (r (if rpc-first r0 (time-rpc st cmd n out ol want))))
+      (best-pair st cmd dst n out ol want (fx- left 1) (if (fx< b bb) b bb) (if (fx< r br) r br)))))
+
+;; A one-op CPU plan keeps FFI PLAN_RUN dispatch overhead on the measured path.
+(def- create-tiny-plan! ((st i64) (cmd i64) (out i64) (ol i64)) -> i64 (!io !ffi)
+  (let* ((line "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1\n")
+         (_w (write-prefix! cmd line 0 (len line)))
+         (rc (ffi-rpc st cmd (u64 (len line)) out (u64 256) ol))
+         (n (ffi-read-i64 ol 0)))
+    (chk! "tiny plan create" (and (fx= rc 0) (fx> n 6) (fx<= n 256) (bytes-match-p out "OK 2 " 0 5)))
+    (let* ((reply (ffi-read-str out n)) (end (string-find reply " " 5)))
+      (int (sub reply 5 (if (fx< end 0) (fx- n 1) end))))))
+
+;; Scratch: input handles [0,16), output handle and count [16,28), four floats [32,48), download count [48,56).
+(def- run-tiny! ((st i64) (pid i64) (p i64) (left i64)) -> bool (!io !ffi)
+  (if (fx= left 0) t
+    (let ((rc (ffi-plan-run st pid p 2 0 0 (fx+ p 16) 1 (fx+ p 24))))
+      (chk! "tiny plan run" (and (fx= rc 0) (fx= (ffi-read-i32 p 24) 1)))
+      (chk! "tiny output release" (fx= (ffi-free st (ffi-read-u64 p 16)) 0))
+      (run-tiny! st pid p (fx- left 1)))))
+
+;; Use the fastest batch to reduce scheduler noise, as in the framing check. Each batch frees every output.
+(def- best-tiny ((st i64) (pid i64) (p i64) (left i64) (best i64)) -> i64 (!io !ffi)
+  (if (fx= left 0) best
+    (let* ((start (sys-time-ns)) (_run (run-tiny! st pid p 256)) (ns (fx- (sys-time-ns) start)))
+      (best-tiny st pid p (fx- left 1) (if (fx< ns best) ns best)))))
+
+;; Verify all four sums before timing. For release comparisons, pass the baseline binary's batch ns as argv[1].
+(def- check-tiny-plan! ((st i64) (cmd i64) (out i64) (ol i64) (p i64)) -> bool (!io !ffi)
+  (let* ((pid (create-tiny-plan! st cmd out ol)) (v (fx+ p 32)) (argv (cdr (sys-argv))))
+    (ffi-write-i32 v 0 1065353216)
+    (ffi-write-i32 v 4 1073741824)
+    (ffi-write-i32 v 8 1077936128)
+    (ffi-write-i32 v 12 1082130432)
+    (chk! "tiny uploads" (and (fx= (ffi-upload st v 4 p) 0) (fx= (ffi-upload st v 4 (fx+ p 8)) 0)))
+    (chk! "tiny warmup" (and (fx= (ffi-plan-run st pid p 2 0 0 (fx+ p 16) 1 (fx+ p 24)) 0)
+                             (fx= (ffi-read-i32 p 24) 1)))
+    (let ((h (ffi-read-u64 p 16)))
+      (chk! "tiny sums" (and (fx= (ffi-download st h v 4 (fx+ p 48)) 0) (fx= (ffi-read-i64 p 48) 4)
+                             (fx= (ffi-read-i32 v 0) 1073741824) (fx= (ffi-read-i32 v 4) 1082130432)
+                             (fx= (ffi-read-i32 v 8) 1086324736) (fx= (ffi-read-i32 v 12) 1090519040)))
+      (chk! "warmup release" (fx= (ffi-free st h) 0)))
+    (run-tiny! st pid p 256)
+    (let ((ns (best-tiny st pid p 128 1000000000000000)))
+      (print (cat "PLAN_RUN_BATCH_NS=" (str ns) " CALLS=256"))
+      (chk! "tiny plan clock" (fx> ns 0))
+      (if (pairp argv)
+        (let ((base (int (car argv))))
+          (chk! "invalid PLAN_RUN baseline" (and (fx> base 0) (fx< base 1000000000000000)))
+          (print (cat "PLAN_RUN_CHECK=enabled BASE_NS=" (str base) " RATIO="
+                      (str (f64/ (f64 ns) (f64 base))) " LIMIT=1.03"))
+          (chk! "tiny PLAN_RUN slower than 1.03x baseline" (fx<= (fx* ns 100) (fx* base 103))))
+        (print "PLAN_RUN_CHECK=skipped (no matched ALIEN_ML_C7A_BASE_BATCH_NS)")))
+    (chk! "tiny input release" (and (fx= (ffi-free st (ffi-read-u64 p 0)) 0)
+                                    (fx= (ffi-free st (ffi-read-u64 p 8)) 0)))))
+
+;; Runs the tiny CPU plan and the independent 1 MiB framing throughput guard against libc.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((st (ffi-create "cpu" 1))
+         (_cs (chk! "alien_ml_ffi_create failed" (not (fx= st 0))))
+         (n 1048576)
+         (cmd (c-malloc (u64 (fx+ n 1))))
+         (scratch (c-malloc (u64 (fx+ n 1))))
+         (out (c-malloc (u64 256)))
+         (ol (c-malloc (u64 8)))
+         (want "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
+    (chk! "malloc failed" (and (not (fx= cmd 0)) (not (fx= scratch 0))
+                               (not (fx= out 0)) (not (fx= ol 0))))
+    (write-prefix! cmd "V1 1 PING " 0 10)
+    (c-memset (fx+ cmd 10) 32 (u64 (fx- n 11)))
+    (ffi-write-u8 cmd (fx- n 1) 10)
+    (ffi-write-u8 cmd n 0)
+    ;; Functional coverage (untimed): the space-padded 1 MiB PING is still accepted.
+    (chk-reply! "1 MiB PING" (ffi-rpc st cmd (u64 n) out (u64 256) ol) out ol "OK 1 PONG\n")
+    (ffi-write-u8 cmd (fx- n 2) 10)
+    (let* ((_warm (best-pair st cmd scratch n out ol want 8 0 0))
+           (max-ns 1000000000000000)
+           (best (best-pair st cmd scratch n out ol want (pair-count) max-ns max-ns))
+           (base-ns (if (fx< (car best) 1) 1 (car best)))
+           (rpc-ns (cdr best))
+           (ratio (f64/ (f64 rpc-ns) (f64 base-ns))))
+      (check-tiny-plan! st cmd out ol scratch)
+      (chk! "session teardown" (fx= (ffi-destroy st) 0))
+      (c-free cmd) (c-free scratch) (c-free out) (c-free ol)
+      (print (cat "FRAME_1MIB_NS=" (str rpc-ns) " BASE_NS=" (str base-ns)
+                  " RATIO=" (str ratio) " LIMIT=" (str (max-ratio))))
+      (chk! (cat "1 MiB framing regressed: rpc_ns=" (str rpc-ns) " base_ns=" (str base-ns) " ratio=" (str ratio))
+            (and (not (f64> ratio (max-ratio))) (fx< rpc-ns 25000000)))
+      0)))
