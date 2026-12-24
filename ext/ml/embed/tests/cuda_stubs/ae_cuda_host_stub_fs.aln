@@ -7,11 +7,12 @@
 ;;   +8:   out_dim (u32)          +12: query_err (i32)
 ;;   +16:  item_status_val (u32)  +20: item_status_pat_len (u32)
 ;;   +24:  submit_delay_ms (i32)  +28: submit_count (u32)
-;;   +32:  expect_b1_min (u32)    +40: hbm_tag (u64)
-;;   +48:  item_status_pat[64]    +128: slots[3] (each 96 bytes)
+;;   +32:  expect_b1_min (u32)    +36: submit_err (i32)    +40: hbm_tag (u64)
+;;   +48:  item_status_pat[64]    +112: release_err (i32)  +116: submitted_err (i32)
+;;   +120: not_ready_count (u32)  +124: test_mode (u32)    +128: slots[3] (each 96 bytes)
 ;; Each StubSlot (96 bytes):
-;;   +0: in_use (u32), +4: nseq (u32), +8: gen (u64),
-;;   +16..+80: 9 array pointers (token_ids..item_status).
+;;   +0: state (0 free, 1 filling, 2 submitted, 3 done), +4: nseq (u32), +8: gen (u64),
+;;   +16..+80: 9 array pointers, +88: submitted fault then release fault, +92: polls remaining.
 
 ;; Byte offset of slot s (0..2) inside StubEngine.
 (def- slot-off ((s i64)) -> i64 (fx+ 128 (fx* s 96)))
@@ -164,7 +165,15 @@
 ;; Scans slots 0..2 for the first free slot, acquiring it and populating out-sg and out-p9.
 (def- acquire-loop ((eng int) (out-sg int) (out-p9 int) (s i64)) -> i64 !ffi
   (if (fx>= s 3)
-    -6
+    (progn
+      ;; Mode 2 checks backpressure. Mode 3 stalls until a fourth acquire observes saturation,
+      ;; then checks that all three slots actually returned, not just one repeatedly reused slot.
+      (case (ffi-read-u32 eng 124)
+        (2 (ffi-write-i32 eng 124 0))
+        (3 (ffi-write-i32 eng 124 4))
+        (6 (ffi-write-i32 eng 124 3))
+        (t 0))
+      -6)
     (let ((so (slot-off s)))
       (if (fx= (ffi-read-u32 eng so) 0)
         (let ((ng (u64+ (ffi-read-u64 eng (fx+ so 8)) 1)))
@@ -185,12 +194,12 @@
 ;; C-ABI export: ae_ffi_acquire_slot.
 (export-c "ae_ffi_acquire_slot" stub-acquire-slot ((eng c-ptr) (out-sg c-ptr) (out-p9 c-ptr)) -> i32)
 
-;; Aborts an acquired slot lease matching (sid, gen).
+;; Only a FILLING lease can be aborted; a completed submission must be released.
 (def stub-abort-slot ((eng int) (sid i64) (gen int)) -> i64 !ffi
   (if (or (u64= eng 0) (fx< sid 0) (fx>= sid 3))
     -7
     (let ((so (slot-off sid)))
-      (if (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen))
+      (if (or (not (fx= (ffi-read-u32 eng so) 1)) (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen)))
         -7
         (progn (ffi-write-i32 eng so 0) 0)))))
 
@@ -205,7 +214,7 @@
     ((or (u64= eng 0) (fx< sid 0) (fx>= sid 3)) -7)
     (t
      (let ((so (slot-off sid)))
-       (if (or (fx= (ffi-read-u32 eng so) 0) (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen)))
+       (if (or (not (fx= (ffi-read-u32 eng so) 1)) (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen)))
          -7
          (let* ((mseq (ffi-read-u32 eng 4))
                 (nseq (if (fx< nseqs mseq) nseqs mseq))
@@ -231,6 +240,12 @@
       (ffi-write-i32 emb-p (fx* (fx* i odim) 4) (f64->f32-bits (f64 (fx+ i 1))))
       (fill-submit-loop eng ist-p emb-p odim dval plen use-pat (fx+ i 1) nseq))))
 
+;; A sequential recovery request must own the only non-free slot by the fifth follow-up.
+(def- others-free? ((eng int) (sid i64)) -> bool !ffi
+  (and (or (fx= sid 0) (fx= (ffi-read-u32 eng (slot-off 0)) 0))
+       (or (fx= sid 1) (fx= (ffi-read-u32 eng (slot-off 1)) 0))
+       (or (fx= sid 2) (fx= (ffi-read-u32 eng (slot-off 2)) 0))))
+
 ;; Checks expect_batch1_min_seqs and fills deterministic stub embeddings + item_status values.
 (def stub-fs-submit-finish ((eng int) (sid i64) (bidx i64)) -> i64 !ffi
   (if (or (u64= eng 0) (fx< sid 0) (fx>= sid 3))
@@ -243,28 +258,49 @@
            (dval (ffi-read-u32 eng 16))
            (plen0 (ffi-read-u32 eng 20))
            (plen (if (fx> plen0 64) 64 plen0)))
-      (if (and (fx= bidx 1) (fx> eb1 0) (fx< nseq eb1))
-        -1
-        (let ((emb-p (ffi-read-ptr eng (fx+ so 72)))
-              (ist-p (ffi-read-ptr eng (fx+ so 80)))
-              (use-pat (and (fx> plen 0) (or (fx<= dly 0) (fx>= bidx 1)))))
-          (fill-submit-loop eng ist-p emb-p odim dval plen use-pat 0 nseq)
-          0)))))
+      (cond
+        ((not (fx= (ffi-read-i32 eng 36) 0)) (ffi-read-i32 eng 36))
+        ((and (fx= bidx 1) (fx> eb1 0) (fx< nseq eb1)) -1)
+        ((and (fx= bidx 3) (fx= (ffi-read-u32 eng 124) 2)) -1)
+        ((and (fx= bidx 7) (fx= (ffi-read-u32 eng 124) 4) (not (others-free? eng sid))) -1)
+        (t
+         (let ((emb-p (ffi-read-ptr eng (fx+ so 72)))
+               (ist-p (ffi-read-ptr eng (fx+ so 80)))
+               (use-pat (and (fx> plen 0) (or (fx<= dly 0) (fx>= bidx 1)))))
+           (fill-submit-loop eng ist-p emb-p odim dval plen use-pat 0 nseq)
+           (let ((healthy (or (fx= (ffi-read-u32 eng 124) 4)
+                              (and (fx= (ffi-read-u32 eng 124) 5) (fx> bidx 0)))))
+             (ffi-write-i32 eng (fx+ so 88) (if healthy 0 (ffi-read-i32 eng 116)))
+             (ffi-write-i32 eng (fx+ so 92) (if healthy 0 (ffi-read-u32 eng 120))))
+           (ffi-write-i32 eng so 2)
+           0))))))
 
 ;; C-ABI export: ae_stub_fs_submit_finish.
 (export-c "ae_stub_fs_submit_finish" stub-fs-submit-finish ((eng c-ptr) (sid u32) (bidx u32)) -> i32)
 
-;; Queries completion status of a slot, honoring AE_STUB_QUERY_ERR (releasing slot on error).
+;; A failed context push and NOT_READY both leave SUBMITTED intact. Only a later successful
+;; poll permits release, even when the completed result itself carries an injected error.
 (def stub-query-slot ((eng int) (sid i64) (gen int) (out-s4 int)) -> i64 !ffi
   (if (or (u64= eng 0) (fx< sid 0) (fx>= sid 3))
     -7
-    (let ((so (slot-off sid)))
-      (if (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen))
-        -7
-        (let ((qerr (ffi-read-i32 eng 12)))
-          (if (not (fx= qerr 0))
-            (progn (ffi-write-i32 eng so 0) qerr)
-            0))))))
+    (let* ((so (slot-off sid))
+           (state (ffi-read-u32 eng so))
+           (fault (ffi-read-i32 eng (fx+ so 88)))
+           (left (ffi-read-u32 eng (fx+ so 92)))
+           (mode (ffi-read-u32 eng 124)))
+      (cond
+        ((not (u64= (ffi-read-u64 eng (fx+ so 8)) gen)) -7)
+        ((fx= state 3) 0)
+        ;; An invalid lease never becomes queryable again, unlike a transient context fault.
+        ((or (not (fx= state 2)) (fx= fault -7)) -7)
+        ((not (fx= fault 0)) (progn (ffi-write-i32 eng (fx+ so 88) 0) fault))
+        ((or (fx= mode 3) (fx= mode 6)) -5)
+        ((fx> left 0) (progn (ffi-write-i32 eng (fx+ so 92) (fx- left 1)) -5))
+        (t
+         (progn
+           (ffi-write-i32 eng (fx+ so 88) (ffi-read-i32 eng 112))
+           (ffi-write-i32 eng so 3)
+           (ffi-read-i32 eng 12)))))))
 
 ;; C-ABI export: ae_ffi_query_slot.
 (export-c "ae_ffi_query_slot" stub-query-slot ((eng c-ptr) (sid u32) (gen u64) (out-s4 c-ptr)) -> i32)
@@ -276,14 +312,19 @@
 ;; C-ABI export: ae_ffi_wait_slot.
 (export-c "ae_ffi_wait_slot" stub-wait-slot ((eng c-ptr) (sid u32) (gen u64) (out-s4 c-ptr)) -> i32)
 
-;; Releases a slot lease matching (sid, gen).
+;; Reject SUBMITTED leases. Mode 1 keeps failing release even on a matching DONE retry.
 (def stub-release-slot ((eng int) (sid i64) (gen int)) -> i64 !ffi
   (if (or (u64= eng 0) (fx< sid 0) (fx>= sid 3))
     -7
     (let ((so (slot-off sid)))
-      (if (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen))
+      (if (or (not (fx= (ffi-read-u32 eng so) 3)) (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen)))
         -7
-        (progn (ffi-write-i32 eng so 0) 0)))))
+        (let ((fault (ffi-read-i32 eng (fx+ so 88))))
+          (cond
+            ((fx= fault 0) (ffi-write-i32 eng so 0))
+            ((not (fx= (ffi-read-u32 eng 124) 1)) (ffi-write-i32 eng (fx+ so 88) 0))
+            (t 0))
+          fault)))))
 
 ;; C-ABI export: ae_ffi_release_slot.
 (export-c "ae_ffi_release_slot" stub-release-slot ((eng c-ptr) (sid u32) (gen u64)) -> i32)
@@ -347,6 +388,20 @@
          (neg (fx= (ffi-read-u8 p o) 45)))
     (parse-u64-sat p (skip-c-sign p o) 0 neg)))
 
+;; Parse the optional submit, release, submitted-query, NOT_READY count and mode fields.
+;; Modes: 1 permanent release failure, 2 require saturation, 3 stall until saturation then
+;; transition to 4 (verify recovery), 5 delay only batch zero, 6 require two saturated acquires.
+(def- load-fault-tail ((eng int) (q int) (end i64) (dest i64)) -> i64 !ffi
+  (if (or (fx> dest 124) (not (fx= (ffi-read-u8 q end) 44))) 0
+    (let* ((off (skip-c-ws q (fx+ end 1))) (next (end-u-digits q (skip-c-sign q off))))
+      (ffi-write-i32 eng dest (parse-field-u32 q off))
+      (load-fault-tail eng q next (if (fx= dest 36) 112 (fx+ dest 4))))))
+
+;; Extend AE_STUB_QUERY_ERR without changing the freestanding stub ABI or its first field.
+(def- load-faults ((eng int) (q int)) -> i64 !ffi
+  (ffi-write-i32 eng 12 (stub-fs-atoi q))
+  (load-fault-tail eng q (end-u-digits q (skip-c-sign q (skip-c-ws q 0))) 36))
+
 ;; Initializes a zeroed StubEngine: bucket sizes from max_tokens/max_seqs/profile, then the nullable AE_STUB_* env strings
 ;; (QUERY_ERR, ITEM_STATUS, ITEM_STATUS_PAT, SUBMIT_DELAY_MS, EXPECT_BATCH1_MIN_SEQS, HBM_TAG) exactly like the C shim did.
 (def stub-fs-init ((eng int) (profile i64) (mt i64) (ms i64) (q int) (item int) (pat int)
@@ -357,7 +412,7 @@
       (ffi-write-i32 eng 0 (if (fx= mt 0) 1024 mt))
       (ffi-write-i32 eng 4 (if (fx= ms 0) 64 ms))
       (ffi-write-i32 eng 8 (if (fx= profile 4) 4096 1024))
-      (if (u64= q 0) 0 (ffi-write-i32 eng 12 (stub-fs-atoi q)))
+      (if (u64= q 0) 0 (load-faults eng q))
       (if (u64= item 0) 0 (ffi-write-i32 eng 16 (u64-and (stub-fs-atoi item) 255)))
       (stub-fs-load-pat eng pat)
       (if (u64= delay 0) 0 (ffi-write-i32 eng 24 (stub-fs-atoi delay)))
