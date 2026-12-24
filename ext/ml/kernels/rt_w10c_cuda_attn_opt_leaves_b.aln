@@ -1,0 +1,544 @@
+;;; ext/ml/kernels/rt_w10c_cuda_attn_opt_leaves_b.aln -- Wave 10C freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_interact_bmm.h (prefix w10c_ibmm_*).
+;;;
+;;; Ports verb classification & integer/handle argument parsing, high-F auto-routing,
+;;; capture-safe graph & eager scratch workspace planning, BMM forward/backward validation &
+;;; stride/grid/chunk planning, scaled 2D slice copy & sharded pack/unpack validation/planning,
+;;; and async NCCL AllToAll validation & byte-offset planning.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir
+;;; --visibility hidden; pure integer, 0 UND, 0 relocs).
+
+;; Flat struct layouts pinned with _Static_assert in ext/ml/rt_cuda_interact_bmm.h.
+(def xa-w10c-ibmm-layout-src ()
+  '(
+    ;; Packed slot metadata (32 bytes, 4 x u64).
+    ;; meta: bits 0..7 = dtype, bit 8 = is_cuda, bit 9 = present, bits 16..63 = slot_id.
+    (struct-layout W10cIbmmSlot
+      (ptr u64) (nbytes u64) (numel i64) (meta u64))
+
+    ;; Per-capture-stream graph workspace entry (24 bytes, 3 x u64).
+    (struct-layout W10cIbmmGwsEnt
+      (stream u64) (ptr u64) (bytes u64))
+
+    ;; Graph/eager workspace allocation plan (40 bytes, 5 x i64).
+    (struct-layout W10cIbmmWsPlan
+      (action i64) (slot_idx i64) (alloc_bytes i64) (fallback_bytes i64) (retire_old i64))
+
+    ;; Parsed RPC verb command (120 bytes, 15 x i64).
+    (struct-layout W10cIbmmCmd
+      (verb_id i64) (dt i64) (h0 u64) (h1 u64) (h2 u64) (h3 u64)
+      (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (flags i64))
+
+    ;; BMM fwd/bwd validation & launch plan (72 bytes, 9 x i64).
+    (struct-layout W10cIbmmBmmPlan
+      (elem_bytes i64) (need_bytes i64) (stride_x i64) (stride_c i64)
+      (pack_gx i64) (unpack_bx i64) (skip_bx i64) (skip_gx i64) (err_code i64))
+
+    ;; Chunked BMM loop step offsets (32 bytes, 4 x i64).
+    (struct-layout W10cIbmmChunk
+      (nb i64) (dots_off i64) (allf_off i64) (out_off i64))
+
+    ;; Copy-2D / Sharded / AllToAll launch plan (56 bytes, 7 x i64).
+    (struct-layout W10cIbmmXferPlan
+      (gx i64) (elem_bytes i64) (use_direct i64) (we i64)
+      (full_stride i64) (cbytes i64) (chunk_or_ndt i64))))
+
+;; Private string, span, decimal integer, dtype, and division helpers.
+(def xa-w10c-ibmm-priv-src ()
+  '(
+    ;; Matches ASCII slice s (len <= 24) against 3 little-endian u64 words.
+    (def- w10c_ibmm_eq24 ((s (slice u8)) (n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
+      (if (!= (len s) n) (return 0))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((w i64 (if (< i 8) w0 (if (< i 16) w1 w2)))
+                 (want i64 (bit-and (shr w (shl (bit-and i 7) 3)) 255)))
+            (if (!= (at s i) want) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Validates u32 span (off, len) for token index idx in spans.
+    (def- w10c_ibmm_span_ok ((buf (slice u8)) (spans (slice u8)) (idx i64)) -> i64
+      (if (or (< idx 0) (> idx 64) (< (len buf) 0) (< (len spans) (shl (+ idx 1) 3))) (return 0))
+      (let ((off i64 (load-u32 spans (shl idx 3)))
+            (slen i64 (load-u32 spans (+ (shl idx 3) 4))))
+        (if (or (< off 0) (< slen 0) (> off (len buf)) (> slen (- (len buf) off))) (return 0))
+        (return 1)))
+
+    ;; Strictly parses signed decimal token in [lo, hi] (matches rt_parse_i64/rt_parse_int: no '+').
+    (def- w10c_ibmm_parse_i64 ((buf (slice u8)) (spans (slice u8)) (idx i64)
+                               (lo i64) (hi i64) (out (slice u8 mut)) (dst_off i64)) -> i64
+      (if (or (= (call-leaf w10c_ibmm_span_ok buf spans idx) 0) (< dst_off 0) (< (len out) (+ dst_off 8))) (return 0))
+      (let ((off i64 (load-u32 spans (shl idx 3)))
+            (slen i64 (load-u32 spans (+ (shl idx 3) 4)))
+            (neg i64 0) (i i64 0) (acc i64 0) (l10 i64 922337203685477580))
+        (if (<= slen 0) (return 0))
+        (if (= (at buf off) 45) (progn (set! neg 1) (set! i 1)))
+        (if (>= i slen) (return 0))
+        (while (< i slen)
+          (let ((d i64 (- (at buf (+ off i)) 48)))
+            (if (or (< d 0) (> d 9)) (return 0))
+            (if (or (u> acc l10) (and (= acc l10) (u> d (if (!= neg 0) 8 7)))) (return 0))
+            (set! acc (+ (* acc 10) d)))
+          (set! i (+ i 1)))
+        (let* ((lim i64 -9223372036854775808)
+               (v i64 (if (!= neg 0) (if (= acc lim) lim (- 0 acc)) acc)))
+          (if (or (< v lo) (> v hi)) (return 0))
+          (put-u64! out dst_off v)
+          (return 1))))
+
+    ;; Strictly parses unsigned 64-bit decimal token into out[dst_off].
+    (def- w10c_ibmm_parse_u64 ((buf (slice u8)) (spans (slice u8)) (idx i64)
+                               (out (slice u8 mut)) (dst_off i64)) -> i64
+      (if (or (= (call-leaf w10c_ibmm_span_ok buf spans idx) 0) (< dst_off 0) (< (len out) (+ dst_off 8))) (return 0))
+      (let ((off i64 (load-u32 spans (shl idx 3)))
+            (slen i64 (load-u32 spans (+ (shl idx 3) 4)))
+            (i i64 0) (v i64 0))
+        (if (<= slen 0) (return 0))
+        (while (< i slen)
+          (let ((d i64 (- (at buf (+ off i)) 48)))
+            (if (or (< d 0) (> d 9)) (return 0))
+            (if (or (u> v 1844674407370955161) (and (= v 1844674407370955161) (> d 5))) (return 0))
+            (set! v (+ (* v 10) d)))
+          (set! i (+ i 1)))
+        (put-u64! out dst_off v)
+        (return 1)))
+
+    ;; Overflow-safe unsigned 64-bit division a / d (returns 0 if d == 0).
+    (def- w10c_ibmm_udiv64 ((a i64) (d i64)) -> i64
+      (if (or (= d 0) (u< a d)) (return 0))
+      (let ((q i64 0) (r i64 a) (s i64 (- (clz d) (clz a))))
+        (while (>= s 0)
+          (let ((dv i64 (shl d s)))
+            (if (u>= r dv) (progn (set! r (- r dv)) (set! q (bit-or q (shl 1 s))))))
+          (set! s (- s 1)))
+        (return q)))
+
+    ;; Maps RtDtype to NCCL dtype code (or -1 if unsupported).
+    (def- w10c_ibmm_nccl_dt ((dt i64)) -> i64
+      (if (= dt 0) (return 7))
+      (if (= dt 1) (return 8))
+      (if (= dt 2) (return 2))
+      (if (= dt 3) (return 3))
+      (if (= dt 4) (return 4))
+      (if (= dt 5) (return 5))
+      (if (= dt 7) (return 6))
+      (if (= dt 8) (return 9))
+      (if (= dt 9) (return 1))
+      (return -1))
+
+    ;; Returns element size in bytes for RtDtype (0 if unknown).
+    (def- w10c_ibmm_dt_sz ((dt i64)) -> i64
+      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
+      (if (or (= dt 1) (= dt 4) (= dt 5)) (return 8))
+      (if (or (= dt 7) (= dt 8)) (return 2))
+      (if (or (= dt 6) (= dt 9)) (return 1))
+      (return 0))))
+
+;; Verb classification and argument parsing (14 verbs).
+(def xa-w10c-ibmm-verb-src ()
+  '(
+    ;; Classifies verb string into 1..14, or 0 if not an interact_bmm verb.
+    (def- w10c_ibmm_vid ((verb (slice u8))) -> i64
+      (let ((n i64 (len verb)))
+        (if (= n 20)
+          (return (if (!= (call-leaf w10c_ibmm_eq24 verb 20 6071768544231837257 4995143306956325471 1163018576) 0) 1 0)))
+        (if (= n 17)
+          (progn
+            (if (!= (call-leaf w10c_ibmm_eq24 verb 17 6074873621037337668 6288818745179722309 68) 0) (return 2))
+            (if (!= (call-leaf w10c_ibmm_eq24 verb 17 6074873621037337668 6287692845272879685 68) 0) (return 4))
+            (return 0)))
+        (if (= n 22)
+          (progn
+            (if (!= (call-leaf w10c_ibmm_eq24 verb 22 6074873621037337668 6288818745179722309 59585260052292) 0) (return 3))
+            (if (!= (call-leaf w10c_ibmm_eq24 verb 22 6074873621037337668 6287692845272879685 59585260052292) 0) (return 5))
+            (return 0)))
+        (if (= n 16)
+          (progn
+            (if (!= (call-leaf w10c_ibmm_eq24 verb 16 6071768544231837257 4924482092685673055 0) 0) (return 6))
+            (if (!= (call-leaf w10c_ibmm_eq24 verb 16 6071768544231837257 4924477694639161951 0) 0) (return 8))
+            (return 0)))
+        (if (= n 21)
+          (progn
+            (if (!= (call-leaf w10c_ibmm_eq24 verb 21 6071768544231837257 4924482092685673055 232754922079) 0) (return 7))
+            (if (!= (call-leaf w10c_ibmm_eq24 verb 21 6071768544231837257 4924477694639161951 232754922079) 0) (return 9))
+            (return 0)))
+        (if (= n 19)
+          (progn
+            (if (!= (call-leaf w10c_ibmm_eq24 verb 19 5497841122669708110 5999180959935713108 4410969) 0) (return 10))
+            (if (!= (call-leaf w10c_ibmm_eq24 verb 19 6864687891759581267 4702694104654627152 4474188) 0) (return 14))
+            (return 0)))
+        (if (= n 13)
+          (return (if (!= (call-leaf w10c_ibmm_eq24 verb 13 6864667117121195843 297481620563 0) 0) 11 0)))
+        (if (= n 18)
+          (return (if (!= (call-leaf w10c_ibmm_eq24 verb 18 6864667117121195843 5062713682204118099 13873) 0) 12 0)))
+        (if (= n 14)
+          (return (if (!= (call-leaf w10c_ibmm_eq24 verb 14 6864687891759581267 82752230674005 0) 0) 13 0)))
+        (return 0)))
+
+    ;; Helper: parses BMM dims (B,F,D,P at idx..idx+3) and checks auto-routing for vid 2..5.
+    (def- w10c_ibmm_parse_bmm ((vid i64) (buf (slice u8)) (spans (slice u8)) (ntoks i64)
+                               (ctx_flags i64) (cap_room i64) (out (slice u8 mut))) -> i64
+      (let* ((is_fwd i64 (if (or (= vid 2) (= vid 3) (= vid 6) (= vid 7)) 1 0))
+             (is_auto i64 (if (<= vid 5) 1 0))
+             (is_bf16 i64 (if (or (= vid 3) (= vid 5) (= vid 7) (= vid 9)) 1 0))
+             (want i64 (if (!= is_fwd 0) 11 10))
+             (d0 i64 (if (!= is_fwd 0) 4 3))
+             (imin i64 -2147483648) (imax i64 2147483647))
+        (if (or (!= ntoks want)
+                (= (call-leaf w10c_ibmm_parse_i64 buf spans d0 imin imax out 48) 0)
+                (= (call-leaf w10c_ibmm_parse_i64 buf spans (+ d0 1) imin imax out 56) 0)
+                (= (call-leaf w10c_ibmm_parse_i64 buf spans (+ d0 2) imin imax out 64) 0)
+                (= (call-leaf w10c_ibmm_parse_i64 buf spans (+ d0 3) imin imax out 72) 0))
+          (return (if (!= is_auto 0) 0 -1)))
+        (field-put! W10cIbmmCmd dt out 0 (if (!= is_bf16 0) 8 0))
+        (if (!= is_auto 0)
+          (let* ((bb i64 (field-get W10cIbmmCmd a0 out 0))
+                 (ff i64 (field-get W10cIbmmCmd a1 out 0))
+                 (dd i64 (field-get W10cIbmmCmd a2 out 0))
+                 (pp i64 (field-get W10cIbmmCmd a3 out 0))
+                 (cublas_ok i64 (bit-and ctx_flags 1))
+                 (is_mock i64 (bit-and (shr ctx_flags 1) 1))
+                 (is_cap i64 (bit-and (shr ctx_flags 2) 1))
+                 (eb i64 (if (!= is_bf16 0) 2 4)))
+            (if (or (<= bb 0) (<= ff 48) (<= dd 0) (< pp 0) (= cublas_ok 0) (!= is_mock 0)) (return 0))
+            (let ((f2 i64 (* ff ff)))
+              (if (!= (umulh ff ff) 0) (return 0))
+              (let ((bf2 i64 (* bb f2)))
+                (if (!= (umulh bb f2) 0) (return 0))
+                (let ((need i64 (* bf2 eb)))
+                  (if (!= (umulh bf2 eb) 0) (return 0))
+                  (if (and (!= is_cap 0) (u< cap_room need)) (return 0)))))))
+        (return vid)))
+
+    ;; Classifies verb and parses integer/handle tokens from spans[0..ntoks-3) into W10cIbmmCmd.
+    ;; ctx_flags: bit 0 = cublas_ready, bit 1 = is_mock, bit 2 = is_capturing.
+    ;; Returns 1..14 handled, 0 pass-through, -1 ERR_PARSE.
+    (def w10c_ibmm_parse_verb ((verb (slice u8)) (buf (slice u8)) (spans (slice u8)) (ntoks i64)
+                               (ctx_flags i64) (cap_room i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? verb) (slice-null? out) (< (len out) 120)) (return 0))
+      (let ((vid i64 (call-leaf w10c_ibmm_vid verb)))
+        (if (= vid 0) (return 0))
+        (if (or (slice-null? buf) (slice-null? spans) (< ntoks 3))
+          (return (if (or (and (>= vid 2) (<= vid 5)) (= vid 11) (= vid 12)) 0 -1)))
+        (let ((z i64 0)) (while (< z 120) (put-u64! out z 0) (set! z (+ z 8))))
+        (field-put! W10cIbmmCmd verb_id out 0 vid)
+        (let ((imin i64 -2147483648) (imax i64 2147483647)
+              (i64min i64 -9223372036854775808) (i64max i64 9223372036854775807))
+          (if (= vid 1)
+            (return (if (and (= ntoks 4) (!= (call-leaf w10c_ibmm_parse_i64 buf spans 0 0 i64max out 48) 0)) 1 -1)))
+          (if (and (>= vid 2) (<= vid 9))
+            (return (call-leaf w10c_ibmm_parse_bmm vid buf spans ntoks ctx_flags cap_room out)))
+          (if (= vid 10)
+            (return (if (and (= ntoks 8)
+                             (!= (call-leaf w10c_ibmm_parse_i64 buf spans 0 imin imax out 48) 0)
+                             (!= (call-leaf w10c_ibmm_parse_u64 buf spans 1 out 16) 0)
+                             (!= (call-leaf w10c_ibmm_parse_u64 buf spans 2 out 24) 0)
+                             (!= (call-leaf w10c_ibmm_parse_i64 buf spans 3 imin imax out 56) 0)
+                             (!= (call-leaf w10c_ibmm_parse_i64 buf spans 4 imin imax out 64) 0)) 10 -1)))
+          (if (or (= vid 11) (= vid 12))
+            (progn
+              (if (and (= vid 11) (!= ntoks 12)) (return 0))
+              (if (and (= vid 12) (!= ntoks 11) (!= ntoks 12)) (return 0))
+              (field-put! W10cIbmmCmd dt out 0 (if (= vid 12) 8 0))
+              (field-put! W10cIbmmCmd flags out 0 (if (= ntoks 12) 1 0))
+              (return (if (and (!= (call-leaf w10c_ibmm_parse_i64 buf spans 2 imin imax out 48) 0)
+                               (!= (call-leaf w10c_ibmm_parse_i64 buf spans 3 i64min i64max out 56) 0)
+                               (!= (call-leaf w10c_ibmm_parse_i64 buf spans 4 i64min i64max out 64) 0)
+                               (!= (call-leaf w10c_ibmm_parse_i64 buf spans 5 i64min i64max out 72) 0)
+                               (!= (call-leaf w10c_ibmm_parse_i64 buf spans 6 i64min i64max out 80) 0)
+                               (!= (call-leaf w10c_ibmm_parse_i64 buf spans 7 imin imax out 88) 0)) vid -1))))
+          (let ((want i64 (if (= vid 13) 11 12)))
+            (if (!= ntoks want) (return -1))
+            (field-put! W10cIbmmCmd flags out 0 (if (= vid 14) 1 0))
+            (return (if (and (!= (call-leaf w10c_ibmm_parse_i64 buf spans 2 imin imax out 48) 0)
+                             (!= (call-leaf w10c_ibmm_parse_i64 buf spans 3 imin imax out 56) 0)
+                             (!= (call-leaf w10c_ibmm_parse_i64 buf spans 4 imin imax out 64) 0)
+                             (!= (call-leaf w10c_ibmm_parse_i64 buf spans 5 imin imax out 72) 0)
+                             (!= (call-leaf w10c_ibmm_parse_i64 buf spans 6 imin imax out 80) 0)
+                             (!= (call-leaf w10c_ibmm_parse_i64 buf spans 7 imin imax out 88) 0)) vid -1))))))))
+
+;; Scratch workspace planners (capture room, graph scratch, eager scratch).
+(def xa-w10c-ibmm-ws-src ()
+  '(
+    ;; Computes capture-safe scratch room without allocating inside capture.
+    (def w10c_ibmm_capture_room ((stream i64) (scratch_ptr i64) (scratch_bytes i64)
+                                 (n_gws i64) (gws (slice u8))) -> i64
+      (if (or (< n_gws 0) (> n_gws 32) (and (> n_gws 0) (or (slice-null? gws) (< (len gws) (* n_gws 24)))))
+        (return 0))
+      (let ((room i64 (if (!= scratch_ptr 0) scratch_bytes 0)) (e i64 0))
+        (while (< e n_gws)
+          (let* ((off i64 (* e 24))
+                 (p i64 (field-get W10cIbmmGwsEnt ptr gws off))
+                 (st i64 (field-get W10cIbmmGwsEnt stream gws off))
+                 (b i64 (field-get W10cIbmmGwsEnt bytes gws off)))
+            (if (and (!= p 0) (= st stream) (u> b room)) (set! room b)))
+          (set! e (+ e 1)))
+        (return room)))
+
+    ;; Plans captured graph scratch allocation into W10cIbmmWsPlan:
+    ;; action: 0=reuse existing slot_idx, 1=promote eager scratch into slot_idx, 2=alloc_cap_safe into slot_idx,
+    ;;         -1=retired list full, -2=max graph streams exceeded.
+    (def w10c_ibmm_graph_ws_plan ((stream i64) (need_bytes i64) (scratch_ptr i64) (scratch_bytes i64)
+                                  (n_gws i64) (n_gretired i64) (gws (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 40) (< n_gws 0) (> n_gws 32) (< n_gretired 0)
+              (and (> n_gws 0) (or (slice-null? gws) (< (len gws) (* n_gws 24)))))
+        (return -2))
+      (let ((z i64 0)) (while (< z 40) (put-u64! out z 0) (set! z (+ z 8))))
+      (let ((e i64 0) (found i64 0))
+        (while (< e n_gws)
+          (let* ((off i64 (* e 24))
+                 (p i64 (field-get W10cIbmmGwsEnt ptr gws off))
+                 (st i64 (field-get W10cIbmmGwsEnt stream gws off)))
+            (if (and (!= p 0) (= st stream)) (progn (set! found 1) (break))))
+          (set! e (+ e 1)))
+        (if (!= found 0)
+          (let ((b i64 (field-get W10cIbmmGwsEnt bytes gws (* e 24))))
+            (if (u>= b need_bytes)
+              (progn
+                (field-put! W10cIbmmWsPlan action out 0 0)
+                (field-put! W10cIbmmWsPlan slot_idx out 0 e)
+                (return 0)))
+            (if (>= n_gretired 32)
+              (progn (field-put! W10cIbmmWsPlan action out 0 -1) (return -1)))
+            (field-put! W10cIbmmWsPlan retire_old out 0 1))
+          (progn
+            (set! e 0)
+            (while (and (< e n_gws) (!= (field-get W10cIbmmGwsEnt ptr gws (* e 24)) 0))
+              (set! e (+ e 1)))
+            (if (and (= e n_gws) (>= n_gws 32))
+              (progn (field-put! W10cIbmmWsPlan action out 0 -2) (return -2)))))
+        (field-put! W10cIbmmWsPlan slot_idx out 0 e)
+        (if (and (!= scratch_ptr 0) (u>= scratch_bytes need_bytes))
+          (progn
+            (field-put! W10cIbmmWsPlan action out 0 1)
+            (field-put! W10cIbmmWsPlan alloc_bytes out 0 scratch_bytes)
+            (return 1)))
+        (let ((alloc i64 1048576) (halfmax i64 9223372036854775807))
+          (while (and (u< alloc need_bytes) (u<= alloc halfmax))
+            (set! alloc (shl alloc 1)))
+          (if (u< alloc need_bytes) (set! alloc need_bytes))
+          (let* ((fb0 i64 (bit-and (+ need_bytes 255) -256))
+                 (fb i64 (if (u< fb0 need_bytes) need_bytes fb0)))
+            (field-put! W10cIbmmWsPlan action out 0 2)
+            (field-put! W10cIbmmWsPlan alloc_bytes out 0 alloc)
+            (field-put! W10cIbmmWsPlan fallback_bytes out 0 fb)
+            (return 2)))))
+
+    ;; Plans eager scratch buffer allocation into W10cIbmmWsPlan:
+    ;; action: 0=already sufficient/zero, 1=alloc alloc_bytes (retire_old: 0=none, 1=retire, 2=sync+free),
+    ;;         -1=capturing, -2=align overflow, -3=retired full while live graphs exist.
+    (def w10c_ibmm_eager_ws_plan ((need_bytes i64) (cur_ptr i64) (cur_bytes i64)
+                                  (is_capturing i64) (has_live_graphs i64) (n_retired i64)
+                                  (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 40)) (return -2))
+      (let ((z i64 0)) (while (< z 40) (put-u64! out z 0) (set! z (+ z 8))))
+      (if (= need_bytes 0) (return 0))
+      (if (and (!= cur_ptr 0) (u>= cur_bytes need_bytes)) (return 0))
+      (if (!= is_capturing 0) (progn (field-put! W10cIbmmWsPlan action out 0 -1) (return -1)))
+      (let ((ab i64 (bit-and (+ need_bytes 255) -256)))
+        (if (u< ab need_bytes) (progn (field-put! W10cIbmmWsPlan action out 0 -2) (return -2)))
+        (let ((ro i64 0))
+          (if (!= cur_ptr 0)
+            (if (!= has_live_graphs 0)
+              (if (>= n_retired 32)
+                (progn (field-put! W10cIbmmWsPlan action out 0 -3) (return -3))
+                (set! ro 1))
+              (set! ro 2)))
+          (field-put! W10cIbmmWsPlan action out 0 1)
+          (field-put! W10cIbmmWsPlan alloc_bytes out 0 ab)
+          (field-put! W10cIbmmWsPlan retire_old out 0 ro)
+          (return 1))))))
+
+;; BMM forward/backward, chunk step, 2D slice, sharded xfer, and AllToAll planners.
+(def xa-w10c-ibmm-plan-src ()
+  '(
+    ;; Validates BMM fwd (is_bwd=0: 4 slots all_f,pair_i,pair_j,out) or bwd (is_bwd=1: 3 slots all_f,dout,d_all_f).
+    ;; Returns 0 ok, -1 bad dt, -2 bad dims, -3 bad slots/alias, -4 scratch overflow.
+    (def w10c_ibmm_bmm_plan ((is_bwd i64) (dt i64) (bb i64) (ff i64) (dd i64) (pp i64)
+                             (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? slots) (slice-null? out) (< (len out) 72)
+              (< (len slots) (if (= is_bwd 0) 128 96))) (return -3))
+      (let ((z i64 0)) (while (< z 72) (put-u64! out z 0) (set! z (+ z 8))))
+      (if (and (!= dt 0) (!= dt 8)) (progn (field-put! W10cIbmmBmmPlan err_code out 0 -1) (return -1)))
+      (let* ((fd i64 (* ff dd)) (dp i64 (+ dd pp)) (tri i64 (shr (* ff (- ff 1)) 1)))
+        (if (or (<= bb 0) (<= ff 0) (<= dd 0) (< pp 0) (> bb 2147483647) (> ff 2147483647)
+                (> dd 2147483647) (> pp 2147483647) (> fd 2147483647) (> dp 2147483647)
+                (and (!= is_bwd 0) (or (> ff 46340) (< pp tri))))
+          (progn (field-put! W10cIbmmBmmPlan err_code out 0 -2) (return -2)))
+        (let* ((bfd i64 (* bb fd)) (bdp i64 (* bb dp))
+               (m0 i64 (field-get W10cIbmmSlot meta slots 0))
+               (m1 i64 (field-get W10cIbmmSlot meta slots 32))
+               (m2 i64 (field-get W10cIbmmSlot meta slots 64))
+               (n0 i64 (field-get W10cIbmmSlot numel slots 0))
+               (n1 i64 (field-get W10cIbmmSlot numel slots 32))
+               (n2 i64 (field-get W10cIbmmSlot numel slots 64))
+               (id0 i64 (shr m0 16)) (id1 i64 (shr m1 16)) (id2 i64 (shr m2 16)))
+          (if (= is_bwd 0)
+            (let* ((m3 i64 (field-get W10cIbmmSlot meta slots 96))
+                   (n3 i64 (field-get W10cIbmmSlot numel slots 96))
+                   (id3 i64 (shr m3 16)))
+              (if (or (= (bit-and (shr m0 9) 1) 0) (= (bit-and (shr m1 9) 1) 0)
+                      (= (bit-and (shr m2 9) 1) 0) (= (bit-and (shr m3 9) 1) 0)
+                      (= (bit-and (shr m0 8) 1) 0) (= (bit-and (shr m1 8) 1) 0)
+                      (= (bit-and (shr m2 8) 1) 0) (= (bit-and (shr m3 8) 1) 0)
+                      (!= (bit-and m0 255) dt) (!= (bit-and m3 255) dt)
+                      (!= (bit-and m1 255) 2) (!= (bit-and m2 255) 2)
+                      (< n0 bfd) (< n1 pp) (< n2 pp) (< n3 bdp) (= id3 id0))
+                (progn (field-put! W10cIbmmBmmPlan err_code out 0 -3) (return -3))))
+            (if (or (= (bit-and (shr m0 9) 1) 0) (= (bit-and (shr m1 9) 1) 0) (= (bit-and (shr m2 9) 1) 0)
+                    (= (bit-and (shr m0 8) 1) 0) (= (bit-and (shr m1 8) 1) 0) (= (bit-and (shr m2 8) 1) 0)
+                    (!= (bit-and m0 255) dt) (!= (bit-and m1 255) dt) (!= (bit-and m2 255) dt)
+                    (< n0 bfd) (< n2 bfd) (< n1 bdp) (= id2 id0) (= id2 id1))
+              (progn (field-put! W10cIbmmBmmPlan err_code out 0 -3) (return -3))))
+          (let* ((eb i64 (if (= dt 0) 4 2)) (f2 i64 (* ff ff)) (bff i64 (* bb f2)) (nb i64 (* bff eb)))
+            (if (or (!= (umulh ff ff) 0) (!= (umulh bb f2) 0) (!= (umulh bff eb) 0))
+              (progn (field-put! W10cIbmmBmmPlan err_code out 0 -4) (return -4)))
+            (let* ((ubx i64 (if (<= ff 64) 64 (if (<= ff 128) 128 256)))
+                   (sbx i64 (if (<= dd 64) 64 (if (<= dd 128) 128 256)))
+                   (sgx i64 (if (= sbx 64) (shr (+ dd 63) 6) (if (= sbx 128) (shr (+ dd 127) 7) (shr (+ dd 255) 8)))))
+              (field-put! W10cIbmmBmmPlan elem_bytes out 0 eb)
+              (field-put! W10cIbmmBmmPlan need_bytes out 0 nb)
+              (field-put! W10cIbmmBmmPlan stride_x out 0 fd)
+              (field-put! W10cIbmmBmmPlan stride_c out 0 f2)
+              (field-put! W10cIbmmBmmPlan pack_gx out 0 (shr (+ dp 255) 8))
+              (field-put! W10cIbmmBmmPlan unpack_bx out 0 ubx)
+              (field-put! W10cIbmmBmmPlan skip_bx out 0 sbx)
+              (field-put! W10cIbmmBmmPlan skip_gx out 0 sgx)
+              (return 0))))))
+
+    ;; Computes one 65535-batch chunk step (nb, dots_off, allf_off, out_off) into W10cIbmmChunk.
+    ;; Returns 1 on success, -1 on invalid args or byte-offset overflow.
+    (def w10c_ibmm_chunk_step ((b0 i64) (bb i64) (ff i64) (dd i64) (pp i64) (eb i64)
+                               (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 32) (< b0 0) (>= b0 bb) (<= ff 0) (<= dd 0) (< pp 0) (<= eb 0))
+        (return -1))
+      (let* ((rem i64 (- bb b0))
+             (nb i64 (if (< rem 65535) rem 65535))
+             (dp i64 (+ dd pp))
+             (f2 i64 (* ff ff))
+             (fd i64 (* ff dd))
+             (bf2 i64 (* b0 f2))
+             (bfd i64 (* b0 fd))
+             (bdp i64 (* b0 dp))
+             (doff i64 (* bf2 eb))
+             (aoff i64 (* bfd eb))
+             (ooff i64 (* bdp eb)))
+        (if (or (< dp dd) (!= (umulh ff ff) 0) (!= (umulh ff dd) 0)
+                (!= (umulh b0 f2) 0) (!= (umulh b0 fd) 0) (!= (umulh b0 dp) 0)
+                (!= (umulh bf2 eb) 0) (!= (umulh bfd eb) 0) (!= (umulh bdp eb) 0))
+          (return -1))
+        (field-put! W10cIbmmChunk nb out 0 nb)
+        (field-put! W10cIbmmChunk dots_off out 0 doff)
+        (field-put! W10cIbmmChunk allf_off out 0 aoff)
+        (field-put! W10cIbmmChunk out_off out 0 ooff)
+        (return 1)))))
+
+;; Scaled 2D slice copy, sharded pack/unpack, and async NCCL AllToAll planners.
+(def xa-w10c-ibmm-xfer-src ()
+  '(
+    ;; Validates COPY_2D_SLICE(_BF16) bounds, scale finiteness, and aliasing; fills W10cIbmmXferPlan.
+    ;; Returns 0 ok, -1 bad args, -2 bad bounds/aliasing.
+    (def w10c_ibmm_copy2d_plan ((dt i64) (bb i64) (ss i64) (so i64) (ds i64) (doff i64) (ww i64)
+                                (scale_bits i64) (check_alias i64) (slots (slice u8))
+                                (out (slice u8 mut))) -> i64
+      (if (or (slice-null? slots) (< (len slots) 64) (slice-null? out) (< (len out) 56)) (return -1))
+      (let ((z i64 0)) (while (< z 56) (put-u64! out z 0) (set! z (+ z 8))))
+      (let* ((m0 i64 (field-get W10cIbmmSlot meta slots 0))
+             (m1 i64 (field-get W10cIbmmSlot meta slots 32))
+             (n0 i64 (field-get W10cIbmmSlot numel slots 0))
+             (n1 i64 (field-get W10cIbmmSlot numel slots 32))
+             (id0 i64 (shr m0 16)) (id1 i64 (shr m1 16))
+             (sfin i64 (if (= (bit-and (shr scale_bits 23) 255) 255) 0 1)))
+        (if (or (= (bit-and (shr m0 9) 1) 0) (= (bit-and (shr m1 9) 1) 0)
+                (= (bit-and (shr m0 8) 1) 0) (= (bit-and (shr m1 8) 1) 0)
+                (!= (bit-and m0 255) dt) (!= (bit-and m1 255) dt) (= sfin 0)
+                (<= bb 0) (> bb 2147483647) (<= ww 0) (> ww 2147483647)
+                (< ss 0) (< ds 0) (< so 0) (< doff 0))
+          (return -1))
+        (let* ((bm1 i64 (- bb 1))
+               (sspan i64 (* bm1 ss)) (dspan i64 (* bm1 ds)))
+          (if (or (!= (umulh bm1 ss) 0) (< sspan 0) (!= (umulh bm1 ds) 0) (< dspan 0)) (return -2))
+          (let* ((s1 i64 (+ sspan so)) (send i64 (+ s1 ww))
+                 (d1 i64 (+ dspan doff)) (dend i64 (+ d1 ww)))
+            (if (or (< s1 sspan) (< send s1) (< d1 dspan) (< dend d1) (> send n0) (> dend n1)
+                    (and (!= check_alias 0)
+                         (or (and (> bb 1) (< ds ww)) (and (= id0 id1) (or (!= ss ds) (!= so doff))))))
+              (return -2))
+            (field-put! W10cIbmmXferPlan gx out 0 (shr (+ ww 255) 8))
+            (field-put! W10cIbmmXferPlan elem_bytes out 0 (if (= dt 0) 4 2))
+            (return 0)))))
+
+    ;; Validates SHARDED_UNPACK / SHARDED_PACK_SCALED and fills W10cIbmmXferPlan.
+    ;; Returns 0 ok, -1 bad args, -2 buffer too small.
+    (def w10c_ibmm_sharded_plan ((is_pack i64) (w_ranks i64) (bb i64) (tloc i64) (dd i64)
+                                 (ftot i64) (foff i64) (scale_bits i64) (slots (slice u8))
+                                 (out (slice u8 mut))) -> i64
+      (if (or (slice-null? slots) (< (len slots) 64) (slice-null? out) (< (len out) 56)) (return -1))
+      (let ((z i64 0)) (while (< z 56) (put-u64! out z 0) (set! z (+ z 8))))
+      (let* ((m0 i64 (field-get W10cIbmmSlot meta slots 0))
+             (m1 i64 (field-get W10cIbmmSlot meta slots 32))
+             (n0 i64 (field-get W10cIbmmSlot numel slots 0))
+             (n1 i64 (field-get W10cIbmmSlot numel slots 32))
+             (dt0 i64 (bit-and m0 255)) (dt1 i64 (bit-and m1 255))
+             (sfin i64 (if (= (bit-and (shr scale_bits 23) 255) 255) 0 1))
+             (td i64 (* tloc dd)) (fd i64 (* ftot dd)))
+        (if (or (= (bit-and (shr m0 9) 1) 0) (= (bit-and (shr m1 9) 1) 0)
+                (= (bit-and (shr m0 8) 1) 0) (= (bit-and (shr m1 8) 1) 0)
+                (= (shr m0 16) (shr m1 16)) (!= dt0 dt1) (and (!= dt0 0) (!= dt0 8)) (= sfin 0)
+                (<= w_ranks 0) (> w_ranks 65535) (<= bb 0) (> bb 2147483647)
+                (<= tloc 0) (> tloc 2147483647) (<= dd 0) (> dd 2147483647)
+                (< foff 0) (> foff 2147483647) (< ftot 0) (> ftot 2147483647)
+                (> (+ foff (* w_ranks tloc)) ftot) (> td 2147483647) (> fd 2147483647))
+          (return -1))
+        (let* ((wb i64 (* w_ranks bb)) (nsh i64 (* wb td)) (nfull i64 (* bb fd)))
+          (if (or (!= (umulh w_ranks bb) 0) (!= (umulh wb td) 0) (< nsh 0)
+                  (!= (umulh bb fd) 0) (< nfull 0)) (return -2))
+          (if (if (!= is_pack 0) (or (< n0 nfull) (< n1 nsh)) (or (< n0 nsh) (< n1 nfull)))
+            (return -2))
+          (field-put! W10cIbmmXferPlan gx out 0 (shr (+ td 255) 8))
+          (field-put! W10cIbmmXferPlan elem_bytes out 0 (if (= dt0 0) 4 2))
+          (field-put! W10cIbmmXferPlan use_direct out 0 (if (<= bb 65535) 1 0))
+          (field-put! W10cIbmmXferPlan we out 0 td)
+          (field-put! W10cIbmmXferPlan full_stride out 0 fd)
+          (return 0))))
+
+    ;; Validates NCCL_ALLTOALL_ASYNC slots, dtype, and divisibility; fills W10cIbmmXferPlan.
+    ;; Outputs: elem_bytes, use_direct = do_p2p, we = chunk, full_stride = self_off, cbytes, chunk_or_ndt = ndt.
+    ;; Returns 0 ok, -1 bad slots, -2 bad dtype, -3 bad world_size / divisibility.
+    (def w10c_ibmm_a2a_plan ((w_ranks i64) (rank i64) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? slots) (< (len slots) 64) (slice-null? out) (< (len out) 56)) (return -1))
+      (let ((z i64 0)) (while (< z 56) (put-u64! out z 0) (set! z (+ z 8))))
+      (let* ((p0 i64 (field-get W10cIbmmSlot ptr slots 0))
+             (p1 i64 (field-get W10cIbmmSlot ptr slots 32))
+             (nb0 i64 (field-get W10cIbmmSlot nbytes slots 0))
+             (nb1 i64 (field-get W10cIbmmSlot nbytes slots 32))
+             (m0 i64 (field-get W10cIbmmSlot meta slots 0))
+             (m1 i64 (field-get W10cIbmmSlot meta slots 32))
+             (n0 i64 (field-get W10cIbmmSlot numel slots 0))
+             (n1 i64 (field-get W10cIbmmSlot numel slots 32))
+             (dt0 i64 (bit-and m0 255)) (dt1 i64 (bit-and m1 255)))
+        (if (or (= (bit-and (shr m0 9) 1) 0) (= (bit-and (shr m1 9) 1) 0)
+                (= (bit-and (shr m0 8) 1) 0) (= (bit-and (shr m1 8) 1) 0)
+                (= (shr m0 16) (shr m1 16)) (!= dt0 dt1) (!= n0 n1) (< n0 0))
+          (return -1))
+        (let ((ndt i64 (call-leaf w10c_ibmm_nccl_dt dt0))
+              (es i64 (call-leaf w10c_ibmm_dt_sz dt0)))
+          (if (or (< ndt 0) (<= es 0)) (return -2))
+          (if (or (<= w_ranks 0) (< rank 0) (>= rank w_ranks)) (return -3))
+          (let ((chunk i64 (call-leaf w10c_ibmm_udiv64 n0 w_ranks)))
+            (if (!= (* chunk w_ranks) n0) (return -3))
+            (let* ((cb i64 (* chunk es)) (tot i64 (* w_ranks cb)) (soff i64 (* cb rank)))
+              (if (or (!= (umulh chunk es) 0) (< cb 0)
+                      (!= (umulh w_ranks cb) 0) (< tot 0)
+                      (u> tot nb0) (u> tot nb1)
+                      (and (> tot 0) (or (= p0 0) (= p1 0) (u< (+ p0 tot) p0) (u< (+ p1 tot) p1)))
+                      (!= (umulh cb rank) 0) (< soff 0))
+                (return -1))
+              (field-put! W10cIbmmXferPlan elem_bytes out 0 es)
+              (field-put! W10cIbmmXferPlan use_direct out 0 (if (and (> w_ranks 1) (> chunk 0)) 1 0))
+              (field-put! W10cIbmmXferPlan we out 0 chunk)
+              (field-put! W10cIbmmXferPlan full_stride out 0 soff)
+              (field-put! W10cIbmmXferPlan cbytes out 0 cb)
+              (field-put! W10cIbmmXferPlan chunk_or_ndt out 0 ndt)
+              (return 0))))))))

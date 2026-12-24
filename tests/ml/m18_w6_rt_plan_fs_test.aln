@@ -371,7 +371,9 @@
   (let* ((src (sh/path-join dir "fail_closed.c"))
          (obj (sh/path-join dir "fail_closed.o"))
          (_w (write-file src "#include \"rt_plan.h\"\nint dummy(void) { return 0; }\n"))
-         (r (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-c" src "-o" obj) "")))
+         (r (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
+                               "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES"
+                               "-c" src "-o" obj) "")))
     (check! "rt_plan.h must fail closed without -DALIEN_ML_HAVE_W6_PLAN_LEAVES"
             (and (not (fx= (at r 0) 0))
                  (s/contains (at r 2) "ALIEN_ML_HAVE_W6_PLAN_LEAVES")))
