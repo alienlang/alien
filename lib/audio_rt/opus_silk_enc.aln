@@ -97,6 +97,9 @@
       ((f64> x 10000.0) 10000.0)
       (t x)))
 
+  ;; Fast positive-bounded f64 round-to-nearest helper (shares a single `f64->int` stub in compact Wasm32, inlined on x64).
+  (def- round-nonneg ((x f64)) -> i64 (f64->int (f64+ 0.5 x)))
+
   ;; Round `f64` to nearest integer (saturating safely on NaN, Inf, or out-of-range values).
   (def- round-i64 ((x f64)) -> i64
     (cond
@@ -398,31 +401,31 @@
       (lpc-pred-in-slow in a p (fx+ j 1) ord
                         (fx+ acc (fx* (i64-vec-ref in (fx- (fx- p 1) j)) (i64-vec-ref a j))))))
 
-  ;; Fast unrolled open-loop LPC prediction dot product for `ord` in `{10, 16}`.
+  ;; Fast unrolled open-loop LPC prediction dot product for `ord` in `{10, 16}` in unboxed u64 (hoisted len(a)>=ord, zero imul$8).
   (def- lpc-pred-in ((in i64-vec) (a i64-vec) (p i64) (ord i64)) -> f64
-    (if (fx< p ord)
+    (if (or (fx< p ord) (fx< (i64-vec-len a) ord))
       (lpc-pred-in-slow in a p 0 ord 0)
-      (let* ((s0 (fx+ (fx+ (fx* (i64-vec-ref in (fx- p 1)) (i64-vec-ref a 0))
-                           (fx* (i64-vec-ref in (fx- p 2)) (i64-vec-ref a 1)))
-                      (fx+ (fx* (i64-vec-ref in (fx- p 3)) (i64-vec-ref a 2))
-                           (fx* (i64-vec-ref in (fx- p 4)) (i64-vec-ref a 3)))))
-             (s1 (fx+ (fx+ (fx* (i64-vec-ref in (fx- p 5)) (i64-vec-ref a 4))
-                           (fx* (i64-vec-ref in (fx- p 6)) (i64-vec-ref a 5)))
-                      (fx+ (fx* (i64-vec-ref in (fx- p 7)) (i64-vec-ref a 6))
-                           (fx* (i64-vec-ref in (fx- p 8)) (i64-vec-ref a 7)))))
-             (s2 (fx+ (fx+ s0 s1)
-                      (fx+ (fx* (i64-vec-ref in (fx- p 9)) (i64-vec-ref a 8))
-                           (fx* (i64-vec-ref in (fx- p 10)) (i64-vec-ref a 9)))))
+      (let* ((s0 (u64+ (u64+ (u64* (i64-vec-ref in (fx- p 1)) (i64-vec-ref a 0))
+                             (u64* (i64-vec-ref in (fx- p 2)) (i64-vec-ref a 1)))
+                       (u64+ (u64* (i64-vec-ref in (fx- p 3)) (i64-vec-ref a 2))
+                             (u64* (i64-vec-ref in (fx- p 4)) (i64-vec-ref a 3)))))
+             (s1 (u64+ (u64+ (u64* (i64-vec-ref in (fx- p 5)) (i64-vec-ref a 4))
+                             (u64* (i64-vec-ref in (fx- p 6)) (i64-vec-ref a 5)))
+                       (u64+ (u64* (i64-vec-ref in (fx- p 7)) (i64-vec-ref a 6))
+                             (u64* (i64-vec-ref in (fx- p 8)) (i64-vec-ref a 7)))))
+             (s2 (u64+ (u64+ s0 s1)
+                       (u64+ (u64* (i64-vec-ref in (fx- p 9)) (i64-vec-ref a 8))
+                             (u64* (i64-vec-ref in (fx- p 10)) (i64-vec-ref a 9)))))
              (tot (if (fx= ord 16)
-                    (fx+ s2
-                         (fx+ (fx+ (fx* (i64-vec-ref in (fx- p 11)) (i64-vec-ref a 10))
-                                   (fx* (i64-vec-ref in (fx- p 12)) (i64-vec-ref a 11)))
-                              (fx+ (fx+ (fx* (i64-vec-ref in (fx- p 13)) (i64-vec-ref a 12))
-                                        (fx* (i64-vec-ref in (fx- p 14)) (i64-vec-ref a 13)))
-                                   (fx+ (fx* (i64-vec-ref in (fx- p 15)) (i64-vec-ref a 14))
-                                        (fx* (i64-vec-ref in (fx- p 16)) (i64-vec-ref a 15))))))
+                    (u64+ s2
+                          (u64+ (u64+ (u64* (i64-vec-ref in (fx- p 11)) (i64-vec-ref a 10))
+                                      (u64* (i64-vec-ref in (fx- p 12)) (i64-vec-ref a 11)))
+                                (u64+ (u64+ (u64* (i64-vec-ref in (fx- p 13)) (i64-vec-ref a 12))
+                                            (u64* (i64-vec-ref in (fx- p 14)) (i64-vec-ref a 13)))
+                                      (u64+ (u64* (i64-vec-ref in (fx- p 15)) (i64-vec-ref a 14))
+                                            (u64* (i64-vec-ref in (fx- p 16)) (i64-vec-ref a 15))))))
                     s2)))
-        (f64* (f64 tot) 0.000244140625))))
+        (f64* (f64 (u64->fx tot)) 0.000244140625))))
 
   ;; Compute open-loop whitened residual RMS per subframe (`i0 = ord` on subframe 0 to avoid zero-history spike).
   (def- subfr-res-rms ((in i64-vec) (a i64-vec) (ord i64) (base i64) (i i64) (slen i64) (acc f64) (cnt i64)) -> f64
@@ -478,30 +481,30 @@
     `(let ((u# (u64-and (u64+ ,x 2147483648) 4294967295)))
        (fx- (if (fixnump u#) u# 0) 2147483648)))
 
-  ;; Unrolled LPC analysis dot product for `d` in `{10, 16}` in unboxed `u64` (hoisted len(a)>=d, single wrap at end).
+  ;; Unrolled LPC analysis dot product for `d` in `{10, 16}` in unboxed `u64` (hoisted len(a)>=d, zero bare u64).
   (def- lpc-ana-dot ((in &i64-vec) (a i64-vec) (p i64) (d i64)) -> i64
     (if (fx< (i64-vec-len a) d)
       0
-      (let* ((s0 (u64+ (u64+ (u64* (u64 (i64-vec-ref in (fx- p 1))) (u64 (i64-vec-ref a 0)))
-                             (u64* (u64 (i64-vec-ref in (fx- p 2))) (u64 (i64-vec-ref a 1))))
-                       (u64+ (u64* (u64 (i64-vec-ref in (fx- p 3))) (u64 (i64-vec-ref a 2)))
-                             (u64* (u64 (i64-vec-ref in (fx- p 4))) (u64 (i64-vec-ref a 3))))))
-             (s1 (u64+ (u64+ (u64* (u64 (i64-vec-ref in (fx- p 5))) (u64 (i64-vec-ref a 4)))
-                             (u64* (u64 (i64-vec-ref in (fx- p 6))) (u64 (i64-vec-ref a 5))))
-                       (u64+ (u64* (u64 (i64-vec-ref in (fx- p 7))) (u64 (i64-vec-ref a 6)))
-                             (u64* (u64 (i64-vec-ref in (fx- p 8))) (u64 (i64-vec-ref a 7))))))
+      (let* ((s0 (u64+ (u64+ (u64* (i64-vec-ref in (fx- p 1)) (i64-vec-ref a 0))
+                             (u64* (i64-vec-ref in (fx- p 2)) (i64-vec-ref a 1)))
+                       (u64+ (u64* (i64-vec-ref in (fx- p 3)) (i64-vec-ref a 2))
+                             (u64* (i64-vec-ref in (fx- p 4)) (i64-vec-ref a 3)))))
+             (s1 (u64+ (u64+ (u64* (i64-vec-ref in (fx- p 5)) (i64-vec-ref a 4))
+                             (u64* (i64-vec-ref in (fx- p 6)) (i64-vec-ref a 5)))
+                       (u64+ (u64* (i64-vec-ref in (fx- p 7)) (i64-vec-ref a 6))
+                             (u64* (i64-vec-ref in (fx- p 8)) (i64-vec-ref a 7)))))
              (s2 (u64+ (u64+ s0 s1)
-                       (u64+ (u64* (u64 (i64-vec-ref in (fx- p 9))) (u64 (i64-vec-ref a 8)))
-                             (u64* (u64 (i64-vec-ref in (fx- p 10))) (u64 (i64-vec-ref a 9)))))))
+                       (u64+ (u64* (i64-vec-ref in (fx- p 9)) (i64-vec-ref a 8))
+                             (u64* (i64-vec-ref in (fx- p 10)) (i64-vec-ref a 9))))))
         (wrap-s32-u64
           (if (fx= d 16)
             (u64+ s2
-                  (u64+ (u64+ (u64* (u64 (i64-vec-ref in (fx- p 11))) (u64 (i64-vec-ref a 10)))
-                              (u64* (u64 (i64-vec-ref in (fx- p 12))) (u64 (i64-vec-ref a 11))))
-                        (u64+ (u64+ (u64* (u64 (i64-vec-ref in (fx- p 13))) (u64 (i64-vec-ref a 12)))
-                                    (u64* (u64 (i64-vec-ref in (fx- p 14))) (u64 (i64-vec-ref a 13))))
-                              (u64+ (u64* (u64 (i64-vec-ref in (fx- p 15))) (u64 (i64-vec-ref a 14)))
-                                    (u64* (u64 (i64-vec-ref in (fx- p 16))) (u64 (i64-vec-ref a 15)))))))
+                  (u64+ (u64+ (u64* (i64-vec-ref in (fx- p 11)) (i64-vec-ref a 10))
+                              (u64* (i64-vec-ref in (fx- p 12)) (i64-vec-ref a 11)))
+                        (u64+ (u64+ (u64* (i64-vec-ref in (fx- p 13)) (i64-vec-ref a 12))
+                                    (u64* (i64-vec-ref in (fx- p 14)) (i64-vec-ref a 13)))
+                              (u64+ (u64* (i64-vec-ref in (fx- p 15)) (i64-vec-ref a 14))
+                                    (u64* (i64-vec-ref in (fx- p 16)) (i64-vec-ref a 15))))))
             s2)))))
 
   ;; Run `silk_LPC_analysis_filter` from `in[in-off..in-off+len)` into `out[out-off..out-off+len)` (100% leaf loop).
@@ -513,7 +516,7 @@
              (v (if (fx< ix d)
                   0
                   (let* ((dot (lpc-ana-dot in a p d))
-                         (diff (wrap-s32-u64 (u64- (u64-shl (u64 (i64-vec-ref in p)) 12) (u64 dot)))))
+                         (diff (wrap-s32-u64 (u64- (u64-shl (i64-vec-ref in p) 12) dot))))
                     (st/silk-sat16 (rshift-round-fast diff 12))))))
         (lpc-analysis-loop in in-off a (fx+ ix 1) len d (i64-vec-set out (fx+ out-off ix) v) out-off))))
 
@@ -525,17 +528,17 @@
              (v (if (fx< ix d)
                   0
                   (let* ((dot (lpc-ana-dot buf a p d))
-                         (diff (wrap-s32-u64 (u64- (u64-shl (u64 (i64-vec-ref buf p)) 12) (u64 dot)))))
+                         (diff (wrap-s32-u64 (u64- (u64-shl (i64-vec-ref buf p) 12) dot))))
                     (st/silk-sat16 (rshift-round-fast diff 12))))))
         (lpc-analysis-self (i64-vec-set buf (fx+ out-off ix) v) in-off a (fx+ ix 1) len d out-off))))
 
-  ;; Scale `v[off..off+n)` by `g` via unboxed `u64` `silk_SMULWW` (zero cross-module calls, zero fixnum boxing).
+  ;; Scale `v[off..off+n)` by `g` via unboxed `u64` `silk_SMULWW` (zero cross-module calls, zero bare u64).
   (def- scale-range-smulww ((v !i64-vec) (off i64) (i i64) (n i64) (g i64)) -> !i64-vec
     (if (fx>= i n)
       v
       (let* ((p (fx+ off i))
-             (x (u64-sar (u64-shl (u64 (i64-vec-ref v p)) 32) 32))
-             (ug (u64-sar (u64-shl (u64 g) 32) 32)))
+             (x (u64-sar (u64-shl (i64-vec-ref v p) 32) 32))
+             (ug (u64-sar (u64-shl g 32) 32)))
         (scale-range-smulww (i64-vec-set v p (wrap-s32-u64 (u64-sar (u64* ug x) 16))) off (fx+ i 1) n g))))
 
   ;; Copy `buf[s-off..s-off+n)` into `buf[d-off..d-off+n)` in-place on unique `!i64-vec`.
@@ -552,51 +555,46 @@
       (let ((v (st/silk-smulwb inv-g (i64-vec-ref buf (fx- (fx- raw-end i) 1)))))
         (fill-sltp-self (i64-vec-set buf (fx- (fx- s-idx i) 1) v) s-idx raw-end (fx+ i 1) cnt inv-g))))
 
-  ;; Unified unboxed-u64 4-way unrolled pitch correlation returning single `f64` (stride `st` = 1 or 2; zero `_rmv` Wasm bloat).
-  (def- pitch-lag-nc-u64 ((res i64-vec) (p i64) (end i64) (st i64) (lag i64) (c int) (e1 int) (e0 f64)) -> f64
-    (let ((st4 (fxshl st 2)))
-      (cond
-        ((fx<= (fx+ p st4) end)
-         (let* ((p1 (fx+ p st)) (p2 (fx+ p (fxshl st 1))) (p3 (fx+ p2 st))
-                (x0 (u64 (i64-vec-ref res p))) (y0 (u64 (i64-vec-ref res (fx- p lag))))
-                (x1 (u64 (i64-vec-ref res p1))) (y1 (u64 (i64-vec-ref res (fx- p1 lag))))
-                (x2 (u64 (i64-vec-ref res p2))) (y2 (u64 (i64-vec-ref res (fx- p2 lag))))
-                (x3 (u64 (i64-vec-ref res p3))) (y3 (u64 (i64-vec-ref res (fx- p3 lag)))))
-           (pitch-lag-nc-u64 res (fx+ p st4) end st lag
-                             (u64+ c (u64+ (u64+ (u64* x0 y0) (u64* x1 y1)) (u64+ (u64* x2 y2) (u64* x3 y3))))
-                             (u64+ e1 (u64+ (u64+ (u64* y0 y0) (u64* y1 y1)) (u64+ (u64* y2 y2) (u64* y3 y3)))) e0)))
-        ((fx>= p end)
-         (let ((den (f64* e0 (f64 (u64->fx e1)))))
-           (if (f64> den 1.0) (f64/ (f64 (u64->fx c)) (f64sqrt den)) 0.0)))
-        (t
-         (let ((x0 (u64 (i64-vec-ref res p))) (y0 (u64 (i64-vec-ref res (fx- p lag)))))
-           (pitch-lag-nc-u64 res (fx+ p st) end st lag (u64+ c (u64* x0 y0)) (u64+ e1 (u64* y0 y0)) e0))))))
+  ;; Scalar/stride-1 normalized pitch correlation (also tail for stride-2 4x loop; compact Wasm32, zero bare u64).
+  (def- pitch-lag-nc-tail ((res i64-vec) (p i64) (end i64) (st i64) (lag i64) (c int) (e1 int) (e0 f64)) -> f64
+    (if (fx>= p end)
+      (let ((den (f64* e0 (f64 (u64->fx e1)))))
+        (if (f64> den 1.0) (f64/ (f64 (u64->fx c)) (f64sqrt den)) 0.0))
+      (let ((x0 (u64-or 0 (i64-vec-ref res p)))
+            (y0 (u64-or 0 (i64-vec-ref res (fx- p lag)))))
+        (pitch-lag-nc-tail res (fx+ p st) end st lag (u64+ c (u64* x0 y0)) (u64+ e1 (u64* y0 y0)) e0))))
 
-  ;; Compute normalized pitch correlation directly as a single unboxed `f64`.
+  ;; 6-int-param single-backedge stride-2 4x pitch correlation (90%+ of all pitch work; #505 BCE -> 0 checks, 0 TLS spills).
+  (def- pitch-lag-nc2-4 ((res i64-vec) (p i64) (end i64) (lag i64) (c int) (e1 int) (e0 f64)) -> f64
+    (if (fx> (fx+ p 8) end)
+      (pitch-lag-nc-tail res p end 2 lag c e1 e0)
+      (let* ((y0 (u64-or 0 (i64-vec-ref res (fx- p lag))))
+             (y1 (u64-or 0 (i64-vec-ref res (fx+ (fx- p lag) 2))))
+             (y2 (u64-or 0 (i64-vec-ref res (fx+ (fx- p lag) 4))))
+             (y3 (u64-or 0 (i64-vec-ref res (fx+ (fx- p lag) 6))))
+             (c1 (u64+ c (u64+ (u64+ (u64* (i64-vec-ref res p) y0) (u64* (i64-vec-ref res (fx+ p 2)) y1))
+                               (u64+ (u64* (i64-vec-ref res (fx+ p 4)) y2) (u64* (i64-vec-ref res (fx+ p 6)) y3)))))
+             (e2 (u64+ e1 (u64+ (u64+ (u64* y0 y0) (u64* y1 y1)) (u64+ (u64* y2 y2) (u64* y3 y3))))))
+        (pitch-lag-nc2-4 res (fx+ p 8) end lag c1 e2 e0))))
+
+  ;; Compute normalized pitch correlation directly as a single unboxed `f64` (only ~4 lags/frame in fine scan).
   (def- pitch-lag-nc ((res i64-vec) (ltp-m i64) (flen i64) (e0 f64) (lag i64) (i i64) (c f64) (e1 f64)) -> f64
-    (pitch-lag-nc-u64 res (fx+ ltp-m i) (fx+ ltp-m flen) 1 lag (u64 0) (u64 0) e0))
+    (pitch-lag-nc-tail res (fx+ ltp-m i) (fx+ ltp-m flen) 1 lag 0 0 e0))
 
-  ;; Compute energy of `res[ltp-m..ltp-m+flen)` via integer `i64` accumulation (4-way unrolled).
-  (def- res-energy-i ((res i64-vec) (base i64) (lim i64) (i i64) (acc i64)) -> f64
-    (cond
-      ((fx<= (fx+ i 4) lim)
-       (let* ((p0 (fx+ base i))
-              (x0 (i64-vec-ref res p0)) (x1 (i64-vec-ref res (fx+ p0 1)))
-              (x2 (i64-vec-ref res (fx+ p0 2))) (x3 (i64-vec-ref res (fx+ p0 3))))
-         (res-energy-i res base lim (fx+ i 4)
-                       (fx+ acc (fx+ (fx+ (fx* x0 x0) (fx* x1 x1)) (fx+ (fx* x2 x2) (fx* x3 x3)))))))
-      ((fx>= i lim) (f64 acc))
-      (t
-       (let ((x (i64-vec-ref res (fx+ base i))))
-         (res-energy-i res base lim (fx+ i 1) (fx+ acc (fx* x x)))))))
+  ;; Compute energy of `res[p..end)` via single-backedge unboxed `u64` accumulation (compact Wasm32, #505 BCE, zero imul$8).
+  (def- res-energy-u64 ((res i64-vec) (p i64) (end i64) (acc int)) -> f64
+    (if (fx>= p end)
+      (f64 (u64->fx acc))
+      (let ((x (u64-or 0 (i64-vec-ref res p))))
+        (res-energy-u64 res (fx+ p 1) end (u64+ acc (u64* x x))))))
 
   ;; Compute energy of `res[ltp-m..ltp-m+flen)`.
   (def- res-energy ((res i64-vec) (ltp-m i64) (flen i64) (i i64) (acc f64)) -> f64
-    (res-energy-i res ltp-m flen i 0))
+    (res-energy-u64 res (fx+ ltp-m i) (fx+ ltp-m flen) 0))
 
   ;; Stride-2 subsampled normalized pitch correlation returning a single unboxed `f64`.
   (def- pitch-lag-nc2 ((res i64-vec) (ltp-m i64) (flen i64) (e0 f64) (lag i64) (i i64) (c f64) (e1 f64)) -> f64
-    (pitch-lag-nc-u64 res (fx+ ltp-m i) (fx+ ltp-m flen) 2 lag (u64 0) (u64 0) e0))
+    (pitch-lag-nc2-4 res (fx+ ltp-m i) (fx+ ltp-m flen) lag 0 0 e0))
 
   ;; Coarse stride-2 scan of lags `[lo..hi]` using stride-2 subsampled correlation.
   (def- scan-pitch-coarse ((res i64-vec) (ltp-m i64) (flen i64) (e0 f64) (lag i64) (hi i64)
@@ -850,12 +848,15 @@
                (want-exc (f64- (f64+ target-q14 (f64 err-fb-i)) (f64 (fx+ lp-q14 ltp-q14))))
                (signed-exc (if (fx< rs 0) (f64- 0.0 want-exc) want-exc))
                (dx (f64- signed-exc (f64 off-q14)))
-               (q-raw
+               (q
                  (cond
-                   ((f64> dx 7800.0) (round-i64 (f64* (f64+ dx 1280.0) 0.00006103515625)))
-                   ((f64< dx -7800.0) (round-i64 (f64* (f64- dx 1280.0) 0.00006103515625)))
+                   ((f64> dx 7800.0)
+                    (let ((z (f64* (f64+ dx 1280.0) 0.00006103515625)))
+                      (if (f64> z 126.5) 127 (round-nonneg z))))
+                   ((f64< dx -7800.0)
+                    (let ((nz (f64- 0.0 (f64* (f64- dx 1280.0) 0.00006103515625))))
+                      (if (f64> nz 126.5) -127 (fx- 0 (round-nonneg nz)))))
                    (t 0)))
-               (q (imax -127 (_cu/imin 127 q-raw)))
                (e0 (fxshl q 14))
                (e1 (cond ((fx> e0 0) (fx- e0 1280)) ((fx< e0 0) (fx+ e0 1280)) (t e0)))
                (e2 (fx+ e1 off-q14))
@@ -863,7 +864,14 @@
                (rv (fx+ e3 ltp-q14))
                (sv (add-sat32 rv lp-q14))
                (ov (st/silk-sat16 (rshift-round-fast (wrap-s32-u64 (u64-sar (u64* sv gain-q10) 16)) 8)))
-               (err-i (imax -2147483648 (_cu/imin 2147483647 (round-i64 (f64- (f64 sv) target-q14)))))
+               (de (f64- (f64 sv) target-q14))
+               (err-i
+                 (cond
+                   ((f64> de 2147483646.5) 2147483647)
+                   ((f64< de -2147483647.5) -2147483648)
+                   ((f64< de 0.0) (fx- 0 (round-nonneg (f64- 0.0 de))))
+                   ((f64= de de) (round-nonneg de))
+                   (t 0)))
                (rs1 (wrap-s32-u64 (u64+ rs q)))
                ((b1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set buf sp sv) ep err-i)
                                                         (fx+ xq-b (fx+ base i)) ov)
@@ -1573,7 +1581,7 @@
         (values delayed new-la))))
 
   ;; Encode one standalone 10 ms or 20 ms SILK frame (`nb-bytes` max payload), shrinking to exact
-  ;; range-coder byte length so trailing zero padding never triggers RFC 6716 §4.5.1 CELT redundancy.
+  ;; range-coder byte length so trailing zero padding never triggers RFC 6716 section 4.5.1 CELT redundancy.
   ;; Fails closed with empty bytes on invalid `dur-half-ms`, `nb-bytes`, or short `pcm`.
   (def silk-encode-frame ((st SilkEncState) (pcm f64-vec) (dur-half-ms i64) (nb-bytes i64))
     -> (values str SilkEncState)
