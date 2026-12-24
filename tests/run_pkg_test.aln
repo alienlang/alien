@@ -330,10 +330,12 @@
 ;;;   jpeg_checked jpeg_checked ITU-T T.81 JPEG anti-CVE marker/frame/DQT/DHT/SOS/DRI/RST validator and
 ;;;         checked 1x1 baseline encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact; also run under jpeg and all without duplication).
-;;;   peg      text.peg, text.peg_syntax and text.peg_vm pure Packrat PEG parser generator and left-recursive bytecode VM:
-;;;         zero-caps strict compile checks of all 3 modules, pure unit/self-hosting/JSON-oracle/LR/5k-parens suite
-;;;         (tests/stdlib/text/peg_test.aln, deterministic digest parity across -O1/-O2/GC64K/AArch64), and crafted hostile +
-;;;         80,000-mutant grammar/input fuzz suite (tests/stdlib/text/peg_hostile_test.aln, 0 raises, bounded RSS, all modes + AArch64).
+;;;   peg      text.peg, text.peg_syntax, text.peg_lrc and text.peg_vm pure Packrat PEG
+;;;         parser generator and LR VM: zero-caps strict compiles of all 4 modules,
+;;;         unit/self-hosting/JSON-oracle/LR/5k-parens (tests/stdlib/text/peg_test.aln,
+;;;         deterministic digest across -O1/-O2/GC64K/AArch64), hostile + 80k-mutant fuzz
+;;;         (tests/stdlib/text/peg_hostile_test.aln), peg_r74/peg_r76, and O(N) active-LR
+;;;         cache suite (tests/stdlib/text/peg_lr_linear_test.aln, all modes + AArch64).
 ;;;   scicomp  num.sparse, num.ode and num.interp (and their submodules) zero-caps strict compiles, the pure suite
 ;;;         (tests/stdlib/math/scicomp_test.aln) and the adversarial-review regressions (tests/stdlib/math/scicomp_regress_test.aln,
 ;;;         22 checks) in every mode and AArch64 -O2 under qemu-aarch64, the 56,000-case hostile fuzz
@@ -4715,9 +4717,10 @@
     ;; Section pcap_checked: checked libpcap 2.4 / PCAPNG 1.0 anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "pcap_checked" '((rat run-checked-codec "pcap_checked" "tests/pcap_checked_test.aln" "PCAP_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "net_pkt_checked" '((rat run-checked-codec "net_pkt_checked" "tests/net_pkt_checked_test.aln" "NET_PKT_CHECKED_OK ALL_TESTS_PASSED")))
-    ;; Section peg: zero-caps strict compiles of text.peg_syntax/text.peg_vm/text.peg, deterministic self-hosting/JSON-oracle/LR suite,
-    ;; and crafted hostile + 80,000-mutant grammar/input fuzz suite across all modes and AArch64.
-    (sec "peg" '((rat run-pdf-compiles ("text.peg_syntax" "text.peg_vm" "text.peg"))
+    ;; Section peg: zero-caps strict compiles of text.peg_syntax/peg_lrc/peg_vm/peg,
+    ;; self-hosting/JSON/LR, hostile + 80k fuzz, r74/r76, and O(N) LR linear suites.
+    (sec "peg"
+      '((rat run-pdf-compiles ("text.peg_syntax" "text.peg_lrc" "text.peg_vm" "text.peg"))
       (ra run-modes "peg --strict-types --caps none" "tests/stdlib/text/peg_test.aln" strict "ALL_TESTS_PASSED digest=1573908768876304" all)
       (rat run-pure-a64 "peg" "tests/stdlib/text/peg_test.aln")
       (ra run-modes "peg_hostile crafted + 80,000 mutants (0 raises) --strict-types --caps io,fs-ro,try" "tests/stdlib/text/peg_hostile_test.aln"
@@ -4728,7 +4731,11 @@
       (rat run-caps-a64 "peg_r74" "tests/stdlib/text/peg_r74_regress_test.aln" "try")
       (ra run-modes "peg_r76 UTF-8-safe quote clipping, missing-arrow quote, literal step overrun --strict-types --caps try"
         "tests/stdlib/text/peg_r76_regress_test.aln" ("--strict-types" "--caps" "try") "PEG_R76_OK ALL_TESTS_PASSED" all)
-      (rat run-caps-a64 "peg_r76" "tests/stdlib/text/peg_r76_regress_test.aln" "try")))
+      (rat run-caps-a64 "peg_r76" "tests/stdlib/text/peg_r76_regress_test.aln" "try")
+      (ra run-modes "peg_lr_linear O(N) LR inner-call cache --strict-types --caps none"
+        "tests/stdlib/text/peg_lr_linear_test.aln" strict
+        "PEG_LR_LINEAR_OK ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "peg_lr_linear" "tests/stdlib/text/peg_lr_linear_test.aln")))
     ;; Section scicomp: zero-caps strict compiles of num.sparse, num.ode and num.interp and their submodules, the pure
     ;; suite in every mode and on AArch64, the hostile fuzz, the cross-build digest parity and the live SciPy oracle.
     (sec "scicomp" '((rat scicomp-compiles
