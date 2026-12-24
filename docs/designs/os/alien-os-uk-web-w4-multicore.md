@@ -4,11 +4,12 @@ Status: Wave 5 Lane 7 analysis. Wave 6 implements a pure-Alien guest-RAM SPSC re
 exit-free half-budget limit described below; see
 [Implemented: pure-Alien guest-RAM SPSC render workers](#implemented-pure-alien-guest-ram-spsc-render-workers).
 
-Why [`bench/alien_os/uk_web/`](../../../bench/alien_os/uk_web/README.md) AlienWeb-on-AlienOS beats Linux `alienweb` on
-W4 (14 KiB SSR HTML, 32 keep-alive connections) at 1 and 2 reserved cores but trails it at 4 and 8, measured on the
-nested-KVM development host (`AMD EPYC-Genoa`, Linux 6.16.1 L1, CPUs 96-127, server cores on even CPUs 96..110, load
-generator on even CPUs 112..126). All numbers are medians of interleaved rounds on a shared, heavily loaded host (load
-average 30 to 250), so absolute rates sit well below the quiet-host README tables; ratios are taken within a round.
+In Wave 4, [`bench/alien_os/uk_web/`](../../../bench/alien_os/uk_web/README.md) AlienWeb-on-AlienOS beat Linux
+`alienweb` on W4 (14 KiB SSR HTML, 32 keep-alive connections) at 1 and 2 reserved cores but trailed it at 4 and 8,
+analyzed here in Wave 5 Lane 7 on the nested-KVM development host (`AMD EPYC-Genoa`, Linux 6.16.1 L1, CPUs 96-127,
+server cores on even CPUs 96..110, load generator on even CPUs 112..126). All Lane 7 numbers below are medians of
+interleaved rounds on a shared, heavily loaded host (load average 30 to 250), so absolute rates sit well below the
+measured README tables; ratios are taken within a round.
 
 ## Root cause: connections per vCPU, not core count
 
@@ -124,7 +125,31 @@ that own none, so most of the core budget renders HTML while only the I/O queues
   `spsc_done == spsc_sub`, `helpers_active >= 1`), and verify sub-millisecond sequential W4 latency in halt mode;
   `w6/prefault-per-vcpu-partition` checks the full `1..8 x 1..8` per-vCPU prefault split, and production-linked
   `w6/spsc-stale-slot-and-ring-full` and `w6/multidev-fairness-and-bounded-chain` exercise `uk_alienweb.aln` +
-  `uk_os.o` directly, all in [`tests/os/run_os_uk_web_test.aln`](../../../tests/os/run_os_uk_web_test.aln). The SPSC
-  arms are implemented, KVM-verified, and selectable via
-  [`run_uk_web_bench.aln`](../../../bench/alien_os/uk_web/run_uk_web_bench.aln); quiet-host 5-round throughput tables
-  are pending publication in the [`uk_web` README](../../../bench/alien_os/uk_web/README.md).
+  `uk_os.o` directly, all in [`tests/os/run_os_uk_web_test.aln`](../../../tests/os/run_os_uk_web_test.aln).
+- Measured 5-round Wave 5B+6 Genoa throughput (published in [`bench/alien_os/uk_web/README.md`](../../../bench/alien_os/uk_web/README.md)
+  and [`results.json`](../../../bench/alien_os/uk_web/results.json); pinned CPUs `0-47`, THP `madvise`, host loadavg
+  `75.80 -> 56.36`; `0` checksum mismatches across all 40 arms on W1/W8a and all 39 non-Go arms on W4, with `go-4` W4
+  verified round-to-round against its own digest because Go `html/template` encodes `"` as `&#34;` rather than
+  `&quot;`; median `0` drops/retx, max `0` `tx_full`):
+  - **1 and 2 cores W4:** `aw-1v-halt-1c` `74,389` (`+86.7%` vs Wave 4; `0.93x` Linux `alienweb-1` `79,898`, `0.91x`
+    `alienweb-veth-1` `81,828`); `aw-2v-halt-2c` `128,462` (`+85.9%` vs Wave 4; `1.01x` Linux `alienweb-2` `127,061`
+    with overlapping IQR, `0.87x` `alienweb-veth-2` `147,696`).
+  - **4 cores W4:** `aw-4v-halt-4c` `170,067` (`+93.5%` vs Wave 4; `0.67x` Linux `alienweb-4` `252,945` and `0.67x`
+    `alienweb-veth-4` `252,766`), `aw-2v-poll-4c` `167,687` (`+83.4%`), `aw-3v1q-spsc-4c` `129,634`
+    (`[124,133..144,377]`, p99 `410.6 us`, `20.18 MiB` RSS) vs Wave 2 `uk-2v-poll` `125,245`, `c-4` `79,198`, and
+    `c-veth-4` `89,192`.
+  - **8 cores W4:** `aw-2v6q-poll-8c` `190,366` (`+111.1%` vs Wave 4; `0.76x` Linux `alienweb-8` `250,326`, `0.94x`
+    `alienweb-veth-8` `202,665`), `aw-5v3q-spsc-8c` `183,410` (`[153,292..185,703]`, `31.30 MiB` RSS; `0.73x`
+    `alienweb-8`, `0.90x` `alienweb-veth-8`, `1.27x` Wave 2 `uk-4v-poll` `144,523`), `aw-4v-poll-8c` `150,268` (p75
+    `210,146`), and `aw-6v2q-spsc-8c` `106,821` (`[73,544..156,051]`, round-5 peak `201,098`, `41.05 MiB` RSS) vs
+    `c-8` `124,431` and `c-veth-8` `109,716`.
+  - **Takeaway for Wave 7:** Wave 5B+6 shared web changes (including `html-special-mask64` SWAR escaping and packed
+    integer formatting, without a single-factor ablation in this sweep) improved both AlienOS (best-per-budget W4 gains
+    `+36.6%` at 8c to `+86.7%` at 1c; full common per-arm range `-20.9%` to `+149.4%`) and Linux `alienweb` (`+9.7%` on
+    `alienweb-veth-8` to `+141.8%` on `alienweb-4`). Every AlienWeb-on-AlienOS W4 budget's best median now exceeds Wave
+    2 hand-written Typed Alien-S `uk-*` (`1.32x` to `1.55x`, with overlapping IQRs against `uk-1v-halt-1c` and
+    `uk-4v-poll`) and C (`1.53x` to `2.41x`, with overlapping IQR against `c-8`), while all 4 W4 budgets remain Active
+    WIP vs Linux `alienweb` (`1c`: `0.93x` lo / `0.91x` veth; `2c`: `1.01x` lo overlapping IQR / `0.87x` veth; `4c`:
+    `0.67x` lo / `0.67x` veth for `aw-4v-halt-4c`; `8c`: `0.76x` lo / `0.94x` veth for `aw-2v6q-poll-8c` and `0.73x` lo
+    / `0.90x` veth for `aw-5v3q-spsc-8c`). Closing these remaining W4 gaps in Wave 7 points to vhost queue-sharing,
+    64 KiB TAP MTU, and in-kernel irqchip halt polling.
