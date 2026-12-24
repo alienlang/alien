@@ -1468,7 +1468,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienBrowser](docs/browser.md):** Capability-isolated AML & HTML5/CSS4 browser ([Design](docs/designs/web/alien-browser-design.md)).
 
 **Verification, Security & Internals**
-- **[Translation Validation (`--verify-compile`)](docs/translation-validation.md):** Per-compile Lean 4.36.0 compiler-refinement certificates for x86-64, AArch64, and Wasm32 (`build/alien-tv`, `make verify-tv` **155** public / **437** total + `make verify-tv-x86` **331** public / **825** total + `make verify-tv-validators` **367** public / **475** total = **853** public / **1,737** total Init-only theorems, `make test-tv`, `0 sorry`, zero skipped proof steps inside Lean).
+- **[Translation Validation (`--verify-compile`)](docs/translation-validation.md):** Per-compile Lean 4.36.0 compiler-refinement certificates for x86-64, AArch64, and Wasm32 (`build/alien-tv`, `make verify-tv` **155** public / **450** total + `make verify-tv-x86` **331** public / **825** total + `make verify-tv-validators` **367** public / **475** total = **853** public / **1,750** total Init-only theorems, `make test-tv`, `0 sorry`, zero skipped proof steps inside Lean).
 - **[Verification & Security](docs/verification-and-security.md):** Plain-English formal verification, caught bugs, `--verify-native`, Lean 4 extraction, and sandboxes.
 - **[Verified Privacy](docs/privacy.md):** Progressive L0-L4 privacy policies, durable erasure, and Lean 4 certificates.
 - **[Cryptography](docs/cryptography.md):** FIPS 203/204/205 PQC, TLS 1.3, `SecretSlot`, and `crypto_safe` (*not externally audited or FIPS 140-3 validated; [Audit Scope](docs/designs/crypto/crypto-audit-scope.md)*).

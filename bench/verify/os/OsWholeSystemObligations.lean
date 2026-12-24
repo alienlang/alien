@@ -28,7 +28,6 @@ open OsWholeSystemExtracted
 open OsWholeSystemSafety (FsProj NetProj UiProj DevProj FsAux NetAux UiAux DevAux)
 
 set_option linter.unusedVariables false
-set_option maxHeartbeats 4000000
 
 def inFix61 (n : Int) : Prop :=
   -1152921504606846976 <= n /\ n <= 1152921504606846975

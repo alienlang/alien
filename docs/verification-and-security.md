@@ -505,7 +505,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **394** Lean 4 proof files prove **14,689 public / 20,814 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **394** Lean 4 proof files prove **14,689 public / 20,827 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 132 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
 
@@ -779,7 +779,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`)
   - **Files:** 8
   - **Public Theorems:** 155
-  - **Total Theorems:** 437
+  - **Total Theorems:** 450
   - **Make Target / Notes:** `make verify-tv` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 unconditional cutpoint `SymTree` soundness kernel for per-compile `--verify-compile` Translation Validation across AIR-H -> AIR-L -> x86-64/AArch64 MIR, AIR-L -> exact Wasm32 `ByteTree` with full linear-time operand-stack type validation, Section 6 global binding, verified stub/wrapper/helper bytecode including `rt_wasm_exp_init_cold` and inlined `--wasm-no-eh` leaves, mode-pinned `alien_last_error`/`alien_exit_code`, native `--lib --out-obj` ELF64 `ET_REL` C-ABI `.o` cryptographic commitment (`TvElfObj` + `MirRefinesAirH_ElfCommitted` / `source_to_mir_elf_committed_sound`) with TCB-owned x86-64/AArch64 binary binders, typed-vector `h.check`/`h.is` subtags, `l.clz`, hardware-exact x86-64 sign-flag `sfSet`/`sfClr`, O(n) multi-branch `cond` folding, and 17 universal/boundary mutant impossibility proofs; `0 sorry`, `0 native_decide`, 155/155 `#print axioms` audited; see [Translation Validation](translation-validation.md) and [Translation Validation Design](designs/compiler/alien-tv-design.md))
 - **Alien TV Stage-3 x86-64 Subset Semantics, Packed ELF64 Bridge & Rideau-Leroy / CFG Validators (`bench/verify/tv/`):**
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`x86/X64Syntax`, `x86/X64Decode`, `x86/X64Encode`, `x86/X64Sem`, `x86/X64Elf`, `x86/X64Mir`, `x86/X64Bridge`, `x86/X64MutantsNeg`, `TvCheckAlloc`, `TvCheckAllocNeg`, `TvCheckReshape`, `TvCheckReshapeNeg`)
@@ -1139,7 +1139,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **394**
   - **Public Theorems:** **14,689**
-  - **Total Theorems:** **20,814**
+  - **Total Theorems:** **20,827**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

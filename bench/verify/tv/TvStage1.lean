@@ -2411,7 +2411,6 @@ private theorem evalSymTree_checkFlatCondChain
   | _ => simp at hchk
 
 
-set_option maxHeartbeats 1200000 in
 private theorem evalSymTree_symTreeEqModBypassAux_dir
     (srcMod : AirMod) (fwd : Bool)
     (onCall : String → List Int64 → AirState → Nat → EvalRes)
@@ -5044,7 +5043,6 @@ private theorem evalSymTree_normFxWorkerCalls_dir_calls
                     (fun x hx => freshEffs_mono (Nat.le_succ _) (hfr x hx)) hnx hevn) hev0
               exact hStep _ (by intro _ _ h; cases h) (by intro _ _ h; cases h) hev
 
-set_option maxHeartbeats 1600000 in
 /- Shared two-way simulation core of the worker-aware Stage 1 checkers: `ClosedOpt` is `fun _ => True` for
    `checkStage1WithWorkersFast` and the call-closure predicate of `checkStage1ModSubset`. -/
 private theorem stage1Core_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witness) (ClosedOpt : String -> Prop)

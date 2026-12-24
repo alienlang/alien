@@ -6044,7 +6044,6 @@ def symExecAirPureInsts (m : NatMap SymExpr) (facts : List SymExpr) : List AirIn
       | .nop => symExecAirPureInsts m facts rest
       | _ => none
 
-set_option maxHeartbeats 800000 in
 private theorem symExecAirPureInsts_sound (mod : AirMod) (fn : AirFn)
     (slots effEnv : Nat → Option Int64) (facts : List SymExpr)
     (hfa : Low3FactsHold slots effEnv facts) (nextEff : Nat)
@@ -6245,7 +6244,6 @@ def symExecAirRoArm (m : NatMap SymExpr) (facts : List SymExpr) (nextEff : Nat)
       | .nop => symExecAirRoArm m facts nextEff retVar rest
       | _ => none
 
-set_option maxHeartbeats 800000 in
 private theorem symExecAirRoArm_sound (mod : AirMod) (fn : AirFn)
     (slots : Nat → Option Int64) (facts : List SymExpr) (retVar : VarId) (mBase : NatMap SymExpr) :
     ∀ (insts : List AirInst) (m : NatMap SymExpr) (nextEff : Nat) (effEnv : Nat → Option Int64)
@@ -6501,7 +6499,6 @@ def findAirRoJoin (blkMap : NatMap AirBlk) (cuts : List BlockId) (m : NatMap Sym
     | _, _, _ => none
   else none
 
-set_option maxHeartbeats 800000 in
 private theorem findAirRoJoin_sound (mod : AirMod) (fn : AirFn)
     (slots effEnv : Nat → Option Int64) (cuts : List BlockId) (m : NatMap SymExpr)
     (facts : List SymExpr) (nextEff : Nat) (cond : VarId) (ec : SymExpr) (cv : Int64)

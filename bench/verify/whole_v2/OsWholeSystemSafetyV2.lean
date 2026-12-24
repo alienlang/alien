@@ -22,7 +22,6 @@ open OsAccessSafety (inFix61)
 
 set_option linter.unusedVariables false
 set_option linter.unusedSimpArgs false
-set_option maxHeartbeats 4000000
 
 private theorem wrap {n : Int} (h : inFix61 n) : aFxWrap n = n := OsAccessSafety.aFxWrap_of_inFix61 h
 private theorem fix_of {n : Int} (h1 : -1152921504606846976 <= n) (h2 : n <= 1152921504606846975) : inFix61 n :=
