@@ -263,7 +263,7 @@
 
 ;; True when `v` is provably `<= 2^30 - 1` via `"hi30|"` edge fact or non-negative `l.and` mask `<= 1073741823`.
 (def- xa-air-dsb-hi30-p (v def-m span-m) -> bool
-  (or (has span-m (cat "hi30|" v))
+  (or (and (fx> (map-len span-m) 0) (has span-m (cat "hi30|" v)))
       (let ((dv (get def-m v)))
         (and (pairp dv) (equal (car dv) "l.and") (fx= (xa-list-len (cdr dv)) 2) (eq (xa-air-v-op-tag (nth 2 dv)) 'imm-i)
              (let ((m (xa-air-v-op-arg1 (nth 2 dv)))) (and (xa-air-s3-fixnum-p m) (fx>= m 0) (fx<= m 1073741823)))))))
@@ -404,11 +404,14 @@
       (xa-air-dsb-lh-seed-cnt-ps (cdr bps) (fx+ j 1) pre-v bvecs n0 nr def-m s1))))
 
 ;; Entry point seeding counted-loop BCE facts at loop header `hdr` when a verified countdown counter exists (`O(B * P)`).
+;; O(1) zero-allocation fast exit when no counted-loop edge fact (`"_cntf"`) is live at `hdr`.
 (def xa-air-dsb-lh-seed-counted (bps pre-as bes (hdr i64) (blks vec) idom pc def-m span-m)
-  (let* ((pre-v (xa-air-list-to-vec pre-as))
-         (bvecs (xa-air-dsb-bes-to-vecs bes nil))
-         (np (xa-air-dsb-find-cnt-n bps 0 pre-v bvecs hdr blks idom pc def-m span-m)))
-    (if (null np) span-m (xa-air-dsb-lh-seed-cnt-ps bps 0 pre-v bvecs (car np) (cdr np) def-m span-m))))
+  (if (not (has span-m "_cntf"))
+    span-m
+    (let* ((pre-v (xa-air-list-to-vec pre-as))
+           (bvecs (xa-air-dsb-bes-to-vecs bes nil))
+           (np (xa-air-dsb-find-cnt-n bps 0 pre-v bvecs hdr blks idom pc def-m span-m)))
+      (if (null np) span-m (xa-air-dsb-lh-seed-cnt-ps bps 0 pre-v bvecs (car np) (cdr np) def-m span-m)))))
 
 ;; Match `v` as `(nv << s)`, `((nv2 << s2) << s)`, or plain `v` (`s = 0`) with `0 <= s(+s2) <= 11` and `0 <= nv <= 2^30 - 1`.
 (def- xa-air-dsb-shl-cnt (v def-m span-m)
@@ -419,17 +422,17 @@
        (let ((nv (xa-air-v-op-arg1 (nth 1 dv))) (s (xa-air-v-op-arg1 (nth 2 dv))))
          (cond
            ((not (and (xa-air-s3-fixnum-p s) (fx>= s 0) (fx<= s 11))) nil)
-           ((and (or (has span-m (cat nv "@ge0")) (xa-air-dsb-nonneg-mask-p nv def-m)) (xa-air-dsb-hi30-p nv def-m span-m)) (cons nv s))
+           ((and (xa-air-dsb-hi30-p nv def-m span-m) (or (has span-m (cat nv "@ge0")) (xa-air-dsb-nonneg-mask-p nv def-m))) (cons nv s))
            (t (let ((d2 (get def-m nv)))
                 (if (and (pairp d2) (equal (car d2) "l.shl") (fx= (xa-list-len (cdr d2)) 2)
                          (eq (xa-air-v-op-tag (nth 1 d2)) 'var) (eq (xa-air-v-op-tag (nth 2 d2)) 'imm-i))
                   (let ((nv2 (xa-air-v-op-arg1 (nth 1 d2))) (s2 (xa-air-v-op-arg1 (nth 2 d2))))
                     (if (and (xa-air-s3-fixnum-p s2) (fx>= s2 0) (fx<= (fx+ s s2) 11)
-                             (or (has span-m (cat nv2 "@ge0")) (xa-air-dsb-nonneg-mask-p nv2 def-m))
-                             (xa-air-dsb-hi30-p nv2 def-m span-m))
+                             (xa-air-dsb-hi30-p nv2 def-m span-m)
+                             (or (has span-m (cat nv2 "@ge0")) (xa-air-dsb-nonneg-mask-p nv2 def-m)))
                       (cons nv2 (fx+ s s2)) nil))
                   nil))))))
-      ((and (or (has span-m (cat v "@ge0")) (xa-air-dsb-nonneg-mask-p v def-m)) (xa-air-dsb-hi30-p v def-m span-m)) (cons v 0))
+      ((and (xa-air-dsb-hi30-p v def-m span-m) (or (has span-m (cat v "@ge0")) (xa-air-dsb-nonneg-mask-p v def-m))) (cons v 0))
       (t nil))))
 
 ;; Extract counted-loop edge facts from `lo <= hi - st`:
@@ -448,7 +451,7 @@
                       (sc (if (and lim-nn (pairp ub)) (xa-air-dsb-shl-cnt (xa-air-v-op-arg1 (nth 2 dh)) def-m span-m) nil)))
                  (if (and (pairp ub) (pairp sc))
                    (let* ((key (if tgp "cntubt|" "cntub|"))
-                          (sp0 (put span-m (cat key lo) (list (car sc) (cdr sc) (car ub) (fx+ (cdr ub) st))))
+                          (sp0 (put (put span-m (cat key lo) (list (car sc) (cdr sc) (car ub) (fx+ (cdr ub) st))) "_cntf" t))
                           (dlo (get def-m lo)))
                      (if (and tgp (fx>= (cdr sc) 3) (pairp dlo) (equal (car dlo) "l.shl") (fx= (xa-list-len (cdr dlo)) 2)
                               (eq (xa-air-v-op-tag (nth 1 dlo)) 'var) (equal (nth 2 dlo) '(imm-i 3)))
@@ -473,7 +476,7 @@
                        ((pairp u3u) (put s1 (cat "ub3u|" lo) u3u)) (t s1))) s1))
          (sc2 (xa-air-dsb-shl-cnt lo def-m s2)))
     (if (not (pairp sc2)) s2
-      (let* ((s3 (put (put s2 (cat hi "@ge0") t) (cat "cntlb|" hi) (list (car sc2) (cdr sc2)))) (dhi (get def-m hi)))
+      (let* ((s3 (put (put (put s2 (cat hi "@ge0") t) (cat "cntlb|" hi) (list (car sc2) (cdr sc2))) "_cntf" t)) (dhi (get def-m hi)))
         (if (and (fx>= (cdr sc2) 3) (pairp dhi) (equal (car dhi) "l.shl") (fx= (xa-list-len (cdr dhi)) 2)
                  (eq (xa-air-v-op-tag (nth 1 dhi)) 'var) (equal (nth 2 dhi) '(imm-i 3)))
           (let ((hi-u (xa-air-v-op-arg1 (nth 1 dhi))))
