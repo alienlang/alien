@@ -33,27 +33,22 @@
   (type ExtMap (map str (pair bool ExtValue)))
   (type Cert (tuple sym i64 str str NameMap NameMap str str Spki ExtMap))
   ;; Retain the representation of data after a dynamic shape check or exact integer operation.
-  (def- (cast a b) ((x a)) -> b
-    (let ((y (if (eq 0 1) 0 x))) y))
+  (def- (cast a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
   ;; Read a slot after the caller has validated the vector shape and index.
-  (def- (slot a b) ((v a) (i i64)) -> b
-    (let (((xs (vec b)) (cast v))) (vec-ref xs i)))
+  (def- (slot a b) ((v a) (i i64)) -> b (let (((xs (vec b)) (cast v))) (vec-ref xs i)))
   ;; Stop large inputs before scanning or allocating any output.
   (def- byte-ceiling () -> i64 67108864)
   ;; Leave room for defaults to reject oversized inputs without touching their contents.
-  (def asn1-opts () -> Opts
-    (vec 'asn1-options 16777216 128 200000 'of))
+  (def asn1-opts () -> Opts (vec 'asn1-options 16777216 128 200000 'of))
   ;; Exact integers include BigInts but exclude floats and other values.
-  (def- (exact? a) ((x a)) -> bool
-    (and (numberp x) (not (f64p x))))
+  (def- (exact? a) ((x a)) -> bool (and (numberp x) (not (f64p x))))
   ;; Narrow only after testing the exact integer range without float conversion or rt_tail_guard.
   (def- (bounded a) ((x a) (hi i64)) -> i64
     (if (fixnump x)
       (let (((n i64) (cast x))) (if (and (fx>= n 0) (fx<= n hi)) n -1))
       -1))
   ;; Test the marker and vector length before examining any slots.
-  (def- (shape? a) ((x a) (marker sym) (n i64)) -> bool
-    (and (vecp x) (fx= (len x) n) (eq (slot x 0) marker)))
+  (def- (shape? a) ((x a) (marker sym) (n i64)) -> bool (and (vecp x) (fx= (len x) n) (eq (slot x 0) marker)))
   ;; Validate forged options without indexing an unchecked vector or narrowing a BigInt.
   (def (asn1opts-p a) ((o a)) -> bool
     (and (shape? o 'asn1-options 5)
@@ -62,14 +57,11 @@
          (fx>= (bounded (slot o 3) 200000) 0)
          (or (eq (slot o 4) 'of) (eq (slot o 4) 'fields))))
   ;; Return the validated byte cap, or None for a malformed handle.
-  (def (asn1opts-max-bytes a) ((o a)) -> (r/Option i64)
-    (if (asn1opts-p o) (r/Some (slot o 1)) (r/None)))
+  (def (asn1opts-max-bytes a) ((o a)) -> (r/Option i64) (if (asn1opts-p o) (r/Some (slot o 1)) (r/None)))
   ;; Return the validated nesting cap, counting the root as depth one.
-  (def (asn1opts-max-depth a) ((o a)) -> (r/Option i64)
-    (if (asn1opts-p o) (r/Some (slot o 2)) (r/None)))
+  (def (asn1opts-max-depth a) ((o a)) -> (r/Option i64) (if (asn1opts-p o) (r/Some (slot o 2)) (r/None)))
   ;; Return the cap on TLVs, counting each expanded occurrence of a shared node.
-  (def (asn1opts-max-nodes a) ((o a)) -> (r/Option i64)
-    (if (asn1opts-p o) (r/Some (slot o 3)) (r/None)))
+  (def (asn1opts-max-nodes a) ((o a)) -> (r/Option i64) (if (asn1opts-p o) (r/Some (slot o 3)) (r/None)))
   ;; Replace a limit only if the handle and exact integer both pass their bounds.
   (def- (with-limit a c) ((o a) (value c) (idx i64) (cap i64)) -> (r/Option Opts)
     (let ((n (bounded value cap)))
@@ -79,8 +71,7 @@
                                  (if (fx= idx 3) n (at old 3)) (at old 4))))
           (r/Some next)) (r/None))))
   ;; Set the input/output cap without allowing the runtime string ceiling to be exceeded.
-  (def (asn1opts-with-max-bytes a c) ((o a) (value c)) -> (r/Option Opts)
-    (with-limit o value 1 (byte-ceiling)))
+  (def (asn1opts-with-max-bytes a c) ((o a) (value c)) -> (r/Option Opts) (with-limit o value 1 (byte-ceiling)))
   ;; Set a lower recursion budget, returning None for invalid arguments.
   (def (asn1opts-with-max-depth a c) ((o a) (value c)) -> (r/Option Opts)
     (with-limit o value 2 128))
@@ -629,21 +620,20 @@
   ;; Write paused view-dec-fast state into stk[0..3] (keeps view-dec-fast compact and <= 150 LOC).
   (defmacro vdf-pause (stk p eo spl)
     `(i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ,stk 0 ,p) 1 ,eo) 2 (fxand ,spl 262143)) 3 (fxshr ,spl 18)))
-  ;; Pure-leaf inline UTCTime (13B) / GeneralizedTime (15B) check inside view-dec-fast (zero non-tail calls).
+  ;; Pure-leaf inline UTCTime (13B) / GeneralizedTime (15B) check via 4B fixnum digit SWAR (zero u64/u16 reload bounds checks).
+  (defmacro d4-bad (w) `(fxor (fx- ,w 808464432) (fx+ ,w 1179010630)))
+  (defmacro d2-lo (u) `(fx+ (fx* (fxand ,u 15) 10) (fxand (fxshr ,u 8) 15)))
+  (defmacro d2-hi (u) `(fx+ (fx* (fxand (fxshr ,u 16) 15) 10) (fxshr ,u 24)))
   (defmacro vdf-time-ok? (s body q utc)
     `(and (fx= (byte ,s (fx- ,q 1)) 90)
-          (u64-digits8? (bytes-u64-at ,s ,body))
-          (u64-digits8? (bytes-u64-at ,s (fx+ ,body ,(if utc 4 6))))
-          (let* ((__a (d2-u16 ,s ,body))
-                 (__y ,(if utc `(fx+ (if (fx>= __a 50) 1900 2000) __a) `(fx+ (fx* __a 100) (d2-u16 ,s (fx+ ,body 2)))))
-                 (__p (fx+ ,body ,(if utc 2 4)))
-                 (__mo (d2-u16 ,s __p)) (__dy (d2-u16 ,s (fx+ __p 2)))
-                 (__hr (d2-u16 ,s (fx+ __p 4))) (__mi (d2-u16 ,s (fx+ __p 6))) (__sc (d2-u16 ,s (fx+ __p 8)))
-                 (__dm (cond ((or (fx< __mo 1) (fx> __mo 12)) 0)
-                             ((fx= __mo 2) (if (and (fx= (fxand __y 3) 0) (or (not (fx= (fxmod __y 100) 0)) (fx= (fxmod __y 400) 0))) 29 28))
-                             ((not (fx= (fxand (fxshr 5546 __mo) 1) 0)) 31)
-                             (t 30))))
-            (and (fx> __y 0) (fx>= __dy 1) (fx<= __dy __dm) (fx<= __hr 23) (fx<= __mi 59) (fx<= __sc 59)))))
+          (let* ((__p (fx+ ,body ,(if utc 0 2))) (__qc ,(if utc 808464432 `(bytes-u32-at ,s ,body)))
+                 (__q0 (bytes-u32-at ,s __p)) (__q1 (bytes-u32-at ,s (fx+ __p 4))) (__q2 (bytes-u32-at ,s (fx+ __p 8))))
+            (and (fx= (fxand (fxor (d4-bad __qc) (fxor (d4-bad __q0) (fxor (d4-bad __q1) (d4-bad __q2)))) 2155905152) 0)
+                 (let* ((__u0 (fx- __q0 808464432)) (__u1 (fx- __q1 808464432)) (__u2 (fx- __q2 808464432))
+                        (__a (d2-lo __u0)) (__mo (d2-hi __u0)) (__dy (d2-lo __u1)) (__hr (d2-hi __u1)) (__mi (d2-lo __u2)) (__sc (d2-hi __u2))
+                        (__y ,(if utc `(fx+ (if (fx>= __a 50) 1900 2000) __a) `(fx+ (fx* (d2-lo (fx- __qc 808464432)) 100) __a)))
+                        (__dm (cond ((or (fx< __mo 1) (fx> __mo 12)) 0) ((fx= __mo 2) (if (and (fx= (fxand __y 3) 0) (or (not (fx= (fxmod __y 100) 0)) (fx= (fxmod __y 400) 0))) 29 28)) ((not (fx= (fxand (fxshr 5546 __mo) 1) 0)) 31) (t 30))))
+                   (and (fx> __y 0) (fx>= __dy 1) (fx<= __dy __dm) (fx<= __hr 23) (fx<= __mi 59) (fx<= __sc 59)))))))
   ;; Inline ASCII check for DER UTF8String/IA5String of length lb <= 32 via u64/u32/u16 SWAR (0 non-tail calls).
   (defmacro vdf-ascii-ok? (s body q lb)
     `(cond
@@ -746,16 +736,25 @@
                (if (or (fx> q end) (fx>= (fx+ sp 3) max-sp))
                  (i32-vec-set stk 0 -1)
                  (let ((fused
-                         (cond
-                           ((or (fx>= end-ord 65536) (fx= sp 4)) 0)
-                           ((and (fx= b 49) (fx>= lb 9) (fx>= sp-lim 1048576) (fx< (fx+ sp 6) max-sp) (vdf-rdn-ok? s body q lb)) 1048576)
-                           ((and (fx= b 48) (fx= lb 5) (fx>= sp-lim 524288) (fx= (bytes-u16-at s body) 774)
-                                 (let ((w2 (bytes-u16-at s (fx+ body 2))))
-                                   (fx= (fxand (fxor w2 (fxor (fxshr w2 8) (byte s (fx+ body 4)))) 128) 0))) 524288)
-                           ((and (fx= b 48) (fx>= lb 7) (fx>= sp-lim 786432) (fx= (bytes-u16-at s body) 774)
-                                 (let ((w4 (bytes-u32-at s (fx+ body 2))))
-                                   (and (fx= (fxand w4 8421504) 0) (fx= (fxshr w4 24) 4) (fx= (byte s (fx+ body 6)) (fx- lb 7))))) 786432)
-                           (t 0))))
+                         (if (or (fx>= end-ord 65536) (fx= sp 4)) 0
+                           (case b
+                             (49 (if (and (fx>= lb 9) (fx>= sp-lim 1048576) (fx< (fx+ sp 6) max-sp) (vdf-rdn-ok? s body q lb)) 1048576 0))
+                             (160 (if (and (fx= lb 3) (fx>= sp-lim 524288) (fx= (bytes-u16-at s body) 258)) 524288 0))
+                             (48
+                              (cond
+                                ((and (fx= lb 5) (fx>= sp-lim 524288) (fx= (bytes-u16-at s body) 774)
+                                      (let ((w2 (bytes-u16-at s (fx+ body 2))))
+                                        (fx= (fxand (fxor w2 (fxor (fxshr w2 8) (byte s (fx+ body 4)))) 128) 0))) 524288)
+                                ((and (fx>= lb 7) (fx>= sp-lim 786432) (fx= (bytes-u16-at s body) 774)
+                                      (let ((w4 (bytes-u32-at s (fx+ body 2))))
+                                        (and (fx= (fxand w4 8421504) 0) (fx= (fxshr w4 24) 4) (fx= (byte s (fx+ body 6)) (fx- lb 7))))) 786432)
+                                ((and (fx>= lb 10) (fx>= sp-lim 1048576) (fx< (fx+ sp 6) max-sp) (fx= (bytes-u32-at s body) 50726192)
+                                      (let ((w4 (bytes-u32-at s (fx+ body 4))))
+                                        (and (fx= (fxand w4 8421504) 0) (fx= (fxshr w4 24) 3) (fx= (byte s (fx+ body 8)) (fx- lb 9))
+                                             (let ((pad (byte s (fx+ body 9))))
+                                               (and (fx<= pad 7) (or (fx= pad 0) (and (fx> lb 10) (fx= (fxand (byte s (fx- q 1)) (fx- (fxshl 1 pad) 1)) 0)))))))) 1048576)
+                                (t 0)))
+                             (else 0)))))
                    (cond
                      ((and (fx> fused 0) (fx< q end)) (view-dec-fast s stk q end-ord (fx- sp-lim fused)))
                      ((and (fx> fused 0) (fx>= sp 10)
