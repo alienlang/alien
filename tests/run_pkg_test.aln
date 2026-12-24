@@ -3496,7 +3496,8 @@
         (alien "-O1" "--lib-dir" "lib" "--file" "tests/tooling/prop_cli_test.aln" "--run" "main") nil "PROP_CLI_TESTS_PASSED ")))
     ;; Section regex: the regex suite and the differential corpus suite in every mode and on AArch64, the ReDoS and
     ;; throughput timing guards in every mode, and the replacement and escaping heap bounds.
-    (sec "regex" '((ra run-opt-fallback-dual "regex_dfa" "lib/regex_dfa.aln")
+    (sec "regex" '((ra run-opt-fallback-dual "regex" "lib/regex.aln")
+      (ra run-opt-fallback-dual "regex_dfa" "lib/regex_dfa.aln")
       (r run-marker-check "regex_dfa/op-add-leaf x86-64 -O2 --opt-notes-pass pwf --fail-on-opt-fallback"
         (alien "--strict-types" "--caps" "none" "--target" "x86-64-linux" "-O2" "--check-only" "--opt-notes" "--opt-notes-pass" "pwf" "--opt-notes-fn"
           "regex_dfa/op-add-leaf" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_dfa.aln") nil nil)
@@ -4353,7 +4354,8 @@
     ;; Section audio: zero-caps strict compile of the codec modules, the pure suite in every mode and on AArch64, the hostile
     ;; and mutation gate, the review regressions, the float WAV heap bound, the bit-exact reference oracle, wav_checked,
     ;; and flac_checked.
-    (sec "audio" '((r run-marker-check "audio (wav, flac, flac_enc) compiles with --caps none --strict-types -O2"
+    (sec "audio" '((ra run-opt-fallback-dual "wav" "lib/wav.aln")
+      (r run-marker-check "audio (wav, flac, flac_enc) compiles with --caps none --strict-types -O2"
                      (alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/audio.aln" "--bin" (tmp "audio_core")) nil nil)
       (ra run-modes "audio --strict-types --caps none" "tests/stdlib/media/audio_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "audio" "tests/stdlib/media/audio_test.aln")
@@ -4375,7 +4377,8 @@
     ;; Section tsdb: zero-caps compile checks of every tsdb module, the bit-exact and review regression suites in
     ;; every mode and on AArch64, the hostile suite with its 150,000-mutant harness in every mode plus 20,000 mutants
     ;; on AArch64, and the C baseline of bench/tsdb under the sanitizers.
-    (sec "tsdb" '((rat run-pdf-compiles ("store.tsdb_bits" "store.tsdb_gorilla" "store.tsdb_index" "store.tsdb_query" "store.tsdb"))
+    (sec "tsdb" '((ra run-opt-fallback-dual "store.tsdb_query" "lib/store/tsdb_query.aln")
+      (rat run-pdf-compiles ("store.tsdb_bits" "store.tsdb_gorilla" "store.tsdb_index" "store.tsdb_query" "store.tsdb"))
       (r run-marker-check "tsdb hot kernels -O2 --opt-notes --fail-on-opt-fallback"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "store.tsdb_bits/gorilla-enc-raw-u8-loop" "--opt-notes-fn" "store.tsdb_bits/gorilla-enc-vec-u8-loop" "--opt-notes-fn"
@@ -4446,7 +4449,8 @@
     ;; Section gif: zero-caps strict compiles of all 13 GIF/VP8L/BMP/PNM modules, pure conformance suite,
     ;; crafted hostile bombs + 60,000-mutant fuzzer across all modes and AArch64, live Go image/gif oracle,
     ;; gif_checked, and webp_checked.
-    (sec "gif" '((rat run-pdf-compiles
+    (sec "gif" '((ra run-opt-fallback-dual "webp_huffman" "lib/webp_huffman.aln")
+      (rat run-pdf-compiles
                    ("image_codec" "image_pnm" "bmp_rle" "bmp" "gif_lzw" "gif_quant" "gif_encode" "gif" "webp_huffman" "webp_pixels" "webp_transform"
                      "webp_encode" "webp_lossless"))
       (ra run-modes "gif_webp --strict-types --caps none" "tests/stdlib/media/gif_webp_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4748,7 +4752,8 @@
       (rat run-datalog-hostile-a64)))
     ;; Section vector: the db.vector pure suite and builtin trap checks in every mode, and the R57 regressions in every
     ;; mode and on AArch64.
-    (sec "vector" '((ra run-opt-fallback-dual "db.vector_1m (17 @opt-hot)" "lib/db/vector_1m.aln")
+    (sec "vector" '((ra run-opt-fallback-dual "db.vector" "lib/db/vector.aln")
+      (ra run-opt-fallback-dual "db.vector_1m (17 @opt-hot)" "lib/db/vector_1m.aln")
       (ra run-opt-fallback-dual "db.aql (11 @opt-hot)" "lib/db/aql.aln")
       (ra run-modes-call "db.vector suite --strict-types --caps none" "tests/db/vector_test.aln" strict "suite" nil "VECTOR_SUITE_OK" all)
       (ra run-modes "db.vector SIMD builtin trap checks" "tests/db/vector_oob_test.aln" ("--strict-types" "--caps" "io,try")

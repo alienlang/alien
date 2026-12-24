@@ -1196,91 +1196,133 @@
             (t s))))
 
   ;; Exact power-of-two scale for x - a, falling back to max(|x|, |a|) when x - a overflows f64.
+  ;; Non-acyclic so -Os does not duplicate diff-scale across scaled-welford, sd-block-range, and z-block-range.
   (def- diff-scale ((x f64) (a f64)) -> f64
-    (let ((d (f64- x a)))
-      (if (finite-p d)
-        (pow2-step (if (f64< d 0.0) (f64- 0.0 d) d) 1.0)
-        (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)) (aa (if (f64< a 0.0) (f64- 0.0 a) a)))
-          (pow2-step (if (f64> ax aa) ax aa) 1.0)))))
+    (if (not (finite-p x)) (diff-scale x a)
+      (let ((d (f64- x a)))
+        (if (finite-p d)
+          (pow2-step (if (f64< d 0.0) (f64- 0.0 d) d) 1.0)
+          (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)) (aa (if (f64< a 0.0) (f64- 0.0 a) a)))
+            (pow2-step (if (f64> ax aa) ax aa) 1.0))))))
 
-  ;; Adaptive power-of-two-scaled Welford step for x relative to anchor (sc = -1.0 marks non-finite).
-  (def- scaled-welford ((x f64) (anchor f64) (sc f64) (mu f64) (m2 f64) (cnt f64)) -> (values f64 f64 f64)
-    (cond
-      ((or (f64< sc 0.0) (not (finite-p x))) (values -1.0 0.0 0.0))
-      ((f64= m2 0.0)
-       (if (f64= x anchor) (values sc 0.0 0.0)
-         (let* ((sc2 (diff-scale x anchor)) (d (f64- (f64* sc2 x) (f64* sc2 anchor))))
-           (values sc2 (f64/ d cnt) (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt)))))))
-      (t (let* ((sx (f64* sc x)) (sa (f64* sc anchor)) (raw (f64- sx sa))
-                (araw (if (f64< raw 0.0) (f64- 0.0 raw) raw)))
-           (if (and (finite-p sx) (finite-p sa) (finite-p raw) (not (f64> araw 6.243497100631985e+144)))
-             (let* ((d (f64- raw mu)) (next (f64+ mu (f64/ d cnt))))
-               (values sc next (f64+ m2 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt))))))
-             (let* ((sc0 (diff-scale x anchor)) (sc2 (if (f64< sc0 sc) sc0 sc)) (r (f64/ sc2 sc))
-                    (mu0 (f64* mu r)) (m20 (f64* (f64* m2 r) r))
-                    (d (f64- (f64- (f64* sc2 x) (f64* sc2 anchor)) mu0))
-                    (next (f64+ mu0 (f64/ d cnt))))
-               (values sc2 next (f64+ m20 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt)))))))))))
+  ;; Adaptive power-of-two scale sc2 for finite x relative to anchor (pure scalar, preserves PWF).
+  (def- scaled-welford ((x f64) (a f64) (sc f64) (m2 f64)) -> f64
+    (if (f64= m2 0.0)
+      (if (f64= x a) sc (diff-scale x a))
+      (let* ((sx (f64* sc x)) (sa (f64* sc a)) (raw (f64- sx sa))
+             (araw (if (f64< raw 0.0) (f64- 0.0 raw) raw)))
+        (if (and (finite-p sx) (finite-p sa) (finite-p raw) (not (f64> araw 6.243497100631985e+144)))
+          sc
+          (let ((sc0 (diff-scale x a))) (if (f64< sc0 sc) sc0 sc))))))
 
-  ;; Fills right-to-left scaled suffix moments for block [base..base+k) anchored at a = vs[base+k-1].
-  (def- fill-suffix ((vs f64-vec) (base i64) (r i64) (a f64) (sc f64) (mu f64) (m2 f64) (cnt f64)
-                     (ss !f64-vec) (sm !f64-vec) (sq !f64-vec)) -> (values f64-vec f64-vec f64-vec)
-    (if (fx< r 0) (values ss sm sq)
-      (bind ((sc2 f64) (mu2 f64) (m22 f64)) (scaled-welford (f64-vec-ref vs (fx+ base r)) a sc mu m2 cnt)
-        (fill-suffix vs base (fx- r 1) a sc2 mu2 m22 (f64+ cnt 1.0)
-          (f64-vec-set ss r sc2) (f64-vec-set sm r mu2) (f64-vec-set sq r m22)))))
+  ;; Fills right-to-left scaled suffix moments for local indices r..0 into slab[3*r..3*r+2] with register-carried moments.
+  ;; @opt-hot
+  (def- fill-suffix ((vs f64-vec) (gbase i64) (r i64) (a f64) (sc f64) (mu f64) (m2 f64) (cnt f64)
+                     (buf !f64-vec)) -> !f64-vec
+    (if (fx< r 0) buf
+      (let* ((off (fx* r 3)) (x (if (f64< sc 0.0) sc (f64-vec-ref vs (fx+ gbase r)))))
+        (if (or (f64< sc 0.0) (not (finite-p x)))
+          (fill-suffix vs gbase (fx- r 1) a -1.0 0.0 0.0 cnt (f64-vec-set buf off -1.0))
+          (let* ((sc2 (scaled-welford x a sc m2)) (same (f64= sc2 sc))
+                 (rat (if same 1.0 (f64/ sc2 sc)))
+                 (mu0 (if same mu (f64* mu rat))) (m20 (if same m2 (f64* (f64* m2 rat) rat)))
+                 (d (f64- (f64- (f64* sc2 x) (f64* sc2 a)) mu0))
+                 (mu2 (f64+ mu0 (f64/ d cnt)))
+                 (m22 (f64+ m20 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt))))))
+            (fill-suffix vs gbase (fx- r 1) a sc2 mu2 m22 (f64+ cnt 1.0)
+                         (f64-vec-set (f64-vec-set (f64-vec-set buf off sc2) (fx+ off 1) mu2) (fx+ off 2) m22)))))))
 
-  ;; Merges scaled suffix (c1, a, s1, mu1, m21) and prefix (c2, b, s2, mu2, m22) into exact (values mean sd).
-  (def- merge-moments ((a f64) (s1 f64) (mu1 f64) (m21 f64) (c1 f64)
-                       (b f64) (s2 f64) (mu2 f64) (m22 f64) (c2 f64) (kf f64)) -> (values f64 f64)
-    (cond
-      ((or (f64< s1 0.0) (f64< s2 0.0)) (values (qnan) (qnan)))
-      ((f64= c2 0.0)
-       (let ((sd (if (f64= s1 1.0) (f64sqrt (f64/ m21 kf)) (f64/ (f64sqrt (f64/ m21 kf)) s1)))
-             (mn (if (f64= s1 1.0) (f64+ a mu1) (f64/ (f64+ (f64* s1 a) mu1) s1))))
-         (values mn sd)))
-      (t (let* ((sc0 (if (f64< s1 s2) s1 s2))
-                (sc (if (f64= a b) sc0 (let ((ds (diff-scale b a))) (if (f64< ds sc0) ds sc0))))
-                (k1 (f64/ sc s1)) (u1 (f64* mu1 k1)) (q1 (f64* (f64* m21 k1) k1))
-                (k2 (f64/ sc s2)) (u2 (f64* mu2 k2)) (q2 (f64* (f64* m22 k2) k2))
-                (d (f64+ (f64- (f64* sc b) (f64* sc a)) (f64- u2 u1)))
-                (m2 (f64+ (f64+ q1 q2) (f64* (f64* d d) (f64* c1 (f64/ c2 kf)))))
-                (sd (if (f64= sc 1.0) (f64sqrt (f64/ m2 kf)) (f64/ (f64sqrt (f64/ m2 kf)) sc)))
-                (shift (f64+ u1 (f64* (f64/ c2 kf) d)))
-                (mn (if (f64= sc 1.0) (f64+ a shift) (f64/ (f64+ (f64* sc a) shift) sc))))
-           (values mn sd)))))
+  ;; Populates suffix slab idx (0..3) covering [idx*2^23..min(k, (idx+1)*2^23)) from anchor a or next[0..2].
+  ;; Non-acyclic to avoid duplicating slab dispatch across sd-blocks and z-blocks at -Os.
+  (def- fill-slab ((vs f64-vec) (base i64) (k i64) (idx i64) (a f64)
+                       (slab !f64-vec) (next &f64-vec)) -> !f64-vec
+    (if (fx< (f64-vec-len vs) 0) (fill-slab vs base k idx a slab next)
+      (let* ((start (fxshl idx 23)) (n (fx- k start)))
+        (if (fx<= n 0) slab
+          (let* ((top (fx<= n 8388608))
+                 (r0 (if top (fx- n 2) 8388607))
+                 (sc0 (if top 1.0 (f64-vec-ref next 0)))
+                 (mu0 (if top 0.0 (f64-vec-ref next 1)))
+                 (m20 (if top 0.0 (f64-vec-ref next 2)))
+                 (cnt0 (if top 2.0 (f64 (fx+ (fx- n 8388608) 1))))
+                 ((s0 !f64-vec) (if top
+                                  (let ((last (fx* (fx- n 1) 3)))
+                                    (f64-vec-set (f64-vec-set (f64-vec-set slab last 1.0) (fx+ last 1) 0.0) (fx+ last 2) 0.0))
+                                  slab)))
+            (fill-suffix vs (fx+ base start) r0 a sc0 mu0 m20 cnt0 s0))))))
 
-  ;; Emits O(k) rolling stddevs for block [base..base+lim) by merging precomputed suffix with running prefix.
-  (def- sd-block-range ((vs f64-vec) (base i64) (end i64) (r i64) (lim i64) (a f64) (b f64) (kf f64)
-                        (s2 f64) (mu2 f64) (m22 f64) (ss &f64-vec) (sm &f64-vec) (sq &f64-vec)
+  ;; Fills out[i..end) with quiet NaN (tight 3-arg loop for non-finite blocks and prefixes).
+  ;; @opt-hot
+  (def- fill-qnan ((out !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) out (fill-qnan (f64-vec-set out i (qnan)) (fx+ i 1) end)))
+
+  ;; Emits O(k) rolling stddevs for block [base..base+lim) from borrowed suffix slabs with register-carried prefix.
+  ;; @opt-hot
+  (def- sd-block-range ((vs f64-vec) (base i64) (end i64) (r i64) (lim i64) (a f64) (b f64) (dab f64) (kf f64)
+                        (s2 f64) (mu2 f64) (m22 f64) (s0 &f64-vec) (s1b &f64-vec) (s2b &f64-vec) (s3 &f64-vec)
                         (out !f64-vec)) -> !f64-vec
-    (if (fx>= r lim) out
-      (let* ((rf (f64 r)) (c1 (f64- kf rf)))
-        (bind ((_mn f64) (sd f64))
-          (merge-moments a (f64-vec-ref ss r) (f64-vec-ref sm r) (f64-vec-ref sq r) c1 b s2 mu2 m22 rf kf)
-          (let (((o1 !f64-vec) (f64-vec-set out (fx+ base r) sd)) (r1 (fx+ r 1)))
-            (if (fx>= r1 lim) o1
-              (bind ((ns f64) (nm f64) (nq f64))
-                (scaled-welford (f64-vec-ref vs (fx+ end r)) b s2 mu2 m22 (f64 (fx+ r 1)))
-                (sd-block-range vs base end r1 lim a b kf ns nm nq ss sm sq o1))))))))
+    (if (fx>= r lim)
+      out
+      (let* ((sb
+               (cond
+                 ((fx< r 8388608) s0)
+                 ((fx< r 16777216) s1b)
+                 ((fx< r 25165824) s2b)
+                 (t s3)))
+             (off (fx* (fxand r 8388607) 3))
+             (s1 (f64-vec-ref sb off))
+             (sd (if (f64< s1 0.0) (qnan)
+                   (let* ((m21 (f64-vec-ref sb (fx+ off 2)))
+                          (r0 (fx= r 0))
+                          (sc (if r0 s1
+                                (let ((sc0 (if (f64< s1 s2) s1 s2))) (if (f64< dab sc0) dab sc0))))
+                          (m2 (if r0 m21
+                                (let* ((mu1 (f64-vec-ref sb (fx+ off 1))) (c2 (f64 r)) (c1 (f64- kf c2))
+                                       (k1 (f64/ sc s1)) (u1 (f64* mu1 k1)) (q1 (f64* (f64* m21 k1) k1))
+                                       (k2 (f64/ sc s2)) (u2 (f64* mu2 k2)) (q2 (f64* (f64* m22 k2) k2))
+                                       (d (f64+ (f64- (f64* sc b) (f64* sc a)) (f64- u2 u1))))
+                                  (f64+ (f64+ q1 q2) (f64* (f64* d d) (f64* c1 (f64/ c2 kf)))))))
+                          (root (f64sqrt (f64/ m2 kf))))
+                     (if (f64= sc 1.0) root (f64/ root sc)))))
+             ((o1 !f64-vec) (f64-vec-set out (fx+ base r) sd))
+             (r1 (fx+ r 1)))
+        (if (fx>= r1 lim)
+          o1
+          (let ((x (f64-vec-ref vs (fx+ end r))))
+            (cond
+              ((not (finite-p x)) (fill-qnan o1 (fx+ base r1) (fx+ base lim)))
+              ((fx= r 0)
+               (sd-block-range vs base end 1 lim a x (if (f64= a x) (f64/ 1.0 0.0) (diff-scale x a))
+                               kf 1.0 0.0 0.0 s0 s1b s2b s3 o1))
+              (t
+               (let* ((cnt (f64 r1)) (sc2 (scaled-welford x b s2 m22)) (same (f64= sc2 s2))
+                      (rat (if same 1.0 (f64/ sc2 s2)))
+                      (mu0 (if same mu2 (f64* mu2 rat))) (m20 (if same m22 (f64* (f64* m22 rat) rat)))
+                      (d (f64- (f64- (f64* sc2 x) (f64* sc2 b)) mu0)))
+                 (sd-block-range vs base end r1 lim a b dab kf sc2 (f64+ mu0 (f64/ d cnt))
+                                 (f64+ m20 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt)))) s0 s1b s2b s3 o1)))))))))
 
-  ;; O(N) Chan block-suffix rolling population stddev over all count = n - k + 1 windows.
-  (def- sd-blocks ((vs f64-vec) (base i64) (k i64) (kf f64) (count i64) (out !f64-vec)) -> f64-vec
+  ;; O(N) Chan block-suffix rolling population stddev reusing up to four 2^23-triple suffix slabs (k <= 2^25).
+  ;; @opt-hot
+  (def- sd-blocks ((vs f64-vec) (base i64) (k i64) (kf f64) (count i64)
+                   (s0 !f64-vec) (s1 !f64-vec) (s2b !f64-vec) (s3 !f64-vec) (out !f64-vec)) -> f64-vec
     (if (fx>= base count) out
-      (let* ((end (fx+ base k)) (last (fx- end 1)) (a (f64-vec-ref vs last))
-             (sa0 (if (finite-p a) 1.0 -1.0))
+      (let* ((end (fx+ base k)) (a (f64-vec-ref vs (fx- end 1)))
              (rem (fx- count base)) (lim (if (fx< rem k) rem k)))
-        (bind ((ss1 f64-vec) (sm1 f64-vec) (sq1 f64-vec))
-              (fill-suffix vs base (fx- k 2) a sa0 0.0 0.0 2.0
-                (f64-vec-set (f64-vec-make k 0.0) (fx- k 1) sa0) (f64-vec-make k 0.0) (f64-vec-make k 0.0))
-          (bind ((_m0 f64) (sd0 f64))
-            (merge-moments a (f64-vec-ref ss1 0) (f64-vec-ref sm1 0) (f64-vec-ref sq1 0) kf 0.0 1.0 0.0 0.0 0.0 kf)
-            (let (((o0 !f64-vec) (f64-vec-set out base sd0)))
-              (if (fx<= lim 1)
-                (sd-blocks vs end k kf count o0)
-                (let* ((b (f64-vec-ref vs end)) (sb0 (if (finite-p b) 1.0 -1.0))
-                       ((o1 !f64-vec) (sd-block-range vs base end 1 lim a b kf sb0 0.0 0.0 ss1 sm1 sq1 o0)))
-                  (sd-blocks vs end k kf count o1)))))))))
+        (if (not (finite-p a))
+          (sd-blocks vs end k kf count s0 s1 s2b s3 (fill-qnan out base (fx+ base lim)))
+          (let* (((b3 !f64-vec) (fill-slab vs base k 3 a s3 s0))
+                 ((b2 !f64-vec) (fill-slab vs base k 2 a s2b b3))
+                 ((b1 !f64-vec) (fill-slab vs base k 1 a s1 b2))
+                 ((b0 !f64-vec) (fill-slab vs base k 0 a s0 b1))
+                 ((o1 !f64-vec) (sd-block-range vs base end 0 lim a 0.0 1.0 kf 1.0 0.0 0.0 b0 b1 b2 b3 out)))
+            (sd-blocks vs end k kf count b0 b1 b2 b3 o1))))))
+
+  ;; Allocates suffix slab idx (0..3) of 3*min(2^23, max(0, k - idx*2^23)) doubles (non-acyclic to avoid 8x inlining at -Os).
+  (def- slab-mk ((k i64) (idx i64)) -> !f64-vec
+    (if (fx< idx 0) (slab-mk k idx)
+      (let ((n (fx- k (fxshl idx 23))))
+        (f64-vec-make (fx* (if (fx<= n 0) 0 (if (fx> n 8388608) 8388608 n)) 3) 0.0))))
 
   ;; Writes the rolling standard deviation of each window ending at i into out[i - k + 1] (small-k bit-exact path).
   (def- sd-loop ((vs f64-vec) (i i64) (n i64) (k i64) (out !f64-vec)) -> f64-vec
@@ -1296,7 +1338,8 @@
             (g/make-samples (iv-slice (g/samples-ts sm) (fx- k 1) n)
               (if (fx<= k 32)
                 (sd-loop vs (fx- k 1) n k (f64-vec-make count 0.0))
-                (sd-blocks vs 0 k (f64 k) count (f64-vec-make count 0.0)))))))))
+                (sd-blocks vs 0 k (f64 k) count (slab-mk k 0) (slab-mk k 1) (slab-mk k 2) (slab-mk k 3)
+                           (f64-vec-make count 0.0)))))))))
 
   ;; An anomalous sample: its timestamp, value and z-score.
   (struct Anomaly (ts int) (value f64) (z f64))
@@ -1310,38 +1353,72 @@
                   (f64/ (f64- (f64* x 0.5) (f64* mean 0.5)) (f64* sd 0.5)))))
         (if (or (f64> z thr) (f64< z (f64- 0.0 thr))) (cons (make-anomaly (i64-vec-ref ts idx) x z) acc) acc))))
 
-  ;; Collects O(k) anomalies for block [base..base+lim) by merging suffix with running prefix.
-  (def- z-block-range ((ts i64-vec) (vs f64-vec) (base i64) (end i64) (r i64) (lim i64) (a f64) (b f64) (kf f64)
-                       (thr f64) (s2 f64) (mu2 f64) (m22 f64) (ss &f64-vec) (sm &f64-vec) (sq &f64-vec)
+  ;; Collects O(k) anomalies for block [end..end+lim) from borrowed suffix slabs with register-carried prefix.
+  ;; @opt-hot
+  (def- z-block-range ((ts i64-vec) (vs f64-vec) (end i64) (r i64) (lim i64) (a f64) (b f64) (dab f64) (kf f64)
+                       (thr f64) (s2 f64) (mu2 f64) (m22 f64) (s0 &f64-vec) (s1b &f64-vec) (s2b &f64-vec) (s3 &f64-vec)
                        (acc (list Anomaly))) -> (list Anomaly)
-    (if (fx>= r lim) acc
-      (let* ((rf (f64 r)) (c1 (f64- kf rf)) (idx (fx+ end r)))
-        (bind ((mn f64) (sd f64))
-          (merge-moments a (f64-vec-ref ss r) (f64-vec-ref sm r) (f64-vec-ref sq r) c1 b s2 mu2 m22 rf kf)
-          (let ((acc1 (z-check ts idx (f64-vec-ref vs idx) mn sd thr acc)) (r1 (fx+ r 1)))
-            (if (fx>= r1 lim) acc1
-              (bind ((ns f64) (nm f64) (nq f64))
-                (scaled-welford (f64-vec-ref vs idx) b s2 mu2 m22 (f64 (fx+ r 1)))
-                (z-block-range ts vs base end r1 lim a b kf thr ns nm nq ss sm sq acc1))))))))
+    (if (fx>= r lim)
+      acc
+      (let* ((sb
+               (cond
+                 ((fx< r 8388608) s0)
+                 ((fx< r 16777216) s1b)
+                 ((fx< r 25165824) s2b)
+                 (t s3)))
+             (off (fx* (fxand r 8388607) 3))
+             (s1 (f64-vec-ref sb off))
+             (idx (fx+ end r))
+             (acc1 (if (f64< s1 0.0) acc
+                     (let* ((mu1 (f64-vec-ref sb (fx+ off 1))) (m21 (f64-vec-ref sb (fx+ off 2)))
+                            (r0 (fx= r 0))
+                            (sc (if r0 s1
+                                  (let ((sc0 (if (f64< s1 s2) s1 s2))) (if (f64< dab sc0) dab sc0))))
+                            (c2 (f64 r)) (c1 (f64- kf c2))
+                            (k1 (f64/ sc s1)) (u1 (f64* mu1 k1))
+                            (k2 (if r0 0.0 (f64/ sc s2))) (u2 (f64* mu2 k2))
+                            (d (if r0 0.0 (f64+ (f64- (f64* sc b) (f64* sc a)) (f64- u2 u1))))
+                            (m2 (if r0 m21
+                                  (let ((q1 (f64* (f64* m21 k1) k1)) (q2 (f64* (f64* m22 k2) k2)))
+                                    (f64+ (f64+ q1 q2) (f64* (f64* d d) (f64* c1 (f64/ c2 kf)))))))
+                            (root (f64sqrt (f64/ m2 kf)))
+                            (sd (if (f64= sc 1.0) root (f64/ root sc))))
+                       (if (not (f64> sd 0.0)) acc
+                         (let* ((shift (if r0 mu1 (f64+ u1 (f64* (f64/ c2 kf) d))))
+                                (mn (if (f64= sc 1.0) (f64+ a shift) (f64/ (f64+ (f64* sc a) shift) sc))))
+                           (z-check ts idx (f64-vec-ref vs idx) mn sd thr acc))))))
+             (r1 (fx+ r 1)))
+        (if (fx>= r1 lim)
+          acc1
+          (let ((x (f64-vec-ref vs idx)))
+            (cond
+              ((not (finite-p x)) acc1)
+              ((fx= r 0)
+               (z-block-range ts vs end 1 lim a x (if (f64= a x) (f64/ 1.0 0.0) (diff-scale x a))
+                              kf thr 1.0 0.0 0.0 s0 s1b s2b s3 acc1))
+              (t
+               (let* ((cnt (f64 r1)) (sc2 (scaled-welford x b s2 m22)) (same (f64= sc2 s2))
+                      (rat (if same 1.0 (f64/ sc2 s2)))
+                      (mu0 (if same mu2 (f64* mu2 rat))) (m20 (if same m22 (f64* (f64* m22 rat) rat)))
+                      (d (f64- (f64- (f64* sc2 x) (f64* sc2 b)) mu0)))
+                 (z-block-range ts vs end r1 lim a b dab kf thr sc2 (f64+ mu0 (f64/ d cnt))
+                                (f64+ m20 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt)))) s0 s1b s2b s3 acc1)))))))))
 
-  ;; O(N) Chan block-suffix z-score anomaly scan over samples k..n-1 (reversed).
+  ;; O(N) Chan block-suffix z-score anomaly scan reusing up to four 2^23-triple suffix slabs (k <= 2^25).
+  ;; @opt-hot
   (def- z-blocks ((ts i64-vec) (vs f64-vec) (base i64) (k i64) (kf f64) (count i64) (thr f64)
-                  (acc (list Anomaly))) -> (list Anomaly)
+                  (s0 !f64-vec) (s1 !f64-vec) (s2b !f64-vec) (s3 !f64-vec) (acc (list Anomaly))) -> (list Anomaly)
     (if (fx>= base count) acc
-      (let* ((end (fx+ base k)) (last (fx- end 1)) (a (f64-vec-ref vs last))
-             (sa0 (if (finite-p a) 1.0 -1.0))
+      (let* ((end (fx+ base k)) (a (f64-vec-ref vs (fx- end 1)))
              (rem (fx- count base)) (lim (if (fx< rem k) rem k)))
-        (bind ((ss1 f64-vec) (sm1 f64-vec) (sq1 f64-vec))
-              (fill-suffix vs base (fx- k 2) a sa0 0.0 0.0 2.0
-                (f64-vec-set (f64-vec-make k 0.0) (fx- k 1) sa0) (f64-vec-make k 0.0) (f64-vec-make k 0.0))
-          (bind ((mn0 f64) (sd0 f64))
-            (merge-moments a (f64-vec-ref ss1 0) (f64-vec-ref sm1 0) (f64-vec-ref sq1 0) kf 0.0 1.0 0.0 0.0 0.0 kf)
-            (let ((acc0 (z-check ts end (f64-vec-ref vs end) mn0 sd0 thr acc)))
-              (if (fx<= lim 1)
-                (z-blocks ts vs end k kf count thr acc0)
-                (let* ((b (f64-vec-ref vs end)) (sb0 (if (finite-p b) 1.0 -1.0))
-                       (acc1 (z-block-range ts vs base end 1 lim a b kf thr sb0 0.0 0.0 ss1 sm1 sq1 acc0)))
-                  (z-blocks ts vs end k kf count thr acc1)))))))))
+        (if (not (finite-p a))
+          (z-blocks ts vs end k kf count thr s0 s1 s2b s3 acc)
+          (let* (((b3 !f64-vec) (fill-slab vs base k 3 a s3 s0))
+                 ((b2 !f64-vec) (fill-slab vs base k 2 a s2b b3))
+                 ((b1 !f64-vec) (fill-slab vs base k 1 a s1 b2))
+                 ((b0 !f64-vec) (fill-slab vs base k 0 a s0 b1))
+                 (acc1 (z-block-range ts vs end 0 lim a 0.0 1.0 kf thr 1.0 0.0 0.0 b0 b1 b2 b3 acc)))
+            (z-blocks ts vs end k kf count thr b0 b1 b2 b3 acc1))))))
 
   ;; Collects anomalies for samples i..n-1 (reversed), half-scaling when x - mean overflows on finite extremes.
   (def- z-loop ((ts i64-vec) (vs f64-vec) (i i64) (n i64) (k i64) (thr f64) (acc (list Anomaly))) -> (list Anomaly)
@@ -1358,4 +1435,5 @@
           (reverse
             (if (fx<= k 32)
               (z-loop ts vs k n k threshold nil)
-              (z-blocks ts vs 0 k (f64 k) (fx- n k) threshold nil))))))))
+              (z-blocks ts vs 0 k (f64 k) (fx- n k) threshold (slab-mk k 0) (slab-mk k 1) (slab-mk k 2) (slab-mk k 3)
+                        nil))))))))
