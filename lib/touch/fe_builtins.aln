@@ -13,11 +13,13 @@
           predinfo-name predinfo-type-idx predinfo-ctor-id
           OpSpec make-opspec opspec-p opspec-op opspec-arity opspec-err
           find-ctor find-accessor find-pred
+          index-ctors index-accessors index-preds
           builtin-ctors builtin-accessors
           builtin-ctor-name builtin-accessor-name
           forbidden-float-op? forbidden-map-op? forbidden-effect-op? ui-ctor?
           binop-fixed2-spec strop-fixed-spec prim-fixed-spec
-          emit-binop-name emit-strop-name pack-layout-flags-const)
+          emit-binop-name emit-strop-name pack-layout-flags-const
+          plf-name-idx plf-max-idx-strs)
 
   ;; ---------------------------------------------------------------------------
   ;; Internal descriptor structs for constructors, accessors, predicates, ops
@@ -102,6 +104,37 @@
       ((null ps) (res/None))
       ((equal (predinfo-name (car ps)) name) (res/Some (car ps)))
       (t (find-pred (cdr ps) name))))
+
+  ;; Index constructors by ASCII-lowercased name into an O(1) HAMT map (first-match preserved).
+  (def index-ctors ((cs (list CtorInfo)) (idx (map str (? CtorInfo)))) -> (map str (? CtorInfo))
+    (if (null cs)
+      idx
+      (let* ((c (car cs)) (k (sx/ascii-lower (ctorinfo-name c))))
+        (index-ctors (cdr cs) (if (null (get-or idx k nil)) (put idx k c) idx)))))
+
+  ;; True iff accessor name k (always `<type>-<field>`) is shadowed by a builtin, forbidden op, UI ctor, or constructor.
+  (def- accessor-shadowed? ((k str) (ctors (map str (? CtorInfo)))) -> bool
+    (or (not (null (get-or ctors (sx/ascii-lower k) nil)))
+        (equal k "str-cat") (equal k "ev-kind")
+        (forbidden-float-op? k) (forbidden-map-op? k) (forbidden-effect-op? k)
+        (ui-ctor? k) (res/some-p (binop-fixed2-spec k))
+        (res/some-p (strop-fixed-spec k)) (res/some-p (prim-fixed-spec k))))
+
+  ;; Index reachable struct/Event accessors by exact name into an O(1) HAMT map (first-match + precedence preserved).
+  (def index-accessors ((as (list AccessorInfo)) (ctors (map str (? CtorInfo))) (idx (map str (? AccessorInfo))))
+    -> (map str (? AccessorInfo))
+    (if (null as)
+      idx
+      (let* ((a (car as)) (k (accessorinfo-name a)))
+        (index-accessors (cdr as) ctors
+          (if (and (null (get-or idx k nil)) (not (accessor-shadowed? k ctors))) (put idx k a) idx)))))
+
+  ;; Index struct/ADT predicates by exact name into an O(1) HAMT map (first-match preserved).
+  (def index-preds ((ps (list PredInfo)) (idx (map str (? PredInfo)))) -> (map str (? PredInfo))
+    (if (null ps)
+      idx
+      (let* ((pr (car ps)) (k (predinfo-name pr)))
+        (index-preds (cdr ps) (if (null (get-or idx k nil)) (put idx k pr) idx)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Builtin Event and AmstVal constructor/accessor seed tables
@@ -215,6 +248,33 @@
       (fx+ w (fx+ (fx* ac 4) (fx* r 32)))
       -1))
 
+  ;; Parse non-negative decimal digits s[i..end) into an index, or -1 on invalid digit or overflow.
+  (def- plf-parse-digits ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57) (fx< acc 1000000000))
+          (plf-parse-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Extract the decimal index k from a reserved `__plf_<k>_{w,ac,r}` temp name, or -1 otherwise.
+  (def plf-name-idx ((nm str)) -> i64
+    (let ((n (len nm)))
+      (if (not (sx/str-starts-with? nm "__plf_"))
+        -1
+        (let ((end (cond
+                     ((and (fx> n 8) (or (equal (sub nm (fx- n 2) n) "_w") (equal (sub nm (fx- n 2) n) "_r"))) (fx- n 2))
+                     ((and (fx> n 9) (equal (sub nm (fx- n 3) n) "_ac")) (fx- n 3))
+                     (t -1))))
+          (if (fx<= end 6) -1 (plf-parse-digits nm 6 end 0))))))
+
+  ;; Return the maximum `__plf_<k>` index across a list of identifier names.
+  (def plf-max-idx-strs ((xs (list str)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (let ((k (plf-name-idx (car xs))))
+        (plf-max-idx-strs (cdr xs) (if (fx> k acc) k acc)))))
+
   ;; Return true iff symbol name is a supported ui.aln constructor (zero-allocation first-byte dispatch).
   (def ui-ctor? ((nm str)) -> bool
     (let ((n (len nm)))
@@ -238,34 +298,35 @@
   ;; Operator lowering and normalized-source emission tables
   ;; ---------------------------------------------------------------------------
 
+  ;; Out-of-line OpSpec builder keeping binop/strop/prim dispatch tables compact on Wasm32 (exact diagnostic strings).
+  (def- mk-os ((op str) (n i64) (lbl str)) -> (res/Option OpSpec)
+    (if (fx< n 0) (mk-os op 0 lbl)
+      (res/Some (make-opspec op n (cat lbl (if (fx= n 1) " expects 1 arg" (cat " expects " (str n) " args")))))))
+
   ;; Map fixed-2 binary operator spelling to its MIR op and arity diagnostic (first-byte dispatch).
   (def binop-fixed2-spec ((hd str)) -> (res/Option OpSpec)
     (if (fx= (len hd) 0)
       (res/None)
       (case (byte hd 0)
-        (47 (if (equal hd "/") (res/Some (make-opspec "/" 2 "/ expects 2 args")) (res/None)))
-        (37 (if (equal hd "%") (res/Some (make-opspec "%" 2 "% expects 2 args")) (res/None)))
-        (61 (if (equal hd "=") (res/Some (make-opspec "=" 2 "= expects 2 args")) (res/None)))
-        (60 (cond ((equal hd "<") (res/Some (make-opspec "<" 2 "< expects 2 args")))
-                  ((equal hd "<=") (res/Some (make-opspec "<=" 2 "<= expects 2 args")))
-                  (t (res/None))))
-        (62 (cond ((equal hd ">") (res/Some (make-opspec ">" 2 "> expects 2 args")))
-                  ((equal hd ">=") (res/Some (make-opspec ">=" 2 ">= expects 2 args")))
-                  (t (res/None))))
-        (101 (if (or (equal hd "equal") (equal hd "eq")) (res/Some (make-opspec "=" 2 "= expects 2 args")) (res/None)))
-        (109 (cond ((equal hd "mob-div-trunc") (res/Some (make-opspec "/" 2 "/ expects 2 args")))
-                   ((or (equal hd "mod") (equal hd "mob-mod-trunc")) (res/Some (make-opspec "%" 2 "% expects 2 args")))
-                   ((equal hd "mob-shl") (res/Some (make-opspec "shl" 2 "mob-shl expects 2 args")))
-                   ((equal hd "mob-shr-arith") (res/Some (make-opspec "shr-a" 2 "mob-shr-arith expects 2 args")))
-                   ((equal hd "mob-shr-log") (res/Some (make-opspec "shr-l" 2 "mob-shr-log expects 2 args")))
+        (47 (if (equal hd "/") (mk-os "/" 2 "/") (res/None)))
+        (37 (if (equal hd "%") (mk-os "%" 2 "%") (res/None)))
+        (61 (if (equal hd "=") (mk-os "=" 2 "=") (res/None)))
+        (60 (cond ((equal hd "<") (mk-os "<" 2 "<")) ((equal hd "<=") (mk-os "<=" 2 "<=")) (t (res/None))))
+        (62 (cond ((equal hd ">") (mk-os ">" 2 ">")) ((equal hd ">=") (mk-os ">=" 2 ">=")) (t (res/None))))
+        (101 (if (or (equal hd "equal") (equal hd "eq")) (mk-os "=" 2 "=") (res/None)))
+        (109 (cond ((equal hd "mob-div-trunc") (mk-os "/" 2 "/"))
+                   ((or (equal hd "mod") (equal hd "mob-mod-trunc")) (mk-os "%" 2 "%"))
+                   ((equal hd "mob-shl") (mk-os "shl" 2 "mob-shl"))
+                   ((equal hd "mob-shr-arith") (mk-os "shr-a" 2 "mob-shr-arith"))
+                   ((equal hd "mob-shr-log") (mk-os "shr-l" 2 "mob-shr-log"))
                    (t (res/None))))
-        (98 (cond ((equal hd "bit-and") (res/Some (make-opspec "bit-and" 2 "bit-and expects 2 args")))
-                  ((equal hd "bit-or") (res/Some (make-opspec "bit-or" 2 "bit-or expects 2 args")))
-                  ((equal hd "bit-xor") (res/Some (make-opspec "bit-xor" 2 "bit-xor expects 2 args")))
+        (98 (cond ((equal hd "bit-and") (mk-os "bit-and" 2 "bit-and"))
+                  ((equal hd "bit-or") (mk-os "bit-or" 2 "bit-or"))
+                  ((equal hd "bit-xor") (mk-os "bit-xor" 2 "bit-xor"))
                   (t (res/None))))
-        (102 (cond ((equal hd "fxand") (res/Some (make-opspec "bit-and" 2 "bit-and expects 2 args")))
-                   ((or (equal hd "fxior") (equal hd "fxor")) (res/Some (make-opspec "bit-or" 2 "bit-or expects 2 args")))
-                   ((equal hd "fxxor") (res/Some (make-opspec "bit-xor" 2 "bit-xor expects 2 args")))
+        (102 (cond ((equal hd "fxand") (mk-os "bit-and" 2 "bit-and"))
+                   ((or (equal hd "fxior") (equal hd "fxor")) (mk-os "bit-or" 2 "bit-or"))
+                   ((equal hd "fxxor") (mk-os "bit-xor" 2 "bit-xor"))
                    (t (res/None))))
         (else (res/None)))))
 
@@ -274,12 +335,12 @@
     (if (fx= (len hd) 0)
       (res/None)
       (case (byte hd 0)
-        (115 (cond ((equal hd "str-byte-len") (res/Some (make-opspec "byte-len" 1 "str-byte-len expects 1 arg")))
-                   ((equal hd "str-codepoints") (res/Some (make-opspec "codepoints" 1 "str-codepoints expects 1 arg")))
-                   ((equal hd "str-eq") (res/Some (make-opspec "eq" 2 "str-eq expects 2 args")))
-                   ((equal hd "str-slice-bytes") (res/Some (make-opspec "slice" 3 "str-slice-bytes expects 3 args")))
+        (115 (cond ((equal hd "str-byte-len") (mk-os "byte-len" 1 "str-byte-len"))
+                   ((equal hd "str-codepoints") (mk-os "codepoints" 1 "str-codepoints"))
+                   ((equal hd "str-eq") (mk-os "eq" 2 "str-eq"))
+                   ((equal hd "str-slice-bytes") (mk-os "slice" 3 "str-slice-bytes"))
                    (t (res/None))))
-        (105 (if (equal hd "int->str") (res/Some (make-opspec "from-int" 1 "int->str expects 1 arg")) (res/None)))
+        (105 (if (equal hd "int->str") (mk-os "from-int" 1 "int->str") (res/None)))
         (else (res/None)))))
 
   ;; Map fixed-arity primitive spelling to its MIR op, arity, and diagnostic (first-byte dispatch).
@@ -287,29 +348,29 @@
     (if (fx= (len hd) 0)
       (res/None)
       (case (byte hd 0)
-        (118 (cond ((equal hd "vec-len") (res/Some (make-opspec "vec-len" 1 "vec-len expects 1 arg")))
-                   ((or (equal hd "vec-get") (equal hd "vec-ref")) (res/Some (make-opspec "vec-get" 2 "vec-get expects 2 args")))
-                   ((equal hd "vec-set") (res/Some (make-opspec "vec-set" 3 "vec-set expects 3 args")))
-                   ((equal hd "vec-push") (res/Some (make-opspec "vec-push" 2 "vec-push expects 2 args")))
-                   ((equal hd "vec-slice") (res/Some (make-opspec "vec-slice" 3 "vec-slice expects 3 args")))
-                   ((equal hd "vecp") (res/Some (make-opspec "vecp" 1 "vecp expects 1 arg")))
+        (118 (cond ((equal hd "vec-len") (mk-os "vec-len" 1 "vec-len"))
+                   ((or (equal hd "vec-get") (equal hd "vec-ref")) (mk-os "vec-get" 2 "vec-get"))
+                   ((equal hd "vec-set") (mk-os "vec-set" 3 "vec-set"))
+                   ((equal hd "vec-push") (mk-os "vec-push" 2 "vec-push"))
+                   ((equal hd "vec-slice") (mk-os "vec-slice" 3 "vec-slice"))
+                   ((equal hd "vecp") (mk-os "vecp" 1 "vecp"))
                    (t (res/None))))
-        (99 (cond ((equal hd "cons") (res/Some (make-opspec "cons" 2 "cons expects 2 args")))
-                  ((equal hd "car") (res/Some (make-opspec "car" 1 "car expects 1 arg")))
-                  ((equal hd "cdr") (res/Some (make-opspec "cdr" 1 "cdr expects 1 arg")))
+        (99 (cond ((equal hd "cons") (mk-os "cons" 2 "cons"))
+                  ((equal hd "car") (mk-os "car" 1 "car"))
+                  ((equal hd "cdr") (mk-os "cdr" 1 "cdr"))
                   (t (res/None))))
-        (110 (if (or (equal hd "nilp") (equal hd "null")) (res/Some (make-opspec "nilp" 1 "nilp expects 1 arg")) (res/None)))
-        (112 (if (equal hd "pairp") (res/Some (make-opspec "pairp" 1 "pairp expects 1 arg")) (res/None)))
-        (115 (cond ((equal hd "strp") (res/Some (make-opspec "strp" 1 "strp expects 1 arg")))
-                   ((equal hd "structp") (res/Some (make-opspec "structp" 1 "structp expects 1 arg")))
+        (110 (if (or (equal hd "nilp") (equal hd "null")) (mk-os "nilp" 1 "nilp") (res/None)))
+        (112 (if (equal hd "pairp") (mk-os "pairp" 1 "pairp") (res/None)))
+        (115 (cond ((equal hd "strp") (mk-os "strp" 1 "strp"))
+                   ((equal hd "structp") (mk-os "structp" 1 "structp"))
                    (t (res/None))))
-        (105 (if (equal hd "intp") (res/Some (make-opspec "intp" 1 "intp expects 1 arg")) (res/None)))
-        (109 (cond ((equal hd "mob-clamp") (res/Some (make-opspec "mob-clamp" 3 "mob-clamp expects 3 args")))
-                   ((equal hd "mob-min") (res/Some (make-opspec "mob-min" 2 "mob-min expects 2 args")))
-                   ((equal hd "mob-max") (res/Some (make-opspec "mob-max" 2 "mob-max expects 2 args")))
-                   ((equal hd "mob-abs") (res/Some (make-opspec "mob-abs" 1 "mob-abs expects 1 arg")))
+        (105 (if (equal hd "intp") (mk-os "intp" 1 "intp") (res/None)))
+        (109 (cond ((equal hd "mob-clamp") (mk-os "mob-clamp" 3 "mob-clamp"))
+                   ((equal hd "mob-min") (mk-os "mob-min" 2 "mob-min"))
+                   ((equal hd "mob-max") (mk-os "mob-max" 2 "mob-max"))
+                   ((equal hd "mob-abs") (mk-os "mob-abs" 1 "mob-abs"))
                    (t (res/None))))
-        (102 (if (equal hd "freeze") (res/Some (make-opspec "freeze" 1 "freeze expects 1 arg")) (res/None)))
+        (102 (if (equal hd "freeze") (mk-os "freeze" 1 "freeze") (res/None)))
         (else (res/None)))))
 
   ;; Source operator for a MIR binary op (checked mob* forms for arithmetic).
