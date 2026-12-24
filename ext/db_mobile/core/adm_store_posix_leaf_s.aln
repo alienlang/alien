@@ -9,7 +9,7 @@
 ;;; zero-GC boot id check and .intent-failed-* marker policy, (Wave 12Z) the zero-GC .intent-failed-* marker name,
 ;;; (Wave 13C) the zero-GC /proc boot id intake, (Wave 13H) the zero-GC edition evidence of use + 6-state verdict, and
 ;;; (Wave 13S) the manifest open plan and log ledger step, (Wave 14F) the ordered S4/S9 retirement schedule,
-;;; and (Wave 14S) engine-file deletion and log descriptor routing.
+;;; (Wave 14S) engine-file deletion and log descriptor routing, and (Wave 14W) S7 edition selection and fd adoption.
 ;;; Syscalls stay in adm_store_posix.c. All C11 prototypes are verbatim --emit-header lines in adm_leaf_s.h.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
@@ -568,3 +568,13 @@
   (if (!= pois 0) (return -13))
   (if (and (= app 1) (= wr 0)) (return -9))
   (return (if (= seq pin) 0 (+ 1 app))))
+
+;; S7 fold over a successfully classified snapshot. Start at NOT_FOUND (-3); a second live row latches
+;; CORRUPT (-6). Otherwise the low six bits select the row, plus 0 to adopt its fd, 64 to recheck identity
+;; against the directory first, or 128 to reopen and discard scan products. A sole fd needs no identity.
+(def adm_sp_s_pick ((prev i64) (i i64) (n i64) (state i64) (fd i64) (known i64)) -> i64
+  (if (or (u> n 64) (u>= i n) (< state 1) (> state 6)) (return -6))
+  (if (= state 6) (return prev))
+  (if (!= prev -3) (return -6))
+  (if (or (< fd 0) (and (> n 1) (= known 0))) (return (+ i 128)))
+  (return (if (= n 1) i (+ i 64))))
