@@ -1220,6 +1220,15 @@
     ((and (equal hn "call-c-fn") (pairp args)) (xa-mod-chk-expr-loop (xa-mod-push-pairs (cdr args) rem)))
     (t (xa-mod-chk-expr-loop (xa-mod-push-pairs args rem)))))
 
+;; Only a mixed-case spelling of a traversal head or an internal marker can need the slow
+;; dispatcher. Bound the uppercase scan even for arbitrarily long user identifiers.
+(def- xa-mod-chk-slow-head-p (raw n)
+  (and (fx>= n 3) (fx<= n 12)
+       (case (at raw 0)
+         ((95 66 67 68 73 76 77 80 81 82 83 84) t)
+         ((98 99 100 105 108 109 112 113 114 115 116) (xa-str-has-upper-p raw 1 n))
+         (else nil))))
+
 ;; Explicit-stack check ensuring `(module ...)` and `(import ...)` never appear nested inside expressions or
 ;; definitions.
 (def- xa-mod-chk-expr-loop (stk)
@@ -1265,9 +1274,9 @@
               (call-c-fn (xa-mod-chk-expr-loop (if (pairp args) (xa-mod-push-pairs (cdr args) rem) rem)))
               (else
                (let* ((raw (str hd)) (n (len raw)))
-                 (if (and (fx> n 0) (not (fx= (at raw 0) 95)) (null (xa-str-has-upper-p raw 0 n)))
-                   (xa-mod-chk-expr-loop (xa-mod-push-pairs args rem))
-                   (xa-mod-chk-expr-slow (string-downcase raw) args rem)))))))))))
+                 (if (xa-mod-chk-slow-head-p raw n)
+                   (xa-mod-chk-expr-slow (string-downcase raw) args rem)
+                   (xa-mod-chk-expr-loop (xa-mod-push-pairs args rem))))))))))))
 
 ;; Pushes non-`import` forms of a top-level `module` body onto the nested-module/import check stack.
 (def- xa-mod-chk-modbody (body stk)

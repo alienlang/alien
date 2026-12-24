@@ -8,6 +8,7 @@
 ;;; Usage: ./tests/multi_target/awfy_opt_soundness_test.aln
 
 (import sh :as sh)
+(import str :as s)
 (import testkit :as tk)
 (import mt_test_helpers :only (check-ok line1 rd-u16 rd-u32 skip-tool wasm-uleb))
 
@@ -79,7 +80,7 @@
       (and ok1 ok2))))
 
 ;; Verify AVX-128 promoter negative/positive MIR invariants (H1 raw-mv xmm1 live at ret, H2 indirect/addr-take/local-call, M1 ext jcc).
-(def- aos-check-avx-mir-guards () -> bool (!io !fs-ro !exec !try)
+(def- aos-check-avx-mir-guards () -> bool (!io !fs-rw !exec !try)
   (let* ((h1-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (95 1 7 8) (86 0 1) (105) (21))")
          (h1c-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (95 1 7 8) (86 0 1) (95 1 7 16) (105) (21))")
          (h2-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (4 11 0) (44 11 11 7) (60 11) (0 \".Lavx\") (7 \".Ljoin\") (0 \".Lcase1\") (4 0 1) (7 \".Ljoin\") (0 \".Ljoin\") (95 1 6 0) (86 0 1) (105) (21))")
@@ -170,7 +171,365 @@
          (ok-srec (check-ok "Pass 1 self-rec dead-all excludes live entry arg rdi (2049, never 4039)"
                     (and (= (at r-srec 0) 0)
                          (fx>= (string-find (line1 (at r-srec 1)) "#(#<map:3> 2049 " 0) 0)))))
-    (and ok-h1 ok-h2 ok-m1 ok-nh1 ok-nm1 ok-nl1 ok-lh1 ok-num ok-srec)))
+    (and ok-h1 ok-h2 ok-m1 ok-nh1 ok-nm1 ok-nl1 ok-lh1 ok-num ok-srec (aos-check-stream-ondemand-parity))))
+
+;; Verify Wave 11 on-demand stream liveness walk matches the full linear CFG solver on call-bearing and looping MIR.
+(def- aos-check-stream-ondemand-parity () -> bool (!io !fs-rw !exec !try)
+  (let* ((live-b " (2 6 5 -16) (10 6 7) (5 \"e\" \".Lcall\") (1 0 6) (21) (0 \".Lcall\") (9 \"xfn_ext\") (21)")
+         (dead-b " (2 10 5 -16) (10 10 7) (5 \"e\" \".Lcall\") (4 0 0) (21) (0 \".Lcall\") (9 \"xfn_ext\") (21)")
+         (loop-b " (0 \".Llp\") (2 10 5 -16) (10 10 7) (5 \"e\" \".Lcall\") (1 10 0) (7 \".Llp\") (0 \".Lcall\") (9 \"xfn_ext\") (21)")
+         (rl1 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-user-mode"
+                                 "--args" (cat "(((0 \"xfn_f\")" live-b ") 0 (0 nil nil nil) user1)")) ""))
+         (rl2 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-user-mode"
+                                 "--args" (cat "(((0 \"xfn_f\")" live-b " (0 \".Ldead\") (7 \"xfn_f\")) 0 (0 nil nil nil) user1)")) ""))
+         (rd1 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-user-mode"
+                                 "--args" (cat "(((0 \"xfn_f\")" dead-b ") 0 (0 nil nil nil) user1)")) ""))
+         (rd2 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-user-mode"
+                                 "--args" (cat "(((0 \"xfn_f\")" dead-b " (0 \".Ldead\") (7 \"xfn_f\")) 0 (0 nil nil nil) user1)")) ""))
+         (rp1 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-user-mode"
+                                 "--args" (cat "(((0 \"xfn_f\")" loop-b ") 0 (0 nil nil nil) user1)")) ""))
+         (rp2 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-user-mode"
+                                 "--args" (cat "(((0 \"xfn_f\")" loop-b " (0 \".Ldead\") (7 \"xfn_f\")) 0 (0 nil nil nil) user1)")) ""))
+         (fe1 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
+                                 "--args" (cat "(user1 ((0 \"xfn_f\")" dead-b "))")) ""))
+         (fe2 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
+                                 "--args" (cat "(user1 ((0 \"xfn_f\")" dead-b " (0 \".Ldead\") (7 \"xfn_f\")))")) ""))
+         (r-beam (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-opt-h-rt-proven-fact"
+                                    "--args" "(\"rt_b_f64_beam_pop\")") ""))
+         (nl1 (if (= (at rl1 0) 0) (car (car (parse-lisp (at rl1 1)))) -1))
+         (nl2 (if (= (at rl2 0) 0) (car (car (parse-lisp (at rl2 1)))) -1))
+         (nd1 (if (= (at rd1 0) 0) (car (car (parse-lisp (at rd1 1)))) -1))
+         (nd2 (if (= (at rd2 0) 0) (car (car (parse-lisp (at rd2 1)))) -1))
+         (np1 (if (= (at rp1 0) 0) (car (car (parse-lisp (at rp1 1)))) -1))
+         (np2 (if (= (at rp2 0) 0) (car (car (parse-lisp (at rp2 1)))) -1)))
+    (and (check-ok "Wave 11 on-demand stream liveness matches full CFG solver on call/loop MIR (live rsi vs dead r10)"
+           (and (= (at fe1 0) 0) (= (at fe2 0) 0) (= (at r-beam 0) 0)
+                (equal (line1 (at r-beam 1)) "(\"kind\" \"f64-vec\")")
+                (fx>= (string-find (line1 (at fe1 1)) "#(#<map:2> 0 #<map:2>" 0) 0)
+                (fx>= (string-find (line1 (at fe2 1)) "#(#<map:3> 2049 #<map:3>" 0) 0)
+                (fx> nl1 0) (fx> nd1 0) (fx> np1 0)
+                (fx= nl1 (fx- nl2 2)) (fx= nd1 (fx- nd2 2)) (fx= np1 (fx- np2 2))
+                (fx< nd1 nl1)))
+         (aos-check-w11-bigo-guards))))
+
+;; Repeat `s` `n` times tail-recursively.
+(def- aos-rep-str ((s string) (n i64) (acc string)) -> string
+  (if (fx<= n 0) acc (aos-rep-str s (fx- n 1) (cat acc s))))
+
+;; Parse leading unsigned decimal integer in `line` starting at `i`, or -1 on empty.
+(def- aos-parse-uint ((line str) (i i64) (n i64) (acc i64) (any bool)) -> i64
+  (cond
+    ((and (fx< i n) (fx>= (byte line i) 48) (fx<= (byte line i) 57))
+     (aos-parse-uint line (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte line i) 48)) t))
+    (any acc)
+    (t -1)))
+
+;; Extract retired `instructions:u` count from `perf stat -x,` stderr lines, or -1.
+(def- aos-perf-insns-line (lines) -> i64
+  (cond
+    ((null lines) -1)
+    ((fx>= (string-find (car lines) "instructions" 0) 0)
+     (let ((v (aos-parse-uint (car lines) 0 (len (car lines)) 0 nil))) (if (fx> v 0) v -1)))
+    (t (aos-perf-insns-line (cdr lines)))))
+
+;; Probe once whether `perf stat -x, -e instructions:u` is installed AND usable on this host.
+(def- aos-probe-perf () -> str (!io !fs-ro !exec !try)
+  (let* ((pr (sh/exec-cmd (list "sh" "-c" "command -v perf || true") ""))
+         (p (if (= (at pr 0) 0) (line1 (at pr 1)) "")))
+    (if (fx= (len p) 0)
+      ""
+      (let ((t0 (sh/exec-cmd (list p "stat" "-x," "-e" "instructions:u" "--" "true") "")))
+        (if (and (= (at t0 0) 0) (fx> (aos-perf-insns-line (s/split-lines (at t0 2))) 0)) p "")))))
+
+;; Run `argv` (under `perf stat -x, -e instructions:u` when `perf` is non-empty); returns `(cons stdout insns)` where
+;; `insns > 0` is retired user instructions, `-1` means exit 0 with no perf counter, and `-2` means non-zero exit.
+(def- aos-perf-exec ((perf str) (argv (list str))) -> (pair str i64) (!io !fs-ro !exec !try)
+  (if (fx= (len perf) 0)
+    (let ((r (sh/exec-cmd argv ""))) (if (= (at r 0) 0) (cons (at r 1) -1) (cons "" -2)))
+    (let ((r (sh/exec-cmd (append (list perf "stat" "-x," "-e" "instructions:u" "--") argv) "")))
+      (if (= (at r 0) 0)
+        (let ((c (aos-perf-insns-line (s/split-lines (at r 2))))) (cons (at r 1) (if (fx> c 0) c -1)))
+        (cons "" -2)))))
+
+;; True when `aos-perf-exec` result `r` exited 0 and printed a positive integer (bare or quoted) on line 1.
+(def- aos-fast-ok-p ((r (pair str i64))) -> bool
+  (and (not (fx= (cdr r) -2))
+       (let* ((s (line1 (car r))) (i0 (if (and (fx> (len s) 0) (fx= (byte s 0) 34)) 1 0)))
+         (fx> (aos-parse-uint s i0 (len s) 0 nil) 0))))
+
+;; Verify sub-quadratic net instruction ratio when all 3 counters are live (`> 0`).
+(def- aos-ratio-live-ok ((base i64) (lo i64) (hi i64) (max10 i64)) -> bool
+  (let ((dlo (fx- lo base)) (dhi (fx- hi base)))
+    (fx<= (fx* (if (fx> dhi 0) dhi 1) 10) (fx* (if (fx> dlo 0) dlo 1) max10))))
+
+;; Check a performance-counter scaling assertion when counters are live, or emit `[SKIP]` when perf is unavailable.
+(def- aos-check-perf-guard ((label str) (live bool) (ok bool)) -> bool (!io)
+  (if live (check-ok label ok) (skip-tool label "usable perf instructions:u")))
+
+;; Build `n` synthetic blocks `i..n` for Wave 11 RA direct-ranges Big-O guard fixtures.
+(def- aos-w11-ra-blks ((i i64) (n i64) (mode i64) (acc string)) -> string
+  (if (fx> i n)
+    acc
+    (let ((succ
+            (cond
+              ((fx= mode 1) (cat "(" (str i) " " (str (fx+ i 1)) ")"))
+              ((fx= mode 2) "nil")
+              ((fx< i n) (cat "(" (str (fx+ i 1)) ")"))
+              (t "nil"))))
+      (aos-w11-ra-blks (fx+ i 1) n mode (cat acc " #(" (str i) " \"b" (str i) "\" nil nil #() " succ " nil nil)")))))
+
+;; Build layout order `i..n` as space-separated integers.
+(def- aos-w11-ord ((i i64) (n i64) (acc string)) -> string
+  (if (fx> i n) acc (aos-w11-ord (fx+ i 1) n (cat acc " " (str i)))))
+
+;; Build reverse-layout local-label jump chain `.L1 -> .L0 .. .Ln -> .L{n-1}` for R3-M2 convergence-boundary testing.
+(def- aos-w11-rev-chain ((k i64) (n i64) (acc string)) -> string
+  (if (fx> k n)
+    acc
+    (aos-w11-rev-chain (fx+ k 1) n (cat acc " (0 \".L" (str k) "\") (7 \".L" (str (fx- k 1)) "\")"))))
+
+;; Build alternating odd-use / even-dead blocks `1..2k` plus expected 50 noncontiguous range string for M6 parity.
+(def- aos-w11-m6-nc-blks ((k i64) (n i64) (bacc str) (sacc str) (racc str))
+  (if (fx> k n)
+    (list bacc sacc racc)
+    (let* ((o (fx- (fx* k 2) 1)) (e (fx* k 2))
+           (b1 (cat bacc " #(" (str o) " \"u" (str k) "\" nil nil #(#(\"use\" (#(use 0 early nil nil)) nil nil 0)) (101) nil nil)"
+                    " #(" (str e) " \"d" (str k) "\" nil nil #() (101) nil nil)"))
+           (s1 (cat sacc " " (str o) " " (str e)))
+           (r1 (cat racc (if (fx= k 1) "(3 . 6)" (cat " (" (str (fx- (fx* k 6) 2)) " . " (str (fx* k 6)) ")")))))
+      (aos-w11-m6-nc-blks (fx+ k 1) n b1 s1 r1))))
+
+;; Build `nv` vreg descriptors, defs, and uses for M6 sparse-queue trailing-block scaling guard.
+(def- aos-w11-m6-vregs ((v i64) (nv i64) (va str) (da str) (ua str))
+  (if (fx>= v nv)
+    (list va da ua)
+    (aos-w11-m6-vregs (fx+ v 1) nv
+      (cat va " #(" (str v) " \"v" (str v) "\" \"val\")")
+      (cat da " #(def " (str v) " late nil nil)")
+      (cat ua " #(use " (str v) " early nil nil)"))))
+
+;; Build one M5 high-fanout edge-copy `ra-mfn` argument of fanout `n` with `3 * n` repeated entries to the last successor.
+(def- aos-w11-m5-arg ((n i64)) -> str
+  (let* ((succ (aos-w11-ord 1 n ""))
+         (ecs (aos-rep-str (cat " (" (str n) " ((1 . 0)))") (fx* 3 n) ""))
+         (ts (cat (aos-w11-ra-blks 1 (fx- n 1) 2 "") " #(" (str n) " \"b" (str n) "\" nil (1) #() nil nil nil)")))
+    (cat "(#(ra-mfn \"m5\" #(#(0 \"a\" \"val\") #(1 \"b\" \"val\")) #(#(0 \"e\" nil (0) #() (" succ ") (" ecs ") nil)" ts ") nil nil nil) (0" succ "))")))
+
+;; Build one M6 sparse-queue `ra-mfn` argument with `nv` vregs, `kh` self-loop chain heads, and `trail` trailing blocks.
+(def- aos-w11-m6-scale-arg ((nv i64) (kh i64) (trail i64)) -> str
+  (let* ((vd (aos-w11-m6-vregs 0 nv "" "" ""))
+         (u (fx+ kh 1)) (last (fx+ u trail))
+         (blks (cat "#(0 \"e\" nil nil #(#(\"def\" nil (" (nth 1 vd) ") nil 0)) (1) nil nil)"
+                    (aos-w11-ra-blks 1 kh 1 "")
+                    " #(" (str u) " \"u\" nil nil #(#(\"use\" (" (nth 2 vd) ") nil nil 0)) (" (str (fx+ u 1)) ") nil nil)"
+                    (aos-w11-ra-blks (fx+ u 1) last 0 ""))))
+    (cat "(#(ra-mfn \"m6s\" #(" (nth 0 vd) ") #(" blks ") nil nil nil) (" (aos-w11-ord 0 last "") "))")))
+
+;; Build numbered AIR fragments (`p`/`jp`/`ja` params, `m2a`/`m2b` LICM, `m3i`/`m3a` JT, `m4` tests, `eq`/`ne` budget, `swa`/`swb` switch).
+(def- aos-w11-air-seq ((i i64) (n i64) (kind str) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((seg
+            (cond
+              ((equal kind "p") (cat " (a" (str i) " val)"))
+              ((equal kind "jp") (cat " (p" (str i) " val)"))
+              ((equal kind "ja") (cat " a" (str i)))
+              ((equal kind "m2a") (cat " ((i " (str i) ") l" (str i) ")"))
+              ((equal kind "m2b") (cat "\n    (block l" (str i) " () (jump (hdr x)))"))
+              ((equal kind "m3i") (cat "\n      (= (t" (str i) " i64) (l.xor t" (str (fx- i 1)) " y))"))
+              ((equal kind "m3a") (cat " ((i " (str i) ") (j vx))"))
+              ((equal kind "m4") (cat "\n      (= (b" (str i) " i64) (l.val.bits p" (str i) ")) (= (m" (str i) " i64) (l.and b" (str i) " (i 7))) (= (c" (str i) " b1) (l.eq m" (str i) " (i 0))) (= (d" (str i) " b1) (l.ne m" (str i) " (i 0)))"))
+              ((equal kind "eq") (cat "\n      (= (e" (str i) " b1) (l.eq mk (i 0)))"))
+              ((equal kind "ne") (cat "\n      (= (n" (str i) " b1) (l.ne mk (i 0)))"))
+              ((equal kind "swa") (cat " ((i " (str i) ") r" (str i) ")"))
+              (t (cat "\n    (block r" (str i) " () (ret p0))")))))
+      (aos-w11-air-seq (fx+ i 1) n kind (cat acc seg)))))
+
+;; Verify M1 CFG-budget routing, R3-M2 32-sweep convergence parity, and R4-M1 exact 2048-block parity boundary.
+(def- aos-w11-check-stream-guards () -> bool (!io !fs-ro !exec !try)
+  (let* ((m1-s (cat "((0 \"xfn_m1\") (9 \"xfn_x\")" (aos-rep-str " (2 1 5 -24) (10 1 7) (5 \"e\" 1)" 120 "")
+                    " (4 1 5) (21) (0 1)" (aos-rep-str " (11 2 1)" 120 "") " (4 1 4) (21))"))
+         (r-m1 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv" "--args" (cat "(user1 " m1-s ")")) ""))
+         (mk-rev (lambda ((n i64))
+                   (cat "((0 \"xfn_f\") (1 0 1) (2 1 5 -24) (10 1 7) (5 \"e\" \".L" (str n) "\") (4 1 0) (21)"
+                        " (0 \".L0\") (4 1 1) (1 0 2) (21)" (aos-w11-rev-chain 1 n "") ")")))
+         (mk-2k (lambda ((k i64))
+                  (cat "((0 \"xfn_f\") (1 0 1) (2 1 5 -24) (10 1 7) (5 \"e\" \".L1\") (4 1 0)"
+                       (aos-rep-str " (5 \"ne\" \".Lrd\")" k "")
+                       " (21) (0 \".L0\") (4 1 1) (1 0 2) (21) (0 \".L1\") (7 \".L0\") (0 \".Lrd\") (1 0 1) (21))")))
+         (s31 (funcall mk-rev 31)) (s33 (funcall mk-rev 33))
+         (s2047 (funcall mk-2k 2042)) (s2048 (funcall mk-2k 2043))
+         (fe31 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv" "--args" (cat "(user1 " s31 ")")) ""))
+         (fe33 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv" "--args" (cat "(user1 " s33 ")")) ""))
+         (b31 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-norm" "--args" (cat "(" s31 " 0 0 nil nil user1)")) ""))
+         (b33 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-norm" "--args" (cat "(" s33 " 0 0 nil nil user1)")) ""))
+         (b2047 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-norm" "--args" (cat "(" s2047 " 0 0 nil nil user1)")) ""))
+         (b2048 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-norm" "--args" (cat "(" s2048 " 0 0 nil nil user1)")) "")))
+    (check-ok "Wave 11 M1/R3-M2/R4-M1 stream guards (CFG budget + 31/33-label + 2047/2048-block parity)"
+      (and (= (at r-m1 0) 0) (= (at fe31 0) 0) (= (at fe33 0) 0)
+           (= (at b31 0) 0) (= (at b33 0) 0) (= (at b2047 0) 0) (= (at b2048 0) 0)
+           (fx>= (string-find (line1 (at r-m1 1)) "#(#<map:2> 4034 #<map:2>" 0) 0)
+           (fx>= (string-find (line1 (at fe31 1)) "#(#<map:33> 4035 #<map:33>" 0) 0)
+           (fx>= (string-find (line1 (at fe33 1)) "#(#<map:35> 4035 #<map:1>" 0) 0)
+           (fx= (car (car (parse-lisp (at b31 1)))) 84)
+           (fx= (car (car (parse-lisp (at b33 1)))) 88)
+           (fx= (car (car (parse-lisp (at b2047 1)))) 12071)
+           (fx= (car (car (parse-lisp (at b2048 1)))) 12080)))))
+
+;; Run `xa-air-ra-direct-ranges` on a two-block edge-copy test fixture with successor list `succ` and edge-copies `ecs`.
+(def- aos-w11-run-ec ((succ str) (ecs str)) (!io !fs-ro !exec !try)
+  (let ((arg (cat "(#(ra-mfn \"t\" #(#(0 \"a\" \"val\") #(1 \"b\" \"val\")) #(#(0 \"b0\" nil (0) #() " succ " " ecs
+                  " nil) #(1 \"b1\" nil (1) #() nil nil nil)) nil nil nil) (0 1))")))
+    (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-ra-direct-ranges" "--args" arg) "")))
+
+;; Verify M5/R3-M3/R4-M2 edge-copy validation + scaling and M6 exact 50 noncontiguous ranges + sparse-queue scaling.
+(def- aos-w11-check-ra-guards ((perf str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((base-r (aos-perf-exec perf (list "./build/alien-compiler" "--call" "xa-air-ra-direct-ranges" "--args"
+                                           "(#(ra-mfn \"e\" #(#(0 \"a\" \"val\")) #(#(0 \"b\" nil (0) #() nil nil nil)) nil nil nil) (0))")))
+         (base-c (cdr base-r))
+         (oob-b (cat "#(0 \"b0\" nil (0) #() (1 2 3 4 5 6 7 8 9 10) ((1 nil) (10 ((1 . 0)))) nil)" (aos-w11-ra-blks 1 9 2 "")))
+         (r-oob (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-ra-direct-ranges" "--args"
+                                   (cat "(#(ra-mfn \"t\" #(#(0 \"a\" \"val\") #(1 \"b\" \"val\")) #(" oob-b ") nil nil nil) (0 1 2 3 4 5 6 7 8 9))")) ""))
+         (r-nd (aos-w11-run-ec "(1)" "((1 ((-1 . 0))))"))
+         (r-od (aos-w11-run-ec "(1)" "((1 ((2 . 0))))"))
+         (r-bd (aos-w11-run-ec "(1)" "((1 ((1152921504606846976 . 0))))"))
+         (r-bs (aos-w11-run-ec "(1)" "((1 ((0 . 1152921504606846976))))"))
+         (r-bt (aos-w11-run-ec "(1152921504606846976)" "((1152921504606846976 ((1 . 0))))"))
+         (r-sx (aos-w11-run-ec "(x)" "((x ((1 . 0))))"))
+         (r-dot (aos-w11-run-ec "(1)" "((1 . 4))"))
+         (r-ok (aos-w11-run-ec "(1)" "((1 ((1 . 0))))"))
+         (m5-lo (aos-perf-exec perf (list "./build/alien-compiler" "--call" "xa-air-ra-direct-ranges" "--args" (aos-w11-m5-arg 240))))
+         (m5-hi (aos-perf-exec perf (list "./build/alien-compiler" "--call" "xa-air-ra-direct-ranges" "--args" (aos-w11-m5-arg 960))))
+         (nc (aos-w11-m6-nc-blks 1 50 "" "" ""))
+         (nc-b (cat "#(0 \"e\" nil nil #(#(\"def\" nil (#(def 0 late nil nil)) nil 0)) (" (nth 1 nc) ") nil nil)"
+                    (nth 0 nc) (aos-w11-ra-blks 101 520 0 "")))
+         (r-nc (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-ra-direct-ranges" "--args"
+                                  (cat "(#(ra-mfn \"m6nc\" #(#(0 \"v0\" \"val\")) #(" nc-b ") nil nil nil) (" (aos-w11-ord 0 520 "") "))")) ""))
+         (m6-lo (aos-perf-exec perf (list "./build/alien-compiler" "--call" "xa-air-ra-direct-ranges" "--args" (aos-w11-m6-scale-arg 160 49 450))))
+         (m6-hi (aos-perf-exec perf (list "./build/alien-compiler" "--call" "xa-air-ra-direct-ranges" "--args" (aos-w11-m6-scale-arg 160 49 1800))))
+         (nil-ok (lambda (r) (and (= (at r 0) 0) (equal (line1 (at r 1)) "nil"))))
+         (ok-m5f (check-ok "Wave 11 R3-M3/R4-M2/M5 RA edge-copy validation (OOB/BigInt/sym/dotted reject + valid direct)"
+                   (and (not (fx= base-c -2)) (not (fx= (cdr m5-lo) -2)) (not (fx= (cdr m5-hi) -2))
+                        (funcall nil-ok r-oob) (funcall nil-ok r-nd) (funcall nil-ok r-od)
+                        (funcall nil-ok r-bd) (funcall nil-ok r-bs) (funcall nil-ok r-bt)
+                        (funcall nil-ok r-sx) (funcall nil-ok r-dot)
+                        (= (at r-ok 0) 0) (fx>= (string-find (line1 (at r-ok 1)) "#(direct " 0) 0)
+                        (fx>= (string-find (line1 (car m5-lo)) "#(direct " 0) 0)
+                        (fx>= (string-find (line1 (car m5-hi)) "#(direct " 0) 0))))
+         (ok-m5p (aos-check-perf-guard "Wave 11 M5 RA high-fanout O(N) scaling"
+                   (and (fx> base-c 0) (fx> (cdr m5-lo) 0) (fx> (cdr m5-hi) 0))
+                   (aos-ratio-live-ok base-c (cdr m5-lo) (cdr m5-hi) 65)))
+         (ok-m6f (check-ok "Wave 11 M6 RA sparse-queue exact 50 noncontiguous ranges"
+                   (and (= (at r-nc 0) 0) (not (fx= (cdr m6-lo) -2)) (not (fx= (cdr m6-hi) -2))
+                        (equal (line1 (at r-nc 1)) (cat "#(direct 2088 #<i64-vec:2090> #((" (nth 2 nc) ")))"))
+                        (fx>= (string-find (line1 (car m6-lo)) "#(direct " 0) 0)
+                        (fx>= (string-find (line1 (car m6-hi)) "#(direct " 0) 0))))
+         (ok-m6p (aos-check-perf-guard "Wave 11 M6 RA sparse-queue O(K log K) trail scaling"
+                   (and (fx> base-c 0) (fx> (cdr m6-lo) 0) (fx> (cdr m6-hi) 0))
+                   (aos-ratio-live-ok base-c (cdr m6-lo) (cdr m6-hi) 22))))
+    (and ok-m5f ok-m5p ok-m6f ok-m6p)))
+
+;; Write AIR module `txt` under `tmp/tag.air` and run `xa-air-opt-w11-bigo-text` under `perf stat`.
+(def- aos-w11-run-airl ((perf str) (st str) (tmp str) (mode str) (tag str) (txt str)) -> (pair str i64) (!io !fs-rw !exec !try)
+  (let ((p (cat tmp "/" tag ".air")))
+    (progn (write-file p txt)
+      (aos-perf-exec perf (list st "--call" "xa-air-opt-w11-bigo-text" "--arg" mode "--file-arg" p)))))
+
+;; Verify M2 LICM latches, M3 JT switch relevance, M4 wide-join, and R3-M1 33-param switch + dup-arm parity.
+(def- aos-w11-check-airl-guards ((perf str)) -> bool (!io !fs-rw !exec !try)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (tmp (line1 (at (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_w11_bigo.XXXXXX") "") 1)))
+         (base-r (aos-perf-exec perf (list st "--call" "xa-air-opt-w11-bigo-text" "--arg" "licm-fast" "--arg"
+                                           "(air-module m (func f ((x i64)) -> (i64) (attrs) (block e ((x i64)) (ret x))))")))
+         (base-st (cdr base-r))
+         (mk-m2 (lambda ((n i64))
+                  (cat "(air-module m2 (func f ((a i64) (b i64) (k i64)) -> (i64) (attrs (effects div) loop-opt)"
+                       " (block entry ((a i64) (b i64) (k i64)) (jump pre)) (block pre () (jump (hdr a)))"
+                       " (block hdr ((x i64)) (= (inv i64) (l.add a b)) (= (s i64) (l.add x inv))"
+                       "  (switch k" (aos-w11-air-seq 0 n "m2a" "") " (default (exit s))))"
+                       (aos-w11-air-seq 0 n "m2b" "") " (block exit ((r i64)) (ret r))))")))
+         (mk-m3 (lambda ((n i64))
+                  (cat "(air-module m3s (func f ((vx val) (vy val) (y i64) (sel i64) (b b1)) -> (val) (attrs)"
+                       " (block entry ((vx val) (vy val) (y i64) (sel i64) (b b1))"
+                       "  (= (f0 val) (l.fix.word (i 5))) (= (f1 val) (l.fix.word (i 7))) (br b (sw f0) (sw f1)))"
+                       " (block sw ((pf val)) (= (fb i64) (l.val.bits pf)) (= (fm i64) (l.and fb (i 7))) (= (fc b1) (l.eq fm (i 0)))"
+                       "  (= (t0 i64) (l.xor sel y))" (aos-w11-air-seq 1 n "m3i" "")
+                       "  (switch t" (str (fx- n 1)) (aos-w11-air-seq 0 n "m3a" "") " (default (j vx))))"
+                       " (block j ((p val)) (= (vb i64) (l.val.bits p)) (= (c b1) (l.eq vb (i 7))) (br c (done p) (done vy)))"
+                       " (block done ((r val)) (ret r))))")))
+         (m3-pt "(air-module m3p (func f ((vx val) (vy val) (sel i64)) -> (val) (attrs) (block entry ((vx val) (vy val) (sel i64)) (switch sel ((i 0) (j vx)) (default pt))) (block pt () (jump (done vx))) (block j ((p val)) (= (vb i64) (l.val.bits p)) (= (c b1) (l.eq vb (i 7))) (br c (done p) (done vy))) (block done ((r val)) (ret r))))")
+         (mk-m4 (lambda ((n i64))
+                  (cat "(air-module m4 (func f (" (aos-w11-air-seq 0 n "p" "") ") -> (val) (attrs)"
+                       " (block entry (" (aos-w11-air-seq 0 n "p" "") ") (jump (j" (aos-w11-air-seq 0 n "ja" "") ")))"
+                       " (block j (" (aos-w11-air-seq 0 n "jp" "") ")" (aos-w11-air-seq 0 n "m4" "") " (ret p0))))")))
+         (mk-r3 (lambda ((n i64))
+                  (cat "(air-module r3m1 (func f (" (aos-w11-air-seq 0 33 "p" "") " (sel i64)) -> (val) (attrs)"
+                       " (block entry (" (aos-w11-air-seq 0 33 "p" "") " (sel i64)) (jump (j" (aos-w11-air-seq 0 33 "ja" "") ")))"
+                       " (block j (" (aos-w11-air-seq 0 33 "jp" "") ") (= (bb i64) (l.val.bits p32)) (= (mk i64) (l.and bb (i 7))) (= (c b1) (l.eq mk (i 0)))"
+                       "  (switch sel" (aos-w11-air-seq 0 (fx- n 1) "swa" "") " (default r" (str (fx- n 1)) ")))"
+                       (aos-w11-air-seq 0 n "swb" "") "))")))
+         (mk-bud (lambda ((qne i64))
+                   (cat "(air-module mbud (func f ((x val)) -> (val) (attrs)"
+                        " (block entry ((x val)) (jump (j x)))"
+                        " (block j ((p val)) (= (bb i64) (l.val.bits p)) (= (mk i64) (l.and bb (i 7)))"
+                        (aos-w11-air-seq 0 2048 "eq" "") (aos-w11-air-seq 0 qne "ne" "") " (ret p))))")))
+         (dup-mix "(air-module dm (func f ((a0 val) (a1 val) (sel i64)) -> (val) (attrs) (block entry ((a0 val) (a1 val) (sel i64)) (= (f0 val) (l.fix.word (i 5))) (switch sel ((i 0) (j f0)) ((i 1) (j f0)) ((i 2) (j a1)) (default (j a0)))) (block j ((p val)) (= (bb i64) (l.val.bits p)) (= (mk i64) (l.and bb (i 7))) (= (c b1) (l.eq mk (i 0))) (br c t1 f1)) (block t1 () (ret p)) (block f1 () (ret a0))))")
+         (dup-fix "(air-module df (func f ((a0 val) (a1 val) (sel i64)) -> (val) (attrs) (block entry ((a0 val) (a1 val) (sel i64)) (= (f0 val) (l.fix.word (i 5))) (switch sel ((i 0) (j f0)) ((i 1) (j f0)) ((i 2) (j f0)) (default (j f0)))) (block j ((p val)) (= (bb i64) (l.val.bits p)) (= (mk i64) (l.and bb (i 7))) (= (c b1) (l.eq mk (i 0))) (br c t1 f1)) (block t1 () (ret p)) (block f1 () (ret a0))))")
+         (m2-v (aos-w11-run-airl perf st tmp "licm" "m2_20" (funcall mk-m2 20)))
+         (m2-lo (aos-w11-run-airl perf st tmp "licm-fast" "m2_384" (funcall mk-m2 384)))
+         (m2-hi (aos-w11-run-airl perf st tmp "licm-fast" "m2_1536" (funcall mk-m2 1536)))
+         (m3-v (aos-w11-run-airl perf st tmp "core" "m3_pt" m3-pt))
+         (m3-lo (aos-w11-run-airl perf st tmp "core-fast" "m3_256" (funcall mk-m3 256)))
+         (m3-hi (aos-w11-run-airl perf st tmp "core-fast" "m3_1024" (funcall mk-m3 1024)))
+         (m4-lo (aos-w11-run-airl perf st tmp "core-fast" "m4_200" (funcall mk-m4 200)))
+         (m4-hi (aos-w11-run-airl perf st tmp "core-fast" "m4_800" (funcall mk-m4 800)))
+         (r3-lo (aos-w11-run-airl perf st tmp "core-fast" "r3_256" (funcall mk-r3 256)))
+         (r3-hi (aos-w11-run-airl perf st tmp "core-fast" "r3_1024" (funcall mk-r3 1024)))
+         (bud-in (aos-w11-run-airl perf st tmp "core-fast" "bud_in" (funcall mk-bud 2048)))
+         (bud-ov (aos-w11-run-airl perf st tmp "core-fast" "bud_ov" (funcall mk-bud 2049)))
+         (dm-r (aos-w11-run-airl perf st tmp "core" "dm" dup-mix))
+         (df-r (aos-w11-run-airl perf st tmp "core" "df" dup-fix))
+         (_rm (sh/rm-rf tmp))
+         (m2-hdr (string-find (car m2-v) "(block hdr" 0))
+         (m2-inv (string-find (car m2-v) "(= (inv i64)" 0))
+         (ok-m2f (check-ok "Wave 11 M2 LICM functional (>16 descending-RPO latches hoist + fixtures exit 0)"
+                   (and (aos-fast-ok-p base-r) (not (fx= (cdr m2-v) -2))
+                        (fx> m2-hdr 0) (fx>= m2-inv 0) (fx< m2-inv m2-hdr)
+                        (aos-fast-ok-p m2-lo) (aos-fast-ok-p m2-hi))))
+         (ok-m2p (aos-check-perf-guard "Wave 11 M2 LICM >16-latch O(N) scaling"
+                   (and (fx> base-st 0) (fx> (cdr m2-lo) 0) (fx> (cdr m2-hi) 0))
+                   (aos-ratio-live-ok base-st (cdr m2-lo) (cdr m2-hi) 60)))
+         (ok-m3f (check-ok "Wave 11 M3 JT functional (pt switch arm threaded + fixtures exit 0)"
+                   (and (not (fx= (cdr m3-v) -2))
+                        (fx< (string-find (car m3-v) "(block pt" 0) 0)
+                        (fx>= (string-find (car m3-v) "(block j" 0) 0)
+                        (aos-fast-ok-p m3-lo) (aos-fast-ok-p m3-hi))))
+         (ok-m3p (aos-check-perf-guard "Wave 11 M3 JT non-pt switch O(N) scaling"
+                   (and (fx> base-st 0) (fx> (cdr m3-lo) 0) (fx> (cdr m3-hi) 0))
+                   (aos-ratio-live-ok base-st (cdr m3-lo) (cdr m3-hi) 60)))
+         (ok-m4f (check-ok "Wave 11 M4/R3-M1 sb-pos functional (dup-arm parity + all fixtures exit 0)"
+                   (and (not (fx= (cdr dm-r) -2)) (not (fx= (cdr df-r) -2))
+                        (fx>= (string-find (car dm-r) "(br c" 0) 0)
+                        (fx< (string-find (car df-r) "(br c" 0) 0)
+                        (aos-fast-ok-p m4-lo) (aos-fast-ok-p m4-hi)
+                        (aos-fast-ok-p r3-lo) (aos-fast-ok-p r3-hi)
+                        (aos-fast-ok-p bud-in) (aos-fast-ok-p bud-ov))))
+         (ok-m4p (aos-check-perf-guard "Wave 11 M4/R3-M1 sb-pos O(N) scaling + shared 8192 cap"
+                   (and (fx> base-st 0) (fx> (cdr m4-lo) 0) (fx> (cdr m4-hi) 0)
+                        (fx> (cdr r3-lo) 0) (fx> (cdr r3-hi) 0)
+                        (fx> (cdr bud-in) 0) (fx> (cdr bud-ov) 0))
+                   (and (fx> (fx- (cdr bud-ov) (cdr bud-in)) 2000000)
+                        (aos-ratio-live-ok base-st (cdr m4-lo) (cdr m4-hi) 55)
+                        (aos-ratio-live-ok base-st (cdr r3-lo) (cdr r3-hi) 60)))))
+    (and ok-m2f ok-m2p ok-m3f ok-m3p ok-m4f ok-m4p)))
+
+;; Verify all Wave 11 Big-O & boundary guards (M1, R3-M2, R4-M1, M2, M3, M4, R3-M1, M5, R3-M3, R4-M2, M6).
+(def- aos-check-w11-bigo-guards () -> bool (!io !fs-rw !exec !try)
+  (let* ((perf (aos-probe-perf))
+         (ok1 (aos-w11-check-stream-guards))
+         (ok2 (aos-w11-check-ra-guards perf))
+         (ok3 (aos-w11-check-airl-guards perf)))
+    (and ok1 ok2 ok3)))
 
 ;; Verify Pass 3 AIR-L soundness invariants: non-i64 wraparound BCE, 61-bit fx+ disp overflow, Wasm32 2^28 idx cap, attr barrier.
 (def- aos-check-airl-p3-guards () -> bool (!io !fs-ro !exec !try)

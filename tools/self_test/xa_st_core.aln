@@ -749,7 +749,7 @@
         "unix-read-line" "unix-read-line-bounded" "unix-write" "unix-write-bounded" "unix-close"
         "sys-argv" "sys-stat" "sys-lstat" "sys-eaccess-x" "sys-eaccess-x-status" "sys-readlink" "sys-getcwd" "sys-rename" "sys-unlink" "sys-exec" "sys-random-bytes"
         "sys-fd-read-bytes" "fd-open" "fd-size" "fd-pwrite" "fd-close" "bytes-from-tvec" "bytes-write-file" "u8-vecp" "u8-vec-len"
-        "i64-ctz" "strbuf-new" "strbuf-push-byte!" "strbuf-push-u16!" "strbuf-push-u32!" "strbuf-push-u56!" "strbuf-push-u64!" "strbuf-push-str!" "strbuf-to-str"
+        "gc-trim!" "i64-ctz" "strbuf-new" "strbuf-push-byte!" "strbuf-push-u16!" "strbuf-push-u32!" "strbuf-push-u56!" "strbuf-push-u64!" "strbuf-push-str!" "strbuf-to-str"
         "proc-spawn" "proc-write" "proc-read-line" "proc-wait" "append-file" "write-stdout"))
 
 ;; Build the combined lookup set of Stage-0 VM primitives and native-only compiler builtins.

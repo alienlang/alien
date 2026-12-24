@@ -1099,10 +1099,17 @@
     (let* ((fname (car names))
            (frec (cdr (xa-sb-get fname (xa-cmod-xcmfuns mod))))
            (elbl (xa-obj-sym "xen_" (car frec) mod)))
-      (xa-emit-data-fnnames-packed (cdr names) mod (xa-rt-data-packed-cstr elbl fname acc)))))
+      (xa-emit-data-fnnames-packed (cdr names) mod
+        (if (xa-cmod-compiler-host-p mod) (xa-asm acc (label elbl) (ascii (cat fname (bytes-byte 0))))
+          (xa-rt-data-packed-cstr elbl fname acc))))))
+
+;; The host ELF name pool ends aligned and every closure occupies 40 bytes. Emit just one
+;; directive for the three trailing little-endian words to keep the final data walk small.
+(def- xa-emit-data-host-bclo (clbl flbl arity trailer acc)
+  (xa-asm acc (label clbl) (quad-data 10272) (quad-label flbl) (ascii (cat (bytes-u64 arity) trailer))))
 
 ;; Emit 8-byte-aligned static closure objects (`xclo_*`) for `names` when exported in `exp-m` or referenced in `live-m`.
-(def- xa-emit-data-fnbclos-sel (names mod exp-m live-m acc)
+(def- xa-emit-data-fnbclos-sel (names mod exp-m live-m trailer acc)
   (if (null names)
     acc
     (let* ((fname (car names))
@@ -1112,14 +1119,17 @@
            (flbl (xa-fn-lbl-of fid fname mod))
            (clbl (xa-clo-lbl-of fid fname mod))
            (keep (or (null live-m) (xa-sb-has-p fname exp-m) (xa-sb-has-p clbl live-m))))
-      (xa-emit-data-fnbclos-sel (cdr names) mod exp-m live-m
-        (if keep (xa-rt-data-bclo clbl flbl arity acc) acc)))))
+      (xa-emit-data-fnbclos-sel (cdr names) mod exp-m live-m trailer
+        (cond ((not keep) acc) (trailer (xa-emit-data-host-bclo clbl flbl arity trailer acc))
+              (t (xa-rt-data-bclo clbl flbl arity acc)))))))
 
 ;; Emit static top-level function name C-strings (`xen_*`, tightly packed) and selected static closure objects (`xclo_*`).
 (def- xa-emit-data-fnclos-sel (names mod exp-m live-m acc)
   (if (null names)
     acc
-    (xa-emit-data-fnbclos-sel names mod exp-m live-m (xa-emit-data-fnnames-packed names mod acc))))
+    (xa-emit-data-fnbclos-sel names mod exp-m live-m
+      (if (xa-cmod-compiler-host-p mod) (cat (bytes-u64 0) (bytes-u64 7)) nil)
+      (xa-emit-data-fnnames-packed names mod acc))))
 
 ;; Emit static top-level function name C-strings (`xen_*`, tightly packed) and static closure objects (`xclo_*`).
 (def xa-emit-data-fnclos (names mod acc) (xa-emit-data-fnclos-sel names mod nil nil acc))
@@ -1571,8 +1581,9 @@
             (xa-build-xen-set-lam-owners (cdr items) mod objpfx ord-fids funs-fids m)))
         (xa-build-xen-set-lam-owners (cdr items) mod objpfx ord-fids funs-fids m)))))
 
-;; Build user `.data` with optional constant pooling, `BTBL2`/`BTBL3` (`'btbl3`), and closure shaking (`live-m`).
-(def xa-build-user-data-opts-live (mod pool-p btbl-p live-m)
+;; Emit user data directly onto its forward static-quote suffix. Reversing and then appending
+;; would copy the entire data spine twice, including both symbol and backtrace tables.
+(def xa-build-user-data-onto (mod pool-p btbl-p live-m suffix)
   (let* ((exps (xa-host-export-names-for mod))
          (exp-m (if (null live-m) nil (xa-str-list-to-sb exps (map))))
          (d8b (xa-emit-user-data-prefix-live mod pool-p live-m))
@@ -1582,7 +1593,11 @@
          (d12 (cond ((eq btbl-p 'btbl3) (xa-emit-data-btbl3 mod d11))
                     (btbl-p (xa-emit-data-btbl mod d11))
                     (t (xa-emit-exports-term-onto d11)))))
-    (->> d12 (xa-emit-data-prof-table mod) (xa-emit-user-data-globals mod) reverse)))
+    (xa-rev-prepend (xa-emit-user-data-globals mod (xa-emit-data-prof-table mod d12)) suffix)))
+
+;; Build user `.data` with optional constant pooling, `BTBL2`/`BTBL3` (`'btbl3`), and closure shaking (`live-m`).
+(def xa-build-user-data-opts-live (mod pool-p btbl-p live-m)
+  (xa-build-user-data-onto mod pool-p btbl-p live-m nil))
 
 ;; Build user `.data` with optional constant pooling and `BTBL2`/`BTBL3` backtrace table (retains all closures for JIT/legacy).
 (def- xa-build-user-data-opts (mod pool-p btbl-p) (xa-build-user-data-opts-live mod pool-p btbl-p nil))
@@ -1764,10 +1779,11 @@
 
 ;; Stream one numeric worker function with explicit user fusion mode (`'user` or `'user1`) and collect named defs.
 (def xa-par-stream-fn-mode (insts0 sst sdefs mode)
-  (let* ((insts (xa-x64-compact-tc-stores insts0)) (pos (car sst))
+  (let* ((pr (xa-x64-compact-tc-loop insts0 insts0 nil insts0 nil t t))
+         (insts (car pr)) (pos (car sst))
          (gtbl (nth 1 sst))
          (acc (nth 2 sst))
-         (fenv (if (xa-stream-no-short-br-p insts) (xa-stream-mk-fenv mode insts) nil))
+         (fenv (if (cdr pr) (xa-stream-mk-fenv mode insts) nil))
          (p1 (xa-stream-pass1-align-fn insts pos 0 nil 0 fenv)))
     (if (null p1)
       (let* ((ninsts (xa-norm-insts insts)) (out (xa-stream-add-fn-ir-user-mode ninsts 0 sst mode)))
@@ -1846,6 +1862,12 @@
     ((pairp xs) (xa-air-m4b-push-all (cdr xs) (cons (car xs) stk)))
     (t (cons xs stk))))
 
+;; Call searches only inspect pairs. Skip atomic children (including any dotted tail) without
+;; allocating work items. Escape searches still need bare symbols and use push-all instead.
+(def- xa-air-m4b-push-forms (xs stk)
+  (if (not (pairp xs)) stk
+    (xa-air-m4b-push-forms (cdr xs) (if (pairp (car xs)) (cons (car xs) stk) stk))))
+
 ;; Push clause body expressions of a `case` form onto `stk`, skipping constant datum key lists `(car c)`.
 (def- xa-air-m4b-push-case-bodies (cls stk)
   (if (not (pairp cls))
@@ -1868,7 +1890,7 @@
              (xa-air-m4b-sexp-has-mv-prod-p
                (if (pairp tl) (cons (car tl) (xa-air-m4b-push-case-bodies (cdr tl) rem)) rem)))
             ((or (eq hd 'values) (eq hd 'ffi-f64-dot-norm-ptr)) t)
-            (t (xa-air-m4b-sexp-has-mv-prod-p (cons hd (xa-air-m4b-push-all tl rem))))))
+            (t (xa-air-m4b-sexp-has-mv-prod-p (xa-air-m4b-push-forms x rem)))))
         (xa-air-m4b-sexp-has-mv-prod-p rem)))))
 
 ;; Collect every scanned def `(fname params retcnt caps body ...)` whose `retcnt > 1` or `body` contains `values`/`ffi-f64-dot-norm-ptr`.
@@ -1894,7 +1916,7 @@
              (xa-air-m4b-sexp-calls-mvm-p
                (if (pairp tl) (cons (car tl) (xa-air-m4b-push-case-bodies (cdr tl) rem)) rem) mv-m))
             ((and (symbolp hd) (has mv-m (str hd))) t)
-            (t (xa-air-m4b-sexp-calls-mvm-p (cons hd (xa-air-m4b-push-all tl rem)) mv-m))))
+            (t (xa-air-m4b-sexp-calls-mvm-p (xa-air-m4b-push-forms x rem) mv-m))))
         (xa-air-m4b-sexp-calls-mvm-p rem mv-m)))))
 
 ;; Push every initializer expression from a `let`/`let*`/`letrec` binding list `bs` individually onto `stk`.

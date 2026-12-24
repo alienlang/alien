@@ -735,13 +735,16 @@
     mask
     (let* ((ins (vec-ref insts i))
            (ivp (vecp ins))
-           (op (xa-be-x64-r1w-opstr (if ivp (vec-ref ins 2) (xa-air-inst-op ins))))
            (m1 (if (and (fx= (fxand mask 1) 0) (xa-air-l-r1w-call-ins-p ins)) (fxor mask 1) mask))
-           (c0 (if (fx>= (len op) 10) (char-code-at op 0) 0))
+           (op
+             (cond
+               ((fx= (fxand m1 6) 6) nil)
+               (ivp (vec-ref ins 2))
+               (t (xa-air-inst-op ins))))
            (m2 (cond
-                 ((not (fx= c0 108)) m1)
-                 ((and (fx= (fxand m1 4) 0) (equal op "l.val.bits")) (fxor m1 4))
-                 ((and (fx= (fxand m1 2) 0) (equal op "l.fix.word")
+                 ((null op) m1)
+                 ((and (fx= (fxand m1 4) 0) (or (eq op 'l.val.bits) (equal op "l.val.bits"))) (fxor m1 4))
+                 ((and (fx= (fxand m1 2) 0) (or (eq op 'l.fix.word) (equal op "l.fix.word"))
                        (xa-air-v-has-attr-p (if ivp (vec-ref ins 6) (xa-air-inst-attrs ins)) "tag0"))
                   (fxor m1 2))
                  (t m1))))
@@ -1313,6 +1316,9 @@
            (and (eq (xa-air-v-op-tag a0) 'var)
                 (let ((v (xa-air-v-op-arg1 a0)))
                   (and (has tm0 v) (not (has ok-i64 v)) (or (null gb) (not (has gb v))))))))))
+;; Materialize the unchanged vector prefix in reverse only at the first edit in a block or function.
+(def- xa-be-x64-r1w-prefix ((v vec) (i i64) (end i64) acc)
+  (if (fx>= i end) acc (xa-be-x64-r1w-prefix v (fx+ i 1) end (cons (vec-ref v i) acc))))
 ;; Strip `tag0` from unproven `l.fix.word` sites in `insts[i..n)` of one block, or return nil if unchanged.
 (def- xa-be-x64-r1w-strip-insts (insts i n tm0 ok-i64 gb acc chg)
   (if (fx>= i n)
@@ -1322,9 +1328,9 @@
         (xa-be-x64-r1w-strip-insts insts (fx+ i 1) n tm0 ok-i64 gb
           (cons (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (xa-air-inst-args ins)
                   (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-l-r1w-drop-tag0 (xa-air-inst-attrs ins) nil))
-            acc)
+            (if chg acc (xa-be-x64-r1w-prefix insts 0 i nil)))
           t)
-        (xa-be-x64-r1w-strip-insts insts (fx+ i 1) n tm0 ok-i64 gb (cons ins acc) chg)))))
+        (xa-be-x64-r1w-strip-insts insts (fx+ i 1) n tm0 ok-i64 gb (if chg (cons ins acc) nil) chg)))))
 ;; Strip `tag0` per block across `blocks[b..nb)` using `g-in` (or unconditionally for `tm0` when `g-in` is nil).
 (def- xa-be-x64-r1w-strip-blks (blocks b nb tm0 ok-i64 g-in acc chg)
   (if (fx>= b nb)
@@ -1334,11 +1340,11 @@
            (gb (if (null g-in) nil (get g-in b)))
            (ni (xa-be-x64-r1w-strip-insts insts 0 (vec-len insts) tm0 ok-i64 gb nil nil)))
       (xa-be-x64-r1w-strip-blks blocks (fx+ b 1) nb tm0 ok-i64 g-in
-        (cons (if (null ni)
-                blk
-                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) ni
-                  (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
-          acc)
+        (if (null ni)
+          (if chg (cons blk acc) nil)
+          (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) ni
+                  (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+            (if chg acc (xa-be-x64-r1w-prefix blocks 0 b nil))))
         (or chg (not (null ni)))))))
 ;; Tail-recursively propagate `val`-param taint in place over `!map`s `vtm`/`tm` across blocks, edges, and up to 1 confirm pass.
 (def- xa-be-x64-r1w-pt-loop ((blocks vec) (b i64) (nb i64) (j i64) insts (ni i64) targs ps vals chk-as chk-d fn (vtm !map) (tm !map)
@@ -1360,17 +1366,20 @@
        (if (null ds)
          (xa-be-x64-r1w-pt-loop blocks b nb (fx+ j 1) insts ni targs nil nil nil nil fn vtm tm vn0 tn0 has-back rmask rem)
          (let* ((op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins))) (op (if (stringp op0) op0 (str op0)))
-                (c0 (if (fx>= (len op) 2) (byte op 0) 0)))
-           (if (and (not (fx= c0 108)) (not (fx= c0 104)))
+                (c0 (if (fx>= (len op) 2) (byte op 0) 0))
+                (tm-nz (fx> (map-len tm) 0)))
+           ;; Before the first tainted integer, only a value copy/select or bit extraction can propagate taint.
+           (if (not (case c0
+                      (108 (or tm-nz (equal op "l.val.bits") (equal op "l.select") (equal op "l.copy")))
+                      (104 (equal op "h.refine")) (else nil)))
              (xa-be-x64-r1w-pt-loop blocks b nb (fx+ j 1) insts ni targs nil nil nil nil fn vtm tm vn0 tn0 has-back rmask rem)
              (let* ((as (if ivp (vec-ref ins 3) (xa-air-inst-args ins))) (d0 (xa-air-v-dst-name (car ds)))
                     (dty0 (xa-air-v-param-type (car ds))) (dty (if (stringp dty0) dty0 (str dty0)))
-                    (tm-nz (fx> (map-len tm) 0))
                     (fw-hit (and tm-nz (fx= c0 108) (equal op "l.fix.word")
                                  (xa-air-v-has-attr-p (if ivp (vec-ref ins 6) (xa-air-inst-attrs ins)) "tag0")
                                  (pairp as) (eq (xa-air-v-op-tag (car as)) 'var) (has tm (xa-air-v-op-arg1 (car as)))))
                     (vtaint-p
-                      (and (equal dty "val") (not (has vtm d0))
+                      (and (equal dty "val")
                            (cond
                              (fw-hit t)
                              ((and (fx= c0 108) (equal op "l.select") (fx>= (xa-list-len as) 3))
@@ -1378,15 +1387,18 @@
                                   (let ((a2 (nth 2 as))) (and (eq (xa-air-v-op-tag a2) 'var) (has vtm (xa-air-v-op-arg1 a2))))))
                              ((or (equal op "h.refine") (equal op "l.copy"))
                               (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var) (has vtm (xa-air-v-op-arg1 (car as)))))
-                             (t nil))))
+                             (t nil)) (not (has vtm d0))))
                     ((vtm0 !map) (if (and fw-hit (not (has vtm 0))) (put vtm 0 t) vtm))
                     ((vtm1 !map) (if vtaint-p (put vtm0 d0 t) vtm0))
-                    (i64-cand (and (fx= c0 108) (equal dty "i64") (not (has tm d0)))))
+                    (i64-cand (and (fx= c0 108) (equal dty "i64") (not (equal op "l.load")) (not (equal op "l.loadx"))
+                                   (or (not tm-nz) (not (has tm d0))))))
                (cond
                  ((and i64-cand (equal op "l.val.bits"))
                   (let ((hit (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var) (has vtm1 (xa-air-v-op-arg1 (car as))))))
                     (xa-be-x64-r1w-pt-loop blocks b nb (fx+ j 1) insts ni targs nil nil nil nil fn vtm1 (if hit (put tm d0 t) tm) vn0 tn0 has-back rmask rem)))
-                 ((and i64-cand tm-nz (not (equal op "l.load")) (not (equal op "l.loadx")) (not (xa-be-x64-r1w-clears-x64-p ins)) (pairp as))
+                 ((and i64-cand tm-nz (pairp as)
+                       (not (and (or (equal op "l.and") (equal op "l.shl") (equal op "l.mul") (equal op "l.mul.ovf"))
+                                 (xa-be-x64-r1w-clears-x64-p ins))))
                   (xa-be-x64-r1w-pt-loop blocks b nb (fx+ j 1) insts ni targs nil nil as d0 fn vtm1 tm vn0 tn0 has-back rmask rem))
                  (t (xa-be-x64-r1w-pt-loop blocks b nb (fx+ j 1) insts ni targs nil nil nil nil fn vtm1 tm vn0 tn0 has-back rmask rem)))))))))
     ((pairp targs)
@@ -1423,10 +1435,10 @@
 (def- xa-be-x64-r1w-param-ra-fn (fn mfn vmap ra fn-lbl-map ipra-m)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blocks)))
     (if (fx= nb 0) nil
-      (let* ((fparams (xa-air-fn-params fn))
-             ((pm0 !map) (xa-be-x64-r1w-fix-params fparams (map))))
-        (if (or (fx= (map-len pm0) 0) (not (xa-be-x64-r1w-pneed-p blocks 0 nb 0))) nil
-          (let ((tm0 (xa-be-x64-r1w-pt-fix blocks nb fn pm0 (map))))
+      (let ((fparams (xa-air-fn-params fn)))
+        (if (or (null fparams) (not (xa-be-x64-r1w-pneed-p blocks 0 nb 0))) nil
+          (let* (((pm0 !map) (xa-be-x64-r1w-fix-params fparams (map)))
+                 (tm0 (if (fx= (map-len pm0) 0) (map) (xa-be-x64-r1w-pt-fix blocks nb fn pm0 (map)))))
             (if (fx= (map-len tm0) 0) nil
               (let* ((blkidx (xa-air-fn-blkidx fn))
                      (has-raw-p (fx> (xa-air-ra-res-raw-bytes ra) 0))

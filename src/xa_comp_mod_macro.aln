@@ -1607,10 +1607,34 @@
             (t (xa-umac-chk-progn-defmacro-loop rem))))
         (xa-umac-chk-progn-defmacro-loop rem)))))
 
-;; Pre-validate user forms before macro expansion, reusing fused prescan flags `pf` (`>= 0`) to skip absent passes.
-(def- xa-umac-prep-opts-pf (forms0 allow-stash ifm (pf i64))
-  (let* ((forms (if (and (fx>= pf 0) (fx= (fxand pf 1) 0)) forms0 (xa-norm-vec-lits forms0)))
-         (_chk (if (and (fx>= pf 0) (fx= (fxand pf 2) 0)) t (xa-check-no-internal-syms-only-opts forms allow-stash)))
+;; Keep a bounded list of flagged top-level forms in source order. Dense inputs need no
+;; auxiliary index: finish the prescan on the remaining suffix and use the full program.
+;; For a dotted program or single symbol-headed form retain the original whole-input scan.
+(def- xa-umac-scan-dirty (xs orig flags acc (budget i64))
+  (cond
+    ((null xs) (cons flags (reverse acc)))
+    ((fx= budget 0) (cons (xa-umac-prescan-top xs nil flags) orig))
+    ((or (not (pairp xs)) (not (pairp (car xs)))) (cons (xa-umac-prescan-top orig nil 0) orig))
+    (t (let ((pf (xa-umac-prescan-top (list (car xs)) nil 0)))
+         (if (fx= pf 0)
+           (xa-umac-scan-dirty (cdr xs) orig flags acc budget)
+           (xa-umac-scan-dirty (cdr xs) orig (fxor flags pf) (cons (car xs) acc) (fx- budget 1)))))))
+
+;; Splice normalized candidates into the original sequence, retaining the untouched suffix.
+;; Equal-by-identity repeated forms necessarily have the same prescan flags.
+(def- xa-umac-merge-normalized (xs dirty norm acc)
+  (cond
+    ((null dirty) (xa-rev-prepend acc xs))
+    ((eq (car xs) (car dirty)) (xa-umac-merge-normalized (cdr xs) (cdr dirty) (cdr norm) (cons (car norm) acc)))
+    (t (xa-umac-merge-normalized (cdr xs) dirty norm (cons (car xs) acc)))))
+
+;; Only candidates can need literal normalization, contain internal names or seed gensyms. Keep
+;; program-wide checks on the full input: even a plain form can have malformed clause tails.
+(def- xa-umac-prep-opts-pf (forms0 allow-stash ifm (pf i64) dirty)
+  (let* ((norm (if (and (fx>= pf 0) (fx= (fxand pf 1) 0)) dirty (xa-norm-vec-lits dirty)))
+         (forms (cond ((eq dirty forms0) norm) ((eq dirty norm) forms0)
+                      (t (xa-umac-merge-normalized forms0 dirty norm nil))))
+         (_chk (if (and (fx>= pf 0) (fx= (fxand pf 2) 0)) t (xa-check-no-internal-syms-only-opts norm allow-stash)))
          (_chkx (xa-umac-chk-no-xam-defs forms))
          (_nchk (if (and (fx>= pf 0) (fx= (fxand pf 4) 0)) t (xa-mod-chk-nested-modimp forms)))
          (hasm (if (and (fx>= pf 0) (fx= (fxand pf 8) 0)) nil (xa-mod-has-forms-p forms)))
@@ -1620,7 +1644,7 @@
          (_pchk (if hasm (xa-mod-enforce-privs mforms) nil))
          (_clash (xa-umac-chk-fn-macro-clash mforms (xa-umac-top-macro-names mforms nil)))
          (_tmc (xa-tr-chk-macro-collide mforms ifm))
-         (max-mg (if (and (not hasm) (fx>= pf 0) (fx= (fxand pf 32) 0)) -1 (xa-umac-max-mg-loop (list mforms) -1)))
+         (max-mg (if (and (not hasm) (fx>= pf 0) (fx= (fxand pf 32) 0)) -1 (xa-umac-max-mg-loop (list (if hasm mforms norm)) -1)))
          (start-id (if (< max-mg 0) 1 (+ max-mg 1)))
          (scope (if hasm (xa-mod-scope-bind-map forms ifm) nil)))
     (list hasm mforms start-id imp-unqual scope (< max-mg 0))))
@@ -1628,7 +1652,7 @@
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 ;; check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
 ;; builds; returns `(hasm mforms start-id imp-unqual)`.
-(def- xa-umac-prep-opts (forms0 allow-stash ifm) (xa-umac-prep-opts-pf forms0 allow-stash ifm -1))
+(def- xa-umac-prep-opts (forms0 allow-stash ifm) (xa-umac-prep-opts-pf forms0 allow-stash ifm -1 forms0))
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 (def- xa-umac-prep (forms0) (xa-umac-prep-opts forms0 nil nil))
@@ -2408,8 +2432,8 @@
 
 ;; Expand user macros with fused prescan flags `pf` (`>= 0`) after `defmacro` detection, enforcing privacy and pruning
 ;; dead private helpers; returns `(t forms . privmap)` or `(nil . err-msg)`.
-(def- xa-expand-user-macros-safe-body-pf (forms0 allow-stash ifm (pf i64)) (!jit !try)
-  (let* ((pr (xa-umac-prep-opts-pf forms0 allow-stash ifm pf))
+(def- xa-expand-user-macros-safe-body-pf (forms0 allow-stash ifm (pf i64) dirty) (!jit !try)
+  (let* ((pr (xa-umac-prep-opts-pf forms0 allow-stash ifm pf dirty))
          (hasm (nth 0 pr))
          (mforms (nth 1 pr))
          (start-id (nth 2 pr))
@@ -2480,19 +2504,38 @@
 (def- xa-expand-user-macros-opts (forms0 allow-stash) (!jit !try)
   (xa-expand-user-macros-if forms0 allow-stash nil))
 
+;; The output only needs newtype detection, not another symbol, gensym and literal prescan.
+;; Inspect every list head, even in data or clause positions, before delegating to the scoped walk.
+(def- xa-umac-nt-candidate (xs stk)
+  (cond
+    ((not (pairp xs)) (if (null stk) nil (xa-umac-nt-candidate (car stk) (cdr stk))))
+    ((not (pairp (car xs))) (xa-umac-nt-candidate (cdr xs) stk))
+    (t (let* ((e (car xs)) (hd (car e)) (tl (cdr xs)))
+         (if (and (symbolp hd) (let* ((s (str hd)) (n (len s)))
+                                 (and (or (fx= n 7) (and (fx> n 8) (fx= (at s (fx- n 8)) 47)))
+                                      (fx= (fxor (at s (fx- n 7)) 32) 110)
+                                      (xa-nt-head-any-p (string-downcase s)))))
+           t
+           (xa-umac-nt-candidate (if (pairp hd) e (cdr e)) (if (null tl) stk (cons tl stk))))))))
+
 ;; Expand user macros (field type names of sibling XIF metadata `ifm` recognized), raising a compile error on failure;
 ;; returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
 (def xa-expand-user-macros-pm (forms0 allow-stash ifm) (!jit !try)
-  (let* ((pf0 (xa-umac-prescan-top forms0 nil 0))
-         (nt-clean (fx= (fxand pf0 20) 0))
-         (forms1 (if nt-clean forms0 (xa-nt-desugar-forms forms0)))
+  (let* ((scan (xa-umac-scan-dirty forms0 forms0 0 nil 4096))
+         (pf0 (car scan))
+         (dirty (cdr scan))
+         (forms1 (cond
+                   ((fx= (fxand pf0 20) 0) forms0)
+                   ((fx= (fxand pf0 24) 0) (let ((_nested (xa-nt-desugar-forms dirty))) forms0))
+                   (t (xa-nt-desugar-forms forms0))))
          (pf (if (eq forms1 forms0) pf0 -1))
          (spm nil))
     (if (null (xa-umac-scan-mf-top forms1 nil nil))
       (cons forms1 spm)
-      (let ((r (xa-expand-user-macros-safe-body-pf forms1 allow-stash ifm pf)))
+      (let ((r (xa-expand-user-macros-safe-body-pf forms1 allow-stash ifm pf (if (fx< pf 0) forms1 dirty))))
         (if (car r)
-          (cons (xa-umac-nt-desugar-fast (car (cdr r))) (if (null (cdr (cdr r))) spm (cdr (cdr r))))
+          (let ((out (car (cdr r))))
+            (cons (if (xa-umac-nt-candidate out nil) (xa-nt-desugar-forms out) out) (if (null (cdr (cdr r))) spm (cdr (cdr r)))))
           (error (cat "Macro expansion error: " (cdr r))))))))
 
 ;; Build 0-based ordinal list `(0 1 ... n-1)` parallel to `forms`.

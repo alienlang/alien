@@ -556,8 +556,8 @@
 ;; Caches `(subst-len . sbm)` Bloom mask in `ext`'s 4th slot so `subst` probes skip ~90% of HAMT lookups.
 (def xa-air-opt-l-sr-insts ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext tmp-id acc chg)
   (if (fx>= i n)
-    (list (if chg (xa-air-list-to-vec (reverse acc)) insts) tag0-m ci64-m cb1-m not-b1-m def-m subst (nth 0 ext) tmp-id chg
-      (and (not (null (nth 1 ext))) (has (nth 1 ext) "__hcase__")))
+    (vec (if chg (xa-air-list-to-vec (reverse acc)) insts) tag0-m ci64-m cb1-m not-b1-m def-m subst (car ext) tmp-id chg
+      (and (not (null (cadr ext))) (has (cadr ext) "__hcase__")) (cddr (cdr ext)))
     (let* ((orig (vec-ref insts i))
            (sn (map-len subst))
            (ext-s (if (fx= sn 0) ext
@@ -1420,17 +1420,18 @@
           (xa-air-opt-l-sr-rpo-loop (cdr rpo) blocks valtbl tag0-m ci64-m cb1-m not-b1-m def-m fit61-m subst bm0 tmp-id nblks-m (or cfg-chg tchg) has-hcase))
         (let* ((ir (xa-air-opt-l-sr-insts insts 0 ni valtbl blocks
                      tag0-m ci64-m cb1-m not-b1-m def-m subst (if (null bm0) (list fit61-m nil nil) (list fit61-m nil nil bm0)) tmp-id nil nil))
-               ;; Walk the 11-slot result once (a constant `nth` above 3 is a runtime call).
-               (ir1 (cdr ir)) (nt0 (car ir1)) (ir2 (cdr ir1)) (nci (car ir2)) (ir3 (cdr ir2)) (ncb1 (car ir3))
-               (ir4 (cdr ir3)) (nnotb1 (car ir4)) (ir5 (cdr ir4)) (ndef (car ir5)) (ir6 (cdr ir5)) (nsubst (car ir6))
-               (ir7 (cdr ir6)) (nfit (car ir7)) (ir8 (cdr ir7)) (ntmp (car ir8)) (ir9 (cdr ir8)) (ichg (car ir9))
-               (nhcase (or has-hcase (car (cdr ir9))))
+               ;; Keep the last instruction's validated mask across the block boundary, including new substitutions.
+               (nt0 (vec-ref ir 1)) (nci (vec-ref ir 2)) (ncb1 (vec-ref ir 3)) (nnotb1 (vec-ref ir 4))
+               (ndef (vec-ref ir 5)) (nsubst (vec-ref ir 6)) (nfit (vec-ref ir 7)) (ntmp (vec-ref ir 8))
+               (ichg (vec-ref ir 9)) (nhcase (or has-hcase (vec-ref ir 10))) (tail (vec-ref ir 11))
                (sn1 (map-len nsubst))
-               (bm1 (cond ((fx= sn1 0) nil) ((and (pairp bm0) (fx= sn1 (car bm0))) bm0) (t (cons sn1 (xa-air-opt-map-bm nsubst)))))
+               (bm1 (cond ((fx= sn1 0) nil) ((and (pairp bm0) (fx= sn1 (car bm0))) bm0)
+                          ((fx> sn1 24) (cons sn1 -1)) ((and (pairp tail) (fx= sn1 (car (car tail)))) (car tail))
+                          (t (cons sn1 (xa-air-opt-map-bm nsubst)))))
                (term0 (if (fx= sn1 0) orig-term (xa-air-opt-subst-term-bm orig-term nsubst (cdr bm1))))
                (nterm (if (and (fx= (map-len nnotb1) 0) (fx= (map-len ncb1) 0)) term0 (xa-air-opt-l-sr-term term0 nnotb1 ncb1)))
                (tchg (not (eq nterm term0))) (bchg (or ichg (not (eq nterm orig-term))))
-               (nblks-m (if bchg (cons (cons b (xa-air-mk-blk b bname bparams (car ir) nterm (if tchg (xa-air-opt-l-sr-drop-disp battrs) battrs))) blks-m) blks-m)))
+               (nblks-m (if bchg (cons (cons b (xa-air-mk-blk b bname bparams (vec-ref ir 0) nterm (if tchg (xa-air-opt-l-sr-drop-disp battrs) battrs))) blks-m) blks-m)))
           (xa-air-opt-l-sr-rpo-loop (cdr rpo) blocks valtbl nt0 nci ncb1 nnotb1 ndef nfit nsubst bm1 ntmp nblks-m (or cfg-chg tchg) nhcase))))))
 ;; Instructions with fact peers renamed through `subst`, copying from the first edit. A fact may name a value defined later
 ;; than its instruction, which the in-order RPO walk has not substituted yet.

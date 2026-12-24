@@ -2776,7 +2776,7 @@
     (if chg (reverse acc) nil)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
-        ((and (fx= op 9) (not (xa-be-x64-zero-arg-trap-p (nth 1 ins))))
+        ((and (fx= op 9) (pairp (cdr xs)) (case (car (cadr xs)) ((1 2 3 95) t) (else nil)) (not (xa-be-x64-zero-arg-trap-p (nth 1 ins))))
          (let ((hit (xa-be-x64-dcsp-match-tail (cdr xs) lbl-m sp-live fwd rd-m (map) (map) 0 nil rfuel)))
            (if (not (null hit))
              (xa-be-x64-dcsp-loop (car hit) lbl-m sp-live fwd rd-m 0 (xa-append-fast (cdr hit) (cons ins acc)) t rfuel)
@@ -2921,13 +2921,13 @@
     nil
     (let ((i0 (car xs)) (i1 (cadr xs)))
       (cond
-        ((and (fx= (car i0) 14) (numberp (nth 1 i0)) (fx>= (nth 1 i0) 6) (not (fx= (nth 2 i0) 4))
+        ((and (fx= (car i1) 13) (fx= (car i0) 14) (numberp (nth 1 i0)) (fx>= (nth 1 i0) 6) (not (fx= (nth 2 i0) 4))
               (numberp (nth 3 i0)) (not (fx= (nth 3 i0) 0)) (fx>= (nth 3 i0) -128) (fx<= (nth 3 i0) 127)
-              (fx= (car i1) 13) (equal (nth 1 i1) (nth 1 i0)) (numberp (nth 2 i1)) (fx>= (nth 2 i1) 1) (fx<= (nth 2 i1) 127))
+              (equal (nth 1 i1) (nth 1 i0)) (numberp (nth 2 i1)) (fx>= (nth 2 i1) 1) (fx<= (nth 2 i1) 127))
          t)
-        ((and (pairp (cddr xs)) (or (fx= (car i0) 1) (fx= (car i0) 2))
+        ((and (fx= (car i1) 31) (pairp (cddr xs)) (or (fx= (car i0) 1) (fx= (car i0) 2))
               (numberp (nth 1 i0)) (fx>= (nth 1 i0) 1) (not (fx= (nth 2 i0) 0))
-              (fx= (car i1) 31) (equal (nth 1 i1) (nth 1 i0))
+              (equal (nth 1 i1) (nth 1 i0))
               (numberp (nth 2 i1)) (fx>= (nth 2 i1) 128) (fx<= (nth 2 i1) 255)
               (let ((i2 (car (cddr xs)))) (and (fx= (car i2) 10) (equal (nth 1 i2) (nth 1 i0)))))
          t)
@@ -2948,13 +2948,13 @@
 ;; Compact runs of `movq $7, off(%rbp)` using optional precomputed `(lbl-m no-lbl-r11 lbl-kill-m)` state `r11s`.
 (def xa-be-x64-pack-nil-runs-st (ir r11s)
   (let ((kind (xa-be-x64-nil-run2-kind ir 0 0)))
-    (if (fx= kind 0) (cons ir r11s)
-      (let* ((st1 (if (or (fx= kind 1) (not (null r11s))) r11s (xa-be-x64-build-r11-state ir)))
-             (lbl-m (if (fx= kind 1) nil (nth 0 st1)))
-             (no-lbl-r11 (if (fx= kind 1) nil (nth 1 st1)))
-             (lbl-kill-m (if (fx= kind 1) nil (nth 2 st1)))
-             (r (xa-be-x64-pack-nil-loop ir 2 0 lbl-m no-lbl-r11 lbl-kill-m nil nil)))
-        (cons (if (null r) ir r) st1)))))
+    (case kind
+      (0 (cons ir r11s))
+      (1 (cons (xa-be-x64-pack-nil-prefix ir nil) r11s))
+      (else
+       (let* ((st1 (if (null r11s) (xa-be-x64-build-r11-state ir) r11s))
+              (r (xa-be-x64-pack-nil-loop ir 2 0 (car st1) (cadr st1) (nth 2 st1) nil nil)))
+         (cons (if (null r) ir r) st1))))))
 
 ;; Select post-emit `.text`-diet mode: `'(t . sr-p)` for `-Os`, per-fn `"opt-size"`, cold `-O2` `rt_*`, and `-O1` `rt_*`;
 ;; `'rt-o2` for hot `-O2` ACR/par/alloc `rt_*`; `'(nil . sr-p)` for `-O2`; `'o1-host` for `--compiler-host` `-O0`/`-O1`;

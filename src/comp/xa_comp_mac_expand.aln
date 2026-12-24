@@ -1859,8 +1859,20 @@
          (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
       (else (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash)))))
 
+;; Only compound arguments or possible internal symbols need validation. Defer even suspect atoms
+;; until the complete spine is known proper, preserving right-to-left diagnostic order.
+(def- xa-chk-call-args (xs rem)
+  (cond
+    ((null xs) rem)
+    ((not (pairp xs)) (error "Malformed expression: improper argument list"))
+    (t
+     (let ((x (car xs)))
+       (xa-chk-call-args (cdr xs)
+         (if (or (pairp x) (and (symbolp x) (let ((s (str x))) (and (fx>= (len s) 5) (fx= (at s 0) 95)))))
+           (cons (cons x nil) rem) rem))))))
+
 ;; Explicit-stack driver checking all user forms for malformed special forms, duplicate binders, and
-;; forbidden `__xa_*` ops.
+;; forbidden `__xa_*` ops. Common calls share the proper-list path without special-form dispatch.
 (def- xa-check-internal-loop (stk allow-stash)
   (if (null stk)
     t
@@ -1873,10 +1885,22 @@
              (xa-check-internal-loop rem allow-stash))))
         ((null (pairp expr)) (xa-check-internal-loop rem allow-stash))
         (t
-         (let ((hd (car expr)))
+         (let ((hd (car expr)) (args (cdr expr)))
            (if (symbolp hd)
-             (xa-chk-internal-form hd (string-downcase (str hd)) (cdr expr) istop rem allow-stash)
-             (xa-check-internal-loop (xa-chk-push-proper-exprs expr nil rem) allow-stash))))))))
+             (case hd
+               ((if and or progn values catch-return while quote)
+                (let ((_ok (xa-chk-shape-form (str hd) args)))
+                  (xa-check-internal-loop (if (eq hd 'quote) rem (xa-chk-call-args args rem)) allow-stash)))
+               ((car cdr cadr cddr caar cdar cons list nth null not eq equal pairp symbolp str len at get has put
+                 fx+ fx- fx= fx< fx> fx<= fx>= fxand fxor + - * / = < > <= >=)
+                (xa-check-internal-loop (xa-chk-call-args args rem) allow-stash))
+               (else
+                (let* ((raw (str hd)) (n (len raw)))
+                  ;; The last special-form initial is w. Underscore names always need the full check.
+                  (if (or (fx< n 2) (fx> (at raw 0) 119) (and (fx> n 16) (not (fx= (at raw 0) 95))))
+                    (xa-check-internal-loop (xa-chk-call-args args rem) allow-stash)
+                    (xa-chk-internal-form hd (string-downcase raw) args istop rem allow-stash)))))
+             (xa-check-internal-loop (xa-chk-call-args expr rem) allow-stash))))))))
 
 ;; Preflight gate ensuring forms contain no malformed special forms, duplicate binders, or internal ops
 ;; (optionally allowing host stash ops in trusted evaluator builds).
@@ -2090,7 +2114,8 @@
        (if (not (pairp e))
          (let ((lw (cond ((f64p e) 2) ((and (symbolp e) (not (null e)) (not (eq e t))) 0) (t 1))))
            (xa-fev-fn-bnds-ok-p r (fx- rem lw) fns))
-         (let ((hd (car e)))
+         ;; Resolved helper calls carry a singleton head; retain the original frame cost for its spelling.
+         (let ((hd (if (pairp (car e)) (car (car e)) (car e))))
            (cond
              ((eq hd 'quote)
               (let ((qd (nth 1 e)))

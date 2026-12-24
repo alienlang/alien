@@ -1068,7 +1068,9 @@
 
 ;; True for `(l.load (type i64) v (i 6))` reading the length word of an `h.const` string with a recorded length.
 (def- xa-air-opt-kb-const-len-load-p (args valtbl blocks)
-  (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (equal (nth 2 args) '(imm-i 6))
+  (and (pairp args) (pairp (cdr args)) (pairp (cddr args))
+       (let ((off (car (cddr args))))
+         (and (pairp off) (eq (car off) 'imm-i) (pairp (cdr off)) (equal (cadr off) 6) (null (cddr off))))
        (let ((d (xa-air-opt-kb-def-of (nth 1 args) valtbl blocks)))
          (and (pairp d) (equal (car d) "h.const")
               (not (null (xa-air-opt-kb-attr-int (xa-air-inst-attrs (cdr d)) "slen")))))))
@@ -1087,12 +1089,10 @@
      (fx- i 1))
     (t (xa-air-opt-kb-near-def insts (fx- i 1) name (fx- k 1)))))
 
-;; Abstract value of operand v at insts[i] from the definitions just before it (each within three instructions of its
-;; use, at most depth deep): range ops and the `l.fix.word` / `l.val.bits` re-tags of the lowering, every other input
-;; unknown. The scan's cheap view of a value the walk computes at least as precisely.
-(def- xa-air-opt-kb-near-av ((insts vec) (i i64) v valtbl (depth i64))
-  (let* ((j (if (and (fx> depth 0) (eq (xa-air-v-op-tag v) 'var)) (xa-air-opt-kb-near-def insts i (xa-air-v-op-arg1 v) 3) -1))
-         (d (if (fx< j 0) nil (vec-ref insts j)))
+;; Abstract value of v from its already located definition j (-1 if unknown). Follow range operations
+;; and re-tags within three instructions of each use, bounded by depth.
+(def- xa-air-opt-kb-near-av ((insts vec) (j i64) v valtbl (depth i64))
+  (let* ((d (if (fx< j 0) nil (vec-ref insts j)))
          (op0 (if (null d) "" (xa-air-inst-op d)))
          (op (if (stringp op0) op0 (str op0))))
     (cond
@@ -1106,20 +1106,18 @@
 ;; av-m holding the near abstract value (xa-air-opt-kb-near-av) at insts[j] of every SSA operand among args.
 (def- xa-air-opt-kb-near-args ((insts vec) (j i64) args valtbl (depth i64) av-m)
   (cond
-    ((null args) av-m)
+    ((or (null args) (fx<= depth 0) (fx<= j 0)) av-m)
     ((eq (xa-air-v-op-tag (car args)) 'var)
-     (let ((av (xa-air-opt-kb-near-av insts j (car args) valtbl depth)))
-       (xa-air-opt-kb-near-args insts j (cdr args) valtbl depth
-         (if (null av) av-m (put av-m (xa-air-v-op-arg1 (car args)) av)))))
+     (let* ((name (xa-air-v-op-arg1 (car args))) (k (xa-air-opt-kb-near-def insts j name 3))
+            (av (if (fx< k 0) nil (xa-air-opt-kb-near-av insts k (car args) valtbl depth))))
+       (xa-air-opt-kb-near-args insts j (cdr args) valtbl depth (if (null av) av-m (put av-m name av)))))
     (t (xa-air-opt-kb-near-args insts j (cdr args) valtbl depth av-m))))
 
-;; Returns mask `1..7` when operand `v` of `insts[i]` is a tag extraction `(l.and w (i m))` computed just before it, else -1.
-(def- xa-air-opt-kb-tag-test-p ((insts vec) (i i64) v) -> i64
-  (let* ((d (xa-air-opt-kb-near-ins insts i v))
-         (args (if (null d) nil (xa-air-inst-args (cdr d))))
-         (b (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
-         (m (if (and (pairp d) (equal (xa-air-bsw-op (cdr d)) "l.and") (eq (xa-air-v-op-tag b) 'imm-i))
-              (xa-air-v-op-arg1 b) -1)))
+;; Return mask 1..7 when the nearby definition extracts tag bits; otherwise -1.
+(def- xa-air-opt-kb-tag-test-p (d) -> i64
+  (let* ((args (if (equal (xa-air-bsw-op d) "l.and") (xa-air-inst-args d) nil))
+         (b (if (and (pairp args) (pairp (cdr args))) (cadr args) nil))
+         (m (if (and (pairp b) (eq (car b) 'imm-i)) (cadr b) -1)))
     (if (and (numberp m) (not (f64p m)) (> m 0) (<= m 7)) m -1)))
 
 ;; Single-step abstract value of defining instruction pair `d = (op . ins)` (from `xa-air-opt-kb-def-of`).
@@ -1142,16 +1140,11 @@
                 (v (cond (imm-b a) ((and (pairp a) (eq (car a) 'imm-i)) b) (t nil))))
            (and (not (null v))
                 (let* ((imm-op (if imm-b b a)) (iv (cadr imm-op)) (is-eq (or (equal opstr "l.eq") (equal opstr "l.ne")))
-                       (tm (if (and (fx> i 0) (pairp v) (eq (car v) 'var)
-                                    (let* ((pi (vec-ref insts (fx- i 1))) (ds (vec-ref pi 1)) (po (vec-ref pi 2)) (pas (vec-ref pi 3)))
-                                      (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) (cadr v))
-                                           (equal (if (stringp po) po (str po)) "l.and") (pairp pas) (pairp (cdr pas))
-                                           (pairp (cadr pas)) (eq (car (cadr pas)) 'imm-i)
-                                           (let ((m (cadr (cadr pas)))) (and (numberp m) (not (f64p m)) (equal m 7))))))
-                             (cadr (cadr (vec-ref (vec-ref insts (fx- i 1)) 3))) (xa-air-opt-kb-tag-test-p insts i v))))
+                       (j (if (and (pairp v) (eq (car v) 'var)) (xa-air-opt-kb-near-def insts i (cadr v) 3) -1))
+                       (tm (if (fx< j 0) -1 (xa-air-opt-kb-tag-test-p (vec-ref insts j)))))
                   (and (not (and (fx>= tm 0) is-eq (numberp iv) (not (f64p iv)) (>= iv 0) (<= iv tm) (fx= (fxand iv tm) iv)))
                        (let* ((u8k (and (equal opstr "l.ule") imm-b (or (equal iv 2040) (equal iv 255))))
-                              (av0 (if (or u8k (fx>= tm 0)) nil (xa-air-opt-kb-near-av insts i v valtbl 6)))
+                              (av0 (if (or u8k (fx>= tm 0)) nil (xa-air-opt-kb-near-av insts j v valtbl 6)))
                               (d (if (or u8k (not (null av0)) (not (and (pairp v) (eq (car v) 'var)))) nil (xa-air-opt-kb-def-of v valtbl blocks)))
                               (av (if (not (null av0)) av0 (xa-air-opt-kb-def-av-d d valtbl)))
                               (k (if (null av) nil (xa-air-opt-kb-opnd imm-op nil))))
@@ -1162,9 +1155,12 @@
 
 ;; True for the integer comparison opcodes xa-air-opt-kb-cmp decides (c2 is the opcode's third character).
 (def- xa-air-opt-kb-cmp-op-p (opstr (c2 i64))
-  (and (fx<= (len opstr) 5) (fx= (byte opstr 0) 108) (or (fx= c2 108) (fx= c2 103) (fx= c2 101) (fx= c2 110) (fx= c2 117))
-       (or (equal opstr "l.lt") (equal opstr "l.le") (equal opstr "l.gt") (equal opstr "l.ge") (equal opstr "l.eq")
-           (equal opstr "l.ne") (equal opstr "l.ult") (equal opstr "l.ule") (equal opstr "l.ugt") (equal opstr "l.uge"))))
+  (case c2
+    (108 (or (equal opstr "l.lt") (equal opstr "l.le")))
+    (103 (or (equal opstr "l.gt") (equal opstr "l.ge")))
+    (101 (equal opstr "l.eq")) (110 (equal opstr "l.ne"))
+    (117 (or (equal opstr "l.ult") (equal opstr "l.ule") (equal opstr "l.ugt") (equal opstr "l.uge")))
+    (else nil)))
 ;; Scan of insts[i..n) accumulating flag bits: 1=analysis trigger (const str len load, link chain, mul, decided cmp), 2=h.case/h.catch.enter.
 (def- xa-air-opt-kb-scan-insts ((insts vec) (i i64) (n i64) valtbl blocks (flags i64)) -> i64
   (if (or (fx>= i n) (fx= flags 3)) flags

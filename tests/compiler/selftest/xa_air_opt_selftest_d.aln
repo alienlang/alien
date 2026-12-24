@@ -17,6 +17,20 @@
              (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
         (xa-air-print-mod m1)))))
 
+;; Parse AIR-L `txt` and run one Wave 11 Big-O guard mode (`licm`, `core`, `licm-fast`, `core-fast`).
+(def xa-air-opt-w11-bigo-text ((mode str) (txt str)) -> str
+  (cond
+    ((equal mode "licm") (xa-air-st-vmap-text txt xa-air-opt-licm-fn))
+    ((equal mode "core") (xa-air-st-vmap-text txt xa-air-opt-l-fn-core))
+    (t
+     (let ((pr (xa-air-parse-str txt)))
+       (if (null (car pr)) (error (cdr pr))
+         (let ((fn (car (xa-air-mod-funcs (cdr pr)))))
+           (cond
+             ((equal mode "licm-fast") (str (vec-len (xa-air-fn-blocks (xa-air-opt-licm-fn fn)))))
+             ((equal mode "core-fast") (str (vec-len (xa-air-fn-blocks (xa-air-opt-l-fn-core fn)))))
+             (t (error (cat "unknown mode: " mode))))))))))
+
 ;; True when every `tag0` attr key on instructions in `iv[i..n)` is a string (never a symbol).
 (def- xa-air-r12fs-tag0-str-iv ((iv vec) (i i64) (n i64)) -> bool
   (if (fx>= i n) t

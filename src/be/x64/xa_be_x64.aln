@@ -1654,14 +1654,13 @@
                           'fp
                           'any)))
               (xa-be-x64-mir-add-uses-nofixed (cdr raw-args) vmap vrep-m (cons (vec 'use vid con) acc)))))))))
-;; Detect whether any vreg in the function has FP or SIMD representation so integer-only functions skip vrep-m lookups.
-(def- xa-be-x64-vregs-has-fp-p (vregs i n)
-  (if (fx>= i n)
-    nil
-    (let ((rep (xa-air-ra-vreg-rep (vec-ref vregs i))))
-      (if (or (equal rep "f64") (equal rep "f32") (equal rep "simd"))
-        t
-        (xa-be-x64-vregs-has-fp-p vregs (fx+ i 1) n)))))
+;; Inspect normalized reps directly; only f* and s* can require the FP/SIMD constraint walk.
+(def- xa-be-x64-vregs-has-fp-p ((reps vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let ((rep (vec-ref reps i)))
+      (if (and (stringp rep) (fx> (len rep) 0)
+               (case (byte rep 0) (102 (or (equal rep "f64") (equal rep "f32"))) (115 (equal rep "simd")) (else nil)))
+        t (xa-be-x64-vregs-has-fp-p reps (fx+ i 1) n)))))
 ;; Translate AIR operand uses into MIR RA use constraints (SysV call/ret regs, rax for div/mulh/cas,
 ;; rcx for shifts, rdi/rsi/rdx for memcpy, Linux syscall regs), relaxing duplicate fixed uses of one vreg.
 (def- xa-be-x64-mir-add-uses-raw (raw-args raw-idx vmap vrep-m ucfg gidx fidx fixed-seen acc)
@@ -1821,7 +1820,7 @@
 (def xa-be-x64-nogc-has-p (s nm) -> bool
   (if (pairp s) (or (has (car s) nm) (has (cdr s) nm)) (has s nm)))
 ;; Lower an instruction using the opcode already decoded by the MIR block walk.
-(def- xa-be-x64-mir-inst-op (ins opstr c0 vmap vrep-m target all-caller-clobs nogc-fns bmi2-p call-ucfg)
+(def- xa-be-x64-mir-inst-op (ins opstr c0 c2 vmap vrep-m target all-caller-clobs nogc-fns bmi2-p call-ucfg)
   (let* ((isv (vecp ins))
          (raw-args (if isv (vec-ref ins 3) (nth 3 ins)))
          (dsts (if isv (vec-ref ins 1) (nth 1 ins)))
@@ -1831,23 +1830,24 @@
                 nil)))
     (cond
       ((fx= c0 108) ;; 'l': low-level ops (85%+ of all AIR-L instructions!)
-       (let* ((c2 (if (fx> (len opstr) 2) (byte opstr 2) 0))
-              (alloc-p (and (fx= c2 97) (or (equal opstr "l.alloc") (equal opstr "l.alloc.fill"))))
-              (dir-p (and alloc-p (equal opstr "l.alloc")
+       (let* ((plain-alloc (and (fx= c2 97) (equal opstr "l.alloc")))
+              (alloc-p (or plain-alloc (and (fx= c2 97) (equal opstr "l.alloc.fill"))))
+              (dir-p (and plain-alloc
                           (xa-be-x64-attr-flag-p (if isv (vec-ref ins 6) (xa-air-inst-attrs ins)) "alloc-direct")))
               ;; Plain l.alloc is a cold safepoint (flag 256): its bump fast path clobbers only rax/rcx (r11 is
               ;; reserved) and its out-of-line rt_alloc slow path saves the live caller-saved registers (RA save plan).
               ;; `-Os` non-loop `"alloc-direct"` l.alloc calls `rt_alloc` directly as a standard GC safepoint (flag 1).
-              (cold-alloc-p (and alloc-p (equal opstr "l.alloc") (not dir-p)))
+              (cold-alloc-p (and plain-alloc (not dir-p)))
               (flags (cond (cold-alloc-p 257) (alloc-p 1) (t 0)))
-              (con0 (xa-be-x64-mir-l-constraints opstr c2))
+              (plain (case c2 ((108 101 110 103 116) t) (else nil)))
+              (con0 (if plain 0 (xa-be-x64-mir-l-constraints opstr c2)))
               (con (if (and (fx= con0 10) bmi2-p (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "bmi2")
                             (pairp (cdr raw-args)) (eq (xa-air-v-op-tag (cadr raw-args)) 'var)
                             (pairp dsts) (xa-be-x64-w64-p (str (xa-air-v-param-type (car dsts)))))
                      8 con0))
               (ukind (fxand con 7))
-              (clobbers (if dir-p all-caller-clobs
-                          (xa-be-x64-mir-l-clobbers-con opstr c2 con raw-args all-caller-clobs)))
+              (clobbers (cond ((or plain (fx= con 8)) nil) (dir-p all-caller-clobs)
+                              (t (xa-be-x64-mir-l-clobbers-con opstr c2 con raw-args all-caller-clobs))))
               (uses (if (fx= ukind 0)
                       (if (null vrep-m)
                         (xa-be-x64-mir-add-uses-nofixed-int raw-args vmap nil)
@@ -2014,12 +2014,12 @@
         (xa-be-x64-mir-insts-rev
           insts (fx+ i 2) n vmap vrep-m target all-caller-clobs nogc-fns
           (cons (cdr mm) (cons (car mm) acc)) fmask clo-rev call-ucfg)
-        (let* ((mi0 (xa-be-x64-mir-inst-op ins op c0 vmap vrep-m target all-caller-clobs nogc-fns
+        (let* ((mi0 (xa-be-x64-mir-inst-op ins op c0 c2 vmap vrep-m target all-caller-clobs nogc-fns
                       (not (fx= (fxand fmask 16384) 0)) call-ucfg))
-               (mi (xa-be-x64-mir-tag-pa-fpx c0 op ins fmask
-                     (cond ((fx= (fxand fmask 13312) 1024) (xa-be-x64-mir-cold-call op mi0 nil))
-                           ((fx= (fxand fmask 13312) 9216) (xa-be-x64-mir-cold-call op mi0 t))
-                           (t mi0))))
+               (mi1 (if (not (fx= c0 99)) mi0
+                      (case (fxand fmask 13312) (1024 (xa-be-x64-mir-cold-call op mi0 nil))
+                            (9216 (xa-be-x64-mir-cold-call op mi0 t)) (else mi0))))
+               (mi (if (fx= (fxand fmask 491520) 0) mi1 (xa-be-x64-mir-tag-pa-fpx c0 op ins fmask mi1)))
                (extra (cond
                         ((and (fx= c0 104) (fx= ol 6) (equal op "h.case")) 512)
                         ((and (fx= c0 99) (fx= (fxand fmask 3072) 0)
@@ -2103,17 +2103,23 @@
            (tm-op0 (xa-air-term-op tm))
            (tm-op (if (stringp tm-op0) tm-op0 (str tm-op0)))
            (tm-args (xa-air-term-args tm))
-           (tcall-p (xa-air-v-tailcall-op-p tm-op))
-           (clo-tcall-p (equal tm-op "tailcall.clo"))
-           (ret-p (equal tm-op "ret"))
-           (cret-p (equal tm-op "h.catch-ret"))
-           (user-trap-p (and (equal tm-op "trap") (pairp tm-args)
+           (tl (len tm-op))
+           (tcall-p (and (fx>= tl 8) (xa-air-v-tailcall-op-p tm-op)))
+           (clo-tcall-p (and tcall-p (equal tm-op "tailcall.clo")))
+           (ret-p (and (fx= tl 3) (equal tm-op "ret")))
+           (cret-p (and (fx= tl 11) (equal tm-op "h.catch-ret")))
+           (user-trap-p (and (fx= tl 4) (equal tm-op "trap") (pairp tm-args)
                              (equal (str (xa-air-v-op-arg1 (car tm-args))) "user")))
-           (var-trt-p (and (equal tm-op "tailcall.rt") (pairp tm-args)
+           (var-trt-p (and tcall-p (equal tm-op "tailcall.rt") (pairp tm-args)
                            (xa-be-x64-rt-variadic-p (xa-air-v-callee-name tm-args))))
            (tm-fixed-call-p (and (or ret-p tcall-p) (not clo-tcall-p) (not var-trt-p)))
            (tm-uses
              (cond
+               ((null tm-args) nil)
+               ((and (fx= tl 2) (equal tm-op "br") (pairp (cdr tm-args)) (pairp (cddr tm-args)) (null (cdr (cddr tm-args)))
+                     (eq (xa-air-v-op-tag (cadr tm-args)) 'blk-ref) (eq (xa-air-v-op-tag (car (cddr tm-args))) 'blk-ref)
+                     (null vrep-m))
+                (let ((u (xa-be-x64-mir-use-any (car tm-args) vmap))) (if u (list u) nil)))
                (tm-fixed-call-p
                 (let* ((tlay (xa-air-int-term-layout tm tm-op fn-lay target))
                        (tm-ucfg (if (null tlay) (if ret-p ret-ucfg call-ucfg) (xa-be-x64-mir-call-use-cfg target ret-p tlay))))
@@ -2125,16 +2131,23 @@
            (retaining-call-p (or clo-tcall-p var-trt-p))
            (tm-flags (fxor (if retaining-call-p 2 0) (if (or retaining-call-p cret-p user-trap-p) 1 0)))
            (tm-minst (xa-air-ra-mk-minst tm-op tm-uses nil nil tm-flags))
-           (minsts (reverse (cons tm-minst minsts-rev)))
+           ;; Short blocks go straight to the block vector, without a forward list or a second length walk.
+           (minsts (case ni
+                     (0 (vec tm-minst))
+                     (1 (vec (car minsts-rev) tm-minst))
+                     (2 (vec (cadr minsts-rev) (car minsts-rev) tm-minst))
+                     (3 (vec (car (cddr minsts-rev)) (cadr minsts-rev) (car minsts-rev) tm-minst))
+                     (4 (vec (cadr (cddr minsts-rev)) (car (cddr minsts-rev)) (cadr minsts-rev) (car minsts-rev) tm-minst))
+                     (else (reverse (cons tm-minst minsts-rev)))))
            (all-fmask (fxor body-fmask tm-flags))
            (hcase-refs (if (fx= (fxand body-fmask 512) 0)
-                         (cons nil nil)
+                         nil
                          (xa-air-ra-bridge-hcase-refs-insts insts 0 ni bmap bpvids vmap nil nil)))
            (trefs (xa-air-ra-bridge-blk-refs-loop tm-args bmap bpvids vmap nil nil))
-           (abn-succs (get abn-edges-m i))
-           (norm-succs (xa-air-ra-iset-from-list (xa-append-fast (car hcase-refs) (car trefs))))
+           (abn-succs (if (null abn-edges-m) nil (get abn-edges-m i)))
+           (norm-succs (xa-air-ra-iset-from-list (if (null hcase-refs) (car trefs) (xa-append-fast (car hcase-refs) (car trefs)))))
            (succs (if (null abn-succs) norm-succs (xa-air-ra-iset-union abn-succs norm-succs)))
-           (ecs (xa-append-fast (cdr hcase-refs) (cdr trefs)))
+           (ecs (if (null hcase-refs) (cdr trefs) (xa-append-fast (cdr hcase-refs) (cdr trefs))))
            (ce-targets (if (not (fx= (fxand body-fmask 64) 0))
                          (xa-air-ra-bridge-catch-enters-insts insts 0 ni bmap nil)
                          nil))
@@ -2164,14 +2177,15 @@
          (bmap (if (and (mapp bi0) (fx= (map-len bi0) nblks)) bi0 (xa-air-ra-bridge-blk-map-loop blocks 0 nblks (map))))
          (bpvids (xa-air-ra-bridge-blk-param-vids-loop blocks 0 nblks vmap nil))
          (all-caller-clobs (xa-air-ra-tgt-all-caller target))
-         (abn-edges-m (if (or (fx= nblks 0) (not (xa-air-ra-blocks-have-handler-p blocks 0 nblks)))
-                        (map)
+         (cold-ok (xa-be-x64-cold-csp-ok-p blocks 0 nblks))
+         (abn-edges-m (if (or cold-ok (not (xa-air-ra-blocks-have-handler-p blocks 0 nblks)))
+                        nil
                         (xa-air-ra-bridge-catch-wl
                           (xa-air-ra-q-push 0 (cons nil nil))
                           (put (map) 0 t)
                           blocks bmap (put (map) 0 nil) (map))))
-         (mir-vrep-m (if (xa-be-x64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
-         (csp0 (cond ((not (xa-be-x64-cold-csp-ok-p blocks 0 nblks)) 4096)
+         (mir-vrep-m (if (xa-be-x64-vregs-has-fp-p vrep-m 0 (vec-len vrep-m)) vrep-m nil))
+         (csp0 (cond ((not cold-ok) 4096)
                      ((xa-air-ra-tgt-is-pinned-p target "r12") 0) (t 8192)))
          (pa-m (if (or (null mir-vrep-m) (and (mapp flm) (has flm 'xa-no-pa-fpx))) 0 (xa-be-x64-pa-fpx-mask air-fn target csp0 flm)))
          (csp-off (fxor (if (xa-be-x64-bmi2-enabled-p flm) (fxor csp0 16384) csp0) pa-m))

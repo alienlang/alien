@@ -106,8 +106,9 @@
 ;; Tail-recursively maps a unary function over a list into an accumulator, preserving order.
 (def (xa-air-map-list-loop a b) ((f (xa-air-mapper a b)) (xs (list a)) (acc (list b))) -> (list b)
   (if (null xs) (reverse acc) (xa-air-map-list-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
-;; Validates that an S-expression is nil-terminated rather than an improper dotted pair.
-(def xa-air-proper-list-p (xs) -> bool (cond ((null xs) t) ((pairp xs) (xa-air-proper-list-p (cdr xs))) (t nil)))
+;; Validates that an S-expression is nil-terminated rather than an improper dotted pair (2x unrolled).
+(def xa-air-proper-list-p (xs) -> bool
+  (if (pairp xs) (let ((x1 (cdr xs))) (if (pairp x1) (xa-air-proper-list-p (cdr x1)) (null x1))) (null xs)))
 ;; Normalizes a non-empty symbol or string into an AIR identifier string (downcasing strings).
 (def xa-air-ident-str (x)
   (cond
@@ -947,17 +948,18 @@
         (xa-air-v-dedup-ints-loop (cdr xs) seen acc)))))
 ;; Removes duplicate integer IDs from a list while preserving order.
 (def- xa-air-v-dedup-ints (xs) (xa-air-v-dedup-ints-loop xs nil nil))
-;; Register-only loop worker for normal tag keys (first byte != `(` or `'`, zero `pairp` boolean spill).
+;; Frameless loop worker for normal tag keys (first byte != `(` or `'`, zero `pairp` boolean spill): skips every string
+;; head that differs in length or first byte and leaves the rest to `xa-air-v-has-tag-hit`.
 (def- xa-air-v-has-tag-go (items (key str) (klen i64) (k0 i64)) -> bool
   (if (null items)
     nil
     (let* ((it (car items)) (h (if (pairp it) (car it) it)))
-      (if (or (eq h key)
-              (if (stringp h)
-                (and (fx= (len h) klen) (or (fx= klen 0) (fx= (byte h 0) k0)) (equal h key))
-                (equal (str h) key)))
-        t
-        (xa-air-v-has-tag-go (cdr items) key klen k0)))))
+      (if (and (stringp h) (or (not (fx= (len h) klen)) (and (fx> klen 0) (not (fx= (byte h 0) k0)))))
+        (xa-air-v-has-tag-go (cdr items) key klen k0)
+        (xa-air-v-has-tag-hit items h key klen k0)))))
+;; Exact comparison of head `h` of `(car items)` for `xa-air-v-has-tag-go`, resuming the scan on a mismatch.
+(def- xa-air-v-has-tag-hit (items h (key str) (klen i64) (k0 i64)) -> bool
+  (if (or (eq h key) (equal (if (stringp h) h (str h)) key)) t (xa-air-v-has-tag-go (cdr items) key klen k0)))
 ;; Cold worker for tag keys starting with `(` or `'` that may also match whole formatted pair entries.
 (def- xa-air-v-has-tag-paren (items (key str) (klen i64) (k0 i64)) -> bool
   (if (null items)

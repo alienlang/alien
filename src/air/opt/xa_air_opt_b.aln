@@ -225,16 +225,74 @@
         (if (and (not (eq wl0 twl)) (not (null next-edits))) 'retry
           (xa-air-opt-dce-mark-wl wl0 bits live next-insts (fx- (vec-len next-insts) 1) nil nil nbctx))))))
 
-;; Start the reverse SSA sweep with a 512/1024-word zero-GC `!i64-vec` bitset (0 words under Stage-0 -> pure `!map`),
-;; falling back to exact use-count DCE if a fact peer appears after an earlier deletion (forward reference).
+;; A small CFG rarely needs a 16K-slot set. Keep the first live string per bucket and spill collisions
+;; without eviction, so an empty bucket proves absence. Non-strings always use the exact spill map.
+;; `wl` holds pending operands or a boxed multi-destination tail. `same` means no suffix has been copied yet.
+(def- xa-air-opt-dce-small ((iv vec) (i i64) wl (tab !vec) (spill !map) acc (ctx vec))
+  (cond
+    ((pairp wl)
+     (let* ((op (car wl)) (rest (cdr wl)) (tag (if (pairp op) (car op) nil)))
+       (cond
+         ((eq tag 'var)
+          (let* ((nm (cadr op)) (n (if (stringp nm) (len nm) 0)))
+            (if (fx< n 2) (xa-air-opt-dce-small iv i rest tab (put spill nm 1) acc ctx)
+              (let* ((h (fx+ (byte nm (fx- n 1)) (fx* 10 (byte nm (fx- n 2)))))
+                     (mix (if (fx< n 4) h (fx+ h (fx* 100 (byte nm (fx- n 3))))))
+                     (k (fxand mix (fx- (vec-len tab) 1))) (old (vec-ref tab k)))
+                (cond ((null old) (xa-air-opt-dce-small iv i rest (vec-set tab k nm) spill acc ctx))
+                      ((or (eq old nm) (equal old nm)) (xa-air-opt-dce-small iv i rest tab spill acc ctx))
+                      (t (xa-air-opt-dce-small iv i rest tab (put spill nm 1) acc ctx)))))))
+         ((or (eq tag 'blk-ref) (and (eq tag 'sw-arm) (pairp (nth 2 op)) (eq (car (nth 2 op)) 'blk-ref)))
+          (let ((args (nth 2 (if (eq tag 'blk-ref) op (nth 2 op)))))
+            (xa-air-opt-dce-small iv i (cond ((null rest) args) ((null args) rest) (t (xa-rev-prepend args rest))) tab spill acc ctx)))
+         ((eq tag 'imm-fact)
+          (let ((pwl (xa-air-opt-fact-peers-wl (cadr op) rest)))
+            (if (and (not (eq pwl rest)) (or (not (eq acc 'same)) (not (null (vec-ref ctx 2))))) 'retry
+              (xa-air-opt-dce-small iv i pwl tab spill acc ctx))))
+         (t (xa-air-opt-dce-small iv i rest tab spill acc ctx)))))
+    ((fx>= i 0)
+     (let* ((ins (vec-ref iv i)) (ds (if (vecp wl) (vec-ref wl 0) (vec-ref ins 1)))
+            (unused (and (pairp ds)
+                       (let* ((nm (car (car ds))) (n (if (stringp nm) (len nm) 0)))
+                         (if (fx< n 2) (not (has spill nm))
+                           (let* ((h (fx+ (byte nm (fx- n 1)) (fx* 10 (byte nm (fx- n 2)))))
+                                  (mix (if (fx< n 4) h (fx+ h (fx* 100 (byte nm (fx- n 3))))))
+                                  (old (vec-ref tab (fxand mix (fx- (vec-len tab) 1)))))
+                             (or (null old) (and (not (eq old nm)) (not (equal nm old)) (not (has spill nm))))))))))
+       (cond
+         ((and unused (pairp (cdr ds))) (xa-air-opt-dce-small iv i (vec (cdr ds)) tab spill acc ctx))
+         ((and unused (xa-air-opt-dce-dead-effects-p ins (not (vecp wl))))
+          (xa-air-opt-dce-small iv (fx- i 1) nil tab spill
+            (if (eq acc 'same) (xa-air-opt-dce-copy-suffix iv (fx+ i 1) (fx- (vec-len iv) 1) nil) acc) ctx))
+         (t (let* ((dsts0 (vec-ref ins 1)) (args (vec-ref ins 3)) (fs (vec-ref ins 4))
+                   (p0 (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) nil (xa-air-opt-dce-facts-wl fs nil)))
+                   (peers (if (or (null dsts0) (and (null (cdr dsts0)) (null (cddr (car dsts0))))) p0 (xa-air-opt-dce-pfacts-wl dsts0 p0))))
+              (if (and (not (null peers)) (or (not (eq acc 'same)) (not (null (vec-ref ctx 2))))) 'retry
+                (xa-air-opt-dce-small iv (fx- i 1) (if (null peers) args (xa-rev-prepend peers args)) tab spill
+                  (if (eq acc 'same) acc (cons ins acc)) ctx)))))))
+    (t
+     (let* ((blocks (vec-ref ctx 0)) (todo (vec-ref ctx 1)) (edits (vec-ref ctx 2)) (b (vec-ref ctx 3))
+            (next (if (eq acc 'same) edits
+                    (let ((blk (vec-ref blocks b)))
+                      (cons (cons b (xa-air-mk-blk (vec-ref blk 1) (vec-ref blk 2) (vec-ref blk 3)
+                                      (xa-air-list-to-vec acc) (vec-ref blk 5) (vec-ref blk 6))) edits)))))
+       (if (null todo) (if (null next) (cons blocks nil) (cons (xa-air-opt-apply-edits-list blocks next) t))
+         (let* ((j (car todo)) (blk (vec-ref blocks j)) (ps (vec-ref blk 3)) (is (vec-ref blk 4))
+                (term (vec-ref blk 5)) (args (if (null term) nil (vec-ref term 2)))
+                (wl0 (if (null ps) args (xa-air-opt-dce-pfacts-wl ps args))))
+           (if (and (not (eq wl0 args)) (not (null next))) 'retry
+             (xa-air-opt-dce-small is (fx- (vec-len is) 1) wl0
+               tab spill 'same (vec blocks (cdr todo) next j)))))))))
+
+;; Use the compact name table for small native CFGs, the full bitset for large ones and only the map in Stage 0;
+;; fall back to exact use-count DCE if a fact peer appears after an earlier deletion (forward reference).
 (def- xa-air-opt-dce-live-blks (rev-rpo (blocks vec))
-  (let* ((nw
-          (cond
-            ((xa-stage0-p) 0)
-            ((and (fx<= (vec-len blocks) 8) (xa-dense-alloc-ok-p 512)) 512)
-            ((xa-dense-alloc-ok-p 1024) 1024)
-            (t 0)))
-         (r (xa-air-opt-dce-blk-done (i64-vec-make nw 0) (map) nil nil (vec blocks rev-rpo nil -1))))
+  (let* ((nb (vec-len blocks))
+         (size (cond ((fx<= nb 2) 32) ((fx<= nb 8) 64) ((fx<= nb 16) 128) ((fx<= nb 32) 256) ((fx<= nb 64) 512) (t 1024)))
+         (ctx (vec blocks rev-rpo nil -1))
+         (r (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p size) (fx<= nb 144))
+              (xa-air-opt-dce-small (vec) -1 nil (vec-make size nil) (map) 'same ctx)
+              (xa-air-opt-dce-blk-done (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p 1024)) (i64-vec-make 1024 0) (i64-vec-make 0 0)) (map) nil nil ctx))))
     (if (pairp r) r (xa-air-opt-dce-rpo-loop blocks rev-rpo 1 nil))))
 ;; DCE after unreachable pruning. Keep use-count semantics on exceptional CFGs, or if no full RPO is available.
 (def xa-air-opt-dce-after-prune (pr exceptional)
@@ -1608,8 +1666,18 @@
              (cond ((null succs) pv) ((null (cdr succs)) (let ((s0 (car succs))) (vec-set pv s0 (cons b (vec-ref pv s0)))))
                    (t (xa-air-opt-add-preds-v b succs pv))))))))))
 
-;; Iterative postorder DFS with dense visitation marks: `edges` accepts bare `i64` (zero-alloc single unseen succ),
-;; `(cons b1 b2)` (1-cons two unseen succs), or list, fast-pathing `jump`/`br`/no-succ terminators inline against `seen`.
+;; Compact reachable blocks, building both index tables in the same pass. The input rank table
+;; covers precisely these blocks and contains entry 0. Output positions follow original ID order.
+(def xa-air-opt-prune-dense ((blocks vec) (b i64) (nb i64) rn (pos i64) (out !vec) (bi !map) (ids !i64-vec))
+  (cond
+    ((fx>= b nb) (list out bi ids))
+    ((fx< (i64-vec-ref rn b) 0) (xa-air-opt-prune-dense blocks (fx+ b 1) nb rn pos out bi ids))
+    (t (let* ((blk (vec-ref blocks b)) (name (vec-ref blk 2))
+              (next (if (fx= pos b) blk (xa-air-mk-blk pos name (vec-ref blk 3) (vec-ref blk 4) (vec-ref blk 5) (vec-ref blk 6)))))
+         (xa-air-opt-prune-dense blocks (fx+ b 1) nb rn (fx+ pos 1)
+           (vec-set out pos next) (put bi name pos) (i64-vec-set ids b pos))))))
+
+;; Iterative DFS for precomputed successor tables, exceptional edges and Stage 0.
 (def xa-air-opt-rpo-dfs-dense (b edges parents (seen !i64-vec) post blocks blkidx scan-insts-p succs)
   (if (null edges)
     (let ((next (cons b post)))
@@ -1622,36 +1690,49 @@
       (if (not (fx= (i64-vec-ref seen s) 0))
         (xa-air-opt-rpo-dfs-dense b more parents seen post blocks blkidx scan-insts-p succs)
         (let* (((seen1 !i64-vec) (i64-vec-set seen s 1))
-               (ss (if (and (null succs) (not scan-insts-p))
-                     (let* ((blk (vec-ref blocks s)) (term (vec-ref blk 5)))
-                       (if (not (vecp term))
-                         (if (null term) nil (xa-air-opt-blk-succs-opt blk blkidx nil))
-                         (let ((op (vec-ref term 1)) (as (vec-ref term 2)))
-                           (if (not (and (stringp op) (fx> (len op) 0)))
-                             (let ((fast (xa-air-opt-term-succs-fast term blkidx)))
-                               (if (not (eq fast 'slow)) fast (xa-air-opt-blk-succs-opt blk blkidx nil)))
-                             (let ((ol (len op)))
-                               (case (byte op 0)
-                                 (106 (if (and (fx= ol 4) (equal op "jump") (pairp as) (null (cdr as)) (pairp (car as)) (eq (car (car as)) 'blk-ref))
-                                        (let ((b1 (get blkidx (cadr (car as)))))
-                                          (if (and (not (null b1)) (fx= (i64-vec-ref seen1 b1) 0)) b1 nil))
-                                        (xa-air-opt-blk-succs-opt blk blkidx nil)))
-                                 (98 (if (and (fx= ol 2) (fx= (byte op 1) 114) (pairp as) (pairp (cdr as)) (pairp (cddr as)) (null (cdr (cddr as)))
-                                              (pairp (cadr as)) (eq (car (cadr as)) 'blk-ref) (pairp (car (cddr as))) (eq (car (car (cddr as))) 'blk-ref))
-                                       (let* ((b1 (get blkidx (cadr (cadr as)))) (b2 (get blkidx (cadr (car (cddr as)))))
-                                              (u1 (and (not (null b1)) (fx= (i64-vec-ref seen1 b1) 0)))
-                                              (u2 (and (not (null b2)) (not (and u1 (fx= b1 b2))) (fx= (i64-vec-ref seen1 b2) 0))))
-                                         (cond ((and u1 u2) (cons b1 b2)) (u1 b1) (u2 b2) (t nil)))
-                                       (xa-air-opt-blk-succs-opt blk blkidx nil)))
-                                 (114 (if (and (fx= ol 3) (fx= (byte op 1) 101) (fx= (byte op 2) 116)) nil (xa-air-opt-blk-succs-opt blk blkidx nil)))
-                                 (116 (if (or (and (fx= ol 4) (equal op "trap")) (and (fx>= ol 8) (string-eq-at op 0 "tailcall"))) nil (xa-air-opt-blk-succs-opt blk blkidx nil)))
-                                 (117 (if (and (fx= ol 11) (equal op "unreachable")) nil (xa-air-opt-blk-succs-opt blk blkidx nil)))
-                                 (else (xa-air-opt-blk-succs-opt blk blkidx nil))))))))
-                     (xa-air-opt-succs-at succs s blocks blkidx scan-insts-p))))
+               (ss (xa-air-opt-succs-at succs s blocks blkidx scan-insts-p)))
           (if (null ss)
             (xa-air-opt-rpo-dfs-dense b more parents seen1 (cons s post) blocks blkidx scan-insts-p succs)
             (xa-air-opt-rpo-dfs-dense s ss (cons (if (null more) b (cons b more)) parents)
               seen1 post blocks blkidx scan-insts-p succs)))))))
+
+;; Thread DFS parents through the rank buffer: -1 means unseen, low 15 bits are the parent (32767 at
+;; entry), high bits the pending sibling plus one (32767 for a spilled successor list). Visit in edge
+;; order, checking seen on descent so a sibling reached through the first arm is never revisited.
+(def xa-air-opt-rpo-thread ((b i64) (link i64) (seen !i64-vec) post (blocks vec) blkidx spill)
+  (cond
+    ((fx< b 0)
+     (cond
+       ((fx= link 32767) (cons post (xa-air-opt-rn-fill post 0 seen)))
+       ((fx< link 32767)
+        (xa-air-opt-rpo-thread -1 (i64-vec-ref seen link) seen (cons link post) blocks blkidx spill))
+       (t (let ((p (fxand link 32767)) (other (fxshr link 15)))
+            (if (fx= other 32767)
+              (let ((xs (car spill)))
+                (if (null (cdr xs)) (xa-air-opt-rpo-thread (car xs) p seen post blocks blkidx (cdr spill))
+                  (xa-air-opt-rpo-thread (car xs) link seen post blocks blkidx (cons (cdr xs) (cdr spill)))))
+              (xa-air-opt-rpo-thread (fx- other 1) p seen post blocks blkidx spill))))))
+    ((fx>= (i64-vec-ref seen b) 0) (xa-air-opt-rpo-thread -1 link seen post blocks blkidx spill))
+    (t
+     (let* (((marked !i64-vec) (i64-vec-set seen b link)) (blk (vec-ref blocks b)) (term (vec-ref blk 5))
+            (op (if (vecp term) (vec-ref term 1) nil)) (n (if (stringp op) (len op) 0))
+            (args (if (fx> n 0) (vec-ref term 2) nil)))
+       (cond
+         ((and (fx= n 2) (fx= (byte op 0) 98) (fx= (byte op 1) 114)
+               (pairp args) (pairp (cdr args)) (pairp (cddr args)) (null (cdr (cddr args)))
+               (pairp (cadr args)) (eq (car (cadr args)) 'blk-ref) (pairp (car (cddr args))) (eq (car (car (cddr args))) 'blk-ref))
+          (let ((x (get blkidx (cadr (cadr args)))) (y (get blkidx (cadr (car (cddr args))))))
+            (cond ((null x) (xa-air-opt-rpo-thread (if (null y) -1 y) b marked post blocks blkidx spill))
+                  ((null y) (xa-air-opt-rpo-thread x b marked post blocks blkidx spill))
+                  (t (xa-air-opt-rpo-thread x (fxor b (fxshl (fx+ y 1) 15)) marked post blocks blkidx spill)))))
+         ((and (fx= n 4) (equal op "jump") (pairp args) (null (cdr args)) (pairp (car args)) (eq (car (car args)) 'blk-ref))
+          (let ((x (get blkidx (cadr (car args))))) (xa-air-opt-rpo-thread (if (null x) -1 x) b marked post blocks blkidx spill)))
+         ((or (null term) (and (fx= n 3) (equal op "ret")) (and (fx>= n 8) (string-eq-at op 0 "tailcall")))
+          (xa-air-opt-rpo-thread -1 link marked (cons b post) blocks blkidx spill))
+         (t (let ((ss (xa-air-opt-blk-succs-opt blk blkidx nil)))
+              (cond ((null ss) (xa-air-opt-rpo-thread -1 link marked (cons b post) blocks blkidx spill))
+                    ((null (cdr ss)) (xa-air-opt-rpo-thread (car ss) b marked post blocks blkidx spill))
+                    (t (xa-air-opt-rpo-thread (car ss) (fxor b (fxshl 32767 15)) marked post blocks blkidx (cons (cdr ss) spill)))))))))))
 
 ;; Rewrite dominated `(l.sar (l.add x 8*c) 3)` -> `(l.add xu c)` when `0 <= xu = x >> 3 <= len - W` dominates.
 (def xa-air-dsb-sar-rew (ins def-m span-m)

@@ -1321,6 +1321,77 @@
 ;; True when explicit `--compiler-host` build mode is enabled on `mod` (`cflags` slot 14, default nil).
 (def xa-cmod-compiler-host-p (mod) (not (null (xa-nth-safe 14 (xa-cmod-cflags mod)))))
 
+;; Concentrate the host's clone budget on the shared AIR passes and native instruction selection.
+;; Keep this a coarse subsystem hint: no source program or individual helper names participate.
+(def- xa-air-m4b-host-core-p (name)
+  (or (string-eq-at name 0 "xa-air-opt-") (string-eq-at name 0 "xa-air-ipa-")
+      (string-eq-at name 0 "xa-air-ra-") (string-eq-at name 0 "xa-air-v-")
+      (string-eq-at name 0 "xa-air-h2l-") (string-eq-at name 0 "xa-air-l-")
+      (string-eq-at name 0 "xa-be-x64-") (string-eq-at name 0 "xa-air-r1-")
+      (string-eq-at name 0 "xa-air-pwf-") (string-eq-at name 0 "xa-air-uiv2-")
+      (string-eq-at name 0 "xa-air-ptw-") (string-eq-at name 0 "xa-word-")))
+
+;; Screen callee families before lowering and preserve declaration order for the AST walk.
+(def- xa-air-m4b-host-names (names acc)
+  (if (null names) (reverse acc)
+    (let ((n (car names)))
+      (xa-air-m4b-host-names (cdr names)
+        (if (or (string-eq-at n 0 "xa-air-") (string-eq-at n 0 "xa-be-x64-")
+                (string-eq-at n 0 "xa-word-") (string-eq-at n 0 "xa-sb-")) (cons n acc) acc)))))
+
+;; Keep the loop and micro tiers inside the core, spending up to 16 sites per caller instead
+;; of charging a shared chunk budget. The ordinary cold-block and splice guards still apply.
+(def- xa-air-m4b-host-leaves (fns all micro on-p acc ev)
+  (if (null fns) (xa-on-ret (reverse acc) ev on-p)
+    (let* ((fn (car fns)) (name (xa-air-fn-name fn))
+           (ro (if (xa-air-m4b-host-core-p name)
+                 (let* ((bs (xa-air-fn-blocks fn)) (cands (if (xa-air-ptw-has-loop-p bs 0 (vec-len bs)) all micro)))
+                   (xa-air-m4b-inline-air-one-on fn cands cands on-p)) (xa-on-ret fn nil on-p)))
+           (ev1 (if (and on-p (mapp (cdr ro)) (fx> (map-len (cdr ro)) 0))
+                  (xa-on-emit-spliced-ks (map-keys (cdr ro)) name (map) 'o1-ch ev) ev)))
+      (xa-air-m4b-host-leaves (cdr fns) all micro on-p (cons (xa-on-v ro on-p) acc) ev1))))
+
+;; Optional code generation and metadata helpers can use the linear peephole tier without changing RA.
+(def- xa-air-m4b-host-emit-map (fn flm)
+  (let ((nm (xa-air-fn-name fn)))
+    (if (and (not (xa-air-m4b-host-core-p nm)) (fx>= (vec-len (xa-air-fn-blocks fn)) 6)
+             (or (string-eq-at nm 0 "xa-dw") (string-eq-at nm 0 "xa-acr-") (string-eq-at nm 0 "xa-fs")
+                 (string-eq-at nm 0 "xa-be-leaf-") (string-eq-at nm 0 "xa-air-r")
+                 (string-eq-at nm 0 "xa-lvf-") (string-eq-at nm 0 "xa-lrt-") (string-eq-at nm 0 "xa-obj-")
+                 (string-eq-at nm 0 "xa-air-dsb-")))
+      (put (put flm 'xa-fast-ra-p t) 'xa-fast-peep-p t) flm)))
+
+;; Find a forward target that immediately repeats the incoming comparison with the inverse branch.
+(def- xa-air-m4b-host-repeat (xs label cmp fuel)
+  (cond
+    ((or (null xs) (fx<= fuel 0)) nil)
+    ((and (eq (caar xs) 0) (equal (cadr (car xs)) label))
+     (if (and (pairp (cdr xs)) (equal (cadr xs) cmp) (pairp (cddr xs))
+              (eq (car (nth 2 xs)) 5) (equal (cadr (nth 2 xs)) "ne")) (cdr (cddr xs)) nil))
+    (t (xa-air-m4b-host-repeat (cdr xs) label cmp (fx- fuel 1)))))
+
+;; A taken JE implies equality. A repeated register-immediate CMP would set the same flags and fall
+;; through JNE. Thread just that edge, excluding explicit short branches that constrain the layout.
+(def- xa-air-m4b-host-thread (orig xs mod fuel)
+  (cond
+    ((or (null xs) (fx<= fuel 0)) (cons orig mod))
+    ((and (eq (caar xs) 10) (pairp (cdr xs)) (eq (car (cadr xs)) 5) (equal (cadr (cadr xs)) "e"))
+     (let* ((rest (cddr xs)) (hit (xa-air-m4b-host-repeat rest (nth 2 (cadr xs)) (car xs) 48)))
+       (if (or (not (pairp hit)) (not (xa-stream-no-short-br-p orig))) (cons orig mod)
+         (let* ((lp (xa-cmod-label ".Lhit_" mod)) (pre (xa-x64-compact-tc-prefix orig (cdr xs) nil))
+                (rev (xa-x64-compact-tc-prefix rest hit (cons (list 5 "e" (car lp)) pre))))
+           (cons (xa-rev-prepend rev (cons (list 0 (car lp)) hit)) (cdr lp))))))
+    (t (xa-air-m4b-host-thread orig (cdr xs) mod (fx- fuel 1)))))
+
+;; Restore splice state only for blocks with a candidate. Other blocks share the previous result tuple.
+(def- xa-air-m4b-inline-step (blk ins caller candidates thin r out on-p)
+  (let* ((attrs (xa-air-blk-attrs blk)) (cold (xa-air-v-has-attr-p attrs "cold"))
+         (c (if on-p
+              (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) out (nth 5 r) thin (nth 6 r) cold (nth 7 r) (nth 8 r))
+              (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) out (nth 5 r) thin (nth 6 r) cold (nth 7 r)))))
+    (xa-air-m4b-inline-block ins 0 (vec-len ins) (xa-air-blk-name blk) (xa-air-blk-params blk) attrs
+      (xa-air-blk-term blk) caller candidates nil c)))
+
 ;; Return `mod` with `cflags` slot 14 (`compiler-host-p`) set when `host-p` is non-nil; default nil leaves `mod` unchanged.
 (def xa-cmod-with-compiler-host (mod host-p)
   (if (null host-p) mod (xa-cmod-set-cflags mod (xa-cflags-put14 (xa-cmod-cflags mod) 0 t nil))))

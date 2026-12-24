@@ -405,8 +405,8 @@
 ;; Same lookup as `xa-fncap-bnd-peff`, but container (`"cont"`) bindings count too: used only to decide
 ;; whether a dynamic call target is effect-tracked.
 (def- xa-fncap-bnd-peff-any (nm bnd)
-  (let ((bh (xa-avl-get nm bnd)))
-    (if (and (not (null bh)) (pairp (cdr bh)) (equal (car (cdr bh)) "eff")) (cdr bh) nil)))
+  (let ((bv (xa-sb-get-val nm bnd)))
+    (if (and (pairp bv) (equal (car bv) "eff")) bv nil)))
 
 ;; Builtins that read a callback back out of a container: the effect an effect-tracked container publishes
 ;; travels with the element, so calling that element is still an accounted dynamic call.
@@ -946,7 +946,10 @@
   (if (null xs)
     acc
     (let ((x (car xs)))
-      (xa-fncap-push-exprs bnd (if (or (pairp x) (symbolp x)) (cons (cons x bnd) acc) acc) (cdr xs)))))
+      ;; A plain local has no escaping effect. Preserve unbound symbols and tracked callbacks.
+      (xa-fncap-push-exprs bnd
+        (if (or (pairp x) (and (symbolp x) (not (eq (xa-sb-get-val (str x) bnd) t))))
+          (cons (cons x bnd) acc) acc) (cdr xs)))))
 
 ;; Sets `hasu` bit 32 when `nm` begins with `"otel-"` (covers pure `otel-enabled-p` and `otel-kv-*` in O(1);
 ;; capability-bearing OTel forms already set bit 32 via `xa-fncap-st-cap` / `xa-fncap-st-escbi`).
@@ -958,7 +961,7 @@
 ;; Sets `hasu` bit 16 on capability scan state `st` when `nm` names a function with `!unique` parameters in `fidx`.
 (def- xa-fncap-mark-uq-name (st nm (effctx vec))
   (let ((idx (vec-ref effctx 6)))
-    (if (or (null idx) (fx< (vec-len idx) 5))
+    (if (or (not (fx= (fxand (at st 10) 16) 0)) (null idx) (fx< (vec-len idx) 5))
       st
       (let ((up (vec-ref idx 4)))
         (cond
@@ -1044,10 +1047,10 @@
       ((and (fx= c0 95) (or (equal hn "__xa_par_vec") (equal hn "__xa_par_ref") (equal hn "__xa_defer_new")))
        (xa-fncap-scan-loop s1 funs st effctx))
       (t
-       (let ((bh (xa-avl-get hn bnd)))
+       (let ((bound (xa-sb-has-p hn bnd)))
          (cond
-           ((not (null bh))
-            (let ((bv (cdr bh)))
+           (bound
+            (let ((bv (get bnd hn)))
               (cond
                 ((and (pairp bv) (equal (car bv) "eff") (null (xa-nth-safe 3 bv)))
                  (let* ((_evok (xa-fncap-chk-evars-decl (nth 2 bv) (vec-ref effctx 2) (vec-ref effctx 1) (cat "calling " hn)))
@@ -1060,34 +1063,40 @@
            ((xa-extern-c-p hn stypes) (xa-fncap-scan-loop s1 funs (xa-fncap-st-cap st "ffi") effctx))
            (t
             (let ((frec (xa-sb-get-val hn funs)))
-              (if (not (null frec))
-                (if (fx= (xa-list-len args) (nth 1 frec))
-                  (let* ((st1 (xa-fncap-st-callee st hn))
-                         (idx (vec-ref effctx 6))
-                         (eps (if (not (null idx))
-                                (let ((epm (vec-ref idx 2))) (if (null epm) nil (get epm hn)))
-                                (xa-fncap-callee-eff-params hn stypes))))
-                    (if (null eps)
-                      (xa-fncap-scan-loop s1 funs st1 effctx)
-                      (let ((pr (xa-fncap-scan-eff-args hn args 0 eps abnd funs stypes (vec-ref effctx 3) st1 rem)))
-                        (xa-fncap-scan-loop (cdr pr) funs (car pr) effctx))))
-                  (xa-fncap-scan-loop s1 funs (xa-fncap-st-ind st) effctx))
-                (let* ((hk (xa-fncap-ho-kind hn))
-                       (cbt (if (or (equal hk 0) (equal hk 8) (equal hk 3)) (xa-fncap-cb-target args bnd funs stypes) nil)))
-                  (cond
-                    ((not (null cbt))
-                     (xa-fncap-scan-ho-cb (xa-bi-name hn) cbt args bnd rem funs (xa-fncap-st-cap st (xa-fncap-ho-req hk)) effctx))
-                    ((not (null hk)) (xa-fncap-scan-ho hk args bnd rem funs st effctx))
-                    (t
-                     (let* ((bn (xa-bi-name hn))
-                            (s2 (if (and (or (equal bn "null") (equal bn "not") (equal bn "functionp")) (pairp args)
-                                         (null (cdr args)) (symbolp (car args)) (xa-sb-has-p " ?has_eff_bnd" bnd)
-                                         (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))
-                                  rem
-                                  s1))
-                            (rc (xa-op-call-required-cap hn args))
-                            (st1 (if (null rc) (xa-fncap-mark-otel-name st bn) (xa-fncap-st-cap st rc))))
-                       (xa-fncap-scan-loop s2 funs st1 effctx))))))))))))))
+              (cond
+                ((not (null frec))
+                 (if (fx= (xa-list-len args) (nth 1 frec))
+                   (let* ((st1 (xa-fncap-st-callee st hn))
+                          (idx (vec-ref effctx 6))
+                          (eps (if (not (null idx))
+                                 (let ((epm (vec-ref idx 2))) (if (null epm) nil (get epm hn)))
+                                 (xa-fncap-callee-eff-params hn stypes))))
+                     (if (null eps)
+                       (xa-fncap-scan-loop s1 funs st1 effctx)
+                       (let ((pr (xa-fncap-scan-eff-args hn args 0 eps abnd funs stypes (vec-ref effctx 3) st1 rem)))
+                         (xa-fncap-scan-loop (cdr pr) funs (car pr) effctx))))
+                   (xa-fncap-scan-loop s1 funs (xa-fncap-st-ind st) effctx)))
+                ;; Both capability and higher-order tables require at least four bytes. Resolve
+                ;; all shadowing first, and keep `not` on the effect-tracked test path.
+                ((and (fx< (len hn) 4) (not (equal hn "not")))
+                 (xa-fncap-scan-loop s1 funs st effctx))
+                (t
+                 (let* ((hk (xa-fncap-ho-kind hn))
+                      (cbt (if (or (equal hk 0) (equal hk 8) (equal hk 3)) (xa-fncap-cb-target args bnd funs stypes) nil)))
+                 (cond
+                   ((not (null cbt))
+                    (xa-fncap-scan-ho-cb (xa-bi-name hn) cbt args bnd rem funs (xa-fncap-st-cap st (xa-fncap-ho-req hk)) effctx))
+                   ((not (null hk)) (xa-fncap-scan-ho hk args bnd rem funs st effctx))
+                   (t
+                    (let* ((bn (xa-bi-name hn))
+                           (s2 (if (and (or (equal bn "null") (equal bn "not") (equal bn "functionp")) (pairp args)
+                                        (null (cdr args)) (symbolp (car args)) (xa-sb-has-p " ?has_eff_bnd" bnd)
+                                        (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))
+                                 rem
+                                 s1))
+                           (rc (xa-op-call-required-cap hn args))
+                           (st1 (if (null rc) (xa-fncap-mark-otel-name st bn) (xa-fncap-st-cap st rc))))
+                      (xa-fncap-scan-loop s2 funs st1 effctx)))))))))))))))
 
 ;; Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
 (def- xa-fncap-sym-in-list-p (nm syms)
@@ -1308,12 +1317,14 @@
     (let* ((cl (car cls)) (s1 (if (pairp cl) (xa-fncap-push-seq bnd stk (cdr cl) effctx) stk)))
       (xa-fncap-push-case-ret (cdr cls) bnd s1 effctx))))
 
-;; Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches.
+;; Pushes `if` branches and the non-returning test, skipping plain locals and effect-tracked parameter tests.
 (def- xa-fncap-push-if-ret (args bnd stk (effctx vec))
   (if (null (pairp args))
     stk
-    (let ((skip-test (and (symbolp (car args)) (xa-sb-has-p " ?has_eff_bnd" bnd)
-                       (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))))
+    (let ((skip-test (and (symbolp (car args))
+                       (or (eq (xa-sb-get-val (str (car args)) bnd) t)
+                           (and (xa-sb-has-p " ?has_eff_bnd" bnd)
+                                (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))))))
       (if skip-test
         (xa-fncap-push-exprs bnd stk (cdr args))
         (cons (cons (car args) (if (null (vec-ref effctx 4)) bnd (xa-fncap-noret bnd effctx)))
@@ -1365,7 +1376,7 @@
                     ((not (null rc)) (xa-fncap-scan-loop rem funs (xa-fncap-st-escbi st0 nm rc) effctx))
                     ((xa-sb-has-p nm funs) (xa-fncap-scan-loop rem funs (xa-fncap-st-escfn st0 nm) effctx))
                     (t (xa-fncap-scan-loop rem funs (xa-fncap-mark-otel-name st0 nm) effctx))))))
-             ((null (xa-sb-has-p " ?has_eff_bnd" bnd)) (xa-fncap-scan-loop rem funs st effctx))
+             ((or (eq (cdr bh) t) (null (xa-sb-has-p " ?has_eff_bnd" bnd))) (xa-fncap-scan-loop rem funs st effctx))
              (t
               (let ((bv (cdr bh)))
                 (if (and (pairp bv) (equal (car bv) "eff") (null (xa-nth-safe 3 bv))
@@ -1730,8 +1741,7 @@
                        (xa-fncap-rawt-evars (list (cdr ghit)) nil)))
              (effctx (vec stypes fn efset notc retefs (if (null ghit) nil (cdr ghit)) fidx))
              (rec (xa-fncap-scan-exprs body bnd0 funs globs effctx))
-             (chit (xa-sb-get fn fncaps))
-             (cspec (if (or (null chit) (null (cdr chit))) nil (cdr chit)))
+             (cspec (xa-sb-get-val fn fncaps))
              (dcaps (if (null cspec) nil (car cspec)))
              (rec1 (if (xa-str-in-list-p "dyn" dcaps)
                      (let ((c1 (fxor 256 (nth 0 rec))))

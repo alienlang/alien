@@ -179,6 +179,12 @@
   (if (fx= m 0) acc
     (xa-air-ra-bm-to-list-rev-ctz (fxand m (fx- m 1)) v (cons (fx+ v (i64-ctz m)) acc))))
 
+;; Stage-0 trailing-zero count for non-zero fixnum `m`.
+(def- xa-air-ra-ctz-s0 ((m i64) (acc i64)) -> i64
+  (if (not (fx= (fxand m 1) 0)) acc (xa-air-ra-ctz-s0 (fxshr m 1) (fx+ acc 1))))
+;; Trailing-zero count for non-zero fixnum `m` (hardware `i64-ctz` when compiled, Stage-0 shift loop otherwise).
+(def xa-air-ra-ctz ((m i64)) -> i64 (if (xa-stage0-p) (xa-air-ra-ctz-s0 m 0) (i64-ctz m)))
+
 ;; Conses set bit indices of `m`, biased by `v`, onto `acc` (descending order).
 (def xa-air-ra-bm-to-list-rev ((m i64) (v i64) (acc xa-air-ra-iset)) -> xa-air-ra-iset
   (if (xa-stage0-p) (xa-air-ra-bm-to-list-rev-s0 m v acc) (xa-air-ra-bm-to-list-rev-ctz m v acc)))
@@ -322,9 +328,19 @@
     ((null (cdr runs)) (car runs))
     (t (xa-air-ra-msort-outer (xa-air-ra-msort-pass runs nil)))))
 
+;; Zero-alloc check: true iff interval list `xs` is already sorted ascending by `(start, vreg ID)`.
+(def- xa-air-ra-ivsort-sorted-p (xs (sp i64) (vp i64)) -> bool
+  (if (null xs) t
+    (let* ((x (car xs)) (sx (vec-ref x 2)) (vx (vec-ref x 0)))
+      (if (or (fx< sx sp) (and (fx= sx sp) (fx< vx vp))) nil
+        (xa-air-ra-ivsort-sorted-p (cdr xs) sx vx)))))
+
 ;; Stable, tail-recursive bottom-up natural merge sort ordering live intervals by (start, vreg ID).
 (def xa-air-ra-sort ((xs list) cmp-kind) -> list
-  (if (or (null xs) (null (cdr xs))) xs (xa-air-ra-msort-outer (xa-air-ra-ivsort-runs xs nil))))
+  (cond
+    ((or (null xs) (null (cdr xs))) xs)
+    ((let ((x0 (car xs))) (xa-air-ra-ivsort-sorted-p (cdr xs) (vec-ref x0 2) (vec-ref x0 0))) xs)
+    (t (xa-air-ra-msort-outer (xa-air-ra-ivsort-runs xs nil)))))
 
 ;; Collapses adjacent duplicate integers in an already-sorted list.
 (def- xa-air-ra-dedup-sorted-int-loop ((xs xa-air-ra-iset) (prev i64) (has-prev bool) (acc xa-air-ra-iset)) -> xa-air-ra-iset
@@ -1307,11 +1323,18 @@
             (equal tm-op "trap")
             (let ((bn (vec-ref blk 1))) (xa-air-ra-cold-name-p (if (stringp bn) bn (str bn))))))))
 
+;; In-place `!vec` filler for `xa-air-ra-rpo-cold-vec-loop` (zero intermediate list/reverse allocations).
+(def- xa-air-ra-rpo-cold-vec-fill ((blks vec) (i i64) (n i64) (out !vec)) -> !vec
+  (if (fx>= i n) out
+    (xa-air-ra-rpo-cold-vec-fill blks (fx+ i 1) n (vec-set out i (xa-air-ra-rpo-cold-blk-p (vec-ref blks i))))))
+
 ;; Evaluates `xa-air-ra-rpo-cold-blk-p` once per block into a vector so successor ordering never re-derives it per edge.
 (def xa-air-ra-rpo-cold-vec-loop (blks i n acc)
-  (if (fx>= i n)
-    (xa-air-list-to-vec (reverse acc))
-    (xa-air-ra-rpo-cold-vec-loop blks (fx+ i 1) n (cons (xa-air-ra-rpo-cold-blk-p (vec-ref blks i)) acc))))
+  (cond
+    ((and (fx= i 0) (null acc) (not (xa-stage0-p)) (xa-dense-alloc-ok-p n))
+     (xa-air-ra-rpo-cold-vec-fill blks 0 n (vec-make n nil)))
+    ((fx>= i n) (xa-air-list-to-vec (reverse acc)))
+    (t (xa-air-ra-rpo-cold-vec-loop blks (fx+ i 1) n (cons (xa-air-ra-rpo-cold-blk-p (vec-ref blks i)) acc)))))
 
 ;; Block-id sets for the DFS walks: a fixnum bitmask when the function has at most 60 blocks, else a persistent
 ;; i64-vec of 32-bit words (an update copies only nblks/32 words, no map node).
@@ -1375,17 +1398,26 @@
         (xa-air-ra-rpo-part-cold (cdr succs) cold-v (cons s cold-acc) hot-acc)
         (xa-air-ra-rpo-part-cold (cdr succs) cold-v cold-acc (cons s hot-acc))))))
 
-;; DFS successor order of block `bid`: cold successors first, then hot ones ordered by ascending innermost loop depth
-;; so reverse postorder keeps inner loop bodies contiguous right after their header and before exit/outer-loop paths.
+;; DFS successor order of block `bid`: cold successors first, then hot ones by ascending innermost loop depth.
+;; Fast-paths 0/1/2-successor blocks without list allocation, reversing, or `xa-append-fast`.
 (def- xa-air-ra-rpo-order-succs (bid blks cold-v heads nblks)
-  (let* ((part (xa-air-ra-rpo-part-cold (vec-ref (vec-ref blks bid) 5) cold-v nil nil))
-         (cold (car part))
-         (hot (cdr part))
-         (hot1
-           (if (and (pairp hot) (pairp (cdr hot)) (has heads bid))
-             (xa-air-ra-rpo-sort-hot hot (get heads bid) nil)
-             hot)))
-    (if (null cold) hot1 (xa-append-fast cold hot1))))
+  (let ((ss (vec-ref (vec-ref blks bid) 5)))
+    (cond
+      ((or (null ss) (null (cdr ss))) ss)
+      ((null (cdr (cdr ss)))
+       (let* ((a (car ss)) (b (car (cdr ss))) (n (vec-len cold-v))
+              (ca (and (fx>= a 0) (fx< a n) (vec-ref cold-v a)))
+              (cb (and (fx>= b 0) (fx< b n) (vec-ref cold-v b))))
+         (cond
+           ((and ca (not cb)) ss)
+           ((and (not ca) cb) (list b a))
+           ((or ca (not (has heads bid))) ss)
+           (t (let ((al (get heads bid)))
+                (if (fx< (xa-air-ra-rpo-edge-depth b al) (xa-air-ra-rpo-edge-depth a al)) (list b a) ss))))))
+      (t
+       (let* ((part (xa-air-ra-rpo-part-cold ss cold-v nil nil)) (cold (car part)) (hot (cdr part))
+              (hot1 (if (and (pairp hot) (pairp (cdr hot)) (has heads bid)) (xa-air-ra-rpo-sort-hot hot (get heads bid) nil) hot)))
+         (if (null cold) hot1 (xa-append-fast cold hot1)))))))
 
 ;; Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
 (def- xa-air-ra-rpo-dfs-loop (stk blks cold-v heads nblks vis rpo)
@@ -1464,18 +1496,18 @@
 ;; xa-air-ra-rpo-order with the per-block cold predicates `cold-v` already computed (in-place visited and on-stack
 ;; sets above 60 blocks).
 (def xa-air-ra-rpo-order-cv (mfn cold-v)
-  (let* ((blks (vec-ref mfn 3)) (nblks (vec-len blks)))
+  (let* ((blks (vec-ref mfn 3)) (nblks (vec-len blks)) (fwd (xa-air-ra-fwd-edges-p blks 0 nblks nil)))
     (cond
       ((fx= nblks 0) nil)
       ((fx> nblks 60)
-       (let* ((heads (xa-air-ra-rpo-heads-loop-u (list (cons 0 (vec-ref (vec-ref blks 0) 5))) blks nblks
-                       (xa-air-ra-bset-u0 nblks) (xa-air-ra-bset-u0 nblks) (map)))
+       (let* ((heads (if fwd (map) (xa-air-ra-rpo-heads-loop-u (list (cons 0 (vec-ref (vec-ref blks 0) 5))) blks nblks
+                       (xa-air-ra-bset-u0 nblks) (xa-air-ra-bset-u0 nblks) (map))))
               (s0 (xa-air-ra-rpo-order-succs 0 blks cold-v heads nblks)))
          (xa-air-ra-rpo-dfs-all-u (list (cons 0 s0)) 1 blks cold-v heads nblks (xa-air-ra-bset-u0 nblks) nil nil)))
       (t
        (let* ((s00 (xa-air-ra-bset-add (xa-air-ra-bset-new nblks) 0))
-              (heads (xa-air-ra-rpo-heads-loop (list (cons 0 (vec-ref (vec-ref blks 0) 5))) blks nblks
-                       s00 s00 (map)))
+              (heads (if fwd (map) (xa-air-ra-rpo-heads-loop (list (cons 0 (vec-ref (vec-ref blks 0) 5))) blks nblks
+                       s00 s00 (map))))
               (s0 (xa-air-ra-rpo-order-succs 0 blks cold-v heads nblks))
               (res0 (xa-air-ra-rpo-dfs-loop (list (cons 0 s0)) blks cold-v heads nblks s00 nil))
               (reach-rpo (cdr res0))
@@ -1839,7 +1871,7 @@
           (let* ((bi (xa-air-ra-xc-blocks blocks 0 n bmap nil nil nil 0)))
             (cond
               ((or (vec-ref bi 2) (fx= (vec-ref bi 3) 0)) air-fn)
-              ((fx> n 256)
+              ((not (xa-dense-alloc-ok-p n))
                (xa-air-ra-xc-mark-exit-calls-map air-fn blocks n bi))
               (t
                (let* ((sv (vec-ref bi 0))
@@ -1884,57 +1916,52 @@
       (xa-air-ra-locv-to-map loc-v (fx+ i 1) n names
         (if (fx< ri 0) acc (put acc i (vec-ref names ri)))))))
 
-;; Prepends register indices of partners `ps` (then `ps2`) from `loc-v` and selects the best partner register into `loc-v[loc-n]`.
-(def- xa-air-ra-lx-partner-idxs-v (ps ps2 (loc-v !i64-vec) (loc-n i64) acc cmask active rs s cm) -> !i64-vec
+;; Reads vreg-indexed adjacency list from dense `vec` or sparse `map` `tbl`.
+(def xa-air-ra-ch-get (tbl (v i64))
+  (if (vecp tbl) (if (and (fx>= v 0) (fx< v (vec-len tbl))) (vec-ref tbl v) nil) (get tbl v)))
+
+;; Bitmask of distinct eligible register indices currently held by partners `ps` (then `ps2`), stored at `loc-v[loc-n]`.
+(def xa-air-ra-lx-partner-mask (ps ps2 (loc-v !i64-vec) (loc-n i64) (eligible i64) (acc i64)) -> !i64-vec
+  (cond
+    ((pairp ps)
+     (let* ((q (car ps)) (i (if (and (fx>= q 0) (fx< q loc-n)) (i64-vec-ref loc-v q) -1))
+            (bit (if (fx>= i 0) (fxshl 1 i) 0)))
+       (xa-air-ra-lx-partner-mask (cdr ps) ps2 loc-v loc-n eligible
+         (if (and (not (fx= bit 0)) (not (fx= (fxand eligible bit) 0))) (fxor acc bit) acc))))
+    ((pairp ps2) (xa-air-ra-lx-partner-mask ps2 nil loc-v loc-n eligible acc))
+    (t (i64-vec-set loc-v loc-n acc))))
+
+;; Prepends register indices of partners `ps` (then `ps2`) from `loc-v` and picks best register in pre-filtered `eligible` into `loc-v[loc-n]`.
+(def- xa-air-ra-lx-partner-idxs-v (ps ps2 (loc-v !i64-vec) (loc-n i64) acc (eligible i64) (nreg i64)) -> !i64-vec
   (cond
     ((pairp ps)
      (let* ((q (car ps)) (i (if (and (fx>= q 0) (fx< q loc-n)) (i64-vec-ref loc-v q) -1)))
-       (xa-air-ra-lx-partner-idxs-v (cdr ps) ps2 loc-v loc-n (if (fx< i 0) acc (cons i acc)) cmask active rs s cm)))
-    ((pairp ps2) (xa-air-ra-lx-partner-idxs-v ps2 nil loc-v loc-n acc cmask active rs s cm))
+       (xa-air-ra-lx-partner-idxs-v (cdr ps) ps2 loc-v loc-n (if (fx< i 0) acc (cons i acc)) eligible nreg)))
+    ((pairp ps2) (xa-air-ra-lx-partner-idxs-v ps2 nil loc-v loc-n acc eligible nreg))
     ((null acc) (i64-vec-set loc-v loc-n -1))
-    (t
-     (let ((eligible (xa-air-ra-bm-andnot cmask cm)))
-       (i64-vec-set loc-v loc-n
-         (cond
-           ((fx= eligible 0) -1)
-           ((null (cdr acc))
-            (let ((i (car acc)))
-              (if (and (not (fx= (fxand eligible (fxshl 1 i)) 0))
-                       (xa-air-ra-lx-fits-p (vec-ref active i) rs s)) i -1)))
-           (t
-            (let ((counts (if (null (nth 8 acc))
-                            acc
-                            (let (((a !i64-vec) (i64-vec-make (vec-len active) 0)))
-                              (xa-air-ra-lx-partner-hist acc a)))))
-              (xa-air-ra-lx-partner-best (reverse acc) counts eligible active rs s -1 0)))))))))
+    (t (i64-vec-set loc-v loc-n
+         (cond ((fx= eligible 0) -1)
+               ((null (cdr acc)) (let ((i (car acc))) (if (not (fx= (fxand eligible (fxshl 1 i)) 0)) i -1)))
+               (t (let ((counts (if (null (nth 8 acc)) acc (xa-air-ra-lx-partner-hist acc (i64-vec-make nreg 0)))))
+                    (xa-air-ra-lx-partner-best (reverse acc) counts eligible -1 0))))))))
 
 ;; Number of occurrences of register index `x` in a short partner list.
 (def- xa-air-ra-lx-count-eq (x xs k)
-  (cond
-    ((null xs) k)
-    ((fx= x (car xs)) (xa-air-ra-lx-count-eq x (cdr xs) (fx+ k 1)))
-    (t (xa-air-ra-lx-count-eq x (cdr xs) k))))
+  (cond ((null xs) k) ((fx= x (car xs)) (xa-air-ra-lx-count-eq x (cdr xs) (fx+ k 1))) (t (xa-air-ra-lx-count-eq x (cdr xs) k))))
 
 ;; Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it.
 (def- xa-air-ra-lx-partner-hist (ps (counts !i64-vec)) -> !i64-vec
-  (if (null ps)
-    counts
-    (let* ((i (car ps)) (n (i64-vec-ref counts i)))
-      (xa-air-ra-lx-partner-hist (cdr ps) (i64-vec-set counts i (fx+ n 1))))))
+  (if (null ps) counts
+    (let* ((i (car ps)) (n (i64-vec-ref counts i))) (xa-air-ra-lx-partner-hist (cdr ps) (i64-vec-set counts i (fx+ n 1))))))
 
-;; Visit only the first occurrence of each eligible register. A strict count comparison preserves
-;; the original edge order as the tie breaker, including when some candidate registers do not fit.
-(def- xa-air-ra-lx-partner-best (ps all eligible active rs s best best-k)
-  (if (or (null ps) (fx= eligible 0))
-    best
+;; Visit only the first occurrence of each pre-filtered fitting register in `eligible`; strict count preserves edge order.
+(def- xa-air-ra-lx-partner-best (ps all eligible best best-k)
+  (if (or (null ps) (fx= eligible 0)) best
     (let* ((i (car ps)) (bit (fxshl 1 i)))
-      (if (fx= (fxand eligible bit) 0)
-        (xa-air-ra-lx-partner-best (cdr ps) all eligible active rs s best best-k)
-        (let* ((k (if (pairp all) (xa-air-ra-lx-count-eq i all 0) (i64-vec-ref all i)))
-               (rest-mask (fx- eligible bit)))
-          (if (and (fx> k best-k) (xa-air-ra-lx-fits-p (vec-ref active i) rs s))
-            (xa-air-ra-lx-partner-best (cdr ps) all rest-mask active rs s i k)
-            (xa-air-ra-lx-partner-best (cdr ps) all rest-mask active rs s best best-k)))))))
+      (if (fx= (fxand eligible bit) 0) (xa-air-ra-lx-partner-best (cdr ps) all eligible best best-k)
+        (let ((k (if (pairp all) (xa-air-ra-lx-count-eq i all 0) (i64-vec-ref all i))) (rest-mask (fx- eligible bit)))
+          (if (fx> k best-k) (xa-air-ra-lx-partner-best (cdr ps) all rest-mask i k)
+            (xa-air-ra-lx-partner-best (cdr ps) all rest-mask best best-k)))))))
 
 ;; Key of the edge copy `dst <- src` in the edge-copy weight map (both vreg IDs below 2^24).
 (def- xa-air-ra-ecw-key (d s) (fxor (fxshl d 24) s))
@@ -1958,88 +1985,76 @@
       (xa-air-ra-ecw-blks (cdr ord) blks dv
         (if (null (vec-ref blk 6)) m (xa-air-ra-ecw-ecs (vec-ref blk 6) (xa-air-ra-w-blk-bw blk (car ord) dv) m))))))
 
+;; True when all vreg IDs and tie hints in `ivs` fit dense `[0, nv)` indexing.
+(def- xa-air-ra-ivs-dense-p (ivs (nv i64)) -> bool
+  (if (null ivs) t
+    (let* ((iv (car ivs)) (vid (vec-ref iv 0)) (t0 (vec-ref iv 7)) (t2 (xa-air-ra-iv-tied2 iv)))
+      (if (and (fx>= vid 0) (fx< vid nv)
+               (or (not (numberp t0)) (and (fx>= t0 0) (fx< t0 nv)))
+               (or (not (numberp t2)) (and (fx>= t2 0) (fx< t2 nv))))
+        (xa-air-ra-ivs-dense-p (cdr ivs) nv) nil))))
+
+;; Dense `!vec` twin of `xa-air-ra-chain-maps` (zero HAMT allocations/lookups when `nv` fits `xa-dense-alloc-ok-p`).
+(def- xa-air-ra-chain-maps-v (ivs (ch !vec) (eo !vec))
+  (if (null ivs) (cons ch eo)
+    (let* ((iv (car ivs)) (vid (vec-ref iv 0)) (t0 (vec-ref iv 7)) (t2 (xa-air-ra-iv-tied2 iv))
+           ((ch1 !vec) (if (numberp t0) (vec-set ch t0 (cons vid (vec-ref ch t0))) ch))
+           ((ch2 !vec) (if (and (numberp t2) (not (equal t2 t0))) (vec-set ch1 t2 (cons vid (vec-ref ch1 t2))) ch1))
+           (out (xa-air-ra-iv-eout iv)))
+      (xa-air-ra-chain-maps-v (cdr ivs) ch2 (if (null out) eo (vec-set eo vid out))))))
+
 ;; Extends linear-scan context `cx` with slot 14 (edge-copy weights), slot 15 (partner-before-tie flag on non-x86-64),
-;; slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
-;; active-range spill density).
-(def xa-air-ra-lx-loop-cx (cx target ord blks blk-spans has-ecs ivs dv)
-  (if (not has-ecs)
-    cx
-    (let ((ch (xa-air-ra-chain-maps ivs (map) (map))))
+;; slots 16 and 17 (tie-children and edge-copy tables), and slot 18 (hot-end position excluding cold tail blocks).
+;; `dense`: every vreg ID and tie hint of `ivs` is known to lie in `[0, nv)`.
+(def xa-air-ra-lx-loop-cx (cx target ord blks blk-spans has-ecs ivs dv (nv i64) dense)
+  (if (not has-ecs) cx
+    (let ((ch (if (and (fx> nv 0) (not (xa-stage0-p)) (xa-dense-alloc-ok-p nv) (or dense (xa-air-ra-ivs-dense-p ivs nv)))
+                (xa-air-ra-chain-maps-v ivs (vec-make nv nil) (vec-make nv nil))
+                (xa-air-ra-chain-maps ivs (map) (map)))))
       (vec (vec-ref cx 0) (vec-ref cx 1) (vec-ref cx 2) (vec-ref cx 3) (vec-ref cx 4) (vec-ref cx 5) (vec-ref cx 6)
            (vec-ref cx 7) (vec-ref cx 8) (vec-ref cx 9) (vec-ref cx 10) (vec-ref cx 11) (vec-ref cx 12) (vec-ref cx 13)
-           (xa-air-ra-ecw-blks ord blks dv (map))
-           (not (equal (xa-air-ra-tgt-name target) "x86-64"))
+           (xa-air-ra-ecw-blks ord blks dv (map)) (not (equal (xa-air-ra-tgt-name target) "x86-64"))
            (car ch) (cdr ch) (xa-air-ra-hot-end ord blks blk-spans -1)))))
 
-;; `(children . eouts)` of the intervals `ivs` built into linear `!map`s: vreg -> the vregs whose primary or
-;; commutative tie hint names it, and vreg -> the block parameters it is edge-copied into (only for vregs with some).
+;; `(children . eouts)` of the intervals `ivs` built into linear `!map`s (sparse fallback).
 (def- xa-air-ra-chain-maps (ivs (ch !map) (eo !map))
-  (if (null ivs)
-    (cons ch eo)
-    (let* ((iv (car ivs))
-           (vid (vec-ref iv 0))
-           (t0 (vec-ref iv 7))
-           (t2 (xa-air-ra-iv-tied2 iv))
+  (if (null ivs) (cons ch eo)
+    (let* ((iv (car ivs)) (vid (vec-ref iv 0)) (t0 (vec-ref iv 7)) (t2 (xa-air-ra-iv-tied2 iv))
            ((ch1 !map) (if (numberp t0) (put ch t0 (cons vid (get ch t0))) ch))
            ((ch2 !map) (if (and (numberp t2) (not (equal t2 t0))) (put ch1 t2 (cons vid (get ch1 t2))) ch1))
            (out (xa-air-ra-iv-eout iv)))
       (xa-air-ra-chain-maps (cdr ivs) ch2 (if (null out) eo (put eo vid out))))))
 
-;; Lookahead coalescing hint for `iv`, stored at `loc-v[loc-n]` (-1 when none qualifies).
-(def xa-air-ra-lx-chain-partner (iv cmask active rs s cm (loc-v !i64-vec) (loc-n i64) cx) -> !i64-vec
-  (if (fx< (vec-len cx) 18)
-    (i64-vec-set loc-v loc-n -1)
-    (let ((eligible (xa-air-ra-bm-andnot cmask cm)))
-      (if (fx= eligible 0)
-        (i64-vec-set loc-v loc-n -1)
-        (xa-air-ra-lx-chain-partner-core iv (vec-ref iv 0) eligible active rs s loc-v loc-n cx)))))
-
-;; Breadth-first walk of xa-air-ra-lx-chain-partner over queue `q` (then `nq`), writing result to `loc-v[loc-n]`.
-(def- xa-air-ra-chain-walk (q nq seen k ch eo ecw eligible active rs s (loc-v !i64-vec) (loc-n i64)) -> !i64-vec
+;; Breadth-first walk of chain-partner coalescing over queue `q` (then `nq`) on pre-filtered `eligible` bitmask.
+(def- xa-air-ra-chain-walk (q nq seen k ch eo ecw (eligible i64) (loc-v !i64-vec) (loc-n i64)) -> !i64-vec
   (cond
     ((fx<= k 0) (i64-vec-set loc-v loc-n -1))
     ((null q) (if (null nq) (i64-vec-set loc-v loc-n -1)
-                (xa-air-ra-chain-walk (reverse nq) nil seen k ch eo ecw eligible active rs s loc-v loc-n)))
-    ((xa-air-l-dual-has-ix-p (car q) seen)
-     (xa-air-ra-chain-walk (cdr q) nq seen k ch eo ecw eligible active rs s loc-v loc-n))
-    (t
-     (let* ((v (car q)) (outs (get eo v))
-            ((lv1 !i64-vec) (if (null outs) (i64-vec-set loc-v loc-n -1)
-                              (xa-air-ra-chain-fit outs v ecw eligible active rs s loc-v loc-n -1 0))))
-       (if (fx>= (i64-vec-ref lv1 loc-n) 0) lv1
-         (xa-air-ra-chain-walk (cdr q) (xa-rev-prepend (get ch v) (xa-rev-prepend outs nq))
-           (cons v seen) (fx- k 1) ch eo ecw eligible active rs s lv1 loc-n))))))
+                (xa-air-ra-chain-walk (reverse nq) nil seen k ch eo ecw eligible loc-v loc-n)))
+    ((xa-air-l-dual-has-ix-p (car q) seen) (xa-air-ra-chain-walk (cdr q) nq seen k ch eo ecw eligible loc-v loc-n))
+    (t (let* ((v (car q)) (outs (xa-air-ra-ch-get eo v))
+              ((lv1 !i64-vec) (if (null outs) (i64-vec-set loc-v loc-n -1)
+                                (xa-air-ra-chain-fit outs v ecw eligible loc-v loc-n -1 0))))
+         (if (fx>= (i64-vec-ref lv1 loc-n) 0) lv1
+           (xa-air-ra-chain-walk (cdr q) (xa-rev-prepend (xa-air-ra-ch-get ch v) (xa-rev-prepend outs nq))
+             (cons v seen) (fx- k 1) ch eo ecw eligible lv1 loc-n))))))
 
-;; Heaviest eligible register held by an allocated parameter in `ps` (copied from `src`) that ranges `rs` fit in,
-;; stored at `loc-v[loc-n]`.
-(def- xa-air-ra-chain-fit (ps src ecw eligible active rs s (loc-v !i64-vec) (loc-n i64) best best-w) -> !i64-vec
-  (if (null ps)
-    (i64-vec-set loc-v loc-n best)
+;; Heaviest pre-filtered register in `eligible` held by an allocated parameter in `ps` (copied from `src`), at `loc-v[loc-n]`.
+(def- xa-air-ra-chain-fit (ps src ecw (eligible i64) (loc-v !i64-vec) (loc-n i64) best best-w) -> !i64-vec
+  (if (null ps) (i64-vec-set loc-v loc-n best)
     (let* ((q (car ps)) (i (if (and (fx>= q 0) (fx< q loc-n)) (i64-vec-ref loc-v q) -1)))
       (if (or (fx< i 0) (fx= (fxand eligible (fxshl 1 i)) 0))
-        (xa-air-ra-chain-fit (cdr ps) src ecw eligible active rs s loc-v loc-n best best-w)
+        (xa-air-ra-chain-fit (cdr ps) src ecw eligible loc-v loc-n best best-w)
         (let* ((w0 (if (null ecw) 1 (get ecw (xa-air-ra-ecw-key q src)))) (w (if (null w0) 1 w0)))
-          (if (and (fx> w best-w) (xa-air-ra-lx-fits-p (vec-ref active i) rs s))
-            (xa-air-ra-chain-fit (cdr ps) src ecw eligible active rs s loc-v loc-n i w)
-            (xa-air-ra-chain-fit (cdr ps) src ecw eligible active rs s loc-v loc-n best best-w)))))))
+          (if (fx> w best-w)
+            (xa-air-ra-chain-fit (cdr ps) src ecw eligible loc-v loc-n i w)
+            (xa-air-ra-chain-fit (cdr ps) src ecw eligible loc-v loc-n best best-w)))))))
 
-;; Edge-copy partner register (xa-air-ra-lx-partner-w) taken ahead of the tie hints, stored at `loc-v[loc-n]`.
-(def xa-air-ra-lx-partner-pre (iv cmask active rs s cm (loc-v !i64-vec) (loc-n i64) cx) -> !i64-vec
-  (cond
-    ((and (fx> (vec-len cx) 15) (vec-ref cx 15)) (xa-air-ra-lx-partner-w iv cmask active rs s cm loc-v loc-n cx))
-    ((or (fx< (vec-len cx) 15) (not (xa-air-ra-iv-crosses-any-p iv))) (i64-vec-set loc-v loc-n -1))
-    (t
-     (let* (((lv1 !i64-vec) (xa-air-ra-lx-partner-w iv cmask active rs s cm loc-v loc-n cx))
-            (p (i64-vec-ref lv1 loc-n)))
-       (if (and (fx>= p 0) (fx= (fxand (vec-ref cx 10) (fxshl 1 p)) 0)) lv1 (i64-vec-set lv1 loc-n -1))))))
-
-;; Adds weight `w` to register index `i` in the first-seen ordered `(idx . weight)` list `acc` (`out`: the entries
-;; already passed, reversed), appending a new entry for an unseen index.
+;; Adds weight `w` to register index `i` in the first-seen ordered `(idx . weight)` list `acc`.
 (def- xa-air-ra-pw-bump (acc i w out)
-  (cond
-    ((null acc) (xa-rev-prepend out (list (cons i w))))
-    ((fx= (car (car acc)) i) (xa-rev-prepend out (cons (cons i (fx+ (cdr (car acc)) w)) (cdr acc))))
-    (t (xa-air-ra-pw-bump (cdr acc) i w (cons (car acc) out)))))
+  (cond ((null acc) (xa-rev-prepend out (list (cons i w))))
+        ((fx= (car (car acc)) i) (xa-rev-prepend out (cons (cons i (fx+ (cdr (car acc)) w)) (cdr acc))))
+        (t (xa-air-ra-pw-bump (cdr acc) i w (cons (car acc) out)))))
 
 ;; Looks up total edge weight of register index `r` in `(idx . w)` list `ws` (0 if absent).
 (def- xa-air-ra-recoal-reg-w (ws (r i64)) -> i64
@@ -2054,63 +2069,41 @@
         (xa-air-ra-recoal-best (cdr ws) cur occ rs softv vid r w)
         (xa-air-ra-recoal-best (cdr ws) cur occ rs softv vid best best-w)))))
 
-;; Shared partner-weight accumulator on dense `loc-v`: when `cur >= 0` picks best recoalesce reg, else best fitting reg.
-(def xa-air-ra-pw-add-v (ps ps2 vid in-p (loc-v !i64-vec) (loc-n i64) ecw eligible
-                         acc active rs (s i64) (cur i64) softv) -> !i64-vec
+;; Shared partner-weight accumulator on dense `loc-v`: `cur >= 0` picks recoalesce reg against `occ`, else picks best in pre-filtered `eligible`.
+(def xa-air-ra-pw-add-v (ps ps2 vid in-p (loc-v !i64-vec) (loc-n i64) ecw (eligible i64)
+                         acc occ rs (s i64) (cur i64) softv) -> !i64-vec
   (cond
     ((pairp ps)
      (let* ((q (car ps)) (i (if (and (fx>= q 0) (fx< q loc-n)) (i64-vec-ref loc-v q) -1)))
        (xa-air-ra-pw-add-v (cdr ps) ps2 vid in-p loc-v loc-n ecw eligible
-         (if (or (fx< i 0) (fx= (fxand eligible (fxshl 1 i)) 0))
-           acc
+         (if (or (fx< i 0) (fx= (fxand eligible (fxshl 1 i)) 0)) acc
            (let ((w (get ecw (if in-p (xa-air-ra-ecw-key vid q) (xa-air-ra-ecw-key q vid)))))
-             (xa-air-ra-pw-bump acc i (if (null w) 1 w) nil)))
-         active rs s cur softv)))
-    ((pairp ps2) (xa-air-ra-pw-add-v ps2 nil vid nil loc-v loc-n ecw eligible acc active rs s cur softv))
+             (xa-air-ra-pw-bump acc i (if (null w) 1 w) nil))) occ rs s cur softv)))
+    ((pairp ps2) (xa-air-ra-pw-add-v ps2 nil vid nil loc-v loc-n ecw eligible acc occ rs s cur softv))
     ((fx>= cur 0)
-     (i64-vec-set loc-v loc-n
-       (if (null acc) -1 (xa-air-ra-recoal-best acc cur active rs softv vid -1 (xa-air-ra-recoal-reg-w acc cur)))))
-    (t (i64-vec-set loc-v loc-n (xa-air-ra-pw-best acc active rs s -1 0)))))
+     (i64-vec-set loc-v loc-n (if (null acc) -1 (xa-air-ra-recoal-best acc cur occ rs softv vid -1 (xa-air-ra-recoal-reg-w acc cur)))))
+    (t (i64-vec-set loc-v loc-n (xa-air-ra-pw-best acc occ rs s -1 0)))))
 
-;; Heaviest register of the first-seen ordered `(idx . weight)` list `ws` that `rs` fits in (the earliest on ties),
-;; or -1.
-(def- xa-air-ra-pw-best (ws active rs s best best-w)
-  (cond
-    ((null ws) best)
-    ((and (fx> (cdr (car ws)) best-w) (xa-air-ra-lx-fits-p (vec-ref active (car (car ws))) rs s))
-     (xa-air-ra-pw-best (cdr ws) active rs s (car (car ws)) (cdr (car ws))))
-    (t (xa-air-ra-pw-best (cdr ws) active rs s best best-w))))
+;; Heaviest register of the first-seen ordered `(idx . weight)` list `ws` (pre-filtered when `occ` is nil), or -1.
+(def- xa-air-ra-pw-best (ws occ rs (s i64) best best-w)
+  (cond ((null ws) best)
+        ((and (fx> (cdr (car ws)) best-w)
+              (or (null occ) (xa-air-ra-lx-fits-p (vec-ref occ (car (car ws))) rs s)))
+         (xa-air-ra-pw-best (cdr ws) occ rs s (car (car ws)) (cdr (car ws))))
+        (t (xa-air-ra-pw-best (cdr ws) occ rs s best best-w))))
 
-;; Edge-weighted copy-coalescing hint (register index) for `iv`, stored at `loc-v[loc-n]` (-1 when none qualifies).
-(def xa-air-ra-lx-partner-w (iv cmask active rs s cm (loc-v !i64-vec) (loc-n i64) cx) -> !i64-vec
-  (let ((ecw (if (fx> (vec-len cx) 14) (vec-ref cx 14) nil))
-        (ein (xa-air-ra-iv-ein iv))
-        (eout (xa-air-ra-iv-eout iv)))
-    (cond
-      ((and (null ein) (null eout)) (i64-vec-set loc-v loc-n -1))
-      ((null ecw) (xa-air-ra-lx-partner-idxs-v ein eout loc-v loc-n nil cmask active rs s cm))
-      (t
-       (let ((eligible (xa-air-ra-bm-andnot cmask cm)) (vid (vec-ref iv 0)))
-         (if (fx= eligible 0)
-           (i64-vec-set loc-v loc-n -1)
-           (xa-air-ra-pw-add-v ein eout vid t loc-v loc-n ecw eligible nil active rs s -1 nil)))))))
+;; Selects best partner register from pre-filtered fitting bitmask `fmask` (`>= 2` bits set), stored at `loc-v[loc-n]`.
+(def xa-air-ra-lx-partner-pick (iv ein eout (fmask i64) (loc-v !i64-vec) (loc-n i64) cx (nreg i64)) -> !i64-vec
+  (let ((ecw (if (fx> (vec-len cx) 14) (vec-ref cx 14) nil)))
+    (if (null ecw)
+      (xa-air-ra-lx-partner-idxs-v ein eout loc-v loc-n nil fmask nreg)
+      (xa-air-ra-pw-add-v ein eout (vec-ref iv 0) t loc-v loc-n ecw fmask nil nil nil 0 -1 nil))))
 
-;; Free candidate (xa-air-ra-lx-pick-free) that avoids a fresh callee-saved register: when the first free candidate
-;; is callee-saved (outside the caller mask, context slot 10) and not yet used (state slot 4), a free callee-saved
-;; register already used by another interval (its prologue save is paid anyway) is taken instead. Interval candidates
-;; are tried in their pool order, so caller-saved registers still come first and call-free leaf functions gain no
-;; saves; -1 when no candidate is free.
-;; Free candidate register index for `iv`, taking `used` mask directly (zero `st` boxing).
-(def xa-air-ra-lx-pick-free-cs-u (cands active rs s cm cx (used i64) vid)
-  (let* ((r (xa-air-ra-lx-pick-free cands active rs s cm (vec-ref cx 11) vid))
-         (bit (if (fx< r 0) 0 (fxshl 1 r))))
-    (if (or (fx= bit 0) (not (fx= (fxand (vec-ref cx 10) bit) 0)) (not (fx= (fxand used bit) 0)))
-      r
-      (let ((uc (xa-air-ra-bm-andnot used (vec-ref cx 10))))
-        (if (fx= uc 0)
-          r
-          (let ((r2 (xa-air-ra-lx-free-pass cands active rs s (fxor cm (fx- -1 uc)) nil vid)))
-            (if (fx>= r2 0) r2 r)))))))
+;; Filters bitmask `mask` to registers whose full occupancy in `occ` fits `rs` (for spill refill).
+(def- xa-air-ra-refill-fit-mask ((mask i64) occ rs (res i64)) -> i64
+  (if (fx= mask 0) res
+    (let* ((r (xa-air-ra-ctz mask)) (m1 (fxand mask (fx- mask 1))))
+      (xa-air-ra-refill-fit-mask m1 occ rs (if (xa-air-ra-lx-fits-all-p (vec-ref occ r) rs) (fxor res (fxshl 1 r)) res)))))
 
 ;; True when the AIR-L instruction `op dsts args` is an `f64` constant (`(l.bitcast (type f64) (i bits))`) that one
 ;; register instruction rebuilds on `tname`, cheaper than a stack reload: `+0.0` (all bits clear, never `-0.0`) on both
@@ -2195,8 +2188,7 @@
     (let* ((iv (car scan-ivs)) (s (vec-ref iv 2)) (vid (vec-ref iv 0))
            (i (if (and (fx>= s 0) (fx>= vid 0) (fx< vid loc-n)) (i64-vec-ref loc-v vid) -1)))
       (xa-air-ra-lx-refill-occ-go (cdr scan-ivs) sorted-ivs cx loc-v loc-n
-        (if (fx< i 0) occ
-          (vec-set occ i (cons (cons (vec-ref iv 3) (cons (xa-air-ra-iv-ranges iv) iv)) (vec-ref occ i))))
+        (if (fx< i 0) occ (vec-set occ i (cons (cons (vec-ref iv 3) (cons (xa-air-ra-iv-ranges iv) iv)) (vec-ref occ i))))
         used active spills wm pm hk))))
 ;; Tags each spilled interval with negated spill weight so `xa-air-ra-sort-car` orders heaviest spills first.
 (def- xa-air-ra-lx-refill-tag (spills wm acc)
@@ -2219,9 +2211,9 @@
         (xa-air-ra-lx-refill-loop (cdr pairs) tail sorted-ivs cx loc-v loc-n occ used (cons iv rem) active wm pm)
         (let* ((rs (xa-air-ra-iv-ranges iv)) (rp (vec-ref cx 12)) (val-p (fx= code0 1))
                (hot (and val-p (not (null rp)) (xa-air-ra-raw-hot-p rp rs)))
-               (code (if hot 9 code0)) (cands (vec-ref (vec-ref cx 6) code)) (pmask (vec-ref cx 7))
+               (code (if hot 9 code0)) (cands (vec-ref (vec-ref cx 6) code)) (pmask (vec-ref cx 7)) (rc (vec-ref cx 13))
                (cmask (cond (hot (vec-ref pmask 1))
-                            ((and val-p (has (vec-ref cx 13) (xa-air-ra-iv-class iv)))
+                            ((and val-p (not (null rc)) (has rc (xa-air-ra-iv-class iv)))
                              (xa-air-ra-bm-andnot (vec-ref pmask 1) (vec-ref pmask 0)))
                             (t (vec-ref pmask code))))
                (elig (xa-air-ra-bm-andnot cmask (xa-air-ra-lx-clob-mask iv cx)))
@@ -2230,9 +2222,14 @@
                (tied (vec-ref iv 7))
                (ti0 (if (and (numberp tied) (fx>= tied 0) (fx< tied loc-n)) (i64-vec-ref loc-v tied) -1))
                (ti (if (and (fx>= ti0 0) (not (fx= (fxand elig1 (fxshl 1 ti0)) 0))) ti0 -1))
-               ((lv1 !i64-vec) (if (or (fx= elig1 0) (and (null (xa-air-ra-iv-ein iv)) (null (xa-air-ra-iv-eout iv))))
-                                 (i64-vec-set loc-v loc-n -1)
-                                 (xa-air-ra-lx-partner-w iv elig1 occ rs s 0 loc-v loc-n cx)))
+               ((lv1 !i64-vec)
+                (let ((ein (xa-air-ra-iv-ein iv)) (eout (xa-air-ra-iv-eout iv)))
+                  (if (or (fx= elig1 0) (and (null ein) (null eout))) (i64-vec-set loc-v loc-n -1)
+                    (let* (((lv0 !i64-vec) (xa-air-ra-lx-partner-mask ein eout loc-v loc-n elig1 0))
+                           (fm (xa-air-ra-refill-fit-mask (i64-vec-ref lv0 loc-n) occ rs 0)))
+                      (cond ((fx= fm 0) (i64-vec-set lv0 loc-n -1))
+                            ((fx= (fxand fm (fx- fm 1)) 0) (i64-vec-set lv0 loc-n (xa-air-ra-ctz fm)))
+                            (t (xa-air-ra-lx-partner-pick iv ein eout fm lv0 loc-n cx (vec-len occ))))))))
                (pi (i64-vec-ref lv1 loc-n))
                (r0 (cond ((and (fx>= fi 0) (xa-air-ra-lx-fits-all-p (vec-ref occ fi) rs)) fi)
                          ((and (fx>= ti 0) (xa-air-ra-lx-fits-all-p (vec-ref occ ti) rs)) ti)
@@ -2244,16 +2241,26 @@
               (vec-set occ r (cons (cons (vec-ref iv 3) (cons rs iv)) (vec-ref occ r)))
               (fxor used (fxshl 1 r)) rem active wm pm)))))))
 
-;; Zero-alloc pre-check: sets `loc-v[loc-n]` to 1 iff `ivs` has a non-fixed, non-croot, reg-assigned edge-copy interval.
+;; Sets `loc-v[loc-n]` to 1 iff any partner in `ps` (then `ps2`) holds a register index `>= 0` distinct from `cur`.
+(def- xa-air-ra-recoal-diff-p (ps ps2 (cur i64) (loc-v !i64-vec) (loc-n i64)) -> !i64-vec
+  (cond
+    ((pairp ps)
+     (let* ((q (car ps)) (ri (if (and (fx>= q 0) (fx< q loc-n)) (i64-vec-ref loc-v q) -1)))
+       (if (and (fx>= ri 0) (not (fx= ri cur))) (i64-vec-set loc-v loc-n 1)
+         (xa-air-ra-recoal-diff-p (cdr ps) ps2 cur loc-v loc-n))))
+    ((pairp ps2) (xa-air-ra-recoal-diff-p ps2 nil cur loc-v loc-n))
+    (t (i64-vec-set loc-v loc-n 0))))
+
+;; Zero-alloc pre-check: sets `loc-v[loc-n]` to 1 iff `ivs` has a recoalesce candidate with a partner in a different reg.
 (def- xa-air-ra-recoal-has-cand-p (ivs (loc-v !i64-vec) (loc-n i64)) -> !i64-vec
-  (if (null ivs)
-    (i64-vec-set loc-v loc-n 0)
-    (let* ((iv (car ivs)) (vid (vec-ref iv 0)))
-      (if (and (or (not (null (xa-air-ra-iv-ein iv))) (not (null (xa-air-ra-iv-eout iv))))
-               (fx>= (vec-ref iv 2) 0) (null (vec-ref iv 6)) (null (xa-air-ra-iv-croot iv))
-               (fx>= vid 0) (fx< vid loc-n) (fx>= (i64-vec-ref loc-v vid) 0))
-        (i64-vec-set loc-v loc-n 1)
-        (xa-air-ra-recoal-has-cand-p (cdr ivs) loc-v loc-n)))))
+  (if (null ivs) (i64-vec-set loc-v loc-n 0)
+    (let* ((iv (car ivs)) (ein (xa-air-ra-iv-ein iv)) (eout (xa-air-ra-iv-eout iv))
+           (cur (if (and (or (not (null ein)) (not (null eout))) (fx>= (vec-ref iv 2) 0) (null (vec-ref iv 6))
+                         (null (xa-air-ra-iv-croot iv)))
+                  (let ((vid (vec-ref iv 0))) (if (and (fx>= vid 0) (fx< vid loc-n)) (i64-vec-ref loc-v vid) -1)) -1)))
+      (if (fx< cur 0) (xa-air-ra-recoal-has-cand-p (cdr ivs) loc-v loc-n)
+        (let (((lv1 !i64-vec) (xa-air-ra-recoal-diff-p ein eout cur loc-v loc-n)))
+          (if (fx= (i64-vec-ref lv1 loc-n) 1) lv1 (xa-air-ra-recoal-has-cand-p (cdr ivs) lv1 loc-n)))))))
 
 ;; Post-scan spill refill and edge-copy recoalescing on dense `loc-v`, materializing `loc-map` once on exit.
 (def xa-air-ra-lx-refill-spills (sorted-ivs cx (loc-v !i64-vec) (loc-n i64) active spills wm (used i64) pm)
@@ -2266,13 +2273,10 @@
             (if (fx= (i64-vec-ref lv1 loc-n) 0)
               (vec (xa-air-ra-locv-to-map lv1 0 loc-n (vec-ref cx 4) (map)) active spills wm used pm)
               (let ((n (vec-len (vec-ref cx 4))))
-                (xa-air-ra-lx-refill-occ-go sorted-ivs sorted-ivs cx lv1 loc-n
-                  (vec-make n nil) used active spills wm pm nil))))))
+                (xa-air-ra-lx-refill-occ-go sorted-ivs sorted-ivs cx lv1 loc-n (vec-make n nil) used active spills wm pm nil))))))
       (vec (xa-air-ra-locv-to-map loc-v 0 loc-n (vec-ref cx 4) (map)) active spills wm used pm))
-    (let* ((n (vec-len (vec-ref cx 4)))
-           (hk (xa-air-opt-loop-split (xa-air-ra-lx-refill-tag spills wm nil) 256 nil)))
-      (xa-air-ra-lx-refill-occ-go sorted-ivs sorted-ivs cx loc-v loc-n
-        (vec-make n nil) used active spills wm pm hk))))
+    (let* ((n (vec-len (vec-ref cx 4))) (hk (xa-air-opt-loop-split (xa-air-ra-lx-refill-tag spills wm nil) 256 nil)))
+      (xa-air-ra-lx-refill-occ-go sorted-ivs sorted-ivs cx loc-v loc-n (vec-make n nil) used active spills wm pm hk))))
 
 ;; True when AIR-L instruction `ins` is an x86-64 RIP-relative global constant (`imm-t`, `imm-sym`, or empty `imm-str`).
 (def- xa-air-ra-remat-rip-p (ins)
@@ -2447,17 +2451,16 @@
     ((vec-ref (vec-ref blks (car ord)) 2) (xa-air-ra-hot-end (cdr ord) blks blk-spans hi))
     (t (let ((sp (get blk-spans (car ord)))) (xa-air-ra-hot-end (cdr ord) blks blk-spans (if (null sp) hi (xa-air-ra-max2 hi (cdr sp))))))))
 
-;; Core lookahead walk for `xa-air-ra-lx-chain-partner`, restricting non-crossing multi-hop edge-copy chains to caller-saved.
-(def- xa-air-ra-lx-chain-partner-core (iv vid eligible active rs s (loc-v !i64-vec) (loc-n i64) cx) -> !i64-vec
-  (let* ((ch (vec-ref cx 16)) (eo (vec-ref cx 17)) (q-ch (get ch vid))
+;; Core lookahead walk for chain-partner coalescing on pre-filtered fitting bitmask `fmask` (no `active` needed).
+(def xa-air-ra-lx-chain-partner-core (iv (vid i64) (fmask i64) (loc-v !i64-vec) (loc-n i64) cx) -> !i64-vec
+  (let* ((ch (vec-ref cx 16)) (eo (vec-ref cx 17)) (q-ch (xa-air-ra-ch-get ch vid))
          ((lv1 !i64-vec) (if (null q-ch) (i64-vec-set loc-v loc-n -1)
-                           (xa-air-ra-chain-walk q-ch nil (list vid) 12 ch eo (vec-ref cx 14)
-                             eligible active rs s loc-v loc-n))))
+                           (xa-air-ra-chain-walk q-ch nil (list vid) 12 ch eo (vec-ref cx 14) fmask loc-v loc-n))))
     (if (fx>= (i64-vec-ref lv1 loc-n) 0) lv1
-      (let* ((q-eo (get eo vid))
-             (e-elig (if (xa-air-ra-iv-crosses-any-p iv) eligible (fxand eligible (vec-ref cx 10)))))
+      (let* ((q-eo (xa-air-ra-ch-get eo vid))
+             (e-elig (if (xa-air-ra-iv-crosses-any-p iv) fmask (fxand fmask (vec-ref cx 10)))))
         (if (or (fx= e-elig 0) (null q-eo)) (i64-vec-set lv1 loc-n -1)
-          (xa-air-ra-chain-walk q-eo nil (list vid) 12 ch eo (vec-ref cx 14) e-elig active rs s lv1 loc-n))))))
+          (xa-air-ra-chain-walk q-eo nil (list vid) 12 ch eo (vec-ref cx 14) e-elig lv1 loc-n))))))
 
 ;; Stably partitions one contiguous same-start run (`s >= 0`) so intervals with outgoing edge-copy partners come first.
 (def- xa-air-ra-prio-run (xs (s i64) hi lo)
@@ -2468,9 +2471,17 @@
         (xa-air-ra-prio-run (cdr xs) s hi (cons iv lo))))
     (cons (xa-rev-prepend hi (reverse lo)) xs)))
 
+;; Zero-alloc check: true iff any equal-start run (`s >= 0`) has an un-partnered interval before a partnered one.
+(def- xa-air-ra-prio-needed-p (xs) -> bool
+  (if (or (null xs) (null (cdr xs))) nil
+    (let* ((a (car xs)) (b (car (cdr xs))) (sa (vec-ref a 2)))
+      (if (and (fx>= sa 0) (fx= sa (vec-ref b 2)) (null (xa-air-ra-iv-eout a)) (not (null (xa-air-ra-iv-eout b)))) t
+        (xa-air-ra-prio-needed-p (cdr xs))))))
+
 ;; Reorders ties at equal start positions (`s >= 0`) so partnered block params allocate before un-partnered siblings.
 (def xa-air-ra-prio-same-start (xs acc)
   (cond
+    ((and (null acc) (not (xa-air-ra-prio-needed-p xs))) xs)
     ((null xs) (reverse acc))
     ((or (null (cdr xs)) (fx< (vec-ref (car xs) 2) 0) (not (fx= (vec-ref (car xs) 2) (vec-ref (car (cdr xs)) 2))))
      (xa-air-ra-prio-same-start (cdr xs) (cons (car xs) acc)))

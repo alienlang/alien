@@ -2968,3 +2968,17 @@
         ((or (fx= op 3) (fx= op 142)) (if (fx= (nth 1 ins) 5) (fxor opm 8) opm))
         ((or (and (fx>= op 79) (fx<= op 119)) (and (fx>= op 151) (fx<= op 262)) (and (fx>= op 413) (fx<= op 418))) (fxor opm 4))
         (t opm)))
+
+;; Classify surviving frame stores before building either scratch-slot analysis: 0 none, 1 possible DSE,
+;; 2 possible temp save and DSE. For uncounted frames -8 is an upper bound on both passes' slot floors.
+;; Neither temp-save removal nor the intervening slot-load forwarding creates stores.
+(def xa-be-x64-peep-slot-mode (xs fr (lo i64) (hi i64) (mode i64)) -> i64
+  (if (null xs) mode
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (and (or (fx= op 3) (fx= op 142)) (fx= (cadr ins) 5) (fx< (nth 2 ins) hi) (fx>= (nth 2 ins) lo))
+        (let ((off (nth 2 ins)))
+          (if (and (fx= op 3) (not (fx= (nth 3 ins) 4)) (not (fx= (nth 3 ins) 5))
+                   (or (equal off (xa-be-x64-fr-tmp0 fr)) (equal off (xa-be-x64-fr-tmp1 fr))
+                       (equal off (xa-be-x64-fr-tmp2 fr)) (equal off (xa-be-x64-fr-tmp3 fr))))
+            2 (xa-be-x64-peep-slot-mode (cdr xs) fr lo hi 1)))
+        (xa-be-x64-peep-slot-mode (cdr xs) fr lo hi mode)))))

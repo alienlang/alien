@@ -170,12 +170,9 @@
 ;; Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"` (preventing recursive
 ;; tracing when the tracer calls `xa-std-json-str` -> `xa-json-*` escapers, or traced key sorts reach `xa-u32-cmp`).
 (def xa-trace-std-helper-p ((fname str)) -> bool
-  (let ((n (len fname)))
-    (or (and (>= n 7) (equal (sub fname 0 7) "xa-std-"))
-        (and (>= n 8) (equal (sub fname 0 8) "xa-json-"))
-        (and (>= n 7) (equal (sub fname 0 7) "xa-u32-"))
-        (and (>= n 8) (equal (sub fname 0 8) "xa-kcmp-"))
-        (and (>= n 8) (equal (sub fname 0 8) "xa-pvec-")))))
+  (and (fx>= (len fname) 7) (fx= (byte fname 0) 120)
+       (or (string-eq-at fname 0 "xa-std-") (string-eq-at fname 0 "xa-json-") (string-eq-at fname 0 "xa-u32-")
+           (string-eq-at fname 0 "xa-kcmp-") (string-eq-at fname 0 "xa-pvec-"))))
 
 ;; Tests whether a function name matches the `--trace` filter; wildcard `*` excludes internal stdlib helpers.
 (def xa-trace-matches-p (tfn (fname str)) -> bool
@@ -1599,7 +1596,7 @@
       (cond
         ((or (equal c 0) (equal c "bool") (equal c "list")) c)
         ((equal c 1) "opt:i64")
-        ((and (stringp c) (>= (len c) 4) (equal (sub c 0 4) "opt:")) c)
+        ((and (stringp c) (string-eq-at c 0 "opt:")) c)
         ((stringp c) (cat "opt:" c))
         ((and (pairp c) (eq (car c) 'opt)) c)
         ((xa-norm-or-desc-p c) (cons 'opt c))
@@ -1720,36 +1717,27 @@
            (t (cat "struct:" hs)))))
       (t 0))))
 
-;; Maps a lowercased atomic type symbol to `0` (`any`), `1` (`i64`), a primitive tag, or `"struct:<name>"`.
+;; Maps a lowercased atomic type symbol to `0` (`any`), `1` (`i64`), a primitive tag, or `"struct:<name>"` via byte-0 dispatch.
 (def xa-norm-sym-type (s)
-  (cond
-    ((or (equal s "any") (equal s "t") (equal s "nil")) 0)
-    ((or (equal s "i64") (equal s "fixnum")) 1)
-    ((equal s "int") "int")
-    ((or (equal s "num") (equal s "number")) "num")
-    ((or (equal s "f64") (equal s "float")) "f64")
-    ((or (equal s "bool") (equal s "boolean")) "bool")
-    ((or (equal s "str") (equal s "string")) "str")
-    ((or (equal s "sym") (equal s "symbol")) "sym")
-    ((equal s "slice") "slice")
-    ((equal s "strbuf") "strbuf")
-    ((equal s "ext-bytes") "ext-bytes")
-    ((equal s "mut-bytes") "mut-bytes")
-    ((or (equal s "f64-vec")
-       (equal s "i64-vec")
-       (equal s "f32-vec")
-       (equal s "i32-vec")
-       (equal s "u8-vec"))
-     s)
-    ((or (equal s "vec") (equal s "vector")) "vec")
-    ((equal s "pvec") "pvec")
-    ((equal s "map") "map")
-    ((equal s "pid") "pid")
-    ((equal s "pair") "pair")
-    ((equal s "list") "list")
-    ((or (equal s "fn") (equal s "function")) "fn")
-    ((equal s "future") "future")
-    (t (cat "struct:" s))))
+  (let ((r (if (or (not (stringp s)) (fx= (len s) 0)) nil
+             (case (byte s 0)
+               (97 (if (equal s "any") 'any nil))
+               (98 (if (or (equal s "bool") (equal s "boolean")) "bool" nil))
+               (101 (if (equal s "ext-bytes") "ext-bytes" nil))
+               (102 (cond ((or (equal s "f64") (equal s "float")) "f64") ((or (equal s "fn") (equal s "function")) "fn")
+                          ((or (equal s "f64-vec") (equal s "f32-vec")) s) ((equal s "fixnum") 1) ((equal s "future") "future") (t nil)))
+               (105 (cond ((equal s "i64") 1) ((equal s "int") "int") ((or (equal s "i64-vec") (equal s "i32-vec")) s) (t nil)))
+               (108 (if (equal s "list") "list" nil))
+               (109 (cond ((equal s "map") "map") ((equal s "mut-bytes") "mut-bytes") (t nil)))
+               (110 (cond ((equal s "nil") 'any) ((or (equal s "num") (equal s "number")) "num") (t nil)))
+               (112 (cond ((equal s "pair") "pair") ((equal s "pvec") "pvec") ((equal s "pid") "pid") (t nil)))
+               (115 (cond ((or (equal s "str") (equal s "string")) "str") ((or (equal s "sym") (equal s "symbol")) "sym")
+                          ((equal s "slice") "slice") ((equal s "strbuf") "strbuf") (t nil)))
+               (116 (if (equal s "t") 'any nil))
+               (117 (if (equal s "u8-vec") "u8-vec" nil))
+               (118 (if (or (equal s "vec") (equal s "vector")) "vec" nil))
+               (else nil)))))
+    (cond ((eq r 'any) 0) ((not (null r)) r) (t (cat "struct:" s)))))
 
 ;; Formats an internal gradual-type tag (`0`, `1`, string, or `(or ...)` / `(opt ...)` descriptor) back into a displayable name for error messages.
 (def xa-typ-name (typ)
@@ -1774,16 +1762,16 @@
   (if (null xs) acc (xa-typ-name-join (cdr xs) (cat acc (cat " " (xa-typ-name (car xs)))))))
 
 ;; Tests whether an internal gradual type represents a user-defined struct or ADT (`"struct:..."`).
-(def xa-typ-is-struct-p (tp) (and (stringp tp) (>= (len tp) 7) (equal (sub tp 0 7) "struct:")))
+(def xa-typ-is-struct-p (tp) (and (stringp tp) (fx>= (len tp) 7) (fx= (byte tp 0) 115) (string-eq-at tp 0 "struct:")))
 
 ;; Tests whether an internal gradual type represents a nullable wrapper (`"opt:..."`).
-(def xa-typ-is-opt-p (tp) (and (stringp tp) (>= (len tp) 4) (equal (sub tp 0 4) "opt:")))
+(def xa-typ-is-opt-p (tp) (and (stringp tp) (fx>= (len tp) 4) (fx= (byte tp 0) 111) (string-eq-at tp 0 "opt:")))
 
 ;; Unwraps an `"opt:..."` internal gradual type to its underlying non-nullable code (`"opt:i64"` -> `1`).
 (def xa-typ-opt-inner (tp) (let ((s (sub tp 4 (len tp)))) (if (equal s "i64") 1 s)))
 
 ;; Tests whether an internal gradual type represents a fixed-arity tuple (`"tup:..."`).
-(def xa-typ-is-tup-p (tp) (and (stringp tp) (>= (len tp) 4) (equal (sub tp 0 4) "tup:")))
+(def xa-typ-is-tup-p (tp) (and (stringp tp) (fx>= (len tp) 4) (fx= (byte tp 0) 116) (string-eq-at tp 0 "tup:")))
 
 ;; Exact-integer and numeric widening of the mono pass's descriptors: `i64 <: int <: num` and `f64 <: num`
 ;; hold one way only; signed 62..64-bit integer literals (`"i64b"`) widen to `i64`, `int`, and `num` (matching
@@ -1840,7 +1828,7 @@
           (let ((hit (xa-sb-get-val sname st)))
             (cond
               ((not (null hit)) hit)
-              ((and (>= (len sname) 7) (equal (sub sname 0 7) "struct:")) nil)
+              ((string-eq-at sname 0 "struct:") nil)
               (t (xa-sb-get-val (cat "struct:" (string-downcase sname)) st)))))))))
 
 ;; Looks up an ADT's metadata entry in `stypes`, normalizing bare or `"struct:"` keys to `"data:<name>"`.
@@ -1854,8 +1842,8 @@
           (let* ((low (string-downcase dname))
                  (key
                    (cond
-                     ((and (>= (len low) 5) (equal (sub low 0 5) "data:")) low)
-                     ((and (>= (len low) 7) (equal (sub low 0 7) "struct:"))
+                     ((string-eq-at low 0 "data:") low)
+                     ((string-eq-at low 0 "struct:")
                       (cat "data:" (sub low 7 (len low))))
                      (t (cat "data:" low)))))
             (xa-sb-get-val key st)))))))
@@ -1879,7 +1867,7 @@
 (def xa-typ-stypes-generic-p (sname stypes)
   (if (or (null (stringp sname)) (null stypes))
     nil
-    (let* ((base (if (and (>= (len sname) 7) (equal (sub sname 0 7) "struct:"))
+    (let* ((base (if (string-eq-at sname 0 "struct:")
                    (sub sname 7 (len sname))
                    (string-downcase sname)))
            (hit (xa-sb-get-val (cat " ?typmeta:" base) stypes)))
@@ -1915,44 +1903,7 @@
     (let ((rec (xa-typ-struct-rec st mod)))
       (cond ((null rec) nil) ((< (car rec) 0) nil) (t (xa-typ-all-i64-fields-p (cdr rec)))))))
 
-;; Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
-;; True when 1-byte arity code `c` (`0`..`7`, `9`, or `a` for `{1, 2}`) matches `argc` (exact `equal`, safe for any value).
-(def- xa-typ-arity-ok-p ((c i64) argc)
-  (case c
-    (48 (equal argc 0))
-    (49 (equal argc 1))
-    (50 (equal argc 2))
-    (51 (equal argc 3))
-    (52 (equal argc 4))
-    (53 (equal argc 5))
-    (54 (equal argc 6))
-    (55 (equal argc 7))
-    (57 (equal argc 9))
-    (97 (or (equal argc 1) (equal argc 2)))
-    (else nil)))
-
-;; Return 1 when builtin `(hname argc)` statically returns a fixnum (`i64`), else 0.
-(def- xa-typ-builtin-ret-fix (hname argc)
-  (cond
-    ((and (equal argc 2) (xa-word-pure2-p hname)) 1)
-    ((xa-typ-arity-ok-p (xa-kv-code hname " ffi-null-ptr:0 gc-trim!:0 sys-wall-seconds:0 sys-eaccess-x-status:1 fx-:a string-length:1 char-code:1 length:1 vec-len:1 len:1 map-len:1 pvec-len:1 slice-len:1 f64-vec-len:1 i64-vec-len:1 f32-vec-len:1 i32-vec-len:1 u8-vec-len:1 u8-vec-sum:1 strbuf-len:1 ffi-alloc-buf:1 ffi-secret-alloc:1 ffi-handle-new:1 ffi-handle-poison:1 ffi-handle-free:1 ffi-handle-valid-p:1 ext-bytes-len:1 mut-bytes-len:1 i64-popcnt:1 i64-ctz:1 i64-clz:1 fx+:2 fx*:2 fx/:2 fxmod:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 char-code-at:2 byte:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-html-special:2 slice-ref:2 i32-vec-ref:2 u8-vec-ref:2 i64-vec-count-distinct-sel:2 ffi-ptr-add:2 ffi-read-i64:2 ffi-read-i64-fx:2 ffi-read-i32:2 ffi-read-u32:2 ffi-read-u16:2 ffi-read-u32-be:2 ffi-read-u8:2 ffi-atomic-load-acq-u32:2 ffi-crc32c:2 ffi-zeroize!:2 ffi-handle-set:2 ffi-handle-put:2 ext-bytes-u8-at:2 ext-bytes-u16-at:2 ext-bytes-u32-at:2 mut-bytes-u8-at:2 mut-bytes-u16-at:2 mut-bytes-u32-at:2 string-find:3 bytes-find-byte:3 bytes-crc32c:3 u8-vec-find:3 u8-vec-eq16-mask:3 ffi-write-bytes:3 adler32-combine:3 secret-slot-aes128-hp-mask5:3 bytes-find-json-special:3 bytes-skip-json-ws:3 ffi-find-json-special:3 ffi-skip-json-ws:3 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 ffi-memcpy:3 ffi-memmove:3 ffi-memset:3 ffi-write-f64-vec:3 ffi-write-i64-vec:3 ffi-write-i32-vec:3 ffi-crc32:3 ffi-crc32c-update:3 ffi-atomic-xadd-u32!:3 bytes-find-byte-in:4 sys-fd-write-bytes:4 crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 ffi-write-leb128:4 ffi-write-zigzag:4 ffi-write-i64-dec:4 ffi-find-byte:4 ffi-atomic-cas-u32!:4 ext-bytes-crc32c:4 ext-bytes-cmp-str-range:4 i32-vec-cms3-sum:4 ffi-copy-at:5 ffi-parse-i64-to:5 ffi-parse-f64-to:5 ffi-read-leb128-to:5 ffi-read-zigzag-to:5 ffi-read-zigzag-array:5 ffi-write-zigzag-from:5 ffi-write-zigzag-array:5 ffi-scan-copy-json-str:6 ") argc)
-     1)
-    ((xa-word-zc-ffi-argc-ok-p hname argc) 1)
-    (t 0)))
-
-;; Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
-(def- xa-typ-builtin-ret-bool (hname argc)
-  (if (xa-typ-arity-ok-p (xa-kv-code hname " bytes-span-eq:3 ffi-span-eq:3 ext-bytes-eq-str-at:3 ffi-memeq:5 ext-bytes-f32-certify-slab:5 null:1 not:1 pairp:1 numberp:1 integerp:1 fixnump:1 stringp:1 symbolp:1 vecp:1 pvecp:1 mapp:1 pidp:1 slicep:1 f64p:1 i64-vecp:1 f64-vecp:1 f32-vecp:1 i32-vecp:1 u8-vecp:1 strbufp:1 ext-bytes-p:1 mut-bytes-p:1 functionp:1 futurep:1 unix-close:1 ffi-ptr-null?:1 shm-ring-close:1 secret-slot-live-p:1 sys-eaccess-x:1 eq:2 equal:2 map-has:2 has:2 slice-eq:2 ext-bytes-eq:2 unix-write:2 fx<:2 fx>:2 fx<=:2 fx>=:2 fx=:2 f64<:2 f64>:2 f64=:2 <:2 >:2 <=:2 >=:2 =:2 u8-vec-eq-range:5 ") argc)
-    "bool"
-    0))
-
-;; Builtin gradual-type return table partition for string (`"str"`) primitives by arity.
-(def- xa-typ-builtin-ret-str (hname argc)
-  (let ((c (xa-kv-code hname " string-append:* cat:* string-downcase:1 number-to-string:1 sha256:1 symbol-to-string:1 slice-to-string:1 f64->str:1 bytes-concat:1 str:1 mmap-file:1 strbuf-to-str:1 hmac-sha256:2 string-ref:2 ffi-read-str:2 substring:3 sub:3 bytes-from-tvec:3 ext-bytes-to-str:3 ")))
-    (if (or (fx= c 42) (xa-typ-arity-ok-p c argc)) "str" 0)))
-
-;; Infers the gradual return type of a builtin call at a given arity across scalar, typed-vec, map, slice, and pid ops.
-;; True when 1-byte arity code `ac` (`*` or `0`..`9` or `a`=10) matches `argc` (exact `equal`, safe for any value).
+;; True when 1-byte arity code `ac` (`*`, `0`..`9`, `a`=10, `b`=1 or 2) matches `argc` (exact `equal`, safe for any value).
 (def- xa-typ-ret-other-arity-ok ((ac i64) argc)
   (case ac
     (42 t)
@@ -1967,11 +1918,15 @@
     (56 (equal argc 8))
     (57 (equal argc 9))
     (97 (equal argc 10))
+    (98 (or (equal argc 1) (equal argc 2)))
     (else nil)))
 
-;; Decodes 1-byte return-type tag `tc` for `xa-typ-builtin-ret-other`.
+;; Decodes 1-byte return-type tag `tc` for `xa-typ-builtin-ret` (`r`=fixnum `1`, `s`="bool", `t`="str").
 (def- xa-typ-ret-other-decode ((tc i64))
   (case tc
+    (114 1)
+    (115 "bool")
+    (116 "str")
     (97 "int")
     (98 "ext-bytes")
     (99 "mut-bytes")
@@ -1991,26 +1946,64 @@
     (113 "pid")
     (else 0)))
 
-;; Flat table lookup for non-fix/bool/str gradual builtin return types (`hname:AT` entries).
-(def- xa-typ-builtin-ret-other (hname argc)
-  (if (xa-strbuf-update-p hname argc)
-    "strbuf"
-    (let* ((tbl " ffi-read-u64:2a ffi-read-ptr:2a ffi-read-u64-be:2a ffi-atomic-load-acq-i64:2a ffi-atomic-xadd-i64!:3a ffi-atomic-cas-i64!:4a ext-bytes-i64-at:2a ext-bytes-u64-at:2a mut-bytes-i64-at:2a ffi-xxh64:3a ext-bytes-from-str:1b ffi-ext-bytes-wrap:1b ext-bytes-slice:3b mut-bytes-set-u8!:3c mut-bytes-set-u16!:3c mut-bytes-set-u32!:3c mut-bytes-set-i64!:3c mut-bytes-fill!:4c mut-bytes-copy-from!:5c mut-bytes-swizzle4!:6c mut-bytes-color-conv!:9c mut-bytes-png-unfilter-row!:9c mut-bytes-yuv420-to-rgba!:9c strbuf-new:1d strbuf-clear!:1d f64:1e f64sqrt:1e f64-floor:1e f64-ceil:1e f64-trunc:1e f32-round:1e f64-vec-sum:1e f32-vec-sum:1e f64+:2e f64-:2e f64*:2e f64/:2e f64-vec-ref:2e f64-vec-dot:2e f32-vec-ref:2e f32-vec-dot:2e ffi-read-f64:2e ffi-read-f32:2e ffi-f64-dot-ptr:3e f64-vec-dot-sel:3e f64-vec-mask-dot:4e ext-bytes-f32-dot-at:4e ext-bytes-f32-l2-at:4e f32-vec-dot-at:5e f64-vec-from-list:1f f64-vec-add:2f f64-vec-mul:2f f64-vec-scale:2f ffi-read-f64-vec:2f f64-vec-axpy:3f f64-vec-set:3f f64-vec-mul-add1:3f ffi-read-f64-vec-into!:3f fd-mmap-read-f64-vec:3f bytes-to-f64-vec:3f f64-vec-scatter-add:5f f32-vec-dot-batch:8f ext-bytes-f32-dot-batch:9f f32-vec-dot-rows:7f f64-beam-merge:7f f32-beam-step:af f32-beam-search:af u8-vec-hamming-rows:6f u8-vec-adc-rows:6f f64-beam-reset:4f ext-bytes-f32-beam-search:4f f64-beam-pop:2f f64-beam-sort:3f f32-vec-from-list:1g f32-vec-make:2g f32-vec-add:2g f32-vec-scale:2g f32-vec-set:3g fd-mmap-read-f32-vec:3g bytes-to-f32-vec:3g i64-vec-make:2h i64-vec-from-list:1h ffi-read-i64-vec:2h i64-vec-set:3h fd-mmap-read-i64-vec:3h bytes-to-i64-vec:3h i32-vec-hist:4h i64-vec-ntt:4h i64-vec-pqmul:4h i64-vec-ecc:4h i64-vec-jpeg-fdct8x8:7h i32-vec-from-list:1i i32-vec-make:2i i32-vec-add:2i ffi-read-i32-vec:2i i32-vec-set:3i ffi-read-i32-vec-into!:3i fd-mmap-read-i32-vec:3i bytes-to-i32-vec:3i i32-vec-filter-sel:4i i32-vec-filter-range:5i f64-vec-filter-sel:5i i32-vec-jpeg-idct8x8:5i i32-vec-simd-batch:5i i32-vec-cms3-add:5i i32-vec-vp8l-xform:6i i32-vec-pack-cond:7i i32-vec-argon2-fill-block:7i u8-vec-resample-h:8i f32-vec-rng-select:ai u8-vec-from-list:1j u8-vec-make:2j ffi-read-bytes:2j sys-fd-read-bytes:2j u8-vec-set:3j u8-vec-set-u16:3j u8-vec-set-u32:3j u8-vec-set-u56:3j u8-vec-set-u64:3j ffi-read-bytes-into!:3j fd-mmap-read-u8:3j u8-vec-fill:4j i32-vec-mask-range:5j u8-vec-copy-str-2d:5j u8-vec-copy:5j f64-vec-mask-filter:6j u8-vec-lut256:6j u8-vec-swizzle4:6j u8-vec-vp8-lpf:6j u8-vec-deinterleave:7j u8-vec-interleave:7j u8-vec-blit-2d:8j u8-vec-byte-op:8j u8-vec-macc-u8:8j u8-vec-resample-v16:8j u8-vec-png-unfilter-row:9j ffi-read-cstr:2k string-to-symbol:1l slice-to-symbol:1l sym:1l slice:3m make-map:0n map-from-pairs:1n map-del:2n del:2n map-merge:2n map-put:3n pvec-empty:0o pvec-push:2o pvec-set:3o vec:*p __xa_par_vec:*p xa-jit-sandbox:*p xa-jit-sandbox-stats:*p xa-jit-sandbox-isolated:*p try-parse-lisp:1p pmap-vec:2p __xa_par_run:1p vec-set:3p self:0q spawn:2q make-pid:2q ")
-           (p (xa-kv-pos hname tbl)))
-      (if (and (fx>= p 0) (xa-typ-ret-other-arity-ok (char-code-at tbl p) argc))
-        (xa-typ-ret-other-decode (char-code-at tbl (fx+ p 1)))
-        (xa-word-ret-type hname argc)))))
+;; Looks up `hname` in a partitioned `" name:AT "` table and decodes its return type if `argc` matches, else 0.
+(def- xa-typ-ret-lookup (hname argc (tbl str))
+  (let ((p (xa-kv-pos hname tbl)))
+    (if (and (fx>= p 0) (xa-typ-ret-other-arity-ok (byte tbl p) argc))
+      (xa-typ-ret-other-decode (byte tbl (fx+ p 1)))
+      0)))
+
+;; Returns the partitioned `" name:AT "` sub-table for `hname` (length `n`, first byte `c0`, second byte `c1`), or nil.
+(def- xa-typ-ret-subtbl ((c0 i64) (c1 i64) (n i64))
+  (case c0
+    ((60 61 62) " <:2s <=:2s =:2s >:2s >=:2s ")
+    ((95 97 100 103 104 116 120) " __xa_par_vec:*p __xa_par_run:1p adler32-combine:3r adler32-update:4r del:2n gc-trim!:0r has:2s hmac-sha256:2t try-parse-lisp:1p xa-jit-sandbox:*p xa-jit-sandbox-stats:*p xa-jit-sandbox-isolated:*p ")
+    (98 " byte:2r bytes-skip-ws:2r bytes-scan-atom:2r bytes-find-html-special:2r bytes-find-byte:3r bytes-crc32c:3r bytes-find-json-special:3r bytes-skip-json-ws:3r bytes-find-byte-in:4r bytes-span-eq:3s bytes-concat:1t bytes-from-tvec:3t bytes-to-f64-vec:3f bytes-to-f32-vec:3g bytes-to-i64-vec:3h bytes-to-i32-vec:3i ")
+    (99 " char-code:1r char-code-at:2r crc32c-u8-vec:4r crc32c-str:4r crc32-ieee-u8-vec:4r crc32-ieee-str:4r cat:*t ")
+    (101 (if (fx< n 11) nil " ext-bytes-len:1r ext-bytes-u8-at:2r ext-bytes-u16-at:2r ext-bytes-u32-at:2r ext-bytes-crc32c:4r ext-bytes-cmp-str-range:4r ext-bytes-eq-str-at:3s ext-bytes-f32-certify-slab:5s ext-bytes-p:1s ext-bytes-eq:2s ext-bytes-to-str:3t ext-bytes-i64-at:2a ext-bytes-u64-at:2a ext-bytes-from-str:1b ext-bytes-slice:3b ext-bytes-f32-dot-at:4e ext-bytes-f32-l2-at:4e ext-bytes-f32-dot-batch:9f ext-bytes-f32-beam-search:4f "))
+    (102
+     (case c1
+       (120 " fx-:br fx+:2r fx*:2r fx/:2r fxmod:2r fxand:2r fxor:2r fxxor:2r fxshl:2r fxshr:2r fx<:2s fx>:2s fx<=:2s fx>=:2s fx=:2s ")
+       (54 " f64-vec-len:1r f64p:1s f64-vecp:1s f64<:2s f64>:2s f64=:2s f64->str:1t f64:1e f64sqrt:1e f64-floor:1e f64-ceil:1e f64-trunc:1e f64-vec-sum:1e f64+:2e f64-:2e f64*:2e f64/:2e f64-vec-ref:2e f64-vec-dot:2e f64-vec-dot-sel:3e f64-vec-mask-dot:4e f64-vec-from-list:1f f64-vec-add:2f f64-vec-mul:2f f64-vec-scale:2f f64-vec-axpy:3f f64-vec-set:3f f64-vec-mul-add1:3f f64-vec-scatter-add:5f f64-beam-merge:7f f64-beam-reset:4f f64-beam-pop:2f f64-beam-sort:3f f64-vec-filter-sel:5i f64-vec-mask-filter:6j ")
+       (102 " ffi-null-ptr:0r ffi-alloc-buf:1r ffi-secret-alloc:1r ffi-handle-new:1r ffi-handle-poison:1r ffi-handle-free:1r ffi-handle-valid-p:1r ffi-ptr-add:2r ffi-read-i64:2r ffi-read-i64-fx:2r ffi-read-i32:2r ffi-read-u32:2r ffi-read-u16:2r ffi-read-u32-be:2r ffi-read-u8:2r ffi-atomic-load-acq-u32:2r ffi-crc32c:2r ffi-zeroize!:2r ffi-handle-set:2r ffi-handle-put:2r ffi-write-bytes:3r ffi-find-json-special:3r ffi-skip-json-ws:3r ffi-memcpy:3r ffi-memmove:3r ffi-memset:3r ffi-write-f64-vec:3r ffi-write-i64-vec:3r ffi-write-i32-vec:3r ffi-crc32:3r ffi-crc32c-update:3r ffi-atomic-xadd-u32!:3r ffi-write-leb128:4r ffi-write-zigzag:4r ffi-write-i64-dec:4r ffi-find-byte:4r ffi-atomic-cas-u32!:4r ffi-copy-at:5r ffi-parse-i64-to:5r ffi-parse-f64-to:5r ffi-read-leb128-to:5r ffi-read-zigzag-to:5r ffi-read-zigzag-array:5r ffi-write-zigzag-from:5r ffi-write-zigzag-array:5r ffi-scan-copy-json-str:6r ffi-span-eq:3s ffi-memeq:5s ffi-ptr-null?:1s ffi-read-str:2t ffi-read-u64:2a ffi-read-ptr:2a ffi-read-u64-be:2a ffi-atomic-load-acq-i64:2a ffi-atomic-xadd-i64!:3a ffi-atomic-cas-i64!:4a ffi-xxh64:3a ffi-ext-bytes-wrap:1b ffi-read-f64:2e ffi-read-f32:2e ffi-f64-dot-ptr:3e ffi-read-f64-vec:2f ffi-read-f64-vec-into!:3f ffi-read-i64-vec:2h ffi-read-i32-vec:2i ffi-read-i32-vec-into!:3i ffi-read-bytes:2j ffi-read-bytes-into!:3j ffi-read-cstr:2k ")
+       ((51 100 105 117) " f32-vec-len:1r f32-vecp:1s f32-round:1e f32-vec-sum:1e f32-vec-ref:2e f32-vec-dot:2e f32-vec-dot-at:5e f32-vec-dot-batch:8f f32-vec-dot-rows:7f f32-beam-step:af f32-beam-search:af f32-vec-from-list:1g f32-vec-make:2g f32-vec-add:2g f32-vec-scale:2g f32-vec-set:3g f32-vec-rng-select:ai fd-mmap-read-f64-vec:3f fd-mmap-read-f32-vec:3g fd-mmap-read-i64-vec:3h fd-mmap-read-i32-vec:3i fd-mmap-read-u8:3j fixnump:1s functionp:1s futurep:1s ")
+       (else nil)))
+    (105 " i32-vec-len:1r i32-vec-ref:2r i32-vec-cms3-sum:4r i32-vecp:1s i32-vec-hist:4h i32-vec-from-list:1i i32-vec-make:2i i32-vec-add:2i i32-vec-set:3i i32-vec-filter-sel:4i i32-vec-filter-range:5i i32-vec-jpeg-idct8x8:5i i32-vec-simd-batch:5i i32-vec-cms3-add:5i i32-vec-vp8l-xform:6i i32-vec-pack-cond:7i i32-vec-argon2-fill-block:7i i32-vec-mask-range:5j i64-vec-len:1r i64-popcnt:1r i64-ctz:1r i64-clz:1r i64-vec-count-distinct-sel:2r i64-vecp:1s i64-vec-make:2h i64-vec-from-list:1h i64-vec-set:3h i64-vec-ntt:4h i64-vec-pqmul:4h i64-vec-ecc:4h i64-vec-jpeg-fdct8x8:7h integerp:1s ")
+    (108 " length:1r len:1r ")
+    (109 (if (fx= c1 117)
+           " mut-bytes-len:1r mut-bytes-u8-at:2r mut-bytes-u16-at:2r mut-bytes-u32-at:2r mut-bytes-p:1s mut-bytes-i64-at:2a mut-bytes-set-u8!:3c mut-bytes-set-u16!:3c mut-bytes-set-u32!:3c mut-bytes-set-i64!:3c mut-bytes-fill!:4c mut-bytes-copy-from!:5c mut-bytes-swizzle4!:6c mut-bytes-color-conv!:9c mut-bytes-png-unfilter-row!:9c mut-bytes-yuv420-to-rgba!:9c "
+           " map-len:1r mapp:1s map-has:2s make-map:0n map-from-pairs:1n map-del:2n map-merge:2n map-put:3n make-pid:2q mmap-file:1t "))
+    (110 " null:1s not:1s numberp:1s number-to-string:1t ")
+    (112 (if (fx< n 4) nil " pvec-len:1r pairp:1s pvecp:1s pidp:1s pvec-empty:0o pvec-push:2o pvec-set:3o pmap-vec:2p "))
+    (115 (if (or (fx= c1 116) (fx= c1 117))
+           " string-length:1r strbuf-len:1r string-find:3r stringp:1s strbufp:1s string-append:*t string-downcase:1t str:1t strbuf-to-str:1t string-ref:2t strbuf-new:1d strbuf-clear!:1d string-to-symbol:1l substring:3t sub:3t "
+           " sys-wall-seconds:0r sys-eaccess-x-status:1r sys-fd-read-ptr:3r sys-fd-read-exact-ptr:3r sys-fd-write-ptr:3r sys-fd-write-bytes:4r symbolp:1s sys-eaccess-x:1s symbol-to-string:1t sys-fd-read-bytes:2j sym:1l secret-slot-aes128-hp-mask5:3r secret-slot-live-p:1s self:0q shm-ring-close:1s sha256:1t slice-len:1r slice-ref:2r slicep:1s slice-eq:2s slice-to-string:1t slice-to-symbol:1l slice:3m spawn:2q "))
+    (117 " u8-vec-len:1r u8-vec-sum:1r u8-vec-ref:2r u8-vec-find:3r u8-vec-eq16-mask:3r u8-vecp:1s u8-vec-eq-range:5s u8-vec-hamming-rows:6f u8-vec-adc-rows:6f u8-vec-resample-h:8i u8-vec-from-list:1j u8-vec-make:2j u8-vec-set:3j u8-vec-set-u16:3j u8-vec-set-u32:3j u8-vec-set-u56:3j u8-vec-set-u64:3j u8-vec-fill:4j u8-vec-copy-str-2d:5j u8-vec-copy:5j u8-vec-lut256:6j u8-vec-swizzle4:6j u8-vec-vp8-lpf:6j u8-vec-deinterleave:7j u8-vec-interleave:7j u8-vec-blit-2d:8j u8-vec-byte-op:8j u8-vec-macc-u8:8j u8-vec-resample-v16:8j u8-vec-png-unfilter-row:9j unix-close:1s unix-write:2s ")
+    (118 " vec-len:1r vecp:1s vec:*p vec-set:3p ")
+    (else nil)))
 
 ;; Infers the gradual return type of a builtin call at a given arity across scalar, typed-vec, map, slice, and pid ops.
 (def xa-typ-builtin-ret (hname argc)
-  (let ((fx (xa-typ-builtin-ret-fix hname argc)))
-    (if (not (equal fx 0))
-      fx
-      (let ((bl (xa-typ-builtin-ret-bool hname argc)))
-        (if (not (equal bl 0))
-          bl
-          (let ((sr (xa-typ-builtin-ret-str hname argc)))
-            (if (not (equal sr 0)) sr (xa-typ-builtin-ret-other hname argc))))))))
+  (if (not (stringp hname))
+    0
+    (let ((n (len hname)))
+      (if (fx= n 0)
+        0
+        (let ((c0 (byte hname 0)) (c1 (if (fx> n 1) (byte hname 1) 0)))
+          (cond
+            ((and (fx= c0 99) (fx< n 9)) (if (and (fx= n 3) (equal hname "cat")) "str" 0))
+            ((and (fx= c0 101) (fx<= n 5))
+             (if (and (equal argc 2) (or (equal hname "eq") (equal hname "equal"))) "bool" 0))
+            (t
+             (let* ((tbl (xa-typ-ret-subtbl c0 c1 n))
+                    (r (if (null tbl) 0 (xa-typ-ret-lookup hname argc tbl))))
+               (cond
+                 ((not (equal r 0)) r)
+                 ((and (equal argc 2) (fx>= n 7) (or (fx= c0 98) (fx= c0 102) (fx= c0 117)) (xa-word-pure2-p hname)) 1)
+                 ((and (fx= c0 102) (fx= c1 102) (xa-word-zc-ffi-argc-ok-p hname argc)) 1)
+                 ((and (fx= c0 115) (fx= c1 116) (xa-strbuf-update-p hname argc)) "strbuf")
+                 ((case c0 ((97 98 99 102 105 115 117 118) t) (else nil)) (xa-word-ret-type hname argc))
+                 (t 0))))))))))
 
 ;; Skips leading `!cap` effect markers before an executable `lambda` body.
 (def- xa-mfl-skip-caps (xs)

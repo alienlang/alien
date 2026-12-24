@@ -282,13 +282,11 @@
 
 ;; Build pooled AOT ELF data with compact `BTBL3` (filtering unreferenced `def-` `xclo_*` via `live-m`), then append static quotes.
 (def xa-air-m4b-user-data-qs-live (mod qsd live-m)
-  (let ((data (xa-build-user-data-opts-live mod t 'btbl3 live-m)))
-    (if (null qsd) data (xa-append-fast data qsd))))
+  (xa-build-user-data-onto mod t 'btbl3 live-m qsd))
 
 ;; Build pooled relocatable-safe AOT data (`BTBL2`), then append the separately laid-out static quote images when present.
 (def xa-air-m4b-user-data-qs (mod qsd)
-  (let ((data (xa-build-user-data-opts-live mod t t nil)))
-    (if (null qsd) data (xa-append-fast data qsd))))
+  (xa-build-user-data-onto mod t t nil qsd))
 
 ;; Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment.
 (def xa-air-m4b-compile-init-program (cmod top-fn sst)
@@ -755,8 +753,9 @@
            (r3 (xa-air-m4b-lower-opt-jit-one-on (car hfuncs) data-kinds kd-ctx on-p))
            (afn3 (xa-on-v r3 on-p))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
+           (host (and (xa-cmod-compiler-host-p mod) (not (xa-cmod-o2-p mod)) (null pctx) (null (xa-cmod-xcmdbg mod))))
            (flm (if on-p (put fn-lbl-map '__on-p t) fn-lbl-map))
-           (res (xa-air-m4b-compile-fused-fn afn4 flm data-map mod target ptw-nogc nhr-ctx)))
+           (res (xa-air-m4b-compile-fused-fn afn4 (if host (xa-air-m4b-host-emit-map afn4 flm) flm) data-map mod target ptw-nogc nhr-ctx)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -768,9 +767,10 @@
                (nq (xa-cmod-xcmquos new-mod))
                (qsl (if (eq nq (xa-cmod-xcmquos mod)) nil (xa-qs-new-lbls nq (xa-cmod-xcmquos mod) new-mod nil)))
                (opt (if (null qsl) opt0 (xa-qs-rewrite-ir opt0 qsl nil)))
-               (streamed (xa-par-stream-fn-mode opt sst sdefs (xa-air-fn-user-stream-mode afn4))))
+               (out (if (and host (fx<= (xa-list-len (xa-air-fn-params afn4)) 2)) (xa-air-m4b-host-thread opt opt new-mod 12) (cons opt new-mod)))
+               (streamed (xa-par-stream-fn-mode (car out) sst sdefs (xa-air-fn-user-stream-mode afn4))))
           (xa-air-m4b-par-fused-stream-jit-loop (cdr hfuncs) data-kinds fn-lbl-map data-map
-            (xa-par-reset-code new-mod) (car streamed) (cdr streamed) target ptw-nogc nhr-ctx
+            (xa-par-reset-code (cdr out)) (car streamed) (cdr streamed) target ptw-nogc nhr-ctx
             bclo-seen bclo-acc rt-acc pctx kd-ctx))))))
 
 ;; Streaming 1-pass fused M4b worker loop for large chunks (>128 fns).
@@ -1120,21 +1120,16 @@
         (cons (list (xa-air-v-dst-name d) (xa-air-v-param-type d) facts) acc)))))
 
 ;; Walk only original blocks and preserve the original function when no call was changed.
-(def- xa-air-m4b-inline-blocks (blocks i n caller candidates ctx)
-  (let ((on-p (fx> (xa-list-len ctx) 10)))
-    (if (fx>= i n)
-      (let ((nf (if (and (fx= (nth 5 ctx) 0) (fx= (nth 7 ctx) 0)) caller
-                  (xa-air-opt-rebuild-fn caller (xa-air-list-to-vec (reverse (nth 4 ctx)))))))
-        (if on-p (cons nf (nth 10 ctx)) nf))
-      (let* ((blk (at blocks i))
-             (ins (xa-air-blk-insts blk))
-             (r (xa-air-m4b-inline-block ins 0 (len ins) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                  (xa-air-blk-attrs blk) (xa-air-blk-term blk) caller candidates nil ctx))
-             (ncold (and (fx< (fx+ i 1) n) (xa-air-v-has-attr-p (xa-air-blk-attrs (at blocks (fx+ i 1))) "cold")))
-             (nctx (if on-p
-                     (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 0 r) (nth 5 r) (nth 6 ctx) (nth 6 r) ncold (nth 7 r) (nth 8 r))
-                     (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 0 r) (nth 5 r) (nth 6 ctx) (nth 6 r) ncold (nth 7 r)))))
-        (xa-air-m4b-inline-blocks blocks (fx+ i 1) n caller candidates nctx)))))
+(def- xa-air-m4b-inline-blocks (blocks i n caller candidates thin r out on-p)
+  (if (fx>= i n)
+    (let ((nf (if (and (fx= (nth 5 r) 0) (fx= (nth 6 r) 0)) caller
+                (xa-air-opt-rebuild-fn caller (xa-air-list-to-vec (reverse out))))))
+      (if on-p (cons nf (nth 8 r)) nf))
+    (let* ((blk (vec-ref blocks i)) (ins (xa-air-blk-insts blk)))
+      (if (xa-air-opt-h-inline-insts-site-p ins 0 (vec-len ins) candidates (xa-air-fn-name caller))
+        (let ((next (xa-air-m4b-inline-step blk ins caller candidates thin r out on-p)))
+          (xa-air-m4b-inline-blocks blocks (fx+ i 1) n caller candidates thin next (car next) on-p))
+        (xa-air-m4b-inline-blocks blocks (fx+ i 1) n caller candidates thin r (cons blk out) on-p)))))
 
 ;; Look up per-caller splice reservation map for `fn` (`nil` when unreserved; empty map when budgeted caller has 0 slots).
 (def xa-air-m4b-caller-res (cres fn)
@@ -1149,9 +1144,8 @@
             (and (mapp res) (fx= (map-len res) 0) (fx= (map-len thin) 0))
             (not (xa-air-opt-h-inline-has-site-p blocks 0 nb candidates (xa-air-fn-name fn))))
       (if on-p (cons fn (map)) fn)
-      (let* ((c0 (list (xa-air-fn-valtbl fn) 0 (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)) 0 nil 0 thin 0
-                   (xa-air-v-has-attr-p (xa-air-blk-attrs (at blocks 0)) "cold") res))
-             (res-r (xa-air-m4b-inline-blocks blocks 0 nb fn candidates (if on-p (xa-append-fast c0 (list (map))) c0)))
+      (let* ((r0 (list nil (xa-air-fn-valtbl fn) 0 (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)) 0 0 0 res (if on-p (map) nil)))
+             (res-r (xa-air-m4b-inline-blocks blocks 0 nb fn candidates thin r0 nil on-p))
              (nf (if on-p (car res-r) res-r))
              (nf2 (if (eq nf fn) fn (xa-air-m4b-merge-jumps nf))))
         (if on-p (cons nf2 (cdr res-r)) nf2)))))
@@ -1305,7 +1299,7 @@
          (sc (xa-air-m4b-mj-scan blocks 0 nb (map) nil))
          (r (if (cdr sc)
               (list nil (map) nil)
-              (xa-air-m4b-mj-loop (car (xa-air-opt-blks-rpo blocks blkidx)) blocks blkidx (xa-air-blk-name (vec-ref blocks 0))
+              (xa-air-m4b-mj-loop (xa-air-opt-rpo-dense blocks blkidx (xa-air-opt-has-handler-p blocks 0 nb) nil) blocks blkidx (xa-air-blk-name (vec-ref blocks 0))
                 (car sc) (xa-air-fn-valtbl fn) (map) (map) (map)))))
     (if (fx= (map-len (nth 1 r)) 0)
       fn
@@ -1603,9 +1597,11 @@
              (rh1 (cond
                     (inline-p (xa-on-ret (xa-air-opt-h-known-clo-local hfuncs0) nil on-p))
                     ((and (not (null o1-ctx)) (eq (nth 3 o1-ctx) 'jit))
-                     (let* ((room (fx/ (fx* 60 (fx+ (xa-air-m4b-fns-insts hfuncs0 0) 200)) 1000))
-                            (p1 (xa-air-m4b-jit-thin-pass-on hfuncs0 (nth 0 o1-ctx) (nth 4 o1-ctx) room (fx/ room 3) nil nil on-p nil)))
-                       (xa-on-ret (nth 0 p1) (if (and on-p (nth 1 p1)) (nth 2 p1) nil) on-p)))
+                     (if (xa-cmod-compiler-host-p cmodp)
+                       (xa-air-m4b-host-leaves hfuncs0 (nth 0 o1-ctx) (nth 4 o1-ctx) on-p nil nil)
+                       (let* ((room (fx/ (fx* 60 (fx+ (xa-air-m4b-fns-insts hfuncs0 0) 200)) 1000))
+                              (p1 (xa-air-m4b-jit-thin-pass-on hfuncs0 (nth 0 o1-ctx) (nth 4 o1-ctx) room (fx/ room 3) nil nil on-p nil)))
+                         (xa-on-ret (nth 0 p1) (if (and on-p (nth 1 p1)) (nth 2 p1) nil) on-p))))
                     ((not (null o1-ctx)) (xa-air-m4b-o1-chunk-opt-on hfuncs0 o1-ctx data-kinds on-p))
                     (t (xa-on-ret hfuncs0 nil on-p))))
              (hfuncs1 (xa-on-v rh1 on-p))
@@ -2449,7 +2445,9 @@
 ;; `'jit`, else with `base-did = 0`) and optionally co-locate `_rmv` components; returns `(list chunks has-rc leaves micro leaf-data allows)`.
 (def xa-air-m4b-o1-par-prep-opts (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks do-rmv-p)
   (let* ((jit-p (eq do-rmv-p 'jit)) (rmv-p (and (not jit-p) (not (null do-rmv-p))))
-         (plan0 (if jit-p (xa-air-m4b-o1-leaf-ast-loop (xa-cmod-xcmfunord cmod0) (xa-cmod-xcmfuns cmod0) (xa-cmod-utbl cmod0) nil t (map))
+         (host (and jit-p (xa-cmod-compiler-host-p cmod0)))
+         (plan0 (if jit-p (xa-air-m4b-o1-leaf-ast-loop (if host (xa-air-m4b-host-names (xa-cmod-xcmfunord cmod0) nil) (xa-cmod-xcmfunord cmod0))
+                           (xa-cmod-xcmfuns cmod0) (xa-cmod-utbl cmod0) nil t (map))
                   (xa-air-m4b-o1-inline-plan cmod0)))
          (plan (if (fx= (map-len plan0) 0) plan0
                  (map-fold (lambda (acc k v) (let ((w (xa-air-l-dual-target (xa-sb-get-val k fn-sigs)))) (if (stringp w) (put acc w v) acc))) plan0 plan0)))
@@ -2926,3 +2924,38 @@
             (if (fx= (map-len ok-m) 0) fn
               (let ((rw (xa-air-t32-rw-blks blks 0 nb (car sc) ok-m (xa-air-fn-valtbl fn) (map) 0 nil nil)))
                 (if (not (cdr rw)) fn (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn (car rw))))))))))))
+
+;; Parse nonempty `ALIEN_POOL_MAX_WORKERS` value identically to `rt_w2p_env_max_workers` (`src/air/rt/xa_air_rt_w2_par_pool.aln`):
+;; non-digit, signed-i64 overflow, or 0 yields 1 total worker; 1..4 returns that low-worker cap; > 4 returns 0 (uncapped).
+(def xa-air-m4b-parse-pool-cap ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    (cond ((fx= acc 0) 1) ((fx<= acc 4) acc) (t 0))
+    (let ((ch (char-code-at s i)))
+      (if (or (fx< ch 48) (fx> ch 57))
+        1
+        (let ((d (fx- ch 48)))
+          (if (fx>= acc 115292150460684697)
+            (if (or (fx> acc 922337203685477580)
+                    (and (fx= acc 922337203685477580) (fx> d 7))
+                    (fx< (fx+ i 1) n))
+              1
+              0)
+            (xa-air-m4b-parse-pool-cap s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+
+;; Reads `ALIEN_POOL_MAX_WORKERS=` from `/proc/self/environ` (ignoring `ALIEN_PAR_WORKERS`), matching
+;; `rt_w2p_env_max_workers` (`0` when absent/empty/`> 4`, `1` on `0`/non-digit/signed-i64 overflow/`1`, `2..4` for `2..4`).
+;; An unreadable `/proc/self/environ` (execute-only binaries, non-procfs hosts) counts as `1` without adding `!exec`. Every
+;; answer yields the same bytes: a capped pool only trades wave overlap for a smaller live heap.
+(def xa-air-m4b-low-workers-n () -> i64 (!fs-ro !try)
+  (let ((pr (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (and (eq (at pr 0) 'ok) (stringp (at pr 1)))
+      (let* ((env (at pr 1)) (v1 (xa-be-wasm-env-find env 0 (len env) "ALIEN_POOL_MAX_WORKERS=" 23)))
+        (if (and (stringp v1) (fx> (len v1) 0)) (xa-air-m4b-parse-pool-cap v1 0 (len v1) 0) 0))
+      1)))
+
+;; True for a native build of a large module on one worker, the case that streams its waves with compacted state.
+(def xa-air-m4b-solo-p (cmod) -> bool (!fs-ro !try)
+  (and (not (xa-stage0-p)) (fx>= (xa-list-len (xa-cmod-xcmfunord cmod)) 4096) (fx= (xa-air-m4b-low-workers-n) 1)))
+
+;; Collect at a phase boundary of a `solo-p` build, where the live heap is small, instead of inside the next phase.
+(def xa-air-m4b-solo-gc (solo-p) (if solo-p (gc-trim!) 0))

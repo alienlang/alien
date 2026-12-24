@@ -79,7 +79,8 @@
            (cond
              ((or (and truth (fx= c0 97) (equal hn "and")) (and (null truth) (fx= c0 111) (equal hn "or")))
               (xa-typ-f64-test-vars (xa-air-l-cw-tself-seq-all args truth rem) env funs mset acc))
-             ((and (or (fx= c0 101) (fx= c0 95)) (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
+             ((and (or (fx= c0 101) (fx= c0 95)) (pairp args) (pairp (cdr args)) (null (cdr (cdr args)))
+                   (or (and (symbolp (car args)) (pairp (cadr args))) (and (pairp (car args)) (symbolp (cadr args)))))
               (let ((eqf (xa-sym-mono-eq-fact hn args env funs mset truth)))
                 (xa-typ-f64-test-vars rem env funs mset (if (null eqf) acc (cons eqf acc)))))
              ((and (pairp args) (null (cdr args)) (or (fx= c0 110) (fx= c0 102) (fx= c0 105) (fx= c0 95)))
@@ -102,10 +103,9 @@
                          acc)))))))
              (t (xa-typ-f64-test-vars rem env funs mset acc)))))
         ((and truth (symbolp test) (not (null test)) (not (null env)))
-         (let* ((vn (str test)) (hit (xa-avl-get vn env)) (tp (if (null hit) nil (cdr hit))))
+         (let* ((vn (str test)) (tp (get env vn)))
            (xa-typ-f64-test-vars rem env funs mset
-             (if (and (not (null hit))
-                      (or (equal tp "nil") (and (pairp tp) (equal (car tp) "uv")))
+             (if (and (or (equal tp "nil") (and (pairp tp) (equal (car tp) "uv")))
                       (null (xa-sb-has-p vn mset)))
                (cons (cons vn 'non-nil) acc)
                acc))))
@@ -213,10 +213,12 @@
         (and (not (null hit)) (equal (cdr hit) (cat "struct:" sn)))))))
 
 ;; Applies float facts to the selected branch of a test, pruning unreachable `else` branches of `match` struct checks.
+;; A test without facts keeps the input environment, unlike an impossible branch which returns nil.
 (def- xa-typ-f64-test-env (test truth env state)
-  (if (and (null truth) (xa-typ-struct-match-always-true-p test env state))
-    nil
-    (xa-typ-f64-refine (xa-typ-f64-test-vars (list (cons test truth)) env (nth 5 state) (nth 3 state) nil) env)))
+  (cond
+    ((not (xa-typ-fact-test-p test truth)) (cons t env))
+    ((and (null truth) (xa-typ-struct-match-always-true-p test env state)) nil)
+    (t (xa-typ-f64-refine (xa-typ-f64-test-vars (list (cons test truth)) env (nth 5 state) (nth 3 state) nil) env))))
 
 ;; Looks up a variable's gradual type in the local type environment, defaulting to `0` (`any`).
 (def xa-typ-env-get (nm env) (let ((hit (xa-avl-get nm env))) (if (null hit) 0 (cdr hit))))
@@ -264,10 +266,11 @@
 ;; Applies float facts after resolving any substitutions already established by the test, and prunes
 ;; unreachable `else` branches of `match`-generated struct checks when the scrutinee already has that struct type.
 (def xa-gtyp-f64-test-env (test truth env state subst)
-  (if (and (null truth) (xa-gtyp-struct-match-always-true-p test env state subst))
-    nil
-    (xa-gtyp-f64-refine (xa-typ-f64-test-vars (list (cons test truth)) (car env) (vec-ref state 1) (vec-ref state 4) nil)
-      env subst)))
+  (cond
+    ((not (xa-typ-fact-test-p test truth)) (cons t env))
+    ((and (null truth) (xa-gtyp-struct-match-always-true-p test env state subst)) nil)
+    (t (xa-gtyp-f64-refine (xa-typ-f64-test-vars (list (cons test truth)) (car env) (vec-ref state 1) (vec-ref state 4) nil)
+         env subst))))
 
 ;; Shadows a list of newly bound variable names (bare or typed pairs) to `0` (`any`) in the gradual type environment.
 (def xa-typ-env-shadow (syms env)
@@ -561,16 +564,21 @@
 ;; Looks up a callee's gradual return type (widening raw-i64 accessors in infer/sound mode and treating
 ;; direct self-calls as `"__err__"` bottom in return-inference mode).
 (def- xa-typ-eval-fn-ret (hn kstk state)
-  (let* ((fhit (xa-sb-get-val hn (nth 1 state))) (rt (if (null fhit) 0 (cdr fhit))))
-    (cond
-      ((not (equal rt 0))
-       (if (and (not (null (nth 4 state)))
-             (equal rt 1)
-             (xa-typ-fn-is-raw-i64-p hn (nth 5 state) (nth 2 state)))
-         (xa-typ-cont 0 kstk state)
-         (xa-typ-cont rt kstk state)))
-      ((and (eq (nth 4 state) t) (equal hn (car state))) (xa-typ-cont "__err__" kstk state))
-      (t (xa-typ-cont 0 kstk state)))))
+  (let ((fhit (xa-sb-get-val hn (nth 1 state))))
+    (xa-typ-eval-known-ret hn (if (null fhit) 0 (cdr fhit)) kstk state)))
+
+;; Apply raw-accessor and self-recursion rules to an already resolved return type, without
+;; looking up the signature again on every user call.
+(def- xa-typ-eval-known-ret (hn rt kstk state)
+  (cond
+    ((not (equal rt 0))
+     (if (and (not (null (nth 4 state)))
+           (equal rt 1)
+           (xa-typ-fn-is-raw-i64-p hn (nth 5 state) (nth 2 state)))
+       (xa-typ-cont 0 kstk state)
+       (xa-typ-cont rt kstk state)))
+    ((and (eq (nth 4 state) t) (equal hn (car state))) (xa-typ-cont "__err__" kstk state))
+    (t (xa-typ-cont 0 kstk state))))
 
 ;; Type-inference call dispatcher handling internal parallel ops, shadowing locals, struct/ADT constructors,
 ;; `vec-ref`/`at`/`put`, and builtins.
@@ -590,7 +598,7 @@
          (let ((lb (nth 4 (xa-parse-lambda-hdr (cdr (car args))))))
            (if (null lb) (xa-typ-cont 0 kstk state) (xa-typ-eval (xa-typ-last-expr lb) env kstk state)))
          (xa-typ-cont 0 kstk state)))
-      ((xa-nt-cast-head-p hn0) (xa-typ-cont (xa-nt-cast-code args (nth 2 state) (car state)) kstk state))
+      ((and (fx= c0 95) (xa-nt-cast-head-p hn0)) (xa-typ-cont (xa-nt-cast-code args (nth 2 state) (car state)) kstk state))
       ((not (null (xa-sb-has-p hn0 env))) (xa-typ-cont 0 kstk state))
       ((xa-sb-has-p hn0 (nth 5 state))
        (let* ((fhit (xa-sb-get-val hn0 (nth 1 state))) (rt (if (null fhit) 0 (cdr fhit))))
@@ -599,10 +607,10 @@
                (xa-pub-std-name-p hn0)
                (null (xa-sb-get-val (cat " ?user_std:" hn0) (nth 2 state))))
            (let ((bt (xa-typ-builtin-ret hn0 (xa-list-len args))))
-             (if (not (equal bt 0)) (xa-typ-cont bt kstk state) (xa-typ-eval-fn-ret hn0 kstk state)))
-           (xa-typ-eval-fn-ret hn0 kstk state))))
+             (if (not (equal bt 0)) (xa-typ-cont bt kstk state) (xa-typ-eval-known-ret hn0 rt kstk state)))
+           (xa-typ-eval-known-ret hn0 rt kstk state))))
       (t
-       (let* ((hn (xa-bi-name hn0)) (argc (xa-list-len args)) (b0 (if (fx> (len hn) 0) (byte hn 0) 0)))
+       (let* ((hn (if (fx= c0 95) (xa-bi-name hn0) hn0)) (argc (xa-list-len args)) (b0 (if (fx= c0 95) (byte hn 0) c0)))
          (case b0
            ((42 43 45 47)
             (if (and (fx= argc 2) (fx= (len hn) 1))
@@ -750,11 +758,7 @@
     ((numberp expr) (xa-typ-cont (xa-typ-int-lit-type expr) kstk state))
     ((stringp expr) (xa-typ-cont "str" kstk state))
     ((symbolp expr)
-     (let* ((nm (str expr)) (hit (xa-avl-get nm env)))
-       (cond
-         ((null (null hit)) (xa-typ-cont (cdr hit) kstk state))
-         ((equal nm "t") (xa-typ-cont "bool" kstk state))
-         (t (xa-typ-cont 0 kstk state)))))
+     (xa-typ-cont (xa-typ-local-type (str expr) env) kstk state))
     ((null (pairp expr)) (xa-typ-cont 0 kstk state))
     (t
      (let* ((hd (car expr)) (args (cdr expr)))
@@ -934,10 +938,6 @@
              (t (xa-typ-cont 0 rem state)))))
         (t (xa-typ-cont 0 rem state))))))
 
-;; Evaluates `xa-typ-eval` and maps unreachable `"__err__"` bottom results back to `0` (`any`).
-(def xa-typ-infer-val (expr env state)
-  (let ((r (xa-typ-eval expr env nil state))) (if (equal r "__err__") 0 r)))
-
 ;; Merges declared `i64` parameter types with inferred fixparam flags so codegen treats either as proven fixnum.
 (def- xa-typ-merge-fp-flags (ptypes pflags acc)
   (if (null ptypes)
@@ -1019,6 +1019,19 @@
                 (xa-typ-infer-round (cdr names) funs ftypes stypes msets)
                 (let ((nptypes (if (null ptypes) (xa-air-rt-pal-zeros (xa-list-len params) nil) ptypes)))
                   (xa-typ-infer-round (cdr names) funs (xa-sb-put fn (cons nptypes inf) ftypes) stypes msets))))))))))
+
+;; Infer simple atoms directly, mapping unreachable `"__err__"` bottom results back to `0` (`any`).
+(def xa-typ-infer-val (expr env state)
+  (let ((r (cond ((null expr) "nil")
+                 ((symbolp expr) (xa-typ-local-type (str expr) env))
+                 ((numberp expr) (if (f64p expr) "f64" (xa-typ-int-lit-type expr)))
+                 (t (xa-typ-eval expr env nil state)))))
+    (if (equal r "__err__") 0 r)))
+
+;; Resolve a scalar local without allocating a presence pair. A stored nil still shadows `t`.
+(def- xa-typ-local-type (nm env)
+  (let ((v (xa-sb-get-val nm env)))
+    (cond (v v) ((xa-sb-has-p nm env) nil) ((equal nm "t") "bool") (t 0))))
 
 ;; Expected argument-type table for `f32-vec`, `i32-vec`, and `u8-vec` builtins indexed by call arity and
 ;; argument position.
@@ -1311,7 +1324,7 @@
                       (cat " expected " (cat (xa-typ-name tk) (cat ", got " (xa-typ-name ta)))))))))))))))
 
 ;; Tests whether a non-generic gradual type is statically known to be non-numeric (unwrapping `opt:` for coarse legacy checking).
-(def- xa-typ-non-num-p (ta0)
+(def xa-typ-non-num-p (ta0)
   (let ((ta (if (xa-typ-is-opt-p ta0) (xa-typ-opt-inner ta0) ta0)))
     (cond
       ((xa-norm-or-desc-p ta) (xa-typ-non-num-all-p (cdr ta)))
@@ -1365,14 +1378,26 @@
     (let ((inner (sub t0 4 (len t0)))) (if (equal inner "i64") 1 (xa-typ-unwrap-opt-str inner)))
     t0))
 
+;; Only these tests can establish scalar or struct facts. Keep all internal aliases and
+;; generated predicates, including a false `and` that may still be a struct test.
+(def- xa-typ-fact-test-p (test truth)
+  (if (pairp test)
+    (case (car test)
+      ((and not f64p numberp integerp fixnump) t)
+      ((or null) (null truth))
+      ((eq equal)
+       (let ((a (cdr test)))
+         (and (pairp a) (pairp (cdr a))
+              (or (and (symbolp (car a)) (pairp (cadr a))) (and (pairp (car a)) (symbolp (cadr a)))))))
+      (else (and (symbolp (car test)) (let ((s (str (car test)))) (and (fx> (len s) 0) (fx= (at s 0) 95))))))
+    (and truth (symbolp test) (not (null test)))))
+
 ;; Unwraps `"opt:..."` on a non-mutated local variable in the else branch of an unshadowed `(null v)` / `(__xa_b_null v)` test.
 (def- xa-typ-null-else-env (test env state)
   (if (and (pairp test) (symbolp (car test)) (pairp (cdr test)) (null (cdr (cdr test))) (symbolp (nth 1 test)))
-    (let* ((rhn (str (car test)))
-           (bn (xa-bi-name rhn))
-           (unshad (or (xa-bi-alias-p rhn)
-                     (and (null (xa-sb-has-p rhn env)) (null (xa-sb-has-p rhn (nth 5 state)))))))
-      (if (and (equal bn "null") unshad)
+    (let ((hd (car test)))
+      (if (or (eq hd '__xa_b_null)
+              (and (eq hd 'null) (null (xa-sb-has-p "null" env)) (null (xa-sb-has-p "null" (nth 5 state)))))
         (let* ((vn (str (nth 1 test)))
                (mset (nth 4 state))
                (cur (if (xa-sb-has-p vn mset) 0 (xa-typ-env-get vn env))))
@@ -1405,14 +1430,16 @@
              state)))
         (t (xa-typ-pairp-env-loop rem env state))))))
 
-;; Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
+;; Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
 ;; `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 (def- xa-typ-chk-bi-args (hn argc args idx env state)
   (cond
     ((and (equal idx 0) (xa-vlu-bi-p hn argc)) (xa-vlu-mono-chk-bi hn argc args env state))
     ((null args) t)
+    ((and (fx= idx 0) (fx<= (len hn) 2) (xa-str-in hn "+" "-" "*" "/" "<" "<=" ">" ">=" "="))
+     (xa-typ-chk-num-ops hn args env state nil nil))
     (t
-    (let ((tk (xa-typ-bi-argk hn argc args idx env state)))
+    (let ((tk (xa-typ-builtin-arg-type hn argc idx)))
       (cond
         ((not (equal tk 0))
          (let* ((ta (xa-typ-infer-val (car args) env state))
@@ -1431,16 +1458,6 @@
                      (cat
                        hn
                        (cat " expected " (cat (xa-typ-name tk) (cat ", got " (xa-typ-name ta))))))))))))
-        ((xa-str-in hn "+" "-" "*" "/" "<" "<=" ">" ">=")
-         (let ((ta (xa-typ-infer-val (car args) env state)))
-           (if (xa-typ-non-num-p ta)
-             (error
-               (cat
-                 "Type error in "
-                 (cat
-                   (car state)
-                   (cat ": argument to " (cat hn (cat " expected numeric, got " (xa-typ-name ta)))))))
-             (xa-typ-chk-bi-args hn argc (cdr args) (+ idx 1) env state))))
         ((and (or (equal hn "car") (equal hn "cdr")) (equal argc 1) (not (numberp (car args))))
          (let ((ta (xa-typ-infer-val (car args) env state)))
            (if (xa-typ-non-pair-p ta)
@@ -1471,10 +1488,17 @@
                (car state)
                (cat ": return expected " (cat (xa-typ-name exp) (cat ", got " (xa-typ-name tr))))))))))))
 
+;; With no newtype predicates an atom in an unchecked result position has no remaining work.
+;; Parent call argument checks (including numeric exactness) always run before this walk.
+(def- xa-typ-push-call-pairs (args env rem)
+  (if (null args) rem
+    (xa-typ-push-call-pairs (cdr args) env (if (pairp (car args)) (xa-cl3 (car args) env 0 rem) rem))))
+
 ;; Bidirectional call-site checker validating return compatibility, callee/builtin argument types, and
 ;; recursively checking arguments.
 (def- xa-typ-chk-call (hn args expr env exp rem state)
-  (let* ((_nt (xa-nt-chk-mono-call hn args expr env exp state))
+  (let* ((has-nt (xa-sb-has-p " ?nt" (nth 2 state)))
+         (_nt (if has-nt (xa-nt-chk-mono-call hn args expr env exp state) t))
          (ok1 (if (equal exp 0) t (xa-typ-chk-ret expr env exp state)))
          (ok2
            (if (null (xa-sb-has-p hn env))
@@ -1488,10 +1512,14 @@
                       (xa-typ-chk-fn-args hn args ptypes env state)
                       t)))
                  ((null (xa-sb-has-p hn (nth 5 state)))
-                  (xa-typ-chk-bi-args (xa-bi-name hn) (xa-list-len args) args 0 env state))
+                  (case (car expr)
+                    ((eq equal cons list null not pairp symbolp stringp numberp len nth cadr cddr caar cdar vec) t)
+                    (else (xa-typ-chk-bi-args (xa-bi-name hn) (xa-list-len args) args 0 env state))))
                  (t t)))
              t)))
-    (if (and ok1 ok2) (xa-typ-chk-loop (xa-air-rt-s-src-edges args env rem) state) nil)))
+    (if (and ok1 ok2)
+      (xa-typ-chk-loop (if has-nt (xa-air-rt-s-src-edges args env rem) (xa-typ-push-call-pairs args env rem)) state)
+      nil)))
 
 ;; Type-checks `__xa_setq` RHS compatibility against both the target variable's declared type and the
 ;; enclosing expected type.

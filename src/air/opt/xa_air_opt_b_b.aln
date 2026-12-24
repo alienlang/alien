@@ -637,7 +637,9 @@
 ;; Finds a branch-join shape and its required single-use names before scanning any uses (`allow-eq` enables `eq-imm`).
 (def xa-air-opt-l-cbr-candidate-ex (blk allow-eq)
   (let ((bparams (xa-air-blk-params blk)) (insts (xa-air-blk-insts blk)))
-    (if (or (fx= (xa-air-blk-id blk) 0) (and (pairp bparams) (pairp (cdr bparams))) (fx> (vec-len insts) 2)) nil
+    (if (or (fx= (xa-air-blk-id blk) 0) (and (pairp bparams) (pairp (cdr bparams)))
+            ;; Reject by shape before reading attributes: 0 or 2 instructions with a parameter, one `eq-imm` without.
+            (let ((ni (vec-len insts))) (if (null bparams) (not (and allow-eq (fx= ni 1))) (or (fx= ni 1) (fx> ni 2))))) nil
       (let ((bname (xa-air-blk-name blk)) (battrs (xa-air-blk-attrs blk)) (term (xa-air-blk-term blk)))
         (if (and (not (null term))
                  (let ((top (xa-air-term-op term))) (equal (if (stringp top) top (str top)) "br"))
@@ -1840,27 +1842,29 @@
           (t (xa-air-opt-subst-facts-need-bm (cdr facts) subst bm)))
         (xa-air-opt-subst-facts-need-bm (cdr facts) subst bm)))))
 
-;; Bloom-guarded `xa-air-opt-subst-inst` skipping `subst` HAMT lookups on non-matching SSA names (zero helper-call hop).
+;; Bloom-guarded `xa-air-opt-subst-inst` skipping `subst` HAMT lookups on non-matching SSA names: returns `ins` itself
+;; right after the operand scan unless an operand changed or the instruction carries facts.
 (def xa-air-opt-subst-inst-bm (ins subst (bm i64))
   (if (or (fx= bm 0) (null subst))
     ins
-    (let* ((vp (vecp ins))
-           (args (if vp (vec-ref ins 3) (xa-air-inst-args ins)))
-           (facts (if vp (vec-ref ins 4) (xa-air-inst-facts ins)))
+    (let* ((args (xa-air-inst-args ins))
            (nargs (if (null args) args (xa-air-opt-subst-ops-if-changed-bm args args subst bm)))
-           (nfacts (if (and (pairp facts) (xa-air-opt-subst-facts-need-bm facts subst bm))
-                     (xa-air-opt-subst-facts facts subst nil)
-                     facts)))
-      (if (and (eq nargs args) (eq nfacts facts))
-        ins
-        (let* ((op (if vp (vec-ref ins 2) (xa-air-inst-op ins)))
-               (kept-args (if (and (not (eq args nargs)) (pairp nargs)
-                                   (or (equal op "h.refine") (eq op 'h.refine))
-                                   (not (and (pairp (car nargs)) (eq (car (car nargs)) 'var))))
-                            (cons (car args) (cdr nargs))
-                            nargs)))
-          (xa-air-mk-inst (if vp (vec-ref ins 1) (xa-air-inst-dsts ins)) op kept-args
-            nfacts (if vp (vec-ref ins 5) (xa-air-inst-src ins)) (if vp (vec-ref ins 6) (xa-air-inst-attrs ins))))))))
+           (facts (xa-air-inst-facts ins)))
+      (if (and (eq nargs args) (not (pairp facts))) ins (xa-air-opt-subst-inst-bm-chg ins args nargs facts subst bm)))))
+;; Cold half of `xa-air-opt-subst-inst-bm`: substitutes facts and rebuilds the instruction when anything changed.
+(def- xa-air-opt-subst-inst-bm-chg (ins args nargs facts subst (bm i64))
+  (let ((nfacts (if (and (pairp facts) (xa-air-opt-subst-facts-need-bm facts subst bm))
+                  (xa-air-opt-subst-facts facts subst nil)
+                  facts)))
+    (if (and (eq nargs args) (eq nfacts facts))
+      ins
+      (let* ((op (xa-air-inst-op ins))
+             (kept-args (if (and (not (eq args nargs)) (pairp nargs)
+                                 (or (equal op "h.refine") (eq op 'h.refine))
+                                 (not (and (pairp (car nargs)) (eq (car (car nargs)) 'var))))
+                          (cons (car args) (cdr nargs))
+                          nargs)))
+        (xa-air-mk-inst (xa-air-inst-dsts ins) op kept-args nfacts (xa-air-inst-src ins) (xa-air-inst-attrs ins))))))
 
 
 ;;; ============================================================================

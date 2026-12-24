@@ -23,22 +23,25 @@
     acc
     (xa-air-l-cwh-only-dm (cdr ks) dm (if (xa-sb-has-p (car ks) dm) (cons (car ks) acc) acc))))
 ;; Worklist fixpoint body of `xa-air-l-cw-fix` after optional initial queue ordering.
-(def xa-air-l-cw-fix-loop (q qs dm ctx fuel logs)
+(def xa-air-l-cw-fix-loop (q qs dm ctx fuel logs) (xa-air-l-cw-fix-go q nil qs dm ctx fuel logs))
+;; Two-list FIFO worker of `xa-air-l-cw-fix-loop`: callers of a changed kind wait in `bk` until the current round `q` is
+;; drained, so a caller of several changed callees is walked again once per round instead of once per callee.
+(def- xa-air-l-cw-fix-go (q bk qs dm ctx fuel logs)
   (cond
-    ((null q) (cons ctx logs))
+    ((null q) (if (null bk) (cons ctx logs) (xa-air-l-cw-fix-go (reverse bk) nil qs dm ctx fuel logs)))
     ((fx<= fuel 0)
      (cons (xa-air-l-cw-ctx-set ctx 4 (xa-air-l-cw-none-kinds (map-keys (vec-ref ctx 4)) (vec-ref ctx 4))) nil))
     (t
      (let* ((nm (car q)) (qs1 (del qs nm)) (de (xa-sb-get-val nm dm)))
        (if (null de)
-         (xa-air-l-cw-fix-loop (cdr q) qs1 dm ctx fuel logs)
+         (xa-air-l-cw-fix-go (cdr q) bk qs1 dm ctx fuel logs)
          (let* ((r (xa-air-l-cw-walk-def-sq (car de) (cdr de) (xa-air-l-cw-ctx-set (xa-air-l-cw-ctx-set ctx 6 nm) 7 (list 'log))))
                 (ctx1 (xa-air-l-cw-ctx-set (cdr r) 7 nil))
                 (nlogs (xa-sb-put nm (cons (car r) (reverse (cdr (vec-ref (cdr r) 7)))) logs))
                 (old (xa-sb-get-val nm (vec-ref ctx1 4)))
                 (nk (xa-air-l-cw-join old (car r))))
            (if (equal nk old)
-             (xa-air-l-cw-fix-loop (cdr q) qs1 dm ctx1 (fx- fuel 1) nlogs)
+             (xa-air-l-cw-fix-go (cdr q) bk qs1 dm ctx1 (fx- fuel 1) nlogs)
              (let* ((ctx2 (xa-air-l-cw-ctx-set ctx1 4 (xa-sb-put nm nk (vec-ref ctx1 4))))
                     (cs (xa-sb-get-val nm (vec-ref ctx2 5)))
                     (ks (if (null cs) nil (xa-air-l-cwh-only-dm (map-keys cs) dm nil)))
@@ -46,8 +49,8 @@
                            (if (and (xa-sb-has-p nm cs) (not (xa-air-l-cw-mv-p nk)) (xa-air-l-cw-tail-self-p nm (nth 4 (car de))))
                              (xa-air-l-cw-drop-name ks nm nil)
                              ks)
-                           (cdr q) qs1)))
-               (xa-air-l-cw-fix-loop (car eq1) (cdr eq1) dm ctx2 (fx- fuel 1) nlogs)))))))))
+                           bk qs1)))
+               (xa-air-l-cw-fix-go (cdr q) (car eq1) (cdr eq1) dm ctx2 (fx- fuel 1) nlogs)))))))))
 ;; Collect uniquely-named non-`dm` definitions (e.g. return-guarded defs) into `(ext-dm . ext-ord)` so `xa-air-l-cwh-solve-fast`
 ;; caches their call/escape event logs and `dm`-callee edges, avoiding repeated full AST walks across `iter-inc` rounds.
 (def- xa-air-l-cwh-ext-defs (defs sqs dm (em !map) (dups !map) ord)
@@ -72,9 +75,17 @@
                (ctx1 (xa-air-l-cw-ctx-set (xa-air-l-cw-ctx-set (cdr r) 7 nil) 6 nil))
                (nlogs (xa-sb-put nm (cons (car r) (reverse (cdr (vec-ref (cdr r) 7)))) ext-logs)))
           (xa-air-l-cwh-walk-ext (cdr names) ext-dm ctx1 nlogs rec-callers))))))
+;; Replay one walk's events `evs` into `ctx`: all of them, or (`only` non-nil) those naming a function of the map `only`.
+(def- xa-air-l-cwh-replay (evs only ctx)
+  (cond
+    ((null only) (xa-air-l-cw-replay evs ctx))
+    ((null evs) ctx)
+    (t (let* ((e (car evs)) (nm (if (eq (car e) 'esc) (cdr e) (car (cdr e)))))
+         (xa-air-l-cwh-replay (cdr evs) only (if (has only nm) (xa-air-l-cw-replay (list e) ctx) ctx))))))
 ;; Replay cached event logs from both `logs` (`dm`) and `ext-logs` (`ext-dm`) in exact definition order, falling back to
-;; `xa-air-l-cw-walk-def-sq` only for uncached or duplicate-named definitions.
-(def- xa-air-l-cw-scan-logged2 (defs sqs dm ext-dm logs ext-logs ctx bks)
+;; `xa-air-l-cw-walk-def-sq` only for uncached or duplicate-named definitions. With `only` non-nil the result is just
+;; good for reading the call tracking and escapes of the functions in `only` (no body kinds in `bks`).
+(def- xa-air-l-cw-scan-logged2 (defs sqs dm ext-dm logs ext-logs ctx only bks)
   (if (null defs)
     (cons ctx bks)
     (let* ((d (car defs))
@@ -88,34 +99,33 @@
                (t nil)))
            (ede (if (null elg) nil (xa-sb-get-val nm ext-dm)))
            (r (cond
-                ((and (pairp de) (eq (car de) d)) (cons (car lg) (xa-air-l-cw-replay (cdr lg) ctx)))
-                ((and (pairp ede) (eq (car ede) d)) (cons (car elg) (xa-air-l-cw-replay (cdr elg) ctx)))
+                ((and (pairp de) (eq (car de) d)) (cons (car lg) (xa-air-l-cwh-replay (cdr lg) only ctx)))
+                ((and (pairp ede) (eq (car ede) d)) (cons (car elg) (xa-air-l-cwh-replay (cdr elg) only ctx)))
                 (t (xa-air-l-cw-walk-def-sq d (car sqs) ctx)))))
-      (xa-air-l-cw-scan-logged2 (cdr defs) (cdr sqs) dm ext-dm logs ext-logs (cdr r)
-        (if (stringp nm) (xa-sb-put nm (car r) bks) bks)))))
-;; Backward BFS over `callers0` restricted to `dm` from `hyps` keys, returning `(aff-list . aff-set)`.
-(def- xa-air-l-cwh-aff-bfs (wl q callers dm (seen !map) acc)
+      (xa-air-l-cw-scan-logged2 (cdr defs) (cdr sqs) dm ext-dm logs ext-logs (cdr r) only
+        (if (and (null only) (stringp nm)) (xa-sb-put nm (car r) bks) bks)))))
+;; Names in `dm` heading some form of the worklist `stk` (quoted data may add harmless extras; duplicates are kept).
+(def- xa-air-l-cwh-heads (stk dm acc)
+  (if (null stk)
+    acc
+    (let* ((f (car stk)) (h (car f)) (nm (if (and (symbolp h) (not (null h))) (symbol-to-string h) nil)))
+      (xa-air-l-cwh-heads (xa-air-l-rcc-push-items f (cdr stk)) dm
+        (if (and (not (null nm)) (xa-sb-has-p nm dm)) (cons nm acc) acc)))))
+;; Depth-first walk from `ks` over the definitions of `dm`, along `callers` or (nil) along the calls in their bodies,
+;; returning `(names . set)` in finishing order. Along `callers` every caller precedes its callees (`xa-air-l-cw-fix`
+;; reverses it); along the bodies callees come first. Either way the fixpoint settles a callee before its callers.
+(def- xa-air-l-cwh-dfs (ks stk callers dm (seen !map) acc)
   (cond
-    ((null wl) (if (null q) (cons acc seen) (xa-air-l-cwh-aff-bfs (reverse q) nil callers dm seen acc)))
-    (t
-     (let* ((cs (xa-sb-get-val (car wl) callers)) (ks (if (null cs) nil (map-keys cs))))
-       (xa-air-l-cwh-aff-bfs-add ks (cdr wl) q callers dm seen acc)))))
-;; Enqueue unseen `dm` callers `ks` onto the backward BFS frontier.
-(def- xa-air-l-cwh-aff-bfs-add (ks wl q callers dm (seen !map) acc)
-  (if (null ks)
-    (xa-air-l-cwh-aff-bfs wl q callers dm seen acc)
-    (let ((c (car ks)))
-      (if (and (xa-sb-has-p c dm) (not (has seen c)))
-        (xa-air-l-cwh-aff-bfs-add (cdr ks) wl (cons c q) callers dm (put seen c t) (cons c acc))
-        (xa-air-l-cwh-aff-bfs-add (cdr ks) wl q callers dm seen acc)))))
-;; Seed backward BFS with hypothesis targets in `dm`.
-(def- xa-air-l-cwh-aff-seed (ks callers dm wl (seen !map))
-  (if (null ks)
-    (xa-air-l-cwh-aff-bfs wl nil callers dm seen wl)
-    (let ((nm (car ks)))
-      (if (and (xa-sb-has-p nm dm) (not (has seen nm)))
-        (xa-air-l-cwh-aff-seed (cdr ks) callers dm (cons nm wl) (put seen nm t))
-        (xa-air-l-cwh-aff-seed (cdr ks) callers dm wl seen)))))
+    ((pairp ks)
+     (let* ((c (car ks)) (de (if (has seen c) nil (xa-sb-get-val c dm))))
+       (if (null de)
+         (xa-air-l-cwh-dfs (cdr ks) stk callers dm seen acc)
+         (let ((cs (if (null callers) (nth 4 (car de)) (xa-sb-get-val c callers))))
+           (xa-air-l-cwh-dfs
+             (cond ((null cs) nil) ((null callers) (xa-air-l-cwh-heads (xa-air-l-rcc-push-items cs nil) dm nil)) (t (map-keys cs)))
+             (cons (cons c (cdr ks)) stk) callers dm (put seen c t) acc)))))
+    ((null stk) (cons (reverse acc) seen))
+    (t (xa-air-l-cwh-dfs (cdr (car stk)) (cdr stk) callers dm seen (cons (car (car stk)) acc)))))
 ;; Mark every `ext-dm` name in `ks` inside `dirty` and prepend unseen ones to `ord`.
 (def- xa-air-l-cwh-mark-ext (ks ext-dm dirty ord)
   (if (null ks)
@@ -143,7 +153,7 @@
          (bottoms (xa-air-l-cw-bot-kinds names (map)))
          (eh (cons elig (map)))
          (ctx0 (vec cands fn-sigs (map) (map) bottoms (map) nil nil (map) (map) eh (map) (map)))
-         (fx (xa-air-l-cw-fix names bottoms dm ctx0 (fx+ (fx* 8 (xa-list-len names)) 64) (map)))
+         (fx (xa-air-l-cw-fix (car (xa-air-l-cwh-dfs names nil nil dm (map) nil)) bottoms dm ctx0 (fx+ (fx* 8 (xa-list-len names)) 64) (map)))
          (ctx1 (car fx))
          (logs0 (cdr fx)))
     (if (null logs0)
@@ -156,10 +166,11 @@
              (ext-logs0 (cdr er))
              (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) (vec-ref ctx2 4)
                         (map) nil nil (vec-ref ctx2 8) (vec-ref ctx2 9) eh (map) (map)))
-             (sr (xa-air-l-cw-scan-logged2 defs sqs dm ext-dm logs0 ext-logs0 sctx (map))))
+             (sr (xa-air-l-cw-scan-logged2 defs sqs dm ext-dm logs0 ext-logs0 sctx nil (map))))
         (list sr ctx2 logs0 ext-logs0)))))
 ;; Incremental closed-world walk under `hyps`: re-walks only affected `dm` defs and dirty `ext-dm` defs (those in `hyps`
-;; or directly calling a `dm` function whose return kind changed), replaying all other cached logs in exact `defs` order.
+;; or directly calling a `dm` function whose return kind changed). Returns `#(dm-logs ext-logs scan-ctx)` to be replayed in
+;; exact `defs` order, or the finished `(ctx . body-kinds)` when the fixpoint kept no logs.
 (def- xa-air-l-cwh-pass-inc (defs sqs ir ext cands fn-sigs elig hyps base)
   (let ((logs0 (nth 2 base)))
     (if (null logs0)
@@ -173,7 +184,7 @@
              (callers0 (vec-ref ctx-b 5))
              (bcache0 (vec-ref ctx-b 8))
              (rcache0 (vec-ref ctx-b 9))
-             (aff (xa-air-l-cwh-aff-seed (map-keys hyps) callers0 dm nil (map)))
+             (aff (xa-air-l-cwh-dfs (map-keys hyps) nil callers0 dm (map) nil))
              (aff-list (car aff))
              (aff-set (cdr aff))
              (eh (cons elig hyps))
@@ -184,7 +195,7 @@
                  (c1 (car er))
                  (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) rk0
                             (map) nil nil (vec-ref c1 8) (vec-ref c1 9) eh (map) (map))))
-            (xa-air-l-cw-scan-logged2 defs sqs dm ext-dm logs0 (cdr er) sctx (map)))
+            (vec logs0 (cdr er) sctx))
           (let* ((rk-seed (xa-air-l-cw-bot-kinds aff-list rk0))
                  (ctx0 (vec cands fn-sigs (map) (map) rk-seed callers0 nil nil bcache0 rcache0 eh (map) (map)))
                  (fx (xa-air-l-cw-fix aff-list aff-set dm ctx0 (fx+ (fx* 8 (xa-list-len names)) 64) logs0))
@@ -200,15 +211,21 @@
                      (ctx2 (car er))
                      (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) rk1
                                 (map) nil nil (vec-ref ctx2 8) (vec-ref ctx2 9) eh (map) (map))))
-                (xa-air-l-cw-scan-logged2 defs sqs dm ext-dm logs1 (cdr er) sctx (map))))))))))
-;; Incremental hypothesis solver loop using cached `ext-dm` logs.
+                (vec logs1 (cdr er) sctx)))))))))
+;; Incremental hypothesis solver loop using cached `ext-dm` logs: a round replays only the events of the hypothesis
+;; targets, which is all `xa-cwh-prune` reads, and the full replay runs once the hypotheses hold.
 (def- xa-air-l-cwh-iter-fast (defs sqs ir ext cands fn-sigs elig hyps sr0 b0 round)
-  (let* ((sr (xa-air-l-cwh-pass-inc defs sqs ir ext cands fn-sigs elig hyps b0))
+  (let* ((ps (xa-air-l-cwh-pass-inc defs sqs ir ext cands fn-sigs elig hyps b0))
+         (lg-p (vecp ps))
+         (sr (if lg-p (xa-air-l-cwh-pass-scan defs sqs ir ext ps hyps) ps))
          (pr (xa-cwh-prune (map-keys hyps) hyps (vec-ref (car sr) 11) (vec-ref (car sr) 3) nil)))
     (cond
-      ((not (cdr pr)) sr)
+      ((not (cdr pr)) (if lg-p (xa-air-l-cwh-pass-scan defs sqs ir ext ps nil) sr))
       ((or (fx>= round 4) (fx= (map-len (car pr)) 0)) sr0)
       (t (xa-air-l-cwh-iter-fast defs sqs ir ext cands fn-sigs elig (car pr) sr0 b0 (fx+ round 1))))))
+;; Replay the logs `ps` of `xa-air-l-cwh-pass-inc`, restricted to the functions in `only` unless nil.
+(def- xa-air-l-cwh-pass-scan (defs sqs ir ext (ps vec) only)
+  (xa-air-l-cw-scan-logged2 defs sqs (car ir) (car ext) (vec-ref ps 0) (vec-ref ps 1) (vec-ref ps 2) only (map)))
 ;; Fast drop-in replacement for `xa-cwh-solve` caching both `dm` and return-guarded `ext-dm` event logs.
 (def xa-air-l-cwh-solve-fast (defs sqs cands fn-sigs elig)
   (let* ((ir (xa-air-l-cw-infer-defs defs sqs (map) nil))
@@ -2167,12 +2184,19 @@
          (xa-air-opt-licm-var-p (nth 1 as))
          (not (null (xa-air-vsum-rt-kind (xa-air-v-callee-name as)))))))
 ;; Cheap pre-screen: true when any block of `blocks[b..nb)` contains a pure vector-sum `call.rt`.
-(def- xa-air-vsum-any-p ((blocks vec) (b i64) (nb i64) (i i64))
+(def- xa-air-vsum-any-p ((blocks vec) (b i64) (nb i64))
   (cond
     ((fx>= b nb) nil)
-    ((fx>= i (vec-len (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-vsum-any-p blocks (fx+ b 1) nb 0))
-    ((xa-air-vsum-inst-p (vec-ref (xa-air-blk-insts (vec-ref blocks b)) i)) t)
-    (t (xa-air-vsum-any-p blocks b nb (fx+ i 1)))))
+    ((let ((iv (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-vsum-insts-p iv 0 (vec-len iv))) t)
+    (t (xa-air-vsum-any-p blocks (fx+ b 1) nb))))
+;; Scan `insts[i..n)` for `xa-air-vsum-inst-p`, rejecting any opcode that is not spelled like `call.rt` inline.
+(def- xa-air-vsum-insts-p ((insts vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* (((ins vec) (vec-ref insts i)) (op (vec-ref ins 2)))
+      (if (and (or (not (stringp op)) (and (fx= (len op) 7) (fx= (byte op 0) 99))) (xa-air-vsum-inst-p ins))
+        t
+        (xa-air-vsum-insts-p insts (fx+ i 1) n)))))
 ;; True when every instruction in `bids` is read-only (no store/alloc/barrier/write-call; allows `vsum` & `hash_seed`).
 (def- xa-air-vsum-ro-loop-p (bids (blocks vec))
   (if (null bids)
@@ -2339,8 +2363,8 @@
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (if (vecp blocks) (vec-len blocks) 0))
          (blkidx (xa-air-fn-blkidx fn)))
-    (if (or (fx<= nb 2) (null blkidx) (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
-            (xa-air-opt-has-handler-p blocks 0 nb) (not (xa-air-vsum-any-p blocks 0 nb 0)))
+    (if (or (fx<= nb 2) (null blkidx) (not (xa-air-vsum-any-p blocks 0 nb))
+            (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx)) (xa-air-opt-has-handler-p blocks 0 nb))
       fn
       (let* ((pri (xa-air-opt-blks-pri-iv blocks blkidx))
              (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri))
