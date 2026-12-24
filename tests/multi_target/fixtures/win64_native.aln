@@ -1,0 +1,58 @@
+;;; Linked and run by .github/workflows/windows.yml in a fresh Unicode directory.
+;;; The host supplies the original file, timestamp and argv independently of Alien.
+
+(import str :as s)
+
+;; Keep the failing operation visible even when stdout is redirected by CI.
+(def- check ((label str) (actual any) (expected any)) -> bool !io
+  (if (equal actual expected)
+    t
+    (progn
+      (print-err label "expected" expected "got" actual)
+      (error label))))
+
+;; Compare the entire public tuple, including Unix seconds and the directory flag.
+(def- metadata ((path str) (expected any)) -> bool (!io !fs-ro)
+  (check (cat "stat " path) (sys-stat path) expected)
+  (check (cat "lstat " path) (sys-lstat path) expected))
+
+;; Newly written files must have a plausible time; the host fixture checks exact conversion.
+(def- roundtrip ((path str) (text str)) -> bool (!io !fs !fs-ro)
+  (check "write-file" (write-file path text) t)
+  (check "read-file" (read-file path) text)
+  (let ((mtime (nth 1 (sys-stat path))))
+    (check "file mtime" (> mtime 1600000000) t)
+    (metadata path (list (len text) mtime 33188 nil))))
+
+;; The host checks the moved and recreated names, detecting symmetric ANSI mis-encoding.
+(def- files ((name str) (dir str)) -> bool (!io !fs !fs-ro)
+  (let ((moved (cat dir "/" name)) (original (list 7 1700000001 33188 nil)))
+    (check "host file" (read-file name) "host-16")
+    (metadata name original)
+    (check "mkdir" (sys-mkdir dir) t)
+    (let ((mtime (nth 1 (sys-stat dir))))
+      (check "directory mtime" (> mtime 1600000000) t)
+      (metadata dir (list 0 mtime 16877 t)))
+    (check "rename" (sys-rename name moved) t)
+    (metadata name nil)
+    (metadata moved original)
+    (check "renamed file" (read-file moved) "host-16")
+    (roundtrip "ascii.txt" "plain")
+    (roundtrip name "temporary")
+    (check "unlink" (sys-unlink name) t)
+    (metadata name nil)
+    (roundtrip name "native-17")))
+
+;; U+00E5 U+00E4 U+00F6 and U+1F600 as UTF-8 bytes, independent of the host's UTF-16.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((stem (s/hex-to-bytes "c3a5c3a4c3b6"))
+         (emoji (s/hex-to-bytes "f09f9880"))
+         (name (cat stem ".txt"))
+         (cwd (sys-getcwd))
+         (args (list name "two words" "" "a\"b" "ends in \\" emoji "--")))
+    (check "wide cwd" (s/ends-with cwd (cat "\\native " stem emoji)) t)
+    (check "sys-argv" (sys-argv) (append (list (cat cwd "\\smoke.exe") cwd "--") args))
+    (check "cli-args" (cli-args) args)
+    (files name (cat "moved " emoji))
+    (write-stdout "WIN64_NATIVE_OK\n")
+    0))

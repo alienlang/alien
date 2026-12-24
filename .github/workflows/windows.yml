@@ -1,0 +1,95 @@
+name: Native Windows x64 smoke
+
+on:
+  push:
+    branches: [main, 'win-native-*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  cross-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Bootstrap and cross-compile the native probe
+        run: |
+          set -euo pipefail
+          make assemble
+          cc -O3 -std=c11 -Wall -Wextra -o build/stage0_vm tools/bootstrap/stage0_vm.c -lm
+          build/stage0_vm --bootstrap build/xa_compiler_all.aln build/alien-compiler
+          make NO_CACHE=1 COMPILER=build/alien-compiler build/alien
+          build/alien --target win64 -O2 --lib-dir lib \
+            --file tests/multi_target/fixtures/win64_native.aln --out-obj build/smoke.obj
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win64-smoke
+          path: build/smoke.obj
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  native:
+    needs: cross-build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win64-smoke
+      - name: Link with the x64 Windows SDK (no CRT)
+        shell: cmd
+        run: |
+          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > vsroot.txt || exit /b 1
+          set "VSROOT="
+          set /p VSROOT=<vsroot.txt
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          link.exe /nologo /subsystem:console /entry:main /nodefaultlib /out:smoke.exe smoke.obj kernel32.lib ws2_32.lib bcrypt.lib
+      - name: Run the Alien probe with independent UTF-16 paths and arguments
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stem = -join [char[]](0xe5, 0xe4, 0xf6)
+          $emoji = [char]::ConvertFromUtf32(0x1f600)
+          $name = "$stem.txt"
+          $dir = (New-Item -ItemType Directory -Path "native $stem$emoji").FullName
+          $exe = Join-Path $dir 'smoke.exe'
+          Copy-Item -LiteralPath .\smoke.exe -Destination $exe
+          $file = Join-Path $dir $name
+          [IO.File]::WriteAllText($file, 'host-16')
+          [IO.File]::SetLastWriteTimeUtc($file, [DateTimeOffset]::FromUnixTimeSeconds(1700000001).UtcDateTime)
+
+          # ArgumentList preserves empty strings, quotes and trailing backslashes.
+          $start = [Diagnostics.ProcessStartInfo]::new($exe)
+          $start.WorkingDirectory = $dir
+          $start.UseShellExecute = $false
+          $start.RedirectStandardOutput = $true
+          foreach ($arg in @($dir, '--', $name, 'two words', '', 'a"b', 'ends in \', $emoji, '--')) {
+            $start.ArgumentList.Add($arg)
+          }
+          $proc = [Diagnostics.Process]::Start($start)
+          $output = $proc.StandardOutput.ReadToEnd()
+          $proc.WaitForExit()
+          if ($proc.ExitCode -ne 0 -or $output -cne "WIN64_NATIVE_OK`n") {
+            throw "Native probe exited $($proc.ExitCode): $output"
+          }
+
+          # A round trip through the same broken code page must not pass.
+          $moved = Join-Path $dir "moved $emoji" $name
+          if ([IO.File]::ReadAllText($file) -cne 'native-17' -or
+              [IO.File]::ReadAllText($moved) -cne 'host-16' -or
+              [IO.File]::ReadAllText((Join-Path $dir 'ascii.txt')) -cne 'plain') {
+            throw 'External file check failed'
+          }
+          Write-Host $output
