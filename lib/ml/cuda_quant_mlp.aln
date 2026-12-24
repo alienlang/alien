@@ -398,20 +398,20 @@
                                 (if (quantmlpcfg-has-res c) (mr/pe-ref-of "qmlp-plan" refs "res") rx) kids)))
       (make-quantmlpplan (reverse (mr/mpe-rev (car pr))) (list (cdr pr)) (list "out") (put (map) "out" (cdr pr)))))
 
-  ;; Builds indexed input keys for layers [idx, ...).
+  ;; Indexed input keys for layers [idx, ...), consed directly in order so
+  ;; no append, prefix list or reversal is needed per layer.
+  ;; @opt-hot
   (def- chain-keys-go ((layers (list QuantMlpCfg)) (idx i64)) -> (list str)
     (if (null layers) nil
-      (let* ((c (car layers)) (s (str idx)))
-        (append (list (cat "w_q_" s) (cat "qparams_" s))
-                (if (quantmlpcfg-has-bias c) (list (cat "bias_" s)) nil)
-                (if (quantmlpcfg-has-res c) (list (cat "res_" s)) nil)
-                (chain-keys-go (cdr layers) (fx+ idx 1))))))
-
+      (let* ((c (car layers)) (s (str idx)) (rest (chain-keys-go (cdr layers) (fx+ idx 1)))
+             (a (if (quantmlpcfg-has-res c) (cons (cat "res_" s) rest) rest)))
+        (cons (cat "w_q_" s) (cons (cat "qparams_" s) (if (quantmlpcfg-has-bias c) (cons (cat "bias_" s) a) a))))))
   ;; Ordered input reference keys for a multi-layer quantized MLP chain.
   (def quant-mlp-chain-input-keys ((layers (list QuantMlpCfg))) -> (list str)
     (if (null layers) (error "quant-mlp-chain-input-keys: empty layer list") (cons "x" (chain-keys-go layers 0))))
 
   ;; Emits chained MLP layers [idx, ...), validating adjacent (m, dt, prev-n == next-k).
+  ;; @opt-hot
   (def- chain-emit-go ((p mr/Mpe) (layers (list QuantMlpCfg)) (idx i64) (prev-dt sym) (prev-m i64) (prev-n i64)
                        (last-out i64) (rx str) (refs (map str str)) (kids (map str i64))) -> (pair mr/Mpe i64)
     (if (null layers) (cons p last-out)

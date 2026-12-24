@@ -473,42 +473,38 @@
   ;; Portable sm_80 training kernels for ple-multilevel-train-plan-build.
   (def ple-ml-train-kernels ((c PleMlCfg)) -> (list PleMlKSpec) (ple-ml-train-kernels-for "sm_80" c))
 
-  ;; Helper building numbered keys prefix + idx for idx in [0, n).
-  (def- range-keys ((pfx str) (i i64) (n i64)) -> (list str)
-    (if (fx>= i n) nil (cons (cat pfx (str i)) (range-keys pfx (fx+ i 1) n))))
-
-  ;; Builds ordered weight keys for level l (canonical Tang et al. 2020 PLE):
+  ;; Numbered keys prefix + idx for idx in [0, n), prepended to acc from the last index.
+  ;; @opt-hot
+  (def- range-keys ((pfx str) (n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (let ((i (fx- n 1))) (range-keys pfx i (cons (cat pfx (str i)) acc)))))
+  ;; Ordered weight keys for the first n of ll levels (canonical Tang et al. 2020 PLE):
   ;;   l == 0: w_exp_0, w_gate_0_0..T-1, [w_sgate_0]
   ;;   l >  0: w_exp_t_l_0..T-1, w_exp_s_l, w_gate_l_0..T-1, [w_sgate_l].
-  (def- level-weight-keys ((l i64) (ll i64) (tt i64) (pfx str)) -> (list str)
-    (if (fx>= l ll) nil
-      (let ((eks (if (fx= l 0) (list (cat pfx "w_exp_0"))
-                   (append (range-keys (cat pfx "w_exp_t_" (str l) "_") 0 tt)
-                           (list (cat pfx "w_exp_s_" (str l)))))))
-        (append eks (range-keys (cat pfx "w_gate_" (str l) "_") 0 tt)
-                (if (fx< l (fx- ll 1)) (list (cat pfx "w_sgate_" (str l))) nil)
-                (level-weight-keys (fx+ l 1) ll tt pfx)))))
-
+  ;; Levels count down onto acc, so no section is copied by an append.
+  ;; @opt-hot
+  (def- level-weight-keys ((n i64) (ll i64) (tt i64) (pfx str) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc
+      (let* ((l (fx- n 1)) (s (str l))
+             (gate (range-keys (cat pfx "w_gate_" s "_") tt
+                               (if (fx< l (fx- ll 1)) (cons (cat pfx "w_sgate_" s) acc) acc))))
+        (level-weight-keys l ll tt pfx
+                           (if (fx= l 0) (cons (cat pfx "w_exp_0") gate)
+                             (range-keys (cat pfx "w_exp_t_" s "_") tt (cons (cat pfx "w_exp_s_" s) gate)))))))
   ;; Ordered input keys for ple-multilevel-infer-plan-build.
   (def ple-ml-infer-input-keys ((c PleMlCfg)) -> (list str)
-    (let ((_c (chk-cfg! "ple-ml-infer-input-keys" c)))
-      (cons "x" (level-weight-keys 0 (plemlcfg-n-levels c) (plemlcfg-n-task c) ""))))
-
+    (let ((_c (chk-cfg! "ple-ml-infer-input-keys" c)) (ll (plemlcfg-n-levels c)))
+      (cons "x" (level-weight-keys ll ll (plemlcfg-n-task c) "" nil))))
   ;; Ordered input keys for ple-multilevel-train-plan-build (adds upstream d_out_0..T-1).
   (def ple-ml-train-input-keys ((c PleMlCfg)) -> (list str)
-    (let ((_c (chk-cfg! "ple-ml-train-input-keys" c)))
-      (append (ple-ml-infer-input-keys c) (range-keys "d_out_" 0 (plemlcfg-n-task c)))))
-
+    (let ((_c (chk-cfg! "ple-ml-train-input-keys" c)) (ll (plemlcfg-n-levels c)) (tt (plemlcfg-n-task c)))
+      (cons "x" (level-weight-keys ll ll tt "" (range-keys "d_out_" tt nil)))))
   ;; Ordered output keys for ple-multilevel-infer-plan-build: out_0..T-1.
   (def ple-ml-infer-output-keys ((c PleMlCfg)) -> (list str)
-    (let ((_c (chk-cfg! "ple-ml-infer-output-keys" c))) (range-keys "out_" 0 (plemlcfg-n-task c))))
-
+    (let ((_c (chk-cfg! "ple-ml-infer-output-keys" c))) (range-keys "out_" (plemlcfg-n-task c) nil)))
   ;; Ordered output keys for ple-multilevel-train-plan-build: out_0..T-1, d_x, d_w_*.
   (def ple-ml-train-output-keys ((c PleMlCfg)) -> (list str)
-    (let ((_c (chk-cfg! "ple-ml-train-output-keys" c)))
-      (append (range-keys "out_" 0 (plemlcfg-n-task c)) (list "d_x")
-              (level-weight-keys 0 (plemlcfg-n-levels c) (plemlcfg-n-task c) "d_"))))
-
+    (let ((_c (chk-cfg! "ple-ml-train-output-keys" c)) (ll (plemlcfg-n-levels c)) (tt (plemlcfg-n-task c)))
+      (range-keys "out_" tt (cons "d_x" (level-weight-keys ll ll tt "d_" nil)))))
   ;; ---------------------------------------------------------------------------
   ;; Multi-Level PLE (L=1..4) CUDA-Graph PLAN_CREATE Builders
   ;; ---------------------------------------------------------------------------
@@ -629,7 +625,7 @@
            (fr (emit-fwd-levels c kids refs 0 (make-plemlpe nil 0) (map)))
            (last-l (fx- (plemlcfg-n-levels c) 1)))
       (make-plemlplan (reverse (plemlpe-rev (car fr)))
-                      (regs-for-keys (cdr fr) (range-keys (cat "ht_" (str last-l) "_") 0 (plemlcfg-n-task c)))
+                      (regs-for-keys (cdr fr) (range-keys (cat "ht_" (str last-l) "_") (plemlcfg-n-task c) nil))
                       (ple-ml-infer-output-keys c) (cdr fr))))
 
   ;; Emits elementwise add (a + b) via mmoe-add-elem, returning (pe . out-reg).
@@ -743,10 +739,11 @@
            (fr (emit-fwd-levels c kids refs 0 (make-plemlpe nil 0) (map)))
            (br (emit-bwd-levels c kids refs (fx- (plemlcfg-n-levels c) 1) (car fr) (cdr fr)))
            (last-l (fx- (plemlcfg-n-levels c) 1))
-           (okeys (append (range-keys (cat "ht_" (str last-l) "_") 0 (plemlcfg-n-task c)) (list "d_x")
-                          (level-weight-keys 0 (plemlcfg-n-levels c) (plemlcfg-n-task c) "d_"))))
-      (make-plemlplan (reverse (plemlpe-rev (car br))) (regs-for-keys (cdr br) okeys)
-                      (ple-ml-train-output-keys c) (cdr br))))
+           (ll (plemlcfg-n-levels c)) (tt (plemlcfg-n-task c))
+           (tail (cons "d_x" (level-weight-keys ll ll tt "d_" nil))))
+      (make-plemlplan (reverse (plemlpe-rev (car br)))
+                      (regs-for-keys (cdr br) (range-keys (cat "ht_" (str last-l) "_") tt tail))
+                      (range-keys "out_" tt tail) (cdr br))))
 
   ;; ---------------------------------------------------------------------------
   ;; Exact CPU FP64 Reference & Central Finite-Difference Gradcheck

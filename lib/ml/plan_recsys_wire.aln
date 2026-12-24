@@ -68,6 +68,7 @@
         (let ((vr (gv/verify-kernel (cdr pr))))
           (if (eq (car vr) 'ok) (cons 'ok (ir/gir-with-checked (cdr vr) nil)) (cons 'err (cat "wired kernel verify error: " (str (cdr vr)))))))))
   ;; "<rw>:<dt>:<ref>" slice launch tokens.
+  ;; @opt-hot
   (def- slice-toks ((rw str) (dt sym) (refs (list str)) (acc (list str))) -> (list str)
     (if (null refs) (reverse acc) (slice-toks rw dt (cdr refs) (cons (cat rw ":" (str dt) ":" (car refs)) acc))))
   ;; True for the dtypes the split / cat kernels serve.
@@ -169,6 +170,7 @@
   (def- div-all ((xs (list i64)) (dv i64) (acc (list i64))) -> (list i64)
     (if (null xs) (reverse acc) (div-all (cdr xs) dv (cons (fx/ (car xs) dv) acc))))
   ;; Formats "s:i64:<x>" tokens.
+  ;; @opt-hot
   (def- int-toks ((xs (list i64)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (int-toks (cdr xs) (cons (cat "s:i64:" (str (car xs))) acc))))
   ;; Output split groups and multi-chunk (K > 16) 2D axis-1 concat / split matchers
@@ -187,7 +189,7 @@
   ;; Groups un-memoized output slices by (base id, axis) in O(N) using a map + key order list.
   (def- bucket-slices-map ((outs (list ten/Tensor)) (memo any) (seen any) (bm any) (ks (list any))) -> (list any)
     (if (null outs)
-      (map-buckets-to-alist (reverse ks) bm nil)
+      (map-buckets-to-alist ks bm nil)
       (let ((s (strip-to-slice (car outs))))
         (if (or (null s) (has memo (ten/tensor-id s)) (has seen (ten/tensor-id s)) (not (sc-dt-p (ten/tensor-dtype s))))
           (bucket-slices-map (cdr outs) memo seen bm ks)
@@ -195,13 +197,10 @@
                  (has-k (has bm key)))
             (bucket-slices-map (cdr outs) memo (put seen (ten/tensor-id s) t)
               (put bm key (cons s (if has-k (get bm key) nil))) (if has-k ks (cons key ks))))))))
-  ;; Materializes key-ordered buckets into ((key . slices) ...).
+  ;; Buckets in encounter order: consing reversed keys already restores it.
+  ;; @opt-hot
   (def- map-buckets-to-alist ((ks (list any)) (bm any) (acc (list any))) -> (list any)
-    (if (null ks) (reverse acc) (map-buckets-to-alist (cdr ks) bm (cons (cons (car ks) (get bm (car ks))) acc))))
-  ;; Groups un-memoized output slices by (base id, axis): an assoc list ((key . slices) ...).
-  (def- bucket-slices ((outs (list ten/Tensor)) (memo any) (seen any) (acc (list any))) -> (list any)
-    (if (null acc) (bucket-slices-map outs memo seen (map) nil)
-      (append acc (bucket-slices-map outs memo seen (map) nil))))
+    (if (null ks) acc (map-buckets-to-alist (cdr ks) bm (cons (cons (car ks) (get bm (car ks))) acc))))
   ;; Merges two start-sorted slice lists in O(n + m).
   ;; Indexes slices by start offset in O(K); returns nil on any duplicate start or non-positive width.
   (def- index-slices-by-start ((ss (list ten/Tensor)) (m any)) -> any
@@ -234,13 +233,14 @@
         (let ((spec (make-spec (ten/tensor-dtype base) (_cu/prod-2 (take shp ax) 1)
                                (slice-dims ss (_cu/prod-2 (_cu/drop-n-2 shp (fx+ ax 1)) 1) nil))))
           (if (null spec) nil (make-splitgroup base ss spec))))))
-  ;; Collects the groups of buckets.
+  ;; Bucket groups latest first, the order the old double reversal produced.
+  ;; @opt-hot
   (def- groups-of ((bs (list any)) (acc (list SplitGroup))) -> (list SplitGroup)
-    (if (null bs) (reverse acc)
+    (if (null bs) acc
       (let ((g (bucket-group (cdr (car bs))))) (groups-of (cdr bs) (if (null g) acc (cons g acc))))))
   ;; Every set of 2..16 graph outputs (possibly behind reshape views) tiling one base tensor along one axis.
   (def split-groups ((outputs (list ten/Tensor)) (memo any)) -> (list SplitGroup)
-    (groups-of (reverse (bucket-slices outputs memo (map) nil)) nil))
+    (groups-of (bucket-slices-map outputs memo (map) (map) nil) nil))
   ;; Splits list xs into (first n . rest) in O(n).
   (def- split-at-n ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
     (if (or (null xs) (fx<= n 0)) (cons (reverse acc) xs) (split-at-n (cdr xs) (fx- n 1) (cons (car xs) acc))))

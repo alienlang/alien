@@ -234,19 +234,21 @@
         (list (funcall mk 8 'bf16) (funcall mk 8 'f16) (funcall mk 8 'f32)
               (funcall mk 4 'bf16) (funcall mk 4 'f16) (funcall mk 4 'f32)))))
 
-  ;; Builds indexed layer input keys for [idx, nl).
-  (def- stack-keys-go ((idx i64) (nl i64) (hb bool)) -> (list str)
-    (if (fx>= idx nl) nil
-      (let ((s (str idx)))
-        (append (list (cat "w_q_" s) (cat "qparams_" s)) (if hb (list (cat "bias_" s)) nil)
-                (stack-keys-go (fx+ idx 1) nl hb)))))
+  ;; Layer input keys prepended from the last layer, with no append per layer.
+  ;; @opt-hot
+  (def- stack-keys-go ((n i64) (hb bool) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc
+      (let* ((l (fx- n 1)) (s (str l)))
+        (stack-keys-go l hb (cons (cat "w_q_" s)
+                                  (cons (cat "qparams_" s) (if hb (cons (cat "bias_" s) acc) acc)))))))
 
   ;; Ordered input reference keys for an L-layer stacked DCN-V2 plan.
   (def dcn-quant-stack-input-keys ((cfg DcnQuantCfg)) -> (list str)
     (let ((_ok (check-cfg! "dcn-quant-stack-input-keys" cfg)))
-      (cons "x0" (stack-keys-go 0 (dcnquantcfg-layers cfg) (dcnquantcfg-has-bias cfg)))))
+      (cons "x0" (stack-keys-go (dcnquantcfg-layers cfg) (dcnquantcfg-has-bias cfg) nil))))
 
   ;; Emits L stacked cross layers alternating between ping-pong regs buf0 and buf1.
+  ;; @opt-hot
   (def- emit-stack-go ((p mr/Mpe) (cfg DcnQuantCfg) (idx i64) (rx0 str)
                        (buf0 i64) (buf1 i64) (refs (map str str)) (kids (map str i64))) -> mr/Mpe
     (if (fx>= idx (dcnquantcfg-layers cfg)) p
@@ -270,7 +272,7 @@
            (p2 (if (fx> nl 1) (mr/pe-alloc p1 dt (fx* m d) nil) p1)) (buf1 (if (fx> nl 1) (mr/pe-last-reg p2) buf0))
            (p3 (emit-stack-go p2 cfg 0 rx0 buf0 buf1 refs kids))
            (out-r (if (fx= (fxand (fx- nl 1) 1) 0) buf0 buf1)))
-      (make-dcnquantplan (reverse (mr/mpe-rev p3)) (list out-r) (list "out") (put (map) "out" out-r) (dcn-quant-stack-input-keys cfg))))
+      (make-dcnquantplan (reverse (mr/mpe-rev p3)) (list out-r) (list "out") (put (map) "out" out-r) (cons "x0" (stack-keys-go nl (dcnquantcfg-has-bias cfg) nil)))))
 
   ;; Rounds f64 value through activation dtype (bf16 or f16; f32 preserved).
   (def- round-dt ((dt sym) (v f64)) -> f64
