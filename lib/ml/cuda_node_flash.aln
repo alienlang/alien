@@ -36,10 +36,13 @@
   (def- sig ((dst str) (src str)) -> (list str) (u/emit-sigmoid dst src "%f60"))
   ;; Full-warp butterfly sum across 32 lanes.
   (def- ssum32 ((r str)) -> (list str) (u/shfl-sum32 r "%f60"))
-  ;; Builds common alignment checks for a list of (reg . mask) pairs.
-  (def- achks ((ps (list (pair str i64)))) -> (list (list str)) (u/align-chks ps "%rd38" "%p29"))
+  ;; Wrap one entry after the caller has checked arch, so it is never checked twice.
+  (def- ptx-module-raw ((arch str) (entry (list str))) -> str
+    (let ((a (equal arch "sm_90")))
+      (string-join (cons (if a ".version 8.0" ".version 7.1") (cons (if a ".target sm_90" ".target sm_80") (cons ".address_size 64" (cons "" (append entry (list "")))))) "\n")))
 
   ;; Emits optional [B, M] tree dropout mask load and warp-lane-0 broadcast into dst.
+  ;; @opt-hot
   (def- emit-mask-bcast ((dt sym) (has-mask bool) (rd-mk str) (r-b str) (r-m str)
                          (r-idx str) (dst str) (lbl str)) -> (list str)
     (if has-mask
@@ -58,7 +61,8 @@
   (def node-flash-leaf-fwd-grid ((b-sz i64)) -> (list i64) (list b-sz 1 1))
 
   ;; Emits PTX entry lines for register-resident Flash-NODE forward.
-  (def- flash-fwd-entry ((dt sym) (has-mask bool)) -> (list str)
+  ;; @opt-hot
+  (def- flash-fwd-entry ((nm str) (dt sym) (has-mask bool)) -> (list str)
     (let* ((ps (append '((s . "sv") (s . "th") (s . "st"))
                        (if has-mask '((s . "mk")) nil)
                        '((s . "lf") (s . "bi") (s . "out")
@@ -67,13 +71,8 @@
            (out-rd (if has-mask "%rd7" "%rd6"))
            (lf-len (if has-mask "%rd24" "%rd23")) (bi-len (if has-mask "%rd25" "%rd24"))
            (out-len (if has-mask "%rd26" "%rd25")) (am (u/dt-amask dt))
-           (needs (append (list '("%rd20" "%r80" "%r81" "%r82") '("%rd21" "%r81" "%r82")
-                                '("%rd22" "%r81" "%r82") (cons lf-len '("%r81" "%r83" "%r84"))
-                                (cons bi-len '("%r84")) (cons out-len '("%r80" "%r84")))
-                          (if has-mask (list '("%rd23" "%r80" "%r81")) nil)))
-           (ap (append (list (cons "%rd1" am) (cons "%rd2" am) (cons "%rd3" am)
-                             (cons "%rd4" am) (cons "%rd5" am) (cons "%rd6" am))
-                       (if has-mask (list (cons "%rd7" am)) nil)))
+           (needs (cons '("%rd20" "%r80" "%r81" "%r82") (cons '("%rd21" "%r81" "%r82") (cons '("%rd22" "%r81" "%r82") (cons (cons lf-len '("%r81" "%r83" "%r84")) (cons (cons bi-len '("%r84")) (cons (cons out-len '("%r80" "%r84")) (if has-mask (list '("%rd23" "%r80" "%r81")) nil))))))))
+           (ap (cons (cons "%rd1" am) (cons (cons "%rd2" am) (cons (cons "%rd3" am) (cons (cons "%rd4" am) (cons (cons "%rd5" am) (cons (cons "%rd6" am) (if has-mask (list (cons "%rd7" am)) nil))))))))
            (extra (append
                     '(("setp.eq.u32 %p29, %r80, 0") ("setp.eq.u32 %p29, %r81, 0")
                       ("setp.lt.u32 %p29, %r82, 1") ("setp.gt.u32 %p29, %r82, 6")
@@ -81,9 +80,9 @@
                       ("setp.lt.u32 %p29, %r84, 1") ("setp.gt.u32 %p29, %r84, 4")
                       ("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r80")
                       ("abs.f32 %f60, %f40" "setp.geu.f32 %p29, %f60, 0f7F800000"))
-                    (achks ap))))
+                    (u/align-chks ap "%rd38" "%p29"))))
       (u/cat-lines (list
-        (head (node-flash-leaf-fwd-name dt has-mask) (u/decl-params ps t) 128 64)
+        (head nm (u/decl-params ps t) 128 64)
         (u/load-params ps 1 80 40 19 t)
         (u/guard-bx-zy 128 t needs extra)
         (u/il (cat "mov.u32 %r1, %tid.x|shr.u32 %r2, %r1, 5|and.b32 %r3, %r1, 31|mov.u32 %r4, %ctaid.x|mul.lo.u32 %r5, %r81, %r82|mul.lo.u32 %r6, %r4, %r5|shr.u32 %r7, %r83, 1|sub.u32 %r8, %r82, 1|mov.f32 %f30, 0f00000000|mov.f32 %f31, 0f00000000|mov.f32 %f32, 0f00000000|mov.f32 %f33, 0f00000000|setp.lt.u32 %p10, %r3, %r7|setp.gt.u32 %p11, %r84, 1|setp.gt.u32 %p12, %r84, 2|setp.gt.u32 %p13, %r84, 3|mov.u32 %r11, %r2|L_FF_M:|setp.ge.u32 %p1, %r11, %r81|@%p1 bra L_FF_RED|mov.f32 %f0, 0f00000000|"
@@ -113,7 +112,8 @@
 
   ;; Emits full PTX module for node-flash-leaf-fwd targeting arch.
   (def node-flash-leaf-fwd-ptx-for ((arch str) (dt sym) (has-mask bool)) -> str
-    (u/ptx-mod-for "cuda_node_flash" arch "7.1" "8.0" (list (flash-fwd-entry dt has-mask))))
+    (let* ((nm (node-flash-leaf-fwd-name dt has-mask)) (_a (u/check-arch! "cuda_node_flash" arch)))
+      (ptx-module-raw arch (flash-fwd-entry nm dt has-mask))))
   ;; Default sm_80 PTX module for node-flash-leaf-fwd.
   (def node-flash-leaf-fwd-ptx ((dt sym) (has-mask bool)) -> str (node-flash-leaf-fwd-ptx-for "sm_80" dt has-mask))
   ;; Canonical entry name for node-flash-leaf-bwd-s1.
@@ -128,8 +128,9 @@
     (list num-trees (node-flash-num-splits b-sz (fx* num-trees (fx* (u/pow2 depth) c-out))) 1))
 
   ;; Builds (ps needs extra) launch metadata for node-flash-leaf-bwd-s1.
-  (def- flash-bwd-meta ((dt sym) (has-mask bool) (depth i64)) -> (list any)
-    (let* ((l-val (u/pow2 depth)) (am (u/dt-amask dt))
+  ;; @opt-hot
+  (def- flash-bwd-meta ((dt sym) (has-mask bool) (depth i64) (l-val i64)) -> (list any)
+    (let* ((am (u/dt-amask dt))
            (ps (append '((s . "do") (s . "sv") (s . "th") (s . "st"))
                        (if has-mask '((s . "mk")) nil)
                        '((s . "lf") (s . "dsv") (s . "pth") (s . "pst") (s . "pdl")
@@ -138,30 +139,9 @@
            (lf-len (if has-mask "%rd25" "%rd24")) (dsv-len (if has-mask "%rd26" "%rd25"))
            (pth-len (if has-mask "%rd27" "%rd26")) (pst-len (if has-mask "%rd28" "%rd27"))
            (pdl-len (if has-mask "%rd29" "%rd28"))
-           (needs (append (list '("%rd20" "%r80" "%r84") '("%rd21" "%r80" "%r81" "%r82")
-                                '("%rd22" "%r81" "%r82") '("%rd23" "%r81" "%r82")
-                                (cons lf-len '("%r81" "%r83" "%r84"))
-                                (cons dsv-len '("%r80" "%r81" "%r82"))
-                                (cons pth-len '("%r85" "%r81" "%r82"))
-                                (cons pst-len '("%r85" "%r81" "%r82"))
-                                (cons pdl-len '("%r85" "%r81" "%r83" "%r84")))
-                          (if has-mask (list '("%rd24" "%r80" "%r81")) nil)))
-           (ap (append (list (cons "%rd1" am) (cons "%rd2" am) (cons "%rd3" am) (cons "%rd4" am)
-                             (cons "%rd5" am) (cons "%rd6" am))
-                       (if has-mask
-                         (list (cons "%rd7" am) (cons "%rd8" 3) (cons "%rd9" 3) (cons "%rd10" 3))
-                         (list (cons "%rd7" 3) (cons "%rd8" 3) (cons "%rd9" 3)))))
-           (extra (append
-                    (list '("setp.eq.u32 %p29, %r80, 0") '("setp.gt.u32 %p29, %r80, 4294967291")
-                          '("setp.eq.u32 %p29, %r81, 0")
-                          (list (cat "setp.ne.u32 %p29, %r82, " (str depth)))
-                          (list (cat "setp.ne.u32 %p29, %r83, " (str l-val)))
-                          '("setp.lt.u32 %p29, %r84, 1") '("setp.gt.u32 %p29, %r84, 4")
-                          '("setp.eq.u32 %p29, %r85, 0") '("setp.gt.u32 %p29, %r85, %r80")
-                          '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r81")
-                          '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r85")
-                          '("abs.f32 %f60, %f40" "setp.geu.f32 %p29, %f60, 0f7F800000"))
-                    (achks ap))))
+           (needs (cons '("%rd20" "%r80" "%r84") (cons '("%rd21" "%r80" "%r81" "%r82") (cons '("%rd22" "%r81" "%r82") (cons '("%rd23" "%r81" "%r82") (cons (cons lf-len '("%r81" "%r83" "%r84")) (cons (cons dsv-len '("%r80" "%r81" "%r82")) (cons (cons pth-len '("%r85" "%r81" "%r82")) (cons (cons pst-len '("%r85" "%r81" "%r82")) (cons (cons pdl-len '("%r85" "%r81" "%r83" "%r84")) (if has-mask (list '("%rd24" "%r80" "%r81")) nil)))))))))))
+           (ap (cons (cons "%rd1" am) (cons (cons "%rd2" am) (cons (cons "%rd3" am) (cons (cons "%rd4" am) (cons (cons "%rd5" am) (cons (cons "%rd6" am) (if has-mask (list (cons "%rd7" am) (cons "%rd8" 3) (cons "%rd9" 3) (cons "%rd10" 3)) (list (cons "%rd7" 3) (cons "%rd8" 3) (cons "%rd9" 3))))))))))
+           (extra (cons '("setp.eq.u32 %p29, %r80, 0") (cons '("setp.gt.u32 %p29, %r80, 4294967291") (cons '("setp.eq.u32 %p29, %r81, 0") (cons (list (cat "setp.ne.u32 %p29, %r82, " (str depth))) (cons (list (cat "setp.ne.u32 %p29, %r83, " (str l-val))) (cons '("setp.lt.u32 %p29, %r84, 1") (cons '("setp.gt.u32 %p29, %r84, 4") (cons '("setp.eq.u32 %p29, %r85, 0") (cons '("setp.gt.u32 %p29, %r85, %r80") (cons '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r81") (cons '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r85") (cons '("abs.f32 %f60, %f40" "setp.geu.f32 %p29, %f60, 0f7F800000") (u/align-chks ap "%rd38" "%p29")))))))))))))))
       (list ps needs extra)))
 
   ;; Emits register-resident b-row backward body (zero SMEM inside b loop).
@@ -188,16 +168,17 @@
       (st dt dsv-rd "%r15" "%f24"))))
 
   ;; Emits complete PTX entry for register-resident node-flash-leaf-bwd-s1.
-  (def- flash-bwd-entry ((dt sym) (has-mask bool) (depth i64)) -> (list str)
+  ;; @opt-hot
+  (def- flash-bwd-entry ((nm str) (dt sym) (has-mask bool) (depth i64)) -> (list str)
     (let* ((l-val (u/pow2 depth)) (w-dlf (fx* l-val 16))
            (acc-off (fx* 4 w-dlf)) (smem (fx+ acc-off 512))
-           (meta (flash-bwd-meta dt has-mask depth))
+           (meta (flash-bwd-meta dt has-mask depth l-val))
            (ps (car meta)) (needs (car (cdr meta))) (extra (car (cdr (cdr meta))))
            (lf-rd (if has-mask "%rd6" "%rd5")) (dsv-rd (if has-mask "%rd7" "%rd6"))
            (pth-rd (if has-mask "%rd8" "%rd7")) (pst-rd (if has-mask "%rd9" "%rd8"))
            (pdl-rd (if has-mask "%rd10" "%rd9")) (ws (str w-dlf)))
       (u/cat-lines (list
-        (head (node-flash-leaf-bwd-s1-name dt has-mask depth) (u/decl-params ps t) 128 smem)
+        (head nm (u/decl-params ps t) 128 smem)
         (u/load-params ps 1 80 40 19 t)
         (u/guard-bx-zy 128 nil needs extra)
         (u/il (cat "mov.u32 %r1, %tid.x|shr.u32 %r2, %r1, 5|and.b32 %r3, %r1, 31|mov.u32 %r4, %ctaid.x|mov.u32 %r5, %ctaid.y|mul.lo.u32 %r6, %r81, %r82|mul.lo.u32 %r9, %r4, %r82|add.u32 %r10, %r9, %r3|shr.u32 %r17, %r83, 1|setp.lt.u32 %p7, %r3, %r17|mov.f32 %f10, 0f00000000|mov.f32 %f11, 0f00000000|mov.f32 %f12, 0f3F800000|mov.f32 %f13, 0f00000000|mov.f32 %f14, 0f00000000|mov.f32 %f15, 0f00000000|mov.f32 %f30, 0f00000000|mov.f32 %f31, 0f00000000|mov.f32 %f32, 0f00000000|mov.f32 %f33, 0f00000000|"
@@ -224,7 +205,8 @@
         (u/il "add.u32 %r20, %r20, 128|bra L_FB_RL|L_FB_DONE:|ret|}")))))
   ;; Emits full PTX module for node-flash-leaf-bwd-s1 targeting arch.
   (def node-flash-leaf-bwd-s1-ptx-for ((arch str) (dt sym) (has-mask bool) (depth i64)) -> str
-    (u/ptx-mod-for "cuda_node_flash" arch "7.1" "8.0" (list (flash-bwd-entry dt has-mask depth))))
+    (let* ((nm (node-flash-leaf-bwd-s1-name dt has-mask depth)) (_a (u/check-arch! "cuda_node_flash" arch)))
+      (ptx-module-raw arch (flash-bwd-entry nm dt has-mask depth))))
   ;; Default sm_80 PTX module for node-flash-leaf-bwd-s1.
   (def node-flash-leaf-bwd-s1-ptx ((dt sym) (has-mask bool) (depth i64)) -> str
     (node-flash-leaf-bwd-s1-ptx-for "sm_80" dt has-mask depth)))

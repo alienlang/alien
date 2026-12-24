@@ -129,13 +129,13 @@
   (def- ptx-hdr ((arch str)) -> (list str)
     (list (if (equal arch "sm_90") ".version 8.0" ".version 7.5") (cat ".target " arch) ".address_size 64" ""))
 
-  ;; Emit trailing scalar param declarations from (ty . name) pairs.
+  ;; Emit trailing scalar params from (ty . name) pairs, so no caller pulls another type.
+  ;; @opt-hot
   (def- scalar-params ((specs (list (pair str str)))) -> (list str)
-    (if (null specs) nil
-      (let ((sp (car specs)))
-        (cons (cat "  .param ." (car sp) " p_" (cdr sp) (if (null (cdr specs)) "" ",")) (scalar-params (cdr specs))))))
+    (if (null specs) nil (cons (cat "  .param ." (car (car specs)) " p_" (cdr (car specs)) (if (null (cdr specs)) "" ",")) (scalar-params (cdr specs)))))
 
   ;; Load ptrs into %rd0..%rd(K-1) and lengths into %rd(K)..%rd(2K-1).
+  ;; @opt-hot
   (def- ld-ptrs-lp ((names (list str)) (i i64) (k i64)) -> (list str)
     (if (null names) nil
       (cons (cat "  ld.param.u64 %rd" (str i) ", [p_" (car names) "];")
@@ -169,10 +169,11 @@
           (t (list (cat "  cvt.rn.bf16.f32 %h0, " src "; st.global.u16 [" addr "], %h0;")))))
 
   ;; 5-step full-warp butterfly sum on f32 register acc.
-  (def- warp-sum-f32 ((acc str) (tmp str)) -> (list str)
-    (au/for-range 0 5 (lambda ((i i64)) (list (cat "  shfl.sync.bfly.b32 " tmp ", " acc ", " (str (fxshr 16 i)) ", 31, 0xffffffff; add.rn.f32 " acc ", " acc ", " tmp ";")))))
+  (def- warp-sum-f32 () -> (list str)
+    (au/for-range 0 5 (lambda ((i i64)) (list (cat "  shfl.sync.bfly.b32 %f21, %f20, " (str (fxshr 16 i)) ", 31, 0xffffffff; add.rn.f32 %f20, %f20, %f21;")))))
 
   ;; Precompute pair active predicates %p8..%p11 and byte offsets (%r24..%r31).
+  ;; @opt-hot
   (def- emit-precomp-pairs ((esh i64)) -> (list str)
     (au/for-range 0 4
       (lambda ((k i64))
@@ -273,7 +274,7 @@
                 (au/raw-s "  setp.ge.u32 %p1, %r33, %r12; @!%p1 bra L_FW_QK;|  sub.u32 %r35, %r33, %r12;")
                 (emit-head-addr "%rd8" "%r6" "%r35" esh "%rd26") (emit-st-4pairs dt "FWV" 0)
                 (au/raw-s "  add.u32 %r18, %r18, %r17; bra L_FW_LP;|L_FW_QK:|  setp.ge.u32 %p7, %r33, %r5;|  @!%p4 bra L_FW_ROPE;|  mul.rn.f32 %f20, %f0, %f0; fma.rn.f32 %f20, %f1, %f1, %f20;|  fma.rn.f32 %f20, %f2, %f2, %f20; fma.rn.f32 %f20, %f3, %f3, %f20;|  fma.rn.f32 %f20, %f4, %f4, %f20; fma.rn.f32 %f20, %f5, %f5, %f20;|  fma.rn.f32 %f20, %f6, %f6, %f20; fma.rn.f32 %f20, %f7, %f7, %f20;")
-                (warp-sum-f32 "%f20" "%f21")
+                (warp-sum-f32)
                 (au/raw-s "  fma.rn.f32 %f20, %f20, %f29, %f28; sqrt.rn.f32 %f20, %f20; div.rn.f32 %f22, 0f3f800000, %f20;|  setp.eq.u32 %p1, %r15, 0; and.pred %p1, %p1, %p6; @!%p1 bra L_FW_NORS;|  mul.wide.u32 %rd30, %r32, %r12; cvt.u64.u32 %rd31, %r33; add.u64 %rd30, %rd30, %rd31;|  shl.b64 %rd30, %rd30, 2; add.u64 %rd30, %rd9, %rd30; st.global.f32 [%rd30], %f22;|L_FW_NORS:|  selp.u64 %rd27, %rd4, %rd3, %p7;")
                 (emit-fwd-scale-w dt) (list "L_FW_ROPE:")
                 (emit-pos-cs "%rd5" "%rd1" "%rd2" "FW") (emit-rope-rot nil "FW")
@@ -325,7 +326,7 @@
                                     (cat "  cvt.u64.u32 %rd31, %r" (str (fx+ 25 (fx* 2 k))) "; add.u64 %rd31, %rd27, %rd31;"))
                               (ld-elem-f32 dt "%rd31" "%f24")
                               (list (cat "  mul.rn.f32 " f1 ", " f1 ", %f24; mul.rn.f32 " x1 ", " x1 ", %f22; fma.rn.f32 %f20, " f1 ", " x1 ", %f20;") (cat lsk ":")))))))
-                (warp-sum-f32 "%f20" "%f21")
+                (warp-sum-f32)
                 (list "  mul.rn.f32 %f23, %f20, %f29;")
                 (au/for-range 0 4
                   (lambda ((k i64))
@@ -395,43 +396,48 @@
             (funcall mk (fqr-dw-s1-name 'bf16) (fqr-dw-s1-ptx arch 'bf16) 128) (funcall mk (fqr-dw-s1-name 'f16) (fqr-dw-s1-ptx arch 'f16) 128) (funcall mk (fqr-dw-s1-name 'f32) (fqr-dw-s1-ptx arch 'f32) 128)
             (funcall mk (fqr-dw-s2-name 'bf16) (fqr-dw-s2-ptx arch 'bf16) 256) (funcall mk (fqr-dw-s2-name 'f16) (fqr-dw-s2-ptx arch 'f16) 256) (funcall mk (fqr-dw-s2-name 'f32) (fqr-dw-s2-ptx arch 'f32) 256))))
 
+  ;; Forward kernel spec after arch has been checked.
+  (def- fwd-kernel ((arch str) (c FusedQkvRopeCfg)) -> FqrKernel
+    (let ((dt (fusedqkvropecfg-dt c))) (make-fqrkernel (fqr-fwd-name dt) (fqr-fwd-ptx arch dt) 256)))
   ;; Return forward kernel spec list for arch and cfg.
-  (def fqr-fwd-kernels ((arch str) (c FusedQkvRopeCfg)) -> (list FqrKernel)
-    (check-arch! arch) (let ((dt (fusedqkvropecfg-dt c))) (list (make-fqrkernel (fqr-fwd-name dt) (fqr-fwd-ptx arch dt) 256))))
+  (def fqr-fwd-kernels ((arch str) (c FusedQkvRopeCfg)) -> (list FqrKernel) (check-arch! arch) (list (fwd-kernel arch c)))
 
   ;; Return backward kernel spec list for arch and cfg.
   (def fqr-bwd-kernels ((arch str) (c FusedQkvRopeCfg)) -> (list FqrKernel)
     (check-arch! arch)
-    (let ((dt (fusedqkvropecfg-dt c)))
+    (let* ((dt (fusedqkvropecfg-dt c)) (b (make-fqrkernel (fqr-bwd-name dt) (fqr-bwd-ptx arch dt) 256)))
       (if (fusedqkvropecfg-has-qk-norm c)
-        (list (make-fqrkernel (fqr-bwd-name dt) (fqr-bwd-ptx arch dt) 256)
-              (make-fqrkernel (fqr-dw-s1-name dt) (fqr-dw-s1-ptx arch dt) 128)
-              (make-fqrkernel (fqr-dw-s2-name dt) (fqr-dw-s2-ptx arch dt) 256))
-        (list (make-fqrkernel (fqr-bwd-name dt) (fqr-bwd-ptx arch dt) 256)))))
+        (cons b (list (make-fqrkernel (fqr-dw-s1-name dt) (fqr-dw-s1-ptx arch dt) 128)
+                      (make-fqrkernel (fqr-dw-s2-name dt) (fqr-dw-s2-ptx arch dt) 256)))
+        (list b))))
 
   ;; Return full train kernel spec list for arch and cfg.
-  (def fqr-train-kernels ((arch str) (c FusedQkvRopeCfg)) -> (list FqrKernel) (append (fqr-fwd-kernels arch c) (fqr-bwd-kernels arch c)))
+  (def fqr-train-kernels ((arch str) (c FusedQkvRopeCfg)) -> (list FqrKernel) (check-arch! arch) (cons (fwd-kernel arch c) (fqr-bwd-kernels arch c)))
 
   ;; Fail closed on invalid FusedQkvRopeCfg.
   (def- check-cfg! ((c FusedQkvRopeCfg)) -> bool (let ((msg (fqr-cfg-ok c))) (if (equal msg "") t (error (cat "cuda_fused_qkv_rope: " msg)))))
 
+  ;; Forward keys consed onto tail, so train never copies the forward list.
+  (def- fwd-keys ((c FusedQkvRopeCfg) (tail (list str))) -> (list str)
+    (let ((t (if (fusedqkvropecfg-use-pos c) (cons "pos" tail) tail)))
+      (cons "qkv" (cons "cos" (cons "sin" (if (fusedqkvropecfg-has-qk-norm c) (cons "wq" (cons "wk" t)) t))))))
   ;; Input key names for forward plan.
-  (def fqr-fwd-input-keys ((c FusedQkvRopeCfg)) -> (list str)
-    (append (list "qkv" "cos" "sin") (if (fusedqkvropecfg-has-qk-norm c) (list "wq" "wk") nil) (if (fusedqkvropecfg-use-pos c) (list "pos") nil)))
+  (def fqr-fwd-input-keys ((c FusedQkvRopeCfg)) -> (list str) (fwd-keys c nil))
   ;; Output key names for forward plan.
   (def fqr-fwd-output-keys ((c FusedQkvRopeCfg) (save-rstd bool)) -> (list str)
-    (append (list "q_out" "k_out" "v_out") (if (and save-rstd (fusedqkvropecfg-has-qk-norm c)) (list "rstd") nil)))
+    (cons "q_out" (cons "k_out" (cons "v_out" (if (and save-rstd (fusedqkvropecfg-has-qk-norm c)) (list "rstd") nil)))))
   ;; Input key names for backward plan.
   (def fqr-bwd-input-keys ((c FusedQkvRopeCfg)) -> (list str)
-    (append (list "dq" "dk" "dv" "cos" "sin") (if (fusedqkvropecfg-has-qk-norm c) (list "qkv" "wq" "wk" "rstd") nil) (if (fusedqkvropecfg-use-pos c) (list "pos") nil)))
+    (let ((t (if (fusedqkvropecfg-use-pos c) (list "pos") nil)))
+      (cons "dq" (cons "dk" (cons "dv" (cons "cos" (cons "sin" (if (fusedqkvropecfg-has-qk-norm c) (cons "qkv" (cons "wq" (cons "wk" (cons "rstd" t)))) t))))))))
   ;; Output key names for backward plan.
   (def fqr-bwd-output-keys ((c FusedQkvRopeCfg)) -> (list str)
     (if (fusedqkvropecfg-has-qk-norm c) (list "dqkv" "dw_q" "dw_k") (list "dqkv")))
   ;; Input key names for fused train plan.
-  (def fqr-train-input-keys ((c FusedQkvRopeCfg)) -> (list str) (append (fqr-fwd-input-keys c) (list "dq" "dk" "dv")))
+  (def fqr-train-input-keys ((c FusedQkvRopeCfg)) -> (list str) (fwd-keys c (list "dq" "dk" "dv")))
   ;; Output key names for fused train plan.
   (def fqr-train-output-keys ((c FusedQkvRopeCfg)) -> (list str)
-    (append (list "q_out" "k_out" "v_out" "dqkv") (if (fusedqkvropecfg-has-qk-norm c) (list "dw_q" "dw_k") nil)))
+    (cons "q_out" (cons "k_out" (cons "v_out" (cons "dqkv" (if (fusedqkvropecfg-has-qk-norm c) (list "dw_q" "dw_k") nil))))))
 
   ;; Append forward ALLOC and KERNEL_LAUNCH operations onto Mpe p0.
   (def- emit-fwd-ops ((p0 mr/Mpe) (c FusedQkvRopeCfg) (refs (map str str)) (kids (map str i64)) (save-rstd bool)) -> (list any)
@@ -509,11 +515,12 @@
     (check-cfg! c)
     (let* ((st1 (emit-fwd-ops (mr/make-mpe nil 0) c refs kids (fusedqkvropecfg-has-qk-norm c)))
            (st2 (emit-bwd-ops (car st1) c refs kids (mr/pe-rref (nth 4 st1))))
-           (outs (append (list (nth 1 st1) (nth 2 st1) (nth 3 st1)) (cadr st2)))
+           (outs (cons (nth 1 st1) (cons (nth 2 st1) (cons (nth 3 st1) (cadr st2)))))
            (names (fqr-train-output-keys c)))
       (make-fqrplan (reverse (mr/mpe-rev (car st2))) outs names (_cu/zip-reg-map names outs (map)))))
 
   ;; Effect-polymorphic kernel loader for FqrKernel lists.
+  ;; @opt-hot
   (def- (load-ks! !e) ((load-k (fn (str str i64) (pair sym any) !e)) (ks (list FqrKernel)) (acc (map str i64))) -> (pair sym any) !e
     (if (null ks) (cons 'ok acc)
       (let* ((k (car ks)) (r (funcall load-k (fqrkernel-name k) (fqrkernel-ptx k) (fqrkernel-threads k))))

@@ -290,6 +290,7 @@
             "  cvt.rn.f16.f32 %h0, %v2;" "  cvt.rn.f16.f32 %h1, %v3;" (cat "  mov.b32 " r1 ", {%h0, %h1};"))))
 
   ;; Emits Adagrad load -> update -> store epilogue (processes 4+4 halves reusing %v0..%v3 and %m0..%m3).
+  ;; @opt-hot
   (def- ada-apply-store ((dt sym)) -> (list str)
     (if (eq dt 'f32)
       (append
@@ -386,6 +387,8 @@
       (list (make-rsekspec (rse-bwd-adagrad-name (rsecfg-dt c) (rsecfg-dim c))
                            (rse-bwd-adagrad-ptx-for arch (rsecfg-dt c) (rsecfg-dim c)) 256))))
 
+  ;; Catalog kernels for one dtype across its dimensions, in order.
+  ;; @opt-hot
   (def- all-k-ds ((arch str) (dt sym) (ds (list i64))) -> (list RseKSpec)
     (if (null ds) nil
       (let ((d (car ds)))
@@ -396,6 +399,8 @@
                       (make-rsekspec (rse-bwd-adagrad-name dt d) (rse-bwd-adagrad-ptx-for arch dt d) 256))
                 (all-k-ds arch dt (cdr ds))))))
 
+  ;; Catalog kernels across dtypes, in order.
+  ;; @opt-hot
   (def- all-k-dts ((arch str) (dts (list sym))) -> (list RseKSpec)
     (if (null dts) nil (append (all-k-ds arch (car dts) (list 32 64 128)) (all-k-dts arch (cdr dts)))))
   ;; Complete 45-kernel catalog (3 dtypes x 3 dims x 5 kernels) for ptxas verification.
