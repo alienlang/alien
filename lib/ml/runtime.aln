@@ -822,24 +822,74 @@
         (let* ((blob-id (cdr rb))
                (rr (rt-rpc-checked sess (cat verb " " blob-id))))
           (if (eq (car rr) 'err) (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id)))) rr) rr)))))
-  ;; Parses the space-separated handle list returned by BATCH_RUN or BATCH_INLINE.
+  ;; Appends space-prefixed decimal i64 values directly into affine !strbuf (zero per-int string allocation).
+  (def- sb-push-sp-ints! ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb (sb-push-sp-ints! (strbuf-push-i64! (strbuf-push-byte! sb 32) (car xs)) (cdr xs))))
+  ;; Appends semicolon-prefixed op lines directly into affine !strbuf (zero intermediate list or string-join).
+  (def- sb-push-semi-ops! ((sb !strbuf) (ops (list str))) -> !strbuf
+    (if (null ops) sb (sb-push-semi-ops! (strbuf-push-str! (strbuf-push-byte! sb 59) (car ops)) (cdr ops))))
+  ;; Fast zero-alloc scanner for space-separated nonnegative/signed i64 handle replies; returns nil to fall back.
+  (def- scan-ws-i64-digits ((s str) (i i64) (n i64) (acc i64) (has-d bool)) -> (values i64 i64 bool)
+    (if (fx>= i n) (values i acc has-d)
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (if (fx> acc 90000000000000000) (values i acc nil)
+            (scan-ws-i64-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+          (values i acc has-d)))))
+  ;; True when byte c is standard ASCII whitespace (space, tab, LF, VT, FF, CR).
+  (def- ascii-ws-p ((c i64)) -> bool (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
+  ;; Zero-alloc scanner for ASCII-whitespace-separated i64 handles (returns nil on malformed bytes for fallback).
+  (def- scan-ws-i64s ((s str) (i i64) (n i64) (acc (list i64))) -> any
+    (cond
+      ((fx>= i n) (cons 'ok (reverse acc)))
+      ((ascii-ws-p (byte s i)) (scan-ws-i64s s (fx+ i 1) n acc))
+      (t
+       (let* ((neg (fx= (byte s i) 45))
+              (p0 (if neg (fx+ i 1) i)))
+         (bind (p1 v ok) (scan-ws-i64-digits s p0 n 0 nil)
+           (if (and ok (or (fx>= p1 n) (ascii-ws-p (byte s p1))))
+             (scan-ws-i64s s p1 n (cons (if neg (fx- 0 v) v) acc))
+             nil))))))
+  ;; Parses the space-separated handle list returned by BATCH_RUN or BATCH_INLINE (zero substring allocs on fast path).
   (def- parse-batch-handles ((rr (pair sym any))) -> (pair sym any)
     (if (eq (car rr) 'err) rr
-      (let ((payload (s/trim (cdr rr))))
-        (if (equal payload "") (cons 'ok nil) (parse-i64-list-loop (s/split-ws payload) "rt-batch-run" nil)))))
+      (let* ((raw (cdr rr))
+             (fast (scan-ws-i64s raw 0 (len raw) nil)))
+        (if (not (null fast)) fast
+          (let ((payload (s/trim raw)))
+            (if (equal payload "") (cons 'ok nil) (parse-i64-list-loop (s/split-ws payload) "rt-batch-run" nil)))))))
   ;; Submits a batch of op lines with donated handles and output register indices via BATCH_INLINE or BATCH_RUN.
   (def rt-batch-run ((sess RtSession) (donate-hs (list i64)) (out-regs (list i64))
                      (op-lines (list str))) -> (pair sym any) (!io !fs !net !try)
     (let* ((scan (scan-op-lines op-lines 0 0 0))
-           (l1 (format-prefixed-ints "DONATE" donate-hs)) (l2 (format-prefixed-ints "OUTPUTS" out-regs))
-           (l3 (cat "NOPS " (str (car scan)))) (rest (cons l2 (cons l3 op-lines)))
-           (size (fx+ (cadr scan) (fx+ (len l1) (fx+ (len l2) (fx+ (len l3) 2)))))
+           (nops (car scan))
+           (op-bytes (cadr scan))
+           (has-semi (not (fx= (cddr scan) 0)))
            (max-inline (if (fx> (rtsession-shm-handle sess) 0)
                          (let ((avail (fx- (rtsession-shm-cap sess) 256))) (if (fx< avail 8388608) avail 8388608))
                          8388608)))
-      (parse-batch-handles
-        (rt-ops-rpc sess "rt-batch-run" "BATCH_INLINE" "BATCH_RUN" l1 rest op-lines
-                    (and (fx= (cddr scan) 0) (fx<= size max-inline))))))
+      (if (and (not has-semi) (fx<= (fx+ op-bytes 64) max-inline))
+        (let* ((id-str (str (next-req-id)))
+               (nd (length donate-hs))
+               (no (length out-regs))
+               (cap (fx+ op-bytes (fx+ 96 (fx* 12 (fx+ nd no)))))
+               ((s0 !strbuf) (strbuf-push-i64!
+                               (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-new cap) "V1 ") id-str)
+                                                 " BATCH_INLINE DONATE ") nd))
+               ((s1 !strbuf) (sb-push-sp-ints! s0 donate-hs))
+               ((s2 !strbuf) (sb-push-sp-ints! (strbuf-push-i64! (strbuf-push-str! s1 ";OUTPUTS ") no) out-regs))
+               ((s3 !strbuf) (strbuf-push-i64! (strbuf-push-str! s2 ";NOPS ") nops))
+               (wire (strbuf-to-str (sb-push-semi-ops! s3 op-lines))))
+          (cond
+            ((fx> (len wire) max-inline)
+             (let* ((l1 (format-prefixed-ints "DONATE" donate-hs)) (l2 (format-prefixed-ints "OUTPUTS" out-regs))
+                    (l3 (cat "NOPS " (str nops))) (rest (cons l2 (cons l3 op-lines))))
+               (parse-batch-handles (rt-ops-rpc sess "rt-batch-run" "BATCH_INLINE" "BATCH_RUN" l1 rest op-lines nil))))
+            ((has-ctl-char-p wire) (cons 'err "rt-batch-run: invalid control character in op line"))
+            (t (parse-batch-handles (rt-rpc-framed sess id-str wire)))))
+        (let* ((l1 (format-prefixed-ints "DONATE" donate-hs)) (l2 (format-prefixed-ints "OUTPUTS" out-regs))
+               (l3 (cat "NOPS " (str nops))) (rest (cons l2 (cons l3 op-lines))))
+          (parse-batch-handles (rt-ops-rpc sess "rt-batch-run" "BATCH_INLINE" "BATCH_RUN" l1 rest op-lines nil))))))
   ;; Allocates a buffer of numel elements of dtype filled with scalar val.
   (def rt-fill ((sess RtSession) (dtype any) (numel i64) (val any)) -> (pair sym any) (!io !net !try)
     (let* ((dt (sym-or-str dtype))

@@ -1595,14 +1595,22 @@
           (cons tag val)
           (ok (renumber-steps val 0 nil))))))
 
-  ;; Classifies the physical footprint of a contiguous value relative to the output.
+  ;; Classifies the physical footprint of a contiguous value relative to the output (zero allocation).
   (def- cpu-layout ((dims (list i64)) (rows i64) (cols i64)) -> i64
-    (cond
-      ((equal dims (list rows cols)) 3)
-      ((equal dims (list rows 1)) 2)
-      ((or (equal dims (list cols)) (equal dims (list 1 cols))) 1)
-      ((or (null dims) (equal dims '(1)) (equal dims '(1 1))) 0)
-      (t -1)))
+    (if (null dims)
+      0
+      (let ((d0 (car dims))
+            (r1 (cdr dims)))
+        (cond
+          ((null r1) (cond ((fx= d0 cols) 1) ((fx= d0 1) 0) (t -1)))
+          ((null (cdr r1))
+           (let ((d1 (car r1)))
+             (cond ((and (fx= d0 rows) (fx= d1 cols)) 3)
+                   ((and (fx= d0 rows) (fx= d1 1)) 2)
+                   ((and (fx= d0 1) (fx= d1 cols)) 1)
+                   ((and (fx= d0 1) (fx= d1 1)) 0)
+                   (t -1))))
+          (t -1)))))
 
   ;; Appends 8 lowercase hex digits of a 32-bit word into affine strbuf out.
   ;; @opt-hot
@@ -1612,110 +1620,121 @@
       (let ((d (fxand (fxshr bits shift) 15)))
         (cpu-hex-push (strbuf-push-byte! out (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))) bits (fx- shift 4)))))
 
-  ;; Preserves widened normalization literals through the native plan protocol.
-  (def- cpu-literal ((dt sym) (val f64)) -> str
+  ;; Appends a widened/f32 literal directly into affine strbuf sb (zero intermediate string allocation).
+  (def- cpu-literal-sb! ((sb !strbuf) (dt sym) (val f64)) -> !strbuf
     (if (eq dt 'f32)
-      (let* ((u (if (f64= val val) (f64->f32-bits val) 2143289344))
-             ((sb !strbuf) (strbuf-push-str! (strbuf-new 14) "lit:0x")))
-        (strbuf-to-str (cpu-hex-push sb u 28)))
+      (let ((u (if (f64= val val) (f64->f32-bits val) 2143289344)))
+        (cpu-hex-push (strbuf-push-str! sb " lit:0x") u 28))
       (let* ((bits (bc/f64-to-bits val))
-             ((sb !strbuf) (strbuf-push-str! (strbuf-new 24) "lit64:0x"))
-             ((sb1 !strbuf) (cpu-hex-push sb (cdr bits) 28)))
-        (strbuf-to-str (cpu-hex-push sb1 (car bits) 28)))))
+             ((s1 !strbuf) (cpu-hex-push (strbuf-push-str! sb " lit64:0x") (cdr bits) 28)))
+        (cpu-hex-push s1 (car bits) 28))))
 
-  ;; Tests opcode membership without comparing compound values.
-  (def- cpu-op-member-p ((op sym) (ops (list sym))) -> bool
-    (and (not (null ops)) (or (eq op (car ops)) (cpu-op-member-p op (cdr ops)))))
+  ;; Returns wire op prefix for supported CPU fused unary/binary ops, or nil if unsupported.
+  (def- cpu-unary-prefix ((op sym) (dt sym) (mode i64) (rows i64)) -> (? str)
+    (cond
+      ((eq op 'neg) " neg:") ((eq op 'abs) " abs:") ((eq op 'sqrt) " sqrt:")
+      ((eq op 'rsqrt) " rsqrt:") ((eq op 'relu) " relu:")
+      ((and (eq dt 'f32) (or (not (fx= mode 2)) (fx< rows 16)))
+       (cond ((eq op 'exp) " exp:") ((eq op 'tanh) " tanh:") ((eq op 'sigmoid) " sigmoid:")
+             ((eq op 'silu) " silu:") ((eq op 'gelu) " gelu:") (t nil)))
+      (t nil)))
 
-  ;; Returns a wire instruction for a verified dense operation, or nil for unsupported shapes or ops.
-  (def- cpu-op-insn ((nd gr/MlNode) (mode i64) (rows i64) (cols i64)
-                    (nmap vec) (regs any)) -> any
-    (let* ((op (gr/mlnode-op nd))
-           (idxs (gr/mlnode-input-idxs nd))
-           (a (if (null idxs) nil (get-or regs (car idxs) nil)))
-           (b (if (or (null idxs) (null (cdr idxs))) nil (get-or regs (cadr idxs) nil)))
-           (shape (gr/mlnode-shape nd))
-           (dt (gr/mlnode-dtype nd))
-           (m (str mode)))
+  (def- cpu-binary-prefix ((op sym)) -> (? str)
+    (cond ((eq op 'add) " add:") ((eq op 'sub) " sub:") ((eq op 'mul) " mul:") ((eq op 'div) " div:") (t nil)))
+
+  ;; Appends one verified dense op into affine strbuf sb; leaves sb unchanged when unsupported.
+  (def- cpu-op-push! ((sb !strbuf) (nd gr/MlNode) (mode i64) (rows i64) (cols i64)
+                      (nmap vec) (regs &i64-vec)) -> !strbuf
+    (let* ((op (gr/mlnode-op nd)) (idxs (gr/mlnode-input-idxs nd))
+           (a (if (null idxs) -1 (i64-vec-ref regs (car idxs))))
+           (b (if (or (null idxs) (null (cdr idxs))) -1 (i64-vec-ref regs (cadr idxs))))
+           (shape (gr/mlnode-shape nd)) (dt (gr/mlnode-dtype nd)))
       (cond
         ((eq op 'fill)
          (let ((attrs (gr/mlnode-attrs nd)))
            (if (and (null idxs) (fx= mode 0) (pairp attrs) (null (cdr attrs)) (f64p (car attrs)))
-             (cpu-literal dt (car attrs)) nil)))
-        ((null a) nil)
+             (cpu-literal-sb! sb dt (car attrs)) sb)))
+        ((fx< a 0) sb)
         ((eq op 'cast)
-         (let* ((src (n-get nmap (car idxs)))
-                (src-dt (gr/mlnode-dtype src)))
-           (if (and (null (cdr idxs)) (equal (gr/mlnode-shape src) shape)
-                    (equal (gr/mlnode-attrs nd) (list dt)) (not (eq src-dt dt)))
-             (cat (if (eq dt 'f64) "widen:" "narrow:") (str (car a)) ":" m)
-             nil)))
+         (let* ((src (n-get nmap (car idxs))) (src-dt (gr/mlnode-dtype src)) (attrs (gr/mlnode-attrs nd)))
+           (if (and (null (cdr idxs)) (list-i64-eq (gr/mlnode-shape src) shape)
+                    (pairp attrs) (null (cdr attrs)) (eq (car attrs) dt) (not (eq src-dt dt)))
+             (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64!
+               (strbuf-push-str! sb (if (eq dt 'f64) " widen:" " narrow:")) (fxshr a 3)) 58) mode)
+             sb)))
         ((eq op 'sum)
-         (if (and (null (cdr idxs)) (fx= mode 2) (fx= (cdr a) 3)
-                  (equal (gr/mlnode-attrs nd) '(1 t))
-                  (equal (gr/mlnode-shape (n-get nmap (car idxs))) (list rows cols)))
-           (cat "sum:" (str (car a)))
-           nil))
-        ((and (null (cdr idxs))
-              (or (cpu-op-member-p op '(neg abs sqrt rsqrt relu))
-                  (and (eq dt 'f32) (cpu-op-member-p op '(exp tanh sigmoid silu gelu))
-                       (or (not (fx= mode 2)) (fx< rows 16))))
-              (equal (gr/mlnode-shape (n-get nmap (car idxs))) (gr/mlnode-shape nd)))
-         (cat (str op) ":" (str (car a)) ":" m))
-        ((and b (null (cddr idxs)) (cpu-op-member-p op '(add sub mul div))
-              (equal (gr/mlnode-shape (n-get nmap (car idxs))) (gr/mlnode-shape nd))
-              (equal (gr/mlnode-shape (n-get nmap (cadr idxs))) (gr/mlnode-shape nd)))
-         (cat (str op) ":" (str (car a)) ":" (str (car b)) ":" m))
-        (t nil))))
+         (let ((attrs (gr/mlnode-attrs nd)) (ssh (gr/mlnode-shape (n-get nmap (car idxs)))))
+           (if (and (null (cdr idxs)) (fx= mode 2) (fx= (fxand a 7) 3)
+                    (pairp attrs) (eq (car attrs) 1) (pairp (cdr attrs)) (eq (cadr attrs) t) (null (cddr attrs))
+                    (pairp ssh) (fx= (car ssh) rows) (pairp (cdr ssh)) (fx= (cadr ssh) cols) (null (cddr ssh)))
+             (strbuf-push-i64! (strbuf-push-str! sb " sum:") (fxshr a 3))
+             sb)))
+        ((null (cdr idxs))
+         (let ((up (cpu-unary-prefix op dt mode rows)))
+           (if (and (not (null up)) (list-i64-eq (gr/mlnode-shape (n-get nmap (car idxs))) shape))
+             (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb up) (fxshr a 3)) 58) mode)
+             sb)))
+        ((and (fx>= b 0) (null (cddr idxs)))
+         (let ((bp (cpu-binary-prefix op)))
+           (if (and (not (null bp)) (list-i64-eq (gr/mlnode-shape (n-get nmap (car idxs))) shape)
+                    (list-i64-eq (gr/mlnode-shape (n-get nmap (cadr idxs))) shape))
+             (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte!
+               (strbuf-push-i64! (strbuf-push-str! sb bp) (fxshr a 3)) 58) (fxshr b 3)) 58) mode)
+             sb)))
+        (t sb))))
 
-  ;; Elides a canonical zero-stride expand, leaving the physical layout on its original register.
-  (def- cpu-expand-reg ((nd gr/MlNode) (nmap vec) (regs any)) -> any
+  ;; Elides a canonical zero-stride expand, returning packed (reg<<3)|mode or -1 if unsupported.
+  (def- cpu-expand-reg ((nd gr/MlNode) (nmap vec) (regs &i64-vec)) -> i64
     (let ((idxs (gr/mlnode-input-idxs nd)))
       (if (or (null idxs) (not (null (cdr idxs))))
-        nil
+        -1
         (let* ((src (n-get nmap (car idxs)))
-               (r (sh/shape-expand (gr/mlnode-shape src) (gr/mlnode-strides src) (gr/mlnode-shape nd)))
+               (r (ten/fast-shape-expand (gr/mlnode-shape src) (gr/mlnode-strides src) (gr/mlnode-shape nd)))
                (payload (cdr r)))
           (if (and (eq (car r) 'ok) (pairp payload)
                    (eq (gr/mlnode-dtype src) (gr/mlnode-dtype nd))
-                   (equal (cadr payload) (gr/mlnode-strides nd)))
-            (get-or regs (car idxs) nil)
-            nil)))))
+                   (list-i64-eq (cadr payload) (gr/mlnode-strides nd)))
+            (i64-vec-ref regs (car idxs))
+            -1)))))
 
-  ;; Assigns dense SSA registers, rejecting graphs that cannot use the bounded CPU executor.
+  ;; Assigns dense SSA registers into flat !i64-vec regs and emits wire tokens directly into one !strbuf (zero HAMT/join).
+  ;; Applies deferred (pidx, pval) write at function entry before any call so pwf proves !i64-vec writable with 0 fallbacks.
   (def- cpu-insns-loop ((nodes (list gr/MlNode)) (nmap vec) (rows i64) (cols i64)
-                        (regs any) (next i64) (sums i64) (acc (list str))) -> (list str)
-    (if (null nodes)
-      (reverse acc)
-      (let* ((nd (car nodes))
-             (idx (gr/mlnode-idx nd))
-             (kind (gr/mlnode-kind nd))
-             (op (gr/mlnode-op nd))
-             (shape (gr/mlnode-shape nd))
-             (dt (gr/mlnode-dtype nd))
-             (mode (cpu-layout shape rows cols)))
-        (cond
-          ((or (fx< mode 0) (not (or (eq dt 'f32) (eq dt 'f64))) (not (fx= (gr/mlnode-offset nd) 0))) nil)
-          ((and (eq kind 'op) (eq op 'expand))
-           (let ((a (cpu-expand-reg nd nmap regs)))
-             (if (null a) nil
-               (cpu-insns-loop (cdr nodes) nmap rows cols (put regs idx a) next sums acc))))
-          ((or (fx>= next 32) (and (eq op 'sum) (fx>= sums 2))
-               (not (equal (gr/mlnode-strides nd) (sh/shape-contiguous-strides shape)))) nil)
-          (t
-           (let ((insn
-                   (cond
-                     ((eq kind 'input)
-                      (if (eq dt 'f32) (cat "input:" (str (gr/mlnode-attrs nd)) ":" (str mode)) nil))
-                     ((and (eq kind 'const) (fx= mode 0))
-                      (let ((ct (gr/mlnode-const-tensor nd)))
-                        (if (and (ten/tensor-is-pure-p ct) (fx= (ten/tensor-numel ct) 1))
-                          (cpu-literal dt (car (ten/tensor-to-list ct))) nil)))
-                     ((eq kind 'op) (cpu-op-insn nd mode rows cols nmap regs))
-                     (t nil))))
-             (if (null insn) nil
-               (cpu-insns-loop (cdr nodes) nmap rows cols (put regs idx (cons next mode))
-                               (fx+ next 1) (if (eq op 'sum) (fx+ sums 1) sums) (cons insn acc)))))))))
+                        (regs !i64-vec) (pidx i64) (pval i64) (next i64) (sums i64) (sb !strbuf)) -> (? str)
+    (let (((r0 !i64-vec) (if (fx>= pidx 0) (i64-vec-set regs pidx pval) regs)))
+      (if (null nodes)
+        (strbuf-to-str sb)
+        (let* ((nd (car nodes)) (idx (gr/mlnode-idx nd)) (kind (gr/mlnode-kind nd))
+               (op (gr/mlnode-op nd)) (shape (gr/mlnode-shape nd)) (dt (gr/mlnode-dtype nd))
+               (mode (cpu-layout shape rows cols)))
+          (cond
+            ((or (fx< mode 0) (not (or (eq dt 'f32) (eq dt 'f64))) (not (fx= (gr/mlnode-offset nd) 0))) nil)
+            ((and (eq kind 'op) (eq op 'expand))
+             (let ((a (cpu-expand-reg nd nmap r0)))
+               (if (fx< a 0) nil
+                 (cpu-insns-loop (cdr nodes) nmap rows cols r0 idx a next sums sb))))
+            ((or (fx>= next 32) (and (eq op 'sum) (fx>= sums 2))
+                 (not (ten/fast-is-contiguous-p shape (gr/mlnode-strides nd)))) nil)
+            ((eq kind 'input)
+             (if (eq dt 'f32)
+               (let (((sb1 !strbuf) (strbuf-push-i64! (strbuf-push-byte!
+                                      (strbuf-push-i64! (strbuf-push-str! sb " input:") (gr/mlnode-attrs nd)) 58) mode)))
+                 (cpu-insns-loop (cdr nodes) nmap rows cols r0 idx (fxor (fxshl next 3) mode)
+                                 (fx+ next 1) sums sb1))
+               nil))
+            ((and (eq kind 'const) (fx= mode 0))
+             (let ((ct (gr/mlnode-const-tensor nd)))
+               (if (and (ten/tensor-is-pure-p ct) (fx= (ten/tensor-numel ct) 1))
+                 (cpu-insns-loop (cdr nodes) nmap rows cols r0 idx (fxor (fxshl next 3) mode)
+                                 (fx+ next 1) sums (cpu-literal-sb! sb dt (car (ten/tensor-to-list ct))))
+                 nil)))
+            ((eq kind 'op)
+             (let* ((l0 (strbuf-len sb))
+                    ((sb1 !strbuf) (cpu-op-push! sb nd mode rows cols nmap r0)))
+               (if (fx= (strbuf-len sb1) l0) nil
+                 (cpu-insns-loop (cdr nodes) nmap rows cols r0 idx (fxor (fxshl next 3) mode)
+                                 (fx+ next 1) (if (eq op 'sum) (fx+ sums 1) sums) sb1))))
+            (t nil))))))
 
   ;; Recognizes dense f32 DAGs large enough to amortize native dispatch and tile setup.
   ;; Fast-math and small kernels stay on the existing optimizer/Alien-S-GPU path.
@@ -1736,14 +1755,17 @@
             nil
             (let* ((rows (if (fx= rank 2) (car dims) 1))
                    (cols (if (fx= rank 2) (cadr dims) (car dims)))
-                   (code (if (and (fx> rows 0) (fx> cols 0) (fx>= (sh/shape-numel dims) 1024)
+                   (wire (if (and (fx> rows 0) (fx> cols 0) (fx>= (fx* rows cols) 1024)
                                   (or (fx= rows 1) (fx= (fxmod cols 16) 0)))
-                           (cpu-insns-loop nodes nv rows cols (map) 0 0 nil)
+                           (let (((sb0 !strbuf) (strbuf-push-i64! (strbuf-push-byte!
+                                                  (strbuf-push-i64! (strbuf-push-str! (strbuf-new (fx+ 48 (fx* n 16))) "CPU_FUSED ")
+                                                                    rows) 32) cols)))
+                             (cpu-insns-loop nodes nv rows cols (i64-vec-make n -1) -1 0 0 0 sb0))
                            nil)))
-              (if (null code) nil
+              (if (null wire) nil
                 (let* ((st (make-fusedstep 0 'cpu-fused nil nil nil nil nil outs nil nil nil))
                        (plan (make-fusedplan g (list st) (gr/graph-op-count g) 1 nil)))
-                  (cons plan (cat "CPU_FUSED " (str rows) " " (str cols) " " (string-join code " ")))))))))))
+                  (cons plan wire)))))))))
 
   ;; Remaps a list of node indices through an identity alias map.
   (def- remap-alias-idxs ((idxs (list i64)) (amap any) (acc (list i64))) -> (list i64)

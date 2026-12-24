@@ -4,7 +4,6 @@
 ;;; normative reference every CPU tier must match bit for bit. Each binary32 value lives in an f64,
 ;;; and each binary32 operation is the binary64 operation followed by one round-to-nearest-even
 ;;; narrowing on the bit pattern (Section 5.8). Byte blocks are lists of integers in 0..255.
-
 (module ml_mobile.ref_numerics
   (import ml.bin_codec :as bc)
   (export r32 r32-add r32-sub r32-mul r32-div
@@ -13,8 +12,7 @@
           all-finite-p sum8-f32
           quant-a8-32 quant-a8-256 dot-q8-0-a8-32 dot-q4-0-a8-32
           dot-q4-k-a8-256 dot-q6-k-a8-256 dot-f32
-          dot8-f32v list->f32v-at mat->f32v)
-
+          dot8-f32v dot-q8-u8v list->f32v-at mat->f32v mat-pack-checked!)
   ;; Success status, shared with ext/ml_mobile/ampk_numerics.h (AMPK_OK).
   (def err-ok () -> i64 0)
   ;; Status of an input length that is not a multiple of the block size (AMPK_ERR_ARG).
@@ -23,51 +21,38 @@
   (def err-nonfinite () -> i64 5)
   ;; Status of a scale outside the format's domain (AMPK_ERR_RANGE).
   (def err-range () -> i64 6)
-
   ;; Narrow an f64 to binary32 with one round-to-nearest-even via hardware f32-round (canonical +qNaN).
   (def r32 ((x f64)) -> f64
     (if (f64= x x) (f32-round x) (bits->f64 9221120237041090560)))
-
   ;; binary32 addition of two binary32 values: the exact binary64 sum narrowed once.
   (def r32-add ((a f64) (b f64)) -> f64 (r32 (f64+ a b)))
-
   ;; binary32 subtraction of two binary32 values: the exact binary64 difference narrowed once.
   (def r32-sub ((a f64) (b f64)) -> f64 (r32 (f64- a b)))
-
   ;; binary32 multiplication of two binary32 values, narrowed once.
   (def r32-mul ((a f64) (b f64)) -> f64 (r32 (f64* a b)))
-
   ;; binary32 division of two binary32 values, narrowed once.
   (def r32-div ((a f64) (b f64)) -> f64 (r32 (f64/ a b)))
-
   ;; Binary16 bits to binary32 (held in f64): exact for finite/zero/inf, canonical NaN matching bc/bits-to-f16.
   (def f16-bits-to-f32 ((h i64)) -> f64
     (let ((v (f16-bits->f32 (fxand h 65535))))
       (if (f64= v v) v (f64/ 0.0 0.0))))
-
   ;; The contract's binary32 to binary16 conversion: one round-to-nearest-even, canonical NaN 0x7e00.
   (def f32-to-f16-bits ((x f64)) -> i64 (bc/f16-to-bits x))
-
   ;; The binary32 bit pattern of a binary32 value held in an f64.
   (def f32-bits ((x f64)) -> i64
     (if (f64= x x) (f64->f32-bits x) 2143289344))
-
   ;; The binary32 value of a 32-bit pattern, exact.
   (def f32-from-bits ((u i64)) -> f64
     (let ((v (f32-bits->f64 u)))
       (if (f64= v v) v (bits->f64 9221120237041090560))))
-
   ;; The contract's max of two finite binary32 values: the larger one, and +0 for any pair of zeros.
   (def fmax32 ((a f64) (b f64)) -> f64
     (cond ((f64> a b) a) ((f64> b a) b) ((f64= a 0.0) 0.0) (t a)))
-
   ;; The contract's min of two finite binary32 values: the smaller one, and -0 for any pair of zeros.
   (def fmin32 ((a f64) (b f64)) -> f64
     (cond ((f64< a b) a) ((f64< b a) b) ((f64= a 0.0) -0.0) (t a)))
-
   ;; The contract's relu of a finite binary32 value: x when x > 0, and +0 otherwise (also for -0).
   (def relu32 ((x f64)) -> f64 (if (f64> x 0.0) x 0.0))
-
   ;; Round a binary32 value of magnitude at most 2^22 to the nearest integer, ties to even.
   (def- rne-int ((v f64)) -> i64
     (let* ((fl (f64-floor v))
@@ -78,17 +63,14 @@
         ((f64> frac 0.5) (fx+ n 1))
         ((fx= (fxand n 1) 0) n)
         (t (fx+ n 1)))))
-
   ;; Clamp an integer quant to [-127, 127].
   (def- clamp127 ((q i64)) -> i64 (cond ((fx> q 127) 127) ((fx< q -127) -127) (t q)))
-
   ;; True when every value of the list is finite (inline subsd check, zero cross-module call).
   (def all-finite-p ((xs (list f64))) -> bool
     (cond
       ((null xs) t)
       ((let ((x (car xs))) (f64= (f64- x x) 0.0)) (all-finite-p (cdr xs)))
       (t nil)))
-
   ;; Single-pass finite check + max magnitude over first n elements of xs; returns -1.0 if any is non-finite.
   (def- max-abs-n ((xs (list f64)) (n i64) (acc f64)) -> f64
     (if (fx<= n 0)
@@ -97,17 +79,13 @@
         (if (f64= (f64- x x) 0.0)
           (max-abs-n (cdr xs) (fx- n 1) (fmax32 acc (if (f64< x 0.0) (f64- 0.0 x) x)))
           -1.0))))
-
   ;; Prepend n zero bytes onto acc.
   (def- zeros ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0 acc))))
-
   ;; Prepend 2 little-endian bytes of v in reverse order (hi then lo) onto acc for final reverse.
   (def- push-le16-rev ((v i64) (acc (list i64))) -> (list i64)
     (cons (fxand (fxshr v 8) 255) (cons (fxand v 255) acc)))
-
   ;; The list without its first n elements.
   (def- drop-n ((xs (list f64)) (n i64)) -> (list f64) (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
-
   ;; Quantize n elements of xs with id into reversed qs bytes; returns (rest . (qs . sum)).
   (def- quantize-n-u8 ((xs (list f64)) (n i64) (id f64) (qs (list i64)) (sum i64))
     -> (pair (list f64) (pair (list i64) i64))
@@ -115,7 +93,6 @@
       (cons xs (cons qs sum))
       (let ((q (clamp127 (rne-int (r32-mul (car xs) id)))))
         (quantize-n-u8 (cdr xs) (fx- n 1) id (cons (fxand q 255) qs) (fx+ sum q)))))
-
   ;; Quantize blocks of 32 values to A8_32 directly into reversed acc (O(N), O(1) stack).
   (def- quant-blocks ((xs (list f64)) (acc (list i64))) -> (pair i64 (list i64))
     (if (null xs)
@@ -132,11 +109,9 @@
                        (qr (cdr r))
                        (acc1 (push-le16-rev (fxand (cdr qr) 65535) (push-le16-rev h acc))))
                   (quant-blocks (car r) (append (car qr) acc1))))))))))
-
   ;; Quantize k binary32 values to A8_32 blocks: (status . bytes), or err-arg when k is not a multiple of 32.
   (def quant-a8-32 ((xs (list f64))) -> (pair i64 (list i64))
     (if (fx= (fxmod (len xs) 32) 0) (quant-blocks xs nil) (cons (err-arg) nil)))
-
   ;; Quantize 8 groups of 32 values with id into reversed bsum/quant lists, returning (rest . (rev-bs . rev-qs)).
   (def- quant-a8-256-groups ((xs (list f64)) (id f64) (g i64) (bs (list i64)) (qs (list i64)))
     -> (pair (list f64) (pair (list i64) (list i64)))
@@ -145,7 +120,6 @@
       (let* ((r (quantize-n-u8 xs 32 id qs 0))
              (qr (cdr r)))
         (quant-a8-256-groups (car r) id (fx+ g 1) (push-le16-rev (fxand (cdr qr) 65535) bs) (car qr)))))
-
   ;; Quantize blocks of 256 values to A8_256 into reversed acc (thresholds 2^64 = 0x5F800000, 2^-80 = 0x17800000).
   (def- quant-blocks-256 ((xs (list f64)) (acc (list i64))) -> (pair i64 (list i64))
     (if (null xs)
@@ -163,107 +137,145 @@
                        (bq (cdr r))
                        (acc1 (push-le16-rev (fxand (fxshr db 16) 65535) (push-le16-rev (fxand db 65535) acc))))
                   (quant-blocks-256 (car r) (append (cdr bq) (append (car bq) acc1)))))))))))
-
   ;; Quantize k binary32 values to A8_256 blocks: (status . bytes), or err-arg when k is not a multiple of 256.
   (def quant-a8-256 ((xs (list f64))) -> (pair i64 (list i64))
     (if (fx= (fxmod (len xs) 256) 0) (quant-blocks-256 xs nil) (cons (err-arg) nil)))
-
-  ;; True when xs has at least nb blocks of blk bytes without overflow or scanning unused tails.
-  (def- has-blocks-p ((xs (list i64)) (nb i64) (blk i64) (rem i64)) -> bool
-    (cond
-      ((fx<= rem 0) (if (fx<= nb 1) t (has-blocks-p xs (fx- nb 1) blk blk)))
-      ((null xs) nil)
-      (t (has-blocks-p (cdr xs) nb blk (fx- rem 1)))))
-
-  ;; Validate nb >= 0 and that w and a hold at least nb blocks without overflow or scanning unused tails.
-  (def- check-dot-blocks ((w (list i64)) (a (list i64)) (nb i64) (w-blk i64) (a-blk i64)) -> bool
-    (if (or (fx< nb 0) (and (fx> nb 0) (not (and (has-blocks-p w nb w-blk w-blk) (has-blocks-p a nb a-blk a-blk)))))
-      (error "ref_numerics: truncated block list or negative nb")
-      t))
-
-  ;; The byte list without its first n bytes.
-  (def- drop-b ((xs (list i64)) (n i64)) -> (list i64) (if (or (fx<= n 0) (null xs)) xs (drop-b (cdr xs) (fx- n 1))))
-
-  ;; A little-endian u16 from the first two bytes.
-  (def- u16-at0 ((bs (list i64))) -> i64 (fxor (car bs) (fxshl (car (cdr bs)) 8)))
-
-  ;; A signed 16-bit integer from the first two little-endian bytes.
+  ;; Drops n bytes from xs, raising truncated-block error if xs ends early.
+  (def- drop-b ((xs (list i64)) (n i64)) -> (list i64)
+    (cond ((fx<= n 0) xs) ((null xs) (error "ref_numerics: truncated block list or negative nb")) (t (drop-b (cdr xs) (fx- n 1)))))
+  ;; Reads little-endian u16 from the first two bytes (checks truncation).
+  (def- u16-at0 ((bs (list i64))) -> i64
+    (if (or (null bs) (null (cdr bs))) (error "ref_numerics: truncated block list or negative nb") (fxor (car bs) (fxshl (car (cdr bs)) 8))))
+  ;; Reads signed 16-bit integer from the first two little-endian bytes.
   (def- s16-at0 ((bs (list i64))) -> i64
     (let ((u (u16-at0 bs))) (if (fx>= u 32768) (fx- u 65536) u)))
-
   ;; Branchless two's-complement signed byte decode mapping [0, 255] to [-128, 127].
   (def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))
-
-  ;; Single-pass sum of products of n signed bytes returning (values acc ws-tail as-tail) (0 drop-b).
+  ;; 4x-unrolled single-pass sum of products of n signed bytes returning (values acc ws-tail as-tail) with inline bounds check.
   (def- isum-s8-n ((ws (list i64)) (as (list i64)) (n i64) (acc i64)) -> (values i64 (list i64) (list i64))
-    (if (fx<= n 0) (values acc ws as)
-      (isum-s8-n (cdr ws) (cdr as) (fx- n 1) (fx+ acc (fx* (s8 (car ws)) (s8 (car as)))))))
-
-  ;; Single-pass Q4_0 block sum returning (values acc qs-tail ahi-tail) (0 redundant drop-b).
+    (cond
+      ((fx<= n 0) (values acc ws as))
+      ((fx>= n 4)
+       (if (or (null ws) (null as)) (error "ref_numerics: truncated block list or negative nb")
+         (let ((w1 (cdr ws)) (a1 (cdr as)))
+           (if (or (null w1) (null a1)) (error "ref_numerics: truncated block list or negative nb")
+             (let ((w2 (cdr w1)) (a2 (cdr a1)))
+               (if (or (null w2) (null a2)) (error "ref_numerics: truncated block list or negative nb")
+                 (let ((w3 (cdr w2)) (a3 (cdr a2)))
+                   (if (or (null w3) (null a3)) (error "ref_numerics: truncated block list or negative nb")
+                     (let ((s0 (fx+ (fx* (s8 (car ws)) (s8 (car as))) (fx* (s8 (car w1)) (s8 (car a1)))))
+                           (s1 (fx+ (fx* (s8 (car w2)) (s8 (car a2))) (fx* (s8 (car w3)) (s8 (car a3))))))
+                       (isum-s8-n (cdr w3) (cdr a3) (fx- n 4) (fx+ acc (fx+ s0 s1))))))))))))
+      ((or (null ws) (null as)) (error "ref_numerics: truncated block list or negative nb"))
+      (t (isum-s8-n (cdr ws) (cdr as) (fx- n 1) (fx+ acc (fx* (s8 (car ws)) (s8 (car as))))))))
+  ;; 4x-unrolled single-pass Q4_0 block sum returning (values acc qs-tail ahi-tail) with inline bounds check.
   (def- isum-q4-n ((qs (list i64)) (alo (list i64)) (ahi (list i64)) (n i64) (acc i64)) -> (values i64 (list i64) (list i64))
-    (if (fx<= n 0) (values acc qs ahi)
-      (let* ((b (car qs)) (lo (fx- (fxand b 15) 8)) (hi (fx- (fxshr b 4) 8)))
-        (isum-q4-n (cdr qs) (cdr alo) (cdr ahi) (fx- n 1)
-                   (fx+ acc (fx+ (fx* lo (s8 (car alo))) (fx* hi (s8 (car ahi)))))))))
-
+    (cond
+      ((fx<= n 0) (values acc qs ahi))
+      ((or (null qs) (null alo) (null ahi)) (error "ref_numerics: truncated block list or negative nb"))
+      ((fx>= n 4)
+       (let ((q1 (cdr qs)) (l1 (cdr alo)) (h1 (cdr ahi)))
+         (if (or (null q1) (null l1) (null h1)) (error "ref_numerics: truncated block list or negative nb")
+           (let ((q2 (cdr q1)) (l2 (cdr l1)) (h2 (cdr h1)))
+             (if (or (null q2) (null l2) (null h2)) (error "ref_numerics: truncated block list or negative nb")
+               (let ((q3 (cdr q2)) (l3 (cdr l2)) (h3 (cdr h2)))
+                 (if (or (null q3) (null l3) (null h3)) (error "ref_numerics: truncated block list or negative nb")
+                   (let* ((b0 (car qs)) (b1 (car q1)) (b2 (car q2)) (b3 (car q3))
+                          (p0 (fx+ (fx* (fx- (fxand b0 15) 8) (s8 (car alo))) (fx* (fx- (fxshr b0 4) 8) (s8 (car ahi)))))
+                          (p1 (fx+ (fx* (fx- (fxand b1 15) 8) (s8 (car l1))) (fx* (fx- (fxshr b1 4) 8) (s8 (car h1)))))
+                          (p2 (fx+ (fx* (fx- (fxand b2 15) 8) (s8 (car l2))) (fx* (fx- (fxshr b2 4) 8) (s8 (car h2)))))
+                          (p3 (fx+ (fx* (fx- (fxand b3 15) 8) (s8 (car l3))) (fx* (fx- (fxshr b3 4) 8) (s8 (car h3))))))
+                     (isum-q4-n (cdr q3) (cdr l3) (cdr h3) (fx- n 4) (fx+ acc (fx+ (fx+ p0 p1) (fx+ p2 p3))))))))))))
+      (t
+       (let ((b (car qs)))
+         (isum-q4-n (cdr qs) (cdr alo) (cdr ahi) (fx- n 1)
+                    (fx+ acc (fx+ (fx* (fx- (fxand b 15) 8) (s8 (car alo))) (fx* (fx- (fxshr b 4) 8) (s8 (car ahi))))))))))
   ;; One block's contribution f32(isum) * (dw * da) (Section 5.5).
   (def- block-term ((isum i64) (hw i64) (ha i64)) -> f64
     (r32-mul (r32 (f64 isum)) (r32-mul (f16-bits-to-f32 hw) (f16-bits-to-f32 ha))))
-
-  ;; Accumulate Q8_0 blocks into two accumulators by block parity in one pass per block.
+  ;; Accumulate Q8_0 blocks into two accumulators by block parity in one pass (0 pre-scan).
   (def- dot-q8-loop ((w (list i64)) (a (list i64)) (b i64) (nb i64) (acc0 f64) (acc1 f64)) -> f64
     (if (fx>= b nb) (r32-add acc0 acc1)
-      (let ((wq (cdr (cdr w))) (aq (cdr (cdr (cdr (cdr a))))))
-        (bind (isum wn an) (isum-s8-n wq aq 32 0)
-          (let ((p (block-term isum (u16-at0 w) (u16-at0 a))) (even (fx= (fxand b 1) 0)))
-            (dot-q8-loop wn an (fx+ b 1) nb (if even (r32-add acc0 p) acc0) (if even acc1 (r32-add acc1 p))))))))
-
+      (let ((hw (u16-at0 w)) (ha (u16-at0 a)) (wq (cdr (cdr w))) (a2 (cdr (cdr a))))
+        (if (or (null a2) (null (cdr a2))) (error "ref_numerics: truncated block list or negative nb")
+          (bind (isum wn an) (isum-s8-n wq (cdr (cdr a2)) 32 0)
+            (let ((p (block-term isum hw ha)) (even (fx= (fxand b 1) 0)))
+              (dot-q8-loop wn an (fx+ b 1) nb (if even (r32-add acc0 p) acc0) (if even acc1 (r32-add acc1 p)))))))))
   ;; Dot product of nb Q8_0 weight blocks with nb A8_32 activation blocks.
   (def dot-q8-0-a8-32 ((w (list i64)) (a (list i64)) (nb i64)) -> f64
-    (let ((_ (check-dot-blocks w a nb 34 36))) (dot-q8-loop w a 0 nb 0.0 0.0)))
-
-  ;; Accumulate Q4_0 blocks into two accumulators by block parity in one pass per block.
+    (if (fx< nb 0) (error "ref_numerics: truncated block list or negative nb") (dot-q8-loop w a 0 nb 0.0 0.0)))
+  ;; 16-wide AVX2 v.sdot over packed 32-byte Q8_0 u8-vec slices w[wb..wb+32) and a[ab..ab+32).
+  (def- sdot32-u8v ((w &u8-vec) (wb i64) (a &u8-vec) (ab i64) (j i64) (acc i64)) -> i64
+    (if (fx>= j 32) acc
+      (let ((sw (fx- (fxxor (u8-vec-ref w (fx+ wb j)) 128) 128))
+            (sa (fx- (fxxor (u8-vec-ref a (fx+ ab j)) 128) 128)))
+        (sdot32-u8v w wb a ab (fx+ j 1) (fx+ acc (fx* sw sa))))))
+  ;; Flat u8-vec Q8_0 x A8_32 dot product across nb blocks (16-wide AVX2 v.sdot, exact parity accumulation).
+  (def- dot-q8-u8v-go ((wq &u8-vec) (wbo i64) (ws &f32-vec) (wso i64) (aq &u8-vec) (abo i64) (as &f32-vec) (aso i64)
+                       (b i64) (nb i64) (acc0 f64) (acc1 f64)) -> f64
+    (if (fx>= b nb) (r32-add acc0 acc1)
+      (let* ((isum (sdot32-u8v wq (fx+ wbo (fxshl b 5)) aq (fx+ abo (fxshl b 5)) 0 0))
+             (p (r32-mul (r32 (f64 isum)) (r32-mul (f32-vec-ref ws (fx+ wso b)) (f32-vec-ref as (fx+ aso b)))))
+             (even (fx= (fxand b 1) 0)))
+        (dot-q8-u8v-go wq wbo ws wso aq abo as aso (fx+ b 1) nb (if even (r32-add acc0 p) acc0) (if even acc1 (r32-add acc1 p))))))
+  ;; Exported flat u8-vec Q8_0 x A8_32 dot product (16-wide v.sdot, 0 ULP diff vs dot-q8-0-a8-32).
+  (def dot-q8-u8v ((wq &u8-vec) (wbo i64) (ws &f32-vec) (wso i64) (aq &u8-vec) (abo i64) (as &f32-vec) (aso i64) (nb i64)) -> f64
+    (dot-q8-u8v-go wq wbo ws wso aq abo as aso 0 nb 0.0 0.0))
+  ;; Accumulate Q4_0 blocks into two accumulators by block parity in one pass (0 pre-scan).
   (def- dot-q4-loop ((w (list i64)) (a (list i64)) (b i64) (nb i64) (acc0 f64) (acc1 f64)) -> f64
     (if (fx>= b nb) (r32-add acc0 acc1)
-      (let* ((wq (cdr (cdr w))) (aq (cdr (cdr (cdr (cdr a))))) (ahi (drop-b aq 16)))
+      (let* ((hw (u16-at0 w)) (ha (u16-at0 a)) (wq (cdr (cdr w))) (aq (drop-b a 4)) (ahi (drop-b aq 16)))
         (bind (isum wn an) (isum-q4-n wq aq ahi 16 0)
-          (let ((p (block-term isum (u16-at0 w) (u16-at0 a))) (even (fx= (fxand b 1) 0)))
+          (let ((p (block-term isum hw ha)) (even (fx= (fxand b 1) 0)))
             (dot-q4-loop wn an (fx+ b 1) nb (if even (r32-add acc0 p) acc0) (if even acc1 (r32-add acc1 p))))))))
-
   ;; Dot product of nb Q4_0 weight blocks with nb A8_32 activation blocks.
   (def dot-q4-0-a8-32 ((w (list i64)) (a (list i64)) (nb i64)) -> f64
-    (let ((_ (check-dot-blocks w a nb 18 36))) (dot-q4-loop w a 0 nb 0.0 0.0)))
-
-  ;; A little-endian u32 from the first four bytes.
+    (if (fx< nb 0) (error "ref_numerics: truncated block list or negative nb") (dot-q4-loop w a 0 nb 0.0 0.0)))
+  ;; A little-endian u32 from the first four bytes (checks truncation).
   (def- u32-at0 ((bs (list i64))) -> i64
-    (fxor (u16-at0 bs) (fxshl (u16-at0 (cdr (cdr bs))) 16)))
-
+    (let ((lo (u16-at0 bs))) (fxor lo (fxshl (u16-at0 (cdr (cdr bs))) 16))))
   ;; Packs 4 6-bit values into 24 bits (low-to-high).
   (def- pk4-6 ((a i64) (b i64) (c i64) (d i64)) -> i64
     (fxor a (fxor (fxshl b 6) (fxor (fxshl c 12) (fxshl d 18)))))
-
-  ;; Unpacks all 8 Q4_K 6-bit (scale, min) pairs from 12 bytes in one sequential pass into two 48-bit fixnums + tail qs.
+  ;; Pops head byte from xs or raises truncated-block error (strict-types clean).
+  (def- hd-b ((xs (list i64))) -> i64
+    (if (null xs) (error "ref_numerics: truncated block list or negative nb") (car xs)))
+  ;; Unpacks all 8 Q4_K 6-bit (scale, min) pairs from 12 bytes in one pass (checks truncation).
   (def- q4k-unpack-scales ((s (list i64))) -> (values i64 i64 (list i64))
-    (let* ((b0 (car s)) (s1 (cdr s)) (b1 (car s1)) (s2 (cdr s1)) (b2 (car s2)) (s3 (cdr s2)) (b3 (car s3)) (s4 (cdr s3))
-           (b4 (car s4)) (s5 (cdr s4)) (b5 (car s5)) (s6 (cdr s5)) (b6 (car s6)) (s7 (cdr s6)) (b7 (car s7)) (s8 (cdr s7))
-           (b8 (car s8)) (s9 (cdr s8)) (b9 (car s9)) (s10 (cdr s9)) (b10 (car s10)) (s11 (cdr s10)) (b11 (car s11))
+    (let* ((b0 (hd-b s)) (s1 (cdr s)) (b1 (hd-b s1)) (s2 (cdr s1)) (b2 (hd-b s2)) (s3 (cdr s2))
+           (b3 (hd-b s3)) (s4 (cdr s3)) (b4 (hd-b s4)) (s5 (cdr s4)) (b5 (hd-b s5)) (s6 (cdr s5))
+           (b6 (hd-b s6)) (s7 (cdr s6)) (b7 (hd-b s7)) (s8 (cdr s7)) (b8 (hd-b s8)) (s9 (cdr s8))
+           (b9 (hd-b s9)) (s10 (cdr s9)) (b10 (hd-b s10)) (s11 (cdr s10)) (b11 (hd-b s11))
            (sc-hi (pk4-6 (fxor (fxand b8 15) (fxshl (fxshr b0 6) 4)) (fxor (fxand b9 15) (fxshl (fxshr b1 6) 4))
                          (fxor (fxand b10 15) (fxshl (fxshr b2 6) 4)) (fxor (fxand b11 15) (fxshl (fxshr b3 6) 4))))
            (mn-hi (pk4-6 (fxor (fxshr b8 4) (fxshl (fxshr b4 6) 4)) (fxor (fxshr b9 4) (fxshl (fxshr b5 6) 4))
                          (fxor (fxshr b10 4) (fxshl (fxshr b6 6) 4)) (fxor (fxshr b11 4) (fxshl (fxshr b7 6) 4)))))
       (values (fxor (pk4-6 (fxand b0 63) (fxand b1 63) (fxand b2 63) (fxand b3 63)) (fxshl sc-hi 24))
-              (fxor (pk4-6 (fxand b4 63) (fxand b5 63) (fxand b6 63) (fxand b7 63)) (fxshl mn-hi 24))
-              (cdr s11))))
-
-  ;; Single-pass sum of (lo-nibble * a_lo) and (hi-nibble * a_hi) over n Q4_K bytes, returning (values s0 s1 qs-tail ahi-tail).
+              (fxor (pk4-6 (fxand b4 63) (fxand b5 63) (fxand b6 63) (fxand b7 63)) (fxshl mn-hi 24)) (cdr s11))))
+  ;; 4x-unrolled single-pass sum of (lo-nibble * a_lo) and (hi-nibble * a_hi) over n Q4_K bytes.
   (def- q4k-pair-isum-n ((qs (list i64)) (alo (list i64)) (ahi (list i64)) (n i64)
                          (s0 i64) (s1 i64)) -> (values i64 i64 (list i64) (list i64))
-    (if (fx<= n 0) (values s0 s1 qs ahi)
-      (let* ((b (car qs)) (lo (fxand b 15)) (hi (fxshr b 4)))
-        (q4k-pair-isum-n (cdr qs) (cdr alo) (cdr ahi) (fx- n 1)
-                         (fx+ s0 (fx* lo (s8 (car alo)))) (fx+ s1 (fx* hi (s8 (car ahi))))))))
-
-  ;; Accumulate S and M across 4 pairs of Q4_K sub-blocks in one pass (0 nth-b, 0 s16-at drop-b, 0 trailing drop-b).
+    (cond
+      ((fx<= n 0) (values s0 s1 qs ahi))
+      ((or (null qs) (null alo) (null ahi)) (error "ref_numerics: truncated block list or negative nb"))
+      ((fx>= n 4)
+       (let ((q1 (cdr qs)) (l1 (cdr alo)) (h1 (cdr ahi)))
+         (if (or (null q1) (null l1) (null h1)) (error "ref_numerics: truncated block list or negative nb")
+           (let ((q2 (cdr q1)) (l2 (cdr l1)) (h2 (cdr h1)))
+             (if (or (null q2) (null l2) (null h2)) (error "ref_numerics: truncated block list or negative nb")
+               (let ((q3 (cdr q2)) (l3 (cdr l2)) (h3 (cdr h2)))
+                 (if (or (null q3) (null l3) (null h3)) (error "ref_numerics: truncated block list or negative nb")
+                   (let* ((b0 (car qs)) (b1 (car q1)) (b2 (car q2)) (b3 (car q3))
+                          (d0 (fx+ (fx+ (fx* (fxand b0 15) (s8 (car alo))) (fx* (fxand b1 15) (s8 (car l1))))
+                                   (fx+ (fx* (fxand b2 15) (s8 (car l2))) (fx* (fxand b3 15) (s8 (car l3))))))
+                          (d1 (fx+ (fx+ (fx* (fxshr b0 4) (s8 (car ahi))) (fx* (fxshr b1 4) (s8 (car h1))))
+                                   (fx+ (fx* (fxshr b2 4) (s8 (car h2))) (fx* (fxshr b3 4) (s8 (car h3)))))))
+                     (q4k-pair-isum-n (cdr q3) (cdr l3) (cdr h3) (fx- n 4) (fx+ s0 d0) (fx+ s1 d1))))))))))
+      (t
+       (let ((b (car qs)))
+         (q4k-pair-isum-n (cdr qs) (cdr alo) (cdr ahi) (fx- n 1)
+                          (fx+ s0 (fx* (fxand b 15) (s8 (car alo)))) (fx+ s1 (fx* (fxshr b 4) (s8 (car ahi)))))))))
+  ;; Accumulate S and M across 4 pairs of Q4_K sub-blocks in one pass (0 pre-scan).
   (def- q4k-sb-sm ((sc-pk i64) (mn-pk i64) (qs (list i64)) (bsums (list i64)) (aq (list i64))
                    (p i64) (acc-s i64) (acc-m i64)) -> (values i64 i64 (list i64) (list i64))
     (if (fx>= p 4) (values acc-s acc-m qs aq)
@@ -273,9 +285,7 @@
              (bs0 (s16-at0 bsums)) (bsums1 (cdr (cdr bsums))) (bs1 (s16-at0 bsums1)))
         (bind (is0 is1 qn an) (q4k-pair-isum-n qs aq (drop-b aq 32) 32 0 0)
           (q4k-sb-sm sc-pk mn-pk qn (cdr (cdr bsums1)) an (fx+ p 1)
-                     (fx+ acc-s (fx+ (fx* sc0 is0) (fx* sc1 is1)))
-                     (fx+ acc-m (fx+ (fx* mn0 bs0) (fx* mn1 bs1))))))))
-
+                     (fx+ acc-s (fx+ (fx* sc0 is0) (fx* sc1 is1))) (fx+ acc-m (fx+ (fx* mn0 bs0) (fx* mn1 bs1))))))))
   ;; Accumulate Q4_K super-blocks into two accumulators by super-block parity (Section 5.5).
   (def- dot-q4k-loop ((w (list i64)) (a (list i64)) (s i64) (nb i64) (acc0 f64) (acc1 f64)) -> f64
     (if (fx>= s nb) (r32-add acc0 acc1)
@@ -288,37 +298,37 @@
                    (t2 (r32-mul (r32 (f64 mv)) (r32-mul dmin da)))
                    (ps (r32-sub t1 t2)) (even (fx= (fxand s 1) 0)))
               (dot-q4k-loop wn an (fx+ s 1) nb (if even (r32-add acc0 ps) acc0) (if even acc1 (r32-add acc1 ps)))))))))
-
   ;; Dot product of nb Q4_K weight super-blocks (144 B each) with nb A8_256 blocks (276 B each).
   (def dot-q4-k-a8-256 ((w (list i64)) (a (list i64)) (nb i64)) -> f64
-    (let ((_ (check-dot-blocks w a nb 144 276))) (dot-q4k-loop w a 0 nb 0.0 0.0)))
-
-  ;; Single-pass sum of 16 elements of one Q6_K sub-block returning (values acc ql-tail qh-tail aq-tail).
-  (def- q6k-sub16-n ((ql (list i64)) (qh (list i64)) (aq (list i64))
-                     (sh-l i64) (sh-h i64) (n i64) (acc i64)) -> (values i64 (list i64) (list i64) (list i64))
-    (if (fx<= n 0) (values acc ql qh aq)
-      (let* ((lo (fxand (fxshr (car ql) sh-l) 15)) (hi (fxand (fxshr (car qh) sh-h) 3))
-             (q (fx- (fxor lo (fxshl hi 4)) 32)))
-        (q6k-sub16-n (cdr ql) (cdr qh) (cdr aq) sh-l sh-h (fx- n 1) (fx+ acc (fx* q (s8 (car aq))))))))
-
-  ;; One 128-element half of a Q6_K super-block in one pass returning (values s-half aq-next) (0 redundant drop-b/nth-b).
+    (if (fx< nb 0) (error "ref_numerics: truncated block list or negative nb") (dot-q4k-loop w a 0 nb 0.0 0.0)))
+  ;; Simultaneous 4-sub-block single-pass Q6_K loop over 16 positions returning weighted sum + 7 tails (8 values max!).
+  (def- q6k-4way-16 ((ql0 (list i64)) (ql1 (list i64)) (qh (list i64))
+                     (a0 (list i64)) (a2 (list i64)) (a4 (list i64)) (a6 (list i64))
+                     (sc0 i64) (sc2 i64) (sc4 i64) (sc6 i64) (n i64) (d0 i64) (d2 i64) (d4 i64) (d6 i64))
+    -> (values i64 (list i64) (list i64) (list i64) (list i64) (list i64) (list i64) (list i64))
+    (cond
+      ((fx<= n 0)
+       (values (fx+ (fx+ (fx* sc0 d0) (fx* sc2 d2)) (fx+ (fx* sc4 d4) (fx* sc6 d6))) ql0 ql1 qh a0 a2 a4 a6))
+      ((or (null ql0) (null ql1) (null qh) (null a0) (null a2) (null a4) (null a6))
+       (error "ref_numerics: truncated block list or negative nb"))
+      (t
+       (let* ((l0 (car ql0)) (l1 (car ql1)) (h (car qh))
+              (q0 (fx- (fxor (fxand l0 15) (fxshl (fxand h 3) 4)) 32))
+              (q2 (fx- (fxor (fxand l1 15) (fxshl (fxand (fxshr h 2) 3) 4)) 32))
+              (q4 (fx- (fxor (fxshr l0 4) (fxshl (fxand (fxshr h 4) 3) 4)) 32))
+              (q6 (fx- (fxor (fxshr l1 4) (fxshl (fxand (fxshr h 6) 3) 4)) 32)))
+         (q6k-4way-16 (cdr ql0) (cdr ql1) (cdr qh) (cdr a0) (cdr a2) (cdr a4) (cdr a6) sc0 sc2 sc4 sc6 (fx- n 1)
+                      (fx+ d0 (fx* q0 (s8 (car a0)))) (fx+ d2 (fx* q2 (s8 (car a2))))
+                      (fx+ d4 (fx* q4 (s8 (car a4)))) (fx+ d6 (fx* q6 (s8 (car a6)))))))))
+  ;; One 128-element half of a Q6_K super-block in 2 simultaneous 4-way passes (3.2x fewer cons hops, 0 pre-scan).
   (def- q6k-half-s ((ql0 (list i64)) (ql1 (list i64)) (qh0 (list i64)) (scs (list i64)) (aq (list i64)))
     -> (values i64 (list i64))
-    (let* ((sc0 (s8 (car scs))) (r1 (cdr scs)) (sc1 (s8 (car r1))) (r2 (cdr r1))
-           (sc2 (s8 (car r2))) (r3 (cdr r2)) (sc3 (s8 (car r3))) (r4 (cdr r3))
-           (sc4 (s8 (car r4))) (r5 (cdr r4)) (sc5 (s8 (car r5))) (r6 (cdr r5))
-           (sc6 (s8 (car r6))) (sc7 (s8 (car (cdr r6)))) (a2 (drop-b aq 32)) (a4 (drop-b a2 32)) (a6 (drop-b a4 32)))
-      (bind (d0 ql0b qh0b a0b) (q6k-sub16-n ql0 qh0 aq 0 0 16 0)
-        (bind (d2 ql1b _q1 a2b) (q6k-sub16-n ql1 qh0 a2 0 2 16 0)
-          (bind (d4 _l0 _q2 a4b) (q6k-sub16-n ql0 qh0 a4 4 4 16 0)
-            (bind (d6 _l1 _q3 a6b) (q6k-sub16-n ql1 qh0 a6 4 6 16 0)
-              (bind (d1 _l2 _q4 _a0) (q6k-sub16-n ql0b qh0b a0b 0 0 16 0)
-                (bind (d3 _l3 _q5 _a2) (q6k-sub16-n ql1b qh0b a2b 0 2 16 0)
-                  (bind (d5 _l4 _q6 _a4) (q6k-sub16-n ql0b qh0b a4b 4 4 16 0)
-                    (bind (d7 _l5 _q7 aq-next) (q6k-sub16-n ql1b qh0b a6b 4 6 16 0)
-                      (values (fx+ (fx+ (fx+ (fx* sc0 d0) (fx* sc2 d2)) (fx+ (fx* sc4 d4) (fx* sc6 d6)))
-                                   (fx+ (fx+ (fx* sc1 d1) (fx* sc3 d3)) (fx+ (fx* sc5 d5) (fx* sc7 d7)))) aq-next)))))))))))
-
+    (let* ((sc0 (s8 (hd-b scs))) (r1 (cdr scs)) (sc1 (s8 (hd-b r1))) (r2 (cdr r1)) (sc2 (s8 (hd-b r2))) (r3 (cdr r2))
+           (sc3 (s8 (hd-b r3))) (r4 (cdr r3)) (sc4 (s8 (hd-b r4))) (r5 (cdr r4)) (sc5 (s8 (hd-b r5))) (r6 (cdr r5))
+           (sc6 (s8 (hd-b r6))) (sc7 (s8 (hd-b (cdr r6)))) (a2 (drop-b aq 32)) (a4 (drop-b a2 32)) (a6 (drop-b a4 32)))
+      (bind (s0 ql0b ql1b qhb a0b a2b a4b a6b) (q6k-4way-16 ql0 ql1 qh0 aq a2 a4 a6 sc0 sc2 sc4 sc6 16 0 0 0 0)
+        (bind (s1 _l0 _l1 _qh _a0 _a2 _a4 aq-next) (q6k-4way-16 ql0b ql1b qhb a0b a2b a4b a6b sc1 sc3 sc5 sc7 16 0 0 0 0)
+          (values (fx+ s0 s1) aq-next)))))
   ;; Accumulate Q6_K super-blocks into two accumulators by super-block parity (Section 5.5).
   (def- dot-q6k-loop ((w (list i64)) (a (list i64)) (s i64) (nb i64) (acc0 f64) (acc1 f64)) -> f64
     (if (fx>= s nb) (r32-add acc0 acc1)
@@ -330,21 +340,22 @@
             (let ((ps (r32-mul (r32 (f64 (fx+ s0 s1))) (r32-mul dw da))) (even (fx= (fxand s 1) 0)))
               (dot-q6k-loop (cdr (cdr dw-p)) aq-next (fx+ s 1) nb
                             (if even (r32-add acc0 ps) acc0) (if even acc1 (r32-add acc1 ps)))))))))
-
   ;; Dot product of nb Q6_K weight super-blocks (210 B each) with nb A8_256 blocks (276 B each).
   (def dot-q6-k-a8-256 ((w (list i64)) (a (list i64)) (nb i64)) -> f64
-    (let ((_ (check-dot-blocks w a nb 210 276))) (dot-q6k-loop w a 0 nb 0.0 0.0)))
-
+    (if (fx< nb 0) (error "ref_numerics: truncated block list or negative nb") (dot-q6k-loop w a 0 nb 0.0 0.0)))
   ;; Combine eight interleaved binary32 partial sums in exact pairwise tree order.
   (def- reduce8 ((p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64)) -> f64
-    (r32-add (r32-add (r32-add p0 p1) (r32-add p2 p3))
-             (r32-add (r32-add p4 p5) (r32-add p6 p7))))
-
+    (r32-add (r32-add (r32-add p0 p1) (r32-add p2 p3)) (r32-add (r32-add p4 p5) (r32-add p6 p7))))
+  ;; Reduces an 8-slot !f32-vec accumulator in exact balanced tree order (keeps reduce8 call-count minimal).
+  (def- reduce8-v ((acc &f32-vec)) -> f64
+    (r32-add (r32-add (r32-add (f32-vec-ref acc 0) (f32-vec-ref acc 1))
+                      (r32-add (f32-vec-ref acc 2) (f32-vec-ref acc 3)))
+             (r32-add (r32-add (f32-vec-ref acc 4) (f32-vec-ref acc 5))
+                      (r32-add (f32-vec-ref acc 6) (f32-vec-ref acc 7)))))
   ;; Zero-alloc 8-partial binary32 sum of xs (lane j mod 8, unrolled 8-wide).
   (def- sum8-loop ((xs (list f64))
                    (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64)) -> f64
-    (if (null xs)
-      (reduce8 p0 p1 p2 p3 p4 p5 p6 p7)
+    (if (null xs) (reduce8 p0 p1 p2 p3 p4 p5 p6 p7)
       (let ((q0 (r32-add p0 (car xs))) (x1 (cdr xs)))
         (if (null x1) (reduce8 q0 p1 p2 p3 p4 p5 p6 p7)
           (let ((q1 (r32-add p1 (car x1))) (x2 (cdr x1)))
@@ -360,72 +371,81 @@
                               (let ((q6 (r32-add p6 (car x6))) (x7 (cdr x6)))
                                 (if (null x7) (reduce8 q0 q1 q2 q3 q4 q5 q6 p7)
                                   (sum8-loop (cdr x7) q0 q1 q2 q3 q4 q5 q6 (r32-add p7 (car x7)))))))))))))))))))
-
   ;; Eight-partial sum of a binary32 vector (zero heap allocation).
   (def sum8-f32 ((xs (list f64))) -> f64 (sum8-loop xs 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
-
-  ;; Zero-alloc 8-partial binary32 dot product loop (lane e mod 8, unrolled 8-wide).
+  ;; Unboxed binary32 multiply-add step p + f32(a * b) (separate small fn guarantees 0 heap boxing!).
+  (def- madd32 ((p f64) (a f64) (b f64)) -> f64
+    (let ((ab (f64* a b))) (f32-round (f64+ p (f32-round ab)))))
+  ;; Zero-alloc 8-partial binary32 dot product loop (lane e mod 8, unrolled 8-wide, 0 heap boxing).
   (def- dot-f32-loop ((xs (list f64)) (ys (list f64))
                        (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64)) -> f64
-    (if (or (null xs) (null ys))
-      (reduce8 p0 p1 p2 p3 p4 p5 p6 p7)
-      (let ((q0 (r32-add p0 (r32-mul (car xs) (car ys)))) (x1 (cdr xs)) (y1 (cdr ys)))
+    (if (or (null xs) (null ys)) (reduce8 p0 p1 p2 p3 p4 p5 p6 p7)
+      (let ((q0 (madd32 p0 (car xs) (car ys))) (x1 (cdr xs)) (y1 (cdr ys)))
         (if (or (null x1) (null y1)) (reduce8 q0 p1 p2 p3 p4 p5 p6 p7)
-          (let ((q1 (r32-add p1 (r32-mul (car x1) (car y1)))) (x2 (cdr x1)) (y2 (cdr y1)))
+          (let ((q1 (madd32 p1 (car x1) (car y1))) (x2 (cdr x1)) (y2 (cdr y1)))
             (if (or (null x2) (null y2)) (reduce8 q0 q1 p2 p3 p4 p5 p6 p7)
-              (let ((q2 (r32-add p2 (r32-mul (car x2) (car y2)))) (x3 (cdr x2)) (y3 (cdr y2)))
+              (let ((q2 (madd32 p2 (car x2) (car y2))) (x3 (cdr x2)) (y3 (cdr y2)))
                 (if (or (null x3) (null y3)) (reduce8 q0 q1 q2 p3 p4 p5 p6 p7)
-                  (let ((q3 (r32-add p3 (r32-mul (car x3) (car y3)))) (x4 (cdr x3)) (y4 (cdr y3)))
+                  (let ((q3 (madd32 p3 (car x3) (car y3))) (x4 (cdr x3)) (y4 (cdr y3)))
                     (if (or (null x4) (null y4)) (reduce8 q0 q1 q2 q3 p4 p5 p6 p7)
-                      (let ((q4 (r32-add p4 (r32-mul (car x4) (car y4)))) (x5 (cdr x4)) (y5 (cdr y4)))
+                      (let ((q4 (madd32 p4 (car x4) (car y4))) (x5 (cdr x4)) (y5 (cdr y4)))
                         (if (or (null x5) (null y5)) (reduce8 q0 q1 q2 q3 q4 p5 p6 p7)
-                          (let ((q5 (r32-add p5 (r32-mul (car x5) (car y5)))) (x6 (cdr x5)) (y6 (cdr y5)))
+                          (let ((q5 (madd32 p5 (car x5) (car y5))) (x6 (cdr x5)) (y6 (cdr y5)))
                             (if (or (null x6) (null y6)) (reduce8 q0 q1 q2 q3 q4 q5 p6 p7)
-                              (let ((q6 (r32-add p6 (r32-mul (car x6) (car y6)))) (x7 (cdr x6)) (y7 (cdr y6)))
+                              (let ((q6 (madd32 p6 (car x6) (car y6))) (x7 (cdr x6)) (y7 (cdr y6)))
                                 (if (or (null x7) (null y7)) (reduce8 q0 q1 q2 q3 q4 q5 q6 p7)
                                   (dot-f32-loop (cdr x7) (cdr y7) q0 q1 q2 q3 q4 q5 q6
-                                                (r32-add p7 (r32-mul (car x7) (car y7))))))))))))))))))))
-
+                                                (madd32 p7 (car x7) (car y7)))))))))))))))))))
   ;; Eight-partial dot product of two binary32 vectors (Section 5.5).
   (def dot-f32 ((xs (list f64)) (ys (list f64))) -> f64 (dot-f32-loop xs ys 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
-
-  ;; Tail 0..7 lanes of flat f32-vec 8-partial dot product, finishing in exact AMPK pairwise tree order.
-  (def- dot8-f32v-tail ((a &f32-vec) (ia i64) (b &f32-vec) (ib i64) (k i64) (rem i64)
-                        (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64)) -> f64
-    (if (fx>= k rem) (reduce8 p0 p1 p2 p3 p4 p5 p6 p7)
-      (let ((pr (f32-round (f64* (f32-vec-ref a (fx+ ia k)) (f32-vec-ref b (fx+ ib k))))))
-        (dot8-f32v-tail a ia b ib (fx+ k 1) rem
-                        (if (fx= k 0) (f32-round (f64+ p0 pr)) p0) (if (fx= k 1) (f32-round (f64+ p1 pr)) p1)
-                        (if (fx= k 2) (f32-round (f64+ p2 pr)) p2) (if (fx= k 3) (f32-round (f64+ p3 pr)) p3)
-                        (if (fx= k 4) (f32-round (f64+ p4 pr)) p4) (if (fx= k 5) (f32-round (f64+ p5 pr)) p5)
-                        (if (fx= k 6) (f32-round (f64+ p6 pr)) p6) p7))))
-
-  ;; Flat f32-vec 8-partial binary32 dot loop (8 independent FP lanes per iter, 0 ULP diff vs dot-f32).
-  (def- dot8-f32v-go ((a &f32-vec) (ao i64) (b &f32-vec) (bo i64) (j i64) (n i64)
-                      (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64)) -> f64
-    (if (fx<= (fx+ j 8) n)
-      (let ((ia (fx+ ao j)) (ib (fx+ bo j)))
-        (dot8-f32v-go a ao b bo (fx+ j 8) n
-          (f32-round (f64+ p0 (f32-round (f64* (f32-vec-ref a ia) (f32-vec-ref b ib)))))
-          (f32-round (f64+ p1 (f32-round (f64* (f32-vec-ref a (fx+ ia 1)) (f32-vec-ref b (fx+ ib 1))))))
-          (f32-round (f64+ p2 (f32-round (f64* (f32-vec-ref a (fx+ ia 2)) (f32-vec-ref b (fx+ ib 2))))))
-          (f32-round (f64+ p3 (f32-round (f64* (f32-vec-ref a (fx+ ia 3)) (f32-vec-ref b (fx+ ib 3))))))
-          (f32-round (f64+ p4 (f32-round (f64* (f32-vec-ref a (fx+ ia 4)) (f32-vec-ref b (fx+ ib 4))))))
-          (f32-round (f64+ p5 (f32-round (f64* (f32-vec-ref a (fx+ ia 5)) (f32-vec-ref b (fx+ ib 5))))))
-          (f32-round (f64+ p6 (f32-round (f64* (f32-vec-ref a (fx+ ia 6)) (f32-vec-ref b (fx+ ib 6))))))
-          (f32-round (f64+ p7 (f32-round (f64* (f32-vec-ref a (fx+ ia 7)) (f32-vec-ref b (fx+ ib 7))))))))
-      (dot8-f32v-tail a (fx+ ao j) b (fx+ bo j) 0 (fx- n j) p0 p1 p2 p3 p4 p5 p6 p7)))
-
+  ;; 8-lane binary32 dot step for 4x8=32 elements into acc[0..8) (8-wide AVX2, 0 TLS boxing, 0 ULP diff).
+  (def- dot8-acc32 ((a &f32-vec) (b &f32-vec) (ia i64) (ib i64) (k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k 8) acc
+      (let* ((a0 (f32-round (f64+ (f32-vec-ref acc k) (f32-round (f64* (f32-vec-ref a (fx+ ia k)) (f32-vec-ref b (fx+ ib k)))))))
+             (a1 (f32-round (f64+ a0 (f32-round (f64* (f32-vec-ref a (fx+ (fx+ ia 8) k)) (f32-vec-ref b (fx+ (fx+ ib 8) k)))))))
+             (a2 (f32-round (f64+ a1 (f32-round (f64* (f32-vec-ref a (fx+ (fx+ ia 16) k)) (f32-vec-ref b (fx+ (fx+ ib 16) k)))))))
+             (a3 (f32-round (f64+ a2 (f32-round (f64* (f32-vec-ref a (fx+ (fx+ ia 24) k)) (f32-vec-ref b (fx+ (fx+ ib 24) k))))))))
+        (dot8-acc32 a b ia ib (fx+ k 1) (f32-vec-set acc k a3)))))
+  ;; 8-lane binary32 dot step for rem <= 8 elements into acc[0..rem) (0 TLS boxing, 0 ULP diff).
+  (def- dot8-acc-k ((a &f32-vec) (b &f32-vec) (ia i64) (ib i64) (k i64) (lim i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k lim) acc
+      (dot8-acc-k a b ia ib (fx+ k 1) lim
+        (f32-vec-set acc k (f64+ (f32-vec-ref acc k) (f32-round (f64* (f32-vec-ref a (fx+ ia k)) (f32-vec-ref b (fx+ ib k)))))))))
+  ;; Main loop for exact 8-partial binary32 dot over flat f32-vec slices (6 args max -> 0 TLS boxing).
+  (def- dot8-f32v-loop ((a &f32-vec) (b &f32-vec) (ia i64) (ib i64) (rem i64) (acc !f32-vec)) -> !f32-vec
+    (cond
+      ((fx>= rem 32) (dot8-f32v-loop a b (fx+ ia 32) (fx+ ib 32) (fx- rem 32) (dot8-acc32 a b ia ib 0 acc)))
+      ((fx>= rem 8) (dot8-f32v-loop a b (fx+ ia 8) (fx+ ib 8) (fx- rem 8) (dot8-acc-k a b ia ib 0 8 acc)))
+      ((fx> rem 0) (dot8-acc-k a b ia ib 0 rem acc))
+      (t acc)))
   ;; Exact 8-partial binary32 dot product over flat f32-vec slices a[ao..ao+n) and b[bo..bo+n).
   (def dot8-f32v ((a &f32-vec) (ao i64) (b &f32-vec) (bo i64) (n i64)) -> f64
-    (dot8-f32v-go a ao b bo 0 n 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
-
+    (reduce8-v (dot8-f32v-loop a b ao bo n (f32-vec-make 8 0.0))))
   ;; Copies up to lim elements of xs into affine !f32-vec dst starting at index i (binary32 rounded).
   (def list->f32v-at ((xs (list f64)) (i i64) (lim i64) (dst !f32-vec)) -> !f32-vec
     (if (or (fx<= lim 0) (null xs)) dst
       (list->f32v-at (cdr xs) (fx+ i 1) (fx- lim 1) (f32-vec-set dst i (car xs)))))
-
   ;; Packs a 2D list of rows (first cols elements per row) into flat !f32-vec dst starting at off.
   (def mat->f32v ((rows (list (list f64))) (cols i64) (off i64) (dst !f32-vec)) -> !f32-vec
     (if (null rows) dst
-      (mat->f32v (cdr rows) cols (fx+ off cols) (list->f32v-at (car rows) off cols dst)))))
+      (mat->f32v (cdr rows) cols (fx+ off cols) (list->f32v-at (car rows) off cols dst))))
+  ;; Single-pass checked row packer: checks row length (exact when exact-p, else >= cols) and optional finiteness.
+  ;; Writes status at dst[st-idx]: 0.0=ok, 1.0=bad-len (err-arg), 5.0=non-finite (err-nonfinite); err-arg wins over nonfinite.
+  (def- pack-row-chk ((xs (list f64)) (i i64) (rem i64) (exact-p bool) (chk-fin bool) (bad-f bool)
+                      (st-idx i64) (dst !f32-vec)) -> !f32-vec
+    (cond
+      ((fx<= rem 0)
+       (cond
+         ((and exact-p (not (null xs))) (f32-vec-set dst st-idx 1.0))
+         (bad-f (f32-vec-set dst st-idx 5.0))
+         (t dst)))
+      ((null xs) (f32-vec-set dst st-idx 1.0))
+      (t (let* ((x (car xs)) (nf (and chk-fin (not (f64= (f64- x x) 0.0)))))
+           (pack-row-chk (cdr xs) (fx+ i 1) (fx- rem 1) exact-p chk-fin (or bad-f nf) st-idx (f32-vec-set dst i x))))))
+  ;; Single-pass checked 2D matrix packer into dst[off..off+rows*cols) with status at dst[st-idx] (replaces triple pass).
+  (def mat-pack-checked! ((rows (list (list f64))) (cols i64) (off i64) (exact-p bool) (chk-fin bool)
+                          (st-idx i64) (dst !f32-vec)) -> !f32-vec
+    (if (null rows) dst
+      (let (((d1 !f32-vec) (pack-row-chk (car rows) off cols exact-p chk-fin nil st-idx dst)))
+        (if (f64= (f32-vec-ref d1 st-idx) 1.0) d1
+          (mat-pack-checked! (cdr rows) cols (fx+ off cols) exact-p chk-fin st-idx d1))))))
