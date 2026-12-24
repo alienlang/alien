@@ -1055,6 +1055,9 @@
     "  g_null_case = 5;\n"
     "  int64_t w[2] = {9, 9};\n"
     "  CHK(adm_jni_s_open_pre(NULL, 40, 1, 3, 1, 0, 0, 0, w) == -1 && w[0] == 0 && w[1] == 9, 188);\n"
+    "  g_null_case = 6;\n"
+    "  CHK(adm_jni_s_wipe(NULL, 1) == 0, 230);\n"
+    "  CHK(adm_jni_s_wipe_inputs(272, NULL, 16, NULL, 96) == 0, 230);\n"
     "  signal(SIGSEGV, SIG_DFL);\n"
     "  signal(SIGBUS, SIG_DFL);\n"
     "  return 0;\n"
@@ -1320,6 +1323,42 @@
     "  return 0;\n"
     "}\n"))
 
+;; Exercise actual volatile stores on disjoint spans, including partial copies and unselected guard bytes.
+(def- unit-cleanup () -> str
+  (cat
+    "static int test_cleanup(void) {\n"
+    "  uint8_t data[4098], keys[98];\n"
+    "  memset(data, 0xAB, sizeof(data));\n"
+    "  CHK(adm_jni_s_wipe(data, -1) == 0 && adm_jni_s_wipe(data, 0) == 0 && data[0] == 0xAB, 231);\n"
+    "  CHK(adm_jni_s_wipe(data + 1, 4096) == 4096 && data[0] == 0xAB && data[4097] == 0xAB, 232);\n"
+    "  for (int i = 1; i <= 4096; i++) CHK(data[i] == 0, 233);\n"
+    "  for (int mask = 0; mask < 4; mask++) {\n"
+    "    int wipe_req = mask & 1, wipe_keys = mask >> 1;\n"
+    "    int plan = 513 | (wipe_req << 4) | (wipe_keys << 8);\n"
+    "    memset(data, 0xAB, sizeof(data));\n"
+    "    memset(keys, 0xCD, sizeof(keys));\n"
+    "    int64_t n = adm_jni_s_wipe_inputs(plan, data + 1, 17, keys + 1, 96);\n"
+    "    CHK(n == 17 * wipe_req + 96 * wipe_keys, 234 + mask);\n"
+    "    for (int i = 0; i < 19; i++) CHK(data[i] == (wipe_req && i && i <= 17 ? 0 : 0xAB), 238);\n"
+    "    for (int i = 0; i < 98; i++) CHK(keys[i] == (wipe_keys && i && i <= 96 ? 0 : 0xCD), 239);\n"
+    "  }\n"
+    "  keys[0] = 7;\n"
+    "  CHK(adm_jni_s_wipe_inputs(272, NULL, 0, keys, 1) == 1 && keys[0] == 0, 240);\n"
+    "  data[0] = 9;\n"
+    "  CHK(adm_jni_s_wipe_inputs(272, data, 1, NULL, 0) == 1 && data[0] == 0, 241);\n"
+    "  /* A zero index must not alias the last shell's counters as a DB handle. */\n"
+    "  memset(&g_lt, 0, sizeof(g_lt));\n"
+    "  g_lt.sh[15].in_flight = 128;\n"
+    "  int64_t p[4] = {128, 123, 456, 0};\n"
+    "  CHK(SLOT(&g_lt, ADM_JNI_PIN_DB, 128, 0, p) == -1 && p[1] == 123, 242);\n"
+    "  for (int shell = 0; shell <= 1; shell++) {\n"
+    "    p[1] = 123;\n"
+    "    p[3] = shell;\n"
+    "    CHK(!SLOT(&g_lt, ADM_JNI_UNPIN, 0, 0, p) && !p[1] && p[2] == 456, 243 + shell);\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"))
+
 ;; Unit test C source part 2: pure argument validators, retired modes, and the ordered suite runner.
 (def- unit-c-part2 () -> str
   (cat
@@ -1400,6 +1439,8 @@
     "  r = test_two_phase_close();\n"
     "  if (r) return r;\n"
     "  r = test_gen_exhaustion();\n"
+    "  if (r) return r;\n"
+    "  r = test_cleanup();\n"
     "  if (r) return r;\n"
     "  r = test_null_slices();\n"
     "  if (r) return r;\n"
@@ -1612,7 +1653,7 @@
     "  uint8_t did[32], ar[32], sy[32];\n"
     "  AdmSealKeyConfig cfg;\n"
     "} SealKeys;\n"
-    "/* Mock of the adm_jni.c copy_seal_keys routing: region-copy each key picked by adm_jni_s_seal_plan into its own\n"
+    "/* Mock of the adm_jni.c call_begin routing: region-copy each key picked by adm_jni_s_seal_plan into its own\n"
     "   buffer (copy `fail_at` raises like a GetByteArrayRegion exception and stops), wiping all keys on failure. */\n"
     "static int64_t mock_copy_keys(SealKeys *k, const uint8_t *src[3], int64_t *ln, int fail_at) {\n"
     "  memset(k, 0, sizeof(*k));\n"
@@ -2031,9 +2072,9 @@
              "SLOT MISMATCH i=25 op=0 got=274877382656 want=274877382657 same=0" "lib")
         (vec "(if (= (field-get AdmJniShell handle st off) h) off -1)" "off" "170"
              "SLOT MISMATCH i=353 op=5 got=0 want=-1 same=0" "lib")
-        (vec "(if (= (field-get AdmJniDb handle st off) h) off -1)" "off" "170"
+        (vec "(!= (field-get AdmJniDb handle st off) h)" "(!= h h)" "170"
              "SLOT MISMATCH i=28 op=2 got=1 want=-1 same=1" "lib")
-        (vec "(if (or (u>= i 64) (< (len st) 4496)) (return -1))" "(if (or (u>= i 63) (< (len st) 4496)) (return -1))"
+        (vec "(< off 384) (u> off 4416)" "(< off 384) (u>= off 4416)"
              "170" "SLOT MISMATCH i=14976 op=2 got=-1 want=1 same=0" "lib")
         (vec "(if (or (u>= i 16) (< (len st) 4496)) (return -1))" "(if (or (u>= i 15) (< (len st) 4496)) (return -1))"
              "170" "SLOT MISMATCH i=334 op=5 got=-1 want=0 same=0" "lib")
@@ -2069,14 +2110,14 @@
              "lib")
         (vec "      (ptr-put-i64! io 3 1)\n" "      (ptr-put-i64! io 3 0)\n" "170"
              "SLOT MISMATCH i=48 op=5 got=0 want=0 same=0" "lib")
-        (vec "    (ptr-put-i64! p 1 0)\n" "" "170" "SLOT MISMATCH i=61 op=7 got=0 want=0 same=0" "lib")
-        (vec "            (field-put! AdmJniDb resp st off (ptr-load-i64 p 2))\n" "" "170"
+        (vec "        (ptr-put-i64! io 1 0)\n" "" "170" "SLOT MISMATCH i=61 op=7 got=0 want=0 same=0" "lib")
+        (vec "        (field-put! AdmJniDb resp st off (ptr-load-i64 io 2))\n" "" "170"
              "SLOT MISMATCH i=215 op=7 got=0 want=0 same=0" "lib")
-        (vec "AdmJniDb resp st off (ptr-load-i64 p 2))" "AdmJniDb resp st off (ptr-load-i64 p 1))" "170"
+        (vec "AdmJniDb resp st off (ptr-load-i64 io 2))" "AdmJniDb resp st off (ptr-load-i64 io 1))" "170"
              "SLOT MISMATCH i=215 op=7 got=0 want=0 same=0" "lib")
-        (vec "(if (= (ptr-load-i64 p 3) 0)" "(if (!= (ptr-load-i64 p 3) 0)" "170"
+        (vec "(set! shell (ptr-load-i64 io 3))" "(set! shell (if (= (ptr-load-i64 io 3) 0) 1 0))" "170"
              "SLOT MISMATCH i=61 op=7 got=0 want=0 same=0" "lib")
-        (vec "(if (or (= (ptr-load-i64 p 1) 0) (< (len st) 4496)) (return 0))" "(if (< (len st) 4496) (return 0))"
+        (vec "        (if (= (ptr-load-i64 io 1) 0) (return 0))\n" ""
              "170" "SLOT MISMATCH i=195 op=7 got=0 want=0 same=0" "lib")))
 
 ;; Wave 13M handle-table mutants, second half: loss poll, unsigned loss merge, close begin and end, busy and owner
@@ -2122,19 +2163,34 @@
              "lib")
         (vec "        (field-put! AdmJniDb busy st off 1)\n" "" "170" "SLOT MISMATCH i=162 op=6 got=0 want=0 same=0"
              "lib")
-        (vec "(return (if (= op 1) 0 -1))" "(return -1)" "170" "SLOT MISMATCH i=56 op=1 got=-1 want=0 same=1" "lib")
-        (vec "(or (slice-null? st) (< (len st) 4496) (u> op 10)" "(or (< (len st) 4496) (u> op 10)" "185"
+        (vec "(or (= op 1) (= op 7))" "(= op 7)" "170" "SLOT MISMATCH i=56 op=1 got=-1 want=0 same=1" "lib")
+        (vec "(or (slice-null? st) (< (len st) 4496)" "(or (< (len st) 4496)" "185"
              "NULL SLICE TRAP case=2" "lib")
-        (vec "(< (len st) 4496) (u> op 10)" "(< (len st) 4495) (u> op 10)" "172" "SLOT EDGE op=7 short=0 nullio=-1"
+        (vec "(< (len st) 4496) (and (> op" "(< (len st) 4495) (and (> op" "172" "SLOT EDGE op=7 short=0 nullio=-1"
              "lib")
         (vec "(u> op 10)" "(> op 10)" "170" "SLOT MISMATCH i=804 op=-1 got=0 want=-1 same=0" "lib")
         (vec "(u> op 10)" "(u> op 11)" "170" "SLOT MISMATCH i=2634 op=11 got=-5 want=-1 same=1" "lib")
         (vec "(and (> op 1) (ptr-null? io))" "(and (> op 0) (ptr-null? io))" "170"
              "SLOT MISMATCH i=2415 op=1 got=0 want=1476683898776923 same=1" "lib")
-        (vec "(return (if (or (= op 0) (= op 1) (= op 3)) 0 -1))" "(return (if (or (= op 0) (= op 1)) 0 -1))" "170"
+        (vec "(or (<= op 1) (= op 3))" "(<= op 1)" "170"
              "SLOT MISMATCH i=233 op=3 got=-1 want=0 same=1" "lib")
-        (vec "(if (or (= op 4) (= op 5)) (return" "(if (= op 4) (return" "170"
+        (vec "(or (= op 4) (= op 5) (!= shell 0))" "(or (= op 4) (!= shell 0))" "170"
              "SLOT MISMATCH i=48 op=5 got=-1 want=0 same=0" "lib")))
+
+;; Pin the volatile store, both independent input bits, the cleanup tally and both stale unpin paths.
+(def- cleanup-mutants () -> (list (vec str))
+  (list (vec "  (secure-wipe! buf)\n" "" "233" "")
+        (vec "(slice-null? buf)" "(= (len buf) 99)" "185" "NULL SLICE TRAP case=6")
+        (vec "(<= (len buf) 0)" "(<= (len buf) 1)" "240" "")
+        (vec "(bit-and plan 16)" "(bit-and plan 32)" "235" "")
+        (vec "(bit-and plan 16)" "(bit-and plan 1)" "234" "")
+        (vec "(bit-and plan 256)" "(bit-and plan 128)" "236" "")
+        (vec "(bit-and plan 256)" "(bit-and plan 512)" "234" "")
+        (vec "(+ n (call-leaf adm_jni_s_wipe keys))" "(call-leaf adm_jni_s_wipe keys)" "237" "")
+        (vec "(< off 384) (u> off 4416)" "(< off 320) (u> off 4416)" "170"
+             "SLOT MISMATCH i=5 op=2 got=1 want=-1 same=0" "lib")
+        (vec "(or (= op 1) (= op 7))" "(= op 1)" "243" "" "lib")
+        (vec "(return (if (= op 7) 0 -1))" "(return -1)" "244" "" "lib")))
 
 ;; True iff some complete untrimmed `\n`-delimited line in `lines` equals `want`, or with `digits` is exactly `want`
 ;; followed by one or more ASCII digits (the `UNIT FAIL <id> line <n>` form).
@@ -2212,7 +2268,7 @@
                                        (unit-bytes-post) (unit-c-part5)
                                        (unit-c-part7-utf8) (unit-c-part7-slot) (unit-c-part7-edges)
                                        (unit-c-part7-exhaust) (unit-c-part7-null) (unit-c-part8-jstr)
-                                       (unit-c-part2))))
+                                       (unit-cleanup) (unit-c-part2))))
                (b-o2 (sh/path-join wd "adm_jni_leaf_unit_o2"))
                (c-o2 (if (fx>= r-jvm 0)
                        (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
@@ -2220,20 +2276,28 @@
                        (list 1 "" "")))
                (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
-               (r-san (if (fx= (at e-o2 0) 0)
-                        (if (probe-san cc wd san-fl)
-                          (let* ((b-s (sh/path-join wd "adm_jni_leaf_unit_asan"))
-                                 (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                                                (cat "-I" inc-core) (cat "-I" inc-and))
-                                                          (append san-fl (list src obj obj2 "-o" b-s))) "")))
-                            (if (fx= (at cs 0) 0)
-                              (let ((es (sh/exec-cmd (list b-s) "")))
-                                (if (fx= (at es 0) 0)
-                                  (progn (print "[OK] jni_leaf_s_test (ASan + UBSan)") 0)
-                                  (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2))) -1)))
-                              (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) -1)))
-                          (progn (print "[SKIP] jni_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1))
-                        -1))
+               (pin (sh/getenv "ALIEN_ML_SAN_CC"))
+               (san-cc (if (or (null pin) (equal pin "")) cc (or (sh/which pin) pin)))
+               (r-san
+                 (if (fx= (at e-o2 0) 0)
+                   (cond
+                     ((and (sh/exec-p san-cc) (probe-san san-cc wd san-fl))
+                      (let* ((b-s (sh/path-join wd "adm_jni_leaf_unit_asan"))
+                             (cs (sh/exec-cmd (append (list san-cc "-std=c11" "-O2" "-Wall" "-Wextra"
+                                                            "-Werror" "-Wpedantic"
+                                                            (cat "-I" inc-core) (cat "-I" inc-and))
+                                                      (append san-fl (list src obj obj2 "-o" b-s))) "")))
+                        (if (fx= (at cs 0) 0)
+                          (let ((es (sh/exec-cmd (list b-s) "")))
+                            (if (fx= (at es 0) 0)
+                              (progn (print "[OK] jni_leaf_s_test (ASan + UBSan)") 0)
+                              (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2))) -1)))
+                          (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) -1))))
+                     ((and pin (not (equal pin "")))
+                      (progn (print-err (cat "[FAIL] ASan+UBSan probe: ALIEN_ML_SAN_CC=" pin)) -1))
+                     (t
+                      (progn (print "[SKIP] jni_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1)))
+                   -1))
                (r-vg (if (fx>= r-san 0)
                        (if-some (vg (find-tool "valgrind"))
                          (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" b-o2) "")))
@@ -2247,9 +2311,9 @@
                                           (list (cat "-I" inc-core) (cat "-I" inc-and))
                                           (vec (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")
                                                (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln"))
-                                          (append (region-mutants) (post-mutants) (leaf-mutants) (open-leaf-mutants)
-                                                  (lib-leaf-mutants)
-                                                  (slot-leaf-mutants-a) (slot-leaf-mutants-b))
+                                          (append (cleanup-mutants) (slot-leaf-mutants-a) (slot-leaf-mutants-b)
+                                                  (region-mutants) (post-mutants) (leaf-mutants) (open-leaf-mutants)
+                                                  (lib-leaf-mutants))
                                           0)
                         -1)))
           (cond

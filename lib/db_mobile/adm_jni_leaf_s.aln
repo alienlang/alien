@@ -1,7 +1,7 @@
 ;;; AlienDB Mobile Android JNI Typed Alien-S zero-GC native leaf module (`lib/db_mobile/adm_jni_leaf_s.aln`).
 ;;; Compiled via `build/alien --alien-s -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux and Android ELF64.
 
-;; AdmJniTables (4,496B): 16 shell slots, 64 DB slots from byte 384, the next generation (u64 at 4480; 0 reads as 1),
+;; g_tab (4,496B): 16 shell slots, 64 DB slots from byte 384, the next generation (u64 at 4480; 0 reads as 1),
 ;; and the last claimed owner id (u64 at 4488). A slot is taken iff `handle` = (gen << 7) | (idx + 1) is nonzero, with
 ;; gen in 1..2^56-1, so a handle is a positive jlong that is never issued twice. A taken DB slot with a zero `ptr` is
 ;; closing: only the durability-loss record and close-end ops still act on it.
@@ -78,13 +78,6 @@
     (let ((off i64 (* i 24)))
       (return (if (= (field-get AdmJniShell handle st off) h) off -1)))))
 
-;; Byte offset of the (open or closing) DB slot holding `h`, or -1 for a zero, malformed, or stale handle.
-(def- adm_jni_s_db_at ((st (slice u8)) (h i64)) -> i64
-  (let ((i i64 (- (bit-and h 127) 1)))
-    (if (or (u>= i 64) (< (len st) 4496)) (return -1))
-    (let ((off i64 (+ 384 (* i 64))))
-      (return (if (= (field-get AdmJniDb handle st off) h) off -1)))))
-
 ;; Slot op 0: store shell pointer `sh` in the first free shell slot, whose counts are zero (a destroy needs both at
 ;; zero); returns its handle, or 0 for a NULL shell, a full table (which takes no generation), or spent generations.
 (def- adm_jni_s_install ((st (slice u8 mut)) (sh i64)) -> i64
@@ -134,12 +127,16 @@
           (set! off (+ off 64)))
         (return 0)))))
 
-;; Slot ops 4 (destroy: io[0] = shell pointer, slot freed; -5 while pinned or with open DBs) and 5 (pin: one more
-;; in_flight, io[0..3] = AdmJniPin) on shell handle `h`; returns 0, or -1 for a stale handle or a saturated count.
+;; Shell ops 4 (destroy: return the idle shell in io[0]), 5 (pin: fill AdmJniPin), 7 (release one in-flight pin).
+;; Stale unpins are harmless; destruction while pinned or with open DBs returns -5.
 (def- adm_jni_s_shell_op ((st (slice u8 mut)) (op i64) (h i64) (io (ptr i64 mut))) -> i64
   (let ((off i64 (call-leaf adm_jni_s_shell_at st h)))
-    (if (or (u> off 360) (< (len st) 4496)) (return -1))
+    (if (or (u> off 360) (< (len st) 4496)) (return (if (= op 7) 0 -1)))
     (let ((inf i64 (field-get AdmJniShell in_flight st off)))
+      (if (= op 7)
+        (progn
+          (if (!= inf 0) (field-put! AdmJniShell in_flight st off (- inf 1)))
+          (return 0)))
       (if (= op 4)
         (progn
           (if (or (!= inf 0) (!= (field-get AdmJniShell open_dbs st off) 0)) (return -5))
@@ -154,26 +151,6 @@
       (ptr-put-i64! io 3 1)
       (return 0))))
 
-;; Slot op 7: drop the AdmJniPin p[0..3] = { handle, shell or dbh, resp, is_shell } exactly once: a live pin (p[1] != 0)
-;; clears p[1] and releases its shell in_flight count, or its DB busy flag after storing the response buffer p[2] (which
-;; the pinning thread may have allocated) in the slot for the next pin; a dropped pin is a no-op. Returns 0.
-(def- adm_jni_s_unpin ((st (slice u8 mut)) (p (ptr i64 mut))) -> i64
-  (let ((h i64 (ptr-load-i64 p 0)))
-    (if (or (= (ptr-load-i64 p 1) 0) (< (len st) 4496)) (return 0))
-    (ptr-put-i64! p 1 0)
-    (if (= (ptr-load-i64 p 3) 0)
-      (let ((off i64 (call-leaf adm_jni_s_db_at st h)))
-        (if (u<= off 4416)
-          (progn
-            (field-put! AdmJniDb resp st off (ptr-load-i64 p 2))
-            (field-put! AdmJniDb busy st off 0)))
-        (return 0)))
-    (let ((so i64 (call-leaf adm_jni_s_shell_at st h)))
-      (if (u> so 360) (return 0))
-      (let ((inf i64 (field-get AdmJniShell in_flight st so)))
-        (if (!= inf 0) (field-put! AdmJniShell in_flight st so (- inf 1)))))
-    (return 0)))
-
 ;; Consume a loss once. Close replaces the entire three-word frame (including the old DB and response pointers)
 ;; with {lost, from, to}; poll leaves the frame untouched on a miss and forwards only the range on a hit.
 (def- adm_jni_s_take_loss ((st (slice u8 mut)) (off i64) (op i64) (io (ptr i64 mut))) -> i64
@@ -187,13 +164,21 @@
     (return lost)))
 
 ;; DB slot ops on handle `h`: 1 = DB pointer for any thread (0 once closing), 2 = record the unsigned loss range
-;; io[0..1] (returns 1), 6 = pin (busy, io[0..3] = AdmJniPin), 8 = close begin (io[0..1] = { dbh, resp }; the slot stays
+;; io[0..1] (returns 1), 6 = pin (busy, io[0..3] = AdmJniPin), 7 = unpin and return the response buffer to the slot,
+;; 8 = close begin (io[0..1] = { dbh, resp }; the slot stays
 ;; taken so the core's final flush can still record a loss), 9 = close end (free the closing slot, drop its shell's
 ;; open-DB count, and return its loss as adm_jni_s_take_loss), 10 = poll loss. Ops 6, 8, and 10 are for the owner
-;; thread a1. Failures return 0 for op 1, else -1, or -5 for a pin or close of a busy DB.
+;; thread a1. Stale handles return 0 for ops 1 and 7, else -1. Pin or close of a busy DB returns -5.
 (def- adm_jni_s_db_op ((st (slice u8 mut)) (op i64) (h i64) (a1 i64) (io (ptr i64 mut))) -> i64
-  (let ((off i64 (call-leaf adm_jni_s_db_at st h)))
-    (if (or (u> off 4416) (< (len st) 4496)) (return (if (= op 1) 0 -1)))
+  (let ((i i64 (- (bit-and h 127) 1)) (off i64 0) (miss i64 (if (or (= op 1) (= op 7)) 0 -1)))
+    (set! off (+ 384 (* i 64)))
+    (if (or (< off 384) (u> off 4416) (< (len st) 4496) (!= (field-get AdmJniDb handle st off) h)) (return miss))
+    ;; Hand a lazily allocated response buffer back to the slot before dropping busy.
+    (if (= op 7)
+      (progn
+        (field-put! AdmJniDb resp st off (ptr-load-i64 io 2))
+        (field-put! AdmJniDb busy st off 0)
+        (return 0)))
     (let ((dbh i64 (field-get AdmJniDb ptr st off)))
       (if (= op 1) (return dbh))
       (if (= op 2)
@@ -232,19 +217,28 @@
         (ptr-put-i64! io 3 0)
         (return 0)))))
 
-;; adm_jni.c slot-table entry over AdmJniTables `st`, called under g_adm_jni_mu: op 0 = install shell a0, 1 = DB
+;; adm_jni.c slot-table entry over g_tab (`st`), called under g_adm_jni_mu: op 0 = install shell a0, 1 = DB
 ;; pointer of a0, 2 = record a loss for DB a0, 3 = publish for owner a0 under shell a1, 4 = destroy shell a0,
 ;; 5 = pin shell a0, 6 = pin DB a0 for owner a1, 7 = unpin io, 8 = begin and 9 = end closing DB a0 (8 for owner a1),
 ;; 10 = poll the loss of DB a0 for owner a1. Ops 9 and 10 require io[0..2] for {lost, from, to}. A NULL or short
 ;; `st`, an op outside 0..10, or a NULL `io` for ops 2..10 fails closed: 0 for ops 0, 1, and 3, else -1.
 (def adm_jni_s_slot_op ((st (slice u8 mut)) (op i64) (a0 i64) (a1 i64) (io (ptr i64 mut))) -> i64
-  (if (or (slice-null? st) (< (len st) 4496) (u> op 10) (and (> op 1) (ptr-null? io)))
-    (return (if (or (= op 0) (= op 1) (= op 3)) 0 -1)))
-  (if (= op 0) (return (call-leaf adm_jni_s_install st a0)))
-  (if (= op 3) (return (call-leaf adm_jni_s_publish st a0 a1 io)))
-  (if (= op 7) (return (call-leaf adm_jni_s_unpin st io)))
-  (if (or (= op 4) (= op 5)) (return (call-leaf adm_jni_s_shell_op st op a0 io)))
-  (return (call-leaf adm_jni_s_db_op st op a0 a1 io)))
+  (if (u> op 10) (return -1))
+  (let ((miss i64 (if (or (<= op 1) (= op 3)) 0 -1)))
+    (if (or (slice-null? st) (< (len st) 4496) (and (> op 1) (ptr-null? io))) (return miss)))
+  ;; Unpin consumes io[0..3] = {handle, shell or dbh, resp, is_shell}. Clear the live pointer exactly once,
+  ;; then use the same checked lookup as acquisition. A dropped pin is a no-op.
+  (let ((h i64 a0) (shell i64 0))
+    (if (= op 7)
+      (progn
+        (if (= (ptr-load-i64 io 1) 0) (return 0))
+        (ptr-put-i64! io 1 0)
+        (set! h (ptr-load-i64 io 0))
+        (set! shell (ptr-load-i64 io 3))))
+    (if (= op 3) (return (call-leaf adm_jni_s_publish st a0 a1 io)))
+    (if (= op 0) (return (call-leaf adm_jni_s_install st h)))
+    (if (or (= op 4) (= op 5) (!= shell 0)) (return (call-leaf adm_jni_s_shell_op st op h io)))
+    (return (call-leaf adm_jni_s_db_op st op h a1 io))))
 
 ;; Consume the byte plan after the core attempt. Replace flags with the response wipe length even on core failure;
 ;; only a sync-open that actually ran can have produced plaintext. Preserve earlier errors before checking size,
@@ -269,5 +263,5 @@
   ;; Each UTF-16 code unit takes at least one modified UTF-8 byte. Reject empty strings and wrapped UTF lengths
   ;; before GetStringUTFRegion, reserving one byte in c for the terminator.
   (if (= mode 9) (return (if (or (<= a 0) (< b a) (>= b c)) -1 0)))
-  (if (= mode 11) (return (if (or (<= a 0) (<= b 0) (> a b)) -1 0)))
+  (if (= mode 11) (return (if (or (<= a 0) (> a b)) -1 0)))
   (return -1))
