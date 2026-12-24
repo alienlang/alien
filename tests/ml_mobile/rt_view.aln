@@ -2,6 +2,7 @@
 
 (import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.ampk_check :as ac)
+(import ml_mobile.ampk_plan_ops_check :as po)
 
 (extern-c alloc "malloc" ((n u64)) -> c-ptr)
 (extern-c release "free" ((p c-ptr)) -> void)
@@ -12,6 +13,49 @@
 ;; The zeroed bitmap is borrowed scratch. Exercise its exact end with a binding at index 1023.
 (extern-c memory-check "ampk_view_memory" ((m c-ptr) (n i64) (a c-ptr) (k i64)
                                          (bound c-ptr) (bytes i64) (tok i64)) -> i64)
+
+;; Compare layout-only and validating calls against the independent Alien scratch calculator.
+(extern-c scratch "ampk_view_scratch" ((meta c-ptr) (bytes i64) (validate i64)) -> i64)
+
+;; Write sparse META fields without copying the buffer on each update.
+(def- fields ((p int) (xs (list (pair i64 i64)))) -> bool !ffi
+  (if (null xs) t
+    (progn (ffi-write-i32 p (car (car xs)) (cdr (car xs))) (fields p (cdr xs)))))
+
+;; Passive layout sizing is independent of the KV and thread caps. Negative codes are validation-only.
+(def- workspace ((p int) (kind i64) (xs (list (pair i64 i64))) (failure i64)) -> bool !ffi
+  (ffi-memset p 0 176)
+  (ffi-write-i32 p 0 kind)
+  (fields p (list (cons 36 1) (cons 44 64) (cons 52 2) (cons 56 1) (cons 60 32)
+                  (cons 68 16) (cons 88 1) (cons 152 201) (cons 172 64)))
+  (fields p xs)
+  (let* ((prefix (cat (ad/zeros 640) (ffi-read-str p 176) (ad/zeros 336)))
+         (want (po/per-thread-scratch prefix)))
+    (and (fx= (scratch p 176 0) want) (fx= (scratch p 176 1) (if (fx= failure 0) want failure)))))
+
+;; Exercise each peak independently and synthesize products at 2^48 and 2^64 outside normal META caps.
+(def- scratch-limits () -> bool !ffi
+  (let ((raw (alloc 177)))
+    (if (= raw 0) (error "scratch oracle allocation failed") nil)
+    (let* ((p (ffi-ptr-add raw 1))
+           (ok (and (fx= (scratch p 175 1) -3)
+                    (workspace p 1 nil 0)
+                    (workspace p 1 (list (cons 44 1025)) 0)
+                    (workspace p 1 (list (cons 52 12) (cons 56 3) (cons 60 80)) 0)
+                    (workspace p 2 (list (cons 148 80)) 0)
+                    (workspace p 2 (list (cons 44 512)) 0)
+                    (workspace p 3 (list (cons 104 1)) 0)
+                    (workspace p 3 (list (cons 104 513)) 0)
+                    (workspace p 3 (list (cons 120 128) (cons 136 7)) 0)
+                    (workspace p 4 (list (cons 156 16)) 0)
+                    (workspace p 4 (list (cons 88 0)) -3)
+                    (workspace p 1 (list (cons 36 65536) (cons 68 33554431)) 0)
+                    (workspace p 1 (list (cons 36 65536) (cons 68 33554432)) -3)
+                    (workspace p 1 (list (cons 36 1073741824) (cons 68 134217728)) -3)
+                    (workspace p 1 (list (cons 36 65536) (cons 68 33554432) (cons 76 8)) 0)
+                    (workspace p 3 (list (cons 108 1024) (cons 124 1024) (cons 172 67108864)) -4))))
+      (release raw)
+      ok)))
 
 ;; Build a maximal buffer table. Only the last buffer is persistent and it ends exactly at 4 GiB.
 (def- buffers ((i i64) (acc (list str))) -> str
@@ -40,13 +84,13 @@
         (release raw)
         ok))))
 
-;; Test every pair of rows in the tiny random views, including touching endpoints.
-(def- intersect ((a i64) (b i64) (st i64) (w i64) (z i64) (i i64) (j i64) (m i64)) -> i64
+;; Merge the two sorted row streams, advancing only the interval that ends first.
+(def- intersect ((a i64) (b i64) (st i64) (w i64) (z i64) (i i64) (j i64)) -> i64
   (cond
-    ((fx= i 0) 0)
-    ((fx= j 0) (intersect (fx+ a st) 0 st w z (fx- i 1) m m))
-    ((and (fx< a (fx+ b z)) (fx< b (fx+ a w))) 1)
-    (t (intersect a (fx+ b st) st w z i (fx- j 1) m))))
+    ((or (fx= i 0) (fx= j 0)) 0)
+    ((fx<= (fx+ a w) b) (intersect (fx+ a st) b st w z (fx- i 1) j))
+    ((fx<= (fx+ b z) a) (intersect a (fx+ b st) st w z i (fx- j 1)))
+    (t 1)))
 
 ;; Park-Miller fits a fixnum; use successive draws rather than low bits of one power-of-two LCG.
 (def- next-seed ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
@@ -59,7 +103,7 @@
            (st (fx+ 1 (fxmod a 64))) (w (fx+ 1 (fxmod b st))) (z (fx+ 1 (fxmod c st)))
            (n (fx+ 1 (fxmod e 8))) (m (fx+ 1 (fxmod f 8))) (d (fxmod g (fx* st (fx+ n 1))))
            (off (fx- 281474976710655 (fxmod h 256))) (end (fx+ (fx+ off w) (fx* st (fx- n 1)))))
-      (and (fx= (hit d st w n z) (intersect (fx- 0 d) 0 st w z n m m))
+      (and (fx= (hit d st w n z) (intersect (fx- 0 d) 0 st w z n m))
            (fx= (end-at off st w n) (if (fx>= end 281474976710656) -1 end))
            (fuzz (fx- left 1) h)))))
 
@@ -162,6 +206,6 @@
 
 ;; A mutant counts only when the linked executable explicitly reports a mismatch, not on a trap.
 (def xa-cli-main () -> i64 (!ffi !io)
-  (if (and (memory-limits) (limits) (records) (fuzz 100000 13849))
+  (if (and (scratch-limits) (memory-limits) (limits) (records) (fuzz 100000 13849))
     (progn (print "view oracle passed") 0)
     (progn (print "view oracle mismatch") 1)))
