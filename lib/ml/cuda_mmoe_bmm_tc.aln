@@ -68,10 +68,7 @@
            (bo (str (fx+ (fx* stg 8192) (fx* ks 4096)))))
       (pk/cat-lines
         (list
-          (list (ins (cat "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r40, %r41, %r42, %r43}, [" ar "+" ao0 "]"))
-                (ins (cat "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r44, %r45, %r46, %r47}, [" ar "+" ao1 "]"))
-                (ins (cat "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r48, %r49, %r50, %r51}, [%r20+" bo "]"))
-                (ins (cat "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r52, %r53, %r54, %r55}, [%r21+" bo "]")))
+          (list (cat "  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r40, %r41, %r42, %r43}, [" ar "+" ao0 "];\n  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r44, %r45, %r46, %r47}, [" ar "+" ao1 "];\n  ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r48, %r49, %r50, %r51}, [%r20+" bo "];\n  ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r52, %r53, %r54, %r55}, [%r21+" bo "];"))
           (emit-mma-pair ms 0 "%r48" "%r49" "%r50" "%r51")
           (list (ins (cat "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r48, %r49, %r50, %r51}, [%r22+" bo "]")))
           (emit-mma-pair ms 1 "%r52" "%r53" "%r54" "%r55")
@@ -108,19 +105,11 @@
                       (list (cat "  st.shared.b32 [%r67+" (str bo) "], %r56;\n  st.shared.b32 [%r67+" (str (fx+ bo 2176)) "], %r57;\n  st.shared.b32 [%r67+" (str (fx+ bo 4352)) "], %r58;\n  st.shared.b32 [%r67+" (str (fx+ bo 6528)) "], %r59;")))))))
         (list (ins "bar.sync 0")
               ;; 128 threads: r0 = tid >> 4 (0..7), c16 = tid & 15 (0..15 -> 16B chunk of 128 cols).
-              (ins "shr.u32 %r60, %r0, 4") (ins "and.b32 %r61, %r0, 15")
-              (ins "mul.lo.u32 %r62, %r60, 272") (ins "shl.b32 %r63, %r61, 4")
-              (ins "add.u32 %r62, %r62, %r63") (ins "add.u32 %r62, %r62, %r94")
-              (ins "add.u32 %r64, %r5, %r60") (ins "mad.lo.u32 %r64, %r7, %r81, %r64")
-              (ins "shl.b32 %r65, %r61, 3") (ins "add.u32 %r65, %r6, %r65")
-              (ins "mad.lo.u32 %r64, %r64, %r82, %r65")
-              (ins "mul.wide.u32 %rd17, %r64, 2") (ins "add.u64 %rd17, %rd3, %rd17")
-              (ins "mul.wide.u32 %rd18, %r82, 16"))
+              "  shr.u32 %r60, %r0, 4;\n  and.b32 %r61, %r0, 15;\n  mul.lo.u32 %r62, %r60, 272;\n  shl.b32 %r63, %r61, 4;\n  add.u32 %r62, %r62, %r63;\n  add.u32 %r62, %r62, %r94;\n  add.u32 %r64, %r5, %r60;\n  mad.lo.u32 %r64, %r7, %r81, %r64;\n  shl.b32 %r65, %r61, 3;\n  add.u32 %r65, %r6, %r65;\n  mad.lo.u32 %r64, %r64, %r82, %r65;\n  mul.wide.u32 %rd17, %r64, 2;\n  add.u64 %rd17, %rd3, %rd17;\n  mul.wide.u32 %rd18, %r82, 16;")
         (pk/for-n 8
           (lambda ((g i64))
             (append
-              (list (ins (cat "ld.shared.v4.b32 {%r56, %r57, %r58, %r59}, [%r62+" (str (fx* g 2176)) "]"))
-                    (ins "st.global.v4.b32 [%rd17], {%r56, %r57, %r58, %r59}"))
+              (list (cat "  ld.shared.v4.b32 {%r56, %r57, %r58, %r59}, [%r62+" (str (fx* g 2176)) "];\n  st.global.v4.b32 [%rd17], {%r56, %r57, %r58, %r59};"))
               (if (fx< g 7) (list (ins "add.u64 %rd17, %rd17, %rd18")) nil)))))))
 
   ;; Checks half-open 16-bit byte ranges [pa, pa+r0a*r1a*r2a*2) and [pb, pb+r0b*r1b*r2b*2) for overlap or wrap.
@@ -152,8 +141,7 @@
                 (list "and.b32 %r91, %r82, 127" "setp.ne.u32 %p29, %r91, 0")
                 (list "and.b32 %r91, %r83, 31" "setp.ne.u32 %p29, %r91, 0")
                 (list "mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80")
-                (u/ls (cat "shr.u32 %r90, %r81, 6|shr.u32 %r91, %r82, 7|mul.wide.u32 %rd30, %r90, %r91|"
-                           "mov.u32 %r91, %nctaid.x|cvt.u64.u32 %rd31, %r91|setp.ne.u64 %p29, %rd31, %rd30"))
+                (u/ls (cat "shr.u32 %r90, %r81, 6|shr.u32 %r91, %r82, 7|mul.wide.u32 %rd30, %r90, %r91|mov.u32 %r91, %nctaid.x|cvt.u64.u32 %rd31, %r91|setp.ne.u64 %p29, %rd31, %rd30"))
                 (pk/ptr-align-chk "%rd1" 1) (pk/ptr-align-chk "%rd2" 1) (pk/ptr-align-chk "%rd3" 1)
                 (bmm-overlap-chk "%rd3" "%r80" "%r81" "%r82" "%rd1" "%r80" "%r81" "%r83")
                 (bmm-overlap-chk "%rd3" "%r80" "%r81" "%r82" "%rd2" "%r80" "%r83" "%r82")))
@@ -174,48 +162,20 @@
   ;; Emits CTA tile coordinates + cp.async & ldmatrix XOR-swizzled SMEM address setup.
   (def- emit-setup () -> (list str)
     (list ;; A cp.async: c = tid & 3, r = tid >> 2 (0..31), swiz_c = c ^ ((r >> 1) & 3).
-          (ins "and.b32 %r10, %r0, 3") (ins "shr.u32 %r11, %r0, 2")
-          (ins "shr.u32 %r12, %r11, 1") (ins "and.b32 %r12, %r12, 3") (ins "xor.b32 %r13, %r10, %r12")
-          (ins "shl.b32 %r14, %r11, 6") (ins "shl.b32 %r13, %r13, 4")
-          (ins "add.u32 %r14, %r14, %r13") (ins "add.u32 %r14, %r14, %r94")
+          "  and.b32 %r10, %r0, 3;\n  shr.u32 %r11, %r0, 2;\n  shr.u32 %r12, %r11, 1;\n  and.b32 %r12, %r12, 3;\n  xor.b32 %r13, %r10, %r12;\n  shl.b32 %r14, %r11, 6;\n  shl.b32 %r13, %r13, 4;\n  add.u32 %r14, %r14, %r13;\n  add.u32 %r14, %r14, %r94;"
           ;; A global ptrs %rd10 (row r), %rd11 (row r+32).
-          (ins "mad.lo.u32 %r12, %r7, %r81, %r5") (ins "add.u32 %r12, %r12, %r11")
-          (ins "shl.b32 %r13, %r10, 3") (ins "mad.lo.u32 %r12, %r12, %r83, %r13")
-          (ins "mul.wide.u32 %rd10, %r12, 2") (ins "add.u64 %rd10, %rd1, %rd10")
-          (ins "mul.wide.u32 %rd13, %r83, 64") (ins "add.u64 %rd11, %rd10, %rd13")
+          "  mad.lo.u32 %r12, %r7, %r81, %r5;\n  add.u32 %r12, %r12, %r11;\n  shl.b32 %r13, %r10, 3;\n  mad.lo.u32 %r12, %r12, %r83, %r13;\n  mul.wide.u32 %rd10, %r12, 2;\n  add.u64 %rd10, %rd1, %rd10;\n  mul.wide.u32 %rd13, %r83, 64;\n  add.u64 %rd11, %rd10, %rd13;"
           ;; B cp.async: c = tid & 15 (0..15), k0 = tid >> 4 (0..7), swiz_c = c ^ k0 (in smem[12288..36864)).
-          (ins "and.b32 %r10, %r0, 15") (ins "shr.u32 %r11, %r0, 4")
-          (ins "xor.b32 %r13, %r10, %r11")
-          (ins "shl.b32 %r15, %r11, 8") (ins "shl.b32 %r13, %r13, 4")
-          (ins "add.u32 %r15, %r15, %r13") (ins "add.u32 %r15, %r15, %r94") (ins "add.u32 %r15, %r15, 12288")
+          "  and.b32 %r10, %r0, 15;\n  shr.u32 %r11, %r0, 4;\n  xor.b32 %r13, %r10, %r11;\n  shl.b32 %r15, %r11, 8;\n  shl.b32 %r13, %r13, 4;\n  add.u32 %r15, %r15, %r13;\n  add.u32 %r15, %r15, %r94;\n  add.u32 %r15, %r15, 12288;"
           ;; B global ptr %rd12 (task*K + k0, n_base + c*8), stride %rd15 = 8*N*2, K-step %rd14 = 32*N*2.
-          (ins "mad.lo.u32 %r12, %r7, %r83, %r11")
-          (ins "shl.b32 %r13, %r10, 3") (ins "add.u32 %r13, %r6, %r13")
-          (ins "mad.lo.u32 %r12, %r12, %r82, %r13")
-          (ins "mul.wide.u32 %rd12, %r12, 2") (ins "add.u64 %rd12, %rd2, %rd12")
-          (ins "mul.wide.u32 %rd15, %r82, 16") (ins "mul.wide.u32 %rd14, %r82, 64")
+          "  mad.lo.u32 %r12, %r7, %r83, %r11;\n  shl.b32 %r13, %r10, 3;\n  add.u32 %r13, %r6, %r13;\n  mad.lo.u32 %r12, %r12, %r82, %r13;\n  mul.wide.u32 %rd12, %r12, 2;\n  add.u64 %rd12, %rd2, %rd12;\n  mul.wide.u32 %rd15, %r82, 16;\n  mul.wide.u32 %rd14, %r82, 64;"
           ;; Warp geometry: wid = tid >> 5, lane = tid & 31, wm = wid >> 1, wn = wid & 1.
-          (ins "shr.u32 %r10, %r0, 5") (ins "and.b32 %r11, %r0, 31")
-          (ins "shr.u32 %r12, %r10, 1") (ins "and.b32 %r13, %r10, 1")
+          "  shr.u32 %r10, %r0, 5;\n  and.b32 %r11, %r0, 31;\n  shr.u32 %r12, %r10, 1;\n  and.b32 %r13, %r10, 1;"
           ;; A ldmatrix.x4 (%r16 ksub 0, %r17 ksub 1): row = wm*32 + (lane & 15), c = lane >> 4.
-          (ins "and.b32 %r24, %r11, 15") (ins "shl.b32 %r25, %r12, 5") (ins "add.u32 %r24, %r24, %r25")
-          (ins "shr.u32 %r25, %r24, 1") (ins "and.b32 %r25, %r25, 3")
-          (ins "shr.u32 %r26, %r11, 4") (ins "xor.b32 %r27, %r26, %r25")
-          (ins "add.u32 %r28, %r26, 2") (ins "xor.b32 %r28, %r28, %r25")
-          (ins "shl.b32 %r24, %r24, 6") (ins "add.u32 %r24, %r24, %r94")
-          (ins "shl.b32 %r27, %r27, 4") (ins "add.u32 %r16, %r24, %r27")
-          (ins "shl.b32 %r28, %r28, 4") (ins "add.u32 %r17, %r24, %r28")
+          "  and.b32 %r24, %r11, 15;\n  shl.b32 %r25, %r12, 5;\n  add.u32 %r24, %r24, %r25;\n  shr.u32 %r25, %r24, 1;\n  and.b32 %r25, %r25, 3;\n  shr.u32 %r26, %r11, 4;\n  xor.b32 %r27, %r26, %r25;\n  add.u32 %r28, %r26, 2;\n  xor.b32 %r28, %r28, %r25;\n  shl.b32 %r24, %r24, 6;\n  add.u32 %r24, %r24, %r94;\n  shl.b32 %r27, %r27, 4;\n  add.u32 %r16, %r24, %r27;\n  shl.b32 %r28, %r28, 4;\n  add.u32 %r17, %r24, %r28;"
           ;; B ldmatrix.x4.trans (%r20..%r23 for np = 0..3): k = lane & 15, c_base = wn*8 + np*2 + (lane >> 4).
-          (ins "and.b32 %r24, %r11, 15") (ins "and.b32 %r25, %r24, 7")
-          (ins "shl.b32 %r24, %r24, 8") (ins "add.u32 %r24, %r24, %r94") (ins "add.u32 %r24, %r24, 12288")
-          (ins "shl.b32 %r26, %r13, 3") (ins "shr.u32 %r27, %r11, 4") (ins "add.u32 %r26, %r26, %r27")
-          (ins "xor.b32 %r27, %r26, %r25") (ins "shl.b32 %r27, %r27, 4") (ins "add.u32 %r20, %r24, %r27")
-          (ins "add.u32 %r28, %r26, 2") (ins "xor.b32 %r27, %r28, %r25")
-          (ins "shl.b32 %r27, %r27, 4") (ins "add.u32 %r21, %r24, %r27")
-          (ins "add.u32 %r28, %r26, 4") (ins "xor.b32 %r27, %r28, %r25")
-          (ins "shl.b32 %r27, %r27, 4") (ins "add.u32 %r22, %r24, %r27")
-          (ins "add.u32 %r28, %r26, 6") (ins "xor.b32 %r27, %r28, %r25")
-          (ins "shl.b32 %r27, %r27, 4") (ins "add.u32 %r23, %r24, %r27")))
+          "  and.b32 %r24, %r11, 15;\n  and.b32 %r25, %r24, 7;\n  shl.b32 %r24, %r24, 8;\n  add.u32 %r24, %r24, %r94;\n  add.u32 %r24, %r24, 12288;\n  shl.b32 %r26, %r13, 3;\n  shr.u32 %r27, %r11, 4;\n  add.u32 %r26, %r26, %r27;\n  xor.b32 %r27, %r26, %r25;\n  shl.b32 %r27, %r27, 4;\n  add.u32 %r20, %r24, %r27;\n  add.u32 %r28, %r26, 2;\n  xor.b32 %r27, %r28, %r25;\n  shl.b32 %r27, %r27, 4;\n  add.u32 %r21, %r24, %r27;\n  add.u32 %r28, %r26, 4;\n  xor.b32 %r27, %r28, %r25;\n  shl.b32 %r27, %r27, 4;"
+          "  add.u32 %r22, %r24, %r27;\n  add.u32 %r28, %r26, 6;\n  xor.b32 %r27, %r28, %r25;\n  shl.b32 %r27, %r27, 4;\n  add.u32 %r23, %r24, %r27;"))
 
   ;; Emits complete 3-stage 64x128x32 TC NN BMM entry targeting arch (.minnctapersm 4 on sm_80, 3 on sm_90).
   (def- bmm-tc-entry ((arch str) (dt sym)) -> (list str)
@@ -224,12 +184,7 @@
           (min-cta (if (equal arch "sm_90") ".minnctapersm 3" ".minnctapersm 4")))
       (pk/cat-lines
         (list
-          (list (cat ".visible .entry " (mmoe-dymix-bmm-tc-name dt) "(" (string-join (pk/decl-params ps) ", ") ")")
-                ".maxntid 128, 1, 1" min-cta "{"
-                "  .reg .pred %p<32>;" "  .reg .b16 %h<16>;" "  .reg .b32 %r<96>;"
-                "  .reg .b64 %rd<40>;" "  .reg .f32 %f<64>;"
-                "  .shared .align 128 .b8 smem[36864];"
-                (ins "mov.u32 %r94, smem") (ins "mov.b16 %h15, 0"))
+          (list (cat ".visible .entry " (mmoe-dymix-bmm-tc-name dt) "(" (string-join (pk/decl-params ps) ", ") ")\n.maxntid 128, 1, 1\n" min-cta "\n{\n  .reg .pred %p<32>;\n  .reg .b16 %h<16>;\n  .reg .b32 %r<96>;\n  .reg .b64 %rd<40>;\n  .reg .f32 %f<64>;\n  .shared .align 128 .b8 smem[36864];\n  mov.u32 %r94, smem;\n  mov.b16 %h15, 0;"))
           (pk/load-params ps 1 80)
           (emit-guards)
           (pk/nonnull-params ps)

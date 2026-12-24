@@ -329,9 +329,7 @@
   ;; Emits exact branchless 2-step IEEE ldexp(poly, k) for k in [-150, 128] into dst (zero ex2.approx).
   (def- emit-ldexp2 ((dst str) (poly str) (rk str) (p str)) -> (list str)
     (tpl dst poly rk "" p
-         '("shr.s32 $p_x1, $a, 1;sub.s32 $p_x2, $a, $p_x1;add.s32 $p_x1, $p_x1, 127;shl.b32 $p_x1, $p_x1, 23"
-           "mov.b32 $p_y1, $p_x1;add.s32 $p_x2, $p_x2, 127;shl.b32 $p_x2, $p_x2, 23;mov.b32 $p_y2, $p_x2"
-           "mul.rn.f32 $d, $s, $p_y1;mul.rn.f32 $d, $d, $p_y2")))
+         '("shr.s32 $p_x1, $a, 1;sub.s32 $p_x2, $a, $p_x1;add.s32 $p_x1, $p_x1, 127;shl.b32 $p_x1, $p_x1, 23;mov.b32 $p_y1, $p_x1;add.s32 $p_x2, $p_x2, 127;shl.b32 $p_x2, $p_x2, 23;mov.b32 $p_y2, $p_x2;mul.rn.f32 $d, $s, $p_y1;mul.rn.f32 $d, $d, $p_y2")))
 
   ;; Emits hardware-exact IEEE PTX (.rn, 0.5 ULP) for div-rn, sqrt-rn, and fma-rn with %-reg validation.
   (def emit-math-hw-ieee-ptx ((op sym) (dst str) (args (list str))) -> (pair sym any)
@@ -363,53 +361,38 @@
       (list
         (tpl dst src "" "" p
              (if is-e
-               '("setp.nan.f32 $p_p0, $s, $s;setp.ge.f32 $p_p1, $s, 0f42B17218;setp.le.f32 $p_p2, $s, 0fC2D00000"
-                 "or.pred $p_p3, $p_p0, $p_p1;or.pred $p_p3, $p_p3, $p_p2;selp.f32 $p_f0, 0f00000000, $s, $p_p3"
-                 "mul.rn.f32 $p_f1, $p_f0, 0f3FB8AA3B;cvt.rni.f32.f32 $p_f1, $p_f1;cvt.rni.s32.f32 $p_r0, $p_f1"
-                 "fma.rn.f32 $p_f2, $p_f1, 0fBF317200, $p_f0;fma.rn.f32 $p_f2, $p_f1, 0fB5BFBE8E, $p_f2")
-               '("setp.nan.f32 $p_p0, $s, $s;setp.ge.f32 $p_p1, $s, 0f43000000;setp.le.f32 $p_p2, $s, 0fC3160000"
-                 "or.pred $p_p3, $p_p0, $p_p1;or.pred $p_p3, $p_p3, $p_p2;selp.f32 $p_f0, 0f00000000, $s, $p_p3"
-                 "cvt.rni.f32.f32 $p_f1, $p_f0;cvt.rni.s32.f32 $p_r0, $p_f1;sub.rn.f32 $p_f2, $p_f0, $p_f1")))
+               '("setp.nan.f32 $p_p0, $s, $s;setp.ge.f32 $p_p1, $s, 0f42B17218;setp.le.f32 $p_p2, $s, 0fC2D00000;or.pred $p_p3, $p_p0, $p_p1;or.pred $p_p3, $p_p3, $p_p2;selp.f32 $p_f0, 0f00000000, $s, $p_p3;mul.rn.f32 $p_f1, $p_f0, 0f3FB8AA3B;cvt.rni.f32.f32 $p_f1, $p_f1;cvt.rni.s32.f32 $p_r0, $p_f1;fma.rn.f32 $p_f2, $p_f1, 0fBF317200, $p_f0;fma.rn.f32 $p_f2, $p_f1, 0fB5BFBE8E, $p_f2")
+               '("setp.nan.f32 $p_p0, $s, $s;setp.ge.f32 $p_p1, $s, 0f43000000;setp.le.f32 $p_p2, $s, 0fC3160000;or.pred $p_p3, $p_p0, $p_p1;or.pred $p_p3, $p_p3, $p_p2;selp.f32 $p_f0, 0f00000000, $s, $p_p3;cvt.rni.f32.f32 $p_f1, $p_f0;cvt.rni.s32.f32 $p_r0, $p_f1;sub.rn.f32 $p_f2, $p_f0, $p_f1")))
         (emit-horner (cat p "_f3") (cat p "_f2")
                      (if is-e
                        '("0f3AB6BAC0" "0f3C0905B3" "0f3D2AAA5C" "0f3E2AAA6F" "0f3F000000" "0f3F800000" "0f3F800000")
                        '("0f39223684" "0f3AAF844B" "0f3C1D94F2" "0f3D6357B6" "0f3E75FDF0" "0f3F317218" "0f3F800000")))
         (emit-ldexp2 (cat p "_f0") (cat p "_f3") (cat p "_r0") p)
         (tpl dst src "" "" p
-             '("selp.f32 $p_f0, 0f00000000, $p_f0, $p_p2;selp.f32 $p_f0, 0f7F800000, $p_f0, $p_p1"
-               "selp.f32 $d, 0f7FC00000, $p_f0, $p_p0")))
+             '("selp.f32 $p_f0, 0f00000000, $p_f0, $p_p2;selp.f32 $p_f0, 0f7F800000, $p_f0, $p_p1;selp.f32 $d, 0f7FC00000, $p_f0, $p_p0")))
       nil))
 
   ;; Emits shared subnormal-normalized exponent/mantissa extraction for positive finite xc -> (d=$p_f1, e=$p_r2).
   (def- emit-log-prep ((xc str) (p str)) -> (list str)
     (tpl "" xc "" "" p
-         '("setp.lt.f32 $p_ps, $s, 0f00800000;mul.rn.f32 $p_f0, $s, 0f4B800000;selp.f32 $p_f0, $p_f0, $s, $p_ps"
-           "selp.s32 $p_r2, -151, -127, $p_ps;mov.b32 $p_r0, $p_f0;add.s32 $p_r1, $p_r0, 4913933"
-           "shr.u32 $p_r1, $p_r1, 23;add.s32 $p_r2, $p_r1, $p_r2;sub.s32 $p_r1, $p_r1, 127"
-           "shl.b32 $p_r1, $p_r1, 23;sub.s32 $p_r0, $p_r0, $p_r1;mov.b32 $p_f1, $p_r0"
-           "sub.rn.f32 $p_f1, $p_f1, 0f3F800000;cvt.rn.f32.s32 $p_f4, $p_r2")))
+         '("setp.lt.f32 $p_ps, $s, 0f00800000;mul.rn.f32 $p_f0, $s, 0f4B800000;selp.f32 $p_f0, $p_f0, $s, $p_ps;selp.s32 $p_r2, -151, -127, $p_ps;mov.b32 $p_r0, $p_f0;add.s32 $p_r1, $p_r0, 4913933;shr.u32 $p_r1, $p_r1, 23;add.s32 $p_r2, $p_r1, $p_r2;sub.s32 $p_r1, $p_r1, 127;shl.b32 $p_r1, $p_r1, 23;sub.s32 $p_r0, $p_r0, $p_r1;mov.b32 $p_f1, $p_r0;sub.rn.f32 $p_f1, $p_f1, 0f3F800000;cvt.rn.f32.s32 $p_f4, $p_r2")))
 
   ;; Emits <= 1 ULP IEEE log2f/logf PTX with subnormal normalization and Sterbenz-exact d=m-1 minimax.
   (def- emit-log-ieee ((is-ln bool) (dst str) (src str) (p str)) -> (list str)
     (flatten-lines
       (list
         (tpl dst src "" "" p
-             '("setp.ltu.f32 $p_p0, $s, 0f00000000;setp.eq.f32 $p_p1, $s, 0f00000000;setp.eq.f32 $p_p2, $s, 0f7F800000"
-               "or.pred $p_p3, $p_p0, $p_p1;or.pred $p_p3, $p_p3, $p_p2;selp.f32 $p_xc, 0f3F800000, $s, $p_p3"))
+             '("setp.ltu.f32 $p_p0, $s, 0f00000000;setp.eq.f32 $p_p1, $s, 0f00000000;setp.eq.f32 $p_p2, $s, 0f7F800000;or.pred $p_p3, $p_p0, $p_p1;or.pred $p_p3, $p_p3, $p_p2;selp.f32 $p_xc, 0f3F800000, $s, $p_p3"))
         (emit-log-prep (cat p "_xc") p)
         (emit-horner (cat p "_f2") (cat p "_f1")
                      '("0f3DBCF664" "0fBE12F7BB" "0f3E174BCC" "0fBE299858"
                        "0f3E4C89D9" "0fBE8002B3" "0f3EAAAB12" "0fBEFFFFFE"))
         (tpl dst src "" "" p
              (if is-ln
-               '("mul.rn.f32 $p_f3, $p_f1, $p_f1;fma.rn.f32 $p_f2, $p_f3, $p_f2, $p_f1"
-                 "fma.rn.f32 $p_f2, $p_f4, 0f35BFBE8E, $p_f2;fma.rn.f32 $p_f0, $p_f4, 0f3F317200, $p_f2")
-               '("mul.rn.f32 $p_f3, $p_f1, $p_f1;mul.rn.f32 $p_f2, $p_f3, $p_f2;mul.rn.f32 $p_f3, $p_f1, 0f32A57060"
-                 "fma.rn.f32 $p_f2, $p_f2, 0f3FB8AA3B, $p_f3;fma.rn.f32 $p_f2, $p_f1, 0f3FB8AA3B, $p_f2"
-                 "add.rn.f32 $p_f0, $p_f4, $p_f2")))
+               '("mul.rn.f32 $p_f3, $p_f1, $p_f1;fma.rn.f32 $p_f2, $p_f3, $p_f2, $p_f1;fma.rn.f32 $p_f2, $p_f4, 0f35BFBE8E, $p_f2;fma.rn.f32 $p_f0, $p_f4, 0f3F317200, $p_f2")
+               '("mul.rn.f32 $p_f3, $p_f1, $p_f1;mul.rn.f32 $p_f2, $p_f3, $p_f2;mul.rn.f32 $p_f3, $p_f1, 0f32A57060;fma.rn.f32 $p_f2, $p_f2, 0f3FB8AA3B, $p_f3;fma.rn.f32 $p_f2, $p_f1, 0f3FB8AA3B, $p_f2;add.rn.f32 $p_f0, $p_f4, $p_f2")))
         (tpl dst src "" "" p
-             '("selp.f32 $p_f0, 0f7F800000, $p_f0, $p_p2;selp.f32 $p_f0, 0fFF800000, $p_f0, $p_p1"
-               "selp.f32 $d, 0f7FC00000, $p_f0, $p_p0")))
+             '("selp.f32 $p_f0, 0f7F800000, $p_f0, $p_p2;selp.f32 $p_f0, 0fFF800000, $p_f0, $p_p1;selp.f32 $d, 0f7FC00000, $p_f0, $p_p0")))
       nil))
 
   ;; Emits exact 96-bit Payne-Hanek range reduction for finite |x| >= 2048.0 -> (q=$p_r0 in 0..3, r=$p_d0 in [-pi/4,pi/4]).
@@ -418,30 +401,12 @@
       (list
         (list (cat "$L_" lp "_ph:"))
         (tpl "" src "" "" p
-             '("shr.u32 $p_r1, $p_r2, 23;sub.u32 $p_r1, $p_r1, 120;shr.u32 $p_r3, $p_r1, 5;and.b32 $p_r4, $p_r1, 31"
-               "and.b32 $p_r5, $p_r2, 8388607;or.b32 $p_r5, $p_r5, 8388608"
-               "setp.eq.u32 $p_q1, $p_r3, 1;setp.eq.u32 $p_q2, $p_r3, 2;setp.eq.u32 $p_q3, $p_r3, 3;setp.eq.u32 $p_q4, $p_r3, 4"
-               "selp.u32 $p_r6, 0xA2F9836E, 0x00000000, $p_q1;selp.u32 $p_r6, 0x4E441529, $p_r6, $p_q2"
-               "selp.u32 $p_r6, 0xFC2757D1, $p_r6, $p_q3;selp.u32 $p_r6, 0xF534DDC0, $p_r6, $p_q4"
-               "selp.u32 $p_r7, 0x4E441529, 0xA2F9836E, $p_q1;selp.u32 $p_r7, 0xFC2757D1, $p_r7, $p_q2"
-               "selp.u32 $p_r7, 0xF534DDC0, $p_r7, $p_q3;selp.u32 $p_r7, 0xDB629599, $p_r7, $p_q4"
-               "selp.u32 $p_r8, 0xFC2757D1, 0x4E441529, $p_q1;selp.u32 $p_r8, 0xF534DDC0, $p_r8, $p_q2"
-               "selp.u32 $p_r8, 0xDB629599, $p_r8, $p_q3;selp.u32 $p_r8, 0x3C439041, $p_r8, $p_q4"
-               "selp.u32 $p_r9, 0xF534DDC0, 0xFC2757D1, $p_q1;selp.u32 $p_r9, 0xDB629599, $p_r9, $p_q2"
-               "selp.u32 $p_r9, 0x3C439041, $p_r9, $p_q3;selp.u32 $p_r9, 0xFE5163AB, $p_r9, $p_q4"
-               "cvt.u64.u32 $p_u0, $p_r6;cvt.u64.u32 $p_u1, $p_r7;cvt.u64.u32 $p_u2, $p_r8;cvt.u64.u32 $p_u3, $p_r9"
-               "cvt.u64.u32 $p_u5, $p_r5;shl.b64 $p_u4, $p_u0, 32;or.b64 $p_u4, $p_u4, $p_u1;shl.b64 $p_u4, $p_u4, $p_r4"
-               "shr.u64 $p_u4, $p_u4, 32;mul.lo.u64 $p_u0, $p_u5, $p_u4;shl.b64 $p_u4, $p_u1, 32;or.b64 $p_u4, $p_u4, $p_u2"
-               "shl.b64 $p_u4, $p_u4, $p_r4;shr.u64 $p_u4, $p_u4, 32;mul.lo.u64 $p_u1, $p_u5, $p_u4;shl.b64 $p_u4, $p_u2, 32"
-               "or.b64 $p_u4, $p_u4, $p_u3;shl.b64 $p_u4, $p_u4, $p_r4;shr.u64 $p_u4, $p_u4, 32;mul.lo.u64 $p_u2, $p_u5, $p_u4"
-               "shr.u64 $p_u4, $p_u2, 32;add.u64 $p_u1, $p_u1, $p_u4;shr.u64 $p_u4, $p_u1, 32;add.u64 $p_u0, $p_u0, $p_u4"
-               "shr.u64 $p_u3, $p_u0, 30;cvt.u32.u64 $p_r0, $p_u3;and.b32 $p_r0, $p_r0, 3;and.b64 $p_u3, $p_u0, 0x3FFFFFFF"
-               "shl.b64 $p_u3, $p_u3, 34;and.b64 $p_u4, $p_u1, 0xFFFFFFFF;shl.b64 $p_u4, $p_u4, 2;or.b64 $p_u3, $p_u3, $p_u4"
-               "and.b64 $p_u4, $p_u2, 0xFFFFFFFF;shr.u64 $p_u4, $p_u4, 30;or.b64 $p_u3, $p_u3, $p_u4;shr.u64 $p_u4, $p_u3, 63"
-               "cvt.u32.u64 $p_r1, $p_u4;add.u32 $p_r0, $p_r0, $p_r1;and.b32 $p_r0, $p_r0, 3;mov.b64 $p_s0, $p_u3"
-               "cvt.rn.f64.s64 $p_d0, $p_s0;mul.rn.f64 $p_d0, $p_d0, 0d3BF921FB54442D18;mov.b32 $p_r1, $s"
-               "shr.u32 $p_r1, $p_r1, 31;setp.ne.u32 $p_q1, $p_r1, 0;sub.u32 $p_r1, 4, $p_r0;and.b32 $p_r1, $p_r1, 3"
-               "selp.u32 $p_r0, $p_r1, $p_r0, $p_q1;neg.f64 $p_d1, $p_d0;selp.f64 $p_d0, $p_d1, $p_d0, $p_q1")))
+             '("shr.u32 $p_r1, $p_r2, 23;sub.u32 $p_r1, $p_r1, 120;shr.u32 $p_r3, $p_r1, 5;and.b32 $p_r4, $p_r1, 31;and.b32 $p_r5, $p_r2, 8388607;or.b32 $p_r5, $p_r5, 8388608;setp.eq.u32 $p_q1, $p_r3, 1;setp.eq.u32 $p_q2, $p_r3, 2;setp.eq.u32 $p_q3, $p_r3, 3;setp.eq.u32 $p_q4, $p_r3, 4;selp.u32 $p_r6, 0xA2F9836E, 0x00000000, $p_q1;selp.u32 $p_r6, 0x4E441529, $p_r6, $p_q2;selp.u32 $p_r6, 0xFC2757D1, $p_r6, $p_q3;selp.u32 $p_r6, 0xF534DDC0, $p_r6, $p_q4"
+               "selp.u32 $p_r7, 0x4E441529, 0xA2F9836E, $p_q1;selp.u32 $p_r7, 0xFC2757D1, $p_r7, $p_q2;selp.u32 $p_r7, 0xF534DDC0, $p_r7, $p_q3;selp.u32 $p_r7, 0xDB629599, $p_r7, $p_q4;selp.u32 $p_r8, 0xFC2757D1, 0x4E441529, $p_q1;selp.u32 $p_r8, 0xF534DDC0, $p_r8, $p_q2;selp.u32 $p_r8, 0xDB629599, $p_r8, $p_q3;selp.u32 $p_r8, 0x3C439041, $p_r8, $p_q4;selp.u32 $p_r9, 0xF534DDC0, 0xFC2757D1, $p_q1;selp.u32 $p_r9, 0xDB629599, $p_r9, $p_q2"
+               "selp.u32 $p_r9, 0x3C439041, $p_r9, $p_q3;selp.u32 $p_r9, 0xFE5163AB, $p_r9, $p_q4;cvt.u64.u32 $p_u0, $p_r6;cvt.u64.u32 $p_u1, $p_r7;cvt.u64.u32 $p_u2, $p_r8;cvt.u64.u32 $p_u3, $p_r9;cvt.u64.u32 $p_u5, $p_r5;shl.b64 $p_u4, $p_u0, 32;or.b64 $p_u4, $p_u4, $p_u1;shl.b64 $p_u4, $p_u4, $p_r4;shr.u64 $p_u4, $p_u4, 32;mul.lo.u64 $p_u0, $p_u5, $p_u4;shl.b64 $p_u4, $p_u1, 32;or.b64 $p_u4, $p_u4, $p_u2"
+               "shl.b64 $p_u4, $p_u4, $p_r4;shr.u64 $p_u4, $p_u4, 32;mul.lo.u64 $p_u1, $p_u5, $p_u4;shl.b64 $p_u4, $p_u2, 32;or.b64 $p_u4, $p_u4, $p_u3;shl.b64 $p_u4, $p_u4, $p_r4;shr.u64 $p_u4, $p_u4, 32;mul.lo.u64 $p_u2, $p_u5, $p_u4;shr.u64 $p_u4, $p_u2, 32;add.u64 $p_u1, $p_u1, $p_u4;shr.u64 $p_u4, $p_u1, 32;add.u64 $p_u0, $p_u0, $p_u4;shr.u64 $p_u3, $p_u0, 30;cvt.u32.u64 $p_r0, $p_u3;and.b32 $p_r0, $p_r0, 3;and.b64 $p_u3, $p_u0, 0x3FFFFFFF"
+               "shl.b64 $p_u3, $p_u3, 34;and.b64 $p_u4, $p_u1, 0xFFFFFFFF;shl.b64 $p_u4, $p_u4, 2;or.b64 $p_u3, $p_u3, $p_u4;and.b64 $p_u4, $p_u2, 0xFFFFFFFF;shr.u64 $p_u4, $p_u4, 30;or.b64 $p_u3, $p_u3, $p_u4;shr.u64 $p_u4, $p_u3, 63;cvt.u32.u64 $p_r1, $p_u4;add.u32 $p_r0, $p_r0, $p_r1;and.b32 $p_r0, $p_r0, 3;mov.b64 $p_s0, $p_u3;cvt.rn.f64.s64 $p_d0, $p_s0;mul.rn.f64 $p_d0, $p_d0, 0d3BF921FB54442D18;mov.b32 $p_r1, $s"
+               "shr.u32 $p_r1, $p_r1, 31;setp.ne.u32 $p_q1, $p_r1, 0;sub.u32 $p_r1, 4, $p_r0;and.b32 $p_r1, $p_r1, 3;selp.u32 $p_r0, $p_r1, $p_r0, $p_q1;neg.f64 $p_d1, $p_d0;selp.f64 $p_d0, $p_d1, $p_d0, $p_q1")))
       nil))
 
   ;; Emits <= 1 ULP IEEE sinf/cosf/sincosf PTX across all finite binary32 (f64 Cody-Waite |x|<2048 + Payne-Hanek |x|>=2048).
@@ -450,15 +415,10 @@
       (flatten-lines
         (list
           (tpl "" src "" "" p
-               '("mov.b32 $p_r0, $s;and.b32 $p_r0, $p_r0, 2147483647;setp.ge.u32 $p_p0, $p_r0, 2139095040"
-                 "setp.eq.u32 $p_p1, $p_r0, 0;selp.f32 $p_f0, 0f00000000, $s, $p_p0"
-                 "selp.u32 $p_r2, 0, $p_r0, $p_p0;setp.ge.u32 $p_p4, $p_r2, 1157627904"))
+               '("mov.b32 $p_r0, $s;and.b32 $p_r0, $p_r0, 2147483647;setp.ge.u32 $p_p0, $p_r0, 2139095040;setp.eq.u32 $p_p1, $p_r0, 0;selp.f32 $p_f0, 0f00000000, $s, $p_p0;selp.u32 $p_r2, 0, $p_r0, $p_p0;setp.ge.u32 $p_p4, $p_r2, 1157627904"))
           (list (cat "@" p "_p4 bra $L_" lp "_ph;"))
           (tpl "" src "" "" p
-               '("mul.rn.f32 $p_f1, $p_f0, 0f3F22F983;cvt.rni.f32.f32 $p_f1, $p_f1;cvt.rni.s32.f32 $p_i0, $p_f1"
-                 "cvt.f64.f32 $p_d0, $p_f0;cvt.rn.f64.s32 $p_d1, $p_i0"
-                 "fma.rn.f64 $p_d0, $p_d1, 0dBFF921FB54442D18, $p_d0"
-                 "fma.rn.f64 $p_d0, $p_d1, 0dBC91A62633145C07, $p_d0;and.b32 $p_r0, $p_i0, 3"))
+               '("mul.rn.f32 $p_f1, $p_f0, 0f3F22F983;cvt.rni.f32.f32 $p_f1, $p_f1;cvt.rni.s32.f32 $p_i0, $p_f1;cvt.f64.f32 $p_d0, $p_f0;cvt.rn.f64.s32 $p_d1, $p_i0;fma.rn.f64 $p_d0, $p_d1, 0dBFF921FB54442D18, $p_d0;fma.rn.f64 $p_d0, $p_d1, 0dBC91A62633145C07, $p_d0;and.b32 $p_r0, $p_i0, 3"))
           (list (cat "bra $L_" lp "_done;"))
           (emit-sincos-ph-ptx src p lp)
           (list (cat "$L_" lp "_done:"))
@@ -475,15 +435,11 @@
                '("cvt.rn.f32.f64 $p_f5, $p_d3;and.b32 $p_r1, $p_r0, 1;setp.ne.u32 $p_p2, $p_r1, 0"))
           (if want-sin
             (tpl dsin src "" "" p
-                 '("and.b32 $p_r1, $p_r0, 2;setp.ne.u32 $p_p3, $p_r1, 0;selp.f32 $p_f0, $p_f5, $p_f4, $p_p2"
-                   "neg.f32 $p_f1, $p_f0;selp.f32 $p_f0, $p_f1, $p_f0, $p_p3;selp.f32 $p_f0, $s, $p_f0, $p_p1"
-                   "selp.f32 $d, 0f7FC00000, $p_f0, $p_p0"))
+                 '("and.b32 $p_r1, $p_r0, 2;setp.ne.u32 $p_p3, $p_r1, 0;selp.f32 $p_f0, $p_f5, $p_f4, $p_p2;neg.f32 $p_f1, $p_f0;selp.f32 $p_f0, $p_f1, $p_f0, $p_p3;selp.f32 $p_f0, $s, $p_f0, $p_p1;selp.f32 $d, 0f7FC00000, $p_f0, $p_p0"))
             nil)
           (if want-cos
             (tpl dcos src "" "" p
-                 '("add.u32 $p_r1, $p_r0, 1;and.b32 $p_r1, $p_r1, 2;setp.ne.u32 $p_p3, $p_r1, 0"
-                   "selp.f32 $p_f0, $p_f4, $p_f5, $p_p2;neg.f32 $p_f1, $p_f0;selp.f32 $p_f0, $p_f1, $p_f0, $p_p3"
-                   "selp.f32 $p_f0, 0f3F800000, $p_f0, $p_p1;selp.f32 $d, 0f7FC00000, $p_f0, $p_p0"))
+                 '("add.u32 $p_r1, $p_r0, 1;and.b32 $p_r1, $p_r1, 2;setp.ne.u32 $p_p3, $p_r1, 0;selp.f32 $p_f0, $p_f4, $p_f5, $p_p2;neg.f32 $p_f1, $p_f0;selp.f32 $p_f0, $p_f1, $p_f0, $p_p3;selp.f32 $p_f0, 0f3F800000, $p_f0, $p_p1;selp.f32 $d, 0f7FC00000, $p_f0, $p_p0"))
             nil))
         nil)))
 
@@ -492,17 +448,13 @@
     (flatten-lines
       (list
         (tpl dst src "" "" p
-             '("setp.nan.f32 $p_q0, $s, $s;abs.f32 $p_fa, $s;selp.f32 $p_fa, 0f00000000, $p_fa, $p_q0"
-               "setp.ge.f32 $p_q1, $p_fa, 0f41102CB4;setp.lt.f32 $p_q2, $p_fa, 0f3F000000;mul.rn.f32 $p_fb, $p_fa, $p_fa"))
+             '("setp.nan.f32 $p_q0, $s, $s;abs.f32 $p_fa, $s;selp.f32 $p_fa, 0f00000000, $p_fa, $p_q0;setp.ge.f32 $p_q1, $p_fa, 0f41102CB4;setp.lt.f32 $p_q2, $p_fa, 0f3F000000;mul.rn.f32 $p_fb, $p_fa, $p_fa"))
         (emit-horner (cat p "_fc") (cat p "_fb") '("0fBBE3C5A6" "0f3CAFEBCD" "0fBD5CEA02" "0f3E088842" "0fBEAAAAAA"))
         (tpl dst src "" "" p
-             '("mul.rn.f32 $p_fc, $p_fc, $p_fb;fma.rn.f32 $p_fc, $p_fc, $p_fa, $p_fa;or.pred $p_q3, $p_q1, $p_q2"
-               "selp.f32 $p_fd, 0f3F000000, $p_fa, $p_q3;mul.rn.f32 $p_fd, $p_fd, 0fC0000000"))
+             '("mul.rn.f32 $p_fc, $p_fc, $p_fb;fma.rn.f32 $p_fc, $p_fc, $p_fa, $p_fa;or.pred $p_q3, $p_q1, $p_q2;selp.f32 $p_fd, 0f3F000000, $p_fa, $p_q3;mul.rn.f32 $p_fd, $p_fd, 0fC0000000"))
         (emit-exp-ieee t (cat p "_fe") (cat p "_fd") (cat p "_e"))
         (tpl dst src "" "" p
-             '("sub.rn.f32 $p_fb, 0f3F800000, $p_fe;add.rn.f32 $p_fd, 0f3F800000, $p_fe;div.rn.f32 $p_fb, $p_fb, $p_fd"
-               "selp.f32 $p_fb, $p_fc, $p_fb, $p_q2;selp.f32 $p_fb, 0f3F800000, $p_fb, $p_q1"
-               "copysign.f32 $p_fb, $s, $p_fb;selp.f32 $d, 0f7FC00000, $p_fb, $p_q0")))
+             '("sub.rn.f32 $p_fb, 0f3F800000, $p_fe;add.rn.f32 $p_fd, 0f3F800000, $p_fe;div.rn.f32 $p_fb, $p_fb, $p_fd;selp.f32 $p_fb, $p_fc, $p_fb, $p_q2;selp.f32 $p_fb, 0f3F800000, $p_fb, $p_q1;copysign.f32 $p_fb, $s, $p_fb;selp.f32 $d, 0f7FC00000, $p_fb, $p_q0")))
       nil))
 
   ;; Emits <= 1 ULP IEEE erff PTX: NaN/sat guards + odd minimax on |x|<=1 + 1-exp(-x^2)*Q(1/(|x|+1)) on (1,4).
@@ -510,21 +462,17 @@
     (flatten-lines
       (list
         (tpl dst src "" "" p
-             '("setp.nan.f32 $p_q0, $s, $s;abs.f32 $p_fa, $s;selp.f32 $p_fa, 0f00000000, $p_fa, $p_q0"
-               "setp.ge.f32 $p_q1, $p_fa, 0f40800000;setp.le.f32 $p_q2, $p_fa, 0f3F800000;mul.rn.f32 $p_fb, $p_fa, $p_fa"))
+             '("setp.nan.f32 $p_q0, $s, $s;abs.f32 $p_fa, $s;selp.f32 $p_fa, 0f00000000, $p_fa, $p_q0;setp.ge.f32 $p_q1, $p_fa, 0f40800000;setp.le.f32 $p_q2, $p_fa, 0f3F800000;mul.rn.f32 $p_fb, $p_fa, $p_fa"))
         (emit-horner (cat p "_fc") (cat p "_fb")
                      '("0f38B00730" "0fBA560D8A" "0f3BAA8DBB" "0fBCDC0D4C" "0f3DE71760" "0fBEC093A3"))
         (tpl dst src "" "" p
-             '("fma.rn.f32 $p_fc, $p_fc, $p_fb, 0fB37BD649;mul.rn.f32 $p_fc, $p_fa, $p_fc"
-               "fma.rn.f32 $p_fc, $p_fa, 0f3F906EBB, $p_fc;or.pred $p_q3, $p_q1, $p_q2"
-               "selp.f32 $p_fd, 0f3F800000, $p_fa, $p_q3;add.rn.f32 $p_fb, $p_fd, 0f3F800000;div.rn.f32 $p_fb, 0f3F800000, $p_fb"))
+             '("fma.rn.f32 $p_fc, $p_fc, $p_fb, 0fB37BD649;mul.rn.f32 $p_fc, $p_fa, $p_fc;fma.rn.f32 $p_fc, $p_fa, 0f3F906EBB, $p_fc;or.pred $p_q3, $p_q1, $p_q2;selp.f32 $p_fd, 0f3F800000, $p_fa, $p_q3;add.rn.f32 $p_fb, $p_fd, 0f3F800000;div.rn.f32 $p_fb, 0f3F800000, $p_fb"))
         (emit-horner (cat p "_fe") (cat p "_fb")
                      '("0f3F0A52FA" "0fBF96354E" "0f3F11F6D1" "0f3F03BBBB" "0f3F118C92" "0fB91E0B32"))
         (tpl dst src "" "" p '("mul.rn.f32 $p_fd, $p_fd, $p_fd;neg.f32 $p_fd, $p_fd"))
         (emit-exp-ieee t (cat p "_fb") (cat p "_fd") (cat p "_e"))
         (tpl dst src "" "" p
-             '("neg.f32 $p_fe, $p_fe;fma.rn.f32 $p_fb, $p_fe, $p_fb, 0f3F800000;selp.f32 $p_fb, $p_fc, $p_fb, $p_q2"
-               "selp.f32 $p_fb, 0f3F800000, $p_fb, $p_q1;copysign.f32 $p_fb, $s, $p_fb;selp.f32 $d, 0f7FC00000, $p_fb, $p_q0")))
+             '("neg.f32 $p_fe, $p_fe;fma.rn.f32 $p_fb, $p_fe, $p_fb, 0f3F800000;selp.f32 $p_fb, $p_fc, $p_fb, $p_q2;selp.f32 $p_fb, 0f3F800000, $p_fb, $p_q1;copysign.f32 $p_fb, $s, $p_fb;selp.f32 $d, 0f7FC00000, $p_fb, $p_q0")))
       nil))
 
   ;; Emits fast erff PTX using Abramowitz-Stegun approximation with rcp/ex2.approx.ftz.
@@ -535,9 +483,7 @@
              '("abs.f32 $p_f0, $s;fma.rn.f32 $p_f1, $p_f0, 0f3EA7BA05, 0f3F800000;rcp.approx.ftz.f32 $p_f1, $p_f1"))
         (emit-horner (cat p "_f3") (cat p "_f1") '("0f3F87DC22" "0fBFBA00E3" "0f3FB5F0E3" "0fBE91A98E" "0f3E827906"))
         (tpl dst src "" "" p
-             '("mul.rn.f32 $p_f3, $p_f3, $p_f1;mul.rn.f32 $p_f2, $p_f0, $p_f0;mul.rn.f32 $p_f2, $p_f2, 0fBFB8AA3B"
-               "ex2.approx.ftz.f32 $p_f2, $p_f2;neg.f32 $p_f3, $p_f3;fma.rn.f32 $p_f2, $p_f3, $p_f2, 0f3F800000"
-               "copysign.f32 $d, $s, $p_f2")))
+             '("mul.rn.f32 $p_f3, $p_f3, $p_f1;mul.rn.f32 $p_f2, $p_f0, $p_f0;mul.rn.f32 $p_f2, $p_f2, 0fBFB8AA3B;ex2.approx.ftz.f32 $p_f2, $p_f2;neg.f32 $p_f3, $p_f3;fma.rn.f32 $p_f2, $p_f3, $p_f2, 0f3F800000;copysign.f32 $d, $s, $p_f2")))
       nil))
 
   ;; Emits <= 1 ULP IEEE powf(a, b) PTX using exact f64 log2(|a|), y*log2(|a|) (zero overflow NaN), and 2^p.
@@ -546,44 +492,24 @@
       (flatten-lines
         (list
           (tpl dst "" a b p
-               '("setp.eq.f32 $p_py0, $b, 0f00000000;setp.eq.f32 $p_px1, $a, 0f3F800000;setp.nan.f32 $p_pnan, $a, $b"
-                 "setp.lt.f32 $p_pxn, $a, 0f00000000;abs.f32 $p_ax, $a;abs.f32 $p_ay, $b;setp.eq.f32 $p_pyi, $p_ay, 0f7F800000"
-                 "cvt.rzi.f32.f32 $p_ty, $b;setp.eq.f32 $p_pint, $b, $p_ty;not.pred $p_pt, $p_pyi;and.pred $p_pint, $p_pint, $p_pt"
-                 "setp.lt.f32 $p_podd, $p_ay, 0f4B800000;and.pred $p_podd, $p_podd, $p_pint;selp.f32 $p_ty, $b, 0f00000000, $p_podd"
-                 "cvt.rni.s32.f32 $p_sr0, $p_ty;and.b32 $p_sr0, $p_sr0, 1;setp.ne.s32 $p_pt, $p_sr0, 0;and.pred $p_podd, $p_podd, $p_pt"
-                 "setp.eq.f32 $p_px0, $p_ax, 0f00000000;setp.eq.f32 $p_pxi, $p_ax, 0f7F800000;not.pred $p_pt, $p_pint"
-                 "and.pred $p_pnni, $p_pxn, $p_pt;not.pred $p_pt, $p_pxi;and.pred $p_pnni, $p_pnni, $p_pt;not.pred $p_pt, $p_pyi"
-                 "and.pred $p_pnni, $p_pnni, $p_pt;or.pred $p_pt, $p_py0, $p_px1;or.pred $p_pt, $p_pt, $p_pnan"
-                 "or.pred $p_pt, $p_pt, $p_px0;or.pred $p_pt, $p_pt, $p_pxi;or.pred $p_pt, $p_pt, $p_pyi;or.pred $p_pt, $p_pt, $p_pnni"
-                 "selp.f32 $p_xc, 0f3F800000, $p_ax, $p_pt;selp.f32 $p_yc, 0f00000000, $b, $p_pt"))
+               '("setp.eq.f32 $p_py0, $b, 0f00000000;setp.eq.f32 $p_px1, $a, 0f3F800000;setp.nan.f32 $p_pnan, $a, $b;setp.lt.f32 $p_pxn, $a, 0f00000000;abs.f32 $p_ax, $a;abs.f32 $p_ay, $b;setp.eq.f32 $p_pyi, $p_ay, 0f7F800000;cvt.rzi.f32.f32 $p_ty, $b;setp.eq.f32 $p_pint, $b, $p_ty;not.pred $p_pt, $p_pyi;and.pred $p_pint, $p_pint, $p_pt;setp.lt.f32 $p_podd, $p_ay, 0f4B800000;and.pred $p_podd, $p_podd, $p_pint;selp.f32 $p_ty, $b, 0f00000000, $p_podd"
+                 "cvt.rni.s32.f32 $p_sr0, $p_ty;and.b32 $p_sr0, $p_sr0, 1;setp.ne.s32 $p_pt, $p_sr0, 0;and.pred $p_podd, $p_podd, $p_pt;setp.eq.f32 $p_px0, $p_ax, 0f00000000;setp.eq.f32 $p_pxi, $p_ax, 0f7F800000;not.pred $p_pt, $p_pint;and.pred $p_pnni, $p_pxn, $p_pt;not.pred $p_pt, $p_pxi;and.pred $p_pnni, $p_pnni, $p_pt;not.pred $p_pt, $p_pyi;and.pred $p_pnni, $p_pnni, $p_pt;or.pred $p_pt, $p_py0, $p_px1;or.pred $p_pt, $p_pt, $p_pnan"
+                 "or.pred $p_pt, $p_pt, $p_px0;or.pred $p_pt, $p_pt, $p_pxi;or.pred $p_pt, $p_pt, $p_pyi;or.pred $p_pt, $p_pt, $p_pnni;selp.f32 $p_xc, 0f3F800000, $p_ax, $p_pt;selp.f32 $p_yc, 0f00000000, $b, $p_pt"))
           (emit-log-prep (cat p "_xc") lp)
           (tpl "" "" "" "" p
-               '("cvt.f64.f32 $p_d0, $p_l_f1;add.rn.f64 $p_d1, $p_d0, 0d4000000000000000"
-                 "div.rn.f64 $p_d0, $p_d0, $p_d1;mul.rn.f64 $p_d1, $p_d0, $p_d0"))
+               '("cvt.f64.f32 $p_d0, $p_l_f1;add.rn.f64 $p_d1, $p_d0, 0d4000000000000000;div.rn.f64 $p_d0, $p_d0, $p_d1;mul.rn.f64 $p_d1, $p_d0, $p_d0"))
           (emit-horner-f64 (cat p "_d2") (cat p "_d1")
                            '("0d3FCF17DFD13AE0EF" "0d3FD0BB80A92C80CC" "0d3FD484FA9965BC9C" "0d3FDA61756810B0F8"
                              "0d3FE2776C516A083C" "0d3FEEC709DC39CA40" "0d40071547652B82FF"))
           (tpl "" "" "" "" p
-               '("mul.rn.f64 $p_d2, $p_d0, $p_d2;cvt.rn.f64.s32 $p_d0, $p_l_r2;add.rn.f64 $p_d0, $p_d0, $p_d2"
-                 "cvt.f64.f32 $p_d1, $p_yc;mul.rn.f64 $p_d0, $p_d1, $p_d0"
-                 "setp.ge.f64 $p_po, $p_d0, 0d4060000000000000;setp.le.f64 $p_pu2, $p_d0, 0dC062C00000000000"
-                 "or.pred $p_pc, $p_po, $p_pu2;selp.f64 $p_d0, 0d0000000000000000, $p_d0, $p_pc"
-                 "cvt.rni.f64.f64 $p_d1, $p_d0;cvt.rni.s32.f64 $p_rk, $p_d1;sub.rn.f64 $p_d0, $p_d0, $p_d1"))
+               '("mul.rn.f64 $p_d2, $p_d0, $p_d2;cvt.rn.f64.s32 $p_d0, $p_l_r2;add.rn.f64 $p_d0, $p_d0, $p_d2;cvt.f64.f32 $p_d1, $p_yc;mul.rn.f64 $p_d0, $p_d1, $p_d0;setp.ge.f64 $p_po, $p_d0, 0d4060000000000000;setp.le.f64 $p_pu2, $p_d0, 0dC062C00000000000;or.pred $p_pc, $p_po, $p_pu2;selp.f64 $p_d0, 0d0000000000000000, $p_d0, $p_pc;cvt.rni.f64.f64 $p_d1, $p_d0;cvt.rni.s32.f64 $p_rk, $p_d1;sub.rn.f64 $p_d0, $p_d0, $p_d1"))
           (emit-horner-f64 (cat p "_d2") (cat p "_d0")
                            '("0d3E3E5E9F548E5726" "0d3E7B6571DE2F2351" "0d3EB62BFE46117445" "0d3EEFFCB76789860F"
                              "0d3F24309130378460" "0d3F55D87FE908F88A" "0d3F83B2AB6FBA385F" "0d3FAC6B08D7044119"
                              "0d3FCEBFBDFF82C590" "0d3FE62E42FEFA39F7" "0d3FF0000000000000"))
           (tpl dst "" a b p
-               '("add.s32 $p_rk, $p_rk, 1023;cvt.s64.s32 $p_sk, $p_rk;shl.b64 $p_sk, $p_sk, 52;mov.b64 $p_d1, $p_sk"
-                 "mul.rn.f64 $p_d2, $p_d2, $p_d1;cvt.rn.f32.f64 $p_res, $p_d2"
-                 "selp.f32 $p_res, 0f00000000, $p_res, $p_pu2;selp.f32 $p_res, 0f7F800000, $p_res, $p_po"
-                 "setp.lt.f32 $p_pt, $b, 0f00000000;selp.f32 $p_ef0, 0f7F800000, 0f00000000, $p_pt"
-                 "selp.f32 $p_res, $p_ef0, $p_res, $p_px0;selp.f32 $p_ef0, 0f00000000, 0f7F800000, $p_pt"
-                 "selp.f32 $p_res, $p_ef0, $p_res, $p_pxi;setp.gt.f32 $p_pu, $p_ax, 0f3F800000;xor.pred $p_pu, $p_pu, $p_pt"
-                 "selp.f32 $p_ef0, 0f7F800000, 0f00000000, $p_pu;setp.eq.f32 $p_pu, $p_ax, 0f3F800000"
-                 "selp.f32 $p_ef0, 0f3F800000, $p_ef0, $p_pu;selp.f32 $p_res, $p_ef0, $p_res, $p_pyi;mov.b32 $p_ur0, $a"
-                 "shr.u32 $p_ur0, $p_ur0, 31;setp.ne.u32 $p_pt, $p_ur0, 0;and.pred $p_pt, $p_pt, $p_podd"
-                 "neg.f32 $p_ef0, $p_res;selp.f32 $p_res, $p_ef0, $p_res, $p_pt;or.pred $p_pt, $p_pnni, $p_pnan"
+               '("add.s32 $p_rk, $p_rk, 1023;cvt.s64.s32 $p_sk, $p_rk;shl.b64 $p_sk, $p_sk, 52;mov.b64 $p_d1, $p_sk;mul.rn.f64 $p_d2, $p_d2, $p_d1;cvt.rn.f32.f64 $p_res, $p_d2;selp.f32 $p_res, 0f00000000, $p_res, $p_pu2;selp.f32 $p_res, 0f7F800000, $p_res, $p_po;setp.lt.f32 $p_pt, $b, 0f00000000;selp.f32 $p_ef0, 0f7F800000, 0f00000000, $p_pt;selp.f32 $p_res, $p_ef0, $p_res, $p_px0;selp.f32 $p_ef0, 0f00000000, 0f7F800000, $p_pt"
+                 "selp.f32 $p_res, $p_ef0, $p_res, $p_pxi;setp.gt.f32 $p_pu, $p_ax, 0f3F800000;xor.pred $p_pu, $p_pu, $p_pt;selp.f32 $p_ef0, 0f7F800000, 0f00000000, $p_pu;setp.eq.f32 $p_pu, $p_ax, 0f3F800000;selp.f32 $p_ef0, 0f3F800000, $p_ef0, $p_pu;selp.f32 $p_res, $p_ef0, $p_res, $p_pyi;mov.b32 $p_ur0, $a;shr.u32 $p_ur0, $p_ur0, 31;setp.ne.u32 $p_pt, $p_ur0, 0;and.pred $p_pt, $p_pt, $p_podd;neg.f32 $p_ef0, $p_res;selp.f32 $p_res, $p_ef0, $p_res, $p_pt;or.pred $p_pt, $p_pnni, $p_pnan"
                  "selp.f32 $p_res, 0f7FC00000, $p_res, $p_pt;or.pred $p_pt, $p_py0, $p_px1;selp.f32 $d, 0f3F800000, $p_res, $p_pt")))
         nil)))
 
