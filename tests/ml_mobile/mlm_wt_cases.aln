@@ -224,6 +224,8 @@
            (dup-pair (patch (patch (patch sec (fx+ m-off 16) 97) (fx+ m-off 20) 98) (fx+ m-off 24) 256)))
       (list (model "small F1 valid" 0 1 261 2 6 sec 1024)
             (tokenize "F1 256-byte whole-word" 0 q256 0 4 0)
+            (tokenize "F1 adj specials cap=1" 1 "<x><y>" 1 1 0)
+            (tokenize "F1 adj specials cap=2" 0 "<x><y>" 1 2 0)
             (model "dup merge pair" 2 1 261 2 6 dup-pair 1024)
             (model "merge rank == merges" 2 1 261 2 6 (patch sec (fx+ m-off 28) 2) 1024)
             (model "merge len mismatch" 2 1 261 2 6 (patch sec (fx+ m-off 8) 257) 1024)
