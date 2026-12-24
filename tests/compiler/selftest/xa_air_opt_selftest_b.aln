@@ -2930,7 +2930,7 @@
              (fx< (string-find twc10 "lv-avx2" 0) 0)
              (fx< (string-find twc10 "(v f32 8)" 0) 0)
              (fx>= (xa-air-opt-lvf-w4c-cnt twc10 "v.load (type (v f32 4))" 0 0) 2)
-             (fx>= (string-find ttm "lvf_b3" 0) 0)
+             (fx>= (string-find ttm "lvf_si_iv" 0) 0) (fx< (string-find ttm "lvf_b3" 0) 0)
              (fx>= (string-find ttm "(i 56)" 0) 0)
              (fx>= nh10 1) (fx<= nh10 8)
              (fx< (string-find tc10 "_lp2" 0) 0)
