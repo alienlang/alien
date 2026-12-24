@@ -901,28 +901,9 @@
           (progn (print "[PASS] AValModel mutation rejected by freshness and obligation pins") drift)
           (progn (print-err "[FAIL] expected only the mutated AValModel to fail the obligation pin") 1))))))
 
-;; Run the Section 10.1 self-tests; return the failure count.
-(def- run-self-test ((lean str) (dir str) (snaps (map str str)) (reqs (list ReqEntry))) -> i64 (!io !fs !fs-ro !exec)
-  (let* (;; 1. Multiline string containing column-0 `#print axioms` survives strip byte for byte.
-         (ml-src "def s : String := \"line1\n#print axioms fake\nline3\"\ntheorem t1 : True := trivial\n#print axioms t1\n")
-         (ml-st (strip-print-axioms ml-src))
-         (f1 (if (and (s/contains (car ml-st) "\n#print axioms fake\n") (fx= (cdr ml-st) 1)
-                      (verify-raw-strip-diff ml-src (car ml-st) (cdr ml-st)))
-               0
-               (progn (print-err "[FAIL] self-test 1: multiline string #print axioms did not survive intact") 1)))
-         ;; 2. Comprehensive differential lexer check against run_verify.aln --scan-lean-file.
-         (f2 (test-lexer-diff dir))
-         ;; Base mini file with struct + helper def + abbrev + theorem for negative checks 3..9 & 12..13.
-         (mini "namespace Mini\nstructure S where\n  ok : Prop\ndef helper (x : S) : Prop := x.ok\ntheorem goal (x : S) (h : helper x) : x.ok := h\nend Mini\n")
-         (mini-p (cat dir "/st_mini.lean"))
-         (_wm (write-file mini-p mini))
-         (h0 (obligation-hashes-kernel lean mini-p "Mini" (list "Mini.goal") dir dir "st_h0"))
-         (pin0 (get-or (cdr (cdr h0)) "Mini.goal" ""))
-         (req0 (list (make-reqentry "mini.lean" "Mini.goal" pin0)))
-         ;; 3. Valid baseline passes.
-         (a3 (audit-snapshot lean mini-p mini "Mini" (list "Mini.goal") req0 dir dir "st_base"))
-         (f3 (if (and (car h0) (car a3)) 0 (progn (print-err (cat "[FAIL] self-test 3 baseline: " (cdr a3))) 1)))
-         ;; 4. Def name swapped for theorem fails run_verify coverage.
+;; Reject changes to the Mini theorem list and obligation closure.
+(def- test-mini-mutations ((lean str) (dir str) (mini-p str) (mini str) (req0 (list ReqEntry))) -> i64 (!io !fs !fs-ro !exec)
+  (let* (;; 4. Def name swapped for theorem fails run_verify coverage.
          (f4 (expect-reject "self-test 4 (def swap)"
                             (audit-snapshot lean mini-p mini "Mini" (list "Mini.helper") req0 dir dir "st_def_swap")
                             "verify-acr-file rejected"))
@@ -957,7 +938,31 @@
          (_ws (write-file sb-p mini-sb))
          (f9 (expect-reject "self-test 9 (mutated struct)"
                             (audit-snapshot lean sb-p mini-sb "Mini" (list "Mini.goal") req0 dir dir "st_weak_struct")
-                            "obligation-closure SHA-256 mismatch"))
+                            "obligation-closure SHA-256 mismatch")))
+    (fx+ (fx+ f4 (fx+ f5 f6)) (fx+ (fx+ f7 f8) f9))))
+
+;; Run the Section 10.1 self-tests; return the failure count.
+(def- run-self-test ((lean str) (dir str) (snaps (map str str)) (reqs (list ReqEntry))) -> i64 (!io !fs !fs-ro !exec)
+  (let* (;; 1. Multiline string containing column-0 `#print axioms` survives strip byte for byte.
+         (ml-src "def s : String := \"line1\n#print axioms fake\nline3\"\ntheorem t1 : True := trivial\n#print axioms t1\n")
+         (ml-st (strip-print-axioms ml-src))
+         (f1 (if (and (s/contains (car ml-st) "\n#print axioms fake\n") (fx= (cdr ml-st) 1)
+                      (verify-raw-strip-diff ml-src (car ml-st) (cdr ml-st)))
+               0
+               (progn (print-err "[FAIL] self-test 1: multiline string #print axioms did not survive intact") 1)))
+         ;; 2. Comprehensive differential lexer check against run_verify.aln --scan-lean-file.
+         (f2 (test-lexer-diff dir))
+         ;; Tests 3..9, 15 and 17 share the Mini fixture or its pin.
+         (mini "namespace Mini\nstructure S where\n  ok : Prop\ndef helper (x : S) : Prop := x.ok\ntheorem goal (x : S) (h : helper x) : x.ok := h\nend Mini\n")
+         (mini-p (cat dir "/st_mini.lean"))
+         (_wm (write-file mini-p mini))
+         (h0 (obligation-hashes-kernel lean mini-p "Mini" (list "Mini.goal") dir dir "st_h0"))
+         (pin0 (get-or (cdr (cdr h0)) "Mini.goal" ""))
+         (req0 (list (make-reqentry "mini.lean" "Mini.goal" pin0)))
+         ;; 3. Valid baseline passes.
+         (a3 (audit-snapshot lean mini-p mini "Mini" (list "Mini.goal") req0 dir dir "st_base"))
+         (f3 (if (and (car h0) (car a3)) 0 (progn (print-err (cat "[FAIL] self-test 3 baseline: " (cdr a3))) 1)))
+         (mini-failures (test-mini-mutations lean dir mini-p mini req0))
          ;; 10. EXACT same-signature, same-requires, same-module Alien contract with ONLY `ensures` weakened!
          (q-src (read-file "lib/ml_mobile/verify_quant.aln"))
          (q-weak (s/replace-all q-src "(<= (+ result kv-row-bytes) region3-bytes)" "(>= result 0)"))
@@ -1046,9 +1051,8 @@
          (f17 (expect-reject "handwritten direct import" (cons (car imp) (car (cdr imp))) "forbidden import for MlMobileQuantProofs: AlienPrelude"))
          ;; 18. A changed imported class must change the digest of an otherwise identical real obligation.
          (f18 (test-imported-model lean dir snaps reqs))
-         (prior (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4))
-                   (fx+ (fx+ (fx+ f5 f6) (fx+ f7 f8))
-                        (fx+ (fx+ (fx+ f9 f10) (fx+ f11 f12)) (fx+ (fx+ f13 f14) (fx+ f15 f16))))))
+         (prior (fx+ (fx+ (fx+ f1 f2) (fx+ f3 mini-failures))
+                     (fx+ (fx+ f10 (fx+ f11 f12)) (fx+ (fx+ f13 f14) (fx+ f15 f16)))))
          (bad (fx+ prior (fx+ f17 f18))))
     (if (fx= bad 0)
       (print "[PASS] check_manifest self-test: all 18 Section 10.1 positive, negative, lexer, and bypass fixtures passed")
