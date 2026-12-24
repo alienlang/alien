@@ -87,18 +87,18 @@
   (def- pool-slots () -> (list str)
     '("tab-0" "tab-1" "tab-2" "tab-3" "tab-4" "tab-5" "tab-6" "tab-7"
       "embed-0" "embed-1" "embed-2" "embed-3"))
-  ;; Zero-allocation O(1) membership test for the 12 untrusted pool slots (tab-0..tab-7, embed-0..embed-3).
-  (def- pool-slot-p ((slot str)) -> bool
+  ;; Zero-allocation O(1) pool slot index: 0..7 for tab-0..tab-7, 8..11 for embed-0..embed-3, or -1 otherwise.
+  (def- pool-slot-idx ((slot str)) -> i64
     (let ((n (len slot)))
       (cond
-        ((fx= n 5)
-         (and (fx= (lim/lim-b-at slot 0) 116) (fx= (lim/lim-b-at slot 1) 97) (fx= (lim/lim-b-at slot 2) 98)
-              (fx= (lim/lim-b-at slot 3) 45) (fx>= (lim/lim-b-at slot 4) 48) (fx<= (lim/lim-b-at slot 4) 55)))
-        ((fx= n 7)
-         (and (fx= (lim/lim-b-at slot 0) 101) (fx= (lim/lim-b-at slot 1) 109) (fx= (lim/lim-b-at slot 2) 98)
-              (fx= (lim/lim-b-at slot 3) 101) (fx= (lim/lim-b-at slot 4) 100) (fx= (lim/lim-b-at slot 5) 45)
-              (fx>= (lim/lim-b-at slot 6) 48) (fx<= (lim/lim-b-at slot 6) 51)))
-        (t nil))))
+        ((and (fx= n 5) (string-eq-at slot 0 "tab-"))
+         (let ((d (fx- (byte slot 4) 48))) (if (and (fx>= d 0) (fx<= d 7)) d -1)))
+        ((and (fx= n 7) (string-eq-at slot 0 "embed-"))
+         (let ((d (fx- (byte slot 6) 48))) (if (and (fx>= d 0) (fx<= d 3)) (fx+ 8 d) -1)))
+        (t -1))))
+  ;; Zero-allocation O(1) membership test for the 12 untrusted pool slots (tab-0..tab-7, embed-0..embed-3).
+  (def- pool-slot-p ((slot str)) -> bool
+    (fx>= (pool-slot-idx slot) 0))
   ;; Append domain rows for all 12 untrusted slots supervised directly by chrome.
   (def- slot-doms ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
     (if (null ss) (reverse acc) (slot-doms (cdr ss) (cons (mk-d (car ss) "chrome" "untrusted") acc))))
@@ -106,10 +106,10 @@
   (def- slot-objs ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
     (if (null ss)
       (reverse acc)
-      (let* ((u (car ss))
+      (let* ((u (car ss)) (si (pool-slot-idx u))
              (o1 (mk-ch (cat (cat "ch-" u) "-in") (cat u "-in") "chrome" (vec u)))
-             (o2 (mk-ch (cat (cat "ch-" u) "-comp") (cat u "-comp") "compositor" (vec "compositor")))
-             (o3 (mk-ch (cat (cat "ch-" u) "-svc") (cat u "-svc") "chrome" (vec "chrome" "net" "storage" "decode"))))
+             (o2 (mk-ch (slot-comp-chan si u) (cat u "-comp") "compositor" (vec "compositor")))
+             (o3 (mk-ch (slot-svc-chan si u) (cat u "-svc") "chrome" (vec "chrome" "net" "storage" "decode"))))
         (slot-objs (cdr ss) (cons o3 (cons o2 (cons o1 acc)))))))
   ;; Prepend default_caps rows granting rights `r` on channel `cid` to each peer in `ps`.
   (def- caps-peers ((cid str) (ps (list str)) (r i64) (acc (list (map str any)))) -> (list (map str any))
@@ -117,7 +117,8 @@
   ;; Append default_caps for all 12 untrusted slots (14 rows/slot = 168 rows; total 192 <= 256).
   (def- slot-caps ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
     (if (null ss) (reverse acc)
-      (let* ((u (car ss)) (cin (cat (cat "ch-" u) "-in")) (ccomp (cat (cat "ch-" u) "-comp")) (csvc (cat (cat "ch-" u) "-svc"))
+      (let* ((u (car ss)) (si (pool-slot-idx u)) (cin (cat (cat "ch-" u) "-in"))
+             (ccomp (slot-comp-chan si u)) (csvc (slot-svc-chan si u))
              (a0 (caps-peers csvc (list "decode" "storage" "net" "chrome") 16 acc))
              (a1 (cons (mk-c ccomp u 8 "") (cons (mk-c ccomp "compositor" 16 "") (cons (mk-c csvc u 8 "") a0))))
              (a2 (caps-peers cin (list "compositor" "decode" "storage" "net" "validator" "chrome") 8 a1)))
@@ -201,19 +202,23 @@
     (cond ((fx>= i nb) nil) ((fx>= i na) t) ((fx= (byte a i) (byte b i)) (cid-lt? a b (fx+ i 1) na nb)) (t (fx< (byte a i) (byte b i)))))
   ;; True when capability record c is live for dom's current generation, targets obj-id, and grants req-r ("obj" checked first).
   (def- cap-matches? ((c any) (dom str) (dom-gen i64) (obj-id str) (req-r i64)) -> bool
-    (and (mapp c) (equal (get-or c "obj" nil) obj-id) (equal (get-or c "owner" nil) dom)
-      (eq (get-or c "active" nil) t) (not (eq (get-or c "slot_retired" nil) t))
-      (let ((og (get-or c "owner_gen" -1))) (and (fixnump og) (fx= og dom-gen)))
-      (let ((rt (get-or c "rights" 0))) (and (fixnump rt) (not (fx= (fxand rt req-r) 0))))))
+    (and (mapp c)
+      (let ((o (get c "obj"))) (or (eq o obj-id) (equal o obj-id)))
+      (let ((ow (get c "owner"))) (or (eq ow dom) (equal ow dom)))
+      (eq (get c "active") t) (not (eq (get c "slot_retired") t))
+      (let ((og (get c "owner_gen"))) (and (fixnump og) (fx= og dom-gen)))
+      (let ((rt (get c "rights"))) (and (fixnump rt) (not (fx= (fxand rt req-r) 0))))))
+  ;; Smallest matching live current-generation capability ID for known principal gen; "" when none matches.
+  (def- find-cap-slot-gen ((kst (map str any)) (dom str) (dom-gen i64) (obj-id str) (req-r i64)) -> str
+    (map-fold (lambda ((best str) (cid any) (c any)) -> str
+                (if (and (stringp cid) (cap-matches? c dom dom-gen obj-id req-r)
+                         (or (fx= (len best) 0) (cid-lt? cid best 0 (len cid) (len best))))
+                  cid
+                  best))
+              "" (get kst "caps")))
   ;; Smallest matching live current-generation capability ID in canonical map-keys order; "" when none matches.
   (def- find-cap-slot ((kst (map str any)) (dom str) (obj-id str) (req-r i64)) -> str
-    (let ((dom-gen (y/principal-gen (r/ref-principal-of kst dom))))
-      (map-fold (lambda ((best str) (cid any) (c any)) -> str
-                  (if (and (stringp cid) (cap-matches? c dom dom-gen obj-id req-r)
-                           (or (fx= (len best) 0) (cid-lt? cid best 0 (len cid) (len best))))
-                    cid
-                    best))
-                "" (get kst "caps"))))
+    (find-cap-slot-gen kst dom (y/principal-gen (r/ref-principal-of kst dom)) obj-id req-r))
   ;; Update BrowserOsState kernel state helper.
   (def- with-kst ((bs BrowserOsState) (kst (map str any))) -> BrowserOsState
     (make-browserosstate kst (browserosstate-policies bs) (browserosstate-inflight bs) (browserosstate-retired bs)
@@ -452,109 +457,84 @@
           (if (not (at tr 1))
             (res/Err (str (at tr 2)))
             (res/Ok (with-kst bs (at tr 0))))))))
-  ;; Pool slot index 0..11 for tab-0..tab-7 and embed-0..embed-3, or -1 otherwise.
-  (def- pool-slot-idx ((slot str)) -> i64
-    (let ((n (len slot)))
-      (cond
-        ((and (fx= n 5) (fx= (byte slot 0) 116) (fx= (byte slot 3) 45))
-         (let ((d (fx- (byte slot 4) 48))) (if (and (fx>= d 0) (fx<= d 7)) d -1)))
-        ((and (fx= n 7) (fx= (byte slot 0) 101) (fx= (byte slot 5) 45))
-         (let ((d (fx- (byte slot 6) 48))) (if (and (fx>= d 0) (fx<= d 3)) (fx+ 8 d) -1)))
-        (t -1))))
-  ;; O(1) verified probe for standard boot-manifest drain caps c(base+0..3, base+5); falls back to full cap-table scan on any miss.
-  (def- try-fast-drain-slots ((caps (map str any)) (b i64) (csvc str) (ccomp str) (has-svc bool) (has-comp bool)
-                              (g0 i64) (g1 i64) (g2 i64) (g3 i64) (g4 i64)) -> (? (vec str))
-    (let* ((c0 (if has-svc (cat "c" (lim/lim-i64->str (fx+ b 3))) ""))
-           (c1 (if has-svc (cat "c" (lim/lim-i64->str (fx+ b 2))) ""))
-           (c2 (if has-svc (cat "c" (lim/lim-i64->str (fx+ b 1))) ""))
-           (c3 (if has-svc (cat "c" (lim/lim-i64->str b)) ""))
-           (c4 (if has-comp (cat "c" (lim/lim-i64->str (fx+ b 5))) ""))
-           (ok-s (or (not has-svc)
-                     (and (cap-matches? (get caps c0) "chrome" g0 csvc 16)
-                          (cap-matches? (get caps c1) "net" g1 csvc 16)
-                          (cap-matches? (get caps c2) "storage" g2 csvc 16)
-                          (cap-matches? (get caps c3) "decode" g3 csvc 16))))
-           (ok-c (or (not has-comp)
-                     (cap-matches? (get caps c4) "compositor" g4 ccomp 16))))
-      (if (and ok-s ok-c) (vec c0 c1 c2 c3 c4) nil)))
-  ;; Answers find-cap-slot (rights bit 16) for all 5 DRAIN_SLOT lookups: O(1) verified boot-slot probe with full map-fold fallback.
-  (def- find-drain-slots ((kst (map str any)) (slot str) (csvc str) (ccomp str) (has-svc bool) (has-comp bool)) -> (vec str)
-    (let* ((g0 (y/principal-gen (r/ref-principal-of kst "chrome"))) (g1 (y/principal-gen (r/ref-principal-of kst "net")))
-           (g2 (y/principal-gen (r/ref-principal-of kst "storage"))) (g3 (y/principal-gen (r/ref-principal-of kst "decode")))
-           (g4 (y/principal-gen (r/ref-principal-of kst "compositor")))
-           (caps (get kst "caps"))
-           (si (pool-slot-idx slot))
-           (fast (if (fx>= si 0) (try-fast-drain-slots caps (fx+ 25 (fx* si 14)) csvc ccomp has-svc has-comp g0 g1 g2 g3 g4) nil)))
-      (if (not (null fast))
-        fast
-        (let ((lsvc (len csvc)) (lcomp (len ccomp)))
-          (map-fold (lambda ((best (vec str)) (cid any) (c any)) -> (vec str)
-                      (if (not (and (stringp cid) (mapp c))) best
-                        (let ((obj (get c "obj")))
-                          (if (not (stringp obj)) best
-                            (let* ((lo (len obj))
-                                   (is-svc (and has-svc (fx= lo lsvc) (lim/lim-se? obj csvc)))
-                                   (is-comp (and (not is-svc) has-comp (fx= lo lcomp) (lim/lim-se? obj ccomp))))
-                              (if (not (or is-svc is-comp)) best
-                                (let ((own (get c "owner")))
-                                  (if (not (stringp own)) best
-                                    (let ((idx (cond (is-comp (if (lim/lim-se? own "compositor") 4 -1))
-                                                     ((lim/lim-se? own "chrome") 0) ((lim/lim-se? own "net") 1)
-                                                     ((lim/lim-se? own "storage") 2) ((lim/lim-se? own "decode") 3) (t -1))))
-                                      (if (fx< idx 0) best
-                                        (let ((want-g (case idx ((0) g0) ((1) g1) ((2) g2) ((3) g3) (else g4)))
-                                              (og (get c "owner_gen")) (rt (get c "rights")))
-                                          (if (and (eq (get c "active") t) (not (eq (get c "slot_retired") t))
-                                                   (fixnump og) (fx= og want-g) (fixnump rt) (not (fx= (fxand rt 16) 0))
-                                                   (let ((b (at best idx))) (or (fx= (len b) 0) (cid-lt? cid b 0 (len cid) (len b)))))
-                                            (put best idx cid) best))))))))))))
-                    (vec "" "" "" "" "") caps)))))
-  ;; Verifies a cached drain cap-id in O(1) (ipc_recv/mem_unmap never mint channel caps); falls back to full scan if revoked.
-  (def- reuse-or-find-cap ((kst (map str any)) (svc-dom str) (chan-obj str) (cand str)) -> str
-    (if (and (fx> (len cand) 0)
-             (cap-matches? (get (get kst "caps") cand) svc-dom (y/principal-gen (r/ref-principal-of kst svc-dom)) chan-obj 16))
-      cand
-      (find-cap-slot kst svc-dom chan-obj 16)))
-  ;; Drain all pending frames addressed to `svc-dom` on `chan-obj`, releasing every frame immediately.
-  ;; Exits immediately once `chan-obj`'s queue becomes empty (eliminates wasted 192-cap scans after the final frame!).
-  (def- drain-chan-slot ((kst (map str any)) (svc-dom str) (chan-obj str) (guard i64) (slot str)) -> (map str any)
-    (let ((qs (get kst "queues")))
-      (if (or (fx<= guard 0) (fx= (len slot) 0) (not (mapp qs)) (not (chan-has-queued? qs chan-obj)))
+  ;; Zero-alloc static channel names for the 12 pool slots (case returns .rodata string literals with zero heap alloc).
+  (def- slot-svc-chan ((si i64) (slot str)) -> str
+    (case si
+      ((0) "ch-tab-0-svc") ((1) "ch-tab-1-svc") ((2) "ch-tab-2-svc") ((3) "ch-tab-3-svc")
+      ((4) "ch-tab-4-svc") ((5) "ch-tab-5-svc") ((6) "ch-tab-6-svc") ((7) "ch-tab-7-svc")
+      ((8) "ch-embed-0-svc") ((9) "ch-embed-1-svc") ((10) "ch-embed-2-svc") ((11) "ch-embed-3-svc")
+      (else (cat (cat "ch-" slot) "-svc"))))
+  (def- slot-comp-chan ((si i64) (slot str)) -> str
+    (case si
+      ((0) "ch-tab-0-comp") ((1) "ch-tab-1-comp") ((2) "ch-tab-2-comp") ((3) "ch-tab-3-comp")
+      ((4) "ch-tab-4-comp") ((5) "ch-tab-5-comp") ((6) "ch-tab-6-comp") ((7) "ch-tab-7-comp")
+      ((8) "ch-embed-0-comp") ((9) "ch-embed-1-comp") ((10) "ch-embed-2-comp") ((11) "ch-embed-3-comp")
+      (else (cat (cat "ch-" slot) "-comp"))))
+  ;; Zero-alloc boot-manifest recv cap ID for slot index si (0..11) and role r (0=chrome, 1=net, 2=storage, 3=decode, 4=compositor).
+  (def- cap5 ((r i64) (a str) (b str) (c str) (d str) (e str)) -> str
+    (cond ((fx= r 0) a) ((fx= r 1) b) ((fx= r 2) c) ((fx= r 3) d) (t e)))
+  (def- slot-drain-cap ((si i64) (r i64)) -> str
+    (cond
+      ((fx= si 0) (cap5 r "c28" "c27" "c26" "c25" "c30")) ((fx= si 1) (cap5 r "c42" "c41" "c40" "c39" "c44"))
+      ((fx= si 2) (cap5 r "c56" "c55" "c54" "c53" "c58")) ((fx= si 3) (cap5 r "c70" "c69" "c68" "c67" "c72"))
+      ((fx= si 4) (cap5 r "c84" "c83" "c82" "c81" "c86")) ((fx= si 5) (cap5 r "c98" "c97" "c96" "c95" "c100"))
+      ((fx= si 6) (cap5 r "c112" "c111" "c110" "c109" "c114")) ((fx= si 7) (cap5 r "c126" "c125" "c124" "c123" "c128"))
+      ((fx= si 8) (cap5 r "c140" "c139" "c138" "c137" "c142")) ((fx= si 9) (cap5 r "c154" "c153" "c152" "c151" "c156"))
+      ((fx= si 10) (cap5 r "c168" "c167" "c166" "c165" "c170")) ((fx= si 11) (cap5 r "c182" "c181" "c180" "c179" "c184"))
+      (t "")))
+  ;; Drain all pending frames addressed to `svc-dom` on `chan-obj` using already-resolved principal `p` and cap `slot`.
+  ;; Returns updated kernel state directly (single value -> zero multi-value tuple alloc!).
+  (def- drain-chan-slot-p ((kst (map str any)) (p y/Principal) (svc-dom str) (chan-obj str) (guard i64) (slot str)) -> (map str any)
+    (let ((tr (life/ref-trap kst p "ipc_recv" (vec slot))))
+      (if (or (not (at tr 1)) (null (at tr 2)))
         kst
-        (let* ((p (r/ref-principal-of kst svc-dom))
-               (tr (life/ref-trap kst p "ipc_recv" (vec slot))))
-          (if (or (not (at tr 1)) (null (at tr 2)))
-            kst
-            (let* ((kst1 (at tr 0))
-                   (h (str (at tr 2)))
-                   (tr2 (life/ref-trap kst1 p "mem_unmap" (vec h)))
-                   (kst2 (if (at tr2 1) (at tr2 0) kst1))
-                   (g1 (fx- guard 1))
-                   (qs2 (get kst2 "queues")))
-              (if (or (fx<= g1 0) (not (mapp qs2)) (not (chan-has-queued? qs2 chan-obj)))
+        (let* ((kst1 (at tr 0))
+               (h (str (at tr 2)))
+               (tr2 (life/ref-trap kst1 p "mem_unmap" (vec h)))
+               (kst2 (if (at tr2 1) (at tr2 0) kst1))
+               (g1 (fx- guard 1))
+               (qs2 (get kst2 "queues")))
+          (if (or (fx<= g1 0) (not (mapp qs2)) (not (chan-has-queued? qs2 chan-obj)))
+            kst2
+            (let* ((same-d (eq (get kst2 "doms") (get kst "doms")))
+                   (p2 (if same-d p (r/ref-principal-of kst2 svc-dom)))
+                   (next-slot (if (and same-d (eq (get kst2 "caps") (get kst "caps")))
+                                slot
+                                (let ((g2 (y/principal-gen p2)))
+                                  (if (cap-matches? (get (get kst2 "caps") slot) svc-dom g2 chan-obj 16)
+                                    slot
+                                    (find-cap-slot-gen kst2 svc-dom g2 chan-obj 16))))))
+              (if (fx= (len next-slot) 0)
                 kst2
-                (let ((next-slot (if (and (eq (get kst2 "caps") (get kst "caps"))
-                                          (eq (get kst2 "domains") (get kst "domains")))
-                                   slot
-                                   (reuse-or-find-cap kst2 svc-dom chan-obj slot))))
-                  (drain-chan-slot kst2 svc-dom chan-obj g1 next-slot)))))))))
-  ;; Drain one service channel, reusing the fused-pass slot via O(1) liveness check whenever caps changed.
-  (def- drain-next ((kprev (map str any)) (kcur (map str any)) (slots (vec str)) (i i64) (svc-dom str) (chan-obj str))
+                (drain-chan-slot-p kst2 p2 svc-dom chan-obj g1 next-slot))))))))
+  ;; Lazily resolve one domain's recv cap (O(1) verified boot-manifest probe with full cap-table fallback) and drain `chan-obj`.
+  (def- drain-one-dom ((k (map str any)) (boot-id i64) (p-hint (? y/Principal)) (svc-dom str) (chan-obj str) (fast-cid str))
       -> (map str any)
-    (let ((qs (get kcur "queues")))
-      (if (or (not (mapp qs)) (not (chan-has-queued? qs chan-obj)))
-        kcur
-        (let ((cand (at slots i)))
-          (drain-chan-slot kcur svc-dom chan-obj 65
-            (if (and (eq (get kprev "caps") (get kcur "caps")) (eq (get kprev "domains") (get kcur "domains")))
-              cand
-              (reuse-or-find-cap kcur svc-dom chan-obj cand)))))))
+    (let* ((p (if (null p-hint) (y/make-principal boot-id svc-dom (get (get (get k "doms") svc-dom) "gen")) p-hint))
+           (g (y/principal-gen p))
+           (cid (if (and (fx> (len fast-cid) 0)
+                         (cap-matches? (get (get k "caps") fast-cid) svc-dom g chan-obj 16))
+                  fast-cid
+                  (find-cap-slot-gen k svc-dom g chan-obj 16))))
+      (if (fx= (len cid) 0) k (drain-chan-slot-p k p svc-dom chan-obj 65 cid))))
   ;; True when channel object `oid` currently has at least one queued IPC frame in `queues`.
   (def- chan-has-queued? ((qs (map str any)) (oid str)) -> bool
-    (let ((q (get-or qs oid nil)))
+    (let ((q (get qs oid)))
       (and (vecp q) (fx> (len q) 0))))
-  ;; Drain outbound service/compositor channels for `slot` directly on kernel state `k0` (precomputed csvc/ccomp).
-  (def- drain-slot-kst-ch ((k0 (map str any)) (slot str) (csvc str) (ccomp str)) -> (map str any)
+  ;; Drain `csvc` across service domains in order (`chrome -> net -> storage -> decode`), exiting immediately once empty.
+  ;; Single call site to `drain-one-dom` and `slot-drain-cap` keeps hot L1i/iTLB footprint compact (< 1.5 KiB).
+  (def- drain-svc-loop ((k (map str any)) (si i64) (bid i64) (pc (? y/Principal)) (csvc str) (r i64)) -> (map str any)
+    (if (fx>= r 4)
+      k
+      (let* ((dom (case r ((0) "chrome") ((1) "net") ((2) "storage") (else "decode")))
+             (k1 (drain-one-dom k bid (if (fx= r 0) pc nil) dom csvc (slot-drain-cap si r)))
+             (qs1 (get k1 "queues")))
+        (if (or (not (mapp qs1)) (not (chan-has-queued? qs1 csvc)))
+          k1
+          (drain-svc-loop k1 si bid nil csvc (fx+ r 1))))))
+  ;; Drain outbound service/compositor channels for `slot` lazily; returns updated kernel state directly (zero tuple alloc).
+  (def- drain-slot-kst-ch ((k0 (map str any)) (si i64) (boot-id i64) (pc (? y/Principal)) (csvc str) (ccomp str))
+      -> (map str any)
     (let ((qs (get k0 "queues")))
       (if (or (not (mapp qs)) (fx= (len qs) 0))
         k0
@@ -562,27 +542,25 @@
               (has-comp (chan-has-queued? qs ccomp)))
           (if (not (or has-svc has-comp))
             k0
-            (let* ((slots (find-drain-slots k0 slot csvc ccomp has-svc has-comp))
-                   (k1 (if has-svc (drain-chan-slot k0 "chrome" csvc 65 (at slots 0)) k0))
-                   (k2 (if has-svc (drain-next k0 k1 slots 1 "net" csvc) k1))
-                   (k3 (if has-svc (drain-next k0 k2 slots 2 "storage" csvc) k2))
-                   (k4 (if has-svc (drain-next k0 k3 slots 3 "decode" csvc) k3)))
-              (if has-comp (drain-next k0 k4 slots 4 "compositor" ccomp) k4)))))))
+            (let ((k1 (if has-svc (drain-svc-loop k0 si boot-id pc csvc 0) k0)))
+              (if (not has-comp) k1 (drain-one-dom k1 boot-id nil "compositor" ccomp (slot-drain-cap si 4)))))))))
   ;; Drain outbound service/compositor channels for `slot` directly on kernel state `k0`.
   (def- drain-slot-kst ((k0 (map str any)) (slot str)) -> (map str any)
     (let ((qs (get k0 "queues")))
       (if (or (not (mapp qs)) (fx= (len qs) 0))
         k0
-        (drain-slot-kst-ch k0 slot (cat (cat "ch-" slot) "-svc") (cat (cat "ch-" slot) "-comp")))))
+        (let ((si (pool-slot-idx slot)))
+          (drain-slot-kst-ch k0 si (get k0 "boot_id") nil (slot-svc-chan si slot) (slot-comp-chan si slot))))))
   ;; Synchronous DRAIN_SLOT(u): chrome itself AND net/storage/decode/compositor drain all outbound channels
   ;; (ch-u-svc, ch-u-comp) and release frames; resets per-slot inflight quota and purges TabPolicy.
   (def os-browser-drain-slot ((bs BrowserOsState) (slot str)) -> BrowserOsState
     (let* ((k0 (browserosstate-kst bs))
            (k5 (drain-slot-kst k0 slot))
            (inf0 (browserosstate-inflight bs))
-           (inf1 (if (fx= (get-or inf0 slot 0) 0) inf0 (put inf0 slot 0)))
+           (inf1 (if (fx= (len inf0) 0) inf0
+                   (let ((iv (get inf0 slot))) (if (or (null iv) (fx= iv 0)) inf0 (put inf0 slot 0)))))
            (pols0 (browserosstate-policies bs))
-           (pols1 (if (has pols0 slot) (del pols0 slot) pols0)))
+           (pols1 (if (and (fx> (len pols0) 0) (has pols0 slot)) (del pols0 slot) pols0)))
       (if (and (eq k5 k0) (eq inf1 inf0) (eq pols1 pols0))
         bs
         (make-browserosstate k5 pols1 inf1 (browserosstate-retired bs)
@@ -592,58 +570,66 @@
   (data RecycleOutcome
     (RecycleOk (bs BrowserOsState))
     (RecycleRetired (bs BrowserOsState) (reason str)))
+  ;; Unboxed core for pool slot recycling: status 0=Ok, 1=Retired, 2=Err (eliminates RecycleOk wrapper alloc in os-browser-recycle-slot).
+  (def- recycle-slot-core ((bs BrowserOsState) (slot str)) -> (values i64 BrowserOsState str)
+    (let ((si (pool-slot-idx slot))
+          (ret0 (browserosstate-retired bs)))
+      (cond
+        ((fx< si 0) (values 2 bs "ERR_ARG: unknown pool slot"))
+        ((and (fx> (len ret0) 0) (has ret0 slot)) (values 1 bs "slot already retired (FAILED)"))
+        (t
+         (let* ((k0 (browserosstate-kst bs))
+                (sarg (vec slot))
+                (pc (r/ref-principal-of k0 "chrome"))
+                (bid (y/principal-boot-id pc))
+                (tr1 (life/ref-trap k0 pc "domain_begin_crash" sarg)))
+           (if (not (at tr1 1))
+             (values 2 bs (str (at tr1 2)))
+             (let* ((csvc (slot-svc-chan si slot))
+                    (ccomp (slot-comp-chan si slot))
+                    (k1 (drain-slot-kst-ch (at tr1 0) si bid pc csvc ccomp))
+                    (qs1 (get k1 "queues")))
+               (if (and (mapp qs1) (or (chan-has-queued? qs1 csvc) (chan-has-queued? qs1 ccomp)))
+                 (values 2 bs "ERR_DRAIN_INCOMPLETE: outbound IPC queue non-empty")
+                 (let* ((inf0 (browserosstate-inflight bs))
+                        (inf1 (if (fx= (len inf0) 0) inf0
+                                (let ((iv (get inf0 slot))) (if (or (null iv) (fx= iv 0)) inf0 (put inf0 slot 0)))))
+                        (pols0 (browserosstate-policies bs))
+                        (pols1 (if (and (fx> (len pols0) 0) (has pols0 slot)) (del pols0 slot) pols0))
+                        (pi (y/make-principal bid "init" (get (get (get k1 "doms") "init") "gen")))
+                        (tr2 (life/ref-trap k1 pi "domain_begin_recovery" sarg)))
+                   (if (not (at tr2 1))
+                     ;; Slot entered terminal FAILED: preserve drained + retired BrowserOsState cleanly!
+                     (values 1 (make-browserosstate k1 pols1 inf1
+                                 (put ret0 slot t) (browserosstate-next-nav-id bs)
+                                 (browserosstate-next-gesture-id bs) (browserosstate-token-seed bs)
+                                 (browserosstate-clip-grants bs) (browserosstate-storage-used bs))
+                             "ERR_FAILED_RETIRED: slot entered FAILED and was permanently retired")
+                     (let* ((k2 (at tr2 0))
+                            (tr3 (life/ref-trap k2 pi "domain_finish_respawn" sarg)))
+                       (if (not (at tr3 1))
+                         (values 1 (make-browserosstate k2 pols1 inf1
+                                     (put ret0 slot t) (browserosstate-next-nav-id bs)
+                                     (browserosstate-next-gesture-id bs) (browserosstate-token-seed bs)
+                                     (browserosstate-clip-grants bs) (browserosstate-storage-used bs))
+                                 (str (at tr3 2)))
+                         (values 0 (make-browserosstate (at tr3 0) pols1 inf1 ret0
+                                     (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
+                                     (browserosstate-token-seed bs) (browserosstate-clip-grants bs)
+                                     (browserosstate-storage-used bs))
+                                 "")))))))))))))
   ;; Recycle a pool slot cleanly: domain_begin_crash (bumps gen + reclaims ch-u-in/owned) -> DRAIN_SLOT(u) ->
   ;; init-brokered domain_begin_recovery -> domain_finish_respawn, preserving retired state on FAILED!
   (def os-browser-recycle-slot-ext ((bs BrowserOsState) (slot str)) -> (res/Result RecycleOutcome str)
-    (cond
-      ((not (pool-slot-p slot)) (res/Err "ERR_ARG: unknown pool slot"))
-      ((has (browserosstate-retired bs) slot) (res/Ok (RecycleRetired bs "slot already retired (FAILED)")))
-      (t
-       (let* ((k0 (browserosstate-kst bs))
-              (sarg (vec slot))
-              (pc (r/ref-principal-of k0 "chrome"))
-              (tr1 (life/ref-trap k0 pc "domain_begin_crash" sarg)))
-         (if (not (at tr1 1))
-           (res/Err (str (at tr1 2)))
-           (let* ((csvc (cat (cat "ch-" slot) "-svc"))
-                  (ccomp (cat (cat "ch-" slot) "-comp"))
-                  (k1 (drain-slot-kst-ch (at tr1 0) slot csvc ccomp))
-                  (qs1 (get k1 "queues")))
-             (if (and (mapp qs1) (or (chan-has-queued? qs1 csvc) (chan-has-queued? qs1 ccomp)))
-               (res/Err "ERR_DRAIN_INCOMPLETE: outbound IPC queue non-empty")
-               (let* ((inf0 (browserosstate-inflight bs))
-                      (inf1 (if (fx= (get-or inf0 slot 0) 0) inf0 (put inf0 slot 0)))
-                      (pols0 (browserosstate-policies bs))
-                      (pols1 (if (has pols0 slot) (del pols0 slot) pols0))
-                      (pi (r/ref-principal-of k1 "init"))
-                      (tr2 (life/ref-trap k1 pi "domain_begin_recovery" sarg)))
-                 (if (not (at tr2 1))
-                   ;; Slot entered terminal FAILED: preserve drained + retired BrowserOsState cleanly!
-                   (let ((bs-f (make-browserosstate k1 pols1 inf1
-                                 (put (browserosstate-retired bs) slot t) (browserosstate-next-nav-id bs)
-                                 (browserosstate-next-gesture-id bs) (browserosstate-token-seed bs)
-                                 (browserosstate-clip-grants bs) (browserosstate-storage-used bs))))
-                     (res/Ok (RecycleRetired bs-f "ERR_FAILED_RETIRED: slot entered FAILED and was permanently retired")))
-                   (let* ((k2 (at tr2 0))
-                          (tr3 (life/ref-trap k2 pi "domain_finish_respawn" sarg)))
-                     (if (not (at tr3 1))
-                       (let ((bs-f (make-browserosstate k2 pols1 inf1
-                                     (put (browserosstate-retired bs) slot t) (browserosstate-next-nav-id bs)
-                                     (browserosstate-next-gesture-id bs) (browserosstate-token-seed bs)
-                                     (browserosstate-clip-grants bs) (browserosstate-storage-used bs))))
-                         (res/Ok (RecycleRetired bs-f (str (at tr3 2)))))
-                       (res/Ok (RecycleOk (make-browserosstate (at tr3 0) pols1 inf1 (browserosstate-retired bs)
-                                            (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
-                                            (browserosstate-token-seed bs) (browserosstate-clip-grants bs)
-                                            (browserosstate-storage-used bs)))))))))))))))
+    (bind (st bs1 msg) (recycle-slot-core bs slot)
+      (cond
+        ((fx= st 0) (res/Ok (RecycleOk bs1)))
+        ((fx= st 1) (res/Ok (RecycleRetired bs1 msg)))
+        (t (res/Err msg)))))
   ;; Compatibility wrapper returning Ok(BrowserOsState) on healthy respawn or Err on permanent retirement.
   (def os-browser-recycle-slot ((bs BrowserOsState) (slot str)) -> (res/Result BrowserOsState str)
-    (match (os-browser-recycle-slot-ext bs slot)
-      ((res/Err e) (res/Err e))
-      ((res/Ok oc)
-       (match oc
-         ((RecycleOk bs1) (res/Ok bs1))
-         ((RecycleRetired _ reason) (res/Err reason))))))
+    (bind (st bs1 msg) (recycle-slot-core bs slot)
+      (if (fx= st 0) (res/Ok bs1) (res/Err msg))))
   ;; Convert first 7 raw bytes of 32-byte SHA-256 chain into an unpredictable positive 56-bit nav_token.
   (def- raw7-to-i56 ((raw str) (i i64) (acc i64)) -> i64
     (if (fx>= i 7)
