@@ -49,7 +49,14 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
    - `O(n) -> O(1)`: amortized hash/LUT/direct-index lookups, ring-buffer/deque queues instead of `O(n)` shift/slice, cached length/tail/extremum/prefix-sum metadata, closed-form math, or `O(1)` `(len m)` instead of `(len (map-keys m))`/`list-nth`/`list-last`.
    - Accept a worse Big-O class ONLY with an explicit, justified comment proving `n` is strictly bounded to a tiny constant (for example `n <= 16`) where the simpler code is demonstrably faster or smaller.
    - Also reject any non-OSS internal path/identifier/acronym (`STRICT_IP_HITS=0`), committed binary blob (`*.a`/`*.o`/`*.so`/`*.dylib`), prose em/en dash (`U+2014`/`U+2013`), Markdown/HTML table, `alien-fmt --check` / `sync-doc-links --check` / `check-test-hygiene` / `make check-pre-push` failure, or direct `README.md` edit bypassing the documentation-maintainer workflow.
-6. **Soundness, ABI, GC & Formal Proofs:** Actively probe register clobbers, ABI/stack alignment, REX/ModRM/VEX and AArch64 encodings/immediates, tagged `ldur`/`stur` offsets and `x16`/`x17` veneers, CPUID/OSXSAVE gating, GC rooting (AIR rules R1-R4, P1), write barriers, FBIP linear ownership, bounds/overflow/BigInt edge cases, `-O1 == -O2` parity, fd/memory leaks, and Lean 4 semantic gaps (`sorry`/`sorryAx`, false-pass `--verify`).
+6. **Soundness, ABI, GC & Formal Proofs:** Actively probe register clobbers, ABI/stack alignment, REX/ModRM/VEX
+   and AArch64 encodings/immediates, tagged `ldur`/`stur` offsets and `x16`/`x17` veneers, CPUID/OSXSAVE gating,
+   GC rooting (AIR rules R1-R4, P1), write barriers, FBIP linear ownership, bounds/overflow/BigInt edge cases,
+   `-O1 == -O2` parity, fd/memory leaks and Lean 4 semantic gaps (`sorry`/`sorryAx`, false-pass `--verify`).
+   Apply the [proof authoring rules](proof-authoring.md) at design and code review. Return `REQUEST_CHANGES`
+   for uncoupled shadow models or finite-domain proofs that add nothing over exhaustive Pure `.aln` tests.
+   Check each obligation against the base, its production binding and its own falsifying witness. Reject silent
+   retirements, weaker guarantees and proof-script failures presented as semantic kills.
 
 ## 3. Resolution Gate & 5-Round Empirical Short-Circuit Rule
 
