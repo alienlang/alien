@@ -40,26 +40,20 @@ import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Float.intBitsToFloat;
 
 /**
- * Package-private Material 3 chrome styling, background/clip, compositor transform
- * animation, accessibility, and Wave 3 gesture wiring for AndroidViewBackend.
- *
- * Pure Material 3 token tables, ownership rules, background/clip state planning,
- * transform coalescing, and spring/ease curves run in Typed Alien-S (`am_sdk_leaf_s.aln`)
- * for all 11 supported roles: chrome:root, chrome:nav, chrome:tabbar, chrome:tab_active,
- * chrome:card, chrome:chip, chrome:chip_active, chrome:action_btn, chrome:fab,
- * chrome:glass_pill, and chrome:heart_burst.
+ * Material 3 chrome styling, background/clip, compositor transforms, accessibility and Wave 3 gestures for
+ * AndroidViewBackend. Token tables, ownership rules, bg/clip planning, transform coalescing and spring/ease curves
+ * run in Typed Alien-S (`am_sdk_leaf_s.aln`) for all 11 supported chrome:* roles.
  */
 final class AndroidViewChromeStyle {
 
     private AndroidViewChromeStyle() {}
 
-    /**
-     * Tint (mode 0: M3 color + tintList), restore (1: the record's fg, else black, and a null tint) or apply the app fg
-     * (2) to one view; am_sdk_s_m3_tint_plan picks the setters from mode | b2 TextView, b3 ImageView, b4
+    /** Tint (mode 0: M3 color + tintList), restore (1: the record's fg, else black, and a null tint) or apply the app
+     * fg (2) to one view; am_sdk_s_m3_tint_plan picks the setters from mode | b2 TextView, b3 ImageView, b4
      * PooledTextView, b5 PooledButton, b6 record, b7 icon, b8 app fg, b9 color filter, b10 tint == tintList, b11 M3
-     * tint, b12 tint == plain fg.
-     */
-    static void m3ViewColor(View c, NodeRecord r, int color, ColorStateList tintList, int mode) {
+     * tint, b12 tint == plain fg. */
+    static void m3ViewColor(View c, NodeRecord r, int color, ColorStateList tintList, int mode,
+                            NodeRecord owner, long seq, AndroidViewBackend host, long theme, boolean publish) {
         ImageView iv = (c instanceof ImageView) ? (ImageView) c : null;
         ColorStateList cur = (iv != null) ? iv.getImageTintList() : null;
         int fg = (mode != 1) ? color : (r != null && r.hasFgColor) ? r.fgColorArgb : Color.BLACK;
@@ -68,10 +62,14 @@ final class AndroidViewChromeStyle {
             | (r != null && r.isIcon ? 128 : 0) | (r != null && r.hasFgColor ? 256 : 0)
             | (iv != null && iv.getColorFilter() != null ? 512 : 0);
         int act = m3Plan(in, cur, tintList, fg);
+        /* Plain color getters may reenter: run them before the check (act 16 -> 32 or none). */
+        if ((act & 16) != 0 && (in & 48) == 0) act ^= AndroidViewTypes.showsColor((TextView) c, fg) ? 16 : 48;
+        if (superseded(owner, seq, host, theme, publish)) return;
         if ((act & 1) != 0) {
             /* The tint is read after clearColorFilter (a custom ImageView may reset it there): re-plan if it moved. */
             iv.clearColorFilter();
             if (iv.getImageTintList() != cur) act = m3Plan(in, iv.getImageTintList(), tintList, fg) & ~1;
+            if (superseded(owner, seq, host, theme, publish)) return;
         }
         if ((act & 2) != 0) {
             ColorStateList t = ((act & 4) != 0) ? ColorStateList.valueOf(fg) : tintList;
@@ -90,6 +88,13 @@ final class AndroidViewChromeStyle {
             | (cur != null && !cur.isStateful() && cur.getDefaultColor() == fg ? 4096 : 0), 0, 0, 0, 0);
     }
 
+    /** A callback gave the owner a newer role or, in tint walks, a newer theme or an open publish batch. */
+    private static boolean superseded(NodeRecord owner, long seq, AndroidViewBackend host, long theme,
+                                      boolean publish) {
+        return (owner != null && owner.roleSeq != seq)
+            || (host != null && (host.themeSeq != theme || publish && host.applyBatchDepth > 0));
+    }
+
     /** Modes: 0 publish, 1 restore root, 2 restore child. Actions: 0 prune, 1 tint snapshot, 2 restore live. */
     static int walkPlan(int mode, int role) {
         long plan = TextMeasureCache.scalarOp(6, 10, mode, role, 0, 0);
@@ -101,26 +106,29 @@ final class AndroidViewChromeStyle {
 
     /** Restore the app-authored fgColorArgb (or default), skipping surviving nested tinted chrome. */
     static void clearM3ChildTints(View v, IdentityHashMap<View, NodeRecord> index) {
-        walkChrome(v, 0, null, index, null, walkPlan(1, 0), null, 0L);
+        walkChrome(v, 0, null, index, null, walkPlan(1, 0), null, 0L, null, 0L, false);
     }
 
-    /** Inherit the plan through plain children; restores replan. Stops once owner is superseded. */
+    /** Inherit the plan through plain children; restores replan. Stops once superseded. */
     static void walkChrome(View v, int color, ColorStateList tint, IdentityHashMap<View, NodeRecord> index,
-                           IdentityHashMap<View, Boolean> visited, int action, NodeRecord owner, long seq) {
-        if (action == 0 || v == null || (owner != null && owner.roleSeq != seq)
+                           IdentityHashMap<View, Boolean> visited, int action, NodeRecord owner, long seq,
+                           AndroidViewBackend host, long theme, boolean publish) {
+        if (action == 0 || v == null || superseded(owner, seq, host, theme, publish)
                 || (visited != null && visited.put(v, Boolean.TRUE) != null)) {
             return;
         }
         if (v instanceof TextView || v instanceof ImageView) {
-            m3ViewColor(v, index == null ? null : index.get(v), color, tint, action - 1);
+            m3ViewColor(v, index == null ? null : index.get(v), color, tint, action - 1, owner, seq, host, theme,
+                publish);
         } else if (v instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) v;
             int limit = action == 1 ? group.getChildCount() : -1;
-            for (int i = 0; i < (limit < 0 ? group.getChildCount() : limit); i++) {
+            for (int i = 0; i < (limit < 0 ? group.getChildCount() : limit)
+                    && !superseded(owner, seq, host, theme, publish); i++) {
                 View child = group.getChildAt(i);
                 NodeRecord rec = action == 2 ? (index == null ? null : index.get(child)) : null;
                 int next = rec == null || rec.chromeRoleId() == 0 ? action : walkPlan(2, rec.chromeRoleId());
-                walkChrome(child, color, tint, index, visited, next, owner, seq);
+                walkChrome(child, color, tint, index, visited, next, owner, seq, host, theme, publish);
             }
         }
     }
@@ -134,10 +142,8 @@ final class AndroidViewChromeStyle {
         updateZDirty(rec);
     }
 
-    /**
-     * Apply M3 chrome role styling via Typed Alien-S (8dp/16dp radii and 1dp/0.75dp outlines are derived
-     * from density in float32/float64 math inside the leaf); returns true when background/clip needs flushing.
-     */
+    /** Apply M3 chrome role styling via Typed Alien-S (8dp/16dp radii and 1dp/0.75dp outlines are derived from
+     * density in float32/float64 math inside the leaf); returns true when background/clip needs flushing. */
     static boolean applyChromeRole(NodeRecord rec, int roleId, boolean isDarkSurface, long lightPlan, long darkPlan,
                                    float density, AndroidViewBackend host,
                                    IdentityHashMap<View, NodeRecord> viewIndex,
@@ -149,7 +155,7 @@ final class AndroidViewChromeStyle {
         }
         if ((act & 4) != 0) {
             walkChrome(rec.view, (int) out[1], out[2] != 0L ? AndroidViewTypes.M3_TINT_DARK
-                : AndroidViewTypes.M3_TINT_LIGHT, viewIndex, visited, 1, rec, rec.roleSeq);
+                : AndroidViewTypes.M3_TINT_LIGHT, viewIndex, visited, 1, rec, rec.roleSeq, host, host.themeSeq, false);
         }
         if ((act & 8) != 0) {
             rec.view.setElevation((out[0] * 0.25f) * density);
@@ -262,10 +268,8 @@ final class AndroidViewChromeStyle {
         }
     }
 
-    /**
-     * Stage one half of a programmatic (text, rev) pair (op 0 = rev, 1 = text staged in st.pendingText); once paired,
-     * am_sdk_s_text_rev_op rejects a stale (<) or echo (==) rev and applies a newer one as the watermark.
-     */
+    /** Stage one half of a programmatic (text, rev) pair (op 0 = rev, 1 = text staged in st.pendingText); once paired,
+     * am_sdk_s_text_rev_op rejects a stale (<) or echo (==) rev and applies a newer one as the watermark. */
     static void stageTextPair(EditText et, TextFieldState st, int op, long rev) {
         int r = TextMeasureCache.textRevOp(st.rev, op, rev, 0L, 0L);
         if (r <= 0) return;
@@ -454,34 +458,6 @@ final class AndroidViewChromeStyle {
         }
     }
 
-    /** Is act legal for action (-1: timer) from g to scratch w? act = FSM bits | kind << 3. */
-    private static boolean legalMotion(
-        int action, int act, long facts, long sy, int pid, long time, long[] g, long[] w, long[] out) {
-        if (action == MotionEvent.ACTION_DOWN) {
-            return act == ((facts & 2) != 0 && g[B_LONG_PRESS] != 0 ? 3 : 1) && w[0] == pid && w[1] == time
-                && w[2] == (int) w[2] && w[3] == (int) w[3] && w[4] == 0;
-        }
-        if (w[1] != g[1] || w[2] != g[2] || w[3] != g[3]) return false;
-        if (action < 0) {
-            boolean armed = g[B_LONG_PRESS] != 0 && (g[4] & 7) == 0 && g[0] != -1;
-            return act == (armed ? 1 : 0) && w[0] == g[0] && w[4] == (armed ? 2 : g[4]);
-        }
-        if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN) {
-            return act == 1 && w[0] == -1 && w[4] == (g[4] | 4);
-        }
-        if ((facts & 1) == 0) return act == 0 && w[0] == g[0] && w[4] == g[4];
-        if (action != MotionEvent.ACTION_UP) return (act & ~1) == 0 && w[0] == g[0] && w[4] == (g[4] | act);
-        if (w[0] != -1 || w[4] != g[4] && w[4] != (g[4] | 1)) return false;
-        if ((g[4] & 2) != 0) return act == 5;
-        if (act == 1 || (g[4] & 4) != 0 || (facts & 19) != 19) return act == 1;
-        if (act == 9) return w[4] == 0 && g[B_LONG_PRESS] != 0;
-        if (act == 25) return w[4] == 1 && g[B_REFRESH] != 0 && (facts & 8) == 0 && sy == 0
-            && out[1] >= 1024 && out[1] <= 536870911;
-        // A vertical scroll owner admits only LEFT / RIGHT swipes.
-        return act == 17 && w[4] == 1 && g[B_SWIPE] != 0 && out[0] >= 1 && out[0] <= ((facts & 4) != 0 ? 2 : 4)
-            && out[3] >= 1 && out[3] <= 500 && (out[1] + 536870912L | out[2] + 536870912L) >>> 30 == 0;
-    }
-
     /** needTouch = a LONG_PRESS / SWIPE / REFRESH handler is bound; the FSM and classifier run in Typed Alien-S. */
     static void updateWave3GestureTouchListener(final long id, final NodeRecord rec, boolean needTouch,
                                                 final AndroidViewBackend host) {
@@ -496,26 +472,20 @@ final class AndroidViewChromeStyle {
             return;
         }
         final long[] g = rec.binds;
-        final long[] work = new long[g.length];
         final long[] out = new long[4];
         rec.gestureListener = new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent ev) {
                 // A listener retained across unbind/destroy must not observe a reused record.
                 if (rec.gestureListener != this) return false;
                 AndroidViewTypes.AlienScrollView sv = rec.scrollView;
-                int action = ev.getActionMasked();
                 long facts = (long) floatToRawIntBits(host.getDensity()) << 32 | (long) ev.getPointerId(0) << 16
-                    | action << 8 | 128 | (g[0] >= 0 && ev.findPointerIndex((int) g[0]) >= 0 ? 1 : 0)
+                    | ev.getActionMasked() << 8 | 128 | (g[0] >= 0 && ev.findPointerIndex((int) g[0]) >= 0 ? 1 : 0)
                     | (rec.hasFlag(TextMeasureCache.NF_ENABLED) ? 2 : 0) | (sv != null ? 4 : 0)
                     | (rec.hasFlag(TextMeasureCache.NF_REFRESHING) ? 8 : 0) | (id != 0 ? 16 : 0);
-                System.arraycopy(g, 0, work, 0, g.length);
                 long sy = sv == null ? 0 : sv.ss[TextMeasureCache.SS_COMMITTED_Y];
-                int act = TextMeasureCache.gestureOp(work, 4, ev.getEventTime(), floatToRawIntBits(ev.getRawX()),
+                int act = TextMeasureCache.gestureOp(g, 7, ev.getEventTime(), floatToRawIntBits(ev.getRawX()),
                     floatToRawIntBits(ev.getRawY()), facts, sy, out) - 256;
-                if (!legalMotion(action, act, facts, sy, ev.getPointerId(0), ev.getEventTime(), g, work, out)) {
-                    throw new UnsatisfiedLinkError("Invalid SDK motion plan");
-                }
-                System.arraycopy(work, 0, g, 0, 5); // not handler/epochs
+                if (act < 0 || act > 25) throw new UnsatisfiedLinkError("Invalid SDK motion plan");
                 if (act != 0) cancelLongPress(uiHandler, rec);
                 if (act == 3) {
                     rec.pendingLongPressRunnable = new Runnable() {
@@ -526,15 +496,10 @@ final class AndroidViewChromeStyle {
                                 rec.pendingLongPressRunnable = null;
                                 return;
                             }
-                            System.arraycopy(g, 0, work, 0, g.length);
-                            int fire = TextMeasureCache.gestureOp(work, 5, 0, 0, 0, 0, 0, null);
-                            if (!legalMotion(-1, fire, 0, 0, 0, 0, g, work, null)) {
-                                throw new UnsatisfiedLinkError("Invalid SDK timer plan");
-                            }
-                            rec.pendingLongPressRunnable = null; // only after validation
-                            if (fire == 0) return;
-                            g[4] = work[4];
-                            lp.onLongPress(id, g[B_LONG_PRESS], g[B_LONG_PRESS + 1]);
+                            int fire = TextMeasureCache.gestureOp(g, 8, 0, 0, 0, 0, 0, null);
+                            if ((fire & ~1) != 256) throw new UnsatisfiedLinkError("Invalid SDK timer plan");
+                            rec.pendingLongPressRunnable = null;
+                            if (fire == 257) lp.onLongPress(id, g[B_LONG_PRESS], g[B_LONG_PRESS + 1]);
                         }
                     };
                     uiHandler.postDelayed(rec.pendingLongPressRunnable, AlienGestureClassifier.LONG_PRESS_MIN_MS);

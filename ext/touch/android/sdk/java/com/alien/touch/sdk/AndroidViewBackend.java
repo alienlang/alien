@@ -63,17 +63,17 @@ import java.util.concurrent.atomic.AtomicLong;
 import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 
 /**
- * AlienTouch android.view backend: q4 AlienLayoutViewGroup layout, virtualized rebased LAZY_LIST, SCROLL_VIEW,
- * TEXT_FIELD (text_rev IME echo suppression, composing-safe), TOGGLE, BUTTON, TEXT (StaticLayout measurement),
- * IMAGE, PROGRESS, SPACER, and PRESENT_STACK modal overlays with Back dismissal. Nodes live in one unboxed O(1)
- * LongObjMap<NodeRecord>. UI thread only.
+ * AlienTouch android.view backend: q4 layout, virtualized LAZY_LIST, SCROLL_VIEW, TEXT_FIELD (composing-safe text_rev),
+ * TOGGLE, BUTTON, TEXT, IMAGE, PROGRESS, SPACER and PRESENT_STACK modals with Back. UI thread only; O(1) node table.
  */
 public final class AndroidViewBackend implements AlienViewBackend {
 
     private boolean isDarkSurface;
     private boolean hasThemeInit;
     private boolean chromeDirty;
-    private int applyBatchDepth;
+    long themeSeq; /* Bumped by each theme commit, apart from roleSeq: a tint walk holding an older value stops. */
+    int applyBatchDepth;
+    private int tintRestoreDepth; /* Restore walks in flight: their tabs are delisted. */
     private boolean publishingCommit;
     /* Wave 3 worklists: dense dirty image ids (index = NodeRecord.dirtyImageSlot), step 2 replaced keys (bit =
      * unpin), and the step 3 queue of (id, request gen) pairs with pinned hit bitmaps (null = fetch). */
@@ -445,7 +445,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     /** Test the node and its ancestors for tinted chrome, stopping before the root container. */
     private boolean inTintedChrome(NodeRecord rec) {
-        if (rec == null || tintedChromeNodes.isEmpty()) return false;
+        if (rec == null || tintedChromeNodes.isEmpty() && tintRestoreDepth == 0) return false;
         View v = rec.view;
         while (!AndroidViewTypes.isTintedChrome(rec)) {
             android.view.ViewParent parent = v == null ? null : v.getParent();
@@ -465,29 +465,45 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
-    /** Drain in order. The tint index holds only tinted nodes: no op 10, one visited set per publish. */
+    /** A table's ids, taken before any callback: a reentrant insert may rehash its slots. */
+    private static long[] snapshotIds(AmProtocol.LongTable t) {
+        long[] ids = new long[t.size()];
+        for (int i = 0, n = 0; n < ids.length; i++) {
+            if (t.isSlotOccupied(i)) ids[n++] = t.keyAt(i);
+        }
+        return ids;
+    }
+
+    /** Drain in order. The tint index holds only tinted nodes: no op 10; a superseded walk drops the visited set.
+     * Each other id is consumed before its callbacks. A batch one leaves open keeps the rest until it closes. */
     private void flushNodes(AmProtocol.LongSet ids) {
         if (ids.isEmpty()) return;
         boolean tinting = ids == tintedChromeNodes;
         IdentityHashMap<View, Boolean> visited = tinting ? new IdentityHashMap<>() : null;
         ColorStateList tint = isDarkSurface ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT;
-        int cap = ids.capacity();
-        for (int i = 0; i < cap; i++) {
-            if (!ids.isSlotOccupied(i)) continue;
-            long id = ids.keyAt(i);
-            NodeRecord rec = nodes.get(id);
-            if (rec == null) continue;
-            if (ids == dirtyBackgroundNodes) {
-                if (rec.hasFlag(TextMeasureCache.NF_BG_DIRTY)) AndroidViewChromeStyle.applyBackground(rec, viewPool);
-            } else if (tinting) {
-                AndroidViewChromeStyle.walkChrome(rec.view, tint.getDefaultColor(), tint, viewToNode, visited,
-                    1, null, 0L);
-            } else if (rec.view instanceof ImageView && !rec.isIcon && rec.assetId != null
-                    && !rec.assetId.isEmpty() && !rec.assetId.startsWith("icon:")) {
-                loadBundledAssetAsync(id, rec, rec.assetId);
+        long theme = themeSeq;
+        try {
+            for (long id : snapshotIds(ids)) {
+                if (applyBatchDepth > 0) break;
+                NodeRecord rec = (tinting ? ids.contains(id) : ids.remove(id)) ? nodes.get(id) : null;
+                if (rec == null) continue;
+                if (ids == dirtyBackgroundNodes) {
+                    if (rec.hasFlag(TextMeasureCache.NF_BG_DIRTY))
+                        AndroidViewChromeStyle.applyBackground(rec, viewPool);
+                } else if (tinting) {
+                    long seq = rec.roleSeq;
+                    long tseq = themeSeq;
+                    AndroidViewChromeStyle.walkChrome(rec.view, tint.getDefaultColor(), tint, viewToNode, visited,
+                        1, rec, seq, this, theme, true);
+                    if (rec.roleSeq != seq || themeSeq != tseq) visited = new IdentityHashMap<>();
+                } else if (rec.view instanceof ImageView && !rec.isIcon && rec.assetId != null
+                        && !rec.assetId.isEmpty() && !rec.assetId.startsWith("icon:")) {
+                    loadBundledAssetAsync(id, rec, rec.assetId);
+                }
             }
+        } finally {
+            chromeDirty |= tinting && applyBatchDepth > 0;
         }
-        if (!tinting) ids.clear();
     }
 
     @Override
@@ -532,7 +548,24 @@ public final class AndroidViewBackend implements AlienViewBackend {
         int clear = (tr & 1) != 0 ? AndroidViewChromeStyle.walkPlan(1, 0) : 0;
         final long seq = role == null ? rec.roleSeq : ++rec.roleSeq;
         if (role != null) rec.a11yRole = role;
-        AndroidViewChromeStyle.walkChrome(rec.view, 0, null, viewToNode, null, clear, rec, seq);
+        /* Leaving tinted: delist first, so no publish or re-theme re-tints restored views; a throw relists. */
+        if (clear != 0) tintedChromeNodes.remove(nodeId);
+        tintRestoreDepth++;
+        try {
+            AndroidViewChromeStyle.walkChrome(rec.view, 0, null, viewToNode, null, clear, rec, seq, null, 0L, false);
+        } catch (RuntimeException | Error e) {
+            if (clear != 0 && rec.roleSeq == seq) {
+                tintedChromeNodes.add(nodeId);
+                chromeDirty = true;
+                /* A callback may have re-themed: restyle the state only; the next publish writes the views. */
+                TextMeasureCache.chromeApply(rec.state, oldId, isDarkSurface ? 1 : 0, density, new long[3]);
+                rec.setFlag(TextMeasureCache.NF_BG_DIRTY, true);
+                dirtyBackgroundNodes.add(nodeId);
+            }
+            throw e;
+        } finally {
+            tintRestoreDepth--;
+        }
         if ((tr & 2) != 0 && rec.roleSeq == seq) AndroidViewChromeStyle.restoreAppChromeProps(rec, oldId);
         /* A callback destroyed the node or wrote a newer role. */
         if (rec.roleSeq != seq) return false;
@@ -562,17 +595,20 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (hasThemeInit && isDarkSurface == dark) return;
         hasThemeInit = true;
         isDarkSurface = dark;
+        themeSeq++;
         rootContainer.setBackgroundColor((int) plan);
         AndroidViewTypes.setBarAppearance(context, dark);
         chromeDirty = true;
-        int cap = nodes.capacity();
         /* Re-theme every chrome role but chrome:root (id 1), which drives this sync; one visited set keeps the
-         * nested tint walks O(N) (all tinted roles share the theme's tint). */
+         * nested tint walks O(N) (all tinted roles share the theme's tint). A superseded walk drops the set. */
         IdentityHashMap<View, Boolean> visited = new IdentityHashMap<>();
-        for (int i = 0; i < cap; i++) {
-            if (!nodes.isSlotOccupied(i)) continue;
-            NodeRecord r = nodes.valueAt(i);
-            if (r != null && r.chromeRoleId() > 1) applyChromeRole(nodes.keyAt(i), r, r.chromeRoleId(), null, visited);
+        for (long id : snapshotIds(nodes)) {
+            NodeRecord r = nodes.get(id);
+            if (r == null || r.chromeRoleId() <= 1
+                    || !tintedChromeNodes.contains(id) && AndroidViewTypes.isTintedChrome(r)) continue;
+            long tseq = themeSeq;
+            boolean kept = applyChromeRole(id, r, r.chromeRoleId(), null, visited);
+            if (!kept || themeSeq != tseq) visited = new IdentityHashMap<>();
         }
     }
 
@@ -1567,7 +1603,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
             long lightPlan = root ? planTheme(false) : 0, darkPlan = root ? planTheme(true) : 0;
             int act = TextMeasureCache.styleOp(rec.state, propId, value, density, out);
             if ((act & ~255) != 256) throw new UnsatisfiedLinkError("Invalid SDK style plan");
+            long seq = rec.roleSeq;
             if ((act & 2) != 0) applyThemePlan(propOut[1] != 0L, propOut[1] != 0L ? darkPlan : lightPlan);
+            if (rec.roleSeq != seq) return;
             if ((act & 1) != 0) markBackgroundDirty(id, rec);
             if ((act & 16) != 0) {
                 if (v.getZ() != (float) value) v.setZ(value);
@@ -1594,7 +1632,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (op == 12) {
             rec.fgColorArgb = arg;
             rec.hasFgColor = true;
-            if (rec.isIcon && v instanceof ImageView) AndroidViewChromeStyle.m3ViewColor(v, rec, arg, null, 2);
+            if (rec.isIcon && v instanceof ImageView)
+                AndroidViewChromeStyle.m3ViewColor(v, rec, arg, null, 2, null, 0L, null, 0L, false);
         }
         if (op == 16) applyInputType(rec, (EditText) v, arg);
         else if (op == 17) ((EditText) v).setImeOptions(arg);

@@ -21,16 +21,9 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Android Activity hosting the 10,000-row virtualized pulse_feed AlienTouch app.
- *
- * Automatically loads an embedded release AOT module when linked with
- * -DALIEN_TOUCH_ANDROID_EMBED_AOT (unless --ez use_aot false is explicitly passed)
- * or falls back to assets/pulse_feed.ambc for the dev register VM.
- *
- * Passing --ez bench_scroll true executes an Android host-turn microbenchmark
- * (32 warmup turns + 3 runs x 500 scroll turns, yielding to the Looper between
- * runs to avoid UI-thread ANRs) across the 10,000-row feed and logs JSON
- * p50/p95/p99 multi-run timings to Log.i("AlienTouchBench", ...).
+ * Hosts the 10,000-row virtualized pulse_feed app: the embedded release AOT module when linked with
+ * -DALIEN_TOUCH_ANDROID_EMBED_AOT (unless --ez use_aot false), else assets/pulse_feed.ambc on the dev register VM.
+ * --ez bench_scroll true runs the host-turn microbenchmark and logs JSON p50/p95/p99 to tag AlienTouchBench.
  */
 public final class AlienPulseFeedActivity extends AndroidViewTypes.HostActivity {
     private static final String LOG_TAG = "AlienTouch";
@@ -173,12 +166,8 @@ public final class AlienPulseFeedActivity extends AndroidViewTypes.HostActivity 
         routeIncomingDeepLinkIntent(intent);
     }
 
-    /**
-     * Execute the Android host-turn microbenchmark (32 warmup turns +
-     * 3 timed runs x 500 scroll turns) across the mounted LAZY_LIST, posting
-     * between runs so the Android UI Looper stays responsive (zero ANR risk)
-     * while timing each turn synchronously and emitting honest multi-run JSON stats.
-     */
+    /** Host-turn microbenchmark on the mounted LAZY_LIST: 32 warmup turns, then 3 synchronously timed runs of 500
+     * scroll turns, posted between runs so the UI Looper stays responsive (no ANR); emits multi-run JSON stats. */
     private void startScrollBenchmark() {
         final long[] allSamplesNs = new long[BENCH_RUNS * BENCH_FRAMES];
         final long[] runP50Ns = new long[BENCH_RUNS];

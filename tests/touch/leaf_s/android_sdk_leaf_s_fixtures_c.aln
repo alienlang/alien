@@ -438,13 +438,38 @@
       "    return 0;\n"
       "  }\n"
       "  private static int reentryProbes(Context ctx) {\n"
-      "    int code = supersedeProbe(ctx);\n"
+      "    int code = ordinaryBatchProbe(ctx);\n"
+      "    if (code == 0) code = supersedeProbe(ctx);\n"
       "    if (code == 0) code = relightProbe(ctx);\n"
       "    if (code == 0) code = recreateProbe(ctx);\n"
       "    if (code == 0) code = teardownProbe(ctx);\n"
       "    if (code == 0) code = siblingProbe(ctx);\n"
       "    if (code == 0) code = rejectedNestedProbe(ctx);\n"
       "    if (code == 0) code = staleProgressProbe(ctx);\n"
+      "    if (code == 0) code = publishOwnerProbe(ctx);\n"
+      "    if (code == 0) code = recycledRootProbe(ctx);\n"
+      "    if (code == 0) code = clearOwnerProbe(ctx);\n"
+      "    if (code == 0) code = publishThemeProbe(ctx);\n"
+      "    if (code == 0) code = roleThemeProbe(ctx);\n"
+      "    if (code == 0) code = getterThemeProbe(ctx);\n"
+      "    if (code == 0) code = nestedSurvivorProbe(ctx);\n"
+      "    if (code == 0) code = untintedLaterProbe(ctx);\n"
+      "    if (code == 0) code = stoppedLoopProbe(ctx);\n"
+      "    if (code == 0) code = drainReentryProbe(ctx);\n"
+      "    if (code == 0) code = assetReentryProbe(ctx);\n"
+      "    if (code == 0) code = reopenPaintProbe(ctx);\n"
+      "    if (code == 0) code = reopenAssetProbe(ctx);\n"
+      "    if (code == 0) code = reopenRecreateProbe(ctx);\n"
+      "    if (code == 0) code = reopenBetweenProbe(ctx);\n"
+      "    if (code == 0) code = reopenTintProbe(ctx);\n"
+      "    if (code == 0) code = reopenNestedProbe(ctx);\n"
+      "    if (code == 0) code = reopenSetterProbe(ctx);\n"
+      "    if (code == 0) code = fieldColorProbe(ctx);\n"
+      "    if (code == 0) code = throwingTintProbe(ctx);\n"
+      "    if (code == 0) code = restoreReentryProbe(ctx);\n"
+      "    if (code == 0) code = throwingRestoreProbe(ctx);\n"
+      "    if (code == 0) code = themedRestoreProbe(ctx);\n"
+      "    if (code == 0) code = movedRestoreProbe(ctx);\n"
       "    return code;\n"
       "  }\n"))
 
@@ -529,10 +554,826 @@
       "    return 0;\n"
       "  }\n"))
 
+  ;; Reentry from publish must stop at the first sibling. A re-theme must not queue the reused root's background.
+  (def- jvm-owner-probes () -> str
+    (cat
+      "  private static int publishOwnerProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    AndroidViewTypes.NodeRecord owner = tab(b, 680);\n"
+      "    Runnable[] hook = pair(b, ctx, 680);\n"
+      "    hook[0] = () -> b.setPropString(680, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "    b.onCommitPublished(1, 1, 1);\n"
+      "    chk(owner.a11yRole.equals(\"button\") && owner.chromeRoleId() == 0, \"owner not superseded\");\n"
+      "    if (textColor(b, 681) != 0xFF123456) return 213;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  private static int recycledRootProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    b.createView(682, AmProtocol.VIEW_BOX);\n"
+      "    b.setPropInt(682, AmProtocol.PROP_BG_RGBA, -1);\n"
+      "    b.setPropString(682, AmProtocol.PROP_A11Y_ROLE, \"chrome:root\");\n"
+      "    AndroidViewTypes.NodeRecord root = recOf(b, 682);\n"
+      "    long inc = root.incarnation;\n"
+      "    tab(b, 683);\n"
+      "    armTint(b, ctx, 683)[0] = () -> {\n"
+      "      b.destroyView(682);\n"
+      "      b.createView(682, AmProtocol.VIEW_BOX);\n"
+      "    };\n"
+      "    b.beginApplyBatch();\n"
+      "    b.setPropInt(682, AmProtocol.PROP_BG_RGBA, 0x101010FF);\n"
+      "    chk((Boolean) field(b, \"isDarkSurface\") && recOf(b, 682) == root && root.incarnation != inc,\n"
+      "        \"dark theme did not recycle the root\");\n"
+      "    AmProtocol.LongSet dirty = (AmProtocol.LongSet) field(b, \"dirtyBackgroundNodes\");\n"
+      "    if (dirty.contains(682) || root.hasFlag(TextMeasureCache.NF_BG_DIRTY)) return 214;\n"
+      "    b.endApplyBatch();\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; A callback supersedes the owner between two writes to one child, or commits a newer theme between children.
+  (def- jvm-stale-walk-probes () -> str
+    (cat
+      "  private static int clearOwnerProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    AndroidViewTypes.NodeRecord owner = tab(b, 684);\n"
+      "    FilterImage iv = new FilterImage(ctx, true) {\n"
+      "      @Override\n"
+      "      public void clearColorFilter() {\n"
+      "        super.clearColorFilter();\n"
+      "        b.setPropString(684, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "      }\n"
+      "    };\n"
+      "    ((android.view.ViewGroup) owner.view).addView(iv);\n"
+      "    b.onCommitPublished(1, 1, 1);\n"
+      "    chk(iv.f == null && owner.chromeRoleId() == 0, \"owner not superseded by clearColorFilter\");\n"
+      "    if (iv.getImageTintList() != null) return 215;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  /* A light chrome:root; the returned write turns the theme dark and publishes it. */\n"
+      "  private static Runnable darkener(AndroidViewBackend b, long id) {\n"
+      "    b.createView(id, AmProtocol.VIEW_BOX);\n"
+      "    b.setPropInt(id, AmProtocol.PROP_BG_RGBA, -1);\n"
+      "    b.setPropString(id, AmProtocol.PROP_A11Y_ROLE, \"chrome:root\");\n"
+      "    return () -> {\n"
+      "      b.setPropInt(id, AmProtocol.PROP_BG_RGBA, 0x101010FF);\n"
+      "      b.onCommitPublished(2, 2, 2);\n"
+      "      chk((Boolean) field(b, \"isDarkSurface\"), \"callback did not darken the theme\");\n"
+      "    };\n"
+      "  }\n"
+      "  private static int publishThemeProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    Runnable dark = darkener(b, 685);\n"
+      "    tab(b, 686);\n"
+      "    pair(b, ctx, 686)[0] = dark;\n"
+      "    b.onCommitPublished(1, 1, 1);\n"
+      "    if (textColor(b, 687) != 0xFFE8DEF8) return 216;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  private static int roleThemeProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    Runnable dark = darkener(b, 688);\n"
+      "    b.createView(689, AmProtocol.VIEW_BOX);\n"
+      "    pair(b, ctx, 689)[0] = dark;\n"
+      "    b.setPropString(689, AmProtocol.PROP_A11Y_ROLE, \"chrome:tab_active\");\n"
+      "    if (textColor(b, 690) != 0xFFE8DEF8) return 217;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; A getter commits a newer theme before the walk's first setter, with no filter to clear: two on the image,
+  ;; then the two on its current tint, which run inside m3Plan.
+  (def- jvm-getter-probe () -> str
+    (cat
+      "  private static void runOnce(Runnable[] hook) {\n"
+      "    Runnable h = hook[0];\n"
+      "    hook[0] = null;\n"
+      "    if (h != null) h.run();\n"
+      "  }\n"
+      "  /* A custom tint: kind 2 arms isStateful, kind 3 getDefaultColor. */\n"
+      "  private static android.content.res.ColorStateList hooked(int kind, Runnable[] hook) {\n"
+      "    return new android.content.res.ColorStateList(0xFF000001, false) {\n"
+      "      @Override\n"
+      "      public boolean isStateful() {\n"
+      "        if (kind == 2) runOnce(hook);\n"
+      "        return super.isStateful();\n"
+      "      }\n"
+      "      @Override\n"
+      "      public int getDefaultColor() {\n"
+      "        if (kind == 3) runOnce(hook);\n"
+      "        return super.getDefaultColor();\n"
+      "      }\n"
+      "    };\n"
+      "  }\n"
+      "  /* Each kind from a publish then a role write. Exits 218..221: the image's tint then filter getter.\n"
+      "     Exits 225 + mask: the current tint's isStateful (bits 1, 2) then getDefaultColor (bits 4, 8). */\n"
+      "  private static int getterThemeProbe(Context ctx) {\n"
+      "    int mask = 0;\n"
+      "    for (int kind = 0; kind < 4; kind++) {\n"
+      "      for (boolean write : new boolean[]{false, true}) {\n"
+      "        final int k = kind;\n"
+      "        AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "        Runnable dark = darkener(b, 691);\n"
+      "        b.createView(692, AmProtocol.VIEW_BOX);\n"
+      "        if (!write) b.setPropString(692, AmProtocol.PROP_A11Y_ROLE, \"chrome:tab_active\");\n"
+      "        Runnable[] hook = new Runnable[1];\n"
+      "        FilterImage iv = new FilterImage(ctx, false) {\n"
+      "          @Override\n"
+      "          public android.content.res.ColorStateList getImageTintList() {\n"
+      "            android.content.res.ColorStateList t = super.getImageTintList();\n"
+      "            if (k == 0) runOnce(hook);\n"
+      "            return t;\n"
+      "          }\n"
+      "          @Override\n"
+      "          public android.graphics.ColorFilter getColorFilter() {\n"
+      "            if (k == 1) runOnce(hook);\n"
+      "            return super.getColorFilter();\n"
+      "          }\n"
+      "        };\n"
+      "        ((android.view.ViewGroup) recOf(b, 692).view).addView(iv);\n"
+      "        if (kind >= 2) iv.setImageTintList(hooked(kind, hook));\n"
+      "        hook[0] = dark;\n"
+      "        if (write) b.setPropString(692, AmProtocol.PROP_A11Y_ROLE, \"chrome:tab_active\");\n"
+      "        else b.onCommitPublished(1, 1, 1);\n"
+      "        chk(hook[0] == null, \"image or tint getter not reached\");\n"
+      "        if (iv.getImageTintList().getDefaultColor() != 0xFFE8DEF8) {\n"
+      "          if (kind < 2) return 218 + 2 * kind + (write ? 1 : 0);\n"
+      "          mask |= 1 << (2 * (kind - 2) + (write ? 1 : 0));\n"
+      "        }\n"
+      "        b.destroy();\n"
+      "      }\n"
+      "    }\n"
+      "    return mask == 0 ? 0 : 225 + mask;\n"
+      "  }\n"))
+
+  ;; A callback moves tinted tab B out of tab A and destroys A mid-walk: B still needs its own walk, also when
+  ;; inserts rehash the walked table and leave B's new slot behind the walk or past its old capacity.
+  (def- jvm-survivor-probe () -> str
+    (cat
+      "  private static int slotOf(AmProtocol.LongTable t, long id) {\n"
+      "    int i = 0;\n"
+      "    while (!t.isSlotOccupied(i) || t.keyAt(i) != id) i++;\n"
+      "    return i;\n"
+      "  }\n"
+      "  /* Exits 222 / 223: the walk runs from a publish / a re-theme. Exits 224 / 225: the same across a rehash. */\n"
+      "  private static int nestedSurvivorProbe(Context ctx) {\n"
+      "    for (int k = 0; k < 4; k++) {\n"
+      "      boolean retheme = (k & 1) != 0, grow = k >= 2;\n"
+      "      AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "      b.createView(700, AmProtocol.VIEW_BOX);\n"
+      "      if (retheme) {\n"
+      "        b.setPropInt(700, AmProtocol.PROP_BG_RGBA, -1);\n"
+      "        b.setPropString(700, AmProtocol.PROP_A11Y_ROLE, \"chrome:root\");\n"
+      "      }\n"
+      "      b.setRoot(700);\n"
+      "      tab(b, 701);\n"
+      "      tab(b, 702);\n"
+      "      b.insertChild(700, 701, 0);\n"
+      "      b.insertChild(701, 702, 0);\n"
+      "      Runnable[] hook = pair(b, ctx, 702);\n"
+      "      if (retheme) b.onCommitPublished(1, 1, 1);\n"
+      "      AmProtocol.LongTable t = (AmProtocol.LongTable) field(b, retheme ? \"nodes\" : \"tintedChromeNodes\");\n"
+      "      int at = slotOf(t, 701), cap = t.capacity();\n"
+      "      chk(at < slotOf(t, 702), \"tab A must drain first\");\n"
+      "      hook[0] = () -> {\n"
+      "        b.removeChild(701, 702);\n"
+      "        b.insertChild(700, 702, 1);\n"
+      "        for (long id = 720; grow && id < 920; id++) tab(b, id);\n"
+      "        b.destroyView(701);\n"
+      "      };\n"
+      "      if (retheme) b.setPropInt(700, AmProtocol.PROP_BG_RGBA, 0x101010FF);\n"
+      "      else b.onCommitPublished(1, 1, 1);\n"
+      "      chk(recOf(b, 701) == null && recOf(b, 702).view.getParent() == recOf(b, 700).view, \"B not moved\");\n"
+      "      chk(!grow || t.capacity() > cap && (slotOf(t, 702) <= at || slotOf(t, 702) >= cap), \"B not stranded\");\n"
+      "      if (textColor(b, 703) != (retheme ? 0xFFE8DEF8 : 0xFF1D192B)) return 222 + k;\n"
+      "      b.destroy();\n"
+      "    }\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; A callback untints a later snapshot id (exit 241), or supersedes the owner before its loop fetches the next
+  ;; child (exit 242).
+  (def- jvm-snapshot-probes () -> str
+    (cat
+      "  private static int untintedLaterProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    tab(b, 830);\n"
+      "    tab(b, 832);\n"
+      "    Runnable[] hook = armTint(b, ctx, 830);\n"
+      "    pair(b, ctx, 832);\n"
+      "    AmProtocol.LongTable tinted = (AmProtocol.LongTable) field(b, \"tintedChromeNodes\");\n"
+      "    chk(slotOf(tinted, 830) < slotOf(tinted, 832), \"first tab must drain first\");\n"
+      "    hook[0] = () -> b.setPropString(832, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "    b.onCommitPublished(1, 1, 1);\n"
+      "    chk(hook[0] == null && recOf(b, 832).chromeRoleId() == 0, \"later tab not untinted\");\n"
+      "    if (textColor(b, 833) != 0xFF123456) return 241;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  private static int stoppedLoopProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    AndroidViewTypes.NodeRecord owner = tab(b, 840);\n"
+      "    final int[] reads = new int[1];\n"
+      "    android.view.ViewGroup box = new android.view.ViewGroup(ctx) {\n"
+      "      @Override\n"
+      "      public android.view.View getChildAt(int i) {\n"
+      "        reads[0]++;\n"
+      "        return super.getChildAt(i);\n"
+      "      }\n"
+      "    };\n"
+      "    Runnable[] hook = new Runnable[1];\n"
+      "    box.addView(new android.widget.TextView(ctx) {\n"
+      "      @Override\n"
+      "      public void setTextColor(int color) {\n"
+      "        super.setTextColor(color);\n"
+      "        runOnce(hook);\n"
+      "      }\n"
+      "    });\n"
+      "    box.addView(new android.widget.TextView(ctx));\n"
+      "    ((android.view.ViewGroup) owner.view).addView(box);\n"
+      "    hook[0] = () -> {\n"
+      "      b.setPropString(840, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "      reads[0] = 0;\n"
+      "    };\n"
+      "    b.onCommitPublished(1, 1, 1);\n"
+      "    chk(hook[0] == null && owner.chromeRoleId() == 0, \"owner not superseded mid-loop\");\n"
+      "    if (reads[0] != 0) return 242;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; A background drain callback queues, flushes or destroys another node mid-walk: queued work must survive.
+  (def- jvm-drain-reentry-probe () -> str
+    (cat
+      "  /* A box whose next color write runs the armed hook once. */\n"
+      "  private static Runnable[] armBg(AndroidViewBackend b, long id) {\n"
+      "    b.createView(id, AmProtocol.VIEW_BOX);\n"
+      "    Runnable[] hook = new Runnable[1];\n"
+      "    recOf(b, id).view.setBackground(new android.graphics.drawable.ColorDrawable(0) {\n"
+      "      @Override\n"
+      "      public void setColor(int c) {\n"
+      "        super.setColor(c);\n"
+      "        runOnce(hook);\n"
+      "      }\n"
+      "    });\n"
+      "    return hook;\n"
+      "  }\n"
+      "  private static boolean painted(AndroidViewBackend b, long id, int argb) {\n"
+      "    AndroidViewTypes.NodeRecord rec = recOf(b, id);\n"
+      "    android.graphics.drawable.Drawable d = rec.view.getBackground();\n"
+      "    return d != null && colorOf(d) == argb && !rec.hasFlag(TextMeasureCache.NF_BG_DIRTY);\n"
+      "  }\n"
+      "  /* 243: the callback stages a node outside the drain. 244: it re-stages an already drained one.\n"
+      "   * 245: it drains a later one itself. 246: it destroys a later one. */\n"
+      "  private static int drainReentryProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    AmProtocol.LongSet bg = (AmProtocol.LongSet) field(b, \"dirtyBackgroundNodes\");\n"
+      "    Runnable[] hook = armBg(b, 850);\n"
+      "    armBg(b, 851);\n"
+      "    hook[0] = () -> {\n"
+      "      b.beginApplyBatch();\n"
+      "      b.setPropInt(851, AmProtocol.PROP_BG_RGBA, 0x222222FF);\n"
+      "    };\n"
+      "    b.beginApplyBatch();\n"
+      "    b.setPropInt(850, AmProtocol.PROP_BG_RGBA, 0x111111FF);\n"
+      "    b.endApplyBatch();\n"
+      "    chk(hook[0] == null && (Integer) field(b, \"applyBatchDepth\") == 1, \"batch not reopened\");\n"
+      "    b.endApplyBatch();\n"
+      "    if (!painted(b, 851, 0xFF222222) || !bg.isEmpty()) return 243;\n"
+      "    for (int code = 244; code <= 246; code++) {\n"
+      "      long one = 2L * code + 400, two = one + 1;\n"
+      "      Runnable[] h1 = armBg(b, one), h2 = armBg(b, two);\n"
+      "      b.beginApplyBatch();\n"
+      "      b.setPropInt(one, AmProtocol.PROP_BG_RGBA, 0x333333FF);\n"
+      "      b.setPropInt(two, AmProtocol.PROP_BG_RGBA, 0x333333FF);\n"
+      "      boolean low = slotOf(bg, one) < slotOf(bg, two);\n"
+      "      long early = low ? one : two, late = low ? two : one;\n"
+      "      Runnable[] armed = (code == 244) == low ? h2 : h1;\n"
+      "      if (code == 244) armed[0] = () -> {\n"
+      "        b.beginApplyBatch();\n"
+      "        b.setPropInt(early, AmProtocol.PROP_BG_RGBA, 0x444444FF);\n"
+      "      };\n"
+      "      else if (code == 245) armed[0] = () -> {\n"
+      "        b.beginApplyBatch();\n"
+      "        b.setPropInt(late, AmProtocol.PROP_BG_RGBA, 0x444444FF);\n"
+      "        b.endApplyBatch();\n"
+      "        chk(painted(b, late, 0xFF444444) && bg.isEmpty(), \"nested drain\");\n"
+      "      };\n"
+      "      else armed[0] = () -> b.destroyView(late);\n"
+      "      b.endApplyBatch();\n"
+      "      chk(armed[0] == null, \"hook not reached\");\n"
+      "      if (code == 244) b.endApplyBatch();\n"
+      "      boolean ok = code == 244 ? painted(b, early, 0xFF444444) && painted(b, late, 0xFF333333)\n"
+      "          : code == 245 ? painted(b, early, 0xFF333333) && painted(b, late, 0xFF444444)\n"
+      "          : painted(b, early, 0xFF333333) && recOf(b, late) == null;\n"
+      "      if (!ok || !bg.isEmpty()) return code;\n"
+      "    }\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; The same for the deferred asset drain, where a repeated load restamps the request generation.
+  (def- jvm-asset-reentry-probe () -> str
+    (cat
+      "  /* The width each armed image node last showed. */\n"
+      "  private static final java.util.HashMap<Long, Integer> SHOWN = new java.util.HashMap<>();\n"
+      "  /* Seed a square bitmap of the given width under asset at rec's frame bucket. */\n"
+      "  @SuppressWarnings(\"unchecked\")\n"
+      "  private static void cacheAsset(\n"
+      "      AndroidViewBackend b, AndroidViewTypes.NodeRecord rec, String asset, int width) {\n"
+      "    int px = (int) TextMeasureCache.scalarPlan(5, rec.state[TextMeasureCache.NS_FRAME_W],\n"
+      "        rec.state[TextMeasureCache.NS_FRAME_H], (Float) field(b, \"density\"));\n"
+      "    try {\n"
+      "      java.lang.reflect.Constructor<?> c = Class.forName(AndroidViewBackend.class.getName()\n"
+      "          + \"$CachedBitmap\").getDeclaredConstructor(android.graphics.Bitmap.class);\n"
+      "      c.setAccessible(true);\n"
+      "      ((android.util.LruCache<String, Object>) field(b, \"assetBitmapCache\"))\n"
+      "          .put(asset + \"#\" + px, c.newInstance(new android.graphics.Bitmap(width, width)));\n"
+      "    } catch (ReflectiveOperationException e) {\n"
+      "      throw new AssertionError(e);\n"
+      "    }\n"
+      "  }\n"
+      "  /* An image node with cached 12px asset drain<id> whose bitmap write runs the armed hook once. */\n"
+      "  private static Runnable[] armAsset(AndroidViewBackend b, Context ctx, long id) {\n"
+      "    b.createView(id, AmProtocol.VIEW_IMAGE);\n"
+      "    b.setFrame(id, 0, 0, 160, 160);\n"
+      "    Runnable[] hook = new Runnable[1];\n"
+      "    AndroidViewTypes.NodeRecord rec = recOf(b, id);\n"
+      "    rec.view = new android.widget.ImageView(ctx) {\n"
+      "      @Override\n"
+      "      public void setImageBitmap(android.graphics.Bitmap bm) {\n"
+      "        super.setImageBitmap(bm);\n"
+      "        SHOWN.put(id, bm.getWidth());\n"
+      "        runOnce(hook);\n"
+      "      }\n"
+      "    };\n"
+      "    cacheAsset(b, rec, \"drain\" + id, 12);\n"
+      "    return hook;\n"
+      "  }\n"
+      "  /* 247: the callback defers a node outside the drain. 248: it drains both pending ids again. */\n"
+      "  private static int assetReentryProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    AmProtocol.LongSet assets = (AmProtocol.LongSet) field(b, \"pendingAssetNodes\");\n"
+      "    Runnable[] hook = armAsset(b, ctx, 860);\n"
+      "    armAsset(b, ctx, 861);\n"
+      "    hook[0] = () -> {\n"
+      "      b.beginApplyBatch();\n"
+      "      b.setPropString(861, AmProtocol.PROP_ASSET_ID, \"drain861\");\n"
+      "    };\n"
+      "    b.beginApplyBatch();\n"
+      "    b.setPropString(860, AmProtocol.PROP_ASSET_ID, \"drain860\");\n"
+      "    b.endApplyBatch();\n"
+      "    chk(hook[0] == null && (Integer) field(b, \"applyBatchDepth\") == 1, \"batch not reopened\");\n"
+      "    b.endApplyBatch();\n"
+      "    if (!recOf(b, 861).loadedAssetId.equals(\"drain861\") || !assets.isEmpty()) return 247;\n"
+      "    Runnable[] h1 = armAsset(b, ctx, 862), h2 = armAsset(b, ctx, 863);\n"
+      "    b.beginApplyBatch();\n"
+      "    b.setPropString(862, AmProtocol.PROP_ASSET_ID, \"drain862\");\n"
+      "    b.setPropString(863, AmProtocol.PROP_ASSET_ID, \"drain863\");\n"
+      "    boolean low = slotOf(assets, 862) < slotOf(assets, 863);\n"
+      "    AndroidViewTypes.NodeRecord early = recOf(b, low ? 862 : 863), late = recOf(b, low ? 863 : 862);\n"
+      "    Runnable[] first = low ? h1 : h2;\n"
+      "    long[] gens = new long[2];\n"
+      "    first[0] = () -> {\n"
+      "      gens[0] = early.imageRequestGen;\n"
+      "      b.beginApplyBatch();\n"
+      "      b.endApplyBatch();\n"
+      "      gens[1] = late.imageRequestGen;\n"
+      "    };\n"
+      "    b.endApplyBatch();\n"
+      "    chk(first[0] == null && !late.loadedAssetId.isEmpty() && assets.isEmpty(), \"nested asset drain\");\n"
+      "    if (early.imageRequestGen != gens[0] || late.imageRequestGen != gens[1]) return 248;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; A nested drain empties the queue, then a callback reopens a batch and re-stages a snapshot id; or a callback
+  ;; recreates a later id in a reopened batch. The outer drain must leave that work to the reopened batch.
+  (def- jvm-reopen-probes () -> str
+    (cat
+      "  /* 249: a nested drain paints the later node, whose callback reopens a batch and stages it again. */\n"
+      "  private static int reopenPaintProbe(Context ctx) {\n"
+      "    for (boolean abort : new boolean[]{false, true}) {\n"
+      "      AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "      AmProtocol.LongSet bg = (AmProtocol.LongSet) field(b, \"dirtyBackgroundNodes\");\n"
+      "      Runnable[] h1 = armBg(b, 900), h2 = armBg(b, 901);\n"
+      "      b.beginApplyBatch();\n"
+      "      b.setPropInt(900, AmProtocol.PROP_BG_RGBA, 0x333333FF);\n"
+      "      b.setPropInt(901, AmProtocol.PROP_BG_RGBA, 0x333333FF);\n"
+      "      boolean low = slotOf(bg, 900) < slotOf(bg, 901);\n"
+      "      long late = low ? 901 : 900;\n"
+      "      Runnable[] first = low ? h1 : h2, second = low ? h2 : h1;\n"
+      "      b.setPropInt(late, AmProtocol.PROP_BG_RGBA, 0x010101FF);\n"
+      "      first[0] = () -> {\n"
+      "        b.beginApplyBatch();\n"
+      "        b.endApplyBatch();\n"
+      "      };\n"
+      "      second[0] = () -> {\n"
+      "        b.beginApplyBatch();\n"
+      "        b.setPropInt(late, AmProtocol.PROP_BG_RGBA, 0x444444FF);\n"
+      "      };\n"
+      "      b.endApplyBatch();\n"
+      "      chk(first[0] == null && second[0] == null, \"hooks not reached\");\n"
+      "      chk((Integer) field(b, \"applyBatchDepth\") == 1, \"batch not reopened\");\n"
+      "      AndroidViewTypes.NodeRecord rec = recOf(b, late);\n"
+      "      if (colorOf(rec.view.getBackground()) != 0xFF010101 || !rec.hasFlag(TextMeasureCache.NF_BG_DIRTY)\n"
+      "          || !bg.contains(late)) return 249;\n"
+      "      if (abort) b.onCandidateAborted();\n"
+      "      else b.endApplyBatch();\n"
+      "      if (!painted(b, late, 0xFF444444) || !bg.isEmpty()) return 249;\n"
+      "      b.destroy();\n"
+      "    }\n"
+      "    return 0;\n"
+      "  }\n"
+      "  /* 251: the callback destroys and recreates the later node in a batch it leaves open. */\n"
+      "  private static int reopenRecreateProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    AmProtocol.LongSet bg = (AmProtocol.LongSet) field(b, \"dirtyBackgroundNodes\");\n"
+      "    Runnable[] h1 = armBg(b, 902), h2 = armBg(b, 903);\n"
+      "    b.beginApplyBatch();\n"
+      "    b.setPropInt(902, AmProtocol.PROP_BG_RGBA, 0x333333FF);\n"
+      "    b.setPropInt(903, AmProtocol.PROP_BG_RGBA, 0x333333FF);\n"
+      "    boolean low = slotOf(bg, 902) < slotOf(bg, 903);\n"
+      "    long late = low ? 903 : 902;\n"
+      "    Runnable[] first = low ? h1 : h2;\n"
+      "    first[0] = () -> {\n"
+      "      b.beginApplyBatch();\n"
+      "      b.destroyView(late);\n"
+      "      armBg(b, late);\n"
+      "      b.setPropInt(late, AmProtocol.PROP_BG_RGBA, 0x444444FF);\n"
+      "    };\n"
+      "    b.endApplyBatch();\n"
+      "    AndroidViewTypes.NodeRecord rec = recOf(b, late);\n"
+      "    if (first[0] != null || colorOf(rec.view.getBackground()) != 0\n"
+      "        || !rec.hasFlag(TextMeasureCache.NF_BG_DIRTY) || !bg.contains(late)) return 251;\n"
+      "    b.endApplyBatch();\n"
+      "    if (!painted(b, late, 0xFF444444) || !bg.isEmpty()) return 251;\n"
+      "    Runnable[] a1 = armAsset(b, ctx, 904), a2 = armAsset(b, ctx, 905);\n"
+      "    AmProtocol.LongSet assets = (AmProtocol.LongSet) field(b, \"pendingAssetNodes\");\n"
+      "    b.beginApplyBatch();\n"
+      "    b.setPropString(904, AmProtocol.PROP_ASSET_ID, \"drain904\");\n"
+      "    b.setPropString(905, AmProtocol.PROP_ASSET_ID, \"drain905\");\n"
+      "    boolean head = slotOf(assets, 904) < slotOf(assets, 905);\n"
+      "    long tail = head ? 905 : 904;\n"
+      "    Runnable[] armed = head ? a1 : a2;\n"
+      "    SHOWN.clear();\n"
+      "    armed[0] = () -> {\n"
+      "      b.beginApplyBatch();\n"
+      "      b.destroyView(tail);\n"
+      "      armAsset(b, ctx, tail);\n"
+      "      b.setPropString(tail, AmProtocol.PROP_ASSET_ID, \"drain\" + tail);\n"
+      "    };\n"
+      "    b.endApplyBatch();\n"
+      "    if (armed[0] != null || SHOWN.containsKey(tail) || !assets.contains(tail)) return 251;\n"
+      "    b.endApplyBatch();\n"
+      "    if (!Integer.valueOf(12).equals(SHOWN.get(tail)) || !assets.isEmpty()) return 251;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; The asset drain stops the same way, and a batch left open by an earlier drain holds back the later ones.
+  (def- jvm-reopen-later-probes () -> str
+    (cat
+      "  /* 250: a nested drain shows 12px on the later node, whose write reopens a batch and stages 24px. */\n"
+      "  private static int reopenAssetProbe(Context ctx) {\n"
+      "    for (boolean abort : new boolean[]{false, true}) {\n"
+      "      AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "      AmProtocol.LongSet assets = (AmProtocol.LongSet) field(b, \"pendingAssetNodes\");\n"
+      "      Runnable[] h1 = armAsset(b, ctx, 906), h2 = armAsset(b, ctx, 907);\n"
+      "      b.beginApplyBatch();\n"
+      "      b.setPropString(906, AmProtocol.PROP_ASSET_ID, \"drain906\");\n"
+      "      b.setPropString(907, AmProtocol.PROP_ASSET_ID, \"drain907\");\n"
+      "      boolean low = slotOf(assets, 906) < slotOf(assets, 907);\n"
+      "      long late = low ? 907 : 906;\n"
+      "      Runnable[] first = low ? h1 : h2, second = low ? h2 : h1;\n"
+      "      cacheAsset(b, recOf(b, late), \"swap\" + late, 24);\n"
+      "      SHOWN.clear();\n"
+      "      first[0] = () -> {\n"
+      "        b.beginApplyBatch();\n"
+      "        b.endApplyBatch();\n"
+      "      };\n"
+      "      second[0] = () -> {\n"
+      "        b.beginApplyBatch();\n"
+      "        b.setPropString(late, AmProtocol.PROP_ASSET_ID, \"swap\" + late);\n"
+      "      };\n"
+      "      b.endApplyBatch();\n"
+      "      chk(first[0] == null && second[0] == null, \"hooks not reached\");\n"
+      "      chk((Integer) field(b, \"applyBatchDepth\") == 1, \"batch not reopened\");\n"
+      "      if (SHOWN.get(late) != 12 || !assets.contains(late)) return 250;\n"
+      "      if (abort) b.onCandidateAborted();\n"
+      "      else b.endApplyBatch();\n"
+      "      if (SHOWN.get(late) != (abort ? 12 : 24) || !assets.isEmpty()) return 250;\n"
+      "      b.destroy();\n"
+      "    }\n"
+      "    return 0;\n"
+      "  }\n"
+      "  /* 252: a background callback leaves a batch open, so the asset drain that follows must not run. */\n"
+      "  private static int reopenBetweenProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    AmProtocol.LongSet assets = (AmProtocol.LongSet) field(b, \"pendingAssetNodes\");\n"
+      "    Runnable[] hook = armBg(b, 908);\n"
+      "    armAsset(b, ctx, 909);\n"
+      "    b.beginApplyBatch();\n"
+      "    b.setPropInt(908, AmProtocol.PROP_BG_RGBA, 0x333333FF);\n"
+      "    b.setPropString(909, AmProtocol.PROP_ASSET_ID, \"drain909\");\n"
+      "    SHOWN.clear();\n"
+      "    hook[0] = () -> b.beginApplyBatch();\n"
+      "    b.endApplyBatch();\n"
+      "    if (hook[0] != null || SHOWN.containsKey(909L) || !assets.contains(909)) return 252;\n"
+      "    b.endApplyBatch();\n"
+      "    if (!Integer.valueOf(12).equals(SHOWN.get(909L)) || !assets.isEmpty()) return 252;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  /* A publish owes a tint walk; a background callback (253) or a tint callback (254) leaves a batch open. The\n"
+      "   * walk stops and stays owed, so the publish after that batch tints the rest. */\n"
+      "  private static int reopenTintProbe(Context ctx) {\n"
+      "    for (int code = 253; code <= 254; code++) {\n"
+      "      AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "      tab(b, 910);\n"
+      "      tab(b, 912);\n"
+      "      Runnable[] h1 = pair(b, ctx, 910), h2 = pair(b, ctx, 912);\n"
+      "      AmProtocol.LongTable tinted = (AmProtocol.LongTable) field(b, \"tintedChromeNodes\");\n"
+      "      boolean low = slotOf(tinted, 910) < slotOf(tinted, 912);\n"
+      "      long late = low ? 912 : 910;\n"
+      "      Runnable[] hook = code == 253 ? armBg(b, 914) : low ? h1 : h2;\n"
+      "      if (code == 253) {\n"
+      "        b.beginApplyBatch();\n"
+      "        b.setPropInt(914, AmProtocol.PROP_BG_RGBA, 0x333333FF);\n"
+      "      }\n"
+      "      hook[0] = () -> b.beginApplyBatch();\n"
+      "      b.onCommitPublished(1, 1, 1);\n"
+      "      chk(hook[0] == null && (Integer) field(b, \"applyBatchDepth\") == 1, \"tint batch not reopened\");\n"
+      "      if (textColor(b, late + 1) != 0xFF123456 || !(Boolean) field(b, \"chromeDirty\")) return code;\n"
+      "      b.endApplyBatch();\n"
+      "      b.onCommitPublished(2, 2, 2);\n"
+      "      if (textColor(b, late + 1) != 0xFF1D192B) return code;\n"
+      "      b.destroy();\n"
+      "    }\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; A publish tint callback leaves a batch open: the walk stops before a nested tab's text, directly or one level
+  ;; down (31). An ordinary batch still styles a new role at once (34); it runs first to own that failure.
+  (def- jvm-reopen-nested-probe () -> str
+    (cat
+      "  private static int ordinaryBatchProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    b.createView(834, AmProtocol.VIEW_BOX);\n"
+      "    appText(b, 834);\n"
+      "    b.beginApplyBatch();\n"
+      "    b.setPropString(834, AmProtocol.PROP_A11Y_ROLE, \"chrome:tab_active\");\n"
+      "    if (textColor(b, 835) != 0xFF1D192B) return 34;\n"
+      "    b.endApplyBatch();\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  private static int reopenNestedProbe(Context ctx) {\n"
+      "    for (boolean deep : new boolean[]{false, true}) {\n"
+      "      AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "      tab(b, 830);\n"
+      "      tab(b, 832);\n"
+      "      Runnable[] hook = armTint(b, ctx, deep ? 832 : 830);\n"
+      "      b.createView(833, AmProtocol.VIEW_TEXT);\n"
+      "      b.insertChild(832, 833, 1);\n"
+      "      b.insertChild(830, 832, 1);\n"
+      "      AmProtocol.LongTable tinted = (AmProtocol.LongTable) field(b, \"tintedChromeNodes\");\n"
+      "      chk(slotOf(tinted, 830) < slotOf(tinted, 832), \"outer tab must drain first\");\n"
+      "      hook[0] = () -> {\n"
+      "        b.beginApplyBatch();\n"
+      "        b.setPropInt(833, AmProtocol.PROP_FG_RGBA, 0x551122FF);\n"
+      "      };\n"
+      "      b.onCommitPublished(1, 1, 1);\n"
+      "      chk(hook[0] == null && (Integer) field(b, \"applyBatchDepth\") == 1, \"nested batch not reopened\");\n"
+      "      if (textColor(b, 833) != 0xFF551122) return 31;\n"
+      "      b.onCandidateAborted();\n"
+      "      if (textColor(b, 833) != 0xFF551122) return 31;\n"
+      "      b.onCommitPublished(2, 2, 2);\n"
+      "      if (textColor(b, 833) != 0xFF1D192B) return 31;\n"
+      "      b.destroy();\n"
+      "    }\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; The same stop between an image's getters and setters: a batch opened by getColorFilter (32) or by
+  ;; clearColorFilter (33) leaves the tint owed.
+  (def- jvm-reopen-setter-probe () -> str
+    (cat
+      "  private static int reopenSetterProbe(Context ctx) {\n"
+      "    for (boolean clear : new boolean[]{false, true}) {\n"
+      "      AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "      AndroidViewTypes.NodeRecord owner = tab(b, 836);\n"
+      "      Runnable[] hook = new Runnable[1];\n"
+      "      FilterImage iv = new FilterImage(ctx, clear) {\n"
+      "        @Override\n"
+      "        public android.graphics.ColorFilter getColorFilter() {\n"
+      "          if (!clear) runOnce(hook);\n"
+      "          return super.getColorFilter();\n"
+      "        }\n"
+      "        @Override\n"
+      "        public void clearColorFilter() {\n"
+      "          super.clearColorFilter();\n"
+      "          runOnce(hook);\n"
+      "        }\n"
+      "      };\n"
+      "      ((android.view.ViewGroup) owner.view).addView(iv);\n"
+      "      hook[0] = () -> b.beginApplyBatch();\n"
+      "      b.onCommitPublished(1, 1, 1);\n"
+      "      chk(hook[0] == null && (Integer) field(b, \"applyBatchDepth\") == 1, \"setter batch not reopened\");\n"
+      "      if (iv.getImageTintList() != null) return clear ? 33 : 32;\n"
+      "      b.endApplyBatch();\n"
+      "      b.onCommitPublished(2, 2, 2);\n"
+      "      if (iv.getImageTintList() != AndroidViewTypes.M3_TINT_LIGHT) return clear ? 33 : 32;\n"
+      "      b.destroy();\n"
+      "    }\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; Late reentry probes: a field's text color getters reopen a batch (35..37 = 34 + mask: isStateful 1,
+  ;; getDefaultColor 2), a tint getter reopens one and throws (38), a restore write publishes or re-themes the
+  ;; leaving tab (21..23 = 20 + mask: publish 1, theme 2) or throws, which keeps the tab listed (26) and, after
+  ;; a re-theme, restyles it (11..17 = 10 + mask: plain 1, after a nested publish 2, nested throwing write 4).
+  (def- jvm-late-reentry-probes () -> str
+    (cat
+      "  private static int fieldColorProbe(Context ctx) {\n"
+      "    int mask = 0;\n"
+      "    for (int kind = 2; kind < 4; kind++) {\n"
+      "      AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "      tab(b, 830);\n"
+      "      b.createView(831, AmProtocol.VIEW_TEXT_FIELD);\n"
+      "      b.insertChild(830, 831, 0);\n"
+      "      Runnable[] hook = new Runnable[1];\n"
+      "      ((android.widget.TextView) recOf(b, 831).view).setTextColor(hooked(kind, hook));\n"
+      "      hook[0] = () -> {\n"
+      "        b.beginApplyBatch();\n"
+      "        b.setPropInt(831, AmProtocol.PROP_FG_RGBA, 0x551122FF);\n"
+      "      };\n"
+      "      b.onCommitPublished(1, 1, 1);\n"
+      "      chk(hook[0] == null && (Integer) field(b, \"applyBatchDepth\") == 1,\n"
+      "          \"field color getter not reached\");\n"
+      "      if (textColor(b, 831) != 0xFF551122) mask |= kind - 1;\n"
+      "      b.endApplyBatch();\n"
+      "      b.onCommitPublished(2, 2, 2);\n"
+      "      chk(textColor(b, 831) == 0xFF1D192B, \"field not tinted after the batch\");\n"
+      "      b.destroy();\n"
+      "    }\n"
+      "    return mask == 0 ? 0 : 34 + mask;\n"
+      "  }\n"
+      "  private static int throwingTintProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    AndroidViewTypes.NodeRecord owner = tab(b, 836);\n"
+      "    Runnable[] hook = new Runnable[1];\n"
+      "    FilterImage iv = new FilterImage(ctx, false) {\n"
+      "      @Override\n"
+      "      public android.graphics.ColorFilter getColorFilter() {\n"
+      "        runOnce(hook);\n"
+      "        return super.getColorFilter();\n"
+      "      }\n"
+      "    };\n"
+      "    ((android.view.ViewGroup) owner.view).addView(iv);\n"
+      "    IllegalStateException boom = new IllegalStateException(\"tint getter\");\n"
+      "    hook[0] = () -> {\n"
+      "      b.beginApplyBatch();\n"
+      "      throw boom;\n"
+      "    };\n"
+      "    Throwable seen = null;\n"
+      "    try {\n"
+      "      b.onCommitPublished(1, 1, 1);\n"
+      "    } catch (IllegalStateException e) {\n"
+      "      seen = e;\n"
+      "    }\n"
+      "    chk(seen == boom && (Integer) field(b, \"applyBatchDepth\") == 1, \"tint getter throw not propagated\");\n"
+      "    if (!(Boolean) field(b, \"chromeDirty\")) return 38;\n"
+      "    b.endApplyBatch();\n"
+      "    b.onCommitPublished(2, 2, 2);\n"
+      "    if (iv.getImageTintList() != AndroidViewTypes.M3_TINT_LIGHT) return 38;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  private static int restoreReentryProbe(Context ctx) {\n"
+      "    int mask = 0;\n"
+      "    for (boolean theme : new boolean[]{false, true}) {\n"
+      "      AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "      darkener(b, 920);\n"
+      "      Runnable[] hook = pairTab(b, ctx, 922);\n"
+      "      android.view.ViewGroup box = (android.view.ViewGroup) recOf(b, 922).view;\n"
+      "      hook[0] = theme ? () -> b.setPropInt(920, AmProtocol.PROP_BG_RGBA, 0x101010FF) : () -> {\n"
+      "        b.setPropInt(923, AmProtocol.PROP_FG_RGBA, 0x123456FF);\n"
+      "        b.onCommitPublished(2, 2, 2);\n"
+      "      };\n"
+      "      b.setPropString(922, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "      chk(hook[0] == null && (Boolean) field(b, \"isDarkSurface\") == theme, \"restore write not reentered\");\n"
+      "      if (((android.widget.TextView) box.getChildAt(0)).getCurrentTextColor() != 0xFF000000\n"
+      "          || textColor(b, 923) != 0xFF123456) mask |= theme ? 2 : 1;\n"
+      "      b.destroy();\n"
+      "    }\n"
+      "    return mask == 0 ? 0 : 20 + mask;\n"
+      "  }\n"
+      "  private static int throwingRestoreProbe(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    Runnable dark = darkener(b, 924);\n"
+      "    Runnable[] hook = pairTab(b, ctx, 926);\n"
+      "    IllegalStateException boom = new IllegalStateException(\"restore write\");\n"
+      "    hook[0] = () -> {\n"
+      "      throw boom;\n"
+      "    };\n"
+      "    Throwable seen = null;\n"
+      "    try {\n"
+      "      b.setPropString(926, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "    } catch (IllegalStateException e) {\n"
+      "      seen = e;\n"
+      "    }\n"
+      "    chk(seen == boom && recOf(b, 926).chromeRoleId() == 4, \"restore throw not propagated\");\n"
+      "    dark.run();\n"
+      "    if (!((AmProtocol.LongSet) field(b, \"tintedChromeNodes\")).contains(926)\n"
+      "        || textColor(b, 927) != 0xFFE8DEF8) return 26;\n"
+      "    b.destroy();\n"
+      "    return 0;\n"
+      "  }\n"
+      "  /* The second of three texts turns the theme dark mid-restore and throws: without a publish, with one,\n"
+      "   * then through a nested role write on the same tab whose own restore throws too. */\n"
+      "  private static int themedRestoreProbe(Context ctx) {\n"
+      "    int mask = 0;\n"
+      "    for (int kind = 0; kind < 3; kind++) {\n"
+      "      final int k = kind;\n"
+      "      AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "      Runnable dark = darkener(b, 930);\n"
+      "      Runnable[] hook = pairTab(b, ctx, 932);\n"
+      "      b.createView(934, AmProtocol.VIEW_TEXT);\n"
+      "      b.insertChild(932, 934, 0);\n"
+      "      b.onCommitPublished(2, 2, 2);\n"
+      "      IllegalStateException boom = new IllegalStateException(\"themed restore\");\n"
+      "      hook[0] = () -> {\n"
+      "        if (k == 1) dark.run();\n"
+      "        else b.setPropInt(930, AmProtocol.PROP_BG_RGBA, 0x101010FF);\n"
+      "        if (k == 2) {\n"
+      "          hook[0] = () -> {\n"
+      "            throw boom;\n"
+      "          };\n"
+      "          b.setPropString(932, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "        }\n"
+      "        throw boom;\n"
+      "      };\n"
+      "      Throwable seen = null;\n"
+      "      try {\n"
+      "        b.setPropString(932, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "      } catch (IllegalStateException e) {\n"
+      "        seen = e;\n"
+      "      }\n"
+      "      chk(hook[0] == null && seen == boom && (Boolean) field(b, \"isDarkSurface\"), \"themed throw lost\");\n"
+      "      b.onCommitPublished(3, 3, 3);\n"
+      "      android.view.ViewGroup box = (android.view.ViewGroup) recOf(b, 932).view;\n"
+      "      boolean stale = box.getChildCount() != 3 || colorOf(box.getBackground()) != 0xFF4A4458;\n"
+      "      for (int i = 0; i < box.getChildCount(); i++) {\n"
+      "        stale |= ((android.widget.TextView) box.getChildAt(i)).getCurrentTextColor() != 0xFFE8DEF8;\n"
+      "      }\n"
+      "      if (stale) mask |= 1 << kind;\n"
+      "      b.destroy();\n"
+      "    }\n"
+      "    return mask == 0 ? 0 : 10 + mask;\n"
+      "  }\n"))
+
+  ;; A restore callback moves the unvisited sibling into a plain box, returning (mask 1) or throwing (mask 2): its
+  ;; app color must survive the next publish (27..29 = 26 + mask), and no restore walk stays counted (30).
+  (def- jvm-moved-restore-probe () -> str
+    (cat
+      "  private static int movedRestoreProbe(Context ctx) {\n"
+      "    int mask = 0;\n"
+      "    for (boolean fail : new boolean[]{false, true}) {\n"
+      "      AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "      Runnable[] hook = pairTab(b, ctx, 936);\n"
+      "      b.createView(938, AmProtocol.VIEW_BOX);\n"
+      "      IllegalStateException boom = new IllegalStateException(\"moved restore\");\n"
+      "      hook[0] = () -> {\n"
+      "        b.removeChild(936, 937);\n"
+      "        b.insertChild(938, 937, 0);\n"
+      "        if (fail) throw boom;\n"
+      "      };\n"
+      "      Throwable seen = null;\n"
+      "      try {\n"
+      "        b.setPropString(936, AmProtocol.PROP_A11Y_ROLE, \"button\");\n"
+      "      } catch (IllegalStateException e) {\n"
+      "        seen = e;\n"
+      "      }\n"
+      "      chk(hook[0] == null && seen == (fail ? boom : null)\n"
+      "          && recOf(b, 937).view.getParent() == recOf(b, 938).view, \"sibling not moved mid-restore\");\n"
+      "      if ((Integer) field(b, \"tintRestoreDepth\") != 0) return 30;\n"
+      "      b.onCommitPublished(2, 2, 2);\n"
+      "      if (textColor(b, 937) != 0xFF123456) mask |= fail ? 2 : 1;\n"
+      "      b.destroy();\n"
+      "    }\n"
+      "    return mask == 0 ? 0 : 26 + mask;\n"
+      "  }\n"))
+
   ;; Join the probes. styleProbe runs rollback, drain and reentry probes last, so earlier probes own failures.
   (def jvm-decoration-probe () -> str
     (cat (jvm-theme-probe) (jvm-batch-probe) (jvm-drain-probe) (jvm-rollback-probe) (jvm-supersede-probe)
-         (jvm-recreate-probe) (jvm-sibling-probe)))
+         (jvm-recreate-probe) (jvm-sibling-probe) (jvm-owner-probes)
+         (jvm-stale-walk-probes) (jvm-getter-probe) (jvm-survivor-probe) (jvm-snapshot-probes)
+         (jvm-drain-reentry-probe) (jvm-asset-reentry-probe) (jvm-reopen-probes) (jvm-reopen-later-probes)
+         (jvm-reopen-nested-probe) (jvm-reopen-setter-probe) (jvm-late-reentry-probes) (jvm-moved-restore-probe)))
 
   ;; The chrome:root theme preflight in applyChromeRole.
   (def- preflight () -> str
@@ -551,7 +1392,7 @@
   (def- clear-plan () -> str "int clear = (tr & 1) != 0 ? AndroidViewChromeStyle.walkPlan(1, 0) : 0;")
   (def- role-write () -> str "if (role != null) rec.a11yRole = role;")
   (def- clear-walk () -> str
-    "AndroidViewChromeStyle.walkChrome(rec.view, 0, null, viewToNode, null, clear, rec, seq);")
+    "AndroidViewChromeStyle.walkChrome(rec.view, 0, null, viewToNode, null, clear, rec, seq, null, 0L, false);")
 
   ;; A public write that stamps before its preflights have succeeded.
   (def- early-stamp () -> str "if (role != null) ++rec.roleSeq;\n        ")
@@ -568,8 +1409,38 @@
   (def- drop-tint () -> str
     "/* Teardown callbacks may have recreated id as tinted chrome. */\n        tintedChromeNodes.remove(id);")
 
+  ;; m3ViewColor's filter fact, its plan, the check guarding the first setter, and a filter read moved past it.
+  (def- filter-fact () -> str "            | (iv != null && iv.getColorFilter() != null ? 512 : 0);\n")
+  (def- act-line () -> str "        int act = m3Plan(in, cur, tintList, fg);\n")
+  (def- early-check () -> str "        if (superseded(owner, seq, host, theme, publish)) return;\n")
+  ;; The plain TextView color read that precedes that check, and the role transition's early delist.
+  (def- plain-line () -> str
+    "        if ((act & 16) != 0 && (in & 48) == 0) act ^= AndroidViewTypes.showsColor((TextView) c, fg) ? 16 : 48;\n")
+  (def- plain-read () -> str
+    (cat "        /* Plain color getters may reenter: run them before the check (act 16 -> 32 or none). */\n"
+         (plain-line)))
+  (def- delist () -> str
+    (cat "        /* Leaving tinted: delist first, so no publish or re-theme re-tints restored views;"
+         " a throw relists. */\n"
+         "        if (clear != 0) tintedChromeNodes.remove(nodeId);\n"))
+  (def- late-filter () -> str
+    "        if (iv != null && iv.getColorFilter() != null) act = m3Plan(in | 512, cur, tintList, fg);\n")
+
+  ;; The live-slot loop that a snapshot replaced: a mid-walk rehash of table strands a surviving id.
+  (def- live-slots ((table str)) -> str
+    (cat "for (int i = 0, cap = " table ".capacity(); i < cap; i++) {\n"
+         "            if (!" table ".isSlotOccupied(i)) continue;\n"
+         "            long id = " table ".keyAt(i);"))
+
+  ;; flushNodes's reopened-batch stop, the two lines that consume an id after it, and the deferred-asset drain.
+  (def- reopen-check () -> str "                if (applyBatchDepth > 0) break;\n")
+  (def- take-line () -> str
+    "                NodeRecord rec = (tinting ? ids.contains(id) : ids.remove(id)) ? nodes.get(id) : null;\n")
+  (def- skip-line () -> str "                if (rec == null) continue;\n")
+  (def- asset-drain () -> str "if (plan == 256) flushNodes(pendingAssetNodes);")
+
   ;; Stale dispatch, corrupted words, valid-but-wrong actions, early writes and removed preflights.
-  (def decoration-specs () -> (list (vec str))
+  (def- core-specs () -> (list (vec str))
     (list
       (vec "leaf" "(= op 12) (return" "(= op -12) (return" "164")
       (vec "leaf" "(= op 13)\n    (progn\n      (if (or (< a0 0)"
@@ -594,7 +1465,7 @@
       (vec "host" "if (plan == 255) pendingAssetNodes.clear();" "" "174")
       (vec "host" "if (plan == 256) flushNodes(pendingAssetNodes);" "" "174")
       (vec "host" "if (plan != (mode == 1" "applyBatchDepth = 0;\n        if (plan != (mode == 1" "173")
-      (vec "host" "if (applyBatchDepth != 0) return;" "" "174")
+      (vec "host" "if (applyBatchDepth != 0) return;" "if (applyBatchDepth != 0) applyBatchDepth = 0;" "174")
       (vec "host" "final long plan = planBatch(2);\n        liveCodeEpoch = codeEpoch;"
            "liveCodeEpoch = codeEpoch;\n        final long plan = planBatch(2);" "173")
       (vec "host" "final long plan = planBatch(2);" "final long plan = 256;" "180")
@@ -621,6 +1492,8 @@
       (vec "host" "AndroidViewChromeStyle.walkChrome(rec.view, tint"
            "if (AndroidViewTypes.isTintedChrome(rec)) AndroidViewChromeStyle.walkChrome(rec.view, tint" "197")
       (vec "host" "if (hasThemeInit && isDarkSurface == dark) return;" "" "166")
+      (vec "host" "1, rec, seq, this" "1, null, 0L, this" "213")
+      (vec "host" "if (rec.roleSeq != seq) return;" "" "214")
       (vec "host" (theme-reply) (cat (theme-reply) "hasThemeInit && isDarkSurface == dark ? 0 : ") "203")
       (vec "host" "rec.roleSeq++;\n" "\n" "205")
       (vec "host" "final long seq = role == null ? rec.roleSeq : ++rec.roleSeq;" "final long seq = rec.roleSeq;" "207")
@@ -631,11 +1504,105 @@
       (vec "host" "(tr & 2) != 0 && rec.roleSeq == seq" "(tr & 2) != 0" "201")
       (vec "host" (cat (put-record) "\n        " (drop-tint)) (put-record) "202")
       (vec "chrome" "(owner != null && owner.roleSeq != seq)" "false" "208")
-      (vec "host" "viewToNode, null, clear, rec, seq);" "viewToNode, null, clear, null, seq);" "208")
-      (vec "chrome" "visited, 1, rec, rec.roleSeq);" "visited, 1, null, 0L);" "209")
+      (vec "host" "viewToNode, null, clear, rec, seq, null" "viewToNode, null, clear, null, seq, null" "208")
+      (vec "chrome" "visited, 1, rec, rec.roleSeq, host" "visited, 1, null, 0L, host" "209")
+      (vec "chrome" "\n            if (superseded(owner, seq, host, theme, publish)) return;" "" "215")
+      (vec "chrome" "host.themeSeq != theme ||" "false ||" "216")
+      (vec "host" "themeSeq++;" "" "216")
+      (vec "host" "seq, this, theme, true);" "seq, null, 0L, true);" "216")
+      (vec "chrome" "rec.roleSeq, host, host.themeSeq, false);"
+           "rec.roleSeq, null, 0L, false);" "217")
+      (vec "chrome" "\n        if (superseded(owner, seq, host, theme, publish)) return;" "" "218")
+      (vec "chrome" (cat (filter-fact) (act-line) (plain-read) (early-check))
+           (cat "            | 0;\n" (act-line) (plain-read) (early-check) (late-filter)) "220")
+      (vec "chrome" (cat (act-line) (plain-read) (early-check)) (cat (early-check) (act-line) (plain-read)) "240")
+      (vec "host" "for (long id : snapshotIds(ids)) {" (live-slots "ids") "224")
+      (vec "host" "for (long id : snapshotIds(nodes)) {" (live-slots "nodes") "225")
+      (vec "host" "tinting ? ids.contains(id) : ids.remove(id)" "tinting || ids.remove(id)" "241")
+      ;; Clearing after the callbacks, as before, erases a write one of them queued.
+      (vec "host" "rec.assetId);\n                }\n            }\n        } finally {"
+           (cat "rec.assetId);\n                }\n            }\n            if (!tinting) ids.clear();\n"
+                "        } finally {")
+           "243")
+      (vec "chrome" "\n                    && !superseded(owner, seq, host, theme, publish)" "" "242")
+      (vec "host" "if (rec.roleSeq != seq || themeSeq != tseq) visited = new IdentityHashMap<>();" "" "222")
+      (vec "host" "if (!kept || themeSeq != tseq) visited = new IdentityHashMap<>();" "" "223")
+      (vec "host" (reopen-check) "" "249")
+      ;; Consuming the id before the check drops the reopened batch's queued write.
+      (vec "host" (cat (reopen-check) (take-line) (skip-line))
+           (cat (take-line) (skip-line) (reopen-check)) "249")
+      (vec "host" "(applyBatchDepth > 0) break;" "(applyBatchDepth > 0 && ids == dirtyBackgroundNodes) break;" "250")
+      (vec "host" (asset-drain)
+           (cat "if (plan == 256) {\n            int open = applyBatchDepth;\n            applyBatchDepth = 0;\n"
+                "            flushNodes(pendingAssetNodes);\n"
+                "            applyBatchDepth = Math.max(open, applyBatchDepth);\n        }") "252")
+      (vec "host" "chromeDirty |= tinting && applyBatchDepth > 0;" "" "253")
+      ;; The publish bit reaches the recursion and both setter-side checks, and stays off for direct role styling.
+      (vec "chrome" " || publish && host.applyBatchDepth > 0" "" "31")
+      (vec "host" "seq, this, theme, true);" "seq, this, theme, false);" "31")
+      (vec "chrome" "next, owner, seq, host, theme, publish);" "next, owner, seq, host, theme, false);" "31")
+      (vec "chrome" "\n        if (superseded(owner, seq, host, theme, publish)) return;"
+           "\n        if (superseded(owner, seq, host, theme, false)) return;" "32")
+      (vec "chrome" "\n            if (superseded(owner, seq, host, theme, publish)) return;"
+           "\n            if (superseded(owner, seq, host, theme, false)) return;" "33")
+      (vec "chrome" "rec.roleSeq, host, host.themeSeq, false);" "rec.roleSeq, host, host.themeSeq, true);" "34")
       (vec "host" (preflight) (cat (early-stamp) (preflight)) "210")
       (vec "host" (clear-plan) (cat (early-stamp) (clear-plan)) "210")
       (vec "host" (clear-plan) (cat (role-write) "\n        " (clear-plan)) "211")
-      (vec "host" (cat (role-write) "\n        " (clear-walk))
-           (cat (clear-walk) "\n        if (role != null && rec.roleSeq == seq) rec.a11yRole = role;") "211")))
-)
+      (vec "host" (cat (role-write) "\n" (delist) (enter-restore) "        try {\n            " (clear-walk))
+           (cat (delist) (enter-restore) "        try {\n            " (clear-walk)
+                "\n            if (role != null && rec.roleSeq == seq) rec.a11yRole = role;")
+           "211")))
+
+  ;; One plain color getter read before the check and the other after it, as two separate reads.
+  (def- split-read ((early str) (late str)) -> str
+    (cat "        ColorStateList own = (act & 16) != 0 && (in & 48) == 0 ? ((TextView) c).getTextColors() : null;\n"
+         "        boolean early = own != null && " early ";\n" (early-check)
+         "        if (own != null) act ^= " late " ? 16 : 48;\n"))
+
+  ;; The restore walk's depth entry and exit, and the rollback up to its dirty mark.
+  (def- enter-restore () -> str "        tintRestoreDepth++;\n")
+  (def- leave-restore () -> str "        } finally {\n            tintRestoreDepth--;\n")
+  (def- rollback-head () -> str
+    (cat "        try {\n            " (clear-walk) "\n"
+         "        } catch (RuntimeException | Error e) {\n"
+         "            if (clear != 0 && rec.roleSeq == seq) {\n"
+         "                tintedChromeNodes.add(nodeId);\n                chromeDirty = true;\n"))
+
+  ;; Color getters read after the check, a throwing tint getter, and restore writes that reenter the tint.
+  (def- late-specs () -> (list (vec str))
+    (list
+      (vec "chrome" (cat (plain-line) (early-check)) (cat (early-check) (plain-line)) "37")
+      (vec "chrome" (cat (plain-line) (early-check))
+           (split-read "!own.isStateful()" "early && own.getDefaultColor() == fg") "36")
+      (vec "chrome" (cat (plain-line) (early-check))
+           (split-read "own.getDefaultColor() == fg" "!own.isStateful() && early") "35")
+      (vec "host" "        } finally {\n            chromeDirty"
+           "        } catch (Error e) {\n            throw e;\n        }\n        {\n            chromeDirty" "38")
+      (vec "host" (delist) "" "23")
+      (vec "host" "tintedChromeNodes.add(nodeId);\n                chromeDirty" "chromeDirty" "26")
+      ;; The relisted tab must also follow a theme its throwing callback committed, through nested rollbacks too.
+      (vec "host" (cat "TextMeasureCache.chromeApply(rec.state, oldId,"
+                       " isDarkSurface ? 1 : 0, density, new long[3]);")
+           "" "17")
+      (vec "host" "dirtyBackgroundNodes.add(nodeId);\n            }\n            throw e;"
+           "}\n            throw e;" "17")
+      ;; Gating on a theme change seen by this frame misses a re-theme before a nested write.
+      (vec "host" (rollback-head)
+           (cat "        long before = themeSeq;\n" (rollback-head)
+                "                if (themeSeq == before) throw e;\n")
+           "14")
+      (vec "host" "tintedChromeNodes.add(nodeId);\n                chromeDirty = true;" "tintedChromeNodes.add(nodeId);"
+           "12")
+      ;; The departing tab is delisted: without the depth its moved child would keep the M3 tint.
+      (vec "host" "tintedChromeNodes.isEmpty() && tintRestoreDepth == 0" "tintedChromeNodes.isEmpty()" "29")
+      (vec "host" (enter-restore) "" "30")
+      (vec "host" (leave-restore) "        } finally {\n" "30")
+      (vec "host" (leave-restore) "        }\n        {\n            tintRestoreDepth--;\n" "30")
+      (vec "host"
+           (cat "\n                    || !tintedChromeNodes.contains(id)"
+                " && AndroidViewTypes.isTintedChrome(r)) continue;")
+           ") continue;" "22")))
+
+  ;; Every backend mutant of this module.
+  (def decoration-specs () -> (list (vec str)) (append (core-specs) (late-specs))))

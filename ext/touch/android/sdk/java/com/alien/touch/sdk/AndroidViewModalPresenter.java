@@ -25,10 +25,7 @@ import com.alien.touch.sdk.AndroidViewTypes.NodeRecord;
 import java.util.ArrayList;
 import java.util.List;
 
-/**
- * Package-private modal stack, bottom-sheet Dialog, and navigation transition
- * overlay controller for AndroidViewBackend.
- */
+/** Modal stack, bottom-sheet Dialog and navigation transition overlay controller for AndroidViewBackend. */
 final class AndroidViewModalPresenter {
 
     private static final PresentationEntry[] EMPTY_PRESENTATIONS = new PresentationEntry[0];
