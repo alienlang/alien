@@ -779,15 +779,31 @@
                  (if (not (fx= (car vr) (rn/err-ok)))
                    (cons (car vr) (cons nil nil))
                    (cons (rn/err-ok) (cons (cdr kr) (cdr vr)))))))))))
-  ;; Decodes up to rem F16 values or nb Q8_0 blocks per KV head row into flat !f32-vec dst (safe on padded rows).
+  ;; Decodes up to rem F16 values into flat !f32-vec dst (inline hardware f16-bits->f32, 2x unrolled, canonical NaN).
   (def- dec-f16-into ((bs (list i64)) (rem i64) (off i64) (dst !f32-vec)) -> !f32-vec
-    (if (or (fx<= rem 0) (null bs)) dst
-      (dec-f16-into (cdr (cdr bs)) (fx- rem 1) (fx+ off 1)
-                    (f32-vec-set dst off (rn/f16-bits-to-f32 (fxor (car bs) (fxshl (cadr bs) 8)))))))
+    (cond
+      ((or (fx<= rem 0) (null bs)) dst)
+      ((and (fx>= rem 2) (not (null (cdr bs))) (not (null (cddr bs))) (not (null (cdr (cddr bs)))))
+       (let* ((r1 (cdr bs)) (r2 (cdr r1)) (r3 (cdr r2))
+              (v0 (f16-bits->f32 (fxand (fxor (car bs) (fxshl (car r1) 8)) 65535)))
+              (v1 (f16-bits->f32 (fxand (fxor (car r2) (fxshl (car r3) 8)) 65535))))
+         (dec-f16-into (cdr r3) (fx- rem 2) (fx+ off 2)
+           (f32-vec-set (f32-vec-set dst off (if (f64= v0 v0) v0 (f64/ 0.0 0.0))) (fx+ off 1) (if (f64= v1 v1) v1 (f64/ 0.0 0.0))))))
+      ((null (cdr bs)) dst)
+      (t (let ((v0 (f16-bits->f32 (fxand (fxor (car bs) (fxshl (cadr bs) 8)) 65535))))
+           (dec-f16-into (cddr bs) (fx- rem 1) (fx+ off 1) (f32-vec-set dst off (if (f64= v0 v0) v0 (f64/ 0.0 0.0))))))))
+  ;; Decodes n Q8_0 signed bytes into flat !f32-vec dst (4x unrolled, branchless s8 decode, 0 ULP).
   (def- dec-q8-blk-into ((bs (list i64)) (n i64) (dv f64) (off i64) (dst !f32-vec)) -> !f32-vec
-    (if (or (fx<= n 0) (null bs)) dst
-      (let* ((b (car bs)) (s (if (fx>= b 128) (fx- b 256) b)))
-        (dec-q8-blk-into (cdr bs) (fx- n 1) dv (fx+ off 1) (f32-vec-set dst off (rn/r32-mul dv (rn/r32 (f64 s))))))))
+    (cond
+      ((or (fx<= n 0) (null bs)) dst)
+      ((and (fx>= n 4) (not (null (cdr bs))) (not (null (cddr bs))) (not (null (cdr (cddr bs)))))
+       (let* ((r1 (cdr bs)) (r2 (cdr r1)) (r3 (cdr r2))
+              (s0 (fx- (fxxor (car bs) 128) 128)) (s1 (fx- (fxxor (car r1) 128) 128))
+              (s2 (fx- (fxxor (car r2) 128) 128)) (s3 (fx- (fxxor (car r3) 128) 128)))
+         (dec-q8-blk-into (cdr r3) (fx- n 4) dv (fx+ off 4)
+           (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst off (f32-round (f64* dv (f64 s0)))) (fx+ off 1) (f32-round (f64* dv (f64 s1))))
+                                     (fx+ off 2) (f32-round (f64* dv (f64 s2)))) (fx+ off 3) (f32-round (f64* dv (f64 s3)))))))
+      (t (dec-q8-blk-into (cdr bs) (fx- n 1) dv (fx+ off 1) (f32-vec-set dst off (f32-round (f64* dv (f64 (fx- (fxxor (car bs) 128) 128)))))))))
   (def- dec-q8-into ((bs (list i64)) (nb i64) (off i64) (dst !f32-vec)) -> !f32-vec
     (if (or (fx<= nb 0) (null bs)) dst
       (let* ((t1 (cdr bs)) (dv (rn/f16-bits-to-f32 (fxor (car bs) (fxshl (car t1) 8)))))

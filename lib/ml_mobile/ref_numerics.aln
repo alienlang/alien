@@ -429,23 +429,23 @@
   (def mat->f32v ((rows (list (list f64))) (cols i64) (off i64) (dst !f32-vec)) -> !f32-vec
     (if (null rows) dst
       (mat->f32v (cdr rows) cols (fx+ off cols) (list->f32v-at (car rows) off cols dst))))
-  ;; Single-pass checked row packer: checks row length (exact when exact-p, else >= cols) and optional finiteness.
+  ;; Single-pass 6-param register-only row packer (flags: bit0=exact-p, bit1=chk-fin, bit2=bad-f; 0 TLS boxing).
   ;; Writes status at dst[st-idx]: 0.0=ok, 1.0=bad-len (err-arg), 5.0=non-finite (err-nonfinite); err-arg wins over nonfinite.
-  (def- pack-row-chk ((xs (list f64)) (i i64) (rem i64) (exact-p bool) (chk-fin bool) (bad-f bool)
-                      (st-idx i64) (dst !f32-vec)) -> !f32-vec
+  (def- pack-row-chk ((xs (list f64)) (i i64) (rem i64) (flags i64) (st-idx i64) (dst !f32-vec)) -> !f32-vec
     (cond
       ((fx<= rem 0)
        (cond
-         ((and exact-p (not (null xs))) (f32-vec-set dst st-idx 1.0))
-         (bad-f (f32-vec-set dst st-idx 5.0))
+         ((and (fx= (fxand flags 1) 1) (not (null xs))) (f32-vec-set dst st-idx 1.0))
+         ((fx>= flags 4) (f32-vec-set dst st-idx 5.0))
          (t dst)))
       ((null xs) (f32-vec-set dst st-idx 1.0))
-      (t (let* ((x (car xs)) (nf (and chk-fin (not (f64= (f64- x x) 0.0)))))
-           (pack-row-chk (cdr xs) (fx+ i 1) (fx- rem 1) exact-p chk-fin (or bad-f nf) st-idx (f32-vec-set dst i x))))))
+      (t (let* ((x (car xs)) (f1 (if (and (fx= (fxand flags 2) 2) (not (f64= (f64- x x) 0.0))) (fxor flags 4) flags)))
+           (pack-row-chk (cdr xs) (fx+ i 1) (fx- rem 1) f1 st-idx (f32-vec-set dst i x))))))
   ;; Single-pass checked 2D matrix packer into dst[off..off+rows*cols) with status at dst[st-idx] (replaces triple pass).
   (def mat-pack-checked! ((rows (list (list f64))) (cols i64) (off i64) (exact-p bool) (chk-fin bool)
                           (st-idx i64) (dst !f32-vec)) -> !f32-vec
-    (if (null rows) dst
-      (let (((d1 !f32-vec) (pack-row-chk (car rows) off cols exact-p chk-fin nil st-idx dst)))
-        (if (f64= (f32-vec-ref d1 st-idx) 1.0) d1
-          (mat-pack-checked! (cdr rows) cols (fx+ off cols) exact-p chk-fin st-idx d1))))))
+    (let ((fl (fxor (if exact-p 1 0) (if chk-fin 2 0))))
+      (if (null rows) dst
+        (let (((d1 !f32-vec) (pack-row-chk (car rows) off cols fl st-idx dst)))
+          (if (f64= (f32-vec-ref d1 st-idx) 1.0) d1
+            (mat-pack-checked! (cdr rows) cols (fx+ off cols) exact-p chk-fin st-idx d1)))))))

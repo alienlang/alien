@@ -145,29 +145,34 @@
         ((f64> clipped 0.0) clipped)
         (t (amax-to-scale amax)))))
 
-  ;; Computes max(|v[base + j]|) for j in [0, k) via 4-way independent max chains (0-ULP exact on finite values).
-  (def- row-amax4 ((v f64-vec) (base i64) (j i64) (k i64) (m0 f64) (m1 f64) (m2 f64) (m3 f64)) -> f64
+  ;; Computes max(|v[base + j]|) via branchless 4-way min/max chains: max(|x|) == max(max(x), -min(x)) (0-ULP exact on finite values).
+  (def- row-amax4 ((v f64-vec) (base i64) (j i64) (k i64)
+                   (mx0 f64) (mx1 f64) (mx2 f64) (mx3 f64)
+                   (mn0 f64) (mn1 f64) (mn2 f64) (mn3 f64)) -> f64
     (if (fx<= (fx+ j 4) k)
       (let* ((p (fx+ base j))
-             (v0 (f64-vec-ref v p)) (a0 (if (f64< v0 0.0) (f64- 0.0 v0) v0))
-             (v1 (f64-vec-ref v (fx+ p 1))) (a1 (if (f64< v1 0.0) (f64- 0.0 v1) v1))
-             (v2 (f64-vec-ref v (fx+ p 2))) (a2 (if (f64< v2 0.0) (f64- 0.0 v2) v2))
-             (v3 (f64-vec-ref v (fx+ p 3))) (a3 (if (f64< v3 0.0) (f64- 0.0 v3) v3)))
+             (v0 (f64-vec-ref v p)) (v1 (f64-vec-ref v (fx+ p 1)))
+             (v2 (f64-vec-ref v (fx+ p 2))) (v3 (f64-vec-ref v (fx+ p 3))))
         (row-amax4 v base (fx+ j 4) k
-                   (if (f64> a0 m0) a0 m0) (if (f64> a1 m1) a1 m1)
-                   (if (f64> a2 m2) a2 m2) (if (f64> a3 m3) a3 m3)))
-      (let ((m01 (if (f64> m0 m1) m0 m1)) (m23 (if (f64> m2 m3) m2 m3)))
-        (row-amax-tail v base j k (if (f64> m01 m23) m01 m23)))))
+                   (if (f64> v0 mx0) v0 mx0) (if (f64> v1 mx1) v1 mx1)
+                   (if (f64> v2 mx2) v2 mx2) (if (f64> v3 mx3) v3 mx3)
+                   (if (f64< v0 mn0) v0 mn0) (if (f64< v1 mn1) v1 mn1)
+                   (if (f64< v2 mn2) v2 mn2) (if (f64< v3 mn3) v3 mn3)))
+      (let* ((mx01 (if (f64> mx0 mx1) mx0 mx1)) (mx23 (if (f64> mx2 mx3) mx2 mx3))
+             (mn01 (if (f64< mn0 mn1) mn0 mn1)) (mn23 (if (f64< mn2 mn3) mn2 mn3))
+             (mx (if (f64> mx01 mx23) mx01 mx23)) (mn (f64- 0.0 (if (f64< mn01 mn23) mn01 mn23))))
+        (row-amax-tail v base j k (if (f64> mx mn) mx mn)))))
 
-  ;; Tail scalar max|x| loop finishing < 4 remaining elements after row-amax4.
+  ;; Tail branchless max|x| loop finishing < 4 remaining elements after row-amax4.
   (def- row-amax-tail ((v f64-vec) (base i64) (j i64) (k i64) (acc f64)) -> f64
     (if (fx>= j k) acc
-      (let* ((x (f64-vec-ref v (fx+ base j))) (a (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (let* ((x (f64-vec-ref v (fx+ base j))) (nx (f64- 0.0 x)) (a (if (f64> x nx) x nx)))
         (row-amax-tail v base (fx+ j 1) k (if (f64> a acc) a acc)))))
 
-  ;; Computes max|v[base+j..base+k)| using 4-way unrolled row-amax4 plus scalar tail.
+  ;; Computes max|v[base+j..base+k)| using branchless 4-way min/max chains plus scalar tail.
   (def- row-amax ((v f64-vec) (base i64) (j i64) (k i64) (acc f64)) -> f64
-    (row-amax4 v base j k acc acc acc acc))
+    (let ((na (f64- 0.0 acc)))
+      (row-amax4 v base j k acc acc acc acc na na na na)))
 
   ;; 8-wide AVX-512 / 4-wide AVX2 branchless IEEE-754 RNE quantization into scratch f64-vec tmp[0..k) (exact on finite v).
   (def- quant-row-rne-f64 ((v f64-vec) (base i64) (j i64) (k i64) (scale f64) (tmp !f64-vec)) -> !f64-vec
@@ -1059,109 +1064,143 @@
   (def- ptq-zero-f64v ((dst !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) dst (ptq-zero-f64v (f64-vec-set dst i 0.0) (fx+ i 1) n)))
 
-  ;; Scans row A[ab..ab+k) forward for hi (|v| >= 1) and lo (|v| < 1) band extrema; returns (hi+1)<<30 | (lo+1).
-  (def- w8a16-find-ext ((a f64-vec) (ab i64) (j i64) (k i64) (hmax f64) (hidx i64) (lmax f64) (lidx i64)) -> i64
-    (if (fx>= j k) (fxor (fxshl (fx+ hidx 1) 30) (fx+ lidx 1))
+  ;; Scans row A[ab..ab+k) branchlessly for top-2 hi (|v|>=1) and lo (|v|<1) extrema; returns (values hpk lpk) with (i1+1)<<23|(i2+1).
+  (def- w8a16-find-ext2 ((a f64-vec) (ab i64) (j i64) (k i64)
+                         (hm1 f64) (hi1 i64) (hm2 f64) (hi2 i64)
+                         (lm1 f64) (li1 i64) (lm2 f64) (li2 i64)) -> (values i64 i64)
+    (if (fx>= j k)
+      (values (fxor (fxshl (fx+ hi1 1) 23) (fx+ hi2 1))
+              (fxor (fxshl (fx+ li1 1) 23) (fx+ li2 1)))
       (let* ((v (f64-vec-ref a (fx+ ab j)))
-             (abv (if (f64< v 0.0) (f64- 0.0 v) v)))
-        (if (not (f64< abv 1.0))
-          (let ((w (f64> abv hmax)))
-            (w8a16-find-ext a ab (fx+ j 1) k (if w abv hmax) (if w j hidx) lmax lidx))
-          (let ((w (f64> abv lmax)))
-            (w8a16-find-ext a ab (fx+ j 1) k hmax hidx (if w abv lmax) (if w j lidx)))))))
+             (nv (f64- 0.0 v))
+             (abv (if (f64> v nv) v nv)))
+        (cond
+          ((not (f64< abv 1.0))
+           (cond
+             ((f64> abv hm1) (w8a16-find-ext2 a ab (fx+ j 1) k abv j hm1 hi1 lm1 li1 lm2 li2))
+             ((f64> abv hm2) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 abv j lm1 li1 lm2 li2))
+             (t (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 lm2 li2))))
+          ((f64> abv lm1) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 abv j lm1 li1))
+          ((f64> abv lm2) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 abv j))
+          (t (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 lm2 li2))))))
 
-  ;; Finds column-specific single-band extremum over non-zero weights wt[j*ld+c], early-exiting when equal to emax.
-  (def- w8a16-col-ext1-wt ((a f64-vec) (ab i64) (wt f64-vec) (c i64) (ld i64) (j i64) (k i64)
+  ;; Finds column-specific single-band extremum over contiguous non-zero qdata[qb..qb+k), early-exiting on tie with emax.
+  (def- w8a16-col-ext1-qd ((a f64-vec) (ab i64) (qd i64-vec) (qb i64) (j i64) (k i64)
                            (emax f64) (cur f64)) -> f64
     (cond
       ((fx>= j k) cur)
-      ((f64= (f64-vec-ref wt (fx+ (fx* j ld) c)) 0.0)
-       (w8a16-col-ext1-wt a ab wt c ld (fx+ j 1) k emax cur))
+      ((fx= (i64-vec-ref qd (fx+ qb j)) 0)
+       (w8a16-col-ext1-qd a ab qd qb (fx+ j 1) k emax cur))
       (t
        (let* ((v (f64-vec-ref a (fx+ ab j)))
-              (abv (if (f64< v 0.0) (f64- 0.0 v) v)))
+              (nv (f64- 0.0 v))
+              (abv (if (f64> v nv) v nv)))
          (if (f64= abv emax) emax
-           (w8a16-col-ext1-wt a ab wt c ld (fx+ j 1) k emax (if (f64> abv cur) abv cur)))))))
+           (w8a16-col-ext1-qd a ab qd qb (fx+ j 1) k emax (if (f64> abv cur) abv cur)))))))
 
-  ;; Recomputes single-band dot over wt[j*ld+c] using exact column-specific extremum cmax (0-ULP parity).
-  (def- w8a16-dot1-wt ((a f64-vec) (ab i64) (wt f64-vec) (c i64) (ld i64) (j i64) (k i64)
+  ;; Recomputes single-band dot over contiguous qdata[qb..qb+k) using exact column-specific extremum cmax (0-ULP parity).
+  (def- w8a16-dot1-qd ((a f64-vec) (ab i64) (qd i64-vec) (qb i64) (j i64) (k i64)
                        (cmax f64) (acc f64)) -> f64
     (if (fx>= j k) acc
-      (let ((wv (f64-vec-ref wt (fx+ (fx* j ld) c))))
-        (if (f64= wv 0.0)
-          (w8a16-dot1-wt a ab wt c ld (fx+ j 1) k cmax acc)
-          (w8a16-dot1-wt a ab wt c ld (fx+ j 1) k cmax
-                         (f64+ acc (f64* (f64/ (f64-vec-ref a (fx+ ab j)) cmax) wv)))))))
+      (let ((qv (i64-vec-ref qd (fx+ qb j))))
+        (if (fx= qv 0)
+          (w8a16-dot1-qd a ab qd qb (fx+ j 1) k cmax acc)
+          (w8a16-dot1-qd a ab qd qb (fx+ j 1) k cmax
+                         (f64+ acc (f64* (f64/ (f64-vec-ref a (fx+ ab j)) cmax) (f64 qv))))))))
 
-  ;; Finds column-specific single band (is-hi=t -> |v|>=1, nil -> |v|<1) extremum over non-zero weights (single f64 return, 0 PWF kill).
-  (def- w8a16-col-ext2-band ((a f64-vec) (ab i64) (wt f64-vec) (c i64) (ld i64) (j i64) (k i64)
-                             (is-hi bool) (bmax f64) (cur f64)) -> f64
+  ;; Finds column-specific band (is-hi=t -> |v|>=1, nil -> |v|<1) extremum over contiguous qdata[qb..qb+k).
+  (def- w8a16-col-ext2-qd ((a f64-vec) (ab i64) (qd i64-vec) (qb i64) (j i64) (k i64)
+                           (is-hi bool) (bmax f64) (cur f64)) -> f64
     (cond
       ((or (fx>= j k) (f64= cur bmax)) cur)
-      ((f64= (f64-vec-ref wt (fx+ (fx* j ld) c)) 0.0)
-       (w8a16-col-ext2-band a ab wt c ld (fx+ j 1) k is-hi bmax cur))
+      ((fx= (i64-vec-ref qd (fx+ qb j)) 0)
+       (w8a16-col-ext2-qd a ab qd qb (fx+ j 1) k is-hi bmax cur))
       (t
        (let* ((v (f64-vec-ref a (fx+ ab j)))
-              (abv (if (f64< v 0.0) (f64- 0.0 v) v))
+              (nv (f64- 0.0 v))
+              (abv (if (f64> v nv) v nv))
               (match-b (if is-hi (not (f64< abv 1.0)) (f64< abv 1.0))))
-         (w8a16-col-ext2-band a ab wt c ld (fx+ j 1) k is-hi bmax (if (and match-b (f64> abv cur)) abv cur))))))
+         (w8a16-col-ext2-qd a ab qd qb (fx+ j 1) k is-hi bmax (if (and match-b (f64> abv cur)) abv cur))))))
 
-  ;; Recomputes 2-band dot over wt[j*ld+c] using exact column-specific extrema (ch, cl) (0-ULP parity).
-  (def- w8a16-dot2-wt ((a f64-vec) (ab i64) (wt f64-vec) (c i64) (ld i64) (j i64) (k i64)
+  ;; Recomputes 2-band dot over contiguous qdata[qb..qb+k) using exact column-specific extrema (ch, cl) (0-ULP parity).
+  (def- w8a16-dot2-qd ((a f64-vec) (ab i64) (qd i64-vec) (qb i64) (j i64) (k i64)
                        (ch f64) (cl f64) (wsc f64) (ha f64) (la f64)) -> f64
     (if (fx>= j k)
       (f64+ (if (f64= ch 0.0) 0.0 (scale-two-f64 ha ch wsc))
             (if (f64= cl 0.0) 0.0 (scale-two-f64 la cl wsc)))
-      (let ((wv (f64-vec-ref wt (fx+ (fx* j ld) c))))
-        (if (f64= wv 0.0)
-          (w8a16-dot2-wt a ab wt c ld (fx+ j 1) k ch cl wsc ha la)
+      (let ((qv (i64-vec-ref qd (fx+ qb j))))
+        (if (fx= qv 0)
+          (w8a16-dot2-qd a ab qd qb (fx+ j 1) k ch cl wsc ha la)
           (let* ((av (f64-vec-ref a (fx+ ab j)))
-                 (abv (if (f64< av 0.0) (f64- 0.0 av) av)))
+                 (nv (f64- 0.0 av))
+                 (abv (if (f64> av nv) av nv)))
             (if (not (f64< abv 1.0))
-              (w8a16-dot2-wt a ab wt c ld (fx+ j 1) k ch cl wsc (f64+ ha (f64* (f64/ av ch) wv)) la)
-              (w8a16-dot2-wt a ab wt c ld (fx+ j 1) k ch cl wsc ha (f64+ la (f64* (f64/ av cl) wv)))))))))
+              (w8a16-dot2-qd a ab qd qb (fx+ j 1) k ch cl wsc (f64+ ha (f64* (f64/ av ch) (f64 qv))) la)
+              (w8a16-dot2-qd a ab qd qb (fx+ j 1) k ch cl wsc ha (f64+ la (f64* (f64/ av cl) (f64 qv))))))))))
 
   ;; Prescales single active band of A[ab..ab+k) into dst[db..db+k) (vectorized f64 div).
   (def- w8a16-fill-band1 ((a f64-vec) (ab i64) (db i64) (j i64) (k i64) (denom f64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j k) dst
       (w8a16-fill-band1 a ab db (fx+ j 1) k denom (f64-vec-set dst (fx+ db j) (f64/ (f64-vec-ref a (fx+ ab j)) denom)))))
 
-  ;; Fixes up rare W8A16 1-band columns where wt[eidx, c] is zero; skips recompute when another non-zero weight ties emax.
-  (def- w8a16-fixup-zero1 ((a f64-vec) (ab i64) (wt f64-vec) (ws f64-vec) (bias any)
-                           (emax f64) (eoff i64) (ob i64) (c i64) (n i64) (ld i64) (k i64) (out !f64-vec)) -> !f64-vec
+  ;; Fixes up rare W8A16 1-band columns where wt[eidx, c] == 0 using O(1) 2nd-extremum check + contiguous qdata fallback.
+  (def- w8a16-fixup-zero1 ((a f64-vec) (ab i64) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any)
+                           (emax f64) (eoff i64) (eoff2 i64) (emax2 f64) (ob i64) (c i64) (n i64) (k i64)
+                           (out !f64-vec)) -> !f64-vec
     (cond
       ((fx>= c n) out)
+      ((and (fx<= (fx+ c 4) n)
+            (not (f64= (f64-vec-ref wt (fx+ eoff c)) 0.0))
+            (not (f64= (f64-vec-ref wt (fx+ eoff (fx+ c 1))) 0.0))
+            (not (f64= (f64-vec-ref wt (fx+ eoff (fx+ c 2))) 0.0))
+            (not (f64= (f64-vec-ref wt (fx+ eoff (fx+ c 3))) 0.0)))
+       (w8a16-fixup-zero1 a ab qd wt ws bias emax eoff eoff2 emax2 ob (fx+ c 4) n k out))
       ((not (f64= (f64-vec-ref wt (fx+ eoff c)) 0.0))
-       (w8a16-fixup-zero1 a ab wt ws bias emax eoff ob (fx+ c 1) n ld k out))
+       (w8a16-fixup-zero1 a ab qd wt ws bias emax eoff eoff2 emax2 ob (fx+ c 1) n k out))
       (t
-       (let ((cmax (w8a16-col-ext1-wt a ab wt c ld 0 k emax 0.0)))
+       (let* ((qb (fx* c k))
+              (cmax
+                (cond
+                  ((fx< eoff2 0) 0.0)
+                  ((not (f64= (f64-vec-ref wt (fx+ eoff2 c)) 0.0)) emax2)
+                  (t (w8a16-col-ext1-qd a ab qd qb 0 k emax 0.0)))))
          (if (f64= cmax emax)
-           (w8a16-fixup-zero1 a ab wt ws bias emax eoff ob (fx+ c 1) n ld k out)
+           (w8a16-fixup-zero1 a ab qd wt ws bias emax eoff eoff2 emax2 ob (fx+ c 1) n k out)
            (let* ((sc (if (f64= cmax 0.0) 0.0
-                        (f64+ (scale-two-f64 (w8a16-dot1-wt a ab wt c ld 0 k cmax 0.0) cmax (f64-vec-ref ws c)) 0.0)))
+                        (f64+ (scale-two-f64 (w8a16-dot1-qd a ab qd qb 0 k cmax 0.0) cmax (f64-vec-ref ws c)) 0.0)))
                   (v (if (null bias) sc (f64+ sc (f64-vec-ref bias c)))))
-             (w8a16-fixup-zero1 a ab wt ws bias emax eoff ob (fx+ c 1) n ld k (f64-vec-set out (fx+ ob c) v))))))))
+             (w8a16-fixup-zero1 a ab qd wt ws bias emax eoff eoff2 emax2 ob (fx+ c 1) n k
+                                (f64-vec-set out (fx+ ob c) v))))))))
 
-  ;; Fixes up rare W8A16 2-band columns where wt[hidx, c] or wt[lidx, c] is zero; skips recompute when both tie row extrema.
-  (def- w8a16-fixup-zero2 ((a f64-vec) (ab i64) (wt f64-vec) (ws f64-vec) (bias any)
-                           (hmax f64) (hoff i64) (lmax f64) (loff i64) (ob i64) (c i64) (n i64) (ld i64) (k i64)
-                           (out !f64-vec)) -> !f64-vec
+  ;; Fixes up rare W8A16 2-band columns where wt[hidx, c] == 0 or wt[lidx, c] == 0 using O(1) 2nd-extremum + contiguous qdata.
+  (def- w8a16-fixup-zero2 ((a f64-vec) (ab i64) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any)
+                           (hmax f64) (hoff i64) (hoff2 i64) (hmax2 f64)
+                           (lmax f64) (loff i64) (loff2 i64) (lmax2 f64)
+                           (ob i64) (c i64) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
     (cond
       ((fx>= c n) out)
       ((and (or (f64= hmax 0.0) (not (f64= (f64-vec-ref wt (fx+ hoff c)) 0.0)))
             (or (f64= lmax 0.0) (not (f64= (f64-vec-ref wt (fx+ loff c)) 0.0))))
-       (w8a16-fixup-zero2 a ab wt ws bias hmax hoff lmax loff ob (fx+ c 1) n ld k out))
+       (w8a16-fixup-zero2 a ab qd wt ws bias hmax hoff hoff2 hmax2 lmax loff loff2 lmax2 ob (fx+ c 1) n k out))
       (t
-       (let ((ch (if (or (f64= hmax 0.0) (not (f64= (f64-vec-ref wt (fx+ hoff c)) 0.0)))
-                   hmax (w8a16-col-ext2-band a ab wt c ld 0 k t hmax 0.0)))
-             (cl (if (or (f64= lmax 0.0) (not (f64= (f64-vec-ref wt (fx+ loff c)) 0.0)))
-                   lmax (w8a16-col-ext2-band a ab wt c ld 0 k nil lmax 0.0))))
+       (let* ((qb (fx* c k))
+              (ch (cond
+                    ((or (f64= hmax 0.0) (not (f64= (f64-vec-ref wt (fx+ hoff c)) 0.0))) hmax)
+                    ((fx< hoff2 0) 0.0)
+                    ((not (f64= (f64-vec-ref wt (fx+ hoff2 c)) 0.0)) hmax2)
+                    (t (w8a16-col-ext2-qd a ab qd qb 0 k t hmax 0.0))))
+              (cl (cond
+                    ((or (f64= lmax 0.0) (not (f64= (f64-vec-ref wt (fx+ loff c)) 0.0))) lmax)
+                    ((fx< loff2 0) 0.0)
+                    ((not (f64= (f64-vec-ref wt (fx+ loff2 c)) 0.0)) lmax2)
+                    (t (w8a16-col-ext2-qd a ab qd qb 0 k nil lmax 0.0)))))
          (if (and (f64= ch hmax) (f64= cl lmax))
-           (w8a16-fixup-zero2 a ab wt ws bias hmax hoff lmax loff ob (fx+ c 1) n ld k out)
+           (w8a16-fixup-zero2 a ab qd wt ws bias hmax hoff hoff2 hmax2 lmax loff loff2 lmax2 ob (fx+ c 1) n k out)
            (let* ((sc (if (and (f64= ch 0.0) (f64= cl 0.0)) 0.0
-                        (w8a16-dot2-wt a ab wt c ld 0 k ch cl (f64-vec-ref ws c) 0.0 0.0)))
+                        (w8a16-dot2-qd a ab qd qb 0 k ch cl (f64-vec-ref ws c) 0.0 0.0)))
                   (v (if (null bias) sc (f64+ sc (f64-vec-ref bias c)))))
-             (w8a16-fixup-zero2 a ab wt ws bias hmax hoff lmax loff ob (fx+ c 1) n ld k (f64-vec-set out (fx+ ob c) v))))))))
+             (w8a16-fixup-zero2 a ab qd wt ws bias hmax hoff hoff2 hmax2 lmax loff loff2 lmax2 ob (fx+ c 1) n k
+                                (f64-vec-set out (fx+ ob c) v))))))))
 
   ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 single-band safe post-scale (no bias); + 0.0 matches 2-band unused +0.0 sign.
   (def- w8a16-post1-safe-nb ((out !f64-vec) (ob i64) (c i64) (n i64) (emax f64) (ws f64-vec)) -> !f64-vec
@@ -1215,35 +1254,40 @@
              (v (if (null bias) sc (f64+ sc (f64-vec-ref bias c)))))
         (w8a16-post2-unsafe hraw lraw rb ob (fx+ c 1) n hmax lmax ws bias (f64-vec-set out (fx+ ob c) v)))))
 
-  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 finalize for single-band W8A16 rows + zero-extremum fixup (0 ULP signed-zero parity).
-  (def- w8a16-fin-1band ((a f64-vec) (ab i64) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
-                         (emax f64) (eidx i64) (ob i64) (n i64) (ld i64) (k i64) (out !f64-vec)) -> !f64-vec
+  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 finalize for single-band W8A16 rows + O(1) 2nd-extremum zero-weight fixup.
+  (def- w8a16-fin-1band ((a f64-vec) (ab i64) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
+                         (emax f64) (eidx i64) (eidx2 i64) (ob i64) (n i64) (ld i64) (k i64) (out !f64-vec)) -> !f64-vec
     (let* ((s-ok (and ws-safe (f64> emax 1.0e-145) (f64< emax 1.0e145)))
            ((out1 !f64-vec)
             (cond
               ((not s-ok) (w8a16-post1-unsafe out ob (fx- n 1) emax ws bias))
               ((null bias) (w8a16-post1-safe-nb out ob 0 n emax ws))
-              (t (w8a16-post1-safe-b out ob 0 n emax ws bias)))))
-      (w8a16-fixup-zero1 a ab wt ws bias emax (fx* eidx ld) ob 0 n ld k out1)))
+              (t (w8a16-post1-safe-b out ob 0 n emax ws bias))))
+           (eoff2 (if (fx< eidx2 0) -1 (fx* eidx2 ld)))
+           (emax2 (if (fx< eidx2 0) 0.0
+                    (let* ((v2 (f64-vec-ref a (fx+ ab eidx2))) (n2 (f64- 0.0 v2))) (if (f64> v2 n2) v2 n2)))))
+      (w8a16-fixup-zero1 a ab qd wt ws bias emax (fx* eidx ld) eoff2 emax2 ob 0 n k out1)))
 
-  ;; Scans rows [r..r1) into pre-allocated meta[4*bm+1]: [0..bm)=hmax, [bm..2bm)=lmax, [2bm..3bm)=hidx, [3bm..4bm)=lidx, [4bm]=flags.
+  ;; Scans rows [r..r1) into meta[6*bm+1]: hmax, lmax, hidx, lidx, hidx2, lidx2, flags.
   (def- w8a16-scan-meta ((a f64-vec) (r0 i64) (r i64) (r1 i64) (bm i64) (k i64) (flags i64)
                          (meta !f64-vec)) -> !f64-vec
-    (if (fx>= r r1) (f64-vec-set meta (fxshl bm 2) (f64 flags))
-      (let* ((ab (fx* r k)) (ri (fx- r r0))
-             (pk (w8a16-find-ext a ab 0 k 0.0 -1 0.0 -1))
-             (hidx0 (fx- (fxshr pk 30) 1))
-             (lidx0 (fx- (fxand pk 1073741823) 1))
-             (hmax (if (fx< hidx0 0) 0.0 (let ((hv (f64-vec-ref a (fx+ ab hidx0)))) (if (f64< hv 0.0) (f64- 0.0 hv) hv))))
-             (lmax (if (fx< lidx0 0) 0.0 (let ((lv (f64-vec-ref a (fx+ ab lidx0)))) (if (f64< lv 0.0) (f64- 0.0 lv) lv))))
-             (hidx (if (fx< hidx0 0) 0 hidx0))
-             (lidx (if (fx< lidx0 0) 0 lidx0))
-             (nf (fxor flags (fxor (if (not (f64= hmax 0.0)) 1 0) (if (not (f64= lmax 0.0)) 2 0))))
-             ((m1 !f64-vec) (f64-vec-set meta ri hmax))
-             ((m2 !f64-vec) (f64-vec-set m1 (fx+ bm ri) lmax))
-             ((m3 !f64-vec) (f64-vec-set m2 (fx+ (fxshl bm 1) ri) (f64 hidx)))
-             ((m4 !f64-vec) (f64-vec-set m3 (fx+ (fx* 3 bm) ri) (f64 lidx))))
-        (w8a16-scan-meta a r0 (fx+ r 1) r1 bm k nf m4))))
+    (if (fx>= r r1) (f64-vec-set meta (fx* 6 bm) (f64 flags))
+      (let ((ab (fx* r k)) (ri (fx- r r0)))
+        (bind (hpk lpk) (w8a16-find-ext2 a ab 0 k 0.0 -1 0.0 -1 0.0 -1 0.0 -1)
+          (let* ((hidx0 (fx- (fxshr hpk 23) 1)) (hidx2 (fx- (fxand hpk 8388607) 1))
+                 (lidx0 (fx- (fxshr lpk 23) 1)) (lidx2 (fx- (fxand lpk 8388607) 1))
+                 (hmax (if (fx< hidx0 0) 0.0 (let* ((hv (f64-vec-ref a (fx+ ab hidx0))) (nh (f64- 0.0 hv))) (if (f64> hv nh) hv nh))))
+                 (lmax (if (fx< lidx0 0) 0.0 (let* ((lv (f64-vec-ref a (fx+ ab lidx0))) (nl (f64- 0.0 lv))) (if (f64> lv nl) lv nl))))
+                 (hidx (if (fx< hidx0 0) 0 hidx0))
+                 (lidx (if (fx< lidx0 0) 0 lidx0))
+                 (nf (fxor flags (fxor (if (not (f64= hmax 0.0)) 1 0) (if (not (f64= lmax 0.0)) 2 0))))
+                 ((m1 !f64-vec) (f64-vec-set meta ri hmax))
+                 ((m2 !f64-vec) (f64-vec-set m1 (fx+ bm ri) lmax))
+                 ((m3 !f64-vec) (f64-vec-set m2 (fx+ (fxshl bm 1) ri) (f64 hidx)))
+                 ((m4 !f64-vec) (f64-vec-set m3 (fx+ (fx* 3 bm) ri) (f64 lidx)))
+                 ((m5 !f64-vec) (f64-vec-set m4 (fx+ (fxshl bm 2) ri) (f64 hidx2)))
+                 ((m6 !f64-vec) (f64-vec-set m5 (fx+ (fx* 5 bm) ri) (f64 lidx2))))
+            (w8a16-scan-meta a r0 (fx+ r 1) r1 bm k nf m6))))))
 
   ;; Fills pre-allocated band buffer (is-hi=t -> hi band, nil -> lo band) for rows [r..r1) from meta extrema.
   (def- w8a16-fill-block ((a f64-vec) (meta &f64-vec) (r0 i64) (r i64) (r1 i64) (bm i64) (k i64)
@@ -1259,17 +1303,17 @@
                 (t (w8a16-fill-band2-lo a ab rb 0 k emax dst)))))
         (w8a16-fill-block a meta r0 (fx+ r 1) r1 bm k is-hi both d1))))
 
-  ;; Prescales hi-band (|v| >= 1) of A[ab..ab+k) into dst[rb..rb+k), writing 0.0 for lo elements.
+  ;; Prescales hi-band (|v| >= 1) of A[ab..ab+k) into dst[rb..rb+k), writing 0.0 for lo elements (branchless abs).
   (def- w8a16-fill-band2-hi ((a f64-vec) (ab i64) (rb i64) (j i64) (k i64) (hmax f64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j k) dst
-      (let* ((v (f64-vec-ref a (fx+ ab j))) (abv (if (f64< v 0.0) (f64- 0.0 v) v)))
+      (let* ((v (f64-vec-ref a (fx+ ab j))) (nv (f64- 0.0 v)) (abv (if (f64> v nv) v nv)))
         (w8a16-fill-band2-hi a ab rb (fx+ j 1) k hmax
                              (f64-vec-set dst (fx+ rb j) (if (not (f64< abv 1.0)) (f64/ v hmax) 0.0))))))
 
-  ;; Prescales lo-band (|v| < 1) of A[ab..ab+k) into dst[rb..rb+k), writing 0.0 for hi elements.
+  ;; Prescales lo-band (|v| < 1) of A[ab..ab+k) into dst[rb..rb+k), writing 0.0 for hi elements (branchless abs).
   (def- w8a16-fill-band2-lo ((a f64-vec) (ab i64) (rb i64) (j i64) (k i64) (lmax f64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j k) dst
-      (let* ((v (f64-vec-ref a (fx+ ab j))) (abv (if (f64< v 0.0) (f64- 0.0 v) v)))
+      (let* ((v (f64-vec-ref a (fx+ ab j))) (nv (f64- 0.0 v)) (abv (if (f64> v nv) v nv)))
         (w8a16-fill-band2-lo a ab rb (fx+ j 1) k lmax
                              (f64-vec-set dst (fx+ rb j) (if (f64< abv 1.0) (f64/ v lmax) 0.0))))))
 
@@ -1347,29 +1391,39 @@
               ((o1 !f64-vec) (w8a16-panel-r4 buf meta m-off wt r0 r0 r1 j0 tc k n ld (f64-vec-make 1024 0.0) out)))
          (w8a16-ktiles buf meta m-off wt r0 r1 (fx+ j0 256) k n ld o1)))))
 
-  ;; Finalizes single-band W8A16 rows [r..r1) in place using 8-wide AVX-512 scaling + zero-extremum fixup.
-  (def- w8a16-fin-block1 ((a f64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
-                          (meta &f64-vec) (m-off i64) (i-off i64) (r0 i64) (r i64) (r1 i64)
+  ;; Finalizes single-band W8A16 rows [r..r1) in place using 8-wide AVX-512 scaling + O(1) 2nd-extremum zero-weight fixup.
+  (def- w8a16-fin-block1 ((a f64-vec) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
+                          (meta &f64-vec) (m-off i64) (i-off i64) (i2-off i64) (r0 i64) (r i64) (r1 i64)
                           (n i64) (ld i64) (k i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= r r1) out
       (let* ((ri (fx- r r0)) (ob (fx* r n)) (emax (f64-vec-ref meta (fx+ m-off ri)))
              ((out1 !f64-vec)
               (if (f64= emax 0.0)
                 (if (null bias) out (add-row-bias-f64 out ob 0 n bias))
-                (w8a16-fin-1band a (fx* r k) wt ws bias ws-safe emax (f64->int (f64-vec-ref meta (fx+ i-off ri)))
+                (w8a16-fin-1band a (fx* r k) qd wt ws bias ws-safe emax
+                                 (f64->int (f64-vec-ref meta (fx+ i-off ri)))
+                                 (f64->int (f64-vec-ref meta (fx+ i2-off ri)))
                                  ob n ld k out))))
-        (w8a16-fin-block1 a wt ws bias ws-safe meta m-off i-off r0 (fx+ r 1) r1 n ld k out1))))
+        (w8a16-fin-block1 a qd wt ws bias ws-safe meta m-off i-off i2-off r0 (fx+ r 1) r1 n ld k out1))))
 
-  ;; Finalizes mixed 2-band W8A16 rows [r..r1) via 8-wide AVX-512 post2 + zero-extremum fixup.
-  (def- w8a16-fin-block2 ((a f64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
+  ;; Finalizes mixed 2-band W8A16 rows [r..r1) via 8-wide AVX-512 post2 + O(1) 2nd-extremum zero-weight fixup.
+  (def- w8a16-fin-block2 ((a f64-vec) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
                           (meta &f64-vec) (bm i64) (hraw &f64-vec) (lraw &f64-vec)
                           (r0 i64) (r i64) (r1 i64) (n i64) (ld i64) (k i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= r r1) out
-      (let* ((ri (fx- r r0)) (ob (fx* r n)) (rb (fx* ri n))
+      (let* ((ri (fx- r r0)) (ab (fx* r k)) (ob (fx* r n)) (rb (fx* ri n))
              (hmax (f64-vec-ref meta ri))
              (lmax (f64-vec-ref meta (fx+ bm ri)))
              (hidx (f64->int (f64-vec-ref meta (fx+ (fxshl bm 1) ri))))
              (lidx (f64->int (f64-vec-ref meta (fx+ (fx* 3 bm) ri))))
+             (hidx2 (f64->int (f64-vec-ref meta (fx+ (fxshl bm 2) ri))))
+             (lidx2 (f64->int (f64-vec-ref meta (fx+ (fx* 5 bm) ri))))
+             (hoff2 (if (fx< hidx2 0) -1 (fx* hidx2 ld)))
+             (loff2 (if (fx< lidx2 0) -1 (fx* lidx2 ld)))
+             (hmax2 (if (fx< hidx2 0) 0.0
+                      (let* ((v2 (f64-vec-ref a (fx+ ab hidx2))) (n2 (f64- 0.0 v2))) (if (f64> v2 n2) v2 n2))))
+             (lmax2 (if (fx< lidx2 0) 0.0
+                      (let* ((v2 (f64-vec-ref a (fx+ ab lidx2))) (n2 (f64- 0.0 v2))) (if (f64> v2 n2) v2 n2))))
              (s-ok (and ws-safe
                         (or (f64= hmax 0.0) (and (f64> hmax 1.0e-145) (f64< hmax 1.0e145)))
                         (or (f64= lmax 0.0) (and (f64> lmax 1.0e-145) (f64< lmax 1.0e145)))))
@@ -1379,11 +1433,12 @@
                 ((null bias) (w8a16-post2-safe-nb hraw lraw rb ob 0 n hmax lmax ws out))
                 (t (w8a16-post2-safe-b hraw lraw rb ob 0 n hmax lmax ws bias out))))
              ((out2 !f64-vec)
-              (w8a16-fixup-zero2 a (fx* r k) wt ws bias hmax (fx* hidx ld) lmax (fx* lidx ld) ob 0 n ld k out1)))
-        (w8a16-fin-block2 a wt ws bias ws-safe meta bm hraw lraw r0 (fx+ r 1) r1 n ld k out2))))
+              (w8a16-fixup-zero2 a ab qd wt ws bias hmax (fx* hidx ld) hoff2 hmax2
+                                 lmax (fx* lidx ld) loff2 lmax2 ob 0 n k out1)))
+        (w8a16-fin-block2 a qd wt ws bias ws-safe meta bm hraw lraw r0 (fx+ r 1) r1 n ld k out2))))
 
   ;; Computes all rows of W8A16 via 4-row x 2-K (or direct 1-row) AVX-512/AVX2 GEMM reusing pre-allocated scratch buffers.
-  (def- matmul-w8a16-tr-rows ((a f64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
+  (def- matmul-w8a16-tr-rows ((a f64-vec) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
                               (r0 i64) (m i64) (bm i64) (n i64) (ld i64) (k i64)
                               (meta !f64-vec) (hbuf !f64-vec) (lbuf !f64-vec)
                               (hraw !f64-vec) (lraw !f64-vec) (out !f64-vec)) -> !f64-vec
@@ -1391,29 +1446,29 @@
       (let* ((r1 (let ((nr (fx+ r0 bm))) (if (fx< nr m) nr m)))
              (cnt (fx- r1 r0))
              ((m1 !f64-vec) (w8a16-scan-meta a r0 r0 r1 bm k 0 meta))
-             (flags (f64->int (f64-vec-ref m1 (fxshl bm 2)))))
+             (flags (f64->int (f64-vec-ref m1 (fx* 6 bm)))))
         (cond
           ((fx= flags 0)
            (let (((out1 !f64-vec) (if (null bias) out (add-bias-f64-rows out r0 r1 n bias))))
-             (matmul-w8a16-tr-rows a wt ws bias ws-safe r1 m bm n ld k m1 hbuf lbuf hraw lraw out1)))
+             (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 hbuf lbuf hraw lraw out1)))
           ((fx= flags 2)
            (let* (((lb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k nil nil lbuf))
                   ((out1 !f64-vec) (w8a16-ktiles lb1 m1 bm wt r0 r1 0 k n ld out))
-                  ((out2 !f64-vec) (w8a16-fin-block1 a wt ws bias ws-safe m1 bm (fx* 3 bm) r0 r0 r1 n ld k out1)))
-             (matmul-w8a16-tr-rows a wt ws bias ws-safe r1 m bm n ld k m1 hbuf lb1 hraw lraw out2)))
+                  ((out2 !f64-vec) (w8a16-fin-block1 a qd wt ws bias ws-safe m1 bm (fx* 3 bm) (fx* 5 bm) r0 r0 r1 n ld k out1)))
+             (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 hbuf lb1 hraw lraw out2)))
           ((fx= flags 1)
            (let* (((hb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k t nil hbuf))
                   ((out1 !f64-vec) (w8a16-ktiles hb1 m1 0 wt r0 r1 0 k n ld out))
-                  ((out2 !f64-vec) (w8a16-fin-block1 a wt ws bias ws-safe m1 0 (fxshl bm 1) r0 r0 r1 n ld k out1)))
-             (matmul-w8a16-tr-rows a wt ws bias ws-safe r1 m bm n ld k m1 hb1 lbuf hraw lraw out2)))
+                  ((out2 !f64-vec) (w8a16-fin-block1 a qd wt ws bias ws-safe m1 0 (fxshl bm 1) (fxshl bm 2) r0 r0 r1 n ld k out1)))
+             (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 hb1 lbuf hraw lraw out2)))
           (t
            (let* ((cn (fx* cnt n))
                   ((hb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k t t hbuf))
                   ((lb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k nil t lbuf))
                   ((hr1 !f64-vec) (w8a16-ktiles hb1 m1 0 wt 0 cnt 0 k n ld (ptq-zero-f64v hraw 0 cn)))
                   ((lr1 !f64-vec) (w8a16-ktiles lb1 m1 bm wt 0 cnt 0 k n ld (ptq-zero-f64v lraw 0 cn)))
-                  ((out1 !f64-vec) (w8a16-fin-block2 a wt ws bias ws-safe m1 bm hr1 lr1 r0 r0 r1 n ld k out)))
-             (matmul-w8a16-tr-rows a wt ws bias ws-safe r1 m bm n ld k m1 hb1 lb1 hr1 lr1 out1)))))))
+                  ((out1 !f64-vec) (w8a16-fin-block2 a qd wt ws bias ws-safe m1 bm hr1 lr1 r0 r0 r1 n ld k out)))
+             (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 hb1 lb1 hr1 lr1 out1)))))))
 
   ;; Pure W8A16 reference matmul: f64 activations A[M, K] times per-channel INT8 weights + optional bias.
   (def matmul-w8a16-ref ((a f64-vec) (qw QuantWeightPC) (bias any) (m i64)) -> (pair sym any)
@@ -1421,10 +1476,11 @@
            (k (quantweightpc-cols qw))
            (la (f64-vec-len a))
            (ws (quantweightpc-scales qw))
+           (qd (quantweightpc-qdata qw))
            (fast-tr (and (fx>= m 4) (fx>= n 8) (fx>= k 4) (fx<= k 4194304) (fx<= n 4194304)
                          (fx<= k (fx/ 33554432 (ptq-pad-ld-f64 n)))))
            (vw (if fast-tr
-                 (validate-quant-mode "matmul-w8a16-ref" "quantized weight" (quantweightpc-qdata qw) ws n k n 2)
+                 (validate-quant-mode "matmul-w8a16-ref" "quantized weight" qd ws n k n 2)
                  (validate-quant-weight-f64 "matmul-w8a16-ref" qw)))
            (vb (if (eq (car vw) 'err) vw (validate-bias "matmul-w8a16-ref" bias n))))
       (cond
@@ -1447,8 +1503,8 @@
                     ((fx<= n 160) 8)
                     (t 4)))
                 (ws-safe (all-safe-scale-p ws 0 n)))
-           (cons 'ok (matmul-w8a16-tr-rows a (cdr vw) ws bias ws-safe 0 m bm n ld k
-                                           (f64-vec-make (fx+ (fxshl bm 2) 1) 0.0)
+           (cons 'ok (matmul-w8a16-tr-rows a qd (cdr vw) ws bias ws-safe 0 m bm n ld k
+                                           (f64-vec-make (fx+ (fx* 6 bm) 1) 0.0)
                                            (f64-vec-make (fx* bm k) 0.0) (f64-vec-make (fx* bm k) 0.0)
                                            (f64-vec-make (fx* bm n) 0.0) (f64-vec-make (fx* bm n) 0.0)
                                            (f64-vec-make (fx* m n) 0.0)))))
