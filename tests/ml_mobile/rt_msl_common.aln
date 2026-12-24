@@ -52,9 +52,12 @@
   (extern-c x-sum-sq-f32 "msl_c_sum_sq_f32" ((p c-ptr) (n u64)) -> u32)
   (extern-c x-dot-f16-f32 "msl_c_dot_f16_f32" ((k c-ptr) (q c-ptr) (n u64)) -> u32)
   (extern-c x-q4k-sc-m "msl_c_q4k_sc_m" ((p c-ptr) (idx u32) (o8 c-ptr)) -> void)
-  (extern-c x-probe-p5 "msl_c_probe_p5" ((o c-ptr)) -> void)
-  (extern-c x-probe-vecs "msl_c_probe_vecs" ((x c-ptr) (y c-ptr) (w c-ptr) (b c-ptr) (wq c-ptr) (ct c-ptr) (st c-ptr)) -> void)
-  (extern-c x-probe-kv-row "msl_c_probe_kv_row" ((pos u32) (q8 i32) (kv c-ptr) (vv c-ptr)) -> void)
+  (extern-c x-probe-p5 "ampk_mtl_e11_ftz_p5" ((o c-ptr) (ol i64)) -> i64)
+  (extern-c x-probe-vecs "ampk_mtl_e11_ftz_vectors"
+            ((x c-ptr) (xl i64) (y c-ptr) (yl i64) (w c-ptr) (wl i64) (b c-ptr) (bl i64)
+             (wq c-ptr) (ql i64) (ct c-ptr) (cl i64) (st c-ptr) (sl i64)) -> i64)
+  (extern-c x-probe-kv-row "ampk_mtl_e11_ftz_kv_row"
+            ((pos i64) (q8 i64) (kv c-ptr) (kl i64) (vv c-ptr) (vl i64)) -> i64)
   (extern-c x-quant-a8-32 "ampk_quant_a8_32_scalar" ((x c-ptr) (k u64) (o c-ptr)) -> i32)
   (extern-c x-quant-a8-256 "ampk_quant_a8_256_scalar" ((x c-ptr) (k u64) (o c-ptr)) -> i32)
   (extern-c x-dot-q4-0 "ampk_dot_q4_0_a8_32_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
@@ -101,14 +104,14 @@
   (def c-dot-f16-f32 ((k int) (q int) (n i64)) -> i64 !ffi (x-dot-f16-f32 k q n))
   ;; Decode Q4_K (scale, min) pair at index idx into 8-byte buffer o8.
   (def c-q4k-sc-m ((p int) (idx i64) (o8 int)) -> i64 !ffi (x-q4k-sc-m p idx o8) 0)
-  ;; Populate 24 u32 FTZ 5-tuple probe inputs via ampk_metal_probe_ftz_p5.
-  (def c-probe-p5 ((o int)) -> i64 !ffi (x-probe-p5 o) 0)
-  ;; Populate shared trace-normal FTZ probe vectors via ampk_metal_probe_ftz_vectors.
+  ;; Populate 24 u32 FTZ 5-tuple probe inputs via ampk_mtl_e11_ftz_p5 (returns 1).
+  (def c-probe-p5 ((o int)) -> i64 !ffi (x-probe-p5 o 96))
+  ;; Populate shared trace-normal FTZ probe vectors via ampk_mtl_e11_ftz_vectors (returns 1).
   (def c-probe-vecs ((x int) (y int) (w int) (b int) (wq int) (ct int) (st int)) -> i64 !ffi
-    (x-probe-vecs x y w b wq ct st) 0)
-  ;; Populate shared trace-normal KV row via ampk_metal_probe_ftz_kv_row.
+    (x-probe-vecs x 1024 y 128 w 128 b 128 wq 34 ct 64 st 64))
+  ;; Populate shared trace-normal KV row via ampk_mtl_e11_ftz_kv_row (returns 1).
   (def c-probe-kv-row ((pos i64) (q8 i64) (kv int) (vv int)) -> i64 !ffi
-    (x-probe-kv-row pos q8 kv vv) 0)
+    (x-probe-kv-row pos q8 kv 128 vv 128))
   ;; Scalar ampk_quant_a8_32_scalar.
   (def c-quant-a8-32 ((x int) (k i64) (o int)) -> i64 !ffi (x-quant-a8-32 x k o))
   ;; Scalar ampk_quant_a8_256_scalar.

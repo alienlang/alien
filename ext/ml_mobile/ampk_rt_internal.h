@@ -65,14 +65,6 @@ static inline int ampk_add48(uint64_t a, uint64_t b, uint64_t *out) {
 #if !defined(__cplusplus) && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ml_mobile Typed Alien-S assumes little-endian");
 #endif
-#if defined(__GNUC__) || defined(__clang__)
-#define AMPK_INTERNAL __attribute__((visibility("hidden")))
-#else
-#define AMPK_INTERNAL
-#endif
-#if defined(__linux__) && !defined(__wasm__)
-AMPK_INTERNAL int64_t ampk_open_parse_u64(const char *src, int64_t slen, int64_t pos, int64_t mode, uint64_t *out, int64_t olen);
-#endif
 AMPK_INTERNAL int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, uint64_t r0_struct_bytes, uint64_t worker_stack_bytes, ampk_layout *lay, ampk_budget_info *binfo, ampk_err *e);
 AMPK_INTERNAL int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint64_t sec_size, uint8_t *rank_bmp, uint64_t rank_bmp_size, uint8_t *trie_mem, uint64_t trie_size, ampk_tok_info *out, ampk_err *e);
 static inline uint64_t ampk_tok_vocab_idx_bytes(uint32_t arch, uint32_t vocab, uint32_t merges) {
@@ -204,17 +196,22 @@ uint32_t ampk_test_model_stack_bytes(const ampk_model *m);
 uint64_t ampk_test_model_kv_hash(const ampk_model *m);
 void ampk_test_ledger_totals(uint64_t *out_reserved, uint64_t *out_reserved_cg);
 AMPK_INTERNAL int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap);
-#if !defined(__wasm__)
-AMPK_INTERNAL int64_t ampk_ffi_e3_hex_op(const void *hex, int64_t hlen, void *dst, int64_t dlen, int64_t arg, int64_t mode);
-AMPK_INTERNAL int64_t ampk_ffi_e3_slot_op(void *slots, int64_t slen, void *out16, int64_t olen, int64_t arg, int64_t mode);
-AMPK_INTERNAL int64_t ampk_pool_e3_fmt_sysfs(void *out, int64_t cap, const void *sfx, int64_t slen, int64_t cpu);
-AMPK_INTERNAL int64_t ampk_pool_e3_collect_cpus(const void *bits, int64_t blen, void *cpus_out, int64_t clen, int64_t lim, int64_t max_c);
-AMPK_INTERNAL int64_t ampk_pool_e3_select_big_tiers(const void *cpus, int64_t clen, const void *freqs, int64_t flen, void *out_mask, int64_t mlen);
-AMPK_INTERNAL int64_t ampk_open_e4_validate_opts(const void *opts, int64_t olen, int64_t flags, int64_t is_phys_ios);
-AMPK_INTERNAL int64_t ampk_open_e4_mem_is_zero(const void *buf, int64_t blen);
-AMPK_INTERNAL int64_t ampk_open_e4_slab_align(int64_t raw_p, int64_t slab_sz, void *out24, int64_t olen);
-AMPK_INTERNAL int64_t ampk_pool_e4_init_cfg(int64_t mem_addr, int64_t eff_t, int64_t stack_b, int64_t avail_cpus, void *out16, int64_t olen);
-AMPK_INTERNAL int64_t ampk_ffi_e4_sampling_bits(const void *in28, int64_t ilen, void *out48, int64_t olen);
-AMPK_INTERNAL int64_t ampk_ffi_e5_tok_slice(const void *buf, int64_t blen, int64_t a, int64_t b, int64_t c, int64_t mode);
-#endif
+/* Typed Alien-S leaves of host_e3_native.o and open_native.o (native targets only). */
+AMPK_INTERNAL int64_t
+    ampk_ffi_e3_hex_op(AMPK_RO, AMPK_RW, int64_t, int64_t), ampk_ffi_e3_slot_op(AMPK_RW, int64_t, int64_t),
+    ampk_ffi_e4_sampling_bits(AMPK_RO, AMPK_RW), ampk_ffi_e5_tok_slice(AMPK_RO, int64_t, int64_t, int64_t, int64_t),
+    ampk_ffi_e8_media_arg(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t),
+    ampk_open_parse_u64(AMPK_RO, int64_t, int64_t, AMPK_RW), ampk_open_e4_validate_opts(AMPK_RO, int64_t, int64_t),
+    ampk_open_e4_mem_is_zero(AMPK_RO), ampk_open_e4_slab_align(int64_t, int64_t, AMPK_RW),
+    ampk_open_e6_scan_line(AMPK_RO, AMPK_RW, AMPK_RW), ampk_open_e7_cg_parent(AMPK_RO, int64_t, int64_t),
+    ampk_open_e8_prep_sizing(int64_t, int64_t, int64_t, int64_t, AMPK_RW),
+    ampk_open_admit(AMPK_RW, AMPK_RO, AMPK_RO, int64_t, int64_t, int64_t),
+    ampk_open_ledger_set(AMPK_RW, int64_t, int64_t, int64_t, int64_t),
+    ampk_open_parse_cg2_mount(AMPK_RO, AMPK_RW, AMPK_RW), ampk_open_parse_meminfo(AMPK_RO, AMPK_RW),
+    ampk_open_find_cg0(AMPK_RO), ampk_open_build_cg_dir(AMPK_RO, AMPK_RW, AMPK_RO),
+    ampk_pool_e3_fmt_sysfs(AMPK_RW, AMPK_RO, int64_t), ampk_pool_e3_collect_cpus(AMPK_RO, AMPK_RW, int64_t, int64_t),
+    ampk_pool_e3_select_big_tiers(AMPK_RO, AMPK_RO, AMPK_RW, int64_t),
+    ampk_pool_e4_init_cfg(int64_t, int64_t, int64_t, int64_t),
+    ampk_pool_e7_spin_expired(int64_t, int64_t, int64_t, int64_t, AMPK_RW),
+    ampk_pool_e11_plan(int64_t, int64_t, int64_t, int64_t);
 #endif /* AMPK_RT_INTERNAL_H */

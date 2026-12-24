@@ -274,11 +274,6 @@ uint32_t msl_c_sum_f32(const void *p, uint64_t n) { return ampk_f32_bits(ampk_su
 uint32_t msl_c_sum_sq_f32(const void *p, uint64_t n) { return ampk_f32_bits(ampk_sum_sq_f32((const float *)p, (size_t)n)); }
 uint32_t msl_c_dot_f16_f32(const void *k, const void *q, uint64_t n) { return ampk_f32_bits(ampk_dot_f16_f32((const uint8_t *)k, (const float *)q, (size_t)n)); }
 void msl_c_q4k_sc_m(const void *p, uint32_t idx, void *out8) { int32_t *o = (int32_t *)out8; ampk_q4_k_decode_sc_m((const uint8_t *)p, idx, &o[0], &o[1]); }
-void msl_c_probe_p5(void *out) { ampk_metal_probe_ftz_p5((uint32_t *)out); }
-void msl_c_probe_vecs(void *x, void *y, void *w, void *b, void *wq, void *ct, void *st) {
-    ampk_metal_probe_ftz_vectors((float *)x, (float *)y, (float *)w, (float *)b, (uint8_t *)wq, (float *)ct, (float *)st);
-}
-void msl_c_probe_kv_row(uint32_t pos, int32_t q8, void *kv, void *vv) { ampk_metal_probe_ftz_kv_row(pos, q8, (float *)kv, (float *)vv); }
 }
 #endif /* MSL_BRIDGE_COMMON_IMPL */
 

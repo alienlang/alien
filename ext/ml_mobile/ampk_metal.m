@@ -77,7 +77,8 @@ static int mtl_probe_math(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe, 
     for (uint32_t i = 0u; i < 8u; i++) { volatile float va = ampk_bits_f32(ref_u[2u * i]), vb = ampk_bits_f32(ref_u[2u * i + 1u]); ref_f[i] = va / vb; }
     if (!mtl_bits_eq_n((const float *)(const void *)out_u, ref_f, 8u) || !ampk_mtl_e4_fill_math_probe(ref_u, 48, 2)) return 0; AMPK_MEMCPY(in_u, ref_u, 48u); if (!M_OP(AMPK_MTL_PROBE_SQRT_BATCH, 12u, 32u, 0u)) return 0;
     for (uint32_t i = 0u; i < 12u; i++) ref_f[i] = ampk_sqrt_f32(ampk_bits_f32(ref_u[i])); if (!mtl_bits_eq_n((const float *)(const void *)out_u, ref_f, 12u)) return 0;
-    ampk_metal_probe_ftz_p5(in_u); if (!M_OP(AMPK_MTL_PROBE_FTZ_PARAMS, 24u, 32u, 48u) || !ampk_mtl_e3_verify_ftz_probe(qe, (int64_t)sizeof(*qe), out_u, 48)) return 0;
+    if (!ampk_mtl_e11_ftz_p5(in_u, 96) || !M_OP(AMPK_MTL_PROBE_FTZ_PARAMS, 24u, 32u, 48u) ||
+        !ampk_mtl_e3_verify_ftz_probe(qe, sizeof *qe, out_u, 48)) return 0;
     (void)ampk_mtl_e3_fill_probe_buf((uint8_t *)in_u, 256, 0); return M_OP(AMPK_MTL_PROBE_PRIMS, 256u, 32u, 40u) && ampk_mtl_e3_verify_prims_probe((const uint8_t *)in_u, 256, out_u, 40);
 }
 static int mtl_probe_kernels_ab(ampk_metal_ctx *ctx, id<MTLBuffer> sbuf, id<MTLBuffer> wbuf, float *x_in, const float *y_in, const float *w_f32, const uint8_t *w_q8) {
@@ -105,7 +106,8 @@ static int mtl_probe_attn_kv(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *q
         uint32_t kv_rb = q8 ? 34u : 64u, rng = q8 ? 0x13579BDFu : 0x2468ACE0u; uint8_t *kbase = sb + 16384u, *vbase = kbase + (uint64_t)vs * kv_rb;
         for (uint32_t p = 0u; p < vs; p++) {
             float kv[32], vv[32];
-            if (is_ftz) ampk_metal_probe_ftz_kv_row(p, q8, kv, vv); else for (uint32_t j = 0u; j < hd; j++) { kv[j] = mtl_lcg_f(&rng, 0.0001f); vv[j] = mtl_lcg_f(&rng, 0.0001f); }
+            if (is_ftz) (void)ampk_mtl_e11_ftz_kv_row(p, q8, kv, 128, vv, 128);
+            else for (uint32_t j = 0u; j < hd; j++) { kv[j] = mtl_lcg_f(&rng, 1e-4f); vv[j] = mtl_lcg_f(&rng, 1e-4f); }
             if (p == vs - 1u) {
                 uint8_t rk[64], rv[64]; AMPK_MEMCPY(sb + 8192u, kv, 128u); AMPK_MEMCPY(sb + 8448u, vv, 128u);
                 if (!P_OP(6, (int64_t)q8) || !mtl_pack_kv_row(rk, kv, q8) || !mtl_pack_kv_row(rv, vv, q8) || memcmp(kbase + p * kv_rb, rk, kv_rb) != 0 || memcmp(vbase + p * kv_rb, rv, kv_rb) != 0) return 0;
@@ -181,7 +183,9 @@ static int mtl_probe_fenv_body(void *p) {
         uint8_t *sb = (uint8_t *)[bs[3] contents], *wb = (uint8_t *)[bs[4] contents]; AMPK_MEMSET(sb, 0, 32768u); AMPK_MEMSET(wb, 0, 2048u);
         float *x_in = (float *)(void *)(sb + 256u), *y_in = (float *)(void *)(sb + 1536u), *w_f32 = (float *)(void *)wb, *b_f32 = (float *)(void *)(wb + 512u);
         (void)ampk_mtl_e6_fill_probe_common(wb, 2048, sb, 32768);
-        if (pe->qe->profile == AMPK_MTL_PROF_FTZ_V1) ampk_metal_probe_ftz_vectors(x_in, y_in, w_f32, b_f32, NULL, (float *)(void *)(wb + 1536u), (float *)(void *)(wb + 1792u));
+        if (pe->qe->profile == AMPK_MTL_PROF_FTZ_V1)
+            (void)ampk_mtl_e11_ftz_vectors(x_in, 1024, y_in, 128, w_f32, 128, b_f32, 128,
+                                           NULL, 0, wb + 1536u, 64, wb + 1792u, 64);
         else { uint32_t rng = 0x9E3779B9u; for (uint32_t i = 0u; i < 256u; i++) x_in[i] = mtl_lcg_f(&rng, 0.0005f); for (uint32_t i = 0u; i < 32u; i++) { y_in[i] = mtl_lcg_f(&rng, 0.0005f); w_f32[i] = 1.0f + (float)i * 0.01f; b_f32[i] = -0.1f + (float)i * 0.005f; } }
         ok = mtl_probe_kernels_ab(pe->ctx, bs[3], bs[4], x_in, y_in, w_f32, wb + 1024u) && mtl_probe_attn_kv(pe->ctx, pe->qe, bs[3], bs[4], x_in) &&
              mtl_probe_class12(pe->ctx, pe->qe, bs[3], bs[4]) && mtl_probe_matmul(pe->ctx, pe->qe, bs[3], bs[4]);

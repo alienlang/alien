@@ -523,7 +523,7 @@
             (mc/c-quant-a8-32 vv 128 a8) (copy-a8-to-q8 vp a8 0 4)))
         (fill-gqa-kv s2 kv-off side-str kv-rb q8 kv vv a8 (fx+ p 1))))))
 
-;; Fill 4x32 floats of one GQA KV row using ampk_metal_probe_ftz_kv_row.
+;; Fill 4x32 floats of one GQA KV row using ampk_mtl_e11_ftz_kv_row.
 (def- fill-gqa-kv-blks ((p i64) (q8 i64) (kv int) (vv int) (b i64)) -> i64 !ffi
   (if (fx>= b 4) 0
     (progn
