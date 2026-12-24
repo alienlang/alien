@@ -240,7 +240,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ## 7. `wasm32` Codec Promotion and Default `wasm32` Admission Limits (Section 6.5)
 
-- Request R6 (`c9856bc17`) landed serial `wasm32` lowering of pure `pmap-vec`, `pfold`, `par-let`, `future`; Wave 5 executes the [Design Section 6.5](alien-mobile-media-design.md#65-wasm32-builds-and-the-parallel-pool) promotion with fixture-scoped parity and version-pinned engines.
+- Request R6 (`ec623cec1`) landed serial `wasm32` lowering of pure `pmap-vec`, `pfold`, `par-let`, `future`; Wave 5 executes the [Design Section 6.5](alien-mobile-media-design.md#65-wasm32-builds-and-the-parallel-pool) promotion with fixture-scoped parity and version-pinned engines.
 - **Promoted to `wasm-allowlist`** (built and runtime-verified on all four `(wasm32-wasi | wasm32-web) x (simd | nosimd)` cells): `png` (decode + encode) and `webp_lossless` (decode + encode) (fixture-scoped); W2 `png_geom`, `png_unfilter` (plus reduced routing checks in `png_zlib`, `png_filter`); W5 pool-free `media_geom`, `media_frame`, `media_row`, `media_yuv`, `media_lut`, `media_resize`, `media_filter`, `media_pipeline`.
   - W5 `media_image` and `media_decode` (PNG H1/H3 admission + fail-closed `unsupported-budget`; JPEG/GIF/BMP covered via `decode-image-raster-limits-only` on small fixtures).
   - **Explicitly native-only (excluded from `wasm-allowlist`):** `media_par` (multi-core band executor; `wasm32` callers import `media_pipeline`).

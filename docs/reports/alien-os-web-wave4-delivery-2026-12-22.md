@@ -2,23 +2,23 @@
 
 ## 1. Landing summary
 
-- Landed commit on origin/main (github.com/alienlang/alien): c5555a7a4f8ea36fc5b38eaac016f50e8da922d0
-- Parent commit: dd0d102e4c22897fafb424d7015828853bee2ca2
-- Remote confirmation: git ls-remote origin refs/heads/main returned c5555a7a4f8ea36fc5b38eaac016f50e8da922d0 right after the push.
+- Landed commit on origin/main (github.com/alienlang/alien): 7ccad3e7df4456e6385b069d4c5b1b58c21c6192
+- Parent commit: 800a42c21627538103100677cb30f9496d2ae034
+- Remote confirmation: git ls-remote origin refs/heads/main returned 7ccad3e7df4456e6385b069d4c5b1b58c21c6192 right after the push.
 - Push mode: plain fast-forward with an explicit refspec to refs/heads/main. No force push.
 - Title: perf(os,uk_web): Wave 4c knock-outs (PAL check-free recycled zeroing, 512 KiB guest nursery, short-text escape fast path, asymmetric vCPU:vhost layouts) + 5-round results
 - Scope: 19 files touched, 0 files under src/. The commit carries three Reviewed-By trailers (gemini-4-neon, claude-opus-5-5, gpt-6.2-sol, each 0C/0H/0M/0L).
 
-Rebase history during landing: the reviewed tree sat on af30507c19. While we were landing, origin/main moved twice:
-- First to 668d9f45c1. That range overlapped two of our files, lib/web/h1.aln and lib/web/html_escape.aln, where upstream added small u64 literal fast paths. The rebase applied cleanly with no conflicts.
-- Then to dd0d102e4c, adding 44a0277ffe, which edits src/ runtime, link and par files. None of these overlap our 19 files.
+Rebase history during landing: the reviewed tree sat on 11bf24291e. While we were landing, origin/main moved twice:
+- First to 75ec7441c0. That range overlapped two of our files, lib/web/h1.aln and lib/web/html_escape.aln, where upstream added small u64 literal fast paths. The rebase applied cleanly with no conflicts.
+- Then to 800a42c216, adding 0e965f5cef, which edits src/ runtime, link and par files. None of these overlap our 19 files.
 
 After each rebase we re-ran the full verification set on the exact tree we pushed. After the second rebase we also rebuilt the compiler and tools from the new src/ (fixed point verified) before re-running the tests. Section 5 lists the results.
 
 ## 2. Code footprint
 
 - 0 edits under src/. 0 lines of C and 0 lines of hand-written assembly in the guest. The guest kernel, PAL, TCP/IP stack, virtio driver and HTTP engine are all Alien.
-- Net non-.aln LOC under bench/alien_os/uk_web compared with pinned Wave 3 (5dad5c26eb) went from 2,100 to 2,082.
+- Net non-.aln LOC under bench/alien_os/uk_web compared with pinned Wave 3 (45ba45df8a) went from 2,100 to 2,082.
   - uk_vmm.c went from 1,117 LOC / 49,758 B to 1,099 LOC / 49,733 B, with 0 lines over 120 columns. CLI parsing moved into Alien leaves (vmm_cli_opt, vmm_cli_finish).
   - uk_wire_probe.go is unchanged at 983 LOC.
 - bench/web/loadgen.go is now a pure native syscall boundary. It takes a hex --cpu-mask, decodes it into a sched_setaffinity mask and validates it. All CPU-list parsing (ranges, commas, bounds) is done in Alien in run_uk_web_bench.aln. Every arm, AlienOS and Linux alike, is pinned through the same path, with zero taskset exec hops.
@@ -50,7 +50,7 @@ Lanes A to D (Wave 4a and 4b) and Wave 4c delivered the following.
 
 Setup and baselines:
 - Host: AMD EPYC Genoa with nested KVM, 5 rounds, 37 arms, workloads W1, W8a and W4.
-- Each cell compares the best AlienWeb-on-AlienOS arm with Linux alienweb on loopback and Linux alienweb-veth. Pinned Wave 3 is 5dad5c26eb.
+- Each cell compares the best AlienWeb-on-AlienOS arm with Linux alienweb on loopback and Linux alienweb-veth. Pinned Wave 3 is 45ba45df8a.
 
 1 core: the full sweep, ahead of Linux on every workload.
 - W1: 195,383 req/s, which is 1.09x over loopback and 1.10x over veth.
@@ -87,7 +87,7 @@ Honest status of multi-core cells:
 
 ## 5. Verification and audit trail
 
-On the exact pushed tree (rebased onto dd0d102e4c, with compiler and tools rebuilt from the new src/):
+On the exact pushed tree (rebased onto 800a42c216, with compiler and tools rebuilt from the new src/):
 - tests/os/run_os_uk_web_test.aln with live KVM required: 105/105 PASS, 0 failures.
 - tests/web/h1_engine_test.aln: PASS at -O1, at -O2, and at -O2 with a 64 KiB GC size.
 - check_pre_push with base origin/main, require-ff and require-3-llm: PASS, 19 changed files, 0 violations. The pre-push hook ran again on the push and also passed.

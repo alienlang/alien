@@ -14,13 +14,13 @@ Wave 13 tracks: Sections 5-8; Wave 14 tracks: Sections 9-12.
 
 ## 1. Ground Truth
 
-- **1.1 AIR size and opcode baseline:** `c2fbd5a`: 69 `src/xa_air_*.aln` files (140,085 LOC), `src/air/xa_air.aln` (2,259 LOC), 197 portable opcodes, 12 fact forms, 185 `COMPILER_MODULES` (165 core + 20 ACR).
+- **1.1 AIR size and opcode baseline:** `143ed62`: 69 `src/xa_air_*.aln` files (140,085 LOC), `src/air/xa_air.aln` (2,259 LOC), 197 portable opcodes, 12 fact forms, 185 `COMPILER_MODULES` (165 core + 20 ACR).
 - **1.2 Cold safepoints today:** x86-64 had flag-256 cold safepoints; AArch64 only `l.alloc` flag-257 lowering.
 - **1.3 Calls, multi-value and f64 ABI today:** dynamic multi-value returns write `mv-count`/`mv-marker` TC slots (kept by `W13-B`).
 - **1.4 Facts and Wave-T21:** Wave-T21 Pillar B (borrows) and Pillar C (`xa-air-lin-eval-stk` H2L linear normalizer) were live (reuse: Section 7.1).
 - **1.5 Vectors and floats:** portable SIMD `v.add`/`v.mul`/`v.div`/`v.sqrt` on x86-64 AVX2/SSE2, AArch64 NEON, Wasm32 SIMD128.
 - **1.6 Parallel driver, binary size, debug info, atomics:** targets: `-O2` parallel threshold (`128`), per-site duplicate cold trap pads, ELF-only `-g`, LL/SC-only AArch64 atomics.
-- **1.7 Baseline drift since `934136e` and live main updates:** reconciled against `3467bbe` and `c2fbd5a` (`v.div`/`v.sqrt`, Pillar C, `xa_air_opt_loop_bw.aln`).
+- **1.7 Baseline drift since `f508e39` and live main updates:** reconciled against `d98a9fa` and `143ed62` (`v.div`/`v.sqrt`, Pillar C, `xa_air_opt_loop_bw.aln`).
 
 ## 2. Guardrails and the AIR Budget
 
@@ -131,4 +131,4 @@ Archived: all resolved before v20 sign-off.
 
 ## 17. Review Resolution Ledger (R1 to R19)
 
-R1-R19 findings (flag-storage binding, block-anchored witnesses, `W13-A..W14-D` verifier contracts, baseline drift through `c2fbd5a`) are folded in above.
+R1-R19 findings (flag-storage binding, block-anchored witnesses, `W13-A..W14-D` verifier contracts, baseline drift through `143ed62`) are folded in above.

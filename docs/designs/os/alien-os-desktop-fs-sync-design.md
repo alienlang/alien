@@ -1,6 +1,6 @@
 # AlienOS Desktop Shell Persistent AlienFS and Cross-Node Merkle Space Sync over AlienNet
 
-- **Status:** Shipped / Archived Historical Design Record (implemented in `a3b501487` and extended by [Desktop AlienFS Interactive UI & Live Sync V2](alien-os-desktop-fs-sync-v2-design.md); see canonical live docs in [`docs/os-desktop.md`](../../os-desktop.md) and [`docs/os.md`](../../os.md)).
+- **Status:** Shipped / Archived Historical Design Record (implemented in `b734583b2` and extended by [Desktop AlienFS Interactive UI & Live Sync V2](alien-os-desktop-fs-sync-v2-design.md); see canonical live docs in [`docs/os-desktop.md`](../../os-desktop.md) and [`docs/os.md`](../../os.md)).
 - **Target Project:** AlienOS (`T3-Wasm` Desktop Shell + `T2`/`T3-HW` Verified Sync).
 - **Companion Specifications:** [AlienFS & Proven Access](alien-fs-proven-access-design.md), [AlienOS Desktop Shell](alien-os-desktop-shell-design.md), [AlienOS Networking & Proven Egress](alien-os-networking-design.md).
 
@@ -187,4 +187,4 @@ Verifies all modularity, purity, format, and doc-link checks.
 
 ## 8. Implementation Wave Plan and Verification Checklist
 
-Landed in `a3b501487` on `main` and extended by [Desktop AlienFS Interactive UI & Live Sync V2](alien-os-desktop-fs-sync-v2-design.md).
+Landed in `b734583b2` on `main` and extended by [Desktop AlienFS Interactive UI & Live Sync V2](alien-os-desktop-fs-sync-v2-design.md).

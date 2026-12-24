@@ -11,7 +11,7 @@ ALIEN_KVM_BENCH_PROCS=5 taskset -c 20-23 ./bench/alien_os/run_kvm_bench.aln \
   "$WORK/k1" 9 200000 20 "$WORK/results.json"
 ```
 
-To reproduce the interleaved A/B run with the `aos_before_kvm` comparison column recorded in [`results.json`](results.json), first emit the pre-change `e61ee34c2` image (`inline-opt-align64`) into `$WORK/base`, then pass `$WORK/base` as the sixth argument:
+To reproduce the interleaved A/B run with the `aos_before_kvm` comparison column recorded in [`results.json`](results.json), first emit the pre-change `e90dd0941` image (`inline-opt-align64`) into `$WORK/base`, then pass `$WORK/base` as the sixth argument:
 
 ```sh
 export PATH="$PWD/build:$PATH"
@@ -19,8 +19,8 @@ WORK=$(mktemp -d)
 mkdir -p "$WORK/base"
 { cat build/xa_compiler_all.aln; printf '\n';
   cat tests/alien_s_os_selftest.aln; printf '\n';
-  git show e61ee34c2:bench/alien_os/kvm/kvm_os_inline.aln; printf '\n';
-  git show e61ee34c2:bench/alien_os/kvm/kvm_os_kernels.aln; } > "$WORK/base/emit.aln"
+  git show e90dd0941:bench/alien_os/kvm/kvm_os_inline.aln; printf '\n';
+  git show e90dd0941:bench/alien_os/kvm/kvm_os_kernels.aln; } > "$WORK/base/emit.aln"
 ./build/alien-compiler --call xa-compile-air-m4b-elf-packed \
   --aln-file-arg "$WORK/base/emit.aln" --out-elf "$WORK/base/emit"
 "$WORK/base/emit" --call xa-os-kvm-emit-mode \
@@ -132,9 +132,9 @@ It passes 22/22 checks with 0 skips on a UMIP-capable KVM host:
 - **Guest x86-64 witnesses**: the live boot probe attests SREGS, MSRs and the 32 gates; the Ring-3 flag-leak witness reports `dirty_traps=3 flag_leaks=0` across raw `IA32_FMASK` SYSCALL entry, `#UD` and `#PF` (error 5 at `CR2 = 0x4000`), with `idt_vectors=32 smep=1 smap=1`; the Ring-3 UMIP witness reports `umip=1 umip_gp=1 umip_vec=13` (`sgdt` raises `#GP`). With CPUID SMAP masked, the guest halts with diagnostic 49 before `lidt` (no IDT activated, `CR4.SMEP|SMAP` clear, no triple fault). `--kernel` on the VMM's own ELF reproduces the identical witness line and the identical parity line.
 - **Functional parity**: all 6 workloads agree with the `c_direct` oracle across the Alien-S and both C `-O3` arms in KVM and as direct calls, with 12/12 S1 trap probes, 200,000 differential fuzz steps (`5b4d19463b684d1c`) and `os_ipra_mix = 114701`, and one bench round attests the vCPU again after timing.
 
-The hardening does not change any timed instruction: `aos.elf` and `offsets.txt` are byte-identical to `7181c40b9`, the hot `kvm_syscall_entry` and `kvm_raw_entry` paths keep the same instructions (only their cold exit branches moved), the Ring-3 loops are unchanged, and the new boot, exit and trap code lives in `.text.unlikely` so the C handlers keep their previous distance behind the 4 KiB-aligned stubs (for example `sys_null_inl` at `+0x300`). Both arms keep the identical algorithm and security checks.
+The hardening does not change any timed instruction: `aos.elf` and `offsets.txt` are byte-identical to `0dfcaeaa0`, the hot `kvm_syscall_entry` and `kvm_raw_entry` paths keep the same instructions (only their cold exit branches moved), the Ring-3 loops are unchanged, and the new boot, exit and trap code lives in `.text.unlikely` so the C handlers keep their previous distance behind the 4 KiB-aligned stubs (for example `sys_null_inl` at `+0x300`). Both arms keep the identical algorithm and security checks.
 
-Paired A/B ([`hardening_ab.json`](hardening_ab.json), raw samples included): 5 VMM processes per side in ABBA order, each 11 interleaved rounds x 200,000 iterations on CPU 24 (affinity `24-27`, AMD EPYC-Genoa, TSC 1,547,672 kHz), before = `kvm_os_bench.c` at `7181c40b9`. Pooled median TSC cycles per iteration, `[p25..p75]`, before vs after:
+Paired A/B ([`hardening_ab.json`](hardening_ab.json), raw samples included): 5 VMM processes per side in ABBA order, each 11 interleaved rounds x 200,000 iterations on CPU 24 (affinity `24-27`, AMD EPYC-Genoa, TSC 1,547,672 kHz), before = `kvm_os_bench.c` at `0dfcaeaa0`. Pooled median TSC cycles per iteration, `[p25..p75]`, before vs after:
 
 - `null`: `aos_kvm` 53.23 `[51.49..56.94]` vs 51.66 `[50.94..53.15]`; `c_kvm` 52.22 `[51.05..56.14]` vs 51.02 `[50.28..52.52]`; `hw_floor` 46.54 vs 46.21; `aos/best_c` `1.019x` vs `1.013x` (the identical-`31 c0 c3` control).
 - `cap_check`: `aos_kvm` 47.27 `[45.63..48.89]` vs 45.74 `[45.31..47.05]`; best C (`c_noipa_kvm`) 50.11 `[48.54..54.88]` vs 48.63 `[48.08..51.70]`; `0.943x` vs `0.941x`.

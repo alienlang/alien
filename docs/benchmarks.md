@@ -256,7 +256,7 @@ Full methodology, per-row hardware counters, and disassembly-grounded root cause
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/rattle-toolchain-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/rattle-toolchain-light.svg"><img src="assets/bench/lang/rattle-toolchain-light.svg" alt="Alien vs Rattle: Toolchain, Binary Size, Self-Compile and Core Systems" width="390"></picture>
 </p>
 
-- **Current Canonical Tally (`63` canonical rows across 5 categories; sweep-or-ceiling policy; `zlib` rows refreshed on `origin/main` `62bfcd2cab`):** **39 `#1 vs Rattle`**, **2 `Tie (hardware ceiling)`**, and **22 `Active WIP (optimization in progress)`**.
+- **Current Canonical Tally (`63` canonical rows across 5 categories; sweep-or-ceiling policy; `zlib` rows refreshed on `origin/main` `b3227febad`):** **39 `#1 vs Rattle`**, **2 `Tie (hardware ceiling)`**, and **22 `Active WIP (optimization in progress)`**.
 - **Category 1: AWFY 14/14 (`11 #1`, `3 Active WIP`, `1.603x` faster geomean vs Rattle best; `1.647x` GCC, `1.812x` Clang, `2.056x` Rust):**
   - **Wins (`#1 vs Rattle`):** `Richards`, `DeltaBlue`, `NBody`, `Mandelbrot`, `Sieve`, `Queens`, `Permute`, `PermuteNoFold`, `Towers`, `Bounce`, `List`, `Storage`.
   - **Trailing (`Active WIP (optimization in progress)`):** `CD`, `Havlak`, `Json`.
@@ -343,7 +343,7 @@ All six arms and the shared HTTP client inherit the same 16-CPU affinity mask. S
   - **C (`pthreads`/`epoll`):** 468,027.1 (102.9 / 269.6 us, 2,236 KB)
   - **Rust (`std`):** 403,911.1 (56.7 / 1,415.4 us, 3,480 KB)
 
-Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 7 runs, stdlib-only with zero external packages, commit `8247cacde1`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 7 runs, stdlib-only with zero external packages, commit `91b2476e24`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
 </details>
@@ -1450,7 +1450,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
 - **AlienTrain-GPU ([`alien-train-gpu-design.md`](designs/ml/alien-train-gpu-design.md),
   [`results_h100_fp8.json`](../bench/ml/train/results_h100_fp8.json),
   [`results_h100.json`](../bench/ml/train/results_h100.json),
-  [`results.json`](../bench/ml/train/results.json)):** Pre-port CUDA C++ baseline (`144f016827`) measured
+  [`results.json`](../bench/ml/train/results.json)):** Pre-port CUDA C++ baseline (`cb214b2483`) measured
   `5/5 #1` on NVIDIA H100 `sm_90a` Native FP8 (**1.085x-1.200x** vs
   `PyTorch 2.17 + torchao Float8 + torch.compile`, up to **+37.1%** over H100 BF16, **5/5 lower VRAM**,
   **18.2x-187.5x** faster cold start), `5/5 #1` on H100 BF16 (**1.006x-1.096x**, up to **-14.44 GiB** VRAM),
@@ -2025,7 +2025,7 @@ the 112 scientific and engineering suites live in
 - **Certified CDCL SAT
   ([`bench/sat/`](https://github.com/alienlang/alien-sci/blob/main/bench/sat/README.md),
   [`results.json`](https://github.com/alienlang/alien-sci/blob/main/bench/sat/results.json)):** `41/41 #1`
-  sweep across all 6 languages on identical-search CDCL (`74ac676a83`, GCC 15.2.1 `-O3 -march=native`, Rust
+  sweep across all 6 languages on identical-search CDCL (`8e9d918984`, GCC 15.2.1 `-O3 -march=native`, Rust
   1.99.1, Go 1.27.3, Node.js v24.19.0, Python 3.14.10; pinned CPU 59, 9 interleaved rounds, every model and
   UNSAT DRAT proof certified): **93.47 ms** total (**1.08x** faster than C `-O3` `100.72 ms`, **1.22x** Rust
   `113.64 ms`, **1.48x** Go `138.27 ms`, **2.77x** Node.js `259.11 ms`, **47.06x** Python `4,399.12 ms`).
@@ -2531,7 +2531,7 @@ Measured across 12 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-car
   - **Verification:** **34** Lean 4.36.0 proofs and iOS 27.0 Mobile Safari / Apple WebKit zero-error checks
 - **Are We Fast Yet (11 of 14 AWFY Benchmarks, 8 Runtimes + Reproducible 14/14 Fairness Audit; [`bench/awfy/results.json`](../bench/awfy/results.json), [`bench/awfy/fairness_results.json`](../bench/awfy/fairness_results.json), [`bench/awfy/run_fairness.aln`](../bench/awfy/run_fairness.aln), [`bench/awfy/README.md`](../bench/awfy/README.md)):**
   - **Overall 11-benchmark geometric mean (#1 across all 8 runtimes, 9 rotated CPU-44 rounds on `136f3d5da`, `dirty: false`, bit-exact; schema stores medians only):** **1.46x** (`1.459x`) C (`clang 23.1 -O3`), **1.53x** (`1.527x`) C++ (`clang++ 23.1 -O3`), **1.86x** (`1.862x`) Rust (`rustc 1.100 -O`), **2.21x** (`2.210x`) Go, **2.54x** (`2.542x`) OCaml (`ocamlopt 5.5.2 +flambda -O3`), **3.11x** (`3.113x`) Node V8, and **3.39x** (`3.387x`) Bun JSC.
-  - **Fresh 14/14 Genoa Fairness Audit (`bench/awfy/fairness_results.json`, CPU 140, 15 rotated rounds on `16378683`):**
+  - **Fresh 14/14 Genoa Fairness Audit (`bench/awfy/fairness_results.json`, CPU 140, 15 rotated rounds on `00ee9b00`):**
     - **14/14 AWFY Geomean:** **1.762x** vs `clang 23.1.3 -O3` (**12/14 `#1`**) and **1.664x** vs `gcc 15.2.1 -O3` (**12/14 `#1`**); **1.537x** vs Clang (**11/13 `#1`**) and **1.557x** vs GCC (**11/13 `#1`**) on 13/14 excluding `Permute` with zeroed bump-arena C `Storage`.
     - **11/14 & Scalar-7 Geomean:** **1.956x** vs Clang (`10/11`) and **1.811x** vs GCC (`10/11`); **1.549x** vs Clang (`6/7`) and **1.455x** vs GCC (`6/7`) on the 7 scalar non-SIMD non-allocating kernels.
     - **Allocator, `Json`, `PermuteNoFold` & Microbenchmark `#1` Wins:** `Json` **3.938 ms** (**#1** vs all

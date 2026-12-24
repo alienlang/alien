@@ -15,7 +15,7 @@ Pillars A-D: Sections 2-5.
 
 ## 1. Ground Truth: What Exists Today
 
-Baseline `abadb6317` (182 `COMPILER_MODULES`: 162 core + 20 ACR): `xa-air-prep-cmod-head`, boxing `newtype` macro in `lib/macros.aln`, `par-let` thunk expansion, Wave-T18 borrows, length-indexed vectors (`src/comp/xa_comp_vecn.aln`), `tools/{verify,lean}/`.
+Baseline `d18880a76` (182 `COMPILER_MODULES`: 162 core + 20 ACR): `xa-air-prep-cmod-head`, boxing `newtype` macro in `lib/macros.aln`, `par-let` thunk expansion, Wave-T18 borrows, length-indexed vectors (`src/comp/xa_comp_vecn.aln`), `tools/{verify,lean}/`.
 
 ## 2. Pillar A: Zero-Cost Nominal Newtypes
 

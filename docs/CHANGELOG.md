@@ -1,6 +1,6 @@
 # Alien Daily Changelog
 
-Daily engineering summaries of `main` since Alien's initial public snapshot (`a3674b8ed3`, `2026-12-02`, `America/Los_Angeles`). Each daily page (~1 page) covers important new features, performance wins, bug fixes and hardening, and formal verification and testing milestones. Every community GitHub PR and issue contributor is credited with their public `@handle` and clickable PR/issue link (with no cap on how many contributors are thanked; inline or cleanly grouped on high-volume days).
+Daily engineering summaries of `main` since Alien's initial public snapshot (`9e1daddf40`, `2026-12-02`, `America/Los_Angeles`). Each daily page (~1 page) covers important new features, performance wins, bug fixes and hardening, and formal verification and testing milestones. Every community GitHub PR and issue contributor is credited with their public `@handle` and clickable PR/issue link (with no cap on how many contributors are thanked; inline or cleanly grouped on high-volume days).
 
 **Coverage:** `2026-12-02` through `2026-12-22` (`21` complete days, `6,558` first-parent commits on `main`).
 
@@ -143,7 +143,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`a3
   - Delivered Wave-T14 through Wave-T18 language features plus pure scientific and cryptography suites.
 
 - **[2026-12-05](changelog/2026-12-05.md)** (327 commits):
-  - Unified around the 6-pillar Alien Stack (`4e5bbebada`), shipping [AlienDB](db.md), [AlienDW](dw.md), and [AlienWeb](web.md).
+  - Unified around the 6-pillar Alien Stack (`7d1ae4efb3`), shipping [AlienDB](db.md), [AlienDW](dw.md), and [AlienWeb](web.md).
   - Shipped cross-platform AlienPic mobile/Wasm apps and opt-in DWARF 4 debug info (`-g`).
   - Added over twenty zero-dependency experimental `lib/` codecs and Wave R0-R5 structural sharding.
 
@@ -153,11 +153,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`a3
   - Shipped a full [ACR](acr.md) network protocol stack and extended [Alien-ML](ml.md) through M8 verification, M9 inference/RLVR, and CPU/GPU [RecSys](ml-recsys.md).
 
 - **[2026-12-03](changelog/2026-12-03.md)** (102 commits):
-  - Retired the legacy x86-64 compiler and runtime (`-81,084` LOC net) to become a pure portable AIR toolchain (`c37ad8ad2b`).
+  - Retired the legacy x86-64 compiler and runtime (`-81,084` LOC net) to become a pure portable AIR toolchain (`acbeb6e75c`).
   - Graduated the Alien Concurrency Runtime ([ACR](acr.md)) to `--acr` and landed Wave-T7 static types across all 14 tools.
   - Delivered [Alien-ML](ml.md) Milestones M0-M7.
 
 - **[2026-12-02](changelog/2026-12-02.md)** (65 commits):
-  - Published Alien's initial public repository snapshot (`a3674b8ed3`) with overhauled docs and benchmark SVGs.
+  - Published Alien's initial public repository snapshot (`9e1daddf40`) with overhauled docs and benchmark SVGs.
   - Landed the first wave of compiler, stdlib, rendering, and portable AIR runtime improvements across x86-64 and AArch64.
   - Ported `lib/{result,result_io,macros}.aln` to Wave 2 polymorphism and shipped nestable `xa-try` alongside the Typed [Alien-S](alien-s.md) prototype.

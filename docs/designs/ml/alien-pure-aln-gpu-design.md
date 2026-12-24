@@ -2,7 +2,7 @@
 
 **Status:** Approved (v16; converged across 15 rounds of 3-way adversarial review with all Round-15 fixes folded in under [`DESIGN-REVIEW.md`](../../design-review.md) Section 2; `OPUS-R15-04` tracked in Section 8 Spike #1 and Wave `P2-W4`).
 **Scope:** `ext/ml/`, `lib/ml/`, `tools/`, `tests/ml/`, `bench/verify/ml/` (excluding `ext/ml_mobile/` and `tests/ml_mobile/`).
-**Baseline Commit:** `e6469b2368` (`2026-12-19`).
+**Baseline Commit:** `d26c234d09` (`2026-12-19`).
 **Companion Docs:** [ALIEN-FAST-GPU-INFER-DESIGN.md](alien-fast-gpu-infer-design.md), [ML-INTERNALS.md](../../ml-internals.md), [ALIEN-ML-MOBILE-DESIGN.md](alien-ml-mobile-design.md), [DESIGN-REVIEW.md](../../design-review.md).
 
 ---
@@ -23,7 +23,7 @@ repository-wide **Pure-Alien GPU Dogfooding Rule** in two dependency-ordered pha
 
 ---
 
-## 1. Ground-Truth Baseline Audit (`origin/main` @ `e6469b2368`)
+## 1. Ground-Truth Baseline Audit (`origin/main` @ `d26c234d09`)
 
 - **`ext/ml/` exact inventory (`437` files, `1,527,505` LOC):**
   - `.h` (`size.ext_ml_h.loc = 1,329,800`, `187` files): `101` PTX-embedding root `.h` (`1,226,438` LOC, `1,074,791` lit + `151,647` non-lit, `1,285` `.visible .entry`; `5` legacy headers with `.local`), `67` non-PTX root `.h` (`97,284` LOC incl. permanent `rt_ffi_api.h` `839`, `rt_dlpack.h` `151`, `rt_dw_stream.h` `153`), and `19` engine-subdir `.h` (`6,078` LOC).

@@ -23,7 +23,7 @@ The [proof authoring rules](../../agents/proof-authoring.md) apply now, independ
 
 ## Scope and Accounting
 
-Inventory snapshot: `00e97cb84e27211a5291cc447190a9acb67ed740`. Paths in the decision list
+Inventory snapshot: `08246ba9f5b21f9bad25ede9cda4812d42b469c1`. Paths in the decision list
 are relative to [bench/verify](../../../bench/verify/). Counts describe **files to triage**,
 not a verified count of orphans or a forecast of lines saved.
 
@@ -1773,7 +1773,7 @@ safety net. It stops at the first failing command. Run its three commands separa
   independent [publication gate](#fail-closed-before-publication). The changed-file check alone is insufficient.
 - `run_verify.aln:5233` permits `maxHeartbeats` and `maxRecDepth`; its self-test at 7827 requires acceptance.
   Update gate and self-test together. The 36 files / 92 uses grandfathered at review fell to 34 files / 84 uses
-  at `00e97cb8`. Freeze only surviving uses by exact repository path, per-option count, scope and value against
+  at `08246ba9`. Freeze only surviving uses by exact repository path, per-option count, scope and value against
   the trusted base. Allow zero new uses, no increases, transfers, replacement sites or reuse
   after removal. Parse local `in` forms and generated blocks too. Test a new path, extra use, same-count swap,
   increased value and restoration after a decrease. Ratchet each path down on every reduction.

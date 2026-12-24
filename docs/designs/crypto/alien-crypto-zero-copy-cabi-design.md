@@ -1,6 +1,6 @@
 # Zero-Copy C-ABI Crypto Entry Points in Alien: Phase 1 Measurement & Design
 
-- **Worktree & Commit:** `<local-worktree>`, branch `wip/crypto-cabi-zc-1f94` off `origin/main` (`ee1085242`, clean working tree; Phase 1 is measurement and design only, zero repo edits or pushes)
+- **Worktree & Commit:** `<local-worktree>`, branch `wip/crypto-cabi-zc-1f94` off `origin/main` (`4f15cf874`, clean working tree; Phase 1 is measurement and design only, zero repo edits or pushes)
 - **Host & Toolchain:** AMD EPYC-Genoa x86-64 (`166` online CPUs `0-165`; flags include `aes`, `pclmulqdq`, `vaes`, `vpclmulqdq`, `avx2`, `avx512f`, `avx512vl`, `avx512ifma`, `sha_ni`, `fsgsbase`, `la57`), `gcc 11.5.0`, `OpenSSL 3.5.9 29 Sep 2026`, Alien built from `build/seed-alien-compiler` with Stage-2 == Stage-3 fixed point verified (`41,959,424 B`)
 - **Scratch Benchmark Directory:** `<scratch-dir>` (raw capture `<scratch-dir>`, cross-checked against `<scratch-dir>`)
 
@@ -45,12 +45,12 @@ The unverified claim from the earlier session is **confirmed as real, large, and
   - Marshaled by `rt_ffi_cbytes_to_val` (`src/air/rt/xa_air_rt_pal_ffi.aln:152-164`).
   - **Not zero-copy:** Validates `0 <= n <= 1 GiB`, checks `p != 0` and pointer wraparound, then calls `rt_str_alloc(n)` on the 4 MiB GC nursery and copies all `n` bytes via `memcpy` (lowered to `rep movsq` for `>= 64 B` in `crypto_gs.o`).
   - For a one-shot AEAD call taking `key`, `nonce`, `aad`, and `pt`/`ct` as `c-bytes`, this performs **4 GC nursery allocations and 4 copies on entry**, and places raw secret key bytes onto the moving GC heap.
-- **`c-mut-bytes` (commit `ed453a462`, mutable output slice, `(uint8_t *p, size_t n)` -> Alien `mut-bytes`, heap tag 5, subtag 96):**
+- **`c-mut-bytes` (commit `dc227c04b`, mutable output slice, `(uint8_t *p, size_t n)` -> Alien `mut-bytes`, heap tag 5, subtag 96):**
   - Marshaled by `rt_ffi_cmutbytes_to_val` (`src/air/rt/xa_air_rt_pal.aln:2384-2437`).
   - Avoids copying the output buffer *on entry*, instead allocating a 32-byte GC nursery descriptor, executing an atomic `lock xadd` on global `rt_mut_bytes_gen`, registering a 48-byte LIFO revocation slot at `TC+74240..77311` (revoked automatically by `rt_ffi_cleanup_free_node` on normal exit or trap unwind), and setting sticky bit 2 on `rt_ext_bytes_state`.
   - **Gap for crypto:** Only the media/generic `mut-bytes-*` builtins (`mut-bytes-copy-from!`, `mut-bytes-swizzle4!`, `mut-bytes-color-conv!`, `mut-bytes-yuv420-to-rgba!`, `mut-bytes-png-unfilter-row!`) resolve subtag 96 via `rt_mut_bytes_resolve` / `rt_mut_bytes_src_resolve`. **Zero crypto builtins accept `mut-bytes`, `ext-bytes`, or raw `c-ptr`.**
   - Every `bytes-aes*-gcm-*`, `bytes-chacha20-poly1305-*`, `sha256`, and `hmac-sha256` builtin requires tag 2 (`str`) on every input and unconditionally allocates a fresh GC `str` for its output (`plen + 16` or `32` bytes). `secret-slot-aead-{seal,open}-into` requires tag 5 / subtag 248 (`u8-vec`) for `src`/`dst` and tag 2 (`str`) for `nonce`/`aad`.
-  - Consequently, even with commit `ed453a462`, an AEAD `export-c` wrapper must copy all inputs from C to GC `str`, let the builtin allocate a fresh GC `str` output, and then copy that output from GC `str` to C via `mut-bytes-copy-from!` (or `ffi-write-bytes` with `c-ptr`). That is **2 full payload copies + 3 small copies + 5 to 6 GC nursery allocations per call**, sweeping cold L2/L3 cache lines across the 4 MiB nursery and triggering periodic minor GC collections (every ~124 calls at 16 KiB).
+  - Consequently, even with commit `dc227c04b`, an AEAD `export-c` wrapper must copy all inputs from C to GC `str`, let the builtin allocate a fresh GC `str` output, and then copy that output from GC `str` to C via `mut-bytes-copy-from!` (or `ffi-write-bytes` with `c-ptr`). That is **2 full payload copies + 3 small copies + 5 to 6 GC nursery allocations per call**, sweeping cold L2/L3 cache lines across the 4 MiB nursery and triggering periodic minor GC collections (every ~124 calls at 16 KiB).
 - **`c-ptr` + `ffi-read-str` / `ffi-write-bytes`:**
   - Eliminates the `c-mut-bytes` 32 B descriptor, `lock xadd`, and LIFO cleanup unwind on the output side (saving ~20 to 168 ns/op in our measurements), but still pays the exact same 2 full payload copies, 5 GC allocations, and general `--lib` trampoline.
 - **Why TC-free leaf C-ABI (`src/be/x64/xa_be_x64_leaf.aln`, `src/be/xa_be_leaf_frame.aln`, `src/be/xa_be_leaf_a64.aln`) does not fire today:**

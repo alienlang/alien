@@ -134,12 +134,12 @@ Mirrors `xa-air-h2l-fp-select` over cold H2L state slots `12: u64-unbox-map` and
 - `sm64-u64-loop` (2x unrolled, 3 constants hoisted): 13 x86-64 insns/iter (`add`, `mov`, `shr $0x1e`, `xor`, `imul`, `mov`, `shr $0x1b`, `xor`, `imul`, `mov`, `shr $0x1f`, `xor`, `xor`); `murmur-u64-loop` (4x, BCE hoisted): 10 insns per 8-byte block. Zero spills, bounds checks, boxing, calls.
 - `xxh64-u64-stripes`: 1-insn `imul`, `ror $0x21` (`rol 31`), `imul` per lane, `ror $0x3f`/`0x39`/`0x34`/`0x2e` in merge; `mul128-u64-loop`: one `mul r64` (`rax` = lo, `rdx` = hi); Wasm32 `0x42 0x1f 0x89` at `6` sites.
 
-### 6.3 Cumulative AIR Growth and Binary Size Audit (Baseline `1e9fc97e`)
+### 6.3 Cumulative AIR Growth and Binary Size Audit (Baseline `da2c22ec`)
 
-- Via `git diff --numstat 1e9fc97e` / `git show 1e9fc97e:<file> | wc -l`: `src/air/xa_air.aln` opcodes `+0 / -0` (`207 -> 207`, `+0.00%`); `src/xa_air*.aln` `168,304` -> `168,492` (`+284 / -96`, net `+188`, `+0.11%`); `src/comp/xa_comp_word.aln` `1,184` -> `2,423` (`+1,327 / -88`, net `+1,239`).
+- Via `git diff --numstat da2c22ec` / `git show da2c22ec:<file> | wc -l`: `src/air/xa_air.aln` opcodes `+0 / -0` (`207 -> 207`, `+0.00%`); `src/xa_air*.aln` `168,304` -> `168,492` (`+284 / -96`, net `+188`, `+0.11%`); `src/comp/xa_comp_word.aln` `1,184` -> `2,423` (`+1,327 / -88`, net `+1,239`).
 - Combined `169,488` -> `170,915` (net `+1,427`, `+0.84%`, within `<= +20%`). Hand-authored `src/` net `+1,463` (`+1,654 / -191`), `tools/` net `+219` (`+230 / -11`), total `+1,884 / -202` (net `+1,682`); `src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_data.aln` `+2,269 B` (`1` of `7` shards, `1,257,667 B`).
 - `-O2` binary delta (`(fx+ 1 2)` vs active `u64` loop): non-`u64` `+0 B`; x86-64 `90,232 B -> 106,912 B` (`+16.3 KiB`); AArch64 `75,464 B -> 89,296 B` (`+13.5 KiB`); Wasm32 `--wasm-strip` `34,075 B -> 36,539 B` (`+2.4 KiB`).
-- Ledger: `git diff --numstat 1e9fc97e -- src/ tools/ ':!src/xa_compiler_all.aln' ':!src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_data.aln'`.
+- Ledger: `git diff --numstat da2c22ec -- src/ tools/ ':!src/xa_compiler_all.aln' ':!src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_data.aln'`.
 
 ## 7. Implementation Wave Plan, Process, and Mandatory OSS IP Hygiene Gate
 

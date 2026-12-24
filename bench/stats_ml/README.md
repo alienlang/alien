@@ -12,7 +12,7 @@ To interleave the unmodified #377 Alien arm with the current one, build it with 
 
 ```sh
 before=$(mktemp -d)
-git archive 773b71153 lib bench/stats_ml | tar -x -C "$before"
+git archive 0a425aa5b lib bench/stats_ml | tar -x -C "$before"
 build/alien -O2 --caps io --strict-types --lib-dir "$before/lib" \
   --file "$before/bench/stats_ml/workloads.aln" --bin "$before/alien-before"
 build/alien -O2 --caps io --strict-types --lib-dir "$before/lib" \

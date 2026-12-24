@@ -1,6 +1,6 @@
 # Alien Large Cold `-O2` & Self-Compile Speed Design, Phase 2
 
-**Status:** Approved final (v6; unanimous 3-way adversarial review, `0C/0H/0M`; reviewed baseline commit `d743cd0058`).
+**Status:** Approved final (v6; unanimous 3-way adversarial review, `0C/0H/0M`; reviewed baseline commit `a72fc56747`).
 **Predecessor:** [`alien-large-compile-speed-design.md`](alien-large-compile-speed-design.md) (Phase 1: cold-wrapper marking, flat dense AIR-L tables via `src/air/opt/xa_air_opt_dense.aln`, `xa-stage0-p`).
 **Attribution:** 100% clean-room pure-Alien (`.aln`); [`anthropics/rattle`](https://github.com/anthropics/rattle) (Apache-2.0) is only a published timing reference.
 **Scope:** Six general-purpose compiler, backend, and CLI lanes (`P2-A` through `P2-F`, 18 sub-lanes) closing **Gap 1, large cold `-O2`:** `compile_awfy_all14` (`bench/rattle/results.json`, 14 standalone AWFY binaries) and **Gap 2, `-O1` self-compile:** `stage2_self` (`compile.stage2_self.insns` in [`bench/perf_guard/budgets.json`](../../../bench/perf_guard/budgets.json)).
@@ -26,7 +26,7 @@ Pinned 1-core `perf record -e instructions:u --call-graph fp` (`alien-compiler`,
   - Inclusive: `xa-air-opt-l-fn-core` + `-light` `27.2%-34.7%`, `l-fn-post-ro` `15.31%`, `r10-post-mod` `10.85%`, `ipa-len-range` `9.61%`, `ptw-mod-pass` `6.54%` (excluded from lane `E`), dom-prop `9.46%`, `r3wg-rounds` `8.0%-8.8%`, CFG/RPO/idom `7.19%`; self time: string-keyed HAMT `31.2%-33.1%`, out-of-line `src/air/xa_air.aln` accessors `6.5%-7.9%`.
 - **`stage2_self` at `-O1`:** `89.50 s`, `364.88B` insns (Perf-Guard budget `307,616,506,987` uses a separate counting method); buckets per Section 7.3, incl. RA `fast-ra-p = nil` (`src/xa_comp_mod_m4b.aln:726`), `xa-be-x64-peephole-sv-ex2` `8.17%`, `src/ir/xa_ir_asm.aln` label tables `4.0%`, `xa-gtyp-check-mod-lim-pair` `4.47%`.
 
-### 1.3 Verified Structural Facts Behind the Profile (at `315a77172e`)
+### 1.3 Verified Structural Facts Behind the Profile (at `e517f95507`)
 
 - Call sites: `xa-air-opt-l-fn-core` `135` (+ `17` `-light`), `xa-air-opt-rebuild-fn*` `473`, `xa-air-opt-blks-pri*` `126`, `(pmap-vec` `78`; accessors `xa-air-fn-blocks` `1,165`, `xa-air-fn-attrs` `563`, `xa-air-inst-op` `2,748`.
 - `air-fn` is an 11-cell list (`xa-air-mk-fn`, `src/air/xa_air.aln:167`) tested by `(pairp air-fn)` shape predicates (`xa-air-int-fn-raw-mv-p`, `xa-air-int-fn-v2-p`); `'air-fn` appears at `18` `src/`, `28` `tests/`, `30` `tools/` sites, with list-form fixtures in `tests/compiler/selftest/`, `tools/ir_verify/`.
@@ -119,11 +119,11 @@ Pinned 1-core `perf record -e instructions:u --call-graph fp` (`alien-compiler`,
 
 ### 4.1 Net-New Modules
 
-- **Compiler:** `src/xa_air_opt_p2a.aln` (`A`), `src/xa_air_opt_fnctx.aln` (`B`), `src/xa_be_x64_o1prof.aln` (`C`), `src/xa_air_p2d_ops.aln` (`D`), `src/xa_air_opt_p2e.aln` (`E`), `src/xa_comp_tmpl_hdr.aln` (`F3`); each syncs `Makefile` `COMPILER_MODULES` (`250` entries at `315a77172e`), `xat-/xac-/xrt-compiler-modules`, and self-test module lists in the same commit.
+- **Compiler:** `src/xa_air_opt_p2a.aln` (`A`), `src/xa_air_opt_fnctx.aln` (`B`), `src/xa_be_x64_o1prof.aln` (`C`), `src/xa_air_p2d_ops.aln` (`D`), `src/xa_air_opt_p2e.aln` (`E`), `src/xa_comp_tmpl_hdr.aln` (`F3`); each syncs `Makefile` `COMPILER_MODULES` (`250` entries at `e517f95507`), `xat-/xac-/xrt-compiler-modules`, and self-test module lists in the same commit.
 - **Tools & gates:** `tools/scripts/p2d-opcodemod.aln` (`D`), `tools/alien_cli/xa_cli_batch.aln` (`F4`), `tools/self_test/p2b_pmap_inventory.sexp` (`B`), `tools/self_test/xa_st_phase0.aln` lints (`[AIR-FN-IMMUTABLE]`, `[AIR-FN-TASK-CTX]`, `[AIR-OP-STR]`, `"ref:"`/`"lbv:"` ban exempting `src/xa_air_opt_fnctx.aln`), `P2-I2` completeness in `tools/scripts/check_perf_guard.aln`.
 - **Tests:** `tests/multi_target/{large_o2_p2a_cleanup,large_o2_p2b_fnctx,o1_p2c_backend_profile,p2d_ops_accessor,large_o2_p2e_ipa_fuse,p2f_batch_frontend}_test.aln`.
 
-### 4.2 Touched Files At or Near the 3,000-Line Cap (live counts at `315a77172e`)
+### 4.2 Touched Files At or Near the 3,000-Line Cap (live counts at `e517f95507`)
 
 - **At `3,000` (net `<= 0` only, or split first):** `src/air/opt/xa_air_opt_r6.aln`, `src/air/opt/xa_air_opt_ipa.aln`, `src/be/x64/xa_be_x64_opts_b.aln`, `src/xa_comp_mod_obj.aln` (Wave 4b), `tools/alien_cli/xa_cli_core.aln`.
 - **`2,990-2,999`:** `src/xa_air_opt_{r3,r5,ipa_ret,pwf,licm,b,vec_alias,r7,airl_b}.aln`, `src/comp/xa_opt_notes.aln`, `src/air/xa_air_ra_live.aln`, `src/air/opt/xa_air_opt.aln`, `src/be/x64/xa_be_x64_isel_a2.aln`, `src/xa_comp_mod_m4b_b.aln`, `src/xa_comp_{sym,rec}.aln`. **Rule:** helpers live in each lane's new module; capped-file edits are call-site replacements only.
@@ -202,7 +202,7 @@ Every lane runs `T-P2X` plus its lane suite (fail-closed; missing tools emit `[S
 
 ## 10. Design Review Record
 
-Six 3-way adversarial review rounds from v1 (`c37a4da1a5`) to approved final v6 (`9625e0bb64`, base `d743cd0058`): unanimous `APPROVE (0C/0H/0M)`.
+Six 3-way adversarial review rounds from v1 (`c37a4da1a5`) to approved final v6 (`9625e0bb64`, base `a72fc56747`): unanimous `APPROVE (0C/0H/0M)`.
 
 ## 11. Round-1 Review Disposition Summary (Updated for Round 2)
 

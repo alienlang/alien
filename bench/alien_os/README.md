@@ -48,7 +48,7 @@ The `qemu-*` workloads in [`results.json`](results/results.json) ran as **AArch6
 
 ### W9-2 Layer-0 and SDK rerun
 
-Reran `50201e9d8` with single-CPU rows on CPU 28 and fan-out on CPUs 28-31. These are seven-round medians. The x86-64 `perf stat` profile used seven alternating runs of 5,000,000 checked operations per arm and counted user-space retired instructions. Instruction wins do not imply wall-time wins.
+Reran `efa6c1df2` with single-CPU rows on CPU 28 and fan-out on CPUs 28-31. These are seven-round medians. The x86-64 `perf stat` profile used seven alternating runs of 5,000,000 checked operations per arm and counted user-space retired instructions. Instruction wins do not imply wall-time wins.
 
 - **Two-ring IPC:**
   - **x86-64 instructions/op, Alien-S / GCC `-O3`:** **152 / 166**

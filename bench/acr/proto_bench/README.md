@@ -4,7 +4,7 @@ The default suite runs ten workloads, including TLS 1.3 session resumption (`htt
 
 ## Reproduce
 
-On Linux x86-64 with `/proc`, use a clean checkout of `8a452c781c` and install the [native bootstrap compiler](../../../docs/language-intro.md#quickstart). Run from the repository root:
+On Linux x86-64 with `/proc`, use a clean checkout of `91b2476e24` and install the [native bootstrap compiler](../../../docs/language-intro.md#quickstart). Run from the repository root:
 
 ```sh
 make -j4 compiler NO_CACHE=1 && make -j4 tools
@@ -48,7 +48,7 @@ WORKERS=4 CLIENT_WORKERS=8 SERVER_CPUS="$SERVER_CPUS" CLIENT_CPUS="$CLIENT_CPUS"
 
 The scorecard records **155 checksum-verified samples across 31 implemented cells**, no skips or failures, and five samples for each Alien-only QUIC subtest group. Unimplemented arms are `n/a`, not skipped runs. All 15 resumption samples report `psk_resumed=256`, `checksum=32896`, and `tls_cipher=4865`.
 
-Linux 6.16.1 x86-64, AMD EPYC Genoa (166 logical CPUs), Go 1.27.3, Node.js 24.19.0, and Erlang/OTP 26 (`8a452c781c`). The two masks (`144,146,148,150` and `128,132,134,138,140,142,54,66`) use 12 distinct sibling-clean physical cores (all **30 ranked cells** measured `med/min <= 1.096`, plus the unranked Alien-only QUIC cell `quic_ack_senttree-128` at `med/min = 1.118`, cleanly inside the `1.15` quiet-window bound). Alien leads **9 of 9 ranked workloads (#1 clean sweep)** using the default epoll backend; the [`io_uring` bakeoff](../../../docs/acr.md#linux-completion-io-bakeoff-w4) is separate.
+Linux 6.16.1 x86-64, AMD EPYC Genoa (166 logical CPUs), Go 1.27.3, Node.js 24.19.0, and Erlang/OTP 26 (`91b2476e24`). The two masks (`144,146,148,150` and `128,132,134,138,140,142,54,66`) use 12 distinct sibling-clean physical cores (all **30 ranked cells** measured `med/min <= 1.096`, plus the unranked Alien-only QUIC cell `quic_ack_senttree-128` at `med/min = 1.118`, cleanly inside the `1.15` quiet-window bound). Alien leads **9 of 9 ranked workloads (#1 clean sweep)** using the default epoll backend; the [`io_uring` bakeoff](../../../docs/acr.md#linux-completion-io-bakeoff-w4) is separate.
 
 - **HTTPS keep-alive:** **342,627.78 req/s** (**1.66x** Go), p99 **361.18 us** (**3.80x** lower than Go), and **13,328 KiB** peak server RSS (**-17.6%** lower than Go's **16,184 KiB**).
 - **Fresh TLS:** **5,500.79 req/s** (**1.33x** Go), **12,624 KiB** peak RSS (**-15.2%** lower than Go).
@@ -118,7 +118,7 @@ Linux 6.16.1 x86-64, AMD EPYC Genoa (166 logical CPUs), Go 1.27.3, Node.js 24.19
 
 ### Before and after: Alien medians
 
-The [prior scorecard](https://github.com/alienlang/alien/blob/7c8a0450f4/bench/acr/proto_bench/results.json) uses base revision `df450d0040`. This run uses `8a452c781c` on 12 distinct sibling-clean physical cores. These are descriptive comparisons, not causal estimates. Percent changes use unrounded measurements.
+The [prior scorecard](https://github.com/alienlang/alien/blob/31d065bfed/bench/acr/proto_bench/results.json) uses base revision `373618eff8`. This run uses `91b2476e24` on 12 distinct sibling-clean physical cores. These are descriptive comparisons, not causal estimates. Percent changes use unrounded measurements.
 
 <details>
 <summary>Comparison with the prior scorecard</summary>
