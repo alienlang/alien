@@ -773,7 +773,7 @@
 ;; AmAnimHandle[64] slot table over hs (u16[128] {slot, gen}) and st[0] = hero slot mask; h = one AmAnimHandle as
 ;; u16[2]. op 0 resets every handle to {0xFFFF, 0} and clears the mask (h unused) -> 0; 1 records a started spring
 ;; (hero bit cleared), 2 a started hero (bit set), 3 retires a cancelled handle ({0xFFFF, 0}, bit cleared): 1 when
-;; h.slot < 64, else 0 untouched. NULL hs / st, NULL h for ops 1..3 or a bad op -> -1.
+;; h.slot < 64 and a start has nonzero generation, else 0 untouched. NULL buffers or a bad op -> -1.
 (def am_uikit_s_anim_slot ((hs (ptr u16 mut)) (st (ptr i64 mut)) (h (ptr u16)) (op i64)) -> i64
   (if (or (ptr-null? hs) (ptr-null? st) (< op 0) (> op 3)) (return -1))
   (if (= op 0)
@@ -784,11 +784,11 @@
       (ptr-put-i64! st 0 0)
       (return 0)))
   (if (ptr-null? h) (return -1))
-  (let ((s i64 (ptr-load-u16 h 0)))
-    (if (>= s 64) (return 0))
+  (let ((s i64 (ptr-load-u16 h 0)) (g i64 (ptr-load-u16 h 1))) ;; h may overlap hs
+    (if (or (>= s 64) (and (!= op 3) (= g 0))) (return 0))
     (let ((bit i64 (shl 1 s)) (m i64 (ptr-load-i64 st 0)))
       (ptr-put-u16! hs (shl s 1) (if (= op 3) 65535 s))
-      (ptr-put-u16! hs (+ (shl s 1) 1) (if (= op 3) 0 (ptr-load-u16 h 1)))
+      (ptr-put-u16! hs (+ (shl s 1) 1) (if (= op 3) 0 g))
       (ptr-put-i64! st 0 (if (= op 2) (bit-or m bit) (bit-and m (bit-xor bit -1))))
       (return 1))))
 

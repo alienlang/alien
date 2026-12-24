@@ -86,8 +86,7 @@ _Static_assert(AM_PROP_BG_RGBA == 1 && AM_PROP_FG_RGBA == 2 && AM_PROP_FONT_SIZE
                AM_PROP_ANIM_CURVE == 28 && AM_PROP_SHEET_DETENT == 29 && AM_PROP_INPUT_TYPE == 30 &&
                AM_PROP_RETURN_KEY == 31 && AM_PROP_FOCUSED == 32, "am_uikit_s_prop_state / prop_write AM_PROP_* ids");
 
-CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
-                                           int32_t rotQ4, int32_t scaleQ8) {
+CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4, int32_t rotQ4, int32_t scaleQ8) {
   double p[4]; /* Typed Alien-S: {tx pt, ty pt, rotation rad, scale} */
   (void)am_uikit_s_xform(txQ4, tyQ4, rotQ4, scaleQ8, p);
   CGAffineTransform t = CGAffineTransformTranslate(CGAffineTransformIdentity, p[0], p[1]);
@@ -187,7 +186,8 @@ static UIFontWeight weight(int32_t w) {
   CFTimeInterval _animLastTs;
   int64_t _scrollSt[3]; /* Typed Alien-S am_uikit_s_scroll_sample: {last sample epoch, sample seq, clamped y} */
   NSMutableArray *_pools[AMP_BOX + 1]; /* reuse pools by am_uikit_s_kind_bits_v2 pool code (AMP_*) */
-  uint32_t _presIds[AM_IOS_MAX_PRESENT_DEPTH]; /* screen id of each modalViews entry (am_uikit_s_pres_plan old ids) */
+  /* Per modalViews entry: screen id (am_uikit_s_pres_plan old ids) and pushing view epoch. */
+  uint32_t _presIds[AM_IOS_MAX_PRESENT_DEPTH], _presEpochs[AM_IOS_MAX_PRESENT_DEPTH];
 }
 @property(nonatomic, strong) CADisplayLink *animDisplayLink;
 @property(nonatomic) AmIosHost *alienHost;
@@ -195,10 +195,8 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, strong) UIView *rootNodeView;
 @property(nonatomic, strong) NSMutableArray *modalViews;
 @property(nonatomic, strong) NSMutableArray<UIViewController *> *presentedSheets;
-@property(nonatomic, strong)
-    NSMutableDictionary<NSString *, AMUIKitNativeFactory *> *nativeViewFactories;
-@property(nonatomic, strong)
-    NSMutableDictionary<NSString *, AMNativeEffectHandlerBlock> *nativeEffectHandlers;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, AMUIKitNativeFactory *> *nativeViewFactories;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, AMNativeEffectHandlerBlock> *nativeEffectHandlers;
 @property(nonatomic, copy) NSSet<NSString *> *allowedImageHostSet;
 @property(nonatomic, copy) NSSet<NSString *> *allowedDeepLinkHostSet;
 @property(nonatomic) CGFloat keyboardBottomPt;
@@ -209,9 +207,8 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) BOOL suppressAnimations;
 @property(nonatomic) BOOL themeSwitching;
 @property(nonatomic) int32_t displayScaleQ4;
-/* ui_measure caches: packed (fid, fw, fs) -> immutable NSStringDrawing attribute bag (the scaled UIFont), so repeated
- * feed labels skip font construction, and measure key -> packed size. contentSizeCategoryDidChange: flushes both;
- * NSCache also evicts under memory pressure. */
+/* ui_measure caches: packed (fid, fw, fs) -> attribute bag (scaled UIFont), measure key -> packed size.
+ * contentSizeCategoryDidChange: flushes both. */
 @property(nonatomic, strong) NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *measureAttrCache;
 @property(nonatomic, strong) NSCache<NSString *, NSNumber *> *measureSizeCache;
 @property(nonatomic, strong) UILabel *devErrorHudLabel;
@@ -226,10 +223,8 @@ static UIFontWeight weight(int32_t w) {
 @end
 @implementation AMUIKitCallbackProxy
 /* Enforces host allowlist on every HTTP redirect for remote image fetches. */
-- (void)URLSession:(NSURLSession *)session
-              task:(NSURLSessionTask *)task
-willPerformHTTPRedirection:(NSHTTPURLResponse *)response
-        newRequest:(NSURLRequest *)request
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
  completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
   (void)session; (void)task; (void)response;
   NSURL *u = request.URL;
@@ -415,8 +410,7 @@ static uint64_t cancelImageLoad(AMUIKitViewController *vc, AMUIKitNode *n) {
   n.imageRequestGen = ++vc.nextImageReqGen;
   return n.imageRequestGen;
 }
-/* Dismisses every native sheet, then drops the presentation entries above keep (a native sheet's NSNull entry has no
- * overlay view); am_uikit_s_pres_plan keeps entries only while no native sheet is presented. */
+/* Dismisses all native sheets and drops entries above keep; pres_plan keeps none under a sheet. */
 static void dropModals(AMUIKitViewController *vc, NSUInteger keep) {
   for (UIViewController *sc in vc.presentedSheets)
     if (sc.presentingViewController)
@@ -425,6 +419,7 @@ static void dropModals(AMUIKitViewController *vc, NSUInteger keep) {
   while (vc.modalViews.count > keep) {
     [asView(vc.modalViews.lastObject) removeFromSuperview];
     [vc.modalViews removeLastObject];
+    vc->_presEpochs[vc.modalViews.count] = 0;
   }
 }
 static int ui_reset(void *c) {
@@ -853,8 +848,7 @@ static void loadBundledImageOffMain(AMUIKitViewController *vc, AMUIKitNode *n,
   if (decodeBundledOffMain(vc, n, assetKey, NO)) prefetchBundledPhotoSiblings(assetKey);
 }
 /* Allowlist before cache lookup. Apply every remote hit, but only deliver a decoded miss to its generation. */
-static void fetchRemoteImage(AMUIKitViewController *vc, AMUIKitNode *n, UIImageView *iv, NSString *x,
-                             uint64_t reqGen) {
+static void fetchRemoteImage(AMUIKitViewController *vc, AMUIKitNode *n, UIImageView *iv, NSString *x, uint64_t reqGen) {
   NSURL *url = [NSURL URLWithString:x];
   if (!url.host || ![vc.allowedImageHostSet containsObject:url.host]) {
     showPlaceholder(vc, n, iv);
@@ -1069,13 +1063,10 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 - (instancetype)initWithPolicyMask:(uint32_t)mask {
   return [self initWithProfile:AM_PROFILE_LEGACY_V1 policyMask:mask slabConfig:&AM_SLAB_MAX];
 }
-- (instancetype)initWithPolicyMask:(uint32_t)mask
-                        slabConfig:(const AmSlabConfig *)cfg {
+- (instancetype)initWithPolicyMask:(uint32_t)mask slabConfig:(const AmSlabConfig *)cfg {
   return [self initWithProfile:AM_PROFILE_LEGACY_V1 policyMask:mask slabConfig:cfg];
 }
-- (instancetype)initWithProfile:(uint32_t)profile
-                     policyMask:(uint32_t)mask
-                     slabConfig:(const AmSlabConfig *)cfg {
+- (instancetype)initWithProfile:(uint32_t)profile policyMask:(uint32_t)mask slabConfig:(const AmSlabConfig *)cfg {
   if ((self = [super init])) {
     _uiProfile = profile;
     _modalViews = [NSMutableArray new];
@@ -1108,9 +1099,8 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 - (BOOL)handleDeepLinkURL:(NSURL *)url {
   NSString *host = url.host; /* nil for a nil url; a nil allowlist admits no host */
   if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;
-  /* Then validate raw absoluteString directly so NSURL.path cannot percent-decode or canonicalize (sec. A.5.4): the
-   * Typed Alien-S route admits only "https://" with no ?#%@:\ after it (so no query, fragment, port, user or password)
-   * and the exact bytes of the allowlisted host, then returns the path offset (0: no path, "/").
+  /* Validate raw absoluteString so NSURL.path cannot percent-decode or canonicalize (sec. A.5.4): the Alien-S route
+   * admits only "https://" + the exact allowlisted host (no ?#%@:\ after it) and returns the path offset (0: "/").
    * O(1) gate before UTF-8: the route is <= 2048 UTF-8 B (>= its UTF-16 units). */
   NSString *raw = url.absoluteString;
   NSData *rd = raw.length <= 8U + 2048U + host.length ? [raw dataUsingEncoding:NSUTF8StringEncoding] : nil;
@@ -1126,10 +1116,8 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   [self dispatchCommittedEffects];
   return YES;
 }
-- (void)registerNativeViewKind:(NSString *)kind
-                        create:(AMNativeViewCreateBlock)createBlock
-                        update:(AMNativeViewUpdateBlock)updateBlock
-                       destroy:(AMNativeViewDestroyBlock)destroyBlock {
+- (void)registerNativeViewKind:(NSString *)kind create:(AMNativeViewCreateBlock)createBlock
+                        update:(AMNativeViewUpdateBlock)updateBlock destroy:(AMNativeViewDestroyBlock)destroyBlock {
   if (!kind.length || !createBlock) return;
   AMUIKitNativeFactory *f = [AMUIKitNativeFactory new];
   f.createBlock = createBlock;
@@ -1137,8 +1125,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   f.destroyBlock = destroyBlock;
   _nativeViewFactories[kind] = f;
 }
-- (void)registerNativeEffectService:(NSString *)serviceId
-                            handler:(AMNativeEffectHandlerBlock)handler {
+- (void)registerNativeEffectService:(NSString *)serviceId handler:(AMNativeEffectHandlerBlock)handler {
   if (!serviceId.length || !handler) return;
   _nativeEffectHandlers[serviceId] = [handler copy];
 }
@@ -1237,8 +1224,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   self.view.backgroundColor = UIColor.systemBackgroundColor;
 }
 - (UIStatusBarStyle)preferredStatusBarStyle {
-  return self.overrideUserInterfaceStyle == UIUserInterfaceStyleDark
-             ? UIStatusBarStyleLightContent
+  return self.overrideUserInterfaceStyle == UIUserInterfaceStyleDark ? UIStatusBarStyleLightContent
              : UIStatusBarStyleDarkContent;
 }
 #ifndef ALIEN_TOUCH_AOT_ONLY
@@ -1274,18 +1260,14 @@ static int reloadBytes(AMUIKitViewController *vc, NSData *d, int (^load)(void)) 
 - (int)hotReloadLiveWithBytecodeData:(NSData *)d flags:(uint32_t)flags {
   return reloadBytes(self, d, ^{ return am_ios_host_hot_reload_live(_alienHost, d.bytes, d.length, flags, NULL); });
 }
-- (int)hotReloadDeltaAmdp:(NSData *)amdp
-                 baseAmbc:(NSData *)baseAmbc
-                    flags:(uint32_t)flags
-                  outAmbc:(NSData **)outAmbc {
+- (int)hotReloadDeltaAmdp:(NSData *)amdp baseAmbc:(NSData *)baseAmbc flags:(uint32_t)flags outAmbc:(NSData **)outAmbc {
   /* Typed Alien-S: base + 2 * delta + 4 KiB, capped; empty / oversized inputs -> -1. */
   int64_t cap = am_uikit_s_delta_cap((int64_t)baseAmbc.length, (int64_t)amdp.length, AM_BC_MAX_BYTES);
   if (!_alienHost || cap < 0) return AM_ERR_INVALID;
   NSMutableData *patched = [NSMutableData dataWithLength:(NSUInteger)cap];
   if (!patched) return AM_ERR_OOM;
   size_t patchedLen = 0;
-  int rc = am_bc_apply_delta(baseAmbc.bytes, baseAmbc.length,
-                             amdp.bytes, amdp.length,
+  int rc = am_bc_apply_delta(baseAmbc.bytes, baseAmbc.length, amdp.bytes, amdp.length,
                              patched.mutableBytes, (size_t)cap, &patchedLen);
   if (rc != AM_OK) return rc;
   patched.length = patchedLen;
@@ -1385,8 +1367,7 @@ static int reloadBytes(AMUIKitViewController *vc, NSData *d, int (^load)(void)) 
   /* Every scaled font changes: flush the attribute bags (pre-scaled UIFont) before applyFont and ui_measure. */
   [_measureAttrCache removeAllObjects];
   [_measureSizeCache removeAllObjects];
-  /* A Dynamic Type event implies any style transition is over: clear a stuck themeSwitching latch (defense in depth
-   * should its main-queue async never fire, e.g. a zombie VC still receiving notifications). */
+  /* A Dynamic Type event ends any style transition: clear a stuck themeSwitching latch (e.g. a zombie VC). */
   _themeSwitching = NO;
   AMUIKitNode *n;
   for (uint32_t i = 0; (n = node_map_next(&_nodes, &i));)
@@ -1531,6 +1512,25 @@ static bool pendingScroll(AmIosHost *host, uint32_t node, int64_t *y) {
     if (n.kind == AM_VIEW_SCROLL_VIEW || n.kind == AM_VIEW_LAZY_LIST)
       return (UIScrollView *)n.view;
   return nil;
+}
+- (NSInteger)topPresentationTag {
+  return am_ios_s_modal_tag(_presIds, (int64_t)_modalViews.count);
+}
+- (UIView *)topPresentationOverlay {
+  return asView(_modalViews.lastObject);
+}
+- (UIViewController *)topPresentationSheet {
+  return _presentedSheets.lastObject;
+}
+- (uint32_t)presentationEpoch { /* sheets hold an entry too */
+  NSUInteger n = _modalViews.count;
+  return n && n <= AM_IOS_MAX_PRESENT_DEPTH ? _presEpochs[n - 1] : 0;
+}
+- (uint64_t)activeInstanceId { return 0; }
+- (void)dismissSheet:(UIViewController *)sc instance:(uint64_t)inst epoch:(uint32_t)ep depth:(uint32_t)depth {
+  if (!sc || sc != self.topPresentationSheet || inst != self.activeInstanceId) return;
+  (void)am_ios_host_send_dismiss_modal(_alienHost, ep, depth, 0);
+  [self dispatchCommittedEffects];
 }
 - (void)dismissPresentation:(UIButton *)sender {
   assertMain(@"Alien dismissal");

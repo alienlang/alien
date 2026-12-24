@@ -38,7 +38,9 @@ int64_t am_ios_s_pass1_scroll(uint32_t *node, const uint32_t *op_w, int64_t *nb,
 int64_t am_ios_s_check_present(const uint32_t *pres, int64_t cnt, int64_t arg, int64_t mode);
 /* Disjoint roots[8] and AmIosPresentation entries[8]; title spans borrow buf through the presentation callback. */
 int64_t am_ios_s_present(const uint8_t *buf, int64_t n, uint32_t *roots, uint32_t *entries);
-int64_t am_ios_s_validate_misc(const uint8_t *buf, int64_t blen, int64_t a, int64_t b, int64_t c, int64_t mode);
+/* Top modal tag (screen id << 4 | count) for 1..8 entries, else 0. */
+int64_t am_ios_s_modal_tag(const uint32_t *ids, int64_t count);
+int64_t am_ios_s_validate_misc(const uint8_t *buf_base, int64_t buf_len, int64_t a, int64_t b, int64_t c, int64_t mode);
 int64_t am_ios_s_ammq_op(uint8_t *r_base, int64_t r_len, const uint8_t *q_base, int64_t q_len,
                          int64_t qp, int64_t *meta);
 int64_t am_ios_s_utf8_ok(const uint8_t *s, int64_t n, int64_t no_nul);

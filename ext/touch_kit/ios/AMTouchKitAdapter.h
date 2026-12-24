@@ -1,7 +1,4 @@
-/* AMTouchKitAdapter.h -- Opt-in iOS companion adapter for AlienTouch Kit (touch_kit).
- * Subclasses AMUIKitViewController with sole-owner effect drain, runtime-instance
- * isolation, default-deny per-service allowlist, O(log n) min-heap FIFO timers,
- * haptics, atomic Keychain secure_store, native views, and origin-checked dismissal. */
+/* AMTouchKitAdapter.h -- Opt-in iOS AlienTouch Kit: sole-owner effect drain, default-deny, origin-checked pop. */
 #ifndef ALIEN_TOUCH_KIT_IOS_ADAPTER_H
 #define ALIEN_TOUCH_KIT_IOS_ADAPTER_H
 #include "../../touch/ios/AMUIKitHost.h"
@@ -22,8 +19,7 @@ static inline int am_tk_parse_flat_json(const uint8_t *s, size_t n, const char *
     if (!am_nsv_decode_str(s, n, &i, out->vals[ki], AM_TK_FLAT_VAL_MAX, &vlen)) return 0;
     out->vals[ki][vlen] = 0; out->lens[ki] = vlen; i = am_nsv_ws(s, n, i); if (i >= n) return 0;
     if (s[i] == ',') { i = am_nsv_ws(s, n, i + 1); continue; } return s[i] == '}' && am_nsv_ws(s, n, i + 1) == n;
-  }
-}
+  } }
 static inline int am_tk_has_bad_ctrl(const uint8_t *b, size_t n, int multi) { for (size_t i = 0; i < n; i++) if (b[i] == 0x7F || (b[i] < 0x20 && !(multi && (b[i] == '\n' || b[i] == '\r' || b[i] == '\t')))) return 1; return 0; }
 static inline int am_tk_parse_delay_sec(const uint8_t *b, size_t n) {
   if (!b || n < 1u || n > 5u || (n > 1u && b[0] == '0')) return -1;
@@ -36,8 +32,7 @@ static inline int am_tk_parse_vault_req(const uint8_t *s, size_t n, AmTkFlatJson
   int hv = (out->mask & 4u) != 0u;
   if (am_tk_eq(out->vals[0], out->lens[0], "set")) return (hv && out->lens[2] >= 1u && out->lens[2] <= 2048u) ? (*out_op = 1, 1) : 0;
   if (am_tk_eq(out->vals[0], out->lens[0], "exists") && !hv) { *out_op = 2; return 1; }
-  return (am_tk_eq(out->vals[0], out->lens[0], "delete") && !hv) ? (*out_op = 3, 1) : 0;
-}
+  return (am_tk_eq(out->vals[0], out->lens[0], "delete") && !hv) ? (*out_op = 3, 1) : 0; }
 static inline int am_tk_parse_notify_req(const uint8_t *s, size_t n, AmTkFlatJson *out, int *out_delay) {
   static const char *const k[3] = {"title", "body", "delay_s"};
   if (!out_delay || !am_tk_parse_flat_json(s, n, k, 3u, out) || (out->mask & 3u) != 3u) return 0;
@@ -49,15 +44,11 @@ static inline int am_tk_parse_notify_req(const uint8_t *s, size_t n, AmTkFlatJso
 #import <Security/Security.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-
-@protocol AMTouchKitDismissOrigin <NSObject>
-@property(nonatomic, readonly) uint32_t screenId, resultingDepth;
-@optional @property(nonatomic, readonly) NSArray *modalViews; @property(nonatomic, readonly) NSArray<NSNumber *> *modalScreenIds;
-@end
+@protocol AMTouchKitDismissOrigin <NSObject> @property(nonatomic, readonly) uint32_t screenId, resultingDepth; @end
 @interface AMTouchKitOriginTag : NSObject
 @property(nonatomic, readonly) uint32_t screenId, resultingDepth, viewEpoch; @property(nonatomic, weak, readonly) UIView *owningView;
 - (instancetype)initWithScreenId:(uint32_t)sid resultingDepth:(uint32_t)depth viewEpoch:(uint32_t)ep owningView:(UIView *)view;
-@end
+@property(nonatomic) uint64_t instanceId; @end
 @implementation AMTouchKitOriginTag
 - (instancetype)initWithScreenId:(uint32_t)sid resultingDepth:(uint32_t)depth viewEpoch:(uint32_t)ep owningView:(UIView *)view { if ((self = [super init])) { _screenId = sid; _resultingDepth = depth; _viewEpoch = ep; _owningView = view; } return self; }
 @end
@@ -67,8 +58,7 @@ static inline int am_tk_parse_notify_req(const uint8_t *s, size_t n, AmTkFlatJso
 @property(nonatomic, strong) UISlider *slider; @property(nonatomic, strong) UIPickerView *picker;
 @property(nonatomic, copy) NSArray<NSString *> *options; @property(nonatomic, copy) AMNativeEventEmitBlock emit;
 @property(nonatomic) int64_t bindId, sliderMin, sliderMax, sliderStep; @property(nonatomic) uint64_t bindInc, cfgGen; @property(nonatomic) uint32_t kindBit;
-@property(nonatomic) BOOL alive, selecting, fallback, configFallback;
-@end
+@property(nonatomic) BOOL alive, selecting, fallback, configFallback; @end
 @implementation AMTouchKitCtrlBox
 static int64_t tkSnapSlider(int64_t v, int64_t lo, int64_t hi, int64_t step) {
   if (lo > hi) return lo; int64_t c = v < lo ? lo : (v > hi ? hi : v); if (step <= 1) return c;
@@ -76,8 +66,7 @@ static int64_t tkSnapSlider(int64_t v, int64_t lo, int64_t hi, int64_t step) {
   if (c <= lt) { int64_t r = (c - lo) % step, b = c - r; return r * 2 >= step ? b + step : b; } return (c - lt) >= (hi - c) ? hi : lt;
 }
 - (void)tkSliderChanged:(UISlider *)s {
-  int64_t bid = self.bindId; uint64_t inc = self.bindInc;
-  if (!self.alive || self.fallback || self.configFallback || bid != self.bindId || inc != self.bindInc) return;
+  if (!self.alive || self.fallback || self.configFallback) return;
   int32_t v = (int32_t)tkSnapSlider((int64_t)llround((double)s.value), self.sliderMin, self.sliderMax, self.sliderStep);
   if (self.emit) self.emit(1, (uint32_t)v, v, [NSString stringWithFormat:@"%d", v]);
 }
@@ -87,31 +76,28 @@ static int64_t tkSnapSlider(int64_t v, int64_t lo, int64_t hi, int64_t step) {
 - (NSString *)pickerView:(UIPickerView *)pv titleForRow:(NSInteger)r forComponent:(NSInteger)c { (void)pv; (void)c; return (r >= 0 && (NSUInteger)r < self.options.count) ? self.options[(NSUInteger)r] : @""; }
 - (void)pickerView:(UIPickerView *)pv didSelectRow:(NSInteger)r inComponent:(NSInteger)c { (void)pv; (void)c; self.selecting = NO; if (self.alive && !self.fallback && !self.configFallback && r >= 0 && (NSUInteger)r < self.options.count && self.emit) self.emit(2, (uint32_t)r, 0, self.options[(NSUInteger)r]); }
 @end
-
 @interface AMTouchKitViewController : AMUIKitViewController <UISheetPresentationControllerDelegate>
-@property(nonatomic, readonly) uint64_t activeInstanceId; @property(nonatomic, readonly) uint32_t tkNativeViewsMask;
+@property(nonatomic, readonly) uint32_t tkNativeViewsMask;
 @property(nonatomic, copy) void (^tkNotifyHandler)(NSString *title, NSString *body, NSInteger delaySec);
 @property(nonatomic, copy) uint32_t (^tkCommittedTopScreenProvider)(void); @property(nonatomic, copy) void (^tkFlushPendingQueue)(void);
 - (void)installTouchKitDefaults; - (void)invalidateRuntimeInstance;
 - (void)setAllowedNativeServices:(NSSet<NSString *> *)services; - (void)setForceFailViewKinds:(NSSet<NSString *> *)kinds;
 - (AMTouchKitOriginTag *)stampOriginTagOnView:(UIView *)view screenId:(uint32_t)sid resultingDepth:(uint32_t)depth viewEpoch:(uint32_t)ep;
-- (void)attachSheetDelegate:(UIPresentationController *)pc; - (void)tkSyncPlainOverlayTags;
+- (void)attachSheetDelegate:(UIPresentationController *)pc;
+- (AMTouchKitOriginTag *)tkSyncPlainOverlayTags;
 - (BOOL)requestSerializedOriginPop:(uint32_t)originScreenId resultingDepth:(uint32_t)depth;
 - (BOOL)requestSerializedOriginPop:(uint32_t)originScreenId resultingDepth:(uint32_t)depth originViewEpoch:(uint32_t)originViewEpoch;
 - (void)registerCapsProbeNodeId:(uint32_t)nodeId handlerId:(uint32_t)handlerId; - (void)notifyCodeEpochCommitted;
-- (void)stepCapsProbeForCommittedEpoch:(uint32_t)nodeId handlerId:(uint32_t)handlerId;
-@end
+- (void)stepCapsProbeForCommittedEpoch:(uint32_t)nodeId handlerId:(uint32_t)handlerId; @end
 @implementation AMTouchKitViewController {
   uint64_t _activeInstanceId, _timerSeq; uint32_t _tkNativeViewsMask, _lastProbedEpoch, _capsNodeId, _capsHandlerId;
   BOOL _deferReloadEffects; double _headDueSec; dispatch_source_t _headTimer;
   AMNativeEventEmitBlock _capsEmit; __weak UIView *_capsView;
   NSSet<NSString *> *_allowedServices, *_failViewKinds;
   NSMutableArray<AMTouchKitTimerEntry *> *_timerHeap;
-  NSMutableDictionary<NSString *, AMNativeEffectHandlerBlock> *_kitServiceHandlers, *_customServiceHandlers;
-}
+  NSMutableDictionary<NSString *, AMNativeEffectHandlerBlock> *_kitServiceHandlers, *_customServiceHandlers; }
 static const void *kAMTouchKitOriginTagKey = &kAMTouchKitOriginTagKey;
 - (uint64_t)activeInstanceId { return _activeInstanceId ? _activeInstanceId : 1ULL; }
-- (uint32_t)tkNativeViewsMask { return _tkNativeViewsMask; }
 static inline BOOL tkHeapLess(AMTouchKitTimerEntry *a, AMTouchKitTimerEntry *b) { return a.dueSec != b.dueSec ? a.dueSec < b.dueSec : a.seq < b.seq; }
 static void tkHeapPush(NSMutableArray<AMTouchKitTimerEntry *> *h, AMTouchKitTimerEntry *en) {
   [h addObject:en]; for (NSUInteger i = h.count - 1; i > 0;) { NSUInteger p = (i - 1) >> 1; if (!tkHeapLess(h[i], h[p])) break; [h exchangeObjectAtIndex:i withObjectAtIndex:p]; i = p; }
@@ -150,9 +136,7 @@ static void tkEncodeTimerEvent(uint8_t out[64], uint32_t ve, uint32_t fs, uint32
   if (serviceId.length && handler) _customServiceHandlers[serviceId] = [handler copy]; [super registerNativeEffectService:serviceId handler:handler];
 }
 - (void)installTouchKitDefaults {
-  if (!_activeInstanceId) _activeInstanceId = 1;
   _tkNativeViewsMask = 3; _allowedServices = [NSSet set]; _timerHeap = [NSMutableArray array]; _kitServiceHandlers = [NSMutableDictionary dictionary];
-  if (!_customServiceHandlers) _customServiceHandlers = [NSMutableDictionary dictionary];
   __weak AMTouchKitViewController *wSelf = self;
   _kitServiceHandlers[@"native.clipboard"] = ^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
     (void)eid; (void)svc; AmNativeServiceArgs a; if (!tkValidateStdSvc("native.clipboard", body, &a)) { done(AM_ERR_DISPATCH_FAILED, @""); return; }
@@ -210,8 +194,7 @@ static void tkEncodeTimerEvent(uint8_t out[64], uint32_t ve, uint32_t fs, uint32
       [s tkUpdateCtrl:box config:cfg]; return box;
     } update:^(UIView *v, NSString *cfg) { AMTouchKitViewController *s = wSelf; [s tkUpdateCtrl:(AMTouchKitCtrlBox *)v config:cfg]; }
      destroy:^(UIView *v) { ((AMTouchKitCtrlBox *)v).alive = NO; }];
-  }
-}
+  } }
 - (void)tkCaptureCapsIdsFromConfig:(NSString *)cfg {
   NSDictionary *d = tkJsonDict(cfg); if (!d) return;
   if ([d[@"node_id"] isKindOfClass:[NSNumber class]]) _capsNodeId = [d[@"node_id"] unsignedIntValue];
@@ -236,8 +219,7 @@ static void tkEncodeTimerEvent(uint8_t out[64], uint32_t ve, uint32_t fs, uint32
     if (!valid || !cl.count) { box.configFallback = YES; box.options = @[]; [box.picker reloadAllComponents]; [self tkEmitFallback:box bindId:bid]; return; }
     box.configFallback = NO; box.options = cl; [box.picker reloadAllComponents]; box.picker.userInteractionEnabled = ![d[@"disabled"] boolValue];
     if (!box.selecting && [d[@"selected"] isKindOfClass:[NSNumber class]]) [box.picker selectRow:MAX(0, MIN((NSInteger)cl.count - 1, [d[@"selected"] integerValue])) inComponent:0 animated:NO];
-  }
-}
+  } }
 - (void)tkCancelHeadTimer { if (_headTimer) { dispatch_source_cancel(_headTimer); _headTimer = nil; } _headDueSec = 0.0; }
 - (void)tkRescheduleHeadTimer {
   while (_timerHeap.count > 0 && (_timerHeap[0].cancelled || _timerHeap[0].instId != self.activeInstanceId)) (void)tkHeapPop(_timerHeap);
@@ -266,39 +248,27 @@ static void tkEncodeTimerEvent(uint8_t out[64], uint32_t ve, uint32_t fs, uint32
 - (void)setAllowedNativeServices:(NSSet<NSString *> *)services { _allowedServices = services ? [services copy] : [NSSet set]; }
 - (void)setForceFailViewKinds:(NSSet<NSString *> *)kinds { _failViewKinds = kinds ? [kinds copy] : [NSSet set]; }
 - (void)registerCapsProbeNodeId:(uint32_t)nodeId handlerId:(uint32_t)handlerId { _capsNodeId = nodeId; _capsHandlerId = handlerId; }
+- (AMTouchKitOriginTag *)tkTag:(uint32_t)s depth:(uint32_t)d epoch:(uint32_t)e view:(UIView *)v instance:(uint64_t)i {
+  AMTouchKitOriginTag *tag = [[AMTouchKitOriginTag alloc] initWithScreenId:s resultingDepth:d viewEpoch:e owningView:v];
+  tag.instanceId = i;
+  return tag; }
 - (AMTouchKitOriginTag *)stampOriginTagOnView:(UIView *)view screenId:(uint32_t)sid resultingDepth:(uint32_t)depth viewEpoch:(uint32_t)ep {
-  if (!view || !sid || !ep) return nil; AMTouchKitOriginTag *ex = objc_getAssociatedObject(view, kAMTouchKitOriginTagKey); if (ex) return ex;
-  AMTouchKitOriginTag *tag = [[AMTouchKitOriginTag alloc] initWithScreenId:sid resultingDepth:depth viewEpoch:ep owningView:view];
-  objc_setAssociatedObject(view, kAMTouchKitOriginTagKey, tag, OBJC_ASSOCIATION_RETAIN_NONATOMIC); return tag;
-}
+  AMTouchKitOriginTag *ex = objc_getAssociatedObject(view, kAMTouchKitOriginTagKey);
+  if (ex || !ep || !view) return ex;
+  AMTouchKitOriginTag *tag = [self tkTag:sid depth:depth epoch:ep view:view instance:self.activeInstanceId];
+  objc_setAssociatedObject(view, kAMTouchKitOriginTagKey, tag, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  return tag; }
 - (void)tkStampPresentedController:(UIViewController *)vc {
   if (!vc || ![vc respondsToSelector:@selector(screenId)] || objc_getAssociatedObject(vc, kAMTouchKitOriginTagKey)) return;
   uint32_t sid = [[vc valueForKey:@"screenId"] unsignedIntValue], d = [vc respondsToSelector:@selector(resultingDepth)] ? [[vc valueForKey:@"resultingDepth"] unsignedIntValue] : 0;
   uint32_t ep = [vc respondsToSelector:@selector(viewEpoch)] ? [[vc valueForKey:@"viewEpoch"] unsignedIntValue] : (self.alienHost ? am_ios_host_view_epoch(self.alienHost) : 0);
   AMTouchKitOriginTag *tag = [self stampOriginTagOnView:vc.view screenId:sid resultingDepth:d viewEpoch:ep]; if (tag) objc_setAssociatedObject(vc, kAMTouchKitOriginTagKey, tag, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
-static uint32_t tkOverlayDismissEpoch(UIView *ov, uint32_t sid, int rem) {
-  if (!ov || rem < 0) return 0;
-  for (UIView *sub in ov.subviews) {
-    if ([sub respondsToSelector:@selector(viewEpoch)] && [sub respondsToSelector:@selector(screenId)] && [[sub valueForKey:@"screenId"] unsignedIntValue] == sid) { uint32_t ep = [[sub valueForKey:@"viewEpoch"] unsignedIntValue]; if (ep) return ep; }
-    if (rem > 0) { uint32_t ep = tkOverlayDismissEpoch(sub, sid, rem - 1); if (ep) return ep; }
-  } return 0;
-}
-- (void)tkSyncPlainOverlayTags {
-  if (![self respondsToSelector:@selector(modalViews)] || ![self respondsToSelector:@selector(modalScreenIds)]) return;
-  NSArray *mvs = [self valueForKey:@"modalViews"], *mids = [self valueForKey:@"modalScreenIds"];
-  if (![mvs isKindOfClass:[NSArray class]] || ![mids isKindOfClass:[NSArray class]]) return;
-  uint32_t hostEp = self.alienHost ? am_ios_host_view_epoch(self.alienHost) : 0;
-  for (NSUInteger i = 0, n = MIN(mvs.count, mids.count); i < n; i++) {
-    id obj = mvs[i]; if (![obj isKindOfClass:[UIView class]] || objc_getAssociatedObject(obj, kAMTouchKitOriginTagKey)) continue;
-    uint32_t sid = [mids[i] isKindOfClass:[NSNumber class]] ? [(NSNumber *)mids[i] unsignedIntValue] : 0;
-    (void)[self stampOriginTagOnView:(UIView *)obj screenId:sid resultingDepth:(uint32_t)i viewEpoch:(tkOverlayDismissEpoch((UIView *)obj, sid, 2) ?: hostEp)];
-  }
-}
+- (AMTouchKitOriginTag *)tkSyncPlainOverlayTags {
+  return [self stampOriginTagOnView:self.topPresentationOverlay screenId:(uint32_t)(self.topPresentationTag >> 4) resultingDepth:(uint32_t)(self.topPresentationTag & 15) - 1 viewEpoch:self.presentationEpoch]; }
 - (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; [self tkSyncPlainOverlayTags]; [self tkAttachActiveSheetDelegates]; }
 - (void)tkAttachActiveSheetDelegates { for (UIViewController *p = self.presentedViewController; p; p = p.presentedViewController) if ([p respondsToSelector:@selector(screenId)] && p.presentationController) [self attachSheetDelegate:p.presentationController]; }
-/* SOLE owner of am_ios_host_read_effects + am_ios_host_ack_effects + dispatch (NEVER calls super). */
-- (void)dispatchCommittedEffects {
+- (void)dispatchCommittedEffects { /* SOLE owner of am_ios_host_read_effects + ack + dispatch (NEVER calls super). */
   [self tkSyncPlainOverlayTags]; [self tkAttachActiveSheetDelegates]; if (_deferReloadEffects) return;
   AmIosHost *host = self.alienHost; if (!host) return;
   const uint8_t *ef = NULL; uint32_t len = 0; if (am_ios_host_read_effects(host, &ef, &len) != AM_OK || len <= AM_AMEF_HDR_SIZE) return;
@@ -338,15 +308,20 @@ static uint32_t tkOverlayDismissEpoch(UIView *ov, uint32_t sid, int rem) {
       else dispatch_async(dispatch_get_main_queue(), ^{
         AMTouchKitViewController *s = wSelf; if (!s || instId != s.activeInstanceId) return;
         if (![s->_allowedServices containsObject:svc]) { done(AM_ERR_POLICY_DENIED, @""); return; } h(eid, svc, body, done);
-      });
-    }
+      }); }
     pos += plen;
-  }
-}
+  } }
 - (void)stepCapsProbeForCommittedEpoch:(uint32_t)nodeId handlerId:(uint32_t)handlerId {
-  AmIosHost *h = self.alienHost; if (!h) return; uint32_t ep = am_app_committed_code_epoch(am_ios_host_app(h)); if (ep <= _lastProbedEpoch) return;
-  if (nodeId && handlerId) { _lastProbedEpoch = ep; (void)am_ios_host_send_native_event(h, nodeId, handlerId, am_ios_host_view_epoch(h), (int32_t)_tkNativeViewsMask, ep, 0, NULL, 0, 0); [self dispatchCommittedEffects]; }
-  else if (_capsEmit) { _lastProbedEpoch = ep; _capsEmit((int32_t)_tkNativeViewsMask, ep, 0, @""); }
+  AmIosHost *h = self.alienHost;
+  uint32_t ep = h ? am_app_committed_code_epoch(am_ios_host_app(h)) : 0;
+  if (ep <= _lastProbedEpoch || (!(nodeId && handlerId) && !_capsEmit)) return;
+  _lastProbedEpoch = ep;
+  if (nodeId && handlerId) {
+    (void)am_ios_host_send_native_event(h, nodeId, handlerId, am_ios_host_view_epoch(h), (int32_t)_tkNativeViewsMask, ep, 0, NULL, 0, 0);
+    [self dispatchCommittedEffects];
+  } else {
+    _capsEmit((int32_t)_tkNativeViewsMask, ep, 0, @"");
+  }
 }
 - (void)notifyCodeEpochCommitted { [self stepCapsProbeForCommittedEpoch:_capsNodeId handlerId:_capsHandlerId]; }
 #if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
@@ -358,19 +333,44 @@ static uint32_t tkOverlayDismissEpoch(UIView *ov, uint32_t sid, int rem) {
 #endif
 - (void)presentViewController:(UIViewController *)vc animated:(BOOL)flag completion:(void (^)(void))completion { [self tkStampPresentedController:vc]; if ([vc respondsToSelector:@selector(screenId)] && vc.presentationController) [self attachSheetDelegate:vc.presentationController]; [super presentViewController:vc animated:flag completion:completion]; [self tkAttachActiveSheetDelegates]; }
 - (void)tkFlushPendingInput { if (self.tkFlushPendingQueue) { self.tkFlushPendingQueue(); return; } AmIosHost *h = self.alienHost; while (h && am_ios_host_pending_deep_links(h) > 0) { if (am_ios_host_drain_deep_link(h, 0) != AM_OK) break; [self dispatchCommittedEffects]; } }
-- (BOOL)requestSerializedOriginPop:(uint32_t)originScreenId resultingDepth:(uint32_t)depth { return [self requestSerializedOriginPop:originScreenId resultingDepth:depth originViewEpoch:self.alienHost ? am_ios_host_view_epoch(self.alienHost) : 0]; }
-- (BOOL)requestSerializedOriginPop:(uint32_t)originScreenId resultingDepth:(uint32_t)depth originViewEpoch:(uint32_t)originViewEpoch {
-  if (!originScreenId || !originViewEpoch || !self.alienHost) return NO;
-  [self tkFlushPendingInput]; uint32_t top = 0;
-  if (self.tkCommittedTopScreenProvider) { top = self.tkCommittedTopScreenProvider(); }
-  else if ([self respondsToSelector:@selector(modalScreenIds)]) { id r = [self valueForKey:@"modalScreenIds"]; NSArray *ids = [r isKindOfClass:[NSArray class]] ? (NSArray *)r : nil; NSUInteger d = ids.count; if (!d || d != (NSUInteger)depth + 1U || ![ids.lastObject isKindOfClass:[NSNumber class]]) return NO; top = [(NSNumber *)ids.lastObject unsignedIntValue]; }
-  if (!top || originScreenId != top) return NO;
-  int rc = am_ios_host_send_dismiss_modal(self.alienHost, originViewEpoch, depth, 0); if (rc == AM_OK) { [self dispatchCommittedEffects]; return YES; } return NO;
+- (BOOL)requestSerializedOriginPop:(uint32_t)originScreenId resultingDepth:(uint32_t)depth { return [self requestSerializedOriginPop:originScreenId resultingDepth:depth originViewEpoch:self.topPresentationTag ? self.presentationEpoch : am_ios_host_view_epoch(self.alienHost)]; }
+- (BOOL)requestSerializedOriginPop:(uint32_t)sid resultingDepth:(uint32_t)depth originViewEpoch:(uint32_t)ep {
+  return [self tkPopOrigin:[self tkTag:sid depth:depth epoch:ep view:nil instance:self.activeInstanceId] from:nil]; }
+- (void)dismissSheet:(UIViewController *)sc instance:(uint64_t)inst epoch:(uint32_t)ep depth:(uint32_t)depth {
+  uint64_t top = self.topPresentationTag;
+  if (!sc || sc != self.topPresentationSheet || self.topPresentationOverlay || !top || (top & 15) != depth + 1L || inst != self.activeInstanceId || ep != self.presentationEpoch) return;
+  [self tkPopOrigin:[self tkTag:(uint32_t)(top >> 4) depth:depth epoch:ep view:nil instance:inst] from:sc];
 }
+- (BOOL)tkLive:(AMTouchKitOriginTag *)t from:(id)origin over:(UIView *)overlay hosted:(BOOL)hosted at:(uint64_t)at {
+  NSInteger top = self.topPresentationTag; /* nonzero means occupied, even by screen 0 */
+  if (!self.alienHost || !t || !t.viewEpoch || t.viewEpoch != (hosted || top ? self.presentationEpoch : am_ios_host_view_epoch(self.alienHost)) /* app stacks commit past presentationEpoch */ || overlay != self.topPresentationOverlay || t.instanceId != self.activeInstanceId || at != ((uint64_t)am_ios_host_view_epoch(self.alienHost) << 32 | am_ios_host_frame_seq(self.alienHost))) return NO;
+  if (top && ((top >> 4) != t.screenId || (top & 15) != t.resultingDepth + 1L)) return NO;
+  if ([origin isKindOfClass:UIView.class]) return [(UIView *)origin window] && [origin isDescendantOfView:t.owningView] && t.owningView == (overlay ?: self.topPresentationSheet.view ?: t.owningView); /* a host stack: its top view */
+  return !origin || origin == self.topPresentationSheet; /* sender view, native sheet, or nil (programmatic) */
+}
+- (BOOL)tkPopOrigin:(AMTouchKitOriginTag *)t from:(id)origin {
+  uint64_t at = ((uint64_t)am_ios_host_view_epoch(self.alienHost) << 32 | am_ios_host_frame_seq(self.alienHost)); /* any later commit refuses */
+  UIView *overlay = self.topPresentationOverlay;
+  BOOL hosted = self.topPresentationTag != 0;
+  if (![self tkLive:t from:origin over:overlay hosted:hosted at:at]) return NO;
+  [self tkFlushPendingInput];
+  if (![self tkLive:t from:origin over:overlay hosted:hosted at:at]) return NO;
+  uint32_t (^provider)(void) = self.tkCommittedTopScreenProvider;
+  if ((provider && provider() != t.screenId) || ![self tkLive:t from:origin over:overlay hosted:hosted at:at]) return NO;
+  if (!self.topPresentationTag && (!provider || !t.screenId)) return NO;
+  if (am_ios_host_send_dismiss_modal(self.alienHost, (uint32_t)(at >> 32), t.resultingDepth, 0) != AM_OK) return NO;
+  [self dispatchCommittedEffects];
+  return YES; }
 - (void)attachSheetDelegate:(UIPresentationController *)pc { if (!pc) return; [self tkStampPresentedController:pc.presentedViewController]; pc.delegate = self; }
 - (AMTouchKitOriginTag *)tkFindOriginTagForView:(UIView *)view { for (UIView *c = view; c; c = c.superview) { AMTouchKitOriginTag *t = objc_getAssociatedObject(c, kAMTouchKitOriginTagKey); if (t) return t; } return nil; }
-- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc { UIViewController *pvc = pc.presentedViewController; AMTouchKitOriginTag *tag = objc_getAssociatedObject(pvc, kAMTouchKitOriginTagKey) ?: [self tkFindOriginTagForView:pvc.view]; if (tag && tag.owningView && tag.owningView.window) (void)[self requestSerializedOriginPop:tag.screenId resultingDepth:tag.resultingDepth originViewEpoch:tag.viewEpoch]; }
-- (void)dismissPresentation:(id)sender { if (![sender isKindOfClass:[UIView class]] || ![(UIView *)sender window]) return; UIView *sv = (UIView *)sender; AMTouchKitOriginTag *tag = [self tkFindOriginTagForView:sv]; if (tag && tag.owningView && [sv isDescendantOfView:tag.owningView]) (void)[self requestSerializedOriginPop:tag.screenId resultingDepth:tag.resultingDepth originViewEpoch:tag.viewEpoch]; }
+- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc {
+  [self tkPopOrigin:[self tkFindOriginTagForView:pc.presentedViewController.view] from:pc.presentedViewController.view];
+}
+- (void)dismissPresentation:(id)sender {
+  NSInteger top = self.topPresentationTag; /* 0: an app-owned view, routed by its stamped origin */
+  if (![sender isKindOfClass:UIView.class] || (top && [(UIView *)sender tag] != top)) return;
+  [self tkPopOrigin:top ? [self tkSyncPlainOverlayTags] : [self tkFindOriginTagForView:sender] from:sender];
+}
 @end
 #endif
 #endif

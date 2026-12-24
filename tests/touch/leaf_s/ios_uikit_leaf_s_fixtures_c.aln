@@ -20,6 +20,11 @@
       "  AmIosPresentation e[9];\n"
       "  uint32_t *out = (uint32_t *)(void *)e;\n"
       "  memset(e, 0, sizeof(e));\n"
+      "  uint32_t ids[9] = {0, 11, 22, 33, 44, 55, 66, UINT32_MAX, 88};\n"
+      "  CHK(!am_ios_s_modal_tag(NULL, 1) && !am_ios_s_modal_tag(ids, INT64_MIN), 114);\n"
+      "  CHK(!am_ios_s_modal_tag(ids, 0) && !am_ios_s_modal_tag(ids, 9), 114);\n"
+      "  for (int i = 0; i < 8; i++)\n"
+      "    CHK(am_ios_s_modal_tag(ids, i + 1) == ((int64_t)ids[i] * 16 + i + 1), 115);\n"
       "  CHK(am_ios_s_present(NULL, 1, roots, out) == -1 && am_ios_s_present(buf, 0, roots, out) == -1, 101);\n"
       "  CHK(am_ios_s_present(buf, 1, NULL, out) == -1 && am_ios_s_present(buf, 1, roots, NULL) == -1, 101);\n"
       "  CHK(am_ios_s_present(buf, 1, roots, out) == 0 && am_ios_s_present(buf, 2, roots, out) == -1, 101);\n"
@@ -73,7 +78,10 @@
 
   ;; Each change must reach the specified unit check, not just fail to link or crash.
   (def presentation-mutants () -> (list (vec str))
-    (list (vec "presentation depth eight" "102" "(if (> depth 8) (return -1))" "(if (>= depth 8) (return -1))")
+    (list (vec "modal depth bound" "114" "(< count 1) (> count 8)" "(< count 1) (> count 9)")
+          (vec "modal top id" "115" "(ptr-load-u32 ids (- count 1))" "(ptr-load-u32 ids 0)")
+          (vec "modal tag layout" "115" "(ptr-load-u32 ids (- count 1)) 4" "(ptr-load-u32 ids (- count 1)) 3")
+          (vec "presentation depth eight" "102" "(if (> depth 8) (return -1))" "(if (>= depth 8) (return -1))")
           (vec "screen byte order" "103" "(shl (at buf (+ p 3)) 24)" "(shl (at buf (+ p 3)) 23)")
           (vec "presentation kind" "104" "(ptr-put-u32! entries (+ base 2) kind)" "(ptr-put-u32! entries (+ base 2) 0)")
           (vec "empty title" "105" "(if (= size 0) 0 (+ (ptr-addr buf) title))" "(+ (ptr-addr buf) title)")
@@ -214,7 +222,12 @@
          (s/contains m "else if (op == AM_PROP_SCALE_Q8)\n    applyTransform(vc, n);")
          (s/contains m "parent.nonzeroChildZCount += (NSUInteger)arg - 1U;")
          (s/contains m "[vc.modalViews containsObject:v.superview]) v.superview.tag = arg;")
-         (s/contains p "NSInteger tag = ((int64_t)e->screen_id << 4) | (i + 1U);")
+         (s/contains p "NSInteger tag = am_ios_s_modal_tag(vc->_presIds, i + 1U);")
+         (s/contains p "vc->_presIds[i] = es[i].screen_id;")
+         (s/contains p "vc->_presEpochs[i] = ep;")
+         (s/contains m "    vc->_presEpochs[vc.modalViews.count] = 0;\n")
+         (s/contains m "  return n && n <= AM_IOS_MAX_PRESENT_DEPTH ? _presEpochs[n - 1] : 0;\n")
+         (s/contains m "  dropModals(v, 0);\n")
          (s/contains p "button.tag = tag;")
          (s/contains p "    bindSheetDismissal(sp, vc, ep, i);\n") ;; executed by ios_uikit_leaf_s_sheet.aln
          (not (s/contains m "presentationControllerDidAttemptToDismiss"))
@@ -230,7 +243,9 @@
 
   ;; Focus actions, projection payloads and refusal paths. The write log runs before the raw payload checks.
   (def uikit-write-mutants () -> (list (vec str))
-    (list (vec "dismiss depth cap" "354" "(>= slot count) (> count 8)" "(>= slot count) (> count 9)")
+    (list (vec "start with retired generation" "358" "(and (!= op 3) (= g 0))" "(= op 0)")
+          (vec "aliased slot reloads generation" "359" "(if (= op 3) 0 g)" "(if (= op 3) 0 (ptr-load-u16 h 1))")
+          (vec "dismiss depth cap" "354" "(>= slot count) (> count 8)" "(>= slot count) (> count 9)")
           (vec "dismiss stale slot" "355" "(>= slot count) (> count 8)" "(> slot count) (> count 8)")
           (vec "dismiss reused slot" "356" "(= (ptr-load-u32 ids slot) (shr tag 4))" "(= slot slot)")
           (vec "dismiss screen high bit" "357" "(shr tag 4)" "(bit-and (shr tag 4) 2147483647)")

@@ -90,7 +90,7 @@ static UIView *addPresChrome(AMUIKitViewController *vc, UIView *overlay, AMUIKit
   L[0] = overlay.bounds.size.width;
   L[1] = overlay.bounds.size.height;
   int64_t masks = am_uikit_s_pres_layout(kind, L);
-  NSInteger tag = ((int64_t)e->screen_id << 4) | (i + 1U);
+  NSInteger tag = am_ios_s_modal_tag(vc->_presIds, i + 1U);
   if (n) {
     overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:L[4]];
     UIButton *backdrop = dismissControl(vc, tag, @"");
@@ -123,7 +123,7 @@ static UIView *addPresChrome(AMUIKitViewController *vc, UIView *overlay, AMUIKit
 static void pushOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPresentation *e, uint32_t i, uint8_t r) {
   BOOL nav = (r & 3) == 1;
   BOOL animate = (r & 4) && (nav || !UIAccessibilityIsReduceMotionEnabled());
-  UIView *under = nav ? (asView(vc.modalViews.lastObject) ?: vc.rootNodeView) : nil;
+  UIView *under = nav ? (vc.topPresentationOverlay ?: vc.rootNodeView) : nil;
   UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
   overlay.autoresizingMask = AMFlexible;
   double L[12] = {0};
@@ -155,19 +155,16 @@ static void pushOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPr
 }
 
 /* Native sheet dismissal has its own delegate: a host subclass overriding
- * presentationControllerDidAttemptToDismiss: never intercepts it. It sends the epoch and depth of its presentation. */
+ * presentationControllerDidAttemptToDismiss: never intercepts it. It binds its sheet, instance, epoch and depth. */
 @interface AMUIKitSheetDelegate : NSObject <UISheetPresentationControllerDelegate> {
 @package
   __weak AMUIKitViewController *_host;
-  uint64_t _token; /* view epoch << 32 | stack depth */
+  uint64_t _token, _inst; /* view epoch << 32 | stack depth; runtime instance */
 }
 @end
 @implementation AMUIKitSheetDelegate
 - (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc {
-  (void)pc;
-  AMUIKitViewController *vc = _host;
-  (void)am_ios_host_send_dismiss_modal(vc.alienHost, (uint32_t)(_token >> 32), (uint32_t)_token, 0); /* NULL: error */
-  [vc dispatchCommittedEffects];
+  [_host dismissSheet:pc.presentedViewController instance:_inst epoch:(uint32_t)(_token >> 32) depth:(uint32_t)_token];
 }
 @end
 static void bindSheetDismissal(UIPresentationController *sp, AMUIKitViewController *vc, uint32_t ep, uint32_t i) {
@@ -175,6 +172,7 @@ static void bindSheetDismissal(UIPresentationController *sp, AMUIKitViewControll
   AMUIKitSheetDelegate *d = [AMUIKitSheetDelegate new];
   d->_host = vc;
   d->_token = ((uint64_t)ep << 32) | i;
+  d->_inst = vc.activeInstanceId;
   if (sp) objc_setAssociatedObject(sp, &key, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC); /* sp.delegate is weak */
   sp.delegate = d;
 }
@@ -219,7 +217,7 @@ static BOOL presentNativeSheet(AMUIKitViewController *vc, AMUIKitNode *n, uint32
 static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth, uint32_t ep) {
   AMUIKitViewController *vc = VC(c);
   BOOL anim = hostAllowsMotion(vc);
-  UIView *top = asView(vc.modalViews.lastObject);
+  UIView *top = vc.topPresentationOverlay;
   uint8_t route[AM_IOS_MAX_PRESENT_DEPTH];
   int64_t f = (anim ? 1 : 0) | (vc.uiProfile == AM_PROFILE_UI_V1 && vc.viewIfLoaded.window ? 2 : 0) |
               (vc.presentedSheets.count ? 4 : 0); /* 1 animate, 2 native sheets eligible, 4 native sheets shown */
@@ -246,6 +244,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth, uint3
     if (!n || r == 0)
       return AM_ERR_INVALID;
     vc->_presIds[i] = es[i].screen_id;
+    vc->_presEpochs[i] = ep; /* kept entries keep theirs */
     if (r != 2 || !presentNativeSheet(vc, n, i, ep))
       pushOverlay(vc, n, &es[i], i, route[i]);
   }
@@ -324,8 +323,7 @@ static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw
     NSDictionary<NSAttributedStringKey, id> *attrs = measureAttrsFor(vc, fid, fw, fs);
     CGRect r = [x boundingRectWithSize:CGSizeMake(MAX(1, pt(mw)), CGFLOAT_MAX)
                                options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
-                            attributes:attrs
-                               context:nil];
+                            attributes:attrs context:nil];
     /* Typed Alien-S: maxLines clamp + ceil + saturating Q4, packed as (u32 w << 32) | u32 h. */
     packed = (uint64_t)am_uikit_s_measure_pack(r.size.width, r.size.height,
                                                ((UIFont *)attrs[NSFontAttributeName]).lineHeight, ml, mw);

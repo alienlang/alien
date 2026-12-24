@@ -1,11 +1,13 @@
 /* AMUIKitHostAnim.h -- 120 Hz CADisplayLink physics, AMBS streaming, AmVarList & gesture primitives.
  * Internal implementation fragment included only by AMUIKitHost.m. */
 
-- (void)animSlot:(AmAnimHandle)h op:(int64_t)op {
-  (void)am_uikit_s_anim_slot((uint16_t *)(void *)_animSlotHandles, _animSt, (const uint16_t *)(const void *)&h, op);
+/* Only a leaf-admitted start may index hero arrays or start the clock. */
+static BOOL recordSlot(AMUIKitViewController *vc, AmAnimHandle h, int64_t op) {
+  return am_uikit_s_anim_slot((uint16_t *)(void *)vc->_animSlotHandles, vc->_animSt,
+                              (const uint16_t *)(const void *)&h, op) == 1;
 }
 - (void)ensureAnimDisplayLink {
-  if (_animDisplayLink != nil) return;
+  if (_animDisplayLink) return;
   AMUIKitCallbackProxy *proxy = [AMUIKitCallbackProxy new];
   proxy.controller = self;
   CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onTick:)];
@@ -67,37 +69,25 @@
   if (am_anim_active_count(&_animEngine) == 0U)
     [self stopAnimDisplayLink];
 }
-- (AmAnimHandle)startSpringForNodeId:(uint32_t)nodeId
-                            propKind:(uint8_t)propKind
-                         valueFormat:(uint8_t)valueFormat
-                                from:(double)pos
-                            velocity:(double)vel
-                                  to:(double)target
-                           stiffness:(double)stiffness
-                             damping:(double)damping {
+- (AmAnimHandle)startSpringForNodeId:(uint32_t)nodeId propKind:(uint8_t)propKind valueFormat:(uint8_t)valueFormat
+                                from:(double)pos velocity:(double)vel to:(double)target
+                           stiffness:(double)stiffness damping:(double)damping {
   assertMain(@"Alien physics animation");
   if (valueFormat != AM_ANIM_FMT_Q4 && valueFormat != AM_ANIM_FMT_Q8)
     return AM_ANIM_INVALID_HANDLE;
   if (_animEngine.next_gen == 0U) am_anim_init(&_animEngine);
   AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};
   AmAnimHandle h = am_anim_spring_start(&_animEngine, nodeId, propKind, valueFormat, pos, vel, target, cfg);
-  if (am_anim_handle_valid(h)) {
-    [self animSlot:h op:1];
-    [self ensureAnimDisplayLink];
-  }
+  if (recordSlot(self, h, 1)) [self ensureAnimDisplayLink];
   return h;
 }
-- (AmAnimHandle)startHeroForNodeId:(uint32_t)nodeId
-                              from:(AmHeroRect)fromRect
-                                to:(AmHeroRect)toRect
-                         stiffness:(double)stiffness
-                           damping:(double)damping {
+- (AmAnimHandle)startHeroForNodeId:(uint32_t)nodeId from:(AmHeroRect)fromRect to:(AmHeroRect)toRect
+                         stiffness:(double)stiffness damping:(double)damping {
   assertMain(@"Alien physics animation");
   if (_animEngine.next_gen == 0U) am_anim_init(&_animEngine);
   AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_HERO_POS_EPS, AM_ANIM_HERO_VEL_EPS};
   AmAnimHandle h = am_anim_hero_start(&_animEngine, nodeId, fromRect, toRect, 0.0, 0.0, 1.0, cfg);
-  if (am_anim_handle_valid(h)) {
-    [self animSlot:h op:2];
+  if (recordSlot(self, h, 2)) {
     _animHeroFrom[h.slot] = fromRect;
     _animHeroTo[h.slot] = toRect;
     [self ensureAnimDisplayLink];
@@ -111,7 +101,7 @@
 - (void)cancelPhysicsAnimation:(AmAnimHandle)handle {
   assertMain(@"Alien physics animation");
   if (am_anim_cancel(&_animEngine, handle)) /* Typed Alien-S: slot < 64 -> {0xFFFF, 0}, hero bit cleared */
-    [self animSlot:handle op:3];
+    (void)recordSlot(self, handle, 3);
   if (am_anim_active_count(&_animEngine) == 0U)
     [self stopAnimDisplayLink];
 }
@@ -128,11 +118,9 @@
   assertMain(@"Alien varlistInit");
   return am_ios_host_varlist_init(_alienHost, count, defaultHeightQ4);
 }
-- (int)varlistSetHeightAtIndex:(uint32_t)idx heightQ4:(int32_t)heightQ4
-                   anchorIndex:(uint32_t)anchorIdx scrollYQ4:(int64_t)oldScrollQ4
-                   viewportHQ4:(int64_t)viewportHQ4
-                      outDelta:(int64_t *)outDelta
-                   outScrollQ4:(int64_t *)outScrollQ4 {
+- (int)varlistSetHeightAtIndex:(uint32_t)idx heightQ4:(int32_t)heightQ4 anchorIndex:(uint32_t)anchorIdx
+                     scrollYQ4:(int64_t)oldScrollQ4 viewportHQ4:(int64_t)viewportHQ4
+                      outDelta:(int64_t *)outDelta outScrollQ4:(int64_t *)outScrollQ4 {
   assertMain(@"Alien varlistSetHeight");
   return am_ios_host_varlist_set_height_anchored(_alienHost, idx, heightQ4, anchorIdx, oldScrollQ4, viewportHQ4,
                                                  outDelta, outScrollQ4);
@@ -151,9 +139,8 @@
   return am_prim_pull_step(state, ev, dragQ4);
 }
 - (AmPrimGesture)sheetStepState:(AmPrimGesture)state event:(AmPrimEvent)ev yQ4:(int64_t)yQ4
-                     velocityQ4:(int64_t)velQ4 viewportHQ4:(int64_t)vpHQ4
-                     keyboardQ4:(int64_t)kbQ4 peekQ4:(int64_t)peekQ4
-                          topQ4:(int64_t)topQ4 dismiss:(BOOL)dismiss {
+                     velocityQ4:(int64_t)velQ4 viewportHQ4:(int64_t)vpHQ4 keyboardQ4:(int64_t)kbQ4
+                         peekQ4:(int64_t)peekQ4 topQ4:(int64_t)topQ4 dismiss:(BOOL)dismiss {
   return am_prim_sheet_step(state, ev, yQ4, velQ4, vpHQ4, kbQ4, peekQ4, topQ4, dismiss ? true : false);
 }
 - (AmPrimGesture)swipeStepState:(AmPrimGesture)state event:(AmPrimEvent)ev travelQ4:(int64_t)travelQ4
