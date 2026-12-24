@@ -17,7 +17,8 @@ extern "C" {
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_slot_op(uint8_t *slots_base, int64_t slots_len, int64_t stride_op, int64_t handle, int64_t tid, int64_t *out_idx);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_cstr_eq(const uint8_t *a, const uint8_t *b, int64_t max_len);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_aot_op(uint8_t *table_base, int64_t table_len, const uint8_t *name, int64_t vtable_addr, int64_t is_reg);
-AM_JNI_LEAF_HIDDEN int64_t am_jni_s_tape_op(uint8_t *staged_base, int64_t staged_len, const uint8_t *amev_base, int64_t amev_len, int64_t op, int64_t token);
+AM_JNI_LEAF_HIDDEN int64_t am_jni_s_tape_op(uint8_t *staged_base, int64_t staged_len, const uint8_t *amev_base,
+                                            int64_t amev_len, int64_t op, int64_t tape_id);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_check_len(int64_t mode, int64_t a, int64_t b, int64_t c);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_check_args(int64_t mode, int64_t a, int64_t b, int64_t c, int64_t d);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_pack_staged_meta(uint8_t *meta_base, int64_t meta_len, const uint8_t *env_buf_base, int64_t env_buf_len, int64_t rc, int64_t epochs);
