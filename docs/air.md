@@ -684,7 +684,7 @@ The register allocator and frame builder implement R1-R4; the front end never th
   written since `sub rsp` allocated them, by any load, `pop` or `lock xadd`/`xchg`/`cmpxchg` and on any
   path, load through a SIB or unknown-offset frame address, or load its caller's frame above the return
   address outside its verified Tier-2 incoming stack-argument window (R4). The only exception is the
-  integer-lane load of [`xa-be-x64-emit-v-extract-mem`](../src/be/x64/xa_be_x64_isel_b.aln#L2513), whose
+  integer-lane load of [`xa-be-x64-emit-v-extract-mem`](../src/be/x64/xa_be_x64_isel_b.aln#L2489), whose
   8-byte load of a high lane runs past the end of the staged 16-byte vector: its next instruction must be a
   `shl` that discards every such byte, and an ALU instruction must rewrite the flags (whose `CF`, and the
   `OF` a multi-bit shift leaves undefined, may hold such a bit) before anything reads them or control leaves
@@ -1886,12 +1886,12 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
   its failing branch, so the dead fast path is pruned before the AIR-L verifier and the ACR pass, which
   verifies AIR-L, would see its out-of-bounds constant-offset loads.
 
-- **Portable O(1) `case` dispatch** ([`xa-air-l-emit-case-plan`](../src/air/xa_air_lower_plan.aln#L2769)):
+- **Portable O(1) `case` dispatch** ([`xa-air-l-emit-case-plan`](../src/air/xa_air_lower_plan.aln#L2773)):
   lowering tag-partitions the scrutinee into (1) multiplicative perfect-hash symbol dispatch (name length
   plus 0-3 sampled ASCII bytes, clamped offsets for mixed-length sets, a power-of-two table of up to 256
   slots lowered to a dense `switch` with an exact `h.eq` slot check; symbols outside the hash fall through
   to a short chain), (2) unboxed fixnum dispatch through dense `switch` jump tables or `O(log n)` balanced
-  binary search trees ([`xa-air-l-case-fx-emit-bst`](../src/air/xa_air_lower_plan.aln#L2652)), and (3) a
+  binary search trees ([`xa-air-l-case-fx-emit-bst`](../src/air/xa_air_lower_plan.aln#L2656)), and (3) a
   linear fallback chain for the remaining keys. On x86-64, a `switch` index proven masked into `[0, span)`
   by a preceding `l.and` that clears the sign bit skips the jump-table bounds check. The symbol partition is
   chosen by an `h.is (kind symbol)` test, so a constant scrutinee (an inlined `nil`, say) folds it and no

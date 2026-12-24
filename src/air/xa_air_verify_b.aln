@@ -2118,3 +2118,469 @@
          (cin-m (xa-air-v-consume-df-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx rstack-m
                   (xa-sb-put 0 (map) (map)) valtbl ordered-vars)))
     (xa-air-v-consume-emit-blks blocks 0 nb rpo-num rstack-m cin-m valtbl blkidx uses-m fn-name errs)))
+
+;;; ============================================================================
+;;; Section 6: Fast Dense CFG/RPO, Use-Count & Batch R2J
+;;; ============================================================================
+
+;; Prepend `b` onto `pv[s]` for each successor `s` in `succs`.
+(def- xa-air-pri-add-preds ((b i64) succs (pv !vec)) -> !vec
+  (if (null succs)
+    pv
+    (let ((s (car succs))) (xa-air-pri-add-preds b (cdr succs) (vec-set pv s (cons b (vec-ref pv s)))))))
+
+;; Slow-path successor list traversal for switch/handler blocks (`sv[b] == -1`) inside packed RPO DFS.
+(def- xa-air-pri-rpo-slow ((b i64) edges parents (sv !i64-vec) post ctx)
+  (if (null edges)
+    (xa-air-pri-rpo-go 0 -1 parents sv (cons b post) ctx)
+    (let* ((s (car edges)) (more (cdr edges)) (cs (i64-vec-ref sv s)))
+      (cond
+        ((or (fx>= cs 4294967296) (fx= cs -2))
+         (xa-air-pri-rpo-slow b more parents sv post ctx))
+        ((fx= cs 0)
+         (xa-air-pri-rpo-slow b more parents (i64-vec-set sv s 4294967296) (cons s post) ctx))
+        ((fx> cs 0)
+         (xa-air-pri-rpo-go s cs (cons (if (null more) b (cons b more)) parents)
+           (i64-vec-set sv s (fxor cs 4294967296)) post ctx))
+        (t
+         (let* (((sv1 !i64-vec) (i64-vec-set sv s -2))
+                (ss (xa-air-opt-pri-blk-succs (vec-ref (car ctx) s) (cadr ctx) (car (cddr ctx)))))
+           (if (null ss)
+             (xa-air-pri-rpo-slow b more parents sv1 (cons s post) ctx)
+             (xa-air-pri-rpo-slow s ss (cons (if (null more) b (cons b more)) parents) sv1 post ctx))))))))
+
+;; Single self-tail-recursive 6-register-arg packed RPO DFS (`code < 0`: pop parent frame; `code > 0`: step packed succs).
+;; Zero stack spills and zero inter-function `!i64-vec` guard re-checks on every jump/br block visit.
+(def- xa-air-pri-rpo-go ((b i64) (code i64) parents (sv !i64-vec) post ctx)
+  (if (fx< code 0)
+    (if (null parents)
+      post
+      (let ((frame (car parents)) (rp (cdr parents)))
+        (cond
+          ((pairp frame)
+           (xa-air-pri-rpo-slow (car frame) (cdr frame) rp sv post ctx))
+          ((fx< frame 65536)
+           (xa-air-pri-rpo-go 0 -1 rp sv (cons frame post) ctx))
+          (t
+           (let* ((pb (fxand frame 65535))
+                  (s2 (fx- (fxshr frame 16) 1))
+                  (cs (i64-vec-ref sv s2)))
+             (cond
+               ((or (fx>= cs 4294967296) (fx= cs -2))
+                (xa-air-pri-rpo-go 0 -1 rp sv (cons pb post) ctx))
+               ((fx= cs 0)
+                (xa-air-pri-rpo-go 0 -1 rp (i64-vec-set sv s2 4294967296) (cons pb (cons s2 post)) ctx))
+               ((fx> cs 0)
+                (xa-air-pri-rpo-go s2 cs (cons pb rp) (i64-vec-set sv s2 (fxor cs 4294967296)) post ctx))
+               (t
+                (let* (((sv1 !i64-vec) (i64-vec-set sv s2 -2))
+                       (ss (xa-air-opt-pri-blk-succs (vec-ref (car ctx) s2) (cadr ctx) (car (cddr ctx)))))
+                  (if (null ss)
+                    (xa-air-pri-rpo-go 0 -1 rp sv1 (cons pb (cons s2 post)) ctx)
+                    (xa-air-pri-rpo-slow s2 ss (cons pb rp) sv1 post ctx))))))))))
+    (let* ((s1 (fx- (fxand code 65535) 1))
+           (hi (fxshr code 16))
+           (cs (i64-vec-ref sv s1)))
+      (cond
+        ((or (fx>= cs 4294967296) (fx= cs -2))
+         (if (fx= hi 0)
+           (xa-air-pri-rpo-go 0 -1 parents sv (cons b post) ctx)
+           (xa-air-pri-rpo-go b hi parents sv post ctx)))
+        ((fx= cs 0)
+         (let (((sv1 !i64-vec) (i64-vec-set sv s1 4294967296)))
+           (if (fx= hi 0)
+             (xa-air-pri-rpo-go 0 -1 parents sv1 (cons b (cons s1 post)) ctx)
+             (xa-air-pri-rpo-go b hi parents sv1 (cons s1 post) ctx))))
+        ((fx> cs 0)
+         (let ((pnext (if (fx= hi 0) (cons b parents) (cons (fxor (fxshl hi 16) b) parents))))
+           (xa-air-pri-rpo-go s1 cs pnext (i64-vec-set sv s1 (fxor cs 4294967296)) post ctx)))
+        (t
+         (let* (((sv1 !i64-vec) (i64-vec-set sv s1 -2))
+                (ss (xa-air-opt-pri-blk-succs (vec-ref (car ctx) s1) (cadr ctx) (car (cddr ctx)))))
+           (if (null ss)
+             (if (fx= hi 0)
+               (xa-air-pri-rpo-go 0 -1 parents sv1 (cons b (cons s1 post)) ctx)
+               (xa-air-pri-rpo-go b hi parents sv1 (cons s1 post) ctx))
+             (let ((pnext (if (fx= hi 0) (cons b parents) (cons (fxor (fxshl hi 16) b) parents))))
+               (xa-air-pri-rpo-slow s1 ss pnext sv1 post ctx)))))))))
+
+;; Mark slot `b` slow (`-1`) and set the trailing `has-slow` sentinel slot `sv[len-1]=1` in one helper.
+(def- xa-air-pri-sv-slow ((sv !i64-vec) (b i64)) -> !i64-vec
+  (let ((last (fx- (i64-vec-len sv) 1))) (i64-vec-set (i64-vec-set sv b -1) last 1)))
+
+;; Start packed RPO DFS from entry block 0 using in-place packed successor/`seen` table `sv` (`sv[nb]` = `has-slow`).
+(def- xa-air-pri-rpo-start ((blocks vec) blkidx has-hnd (sv !i64-vec))
+  (if (fx<= (vec-len blocks) 0)
+    nil
+    (let ((c0 (i64-vec-ref sv 0)))
+      (cond
+        ((fx= c0 0) '(0))
+        ((fx> c0 0)
+         (let ((ctx (if (fx= (i64-vec-ref sv (fx- (i64-vec-len sv) 1)) 0) nil (list blocks blkidx has-hnd))))
+           (xa-air-pri-rpo-go 0 c0 nil (i64-vec-set sv 0 (fxor c0 4294967296)) nil ctx)))
+        (t
+         (let* (((sv1 !i64-vec) (i64-vec-set sv 0 -2))
+                (s0 (xa-air-opt-pri-blk-succs (vec-ref blocks 0) blkidx has-hnd)))
+           (if (null s0) '(0) (xa-air-pri-rpo-slow 0 s0 nil sv1 nil (list blocks blkidx has-hnd)))))))))
+
+;; General fallback step for `xa-air-pri-build-rpo` when block `b` is not a plain jump/br/ret/trap/tailcall/unreachable.
+(def- xa-air-pri-build-slow ((blocks vec) (b i64) blkidx has-hnd (sv !i64-vec) (pv !vec))
+  (let ((succs (xa-air-opt-pri-blk-succs (vec-ref blocks b) blkidx has-hnd)))
+    (cond
+      ((null succs) (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd sv pv))
+      ((null (cdr succs))
+       (let ((s0 (car succs)))
+         (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd (i64-vec-set sv b (fx+ s0 1))
+           (vec-set pv s0 (cons b (vec-ref pv s0))))))
+      ((null (cdr (cdr succs)))
+       (let* ((s0 (car succs)) (s1 (car (cdr succs)))
+              ((pv1 !vec) (vec-set pv s0 (cons b (vec-ref pv s0)))))
+         (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd
+           (i64-vec-set sv b (fxor (fxshl (fx+ s1 1) 16) (fx+ s0 1)))
+           (vec-set pv1 s1 (cons b (vec-ref pv1 s1))))))
+      (t
+       (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd (xa-air-pri-sv-slow sv b)
+         (xa-air-pri-add-preds b succs pv))))))
+
+;; Fused dense predecessor `!vec` (`pv`) + packed `!i64-vec` successor/RPO builder returning `(cons pv rpo)`.
+(def xa-air-pri-build-rpo ((blocks vec) (b i64) blkidx has-hnd (sv !i64-vec) (pv !vec))
+  (if (fx< b 0)
+    (cons pv (xa-air-pri-rpo-start blocks blkidx has-hnd sv))
+    (let* ((blk (vec-ref blocks b)) (term (vec-ref blk 5))
+           (op (if (and (not has-hnd) (not (null term))) (vec-ref term 1) nil))
+           (ol (if (stringp op) (len op) 0))
+           (c0 (if (fx> ol 0) (byte op 0) 0)))
+      (case c0
+        (106
+         (if (and (fx= ol 4) (equal op "jump"))
+           (let ((as (vec-ref term 2)))
+             (if (and (pairp as) (null (cdr as)) (pairp (car as)) (eq (car (car as)) 'blk-ref))
+               (let ((b1 (get blkidx (cadr (car as)))))
+                 (if (null b1)
+                   (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd sv pv)
+                   (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd (i64-vec-set sv b (fx+ b1 1))
+                     (vec-set pv b1 (cons b (vec-ref pv b1))))))
+               (xa-air-pri-build-slow blocks b blkidx has-hnd sv pv)))
+           (xa-air-pri-build-slow blocks b blkidx has-hnd sv pv)))
+        (98
+         (if (and (fx= ol 2) (fx= (byte op 1) 114))
+           (let* ((as (vec-ref term 2)) (a1 (if (pairp as) (cdr as) nil)) (a2 (if (pairp a1) (cdr a1) nil)))
+             (if (and (pairp a2) (null (cdr a2)) (pairp (car a1)) (eq (car (car a1)) 'blk-ref)
+                      (pairp (car a2)) (eq (car (car a2)) 'blk-ref))
+               (let ((b1 (get blkidx (cadr (car a1)))) (b2 (get blkidx (cadr (car a2)))))
+                 (cond
+                   ((null b1)
+                    (if (null b2)
+                      (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd sv pv)
+                      (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd (i64-vec-set sv b (fx+ b2 1))
+                        (vec-set pv b2 (cons b (vec-ref pv b2))))))
+                   ((or (null b2) (fx= b1 b2))
+                    (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd (i64-vec-set sv b (fx+ b1 1))
+                      (vec-set pv b1 (cons b (vec-ref pv b1)))))
+                   (t
+                    (let (((pv1 !vec) (vec-set pv b1 (cons b (vec-ref pv b1)))))
+                      (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd
+                        (i64-vec-set sv b (fxor (fxshl (fx+ b2 1) 16) (fx+ b1 1)))
+                        (vec-set pv1 b2 (cons b (vec-ref pv1 b2))))))))
+               (xa-air-pri-build-slow blocks b blkidx has-hnd sv pv)))
+           (xa-air-pri-build-slow blocks b blkidx has-hnd sv pv)))
+        (114
+         (if (and (fx= ol 3) (fx= (byte op 1) 101) (fx= (byte op 2) 116))
+           (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd sv pv)
+           (xa-air-pri-build-slow blocks b blkidx has-hnd sv pv)))
+        (116
+         (if (or (and (fx= ol 4) (equal op "trap")) (and (fx>= ol 8) (string-eq-at op 0 "tailcall")))
+           (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd sv pv)
+           (xa-air-pri-build-slow blocks b blkidx has-hnd sv pv)))
+        (117
+         (if (and (fx= ol 11) (equal op "unreachable"))
+           (xa-air-pri-build-rpo blocks (fx- b 1) blkidx has-hnd sv pv)
+           (xa-air-pri-build-slow blocks b blkidx has-hnd sv pv)))
+        (else (xa-air-pri-build-slow blocks b blkidx has-hnd sv pv))))))
+
+;; Fast O(nb) pre-check: true when at least one block terminates in a plain attribute-free `jump` to a distinct non-entry block.
+(def- xa-air-r2j-any-jump-p ((blocks vec) (b i64) (nb i64) blkidx) -> bool
+  (if (fx>= b nb)
+    nil
+    (let* ((tm (vec-ref (vec-ref blocks b) 5))
+           (op (if (null tm) nil (vec-ref tm 1))))
+      (if (and (not (null tm)) (null (vec-ref tm 4))
+               (if (stringp op) (and (fx= (len op) 4) (fx= (byte op 0) 106) (equal op "jump")) (eq op 'jump)))
+        (let* ((tas (vec-ref tm 2))
+               (bref (if (and (pairp tas) (null (cdr tas)) (pairp (car tas)) (eq (car (car tas)) 'blk-ref)) (car tas) nil))
+               (tid (if (null bref) nil (get blkidx (str (cadr bref))))))
+          (if (and (not (null tid)) (not (fx= tid 0)) (not (fx= tid b)))
+            t
+            (xa-air-r2j-any-jump-p blocks (fx+ b 1) nb blkidx)))
+        (xa-air-r2j-any-jump-p blocks (fx+ b 1) nb blkidx)))))
+
+;; True when none of block parameter specs `tps` appear in fact-reference set `frefs` (zero-alloc).
+(def- xa-air-r2j-params-no-frefs-p (tps frefs) -> bool
+  (cond
+    ((null tps) t)
+    ((has frefs (xa-air-v-param-name (car tps))) nil)
+    (t (xa-air-r2j-params-no-frefs-p (cdr tps) frefs))))
+
+;; Bind `tps` -> `args` in place into `!map` `sm`.
+(def- xa-air-r2j-bind-u (ps args (sm !map)) -> !map
+  (if (or (null ps) (null args))
+    sm
+    (xa-air-r2j-bind-u (cdr ps) (cdr args) (put sm (xa-air-v-param-name (car ps)) (car args)))))
+
+;; Copy immutable block vector `src[i..n)` into mutable `!vec` `dst`.
+(def- xa-air-r2j-copy-blks ((src vec) (i i64) (n i64) (dst !vec)) -> !vec
+  (if (fx>= i n)
+    dst
+    (xa-air-r2j-copy-blks src (fx+ i 1) n (vec-set dst i (vec-ref src i)))))
+
+;; Fill mutable `!i64-vec` `ilens[i..n)` with each block's initial instruction count.
+(def- xa-air-r2j-init-lens ((src vec) (i i64) (n i64) (ilens !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    ilens
+    (xa-air-r2j-init-lens src (fx+ i 1) n (i64-vec-set ilens i (vec-len (vec-ref (vec-ref src i) 4))))))
+
+;; Find the first non-empty instruction vector in reversed chunk list `ch` (tail of list).
+(def- xa-air-r2j-first-chunk (ch)
+  (cond
+    ((null ch) (vec))
+    ((null (cdr ch)) (car ch))
+    (t (xa-air-r2j-first-chunk (cdr ch)))))
+
+;; Copy `src[i..n)` into mutable `!vec` `dst` starting at `off`.
+(def- xa-air-r2j-copy-insts ((src vec) (i i64) (n i64) (dst !vec) (off i64)) -> !vec
+  (if (fx>= i n)
+    dst
+    (xa-air-r2j-copy-insts src (fx+ i 1) n (vec-set dst off (vec-ref src i)) (fx+ off 1))))
+
+;; Flatten forward-ordered chunk list `ch` into mutable `!vec` `dst` starting at `off`.
+(def- xa-air-r2j-flatten-chunks (ch (dst !vec) (off i64)) -> !vec
+  (if (null ch)
+    dst
+    (let* (((v vec) (car ch)) (nv (vec-len v)))
+      (xa-air-r2j-flatten-chunks (cdr ch) (xa-air-r2j-copy-insts v 0 nv dst off) (fx+ off nv)))))
+
+;; Fallback chunk flattener accumulating instructions into a reversed list when merged count exceeds `xa-dense-mut-cap`.
+(def- xa-air-r2j-flatten-chunks-l (ch acc)
+  (if (null ch)
+    acc
+    (let* (((v vec) (car ch)) (nv (vec-len v)))
+      (xa-air-r2j-flatten-chunks-l (cdr ch) (xa-air-l-small-vec-push v 0 nv acc)))))
+
+;; Compact surviving blocks in `cur-blks[i..nb)` into `!vec` `out` with sequential IDs, flattening merged chunks once.
+(def- xa-air-r2j-compact ((cur-blks vec) (chunks vec) (ilens i64-vec) (i i64) (nb i64) (nid i64) (out !vec)) -> !vec
+  (if (fx>= i nb)
+    out
+    (let ((blk (vec-ref cur-blks i)))
+      (if (null blk)
+        (xa-air-r2j-compact cur-blks chunks ilens (fx+ i 1) nb nid out)
+        (let* ((ch (vec-ref chunks i))
+               (iv (cond
+                     ((null ch) (vec-ref blk 4))
+                     ((null (cdr ch)) (car ch))
+                     (t (let ((tot (i64-vec-ref ilens i)))
+                          (if (xa-dense-alloc-ok-p tot)
+                            (xa-air-r2j-flatten-chunks (reverse ch) (vec-make tot nil) 0)
+                            (xa-air-list-to-vec (reverse (xa-air-r2j-flatten-chunks-l (reverse ch) nil))))))))
+               (nblk (if (and (null ch) (fx= (vec-ref blk 1) nid))
+                       blk
+                       (xa-air-mk-blk nid (vec-ref blk 2) (vec-ref blk 3) iv (vec-ref blk 5) (vec-ref blk 6)))))
+          (xa-air-r2j-compact cur-blks chunks ilens (fx+ i 1) nb (fx+ nid 1) (vec-set out nid nblk)))))))
+
+;; Memoize resolved root `root` into linear `!map` `out` for every variable name in `path`.
+(def- xa-air-r2j-memo-path (path root (out !map)) -> !map
+  (if (null path) out (xa-air-r2j-memo-path (cdr path) root (put out (car path) root))))
+
+;; Walk `(var v)` chain through `sm` using 3-color sentinel `'__vis__` in linear `!map` `out`; strictly O(|sm|) worst case,
+;; flagging `'__cycle__` in `out` immediately upon hitting any cycle or depth overflow.
+(def- xa-air-r2j-resolve-walk (op sm path (fuel i64) (out !map)) -> !map
+  (cond
+    ((fx<= fuel 0) (put out '__cycle__ t))
+    ((or (not (pairp op)) (not (eq (car op) 'var))) (xa-air-r2j-memo-path path op out))
+    (t
+     (let* ((vn (cadr op)) (mhit (get out vn)))
+       (cond
+         ((eq mhit '__vis__) (put out '__cycle__ t))
+         ((not (null mhit)) (xa-air-r2j-memo-path path mhit out))
+         (t
+          (let ((hit (get sm vn)))
+            (if (null hit)
+              (xa-air-r2j-memo-path path op out)
+              (xa-air-r2j-resolve-walk hit sm (cons vn path) (fx- fuel 1) (put out vn '__vis__))))))))))
+
+;; Resolve every key in `ks` through `sm` into linear `!map` `out`, halting immediately if `'__cycle__` is flagged.
+(def- xa-air-r2j-resolve-keys (ks sm (lim i64) (out !map)) -> !map
+  (if (or (null ks) (has out '__cycle__))
+    out
+    (let ((k (car ks)))
+      (xa-air-r2j-resolve-keys (cdr ks) sm lim
+        (if (has out k) out (xa-air-r2j-resolve-walk (get sm k) sm (list k) lim (put out k '__vis__)))))))
+
+;; Transitively resolve every entry in frozen substitution map `sm` in strict O(|sm|) time via 3-color path compression;
+;; returns `nil` when `sm` contains any cycle so batch R2J replays safely through `xa-air-r2j-loop-slow`.
+(def xa-air-r2j-resolve-all (sm (lim i64))
+  (let ((out (xa-air-r2j-resolve-keys (map-fold (lambda (a k _v) (cons k a)) nil sm) sm lim (map))))
+    (if (has out '__cycle__) nil out)))
+
+;; Collect `tps` param names into linear `!map` `pm`, returning `nil` if any name collides with `seen` (prior LHS/RHS vars) or duplicates in `pm`.
+(def- xa-air-r2j-tps-check (tps seen (pm !map))
+  (if (null tps)
+    pm
+    (let ((nm (str (car (car tps)))))
+      (if (or (has seen nm) (has pm nm))
+        nil
+        (xa-air-r2j-tps-check (cdr tps) seen (put pm nm t))))))
+
+;; True when any edge arg in `eargs` is `(var v)` matching `pm`, or a non-scalar container tag (`blk-ref`/`sw-arm`/`imm-fact`).
+(def- xa-air-r2j-eargs-hit-p (eargs pm) -> bool
+  (if (null eargs)
+    nil
+    (let* ((a (car eargs)) (tag (if (pairp a) (car a) nil)))
+      (if (or (and (eq tag 'var) (has pm (cadr a)))
+              (eq tag 'blk-ref) (eq tag 'sw-arm) (eq tag 'imm-fact))
+        t
+        (xa-air-r2j-eargs-hit-p (cdr eargs) pm)))))
+
+;; Record every param name from `tps` and every `(var v)` from `eargs` into persistent `seen` map in O(|tps|).
+(def- xa-air-r2j-seen-add (tps eargs seen)
+  (if (null tps)
+    seen
+    (let* ((s1 (put seen (str (car (car tps))) t))
+           (a (car eargs))
+           (s2 (if (and (pairp a) (eq (car a) 'var)) (put s1 (cadr a) t) s1)))
+      (xa-air-r2j-seen-add (cdr tps) (cdr eargs) s2))))
+
+;; True when any block parameter in `tps` carries relational facts (removing `tps` can drop entries from `frefs`).
+(def- xa-air-r2j-tps-has-facts-p (tps) -> bool
+  (if (null tps)
+    nil
+    (let ((t2 (cddr (car tps))))
+      (if (and (pairp t2) (pairp (car t2))) t (xa-air-r2j-tps-has-facts-p (cdr tps))))))
+
+;; Finalize a non-empty batch of R2J merges into a rebuilt AIR function, or return `nil` if `sm` contains a cycle.
+(def- xa-air-r2j-finalize (fn (nb i64) (merged i64) (cur-blks vec) (chunks vec) (ilens i64-vec) sm)
+  (let* ((sm-n (map-len sm))
+         (rsm (if (fx= sm-n 0) nil (xa-air-r2j-resolve-all sm sm-n))))
+    (if (and (fx> sm-n 0) (null rsm))
+      nil
+      (let* ((blks1 (xa-air-r2j-compact cur-blks chunks ilens 0 nb 0 (vec-make (fx- nb merged) nil)))
+             (blks2 (if (fx= sm-n 0) blks1 (xa-air-opt-apply-subst-blks blks1 0 (vec-len blks1) rsm nil))))
+        (xa-air-opt-rebuild-fn fn blks2)))))
+
+;; Single-pass batch worker for `xa-air-r2j-loop-ex`: merges up to `rem` single-pred jumps in-place on `cur-blks`.
+(def- xa-air-r2j-batch-go ((b i64) (nb i64) (rem i64) (merged i64) (max-bi i64) has-wdisp blkidx pc it frefs fn (orig vec) (cur-blks !vec) (chunks !vec) (ilens !i64-vec) (sm !map) seen)
+  (if (or (fx<= rem 0) (fx>= b nb))
+    (if (fx= merged 0)
+      fn
+      (let ((fn1 (xa-air-r2j-finalize fn nb merged cur-blks chunks ilens sm)))
+        (if (null fn1) (xa-air-r2j-loop-slow fn (fx+ rem merged) max-bi) fn1)))
+    (let ((blk (vec-ref cur-blks b)))
+      (if (null blk)
+        (xa-air-r2j-batch-go (fx+ b 1) nb rem merged max-bi has-wdisp blkidx pc it frefs fn orig cur-blks chunks ilens sm seen)
+        (let* ((tm (vec-ref blk 5)) (top (if (null tm) nil (vec-ref tm 1))))
+          (if (or (null tm) (not (null (vec-ref tm 4)))
+                  (not (if (stringp top) (and (fx= (len top) 4) (fx= (byte top 0) 106) (equal top "jump")) (eq top 'jump))))
+            (xa-air-r2j-batch-go (fx+ b 1) nb rem merged max-bi has-wdisp blkidx pc it frefs fn orig cur-blks chunks ilens sm seen)
+            (let* ((tas (vec-ref tm 2))
+                   (bref (if (and (pairp tas) (null (cdr tas)) (pairp (car tas)) (eq (car (car tas)) 'blk-ref)) (car tas) nil))
+                   (tnm (if (null bref) nil (str (cadr bref))))
+                   (tid (if (null tnm) nil (get blkidx tnm))))
+              (if (or (null tid) (fx= tid 0) (fx= tid b) (not (fx= (xa-air-opt-dp-pc-at pc tid) 1)) (has it tnm) (null (vec-ref cur-blks tid)))
+                (xa-air-r2j-batch-go (fx+ b 1) nb rem merged max-bi has-wdisp blkidx pc it frefs fn orig cur-blks chunks ilens sm seen)
+                (let* ((tblk (vec-ref cur-blks tid)) (tat (vec-ref tblk 6)) (tps (vec-ref tblk 3))
+                       (tch (vec-ref chunks tid))
+                       (tfirst (if (null tch) (vec-ref tblk 4) (xa-air-r2j-first-chunk tch)))
+                       (eargs (car (cddr bref)))
+                       (ok0 (and (xa-air-r2j-attrs-ok-p tat (xa-air-v-has-attr-p (vec-ref blk 6) "cold") has-wdisp)
+                                 (not (xa-air-opt-l-sc-starts-pinned-p tfirst))
+                                 (or (fx< max-bi 0) (fx<= (i64-vec-ref ilens tid) max-bi))
+                                 (fx= (xa-list-len tps) (xa-list-len eargs))))
+                       (frefs1 (if (and ok0 (pairp tps) (eq frefs 'unset))
+                                 (xa-air-uiv-fact-refs fn orig 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map)))
+                                 frefs))
+                       (ok (and ok0 (or (null tps) (xa-air-r2j-params-no-frefs-p tps frefs1))))
+                       (pm (if (and ok (pairp tps)) (xa-air-r2j-tps-check tps seen (map)) t)))
+                  (cond
+                    ((not ok)
+                     (xa-air-r2j-batch-go (fx+ b 1) nb rem merged max-bi has-wdisp blkidx pc it frefs1 fn orig cur-blks chunks ilens sm seen))
+                    ((and (pairp tps) (or (null pm) (xa-air-r2j-eargs-hit-p eargs pm)))
+                     (if (fx= merged 0)
+                       (xa-air-r2j-loop-slow fn rem max-bi)
+                       (let ((fn1 (xa-air-r2j-finalize fn nb merged cur-blks chunks ilens sm)))
+                         (if (null fn1)
+                           (xa-air-r2j-loop-slow fn (fx+ rem merged) max-bi)
+                           (xa-air-r2j-loop-slow fn1 rem max-bi)))))
+                    (t
+                     (let* (((sm1 !map) (if (null tps) sm (xa-air-r2j-bind-u tps eargs sm)))
+                            (seen1 (if (null tps) seen (xa-air-r2j-seen-add tps eargs seen)))
+                            (ach0 (vec-ref chunks b))
+                            (ach (if (null ach0) (let ((v (vec-ref blk 4))) (if (fx= (vec-len v) 0) nil (list v))) ach0))
+                            (bch (if (null tch) (let ((v (vec-ref tblk 4))) (if (fx= (vec-len v) 0) nil (list v))) tch))
+                            (mch (cond ((null bch) ach) ((null ach) bch) (t (xa-append-fast bch ach))))
+                            (ba (vec-ref blk 6))
+                            (nba (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba))
+                            (nablk (xa-air-mk-blk b (vec-ref blk 2) (vec-ref blk 3) (if (null mch) (vec) (vec-ref blk 4)) (vec-ref tblk 5) nba))
+                            ((cb1 !vec) (vec-set (vec-set cur-blks b nablk) tid nil))
+                            ((ch1 !vec) (vec-set (vec-set chunks b mch) tid nil))
+                            ((il1 !i64-vec) (i64-vec-set ilens b (fx+ (i64-vec-ref ilens b) (i64-vec-ref ilens tid))))
+                            (nrem (fx- rem 1))
+                            (nmerged (fx+ merged 1))
+                            (frefs-stale (or (and (pairp tps) (xa-air-r2j-tps-has-facts-p tps))
+                                             (and (not (null ach)) (fx> (vec-len tfirst) 0)
+                                                  (let ((op0 (vec-ref (vec-ref tfirst 0) 2)))
+                                                    (and (stringp op0) (fx= (len op0) 8)))))))
+                       (if frefs-stale
+                         (let ((fn1 (xa-air-r2j-finalize fn nb nmerged cb1 ch1 il1 sm1)))
+                           (cond
+                             ((null fn1) (xa-air-r2j-loop-slow fn (fx+ rem merged) max-bi))
+                             ((fx<= nrem 0) fn1)
+                             (t (xa-air-r2j-run-fast fn1 nrem max-bi))))
+                         (let ((nxt-b (if (and (not (eq nba ba)) (fx= (xa-air-opt-dp-pc-at pc b) 1)) 0 b)))
+                           (xa-air-r2j-batch-go nxt-b nb nrem nmerged max-bi has-wdisp blkidx pc it frefs1 fn orig cb1 ch1 il1 sm1 seen1)))))))))))))))
+
+;; Single-pass O(N + K) driver backing `xa-air-r2j-loop-ex` (exact bit-identical merges, one subst + rebuild).
+(def xa-air-r2j-run-fast (fn (rem i64) (max-bi i64))
+  (if (fx<= rem 0)
+    fn
+    (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
+      (cond
+        ((fx< nb 2) fn)
+        ((not (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p nb))) (xa-air-r2j-loop-slow fn rem max-bi))
+        (t
+         (let ((blkidx (xa-air-fn-blkidx fn)))
+           (if (not (xa-air-r2j-any-jump-p blocks 0 nb blkidx))
+             fn
+             (let* ((pc-it (xa-air-opt-l-dp-pc-it-v blocks nb blkidx t))
+                    (has-wdisp (xa-air-r2j-has-wdisp-p blocks 0 nb)))
+               (xa-air-r2j-batch-go 0 nb rem 0 max-bi has-wdisp blkidx (car pc-it) (cdr pc-it) 'unset fn blocks
+                 (xa-air-r2j-copy-blks blocks 0 nb (vec-make nb nil))
+                 (vec-make nb nil)
+                 (xa-air-r2j-init-lens blocks 0 nb (i64-vec-make nb 0))
+                 (map) (map))))))))))
+
+;; Fused in-place `!map` whole-function SSA use-counter (inlines operand worklist to avoid per-inst call/guard overhead).
+(def xa-air-opt-count-uses-blks-go ((blocks vec) (b i64) (nb i64) (insts vec) (i i64) (ni i64) (wl list) (uses-m !map)) -> !map
+  (cond
+    ((not (null wl))
+     (let* ((op (car wl)) (rem (cdr wl)) (tag (if (pairp op) (car op) nil)))
+       (cond
+         ((eq tag 'var)
+          (let* ((v (cadr op)) (c0 (get uses-m v)))
+            (xa-air-opt-count-uses-blks-go blocks b nb insts i ni rem (put uses-m v (if (null c0) 1 (fx+ c0 1))))))
+         ((eq tag 'imm-i) (xa-air-opt-count-uses-blks-go blocks b nb insts i ni rem uses-m))
+         ((eq tag 'blk-ref)
+          (let ((as (car (cddr op))))
+            (xa-air-opt-count-uses-blks-go blocks b nb insts i ni
+              (cond ((null as) rem) ((null rem) as) (t (xa-rev-prepend as rem))) uses-m)))
+         ((and (eq tag 'sw-arm) (let ((a2 (car (cddr op)))) (and (pairp a2) (eq (car a2) 'blk-ref))))
+          (let ((as (car (cddr (car (cddr op))))))
+            (xa-air-opt-count-uses-blks-go blocks b nb insts i ni
+              (cond ((null as) rem) ((null rem) as) (t (xa-rev-prepend as rem))) uses-m)))
+         ((eq tag 'imm-fact)
+          (xa-air-opt-count-uses-blks-go blocks b nb insts i ni (xa-air-opt-fact-peers-wl (cadr op) rem) uses-m))
+         (t (xa-air-opt-count-uses-blks-go blocks b nb insts i ni rem uses-m)))))
+    ((fx< i ni)
+     (xa-air-opt-count-uses-blks-go blocks b nb insts (fx+ i 1) ni (vec-ref (vec-ref insts i) 3) uses-m))
+    ((fx>= b nb) uses-m)
+    (t
+     (let* ((blk (vec-ref blocks b)) (is (vec-ref blk 4)) (tm (vec-ref blk 5)))
+       (xa-air-opt-count-uses-blks-go blocks (fx+ b 1) nb is 0 (vec-len is) (if (null tm) nil (vec-ref tm 2)) uses-m)))))

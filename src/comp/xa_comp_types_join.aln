@@ -1007,13 +1007,41 @@
     ((not (eq (xa-gtyp-inv-mode-at name mode idx subst) 'cov)) t)
     (t (xa-gtyp-has-noncov-pos-p name mode (+ idx 1) n subst))))
 
+;; True when `t0` is a plain built-in scalar/container name (never a newtype, uvar, typed pid, or length term).
+(def- xa-gtyp-triv-atom-p (t0)
+  (and (stringp t0) (fx> (len t0) 0)
+       (case (byte t0 0)
+         (98 (or (equal t0 "bool") (equal t0 "bytes")))
+         (102 (equal t0 "f64"))
+         (105 (or (equal t0 "i64") (equal t0 "int")))
+         (108 (equal t0 "list"))
+         (109 (equal t0 "map"))
+         (110 (or (equal t0 "nil") (equal t0 "num")))
+         (112 (equal t0 "pair"))
+         (115 (or (equal t0 "str") (equal t0 "sym") (equal t0 "slice") (equal t0 "strbuf")))
+         (118 (equal t0 "vec"))
+         (else nil))))
+
+;; Zero-alloc check: true when every `(ta, tk)` pair trivially fits without modifying `dyn` or opening a length tx.
+(def- xa-gtyp-arg-pairs-triv-p (args exps)
+  (if (or (null args) (null exps))
+    t
+    (let ((ta (car args)) (tk (car exps)))
+      (if (or (and (null ta) (or (null tk) (xa-gtyp-triv-atom-p tk)))
+              (and (null tk) (xa-gtyp-triv-atom-p ta))
+              (and (xa-gtyp-triv-atom-p tk) (equal ta tk)))
+        (xa-gtyp-arg-pairs-triv-p (cdr args) (cdr exps))
+        nil))))
+
 ;; Non-raising pass of `xa-gtyp-chk-arg-pairs` wrapped in a call-level length transaction: returns
 ;; `(-1 . dyn')` when every argument fits and the length system commits, else `(i . dyn)` rolled back.
 (def xa-gtyp-arg-pairs-fit (args exps dyn i)
-  (let ((r (xa-gtyp-arg-pairs-fit-loop args exps (xa-vlu-tx-open dyn) i)))
-    (if (< (car r) 0)
-      (let ((cr (xa-vlu-tx-commit (cdr r)))) (if (car cr) (cons -1 (cdr cr)) (cons 0 dyn)))
-      (cons (car r) dyn))))
+  (if (xa-gtyp-arg-pairs-triv-p args exps)
+    (cons -1 dyn)
+    (let ((r (xa-gtyp-arg-pairs-fit-loop args exps (xa-vlu-tx-open dyn) i)))
+      (if (< (car r) 0)
+        (let ((cr (xa-vlu-tx-commit (cdr r)))) (if (car cr) (cons -1 (cdr cr)) (cons 0 dyn)))
+        (cons (car r) dyn)))))
 
 ;; Worker of `xa-gtyp-arg-pairs-fit` collecting length equations and gradual absorptions per argument.
 (def- xa-gtyp-arg-pairs-fit-loop (args exps dyn i)
@@ -1049,20 +1077,22 @@
 ;; 18 (`xa-nt-gchk-refined-args`) runs on the original substitution and again on the one the left-to-right fit reaches,
 ;; so an `any` argument also meets the refined newtype a later argument binds its parameter's variable to.
 (def xa-gtyp-chk-arg-pairs (hn args exps state dyn)
-  (let* ((r (if (xa-nt-gchk-refined-args args exps state dyn) (xa-gtyp-arg-pairs-fit args exps dyn 0) nil))
-         (_nt (xa-nt-gchk-refined-args args exps state (cdr r))))
-    (if (< (car r) 0)
-      (xa-gtyp-strict-pid-fix hn args exps state (cdr r))
-      (let ((r2 (if (and (> (car r) 0) (xa-gtyp-has-inv-container-p (nth (car r) exps) (car (cdr r))))
-                  (let ((rf (xa-gtyp-arg-pairs-fit (xa-gtyp-nth-front (car r) args) (xa-gtyp-nth-front (car r) exps) dyn 0)))
-                    (if (< (car rf) 0)
-                      rf
-                      (let ((part (xa-gtyp-partition-inv-args args exps (car dyn) nil nil nil nil)))
-                        (xa-gtyp-arg-pairs-fit (car part) (cdr part) dyn 0))))
-                  r)))
-        (if (< (car r2) 0)
-          (xa-gtyp-strict-pid-fix hn args exps state (cdr r2))
-          (xa-gtyp-chk-arg-pairs-raise hn args exps state dyn))))))
+  (if (xa-gtyp-arg-pairs-triv-p args exps)
+    dyn
+    (let* ((r (if (xa-nt-gchk-refined-args args exps state dyn) (xa-gtyp-arg-pairs-fit args exps dyn 0) nil))
+           (_nt (if (eq (car (cdr r)) (car dyn)) t (xa-nt-gchk-refined-args args exps state (cdr r)))))
+      (if (< (car r) 0)
+        (if (vec-ref state 10) (xa-gtyp-strict-pid-fix hn args exps state (cdr r)) (cdr r))
+        (let ((r2 (if (and (> (car r) 0) (xa-gtyp-has-inv-container-p (nth (car r) exps) (car (cdr r))))
+                    (let ((rf (xa-gtyp-arg-pairs-fit (xa-gtyp-nth-front (car r) args) (xa-gtyp-nth-front (car r) exps) dyn 0)))
+                      (if (< (car rf) 0)
+                        rf
+                        (let ((part (xa-gtyp-partition-inv-args args exps (car dyn) nil nil nil nil)))
+                          (xa-gtyp-arg-pairs-fit (car part) (cdr part) dyn 0))))
+                    r)))
+          (if (< (car r2) 0)
+            (if (vec-ref state 10) (xa-gtyp-strict-pid-fix hn args exps state (cdr r2)) (cdr r2))
+            (xa-gtyp-chk-arg-pairs-raise hn args exps state dyn)))))))
 
 ;; Single-argument wrapper around `xa-gtyp-chk-arg-pairs`.
 (def xa-gtyp-chk-arg1 (hn a e state dyn) (xa-gtyp-chk-arg-pairs hn (list a) (list e) state dyn))

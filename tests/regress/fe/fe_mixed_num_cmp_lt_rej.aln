@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave 8 regression (H1): generic-pass `<` must reject mixed exact-integer / f64 operands.
+
+;; Compares an exact i64 list element against an f64 literal using `<`.
+(def demo ((x (list i64))) -> bool
+  (< (car x) 1.0))
+
+;; Entry point invoking `demo`.
+(def main () -> bool (demo (list 1)))

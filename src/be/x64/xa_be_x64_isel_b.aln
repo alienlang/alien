@@ -225,8 +225,6 @@
       (xa-be-x64-imm-seed-vt (cdr ks) valtbl (if (xa-be-x64-val-imm-p nm valtbl) (put nm-m nm t) nm-m)))))
 
 ;; Build `vid -> t` for all `(gc-slot k)` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate.
-;; Marks any `(gc-slot k)` `vid` with at least one coalesced SSA name NOT proven immediate into `bad` (unwrapping
-;; `valtbl` `(vid-int ty facts ...)` pair entries like `xa-air-ra-vmap-get`), then keeps non-`bad` entries from `m2`.
 (def- xa-be-x64-imm-vid-map (air-fn vmap loc-map)
   (let* ((valtbl (xa-air-fn-valtbl air-fn)) (valord (xa-air-fn-valord air-fn))
          (blks (xa-air-fn-blocks air-fn)) (nb (xa-air-v-nblks blks))
@@ -265,14 +263,11 @@
         (t (xa-be-x64-avx-has-sblk-loop-p (cdr xs) cur-lbl (if (null cur-lbl) 0 (fx+ n 1)) nil))))))
 
 ;; Mark every physical `(gc-slot k)` that is assigned ANY interval across the entire function not proven immediate in `imm-m`.
-;; A slot absent from `nonimm-slot-m` is initialized to `nil` at entry and can only ever receive immediate values anywhere in the function.
-(def- xa-be-x64-nonimm-gc-slots (ivs loc-map imm-m nonimm-m)
+(def- xa-be-x64-nonimm-gc-slots (ivs loc-map imm-m (nonimm-m !map)) -> !map
   (if (null ivs) nonimm-m
-    (let* ((vid (vec-ref (car ivs) 0))
-           (loc (get loc-map vid))
-           (m1 (if (and (xa-air-ra-gc-slot-p loc) (not (has imm-m vid)))
-                 (put nonimm-m (nth 1 loc) t) nonimm-m)))
-      (xa-be-x64-nonimm-gc-slots (cdr ivs) loc-map imm-m m1))))
+    (let* ((vid (vec-ref (car ivs) 0)) (loc (get loc-map vid)))
+      (xa-be-x64-nonimm-gc-slots (cdr ivs) loc-map imm-m
+        (if (and (xa-air-ra-gc-slot-p loc) (not (has imm-m vid))) (put nonimm-m (nth 1 loc) t) nonimm-m)))))
 
 ;; Mark every physical `(gc-slot k)` written inside `(lo, hi]` that may ever hold a heap pointer (`nonimm-slot-m`) into `wr-m`.
 (def- xa-be-x64-written-gc-in-loop (ivs lo hi loc-map nonimm-slot-m (wr-m !map)) -> !map
@@ -307,21 +302,15 @@
       (xa-be-x64-scrub-lh-scan blks (fx+ i 1) nb blk-spans bjoin-m sps csps acc1))))
 
 ;; Populate `dst-bid -> slocs` for each qualifying loop header, reusing function-invariant `nonimm-m`.
-(def- xa-be-x64-scrub-lh-fill (lhs ivs loc-map vmap nonimm-m (k-roots i64) (n-gc i64) acc)
-  (if (null lhs)
-    acc
-    (let* ((ent (car lhs))
-           (dst-bid (nth 0 ent))
-           (t-pos (nth 1 ent))
-           (loop-end (nth 2 ent))
-           (dblk (nth 3 ent))
+(def- xa-be-x64-scrub-lh-fill (lhs ivs loc-map vmap nonimm-m (k-roots i64) (n-gc i64) (acc !map)) -> !map
+  (if (null lhs) acc
+    (let* ((ent (car lhs)) (dst-bid (nth 0 ent)) (t-pos (nth 1 ent)) (loop-end (nth 2 ent)) (dblk (nth 3 ent))
            (wr-m (xa-be-x64-written-gc-in-loop ivs t-pos loop-end loc-map nonimm-m (map)))
-           (acc1 (if (fx= (map-len wr-m) 0)
-                   acc
-                   (let* (((live0 !map) (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
-                          (live1 (xa-be-x64-live-gc-bparams (xa-air-blk-params dblk) vmap loc-map live0))
-                          (slocs (xa-be-x64-collect-dead-gc k-roots n-gc live1 wr-m nil)))
-                     (if (null slocs) acc (put acc dst-bid slocs))))))
+           ((acc1 !map) (if (fx= (map-len wr-m) 0) acc
+                          (let* (((live0 !map) (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
+                                 (live1 (xa-be-x64-live-gc-bparams (xa-air-blk-params dblk) vmap loc-map live0))
+                                 (slocs (xa-be-x64-collect-dead-gc k-roots n-gc live1 wr-m nil)))
+                            (if (null slocs) acc (put acc dst-bid slocs))))))
       (xa-be-x64-scrub-lh-fill (cdr lhs) ivs loc-map vmap nonimm-m k-roots n-gc acc1))))
 
 ;; True iff any interval in `ivs` written inside `(lo, hi]` targets a physical `(gc-slot k)` with `k in [k-roots, n-gc)`
@@ -438,9 +427,9 @@
               (put (if (null skip-m) (map) skip-m) k t) (cons (list 'gc-slot k) acc))))))))
 
 ;; Single backward O(n) pass over block `iv[i..0]` tracking `sp-after` in O(1) per inst.
-(def- xa-be-x64-cd-walk-rev ((iv vec) (i i64) (bstart i64) vmap loc-map end-m ov-m sp-after m)
+(def- xa-be-x64-cd-walk-rev ((iv vec) (i i64) (bstart i64) vmap loc-map end-m ov-m sp-after (m !map)) -> !map
   (if (fx< i 0) m
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins)))
+    (let* ((ins (vec-ref iv i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
            (is-any-call (and (fx>= (len op) 4) (fx= (char-code-at op 0) 99) (string-eq-at op 0 "call")))
            (is-scrub-call (and is-any-call (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo"))))
            (ipos (fx+ bstart (fx* 2 (fx+ i 1))))
@@ -448,77 +437,67 @@
                  (xa-be-x64-cd-call-args (xa-air-inst-args ins) ipos vmap loc-map end-m ov-m
                    (xa-be-x64-cd-dst-slots (xa-air-inst-dsts ins) vmap loc-map nil) nil)
                  nil))
-           (m1 (if (null sl) m (put m ipos sl))))
+           ((m1 !map) (if (null sl) m (put m ipos sl))))
       (xa-be-x64-cd-walk-rev iv (fx- i 1) bstart vmap loc-map end-m ov-m (or sp-after is-any-call) m1))))
 
 ;; Walk all blocks `b..nb-1` backward once in O(I) total, populating `call-ipos -> ((gc-slot k) ...)`.
-(def- xa-be-x64-cd-walk-blks (blks (b i64) (nb i64) blk-spans sm sp-reach vmap loc-map end-m ov-m m)
+(def- xa-be-x64-cd-walk-blks (blks (b i64) (nb i64) blk-spans sm sp-reach vmap loc-map end-m ov-m (m !map)) -> !map
   (if (fx>= b nb) m
     (let* ((bk (xa-air-v-blk-at blks b)) (sp (get blk-spans b)))
       (if (null sp)
         (xa-be-x64-cd-walk-blks blks (fx+ b 1) nb blk-spans sm sp-reach vmap loc-map end-m ov-m m)
         (let* ((iv (xa-air-blk-insts bk))
                (sp-out (xa-be-x64-cd-any-sp-p (get sm b) sp-reach))
-               (m1 (xa-be-x64-cd-walk-rev iv (fx- (xa-air-v-ninsts iv) 1) (car sp) vmap loc-map end-m ov-m sp-out m)))
+               ((m1 !map) (xa-be-x64-cd-walk-rev iv (fx- (xa-air-v-ninsts iv) 1) (car sp) vmap loc-map end-m ov-m sp-out m)))
           (xa-be-x64-cd-walk-blks blks (fx+ b 1) nb blk-spans sm sp-reach vmap loc-map end-m ov-m m1))))))
 
-;; Precompute `call-ipos -> ((gc-slot k) ...)` in strict worst-case O(I + V + B + E) time & space for non-immediate GC
-;; spill slots whose spilled `val` argument's RA live interval ends at the call with a later reachable safepoint.
-(def xa-be-x64-call-dead-scrub-map (air-fn ctx has-lh)
+;; Precompute `call-ipos -> ((gc-slot k) ...)` reusing optional cached `nonimm0` from `xa-be-x64-backedge-scrub-map-ex`.
+(def xa-be-x64-call-dead-scrub-map-ex (air-fn ctx has-lh nonimm0)
   (let* ((fr (at ctx 4)) (ra-res (at ctx 5))
-         (n-gc (xa-be-x64-fr-n-gc-ra fr))
-         (k-roots (xa-list-len (xa-be-x64-fr-saved-roots fr))))
+         (n-gc (xa-be-x64-fr-n-gc-ra fr)) (k-roots (xa-list-len (xa-be-x64-fr-saved-roots fr)))
+         (fattrs (xa-air-fn-attrs air-fn)))
     (if (or (not (xa-be-x64-fr-counted-p fr)) (fx<= n-gc k-roots)
             (eq (xa-air-ra-res-mode ra-res) 'fast)
-            (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "loop-opt"))
-            (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size"))
+            (not (xa-air-v-has-attr-p fattrs "loop-opt")) (xa-air-v-has-attr-p fattrs "opt-size"))
       nil
       (let* ((ivinfo (xa-air-ra-res-ivinfo ra-res))
              (blk-spans (if (null ivinfo) nil (xa-air-ra-ivinfo-blk-spans ivinfo)))
              (sps0 (if (null ivinfo) nil (xa-air-ra-ivinfo-safepoints ivinfo)))
              (csps (if (null ivinfo) nil (xa-air-ra-ivinfo-csps ivinfo)))
              (sps (if (null csps) sps0 (xa-append-fast sps0 csps))))
-        (if (or (null blk-spans) (null sps) (and (not has-lh) (null (cdr sps))))
-          nil
+        (if (or (null blk-spans) (null sps) (and (not has-lh) (null (cdr sps)))) nil
           (let* ((blks (xa-air-fn-blocks air-fn)) (nb (xa-air-v-nblks blks)))
             (if (xa-air-opt-has-handler-p blks 0 nb) nil
               (let* ((ivs (xa-air-ra-ivinfo-ivs ivinfo)) (loc-map (at ctx 2)) (vmap (at ctx 3))
-                     (imm-m (xa-be-x64-imm-vid-map air-fn vmap loc-map))
-                     (nonimm-m (xa-be-x64-nonimm-gc-slots ivs loc-map imm-m (map))))
+                     (nonimm-m (if (not (null nonimm0)) nonimm0
+                                 (xa-be-x64-nonimm-gc-slots ivs loc-map (xa-be-x64-imm-vid-map air-fn vmap loc-map) (map)))))
                 (if (fx= (map-len nonimm-m) 0) nil
                   (let* ((ivm (xa-be-x64-cd-build-iv-maps ivs loc-map nonimm-m k-roots n-gc (map) (map) (map)))
-                         (sc (if (fx<= nb 1) (vec (map) (map) nil)
-                               (xa-be-x64-cd-scan-sp blks 0 nb (at ctx 7) (map) (map) nil)))
+                         (sc (if (fx<= nb 1) (vec (map) (map) nil) (xa-be-x64-cd-scan-sp blks 0 nb (at ctx 7) (map) (map) nil)))
                          (sp-reach (if (fx<= nb 1) (map) (xa-be-x64-cd-sp-bfs (at sc 2) (at sc 1) (map))))
-                         (res (xa-be-x64-cd-walk-blks blks 0 nb blk-spans (at sc 0) sp-reach
-                                vmap loc-map (car ivm) (cdr ivm) (map))))
+                         (res (xa-be-x64-cd-walk-blks blks 0 nb blk-spans (at sc 0) sp-reach vmap loc-map (car ivm) (cdr ivm) (map))))
                     (if (fx= (map-len res) 0) nil res)))))))))))
 
-;; Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
-(def xa-be-x64-backedge-scrub-map (air-fn ctx)
-  (let* ((fr (at ctx 4))
-         (ra-res (at ctx 5))
-         (n-gc (xa-be-x64-fr-n-gc-ra fr))
-         (k-roots (xa-list-len (xa-be-x64-fr-saved-roots fr))))
+;; Precompute `(cons dst-bid->slocs nonimm-m)` once per function so `call-dead-scrub-map-ex` reuses `nonimm-m`.
+(def xa-be-x64-backedge-scrub-map-ex (air-fn ctx)
+  (let* ((fr (at ctx 4)) (ra-res (at ctx 5))
+         (n-gc (xa-be-x64-fr-n-gc-ra fr)) (k-roots (xa-list-len (xa-be-x64-fr-saved-roots fr))))
     (if (or (not (xa-be-x64-fr-counted-p fr)) (fx<= n-gc k-roots) (eq (xa-air-ra-res-mode ra-res) 'fast))
-      (map)
+      (cons (map) nil)
       (let* ((ivinfo (xa-air-ra-res-ivinfo ra-res))
              (blk-spans (if (null ivinfo) nil (xa-air-ra-ivinfo-blk-spans ivinfo))))
-        (if (null blk-spans)
-          (map)
-          (let* ((blks (xa-air-fn-blocks air-fn))
-                 (nb (xa-air-v-nblks blks))
+        (if (null blk-spans) (cons (map) nil)
+          (let* ((blks (xa-air-fn-blocks air-fn)) (nb (xa-air-v-nblks blks))
                  (bjoin-m (if (fx> (vec-len ctx) 9) (at ctx 9) nil))
                  (lhs (xa-be-x64-scrub-lh-scan blks 0 nb blk-spans bjoin-m
                         (xa-air-ra-ivinfo-safepoints ivinfo) (xa-air-ra-ivinfo-csps ivinfo) nil)))
-            (if (null lhs)
-              (map)
+            (if (null lhs) (cons (map) nil)
               (let* ((ivs (xa-air-ra-ivinfo-ivs ivinfo)) (loc-map (at ctx 2)) (vmap (at ctx 3)))
                 (if (not (xa-be-x64-scrub-lhs-need-imm-p lhs ivs loc-map vmap k-roots n-gc))
-                  (map)
+                  (cons (map) nil)
                   (let* ((imm-m (xa-be-x64-imm-vid-map air-fn vmap loc-map))
                          (nonimm-m (xa-be-x64-nonimm-gc-slots ivs loc-map imm-m (map))))
-                    (xa-be-x64-scrub-lh-fill lhs ivs loc-map vmap nonimm-m k-roots n-gc (map))))))))))))
+                    (cons (xa-be-x64-scrub-lh-fill lhs ivs loc-map vmap nonimm-m k-roots n-gc (map)) nonimm-m)))))))))))
 
 ;; Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
 ;; ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
@@ -1711,12 +1690,9 @@
 
 ;; Map an AIR integer comparison opcode to its x86-64 condition code string (e, ne, l, le, g, ge, b, be, a, ae).
 (def xa-be-x64-cmp-op-cc (opstr)
-  (cond
-    ((equal opstr "l.eq") "e") ((equal opstr "l.ne") "ne")
-    ((equal opstr "l.lt") "l") ((equal opstr "l.le") "le")
-    ((equal opstr "l.gt") "g") ((equal opstr "l.ge") "ge")
-    ((equal opstr "l.ult") "b") ((equal opstr "l.ule") "be")
-    ((equal opstr "l.ugt") "a") (t "ae")))
+  (case (at opstr 2)
+    (101 "e") (110 "ne") (108 (if (fx= (at opstr 3) 116) "l" "le")) (103 (if (fx= (at opstr 3) 116) "g" "ge"))
+    (else (cond ((equal opstr "l.ult") "b") ((equal opstr "l.ule") "be") ((equal opstr "l.ugt") "a") (t "ae")))))
 
 ;; Return an operand's allocated GPR id if it is a GPR-resident vreg, or -1.
 (def xa-be-x64-sel-op-gpr (op loc-map vmap fr)
@@ -2770,18 +2746,20 @@
 (def- xa-be-x64-zext-width (ty)
   (let ((s (str ty))) (cond ((equal s "i8") 8) ((equal s "i16") 16) ((equal s "i32") 32) ((equal s "i64") 64) (t 0))))
 ;; Collect single-dst narrow `l.load*`/`l.loadx` results (`i8`/`i16`/`i32` with `mty == dty`) into `acc`.
-(def- xa-be-x64-zext-coll-iv (insts i n acc)
+(def- xa-be-x64-zext-coll-iv (insts (i i64) (n i64) (acc !map)) -> !map
   (if (fx>= i n) acc
-    (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)))
+    (let* ((ins (xa-air-v-inst-at insts i)) (ds (xa-air-inst-dsts ins)))
       (xa-be-x64-zext-coll-iv insts (fx+ i 1) n
         (if (and (pairp ds) (null (cdr ds))
-                 (or (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.vol")
-                     (equal op "l.load.acq") (equal op "l.load.sc") (equal op "l.loadx")))
+                 (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
+                   (and (fx>= (len op) 6) (fx= (char-code-at op 2) 108) (string-eq-at op 0 "l.load")
+                        (or (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.vol")
+                            (equal op "l.load.acq") (equal op "l.load.sc") (equal op "l.loadx")))))
           (let* ((d0 (car ds)) (dty (str (xa-air-v-param-type d0))) (w (xa-be-x64-zext-width dty)) (as (xa-air-inst-args ins))
                  (mty (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type)) (str (xa-air-v-op-arg1 (car as))) dty)))
             (if (and (fx> w 0) (fx< w 64) (equal mty dty)) (put acc (xa-air-v-dst-name d0) w) acc)) acc)))))
 ;; Walk all blocks collecting candidate narrow loads for `xa-be-x64-zext-only-loads`.
-(def- xa-be-x64-zext-coll-blks (blks b nb acc)
+(def- xa-be-x64-zext-coll-blks (blks (b i64) (nb i64) (acc !map)) -> !map
   (if (fx>= b nb) acc
     (let ((iv (xa-air-blk-insts (xa-air-v-blk-at blks b))))
       (xa-be-x64-zext-coll-blks blks (fx+ b 1) nb (xa-be-x64-zext-coll-iv iv 0 (xa-air-v-ninsts iv) acc)))))
@@ -2800,32 +2778,33 @@
     (xa-be-x64-zext-mark-init (cdr rem) cand (xa-be-x64-zext-mark-wl (list (car rem)) nil cand bad))))
 ;; Disqualify any candidate in `cand` used in a sign-sensitive position of `ins`.
 (def- xa-be-x64-zext-chk-inst (ins valtbl cand bad)
-  (let* ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
-    (cond
-      ((and (equal op "l.zext") (pairp ds) (null (cdr ds)) (pairp as))
-       (let* ((has-ty (eq (xa-air-v-op-tag (car as)) 'imm-type)) (src (if has-ty (nth 1 as) (car as)))
-              (dw (xa-be-x64-zext-width (xa-air-v-param-type (car ds)))))
-         (if (and (eq (xa-air-v-op-tag src) 'var) (has cand (xa-air-v-op-arg1 src))
-                  (or (fx= dw 64) (and (fx= dw 32) (fx< (get cand (xa-air-v-op-arg1 src)) 32))))
-           bad (xa-be-x64-zext-mark-wl as nil cand bad))))
-      ((and (equal op "l.trunc") (pairp ds) (null (cdr ds)) (pairp as))
-       (let* ((has-ty (eq (xa-air-v-op-tag (car as)) 'imm-type)) (src (if has-ty (nth 1 as) (car as)))
-              (dw (xa-be-x64-zext-width (xa-air-v-param-type (car ds)))))
-         (if (and (eq (xa-air-v-op-tag src) 'var) (has cand (xa-air-v-op-arg1 src)) (fx> dw 0) (fx<= dw (get cand (xa-air-v-op-arg1 src))))
-           bad (xa-be-x64-zext-mark-wl as nil cand bad))))
-      ((and (or (equal op "l.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc") (equal op "l.storex")) (pairp as))
-       (let* ((has-ty (eq (xa-air-v-op-tag (car as)) 'imm-type)) (rem (if has-ty (cdr as) as))
-              (r (if (pairp rem) (xa-be-x64-zext-mark-init rem cand bad) (cons nil bad))) (vop (car r)) (b1 (cdr r))
-              (mw (xa-be-x64-zext-width (if has-ty (xa-air-v-op-arg1 (car as)) (xa-air-v-op-type vop valtbl)))))
-         (cond ((or (null vop) (and (eq (xa-air-v-op-tag vop) 'var) (has cand (xa-air-v-op-arg1 vop))
-                                    (fx> mw 0) (fx<= mw (get cand (xa-air-v-op-arg1 vop))))) b1)
-               (t (xa-be-x64-zext-mark-wl (list vop) nil cand b1)))))
-      (t (xa-be-x64-zext-mark-wl as nil cand bad)))))
+  (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
+    (case (if (fx> (len op) 2) (char-code-at op 2) 0)
+      ((122 116)
+       (if (and (or (equal op "l.zext") (equal op "l.trunc")) (pairp ds) (null (cdr ds)) (pairp as))
+         (let* ((has-ty (eq (xa-air-v-op-tag (car as)) 'imm-type)) (src (if has-ty (nth 1 as) (car as)))
+                (dw (xa-be-x64-zext-width (xa-air-v-param-type (car ds)))))
+           (if (and (eq (xa-air-v-op-tag src) 'var) (has cand (xa-air-v-op-arg1 src))
+                    (if (equal op "l.zext")
+                      (or (fx= dw 64) (and (fx= dw 32) (fx< (get cand (xa-air-v-op-arg1 src)) 32)))
+                      (and (fx> dw 0) (fx<= dw (get cand (xa-air-v-op-arg1 src))))))
+             bad (xa-be-x64-zext-mark-wl as nil cand bad)))
+         (xa-be-x64-zext-mark-wl as nil cand bad)))
+      (115 (if (and (pairp as) (fx>= (len op) 7) (string-eq-at op 0 "l.store")
+                    (or (equal op "l.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc") (equal op "l.storex")))
+             (let* ((has-ty (eq (xa-air-v-op-tag (car as)) 'imm-type)) (rem (if has-ty (cdr as) as))
+                    (r (if (pairp rem) (xa-be-x64-zext-mark-init rem cand bad) (cons nil bad))) (vop (car r)) (b1 (cdr r))
+                    (mw (xa-be-x64-zext-width (if has-ty (xa-air-v-op-arg1 (car as)) (xa-air-v-op-type vop valtbl)))))
+               (if (or (null vop) (and (eq (xa-air-v-op-tag vop) 'var) (has cand (xa-air-v-op-arg1 vop))
+                                       (fx> mw 0) (fx<= mw (get cand (xa-air-v-op-arg1 vop)))))
+                 b1 (xa-be-x64-zext-mark-wl (list vop) nil cand b1)))
+             (xa-be-x64-zext-mark-wl as nil cand bad)))
+      (else (xa-be-x64-zext-mark-wl as nil cand bad)))))
 ;; Scan all instructions in `iv` updating `bad`.
-(def- xa-be-x64-zext-chk-iv (iv i n valtbl cand bad)
+(def- xa-be-x64-zext-chk-iv (iv (i i64) (n i64) valtbl cand bad)
   (if (fx>= i n) bad (xa-be-x64-zext-chk-iv iv (fx+ i 1) n valtbl cand (xa-be-x64-zext-chk-inst (xa-air-v-inst-at iv i) valtbl cand bad))))
 ;; Scan all blocks (instructions and terminators) marking sign-sensitive uses in `bad`.
-(def- xa-be-x64-zext-chk-blks (blks b nb valtbl cand bad)
+(def- xa-be-x64-zext-chk-blks (blks (b i64) (nb i64) valtbl cand bad)
   (if (fx>= b nb) bad
     (let* ((blk (xa-air-v-blk-at blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
            (b1 (xa-be-x64-zext-chk-iv iv 0 (xa-air-v-ninsts iv) valtbl cand bad)))
@@ -2853,9 +2832,10 @@
 (def xa-be-x64-pp-try-sh-bt-jcc (ins (op i64) r1 lt-m no-mv-ret-p)
   (if (or (null r1) (null (cdr r1))) nil
     (let* ((dst (nth 1 ins)) (bmi (or (fx= op 385) (fx= op 386))) (src (if bmi (nth 2 ins) dst)) (bit (if bmi (nth 3 ins) 1))
-           (j0 (cadr r1)) (rest (cddr r1)) (jop (car j0)) (tl (if (or (fx= jop 5) (fx= jop 6)) (get lt-m (nth 2 j0)) nil)))
-      (if (and (not (fx= dst 4)) (not (fx= dst 5)) (not (fx= src 4)) (not (fx= src 5)) (not (fx= bit 4)) (not (fx= bit 5))
-               (equal (car r1) (list 13 dst 1)) (not (null tl)) (or (equal (nth 1 j0) "e") (equal (nth 1 j0) "ne"))
+           (t0 (car r1)) (j0 (cadr r1)) (rest (cddr r1)) (jop (car j0))
+           (tl (if (and (fx= (car t0) 13) (fx= (nth 1 t0) dst) (equal (nth 2 t0) 1) (or (fx= jop 5) (fx= jop 6))) (get lt-m (nth 2 j0)) nil)))
+      (if (and (not (null tl)) (not (fx= dst 4)) (not (fx= dst 5)) (not (fx= src 4)) (not (fx= src 5)) (not (fx= bit 4)) (not (fx= bit 5))
+               (or (equal (nth 1 j0) "e") (equal (nth 1 j0) "ne"))
                (xa-be-x64-pp-r2-dead-sr-p dst (cdr r1) lt-m no-mv-ret-p 64)
                (xa-be-x64-pp-r2-flags-dead-lt-p rest lt-m 16) (xa-be-x64-pp-r2-flags-dead-lt-p tl lt-m 16))
         (cons (list (list jop (if (equal (nth 1 j0) "e") "ae" "b") (nth 2 j0)) (list 263 src bit)) rest) nil))))
@@ -2872,7 +2852,8 @@
 (def- xa-be-x64-pp-lea-add-scan (xs (d i64) (r i64) (disp i64) (k i64) mid lt-m no-mv-ret-p)
   (cond
     ((null xs) nil)
-    ((and (equal (car xs) (list 1 r d)) (pairp (cdr xs)) (equal (cadr xs) (list 28 d d)) (pairp (cddr xs)))
+    ((and (fx= (car (car xs)) 1) (fx= (nth 1 (car xs)) r) (fx= (nth 2 (car xs)) d) (pairp (cdr xs))
+          (let ((i1 (cadr xs))) (and (fx= (car i1) 28) (fx= (nth 1 i1) d) (fx= (nth 2 i1) d))) (pairp (cddr xs)))
      (xa-be-x64-pp-sz-jcc-fin (car (cddr xs)) (cdr (cddr xs)) d r (cons (list 11 r disp) mid) lt-m no-mv-ret-p))
     ((and (fx< k 2) (or (fx= (car (car xs)) 1) (fx= (car (car xs)) 56))
           (xa-be-x64-pp-fsafe-ok-p (car xs) r d) (xa-be-x64-pp-fsafe-ok-p (car xs) d r))
@@ -2889,7 +2870,7 @@
 (def- xa-be-x64-pp-acj-p2 (xs (d i64) (r i64) (k i64) pre lt-m no-mv-ret-p)
   (cond
     ((null xs) nil)
-    ((and (equal (car xs) (list 28 d d)) (pairp (cdr xs)))
+    ((and (fx= (car (car xs)) 28) (fx= (nth 1 (car xs)) d) (fx= (nth 2 (car xs)) d) (pairp (cdr xs)))
      (xa-be-x64-pp-sz-jcc-fin (cadr xs) (cddr xs) d r pre lt-m no-mv-ret-p))
     ((and (fx< k 2) (xa-be-x64-pp-fsafe-ok-p (car xs) r d))
      (xa-be-x64-pp-acj-p2 (cdr xs) d r (fx+ k 1) (cons (car xs) pre) lt-m no-mv-ret-p))
@@ -2912,3 +2893,54 @@
 ;; Rule 32: drop redundant `(1 d r); (28 d d)` after `(11|12 r disp)` + flag-safe ops before `(5|6 sz-cc tgt)`.
 (def xa-be-x64-pp-try-add-copy-jcc (ins r1 lt-m no-mv-ret-p)
   (let ((r (nth 1 ins))) (if (or (fx= r 4) (fx= r 5)) nil (xa-be-x64-pp-acj-p1 r1 r 0 (list ins) lt-m no-mv-ret-p))))
+
+;; Lower l.store.wb: store the value, fast-skip fixnums/nil and nursery-only writes with no
+;; active arena, and call rt_rem_slot only for old-gen or arena-active heap pointer writes
+;; (relocated from `src/be/x64/xa_be_x64_isel_a2.aln` to keep every shard <= 3,000 LOC).
+(def xa-be-x64-emit-store-wb (args loc-map vmap fr data-map st)
+  (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
+         (rem (if has-ty (cdr args) args))
+         (op-base (nth 0 rem))
+         (op-off (nth 1 rem))
+         (op-val (nth 2 rem))
+         (v-var-p (eq (xa-air-v-op-tag op-val) 'var))
+         (vg (if v-var-p (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-val) loc-map vmap fr)) -1))
+         (tmp0 (xa-be-x64-fr-tmp0 fr))
+         (lskip-r (xa-be-x64-new-lbl ".Lwbs_" st))
+         (lskip (car lskip-r))
+         (lcall-r (xa-be-x64-new-lbl ".Lwbc_" (cdr lskip-r)))
+         (lcall (car lcall-r))
+         (st0 (cdr lcall-r))
+         ;; Only save op-val to tmp0 if op-val lives in rdi (reg 7) where emit-addr-add writes!
+         (st1 (if (fx= vg 7)
+                (->> st0
+                  (xa-be-x64-emit (list 3 5 tmp0 7))
+                  (xa-be-x64-emit-addr-add 7 op-base op-off loc-map vmap fr data-map)
+                  (xa-be-x64-emit (list 2 6 5 tmp0)))
+                (->> st0
+                  (xa-be-x64-emit-addr-add 7 op-base op-off loc-map vmap fr data-map)
+                  (xa-be-x64-load-op-gpr op-val 6 loc-map vmap fr nil data-map)))))
+    (->> st1
+      ;; Store [slot_addr] = val
+      (xa-be-x64-emit (list 3 7 0 6))
+      ;; Check pointer tag != 0 (fixnum) and != 7 (nil/imm)
+      (xa-be-x64-emit (list 1 0 6))
+      (xa-be-x64-emit (list 31 0 7))
+      (xa-be-x64-emit (list 5 "e" lskip))
+      (xa-be-x64-emit (list 10 0 7))
+      (xa-be-x64-emit (list 5 "e" lskip))
+      ;; Check if slot_addr is outside nursery [gs:16 .. gs:16 + gs:32)
+      (xa-be-x64-emit (list 70 10 16))
+      (xa-be-x64-emit (list 1 11 7))
+      (xa-be-x64-emit (list 24 11 10))
+      (xa-be-x64-emit (list 70 10 32))
+      (xa-be-x64-emit (list 22 11 10))
+      (xa-be-x64-emit (list 5 "ae" lcall))
+      ;; If an arena is active (gs:[65496] != 0), delegate arena dirty check to rt_rem_slot
+      (xa-be-x64-emit (list 70 10 65496))
+      (xa-be-x64-emit (list 28 10 10))
+      (xa-be-x64-emit (list 5 "ne" lcall))
+      (xa-be-x64-emit (list 0 lskip))
+      (xa-be-x64-emit-cold (list 0 lcall))
+      (xa-be-x64-emit-cold (list 9 "rt_rem_slot"))
+      (xa-be-x64-emit-cold (list 7 lskip)))))

@@ -50,7 +50,7 @@
 ;; Build static AArch64 data forms for a tightly packed NUL-terminated C string (1-byte aligned).
 (def- xa-be-a64-rt-packed-cstr-data (lbl s) (list (list 'lbl lbl) (list 'bytes s) '(zeros 1)))
 ;; Emit static 40-byte builtin closure structs (header 10272, fn addr, arity, 0 env, nil) for referenced builtins.
-(def- xa-be-a64-rt-bclo-data-loop (refs bclo-tbl seen acc)
+(def- xa-be-a64-rt-bclo-data-loop (refs bclo-tbl (seen !map) acc)
   (if (null refs)
     (reverse acc)
     (let ((clbl (car refs)))

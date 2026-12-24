@@ -2648,7 +2648,8 @@
          ((or (eq tag 'imm-sym) (eq tag 'imm-data))
           (let* ((nm (xa-air-v-op-arg1 o)) (s (if (stringp nm) nm (str nm))))
             (if (if p (or (string-eq-at s 0 "rt_has_") (xa-sb-get-val s p) (and (not (stringp nm)) (xa-sb-get-val nm p)))
-                  (xa-be-x64-fpx-private-label-p s))
+                  (and (fx>= (len s) 3) (fx= (byte s 0) 114) (fx= (byte s 1) 116) (fx= (byte s 2) 95)
+                       (xa-be-x64-fpx-private-label-p s)))
               t (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))
          ((eq tag 'blk-ref)
           (let ((a2 (xa-air-v-op-arg2 o)))
@@ -2678,14 +2679,11 @@
   (let ((op (if (stringp op0) op0 (str op0))))
     (and (fx>= (len op) 5)
          (let ((c0 (char-code-at op 0)) (c2 (char-code-at op 2)))
-           (or (and (fx= c0 118) (fx= c2 102)
-                    (or (equal op "v.fma") (equal op "v.f16.widen") (equal op "v.f16.narrow")))
+           (or (and (fx= c0 118) (fx= c2 102) (or (equal op "v.fma") (equal op "v.f16.widen") (equal op "v.f16.narrow")))
                (and (fx= c0 108)
-                    (or (and (fx= c2 102)
-                             (or (equal op "l.fma") (equal op "l.fmsub") (equal op "l.f16.widen") (equal op "l.f16.narrow")
-                                 (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")))
-                        (and (fx= c2 99) (equal op "l.cpu.has"))
-                        (and (fx= c2 115) (equal op "l.sym.addr")))))))))
+                    (or (and (fx= c2 102) (or (equal op "l.fma") (equal op "l.fmsub") (equal op "l.f16.widen")
+                                              (equal op "l.f16.narrow") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")))
+                        (and (fx= c2 99) (equal op "l.cpu.has")) (and (fx= c2 115) (equal op "l.sym.addr")))))))))
 
 ;; One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, 64B vec op, private `rt_*`, `p` key, or list fixture exists.
 (def- xa-be-x64-fpx-user-needs-p (bs (b i64) (nb i64) is (i i64) (ni i64) p vt) -> bool

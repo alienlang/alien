@@ -442,8 +442,8 @@ Alien's frontend ([`src/comp/xa_comp_mac.aln`](../src/comp/xa_comp_mac.aln), [`s
     `-with-` updater, and `vec-set` is rejected statically on any value whose static type is a declared
     `struct` or `data` type, or a union containing one, so no path writes such a field around its invariant
     and a raw-struct forgery is impossible by construction.
-  - Lowered once by AIR ([`xa-air-l-emit-one-retguard`](../src/air/xa_air_lower.aln#L2342),
-    [`xa-air-l-emit-tup-retguard`](../src/air/xa_air_lower.aln#L2048),
+  - Lowered once by AIR ([`xa-air-l-emit-one-retguard`](../src/air/xa_air_lower.aln#L2374),
+    [`xa-air-l-emit-tup-retguard`](../src/air/xa_air_lower.aln#L2080),
     [`xa-air-l-cmod-struct-guard-expr`](../src/air/xa_air_lower_mod.aln#L262) in
     [`src/air/xa_air_lower.aln`](../src/air/xa_air_lower.aln)), so x86-64 and AArch64 enforce identical
     checks, and mirrored by `alien-eval`
@@ -452,7 +452,7 @@ Alien's frontend ([`src/comp/xa_comp_mac.aln`](../src/comp/xa_comp_mac.aln), [`s
 - **`--no-typecheck` (`cflags` slot 6) & `--strict-types` (`cflags` slot 8)**:
   - [`xa-cflags-with-tc`](../src/xa_comp_mod.aln#L95) manages `cflags` slot 6 (`no-tc`) and slot 8 (`strict-tc`) while preserving slots `0..5` and slot 7 (`pend`). Setting both slot 6 and slot 8 raises `CLI error: --strict-types cannot be combined with --no-typecheck`. `--strict-types` is also whitelisted in portable AIR [`rt_cli_is_bool_flag`](../src/xa_air_rt_w1_sys.aln#L446) ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)).
   - `--no-typecheck` ([`xa-cmod-no-typecheck-p`](../src/xa_comp_mod.aln#L242)) skips offline type-inference
-    rounds ([`xa-typ-infer-round`](../src/comp/xa_comp_types.aln#L958)), `XIF1` type merges, static
+    rounds ([`xa-typ-infer-round`](../src/comp/xa_comp_types.aln#L1002)), `XIF1` type merges, static
     typechecking ([`xa-typ-chk-defuns`](../src/comp/xa_comp_types_chk.aln#L1434), the `xa-gtyp-*` checker,
     and the `-O2` type precheck), and the `-O2` `f64` dual-entry signature table
     ([`xa-o2-attach-f64abi`](../src/comp/xa_comp_o2_rewrite.aln#L1593)); it also turns off closed-world
@@ -744,7 +744,7 @@ Alien-S v2 -->  AIR-L (portable machine words, explicit traps/safepoints/effects
   contain GC pointers, and flat `!vec` sets reuse it through the generational write barrier. An update whose
   container argument is an `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every arm yields a uniquely
   owned container of one kind is lowered in place too
-  ([`xa-air-l-uniq-expr-base`](../src/air/xa_air_lower_expr.aln#L570)). Read-only borrows `(&T)`
+  ([`xa-air-l-uniq-expr-base`](../src/air/xa_air_lower_expr.aln#L549)). Read-only borrows `(&T)`
   ([`src/comp/xa_comp_borrow.aln`](../src/comp/xa_comp_borrow.aln)) give a `def` parameter the uniqueness
   slot `(bor . base)` (every unique-slot consumer tests `stringp`, so a borrow never counts as unique);
   in a checked body a borrowed read outside a borrow position is the value `(ubor base uid name fname)`,
@@ -1884,5 +1884,5 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   - Helper-table parity ([`xat-phase0-irv-parity`](../tools/self_test/xa_st_phase0.aln#L2048)): `build/alien-test --only 0` checks bidirectional equality between `src/` (`xa-be-a64-rt-nogc-p`, `xa-air-ffi-nogc-p`, `xa-word-rt-*`, `xa-be-x64-fpx-soft-nogc-p`, `xa-air-rt-bclo-table-*`) and [`tools/ir_verify/`](../tools/ir_verify/).
   - Covered `tools/ir_verify/` tables: `xav-a64-csp-rt-nogc-names`, `xav-rt-strict-noalloc-set`, and `xav-air-builtin-clo-names`.
   - AArch64 `raw-mv`: [`xav-a64-exit-ptr-err`](../tools/ir_verify/xa_irv_a64_frame.aln#L967) rejects call-clobbered dead registers (`cd-m`) on every returned lane including `raw-mv` `x1..x7`, alongside inter-procedural callee live-in argument masks (`xav-a64-arg-masks`) on direct calls and tail branches.
-  - Wasm32 `--verify-ir` (`wasm32-wasi`, `wasm32-web`): runs user AIR checks plus [`xa-be-wasm-verify-ir-mod`](../src/be/wasm/xa_be_wasm_vec_b.aln#L2534) for target-sized shadow-stack frame caps over compacted interference-graph slots and independent binary section/function/code-framing/import/memory/data validation.
+  - Wasm32 `--verify-ir` (`wasm32-wasi`, `wasm32-web`): runs user AIR checks plus [`xa-be-wasm-verify-ir-mod`](../src/be/wasm/xa_be_wasm_vec_b.aln#L2537) for target-sized shadow-stack frame caps over compacted interference-graph slots and independent binary section/function/code-framing/import/memory/data validation.
 - `rt2_symbol_intern_hash_pattern` is skipped on AArch64 (a timing-based self-check under `qemu`), while its deterministic companion `rt2_symbol_intern_hash_safety` runs in every mode.

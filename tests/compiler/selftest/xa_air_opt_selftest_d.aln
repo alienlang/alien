@@ -1132,7 +1132,9 @@
                       (append (xa-air-opt-split-and-guards-selftest)
                         (append (xa-air-opt-w4j-bitop-selftest)
                           (append (xa-air-opt-w4j-c2-selftest)
-                            (append (xa-air-opt-w4j-c3-selftest) (xa-air-opt-w9-cwclo-funcall-selftest))))))))))))))))
+                            (append (xa-air-opt-w4j-c3-selftest)
+                              (append (xa-air-opt-w9-cwclo-funcall-selftest)
+                                (xa-air-opt-w8-r2j-cfg-parity-selftest)))))))))))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -9644,4 +9646,131 @@
                          (fx>= (string-find out "(call (sym __ipa_cwclo_0)" 0) 0))))
     (xa-air-opt-licm-st-fails
       (list (xa-air-opt-licm-st-check devirt-ok "w9-cwclo-nontail-funcall-devirt"))
+      nil)))
+
+;; Build a synthetic `n`-deep substitution chain `vN -> (var v{N-1}) -> ... -> (var v0)` for `xa-air-r2j-resolve-all`.
+(def- xa-air-opt-w8-mk-chain ((i i64) (n i64) (m !map)) -> !map
+  (if (fx> i n)
+    m
+    (xa-air-opt-w8-mk-chain (fx+ i 1) n (put m (cat "v" (str i)) (list 'var (cat "v" (str (fx- i 1))))))))
+
+;; Build `n` independent self-referential target parameters `((x0 i64) ...)` and matching edge args `((var "x0") ...)`.
+(def- xa-air-opt-w8-mk-selfref ((i i64) (n i64) ps as)
+  (if (fx>= i n)
+    (cons (reverse ps) (reverse as))
+    (let ((nm (cat "x" (str i))))
+      (xa-air-opt-w8-mk-selfref (fx+ i 1) n (cons (list nm "i64") ps) (cons (list 'var nm) as)))))
+
+;; Build a 65-binding intra-merge acyclic chain `(v0..v64)` with args `(v1..v64 0)`.
+(def- xa-air-opt-w8-mk-c65 ((i i64) (n i64) ps as)
+  (if (fx>= i n)
+    (cons (reverse ps) (reverse as))
+    (let ((nm (cat "v" (str i)))
+          (arg (if (fx= (fx+ i 1) n) (xa-air-iop 0) (list 'var (cat "v" (str (fx+ i 1)))))))
+      (xa-air-opt-w8-mk-c65 (fx+ i 1) n (cons (list nm "i64") ps) (cons arg as)))))
+
+;; Construct an unreachable-block 3-block AIR function `(a -> ret 0, b -> jump (c args), c(params) -> ret ret-op)`.
+(def- xa-air-opt-w8-mk-unreach-fn (nm ps as ret-op)
+  (let ((b0 (xa-air-mk-blk 0 "a" nil (vec) (xa-air-mk-term "ret" (list (xa-air-iop 0)) nil nil) nil))
+        (b1 (xa-air-mk-blk 1 "b" nil (vec) (xa-air-mk-term "jump" (list (list 'blk-ref "c" as)) nil nil) nil))
+        (b2 (xa-air-mk-blk 2 "c" ps (vec) (xa-air-mk-term "ret" (list ret-op) nil nil) nil)))
+    (xa-air-mk-fn nm nil nil 0 0 (vec b0 b1 b2) (map) nil
+      (put (put (put (map) "a" 0) "b" 1) "c" 2) nil)))
+
+;; Build 4-block proxy-chain AIR `(a->ret 0, b->jump(c y1..yn), c(x0..x{n-1})->jump(d x0..x{n-1} 0), d(y0..yn)->ret y0)`.
+(def- xa-air-opt-w8-mk-proxy-parts ((i i64) (n i64) xps xas yps yas)
+  (if (fx>= i n)
+    (list (reverse xps) (reverse xas) (reverse (cons (list (cat "y" (str n)) "i64") yps))
+          (reverse (cons (xa-air-iop 0) yas)))
+    (xa-air-opt-w8-mk-proxy-parts (fx+ i 1) n
+      (cons (list (cat "x" (str i)) "i64") xps)
+      (cons (list 'var (cat "y" (str (fx+ i 1)))) xas)
+      (cons (list (cat "y" (str i)) "i64") yps)
+      (cons (list 'var (cat "x" (str i))) yas))))
+
+;; Construct the 4-block hidden-dependency proxy AIR function of size `n` (63 control -> `ret 0`, 64 -> `ret y64`).
+(def- xa-air-opt-w8-mk-proxy-fn (nm (n i64))
+  (let* ((ps (xa-air-opt-w8-mk-proxy-parts 0 n nil nil nil nil))
+         (b0 (xa-air-mk-blk 0 "a" nil (vec) (xa-air-mk-term "ret" (list (xa-air-iop 0)) nil nil) nil))
+         (b1 (xa-air-mk-blk 1 "b" nil (vec) (xa-air-mk-term "jump" (list (list 'blk-ref "c" (nth 1 ps))) nil nil) nil))
+         (b2 (xa-air-mk-blk 2 "c" (nth 0 ps) (vec) (xa-air-mk-term "jump" (list (list 'blk-ref "d" (nth 3 ps))) nil nil) nil))
+         (b3 (xa-air-mk-blk 3 "d" (nth 2 ps) (vec) (xa-air-mk-term "ret" (list (list 'var "y0")) nil nil) nil)))
+    (xa-air-mk-fn nm nil nil 0 0 (vec b0 b1 b2 b3) (map) nil
+      (put (put (put (put (map) "a" 0) "b" 1) "c" 2) "d" 3) nil)))
+
+;; Wave 8 regression: batch R2J relational-fact parity (R1-M1), cyclic/swap/self-ref/65-chain/proxy63+64 R2J parity (R2/R3-M1),
+;; empty CFG `blks-pri` (R1-L1), symbol-form `'h.catch.enter` divergence bit 64 (R1-L3), linear `xa-air-r2j-resolve-all`,
+;; and negative dominator sentinel rejection in `xa-air-r1-dom-p` (R2-L2).
+(def xa-air-opt-w8-r2j-cfg-parity-selftest ()
+  (let* ((src (cat "(air-module ce (attrs target-independent)\n"
+                   "  (func f ((arg val) (sz i64 ((len-of arg)))) -> (i64)\n"
+                   "    (block a ((arg val) (sz i64 ((len-of arg)))) (jump (b arg)))\n"
+                   "    (block b ((x val)) (jump (c sz)))\n"
+                   "    (block c ((n i64 ((len-of x)))) (ret n))))\n"))
+         (fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str src)))))
+         (f1 (xa-air-r2j-loop fn 1)) (s1 (xa-air-r2j-loop-slow fn 1 -1))
+         (f2 (xa-air-r2j-loop fn 2)) (s2 (xa-air-r2j-loop-slow fn 2 -1))
+         (f64 (xa-air-r2j-loop fn 64)) (s64 (xa-air-r2j-loop-slow fn 64 -1))
+         (r2j-ok (and (fx= (vec-len (xa-air-fn-blocks f1)) 2) (equal f1 s1)
+                      (fx= (vec-len (xa-air-fn-blocks f2)) 1) (equal f2 s2)
+                      (fx= (vec-len (xa-air-fn-blocks f64)) 1) (equal f64 s64)))
+         (swap-src (cat "(air-module x (attrs target-independent)\n"
+                        "  (func f () -> (i64 i64)\n"
+                        "    (block a () (ret 0 0))\n"
+                        "    (block b () (jump (c y x)))\n"
+                        "    (block c ((x i64) (y i64)) (ret x y))))\n"))
+         (swfn (car (xa-air-mod-funcs (cdr (xa-air-parse-str swap-src)))))
+         (swap-ok (and (equal (xa-air-r2j-loop swfn 1) (xa-air-r2j-loop-slow swfn 1 -1))
+                       (equal (xa-air-r2j-loop swfn 2) (xa-air-r2j-loop-slow swfn 2 -1))
+                       (equal (xa-air-r2j-loop swfn 64) (xa-air-r2j-loop-slow swfn 64 -1))))
+         (srp (xa-air-opt-w8-mk-selfref 0 1024 nil nil))
+         (srfn (xa-air-opt-w8-mk-unreach-fn "selfref1024" (car srp) (cdr srp) (xa-air-iop 0)))
+         (sr-ok (equal (xa-air-r2j-loop srfn 8) (xa-air-r2j-loop-slow srfn 8 -1)))
+         (c65p (xa-air-opt-w8-mk-c65 0 65 nil nil))
+         (c65fn (xa-air-opt-w8-mk-unreach-fn "chain65" (car c65p) (cdr c65p) (list 'var "v0")))
+         (c65-ok (equal (xa-air-r2j-loop c65fn 8) (xa-air-r2j-loop-slow c65fn 8 -1)))
+         (p63fn (xa-air-opt-w8-mk-proxy-fn "proxy63" 63))
+         (p64fn (xa-air-opt-w8-mk-proxy-fn "proxy64" 64))
+         (p63-f (xa-air-r2j-loop p63fn 64))
+         (p64-f (xa-air-r2j-loop p64fn 64))
+         (p63-ok (and (equal p63-f (xa-air-r2j-loop-slow p63fn 64 -1))
+                      (equal (xa-air-r2j-loop p63fn 2) (xa-air-r2j-loop-slow p63fn 2 -1))
+                      (equal (car (vec-ref (vec-ref (vec-ref (xa-air-fn-blocks p63-f) 1) 5) 2)) (xa-air-iop 0))))
+         (p64-ok (and (equal p64-f (xa-air-r2j-loop-slow p64fn 64 -1))
+                      (equal (xa-air-r2j-loop p64fn 2) (xa-air-r2j-loop-slow p64fn 2 -1))
+                      (equal (car (vec-ref (vec-ref (vec-ref (xa-air-fn-blocks p64-f) 1) 5) 2)) (list 'var "y64"))))
+         (cyc-m (put (put (map) "x" (list 'var "y")) "y" (list 'var "x")))
+         (cyc-ok (and (null (xa-air-r2j-resolve-all cyc-m 2))
+                      (null (xa-air-r2j-resolve-all (put (map) "a" (list 'var "a")) 1))))
+         (dom-ok (null (xa-air-r1-dom-p -1 1 (i64-vec-set (i64-vec-make 4 -1) 0 0) 2)))
+         (epri (xa-air-opt-blks-pri (vec) nil))
+         (empty-ok (and (mapp (car epri)) (fx= (map-len (car epri)) 0)
+                        (null (cadr epri))
+                        (mapp (nth 2 epri)) (fx= (map-len (nth 2 epri)) 0)))
+         (b0 (xa-air-mk-blk 0 "entry" nil
+               (vec (xa-air-mk-inst nil 'h.catch.enter (list (list 'blk-ref "hnd" nil)) nil nil nil))
+               (xa-air-mk-term "ret" (list (xa-air-iop 0)) nil nil) nil))
+         (b1 (xa-air-mk-blk 1 "hnd" nil (vec)
+               (xa-air-mk-term "jump" (list (list 'blk-ref "entry" nil)) nil nil) (list "handler")))
+         (sfn (xa-air-mk-fn "sym_catch" nil nil 0 0 (vec b0 b1) (map) nil
+                (put (put (map) "entry" 0) "hnd" 1) nil))
+         (effs (xa-air-l-fix-effects-nosplit (list sfn) nil))
+         (sym-ok (not (fx= (fxand (xa-air-fn-effects (car effs)) 64) 0)))
+         (chm (xa-air-opt-w8-mk-chain 1 1024 (map)))
+         (rm (xa-air-r2j-resolve-all chm 1024))
+         (chain-ok (and (equal (get rm "v1024") (list 'var "v0"))
+                        (equal (get rm "v512") (list 'var "v0"))
+                        (equal (get rm "v1") (list 'var "v0")))))
+    (xa-air-opt-licm-st-fails
+      (list (xa-air-opt-licm-st-check r2j-ok "w8-r2j-frefs-fast-slow-parity")
+            (xa-air-opt-licm-st-check swap-ok "w8-r2j-swap-fast-slow-parity")
+            (xa-air-opt-licm-st-check sr-ok "w8-r2j-selfref-1024-parity")
+            (xa-air-opt-licm-st-check c65-ok "w8-r2j-chain65-parity")
+            (xa-air-opt-licm-st-check p63-ok "w8-r2j-proxy63-control")
+            (xa-air-opt-licm-st-check p64-ok "w8-r2j-proxy64-parity")
+            (xa-air-opt-licm-st-check cyc-ok "w8-r2j-resolve-all-cycle-nil")
+            (xa-air-opt-licm-st-check dom-ok "w8-r1-dom-neg-sentinel")
+            (xa-air-opt-licm-st-check empty-ok "w8-empty-cfg-blks-pri")
+            (xa-air-opt-licm-st-check sym-ok "w8-sym-catch-enter-div-bit")
+            (xa-air-opt-licm-st-check chain-ok "w8-r2j-resolve-all-1024-chain"))
       nil)))
