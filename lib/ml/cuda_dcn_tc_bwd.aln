@@ -1,5 +1,4 @@
 ;;; lib/ml/cuda_dcn_tc_bwd.aln -- CR16-W1 8-Warp SMEM-Reduced 128-Bit DCN-V2 Backward Prep Kernel.
-;;;
 ;;; 100% pure (--caps none, zero dynamic effects). Emits sm_80 PTX 8.0 for the fused DCN-V2 backward prep kernel:
 ;;; dy = g * x0, dx0 (+)= g * yb, db += colsum(dy). 256-thread CTA (8 warps, 256 cols via v4.b32),
 ;;; 8 KiB SMEM warp reduction, warp-0 red.global.add.f32, fail-closed launch/bounds/align guards,
@@ -60,6 +59,7 @@
             (_cu/ins (cat "cvt.f32.f16 " f0 ", %h0")) (_cu/ins (cat "cvt.f32.f16 " f1 ", %h1")))))
 
   ;; Emits fail-closed launch guards for 8-warp bwd-prep; sets %r16 = required grid.x, %p4 = scalar flag.
+  ;; @opt-hot
   (def- prep8w-guards ((has-dx0 bool)) -> (list str)
     (let ((pt "%p2") (ps "%p3") (tr "%rd13") (ao "%rd12")
           (ptrs (if has-dx0 (list "p_dout" "p_x0" "p_yb" "p_dy" "p_dx0") (list "p_dout" "p_x0" "p_dy"))))
@@ -81,6 +81,7 @@
           (au/ins-s "and.b64 %rd13, %rd12, 15|setp.ne.u64 %p4, %rd13, 0|and.b32 %r3, %r2, 7|setp.ne.u32 %p3, %r3, 0|or.pred %p4, %p4, %p3")))))
 
   ;; Emits the 4x-packed math + pack for 8 elements of one prep8w row (full or nodx0).
+  ;; @opt-hot
   (def- prep8w-row-math ((dt sym) (has-dx0 bool) (accum-dx0 bool) (rg-base i64) (rx-base i64)
                          (ry-base i64) (rdy-base i64) (rdx-base i64)) -> (list str)
     (au/for-range 0 4
@@ -124,6 +125,7 @@
         (list (_cu/ins (cat "bra " pfx "done"))))))
 
   ;; Emits the 8-warp vectorized inner loop (2x-unrolled + 1-row tail) and SMEM reduction.
+  ;; @opt-hot
   (def- prep8w-vec-body ((dt sym) (has-dx0 bool) (accum-dx0 bool) (pfx str)) -> (list str)
     (let ((do-acc (and has-dx0 accum-dx0)))
       (au/cat-lines
@@ -164,6 +166,7 @@
           (prep8w-smem-red pfx)))))
 
   ;; Emits the CTA-uniform scalar fallback for unaligned N or 2B-aligned bases.
+  ;; @opt-hot
   (def- prep8w-scalar-body ((dt sym) (has-dx0 bool) (accum-dx0 bool) (pfx str)) -> (list str)
     (au/cat-lines
       (list

@@ -1,0 +1,853 @@
+;;; CPU-only exact AST, PTX, plan, graph, config, wire and optimizer checks for batch 19. No device or daemon.
+(import sh :as sh)
+(import sjson :as j)
+(import ml.awq_gptq_serve :as aw)
+(import ml.bf16_bwd_lower :as bb)
+(import ml.bf16_lower :as bl)
+(import ml.cuda_dcn_fused :as cf)
+(import ml.cuda_dcn_tc_bwd :as cb)
+(import ml.cuda_dcn_tc_dw :as cd)
+(import ml.cuda_dotcompress_bwd :as dc)
+(import ml.tensor :as ten)
+(import ml.graph :as gr)
+(import ml.fuse :as fu)
+(import ml.recsys :as rec)
+
+;; FNV-1a style hash over bytes, kept in fixnum range by masking.
+(def- hgo ((s str) (i i64) (n i64) (a i64)) -> i64
+  (if (fx>= i n) a (hgo s (fx+ i 1) n (fxand (fx* (fxxor a (byte s i)) 1099511628211) 4503599627370495))))
+;; Length and hash of a string.
+(def- hs ((s str)) -> (list i64) (list (len s) (hgo s 0 (len s) 1469598103934665)))
+;; Length and hash of a value in sexp form.
+(def- hx ((x any)) -> (list i64) (hs (format-sexp x)))
+;; Capture a result or its exact error.
+(def- tr ((label str) (f (fn () any !try))) -> any !try (list label (xa-try f)))
+;; Widen a deliberately malformed value to any.
+(def- anyv ((x any)) -> any x)
+
+;; Every fused DCN kernel variant, with verified forms and a rejected AST.
+(def- cf-asts () -> (list any)
+  (list
+    (hx (cf/dcn-cross-fwd-ast 'f32 t 'relu 128)) (hx (cf/dcn-cross-fwd-ast 'f32 nil 'none 127))
+    (hx (cf/dcn-cross-fwd-ast 'f32 t 'silu 256)) (hx (cf/dcn-cross-fwd-ast 'f32 nil 'silu 1))
+    (hx (cf/dcn-cross-fwd-ast 'bf16 t 'relu 7)) (hx (cf/dcn-cross-fwd-ast 'f16 nil 'silu 64))
+    (hx (cf/dcn-cross-fwd-nat-ast 'bf16 7)) (hx (cf/dcn-cross-fwd-nat-ast 'f16 0))
+    (hx (cf/dcn-cross-bwd-ast 'f32 t t t 128)) (hx (cf/dcn-cross-bwd-ast 'f32 nil nil nil 3))
+    (hx (cf/dcn-cross-bwd-ast 'bf16 t t t 128)) (hx (cf/dcn-cross-bwd-ast 'bf16 nil nil nil 128))
+    (hx (cf/dcn-cross-bwd-ast 'f16 t nil t 6)) (hx (cf/dcn-cross-bwd-ast 'f16 nil t nil 2))
+    (hx (cf/dcn-cross-bwd-ast 'bf16 t t t 7)) (hx (cf/dcn-cross-bwd-ast 'f16 nil nil nil 1))
+    (hx (cf/dcn-cross-bwd-dbias-odd-ast 'bf16)) (hx (cf/dcn-cross-bwd-dbias-odd-ast 'f16))
+    (hx (cf/dcn-cross-bwd-dbias-final-ast 'f32)) (hx (cf/dcn-cross-bwd-dbias-final-ast 'bf16))
+    (hx (cf/dcn-cross-bwd-dbias-final-ast 'f16))
+    (hx (cf/dcn-kernel-verified (cf/dcn-cross-fwd-ast 'bf16 t 'relu 7)))
+    (hx (cf/dcn-kernel-verified (cf/dcn-cross-bwd-ast 'f16 t t t 128)))
+    (cf/dcn-kernel-verified '(bogus))))
+;; Fused DCN predicates, grids, blocks and split choices at their boundaries.
+(def- cf-all () -> any
+  (list (cf-asts)
+    (list (cf/dcn-dt-ok-p 'f32) (cf/dcn-dt-ok-p 'u8) (cf/dcn-dt-ok-p 3) (cf/dcn-act-ok-p 'silu) (cf/dcn-act-ok-p 'gelu) (cf/dcn-act-ok-p nil)
+          (cf/dcn-vec8-p 'bf16 128) (cf/dcn-vec8-p 'bf16 0) (cf/dcn-vec8-p 'bf16 -4) (cf/dcn-vec8-p 'f32 128)
+          (cf/dcn-odd-half-p 'f16 7) (cf/dcn-odd-half-p 'f16 -1) (cf/dcn-odd-half-p 'f32 7) (cf/dcn-f32-2d-p 127) (cf/dcn-f32-2d-p 128))
+    (list (cf/dcn-cross-fwd-grid 'f32 1000 128) (cf/dcn-cross-fwd-grid 'f32 1 1) (cf/dcn-cross-fwd-grid 'bf16 100000 100000)
+          (cf/dcn-cross-fwd-grid 'f16 0 7) (cf/dcn-cross-fwd-grid 'f32 -5 128) (cf/dcn-cross-fwd-block)
+          (cf/dcn-bwd-splits 1 128) (cf/dcn-bwd-splits 100000 128) (cf/dcn-bwd-splits 100000 100000) (cf/dcn-bwd-splits 17 1)
+          (cf/dcn-bwd-splits 0 0) (cf/dcn-bwd-tile-rows 1000 7) (cf/dcn-bwd-tile-rows 1000 0) (cf/dcn-bwd-tile-rows 0 3)
+          (cf/dcn-cross-bwd-grid 'bf16 t 1000 7) (cf/dcn-cross-bwd-grid 'bf16 nil 1000 128) (cf/dcn-cross-bwd-grid 'f32 t 0 0)
+          (cf/dcn-cross-bwd-block 'f16 7) (cf/dcn-cross-bwd-dbias-odd-grid 1000 7) (cf/dcn-cross-bwd-dbias-odd-grid 0 0)
+          (cf/dcn-cross-bwd-dbias-odd-block) (cf/dcn-cross-bwd-dbias-final-grid 'f32 1000)
+          (cf/dcn-cross-bwd-dbias-final-grid 'bf16 7) (cf/dcn-cross-bwd-dbias-final-grid 'f16 0) (cf/dcn-cross-bwd-dbias-final-block))))
+
+;; All six backward-prep PTX entries plus names, grids and clamped shapes.
+(def- cb-all () -> any
+  (list (list (hs (string-join (cb/dcn-tc-bwd-prep8w-ptx 'bf16 t) "\n")) (hs (string-join (cb/dcn-tc-bwd-prep8w-ptx 'bf16 nil) "\n"))
+              (hs (string-join (cb/dcn-tc-bwd-prep8w-ptx 'f16 t) "\n")) (hs (string-join (cb/dcn-tc-bwd-prep8w-ptx 'f16 nil) "\n"))
+              (hs (string-join (cb/dcn-tc-bwd-prep8w-nodx0-ptx 'bf16) "\n")) (hs (string-join (cb/dcn-tc-bwd-prep8w-nodx0-ptx 'f16) "\n")))
+        (list (cb/dcn-tc-bwd-prep8w-name 'bf16 t) (cb/dcn-tc-bwd-prep8w-name 'f16 nil) (cb/dcn-tc-bwd-prep8w-nodx0-name 'bf16)
+              (cb/dcn-tc-bwd-prep8w-block) (cb/dcn-tc-bwd-prep8w-grid-x 0) (cb/dcn-tc-bwd-prep8w-grid-x 257) (cb/dcn-tc-bwd-prep8w-grid-x -100)
+              (cb/dcn-tc-bwd-prep8w-grid-y 100000 2048) (cb/dcn-tc-bwd-prep8w-grid-y 100000 1024) (cb/dcn-tc-bwd-prep8w-grid-y 100 1024)
+              (cb/dcn-tc-bwd-prep8w-grid-y 100000 512) (cb/dcn-tc-bwd-prep8w-grid-y 1 1) (cb/dcn-tc-bwd-prep8w-grid-y 0 0) (cb/dcn-tc-bwd-prep8w-grid-y -9 4096))))
+
+;; Split-K dW and reduction PTX for both dtypes and targets, plus eligibility and tile math.
+(def- cd-all () -> any
+  (list (list (hs (cd/dcn-tc-wide-bwd-dw-ptx-for "sm_80" 'bf16)) (hs (cd/dcn-tc-wide-bwd-dw-ptx-for "sm_90" 'f16))
+              (hs (cd/dcn-tc-wide-bwd-dw4-ptx-for "sm_80" 'f16)) (hs (cd/dcn-tc-wide-bwd-dw4-ptx-for "sm_90" 'bf16))
+              (hs (cd/dcn-tc-wide-bwd-dw-red-ptx-for "sm_80" 'bf16)) (hs (cd/dcn-tc-wide-bwd-dw-red-ptx-for "sm_90" 'f16))
+              (hs (cd/dcn-tc-wide-bwd-dw-red4-ptx-for "sm_80" 'f16)) (hs (cd/dcn-tc-wide-bwd-dw-red4-ptx-for "sm_90" 'bf16))
+              (hs (cd/dcn-tc-wide-bwd-dw-ptx 'f16)) (hs (cd/dcn-tc-wide-bwd-dw4-ptx 'bf16))
+              (hs (cd/dcn-tc-wide-bwd-dw-red-ptx 'f16)) (hs (cd/dcn-tc-wide-bwd-dw-red4-ptx 'bf16)))
+        (list (cd/dcn-tc-wide-bwd-dw-eligible-p 64 128 256) (cd/dcn-tc-wide-bwd-dw-eligible-p 63 128 256)
+              (cd/dcn-tc-wide-bwd-dw-eligible-p 4096 4096 8192) (cd/dcn-tc-wide-bwd-dw-eligible-p 72 72 512)
+              (cd/dcn-tc-wide-bwd-dw-splits 64 128 256) (cd/dcn-tc-wide-bwd-dw-splits 64 128 1048576)
+              (cd/dcn-tc-wide-bwd-dw-splits 8192 8192 16384) (cd/dcn-tc-wide-bwd-dw-splits 0 0 0) (cd/dcn-tc-wide-bwd-dw-splits -64 128 256)
+              (cd/dcn-tc-wide-bwd-dw-grid-x 65 129) (cd/dcn-tc-wide-bwd-dw-grid-y 64 128 8192) (cd/dcn-tc-wide-bwd-dw-block)
+              (cd/dcn-tc-wide-bwd-dw-smem-bytes) (cd/dcn-tc-wide-bwd-dw-ws-elems 64 128 256) (cd/dcn-tc-wide-bwd-dw-ws-elems 64 128 8192)
+              (cd/dcn-tc-wide-bwd-dw-red-grid-x 65 129) (cd/dcn-tc-wide-bwd-dw-name 'bf16) (cd/dcn-tc-wide-bwd-dw4-name 'f16)
+              (cd/dcn-tc-wide-bwd-dw-red-name 'bf16) (cd/dcn-tc-wide-bwd-dw-red4-name 'f16))))
+
+;; DotCompress phase ASTs for every dtype, verified forms, grids and pair counts.
+(def- dc-all () -> any
+  (list (list (hx (dc/dc-bwd-du-ast 'f32)) (hx (dc/dc-bwd-du-ast 'bf16)) (hx (dc/dc-bwd-du-ast 'f16))
+              (hx (dc/dc-bwd-dw-dbias-ast 'f32)) (hx (dc/dc-bwd-dw-dbias-ast 'bf16)) (hx (dc/dc-bwd-dw-dbias-ast 'f16))
+              (hx (dc/dc-bwd-dx-ast 'f32)) (hx (dc/dc-bwd-dx-ast 'bf16)) (hx (dc/dc-bwd-dx-ast 'f16))
+              (hx (dc/dc-bwd-du-ast 'u8)) (hx (dc/dc-bwd-dx-ast 'u8))
+              (hx (dc/dc-kernel-verified (dc/dc-bwd-du-ast 'bf16))) (hx (dc/dc-kernel-verified (dc/dc-bwd-dx-ast 'f32)))
+              (dc/dc-kernel-verified '(bogus)))
+        (list (dc/dc-dt-ok-p 'f32) (dc/dc-dt-ok-p 'u8) (dc/dc-half-dt-p 'f16) (dc/dc-half-dt-p 'f32)
+              (dc/dc-num-pairs 0) (dc/dc-num-pairs 1) (dc/dc-num-pairs 16) (dc/dc-num-pairs -3)
+              (dc/dc-bwd-du-grid 100 120) (dc/dc-bwd-du-grid 0 0) (dc/dc-bwd-du-grid -5 -5)
+              (dc/dc-bwd-dw-dbias-grid 120 64) (dc/dc-bwd-dw-dbias-grid 1000000 1) (dc/dc-bwd-dw-dbias-grid 0 0)
+              (dc/dc-bwd-dx-grid 8 16 64 'f32) (dc/dc-bwd-dx-grid 8 16 64 'bf16) (dc/dc-bwd-dx-grid 8 16 63 'bf16)
+              (dc/dc-bwd-dx-grid 8 16 63 'u8) (dc/dc-bwd-dx-grid 0 0 0 'f32))))
+
+;; AST, verified GIR and PTX hash for each fused backward key.
+(def- bb-key ((ks (list str)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a)
+    (let ((k (car ks)))
+      (bb-key (cdr ks) (cons (list k (hx (bb/bwd-kernel-ast k)) (hx (bb/bwd-kernel-gir k))
+                                   (let ((p (bb/bwd-kernel-ptx k 'sm_80))) (list (car p) (if (eq (car p) 'ok) (hs (cdr p)) (cdr p))))) a)))))
+;; One launch spec as plain data, with its wire line.
+(def- spec ((s bb/BwdLaunchSpec)) -> any
+  (list (bb/bwdlaunchspec-p s) (bb/bwdlaunchspec-key s) (bb/bwdlaunchspec-grid s) (bb/bwdlaunchspec-block s) (bb/bwdlaunchspec-args s) (bb/bwd-launch-line 7 s)))
+;; Launch specs as plain data, in order.
+(def- specs ((xs (list bb/BwdLaunchSpec)) (a (list any))) -> (list any)
+  (if (null xs) (reverse a) (specs (cdr xs) (cons (spec (car xs)) a))))
+;; Keys, kernels, preloads, specs and wire lines, including unknown keys and bad targets together.
+(def- bb-all () -> any
+  (list (bb/bwd-all-kernel-keys) (bb-key (bb/bwd-all-kernel-keys) nil)
+        (bb/bwd-kernel-ast "nope") (bb/bwd-kernel-gir "nope") (bb/bwd-kernel-ptx "nope" 'sm_80)
+        (bb/bwd-kernel-ptx "dc_bwd_du_f32" 'bogus) (bb/bwd-kernel-ptx "nope" 'bogus)
+        (let ((p (bb/bwd-kernel-ptx "ln_res_bwd_bf16" 'sm_90))) (list (car p) (hs (cdr p))))
+        (list (car (bb/bwd-preload-specs nil)) (hx (bb/bwd-preload-specs (list "dc_bwd_du_f32" "dc_bwd_dx_bf16")))
+              (bb/bwd-preload-specs (list "dc_bwd_du_f32" "nope" "also-bad")) (hx (bb/bwd-preload-specs (list "dc_bwd_du_f32" "dc_bwd_du_f32"))))
+        (list (bb/ln-res-bwd-key 'bf16 128) (bb/ln-res-bwd-key 'bf16 127) (bb/ln-res-bwd-key 'f32 128) (bb/ln-res-bwd-key 'u8 0)
+              (bb/rmsnorm-res-bwd-key 'f16 0) (bb/rmsnorm-res-bwd-key 'f16 -4) (bb/rmsnorm-res-bwd-key 'f16 6))
+        (spec (bb/ln-res-bwd-launch-spec 'bf16 "h:1" "h:2" "h:3" "h:4" "h:5" "h:6" "h:7" 64 128 1.0e-5))
+        (spec (bb/ln-res-bwd-launch-spec 'f32 1 2 3 4 5 6 7 1 3 0.5))
+        (spec (bb/rmsnorm-res-bwd-launch-spec 'f16 "a" "b" "c" "d" "e" "f" 64 127 1.0e-6))
+        (spec (bb/chained-ln-bwd-launch-spec 'bf16 "a" "b" "c" "d" "e" "f" "g" "h" "i" "j" "k" 64 2048 1.0e-5))
+        (spec (bb/chained-ln-bwd-launch-spec 'f32 "a" "b" "c" "d" "e" "f" "g" "h" "i" "j" "k" 64 127 1.0e-5))
+        (spec (bb/chained-rmsnorm-bwd-launch-spec 'f16 "a" "b" "c" "d" "e" "f" "g" "h" "i" 64 128 1.0e-5))
+        (specs (bb/dc-bwd-launch-specs 'bf16 "a" "b" "c" "d" "e" "f" "g" "h" 64 16 32 24) nil)
+        (specs (bb/dc-bwd-launch-specs 'f32 1 2 3 4 5 6 7 8 1 1 1 1) nil)
+        (bb/bwd-launch-line 0 (bb/make-bwdlaunchspec "k" (list 1 2 3) (list 4 5 6) nil))
+        (bb/bwd-launch-line 9 (bb/make-bwdlaunchspec "k" (list 1 2 3) (list 4 5 6)
+          (list (list 'ro 'bf16 "h:1") (list 'mut 'f32 12) (list 's 'i32 -3) (list 'bogus 'f64 0.25) (list 'ro 'f32 'symv))))))
+
+;; One graph node.
+(def- nd ((i i64) (op sym) (dt sym) (sh (list i64)) (ins (list i64)) (a any)) -> gr/MlNode
+  (gr/make-mlnode i i 0 'op op dt sh nil 0 ins a nil))
+;; Graph nodes by index.
+(def- nmap ((xs (list gr/MlNode)) (m (map i64 gr/MlNode))) -> (map i64 gr/MlNode)
+  (if (null xs) m (nmap (cdr xs) (put m (gr/mlnode-idx (car xs)) (car xs)))))
+;; Transpose consumers covering GEMM, BMM, broadcast, fan-out, malformed attrs and outputs.
+(def- nodes () -> (list gr/MlNode)
+  (list (nd 0 'input 'bf16 (list 8 16) nil nil) (nd 1 'transpose 'bf16 (list 16 8) (list 0) (list 0 1))
+        (nd 2 'input 'bf16 (list 8 4) nil nil) (nd 3 'matmul 'bf16 (list 16 4) (list 1 2) nil)
+        (nd 4 'transpose 'bf16 (list 16 8) (list 0) (list -2 -1)) (nd 5 'relu 'bf16 (list 16 8) (list 4) nil)
+        (nd 6 'transpose 'f32 (list 16 8) (list 0) (list 0 1)) (nd 7 'matmul 'f32 (list 16 4) (list 6 2) nil)
+        (nd 8 'transpose 'f16 (list 3 16 8) (list 0) (list 1 2)) (nd 9 'input 'f16 (list 3 8 4) nil nil)
+        (nd 10 'bmm 'f16 (list 3 16 4) (list 8 9) nil)
+        (nd 11 'transpose 'bf16 (list 3 16 8) (list 0) (list 0 2)) (nd 12 'bmm 'bf16 (list 3 16 4) (list 11 9) nil)
+        (nd 13 'transpose 'bf16 (list 8 4) (list 0) (list 1 0)) (nd 14 'input 'bf16 (list 5 16 8) nil nil)
+        (nd 15 'matmul 'bf16 (list 5 16 4) (list 14 13) nil)
+        (nd 16 'transpose 'bf16 (list 5 16 8) (list 0) (list 1 2)) (nd 17 'matmul 'bf16 (list 5 16 4) (list 16 13) nil)
+        (nd 18 'transpose 'bf16 (list 16) (list 0) (list 0 1)) (nd 19 'transpose 'bf16 (list 16 8) (list 0) (list 0))
+        (nd 20 'transpose 'bf16 (list 16 8) (list 0) nil) (nd 21 'transpose 'bf16 (list 16 8) (list 0) (list 0 0))
+        (nd 22 'matmul 'bf16 (list 16 4) (list 18 2) nil) (nd 23 'matmul 'bf16 (list 16 4) (list 19 2) nil)
+        (nd 24 'matmul 'bf16 (list 16 4) (list 20 2) nil) (nd 25 'matmul 'bf16 (list 16 4) (list 21 2) nil)
+        (nd 26 'transpose 'bf16 (list 16 8) (list 0) (list 0 1)) (nd 27 'matmul 'bf16 (list 16 4) (list 26 26) nil)
+        (nd 28 'cast 'bf16 (list 8 16) (list 0) (list 'bf16)) (nd 29 'slice 'bf16 (list 4 16) (list 0) (list 0 0 4))
+        (nd 30 'transpose 'bf16 (list 16 8) (list 0) (list 0 1)) (nd 31 'matmul 'bf16 (list 16 4) (list 30 2) nil)
+        (nd 32 'add 'bf16 (list 16 8) (list 30) nil)))
+;; Skip values in map-key order.
+(def- skvals ((m (map i64 bool)) (ks (list i64)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a) (skvals m (cdr ks) (cons (get m (car ks)) a))))
+;; A skip set as its keys and values.
+(def- sksum ((m (map i64 bool))) -> any (list (map-keys m) (skvals m (map-keys m) nil)))
+;; Tensor dtype, shape, strides, offset and content identity.
+(def- ts ((t ten/Tensor)) -> any (list (ten/tensor-dtype t) (ten/tensor-shape t) (ten/tensor-strides t) (ten/tensor-offset t) (ten/tensor-id-lo t) (ten/tensor-id-hi t)))
+;; Tensor summaries, in order.
+(def- tsl ((xs (list ten/Tensor)) (a (list any))) -> (list any) (if (null xs) (reverse a) (tsl (cdr xs) (cons (ts (car xs)) a))))
+;; Parameter summaries in map-key order, so key order stays pinned.
+(def- msum ((m (map str ten/Tensor)) (ks (list str)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a) (msum m (cdr ks) (cons (list (car ks) (ts (get m (car ks)))) a))))
+;; Parameter keys and summaries.
+(def- mall ((m (map str ten/Tensor))) -> any (list (map-keys m) (msum m (map-keys m) nil)))
+;; Deterministic float inputs.
+(def- fl ((n i64) (i i64) (a (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse a) (fl n (fx+ i 1) (cons (f64/ (f64 (fx- (fxmod (fx* i 37) 193) 96)) 64.0) a))))
+;; Deterministic ids.
+(def- ids ((n i64) (m i64) (i i64) (a (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse a) (ids n m (fx+ i 1) (cons (fxmod (fx* i 7) m) a))))
+
+;; Precision decisions, transpose folding, wire lines and every RecSys model graph.
+(def- bl-all () -> any
+  (let* ((ns (nodes)) (nm (nmap ns (map))) (sk (bl/half-fold-skips ns nm (list 26 999)))
+         (mp (bl/init-mtml 7 8 16 12 8 4 2)) (x (ten/tensor-from-f32-list (list 3 8) (fl 24 0 nil)))
+         (y (ten/tensor-from-f32-list (list 3 2) (fl 6 0 nil)))
+         (sp (bl/init-session 31 32 8 16 4 16))
+         (sids (ten/tensor-from-i64-list (list 2 8) (ids 16 32 0 nil)))
+         (u (ten/tensor-from-f32-list (list 2 4) (fl 8 0 nil))) (sy (ten/tensor-from-f32-list (list 2 1) (fl 2 0 nil)))
+         (cfg (rec/make-dlrmcfg 6 8 (list "t0" "t1") (list 1 1) (list 16 8) (list 16 8 1) 'sum))
+         (dense (get (rec/init-dlrm cfg (cons 11 12)) "dense")))
+    (list
+      (list (bl/half-dt-p 'bf16) (bl/half-dt-p 'f32) (bl/float-dt-p 'f64) (bl/float-dt-p 'i32)
+            (bl/cast-native-p 'f32 'bf16) (bl/cast-native-p 'f32 'f64) (bl/cast-native-p 'i32 'bf16) (bl/cast-native-p 'bf16 'f16)
+            (bl/wide-dt 'f16) (bl/wide-dt 'i64) (bl/half-src-dt 'add ns) (bl/half-src-dt 'cast ns) (bl/half-src-dt 'add nil)
+            (bl/cast-native-line 'bf16 "h:3") (bl/prec-ok-p 'f16-legacy) (bl/prec-ok-p 'i32) (bl/prec-half-dt 'bf16-pure)
+            (bl/prec-half-dt 'f16-legacy) (bl/prec-half-dt 'bogus) (bl/prec-pure-p 'f16) (bl/prec-legacy-p 'f16)
+            (bl/mtml-batched-p 'f32) (bl/mtml-batched-p 'bf16-legacy) (bl/mtml-batched-p 'bogus))
+      (list (bl/half-native-node-p (get nm 3)) (bl/half-native-node-p (get nm 1)) (bl/half-native-node-p (get nm 7))
+            (bl/half-native-node-p (get nm 5)) (bl/half-native-node-p (get nm 29))
+            (bl/half-native-step-p (fu/make-fusedstep 0 'rt-op nil nil nil nil nil nil nil nil (get nm 3)))
+            (bl/half-native-step-p (fu/make-fusedstep 0 'fused-kernel nil nil nil nil nil nil nil nil (get nm 3)))
+            (bl/native-cast-node-p (get nm 28) (list (nd 99 'input 'f32 (list 8 16) nil nil)))
+            (bl/native-cast-node-p (get nm 28) nil) (bl/native-cast-node-p (get nm 3) ns))
+      (sksum sk) (sksum (bl/half-fold-skips ns nm nil)) (sksum (bl/half-fold-skips nil (map) (list 1 2)))
+      (sksum (bl/half-fold-skips ns nm (anyv (cons 1 26)))) (sksum (bl/half-fold-skips ns nm (list 1 1 8 13 30)))
+      (list (bl/half-views-folded-p ns sk) (bl/half-views-folded-p nil sk)
+            (bl/half-views-folded-p (list (get nm 1) (get nm 3)) sk) (bl/half-views-folded-p (list (get nm 29)) sk)
+            (bl/half-folded-p (get nm 1) (map "__cuda:tskip" sk)) (bl/half-folded-p (get nm 4) (map "__cuda:tskip" sk))
+            (bl/half-folded-p (get nm 1) (map)) (bl/half-folded-p (get nm 1) (map "x" 1)))
+      (list (bl/half-view-line 'transpose (get nm 0) (list 0 1) "h:1")
+            (bl/half-view-line 'permute (nd 0 'input 'bf16 (list 2 3 4) nil nil) (list (list 2 0 1)) "h:2")
+            (bl/half-view-line 'slice (get nm 0) (list 0 2 5) "h:3")
+            (bl/half-view-line 'expand (nd 0 'input 'bf16 (list 1 4) nil nil) (list (list 3 4)) "h:4")
+            (bl/half-view-line 'transpose (get nm 0) (list 0 9) "h:5"))
+      (list (bl/half-matmul-line (list (get nm 1) (get nm 2)) (list "a" "b") t (map "__cuda:tskip" sk))
+            (bl/half-matmul-line (list (get nm 1) (get nm 2)) (list "a" "b") nil (map "__cuda:tskip" sk))
+            (bl/half-matmul-line (list (get nm 14) (get nm 13)) (list "a" "b") t (map "__cuda:tskip" sk))
+            (bl/half-matmul-line (list (get nm 16) (get nm 13)) (list "a" "b") t (map "__cuda:tskip" (map 16 t)))
+            (bl/half-matmul-line (list (get nm 8) (get nm 9)) (list "a" "b") t (map "__cuda:tskip" sk))
+            (bl/half-matmul-line (list (nd 0 'input 'bf16 (list 2 3 4 5) nil nil) (nd 1 'input 'bf16 (list 5 7) nil nil)) (list "a" "b") t (map))
+            (bl/half-matmul-line (list (nd 0 'input 'bf16 (list 2 0) nil nil) (nd 1 'input 'bf16 (list 0 7) nil nil)) (list "a" "b") t (map))
+            (bl/half-matmul-line (list (nd 0 'input 'bf16 (list 4 1 5) nil nil) (nd 1 'input 'bf16 (list 3 5 7) nil nil)) (list "a" "b") t (map))
+            (bl/half-matmul-line (list (nd 0 'input 'bf16 (list 5) nil nil) (nd 1 'input 'bf16 (list 5 7) nil nil)) (list "a" "b") t (map)))
+      (list (ts (bl/t-to x 'f32)) (ts (bl/t-to-bf16 x)) (ts (bl/t-to-f16 x)) (ts (bl/t-to-f32 (bl/t-to-bf16 x))))
+      (mall mp) (mall (bl/mtml-pack-params mp 4 2)) (mall (bl/mtml-pack-params-dt mp 4 2 'f32))
+      (mall (bl/mtml-pack-params-dt mp 4 2 'bf16)) (mall (bl/mtml-pack-params (bl/mtml-pack-params mp 4 2) 4 2))
+      (list (tsl (bl/mtml-forward 'f32 mp 4 2 x) nil) (tsl (bl/mtml-forward 'bf16-pure mp 4 2 x) nil)
+            (tsl (bl/mtml-forward 'f16-legacy mp 4 2 x) nil) (tsl (bl/mtml-forward-unbatched 'bf16-pure mp 4 2 x) nil)
+            (tsl (bl/mtml-forward-batched 'f16 (bl/mtml-pack-params mp 4 2) 4 2 x) nil)
+            (ts (bl/mtml-loss 'bf16-pure mp 4 2 x y)) (ts (bl/mtml-loss 'f32 mp 4 2 x y)))
+      (mall sp) (mall (bl/session-pack-qkv-params sp))
+      (list (ts (bl/session-forward 'f32 sp sids u)) (ts (bl/session-forward 'bf16-pure sp sids u))
+            (ts (bl/session-forward 'f16-legacy sp sids u)) (ts (bl/session-forward 'bogus sp sids u))
+            (ts (bl/session-loss 'bf16 sp sids u sy)))
+      (list (ts (bl/prec-linear 'f32 x (get mp "bottom.0.w") (get mp "bottom.0.b")))
+            (ts (bl/prec-linear 'bf16-legacy x (get mp "bottom.0.w") nil))
+            (ts (bl/prec-linear-keep 'f16 x (get mp "bottom.0.w") (get mp "bottom.0.b")))
+            (ts (bl/prec-linear-keep 'f32 x (get mp "bottom.0.w") nil))
+            (ts (bl/prec-matmul 'bf16 x (ten/tensor-from-f32-list (list 8 4) (fl 32 0 nil))))
+            (ts (bl/prec-mlp-fwd 'bf16-pure mp "bottom" 2 'silu t x)) (ts (bl/prec-mlp-fwd-keep 'f16-pure mp "bottom" 2 'gelu nil x))
+            (ts (bl/prec-mlp-fwd 'bf16-pure mp "bottom" 0 'bogus t x)))
+      (let ((w (ten/tensor-from-f32-list (list 32 8) (fl 256 0 nil)))
+            (ro (ten/tensor-from-i64-list (list 3) (list 0 16 32)))
+            (ix (ten/tensor-from-i64-list (list 32) (ids 32 16 0 nil)))
+            (bo (ten/tensor-from-i64-list (list 17) (ids 17 100 0 nil)))
+            (dx (ten/tensor-from-f32-list (list 8 6) (fl 48 0 nil)))
+            (lb (ten/tensor-from-f32-list (list 8 1) (fl 8 0 nil))))
+        (list (mall dense) (ts (bl/dlrm-forward 'f32 cfg dense w ro ix bo dx))
+              (ts (bl/dlrm-forward 'bf16-pure cfg dense (bl/t-to-bf16 w) ro ix bo dx))
+              (ts (bl/dlrm-loss 'f16-legacy cfg dense w ro ix bo dx lb)))))))
+
+;; A parsed AWQ or GPTQ config as plain data, or its exact error.
+(def- awcfg ((r (pair sym any))) -> any
+  (if (eq (car r) 'err) r
+    (let ((c (cdr r)))
+      (list 'ok (aw/awqconfig-n-layers c) (aw/awqconfig-dim c) (aw/awqconfig-n-heads c) (aw/awqconfig-n-kv c)
+            (aw/awqconfig-head-dim c) (aw/awqconfig-ffn c) (aw/awqconfig-vocab c) (aw/awqconfig-theta c)
+            (aw/awqconfig-eps c) (aw/awqconfig-tie-embed c) (aw/awqconfig-has-qknorm c)
+            (aw/awqconfig-quant-method c) (aw/awqconfig-group-size c) (aw/awqconfig-zero-bias c)))))
+;; Config JSON with the quantization block and extra fields spliced in.
+(def- awj ((qc str) (extra str)) -> str
+  (cat "{\"model_type\":\"qwen3\",\"num_hidden_layers\":2,\"hidden_size\":256,\"num_attention_heads\":4,"
+       "\"num_key_value_heads\":2,\"intermediate_size\":512,\"vocab_size\":1000" extra
+       ",\"quantization_config\":" qc "}"))
+;; Presets and config parsing across valid, boundary, malformed and hostile JSON.
+(def- aw-all () -> any
+  (list (awcfg (cons 'ok (aw/awq-config-qwen3-32b)))
+        (format-sexp (aw/awq-greedy))
+        (awcfg (aw/awq-parse-config-json (awj "{\"bits\":4,\"group_size\":128,\"quant_method\":\"awq\"}" ",\"head_dim\":64,\"rope_theta\":10000,\"rms_norm_eps\":0.001,\"tie_word_embeddings\":true")))
+        (awcfg (aw/awq-parse-config-json (awj "{\"bits\":4,\"group_size\":128,\"quant_method\":\"gptq\"}" "")))
+        (awcfg (aw/awq-parse-config-json "{\"num_hidden_layers\":1,\"hidden_size\":128,\"num_attention_heads\":2,\"intermediate_size\":128,\"vocab_size\":1}"))
+        (awcfg (aw/awq-parse-config-json "{\"num_hidden_layers\":1024,\"hidden_size\":65536,\"num_attention_heads\":1024,\"num_key_value_heads\":1024,\"head_dim\":4096,\"intermediate_size\":1048576,\"vocab_size\":16777216}"))
+        (awcfg (aw/awq-parse-config-json (awj "{}" "")))
+        (awcfg (aw/awq-parse-config-json (awj "null" "")))
+        (awcfg (aw/awq-parse-config-json (awj "[]" "")))
+        (awcfg (aw/awq-parse-config-json (awj "{\"bits\":8,\"group_size\":64,\"quant_method\":\"fp8\"}" "")))
+        (awcfg (aw/awq-parse-config-json (awj "{\"bits\":4,\"group_size\":64}" "")))
+        (awcfg (aw/awq-parse-config-json (awj "{\"bits\":4.0}" "")))
+        (awcfg (aw/awq-parse-config-json "[1,2]")) (awcfg (aw/awq-parse-config-json "not json"))
+        (awcfg (aw/awq-parse-config-json "{}"))
+        (awcfg (aw/awq-parse-config-json "{\"num_hidden_layers\":0,\"hidden_size\":127,\"num_attention_heads\":5,\"num_key_value_heads\":3,\"intermediate_size\":127,\"vocab_size\":0}"))
+        (awcfg (aw/awq-parse-config-json "{\"num_hidden_layers\":1,\"hidden_size\":128,\"num_attention_heads\":2,\"intermediate_size\":128,\"vocab_size\":5000000000000000000}"))
+        (awcfg (aw/awq-parse-config-json "{\"num_hidden_layers\":1,\"hidden_size\":128,\"num_attention_heads\":2,\"intermediate_size\":128,\"vocab_size\":100,\"rope_theta\":0}"))
+        (awcfg (aw/awq-parse-config-json "{\"num_hidden_layers\":1,\"hidden_size\":128,\"num_attention_heads\":2,\"intermediate_size\":128,\"vocab_size\":100,\"rms_norm_eps\":-1}"))
+        (awcfg (aw/awq-parse-config-json "{\"model_type\":7,\"num_hidden_layers\":1,\"hidden_size\":130,\"num_attention_heads\":3,\"num_key_value_heads\":1,\"intermediate_size\":128,\"vocab_size\":100}"))))
+
+;; Exact errors and boundaries for every module.
+(def- errs () -> (list any) !try
+  (list
+    (tr "cf-dt" (lambda () (cf/dcn-cross-fwd-ast 'u8 t 'relu 8)))
+    (tr "cf-act" (lambda () (cf/dcn-cross-fwd-ast 'f32 t 'gelu 8)))
+    (tr "cf-both" (lambda () (cf/dcn-cross-fwd-ast 'u8 t 'gelu 8)))
+    (tr "cf-nat" (lambda () (cf/dcn-cross-fwd-nat-ast 'f32 8)))
+    (tr "cf-grid" (lambda () (cf/dcn-cross-fwd-grid 'u8 0 0)))
+    (tr "cf-bwd" (lambda () (cf/dcn-cross-bwd-ast 'u8 t t t 7)))
+    (tr "cf-bwdgrid" (lambda () (cf/dcn-cross-bwd-grid 'u8 t 0 0)))
+    (tr "cf-block" (lambda () (cf/dcn-cross-bwd-block 'u8 7)))
+    (tr "cf-odd" (lambda () (cf/dcn-cross-bwd-dbias-odd-ast 'f32)))
+    (tr "cf-final" (lambda () (cf/dcn-cross-bwd-dbias-final-ast 'u8)))
+    (tr "cf-finalgrid" (lambda () (cf/dcn-cross-bwd-dbias-final-grid 'u8 0)))
+    (tr "cb-name" (lambda () (cb/dcn-tc-bwd-prep8w-name 'f32 t)))
+    (tr "cb-nodx0" (lambda () (cb/dcn-tc-bwd-prep8w-nodx0-name 'u8)))
+    (tr "cb-ptx" (lambda () (cb/dcn-tc-bwd-prep8w-ptx 'f32 t)))
+    (tr "cb-ptx2" (lambda () (cb/dcn-tc-bwd-prep8w-nodx0-ptx 'u8)))
+    (tr "cd-name" (lambda () (cd/dcn-tc-wide-bwd-dw-name 'f32)))
+    (tr "cd-name4" (lambda () (cd/dcn-tc-wide-bwd-dw4-name 'u8)))
+    (tr "cd-redname" (lambda () (cd/dcn-tc-wide-bwd-dw-red-name 'f32)))
+    (tr "cd-red4name" (lambda () (cd/dcn-tc-wide-bwd-dw-red4-name 'u8)))
+    (tr "cd-arch" (lambda () (cd/dcn-tc-wide-bwd-dw-ptx-for "sm_70" 'bf16)))
+    (tr "cd-arch4" (lambda () (cd/dcn-tc-wide-bwd-dw4-ptx-for "sm_90a" 'bf16)))
+    (tr "cd-archred" (lambda () (cd/dcn-tc-wide-bwd-dw-red-ptx-for "" 'f16)))
+    (tr "cd-archred4" (lambda () (cd/dcn-tc-wide-bwd-dw-red4-ptx-for "SM_80" 'f16)))
+    (tr "cd-both" (lambda () (cd/dcn-tc-wide-bwd-dw-ptx-for "sm_70" 'f32)))
+    (tr "cd-both4" (lambda () (cd/dcn-tc-wide-bwd-dw4-ptx-for "sm_70" 'u8)))
+    (tr "cd-bothred" (lambda () (cd/dcn-tc-wide-bwd-dw-red-ptx-for "sm_70" 'f32)))
+    (tr "cd-bothred4" (lambda () (cd/dcn-tc-wide-bwd-dw-red4-ptx-for "sm_70" 'u8)))
+    (tr "cd-plain" (lambda () (cd/dcn-tc-wide-bwd-dw-ptx 'f32)))
+    (tr "bb-chain" (lambda () (bb/chained-ln-bwd-launch-spec 'bf16 "a" "b" "c" "d" "e" "f" "g" "h" "i" "j" "k" 64 2049 1.0e-5)))
+    (tr "bb-chain2" (lambda () (bb/chained-rmsnorm-bwd-launch-spec 'u8 "a" "b" "c" "d" "e" "f" "g" "h" "i" 0 100000 1.0e-5)))
+    (tr "bl-act" (lambda () (bl/prec-mlp-fwd 'bf16-pure (bl/init-mtml 7 8 16 12 8 4 2) "bottom" 2 'bogus t (ten/tensor-from-f32-list (list 3 8) (fl 24 0 nil)))))
+    (tr "bl-missing" (lambda () (bl/mtml-pack-params (map) 4 2)))
+    (tr "bl-missing2" (lambda () (bl/session-pack-qkv-params (map))))
+    (tr "bl-zero" (lambda () (bl/prec-mlp-fwd 'f32 (bl/init-mtml 7 8 16 12 8 4 2) "bottom" 0 'relu t (ten/tensor-from-f32-list (list 3 8) (fl 24 0 nil)))))
+    (tr "bl-folded-nil" (lambda () (bl/half-folded-p (get (nmap (nodes) (map)) 1) nil)))
+    (tr "bl-matmul-empty" (lambda () (bl/half-matmul-line nil nil nil (map))))
+    (tr "bl-matmul-empty2" (lambda () (bl/half-matmul-line nil nil t (map))))
+    (tr "bl-matmul-norefs" (lambda () (bl/half-matmul-line (list (nd 0 'input 'bf16 (list 4 1 5) nil nil) (nd 1 'input 'bf16 (list 3 5 7) nil nil)) nil t (map))))
+    (tr "bl-matmul-badsk" (lambda () (bl/half-matmul-line (list (nd 0 'input 'bf16 (list 4 5) nil nil) (nd 1 'input 'bf16 (list 5 7) nil nil)) (list "a" "b") nil nil)))
+    (tr "bb-line-dotted" (lambda () (bb/bwd-launch-line 1 (bb/make-bwdlaunchspec "k" (list 1 2 3) (list 4 5 6) (anyv (cons (list 'ro 'f32 "h:1") 7))))))))
+
+;; Identify the failed invariant even in a multi-mode package run.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M65: " label))))
+
+;; An input, its last-2 transpose, a second input and their matmul, all in
+;; one dtype, so a graph carries no other folding candidate to hide behind.
+(def- fold-graph ((dt sym)) -> (list gr/MlNode)
+  (list (nd 0 'input dt (list 8 16) nil nil)
+        (nd 1 'transpose dt (list 16 8) (list 0) (list 0 1))
+        (nd 2 'input dt (list 8 4) nil nil)
+        (nd 3 'matmul dt (list 16 4) (list 1 2) nil)))
+
+;; Cases that a plausible simplification would get wrong. An f16-only graph
+;; folds on its own, while a 16-bit transpose nobody reads and an f32
+;; transpose feeding an f32 matmul don't. A transpose read by
+;; an add before a matmul must not fold, which catches a consumer map that
+;; keeps only the last use. Without cuBLAS the second operand and the folded
+;; checks still run before the refs, so their errors win over bad refs.
+;; Precision modes cover every alias, and an explicit nil skip set raises
+;; exactly as a missing one does not.
+(def- bf16-edge-checks () -> bool !try
+  (let* ((fan (list (nd 0 'input 'bf16 (list 8 16) nil nil)
+                    (nd 1 'transpose 'bf16 (list 16 8) (list 0) (list 0 1))
+                    (nd 2 'add 'bf16 (list 16 8) (list 1) nil)
+                    (nd 3 'input 'bf16 (list 8 4) nil nil)
+                    (nd 4 'matmul 'bf16 (list 16 4) (list 1 3) nil)))
+         (a (nd 0 'input 'bf16 (list 16 8) nil nil))
+         (b (nd 1 'input 'bf16 (list 8 4) nil nil))
+         (nil-skips (map "__cuda:tskip" nil))
+         (f16 (fold-graph 'f16)) (f32 (fold-graph 'f32)) (half (fold-graph 'bf16))
+         (unused (list (nth 0 half) (nth 1 half))))
+    (check "f16 only folds" (equal (sksum (bl/half-fold-skips f16 (nmap f16 (map)) nil)) '((1) (t))))
+    (check "unused transpose does not fold"
+           (equal (sksum (bl/half-fold-skips unused (nmap unused (map)) nil)) '(() ())))
+    (check "f32 transpose does not fold" (equal (sksum (bl/half-fold-skips f32 (nmap f32 (map)) nil)) '(() ())))
+    (check "fan-out add first folds nothing" (equal (sksum (bl/half-fold-skips fan (nmap fan (map)) nil)) '(() ())))
+    (check "fan-out matmul alone folds"
+           (equal (sksum (bl/half-fold-skips (list (nth 0 fan) (nth 1 fan) (nth 3 fan) (nth 4 fan))
+                                             (nmap fan (map)) nil))
+                  '((1) (t))))
+    (check "no cublas bad second operand before bad refs"
+           (equal (xa-try (lambda () (bl/half-matmul-line (list a (nd 1 'input 'bf16 (anyv "x") nil nil)) nil nil (map))))
+                  '#(err "Runtime type error\n")))
+    (check "no cublas bad refs"
+           (equal (xa-try (lambda () (bl/half-matmul-line (list a b) nil nil (map)))) '#(err "Expected string\n")))
+    (check "no cublas folded check before bad refs"
+           (equal (xa-try (lambda () (bl/half-matmul-line (list a b) nil nil nil-skips))) '#(err "Expected map\n")))
+    (check "prec modes"
+           (equal (list (bl/prec-ok-p 'f32) (bl/prec-ok-p 'bf16) (bl/prec-ok-p 'f16)
+                        (bl/prec-ok-p 'bf16-pure) (bl/prec-ok-p 'f16-pure)
+                        (bl/prec-ok-p 'bf16-legacy) (bl/prec-ok-p 'f16-legacy)
+                        (bl/prec-ok-p 'f64) (bl/prec-ok-p 'i32) (bl/prec-ok-p 'pure)
+                        (bl/prec-ok-p 'bf16-pure-legacy) (bl/prec-ok-p 'bogus))
+                  '(t t t t t t t nil nil nil nil nil)))
+    (check "explicit nil tskip folded"
+           (equal (xa-try (lambda () (bl/half-folded-p b nil-skips))) '#(err "Expected map\n")))
+    (check "explicit nil tskip matmul"
+           (equal (xa-try (lambda () (bl/half-matmul-line (list a b) (list "a" "b") t nil-skips)))
+                  '#(err "Expected map\n")))))
+
+;; Standalone targets, matched exactly so a removed annotation fails too.
+(def- targets () -> (list (list str))
+  '(("ann_rt" "bad-cmd-loop" "bad-token-loop" "decode-i64-loop" "kv-loop")
+    ("awq_gptq_serve" "awq-parse-config-json" "decode-layers!" "layer-handles" "load-layers" "prefill-layers!")
+    ("bf16_bwd_lower" "bwd-kernel-ast" "fmt-wire-args" "preload-loop")
+    ("bf16_lower" "collect-indexed" "consumers" "fold-skips-loop" "pure-mlp-loop")
+    ("cuda_dcn_fused" "ast-smem-fold8" "bwd-u32-word" "bwd-u64-row" "fwd-f32-row4")
+    ("cuda_dcn_tc_bwd" "prep8w-guards" "prep8w-row-math" "prep8w-scalar-body" "prep8w-vec-body")
+    ("cuda_dcn_tc_dw" "dw-compute-ki" "dw-disjoint-vs4-or" "dw-guard-disjoint" "dw-red-body")
+    ("cuda_dotcompress_bwd" "dc-dx-f32-unroll4" "dc-dx-odd-elem" "half-widen" "load-f32")))
+
+;; Build one check-only job per source file, not per transitive import.
+(def- jobs ((specs (list (list str)))) -> (list any)
+  (if (null specs) nil
+    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+           (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
+                       "--opt-notes" "--json" "--fail-on-opt-fallback")))
+      (cons (vec m args nil nil 300) (jobs (cdr specs))))))
+
+;; Require the sorted target names and status records to agree one for one.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((name (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
+           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+
+;; A timeout, a compiler error and bad JSON need different, readable diagnostics.
+(def- job-error ((m str) (r any)) -> str
+  (cond ((fx= (at r 1) 124) (cat m ": optimizer check timed out after 300s"))
+        ((not (fx= (at r 1) 0)) (cat m ": optimizer check exited " (str (at r 1)) ": " (at r 3) (at r 2)))
+        (t (cat m ": optimizer check returned malformed JSON: " (at r 2)))))
+
+;; Fail closed on compiler errors, missing jobs, malformed JSON or fallback.
+(def- verify ((specs (list (list str))) (rs (list any))) -> bool
+  (if (null specs) (check "extra result" (null rs))
+    (let* ((spec (car specs)) (m (car spec)) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (job-error m r) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check (job-error m r) (eq (car doc) 'ok)))
+           (notes (get (cdr doc) "opt_notes")))
+      (check m (and (fx= (get notes "target_bailout_count") 0)
+                    (active m (cdr spec) (get notes "targets") (get notes "target_status") 0)))
+      (verify (cdr specs) (cdr rs)))))
+
+;; Length and byte hash of each module corpus, in the order main checks it.
+;; The corpora themselves carry an individual length and hash for every AST
+;; and PTX variant plus structured plans, graphs, models and configs.
+(def- section-expected () -> (list any) '((842 3660099385743803) (300 2838845403037582) (491 3363078292945468) (500 762197601604032) (7590 2105015017450976) (12797 4448599243508318) (1413 3655928611681987)))
+
+;; Exact errors, including which validation fires first when several inputs
+;; are wrong at once and how dotted or empty inputs end.
+(def- errs-expected () -> (list any)
+  '(("cf-dt" #(err "dcn-cross-fwd-ast: unsupported dtype u8")) ("cf-act" #(err "dcn-cross-fwd-ast: unsupported activation gelu")) ("cf-both" #(err "dcn-cross-fwd-ast: unsupported dtype u8")) ("cf-nat" #(err "dcn-cross-fwd-nat-ast: requires 16-bit dtype (bf16 or f16), got f32")) ("cf-grid" #(err "dcn-cross-fwd-grid: unsupported dtype u8")) ("cf-bwd" #(err "dcn-cross-bwd-ast: unsupported dtype u8")) ("cf-bwdgrid" #(err "dcn-cross-bwd-grid: unsupported dtype u8")) ("cf-block" #(err "dcn-cross-bwd-block: unsupported dtype u8")) ("cf-odd" #(err "dcn-cross-bwd-dbias-odd-ast: requires 16-bit dtype (bf16 or f16), got f32")) ("cf-final" #(err "dcn-cross-bwd-dbias-final-ast: unsupported dtype u8")) ("cf-finalgrid" #(err "dcn-cross-bwd-dbias-final-grid: unsupported dtype u8")) ("cb-name" #(err "dcn-tc-bwd-prep8w-name: unsupported dtype f32")) ("cb-nodx0" #(err "dcn-tc-bwd-prep8w-nodx0-name: unsupported dtype u8")) ("cb-ptx" #(err "dcn-tc-bwd-prep8w-name: unsupported dtype f32")) ("cb-ptx2" #(err "dcn-tc-bwd-prep8w-nodx0-name: unsupported dtype u8")) ("cd-name" #(err "dcn-tc-wide-bwd-dw-name: unsupported dtype f32")) ("cd-name4" #(err "dcn-tc-wide-bwd-dw4-name: unsupported dtype u8")) ("cd-redname" #(err "dcn-tc-wide-bwd-dw-red-name: unsupported dtype f32")) ("cd-red4name" #(err "dcn-tc-wide-bwd-dw-red4-name: unsupported dtype u8")) ("cd-arch" #(err "dw-ptx-module: unsupported PTX target sm_70")) ("cd-arch4" #(err "dw-ptx-module: unsupported PTX target sm_90a")) ("cd-archred" #(err "dw-ptx-module: unsupported PTX target ")) ("cd-archred4" #(err "dw-ptx-module: unsupported PTX target SM_80")) ("cd-both" #(err "dcn-tc-wide-bwd-dw-name: unsupported dtype f32")) ("cd-both4" #(err "dcn-tc-wide-bwd-dw4-name: unsupported dtype u8")) ("cd-bothred" #(err "dcn-tc-wide-bwd-dw-red-name: unsupported dtype f32")) ("cd-bothred4" #(err "dcn-tc-wide-bwd-dw-red4-name: unsupported dtype u8")) ("cd-plain" #(err "dcn-tc-wide-bwd-dw-name: unsupported dtype f32")) ("bb-chain" #(err "chained_ln_bwd: cols exceeds max 2048: 2049")) ("bb-chain2" #(err "chained_rmsnorm_bwd: cols exceeds max 2048: 100000")) ("bl-act" #(err "bf16_lower: unsupported activation bogus")) ("bl-missing" #(err "bf16_lower: missing parameter bottom.0.w")) ("bl-missing2" #(err "bf16_lower: missing parameter proj.0.w")) ("bl-zero" #(err "mlp-fwd: num-layers must be positive")) ("bl-folded-nil" #(err "map-get-or: expected map")) ("bl-matmul-empty" #(err "Runtime type error\n")) ("bl-matmul-empty2" #(err "Runtime type error\n")) ("bl-matmul-norefs" #(err "Expected string\n")) ("bl-matmul-badsk" #(err "map-get-or: expected map")) ("bb-line-dotted" #(err "Runtime type error\n"))))
+
+;; Deterministic runtime stub. It prints each wire call and scripts replies by mode.
+(def- rt-stub-src () -> str
+  (cat
+    "(module ml.runtime\n"
+    "  (export RtSession make-rtsession rtsession-p rt-raw-rpc rt-download-bytes rt-upload-bytes rt-upload-f32 rt-download-f32 rt-upload-i64 rt-free rt-epoch-push rt-epoch-pop log fake-h)\n"
+    "  ;; Fake session; mode selects scripted replies.\n"
+    "  (struct RtSession (mode i64))\n"
+    "  ;; Extract request id from V1 line.\n"
+    "  (def- rid ((line str)) -> str\n"
+    "    (let ((sp (string-find line \" \" 3))) (sub line 3 sp)))\n"
+    "  ;; Command after id.\n"
+    "  (def- cmd ((line str)) -> str\n"
+    "    (let ((sp (string-find line \" \" 3))) (sub line (fx+ sp 1) (len line))))\n"
+    "  ;; Log unless quiet.\n"
+    "  (def- log ((sess RtSession) (x str)) -> bool !io (if (fx< (rtsession-mode sess) 100) (progn (print x) t) t))\n"
+    "  ;; Scripted RPC: prints command, replies by verb/mode.\n"
+    "  (def rt-raw-rpc ((sess RtSession) (line str)) -> (pair sym any) (!io !net !try)\n"
+    "    (let* ((c (cmd line)) (id (rid line)) (m (rtsession-mode sess)))\n"
+    "      (log sess (cat \"RPC \" c))\n"
+    "      (cond\n"
+    "        ((fx= m 1) (cons 'err \"transport down\"))\n"
+    "        ((fx= m 2) (cons 'ok (cat \"OK 0 payload\")))\n"
+    "        ((fx= m 3) (cons 'ok (cat \"ERR 0 ANN_INFO ERR_STALE_HANDLE nope\")))\n"
+    "        ((fx= m 4) (cons 'ok \"WAT is this\"))\n"
+    "        ((fx= m 5) (cons 'ok (cat \"OK \" id)))\n"
+    "        ((fx= m 6) (cons 'ok (cat \"OK \" id \" \")))\n"
+    "        ((fx= m 7) (cons 'ok (cat \"OK \" id \" 12x\")))\n"
+    "        ((fx= m 8) (cons 'ok (cat \"OK \" id \" 1 2 3\")))\n"
+    "        ((fx= m 9) (cons 'ok (cat \"OK \" id \" 1 x\")))\n"
+    "        ((fx>= (string-find c \"ANN_SEARCH\" 0) 0) (cons 'ok (cat \"OK \" id \" 41 42\")))\n"
+    "        ((fx>= (string-find c \"ANN_INFO\" 0) 0) (cons 'ok (cat \"OK \" id \" type=flat d=8 ntotal=3 =bad lone bytes=96 d=9\")))\n"
+    "        ((fx>= (string-find c \"ANN_CREATE\" 0) 0) (cons 'ok (cat \"OK \" id \" 17\")))\n"
+    "        ((fx>= (string-find c \"ANN_FREE\" 0) 0) (cons 'ok (cat \"OK \" id \" freed\")))\n"
+    "        (t (cons 'ok (cat \"OK \" id \" 123\"))))))\n"
+    "  ;; Bytes from list.\n"
+    "  (def- bl ((xs (list i64)) (a str)) -> str (if (null xs) a (bl (cdr xs) (cat a (bytes-byte (car xs))))))\n"
+    "  ;; Bytes: handle selects payload.\n"
+    "  (def rt-download-bytes ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)\n"
+    "    (log sess (cat \"DLB \" (str h)))\n"
+    "    (cond ((fx= h 1) (cons 'err \"dl fail\"))\n"
+    "          ((fx= h 2) (cons 'ok \"abc\"))\n"
+    "          ((fx= h 3) (cons 'ok \"\"))\n"
+    "          ((fx= h 4) (cons 'ok (bl (list 0 0 0 0 0 0 0 64) \"\")))\n"
+    "          ((fx= h 6) (cons 'ok (bl (list 5 0 0 0 0 0 0 0 0 0 0 0 0 0 0 16) \"\")))\n"
+    "          ((fx= h 5) (cons 'ok (bl (list 1 0 0 0 0 0 0 128 255 255 255 255 255 255 255 255) \"\")))\n"
+    "          (t (cons 'ok (bl (list 5 0 0 0 0 0 0 0 255 255 255 255 255 255 255 255 0 0 0 128 255 255 255 15 0 0 0 0 0 0 0 240) \"\")))))\n"
+    "  ;; Upload bytes.\n"
+    "  (def rt-upload-bytes ((sess RtSession) (dtype any) (numel i64) (raw any)) -> (pair sym any) (!io !fs !net !try)\n"
+    "    (log sess (cat \"UPB \" (str dtype) \" \" (str numel) \" \" (format-sexp raw))) (cons 'ok 77))\n"
+    "  ;; Upload f32.\n"
+    "  (def rt-upload-f32 ((sess RtSession) (fv f32-vec)) -> (pair sym any) (!io !fs !net !try)\n"
+    "    (log sess (cat \"UPF \" (str (f32-vec-len fv))))\n"
+    "    (if (fx= (f32-vec-len fv) 13) (cons 'err \"up f32 fail\") (cons 'ok (fx+ 100 (f32-vec-len fv)))))\n"
+    "  ;; Download f32.\n"
+    "  (def rt-download-f32 ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)\n"
+    "    (log sess (cat \"DLF \" (str h))) (if (fx= h 41) (cons 'ok (f32-vec-make 3 1.5)) (cons 'err \"dl f32 fail\")))\n"
+    "  ;; Upload i64.\n"
+    "  (def rt-upload-i64 ((sess RtSession) (iv i64-vec)) -> (pair sym any) (!io !fs !net !try)\n"
+    "    (log sess (cat \"UPI \" (str (i64-vec-len iv))))\n"
+    "    (if (fx= (i64-vec-len iv) 13) (cons 'err \"up i64 fail\") (cons 'ok (fx+ 200 (i64-vec-len iv)))))\n"
+    "  ;; Free.\n"
+    "  (def rt-free ((sess RtSession) (h i64)) -> (pair sym any) (!io !net !try)\n"
+    "    (log sess (cat \"FREE \" (str h))) (cons 'ok t))  ;; Epoch push.\n"
+    "  (def rt-epoch-push ((sess RtSession)) -> (pair sym any) (!io !net !try) (log sess \"EPOCH_PUSH\") (cons 'ok 1))\n"
+    "  ;; Epoch pop.\n"
+    "  (def rt-epoch-pop ((sess RtSession) (keep (list i64))) -> (pair sym any) (!io !net !try)\n"
+    "    (log sess (cat \"EPOCH_POP \" (format-sexp keep))) (cons 'ok 1))\n"
+    "  ;; Hash.\n"
+    "  (def- hg ((x str) (i i64) (a i64)) -> i64 (if (fx>= i (len x)) a (hg x (fx+ i 1) (fxmod (fx+ (fx* a 31) (byte x i)) 1000003))))\n"
+    "  ;; Fake handle.\n"
+    "  (def fake-h ((x str)) -> i64 (fx+ 1000 (hg x 0 7))))\n"))
+
+;; Small ANN spec stub for the client probe.
+(def- ann-stub-src () -> str
+  (cat
+    "(module ml.ann\n"
+    "  (export AnnSpec make-annspec AnnSearchParams make-annsearchparams annsearchparams-k ann-spec-validate ann-spec-create-args ann-search-opts ann-bitmap-from-ids)\n"
+    "  ;; Spec.\n"
+    "  (struct AnnSpec (kind sym) (d i64))\n"
+    "  ;; Params.\n"
+    "  (struct AnnSearchParams (k i64) (nprobe i64))\n"
+    "  ;; Validate: d<=0 fails.\n"
+    "  (def ann-spec-validate ((s AnnSpec)) -> (pair sym any)\n"
+    "    (if (fx<= (annspec-d s) 0) (cons 'err \"bad spec d\") (cons 'ok s)))\n"
+    "  ;; Create args.\n"
+    "  (def ann-spec-create-args ((s AnnSpec)) -> str (cat (str (annspec-kind s)) \" l2 \" (str (annspec-d s)) \" nlist=2\"))\n"
+    "  ;; Search opts.\n"
+    "  (def ann-search-opts ((p AnnSearchParams)) -> str (cat \"nprobe=\" (str (annsearchparams-nprobe p)) \" ef=9 rerank=0\"))\n"
+    "  ;; Bitmap.\n"
+    "  (def ann-bitmap-from-ids ((ids (list i64)) (nbits i64)) -> u8-vec\n"
+    "    (if (fx> nbits 1000) (error \"bitmap too big\") (u8-vec-make (fx+ (fxshr nbits 3) (if (fx= (fxand nbits 7) 0) 0 1)) 5))))\n"))
+
+;; Scripted ANN client probe: every reply shape, wire command and cleanup order.
+(def- ann-probe-src () -> str
+  (cat
+    "(import ml.runtime :as rt)\n"
+    "(import ml.ann :as ann)\n"
+    "(import ml.ann_rt :as a)\n"
+    ";; Session mode.\n"
+    "(def- s ((m i64)) -> rt/RtSession (rt/make-rtsession m))\n"
+    ";; Params.\n"
+    "(def- p () -> ann/AnnSearchParams (ann/make-annsearchparams 3 7))\n"
+    ";; I64 vec list.\n"
+    "(def- iv ((v i64-vec) (i i64) (a (list i64))) -> (list i64)\n"
+    "  (if (fx>= i (i64-vec-len v)) (reverse a) (iv v (fx+ i 1) (cons (at v i) a))))\n"
+    ";; F32 vec list.\n"
+    "(def- fv ((v f32-vec) (i i64) (a (list f64))) -> (list f64)\n"
+    "  (if (fx>= i (f32-vec-len v)) (reverse a) (fv v (fx+ i 1) (cons (at v i) a))))\n"
+    ";; Label result.\n"
+    "(def- lab ((r (pair sym any))) -> any (if (eq (car r) 'err) r (cons 'ok (iv (cdr r) 0 nil))))\n"
+    ";; Search vecs result.\n"
+    "(def- sres ((r (pair sym any))) -> any (if (eq (car r) 'err) r (list 'ok (fv (car (cdr r)) 0 nil) (iv (cdr (cdr r)) 0 nil))))\n"
+    ";; Main.\n"
+    "(def main () -> i64 (!io !fs !fs-ro !net !try)\n"
+    "  (print (format-sexp (list\n"
+    "    (a/ann-rt-raw (s 0) \"ANN_INFO 17\") (a/ann-rt-raw (s 1) \"X\") (car (a/ann-rt-raw (s 2) \"X\"))\n"
+    "    (a/ann-rt-raw (s 3) \"X\") (a/ann-rt-raw (s 4) \"X\") (a/ann-rt-raw (s 5) \"X\") (a/ann-rt-raw (s 6) \"X\")\n"
+    "    (a/ann-rt-raw (s 0) \"\") (a/ann-rt-raw (s 0) \"A\\nB\") (a/ann-rt-raw (s 0) (cat \"A\" (bytes-byte 127)))\n"
+    "    (a/ann-rt-raw (s 0) (cat \"A\" (bytes-byte 0))) (a/ann-rt-raw (s 0) \"a b  c\") (a/ann-rt-raw (s 0) (cat \"A\" (bytes-byte 128) (bytes-byte 255)))\n"
+    "    (a/ann-rt-create (s 0) (ann/make-annspec 'flat 8)) (a/ann-rt-create (s 0) (ann/make-annspec 'flat 0))\n"
+    "    (a/ann-rt-create (s 7) (ann/make-annspec 'flat 8))\n"
+    "    (a/ann-rt-train (s 0) 17 5 10) (a/ann-rt-add (s 0) 17 5 10 nil) (a/ann-rt-add (s 0) 17 5 10 6)\n"
+    "    (a/ann-rt-search (s 0) 17 5 2 (p) nil nil) (a/ann-rt-search (s 0) 17 5 2 (p) 8 9)\n"
+    "    (a/ann-rt-search (s 8) 17 5 2 (p) nil nil) (a/ann-rt-search (s 9) 17 5 2 (p) nil nil)\n"
+    "    (a/ann-rt-search (s 5) 17 5 2 (p) nil nil)\n"
+    "    (a/ann-rt-save (s 0) 17 \"/tmp/x.ann\") (a/ann-rt-save (s 0) 17 \"a b\") (a/ann-rt-save (s 0) 17 \"\")\n"
+    "    (a/ann-rt-load (s 0) \"/tmp/x.ann\" t) (a/ann-rt-load (s 0) \"/tmp/x.ann\" nil) (a/ann-rt-load (s 0) \"a\\tb\" t)\n"
+    "    (a/ann-rt-free (s 0) 17) (a/ann-rt-free (s 3) 17)\n"
+    "    (let ((r (a/ann-rt-info (s 0) 17))) (list (car r) (map-keys (cdr r)) (get (cdr r) \"d\") (get (cdr r) \"type\") (get (cdr r) \"lone\") (get (cdr r) \"\")))\n"
+    "    (a/ann-rt-info (s 3) 17) (a/ann-rt-export (s 0) 17 'centroids) (a/ann-rt-export (s 0) 17 'codebook)\n"
+    "    (a/ann-rt-export (s 0) 17 'bogus)\n"
+    "    (lab (a/ann-rt-download-labels (s 0) 42)) (lab (a/ann-rt-download-labels (s 0) 1)) (lab (a/ann-rt-download-labels (s 0) 2))\n"
+    "    (lab (a/ann-rt-download-labels (s 0) 3)) (lab (a/ann-rt-download-labels (s 0) 4)) (lab (a/ann-rt-download-labels (s 0) 5))\n"
+    "    (lab (a/ann-rt-download-labels (s 0) 6))\n"
+    "    (a/ann-rt-upload-bitmap (s 0) (list 0 3 9) 16) (a/ann-rt-upload-bitmap (s 0) nil 0) (a/ann-rt-upload-bitmap (s 0) (list 0) -1)\n"
+    "    (a/ann-rt-train-vecs (s 0) 17 (f32-vec-make 8 1.0) 2) (a/ann-rt-train-vecs (s 0) 17 (f32-vec-make 13 1.0) 2)\n"
+    "    (a/ann-rt-add-vecs (s 0) 17 (f32-vec-make 8 1.0) 2 nil) (a/ann-rt-add-vecs (s 0) 17 (f32-vec-make 8 1.0) 2 (i64-vec-make 2 3))\n"
+    "    (a/ann-rt-add-vecs (s 0) 17 (f32-vec-make 8 1.0) 2 (i64-vec-make 13 3))\n"
+    "    (sres (a/ann-rt-search-vecs (s 0) 17 (f32-vec-make 8 1.0) 2 (p) nil nil))\n"
+    "    (sres (a/ann-rt-search-vecs (s 3) 17 (f32-vec-make 8 1.0) 2 (p) 1 nil))\n"
+    "    (xa-try (lambda () (a/ann-rt-upload-bitmap (s 0) nil 2000))))))\n"
+    "  0)\n"))
+
+;; L3 RPC and allocation stub.
+(def- llama3-serve-stub-src () -> str
+  (cat
+    "(module ml.llama3_serve\n"
+    "  (import ml.runtime :as rt)\n"
+    "  (export l3-x! l3-call! l3-alloc! l3-free-all! l3-download-logits)\n"
+    "  ;; RPC with scripted plan reply.\n"
+    "  (def l3-x! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)\n"
+    "    (rt/log sess (cat \"X \" cmd))\n"
+    "    (cond ((fx>= (string-find cmd \"AWQ_PLAN\" 0) 0) (cons 'ok \"4 1000 20 300\"))\n"
+    "          ((fx>= (string-find cmd \"FAIL\" 0) 0) (cons 'err \"rpc fail\"))\n"
+    "          (t (cons 'ok \"done\"))))\n"
+    "  ;; Call.\n"
+    "  (def l3-call! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try) (rt/log sess (cat \"CALL \" cmd)) \"ok\")\n"
+    "  ;; Alloc.\n"
+    "  (def l3-alloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)\n"
+    "    (rt/log sess (cat \"ALLOC \" dt \" \" (str n))) (rt/fake-h (cat \"a\" dt (str n))))\n"
+    "  ;; Free all.\n"
+    "  (def l3-free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try) (rt/log sess (cat \"FREEALL \" (format-sexp hs))) t)\n"
+    "  ;; Logits.\n"
+    "  (def l3-download-logits ((sess rt/RtSession) (h i64)) -> f32-vec (!io !fs-ro !net !try)\n"
+    "    (rt/log sess (cat \"LOGITS \" (str h))) (f32-vec-make 2 2.5)))\n"))
+
+;; Safetensors load stub.
+(def- safetensors-stub-src () -> str
+  (cat
+    "(module ml.safetensors\n"
+    "  (import ml.runtime :as rt) (export st-load!)\n"
+    "  ;; Load by name.\n"
+    "  (def st-load! ((sess rt/RtSession) (fid i64) (name str) (dt str)) -> (pair sym any) (!io !net !try)\n"
+    "    (rt/log sess (cat \"ST \" (str fid) \" \" name \" \" dt)) (cons 'ok (rt/fake-h name))))\n"))
+
+;; CUDA graph stub.
+(def- cuda-graph-stub-src () -> str
+  (cat
+    "(module ml.cuda_graph\n"
+    "  (import ml.runtime :as rt) (export cg-begin! cg-end! cg-free! cg-run!)\n"
+    "  ;; Begin.\n"
+    "  (def cg-begin! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try) (rt/log sess \"CG_BEGIN\") (cons 'ok 1))\n"
+    "  ;; End.\n"
+    "  (def cg-end! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try) (rt/log sess \"CG_END\") (cons 'ok 55))\n"
+    "  ;; Free.\n"
+    "  (def cg-free! ((sess rt/RtSession) (g i64)) -> (pair sym any) (!io !net !try) (rt/log sess (cat \"CG_FREE \" (str g))) (cons 'ok 1))\n"
+    "  ;; Run.\n"
+    "  (def cg-run! ((sess rt/RtSession) (g i64) (sy bool) (n i64)) -> (pair sym any) (!io !net !try)\n"
+    "    (rt/log sess (cat \"CG_RUN \" (str g) \" \" (format-sexp sy) \" \" (str n))) (cons 'ok 1)))\n"))
+
+;; Transformer kernel stub.
+(def- cuda-xform-ops-stub-src () -> str
+  (cat
+    "(module ml.cuda_xform_ops\n"
+    "  (import ml.runtime :as rt) (export xf-at xf-gemm! xf-embed-fwd-v!)\n"
+    "  ;; Offset handle.\n"
+    "  (def xf-at ((h i64) (off i64)) -> str (cat (str h) \"@\" (str off)))\n"
+    "  ;; Gemm.\n"
+    "  (def xf-gemm! ((sess rt/RtSession) (a any) (b any) (c any) (batch i64) (m i64) (n i64) (k i64)\n"
+    "                 (ta bool) (tb bool) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64) (x6 i64) (al f64) (be f64))\n"
+    "    -> (pair sym any) (!io !net !try)\n"
+    "    (rt/log sess (cat \"GEMM \" (format-sexp (list a b c batch m n k ta tb x1 x2 x3 x4 x5 x6 al be)))) (cons 'ok 1))\n"
+    "  ;; Embed.\n"
+    "  (def xf-embed-fwd-v! ((sess rt/RtSession) (a any) (b any) (c any) (d any) (n i64) (e i64) (f i64) (g i64) (h any) (v i64) (q i64))\n"
+    "    -> (pair sym any) (!io !net !try)\n"
+    "    (rt/log sess (cat \"EMBED \" (format-sexp (list a b c d n e f g h v q)))) (cons 'ok 1)))\n"))
+
+;; Paged attention stub.
+(def- cuda-paged-attn-stub-src () -> str
+  (cat
+    "(module ml.cuda_paged_attn\n"
+    "  (import ml.runtime :as rt) (export pa-decode!)\n"
+    "  ;; Decode.\n"
+    "  (def pa-decode! ((sess rt/RtSession) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (k i64) (l i64) (m i64) (sc f64))\n"
+    "    -> (pair sym any) (!io !net !try) (rt/log sess (cat \"PAGED \" (format-sexp (list a b c d e f g h i k l m sc)))) (cons 'ok 1)))\n"))
+
+;; Sampling step stub.
+(def- cuda-sampling-stub-src () -> str
+  (cat
+    "(module ml.cuda_sampling\n"
+    "  (import ml.runtime :as rt) (export cs-new-step!)\n"
+    "  ;; Step.\n"
+    "  (def cs-new-step! ((sess rt/RtSession) (n i64)) -> (pair sym any) (!io !fs !net !try) (rt/log sess (cat \"STEPBUF \" (str n))) (cons 'ok 901)))\n"))
+
+;; Packed W4 size stub.
+(def- cuda-quant-w4-turbo-stub-src () -> str
+  (cat
+    "(module ml.cuda_quant_w4_turbo (export w4t-packed-numel)\n"
+    "  ;; Packed size.\n"
+    "  (def w4t-packed-numel ((n i64) (k i64)) -> i64 (fx+ (fx* n k) 3)))\n"))
+
+;; Shared serving helpers, with callbacks run in their real order.
+(def- ml-run-util-stub-src () -> str
+  (cat
+    "(module ml.ml_run_util\n"
+    "  (import ml.runtime :as rt) (import sjson :as sj) (import common_util :as _cu) (import ml.llama3_serve :as l3)\n"
+    "  (export must cfg-int j same-len flat-i64 prefill-slots zalloc-l3! upload-i32! update-i32-l3!\n"
+    "          download-i32-inline! check-err-slot! sample-logits! load-ckpt-common! load-dir-common!\n"
+    "          engine-new-epoch! gen-one-common! tf-logits-common! batch-run-common!)\n"
+    "  ;; Unwrap.\n"
+    "  (def must ((pfx str) (what str) (r (pair sym any))) -> any\n"
+    "    (if (eq (car r) 'ok) (cdr r) (error (cat pfx what \": \" (str (cdr r))))))\n"
+    "  ;; Config int.\n"
+    "  (def cfg-int ((m any) (key str) (default i64) (bad i64)) -> i64\n"
+    "    (let ((v (sj/jget-int m key default))) (if (fixnump v) v bad)))\n"
+    "  ;; Join walk.\n"
+    "  (def- j-go ((xs (list any)) (acc (list str))) -> (list str)\n"
+    "    (if (null xs) (reverse acc) (j-go (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))\n"
+    "  ;; Join.\n"
+    "  (def j ((xs (list any))) -> str (string-join (j-go xs nil) \" \"))\n"
+    "  ;; Same length.\n"
+    "  (def same-len ((ps (list any)) (n i64)) -> bool\n"
+    "    (cond ((null ps) t) ((not (fx= (length (car ps)) n)) nil) (t (same-len (cdr ps) n))))\n"
+    "  ;; Flatten.\n"
+    "  (def flat-i64 ((xs (list any)) (acc (list i64))) -> (list i64)\n"
+    "    (if (null xs) (reverse acc) (flat-i64 (cdr xs) (_cu/rev-onto (car xs) acc))))\n"
+    "  ;; Slots.\n"
+    "  (def prefill-slots ((blocks (list any)) (sl i64) (acc (list i64))) -> (list i64)\n"
+    "    (list (length blocks) sl))\n"
+    "  ;; Zero alloc.\n"
+    "  (def zalloc-l3! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)\n"
+    "    (let ((h (l3/l3-alloc! sess dt n))) (l3/l3-call! sess (j (list \"XFORM_ZERO\" h n))) h))\n"
+    "  ;; Upload.\n"
+    "  (def upload-i32! ((sess rt/RtSession) (pfx str) (xs (list i64))) -> i64 (!io !fs !net !try)\n"
+    "    (rt/log sess (cat \"UPI32 \" pfx (format-sexp xs))) (rt/fake-h (cat \"u\" (format-sexp xs))))\n"
+    "  ;; Update.\n"
+    "  (def update-i32-l3! ((sess rt/RtSession) (pfx str) (dst i64) (xs (list i64))) -> bool (!io !fs !net !try)\n"
+    "    (rt/log sess (cat \"UPDI32 \" pfx (str dst) \" \" (format-sexp xs))) t)\n"
+    "  ;; Download.\n"
+    "  (def download-i32-inline! ((sess rt/RtSession) (pfx str) (h i64) (n i64)) -> (list i64) (!io !fs-ro !net !try)\n"
+    "    (rt/log sess (cat \"DLI32 \" pfx (str h) \" \" (str n))) (if (fx= n 1) (list 42) (list 42 43)))\n"
+    "  ;; Error slot.\n"
+    "  (def check-err-slot! ((sess rt/RtSession) (pfx str) (h i64)) -> bool (!io !fs-ro !net !try) t)\n"
+    "  ;; Sample.\n"
+    "  (def sample-logits! ((sess rt/RtSession) (pfx str) (a f64) (b i64) (c f64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64))\n"
+    "    -> bool (!io !net !try) (rt/log sess (cat \"SAMPLE \" pfx (format-sexp (list a b c d e f g h i)))) t)\n"
+    "  ;; Load checkpoint: run body with fid 9.\n"
+    "  (def (load-ckpt-common! !e) ((sess rt/RtSession) (path str) (body (fn (i64) (pair sym any) !e)) (handles (fn (any) (list i64))))\n"
+    "    -> (pair sym any) (!io !net !try !e)\n"
+    "    (rt/log sess (cat \"CKPT \" path)) (rt/rt-epoch-push sess)\n"
+    "    (let ((r (funcall body 9)))\n"
+    "      (if (eq (car r) 'ok) (progn (rt/rt-epoch-pop sess (funcall handles (cdr r))) r)\n"
+    "        (progn (rt/rt-epoch-pop sess nil) r))))\n"
+    "  ;; Load dir: parse fixed config, then load.\n"
+    "  (def (load-dir-common! !e) ((fn-name str) (dir str) (parse (fn (str) (pair sym any))) (load (fn (any str) (pair sym any) !e)))\n"
+    "    -> (pair sym any) (!fs-ro !try !e)\n"
+    "    (let ((r (funcall parse \"{\\\"num_hidden_layers\\\":1,\\\"hidden_size\\\":128,\\\"num_attention_heads\\\":2,\\\"intermediate_size\\\":128,\\\"vocab_size\\\":100}\")))\n"
+    "      (if (eq (car r) 'err) r (funcall load (cdr r) (cat dir \"/model.safetensors\")))))\n"
+    "  ;; Engine epoch.\n"
+    "  (def (engine-new-epoch! !e) ((sess rt/RtSession) (build (fn () any !e)) (handles (fn (any) (list i64))))\n"
+    "    -> (pair sym any) (!io !net !try !e)\n"
+    "    (rt/rt-epoch-push sess)\n"
+    "    (let ((r (xa-try (lambda () (funcall build)))))\n"
+    "      (if (eq (at r 0) 'ok) (progn (rt/rt-epoch-pop sess (funcall handles (at r 1))) (cons 'ok (at r 1)))\n"
+    "        (progn (rt/rt-epoch-pop sess nil) (cons 'err (str (at r 1)))))))\n"
+    "  ;; Generate: prefill then two steps.\n"
+    "  (def (gen-one-common! !e) ((sess rt/RtSession) (pfx str) (b i64) (nb i64) (mb i64) (bt i64) (cx i64) (tk i64) (er i64)\n"
+    "                             (prompt (list i64)) (mn i64) (stop i64)\n"
+    "                             (prefill (fn ((list any) (list any)) (list i64) !e)) (step (fn () (list i64) !e)))\n"
+    "    -> (list i64) (!io !fs !fs-ro !net !try !e)\n"
+    "    (rt/log sess (cat \"GEN \" pfx (format-sexp (list b nb mb bt cx tk er prompt mn stop))))\n"
+    "    (list (car (funcall prefill (list prompt) (list (list 0 1)))) (car (funcall step)) (car (funcall step))))\n"
+    "  ;; Teacher force.\n"
+    "  (def (tf-logits-common! !e) ((sess rt/RtSession) (pfx str) (out str) (v i64) (b i64) (nb i64) (mb i64)\n"
+    "                               (bt i64) (cx i64) (tk i64) (lg i64) (er i64) (prompt (list i64)) (tg (list i64))\n"
+    "                               (prefill (fn ((list any) (list any)) i64 !e)) (step (fn () any !e)))\n"
+    "    -> (pair sym any) (!io !fs !fs-ro !net !try !e)\n"
+    "    (rt/log sess (cat \"TF \" pfx (format-sexp (list out v b nb mb bt cx tk lg er prompt tg))))\n"
+    "    (cons 'ok (list (funcall prefill (list prompt) (list (list 0))) (funcall step))))\n"
+    "  ;; Batch.\n"
+    "  (def (batch-run-common! !e) ((sess rt/RtSession) (pfx str) (mb2 i64) (mc i64) (nb i64) (mb i64)\n"
+    "                               (bt i64) (cx i64) (tk i64) (er i64) (ps (list any)) (wu i64) (st i64) (ch i64)\n"
+    "                               (prefill (fn ((list any) (list any)) (list i64) !e)) (step (fn () (list i64) !e)))\n"
+    "    -> (list any) (!io !fs !fs-ro !net !try !e)\n"
+    "    (rt/log sess (cat \"BATCH \" pfx (format-sexp (list mb2 mc nb mb bt cx tk er ps wu st ch))))\n"
+    "    (list 10 20 (funcall prefill ps (list (list 0) (list 1))) (list (funcall step)))))\n"))
+
+;; Scripted AWQ and GPTQ probe covering loading, engines, prefill, decode and generation.
+(def- aw-probe-src () -> str
+  (cat
+    "(import ml.runtime :as rt)\n"
+    "(import ml.awq_gptq_serve :as m)\n"
+    ";; Session.\n"
+    "(def- s () -> rt/RtSession (rt/make-rtsession 0))\n"
+    ";; Config.\n"
+    "(def- c ((qk bool) (qm sym) (tie bool)) -> m/AwqConfig\n"
+    "  (m/make-awqconfig 2 128 2 1 64 256 1000 10000.0 0.001 tie qk qm 128 (if (eq qm 'gptq) 1 0)))\n"
+    ";; Exercise one engine.\n"
+    "(def- eng ((sess rt/RtSession) (md m/AwqModel) (kv sym) (gr bool)) -> any (!io !fs !fs-ro !net !try)\n"
+    "  (let ((r (m/awq-engine-new! sess md 2 32 (m/awq-greedy) kv gr)))\n"
+    "    (if (eq (car r) 'err) r\n"
+    "      (let ((e (cdr r)))\n"
+    "        (list (m/awqengine-max-batch e) (m/awqengine-max-ctx e) (m/awqengine-gid e) (m/awqengine-kv-bytes e)\n"
+    "              (m/awq-prefill! sess e (list (list 1 2 3) (list 4 5 6)) (list (list 0) (list 1)) t)\n"
+    "              (m/awq-decode-step! sess e) (m/awq-decode-eager! sess e) (m/awq-set-tokens! sess e (list 7 8))\n"
+    "              (m/awq-generate! sess e (list 1 2) 3 99)\n"
+    "              (m/awq-teacher-force-logits! sess e (list 1 2) (list 3 4) \"/tmp/tf.safetensors\")\n"
+    "              (m/awq-generate-batch! sess e (list (list 1 2) (list 3 4)) 1 2 1)\n"
+    "              (xa-try (lambda () (m/awq-prefill! sess e (list (list 1) (list 2 3)) (list (list 0) (list 1)) nil)))\n"
+    "              (m/awq-engine-free! sess e))))))\n"
+    ";; Main.\n"
+    "(def main () -> i64 (!io !fs !fs-ro !net !try)\n"
+    "  (let* ((sess (s))\n"
+    "         (w (list (m/awq-prepare! sess) (m/awq-plan! sess 2 128 256) (m/awq-repack-awq! sess 1 2 3 4 5 6 128 256 128 0)\n"
+    "                  (m/awq-repack-gptq! sess 1 2 3 4 5 6 7 8 128 256 128 1 0)\n"
+    "                  (m/awq-load-safetensors-awq! sess 9 1 2 3 128 nil)\n"
+    "                  (m/awq-load-safetensors-awq! sess 9 1 2 3 128 (list \"a\" \"b\" \"c\"))\n"
+    "                  (m/awq-load-safetensors-gptq! sess 9 1 2 3 4 128 1 (list \"a\"))\n"
+    "                  (m/awq-w4-gemm! sess 1 2 3 4 0 0 5 6 7 8 2 128 256 0)\n"
+    "                  (m/awq-w4-dequant! sess 1 2 3 0 4 128 256)\n"
+    "                  (m/awq-qknorm-rope-kv-fp8! sess 1 2 3 4 5 6 7 8 9 10 11 2 2 1 64 16 0.001)\n"
+    "                  (m/awq-trim-scratch! sess) (m/awq-download-logits sess 44)))\n"
+    "         (r1 (m/awq-load! sess (c t 'awq nil) \"/tmp/m.safetensors\"))\n"
+    "         (r2 (m/awq-load! sess (c nil 'gptq t) \"/tmp/g.safetensors\"))\n"
+    "         (r3 (m/awq-load-dir! sess \"/tmp/dir\")))\n"
+    "    (print (format-sexp (list w\n"
+    "      (list (car r1) (m/awqmodel-handles (cdr r1)) (m/awqmodel-weight-bytes (cdr r1)) (m/awq-step-active-bytes (cdr r1) 100 'bf16) (m/awq-step-active-bytes (cdr r1) 100 'fp8))\n"
+    "      (list (car r2) (m/awqmodel-handles (cdr r2)) (m/awqmodel-weight-bytes (cdr r2)))\n"
+    "      (list (car r3) (m/awqmodel-weight-bytes (cdr r3)))\n"
+    "      (eng sess (cdr r1) 'bf16 t) (eng sess (cdr r2) 'fp8 nil)\n"
+    "      (m/awq-engine-new! sess (cdr r1) 0 32 (m/awq-greedy) 'bf16 nil)\n"
+    "      (m/awq-engine-new! sess (cdr r1) 2 32 (m/awq-greedy) 'f32 nil)\n"
+    "      (m/awq-model-free! sess (cdr r1))))))\n"
+    "  0)\n"))
+
+;; Writes the AWQ serving stubs beside the ANN stubs.
+(def- write-stubs ((d str)) -> bool (!fs !try)
+  (and (sh/write-atomic (sh/path-join d "llama3_serve.aln") (llama3-serve-stub-src) 384)
+       (sh/write-atomic (sh/path-join d "safetensors.aln") (safetensors-stub-src) 384)
+       (sh/write-atomic (sh/path-join d "cuda_graph.aln") (cuda-graph-stub-src) 384)
+       (sh/write-atomic (sh/path-join d "cuda_xform_ops.aln") (cuda-xform-ops-stub-src) 384)
+       (sh/write-atomic (sh/path-join d "cuda_paged_attn.aln") (cuda-paged-attn-stub-src) 384)
+       (sh/write-atomic (sh/path-join d "cuda_sampling.aln") (cuda-sampling-stub-src) 384)
+       (sh/write-atomic (sh/path-join d "cuda_quant_w4_turbo.aln") (cuda-quant-w4-turbo-stub-src) 384)
+       (sh/write-atomic (sh/path-join d "ml_run_util.aln") (ml-run-util-stub-src) 384)))
+;; Compiles and runs one scripted probe, returning its stdout.
+(def- run-probe ((tdir str) (name str) (src str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((probe (sh/path-join tdir (cat name ".aln"))) (bin (sh/path-join tdir (cat name ".bin")))
+         (_ (check "write probe" (sh/write-atomic probe src 384)))
+         (c (sys-exec (list "./build/alien" "-O1" "--lib-dir" tdir "--lib-dir" "lib" "--file" probe "--out-elf" bin) "")))
+    (check (cat name " compile: " (at c 1) (at c 2)) (fx= (at c 0) 0))
+    (let ((r (sys-exec (list bin "--call" "main") "")))
+      (check (cat name " run") (fx= (at r 0) 0)) (at r 1))))
+;; Compile both clients against the scripted stubs and compare their whole
+;; wire logs and every result with the parent recordings.
+(def- ann-probe ((tdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ml-dir (sh/path-join tdir "ml")) (_ (check "mkdir" (sh/mkdir-p ml-dir)))
+         (_ (check "write runtime" (sh/write-atomic (sh/path-join ml-dir "runtime.aln") (rt-stub-src) 384)))
+         (_ (check "write ann" (sh/write-atomic (sh/path-join ml-dir "ann.aln") (ann-stub-src) 384)))
+         (_ (check "write stubs" (write-stubs ml-dir))))
+    (check "ann wire log" (equal (hs (run-probe tdir "ann" (ann-probe-src))) '(3098 3319273282667530)))
+    (check "awq wire log" (equal (hs (run-probe tdir "awq" (aw-probe-src))) '(52411 2188496921795429)))))
+
+;; Run all CPU checks and the standalone optimization gate. Readable checks
+;; below pin the folding, launch-line and config results the hashes cover.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (bf16-edge-checks)
+  (check "sections" (equal (list (hx (cf-all)) (hx (cb-all)) (hx (cd-all)) (hx (dc-all))
+                                 (hx (bb-all)) (hx (bl-all)) (hx (aw-all))) (section-expected)))
+  (check "errors" (equal (errs) (errs-expected)))
+  (check "fold skips" (equal (sksum (bl/half-fold-skips (nodes) (nmap (nodes) (map)) (list 26 999))) '((1 8 13) (t t t))))
+  (check "fold dotted" (equal (sksum (bl/half-fold-skips (nodes) (nmap (nodes) (map)) (anyv (cons 1 26)))) '((8 13 26) (t t t))))
+  (check "keys" (equal (bb/bwd-all-kernel-keys) '("ln_res_bwd_f32" "ln_res_bwd_bf16" "ln_res_bwd_f16" "ln_res_bwd_vec4_bf16" "ln_res_bwd_vec4_f16" "rmsnorm_res_bwd_f32" "rmsnorm_res_bwd_bf16" "rmsnorm_res_bwd_f16" "rmsnorm_res_bwd_vec4_bf16" "rmsnorm_res_bwd_vec4_f16" "chained_ln_bwd_f32" "chained_ln_bwd_bf16" "chained_ln_bwd_f16" "chained_ln_bwd_vec4_bf16" "chained_ln_bwd_vec4_f16" "chained_rmsnorm_bwd_f32" "chained_rmsnorm_bwd_bf16" "chained_rmsnorm_bwd_f16" "chained_rmsnorm_bwd_vec4_bf16" "chained_rmsnorm_bwd_vec4_f16" "dc_bwd_du_f32" "dc_bwd_du_bf16" "dc_bwd_du_f16" "dc_bwd_dw_dbias_f32" "dc_bwd_dw_dbias_bf16" "dc_bwd_dw_dbias_f16" "dc_bwd_dx_f32" "dc_bwd_dx_bf16" "dc_bwd_dx_f16")))
+  (check "qwen" (equal (awcfg (cons 'ok (aw/awq-config-qwen3-32b))) '(ok 64 5120 64 8 128 25600 151936 1000000.0 1.0e-6 nil t awq 128 0)))
+  (sh/with-temp-dir "m65_ann" (lambda ((d str)) -> bool (ann-probe d)))
+  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (print "M65_CPU_OPT_HOT_BATCH19_OK")
+  0)

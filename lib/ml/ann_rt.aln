@@ -1,5 +1,4 @@
 ;;; lib/ml/ann_rt.aln -- Client wrappers for the alien-ml-rt CPU ANN engine (ANN_* verbs)
-;;;
 ;;; Thin imperative shell over ml.runtime's rt-raw-rpc using the frozen V1 wire
 ;;; conventions ("V1 <req-id> VERB args" -> "OK <req-id> payload" | "ERR ..."). Index
 ;;; handles name entries of the daemon's ANN table (FAISS Index* analogues); search
@@ -20,6 +19,7 @@
     (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
 
   ;; True when s contains whitespace or control bytes (which would break V1 tokenization).
+  ;; @opt-hot
   (def- bad-token-loop ((tok str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
@@ -32,6 +32,7 @@
     (and (fx> (len tok) 0) (not (bad-token-loop tok 0 (len tok)))))
 
   ;; True when cmd contains ASCII control bytes (including CR, LF, NUL, DEL) that break V1 framing.
+  ;; @opt-hot
   (def- bad-cmd-loop ((cmd str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
@@ -126,6 +127,7 @@
       (if (eq (car r) 'err) r (cons 'ok t))))
 
   ;; Collects key=value tokens into a map.
+  ;; @opt-hot
   (def- kv-loop ((toks (list str)) (m (map str str))) -> (map str str)
     (if (null toks)
       m
@@ -148,6 +150,7 @@
       (t (cons 'err (cat "ann-rt-export: expected 'centroids or 'codebook, got: " (str what))))))
 
   ;; Decodes little-endian signed 64-bit values (labels may be -1) into an i64-vec, failing on 61-bit overflow.
+  ;; @opt-hot
   (def- decode-i64-loop ((raw str) (out !i64-vec) (i i64) (n i64)) -> (pair sym any)
     (if (fx>= i n)
       (cons 'ok out)

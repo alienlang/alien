@@ -1,5 +1,4 @@
 ;;; lib/ml/bf16_bwd_lower.aln -- Pure lowering, preload, and launch-spec helpers for fused backward PTX kernels.
-;;;
 ;;; 100% pure (--caps none, 0 !dyn). Exposes kernel AST lookup, GirKernel verification, PTX emission,
 ;;; preload manifests, and launch specs / KERNEL_LAUNCH wire lines for exec_rt and RtPlan callers
 ;;; covering both cuda_bwd_fused.aln (LayerNorm/RMSNorm + Residual & Chained Norm backward) and
@@ -40,6 +39,7 @@
           "dc_bwd_dx_f32" "dc_bwd_dx_bf16" "dc_bwd_dx_f16"))
 
   ;; Returns the Alien-S-GPU kernel AST for key, or (err . message) if unknown.
+  ;; @opt-hot
   (def bwd-kernel-ast ((key str)) -> (pair sym any)
     (cond
       ((equal key "ln_res_bwd_f32") (cons 'ok (bf/ln-res-bwd-ast 'f32)))
@@ -84,6 +84,7 @@
       (if (eq (car rg) 'err) rg (pe/emit-ptx (cdr rg) arch))))
 
   ;; Builds (key . GirKernel) preload entries for the requested keys (or all keys when keys is nil).
+  ;; @opt-hot
   (def- preload-loop ((ks (list str)) (acc (list (pair str any)))) -> (pair sym any)
     (if (null ks)
       (cons 'ok (reverse acc))
@@ -96,9 +97,7 @@
   (def bwd-preload-specs ((keys (list str))) -> (pair sym any)
     (preload-loop (if (null keys) (bwd-all-kernel-keys) keys) nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Optimal kernel key dispatch & launch spec builders
-  ;; ---------------------------------------------------------------------------
 
   ;; Selects the optimal ln-res-bwd kernel key (u64 vec4 fast path for 16-bit cols % 4 == 0).
   (def ln-res-bwd-key ((dt sym) (cols i64)) -> str
@@ -214,6 +213,7 @@
       (cat pfx ":" dt ":" (if (stringp v) v (str v)))))
 
   ;; Maps fmt-wire-arg over a list of launch args.
+  ;; @opt-hot
   (def- fmt-wire-args ((xs (list any)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (fmt-wire-args (cdr xs) (cons (fmt-wire-arg (car xs)) acc))))
 

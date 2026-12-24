@@ -1,5 +1,4 @@
 ;;; lib/ml/bf16_lower.aln -- BF16 / FP16 CAST lowering helpers and mixed-precision RecSys model graphs
-;;;
 ;;; 100% pure (--caps none). Decides when a graph-level cast between f32 / f64 / bf16 / f16 lowers to the
 ;;; daemon's native CAST verb (CPU, eager CUDA, PLAN_RUN and CUDA Graphs all run the bit-exact kernels of
 ;;; ext/ml/rt_cuda_cast.h) instead of a generated PTX kernel, and builds full RecSys models (DLRM with a
@@ -28,9 +27,7 @@
           dlrm-forward dlrm-loss init-mtml mtml-pack-params mtml-pack-params-dt mtml-forward-batched mtml-forward-unbatched mtml-forward
           mtml-batched-p mtml-loss init-session session-pack-qkv-params session-forward session-loss)
 
-  ;; ---------------------------------------------------------------------------
   ;; CAST lowering decisions
-  ;; ---------------------------------------------------------------------------
 
   ;; True for the two 16-bit float dtypes.
   (def half-dt-p ((dt sym)) -> bool
@@ -57,9 +54,7 @@
   (def cast-native-line ((dst sym) (ref str)) -> str
     (cat "CAST " (str dst) " " ref))
 
-  ;; ---------------------------------------------------------------------------
   ;; 16-bit GEMM / BMM operand transpose folding for compiled CUDA plans
-  ;; ---------------------------------------------------------------------------
 
   ;; True for a 16-bit matmul / bmm node (cuBLAS Tensor-Core GEMM_EX with f32 accumulation).
   (def- half-matmul-p ((nd gr/MlNode)) -> bool
@@ -96,6 +91,7 @@
           (and (fx= pos 1) (fx= rb 2)))))
 
   ;; Records consumer (node . operand position) under each input index of every node.
+  ;; @opt-hot
   (def- consumers ((nodes (list gr/MlNode)) (acc (map i64 any))) -> (map i64 any)
     (if (null nodes)
       acc
@@ -124,6 +120,7 @@
     (fold-skips-loop nodes (consumers nodes (map)) node-map out-idxs (map)))
 
   ;; Tail loop of half-fold-skips.
+  ;; @opt-hot
   (def- fold-skips-loop ((nodes (list gr/MlNode)) (uses (map i64 any)) (node-map any) (outs (list i64))
                          (acc (map i64 bool))) -> (map i64 bool)
     (if (null nodes)
@@ -184,9 +181,7 @@
   (def- product-init ((sh (list i64))) -> i64
     (if (or (null sh) (null (cdr sh))) 1 (fx* (car sh) (product-init (cdr sh)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Graph-level casts
-  ;; ---------------------------------------------------------------------------
 
   ;; Casts x to dt, or returns x unchanged when it already has dtype dt (no graph node).
   (def t-to ((x ten/Tensor) (dt sym)) -> ten/Tensor
@@ -204,10 +199,8 @@
   (def t-to-f32 ((x ten/Tensor)) -> ten/Tensor
     (t-to x 'f32))
 
-  ;; ---------------------------------------------------------------------------
   ;; Precision-switched layers ('f32 = plain FP32, 'bf16/'f16/'bf16-pure/'f16-pure = 16-bit pure
   ;; activations, 'bf16-legacy/'f16-legacy = CR9 autocast per-layer f32 round-trip)
-  ;; ---------------------------------------------------------------------------
 
   ;; True for a supported model precision.
   (def prec-ok-p ((prec sym)) -> bool
@@ -271,6 +264,7 @@
 
   ;; Loop for pure 16-bit MLP: keeps hidden activations in dt (fuses gemm_bf16 -> f32 + bias_f32 + act -> bf16
   ;; into one paired-u32 kernel with zero bias casts); widens final layer when keep-out-p is nil.
+  ;; @opt-hot
   (def- pure-mlp-loop ((prec sym) (params (map str ten/Tensor)) (prefix str) (i i64) (n i64)
                        (act sym) (final-act-p bool) (keep-out-p bool) (x ten/Tensor)) -> ten/Tensor
     (if (fx>= i n)
@@ -312,9 +306,7 @@
   (def- bce ((logits ten/Tensor) (labels ten/Tensor)) -> ten/Tensor
     (rec/bce-with-logits logits labels nil 'mean))
 
-  ;; ---------------------------------------------------------------------------
   ;; DLRM: one TBE_FWD over all tables (f32 or 16-bit resident table), dot interaction, two MLPs
-  ;; ---------------------------------------------------------------------------
 
   ;; DLRM logits (B, 1): weights is the flat table in its storage dtype (TBE pools to f32), the dense and over
   ;; arch MLPs follow prec, the dot interaction stays f32.
@@ -334,9 +326,7 @@
                   (labels ten/Tensor)) -> ten/Tensor
     (bce (dlrm-forward prec cfg dense weights row-offs indices bag-offs dense-x) labels))
 
-  ;; ---------------------------------------------------------------------------
   ;; MTML: shared bottom, n-exp expert MLPs, per-task softmax gates (MMoE) and towers
-  ;; ---------------------------------------------------------------------------
 
   ;; Adds the n MLPs <prefix><i> (layer sizes dims from in-dim) to params.
   (def- init-mlps ((seed i64) (prefix str) (i i64) (n i64) (in-dim i64) (dims (list i64))
@@ -374,6 +364,7 @@
         (mtml-towers prec params h ex (fx+ i 1) n (cons logit acc)))))
 
   ;; Collects parameter tensors <prefix><i>.<suffix> for i = 0 .. n - 1.
+  ;; @opt-hot
   (def- collect-indexed ((params (map str ten/Tensor)) (prefix str) (suffix str) (i i64) (n i64)
                          (acc (list ten/Tensor))) -> (list ten/Tensor)
     (if (fx>= i n)
@@ -513,9 +504,7 @@
       (mtml-loss-sum (cdr logits) labels (fx+ i 1)
                      (ops/t-add acc (bce (car logits) (ten/t-slice labels 1 i (fx+ i 1)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Session ranker: item embeddings + positions, LayerNorm, self-attention block, pooled MLP head
-  ;; ---------------------------------------------------------------------------
 
   ;; Session ranker parameters: item table (V, d), positions (s, d), LayerNorm, q / k / v / o projections and a
   ;; head MLP over [pooled (d) | user features (fu)].

@@ -1,5 +1,4 @@
 ;;; lib/ml/cuda_dcn_fused.aln -- Fused DCN Cross-Net forward and backward GPU-IR kernels.
-;;;
 ;;; 100% pure (--caps none, zero dynamic effects). Fuses post-GEMM DCN cross forward and backward epilogues
 ;;; across f32, bf16, and f16 using dual-u64 (128-bit/thread) and 4x f32/thread coalesced accesses
 ;;; with deterministic 2D split-row dbias reduction and masked odd-tail stores.
@@ -62,6 +61,7 @@
   ;; Applies optional activation (none, relu, or silu) to an f32 AST expression.
   (def- ast-act-expr ((act sym) (v any)) -> any (cond ((eq act 'relu) `(max ,v 0.0)) ((eq act 'silu) (ast-silu-expr v)) (t v)))
   ;; Fixed-order 8-warp shared-memory fold for smem array sname at lane component h (0..3).
+  ;; @opt-hot
   (def- ast-smem-fold8 ((sname sym) (h i64)) -> any
     (let ((off `(+ (shl lane32 2) ,h)))
       `(+ (+ (+ (shared-at ,sname ,off) (shared-at ,sname (+ ,off 128)))
@@ -140,6 +140,7 @@
       `(put! out ,idx ,(cross-fwd-elem biased act `(at x0 ,idx) `(at y ,idx) (if biased (_cu/nm "b" k) nil) `(at x ,idx) nil))))
 
   ;; Emits 4 batched f32 column strips of DCN cross forward at row base rb.
+  ;; @opt-hot
   (def- fwd-f32-row4 ((biased bool) (act sym) (rb any)) -> any
     `(let* ((i0 i64 (+ ,rb c0)) (i1 i64 (+ ,rb c1)) (i2 i64 (+ ,rb c2)) (i3 i64 (+ ,rb c3))
             (a0 f32 (at x0 i0)) (y0 f32 (at y i0)) (x0v f32 (at x i0))
@@ -234,6 +235,7 @@
       ,@post))
 
   ;; Emits one u64 word (4 halves) of fused DCN backward at global word idx.
+  ;; @opt-hot
   (def- bwd-u64-row ((dt sym) (biased bool) (accum-dx0 bool) (write-dx bool) (idx any)) -> any
     (let* ((ox (if accum-dx0 (list `(oxw u64 (at dx0 ,idx))) nil))
            (mk-dy (lambda ((h i64)) `(* ,(ast-widen-u64 dt 'dow h) ,(ast-widen-u64 dt 'x0w h))))
@@ -280,6 +282,7 @@
                nil)))))
 
   ;; Emits one u32 word (2 halves) of fused DCN backward at global word idx.
+  ;; @opt-hot
   (def- bwd-u32-word ((dt sym) (biased bool) (accum-dx0 bool) (write-dx bool) (idx any) (k i64)) -> any
     (let* ((ox (if accum-dx0 (list `(oxw u32 (at dx0 ,idx))) nil))
            (yb0 (if biased `(+ ,(ast-widen-u32 dt 'yw nil) ,(_cu/nm "b" k)) (ast-widen-u32 dt 'yw nil)))
