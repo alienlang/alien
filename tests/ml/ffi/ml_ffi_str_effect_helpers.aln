@@ -1,0 +1,61 @@
+;; ML ffi tests: shared typed effectful helpers (deduplicated from sibling suites).
+(module ml_ffi_str_effect_helpers
+  (export
+    check-elf-all-hidden! collect-objs-syms file-count-substr obj-global-syms relay run-step! x86-64-host?)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import ml_ffi_effect_helpers :only (relay-lines))
+  (import ml_ffi_pure_helpers :only (count-lines-loop))
+  (import ml_ffi_str_pure_helpers :only (find-non-hidden-elf-globals parse-nm-posix-syms))
+
+  ;; Verifies every defined global symbol in ELF64 object obj has STV_HIDDEN visibility via readelf.
+  (def check-elf-all-hidden! ((re str) (obj str)) -> bool (!io !exec)
+    (let* ((r (sh/exec-cmd (list re "-sW" obj) ""))
+           (lines (s/split-lines (at r 1)))
+           (bad (find-non-hidden-elf-globals lines nil)))
+      (if (and (fx= (at r 0) 0) (null bad))
+        t
+        (progn (print-err (cat "[FAIL] non-HIDDEN global symbols in " obj ": " (string-join bad ", "))) nil))))
+
+  ;; Collects all defined global symbols across a list of .o files after acc (each chunk is copied once).
+  (def collect-objs-syms ((objs (list str)) (darwin bool) (acc (list str))) -> (list str) (!io !exec)
+    (if (null objs)
+      acc
+      (let* ((syms (obj-global-syms (car objs) darwin))
+             (rest (collect-objs-syms (cdr objs) darwin nil)))
+        (append acc (append syms rest)))))
+
+  ;; Counts lines of the file at path that contain needle (0 when it is missing or empty).
+  (def file-count-substr ((path str) (needle str)) -> i64 !fs-ro
+    (if (not (sh/file-p path))
+      0
+      (let ((txt (read-file path)))
+        (if (fx= (len txt) 0) 0 (count-lines-loop (s/split-lines txt) needle 0)))))
+
+  ;; Extracts defined global symbol names from an ELF64/Mach-O object via portable POSIX `nm -P`.
+  (def obj-global-syms ((obj str) (darwin bool)) -> (list str) (!io !exec)
+    (let* ((cmd (if darwin (list "nm" "-gU" "-P" obj) (list "nm" "--defined-only" "-g" "-P" obj)))
+           (r (sh/exec-cmd cmd "")))
+      (if (fx= (at r 0) 0)
+        (parse-nm-posix-syms (s/split-lines (at r 1)) nil)
+        (error (cat "nm defined globals failed on " obj ": " (at r 2))))))
+
+  ;; Relays non-empty output lines with prefix pfx.
+  (def relay ((pfx str) (txt str)) -> bool !io
+    (if (fx= (len txt) 0) t (relay-lines pfx (s/split-lines (s/rstrip-nl txt)))))
+
+  ;; Runs one command, prints [PASS]/[FAIL], relays output on failure or show-out.
+  (def run-step! ((label str) (argv (list str)) (env (list (pair str str))) (show-out bool)) -> bool (!io !exec)
+    (let* ((res (sh/exec-env env argv ""))
+           (ok (fx= (at res 0) 0)))
+      (print (cat (if ok "[PASS] " "[FAIL] ") label))
+      (if (or show-out (not ok))
+        (progn (relay "  " (at res 1)) (relay "  [err] " (at res 2)))
+        nil)
+      ok))
+
+  ;; Returns true on x86_64 Linux hosts (used to disable AVX-512 when building standalone under Valgrind).
+  (def x86-64-host? () -> bool !exec
+    (let ((r (sh/exec-cmd (list "uname" "-m") "")))
+      (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "x86_64")))))

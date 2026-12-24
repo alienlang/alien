@@ -18,6 +18,7 @@
 (import ml.bin_codec :as bc)
 (import sh :as sh)
 (import str :as s)
+(import ml_ffi_pure_helpers :only (fabs))
 
 ;; Unwraps (ok . v) or raises.
 (def- ok ((lbl str) (r (pair sym any))) -> any
@@ -116,10 +117,7 @@
 
 ;; True when every element is finite.
 (def- all-finite ((a f32-vec) (i i64)) -> bool
-  (cond ((fx>= i (len a)) t) ((f64= (at a i) (at a i)) (if (f64< (f64-abs* (at a i)) 1.0e38) (all-finite a (fx+ i 1)) nil)) (t nil)))
-
-;; |x|.
-(def- f64-abs* ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  (cond ((fx>= i (len a)) t) ((f64= (at a i) (at a i)) (if (f64< (fabs (at a i)) 1.0e38) (all-finite a (fx+ i 1)) nil)) (t nil)))
 
 ;; Median of positive samples.
 (def- median ((xs (list f64))) -> f64

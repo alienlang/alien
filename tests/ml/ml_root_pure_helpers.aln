@@ -1,0 +1,173 @@
+;; ML top-level tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_root_pure_helpers
+  (export
+    abs-f64 assert-true b1 copy-f64-loop copy-row expect-all! expect-contains! f64-lines find-leaked-sym get-row
+    has-flag? i32v-json opt-val patch-byte patch-bytes present rd-u16 rd-u32 read-cstr rep row-f64s row-i32s
+    slice-gu sort-f64s strict-flags strip-lead-us syms-to-map tsan-supp-src u16-le u32-le vec-add w4-dot)
+
+  ;; Absolute value.
+  (def abs-f64 ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Raises an error with label when cond-val is false.
+  (def assert-true ((label str) (cond-val bool)) -> bool
+    (if cond-val t (error (cat "ASSERTION FAILED: " label))))
+
+  ;; Returns a 1-byte string with byte value v & 0xFF.
+  (def b1 ((v i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand v 255))))
+
+  ;; Copies f64-vec into fresh affine !f64-vec.
+  (def copy-f64-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64-loop src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Copies d elements from src[soff..] into dst[doff..].
+  (def copy-row ((src f64-vec) (soff i64) (dst !f64-vec) (doff i64) (j i64) (d i64)) -> !f64-vec
+    (if (fx>= j d) dst (copy-row src soff (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j))) doff (fx+ j 1) d)))
+
+  ;; Checks every marker of a list against one text.
+  (def expect-all! ((label str) (haystack str) (needles (list str))) -> bool
+    (if (null needles) t (progn (expect-contains! label haystack (car needles)) (expect-all! label haystack (cdr needles)))))
+
+  ;; Asserts that a required marker substring appears in the given source or output text.
+  (def expect-contains! ((label str) (haystack str) (needle str)) -> bool
+    (if (fx>= (string-find haystack needle 0) 0)
+      t
+      (error (cat "Missing expected marker in " label ": " needle))))
+
+  ;; Formats a list of f64 as newline-delimited text.
+  (def f64-lines ((xs (list f64)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) "\n") (f64-lines (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Checks that no symbol from ks appears in exp, returning the first leaked name or "".
+  (def find-leaked-sym ((ks (list str)) (exp (map str bool))) -> str
+    (if (null ks)
+      ""
+      (let ((k (car ks)))
+        (if (or (get-or exp k nil) (get-or exp (cat "_" k) nil))
+          k
+          (find-leaked-sym (cdr ks) exp)))))
+
+  ;; Extracts row r of x[S, D] into f64-vec[D].
+  (def get-row ((x f64-vec) (r i64) (d i64)) -> f64-vec
+    (let (((b !f64-vec) (f64-vec-make d 0.0))) (copy-row x (fx* r d) b 0 0 d)))
+
+  ;; True iff flag appears in argv list.
+  (def has-flag? ((xs (list str)) (flag str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) flag) t) (t (has-flag? (cdr xs) flag))))
+
+  ;; Formats i32-vec as JSON integer array string.
+  (def i32v-json ((v i32-vec) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (cat "[" (string-join (reverse acc) ",") "]")
+      (i32v-json v (fx+ i 1) n (cons (str (i32-vec-ref v i)) acc))))
+
+  ;; Inserts f64 ascending for comparing sorted weight lists.
+  (def- ins-asc ((x f64) (xs (list f64))) -> (list f64)
+    (cond ((null xs) (list x)) ((not (f64> x (car xs))) (cons x xs)) (t (cons (car xs) (ins-asc x (cdr xs))))))
+
+  ;; Looks up optional `--flag val` in argv list.
+  (def opt-val ((xs (list str)) (flag str) (dflt str)) -> str
+    (cond ((null xs) dflt)
+          ((equal (car xs) flag) (if (null (cdr xs)) dflt (car (cdr xs))))
+          (t (opt-val (cdr xs) flag dflt))))
+
+  ;; Returns a copy of b with single byte at off replaced by val.
+  (def patch-byte ((b str) (off i64) (val i64)) -> str
+    (bytes-concat (list (sub b 0 off) (bytes-byte (fxand val 255)) (sub b (fx+ off 1) (len b)))))
+
+  ;; Returns a copy of byte string b with bytes [off, off + len(rep)) replaced by rep.
+  (def patch-bytes ((b str) (off i64) (rep str)) -> str
+    (cat (sub b 0 off) rep (sub b (fx+ off (len rep)) (len b))))
+
+  ;; Collects the non-empty compiler paths among xs.
+  (def present ((xs (list (? str))) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((and (stringp (car xs)) (fx> (len (car xs)) 0)) (present (cdr xs) (cons (str (car xs)) acc)))
+      (t (present (cdr xs) acc))))
+
+  ;; Reads a little-endian u16 from byte string b at offset off.
+  (def rd-u16 ((b str) (off i64)) -> i64
+    (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+  ;; Reads a little-endian u32 from byte string b at offset off.
+  (def rd-u32 ((b str) (off i64)) -> i64
+    (fxor (byte b off)
+          (fxor (fxshl (byte b (fx+ off 1)) 8)
+                (fxor (fxshl (byte b (fx+ off 2)) 16)
+                      (fxshl (byte b (fx+ off 3)) 24)))))
+
+  ;; Reads the NUL-terminated string at off in b, bounded by lim (empty when off is out of range).
+  (def read-cstr ((b str) (off i64) (lim i64)) -> str
+    (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (read-cstr-end b off lim))))
+
+  ;; Index of the first NUL byte at or after off in b, or lim when none comes first.
+  (def- read-cstr-end ((b str) (off i64) (lim i64)) -> i64
+    (if (or (fx>= off lim) (fx= (byte b off) 0)) off (read-cstr-end b (fx+ off 1) lim)))
+
+  ;; Repeats integer v n times.
+  (def rep ((v i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (rep v (fx- n 1) (cons v acc))))
+
+  ;; Reads k elements of f64-vec starting at base into list.
+  (def row-f64s ((v f64-vec) (base i64) (j i64) (k i64) (acc (list f64))) -> (list f64)
+    (if (fx>= j k) (reverse acc) (row-f64s v base (fx+ j 1) k (cons (f64-vec-ref v (fx+ base j)) acc))))
+
+  ;; Reads k elements of i32-vec starting at base into list.
+  (def row-i32s ((v i32-vec) (base i64) (j i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx>= j k) (reverse acc) (row-i32s v base (fx+ j 1) k (cons (i32-vec-ref v (fx+ base j)) acc))))
+
+  ;; Extracts rows [i0, i0+n) of gate[ni, d] concatenated with rows [i0, i0+n) of up[ni, d].
+  (def slice-gu ((g f64-vec) (u f64-vec) (i0 i64) (n i64) (d i64) (out !f64-vec) (r i64)) -> f64-vec
+    (if (fx>= r n)
+      out
+      (let* (((o1 !f64-vec) (copy-row g (fx* (fx+ i0 r) d) out (fx* r d) 0 d))
+             ((o2 !f64-vec) (copy-row u (fx* (fx+ i0 r) d) o1 (fx* (fx+ n r) d) 0 d)))
+        (slice-gu g u i0 n d o2 (fx+ r 1)))))
+
+  ;; Sorts a list of f64 ascending.
+  (def sort-f64s ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) acc (sort-f64s (cdr xs) (ins-asc (car xs) acc))))
+
+  ;; Strict flags shared by every C build (the library flags match rt-build-daemon's).
+  (def strict-flags () -> (list str)
+    (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
+
+  ;; Strips optional leading Mach-O '_' from a symbol name.
+  (def strip-lead-us ((nm str)) -> str
+    (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
+
+  ;; Builds an O(1) lookup set from a list of symbol names.
+  (def syms-to-map ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (syms-to-map (cdr xs) (put m (car xs) t))))
+
+  ;; TSan suppression file body: thread-leak reports whose creation stack contains the Alien actor spawn symbol.
+  (def tsan-supp-src () -> str "thread:rt_pal_spawn_thread\n")
+
+  ;; Little-endian binary readers for Pure-Alien ELF64 / Mach-O64 symbol-table verification.
+  (def u16-le ((b str) (off i64)) -> i64
+    (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+  ;; Little-endian u32 at byte offset off of b.
+  (def u32-le ((b str) (off i64)) -> i64
+    (fxor (u16-le b off) (fxshl (u16-le b (fx+ off 2)) 16)))
+
+  ;; Adds two equal-length f64-vecs.
+  (def vec-add ((a f64-vec) (b f64-vec)) -> f64-vec
+    (let* ((n (f64-vec-len a)) ((ob !f64-vec) (f64-vec-make n 0.0)))
+      (vec-add-loop a b ob 0 n)))
+
+  ;; Elementwise sum a + b into fresh f64-vec.
+  (def- vec-add-loop ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (vec-add-loop a b (f64-vec-set out i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) (fx+ i 1) n)))
+
+  ;; Dequantized W4 row dot product for moe-check.
+  (def w4-dot ((codes u8-vec) (scales f64-vec) (x f64-vec) (cbase i64) (sbase i64) (xbase i64)
+                (c i64) (cols i64) (acc f64)) -> f64
+    (if (fx>= c cols) acc
+      (let* ((q (f64 (fx- (u8-vec-ref codes (fx+ cbase c)) 8)))
+             (sc (f64-vec-ref scales (fx+ sbase (fxshr c 7))))
+             (xv (f64-vec-ref x (fx+ xbase c))))
+        (w4-dot codes scales x cbase sbase xbase (fx+ c 1) cols (f64+ acc (f64* (f64* q sc) xv)))))))

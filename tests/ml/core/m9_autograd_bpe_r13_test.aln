@@ -34,6 +34,7 @@
 (import ml.fuse_rt :as frt)
 (import ml.defkernel :as dk)
 (import ml.pytree_uniq :as pu)
+(import ml_core_pure_helpers :only (bytes-to-list repeat-str))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -87,25 +88,13 @@
     (string-join acc "")
     (all-bytes-loop (fx- b 1) (cons (bytes-byte b) acc))))
 
-;; Repeats s k times.
-(def- repeat-str ((s str) (k i64) (acc (list str))) -> str
-  (if (fx<= k 0)
-    (string-join acc "")
-    (repeat-str s (fx- k 1) (cons s acc))))
-
 ;; ---------------------------------------------------------------------------
 ;; Section 1: BPE reference algorithms (verbatim copies of the pre-round-13 bpe.aln code)
 ;; ---------------------------------------------------------------------------
 
 ;; Reference: string to byte IDs.
-(def- ref-bytes-loop ((s str) (i i64) (acc (list i64))) -> (list i64)
-  (if (fx< i 0)
-    acc
-    (ref-bytes-loop s (fx- i 1) (cons (byte s i) acc))))
-
-;; Reference: string to byte IDs.
 (def- ref-bytes ((s str)) -> (list i64)
-  (ref-bytes-loop s (fx- (len s) 1) nil))
+  (bytes-to-list s (fx- (len s) 1) nil))
 
 ;; Reference: replaces all non-overlapping left-to-right occurrences of (a, b) with new-id.
 (def- ref-replace ((ids (list i64)) (a i64) (b i64) (new-id i64) (acc (list i64))) -> (list i64)

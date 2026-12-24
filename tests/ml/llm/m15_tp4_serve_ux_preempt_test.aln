@@ -23,6 +23,8 @@
 (import ml.llama3_tokenizer :as l3t)
 (import ml.tp4_oai_server :as srv)
 (import ml_llm_test_helpers :only (iota))
+(import ml_llm_pure_helpers :only (bad-blocks cb mark-add))
+(import ml_llm_str_effect_helpers :only (count-cuda-gpus))
 
 ;; Asserts ok or aborts with label.
 (def- check! ((lbl str) (ok bool)) -> bool
@@ -275,9 +277,6 @@
 ;; 3. max_completion_tokens and multi-part chat content
 ;; ---------------------------------------------------------------------------
 
-;; Completions body with prompt "hi" plus extra members.
-(def- cb ((extra str)) -> str (cat "{\"prompt\":\"hi\"" extra "}"))
-
 ;; Chat body with messages JSON array text.
 (def- chat ((msgs str) (extra str)) -> str (cat "{\"messages\":" msgs extra "}"))
 
@@ -408,12 +407,6 @@
               (r2 (record-emits (cdr ar) (car r1) (cdr r1))))
          (kv-go (car ar) mir1 (car r2) (cdr r2) (fx+ n 1))))))
 
-;; Adds k to cnt[b] for every block b in bs.
-(def- mark-add ((bs (list i64)) (k i64) (cnt !i64-vec)) -> !i64-vec
-  (if (null bs) cnt
-    (let* ((b (car bs)) (old (at cnt b)))
-      (mark-add (cdr bs) k (i64-vec-set cnt b (fx+ old k))))))
-
 ;; Adds 1000 for each radix node's physical block.
 (def- mark-nodes ((nodes any) (ks (list any)) (cnt !i64-vec)) -> !i64-vec
   (if (null ks) cnt
@@ -434,11 +427,6 @@
 ;; Elements [0, i] of pvec pv as a list.
 (def- pv-list ((pv any) (i i64) (acc (list i64))) -> (list i64)
   (if (fx< i 0) acc (pv-list pv (fx- i 1) (cons (pvec-ref pv i) acc))))
-
-;; Counts blocks whose tag is not exactly 1 (free xor one private owner) or 1000 (one radix node).
-(def- bad-blocks ((cnt i64-vec) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc
-    (let ((v (at cnt i))) (bad-blocks cnt (fx+ i 1) n (if (or (fx= v 1) (fx= v 1000)) acc (fx+ acc 1))))))
 
 ;; Exact KV block partition: the free list, radix node blocks and live private blocks tile [0, nblocks) with no
 ;; overlap, no double ownership and no leaked block, and nfree equals the free-list length.
@@ -530,13 +518,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 5. Live 4xA100 section
 ;; ---------------------------------------------------------------------------
-
-;; Counts visible CUDA GPUs via nvidia-smi (0 when absent or ALIEN_ML_SKIP_GPU=1).
-(def- count-cuda-gpus () -> i64 (!io !exec !try)
-  (if (equal (sh/getenv-or "ALIEN_ML_SKIP_GPU" "") "1")
-    0
-    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | wc -l || echo 0") "")))
-      (if (fx= (at r 0) 0) (let ((v (s/parse-int-strict (s/trim (at r 1))))) (if (null v) 0 v)) 0))))
 
 ;; Polls path until it holds a port number (100 ms steps, up to left polls); "" on timeout.
 (def- wait-ready ((path str) (left i64)) -> str (!io !fs-ro !exec)

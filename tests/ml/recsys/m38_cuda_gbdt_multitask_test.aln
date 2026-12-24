@@ -13,10 +13,8 @@
 (import ml.runtime :as rt)
 (import ml.cuda_gbdt_oblivious :as go)
 (import ml.cuda_gbdt_multitask :as mt)
-(import ml_recsys_test_helpers :only (assert-true))
-
-(def- unwrap ((who str) (r any)) -> any
-  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat who ": " (format-sexp r)))))
+(import ml_recsys_test_helpers :only (assert-true unwrap))
+(import ml_recsys_pure_helpers :only (count-diff-i32))
 
 (def- count-sub-loop ((hay str) (ndl str) (pos i64) (acc i64)) -> i64
   (let ((idx (string-find hay ndl pos)))
@@ -503,10 +501,6 @@
     (let* ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i)))
            (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
       (max-abs-diff-f32 a b (fx+ i 1) n (if (f64> ad acc) ad acc)))))
-
-(def- count-diff-i32 ((a i32-vec) (b i32-vec) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc
-    (count-diff-i32 a b (fx+ i 1) n (if (fx= (i32-vec-ref a i) (i32-vec-ref b i)) acc (fx+ acc 1)))))
 
 (def- gen-xbin ((nf i64) (nr i64) (nw i64) (nb i64) (hm i64)) -> i32-vec
   (fill-i32 (i32-vec-make (fx* nf nw) 0) 0 (fx* nf nw)

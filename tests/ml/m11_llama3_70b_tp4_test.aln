@@ -18,6 +18,7 @@
 (import ml.runtime :as rt)
 (import ml.llama3_70b_tp4 :as l3)
 (import m11_tp4_trace_cmp :as tc)
+(import ml_root_test_helpers :only (opt))
 
 ;; Turns a failed operation into a test failure with its label and daemon response.
 (def- must ((label str) (result (pair sym any))) -> any
@@ -26,14 +27,6 @@
 ;; Stops the test at the first violated invariant.
 (def- check ((label str) (passed bool)) -> bool
   (if passed t (error label)))
-
-;; Reads a flag value with a default for the parent and its re-executed ranks.
-(def- opt ((args (list str)) (key str) (fallback str)) -> str
-  (cond
-    ((null args) fallback)
-    ((equal (car args) key)
-     (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
-    (t (opt (cdr args) key fallback))))
 
 ;; Validates integral configuration values before bootstrapping NCCL.
 (def- require-int ((label str) (value str) (lo i64) (hi i64)) -> i64

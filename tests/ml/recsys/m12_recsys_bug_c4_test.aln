@@ -21,6 +21,7 @@
 (import ml.trainer :as tr)
 (import ml.serve_pool :as sp)
 (import ml_recsys_test_helpers :only (same))
+(import ml_recsys_pure_helpers :only (make-uniform-offsets))
 
 ;; Fails unless cond-p is truthy.
 (def- assert-true ((where str) (cond-p bool)) -> bool
@@ -199,12 +200,6 @@
                ((fx= (fxmod i 5) 3) -1152921504606846976)
                (t (fx- i 32)))))
       (make-parallel-keys (fx+ i 1) n (cons k acc)))))
-
-;; Builds uniform offsets [0, stride, 2*stride, ..., b*stride].
-(def- make-uniform-offsets ((i i64) (b i64) (stride i64) (acc (list i64))) -> (list i64)
-  (if (fx> i b)
-    (reverse acc)
-    (make-uniform-offsets (fx+ i 1) b stride (cons (fx* i stride) acc))))
 
 ;; Tests dyn_emb pure validation, tiny-eps Adagrad parity with C, stale handles, bf16 specials, and parallel gather.
 (def- test-dyn-emb-regressions! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)

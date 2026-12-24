@@ -21,18 +21,13 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml.plan_opt_rt :as popt)
+(import ml_cpu_pure_helpers :only (assert-true href trap-wrapper-src))
 
 ;; Unwraps an (ok . v) result or raises a descriptive failure.
 (def- assert-ok ((label str) (res (pair sym any))) -> any
   (if (eq (car res) 'ok)
     (cdr res)
     (error (cat "FAIL [" label "]: " (str (cdr res))))))
-
-;; Asserts cond-v is true, raising label otherwise.
-(def- assert-true ((label str) (cond-v bool)) -> bool
-  (if cond-v
-    t
-    (error (cat "FAIL [" label "]"))))
 
 ;; Frees every handle in hs, verifying each succeeds.
 (def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
@@ -108,13 +103,6 @@
                 (list "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))))
     (append base extra)))
 
-;; Returns the C wrapper that arms FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO before daemon startup.
-(def- trap-wrapper-src () -> str
-  (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
-       "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
-       "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
-       "    return rt_daemon_main(argc, argv);\n}\n"))
-
 ;; Filters a directory listing down to .c and .h source files.
 (def- c-h-names ((names (list str)) (acc (list str))) -> (list str)
   (cond ((null names) acc)
@@ -165,10 +153,6 @@
 ;; Executes one batch command and returns its output handle.
 (def- batch1! ((sess rt/RtSession) (label str) (cmd str)) -> i64 (!io !fs !net !try)
   (car (assert-ok label (rt/rt-batch-run sess nil (list 0) (list cmd)))))
-
-;; Formats handle id as a batch reference ("h:<id>").
-(def- href ((h i64)) -> str
-  (cat "h:" (str h)))
 
 ;; 19-lane raw f32 bit vector containing qNaN and sNaN in both the 16-lane AVX-512 body and tail.
 (def- edge-f32-bits-19 () -> (list i64)

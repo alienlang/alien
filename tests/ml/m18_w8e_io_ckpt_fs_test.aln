@@ -25,22 +25,15 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml.runtime_bulk :as rbk)
+(import ml_root_effect_helpers :only (find-bin))
+(import ml_root_pure_helpers :only (read-cstr strip-lead-us u16-le u32-le))
+(import ml_root_str_effect_helpers :only (darwin-host?))
 
 (def- unwrap-ok! ((label str) (r (pair sym any))) -> any !io
   (if (eq (car r) 'ok) (cdr r) (error (cat "m18_w8e_io_ckpt_fs_test FAIL (" label "): " (str (cdr r))))))
 
 (def- check! ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "m18_w8e_io_ckpt_fs_test FAIL: " label))))
-
-(def- find-bin ((local-path str) (name str)) -> str (!fs-ro !exec)
-  (cond
-    ((sh/exec-p local-path) local-path)
-    ((not (null (sh/which name))) (str (sh/which name)))
-    (t local-path)))
-
-(def- darwin-host? () -> bool !exec
-  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
-    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
 
 ;; Expected 44 Wave 8E exports split by module (23 + 9 + 12 = 44).
 (def- w8e-mod-a-syms () -> (list str)
@@ -65,13 +58,6 @@
 (def- w8e-all-syms () -> (list str)
   (append (w8e-mod-a-syms) (append (w8e-mod-b-syms) (w8e-mod-c-syms))))
 
-;; Bounds-checked little-endian readers for Pure-Alien ELF64 and Mach-O 64 binary parsers.
-(def- u16-le ((b str) (off i64)) -> i64
-  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
-
-(def- u32-le ((b str) (off i64)) -> i64
-  (fxor (u16-le b off) (fxshl (u16-le b (fx+ off 2)) 16)))
-
 ;; Reads a u64 LE field, failing closed if upper 32 bits are non-zero (guards against wrap/huge values).
 (def- rd-u64-nz ((obj str) (b str) (off i64)) -> i64 !io
   (let* ((_b (check! (cat "u64 OOB in " obj) (and (fx>= off 0) (fx<= (fx+ off 8) (len b)))))
@@ -85,15 +71,6 @@
   (let ((v (rd-u64-nz obj b off)))
     (check! (cat "u64 out of bounds in " obj) (and (fx>= v 0) (fx<= v lim)))
     v))
-
-(def- read-cstr-end ((b str) (off i64) (lim i64)) -> i64
-  (if (or (fx>= off lim) (fx= (byte b off) 0)) off (read-cstr-end b (fx+ off 1) lim)))
-
-(def- read-cstr ((b str) (off i64) (lim i64)) -> str
-  (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (read-cstr-end b off lim))))
-
-(def- strip-lead-us ((nm str)) -> str
-  (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
 
 (def- all-in-list? ((xs (list str)) (ys (list str))) -> bool
   (if (null xs) t (and (not (null (member (car xs) ys))) (all-in-list? (cdr xs) ys))))

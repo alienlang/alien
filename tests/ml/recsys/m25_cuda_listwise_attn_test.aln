@@ -23,6 +23,7 @@
 (import str :as s)
 (import ml_recsys_test_helpers :only (count-sub cuda-masked-p gen-f32 lcg))
 (import ml_recsys_try_helpers :only (fails-p))
+(import ml_recsys_pure_helpers :only (dt-tol make-refs to-f64!))
 
 ;; Aborts with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -83,11 +84,6 @@
 (def- poison-kv ((src f32-vec) (mk i32-vec) (lo sym) (bb i64) (hh i64) (lk i64) (dd i64)) -> f32-vec
   (poison-kv! (f32-vec-make (len src) 0.0) src mk lo bb hh lk dd 0 (len src) (f64/ 0.0 0.0) (f64/ 1.0 0.0)))
 
-;; Copies f32-vec to f64-vec.
-(def- to-f64! ((d !f64-vec) (src f32-vec) (i i64) (n i64)) -> !f64-vec
-  (if (fx>= i n) d
-    (let (((d1 !f64-vec) (put d i (at src i)))) (to-f64! d1 src (fx+ i 1) n))))
-
 ;; Allocates an f64-vec copy of `src`.
 (def- to-f64 ((src f32-vec)) -> f64-vec
   (to-f64! (f64-vec-make (len src) 0.0) src 0 (len src)))
@@ -138,10 +134,6 @@
     (check (cat "--caps none compile failed: " (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) "OK")))
     (print "[PASS] Gate 1a: ml.cuda_listwise_attn & ml.cuda_listwise_attn_tc pure (--caps none, 0 dynamic effects, 0 bra-dot-uni)")
     t))
-
-;; Maps input keys to positional p:0..n-1 plan refs.
-(def- make-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (make-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
 
 ;; Maps kernel specs to fake positive kernel IDs for pure plan-build validation.
 (def- make-fake-kids ((ks (list lw/ListwiseAttnKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
@@ -705,10 +697,6 @@
 ;; ---------------------------------------------------------------------------
 ;; GPU runtime helpers & exact edge-row checkers
 ;; ---------------------------------------------------------------------------
-
-;; Relative L2 tolerance by storage dtype.
-(def- dt-tol ((dt sym)) -> f64
-  (cond ((eq dt 'f32) 1e-4) ((eq dt 'f16) 2e-2) (t 4e-2)))
 
 ;; Extracts integer key `key=` from a space-separated diagnostic string; fails if absent.
 (def- parse-kv-i64 ((info str) (key str)) -> i64

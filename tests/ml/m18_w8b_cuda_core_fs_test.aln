@@ -20,6 +20,8 @@
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import ml_root_pure_helpers :only (u16-le u32-le))
+(import ml_root_str_effect_helpers :only (darwin-p))
 
 (def- check! ((msg str) (ok bool)) -> bool !io
   (if ok t (error (cat "m18_w8b_cuda_core_fs_test FAIL: " msg))))
@@ -28,18 +30,9 @@
   (let ((local (sh/path-join "build" name)))
     (if (sh/file-p local) local name)))
 
-(def- darwin-p () -> bool !exec
-  (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin"))
-
 (def- x86-64-p () -> bool !exec
   (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (or (equal m "x86_64") (equal m "amd64"))))
-
-(def- u16-le ((b str) (o i64)) -> i64
-  (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8)))
-
-(def- u32-le ((b str) (o i64)) -> i64
-  (fxor (u16-le b o) (fxshl (u16-le b (fx+ o 2)) 16)))
 
 ;; Overflow-safe bounded u64 reader: validates upper 32 bits before shifting so high bits
 ;; (0x80/0x40/0x20/0x10 in byte 7) can never be silently truncated by tagged fixnums.

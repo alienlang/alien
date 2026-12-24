@@ -29,6 +29,7 @@
 (import fs_safe :as fs-safe)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_pure_helpers :only (max-rel-loop))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -67,14 +68,6 @@
 ;; Largest |a[i] - b[i]| / max(1, |b[i]|); 1e30 on a length mismatch or NaN.
 (def- max-rel ((a f32-vec) (b f32-vec)) -> f64
   (if (not (fx= (len a) (len b))) 1.0e30 (max-rel-loop a b 0 0.0)))
-
-;; Tail loop of max-rel.
-(def- max-rel-loop ((a f32-vec) (b f32-vec) (i i64) (m f64)) -> f64
-  (if (fx>= i (len b))
-    m
-    (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d (f64- x y)) (ad (if (f64< d 0.0) (f64- 0.0 d) d))
-           (ay (if (f64< y 0.0) (f64- 0.0 y) y)) (r (f64/ ad (if (f64> ay 1.0) ay 1.0))))
-      (max-rel-loop a b (fx+ i 1) (if (or (f64> r m) (not (f64= r r))) (if (f64= r r) r 1.0e30) m)))))
 
 ;; True when the two vectors are bitwise equal as f32 values (length included).
 (def- same-p ((a f32-vec) (b f32-vec)) -> bool

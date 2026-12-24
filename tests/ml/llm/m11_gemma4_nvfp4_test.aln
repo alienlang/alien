@@ -13,6 +13,7 @@
 (import ml.cuda_cublaslt :as lt)
 (import ml.gemma4_nvfp4_serve :as g4)
 (import ml_llm_test_helpers :only (f64-abs))
+(import ml_llm_pure_helpers :only (f64-pow2))
 
 ;; Unwraps an (ok . val) pair or raises with context label.
 (def- ok! ((ctx str) (r (pair sym any))) -> any !try
@@ -48,13 +49,6 @@
               (t 6.0))))
     (if (fx= (fxand nib 8) 0) v (f64- 0.0 v))))
 
-;; Pure CPU power of 2 for integer exponent e in [-9, 8].
-(def- pow2-int ((e i64)) -> f64
-  (cond
-    ((fx= e 0) 1.0)
-    ((fx> e 0) (f64* 2.0 (pow2-int (fx- e 1))))
-    (t (f64* 0.5 (pow2-int (fx+ e 1))))))
-
 ;; Pure CPU bit-exact OCP FP8-E4M3FN byte decode for all non-NaN bytes.
 (def- cpu-e4m3 ((b i64)) -> f64
   (let* ((sign (if (fx= (fxand b 128) 0) 1.0 -1.0))
@@ -64,7 +58,7 @@
     (cond
       ((fx= em 0) 0.0)
       ((fx= exp 0) (f64* sign (f64/ (f64 mant) 512.0)))
-      (t (f64* sign (f64* (pow2-int (fx- exp 7)) (f64+ 1.0 (f64/ (f64 mant) 8.0))))))))
+      (t (f64* sign (f64* (f64-pow2 (fx- exp 7)) (f64+ 1.0 (f64/ (f64 mant) 8.0))))))))
 
 ;; Fills a u8-vec deterministically for NVFP4 dequant / GEMM tests.
 (def- fill-u8-pattern ((v !u8-vec) (i i64) (n i64) (stride i64) (bias i64)) -> u8-vec

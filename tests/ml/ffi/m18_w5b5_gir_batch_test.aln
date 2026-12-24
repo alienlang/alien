@@ -24,6 +24,7 @@
 (import ml.simt_sim :as sim)
 (import ml.bin_codec :as bc)
 (import ml_ffi_test_helpers :only (all-entries-seen? classify-arch-probe find-ptxas has? strip-info-prefix))
+(import ml_ffi_pure_helpers :only (count-sub-go entry-block skip-ws))
 
 ;; Resolves alien-run binary from env or repo-relative build/alien-run.
 (def- resolve-alien-run () -> str (!io !fs-ro !exec !try)
@@ -125,15 +126,6 @@
            (raw-b (scan-aln-ptx-bytes src 0 (len src) 0))
            (_rb (check! (cat path " 0 B raw PTX (got " (str raw-b) ")") (fx= raw-b 0))))
       (gate1-check-files (cdr files)))))
-
-;; Advances idx past ASCII whitespace (space, tab, LF, CR) in s.
-(def- skip-ws ((s str) (idx i64) (n i64)) -> i64
-  (if (fx>= idx n)
-    idx
-    (let ((b (byte s idx)))
-      (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
-        (skip-ws s (fx+ idx 1) n)
-        idx))))
 
 ;; Scans identifier bytes [A-Za-z0-9_.] starting at idx.
 (def- scan-ident ((s str) (idx i64) (n i64)) -> i64
@@ -600,18 +592,6 @@
          (blk (if (fx< i 0) "" (sub ptx i (if (fx< nx 0) (len ptx) nx)))))
     (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n"
          (strbuf-to-str (norm-interp-lines (split-lines blk 0 (len blk) nil) (strbuf-new 2048))))))
-
-;; Counts non-overlapping occurrences of needle in hay from pos.
-(def- count-sub-go ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub-go hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
-;; Extracts raw text of one .visible .entry block kname from module ptx.
-(def- entry-block ((ptx str) (kname str)) -> str
-  (let ((i (string-find ptx (cat ".visible .entry " kname "(") 0)))
-    (if (fx< i 0) ""
-      (let ((nx (string-find ptx ".visible .entry " (fx+ i 16))))
-        (sub ptx i (if (fx< nx 0) (len ptx) nx))))))
 
 ;; Verifies per-entry unordered setp.gtu.f32 ... 0fF1C9F2C9 (and 0 ordered setp.gt.f32) across all 4 ring entries.
 (def- check-scale8-gtu-entries! ((p-s8 str) (nms (list str))) -> bool !io

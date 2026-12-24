@@ -27,6 +27,8 @@
 (import str :as s)
 (import result :as r)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_effect_helpers :only (relay-lines))
+(import ml_recsys_perf_pure_helpers :only (fill-ramp!))
 
 ;; Fails the test with a labelled invariant.
 (def- check ((label str) (pass bool)) -> bool
@@ -43,10 +45,6 @@
 ;; Sends one V1 command and returns its payload.
 (def- rpc! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
   (str (ok cmd (rt/rt-rpc sess cmd))))
-
-;; Prints every line of captured child output with a prefix.
-(def- relay! ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay! pfx (cdr lines)))))
 
 ;; True unless CUDA is masked off with CUDA_VISIBLE_DEVICES="".
 (def- cuda-env-p () -> bool (!fs-ro !exec !try)
@@ -163,8 +161,8 @@
 ;; Runs the harness with args; relays its output and returns (exit stdout).
 (def- harness! ((argv (list str))) -> (list any) (!io !exec)
   (let ((r (sh/exec-cmd argv "")))
-    (relay! "  " (s/split-lines (at r 1)))
-    (relay! "  " (s/split-lines (at r 2)))
+    (relay-lines "  " (s/split-lines (at r 1)))
+    (relay-lines "  " (s/split-lines (at r 2)))
     (list (at r 0) (at r 1))))
 
 ;; Gate 2: the CPU harness, plain and under valgrind (0 errors, 0 definite / indirect leaks) when present.
@@ -223,10 +221,6 @@
 ;; Narrows an i64-vec into an i32-vec.
 (def- narrow! ((src i64-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
   (if (fx>= i n) dst (let (((d1 !i32-vec) (put dst i (i64-vec-ref src i)))) (narrow! src d1 (fx+ i 1) n))))
-
-;; Table row offsets t * rows.
-(def- fill-step! ((v !i64-vec) (i i64) (n i64) (step i64)) -> !i64-vec
-  (if (fx>= i n) v (let (((v1 !i64-vec) (put v i (fx* i step)))) (fill-step! v1 (fx+ i 1) n step))))
 
 ;; One CSR width of a TBE model: plan, double-buffered targets, specs and the host arrays to stage.
 (struct Lane (name str) (plan i64) (ins (list i64)) (ins2 (list i64)) (specs (list bulk/UlSpec)) (idx any) (off any))
@@ -307,7 +301,7 @@
          (idx (fill-idx! (i64-vec-make nnz 0) 0 nnz rows 29))
          (w (if fill (ok "FILL W" (rt/rt-fill sess "f32" wn 0.25))
               (ok "upload W" (rt/rt-upload-f32 sess (fill-w! (f32-vec-make wn 0.0) 0 wn)))))
-         (ro (ok "upload ro" (rt/rt-upload-i64 sess (fill-step! (i64-vec-make 27 0) 0 27 rows))))
+         (ro (ok "upload ro" (rt/rt-upload-i64 sess (fill-ramp! (i64-vec-make 27 0) 0 27 rows))))
          (ul (value (bulk/rt-ul-buf-alloc sess 16777216))) (dl (value (bulk/rt-dl-buf-alloc sess 16777216)))
          (l64 (lane! sess w ro b nil idx off)) (l32 (lane! sess w ro b t idx off))
          (r64 (bench-lane! sess ul dl l64 iters)) (r32 (bench-lane! sess ul dl l32 iters)))

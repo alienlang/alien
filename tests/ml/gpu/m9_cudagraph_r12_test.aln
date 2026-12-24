@@ -6,14 +6,11 @@
 (import ml.runtime_build :as rb)
 (import sh :as sh)
 (import str :as s)
+(import ml_gpu_test_helpers :only (expect-ok))
 
 ;; Fails with the name of the invariant that did not hold.
 (def- check ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "M9 CUDA graph: " label))))
-
-;; Unwraps a result without concealing a host or driver error.
-(def- expect-ok ((label str) (r (pair sym any))) -> any !io
-  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
 
 ;; Engine-level checks with a CPU fake driver, including fault injection.
 (def- harness () -> str

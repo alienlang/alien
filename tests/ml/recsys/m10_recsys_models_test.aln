@@ -13,6 +13,7 @@
 (import ml.runtime :as rt)
 (import ml.exec_rt :as xrt)
 (import ml.fuse_rt :as frt)
+(import ml_recsys_pure_helpers :only (f64-abs))
 
 ;; ---------------------------------------------------------------------------
 ;; Test assertion helpers
@@ -33,10 +34,6 @@
 ;; Converts an Alien numeric value to f64.
 (def to-f64 ((v any)) -> f64
   (if (f64p v) v (f64 v)))
-
-;; Returns |x| for f64 x.
-(def f64-abs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Asserts two f64 scalars agree within rtol and atol.
 (def assert-close ((name str) (actual f64) (expected f64) (rtol f64) (atol f64)) -> bool

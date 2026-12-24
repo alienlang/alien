@@ -25,15 +25,12 @@
 (import sjson :as json)
 (import str :as sx)
 (import testkit :as tk)
+(import ml_recsys_test_helpers :only (check))
 
 ;; Locates gcc or cc on PATH, or returns nil if no C compiler is available.
 (def- find-cc () -> any (!fs-ro !exec)
   (let ((g (sh/which "gcc")))
     (if (not (null g)) g (sh/which "cc"))))
-
-;; Asserts cond-val is true or raises an error naming the check.
-(def- check ((ok bool) (label str)) -> bool
-  (if ok t (error (cat "ASSERT FAILED: " label))))
 
 ;; Unwraps (ok . val) or raises with its error message.
 (def- value ((r (pair sym any))) -> any

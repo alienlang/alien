@@ -2,6 +2,9 @@
 ;;; Retires tests/ml/fixtures/m13_fp8_codec.c; links against a thin header-export C shim for static inline
 ;;; rt_fp8_* helpers and generated PTX macros.
 
+(import m13_ffi_kit :only (qnan))
+(import ml_fixtures_pure_helpers :only (finite? nan? neg-inf pos-inf))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-ldexp "ldexp" ((x f64) (exp i32)) -> f64)
@@ -17,21 +20,6 @@
 ;; Fails closed with a diagnostic message when cond is false.
 (def- assert! ((ok bool) (msg str)) -> bool !io
   (if ok t (progn (print-err (cat "FP8_CODEC FAIL: " msg)) (error msg))))
-
-;; True iff x is IEEE NaN.
-(def- nan? ((x f64)) -> bool (not (f64= x x)))
-
-;; True iff x is finite (neither NaN nor +/-Inf).
-(def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
-
-;; Returns IEEE +Inf.
-(def- pos-inf () -> f64 (f64/ 1.0 0.0))
-
-;; Returns IEEE -Inf.
-(def- neg-inf () -> f64 (f64/ -1.0 0.0))
-
-;; Returns IEEE quiet NaN.
-(def- qnan () -> f64 (f64/ 0.0 0.0))
 
 ;; Independent E4M3FN exponent/mantissa oracle exercising both NaN encodings.
 (def- reference ((code i64)) -> f64 !ffi

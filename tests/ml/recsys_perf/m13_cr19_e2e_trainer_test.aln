@@ -19,13 +19,12 @@
 (import ml.recsys_metrics :as rm)
 (import ml.recsys_dataloader :as dl)
 (import ml.recsys_trainer :as tr)
+(import ml_common_helpers :only (find-daemon!))
+(import ml_recsys_perf_pure_helpers :only (f64-abs))
 
 ;; Asserts cond is true, raising a descriptive error otherwise.
 (def- check ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "FAIL: " msg))))
-
-;; Absolute value of an f64.
-(def- f64-abs ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
 
 ;; True iff |a - b| <= tol.
 (def- near-p ((a f64) (b f64) (tol f64)) -> bool
@@ -916,14 +915,6 @@
           (sanitize-tool! dir bin cs "initcheck")
           (print "[PASS] Gate 3: compute-sanitizer memcheck (0) + racecheck (0) + initcheck (0)")
           t)))))
-
-;; Resolves the CUDA daemon binary via ALIEN_ML_RT_BIN (empty string forces skip) or rt-build-daemon.
-(def- find-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "__UNSET__")))
-    (if (not (equal env "__UNSET__"))
-      env
-      (let ((r (rt/rt-build-daemon "." nil)))
-        (if (and (pairp r) (eq (car r) 'ok)) (cdr r) "")))))
 
 ;; Entry point: runs Gate 1, Gate 2, and Gate 3 with guaranteed xa-try temp-dir cleanup.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)

@@ -18,40 +18,20 @@
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.llama3_70b_tp4 :as l3)
+(import ml_llm_effect_helpers :only (spawn-ranks))
+(import ml_llm_pure_helpers :only (check line opt prompt take vec-bits))
 
 ;; Turns a failed operation into a test failure with its label and daemon response.
 (def- must ((label str) (result (pair sym any))) -> any
   (if (eq (car result) 'ok) (cdr result) (error (cat label " failed. " (str (cdr result))))))
 
-;; Stops the test at the first violated invariant.
-(def- check ((label str) (passed bool)) -> bool
-  (if passed t (error label)))
-
-;; Value after key in args, or fallback.
-(def- opt ((args (list str)) (key str) (fallback str)) -> str
-  (cond ((null args) fallback)
-        ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
-        (t (opt (cdr args) key fallback))))
-
 ;; xs without its first n elements.
 (def- drop ((xs (list any)) (n i64)) -> (list any)
   (if (or (fx<= n 0) (null xs)) xs (drop (cdr xs) (fx- n 1))))
 
-;; First n elements of xs.
-(def- take ((xs (list i64)) (n i64)) -> (list i64)
-  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
-
 ;; Distinct start tokens 5 + 131 j (fixture vocabulary 1024) for the b rows.
 (def- starts ((j i64) (b i64) (acc (list i64))) -> (list i64)
   (if (fx>= j b) (reverse acc) (starts (fx+ j 1) b (cons (fxmod (fx+ 5 (fx* j 131)) 1024) acc))))
-
-;; The 37-token prompt of the prefill check.
-(def- prompt ((i i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i 37) (reverse acc) (prompt (fx+ i 1) (cons (fxmod (fx+ 11 (fx* i 97)) 1024) acc))))
-
-;; Values of v[i..n) scaled to exact integers (bf16 values times 2^24), reversed onto acc.
-(def- vec-bits ((v f32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n) acc (vec-bits v (fx+ i 1) n (cons (f64->int (f64* (f32-vec-ref v i) 16777216.0)) acc))))
 
 ;; Bit patterns of the last run's logits (nil for am=local engines, where LLAMA3_LOGITS is refused).
 (def- logits-now ((sess rt/RtSession) (am bool)) -> (list i64) (!io !fs-ro !net !try)
@@ -109,14 +89,6 @@
     (must "close lender" (l3/l3-close! sess))
     toks))
 
-;; Formats integers as one line.
-(def- line ((xs (list i64))) -> str
-  (string-join (map-strs xs) " "))
-
-;; Decimal strings of xs.
-(def- map-strs ((xs (list i64))) -> (list str)
-  (if (null xs) nil (cons (str (car xs)) (map-strs (cdr xs)))))
-
 ;; Checks one plain / mb=2 decode pair: same tokens (n of them) and same logits.
 (def- same-run ((label str) (plain (list i64)) (over (list i64)) (n i64)) -> bool
   (check (cat label ": no logits") (fx> (length plain) (fx+ n 1000)))
@@ -154,15 +126,6 @@
     (check "daemon shutdown failed" (fx= (must "stop CUDA daemon" (rt/rt-stop sess)) 0))
     (print (cat "RANK " (str rank) " TOKENS " (line (take p8 16)) " | " (line (take ref 13))))
     0))
-
-;; Spawns the four ranks.
-(def- spawn-ranks ((self str) (port i64) (runtime str) (rank i64) (acc (list i64))) -> (list i64) !exec
-  (if (fx= rank 4)
-    (reverse acc)
-    (spawn-ranks self port runtime (fx+ rank 1)
-                 (cons (proc-spawn (list self "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--runtime"
-                                         runtime))
-                       acc))))
 
 ;; Reaps every worker: (exit code . first output line) per rank.
 (def- wait-ranks ((ps (list i64)) (acc (list any))) -> (list any) !exec

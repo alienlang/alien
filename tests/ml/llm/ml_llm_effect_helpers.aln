@@ -1,0 +1,45 @@
+;; ML llm tests: shared typed effectful helpers (deduplicated from sibling suites).
+(module ml_llm_effect_helpers
+  (export
+    cuda-host-p find-ptxas relay! spawn-ranks spawn-workers!)
+
+  (import sh :as sh)
+
+  ;; Fast early check: returns t when /dev/nvidiactl exists (CUDA host).
+  (def cuda-host-p () -> bool !fs-ro
+    (sh/exists-p "/dev/nvidiactl"))
+
+  ;; Resolves ptxas from PTXAS_BIN, the CUDA 12.8 or default install, or PATH ("" when absent).
+  (def find-ptxas () -> str (!io !fs-ro !exec)
+    (let* ((env-p (sh/getenv-or "PTXAS_BIN" "")) (p0 (sh/which "ptxas")))
+      (cond
+        ((and (fx> (len env-p) 0) (sh/exec-p env-p)) env-p)
+        ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+        ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+        ((and (not (null p0)) (sh/exec-p (str p0))) (str p0))
+        (t ""))))
+
+  ;; Relays child stdout lines until exit and returns exit status.
+  (def relay! ((proc i64)) -> i64 (!io !exec)
+    (let ((ln (proc-read-line proc)))
+      (if (null ln) (proc-wait proc) (progn (print ln) (relay! proc)))))
+
+  ;; Spawns the four ranks.
+  (def spawn-ranks ((self str) (port i64) (runtime str) (rank i64) (acc (list i64))) -> (list i64) !exec
+    (if (fx= rank 4)
+      (reverse acc)
+      (spawn-ranks self port runtime (fx+ rank 1)
+                   (cons (proc-spawn (list self "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--runtime"
+                                           runtime))
+                         acc))))
+
+  ;; Spawns W worker processes.
+  (def spawn-workers! ((self str) (rt-bin str) (w i64) (port str)
+                        (r i64) (acc (list i64))) -> (list i64) (!exec)
+    (if (fx>= r w) (reverse acc)
+      (spawn-workers! self rt-bin w port (fx+ r 1)
+        (cons (proc-spawn (list "/usr/bin/env" "NCCL_SHM_DISABLE=0"
+                                self "--call" "xa-cli-main" "--"
+                                "--role" "worker" "--rt" rt-bin
+                                "--rank" (str r) "--world" (str w)
+                                "--port" port)) acc)))))

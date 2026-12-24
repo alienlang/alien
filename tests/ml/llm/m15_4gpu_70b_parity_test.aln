@@ -19,40 +19,21 @@
 (import ml.cuda_xform_ops :as xf)
 (import ml.cuda_flash_attn :as fa)
 (import ml.math_pure :as mp)
+(import ml_llm_test_helpers :only (cli-get parse-i64 wait-all!))
+(import ml_llm_pure_helpers :only (argmax-vec check! check-allreduce-elems! check-finite-vec! compute-ref-gemm cosine-sim fill-varying-w! fill-varying-x! max-abs-err tp-d tp-dh))
 
 ;; Unwraps (ok . v) or fails with context label.
 (def- must ((label str) (res (pair sym any))) -> any
   (if (eq (car res) 'ok) (cdr res) (error (cat "FAIL [" label "]: " (str (cdr res))))))
 
-;; Asserts cond-v is true, raising label otherwise.
-(def- check! ((label str) (cond-v bool)) -> bool
-  (if cond-v t (error (cat "ASSERTION FAILED: " label))))
-
-;; Reads --flag value from argv list.
-(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
-  (cond ((or (null args) (null (cdr args))) dflt)
-        ((equal (car args) flag) (car (cdr args)))
-        (t (cli-get (cdr args) flag dflt))))
-
-;; Parses i64 from string with default.
-(def- parse-i64 ((st str) (dflt i64)) -> i64
-  (let ((v (s/parse-int-strict st))) (if (null v) dflt v)))
-
 ;; Returns active_handles count from the daemon.
 (def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
   (parse-i64 (get (must "info" (rt/rt-info sess)) "active_handles") -1))
 
-;; Absolute value of f64.
-(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; Full Llama-3 70B model width.
-(def- tp-d () -> i64 8192)
 ;; Per-rank Q heads (64 / 4 = 16).
 (def- tp-hq () -> i64 16)
 ;; Per-rank KV heads (8 / 4 = 2).
 (def- tp-hkv () -> i64 2)
-;; Head dimension (128 for 70B).
-(def- tp-dh () -> i64 128)
 ;; Per-rank FFN width (28672 / 4 = 7168).
 (def- tp-ff () -> i64 7168)
 ;; Per-rank fused QKV width ((16+2+2)*128 = 2560).
@@ -61,19 +42,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Test 1: 2-layer BF16 TP4 Decode (full-stack: QKV+RoPE+FA+Wo+AR+RMSNorm+MLP+AR)
 ;; ---------------------------------------------------------------------------
-
-;; Verifies all n f32 elements of a downloaded vector are finite and nonzero in at least 1 position.
-(def- check-finite-vec! ((vals f32-vec) (n i64) (label str)) -> bool
-  (check-finite-go! vals 0 n nil label))
-
-;; Iterates over all elements checking finiteness.
-(def- check-finite-go! ((vals f32-vec) (i i64) (n i64) (any-nz (? bool)) (label str)) -> bool
-  (if (fx>= i n)
-    (progn (check! (cat label " has nonzero element") any-nz) t)
-    (let* ((v (at vals i))
-           (finite (and (not (f64< v (f64- 0.0 1e30))) (not (f64< 1e30 v)))))
-      (check! (cat label " elem " (str i) " finite") finite)
-      (check-finite-go! vals (fx+ i 1) n (or any-nz (not (f64= v 0.0))) label))))
 
 ;; Runs a 2-layer BF16 TP4 decode forward pass with full operator chain.
 (def- test-decode-fwd! ((sess rt/RtSession) (pg i64) (rank i64)) -> bool (!io !fs !net !try)
@@ -171,13 +139,6 @@
     (rt/rt-free sess h) (rt/rt-free sess hf)
     (if (fx= rank 0) (print-err "  AllReduce OK: all 32 elements within 0.1 of 10.0") nil)
     t))
-
-;; Checks n consecutive elements match expected value.
-(def- check-allreduce-elems! ((vals f32-vec) (i i64) (n i64) (expected f64)) -> bool
-  (if (fx>= i n) t
-    (let ((err (f64abs (f64- (at vals i) expected))))
-      (check! (cat "AR elem " (str i) " within 0.1") (f64< err 0.1))
-      (check-allreduce-elems! vals (fx+ i 1) n expected))))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 3: JSON consistency (rank 0 only)
@@ -283,19 +244,6 @@
 ;; Test 5: Numerical cosine parity (small D=64 TP4 forward, decode + prefill)
 ;; ---------------------------------------------------------------------------
 
-;; Computes cosine similarity between two f32 vectors (first n elements).
-(def- cosine-sim ((a f32-vec) (b f32-vec) (n i64)) -> f64
-  (cosine-go a b 0 n 0.0 0.0 0.0))
-
-;; Accumulates dot product and norms.
-(def- cosine-go ((a f32-vec) (b f32-vec) (i i64) (n i64) (dot f64) (na f64) (nb f64)) -> f64
-  (if (fx>= i n)
-    (let ((denom (f64* (f64sqrt na) (f64sqrt nb))))
-      (if (f64< denom 1e-30) 0.0 (f64/ dot denom)))
-    (let ((va (at a i)) (vb (at b i)))
-      (cosine-go a b (fx+ i 1) n
-        (f64+ dot (f64* va vb)) (f64+ na (f64* va va)) (f64+ nb (f64* vb vb))))))
-
 ;; Runs non-constant 1-layer TP4 forward on GPU and compares vs f64 host reference.
 ;; Uses D=64, N=32, varying weights w[j,k] = 0.01*(((j*67+k*31+17) mod 29) - 14) and
 ;; input x[k] = 0.02*(((k*43+7) mod 19) - 9). Computes y = x @ W^T on GPU (BF16) and
@@ -348,47 +296,6 @@
     (if (fx= rank 0) (print-err "  Cosine parity OK: non-constant gpu vs f64_ref >= 0.999") nil)
     t))
 
-;; Fills x[k] = 0.02 * (((k*43+7) mod 19) - 9) for varying non-constant input.
-(def- fill-varying-x! ((v !f32-vec) (i i64) (d i64)) -> f32-vec
-  (if (fx>= i d) v
-    (let* ((val (f64* 0.02 (f64 (fx- (fxmod (fx+ (fx* i 43) 7) 19) 9))))
-           ((v2 !f32-vec) (put v i val)))
-      (fill-varying-x! v2 (fx+ i 1) d))))
-
-;; Fills W[j,k] = 0.01 * (((j*67+k*31+17) mod 29) - 14) for varying non-constant weights.
-(def- fill-varying-w! ((v !f32-vec) (idx i64) (n i64) (d i64)) -> f32-vec
-  (if (fx>= idx (fx* n d)) v
-    (let* ((j (fx/ idx d)) (k (fxmod idx d))
-           (val (f64* 0.01 (f64 (fx- (fxmod (fx+ (fx+ (fx* j 67) (fx* k 31)) 17) 29) 14))))
-           ((v2 !f32-vec) (put v idx val)))
-      (fill-varying-w! v2 (fx+ idx 1) n d))))
-
-;; Computes f64 reference: ref[j] = scale * sum_k(x[k] * W[j*d+k]) for each j.
-(def- compute-ref-gemm ((rv !f32-vec) (xv f32-vec) (wv f32-vec) (j i64) (n i64) (d i64) (scale f64)) -> f32-vec
-  (if (fx>= j n) rv
-    (let* ((dot (dot-row xv wv j 0 d 0.0))
-           ((rv2 !f32-vec) (put rv j (f64* scale dot))))
-      (compute-ref-gemm rv2 xv wv (fx+ j 1) n d scale))))
-
-;; Dot product of x[0..d) with W[j*d..j*d+d).
-(def- dot-row ((xv f32-vec) (wv f32-vec) (j i64) (k i64) (d i64) (acc f64)) -> f64
-  (if (fx>= k d) acc
-    (dot-row xv wv j (fx+ k 1) d (f64+ acc (f64* (at xv k) (at wv (fx+ (fx* j d) k)))))))
-
-;; Max absolute error between two f32 vectors.
-(def- max-abs-err ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
-  (if (fx>= i n) mx
-    (let ((e (f64abs (f64- (at a i) (at b i)))))
-      (max-abs-err a b (fx+ i 1) n (if (f64< mx e) e mx)))))
-
-;; Returns argmax index over f32-vec elements [i, n).
-(def- argmax-vec ((v f32-vec) (i i64) (n i64) (best-i i64) (best-v f64)) -> i64
-  (if (fx>= i n) best-i
-    (let ((vi (at v i)))
-      (if (or (fx= i 0) (f64< best-v vi))
-        (argmax-vec v (fx+ i 1) n i vi)
-        (argmax-vec v (fx+ i 1) n best-i best-v)))))
-
 ;; ---------------------------------------------------------------------------
 ;; Worker & Coordinator
 ;; ---------------------------------------------------------------------------
@@ -426,13 +333,6 @@
                               "--role" "worker" "--rt" rt-bin
                               "--rank" (str r) "--world" (str w)
                               "--port" port)) acc))))
-
-;; Waits on all workers and aborts if any exited non-zero.
-(def- wait-all! ((pids (list i64))) -> bool (!exec)
-  (if (null pids) t
-    (let ((rc (proc-wait (car pids))))
-      (if (fx= rc 0) (wait-all! (cdr pids))
-        (error (cat "worker failed rc=" (str rc)))))))
 
 ;; Checks that at least 4 CUDA GPUs exist; prints [SKIP] otherwise.
 (def- check-gpus! ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)

@@ -20,10 +20,7 @@
 (import ml.num :as num)
 (import ml.runtime :as rt)
 (import ml.metal_rt :as mtl)
-
-;; Raises unless cond-val holds.
-(def- check! ((name str) (cond-val bool)) -> bool
-  (if cond-val t (error (cat "ASSERTION FAILED: " name))))
+(import ml_cpu_pure_helpers :only (check!))
 
 ;; Unwraps (ok . v) or raises with the error payload.
 (def- ok! ((name str) (res any)) -> any

@@ -36,6 +36,8 @@
 (import str :as s)
 (import sjson :as j)
 (import ml.tp4_oai_server :as srv)
+(import ml_llm_test_helpers :only (iota))
+(import ml_llm_pure_helpers :only (rev-app))
 
 ;; Asserts cond is true or raises labelled failure.
 (def- check! ((lbl str) (ok bool)) -> bool
@@ -44,10 +46,6 @@
 ;; Asserts an xa-try result is an error.
 (def- throws! ((lbl str) (r any)) -> bool
   (check! (cat "expected error: " lbl) (not (eq (at r 0) 'ok))))
-
-;; Builds deterministic integer list [start .. start + n - 1].
-(def- iota ((start i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) (reverse acc) (iota (fx+ start 1) (fx- n 1) (cons start acc))))
 
 ;; Repeats list xs k times into a single flat list.
 (def- repeat-list ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
@@ -135,10 +133,6 @@
 ;; ---------------------------------------------------------------------------
 ;; O(N log N) Sorting, O(N) Linear !f64-vec Fill & Exact Nearest-Rank Percentile
 ;; ---------------------------------------------------------------------------
-
-;; Prepends reversed acc onto tail in O(len(acc)).
-(def- rev-app ((acc (list f64)) (tail (list f64))) -> (list f64)
-  (if (null acc) tail (rev-app (cdr acc) (cons (car acc) tail))))
 
 ;; Takes first n items of xs preserving order.
 (def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)

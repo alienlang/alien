@@ -11,6 +11,8 @@
 (import str :as s)
 (import ml.runtime_build :as rtbuild)
 (import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_pure_helpers :only (syms->map))
+(import ml_ffi_str_pure_helpers :only (extract-nm-lines))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -34,20 +36,6 @@
         (print (cat "[SKIP] nm -u audit for " name ": nm not found"))))
     out-o))
 
-;; Extracts defined global symbol names (T/D/R/B/W/V) from nm lines, normalizing Darwin leading '_'.
-(def- extract-nm-lines ((lines (list str)) (is-mac bool) (acc (list str))) -> (list str)
-  (if (null lines)
-    acc
-    (let ((toks (s/split-ws (car lines))))
-      (if (fx< (len toks) 3)
-        (extract-nm-lines (cdr lines) is-mac acc)
-        (let* ((ty (nth 1 toks))
-               (raw (nth 2 toks))
-               (sym (if (and is-mac (s/starts-with raw "_")) (slice raw 1 (len raw)) raw)))
-          (if (or (equal ty "T") (equal ty "D") (equal ty "R") (equal ty "B") (equal ty "W") (equal ty "V"))
-            (extract-nm-lines (cdr lines) is-mac (cons sym acc))
-            (extract-nm-lines (cdr lines) is-mac acc)))))))
-
 ;; Collects all defined global symbols across leaf object files using platform-portable nm flags.
 (def- collect-leaf-globals ((nm str) (objs (list str)) (is-mac bool) (acc (list str))) -> (list str) (!exec)
   (if (null objs)
@@ -55,10 +43,6 @@
     (let ((nr (sh/exec-cmd (if is-mac (list nm "-gU" (car objs)) (list nm "--defined-only" (car objs))) "")))
       (chk! (cat "nm defined-symbol audit failed for " (car objs)) (fx= (at nr 0) 0))
       (collect-leaf-globals nm (cdr objs) is-mac (extract-nm-lines (s/split-lines (at nr 1)) is-mac acc)))))
-
-;; Inserts every symbol in syms into a hash map for O(1) membership lookup.
-(def- index-syms ((syms (list str)) (m (map str bool))) -> (map str bool)
-  (if (null syms) m (index-syms (cdr syms) (put m (car syms) t))))
 
 ;; Verifies none of leaf-syms are present in exp-map in O(N).
 (def- verify-no-leaks! ((so str) (leaf-syms (list str)) (exp-map (map str bool))) -> bool
@@ -81,7 +65,7 @@
     (let* ((leaf-syms (collect-leaf-globals (str nm) objs is-mac nil))
            (sr (sh/exec-cmd (if is-mac (list (str nm) "-gU" so) (list (str nm) "-D" "--defined-only" so)) ""))
            (_ok (chk! (cat "nm dynamic export audit failed for " so) (fx= (at sr 0) 0)))
-           (exp-map (index-syms (extract-nm-lines (s/split-lines (at sr 1)) is-mac nil) (make-map))))
+           (exp-map (syms->map (extract-nm-lines (s/split-lines (at sr 1)) is-mac nil) (make-map))))
       (chk! "expected >= 70 defined globals across W2G leaf objects" (fx>= (len leaf-syms) 70))
       (verify-no-leaks! so leaf-syms exp-map)
       (print (cat "[OK] " so " exports 0 of " (str (len leaf-syms)) " defined W2G leaf globals"))

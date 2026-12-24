@@ -1,0 +1,134 @@
+;; ML ffi tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_ffi_str_pure_helpers
+  (export
+    collect-elf-globals collect-elf-rt-syms collect-nm-syms contains-any dynsym-lines->map extract-nm-lines
+    find-non-hidden-elf-globals has-ws? host-nonempty-lines parse-nm-posix-syms rewrite-interp-body strip-punct
+    trim-list)
+
+  (import str :as s)
+  (import ml_ffi_pure_helpers :only (strip-us))
+
+  ;; Collects ELF64 GLOBAL symbol names (hidden or non-hidden) from readelf -sW output.
+  (def collect-elf-globals ((lines (list str)) (want-hidden bool) (acc (map str bool))) -> (map str bool)
+    (if (null lines) acc
+      (let* ((ln (s/trim (car lines)))
+             (parts (if (fx> (len ln) 0) (s/split-ws ln) nil))
+             (ok (and (fx>= (len parts) 8)
+                      (equal (at parts 4) "GLOBAL")
+                      (not (equal (at parts 6) "UND"))
+                      (if want-hidden (equal (at parts 5) "HIDDEN") (not (equal (at parts 5) "HIDDEN"))))))
+        (collect-elf-globals (cdr lines) want-hidden (if ok (put acc (at parts 7) t) acc)))))
+
+  ;; Parses readelf -sW into (symtab-matching-map . dynsym-map); want-local=t checks LOCAL (.so), nil checks GLOBAL HIDDEN (daemon).
+  (def collect-elf-rt-syms ((lines (list str)) (sec i64) (want-local bool) (loc-m (map str bool)) (dyn-m (map str bool)))
+      -> (pair (map str bool) (map str bool))
+    (if (null lines) (cons loc-m dyn-m)
+      (let ((ln (s/trim (car lines))))
+        (cond
+          ((s/contains ln "Symbol table '.dynsym'")
+           (collect-elf-rt-syms (cdr lines) 1 want-local loc-m dyn-m))
+          ((s/contains ln "Symbol table '.symtab'")
+           (collect-elf-rt-syms (cdr lines) 2 want-local loc-m dyn-m))
+          (t
+           (let* ((parts (if (fx> (len ln) 0) (s/split-ws ln) nil))
+                  (defd (and (fx>= (len parts) 8) (not (equal (at parts 6) "UND"))))
+                  (raw-nm (if defd (at parts 7) ""))
+                  (nm (if (and defd (s/contains raw-nm "@")) (car (s/split-str raw-nm "@")) raw-nm))
+                  (new-dyn (if (and defd (fx= sec 1)) (put dyn-m nm t) dyn-m))
+                  (bind-ok (and defd (fx= sec 2)
+                                (if want-local (equal (at parts 4) "LOCAL")
+                                  (and (equal (at parts 4) "GLOBAL") (equal (at parts 5) "HIDDEN")))))
+                  (new-loc (if bind-ok (put loc-m nm t) loc-m)))
+             (collect-elf-rt-syms (cdr lines) sec want-local new-loc new-dyn)))))))
+
+  ;; Collects defined symbol names from POSIX nm output (normalizing Mach-O leading '_').
+  (def collect-nm-syms ((lines (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null lines) acc
+      (let* ((ln (s/trim (car lines)))
+             (parts (if (fx> (len ln) 0) (s/split-ws ln) nil)))
+        (if (and (pairp parts) (pairp (cdr parts)))
+          (let ((nm (strip-us (car parts))) (ty (car (cdr parts))))
+            (collect-nm-syms (cdr lines) (if (not (equal ty "U")) (put acc nm t) acc)))
+          (collect-nm-syms (cdr lines) acc)))))
+
+  ;; Returns true when any substring in needles appears inside txt.
+  (def contains-any ((txt str) (needles (list str))) -> bool
+    (cond
+      ((null needles) nil)
+      ((s/contains txt (car needles)) t)
+      (t (contains-any txt (cdr needles)))))
+
+  ;; Collects all dynamic symbol names from nm output into an O(1)-lookup map (strips leading '_' on Darwin).
+  (def dynsym-lines->map ((lines (list str)) (darwin bool) (acc (map str bool))) -> (map str bool)
+    (if (null lines)
+      acc
+      (let* ((ws (s/split-ws (car lines)))
+             (n (length ws)))
+        (if (fx>= n 2)
+          (let* ((raw (nth (fx- n 1) ws))
+                 (norm (if (and darwin (s/starts-with raw "_")) (sub raw 1 (len raw)) raw)))
+            (dynsym-lines->map (cdr lines) darwin (put acc norm t)))
+          (dynsym-lines->map (cdr lines) darwin acc)))))
+
+  ;; Extracts defined global symbol names (T/D/R/B/W/V) from nm lines, normalizing Darwin leading '_'.
+  (def extract-nm-lines ((lines (list str)) (is-mac bool) (acc (list str))) -> (list str)
+    (if (null lines)
+      acc
+      (let ((toks (s/split-ws (car lines))))
+        (if (fx< (len toks) 3)
+          (extract-nm-lines (cdr lines) is-mac acc)
+          (let* ((ty (nth 1 toks))
+                 (raw (nth 2 toks))
+                 (sym (if (and is-mac (s/starts-with raw "_")) (slice raw 1 (len raw)) raw)))
+            (if (or (equal ty "T") (equal ty "D") (equal ty "R") (equal ty "B") (equal ty "W") (equal ty "V"))
+              (extract-nm-lines (cdr lines) is-mac (cons sym acc))
+              (extract-nm-lines (cdr lines) is-mac acc)))))))
+
+  ;; Scans readelf -sW lines for defined GLOBAL symbols whose visibility column is not HIDDEN.
+  (def find-non-hidden-elf-globals ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((toks (s/split-ws (car lines))))
+        (if (and (fx>= (length toks) 8)
+                 (equal (nth 4 toks) "GLOBAL")
+                 (not (equal (nth 6 toks) "UND"))
+                 (not (equal (nth 5 toks) "HIDDEN")))
+          (find-non-hidden-elf-globals (cdr lines) (cons (cat (nth 7 toks) "(" (nth 5 toks) ")") acc))
+          (find-non-hidden-elf-globals (cdr lines) acc)))))
+
+  ;; Returns true iff s contains ASCII whitespace (disallowed in whitespace-delimited TBE_MMAP_OPEN RPC paths).
+  (def has-ws? ((sv str)) -> bool
+    (or (s/contains sv " ") (s/contains sv "\t") (s/contains sv "\n") (s/contains sv "\r")))
+
+  ;; Collects non-empty trimmed lines for strict single-line outcome checks.
+  (def host-nonempty-lines ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (let ((tln (s/trim (car lines))))
+        (host-nonempty-lines (cdr lines) (if (fx= (len tln) 0) acc (cons tln acc))))))
+
+  ;; Parses the symbol name (first whitespace token) from each POSIX `-P` nm line into a list.
+  (def parse-nm-posix-syms ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((toks (s/split-ws (car lines))))
+        (if (null toks)
+          (parse-nm-posix-syms (cdr lines) acc)
+          (parse-nm-posix-syms (cdr lines) (cons (car toks) acc))))))
+
+  ;; Rewrites [p_<nm>] parameter loads in body to [p_<nm>_ptr] for ml.ptx_interp slice binding.
+  (def rewrite-interp-body ((body str) (ptrs (list str))) -> str
+    (if (null ptrs)
+      body
+      (let ((nm (car ptrs)))
+        (rewrite-interp-body (s/replace-all body (cat "[" nm "]") (cat "[" nm "_ptr]")) (cdr ptrs)))))
+
+  ;; Strips trailing ',' or ';' from a trimmed PTX declaration line.
+  (def strip-punct ((ln str)) -> str
+    (let ((n (len ln)))
+      (if (and (fx> n 0) (or (fx= (byte ln (fx- n 1)) 44) (fx= (byte ln (fx- n 1)) 59)))
+        (s/trim (sub ln 0 (fx- n 1)))
+        ln)))
+
+  ;; Trims each string in xs in O(N) tail-recursively.
+  (def trim-list ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (trim-list (cdr xs) (cons (s/trim (car xs)) acc)))))

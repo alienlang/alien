@@ -27,6 +27,8 @@
 (import ml.recsys_serve :as rs)
 (import ml.serve_quant :as sq)
 (import ml.plan_opt_rt :as popt)
+(import ml_recsys_test_helpers :only (abs-f64))
+(import ml_recsys_pure_helpers :only (sort-i64))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions & Helpers
@@ -58,27 +60,12 @@
 (def- jnum ((v any)) -> f64
   (if (f64p v) v (f64 v)))
 
-;; Returns |x| for f64.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Computes max |a - b| over two f64 lists.
 (def- max-diff-f64 ((a (list f64)) (b (list f64)) (mx f64)) -> f64
   (if (or (null a) (null b))
     mx
     (let ((d (abs-f64 (f64- (car a) (car b)))))
       (max-diff-f64 (cdr a) (cdr b) (if (f64> d mx) d mx)))))
-
-;; Inserts v into an ascending-sorted i64 list.
-(def- insert-i64 ((v i64) (xs (list i64))) -> (list i64)
-  (cond
-    ((null xs) (list v))
-    ((fx<= v (car xs)) (cons v xs))
-    (t (cons (car xs) (insert-i64 v (cdr xs))))))
-
-;; Sorts a list of i64 ascending.
-(def- sort-i64 ((xs (list i64))) -> (list i64)
-  (if (null xs) nil (insert-i64 (car xs) (sort-i64 (cdr xs)))))
 
 ;; Returns the median element of a non-empty i64 list.
 (def- median-i64 ((xs (list i64))) -> i64

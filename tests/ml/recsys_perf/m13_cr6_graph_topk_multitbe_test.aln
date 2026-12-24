@@ -17,6 +17,7 @@
 (import ml.tensor :as ten)
 (import sh :as sh)
 (import str :as s)
+(import ml_recsys_perf_pure_helpers :only (f32v-to-list f64-abs i64v-to-list))
 
 ;; Fails closed on numerical, protocol, or resource regressions.
 (def- check ((label str) (pass bool)) -> bool
@@ -57,10 +58,6 @@
 (def- f64-le ((a f64) (b f64)) -> bool
   (or (f64< a b) (f64= a b)))
 
-;; Returns absolute difference of two f64 numbers.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Computes max absolute error between two f64 lists, failing closed on NaN or length mismatch.
 (def- max-abs-diff ((a (list f64)) (b (list f64)) (best f64)) -> f64
   (cond
@@ -69,7 +66,7 @@
     ((or (null a) (null b)) 1.0e9)
     (t (let* ((x (car a))
               (y (car b))
-              (d (abs-f64 (f64- x y))))
+              (d (f64-abs (f64- x y))))
          (if (or (not (f64= x x)) (not (f64= y y)) (not (f64= d d)))
            1.0e9
            (max-abs-diff (cdr a) (cdr b) (if (f64> d best) d best)))))))
@@ -83,14 +80,6 @@
          (check "max-abs-diff flags NaN in both" (not (f64-le (max-abs-diff (list nan) (list nan) 0.0) 1.0e-5)))
          (check "max-abs-diff flags inf-inf NaN" (not (f64-le (max-abs-diff (list inf) (list inf) 0.0) 1.0e-5)))
          (check "max-abs-diff finite parity" (f64-le (max-abs-diff (list 1.0 2.5) (list 1.0 2.5) 0.0) 1.0e-9)))))
-
-;; Converts an f32-vec to a list of f64 values.
-(def- f32v-to-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0) acc (f32v-to-list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
-
-;; Converts an i64-vec to a list of i64 values.
-(def- i64v-to-list ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
-  (if (fx< i 0) acc (i64v-to-list v (fx- i 1) (cons (i64-vec-ref v i) acc))))
 
 ;; Downloads an f32 handle as a list of f64 values.
 (def- dl-f32! ((sess rt/RtSession) (h i64)) -> (list f64) (!io !fs-ro !net !try)

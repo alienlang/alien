@@ -15,10 +15,8 @@
 (import sh :as sh)
 (import str :as s)
 (import result :as r)
-
-;; Raise inside the suite's cleanup boundary with a precise failing invariant.
-(def- check ((good bool) (msg str)) -> bool
-  (if good t (error msg)))
+(import ml_recsys_perf_pure_helpers :only (check))
+(import ml_recsys_perf_str_pure_helpers :only (shq))
 
 ;; Bridge the legacy runtime Result convention at the test boundary.
 (def- legacy ((value (pair sym any))) -> any
@@ -216,10 +214,6 @@
                                          "-o" so src) (append extra (list "-lm"))) "")))
     (check (fx= 0 (at res 0)) (cat "build " name ": " (at res 2)))
     so))
-
-;; Single-quote s for /bin/sh.
-(def- shq ((v str)) -> str
-  (cat "'" (s/replace-all v "'" "'\"'\"'") "'"))
 
 ;; Write a launcher that points the daemon at the deferred mock driver, the mock cuBLAS and a call log.
 (def- launcher ((dir str) (bin str) (cuda-so str) (blas-so str) (log str)) -> str (!fs !try)

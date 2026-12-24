@@ -21,6 +21,8 @@
 (import ml.tensor :as ten)
 (import sh :as sh)
 (import str :as s)
+(import ml_recsys_perf_pure_helpers :only (hstu-offsets))
+(import ml_recsys_perf_tensor_pure_helpers :only (host-values))
 
 ;; Two same-shaped feeds exercise changed input values without recompiling the graph.
 (struct Case
@@ -218,11 +220,6 @@
   (let ((n (field (s/split-ws (ok "INFO" (rt/rt-raw-rpc sess "V1 95 INFO"))) "active_handles=")))
     (check "INFO missing active_handles" (fx>= n 0))
     n))
-
-;; Evaluates the pure oracle once per input batch.
-(def- host-values ((xs (list ten/Tensor))) -> (list (list f64))
-  (if (null xs) nil
-    (cons (ten/tensor-to-list (ten/ml-eval-pure (car xs))) (host-values (cdr xs)))))
 
 ;; Absolute f32 parity bound. Ordered comparisons reject NaN and infinities, including Inf - Inf.
 (def- close? ((a f64) (b f64)) -> bool
@@ -443,18 +440,13 @@
     (release! sess res)
     (check "LayerNorm tiled leaked handles" (fx= base (live! sess)))))
 
-;; Builds the benchmark's repeating 8-to-16-token jagged layout, with the final offset at the head.
-(def- large-hstu-offsets ((n i64) (pos i64) (acc (list i64))) -> (list i64)
-  (let ((out (cons pos acc)))
-    (if (fx= n 0) out (large-hstu-offsets (fx- n 1) (fx+ pos (fx+ 8 (fxmod n 9))) out))))
-
 ;; Reproduces the B=512 training loss without computing unrelated parameter gradients in the oracle.
 (def- large-hstu-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((base (live! sess))
          (batch 512)
          (cfg (rec/make-hstucfg 32 2 16 16 2 16 t 1e-5))
          (params (rec/init-hstu-stack cfg (cons 101 7) "hstu" (map)))
-         (rev (large-hstu-offsets batch 0 nil))
+         (rev (hstu-offsets batch 0 nil))
          (shape (list (car rev) 32))
          (m (put (put (put (put params "history" (nn/init-normal-tensor (cons 109 4597) shape 0.5))
                            "target" (nn/init-normal-tensor (cons 127 4597) shape 0.5))

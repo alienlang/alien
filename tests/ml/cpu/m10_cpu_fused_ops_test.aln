@@ -19,16 +19,13 @@
 (import ml.autograd :as ag)
 (import ml.optim :as opt)
 (import ml.runtime :as rt)
+(import ml_cpu_test_helpers :only (assert-true fabs))
+(import ml_cpu_num_pure_helpers :only (gen-loop))
+(import ml_cpu_pure_helpers :only (hr range-list))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and pure helpers
 ;; ---------------------------------------------------------------------------
-
-;; Raises a descriptive error unless cond-val holds.
-(def- assert-true ((name str) (cond-val bool)) -> bool
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Returns the payload of an (ok . val) result, raising otherwise.
 (def- assert-ok ((name str) (res any)) -> any
@@ -49,10 +46,6 @@
 ;; Applies f to every element of xs.
 (def- lmap ((f any) (xs (list any))) -> (list any)
   (lmap-loop f xs nil))
-
-;; Absolute value for f64.
-(def- fabs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Matches NaN with NaN, equal infinities, and finite values within tol * max(1, |b|).
 (def- close-p ((a f64) (b f64) (tol f64)) -> bool
@@ -75,15 +68,6 @@
 (def- assert-close ((name str) (actual (list any)) (expected (list any)) (tol f64)) -> bool
   (allclose-loop name actual expected tol 0))
 
-;; Generates n deterministic f32-representable values in [-scale, scale] from an LCG.
-(def- gen-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n)
-    (reverse acc)
-    (let* ((s (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
-           (u (f64/ (f64 (fxmod (fxshr s 4) 1000003)) 1000003.0))
-           (v (num/f32-round (f64* scale (f64- (f64* 2.0 u) 1.0)))))
-      (gen-loop (fx+ i 1) n s scale (cons v acc)))))
-
 ;; Deterministic pseudo-random values for test tensors.
 (def- gen ((n i64) (seed i64) (scale f64)) -> (list f64)
   (gen-loop 0 n (fx+ (fx* seed 7919) 17) scale nil))
@@ -99,10 +83,6 @@
 ;; Evaluates a tensor with the pure reference evaluator into a list of f64.
 (def- tl ((t ten/Tensor)) -> (list any)
   (ten/tensor-to-list t))
-
-;; Formats a handle reference for batch op lines.
-(def- hr ((h i64)) -> str
-  (cat "h:" (str h)))
 
 ;; Formats an f64 as a round-trippable decimal token.
 (def- fs ((x f64)) -> str
@@ -148,14 +128,6 @@
       (lmap (lambda (i) (f32-vec-ref v i)) (range-list 0 (f32-vec-len v))))
     (let ((v (assert-ok "download f64" (rt/rt-download-f64 sess h))))
       (lmap (lambda (i) (f64-vec-ref v i)) (range-list 0 (f64-vec-len v))))))
-
-;; Builds the list [lo, hi).
-(def- range-list ((lo i64) (hi i64)) -> (list i64)
-  (range-list-loop (fx- hi 1) lo nil))
-
-;; Accumulates integers from hi down to lo.
-(def- range-list-loop ((i i64) (lo i64) (acc (list i64))) -> (list i64)
-  (if (fx< i lo) acc (range-list-loop (fx- i 1) lo (cons i acc))))
 
 ;; Frees every handle in hs.
 (def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)

@@ -19,6 +19,7 @@
 (import ml.exec_rt :as xrt)
 (import ml.runtime_build :as rb)
 (import ml_gpu_test_helpers :only (ok!))
+(import ml_gpu_pure_helpers :only (f64-abs))
 
 ;; Returns integer from rt-info.
 (def- info-int! ((sess any) (key str)) -> i64 (!io !net !try)
@@ -60,9 +61,6 @@
 ;; True iff x is finite (not NaN, not Inf).
 (def- finite-p ((x f64)) -> bool
   (and (f64= x x) (f64< (f64-abs x) 1.0e30)))
-
-;; f64 absolute value.
-(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Maximum absolute difference; rejects NaN/Inf in either list.
 (def- max-abs-err ((a (list f64)) (b (list f64)) (m f64)) -> f64

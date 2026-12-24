@@ -7,6 +7,7 @@
 (import sjson :as sjson)
 (import ml.kv_pager :as kp)
 (import ml_core_test_helpers :only (assert-eq lean-env-pairs))
+(import ml_core_pure_helpers :only (kvo-take))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and test harness utilities
@@ -899,12 +900,6 @@
     (cons (reverse acc) x)
     (let ((r (kvo-rand x alpha)))
       (kvo-rand-toks (cdr r) (fx- k 1) alpha (cons (car r) acc)))))
-
-;; Return the first n elements of xs in order.
-(def- kvo-take ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
-  (if (or (fx<= n 0) (null xs))
-    (reverse acc)
-    (kvo-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
 ;; Remove the first occurrence of v from xs.
 (def- kvo-remove ((xs (list i64)) (v i64) (acc (list i64))) -> (list i64)

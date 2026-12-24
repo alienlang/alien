@@ -1,0 +1,22 @@
+;; ML top-level tests: shared typed effectful helpers (deduplicated from sibling suites).
+(module ml_root_effect_helpers
+  (export
+    check! find-bin find-tool)
+
+  (import sh :as sh)
+
+  ;; Raises unless cond is true; prints a PASS marker otherwise.
+  (def check! ((label str) (cond bool)) -> bool !io
+    (if cond (progn (print (cat "[PASS] " label)) t) (error (cat "FAILED [" label "]"))))
+
+  ;; Resolves a host binary from build/ or PATH.
+  (def find-bin ((local-path str) (name str)) -> str (!fs-ro !exec)
+    (cond
+      ((sh/exec-p local-path) local-path)
+      ((not (null (sh/which name))) (str (sh/which name)))
+      (t local-path)))
+
+  ;; Resolves a repo-local tool under build/ or falls back to PATH.
+  (def find-tool ((name str)) -> str (!fs-ro !exec)
+    (let ((local (sh/path-join "build" name)))
+      (if (sh/exec-p local) local (or (sh/which name) name)))))

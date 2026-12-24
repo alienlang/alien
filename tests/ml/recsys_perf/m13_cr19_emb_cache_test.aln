@@ -12,6 +12,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_effect_helpers :only (sanitize-enabled-p))
+(import ml_recsys_perf_pure_helpers :only (i32-eq max-abs-diff p-refs))
 
 ;; Aborts with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
@@ -20,11 +22,6 @@
 ;; Unwraps (ok . v) or aborts with who.
 (def- ok ((who str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr19_emb_cache_test: " who ": " (format-sexp r)))))
-
-;; True when ALIEN_CR19_SANITIZE=1 is set.
-(def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "ALIEN_CR19_SANITIZE")))
-    (and (stringp v) (equal v "1"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1a: --caps none, 0 !dyn, 0 bra.uni, Contracts & 28x ptxas -v
@@ -1006,10 +1003,6 @@
 ;; Gate 2b: Daemon PLAN_CREATE A/B/A CUDA-Graph Replay & active_handles == 0
 ;; ---------------------------------------------------------------------------
 
-;; Builds input ref map ("p:0", "p:1", ...).
-(def- p-refs ((keys (list str)) (idx i64) (acc (map str str))) -> (map str str)
-  (if (null keys) acc (p-refs (cdr keys) (fx+ idx 1) (put acc (car keys) (cat "p:" (str idx))))))
-
 ;; Loads EmbCacheKSpec kernels on an open CUDA daemon session.
 (def- load-ks! ((sess rt/RtSession) (ks (list ec/EmbCacheKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
   (if (null ks) acc
@@ -1027,13 +1020,6 @@
 (def- fill-i32! ((v !i32-vec) (i i64) (n i64) (step i64) (modv i64)) -> i32-vec
   (if (fx>= i n) v
     (fill-i32! (put v i (if (fx> modv 0) (fxmod (fx* i step) modv) (fx* i step))) (fx+ i 1) n step modv)))
-
-;; Computes max abs error between two f32-vecs over [i, n).
-(def- max-abs-err ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
-  (if (fx>= i n) mx
-    (let* ((df (f64- (at a i) (at b i)))
-           (ad (if (f64< df 0.0) (f64- 0.0 df) df)))
-      (max-abs-err a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
 
 ;; Computes exact FP64 TBE sum-pooling ground truth over 2 bags (4 lookups/bag) from uncached ref-bs.
 (def- ref-tbe-bag-sum! ((ref-bs ec/BackingStore) (tids i64-vec) (rids i64-vec) (d i64)
@@ -1071,19 +1057,15 @@
            (bs2 (ec/backing-store-put-opt bs1 tid rid (cdr pr))))
       (ref-adagrad-batch bs2 ut ur ugrads (fx+ i 1) mu d lr eps))))
 
-;; Checks that two i32-vecs are identical across `[0, n)`.
-(def- i32-eq-p ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t) ((not (fx= (at a i) (at b i))) nil) (t (i32-eq-p a b (fx+ i 1) n))))
-
 ;; Checks weights and opt_state in `bs` match `ref-bs` within `tol` across all keys in `ks`.
 (def- check-bs-close! ((bs ec/BackingStore) (ref-bs ec/BackingStore) (ks (list str)) (d i64) (tol f64)) -> bool
   (if (null ks) t
     (let* ((k (car ks))
            (col (string-find k ":" 0))
            (tid (int (sub k 0 col))) (rid (int (sub k (fx+ col 1) (len k))))
-           (ew (max-abs-err (ec/backing-store-get-row bs tid rid)
+           (ew (max-abs-diff (ec/backing-store-get-row bs tid rid)
                             (ec/backing-store-get-row ref-bs tid rid) 0 d 0.0))
-           (eo (max-abs-err (ec/backing-store-get-opt bs tid rid)
+           (eo (max-abs-diff (ec/backing-store-get-opt bs tid rid)
                             (ec/backing-store-get-opt ref-bs tid rid) 0 d 0.0)))
       (check (cat "gpu train+evict weights err=" (str ew) " for " k) (not (f64> ew tol)))
       (check (cat "gpu train+evict opt_state err=" (str eo) " for " k) (not (f64> eo tol)))
@@ -1151,7 +1133,7 @@
            (st-next (ec/emb-cache-mark-slots-dirty st-res uslots))
            (dev-dir (ok "dd-te" (rt/rt-download-i32 sess hdir-sync)))
            (_dc (check (cat "host==device dirty_flags step " (str step))
-                       (i32-eq-p (ec/emb-cache-dirty-i32 st-next) dev-dir 0 cs)))
+                       (i32-eq (ec/emb-cache-dirty-i32 st-next) dev-dir 0 cs)))
            ;; Update uncached FP64 reference BackingStore with the exact same deduplicated gradients
            (ut (put (put (i64-vec-make 2 0) 0 t0) 1 t1))
            (ur (put (put (i64-vec-make 2 0) 0 r0) 1 r1))
@@ -1238,7 +1220,7 @@
            (gpu-out (ok "dl-ms" (rt/rt-download-f32 sess (car outs))))
            ((ref0 !f32-vec) (ref-tbe-bag-sum! bs tids rids d 0 0 4 (f32-vec-make (fx* 2 d) 0.0)))
            (ref1 (ref-tbe-bag-sum! bs tids rids d 1 4 8 ref0))
-           (err (max-abs-err gpu-out ref1 0 (fx* 2 d) 0.0)))
+           (err (max-abs-diff gpu-out ref1 0 (fx* 2 d) 0.0)))
       (check (cat "gpu multistep step " (str step) " TBE parity err=" (str err)) (f64< err 1.0e-5))
       (mh/free-all! sess outs)
       (rt/rt-plan-free sess pid)

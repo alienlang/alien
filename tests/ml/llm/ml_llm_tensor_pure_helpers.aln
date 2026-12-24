@@ -1,0 +1,36 @@
+;; ML llm tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_llm_tensor_pure_helpers
+  (export
+    bind-next flat-weights make-tables map-vals-by-keys rand-tensor)
+
+  (import ml.tensor :as ten)
+  (import ml_llm_pure_helpers :only (lcg-f32-loop))
+
+  ;; Builds the next eager parameter map from the realized update outputs.
+  (def bind-next ((ks (list str)) (xs (list ten/Tensor)) (out (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks) out (bind-next (cdr ks) (cdr xs) (put out (car ks) (car xs)))))
+
+  ;; Flattens (tables, dense) into "sparse.<t>" / "dense.<k>" keys.
+  (def flat-weights ((tables (map str ten/Tensor)) (dense (map str ten/Tensor))) -> (map str ten/Tensor)
+    (prefix-keys dense (map-keys dense) "dense." (prefix-keys tables (map-keys tables) "sparse." (map))))
+
+  ;; Builds the embedding tables (name -> [rows, d]) of an embedding ranker from a seed.
+  (def make-tables ((names (list str)) (sizes (list i64)) (d i64) (seed i64)
+                          (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null names)
+      acc
+      (make-tables (cdr names) (cdr sizes) d (fx+ seed 13)
+                        (put acc (car names) (rand-tensor (list (car sizes) d) seed 0.5)))))
+
+  ;; Collects optimizer outputs in name order so they can be compared with the static outputs.
+  (def map-vals-by-keys ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
+    (if (null ks) nil (cons (get m (car ks)) (map-vals-by-keys m (cdr ks)))))
+
+  ;; Prefixes every key of src with pfx into acc.
+  (def- prefix-keys ((src (map str ten/Tensor)) (ks (list str)) (pfx str) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks) acc (prefix-keys src (cdr ks) pfx (put acc (cat pfx (car ks)) (get src (car ks))))))
+
+  ;; Builds a deterministic f32 tensor of the given shape.
+  (def rand-tensor ((shape (list i64)) (seed i64) (scale f64)) -> ten/Tensor
+    (ten/tensor-from-f32-list shape (lcg-f32-loop (fx* (car shape) (if (null (cdr shape)) 1 (car (cdr shape))))
+                                                  (fx+ seed 7) scale nil))))

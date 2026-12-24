@@ -38,23 +38,12 @@
 (import ml.triton :as tr)
 (import ml.triton_autotune :as ta)
 (import ml.runtime_build :as rb)
+(import ml_cpu_test_helpers :only (assert-eq assert-true))
+(import ml_cpu_pure_helpers :only (abs-f64 dot-f64-loop f64-list-max))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and pure numeric helpers
 ;; ---------------------------------------------------------------------------
-
-;; Asserts cond-val is truthy, raising a descriptive error otherwise.
-(def- assert-true ((name str) (cond-val bool)) -> bool
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Asserts structural equality between expected and actual values.
-(def- assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
-                " got " (format-sexp actual)))))
 
 ;; Asserts res is (ok . val) and returns val.
 (def- assert-ok ((name str) (res (pair sym any))) -> any
@@ -86,10 +75,6 @@
     (if (strx/contains line code)
       t
       (error (cat "ASSERTION FAILED in " name ": expected code '" code "' in '" line "'")))))
-
-;; Returns |x| for f64.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Returns sqrt(x) for non-negative f64 via pure rsqrt.
 (def- sqrt-f64 ((x f64)) -> f64
@@ -389,14 +374,6 @@
 (def- up-i32! ((sess rt/RtSession) (xs (list i64))) -> (pair sym any) (!io !fs !net !try)
   (rt/rt-upload-i32 sess (list->i32-vec xs)))
 
-;; Computes dot product of a[a-off .. +k) and b[b-off .. +k) in f64.
-(def- dot-f64-loop ((a f32-vec) (a-off i64) (b f32-vec) (b-off i64) (j i64) (k i64) (acc f64)) -> f64
-  (if (fx>= j k)
-    acc
-    (dot-f64-loop a a-off b b-off (fx+ j 1) k
-                  (f64+ acc (f64* (f32-vec-ref a (fx+ a-off j))
-                                  (f32-vec-ref b (fx+ b-off j)))))))
-
 ;; Computes C[m, n] = A[m, k] @ W[n, k]^T in f64.
 (def- ref-gemm-nt-loop ((a f32-vec) (w f32-vec) (mi i64) (ni i64) (m i64) (n i64) (k i64) (acc (list f64))) -> (list f64)
   (cond
@@ -424,12 +401,6 @@
     (let ((s (f64* (dot-f64-loop q q-off k (fx* kp d) 0 d 0.0) scale)))
       (ref-attn-scores-loop q q-off k (fx+ kp 1) k-lim d scale (cons s acc)))))
 
-;; Finds max of a non-empty f64 list.
-(def- max-f64-list ((xs (list f64)) (best f64)) -> f64
-  (if (null xs)
-    best
-    (max-f64-list (cdr xs) (if (f64> (car xs) best) (car xs) best))))
-
 ;; Computes exp(s - m) weights and sum.
 (def- exp-shift-loop ((xs (list f64)) (m f64) (acc (list f64)) (sum f64)) -> (pair (list f64) f64)
   (if (null xs)
@@ -454,7 +425,7 @@
 ;; Computes reference dense attention for one query row against contiguous K[sl, d] and V[sl, d].
 (def- ref-dense-attn-row ((q f32-vec) (q-off i64) (k f32-vec) (v f32-vec) (k-lim i64) (d i64) (scale f64)) -> (list f64)
   (let* ((scores (ref-attn-scores-loop q q-off k 0 k-lim d scale nil))
-         (m (max-f64-list (cdr scores) (car scores)))
+         (m (f64-list-max (cdr scores) (car scores)))
          (es (exp-shift-loop scores m nil 0.0)))
     (ref-attn-out-dims (car es) (cdr es) v 0 d nil)))
 

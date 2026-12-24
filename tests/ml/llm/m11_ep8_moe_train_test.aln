@@ -25,6 +25,7 @@
 (import ml.recsys_sharded_4gpu :as rs4)
 (import ml.ep8_moe_train :as ep8)
 (import ml_llm_test_helpers :only (after-dd int-or))
+(import ml_llm_pure_helpers :only (cli-has f64abs int-strs))
 
 ;; Unwraps (ok . v) or aborts with context.
 (def must ((label str) (r (pair sym any))) -> any !io
@@ -39,13 +40,6 @@
   (cond ((or (null args) (null (cdr args))) dflt)
         ((equal (car args) flag) (cadr args))
         (t (cli-get (cdr args) flag dflt))))
-
-;; True when flag is present in args.
-(def cli-has ((args (list str)) (flag str)) -> bool
-  (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
-
-;; Absolute value of f64.
-(def f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Max absolute diff between slice [off, off+len(b)) of a and b.
 (def slice-max-diff-go ((a f32-vec) (off i64) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
@@ -301,11 +295,7 @@
 
 ;; Formats an integer list as CSV.
 (def ints-csv ((xs (list i64))) -> str
-  (string-join (ints-strs xs nil) ","))
-
-;; Converts integers to strings.
-(def ints-strs ((xs (list i64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (ints-strs (cdr xs) (cons (str (car xs)) acc))))
+  (string-join (int-strs xs nil) ","))
 
 ;; Spawns W worker processes for section sec.
 (def spawn-workers! ((self str) (rt-bin str) (dir str) (port i64) (sec str) (w i64) (ckpt str) (r i64) (acc (list any)))

@@ -7,6 +7,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_ffi_test_helpers :only (parse-entry-name ptx-lit-p ptxas-info-body))
+(import ml_ffi_effect_helpers :only (find-ptxas))
+(import ml_ffi_str_pure_helpers :only (strip-punct))
 
 ;; Fails closed with diagnostic msg when ok is false.
 (def- check! ((msg str) (ok bool)) -> bool !io
@@ -49,13 +51,6 @@
 ;; Single-pass O(N) PTX module entry indexer
 ;; ---------------------------------------------------------------------------
 
-;; Strips trailing ',' or ';' from a trimmed PTX declaration line.
-(def- strip-tail-punct ((ln str)) -> str
-  (let ((n (len ln)))
-    (if (and (fx> n 0) (or (fx= (byte ln (fx- n 1)) 44) (fx= (byte ln (fx- n 1)) 59)))
-      (s/trim (sub ln 0 (fx- n 1)))
-      ln)))
-
 ;; Single-pass O(N) scanner indexing all .visible .entry blocks into (order-list . entry-map).
 ;; Each entry-map value is #(idx params smems dirs body).
 (def- index-ptx-go ((ptx str) (pos i64) (n i64) (state i64) (idx i64)
@@ -73,7 +68,7 @@
         ((fx= state 1)
          (cond
            ((s/starts-with ln ".param ")
-            (index-ptx-go ptx nxt n 1 idx ename (cons (strip-tail-punct ln) params) smems dirs bsb order emap))
+            (index-ptx-go ptx nxt n 1 idx ename (cons (strip-punct ln) params) smems dirs bsb order emap))
            ((equal ln "{")
             (index-ptx-go ptx nxt n 2 idx ename params smems dirs (strbuf-new 4096) order emap))
            ((or (s/starts-with ln ".maxntid") (s/starts-with ln ".reqntid") (s/starts-with ln ".minnctapersm"))
@@ -84,7 +79,7 @@
            (let* ((rec (vec idx (reverse params) (reverse smems) (reverse dirs) (strbuf-to-str bsb)))
                   (emap2 (put emap ename rec)))
              (index-ptx-go ptx nxt n 0 (fx+ idx 1) "" nil nil nil (strbuf-new 16) (cons ename order) emap2))
-           (let* ((sm2 (if (s/starts-with ln ".shared ") (cons (strip-tail-punct ln) smems) smems))
+           (let* ((sm2 (if (s/starts-with ln ".shared ") (cons (strip-punct ln) smems) smems))
                   ((b1 !strbuf) (strbuf-push-byte! (strbuf-push-str! bsb ln) 10)))
              (index-ptx-go ptx nxt n 2 idx ename params sm2 dirs b1 order emap))))
         (t (index-ptx-go ptx nxt n state idx ename params smems dirs bsb order emap))))))
@@ -463,17 +458,6 @@
     (check! "spill parser rejects case-insensitive WARNING"
             (not (ptxas-zero-spill-stack-p (cat "ptxas WARNING : bad\n" hdr1 "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n") 1)))
     t))
-
-;; Locates ptxas binary via ALIEN_ML_PTXAS, PTXAS_BIN, PATH, or standard CUDA toolkit path.
-(def- find-ptxas () -> (? str) (!fs-ro !exec)
-  (let ((e1 (sh/getenv "ALIEN_ML_PTXAS"))
-        (e2 (sh/getenv "PTXAS_BIN")))
-    (cond
-      ((and (stringp e1) (fx> (len e1) 0) (sh/exec-p e1)) e1)
-      ((and (stringp e2) (fx> (len e2) 0) (sh/exec-p e2)) e2)
-      ((stringp (sh/which "ptxas")) (sh/which "ptxas"))
-      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
-      (t nil))))
 
 ;; Probes whether ptxas supports target architecture arch via a minimal 1-entry module; fails loudly on crashes.
 (def- ptxas-has-arch? ((ptxas str) (td str) (arch str)) -> bool (!fs !fs-ro !exec !try)

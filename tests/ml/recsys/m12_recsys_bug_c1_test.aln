@@ -13,6 +13,7 @@
 (import ml.ops :as ops)
 (import ml.recsys :as rec)
 (import ml_recsys_test_helpers :only (ok s-int same))
+(import ml_recsys_pure_helpers :only (f32-list))
 
 ;; Builds an i64-vec from a list literal.
 (def- iv ((xs (list i64))) -> i64-vec
@@ -116,10 +117,6 @@
           (handle-i64s sess (ten/tensor-rt-handle (rec/csrbag-values ibag))))
     (same "sliced dense column transforms exactly its rows" (list 0.0 1.0) (list (at dvals 0) (at dvals 1)))
     (same "sliced dense output length" 2 (f32-vec-len dvals))))
-
-;; Lists the f32 elements of a downloaded vector.
-(def- f32-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0) acc (f32-list v (fx- i 1) (cons (at v i) acc))))
 
 ;; Runs a one-column dense FeatureSpec over x and returns its output values, checking that only
 ;; the batch's own handles survive (every materialized view temporary is reclaimed).

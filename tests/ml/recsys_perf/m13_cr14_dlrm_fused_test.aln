@@ -26,11 +26,14 @@
 (import ml.recsys :as rec)
 (import ml.exec_rt :as xr)
 (import ml.bf16_lower :as bl)
-(import ml.math_pure :as mp)
 (import ml.cuda_dlrm_fused :as dl)
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_math_pure_helpers :only (rel-l2-f32 rel-l2-f64))
+(import ml_recsys_perf_pure_helpers :only (dot-f64 dummy-refs fill-ramp! make-ones make-t-names))
+(import ml_recsys_perf_runtime_effect_helpers :only (free-hmap!))
+(import ml_recsys_perf_str_pure_helpers :only (g-val line-index reg-of vec-base))
 
 ;; Fails the test with a descriptive message.
 (def- check ((label str) (pass bool)) -> bool
@@ -43,12 +46,6 @@
 ;; Generates n deterministic f32 values in (-scale, scale).
 (def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
   (mh/fill-f32! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 17)) scale))
-
-;; Fills v[i..n) with i * step.
-(def- fill-ramp! ((v !i64-vec) (i i64) (n i64) (step i64)) -> !i64-vec
-  (if (fx>= i n) v
-    (let (((v1 !i64-vec) (put v i (fx* i step))))
-      (fill-ramp! v1 (fx+ i 1) n step))))
 
 ;; Generates an i64-vec ramp of length n with stride step.
 (def- make-ramp ((n i64) (step i64)) -> i64-vec
@@ -64,26 +61,6 @@
 ;; Generates n deterministic embedding indices in [0, m).
 (def- make-ids ((seed i64) (n i64) (m i64)) -> i64-vec
   (fill-ids! (i64-vec-make n 0) 0 n seed m))
-
-;; Positive f64 square root via ml.math_pure/rsqrt.
-(def- my-sqrt ((x f64)) -> f64
-  (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
-
-;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
-(def- rel-l2-f64 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
-  (if (fx>= i n)
-    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
-    (let* ((rv (at ref i))
-           (diff (f64- (at a i) rv)))
-      (rel-l2-f64 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
-
-;; Relative L2 error between two f32-vecs over [0, n).
-(def- rel-l2-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
-  (if (fx>= i n)
-    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
-    (let* ((bv (at b i))
-           (diff (f64- (at a i) bv)))
-      (rel-l2-f32 a b (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* bv bv))))))
 
 ;; Tolerance for standalone kernel parity by dtype.
 (def- dt-tol ((dt sym)) -> f64
@@ -103,10 +80,6 @@
     (check (cat "--caps none check-only failed: " (at r 2)) (fx= (at r 0) 0))
     (print "[PASS] Gate 1a: ml.cuda_dlrm_fused --caps none, 0 !dyn, 0 bra.uni")
     t))
-
-;; Populates a dummy ref map with "h:1" for every required input key.
-(def- dummy-refs ((ks (list str)) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (dummy-refs (cdr ks) (put acc (car ks) "h:1"))))
 
 ;; Returns t when thunk raises an error whose message contains sub.
 (def- fails-with-p ((thunk (fn () any)) (sub str)) -> bool !try
@@ -263,12 +236,6 @@
 ;; Gate 1d: fail-closed launch guards + vector alignment fallback (structural, GPU-free)
 ;; ---------------------------------------------------------------------------
 
-;; Index of the first line of ls containing needle (counting from i), or -1.
-(def- line-index ((ls (list str)) (needle str) (i i64)) -> i64
-  (cond ((null ls) -1)
-        ((s/contains (car ls) needle) i)
-        (t (line-index (cdr ls) needle (fx+ i 1)))))
-
 ;; Index of the first global memory access or barrier of ls (counting from i), or -1.
 (def- first-global ((ls (list str)) (i i64)) -> i64
   (cond ((null ls) -1)
@@ -276,10 +243,6 @@
              (s/contains (car ls) "bar.sync"))
          i)
         (t (first-global (cdr ls) (fx+ i 1)))))
-
-;; Destination register of instruction line l ("  op %reg, ...").
-(def- reg-of ((l str)) -> str
-  (sub l (s/index-of l "%") (s/index-of l ",")))
 
 ;; Register -> name map of the parameter loads: %rdK -> <x> for p_<x>_len, %rK -> <y> for the u32 p_<y>.
 (def- param-regs ((ls (list str)) (m (map str str))) -> (map str str)
@@ -345,14 +308,6 @@
       (check (cat nm " guard needs " x " = " (format-sexp got) ", documented " (format-sexp want)) (equal got want))
       (check-needs nm (cdr spec) needs))))
 
-;; Base register addressed by the vector access after rev (its preceding lines, nearest first): the operand of the
-;; nearest "add.u64 <ar>, <ar>, <base>" step of address register ar.
-(def- vec-base ((rev (list str)) (ar str)) -> str
-  (let ((pfx (cat "  add.u64 " ar ", " ar ", ")))
-    (cond ((null rev) "")
-          ((s/starts-with (car rev) pfx) (sub (car rev) (len pfx) (fx- (len (car rev)) 1)))
-          (t (vec-base (cdr rev) ar)))))
-
 ;; Checks that every global vector access of ls (v4.f32 needs a 16-byte, v2.u32 an 8-byte base) has its base
 ;; alignment-tested in kernel all, so an element-aligned buffer takes the scalar path; returns the access count.
 (def- check-vec-bases ((nm str) (ls (list str)) (rev (list str)) (all (list str))) -> i64
@@ -406,17 +361,13 @@
 (def- sum-guard-kernels ((ks (list dl/DlrmKSpec)) (acc i64)) -> i64
   (if (null ks) acc (sum-guard-kernels (cdr ks) (fx+ acc (check-guard-kernel (dl/dlrmkspec-ptx (car ks)))))))
 
-;; Resolves a register or integer literal in the CR14 launch guard evaluator.
-(def- g14-val ((m (map str i64)) (x str)) -> i64
-  (if (fx= (byte x 0) 37) (get-or m x 0) (s/parse-int-strict x)))
-
 ;; Evaluates one instruction of a cuda_dlrm_fused launch guard prefix.
 (def- g14-step ((m (map str i64)) (env (map str i64)) (op str) (a (list str))) -> (map str i64)
   (let* ((d (car a))
          (x1 (cond ((null (cdr a)) 0)
                    ((s/starts-with (nth 1 a) "[") 0)
-                   (t (g14-val m (nth 1 a)))))
-         (x2 (if (fx< (length a) 3) 0 (g14-val m (nth 2 a)))))
+                   (t (g-val m (nth 1 a)))))
+         (x2 (if (fx< (length a) 3) 0 (g-val m (nth 2 a)))))
     (cond
       ((or (equal op "ld.param.u64") (equal op "ld.param.u32"))
        (put m d (get env (sub (nth 1 a) 1 (fx- (len (nth 1 a)) 1)))))
@@ -591,14 +542,9 @@
 ;; Row loop for ref-skinny-out.
 (def- ref-sk-row ((out !f64-vec) (x f32-vec) (w f32-vec) (bias f64) (r i64) (b i64) (k i64)) -> !f64-vec
   (if (fx>= r b) out
-    (let* ((dot (ref-dot x (fx* r k) w 0 0 k 0.0))
+    (let* ((dot (dot-f64 x (fx* r k) w 0 0 k 0.0))
            ((o1 !f64-vec) (put out r (f64+ dot bias))))
       (ref-sk-row o1 x w bias (fx+ r 1) b k))))
-
-;; FP64 dot product of a[oa..oa+k) and b[ob..ob+k).
-(def- ref-dot ((a f32-vec) (oa i64) (b f32-vec) (ob i64) (i i64) (k i64) (acc f64)) -> f64
-  (if (fx>= i k) acc
-    (ref-dot a oa b ob (fx+ i 1) k (f64+ acc (f64* (at a (fx+ oa i)) (at b (fx+ ob i)))))))
 
 ;; Tests dlrm-skinny-out for one (in-dt, out-dt, b, k) with 7.0 canaries.
 (def- test-skinny-one! ((sess rt/RtSession) (in-dt sym) (out-dt sym) (b i64) (k i64)) -> bool (!io !fs !net !try)
@@ -656,7 +602,7 @@
       (t (let* ((va (if (fx= r 0) dn sp))
                 (oa (if (fx= r 0) (fx* bi d) (fx* (fx+ (fx* bi nt) (fx- r 1)) d)))
                 (ob (fx* (fx+ (fx* bi nt) (fx- c 1)) d))
-                (dot (ref-dot va oa sp ob 0 d 0.0))
+                (dot (dot-f64 va oa sp ob 0 d 0.0))
                 ((o1 !f64-vec) (put out (fx+ pbase p) dot)))
            (ref-di-pairs o1 dn sp bi nt d pbase r (fx+ c 1) (fx+ p 1)))))))
 
@@ -748,14 +694,6 @@
 ;; Gate 2b: Full DLRM B=4096 CUDA Graph PLAN_RUN parity & timing
 ;; ---------------------------------------------------------------------------
 
-;; Generates table names "t0".."t<n-1>".
-(def- make-t-names ((i i64) (n i64)) -> (list str)
-  (if (fx>= i n) nil (cons (cat "t" (str i)) (make-t-names (fx+ i 1) n))))
-
-;; Generates a list of n ones.
-(def- make-ones ((n i64)) -> (list i64)
-  (if (fx<= n 0) nil (cons 1 (make-ones (fx- n 1)))))
-
 ;; Converts a pure f32 Tensor into a flat f32-vec via ten/tensor-to-list.
 (def- tensor->f32-vec ((t ten/Tensor)) -> f32-vec
   (let* ((xs (ten/tensor-to-list t))
@@ -828,12 +766,6 @@
   (if (null ks) t
     (let ((_ (rt/rt-free sess (ten/tensor-rt-handle (get m (car ks))))))
       (free-tmap! sess m (cdr ks)))))
-
-;; Frees all handles in a string->handle map.
-(def- free-hmap! ((sess rt/RtSession) (m (map str i64)) (ks (list str))) -> bool (!io !net !try)
-  (if (null ks) t
-    (let ((_ (rt/rt-free sess (get m (car ks)))))
-      (free-hmap! sess m (cdr ks)))))
 
 ;; Runs one full DLRM cell: baseline bl/dlrm-forward vs fused dlrm-fused-plan-compile!, checks parity & prints timing.
 (def- bench-dlrm-cell! ((sess rt/RtSession) (label str) (prec sym) (b i64) (nt i64) (r-rows i64) (d i64)

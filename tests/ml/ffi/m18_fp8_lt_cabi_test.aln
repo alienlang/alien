@@ -7,6 +7,10 @@
 (import str :as s)
 (import ml.bin_codec :as bc)
 (import ml.math_pure :as mp)
+(import ml_ffi_bin_codec_pure_helpers :only (ref-bf16-to-f32))
+(import ml_ffi_effect_helpers :only (put-i32-le! put-u16-le! put-u32-le! zero-buf-loop!))
+(import ml_ffi_pure_helpers :only (dt-bf16 dt-f16 dt-f32 dt-u8 f64<= fabs rt-e-dtype rt-e-inval rt-e-poisoned rt-e-stale rt-e-unsupported rt-ok))
+(import ml_ffi_str_effect_helpers :only (file-count-substr))
 
 ;; ---------------------------------------------------------------------------
 ;; C ABI imports (ext/ml/rt_ffi_api.h + rt_dlpack.h + POSIX helpers)
@@ -49,18 +53,6 @@
 ;; Constants and low-level helpers
 ;; ---------------------------------------------------------------------------
 
-(def- rt-ok () -> i64 0)
-(def- rt-e-inval () -> i64 -1)
-(def- rt-e-stale () -> i64 -7)
-(def- rt-e-dtype () -> i64 -8)
-(def- rt-e-unsupported () -> i64 -9)
-(def- rt-e-poisoned () -> i64 -10)
-
-(def- dt-f32 () -> i64 0)
-(def- dt-f16 () -> i64 7)
-(def- dt-bf16 () -> i64 8)
-(def- dt-u8 () -> i64 9)
-
 (def- fp8-e4m3 () -> i64 0)
 (def- fp8-e5m2 () -> i64 1)
 (def- fp8-bf16 () -> i64 2)
@@ -80,8 +72,6 @@
 (def- sc-tensor () -> i64 1)
 (def- sc-rowwise () -> i64 2)
 
-(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 (def- isnan-f64? ((x f64)) -> bool (not (f64= x x)))
 
 (def- last-err () -> str !ffi
@@ -90,27 +80,6 @@
 
 (def- check! ((msg str) (ok bool)) -> bool (!io !ffi)
   (if ok t (error (cat "[FAIL] " msg " (last_err='" (last-err) "')"))))
-
-(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
-  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
-  t)
-
-(def- put-u16-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  t)
-
-(def- put-i32-le! ((p i64) (off i64) (v i64)) -> bool !ffi
-  (put-u32-le! p off (fxand v 4294967295)))
-
-(def- zero-buf-loop! ((p i64) (i i64) (n i64)) -> bool !ffi
-  (cond
-    ((fx<= (fx+ i 8) n) (progn (ffi-write-i64 p i 0) (zero-buf-loop! p (fx+ i 8) n)))
-    ((fx< i n) (progn (ffi-write-u8 p i 0) (zero-buf-loop! p (fx+ i 1) n)))
-    (t t)))
 
 (def- copy-buf-loop! ((dst i64) (src i64) (i i64) (n i64)) -> bool !ffi
   (cond
@@ -121,9 +90,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Independent IEEE FP16 / BF16 / OFP8 E4M3FN / E5M2 & activation reference
 ;; ---------------------------------------------------------------------------
-
-(def- ref-bf16-to-f32 ((b i64)) -> f64
-  (bc/bits-to-f32 (fxshl (fxand b 65535) 16)))
 
 (def- ref-f32-to-bf16 ((f f64)) -> i64
   (let ((u (bc/f32-to-bits f)))
@@ -858,18 +824,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Suite 4 & 5: Mock CUDA sm_80 & sm_90 + CUDA Graph capture + STREAM_FREE
 ;; ---------------------------------------------------------------------------
-
-(def- count-lines-loop ((lines (list str)) (needle str) (acc i64)) -> i64
-  (if (null lines)
-    acc
-    (count-lines-loop (cdr lines) needle
-                      (if (fx>= (string-find (car lines) needle 0) 0) (fx+ acc 1) acc))))
-
-(def- file-count-substr ((path str) (needle str)) -> i64 !fs-ro
-  (if (not (sh/file-p path))
-    0
-    (let ((txt (read-file path)))
-      (if (fx= (len txt) 0) 0 (count-lines-loop (s/split-lines txt) needle 0)))))
 
 (def- cgraph-end! ((st i64) (label str)) -> i64 (!io !ffi)
   (let* ((cell (c-calloc 1 4))

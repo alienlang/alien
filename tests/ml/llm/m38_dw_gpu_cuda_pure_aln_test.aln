@@ -12,22 +12,16 @@
 
 (import sh :as sh)
 (import dw_gpu_engine_ptx_all :as pa)
+(import ml_llm_test_helpers :only (has?))
+(import ml_llm_pure_helpers :only (count-sub member-p rep-str))
 
 ;; Assert condition holds or print diagnostic and abort test.
 (def- check! ((msg str) (ok bool)) -> i64 !io
   (if ok 0 (progn (print (cat "FAIL: " msg "\n")) (error msg))))
 
-;; Return true if needle occurs as a substring of hay.
-(def- has? ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
-
 ;; Case-insensitive substring match against lowercase needle-lo.
 (def- has-ci? ((hay str) (needle-lo str)) -> bool
   (has? (string-downcase hay) needle-lo))
-
-;; Count non-overlapping occurrences of sub in s starting at pos.
-(def- count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find s sub pos)))
-    (if (fx< i 0) acc (count-sub s sub (fx+ i (len sub)) (fx+ acc 1)))))
 
 ;; Return true if s[idx] is an ASCII decimal digit.
 (def- digit-at? ((s str) (idx i64)) -> bool
@@ -82,13 +76,9 @@
       (check! (cat "non-zero stack/spill/warning on " mod " " arch ": " log) (ptxas-log-clean? log))
       n)))
 
-;; Return true iff string x occurs in xs.
-(def- str-in-list? ((x str) (xs (list str))) -> bool
-  (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in-list? x (cdr xs)))))
-
 ;; Return true iff xs has no duplicate strings.
 (def- no-dup-strs? ((xs (list str))) -> bool
-  (cond ((null xs) t) ((str-in-list? (car xs) (cdr xs)) nil) (t (no-dup-strs? (cdr xs)))))
+  (cond ((null xs) t) ((member-p (car xs) (cdr xs)) nil) (t (no-dup-strs? (cdr xs)))))
 
 ;; Asserts every name in dw-all-kernel-names is emitted as a .visible .entry in PTX.
 (def- check-knames-in-ptx ((arch str) (ks (list str)) (ptx str)) -> i64 !io
@@ -483,10 +473,6 @@
              (rr (sh/exec-timeout 60 nil (list "env" (cat "LD_PRELOAD=" gz-so) abi-bin) "")))
         (check! (cat "dynamic DSO ABI run failed rc=" (str (at rr 0)) " err=" (at rr 2)) (fx= (at rr 0) 0))
         0))))
-
-;; Repeats string s n times.
-(def- rep-str ((s str) (n i64) (acc str)) -> str
-  (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
 
 ;; Builds an over-cap (> 16 KiB) PTX emitter string using ld.param/cvt/call literals so the total-string cap fails closed.
 (def- build-overcap-ptx ((i i64) (acc str)) -> str

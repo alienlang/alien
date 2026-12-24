@@ -10,10 +10,7 @@
 (import str :as s)
 (import ptx_emit_cabi_verify :as cv)
 (import ml.ptx_verify_o2 :as o2)
-
-;; Asserts cond is true, throwing an error with msg on failure.
-(def- check! ((msg str) (cond bool)) -> bool !io
-  (if cond t (error (cat "FAIL: " msg))))
+(import ml_ffi_test_helpers :only (check!))
 
 ;; Extracts the concatenated C string literal value of a static const char array starting at pos.
 (def- extract-array-loop! ((s str) (i i64) (n i64) (in-q bool) (sb !strbuf)) -> !strbuf

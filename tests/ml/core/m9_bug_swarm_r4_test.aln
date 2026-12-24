@@ -21,6 +21,8 @@
 (import ml.triton :as tr)
 (import ml.triton_autotune :as ta)
 (import ml.recsys :as rec)
+(import ml_core_test_helpers :only (assert-eq))
+(import ml_core_pure_helpers :only (kvo-take))
 
 ;; ---------------------------------------------------------------------------
 ;; Test harness helpers
@@ -31,13 +33,6 @@
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Assert structural equality of expected and actual.
-(def- assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
-                " got " (format-sexp actual)))))
 
 ;; Unwrap an ('ok . val) pair or raise an error.
 (def- assert-ok ((name str) (res (pair sym any))) -> any
@@ -326,12 +321,6 @@
     (cons 'ok (cons st 12345))
     (err-mock-step-loop st toks pos-ids nil)))
 
-;; Take first n ints from list.
-(def- take-n-ints ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
-  (if (or (fx<= n 0) (null xs))
-    (reverse acc)
-    (take-n-ints (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
 ;; ModelStepper trunc-fn for ErrMockState.
 (def- err-mock-trunc-fn ((st any) (new-len i64)) -> (pair sym any)
   (let* ((kv (errmockstate-kv st))
@@ -343,7 +332,7 @@
        (cons 'err "trunc out of bounds"))
       (t
        (cons 'ok (make-errmockstate (errmockstate-vocab-size st)
-                                    (take-n-ints kv new-len nil)
+                                    (kvo-take kv new-len nil)
                                     (errmockstate-fail-on-step st)
                                     (errmockstate-fail-on-trunc st)
                                     (errmockstate-bad-logits st)

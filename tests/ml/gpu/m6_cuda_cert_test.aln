@@ -29,28 +29,18 @@
 (import ml.exec_rt :as xrt)
 (import ml.fuse_rt :as frt)
 (import ml.cuda_fuse_lower :as fzl)
+(import ml_gpu_test_helpers :only (assert-ok assert-true get-out-buf list-to-pvec pvec-fill-n pvec-to-list-all))
+(import ml_gpu_pure_helpers :only (list->f32-vec))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion, list/vector conversion, and SimBuf helpers
 ;; ---------------------------------------------------------------------------
-
-;; Asserts that cond-val is truthy, raising a descriptive error otherwise.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Asserts structural equality between expected and actual.
 (def assert-eq (name expected actual)
   (if (equal expected actual)
     t
     (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
-
-;; Asserts that res is (ok . val) and returns val.
-(def assert-ok (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
 
 ;; Asserts that res is (err . msg) containing substr and returns msg.
 (def assert-err-substr (name res substr)
@@ -67,28 +57,6 @@
 ;; Converts an Alien numeric value to f64.
 (def to-f64 (v)
   (if (f64p v) v (f64 v)))
-
-;; Tail-recursively pushes n copies of val onto persistent vector pv.
-(def pvec-fill-n (n val pv)
-  (if (fx<= n 0)
-    pv
-    (pvec-fill-n (fx- n 1) val (pvec-push pv val))))
-
-;; Tail-recursively converts a list into a persistent vector.
-(def list-to-pvec (xs pv)
-  (if (null xs)
-    pv
-    (list-to-pvec (cdr xs) (pvec-push pv (car xs)))))
-
-;; Tail-recursively extracts persistent vector elements in index order.
-(def pvec-to-list-rev (pv i acc)
-  (if (fx< i 0)
-    acc
-    (pvec-to-list-rev pv (fx- i 1) (cons (pvec-ref pv i) acc))))
-
-;; Converts a persistent vector to a list.
-(def pvec-to-list-all (pv)
-  (pvec-to-list-rev pv (fx- (pvec-len pv) 1) nil))
 
 ;; Allocates an f64 SimBuf from a list of floats.
 (def buf-f64-from-list (xs)
@@ -146,18 +114,6 @@
     ((null xs) nil)
     ((pairp xs) xs)
     (t (vec-to-f64-list-loop xs 0 (len xs) nil))))
-
-;; Tail-recursively copies a list of f64 values into an affine !f32-vec.
-(def list->f32-vec-loop ((xs (list f64)) (out !f32-vec) (i i64)) -> f32-vec
-  (if (null xs)
-    out
-    (let (((out1 !f32-vec) (put out i (car xs))))
-      (list->f32-vec-loop (cdr xs) out1 (fx+ i 1)))))
-
-;; Builds an f32-vec from a list of f64 values.
-(def list->f32-vec ((xs (list f64))) -> f32-vec
-  (let (((out !f32-vec) (f32-vec-make (len xs) 0.0)))
-    (list->f32-vec-loop xs out 0)))
 
 ;; Uploads a list of floats as an f32 device buffer.
 (def upload-f32 (sess xs) (!io !fs !net !try)
@@ -223,12 +179,6 @@
   (assert-eq (cat name " f64 len") (len sim-xs) (len ptx-xs))
   (assert-f64-bits-eq-loop name sim-xs ptx-xs 0))
 
-;; Extracts a named output SimBuf from a simulator output map.
-(def get-out-buf (name out-map param-name)
-  (let ((b (map-get-or out-map param-name nil)))
-    (assert-true (cat name " has out buf " param-name) (not (null b)))
-    b))
-
 ;; Reads an integer field from rt-info map, failing if absent or malformed.
 (def info-int (name info key)
   (let ((raw (map-get-or info key nil)))
@@ -268,10 +218,6 @@
           (if (or (f64< ip 0.0) (f64< fp 0.0))
             -1.0
             (f64+ ip fp)))))))
-
-;; Computes positive ceiling division ceil(a / b).
-(def div-ceil-pos (a b)
-  (fx/ (fx+ a (fx- b 1)) b))
 
 ;; Returns the first n elements of xs.
 (def list-take (n xs)

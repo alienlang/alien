@@ -9,6 +9,7 @@
 (import ml.math_pure :as mp)
 (import m11_ref_common :as rc)
 (import m11_ref_math :as rm)
+(import ml_root_pure_helpers :only (copy-row get-row has-flag? i32v-json opt-val row-f64s row-i32s slice-gu sort-f64s vec-add))
 
 ;; Builds pair of FP8 projection specs (weight F8_E4M3 + weight_scale_inv F32).
 (def- fp8-pair-specs ((nm str) (n i64) (k i64)) -> (list any)
@@ -152,11 +153,6 @@
   (if (fx>= l nl) (cons w rng)
     (let ((s (put-kimi-layer! w rng l dense))) (put-kimi-layers! (car s) (cdr s) (fx+ l 1) nl dense))))
 
-;; Formats i32-vec as JSON integer array string.
-(def- i32v-json ((v i32-vec) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (cat "[" (string-join (reverse acc) ",") "]")
-    (i32v-json v (fx+ i 1) n (cons (str (i32-vec-ref v i)) acc))))
-
 ;; Builds Kimi-K2 synthetic config.json text.
 (def- kimi-config-json ((dense bool)) -> str
   (let ((nl (if dense "2" "3")) (fk (if dense "2" "1")))
@@ -201,10 +197,6 @@
       (cons (rm/fp8-f32 (car u) (car sc) r c) (cdr sc)))
     (rc/ckpt-read-f64 ck name)))
 
-;; Copies d elements from src[soff..] into dst[doff..].
-(def- copy-row ((src f64-vec) (soff i64) (dst !f64-vec) (doff i64) (j i64) (d i64)) -> !f64-vec
-  (if (fx>= j d) dst (copy-row src soff (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j))) doff (fx+ j 1) d)))
-
 ;; Gathers embedding rows for token ids.
 (def- gather-emb ((emb f64-vec) (ids (list i64)) (d i64) (out !f64-vec) (r i64)) -> f64-vec
   (if (null ids) out
@@ -217,24 +209,11 @@
     (let (((o1 !f64-vec) (copy-row kva (fx* r 576) out (fx* r 512) 0 512)))
       (slice-ckv kva o1 (fx+ r 1) s0))))
 
-;; Elementwise sum a + b.
-(def- vec-add-loop ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
-  (if (fx>= i n) out
-    (vec-add-loop a b (f64-vec-set out i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) (fx+ i 1) n)))
-
-;; Adds two equal-length f64-vecs.
-(def- vec-add ((a f64-vec) (b f64-vec)) -> f64-vec
-  (let* ((n (f64-vec-len a)) ((ob !f64-vec) (f64-vec-make n 0.0))) (vec-add-loop a b ob 0 n)))
-
 ;; Accumulates wt * y[0..d) into dst[doff..doff+d).
 (def- axpy-row! ((dst !f64-vec) (y f64-vec) (doff i64) (wt f64) (j i64) (d i64)) -> !f64-vec
   (if (fx>= j d) dst
     (axpy-row! (f64-vec-set dst (fx+ doff j) (f64+ (f64-vec-ref dst (fx+ doff j)) (f64* wt (f64-vec-ref y j))))
                y doff wt (fx+ j 1) d)))
-
-;; Extracts row r of x[S, D].
-(def- get-row ((x f64-vec) (r i64) (d i64)) -> f64-vec
-  (let (((b !f64-vec) (f64-vec-make d 0.0))) (copy-row x (fx* r d) b 0 0 d)))
 
 ;; Loads or fetches cached W4-quantized Kimi expert (wg wu wd) from FP8 checkpoint.
 (def- get-kimi-expert ((ck any) (cache (map i64 any)) (p str) (e i64) (ni i64) (d i64)) -> any (!fs !fs-ro)
@@ -537,13 +516,6 @@
                 " max_abs_err=" (if ok "0.0" "nonzero")))
     (if ok 0 1)))
 
-;; Extracts rows [i0, i0+n) of gate and up concatenated -> [2n, d].
-(def- slice-gu ((g f64-vec) (u f64-vec) (i0 i64) (n i64) (d i64) (out !f64-vec) (r i64)) -> f64-vec
-  (if (fx>= r n) out
-    (let* (((o1 !f64-vec) (copy-row g (fx* (fx+ i0 r) d) out (fx* r d) 0 d))
-           ((o2 !f64-vec) (copy-row u (fx* (fx+ i0 r) d) o1 (fx* (fx+ n r) d) 0 d)))
-      (slice-gu g u i0 n d o2 (fx+ r 1)))))
-
 ;; Subcommand: w4-check CKPT LAYER EXPERT I0 N GOT.
 (def- cmd-w4-check! ((ck-dir str) (layer i64) (expert i64) (i0 i64) (n i64) (got str)) -> i64 (!io !fs !fs-ro)
   (let* ((ck0 (rc/ckpt-open ck-dir))
@@ -618,22 +590,6 @@
             (list "bias" "F32" (list 384) (rc/f64-vec->f32-bytes (car p2)))))
     (print "KIMI_REF ROUTER_MADE 64x384")
     0))
-
-;; Helpers for router-check & parity.
-(def- ins-asc ((x f64) (xs (list f64))) -> (list f64)
-  (cond ((null xs) (list x)) ((not (f64> x (car xs))) (cons x xs)) (t (cons (car xs) (ins-asc x (cdr xs))))))
-
-;; Sorts f64 list ascending.
-(def- sort-f64s ((xs (list f64)) (acc (list f64))) -> (list f64)
-  (if (null xs) acc (sort-f64s (cdr xs) (ins-asc (car xs) acc))))
-
-;; Reads k elements of i32-vec starting at base.
-(def- row-i32s ((v i32-vec) (base i64) (j i64) (k i64) (acc (list i64))) -> (list i64)
-  (if (fx>= j k) (reverse acc) (row-i32s v base (fx+ j 1) k (cons (i32-vec-ref v (fx+ base j)) acc))))
-
-;; Reads k elements of f64-vec starting at base.
-(def- row-f64s ((v f64-vec) (base i64) (j i64) (k i64) (acc (list f64))) -> (list f64)
-  (if (fx>= j k) (reverse acc) (row-f64s v base (fx+ j 1) k (cons (f64-vec-ref v (fx+ base j)) acc))))
 
 ;; Max abs diff between two equal-length f64 lists.
 (def- list-mad ((a (list f64)) (b (list f64)) (mx f64)) -> f64
@@ -736,16 +692,6 @@
                 ") logits_mad_before_flip=" (str mpre) " (" (str (at ml 0)) " steps, tol " (str tol)
                 ") logits_mad_all=" (str mall)))
     (if ok 0 1)))
-
-;; Looks up optional `--flag val` in argv list.
-(def- opt-val ((xs (list str)) (flag str) (dflt str)) -> str
-  (cond ((null xs) dflt)
-        ((equal (car xs) flag) (if (null (cdr xs)) dflt (car (cdr xs))))
-        (t (opt-val (cdr xs) flag dflt))))
-
-;; True iff flag appears in argv list.
-(def- has-flag? ((xs (list str)) (flag str)) -> bool
-  (cond ((null xs) nil) ((equal (car xs) flag) t) (t (has-flag? (cdr xs) flag))))
 
 ;; Entrypoint dispatching all 11 Kimi-K2 reference subcommands.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)

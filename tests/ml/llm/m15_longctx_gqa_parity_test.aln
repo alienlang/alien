@@ -17,6 +17,8 @@
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.cuda_flash_attn :as cfa)
+(import ml_llm_test_helpers :only (has-flag))
+(import ml_llm_pure_helpers :only (arg-after f64-zero-list))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, CLI parsing, and daemon helpers
@@ -29,20 +31,6 @@
 ;; Unwraps (ok . val), attaching label to any (err . msg) failure.
 (def- ok! ((label str) (r (pair sym any))) -> any !io
   (if (eq (car r) 'ok) (cdr r) (error (cat "M15_SPLITK " label ": " (str (cdr r))))))
-
-;; Returns the argument following flag in argv, or "" when absent.
-(def- arg-after ((argv (list str)) (flag str)) -> str
-  (cond
-    ((or (null argv) (null (cdr argv))) "")
-    ((equal (car argv) flag) (car (cdr argv)))
-    (t (arg-after (cdr argv) flag))))
-
-;; True when flag appears anywhere in argv.
-(def- has-flag ((argv (list str)) (flag str)) -> bool
-  (cond
-    ((null argv) nil)
-    ((equal (car argv) flag) t)
-    (t (has-flag (cdr argv) flag))))
 
 ;; True when --require-gpu was passed or ALIEN_ML_REQUIRE_GPU=1 is set.
 (def- require-gpu-p ((argv (list str))) -> bool !exec
@@ -164,10 +152,6 @@
 (def- gen-bf16 ((n i64) (seed i64) (scale f64) (bias f64)) -> str
   (let (((dst !u8-vec) (u8-vec-make (fx* n 2) 0)))
     (u8-vec->bytes (gen-bf16-loop dst 0 n seed scale bias))))
-
-;; Builds a list of n f64 zeros for f64-vec-from-list.
-(def- f64-zero-list ((n i64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (f64-zero-list (fx- n 1) (cons 0.0 acc))))
 
 ;; Allocates a zero-initialized f64-vec of length n.
 (def- f64-vec-zeros ((n i64)) -> f64-vec

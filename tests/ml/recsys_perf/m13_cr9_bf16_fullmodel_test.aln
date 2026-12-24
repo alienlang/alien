@@ -37,6 +37,9 @@
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_common_pure_helpers :only (ids labels))
+(import ml_recsys_perf_pure_helpers :only (max64 numel ramp rel-sums want))
+(import ml_recsys_perf_tensor_pure_helpers :only (at-keys merge-into pick))
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (pass bool)) -> bool
@@ -335,29 +338,13 @@
 
 ;; A deterministic f32 tensor of shape sh with values in (-scale, scale).
 (def- rand-t ((seed i64) (sh (list i64)) (scale f64)) -> ten/Tensor
-  (ten/tensor-from-f32-list sh (rand-list (mh/lcg seed) (shape-n sh) scale nil)))
+  (ten/tensor-from-f32-list sh (rand-list (mh/lcg seed) (numel sh) scale nil)))
 
 ;; n deterministic values in (-scale, scale).
 (def- rand-list ((x i64) (n i64) (scale f64) (acc (list f64))) -> (list f64)
   (if (fx<= n 0)
     acc
     (rand-list (mh/lcg x) (fx- n 1) scale (cons (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)) acc))))
-
-;; Element count of a shape.
-(def- shape-n ((sh (list i64))) -> i64
-  (if (null sh) 1 (fx* (car sh) (shape-n (cdr sh)))))
-
-;; n ids in [0, m).
-(def- ids ((x i64) (n i64) (m i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) acc (ids (mh/lcg x) (fx- n 1) m (cons (fxmod (fxshr x 5) m) acc))))
-
-;; n labels in {0, 1}.
-(def- labels ((x i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (labels (mh/lcg x) (fx- n 1) (cons (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0) acc))))
-
-;; 0, step, 2 * step, ... (n values).
-(def- ramp ((n i64) (step i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) acc (ramp (fx- n 1) step (cons (fx* (fx- n 1) step) acc))))
 
 ;; One model case: name, the host tensors (keys in order, including every parameter), the keys differentiated
 ;; in training, and the infer / loss graphs over the realized tensor map at a precision.
@@ -367,10 +354,6 @@
 ;; Keys of a map (one fixed order per Model, shared by its plan inputs and input specs).
 (def- skeys ((m (map str ten/Tensor))) -> (list str)
   (map-keys m))
-
-;; Merges map b into a.
-(def- merge-into ((a (map str ten/Tensor)) (b (map str ten/Tensor)) (ks (list str))) -> (map str ten/Tensor)
-  (if (null ks) a (merge-into (put a (car ks) (get b (car ks))) b (cdr ks))))
 
 ;; DLRM: 4 tables of r rows (one flat TBE table, bf16-resident in the 16-bit graph), dense 13 -> mlp -> d, dot
 ;; interaction, over arch -> 1, batch b, 3 lookups per bag.
@@ -427,10 +410,6 @@
     acc
     (upload-keys! sess host (cdr ks) (put acc (car ks) (ok (car ks) (xr/ml-upload-tensor! sess (get host (car ks))))))))
 
-;; Values of m at ks.
-(def- at-keys ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
-  (if (null ks) nil (cons (get m (car ks)) (at-keys m (cdr ks)))))
-
 ;; Plan inputs: every uploaded tensor in key order (plus the bf16 table).
 (def- plan-ins ((md Model) (m (map str ten/Tensor))) -> (list ten/Tensor)
   (append (at-keys m (model-keys md)) (if (has m "a.wh") (list (get m "a.wh")) nil)))
@@ -442,10 +421,6 @@
                                  (pick m (model-pkeys md) (map)))))
       (cons (car vg) (at-keys (cdr vg) (model-pkeys md))))
     (funcall (model-infer md) p m)))
-
-;; The sub-map of m at ks.
-(def- pick ((m (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null ks) acc (pick m (cdr ks) (put acc (car ks) (get m (car ks))))))
 
 ;; Compiles (ml-plan-compile!) and runs one graph, downloading every output as a host f64 list (plan freed,
 ;; outputs freed).
@@ -474,13 +449,6 @@
            (e (f64/ (f64sqrt (car sums)) (let ((n (f64sqrt (cdr sums)))) (if (f64< n 1.0e-12) 1.0e-12 n)))))
       (if (f64= e e) e 1.0e30))))
 
-;; (sum (a - b)^2 . sum b^2).
-(def- rel-sums ((a (list f64)) (b (list f64)) (d2 f64) (b2 f64)) -> (pair f64 f64)
-  (if (null a)
-    (cons d2 b2)
-    (let ((d (f64- (car a) (car b))))
-      (rel-sums (cdr a) (cdr b) (f64+ d2 (f64* d d)) (f64+ b2 (f64* (car b) (car b)))))))
-
 ;; Worst relative error over corresponding outputs.
 (def- worst ((xs (list (list f64))) (ys (list (list f64))) (best f64)) -> f64
   (cond
@@ -506,8 +474,8 @@
          (t16 (run-plan! sess md m 'bf16 t))
          (gi (if (null golden) i32 (at golden 0)))
          (gt (if (null golden) t32 (at golden 1)))
-         (e16 (if (null golden) 0.0 (f64max (worst i16 (at golden 2) 0.0) (global-err t16 (at golden 3) 0.0 0.0))))
-         (e32 (f64max (worst i32 gi 0.0) (global-err t32 gt 0.0 0.0)))
+         (e16 (if (null golden) 0.0 (max64 (worst i16 (at golden 2) 0.0) (global-err t16 (at golden 3) 0.0 0.0))))
+         (e32 (max64 (worst i32 gi 0.0) (global-err t32 gt 0.0 0.0)))
          (ei (worst i16 gi 0.0))
          (el (rel-err (car t16) (car gt)))
          (et (global-err (cdr t16) (cdr gt) 0.0 0.0)))
@@ -523,10 +491,6 @@
                 (str el) ", BF16 gradient err " (str et) " (" (str (length (cdr t16))) " grads) vs the CPU FP32 golden; "
                 "BF16 vs CPU BF16 " (str e16)))
     (list i32 t32 i16 t16)))
-
-;; f64 maximum.
-(def- f64max ((a f64) (b f64)) -> f64
-  (if (f64> a b) a b))
 
 ;; Runtime handles of the realized tensors of m.
 (def- map-handles ((m (map str ten/Tensor)) (ks (list str))) -> (list i64)
@@ -695,7 +659,7 @@
          (want-t (run-plan! gpu md m 'bf16 t))
          (got-i (run-fast! gpu md ks specs m nil))
          (got-t (run-fast! gpu md ks specs m t))
-         (e (f64max (worst got-i want-i 0.0) (worst got-t want-t 0.0))))
+         (e (max64 (worst got-i want-i 0.0) (worst got-t want-t 0.0))))
     (mh/free-all! gpu (map-handles m (map-keys m)))
     (check (cat "ml-compile-fast " (model-name md) " BF16 vs ml-plan-compile!: " (str e)) (f64< e 1.0e-5))
     (print (cat "[PASS] ml-compile-fast " (model-name md) " BF16 infer + train match ml-plan-compile! (err " (str e) ")"))
@@ -720,10 +684,6 @@
          (host (download-all! gpu outs)))
     (frt/ml-free-compiled! gpu cg)
     host))
-
-;; True when the ALIEN_ML_CR9_ONLY selection is empty or names this gate (cast, autograd, models, fast).
-(def- want ((only str) (gate str)) -> bool
-  (or (equal only "") (equal only gate)))
 
 ;; Every live gate with leak checks on both daemons.
 (def- live-suite! ((cpu rt/RtSession) (gpu rt/RtSession) (pg rt/RtSession) (golden (list any)) (only str)) -> bool

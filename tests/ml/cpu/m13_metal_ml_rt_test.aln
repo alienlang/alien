@@ -22,14 +22,11 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rtb)
 (import ml.metal_rt :as mtl)
+(import ml_cpu_pure_helpers :only (check! f64-list-max lsum slice-loop))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Assertions and process helpers
 ;; ---------------------------------------------------------------------------
-
-;; Raises unless cond-val holds.
-(def- check! ((name str) (cond-val bool)) -> bool
-  (if cond-val t (error (cat "ASSERTION FAILED: " name))))
 
 ;; Unwraps (ok . v) or raises with the error payload.
 (def- ok! ((name str) (res any)) -> any
@@ -313,10 +310,6 @@
 (def- slice-v ((v f32-vec) (off i64) (n i64)) -> f32-vec
   (f32-vec-from-list (slice-loop v off (fx+ off n) nil)))
 
-;; Accumulates lanes in reverse, then restores order.
-(def- slice-loop ((v f32-vec) (i i64) (hi i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i hi) (reverse acc) (slice-loop v (fx+ i 1) hi (cons (f32-vec-ref v i) acc))))
-
 ;; Rounds to binary16 when f16 holds, else to f32.
 (def- rnd ((x f64) (f16 bool)) -> f64
   (if f16 (bc/bits-to-f16 (bc/f16-to-bits (num/f32-round x))) (num/f32-round x)))
@@ -366,10 +359,6 @@
            (v (if lo (f64- (f64* x1 c) (f64* x2 sn)) (f64+ (f64* x1 sn) (f64* x2 c)))))
       (rope-half x tabs p half (fx+ k 1) (cons (num/f32-round v) acc) lo))))
 
-;; Max over a list of f64.
-(def- list-max ((xs (list f64)) (acc f64)) -> f64
-  (if (null xs) acc (list-max (cdr xs) (if (f64> (car xs) acc) (car xs) acc))))
-
 ;; Weighted sum of value rows (oldest first) into an accumulator list.
 (def- wsum ((ws (list f64)) (vs (list f32-vec)) (acc f32-vec) (z f64)) -> f32-vec
   (if (null ws)
@@ -379,9 +368,9 @@
 ;; Softmax attention of q over cached keys/values (oldest first) in f64.
 (def- ref-attend ((q f32-vec) (ks (list f32-vec)) (vs (list f32-vec)) (scale f64)) -> f32-vec
   (let* ((scores (map-f (lambda ((k any)) -> f64 (f64* (f32-vec-dot q k) scale)) ks))
-         (mx (list-max scores -1e300))
+         (mx (f64-list-max scores -1e300))
          (ws (map-f (lambda ((sc any)) -> f64 (m/exp (f64- sc mx))) scores))
-         (z (sum-list ws 0.0)))
+         (z (lsum ws 0.0)))
     (attend-exact ws vs z (f32-vec-len q))))
 
 ;; Exact f64 weighted value sum, rounded once to f32.
@@ -397,10 +386,6 @@
 ;; sum_j w_j * v_j[i].
 (def- lane-sum ((ws (list f64)) (vs (list f32-vec)) (i i64) (acc f64)) -> f64
   (if (null ws) acc (lane-sum (cdr ws) (cdr vs) i (f64+ acc (f64* (car ws) (f32-vec-ref (car vs) i))))))
-
-;; Sum of a list.
-(def- sum-list ((xs (list f64)) (acc f64)) -> f64
-  (if (null xs) acc (sum-list (cdr xs) (f64+ acc (car xs)))))
 
 ;; Maps f over xs.
 (def- map-f ((f (fn (any) any)) (xs (list any))) -> (list any)

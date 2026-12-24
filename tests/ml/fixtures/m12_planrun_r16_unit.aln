@@ -2,6 +2,7 @@
 ;;; Graph failure handling (ext/ml/rt_plan.h) and cuBLASLt buffer liveness (ext/ml/rt_cublaslt.h).
 
 (import str :as s)
+(import ml_fixtures_pure_helpers :only (parse-leading-u64))
 
 ;; Libc helpers
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
@@ -132,15 +133,6 @@
              (pid (r16-plan-create st plan)))
         (vec (if (fx>= pid 0) 1 0) hw hdout pid)))))
 
-;; Parses leading unsigned decimal from s starting at idx.
-(def- parse-u64-at ((s-v str) (idx i64) (acc int)) -> int
-  (if (fx>= idx (len s-v))
-    acc
-    (let ((b (byte s-v idx)))
-      (if (and (fx>= b 48) (fx<= b 57))
-        (parse-u64-at s-v (fx+ idx 1) (+ (* acc 10) (fx- b 48)))
-        acc))))
-
 ;; Verifies all 8 floats in buf equal 2.5.
 (def- all-2p5 ((buf int) (i i64)) -> bool !ffi
   (if (fx>= i 8) t (and (f64= (ffi-read-f32 buf (fx* i 4)) 2.5) (all-2p5 buf (fx+ i 1)))))
@@ -156,7 +148,7 @@
          (_fr (c-free rbuf)))
     (if (or (fx= rpc-ok 0) (not (s/starts-with resp "OK 7 ")))
       (cons nil resp)
-      (let* ((h (parse-u64-at resp 5 0))
+      (let* ((h (parse-leading-u64 resp 5 0))
              (pure-ok (if in-place
                         t
                         (let* ((ob (c-calloc 8 4))

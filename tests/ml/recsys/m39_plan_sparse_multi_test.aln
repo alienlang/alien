@@ -16,15 +16,11 @@
 (import ml.cuda_optim :as opt)
 (import sh :as sh)
 (import str :as s)
+(import ml_recsys_pure_helpers :only (count-sub-lp f64-abs list-to-f32-lp))
 
 ;; Fails fast with a tagged diagnostic when ok is false.
 (def- assert-true ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m39_plan_sparse_multi FAIL: " msg))))
-
-;; Counts non-overlapping occurrences of needle in hay starting at pos.
-(def- count-sub-lp ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find hay needle pos)))
-    (if (fx< idx 0) acc (count-sub-lp hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
 
 ;; Returns the number of non-overlapping occurrences of needle in hay.
 (def- count-sub ((hay str) (needle str)) -> i64
@@ -171,10 +167,6 @@
            (h (f32-to-f16-sr x r)))
       (sr-mean-lp x seed (fx+ i 1) n (f64+ acc (f16-bits-to-f64 h))))))
 
-;; Absolute value for f64.
-(def- f64-abs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Verifies unbiasedness and special-value bit-exactness of FP16 stochastic rounding.
 (def- gate-fp16-sr-unbiased! () -> bool (!io)
   (let* (;; Exact special values: +0.0, -0.0, overflow >= 65536, +Inf, -Inf.
@@ -276,8 +268,6 @@
     (assert-true (cat msg " got=" (str a) " want=" (str b)) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol)))))
 
 ;; Converts a list of f64 values into an f32-vec.
-(def- list-to-f32-lp ((xs (list f64)) (i i64) (v !f32-vec)) -> f32-vec
-  (if (null xs) v (list-to-f32-lp (cdr xs) (fx+ i 1) (f32-vec-set v i (car xs)))))
 (def- list-to-f32 ((xs (list f64))) -> f32-vec (list-to-f32-lp xs 0 (f32-vec-make (length xs) 0.0)))
 
 ;; Converts a list of i64 values into an i32-vec.

@@ -19,15 +19,12 @@
 (import sh)
 (import str :as s)
 (import ml.runtime :as rt)
+(import w2_leaf_audit :only (darwin-p))
+(import ml_ffi_effect_helpers :only (path-mtime))
 
 ;; Fails with message when cond is false.
 (def- chk! ((msg str) (ok bool)) -> bool (!io)
   (if ok t (progn (print-err (cat "[FAIL] " msg)) nil)))
-
-;; Returns true when running on Darwin/macOS.
-(def- darwin-p () -> bool (!exec)
-  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
-    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
 
 ;; Counts non-empty lines matching prefix in s.
 (def- count-prefix-lines ((lines (list str)) (pfx str) (acc i64)) -> i64
@@ -82,11 +79,6 @@
       (count-nonhidden-globals (cdr lines) pfx
         (if (and (s/contains ln " GLOBAL ") (not (s/contains ln " HIDDEN ")) (s/contains ln (cat " " pfx)))
           (fx+ acc 1) acc)))))
-
-;; Returns the mtime (integer seconds) of path via sys-stat (4-element list: size mtime mode is-dir), or 0 if absent.
-(def- path-mtime ((p str)) -> i64 (!fs-ro)
-  (let ((st (sys-stat p)))
-    (if (and (pairp st) (pairp (cdr st))) (nth 1 st) 0)))
 
 ;; Returns true if binary artifact bin is older than any Wave 7A source file (or any mtime is missing/non-positive).
 (def- artifact-stale-p ((bin str)) -> bool (!fs-ro)

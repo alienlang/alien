@@ -2,6 +2,7 @@
 ;;; (ffi-write-wpack, wpack-scale-aba, dlpack-align; retires m13_bp_bug25_driver.c with ZERO C shim).
 
 (import str :as s)
+(import ml_fixtures_pure_helpers :only (selected?))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -317,10 +318,6 @@
         (c-free in-buf)
         (c-free mp)
         (if (fx= (ffi-read-i32 fp 0) f0) (print (cat "[PASS] " cs)) nil)))))
-
-;; True iff name appears in args.
-(def- selected? ((name str) (args (list str))) -> bool
-  (cond ((null args) nil) ((equal name (car args)) t) (t (selected? name (cdr args)))))
 
 ;; Entrypoint: runs selected BP-Bug25 cases and prints M13_BP_BUG25_DRIVER_OK on success.
 (def main () -> i64 (!io !ffi)

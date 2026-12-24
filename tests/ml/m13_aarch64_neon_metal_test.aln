@@ -6,6 +6,7 @@
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rtb)
+(import ml_root_pure_helpers :only (expect-all! expect-contains! has-flag?))
 
 ;; Runs a command (under timeout when timer is non-empty) and fails with diagnostics on nonzero exit.
 (def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec
@@ -14,12 +15,6 @@
     (if (fx= (at res 0) 0)
       (at res 1)
       (error (cat (format-sexp args) " failed (rc=" (str (at res 0)) "): " (at res 1) (at res 2))))))
-
-;; Asserts that a required marker substring appears in the given source or output text.
-(def- expect-contains! ((label str) (haystack str) (needle str)) -> bool
-  (if (fx>= (string-find haystack needle 0) 0)
-    t
-    (error (cat "Missing expected marker in " label ": " needle))))
 
 ;; Filters overlay flags to -D*/-I* preprocessor flags (want-cpp=t) or link object paths (want-cpp=nil).
 (def- split-cpp-flags ((xs (list str)) (want-cpp bool) (acc (list str))) -> (list str)
@@ -178,10 +173,6 @@
   (let* ((uname-bin (sh/which "uname"))
          (os (if (null uname-bin) "" (checked! timer "10" (list (str uname-bin) "-s")))))
     (fx>= (string-find os "Darwin" 0) 0)))
-
-;; Checks every marker of a list against one text.
-(def- expect-all! ((label str) (haystack str) (needles (list str))) -> bool
-  (if (null needles) t (progn (expect-contains! label haystack (car needles)) (expect-all! label haystack (cdr needles)))))
 
 ;; Statically audits the full Metal driver (thin .m boundary + Pure-Alien driver) for all 18 kernel paths plus
 ;; skip, bench, MSL-dump and handle markers.
@@ -438,18 +429,11 @@
     ((sdot-insn-line? (car lines)) t)
     (t (has-sdot-opcode? (cdr lines)))))
 
-;; Returns true when flag appears in args.
-(def- has-arg? ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-arg? (cdr args) flag))))
-
 ;; Entrypoint executing native parity, strict daemon builds, Metal audit, and AArch64 checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !net !exec !try)
   (let* ((args (cli-args))
-         (donly (has-arg? args "--driver-only"))
-         (extra-cc (if (has-arg? args "--dotprod") (list "-march=armv8.2-a+dotprod") nil))
+         (donly (has-flag? args "--driver-only"))
+         (extra-cc (if (has-flag? args "--dotprod") (list "-march=armv8.2-a+dotprod") nil))
          (cc (sh/which "cc"))
          (gcc (sh/which "gcc"))
          (clang (sh/which "clang"))

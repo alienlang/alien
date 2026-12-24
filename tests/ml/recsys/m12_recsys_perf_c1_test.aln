@@ -24,6 +24,7 @@
 (import ml.ann :as ann)
 (import ml.ann_rt :as art)
 (import ml.tbe_rt :as tbrt)
+(import ml_recsys_pure_helpers :only (count-f32-bit-diffs diff-f32-f64 diff-i64))
 
 ;; Unwraps (ok . v) or fails with the step name.
 (def assert-ok ((name str) (res any)) -> any
@@ -61,24 +62,6 @@
            (v (num/f32-round (f64- (f64/ (f64 (fxmod s2 1500)) 500.0) 1.5))))
       (det-f64-list (fx+ i 1) n s2 (cons v acc)))))
 
-;; Counts differing i64 elements between two i64-vecs.
-(def diff-i64 ((a i64-vec) (b i64-vec) (i i64) (n i64) (bad i64)) -> i64
-  (if (fx>= i n)
-    bad
-    (diff-i64 a b (fx+ i 1) n (if (fx= (i64-vec-ref a i) (i64-vec-ref b i)) bad (fx+ bad 1)))))
-
-;; Counts differing f32 vs f64 distance elements (exact f32 equality).
-(def diff-f32-f64 ((a f32-vec) (b f64-vec) (i i64) (n i64) (bad i64)) -> i64
-  (if (fx>= i n)
-    bad
-    (diff-f32-f64 a b (fx+ i 1) n (if (f64= (f32-vec-ref a i) (f64-vec-ref b i)) bad (fx+ bad 1)))))
-
-;; Counts differing f32 elements between two f32-vecs.
-(def diff-f32-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (bad i64)) -> i64
-  (if (fx>= i n)
-    bad
-    (diff-f32-f32 a b (fx+ i 1) n (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) bad (fx+ bad 1)))))
-
 ;; Asserts daemon ANN result equals pure ml.ann result bit-for-bit.
 (def assert-ann-exact ((name str) (got any) (ref any) (cnt i64)) -> bool
   (let ((lb (diff-i64 (cdr got) (cdr ref) 0 cnt 0))
@@ -90,7 +73,7 @@
 ;; Asserts two daemon ANN results match bit-for-bit.
 (def assert-ann-same ((name str) (a any) (b any) (cnt i64)) -> bool
   (let ((lb (diff-i64 (cdr a) (cdr b) 0 cnt 0))
-        (db (diff-f32-f32 (car a) (car b) 0 cnt 0)))
+        (db (count-f32-bit-diffs (car a) (car b) 0 cnt 0)))
     (if (and (fx= lb 0) (fx= db 0))
       t
       (error (cat "ANN MISMATCH in " name ": labels=" (str lb) " dists=" (str db))))))

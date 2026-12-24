@@ -27,6 +27,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_pure_helpers :only (exact-f32-eq fabs))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -62,9 +63,6 @@
 ;; True when a <= b (and neither is NaN).
 (def- f64le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
 
-;; Absolute value of f64.
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Analytic f64 SiLU.
 (def- f64-silu ((x f64)) -> f64
   (if (not (f64< x 0.0))
@@ -86,12 +84,6 @@
       (if (or (not (f64= va va)) (not (f64= vb vb)))
         1.0e30
         (vec-rel-l2 a b (fx+ i step) n step (f64+ d2 (f64* d d)) (f64+ b2 (f64* vb vb)))))))
-
-;; True iff two f32-vecs are bit-for-bit equal over [0, n).
-(def- vec-exact-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((not (f64= (at a i) (at b i))) nil)
-        (t (vec-exact-eq a b (fx+ i 1) n))))
 
 ;; Tolerance for dtype dt (bf16 has 7-bit mantissa, f16 10-bit, f32 23-bit).
 (def- dt-tol ((dt sym)) -> f64
@@ -431,7 +423,7 @@
          (cstep (if (fx> n 1000000) (fx/ cols 16) 1))
          (ref (ref-col-sum! xv (f32-vec-make cols 0.0) 0 rows cols cstep))
          (err (vec-rel-l2 g1 ref 0 cols cstep 0.0 0.0))
-         (det (vec-exact-eq g1 g2 0 cols)))
+         (det (exact-f32-eq g1 g2 0 cols)))
     (mh/free-all! sess (list hx hp ho1 ho2))
     (check (cat "col-sum det " ty " " (str rows) "x" (str cols)) det)
     (check (cat "col-sum err " ty " " (str rows) "x" (str cols) " err=" (str err))
@@ -490,7 +482,7 @@
          (tol (f64* (dt-tol dt) 4.0)))
     (mh/free-all! sess (list hdy hx hmu hrs hdwp hdbp hdw1 hdb1 hdw2 hdb2))
     (check (cat "ln-dw-db det " ty " " (str rows) "x" (str cols))
-           (and (vec-exact-eq gdw1 gdw2 0 cols) (vec-exact-eq gdb1 gdb2 0 cols)))
+           (and (exact-f32-eq gdw1 gdw2 0 cols) (exact-f32-eq gdb1 gdb2 0 cols)))
     (check (cat "ln-dw-db err " ty " " (str rows) "x" (str cols) " ew=" (str ew) " eb=" (str eb))
            (and (f64le ew tol) (f64le eb tol)))))
 

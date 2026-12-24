@@ -10,6 +10,9 @@
 
 (import str :as s)
 (import ml.bin_codec :as bc)
+(import ml_ffi_test_helpers :only (check!))
+(import ml_ffi_effect_helpers :only (get-i32-le get-u16-le get-u32-le put-u16-le! put-u32-le! write-cstr-loop! write-i64-list!))
+(import ml_ffi_pure_helpers :only (dt-bf16 dt-f32 dt-i32 dt-i64))
 
 ;; ---------------------------------------------------------------------------
 ;; C ABI imports (ext/ml/rt_dw_stream.h + by-pointer ABI shim + POSIX)
@@ -92,14 +95,6 @@
 (def- dw-cpu () -> i64 1)
 ;; ALDW CUDA backend constant.
 (def- dw-cuda () -> i64 2)
-;; RT_FFI_F32 dtype constant.
-(def- dt-f32 () -> i64 0)
-;; RT_FFI_I32 dtype constant.
-(def- dt-i32 () -> i64 2)
-;; RT_FFI_I64 dtype constant.
-(def- dt-i64 () -> i64 4)
-;; RT_FFI_BF16 dtype constant.
-(def- dt-bf16 () -> i64 8)
 ;; Test frame buffer capacity in bytes.
 (def- dw-cap () -> i64 1024)
 ;; Number of test frames per streaming sequence.
@@ -107,41 +102,6 @@
 
 ;; Fixed test hash seed 0xfedcba9876543210 as signed i64 (-81985529216486896).
 (def- dw-seed () -> i64 -81985529216486896)
-
-;; Asserts cond, aborting with message on failure.
-(def- check! ((msg str) (ok bool)) -> bool !io
-  (if ok t (error (cat "FAIL: " msg))))
-
-;; Writes u16 little-endian at p+off.
-(def- put-u16-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  t)
-
-;; Reads u16 little-endian at p+off.
-(def- get-u16-le ((p i64) (off i64)) -> i64 !ffi
-  (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))
-
-;; Writes u32 little-endian at p+off.
-(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
-  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
-  t)
-
-;; Reads u32 little-endian at p+off.
-(def- get-u32-le ((p i64) (off i64)) -> i64 !ffi
-  (let ((b0 (ffi-read-u8 p off))
-        (b1 (ffi-read-u8 p (fx+ off 1)))
-        (b2 (ffi-read-u8 p (fx+ off 2)))
-        (b3 (ffi-read-u8 p (fx+ off 3))))
-    (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
-
-;; Reads signed i32 little-endian at p+off.
-(def- get-i32-le ((p i64) (off i64)) -> i64 !ffi
-  (let ((u (get-u32-le p off)))
-    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
 
 ;; Writes width bytes (1..8) of integer x in little-endian order at p+off.
 (def- put-le! ((p i64) (off i64) (x i64) (w i64)) -> bool !ffi
@@ -158,9 +118,6 @@
 
 ;; Rounds f64 to single-precision IEEE-754 bit pattern u32.
 (def- fbits ((x f64)) -> i64 (bc/f32-to-bits x))
-
-;; Computes exact 2^e as f64.
-(def- pow2-f64 ((e i64)) -> f64 (bits->f64 (u64-shl (fx+ e 1023) 52)))
 
 ;; ---------------------------------------------------------------------------
 ;; Independent test fixtures and golden expectations
@@ -233,10 +190,6 @@
 ;; Writes a list of u32 bit patterns to native buffer p.
 (def- write-u32-list! ((p i64) (xs (list i64)) (i i64)) -> bool !ffi
   (if (null xs) t (progn (put-u32-le! p (fx* i 4) (car xs)) (write-u32-list! p (cdr xs) (fx+ i 1)))))
-
-;; Writes a list of i64 values to native buffer p.
-(def- write-i64-list! ((p i64) (xs (list i64)) (i i64)) -> bool !ffi
-  (if (null xs) t (progn (ffi-write-i64 p (fx* i 8) (car xs)) (write-i64-list! p (cdr xs) (fx+ i 1)))))
 
 ;; Allocates an rt_dw_stream_config_t (96B) plus backing tab/mean/inv arrays in one 256B block.
 (def- make-config! ((backend i64) (repeat i64) (dtype i64)) -> i64 (!io !ffi)
@@ -550,12 +503,6 @@
 ;; Reads a NUL-terminated C string from native memory into an Alien string.
 (def- read-cstr ((p i64)) -> str !ffi
   (if (= p 0) "" (let ((m (ffi-read-cstr p 4096))) (if (null m) "" m))))
-
-;; Writes an Alien ASCII string + NUL terminator into native buffer dst.
-(def- write-cstr-loop! ((dst i64) (st str) (i i64) (n i64)) -> bool !ffi
-  (if (fx>= i n)
-    (progn (ffi-write-u8 dst n 0) t)
-    (progn (ffi-write-u8 dst i (byte st i)) (write-cstr-loop! dst st (fx+ i 1) n))))
 
 ;; Returns environment variable value as Alien string, or "" if unset.
 (def- getenv-str ((name str)) -> str !ffi

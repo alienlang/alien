@@ -9,6 +9,8 @@
 ;; C ABI imports (thin typed-capture mock-CUDA callback shim jrpc_abi.o)
 ;; ---------------------------------------------------------------------------
 
+(import ml_ffi_pure_helpers :only (dt-bf16 dt-f32 dt-i32 dt-u8))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-jrpc-setup "jrpc_setup_driver" () -> void)
@@ -43,18 +45,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Constants & helpers
 ;; ---------------------------------------------------------------------------
-
-;; Returns RT_DTYPE_F32 constant (0).
-(def- dt-f32 () -> i64 0)
-
-;; Returns RT_DTYPE_I32 constant (2).
-(def- dt-i32 () -> i64 2)
-
-;; Returns RT_DTYPE_BF16 constant (8).
-(def- dt-bf16 () -> i64 8)
-
-;; Returns RT_DTYPE_U8 constant (9).
-(def- dt-u8 () -> i64 9)
 
 ;; Returns captured kernel phase tag for attention forward (1).
 (def- ph-fwd () -> i64 1)

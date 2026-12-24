@@ -15,6 +15,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_ffi_test_helpers :only (count-occ has?))
+(import ml_ffi_pure_helpers :only (find-c-str-end posix-signal-crash?))
 
 ;; Reports a failed assertion and aborts.
 (def- check! ((label str) (ok bool)) -> bool
@@ -87,16 +88,6 @@
             ((fx= nx 116) (unesc-c-str-go src (fx+ i 2) j (strbuf-push-byte! sb 9)))
             (t (unesc-c-str-go src (fx+ i 2) j (strbuf-push-byte! sb nx)))))
         (unesc-c-str-go src (fx+ i 1) j (strbuf-push-byte! sb b))))))
-
-;; Finds unescaped closing '"' at or after i.
-(def- find-c-str-end ((src str) (i i64) (end i64)) -> i64
-  (if (fx>= i end)
-    end
-    (let ((b (byte src i)))
-      (cond
-        ((fx= b 92) (find-c-str-end src (fx+ i 2) end))
-        ((fx= b 34) i)
-        (t (find-c-str-end src (fx+ i 1) end))))))
 
 ;; Scans quoted C string chunks from pos until array terminator in O(N).
 (def- extract-c-arr-go ((src str) (pos i64) (end i64) (sb !strbuf)) -> str
@@ -235,10 +226,6 @@
            (cons 'err "missing one or more expected entries in ptxas log"))
           (t (cons 'ok done-n)))))))
 
-;; True when exit code rc denotes a fatal signal termination (negative or 129..192).
-(def- signal-rc? ((rc i64)) -> bool
-  (or (fx< rc 0) (and (fx> rc 128) (fx<= rc 192))))
-
 ;; True when a single trimmed ptxas diagnostic line is an exact unsupported-arch diagnostic.
 (def- unsupported-arch-line? ((ln str)) -> bool
   (let* ((n (len ln)) (pe (scan-prog-end ln 0 n))
@@ -267,7 +254,7 @@
 (def- probe-arch-status ((rc i64) (out str)) -> sym
   (cond
     ((fx= rc 0) 'ok)
-    ((signal-rc? rc) 'fail)
+    ((posix-signal-crash? rc) 'fail)
     ((unsupported-arch-diag? out) 'unsupported)
     (t 'fail)))
 

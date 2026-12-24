@@ -20,6 +20,8 @@
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
 (import ml.cuda_fp8_quant_fused :as fp8)
+(import ml_gpu_bin_codec_pure_helpers :only (bit-eq-f32-lp round-f32))
+(import ml_gpu_pure_helpers :only (f64-abs))
 
 (def- unwrap ((lbl str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
@@ -47,10 +49,6 @@
 ;; Independent FP8 max finite constant (never read from module under test).
 (def- oracle-fp8-max ((fmt sym)) -> f64
   (if (eq fmt 'e4m3) 448.0 57344.0))
-
-;; Round f64 to IEEE f32 via bit round-trip.
-(def- round-f32 ((x f64)) -> f64
-  (bc/bits-to-f32 (bc/f32-to-bits x)))
 
 ;; Independent CPU IEEE-754 RNE satfinite f32 -> FP8 byte oracle (models exact f32 rounding).
 (def- cpu-f32-to-fp8 ((fmt sym) (x f64)) -> i64
@@ -105,9 +103,6 @@
       (neg (f64- 0.0 mag))
       (t mag))))
 
-;; Absolute value helper.
-(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Exact elementwise dequant parity against cpu-fp8-to-f64(q[i]) * inv_scale (mode 0 or 1).
 (def- verify-dequant-lp ((got f32-vec) (q str) (inv-sc f32-vec) (fdt sym) (sdt sym)
                          (mode i64) (k i64) (i i64) (n i64)) -> bool
@@ -137,13 +132,6 @@
       (if (not ok) 1e30
         (let ((d (f64- ga gb)))
           (rel-l2-lp a b (fx+ i 1) n (f64+ se (f64* d d)) (f64+ sr (f64* gb gb))))))))
-
-(def- bit-eq-f32-lp ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((fx= (bc/f32-to-bits (f32-vec-ref a i)) (bc/f32-to-bits (f32-vec-ref b i)))
-     (bit-eq-f32-lp a b (fx+ i 1) n))
-    (t nil)))
 
 (def- bit-eq-f32-p ((a f32-vec) (b f32-vec)) -> bool
   (and (fx= (f32-vec-len a) (f32-vec-len b)) (bit-eq-f32-lp a b 0 (f32-vec-len a))))
