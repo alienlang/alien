@@ -10,7 +10,8 @@
   (import db_mobile.store :as st)
   (import result :as res)
   (export l-tables l-bridge-a l-bridge-b s-tables s-bridge s-wb z-tables z-bridge z-guard z-wb z-main z-leaf-mutants
-          z-c-mutants q-tables q-bridge q-guard q-trap-hooks q-wb q-leaf-mutants q-c-mutants w-lcg w-join l-csv)
+          z-c-mutants q-tables q-bridge q-guard q-trap-hooks q-wb q-leaf-mutants q-c-mutants w-lcg w-join l-csv
+          scan-bridge scan-mutants scan-c-mutants)
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 12L: errno-policy and path-component tables (expected values from Alien models of the pre-W12L C ladders and
@@ -1204,9 +1205,147 @@
          "  close(efd);\n"
          "  return rc;\n}\n"))
 
+  ;; S7 lazy nominations and fixed-width listing admission. Check unused bytes on skips and full tables too.
+  (def scan-bridge () -> str
+    (cat "static int scan_run(void) {\n"
+         "  static const struct { const char *nm; int64_t seq; } cases[] = {\n"
+         "    {\"junk\", -1}, {\"ed-0123456789abcdef\", -1}, {\".stable\", 0}, {\"log-5.adml\", 0},\n"
+         "    {\"seg-17-0.adms\", 17}, {\"seg-21-2.adms\", 0}, {\"seg-3-00.adms\", -1},\n"
+         "    {\"seg-1152921504606846975-0.adms\", 1152921504606846975LL},\n"
+         "    {\"seg-2-1152921504606846976.adms\", -1}, {\"seg-333.adms\", -1}, {\"log-1.adml\", 0},\n"
+         "    {\"seg-2/-0.adms\", -1}, {\"seg-9-3:.adms\", -1}, {\"seg-123-.adms\", -1}, {\"seg-3-01.adms\", -1}\n"
+         "  };\n"
+         "  for (int64_t i = 0; i < W_N(cases); i++) {\n"
+         "    const uint8_t *s = (const uint8_t *)cases[i].nm;\n"
+         "    int64_t n = l_len(cases[i].nm), k = adm_s_ed_scan_classify_name(s, n), want = cases[i].seq;\n"
+         "    W_EQ(\"w16e lazy\", i, adm_sp_s_scan(s, n, k, 1), want);\n"
+         "    W_EQ(\"w16e eager\", i, adm_sp_s_scan(s, n, k, 0), want > 0 ? 0 : want);\n"
+         "  }\n"
+         "  static const int64_t rows[][3] = { /* case, width, outcome */\n"
+         "    {0, 256, 1}, {0, 20, 0}, {1, 20, 1}, {1, 64, 0}, {3, 64, 1}, {4, 20, 0}, {3, 32, -2}\n"
+         "  };\n"
+         "  uint8_t buf[257], exp[257];\n"
+         "  for (int64_t i = 0; i < W_N(rows); i++) {\n"
+         "    const char *s = cases[rows[i][0]].nm;\n"
+         "    int64_t w = rows[i][1], want = rows[i][2], n = l_len(s);\n"
+         "    w_fill(buf, 257);\n"
+         "    w_fill(exp, 257);\n"
+         "    if (want > 0) w_copy(exp, (const uint8_t *)s, n + 1);\n"
+         "    int64_t got = adm_sp_s_list(buf, w, 0, w, (const uint8_t *)s, n);\n"
+         "    W_EQ(\"w16e list\", i, got, want);\n"
+         "    W_EQ(\"w16e bytes\", i, w_same(buf, exp, 257), 1);\n"
+         "    got = adm_sp_s_list(buf, w, 1, w, (const uint8_t *)s, n);\n"
+         "    W_EQ(\"w16e full\", i, got, want > 0 ? -3 : want < 0 ? -2 : 1);\n"
+         "    W_EQ(\"w16e unchanged\", i, w_same(buf, exp, 257), 1);\n"
+         "  }\n"
+         "  return 0;\n}\n"))
+
+  ;; A failed write or rename must leave no temporary file. Success commits exactly the requested data.
+  (def- export-wb () -> str
+    (cat "static ssize_t e_error(int fd, const char *name, const uint8_t *b, size_t n, uint64_t off, int *err) {\n"
+         "  (void)fd;\n"
+         "  (void)name;\n"
+         "  (void)b;\n"
+         "  (void)n;\n"
+         "  (void)off;\n"
+         "  *err = EIO;\n"
+         "  return -1;\n}\n"
+         "static int e_export(const char *tree) {\n"
+         "  int fd = z_dir(tree, \"export16\");\n"
+         "  if (fd < 0) return 839;\n"
+         "  uint8_t b = 93, got = 0;\n"
+         "  int nf = z_nfds();\n"
+         "  g_adm_test_pwrite_hook = e_error;\n"
+         "  AdmStatus st = adm_store_vec_export_commit(fd, \"fail\", &b, 1);\n"
+         "  g_adm_test_pwrite_hook = NULL;\n"
+         "  if (st != ADM_ERR_IO) return 840;\n"
+         "  if (mkdirat(fd, \"dir\", 0700) || adm_store_vec_export_commit(fd, \"dir\", &b, 1) != ADM_ERR_BAD_ARG ||\n"
+         "      unlinkat(fd, \"dir\", AT_REMOVEDIR)) return 841;\n"
+         "  if (adm_store_vec_export_commit(fd, \"pass\", &b, 1) != ADM_OK) return 842;\n"
+         "  uint8_t row[256];\n"
+         "  ListRowsCtx c = {row, NULL, sizeof(row), 0, sizeof(row)};\n"
+         "  if (walk_dir_entries(fd, true, list_rows_visit, &c) || c.cnt != 1 || z_nfds() != nf) return 843;\n"
+         "  int out = open_ro_nf(fd, \"pass\");\n"
+         "  if (out < 0 || read(out, &got, 1) != 1 || got != b) return 844;\n"
+         "  close(out);\n"
+         "  return close(fd);\n}\n"))
+
+  ;; Check actual directory lengths, fixed-name bits, row ranking and the non-lazy scan on the same tree.
+  (def- scan-wb () -> str
+    (cat (export-wb) "static int wb_w16e(const char *tree) {\n"
+         "  int fd = z_dir(tree, \"scan16\");\n"
+         "  if (fd < 0) return 830;\n"
+         "  static const char *const entries[] = {\".created\", \"manifest.1\", \"seg-9-0.adms\", \"seg-12-0.adms\",\n"
+         "      \"seg-14-7.adms\", \"log-19.adml\", \"seg-99-00.adms\", \"ed-0123456789abcdef\", \"other\"};\n"
+         "  for (size_t i = 0; i < sizeof(entries) / sizeof(*entries); i++)\n"
+         "    if (z_put(fd, entries[i], 1)) return 831;\n"
+         "  AdmStoreHandle h = {0};\n"
+         "  for (int lazy = 0; lazy < 2; lazy++) {\n"
+         "    char best[64] = {0};\n"
+         "    EdScanVisitCtx c = { &h, best, lazy != 0, {0} };\n"
+         "    if (walk_dir_entries(fd, true, ed_scan_visit, &c) || c.st[0] != 66) return 832;\n"
+         "    if (c.st[1] != 5 || c.st[2]) return 833;\n"
+         "    if (c.st[3] != 12 * lazy || strcmp(best, lazy ? \"seg-12-0.adms\" : \"\")) return 834 + lazy;\n"
+         "  }\n"
+         "  char files[5][64];\n"
+         "  size_t count = 0;\n"
+         "  h.ed_fd = fd;\n"
+         "  if (adm_store_handle_list_engine_files(&h, files, 5, &count) || count != 5) return 836;\n"
+         "  if (close_result(fd, -7) != -7 || fcntl(fd, F_GETFD) != -1 || errno != EBADF) return 837;\n"
+         "  return close_result(-1, 1) == 1 ? e_export(tree) : 838;\n}\n"))
+
+  ;; Require exact first mismatches in the freestanding-compatible bridge, not crashes or compiler errors.
+  (def scan-mutants () -> (list (vec any))
+    (list (vec "ignore fixed names" "(if (!= kind 0) (return 0))" "" "w16e lazy case 2 got -1 want 0")
+          (vec "scan arbitrary names" "(u<= k 1)" "(= k 1)" "w16e lazy case 0 got 0 want -1")
+          (vec "scan edition as engine" "(u<= k 1)" "(= k 0)" "w16e lazy case 1 got 0 want -1")
+          (vec "drop noninitial logs" "(u<= k 1)" "(<= k 1)" "w16e lazy case 3 got -1 want 0")
+          (vec "lose row id" "(+ 3 seq)" "3" "w16e lazy case 4 got 0 want 17")
+          (vec "eager prefetch" "adm_sp_s_entry nm lazy" "adm_sp_s_entry nm 1" "w16e eager case 4 got 17 want 0")
+          (vec "accept low ASCII" "(u> d 9)" "(> d 9)" "w12f name_class case 1156 got 3 want 0")
+          (vec "accept high ASCII" "(u> d 9)" "(u> d 10)" "w16e lazy case 12 got 0 want -1")
+          (vec "off-by-one overflow" "(- 1152921504606846975 d)" "(- 1152921504606846976 d)"
+               "w12f pinned_fd case 1530 got 0 want -1")
+          (vec "ignore leading zeros" "(= (at s i) 48)) (return -1)" "(= (at s i) 47)) (return -1)"
+               "w12f pinned_fd case 567 got 0 want -1")
+          (vec "accept missing suffix" "(>= i end) (> (- end i) 19)" "(> i end) (> (- end i) 19)"
+               "w16e lazy case 13 got 0 want -1")
+          (vec "wrong sequence bias" "(- k 3)" "(- k 2)" "w16e lazy case 4 got 18 want 17")
+          (vec "nominate vector" "s i end) 0) 0 -1" "s i end) 0) seq -1" "w16e lazy case 5 got 21 want 0")
+          (vec "filter delete" "(!= w 256)" "(!= w 255)" "w16e list case 0 got -2 want 1")
+          (vec "skip all editions" "(!= k 1) (< k 2)" "(!= k 2) (< k 2)" "w16e list case 2 got 0 want 1")
+          (vec "list edition as engine" "(!= k 1) (< k 2)" "(!= k 1) (< k 1)" "w16e list case 3 got 1 want 0")
+          (vec "skip engines" "(!= k 1) (< k 2)" "(!= k 1) (< k 4)" "w16e list case 4 got 0 want 1")
+          (vec "accept unknown stride" "(!= w 64)" "(= w 0)" "w16e list case 6 got 1 want -2")
+          (vec "filtered name hits capacity" "(< k 2)) (return cnt)" "(< k 2)) (return 0)"
+               "w16e full case 1 got 0 want 1")
+          (vec "append at row zero" "adm_sp_s_row_push r cnt w nm" "adm_sp_s_row_push r 0 w nm"
+               "w16e full case 0 got 1 want -3")))
+
+  ;; Exercise scan wiring and transient close ownership in the slim real-directory driver.
+  (def scan-c-mutants () -> (list (vec any))
+    (list (vec "skip lazy nomination" "c->st[4], c->lazy" "c->st[4], false" "835")
+          (vec "force eager nomination" "c->st[4], c->lazy" "c->st[4], true" "834")
+          (vec "drop best name" "memcpy(c->best_row_seg, nm, n + 1);" "(void)nm;" "835")
+          (vec "list skipped names" "if (c->st[5] < 0) return 0;" "" "833")
+          (vec "discard fixed kind" "nm, n, c->st[4], c->lazy" "nm, n, 0, c->lazy" "592")
+          (vec "wrong scan length" "adm_sp_s_scan(nm, n," "adm_sp_s_scan(nm, n - 1," "833")
+          (vec "listing bypasses policy" "adm_sp_s_list(c->rows" "adm_sp_s_row_push(c->rows" "836")
+          (vec "transient not closed" "if (fd >= 0) close(fd);\n    return result;" "return result;" "327")
+          (vec "lost transient result" "    return result;" "    return 0;" "322")
+          (vec "ignore write failure" "== 0 && fsync(tfd)" "<= 0 && fsync(tfd)" "840")
+          (vec "rename failure misclassified" "ok ? errno_status(6, errno)" "ok ? ADM_ERR_IO" "841")
+          (vec "rename partial export" "if (ok && renameat" "if (!ok && renameat" "840")
+          (vec "orphaned export" "(void)unlinkat(parent_fd, tmp_leaf, 0);" "" "843")
+          (vec "export descriptor leak" "close(tfd);\n    if (ok" "if (ok" "843")
+          (vec "invert sync result" "fsync(tfd) == 0" "fsync(tfd) != 0" "841")
+          (vec "report commit failure" "fsync(parent_fd) < 0 ? errno_status(19, errno) : ADM_OK;"
+               "fsync(parent_fd) < 0 ? errno_status(19, errno) : ADM_ERR_IO;" "842")
+          (vec "wrong getdents length" "dbuf + ge[0], ge[1], ctx" "dbuf + ge[0], 0, ctx" "382")))
+
   ;; All W12Z whitebox C (needs the whitebox prelude helpers) and its wb_w12z runner.
   (def z-wb () -> str
-    (cat (z-wb-boot) (z-wb-pin) (z-wb-vec) (z-wb-flush) (z-wb-cache) (z-wb-log)
+    (cat (z-wb-boot) (z-wb-pin) (z-wb-vec) (z-wb-flush) (z-wb-cache) (z-wb-log) (scan-wb)
          "static int wb_w12z(AdmStore *st, const char *tree) {\n"
          "  int rc = wb_w12z_boot(st, tree);\n"
          "  if (rc == 0) rc = wb_w12z_pin(st, tree);\n"
@@ -1216,7 +1355,7 @@
          "  if (rc == 0) rc = wb_w12z_log(st, tree);\n"
          "  return rc;\n}\n"))
 
-  ;; Slim W12Z to W15D whitebox main (after the whitebox prelude, z-wb, q-wb, h-wb, and n-wb) that the C adapter mutant
+  ;; Slim W12Z to W16E whitebox main (after the whitebox prelude, z-wb, q-wb, h-wb, and n-wb) that the C adapter mutant
   ;; gate rebuilds against each mutated adm_store_posix.c: a store rooted under argv[1], then wb_w12z, wb_w13c, wb_w13h,
   ;; and wb_w13s; prints one [PASS] or [FAIL] line.
   (def z-main () -> str
@@ -1230,14 +1369,15 @@
          "  if (rc == 0) rc = wb_w13c(&st, argv[1]);\n"
          "  if (rc == 0) rc = wb_w13h(&st, argv[1]);\n"
          "  if (rc == 0) rc = wb_w13s(&st, argv[1]);\n"
+         "  if (rc == 0) rc = wb_w16e(argv[1]);\n"
          "  if (rc == 0) rc = wb_w15d_destroy(&st);\n"
          "  if (rc == 0 && q_trapped) rc = 490; /* an Alien runtime trap anywhere fails the run */\n"
          "  adm_store_destroy(&st);\n"
          "  if (rc != 0) {\n"
-         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d check %d\\n\", rc);\n"
+         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e check %d\\n\", rc);\n"
          "    return 1;\n"
          "  }\n"
-         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d whitebox\\n\");\n"
+         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e whitebox\\n\");\n"
          "  return 0;\n}\n"))
 
   ;; Wave 12Z leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
