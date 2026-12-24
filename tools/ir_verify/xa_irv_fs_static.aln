@@ -1,0 +1,2479 @@
+;;; tools/ir_verify/xa_irv_fs_static.aln -- Typed Alien-S static-storage audit for `alien-ir-verify`.
+;;; Validates the trailing `(sdata-table (label "section" size align (flags... (off N) (sym "name"))) ...)` element of
+;;; x86-64 / AArch64 freestanding MIR dumps against `--strict-unpriv --allow-static-mut [--allow-tls]`, then runs a
+;;; fail-closed forward CFG dataflow over every function. Registers and frame slots carry abstract values (untracked
+;;; integer, integer interval with a value id, power-of-two alignment and a symbolic upper bound, static pointer
+;;; `row + [lo, hi]`, tainted static-derived value, or canonical frame address). Frame slots are keyed by their offset
+;;; from the entry stack pointer and invalidated by every overlapping store; compare facts die when either operand is
+;;; overwritten; register-vs-register and sign tests refine both operands; and every access through a static-derived
+;;; base or index must be proven inside `[0, size)` (naturally aligned for atomics, full-width offset-0 for `:atomic`
+;;; words). Static pointers never escape to memory, FP/SIMD registers, unknown callees, or any caller-saved register at
+;;; a `ret`. Functions are summarized bottom-up in Kahn order over the acyclic call graph (live-in registers, clobbers,
+;;; caller-frame reads/writes); a call or tail call that hands static-derived or frame-derived values to an in-module
+;;; callee re-analyzes the callee in that exact context (memoized), so callee accesses, escapes, laundering returns,
+;;; and transitive `(attrs isr)` targets are checked against the real static rows. Verified static references are then
+;;; handed to the Tier-B MIR pass as opaque raw data words. Pure-by-default, xav-sd- namespace.
+
+;; True when `x` is a proper (nil-terminated) list.
+(def- xav-sd-plist-p (x) -> bool (or (null x) (and (pairp x) (fx>= (xav-list-len x) 0))))
+
+;; True when string `s` starts with prefix `p`.
+(def- xav-sd-pfx-p ((s any) (p str)) -> bool (and (stringp s) (xav-str-starts-with-p s p)))
+
+;; True when `lbl` lies in the static storage label namespace `xsd_*` (or the retired read-only `xbx_dr_sd_*`).
+(def xav-sd-lbl-p ((lbl any)) -> bool (or (xav-sd-pfx-p lbl "xsd_") (xav-sd-pfx-p lbl "xbx_dr_sd_")))
+
+;; True when every byte of `s[i..n)` is `[A-Za-z0-9_.-]`.
+(def- xav-sd-chars-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+              (fx= c 95) (fx= c 46) (fx= c 45))
+        (xav-sd-chars-p s (fx+ i 1) n)
+        nil))))
+
+;; True when section name `sec` starts with any prefix in `ps`.
+(def- xav-sd-any-pfx-p ((sec str) (ps xai-str-list)) -> bool
+  (cond ((null ps) nil) ((xav-str-starts-with-p sec (car ps)) t) (t (xav-sd-any-pfx-p sec (cdr ps)))))
+
+;; Split a dump root form into `(core-form . rows)`, stripping a trailing `(sdata-table ...)` element (rows nil if absent).
+(def xav-sd-split ((form any)) -> (pair any any)
+  (if (not (and (pairp form) (xav-sd-plist-p form)))
+    (cons form nil)
+    (let ((rv (reverse form)))
+      (if (and (pairp (car rv)) (symbolp (car (car rv))) (equal (str (car (car rv))) "sdata-table"))
+        (cons (reverse (cdr rv)) (if (null (cdr (car rv))) (list 'empty) (cdr (car rv))))
+        (cons form nil)))))
+
+;; True when `s` equals any string in `xs`.
+(def- xav-sd-any-eq ((s str) (xs xai-str-list)) -> bool (cond ((null xs) nil) ((equal s (car xs)) t) (t (xav-sd-any-eq s (cdr xs)))))
+
+;;; ---- sdata-table rows ----
+;;; A verified row is `#(label sec size align flags off sym ew)`: `flags` is the flag set, `sym` the emitted object
+;;; symbol, and `ew` the element width a slice length counts (8/4 for f64/f32 `static-data`, else 1).
+
+;; Parse a row's flag list into `#(flag-set off sym)` (off -1 / sym nil when absent), or nil on a malformed element.
+(def- xav-sd-flags ((fl any) (m xai-str-set) (off i64) (sym any)) -> any
+  (cond
+    ((null fl) (vec m off sym))
+    ((not (pairp fl)) nil)
+    ((let ((x (car fl))) (and (pairp x) (equal (str (car x)) "off") (pairp (cdr x)) (fixnump (nth 1 x)) (null (cdr (cdr x)))))
+     (if (fx>= off 0) nil (xav-sd-flags (cdr fl) m (nth 1 (car fl)) sym)))
+    ((let ((x (car fl))) (and (pairp x) (equal (str (car x)) "sym") (pairp (cdr x)) (stringp (nth 1 x)) (null (cdr (cdr x)))))
+     (if (not (null sym)) nil (xav-sd-flags (cdr fl) m off (nth 1 (car fl)))))
+    ((let ((x (car fl))) (and (symbolp x) (not (null x))
+                              (xav-sd-any-eq (str x) '("rw" "zero" "tls" "atomic" "export" "buf" "data" "i64" "u32" "f32" "f64"))))
+     (if (has m (str (car fl))) nil (xav-sd-flags (cdr fl) (put m (str (car fl)) t) off sym)))
+    (t nil)))
+
+;; True when `sec` is `p` followed by at least one byte.
+(def- xav-sd-cust-p ((sec str) (p str)) -> bool (and (xav-str-starts-with-p sec p) (fx> (len sec) (len p))))
+
+;; True when `sec` is a default static section or a strictly allowlisted custom section for row kind flags `fs`:
+;; zero-fill `static-buf` in `.bss`/`.bss.<n>`/`.alien.<n>`, `static-data` in `.data`/`.data.<n>`/`.alien.<n>`, and
+;; words in `.bss`/`.data`/`.tbss`/`.tdata` by zero-init and TLS. RELRO, init/fini arrays, and code are never allowed.
+(def- xav-sd-sec-ok-p ((sec str) (fs xai-str-set)) -> bool
+  (and (not (xav-sd-any-pfx-p sec '(".data.rel.ro" ".bss.rel.ro")))
+       (cond
+         ((has fs "buf") (or (equal sec ".bss") (xav-sd-cust-p sec ".bss.") (xav-sd-cust-p sec ".alien.")))
+         ((has fs "data") (or (equal sec ".data") (xav-sd-cust-p sec ".data.") (xav-sd-cust-p sec ".alien.")))
+         ((has fs "tls") (equal sec (if (has fs "zero") ".tbss" ".tdata")))
+         (t (equal sec (if (has fs "zero") ".bss" ".data"))))))
+
+;; Validate one sdata-table row against the static storage contract and capability flags; returns a row vector or an
+;; error string. `cap` = `#(allow-mut allow-tls tls-ok android-api-ok)`.
+(def- xav-sd-row ((r any) (cap vec)) -> any
+  (if (not (and (pairp r) (xav-sd-plist-p r) (fx= (xav-list-len r) 5)))
+    (cat "malformed sdata-table row: " (format-sexp r))
+    (let* ((lbl (nth 0 r)) (sec (nth 1 r)) (sz (nth 2 r)) (al (nth 3 r))
+           (fp (xav-sd-flags (nth 4 r) (map) -1 nil)))
+      (cond
+        ((not (and (stringp lbl) (xav-sd-pfx-p lbl "xsd_") (xav-sd-chars-p lbl 0 (len lbl))))
+         (cat "sdata-table row label is not a static storage symbol: " (format-sexp lbl)))
+        ((null fp) (cat "sdata-table row " lbl " has malformed or duplicate flags"))
+        ((not (and (stringp sec) (fx>= (len sec) 2) (fx<= (len sec) 64) (fx= (at sec 0) 46) (xav-sd-chars-p sec 1 (len sec))))
+         (cat "sdata-table row " lbl " has an invalid section name"))
+        ((not (and (fixnump sz) (fx>= sz 1) (fx<= sz 67108864))) (cat "sdata-table row " lbl " has an invalid size"))
+        ((not (and (fixnump al) (fx>= al 1) (fx<= al 4096) (fx= (fxand al (fx- al 1)) 0)))
+         (cat "sdata-table row " lbl " has an invalid alignment"))
+        (t
+         (let* ((fs (at fp 0)) (off (at fp 1)) (sym (at fp 2))
+                (tls (has fs "tls")) (zero (has fs "zero"))
+                (word (or (has fs "i64") (has fs "u32")))
+                (nkind (fx+ (fx+ (if (has fs "buf") 1 0) (if (has fs "data") 1 0)) (fx+ (if (has fs "i64") 1 0) (if (has fs "u32") 1 0))))
+                (wsz (if (has fs "i64") 8 4))
+                (ew (cond ((has fs "f64") 8) ((has fs "f32") 4) (t 1))))
+           (cond
+             ((not (fx= nkind 1)) (cat "sdata-table row " lbl " must carry exactly one of buf/data/i64/u32"))
+             ((not (has fs "rw")) (cat "sdata-table row " lbl " must be rw (static storage is always mutable)"))
+             ((fx< off 0) (cat "sdata-table row " lbl " is missing (off N)"))
+             ((not (and (stringp sym) (fx> (len sym) 0) (fx<= (len sym) 256) (xav-sd-chars-p sym 0 (len sym))))
+              (cat "sdata-table row " lbl " is missing a valid (sym \"name\")"))
+             ((not (fx= (fxand off (fx- al 1)) 0)) (cat "sdata-table row " lbl " offset violates its alignment"))
+             ((and word (or (not (fx= sz wsz)) (fx< al wsz))) (cat "sdata-table row " lbl " is not a naturally aligned static word"))
+             ((and (or tls (has fs "atomic")) (not word)) (cat "sdata-table row " lbl " :tls/:atomic require static-i64/static-u32"))
+             ((and (fx> ew 1) (not (has fs "data"))) (cat "sdata-table row " lbl " f32/f64 flags require static-data"))
+             ((and (has fs "buf") (not zero)) (cat "sdata-table row " lbl " static-buf must be zero-fill"))
+             ((and (has fs "data") zero) (cat "sdata-table row " lbl " static-data cannot be zero-fill"))
+             ((and (has fs "data") (fx> sz 4194304)) (cat "sdata-table row " lbl " static-data exceeds 4194304 bytes"))
+             ((not (fx= (fxmod sz ew) 0)) (cat "sdata-table row " lbl " size is not a multiple of its element width"))
+             ((not (xav-sd-sec-ok-p sec fs)) (cat "sdata-table row " lbl " section " sec " is not allowlisted for its kind"))
+             ((not (at cap 0)) (cat "static " lbl " requires --strict-unpriv --allow-static-mut"))
+             ((and tls (not (and (at cap 1) (at cap 2))))
+              (cat "TLS static " lbl " requires --allow-tls --allow-static-mut on a hosted ELF64 Linux/Android target"))
+             ((and tls (not (at cap 3))) (cat "TLS static " lbl " on Android requires --android-api 29 or newer"))
+             (t (vec lbl sec sz al fs off sym ew)))))))))
+
+;; Validate all rows into a `label -> row` map in canonical layout order (rows grouped per section with ascending,
+;; non-overlapping offsets, checked in O(S) with exact arithmetic); returns `(cons map nil)` or `(cons nil err)`.
+;; `cur`/`end`/`zero` describe the open section; `done` holds closed sections; `syms` the emitted symbols seen.
+(def- xav-sd-rows ((rs any) (cap vec) (m map) (cur any) (end i64) (zero any) (done map) (syms map)) -> (pair any any)
+  (cond
+    ((null rs) (cons m nil))
+    ((equal (car rs) 'empty) (xav-sd-rows (cdr rs) cap m cur end zero done syms))
+    (t
+     (let ((v (xav-sd-row (car rs) cap)))
+       (cond
+         ((stringp v) (cons nil v))
+         ((has m (at v 0)) (cons nil (cat "duplicate sdata-table row " (at v 0))))
+         ((has syms (at v 6)) (cons nil (cat "duplicate static object symbol " (at v 6))))
+         ((equal (at v 1) cur)
+          (cond
+            ((< (at v 5) end) (cons nil (cat "sdata-table rows overlap or are out of order in section " cur)))
+            ((not (eq (has (at v 4) "zero") zero)) (cons nil (cat "section " cur " mixes zero-fill and initialized statics")))
+            (t (xav-sd-rows (cdr rs) cap (put m (at v 0) v) cur (+ (at v 5) (at v 2)) zero done (put syms (at v 6) t)))))
+         ((has done (at v 1)) (cons nil (cat "sdata-table rows for section " (at v 1) " are not contiguous")))
+         (t (xav-sd-rows (cdr rs) cap (put m (at v 0) v) (at v 1) (+ (at v 5) (at v 2)) (has (at v 4) "zero")
+              (if (null cur) done (put done cur t)) (put syms (at v 6) t))))))))
+
+;;; ---- Abstract domain ----
+;;; nil = untracked integer (never static-derived); `#(0 lo hi id al ub md)` integer interval (`id` names one runtime
+;;; value so a refinement reaches every copy, `al` a power of two dividing the value, `ub` nil or `(s id c)`: value
+;;; <= s * val(id) + c, `md` nil or `(id . c)`: value = val(id) + c modulo 2^64); `#(1 row lo hi al ub)` static pointer `row base + off`, off in `[lo, hi]` with the same `al`/`ub`
+;;; facts; `#(2)` static-derived value with unknown row or offset (never dereferenceable); `#(4 c)` frame address at
+;;; canonical offset `c` from the entry stack pointer (nil when unknown). State `#(regs slots cc dflt flags stk)`:
+;;; register map, frame-slot map (canonical offset -> value of the 8-byte slot there), compare record, default for
+;;; unmapped keys (nil, or `#(2)` after an unknown entry), flag bits (1 frame address escaped, 2 caller frame read, 4
+;;; caller frame written, 8 caller-frame pointer escaped), and the highest incoming stack byte read.
+
+;; Smallest signed 64-bit value.
+(def- xav-sd-min () -> any -9223372036854775808)
+;; Largest signed 64-bit value.
+(def- xav-sd-max () -> any 9223372036854775807)
+;; The tainted (static-derived, unknown row or offset) abstract value.
+(def- xav-sd-taint () -> any (vec 2))
+;; Largest tracked alignment.
+(def- xav-sd-almax () -> i64 4096)
+
+;; Exact `2^k`.
+(def- xav-sd-pow2 ((k i64)) -> any (xav-sd-pow2-loop k 1))
+;; Multiply `acc` by two `k` times.
+(def- xav-sd-pow2-loop ((k i64) acc) -> any (if (fx<= k 0) acc (xav-sd-pow2-loop (fx- k 1) (* acc 2))))
+
+;; Largest power of two (capped at 4096) dividing integer `k` (4096 for 0).
+(def- xav-sd-lowbit (k) -> i64 (xav-sd-lowbit-loop (if (< k 0) (- 0 k) k) 1))
+;; Double `p` while it still divides `k`.
+(def- xav-sd-lowbit-loop (k (p i64)) -> i64
+  (cond ((= k 0) (xav-sd-almax)) ((fx>= p (xav-sd-almax)) p) ((= (mod k (* p 2)) 0) (xav-sd-lowbit-loop k (fx* p 2))) (t p)))
+
+;; Smaller / larger of two alignments.
+(def- xav-sd-almin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+;; Larger of two alignments.
+(def- xav-sd-almx ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+;; Alignment `a * b` capped at 4096.
+(def- xav-sd-almul ((a i64) b) -> i64 (if (>= (* a b) (xav-sd-almax)) (xav-sd-almax) (* a b)))
+
+;; Integer interval with alignment and symbolic bound; outside the signed range only the alignment survives (wrapping
+;; preserves divisibility by powers of two), so the result is a full-range aligned value or nil.
+(def- xav-sd-ivx (lo hi id (al i64) ub) -> any
+  (cond
+    ((or (< lo (xav-sd-min)) (> hi (xav-sd-max))) (if (fx> al 1) (vec 0 (xav-sd-min) (xav-sd-max) nil al nil nil) nil))
+    ((> lo hi) nil)
+    (t (vec 0 lo hi id al ub nil))))
+;; Plain integer interval.
+(def- xav-sd-iv (lo hi id) -> any (xav-sd-ivx lo hi id (if (= lo hi) (xav-sd-lowbit lo) 1) nil))
+;; Exact constant.
+(def- xav-sd-k (k) -> any (xav-sd-iv k k nil))
+
+;; Static pointer, or taint when its offset range leaves the signed 64-bit range.
+(def- xav-sd-pvx (row lo hi (al i64) ub) -> any
+  (if (or (< lo (xav-sd-min)) (> hi (xav-sd-max))) (xav-sd-taint) (vec 1 row lo hi al ub)))
+
+;; Kind tag of `v` (-1 for nil).
+(def- xav-sd-kd (v) -> i64 (if (vecp v) (at v 0) -1))
+;; True when `v` is an integer interval.
+(def- xav-sd-int-p (v) -> bool (fx= (xav-sd-kd v) 0))
+;; True when `v` is an exact static pointer.
+(def- xav-sd-ptr-p (v) -> bool (fx= (xav-sd-kd v) 1))
+;; True when `v` is static-derived (pointer or taint).
+(def- xav-sd-st-p (v) -> bool (let ((k (xav-sd-kd v))) (or (fx= k 1) (fx= k 2))))
+;; True when `v` is a frame address.
+(def- xav-sd-fr-p (v) -> bool (fx= (xav-sd-kd v) 4))
+;; True when `v` is static- or frame-derived (a tracked pointer).
+(def- xav-sd-tp-p (v) -> bool (fx> (xav-sd-kd v) 0))
+;; Frame address at canonical offset `c` (nil = unknown).
+(def- xav-sd-fv (c) -> any (vec 4 c))
+
+;; Interval bounds, alignment, and symbolic bound of a non-static value (`nil` is the full signed range).
+(def- xav-sd-lo (v) -> any (if (xav-sd-int-p v) (at v 1) (xav-sd-min)))
+;; Upper interval bound of a non-static value.
+(def- xav-sd-hi (v) -> any (if (xav-sd-int-p v) (at v 2) (xav-sd-max)))
+;; Alignment of an integer or static pointer offset (1 when unknown).
+(def- xav-sd-al (v) -> i64 (cond ((xav-sd-int-p v) (at v 4)) ((xav-sd-ptr-p v) (at v 4)) (t 1)))
+;; Symbolic upper bound of an integer or static pointer offset.
+(def- xav-sd-ub (v) -> any (cond ((xav-sd-int-p v) (at v 5)) ((xav-sd-ptr-p v) (at v 5)) (t nil)))
+;; Modular exact form `(id . c)` of integer `v` (the value equals `val(id) + c` modulo 2^64; it may have wrapped, so it
+;; is no inequality until a compare proves it did not), or nil.
+(def- xav-sd-modf (v) -> any (if (xav-sd-int-p v) (at v 6) nil))
+;; Value id of an integer (nil otherwise).
+(def- xav-sd-id (v) -> any (if (xav-sd-int-p v) (at v 3) nil))
+
+;; Exact constant value of `v`, or nil.
+(def- xav-sd-const (v) -> any (if (and (xav-sd-int-p v) (= (at v 1) (at v 2))) (at v 1) nil))
+
+;; Shift a symbolic bound by constant `k` (nil stays nil).
+(def- xav-sd-ub+ (ub k) -> any (if (null ub) nil (list (nth 0 ub) (nth 1 ub) (+ (nth 2 ub) k))))
+
+;; Integer `v` with a new interval (keeping its id when unchanged) and the given alignment and bound.
+(def- xav-sd-with (v lo hi (al i64) ub) -> any
+  (xav-sd-ivx lo hi (if (and (xav-sd-int-p v) (= lo (at v 1)) (= hi (at v 2))) (at v 3) nil) al ub))
+
+;; Build an abstract state.
+(def- xav-sd-mk-st (regs slots cc dflt (flags i64) stk) -> vec (vec regs slots cc dflt flags stk))
+;; Abstract value of register `k`.
+(def- xav-sd-get ((st vec) k) -> any (get-or (at st 0) k (at st 3)))
+;; Set register `k` without touching the compare record (refinement and naming).
+(def- xav-sd-set-raw ((st vec) k v) -> vec (vec (put (at st 0) k v) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5)))
+;; True when compare record `cc` reads register `k`.
+(def- xav-sd-cc-ref-p (cc k) -> bool
+  (and (vecp cc) (or (equal (at cc 0) k) (and (fx>= (vec-len cc) 3) (equal (at cc 1) 'reg) (equal (at cc 2) k)))))
+;; Instruction write of register `k`: kills a compare record that reads `k` (its flags no longer describe the register).
+(def- xav-sd-set ((st vec) k v) -> vec
+  (vec (put (at st 0) k v) (at st 1) (if (xav-sd-cc-ref-p (at st 2) k) nil (at st 2)) (at st 3) (at st 4) (at st 5)))
+;; Replace the frame-slot map.
+(def- xav-sd-slots ((st vec) (m map)) -> vec (vec (at st 0) m (at st 2) (at st 3) (at st 4) (at st 5)))
+;; Replace the compare record.
+(def- xav-sd-cc ((st vec) cc) -> vec (vec (at st 0) (at st 1) cc (at st 3) (at st 4) (at st 5)))
+;; Set flag bits `f`.
+(def- xav-sd-flag ((st vec) (f i64)) -> vec
+  (if (fx= (fxand (at st 4) f) f) st (vec (at st 0) (at st 1) (at st 2) (at st 3) (fxor (at st 4) (fxand f (fx- -1 (at st 4)))) (at st 5))))
+;; True when flag bit `f` is set.
+(def- xav-sd-flag-p ((st vec) (f i64)) -> bool (not (fx= (fxand (at st 4) f) 0)))
+;; Raise the highest incoming stack byte read to `e`.
+(def- xav-sd-stk ((st vec) e) -> vec (if (<= e (at st 5)) st (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) e)))
+
+;; Join two symbolic bounds (same sign and id keep the weaker constant).
+(def- xav-sd-join-ub (a b) -> any
+  (cond ((or (null a) (null b)) nil)
+        ((and (equal (nth 0 a) (nth 0 b)) (equal (nth 1 a) (nth 1 b))) (if (> (nth 2 a) (nth 2 b)) a b))
+        (t nil)))
+
+;; Join two abstract values (nil joined with a static value is tainted, with a frame address an unknown frame address).
+(def- xav-sd-join-v (a b) -> any
+  (let ((ka (xav-sd-kd a)) (kb (xav-sd-kd b)))
+    (cond
+      ((and (fx< ka 0) (fx< kb 0)) nil)
+      ((or (fx= ka 2) (fx= kb 2)) (xav-sd-taint))
+      ((and (fx= ka 4) (fx= kb 4)) (if (equal (at a 1) (at b 1)) a (xav-sd-fv nil)))
+      ((or (fx= ka 4) (fx= kb 4)) (if (or (fx= ka 1) (fx= kb 1)) (xav-sd-taint) (xav-sd-fv nil)))
+      ((or (fx< ka 0) (fx< kb 0)) (if (or (fx= ka 1) (fx= kb 1)) (xav-sd-taint) nil))
+      ((and (fx= ka 1) (fx= kb 1))
+       (if (equal (at (at a 1) 0) (at (at b 1) 0))
+         (vec 1 (at a 1) (if (< (at a 2) (at b 2)) (at a 2) (at b 2)) (if (> (at a 3) (at b 3)) (at a 3) (at b 3))
+              (xav-sd-almin (at a 4) (at b 4)) (xav-sd-join-ub (at a 5) (at b 5)))
+         (xav-sd-taint)))
+      ((or (fx= ka 1) (fx= kb 1)) (xav-sd-taint))
+      (t (vec 0 (if (< (at a 1) (at b 1)) (at a 1) (at b 1)) (if (> (at a 2) (at b 2)) (at a 2) (at b 2))
+              (if (equal (at a 3) (at b 3)) (at a 3) nil) (xav-sd-almin (at a 4) (at b 4)) (xav-sd-join-ub (at a 5) (at b 5))
+              (if (equal (at a 6) (at b 6)) (at a 6) nil))))))
+
+;; Smallest threshold in ascending list `th` that is `>= x`, else nil.
+(def- xav-sd-th-up-opt ((th list) x) -> any (cond ((null th) nil) ((>= (car th) x) (car th)) (t (xav-sd-th-up-opt (cdr th) x))))
+
+;; Largest threshold in ascending list `th` that is `<= x`, else `best`.
+(def- xav-sd-th-down-opt ((th list) x best) -> any (cond ((null th) best) ((<= (car th) x) (xav-sd-th-down-opt (cdr th) x (car th))) (t best)))
+
+;; Largest (last) element of ascending list `th`, or `best`.
+(def- xav-sd-th-last ((th list) best) -> any (if (null th) best (xav-sd-th-last (cdr th) (car th))))
+
+;; Pick upper widening threshold for `x` from priority list `pri` then fallback `fb` (or extreme finite threshold).
+(def- xav-sd-pick-up (pri fb x (ext bool)) -> any
+  (if ext
+    (let ((mp (xav-sd-th-last pri nil)))
+      (if (and (not (null mp)) (>= mp x)) mp
+        (let ((mf (xav-sd-th-last fb nil))) (if (and (not (null mf)) (>= mf x)) mf (xav-sd-max)))))
+    (let ((p (xav-sd-th-up-opt pri x)))
+      (if (not (null p)) p
+        (let ((f (xav-sd-th-up-opt fb x))) (if (not (null f)) f (xav-sd-max)))))))
+
+;; Pick lower widening threshold for `x` from priority list `pri` then fallback `fb` (or extreme finite threshold).
+(def- xav-sd-pick-down (pri fb x (ext bool)) -> any
+  (if ext
+    (let ((mp (if (pairp pri) (car pri) nil)))
+      (if (and (not (null mp)) (<= mp x)) mp
+        (let ((mf (if (pairp fb) (car fb) nil))) (if (and (not (null mf)) (<= mf x)) mf (xav-sd-min)))))
+    (let ((p (xav-sd-th-down-opt pri x nil)))
+      (if (not (null p)) p
+        (let ((f (xav-sd-th-down-opt fb x nil))) (if (not (null f)) f (xav-sd-min)))))))
+
+;; Widen `new` against `old`: a growing bound jumps to the next threshold in `pri` (or `fb`; nil jumps straight to
+;; the signed limit), so loop guards like `i < 4096` converge to `[0, 4095]` without stepping through unrelated
+;; compares; changed symbolic bounds are dropped.
+(def- xav-sd-widen-v (old new pri fb (ext bool)) -> any
+  (cond
+    ((and (xav-sd-int-p old) (xav-sd-int-p new))
+     (vec 0 (if (< (at new 1) (at old 1)) (xav-sd-pick-down pri fb (at new 1) ext) (at new 1))
+          (if (> (at new 2) (at old 2)) (xav-sd-pick-up pri fb (at new 2) ext) (at new 2)) (at new 3) (at new 4)
+          (if (equal (at old 5) (at new 5)) (at new 5) nil) (at new 6)))
+    ((and (xav-sd-ptr-p old) (xav-sd-ptr-p new))
+     (xav-sd-pvx (at new 1) (if (< (at new 2) (at old 2)) (xav-sd-pick-down pri fb (at new 2) ext) (at new 2))
+       (if (> (at new 3) (at old 3)) (xav-sd-pick-up pri fb (at new 3) ext) (at new 3)) (at new 4)
+       (if (equal (at old 5) (at new 5)) (at new 5) nil)))
+    (t new)))
+
+;; Merge ascending threshold list `th` with extra list `ex` (O(1) when `ex` is nil).
+(def- xav-sd-th-add ((th list) (ex list)) -> list
+  (if (null ex) th (xav-sd-sort-nums (xav-sd-rev-onto th ex))))
+
+;; Resolve `(cons pri fb)` threshold lists for key `k` (`reg-p` = register map) from `tw` = `#(pri-base pri-regs dpri fb-base fb-regs dfb)`.
+(def- xav-sd-key-ths ((tw vec) k (reg-p bool)) -> (pair list list)
+  (let* ((pr (at tw 1)) (fr (at tw 4))
+         (pri (if (and reg-p (has pr k)) (xav-sd-th-add (get pr k) (at tw 2)) (at tw 0)))
+         (fb (if (and reg-p (has fr k)) (xav-sd-th-add (get fr k) (at tw 5)) (at tw 3))))
+    (cons pri fb)))
+
+;; Union of two key lists as a set.
+(def- xav-sd-union-keys (ka kb (m map)) -> map
+  (cond ((not (null ka)) (xav-sd-union-keys (cdr ka) kb (put m (car ka) t)))
+        ((not (null kb)) (xav-sd-union-keys nil (cdr kb) (put m (car kb) t)))
+        (t m)))
+;; Join (or widen when `wd` is `(vec total tw kvis reg-p)`) every key of maps `a`/`b` under defaults `da`/`db`;
+;; integer ids that differ become the deterministic per-key join id `jid:k`. Returns `(cons map new-kvis)`.
+(def- xav-sd-join-map-w ((a map) (b map) da db wd (jid str)) -> (pair map any)
+  (let ((kvis0 (if (vecp wd) (at wd 2) nil)))
+    (map-fold (lambda ((acc pair) k _v) -> (pair map any)
+                (let* ((m (car acc)) (kv (cdr acc))
+                       (va (get-or a k da)) (vb (get-or b k db)) (jv (xav-sd-join-v va vb))
+                       (ch (and (vecp wd) (not (equal va jv))))
+                       (kc (if ch (get-or kv k 0) 0))
+                       (j (cond
+                            ((not ch) jv)
+                            ((or (fx>= (at wd 0) 128) (fx>= kc 10)) (xav-sd-widen-v va jv nil nil nil))
+                            ((fx>= kc 2)
+                             (let ((ths (xav-sd-key-ths (at wd 1) k (at wd 3))))
+                               (xav-sd-widen-v va jv (car ths) (cdr ths) (fx= kc 9))))
+                            (t jv)))
+                       (j1 (if (and (xav-sd-int-p j) (null (at j 3)) (xav-sd-int-p va) (xav-sd-int-p vb))
+                             (vec 0 (at j 1) (at j 2) (cat jid ":" (str k)) (at j 4) (at j 5) (at j 6)) j)))
+                  (cons (if (null j1) m (put m k j1)) (if ch (put kv k (fx+ kc 1)) kv))))
+              (cons (map) kvis0) (xav-sd-union-keys (map-keys a) (map-keys b) (map)))))
+
+;; Join state `b` into `a` (a nil `a` is bottom) with per-key widening `wd` = nil or `(vec total tw rvis svis)`.
+;; Returns `(vec new-st new-rvis new-svis)`.
+(def- xav-sd-join-st-w (a (b vec) wd (jid str)) -> vec
+  (if (null a)
+    (vec b (if (vecp wd) (at wd 2) nil) (if (vecp wd) (at wd 3) nil))
+    (let* ((dflt (if (or (not (null (at a 3))) (not (null (at b 3)))) (xav-sd-taint) nil))
+           (rm (xav-sd-join-map-w (at a 0) (at b 0) (at a 3) (at b 3) (if (vecp wd) (vec (at wd 0) (at wd 1) (at wd 2) t) nil) jid))
+           (sm (xav-sd-join-map-w (at a 1) (at b 1) (at a 3) (at b 3) (if (vecp wd) (vec (at wd 0) (at wd 1) (at wd 3) nil) nil) (cat jid "s"))))
+      (vec (vec (car rm) (car sm) (if (equal (at a 2) (at b 2)) (at a 2) nil)
+                dflt (fxor (at a 4) (fxand (at b 4) (fx- -1 (at a 4)))) (if (> (at a 5) (at b 5)) (at a 5) (at b 5)))
+           (cdr rm) (cdr sm)))))
+
+;; Join state `b` into `a` without widening (a nil `a` is bottom).
+(def- xav-sd-join-st (a (b vec) wd (jid str)) -> vec (at (xav-sd-join-st-w a b wd jid) 0))
+
+;; Structural map equality (unmapped keys compare as the default).
+(def- xav-sd-map-eq ((a map) (b map) da db) -> bool
+  (and (map-fold (lambda ((ok bool) k v) -> bool (and ok (equal v (get-or b k db)))) t a)
+       (map-fold (lambda ((ok bool) k v) -> bool (and ok (equal v (get-or a k da)))) t b)))
+;; True when state `a` (nil is bottom) equals state `b`.
+(def- xav-sd-st-eq (a (b vec)) -> bool
+  (and (not (null a)) (equal (at a 3) (at b 3)) (equal (at a 2) (at b 2)) (fx= (at a 4) (at b 4)) (= (at a 5) (at b 5))
+       (xav-sd-map-eq (at a 0) (at b 0) (at a 3) (at b 3)) (xav-sd-map-eq (at a 1) (at b 1) (at a 3) (at b 3))))
+
+;; Give an untracked register or an unnamed non-constant integer a fresh deterministic value id (so copies, stack
+;; spills, and compares refine all exact aliases together).
+(def- xav-sd-name ((st vec) r (id str)) -> vec
+  (if (not (fixnump r))
+    st
+    (let ((v (xav-sd-get st r)))
+      (cond
+        ((null v) (xav-sd-set-raw st r (vec 0 (xav-sd-min) (xav-sd-max) id 1 nil nil)))
+        ((and (xav-sd-int-p v) (null (at v 3)) (< (at v 1) (at v 2)))
+         (xav-sd-set-raw st r (vec 0 (at v 1) (at v 2) id (at v 4) (at v 5) (at v 6))))
+        (t st)))))
+
+;;; ---- Arithmetic ----
+
+;; Combine the symbolic bounds of a sum `a + b` whose interval is `[lo, hi]`: opposite bounds on one id cancel into a
+;; constant upper bound; otherwise one bound plus the other operand's maximum survives. Returns `(cons hi ub)`.
+(def- xav-sd-sum-ub (a b hi) -> (pair any any)
+  (let ((ua (xav-sd-ub a)) (ub (xav-sd-ub b)))
+    (cond
+      ((and (not (null ua)) (not (null ub)) (equal (nth 1 ua) (nth 1 ub)) (= (+ (nth 0 ua) (nth 0 ub)) 0))
+       (let ((c (+ (nth 2 ua) (nth 2 ub)))) (cons (if (< c hi) c hi) nil)))
+      ((and (not (null ua)) (= (nth 0 ua) -1) (xav-sd-id-p b) (equal (nth 1 ua) (at b 3)))
+       (cons (if (< (nth 2 ua) hi) (nth 2 ua) hi) nil))
+      ((and (not (null ub)) (= (nth 0 ub) -1) (xav-sd-id-p a) (equal (nth 1 ub) (at a 3)))
+       (cons (if (< (nth 2 ub) hi) (nth 2 ub) hi) nil))
+      ((not (null ua)) (cons hi (xav-sd-ub+ ua (xav-sd-hi-of b))))
+      ((not (null ub)) (cons hi (xav-sd-ub+ ub (xav-sd-hi-of a))))
+      ((and (xav-sd-id-p b) (fx>= (xav-sd-kd a) 0)) (cons hi (list 1 (at b 3) (xav-sd-hi-of a))))
+      ((and (xav-sd-id-p a) (fx>= (xav-sd-kd b) 0)) (cons hi (list 1 (at a 3) (xav-sd-hi-of b))))
+      (t (cons hi nil)))))
+;; True when `v` is an integer carrying a value id.
+(def- xav-sd-id-p (v) -> bool (and (xav-sd-int-p v) (not (null (at v 3)))))
+;; Upper bound of an integer or static pointer offset.
+(def- xav-sd-hi-of (v) -> any (if (xav-sd-ptr-p v) (at v 3) (xav-sd-hi v)))
+
+;; True when modular offset `k` satisfies `|k| < 2^63` (so `y + k` wraps at most once in 64-bit signed arithmetic).
+(def- xav-sd-modk-ok-p (k) -> bool (and (> k (xav-sd-min)) (<= k (xav-sd-max))))
+
+;; Add constant `k` to a value.
+(def- xav-sd-addk (v k) -> any
+  (case (xav-sd-kd v)
+    (1 (xav-sd-pvx (at v 1) (+ (at v 2) k) (+ (at v 3) k) (xav-sd-almin (at v 4) (xav-sd-lowbit k)) (xav-sd-ub+ (xav-sd-ub v) k)))
+    (0 (let* ((r (xav-sd-ivx (+ (at v 1) k) (+ (at v 2) k) nil (xav-sd-almin (at v 4) (xav-sd-lowbit k))
+                   (if (null (xav-sd-ub v)) (if (null (at v 3)) nil (list 1 (at v 3) k)) (xav-sd-ub+ (xav-sd-ub v) k))))
+              (mid (if (null (at v 3)) (if (null (at v 6)) nil (car (at v 6))) (at v 3)))
+              (mk (if (null (at v 3)) (if (null (at v 6)) 0 (+ (cdr (at v 6)) k)) k))
+              (nmf (if (and (not (null mid)) (xav-sd-modk-ok-p mk)) (cons mid mk) nil)))
+         (cond
+           ((and (or (null r) (not (= (at r 1) (+ (at v 1) k)))) (or (not (null (at v 3))) (not (null (at v 6)))))
+            (vec 0 (xav-sd-min) (xav-sd-max) nil (xav-sd-almin (at v 4) (xav-sd-lowbit k)) nil nmf))
+           ((and (not (null r)) (not (null (at v 6))))
+            (let* ((mk2 (+ (cdr (at v 6)) k)) (mf2 (if (xav-sd-modk-ok-p mk2) (cons (car (at v 6)) mk2) nil)))
+              (vec 0 (at r 1) (at r 2) nil (at r 4) (at r 5) mf2)))
+           ((and (not (null r)) (not (null nmf)))
+            (vec 0 (at r 1) (at r 2) nil (at r 4) (at r 5) nmf))
+           (t r))))
+    (4 (if (null (at v 1)) v (xav-sd-fv (+ (at v 1) k))))
+    (else v)))
+
+;; Sum of two values (static + integer stays a static pointer, frame + constant a frame address; mixing kinds taints).
+(def- xav-sd-add (a b) -> any
+  (let ((ka (xav-sd-kd a)) (kb (xav-sd-kd b)))
+    (cond
+      ((or (fx= ka 2) (fx= kb 2) (and (fx= ka 1) (fx= kb 1)) (and (fx= ka 1) (fx= kb 4)) (and (fx= ka 4) (fx= kb 1))) (xav-sd-taint))
+      ((fx= ka 4) (if (xav-sd-const b) (xav-sd-addk a (xav-sd-const b)) (xav-sd-fv nil)))
+      ((fx= kb 4) (xav-sd-add b a))
+      ((fx= ka 1)
+       (let* ((lo (+ (at a 2) (xav-sd-lo b))) (hi0 (+ (at a 3) (xav-sd-hi b))) (su (xav-sd-sum-ub a b hi0)))
+         (xav-sd-pvx (at a 1) lo (car su) (xav-sd-almin (at a 4) (xav-sd-al b)) (cdr su))))
+      ((fx= kb 1) (xav-sd-add b a))
+      ((or (fx< ka 0) (fx< kb 0)) nil)
+      (t (let* ((lo (+ (at a 1) (at b 1))) (hi0 (+ (at a 2) (at b 2))) (su (xav-sd-sum-ub a b hi0)))
+           (xav-sd-ivx lo (car su) nil (xav-sd-almin (at a 4) (at b 4)) (cdr su)))))))
+
+;; Difference `a - b` (static minus integer stays a static pointer, constant minus a named value gets an exact bound).
+(def- xav-sd-sub (a b) -> any
+  (let ((ka (xav-sd-kd a)) (kb (xav-sd-kd b)))
+    (cond
+      ((or (fx= kb 1) (fx= kb 2) (fx= ka 2)) (xav-sd-taint))
+      ((fx= kb 4) (if (fx= ka 4) nil (xav-sd-taint)))
+      ((fx= ka 4) (if (xav-sd-const b) (xav-sd-addk a (- 0 (xav-sd-const b))) (xav-sd-fv nil)))
+      ((fx= ka 1)
+       (xav-sd-pvx (at a 1) (- (at a 2) (xav-sd-hi b)) (- (at a 3) (xav-sd-lo b)) (xav-sd-almin (at a 4) (xav-sd-al b))
+         (xav-sd-ub+ (xav-sd-ub a) (- 0 (xav-sd-lo b)))))
+      ((or (fx< ka 0) (fx< kb 0)) nil)
+      (t (xav-sd-ivx (- (at a 1) (at b 2)) (- (at a 2) (at b 1)) nil (xav-sd-almin (at a 4) (at b 4))
+           (cond ((and (xav-sd-const a) (xav-sd-id-p b)) (list -1 (at b 3) (xav-sd-const a)))
+                 ((not (null (xav-sd-ub a))) (xav-sd-ub+ (xav-sd-ub a) (- 0 (at b 1))))
+                 (t nil)))))))
+
+;; Taint a value when it is static-derived, keep a frame address frame-derived, else untracked (unmodeled operation).
+(def- xav-sd-taint-if (v) -> any (case (xav-sd-kd v) ((1 2) (xav-sd-taint)) (4 (xav-sd-fv nil)) (else nil)))
+
+;; Unmodeled binary operation of two values.
+(def- xav-sd-opaque2 (a b) -> any (xav-sd-join-v (xav-sd-taint-if a) (xav-sd-taint-if b)))
+
+;; Product of two values (non-negative bounded intervals keep their range; alignments multiply).
+(def- xav-sd-mul (a b) -> any
+  (cond
+    ((or (xav-sd-tp-p a) (xav-sd-tp-p b)) (xav-sd-opaque2 a b))
+    ((and (xav-sd-int-p a) (xav-sd-int-p b) (>= (at a 1) 0) (>= (at b 1) 0))
+     (xav-sd-ivx (* (at a 1) (at b 1)) (* (at a 2) (at b 2)) nil (xav-sd-almul (xav-sd-al a) (xav-sd-al b))
+       (cond ((xav-sd-const b) (xav-sd-ub* a (xav-sd-const b))) ((xav-sd-const a) (xav-sd-ub* b (xav-sd-const a))) (t nil))))
+    (t (xav-sd-ivx (xav-sd-min) (xav-sd-max) nil (xav-sd-almul (xav-sd-al a) (xav-sd-al b)) nil))))
+
+;; `v << k` (non-negative intervals keep their range; the alignment gains `2^k` even when the value wraps).
+(def- xav-sd-shl (v (k i64)) -> any
+  (cond
+    ((xav-sd-tp-p v) (xav-sd-taint-if v))
+    ((not (and (fx>= k 0) (fx<= k 63))) nil)
+    ((and (xav-sd-int-p v) (>= (at v 1) 0))
+     (xav-sd-ivx (* (at v 1) (xav-sd-pow2 k)) (* (at v 2) (xav-sd-pow2 k)) nil (xav-sd-almul (at v 4) (xav-sd-pow2 k)) (xav-sd-ub* v (xav-sd-pow2 k))))
+    (t (xav-sd-ivx (xav-sd-min) (xav-sd-max) nil (xav-sd-almul (xav-sd-al v) (xav-sd-pow2 k)) nil))))
+;; Symbolic bound of `v * k` for a positive constant `k`: `k * val(id)` for a named value, or the scaled bound.
+(def- xav-sd-ub* (v k) -> any
+  (cond ((not (and (xav-sd-int-p v) (> k 0))) nil)
+        ((not (null (at v 3))) (list k (at v 3) 0))
+        ((not (null (xav-sd-ub v))) (list (* k (nth 0 (xav-sd-ub v))) (nth 1 (xav-sd-ub v)) (* k (nth 2 (xav-sd-ub v)))))
+        (t nil)))
+
+;; Logical `v >> k` for a non-negative interval, or `[0, 2^(64-k) - 1]` otherwise.
+(def- xav-sd-shr (v (k i64)) -> any
+  (cond
+    ((xav-sd-tp-p v) (xav-sd-taint-if v))
+    ((not (and (fx>= k 1) (fx<= k 63))) nil)
+    ((and (xav-sd-int-p v) (>= (at v 1) 0)) (xav-sd-iv (/ (at v 1) (xav-sd-pow2 k)) (/ (at v 2) (xav-sd-pow2 k)) nil))
+    (t (xav-sd-iv 0 (- (xav-sd-pow2 (fx- 64 k)) 1) nil))))
+
+;; Bitwise `v & mask` for a constant mask: a non-negative mask bounds the result to `[0, mask]`; any mask keeps the
+;; operand's alignment and gains the mask's own (clearing low bits aligns).
+(def- xav-sd-and (v mask) -> any
+  (cond
+    ((xav-sd-tp-p v) (xav-sd-taint-if v))
+    ((not (integerp mask)) nil)
+    (t (let ((al (xav-sd-almx (xav-sd-al v) (xav-sd-lowbit mask))))
+         (cond
+           ((>= mask 0) (xav-sd-ivx 0 (if (and (xav-sd-int-p v) (>= (at v 1) 0) (< (at v 2) mask)) (at v 2) mask) nil al nil))
+           ((and (xav-sd-int-p v) (>= (at v 1) 0)) (xav-sd-ivx 0 (at v 2) nil al nil))
+           (t (xav-sd-ivx (xav-sd-min) (xav-sd-max) nil al nil)))))))
+
+;; Smallest bitmask `2^k - 1 >= m` for non-negative `m` (capped at the signed 64-bit maximum).
+(def- xav-sd-mask-ceil (m) -> any
+  (cond ((<= m 0) 0) ((>= m (xav-sd-max)) (xav-sd-max)) (t (xav-sd-mask-ceil-loop m 1))))
+;; Double `p` until `p > m`, then return `p - 1`.
+(def- xav-sd-mask-ceil-loop (m p) -> any
+  (if (> p m) (- p 1) (xav-sd-mask-ceil-loop m (* p 2))))
+
+;; Bitwise `a | b` or `a ^ b` on non-pointer integers: non-negative intervals stay in `[0, bitmask_ceil(hi_a | hi_b)]`.
+(def- xav-sd-bitop-or-xor (a b) -> any
+  (cond
+    ((or (xav-sd-tp-p a) (xav-sd-tp-p b)) (xav-sd-opaque2 a b))
+    ((and (xav-sd-int-p a) (xav-sd-int-p b) (>= (at a 1) 0) (>= (at b 1) 0))
+     (let ((mx (if (> (at a 2) (at b 2)) (at a 2) (at b 2))))
+       (xav-sd-ivx 0 (xav-sd-mask-ceil mx) nil (xav-sd-almin (xav-sd-al a) (xav-sd-al b)) nil)))
+    (t nil)))
+
+;; Bitwise `a & b` on two registers: exact when either is constant, else `[0, min(hi_a, hi_b)]` for non-negative ints.
+(def- xav-sd-and-rr (a b) -> any
+  (cond
+    ((or (xav-sd-tp-p a) (xav-sd-tp-p b)) (xav-sd-opaque2 a b))
+    ((not (null (xav-sd-const b))) (xav-sd-and a (xav-sd-const b)))
+    ((not (null (xav-sd-const a))) (xav-sd-and b (xav-sd-const a)))
+    ((and (xav-sd-int-p a) (xav-sd-int-p b) (>= (at a 1) 0) (>= (at b 1) 0))
+     (xav-sd-ivx 0 (if (< (at a 2) (at b 2)) (at a 2) (at b 2)) nil (xav-sd-almx (xav-sd-al a) (xav-sd-al b)) nil))
+    (t nil)))
+
+;; Zero-extended unsigned range `[0, 2^bits - 1]` (exact for in-range values; pointers lose their provenance).
+(def- xav-sd-zext (v (bits i64)) -> any
+  (cond
+    ((xav-sd-tp-p v) (xav-sd-taint-if v))
+    ((and (xav-sd-int-p v) (>= (at v 1) 0) (< (at v 2) (xav-sd-pow2 bits))) v)
+    (t (xav-sd-ivx 0 (- (xav-sd-pow2 bits) 1) nil (xav-sd-almin (xav-sd-al v) (xav-sd-pow2 bits)) nil))))
+
+;;; ---- Branch refinement ----
+
+;; Refine interval `v` under condition code `cc` (x86 spelling) against constant `k`; returns the refined value or the
+;; symbol `dead` when the edge is infeasible. Static values and frame addresses are never refined.
+(def- xav-sd-refine-v (v (cc str) k) -> any
+  (if (xav-sd-tp-p v)
+    v
+    (let* ((lo (xav-sd-lo v)) (hi (xav-sd-hi v))
+           (nr (cond
+                 ((equal cc "e") (cons (if (> k lo) k lo) (if (< k hi) k hi)))
+                 ((or (equal cc "l") (and (equal cc "s") (= k 0))) (cons lo (if (< (- k 1) hi) (- k 1) hi)))
+                 ((equal cc "le") (cons lo (if (< k hi) k hi)))
+                 ((equal cc "g") (cons (if (> (+ k 1) lo) (+ k 1) lo) hi))
+                 ((or (equal cc "ge") (and (equal cc "ns") (= k 0))) (cons (if (> k lo) k lo) hi))
+                 ((and (equal cc "b") (>= k 0)) (cons (if (> lo 0) lo 0) (if (< (- k 1) hi) (- k 1) hi)))
+                 ((and (equal cc "be") (>= k 0)) (cons (if (> lo 0) lo 0) (if (< k hi) k hi)))
+                 ((and (equal cc "ae") (>= k 0) (>= lo 0)) (cons (if (> k lo) k lo) hi))
+                 ((and (equal cc "a") (>= k 0) (>= lo 0)) (cons (if (> (+ k 1) lo) (+ k 1) lo) hi))
+                 ((and (equal cc "ne") (= lo k)) (cons (+ lo 1) hi))
+                 ((and (equal cc "ne") (= hi k)) (cons lo (- hi 1)))
+                 (t (cons lo hi)))))
+      (cond
+        ((> (car nr) (cdr nr)) 'dead)
+        ((and (= (car nr) lo) (= (cdr nr) hi)) v)
+        (t (vec 0 (car nr) (cdr nr) (xav-sd-id v) (xav-sd-al v) (xav-sd-ub v) (xav-sd-modf v)))))))
+
+;; Negated x86 condition code (unknown codes map to "").
+(def- xav-sd-neg-cc ((cc str)) -> str
+  (cond ((equal cc "e") "ne") ((equal cc "ne") "e") ((equal cc "l") "ge") ((equal cc "ge") "l") ((equal cc "le") "g")
+        ((equal cc "g") "le") ((equal cc "b") "ae") ((equal cc "ae") "b") ((equal cc "be") "a") ((equal cc "a") "be")
+        ((equal cc "s") "ns") ((equal cc "ns") "s") (t "")))
+
+;; Canonical x86 spelling of an x86 or AArch64 condition code (`mi`/`pl` are the sign tests `s`/`ns`).
+(def- xav-sd-canon-cc ((cc any)) -> str
+  (let ((s (if (stringp cc) cc (str cc))))
+    (cond ((or (equal s "eq") (equal s "z")) "e") ((equal s "nz") "ne") ((equal s "lt") "l") ((equal s "gt") "g")
+          ((or (equal s "cs") (equal s "hs") (equal s "nc") (equal s "nb")) "ae") ((or (equal s "cc") (equal s "lo") (equal s "c") (equal s "nae")) "b")
+          ((equal s "hi") "a") ((equal s "ls") "be") ((equal s "nbe") "a") ((equal s "na") "be") ((equal s "nl") "ge") ((equal s "ng") "le")
+          ((equal s "mi") "s") ((equal s "pl") "ns") ((equal s "nge") "l") ((equal s "nle") "g")
+          (t s))))
+
+;; Carry back refined interval `nv` with modular form `(bid . k)` to registers/slots holding `bid` when `x + k` cannot
+;; wrap (signed or, when `nv >= 0`, unsigned).
+(def- xav-sd-carry-mf ((st vec) nv) -> vec
+  (let ((mf (xav-sd-modf nv)))
+    (if (or (null mf) (not (xav-sd-int-p nv)))
+      st
+      (let* ((bid (car mf)) (k (cdr mf)) (nlo (at nv 1)) (nhi (at nv 2))
+             (f (lambda ((m map) key x) -> map
+                  (if (not (and (xav-sd-int-p x) (equal (at x 3) bid)))
+                    m
+                    (let ((xlo (at x 1)) (xhi (at x 2)))
+                      (if (or (and (>= (+ xlo k) (xav-sd-min)) (<= (+ xhi k) (xav-sd-max)))
+                              (and (>= nlo 0) (>= (+ xlo k) 0) (<= (+ xhi k) 18446744073709551615)))
+                        (let ((l1 (if (> (- nlo k) xlo) (- nlo k) xlo)) (h1 (if (< (- nhi k) xhi) (- nhi k) xhi)))
+                          (if (and (<= l1 h1) (or (> l1 xlo) (< h1 xhi)))
+                            (put m key (vec 0 l1 h1 bid (at x 4) (at x 5) (at x 6))) m))
+                        m))))))
+        (vec (map-fold f (at st 0) (at st 0)) (map-fold f (at st 1) (at st 1)) (at st 2) (at st 3) (at st 4) (at st 5))))))
+
+;; Replace every register and slot holding value id `id` by `nv` (or register `r` alone when `id` is nil), then tighten
+;; every value whose symbolic bound `(s id c)` names that id (`v <= s * val(id) + c`, e.g. a hoisted `i * 8`).
+(def- xav-sd-put-id ((st vec) r id nv) -> vec
+  (if (null id)
+    (xav-sd-set-raw st r nv)
+    (let* ((f (lambda ((m map) key x) -> map
+                (cond ((and (xav-sd-int-p x) (equal (at x 3) id)) (put m key nv))
+                      ((and (not (null (xav-sd-ub x))) (equal (nth 1 (xav-sd-ub x)) id)) (put m key (xav-sd-ub-tighten x nv)))
+                      (t m)))))
+      (vec (map-fold f (at st 0) (at st 0)) (map-fold f (at st 1) (at st 1)) (at st 2) (at st 3) (at st 4) (at st 5)))))
+;; Upper bound of integer or static pointer offset `x` implied by its symbolic bound and the refined interval of `nv`.
+(def- xav-sd-ub-tighten (x nv) -> any
+  (let* ((ub (xav-sd-ub x)) (sc (nth 0 ub)) (b (+ (* sc (if (> sc 0) (xav-sd-hi nv) (xav-sd-lo nv))) (nth 2 ub)))
+         (hix (if (xav-sd-ptr-p x) (at x 3) (at x 2))) (lox (if (xav-sd-ptr-p x) (at x 2) (at x 1))))
+    (cond ((or (>= b hix) (< b lox)) x)
+          ((xav-sd-ptr-p x) (vec 1 (at x 1) (at x 2) b (at x 4) (at x 5)))
+          (t (vec 0 (at x 1) b (at x 3) (at x 4) (at x 5) (at x 6))))))
+
+;; Refine register `r` (and every copy of its value) by condition `cc` against constant `k`; nil when infeasible.
+(def- xav-sd-refine ((st vec) r (cc str) k) -> any
+  (let* ((v (xav-sd-get st r)) (nv (xav-sd-refine-v v cc k)))
+    (cond ((eq nv 'dead) nil) ((equal nv v) st) (t (xav-sd-carry-mf (xav-sd-put-id st r (xav-sd-id v) nv) nv)))))
+
+;; Apply interval `[lo, hi]` (intersected), alignment `al` (maximized), and symbolic bound `ub` (met with the old one)
+;; to the value of register `r` and its copies, keeping any modular form; nil when the interval empties.
+(def- xav-sd-tighten ((st vec) r lo hi (al i64) ub) -> any
+  (let ((v (xav-sd-get st r)))
+    (if (xav-sd-tp-p v)
+      st
+      (let* ((l1 (if (> lo (xav-sd-lo v)) lo (xav-sd-lo v))) (h1 (if (< hi (xav-sd-hi v)) hi (xav-sd-hi v)))
+             (a1 (xav-sd-almx al (xav-sd-al v)))
+             (u0 (xav-sd-ub v))
+             (u1 (xav-sd-meet-ub u0 ub)))
+        (cond
+          ((> l1 h1) nil)
+          ((and (= l1 (xav-sd-lo v)) (= h1 (xav-sd-hi v)) (fx= a1 (xav-sd-al v)) (equal u1 u0)) st)
+          (t (xav-sd-put-id st r (xav-sd-id v) (vec 0 l1 h1 (xav-sd-id v) a1 u1 (xav-sd-modf v)))))))))
+
+;; Meet of an existing symbolic bound `old` with a newly derived one `new`: the same coefficient and id keep the tighter
+;; constant; otherwise the new bound wins (nil keeps the old one).
+(def- xav-sd-meet-ub (old new) -> any
+  (cond ((null new) old) ((null old) new)
+        ((and (equal (nth 0 old) (nth 0 new)) (equal (nth 1 old) (nth 1 new))) (if (< (nth 2 new) (nth 2 old)) new old))
+        (t new)))
+
+;; Symbolic form of register value `v` shifted by `adj`: its own bound when it has one, else its value id.
+(def- xav-sd-form (v adj) -> any
+  (cond ((not (null (xav-sd-ub v))) (xav-sd-ub+ (xav-sd-ub v) adj))
+        ((xav-sd-id-p v) (list 1 (at v 3) adj))
+        (t nil)))
+
+;; Refine `a <= b + adj` (signed): `a` gets b's upper bound and form, `b` gets a's lower bound.
+(def- xav-sd-rel-le ((st vec) ra rb adj) -> any
+  (let* ((a (xav-sd-get st ra)) (b (xav-sd-get st rb))
+         (s1 (xav-sd-tighten st ra (xav-sd-min) (+ (xav-sd-hi b) adj) 1 (xav-sd-form b adj))))
+    (if (null s1) nil (xav-sd-tighten s1 rb (- (xav-sd-lo a) adj) (xav-sd-max) 1 nil))))
+
+;; Refine unsigned `a <=u b + adj` (`adj` 0 or -1): when `b` is provably non-negative as a signed value, `a` lies in
+;; `[0, b + adj]` (an empty range makes the edge infeasible).
+(def- xav-sd-rel-ule ((st vec) ra rb adj) -> any
+  (let ((b (xav-sd-get st rb)))
+    (if (and (not (xav-sd-tp-p b)) (>= (xav-sd-lo b) 0))
+      (let ((s1 (xav-sd-rel-le st ra rb adj))) (if (null s1) nil (xav-sd-tighten s1 ra 0 (xav-sd-max) 1 nil)))
+      st)))
+
+;; Refine both operands of register compare `a cc b` (x86 spelling) on one edge; nil when infeasible. A modular form
+;; `a = b + k (mod 2^64)` is first resolved: `a < b` (`k < 0`) or `a > b` (`k > 0`) proves the addition did not wrap.
+(def- xav-sd-rel ((st vec) ra rb (cc str)) -> any (xav-sd-rel1 (xav-sd-mod-resolve (xav-sd-mod-resolve st ra rb cc) rb ra (xav-sd-swap-cc cc)) ra rb cc))
+;; Mirror condition code for swapped operands.
+(def- xav-sd-swap-cc ((cc str)) -> str
+  (cond ((equal cc "l") "g") ((equal cc "g") "l") ((equal cc "le") "ge") ((equal cc "ge") "le") (t cc)))
+;; When `x` holds the modular form `val(id(y)) + k` (`|k| < 2^63`) and the signed edge `x cc y` excludes a wrap, `x` becomes exact.
+(def- xav-sd-mod-resolve ((st vec) rx ry (cc str)) -> vec
+  (let* ((x (xav-sd-get st rx)) (y (xav-sd-get st ry)) (mf (xav-sd-modf x)))
+    (if (not (and (not (null mf)) (xav-sd-id-p y) (equal (car mf) (at y 3)) (xav-sd-modk-ok-p (cdr mf))
+                  (or (and (< (cdr mf) 0) (or (equal cc "l") (equal cc "le"))) (and (> (cdr mf) 0) (or (equal cc "g") (equal cc "ge"))))))
+      st
+      (let* ((k (cdr mf)) (lo (+ (at y 1) k)) (hi (+ (at y 2) k))
+             (lo1 (if (< lo (xav-sd-min)) (xav-sd-min) lo))
+             (hi1 (if (> hi (xav-sd-max)) (xav-sd-max) hi)))
+        (if (> lo1 hi1)
+          st
+          (xav-sd-put-id st rx (xav-sd-id x) (vec 0 lo1 hi1 (xav-sd-id x) (at x 4) (xav-sd-meet-ub (xav-sd-ub x) (list 1 (at y 3) k)) mf)))))))
+;; Relational refinement proper (see xav-sd-rel).
+(def- xav-sd-rel1 (st0 ra rb (cc str)) -> any
+  (if (null st0) nil (xav-sd-rel2 st0 ra rb cc)))
+;; Relational refinement of a state.
+(def- xav-sd-rel2 ((st vec) ra rb (cc str)) -> any
+  (let ((a (xav-sd-get st ra)) (b (xav-sd-get st rb)))
+    (cond
+      ((or (xav-sd-tp-p a) (xav-sd-tp-p b)) st)
+      ((equal cc "e")
+       (let ((s1 (xav-sd-tighten st ra (xav-sd-lo b) (xav-sd-hi b) (xav-sd-al b) nil)))
+         (if (null s1) nil (xav-sd-tighten s1 rb (xav-sd-lo a) (xav-sd-hi a) (xav-sd-al a) nil))))
+      ((equal cc "l") (xav-sd-rel-le st ra rb -1))
+      ((equal cc "le") (xav-sd-rel-le st ra rb 0))
+      ((equal cc "g") (xav-sd-rel-le st rb ra -1))
+      ((equal cc "ge") (xav-sd-rel-le st rb ra 0))
+      ((equal cc "b") (xav-sd-rel-ule st ra rb -1))
+      ((equal cc "be") (xav-sd-rel-ule st ra rb 0))
+      ((equal cc "a") (xav-sd-rel-ule st rb ra -1))
+      ((equal cc "ae") (xav-sd-rel-ule st rb ra 0))
+      ((and (or (equal cc "s") (equal cc "ns")) (xav-sd-no-ovf-p a b)) (xav-sd-rel2 st ra rb (if (equal cc "s") "l" "ge")))
+      (t st))))
+
+;; True when `a - b` cannot overflow the signed range (so the sign flag is the signed comparison).
+(def- xav-sd-no-ovf-p (a b) -> bool
+  (and (>= (- (xav-sd-lo a) (xav-sd-hi b)) (xav-sd-min)) (<= (- (xav-sd-hi a) (xav-sd-lo b)) (xav-sd-max))))
+
+;; Refine the taken (`taken-p`) or fall-through edge of a conditional branch on condition `cc0` using the compare record
+;; of state `st`: `#(r k)` (cmp r, imm), `#(r reg r2)`, `#(r test)` (test r, r), `#(r tst k)` (test r, imm),
+;; `#(r sign)` (`sub r, imm`: SF-only sign test), or `#(r subk k)` (`subs r, r, k`: flags compare the pre-subtraction
+;; value with `k`); nil when the edge is infeasible.
+(def- xav-sd-edge ((st vec) (cc0 any) (taken-p bool)) -> any
+  (let* ((rec (at st 2)) (c1 (xav-sd-canon-cc cc0)) (cc (if taken-p c1 (xav-sd-neg-cc c1))))
+    (cond
+      ((or (null rec) (equal cc "")) st)
+      ((equal (at rec 1) 'test) (xav-sd-edge-test st (at rec 0) cc))
+      ((equal (at rec 1) 'sign)
+       (cond ((equal cc "s") (xav-sd-refine st (at rec 0) "l" 0))
+             ((equal cc "ns") (xav-sd-refine st (at rec 0) "ge" 0))
+             (t st)))
+      ((equal (at rec 1) 'reg) (xav-sd-rel st (at rec 0) (at rec 2) cc))
+      ((equal (at rec 1) 'tst)
+       (if (and (equal cc "e") (> (at rec 2) 0) (= (xav-sd-lowbit (+ (at rec 2) 1)) (+ (at rec 2) 1)))
+         (xav-sd-tst-align st (at rec 0) (+ (at rec 2) 1))
+         st))
+      ((equal (at rec 1) 'subk) (xav-sd-edge-subk st (at rec 0) (at rec 2) cc))
+      (t (xav-sd-refine st (at rec 0) cc (at rec 1))))))
+
+;; `test r, 2^m - 1` taken as zero: `r` (and its copies) is `2^m`-aligned; when `r` is the OR of a static base aligned at
+;; least that much with an integer (`#(2 id al)`), the integer's value id gains the alignment instead.
+(def- xav-sd-tst-align ((st vec) r (a i64)) -> vec
+  (let ((v (xav-sd-get st r)))
+    (cond
+      ((and (fx= (xav-sd-kd v) 2) (fx>= (vec-len v) 3) (fx>= (at v 2) a)) (xav-sd-align-id st (at v 1) a))
+      (t (let ((s1 (xav-sd-tighten st r (xav-sd-min) (xav-sd-max) a nil))) (if (null s1) st s1))))))
+;; Raise the alignment of every register and slot holding value id `id` to at least `a`.
+(def- xav-sd-align-id ((st vec) id (a i64)) -> vec
+  (let ((f (lambda ((m map) key x) -> map
+             (if (and (xav-sd-int-p x) (equal (at x 3) id) (fx< (at x 4) a)) (put m key (vec 0 (at x 1) (at x 2) id a (at x 5) (at x 6))) m))))
+    (vec (map-fold f (at st 0) (at st 0)) (map-fold f (at st 1) (at st 1)) (at st 2) (at st 3) (at st 4) (at st 5))))
+
+;; Bitwise OR of a static pointer `p` with an integer whose value id is `id`: a static-derived value (never
+;; dereferenceable) whose low bits equal the integer's below the pointer's provable address alignment, or plain taint.
+(def- xav-sd-or-link (p id) -> any
+  (let ((a (if (xav-sd-ptr-p p) (xav-sd-almin (at p 4) (at (at p 1) 3)) 1)))
+    (if (and (fx> a 1) (not (null id))) (vec 2 id a) (xav-sd-taint))))
+
+;; `test r, r` edges: zero and sign tests of `r` (OF is cleared, so `l`/`ge`/`le`/`g` are sign tests too).
+(def- xav-sd-edge-test ((st vec) r (cc str)) -> any
+  (cond ((or (equal cc "e") (equal cc "ne") (equal cc "le") (equal cc "g")) (xav-sd-refine st r cc 0))
+        ((or (equal cc "s") (equal cc "l")) (xav-sd-refine st r "l" 0))
+        ((or (equal cc "ns") (equal cc "ge")) (xav-sd-refine st r "ge" 0))
+        (t st)))
+
+;; `subs r, r, k` edges: refine the pre-subtraction value `r + k` (exact when `r`'s interval is) and map it back.
+(def- xav-sd-edge-subk ((st vec) r k (cc str)) -> any
+  (let ((v (xav-sd-get st r)))
+    (if (not (xav-sd-int-p v))
+      st
+      (let ((ov (xav-sd-refine-v (vec 0 (+ (at v 1) k) (+ (at v 2) k) nil 1 nil nil) cc k)))
+        (cond ((eq ov 'dead) nil)
+              ((or (> (+ (at v 2) k) (xav-sd-max)) (< (+ (at v 1) k) (xav-sd-min))) st)
+              (t (xav-sd-tighten st r (- (at ov 1) k) (- (at ov 2) k) 1 nil)))))))
+
+;; Compare-refined value of a conditional select (`if cc then rt else rf`; `a64-p` reads register 31 as XZR=0).
+(def- xav-sd-sel ((st vec) cc rt rf (a64-p bool)) -> any
+  (let* ((st-t (xav-sd-edge st cc t))
+         (st-f (xav-sd-edge st cc nil))
+         (vt
+           (cond
+             ((null st-t) nil)
+             (a64-p (xav-sd-a64-getz st-t rt))
+             (t (xav-sd-get st-t rt))))
+         (vf
+           (cond
+             ((null st-f) nil)
+             (a64-p (xav-sd-a64-getz st-f rf))
+             (t (xav-sd-get st-f rf)))))
+    (cond ((and (null st-t) (null st-f)) (xav-sd-join-v (if a64-p (xav-sd-a64-getz st rt) (xav-sd-get st rt))
+                                                        (if a64-p (xav-sd-a64-getz st rf) (xav-sd-get st rf))))
+          ((null st-t) vf)
+          ((null st-f) vt)
+          (t (xav-sd-join-v vt vf)))))
+
+;;; ---- Frame slots ----
+;;; Frame memory is keyed by canonical offset from the entry stack pointer (x86-64 entry `rsp` points at the return
+;;; address; AArch64 entry `sp` at the incoming stack arguments), so `rsp`/`rbp` and `sp`/`x29` accesses that alias the
+;;; same bytes share one slot map. Only exact 8-byte stores create tracked slots; every store invalidates the tracked
+;;; slots its bytes overlap (static-derived ones leave a tainted residue). Offsets `>= 0` belong to the caller.
+
+;; Where-prefix of a diagnostic for context `ctx` = `#(fn idx x64 ...)`.
+(def- xav-sd-where ((ctx vec)) -> str (cat (at ctx 0) "@" (str (at ctx 1)) ": "))
+
+;; Residue left in a tracked slot whose bytes a store partly overwrote (nil drops the slot).
+(def- xav-sd-residue (v) -> any (case (xav-sd-kd v) ((1 2) (xav-sd-taint)) (4 (xav-sd-fv nil)) (else nil)))
+
+;; Invalidate every tracked slot overlapping bytes `[c, c + w)` except an exact 8-byte slot at `c` when `keep-c`: a
+;; fully overwritten non-RMW slot is dropped, while a partly overwritten or RMW slot (`rmw-p`) invalidates integer
+;; constants and preserves static/frame pointer residue.
+(def- xav-sd-fkill ((m map) c (w i64) (keep-c bool) (rmw-p bool)) -> map (xav-sd-fkill-loop m (- c 7) (+ c w) c keep-c rmw-p))
+;; Walk candidate slot starts `d` in `[d, e)` (`e` = `c + w`).
+(def- xav-sd-fkill-loop ((m map) d e c (keep-c bool) (rmw-p bool)) -> map
+  (cond
+    ((>= d e) m)
+    ((and (has m d) (not (and keep-c (= d c))))
+     (let ((r (if (and (not rmw-p) (>= d c) (<= (+ d 8) e)) nil (xav-sd-residue (get m d)))))
+       (xav-sd-fkill-loop (if (null r) (del m d) (put m d r)) (+ d 1) e c keep-c rmw-p)))
+    (t (xav-sd-fkill-loop m (+ d 1) e c keep-c rmw-p))))
+
+;; First non-nil residue among tracked slots overlapping `[c, c + w)` (static-derived ones first), or nil.
+(def- xav-sd-fpeek ((m map) c (w i64)) -> any (xav-sd-fpeek-loop m (- c 7) (+ c w) nil))
+;; Walk candidate slot starts accumulating the strongest residue.
+(def- xav-sd-fpeek-loop ((m map) d e acc) -> any
+  (cond
+    ((>= d e) acc)
+    ((has m d) (xav-sd-fpeek-loop m (+ d 1) e (xav-sd-join-res acc (xav-sd-residue (get m d)))))
+    (t (xav-sd-fpeek-loop m (+ d 1) e acc))))
+;; Join two residues (taint dominates a frame residue).
+(def- xav-sd-join-res (a b) -> any (cond ((null a) b) ((null b) a) ((xav-sd-st-p a) a) ((xav-sd-st-p b) b) (t a)))
+
+;; Strongest residue over every tracked slot (and the default), for an unknown-offset frame access.
+(def- xav-sd-fpeek-all ((st vec)) -> any
+  (map-fold (lambda (acc _k v) -> any (xav-sd-join-res acc (xav-sd-residue v))) (xav-sd-residue (at st 3)) (at st 1)))
+
+;; Invalidate every tracked slot overlapping `[c0, +inf)` (nil: all slots).
+(def- xav-sd-fclobber ((st vec) c0) -> vec
+  (xav-sd-slots st (map-fold (lambda ((m map) k v) -> map
+                               (if (or (null c0) (> (+ k 8) c0)) (let ((r (xav-sd-residue v))) (if (null r) (del m k) (put m k r))) m))
+                             (at st 1) (at st 1))))
+
+;; Invalidate every tracked slot below canonical offset `c0` (nil: all slots): a callee's frame, return address, and
+;; spills overwrite the bytes under the caller's stack pointer.
+(def- xav-sd-fclobber-below ((st vec) c0) -> vec
+  (xav-sd-slots st (map-fold (lambda ((m map) k v) -> map
+                               (if (or (null c0) (< k c0)) (let ((r (xav-sd-residue v))) (if (null r) (del m k) (put m k r))) m))
+                             (at st 1) (at st 1))))
+
+;; Error when the frame both escaped and holds a static-derived value.
+(def- xav-sd-fesc-err ((st vec) (ctx vec)) -> str
+  (if (and (xav-sd-flag-p st 1) (xav-sd-st-p (xav-sd-fpeek-all st)))
+    (cat (xav-sd-where ctx) "static-derived value spilled to a stack frame whose address escapes")
+    ""))
+
+;; Mark the frame escaped (a frame address reached memory or an unknown callee), failing on static spills.
+(def- xav-sd-escape-frame ((st vec) (ctx vec)) -> (pair any str)
+  (let* ((s1 (xav-sd-flag st 1))
+         (e (xav-sd-fesc-err s1 ctx)))
+    (if (equal e "") (cons s1 "") (cons nil e))))
+
+;; Note caller-frame bytes `[c, c + w)` read (flag 2 and the incoming extent) or written (flag 4).
+(def- xav-sd-fnote ((st vec) c (w i64) (store-p bool)) -> vec
+  (cond ((<= (+ c w) 0) st)
+        (store-p (xav-sd-flag st 4))
+        (t (xav-sd-stk (xav-sd-flag st 2) (+ c w)))))
+
+;; Exact frame store of `w` bytes at canonical `c`: value `v` (a tracked 8-byte GPR store) or `'raw` data (`rmw-p`
+;; preserves pointer residue across full-width read-modify-write instructions).
+(def- xav-sd-fstore ((st vec) c (w i64) v (rmw-p bool) (ctx vec)) -> (pair any str)
+  (cond
+    ((and (xav-sd-tp-p v) (not (fx= w 8))) (cons nil (cat (xav-sd-where ctx) "partial store of a static- or frame-derived pointer")))
+    ((and (xav-sd-st-p v) (xav-sd-flag-p st 1))
+     (cons nil (cat (xav-sd-where ctx) "static-derived value spilled to a stack frame whose address escapes")))
+    (t (let* ((track (and (not rmw-p) (fx= w 8) (not (eq v 'raw))))
+              (m1 (xav-sd-fkill (at st 1) c w track rmw-p)))
+         (cons (xav-sd-fnote (xav-sd-slots st (if track (if (null v) (del m1 c) (put m1 c v)) m1)) c w t) "")))))
+
+;; Value of an exact frame load of `w` bytes at canonical `c` into a GPR (`ldv` is the untracked load result).
+(def- xav-sd-fload ((st vec) c (w i64) ldv) -> any
+  (if (and (fx= w 8) (has (at st 1) c))
+    (get (at st 1) c)
+    (let ((r (xav-sd-join-res (xav-sd-fpeek (at st 1) c w) (if (has (at st 1) c) nil (xav-sd-residue (at st 3))))))
+      (if (null r) ldv r))))
+
+;;; ---- Static and frame access checks ----
+
+;; Error unless a static access of `w` bytes at `pv + ov*sc + disp` is provably inside its row: the interval (tightened
+;; by symbolic bounds that cancel) must lie in `[0, size)`; atomics (`kind` 2) need offset and row alignment `>= w`;
+;; `:atomic` words admit only accesses with `aok` (full-width plain or atomic forms) at offset 0 and full width.
+(def- xav-sd-saccess (pv ov (sc i64) disp (w i64) (kind i64) (aok bool) (ctx vec)) -> str
+  (let ((where (xav-sd-where ctx)))
+    (cond
+      ((not (xav-sd-ptr-p pv)) (cat where "access through a static-derived pointer with unknown row or offset"))
+      ((not (fixnump disp)) (cat where "static access with a non-constant displacement"))
+      (t
+       (let* ((row (at pv 1)) (size (at row 2)) (fs (at row 4))
+              (a (* (xav-sd-lo ov) sc)) (b (* (xav-sd-hi ov) sc))
+              (hi0 (+ (at pv 3) (if (< a b) b a)))
+              (hi1 (if (fx= sc 1) (car (xav-sd-sum-ub pv ov hi0)) hi0))
+              (olo (+ (+ (at pv 2) disp) (if (< a b) a b))) (ohi (+ hi1 disp))
+              (al (xav-sd-almin (xav-sd-almin (at pv 4) (xav-sd-almul (xav-sd-al ov) sc)) (xav-sd-lowbit disp)))
+              (word (or (has fs "i64") (has fs "u32"))))
+         (cond
+           ((or (< olo 0) (> (+ ohi w) size))
+            (cat where "static " (at row 0) " access [" (str olo) ", " (str (+ ohi w)) ") is not provably inside [0, " (str size) ")"))
+           ((and (has fs "atomic") (not aok)) (cat where "plain access to :atomic static " (at row 0) " (use static-atomic-*)"))
+           ((and (has fs "atomic") (not (and (= olo 0) (= ohi 0) (= w size))))
+            (cat where "access to :atomic static " (at row 0) " is not a full-width offset-0 word access"))
+           ((and (fx= kind 2) (not (and (fx>= al w) (>= (at row 3) w))))
+            (cat where "atomic access to static " (at row 0) " is not provably naturally aligned"))
+           ((and (fx= kind 2) word (not (has fs "atomic")))
+            (cat where "atomic access to static " (at row 0) " requires an :atomic static word"))
+           (t "")))))))
+
+;; Escape check over stored value registers `vals`: static-derived values fail, frame addresses escape the frame.
+(def- xav-sd-store-vals ((st vec) vals (ctx vec)) -> (pair any str)
+  (cond
+    ((null vals) (cons st ""))
+    ((not (fixnump (car vals))) (xav-sd-store-vals st (cdr vals) ctx))
+    ((xav-sd-st-p (xav-sd-get st (car vals))) (cons nil (cat (xav-sd-where ctx) "static-derived pointer escapes to untracked memory")))
+    ((xav-sd-fr-p (xav-sd-get st (car vals)))
+     (let ((r (xav-sd-escape-frame st ctx))) (if (null (car r)) r (xav-sd-store-vals (car r) (cdr vals) ctx))))
+    (t (xav-sd-store-vals st (cdr vals) ctx))))
+
+;; Set every destination register in `ds` to `v`.
+(def- xav-sd-set-all ((st vec) ds v) -> vec (if (null ds) st (xav-sd-set-all (xav-sd-set st (car ds) v) (cdr ds) v)))
+
+;; One memory access `[b + ix*sc + disp]` of `w` bytes: `kind` 0 load, 1 store, 2 atomic read-modify-write, 3 non-atomic
+;; read-modify-write; `vals` the stored GPRs, `dsts` the loaded GPRs (`ldv` their untracked value), `xmm-p` FP/SIMD
+;; data, `aok` whether the opcode may touch an `:atomic` word. Static bases are bounds checked, frame bases update the
+;; slot map, and everything else is untracked memory that may never receive a static or frame address. Returns
+;; `(cons state err)`.
+(def- xav-sd-mem ((st vec) b ix (sc i64) disp (w i64) (kind i64) vals dsts ldv (xmm-p bool) (aok bool) (ctx vec)) -> (pair any str)
+  (let* ((bv (if (fixnump b) (xav-sd-get st b) nil)) (iv (if (and (fixnump ix) (fx>= ix 0)) (xav-sd-get st ix) (xav-sd-k 0))))
+    (cond
+      ((and (xav-sd-st-p bv) (xav-sd-st-p iv)) (cons nil (cat (xav-sd-where ctx) "memory access combines two static-derived registers")))
+      ((and (xav-sd-tp-p bv) (xav-sd-tp-p iv)) (cons nil (cat (xav-sd-where ctx) "memory access combines static- and frame-derived registers")))
+      ((and (xav-sd-tp-p iv) (not (fx= sc 1))) (cons nil (cat (xav-sd-where ctx) "static- or frame-derived register used as a scaled index")))
+      ((or (xav-sd-st-p bv) (xav-sd-st-p iv))
+       (let ((e (xav-sd-saccess (if (xav-sd-st-p bv) bv iv) (if (xav-sd-st-p bv) iv bv) (if (xav-sd-st-p bv) sc 1) disp w kind aok ctx)))
+         (if (not (equal e ""))
+           (cons nil e)
+           (let ((r (if (fx= kind 0) (cons st "") (xav-sd-store-vals st vals ctx))))
+             (if (null (car r)) r (cons (xav-sd-set-all (car r) dsts ldv) ""))))))
+      ((or (xav-sd-fr-p bv) (xav-sd-fr-p iv))
+       (let* ((fv (if (xav-sd-fr-p bv) bv iv)) (ov (if (xav-sd-fr-p bv) iv bv)) (k (xav-sd-const ov)))
+         (if (and (not (null (at fv 1))) (not (null k)) (fixnump disp))
+           (xav-sd-fexact st (+ (+ (at fv 1) (* k (if (xav-sd-fr-p bv) sc 1))) disp) w kind vals dsts ldv xmm-p ctx)
+           (xav-sd-funknown st w kind vals dsts ldv xmm-p ctx))))
+      (t (xav-sd-untracked st kind vals dsts ldv ctx)))))
+
+;; Exact frame access at canonical `c`.
+(def- xav-sd-fexact ((st vec) c (w i64) (kind i64) vals dsts ldv (xmm-p bool) (ctx vec)) -> (pair any str)
+  (let* ((res (xav-sd-fpeek (at st 1) c w)) (where (xav-sd-where ctx)))
+    (cond
+      ((and xmm-p (not (fx= kind 1)) (not (null res)))
+       (cons nil (cat where "FP/SIMD load of a frame slot holding a static- or frame-derived pointer")))
+      ((fx= kind 0)
+       (cons (xav-sd-fnote (if (and (fx= w 8) (pairp dsts) (null (cdr dsts)))
+                             (xav-sd-set st (car dsts) (xav-sd-fload st c 8 ldv))
+                             (xav-sd-set-all st dsts
+                               (let ((r (xav-sd-fload st c w ldv)))
+                                 (cond ((and (xav-sd-tp-p r) (xav-sd-tp-p ldv)) (xav-sd-join-v r ldv))
+                                       ((xav-sd-tp-p r) r)
+                                       (t ldv)))))
+                           c w nil)
+             ""))
+      ((and (fx= kind 1) (pairp vals) (null (cdr vals)) (fx= w 8) (or (fixnump (car vals)) (vecp (car vals))))
+       (if (fixnump (car vals))
+         (let ((s0 (xav-sd-name st (car vals) (cat (at ctx 0) "@s" (str (at ctx 1)) ":" (str (car vals))))))
+           (xav-sd-fstore s0 c 8 (xav-sd-get s0 (car vals)) nil ctx))
+         (xav-sd-fstore st c 8 (car vals) nil ctx)))
+      (t (let ((r (xav-sd-fstore-vals st c w vals (or (fx= kind 2) (fx= kind 3)) ctx)))
+           (if (null (car r)) r (cons (xav-sd-fnote (xav-sd-set-all (car r) dsts (if (null res) ldv res)) c w nil) "")))))))
+
+;; Raw frame store of `vals` (pairs, partial widths, RMWs, immediates, FP/SIMD data) over bytes `[c, c + w)`.
+(def- xav-sd-fstore-vals ((st vec) c (w i64) vals (rmw-p bool) (ctx vec)) -> (pair any str)
+  (cond
+    ((and (pairp vals) (fixnump (car vals)) (xav-sd-tp-p (xav-sd-get st (car vals))))
+     (cons nil (cat (xav-sd-where ctx) "partial store of a static- or frame-derived pointer")))
+    ((and (pairp vals) (pairp (cdr vals)))
+     (xav-sd-fstore-vals st c w (cdr vals) rmw-p ctx))
+    (t (xav-sd-fstore st c w 'raw rmw-p ctx))))
+
+;; Frame access whose canonical offset is unknown: stores invalidate every slot, loads see the strongest residue.
+(def- xav-sd-funknown ((st vec) (w i64) (kind i64) vals dsts ldv (xmm-p bool) (ctx vec)) -> (pair any str)
+  (let ((res (xav-sd-fpeek-all st)))
+    (cond
+      ((and xmm-p (not (fx= kind 1)) (not (null res)))
+       (cons nil (cat (xav-sd-where ctx) "FP/SIMD load through an unknown frame address with pointers spilled")))
+      ((fx= kind 0) (cons (xav-sd-flag (xav-sd-set-all st dsts (if (null res) ldv res)) 2) ""))
+      (t (let ((r (xav-sd-store-vals st vals ctx)))
+           (if (null (car r)) r (cons (xav-sd-flag (xav-sd-set-all (xav-sd-fclobber (car r) nil) dsts (if (null res) ldv res)) 6) "")))))))
+
+;; Untracked memory access: stored values may not be static-derived, frame addresses escape, and once the frame has
+;; escaped any untracked store may alias it.
+(def- xav-sd-untracked ((st vec) (kind i64) vals dsts ldv (ctx vec)) -> (pair any str)
+  (if (fx= kind 0)
+    (cons (xav-sd-set-all st dsts ldv) "")
+    (let ((r (xav-sd-store-vals st vals ctx)))
+      (if (null (car r)) r
+        (cons (xav-sd-set-all (if (xav-sd-flag-p (car r) 1) (xav-sd-fclobber (car r) nil) (car r)) dsts ldv) "")))))
+
+;;; ---- x86-64 transfer function ----
+
+;; Static row bound to label `lbl`, or nil.
+(def- xav-sd-row-of ((rows map) lbl) -> any (if (stringp lbl) (get-or rows lbl nil) nil))
+
+;; x86-64 SIB memory operand `(base idx log2-scale disp width value-reg)` of an indexed opcode (value-reg -1 for
+;; loads), or nil when `ins` is not an indexed memory access.
+(def- xav-sd-x64-sib ((ins list)) -> any
+  (let ((op (car ins)) (d4 (if (fx>= (xav-list-len ins) 5) (nth 4 ins) 0)))
+    (case op
+      (40 (list (nth 2 ins) (nth 3 ins) 0 d4 1 -1))
+      (246 (list (nth 2 ins) (nth 3 ins) 0 d4 2 -1))
+      ((42 120) (list (nth 2 ins) (nth 3 ins) 2 d4 4 -1))
+      (247 (list (nth 2 ins) (nth 3 ins) 0 d4 4 -1))
+      (44 (list (nth 2 ins) (nth 3 ins) 3 d4 8 -1))
+      (187 (list (nth 2 ins) (nth 3 ins) 0 d4 8 -1))
+      (196 (list (nth 2 ins) (nth 3 ins) (nth 5 ins) d4 8 -1))
+      (197 (list (nth 2 ins) (nth 3 ins) (nth 5 ins) d4 4 -1))
+      (210 (list (nth 2 ins) (nth 3 ins) (nth 5 ins) d4 (xav-vsib-width ins) -1))
+      (41 (list (nth 1 ins) (nth 2 ins) 0 d4 1 (nth 3 ins)))
+      (389 (list (nth 1 ins) (nth 2 ins) 0 d4 2 (nth 3 ins)))
+      (43 (list (nth 1 ins) (nth 2 ins) 2 d4 4 (nth 3 ins)))
+      (248 (list (nth 1 ins) (nth 2 ins) 0 d4 4 (nth 3 ins)))
+      (45 (list (nth 1 ins) (nth 2 ins) 3 d4 8 (nth 3 ins)))
+      ((188 190) (list (nth 1 ins) (nth 2 ins) 0 d4 8 (nth 3 ins)))
+      (211 (list (nth 1 ins) (nth 2 ins) (nth 5 ins) d4 (xav-vsib-width ins) -2))
+      (else nil))))
+
+;; Result value of an x86-64 GPR load opcode `op` (zero-extending loads give their unsigned range; 64-bit and signed
+;; loads give an untracked integer; loaded data is never a pointer because pointers never reach untracked memory).
+(def- xav-sd-x64-load-v ((op i64)) -> any
+  (case op
+    ((38 40 141) (xav-sd-iv 0 255 nil))
+    ((245 246) (xav-sd-iv 0 65535 nil))
+    ((135 42 247) (xav-sd-iv 0 4294967295 nil))
+    (else nil)))
+
+;; True when x86-64 opcode `op` may touch an `:atomic` static word: full-width plain `mov` (i64 2/3, u32 135/136) or a
+;; `lock` read-modify-write (72/73/74 and the 32-bit 146/147); width and offset 0 are checked by xav-sd-saccess.
+(def- xav-sd-x64-aok-p ((op i64)) -> bool (case op ((2 3 135 136 72 73 74 146 147) t) (else nil)))
+
+;; Memory form of a base+displacement x86-64 opcode as `(kind vals dsts xmm-p)`, or nil.
+(def- xav-sd-x64-bd ((ins list) (k i64)) -> any
+  (let ((op (car ins)))
+    (cond
+      ((fx= k 1) (list 0 nil (if (or (fx= op 388) (fx= op 390)) nil (list (nth 1 ins))) nil))
+      ((fx= k 2) (list 0 nil nil t))
+      ((fx= k 3) (list 1 (cond ((fx= op 3) (list (nth 3 ins)))
+                               ((and (fx= op 142) (integerp (nth 3 ins))) (list (xav-sd-k (nth 3 ins))))
+                               (t nil)) nil nil))
+      ((fx= k 4) (case op
+                   ((72 73 146) (list 2 (list (nth 3 ins)) (list (nth 3 ins)) nil))
+                   ((74 147) (list 2 (list (nth 3 ins)) (list 0) nil))
+                   (else (list 1 (list (nth 3 ins)) nil nil))))
+      ((fx= k 5) (list 1 nil nil t))
+      (t nil))))
+
+;; Push abstract value `v`: `rsp -= 8`, then an exact 8-byte frame store at the new stack top.
+(def- xav-sd-push ((st vec) v (ctx vec)) -> (pair any str)
+  (let* ((sp (xav-sd-addk (xav-sd-get st 4) -8))
+         (s1 (xav-sd-set st 4 sp)))
+    (cond
+      ((and (xav-sd-fr-p sp) (not (null (at sp 1))))
+       (xav-sd-fstore s1 (at sp 1) 8 v nil ctx))
+      ((xav-sd-st-p v)
+       (cons nil (cat (xav-sd-where ctx) "static-derived pointer pushed through an unknown stack pointer")))
+      (t (cons (xav-sd-flag (xav-sd-fclobber s1 nil) 6) "")))))
+
+;; Pop into register `r`: an exact 8-byte frame load at the stack top, then `rsp += 8`.
+(def- xav-sd-pop ((st vec) r) -> vec
+  (let* ((sp (xav-sd-get st 4))
+         (v (if (and (xav-sd-fr-p sp) (not (null (at sp 1)))) (xav-sd-fload st (at sp 1) 8 nil)
+              (let ((res (xav-sd-fpeek-all st))) res))))
+    (xav-sd-set (xav-sd-set st 4 (xav-sd-addk sp 8)) r v)))
+
+;; True when any register of mask `m` holds a static- or frame-derived value.
+(def- xav-sd-mask-tp-p ((st vec) (m i64) (i i64)) -> bool
+  (cond ((fx>= i 32) nil) ((and (not (fx= (fxand m (xav-bit i)) 0)) (xav-sd-tp-p (xav-sd-get st i))) t) (t (xav-sd-mask-tp-p st m (fx+ i 1)))))
+;; Join of the taint-if residues of the registers in mask `m`.
+(def- xav-sd-mask-res ((st vec) (m i64) (i i64) acc) -> any
+  (cond ((fx>= i 32) acc)
+        ((not (fx= (fxand m (xav-bit i)) 0)) (xav-sd-mask-res st m (fx+ i 1) (xav-sd-join-res acc (xav-sd-taint-if (xav-sd-get st i)))))
+        (t (xav-sd-mask-res st m (fx+ i 1) acc))))
+;; Set every register in mask `m` to `v`.
+(def- xav-sd-write-mask ((st vec) (m i64) (i i64) v) -> vec
+  (cond ((fx>= i 32) st) ((not (fx= (fxand m (xav-bit i)) 0)) (xav-sd-write-mask (xav-sd-set st i v) m (fx+ i 1) v)) (t (xav-sd-write-mask st m (fx+ i 1) v))))
+
+;; Unmodeled non-memory instruction: every written GPR becomes the residue of the GPRs it reads (taint for static,
+;; unknown frame address for frame operands, else untracked); moving a tracked pointer into an FP/SIMD register fails.
+(def- xav-sd-generic ((st vec) (rm i64) (wm i64) (xw i64) (ctx vec)) -> (pair any str)
+  (if (and (not (fx= xw 0)) (xav-sd-mask-tp-p st rm 0))
+    (cons nil (cat (xav-sd-where ctx) "static- or frame-derived GPR moved into an FP/SIMD register"))
+    (cons (xav-sd-write-mask st wm 0 (xav-sd-mask-res st rm 0 nil)) "")))
+
+;; One x86-64 MIR transfer step for a non-control instruction; returns `(cons state err)`.
+(def- xav-sd-x64-step ((st vec) (ins list) (rows map) (ctx vec)) -> (pair any str)
+  (let* ((op (car ins)) (n (xav-list-len ins))
+         (i1 (if (fx>= n 2) (nth 1 ins) nil)) (i2 (if (fx>= n 3) (nth 2 ins) nil)) (i3 (if (fx>= n 4) (nth 3 ins) nil))
+         (nid (cat (at ctx 0) "@x" (str (at ctx 1)))))
+    (case op
+      (15 (cons (xav-sd-set st i1 (let ((row (xav-sd-row-of rows i2))) (if (null row) nil (vec 1 row 0 0 (xav-sd-almax) nil)))) ""))
+      (1 (let ((s1 (xav-sd-name st i2 (cat nid ":" (str i2))))) (cons (xav-sd-set s1 i1 (xav-sd-get s1 i2)) "")))
+      (4 (cons (xav-sd-set st i1 (if (integerp i2) (xav-sd-k i2) nil)) ""))
+      ((27 163 24 280) (if (equal i1 i2) (cons (xav-sd-cc (xav-sd-set st i1 (xav-sd-k 0)) nil) "") (xav-sd-x64-alu st ins ctx)))
+      (14 (let ((s1 (xav-sd-name st i2 (cat nid ":" (str i2)))))
+            (cons (xav-sd-set s1 i1 (if (fixnump i3) (xav-sd-addk (xav-sd-get s1 i2) i3) (xav-sd-taint-if (xav-sd-get s1 i2)))) "")))
+      ((148 287) (let* ((sc (nth 4 ins)) (d (if (fx>= n 6) (nth 5 ins) 0))
+                        (v (xav-sd-addk (xav-sd-add (xav-sd-get st i2) (if (fx= sc 0) (xav-sd-get st i3) (xav-sd-shl (xav-sd-get st i3) sc))) d)))
+                   (cons (xav-sd-set st i1 (if (fx= op 287) (xav-sd-zext v 32) v)) "")))
+      (76 (cons (xav-sd-set st i2 (xav-sd-sel st i1 i3 i2 nil)) ""))
+      (10 (let ((s1 (xav-sd-name st i1 (cat nid ":" (str i1))))) (cons (xav-sd-cc s1 (if (integerp i2) (vec i1 i2) nil)) "")))
+      (22 (let ((s1 (xav-sd-name (xav-sd-name st i1 (cat nid ":" (str i1))) i2 (cat nid ":" (str i2))))) (cons (xav-sd-cc s1 (vec i1 'reg i2)) "")))
+      (28 (let ((s1 (xav-sd-name st i1 (cat nid ":" (str i1))))) (cons (xav-sd-cc s1 (if (equal i1 i2) (vec i1 'test) nil)) "")))
+      (13 (let ((s1 (xav-sd-name st i1 (cat nid ":" (str i1))))) (cons (xav-sd-cc s1 (if (integerp i2) (vec i1 'tst i2) nil)) "")))
+      (18 (xav-sd-push st (xav-sd-get st i1) ctx))
+      (20 (xav-sd-push st (if (integerp i1) (xav-sd-k i1) nil) ctx))
+      (19 (cons (xav-sd-pop st i1) ""))
+      ((54 55 243 244) (xav-sd-x64-string st ctx))
+      (25 (xav-sd-x64-or st i1 i2 nid))
+      ((11 12 23 31 34 35 36 37 77 56 141 266 279 281 282 283 285 286 26 29 30 32 33) (xav-sd-x64-alu st ins ctx))
+      ((0 5 6 50 51 191 267 75) (cons st ""))
+      (else (xav-sd-x64-gen st ins ctx)))))
+
+;; `or d, s`: a static pointer ORed with an integer keeps a low-bits link to the integer (see xav-sd-or-link).
+(def- xav-sd-x64-or ((st vec) d s (nid str)) -> (pair any str)
+  (let* ((a (xav-sd-get st d)) (b (xav-sd-get st s))
+         (s1 (cond ((xav-sd-ptr-p a) (xav-sd-name st s (cat nid ":" (str s)))) ((xav-sd-ptr-p b) (xav-sd-name st d (cat nid ":" (str d)))) (t st)))
+         (v (cond ((and (xav-sd-ptr-p a) (not (xav-sd-tp-p b))) (xav-sd-or-link a (xav-sd-id (xav-sd-get s1 s))))
+                  ((and (xav-sd-ptr-p b) (not (xav-sd-tp-p a))) (xav-sd-or-link b (xav-sd-id (xav-sd-get s1 d))))
+                  (t (xav-sd-bitop-or-xor a b)))))
+    (cons (xav-sd-cc (xav-sd-set s1 d v) nil) "")))
+
+;; Modeled x86-64 integer ALU opcodes (results flow through the interval/alignment/bound domain).
+;; Immediate opcodes (`11/12/31/32/33/34/35/36/266/285/286`) never look up `i2` as a register.
+(def- xav-sd-x64-alu ((st vec) (ins list) (ctx vec)) -> (pair any str)
+  (let* ((op (car ins)) (i1 (nth 1 ins)) (i2 (if (fx>= (xav-list-len ins) 3) (nth 2 ins) nil))
+         (imm-p (case op ((11 12 31 32 33 34 35 36 266 285 286) t) (else nil)))
+         (a (xav-sd-get st i1)) (b (if (and (not imm-p) (fixnump i2)) (xav-sd-get st i2) nil))
+         (v (case op
+              (11 (xav-sd-addk a i2))
+              (12 (xav-sd-addk a (- 0 i2)))
+              (23 (xav-sd-add a b))
+              (24 (xav-sd-sub a b))
+              (26 (xav-sd-and-rr a b))
+              (27 (xav-sd-bitop-or-xor a b))
+              ((29 30) (xav-sd-opaque2 a b))
+              (31 (xav-sd-and a i2))
+              ((32 33) (xav-sd-bitop-or-xor a (if (integerp i2) (xav-sd-k i2) nil)))
+              (34 (xav-sd-shl a i2))
+              (35 (xav-sd-shr a i2))
+              (36 (if (and (xav-sd-int-p a) (>= (at a 1) 0)) (xav-sd-shr a i2) (xav-sd-taint-if a)))
+              (37 (xav-sd-mul a b))
+              (77 (xav-sd-mul (xav-sd-get st i2) (xav-sd-k (nth 3 ins))))
+              (56 (xav-sd-zext (xav-sd-get st i2) 32))
+              (141 (xav-sd-zext a 8))
+              (163 (xav-sd-zext (xav-sd-bitop-or-xor (xav-sd-zext a 32) (xav-sd-zext b 32)) 32))
+              (266 (xav-sd-zext (xav-sd-taint-if a) 32))
+              (281 (xav-sd-zext (xav-sd-bitop-or-xor (xav-sd-zext a 32) (xav-sd-zext b 32)) 32))
+              (282 (xav-sd-zext (xav-sd-and-rr (xav-sd-zext a 32) (xav-sd-zext b 32)) 32))
+              (285 (if (fixnump i2) (xav-sd-zext (xav-sd-shl (xav-sd-zext a 32) i2) 32) (xav-sd-zext (xav-sd-taint-if a) 32)))
+              (286 (if (fixnump i2) (xav-sd-shr (xav-sd-zext a 32) i2) (xav-sd-zext (xav-sd-taint-if a) 32)))
+              ((279 280 283) (xav-sd-zext (xav-sd-opaque2 a b) 32))
+              (else (xav-sd-opaque2 a b)))))
+    (cons (xav-sd-cc (xav-sd-set st i1 v) (if (equal op 12) (vec i1 'sign) nil)) "")))
+
+;; x86-64 string instructions: static `rsi`/`rdi` fail; a frame `rdi` invalidates every slot and a frame `rsi` may not
+;; copy spilled pointers out.
+(def- xav-sd-x64-string ((st vec) (ctx vec)) -> (pair any str)
+  (let ((di (xav-sd-get st 7))
+        (si (xav-sd-get st 6))
+        (where (xav-sd-where ctx)))
+    (cond
+      ((or (xav-sd-st-p di) (xav-sd-st-p si)) (cons nil (cat where "string instruction through a static-derived pointer")))
+      ((and (xav-sd-fr-p si) (not (null (xav-sd-fpeek-all st)))) (cons nil (cat where "string instruction copies spilled pointers out of the frame")))
+      (t
+       (let ((s1
+               (cond
+                 ((xav-sd-fr-p di) (xav-sd-flag (xav-sd-fclobber st nil) 6))
+                 ((xav-sd-flag-p st 1) (xav-sd-fclobber st nil))
+                 (t st))))
+         (cons (xav-sd-cc (xav-sd-set (xav-sd-set (xav-sd-set s1 7 (xav-sd-taint-if di)) 6 (xav-sd-taint-if si)) 1 nil) nil) ""))))))
+
+;; x86-64 memory and generic transfer: base+displacement and SIB accesses go through xav-sd-mem; anything else is an
+;; unmodeled instruction (xav-sd-generic).
+(def- xav-sd-x64-gen ((st vec) (ins list) (ctx vec)) -> (pair any str)
+  (let ((op (car ins)) (sib (xav-sd-x64-sib ins)))
+    (bind (rm wm _xr xw) (xav-amir-rw-masks ins)
+      (bind (k b d w) (xav-amir-mem-info ins)
+        (let ((r (cond
+                   ((not (null sib))
+                    (let* ((vr (nth 5 sib)) (load-p (fx= vr -1)) (xmm-p (or (fx= op 196) (fx= op 197) (fx= op 210) (fx= op 211)))
+                           (sk (cond (load-p 0) ((fx= op 190) 3) (t 1))))
+                      (xav-sd-mem st (nth 0 sib) (nth 1 sib) (xav-sd-pow2 (nth 2 sib)) (nth 3 sib) (nth 4 sib) sk
+                        (if (or load-p xmm-p) nil (list vr)) (if (and load-p (not xmm-p)) (list (nth 1 ins)) nil)
+                        (xav-sd-x64-load-v op) xmm-p nil ctx)))
+                   ((and (fx>= k 1) (fx<= k 5))
+                    (let* ((f (xav-sd-x64-bd ins k))
+                           (ldv (if (fx= op 391) (xav-sd-taint-if (xav-sd-get st (nth 1 ins))) (xav-sd-x64-load-v op))))
+                      (xav-sd-mem st b -1 1 d w (nth 0 f) (nth 1 f) (nth 2 f) ldv (nth 3 f) (xav-sd-x64-aok-p op) ctx)))
+                   ((fx>= k 6) (if (xav-sd-mask-tp-p st rm 0) (cons nil (cat (xav-sd-where ctx) "unsupported indexed memory form through a tracked pointer")) (cons st "")))
+                   (t (xav-sd-generic st rm wm xw ctx)))))
+          (if (null (car r)) r (cons (if (xav-fpx-keep-flags-p op) (car r) (xav-sd-cc (car r) nil)) "")))))))
+
+;;; ---- AArch64 transfer function ----
+
+;; AArch64 memory operand `#(kind base idx scale disp width)` (kind 0 load, 1 store, 2 atomic) with value registers
+;; `vals`, as `(list mem vals dst-regs load-value)`, or nil when `ins` is not a modeled memory access (FP/SIMD forms
+;; carry no GPR values or destinations).
+(def- xav-sd-a64-mem-op ((ins list)) -> any
+  (let* ((op (car ins)) (n (xav-list-len ins))
+         (a1 (if (fx>= n 2) (nth 1 ins) 0)) (a2 (if (fx>= n 3) (nth 2 ins) 0)) (a3 (if (fx>= n 4) (nth 3 ins) 0)) (a4 (if (fx>= n 5) (nth 4 ins) 0))
+         (sh (equal a4 1)))
+    (case op
+      ((ldr-x ldur-x) (list (vec 0 a2 -1 1 a3 8) nil (list a1) nil))
+      ((ldr-w ldur-w) (list (vec 0 a2 -1 1 a3 4) nil (list a1) (xav-sd-iv 0 4294967295 nil)))
+      ((ldrsw-x ldursw-x) (list (vec 0 a2 -1 1 a3 4) nil (list a1) nil))
+      ((ldr-h ldur-h) (list (vec 0 a2 -1 1 a3 2) nil (list a1) (xav-sd-iv 0 65535 nil)))
+      ((ldrsh-x ldursh-x) (list (vec 0 a2 -1 1 a3 2) nil (list a1) nil))
+      ((ldr-b ldur-b) (list (vec 0 a2 -1 1 a3 1) nil (list a1) (xav-sd-iv 0 255 nil)))
+      ((ldrsb-x ldursb-x) (list (vec 0 a2 -1 1 a3 1) nil (list a1) nil))
+      ((ldr-d ldur-d) (list (vec 0 a2 -1 1 a3 8) nil nil nil))
+      ((ldr-s ldur-s) (list (vec 0 a2 -1 1 a3 4) nil nil nil))
+      ((ldr-q ldur-q) (list (vec 0 a2 -1 1 a3 16) nil nil nil))
+      ((str-x stur-x) (list (vec 1 a2 -1 1 a3 8) (list a1) nil nil))
+      ((str-w stur-w) (list (vec 1 a2 -1 1 a3 4) (list a1) nil nil))
+      ((str-h stur-h) (list (vec 1 a2 -1 1 a3 2) (list a1) nil nil))
+      ((str-b stur-b) (list (vec 1 a2 -1 1 a3 1) (list a1) nil nil))
+      ((str-d stur-d) (list (vec 1 a2 -1 1 a3 8) nil nil nil))
+      ((str-s stur-s) (list (vec 1 a2 -1 1 a3 4) nil nil nil))
+      ((str-q stur-q) (list (vec 1 a2 -1 1 a3 16) nil nil nil))
+      (ldr-rx (list (vec 0 a2 a3 (if sh 8 1) 0 8) nil (list a1) nil))
+      (ldr-rw (list (vec 0 a2 a3 (if sh 4 1) 0 4) nil (list a1) (xav-sd-iv 0 4294967295 nil)))
+      (ldrsw-rx (list (vec 0 a2 a3 (if sh 4 1) 0 4) nil (list a1) nil))
+      (ldr-rh (list (vec 0 a2 a3 (if sh 2 1) 0 2) nil (list a1) (xav-sd-iv 0 65535 nil)))
+      (ldrsh-rx (list (vec 0 a2 a3 (if sh 2 1) 0 2) nil (list a1) nil))
+      (ldr-rb (list (vec 0 a2 a3 1 0 1) nil (list a1) (xav-sd-iv 0 255 nil)))
+      (ldrsb-rx (list (vec 0 a2 a3 1 0 1) nil (list a1) nil))
+      (ldr-rd (list (vec 0 a2 a3 (if sh 8 1) 0 8) nil nil nil))
+      (ldr-rs (list (vec 0 a2 a3 (if sh 4 1) 0 4) nil nil nil))
+      (ldr-rq (list (vec 0 a2 a3 (if sh 16 1) 0 16) nil nil nil))
+      (str-rx (list (vec 1 a2 a3 (if sh 8 1) 0 8) (list a1) nil nil))
+      (str-rw (list (vec 1 a2 a3 (if sh 4 1) 0 4) (list a1) nil nil))
+      (str-rh (list (vec 1 a2 a3 (if sh 2 1) 0 2) (list a1) nil nil))
+      (str-rb (list (vec 1 a2 a3 1 0 1) (list a1) nil nil))
+      (str-rd (list (vec 1 a2 a3 (if sh 8 1) 0 8) nil nil nil))
+      (str-rs (list (vec 1 a2 a3 (if sh 4 1) 0 4) nil nil nil))
+      (str-rq (list (vec 1 a2 a3 (if sh 16 1) 0 16) nil nil nil))
+      (ldp-w-off (list (vec 0 a3 -1 1 (fx* 4 a4) 8) nil (list a1 a2) (xav-sd-iv 0 4294967295 nil)))
+      (ldp-d-off (list (vec 0 a3 -1 1 (fx* 8 a4) 16) nil nil nil))
+      (ldp-q-off (list (vec 0 a3 -1 1 (fx* 16 a4) 32) nil nil nil))
+      (stp-w-off (list (vec 1 a3 -1 1 (fx* 4 a4) 8) (list a1 a2) nil nil))
+      (stp-d-off (list (vec 1 a3 -1 1 (fx* 8 a4) 16) nil nil nil))
+      (stp-q-off (list (vec 1 a3 -1 1 (fx* 16 a4) 32) nil nil nil))
+      ((ldar-x ldaxr-x) (list (vec 2 a2 -1 1 0 8) nil (list a1) nil))
+      ((ldar-w ldaxr-w) (list (vec 2 a2 -1 1 0 4) nil (list a1) (xav-sd-iv 0 4294967295 nil)))
+      ((ldar-h ldaxr-h) (list (vec 2 a2 -1 1 0 2) nil (list a1) (xav-sd-iv 0 65535 nil)))
+      ((ldar-b ldaxr-b) (list (vec 2 a2 -1 1 0 1) nil (list a1) (xav-sd-iv 0 255 nil)))
+      (stlr-x (list (vec 2 a2 -1 1 0 8) (list a1) nil nil))
+      (stlr-w (list (vec 2 a2 -1 1 0 4) (list a1) nil nil))
+      (stlr-h (list (vec 2 a2 -1 1 0 2) (list a1) nil nil))
+      (stlr-b (list (vec 2 a2 -1 1 0 1) (list a1) nil nil))
+      (stlxr-x (list (vec 2 a3 -1 1 0 8) (list a2) (list a1) nil))
+      (stlxr-w (list (vec 2 a3 -1 1 0 4) (list a2) (list a1) nil))
+      (stlxr-h (list (vec 2 a3 -1 1 0 2) (list a2) (list a1) nil))
+      (stlxr-b (list (vec 2 a3 -1 1 0 1) (list a2) (list a1) nil))
+      ((casal-x ldaddal-x swpal-x ldsetal-x ldclral-x) (list (vec 2 a3 -1 1 0 8) (list a1 a2) (list a1 a2) nil))
+      ((casal-w ldaddal-w swpal-w ldsetal-w ldclral-w) (list (vec 2 a3 -1 1 0 4) (list a1 a2) (list a1 a2) nil))
+      ((casal-h ldaddal-h swpal-h) (list (vec 2 a3 -1 1 0 2) (list a1 a2) (list a1 a2) nil))
+      ((casal-b ldaddal-b swpal-b) (list (vec 2 a3 -1 1 0 1) (list a1 a2) (list a1 a2) nil))
+      (else nil))))
+
+;; True when AArch64 opcode `op` may set NZCV (or is a call), invalidating the compare record.
+(def- xav-sd-a64-flags-p (op) -> bool
+  (let ((s (str op)))
+    (or (xav-sd-any-pfx-p s '("cmp" "cmn" "tst" "ccmp" "ccmn" "fcmp" "fccmp" "adds" "subs" "adcs" "sbcs" "ands" "bics" "negs" "msr" "bl" "svc" "hvc" "smc"))
+        (eq op 'blr))))
+
+;; True when an unmodeled AArch64 opcode may access memory (fail closed on any tracked operand).
+(def- xav-sd-a64-memish-p (op) -> bool
+  (let ((s (str op))) (or (xav-sd-any-pfx-p s '("ld" "st" "cas" "swp" "prfm" "dc-" "ic-" "adr-ldr" "adr-str" "adrp-")) (xav-str-contains-p s "-ld") (xav-str-contains-p s "-st"))))
+
+;; Value of AArch64 ALU register operand `r` where register 31 reads as XZR (0).
+(def- xav-sd-a64-getz ((st vec) r) -> any (if (equal r 31) (xav-sd-k 0) (xav-sd-get st r)))
+;; Value of an AArch64 add/sub-immediate or `mov` source `r` where register 31 is the stack pointer.
+(def- xav-sd-a64-getsp ((st vec) r) -> any (xav-sd-get st r))
+
+;; Set AArch64 destination `r`; writes to XZR (31 in ALU forms) are dropped.
+(def- xav-sd-a64-set ((st vec) r v) -> vec (if (and (fixnump r) (fx>= r 0) (fx< r 31)) (xav-sd-set st r v) st))
+
+;; Over-approximated read mask of an unmodeled AArch64 instruction: every operand in `0..30`.
+(def- xav-sd-a64-reads ((xs any) (m i64)) -> i64
+  (cond ((not (pairp xs)) m)
+        ((and (fixnump (car xs)) (fx>= (car xs) 0) (fx< (car xs) 31)) (xav-sd-a64-reads (cdr xs) (fxor m (fxand (xav-bit (car xs)) (fx- -1 m)))))
+        (t (xav-sd-a64-reads (cdr xs) m))))
+
+;; Signed 64-bit value of unsigned `u`.
+(def- xav-sd-s64 (u) -> any (if (> u (xav-sd-max)) (- u 18446744073709551616) u))
+
+;; GPR source operand of an AArch64 GPR-to-FP/SIMD transfer, or nil.
+(def- xav-sd-a64-g2f-src ((ins list)) -> any
+  (case (car ins)
+    ((fmov-dx fmov-sx scvtf-dx scvtf-sx ucvtf-dx ucvtf-sx fmov-dw fmov-sw) (nth 2 ins))
+    ((v-dup-gpr v-ins-gpr ins-gpr) (nth 3 ins))
+    (else nil)))
+
+;; One AArch64 MIR transfer step for a non-control instruction; returns `(cons state err)`.
+(def- xav-sd-a64-step ((st vec) (ins list) (rows map) (ctx vec)) -> (pair any str)
+  (let* ((op (car ins))
+         (n (xav-list-len ins))
+         (i1 (if (fx>= n 2) (nth 1 ins) nil))
+         (i2 (if (fx>= n 3) (nth 2 ins) nil))
+         (i3 (if (fx>= n 4) (nth 3 ins) nil))
+         (i4 (if (fx>= n 5) (nth 4 ins) nil))
+         (nid (cat (at ctx 0) "@a" (str (at ctx 1)))))
+    (case op
+      (adr-lbl (cons (xav-sd-a64-set st i1 (let ((row (xav-sd-row-of rows i2))) (if (null row) nil (vec 1 row 0 0 (xav-sd-almax) nil)))) ""))
+      (mov-rr (cond
+                ((or (equal i1 31) (equal i2 31)) (cons (xav-sd-set st i1 (xav-sd-get st i2)) ""))
+                (t (let ((s1 (xav-sd-name st i2 (cat nid ":" (str i2))))) (cons (xav-sd-a64-set s1 i1 (xav-sd-get s1 i2)) "")))))
+      (movz (cons (xav-sd-a64-set st i1 (xav-sd-k (* i2 (xav-sd-pow2 (fx* 16 i3))))) ""))
+      (movn (cons (xav-sd-a64-set st i1 (xav-sd-k (- -1 (* i2 (xav-sd-pow2 (fx* 16 i3)))))) ""))
+      (movk (cons (xav-sd-a64-set st i1
+                    (let ((c (xav-sd-const (xav-sd-get st i1))))
+                      (if (null c) (xav-sd-taint-if (xav-sd-get st i1))
+                        (let* ((u (if (< c 0) (+ c 18446744073709551616) c)) (p (xav-sd-pow2 (fx* 16 i3))))
+                          (xav-sd-k (xav-sd-s64 (+ (- u (* (mod (/ u p) 65536) p)) (* i2 p))))))))
+                  ""))
+      ((add-i sub-i add-i12 sub-i12)
+       (let* ((k (if (or (eq op 'add-i12) (eq op 'sub-i12)) (* i3 4096) i3))
+              (s1 (if (equal i2 31) st (xav-sd-name st i2 (cat nid ":" (str i2)))))
+              (v (xav-sd-addk (xav-sd-get s1 i2) (if (or (eq op 'add-i) (eq op 'add-i12)) k (- 0 k)))))
+         (cons (xav-sd-set s1 i1 v) "")))
+      ((subs-i subs-i12 adds-i adds-i12) (xav-sd-a64-subs st ins nid))
+      ((add-r sub-r add-r-lsl sub-r-lsl mul madd and-bm and-r eor-r ubfm csel) (cons (xav-sd-a64-set st i1 (xav-sd-a64-alu st ins)) ""))
+      (orr-r
+        (cond
+          ((equal i1 31) (cons st ""))
+          ((or (equal i2 31) (equal i3 31) (not (or (xav-sd-ptr-p (xav-sd-get st i2)) (xav-sd-ptr-p (xav-sd-get st i3)))))
+           (cons (xav-sd-a64-set st i1 (xav-sd-bitop-or-xor (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3))) ""))
+          ((equal i1 i3) (xav-sd-x64-or st i1 i2 nid))
+          (t
+           (xav-sd-x64-or (xav-sd-set-raw st i1 (xav-sd-get st i2)) i1 i3 nid))))
+      ((cmp-i cmp-i12) (let ((s1 (xav-sd-name st i1 (cat nid ":" (str i1))))) (cons (xav-sd-cc s1 (vec i1 (if (eq op 'cmp-i12) (* i2 4096) i2))) "")))
+      (cmp-r (let ((s1 (xav-sd-name (xav-sd-name st i1 (cat nid ":" (str i1))) i2 (cat nid ":" (str i2))))) (cons (xav-sd-cc s1 (vec i1 'reg i2)) "")))
+      (tst-r (let ((s1 (xav-sd-name st i1 (cat nid ":" (str i1))))) (cons (xav-sd-cc s1 (if (equal i1 i2) (vec i1 'test) nil)) "")))
+      (tst-bm (let ((s1 (xav-sd-name st i1 (cat nid ":" (str i1)))))
+                (cons (xav-sd-cc s1 (if (and (equal i2 0) (fixnump i3) (fx< i3 62)) (vec i1 'tst (- (xav-sd-pow2 (fx+ i3 1)) 1)) nil)) "")))
+      (stp-pre (xav-sd-a64-pair st i1 i2 i3 (fx* 8 i4) 1 t ctx))
+      (ldp-post (xav-sd-a64-pair st i1 i2 i3 (fx* 8 i4) 0 t ctx))
+      (stp-off (xav-sd-a64-pair st i1 i2 i3 (fx* 8 i4) 1 nil ctx))
+      (ldp-off (xav-sd-a64-pair st i1 i2 i3 (fx* 8 i4) 0 nil ctx))
+      ((lbl nop align32 dmb-ish dmb-ishld dsb-ish isb) (cons st ""))
+      (else (xav-sd-a64-mem st ins rows ctx)))))
+
+;; Modeled AArch64 integer ALU results (register 31 reads as XZR).
+(def- xav-sd-a64-alu ((st vec) (ins list)) -> any
+  (let* ((op (car ins)) (i2 (nth 2 ins)) (i3 (if (fx>= (xav-list-len ins) 4) (nth 3 ins) nil)) (i4 (if (fx>= (xav-list-len ins) 5) (nth 4 ins) nil)))
+    (case op
+      (add-r (xav-sd-add (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3)))
+      (sub-r (xav-sd-sub (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3)))
+      (add-r-lsl (xav-sd-add (xav-sd-a64-getz st i2) (xav-sd-shl (xav-sd-a64-getz st i3) i4)))
+      (sub-r-lsl (xav-sd-sub (xav-sd-a64-getz st i2) (xav-sd-shl (xav-sd-a64-getz st i3) i4)))
+      (mul (xav-sd-mul (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3)))
+      (madd (xav-sd-add (xav-sd-mul (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3)) (xav-sd-a64-getz st i4)))
+      (and-bm (if (and (equal i3 0) (fixnump i4) (fx< i4 63)) (xav-sd-and (xav-sd-a64-getz st i2) (- (xav-sd-pow2 (fx+ i4 1)) 1))
+                (xav-sd-taint-if (xav-sd-a64-getz st i2))))
+      (and-r (xav-sd-and-rr (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3)))
+      (eor-r (xav-sd-bitop-or-xor (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3)))
+      (ubfm (let ((v (xav-sd-a64-getz st i2)))
+              (cond
+                ((equal i4 63) (xav-sd-shr v i3))
+                ((fx>= i4 i3)
+                 (if (xav-sd-tp-p v) (xav-sd-taint-if v)
+                   (let ((m (- (xav-sd-pow2 (fx+ (fx- i4 i3) 1)) 1)))
+                     (xav-sd-iv 0 (if (and (equal i3 0) (xav-sd-int-p v) (>= (at v 1) 0) (< (at v 2) m)) (at v 2) m) nil))))
+                ((fx= (fx+ i4 1) i3) (xav-sd-shl v (fx- 63 i4)))
+                ((and (fixnump i3) (fixnump i4) (fx> i3 i4) (fx>= i4 0) (fx<= i3 63))
+                 (if (xav-sd-tp-p v) (xav-sd-taint-if v)
+                   (let* ((sh (fx- 64 i3)) (m (- (xav-sd-pow2 (fx+ i4 1)) 1))
+                          (hi0 (if (and (xav-sd-int-p v) (>= (at v 1) 0) (< (at v 2) m)) (at v 2) m))
+                          (al (xav-sd-almul (xav-sd-almin (xav-sd-al v) (xav-sd-pow2 (fx+ i4 1))) (xav-sd-pow2 sh))))
+                     (xav-sd-ivx 0 (* hi0 (xav-sd-pow2 sh)) nil al nil))))
+                (t (xav-sd-taint-if v)))))
+      (csel (xav-sd-sel st i4 i2 i3 t))
+      (else nil))))
+
+;; `subs`/`adds` immediate: the destination gets the difference/sum; `subs xd, xn, #k` records a compare of `xn` with
+;; `k` (on `xn` itself when it survives, else on the result as a `subk` record).
+(def- xav-sd-a64-subs ((st vec) (ins list) (nid str)) -> (pair any str)
+  (let* ((op (car ins)) (d (nth 1 ins)) (s (nth 2 ins))
+         (k (if (or (eq op 'subs-i12) (eq op 'adds-i12)) (* (nth 3 ins) 4096) (nth 3 ins)))
+         (sub-p (or (eq op 'subs-i) (eq op 'subs-i12)))
+         (s1 (xav-sd-name st s (cat nid ":" (str s))))
+         (v (xav-sd-addk (xav-sd-get s1 s) (if sub-p (- 0 k) k)))
+         (s2 (xav-sd-a64-set s1 d v)))
+    (cons (xav-sd-cc s2 (cond ((not sub-p) nil) ((or (equal d 31) (not (equal d s))) (vec s k)) (t (vec d 'subk k)))) "")))
+
+;; Pair load/store of two 8-byte GPRs at `[base + d]` and `[base + d + 8]` (`wb`: pre-index store / post-index load
+;; that also moves the base by `d`; register 31 as data is XZR). Both halves of a load are validated against the
+;; pre-instruction `base` before committing `a`/`b`, so overwriting `base` with `a` never skips the second check.
+(def- xav-sd-a64-pair ((st vec) a b base d (kind i64) (wb bool) (ctx vec)) -> (pair any str)
+  (let* ((s0 (if (and wb (fx= kind 1)) (xav-sd-set st base (xav-sd-addk (xav-sd-get st base) d)) st))
+         (off (if wb 0 d)))
+    (if (fx= kind 1)
+      (let ((r1 (xav-sd-mem s0 base -1 1 off 8 1 (xav-sd-a64-r31 (list a)) nil nil nil nil ctx)))
+        (if (null (car r1)) r1
+          (xav-sd-mem (car r1) base -1 1 (+ off 8) 8 1 (xav-sd-a64-r31 (list b)) nil nil nil nil ctx)))
+      (let ((r1 (xav-sd-mem s0 base -1 1 off 8 0 nil (xav-sd-a64-r31 (list a)) nil nil nil ctx)))
+        (if (null (car r1)) r1
+          (let ((r2 (xav-sd-mem s0 base -1 1 (+ off 8) 8 0 nil (xav-sd-a64-r31 (list b)) nil nil nil ctx)))
+            (if (null (car r2)) r2
+              (let* ((sa (car r1)) (sb (car r2))
+                     (fl (fxor (at sa 4) (at sb 4)))
+                     (sk (if (> (at sa 5) (at sb 5)) (at sa 5) (at sb 5)))
+                     (s1 (xav-sd-mk-st (at s0 0) (at s0 1) (at s0 2) (at s0 3) fl sk))
+                     (s2 (if (and (fixnump a) (fx>= a 0) (fx< a 31)) (xav-sd-set s1 a (xav-sd-get sa a)) s1))
+                     (s3 (if (and (fixnump b) (fx>= b 0) (fx< b 31)) (xav-sd-set s2 b (xav-sd-get sb b)) s2)))
+                (cons (if wb (xav-sd-set s3 base (xav-sd-addk (xav-sd-get s0 base) d)) s3) "")))))))))
+
+;; AArch64 memory and generic transfer: modeled loads/stores/atomics go through xav-sd-mem, GPR-to-FP/SIMD moves of a
+;; tracked pointer fail, any other memory form through a tracked pointer fails, and the rest is unmodeled.
+(def- xav-sd-a64-mem ((st vec) (ins list) (rows map) (ctx vec)) -> (pair any str)
+  (let* ((op (car ins)) (mo (xav-sd-a64-mem-op ins)) (where (xav-sd-where ctx)) (g2f (xav-sd-a64-g2f-src ins)))
+    (cond
+      ((and (not (null g2f)) (xav-sd-tp-p (xav-sd-a64-getz st g2f))) (cons nil (cat where "static- or frame-derived GPR moved into an FP/SIMD register")))
+      ((not (null mo))
+       (let* ((m (nth 0 mo)) (vals (nth 1 mo)) (dsts (nth 2 mo)) (kind (at m 0)))
+         (xav-sd-mem st (at m 1) (at m 2) (at m 3) (at m 4) (at m 5) kind (xav-sd-a64-r31 vals) (xav-sd-a64-r31 dsts) (nth 3 mo)
+           (and (null vals) (null dsts)) (fx= kind 2) ctx)))
+      (t
+       (let ((rm (xav-sd-a64-rmask ins)) (wm (xav-a64-gpr-write-mask ins)))
+         (if (and (xav-sd-a64-memish-p op) (xav-sd-mask-tp-p st rm 0))
+           (cons nil (cat where "unsupported memory form " (str op) " through a tracked pointer"))
+           (let ((r (xav-sd-generic st rm wm 0 ctx)))
+             (if (null (car r)) r (cons (if (xav-sd-a64-flags-p op) (xav-sd-cc (car r) nil) (car r)) "")))))))))
+
+;; Keep only general-purpose register numbers `0..30` of `rs` (in order).
+(def- xav-sd-a64-r31 (rs) -> list
+  (cond ((null rs) nil) ((and (fixnump (car rs)) (fx>= (car rs) 0) (fx< (car rs) 31)) (cons (car rs) (xav-sd-a64-r31 (cdr rs)))) (t (xav-sd-a64-r31 (cdr rs)))))
+
+;;; ---- CFG structure: blocks, reverse postorder, loop heads ----
+;;; A block starts at instruction 0 or at a label; the interpreter walks a block through conditional branches (whose
+;;; taken edges flow to their labels) until it reaches a label, a jump, or a terminator. Blocks are processed in reverse
+;;; postorder passes over a dirty set (each block at most once per pass) and only loop heads (targets of retreating
+;;; edges) widen, with threshold steps capped per head before jumping to the signed limits.
+
+;; Index instructions by position and labels by key; returns `(cons idx->ins label-key->idx)`.
+(def- xav-sd-index ((insts list) (x64 bool) (i i64) (im map) (lm map)) -> (pair map map)
+  (if (null insts)
+    (cons im lm)
+    (let* ((ins (car insts))
+           (lbl-p (if x64 (equal (car ins) 0) (eq (car ins) 'lbl))))
+      (xav-sd-index (cdr insts) x64 (fx+ i 1) (put im i ins) (if (and lbl-p (pairp (cdr ins))) (put lm (xav-lbl-key (nth 1 ins)) i) lm)))))
+
+;; True when `ins` is a label.
+(def- xav-sd-lbl-ins-p ((ins list) (x64 bool)) -> bool (if x64 (equal (car ins) 0) (eq (car ins) 'lbl)))
+
+;; True when `ins` never falls through (return, jump, indirect jump, trap call).
+(def- xav-sd-stop-p ((ins list) (x64 bool)) -> bool
+  (let ((op (car ins)))
+    (if x64
+      (or (equal op 21) (equal op 60) (equal op 7) (equal op 8) (and (equal op 9) (equal (nth 1 ins) "rt_prim_oob")))
+      (or (eq op 'ret) (eq op 'br) (eq op 'brk) (eq op 'b) (and (eq op 'bl) (equal (nth 1 ins) "rt_prim_oob"))))))
+
+;; Local branch target label operand of `ins`, or nil.
+(def- xav-sd-br-lbl ((ins list) (x64 bool)) -> any
+  (let ((op (car ins)))
+    (cond
+      (x64 (cond ((or (equal op 5) (equal op 6)) (nth 2 ins)) ((or (equal op 7) (equal op 8)) (nth 1 ins)) (t nil)))
+      ((or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz)) (nth 2 ins))
+      ((or (eq op 'tbz) (eq op 'tbnz)) (nth 3 ins))
+      ((eq op 'b) (nth 1 ins))
+      (t nil))))
+
+;; Branch target index of label `l`, or -1 (a branch leaving the function).
+(def- xav-sd-tgt ((lm map) l) -> i64 (get-or lm (xav-lbl-key l) -1))
+
+;; Block successor map `block-start -> successor block starts`, extracted in one pass over the instructions.
+(def- xav-sd-succs ((im map) (lm map) (n i64) (x64 bool)) -> map (xav-sd-succs-loop im lm 0 n x64 0 nil (map)))
+;; Walk instruction `i` inside the block starting at `b` (`acc` its successors so far).
+(def- xav-sd-succs-loop ((im map) (lm map) (i i64) (n i64) (x64 bool) (b i64) (acc list) (m map)) -> map
+  (cond
+    ((fx>= i n) (put m b acc))
+    ((and (fx> i b) (xav-sd-lbl-ins-p (get im i) x64)) (xav-sd-succs-loop im lm i n x64 i nil (put m b (cons i acc))))
+    (t (let* ((ins (get im i)) (l (xav-sd-br-lbl ins x64)) (tj (if (null l) -1 (xav-sd-tgt lm l)))
+              (acc1 (if (fx>= tj 0) (cons tj acc) acc)))
+         (if (xav-sd-stop-p ins x64)
+           (xav-sd-skip-to-lbl im lm (fx+ i 1) n x64 (put m b acc1))
+           (xav-sd-succs-loop im lm (fx+ i 1) n x64 b acc1 m))))))
+;; Skip unreachable instructions after a terminator until the next label (which starts a fresh block).
+(def- xav-sd-skip-to-lbl ((im map) (lm map) (i i64) (n i64) (x64 bool) (m map)) -> map
+  (cond ((fx>= i n) m)
+        ((xav-sd-lbl-ins-p (get im i) x64) (xav-sd-succs-loop im lm i n x64 i nil m))
+        (t (xav-sd-skip-to-lbl im lm (fx+ i 1) n x64 m))))
+
+;; Reverse postorder of the blocks reachable from block 0 (iterative DFS; each finished block is consed onto `acc`).
+(def- xav-sd-rpo ((succ map) stk (seen map) (acc list)) -> list
+  (if (null stk)
+    acc
+    (let* ((top (car stk)) (b (car top)) (rest (cdr top)))
+      (cond
+        ((null rest) (xav-sd-rpo succ (cdr stk) seen (cons b acc)))
+        ((has seen (car rest)) (xav-sd-rpo succ (cons (cons b (cdr rest)) (cdr stk)) seen acc))
+        (t (xav-sd-rpo succ (cons (cons (car rest) (get-or succ (car rest) nil)) (cons (cons b (cdr rest)) (cdr stk)))
+             (put seen (car rest) t) acc))))))
+
+;; Map each block in `order` to its position.
+(def- xav-sd-pos ((order list) (i i64) (m map)) -> map (if (null order) m (xav-sd-pos (cdr order) (fx+ i 1) (put m (car order) i))))
+
+;; Loop heads: targets of retreating edges (successor position <= source position).
+(def- xav-sd-heads ((order list) (succ map) (pos map) (m map)) -> map
+  (if (null order)
+    m
+    (xav-sd-heads (cdr order) succ pos
+      (xav-sd-heads-of (get-or succ (car order) nil) (get pos (car order)) pos m))))
+;; Mark the successors `ss` of a block at position `p` that close a cycle.
+(def- xav-sd-heads-of (ss (p i64) (pos map) (m map)) -> map
+  (cond ((null ss) m) ((and (has pos (car ss)) (fx<= (get pos (car ss)) p)) (xav-sd-heads-of (cdr ss) p pos (put m (car ss) t)))
+        (t (xav-sd-heads-of (cdr ss) p pos m))))
+
+;;; ---- Fixpoint driver ----
+;;; `g` = `#(im lm n x64 rows fn thresholds sums fm ctx-p heads order isr-p pos)`; the world `w` = `#(in visits dirty memo
+;;; exit flags stk)`: block in-states, visit counts, blocks pending in the current or next pass, the context memo shared
+;;; by the whole module audit, the join of every state that leaves the function (returns and tail calls), and the flag
+;;; bits and incoming stack extent of every path that returns or stops (summary facts must cover trapping paths too).
+
+;; World accessors.
+(def- xav-sd-w (in vis dirty memo exit (fl i64) stk) -> vec (vec in vis dirty memo exit fl stk))
+;; Fold the flag bits and incoming stack extent of a state that leaves the function or stops into the world summary.
+(def- xav-sd-w-acc ((w vec) (st vec)) -> vec
+  (xav-sd-w (at w 0) (at w 1) (at w 2) (at w 3) (at w 4) (fxor (at w 5) (at st 4)) (if (> (at st 5) (at w 6)) (at st 5) (at w 6))))
+
+;; Merge state `st` flowing from the block starting at `b` into the entry of block `j`. Only a retreating edge into a
+;; loop head widens (with per-register and per-slot counts so unrelated live values do not prematurely exhaust another
+;; register's threshold budget; after 2 changes per key, with thresholds; after 10 per key or 128 total, to signed
+;; limits). Returns `(vec w err)`.
+(def- xav-sd-flow ((b i64) (j i64) (st vec) (g vec) (w vec)) -> vec
+  (let* ((w0 (xav-sd-w-acc w st))
+         (in (at w0 0)) (vis (at w0 1)) (old (get-or in j nil))
+         (back (and (has (at g 10) j) (>= (get-or (at g 13) b 0) (get-or (at g 13) j 0))))
+         (bk (fx- -1 j)) (bi (if back (get-or vis bk nil) nil))
+         (tv (if (vecp bi) (at bi 0) 0))
+         (wd (if (and back (not (null old)))
+               (vec tv (xav-sd-dyn-th (at g 6) j old st) (if (vecp bi) (at bi 1) (map)) (if (vecp bi) (at bi 2) (map)))
+               nil))
+         (jr (xav-sd-join-st-w old st wd (cat "J" (str j))))
+         (new (at jr 0)))
+    (cond
+      ((xav-sd-st-eq old new) (vec w0 ""))
+      (t (let ((e (xav-sd-fesc-err new (vec (at g 5) j (at g 3)))))
+           (if (not (equal e ""))
+             (vec w0 e)
+             (vec (xav-sd-w (put in j new)
+                    (if (and back (not (null old))) (put vis bk (vec (fx+ tv 1) (at jr 1) (at jr 2))) vis)
+                    (put (at w0 2) j t) (at w0 3) (at w0 4) (at w0 5) (at w0 6))
+                  "")))))))
+
+;; Widening threshold bundle `#(pri-base pri-regs dpri fb-base fb-regs dfb)` at loop head `j`: loop-guard
+;; thresholds (plus invariant register bounds of loop-guard register-vs-register compares) take priority over
+;; function-wide fallback thresholds (plus other invariant register bounds).
+(def- xav-sd-dyn-th ((tht vec) (j i64) old (st vec)) -> vec
+  (let* ((pb (get-or (at tht 2) j '(0))) (pr (get-or (at tht 3) j (map)))
+         (fb (at tht 0)) (fr (at tht 1))
+         (rrh (get-or (at tht 5) j nil))
+         (dm (if (null old) (cons (map) (map)) (xav-sd-th-regs (at old 0) (at st 0) (at old 3) (at st 3) rrh)))
+         (dpri (if (fx= (map-len (car dm)) 0) nil (map-keys (car dm))))
+         (dfb (if (fx= (map-len (cdr dm)) 0) nil (map-keys (cdr dm)))))
+    (vec (xav-sd-th-add pb dpri) pr dpri (xav-sd-th-add fb dfb) fr dfb)))
+;; Finite bounds (with neighbors) of the integer registers equal in maps `a` and `b`, split into `(cons pri-map all-map)`
+;; where `pri-map` holds registers in loop-guard register-compare set `rrh`.
+(def- xav-sd-th-regs ((a map) (b map) da db rrh) -> (pair map map)
+  (map-fold (lambda ((acc pair) k v) -> (pair map map)
+              (if (not (and (xav-sd-int-p v) (equal v (get-or b k db)))) acc
+                (let* ((m1 (xav-sd-th-put-bnd (cdr acc) v))
+                       (p1 (if (and (not (null rrh)) (has rrh k)) (xav-sd-th-put-bnd (car acc) v) (car acc))))
+                  (cons p1 m1))))
+            (cons (map) (map)) a))
+;; Insert finite lower/upper bounds (with neighbors) of integer value `v` into set `m`.
+(def- xav-sd-th-put-bnd ((m map) (v vec)) -> map
+  (let ((a1 (if (> (at v 1) (xav-sd-min)) (put (put (put m (- (at v 1) 1) t) (at v 1) t) (+ (at v 1) 1) t) m)))
+    (if (< (at v 2) (xav-sd-max)) (put (put (put a1 (- (at v 2) 1) t) (at v 2) t) (+ (at v 2) 1) t) a1)))
+
+;; Interpret the block starting at `j` from its in-state; returns `(vec w err)`.
+(def- xav-sd-block ((j i64) (g vec) (w vec)) -> vec (xav-sd-walk j j (get (at w 0) j) t g w))
+
+;; Interpret instruction `j` (of the block starting at `b`) in state `st` and continue along the fall-through path.
+(def- xav-sd-walk ((b i64) (j i64) (st vec) (first bool) (g vec) (w vec)) -> vec
+  (let* ((im (at g 0)) (n (at g 2)) (x64 (at g 3)))
+    (if (fx>= j n)
+      (vec w "")
+      (let ((ins (get im j)))
+        (cond
+          ((and (xav-sd-lbl-ins-p ins x64) (not first)) (xav-sd-flow b j st g w))
+          ((if x64 (equal (car ins) 60) (eq (car ins) 'br))
+           (vec w (cat (xav-sd-where (vec (at g 5) j x64)) "indirect jump in a module with static storage")))
+          ((xav-sd-call-p ins x64) (xav-sd-walk-call b j ins st g w nil))
+          ((xav-sd-tail-p ins x64 g) (xav-sd-walk-call b j ins st g w t))
+          ((if x64 (equal (car ins) 21) (eq (car ins) 'ret)) (xav-sd-exit st (vec (at g 5) j x64) g w))
+          (t (let* ((ctx (vec (at g 5) j x64))
+                    (r (if x64 (xav-sd-x64-step st ins (at g 4) ctx) (xav-sd-a64-step st ins (at g 4) ctx))))
+               (if (not (equal (cdr r) "")) (vec w (cdr r)) (xav-sd-ctl b j ins (car r) g w)))))))))
+
+;; True when `ins` calls something other than the bounds trap.
+(def- xav-sd-call-p ((ins list) (x64 bool)) -> bool
+  (if x64
+    (or (equal (car ins) 59) (and (equal (car ins) 9) (not (equal (nth 1 ins) "rt_prim_oob"))))
+    (or (eq (car ins) 'blr) (and (eq (car ins) 'bl) (not (equal (nth 1 ins) "rt_prim_oob"))))))
+
+;; True when `ins` jumps out of the function (a tail call or an unknown target) rather than to a local label.
+(def- xav-sd-tail-p ((ins list) (x64 bool) (g vec)) -> bool
+  (and (if x64 (or (equal (car ins) 7) (equal (car ins) 8)) (eq (car ins) 'b))
+       (fx< (xav-sd-tgt (at g 1) (nth 1 ins)) 0) (not (equal (nth 1 ins) "rt_prim_oob"))))
+
+;; Call or tail call at `j`; a call continues with the post-call state, a tail call leaves the function.
+(def- xav-sd-walk-call ((b i64) (j i64) (ins list) (st vec) (g vec) (w vec) (tail bool)) -> vec
+  (let ((r (xav-sd-call st ins j g w tail)))
+    (cond
+      ((not (equal (at r 2) "")) (vec (at r 1) (at r 2)))
+      (tail (xav-sd-exit (at r 0) (vec (at g 5) j (at g 3)) g (at r 1)))
+      (t (xav-sd-walk b (fx+ j 1) (at r 0) nil g (at r 1))))))
+
+;; Conditional branch targeting a non-local label `tl` (`rt_prim_oob` traps; any other label is a conditional tail jump).
+(def- xav-sd-cond-tail ((taken vec) (ins list) tl (j i64) (g vec) (w vec)) -> vec
+  (if (equal tl "rt_prim_oob")
+    (vec (xav-sd-w-acc w taken) "")
+    (let ((r (xav-sd-call taken ins j g w t)))
+      (if (not (equal (at r 2) "")) (vec (at r 1) (at r 2))
+        (xav-sd-exit (at r 0) (vec (at g 5) j (at g 3)) g (at r 1))))))
+
+;; Control transfer after a non-call instruction `ins` at `j` with post-state `s1`.
+(def- xav-sd-ctl ((b i64) (j i64) (ins list) (s1 vec) (g vec) (w vec)) -> vec
+  (let* ((lm (at g 1)) (x64 (at g 3)) (op (car ins))
+         (cond-br (if x64 (or (equal op 5) (equal op 6)) (eq op 'bcond)))
+         (cz (and (not x64) (or (eq op 'cbz) (eq op 'cbnz))))
+         (tb (and (not x64) (or (eq op 'tbz) (eq op 'tbnz)))))
+    (cond
+      ((xav-sd-stop-p ins x64)
+       (if (and (if x64 (or (equal op 7) (equal op 8)) (eq op 'b)) (fx>= (xav-sd-tgt lm (nth 1 ins)) 0))
+         (xav-sd-flow b (xav-sd-tgt lm (nth 1 ins)) s1 g w)
+         (vec (xav-sd-w-acc w s1) "")))
+      ((or cond-br cz tb)
+       (let* ((tl (xav-sd-br-lbl ins x64)) (tj (xav-sd-tgt lm tl))
+              (taken (cond (cz (xav-sd-refine s1 (nth 1 ins) (if (eq op 'cbz) "e" "ne") 0))
+                           (tb (xav-sd-tb-edge s1 ins t))
+                           (t (xav-sd-edge s1 (nth 1 ins) t))))
+              (fall (cond (cz (xav-sd-refine s1 (nth 1 ins) (if (eq op 'cbz) "ne" "e") 0))
+                          (tb (xav-sd-tb-edge s1 ins nil))
+                          (t (xav-sd-edge s1 (nth 1 ins) nil))))
+              (f (cond ((null taken) (vec w ""))
+                       ((fx< tj 0) (xav-sd-cond-tail taken ins tl j g w))
+                       (t (xav-sd-flow b tj taken g w)))))
+         (cond ((not (equal (at f 1) "")) f)
+               ((null fall) f)
+               (t (xav-sd-walk b (fx+ j 1) fall nil g (at f 0))))))
+      (t (xav-sd-walk b (fx+ j 1) s1 nil g w)))))
+
+;; `tbz`/`tbnz r, #63` edges refine the sign of `r` (other bits carry no interval fact).
+(def- xav-sd-tb-edge ((st vec) (ins list) (taken bool)) -> any
+  (if (not (equal (nth 2 ins) 63))
+    st
+    (let ((clear (if (eq (car ins) 'tbz) taken (not taken))))
+      (xav-sd-refine st (nth 1 ins) (if clear "ge" "l") 0))))
+
+;; Leave the function with state `st`: outside a calling context no caller-saved register may hold a static-derived
+;; value (any of them reaches the external caller), and a frame address into the caller's frame escapes it.
+(def- xav-sd-exit ((st vec) (ctx vec) (g vec) (w vec)) -> vec
+  (let* ((x64 (at g 3)) (cs (if x64 (xav-sd-x64-csave) (xav-sd-a64-csave)))
+         (bad (if (at g 9) -1 (xav-sd-first-st st cs 0)))
+         (s1 (if (and (not (at g 9)) (xav-sd-caller-fr-p st cs 0)) (xav-sd-flag st 8) st)))
+    (if (fx>= bad 0)
+      (vec w (cat (xav-sd-where ctx) "static-derived pointer escapes through caller-saved register " (str bad) " at return"))
+      (vec (xav-sd-w-acc (xav-sd-w (at w 0) (at w 1) (at w 2) (at w 3) (if (null (at w 4)) s1 (xav-sd-join-st (at w 4) s1 nil "X")) (at w 5) (at w 6)) s1) ""))))
+
+;; First register of mask `m` holding a static-derived value, or -1.
+(def- xav-sd-first-st ((st vec) (m i64) (i i64)) -> i64
+  (cond ((fx>= i 31) -1) ((and (not (fx= (fxand m (xav-bit i)) 0)) (xav-sd-st-p (xav-sd-get st i))) i) (t (xav-sd-first-st st m (fx+ i 1)))))
+;; True when a register of mask `m` holds a frame address at or above the entry stack pointer (or unknown).
+(def- xav-sd-caller-fr-p ((st vec) (m i64) (i i64)) -> bool
+  (cond ((fx>= i 31) nil)
+        ((and (not (fx= (fxand m (xav-bit i)) 0)) (xav-sd-fr-p (xav-sd-get st i))
+              (or (null (at (xav-sd-get st i) 1)) (>= (at (xav-sd-get st i) 1) 0))) t)
+        (t (xav-sd-caller-fr-p st m (fx+ i 1)))))
+
+;; One pass over the blocks in reverse postorder, processing every dirty block once; returns `(vec w err)`.
+(def- xav-sd-pass ((order list) (g vec) (w vec)) -> vec
+  (cond
+    ((null order) (vec w ""))
+    ((not (has (at w 2) (car order))) (xav-sd-pass (cdr order) g w))
+    (t (let* ((j (car order))
+              (w1 (xav-sd-w (at w 0) (at w 1) (del (at w 2) j) (at w 3) (at w 4) (at w 5) (at w 6)))
+              (r (xav-sd-block j g w1)))
+         (if (not (equal (at r 1) "")) r (xav-sd-pass (cdr order) g (at r 0)))))))
+
+;; Passes until no block is dirty; returns `(vec w err)`. Indirect jumps are rejected, so a label the fixpoint never
+;; reaches is dead code (every edge into it was proven infeasible).
+(def- xav-sd-fix ((g vec) (w vec)) -> vec
+  (if (fx> (map-len (at w 2)) 0)
+    (let ((r (xav-sd-pass (at g 11) g w))) (if (not (equal (at r 1) "")) r (xav-sd-fix g (at r 0))))
+    (vec w "")))
+;; Add every element of `ks` to set `m`.
+(def- xav-sd-merge-set ((ks list) (m map)) -> map (if (null ks) m (xav-sd-merge-set (cdr ks) (put m (car ks) t))))
+
+;; Structured widening thresholds `#(all-th reg-th head-th head-reg-th rr-all rr-head)` extracted in one O(I) pass:
+;; only compares directly followed by an ordering conditional branch (never `e`/`ne` or `cmov`/`csel`/`cset`)
+;; contribute `{k-1, k, k+1}`, scoped per register and per loop head (header block or retreating edge) so unrelated
+;; compares never exhaust a loop counter's widening budget.
+(def- xav-sd-thresholds ((im map) (lm map) (n i64) (x64 bool) (heads map) (pos map)) -> vec
+  (let ((acc (xav-sd-th-scan im lm 0 n 0 x64 heads pos (vec (put (map) 0 t) (map) (map) (map) (map) (map)))))
+    (vec (xav-sd-sort-nums (map-keys (at acc 0)))
+         (xav-sd-sort-map (at acc 1))
+         (xav-sd-sort-map (at acc 2))
+         (xav-sd-sort-map2 (at acc 3))
+         (at acc 4) (at acc 5))))
+
+;; Scan instructions `i..n-1` (inside block `b`) into threshold accumulator `acc`.
+(def- xav-sd-th-scan ((im map) (lm map) (i i64) (n i64) (b i64) (x64 bool) (heads map) (pos map) (acc vec)) -> vec
+  (if (fx>= i n)
+    acc
+    (let* ((ins (get im i)) (b1 (if (and (fx> i 0) (xav-sd-lbl-ins-p ins x64)) i b))
+           (tj (xav-sd-ord-br-tgt im i n lm x64)))
+      (if (null tj)
+        (xav-sd-th-scan im lm (fx+ i 1) n b1 x64 heads pos acc)
+        (let* ((op (car ins))
+               (rk (cond
+                     ((and x64 (equal op 10) (fx>= (xav-list-len ins) 3) (integerp (nth 2 ins))) (cons (nth 1 ins) (nth 2 ins)))
+                     ((and x64 (equal op 28) (fx>= (xav-list-len ins) 3) (equal (nth 1 ins) (nth 2 ins))) (cons (nth 1 ins) 0))
+                     ((and x64 (equal op 12) (fx>= (xav-list-len ins) 3)) (cons (nth 1 ins) 0))
+                     ((and (not x64) (eq op 'cmp-i) (integerp (nth 2 ins))) (cons (nth 1 ins) (nth 2 ins)))
+                     ((and (not x64) (eq op 'cmp-i12) (integerp (nth 2 ins))) (cons (nth 1 ins) (* 4096 (nth 2 ins))))
+                     ((and (not x64) (eq op 'subs-i) (fx>= (xav-list-len ins) 4) (integerp (nth 3 ins))
+                           (or (equal (nth 1 ins) 31) (not (equal (nth 1 ins) (nth 2 ins)))))
+                      (cons (nth 2 ins) (nth 3 ins)))
+                     (t nil)))
+               (rr (cond
+                     ((and x64 (equal op 22) (fx>= (xav-list-len ins) 3)) (cons (nth 1 ins) (nth 2 ins)))
+                     ((and (not x64) (eq op 'cmp-r) (fx>= (xav-list-len ins) 3)) (cons (nth 1 ins) (nth 2 ins)))
+                     (t nil)))
+               (hb (if (has heads b1) b1 -1))
+               (ht (if (and (fx>= tj 0) (has heads tj) (fx>= (get-or pos b1 0) (get-or pos tj 0))) tj -1))
+               (acc1 (cond
+                       ((not (null rk)) (xav-sd-th-rec-imm acc (car rk) (cdr rk) hb ht))
+                       ((not (null rr)) (xav-sd-th-rec-rr acc (car rr) (cdr rr) hb ht))
+                       (t acc))))
+          (xav-sd-th-scan im lm (fx+ i 1) n b1 x64 heads pos acc1))))))
+
+;; Target label index (`>= 0` local, `-1` non-local) when `im[i+1]` is an ordering conditional branch, else nil.
+(def- xav-sd-ord-br-tgt ((im map) (i i64) (n i64) (lm map) (x64 bool)) -> any
+  (if (fx>= (fx+ i 1) n)
+    nil
+    (let* ((br (get im (fx+ i 1))) (op (car br))
+           (cc (cond ((and x64 (or (equal op 5) (equal op 6))) (nth 1 br))
+                     ((and (not x64) (eq op 'bcond)) (nth 1 br))
+                     (t nil)))
+           (c1 (if (null cc) "" (xav-sd-canon-cc cc))))
+      (if (or (equal c1 "") (equal c1 "e") (equal c1 "ne")) nil (xav-sd-tgt lm (xav-sd-br-lbl br x64))))))
+
+;; Insert `{0, k-1, k, k+1}` into set `m`.
+(def- xav-sd-th-put3 ((m map) k) -> map (put (put (put (put m 0 t) (- k 1) t) k t) (+ k 1) t))
+
+;; Record immediate compare `(r, k)` globally and for loop head(s) `hb`/`ht`.
+(def- xav-sd-th-rec-imm ((acc vec) r k (hb i64) (ht i64)) -> vec
+  (let* ((a0 (xav-sd-th-put3 (at acc 0) k))
+         (r0 (put (at acc 1) r (xav-sd-th-put3 (get-or (at acc 1) r (map)) k)))
+         (h1 (if (fx>= hb 0) (put (at acc 2) hb (xav-sd-th-put3 (get-or (at acc 2) hb (map)) k)) (at acc 2)))
+         (h2 (if (fx>= ht 0) (put h1 ht (xav-sd-th-put3 (get-or h1 ht (map)) k)) h1))
+         (hr1 (if (fx>= hb 0) (xav-sd-th-put-hr (at acc 3) hb r k) (at acc 3)))
+         (hr2 (if (fx>= ht 0) (xav-sd-th-put-hr hr1 ht r k) hr1)))
+    (vec a0 r0 h2 hr2 (at acc 4) (at acc 5))))
+
+;; Record `(r, k)` into `head -> (reg -> set)` map `hr`.
+(def- xav-sd-th-put-hr ((hr map) (h i64) r k) -> map
+  (let ((rm (get-or hr h (map)))) (put hr h (put rm r (xav-sd-th-put3 (get-or rm r (map)) k)))))
+
+;; Record register-vs-register ordering compare `(r1, r2)` globally and for loop head(s) `hb`/`ht`.
+(def- xav-sd-th-rec-rr ((acc vec) r1 r2 (hb i64) (ht i64)) -> vec
+  (let* ((ra (put (put (at acc 4) r1 t) r2 t))
+         (rh1 (if (fx>= hb 0) (put (at acc 5) hb (put (put (get-or (at acc 5) hb (map)) r1 t) r2 t)) (at acc 5)))
+         (rh2 (if (fx>= ht 0) (put rh1 ht (put (put (get-or rh1 ht (map)) r1 t) r2 t)) rh1)))
+    (vec (at acc 0) (at acc 1) (at acc 2) (at acc 3) ra rh2)))
+
+;; Convert `key -> set` map to `key -> sorted list`.
+(def- xav-sd-sort-map ((m map)) -> map
+  (map-fold (lambda ((out map) k v) -> map (put out k (xav-sd-sort-nums (map-keys v)))) (map) m))
+;; Convert `head -> (reg -> set)` map to `head -> (reg -> sorted list)`.
+(def- xav-sd-sort-map2 ((m map)) -> map
+  (map-fold (lambda ((out map) k v) -> map (put out k (xav-sd-sort-map v))) (map) m))
+
+;; Ascending sort of a number list (iterative bottom-up merge sort).
+(def- xav-sd-sort-nums ((xs list)) -> list (xav-sd-runs (xav-sd-singles xs nil)))
+;; Wrap every number in its own one-element run.
+(def- xav-sd-singles ((xs list) (acc list)) -> list (if (null xs) acc (xav-sd-singles (cdr xs) (cons (list (car xs)) acc))))
+;; Merge sorted number runs until a single run remains.
+(def- xav-sd-runs ((rs list)) -> list (cond ((null rs) nil) ((null (cdr rs)) (car rs)) (t (xav-sd-runs (xav-sd-pass2 rs nil)))))
+;; One pairwise merge pass over number runs.
+(def- xav-sd-pass2 ((rs list) (acc list)) -> list
+  (cond ((null rs) acc) ((null (cdr rs)) (cons (car rs) acc)) (t (xav-sd-pass2 (cdr (cdr rs)) (cons (xav-sd-merge2 (car rs) (car (cdr rs)) nil) acc)))))
+;; Merge two ascending number runs.
+(def- xav-sd-merge2 ((a list) (b list) (acc list)) -> list
+  (cond ((null a) (xav-sd-rev-onto acc b)) ((null b) (xav-sd-rev-onto acc a))
+        ((< (car b) (car a)) (xav-sd-merge2 a (cdr b) (cons (car b) acc)))
+        (t (xav-sd-merge2 (cdr a) b (cons (car a) acc)))))
+;; Prepend the reverse of `acc` onto `xs`.
+(def- xav-sd-rev-onto ((acc list) (xs list)) -> list (if (null acc) xs (xav-sd-rev-onto (cdr acc) (cons (car acc) xs))))
+
+;; Entry state outside any calling context: the stack pointer is canonical offset 0 and the caller's frame pointer is a
+;; frame address of unknown offset; everything else is untracked.
+(def- xav-sd-entry-st ((x64 bool)) -> vec
+  (xav-sd-mk-st (if x64 (put (put (map) 4 (xav-sd-fv 0)) 5 (xav-sd-fv nil)) (put (put (map) 31 (xav-sd-fv 0)) 29 (xav-sd-fv nil)))
+    (map) nil nil 0 0))
+
+;; Run the dataflow over function `nm` from entry state `st0` (`ctx-p`: inside a calling context); returns
+;; `(vec err exit memo flags stk)` (the flags and incoming extent cover every path, including ones that trap).
+(def- xav-sd-analyze ((nm str) (st0 vec) (ctx-p bool) (mc vec) memo) -> vec
+  (let* ((fe (get (at mc 1) nm)) (insts (nth 4 fe)) (x64 (at mc 0))
+         (ix (xav-sd-index insts x64 0 (map) (map))) (im (car ix)) (lm (cdr ix)) (n (map-len im))
+         (succ (xav-sd-succs im lm n x64))
+         (order (xav-sd-rpo succ (list (cons 0 (get-or succ 0 nil))) (put (map) 0 t) nil))
+         (pos (xav-sd-pos order 0 (map)))
+         (heads (xav-sd-heads order succ pos (map)))
+         (g (vec im lm n x64 (at mc 2) nm (xav-sd-thresholds im lm n x64 heads pos) (at mc 3) (at mc 1) ctx-p
+                 heads order (equal (str (nth 3 fe)) "isr") pos))
+         (r (xav-sd-fix g (xav-sd-w (put (map) 0 st0) (put (map) 0 1) (put (map) 0 t) memo nil 0 0))))
+    (vec (at r 1) (at (at r 0) 4) (at (at r 0) 3) (at (at r 0) 5) (at (at r 0) 6))))
+
+;;; ---- Calls ----
+;;; A callee summary is `#(live-in clobber flags stk isr-p)`: GPRs read before written (all registers, so a callee that
+;;; reads a caller's callee-saved register sees it), caller-saved GPRs it may write (transitively), the flag bits of
+;;; its returning paths (caller frame read 2 / written 4 / caller-frame pointer escaped 8), the highest incoming stack
+;;; byte it reads, and its `(attrs isr)` mode. A call whose live-in registers, or whose visible caller frame when the
+;;; callee touches it, hold a static- or frame-derived value re-analyzes the callee in exactly that context (frame
+;;; offsets rebased, value ids renamed, memoized per callee and context), and the callee's exit values flow back;
+;;; otherwise its clobbers become untracked. Unknown and indirect callees may not receive any tracked pointer.
+
+;; x86-64 SysV integer argument registers in order.
+(def- xav-sd-x64-args () -> list (list 7 6 2 1 8 9))
+;; AAPCS64 integer argument registers in order.
+(def- xav-sd-a64-args () -> list (list 0 1 2 3 4 5 6 7))
+;; x86-64 caller-saved GPR mask (rax, rcx, rdx, rsi, rdi, r8..r11).
+(def- xav-sd-x64-csave () -> i64 4039)
+;; AArch64 caller-saved GPR mask (x0..x17, x30).
+(def- xav-sd-a64-csave () -> i64 1074003967)
+;; Stack-pointer register number.
+(def- xav-sd-spr ((x64 bool)) -> i64 (if x64 4 31))
+
+;; Callee name of a direct call, unconditional tail jump, or conditional tail branch instruction, or nil.
+(def- xav-sd-call-tgt ((ins list) (x64 bool)) -> any
+  (let* ((op (car ins))
+         (l (cond
+              ((if x64 (or (equal op 9) (equal op 7) (equal op 8)) (or (eq op 'bl) (eq op 'b)))
+               (if (pairp (cdr ins)) (nth 1 ins) nil))
+              ((if x64 (or (equal op 5) (equal op 6)) (or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz) (eq op 'tbz) (eq op 'tbnz)))
+               (xav-sd-br-lbl ins x64))
+              (t nil))))
+    (if (and (stringp l) (not (equal l "rt_prim_oob"))) l nil)))
+
+;; Canonical offset `delta` such that caller frame offset `c` is callee offset `c - delta` (x86-64 `call` pushes the
+;; return address; tail jumps do not), given the caller's stack-pointer offset `rf`.
+(def- xav-sd-delta (rf (x64 bool) (tail bool)) -> any (if (and x64 (not tail)) (- rf 8) rf))
+
+;; Argument vector of a call: argument registers then the outgoing stack slots the callee reads, each as an abstract
+;; value paired with its position label (on an x86-64 tail jump the return address already sits at `[rf + 0]`, so
+;; stack arguments begin at `[rf + 8]`).
+(def- xav-sd-argvec ((st vec) (x64 bool) rf (nstk i64) (livein i64) (tail bool)) -> list
+  (append (xav-sd-argregs st (if x64 (xav-sd-x64-args) (xav-sd-a64-args)) livein nil)
+          (if (null rf) nil (xav-sd-argslots st (if (and x64 tail) (+ rf 8) rf) 0 nstk nil))))
+;; Register arguments (dead ones become untracked).
+(def- xav-sd-argregs ((st vec) (rs list) (livein i64) (acc list)) -> list
+  (if (null rs) (reverse acc)
+    (xav-sd-argregs st (cdr rs) livein (cons (if (fx= (fxand livein (xav-bit (car rs))) 0) nil (xav-sd-get st (car rs))) acc))))
+;; Outgoing stack argument slots `[rf + 8i]`.
+(def- xav-sd-argslots ((st vec) rf (i i64) (n i64) (acc list)) -> list
+  (if (fx>= i n) (reverse acc) (xav-sd-argslots st rf (fx+ i 1) n (cons (get-or (at st 1) (+ rf (fx* 8 i)) (at st 3)) acc))))
+
+;; Error unless every static pointer in argument vector `av` is followed by a non-negative length keeping
+;; `[off, off + len * ew)` inside its row (the slice-parameter contract), whether passed in registers, on the stack, or
+;; split across both.
+(def- xav-sd-contract (av (ctx vec)) -> str
+  (cond
+    ((null av) "")
+    ((not (xav-sd-st-p (car av))) (xav-sd-contract (cdr av) ctx))
+    ((not (xav-sd-ptr-p (car av))) (cat (xav-sd-where ctx) "static-derived value with unknown row or offset passed to a call"))
+    ((null (cdr av)) (cat (xav-sd-where ctx) "static slice passed without a length argument"))
+    (t
+     (let* ((v (car av)) (lv (car (cdr av))) (row (at v 1)) (ew (at row 7))
+            (hi (+ (at v 3) (* (xav-sd-hi lv) ew)))
+            (hi1 (if (fx= ew 1) (car (xav-sd-sum-ub v lv hi)) hi)))
+       (if (and (xav-sd-int-p lv) (>= (at lv 1) 0) (>= (at v 2) 0) (<= hi1 (at row 2)))
+         (xav-sd-contract (cdr (cdr av)) ctx)
+         (cat (xav-sd-where ctx) "static " (at row 0) " slice argument length is not provably inside the row"))))))
+
+;; True when any register of mask `m` (except the stack pointer) holds a static- or frame-derived value.
+(def- xav-sd-live-tp-p ((st vec) (m i64) (spr i64)) -> bool (xav-sd-mask-tp-p st (fxand m (fx- -1 (xav-bit spr))) 0))
+;; True when any register of mask `m` (except the stack pointer) holds a frame-derived value.
+(def- xav-sd-live-fr-p ((st vec) (m i64) (spr i64) (i i64)) -> bool
+  (cond ((fx>= i 31) nil)
+        ((and (not (fx= i spr)) (not (fx= (fxand m (xav-bit i)) 0)) (xav-sd-fr-p (xav-sd-get st i))) t)
+        (t (xav-sd-live-fr-p st m spr (fx+ i 1)))))
+;; True when any register of mask `m` holds a static-derived value.
+(def- xav-sd-live-st-p ((st vec) (m i64)) -> bool (fx>= (xav-sd-first-st st m 0) 0))
+;; True when a frame slot overlapping `[c0, +inf)` (any slot when nil) holds a static- or frame-derived value;
+;; `st-only` restricts to static-derived values.
+(def- xav-sd-slot-tp-p ((st vec) c0 (st-only bool)) -> bool
+  (map-fold (lambda ((acc bool) k v) -> bool (or acc (and (or (null c0) (> (+ k 8) c0)) (if st-only (xav-sd-st-p v) (xav-sd-tp-p v))))) nil (at st 1)))
+
+;; Call or tail call `ins` at index `j` from state `st`; returns `(vec post-state w err)`.
+(def- xav-sd-call ((st vec) (ins list) (j i64) (g vec) (w vec) (tail bool)) -> vec
+  (let* ((x64 (at g 3)) (ctx (vec (at g 5) j x64)) (tgt (xav-sd-call-tgt ins x64))
+         (ireg (if (or (equal (car ins) 59) (eq (car ins) 'blr)) (nth 1 ins) nil)))
+    (cond
+      ((and (fixnump ireg) (xav-sd-tp-p (xav-sd-get st ireg)))
+       (vec st w (cat (xav-sd-where ctx) "indirect call through a static- or frame-derived value")))
+      ((and (stringp tgt) (has (at g 8) tgt)) (xav-sd-call-in st tgt j g w ctx tail))
+      (t (xav-sd-call-unknown st g w ctx tail)))))
+
+;; Call to an unknown or indirect callee: no caller-saved register (or any register on a tail call) or visible stack
+;; slot `>= rf` may carry a static-derived value, a frame address escapes the frame, and the callee may clobber every
+;; caller-saved register.
+(def- xav-sd-call-unknown ((st vec) (g vec) (w vec) (ctx vec) (tail bool)) -> vec
+  (let* ((x64 (at g 3)) (spr (xav-sd-spr x64)) (cs (if x64 (xav-sd-x64-csave) (xav-sd-a64-csave)))
+         (chk (if tail 2147483647 cs))
+         (spv (xav-sd-get st spr)) (rf (if (xav-sd-fr-p spv) (at spv 1) nil)))
+    (cond
+      ((or (xav-sd-live-st-p st chk) (xav-sd-slot-tp-p st rf t))
+       (vec st w (cat (xav-sd-where ctx) "static-derived pointer passed to an unknown or indirect callee")))
+      (t (let ((r (if (or (xav-sd-live-tp-p st chk spr) (xav-sd-slot-tp-p st rf nil)) (xav-sd-escape-frame st ctx) (cons st ""))))
+           (if (null (car r))
+             (vec st w (cdr r))
+             (let* ((s1 (car r))
+                    (s2 (xav-sd-fclobber-below (xav-sd-call-clob s1 cs cs nil 0) rf)))
+               (vec (xav-sd-cc (if (xav-sd-flag-p s2 1) (xav-sd-fclobber s2 nil) s2) nil) w ""))))))))
+
+;; Bitmask of the registers in `args`.
+(def- xav-sd-arg-mask ((args list) (m i64)) -> i64 (if (null args) m (xav-sd-arg-mask (cdr args) (fxor m (xav-bit (car args))))))
+
+;; Update every register of `clob`: registers in `mclob` (must-written on every returning path) take their exit value in
+;; `ex` (or untracked when nil); registers only may-written join the pre-call value with the exit value so an
+;; un-overwritten static pointer is never silently dropped.
+(def- xav-sd-call-clob ((st vec) (clob i64) (mclob i64) ex delta) -> vec (xav-sd-call-clob-loop st clob mclob ex delta 0))
+;; Walk registers `i..30`.
+(def- xav-sd-call-clob-loop ((st vec) (clob i64) (mclob i64) ex delta (i i64)) -> vec
+  (cond ((fx>= i 31) st)
+        ((not (fx= (fxand clob (xav-bit i)) 0))
+         (let* ((ev (if (null ex) nil (xav-sd-back (xav-sd-get ex i) delta)))
+                (nv (if (not (fx= (fxand mclob (xav-bit i)) 0)) ev (xav-sd-join-v (xav-sd-get st i) ev))))
+           (xav-sd-call-clob-loop (xav-sd-set st i nv) clob mclob ex delta (fx+ i 1))))
+        (t (xav-sd-call-clob-loop st clob mclob ex delta (fx+ i 1)))))
+
+;; Callee exit value `v` seen by the caller: frame offsets rebased by `delta`, callee-local ids and bounds dropped
+;; (including kind-2 `or-link` alignment links so callee value ids never collide with caller ids).
+(def- xav-sd-back (v delta) -> any
+  (case (xav-sd-kd v)
+    (0 (xav-sd-ivx (at v 1) (at v 2) nil (at v 4) nil))
+    (1 (vec 1 (at v 1) (at v 2) (at v 3) (at v 4) nil))
+    (2 (xav-sd-taint))
+    (4 (if (null (at v 1)) v (xav-sd-fv (+ (at v 1) delta))))
+    (else v)))
+
+;; In-module call of `tgt` (see the section comment).
+(def- xav-sd-call-in ((st vec) (tgt str) (j i64) (g vec) (w vec) (ctx vec) (tail bool)) -> vec
+  (let* ((x64 (at g 3)) (spr (xav-sd-spr x64)) (sum (get (at g 7) tgt)) (spv (xav-sd-get st spr))
+         (rf (if (xav-sd-fr-p spv) (at spv 1) nil))
+         (region0 (not (fx= (fxand (at sum 2) 6) 0)))
+         (has-fr (xav-sd-live-fr-p st (at sum 0) spr 0))
+         (region (or region0 has-fr))
+         (nstk (if x64 (if (> (at sum 3) 8) (/ (+ (at sum 3) -1) 8) 0) (/ (+ (at sum 3) 7) 8)))
+         (ce (xav-sd-contract (xav-sd-argvec st x64 rf nstk (at sum 0) tail) ctx))
+         (ctx-p (or (xav-sd-live-tp-p st (at sum 0) spr) (and region0 (xav-sd-slot-tp-p st rf nil)))))
+    (cond
+      ((and (at g 12) (not (at sum 4))) (vec st w (cat (xav-sd-where ctx) "(attrs isr) function calls non-ISR function " tgt)))
+      ((not (equal ce "")) (vec st w ce))
+      ((and ctx-p (null rf)) (vec st w (cat (xav-sd-where ctx) "call with an unknown stack pointer while pointers are live")))
+      ((and ctx-p (at sum 4) (or (xav-sd-live-st-p st (at sum 0)) (and region (xav-sd-slot-tp-p st rf t))))
+       (vec st w (cat (xav-sd-where ctx) "static-derived value passed to (attrs isr) function " tgt)))
+      (ctx-p (xav-sd-call-ctx st tgt sum rf t g w ctx tail))
+      (t (let* ((delta (if (null rf) nil (xav-sd-delta rf x64 tail)))
+                (cfl (at sum 2)) (cstk (at sum 3))
+                (s1 (xav-sd-fclobber-below (xav-sd-call-clob st (at sum 1) (at sum 5) nil 0) rf))
+                (s1b (if (not (fx= (fxand cfl 2) 0))
+                       (let ((s1a (xav-sd-flag s1 2)))
+                         (cond ((and (null delta) (> cstk 0)) (xav-sd-stk s1a cstk))
+                               ((and (not (null delta)) (> cstk 0) (> (+ cstk delta) 0)) (xav-sd-stk s1a (+ cstk delta)))
+                               (t s1a)))
+                       s1))
+                (s2 (if (and region0 (not (fx= (fxand cfl 4) 0))) (xav-sd-flag (xav-sd-fclobber s1b rf) 4) s1b))
+                (s3 (if (xav-sd-flag-p s2 1) (xav-sd-fclobber s2 nil) s2))
+                (r (if (fx= (fxand cfl 8) 0) (cons s3 "") (xav-sd-escape-frame s3 ctx))))
+           (if (null (car r)) (vec st w (cdr r))
+             (let ((s4 (if (xav-sd-flag-p (car r) 1) (xav-sd-fclobber (car r) nil) (car r))))
+               (vec (xav-sd-cc s4 nil) w ""))))))))
+
+;; Context call: build the callee entry state, analyze (or reuse) it, and apply its exit state.
+(def- xav-sd-call-ctx ((st vec) (tgt str) (sum vec) rf (region bool) (g vec) (w vec) (ctx vec) (tail bool)) -> vec
+  (let* ((x64 (at g 3)) (delta (xav-sd-delta rf x64 tail))
+         (ent (xav-sd-ctx-entry st (at sum 0) delta rf region x64 tail))
+         (key (cat tgt "|" (format-sexp (xav-sd-st-key ent))))
+         (memo (at w 3)) (hit (get-or memo key nil)))
+    (cond
+      ((and (null hit) (fx>= (map-len memo) 4096)) (vec st w (cat (xav-sd-where ctx) "too many static calling contexts")))
+      (t
+       (let* ((res (if (null hit)
+                     (let ((a (xav-sd-analyze tgt ent t (vec x64 (at g 8) (at g 4) (at g 7)) memo)))
+                       (vec (vec (at a 0) (at a 1)) (put (at a 2) key (vec (at a 0) (at a 1)))))
+                     (vec hit memo)))
+              (out (at (at res 0) 1)) (err (at (at res 0) 0))
+              (w1 (xav-sd-w (at w 0) (at w 1) (at w 2) (at res 1) (at w 4) (at w 5) (at w 6))))
+         (if (not (equal err ""))
+           (vec st w1 (cat (xav-sd-where ctx) "in context call to " tgt ": " err))
+           (let ((r (xav-sd-ctx-post st out (at sum 1) (at sum 5) delta rf region ctx)))
+             (if (null (car r)) (vec st w1 (cdr r)) (vec (xav-sd-cc (car r) nil) w1 "")))))))))
+
+;; Callee entry state for a context call: live-in registers and caller frame slots at or above the caller's stack
+;; pointer (plus any red-zone slots except the x86-64 call return slot when a frame pointer is passed), rebased by
+;; `delta` with value ids renamed to `A<k>`.
+(def- xav-sd-ctx-entry ((st vec) (livein i64) delta rf (region bool) (x64 bool) (tail bool)) -> vec
+  (let* ((spr (xav-sd-spr x64))
+         (regs (xav-sd-ctx-regs st (fxand livein (fx- -1 (xav-bit spr))) delta 0 (map)))
+         (has-fr (xav-sd-live-fr-p st livein spr 0))
+         (slots (if region
+                  (map-fold (lambda ((m map) k v) -> map
+                              (cond
+                                ((>= k rf) (put m (- k delta) (xav-sd-rebase v delta)))
+                                ((> (+ k 8) rf)
+                                 (let ((rv (if (and x64 (not tail)) (xav-sd-residue (xav-sd-rebase v delta)) (xav-sd-rebase v delta))))
+                                   (if (null rv) m (put m (- k delta) rv))))
+                                ((and has-fr (not (and x64 (not tail) (= k (- rf 8))))) (put m (- k delta) (xav-sd-rebase v delta)))
+                                (t m)))
+                            (map) (at st 1))
+                  (map)))
+         (ren (xav-sd-ren-slots (xav-sd-sort-nums (map-keys slots)) slots (xav-sd-ren-regs regs 0 (map)))))
+    (xav-sd-mk-st (put (xav-sd-ren-map regs ren) spr (xav-sd-fv 0)) (xav-sd-ren-map slots ren) nil (at st 3) (fxand (at st 4) 1) 0)))
+;; Rebased live-in registers.
+(def- xav-sd-ctx-regs ((st vec) (m i64) delta (i i64) (acc map)) -> map
+  (cond ((fx>= i 31) acc)
+        ((not (fx= (fxand m (xav-bit i)) 0))
+         (let ((v (xav-sd-rebase (xav-sd-get st i) delta))) (xav-sd-ctx-regs st m delta (fx+ i 1) (if (null v) acc (put acc i v)))))
+        (t (xav-sd-ctx-regs st m delta (fx+ i 1) acc))))
+;; Caller value `v` seen by the callee: frame offsets rebased by `-delta`.
+(def- xav-sd-rebase (v delta) -> any (if (and (xav-sd-fr-p v) (not (null (at v 1)))) (xav-sd-fv (- (at v 1) delta)) v))
+;; Assign `A<k>` names to the value ids of registers `i..30` in order.
+(def- xav-sd-ren-regs ((regs map) (i i64) (ren map)) -> map
+  (if (fx>= i 31) ren (xav-sd-ren-regs regs (fx+ i 1) (xav-sd-ren-add ren (get-or regs i nil)))))
+;; Then of the slots in ascending offset order.
+(def- xav-sd-ren-slots ((ks list) (slots map) (ren map)) -> map
+  (if (null ks) ren (xav-sd-ren-slots (cdr ks) slots (xav-sd-ren-add ren (get slots (car ks))))))
+;; Name the id of value `v` if new.
+(def- xav-sd-ren-add ((ren map) v) -> map
+  (let ((id (xav-sd-id v))) (if (or (null id) (has ren id)) ren (put ren id (cat "A" (str (map-len ren)))))))
+;; Apply renaming `ren` to every value of map `m` (bounds on unnamed ids are dropped).
+(def- xav-sd-ren-map ((m map) (ren map)) -> map (map-fold (lambda ((acc map) k v) -> map (put acc k (xav-sd-ren-v v ren))) (map) m))
+;; Renamed value.
+(def- xav-sd-ren-v (v (ren map)) -> any
+  (let ((ub (xav-sd-ub v)))
+    (case (xav-sd-kd v)
+      (0 (vec 0 (at v 1) (at v 2) (if (null (at v 3)) nil (get ren (at v 3))) (at v 4) (xav-sd-ren-ub ub ren)
+            (if (and (not (null (at v 6))) (has ren (car (at v 6)))) (cons (get ren (car (at v 6))) (cdr (at v 6))) nil)))
+      (1 (vec 1 (at v 1) (at v 2) (at v 3) (at v 4) (xav-sd-ren-ub ub ren)))
+      (2 (if (and (fx>= (vec-len v) 3) (has ren (at v 1))) (vec 2 (get ren (at v 1)) (at v 2)) (xav-sd-taint)))
+      (else v))))
+;; Renamed symbolic bound, or nil when its id is not passed.
+(def- xav-sd-ren-ub (ub (ren map)) -> any (if (and (not (null ub)) (has ren (nth 1 ub))) (list (nth 0 ub) (get ren (nth 1 ub)) (nth 2 ub)) nil))
+
+;; Deterministic printable key of a state (rows by label, including caller escaped-frame bit 1).
+(def- xav-sd-st-key ((st vec)) -> list
+  (list (xav-sd-map-key (at st 0)) (xav-sd-map-key (at st 1)) (xav-sd-vkey (at st 3)) (fxand (at st 4) 1)))
+;; Sorted `(key . value-key)` list of a map with integer keys.
+(def- xav-sd-map-key ((m map)) -> list (xav-sd-map-key-loop (xav-sd-sort-nums (map-keys m)) m nil))
+;; Walk sorted keys.
+(def- xav-sd-map-key-loop ((ks list) (m map) (acc list)) -> list
+  (if (null ks) (reverse acc) (xav-sd-map-key-loop (cdr ks) m (cons (list (car ks) (xav-sd-vkey (get m (car ks)))) acc))))
+;; Printable key of an abstract value.
+(def- xav-sd-vkey (v) -> any
+  (case (xav-sd-kd v)
+    (0 (list 'i (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6)))
+    (1 (list 'p (at (at v 1) 0) (at v 2) (at v 3) (at v 4) (at v 5)))
+    (2 (if (fx>= (vec-len v) 3) (list 't (at v 1) (at v 2)) 't))
+    (4 (list 'f (at v 1)))
+    (else 'n)))
+
+;; Apply a context callee's exit state `ex` (nil when it never returns): its clobbered caller-saved registers take the
+;; exit values (joining pre-call values for registers not must-written), the visible caller frame takes the exit slots
+;; and default, and a callee frame escape is the caller's.
+(def- xav-sd-ctx-post ((st vec) ex (clob i64) (mclob i64) delta rf (region bool) (ctx vec)) -> (pair any str)
+  (if (null ex)
+    (cons (xav-sd-fclobber-below (xav-sd-call-clob st clob mclob nil 0) rf) "")
+    (let* ((s1 (xav-sd-fclobber-below (xav-sd-call-clob st clob mclob ex delta) rf))
+           (s2 (if region
+                 (let* ((sm (map-fold (lambda ((m map) k v) -> map
+                                        (let ((ck (+ k delta)))
+                                          (cond
+                                            ((>= ck rf) (put m ck (xav-sd-back v delta)))
+                                            ((> (+ ck 8) rf)
+                                             (let ((rv (xav-sd-join-res (get-or m ck nil) (xav-sd-residue (xav-sd-back v delta)))))
+                                               (if (null rv) m (put m ck rv))))
+                                            (t m))))
+                                      (map-fold (lambda ((m map) k _v) -> map (if (>= k rf) (del m k) m)) (at s1 1) (at s1 1))
+                                      (at ex 1)))
+                        (df (xav-sd-join-v (at s1 3) (xav-sd-back (at ex 3) delta)))
+                        (fl (fxor (at s1 4) (fxand (at ex 4) 6)))
+                        (sk (if (and (> (at ex 5) 0) (not (null delta)) (> (+ (at ex 5) delta) (at s1 5))) (+ (at ex 5) delta) (at s1 5))))
+                   (xav-sd-mk-st (at s1 0) sm (at s1 2) df fl sk))
+                 s1))
+           (r (if (not (fx= (fxand (at ex 4) 9) 0)) (xav-sd-escape-frame s2 ctx) (cons s2 ""))))
+      (if (null (car r)) r
+        (cons (if (xav-sd-flag-p (car r) 1) (xav-sd-fclobber (car r) nil) (car r)) "")))))
+
+;;; ---- Summaries: liveness, clobbers, and must-clobbers ----
+
+;; In-module callee of a direct call, unconditional tail jump, or non-local conditional tail branch, or nil.
+(def- xav-sd-mod-tgt ((ins list) (x64 bool) (fm map) (lm map)) -> any
+  (let ((tg (xav-sd-call-tgt ins x64)))
+    (if (and (stringp tg) (has fm tg) (or (xav-sd-call-p ins x64) (fx< (xav-sd-tgt lm tg) 0))) tg nil)))
+
+;; True when `ins` transfers to an unknown external function (call, tail jump, or non-local conditional branch).
+(def- xav-sd-unk-call-p ((ins list) (x64 bool) (fm map) (lm map)) -> bool
+  (cond
+    ((xav-sd-call-p ins x64) (null (xav-sd-mod-tgt ins x64 fm lm)))
+    (t (let ((tg (xav-sd-call-tgt ins x64))) (and (stringp tg) (fx< (xav-sd-tgt lm tg) 0) (not (has fm tg)))))))
+
+;; Caller-saved registers a function may write (directly or through its callees; unknown callees clobber all).
+(def- xav-sd-clobber ((insts list) (x64 bool) (sums map) (fm map) (lm map) (m i64)) -> i64
+  (if (null insts)
+    (fxand m (if x64 (xav-sd-x64-csave) (xav-sd-a64-csave)))
+    (let* ((ins (car insts)) (tg (xav-sd-mod-tgt ins x64 fm lm))
+           (cl (cond
+                 ((stringp tg) (at (get sums tg) 1))
+                 ((xav-sd-unk-call-p ins x64 fm lm) -1)
+                 (x64 (bind (_r w _a _b) (xav-amir-rw-masks ins) w))
+                 (t (xav-a64-gpr-write-mask ins)))))
+      (xav-sd-clobber (cdr insts) x64 sums fm lm (fxor m (fxand cl (fx- -1 m)))))))
+
+;; True when `ins` is a conditional branch instruction.
+(def- xav-sd-cond-br-p ((ins list) (x64 bool)) -> bool
+  (let ((op (car ins)))
+    (if x64 (or (equal op 5) (equal op 6)) (or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz) (eq op 'tbz) (eq op 'tbnz)))))
+
+;; GPRs unconditionally overwritten by `ins` (excludes conditional branches/moves and unknown calls).
+(def- xav-sd-must-wr ((ins list) (x64 bool) (sums map) (fm map) (lm map)) -> i64
+  (let ((tg (xav-sd-mod-tgt ins x64 fm lm)) (op (car ins)))
+    (cond
+      ((xav-sd-cond-br-p ins x64) 0)
+      ((stringp tg) (at (get sums tg) 5))
+      ((xav-sd-unk-call-p ins x64 fm lm) 0)
+      (x64 (if (or (equal op 76) (equal op 145)) 0 (bind (_r w _a _b) (xav-amir-rw-masks ins) w)))
+      (t (xav-a64-gpr-write-mask ins)))))
+
+;; Caller-saved registers overwritten on EVERY path from entry to return (forward intersection over the CFG).
+(def- xav-sd-must-clob ((insts list) (x64 bool) (sums map) (fm map)) -> i64
+  (let* ((ix (xav-sd-index insts x64 0 (map) (map))) (im (car ix)) (lm (cdr ix)) (n (map-len im))
+         (cs (if x64 (xav-sd-x64-csave) (xav-sd-a64-csave)))
+         (in0 (xav-sd-mclob-fix im lm n x64 sums fm cs (put (map) 0 0) t)))
+    (fxand (xav-sd-mclob-exits im lm 0 n x64 sums fm in0 cs) cs)))
+
+;; Iterate forward must-write masks until convergence (`in` maps instruction index -> must-written mask before `i`).
+(def- xav-sd-mclob-fix ((im map) (lm map) (n i64) (x64 bool) (sums map) (fm map) (cs i64) (in map) (ch bool)) -> map
+  (if (not ch) in
+    (let ((r (xav-sd-mclob-pass im lm 0 n x64 sums fm cs in nil)))
+      (xav-sd-mclob-fix im lm n x64 sums fm cs (car r) (cdr r)))))
+
+;; One forward pass over instructions `i..n-1`; returns `(cons in-map changed-p)`.
+(def- xav-sd-mclob-pass ((im map) (lm map) (i i64) (n i64) (x64 bool) (sums map) (fm map) (cs i64) (in map) (ch bool)) -> (pair map bool)
+  (cond
+    ((fx>= i n) (cons in ch))
+    ((not (has in i))
+     (xav-sd-mclob-pass im lm (fx+ i 1) n x64 sums fm cs in ch))
+    (t
+     (let* ((ins (get im i)) (w (fxand (xav-sd-must-wr ins x64 sums fm lm) cs))
+            (m (get in i)) (out (fxor m (fxand w (fx- -1 m))))
+            (r (xav-sd-mclob-push (xav-sd-isuccs ins i n lm x64) out in ch)))
+       (xav-sd-mclob-pass im lm (fx+ i 1) n x64 sums fm cs (car r) (cdr r))))))
+
+;; Intersect `out` into each successor `s` of `ss`.
+(def- xav-sd-mclob-push ((ss list) (out i64) (in map) (ch bool)) -> (pair map bool)
+  (if (null ss) (cons in ch)
+    (let* ((s (car ss)) (has-s (has in s)) (old (if has-s (get in s) out)) (nw (fxand old out)))
+      (xav-sd-mclob-push (cdr ss) out (if (and has-s (fx= old nw)) in (put in s nw)) (or ch (not has-s) (not (fx= old nw)))))))
+
+;; Intersect must-written masks across all reachable `ret` and tail-call exit sites.
+(def- xav-sd-mclob-exits ((im map) (lm map) (i i64) (n i64) (x64 bool) (sums map) (fm map) (in map) (acc i64)) -> i64
+  (cond
+    ((fx>= i n) acc)
+    ((not (has in i))
+     (xav-sd-mclob-exits im lm (fx+ i 1) n x64 sums fm in acc))
+    (t
+     (let* ((ins (get im i)) (op (car ins))
+            (ret-p (if x64 (equal op 21) (eq op 'ret)))
+            (tg (xav-sd-call-tgt ins x64))
+            (tail-p (and (stringp tg) (not (xav-sd-call-p ins x64)) (fx< (xav-sd-tgt lm tg) 0)))
+            (mtg (if tail-p (xav-sd-mod-tgt ins x64 fm lm) nil))
+            (m (get in i))
+            (exm (if (stringp mtg) (let ((w (at (get sums mtg) 5))) (fxor m (fxand w (fx- -1 m)))) m)))
+       (xav-sd-mclob-exits im lm (fx+ i 1) n x64 sums fm in (if (or ret-p tail-p) (fxand acc exm) acc))))))
+
+;; GPRs live at entry (backward liveness over every register, reads over-approximated); a bitmask.
+(def- xav-sd-livein ((insts list) (x64 bool) (sums map) (fm map)) -> i64
+  (let* ((ix (xav-sd-index insts x64 0 (map) (map))) (n (map-len (car ix))))
+    (get-or (xav-sd-live-fix (car ix) (cdr ix) n x64 sums fm (map) t) 0 0)))
+
+;; Read and write masks of `ins` for liveness (calls read what the callee reads; unknown calls read everything;
+;; conditional tail branches union callee reads with the branch's own operand read and write nothing on fall-through).
+(def- xav-sd-rw ((ins list) (x64 bool) (sums map) (fm map) (lm map)) -> (pair i64 i64)
+  (let ((tg (xav-sd-mod-tgt ins x64 fm lm)))
+    (cond
+      ((xav-sd-cond-br-p ins x64)
+       (let* ((br (if x64 0 (xav-sd-a64-rmask ins)))
+              (cr (cond ((stringp tg) (at (get sums tg) 0)) ((xav-sd-unk-call-p ins x64 fm lm) -1) (t 0))))
+         (cons (fxor br (fxand cr (fx- -1 br))) 0)))
+      ((stringp tg) (let ((sm (get sums tg))) (cons (at sm 0) (at sm 5))))
+      ((xav-sd-unk-call-p ins x64 fm lm) (cons -1 0))
+      (x64 (bind (r w _a _b) (xav-amir-rw-masks ins) (cons r w)))
+      (t (cons (xav-sd-a64-rmask ins) (xav-a64-gpr-write-mask ins))))))
+
+;; True when AArch64 opcode `op` is a known zero-GPR-read instruction (controls, constants, pure FP/SIMD, FP->GPR).
+(def- xav-sd-a64-zread-p (op) -> bool
+  (let ((s (str op)))
+    (or (xav-sd-any-eq s '("movz" "movn" "adr-lbl" "lbl" "b" "bcond" "ret" "brk" "nop" "align32" "dmb-ish" "dmb-ishld"
+                           "dmb-oshld" "dmb-osh" "dsb-ish" "dsb-ishst" "dsb-sy" "isb" "cset" "bl" "wfi" "yield" "clrex"
+                           "mrs-sysreg" "msr-daifset" "msr-daifclr" "cnt-8b" "addv-8b"))
+        (xav-sd-any-pfx-p s '("fadd-" "fsub-" "fmul-" "fdiv-" "fsqrt-" "fneg-" "fabs-" "frint" "fmadd-" "fmsub-"
+                              "fcmp-" "fccmp-" "fcsel-" "fmov-dd" "fmov-ss" "fmov-xd" "fmov-xs" "fmov-di" "fmov-si"
+                              "fcvtzs-" "fcvt-" "v-")))))
+
+;; GPR read mask of an AArch64 instruction: exact for memory forms and `xav-a64-gpr-val-read-mask` for non-memory ops,
+;; falling back conservatively to every operand in `0..30` without subtracting `xav-a64-gpr-write-mask`.
+(def- xav-sd-a64-rmask ((ins list)) -> i64
+  (let* ((op (car ins)) (n (xav-list-len ins))
+         (b (lambda ((k i64)) -> i64 (if (fx>= n (fx+ k 1)) (let ((r (nth k ins))) (if (and (fixnump r) (fx>= r 0) (fx< r 31)) (xav-bit r) 0)) 0)))
+         (mo (xav-sd-a64-mem-op ins))
+         (g2f (xav-sd-a64-g2f-src ins)))
+    (cond
+      ((not (null mo))
+       (let ((m (nth 0 mo)))
+         (fxor (fxor (if (and (fixnump (at m 1)) (fx< (at m 1) 31)) (xav-bit (at m 1)) 0) (if (and (fixnump (at m 2)) (fx>= (at m 2) 0) (fx< (at m 2) 31)) (xav-bit (at m 2)) 0))
+               (xav-sd-arg-mask (xav-sd-a64-r31 (nth 1 mo)) 0))))
+      ((xav-sd-any-eq (str op) '("stp-pre" "stp-off")) (fxor (fxor (funcall b 1) (funcall b 2)) (funcall b 3)))
+      ((xav-sd-any-eq (str op) '("ldp-post" "ldp-off")) (funcall b 3))
+      ((not (null g2f)) (if (and (fixnump g2f) (fx>= g2f 0) (fx< g2f 31)) (xav-bit g2f) 0))
+      (t (let ((vrm (fxand (xav-a64-gpr-val-read-mask ins) 2147483647)))
+           (cond
+             ((not (fx= vrm 0)) vrm)
+             ((xav-sd-a64-zread-p op) 0)
+             (t (xav-sd-a64-reads (cdr ins) 0))))))))
+
+;; Instruction successor indices for liveness (fall-through and local branch targets).
+(def- xav-sd-isuccs ((ins list) (i i64) (n i64) (lm map) (x64 bool)) -> list
+  (let* ((l (xav-sd-br-lbl ins x64)) (tj (if (null l) -1 (xav-sd-tgt lm l))) (s1 (if (fx>= tj 0) (list tj) nil)))
+    (if (or (xav-sd-stop-p ins x64) (fx>= (fx+ i 1) n)) s1 (cons (fx+ i 1) s1))))
+
+;; Iterate backward liveness to a fixpoint (`lv` maps index -> live-in mask).
+(def- xav-sd-live-fix ((im map) (lm map) (n i64) (x64 bool) (sums map) (fm map) (lv map) (changed bool)) -> map
+  (if (not changed) lv
+    (let ((r (xav-sd-live-pass im lm (fx- n 1) x64 sums fm lv nil n)))
+      (xav-sd-live-fix im lm n x64 sums fm (car r) (cdr r)))))
+;; One backward liveness pass from index `i` down to 0; returns `(cons live-map changed-p)`.
+(def- xav-sd-live-pass ((im map) (lm map) (i i64) (x64 bool) (sums map) (fm map) (lv map) (ch bool) (n i64)) -> (pair map bool)
+  (if (fx< i 0) (cons lv ch)
+    (let* ((ins (get im i)) (rw (xav-sd-rw ins x64 sums fm lm))
+           (out (xav-sd-live-out (xav-sd-isuccs ins i n lm x64) lv 0))
+           (li1 (fxor (car rw) (fxand out (fx- -1 (fxor (cdr rw) (fxand (car rw) (cdr rw)))))))
+           (old (get-or lv i 0)))
+      (xav-sd-live-pass im lm (fx- i 1) x64 sums fm (if (fx= old li1) lv (put lv i li1)) (or ch (not (fx= old li1))) n))))
+;; Union of the live-in masks of successor indices `ss`.
+(def- xav-sd-live-out ((ss list) (lv map) (m i64)) -> i64 (if (null ss) m (xav-sd-live-out (cdr ss) lv (fxor m (fxand (get-or lv (car ss) 0) (fx- -1 m))))))
+
+;;; ---- Call graph: Kahn order and bottom-up summaries ----
+
+;; True when `fe` is a well-formed MIR function entry `(name a b mode (insts...) ...)`.
+(def- xav-sd-fe-p (fe) -> bool
+  (and (pairp fe) (xav-sd-plist-p fe) (fx>= (xav-list-len fe) 5) (xav-sd-plist-p (nth 4 fe)) (stringp (nth 0 fe))))
+
+;; Map function name -> entry (a duplicate name is reported by the caller).
+(def- xav-sd-fe-map ((fents any) (m map)) -> map
+  (cond ((null fents) m) ((xav-sd-fe-p (car fents)) (xav-sd-fe-map (cdr fents) (put m (nth 0 (car fents)) (car fents)))) (t (xav-sd-fe-map (cdr fents) m))))
+
+;; Names of the well-formed function entries in dump order.
+(def- xav-sd-fe-names ((fents any) (acc list)) -> list
+  (cond ((null fents) (reverse acc)) ((xav-sd-fe-p (car fents)) (xav-sd-fe-names (cdr fents) (cons (nth 0 (car fents)) acc))) (t (xav-sd-fe-names (cdr fents) acc))))
+
+;; Distinct in-module callees of `insts` (one O(I) scan).
+(def- xav-sd-callees ((insts list) (x64 bool) (fm map) (lm map) (seen map) (acc list)) -> list
+  (if (null insts)
+    acc
+    (let ((tg (xav-sd-mod-tgt (car insts) x64 fm lm)))
+      (if (and (stringp tg) (not (has seen tg)))
+        (xav-sd-callees (cdr insts) x64 fm lm (put seen tg t) (cons tg acc))
+        (xav-sd-callees (cdr insts) x64 fm lm seen acc)))))
+
+;; Pre-extract `#(outdeg rev-edges ready)` over every function in O(I).
+(def- xav-sd-edges ((names list) (fm map) (x64 bool) (deg map) (rev map) (ready list)) -> vec
+  (if (null names)
+    (vec deg rev ready)
+    (let* ((nm (car names)) (insts (nth 4 (get fm nm)))
+           (lm (cdr (xav-sd-index insts x64 0 (map) (map))))
+           (cs (xav-sd-callees insts x64 fm lm (map) nil)))
+      (xav-sd-edges (cdr names) fm x64 (put deg nm (xav-list-len cs)) (xav-sd-add-rev nm cs rev) (if (null cs) (cons nm ready) ready)))))
+;; Record reverse edges `callee -> caller`.
+(def- xav-sd-add-rev ((caller str) (cs list) (rev map)) -> map
+  (if (null cs) rev (xav-sd-add-rev caller (cdr cs) (put rev (car cs) (cons caller (get-or rev (car cs) nil))))))
+
+;; Kahn topological order (callees first) in O(F + E); nil when a call cycle remains.
+(def- xav-sd-kahn ((ready list) (deg map) (rev map) (acc list) (k i64) (total i64)) -> any
+  (if (null ready)
+    (if (fx= k total) (reverse acc) nil)
+    (let ((dq (xav-sd-kahn-dec (get-or rev (car ready) nil) deg (cdr ready))))
+      (xav-sd-kahn (cdr dq) (car dq) rev (cons (car ready) acc) (fx+ k 1) total))))
+;; Decrement the callers' outdegrees, queueing the ones that become ready.
+(def- xav-sd-kahn-dec ((callers list) (deg map) (q list)) -> (pair map list)
+  (if (null callers) (cons deg q)
+    (let ((d (fx- (get deg (car callers)) 1)))
+      (xav-sd-kahn-dec (cdr callers) (put deg (car callers) d) (if (fx= d 0) (cons (car callers) q) q)))))
+
+;; Analyze every function in callee-first order outside any calling context, building `name -> summary`; returns
+;; `(cons sums err)`.
+(def- xav-sd-summarize ((order list) (fm map) (x64 bool) (rows map) (sums map) memo) -> (pair any str)
+  (if (null order)
+    (cons sums "")
+    (let* ((nm (car order)) (fe (get fm nm)) (insts (nth 4 fe))
+           (a (xav-sd-analyze nm (xav-sd-entry-st x64) nil (vec x64 fm rows sums) memo)))
+      (if (not (equal (at a 0) ""))
+        (cons nil (at a 0))
+        (let ((ex (at a 1)) (lm (cdr (xav-sd-index insts x64 0 (map) (map)))))
+          (xav-sd-summarize (cdr order) fm x64 rows
+            (put sums nm (vec (xav-sd-livein insts x64 sums fm) (xav-sd-clobber insts x64 sums fm lm 0)
+                              (at a 3) (at a 4) (equal (str (nth 3 fe)) "isr")
+                              (xav-sd-must-clob insts x64 sums fm)))
+            (at a 2)))))))
+
+;;; ---- Label binding, ISR/TLS exclusivity, and Tier-B rewrite ----
+
+;; "" when `ins` references no static label outside a lea-rip / adr-lbl of a declared row, else the reason.
+(def- xav-sd-bad-ref ((ins list) (x64 bool) (rows map)) -> str
+  (let ((ok-op (if x64 (equal (car ins) 15) (eq (car ins) 'adr-lbl))))
+    (xav-sd-bad-ref-loop (cdr ins) 1 ok-op rows)))
+;; Scan operands of an instruction for misplaced or undeclared static labels.
+(def- xav-sd-bad-ref-loop ((xs any) (i i64) (ok-op bool) (rows map)) -> str
+  (cond
+    ((not (pairp xs)) "")
+    ((xav-sd-lbl-p (car xs))
+     (cond
+       ((not (has rows (car xs))) (cat "unknown or undeclared static symbol " (car xs) " (missing sdata-table row or --allow-static-mut)"))
+       ((not (and ok-op (fx= i 2))) (cat "static symbol " (car xs) " used outside lea-rip/adrp+add"))
+       (t (xav-sd-bad-ref-loop (cdr xs) (fx+ i 1) ok-op rows))))
+    (t (xav-sd-bad-ref-loop (cdr xs) (fx+ i 1) ok-op rows))))
+
+;; Bind every static reference of one function, counting references per label into `cnt`, recording ordered `(lbl . rd)`
+;; sites onto `seq` (reversed), collecting referenced labels into `refs`, and rewriting each verified reference to a raw
+;; data word. Returns `#(insts err cnt refs seq)`.
+(def- xav-sd-bind ((insts list) (x64 bool) (rows map) (fn str) (idx i64) (acc list) (cnt map) (refs map) (seq list)) -> vec
+  (if (null insts)
+    (vec (reverse acc) "" cnt refs seq)
+    (let* ((ins (car insts)) (bad (xav-sd-bad-ref ins x64 rows)))
+      (if (not (equal bad ""))
+        (vec nil (cat fn "@" (str idx) ": " bad) cnt refs seq)
+        (let* ((lbl-op (if x64 (equal (car ins) 15) (eq (car ins) 'adr-lbl)))
+               (row (if lbl-op (xav-sd-row-of rows (nth 2 ins)) nil)))
+          (if (null row)
+            (xav-sd-bind (cdr insts) x64 rows fn (fx+ idx 1) (cons ins acc) cnt refs seq)
+            (xav-sd-bind (cdr insts) x64 rows fn (fx+ idx 1)
+              (cons (if x64 (list 4 (nth 1 ins) 268435456) (list 'movz (nth 1 ins) 4096 1)) acc)
+              (put cnt (at row 0) (fx+ (get-or cnt (at row 0) 0) 1)) (put refs (at row 0) t)
+              (cons (cons (at row 0) (nth 1 ins)) seq))))))))
+
+;; Bind pass over every function entry (labels first, so the dataflow only ever sees declared rows).
+(def- xav-sd-fents-bind ((fents any) (x64 bool) (rows map) (acc list) (cnt map) (isr map) (nor map) (seq list)) -> vec
+  (cond
+    ((null fents) (vec (reverse acc) "" cnt isr nor (reverse seq)))
+    ((not (xav-sd-fe-p (car fents)))
+     (xav-sd-fents-bind (cdr fents) x64 rows (cons (car fents) acc) cnt isr nor seq))
+    (t
+     (let* ((fe (car fents)) (insts (nth 4 fe)) (fn (str (nth 0 fe)))
+            (isr-p (equal (str (nth 3 fe)) "isr"))
+            (b (xav-sd-bind insts x64 rows fn 0 nil cnt (map) seq)))
+       (if (not (equal (at b 1) ""))
+         (vec nil (at b 1) cnt isr nor nil)
+         (xav-sd-fents-bind (cdr fents) x64 rows (cons (xav-sd-set4 fe (at b 0)) acc) (at b 2)
+           (if isr-p (xav-sd-merge-set (map-keys (at b 3)) isr) isr)
+           (if isr-p nor (xav-sd-merge-set (map-keys (at b 3)) nor))
+           (at b 4)))))))
+
+;; Audit every function entry: bind labels, order the call graph, and run the dataflow; returns
+;; `#(new-fents err cnt isr-refs normal-refs seq)`. Dumps without an `(sdata-table ...)` skip the dataflow.
+(def- xav-sd-fents ((fents any) (x64 bool) (rows map)) -> vec
+  (let ((b (xav-sd-fents-bind fents x64 rows nil (map) (map) (map) nil)))
+    (if (or (not (equal (at b 1) "")) (fx= (map-len rows) 0))
+      b
+      (let* ((fm (xav-sd-fe-map fents (map))) (names (xav-sd-fe-names fents nil))
+             (ed (xav-sd-edges names fm x64 (map) (map) nil))
+             (order (if (fx= (map-len fm) (xav-list-len names)) (xav-sd-kahn (at ed 2) (at ed 0) (at ed 1) nil 0 (xav-list-len names)) nil)))
+        (cond
+          ((not (fx= (map-len fm) (xav-list-len names))) (vec nil "duplicate MIR function name" (at b 2) (at b 3) (at b 4) (at b 5)))
+          ((null order) (vec nil "MIR call graph is cyclic (Typed Alien-S call-leaf graphs are acyclic)" (at b 2) (at b 3) (at b 4) (at b 5)))
+          (t (let ((sr (xav-sd-summarize order fm x64 rows (map) (map))))
+               (if (null (car sr)) (vec nil (cdr sr) (at b 2) (at b 3) (at b 4) (at b 5)) b))))))))
+
+;; ISR exclusivity: no `:tls` static in an ISR function, and only `:atomic` words shared between ISR and normal code.
+(def- xav-sd-isr-err ((ks list) (rows map) (isr map) (nor map)) -> str
+  (if (null ks)
+    ""
+    (let* ((row (get rows (car ks))) (fs (at row 4)))
+      (cond
+        ((has fs "tls") (cat "(attrs isr) function references :tls static " (car ks)))
+        ((and (has nor (car ks)) (not (has fs "atomic")))
+         (cat "static " (car ks) " is shared between ISR and normal functions but is not an :atomic static word"))
+        (t (xav-sd-isr-err (cdr ks) rows isr nor))))))
+
+;; Copy list `fe` replacing element 4 with `v`.
+(def- xav-sd-set4 ((fe list) v) -> list
+  (cons (nth 0 fe) (cons (nth 1 fe) (cons (nth 2 fe) (cons (nth 3 fe) (cons v (cdr (cdr (cdr (cdr (cdr fe)))))))))))
+
+;; Capability vector `#(allow-mut allow-tls tls-ok android-api-ok)` from `sdf`.
+(def- xav-sd-cap ((sdf vec)) -> vec
+  (let* ((tv (at sdf 3))
+         (tls-ok (and (stringp tv) (not (at sdf 4)) (xav-sd-any-pfx-p tv '("x86_64-linux" "x86-64-linux" "aarch64-linux"))))
+         (android (and (stringp tv) (xav-str-contains-p tv "android")))
+         (api (at sdf 5)))
+    (vec (at sdf 1) (at sdf 2) tls-ok (or (not android) (and (fixnump api) (fx>= api 29))))))
+
+;; Audit a parsed dump root: validate any sdata-table, bind/rewrite static references, run the interprocedural
+;; provenance dataflow, enforce ISR/TLS exclusivity, and (with `--obj-file`) check the staged object; returns
+;; `(cons core-form "")` ready for the Tier-B pass or `(cons nil err)`. Non-MIR roots pass through unchanged.
+;; `sdf` = `#(strict-p allow-static-mut allow-tls target-val fs-target-p android-api tls-model obj-bytes)`.
+(def xav-sd-audit ((form any) (sdf vec)) -> (pair any str)
+  (let* ((sp (xav-sd-split form)) (core (car sp)) (rows0 (cdr sp))
+         (rk (xav-dump-root-isa-kind core))
+         (mir-p (and (not (null rk)) (equal (cdr rk) "mir")))
+         (x64 (and mir-p (equal (car rk) "x86-64")))
+         (obj (if (fx>= (vec-len sdf) 8) (at sdf 7) nil)))
+    (cond
+      ((and (not (null rows0)) (not mir-p)) (cons nil "sdata-table is only valid on x86-64/AArch64 MIR dumps"))
+      ((and (not (null rows0)) (not (at sdf 0))) (cons nil "sdata-table requires --strict-unpriv"))
+      ((and (stringp obj) (not (at sdf 0))) (cons nil "--obj-file requires --strict-unpriv"))
+      ((and (stringp obj) (not mir-p)) (cons nil "--obj-file requires an x86-64 or AArch64 MIR dump"))
+      ((and (stringp obj) (not (and (fx>= (xav-list-len core) 5) (xav-sd-plist-p (nth 4 core)))))
+       (cons nil "--obj-file requires a valid MIR dump with a function list"))
+      ((and (fx>= (vec-len sdf) 7) (not (null (at sdf 6))) (not (equal (at sdf 6) "local-exec")))
+       (cons nil "--tls-model supports only local-exec"))
+      ((not mir-p) (cons form ""))
+      ((not (and (fx>= (xav-list-len core) 5) (xav-sd-plist-p (nth 4 core)))) (cons core ""))
+      (t
+       (let ((rr (xav-sd-rows rows0 (xav-sd-cap sdf) (map) nil 0 nil (map) (map))))
+         (if (null (car rr))
+           (cons nil (cdr rr))
+           (let* ((rows (car rr))
+                  (fr (xav-sd-fents (nth 4 core) x64 rows)))
+             (cond
+               ((not (equal (at fr 1) "")) (cons nil (at fr 1)))
+               ((not (equal (xav-sd-isr-err (map-keys (at fr 3)) rows (at fr 3) (at fr 4)) ""))
+                (cons nil (xav-sd-isr-err (map-keys (at fr 3)) rows (at fr 3) (at fr 4))))
+               ((and (stringp obj) (not (equal (xav-sdo-check obj rows (at fr 2) (at fr 5) x64 sdf) "")))
+                (cons nil (cat "staged object: " (xav-sdo-check obj rows (at fr 2) (at fr 5) x64 sdf))))
+               (t (cons (xav-sd-set4 core (at fr 0)) ""))))))))))
+
+;; Run the static audit and then the Tier-B dump verifier on the rewritten core form.
+(def xav-sd-verify-form (form (rt-tbls list) req-arch (fs-target-p bool) (sdf vec)) -> (values bool str i64 i64 i64)
+  (let ((a (xav-sd-audit form sdf)))
+    (if (null (car a))
+      (values nil (cdr a) 0 0 0)
+      (xav-verify-dump-form-bound-rt (car a) rt-tbls req-arch fs-target-p))))

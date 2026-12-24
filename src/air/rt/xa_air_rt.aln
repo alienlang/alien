@@ -1139,6 +1139,7 @@
                  ((equal arch "a64")
                   (if (xa-air-rt-in-list-p "aarch64" chain) t
                     (error (cat "Alien-S: AArch64 ISA intrinsic " kind " is not supported on this target"))))
+                 ((equal arch "wasm") (if (xa-air-rt-in-list-p "wasm32" chain) t (error (cat "Alien-S: " kind " requires wasm32-none"))))
                  (t (error (cat "Alien-S: unsupported ISA arch for " kind))))))
     (if (null sysreg) (list (list "isa" kind)) (list (list "isa" kind) (list "sysreg" sysreg)))))
 

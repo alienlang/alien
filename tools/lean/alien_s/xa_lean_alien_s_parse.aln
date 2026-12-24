@@ -386,6 +386,9 @@
       (cond
         ((not (and (pairp f) (xal-proper-list-p f) (pairp (cdr f))))
          (cons nil "Alien-S: expected (struct-layout ...) or (def ...) form"))
+        ((or (eq (car f) 'static-buf) (eq (car f) 'static-data) (eq (car f) 'static-i64) (eq (car f) 'static-u32))
+         (cons nil (cat "Alien-S: " (str (car f)) " module storage is not supported by alien-lean --alien-s"
+                        " (stateful .bss/.data/TLS leaves cannot be extracted; keep proven leaves stateless)")))
         ((eq (car f) 'struct-layout)
          (if standalone-p
            (cons nil "Alien-S: struct-layout is not allowed in --standalone-leaves mode")

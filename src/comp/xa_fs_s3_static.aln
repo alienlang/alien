@@ -1,0 +1,1273 @@
+;;; src/comp/xa_fs_s3_static.aln -- Typed Alien-S module-level static storage (`static-buf`, `static-data`,
+;;; `static-i64`, `static-u32`), static accessors and atomics, Local-Exec TLS, and `wasm32-none` linear-memory
+;;; intrinsics: declaration parsing/validation, capability gates, per-leaf hoisting, expression/statement expansion,
+;;; section planning, `(sdata-table ...)` MIR metadata, and TLS encode-time expansion. Stage-0 compliant, xa-fs-s3-.
+
+;;; ============================================================================
+;;; 1. Declaration records
+;;; ============================================================================
+;;; A static record is a vector:
+;;;   0 kind ('buf 'data 'i64 'u32)   1 name   2 MIR label   3 section   4 byte size   5 align
+;;;   6 element ('u8 'u16 'u32 'u64 'i64 'f32 'f64)   7 init bytes (nil = zero)   8 mut-p (always t: every static
+;;;   is mutable and gated by `--allow-static-mut`; immutable tables stay `const-table`/`const-bytes`)
+;;;   9 visibility ('local, or 'export = non-preemptible hidden external)   10 atomic-p   11 tls-p   12 element count
+;;;   13 emitted symbol name   14 explicit-section-p   15 declaration index
+;;; Every static uses the MIR label `xsd_<name>`, verified against the trailing `(sdata-table ...)`.
+
+;; True when `ks` is one of the keyword option spellings in `allowed` (space-delimited set string).
+(def- xa-fs-s3-kw-ok-p (ks allowed) (and (fx> (len ks) 0) (xa-set-has ks allowed)))
+
+;; Parse trailing `:keyword [value]` options into a map keyed by the keyword spelling (`:align`/`:section` take values).
+(def- xa-fs-s3-parse-opts (xs allowed m)
+  (if (null xs)
+    m
+    (let* ((k (car xs))
+           (ks (if (and (symbolp k) (not (null k)) (not (eq k t))) (symbol-to-string k) ""))
+           (_ok (if (xa-fs-s3-kw-ok-p ks allowed) t (error (cat "Alien-S: unsupported static option " (format-sexp k)))))
+           (_dup (if (has m ks) (error (cat "Alien-S: duplicate static option " ks)) t)))
+      (if (or (equal ks ":align") (equal ks ":section"))
+        (if (null (cdr xs))
+          (error (cat "Alien-S: missing value for static option " ks))
+          (xa-fs-s3-parse-opts (cdr (cdr xs)) allowed (put m ks (car (cdr xs)))))
+        (xa-fs-s3-parse-opts (cdr xs) allowed (put m ks t))))))
+
+;; True when every byte of `s[i..n)` is `[A-Za-z0-9_.-]`.
+(def- xa-fs-s3-sym-chars-p (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+              (fx= c 95) (fx= c 46) (fx= c 45))
+        (xa-fs-s3-sym-chars-p s (fx+ i 1) n)
+        nil))))
+
+;; True when string `s` starts with any prefix in list `ps`.
+(def xa-fs-s3-any-pfx-p (s ps)
+  (cond
+    ((null ps) nil)
+    ((let ((p (car ps))) (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p))) t)
+    (t (xa-fs-s3-any-pfx-p s (cdr ps)))))
+
+;; True when x86-64 `lea-rip` label `lbl` names freestanding `.rodata`/static storage, which must stay a canonical
+;; `(15 r lbl)` (never folded into a rip-relative load or store) so audits, TLS encoders, and verifiers see one form.
+(def xa-fs-s3-nofold-lbl-p (lbl) (and (stringp lbl) (xa-fs-s3-any-pfx-p lbl '("xsd_" "xbx_dr_fs_"))))
+
+;; True when `s` starts with any compiler/runtime-reserved symbol namespace.
+(def xa-fs-s3-reserved-name-p (s)
+  (xa-fs-s3-any-pfx-p s '("_" "rt_" "xa_" "xa-" "xbx_" "xba_" "xglb_" "xstr_" "xfn_" "xfn:" "xsd_" "xclo" "xjtbl_"
+                          "xsym_" "xq_" "xpc_" "xbig_" "m4b_" "acr_" "alien_" ".")))
+
+;; Validate a static declaration name (`[A-Za-z][A-Za-z0-9_.-]*`, <= 128 bytes, not reserved) and return it.
+(def- xa-fs-s3-check-name (x)
+  (let* ((s (xa-air-rt-s-name x)) (n (len s)) (c0 (char-code-at s 0)))
+    (cond
+      ((or (fx> n 128) (not (or (and (fx>= c0 65) (fx<= c0 90)) (and (fx>= c0 97) (fx<= c0 122))))
+           (not (xa-fs-s3-sym-chars-p s 0 n)))
+       (error (cat "Alien-S: invalid static name (expected [A-Za-z][A-Za-z0-9_.-]*, <= 128 bytes): " s)))
+      ((xa-fs-s3-reserved-name-p s) (error (cat "Alien-S: static name uses a reserved compiler prefix: " s)))
+      (t s))))
+
+;; Resolve `:align` (power of two in `1..4096`, at least `min-al`) or `dflt`.
+(def- xa-fs-s3-align (om dflt min-al nm)
+  (if (not (has om ":align"))
+    dflt
+    (let* ((lv (xa-air-rt-s-lit-val (get om ":align")))
+           (a (if (null lv) -1 (cdr lv))))
+      (cond
+        ((or (< a 1) (> a 4096) (not (= (fxand a (fx- a 1)) 0)))
+         (error (cat "Alien-S: static " nm " :align must be a power of two in 1..4096")))
+        ((< a min-al) (error (cat "Alien-S: static " nm " :align " (str a) " is below its natural alignment " (str min-al))))
+        (t a)))))
+
+;; Validate an explicit `:section` name against the strict allowlist: `.[A-Za-z0-9_.-]`, 2..64 bytes, starting with
+;; one of `pfxs` (`.bss.`/`.alien.` for zero-fill `static-buf`, `.data.`/`.alien.` for `static-data`) followed by at
+;; least one byte, and never a RELRO (`.data.rel.ro*`, `.bss.rel.ro*`) section. Returns the name.
+(def- xa-fs-s3-check-section (sec pfxs nm)
+  (cond
+    ((or (not (stringp sec)) (fx< (len sec) 2) (fx> (len sec) 64) (not (fx= (char-code-at sec 0) 46))
+         (not (xa-fs-s3-sym-chars-p sec 1 (len sec))))
+     (error (cat "Alien-S: static " nm " has an invalid :section name: " (format-sexp sec))))
+    ((or (not (xa-fs-s3-any-pfx-p sec pfxs)) (xa-fs-s3-any-pfx-p sec '(".data.rel.ro" ".bss.rel.ro"))
+         (xa-set-has sec " .data. .bss. .alien. "))
+     (error (cat "Alien-S: static " nm " :section must be " (xa-fs-s3-pfx-msg pfxs "")
+                 " (RELRO, init/fini arrays, code, TLS, and reserved sections are rejected): " sec)))
+    (t sec)))
+
+;; Format a section-prefix allowlist as `".a.<name>|.b.<name>"` for diagnostics.
+(def- xa-fs-s3-pfx-msg (ps acc) (if (null ps) acc (xa-fs-s3-pfx-msg (cdr ps) (cat acc (if (equal acc "") "" "|") (car ps) "<name>"))))
+
+;; Resolve visibility: `:export` is always non-preemptible hidden external linkage (`'export`), else `'local`.
+(def- xa-fs-s3-vis (om) (if (has om ":export") 'export 'local))
+
+;; Encode non-negative integer `v` as `w` little-endian bytes.
+(def- xa-fs-s3-le (v w acc)
+  (if (fx<= w 0) (bytes-concat (reverse acc)) (xa-fs-s3-le (/ v 256) (fx- w 1) (cons (bytes-byte (mod v 256)) acc))))
+
+;; Public little-endian encoder of non-negative `v` into `w` bytes.
+(def xa-fs-s3-le-bytes (v w) (xa-fs-s3-le v w nil))
+
+;; Public `2^k`.
+(def xa-fs-s3-pow2-pub (k) (xa-fs-s3-pow2 k 1))
+
+;; Return `acc * 2^k` for non-negative `k`.
+(def- xa-fs-s3-pow2 (k acc) (if (fx<= k 0) acc (xa-fs-s3-pow2 (fx- k 1) (* acc 2))))
+
+;; Convert IEEE-754 binary64 bits (as an unsigned integer) to round-to-nearest-even binary32 bits (with subnormals).
+(def- xa-fs-s3-f32-bits (u)
+  (let* ((s (/ u 9223372036854775808)) (r (- u (* s 9223372036854775808)))
+         (e (/ r 4503599627370496)) (m (mod r 4503599627370496)) (sb (* s 2147483648)))
+    (cond
+      ((and (= e 0) (= m 0)) sb)
+      ((= e 2047) (+ sb 2139095040 (if (= m 0) 0 (+ 4194304 (mod (/ m 536870912) 4194304)))))
+      ((> e 1150) (+ sb 2139095040))
+      ((< e 871) sb)
+      (t
+       (let* ((full (+ m 4503599627370496))
+              (sh (if (< e 897) (- 926 e) 29))
+              (p (xa-fs-s3-pow2 sh 1)) (q (/ full p)) (rem (- full (* q p))) (half (/ p 2))
+              (inc (if (or (> rem half) (and (= rem half) (= (mod q 2) 1))) 1 0))
+              (q1 (+ q inc)))
+         (if (< e 897)
+           (+ sb q1)
+           (+ sb (* (- e 896) 8388608) (- q1 8388608))))))))
+
+;; Serialize one `static-data` initializer element of type `ety` (width `w`) into little-endian bytes.
+(def- xa-fs-s3-enc-elem (el ety w nm)
+  (cond
+    ((or (eq ety 'f32) (eq ety 'f64))
+     (let* ((fv (cond ((f64p el) el) ((and (numberp el) (not (f64p el))) (f64 el))
+                      (t (error (cat "Alien-S: static-data " nm " expects float literals")))))
+            (b64 (xa-air-opt-u64-wrap (xa-be-a64-f64-to-bits fv))))
+       (if (eq ety 'f64) (xa-fs-s3-le b64 8 nil) (xa-fs-s3-le (xa-fs-s3-f32-bits b64) 4 nil))))
+    ((eq ety 'i64)
+     (let ((lv (xa-air-rt-s-lit-val el)))
+       (if (null lv) (error (cat "Alien-S: static-data " nm " expects i64 literals")) (xa-fs-s3-le (xa-air-opt-u64-wrap (cdr lv)) 8 nil))))
+    (t
+     (let* ((u (cond ((and (numberp el) (not (f64p el))) el)
+                     ((and (symbolp el) (not (null el)) (not (eq el t)) (xa-air-rt-s-hex-str-p (symbol-to-string el)))
+                      (xa-air-rt-s-parse-hex-sym el t))
+                     (t (error (cat "Alien-S: static-data " nm " expects unsigned integer literals")))))
+            (vmax (cond ((fx= w 1) 255) ((fx= w 2) 65535) ((fx= w 4) 4294967295) (t 18446744073709551615))))
+       (if (or (< u 0) (> u vmax))
+         (error (cat "Alien-S: static-data " nm " element out of range for " (symbol-to-string ety)))
+         (xa-fs-s3-le u w nil))))))
+
+;; Serialize all `static-data` initializer elements, returning `(count . bytes)`.
+(def- xa-fs-s3-enc-elems (xs ety w nm cnt acc)
+  (if (null xs)
+    (cons cnt (bytes-concat (reverse acc)))
+    (xa-fs-s3-enc-elems (cdr xs) ety w nm (fx+ cnt 1) (cons (xa-fs-s3-enc-elem (car xs) ety w nm) acc))))
+
+;; Build a static record vector (see the slot table above).
+(def- xa-fs-s3-mk (kind nm sec size al elem init vis atomic-p tls-p ecnt xsec-p idx)
+  (vec kind nm (cat "xsd_" nm) sec size al elem init t vis atomic-p tls-p ecnt nm xsec-p idx))
+
+;; Parse `(static-buf name size [:align N] [:section "s"] [:mut] [:export])`: a mutable zero-fill buffer (`:mut` is
+;; optional sugar) placed in `.bss`, `.bss.<name>`, or `.alien.<name>` and always emitted as NOBITS/S_ZEROFILL.
+(def- xa-fs-s3-parse-buf (f idx)
+  (if (or (not (xa-air-proper-list-p f)) (fx< (xa-list-len f) 3))
+    (error "Alien-S: expected (static-buf name size [:align N] [:section \"sec\"] [:mut] [:export])")
+    (let* ((nm (xa-fs-s3-check-name (nth 1 f)))
+           (lv (xa-air-rt-s-lit-val (nth 2 f)))
+           (size (if (null lv) -1 (cdr lv)))
+           (_sz (if (and (>= size 1) (<= size 67108864)) t
+                  (error (cat "Alien-S: static-buf " nm " size must be an integer literal in 1..67108864"))))
+           (om (xa-fs-s3-parse-opts (cdr (cdr (cdr f))) " :align :section :mut :export " (map)))
+           (al (xa-fs-s3-align om 16 1 nm))
+           (xs-p (has om ":section"))
+           (sec (if xs-p (xa-fs-s3-check-section (get om ":section") '(".bss." ".alien.") nm) ".bss")))
+      (xa-fs-s3-mk 'buf nm sec size al 'u8 nil (xa-fs-s3-vis om) nil nil size xs-p idx))))
+
+;; Parse `(static-data name (array elem N) (v0 ...) [:align N] [:section "s"] [:mut] [:export])`: a mutable
+;; initialized array placed in `.data`, `.data.<name>`, or `.alien.<name>`.
+(def- xa-fs-s3-parse-data (f idx)
+  (if (or (not (xa-air-proper-list-p f)) (fx< (xa-list-len f) 4))
+    (error "Alien-S: expected (static-data name (array elem-ty N) (v0 ...) [:align N] [:section \"sec\"] [:mut] [:export])")
+    (let* ((nm (xa-fs-s3-check-name (nth 1 f)))
+           (ty (nth 2 f))
+           (_ty (if (and (xa-air-rt-s-form-p ty 3) (eq (car ty) 'array)
+                         (xa-air-rt-in-list-p (nth 1 ty) '(u8 u16 u32 u64 i64 f32 f64)))
+                  t (error (cat "Alien-S: static-data " nm " type must be (array u8|u16|u32|u64|i64|f32|f64 N)"))))
+           (ety (nth 1 ty))
+           (w (xa-air-rt-s-elem-width ety))
+           (nlv (xa-air-rt-s-lit-val (nth 2 ty)))
+           (n (if (null nlv) -1 (cdr nlv)))
+           (_n (if (and (>= n 1) (<= (* n w) 4194304)) t
+                 (error (cat "Alien-S: static-data " nm " byte size must be in 1..4194304"))))
+           (vals (nth 3 f))
+           (_v (if (and (pairp vals) (xa-air-proper-list-p vals)) t
+                 (error (cat "Alien-S: static-data " nm " initializer must be a non-empty literal list"))))
+           (ser (xa-fs-s3-enc-elems vals ety w nm 0 nil))
+           (_c (if (= (car ser) n) t
+                 (error (cat "Alien-S: static-data " nm " declared length " (str n) " != initializer count " (str (car ser))))))
+           (om (xa-fs-s3-parse-opts (cdr (cdr (cdr (cdr f)))) " :align :section :mut :export " (map)))
+           (al (xa-fs-s3-align om (if (> w 16) w 16) w nm))
+           (xs-p (has om ":section"))
+           (sec (if xs-p (xa-fs-s3-check-section (get om ":section") '(".data." ".alien.") nm) ".data")))
+      (xa-fs-s3-mk 'data nm sec (* n w) al ety (cdr ser) (xa-fs-s3-vis om) nil nil n xs-p idx))))
+
+;; Parse `(static-i64|static-u32 name init [:align N] [:atomic] [:tls] [:export])` (`.bss`/`.tbss` when zero).
+(def- xa-fs-s3-parse-word (f idx)
+  (if (or (not (xa-air-proper-list-p f)) (fx< (xa-list-len f) 3))
+    (error "Alien-S: expected (static-i64|static-u32 name init [:align N] [:atomic] [:tls] [:export])")
+    (let* ((u32-p (eq (car f) 'static-u32))
+           (w (if u32-p 4 8))
+           (nm (xa-fs-s3-check-name (nth 1 f)))
+           (lv (xa-air-rt-s-lit-val (nth 2 f)))
+           (raw (cond
+                  ((and (null lv) u32-p (symbolp (nth 2 f)) (not (null (nth 2 f)))
+                        (xa-air-rt-s-hex-str-p (symbol-to-string (nth 2 f))))
+                   (xa-air-rt-s-parse-hex-sym (nth 2 f) t))
+                  ((null lv) (error (cat "Alien-S: static " nm " initializer must be an integer literal")))
+                  (t (cdr lv))))
+           (init (cond
+                   (u32-p (if (and (>= raw 0) (<= raw 4294967295)) raw
+                            (error (cat "Alien-S: static-u32 " nm " initializer must be in 0..0xFFFFFFFF"))))
+                   (t (xa-air-opt-u64-wrap raw))))
+           (om (xa-fs-s3-parse-opts (cdr (cdr (cdr f))) " :align :atomic :tls :export " (map)))
+           (tls-p (has om ":tls"))
+           (al (xa-fs-s3-align om w w nm))
+           (zero-p (= init 0))
+           (sec (cond ((and tls-p zero-p) ".tbss") (tls-p ".tdata") (zero-p ".bss") (t ".data"))))
+      (xa-fs-s3-mk (if u32-p 'u32 'i64) nm sec w al (if u32-p 'u32 'i64) (if zero-p nil (xa-fs-s3-le init w nil))
+        (xa-fs-s3-vis om) (has om ":atomic") tls-p 1 nil idx))))
+
+;; True when module form `f` is a static storage declaration.
+(def xa-fs-s3-decl-p (f)
+  (and (pairp f) (xa-air-rt-in-list-p (car f) '(static-buf static-data static-i64 static-u32))))
+
+;; True when `forms` declares any static storage.
+(def xa-fs-s3-has-statics-p (forms)
+  (cond ((null forms) nil) ((xa-fs-s3-decl-p (car forms)) t) (t (xa-fs-s3-has-statics-p (cdr forms)))))
+
+;; Parse every static declaration in `forms` into `(cons ordered-records name->record-map)`, rejecting duplicates.
+(def- xa-fs-s3-collect (forms idx acc m)
+  (if (null forms)
+    (cons (reverse acc) m)
+    (let ((f (car forms)))
+      (if (not (xa-fs-s3-decl-p f))
+        (xa-fs-s3-collect (cdr forms) idx acc m)
+        (let* ((r (cond ((eq (car f) 'static-buf) (xa-fs-s3-parse-buf f idx))
+                        ((eq (car f) 'static-data) (xa-fs-s3-parse-data f idx))
+                        (t (xa-fs-s3-parse-word f idx))))
+               (nm (at r 1)))
+          (if (has m nm)
+            (error (cat "Alien-S: duplicate static declaration " nm))
+            (xa-fs-s3-collect (cdr forms) (fx+ idx 1) (cons r acc) (put m nm r))))))))
+
+;;; ============================================================================
+;;; 2. Capability gates, collision checks, and the static context
+;;; ============================================================================
+;;; Static context `sctx` (vector): 0 ordered records  1 name->record map  2 wasm-p  3 allow-wasm-grow
+;;;   4 has-statics  5 object kind ('elf 'macho 'wasm)  6 module --hidden (leaves only)  7 isa  8 allow-tls
+;;;   9 wasm32 source mentions `wasm-heap-base`
+
+;; Index names of every non-static top-level form (`def`/`def-`, `const-table`, `const-bytes`, `struct-layout`).
+(def- xa-fs-s3-taken-names (forms m)
+  (if (null forms)
+    m
+    (let ((f (car forms)))
+      (xa-fs-s3-taken-names (cdr forms)
+        (cond
+          ((and (pairp f) (xa-air-rt-in-list-p (car f) '(def def- const-table const-bytes)) (pairp (cdr f)) (symbolp (nth 1 f)))
+           (put m (symbol-to-string (nth 1 f)) t))
+          ((and (pairp f) (eq (car f) 'struct-layout) (pairp (cdr f)))
+           (let* ((r (cdr f)) (r1 (if (and (symbolp (car r)) (equal (symbol-to-string (car r)) ":packed")) (cdr r) r)))
+             (if (and (pairp r1) (symbolp (car r1))) (put m (symbol-to-string (car r1)) t) m)))
+          (t m))))))
+
+;; Index emitted (ELF/Mach-O/Wasm) leaf symbol names from freestanding leaf metadata.
+(def- xa-fs-s3-leaf-emits (leaves m)
+  (if (null leaves) m (xa-fs-s3-leaf-emits (cdr leaves) (put m (nth 1 (car leaves)) t))))
+
+;; Validate one record against capability flags, target, and symbol collisions; returns the record (emit name set).
+;; Every static (local or exported) must have an object symbol name distinct from every leaf, trap, runtime, and
+;; linker-defined symbol so relocations can never resolve to the wrong definition.
+(def- xa-fs-s3-gate-rec (r flags okind tname android-p taken emits trap-sym sym-pfx)
+  (let* ((nm (at r 1))
+         (allow-mut (nth 0 flags)) (allow-tls (nth 1 flags)) (allow-fp (nth 2 flags)) (aapi (nth 3 flags))
+         (tls-p (at r 11))
+         (ex-p (eq (at r 9) 'export))
+         (emit (if ex-p (cat sym-pfx nm) nm))
+         (linux-elf-p (xa-set-has tname " x86_64-linux x86-64-linux aarch64-linux aarch64-linux-android x86_64-linux-android x86-64-linux-android ")))
+    (cond
+      ((has taken nm) (error (cat "freestanding: static " nm " collides with a leaf, const-table, const-bytes, or struct name")))
+      ((not allow-mut)
+       (error (cat "freestanding: static storage " nm " requires --allow-static-mut (stateless leaves stay fail-closed)")))
+      ((and tls-p (not allow-tls))
+       (error (cat "freestanding: :tls static " nm " requires both --allow-tls and --allow-static-mut")))
+      ((and tls-p (not linux-elf-p))
+       (error (cat "freestanding: :tls static " nm " is only supported as ELF64 Local-Exec on hosted Linux/Android targets"
+                   " (--alien-s --target x86_64-linux|aarch64-linux|aarch64-linux-android), not " tname)))
+      ((and tls-p android-p (< aapi 29))
+       (error (cat "freestanding: :tls static " nm " on Android requires --android-api 29 or newer (native ELF TLS)")))
+      ((and (or (eq (at r 6) 'f32) (eq (at r 6) 'f64)) (not allow-fp))
+       (error (cat "freestanding: f32/f64 static-data " nm " requires --allow-fp-simd")))
+      ((and (eq okind 'wasm) (at r 10))
+       (error (cat "freestanding: :atomic static " nm " is not supported on wasm32-none (no Wasm threads/atomics)")))
+      ((and (not (eq okind 'elf)) (at r 14))
+       (error (cat "freestanding: :section on static " nm " is only supported on ELF64 targets")))
+      ((or (has emits emit) (equal emit "rt_prim_oob") (equal emit trap-sym) (equal emit "__heap_base")
+           (and ex-p (xa-fs-s3-reserved-name-p emit)))
+       (error (cat "freestanding: static symbol collides with a leaf, trap, runtime, or reserved symbol: " emit)))
+      ((and ex-p (not (xa-fs-s3-sym-chars-p emit 0 (len emit))))
+       (error (cat "freestanding: exported static symbol is not a valid object symbol: " emit)))
+      (t (vec (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (at r 6) (at r 7) (at r 8) (at r 9) (at r 10)
+              (at r 11) (at r 12) emit (at r 14) (at r 15))))))
+
+;; Gate every record, checking emitted-name uniqueness across all statics, leaves, and traps in O(S) with a hash set.
+(def- xa-fs-s3-gate-all (rs flags okind tname android-p taken emits trap-sym sym-pfx acc)
+  (if (null rs)
+    (reverse acc)
+    (let ((r (xa-fs-s3-gate-rec (car rs) flags okind tname android-p taken emits trap-sym sym-pfx)))
+      (xa-fs-s3-gate-all (cdr rs) flags okind tname android-p taken (put emits (at r 13) t) trap-sym sym-pfx (cons r acc)))))
+
+;; Rebuild the name->record map from gated records.
+(def- xa-fs-s3-rec-map (rs m) (if (null rs) m (xa-fs-s3-rec-map (cdr rs) (put m (at (car rs) 1) (car rs)))))
+
+;; Index the parameter names of leaf parameter list `ps` (`((name type) ...)`).
+(def- xa-fs-s3-param-set (ps m)
+  (if (not (pairp ps)) m
+    (xa-fs-s3-param-set (cdr ps) (let ((p (car ps))) (if (and (pairp p) (symbolp (car p)) (not (null (car p)))) (put m (symbol-to-string (car p)) t) m)))))
+
+;; Reject source spellings of the reserved hidden static-word binding names (`|static-word NAME|`).
+(def- xa-fs-s3-check-spelling (nm)
+  (if (and (fx>= (len nm) 12) (equal (sub nm 0 12) "static-word "))
+    (error (cat "Alien-S: reserved static binding name cannot be spelled in source: " nm))
+    nm))
+
+;; Worklist scan adding every static name referenced by a leaf body to map `m` (parameter names `ps` excluded).
+(def- xa-fs-s3-body-refs (stk recs ps m)
+  (if (null stk)
+    m
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((and (symbolp x) (not (null x)) (not (eq x t)))
+         (let ((nm (xa-fs-s3-check-spelling (symbol-to-string x))))
+           (xa-fs-s3-body-refs rest recs ps (if (and (has recs nm) (not (has ps nm))) (put m nm t) m))))
+        ((pairp x) (xa-fs-s3-body-refs (cons (car x) (cons (cdr x) rest)) recs ps m))
+        (t (xa-fs-s3-body-refs rest recs ps m))))))
+
+;; Collect `(cons isr-refs normal-refs)`: the static names referenced from `(attrs isr)` leaves and from normal leaves.
+(def- xa-fs-s3-isr-scan (forms recs isr-m nor-m)
+  (if (null forms)
+    (cons isr-m nor-m)
+    (let ((f (car forms)))
+      (if (and (pairp f) (xa-air-rt-in-list-p (car f) '(def def-)) (xa-air-proper-list-p f) (fx>= (xa-list-len f) 5))
+        (let* ((ap (xa-air-rt-s-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
+               (ps (xa-fs-s3-param-set (nth 2 f) (map))))
+          (if (car ap)
+            (xa-fs-s3-isr-scan (cdr forms) recs (xa-fs-s3-body-refs (cdr ap) recs ps isr-m) nor-m)
+            (xa-fs-s3-isr-scan (cdr forms) recs isr-m (xa-fs-s3-body-refs (cdr ap) recs ps nor-m))))
+        (xa-fs-s3-isr-scan (cdr forms) recs isr-m nor-m)))))
+
+;; ISR exclusivity: `:tls` statics are never reachable from `(attrs isr)` leaves, and only `:atomic` static words may be
+;; shared between ISR and normal leaves (module-private plain statics are single-threaded, non-ISR state).
+(def- xa-fs-s3-isr-check (rs isr-m nor-m)
+  (cond
+    ((null rs) t)
+    ((let ((r (car rs))) (and (at r 11) (has isr-m (at r 1))))
+     (error (cat "Alien-S: (attrs isr) leaf cannot access :tls static " (at (car rs) 1))))
+    ((let ((r (car rs))) (and (has isr-m (at r 1)) (has nor-m (at r 1)) (not (at r 10))))
+     (error (cat "Alien-S: static " (at (car rs) 1) " is shared between (attrs isr) and normal leaves; only :atomic"
+                 " static words may be shared with ISR leaves")))
+    (t (xa-fs-s3-isr-check (cdr rs) isr-m nor-m))))
+
+;; Total zero-fill `static-buf` bytes (Wasm32 objects must materialize `.bss` segments as zero bytes).
+(def- xa-fs-s3-buf-bytes (rs n) (if (null rs) n (xa-fs-s3-buf-bytes (cdr rs) (if (eq (at (car rs) 0) 'buf) (+ n (at (car rs) 4)) n))))
+
+;; Module-level gates on the code `--section`, `--tls-model`, and Wasm32 zero-fill budget for a static-bearing module.
+(def- xa-fs-s3-mod-gates (rs cfg okind)
+  (let ((sec (vec-ref cfg 10)) (tm (vec-ref cfg 33)))
+    (cond
+      ((and (not (null tm)) (not (equal tm "local-exec")))
+       (error (cat "freestanding: --tls-model supports only local-exec, got " (str tm))))
+      ((and (not (null tm)) (not (vec-ref cfg 30))) (error "freestanding: --tls-model requires --allow-tls"))
+      ((null rs) t)
+      ((and (eq okind 'elf) (stringp sec) (xa-fs-s3-any-pfx-p sec '(".data" ".bss" ".rodata" ".tdata" ".tbss" ".alien")))
+       (error (cat "freestanding: code --section " sec " cannot share a writable, read-only data, TLS, or .alien output"
+                   " section with static storage (W^X)")))
+      ((and (eq okind 'wasm) (> (xa-fs-s3-buf-bytes rs 0) 4194304))
+       (error "freestanding: wasm32-none static-buf storage exceeds 4194304 bytes (Wasm32 objects materialize .bss zero bytes; use (wasm-heap-base)/(wasm-memory-grow) for large heaps)"))
+      (t t))))
+
+;; Parse, gate, and package module statics into a static context (always returned so `wasm-*` intrinsics see the target).
+;; `cfg` is the validated freestanding configuration vector; `leaves` the source leaf metadata.
+(def xa-fs-s3-prepare (forms cfg leaves)
+  (let* ((td (vec-ref cfg 0)) (isa (vec-ref cfg 1)) (is-wasm (equal isa "wasm32"))
+         (okind (cond (is-wasm 'wasm) ((xa-tgt-apple-p td) 'macho) (t 'elf)))
+         (aapi (vec-ref cfg 32))
+         (flags (list (vec-ref cfg 29) (vec-ref cfg 30) (vec-ref cfg 17) (if (numberp aapi) aapi 0)))
+         (col (xa-fs-s3-collect forms 0 nil (map)))
+         (has-st (pairp (car col)))
+         (_out (if (and has-st (or (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6))))
+                 (error "freestanding: static storage requires --out-obj (flat --out-elf/--out-bin images have no loader for .bss/.data/.tbss)")
+                 t))
+         (_tls (if (and (vec-ref cfg 30) (not (vec-ref cfg 29))) (error "freestanding: --allow-tls requires --allow-static-mut") t))
+         (_grow (if (and (vec-ref cfg 31) (not is-wasm)) (error "freestanding: --allow-wasm-grow requires --target wasm32-none") t))
+         (rs (if has-st
+               (xa-fs-s3-gate-all (car col) flags okind (xa-tgt-name td) (xa-tgt-android-p td) (xa-fs-s3-taken-names forms (map))
+                 (xa-fs-s3-leaf-emits leaves (map)) (vec-ref cfg 14) (vec-ref cfg 11) nil)
+               nil))
+         (rm (xa-fs-s3-rec-map rs (map)))
+         (_mg (xa-fs-s3-mod-gates rs cfg okind))
+         (iso (if has-st (xa-fs-s3-isr-scan forms rm (map) (map)) nil))
+         (_isr (if has-st (xa-fs-s3-isr-check rs (car iso) (cdr iso)) t)))
+    (vec rs rm is-wasm (not (null (vec-ref cfg 31))) has-st okind (vec-ref cfg 24) isa (vec-ref cfg 30)
+         (and is-wasm (xa-fs-s3-mentions-p forms 'wasm-heap-base)))))
+
+;; True when symbol `sym` occurs anywhere in `stk` (worklist over the source forms).
+(def- xa-fs-s3-mentions-p (stk sym)
+  (cond
+    ((null stk) nil)
+    ((eq (car stk) sym) t)
+    ((pairp (car stk)) (xa-fs-s3-mentions-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) sym))
+    (t (xa-fs-s3-mentions-p (cdr stk) sym))))
+
+;; True when the wasm32-none source mentions `(wasm-heap-base)`, so the backend must scan for `__heap_base` uses.
+(def xa-fs-s3-wasm-hb-src-p (sctx) (and (vecp sctx) (vec-ref sctx 9)))
+
+;; True when static context `sctx` carries at least one static declaration.
+(def xa-fs-s3-has-p (sctx) (and (vecp sctx) (vec-ref sctx 4)))
+
+;;; ============================================================================
+;;; 3. Per-leaf hoisting and leaf-body expansion hooks
+;;; ============================================================================
+
+;; Hidden lexical name binding the slice view of static word `nm` (contains a space, so source code cannot spell it).
+(def- xa-fs-s3-word-hname (nm) (string-to-symbol (cat "static-word " nm)))
+
+;; Worklist scan of a leaf body collecting referenced static names (first-occurrence order, never params).
+(def- xa-fs-s3-scan-refs (stk recs env seen acc)
+  (if (null stk)
+    (reverse acc)
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((and (symbolp x) (not (null x)) (not (eq x t)))
+         (let ((nm (xa-fs-s3-check-spelling (symbol-to-string x))))
+           (if (and (has recs nm) (not (has seen nm)) (null (xa-sb-get nm env)))
+             (xa-fs-s3-scan-refs rest recs env (put seen nm t) (cons (get recs nm) acc))
+             (xa-fs-s3-scan-refs rest recs env seen acc))))
+        ((pairp x) (xa-fs-s3-scan-refs (cons (car x) (cons (cdr x) rest)) recs env seen acc))
+        (t (xa-fs-s3-scan-refs rest recs env seen acc))))))
+
+;; Add exact-length and base-alignment facts (`xa-s-al2/4/8-<len>`) for a hoisted static of `n` units aligned to `al`.
+(def- xa-fs-s3-facts (lnm n al fs)
+  (let* ((z (xa-air-rt-s-zero))
+         (f0 (xa-cl3 lnm z n (xa-cl3 z lnm (- 0 n) fs)))
+         (f1 (if (>= al 2) (xa-cl3 (cat "xa-s-al2-" lnm) z 0 f0) f0))
+         (f2 (if (>= al 4) (xa-cl3 (cat "xa-s-al4-" lnm) z 0 f1) f1)))
+    (if (>= al 8) (xa-cl3 (cat "xa-s-al8-" lnm) z 0 f2) f2)))
+
+;; Hoist every referenced static as prologue bindings (`(sym-addr label)` base, pointer, and constant length),
+;; binding buffers/u8 data as `(slice u8 [mut])`, f32/f64 data as typed float slices, u16..i64 data as typed tables,
+;; and words as hidden 4/8-byte aligned slices. Returns `(list env facts binds)` extending `hro`.
+(def- xa-fs-s3-hoist-loop (rs env fs binds sw)
+  (if (null rs)
+    (list (xa-sb-put "xa-s-swords" sw env) fs binds)
+    (let* ((r (car rs)) (k (at r 15)) (kind (at r 0)) (nm (at r 1)) (ety (at r 6))
+           (_isr (if (and (at r 11) (xa-sb-get-val "xa-s-isr" env)) (error (cat "Alien-S: (attrs isr) leaf cannot access :tls static " nm)) t))
+           (bsym (string-to-symbol (cat "xa-s-sdb-" (str k))))
+           (psym (string-to-symbol (cat "xa-s-sdp-" (str k))))
+           (lsym (string-to-symbol (cat "xa-s-sdl-" (str k))))
+           (lnm (symbol-to-string lsym))
+           (fp-p (or (eq ety 'f32) (eq ety 'f64)))
+           (tbl-p (and (eq kind 'data) (xa-air-rt-in-list-p ety '(u16 u32 u64 i64))))
+           (n (cond (fp-p (at r 12)) (t (at r 4))))
+           (root (cat "sd:" nm))
+           (bnd (cond
+                  (tbl-p (list 'const-table psym lsym bsym ety (xa-air-rt-s-elem-width ety) (at r 12)))
+                  ((or (eq kind 'i64) (eq kind 'u32)) (list psym lsym t bsym 'u8 root))
+                  (t (list psym lsym t bsym (if fp-p ety 'u8) root))))
+           (env1 (if (or (eq kind 'i64) (eq kind 'u32))
+                   (xa-sb-put (symbol-to-string (xa-fs-s3-word-hname nm)) bnd env)
+                   (xa-sb-put nm bnd env)))
+           (sw1 (if (or (eq kind 'i64) (eq kind 'u32)) (put sw nm r) sw))
+           (b1 (xa-cl3 lsym 'i64 n (xa-cl3 psym 'ptr (list 'i64->ptr bsym) (xa-cl3 bsym 'i64 (list 'sym-addr (at r 2)) binds)))))
+      (xa-fs-s3-hoist-loop (cdr rs) env1 (xa-fs-s3-facts lnm n (if fp-p 1 (at r 5)) fs) b1 sw1))))
+
+;; Leaf-entry hook: record `sctx` in the env and hoist referenced statics after the `.rodata` prologue `hro`.
+(def xa-fs-s3-hoist (src sctx hro)
+  (if (null sctx)
+    hro
+    (let* ((env0 (xa-sb-put "xa-s-sctx" sctx (nth 0 hro)))
+           (rs (if (xa-fs-s3-has-p sctx) (xa-fs-s3-scan-refs src (vec-ref sctx 1) (nth 0 hro) (map) nil) nil))
+           (r (xa-fs-s3-hoist-loop rs env0 (nth 1 hro) (reverse (nth 2 hro)) (map))))
+      (list (nth 0 r) (nth 1 r) (reverse (nth 2 r))))))
+
+;; True when `op` is a static or `wasm-*` expression form handled by `xa-fs-s3-expand-expr`.
+(def xa-fs-s3-expr-op-p (op)
+  (xa-air-rt-in-list-p op '(static-get static-atomic-load-acq static-atomic-cas! static-atomic-xadd! static-atomic-fetch-or!
+                            static-atomic-fetch-and! wasm-heap-base wasm-memory-size wasm-memory-grow)))
+
+;; True when `op` is a static statement form handled by `xa-fs-s3-expand-stmt`.
+(def xa-fs-s3-stmt-op-p (op)
+  (xa-air-rt-in-list-p op '(static-set! static-atomic-store-rel! static-atomic-cas! static-atomic-xadd! static-atomic-fetch-or!
+                            static-atomic-fetch-and! table-set!)))
+
+;; Resolve the static word named by `x` in the current leaf, returning `(cons hidden-name record)`.
+(def- xa-fs-s3-word (x env op)
+  (let* ((sctx (xa-sb-get-val "xa-s-sctx" env))
+         (_c (if (null sctx) (error (cat "Alien-S: " (symbol-to-string op) " requires the freestanding Typed Alien-S compiler")) t))
+         (nm (xa-air-rt-s-name x))
+         (sw (xa-sb-get-val "xa-s-swords" env))
+         (r (if (mapp sw) (get sw nm) nil)))
+    (cond
+      ((null r) (error (cat "Alien-S: " (symbol-to-string op) " expects a static-i64 or static-u32 name, got " nm)))
+      ((and (at r 11) (xa-sb-get-val "xa-s-isr" env))
+       (error (cat "Alien-S: (attrs isr) leaf cannot access :tls static " nm)))
+      (t (cons (xa-fs-s3-word-hname nm) r)))))
+
+;; Map a static-word accessor to the equivalent offset-0 slice form over its hidden slice view (or nil for i64 or/and),
+;; enforcing `:atomic` exclusivity: plain `static-get`/`static-set!` never touch an `:atomic` word, and the
+;; `static-atomic-*` family only operates on `:atomic` words.
+(def- xa-fs-s3-word-form (op hn r args)
+  (let ((u32-p (eq (at r 0) 'u32)) (atomic-p (at r 10)) (plain-p (or (eq op 'static-get) (eq op 'static-set!))))
+    (cond
+      ((and atomic-p plain-p)
+       (error (cat "Alien-S: " (symbol-to-string op) " cannot access :atomic static " (at r 1)
+                   "; use static-atomic-load-acq / static-atomic-store-rel!")))
+      ((and (not atomic-p) (not plain-p))
+       (error (cat "Alien-S: " (symbol-to-string op) " requires an :atomic static word, got " (at r 1))))
+      ((eq op 'static-get) (list (if u32-p 'load-u32 'load-i64) hn 0))
+      ((eq op 'static-set!) (cons (if u32-p 'put-u32! 'put-i64!) (cons hn (cons 0 args))))
+      ((eq op 'static-atomic-load-acq) (list (if u32-p 'atomic-load-acq-u32 'atomic-load-acq-u64) hn 0))
+      ((eq op 'static-atomic-store-rel!) (cons (if u32-p 'atomic-store-rel-u32! 'atomic-store-rel-u64!) (cons hn (cons 0 args))))
+      ((eq op 'static-atomic-cas!) (cons (if u32-p 'atomic-cas-u32! 'atomic-cas-u64!) (cons hn (cons 0 args))))
+      ((eq op 'static-atomic-xadd!) (cons (if u32-p 'atomic-xadd-u32! 'atomic-xadd-u64!) (cons hn (cons 0 args))))
+      ((eq op 'static-atomic-fetch-or!) (if u32-p (cons 'atomic-fetch-or-u32! (cons hn (cons 0 args))) nil))
+      ((eq op 'static-atomic-fetch-and!) (if u32-p (cons 'atomic-fetch-and-u32! (cons hn (cons 0 args))) nil))
+      (t nil))))
+
+;; Required operand count (excluding the head) of each static-word accessor.
+(def- xa-fs-s3-word-arity (op)
+  (cond ((or (eq op 'static-get) (eq op 'static-atomic-load-acq)) 1) ((eq op 'static-atomic-cas!) 3) (t 2)))
+
+;; Direct 64-bit `xbor`/`xband` on a static-i64 word (always 8-byte aligned and in bounds).
+(def- xa-fs-s3-i64-bitop (op hn x env fs)
+  (let ((b (xa-sb-get-val (symbol-to-string hn) env)))
+    (list (if (eq op 'static-atomic-fetch-or!) 'xbor 'xband) 'i64 (car b) 0 (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
+
+;; Expand a static or `wasm-*` expression form, returning `(cons type v2-expr)`.
+(def xa-fs-s3-expand-expr (x env fs)
+  (let* ((op (car x)) (n (fx- (xa-list-len x) 1)) (sctx (xa-sb-get-val "xa-s-sctx" env)))
+    (cond
+      ((xa-air-rt-in-list-p op '(wasm-heap-base wasm-memory-size wasm-memory-grow))
+       (cond
+         ((or (null sctx) (not (vec-ref sctx 2)))
+          (error (cat "Alien-S: " (symbol-to-string op) " is only supported on --target wasm32-none")))
+         ((and (eq op 'wasm-memory-grow) (not (vec-ref sctx 3)))
+          (error "Alien-S: wasm-memory-grow requires --allow-wasm-grow (wasm32-none keeps a zero memory.grow invariant by default)"))
+         ((eq op 'wasm-heap-base) (if (fx= n 0) (cons 'i64 (list 'sym-addr "__heap_base")) (error "Alien-S: expected (wasm-heap-base)")))
+         ((eq op 'wasm-memory-size) (if (fx= n 0) (cons 'i64 (list 'isa "wasm-memory-size")) (error "Alien-S: expected (wasm-memory-size)")))
+         ((fx= n 1) (cons 'i64 (list 'isa "wasm-memory-grow" (xa-air-rt-s-expr (nth 1 x) 'i64 env fs))))
+         (t (error "Alien-S: expected (wasm-memory-grow pages)"))))
+      ((not (fx= n (xa-fs-s3-word-arity op)))
+       (error (cat "Alien-S: wrong operand count for " (symbol-to-string op))))
+      (t
+       (let* ((w (xa-fs-s3-word (nth 1 x) env op))
+              (fm (xa-fs-s3-word-form op (car w) (cdr w) (cdr (cdr x)))))
+         (cons 'i64 (if (null fm) (xa-fs-s3-i64-bitop op (car w) x env fs) (xa-air-rt-s-expr fm 'i64 env fs))))))))
+
+;; Expand `(table-set! T idx val)` on a mutable u16/u32/u64/i64 `static-data` table: unsigned index check against the
+;; element count, unsigned value range check for u16/u32, then one naturally aligned store.
+(def- xa-fs-s3-table-set (x env fs brk)
+  (let* ((nm (xa-air-rt-s-name (nth 1 x)))
+         (b (xa-sb-get-val nm env))
+         (sctx (xa-sb-get-val "xa-s-sctx" env))
+         (r (if (vecp sctx) (get (vec-ref sctx 1) nm) nil))
+         (_t (if (and (pairp b) (eq (car b) 'const-table) (not (null r)) (eq (at r 0) 'data)) t
+               (error (cat "Alien-S: table-set! expects a (static-data name (array u16|u32|u64|i64 N) ...) table, got " nm))))
+         (ew (nth 5 b)) (ecnt (nth 6 b))
+         (sh (cond ((fx= ew 2) 1) ((fx= ew 4) 2) (t 3)))
+         (mty (cond ((fx= ew 2) 'i16) ((fx= ew 4) 'i32) (t 'i64)))
+         (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
+         (val (xa-air-rt-s-expr (nth 3 x) 'i64 env fs))
+         (vmax (cond ((fx= ew 2) 65535) ((fx= ew 4) 4294967295) (t -1)))
+         (chk (if (< vmax 0)
+                (list 'if (list 'u> 'xa-s-tsi (- ecnt 1)) '(trap bounds))
+                (list 'if (list 'or (list 'u> 'xa-s-tsi (- ecnt 1)) (list 'u> 'xa-s-tsv vmax)) '(trap bounds))))
+         (st (list 'store mty (nth 1 b) (list 'shl 'xa-s-tsi sh) (if (fx= ew 8) 'xa-s-tsv (list 'trunc mty 'xa-s-tsv)))))
+    (list (list 'let (list (list 'xa-s-tsi 'i64 idx) (list 'xa-s-tsv 'i64 val)) chk st) fs nil brk)))
+
+;; Expand a static statement form, returning `(stmt facts exits brk)`.
+(def xa-fs-s3-expand-stmt (x env fs brk)
+  (let ((op (car x)) (n (fx- (xa-list-len x) 1)))
+    (cond
+      ((eq op 'table-set!)
+       (if (fx= n 3) (xa-fs-s3-table-set x env fs brk) (error "Alien-S: expected (table-set! table idx val)")))
+      ((not (fx= n (xa-fs-s3-word-arity op))) (error (cat "Alien-S: wrong operand count for " (symbol-to-string op))))
+      (t
+       (let* ((w (xa-fs-s3-word (nth 1 x) env op))
+              (fm (xa-fs-s3-word-form op (car w) (cdr w) (cdr (cdr x)))))
+         (if (null fm)
+           (list (xa-fs-s3-i64-bitop op (car w) x env fs) fs nil brk)
+           (let ((r (xa-air-rt-s-stmts (list fm) env fs brk nil nil)))
+             (list (car (nth 0 r)) (nth 1 r) (nth 2 r) (nth 3 r)))))))))
+
+;; True when `op` synchronizes or touches linear-memory state, so `call-leaf` callers keep the `sync` effect bit.
+(def xa-fs-s3-io-op-p (op)
+  (xa-air-rt-in-list-p op '(static-atomic-load-acq static-atomic-store-rel! static-atomic-cas! static-atomic-xadd!
+                            static-atomic-fetch-or! static-atomic-fetch-and! wasm-memory-size wasm-memory-grow)))
+
+;; True when slice binding `sl` is rooted in module static storage (including `slice-sub` views and narrowings).
+(def- xa-fs-s3-static-root-p (sl)
+  (and (pairp sl) (fx>= (xa-list-len sl) 6) (stringp (nth 5 sl)) (fx>= (len (nth 5 sl)) 3) (equal (sub (nth 5 sl) 0 3) "sd:")))
+
+;; Reject `at-unchecked` on any static-rooted slice (static storage is always bounds-checked); returns `sl`.
+(def xa-fs-s3-no-unchecked (sl x)
+  (if (xa-fs-s3-static-root-p sl)
+    (error (cat "Alien-S: at-unchecked cannot index static storage " (format-sexp x) " (use at, which keeps the bounds check)"))
+    sl))
+
+;; ISR and unchecked-access alias ban: reject any static-derived slice (mutable or read-only, including `slice-sub`
+;; views) passed to an `(attrs isr)` callee or into any callee parameter that transitively reaches `(attrs isr)` or
+;; `at-unchecked` across the module call DAG.
+(def xa-fs-s3-check-isr-args (callee-isr args env cnm)
+  (let* ((sctx (xa-sb-get-val "xa-s-sctx" env))
+         (psums (if (and (vecp sctx) (fx>= (vec-len sctx) 11)) (vec-ref sctx 10) nil))
+         (ps (if (mapp psums) (get psums cnm) nil)))
+    (xa-fs-s3-check-args-loop callee-isr (if (pairp ps) (car ps) 0) (if (pairp ps) (cdr ps) 0) args 0 env cnm)))
+
+;; Walk `call-leaf` argument expressions checking each static-rooted slice against direct/transitive ISR and unchecked masks.
+(def- xa-fs-s3-check-args-loop (callee-isr isr-m unchk-m args idx env cnm)
+  (if (null args)
+    t
+    (let* ((a (car args))
+           (bit (fxshl 1 idx))
+           (st-p (and (symbolp a) (not (null a)) (xa-fs-s3-static-root-p (xa-sb-get-val (symbol-to-string a) env)))))
+      (cond
+        ((and st-p callee-isr)
+         (error (cat "Alien-S: static-derived slice " (symbol-to-string a) " cannot be passed to (attrs isr) leaf " cnm)))
+        ((and st-p (not (fx= (fxand isr-m bit) 0)))
+         (error (cat "Alien-S: static-derived slice " (symbol-to-string a) " cannot be passed to leaf " cnm " (reaches an (attrs isr) leaf)")))
+        ((and st-p (not (fx= (fxand unchk-m bit) 0)))
+         (error (cat "Alien-S: static-derived slice " (symbol-to-string a) " cannot be passed to leaf " cnm " (reaches at-unchecked)")))
+        (t (xa-fs-s3-check-args-loop callee-isr isr-m unchk-m (cdr args) (fx+ idx 1) env cnm))))))
+
+;; Seed initial `(cons pmap slice-param-mask)` from leaf parameter list `ps` (`((name ty) ...)`).
+(def- xa-fs-s3-pd-params (ps idx pmap smask)
+  (if (not (pairp ps))
+    (cons pmap smask)
+    (let* ((p (car ps))
+           (ok (and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p))))
+           (sl-p (and ok (not (null (xa-air-rt-s-slice-ty-info (nth 1 p))))))
+           (bit (fxshl 1 idx)))
+      (xa-fs-s3-pd-params (cdr ps) (fx+ idx 1)
+        (if sl-p (put pmap (symbol-to-string (car p)) bit) pmap)
+        (if sl-p (fxor smask bit) smask)))))
+
+;; Shadow every bound name in a `let` binding list `bs` to `0` in `pmap` and push initializer expressions onto `stk`.
+(def- xa-fs-s3-pd-let-bs (bs outer-pm pmap stk)
+  (if (not (pairp bs))
+    (cons pmap stk)
+    (let ((b (car bs)))
+      (if (and (pairp b) (symbolp (car b)) (not (null (car b))) (pairp (cdr b)) (pairp (cdr (cdr b))))
+        (xa-fs-s3-pd-let-bs (cdr bs) outer-pm (put pmap (symbol-to-string (car b)) 0)
+          (cons (cons 'expr (cons (nth 2 b) outer-pm)) stk))
+        (xa-fs-s3-pd-let-bs (cdr bs) outer-pm pmap stk)))))
+
+;; Push `let*` sequential bindings onto `stk` (returning final `pmap . stk` with each init evaluated in preceding `pmap`).
+(def- xa-fs-s3-pd-lets-bs (bs pmap stk)
+  (if (not (pairp bs))
+    (cons pmap stk)
+    (let ((b (car bs)))
+      (if (and (pairp b) (symbolp (car b)) (not (null (car b))) (pairp (cdr b)) (pairp (cdr (cdr b))))
+        (xa-fs-s3-pd-lets-bs (cdr bs) (put pmap (symbol-to-string (car b)) 0)
+          (cons (cons 'expr (cons (nth 2 b) pmap)) stk))
+        (xa-fs-s3-pd-lets-bs (cdr bs) pmap stk)))))
+
+;; Map lookup with default `d` (Stage-0 safe: distinguishes absent keys from nil values via `has`).
+(def- xa-fs-s3-mget (m k d) (if (has m k) (get m k) d))
+
+;; Collect `call-leaf` parameter-flow edges for args `as` starting at `idx`, pushing arg expressions onto `stk`.
+(def- xa-fs-s3-pd-call-args (cnm as idx pmap pflows stk)
+  (if (not (pairp as))
+    (cons pflows stk)
+    (let* ((a (car as))
+           (pm (if (and (symbolp a) (not (null a)) (not (eq a t))) (xa-fs-s3-mget pmap (symbol-to-string a) 0) 0)))
+      (xa-fs-s3-pd-call-args cnm (cdr as) (fx+ idx 1) pmap
+        (if (fx> pm 0) (cons (vec cnm idx pm) pflows) pflows)
+        (cons (cons 'expr (cons a pmap)) stk)))))
+
+;; Push `cond` clauses `(test body...)` onto `stk` under `pmap`.
+(def- xa-fs-s3-pd-cond (cs pmap stk)
+  (if (not (pairp cs))
+    stk
+    (let ((c (car cs)))
+      (if (pairp c)
+        (xa-fs-s3-pd-cond (cdr cs) pmap
+          (cons (cons 'expr (cons (car c) pmap)) (cons (cons 'stmts (cons (cdr c) pmap)) stk)))
+        (xa-fs-s3-pd-cond (cdr cs) pmap stk)))))
+
+;; Push expression list `xs` onto `stk` under `pmap`.
+(def- xa-fs-s3-pd-exprs (xs pmap stk)
+  (if (not (pairp xs)) stk (xa-fs-s3-pd-exprs (cdr xs) pmap (cons (cons 'expr (cons (car xs) pmap)) stk))))
+
+;; True when single-binding `let`/`let*` binds a `(slice u8 [mut])` initialized by `(slice-sub src off len)`.
+(def- xa-fs-s3-pd-slice-let-p (bs)
+  (and (pairp bs) (null (cdr bs)) (xa-air-rt-s-form-p (car bs) 3)
+       (or (equal (nth 1 (car bs)) '(slice u8)) (equal (nth 1 (car bs)) '(slice u8 mut)))
+       (xa-air-rt-s-form-p (nth 2 (car bs)) 4) (eq (car (nth 2 (car bs))) 'slice-sub)))
+
+;; Parameter bitmask of slice source `src` in `pmap` (0 when not param-derived).
+(def- xa-fs-s3-pd-src-mask (src pmap)
+  (if (and (symbolp src) (not (null src)) (not (eq src t))) (xa-fs-s3-mget pmap (symbol-to-string src) 0) 0))
+
+;; Tail-recursive AST worklist collecting `(vec direct-unchk-mask pflows callees)` for one leaf body.
+(def- xa-fs-s3-pd-walk (stk self ftbl unchk pflows seen cs)
+  (if (null stk)
+    (vec unchk pflows cs)
+    (let* ((it (car stk)) (rest (cdr stk)) (kind (car it)) (x (car (cdr it))) (pmap (cdr (cdr it))))
+      (cond
+        ((eq kind 'stmts)
+         (if (not (pairp x))
+           (xa-fs-s3-pd-walk rest self ftbl unchk pflows seen cs)
+           (let ((hd (car x)) (tl (cdr x)))
+             (cond
+               ((and (pairp hd) (eq (car hd) 'slice-sub) (xa-air-rt-s-form-p hd 5) (symbolp (nth 1 hd)))
+                (let ((pm1 (put pmap (symbol-to-string (nth 1 hd)) (xa-fs-s3-pd-src-mask (nth 2 hd) pmap))))
+                  (xa-fs-s3-pd-walk
+                    (cons (cons 'expr (cons (nth 3 hd) pmap))
+                      (cons (cons 'expr (cons (nth 4 hd) pmap)) (cons (cons 'stmts (cons tl pm1)) rest)))
+                    self ftbl unchk pflows seen cs)))
+               ((and (pairp hd) (eq (car hd) 'local-buf) (pairp (cdr hd)) (symbolp (nth 1 hd)))
+                (xa-fs-s3-pd-walk (cons (cons 'stmts (cons tl (put pmap (symbol-to-string (nth 1 hd)) 0))) rest)
+                  self ftbl unchk pflows seen cs))
+               (t (xa-fs-s3-pd-walk (cons (cons 'stmt (cons hd pmap)) (cons (cons 'stmts (cons tl pmap)) rest))
+                    self ftbl unchk pflows seen cs))))))
+        ((not (pairp x)) (xa-fs-s3-pd-walk rest self ftbl unchk pflows seen cs))
+        (t
+         (let ((op (car x)))
+           (cond
+             ((and (eq op 'at-unchecked) (pairp (cdr x)))
+              (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr (cdr x)) pmap rest) self ftbl
+                (fxor unchk (xa-fs-s3-pd-src-mask (nth 1 x) pmap)) pflows seen cs))
+             ((and (eq op 'call-leaf) (pairp (cdr x)) (symbolp (nth 1 x)))
+              (let* ((cnm (symbol-to-string (nth 1 x)))
+                     (in-m (and (not (equal cnm self)) (not (null (xa-sb-get cnm ftbl))) (not (has seen cnm))))
+                     (ca (xa-fs-s3-pd-call-args cnm (cdr (cdr x)) 0 pmap pflows rest)))
+                (xa-fs-s3-pd-walk (cdr ca) self ftbl unchk (car ca) (if in-m (put seen cnm t) seen) (if in-m (cons cnm cs) cs))))
+             ((and (or (eq op 'let) (eq op 'let*)) (pairp (cdr x)) (xa-fs-s3-pd-slice-let-p (nth 1 x)))
+              (let* ((b (car (nth 1 x))) (rhs (nth 2 b))
+                     (pm1 (put pmap (symbol-to-string (car b)) (xa-fs-s3-pd-src-mask (nth 1 rhs) pmap))))
+                (xa-fs-s3-pd-walk
+                  (cons (cons 'expr (cons (nth 2 rhs) pmap))
+                    (cons (cons 'expr (cons (nth 3 rhs) pmap)) (cons (cons 'stmts (cons (cdr (cdr x)) pm1)) rest)))
+                  self ftbl unchk pflows seen cs)))
+             ((and (eq op 'let) (pairp (cdr x)))
+              (let ((lb (xa-fs-s3-pd-let-bs (nth 1 x) pmap pmap rest)))
+                (xa-fs-s3-pd-walk (cons (cons 'stmts (cons (cdr (cdr x)) (car lb))) (cdr lb))
+                  self ftbl unchk pflows seen cs)))
+             ((and (eq op 'let*) (pairp (cdr x)))
+              (let ((lb (xa-fs-s3-pd-lets-bs (nth 1 x) pmap rest)))
+                (xa-fs-s3-pd-walk (cons (cons 'stmts (cons (cdr (cdr x)) (car lb))) (cdr lb))
+                  self ftbl unchk pflows seen cs)))
+             ((and (eq op 'if) (pairp (cdr x)))
+              (let* ((s1 (cons (cons 'expr (cons (nth 1 x) pmap)) rest))
+                     (s2 (if (pairp (cdr (cdr x))) (cons (cons 'stmt (cons (nth 2 x) pmap)) s1) s1))
+                     (s3 (if (pairp (cdr (cdr (cdr x)))) (cons (cons 'stmt (cons (nth 3 x) pmap)) s2) s2)))
+                (xa-fs-s3-pd-walk s3 self ftbl unchk pflows seen cs)))
+             ((eq op 'cond) (xa-fs-s3-pd-walk (xa-fs-s3-pd-cond (cdr x) pmap rest) self ftbl unchk pflows seen cs))
+             ((and (eq op 'while) (pairp (cdr x)))
+              (xa-fs-s3-pd-walk (cons (cons 'expr (cons (nth 1 x) pmap)) (cons (cons 'stmts (cons (cdr (cdr x)) pmap)) rest))
+                self ftbl unchk pflows seen cs))
+             ((eq op 'progn) (xa-fs-s3-pd-walk (cons (cons 'stmts (cons (cdr x) pmap)) rest) self ftbl unchk pflows seen cs))
+             (t (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr x) pmap rest) self ftbl unchk pflows seen cs)))))))))
+
+;; Add reverse call edges `callee -> caller` into `rev`.
+(def- xa-fs-s3-pd-add-rev (caller cs rev)
+  (if (null cs) rev (xa-fs-s3-pd-add-rev caller (cdr cs) (put rev (car cs) (cons caller (xa-fs-s3-mget rev (car cs) nil))))))
+
+;; Pre-scan every leaf def once in O(AST) to build `info`, `outdeg`, `rev`, and initial zero-outdegree queue `q`.
+(def- xa-fs-s3-pd-scan (defs ftbl info outdeg rev q)
+  (if (null defs)
+    (vec info outdeg rev q)
+    (let* ((f (car defs)) (nm (xa-air-rt-s-mod-fn-name (nth 1 f)))
+           (pp (xa-fs-s3-pd-params (nth 2 f) 0 (map) 0))
+           (ap (xa-air-rt-s-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
+           (w (xa-fs-s3-pd-walk (list (cons 'stmts (cons (cdr ap) (car pp)))) nm ftbl 0 nil (map) nil))
+           (cs (at w 2)) (deg (xa-list-len cs)))
+      (xa-fs-s3-pd-scan (cdr defs) ftbl
+        (put info nm (vec (if (car ap) (cdr pp) 0) (at w 0) (at w 1)))
+        (put outdeg nm deg) (xa-fs-s3-pd-add-rev nm cs rev) (if (fx= deg 0) (cons nm q) q)))))
+
+;; Propagate callee `(isr-mask . unchk-mask)` summaries across `pflows` of one function.
+(def- xa-fs-s3-pd-fold (pflows psums isr-m unchk-m)
+  (if (null pflows)
+    (cons isr-m unchk-m)
+    (let* ((e (car pflows)) (ps (get psums (at e 0))) (bit (fxshl 1 (at e 1))) (pm (at e 2)))
+      (if (null ps)
+        (xa-fs-s3-pd-fold (cdr pflows) psums isr-m unchk-m)
+        (xa-fs-s3-pd-fold (cdr pflows) psums
+          (if (not (fx= (fxand (car ps) bit) 0)) (fxor isr-m pm) isr-m)
+          (if (not (fx= (fxand (cdr ps) bit) 0)) (fxor unchk-m pm) unchk-m))))))
+
+;; Decrement callers' outdegrees and push newly ready callers onto `q`.
+(def- xa-fs-s3-pd-dec (callers outdeg q)
+  (if (null callers)
+    (cons outdeg q)
+    (let* ((c (car callers)) (d (fx- (xa-fs-s3-mget outdeg c 1) 1)))
+      (xa-fs-s3-pd-dec (cdr callers) (put outdeg c d) (if (fx= d 0) (cons c q) q)))))
+
+;; Kahn topological propagation over the acyclic leaf DAG in O(F + E).
+(def- xa-fs-s3-pd-kahn (q info outdeg rev psums)
+  (if (null q)
+    psums
+    (let* ((nm (car q)) (inf (get info nm))
+           (res (xa-fs-s3-pd-fold (at inf 2) psums (at inf 0) (at inf 1)))
+           (dq (xa-fs-s3-pd-dec (xa-fs-s3-mget rev nm nil) outdeg (cdr q))))
+      (xa-fs-s3-pd-kahn (cdr dq) info (car dq) rev (put psums nm res)))))
+
+;; Attach per-parameter `(isr-mask . unchk-mask)` DAG summaries to static context `sctx` (no-op when stateless).
+(def xa-fs-s3-with-psums (sctx defs ftbl)
+  (if (not (xa-fs-s3-has-p sctx))
+    sctx
+    (let* ((sc (xa-fs-s3-pd-scan defs ftbl (map) (map) (map) nil))
+           (psums (xa-fs-s3-pd-kahn (at sc 3) (at sc 0) (at sc 1) (at sc 2) (map))))
+      (vec (vec-ref sctx 0) (vec-ref sctx 1) (vec-ref sctx 2) (vec-ref sctx 3) (vec-ref sctx 4)
+           (vec-ref sctx 5) (vec-ref sctx 6) (vec-ref sctx 7) (vec-ref sctx 8) (vec-ref sctx 9) psums))))
+
+;;; ============================================================================
+;;; 4. Section planning, MIR `(sdata-table ...)`, TLS encode-time expansion, and object dispatch
+;;; ============================================================================
+;;; A planned section is a vector: 0 name  1 kind ('ro 'data 'bss 'tdata 'tbss)  2 align  3 size  4 ((rec . off) ...)
+;;; The extended `ro-pack` appends a 5th element `sinfo` = #(sctx sections label->(pos off rec) ro-bytes-len).
+
+;; Section kind of record `r`: `static-buf` and zero-initialized words are zero-fill (`'bss`, NOBITS/S_ZEROFILL, never
+;; materialized), `static-data` and initialized words are `'data`, and `:tls` words are `'tbss`/`'tdata`.
+(def- xa-fs-s3-rec-kind (r)
+  (let ((sec (at r 3)))
+    (cond
+      ((equal sec ".tbss") 'tbss) ((equal sec ".tdata") 'tdata)
+      ((null (at r 7)) 'bss)
+      (t 'data))))
+
+;; Group records into sections in first-appearance order (`.rodata` first when `ro-len > 0`), O(S) with a name map.
+(def- xa-fs-s3-group (rs order m)
+  (if (null rs)
+    (list (reverse order) m)
+    (let* ((r (car rs)) (sec (at r 3)) (k (xa-fs-s3-rec-kind r)) (prev (get m sec)))
+      (cond
+        ((null prev) (xa-fs-s3-group (cdr rs) (cons sec order) (put m sec (list k (list r)))))
+        ((not (eq (car prev) k))
+         (error (cat "freestanding: static section " sec " mixes zero-fill static-buf storage with initialized static-data")))
+        (t (xa-fs-s3-group (cdr rs) order (put m sec (list k (cons r (nth 1 prev))))))))))
+
+;; Lay members of one section from `cur` (respecting each alignment); returns `(list members end max-align)`.
+(def- xa-fs-s3-lay-members (rs cur al acc)
+  (if (null rs)
+    (list (reverse acc) cur al)
+    (let* ((r (car rs)) (off (xa-air-rt-s-align-up cur (at r 5))))
+      (xa-fs-s3-lay-members (cdr rs) (+ off (at r 4)) (if (> (at r 5) al) (at r 5) al) (cons (cons r off) acc)))))
+
+;; Build the planned section list from grouped names (AArch64 TLS sections align to at least 64 bytes so the linked
+;; `PT_TLS` segment keeps Bionic's 64-byte TLS alignment contract).
+(def- xa-fs-s3-plan-secs (names m ro-len a64-p acc)
+  (if (null names)
+    (reverse acc)
+    (let* ((nm (car names)) (e (get m nm)) (k (car e))
+           (base (if (equal nm ".rodata") ro-len 0))
+           (al0 (cond ((equal nm ".rodata") 16) ((and a64-p (or (eq k 'tbss) (eq k 'tdata))) 64) (t 1)))
+           (lm (xa-fs-s3-lay-members (reverse (nth 1 e)) base al0 nil)))
+      (xa-fs-s3-plan-secs (cdr names) m ro-len a64-p (cons (vec nm k (nth 2 lm) (nth 1 lm) (nth 0 lm)) acc)))))
+
+;; Extend `ro-off-m` (label -> `('sd mode)`, mode `'tls` or `'direct`) and `ro-set` with every static label.
+(def- xa-fs-s3-ext-maps (rs om sm)
+  (if (null rs)
+    (cons om sm)
+    (let ((r (car rs)))
+      (xa-fs-s3-ext-maps (cdr rs) (put om (at r 2) (list 'sd (if (at r 11) 'tls 'direct))) (put sm (at r 2) t)))))
+
+;; Admit the linker-defined `__heap_base` in the wasm32-none AIR-L audit symbol set.
+(def- xa-fs-s3-wasm-set (set0) (put (if (mapp set0) set0 (map)) "__heap_base" t))
+
+;; AIR-L audit of a wasm32-none `l.isa` (`memory.size`; `memory.grow` only when `allow-grow` = `--allow-wasm-grow`).
+(def xa-fs-s3-audit-wasm-isa (ins fn-nm allow-grow)
+  (let* ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa"))
+         (kind (if (and (pairp ka) (stringp (cdr ka))) (cdr ka) "")))
+    (cond
+      ((equal kind "wasm-memory-size") t)
+      ((and (equal kind "wasm-memory-grow") allow-grow) t)
+      ((equal kind "wasm-memory-grow") (error (cat "freestanding AIR-L audit: memory.grow requires --allow-wasm-grow in " fn-nm)))
+      (t (error (cat "freestanding AIR-L audit: l.isa " kind " is not supported on wasm32-none in " fn-nm))))))
+
+;; Extend the freestanding `ro-pack` with static labels and the section plan (unchanged when no statics; wasm32-none
+;; additionally admits the linker-defined `__heap_base` data symbol for `(wasm-heap-base)`).
+(def xa-fs-s3-ro-pack (ro-pack sctx)
+  (cond
+    ((null sctx) ro-pack)
+    ((not (xa-fs-s3-has-p sctx))
+     (if (vec-ref sctx 2) (list (nth 0 ro-pack) (nth 1 ro-pack) (nth 2 ro-pack) (xa-fs-s3-wasm-set (nth 3 ro-pack))) ro-pack))
+    (t
+     (let* ((rs (vec-ref sctx 0))
+            (ro-len (len (nth 0 ro-pack)))
+            (g (xa-fs-s3-group rs (if (fx> ro-len 0) (list ".rodata") nil)
+                 (if (fx> ro-len 0) (put (map) ".rodata" (list 'ro nil)) (map))))
+            (secs (xa-fs-s3-plan-secs (nth 0 g) (nth 1 g) ro-len (equal (vec-ref sctx 7) "aarch64") nil))
+            (mp (xa-fs-s3-ext-maps rs (nth 2 ro-pack) (nth 3 ro-pack)))
+            (set1 (if (vec-ref sctx 2) (xa-fs-s3-wasm-set (cdr mp)) (cdr mp))))
+       (list (nth 0 ro-pack) (nth 1 ro-pack) (car mp) set1 (vec sctx secs ro-len))))))
+
+;; Format one `(sdata-table ...)` row `(label "section" size align (flags... (off N) (sym "emitted")))`.
+(def- xa-fs-s3-sdata-row (r sec off)
+  (let* ((fl (list "rw" (symbol-to-string (at r 0))))
+         (fl1 (if (null (at r 7)) (cons "zero" fl) fl))
+         (fl2 (if (at r 11) (cons "tls" fl1) fl1))
+         (fl3 (if (at r 10) (cons "atomic" fl2) fl2))
+         (fl4 (if (eq (at r 9) 'export) (cons "export" fl3) fl3))
+         (fl5 (if (or (eq (at r 6) 'f32) (eq (at r 6) 'f64)) (cons (symbol-to-string (at r 6)) fl4) fl4)))
+    (bytes-concat (list "(" (xa-ir-sexp-esc (at r 2)) " " (xa-ir-sexp-esc sec) " " (str (at r 4)) " " (str (at r 5)) " ("
+                        (xa-fs-s3-join-sp (reverse fl5) "") " (off " (str off) ") (sym " (xa-ir-sexp-esc (at r 13)) ")))"))))
+
+;; Join strings with single spaces.
+(def- xa-fs-s3-join-sp (xs acc) (if (null xs) acc (xa-fs-s3-join-sp (cdr xs) (if (equal acc "") (car xs) (cat acc " " (car xs))))))
+
+;; All sdata-table rows of a section plan.
+(def- xa-fs-s3-sdata-rows (secs acc)
+  (if (null secs) (bytes-concat (reverse acc))
+    (xa-fs-s3-sdata-rows (cdr secs) (xa-fs-s3-sdata-ms (at (car secs) 4) (at (car secs) 0) acc))))
+;; Append formatted rows for the `(rec . off)` members of one section to `acc`.
+(def- xa-fs-s3-sdata-ms (ms sec acc)
+  (if (null ms) acc (xa-fs-s3-sdata-ms (cdr ms) sec (cons (cat "\n " (xa-fs-s3-sdata-row (car (car ms)) sec (cdr (car ms)))) acc))))
+
+;; Append `(sdata-table ...)` as the trailing root element of a canonical MIR dump `mir` (unchanged without statics).
+(def xa-fs-s3-mir (mir ro-pack)
+  (if (fx<= (xa-list-len ro-pack) 4)
+    mir
+    (let* ((t1 (xa-fs-s3-trim-right mir (len mir))))
+      (cat (sub mir 0 (fx- t1 1)) "\n(sdata-table" (xa-fs-s3-sdata-rows (vec-ref (nth 4 ro-pack) 1) nil) "))\n"))))
+
+;; Index just past the last non-whitespace byte of `s[0..i)`.
+(def- xa-fs-s3-trim-right (s i)
+  (if (and (fx> i 0) (let ((c (char-code-at s (fx- i 1)))) (or (fx= c 10) (fx= c 32) (fx= c 13) (fx= c 9))))
+    (xa-fs-s3-trim-right s (fx- i 1)) i))
+
+;; TLS label set of an extended ro-pack (nil when none).
+(def- xa-fs-s3-tls-set (ro-pack)
+  (if (fx<= (xa-list-len ro-pack) 4) nil
+    (xa-fs-s3-tls-set-rs (vec-ref (vec-ref (nth 4 ro-pack) 0) 0) nil)))
+;; Collect the MIR labels of every `:tls` record into a set (nil when none).
+(def- xa-fs-s3-tls-set-rs (rs m)
+  (if (null rs) m (xa-fs-s3-tls-set-rs (cdr rs) (if (at (car rs) 11) (put (if (null m) (map) m) (at (car rs) 2) t) m))))
+
+;; x86-64 `mov r64, qword ptr fs:[0]` (9 bytes) loading the ELF thread pointer; for `r12` the REX prefix (0x4D) of
+;; the following flag-preserving `lea r12, [r12 + disp32]` (which needs a SIB byte) is appended so the canonical
+;; 7-byte `(15 r tls)` slot stays fixed-size.
+(def xa-fs-s3-x64-fs0 (r)
+  (bytes-concat (list (bytes-byte 100) (bytes-byte (fxor 72 (if (fx>= r 8) 4 0))) (bytes-byte 139)
+                      (bytes-byte (fxor 4 (fxshl (fxand r 7) 3))) (bytes-byte 37) (bytes-u32 0)
+                      (if (fx= (fxand r 7) 4) (bytes-byte (fxor 72 (fxor (if (fx>= r 8) 4 0) (if (fx>= r 8) 1 0)))) ""))))
+
+;; True when leaf IR `ir` references a TLS label.
+(def- xa-fs-s3-ir-tls-p (ir ts is-x64)
+  (cond
+    ((null ir) nil)
+    ((let ((ins (car ir)))
+       (and (if is-x64 (equal (car ins) 15) (eq (car ins) 'adr-lbl)) (stringp (nth 2 ins)) (has ts (nth 2 ins)))) t)
+    (t (xa-fs-s3-ir-tls-p (cdr ir) ts is-x64))))
+
+;; Insert the thread-pointer read before each TLS reference (x86-64 also widens short branches for re-relaxation).
+(def- xa-fs-s3-tls-ins (ir ts is-x64 acc)
+  (if (null ir)
+    (reverse acc)
+    (let* ((ins (car ir)) (op (car ins)))
+      (cond
+        ((and is-x64 (equal op 15) (stringp (nth 2 ins)) (has ts (nth 2 ins)))
+         (xa-fs-s3-tls-ins (cdr ir) ts is-x64 (cons ins (cons (list 48 (xa-fs-s3-x64-fs0 (nth 1 ins))) acc))))
+        ((and (not is-x64) (eq op 'adr-lbl) (stringp (nth 2 ins)) (has ts (nth 2 ins)))
+         (xa-fs-s3-tls-ins (cdr ir) ts is-x64 (cons ins (cons (list 'mrs-sysreg (nth 1 ins) 24194) acc))))
+        ((and is-x64 (equal op 6)) (xa-fs-s3-tls-ins (cdr ir) ts is-x64 (cons (list 5 (nth 1 ins) (nth 2 ins)) acc)))
+        ((and is-x64 (equal op 8)) (xa-fs-s3-tls-ins (cdr ir) ts is-x64 (cons (list 7 (nth 1 ins)) acc)))
+        (t (xa-fs-s3-tls-ins (cdr ir) ts is-x64 (cons ins acc)))))))
+
+;; Count TLS references in AArch64 leaf IR (each adds a 4-byte `mrs`).
+(def- xa-fs-s3-tls-cnt (ir ts n)
+  (if (null ir) n
+    (xa-fs-s3-tls-cnt (cdr ir) ts (if (and (eq (car (car ir)) 'adr-lbl) (stringp (nth 2 (car ir))) (has ts (nth 2 (car ir)))) (fx+ n 1) n))))
+
+;; Encode-time Local-Exec TLS expansion of prepped `(size . ir)` leaves: the verified canonical MIR keeps
+;; `(15 r tls)` / `(adr-lbl rd tls)` meaning "address of the thread-local", and only the encoded stream gains the
+;; `fs:[0]` / `TPIDR_EL0` read (x86-64 leaves are re-relaxed with exact sizes).
+(def xa-fs-s3-tls-expand (prepped is-x64 ro-pack)
+  (let ((ts (xa-fs-s3-tls-set ro-pack)))
+    (if (null ts) prepped (xa-fs-s3-tls-exp-loop prepped ts is-x64 nil))))
+;; Expand each prepped leaf that references a TLS label (others pass through unchanged).
+(def- xa-fs-s3-tls-exp-loop (ps ts is-x64 acc)
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (ir (cdr p)))
+      (xa-fs-s3-tls-exp-loop (cdr ps) ts is-x64
+        (cons (cond
+                ((not (xa-fs-s3-ir-tls-p ir ts is-x64)) p)
+                (is-x64 (let ((rel (xa-relax-code-chunk (xa-fs-s3-tls-ins ir ts t nil) 0 0 nil))) (cons (nth 0 rel) (nth 2 rel))))
+                (t (cons (fx+ (car p) (fx* 4 (xa-fs-s3-tls-cnt ir ts 0))) (xa-fs-s3-tls-ins ir ts nil nil))))
+              acc)))))
+
+;; Extend Wasm32 `.rodata` entries with static segments `(label align raw seg-name flags emit-name)`: local statics are
+;; `WASM_SYM_BINDING_LOCAL` (2), `:export` statics `WASM_SYM_VISIBILITY_HIDDEN` (4).
+(def xa-fs-s3-wasm-ro-raw (ro-raw sctx)
+  (if (not (xa-fs-s3-has-p sctx)) ro-raw (xa-append-fast ro-raw (xa-fs-s3-wasm-ents (vec-ref sctx 0) nil))))
+;; Build one Wasm32 segment entry per static record.
+(def- xa-fs-s3-wasm-ents (rs acc)
+  (if (null rs) (reverse acc)
+    (let* ((r (car rs))
+           (pfx (if (eq (xa-fs-s3-rec-kind r) 'bss) ".bss." ".data."))
+           (raw (if (null (at r 7)) (xa-obj-elf-zeros-str (at r 4)) (at r 7))))
+      (xa-fs-s3-wasm-ents (cdr rs) (cons (list (at r 2) (at r 5) raw (cat pfx (at r 13)) (if (eq (at r 9) 'local) 2 4) (at r 13)) acc)))))
+
+;; Build the static-bearing relocatable object (ELF64 or Mach-O64), or nil when the module has no statics.
+(def xa-fs-s3-static-obj (cfg enc has-oob lay ro-pack)
+  (if (fx<= (xa-list-len ro-pack) 4)
+    nil
+    (let* ((td (vec-ref cfg 0)) (is-x64 (vec-ref cfg 2)) (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
+           (ext-p (and has-oob (not (eq trap-mode 'inline))))
+           (secs (vec-ref (nth 4 ro-pack) 1)))
+      (if (xa-tgt-apple-p td)
+        (xa-fs-s3-build-macho td (nth 0 enc) (nth 2 enc) (nth 3 enc) trap-sym ext-p lay (vec-ref cfg 12) (vec-ref cfg 24)
+          (nth 0 ro-pack) (nth 1 ro-pack) secs (vec-ref cfg 22) (vec-ref cfg 23))
+        (xa-fs-s3-build-elf is-x64 (nth 0 enc) (nth 2 enc) (nth 3 enc) trap-sym ext-p lay (vec-ref cfg 10) (vec-ref cfg 12)
+          (vec-ref cfg 24) (nth 0 ro-pack) (nth 1 ro-pack) secs)))))
+
+;;; ============================================================================
+;;; 5. Post-RA caller-saved static scrubber (zero-impact on stateless modules)
+;;; ============================================================================
+;;; `alien-ir-verify` rejects any static-derived value left in a caller-saved register at a `ret`. In modules with
+;;; statics, each leaf computes a flow-insensitive may-set of registers that can hold a static-derived value (static
+;;; label addresses, slice/pointer parameter words, and values derived from either, including frame spills) and zeroes
+;;; the ones it writes itself before every `ret` (never the return register; `(attrs isr)` leaves restore every GPR
+;;; they touch and are left alone). Only registers the leaf already writes
+;;; are scrubbed, so x86-64 IPRA clobber masks computed by the backend stay exact. An x86-64 tail jump out of a leaf
+;;; that needs scrubbing becomes `sub rsp, 8; call; <scrub>; add rsp, 8; ret` so the callee never returns straight to
+;;; an external caller with a static pointer still in an argument register.
+
+;; True when `lbl` is a static storage label.
+(def- xa-fs-s3-sd-lbl-p (lbl) (and (stringp lbl) (xa-fs-s3-any-pfx-p lbl '("xsd_" "xbx_dr_sd_"))))
+
+;; Bit of register `r` (0 for non-register operands and for 31 = sp/xzr).
+(def- xa-fs-s3-rb (r) (if (and (numberp r) (not (f64p r)) (fx>= r 0) (fx< r 31)) (fxshl 1 r) 0))
+
+;; True when register `r` is in mask `m`.
+(def- xa-fs-s3-in-p (m r) (not (fx= (fxand m (xa-fs-s3-rb r)) 0)))
+
+;; Bitmask of every register operand in `xs` (numbers `0..30`).
+(def- xa-fs-s3-opnd-mask (xs m)
+  (if (not (pairp xs)) m (xa-fs-s3-opnd-mask (cdr xs) (fxor m (if (xa-fs-s3-in-p m (car xs)) 0 (xa-fs-s3-rb (car xs)))))))
+
+;; GPR argument registers of the ABI in order.
+(def- xa-fs-s3-sc-argregs (is-x64) (if is-x64 '(7 6 2 1 8 9) '(0 1 2 3 4 5 6 7)))
+
+;; Seed `(mask . stack-ptr-p)` of the GPR argument words carrying a slice/pointer base, from leaf param specs `ps`
+;; (`(name kind)`, kind a scalar type, `slice-ro`/`slice-mut`/`(slice ...)`, or `(ptr ...)`); `regs` are the unused
+;; argument registers and `stk` records a pointer word passed on the stack.
+(def- xa-fs-s3-sc-seeds (ps regs m stk)
+  (if (not (pairp ps))
+    (cons m stk)
+    (let* ((k (nth 1 (car ps)))
+           (fp-p (or (eq k 'f32) (eq k 'f64)))
+           (sl-p (or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice))))
+           (ptr-p (or sl-p (and (pairp k) (eq (car k) 'ptr))))
+           (r (if (pairp regs) (car regs) -1)))
+      (cond
+        (fp-p (xa-fs-s3-sc-seeds (cdr ps) regs m stk))
+        (ptr-p (xa-fs-s3-sc-seeds (cdr ps) (if (pairp regs) (if sl-p (cdr (cdr regs)) (cdr regs)) nil)
+                 (fxor m (if (xa-fs-s3-in-p m r) 0 (xa-fs-s3-rb r))) (or stk (fx< r 0))))
+        (t (xa-fs-s3-sc-seeds (cdr ps) (if (pairp regs) (cdr regs) nil) m stk))))))
+
+;; Frame-slot key of base register `b` and displacement `d`.
+(def- xa-fs-s3-sc-key (b d) (cat (str b) ":" (str d)))
+
+;; Add register `r` to mask `m` when `v` is true.
+(def- xa-fs-s3-sc-add (m r v) (if (and v (not (xa-fs-s3-in-p m r))) (fxor m (xa-fs-s3-rb r)) m))
+
+;; One x86-64 may-set step: `(cons mask slot-set)` after `ins` (`stk` admits incoming stack pointer arguments).
+(def- xa-fs-s3-sc-x64 (ins m sm stk)
+  (let* ((op (car ins)) (n (xa-list-len ins))
+         (i1 (if (fx>= n 2) (nth 1 ins) -1)) (i2 (if (fx>= n 3) (nth 2 ins) -1)) (i3 (if (fx>= n 4) (nth 3 ins) -1)))
+    (case op
+      (15 (cons (xa-fs-s3-sc-add m i1 (xa-fs-s3-sd-lbl-p i2)) sm))
+      ((1 14 56) (cons (xa-fs-s3-sc-add m i1 (xa-fs-s3-in-p m i2)) sm))
+      (141 (cons (xa-fs-s3-sc-add m i1 (xa-fs-s3-in-p m i1)) sm))
+      ((23 24 25 26 27 29 30 37 163 279 280 281 282 283)
+       (cons (xa-fs-s3-sc-add m i1 (and (not (equal i1 i2)) (xa-fs-s3-in-p m i2))) sm))
+      (148 (cons (xa-fs-s3-sc-add m i1 (or (xa-fs-s3-in-p m i2) (xa-fs-s3-in-p m i3))) sm))
+      ((76 145) (cons (xa-fs-s3-sc-add m i2 (xa-fs-s3-in-p m i3)) sm))
+      (3 (cons m (if (and (or (equal i1 4) (equal i1 5)) (xa-fs-s3-in-p m i3)) (put sm (xa-fs-s3-sc-key i1 i2) t) sm)))
+      (2 (cons (xa-fs-s3-sc-add m i1 (or (has sm (xa-fs-s3-sc-key i2 i3)) (and stk (equal i2 5) (numberp i3) (fx>= i3 16)))) sm))
+      ((4 9 11 12 31 32 33 34 35 36 59 0 5 6 7 8 10 13 18 19 20 21 22 28 51 60 75 39 41 43 45 136 142 144 188 190 248 389)
+       (cons m sm))
+      (else
+       (let ((w (xa-be-x64-ccw-ins-gpr-mask ins)))
+         (cons (if (and (fx> w 0) (not (fx= (fxand (xa-fs-s3-opnd-mask (cdr ins) 0) m) 0)) (not (xa-fs-s3-ld-op-p op)))
+                 (fxor m (fxand w (fx- -1 m))) m)
+               sm))))))
+
+;; True when x86-64 opcode `op` is a load whose destination never holds a static-derived value.
+(def- xa-fs-s3-ld-op-p (op)
+  (case op ((38 40 42 44 120 135 143 187 245 246 247 261 388) t) (else nil)))
+
+;; True when AArch64 opcode `op` never writes its first operand (stores, compares, branches, barriers, labels).
+(def- xa-fs-s3-a64-nowr-p (op)
+  (let ((s (symbol-to-string op)))
+    (or (xa-fs-s3-any-pfx-p s '("str" "stur" "stp" "stlr" "cmp" "cmn" "tst" "ccmp" "ccmn" "fcmp" "b" "cb" "tb" "ret"
+                                "dmb" "dsb" "isb" "lbl" "nop" "align" "msr" "dc-" "ic-" "prfm"))
+        (eq op 'brk))))
+
+;; True when AArch64 opcode `op` loads a value that is never static-derived (non-frame and sub-word loads).
+(def- xa-fs-s3-a64-ld-p (op)
+  (let ((s (symbol-to-string op))) (or (xa-fs-s3-any-pfx-p s '("ldr" "ldur" "ldp" "ldar" "ldax")) (eq op 'casal-x))))
+
+;; One AArch64 may-set step: `(cons mask slot-set)` after `ins`.
+(def- xa-fs-s3-sc-a64 (ins m sm stk)
+  (let* ((op (car ins)) (n (xa-list-len ins))
+         (i1 (if (fx>= n 2) (nth 1 ins) -1)) (i2 (if (fx>= n 3) (nth 2 ins) -1))
+         (i3 (if (fx>= n 4) (nth 3 ins) -1)) (i4 (if (fx>= n 5) (nth 4 ins) -1)))
+    (cond
+      ((eq op 'adr-lbl) (cons (xa-fs-s3-sc-add m i1 (xa-fs-s3-sd-lbl-p i2)) sm))
+      ((or (eq op 'str-x) (eq op 'stur-x))
+       (cons m (if (and (or (equal i2 29) (equal i2 31)) (xa-fs-s3-in-p m i1)) (put sm (xa-fs-s3-sc-key i2 i3) t) sm)))
+      ((eq op 'stp-off)
+       (cons m (if (or (equal i3 29) (equal i3 31))
+                 (let* ((d (if (numberp i4) (fx* 8 i4) 0))
+                        (sm1 (if (xa-fs-s3-in-p m i1) (put sm (xa-fs-s3-sc-key i3 d) t) sm)))
+                   (if (xa-fs-s3-in-p m i2) (put sm1 (xa-fs-s3-sc-key i3 (fx+ d 8)) t) sm1))
+                 sm)))
+      ((or (eq op 'ldr-x) (eq op 'ldur-x))
+       (cons (xa-fs-s3-sc-add m i1 (or (equal (xa-fs-s3-mget sm (xa-fs-s3-sc-key i2 i3) nil) t)
+                                       (and stk (equal i2 29) (numberp i3) (fx>= i3 16)))) sm))
+      ((eq op 'ldp-off)
+       (let* ((d (if (numberp i4) (fx* 8 i4) 0))
+              (t1 (or (equal (xa-fs-s3-mget sm (xa-fs-s3-sc-key i3 d) nil) t) (and stk (equal i3 29) (fx>= d 16))))
+              (t2 (or (equal (xa-fs-s3-mget sm (xa-fs-s3-sc-key i3 (fx+ d 8)) nil) t) (and stk (equal i3 29) (fx>= (fx+ d 8) 16)))))
+         (cons (xa-fs-s3-sc-add (xa-fs-s3-sc-add m i1 t1) i2 t2) sm)))
+      ((or (xa-fs-s3-a64-nowr-p op) (xa-fs-s3-a64-ld-p op) (eq op 'bl) (eq op 'blr) (eq op 'movz) (eq op 'movn)) (cons m sm))
+      ((xa-fs-s3-any-pfx-p (symbol-to-string op) '("add-i" "sub-i" "and-bm" "orr-bm" "eor-bm" "ubfm" "sbfm" "mov-rr" "movk"))
+       (cons (xa-fs-s3-sc-add m i1 (and (not (equal i2 31)) (or (xa-fs-s3-in-p m i2) (and (eq op 'movk) (xa-fs-s3-in-p m i1))))) sm))
+      (t (cons (xa-fs-s3-sc-add m i1 (not (fx= (fxand (xa-fs-s3-opnd-mask (cdr (cdr ins)) 0) m) 0))) sm)))))
+
+;; Registers written (x86-64: read or written, matching the backend IPRA mask) by any instruction of `ir`.
+(def- xa-fs-s3-sc-written (ir is-x64 m)
+  (if (null ir)
+    m
+    (let* ((ins (car ir)) (op (car ins))
+           (w (cond
+                (is-x64 (xa-fs-s3-x64-wr ins))
+                ((xa-fs-s3-a64-nowr-p op) 0)
+                ((or (eq op 'ldp-off) (eq op 'ldp-post)) (fxor (xa-fs-s3-rb (nth 1 ins)) (xa-fs-s3-rb (nth 2 ins))))
+                ((or (eq op 'bl) (eq op 'blr)) 0)
+                (t (if (pairp (cdr ins)) (xa-fs-s3-rb (nth 1 ins)) 0)))))
+      (xa-fs-s3-sc-written (cdr ir) is-x64 (fxor m (fxand w (fx- -1 m)))))))
+
+;; GPRs an x86-64 instruction writes (exact for the common Alien-S opcodes; otherwise the backend's read-or-write IPRA
+;; mask, which callers already treat as clobbered).
+(def- xa-fs-s3-x64-wr (ins)
+  (let ((op (car ins)))
+    (case op
+      ((0 3 5 6 7 8 9 10 13 21 22 28 39 41 43 45 51 59 60 75 136 142 144 188 190 191 248 263 267 389 150) 0)
+      ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 120 135 141 143 148 163 187 245 246 247 261 266
+        279 280 281 282 283 384 385 386 388 392)
+       (xa-fs-s3-rb (nth 1 ins)))
+      ((76 145) (xa-fs-s3-rb (nth 2 ins)))
+      (else (let ((c (xa-be-x64-ccw-ins-gpr-mask ins))) (if (fx< c 0) 0 c))))))
+
+;; One pass of the may-set over `ir`, unioning into `(cons mask slot-set)`.
+(def- xa-fs-s3-sc-pass (ir is-x64 m sm stk)
+  (if (null ir)
+    (cons m sm)
+    (let ((r (if is-x64 (xa-fs-s3-sc-x64 (car ir) m sm stk) (xa-fs-s3-sc-a64 (car ir) m sm stk))))
+      (xa-fs-s3-sc-pass (cdr ir) is-x64 (car r) (cdr r) stk))))
+
+;; Iterate may-set passes to a fixpoint (monotone over at most 31 register bits and the frame slots).
+(def- xa-fs-s3-sc-fix (ir is-x64 m sm stk k)
+  (let ((r (xa-fs-s3-sc-pass ir is-x64 m sm stk)))
+    (if (or (fx>= k 40) (and (fx= (car r) m) (fx= (map-len (cdr r)) (map-len sm)))) r
+      (xa-fs-s3-sc-fix ir is-x64 (car r) (cdr r) stk (fx+ k 1)))))
+
+;; Prepend scrub instructions for every set bit of `mask` (registers `0..30`) onto reversed `acc`.
+(def- xa-fs-s3-sc-emit (mask is-x64 r acc)
+  (cond
+    ((fx>= r 31) acc)
+    ((xa-fs-s3-in-p mask r) (xa-fs-s3-sc-emit mask is-x64 (fx+ r 1) (cons (if is-x64 (list 163 r r) (list 'movz r 0 0)) acc)))
+    (t (xa-fs-s3-sc-emit mask is-x64 (fx+ r 1) acc))))
+
+;; True when x86-64 `ins` is a tail jump to another module leaf.
+(def- xa-fs-s3-sc-tail-p (ins call-m)
+  (and (or (equal (car ins) 7) (equal (car ins) 8)) (pairp (cdr ins)) (stringp (nth 1 ins)) (has call-m (nth 1 ins))
+       (not (equal (nth 1 ins) "rt_prim_oob"))))
+
+;; Rewrite `ir` inserting the scrub of `mask` before every `ret` (and expanding x86-64 tail jumps); short x86-64 branch
+;; forms are widened so the caller can re-relax the chunk. Returns the new instruction list.
+(def- xa-fs-s3-sc-rewrite (ir is-x64 mask call-m acc)
+  (if (null ir)
+    (reverse acc)
+    (let* ((ins (car ir)) (op (car ins)))
+      (cond
+        ((if is-x64 (equal op 21) (eq op 'ret))
+         (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m (cons ins (xa-fs-s3-sc-emit mask is-x64 0 acc))))
+        ((and is-x64 (xa-fs-s3-sc-tail-p ins call-m))
+         (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m
+           (cons '(21) (cons '(11 4 8) (xa-fs-s3-sc-emit mask is-x64 0 (cons (list 9 (nth 1 ins)) (cons '(12 4 8) acc)))))))
+        ((and is-x64 (equal op 6)) (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m (cons (list 5 (nth 1 ins) (nth 2 ins)) acc)))
+        ((and is-x64 (equal op 8)) (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m (cons (list 7 (nth 1 ins)) acc)))
+        (t (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m (cons ins acc)))))))
+
+;; Scrub mask of one leaf: may-set registers it writes, minus the return register, restricted to caller-saved GPRs.
+(def- xa-fs-s3-sc-mask (ir lf is-x64)
+  (let* ((sd (xa-fs-s3-sc-seeds (nth 2 lf) (xa-fs-s3-sc-argregs is-x64) 0 nil))
+         (fx (xa-fs-s3-sc-fix ir is-x64 (car sd) (map) (cdr sd) 0)))
+    (fxand (fxand (car fx) (xa-fs-s3-sc-written ir is-x64 0)) (if is-x64 4038 262142))))
+
+;; Scrub every leaf of a static-bearing module before `ret` (returns `prepped` unchanged when the module has no statics).
+(def xa-fs-s3-scrub-rets (prepped leaves call-m is-x64 ro-pack)
+  (if (fx<= (xa-list-len ro-pack) 4)
+    prepped
+    (xa-fs-s3-scrub-loop prepped leaves call-m is-x64 nil)))
+
+;; Rewrite each `(size . ir)` leaf whose scrub mask is non-empty, recomputing its exact size. `(attrs isr)` leaves
+;; already restore every GPR they touch before `ret`, so they are never scrubbed.
+(def- xa-fs-s3-scrub-loop (ps lfs call-m is-x64 acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps)) (mask (if (nth 4 (car lfs)) 0 (xa-fs-s3-sc-mask (cdr p) (car lfs) is-x64)))
+           (p1 (if (fx= mask 0)
+                 p
+                 (let ((ir (xa-fs-s3-sc-rewrite (cdr p) is-x64 mask call-m nil)))
+                   (if is-x64
+                     (let ((rel (xa-relax-code-chunk ir 0 0 nil))) (cons (nth 0 rel) (nth 2 rel)))
+                     (cons (fx+ (car p) (fx* 4 (fx- (xa-list-len ir) (xa-list-len (cdr p))))) ir))))))
+      (xa-fs-s3-scrub-loop (cdr ps) (cdr lfs) call-m is-x64 (cons p1 acc)))))
+
+;; True when any AIR-L function takes `l.sym.addr __heap_base` (`(wasm-heap-base)`); only scanned when `hb-src-p`.
+(def xa-fs-s3-wasm-uses-hb-p (fns)
+  (cond ((null fns) nil) ((xa-fs-s3-wasm-blks-hb-p (xa-air-fn-blocks (car fns)) 0) t) (t (xa-fs-s3-wasm-uses-hb-p (cdr fns)))))
+(def- xa-fs-s3-wasm-blks-hb-p (blks i)
+  (cond ((fx>= i (xa-air-v-nblks blks)) nil)
+        ((let ((ins (xa-air-blk-insts (xa-air-v-blk-at blks i)))) (xa-fs-s3-wasm-insts-hb-p ins 0 (xa-air-v-ninsts ins))) t)
+        (t (xa-fs-s3-wasm-blks-hb-p blks (fx+ i 1)))))
+(def- xa-fs-s3-wasm-insts-hb-p (insts i n)
+  (cond ((fx>= i n) nil)
+        ((let ((ins (xa-air-v-inst-at insts i)))
+           (and (equal (str (xa-air-inst-op ins)) "l.sym.addr") (pairp (xa-air-inst-args ins))
+                (equal (str (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))) "__heap_base"))) t)
+        (t (xa-fs-s3-wasm-insts-hb-p insts (fx+ i 1) n))))
+
+;; Compute log2 alignment (0..12) for power-of-two segment byte alignment `a` in `1..4096` (iterative).
+(def- xa-fs-wasm-p2align (a)
+  (if (and (fx>= a 1) (fx<= a 4096) (fx= (fxand a (fx- a 1)) 0))
+    (xa-fs-wasm-p2align-loop a 0)
+    (error (cat "freestanding wasm32-none: unsupported .rodata alignment " (str a)))))
+;; Count halvings of `a` down to 1.
+(def- xa-fs-wasm-p2align-loop (a k) (if (fx<= a 1) k (xa-fs-wasm-p2align-loop (fxshr a 1) (fx+ k 1))))
+
+;; Plan per-entry `.rodata.<sym>` segments from `(list (sym align raw [seg-name flags name]) ...)` (module statics
+;; add `.data.`/`.bss.` segment names, symbol flags, and emitted names).
+;; Returns `(list segs-fwd ro-map total-vaddr)` where each seg is `(list sym align p2a raw vaddr idx seg-name flags name)`.
+(def xa-fs-wasm-plan-ro (entries idx vaddr acc rm)
+  (if (null entries)
+    (list (reverse acc) rm vaddr)
+    (let* ((e (car entries)) (sym (nth 0 e)) (al (nth 1 e)) (raw (nth 2 e))
+           (v (xa-air-rt-s-align-up vaddr al))
+           (p2a (xa-fs-wasm-p2align al))
+           (ext-p (fx> (xa-list-len e) 3))
+           (seg (list sym al p2a raw v idx (if ext-p (nth 3 e) (cat ".rodata." sym)) (if ext-p (nth 4 e) 2) (if ext-p (nth 5 e) sym))))
+      (xa-fs-wasm-plan-ro (cdr entries) (fx+ idx 1) (fx+ v (len raw))
+        (cons seg acc) (put rm sym (list idx v (len raw) sym))))))

@@ -1881,7 +1881,7 @@
     ((equal a "--mmio-model") "mmio-model")
     ((equal a "--isa-oracle") "isa-oracle")
     ((equal a "--lean-exe") "lean-exe")
-    (t nil)))
+    (t (xac-fs-str-flag-key a))))
 
 ;; Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536.
 (def xac-take-wasm-pages ((flag str) (rest xac-StrList) (opts xac-Opts) (key str)) -> (xac-Result any)
