@@ -1,0 +1,240 @@
+;;; tests/tooling/tools_bigo_eval_cases.aln -- Big-O regression cases for the internal
+;;; functions of alien-eval. tests/tooling/tools_bigo_scaling_test.aln appends them to the
+;;; tool's assembled source, so they are no program of their own.
+
+;; Wide inline record annotation: `n` fields `(:k<i> Even)`, the even-p shadow, then a call.
+(def- xae-t12-bigo-wide-src ((n i64)) -> str
+  (let ((fs (xae-t12-bigo-fields 0 n nil)))
+    (cat "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p))) "
+         "(def f ((r (record " (string-join fs " ") ")) (even-p i64)) -> i64 1) 1")))
+
+;; Field specs `(:k<i> Even)` for i in [i, n), in order.
+(def- xae-t12-bigo-fields ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (xae-t12-bigo-fields (fx+ i 1) n (cons (cat "(:k" (str i) " Even)") acc))))
+
+;; Plain aliases `(type C<i> C<i+1>)` for i in [i, n), in order.
+(def- xae-t12-bigo-chain ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (xae-t12-bigo-chain (fx+ i 1) n
+      (cons (cat "(type C" (str i) " C" (str (fx+ i 1)) ")") acc))))
+
+;; Field specs `(:k<i> (i64 p (even-p p)))` for i in [i, n), in order.
+(def- xae-t12-bigo-specs ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (xae-t12-bigo-specs (fx+ i 1) n
+      (cons (cat "(:k" (str i) " (i64 p (even-p p)))") acc))))
+
+;; One timed evaluation of `src`: `(raised-an-error . ms)`.
+(def- xae-t12-bigo-run ((src str)) -> (pair bool i64) (!io !fs !net !exec !actors !jit !try)
+  (let* ((t0 (sys-time-ns))
+         (r (xae-try-run src (xae-make-env))))
+    (cons (null (car r)) (fx/ (fx- (sys-time-ns) t0) 1000000))))
+
+;; Big-O regression: chunk-list part accumulators (`xae-cat-rchunks`) keep exact order, alias
+;; predicates of every record / container position stay in the hygiene scan, and a 64,000-field
+;; record is scanned within 3 s (best of up to 3 runs; the replaced O(N^2) appends took 10 s).
+(def xae-test-t12-bigo () (!io !fs !net !exec !actors !jit !try)
+  (let* ((e (cat "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) "
+                 "(type Even (i64 p (even-p p))) "))
+         (p "(def pos-p ((n i64)) -> bool (> n 0)) (type Pos (i64 q (pos-p q))) ")
+         (msg "calls even-p, which a local binding of the same name shadows there")
+         (src (xae-t12-bigo-wide-src 64000))
+         (w1 (xae-t12-bigo-run src))
+         (w2 (if (fx< (cdr w1) 3000) w1 (xae-t12-bigo-run src)))
+         (wide (if (fx< (cdr w2) 3000) w2 (xae-t12-bigo-run src))))
+    (and
+      (xae-assert-ok "t12-bigo-cat-rchunks"
+        (xae-cat-rchunks (list (list 4 5) nil (list 1 2 3)) (list 6)) (list 1 2 3 4 5 6))
+      (xae-assert-ok "t12-bigo-cat-rchunks-tail" (xae-cat-rchunks nil (list 1)) (list 1))
+      (xae-assert-ok "t12-bigo-cat-rchunks-nil" (xae-cat-rchunks (list nil nil) nil) nil)
+      (xae-assert-err-msg "t12-bigo-hyg-first"
+        (cat e "(def f ((r (record (:a Even) (:b i64) (:c i64))) (even-p i64)) -> i64 1) 1")
+        msg (xae-make-env))
+      (xae-assert-err-msg "t12-bigo-hyg-middle"
+        (cat e "(def f ((r (record (:a i64) (:b Even) (:c i64))) (even-p i64)) -> i64 1) 1")
+        msg (xae-make-env))
+      (xae-assert-err-msg "t12-bigo-hyg-last"
+        (cat e "(def f ((r (record (:a i64) (:b i64) (:c Even))) (even-p i64)) -> i64 1) 1")
+        msg (xae-make-env))
+      (xae-assert-err-msg "t12-bigo-hyg-rec-alias-last"
+        (cat e "(type R (record (:a i64) (:b i64) (:c Even))) "
+             "(def f ((r R) (even-p i64)) -> i64 1) 1")
+        msg (xae-make-env))
+      (xae-assert-err-msg "t12-bigo-hyg-ctr-alias"
+        (cat e "(type Evens (list Even)) (def f ((xs Evens) (even-p i64)) -> i64 1) 1")
+        msg (xae-make-env))
+      (xae-assert-err-msg "t12-bigo-hyg-nested"
+        (cat e "(type Evens (list Even)) (type W (record (:a i64) (:b Evens))) "
+             "(def f ((w W) (even-p i64)) -> i64 1) 1")
+        msg (xae-make-env))
+      (xae-assert-err-msg "t12-bigo-hyg-rec-alias-first"
+        (cat e p "(type R (record (:a Even) (:b Pos))) "
+             "(def f ((r R) (even-p i64)) -> i64 1) 1")
+        msg (xae-make-env))
+      (xae-assert-err-msg "t12-bigo-hyg-map-alias-key"
+        (cat e p "(type M (map Even Pos)) (def f ((m M) (even-p i64)) -> i64 1) 1")
+        msg (xae-make-env))
+      (xae-assert-err-msg "t12-bigo-hyg-generic-arg"
+        (cat e "(type (Box A) (record (:v A))) (type Boxes (list (Box Even))) "
+             "(def f ((bs Boxes) (even-p i64)) -> i64 1) 1")
+        msg (xae-make-env))
+      (xae-assert-run "t12-bigo-no-shadow"
+        (cat e "(type R (record (:a Even) (:b Even))) (def f ((r R) (x i64)) -> i64 1) 1")
+        1 (xae-make-env))
+      (xae-assert-ok "t12-bigo-wide-64k-error" (and (car wide) (fx< (cdr wide) 3000)) t)
+      (xae-test-t12-bigo-flat))))
+
+;; Parts of nested annotations and of record / container aliases stay one flat source-order
+;; list whichever way the containers nest (no chunk of the threaded accumulator leaks through),
+;; and an alias declaration is walked for at most 512 steps.
+(def- xae-test-t12-bigo-flat () (!io !fs !net !exec !actors !jit !try)
+  (let ((src (cat "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) "
+                  "(def pos-p ((n i64)) -> bool (> n 0)) "
+                  "(type Even (i64 p (even-p p))) (type Pos (i64 q (pos-p q))) "
+                  "(type Nest (list (pair Pos (? Even)))) "
+                  "(type R (record (:a Even) (:b Nest) (:c i64) (:d Pos))) "
+                  "(type (Box A) (record (:v A) (:w Even))) "
+                  "(type (Own Even) (record (:v Even) (:w Pos))) "
+                  "(type |(nope Even)| (list Even)) "
+                  (string-join (xae-t12-bigo-chain 0 16 nil) " ")
+                  "(type C16 (record (:v Pos))) "
+                  "(type Wide (record " (string-join (xae-t12-bigo-fields 0 600 nil) " ") ")) "
+                  "(type WideIn (record " (string-join (xae-t12-bigo-specs 0 600 nil) " ")
+                  ")) 1"))
+        (p '(let ((q x)) (pos-p q)))
+        (e '(let ((p x)) (even-p p))))
+    (bind (ok v ng) (xae-try-run-ex src (xae-make-env))
+      (let* ((parts-in (lambda (ty tps ret)
+                         (xae-t12-alias-part ty (xae-genv-structs ng) tps 'x ret)))
+             (parts (lambda (ty) (funcall parts-in ty (map) nil))))
+        (and
+          (xae-assert-ok "t12-bigo-flat-env" (list ok v) (list t 1))
+          (xae-assert-ok "t12-bigo-flat-right"
+            (funcall parts '(pair Pos (pair Even (pair Pos (tuple Even Even i64)))))
+            (list p e p e e))
+          (xae-assert-ok "t12-bigo-flat-left"
+            (funcall parts '(pair (pair (pair Pos Even) (? Pos)) Even)) (list p e p e))
+          (xae-assert-ok "t12-bigo-flat-ctr-alias"
+            (funcall parts '(map Even (pair Nest Even))) (list e p e e))
+          (xae-assert-ok "t12-bigo-flat-rec-alias"
+            (funcall parts '(pair Pos (pair R Pos))) (list p e p e p p))
+          (xae-assert-ok "t12-bigo-flat-inline-rec"
+            (funcall parts '(pair Pos (record (:a Even) (:b Pos)))) (list p e p))
+          (xae-assert-ok "t12-bigo-flat-tparam"
+            (funcall parts-in '(pair Pos Nest) (put (map) "nest" t) nil) (list p))
+          (xae-assert-ok "t12-bigo-ret-outer-only"
+            (funcall parts-in '((Even (> result 0)) (> result 0)) (map) t) nil)
+          (xae-assert-ok "t12-bigo-ret-nested"
+            (funcall parts-in '(list (list Even)) (map) t) (list e))
+          (xae-assert-ok "t12-bigo-ret-opt" (funcall parts-in '(? (pair Pos Even)) (map) t)
+            (list p e))
+          (xae-assert-ok "t12-bigo-ret-pred"
+            (funcall parts-in '(Even (> result 0)) (map) t) (list e))
+          (xae-assert-ok "t12-bigo-ret-generic"
+            (funcall parts-in '(Box Pos) (map) t) (list e p))
+          (xae-assert-ok "t12-bigo-flat-unknown"
+            (funcall parts '(pair (nope Even) Pos)) (list p))
+          (xae-assert-ok "t12-bigo-flat-own-param" (funcall parts '(Own i64)) (list p))
+          (xae-assert-ok "t12-bigo-flat-chain" (funcall parts 'C0) (list p))
+          (xae-assert-ok "t12-bigo-ret-inner"
+            (funcall parts-in '(pair Pos (Even (> result 0))) (map) t) (list p))
+          (xae-assert-ok "t12-bigo-flat-inline-pred"
+            (funcall parts '(pair (Even q (> q 1)) (list nil))) (list e))
+          (xae-assert-ok "t12-bigo-flat-generic"
+            (funcall parts '(list (pair (Box Pos) (Box (list Even))))) (list e p e e))
+          (xae-assert-ok "t12-bigo-flat-plain" (funcall parts '(pair i64 (list str))) nil)
+          (xae-assert-ok "t12-bigo-flat-cap" (length (funcall parts 'Wide)) 512)
+          (xae-assert-ok "t12-bigo-flat-cap-inline" (length (funcall parts 'WideIn)) 256)
+          (xae-assert-ok "t12-bigo-flat-cfp-all"
+            (xae-t12-cfp-all '(list (pair Pos Nest)) (xae-genv-structs ng) (map) 'x "nm"
+              (list (list e)))
+            (list (list e) (list p) (list p) (list e))))))))
+
+;; `n` copies of descriptor `pt`.
+(def- xae-t21-bigo-rep (pt (n i64) acc)
+  (if (fx<= n 0) acc (xae-t21-bigo-rep pt (fx- n 1) (cons pt acc))))
+
+;; One timed collection over `pts`: `(occs . ms)`.
+(def- xae-t21-bigo-collect (pts) -> (pair any i64) !io
+  (let* ((t0 (sys-time-ns))
+         (occs (xae-t21-collect-occs pts 0 nil)))
+    (cons occs (fx/ (fx- (sys-time-ns) t0) 1000000))))
+
+;; Suite 22 part 5 (Big-O regression): length occurrences are collected per parameter chunk
+;; in source order (leftmost anchors stay leftmost); 100,000 descriptors collect within 3 s.
+(def- xae-test-t21c-bigo () (!io !fs !net !exec !actors !jit !try)
+  (let* ((pts (list "xlen:f64-vec:n" 5 "opt:xlen:vec:m" "xlen:u8-vec:k"))
+         (n 100000)
+         (wide (xae-t21-bigo-rep "xlen:f64-vec:n" n nil))
+         (r1 (xae-t21-bigo-collect wide))
+         (r2 (if (fx< (cdr r1) 3000) r1 (xae-t21-bigo-collect wide)))
+         (r (if (fx< (cdr r2) 3000) r2 (xae-t21-bigo-collect wide)))
+         (occs (car r))
+         (v2 "(f64-vec-from-list (list 1.0 2.0))")
+         (v3 "(f64-vec-from-list (list 1.0 2.0 3.0))")
+         (sig "(def (f N) ((a (f64-vec N)) (b (f64-vec N)) (z (f64-vec (+ N 1)))) -> i64 7) "))
+    (and
+      (xae-assert-ok "t21c-bigo-collect-order" (xae-t21-collect-occs pts 0 nil)
+        (list (vec 0 nil "n" nil) (vec 2 nil "m" t) (vec 3 nil "k" nil)))
+      (xae-assert-ok "t21c-bigo-collect-empty" (xae-t21-collect-occs nil 0 nil) nil)
+      (xae-assert-ok "t21c-bigo-collect-100k"
+        (and (fx= (length occs) n) (fx= (at (car occs) 0) 0)
+             (fx= (at (nth (fx- n 1) occs) 0) (fx- n 1)) (fx< (cdr r) 3000))
+        t)
+      (xae-assert-run "t21c-bigo-anchor-ok" (cat sig "(f " v2 " " v2 " " v3 ")") 7
+        (xae-make-env))
+      (xae-assert-err-msg "t21c-bigo-anchor-mismatch" (cat sig "(f " v2 " " v3 " " v3 ")")
+        "Runtime type error" (xae-make-env)))))
+
+;; Verify O(N) short-circuit `and`/`or` auditing and narrowing parity across deep right/left
+;; chains in T12 and T12s.
+(def- xae-test-t12-sc-linear () (!io !fs !net !exec !actors !jit !try)
+  (let ((r-and (xae-t12-nest-ty "(and t " 2000 "1" ")"))
+        (r-or (xae-t12-nest-ty "(or nil " 2000 "1" ")"))
+        (l-and (xae-t12-nest-ty "(and " 2000 "t" " t)"))
+        (if-and (cat "(def f ((v (vec i64))) -> i64 (if "
+                  (xae-t12-nest-ty "(and (> (len v) 0) " 1000 "t" ")") " 1 2)) (f (vec 1))")))
+    (and
+      (xae-assert-run "t12-sc-right-and-2000-linear" r-and 1 (xae-make-env))
+      (xae-assert-run "t12-sc-right-or-2000-linear" r-or 1 (xae-make-env))
+      (xae-assert-run "t12-sc-left-and-2000-linear" l-and t (xae-make-env))
+      (xae-assert-run "t12s-sc-if-and-1000-linear" if-and 1 (xae-make-env))
+      (xae-assert-run "t12-sc-nested-and-narrows-ok"
+        (cat "(def g ((x 'a)) -> sym x) (def f ((x (or 'a 'b))) -> sym (if (and (and (eq x "
+             "'a) t) t) (g x) 'a)) (f 'a)")
+        'a (xae-make-env))
+      (xae-assert-err-msg "t12-sc-nested-or-narrows-err"
+        (cat "(def g ((x 'a)) -> sym x) (def f ((x (or 'a 'b))) -> sym (if (or (or (eq x "
+             "'a) nil) nil) 'a (g x))) 0")
+        "argument to g expected 'a, got 'b" (xae-make-env))
+      (xae-assert-run "t12-sc-cond-and-narrows-ok"
+        (cat "(def g ((x 'a)) -> sym x) (def f ((x (or 'a 'b))) -> sym (cond ((and (eq x "
+             "'a) t) (g x)) (t 'a))) (f 'a)")
+        'a (xae-make-env)))))
+
+;; Builds a list of n copies of string s in O(1) stack for deep-quoted-AST parity tests.
+(def- xae-test-rep-strs ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (xae-test-rep-strs s (fx- n 1) (cons s acc))))
+
+;; Verifies O(1)-stack literal interning in xae-parse-lisp on 20k-deep quoted lists with and
+;; without strings/BigInts.
+(def xae-parity-deep-quoted-intern () (!io !fs !net !exec !actors !jit !try)
+  (let* ((op (string-join (xae-test-rep-strs "(" 20000 nil) ""))
+         (cl (string-join (xae-test-rep-strs ")" 20000 nil) ""))
+         (src-plain (cat "(def main () (pairp '" op "1" cl ")) (main)"))
+         (src-lit (cat "(def main () (let ((x '" op "(\"hi\" 11529215046068469760)" cl "))"
+                       (cat " (list (pairp x) (eq \"hi\" \"hi\") (eq 11529215046068469760 "
+                            "11529215046068469760)))) (main)"))))
+    (and
+      (xae-assert-run "deep-quoted-20k-no-stack-overflow" src-plain t (xae-make-env))
+      (xae-assert-run "deep-quoted-20k-intern-eq-parity" src-lit (list t t t)
+        (xae-make-env)))))
+
+;; Every case of this file.
+(def xae-st-bigo-cases () (!io !fs !net !exec !actors !jit !try)
+  (and (xae-test-t12-bigo) (xae-test-t21c-bigo) (xae-test-t12-sc-linear)
+       (xae-parity-deep-quoted-intern)))

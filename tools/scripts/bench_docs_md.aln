@@ -1245,14 +1245,6 @@
             rps-fmt
             (cat rps-fmt " (" (string-join parts ", ") ")"))))))
 
-  ;; Formats a compact speedup ratio for prose: integer "85x" once 2-decimal rounding reaches 10.00, else "2.47x".
-  (def- conc-fmt-speedup (num den)
-    (let ((r (safe-ratio num den)))
-      (cond
-        ((null r) "n/a")
-        ((f64-ge (round-even-f64 r 2) 10.0) (cat (fmt0 r) "x"))
-        (t (cat (fmt2 r) "x")))))
-
   ;; Highest positive req/s of workload wkey across the six languages.
   (def- conc-http-best (conc wkey)
     (conc-max-pos (lmap (lambda (l) (get-conc-float conc wkey l "req_per_sec")) (list "alien" "go" "erl" "node" "c" "rust"))))

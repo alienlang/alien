@@ -110,28 +110,243 @@
         (t
          (xal-has-vec-safe-op-loop rem))))))
 
-;; One pass verifying non-recursive zero-`requires` defuns whose bodies statically match their declared packed-vector return length.
-(def- xal-collect-defun-ret-vlens-pass (defuns smap dmap acc changed)
-  (if (null defuns)
-    (cons changed acc)
-    (let* ((d (car defuns))
-           (nm (at d 0))
-           (vl (xal-packed-vec-type-len (at d 4))))
-      (if (or (null vl) (has acc nm) (not (null (at d 6))) (not (null (at d 12))))
-        (xal-collect-defun-ret-vlens-pass (cdr defuns) smap dmap acc changed)
-        (let* ((vt0a (xal-bind-i64-params-only (at d 1) (at d 3) (map) smap dmap nil))
-               (vt0 (if (null (map-keys acc)) vt0a (put vt0a 14 acc))))
-          (if (equal (xal-progn-exact-vec-len (at d 2) vt0 nil) vl)
-            (xal-collect-defun-ret-vlens-pass (cdr defuns) smap dmap
-              (put acc nm (cons vl (xal-param-vlens-list (at d 3) nil))) t)
-            (xal-collect-defun-ret-vlens-pass (cdr defuns) smap dmap acc changed)))))))
+;; True when `d` declares a packed-vector return length, and takes no `requires` or type
+;; parameter that a caller would have to discharge.
+(def- xal-ret-vlen-cand-p (d) -> bool
+  (and (null (at d 6)) (null (at d 12)) (not (null (xal-packed-vec-type-len (at d 4))))))
 
-;; Fixed-point collection of `{fn-sym -> (ret-len . param-vlens)}` only for zero-`requires` defuns with verified body length.
-(def- xal-collect-defun-ret-vlens (defuns smap dmap acc)
-  (let ((res (xal-collect-defun-ret-vlens-pass defuns smap dmap acc nil)))
-    (if (car res)
-      (xal-collect-defun-ret-vlens defuns smap dmap (cdr res))
-      (cdr res))))
+;; True when the body of `d` statically has its declared return length, given the verified
+;; `acc`.
+(def- xal-ret-vlen-ok-p (d smap dmap acc) -> bool
+  (let* ((vt0a (xal-bind-i64-params-only (at d 1) (at d 3) (map) smap dmap nil))
+         (vt0 (if (fx= (map-len acc) 0) vt0a (put vt0a 14 acc))))
+    (equal (xal-progn-exact-vec-len (at d 2) vt0 nil) (xal-packed-vec-type-len (at d 4)))))
+
+;; Candidates `ds` by name: a name defined once maps to the exact lengths its parameters need,
+;; a repeated one to `dup`.
+(def- xal-ret-vlen-names (ds im)
+  (if (null ds)
+    im
+    (let ((nm (at (car ds) 0)))
+      (xal-ret-vlen-names (cdr ds)
+        (put im nm (if (has im nm) 'dup (xal-param-vlens-list (at (car ds) 3) nil)))))))
+
+;; How the exact length of a call of `hd`, itself read as `m`, reads the leading arguments: `v`
+;; the exact length, `rhs` that of an expression bound by a `let`, `n` the integer value or
+;; condition. A bound addition also takes the known length of one operand, so it needs neither.
+;; The length of a call of any other function is unknown, whatever it waits for.
+(def- xal-ret-vlen-modes ((hd sym) (m sym))
+  (cond
+    ((not (null (xal-vec-make-max hd))) '(n))
+    ((not (null (xal-vec-from-list-max hd))) nil)
+    ((or (eq hd 'i32-vec-add) (eq hd 'f32-vec-add)) (if (eq m 'v) '(v v) '(n n)))
+    ((eq hd 'vec-append) (list m m))
+    ((or (eq hd 'vec-sub) (eq hd 'vec-take) (eq hd 'vec-drop)) (list m 'n 'n))
+    ((eq hd 'if) (list 'n m m))
+    (t (list m))))
+
+;; Pushes `#(mode arg env)` for the arguments read by `modes`: nil skips one, and a number, the
+;; exact length a parameter needs, reads it as `v`.
+(def- xal-ret-vlen-push (args modes env stk)
+  (if (null modes)
+    stk
+    (let ((m (car modes)))
+      (xal-ret-vlen-push (cdr args) (cdr modes) env
+        (if (null m) stk (cons (vec (if (numberp m) 'v m) (car args) env) stk))))))
+
+;; Scope `env` extended by the bindings `bs`, up to a malformed one as in
+;; `xal-exact-vlen-let-binds`: a name maps to `#(id expr scope)`, the scope being the growing
+;; one for a `let*` (`seq`) and `outer` otherwise.
+(def- xal-ret-vlen-env (bs outer env (seq bool) (id i64))
+  (let* ((b (car bs))
+         (lp (if (fx= (xal-proper-list-len b) 2) (xal-let-lhs-parts (car b)) nil)))
+    (if (null lp)
+      env
+      (xal-ret-vlen-env (cdr bs) outer
+        (put env (at lp 0) (vec id (cadr b) (if seq env outer))) seq (fx+ id 1)))))
+
+;; Candidates (keys of `im`) that the expressions `#(mode expr scope)` on `stk` need verified,
+;; every one of them; `id` numbers the bindings and `seen` holds those read. Nil when an
+;; integer or a condition mentions a candidate, or a repeated name is called: another fact may
+;; then do.
+(def- xal-ret-vlen-needs (stk im (id i64) seen acc)
+  (if (null stk)
+    acc
+    (let* ((m (at (car stk) 0)) (e (at (car stk) 1)) (env (at (car stk) 2)) (more (cdr stk))
+           (int-p (eq m 'n)))
+      (cond
+        ((not (pairp e)) (xal-ret-vlen-needs-atom e int-p (get env e) more im id seen acc))
+        ((eq (car e) 'quote) (xal-ret-vlen-needs more im id seen acc))
+        (int-p
+         (xal-ret-vlen-needs (cons (vec m (car e) env) (cons (vec m (cdr e) env) more)) im id
+           seen acc))
+        ((and (symbolp (car e)) (xal-proper-list-p e))
+         (xal-ret-vlen-needs-call (car e) (cdr e) m env more im id seen acc))
+        (t (xal-ret-vlen-needs more im id seen acc))))))
+
+;; `xal-ret-vlen-needs` of the atom `e` with the binding `b`, read as an integer if `int-p`,
+;; then of `more`.
+(def- xal-ret-vlen-needs-atom (e (int-p bool) b more im (id i64) seen acc)
+  (cond
+    ((and int-p (has im e)) nil)
+    ((null b) (xal-ret-vlen-needs more im id seen acc))
+    (t
+     (let ((key (cons (at b 0) int-p)))
+       (xal-ret-vlen-needs
+         (if (has seen key) more (cons (vec (if int-p 'n 'rhs) (at b 1) (at b 2)) more)) im id
+         (put seen key t) acc)))))
+
+;; `xal-ret-vlen-needs` of the call of `hd` on `args`, then of `more`.
+(def- xal-ret-vlen-needs-call ((hd sym) args m env more im (id i64) seen acc)
+  (cond
+    ((eq (get im hd) 'dup) nil)
+    ((has im hd)
+     (xal-ret-vlen-needs (xal-ret-vlen-push args (get im hd) env more) im id seen
+       (put acc hd t)))
+    ((or (eq hd 'progn) (eq hd 'with-arena))
+     (xal-ret-vlen-needs (cons (vec m (car (reverse args)) env) more) im id seen acc))
+    ((and (or (eq hd 'let) (eq hd 'let*) (eq hd 'par-let)) (xal-proper-list-p (car args)))
+     (xal-ret-vlen-needs
+       (cons (vec m (cons 'progn (cdr args))
+               (xal-ret-vlen-env (car args) env env (eq hd 'let*) id)) more)
+       im (fx+ id (length (car args))) seen acc))
+    (t (xal-ret-vlen-needs (xal-ret-vlen-push args (xal-ret-vlen-modes hd m) env more) im id
+         seen acc))))
+
+;; Candidates mentioned outside quoted data by the forms on `stk`.
+(def- xal-ret-vlen-atoms (stk im acc)
+  (cond
+    ((null stk) acc)
+    ((not (pairp (car stk)))
+     (xal-ret-vlen-atoms (cdr stk) im (if (has im (car stk)) (put acc (car stk) t) acc)))
+    ((eq (car (car stk)) 'quote) (xal-ret-vlen-atoms (cdr stk) im acc))
+    (t (xal-ret-vlen-atoms (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) im acc))))
+
+;; Number of cells of the forms on `stk`, added to `n`.
+(def- xal-ret-vlen-size (stk (n i64)) -> i64
+  (cond
+    ((null stk) n)
+    ((pairp (car stk))
+     (xal-ret-vlen-size (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) (fx+ n 1)))
+    (t (xal-ret-vlen-size (cdr stk) n))))
+
+;; Records `#(def names size)` of the candidates `ds`. With size 0 the definition needs all of
+;; `names` verified, so it is checked once, after the last of them. Otherwise any of them may
+;; decide, and it is checked after each.
+(def- xal-ret-vlen-recs (ds im acc)
+  (if (null ds)
+    (reverse acc)
+    (let* ((d (car ds))
+           (body (at d 2))
+           (ret (vec 'v (cons 'progn body) (map)))
+           (need (xal-ret-vlen-needs (list ret) im 0 (map) (map))))
+      (xal-ret-vlen-recs (cdr ds) im
+        (cons (if (null need)
+                (vec d (map-keys (xal-ret-vlen-atoms body im (map)))
+                  (xal-ret-vlen-size body 0))
+                (vec d (map-keys need) 0))
+              acc)))))
+
+;; Names that the records `rs` wait for, by the name they define.
+(def- xal-ret-vlen-edges (rs m)
+  (if (null rs)
+    m
+    (let ((nm (at (at (car rs) 0) 0)))
+      (xal-ret-vlen-edges (cdr rs) (put m nm (append (at (car rs) 1) (get-or m nm nil)))))))
+
+;; Names reached from those in the lists on `stk` along `edges`.
+(def- xal-ret-vlen-reach (stk edges seen)
+  (cond
+    ((null stk) seen)
+    ((null (car stk)) (xal-ret-vlen-reach (cdr stk) edges seen))
+    ((has seen (car (car stk)))
+     (xal-ret-vlen-reach (cons (cdr (car stk)) (cdr stk)) edges seen))
+    (t (let ((nm (car (car stk))))
+         (xal-ret-vlen-reach
+           (cons (get edges nm) (cons (cdr (car stk)) (cdr stk))) edges (put seen nm t))))))
+
+;; Lists record `j` under each of `names` not verified in `acc`; returns `(waits . count)`.
+(def- xal-ret-vlen-wait (names (j i64) acc waits (c i64))
+  (cond
+    ((null names) (cons waits c))
+    ((has acc (car names)) (xal-ret-vlen-wait (cdr names) j acc waits c))
+    (t (xal-ret-vlen-wait (cdr names) j acc
+         (put waits (car names) (cons j (get-or waits (car names) nil))) (fx+ c 1)))))
+
+;; Queues record `j` of size `size` on the heap `hp` unless it still waits for all of `c`
+;; names. Visit `v` checks record `v mod n`.
+(def- xal-ret-vlen-queue ((c i64) (size i64) (v i64) hp)
+  (if (or (fx= c 0) (not (fx= size 0))) (xal-lh-merge (vec 1 v nil nil) hp) hp))
+
+;; Counts down the records `js` that wait for a name verified at visit `k` and queues those
+;; due: at the next visit in source order, or (`free`) smallest first. Returns `(left . heap)`.
+(def- xal-ret-vlen-wake (js (k i64) arr (n i64) (free bool) left hp)
+  (if (null js)
+    (cons left hp)
+    (let* ((j (car js))
+           (c (fx- (get left j) 1))
+           (size (at (get arr j) 2))
+           (v (fx+ (fx- k (fxmod k n)) j)))
+      (xal-ret-vlen-wake (cdr js) k arr n free (put left j c)
+        (xal-ret-vlen-queue c size
+          (cond (free (fx+ (fx* n size) j)) ((fx> v k) v) (t (fx+ v n))) hp)))))
+
+;; Drops every queued copy of visit `k`, the smallest, from the heap `hp`.
+(def- xal-ret-vlen-drop (hp (k i64))
+  (if (and (not (null hp)) (fx= (at hp 1) k))
+    (xal-ret-vlen-drop (xal-lh-merge (at hp 2) (at hp 3)) k)
+    hp))
+
+;; Checks the queued records until none is left; `acc` gains `{fn-sym -> (len . param-vlens)}`.
+(def- xal-ret-vlen-fix (arr (n i64) (free bool) hp waits left smap dmap acc)
+  (if (null hp)
+    acc
+    (let* ((k (at hp 1))
+           (d (at (get arr (fxmod k n)) 0))
+           (nm (at d 0))
+           (hp1 (xal-ret-vlen-drop hp k)))
+      (if (or (has acc nm) (not (xal-ret-vlen-ok-p d smap dmap acc)))
+        (xal-ret-vlen-fix arr n free hp1 waits left smap dmap acc)
+        (let ((w (xal-ret-vlen-wake (get-or waits nm nil) k arr n free left hp1)))
+          (xal-ret-vlen-fix arr n free (cdr w) waits (car w) smap dmap
+            (put acc nm (cons (xal-packed-vec-type-len (at d 4))
+                              (xal-param-vlens-list (at d 3) nil)))))))))
+
+;; Registers from index `j < n` on the records of `rs` whose name is in `kept`, or is not if
+;; `free`, then verifies what it can onto `acc`.
+(def- xal-ret-vlen-run (rs kept (j i64) (n i64) (free bool) arr hp waits left smap dmap acc)
+  (cond
+    ((null rs) (xal-ret-vlen-fix arr n free hp waits left smap dmap acc))
+    ((eq (has kept (at (at (car rs) 0) 0)) free)
+     (xal-ret-vlen-run (cdr rs) kept j n free arr hp waits left smap dmap acc))
+    (t
+     (let* ((r (car rs))
+            (w (xal-ret-vlen-wait (at r 1) j acc waits 0))
+            (size (at r 2)))
+       (xal-ret-vlen-run (cdr rs) kept (fx+ j 1) n free (put arr j r)
+         (xal-ret-vlen-queue (cdr w) size (if free (fx+ (fx* n size) j) j) hp)
+         (car w) (put left j (cdr w)) smap dmap acc)))))
+
+;; The elements of `xs` that satisfy `f`, in order.
+(def- xal-ret-vlen-filter (f xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((funcall f (car xs)) (xal-ret-vlen-filter f (cdr xs) (cons (car xs) acc)))
+    (t (xal-ret-vlen-filter f (cdr xs) acc))))
+
+;; Collects `{fn-sym -> (ret-len . param-vlens)}` for zero-`requires` defuns with verified
+;; body length. Of several definitions of one name the first verified in repeated source-order
+;; passes counts, so those names and all they wait for keep that order. The order of the others
+;; does not matter: they go smallest first, so a wide caller is not rechecked per callee.
+(def- xal-collect-defun-ret-vlens (defuns smap dmap)
+  (let* ((ds (xal-ret-vlen-filter xal-ret-vlen-cand-p defuns nil))
+         (im (xal-ret-vlen-names ds (map)))
+         (rs (xal-ret-vlen-recs ds im nil))
+         (dups (xal-ret-vlen-filter (lambda (nm) (eq (get im nm) 'dup)) (map-keys im) nil))
+         (kept (xal-ret-vlen-reach (list dups) (xal-ret-vlen-edges rs (map)) (map)))
+         (n (length rs))
+         (acc (xal-ret-vlen-run rs kept 0 n nil (map) nil (map) (map) smap dmap (map))))
+    (xal-ret-vlen-run rs kept 0 n t (map) nil (map) (map) smap dmap acc)))
 
 ;; Runs the typed-vector soundness audit across every pure function's preconditions, body, postconditions, and measures.
 (def- xal-check-i64vec-defuns-loop (defuns smap dmap vmap fn-vlens partial-vecs)
@@ -155,7 +370,7 @@
                (ret-k (xal-type-kind ret-ty smap1 dmap1))
                (allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct)))
                (vt0a (xal-bind-i64-params-only params ptypes (map) smap1 dmap1 allow-big))
-               (vt0 (if (null (map-keys fn-vlens)) vt0a (put vt0a 14 fn-vlens))))
+               (vt0 (if (fx= (map-len fn-vlens) 0) vt0a (put vt0a 14 fn-vlens))))
           (xal-let-ok ((vt (xal-check-i64vec-reqs reqs vt0 nm vmap))
                        (rb (xal-check-i64vec-list body (if partial-vecs (put vt 20 t) vt) nm vmap))
                        (re (xal-check-i64vec-list ens vt nm vmap))
@@ -164,11 +379,8 @@
 
 ;; Entry point running the typed-vector soundness audit across all pure functions with verified return-length propagation.
 (def xal-check-i64vec-defuns-opts (defuns smap dmap vmap partial-vecs)
-  (xal-check-i64vec-defuns-loop defuns smap dmap vmap (xal-collect-defun-ret-vlens defuns smap dmap (map)) partial-vecs))
-
-;; Entry point running the typed-vector soundness audit across all pure functions (strict mode).
-(def xal-check-i64vec-defuns (defuns smap dmap vmap)
-  (xal-check-i64vec-defuns-opts defuns smap dmap vmap nil))
+  (xal-check-i64vec-defuns-loop defuns smap dmap vmap
+    (xal-collect-defun-ret-vlens defuns smap dmap) partial-vecs))
 
 ;; Verify typed-vector safety across both sides of every parsed `law`, `bidi-law`, or `verify-theorem`.
 (def xal-check-i64vec-laws (laws vmap)
@@ -198,10 +410,6 @@
       (if (or (null top-other) (not (xal-has-vec-safe-op-loop top-other)))
         (cons t nil)
         (xal-check-i64vec-top-other top-other vmap)))))
-
-;; Run typed-vector safety verification in strict mode.
-(def xal-check-i64vec-parsed (defuns laws top-other tenv)
-  (xal-check-i64vec-parsed-opts defuns laws top-other tenv nil))
 
 ;;; Wave-T11 exact `int` / numeric `num` fail-closed audit.
 ;;; An `int` is an exact arbitrary-precision integer, so it carries NO fix61 range: the unboxed Int companion

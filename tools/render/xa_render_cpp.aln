@@ -1156,16 +1156,6 @@
      (cat "int64_t{" (str q) "LL}"))
     (t (cat "int64_t{" (str q) "}"))))
 
-;; Render a quoted list as a readable C++20 `sexp(...)` AST builder expression, or `al_cons` for dotted tails.
-(def xar-cpp-render-quote-list (xs acc)
-  (cond
-    ((null xs)
-     (xar-fmt-delim "sexp(" ")" (reverse acc) "  " nil 88))
-    ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
-     (xar-cpp-render-quote-list (cdr xs) (cons (xar-cpp-render-quote (car xs)) acc)))
-    (t
-     (xar-cpp-fold-cons acc (xar-cpp-render-quote xs)))))
-
 ;; Render a quasiquoted list via `sexp(...)` or `al_cons` chains while threading quasiquote nesting depth.
 (def xar-cpp-render-qq-list (xs env stbl depth acc)
   (cond
@@ -1766,7 +1756,7 @@
                (pm-set (if (null params) nil (xar-cpp-param-raw-set params nil (map))))
                (need-ref (and (xar-cpp-in-fn-p stbl)
                               (not (null lam-muts))
-                              (fx> (len (map-keys lam-muts)) 0)
+                              (fx> (map-len lam-muts) 0)
                               (xar-cpp-mutates-outer-p b1 (xar-env-rmap env) (if (null pm-set) (map) pm-set))))
                (cap (cond
                       ((not (xar-cpp-in-fn-p stbl)) "[]")
@@ -1781,7 +1771,7 @@
                (ret-mode (if (or (equal ret-ann "AlVal") (fx= (len ret-ann) 0)) "ret" "ret-typed"))
                (stbl-fn0 (xar-cpp-record-param-types pnames ptypes (xar-cpp-stbl-in-fn stbl)))
                (stbl-fn (xar-cpp-record-param-lists pnames params nil env2 stbl-fn0))
-               (stbl-m (put stbl-fn "__cpp_muts" (if (fx= (len (map-keys lam-muts)) 0) nil lam-muts)))
+               (stbl-m (put stbl-fn "__cpp_muts" (if (fx= (map-len lam-muts) 0) nil lam-muts)))
                (stbl-body
                  (if (and (equal ret-mode "ret-typed") (not multi-ret))
                    (put stbl-m "__cpp_cur_ret_ty" ret-ann)

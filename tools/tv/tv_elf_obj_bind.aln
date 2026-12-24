@@ -804,12 +804,6 @@
           (cons nil (cat "non-NOP instruction in .text padding gap [" (str lo) "," (str hi) "): " ins))
           (check-nop-gap-loop (cdr sl) lo hi)))))
 
-  ;; Build O(R) map of relocations sorted by offset inside `[lo, hi)` into a vector for O(log R) range lookup.
-  (def- filter-relocs-in-range ((rels (list any)) (lo i64) (hi i64) (acc (list any))) -> (list any)
-    (if (null rels) (reverse acc)
-      (let* ((r (car rels)) (ro (at r 0)))
-        (filter-relocs-in-range (cdr rels) lo hi (if (and (fx>= ro lo) (fx< ro hi)) (cons r acc) acc)))))
-
   ;; Collect relocations in `[lo, hi)` as a `(map i64 any)` keyed by instruction index via single linear scan,
   ;; enforcing that `r_offset` lies strictly inside the operand/displacement field `[lo + 1, hi - pw]` (Kills B-H1!).
   (def- index-relocs-by-insn ((insns (list any)) (rels (list any)) (e-mach i64) (idx i64) (rm (map i64 any))) -> any

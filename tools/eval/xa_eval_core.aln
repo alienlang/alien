@@ -95,10 +95,6 @@
 (def xae-make-ext-map ((base map) nans (nvc i64) ridx) -> vec
   (vec xae-nan-map-tag base nans nvc ridx))
 
-;; Wraps a base host map and a non-empty list of (key . val) entries whose keys contain IEEE NaN.
-(def xae-make-nan-map ((base map) nans) -> vec
-  (xae-make-ext-map base nans 0 nil))
-
 ;; Recognizes wrapped extended maps (NaN keys/values or raw-struct keys) without matching user-forged vectors.
 (def xae-nan-map-p (v) -> bool
   (and (vecp v) (fx= (len v) 5) (eq (at v 0) xae-nan-map-tag)))

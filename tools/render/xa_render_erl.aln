@@ -909,16 +909,6 @@
 
 ;; ---- Quoted data & quasiquote rendering ----
 
-;; Render a quoted list as an Erlang `[...]` list literal, using `[... | Tail]` syntax on improper/dotted tails.
-(def xar-erl-quote-list (xs kw acc)
-  (cond
-    ((null xs) (xar-fmt-delim "[" "]" (reverse acc) "    " nil 100))
-    ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
-     (xar-erl-quote-list (cdr xs) kw (cons (xar-erl-render-quote (car xs) kw) acc)))
-    (t
-     (let ((tail-s (xar-erl-render-quote xs kw)))
-       (cat "[" (string-join (reverse acc) ", ") " | " tail-s "]")))))
-
 ;; Render a scalar quoted Alien datum into Erlang syntax.
 (def- xar-erl-render-quote-atom (q kw) -> str
   (cond
@@ -1322,11 +1312,10 @@
      (bind (s u1) (xar-erl-expr xs env stbl nil 0)
        (values (reverse (cons s acc)) u1)))))
 
-;; Left-fold rendered operands with an Erlang binary infix operator, parenthesizing each step to preserve Lisp precedence.
+;; Left-fold rendered operands with an Erlang binary infix operator, parenthesizing each step
+;; to preserve Lisp precedence (built in linear time).
 (def xar-erl-fold-bin (op vals acc)
-  (if (null vals)
-    acc
-    (xar-erl-fold-bin op (cdr vals) (cat "(" acc " " op " " (car vals) ")"))))
+  (xar-fold-left-wrap "(" (cat " " op " ") ")" acc vals))
 
 ;; Expand 2+ comparison operands into pairwise Erlang `andalso`-chained comparisons.
 (def xar-erl-fold-cmp (op vals acc)
@@ -1474,12 +1463,6 @@
 ;; Cap Erlang nested-case indentation at 200 levels (800 spaces, above all real files) to prevent O(N^2) space DoS.
 (def- xar-erl-indent ((lvl i64)) -> str
   (xar-indent (if (fx> lvl 200) 200 lvl)))
-
-;; Tail-recursively prepend elements of REVS in reverse order onto TAIL.
-(def- xar-erl-rev-append ((revs xar-StrList) (tail xar-StrList)) -> xar-StrList
-  (if (null revs)
-    tail
-    (xar-erl-rev-append (cdr revs) (cons (car revs) tail))))
 
 (def xar-erl-fmt-branch (cpad head bstr blvl)
   (if (xar-str-contains-p bstr "\n")

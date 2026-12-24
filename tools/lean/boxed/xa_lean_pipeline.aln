@@ -511,10 +511,6 @@
          (_in (xal-check-intnum-parsed defuns laws top-other tenv)))
       (xal-topo-sort-tdecls tdecls))))
 
-;; Strict pre-emission validation wrapper enforcing static typed-vector bounds everywhere.
-(def xal-translate-validate (tdecls defuns laws top-other tenv)
-  (xal-translate-validate-opts tdecls defuns laws top-other tenv nil))
-
 ;; PROOF-2: a function with `requires` carries a proof obligation at every call site, which only the
 ;; typed extraction generates (_h_req).  An untyped function (extracted to the AVal model) that calls
 ;; or references such a function would silently skip the obligation, so fail closed (same rule as

@@ -620,10 +620,6 @@
     (if (not (pairp ps)) (reverse acc)
       (extract-pty-strs (cdr ps) (cons (sym-name (car ps)) acc))))
 
-  ;; Collect all block labels local to `blks`.
-  (def- collect-blk-lbl-set ((blks (list any)) (m (map str bool))) -> (map str bool)
-    (if (null blks) m (collect-blk-lbl-set (cdr blks) (put m (car (car blks)) t))))
-
   ;; Collect shifted params across ALL blocks of `c-sym`.
   (def- collect-shifted-params-blks ((blks (list any)) (m (map str bool))) -> (map str bool)
     (if (null blks) m
@@ -944,7 +940,6 @@
   (def- sx-side ((st any)) -> str (nth 5 st))
   (def- sx-tc ((st any)) -> (map i64 any) (nth 6 st))
   (def- sx-called ((st any)) -> any (nth 7 st))
-  (def- sx-meta ((st any)) -> any (nth 8 st))
   (def- sx-lse ((st any)) -> str (nth 0 (nth 8 st)))
   (def- sx-ovf ((st any)) -> bool (nth 1 (nth 8 st)))
   (def- sx-oor ((st any)) -> bool (nth 2 (nth 8 st)))

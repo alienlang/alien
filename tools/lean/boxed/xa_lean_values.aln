@@ -187,13 +187,26 @@
          (t (cons bnds bvs)))))
     (t (cons bnds bvs))))
 
-;; Wraps an emitted match arm body in nested Lean `let` bindings for all pattern variables.
+;; Tail-recursively emits `(let <name> := <val>; ` per binding of `bnds` (outermost first) onto
+;; `sb`, then `bstr` and `k` closing parens.
+(def- xal-aval-wrap-binds-emit (bnds (bstr str) (k i64) (sb !strbuf)) -> str
+  (if (null bnds)
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb bstr))
+           ((sb2 !strbuf) (xal-sb-push-byte-rep sb1 41 k)))
+      (strbuf-to-str (xal-sb-lim sb2)))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb "(let "))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car (car bnds))))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 " := "))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 (cdr (car bnds))))
+           ((sb5 !strbuf) (strbuf-push-str! sb4 "; ")))
+      (xal-aval-wrap-binds-emit (cdr bnds) bstr (fx+ k 1) (xal-sb-lim sb5)))))
+
+;; Wraps an emitted match arm body in nested Lean `let` bindings for all pattern variables
+;; (`rbnds` innermost first) in linear time.
 (def xal-aval-wrap-binds-rev (rbnds bstr)
   (if (null rbnds)
     bstr
-    (let ((b (car rbnds)))
-      (xal-aval-wrap-binds-rev (cdr rbnds)
-        (cat "(let " (car b) " := " (cdr b) "; " bstr ")")))))
+    (xal-aval-wrap-binds-emit (reverse rbnds) bstr 0 (strbuf-new 128))))
 
 ;; Reports whether any sub-pattern in an `(or ...)` list matches a declared `data` ADT constructor.
 (def xal-pat-list-has-adt-p (pats vmap)
@@ -858,14 +871,24 @@
     (cat "(" (xal-join (xal-emit-mv-tmp-binds pes 0 nil) "")
          (xal-emit-mv-vars vs 0 nvals bstr) ")")))
 
-;; Folds key-value pairs from a `(map k1 v1 ...)` literal into nested `aMapPut` calls over `aMapEmpty`.
+;; Tail-recursively appends ` <key> <val>)` for each complete key-value pair of `es` onto `sb`.
+(def- xal-emit-map-lit-tail (es (sb !strbuf)) -> str
+  (if (or (null es) (null (cdr es)))
+    (strbuf-to-str sb)
+    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 32))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car es)))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 32))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 (cadr es)))
+           ((sb5 !strbuf) (strbuf-push-byte! sb4 41)))
+      (xal-emit-map-lit-tail (cddr es) (xal-sb-lim sb5)))))
+
+;; Folds key-value pairs from a `(map k1 v1 ...)` literal into nested `aMapPut` calls over
+;; `acc` in linear time (one builder, no per-pair re-copy; a trailing unpaired key is ignored).
 (def xal-emit-map-lit (es acc)
-  (cond
-    ((null es) acc)
-    ((null (cdr es)) acc)
-    (t
-     (xal-emit-map-lit (cddr es)
-       (cat "(aMapPut " acc " " (car es) " " (cadr es) ")")))))
+  (let* (((sb1 !strbuf)
+            (xal-sb-push-repeat (strbuf-new 128) "(aMapPut " (fx/ (length es) 2)))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 acc)))
+    (xal-emit-map-lit-tail es sb2)))
 
 ;; Maps 1-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
 (def xal-builtin-unary (op)
@@ -1216,11 +1239,22 @@
     (reverse acc)
     (xal-emit-int-args (cdr xs) (cons (xal-emit-int-expr (car xs)) acc))))
 
-;; Left-folds an infix Lean operator string across emitted `Int` operand strings.
+;; Tail-recursively appends `<mid><item>)` for each item in `items` onto `sb`.
+(def- xal-fold-infix-tail ((mid str) items (sb !strbuf)) -> str
+  (if (null items)
+    (strbuf-to-str sb)
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb mid))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car items)))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 41)))
+      (xal-fold-infix-tail mid (cdr items) (xal-sb-lim sb3)))))
+
+;; Left-folds an infix Lean operator across emitted `Int` operand strings in linear time.
 (def xal-fold-infix (op items acc)
   (if (null items)
     acc
-    (xal-fold-infix op (cdr items) (cat "(" acc " " op " " (car items) ")"))))
+    (let* (((sb1 !strbuf) (xal-sb-push-byte-rep (strbuf-new 128) 40 (length items)))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 acc)))
+      (xal-fold-infix-tail (cat " " op " ") items sb2))))
 
 ;; Emits sequential `let*` bindings inside unboxed `Int` companion functions.
 (def xal-emit-int-let-star (binds body)
@@ -2066,13 +2100,12 @@
         (xal-alist-has-pair-p (cdr xs) a b)))))
 
 ;; Drops every relational pair mentioning a shadowed symbol from a `vt` association list.
-(def xal-alist-drop-sym (xs sym acc)
+(def- xal-alist-drop-syms (xs set acc)
   (if (null xs)
     (reverse acc)
     (let ((p (car xs)))
-      (if (or (xaln-tag-p p sym) (eq (cdr p) sym))
-        (xal-alist-drop-sym (cdr xs) sym acc)
-        (xal-alist-drop-sym (cdr xs) sym (cons p acc))))))
+      (xal-alist-drop-syms (cdr xs) set
+        (if (or (xal-sym-in-p (car p) set) (xal-sym-in-p (cdr p) set)) acc (cons p acc))))))
 
 ;; Looks up the target symbol associated with a key in a `vt` association list (e.g. vector length aliases).
 (def xal-alist-get-sym (xs sym)
@@ -2214,54 +2247,59 @@
         (xal-vt-mark-cap-ok vt2 sym)
         vt2))))
 
-;; Removes any `vlen-sym` entry whose vector key or length-variable value is shadowed by a new binding.
-(def xal-map-drop-vlen-sym-val (keys m sym acc)
+;; Whether `x` is a symbol of the set `set`.
+(def- xal-sym-in-p (x set) -> bool
+  (and (symbolp x) (has set x)))
+
+;; Set of the symbols `syms`.
+(def- xal-sym-set (syms acc)
+  (if (null syms) acc (xal-sym-set (cdr syms) (put acc (car syms) t))))
+
+;; Removes from `m` (keys `keys`) every `vlen-sym` entry whose vector key or length variable is
+;; in `set`.
+(def- xal-map-drop-vlen-syms (keys m set)
   (if (null keys)
-    acc
-    (let* ((k (car keys))
-           (v (get m k)))
-      (if (or (eq k sym) (eq v sym))
-        (xal-map-drop-vlen-sym-val (cdr keys) m sym acc)
-        (xal-map-drop-vlen-sym-val (cdr keys) m sym (put acc k v))))))
+    m
+    (let ((k (car keys)))
+      (xal-map-drop-vlen-syms (cdr keys)
+        (if (or (xal-sym-in-p k set) (xal-sym-in-p (get m k) set)) (del m k) m) set))))
 
-;; Invalidates all refinement facts (nonzero, fixnum, bounds, length aliases) mentioning a newly shadowed variable.
-(def xal-vt-clear-nz (vt sym)
-  (let* ((m0 (xal-vt-get-nz-map vt nil))
-         (m1 (xal-vt-get-nz-map vt t))
-         (m2 (xal-vt-get-fix-map vt))
-         (m3 (xal-vt-get-map-k vt 3))
-         (m4 (xal-vt-get-map-k vt 4))
-         (l5 (xal-vt-get-list-k vt 5))
-         (m6 (xal-vt-get-map-k vt 6))
-         (l7 (xal-vt-get-list-k vt 7))
-         (m9 (xal-vt-get-map-k vt 9))
-         (l10 (xal-vt-get-list-k vt 10))
-         (m11 (xal-vt-get-map-k vt 11))
-         (l12 (xal-vt-get-list-k vt 12))
-         (m13 (xal-vt-get-map-k vt 13))
-         (vt1 (if (has m0 sym) (put vt 0 (del m0 sym)) vt))
-         (vt2 (if (has m1 sym) (put vt1 1 (del m1 sym)) vt1))
-         (vt3 (if (has m2 sym) (put vt2 2 (del m2 sym)) vt2))
-         (vt4 (if (has m3 sym) (put vt3 3 (del m3 sym)) vt3))
-         (vt5 (if (has m4 sym) (put vt4 4 (del m4 sym)) vt4))
-         (vt6 (if (null l5) vt5 (put vt5 5 (xal-alist-drop-sym l5 sym nil))))
-         (vt7 (if (has m6 sym) (put vt6 6 (del m6 sym)) vt6))
-         (vt8 (if (null l7) vt7 (put vt7 7 (xal-alist-drop-sym l7 sym nil))))
-         (vt9 (if (has m9 sym) (put vt8 9 (del m9 sym)) vt8))
-         (vt10 (if (null l10) vt9 (put vt9 10 (xal-alist-drop-sym l10 sym nil))))
-         (vt11 (if (has m11 sym) (put vt10 11 (del m11 sym)) vt10))
-         (vt12 (if (null l12) vt11 (put vt11 12 (xal-alist-drop-sym l12 sym nil))))
-         (vt13 (if (null (map-keys m13))
-                 vt12
-                 (put vt12 13 (xal-map-drop-vlen-sym-val (map-keys m13) m13 sym (map)))))
-         (vt14 (xal-t18-vt-clear vt13 sym)))
-    (if (has vt14 sym) (del vt14 sym) vt14)))
+;; Deletes `syms` from each symbol-keyed fact map of `vt` listed in `slots`.
+(def- xal-vt-clear-map-slots (vt slots syms)
+  (if (null slots)
+    vt
+    (let ((m (get vt (car slots))))
+      (xal-vt-clear-map-slots
+        (if (null m) vt (put vt (car slots) (xal-map-del-syms m syms))) (cdr slots) syms))))
 
-;; Clears refinement facts for a list of newly bound symbols to keep lexical shadowing sound.
+;; Drops every pair mentioning a symbol of `set` from each alias list of `vt` listed in
+;; `slots`.
+(def- xal-vt-clear-list-slots (vt slots set)
+  (if (null slots)
+    vt
+    (let ((xs (get vt (car slots))))
+      (xal-vt-clear-list-slots
+        (if (null xs) vt (put vt (car slots) (xal-alist-drop-syms xs set nil)))
+        (cdr slots) set))))
+
+;; Clears refinement facts (nonzero, fixnum, bounds, length aliases, measures) for a list of
+;; newly bound symbols to keep lexical shadowing sound. Every fact table is filtered once
+;; against the whole symbol set: O(facts + syms), not a rescan of the tables per symbol.
 (def xal-vt-clear-syms (vt syms)
   (if (null syms)
     vt
-    (xal-vt-clear-syms (xal-vt-clear-nz vt (car syms)) (cdr syms))))
+    (let* ((set (xal-sym-set syms (map)))
+           (m13 (xal-vt-get-map-k vt 13))
+           (vt1 (xal-vt-clear-map-slots vt '(0 1 2 3 4 6 9 11 17) syms))
+           (vt2 (xal-vt-clear-list-slots vt1 '(5 7 10 12 18) set))
+           (vt3 (if (fx= (map-len m13) 0)
+                  vt2
+                  (put vt2 13 (xal-map-drop-vlen-syms (map-keys m13) m13 set)))))
+      (xal-map-del-syms vt3 syms))))
+
+;; Invalidates all refinement facts mentioning the newly shadowed variable `sym`.
+(def xal-vt-clear-nz (vt sym)
+  (xal-vt-clear-syms vt (list sym)))
 
 ;; Binds a variable to a type kind in `vt` after clearing stale refinement facts for that symbol.
 (def xal-vt-put-var (vt sym kind)

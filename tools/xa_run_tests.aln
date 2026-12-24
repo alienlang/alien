@@ -448,10 +448,6 @@
       ((> n 8) 8)
       (t n))))
 
-;; Auto-detect default parallel job count honoring process CPU affinity (falling back to sh/nproc), clamped to 1..8.
-(def xrt-detect-jobs () (!fs-ro !exec !try)
-  (xrt-detect-jobs-with nil))
-
 ;; Clamp a parallel worker count to the 1..16 range accepted by Alien tool --jobs flags.
 (def xrt-cap16 (n)
   (cond
@@ -2095,6 +2091,7 @@
       #("opt-notes" "optnotes" "tests/tooling/opt_notes_test.aln")
       #("opt-notes-hot-kernels" "optnoteshk" "tests/tooling/opt_notes_hot_kernels_test.aln")
       #("lean-provenance" "leanprov" "tests/tooling/lean_provenance_test.aln")
+      #("tools-bigo-scaling" "toolsbigo" "tests/tooling/tools_bigo_scaling_test.aln")
       #("lean-typed-prelude-simp" "leantyp" "tests/lean_typed/prelude_simp_test.aln")
       #("lean-typed-native" "leantnat" "tests/lean_typed/typed_native_test.aln")
       #("lean-typed-loop-wf" "leantlwf" "tests/lean_typed/loop_wf_test.aln"))

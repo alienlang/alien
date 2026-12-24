@@ -557,19 +557,10 @@
       ((equal t0 "-inf") "-Double.infinity")
       (t t0))))
 
-;; Fold reversed element expressions into nested Swift 2-tuples for dotted quoted lists.
+;; Fold reversed element expressions into nested Swift 2-tuples for dotted quoted lists in
+;; linear time.
 (def- xar-sw-fold-cons (ritems tail-str) -> str
-  (if (null ritems)
-    tail-str
-    (xar-sw-fold-cons (cdr ritems) (cat "(" (car ritems) ", " tail-str ")"))))
-
-;; Render a quoted list as a Swift array literal `[...]`, falling back to nested tuples on dotted tails.
-(def- xar-sw-render-quote-list (xs acc) -> str
-  (cond
-    ((null xs) (xar-fmt-delim "[" "]" (reverse acc) "    " nil 96))
-    ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
-     (xar-sw-render-quote-list (cdr xs) (cons (xar-sw-render-quote (car xs)) acc)))
-    (t (xar-sw-fold-cons acc (xar-sw-render-quote xs)))))
+  (xar-fold-right-wrap "(" ", " ")" ritems tail-str))
 
 ;; Render a scalar quoted Alien datum into Swift syntax.
 (def- xar-sw-render-quote-atom (q) -> str
