@@ -7,6 +7,7 @@
 ;;; open-scan oracles are Pure Alien in their drivers), then its mutant check. Section 11 adds the durable reply
 ;;; transition matrix (c_core_durable_suite.aln) and rotation retry injections in the real-engine driver.
 ;;; Section 12 checks vector heap admission, export reservations and receipt commits (c_core_vec_reserve_suite.aln).
+;;; Section 13 checks RPC admission, wait selection and trap precedence (c_core_rpc_suite.aln).
 
 (module c_core_test_core_s_helpers
   (import sh :as sh)
@@ -629,6 +630,7 @@
          "static void *probe_malloc(size_t n);\n"
          "static int probe_close(int fd);\n"
          "static void probe_unlink(AdmStoreHandle *h, const char *name);\n"
+         "#define alien_ext_bytes_va_reserve probe_va_reserve\n"
          "#define malloc(n) probe_malloc(n)\n"
          "#define close(fd) probe_close(fd)\n"
          "#define adm_store_vec_unlink_staged(h, name) probe_unlink(h, name)\n"
@@ -704,30 +706,35 @@
          "      vec_commit_locked(&a, NULL, NULL) != ADM_ERR_UNKNOWN_OUTCOME ||\n"
          "      !h->store_h.poisoned || atomic_load(&h->state) != ADM_DB_POISONED ||\n"
          "      h->vec_heap_count != 446 || adm_shell_reserved_bytes(sh) != base) return false;\n"
-         "  return check_bad_retirement(sh, 0) && check_bad_retirement(sh, 1) &&\n"
-         "         check_bad_retirement(sh, 2) && check_bad_retirement(sh, 3);\n}\n"))
+         "  for (int mode = 0; mode <= 2; ++mode) {\n"
+         "    if (!check_bad_retirement(sh, mode, 0) || !check_bad_retirement(sh, mode, 1)) return false;\n"
+         "  }\n"
+         "  return check_bad_retirement(sh, 0, 2) && check_bad_retirement(sh, 0, 3);\n}\n"))
 
   ;; Missing or cross-SID retirement and impossible zero-shard counts must preserve the old token.
   ;; For a malformed reopen, keep the new token for teardown or refund precisely the new heap hold.
   (def- vec-retire-probe () -> str
-    (cat "static bool check_bad_retirement(AdmShell *sh, int fault) {\n"
+    (cat "static bool check_bad_retirement(AdmShell *sh, int mode, int fault) {\n"
          "  AdmMappedSegEntry rows[2] = {0};\n"
          "  AdmDbHandle db = { .shell=sh, .mapped_segs=rows, .mapped_seg_cap=2 };\n"
          "  atomic_init(&db.state, ADM_DB_LIVE);\n"
          "  atomic_init(&db.mapped_seg_count, 0);\n"
          "  uint8_t kind = ADM_MAP_KIND_VEC_IMPORT_EXTERNAL;\n"
          "  if (!db_record_mapped_entry(&db, kind, \"imp-1\", NULL, 7, 256, 17)) return false;\n"
-         "  ExtVecArg a = { .db=&db, .sid=fault ? 8 : 7, .out_slot_tok=18, .map_kind=kind,\n"
+         "  ExtVecArg a = { .db=&db, .sid=fault ? 8 : 7, .mode=mode, .out_slot_tok=mode ? 0 : 18, .map_kind=kind,\n"
          "                  .imp_id=\"imp-2\", .file_size=256 };\n"
          "  if (mock_r1_reopen_ok(1, NULL, 0, NULL, 0, a.rbuf, sizeof(a.rbuf)) != 48) return false;\n"
          "  uint64_t base = adm_shell_reserved_bytes(sh);\n"
-         "  size_t n = 48;\n"
-         "  if (fault == 1) {\n"
-         "    n += 5;\n"
-         "    wr_u32le(a.rbuf + 8, (uint32_t)n);\n"
-         "    wr_u32le(a.rbuf + 40, 5);\n"
-         "    memcpy(a.rbuf + 44, \"imp-1\", 5);\n"
+         "  size_t off = mode == 2 ? 27 : 44;\n"
+         "  if (mode == 2) {\n"
+         "    wr_u32le(a.rbuf + 17, 2);\n"
+         "    a.rbuf[21] = 2;\n"
+         "    a.rbuf[22] = 5;\n"
          "  }\n"
+         "  size_t n = off + (fault == 1 ? 5 : 0) + 4;\n"
+         "  wr_u32le(a.rbuf + 8, (uint32_t)n);\n"
+         "  wr_u32le(a.rbuf + off - 4, fault == 1 ? 5 : 0);\n"
+         "  if (fault == 1) memcpy(a.rbuf + off, \"imp-1\", 5);\n"
          "  if (fault >= 2) wr_i64le(a.rbuf + 31, 0);\n"
          "  if (fault == 3) {\n"
          "    if (admit_reserve(sh, 0, 99, 0, false) != ADM_OK) return false;\n"
@@ -735,18 +742,45 @@
          "    a.held = 99;\n"
          "  }\n"
          "  wr_u32le(a.rbuf + n - 4, adm_crc32c(a.rbuf, n - 4));\n"
-         "  int64_t live = -1, shards = -1;\n"
+         "  int64_t live = -1, shards = -1, rv[4];\n"
          "  return !vec_classify_admr_reply(sh, &a, (int64_t)n) &&\n"
+         "         adm_s_parse_vec_receipt(a.body.p, (int64_t)a.body.len, mode, rv) == 1 &&\n"
          "         vec_commit_locked(&a, &live, &shards) == ADM_ERR_UNKNOWN_OUTCOME &&\n"
          "         atomic_load(&db.state) == ADM_DB_POISONED && db.store_h.poisoned &&\n"
          "         live == -1 && shards == -1 && adm_shell_reserved_bytes(sh) == base &&\n"
-         "         atomic_load(&db.mapped_seg_count) == (fault == 3 ? 1u : 2u) &&\n"
+         "         atomic_load(&db.mapped_seg_count) == (a.out_slot_tok ? 2u : 1u) &&\n"
          "         rows[0].slot_tok == 17 && rows[1].slot_tok == a.out_slot_tok;\n}\n"))
+
+  ;; Fail only VA reservation. Replacing the same SID via heap must leave exactly one hold and no mapping.
+  (def- vec-fallback-probe () -> str
+    (cat "static int va_attempts;\n"
+         "int32_t probe_va_reserve(uint64_t n, uint64_t *id) {\n"
+         "  if (n == 256 && id) ++va_attempts;\n"
+         "  return -1;\n}\n"
+         "static bool check_va_fallback(AdmDbHandle *h, const char *path) {\n"
+         "  AdmShell *sh = h->shell;\n"
+         "  uint64_t base = adm_shell_reserved_bytes(sh);\n"
+         "  uint64_t retained = h->vec_heap_retained_bytes;\n"
+         "  int calls = g_mock_reopen_calls;\n"
+         "  int64_t live = 0, shards = 0;\n"
+         "  h->mmap_active = true;\n"
+         "  sh->r1_vec_reopen_ext = adm_vec_reopen_ext_r1;\n"
+         "  int rc = adm_db_vec_reopen_file(h, 1, 1, path, 1048576, ADM_VEC_IMPORT_INPLACE_IMMUTABLE,\n"
+         "                                  &live, &shards);\n"
+         "  h->mmap_active = false;\n"
+         "  sh->r1_vec_reopen_ext = NULL;\n"
+         "  free(h->mapped_segs);\n"
+         "  h->mapped_segs = NULL;\n"
+         "  h->mapped_seg_cap = 0;\n"
+         "  return !rc && va_attempts == 1 && g_mock_reopen_calls == calls + 1 && live == 42 && shards == 1 &&\n"
+         "         atomic_load(&h->mapped_seg_count) == 0 && atomic_load(&h->state) == ADM_DB_LIVE &&\n"
+         "         h->vec_heap_count == 448 && h->vec_heap_retained_bytes == retained &&\n"
+         "         adm_shell_reserved_bytes(sh) == base;\n}\n"))
 
   ;; Inject short R1 replies into the 448-SID C-ABI fixture. Verify the actual cap and reservation
   ;; on each dispatch, the one-retry limit, no commit on error and an exact refund after every outcome.
   (def vec-export-probe () -> str
-    (cat (vec-oom-probe) (vec-retire-probe) (vec-commit-probe)
+    (cat (vec-oom-probe) (vec-retire-probe) (vec-commit-probe) (vec-fallback-probe)
          "static int exports, repeat_short;\n"
          "static int64_t export_probe(int64_t h, int64_t sid, void *dst, int64_t cap) {\n"
          "  if (h != 1 || sid != 2 || ++exports > 2 || cap != (exports == 1 ? 64 : 128)) return -1;\n"
@@ -754,10 +788,17 @@
          "  memset(dst, 42, 128);\n"
          "  return 128;\n}\n"
          "static bool seed_heap(AdmDbHandle *h) {\n"
-         "  for (int64_t s = 1; s <= (int64_t)ADM_MAX_SEG_META; s++)\n"
-         "    if (!vec_heap_prepare(h, s, false) || !vec_heap_record_sid(h, s, 64)) return false;\n"
+         "  h->vec_heap_sids = calloc(ADM_MAX_SEG_META, sizeof(*h->vec_heap_sids));\n"
+         "  if (!h->vec_heap_sids) return false;\n"
+         "  for (uint32_t i = 0; i < ADM_MAX_SEG_META; ++i)\n"
+         "    h->vec_heap_sids[i] = (AdmVecHeapEntry){ i + 1, 64 };\n"
+         "  h->vec_heap_cap = ADM_MAX_SEG_META;\n"
+         "  h->vec_heap_count = ADM_MAX_SEG_META;\n"
+         "  h->vec_heap_retained_bytes = 64 * ADM_MAX_SEG_META;\n"
+         "  h->vec_heap_extra_reserved = h->vec_heap_retained_bytes;\n"
          "  return true;\n}\n"
          "static bool check_exports(AdmDbHandle *h, const char *path) {\n"
+         "  if (!check_va_fallback(h, path)) return false;\n"
          "  AdmShell *sh = h->shell;\n"
          "  uint64_t base = adm_shell_reserved_bytes(sh);\n"
          "  sh->r1_vec_export = export_probe;\n"
@@ -1074,7 +1115,41 @@
                               "[PASS] adm_core.c ckpt persist heap wipe")))
       (if (null out) 1 (progn (print out) 0))))
 
-  ;; Run load, checkpoint, rotation, open, durable and vector plans before the checkpoint heap wipe check.
+  ;; Pair each policy mutation with the exact first edge it must trip.
+  (def- rpc-mut ((before str) (after str) (id i64)) -> (vec str)
+    (vec before after (cat "[FAIL] core_s rpc edge " (str id))))
+
+  ;; Exercise route masks, trap precedence, shutdown without reply and the three interruptible waits.
+  (def- rpc-mutants () -> (list (vec str))
+    (list (rpc-mut "(u> phase 3)" "(> phase 3)" 1)
+          (rpc-mut "(u> phase 3)" "(u> phase 4)" 2)
+          (rpc-mut "(u> op 26)" "(> op 26)" 3)
+          (rpc-mut "(u> op 26)" "(u> op 27)" 4)
+          (rpc-mut "(> op 7) (< op 20)" "(> op 8) (< op 20)" 5)
+          (rpc-mut "(> op 7) (< op 20)" "(> op 7) (< op 19)" 6)
+          (rpc-mut "(< seal 0) (return -17)" "(< seal 0) (return -13)" 7)
+          (rpc-mut "(!= seal 0) (return -13)" "(!= seal 0) (return -14)" 8)
+          (rpc-mut "(and (!= op 0) (!= down 0))" "(!= down 0)" 9)
+          (rpc-mut "(or (!= trap 0) (and (!= op 0)" "(or (= trap 2) (and (!= op 0)" 10)
+          (rpc-mut "(and (!= op 0) (!= down 0))" "(and (!= op 1) (!= down 0))" 9)
+          (rpc-mut "(and (!= op 0) (!= down 0))" "(and (> op 1) (!= down 0))" 11)
+          (rpc-mut "(= op 21) (and (>= op 5)" "(= op 22) (and (>= op 5)" 13)
+          (rpc-mut "(and (>= op 5) (<= op 7))" "(and (> op 5) (<= op 7))" 14)
+          (rpc-mut "(and (>= op 5) (<= op 7))" "(and (>= op 5) (< op 7))" 15)
+          (rpc-mut "(>= op 22) (return -12)" "(> op 22) (return -12)" 16)
+          (rpc-mut "(= owner 0) (return -5)" "(= owner 0) (return -14)" 17)
+          (rpc-mut "(= op 20) (return 0))))" "(= op 19) (return 0))))" 18)
+          (rpc-mut "(or (!= down 0) (!= trap 0))" "(!= trap 0)" 19)
+          (rpc-mut "(or (!= down 0) (!= trap 0))" "(!= down 0)" 20)
+          (rpc-mut "(or (= op 6) (= op 7) (= op 20))" "(or (= op 7) (= op 20))" 21)
+          (rpc-mut "(or (= op 6) (= op 7) (= op 20))" "(or (= op 6) (= op 20))" 22)
+          (rpc-mut "(or (= op 6) (= op 7) (= op 20))" "(or (= op 6) (= op 7))" 23)
+          (rpc-mut "(= phase 1) (or (= op 6)" "(<= phase 1) (or (= op 6)" 24)
+          (rpc-mut "(>= op 22) (return -12)" "(>= op 21) (return -12)" 25)
+          (rpc-mut "(u> op 26)" "(u>= op 26)" 26)
+          (rpc-mut "(or (= op 6) (= op 7) (= op 20))" "(or (<= 5 op) (= op 20))" 25)))
+
+  ;; Run the core plans before the checkpoint heap wipe check.
   (def run-core-s-walk-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((r (run-core-s-walk-check root wd cc tgt
                                      (vec "load" "core_s_load" "tests/db_mobile/c_core_load_walk_suite.aln"
@@ -1116,8 +1191,14 @@
                                              "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil
                                              "[PASS] adm_core_s vector differential" "Section 12"
                                              (append (commit-mutants) (vec-mutants))))
-                 r5)))
-      (if (fx= r6 0) (run-core-s-persist-wipe-check root wd cc) r6)))
+                 r5))
+           (r7 (if (fx= r6 0)
+                 (run-core-s-walk-check root wd cc tgt
+                                        (vec "rpc" "core_s_rpc" "tests/db_mobile/c_core_rpc_suite.aln"
+                                             "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil
+                                             "[PASS] adm_core_s rpc differential" "Section 13" (rpc-mutants)))
+                 r6)))
+      (if (fx= r7 0) (run-core-s-persist-wipe-check root wd cc) r7)))
 
   ;; Compile and run the ASan/UBSan C11 differential driver for ext/db_mobile/core/adm_core_s.aln against adm_leaf_s.h.
   (def run-core-s-diff-check ((root str) (wd str) (cc str) (cshdr str)) -> i64 (!io !fs !fs-ro !exec)
