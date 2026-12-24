@@ -3,78 +3,56 @@
 (module web_host_rpc
   (export web-rpc-enum)
 
-  ;; Compare ffi bytes ptr[i..m) against ASCII string lit[i..m).
-  (def- eq-ascii-at ((ptr int) (lit str) (i i64) (m i64)) -> bool !ffi
-    (cond
-      ((fx>= i m) t)
-      ((not (fx= (ffi-read-u8 ptr i) (byte lit i))) nil)
-      (t (eq-ascii-at ptr lit (fx+ i 1) m))))
+  ;; Pack each fixed vocabulary into one literal of (length, code, ASCII bytes) entries. A group starts at
+  ;; the given code, then counts up; the option-key groups restart at the same code for synonymous keys.
+  (defmacro vocabulary (&rest groups)
+    (let ((go (lambda (self gs xs code acc)
+                (cond
+                  ((not (null xs))
+                   (let ((s (car xs)))
+                     (self self gs (cdr xs) (+ code 1)
+                           (cons s (cons (bytes-byte code) (cons (bytes-byte (len s)) acc))))))
+                  ((null gs) (bytes-concat (reverse acc)))
+                  (t (self self (cdr gs) (cdr (car gs)) (car (car gs)) acc))))))
+      (go go groups nil 0 nil)))
 
-  ;; True iff ffi bytes ptr[0..n) equal ASCII string lit byte-for-byte.
-  (def- eq-ascii-p ((ptr int) (n i64) (lit str)) -> bool !ffi
-    (let ((m (len lit)))
-      (if (not (fx= n m)) nil (eq-ascii-at ptr lit 0 m))))
+  ;; Compare the candidate directly in linear memory, with no temporary string or prefix match.
+  (def- matches-p ((ptr int) (s str) (off i64) (i i64) (n i64)) -> bool !ffi
+    (or (fx= i n) (and (fx= (ffi-read-u8 ptr i) (byte s (fx+ off i))) (matches-p ptr s off (fx+ i 1) n))))
 
-  ;; Classify schema, query, durability, profile, and openVerify string enums (kinds 0..7).
-  (def- enum-schema ((kind i64) (ptr int) (n i64)) -> i64 !ffi
-    (cond
-      ((fx= kind 0)
-       (cond ((eq-ascii-p ptr n "i64") 0) ((eq-ascii-p ptr n "f64") 1) ((eq-ascii-p ptr n "bool") 2)
-             ((eq-ascii-p ptr n "str") 3) ((eq-ascii-p ptr n "bytes") 4) (t -1)))
-      ((fx= kind 1)
-       (cond ((eq-ascii-p ptr n "local") 0) ((eq-ascii-p ptr n "cell") 1) ((eq-ascii-p ptr n "row") 2) (t -1)))
-      ((fx= kind 2)
-       (cond ((eq-ascii-p ptr n "insert") 1) ((eq-ascii-p ptr n "upsert") 2)
-             ((eq-ascii-p ptr n "update") 3) ((eq-ascii-p ptr n "delete") 4) (t -1)))
-      ((fx= kind 3)
-       (cond ((eq-ascii-p ptr n "pk") 0) ((eq-ascii-p ptr n "pk-range") 1) ((eq-ascii-p ptr n "scan") 2) (t -1)))
-      ((fx= kind 4)
-       (cond ((eq-ascii-p ptr n "all") 0) ((eq-ascii-p ptr n "pk-cursor") 1) ((eq-ascii-p ptr n "offset") 2) (t -1)))
-      ((fx= kind 5)
-       (cond ((eq-ascii-p ptr n "none") 0) ((eq-ascii-p ptr n "normal") 1) ((eq-ascii-p ptr n "full") 2) (t -1)))
-      ((fx= kind 6)
-       (cond ((eq-ascii-p ptr n "local") 0) ((eq-ascii-p ptr n "core") 1)
-             ((eq-ascii-p ptr n "search") 2) ((eq-ascii-p ptr n "full") 3) (t -1)))
-      ((fx= kind 7)
-       (cond ((eq-ascii-p ptr n "full") 1) ((eq-ascii-p ptr n "lazy-block") 2) (t -1)))
-      (t -1)))
+  ;; As in the literal dispatch, at most 5 candidates per schema enum, 13 option keys or 28 fixed commands.
+  ;; Skip other lengths in one step, comparing only equal-sized entries.
+  (def- lookup ((ptr int) (n i64) (s str) (off i64) (fallback i64)) -> i64 !ffi
+    (if (fx>= off (len s))
+      fallback
+      (let ((m (byte s off)) (p (fx+ off 2)))
+        (if (and (fx= m n) (matches-p ptr s p 0 n))
+          (byte s (fx+ off 1))
+          (lookup ptr n s (fx+ p m) fallback)))))
 
-  ;; Classify allowed Worker MessagePort RPC commands (1..28; cancelCheckpoint intentionally rejected).
-  (def- enum-rpc-cmd ((ptr int) (n i64)) -> i64 !ffi
-    (cond
-      ((eq-ascii-p ptr n "checkCapabilities") 1) ((eq-ascii-p ptr n "setPersisted") 2)
-      ((eq-ascii-p ptr n "initCodec") 3) ((eq-ascii-p ptr n "create") 4)
-      ((eq-ascii-p ptr n "open") 5) ((eq-ascii-p ptr n "destroy") 6)
-      ((eq-ascii-p ptr n "newId") 7) ((eq-ascii-p ptr n "write") 8)
-      ((eq-ascii-p ptr n "flush") 9) ((eq-ascii-p ptr n "get") 10)
-      ((eq-ascii-p ptr n "query") 11) ((eq-ascii-p ptr n "search") 12)
-      ((eq-ascii-p ptr n "vectorSearch") 13) ((eq-ascii-p ptr n "maintain") 14)
-      ((eq-ascii-p ptr n "setSegFormat") 15) ((eq-ascii-p ptr n "maintainCheckpoint") 16)
-      ((eq-ascii-p ptr n "syncCreateGroup") 17) ((eq-ascii-p ptr n "syncJoin") 18)
-      ((eq-ascii-p ptr n "syncPass") 19) ((eq-ascii-p ptr n "syncStep") 20)
-      ((eq-ascii-p ptr n "syncAbort") 21) ((eq-ascii-p ptr n "syncSeal") 22)
-      ((eq-ascii-p ptr n "syncOpen") 23) ((eq-ascii-p ptr n "stats") 24)
-      ((eq-ascii-p ptr n "poll") 25) ((eq-ascii-p ptr n "subscribe") 26)
-      ((eq-ascii-p ptr n "unsubscribe") 27) ((eq-ascii-p ptr n "close") 28)
-      (t -1)))
-
-  ;; Classify worker option keys for sanitizeWorkerOptions: 0=strip, 1=str, 2=bin, 3=seal, 4=pass.
-  (def- enum-opt-key ((ptr int) (n i64)) -> i64 !ffi
-    (cond
-      ((or (eq-ascii-p ptr n "host") (eq-ascii-p ptr n "port") (eq-ascii-p ptr n "env")
-           (eq-ascii-p ptr n "workerUrl") (eq-ascii-p ptr n "dedicatedWorker")
-           (eq-ascii-p ptr n "allowInsecureTestHost"))
-       0)
-      ((or (eq-ascii-p ptr n "wasmUrl") (eq-ascii-p ptr n "sealWasmUrl") (eq-ascii-p ptr n "codecWasmUrl")) 1)
-      ((or (eq-ascii-p ptr n "wasmBytes") (eq-ascii-p ptr n "codecWasmBytes") (eq-ascii-p ptr n "sealWasmBytes")) 2)
-      ((eq-ascii-p ptr n "seal") 3)
-      (t 4)))
-
-  ;; Unified string enum classifier for kinds 0..9; returns non-negative code or -1 on invalid input.
+  ;; String enums 0..7, MessagePort commands 1..28 (no cancelCheckpoint), and option classes
+  ;; 0=strip, 1=string, 2=binary, 3=seal, 4=pass. Unknown kinds and invalid spans fail closed.
   (def web-rpc-enum ((kind i64) (ptr int) (n i64)) -> i64 !ffi
-    (cond
-      ((or (ffi-ptr-null? ptr) (fx<= n 0) (fx> n 64)) -1)
-      ((fx<= kind 7) (enum-schema kind ptr n))
-      ((fx= kind 8) (enum-rpc-cmd ptr n))
-      ((fx= kind 9) (enum-opt-key ptr n))
-      (t -1))))
+    (if (or (ffi-ptr-null? ptr) (fx<= n 0) (fx> n 64))
+      -1
+      (lookup ptr n
+        (cond
+          ((fx= kind 0) (vocabulary (0 "i64" "f64" "bool" "str" "bytes")))
+          ((fx= kind 1) (vocabulary (0 "local" "cell" "row")))
+          ((fx= kind 2) (vocabulary (1 "insert" "upsert" "update" "delete")))
+          ((fx= kind 3) (vocabulary (0 "pk" "pk-range" "scan")))
+          ((fx= kind 4) (vocabulary (0 "all" "pk-cursor" "offset")))
+          ((fx= kind 5) (vocabulary (0 "none" "normal" "full")))
+          ((fx= kind 6) (vocabulary (0 "local" "core" "search" "full")))
+          ((fx= kind 7) (vocabulary (1 "full" "lazy-block")))
+          ((fx= kind 8)
+           (vocabulary (1 "checkCapabilities" "setPersisted" "initCodec" "create" "open" "destroy" "newId" "write"
+                          "flush" "get" "query" "search" "vectorSearch" "maintain" "setSegFormat" "maintainCheckpoint"
+                          "syncCreateGroup" "syncJoin" "syncPass" "syncStep" "syncAbort" "syncSeal" "syncOpen" "stats"
+                          "poll" "subscribe" "unsubscribe" "close")))
+          ((fx= kind 9)
+           (vocabulary (0 "host") (0 "port") (0 "env") (0 "workerUrl") (0 "dedicatedWorker") (0 "allowInsecureTestHost")
+                       (1 "wasmUrl") (1 "sealWasmUrl") (1 "codecWasmUrl")
+                       (2 "wasmBytes") (2 "codecWasmBytes") (2 "sealWasmBytes") (3 "seal")))
+          (t ""))
+        0 (if (fx= kind 9) 4 -1)))))
