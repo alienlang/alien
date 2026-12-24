@@ -901,7 +901,7 @@
     "  'W9D: 4097 garbage editions destroyed cleanly');\n"))
 
 ;; JS for Suite 36 part G: fault-injected fake web_codec exports (`fiRun`) checking invalid replies,
-;; nonpositive replies and dynOut aliasing wipe/free discipline under ctl ABI v10.
+;; nonpositive replies and dynOut aliasing wipe/free discipline under ctl ABI v11.
 (def- w9d-probe-fault-js () -> str
   (cat
     "const fiMem = new WebAssembly.Memory({ initial: 40 });\n"
@@ -928,7 +928,7 @@
     "  adm_web_clamp_free: () => 0n,\n"
     "  adm_web_ctl(op, _i, _il, sc, out, cap) {\n"
     "    if (op === 0) {\n"
-    "      fiU8.set([9, 10, 0, 0, 0], out);\n"
+    "      fiU8.set([9, 11, 0, 0, 0], out);\n"
     "      return 5;\n"
     "    }\n"
     "    fiU8[sc + 190000] = 0xaa; fiU8[out + cap - 1] = 0xbb;\n"
@@ -1371,8 +1371,8 @@
     "  WebAssembly.Instance = injectCtl(ret, target);\n"
     "  try { C.initWebCodec(wcB); return 'ok'; } catch (e) { return e.code; } finally { WebAssembly.Instance = RealInst; }\n"
     "};\n"
-    "chk([6, 7, 8, 9, 11].every((v) => initAs(vN(v)) === 'unsupported-platform' && C.wcCtl(0, []) === 10)\n"
-    "  && initAs(vN(10)) === 'ok' && C.hasWebCodec(), 'ABI v6/v7/v8/v9/v11 rejected, v10 accepted at init');\n"
+    "chk([6, 7, 8, 9, 10, 12].every((v) => initAs(vN(v)) === 'unsupported-platform' && C.wcCtl(0, []) === 11)\n"
+    "  && initAs(vN(11)) === 'ok' && C.hasWebCodec(), 'stale ABI 10 and v6-v9/v12 rejected, v11 accepted at init');\n"
     "C.initWebCodec(wcB);\n"
     "chk(initAs(() => -1) === 'unsupported-platform' && initAs(v1) === 'unsupported-platform' && C.hasWebCodec()\n"
     "  && C.wcCtl(44, [1n, 2n, 0n, 0n, false, true]).poisoned === true, 'W10N: old ABI keeps prior codec');\n"
@@ -1486,7 +1486,7 @@
     "C.initWebCodec(wcB);\n"
     "}\n"))
 
-;; JS for Suite 37 part E: ctl ABI v10 Wasm-owned scratch wipes (bounded per op), op 0 version and op 20 wipe bounds
+;; JS for Suite 37 part E: ctl ABI v11 Wasm-owned scratch wipes (bounded per op), op 0 version and op 20 wipe bounds
 ;; (op 20 stages its packed editions in out: a mid-array edition failure wipes exactly out[0..24) and leaves sc).
 (def- w12d-wipe-probe-js () -> str
   (cat
@@ -1515,7 +1515,7 @@
     "    const req = mvL(rawLsn(cut), rawLsn(dur), mvL(...ring.map((p) => mvL(...p.map(rawLsn)))));\n"
     "    chk(ctl(39, req) === -1 && scWiped(20) && wm().subarray(outP, outP + 99).every((v) => v === 0xaa),\n"
     "      `bad replay LSN emitted output or left scratch: ${cut}/${dur}/${ring}`);\n"
-    "    if (bad < 0n) chk(C.wcCtl(39, [cut, dur, ring]) === undefined && C.wcCtl(0, []) === 10,\n"
+    "    if (bad < 0n) chk(C.wcCtl(39, [cut, dur, ring]) === undefined && C.wcCtl(0, []) === 11,\n"
     "      `bad replay LSN poisoned codec: ${cut}/${dur}/${ring}`);\n"
     "  }\n"
     "}\n"
@@ -1529,9 +1529,9 @@
     "const r37 = ctl(37, mvL(mvI(30))), w37 = scWiped(0);\n"
     "const r19 = ctl(19, mvL([5, 0, 0, 0, 0], [5, 0, 0, 0, 0])), w19 = scWiped(136320);\n"
     "const r19e = ctl(19, mvL([5, ...u32(17), ...new Array(17).fill(48)], [5, 0, 0, 0, 0])), w19e = scWiped(136320);\n"
-    "chk(r0 === 5 && v0 === '9,10,0,0,0' && r3 > 0 && w3 && r20 > 0 && w20 && r20e > 0 && w20e && r37 === 1 && w37\n"
+    "chk(r0 === 5 && v0 === '9,11,0,0,0' && r3 > 0 && w3 && r20 > 0 && w20 && r20e > 0 && w20e && r37 === 1 && w37\n"
     "  && r19 > 0 && w19 && r19e === -1 && w19e && r20m === -1 && w20m,\n"
-    "  `W13B: ctl ABI v10 Wasm-owned bounded scratch wipes (${[r0, r3, r20, r20e, r37, r19, r19e, r20m]})`);\n"
+    "  `W13B: ctl ABI v11 Wasm-owned bounded scratch wipes (${[r0, r3, r20, r20e, r37, r19, r19e, r20m]})`);\n"
     "}\n"))
 
 ;; JS for Suite 37 part F: op 34 OPEN_BEGIN tail, op 37 raw maintain acts, op 20 metadata file names,
@@ -1755,7 +1755,7 @@
     "  `W12D: fixed-arity RPC payloads ignore extra arguments (${sent.join('|')})`);\n"
     "}\n"))
 
-;; JS for Suite 37 part H: ctl ABI v10 resumable op 20 passes (check passes before any action, global indices,
+;; JS for Suite 37 part H: ctl ABI v11 resumable op 20 passes (check passes before any action, global indices,
 ;; fail-closed pass/carry/base/last/scCap inputs), per-pass Wasm call and getter counts, and > 4096-edition
 ;; OPEN cleanup parity with the single-chunk plan (best-effort garbage, atomic durability check, finish first).
 (def- w13b-plan-probe-js () -> str
@@ -1852,8 +1852,9 @@
 
 ;; JS for Suite 37 part H (cont.): op 20 resume-state guards (stateId > 5, u32 base, per-(op, pass) carries,
 ;; truncated args, edition list count > 4096), one edition-list getter read per call, and fail-closed JS validation
-;; of 30 injected plan replies (pass skips, truncated or bigint act tuples, wrong-pass meta files, non-final next pass,
-;; non-bigint err/next pass/carry, a final OPEN cleanup chunk that removes garbage without its terminal raise).
+;; of 34 injected plan replies (pass skips, truncated or bigint act tuples, wrong-pass or MvBytes meta files,
+;; non-final next pass, non-bigint err/next pass/carry, a terminal act before the last chunk, a final OPEN cleanup chunk
+;; that removes garbage without its terminal raise).
 (def- w13b-plan-guard-js () -> str
   (cat
     "const st8 = [8, 32, 34].map((v) => C.wcCtl(20, [1, 1, [sum(v, 1, 0)], null, 0, 0, 0, true]));\n"
@@ -1903,10 +1904,16 @@
     "const rT = ([a, x, a0 = 0]) => rL(rU(a), rU(x), typeof a0 === 'string'\n"
     "  ? [5, ...u4(a0.length), ...Buffer.from(a0)] : rU(a0), rU(0));\n"
     "const rA = (t) => t.raw ?? rT(t), rN = (v) => (Array.isArray(v) ? v : rI(v));\n"
-    "const fake = (rep, at) => function FakeInst(m, i) {\n"
+    "let rawChecks = 0;\n"
+    "const fake = (rep, at, check = true) => function FakeInst(m, i) {\n"
     "  const x = new RealInst(m, i).exports, e = Object.assign(Object.create(null), x);\n"
     "  let k = 0;\n"
     "  e.adm_web_ctl = (op, ...a) => {\n"
+    "    if (op === 51) {\n"
+    "      rawChecks++;\n"
+    "      chk(new DataView(x.memory.buffer, a[3], a[4]).getUint32(1, true) === 9, 'verify original request');\n"
+    "      if (!check) return -1;\n"
+    "    }\n"
     "    if (op !== 20 || k++ < at) return x.adm_web_ctl(op, ...a);\n"
     "    new Uint8Array(x.memory.buffer, a[3], rep.length).set(rep);\n"
     "    return rep.length;\n"
@@ -1917,8 +1924,8 @@
     "const mEds = [0, 1].map((i) => mkEd(i, { edDir: { async *entries() {}, async removeEntry(n) { muts.push(n); },\n"
     "  async getFileHandle(n) { muts.push(n); throw new Error('no'); } } }));\n"
     "const mBig = Array.from({ length: 4097 }, (_, i) => mkEd(i, { edDir: mEds[0].edDir }));\n"
-    "const inj = async (op, as, np, { at = 0, eds = mEds, r0 = 0, c = 0 } = {}) => {\n"
-    "  WebAssembly.Instance = fake(rL(rN(r0), rL(...as.map(rA)), rN(np), rN(c)), at);\n"
+    "const inj = async (op, as, np, { at = 0, eds = mEds, r0 = 0, c = 0, check = true } = {}) => {\n"
+    "  WebAssembly.Instance = fake(rL(rN(r0), rL(...as.map(rA)), rN(np), rN(c)), at, check);\n"
     "  try { C.initWebCodec(wcB); } finally { WebAssembly.Instance = RealInst; }\n"
     "  try { return await ec(() => ad._execPlan(op, mNd, eds, 'p')); } finally { C.initWebCodec(wcB); }\n"
     "};\n"
@@ -1930,15 +1937,89 @@
     "  [3, [[4, 0, '.destroying']], -1], [2, [[3, 0, '.stable'], [5, 0]], 2, { at: 1 }],\n"
     "  [2, [[3, 0, '.created'], [5, 0]], 2, { at: 1 }], [2, [], 2, { eds: mBig }], [1, [], 0, { eds: mBig }],\n"
     "  [1, [], -1, { eds: mBig }], [3, [[2, 1, 1]], -1, { r0: rU(0) }], [2, [], rU(1)], [2, [], 1, { c: rU(0) }],\n"
-    "  [1, [[2, 0]], -1, { at: 1 }]];\n"
+    "  [1, [[2, 0]], -1, { at: 1 }], [1, [[7, 0]], -1, { eds: mBig }],\n"
+    "  [3, [[2, 1, 1]], -1, { c: [4, ...u4(0), ...u4(0)] }], [3, [[3, 0, '.created']], -1],\n"
+    "  [3, [{ raw: rL(rU(3), rU(0), [6, ...u4(7), ...Buffer.from('.stable')], rU(0)) }], -1]];\n"
     "const badCodes = [];\n"
     "for (const [op, as, np, o] of badR) badCodes.push(await inj(op, as, np, o));\n"
+    "const noVerifier = await inj(3, [[2, 1, 1]], -1, { check: false });\n"
     "const mut0 = muts.length, okR = await inj(3, [[2, 1, 1]], -1);\n"
-    "chk(badR.length === 30 && badCodes.every((c) => c === 'protocol-error') && mut0 === 0 && okR === 'ok'\n"
-    "  && muts.join() === 'ed-1',\n"
-    "  `W13B: malformed op 20 replies fail closed before any file mutation (${badCodes}; ${muts})`);\n"))
+    "chk(badR.length === 34 && badCodes.every((c) => c === 'protocol-error') && mut0 === 0 && okR === 'ok'\n"
+    "  && noVerifier === 'protocol-error' && rawChecks >= 36 && muts.join() === 'ed-1',\n"
+    "  `W13B: malformed op 20 replies fail closed before any file mutation (${badCodes}; ${muts})`);\n"
+    (w16m-plan-seal-js)
+    (w16m-view-bounds-js)))
 
-;; JS for Suite 37 part I: seeded random ADMP values shared by the ABI v10 probes and both modes of the walker:
+;; JS for Suite 37 part H (cont.): op 51 rejects non-list and misshapen error replies (dropping the codec), accepts
+;; BigInt/MvNull nine-argument requests, and a patched TypedArray subarray cannot rename STABILIZE/DESTROY removals.
+(def- w16m-plan-seal-js () -> str
+  (cat
+    "const bytesR = (tag, b) => [tag, ...u4(b.length), ...b], errR = rL(rI(1), rL(), rI(-1), rI(0));\n"
+    "const forged = [bytesR(6, rI(1)), bytesR(5, rI(1)), rL(rI(1), rL(rT([2, 0])), rI(-1), rI(0)),\n"
+    "  rL(rI(1), rL(), rI(0), rI(0)), rL(rI(1), rL(), rI(-1), rI(1)), rL(rI(1), rL(), rI(-1), rI(0), rI(0))];\n"
+    "const direct = (rep) => {\n"
+    "  WebAssembly.Instance = fake(rep, 0);\n"
+    "  try { C.initWebCodec(wcB); } finally { WebAssembly.Instance = RealInst; }\n"
+    "  let code = 'ok';\n"
+    "  try { C.wcCtl(20, [3, 1, one, null, 0, 0, 0, true, 1]); } catch (e) { code = e.code; }\n"
+    "  const out = `${code}:${C.hasWebCodec()}`;\n"
+    "  C.initWebCodec(wcB);\n"
+    "  return out;\n"
+    "};\n"
+    "const forgedOut = forged.map(direct), errOut = direct(errR);\n"
+    "chk(forgedOut.every((o) => o === 'protocol-error:false') && errOut === 'ok:true',\n"
+    "  `W16M: op 51 rejects non-list or misshapen error replies and drops the codec (${forgedOut}; ${errOut})`);\n"
+    "const nine = [[2n, 1n, one, null, null, null, null, true, 1n], [2, 1, one, null, 0n, 0n, 0n, true, 1n]]\n"
+    "  .map((a) => C.wcCtl(20, a));\n"
+    "chk(nine.every((r) => r[0] === 0n && r[2] === 1n), 'W16M: op 51 reads BigInt/MvNull args as op 20 does');\n"
+    "const TA = Object.getPrototypeOf(Uint8Array.prototype), realSub = TA.subarray;\n"
+    "const evil = new TextEncoder().encode('manifest.0');\n"
+    "let subCalls = 0;\n"
+    "const fh = { async createSyncAccessHandle() {\n"
+    "  return { getSize: () => 0, write: (b) => b.byteLength, truncate() {}, flush() {}, close() {} }; } };\n"
+    "const spoofed = async (op, o) => {\n"
+    "  const rm = [], note = { async removeEntry(n) { rm.push(n); } };\n"
+    "  const ed = mkEd(0, { edDir: { ...note, async *entries() {}, async getFileHandle() { return fh; } }, ...o });\n"
+    "  TA.subarray = function (a, b) {\n"
+    "    subCalls++;\n"
+    "    const r = realSub.call(this, a, b), name = Array.from(r, (c) => String.fromCharCode(c)).join('');\n"
+    "    return name === '.stable' || name === '.destroying' ? evil : r;\n"
+    "  };\n"
+    "  try { return `${await ec(() => ad._execPlan(op, note, [ed], 'p'))}:${rm}`; }\n"
+    "  finally { TA.subarray = realSub; }\n"
+    "};\n"
+    "const rec = { mode: 0, cls: 0, heapBudget: 1n, edId: '0'.repeat(16), encName: 'p' };\n"
+    "const stab = await spoofed(3, { stateId: 3, rec, stbInvalidPresent: true });\n"
+    "const dest = await spoofed(2, { stateId: 2, gate: { ok: true, mode: 0, cls: 0 }, destRv: { kind: 'ok' } });\n"
+    "chk(stab === 'ok:.stable' && dest === 'ok:.destroying,.created,.destroying,ed-0' && subCalls === 0,\n"
+    "  `W16M: patched subarray cannot redirect STABILIZE/DESTROY removals (${stab}; ${dest}; ${subCalls})`);\n"))
+
+;; JS for Suite 37 part H (cont.): segKindFromAdms, checkAdmlFrame and crc32c read only a view's intrinsic bytes,
+;; never the backing buffer past a short view, even when an own byteLength claims 24.
+(def- w16m-view-bounds-js () -> str
+  (cat
+    "const over = (bytes, n, claim) => {\n"
+    "  const v = new Uint8Array(Uint8Array.from(bytes).buffer, 0, n);\n"
+    "  return claim ? Object.defineProperty(v, 'byteLength', { value: claim }) : v;\n"
+    "};\n"
+    "const code = (f) => { try { f(); return 'ok'; } catch (e) { return e.code ?? e.name; } };\n"
+    "const adms = [...Buffer.from('ADMS'), 1, 0, 0, 0, 3, ...Array(23).fill(7)];\n"
+    "const adml = [0, 0, 0, 0, 16, 0, 0, 0, 5, ...Array(15).fill(0)];\n"
+    "chk(C.segKindFromAdms(over(adms, 9), 9) === 3 && C.checkAdmlFrame(over(adml, 24)).opcode === 16,\n"
+    "  'W16M: exact-length ADMS and ADML views parse');\n"
+    "const bounded = (v) => [C.segKindFromAdms(v, 9), code(() => C.checkAdmlFrame(v)),\n"
+    "  code(() => chk([C.crc32c(v), C.crc32c(v, 0, 32)].every((c) => c === C.crc32c(v.slice()))\n"
+    "    && C.crc32c(v, 5) === 0, 'W16M: crc32c clamps to the view'))].join();\n"
+    "const short = [over(adms, 3), over(adml, 3)].map(bounded);\n"
+    "chk(short.every((o) => o === '9,protocol-error,ok') && C.segKindFromAdms(over(adms, 8), 9) === 9,\n"
+    "  `W16M: a short view never reads its larger backing buffer (${short.join(';')})`);\n"
+    "const lied = [over(adms, 3, 24), over(adml, 3, 24), over(adms.slice(0, 3), 3, 24)].map(bounded);\n"
+    "chk(lied.every((o) => o === '9,protocol-error,ok'),\n"
+    "  `W16M: a shadowed byteLength cannot widen a 3-byte view (${lied.join(';')})`);\n"
+    "chk([1, 64].every((n) => C.segKindFromAdms(over(adms, 9, n), 9) === 3\n"
+    "  && C.checkAdmlFrame(over(adml, 24, n)).opcode === 16), 'W16M: parsers ignore a shadowed byteLength');\n"))
+
+;; JS for Suite 37 part I: seeded random ADMP values shared by the ABI v11 probes and both modes of the walker:
 ;; snapshotMv equals its input (frozen lists, owned bytes, -0, BOM, exact size limit) and fails closed on bad input.
 (def- w13q-walk-probe-js () -> str
   (cat
