@@ -123,7 +123,7 @@
               ((or (fx> (len key) (MAX-KEY-BYTES)) (fx>= (core/rawparams-raw-count raw) (MAX-FORM-FIELDS)))
                (bad 'param-limit "too many fields or key too long"))
               (t
-               (let* ((is-u (and (fx>= (len key) 2) (fx= (byte key 0) 117) (fx= (byte key 1) 45)))
+               (let* ((is-u (and (fx>= (len key) 2) (fx= (bytes-u16-at key 0) 11637)))
                       (k2 (if is-u (sub key 2 (len key)) key))
                       (already (has (core/rawparams-values raw) k2))
                       (old (if already (if (null sp) k2 (or (get sp k2) k2)) nil)))

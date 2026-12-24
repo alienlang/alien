@@ -55,10 +55,11 @@
       -> (Changeset a)
     (make-changeset model-tag op-kind expected-ver data errors (null errors)))
 
-  ;; Append one error (keeping insertion order) and mark the changeset invalid.
+  ;; Append one error (keeping insertion order) and mark the changeset invalid (zero append alloc on first error).
   (def (changeset-with-error a) ((cs (Changeset a)) (e FieldErr)) -> (Changeset a)
-    (make-changeset (changeset-model-tag cs) (changeset-op-kind cs) (changeset-expected-ver cs) (changeset-data cs)
-      (append (changeset-errors cs) (list e)) nil))
+    (let ((es (changeset-errors cs)))
+      (make-changeset (changeset-model-tag cs) (changeset-op-kind cs) (changeset-expected-ver cs) (changeset-data cs)
+        (if (null es) (list e) (append es (list e))) nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Strong parameters
