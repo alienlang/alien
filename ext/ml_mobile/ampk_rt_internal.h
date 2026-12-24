@@ -58,10 +58,6 @@ void ampk_xxh64_init(ampk_xxh64_state *s);
 void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len);
 uint64_t ampk_xxh64_final(const ampk_xxh64_state *s);
 static inline int ampk_set_err(ampk_err *e, int code, const char *msg) { if (e) { e->code = code; e->message = msg; } return code; }
-static inline int ampk_align_up_checked(uint64_t v, uint64_t a, uint64_t *out) {
-    if (v > AMPK_VALUE_LIMIT - a) return 0;
-    *out = (v + a - 1u) & ~(a - 1u); return *out < AMPK_VALUE_LIMIT;
-}
 static inline int ampk_add48(uint64_t a, uint64_t b, uint64_t *out) {
     if (a >= AMPK_VALUE_LIMIT || b >= AMPK_VALUE_LIMIT || a > AMPK_VALUE_LIMIT - 1u - b) return 0;
     *out = a + b; return 1;
