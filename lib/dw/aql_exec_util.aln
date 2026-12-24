@@ -357,11 +357,21 @@
     (let ((ei (i64-vec-make 0 0)) (eu (u8-vec-make 0 0)))
       (hset-build-run items lo hi ci ei eu 0 0 0 nil ei nil nil 0 0 ks us cnt cap)))
 
-  ;; @opt-hot Mark dense u8 bitset for unfiltered non-null ChunkI64 rows.
+  ;; @opt-hot Mark dense u8 bitset for unfiltered non-null ChunkI64 rows (4x unrolled fire-and-forget stores).
   (def- dense-dist-i64-all ((d i64-vec) (min0 i64) (i i64) (n i64) (bs !u8-vec)) -> !u8-vec
-    (if (fx>= i n) bs
-      (let ((sl (fx- (i64-vec-ref d i) min0)))
-        (dense-dist-i64-all d min0 (fx+ i 1) n (u8-vec-set bs sl 1)))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((s0 (fx- (i64-vec-ref d i) min0)) (s1 (fx- (i64-vec-ref d (fx+ i 1)) min0))
+              (s2 (fx- (i64-vec-ref d (fx+ i 2)) min0)) (s3 (fx- (i64-vec-ref d (fx+ i 3)) min0))
+              ((b1 !u8-vec) (u8-vec-set bs s0 1))
+              ((b2 !u8-vec) (u8-vec-set b1 s1 1))
+              ((b3 !u8-vec) (u8-vec-set b2 s2 1))
+              ((b4 !u8-vec) (u8-vec-set b3 s3 1)))
+         (dense-dist-i64-all d min0 (fx+ i 4) n b4)))
+      ((fx< i n)
+       (let ((sl (fx- (i64-vec-ref d i) min0)))
+         (dense-dist-i64-all d min0 (fx+ i 1) n (u8-vec-set bs sl 1))))
+      (t bs)))
 
   ;; @opt-hot Mark dense u8 bitset for selected non-null ChunkI64 rows.
   (def- dense-dist-i64-sel ((d i64-vec) (min0 i64) (idx i32-vec) (i i64) (n i64) (bs !u8-vec)) -> !u8-vec
