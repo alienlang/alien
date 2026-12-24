@@ -894,20 +894,15 @@
 
   ;; --- DP AllReduce, Global Grad-Norm Sync, AdamW, Shadow Sync & Aux-Free Bias ---
 
-  ;; Splits xs into chunks of at most k items for DIST_ALLREDUCE_MULTI.
-  (def- chunk-list ((xs (list i64)) (k i64) (cur (list i64)) (n i64) (acc (list (list i64))))
-    -> (list (list i64))
-    (cond
-      ((null xs) (reverse (if (null cur) acc (cons (reverse cur) acc))))
-      ((fx>= n k) (chunk-list xs k nil 0 (cons (reverse cur) acc)))
-      (t (chunk-list (cdr xs) k (cons (car xs) cur) (fx+ n 1) acc))))
-
-  ;; Runs DP AllReduce(SUM) on all replicated gradient tensors in chunks of 128.
-  (def- allreduce-rep-grads! ((sess rt/RtSession) (dist Ep8Dist) (chunks (list (list i64))) (seq i64))
+  ;; Stream replicated gradients in handle order, retaining at most one 128-handle RPC batch.
+  (def- allreduce-rep-grads! ((sess rt/RtSession) (dist Ep8Dist) (xs (list i64)) (seq i64) (cur (list i64)) (n i64))
     -> bool (!io !net !try)
-    (if (or (null chunks) (fx<= (ep8dist-world dist) 1)) t
-      (progn (must "dp ar rep" (d4/rt-dist-allreduce-multi sess (ep8dist-pg-id dist) seq "sum" (car chunks) nil))
-        (allreduce-rep-grads! sess dist (cdr chunks) (fx+ seq 1)))))
+    (cond
+      ((and (null xs) (null cur)) t)
+      ((or (null xs) (fx= n 128))
+       (must "dp ar rep" (d4/rt-dist-allreduce-multi sess (ep8dist-pg-id dist) seq "sum" (reverse cur) nil))
+       (allreduce-rep-grads! sess dist xs (fx+ seq 1) nil 0))
+      (t (allreduce-rep-grads! sess dist (cdr xs) seq (cons (car xs) cur) (fx+ n 1)))))
 
   ;; Syncs BF16 shadows from FP32 masters for one layer's attention LoRA, router, and sharded expert LoRA.
   (def- sync-layer-shadows! ((sess rt/RtSession) (ly Ep8Layer) (c q3/Q3Config) (tcfg Ep8TrainCfg))
@@ -958,6 +953,7 @@
       (must "upload i32 slice" (rt/rt-upload-i32 sess (copy-i32-slice src off v 0 n)))))
 
   ;; Tail-recursive i32-vec slice copy.
+  ;; @opt-hot
   (def- copy-i32-slice ((src i32-vec) (off i64) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) dst (copy-i32-slice src off (put dst i (i32-vec-ref src (fx+ off i))) (fx+ i 1) n)))
 
@@ -966,7 +962,7 @@
     (let* ((tcfg (ep8model-tcfg m)) (dist (ep8model-dist m)) (w (ep8dist-world dist))
            (ost (ep8model-ostate m)) (clip (ep8traincfg-max-grad-norm tcfg))
            (use-clip (f64> clip 0.0)) (tr-exp (ep8traincfg-train-experts tcfg)))
-      (allreduce-rep-grads! sess dist (chunk-list (ep8model-rep-grads m) 128 nil 0 nil) seq-base)
+      (if (fx> w 1) (allreduce-rep-grads! sess dist (ep8model-rep-grads m) seq-base nil 0) t)
       (must "set lr" (opt/optim-state-set! sess ost "lr" lr))
       (if use-clip
         (if (and tr-exp (fx> w 1))
@@ -1086,24 +1082,28 @@
     -> Ep8Trainer (!io !fs !fs-ro !net !try) (ep8-set-batch-masked! sess tr tokens targets))
 
   ;; Computes exact weighted CE loss across chunks on this rank (already scaled by valid_c / total_valid_global).
-  (def- sum-chunk-losses ((lv f32-vec) (vcs (list i64)) (tot-vg i64) (i i64) (n i64) (acc f64)) -> f64
+  ;; @opt-hot
+  (def- sum-chunk-losses ((lv f32-vec) (vcs (list i64)) (tot-vg f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc
       (let* ((vc (if (null vcs) 1 (car vcs)))
-             (w (f64/ (f64 vc) (f64 tot-vg))))
+             (w (f64/ (f64 vc) tot-vg)))
         (sum-chunk-losses lv (if (null vcs) nil (cdr vcs)) tot-vg (fx+ i 1) n
                           (f64+ acc (f64* w (f32-vec-ref lv i)))))))
 
   ;; Sums an f32-vec of length n.
+  ;; @opt-hot
   (def- sum-f32-vec ((v f32-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc (sum-f32-vec v (fx+ i 1) n (f64+ acc (f32-vec-ref v i)))))
 
   ;; Computes average max/mean expert load imbalance ratio across all layers from gcnt-all [nl * E].
+  ;; @opt-hot
   (def- avg-load-imbalance ((cv i32-vec) (l i64) (nl i64) (ne i64) (acc f64)) -> f64
     (if (fx>= l nl) (if (fx> nl 0) (f64/ acc (f64 nl)) 1.0)
       (let ((ratio (layer-load-ratio cv (fx* l ne) 0 ne 0 0)))
         (avg-load-imbalance cv (fx+ l 1) nl ne (f64+ acc ratio)))))
 
   ;; Computes max/mean load ratio for one layer's E expert counts.
+  ;; @opt-hot
   (def- layer-load-ratio ((cv i32-vec) (off i64) (i i64) (ne i64) (mx i64) (tot i64)) -> f64
     (if (fx>= i ne) (if (fx<= tot 0) 1.0 (f64/ (f64 mx) (f64/ (f64 tot) (f64 ne))))
       (let ((c (i32-vec-ref cv (fx+ off i))))
@@ -1115,7 +1115,7 @@
     (let* ((m (ep8trainer-model tr)) (c (ep8model-cfg m)) (dist (ep8model-dist m))
            (buf (ep8trainer-buf tr)) (nl (q3/q3config-n-layers c)) (ne (q3/q3config-n-experts c))
            (lv (must "dl loss" (rt/rt-download-f32 sess (get buf "loss"))))
-           (ce-loc (sum-chunk-losses lv (ep8trainer-valid-counts tr) (ep8trainer-total-valid-global tr)
+           (ce-loc (sum-chunk-losses lv (ep8trainer-valid-counts tr) (f64 (ep8trainer-total-valid-global tr))
                                      0 (ep8trainer-n-chunks tr) 0.0))
            (ce (if (fx> (ep8dist-world dist) 1)
                  (let* ((lh (fill! sess "f32" 1 ce-loc))

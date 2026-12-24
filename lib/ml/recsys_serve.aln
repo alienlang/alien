@@ -474,10 +474,14 @@
                            (core/rawcoalescedbatch-split-lengths raw))))
 
   ;; Shifts each offset in offs by base and prepends onto acc.
-  (def- append-shifted-offs ((offs (list i64)) (base i64) (acc (list i64))) -> (list i64)
-    (if (null offs) acc (append-shifted-offs (cdr offs) base (cons (fx+ base (car offs)) acc))))
+  ;; @opt-hot
+  (def- append-shifted-offs ((offs (list i64)) (base i64) (pad i64) (acc (list i64))) -> (list i64)
+    (cond ((pairp (cdr offs)) (append-shifted-offs (cdr offs) base pad (cons (fx+ base (cadr offs)) acc)))
+          ((fx> pad 0) (append-shifted-offs offs base (fx- pad 1) (cons (fx+ base (car offs)) acc)))
+          (t acc)))
 
   ;; Packs all T CsrBags (padded from actual-b to bucket-b) into flat TBE (indices . bag-offsets).
+  ;; @opt-hot
   (def- tbe-csr-bags-loop ((bags (list rec/CsrBag)) (actual-b i64) (bucket-b i64)
                            (cur-off i64) (idx-rev (list i64)) (off-rev (list i64))) -> (pair (list i64) (list i64))
     (if (null bags)
@@ -487,8 +491,8 @@
       (let* ((bag (car bags))
              (vals (ten/tensor-to-list (rec/csrbag-values bag)))
              (raw-offs (ten/tensor-to-list (rec/csrbag-offsets bag)))
-             (pad-offs (core/pad-csr-offsets raw-offs actual-b bucket-b))
-             (off-rev1 (append-shifted-offs (cdr pad-offs) cur-off off-rev))
+             (offs (core/pad-csr-offsets raw-offs actual-b actual-b))
+             (off-rev1 (append-shifted-offs offs cur-off (if (fx> bucket-b actual-b) (fx- bucket-b actual-b) 0) off-rev))
              (next-off (fx+ cur-off (len vals))))
         (tbe-csr-bags-loop (cdr bags) actual-b bucket-b next-off
                            (_cu/rev-onto vals idx-rev) off-rev1))))

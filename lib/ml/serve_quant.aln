@@ -93,12 +93,9 @@
     (string-join (join-ints-loop xs nil) " "))
 
   ;; Collects decimal renderings of xs.
+  ;; @opt-hot
   (def- join-ints-loop ((xs (list i64)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (join-ints-loop (cdr xs) (cons (str (car xs)) acc))))
-
-  ;; Computes the product of a shape list.
-  (def- shape-numel ((sh (list i64)) (acc i64)) -> i64
-    (if (null sh) acc (shape-numel (cdr sh) (* acc (car sh)))))
 
   ;; Collects handles from (handle . numel) pieces, newest first.
   (def- piece-handles ((stack (list any)) (acc (list i64))) -> (list i64)
@@ -117,6 +114,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Scans s[i..n) for a NUL byte.
+  ;; @opt-hot
   (def- path-has-nul-p ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
@@ -222,6 +220,7 @@
         (t (cons 'ok -1)))))
 
   ;; Extracts active_bytes=<N> from INFO tokens, or -1.
+  ;; @opt-hot
   (def- info-active-bytes-loop ((toks (list str))) -> i64
     (cond
       ((null toks) -1)
@@ -453,6 +452,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Sums table sizes.
+  ;; @opt-hot
   (def- sum-list ((xs (list i64)) (acc i64)) -> i64
     (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs)))))
 
@@ -629,10 +629,9 @@
   ;; Looks up or compiles the plan for key; returns (ok . (plan-id . (fresh-p . mdl'))).
   (def- (get-or-compile-plan-key! !e) ((link (RtLink !e)) (mdl ServeModel) (b-bkt i64) (l-bkt i64))
     -> (pair sym any) !e
-    (let ((pc (servemodel-plan-cache mdl))
-          (key (plan-key b-bkt l-bkt)))
-      (if (has pc key)
-        (cons 'ok (cons (get pc key) (cons nil mdl)))
+    (let* ((pc (servemodel-plan-cache mdl)) (key (plan-key b-bkt l-bkt)) (cached (map-get-or pc key nil)))
+      (if (not (null cached))
+        (cons 'ok (cons cached (cons nil mdl)))
         (let* ((spec (model-plan-spec mdl b-bkt l-bkt))
                (ops (nth 2 spec))
                (joined (string-join (cons (cat "INPUTS " (str (nth 0 spec)))
@@ -659,10 +658,10 @@
           err
           (cons 'err (cat "rts-link: cannot reclaim failed first-use plan"))))))
 
-  ;; Runs a plan donating the request handles, downloads n-out f32 values and frees the output.
-  ;; Returns (ok . flat-values) or (err . msg); request handles are always released.
+  ;; Donate the request handles, validate the entire padded output, but unpack only real rows.
+  ;; Both the download and the handle release precede validation, even for short buffers.
   (def- (run-plan-download! !e) ((link (RtLink !e)) (plan-id i64) (ins (list i64)) (donate (list i64))
-                                 (n-out i64)) -> (pair sym any) !e
+                                 (n-out i64) (real i64)) -> (pair sym any) !e
     (let ((rx (lrpc-i64 link (cat "PLAN_RUN " (str plan-id) " " (str (len ins)) " " (join-ints ins)
                                   " " (str (len donate)) (if (null donate) "" (cat " " (join-ints donate))))
                         "plan-run" 0)))
@@ -674,11 +673,13 @@
             ((eq (car rd) 'err) rd)
             ((fx< (len (cdr rd)) (fx* n-out 4))
              (cons 'err "rts-link: output buffer shorter than batch size"))
-            (t (cons 'ok (rs/unpack-f32-prefix (cdr rd) n-out))))))))
+            (t (let ((n (cond ((or (fx< n-out 0) (fx> n-out (fx/ (len (cdr rd)) 4))) n-out)
+                              ((fx< real 0) 0) ((fx> real n-out) n-out) (t real))))
+                 (cons 'ok (rs/unpack-f32-prefix (cdr rd) n)))))))))
 
   ;; Runs a compiled plan with a first-use rollback, returning (ok . (flat . mdl')).
   (def- (exec-plan! !e) ((link (RtLink !e)) (mdl ServeModel) (b-bkt i64) (l-bkt i64)
-                         (req-hs (list i64)) (n-out i64)) -> (pair sym any) !e
+                         (req-hs (list i64)) (n-out i64) (real i64)) -> (pair sym any) !e
     (let ((rp (get-or-compile-plan-key! link mdl b-bkt l-bkt)))
       (if (eq (car rp) 'err)
         (progn (lfree-all link req-hs) rp)
@@ -686,7 +687,7 @@
                (fresh (car (cdr (cdr rp))))
                (mdl2 (cdr (cdr (cdr rp))))
                (ins (append req-hs (servemodel-resident-hs mdl2)))
-               (rx (run-plan-download! link id ins req-hs n-out)))
+               (rx (run-plan-download! link id ins req-hs n-out real)))
           (if (eq (car rx) 'err)
             (rollback-plan! link fresh id mdl (plan-key b-bkt l-bkt) rx)
             (cons 'ok (cons (cdr rx) mdl2)))))))
@@ -707,10 +708,6 @@
         (if (eq (car r) 'err)
           (progn (lfree-all link acc) r)
           (upload-ints-loop! link (cdr ints) (cons (cdr r) acc))))))
-
-  ;; Converts an f32-vec prefix to a list of f64 values.
-  (def- f32v-to-list ((fv f32-vec) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0) acc (f32v-to-list fv (fx- i 1) (cons (f32-vec-ref fv i) acc))))
 
   ;; Evaluates one legacy per-table embedding bag on the daemon (padded CSR, empty-value sentinel).
   (def- (eval-legacy-table! !e) ((link (RtLink !e)) (table i64) (vocab i64) (bag (pair (list i64) (list i64))) (d i64) (mode i64)
@@ -765,7 +762,7 @@
                        (fresh (car (cdr (cdr rp))))
                        (mdl2 (cdr (cdr (cdr rp))))
                        (ins (append temps (cons (servemodel-triu-h mdl2) (servemodel-dense-hs mdl2))))
-                       (rx (run-plan-download! link id ins temps b)))
+                       (rx (run-plan-download! link id ins temps b b)))
                   (if (eq (car rx) 'err)
                     (rollback-plan! link fresh id mdl (plan-key bucket 0) rx)
                     (cons 'ok (cons (cdr rx) mdl2)))))))))))
@@ -790,15 +787,11 @@
               (if (eq (car ro) 'err)
                 (progn (lfree link (cdr rd)) (lfree link (cdr ri)) ro)
                 (let* ((nt (rs/serveschema-num-tasks schema))
-                       (rx (exec-plan! link mdl bucket 0 (list (cdr rd) (cdr ri) (cdr ro)) (fx* bucket nt))))
+                       (rx (exec-plan! link mdl bucket 0 (list (cdr rd) (cdr ri) (cdr ro)) (fx* bucket nt) (fx* b nt))))
                   (if (eq (car rx) 'err)
                     rx
-                    (cons 'ok (list (take-f64 (car (cdr rx)) (fx* b nt) nil) (cdr (cdr rx))
+                    (cons 'ok (list (car (cdr rx)) (cdr (cdr rx))
                                     (rs/tbepackedbatch-split-lengths pk) b)))))))))))
-
-  ;; Takes the first n values.
-  (def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
-    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-f64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
   ;; Executes an HSTU batch: packs padded jagged histories and candidates, then one (b, l)-bucketed PLAN_RUN.
   (def- (eval-hstu-batch! !e) ((link (RtLink !e)) (mdl ServeModel) (items (list rs/PredictItem)) (max-batch i64))
@@ -810,12 +803,7 @@
            (l-bkt (nth 7 pk))
            (dense (rs/hstu-dense-rows items b-bkt (rs/serveschema-num-dense schema)))
            (ru (upload-req-inputs! link dense (list (nth 0 pk) (nth 1 pk) (nth 2 pk) (nth 3 pk) (nth 4 pk) (nth 5 pk)))))
-      (if (eq (car ru) 'err)
-        ru
-        (let ((rx (exec-plan! link mdl b-bkt l-bkt (cdr ru) b-bkt)))
-          (if (eq (car rx) 'err)
-            rx
-            (cons 'ok (cons (take-f64 (car (cdr rx)) b nil) (cdr (cdr rx)))))))))
+      (if (eq (car ru) 'err) ru (exec-plan! link mdl b-bkt l-bkt (cdr ru) b-bkt b))))
 
   ;; Collects all items of requests in order with per-request item counts.
   (def- collect-items ((reqs (list rs/PredictRequest)) (items (list rs/PredictItem)) (splits (list i64)))

@@ -84,7 +84,9 @@
   ;; Explicit I/O callbacks do not escape into engine state. This keeps the same executor usable
   ;; from ACR HTTP builds, which cannot import the stock runtime's checkpoint mapping primitives.
   (type ReserveInput (fn (str str str) (pair sym any) (!io !fs !net !try)))
+  ;; Updates reserved plan inputs in place.
   (type WriteInput (fn ((list i64) str str str) (pair sym any) (!io !fs !net !try)))
+  ;; Reads selected output rows from a completed plan.
   (type ReadOutput (fn (i64 i64 (list i64)) (pair sym any) (!io !fs !fs-ro !net !try)))
 
   ;; Built-in session writer, bound at the call site (no effectful closure escapes a function result).
@@ -140,26 +142,6 @@
       ((or (equal s "sp24") (equal s "wanda24")) 'sp24)
       ((or (equal s "fp8_w8a8") (equal s "mixed")) 'fp8_w8a8)
       (t nil)))
-
-  ;; Appends n zero bytes from a shared zero block (slices, never per-byte pushes).
-  (def- sb-zeros ((sb !strbuf) (zeros str) (n i64)) -> !strbuf
-    (if (fx<= n 0)
-      sb
-      (let* ((k (if (fx> n (len zeros)) (len zeros) n))
-             ((s1 !strbuf) (strbuf-push-slice! sb zeros 0 k)))
-        (sb-zeros s1 zeros (fx- n k)))))
-
-  ;; Appends the 8-byte little-endian value v n times.
-  (def- sb-repeat-u64 ((sb !strbuf) (v i64) (n i64)) -> !strbuf
-    (sb-repeat-str sb (bytes-u64 v) n))
-
-  ;; Appends chunk n times.
-  (def- sb-repeat-str ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
-    (if (fx<= n 0) sb (let (((s1 !strbuf) (strbuf-push-str! sb chunk))) (sb-repeat-str s1 chunk (fx- n 1)))))
-
-  ;; Appends an i64 id list as little-endian u64 words.
-  (def- sb-push-ids ((sb !strbuf) (ids (list i64))) -> !strbuf
-    (if (null ids) sb (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 (car ids))))) (sb-push-ids s1 (cdr ids)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Request packing (pure, ml.serve_gpu_pack)
@@ -249,24 +231,25 @@
 
   ;; Converts raw little-endian f32 bytes to bf16 bytes with round-to-nearest-even (quiet NaN preserved).
   (def f32-raw-to-bf16 ((raw str)) -> str
-    (let (((s0 !strbuf) (strbuf-new (fx/ (len raw) 2))))
-      (strbuf-to-str (bf16-loop raw 0 (fx/ (len raw) 4) s0))))
+    (let (((s0 !strbuf) (strbuf-new (fxshr (len raw) 1))))
+      (strbuf-to-str (bf16-loop raw 0 s0))))
 
-  ;; Tail loop of f32-raw-to-bf16.
-  (def- bf16-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let* ((u (bytes-u32-at raw (fx* i 4)))
-             (h (if (fx> (fxand u 2147483647) 2139095040)
-                  (fxor (fxand (fxshr u 16) 32768) 32704)
-                  (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535)))
-             ((s1 !strbuf) (strbuf-push-byte! sb (fxand h 255)))
-             ((s2 !strbuf) (strbuf-push-byte! s1 (fxshr h 8))))
-        (bf16-loop raw (fx+ i 1) n s2))))
+  ;; Preserve the sign of a quieted NaN; on ties the low retained bit selects the increment.
+  (def- bf16-word ((u i64)) -> i64
+    (let ((hi (fxshr u 16)))
+      (if (fx> (fxand u 2147483647) 2139095040) (fxor (fxand hi 32768) 32704)
+        (fxshr (fx+ u (fx+ 32767 (fxand hi 1))) 16))))
+
+  ;; Walk byte offsets directly, ignoring an incomplete trailing word.
+  ;; @opt-hot
+  (def- bf16-loop ((raw str) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx> i (fx- (len raw) 4)) sb
+      (let ((h (bf16-word (bytes-u32-at raw i))))
+        (bf16-loop raw (fx+ i 4) (strbuf-push-byte! (strbuf-push-byte! sb (fxand h 255)) (fxshr h 8))))))
 
   ;; Parses "captures=C" and "replays=R" out of a PLAN_INFO payload into (captures . replays).
   (def parse-plan-info ((payload str)) -> (pair i64 i64)
-    (cons (pk/kv-int (strx/split-ws payload) "captures=") (pk/kv-int (strx/split-ws payload) "replays=")))
+    (let ((parts (strx/split-ws payload))) (cons (pk/kv-int parts "captures=") (pk/kv-int parts "replays="))))
 
   ;; ---------------------------------------------------------------------------
   ;; ACR-safe daemon transport (SHM ring, AF_UNIX fallback, blob uploads; no mmap)
@@ -511,19 +494,19 @@
   ;; started daemon has a known pid and stops can be bounded; returns its path.
   (def sg-write-launcher! ((dir str) (rt-bin str) (env (list str))) -> str (!io !fs !fs-ro !exec !try)
     (let* ((p (sh/path-join dir (cat "sg_rt_" (str (fxand (sys-time-ns) 16777215)) ".sh")))
-           (_w (write-file p (cat "#!/bin/sh\necho $$ > '" p ".pid' || exit 97\nexport ALIEN_ML_PLAN_CGRAPH=1\n" (env-lines env)
+           (_w (write-file p (cat "#!/bin/sh\necho $$ > '" p ".pid' || exit 97\nexport ALIEN_ML_PLAN_CGRAPH=1\n" (strbuf-to-str (env-lines env (strbuf-new 256)))
                                   "exec '" rt-bin "' \"$@\"\n")))
            (_c (sh/exec-cmd (list "chmod" "+x" p) "")))
       p))
 
   ;; Renders "export K='V'" lines (values may not contain quotes or newlines; such pairs are dropped).
-  (def- env-lines ((env (list str))) -> str
-    (cond
-      ((null env) "")
-      ((or (strx/contains (car env) "'") (strx/contains (car env) "\n") (fx< (strx/index-of (car env) "=") 1))
-       (env-lines (cdr env)))
-      (t (let ((i (strx/index-of (car env) "=")))
-           (cat "export " (sub (car env) 0 i) "='" (sub (car env) (fx+ i 1) (len (car env))) "'\n" (env-lines (cdr env)))))))
+  ;; @opt-hot
+  (def- env-lines ((env (list str)) (sb !strbuf)) -> !strbuf
+    (if (null env) sb
+      (let* ((kv (car env)) (i (string-find kv "=" 0)))
+        (env-lines (cdr env)
+          (if (or (fx< i 1) (fx>= (string-find kv "'" 0) 0) (fx>= (string-find kv "\n" 0) 0)) sb
+            (strbuf-push-str! (strbuf-push-slice! (strbuf-push-str! (strbuf-push-slice! (strbuf-push-str! sb "export ") kv 0 i) "='") kv (fx+ i 1) (len kv)) "'\n"))))))
 
   ;; Starts alien-ml-rt for backend through a CUDA Graph launcher in dir; returns (ok . SgSess) or (err . msg).
   ;; The SHM ring is negotiated unless ALIEN_ML_SHM=0 is set here or passed in env (AF_UNIX fallback).
@@ -1326,7 +1309,7 @@
 
   ;; Warms every bucket: two all-padding runs (capture, then replay) so serving never captures.
   (def sg-warm! ((eng GpuEngine)) -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (let ((s (gpuengine-sess eng))) (warm-loop eng 0 nil legacy-reserve (sess-writer s) (sess-reader s))))
+    (let ((s (gpuengine-sess eng))) (warm-buckets eng nil legacy-reserve (sess-writer s) (sess-reader s))))
 
   ;; Resident warmup over the engine's own session: per-bucket input slots overwritten in place by one fused
   ;; update+PLAN_RUN ring frame and small outputs read inline. Needs no ml.runtime (ACR HTTP builds).
@@ -1340,7 +1323,7 @@
     -> (pair sym any) (!io !fs !fs-ro !net !try)
     (if (or (fx> (map-len (gpuengine-slots eng)) 0) (fx> (gpuengine-last-out eng) 0))
       (cons 'err "resident warmup requires a fresh engine")
-      (public-err (warm-loop eng 0 t reserve write read))))
+      (public-err (warm-buckets eng t reserve write read))))
 
   ;; Releases only execution resources, leaving the loaded model and session available for another engine.
   (def serve-gpu-close! ((eng GpuEngine)) -> bool (!io !fs !fs-ro !net !try)
@@ -1359,21 +1342,28 @@
         (if (eq (car r) 'err) r
           (cons 'ok (gpuengine-with-slots eng (put (gpuengine-slots eng) pid (cdr r))))))))
 
-  ;; All-padding inputs of bucket bi: (dense-or-token-csr . csr-or-offsets), the second "" for dense rankers.
-  (def- warm-inputs ((eng GpuEngine) (bi i64)) -> (pair str str)
-    (let* ((m (gpuengine-model eng)) (bkt (pk/nth-i64 (gpumodel-buckets m) bi)) (z (gpuengine-zeros eng)))
+  ;; Traverse bucket, plan and capacity lists together; absent entries still default to zero.
+  (def- warm-buckets ((eng GpuEngine) (resident bool) (reserve ReserveInput) (w WriteInput) (r ReadOutput))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((m (gpuengine-model eng)))
+      (warm-loop eng (gpumodel-buckets m) (gpumodel-plans m) (gpumodel-caps m) resident reserve w r)))
+
+  ;; All-padding inputs: (dense-or-token-csr . csr-or-offsets), the second "" for dense rankers.
+  (def- warm-inputs ((eng GpuEngine) (bkt i64) (cap i64)) -> (pair str str)
+    (let ((m (gpuengine-model eng)) (z (gpuengine-zeros eng)))
       (if (eq (gpumodel-model-type m) 'hstu_jagged) (pk/pack-hstu nil bkt (gpumodel-seq-len m) z)
         (cons (pk/pack-dense nil (rs/serveschema-num-dense (gpumodel-schema m)) bkt z)
               (if (dense-model? (gpumodel-model-type m)) ""
-                (pk/pack-csr nil (model-nt m) bkt (pk/nth-i64 (gpumodel-caps m) bi) z))))))
+                (pk/pack-csr nil (model-nt m) bkt cap z))))))
 
   ;; Tail loop of sg-warm!, rolling back allocated execution resources on a failed bucket (a lost run's
   ;; previous output is already gone, so the rollback frees only what is still owned).
-  (def- warm-loop ((eng GpuEngine) (bi i64) (resident bool) (reserve ReserveInput) (w WriteInput) (r ReadOutput)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+  (def- warm-loop ((eng GpuEngine) (bs (list i64)) (ps (list i64)) (cs (list i64)) (resident bool)
+                   (reserve ReserveInput) (w WriteInput) (r ReadOutput)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((m (gpuengine-model eng)))
-      (if (fx>= bi (len (gpumodel-buckets m)))
+      (if (null bs)
         (cons 'ok (gpuengine-with-hits eng (pk/zeros-list (len (gpumodel-buckets m)))))
-        (let* ((pid (pk/nth-i64 (gpumodel-plans m) bi)) (ab (warm-inputs eng bi)) (a (car ab)) (b (cdr ab))
+        (let* ((pid (if (pairp ps) (car ps) 0)) (ab (warm-inputs eng (car bs) (if (pairp cs) (car cs) 0))) (a (car ab)) (b (cdr ab))
                (dt (if (eq (gpumodel-model-type m) 'hstu_jagged) "i64" "f32"))
                (rs (if resident (warm-inputs! eng pid a b dt reserve) (cons 'ok eng)))
                (e0 (if (eq (car rs) 'ok) (cdr rs) eng))
@@ -1383,7 +1373,7 @@
           (if (eq (car r2) 'ok)
             (let ((r3 (if (and resident (equal (sgsess-backend (gpuengine-sess e1)) "cuda")) (bind-warm! (gpuengine-with-last-out e1 (cdr (cdr r2))) pid a b dt w r (bind-runs))
                         (cons 'ok (gpuengine-with-last-out e1 (cdr (cdr r2)))))))
-              (if (eq (car r3) 'ok) (warm-loop (cdr r3) (fx+ bi 1) resident reserve w r) r3))
+              (if (eq (car r3) 'ok) (warm-loop (cdr r3) (cdr bs) (if (null ps) nil (cdr ps)) (if (null cs) nil (cdr cs)) resident reserve w r) r3))
             (progn (serve-gpu-close! (if (eq (car r2) 'lost) (gpuengine-with-last-out e1 0) e1)) r2))))))
 
   ;; Replays that let the daemon's input-binding policy (RT_PLAN_BIND_STREAK = 16 stable-address runs, then one
@@ -1714,8 +1704,11 @@
       (:body str)
       (:headers :opt (? (map str any)))
       &open))
+  ;; HTTP response returned by the daemon router.
   (type HttpResp (record (:status i64) (:headers (map str str)) (:body str)))
+  ;; Response subset consumed by the load generator.
   (type HttpClientResp (record (:status i64) (:body str) &open))
+  ;; Limits passed to the HTTP acceptors.
   (type ServeOpts (record (:acceptors i64) (:max-body-bytes i64)))
 
   ;; Entry point: `serve ...` runs the HTTP server, `load ...` runs the HTTP load generator. Returns the exit code.

@@ -395,6 +395,7 @@
     (if (null xs) acc (rev-prepend-items (cdr xs) (cons (car xs) acc))))
 
   ;; Writes one item's dense features into affine !f32-vec starting at base offset.
+  ;; @opt-hot
   (def- write-dense-row ((vals (list f64)) (out !f32-vec) (idx i64)) -> !f32-vec
     (if (null vals)
       out
@@ -497,6 +498,7 @@
         p2)))
 
   ;; Copies [i, n) from src f32-vec into affine !f32-vec dst.
+  ;; @opt-hot
   (def- copy-f32-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
     (if (fx>= i n)
       dst
@@ -531,10 +533,8 @@
        (error "pad-csr-offsets: offsets must have length b + 1"))
       ((fx<= bucket-b b) offs)
       (t
-       (let* ((last-off (last-i64 offs))
-              (pad-cnt (fx- bucket-b b))
-              (rev-offs (reverse offs)))
-         (reverse (repeat-i64 last-off pad-cnt rev-offs))))))
+       (let ((rev-offs (reverse offs)))
+         (reverse (repeat-i64 (car rev-offs) (fx- bucket-b b) rev-offs))))))
 
   ;; Slices flat [B] (or padded [B_bucket]) logits back into K per-request output lists of lengths n_1..n_K.
   (def split-predict-outputs ((flat-logits (list f64)) (split-lengths (list i64))) -> (list (list f64))
@@ -792,6 +792,7 @@
         (sb-push-feature-offs (strbuf-push-u64! sb nxt) sp-v tidx (fx+ i 1) b nxt))))
 
   ;; Appends the concatenated bag IDs of feature tidx across items [i, b).
+  ;; @opt-hot
   (def- sb-push-feature-vals ((sb !strbuf) (sp-v (vec any)) (tidx i64) (i i64) (b i64)) -> !strbuf
     (if (fx>= i b) sb
       (sb-push-feature-vals (sb-push-i64-list sb (at (at sp-v i) tidx)) sp-v tidx (fx+ i 1) b)))
@@ -943,6 +944,7 @@
       (unpack-f32-loop raw (fx- n 1) nil)))
 
   ;; Copies at most k sparse bags from xs into affine vector v, leaving missing tail entries nil.
+  ;; @opt-hot
   (def- fill-sparse-prefix! ((xs (list (list i64))) (v !vec) (i i64) (k i64)) -> (vec any)
     (if (or (fx>= i k) (null xs)) v
       (fill-sparse-prefix! (cdr xs) (put v i (car xs)) (fx+ i 1) k)))
@@ -972,9 +974,9 @@
                         ((f1 !i64-vec) (wire-feature-pos r b 0 ns pos0 (i64-vec-make ns 0)))
                         (nnz (fx/ (fx- (fx- (len r) pos0) (fx* (fx* ns (fx+ b 1)) 8)) 8)))
                    (tbe-sources (cdr reqs) nd ns (cons (vec 'w r b f1 nnz) acc) (cons b splits))))))
-          (let* ((items (predictrequest-items r)) (_ok (validate-coalesce-items items nd ns)))
-            (tbe-sources (cdr reqs) nd ns (cons (vec 'p items (len items) (items-sparse-vecs items ns nil) (items-nnz items 0)) acc)
-                         (cons (len items) splits)))))))
+          (let* ((items (predictrequest-items r)) (_ok (validate-coalesce-items items nd ns)) (b (len items)))
+            (tbe-sources (cdr reqs) nd ns (cons (vec 'p items b (items-sparse-vecs items ns nil) (items-nnz items 0)) acc)
+                         (cons b splits)))))))
 
   ;; Appends every source's dense rows: wire bodies copy their validated f32 block verbatim, parsed items are
   ;; rounded to binary32 through an affine f32-vec exactly as coalesce-predict-requests does.
@@ -1673,10 +1675,7 @@
   (def pack-hstu-batch ((items (list PredictItem)) (max-batch i64) (max-seq-len i64)) -> (list any)
     (let* ((b (len items))
            (b-bkt (bucket-batch-size b max-batch))
-           (l-real (hstu-hist-len items 0))
-           (l-min (fx+ l-real (fx- b-bkt b)))
-           (l-bkt (hstu-pow2 l-min 1))
-           (packed (hstu-pack-loop items 0 nil nil nil nil nil 0))
+           (packed (hstu-pack-loop items 0 nil nil nil nil))
            (hist (nth 0 packed))
            (seq-offs (nth 1 packed))
            (last-ids (nth 2 packed))
@@ -1686,13 +1685,13 @@
            (pad (hstu-pad-loop pad-n cur hist seq-offs last-ids cands))
            (hist2 (nth 0 pad))
            (cur2 (nth 1 pad))
-           (tail-n (fx- l-bkt cur2))
-           (hist3 (rev-prepend-i64 (repeat-i64 0 tail-n nil) hist2))
+           (l-bkt (next-pow2 cur2))
+           (hist3 (repeat-i64 0 (fx- l-bkt cur2) hist2))
            (n-tail (hstu-tail-seqs l-bkt max-seq-len))
            (seq-final (cons l-bkt (hstu-tail-starts 0 n-tail cur2 (if (fx< max-seq-len 1) 1 max-seq-len) l-bkt
                                                     (nth 2 pad)))))
-      (list (reverse hist3) (iota-i64 0 l-bkt nil) (reverse seq-final) (reverse (nth 3 pad))
-            (reverse (nth 4 pad)) (iota-i64 0 b-bkt nil) b-bkt l-bkt)))
+      (list (reverse hist3) (iota-i64 l-bkt nil) (reverse seq-final) (reverse (nth 3 pad))
+            (reverse (nth 4 pad)) (iota-i64 b-bkt nil) b-bkt l-bkt)))
 
   ;; Pushes the start offsets of the n trailing padding sequences (chunks of at most max-s tokens from cur up
   ;; to l-bkt, then empty sequences at l-bkt) onto the reversed sequence-offset list.
@@ -1702,31 +1701,22 @@
       (let ((s (fx+ cur (fx* j max-s))))
         (hstu-tail-starts (fx+ j 1) n cur max-s l-bkt (cons (if (fx> s l-bkt) l-bkt s) acc)))))
 
-  ;; Sums history lengths across items.
-  (def- hstu-hist-len ((items (list PredictItem)) (acc i64)) -> i64
-    (if (null items) acc (hstu-hist-len (cdr items) (fx+ acc (len (car (predictitem-sparse (car items))))))))
-
-  ;; Returns the smallest power of two >= n (n >= 1) without overflowing 61-bit fixnums.
-  (def- hstu-pow2 ((n i64) (cur i64)) -> i64
-    (cond
-      ((fx>= cur n) cur)
-      ((fx>= cur 576460752303423488) n)
-      (t (hstu-pow2 n (fx* cur 2)))))
-
-  ;; Returns [lo, lo+1, ..., hi] as a list (inclusive).
-  (def- iota-i64 ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
-    (if (fx> lo hi) (reverse acc) (iota-i64 (fx+ lo 1) hi (cons lo acc))))
+  ;; Build inclusive token offsets from the end without a second list.
+  ;; @opt-hot
+  (def- iota-i64 ((hi i64) (acc (list i64))) -> (list i64)
+    (if (fx< hi 0) acc (iota-i64 (fx- hi 1) (cons hi acc))))
 
   ;; Packs real items, returning (list hist-rev seq-offs-rev last-rev cand-rev cursor).
+  ;; @opt-hot
   (def- hstu-pack-loop ((items (list PredictItem)) (cur i64) (hist (list i64)) (seq (list i64))
-                        (lasts (list i64)) (cands (list i64)) (unused any) (idx i64)) -> (list any)
+                        (lasts (list i64)) (cands (list i64))) -> (list any)
     (if (null items)
       (list hist seq lasts cands cur)
       (let* ((sp (predictitem-sparse (car items)))
              (h (car sp))
              (n (len h)))
         (hstu-pack-loop (cdr items) (fx+ cur n) (rev-prepend-i64 h hist) (cons cur seq)
-                        (cons (fx+ cur (fx- n 1)) lasts) (cons (car (cadr sp)) cands) unused (fx+ idx 1)))))
+                        (cons (fx+ cur (fx- n 1)) lasts) (cons (car (cadr sp)) cands)))))
 
   ;; Appends pad-n one-token padding sequences, returning (list hist-rev cursor seq-rev last-rev cand-rev).
   (def- hstu-pad-loop ((pad-n i64) (cur i64) (hist (list i64)) (seq (list i64)) (lasts (list i64))
@@ -1737,14 +1727,14 @@
 
   ;; Collects the dense rows of HSTU items padded with zero rows to b-bkt, as a flat f64 list.
   (def hstu-dense-rows ((items (list PredictItem)) (b-bkt i64) (nd i64)) -> (list f64)
-    (let ((real (hstu-dense-loop items nil)))
-      (append real (repeat-f64 0.0 (fx* nd (fx- b-bkt (len items))) nil))))
+    (hstu-dense-loop items b-bkt nd nil))
 
-  ;; Flattens item dense lists in order.
-  (def- hstu-dense-loop ((items (list PredictItem)) (acc (list f64))) -> (list f64)
+  ;; Count rows while flattening, then reverse directly onto the padded tail.
+  ;; @opt-hot
+  (def- hstu-dense-loop ((items (list PredictItem)) (left i64) (nd i64) (acc (list f64))) -> (list f64)
     (if (null items)
-      (reverse acc)
-      (hstu-dense-loop (cdr items) (rev-prepend-f64 (predictitem-dense (car items)) acc))))
+      (rev-prepend-f64 acc (repeat-f64 0.0 (fx* nd left) nil))
+      (hstu-dense-loop (cdr items) (fx- left 1) nd (rev-prepend-f64 (predictitem-dense (car items)) acc))))
 
   ;; Prepends xs reversed onto acc.
   (def- rev-prepend-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)

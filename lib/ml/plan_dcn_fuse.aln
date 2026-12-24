@@ -103,7 +103,8 @@
     (let ((r (tok-reg-split tok)))
       (if (and (not (null r)) (equal (car r) "r:")) (cdr r) -1)))
 
-  ;; Indexes the tokenized lines by position.
+  ;; Tokenize each line once, sharing its tokens across unchanged passes.
+  ;; @opt-hot
   (def- index-lines ((lines (list str)) (i i64) (acc any)) -> any
     (if (null lines) acc (index-lines (cdr lines) (fx+ i 1) (put acc i (s/split-ws (car lines))))))
 
@@ -117,6 +118,7 @@
           (count-toks (cdr toks) i (put cnt (cdr r) (fx+ (map-get-or cnt (cdr r) 0) 1)) (put cm (cdr r) i))))))
 
   ;; Counts the uses of every line in [i, n).
+  ;; @opt-hot
   (def- count-lines ((tab any) (i i64) (n i64) (acc (pair any any))) -> (pair any any)
     (if (fx>= i n)
       acc
@@ -183,6 +185,7 @@
         (t -1))))
 
   ;; Propagates register dtypes and element counts forward across lines [i, n).
+  ;; @opt-hot
   (def- infer-types ((tab any) (i i64) (n i64) (dm any) (nm any)) -> (pair any any)
     (if (fx>= i n)
       (cons dm nm)
@@ -208,14 +211,13 @@
                   "ALLOC")))
 
   ;; True when line j may update memory in place.
-  (def- barrier-line-p ((c Pc) (j i64)) -> bool
-    (let ((tk (ln c j)))
-      (or (null tk)
+  (def- barrier-line-p ((tk (list str))) -> bool
+    (or (null tk)
           (not (pure-verb-p (car tk)))
           (and (equal (car tk) "LT_GEMM") (fx>= (length tk) 2)
                (or (s/starts-with (cadr tk) "bgradb") (s/starts-with (cadr tk) "bgrada")
                    (s/starts-with (cadr tk) "drelu_bgrad") (s/starts-with (cadr tk) "dgelu_bgrad")))
-          (write-tok-p (cdr tk)))))
+          (write-tok-p (cdr tk))))
 
   ;; Smallest (or, with big, largest) element of a non-empty list.
   (def- extreme ((is (list i64)) (big bool) (acc i64)) -> i64
@@ -291,12 +293,13 @@
   ;; One O(L) pass from line j: (rkey -> REDUCE_AXIS sum lines . line -> barrier segment), where a segment is the run
   ;; of lines between two barrier lines (a fusion inside one segment never crosses a barrier). Reduce buckets are built
   ;; only when collect-red is true ('bgrad); 'acc passes use only the barrier segment map.
+  ;; @opt-hot
   (def- bg-index ((c Pc) (j i64) (seg i64) (collect-red bool) (ix any) (segs any)) -> (pair any any)
     (if (fx>= j (pc-n c))
       (cons ix segs)
       (let ((tk (ln c j)))
         (cond
-          ((barrier-line-p c j) (bg-index c (fx+ j 1) (fx+ seg 1) collect-red ix segs))
+          ((barrier-line-p tk) (bg-index c (fx+ j 1) (fx+ seg 1) collect-red ix segs))
           ((and collect-red (fx= (length tk) 6) (equal (car tk) "REDUCE_AXIS") (equal (cadr tk) "sum"))
            (let ((key (rkey seg (at tk 2) (tok-int (at tk 3)) (tok-int (at tk 4)) (tok-int (at tk 5)))))
              (bg-index c (fx+ j 1) seg collect-red (put ix key (cons j (map-get-or ix key nil))) (put segs j seg))))
@@ -371,6 +374,7 @@
 
   ;; Scans GEMM-like lines in [g, n), collecting non-overlapping rewrites of kind 'acc, 'acc-half (16-bit results
   ;; too) or 'bgrad (bx: the bg-index of c, carrying the O(L) barrier segment map in its cdr).
+  ;; @opt-hot
   (def- scan ((c Pc) (g i64) (kind sym) (big-f32 bool) (bx (pair any any)) (claimed any) (acc (list Rw))) -> (list Rw)
     (if (fx>= g (pc-n c))
       (reverse acc)
@@ -483,10 +487,8 @@
       (make-pc tab (bump-outs out-regs (car uses)) (cdr uses) n (car tys) (cdr tys))))
 
   ;; One pass of kind 'acc or 'bgrad: (lines out-regs count).
-  (def- run-pass ((lines (list str)) (out-regs (list i64)) (dtypes (list any)) (numels (list any)) (kind sym)
-                  (big-f32 bool)) -> (list any)
-    (let* ((c (make-ctx lines out-regs dtypes numels))
-           (bx (bg-index c 0 0 (eq kind 'bgrad) (map) (map)))
+  (def- run-pass ((c Pc) (lines (list str)) (out-regs (list i64)) (kind sym) (big-f32 bool)) -> (list any)
+    (let* ((bx (bg-index c 0 0 (eq kind 'bgrad) (map) (map)))
            (rs (scan c 0 kind big-f32 bx (map) nil)))
       (if (null rs)
         (list lines out-regs 0)
@@ -506,9 +508,13 @@
                              (acc bool) (bgrad bool) (big-f32 bool) (half bool)) -> PdFused
     (if (or (opaque-p lines) (not (or acc bgrad)))
       (make-pdfused lines out-regs 0 0)
-      (let* ((r1 (if acc (run-pass lines out-regs dtypes numels (if half 'acc-half 'acc) big-f32) (list lines out-regs 0)))
-             (r2 (if bgrad (run-pass (at r1 0) (at r1 1) dtypes numels 'bgrad big-f32) (list (at r1 0) (at r1 1) 0))))
-        (make-pdfused (at r2 0) (at r2 1) (at r1 2) (at r2 2)))))
+      (let* ((c (make-ctx lines out-regs dtypes numels))
+             (r1 (if acc (run-pass c lines out-regs (if half 'acc-half 'acc) big-f32) (list lines out-regs 0)))
+             (ls (car r1)) (outs (cadr r1)) (n (at r1 2)))
+        (if (not bgrad) (make-pdfused ls outs n 0)
+          ;; A no-op or rolled-back pass leaves the original token, use and type indices valid.
+          (let* ((c2 (if (fx= n 0) c (make-ctx ls outs dtypes numels))) (r2 (run-pass c2 ls outs 'bgrad big-f32)))
+            (make-pdfused (car r2) (cadr r2) n (at r2 2)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; GPU kernels: fused cross forward with an f32 bias, dy = g * x0 with dbias partials, BCE loss
