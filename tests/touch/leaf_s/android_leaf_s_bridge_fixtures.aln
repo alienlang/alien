@@ -6,6 +6,7 @@
   ;; Exercise real slot acquisition and output publication. Count destination queries separately from outLen.
   (def- effects-probe () -> str
     (cat
+      "#include <stdlib.h>\n#include <string.h>\n#define free tracked_free\n"
       "#define ALIEN_TOUCH_ANDROID_SHIM 1\n#define ALIEN_TOUCH_EMBED_AOT 1\n"
       "#define AM_ANDROID_EMBEDDED_AOT_NAME \"demo\"\n#include \"am_jni_bridge.c\"\n#include \"bridge_emit.h\"\n"
       "static uint8_t payload[2] = {7, 9}, dst[2], fresh[2];\n"
@@ -13,7 +14,22 @@
       "static const uint8_t *source;\n"
       "static uint32_t extent;\n"
       "static int status;\n"
-      "void am_app_destroy(AmApp *app) { (void)app; }\n"
+      "#undef free\n"
+      "static AmApp *destroyed;\n"
+      "static int drops, frees[6];\n"
+      "static void *resources[6];\n"
+      "void tracked_free(void *p) {\n"
+      "  if (!p) return;\n"
+      "  for (int i = 0; i < 6; ++i) if (p == resources[i]) {\n"
+      "    ++frees[i];\n"
+      "    return;\n"
+      "  }\n"
+      "  free(p);\n"
+      "}\n"
+      "void am_app_destroy(AmApp *app) {\n"
+      "  destroyed = app;\n"
+      "  ++drops;\n"
+      "}\n"
       "int am_app_read_effects(AmApp *app, const uint8_t **buf, uint32_t *n) {\n"
       "  (void)app;\n"
       "  *buf = source;\n"
@@ -351,10 +367,98 @@
       "  return Java_com_alien_touch_AlienJniBridge_nativeDestroy(&env, NULL, h) == AM_OK ? 0 : 169;\n"
       "}\n"))
 
+  ;; Probe retirement on both layouts, including the last slot and both orders of busy/apply release.
+  (def- slot-probe () -> str
+    (cat
+      "static int slot_probe(void) {\n"
+      "  uint8_t tab[7168] = {0}, dead[113], old[112];\n"
+      "  for (int stride = 96; stride <= 112; stride += 16) {\n"
+      "    int n = stride * 64;\n"
+      "    uint8_t *s = tab + n - stride;\n"
+      "#define OP(op, h) am_jni_s_slots(tab, n, op, h, 42, dead, stride)\n"
+      "    memset(tab, 0, sizeof(tab));\n"
+      "    memset(dead, 0xa5, sizeof(dead));\n"
+      "    for (int i = 0; i < 63; ++i) tab[i * stride] = 1;\n"
+      "    if (OP(7, 0) || am_jni_s_slots(tab, n, 7, 55, 0, NULL, 0)) return 170;\n"
+      "    if (am_jni_s_slots(tab, n-1, 7, 55, 42, NULL, 0)) return 171;\n"
+      "    int64_t h = OP(7, 55);\n"
+      "    if (h != (INT64_C(1)<<32) + 63 || s[0] != 1 || s[4] != 1 || s[8] != 42 || s[16] != 55) return 172;\n"
+      "    if (OP(7, 56)) return 173;\n"
+      "    if (am_jni_s_slots(tab, n, 0, h, 42, NULL, stride) != -1) return 174;\n"
+      "    if (am_jni_s_slots(tab, n, 0, h, 42, dead, stride-1) != -1 || s[1]) return 175;\n"
+      "    if (OP(6, h) != -1 || OP(-1, h) != -1 || OP(5, h) != -1) return 176;\n"
+      "    if (am_jni_s_slots(tab, n, 0, h, 99, dead, stride) != -20 || s[1]) return 177;\n"
+      "    if (OP(0, h) || !s[1] || OP(0, h) != -21) return 178;\n"
+      "    if (OP(3, h) || !s[2] || OP(4, h) != -21 || !s[2]) return 179;\n"
+      "    if (OP(1, h) || !s[3] || dead[0] != 0xa5) return 180;\n"
+      "    if (OP(5, 63) || s[1] || !s[2] || dead[0] != 0xa5) return 181;\n"
+      "    for (int i = 24; i < stride; ++i) s[i] = (uint8_t)i;\n"
+      "    memcpy(old, s, stride);\n"
+      "    old[2] = 0;\n"
+      "    if (OP(4, h) != 1 || memcmp(old, dead, stride) || dead[stride] != 0xa5) return 182;\n"
+      "    if (s[4] != 1) return 183;\n"
+      "    for (int i = 0; i < stride; ++i) if (i != 4 && s[i]) return 184;\n"
+      "    if (OP(1, h) != -1 || OP(5, 63) != -1) return 185;\n"
+      "    int64_t next = OP(7, 66);\n"
+      "    if (next != h + (INT64_C(1)<<32) || OP(0, h) != -1) return 186;\n"
+      "    if (OP(3, next) || OP(4, next) || s[2] || !s[1]) return 187;\n"
+      "    if (OP(1, next) || OP(2, next) || !s[1] || OP(5, 63) != 1 || dead[16] != 66) return 188;\n"
+      "    next = OP(7, 77);\n"
+      "    if (OP(3, next) || OP(1, next) || OP(2, next) != 1 || dead[16] != 77) return 189;\n"
+      "    next = OP(7, 88);\n"
+      "    if (OP(1, next) != 1 || dead[16] != 88 || s[0]) return 190;\n"
+      "    uint32_t gen = INT32_MAX-1;\n"
+      "    memcpy(s+4, &gen, 4);\n"
+      "    next = OP(7, 99);\n"
+      "    if ((next >> 32) != INT32_MAX || OP(1, next) != 1 || OP(7, 77)) return 191;\n"
+      "#undef OP\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Drive actual C ownership handoff, including installation failure and exact-once cleanup of every allocation.
+  (def- cleanup-probe () -> str
+    (cat
+      "static int cleanup_probe(void) {\n"
+      "  static AmApp app, other;\n"
+      "  jlong handles[64];\n"
+      "  if (jni_install_app(NULL) || drops) return 192;\n"
+      "  for (int i = 0; i < 64; ++i) {\n"
+      "    handles[i] = jni_install_app(&app);\n"
+      "    if (handles[i] != (INT64_C(1)<<32) + i) return 193;\n"
+      "  }\n"
+      "  if (jni_install_app(&other) || destroyed != &other || drops != 1) return 194;\n"
+      "  AmApp *got = NULL;\n"
+      "  uint32_t idx = 0;\n"
+      "  if (slot_acquire(handles[63], &got, &idx) || got != &app || idx != 63) return 195;\n"
+      "  AmJniSlot *s = &g_slots[idx];\n"
+      "  for (int i = 0; i < 6; ++i) if (!(resources[i] = malloc(1))) return 196;\n"
+      "  s->anim = resources[0];\n"
+      "  s->ambs_gate = resources[1];\n"
+      "  s->ambs_buf = resources[2];\n"
+      "  s->varlist_heights = resources[3];\n"
+      "  s->varlist_bit = resources[4];\n"
+      "  s->dev_tape = resources[5];\n"
+      "  if (slot_lifecycle_op(handles[63], AM_SLOT_OP_DESTROY) || drops != 1) return 197;\n"
+      "  slot_release(idx);\n"
+      "  if (drops != 2 || destroyed != &app || s->in_use || s->app) return 198;\n"
+      "  for (int i = 0; i < 6; ++i) {\n"
+      "    if (frees[i] != 1) return 199 + i;\n"
+      "    free(resources[i]);\n"
+      "    resources[i] = NULL;\n"
+      "  }\n"
+      "  for (int i = 0; i < 63; ++i) if (slot_lifecycle_op(handles[i], AM_SLOT_OP_DESTROY)) return 205;\n"
+      "  return drops == 65 ? 0 : 206;\n"
+      "}\n"))
+
   ;; Independent C-ABI vectors for the bridge. Each reject exits uniquely before exercising the JNI shim.
   (def bridge-plan-c () -> str
-    (cat (effects-probe) (delta-probe) (wrapper-probe) (batch-probe) (registry-probe)
+    (cat (effects-probe) (delta-probe) (wrapper-probe) (batch-probe) (registry-probe) (slot-probe) (cleanup-probe)
       "int main(void) {\n"
+      "  int life = slot_probe();\n"
+      "  if (life) return life;\n"
+      "  int clean = cleanup_probe();\n"
+      "  if (clean) return clean;\n"
       "  if (am_jni_s_check_len(5, 9, 0, 1) != 9) return 11;\n"
       "  if (am_jni_s_check_len(5, 9, 1, 1) != 0) return 12;\n"
       "  if (am_jni_s_check_len(5, 3, 1, 0) != 3) return 13;\n"
@@ -415,7 +519,36 @@
 
   ;; [unique production needle, replacement, expected normal exit]. A build failure or signal never counts.
   (def bridge-plan-mutants () -> (list (vec str))
-    (list (vec "(if (= b 0) 9 10)" "(if (= b 0) 9 9)" "12")
+    (list (vec "(= tid 0) (= handle 0)" "(= tid 0) (= handle -1)" "170")
+          (vec "(= tid 0) (= handle 0)" "(= tid -1) (= handle 0)" "170")
+          (vec "(!= (len slots) 6144)" "(!= (len slots) 6143)" "171")
+          (vec "(!= (len slots) 7168)" "(!= (len slots) 7167)" "171")
+          (vec "(< i 64)" "(< i 63)" "172")
+          (vec "(shl ng 32) i" "(shl ng 32) 0" "172")
+          (vec "(= (at slots off) 0)" "(= (at slots off) 1)" "172")
+          (vec "(slice-null? dead)" "(< (len dead) 0)" "174")
+          (vec "(< (len dead) stride)" "(< (len dead) (- stride 1))" "175")
+          (vec "(u> op 5)" "(u> op 6)" "176")
+          (vec "(= op 5) (!= gen 0)" "(= op 5) (< gen 0)" "176")
+          (vec "(!= (load-u64 s 8) tid)" "(= (load-u64 s 8) tid)" "177")
+          (vec "(put! s 1 1)" "(put! s 1 0)" "178")
+          (vec "(return -21)" "(return -1)" "178")
+          (vec "(put! s 2 1)" "(put! s 2 0)" "179")
+          (vec "(put! s 3 1)" "(put! s 3 0)" "180")
+          (vec "(put! s 1 0)" "(put! s 1 1)" "181")
+          (vec "(load-u16 s 1)" "(at s 1)" "181")
+          (vec "(= op 4) (put! s 2 0)" "(= op 4) (put! s 2 1)" "182")
+          (vec "(put-u64! dead j (load-u64 s j))" "(put-u64! dead j 0)" "182")
+          (vec "(< j stride)" "(< j (- stride 8))" "182")
+          (vec "(put-u32! s 4 keep)" "(put-u32! s 4 0)" "183")
+          (vec "(put-u64! s j 0)" "(put-u64! s j 1)" "184")
+          (vec "(!= gen (load-u32 s 4))" "(> gen (load-u32 s 4))" "186")
+          (vec "(or (= op 0) (= (at s 3) 0))" "(= op 0)" "187")
+          (vec "(load-u16 s 1)" "(at s 2)" "188")
+          (vec "(= op 2) (put! s 2 0)" "(= op 2) (put! s 2 (at s 2))" "189")
+          (vec "(<= ng 2147483647)" "(< ng 2147483647)" "191")
+          (vec "(<= ng 2147483647)" "(<= ng 2147483648)" "191")
+          (vec "(if (= b 0) 9 10)" "(if (= b 0) 9 9)" "12")
           (vec "(and (!= c 0) (< a words))" "(< a words)" "13")
           (vec "(!= c 0) (< a words)" "(= c 1) (< a words)" "14")
           (vec "(<= a 0) (and (!= c 0)" "(= a 0) (and (!= c 0)" "15")
@@ -505,16 +638,28 @@
           (vec "IsSameObject(env, b, c)) || (*env)->ExceptionCheck(env)" "IsSameObject(env, b, c))" "137")
           (vec "baseline" "" "0")))
 
-  ;; Bridge C mutants restore the unguarded length evaluation; the last row puts the production source back.
+  ;; Label each C boundary separately. The final row restores pristine production C.
   (def bridge-guard-mutants () -> (list (vec str))
     (list (vec (cat "  jsize base_len = jni_arr_len(env, base);\n  if (base_len < 0) return NULL;\n"
                     "  int64_t cap = am_jni_s_check_len(3, base_len,")
-               "  int64_t cap = am_jni_s_check_len(3, jni_arr_len(env, base)," "81")
-          (vec "  if (base_len < 0) return NULL;\n" "" "81")
-          (vec "lookup_aot_vtable(nb, AM_JNI_EMBED, false)" "lookup_aot_vtable(nb, NULL, false)" "164")
-          (vec "(const uint8_t *)AM_ANDROID_EMBEDDED_AOT_NAME" "NULL" "165")
-          (vec "(int)lookup_aot_vtable(name, vtable, true)" "lookup_aot_vtable(name, vtable, false) != 0" "166")
-          (vec "lookup_aot_vtable(nb, AM_JNI_EMBED, false)" "lookup_aot_vtable(\"default\", AM_JNI_EMBED, false)" "167")
+               "  int64_t cap = am_jni_s_check_len(3, jni_arr_len(env, base)," "81" "AMDP length guard")
+          (vec "  if (base_len < 0) return NULL;\n" "" "81" "AMDP length guard")
+          (vec "lookup_aot_vtable(nb, AM_JNI_EMBED, false)" "lookup_aot_vtable(nb, NULL, false)" "164" "AOT fallback")
+          (vec "(const uint8_t *)AM_ANDROID_EMBEDDED_AOT_NAME" "NULL" "165" "AOT embedded alias")
+          (vec "(int)lookup_aot_vtable(name, vtable, true)" "lookup_aot_vtable(name, vtable, false) != 0"
+               "166" "AOT registration")
+          (vec "lookup_aot_vtable(nb, AM_JNI_EMBED, false)" "lookup_aot_vtable(\"default\", AM_JNI_EMBED, false)"
+               "167" "AOT registry precedence")
+          (vec "&& !rc && handle" "&& !rc" "192" "null install")
+          (vec "&& !rc && handle" "&& rc == -1 && handle" "194" "full slot table")
+          (vec "*idx = (uint32_t)handle;" "*idx = 0;" "195" "acquired index")
+          (vec "  am_app_destroy(dead.app);" "  am_app_destroy(NULL);" "198" "retired app")
+          (vec "  free(dead.anim);" "" "199" "animation cleanup")
+          (vec "  free(dead.ambs_gate);" "" "200" "gate cleanup")
+          (vec "  free(dead.ambs_buf);" "" "201" "stream cleanup")
+          (vec "  free(dead.varlist_heights);" "" "202" "height cleanup")
+          (vec "  free(dead.varlist_bit);" "" "203" "index cleanup")
+          (vec "  free(dead.dev_tape);" "" "204" "tape cleanup")
           (vec "baseline" "" "0")))
 
   ;; Build the unmodified source first, then rebuild each one-change mutant and check raw status and both streams.
@@ -532,7 +677,8 @@
         (if (and ok (= (car r) want) (equal (cadr r) "") (equal (nth 2 r) ""))
           (progn
             (if (> want 0)
-              (print (cat "[OK] test_android_leaf_s " label " (exit " (str want) ")")))
+              (print (cat "[OK] test_android_leaf_s " label (if (> (len m) 3) (cat " " (at m 3)) "")
+                          " (exit " (str want) ")")))
             (bridge-plan-runs cmd link wd file src label (cdr ms)))
           (progn (print-err (cat "[FAIL] bridge plan: " needle " expected " (str want) " got " (str (car r))
                                  "\n" (cadr r) (nth 2 r))) -1))))))

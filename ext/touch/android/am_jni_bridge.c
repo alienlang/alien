@@ -3,17 +3,17 @@
  * owner-thread, AOT-registry, tape-staging, metadata/receipt packing & validation live in
  * `lib/touch/am_jni_leaf_s.aln` (Typed Alien-S, `--alien-s --hidden`). */
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#define AM_JNI_BRIDGE_ABI
+#include "am_jni_leaf_s.h"
 
 #if defined(ALIEN_TOUCH_ANDROID_SHIM)
-void *malloc(size_t); void *calloc(size_t, size_t); void free(void *);
+void *malloc(size_t);
+void *calloc(size_t, size_t);
+void free(void *);
 #define g_thread_owner 1U
 #define slots_lock() ((void)0)
 #define slots_unlock() ((void)0)
 #else
-#include <jni.h>
 #include <pthread.h>
 #include <stdlib.h>
 static pthread_mutex_t g_slots_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -23,99 +23,52 @@ static uint64_t g_last_owner;
 #define slots_unlock() ((void)pthread_mutex_unlock(&g_slots_mu))
 #endif
 
-#include "am_aot_rt.h"
-#include "am_runtime.h"
-#include "am_anim.h"
-#include "am_primitives.h"
-#include "am_ambp_stream.h"
-#include "am_layout_v2.h"
-
 #define JNI_FN(name) JNI_FN_T(jint, name)
 #define JNI_FN_T(ret, name) JNIEXPORT ret JNICALL Java_com_alien_touch_AlienJniBridge_##name
 
 #if defined(ALIEN_TOUCH_EMBED_AOT) || defined(ALIEN_TOUCH_ANDROID_EMBED_AOT)
-#define AM_JNI_EMB_FLAG JNI_TRUE
 #ifndef AM_ANDROID_EMBEDDED_AOT_SYMBOL
 #define AM_ANDROID_EMBEDDED_AOT_SYMBOL am_aot_vtable
 #endif
 extern const AmAotVTable AM_ANDROID_EMBEDDED_AOT_SYMBOL;
-#define AM_JNI_EMBED (&AM_ANDROID_EMBEDDED_AOT_SYMBOL)
+static const AmAotVTable *const AM_JNI_EMBED = &AM_ANDROID_EMBEDDED_AOT_SYMBOL;
 #else
-#define AM_JNI_EMBED NULL
-#define AM_JNI_EMB_FLAG JNI_FALSE
+static const AmAotVTable *const AM_JNI_EMBED = NULL;
 #endif
-#if !defined(ALIEN_TOUCH_WAVE3_SHELL) && !defined(ALIEN_TOUCH_AOT_ONLY)
-#define AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY 1
-#endif
-#if defined(ALIEN_TOUCH_RELEASE)
-#define AM_JNI_REL_FLAG JNI_TRUE
-#else
-#define AM_JNI_REL_FLAG JNI_FALSE
-#ifndef ALIEN_TOUCH_AOT_ONLY
-#define AM_JNI_HAS_DEV_TAPE 1
-typedef struct { uint64_t pending_token; uint32_t pending_len; uint8_t pending[AM_DEV_TAPE_BUF_BYTES]; } AmJniPendingTurn;
-typedef struct { AmDevTape tape; AmJniPendingTurn staged; } AmJniDevTape;
-#endif
-#endif
-
-typedef struct {
-  bool in_use, busy, apply_in_progress, deferred_destroy;
-  uint32_t gen; uint64_t owner_tid; AmApp *app; AmAnimEngine *anim;
-  AmAmbsHostGate *ambs_gate; uint8_t *ambs_buf; AmVarList varlist;
-  int32_t *varlist_heights; int64_t *varlist_bit; bool varlist_inited;
-#ifdef AM_JNI_HAS_DEV_TAPE
-  AmJniDevTape *dev_tape; bool tape_recording;
-#endif
-} AmJniSlot;
-
-#define AM_JNI_BRIDGE_ABI
-#include "am_jni_leaf_s.h"
+#define AM_JNI_EMB_FLAG (AM_JNI_EMBED != NULL)
 static AmJniSlot g_slots[AM_JNI_MAX_SLOTS];
 
-static inline int64_t slot_op_code(int op) { return (int64_t)sizeof(AmJniSlot) | ((int64_t)op << 16); }
-static AmApp *slot_detach(uint32_t idx) {
-  AmJniSlot *s = &g_slots[idx]; AmApp *app = s->app;
-  free(s->anim); free(s->ambs_gate); free(s->ambs_buf); free(s->varlist_heights); free(s->varlist_bit);
-#ifdef AM_JNI_HAS_DEV_TAPE
-  free(s->dev_tape);
-#endif
-  (void)am_jni_s_slot_op((uint8_t *)g_slots, (int64_t)sizeof(g_slots), slot_op_code(AM_SLOT_OP_RESET), (int64_t)idx, 0, NULL);
-  return app;
-}
-
-#ifdef AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY
-#ifndef AM_ANDROID_EMBEDDED_AOT_NAME
-#define AM_ANDROID_EMBEDDED_AOT_NAME NULL
-#endif
-static intptr_t lookup_aot_vtable(const char *name, const AmAotVTable *vt, bool reg) {
-  static _Alignas(8) uint8_t g_aot_entries[AM_JNI_MAX_AOT_ENTRIES * 144];
+/* The leaf retires under lock. Never consult the reusable table entry during cleanup. */
+static jlong slot_transition(jlong handle, int op, AmApp **app, uint32_t *idx) {
+  AmJniSlot dead;
   slots_lock();
-  intptr_t rc = am_jni_s_registry(g_aot_entries, sizeof(g_aot_entries), (const uint8_t *)name, (intptr_t)vt, reg,
-                                  (const uint8_t *)AM_ANDROID_EMBEDDED_AOT_NAME);
-  slots_unlock();
-  return rc;
-}
-JNIEXPORT int JNICALL am_jni_register_aot_vtable(const char *name, const AmAotVTable *vtable) {
-  return (int)lookup_aot_vtable(name, vtable, true);
-}
+#ifndef ALIEN_TOUCH_ANDROID_SHIM
+  if (op == AM_SLOT_OP_INSTALL && handle && !g_thread_owner && g_last_owner != UINT64_MAX)
+    g_thread_owner = ++g_last_owner;
 #endif
-
-/* Release already has the index; handle operations return it under the same lock as the detach decision. */
-static int slot_transition(jlong handle, int op, AmApp **app, uint32_t *idx) {
-  int64_t i = handle;
-  slots_lock();
-  int rc = (int)am_jni_s_slot_op((uint8_t *)g_slots, sizeof(g_slots), slot_op_code(op), handle, g_thread_owner, &i);
-  AmApp *td = rc == 1 ? slot_detach((uint32_t)i) : NULL;
+  jlong rc = am_jni_s_slots((uint8_t *)g_slots, sizeof(g_slots), op, handle, g_thread_owner,
+                            (uint8_t *)&dead, sizeof(dead));
   if (rc == AM_OK && app) {
-    *app = g_slots[i].app;
-    *idx = (uint32_t)i;
+    *idx = (uint32_t)handle;
+    *app = g_slots[*idx].app;
   }
   slots_unlock();
-  if (td) am_app_destroy(td);
-  return rc == 1 ? AM_OK : rc;
+  if (op == AM_SLOT_OP_INSTALL && !rc && handle) am_app_destroy((AmApp *)(intptr_t)handle);
+  if (rc != 1) return rc;
+  free(dead.anim);
+  free(dead.ambs_gate);
+  free(dead.ambs_buf);
+  free(dead.varlist_heights);
+  free(dead.varlist_bit);
+#ifdef AM_JNI_HAS_DEV_TAPE
+  free(dead.dev_tape);
+#endif
+  am_app_destroy(dead.app);
+  return AM_OK;
 }
 #define slot_acquire(h, app, idx) slot_transition(h, AM_SLOT_OP_ACQUIRE, app, idx)
 #define slot_lifecycle_op(h, op) slot_transition(h, op, NULL, NULL)
+#define jni_install_app(app) slot_lifecycle_op((intptr_t)(app), AM_SLOT_OP_INSTALL)
 __attribute__((noinline)) static void slot_release(uint32_t idx) {
   (void)slot_lifecycle_op(idx, AM_SLOT_OP_RELEASE);
 }
@@ -190,34 +143,20 @@ static jbyteArray finish_staged_core(JNIEnv *env, AmApp *app, int rc, const AmPa
   if (n) (*env)->SetLongArrayRegion(env, om, 0, n, meta);
   if (!st) return NULL;
   bool mok = n && !(*env)->ExceptionCheck(env);
-  bool rok = mok && (rc != AM_STATUS_PATCH_PENDING || write_receipts(env, or_, p));
-  int64_t ek = am_jni_s_check_args(5, rc, st, mok ? 1 : 0, rok ? 1 : 0);
-  if (ek != 0) {
-    static const char *const k_cls[3] = { "java/lang/IllegalArgumentException", "java/lang/IllegalArgumentException", "java/lang/OutOfMemoryError" };
-    static const char *const k_msg[3] = { "Invalid outMeta buffer for staged response", "Invalid outReceipts buffer for staged PATCH_PENDING response", "Staged response payload exceeds cap" };
-    (void)am_app_abort(app, (uint64_t)meta[AM_META_TOKEN], AM_ABORT_VALIDATION);
-    throw_java_exception(env, k_cls[ek - 1], k_msg[ek - 1]); return NULL;
+  bool rok = mok && (!patch || write_receipts(env, or_, p));
+  int64_t ek = am_jni_s_check_args(5, rc, st, mok, rok);
+  if (!ek) {
+    const uint8_t *src = patch ? p->patch_bytes : m->ammq_bytes;
+    jbyteArray out = copy_out_bytes(env, src, (uint32_t)meta[AM_META_PAYLOAD_LEN], AM_PATCH_BUF_BYTES, op, NULL);
+    if (out) return out == op ? NULL : out;
   }
-  const uint8_t *src = patch ? p->patch_bytes : m->ammq_bytes;
-  jbyteArray out = copy_out_bytes(env, src, (uint32_t)meta[AM_META_PAYLOAD_LEN], AM_PATCH_BUF_BYTES, op, NULL);
-  if (!out) {
-    (void)am_app_abort(app, (uint64_t)meta[AM_META_TOKEN], AM_ABORT_VALIDATION);
-    throw_java_exception(env, "java/lang/OutOfMemoryError", "Failed to allocate byte[] for staged response");
-  }
-  return out == op ? NULL : out;
-}
-
-__attribute__((noinline)) static jlong jni_install_app(AmApp *app) {
-  if (!app) return 0;
-  slots_lock();
-#ifndef ALIEN_TOUCH_ANDROID_SHIM
-  if (!g_thread_owner && g_last_owner != UINT64_MAX) g_thread_owner = ++g_last_owner;
-#endif
-  jlong h = am_jni_s_slot_op((uint8_t *)g_slots, sizeof(g_slots), slot_op_code(AM_SLOT_OP_INSTALL),
-                             (intptr_t)app, g_thread_owner, NULL);
-  slots_unlock();
-  if (!h) am_app_destroy(app);
-  return h;
+  static const char *const msg[] = { "Failed to allocate byte[] for staged response",
+    "Invalid outMeta buffer for staged response", "Invalid outReceipts buffer for staged PATCH_PENDING response",
+    "Staged response payload exceeds cap" };
+  (void)am_app_abort(app, (uint64_t)meta[AM_META_TOKEN], AM_ABORT_VALIDATION);
+  throw_java_exception(env, ek == 1 || ek == 2 ? "java/lang/IllegalArgumentException" : "java/lang/OutOfMemoryError",
+                       msg[ek]);
+  return NULL;
 }
 static const AmSlabConfig *jni_tier_to_cfg(jint tier) {
   static const AmSlabConfig *const k_tiers[4] = { &AM_SLAB_MAX, &AM_SLAB_COMPACT, &AM_SLAB_FEED, &AM_SLAB_WIDGET };
@@ -239,7 +178,21 @@ JNI_FN(nativeLoadBytecode)(JNIEnv *env, jclass c, jlong h, jbyteArray bc) {
   free(buf); slot_release(idx); return (jint)rc;
 }
 #endif
-#ifdef AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY
+#if !defined(ALIEN_TOUCH_WAVE3_SHELL) && !defined(ALIEN_TOUCH_AOT_ONLY)
+#ifndef AM_ANDROID_EMBEDDED_AOT_NAME
+#define AM_ANDROID_EMBEDDED_AOT_NAME NULL
+#endif
+static intptr_t lookup_aot_vtable(const char *name, const AmAotVTable *vt, bool reg) {
+  static _Alignas(8) uint8_t g_aot_entries[AM_JNI_MAX_AOT_ENTRIES * 144];
+  slots_lock();
+  intptr_t rc = am_jni_s_registry(g_aot_entries, sizeof(g_aot_entries), (const uint8_t *)name, (intptr_t)vt, reg,
+                                  (const uint8_t *)AM_ANDROID_EMBEDDED_AOT_NAME);
+  slots_unlock();
+  return rc;
+}
+JNIEXPORT int JNICALL am_jni_register_aot_vtable(const char *name, const AmAotVTable *vtable) {
+  return (int)lookup_aot_vtable(name, vtable, true);
+}
 JNI_FN(nativeRegisterAot)(JNIEnv *env, jclass c, jlong h, jstring mod) {
   (void)c; AmApp *app = NULL; uint32_t idx = 0U; int rc = slot_acquire(h, &app, &idx); if (rc != AM_OK) return (jint)rc;
   char nb[AM_JNI_AOT_NAME_MAX] = {0};

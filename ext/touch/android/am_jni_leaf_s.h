@@ -44,6 +44,8 @@ struct JNINativeInterface_ {
   void (*ReleaseLongArrayElements)(void *, jlongArray, jlong *, jint);
 };
 typedef const struct JNINativeInterface_ *JNIEnv;
+#elif defined(AM_JNI_BRIDGE_ABI)
+#include <jni.h>
 #endif
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "am_jni_leaf_s requires a little-endian target"
@@ -62,9 +64,11 @@ enum { AM_META_TOKEN = 1, AM_META_PAYLOAD_LEN = 9, AM_META_EXT_LEN = 10 };
 enum {
   AM_SLOT_OP_ACQUIRE = 0, AM_SLOT_OP_DESTROY = 1, AM_SLOT_OP_SET_APPLY_OFF = 2,
   AM_SLOT_OP_SET_APPLY_ON = 3, AM_SLOT_OP_FINISH_APPLY = 4, AM_SLOT_OP_RELEASE = 5,
-  AM_SLOT_OP_RESET = 6, AM_SLOT_OP_INSTALL = 7
+  AM_SLOT_OP_INSTALL = 7
 };
-AM_JNI_LEAF_HIDDEN int64_t am_jni_s_slot_op(uint8_t *slots_base, int64_t slots_len, int64_t stride_op, int64_t handle, int64_t tid, int64_t *out_idx);
+/* Non-install calls require one disjoint slot of scratch. Only result 1 transfers ownership to the caller. */
+AM_JNI_LEAF_HIDDEN int64_t am_jni_s_slots(uint8_t *slots_base, int64_t slots_len, int64_t op, int64_t handle,
+                                        int64_t tid, uint8_t *dead_base, int64_t dead_len);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_key_eq(const uint8_t *name, const uint8_t *key_base, int64_t key_len);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_registry(uint8_t *table_base, int64_t table_len, const uint8_t *name,
                                            int64_t vt, int64_t reg, const uint8_t *alias);
@@ -88,6 +92,46 @@ AM_JNI_LEAF_HIDDEN int64_t am_jni_s_sticky_op(uint8_t *secs_base, int64_t secs_l
 
 /* Only the bridge has the concrete runtime types. Pin the layouts here beside their leaf declarations. */
 #ifdef AM_JNI_BRIDGE_ABI
+#include "am_aot_rt.h"
+#include "am_runtime.h"
+#include "am_anim.h"
+#include "am_primitives.h"
+#include "am_ambp_stream.h"
+#include "am_layout_v2.h"
+#ifdef ALIEN_TOUCH_RELEASE
+#define AM_JNI_REL_FLAG JNI_TRUE
+#else
+#define AM_JNI_REL_FLAG JNI_FALSE
+#ifndef ALIEN_TOUCH_AOT_ONLY
+#define AM_JNI_HAS_DEV_TAPE 1
+typedef struct {
+  uint64_t pending_token;
+  uint32_t pending_len;
+  uint8_t pending[AM_DEV_TAPE_BUF_BYTES];
+} AmJniPendingTurn;
+typedef struct {
+  AmDevTape tape;
+  AmJniPendingTurn staged;
+} AmJniDevTape;
+#endif
+#endif
+typedef struct {
+  bool in_use, busy, apply_in_progress, deferred_destroy;
+  uint32_t gen;
+  uint64_t owner_tid;
+  AmApp *app;
+  AmAnimEngine *anim;
+  AmAmbsHostGate *ambs_gate;
+  uint8_t *ambs_buf;
+  AmVarList varlist;
+  int32_t *varlist_heights;
+  int64_t *varlist_bit;
+  bool varlist_inited;
+#ifdef AM_JNI_HAS_DEV_TAPE
+  AmJniDevTape *dev_tape;
+  bool tape_recording;
+#endif
+} AmJniSlot;
 #define AM_JNI_STACK_COPY_BYTES 4096U
 #define AM_JNI_AMMR_MAX_BYTES (AM_AMMR_HDR_SIZE + 12U * AM_MAX_MEASURE_BATCH)
 #define FIELD(T, f, off, bytes) (offsetof(T, f) == (off) && sizeof(((const T *)0)->f) == (bytes))
@@ -96,7 +140,7 @@ _Static_assert(sizeof(uintptr_t) == 8 && sizeof(size_t) == 8 && sizeof(void *) =
     sizeof(bool) == 1 && sizeof(jint) == 4 && sizeof(jlong) == 8 &&
     AM_JNI_MAX_SLOTS == 64 && AM_JNI_MAX_GEN == 0x7FFFFFFF && AM_SLOT_OP_ACQUIRE == 0 && AM_SLOT_OP_DESTROY == 1 &&
     AM_SLOT_OP_SET_APPLY_OFF == 2 && AM_SLOT_OP_SET_APPLY_ON == 3 && AM_SLOT_OP_FINISH_APPLY == 4 &&
-    AM_SLOT_OP_RELEASE == 5 && AM_SLOT_OP_RESET == 6 && AM_SLOT_OP_INSTALL == 7 &&
+    AM_SLOT_OP_RELEASE == 5 && AM_SLOT_OP_INSTALL == 7 &&
     FIELD(AmJniSlot, in_use, 0, 1) && FIELD(AmJniSlot, busy, 1, 1) && FIELD(AmJniSlot, apply_in_progress, 2, 1) &&
     FIELD(AmJniSlot, deferred_destroy, 3, 1) && FIELD(AmJniSlot, gen, 4, 4) && FIELD(AmJniSlot, owner_tid, 8, 8) &&
     FIELD(AmJniSlot, app, 16, 8), "LP64/AmJniSlot ABI drift");
