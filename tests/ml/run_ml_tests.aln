@@ -1953,6 +1953,13 @@
           (list "m13_serve_gpu_r68_test" "tests/ml/llm/m13_serve_gpu_r68_test.aln" "xa-cli-main" "M13_SERVE_GPU_R68_PASSED")
           (list "m13_pt_import_test" "tests/ml/cpu/m13_pt_import_test.aln" "xa-cli-main" "M13_PT_IMPORT_NATIVE_OK")
           (list "m13_fx_import_test" "tests/ml/cpu/m13_fx_import_test.aln" "M13_FX_IMPORT_ALL_PASSED")))
+      (run-marker-check repo-dir "WGMMA standalone PTX byte parity"
+        (list alien "-O1" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+              "--file" "tests/ml/gpu/wgmma_parity_test.aln" "--run" "xa-cli-main") nil "WGMMA_PTX_PARITY_OK")
+      (run-marker-check repo-dir "WGMMA descriptors and FP8 gather bijection"
+        (list "build/alien-run" "--cli" alien "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+              "tests/ml/gpu/wgmma_live_test.aln" "--cpu-only")
+        (list (cons "ALIEN_ML_REQUIRE_GPU" "0") (cons "ALIEN_ML_SKIP_GPU" "1")) "WGMMA_LIVE_TEST_OK")
       (run-marker-check repo-dir "optimizer FFI (CPU and CUDA mock)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/ffi/m14_shampoo_ffi_test.aln") nil
         "M14_SHAMPOO_FFI_ALL_TESTS_PASSED")
@@ -2468,6 +2475,10 @@
        (->> (run-marker-check repo-dir "cuda adversarial numerics and graph replay"
               (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/gpu/gpu_numerics_fuzz_test.aln" "--run" "xa-cli-main")
               (physical-gpu-env) "GPU_NUMERICS_FUZZ_PASSED" tally)
+         (run-marker-check repo-dir "WGMMA live attention and grouped GEMM parity"
+           (list "build/alien-run" "--cli" alien "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                 "tests/ml/gpu/wgmma_live_test.aln" "--require-gpu")
+           (append (physical-gpu-env) (list (cons "ALIEN_ML_SKIP_GPU" "0"))) "WGMMA_LIVE_GPU_OK")
          (run-gpu-plan-perf repo-dir alien
            (append (physical-gpu-env)
                    (list (cons "ALIEN_ML_M13_GPU_ONLY" "1") (cons "ALIEN_ML_REQUIRE_GPU" "1") (cons "ALIEN_ML_SKIP_GPU" "0")))

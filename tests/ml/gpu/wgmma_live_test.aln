@@ -1,0 +1,130 @@
+;;; CPU invariants and optional CUDA driver test. Run from the repository root:
+;;; build/alien --lib-dir lib --lib-dir ext/ml/kernels --file tests/ml/gpu/wgmma_live_test.aln --run xa-cli-main
+;;; Or use alien-run with the same import roots and append --quick and/or --bench.
+(import emit_sm90a_wgmma_common :as wc)
+(import wgmma_standalone :as wg)
+(import ml_gpu_pure_helpers :only (check! cli-has count-occ has?))
+(import sh :as sh)
+(import str :as s)
+
+;; Compare complete words, including reserved bits, without signed fixnum conversion.
+;; Bits 63:62 = swizzle, 51:49 = base 0, 45:32 = SBO/16, 29:16 = LBO/16.
+(def- descriptors! () -> bool
+  (check! "SWZ128 mode 1, base 0, SBO 64, LBO 1" (equal (wc/WGMMA-DESC-SWZ128) "0x4000004000010000"))
+  (check! "SWZ64 mode 2, base 0, SBO 32, LBO 1" (equal (wc/WGMMA-DESC-SWZ64) "0x8000002000010000"))
+  (let ((bf (wg/ptx "sm_90a" "bf16" "bf16" 64)) (fp (wg/ptx "sm_90a" "e4m3" "bf16" 64)))
+    (check! "BF16 descriptor in standalone entry" (has? bf (wc/WGMMA-DESC-SWZ128)))
+    (check! "FP8 descriptor in standalone entry" (has? fp (wc/WGMMA-DESC-SWZ64)))
+    ;; Eight four-byte gathers per thread. Pin the actual permutation operands
+    ;; alongside the exhaustive independent lane check below.
+    (check! "FP8 gather operands" (and (fx= (count-occ fp "%r_t0, %r_rr, 0xfffffff1;" 0 0) 32)
+                                     (fx= (count-occ fp "%r_t1, %r_rr, 2;" 0 0) 32)
+                                     (fx= (count-occ fp "%r_t1, %r_rr, 12;" 0 0) 32)))))
+
+;; Check the FP8 V transpose against the four columns held by each lane. Two
+;; 32-bit masks keep column 63 representable even on a fixnum-only path.
+(def- gather! ((s i64) (lo i64) (hi i64)) -> bool
+  (if (fx= s 64)
+    (check! "FP8 gather onto" (and (fx= lo 4294967295) (fx= hi 4294967295)))
+    (let* ((r (fxor (fxand s 49) (fxor (fxshl (fxand s 2) 2) (fxshr (fxand s 12) 1))))
+           (lane (fxand (fxshr s 2) 3))
+           (expected (fx+ (fxand s 48) (fx+ (fx* lane 2) (at '(0 1 8 9) (fxand s 3)))))
+           (bit (fxshl 1 (fxand r 31))))
+      (check! (cat "FP8 gather column " (str s)) (fx= r expected))
+      (gather! (fx+ s 1) (if (fx< r 32) (fxor lo bit) lo) (if (fx>= r 32) (fxor hi bit) hi)))))
+
+;; Match run_ml_tests.aln: explicit ALIEN_BIN wins over ALIEN, then build/alien or PATH.
+(def- compiler () -> str (!fs-ro !exec)
+  (let* ((one (sh/getenv-or "ALIEN_BIN" "")) (two (sh/getenv-or "ALIEN" ""))
+         (choice (if (equal one "") two one))
+         (name (if (equal choice "") (if (sh/exec-p "build/alien") "build/alien" "alien") choice))
+         (path (cond ((and (sh/file-p name) (sh/exec-p name)) (sh/abs-path name))
+                     ((not (has? name "/")) (sh/which name)) (t nil))))
+    (if (stringp path) path (error (cat "Alien compiler not found: " name)))))
+
+;; Exclude toolkit stub directories even when they leak into LD_LIBRARY_PATH.
+(def- library ((dirs (list str)) (names (list str))) -> str !fs-ro
+  (if (null dirs) ""
+    (let* ((dir (car dirs))
+           (found (if (and (s/starts-with dir "/") (not (has? (cat dir "/") "/stubs/")))
+                    (first-file dir names) "")))
+      (if (equal found "") (library (cdr dirs) names) found))))
+
+;; Prefer the runtime SONAME, which exists even without toolkit development symlinks.
+(def- first-file ((dir str) (names (list str))) -> str !fs-ro
+  (if (null names) ""
+    (let ((p (sh/path-join dir (car names)))) (if (sh/file-p p) p (first-file dir (cdr names))))))
+
+;; Accept versioned toolkit installs with no /usr/local/cuda symlink.
+(def- toolkits ((entries (list str))) -> (list str)
+  (cond ((null entries) nil)
+        ((s/starts-with (car entries) "cuda-")
+         (let ((root (cat "/usr/local/" (car entries))))
+           (cons (cat root "/lib64") (cons (cat root "/targets/x86_64-linux/lib") (toolkits (cdr entries))))))
+        (t (toolkits (cdr entries)))))
+
+;; Mirror common host, container and CUDA toolkit runtime search paths.
+(def- lib-dirs () -> (list str) (!fs-ro !exec)
+  (let* ((root (sh/getenv-or "CUDA_HOME" (sh/getenv-or "CUDA_PATH" "/usr/local/cuda")))
+         (dirs (s/split-char (sh/getenv-or "LD_LIBRARY_PATH" "") ":")))
+    (append dirs (list (cat root "/lib64") (cat root "/targets/x86_64-linux/lib")
+                       "/usr/lib64" "/lib64" "/usr/lib/x86_64-linux-gnu" "/lib/x86_64-linux-gnu"
+                       "/usr/lib/aarch64-linux-gnu" "/usr/local/nvidia/lib64" "/usr/lib/wsl/lib" "/usr/lib")
+            (if (sh/dir-p "/usr/local") (toolkits (reverse (s/sort-strings (sys-readdir "/usr/local")))) nil))))
+
+;; Only a missing prerequisite can skip. The required GPU gate always fails closed.
+(def- unavailable! ((required bool) (why str)) -> i64 !io
+  (if required (error (cat "wgmma_live requires GPU: " why))
+    (progn (print (cat "[SKIP] wgmma_live: " why)) 0)))
+
+;; Preserve every child diagnostic. Never convert compiler or launch errors into skips.
+(def- run! ((cmd (list str)) (build bool) (required bool)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd cmd nil)) (out (at r 1)) (err (at r 2)))
+    (if (fx> (len out) 0) (print out) nil)
+    (if (fx> (len err) 0) (print-err err) nil)
+    (check! (cat "WGMMA command " (str cmd))
+      (and (fx= (at r 0) 0) (or build (has? out "WGMMA_LIVE_GPU_OK")
+                                 (and (not required) (has? out "[SKIP] wgmma_live:")))))))
+
+;; Use exact runtime filenames, not -lcuda/-lcublas development symlinks.
+(def- link-flags ((lib str)) -> (list str)
+  (list "--link-dir" (sh/dirname lib) "--link-lib" (cat ":" (sh/basename lib))))
+
+;; Only the benchmark entrypoint retains cuBLAS references after tree shaking.
+(def- live! ((tmp str) (args (list str)) (required bool) (cuda str) (blas str)) -> i64 (!io !exec !fs-ro)
+  (let* ((bin (cat tmp "/wgmma_live")) (bench (not (equal blas "")))
+         (entry (if bench "tests/ml/gpu/wgmma_live_bench.aln" "tests/ml/gpu/wgmma_live_driver.aln"))
+         (old (sh/getenv-or "LD_LIBRARY_PATH" ""))
+         (ld (cat (sh/dirname cuda) (if bench (cat ":" (sh/dirname blas)) "") (if (equal old "") "" (cat ":" old))))
+         (cmd (append (list (compiler) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir" "tests/ml/ffi"
+                            "--file" entry "-O2" "--link-exe" bin "--link-lib" "dl")
+                      (link-flags cuda) (if bench (link-flags blas) nil))))
+    (if (and (cli-has args "--bench") (not bench))
+      (print "[SKIP] wgmma_live benchmark: cuBLAS unavailable; running numerical tests") nil)
+    (run! cmd t required)
+    (run! (append (list "env" (cat "LD_LIBRARY_PATH=" ld) bin)
+                  (if (cli-has args "--quick") '("--quick") nil)) nil required)
+    0))
+
+;; Check device and libraries before compiling. Never skip a failed link or GPU launch.
+(def- dispatch! ((args (list str)) (required bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (cond
+    ((cli-has args "--cpu-only") (unavailable! required "--cpu-only"))
+    ((equal (sh/getenv-or "ALIEN_ML_SKIP_GPU" "") "1") (unavailable! required "ALIEN_ML_SKIP_GPU=1"))
+    ((not (sh/exists-p "/dev/nvidiactl")) (unavailable! required "CUDA GPU not available"))
+    ((not (stringp (sh/which "cc"))) (unavailable! required "cc not found"))
+    (t (let* ((dirs (lib-dirs)) (cuda (library dirs '("libcuda.so.1" "libcuda.so")))
+              (blas (if (cli-has args "--bench")
+                      (library dirs '("libcublas.so.13" "libcublas.so.12" "libcublas.so.11" "libcublas.so")) "")))
+         (if (equal cuda "") (unavailable! required "libcuda.so.1 not found")
+           (sh/with-temp-dir "wgmma_live_" (lambda ((tmp str)) (live! tmp args required cuda blas))))))))
+
+;; No CUDA or optional linker dependency for the descriptor checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (descriptors!)
+  (gather! 0 0 0)
+  (print "[PASS] WGMMA descriptors and 64-column FP8 gather bijection")
+  (let ((args (sys-argv)))
+    (dispatch! args (or (cli-has args "--require-gpu") (equal (sh/getenv-or "ALIEN_ML_REQUIRE_GPU" "") "1")))
+    (print "WGMMA_LIVE_TEST_OK")
+    0))

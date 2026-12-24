@@ -1,0 +1,17 @@
+;;; Single-kernel driver for benchmarks. Keep diagnostics off the binary-safe stdout channel.
+(import wgmma_standalone :as w)
+
+;; Accept only supported dimensions and the GEMM selector.
+(def- parse-dim ((s str)) -> i64
+  (cond ((equal s "0") 0) ((equal s "64") 64) ((equal s "128") 128)
+        ((equal s "192") 192) ((equal s "256") 256) (t -1)))
+
+;; Print only the requested image, rejecting malformed input before emission.
+(def xa-cli-main () -> i64 (!io)
+  (let ((args (cdr (sys-argv))))
+    (if (not (fx= (len args) 4))
+      (progn (print-err "usage: wgmma-ptx ARCH INPUT OUTPUT DIM (0 for GEMM)") 2)
+      (let ((arch (car args)) (dt (nth 1 args)) (out (nth 2 args)) (d (parse-dim (nth 3 args))))
+        (if (not (w/valid? arch dt out d))
+          (progn (print-err "unsupported WGMMA kernel") 2)
+          (progn (write-stdout (w/emit arch dt out d)) 0))))))

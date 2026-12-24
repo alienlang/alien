@@ -95,8 +95,16 @@
     (check! "active_handles == 0" (fx= (sj/jget-int prov "active_handles" -1) 0))
     (check! "aln_script_sha256 matches"
             (equal (str (sj/jget-str prov "aln_script_sha256" "")) (sha256-file! "bench/ml/bench_msl_2xh100_sm90a_oss.aln")))
-    (check! "py_script_sha256 matches"
-            (equal (str (sj/jget-str prov "py_script_sha256" "")) (sha256-file! "bench/ml/bench_msl_2xh100_sm90a_oss.py")))
+    ;; The archived run predates the switch to the byte-identical Alien emitter.
+    ;; Pin the entire historical result AND its successor driver. Any fresh run
+    ;; must name its actual driver; never relabel measurements we didn't make.
+    (let ((recorded (str (sj/jget-str prov "py_script_sha256" "")))
+          (driver (sha256-file! "bench/ml/bench_msl_2xh100_sm90a_oss.py")))
+      (check! "py_script_sha256 matches live or pinned historical run"
+        (or (equal recorded driver)
+            (and (equal recorded "fcfc0791625fef4c32ba5d10023f80f153c405f7f7400d432781e8fd1d185b6a")
+                 (equal driver "0601f4e322abbfc71a90b953471a680d61aa656d697898f9c7826229fdad6c52")
+                 (equal (sha256-file! jpath) "bc81ecf8cd8773cdde67c434bf1b19dd1968d40a4b7a1f09cdb75bc388ed5a32")))))
     (check! "dist_pg_info world=2" (str-has pgi "world=2"))
     (check! "dist_pg_info p2p=1" (str-has pgi "p2p=1"))
     (check! "dist_pg_info oneshot=1" (str-has pgi "oneshot=1"))

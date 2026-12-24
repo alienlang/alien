@@ -1398,7 +1398,7 @@
     (check! "41. empty out-dir writes no rt_cuda_gemm_sym_ptx.h in cwd" (null ls))
     t))
 
-;; Verifies the 4 Wave 1C zero-consumer Python PTX generators are retired while keeping the 2 M15-pinned H100 bench providers intact.
+;; Verify retirement of the Wave 1C generators and both M15 Python providers.
 (def- test-wave1c-py-emitters-retired! () -> bool (!fs-ro)
   (check! "42. retired tools/py/alien_torch_backend/ptx_codegen.py absent"
           (null (sys-lstat "tools/py/alien_torch_backend/ptx_codegen.py")))
@@ -1408,10 +1408,12 @@
           (null (sys-lstat "tools/py/alien_torch_backend/ptx_norm_red.py")))
   (check! "42. retired tools/py/alien_torch_backend/ptx_swish_ln.py absent"
           (null (sys-lstat "tools/py/alien_torch_backend/ptx_swish_ln.py")))
-  (check! "42. M15-pinned H100 bench provider ptx_sm90a_wgmma.py present"
-          (not (null (sys-lstat "tools/py/alien_torch_backend/ptx_sm90a_wgmma.py"))))
-  (check! "42. M15-pinned H100 bench provider test_ptx_sm90a_wgmma.py present"
-          (not (null (sys-lstat "tools/py/alien_torch_backend/test_ptx_sm90a_wgmma.py"))))
+  (check! "42. retired WGMMA provider and tests absent"
+          (and (null (sys-lstat "tools/py/alien_torch_backend/ptx_sm90a_wgmma.py"))
+               (null (sys-lstat "tools/py/alien_torch_backend/test_ptx_sm90a_wgmma.py"))))
+  (check! "42. M15 uses a Pure-Alien WGMMA provider with parity tests"
+          (and (sh/file-p "ext/ml/kernels/wgmma_cli.aln")
+               (sh/file-p "tests/ml/gpu/wgmma_parity_test.aln")))
   t)
 
 ;; Verifies a change to the SM100 emitter invalidates the daemon's generated PTX cache.
@@ -1433,7 +1435,7 @@
   (let ((r (run-lint (list "--base-manifest" "tools/scripts/ptx_retirement_manifest.sexp" "--check"))))
     (check! (cat "live repo passes check-pure-aln-gpu vs base-manifest: " (at r 2))
             (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] check-pure-aln-gpu")
-                 (s/contains (at r 1) "0 ext/ml .py, 2 tools .py"))))
+                 (s/contains (at r 1) "0 ext/ml .py, 0 tools .py"))))
   (let* ((has-orig (sh/exec-cmd (list "git" "cat-file" "-e" "origin/main:tools/scripts/ptx_retirement_manifest.sexp") ""))
          (r2 (if (fx= (at has-orig 0) 0)
                (run-lint (list "--check"))

@@ -3,9 +3,8 @@
 ;;; Ratchet strictly downward as Pure-Alien GPU waves retire checked-in PTX, .cu/.cuh, and .py.
 
 (cu-budget 0 0)
-(py-budget 0 2)
-(aln-ptx-budget 49836 7)
+(py-budget 0 0)
+(aln-ptx-budget 47046 7)
 
 
 (aln-ptx-entry "ext/ml/hopper/hopper_fa3.aln" 20704)
-(aln-ptx-entry "ext/ml/kernels/emit_sm90a_wgmma_attn_d128.aln" 18724)

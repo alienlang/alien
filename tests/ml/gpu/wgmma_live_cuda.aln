@@ -1,0 +1,519 @@
+;;; Direct CUDA driver tests for the standalone PTX emitters. Unlike the runtime
+;;; ABI, these launches can force one persistent CTA or pass a 2-byte output view.
+;;; Separate entrypoints let the compiler discard the entire benchmark, including
+;;; its cuBLAS symbols, for ordinary driver-only tests and compute-sanitizer.
+(module wgmma_live_cuda
+  (export Device run! benchmark!)
+  (import wgmma_standalone :as wg)
+  (import emit_tbe_fast_fwd :as tbe)
+  (import ptx_emit_cabi :as cg)
+  (import ml.math_pure :as mp)
+  (import ml.bin_codec :as bc)
+  (import ml_gpu_pure_helpers :only (check! cli-has))
+  (import ml_ffi_pure_helpers :only (abs-diff f32-bits-to-f8 pow2-f64))
+  (import ml_ffi_bin_codec_pure_helpers :only (f32 ref-bf16-to-f32 ref-f32-to-bf16))
+  (import ml_ffi_bin_codec_effect_helpers :only (get-f32 put-f32!))
+  (import ml_ffi_effect_helpers :only (get-u16-le put-u16-le!))
+
+  ;; CUDA driver ABI as in bench/ml/vlm/bench_vlm_pure_aln.aln. All calls use
+  ;; one primary context, one stream and native, non-moving argument storage.
+  (extern-c calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c release "free" ((p c-ptr)) -> void)
+  (extern-c cu-init "cuInit" ((flags u32)) -> i32)
+  (extern-c cu-count "cuDeviceGetCount" ((p c-ptr)) -> i32)
+  (extern-c cu-attr "cuDeviceGetAttribute" ((p c-ptr) (id i32) (dev i32)) -> i32)
+  (extern-c cu-context "cuDevicePrimaryCtxRetain" ((p c-ptr) (dev i32)) -> i32)
+  (extern-c cu-current "cuCtxSetCurrent" ((ctx u64)) -> i32)
+  (extern-c cu-release "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+  (extern-c cu-stream "cuStreamCreate" ((p c-ptr) (flags u32)) -> i32)
+  (extern-c cu-sync "cuStreamSynchronize" ((stream u64)) -> i32)
+  (extern-c cu-destroy "cuStreamDestroy_v2" ((stream u64)) -> i32)
+  (extern-c cu-alloc "cuMemAlloc_v2" ((p c-ptr) (n u64)) -> i32)
+  (extern-c cu-free "cuMemFree_v2" ((p u64)) -> i32)
+  (extern-c cu-up "cuMemcpyHtoD_v2" ((dst u64) (src c-ptr) (n u64)) -> i32)
+  (extern-c cu-down "cuMemcpyDtoH_v2" ((dst c-ptr) (src u64) (n u64)) -> i32)
+  (extern-c cu-fill "cuMemsetD8_v2" ((dst u64) (value u32) (n u64)) -> i32)
+  (extern-c cu-load "cuModuleLoadDataEx" ((p c-ptr) (ptx c-str) (n u32) (opts c-ptr) (vals c-ptr)) -> i32)
+  (extern-c cu-unload "cuModuleUnload" ((m u64)) -> i32)
+  (extern-c cu-fn "cuModuleGetFunction" ((p c-ptr) (m u64) (name c-str)) -> i32)
+  (extern-c cu-set "cuFuncSetAttribute" ((f u64) (attr i32) (value i32)) -> i32)
+  (extern-c cu-launch "cuLaunchKernel"
+    ((f u64) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32)
+     (smem u32) (stream u64) (args c-ptr) (extra c-ptr)) -> i32)
+  ;; Legacy drivers lack the tensor-map symbol. Resolve it only on exact SM90.
+  (extern-c lookup "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+
+  ;; Graph capture and event timing for the optional benchmark.
+  (extern-c graph-begin "cuStreamBeginCapture_v2" ((st u64) (mode i32)) -> i32)
+  (extern-c graph-end "cuStreamEndCapture" ((st u64) (p c-ptr)) -> i32)
+  (extern-c graph-exec "cuGraphInstantiateWithFlags" ((p c-ptr) (g u64) (flags u64)) -> i32)
+  (extern-c graph-run "cuGraphLaunch" ((g u64) (st u64)) -> i32)
+  (extern-c graph-free "cuGraphDestroy" ((g u64)) -> i32)
+  (extern-c graph-drop "cuGraphExecDestroy" ((g u64)) -> i32)
+  (extern-c evt-new "cuEventCreate" ((p c-ptr) (flags u32)) -> i32)
+  (extern-c evt-record "cuEventRecord" ((e u64) (st u64)) -> i32)
+  (extern-c evt-time "cuEventElapsedTime" ((p c-ptr) (start u64) (end u64)) -> i32)
+  (extern-c evt-free "cuEventDestroy_v2" ((e u64)) -> i32)
+  (extern-c blas-new "cublasCreate_v2" ((p c-ptr)) -> i32)
+  (extern-c blas-stream "cublasSetStream_v2" ((h u64) (st u64)) -> i32)
+  (extern-c blas-free "cublasDestroy_v2" ((h u64)) -> i32)
+  (extern-c blas-mm "cublasGemmEx"
+    ((h u64) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr) (a u64) (atyp i32) (lda i32)
+     (b u64) (btyp i32) (ldb i32) (beta c-ptr) (c u64) (ctyp i32) (ldc i32) (compute i32) (algo i32)) -> i32)
+
+  ;; Fail immediately on driver errors, including asynchronous faults at synchronization.
+  (def- ok! ((op str) (rc i64)) -> i64
+    (if (fx= rc 0) 0 (error (cat op " failed: " (str rc)))))
+
+  ;; Checked host storage for launch parameters and downloads.
+  (def- host ((n i64)) -> i64 !ffi
+    (let ((p (calloc n 1))) (if (fx= p 0) (error "calloc failed") p)))
+
+  ;; Consume a pointer-sized driver output slot.
+  (def- take! ((p i64) (op str) (rc i64)) -> i64 !ffi
+    (ok! op rc)
+    (let ((v (ffi-read-i64-fx p 0))) (release p) v))
+
+  ;; Read an attribute on visible CUDA ordinal zero.
+  (def- attr ((id i64)) -> i64 !ffi
+    (let ((p (host 8))) (take! p "attribute" (cu-attr p id 0))))
+
+  ;; Load the actual generated PTX, not a cached runtime binary or a mock.
+  (def- load! ((ptx str)) -> i64 !ffi
+    (let ((p (host 8))) (take! p "load PTX" (cu-load p ptx 0 0 0))))
+
+  ;; Opt in to large dynamic shared-memory allocations before capture.
+  (def- kernel! ((mod i64) (name str) (smem i64)) -> i64 !ffi
+    (let* ((p (host 8)) (f (take! p name (cu-fn p mod name))))
+      (if (fx> smem 49152) (ok! name (cu-set f 8 smem)) 0)
+      f))
+
+  ;; Even Hopper runs misaligned and zero-K cases on the fallback ABI.
+  (struct Device (stream i64) (sms i64) (arch str) (hopper bool))
+
+  ;; Allocate device storage, poisoning output bytes so holes are observable.
+  (def- device! ((n i64)) -> i64 !ffi
+    (let* ((p (host 8)) (d (take! p "alloc" (cu-alloc p n))))
+      (ok! "poison" (cu-fill d 255 n)) d))
+
+  ;; Upload then release the native staging buffer.
+  (def- upload! ((p i64) (n i64)) -> i64 !ffi
+    (let ((d (device! n))) (ok! "upload" (cu-up d p n)) (release p) d))
+
+  ;; Download after the launch stream has been synchronized.
+  (def- download! ((d i64) (n i64)) -> i64 !ffi
+    (let ((p (host n))) (ok! "download" (cu-down p d n)) p))
+
+  ;; Optional bias and alpha pointers are zero when absent.
+  (def- free! ((ds (list i64))) -> bool !ffi
+    (if (null ds) t
+      (progn (if (fx> (car ds) 0) (ok! "free" (cu-free (car ds))) 0) (free! (cdr ds)))))
+
+  ;; Pack CUDA's array of pointers followed by aligned 128-byte by-value slots.
+  (def- pack! ((p i64) (args (list i64)) (i i64)) -> i64 !ffi
+    (if (null args) p
+      (let ((slot (fx+ (fxand (fx+ p 191) -64) (fx* i 128))))
+        (ffi-write-i64 p (fx* i 8) slot)
+        (ffi-write-i64 slot 0 (car args))
+        (pack! p (cdr args) (fx+ i 1)))))
+
+  ;; Pass the raw low word of floats and i32s, or the entire 64-bit address/size.
+  (def- params! ((args (list i64))) -> i64 !ffi
+    (check! "kernel argument count" (fx<= (len args) 16))
+    (pack! (host 2240) args 0))
+
+  ;; Replace one raw device argument with a 64-byte aligned tensor map, by value.
+  ;; A zero outer dimension selects rank 2, otherwise rank 3 (fastest axis first).
+  (def- tmap! ((args i64) (idx i64) (fp bool) (x i64) (y i64) (z i64)
+               (bx i64) (by i64) (bz i64) (swz i64)) -> i64 !ffi
+    (let* ((slot (ffi-read-i64-fx args (fx* idx 8))) (addr (ffi-read-i64-fx slot 0))
+           (dims (host 80)) (strides (fx+ dims 24)) (box (fx+ dims 40)) (steps (fx+ dims 56))
+           (stride (fx* x (if fp 1 2))))
+      (ffi-write-i64 dims 0 x) (ffi-write-i64 dims 8 y) (ffi-write-i64 dims 16 z)
+      (ffi-write-i64 strides 0 stride) (ffi-write-i64 strides 8 (fx* stride y))
+      (ffi-write-i32 box 0 bx) (ffi-write-i32 box 4 by) (ffi-write-i32 box 8 bz)
+      (ffi-write-i32 steps 0 1) (ffi-write-i32 steps 4 1) (ffi-write-i32 steps 8 1)
+      (ok! "encode tensor map"
+        (call-c-fn (c-fn (c-ptr i32 u32 u64 c-ptr c-ptr c-ptr c-ptr i32 i32 i32 i32) -> i32)
+          (lookup 0 "cuTensorMapEncodeTiled") slot (if fp 0 9) (if (fx= z 0) 2 3) addr dims strides box steps 0 swz 2 0))
+      (release dims) 0))
+
+  ;; Resolve name, shared memory and PTX from the same standalone specialization.
+  (def- fire! ((dev Device) (arch str) (dt str) (odt str) (dim i64) (gx i64) (gy i64) (bx i64) (args i64)) -> i64 (!ffi !io)
+    (let* ((name (wg/kernel-name arch dt odt dim)) (smem (wg/smem arch dt dim))
+           (mod (load! (wg/ptx arch dt odt dim))))
+      (print (cat "[RUN] " name " gx=" (str gx) " gy=" (str gy)))
+      (ok! name (cu-launch (kernel! mod name smem) gx gy 1 bx 1 1 smem (device-stream dev) args 0))
+      (ok! name (cu-sync (device-stream dev)))
+      (release args) (ok! "unload" (cu-unload mod))))
+
+  ;; Prefix lengths are shared by the oracle, TMA setup and uploaded int32 offsets.
+  (def- offsets ((xs (list i64)) (s i64)) -> (list i64)
+    (if (null xs) (list s) (cons s (offsets (cdr xs) (fx+ s (car xs))))))
+
+  ;; Largest query length sets both CTA count and HSTU normalization.
+  (def- longest ((xs (list i64)) (m i64)) -> i64
+    (if (null xs) m (longest (cdr xs) (if (fx> (car xs) m) (car xs) m))))
+
+  ;; Pack cumulative int32 lengths.
+  (def- put-offsets! ((p i64) (xs (list i64)) (i i64)) -> i64 !ffi
+    (if (null xs) (upload! p i)
+      (progn (ffi-write-i32 p i (car xs)) (put-offsets! p (cdr xs) (fx+ i 4)))))
+
+  ;; Copy a complete prefix vector, preserving repeated offsets for empty groups.
+  (def- upload-offsets! ((xs (list i64))) -> i64 !ffi
+    (put-offsets! (host (fx* 4 (len xs))) xs 0))
+
+  ;; Storage widths for all input and output formats.
+  (def- width ((dt str)) -> i64 (cond ((equal dt "e4m3") 1) ((equal dt "bf16") 2) (t 4)))
+
+  ;; Decode E4M3FN including subnormals and NaN, independently of the encoder.
+  (def- fp8 ((b i64)) -> f64
+    (let ((e (fxand (fxshr b 3) 15)) (m (fxand b 7)))
+      (cond
+        ((fx= (fxand b 127) 127) (bc/bits-to-f32 2143289344))
+        (t (f64* (if (fx< b 128) 1.0 -1.0)
+             (if (fx= e 0) (f64/ (f64 m) 512.0) (f64* (f64 (fx+ m 8)) (pow2-f64 (fx- e 10)))))))))
+
+  ;; Read the exact value used by the device, not the unrounded random sample.
+  (def- value ((p i64) (i i64) (w i64)) -> f64 !ffi
+    (cond ((fx= w 1) (fp8 (ffi-read-u8 p i)))
+          ((fx= w 2) (ref-bf16-to-f32 (get-u16-le p (fx* i 2))))
+          (t (get-f32 p (fx* i 4)))))
+
+  ;; Independent deterministic streams, using a bounded 31-bit PRNG and a
+  ;; centered sum of uniforms with unit variance. Alpha uses a uniform [0.5,1).
+  (def- next-seed ((s i64)) -> i64 (fxmod (fx* s 48271) 2147483647))
+
+  ;; Fill a quantized input and cache its decoded f64 representation for the oracle.
+  (def- samples! ((p i64) (v !f64-vec) (i i64) (n i64) (w i64) (scale f64) (seed i64)) -> !f64-vec !ffi
+    (if (fx= i n) v
+      (let* ((a (next-seed seed)) (b (next-seed a)) (c (next-seed b))
+             (x (if (f64< scale 0.0) (f64+ 0.5 (f64/ (f64 a) 4294967296.0))
+                  (f64* scale (f64- (f64/ (f64 (fx+ a (fx+ b c))) 1073741824.0) 3.0)))))
+        (cond ((fx= w 1) (ffi-write-u8 p i (f32-bits-to-f8 (bc/f32-to-bits x) 3 7 8 126 t)))
+              ((fx= w 2) (put-u16-le! p (fx* 2 i) (ref-f32-to-bf16 x)))
+              (t (put-f32! p (fx* 4 i) x)))
+        (samples! p (f64-vec-set v i (value p i w)) (fx+ i 1) n w scale c))))
+
+  ;; Pair the native device allocation with its f64 reference vector.
+  (def- input! ((n i64) (w i64) (scale f64) (seed i64)) -> (pair i64 f64-vec) !ffi
+    (if (fx= n 0) (cons 0 (f64-vec-make 0 0.0))
+      (let* ((p (host (fx* n w))) (v (samples! p (f64-vec-make n 0.0) 0 n w scale seed)))
+        (cons (upload! p (fx* n w)) v))))
+
+  ;; A shared independent dot product for QK and grouped GEMM, including K=0.
+  (def- dot ((a f64-vec) (b f64-vec) (ia i64) (ib i64) (n i64) (acc f64)) -> f64
+    (if (fx= n 0) acc
+      (dot a b (fx+ ia 1) (fx+ ib 1) (fx- n 1)
+        (f64+ acc (f64* (f64-vec-ref a ia) (f64-vec-ref b ib))))))
+
+  ;; The strict comparison rejects NaN, infinities and errors exactly at tolerance.
+  (def- near! ((i i64) (got f64) (want f64) (tol f64)) -> bool
+    (if (f64< (abs-diff got want) tol) t
+      (error (cat "index=" (str i) " got=" (str got) " expected=" (str want) " tolerance=" (str tol)))))
+
+  ;; Match identity, ReLU, SiLU and the tanh approximation of GELU.
+  (def- activation ((x f64) (ep i64)) -> f64
+    (cond ((fx= ep 0) x) ((fx= ep 1) (if (f64< x 0.0) 0.0 x))
+          ((fx= ep 2) (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+          (t (let ((u (f64* 0.7978845608028654 (f64+ x (f64* 0.044715 (f64* x (f64* x x)))))))
+               (f64* (f64* 0.5 x) (f64+ 1.0 (mp/tanh u)))))))
+
+  ;; Softmax and HSTU share a row of scaled dot products and a contiguous V stride.
+  (struct Attn (q f64-vec) (k f64-vec) (v f64-vec) (out i64) (lse i64) (d i64) (heads i64) (kv i64)
+               (total i64) (mode i64) (scale f64) (os f64) (ow i64) (tol f64))
+
+  ;; Collect a row of logits and its maximum for stable natural-log LSE.
+  (def- logits ((a Attn) (qb i64) (kb i64) (s !f64-vec) (i i64) (n i64) (mx f64)) -> (pair f64-vec f64)
+    (if (fx= i n) (cons s mx)
+      (let* ((d (attn-d a)) (x (f64* (attn-scale a) (dot (attn-q a) (attn-k a) qb kb d 0.0))))
+        (logits a qb (fx+ kb (fx* d (attn-kv a))) (f64-vec-set s i x) (fx+ i 1) n (if (f64> x mx) x mx)))))
+
+  ;; Add one weighted value row into the reference result.
+  (def- axpy ((v f64-vec) (base i64) (x f64) (out !f64-vec) (i i64) (d i64)) -> !f64-vec
+    (if (fx= i d) out
+      (let ((y (f64+ (f64-vec-ref out i) (f64* x (f64-vec-ref v (fx+ base i))))))
+        (axpy v base x (f64-vec-set out i y) (fx+ i 1) d))))
+
+  ;; Defer normalization to the final row check. HSTU uses no softmax divisor.
+  (def- weighted ((a Attn) (s f64-vec) (mx f64) (base i64) (out !f64-vec) (i i64) (n i64) (sum f64)) -> (pair f64-vec f64)
+    (if (fx= i n) (cons out sum)
+      (let* ((x (f64-vec-ref s i)) (d (attn-d a))
+             (p (if (fx>= (attn-mode a) 2) (activation x 2) (mp/exp (f64- x mx)))))
+        (weighted a s mx (fx+ base (fx* d (attn-kv a))) (axpy (attn-v a) base p out 0 d)
+                  (fx+ i 1) n (f64+ sum p)))))
+
+  ;; Verify all dimensions even for all-masked rows, not a sample or a checksum.
+  (def- row! ((a Attn) (base i64) (v f64-vec) (scale f64) (i i64)) -> bool !ffi
+    (if (fx= i (attn-d a)) t
+      (let ((j (fx+ base i)))
+        (near! j (value (attn-out a) j (attn-ow a)) (f64* scale (f64-vec-ref v i)) (attn-tol a))
+        (row! a base v scale (fx+ i 1)))))
+
+  ;; Mask is bottom-right aligned for unequal query and key lengths. LSE is [H,Tq].
+  (def- queries! ((a Attn) (qs i64) (lq i64) (ks i64) (lk i64) (i i64)) -> bool !ffi
+    (let ((h (attn-heads a)) (kv (attn-kv a)) (d (attn-d a)))
+      (if (fx>= i (fx* h lq)) t
+        (let* ((head (fxmod i h)) (qi (fx/ i h)) (qb (fx* d (fx+ (fx* h qs) i)))
+               (kb (fx* d (fx+ (fx* kv ks) (fx/ head (fx/ h kv)))))
+               (lim (if (fx= (fxand (attn-mode a) 1) 0) lk (fx+ (fx- lk lq) (fx+ qi 1))))
+               (n (if (fx< lim 0) 0 lim)) (hstu (fx>= (attn-mode a) 2))
+               (s (logits a qb kb (f64-vec-make n 0.0) 0 n -1e300))
+               (out (weighted a (car s) (cdr s) kb (f64-vec-make d 0.0) 0 n 0.0))
+               (idx (fx+ (fx* head (attn-total a)) (fx+ qs qi))))
+          (row! a qb (car out) (if (or hstu (fx= n 0)) (attn-os a) (f64/ (attn-os a) (cdr out))) 0)
+          (if hstu t
+            (let ((l (get-f32 (attn-lse a) (fx* 4 idx))))
+              (if (fx= n 0) (check! "empty causal LSE" (f64= l (bc/bits-to-f32 4286578688)))
+                (near! idx l (f64+ (cdr s) (mp/log (cdr out))) (attn-tol a)))))
+          (queries! a qs lq ks lk (fx+ i 1))))))
+
+  ;; Walk possibly empty jagged batches without padding the reference.
+  (def- batches! ((a Attn) (q (list i64)) (k (list i64))) -> bool !ffi
+    (if (null (cdr q)) t
+      (progn (queries! a (car q) (fx- (at q 1) (car q)) (car k) (fx- (at k 1) (car k)) 0)
+             (batches! a (cdr q) (cdr k)))))
+
+  ;; Build Q/K/V maps only on Hopper. All other devices use the pointer ABI.
+  (def- attention! ((dev Device) (dt str) (odt str) (d i64) (h i64) (kv i64)
+                    (ql (list i64)) (kl (list i64)) (mode i64)) -> bool (!io !ffi)
+    (let* ((b (len ql)) (cq (offsets ql 0)) (ck (offsets kl 0)) (tq (at cq b)) (tk (at ck b))
+           (mq (longest ql 0)) (qn (fx* tq (fx* h d))) (kn (fx* tk (fx* kv d)))
+           (w (width dt)) (fp (fx= w 1)) (ow (width odt)) (scale (f32 (f64/ 1.0 (f64sqrt (f64 d)))))
+           (os (if (fx>= mode 2) (f32 (f64/ 1.0 (f64 mq))) 1.0))
+           (q (input! qn w 0.5 123)) (k (input! kn w 0.5 941)) (v (input! kn w 0.5 7213))
+           (uq (upload-offsets! cq)) (uk (upload-offsets! ck)) (ob (fx* qn ow)) (lb (fx* 4 (fx* h tq)))
+           (o (device! ob)) (l (device! lb)) (hp (device-hopper dev)) (ws (and hp (fx= d 128)))
+           (arch (if hp "sm_90a" (device-arch dev)))
+           (args (params! (list (car q) (car k) (car v) uq uk o l b tq tk h kv (bc/f32-to-bits scale) (bc/f32-to-bits os) mode))))
+      (if hp (let ((sw (if fp 2 3)) (tile (if ws 128 64)))
+               (tmap! args 0 fp d h tq 64 1 64 sw)
+               (tmap! args 1 fp d kv tk 64 1 tile sw)
+               (tmap! args 2 fp d kv tk 64 1 tile (if fp 0 3))) 0)
+      (fire! dev arch dt odt d
+             (if ws (fx* (fx/ h kv) (fx/ (fx+ mq 127) 128)) (fx* b h))
+             (if ws (fx* b kv) (fx/ (fx+ mq 63) 64))
+             (cond (ws 384) ((and (not hp) (fx= d 256)) 256) (t 128)) args)
+      (let ((out (download! o ob)) (lse (download! l lb)))
+        (batches! (make-attn (cdr q) (cdr k) (cdr v) out lse d h kv tq mode scale os ow
+                             (if (or fp (fx= ow 1)) 0.08 0.02)) cq ck)
+        (release out) (release lse))
+      (free! (list (car q) (car k) (car v) uq uk o l))))
+
+  ;; Original full and sanitizer subsets, plus an actual all-masked causal prefix.
+  (def- attention-suite! ((dev Device) (quick bool)) -> bool (!io !ffi)
+    (attention! dev "bf16" "bf16" 64 4 2 '(0 13 64 90) '(0 13 64 90) 1)
+    (if quick t (attention! dev "bf16" "bf16" 128 3 3 '(16 16 16) '(90 45 73) 0))
+    (attention! dev "bf16" "bf16" 192 2 2 '(200 35 19) '(90 90 50) 0)
+    (attention! dev "bf16" "bf16" 256 4 2 '(77 130 15) '(77 130 15) 3)
+    (if quick t (progn (attention! dev "e4m3" "bf16" 64 4 2 '(33 70) '(33 70) 1)
+                       (attention! dev "e4m3" "bf16" 128 3 3 '(16 65) '(90 65) 2)))
+    (attention! dev "e4m3" "bf16" 192 2 2 '(40 21) '(90 64) 1)
+    (attention! dev "e4m3" "e4m3" 256 2 2 '(35 70) '(35 70) 1)
+    (attention! dev "bf16" "bf16" 64 2 1 '(7 3) '(3 5) 1))
+
+  ;; GEMM reference operates on the same quantized inputs the CTA consumes.
+  (struct Gemm (x f64-vec) (w f64-vec) (bias f64-vec) (alpha f64-vec) (out i64) (k i64) (n i64)
+               (ow i64) (scale f64) (os f64) (ep i64) (tol f64))
+
+  ;; Row-major [M,N] output and [G,N,K] expert weights. Bias is applied before activation.
+  (def- elements! ((a Gemm) (g i64) (i i64) (end i64) (alpha f64)) -> bool !ffi
+    (if (fx= i end) t
+      (let* ((n (gemm-n a)) (k (gemm-k a)) (col (fx+ (fx* g n) (fxmod i n)))
+             (sum (dot (gemm-x a) (gemm-w a) (fx* (fx/ i n) k) (fx* col k) k 0.0))
+             (b (if (fx= (f64-vec-len (gemm-bias a)) 0) 0.0 (f64-vec-ref (gemm-bias a) col)))
+             (y (activation (f64+ (f64* alpha sum) b) (gemm-ep a))))
+        (near! i (value (gemm-out a) i (gemm-ow a)) (f64* (gemm-os a) y) (gemm-tol a))
+        (elements! a g (fx+ i 1) end alpha))))
+
+  ;; Per-expert alpha replaces the common scale, including across empty experts.
+  (def- groups! ((a Gemm) (offs (list i64)) (g i64)) -> bool !ffi
+    (if (null (cdr offs)) t
+      (let ((alpha (if (fx= (f64-vec-len (gemm-alpha a)) 0) (gemm-scale a) (f64-vec-ref (gemm-alpha a) g))))
+        (elements! a g (fx* (car offs) (gemm-n a)) (fx* (at offs 1) (gemm-n a)) alpha)
+        (groups! a (cdr offs) (fx+ g 1)))))
+
+  ;; Assemble the shared scalar suffix of the grouped GEMM ABI.
+  (def- gg-args! ((x i64) (w i64) (offs i64) (bias i64) (alpha i64) (out i64)
+                  (g i64) (m i64) (k i64) (n i64) (ab f64) (os f64) (ep i64) (bf i64)) -> i64 !ffi
+    (params! (list x w offs bias alpha out g m k n (bc/f32-to-bits ab) (bc/f32-to-bits os) ep bf)))
+
+  ;; Width zero disables bias. A forced grid exercises persistent scheduling; a
+  ;; two-byte view forces the scalar fallback and keeps guards on both sides.
+  (def- gemm! ((dev Device) (dt str) (odt str) (ms (list i64)) (k i64) (n i64)
+               (bw i64) (use-alpha bool) (ep i64) (force i64) (slice bool)) -> bool (!io !ffi)
+    (let* ((offs (offsets ms 0)) (g (len ms)) (m (at offs g)) (iw (width dt)) (ow (width odt))
+           (fp (fx= iw 1)) (stride (if (fx= k 0) 1 k)) (stress (fx> force 0))
+           (scale (cond (slice 0.2) (fp 0.4) (t 0.25))) (ab (if stress 1.0 0.75)) (os (if (fx= ow 1) 0.5 1.0))
+           (x (input! (fx* m stride) iw scale 321)) (w (input! (fx* (fx* g n) stride) iw scale 5437))
+           (bias (input! (if (fx= bw 0) 0 (fx* g n)) bw (if stress 0.2 0.1) 9203))
+           (alpha (input! (if use-alpha g 0) 4 -1.0 4927)) (off (upload-offsets! offs))
+           (bytes (fx* (fx* m n) ow)) (size (fx+ bytes (if slice 4 0))) (raw (device! size))
+           (out (if slice (fx+ raw 2) raw)) (guard (ref-f32-to-bf16 7.0))
+           (hp (and (device-hopper dev) (not slice) (fx> k 0) (fx= (fxmod (fx* k iw) 16) 0)))
+           (arch (if hp "sm_90a" (device-arch dev)))
+           (args (gg-args! (car x) (car w) off (car bias) (car alpha) out g m k n ab os ep
+                           (if (or (fx= bw 4) (and stress (not slice))) 1 0)))
+           (gx (if stress force (fx* (device-sms dev) (if hp 1 2)))))
+      (if slice (let ((p (host 2)))
+                  (check! "2-byte view" (fx= (fxand out 3) 2)) (put-u16-le! p 0 guard)
+                  (ok! "prefix" (cu-up raw p 2)) (ok! "suffix" (cu-up (fx+ out bytes) p 2)) (release p)) nil)
+      (if hp (let ((bk (if fp 128 64)))
+               (tmap! args 0 fp k m 0 bk 128 1 3)
+               (tmap! args 1 fp k n g bk 128 1 3)) 0)
+      (fire! dev arch dt odt 0 gx 1 (if hp 384 256) args)
+      (let* ((p (download! raw size)) (tol (cond ((fx= ow 1) 0.25) (fp 0.08) (t 0.04)))
+             (a (make-gemm (cdr x) (cdr w) (cdr bias) (cdr alpha) (if slice (fx+ p 2) p) k n ow ab os ep tol)))
+        (if slice (check! "unaligned BF16 guards" (and (fx= (get-u16-le p 0) guard) (fx= (get-u16-le p (fx+ bytes 2)) guard))) t)
+        (groups! a offs 0) (release p))
+      (free! (list (car x) (car w) off (car bias) (car alpha) raw))))
+
+  ;; Odd K/N, mixed precision, optional operands, tile parity flips, bias-only and unaligned stores.
+  (def- gemm-suite! ((dev Device) (quick bool)) -> bool (!io !ffi)
+    (gemm! dev "bf16" "bf16" '(0 13 195 1 77 0 128 64) 256 128 2 t 2 0 nil)
+    (gemm! dev "bf16" "f32" '(37 91 5 140) 77 133 4 nil 3 0 nil)
+    (gemm! dev "e4m3" "bf16" '(64 0 130 19) 128 256 2 t 1 0 nil)
+    (if quick t (gemm! dev "e4m3" "f32" '(45 80 12) 64 96 0 nil 0 0 nil))
+    (gemm! dev "e4m3" "e4m3" '(32 65 15 48) 128 128 4 t 0 0 nil)
+    (gemm! dev "bf16" "bf16" '(130 140 135 0 130) 96 256 4 nil 0 1 nil)
+    (gemm! dev "e4m3" "bf16" '(130 135 130 130) 64 256 4 nil 0 3 nil)
+    (gemm! dev "e4m3" "f32" '(130 135 130 130) 192 256 0 nil 0 1 nil)
+    (gemm! dev "bf16" "bf16" '(20 0 35) 0 64 4 nil 0 1 nil)
+    (gemm! dev "bf16" "bf16" '(15 17) 64 65 0 nil 0 2 t))
+
+  ;; Graph captures share inputs but write separate output allocations. The native
+  ;; baseline reproduces the per-expert BF16 matmul then SiLU, without a Torch host.
+  (struct Bench (stream i64) (f i64) (gx i64) (args i64) (blas i64) (silu i64) (scalars i64)
+                (x i64) (w i64) (out i64) (offs (list i64)) (k i64) (n i64))
+
+  ;; Generate benchmark data directly into BF16 storage, without allocating an f64 oracle.
+  (def- bench-fill! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+    (if (fx= i n) (upload! p (fx* n 2))
+      (let* ((a (next-seed seed)) (b (next-seed a)) (c (next-seed b))
+             (x (f64* 0.2 (f64- (f64/ (f64 (fx+ a (fx+ b c))) 1073741824.0) 3.0))))
+        (put-u16-le! p (fx* i 2) (ref-f32-to-bf16 x))
+        (bench-fill! p (fx+ i 1) n c))))
+
+  ;; Match rounded weights [30,22,15,11,8,6,5,3]% repeated G/8 times;
+  ;; adjust only the last expert for rounding so that all 4096 rows are covered.
+  (def- routing ((g i64)) -> (list i64)
+    (offsets (if (fx= g 8) '(1229 901 614 451 328 246 205 122)
+               '(614 451 307 225 164 123 102 61 614 451 307 225 164 123 102 63)) 0))
+
+  ;; Column-major GEMM computes C^T = W * X^T from the same row-major operands.
+  ;; CUDA_R_16BF=14, CUBLAS_COMPUTE_32F=68, default algorithm, host alpha=1 beta=0.
+  (def- experts! ((b Bench) (offs (list i64)) (g i64)) -> i64 !ffi
+    (if (null (cdr offs)) 0
+      (let* ((m0 (car offs)) (m (fx- (at offs 1) m0)) (n (bench-n b)) (k (bench-k b))
+             (x (fx+ (bench-x b) (fx* 2 (fx* m0 k)))) (w (fx+ (bench-w b) (fx* 2 (fx* g (fx* k n)))))
+             (out (fx+ (bench-out b) (fx* 2 (fx* m0 n)))) (sc (bench-scalars b)) (count (fx* m n))
+             (args (params! (list out count 1))))
+        (ok! "expert matmul" (blas-mm (bench-blas b) 1 0 n m k sc w 14 k x 14 k (fx+ sc 4) out 14 n 68 -1))
+        (ok! "expert SiLU" (cu-launch (bench-silu b) (fx/ (fx+ count 2047) 2048) 1 1 256 1 1 0 (bench-stream b) args 0))
+        (release args)
+        (experts! b (cdr offs) (fx+ g 1)))))
+
+  ;; Each graph captures one complete MoE operation.
+  (def- enqueue! ((b Bench) (baseline bool) (n i64)) -> i64 !ffi
+    (if (fx= n 0) 0
+      (progn
+        (if baseline (experts! b (bench-offs b) 0)
+          (ok! "persistent SiLU" (cu-launch (bench-f b) (bench-gx b) 1 1 256 1 1 0 (bench-stream b) (bench-args b) 0)))
+        (enqueue! b baseline (fx- n 1)))))
+
+  ;; No allocations or fresh kernel lookups on replay.
+  (def- replay! ((st i64) (graph i64) (n i64)) -> i64 !ffi
+    (if (fx= n 0) 0 (progn (ok! "replay" (graph-run graph st)) (replay! st graph (fx- n 1)))))
+
+  ;; Five warmups initialize the driver and cuBLAS before capture, then 15 graph warmups.
+  (def- capture! ((b Bench) (baseline bool)) -> i64 !ffi
+    (let ((st (bench-stream b)) (p (host 8)) (q (host 8)))
+      (enqueue! b baseline 5)
+      (ok! "warmup sync" (cu-sync st))
+      (ok! "begin capture" (graph-begin st 0))
+      (enqueue! b baseline 1)
+      (let* ((graph (take! p "end capture" (graph-end st p)))
+             (exec (take! q "instantiate" (graph-exec q graph 0))))
+        (ok! "graph free" (graph-free graph))
+        (replay! st exec 15)
+        (ok! "warm replay sync" (cu-sync st)) exec)))
+
+  ;; Two batches of 50 replays per graph in A-B-B-A order, timed on the same stream.
+  (def- elapsed! ((st i64) (graph i64)) -> f64 !ffi
+    (let* ((p (host 8)) (q (host 8)) (ms (host 4))
+           (a (take! p "event start" (evt-new p 0))) (b (take! q "event end" (evt-new q 0))))
+      (ok! "start" (evt-record a st)) (replay! st graph 50) (ok! "stop" (evt-record b st))
+      (ok! "event sync" (cu-sync st)) (ok! "elapsed" (evt-time ms a b))
+      (ok! "event free" (evt-free a)) (ok! "event free" (evt-free b))
+      (let ((time (get-f32 ms 0))) (release ms) (check! "positive elapsed time" (f64> time 0.0)) time)))
+
+  ;; cuBLAS rounds to BF16 before activation, unlike the fused path. Reject nonfinite
+  ;; results or large deviations before reporting any timing comparison.
+  (def- compare! ((a i64) (b i64) (i i64) (n i64)) -> bool !ffi
+    (if (fx= i n) t
+      (let ((x (value a i 2)) (y (value b i 2)))
+        (near! i x y (f64+ 0.01 (f64* 0.01 (abs-diff y 0.0))))
+        (compare! a b (fx+ i 1) n))))
+
+  ;; Persistent fallback benchmark intentionally uses two CTAs per SM even on Hopper.
+  (def- bench-one! ((dev Device) (blas i64) (silu i64) (g i64) (k i64) (n i64)) -> bool (!io !ffi)
+    (let* ((st (device-stream dev)) (offs (routing g)) (m (at offs g)) (off (upload-offsets! offs))
+           (xn (fx* m k)) (wn (fx* g (fx* k n))) (size (fx* 2 (fx* m n)))
+           (x (bench-fill! (host (fx* 2 xn)) 0 xn 1051)) (w (bench-fill! (host (fx* 2 wn)) 0 wn 1229))
+           (o (device! size)) (ref (device! size)) (sc (host 8))
+           (arch (device-arch dev)) (mod (load! (wg/ptx arch "bf16" "bf16" 0)))
+           (f (kernel! mod (wg/kernel-name arch "bf16" "bf16" 0) (wg/smem arch "bf16" 0)))
+           (args (gg-args! x w off 0 0 o g m k n 1.0 1.0 2 0))
+           (b (make-bench st f (fx* 2 (device-sms dev)) args blas silu sc x w ref offs k n)))
+      (check! "routing count" (fx= m 4096)) (put-f32! sc 0 1.0)
+      (let* ((ga (capture! b nil)) (gb (capture! b t)) (a0 (elapsed! st ga)) (b0 (elapsed! st gb))
+             (b1 (elapsed! st gb)) (a1 (elapsed! st ga)) (ta (f64/ (f64+ a0 a1) 100.0)) (tb (f64/ (f64+ b0 b1) 100.0))
+             (tf (f64/ (f64 (fx* 2 (fx* m (fx* k n)))) (f64* ta 1e9)))
+             (pa (download! o size)) (pb (download! ref size)))
+        (compare! pa pb 0 (fx* m n)) (release pa) (release pb)
+        (print (cat "[MoE BF16+SiLU] G=" (str g) " M=4096 K=" (str k) " N=" (str n)
+                    " persistent_ms=" (str ta) " TFLOP/s=" (str tf) " cuBLAS_loop_ms=" (str tb)
+                    " ratio=" (str (f64/ tb ta))))
+        (ok! "drop persistent" (graph-drop ga)) (ok! "drop baseline" (graph-drop gb)))
+      (ok! "unload persistent" (cu-unload mod))
+      (release sc) (release args) (free! (list x w o ref off))))
+
+  ;; Reuse the existing vectorized BF16 SiLU emitter for the independent per-expert loop.
+  (def benchmark! ((dev Device)) -> i64 (!io !ffi)
+    (let* ((r (cg/emit-cabi-module-ver 'sm_80 "7.1" (list (tbe/k-cr8-silu-ip))))
+           (mod (if (eq (car r) 'ok) (load! (cdr r)) (error (str (cdr r)))))
+           (f (kernel! mod "alien_cr8_silu_ip" 0)) (p (host 8)) (blas (take! p "cuBLAS" (blas-new p))))
+      (ok! "cuBLAS stream" (blas-stream blas (device-stream dev)))
+      (bench-one! dev blas f 8 4096 2048)
+      (bench-one! dev blas f 8 2048 1024)
+      (bench-one! dev blas f 16 1024 1024)
+      (ok! "destroy cuBLAS" (blas-free blas)) (ok! "unload SiLU" (cu-unload mod))))
+
+  ;; Native FP8 on Ada or later, software FP8 on Ampere, TMA only on exact SM90.
+  (def- suite! ((cc i64) (quick bool) (after (fn (Device) i64 (!io !ffi)))) -> i64 (!io !ffi)
+    (let* ((p (host 8)) (ctx (take! p "retain context" (cu-context p 0)))
+           (_ (ok! "set context" (cu-current ctx))) (q (host 8)) (st (take! q "create stream" (cu-stream q 0)))
+           (native (fx>= cc 89)) (arch (if native "sm_89" "sm_80"))
+           (hp (and (fx= cc 90) (not (= (lookup 0 "cuTensorMapEncodeTiled") 0))))
+           (dev (make-device st (attr 16) arch hp)))
+      (print (cat "[CUDA] cc=" (str cc) " fallback=" arch " sms=" (str (device-sms dev))))
+      (attention-suite! dev quick) (print "[PASS] jagged attention and LSE")
+      (gemm-suite! dev quick) (print "[PASS] persistent grouped GEMM including multi-tile and unaligned stores")
+      (funcall after dev)
+      (ok! "destroy stream" (cu-destroy st))
+      (ok! "release context" (cu-release 0))
+      (print "WGMMA_LIVE_GPU_OK") 0))
+
+  ;; Distinguish no visible GPU from initialization, compilation or launch failures.
+  (def run! ((after (fn (Device) i64 (!io !ffi)))) -> i64 (!io !ffi)
+    (let ((rc (cu-init 0)) (args (sys-argv)))
+      (if (fx= rc 100) (print "[SKIP] wgmma_live: CUDA device not found")
+        (progn
+          (ok! "initialize CUDA" rc)
+          (let* ((p (host 8)) (count (take! p "device count" (cu-count p))))
+            (if (fx= count 0) (print "[SKIP] wgmma_live: no visible device")
+              (let ((cc (fx+ (fx* 10 (attr 75)) (attr 76))))
+                (if (fx< cc 80) (print "[SKIP] wgmma_live: requires SM80 or newer")
+                  (suite! cc (cli-has args "--quick") after)))))))
+      0)))

@@ -1,0 +1,6 @@
+;;; Driver-only entrypoint. No benchmark symbols or cuBLAS link dependency.
+(import wgmma_live_cuda :as live)
+
+;; Run the numerical suites without capturing or timing graphs.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (live/run! (lambda ((dev live/Device)) 0)))

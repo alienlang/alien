@@ -1,0 +1,175 @@
+;;; Reference bytes from the Python emitter immediately before retirement.
+;;; For each legal argument tuple pin the name, dynamic shared memory, byte
+;;; count and SHA-256 of the unmodified PTX, including comments and final LF.
+(import wgmma_standalone :as w)
+(import crypto :as cr)
+(import ml_gpu_pure_helpers :only (check!))
+
+;; Hash the original bytes, without trimming or canonicalizing whitespace.
+(def- exact! ((name str) (ptx str) (size i64) (digest str)) -> bool
+  (check! (cat name " length: " (str (len ptx))) (fx= (len ptx) size))
+  (check! (cat name " SHA-256") (equal (cr/sha256-hex ptx) digest)))
+
+;; Check driver metadata separately from the PTX image.
+(def- kernel! ((arch str) (dt str) (out str) (dim i64) (name str) (smem i64) (size i64) (digest str)) -> bool
+  (check! (cat name " entry") (equal (w/kernel-name arch dt out dim) name))
+  (check! (cat name " dynamic smem") (fx= (w/smem arch dt dim) smem))
+  (exact! name (w/ptx arch dt out dim) size digest))
+
+;; Check all 22 standalone specializations and the combined module for sm_90a.
+(def- sm_90a! () -> bool
+  (kernel! "sm_90a" "bf16" "bf16" 0 "alien_sm90a_grouped_gemm_bf16_bf16" 148480 223927
+           "7fa2a1ef10492ae28ba4d32cc03055f1bd056e4abe2ce7956e215a32521f2557")
+  (kernel! "sm_90a" "bf16" "bf16" 64 "alien_sm90a_jag_attn_fwd_bf16_bf16_d64" 33792 50784
+           "79d369a342f889c6666a1add35914e390f7247971acc2b640e9ee06b8f923795")
+  (kernel! "sm_90a" "bf16" "bf16" 128 "alien_sm90a_jag_attn_fwd_bf16_bf16_d128" 230400 271451
+           "b8077732d5f8b8404205750aef4a5ef609b126d585c30e3c24e6eeae946387ac")
+  (kernel! "sm_90a" "bf16" "bf16" 192 "alien_sm90a_jag_attn_fwd_bf16_bf16_d192" 99328 78395
+           "37d2a161d4829e40f88c69ff67d10bc932e46874630b6524564a54b739a375e2")
+  (kernel! "sm_90a" "bf16" "bf16" 256 "alien_sm90a_jag_attn_fwd_bf16_bf16_d256" 132096 92210
+           "b5563b24a712f70b93e771b94afc192b04a2238814a7237838c35960efe80daa")
+  (kernel! "sm_90a" "bf16" "e4m3" 0 "alien_sm90a_grouped_gemm_bf16_e4m3" 148480 224239
+           "7dad09d475a8be147f28d66af6b9f97c05b1285542e3010f2af3bc70afd16277")
+  (kernel! "sm_90a" "bf16" "e4m3" 64 "alien_sm90a_jag_attn_fwd_bf16_e4m3_d64" 33792 50992
+           "7abdd0a61f8e9ef3503a06b729171c41429e595d96c181db242ea06cd1efc16f")
+  (kernel! "sm_90a" "bf16" "e4m3" 128 "alien_sm90a_jag_attn_fwd_bf16_e4m3_d128" 230400 272631
+           "c4aa07d7c0f5b7ddb4eba431870f00498442416ee21a8d4bd5ee164f92b353a1")
+  (kernel! "sm_90a" "bf16" "e4m3" 192 "alien_sm90a_jag_attn_fwd_bf16_e4m3_d192" 99328 79019
+           "e79c0dc6057b21fa6218d4666bef3bdeda8af3c5975e80a7e30497ae76a4d931")
+  (kernel! "sm_90a" "bf16" "e4m3" 256 "alien_sm90a_jag_attn_fwd_bf16_e4m3_d256" 132096 93042
+           "098ff09e3e03c6e02d2c673d49e06e13de16d800f176ab65c630712b8ce3a670")
+  (kernel! "sm_90a" "bf16" "f32" 0 "alien_sm90a_grouped_gemm_bf16_f32" 148480 218254
+           "7d8b904ea18cb95dedf62240348af65f3111418b0c7f48c95eb8d2cc8240d853")
+  (kernel! "sm_90a" "e4m3" "bf16" 0 "alien_sm90a_grouped_gemm_e4m3_bf16" 148480 223882
+           "5d5eb53f6cff49b54c14d93b57e85ebc0d28a40cb2345a7adcffcd1db5604642")
+  (kernel! "sm_90a" "e4m3" "bf16" 64 "alien_sm90a_jag_attn_fwd_e4m3_bf16_d64" 21504 64590
+           "05abc7cd23f340db4254e27be29731b2b4c56b38b8dd610febc9b4113c3bf280")
+  (kernel! "sm_90a" "e4m3" "bf16" 128 "alien_sm90a_jag_attn_fwd_e4m3_bf16_d128" 148480 249902
+           "d565db537bba79fc558bbd3205d505f1b245ebe6201a87a5e591e7882506dee7")
+  (kernel! "sm_90a" "e4m3" "bf16" 192 "alien_sm90a_jag_attn_fwd_e4m3_bf16_d192" 54272 117511
+           "d52ec291d0dc84bd97374f9ab27aeff7fda6cf6cbf395109339fb14f686028f2")
+  (kernel! "sm_90a" "e4m3" "bf16" 256 "alien_sm90a_jag_attn_fwd_e4m3_bf16_d256" 70656 143975
+           "bf4a0c688f58c27cc14810354d12af39fe978bfb81fe5ba7f857e7ef8255deb2")
+  (kernel! "sm_90a" "e4m3" "e4m3" 0 "alien_sm90a_grouped_gemm_e4m3_e4m3" 148480 224194
+           "ca203b246fb99df53e1dcccc1f43b8bcf5becb3dee2006cfc4f6dacbbdae56dd")
+  (kernel! "sm_90a" "e4m3" "e4m3" 64 "alien_sm90a_jag_attn_fwd_e4m3_e4m3_d64" 21504 64798
+           "34d59520b9c498d46e41652823f08b2b915f1995ffbefc402f75758dc6544517")
+  (kernel! "sm_90a" "e4m3" "e4m3" 128 "alien_sm90a_jag_attn_fwd_e4m3_e4m3_d128" 148480 251082
+           "db82fb69a34c361c6dc1790dbe043e36c868795a65425bc79586cccb1102e59c")
+  (kernel! "sm_90a" "e4m3" "e4m3" 192 "alien_sm90a_jag_attn_fwd_e4m3_e4m3_d192" 54272 118135
+           "cc4c9a6119d0b7ff49b11aa586df4ec8bbc2f5c122f6e030dca2433a0073e5fe")
+  (kernel! "sm_90a" "e4m3" "e4m3" 256 "alien_sm90a_jag_attn_fwd_e4m3_e4m3_d256" 70656 144807
+           "0d028ffe8a3a86d93800d60a86ab9d3137f87610ac0300e7da75fe34bd270c44")
+  (kernel! "sm_90a" "e4m3" "f32" 0 "alien_sm90a_grouped_gemm_e4m3_f32" 148480 218209
+           "833c74068979498130659670db9e4b20ee097f0b75e50510e27be97f3fefc580")
+  (exact! "sm_90a bundle" (w/bundle "sm_90a") 2754682
+          "c35f6376eb89223975f79c41e451687e356ec6ec0dc66ba33f3e5ff679240e15"))
+
+;; Check all 22 standalone specializations and the combined module for sm_89.
+(def- sm_89! () -> bool
+  (kernel! "sm_89" "bf16" "bf16" 0 "alien_fb_grouped_gemm_bf16_bf16_sm_89" 0 129566
+           "2cc4b43ed9f0db70d50d9d69fd0cde031883c9e4617953fe4bc04fef91d5419d")
+  (kernel! "sm_89" "bf16" "bf16" 64 "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89" 14336 40896
+           "fff4e6ec063ab973653ceac8397527f7a12853a7de7fefb5fdd3b0bec1c126a2")
+  (kernel! "sm_89" "bf16" "bf16" 128 "alien_fb_jag_attn_fwd_bf16_bf16_d128_sm_89" 27648 58406
+           "51e82d2f04e96a64ac4e253b609be7e227b3ce590a43fa874c3e7c88888d07b2")
+  (kernel! "sm_89" "bf16" "bf16" 192 "alien_fb_jag_attn_fwd_bf16_bf16_d192_sm_89" 40960 76039
+           "11741676c7acb0a047202680579a99179089860979dfc24f56048e0ad745c81d")
+  (kernel! "sm_89" "bf16" "bf16" 256 "alien_fb_jag_attn_fwd_bf16_bf16_d256_sm_89" 54272 67549
+           "c3d74fe917fb93b13c9d96ae1d81c5339f94dc2d351d8906af11087635197e02")
+  (kernel! "sm_89" "bf16" "e4m3" 0 "alien_fb_grouped_gemm_bf16_e4m3_sm_89" 0 129566
+           "53c48dbe8b41d3a481699af6550aa6f72f865123f4242ed217a00c2a91c03a6f")
+  (kernel! "sm_89" "bf16" "e4m3" 64 "alien_fb_jag_attn_fwd_bf16_e4m3_d64_sm_89" 14336 41104
+           "a6e0d19b1edc7e772b8829a5f5c6b3e16c5fef930bec78f34b42e1350e9cd185")
+  (kernel! "sm_89" "bf16" "e4m3" 128 "alien_fb_jag_attn_fwd_bf16_e4m3_d128_sm_89" 27648 58822
+           "0c5420431a5ab5308b318cfb2bbce2962fdb29907a1d7d45f7f7a986de750375")
+  (kernel! "sm_89" "bf16" "e4m3" 192 "alien_fb_jag_attn_fwd_bf16_e4m3_d192_sm_89" 40960 76663
+           "89781c7ee3a413c8c5f0c47ca4c8f8f9cf367f13a31ce31a04e3532e86564092")
+  (kernel! "sm_89" "bf16" "e4m3" 256 "alien_fb_jag_attn_fwd_bf16_e4m3_d256_sm_89" 54272 67965
+           "1169c39e6ea5d9618dc2a9e8ff4a6a9ff21c24ba4ece1cadb371458385280287")
+  (kernel! "sm_89" "bf16" "f32" 0 "alien_fb_grouped_gemm_bf16_f32_sm_89" 0 127773
+           "960e2153eeb36e5d7937acb2a77125c2d1ffa687199dec9fdd59a561ba60db84")
+  (kernel! "sm_89" "e4m3" "bf16" 0 "alien_fb_grouped_gemm_e4m3_bf16_sm_89" 0 143727
+           "81c0bdcba62826500baae1513fa5a12504626197ce0e12089f397d13528d3664")
+  (kernel! "sm_89" "e4m3" "bf16" 64 "alien_fb_jag_attn_fwd_e4m3_bf16_d64_sm_89" 8192 38195
+           "97c4632454c01424301fc1ab5b40f9152a356694aca5e6341d19ecb622d69d0b")
+  (kernel! "sm_89" "e4m3" "bf16" 128 "alien_fb_jag_attn_fwd_e4m3_bf16_d128_sm_89" 15360 51931
+           "5d7fef2de9d25ffb87e8275206adc7572341afa2bf6a648e45abec498f88930c")
+  (kernel! "sm_89" "e4m3" "bf16" 192 "alien_fb_jag_attn_fwd_e4m3_bf16_d192_sm_89" 22528 65744
+           "b8a915627ca5adf46a762ade67bf9c50196d4272b491dfc68909135e53b70504")
+  (kernel! "sm_89" "e4m3" "bf16" 256 "alien_fb_jag_attn_fwd_e4m3_bf16_d256_sm_89" 29696 57046
+           "5e0b42e568e75df20ec2978bbc010cf36598a8b1d9322bff14390622df406862")
+  (kernel! "sm_89" "e4m3" "e4m3" 0 "alien_fb_grouped_gemm_e4m3_e4m3_sm_89" 0 143727
+           "b82b1fcd5c8afc9a6813152e94d22b677b0c56f5647f9fc916c41a9cef6e4e08")
+  (kernel! "sm_89" "e4m3" "e4m3" 64 "alien_fb_jag_attn_fwd_e4m3_e4m3_d64_sm_89" 8192 38403
+           "aaecd3e62546cfd5eb965f8c786f1725522b9f69ddf6b6a0b4ba4c4ae0531c7c")
+  (kernel! "sm_89" "e4m3" "e4m3" 128 "alien_fb_jag_attn_fwd_e4m3_e4m3_d128_sm_89" 15360 52347
+           "c63d0d86890d425315ab5e53ea0b4fb717cd8d8624e3d22c7737ee14a85995bf")
+  (kernel! "sm_89" "e4m3" "e4m3" 192 "alien_fb_jag_attn_fwd_e4m3_e4m3_d192_sm_89" 22528 66368
+           "80254cc3760722240b59e473dcc385c92ecb7d321e6b9f9ba966caf2291a3238")
+  (kernel! "sm_89" "e4m3" "e4m3" 256 "alien_fb_jag_attn_fwd_e4m3_e4m3_d256_sm_89" 29696 57462
+           "4fa781aa0315d534ebef38c6d1b2780aa801c55c06511b3cc3a977c32b450381")
+  (kernel! "sm_89" "e4m3" "f32" 0 "alien_fb_grouped_gemm_e4m3_f32_sm_89" 0 141934
+           "417995fb8f331172dfca1306b48531e5f6a1bb1c9d03604129cb573fbb94654f")
+  (exact! "sm_89 bundle" (w/bundle "sm_89") 1355937
+          "c35463e45c2f48ecfbfdab300e998d6acaa5551613f0bcd549914f066b794c1f"))
+
+;; Check all 22 standalone specializations and the combined module for sm_80.
+(def- sm_80! () -> bool
+  (kernel! "sm_80" "bf16" "bf16" 0 "alien_fb_grouped_gemm_bf16_bf16_sm_80" 0 129566
+           "20c773d1111e57f132a671690b61b029818e3d9709d20cf1e00b0eb5188df836")
+  (kernel! "sm_80" "bf16" "bf16" 64 "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_80" 14336 40896
+           "ecb253006a72dcbf122c0d607cc846c6a10cd434078abedcaf61b46f6cc31542")
+  (kernel! "sm_80" "bf16" "bf16" 128 "alien_fb_jag_attn_fwd_bf16_bf16_d128_sm_80" 27648 58406
+           "8b123f8b5a4d813fd65070367f472f3a70f3a4153696e50e217a7df0a2b0f65c")
+  (kernel! "sm_80" "bf16" "bf16" 192 "alien_fb_jag_attn_fwd_bf16_bf16_d192_sm_80" 40960 76039
+           "758eed45dbaf1e56c2f8b5d4671279b80f0707703582399cdeddede60dffa96d")
+  (kernel! "sm_80" "bf16" "bf16" 256 "alien_fb_jag_attn_fwd_bf16_bf16_d256_sm_80" 54272 67549
+           "dd82baefd39ff061d0703fbaf5d84891d95e8cdfa38fb770ba73be556eee79eb")
+  (kernel! "sm_80" "bf16" "e4m3" 0 "alien_fb_grouped_gemm_bf16_e4m3_sm_80" 0 127700
+           "9a56307c1057665fff3df7b57826f925d407eb5c1e0ec4c1b320e2529d829fca")
+  (kernel! "sm_80" "bf16" "e4m3" 64 "alien_fb_jag_attn_fwd_bf16_e4m3_d64_sm_80" 14336 41622
+           "e21efdc7fa95ea88e6b143cc7d23e293d9e557e303f3f23e76f1b45089baa878")
+  (kernel! "sm_80" "bf16" "e4m3" 128 "alien_fb_jag_attn_fwd_bf16_e4m3_d128_sm_80" 27648 57820
+           "36ddbf3f45dc174cb65c73a207554fbdbea1dd888e51ce49c2809442df31843f")
+  (kernel! "sm_80" "bf16" "e4m3" 192 "alien_fb_jag_attn_fwd_bf16_e4m3_d192_sm_80" 40960 74141
+           "3ba39eeb74190bb14b5153de71ee84726f747578ae806bab4ad6ecd49dab2365")
+  (kernel! "sm_80" "bf16" "e4m3" 256 "alien_fb_jag_attn_fwd_bf16_e4m3_d256_sm_80" 54272 66963
+           "981debfab56c24fe1598bff29f16ff8f86250134d29e4e0dd3cd45c4a6844da2")
+  (kernel! "sm_80" "bf16" "f32" 0 "alien_fb_grouped_gemm_bf16_f32_sm_80" 0 127773
+           "952ae48de523408b0d9cee38bce4311be144888cf612c7448706d71ec86ab297")
+  (kernel! "sm_80" "e4m3" "bf16" 0 "alien_fb_grouped_gemm_e4m3_bf16_sm_80" 0 119622
+           "577491c045ad83e0134674e504eab2d14aa39524bd3fe6f53ca99654be87bc40")
+  (kernel! "sm_80" "e4m3" "bf16" 64 "alien_fb_jag_attn_fwd_e4m3_bf16_d64_sm_80" 14336 43075
+           "cde58617d7e335239d39d17636a884c54864fbcc511c6e587a035524939bb500")
+  (kernel! "sm_80" "e4m3" "bf16" 128 "alien_fb_jag_attn_fwd_e4m3_bf16_d128_sm_80" 27648 60585
+           "c0977dd87a1252d12f7e127d443eaa6176bc9ee114cedcd133d2a6404ded41fa")
+  (kernel! "sm_80" "e4m3" "bf16" 192 "alien_fb_jag_attn_fwd_e4m3_bf16_d192_sm_80" 40960 78218
+           "e2a12f84e235215778b7b74d4e465ec7916ace262e93325fcbbd4d0bd001f994")
+  (kernel! "sm_80" "e4m3" "bf16" 256 "alien_fb_jag_attn_fwd_e4m3_bf16_d256_sm_80" 54272 69728
+           "985f25a7a1506d2fca890608fbe8c735349203649594bb9f988aebb294585fda")
+  (kernel! "sm_80" "e4m3" "e4m3" 0 "alien_fb_grouped_gemm_e4m3_e4m3_sm_80" 0 115718
+           "e03e186fa10d40371d7853795d1dbaf5838611208f5ab27d0b5f081df59b9adf")
+  (kernel! "sm_80" "e4m3" "e4m3" 64 "alien_fb_jag_attn_fwd_e4m3_e4m3_d64_sm_80" 14336 41763
+           "155654d83a6d8cba148c873485e59efb35fb1a4ec487b38606df7af5ece367d5")
+  (kernel! "sm_80" "e4m3" "e4m3" 128 "alien_fb_jag_attn_fwd_e4m3_e4m3_d128_sm_80" 27648 57961
+           "bbf4b5b23bc0c40770a72d89016eec624b24d6ba2c68883b9f4c5971e5de1f72")
+  (kernel! "sm_80" "e4m3" "e4m3" 192 "alien_fb_jag_attn_fwd_e4m3_e4m3_d192_sm_80" 40960 74282
+           "32a3751d4e9bc8c3b8f3abb5b7a01591d8f3eef3d5c308fa775fe47cf8eb4784")
+  (kernel! "sm_80" "e4m3" "e4m3" 256 "alien_fb_jag_attn_fwd_e4m3_e4m3_d256_sm_80" 54272 67104
+           "ad8ffa9f1dd1007ac27cdd6914585825d2b0ece5f0bdb83ad79850e807e0ff84")
+  (kernel! "sm_80" "e4m3" "f32" 0 "alien_fb_grouped_gemm_e4m3_f32_sm_80" 0 117829
+           "1b51ab2e2b93c605ba8c31dd99a1fa91a0da46f278078ba023429ea31fbe9ab6")
+  (exact! "sm_80 bundle" (w/bundle "sm_80") 1324580
+          "2d829bc1564b50443416eca49f10a682eba93666ccc3da9cb347a29ba3dc7fa2"))
+
+;; Run all byte and argument validation checks.
+(def xa-cli-main () -> i64 (!io)
+  (check! "reject invalid argument combinations"
+    (not (or (w/valid? "sm_90" "bf16" "bf16" 64) (w/valid? "sm_80" "f32" "bf16" 0)
+             (w/valid? "sm_89" "e4m3" "f32" 128) (w/valid? "sm_90a" "bf16" "bf16" 96))))
+  (sm_90a!)
+  (sm_89!)
+  (sm_80!)
+  (print "WGMMA_PTX_PARITY_OK: 66 standalone kernels, 3 bundles")
+  0)
