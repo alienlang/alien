@@ -2644,12 +2644,12 @@
     (t
      (let* ((o (car args)) (tag (if (pairp o) (car o) nil)))
        (cond
+         ((or (eq tag 'var) (eq tag 'imm-i)) (xa-be-x64-fpx-args-priv-p (cdr args) rem p))
          ((or (eq tag 'imm-sym) (eq tag 'imm-data))
           (let* ((nm (xa-air-v-op-arg1 o)) (s (if (stringp nm) nm (str nm))))
             (if (if p (or (string-eq-at s 0 "rt_has_") (xa-sb-get-val s p) (and (not (stringp nm)) (xa-sb-get-val nm p)))
                   (xa-be-x64-fpx-private-label-p s))
-              t
-              (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))
+              t (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))
          ((eq tag 'blk-ref)
           (let ((a2 (xa-air-v-op-arg2 o)))
             (if (pairp a2)
@@ -2691,29 +2691,24 @@
 (def- xa-be-x64-fpx-user-needs-p (bs (b i64) (nb i64) is (i i64) (ni i64) p vt) -> bool
   (cond
     ((fx< i ni)
-     (let* ((in (vec-ref is i)) (op (xa-air-inst-op in)) (as (xa-air-inst-args in)))
-       (if (or (xa-be-x64-fpx-op-interesting-p op)
-               (and (stringp op) (fx>= (len op) 2) (fx= (char-code-at op 0) 118) (fx= (char-code-at op 1) 46)
-                    (fx= (xa-be-x64-fpx-vseed-bytes in vt) 64))
-               (and (pairp as)
-                    (or (and (let ((a0 (car as))) (or (not (pairp a0)) (eq (car a0) 'imm-str)))
-                             (xa-be-x64-fpx-rt-callee-priv-p op as p))
-                        (xa-be-x64-fpx-args-priv-p as nil p))))
-         t
-         (xa-be-x64-fpx-user-needs-p bs b nb is (fx+ i 1) ni p vt))))
+     (let* ((in (vec-ref is i)) (vp (vecp in)) (op (if vp (vec-ref in 2) (xa-air-inst-op in))) (as (if vp (vec-ref in 3) (xa-air-inst-args in)))
+            (op-hit (if (not (stringp op)) (xa-be-x64-fpx-op-interesting-p op)
+                      (let ((ol (len op))) (and (fx>= ol 2) (let ((c0 (byte op 0)))
+                        (cond ((fx= c0 108) (and (fx>= ol 5) (let ((c2 (byte op 2))) (or (fx= c2 102) (fx= c2 99) (and (fx= c2 115) (fx= ol 10) (fx= (byte op 3) 121)))) (xa-be-x64-fpx-op-interesting-p op)))
+                              ((fx= c0 118) (or (and (fx= (byte op 1) 46) (fx= (xa-be-x64-fpx-vseed-bytes in vt) 64)) (xa-be-x64-fpx-op-interesting-p op)))
+                              (t nil))))))))
+       (if (or op-hit (and (pairp as)
+                           (let* ((a0 (car as)) (p0 (pairp a0)) (t0 (if p0 (car a0) nil)) (r1 (cdr as)))
+                             (if (and p0 (or (eq t0 'var) (eq t0 'imm-i)) (or (null r1) (and (pairp r1) (null (cdr r1)) (let ((a1 (car r1))) (and (pairp a1) (or (eq (car a1) 'var) (eq (car a1) 'imm-i)))))))
+                               nil (or (and (or (not p0) (eq t0 'imm-str)) (xa-be-x64-fpx-rt-callee-priv-p op as p)) (xa-be-x64-fpx-args-priv-p as nil p))))))
+         t (xa-be-x64-fpx-user-needs-p bs b nb is (fx+ i 1) ni p vt))))
     ((fx>= b nb) nil)
-    (t
-     (let* ((blk (vec-ref bs b)) (tm (xa-air-blk-term blk)))
-       (if (or (xa-be-x64-fpx-params-zmm-p (xa-air-blk-params blk))
-               (and (not (null tm))
-                    (let ((tas (xa-air-term-args tm)))
-                      (or (and (pairp tas)
-                               (let ((a0 (car tas))) (or (not (pairp a0)) (eq (car a0) 'imm-str)))
-                               (xa-be-x64-fpx-rt-callee-priv-p (xa-air-term-op tm) tas p))
-                          (xa-be-x64-fpx-args-priv-p tas nil p)))))
-         t
-         (let ((nis (xa-air-blk-insts blk)))
-           (if (vecp nis) (xa-be-x64-fpx-user-needs-p bs (fx+ b 1) nb nis 0 (vec-len nis) p vt) t)))))))
+    (t (let* ((blk (vec-ref bs b)) (tm (xa-air-blk-term blk)))
+         (if (or (xa-be-x64-fpx-params-zmm-p (xa-air-blk-params blk))
+                 (and (not (null tm)) (let ((tas (xa-air-term-args tm)))
+                        (and (pairp tas) (or (and (let ((a0 (car tas))) (or (not (pairp a0)) (eq (car a0) 'imm-str))) (xa-be-x64-fpx-rt-callee-priv-p (xa-air-term-op tm) tas p))
+                                             (xa-be-x64-fpx-args-priv-p tas nil p))))))
+           t (let ((nis (xa-air-blk-insts blk))) (if (vecp nis) (xa-be-x64-fpx-user-needs-p bs (fx+ b 1) nb nis 0 (vec-len nis) p vt) t)))))))
 
 ;; Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
 (def xa-be-x64-legalize-fpx (orig p runtime)

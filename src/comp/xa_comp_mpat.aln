@@ -1756,10 +1756,34 @@
          (cons (cons (xa-mpat-pfill p (xa-mpat-ref-mark-slots (xa-mpat-pslots p) rtab nil)) (cdr (car cls))) acc))))
     (t (xa-mpat-ref-mark-cls (cdr cls) rtab (cons (car cls) acc)))))
 
+;; Read-only AST prescan: true when `cur` (list of forms) or `stk` (stack of remaining sibling lists) contains any
+;; unquoted `(match ...)`, `(if-match ...)`, or `(when-match ...)` form, matching `xa-mpat-ref-mark-eval` traversal.
+(def- xa-mpat-has-match-p (cur stk) -> bool
+  (cond
+    ((null (pairp cur)) (if (null stk) nil (xa-mpat-has-match-p (car stk) (cdr stk))))
+    ((pairp (car cur))
+     (let* ((e (car cur)) (hn (xa-mpat-hn e)))
+       (cond
+         ((equal hn "quote") (xa-mpat-has-match-p (cdr cur) stk))
+         ((or (equal hn "match") (equal hn "if-match") (equal hn "when-match")) t)
+         (t (xa-mpat-has-match-p e (if (pairp (cdr cur)) (cons (cdr cur) stk) stk))))))
+    (t (xa-mpat-has-match-p (cdr cur) stk))))
+
+;; Per-top-level-form driver for `xa-mpat-ref-mark`: skips forms without `match`/`if-match`/`when-match` without AST rebuild.
+(def- xa-mpat-ref-mark-forms (fs rtab acc chg)
+  (if (null fs) (if chg (reverse acc) nil)
+    (let ((f (car fs)))
+      (if (xa-mpat-has-match-p (list f) nil)
+        (xa-mpat-ref-mark-forms (cdr fs) rtab (cons (xa-mpat-ref-mark-eval f rtab nil) acc) t)
+        (xa-mpat-ref-mark-forms (cdr fs) rtab (cons f acc) chg)))))
+
 ;; Entry point used by `xa-ref-desugar` when the unit declares refined aliases; aliases whose bodies mention a
 ;; refined alias (`(type PosRec (record (:x Pos)))`) count as refined too.
 (def xa-mpat-ref-mark (forms rtab)
-  (if (null rtab) forms (xa-mpat-ref-mark-eval forms (xa-mpat-ref-closure (xa-mpat-alias-defs forms nil 0) rtab 0) nil)))
+  (if (or (null rtab) (not (xa-mpat-has-match-p forms nil))) forms
+    (let* ((rt1 (xa-mpat-ref-closure (xa-mpat-alias-defs forms nil 0) rtab 0))
+           (res (xa-mpat-ref-mark-forms forms rt1 nil nil)))
+      (if (null res) forms res))))
 
 ;; `(name . target)` of every plain or generic `(type Name Target)` / `(type (Name a ...) Target)` alias at top level
 ;; or in a module body.
