@@ -27,6 +27,7 @@
 (import sjson :as sjson)
 (import ml.math_pure :as mp)
 (import ml.tensor :as ten)
+(import ml.ops :as ops)
 (import ml.recsys :as rec)
 (import ml.data :as mdata)
 (import ml.recsys_serve :as rs)
@@ -223,7 +224,7 @@
          (b2 (rec/csr-bag-from-lengths (list (len (nth 2 sp))) (nth 2 sp) nil))
          (bags (put (put (put (map) "user" b0) "item" b1) "ctx" b2))
          (logits-t (rec/dlrm-forward-csr cfg params dense-t bags nil))
-         (logit (car (ten/tensor-to-list logits-t)))
+         (logit (car (ops/tensor-to-list logits-t)))
          (prob (mp/sigmoid logit)))
     (cons logit prob)))
 

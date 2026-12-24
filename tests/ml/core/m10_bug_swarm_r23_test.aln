@@ -80,7 +80,7 @@
 
 ;; Evaluates a tensor in pure mode and returns its flat element list.
 (def eval-list ((x ten/Tensor)) -> (list any)
-  (ten/tensor-to-list (ten/ml-eval-pure x)))
+  (ops/tensor-to-list (ops/ml-eval-pure x)))
 
 ;; ---------------------------------------------------------------------------
 ;; R1-R3: pure recsys model and metric regressions

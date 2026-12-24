@@ -827,7 +827,7 @@
 ;; Serializes pure tensor fixtures without losing shape or row-major ordering.
 (def- fixture-tensor ((x ten/Tensor)) -> (map str any)
   (put (put (map) "shape" (apply vec (ten/tensor-shape x)))
-       "values" (apply vec (ten/tensor-to-list x))))
+       "values" (apply vec (ops/tensor-to-list x))))
 
 ;; Pairs each initial parameter with its name so the reference starts at the same weights.
 (def- fixture-params ((keys (list str)) (values (list ten/Tensor))
@@ -848,7 +848,7 @@
              (_ (assert-true "PyTorch DLRM requires ALIEN_ML_THREADS in 1..16" (and (fx> nt 0) (fx<= nt 16))))
              (_py (assert-true "PyTorch DLRM executable is missing" (sh/exec-p py)))
              (req (map "params" p "dense_x" (fixture-tensor x) "labels" (fixture-tensor labels)
-                       "triu" (apply vec (ten/tensor-to-list triu)) "lengths" (apply vec lens)
+                       "triu" (apply vec (ops/tensor-to-list triu)) "lengths" (apply vec lens)
                        "u_ids" (apply vec uids) "i_ids" (apply vec iids)
                        "f32_losses" (apply vec (car f32-run)) "bf16_losses" (apply vec (car bf16-run))
                        "f32_state" (cdr f32-run) "bf16_state" (cdr bf16-run)

@@ -118,7 +118,7 @@
 (def to-host-list! (sess t-val) (!io !fs-ro !net !try)
   (if (ten/tensor-is-rt-p t-val)
     (assert-ok "ml-to-host-list!" (ex/ml-to-host-list! sess t-val))
-    (ten/tensor-to-list (ten/ml-eval-pure t-val))))
+    (ops/tensor-to-list (ops/ml-eval-pure t-val))))
 
 ;; Fetches each daemon tensor in xs to a host list in order.
 (def fetch-list-loop! (sess xs acc) (!io !fs-ro !net !try)
@@ -181,8 +181,8 @@
          (label (cat "cuda hstu decomposition norm" (str nm) (if causal " causal " " noncausal ") (str bias-kind))))
     (assert-true (cat label " decomposes") (not (null dec)))
     (assert-close-list label
-                       (ten/tensor-to-list (ten/ml-eval-pure dec))
-                       (ten/tensor-to-list (ten/ml-eval-pure tn))
+                       (ops/tensor-to-list (ops/ml-eval-pure dec))
+                       (ops/tensor-to-list (ops/ml-eval-pure tn))
                        1.0e-5)))
 
 ;; Runs the decomposition parity cases over every norm mode, both causal settings and all bias layouts, and checks
@@ -391,14 +391,14 @@
              nil))
          (pure-diffs
            (if run-pure-p
-             (let* ((po (ten/tensor-to-list (fh/eval-hstu-attn-fwd q k v offs b-opt scale norm-mode causal-p max-s)))
+             (let* ((po (ops/tensor-to-list (fh/eval-hstu-attn-fwd q k v offs b-opt scale norm-mode causal-p max-s)))
                     (pb (fh/eval-hstu-attn-bwd dout q k v offs b-opt scale norm-mode causal-p max-s))
                     (d0 (assert-close-list (cat label " pure O vs rt") po rt-o tol))
-                    (d1 (assert-close-list (cat label " pure dQ vs rt") (ten/tensor-to-list (car pb)) rt-dq tol))
-                    (d2 (assert-close-list (cat label " pure dK vs rt") (ten/tensor-to-list (car (cdr pb))) rt-dk tol))
-                    (d3 (assert-close-list (cat label " pure dV vs rt") (ten/tensor-to-list (car (cdr (cdr pb)))) rt-dv tol))
+                    (d1 (assert-close-list (cat label " pure dQ vs rt") (ops/tensor-to-list (car pb)) rt-dq tol))
+                    (d2 (assert-close-list (cat label " pure dK vs rt") (ops/tensor-to-list (car (cdr pb))) rt-dk tol))
+                    (d3 (assert-close-list (cat label " pure dV vs rt") (ops/tensor-to-list (car (cdr (cdr pb)))) rt-dv tol))
                     (d4 (if has-b
-                          (assert-close-list (cat label " pure dB vs rt") (ten/tensor-to-list (car (cdr (cdr (cdr pb))))) rt-db tol)
+                          (assert-close-list (cat label " pure dB vs rt") (ops/tensor-to-list (car (cdr (cdr (cdr pb))))) rt-db tol)
                           0.0)))
                (list d0 d1 d2 d3 d4))
              nil))
@@ -538,10 +538,10 @@
          (rt-res (run-and-fetch-all! sess (list y packed)))
          (rt-o (car rt-res))
          (rt-g (car (cdr rt-res)))
-         (po (ten/tensor-to-list (fh/eval-hstu-attn-fwd q k v offs nil scale 0 t max-s)))
+         (po (ops/tensor-to-list (fh/eval-hstu-attn-fwd q k v offs nil scale 0 t max-s)))
          (pb (fh/eval-hstu-attn-bwd dout q k v offs nil scale 0 t max-s))
-         (pg (append (ten/tensor-to-list (car pb))
-                     (append (ten/tensor-to-list (car (cdr pb))) (ten/tensor-to-list (car (cdr (cdr pb)))))))
+         (pg (append (ops/tensor-to-list (car pb))
+                     (append (ops/tensor-to-list (car (cdr pb))) (ops/tensor-to-list (car (cdr (cdr pb)))))))
          (d-o (assert-close-list (cat label " O daemon vs pure") rt-o po 2.0e-5))
          (d-g (assert-close-list (cat label " dQ|dK|dV daemon vs pure") rt-g pg 2.0e-5)))
     (print (cat "  [OK] " label ": causally unreachable rows stay finite (O diff=" (str d-o) ", grad diff=" (str d-g) ")"))
@@ -802,7 +802,7 @@
          (_eq1 (assert-eq "simt_sim == ptx_interp sm_80 (causal)" out-sim-c out-p80-c))
          (_eq2 (assert-eq "simt_sim == ptx_interp sm_90 (causal)" out-sim-c out-p90-c))
          ;; Compare GPU kernel output vs pure eval-hstu-attn-fwd
-         (ref-c (ten/tensor-to-list
+         (ref-c (ops/tensor-to-list
                   (fh/eval-hstu-attn-fwd
                     (ten/tensor-from-f32-list (list total-l h d) q-xs)
                     (ten/tensor-from-f32-list (list total-l h d) k-xs)
@@ -818,7 +818,7 @@
          (out-sim-nc (pvec-to-list (sim/simbuf-data (get (car (cdr r-sim-nc)) "out"))))
          (out-p80-nc (pvec-to-list (sim/simbuf-data (get (car (cdr r-p80-nc)) "out"))))
          (_eq3 (assert-eq "simt_sim == ptx_interp sm_80 (non-causal)" out-sim-nc out-p80-nc))
-         (ref-nc (ten/tensor-to-list
+         (ref-nc (ops/tensor-to-list
                    (fh/eval-hstu-attn-fwd
                      (ten/tensor-from-f32-list (list total-l h d) q-xs)
                      (ten/tensor-from-f32-list (list total-l h d) k-xs)

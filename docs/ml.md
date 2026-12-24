@@ -707,6 +707,8 @@ In Alien-ML, `autograd` operates on **immutable 120-bit content-addressed DAGs**
    - Nested traces with distinct tags (`ag.grad_tagged(..., "inner")` inside `ag.grad_tagged(..., "outer")`) isolate inner differentiation from outer variables.
    - Outer `backward` treats inner `TagLeaf` nodes as transparent identity ops so `grad(grad(f))` flows cleanly back to `x`.
 
+For dense models, pair `ml.autograd/value-and-grad-core` with `ml.ops/ml-eval-core` or `ml.ops/tensor-to-list-core`. These handle primitives, softmax, RMSNorm and LayerNorm without linking the audio, convolution, attention or recommendation kernels. Use `ml.autograd/value-and-grad` and `ml.ops/ml-eval-pure` (or `ml.ops/tensor-to-list`) for arbitrary supported graphs. `ml.tensor/ml-eval-pure` is primitive-only.
+
 Look at [`examples/ml/guide/guide_02_autograd.aln`](../examples/ml/guide/guide_02_autograd.aln) rendered verbatim as Python. Notice the renderer header: **`0 effectful`** (it compiles cleanly with `--caps none`):
 
 ```python
@@ -734,25 +736,29 @@ def block_loss(params, x, target):
 
 # Evaluates a scalar Tensor purely in-process with zero runtime side effects.
 def eval_scalar(t):
-    return head(ten.tensor_to_list(ten.ml_eval_pure(t)))
+    return head(f.tensor_to_list_core(t))
 
 # Verifies 1st-order PyTree AD, 2nd-order grad(grad(f)), tied weights, and nested TagLeaf isolation.
 def main() -> str:
     params = init_block(4, 8)
     x = ten.tensor_from_f32_list([2, 4], [0.5, -0.2, 0.3, 0.8, -0.4, 0.6, -0.1, 0.2])
     target = ten.tensor_from_f32_list([2, 4], [0.2, 0.1, -0.3, 0.5, 0.1, 0.3, 0.2, -0.2])
-    vg = ag.value_and_grad((lambda p: block_loss(p, x, target)), params)
+    vg = ag.value_and_grad_core((lambda p: block_loss(p, x, target)), params)
     loss_val = eval_scalar(head(vg))
-    g_norm = ten.tensor_to_list(ten.ml_eval_pure(tail(vg).get("norm")))
-    g_down = ten.tensor_to_list(ten.ml_eval_pure(tail(vg).get("mlp").get("w_down")))
+    g_norm = f.tensor_to_list_core(tail(vg).get("norm"))
+    g_down = f.tensor_to_list_core(tail(vg).get("mlp").get("w_down"))
     w0 = ten.tensor_from_f64_list([2], [2.0, -1.0])
     three = ten.tensor_full([2], sym("f64"), 3.0)
-    g_tied = ten.tensor_to_list(ten.ml_eval_pure(ag.grad((lambda w: f.t_sum(f.t_add(f.t_mul(w, w), f.t_mul(three, w)), None, None)), w0)))
+    g_tied = f.tensor_to_list_core(ag.grad_core((lambda w: f.t_sum(f.t_add(f.t_mul(w, w), f.t_mul(three, w)), None, None)), w0))
     x0 = ten.tensor_full(None, sym("f64"), 2.5)
-    d2x = eval_scalar(ag.grad_tagged((lambda z: ag.grad_tagged((lambda u: f.t_mul(f.t_mul(u, u), u)), z, "d1")), x0, "d2"))
+    d2x = eval_scalar(ag.grad_core_tagged(
+        (lambda z: ag.grad_core_tagged((lambda u: f.t_mul(f.t_mul(u, u), u)), z, "d1")),
+        x0,
+        "d2"
+    ))
     one = ten.tensor_full(None, sym("f64"), 1.0)
-    sp = eval_scalar(ag.grad_tagged(
-        (lambda a: f.t_mul(a, ag.grad_tagged((lambda b: f.t_mul(a, b)), one, "inner"))),
+    sp = eval_scalar(ag.grad_core_tagged(
+        (lambda a: f.t_mul(a, ag.grad_core_tagged((lambda b: f.t_mul(a, b)), one, "inner"))),
         one,
         "outer"
     ))

@@ -184,7 +184,7 @@
          (ha (up! sess as))
          (hb (up! sess bs))
          (g (run1! sess (cat "GEMM " (hr ha) " " (hr hb) " " (str m) " " (str n) " " (str k) " 0 0")))
-         (ref (ten/tensor-to-list (ops/t-matmul (ten/tensor-from-f64-list (list m k) as)
+         (ref (ops/tensor-to-list (ops/t-matmul (ten/tensor-from-f64-list (list m k) as)
                                                 (ten/tensor-from-f64-list (list k n) bs))))
          (bad (ref-diff-loop g ref 0 (f64* 2.0e-7 (f64 k)))))
     (assert-true (cat "gemm M=" (str m) " N=" (str n) " K=" (str k) " vs pure reference (idx "
@@ -334,7 +334,7 @@
                              (if ta "1" "0") " " (if tb "1" "0"))))
          (at (ten/tensor-from-f64-list (if ta (list k m) (list m k)) as))
          (bt (ten/tensor-from-f64-list (if tb (list n k) (list k n)) bs))
-         (ref (ten/tensor-to-list (ops/t-matmul (if ta (ten/t-transpose at 0 1) at)
+         (ref (ops/tensor-to-list (ops/t-matmul (if ta (ten/t-transpose at 0 1) at)
                                                 (if tb (ten/t-transpose bt 0 1) bt))))
          (bad (ref-diff-loop g ref 0 (f64* 2.0e-7 (f64 k)))))
     (assert-true (cat "gemm " (str m) "x" (str n) "x" (str k) " ta=" (if ta "1" "0") " tb=" (if tb "1" "0")

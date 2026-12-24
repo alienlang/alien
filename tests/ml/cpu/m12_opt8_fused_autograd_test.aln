@@ -88,7 +88,7 @@
 
 ;; Evaluates a tensor with the pure (hint-ignoring) reference evaluator.
 (def- tl ((x ten/Tensor)) -> (list any)
-  (ten/tensor-to-list x))
+  (ops/tensor-to-list x))
 
 ;; Maps tl over a list of tensors.
 (def- tls ((xs (list ten/Tensor))) -> (list any)

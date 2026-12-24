@@ -1,0 +1,41 @@
+;;; tests/ml/cpu/ml_deferred_ops.aln -- Pure --caps none probe for deferred conv and fused pure-eval ops.
+;;;
+;;; Run with --caps none. The deferred and fused kernels, direct conv expansion, autograd, and graph
+;;; capture all stay pure, and no node carries a closure that a pure program could be tricked into running.
+
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.graph :as gr)
+
+;; Compares two numeric lists elementwise within tol.
+(def- close-loop ((xs (list any)) (ys (list f64)) (tol f64)) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    (t (let ((d (f64- (car xs) (car ys))))
+         (and (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol)) (close-loop (cdr xs) (cdr ys) tol))))))
+
+;; Evaluates deferred, fused, tagged, and captured graphs purely and returns the success marker.
+(def main () -> str
+  (let* ((x (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 2.0 3.0 4.0)))
+         (ct (ops/t-conv-transpose2d x x (ten/tensor-from-f32-list '(1) '(1.0)) 0 0))
+         (is (ops/t-istft (ten/tensor-from-f64-list '(1 3) '(4.0 0.0 0.0)) (ten/tensor-zeros '(1 3) 'f64)
+                          (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) 4 4 nil 0))
+         (q (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 0.0 0.0 1.0)))
+         (gs (ag/grad (lambda (ps) (ops/t-sum (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) nil 0 0) nil nil)) (list x x)))
+         (cap (gr/ml-capture "ml_deferred" 1
+                             (lambda (ps) (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) nil 1 1))
+                             (list (list "x" 'f32 '(1 1 2 2)) (list "w" 'f32 '(1 1 3 3))) nil)))
+    (if (and (null (ten/tensor-storage ct)) (null (ten/tensor-storage is))
+             (close-loop (ten/tensor-to-list (ops/ml-eval-pure (ops/t-sum (ops/t-mul ct (ten/tensor-full '() 'f32 2.0)) nil nil)))
+                         '(218.0) 0.0)
+             (close-loop (ten/tensor-to-list (ops/ml-eval-pure is)) '(1.0 1.0 1.0 1.0) 1.0e-12)
+             (close-loop (ten/tensor-to-list (ops/ml-eval-pure (ops/t-sum (ops/t-sdpa q q q nil nil) nil nil))) '(2.0) 1.0e-6)
+             (close-loop (ten/tensor-to-list (ops/ml-eval-pure (ops/t-softmax (ten/tensor-from-f32-list '(1 2) '(0.0 0.0)) -1)))
+                         '(0.5 0.5) 1.0e-7)
+             (fx= (len (ten/tensor-to-list (ops/ml-eval-pure (nth 0 gs)))) 4)
+             (eq (car cap) 'ok)
+             (not (null (ops/expand-conv-op ct))))
+      "ML_DEFERRED_OPS_CAPS_NONE_OK"
+      (error "ml_deferred_ops: pure probe mismatch"))))

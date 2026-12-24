@@ -151,7 +151,7 @@
 
 ;; Evaluates a lazy Tensor to a flat f64 list via pure CPU evaluator.
 (def- eval-list ((tn ten/Tensor)) -> (list any)
-  (ten/tensor-to-list (ten/ml-eval-pure tn)))
+  (ops/tensor-to-list (ops/ml-eval-pure tn)))
 
 ;; Verified GirKernel of ast.
 (def- kern ((label str) (ast any)) -> ir/GirKernel (assert-ok label (sln/swish-ln-verify-gir ast)))

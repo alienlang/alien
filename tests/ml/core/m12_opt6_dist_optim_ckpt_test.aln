@@ -143,8 +143,8 @@
 ;; Compares a nonzero-offset view with the same values independently materialized at offset zero.
 (def- test-ckpt-view ((dt sym)) -> any
   (let* ((xs (list (num/f64-neg-zero) 0.5 -2.0 (num/f64-inf) (num/f64-nan)))
-         (real (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f64-list '(5) xs) dt)))
-         (parent (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f64-list '(7) (cons 9.0 (append xs '(8.0)))) dt)))
+         (real (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f64-list '(5) xs) dt)))
+         (parent (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f64-list '(7) (cons 9.0 (append xs '(8.0)))) dt)))
          (view (ten/t-slice parent 0 1 6))
          (vraw (unwrap "encode view" (ckpt/safetensors-encode (put (map) "w" view) nil)))
          (rraw (unwrap "encode dense" (ckpt/safetensors-encode (put (map) "w" real) nil)))
@@ -172,12 +172,12 @@
   (test-ckpt-view 'bf16)
   (test-ckpt-view 'f32)
   (test-ckpt-view 'f64)
-  (let* ((backing (ten/ml-eval-pure (ten/tensor-arange 262 'f32)))
+  (let* ((backing (ops/ml-eval-pure (ten/tensor-arange 262 'f32)))
          (view (ten/t-slice backing 0 3 260))
          (raw (unwrap "encode block" (ckpt/safetensors-encode (put (map) "w" view) nil)))
          (payload (sub raw (fx+ 8 (bytes-u32-at raw 0)) (len raw))))
     (check "F32 checkpoint flushes an exact 256-word block and preserves the remainder"
-           (equal payload (f32-reference (ten/tensor-to-list view) nil)))))
+           (equal payload (f32-reference (ops/tensor-to-list view) nil)))))
 
 ;; Interleaves NaNs, signed zeros, infinities and ordered numbers across every ring chunk.
 (def- rank-values ((rank i64) (i i64) (acc (list f64))) -> (list f64)
@@ -250,7 +250,7 @@
 ;; Reports warm F32 encode time and a byte fingerprint for A/B comparisons, without a timing assertion.
 (def checkpoint-encode-bench ((n i64) (rounds i64) (offset i64)) -> i64 !io
   (let* ((end (fx+ n offset))
-         (base (ten/ml-eval-pure (ten/tensor-arange end 'f32)))
+         (base (ops/ml-eval-pure (ten/tensor-arange end 'f32)))
          (view (if (fx= offset 0) base (ten/t-slice base 0 offset end)))
          (params (put (map) "w" view))
          (warm (bench-encode-loop params 1 ""))

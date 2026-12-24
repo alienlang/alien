@@ -188,27 +188,27 @@
          (vg-sum (ag/value-and-grad
                    (lambda (t0) (ops/t-sum (ops/t-mul (rec/embedding-bag-fwd t0 bag 'sum) probe-w) nil nil))
                    tbl))
-         (out-sum (ten/tensor-to-list (ten/ml-eval-pure (rec/embedding-bag-fwd tbl bag 'sum))))
-         (grad-sum (ten/tensor-to-list (ten/ml-eval-pure (cdr vg-sum))))
+         (out-sum (ops/tensor-to-list (ops/ml-eval-pure (rec/embedding-bag-fwd tbl bag 'sum))))
+         (grad-sum (ops/tensor-to-list (ops/ml-eval-pure (cdr vg-sum))))
          ;; MEAN forward + backward (includes empty bag 1 -> exact 0.0, no NaN)
          (vg-mean (ag/value-and-grad
                     (lambda (t0) (ops/t-sum (ops/t-mul (rec/embedding-bag-fwd t0 bag 'mean) probe-w) nil nil))
                     tbl))
-         (out-mean (ten/tensor-to-list (ten/ml-eval-pure (rec/embedding-bag-fwd tbl bag 'mean))))
-         (grad-mean (ten/tensor-to-list (ten/ml-eval-pure (cdr vg-mean))))
+         (out-mean (ops/tensor-to-list (ops/ml-eval-pure (rec/embedding-bag-fwd tbl bag 'mean))))
+         (grad-mean (ops/tensor-to-list (ops/ml-eval-pure (cdr vg-mean))))
          ;; Weighted SUM forward + backward
          (vg-wsum (ag/value-and-grad
                     (lambda (t0) (ops/t-sum (ops/t-mul (rec/embedding-bag-fwd t0 wbag 'sum) probe-w) nil nil))
                     tbl))
-         (out-wsum (ten/tensor-to-list (ten/ml-eval-pure (rec/embedding-bag-fwd tbl wbag 'sum))))
-         (grad-wsum (ten/tensor-to-list (ten/ml-eval-pure (cdr vg-wsum))))
+         (out-wsum (ops/tensor-to-list (ops/ml-eval-pure (rec/embedding-bag-fwd tbl wbag 'sum))))
+         (grad-wsum (ops/tensor-to-list (ops/ml-eval-pure (cdr vg-wsum))))
          ;; All-empty bags (L = 0) edge case
          (empty-bag (rec/jagged-bag-from-lengths '(0 0 0) '() nil))
          (vg-empty (ag/value-and-grad
                      (lambda (t0) (ops/t-sum (rec/embedding-bag-fwd t0 empty-bag 'mean) nil nil))
                      tbl))
-         (out-empty (ten/tensor-to-list (ten/ml-eval-pure (rec/embedding-bag-fwd tbl empty-bag 'mean))))
-         (grad-empty (ten/tensor-to-list (ten/ml-eval-pure (cdr vg-empty)))))
+         (out-empty (ops/tensor-to-list (ops/ml-eval-pure (rec/embedding-bag-fwd tbl empty-bag 'mean))))
+         (grad-empty (ops/tensor-to-list (ops/ml-eval-pure (cdr vg-empty)))))
     (assert-allclose "eb-sum-fwd" out-sum (json-f64-list (get eb "out_sum")) 1e-5 1e-6)
     (assert-allclose "eb-sum-bwd" grad-sum (json-f64-list (get eb "grad_sum")) 1e-5 1e-6)
     (assert-allclose "eb-mean-fwd" out-mean (json-f64-list (get eb "out_mean")) 1e-5 1e-6)
@@ -216,7 +216,7 @@
     (assert-allclose "eb-wsum-fwd" out-wsum (json-f64-list (get eb "out_wsum")) 1e-5 1e-6)
     (assert-allclose "eb-wsum-bwd" grad-wsum (json-f64-list (get eb "grad_wsum")) 1e-5 1e-6)
     (assert-allclose "eb-all-empty-fwd" out-empty '(0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0.0 0.0)
-    (assert-allclose "eb-all-empty-bwd" grad-empty (ten/tensor-to-list (ten/tensor-zeros '(8 4) 'f32)) 0.0 0.0)
+    (assert-allclose "eb-all-empty-bwd" grad-empty (ops/tensor-to-list (ten/tensor-zeros '(8 4) 'f32)) 0.0 0.0)
     (print "  [OK] T1 EmbeddingBag (sum, mean, weighted, empty-bag, L=0) forward+backward == PyTorch")))
 
 ;; ---------------------------------------------------------------------------
@@ -229,11 +229,11 @@
          (logits (ten/tensor-from-f32-list '(5) (json-f64-list (get sec "logits"))))
          (targets (ten/tensor-from-f32-list '(5) (json-f64-list (get sec "targets"))))
          (weights (ten/tensor-from-f32-list '(5) (json-f64-list (get sec "weights"))))
-         (bce-none (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits logits targets weights 'none))))
+         (bce-none (ops/tensor-to-list (ops/ml-eval-pure (rec/bce-with-logits logits targets weights 'none))))
          (vg-bce (ag/value-and-grad (lambda (l) (rec/bce-with-logits l targets weights 'mean)) logits))
-         (bce-mean (car (ten/tensor-to-list (ten/ml-eval-pure (car vg-bce)))))
-         (bce-grad (ten/tensor-to-list (ten/ml-eval-pure (cdr vg-bce))))
-         (ne-val (car (ten/tensor-to-list (ten/ml-eval-pure (rec/normalized-entropy logits targets weights 1e-7)))))
+         (bce-mean (car (ops/tensor-to-list (ops/ml-eval-pure (car vg-bce)))))
+         (bce-grad (ops/tensor-to-list (ops/ml-eval-pure (cdr vg-bce))))
+         (ne-val (car (ops/tensor-to-list (ops/ml-eval-pure (rec/normalized-entropy logits targets weights 1e-7)))))
          ;; Low-Rank DCN forward + backward
          (x0 (ten/tensor-from-f32-list '(3 6) (json-f64-list (get sec "dcn_x0"))))
          (x (ten/tensor-from-f32-list '(3 6) (json-f64-list (get sec "dcn_x"))))
@@ -241,15 +241,15 @@
          (v (ten/tensor-from-f32-list '(6 2) (json-f64-list (get sec "dcn_v"))))
          (b (ten/tensor-from-f32-list '(6) (json-f64-list (get sec "dcn_b"))))
          (dcn-p (put (put (put (put (make-map) "x0" x0) "u" u) "v" v) "b" b))
-         (dcn-out (ten/tensor-to-list (ten/ml-eval-pure (rec/low-rank-dcn-layer-fwd u v b x0 x))))
+         (dcn-out (ops/tensor-to-list (ops/ml-eval-pure (rec/low-rank-dcn-layer-fwd u v b x0 x))))
          (vg-dcn (ag/value-and-grad
                    (lambda (pm)
                      (let ((y (rec/low-rank-dcn-layer-fwd (get pm "u") (get pm "v") (get pm "b") (get pm "x0") x)))
                        (ops/t-mean (ops/t-mul y y) nil nil)))
                    dcn-p))
-         (gx0 (ten/tensor-to-list (ten/ml-eval-pure (get (cdr vg-dcn) "x0"))))
-         (gu (ten/tensor-to-list (ten/ml-eval-pure (get (cdr vg-dcn) "u"))))
-         (gv (ten/tensor-to-list (ten/ml-eval-pure (get (cdr vg-dcn) "v")))))
+         (gx0 (ops/tensor-to-list (ops/ml-eval-pure (get (cdr vg-dcn) "x0"))))
+         (gu (ops/tensor-to-list (ops/ml-eval-pure (get (cdr vg-dcn) "u"))))
+         (gv (ops/tensor-to-list (ops/ml-eval-pure (get (cdr vg-dcn) "v")))))
     (assert-allclose "bce-none" bce-none (json-f64-list (get sec "bce_none")) 1e-5 1e-6)
     (assert-allclose "bce-mean" (list bce-mean) (list (to-f64 (get sec "bce_mean"))) 1e-5 1e-6)
     (assert-allclose "bce-grad" bce-grad (json-f64-list (get sec "bce_grad")) 1e-5 1e-6)
@@ -356,8 +356,8 @@
          (vg-pure (ag/value-and-grad
                     (lambda (p) (rec/dlrm-loss cfg p dense-x-h bags-h labels-h weights-h nil))
                     host-params))
-         (g-t0-pure (ten/tensor-to-list (ten/ml-eval-pure (get (get (cdr vg-pure) "sparse") "t0"))))
-         (g-over1-pure (ten/tensor-to-list (ten/ml-eval-pure (get (get (cdr vg-pure) "dense") "over_arch.1.w"))))
+         (g-t0-pure (ops/tensor-to-list (ops/ml-eval-pure (get (get (cdr vg-pure) "sparse") "t0"))))
+         (g-over1-pure (ops/tensor-to-list (ops/ml-eval-pure (get (get (cdr vg-pure) "dense") "over_arch.1.w"))))
          (_ (assert-allclose "dlrm-pure-grad-t0" g-t0-pure (json-f64-list (get dg "step1_grad_t0")) 1e-4 1e-5))
          (_ (assert-allclose "dlrm-pure-grad-over1" g-over1-pure (json-f64-list (get dg "step1_grad_over1_w")) 1e-4 1e-5))
          ;; Runtime 5-step trajectory with RowWiseAdagrad + Adam + :donate
@@ -399,7 +399,7 @@
     (assert-allclose "dlrm-final-t0" final-t0 (json-f64-list (get dg "final_t0")) 1e-4 1e-4)
     (assert-allclose "dlrm-final-over1" final-over1 (json-f64-list (get dg "final_over1_w")) 1e-4 1e-4)
     (assert-allclose "dlrm-ckpt-roundtrip"
-                     (ten/tensor-to-list (get (get reloaded "sparse") "t0"))
+                     (ops/tensor-to-list (get (get reloaded "sparse") "t0"))
                      final-t0 0.0 0.0)
     (print "  [OK] T3 DLRM 5-step training (RowWiseAdagrad + Adam + NE + :donate + safetensors) == PyTorch")))
 
@@ -634,20 +634,20 @@
 (def test-adversarial-regressions () (!io !try)
   (let* (;; 1. Zero-vector l2-normalize has exact finite gradients (no NaN)
          (z2 (ten/tensor-zeros '(1 2) 'f32))
-         (g-l2 (ten/tensor-to-list
-                 (ten/ml-eval-pure
+         (g-l2 (ops/tensor-to-list
+                 (ops/ml-eval-pure
                    (cdr (ag/value-and-grad (lambda (a) (ops/t-sum (rec/l2-normalize a 1e-6) nil nil)) z2)))))
          (_ (assert-allclose "l2-zero-grad" g-l2 '(1000000.0 1000000.0) 1e-5 1e-2))
          ;; 2. NormalizedEntropy all-positive labels with tiny eps=1e-12 stays finite (no f32 1-eps==1 NaN)
-         (ne-pos (car (ten/tensor-to-list
-                        (ten/ml-eval-pure
+         (ne-pos (car (ops/tensor-to-list
+                        (ops/ml-eval-pure
                           (rec/normalized-entropy (ten/tensor-zeros '(2) 'f32)
                                                   (ten/tensor-ones '(2) 'f32)
                                                   nil 1e-12)))))
          (_ (assert-true "ne-all-pos-finite" (and (num/f64-finite-p ne-pos) (f64> ne-pos 1.0))))
          ;; 3. BCEWithLogits tail accuracy at logit=20, target=1 preserves non-zero log1p(exp(-20))
-         (bce20 (car (ten/tensor-to-list
-                       (ten/ml-eval-pure
+         (bce20 (car (ops/tensor-to-list
+                       (ops/ml-eval-pure
                          (rec/bce-with-logits (ten/tensor-from-f32-list '(1) '(20.0))
                                               (ten/tensor-from-f32-list '(1) '(1.0))
                                               nil 'none)))))
@@ -675,13 +675,13 @@
          (ebc (rec/embedding-bag-collection-fwd (put (make-map) "shared" tbl)
                                                 '(("f0" . "shared") ("f1" . "shared"))
                                                 bags 'sum))
-         (_ (assert-allclose "ebc-f0" (ten/tensor-to-list (ten/ml-eval-pure (get ebc "f0"))) '(4.0 6.0) 1e-6 1e-6))
-         (_ (assert-allclose "ebc-f1" (ten/tensor-to-list (ten/ml-eval-pure (get ebc "f1"))) '(7.0 8.0) 1e-6 1e-6))
+         (_ (assert-allclose "ebc-f0" (ops/tensor-to-list (ops/ml-eval-pure (get ebc "f0"))) '(4.0 6.0) 1e-6 1e-6))
+         (_ (assert-allclose "ebc-f1" (ops/tensor-to-list (ops/ml-eval-pure (get ebc "f1"))) '(7.0 8.0) 1e-6 1e-6))
          (ada-p (put (make-map) "w" (ten/tensor-from-f32-list '(2) '(1.0 2.0))))
          (ada-g (put (make-map) "w" (ten/tensor-from-f32-list '(2) '(0.5 -1.0))))
          (ada-st (rec/adagrad-init ada-p 0.0))
          (ada-u (rec/adagrad-step ada-p ada-g ada-st 0.1 0.0 0.0 1e-10))
-         (_ (assert-allclose "adagrad-step1" (ten/tensor-to-list (ten/ml-eval-pure (get (car ada-u) "w")))
+         (_ (assert-allclose "adagrad-step1" (ops/tensor-to-list (ops/ml-eval-pure (get (car ada-u) "w")))
                              '(0.9 2.1) 1e-5 1e-5))
          ;; 6. GPU EmbeddingBag checked-mode OOB index and reversed offsets trigger errflag != 0
          (k (assert-ok "parse-eb-oob" (gpu/parse-kernel (rec/kernel-embedding-bag-sum-f32))))
@@ -725,10 +725,10 @@
                (lambda (p) (ops/t-sum (rec/embedding-bag-fwd p bag 'mean) nil nil)) table))
          (pooled (rec/embedding-bag-fwd table bag 'mean))
          (bad (rec/jagged-bag-from-lengths '(1 1) '(0 3) nil))
-         (oob (xa-try (lambda () (ten/ml-eval-pure (rec/embedding-bag-fwd table bad 'sum)))))
+         (oob (xa-try (lambda () (ops/ml-eval-pure (rec/embedding-bag-fwd table bad 'sum)))))
          (bad-offsets (xa-try (lambda () (rec/jagged-bag-from-offsets '(0 99999999 1) '(0) nil)))))
-    (assert-allclose "singleton mean" (ten/tensor-to-list (ten/ml-eval-pure pooled)) '(5.0 6.0 1.0 2.0 5.0 6.0) 0.0 0.0)
-    (assert-allclose "duplicate singleton row gradient" (ten/tensor-to-list (ten/ml-eval-pure (cdr vg)))
+    (assert-allclose "singleton mean" (ops/tensor-to-list (ops/ml-eval-pure pooled)) '(5.0 6.0 1.0 2.0 5.0 6.0) 0.0 0.0)
+    (assert-allclose "duplicate singleton row gradient" (ops/tensor-to-list (ops/ml-eval-pure (cdr vg)))
                      '(1.0 1.0 0.0 0.0 2.0 2.0) 0.0 0.0)
     (assert-true "singleton gather still checks bounds" (eq (at oob 0) 'err))
     (assert-true "intermediate offset must be in bounds" (eq (at bad-offsets 0) 'err))))
@@ -738,15 +738,15 @@
   (let* ((x (ten/tensor-from-f32-list '(4) '(0.0 0.0 -80.0 80.0)))
          (y (ten/tensor-from-f32-list '(4) '(0.0 1.0 0.0 1.0)))
          (vg (ag/value-and-grad (lambda (l) (rec/bce-with-logits l y nil 'sum)) x))
-         (g (ten/tensor-to-list (ten/ml-eval-pure (cdr vg))))
+         (g (ops/tensor-to-list (ops/ml-eval-pure (cdr vg))))
          (gy (ag/grad (lambda (labels) (rec/bce-with-logits x labels nil 'sum)) y))
          (zero (ten/tensor-zeros '(2) 'f32))
          (one (ten/tensor-ones '(2) 'f32))
-         (p0 (car (ten/tensor-to-list (ten/ml-eval-pure (rec/normalized-entropy zero zero nil 1e-12)))))
-         (p1 (car (ten/tensor-to-list (ten/ml-eval-pure (rec/normalized-entropy zero one nil 1e-12)))))
-         (w0 (ten/tensor-to-list (ten/ml-eval-pure (rec/normalized-entropy zero one zero 1e-12)))))
+         (p0 (car (ops/tensor-to-list (ops/ml-eval-pure (rec/normalized-entropy zero zero nil 1e-12)))))
+         (p1 (car (ops/tensor-to-list (ops/ml-eval-pure (rec/normalized-entropy zero one nil 1e-12)))))
+         (w0 (ops/tensor-to-list (ops/ml-eval-pure (rec/normalized-entropy zero one zero 1e-12)))))
     (assert-allclose "BCE derivative at zero and near saturation" g '(0.5 -0.5 1.8048514e-35 -1.8048514e-35) 1e-5 0.0)
-    (assert-allclose "BCE target derivative at finite logits" (ten/tensor-to-list (ten/ml-eval-pure gy))
+    (assert-allclose "BCE target derivative at finite logits" (ops/tensor-to-list (ops/ml-eval-pure gy))
                      '(0.0 0.0 80.0 -80.0) 0.0 0.0)
     (assert-true "NE endpoints finite and positive" (and (num/f64-finite-p p0) (num/f64-finite-p p1) (f64> p0 1.0)))
     (assert-allclose "NE endpoint symmetry" (list p1) (list p0) 1e-6 0.0)
@@ -759,7 +759,7 @@
          (idx (rec/dlrm-triu-indices 2))
          (out (rec/dlrm-interaction-fwd dense sparse idx))
          (rank-err (xa-try (lambda () (rec/dlrm-interaction-fwd dense sparse (ten/t-reshape idx '(1 3))))))
-         (oob-err (xa-try (lambda () (ten/ml-eval-pure
+         (oob-err (xa-try (lambda () (ops/ml-eval-pure
                                      (rec/dlrm-interaction-fwd dense sparse (ten/tensor-from-i64-list '(1) '(9)))))))
          (p (ten/tensor-from-f32-list '(3 1) '(1.0 2.0 3.0)))
          (g (ten/tensor-from-f32-list '(3 1) '(0.0 -2.0 0.0)))
@@ -767,14 +767,14 @@
          (state (cdr upd))
          (bad-state (rec/make-adagradstate 0 (ten/tensor-zeros '(3) 'f32)))
          (state-err (xa-try (lambda () (rec/rowwise-adagrad-step p g bad-state 0.25 0.0 0.0 1e-5)))))
-    (assert-allclose "strict upper triangle canonical indices" (ten/tensor-to-list idx) '(1 2 5) 0.0 0.0)
-    (assert-allclose "single-batch interaction" (ten/tensor-to-list (ten/ml-eval-pure out)) '(2.0 3.0 31.0 61.0 146.0) 0.0 0.0)
+    (assert-allclose "strict upper triangle canonical indices" (ops/tensor-to-list idx) '(1 2 5) 0.0 0.0)
+    (assert-allclose "single-batch interaction" (ops/tensor-to-list (ops/ml-eval-pure out)) '(2.0 3.0 31.0 61.0 146.0) 0.0 0.0)
     (assert-true "interaction selector rank" (eq (at rank-err 0) 'err))
     (assert-true "interaction selector bounds" (eq (at oob-err 0) 'err))
     (assert-true "rowwise state shape" (eq (at state-err 0) 'err))
     (assert-true "rowwise state step" (fx= (rec/adagradstate-step state) 1))
-    (assert-allclose "rowwise sparse update with tiny eps" (ten/tensor-to-list (ten/ml-eval-pure (car upd))) '(1.0 2.25 3.0) 0.0 0.0)
-    (assert-allclose "rowwise untouched accumulators" (ten/tensor-to-list (ten/ml-eval-pure (rec/adagradstate-sums state)))
+    (assert-allclose "rowwise sparse update with tiny eps" (ops/tensor-to-list (ops/ml-eval-pure (car upd))) '(1.0 2.25 3.0) 0.0 0.0)
+    (assert-allclose "rowwise untouched accumulators" (ops/tensor-to-list (ops/ml-eval-pure (rec/adagradstate-sums state)))
                      '(0.0 4.0 0.0) 0.0 0.0)))
 
 ;; Requires the optimizer or model to reject an invalid call before creating an update.
@@ -788,7 +788,7 @@
          (logits (ten/tensor-from-f64-list '(4) (list pinf ninf pinf ninf)))
          (labels (ten/tensor-from-f64-list '(4) '(1.0 0.0 0.0 1.0)))
          (grad (ag/grad (lambda (y) (rec/bce-with-logits logits y nil 'sum)) labels)))
-    (assert-allclose "hard-label target gradients at infinite logits" (ten/tensor-to-list (ten/ml-eval-pure grad))
+    (assert-allclose "hard-label target gradients at infinite logits" (ops/tensor-to-list (ops/ml-eval-pure grad))
                      '(0.0 0.0 0.0 0.0) 0.0 0.0)))
 
 ;; Checks epsilon underflow and scalar overflow in the optimizer's actual accumulation dtype.
@@ -817,10 +817,10 @@
   (let* ((big (ten/tensor-from-f32-list '(1 2) '(1e20 -1e20)))
          (half-zero (ten/tensor-zeros '(1 2) 'f16))
          (bf-zero (ten/tensor-zeros '(1 2) 'bf16)))
-    (assert-allclose "l2 avoids f32 square overflow" (ten/tensor-to-list (rec/l2-normalize big 1e-12))
+    (assert-allclose "l2 avoids f32 square overflow" (ops/tensor-to-list (rec/l2-normalize big 1e-12))
                      '(0.7071067811865476 -0.7071067811865476) 1e-7 0.0)
-    (assert-allclose "l2 finite half zeros at f32 epsilon" (ten/tensor-to-list (rec/l2-normalize half-zero 1e-12)) '(0.0 0.0) 0.0 0.0)
-    (assert-allclose "l2 finite bf16 zeros" (ten/tensor-to-list (rec/l2-normalize bf-zero 1e-12)) '(0.0 0.0) 0.0 0.0)))
+    (assert-allclose "l2 finite half zeros at f32 epsilon" (ops/tensor-to-list (rec/l2-normalize half-zero 1e-12)) '(0.0 0.0) 0.0 0.0)
+    (assert-allclose "l2 finite bf16 zeros" (ops/tensor-to-list (rec/l2-normalize bf-zero 1e-12)) '(0.0 0.0) 0.0 0.0)))
 
 ;; Tests both eager weight rejection and a nested lazy tensor that cannot bypass validation.
 (def- test-ne-validation () !try
@@ -831,7 +831,7 @@
     (assert-recsys-error "NE rejects 1-eps rounded to one" (lambda () (rec/normalized-entropy logits labels nil 1e-17)))
     (assert-recsys-error "NE rejects negative concrete weights" (lambda () (rec/normalized-entropy logits labels weights 1e-7)))
     (assert-true "NE cannot report a valid metric for negative lazy weights"
-                 (num/f64-nan-p (car (ten/tensor-to-list (rec/normalized-entropy logits labels lazy 1e-7)))))))
+                 (num/f64-nan-p (car (ops/tensor-to-list (rec/normalized-entropy logits labels lazy 1e-7)))))))
 
 ;; Rejects invalid ESR temperatures and inputs and duplicate names before model allocation.
 (def- test-recsys-config-validation () !try
@@ -859,11 +859,11 @@
          (p1 (ten/tensor-from-f32-list '(1 2) '(1.0 2.0)))
          (g1 (ten/tensor-from-f32-list '(1 2) '(1e-25 0.0)))
          (u1 (rec/rowwise-adagrad-step p1 g1 (rec/rowwise-adagrad-init p1 0.0) 10.0 0.0 0.0 1e-38))
-         (p1-pure (ten/tensor-to-list (ten/ml-eval-pure (car u1))))
+         (p1-pure (ops/tensor-to-list (ops/ml-eval-pure (car u1))))
          (p1-3d (ten/tensor-from-f32-list '(1 1 2) '(1.0 2.0)))
          (g1-3d (ten/tensor-from-f32-list '(1 1 2) '(1e-25 0.0)))
          (u1-3d (rec/rowwise-adagrad-step p1-3d g1-3d (rec/rowwise-adagrad-init p1-3d 0.0) 10.0 0.0 0.0 1e-38))
-         (p1-ref (ten/tensor-to-list (ten/ml-eval-pure (car u1-3d))))
+         (p1-ref (ops/tensor-to-list (ops/ml-eval-pure (car u1-3d))))
          (rt1 (assert-ok "rwa tiny-eps rt" (xrt/ml-run! sess (list (car u1)) nil)))
          (p1-rt (assert-ok "rwa tiny-eps dl" (xrt/ml-to-host-list! sess (car rt1))))
          (_f1 (assert-ok "free rwa tiny-eps" (rt/rt-free sess (ten/tensor-rt-handle (car rt1)))))
@@ -872,7 +872,7 @@
          (gn (ten/tensor-from-f32-list '(1 2) '(0.0 0.0)))
          (sn (rec/make-adagradstate 0 (ten/tensor-from-f32-list '(1 1) (list (num/f64-nan)))))
          (un (rec/rowwise-adagrad-step pn gn sn 0.1 0.0 0.0 1e-8))
-         (pn-pure (ten/tensor-to-list (ten/ml-eval-pure (car un))))
+         (pn-pure (ops/tensor-to-list (ops/ml-eval-pure (car un))))
          (rtn (assert-ok "rwa nan-state rt" (xrt/ml-run! sess (list (car un)) nil)))
          (pn-rt (assert-ok "rwa nan-state dl" (xrt/ml-to-host-list! sess (car rtn))))
          (_fn (assert-ok "free rwa nan-state" (rt/rt-free sess (ten/tensor-rt-handle (car rtn)))))
@@ -885,10 +885,10 @@
          (rt-d0 (xrt/ml-run! sess (list fwd-d0) nil))
          (rt-v0 (xrt/ml-run! sess (list bwd-v0) nil))
          ;; 5. BCEWithLogits f16/bf16 small-tail accuracy (logit=6 bf16, logit=8 f16)
-         (bce-bf (ten/tensor-to-list (ten/ml-eval-pure
+         (bce-bf (ops/tensor-to-list (ops/ml-eval-pure
                    (rec/bce-with-logits (ops/t-cast (ten/tensor-from-f32-list '(1) '(6.0)) 'bf16)
                                         (ten/tensor-ones '(1) 'bf16) nil 'none))))
-         (bce-f16 (ten/tensor-to-list (ten/ml-eval-pure
+         (bce-f16 (ops/tensor-to-list (ops/ml-eval-pure
                     (rec/bce-with-logits (ops/t-cast (ten/tensor-from-f32-list '(1) '(8.0)) 'f16)
                                          (ten/tensor-ones '(1) 'f16) nil 'none))))
          ;; 6. NormalizedEntropy f16 large unweighted batch (65536 elems) does not overflow count to +Inf
@@ -905,9 +905,9 @@
     (assert-allclose "rwa tiny-eps rt matches fallback" p1-rt p1-ref 0.0 0.0)
     (assert-true "rwa nan sum_sq pure propagates NaN" (and (num/f64-nan-p (car pn-pure)) (num/f64-nan-p (cadr pn-pure))))
     (assert-true "rwa nan sum_sq rt propagates NaN" (and (num/f64-nan-p (car pn-rt)) (num/f64-nan-p (cadr pn-rt))))
-    (assert-recsys-error "csr eb D=0 OOB pure" (lambda () (ten/ml-eval-pure fwd-d0)))
+    (assert-recsys-error "csr eb D=0 OOB pure" (lambda () (ops/ml-eval-pure fwd-d0)))
     (assert-true "csr eb D=0 OOB rt" (eq (car rt-d0) 'err))
-    (assert-recsys-error "csr eb bwd V=0 OOB pure" (lambda () (ten/ml-eval-pure bwd-v0)))
+    (assert-recsys-error "csr eb bwd V=0 OOB pure" (lambda () (ops/ml-eval-pure bwd-v0)))
     (assert-true "csr eb bwd V=0 OOB rt" (eq (car rt-v0) 'err))
     (assert-allclose "bce bf16 tail at logit=6" bce-bf '(0.002475685) 2e-2 1e-5)
     (assert-allclose "bce f16 tail at logit=8" bce-f16 '(0.000335406) 1e-2 1e-6)
@@ -934,7 +934,7 @@
 
 ;; Evaluates a pure Tensor to a flat host list.
 (def ev-list (x)
-  (ten/tensor-to-list (ten/ml-eval-pure x)))
+  (ops/tensor-to-list (ops/ml-eval-pure x)))
 
 ;; Asserts that an xa-try result is an error whose message contains needle.
 (def assert-err-msg (name res needle)

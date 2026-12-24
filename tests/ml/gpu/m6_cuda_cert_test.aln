@@ -418,7 +418,7 @@
          (bt0 (if (eq dt 'f32) (ten/tensor-from-f32-list b-sh b-xs) (ten/tensor-from-f64-list b-sh b-xs)))
          (at1 (if ta (ten/t-transpose at0 0 1) at0))
          (bt1 (if tb (ten/t-transpose bt0 0 1) bt0)))
-    (ten/tensor-to-list (ten/ml-eval-pure (ops/t-matmul at1 bt1)))))
+    (ops/tensor-to-list (ops/ml-eval-pure (ops/t-matmul at1 bt1)))))
 
 ;; Computes exact cpu-pure BMM C[B, M, N] = op(A)[B, M, K] @ op(B)[B, K, N] for any (ta, tb) combo.
 (def pure-bmm-ref (dt a-xs b-xs batch m n k ta tb)
@@ -428,7 +428,7 @@
          (bt0 (if (eq dt 'f32) (ten/tensor-from-f32-list b-sh b-xs) (ten/tensor-from-f64-list b-sh b-xs)))
          (at1 (if ta (ten/t-transpose at0 1 2) at0))
          (bt1 (if tb (ten/t-transpose bt0 1 2) bt0)))
-    (ten/tensor-to-list (ten/ml-eval-pure (ops/t-bmm at1 bt1)))))
+    (ops/tensor-to-list (ops/ml-eval-pure (ops/t-bmm at1 bt1)))))
 
 ;; Tests all 4 (ta, tb) transpose combinations for GEMM in dtype dt, appending PTX specs to acc.
 (def test-gemm-combos-loop (combos dt acc)
@@ -1637,7 +1637,7 @@
                                                    (list (list 'r 'f32 ha) (list 'r 'f32 hb)
                                                          (list 'w 'f32 hc) (list 's 'i32 8)))))
                         (dc (assert-ok "va dl c" (rt/rt-download-f32 sess hc)))
-                        (ref-va (ten/tensor-to-list (ten/ml-eval-pure
+                        (ref-va (ops/tensor-to-list (ops/ml-eval-pure
                                   (ops/t-add (ten/tensor-from-f32-list '(8) a-xs)
                                              (ten/tensor-from-f32-list '(8) b-xs))))))
                    (assert-eq "silicon vec-add err-flag" 0 ef)
@@ -1652,7 +1652,7 @@
                               (rt/rt-kernel-launch sess kid-gl '(1 1 1) '(64 1 1) t
                                                    (list (list 'r 'f32 hx) (list 'w 'f32 ho) (list 's 'i64 6)))))
                         (do (assert-ok "gelu dl o" (rt/rt-download-f32 sess ho)))
-                        (ref-gl (ten/tensor-to-list (ten/ml-eval-pure (ops/t-gelu (ten/tensor-from-f32-list '(6) x-xs))))))
+                        (ref-gl (ops/tensor-to-list (ops/ml-eval-pure (ops/t-gelu (ten/tensor-from-f32-list '(6) x-xs))))))
                    (assert-eq "silicon gelu err-flag" 0 ef)
                    (assert-allclose "silicon gelu vs cpu-pure" ref-gl do 1.0e-5 1.0e-5))
                  (let* ((k-mm (cops/cuda-op-gemm-kernel 'f32 t nil))

@@ -1240,7 +1240,7 @@
                        nil)))
       (cond
         ((or (eq op 'conv1d-f32) (eq op 'conv2d-f32) (eq op 'conv-transpose2d))
-         (let* ((exp (funcall (cdr (car (reverse attrs))) op inputs attrs dt))
+         (let* ((exp (ops/expand-conv-with tn inputs))
                 (r (lower-node! sess exp st)))
            (if (eq (car r) 'err) r (cons 'ok (cons (car (cdr r)) (erl/memo-put (cdr (cdr r)) key (car (cdr r))))))))
         ((or (eq op 'topk-values) (eq op 'topk-indices))

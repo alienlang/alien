@@ -205,7 +205,7 @@
                       (ops/t-sum (ops/t-add (ops/t-mul a b) (ops/t-mul c c)) nil nil))))
          ;; 1st-order grad: fused vs portable vs pure
          (g1 (cdr (ag/value-and-grad loss-fn x0)))
-         (g1-pure (ten/tensor-to-list (ten/ml-eval-pure g1)))
+         (g1-pure (ops/tensor-to-list (ops/ml-eval-pure g1)))
          (g1-fused-t (car (ok-or-err "g1 fused" (xrt/ml-run! sess (list g1) nil))))
          (g1-port-t (car (ok-or-err "g1 port" (xrt/ml-run-fused! sess (list g1) nil nil))))
          (g1-fused (ok-or-err "dl g1 fused" (xrt/ml-to-host-list! sess g1-fused-t)))
@@ -217,7 +217,7 @@
          ;; 2nd-order HVP: grad(x -> sum(grad(loss)(x) * dir))
          (hvp-fn (lambda (x) (ops/t-sum (ops/t-mul (cdr (ag/value-and-grad loss-fn x)) dir) nil nil)))
          (g2 (cdr (ag/value-and-grad hvp-fn x0)))
-         (g2-pure (ten/tensor-to-list (ten/ml-eval-pure g2)))
+         (g2-pure (ops/tensor-to-list (ops/ml-eval-pure g2)))
          (g2-fused-t (car (ok-or-err "g2 fused" (xrt/ml-run! sess (list g2) nil))))
          (g2-port-t (car (ok-or-err "g2 port" (xrt/ml-run-fused! sess (list g2) nil nil))))
          (g2-fused (ok-or-err "dl g2 fused" (xrt/ml-to-host-list! sess g2-fused-t)))
@@ -340,7 +340,7 @@
   (if (null ts)
     t
     (let* ((got (ok-or-err (cat label " dl") (xrt/ml-to-host-list! sess (car ts))))
-           (want (ten/tensor-to-list (ten/ml-eval-pure (car exprs))))
+           (want (ops/tensor-to-list (ops/ml-eval-pure (car exprs))))
            (_m (must (cat label " #" (str idx) " shape/value parity with ml-eval-pure (" (str (length got)) " vs "
                           (str (length want)) " elems)")
                      (and (equal (ten/tensor-shape (car ts)) (ten/tensor-shape (car exprs)))

@@ -8,6 +8,7 @@
   (import ml.num :as num)
   (import ml.bin_codec :as bc)
   (import ml.tensor :as ten)
+  (import ml.ops :as ops)
   (export TbeTableSpec make-tbetablespec tbetablespec-p
           tbetablespec-name tbetablespec-num-embeddings
           tbetablespec-embedding-dim tbetablespec-pooling-factor
@@ -100,7 +101,7 @@
            (error "tbe-pack-tables: all tables must share the same embedding dim D"))
           (t
            (let* ((v (car sh))
-                  (elems (ten/tensor-to-list tbl))
+                  (elems (ops/tensor-to-list tbl))
                   (next-off (fx+ row-off v)))
              (pack-tables-loop (cdr tables) d next-off
                                (cons next-off offs-rev)

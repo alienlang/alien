@@ -211,7 +211,7 @@
                      (list dt shape)))
       ((and (pairp node) (eq (car node) 'const) (ten/tensor-is-pure-p x)
             (member dt (list 'f32 'f64 'i32 'i64 'bool)))
-       (ref-const-id dt shape (ten/tensor-to-list x)))
+       (ref-const-id dt shape (ops/tensor-to-list x)))
       (t nil))))
 
 ;; Walks a DAG once per ID, checking each node; returns (seen . checked-count).
@@ -526,7 +526,7 @@
          (wp (ten/tensor-from-f32-list (list 4 8) wv))
          (x (assert-ok "upload x" (xrt/ml-upload-tensor! sess xp)))
          (w (assert-ok "upload w" (xrt/ml-upload-tensor! sess wp)))
-         (pure (ten/tensor-to-list (ten/ml-eval-pure (dup-graph xp wp))))
+         (pure (ops/tensor-to-list (ops/ml-eval-pure (dup-graph xp wp))))
          (y (dup-graph x w))
          (run (assert-ok "ml-run! dup graph" (xrt/ml-run! sess (list y y (dup-graph x w)) nil)))
          (got (assert-ok "download" (xrt/ml-to-host-list! sess (car run))))

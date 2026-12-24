@@ -7,7 +7,6 @@
 ;;; compatible with compiled CUDA/Metal/CPU execution via ml.exec_rt.
 
 (module ml.tabular_layers
-  (import ml.num :as num)
   (import ml.math_pure :as mp)
   (import ml.philox :as ph)
   (import ml.tensor :as ten)
@@ -35,6 +34,7 @@
   ;; Config & Specification Structs
   ;; ---------------------------------------------------------------------------
 
+  ;; Fitted column indices and bin parameters for piecewise linear encoding.
   (struct PleSpec
     (in-dim i64)
     (out-dim i64)
@@ -42,6 +42,7 @@
     (bin-lo ten/Tensor)
     (bin-inv-w ten/Tensor))
 
+  ;; Dimensions and gate policy for an oblivious tree ensemble.
   (struct NodeCfg
     (in-dim i64)
     (num-trees i64)
@@ -50,26 +51,26 @@
     (gate-mode sym)
     (gate-param f64))
 
+  ;; Input, factor and prediction widths for the dense factorization layer.
   (struct DenseFmCfg
     (in-dim i64)
     (rank i64)
     (out-dim i64)
     (use-linear-p bool))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Small deterministic PRNG / math / sorting helpers
-  ;; ---------------------------------------------------------------------------
-
+  ;; Walk backwards so prepending yields the original sample order.
   (def- f32-vec->list-loop ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
     (if (fx< i 0)
       acc
       (f32-vec->list-loop v (fx- i 1) (cons (f32-vec-ref v i) acc))))
 
+  ;; Scale each normal sample by the requested standard deviation.
   (def- scale-list-loop ((xs (list f64)) (s f64) (acc (list f64))) -> (list f64)
     (if (null xs)
       (reverse acc)
       (scale-list-loop (cdr xs) s (cons (f64* (car xs) s) acc))))
 
+  ;; Derive an independent deterministic stream for each parameter tensor.
   (def- randn-f32 ((shape (list i64)) (std f64) (seed i64) (salt i64)) -> ten/Tensor
     (let* ((n (ten/fast-shape-numel shape))
            (key (ph/rng-key (fx+ seed (fx* salt 1000003)) (fx+ salt 9176)))
@@ -256,6 +257,7 @@
            (p (put p "bias" (ten/tensor-zeros (list c-out) 'f32))))
       p))
 
+  ;; Split each leaf's mass between its two children at every remaining depth.
   (def- oblivious-outer-loop ((probs ten/Tensor) (p-right ten/Tensor)
                               (b-size i64) (m i64) (k i64) (depth i64)
                               (cur-leaves i64) (dt sym)) -> ten/Tensor
@@ -397,7 +399,7 @@
 
   ;; Extracts PleSpec col-idx tensor into a contiguous i32-vec ready for rt-upload-i32.
   (def ple-spec-col-idx-i32 ((spec PleSpec)) -> i32-vec
-    (let* ((xs (ten/tensor-to-list (plespec-col-idx spec)))
+    (let* ((xs (ops/tensor-to-list (plespec-col-idx spec)))
            (n (length xs)))
       (list->i32-vec-loop xs 0 (i32-vec-make n 0))))
 

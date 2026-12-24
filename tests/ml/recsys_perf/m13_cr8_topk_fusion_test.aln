@@ -76,7 +76,7 @@
 
 ;; Pure top-K reference over the eagerly evaluated scores.
 (def- tk-pure ((x ten/Tensor) (k i64)) -> (pair ten/Tensor ten/Tensor)
-  (gr/topk-eval-pure (ten/ml-eval-pure x) k))
+  (gr/topk-eval-pure (ops/ml-eval-pure x) k))
 
 ;; Low-rank DCNv2 reranker weights for feature width f, rank r and MLP width h.
 (struct Rerank (v1 ten/Tensor) (u1 ten/Tensor) (c1 ten/Tensor) (v2 ten/Tensor) (u2 ten/Tensor) (c2 ten/Tensor)
@@ -450,8 +450,8 @@
       (sim-steps (cdr steps) nodes feeds
                  (cond
                    ((eq kind 'fused-kernel) (sim-kernel st vals nodes))
-                   ((eq kind 'input) (put vals i (ten/tensor-to-list (nth (gr/mlnode-attrs n) feeds))))
-                   ((eq kind 'const) (put vals i (ten/tensor-to-list (ten/ml-eval-pure (gr/mlnode-const-tensor n)))))
+                   ((eq kind 'input) (put vals i (ops/tensor-to-list (nth (gr/mlnode-attrs n) feeds))))
+                   ((eq kind 'const) (put vals i (ops/tensor-to-list (ops/ml-eval-pure (gr/mlnode-const-tensor n)))))
                    (t (error (cat "CR8-W1: SIMT plan has an rt-op " (str (gr/mlnode-op n))))))))))
 
 ;; Within |a - b| <= rel (|b| + 1), or bitwise when rel is 0; NaNs match NaNs.
@@ -469,7 +469,7 @@
 
 ;; Flattens evaluated outputs.
 (def- pure-list ((ts (list ten/Tensor))) -> (list (list any))
-  (if (null ts) nil (cons (ten/tensor-to-list (ten/ml-eval-pure (car ts))) (pure-list (cdr ts)))))
+  (if (null ts) nil (cons (ops/tensor-to-list (ops/ml-eval-pure (car ts))) (pure-list (cdr ts)))))
 
 ;; Plan outputs in graph output order.
 (def- outputs ((idxs (list i64)) (vals any)) -> (list (list any))
@@ -509,7 +509,7 @@
 ;; Uploads tensors in order (pure-evaluated first).
 (def- upload-list! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list ten/Tensor) (!io !fs !net !try)
   (if (null xs) nil
-    (cons (ok "upload" (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (car xs)))) (upload-list! sess (cdr xs)))))
+    (cons (ok "upload" (xrt/ml-upload-tensor! sess (ops/ml-eval-pure (car xs)))) (upload-list! sess (cdr xs)))))
 
 ;; Downloads outputs as flat lists.
 (def- download! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list (list any)) (!io !fs-ro !net !try)
@@ -609,7 +609,7 @@
     (placeholder-one! sess "zeros + a" (list z z2) (ops/t-add z z2) (list fa fb) '(12.0 23.0 34.0 45.0))
     (placeholder-one! sess "a - zeros" (list o z) (ops/t-sub o z) (list fa fb) '(-8.0 -17.0 -26.0 -35.0))
     (placeholder-one! sess "a / ones" (list z o) (ops/t-div z o) (list fa fb)
-                      (ten/tensor-to-list (ten/ml-eval-pure (ops/t-div fa fb))))
+                      (ops/tensor-to-list (ops/ml-eval-pure (ops/t-div fa fb))))
     (placeholder-one! sess "a * expand(ones)" (list z o1) (ops/t-mul z (ten/t-expand o1 '(4))) (list fa fs)
                       '(200.0 300.0 400.0 500.0))
     (placeholder-one! sess "a + expand(full 0.5)" (list z s) (ops/t-add z (ten/t-expand s '(4))) (list f1 fs)

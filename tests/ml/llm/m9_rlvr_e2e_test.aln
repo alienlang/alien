@@ -134,7 +134,7 @@
 (def- check-all-finite ((ts (list ten/Tensor))) -> bool
   (cond
     ((null ts) t)
-    ((any-nonfinite-p (ten/tensor-to-list (car ts))) nil)
+    ((any-nonfinite-p (ops/tensor-to-list (car ts))) nil)
     (t (check-all-finite (cdr ts)))))
 
 ;; Returns t iff two f64 lists are element-wise identical.
@@ -149,8 +149,8 @@
 (def- param-maps-eq-p ((ks (list str)) (a (map str ten/Tensor)) (b (map str ten/Tensor))) -> bool
   (if (null ks) t
     (let* ((k (car ks))
-           (va (ten/tensor-to-list (get a k)))
-           (vb (ten/tensor-to-list (get b k))))
+           (va (ops/tensor-to-list (get a k)))
+           (vb (ops/tensor-to-list (get b k))))
       (if (not (f64-lists-eq-p va vb)) nil
         (param-maps-eq-p (cdr ks) a b)))))
 
@@ -272,7 +272,7 @@
           (cons (ten/tensor-zeros (list 1) 'f32) acc))
         (let* ((input-ids (append prompt (butlast-ids gen)))
                (target-oh (make-target-one-hot gen vocab))
-               (ref-lp (ten/ml-eval-pure
+               (ref-lp (ops/ml-eval-pure
                          (teacher-forced-log-probs-tensor llama-cfg base-params
                            input-ids target-oh n-toks vocab))))
           (compute-ref-log-probs llama-cfg base-params (cdr results) vocab
@@ -293,7 +293,7 @@
   (if (null ks) acc
     (let* ((k (car ks))
            (gk (ops/t-mul (ten/tensor-scalar-f32 scale) (get g k)))
-           (summed (ten/ml-eval-pure (if (has acc k) (ops/t-add (get acc k) gk) gk))))
+           (summed (ops/ml-eval-pure (if (has acc k) (ops/t-add (get acc k) gk) gk))))
       (accum-grad-keys (cdr ks) (put acc k summed) g scale))))
 
 ;; Microbatched GRPO + Schulman k3 KL gradient accumulation across G trajectories.
@@ -323,8 +323,8 @@
                (eff-cur (lora/lora-apply-params base-params adapter-params lora-cfg))
                (lp-cur (teacher-forced-log-probs-tensor llama-cfg eff-cur
                          input-ids target-oh n-toks vocab))
-               (kl-val (car (ten/tensor-to-list
-                              (ten/ml-eval-pure
+               (kl-val (car (ops/tensor-to-list
+                              (ops/ml-eval-pure
                                 (ops/t-mean (schulman-k3-kl-tensor ref-lp lp-cur n-toks) nil nil)))))
                (grads-i (ag/grad
                           (lambda (adapters)
@@ -380,7 +380,7 @@
     (let ((k (car ks)))
       (if (strx/ends-with k ".lora_B")
         (let* ((t0 (get adapters k))
-               (t1 (ten/ml-eval-pure (ten/tensor-full (ten/tensor-shape t0) 'f32 val))))
+               (t1 (ops/ml-eval-pure (ten/tensor-full (ten/tensor-shape t0) 'f32 val))))
           (perturb-lora-b (cdr ks) (put adapters k t1) val))
         (perturb-lora-b (cdr ks) adapters val)))))
 
@@ -392,7 +392,7 @@
            (ids-t (ten/tensor-from-i32-list (list 1 tlen) seq))
            (logits (llama/llama-forward llama-cfg params ids-t))
            (last-sl (ten/t-slice logits 1 (fx- tlen 1) tlen))
-           (last-vals (ten/tensor-to-list (ten/ml-eval-pure last-sl)))
+           (last-vals (ops/tensor-to-list (ops/ml-eval-pure last-sl)))
            (tok (argmax-f64 last-vals 0 0 (f64- 0.0 1.0e30))))
       (if (fx= tok eos-id)
         (reverse (cons tok acc))

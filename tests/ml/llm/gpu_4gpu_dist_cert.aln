@@ -825,7 +825,7 @@
 
 ;; Host f64 lists of the initial (pure) parameter tensors in ks order.
 (def trn-host-vals (m ks)
-  (if (null ks) nil (cons (ten/tensor-to-list (get m (car ks))) (trn-host-vals m (cdr ks)))))
+  (if (null ks) nil (cons (ops/tensor-to-list (get m (car ks))) (trn-host-vals m (cdr ks)))))
 
 ;; Prints a result line on rank 0 and raises on a tolerance violation (checked on every rank).
 ;; mv is the reference's max |final - init| so a no-op training run cannot pass vacuously.

@@ -78,14 +78,14 @@
   (if (null ks)
     acc
     (let* ((k (car ks))
-           (p (ten/ml-eval-pure (get params k)))
-           (g (ten/ml-eval-pure (get grads k))))
+           (p (get params k))
+           (g (get grads k)))
       (sgd-loop params grads (cdr ks) lr
-                (put acc k (ten/ml-eval-pure (ops/t-sub p (ops/t-mul (ten/tensor-full '() 'f32 lr) g))))))))
+                (put acc k (ops/ml-eval-core (ops/t-sub p (ops/t-mul (ten/tensor-full '() 'f32 lr) g))))))))
 
 ;; Scalar value of a 0-d tensor.
 (def- scalar ((x ten/Tensor)) -> f64
-  (let ((v (car (ten/tensor-to-list (ten/ml-eval-pure x)))))
+  (let ((v (car (ops/tensor-to-list-core x))))
     (if (f64p v) v (f64 v))))
 
 ;; Trains the two-tower model on (user, positive item) pairs with in-batch InfoNCE.
@@ -96,7 +96,7 @@
     (let* ((b 64)
            (uq (car (make-rows b (user-dim) 11 1 (fx+ 1000 step))))
            (it (car (make-rows b (item-dim) 23 1 (fx+ 5000 step))))
-           (vg (ag/value-and-grad
+           (vg (ag/value-and-grad-core
                  (lambda (p)
                    (rm/infonce-in-batch-loss (rm/two-tower-encode-query cfg p uq)
                                              (rm/two-tower-encode-item cfg p it)
@@ -150,7 +150,7 @@
   (if (fx>= step steps)
     (cons params last)
     (let* ((bt (ranker-batch step 64))
-           (vg (ag/value-and-grad
+           (vg (ag/value-and-grad-core
                  (lambda (p) (rm/mmoe-loss cfg p (car bt) (list (car (cdr bt)) (cdr (cdr bt))) (list 1.0 0.5)))
                  params)))
       (train-mmoe cfg (sgd-loop params (cdr vg) (map-keys params) 0.3 (map)) (fx+ step 1) steps (scalar (car vg))))))
@@ -212,7 +212,7 @@
     acc
     (let* ((cands (cand-loop labels u 0 k nil))
            (x (ten/tensor-from-f32-list (list k (fx+ (user-dim) (item-dim))) (reverse (rank-rows uv iv u cands nil))))
-           (logits (ten/tensor-to-list (ten/ml-eval-pure (car (cdr (rm/mmoe-forward mcfg mp x))))))
+           (logits (ops/tensor-to-list-core (cadr (rm/mmoe-forward mcfg mp x))))
            (top (final-top logits cands n nil))
            (t (car utop)))
       (rank-users mcfg mp uv iv labels (cdr utop) topics (fx+ u 1) nu k n
@@ -245,8 +245,8 @@
          (items (make-rows n-items (item-dim) 23 3 424242))
          (users (make-rows n-users (user-dim) 11 5 777))
          (t1 (sys-time-ns))
-         (ie (ten/tensor-to-list (ten/ml-eval-pure (rm/two-tower-encode-item rcfg (car tt) (car items)))))
-         (qe (ten/tensor-to-list (ten/ml-eval-pure (rm/two-tower-encode-query rcfg (car tt) (car users)))))
+         (ie (ops/tensor-to-list-core (rm/two-tower-encode-item rcfg (car tt) (car items))))
+         (qe (ops/tensor-to-list-core (rm/two-tower-encode-query rcfg (car tt) (car users))))
          (_en (print "[encode] " (str n-items) " items + " (str n-users) " users -> " (str emb) "-d ("
                      (str (ms-since t1)) " ms)"))
          (rt-bin (must "rt-build-daemon" (rt/rt-build-daemon "." nil)))

@@ -11,6 +11,7 @@
   (import ml.tensor :as ten)
   (import ml.recsys :as rec)
   (import ml.ckpt :as ckpt)
+  (import ml.ops :as ops)
   (export AlnDataShard make-alndatashard alndatashard-p
           alndatashard-num-rows alndatashard-dense-meta alndatashard-jagged-meta
           alndata-open alndata-write-shard
@@ -105,7 +106,7 @@
   (def- encode-tensor-bytes ((t ten/Tensor)) -> str
     (let* ((dt (ten/tensor-dtype t))
            (n (ten/tensor-numel t))
-           (xs (ten/tensor-to-list t)))
+           (xs (ten/tensor-to-list (ops/ml-eval-pure t))))
       (cond
         ((eq dt 'f32) (encode-f32-loop xs (strbuf-new (fxshl n 2))))
         ((eq dt 'f64) (encode-f64-loop xs (strbuf-new (fxshl n 3))))

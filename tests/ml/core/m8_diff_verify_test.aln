@@ -1147,7 +1147,7 @@
 
 ;; Evaluates a scalar Tensor purely and extracts its f64 value.
 (def eval-scalar-f64 (t-expr)
-  (to-f64 (car (ten/tensor-to-list (ten/ml-eval-pure t-expr)))))
+  (to-f64 (car (ops/tensor-to-list (ops/ml-eval-pure t-expr)))))
 
 ;; Builds a float tensor (f64 or f32) from dtype, shape, and flat f64 list.
 (def make-float-tensor-dt (dt shape xs)
@@ -1184,9 +1184,9 @@
 (def gradcheck-1 (name x-tensor f eps tol) !io
   (let* ((dt (ten/tensor-dtype x-tensor))
          (shape (ten/tensor-shape x-tensor))
-         (xs (ten/tensor-to-list (ten/ml-eval-pure x-tensor)))
+         (xs (ops/tensor-to-list (ops/ml-eval-pure x-tensor)))
          (vg (ag/value-and-grad f x-tensor))
-         (ana-g (ten/tensor-to-list (ten/ml-eval-pure (cdr vg))))
+         (ana-g (ops/tensor-to-list (ops/ml-eval-pure (cdr vg))))
          (num-g (numeric-grad-loop dt shape xs f eps 0 (len xs) nil))
          (md (max-abs-diff-loop ana-g num-g 0.0)))
     (if (num/f64-le md tol)

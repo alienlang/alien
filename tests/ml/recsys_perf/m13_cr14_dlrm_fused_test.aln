@@ -694,9 +694,9 @@
 ;; Gate 2b: Full DLRM B=4096 CUDA Graph PLAN_RUN parity & timing
 ;; ---------------------------------------------------------------------------
 
-;; Converts a pure f32 Tensor into a flat f32-vec via ten/tensor-to-list.
+;; Converts a pure f32 Tensor into a flat f32-vec via ops/tensor-to-list.
 (def- tensor->f32-vec ((t ten/Tensor)) -> f32-vec
-  (let* ((xs (ten/tensor-to-list t))
+  (let* ((xs (ops/tensor-to-list t))
          (n (length xs)))
     (list->f32-loop (f32-vec-make n 0.0) xs 0)))
 

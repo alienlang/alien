@@ -115,9 +115,9 @@
     (check "capture still sees primitive nodes" (fx> (gr/graph-op-count g) 10))
     (check "scalar view retains canonical ID and valid nonzero offset"
       (and (equal (ten/tensor-id actual-expand) (ten/tensor-id expected-expand))
-           (equal (ten/tensor-to-list scaled) '(0.5 1.0 1.5 2.0))))
-    (check "host eval shape" (fx= (length (ten/tensor-to-list out)) 4))
-    (check "reverse AD shape" (fx= (length (ten/tensor-to-list dx)) 4))
+           (equal (ops/tensor-to-list scaled) '(0.5 1.0 1.5 2.0))))
+    (check "host eval shape" (fx= (length (ops/tensor-to-list out)) 4))
+    (check "reverse AD shape" (fx= (length (ops/tensor-to-list dx)) 4))
     0))
 
 ;; Forges a shared low ID word to exercise the reverse pass's rare collision fallback.
@@ -132,16 +132,16 @@
                        (ops/t-add (same-low-word-square 1 (get m "a"))
                          (ops/t-add (same-low-word-square 2 (get m "b"))
                                     (same-low-word-square 3 (get m "c"))))) p)))
-    (check "first AD ID collision bucket" (equal (ten/tensor-to-list (get g "a")) '(6.0)))
-    (check "second AD ID collision bucket" (equal (ten/tensor-to-list (get g "b")) '(10.0)))
-    (check "third AD ID collision bucket" (equal (ten/tensor-to-list (get g "c")) '(14.0)))))
+    (check "first AD ID collision bucket" (equal (ops/tensor-to-list (get g "a")) '(6.0)))
+    (check "second AD ID collision bucket" (equal (ops/tensor-to-list (get g "b")) '(10.0)))
+    (check "third AD ID collision bucket" (equal (ops/tensor-to-list (get g "c")) '(14.0)))))
 
 ;; A repeated operand accumulates the exponent contribution first, preserving prior rounding.
 (def- check-repeated-pow () -> bool
   (let ((g (ag/grad (lambda (x) (ops/t-add (ops/t-pow x x)
                                   (ops/t-mul x (ten/tensor-scalar-f64 9007199254740989.0))))
                     (ten/tensor-scalar-f64 2.0))))
-    (check "pow VJP accumulation order" (equal (ten/tensor-to-list g) '(9007199254740996.0)))))
+    (check "pow VJP accumulation order" (equal (ops/tensor-to-list g) '(9007199254740996.0)))))
 
 ;; Checks eligibility rules that are stricter than portable shape and dtype rules.
 (def- check-hint-boundaries () -> bool
@@ -170,7 +170,7 @@
     (let* ((x (car actual))
            (values (expect-ok "download" (xrt/ml-to-host-list! sess x)))
            (_free (expect-ok "free" (rt/rt-free sess (ten/tensor-rt-handle x)))))
-      (check "CPU matches host" (close-list-p values (ten/tensor-to-list (car expected)) tol))
+      (check "CPU matches host" (close-list-p values (ops/tensor-to-list (car expected)) tol))
       (compare-batch! sess (cdr actual) (cdr expected) tol))))
 
 ;; Repeats a small norm contribution under numeric keys whose canonical path order differs.
@@ -183,7 +183,7 @@
          (clipped (car (opt/clip-grad-norm empty 1.0)))
          (norm-input (ordered-norm-map 10 (ten/tensor-scalar-f64 1e-8)
                        (put (map) 2 (ten/tensor-scalar-f64 1.0))))
-         (norm (car (ten/tensor-to-list (opt/global-grad-norm norm-input))))
+         (norm (car (ops/tensor-to-list (opt/global-grad-norm norm-input))))
          (p (ten/tensor-ones '(1) 'f32))
          (g (ten/tensor-zeros '(1) 'f32))
          (large (ten/tensor-full '(1) 'f32 1e38))
@@ -191,7 +191,7 @@
     (check "empty clip output owns a new Tensor ID"
       (and (not (equal (ten/tensor-id empty) (ten/tensor-id clipped))) (fx= (ten/tensor-offset clipped) 0)))
     (check "norm preserves PyTree order" (f64= norm 1.0000000000000004))
-    (check "AdamW preserves intermediate overflow" (f64= (car (ten/tensor-to-list updated)) (f64- 0.0 (num/f64-inf))))))
+    (check "AdamW preserves intermediate overflow" (f64= (car (ops/tensor-to-list updated)) (f64- 0.0 (num/f64-inf))))))
 
 ;; Checks clipping and AdamW against known values; advertising daemons also execute all four hints.
 (def- check-optim! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
@@ -203,8 +203,8 @@
          (out (list (car upd) (opt/adamstate-m state) (opt/adamstate-v state) (cdr clip)))
          (info (expect-ok "optim INFO" (rt/rt-info sess)))
          (rt-out (expect-ok "optim update" (xrt/ml-run-with-cpu-fusion! sess out nil info))))
-    (check "known AdamW values" (close-list-p (ten/tensor-to-list (car upd)) '(1.88118812 2.87969925) 1e-6))
-    (check "known clip norm" (equal (ten/tensor-to-list (cdr clip)) '(5.0)))
+    (check "known AdamW values" (close-list-p (ops/tensor-to-list (car upd)) '(1.88118812 2.87969925) 1e-6))
+    (check "known clip norm" (equal (ops/tensor-to-list (cdr clip)) '(5.0)))
     (compare-batch! sess rt-out out 1e-5)))
 
 ;; Exercises plan placeholders whose defining expressions must not be folded into a batch.
@@ -261,7 +261,7 @@
          (_ (compare-batch! sess plain out 1e-5))
          (info (expect-ok "INFO" (rt/rt-info sess)))
          (selected (expect-ok "capability-aware" (xrt/ml-run-with-cpu-fusion! sess out nil info)))
-         (pure-result (ten/ml-eval-pure (ops/t-gelu-tanh a)))
+         (pure-result (ops/ml-eval-pure (ops/t-gelu-tanh a)))
          ;; Force the hint route on a realized result; this must still just upload its storage.
          (realized (expect-ok "realized does not re-lower"
                      (xrt/ml-run-with-cpu-fusion! sess (list pure-result) nil (put (map) "cpu_fused" "1")))))
@@ -289,7 +289,7 @@
 (def- check-gpt2! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((conv (gpt2-case t))
          (linear (gpt2-case nil))
-         (_check (check "batch-two Conv1D host decode" (close-list-p (ten/tensor-to-list (car conv)) (ten/tensor-to-list (cdr conv)) 1e-5)))
+         (_check (check "batch-two Conv1D host decode" (close-list-p (ops/tensor-to-list (car conv)) (ops/tensor-to-list (cdr conv)) 1e-5)))
          (info (expect-ok "decode INFO" (rt/rt-info sess)))
          (native (expect-ok "batch-two Linear decode"
                    (xrt/ml-run-with-cpu-fusion! sess (list (car linear)) nil info))))

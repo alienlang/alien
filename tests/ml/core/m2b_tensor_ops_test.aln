@@ -49,7 +49,7 @@
 
 ;; Evaluates a lazy Tensor on BOTH cpu-pure and cpu-rt, checking both against expected within tol.
 (def check-both! (sess name expr expected tol) (!io !fs !fs-ro !net !try)
-  (let* ((pure-t (ten/ml-eval-pure expr))
+  (let* ((pure-t (ops/ml-eval-pure expr))
          (pure-xs (ten/tensor-to-list pure-t))
          (_p (assert-allclose (cat name " [pure]") pure-xs expected tol))
          (rt-outs (assert-ok (cat name " [rt run]") (xrt/ml-run! sess (list expr) nil)))

@@ -197,7 +197,7 @@
 (def- uploads! ((sess rt/RtSession) (ks (list str)) (m (map str ten/Tensor))) -> (list ten/Tensor)
   (!io !fs !net !try)
   (if (null ks) nil
-    (cons (ok (cat "upload " (car ks)) (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (get m (car ks)))))
+    (cons (ok (cat "upload " (car ks)) (xrt/ml-upload-tensor! sess (ops/ml-eval-pure (get m (car ks)))))
           (uploads! sess (cdr ks) m))))
 
 ;; Checks every FREE RPC so a bad output handle cannot hide a broken lifetime.
@@ -561,7 +561,7 @@
   (let* ((base (live! sess))
          (f (lambda (xs) (list (ops/t-tbe-fwd (car xs) (at xs 1) (at xs 2) (at xs 3) nil 2 1 4 'mean))))
          (specs (cons (list 'w dtype '(3 4)) '((rows i64 (2)) (ids i32 (3)) (bags i64 (3)))))
-         (feeds (list (ten/ml-eval-pure (ops/t-cast (sample 3 4 9) dtype)) (indices '(0 3))
+         (feeds (list (ops/ml-eval-pure (ops/t-cast (sample 3 4 9) dtype)) (indices '(0 3))
                       (ten/tensor-from-i32-list '(3) '(1 1 2)) (indices '(0 3 3))))
          (want (host-values (f feeds)))
          (cg (ok "compile half TBE" (frt/ml-compile-fast sess (str dtype) 1 f specs nil)))
@@ -638,7 +638,7 @@
 ;; Uploads fixtures in positional order for explicit stateful optimizer plans.
 (def- upload-list! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list ten/Tensor) (!io !fs !net !try)
   (if (null xs) nil
-    (cons (ok "upload fixture" (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (car xs)))) (upload-list! sess (cdr xs)))))
+    (cons (ok "upload fixture" (xrt/ml-upload-tensor! sess (ops/ml-eval-pure (car xs)))) (upload-list! sess (cdr xs)))))
 
 ;; Inspects the strict plan so a K=1 epilogue never changes the GEMM signed-zero convention.
 (def- strict-k1 () -> bool

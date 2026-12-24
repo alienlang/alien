@@ -177,9 +177,9 @@
       ((ten/tensor-p prompt-ids)
        (let ((r (ten/tensor-rank prompt-ids)))
          (cond
-           ((fx= r 1) (ten/tensor-to-list prompt-ids))
+           ((fx= r 1) (ops/tensor-to-list prompt-ids))
            ((and (fx= r 2) (fx= (_cu/nth-i64 (ten/tensor-shape prompt-ids) 0) 1))
-            (ten/tensor-to-list prompt-ids))
+            (ops/tensor-to-list prompt-ids))
            (t (error "gpt2-generate: prompt tensor must have shape (T,) or (1, T)")))))
       (t (error "gpt2-generate: prompt-ids must be a non-empty list of i64 or Tensor"))))
 
@@ -251,7 +251,7 @@
 
   ;; Materializes a transposed 2D Tensor as a contiguous pure Tensor.
   (def- transpose-2d-pure ((w ten/Tensor)) -> ten/Tensor
-    (ten/ml-eval-pure (ten/t-contiguous (ten/t-transpose w 0 1))))
+    (ops/ml-eval-pure (ten/t-contiguous (ten/t-transpose w 0 1))))
 
   ;; Normalizes bare HuggingFace GPT2Model keys (wte/wpe/h/ln_f) to canonical transformer.* keys.
   (def- normalize-hf-key ((k str)) -> str
@@ -283,7 +283,7 @@
                  ((and (not use-conv1d) (conv1d-weight-key-p k))
                   (transpose-2d-pure w))
                  ((ten/tensor-is-pure-p w) w)
-                 (t (ten/ml-eval-pure w)))))
+                 (t (ops/ml-eval-pure w)))))
         (prepare-hf-save-loop (cdr ks) params use-conv1d (put acc k w-out)))))
 
   ;; Saves GPT-2 parameters to a HuggingFace .safetensors file in standard Conv1D [in, out] layout.
@@ -644,7 +644,7 @@
   ;; Materializes all tensors in kv-cache purely via ml-eval-pure to avoid growing DAG chains.
   (def gpt2-kvcache-eval-pure ((kv-cache KvCache)) -> KvCache
     (let* ((flat (flatten-kv-layers (kvcache-layers kv-cache) nil))
-           (real-flat (if (null flat) nil (ten/ml-eval-pure flat))))
+           (real-flat (if (null flat) nil (ops/ml-eval-pure flat))))
       (make-kvcache (unflatten-kv-layers real-flat nil)
                     (kvcache-seq-len kv-cache)
                     (kvcache-batch-size kv-cache))))
@@ -652,7 +652,7 @@
   ;; Materializes logits and kv-cache together in a single memoized ml-eval-pure pass.
   (def- eval-logits-and-cache ((logits ten/Tensor) (cache KvCache)) -> (pair ten/Tensor KvCache)
     (let* ((flat (flatten-kv-layers (kvcache-layers cache) nil))
-           (real-all (ten/ml-eval-pure (cons logits flat)))
+           (real-all (ops/ml-eval-pure (cons logits flat)))
            (real-logits (car real-all))
            (real-cache (make-kvcache (unflatten-kv-layers (cdr real-all) nil)
                                      (kvcache-seq-len cache)
@@ -688,7 +688,7 @@
              (st (_cu/nth-i64 (ten/tensor-strides row) 2))
              (x0 (cond ((f32-vecp pv) (f32-vec-ref pv off)) ((f64-vecp pv) (f64-vec-ref pv off)) (t (pvec-ref pv off)))))
         (if (f64= x0 x0) (argmax-pvec-loop pv off st 1 vlen 0 x0) 0))
-      (let ((vals (ten/tensor-to-list row)))
+      (let ((vals (ops/tensor-to-list row)))
         (if (f64= (car vals) (car vals)) (argmax-f64-loop (cdr vals) 1 0 (car vals)) 0))))
 
   ;; Returns the greedy token ID at the final position of (1, T, V) logits (first NaN, else first max).

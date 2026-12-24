@@ -430,7 +430,7 @@
           ((ten/tensor-p xs)
            (if (ten/tensor-is-rt-p xs)
              (error "grad-scaler-has-nonfinite-p: runtime tensor must be copied to host list first")
-             (host-nonfinite-worklist (cons (ten/tensor-to-list xs) rest))))
+             (host-nonfinite-worklist (cons (ops/tensor-to-list xs) rest))))
           ((pairp xs)
            (host-nonfinite-worklist (cons (car xs) (cons (cdr xs) rest))))
           ((mapp xs)
@@ -504,6 +504,9 @@
   ;; FP32 master-weight AdamW step
   ;; ---------------------------------------------------------------------------
 
+  ;; Preserve the parameter tree structure while widening only floating-point leaves.
+  (def- master-tree ((tree any)) -> any (ag/tree-map autocast-cast-out tree))
+
   ;; Updates FP32 master parameters and moments from unscaled mixed-precision gradients via AdamW.
   (def mp-adamw-step ((master-params any)
                       (grads any)
@@ -513,6 +516,4 @@
                       (beta2 f64)
                       (eps f64)
                       (wd f64)) -> (pair any opt/AdamState)
-    (let* ((master-f32 (ag/tree-map autocast-cast-out master-params))
-           (grads-f32 (ag/tree-map autocast-cast-out grads)))
-      (opt/adamw-step master-f32 grads-f32 opt-state lr beta1 beta2 eps wd))))
+    (opt/adamw-step (master-tree master-params) (master-tree grads) opt-state lr beta1 beta2 eps wd)))

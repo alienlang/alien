@@ -52,13 +52,13 @@
          (t-re (ten/tensor-from-f64-list (list nf nb) (dv-to-list (fft/stftresult-re sp) 0 (fx* nf nb) nil)))
          (t-im (ten/tensor-from-f64-list (list nf nb) (dv-to-list (fft/stftresult-im sp) 0 (fx* nf nb) nil)))
          (t-w (ten/tensor-from-f64-list (list nfft) (dv-to-list win 0 nfft nil)))
-         (ev-c (ten/ml-eval-pure (ops/t-istft t-re t-im t-w nfft hop t 0)))
-         (ev-u (ten/ml-eval-pure (ops/t-istft t-re t-im t-w nfft hop nil 0)))
+         (ev-c (ops/ml-eval-pure (ops/t-istft t-re t-im t-w nfft hop t 0)))
+         (ev-u (ops/ml-eval-pure (ops/t-istft t-re t-im t-w nfft hop nil 0)))
          (dc (max-diff-list-f64v (ten/tensor-to-list ev-c) ref-c 0 0.0))
          (du (max-diff-list-f64v (ten/tensor-to-list ev-u) ref-u 0 0.0))
          (w-huge (f64-vec-scale win 1.0e200))
          (t-wh (ten/tensor-from-f64-list (list nfft) (dv-to-list w-huge 0 nfft nil)))
-         (ev-h (ten/ml-eval-pure (ops/t-istft t-re t-im t-wh nfft hop t 0)))
+         (ev-h (ops/ml-eval-pure (ops/t-istft t-re t-im t-wh nfft hop t 0)))
          (h0 (car (ten/tensor-to-list ev-h)))
          (exp0 (f64* (f64-vec-ref ref-c 0) 1.0e-200))
          (dh (let ((x (f64- h0 exp0))) (if (f64< x 0.0) (f64- 0.0 x) x)))
@@ -66,26 +66,26 @@
          (dmax 1.7976931348623157e308)
          (dmin (bits->f64 1))
          (bigx (bits->f64 (u64-shl (u64+ 1022 1023) 52)))
-         (ev-dm (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) (list dmax dmax dmax))
+         (ev-dm (ops/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) (list dmax dmax dmax))
                                                (ten/tensor-zeros '(1 3) 'f64)
                                                (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) 4 4 nil 0)))
          (dm-xs (ten/tensor-to-list ev-dm))
          (dm-ok (and (f64= (lref dm-xs 0) dmax) (f64= (lref dm-xs 1) 0.0)
                      (f64= (lref dm-xs 2) 0.0) (f64= (lref dm-xs 3) 0.0)))
-         (ev-sm (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) (list dmin dmin dmin))
+         (ev-sm (ops/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) (list dmin dmin dmin))
                                                (ten/tensor-zeros '(1 3) 'f64)
                                                (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) 4 4 nil 0)))
          (sm-xs (ten/tensor-to-list ev-sm))
          (sm-ok (and (f64= (lref sm-xs 0) dmin) (f64= (lref sm-xs 1) 0.0)
                      (f64= (lref sm-xs 2) 0.0) (f64= (lref sm-xs 3) 0.0)))
-         (ev-ov (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(2 3) (list bigx (f64- 0.0 bigx) bigx 0.0 0.0 0.0))
+         (ev-ov (ops/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(2 3) (list bigx (f64- 0.0 bigx) bigx 0.0 0.0 0.0))
                                                (ten/tensor-zeros '(2 3) 'f64)
                                                (ten/tensor-from-f64-list '(4) (list 1.0 2.0 dmin 1.0)) 4 1 nil 0)))
          (ov-xs (ten/tensor-to-list ev-ov))
          (ov2 (lref ov-xs 2))
          (ov-exp (f64/ (bits->f64 (u64-shl (u64+ -52 1023) 52)) 4.0))
          (ov-ok (f64< (let ((d (f64- ov2 ov-exp))) (if (f64< d 0.0) (f64- 0.0 d) d)) (f64* 1.0e-12 ov-exp)))
-         (ev-loc (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) '(4.0 0.0 0.0))
+         (ev-loc (ops/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) '(4.0 0.0 0.0))
                                                 (ten/tensor-zeros '(1 3) 'f64)
                                                 (ten/tensor-from-f64-list '(4) '(1.0e200 1.0 1.0 1.0)) 4 4 nil 0)))
          (loc-xs (ten/tensor-to-list ev-loc))
@@ -93,12 +93,12 @@
                       (f64< (let ((d (f64- (lref loc-xs 1) 1.0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-12)
                       (f64< (let ((d (f64- (lref loc-xs 2) 1.0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-12)
                       (f64< (let ((d (f64- (lref loc-xs 3) 1.0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-12)))
-         (z2-res (xa-try (lambda () (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 2) '(1.0 0.0))
+         (z2-res (xa-try (lambda () (ops/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 2) '(1.0 0.0))
                                                                    (ten/tensor-zeros '(1 2) 'f64)
                                                                    (ten/tensor-from-f64-list '(2) '(0.0 0.0)) 2 1 nil 0)))))
          (z2-err (eq (at z2-res 0) 'err))
          ;; Regression: mixed-scale [3e-320, 0, 3e-320] + i[0, DBL_MAX, 0] -> exact [1.5e-320, -0.5*DBL_MAX, 1.5e-320, +0.5*DBL_MAX]!
-         (ev-mx (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) '(3.0e-320 0.0 3.0e-320))
+         (ev-mx (ops/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) '(3.0e-320 0.0 3.0e-320))
                                                (ten/tensor-from-f64-list '(1 3) (list 0.0 dmax 0.0))
                                                (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) 4 4 nil 0)))
          (mx-xs (ten/tensor-to-list ev-mx))
@@ -108,7 +108,7 @@
          (t0 (sys-time-ns))
          (t-re512 (ten/tensor-full '(512 33) 'f64 1.0))
          (t-im512 (ten/tensor-zeros '(512 33) 'f64))
-         (ev512 (ten/ml-eval-pure (ops/t-istft t-re512 t-im512 t-w 64 16 t 0)))
+         (ev512 (ops/ml-eval-pure (ops/t-istft t-re512 t-im512 t-w 64 16 t 0)))
          (ms512 (f64/ (f64 (fx- (sys-time-ns) t0)) 1.0e6)))
     (if (not (and (f64< dc 1.0e-12) (f64< du 1.0e-12) dm-ok sm-ok ov-ok loc-ok z2-err mx-ok
                   (f64< dh (f64* 1.0e-10 (if (f64< exp0 0.0) (f64- 0.0 exp0) exp0)))
@@ -294,14 +294,14 @@
 (def- test-pure-istft-and-convt2d-edges! () -> bool (!io)
   (let* ((dmax 1.7976931348623157e308)
          (pinf (f64/ 1.0 0.0))
-         (ev-m1 (ten/ml-eval-pure
+         (ev-m1 (ops/ml-eval-pure
                   (ops/t-istft (ten/tensor-from-f64-list '(1 5) '(1.0e-100 0.0 1.0e100 0.0 -2.0e100))
                                (ten/tensor-zeros '(1 5) 'f64)
                                (ten/tensor-from-f64-list '(8) '(1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)) 8 8 nil 0)))
          (m1-xs (ten/tensor-to-list ev-m1))
          (m1-ok (and (f64< (let ((d (f64- (lref m1-xs 0) 1.25e-101))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-114)
                      (f64< (let ((d (f64- (lref m1-xs 4) 1.25e-101))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-114)))
-         (ev-m2 (ten/ml-eval-pure
+         (ev-m2 (ops/ml-eval-pure
                   (ops/t-istft (ten/tensor-from-f64-list '(3 3) (list dmax 0.0 0.0 4.0 0.0 0.0 (f64- 0.0 dmax) 0.0 0.0))
                                (ten/tensor-zeros '(3 3) 'f64)
                                (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) 4 1 nil 0)))
@@ -311,12 +311,12 @@
                      (f64< (let ((d (f64- (lref m2-xs 3) third))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)))
          (ct-x32 (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 1.0 1.0 1.0)))
          (ct-w32 (ten/tensor-from-f32-list '(1 1 3 3) (list pinf 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
-         (ct-y32 (ten/tensor-to-list (ten/ml-eval-pure (ops/t-conv-transpose2d ct-x32 ct-w32 nil 1 1))))
+         (ct-y32 (ten/tensor-to-list (ops/ml-eval-pure (ops/t-conv-transpose2d ct-x32 ct-w32 nil 1 1))))
          (ct32-ok (and (f64> (lref ct-y32 0) 1.0e300) (f64= (lref ct-y32 1) 0.0)
                        (f64= (lref ct-y32 2) 0.0) (f64= (lref ct-y32 3) 0.0)))
          (ct-x64 (ten/tensor-from-f64-list '(1 1 2 2) '(1.0 1.0 1.0 1.0)))
          (ct-w64 (ten/tensor-from-f64-list '(1 1 3 3) (list pinf 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
-         (ct-y64 (ten/tensor-to-list (ten/ml-eval-pure (ops/t-conv-transpose2d ct-x64 ct-w64 nil 1 1))))
+         (ct-y64 (ten/tensor-to-list (ops/ml-eval-pure (ops/t-conv-transpose2d ct-x64 ct-w64 nil 1 1))))
          (ct64-ok (and (f64> (lref ct-y64 0) 1.0e300) (f64= (lref ct-y64 1) 0.0)
                        (f64= (lref ct-y64 2) 0.0) (f64= (lref ct-y64 3) 0.0))))
     (if (not (and m1-ok m2-ok ct32-ok ct64-ok))
@@ -333,14 +333,14 @@
 (def- test-pure-portability-and-edges! () -> bool (!io !fs !fs-ro !net !exec !try)
   (let* (;; 1. iSTFT spread/bucket/subnormal edges: [0.5, 0, 2^497, 0, -2^498], [2^500, 4, -2^500], fmax=1e-149/fmin=2^-994
          (p497 (pow2-f64 497)) (p498 (pow2-f64 498)) (p500 (pow2-f64 500))
-         (ev-m4 (ten/ml-eval-pure
+         (ev-m4 (ops/ml-eval-pure
                   (ops/t-istft (ten/tensor-from-f64-list (list 1 5) (list 0.5 0.0 p497 0.0 (f64- 0.0 p498)))
                                (ten/tensor-zeros (list 1 5) 'f64)
                                (ten/tensor-from-f64-list (list 8) (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)) 8 8 nil 0)))
          (m4-xs (ten/tensor-to-list ev-m4))
          (m4-ok (and (f64< (let ((d (f64- (lref m4-xs 0) 0.0625))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)
                      (f64< (let ((d (f64- (lref m4-xs 4) 0.0625))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)))
-         (ev-m5 (ten/ml-eval-pure
+         (ev-m5 (ops/ml-eval-pure
                   (ops/t-istft (ten/tensor-from-f64-list (list 3 3) (list p500 0.0 0.0 4.0 0.0 0.0 (f64- 0.0 p500) 0.0 0.0))
                                (ten/tensor-zeros (list 3 3) 'f64)
                                (ten/tensor-from-f64-list (list 4) (list 1.0 1.0 1.0 1.0)) 4 1 nil 0)))
@@ -349,7 +349,7 @@
          (m5-ok (and (f64< (let ((d (f64- (lref m5-xs 2) third))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)
                      (f64< (let ((d (f64- (lref m5-xs 3) third))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)))
          (fmin-sub (pow2-f64 -994))
-         (ev-l1 (ten/ml-eval-pure
+         (ev-l1 (ops/ml-eval-pure
                   (ops/t-istft (ten/tensor-from-f64-list (list 1 5) (list fmin-sub 0.0 1.0e-149 0.0 -2.0e-149))
                                (ten/tensor-zeros (list 1 5) 'f64)
                                (ten/tensor-from-f64-list (list 8) (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)) 8 8 nil 0)))
@@ -358,7 +358,7 @@
          (l1-ok (f64< (let ((d (f64- (lref l1-xs 0) l1-exp))) (if (f64< d 0.0) (f64- 0.0 d) d)) (pow2-f64 -1010)))
          ;; 2. Regression: O(N^2) pure f64 1x1 * 32x32 t-conv-transpose2d
          (ct-t0 (sys-time-ns))
-         (ct-big (ten/ml-eval-pure
+         (ct-big (ops/ml-eval-pure
                    (ops/t-conv-transpose2d (ten/tensor-from-f64-list (list 1 1 1 1) (list 2.0))
                                            (ten/tensor-full (list 1 1 32 32) 'f64 3.0) nil 0 0)))
          (ct-ms (f64/ (f64 (fx- (sys-time-ns) ct-t0)) 1.0e6))
@@ -373,13 +373,13 @@
                           (let ((y (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) (nth 2 ps) 1 1)))
                             (ops/t-sum (ops/t-mul y y) nil nil)))
                         (list x64 w64 b64)))
-         (dx64 (ten/tensor-to-list (ten/ml-eval-pure (nth 0 gs64))))
-         (dw64 (ten/tensor-to-list (ten/ml-eval-pure (nth 1 gs64))))
-         (db64 (ten/tensor-to-list (ten/ml-eval-pure (nth 2 gs64))))
+         (dx64 (ten/tensor-to-list (ops/ml-eval-pure (nth 0 gs64))))
+         (dw64 (ten/tensor-to-list (ops/ml-eval-pure (nth 1 gs64))))
+         (db64 (ten/tensor-to-list (ops/ml-eval-pure (nth 2 gs64))))
          (eps 1.0e-6)
          (loss-ct (lambda (x w b)
                     (car (ten/tensor-to-list
-                           (ten/ml-eval-pure
+                           (ops/ml-eval-pure
                              (let ((y (ops/t-conv-transpose2d x w b 1 1)))
                                (ops/t-sum (ops/t-mul y y) nil nil)))))))
          (fd-x0 (f64/ (f64- (loss-ct (ten/tensor-from-f64-list (list 1 1 2 2) (list (f64+ 1.0 eps) 2.0 3.0 4.0)) w64 b64)
@@ -398,7 +398,7 @@
                           (let ((y (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) (nth 2 ps) 1 1)))
                             (ops/t-sum (ops/t-mul y y) nil nil)))
                         (list (ops/t-cast x64 'f32) (ops/t-cast w64 'f32) (ops/t-cast b64 'f32))))
-         (dx32 (ten/tensor-to-list (ten/ml-eval-pure (nth 0 gs32))))
+         (dx32 (ten/tensor-to-list (ops/ml-eval-pure (nth 0 gs32))))
          (ad32-ok (f64< (let ((d (f64- (lref dx32 0) fd-x0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-4))
          ;; 4. gr/ml-capture on t-conv-transpose2d succeeds with primitive nodes!
          (cap-r (gr/ml-capture "m43_ct2d" 1
@@ -484,11 +484,11 @@
          (x16 (ops/t-cast (ten/tensor-from-f64-list (list 1 1 1 1) (list 1.0)) 'f16))
          (w16 (ops/t-cast (ten/tensor-from-f64-list (list 1 1 1 1) (list -1.0)) 'f16))
          (b16 (ops/t-cast (ten/tensor-from-f64-list (list 1) (list 0.1)) 'f16))
-         (y16 (car (ten/tensor-to-list (ten/ml-eval-pure (ops/t-conv-transpose2d x16 w16 b16 0 0)))))
+         (y16 (car (ten/tensor-to-list (ops/ml-eval-pure (ops/t-conv-transpose2d x16 w16 b16 0 0)))))
          (xb16 (ops/t-cast (ten/tensor-from-f64-list (list 1 1 1 1) (list 1.0)) 'bf16))
          (wb16 (ops/t-cast (ten/tensor-from-f64-list (list 1 1 1 1) (list -1.0)) 'bf16))
          (bb16 (ops/t-cast (ten/tensor-from-f64-list (list 1) (list 0.1)) 'bf16))
-         (yb16 (car (ten/tensor-to-list (ten/ml-eval-pure (ops/t-conv-transpose2d xb16 wb16 bb16 0 0)))))
+         (yb16 (car (ten/tensor-to-list (ops/ml-eval-pure (ops/t-conv-transpose2d xb16 wb16 bb16 0 0)))))
          (f16-ok (f64= y16 -0.89990234375))
          (bf16-ok (f64= yb16 -0.8984375)))
     (if (not (and ad128-ok f16-ok bf16-ok))
@@ -505,7 +505,7 @@
 (def- test-capture-memo-and-clip! () -> bool (!io)
   (let* (;; 1. Exact >=448-bit spread boundary [0.5, 0, 2^448, 0, -2^449] -> exact 0.0625!
          (p448 (pow2-f64 448)) (p449 (pow2-f64 449))
-         (ev448 (ten/ml-eval-pure
+         (ev448 (ops/ml-eval-pure
                   (ops/t-istft (ten/tensor-from-f64-list (list 1 5) (list 0.5 0.0 p448 0.0 (f64- 0.0 p449)))
                                (ten/tensor-zeros (list 1 5) 'f64)
                                (ten/tensor-from-f64-list (list 8) (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)) 8 8 nil 0)))
@@ -529,14 +529,14 @@
          (exp-ms (f64/ (f64 (fx- (sys-time-ns) t1)) 1.0e6))
          (clip-ok (and (eq (car cap1023) 'ok) (f64< exp-ms 25.0)))
          ;; 4. Multi-band iSTFT peeling below fe=-574: fe=-598 and exact fe=-625 boundary (win=2^-18 -> 2^-1059)!
-         (ev598 (ten/ml-eval-pure
+         (ev598 (ops/ml-eval-pure
                   (ops/t-istft (ten/tensor-from-f64-list (list 1 5) (list 1.0e-180 0.0 -0.5e-180 0.0 1.0e-315))
                                (ten/tensor-zeros (list 1 5) 'f64)
                                (ten/tensor-from-f64-list (list 8) (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)) 8 8 nil 0)))
          (xs598 (ten/tensor-to-list ev598))
          (b598-ok (and (f64< (let ((d (f64- (lref xs598 0) 1.25e-316))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-321)
                        (f64< (let ((d (f64- (lref xs598 4) 1.25e-316))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-321)))
-         (ev625 (ten/ml-eval-pure
+         (ev625 (ops/ml-eval-pure
                   (ops/t-istft
                     (ten/tensor-from-f64-list (list 1 5)
                       (list (pow2-f64 -625) 0.0 (f64- 0.0 (pow2-f64 -626)) 0.0 (bits->f64 (u64 1))))

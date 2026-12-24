@@ -688,7 +688,7 @@
          (refs (ops/t-layernorm (ten/tensor-from-f32-list shape vals)
                                (ten/tensor-from-f32-list '(4) weights)
                                (ten/tensor-from-f32-list '(4) bias) 1e-5))
-         (ref (ten/tensor-to-list (ten/ml-eval-pure refs)))
+         (ref (ops/tensor-to-list (ops/ml-eval-pure refs)))
          (xh (upload-f32! sess vals))
          (wh (upload-f32! sess weights))
          (bh (upload-f32! sess bias))
@@ -704,17 +704,17 @@
          (_ (check-layernorm-case! sess "t5_ln_2d_nobias" '(16 64) 64 nil 1e-5 802))
          (_ (check-layernorm-case! sess "t5_ln_multiblk_odd" '(135 73) 73 t 1e-5 803))
          (_ (check-layernorm-case! sess "t5_ln_3d" '(4 8 32) 32 t 1e-5 804))
-         ;; F2 regression: pure evaluator (ten/ml-eval-pure) supports t-layer-norm fwd + VJP
+         ;; F2 regression: pure evaluator (ops/ml-eval-pure) supports t-layer-norm fwd + VJP
          (px (ten/tensor-from-f32-list '(3 7) (gen-f32-list 21 820 1.5)))
          (pw (ten/tensor-from-f32-list '(7) (gen-f32-list 7 821 1.0)))
          (pb (ten/tensor-from-f32-list '(7) (gen-f32-list 7 822 0.5)))
          (pwt (ten/tensor-from-f32-list '(3 7) (gen-f32-list 21 823 1.0)))
-         (py-fus (ten/ml-eval-pure (ops/t-layer-norm px pw pb 1e-5)))
-         (py-ref (ten/ml-eval-pure (ops/t-layernorm px pw pb 1e-5)))
-         (_ (assert-allclose "t5-pure-fwd-bias" (ten/tensor-to-list py-fus) (ten/tensor-to-list py-ref) 1e-6 1e-6))
-         (py-nb (ten/ml-eval-pure (ops/t-layer-norm px pw nil 1e-5)))
-         (py-nb-ref (ten/ml-eval-pure (ops/t-layernorm px pw nil 1e-5)))
-         (_ (assert-allclose "t5-pure-fwd-nobias" (ten/tensor-to-list py-nb) (ten/tensor-to-list py-nb-ref) 1e-6 1e-6))
+         (py-fus (ops/ml-eval-pure (ops/t-layer-norm px pw pb 1e-5)))
+         (py-ref (ops/ml-eval-pure (ops/t-layernorm px pw pb 1e-5)))
+         (_ (assert-allclose "t5-pure-fwd-bias" (ops/tensor-to-list py-fus) (ops/tensor-to-list py-ref) 1e-6 1e-6))
+         (py-nb (ops/ml-eval-pure (ops/t-layer-norm px pw nil 1e-5)))
+         (py-nb-ref (ops/ml-eval-pure (ops/t-layernorm px pw nil 1e-5)))
+         (_ (assert-allclose "t5-pure-fwd-nobias" (ops/tensor-to-list py-nb) (ops/tensor-to-list py-nb-ref) 1e-6 1e-6))
          (ppm (put (put (put (map) "x" px) "w" pw) "b" pb))
          (pvg-fus (ag/value-and-grad
                     (lambda (p)
@@ -729,16 +729,16 @@
          (pg-fus (cdr pvg-fus))
          (pg-ref (cdr pvg-ref))
          (_ (assert-allclose "t5-pure-dx"
-                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-fus "x")))
-                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-ref "x")))
+                             (ops/tensor-to-list (ops/ml-eval-pure (get pg-fus "x")))
+                             (ops/tensor-to-list (ops/ml-eval-pure (get pg-ref "x")))
                              1e-5 1e-6))
          (_ (assert-allclose "t5-pure-dw"
-                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-fus "w")))
-                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-ref "w")))
+                             (ops/tensor-to-list (ops/ml-eval-pure (get pg-fus "w")))
+                             (ops/tensor-to-list (ops/ml-eval-pure (get pg-ref "w")))
                              1e-5 1e-6))
          (_ (assert-allclose "t5-pure-db"
-                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-fus "b")))
-                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-ref "b")))
+                             (ops/tensor-to-list (ops/ml-eval-pure (get pg-fus "b")))
+                             (ops/tensor-to-list (ops/ml-eval-pure (get pg-ref "b")))
                              1e-5 1e-6))
          ;; F3 regression: constant row D=7 gives exact 0.0 (sum / D, not sum * (1/D))
          ;; F3 + N2 regression: constant rows (dyadic and non-dyadic like 1000.1, 3.3, 0.1)
@@ -1013,9 +1013,9 @@
   (if (fx>= i 8)
     nil
     (let* ((basis (ten/tensor-from-f32-list '(8) (gpt2-ln-fd-basis i 0)))
-           (plus (ten/ml-eval-pure (gpt2-ln-grad-norm cfg params ids targets (ops/t-add w basis))))
-           (minus (ten/ml-eval-pure (gpt2-ln-grad-norm cfg params ids targets (ops/t-sub w basis))))
-           (fd (f64/ (f64- (car (ten/tensor-to-list plus)) (car (ten/tensor-to-list minus))) 0.02)))
+           (plus (ops/ml-eval-pure (gpt2-ln-grad-norm cfg params ids targets (ops/t-add w basis))))
+           (minus (ops/ml-eval-pure (gpt2-ln-grad-norm cfg params ids targets (ops/t-sub w basis))))
+           (fd (f64/ (f64- (car (ops/tensor-to-list plus)) (car (ops/tensor-to-list minus))) 0.02)))
       (cons fd (gpt2-ln-grad-fd cfg params ids targets w (fx+ i 1))))))
 
 ;; Selects one coordinate for a central difference of step 0.01.
@@ -1049,12 +1049,12 @@
          (actual (cdr (ag/value-and-vjp
                         (lambda (q) (ops/t-layer-norm-bwd (get q "dy") (get q "x") (get q "w") 1e-3 has-b))
                         p seed))))
-    (assert-allclose "LayerNorm backward VJP wrt dy" (ten/tensor-to-list (ten/ml-eval-pure (get actual "dy")))
-      (ten/tensor-to-list (ten/ml-eval-pure (get expected "dy"))) 1e-6 1e-6)
-    (assert-allclose "LayerNorm backward VJP wrt x" (ten/tensor-to-list (ten/ml-eval-pure (get actual "x")))
-      (ten/tensor-to-list (ten/ml-eval-pure (get expected "x"))) 1e-6 1e-6)
-    (assert-allclose "LayerNorm backward VJP wrt w" (ten/tensor-to-list (ten/ml-eval-pure (get actual "w")))
-      (ten/tensor-to-list (ten/ml-eval-pure (get expected "w"))) 1e-6 1e-6)))
+    (assert-allclose "LayerNorm backward VJP wrt dy" (ops/tensor-to-list (ops/ml-eval-pure (get actual "dy")))
+      (ops/tensor-to-list (ops/ml-eval-pure (get expected "dy"))) 1e-6 1e-6)
+    (assert-allclose "LayerNorm backward VJP wrt x" (ops/tensor-to-list (ops/ml-eval-pure (get actual "x")))
+      (ops/tensor-to-list (ops/ml-eval-pure (get expected "x"))) 1e-6 1e-6)
+    (assert-allclose "LayerNorm backward VJP wrt w" (ops/tensor-to-list (ops/ml-eval-pure (get actual "w")))
+      (ops/tensor-to-list (ops/ml-eval-pure (get expected "w"))) 1e-6 1e-6)))
 
 ;; Checks second-order GPT-2 loss on both evaluators and verifies daemon ownership.
 (def- test-gpt2-ln-second-order! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
@@ -1066,7 +1066,7 @@
          (w (get params "transformer.ln_f.weight"))
          (outer (ag/value-and-grad (lambda (wi) (gpt2-ln-grad-norm cfg params ids targets wi)) w))
          (d2 (cdr outer))
-         (pure (ten/tensor-to-list (ten/ml-eval-pure d2)))
+         (pure (ops/tensor-to-list (ops/ml-eval-pure d2)))
          ;; The pre-fusion t-layernorm model on the same seed and token sequence.
          (reference '(8.802334195934236e-5 7.289987843250856e-5 -7.061552764753287e-7
                       4.740556050819578e-6 6.336008482321631e-6 7.10559561412083e-6

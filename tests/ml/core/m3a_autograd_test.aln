@@ -55,7 +55,7 @@
 
 ;; Evaluates a lazy Tensor on BOTH cpu-pure and cpu-rt, checking both against expected within tol.
 (def check-both! (sess name expr expected tol) (!io !fs !fs-ro !net !try)
-  (let* ((pure-t (ten/ml-eval-pure expr))
+  (let* ((pure-t (ops/ml-eval-pure expr))
          (pure-xs (ten/tensor-to-list pure-t))
          (_p (assert-allclose (cat name " [pure]") pure-xs expected tol))
          (rt-outs (assert-ok (cat name " [rt run]") (xrt/ml-run! sess (list expr) nil)))
@@ -86,7 +86,7 @@
   (if (null names)
     t
     (let* ((nm (car names))
-           (pure-xs (ten/tensor-to-list (ten/ml-eval-pure (car exprs))))
+           (pure-xs (ten/tensor-to-list (ops/ml-eval-pure (car exprs))))
            (_ok (assert-allclose (cat nm " [pure]") pure-xs (car expecteds) tol)))
       (check-pure-outs-loop! (cdr names) (cdr exprs) (cdr expecteds) tol))))
 
@@ -389,7 +389,7 @@
          (eps 1.0e-6)
          (tol 1.0e-6)
          (eval-scalar (lambda (p-map)
-                        (car (ten/tensor-to-list (ten/ml-eval-pure (fd-composite-loss p-map))))))
+                        (car (ten/tensor-to-list (ops/ml-eval-pure (fd-composite-loss p-map))))))
          (fd-gx (fd-grad-loop
                   (lambda (xs) (eval-scalar (map-put params "x" (ten/tensor-from-f64-list (list 2 3) xs))))
                   x-vals 0 6 eps nil))
@@ -413,7 +413,7 @@
          (input (ten/tensor-from-f64-list (list n) xs))
          (actual (ag/grad (lambda (p) (loss p)) input))
          (expected (fd-grad-loop
-                     (lambda (vals) (car (ten/tensor-to-list (loss (ten/tensor-from-f64-list (list n) vals)))))
+                     (lambda (vals) (car (ten/tensor-to-list (ops/ml-eval-pure (loss (ten/tensor-from-f64-list (list n) vals))))))
                      xs 0 n eps nil)))
     (check-both! sess label actual expected 1e-6)))
 
@@ -580,7 +580,7 @@
                  (ops/t-sum (ops/t-add (ops/t-mul y y) x) nil nil))))
          (g4 (ag/grad f4 x4))
          (fd4 (fd-grad-loop
-                (lambda (xs) (car (ten/tensor-to-list (ten/ml-eval-pure (f4 (ten/tensor-from-f64-list (list 3) xs))))))
+                (lambda (xs) (car (ten/tensor-to-list (ops/ml-eval-pure (f4 (ten/tensor-from-f64-list (list 3) xs))))))
                 x4-vals 0 3 1.0e-6 nil))
          (_4 (check-both! sess "sound4_diamond" g4 fd4 1.0e-6))
          ;; (5) Broadcast un-reduction: (2,3,4) + (3,1) + (4,)
@@ -921,12 +921,12 @@
            (d2 (ten/tensor-from-f32-list '(2) (list pinf pinf)))
            (g-mx (cdr (ag/value-and-vjp (lambda (ab) (ops/t-max (car ab) (cdr ab))) (cons a2 b2) d2)))
            (g-mn (cdr (ag/value-and-vjp (lambda (ab) (ops/t-min (car ab) (cdr ab))) (cons a2 b2) d2)))
-           (rm-p (ten/tensor-to-list (ten/ml-eval-pure g-rm)))
-           (rm-nan-p (ten/tensor-to-list (ten/ml-eval-pure g-rm-nan)))
-           (mx-a-p (ten/tensor-to-list (ten/ml-eval-pure (car g-mx))))
-           (mx-b-p (ten/tensor-to-list (ten/ml-eval-pure (cdr g-mx))))
-           (mn-a-p (ten/tensor-to-list (ten/ml-eval-pure (car g-mn))))
-           (mn-b-p (ten/tensor-to-list (ten/ml-eval-pure (cdr g-mn))))
+           (rm-p (ten/tensor-to-list (ops/ml-eval-pure g-rm)))
+           (rm-nan-p (ten/tensor-to-list (ops/ml-eval-pure g-rm-nan)))
+           (mx-a-p (ten/tensor-to-list (ops/ml-eval-pure (car g-mx))))
+           (mx-b-p (ten/tensor-to-list (ops/ml-eval-pure (cdr g-mx))))
+           (mn-a-p (ten/tensor-to-list (ops/ml-eval-pure (car g-mn))))
+           (mn-b-p (ten/tensor-to-list (ops/ml-eval-pure (cdr g-mn))))
            (rt-inf (assert-ok "inf cotangent VJPs runtime" (xrt/ml-run! sess (list g-rm (car g-mx) (cdr g-mx)) nil)))
            (rm-r (assert-ok "dl rm inf" (xrt/ml-to-host-list! sess (at rt-inf 0))))
            (mx-a-r (assert-ok "dl mx a inf" (xrt/ml-to-host-list! sess (at rt-inf 1))))

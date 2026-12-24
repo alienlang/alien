@@ -73,7 +73,7 @@
 
 ;; Evaluates a pure Tensor to a flat host list of numbers.
 (def- eval-list ((t ten/Tensor)) -> (list any)
-  (ten/tensor-to-list (ten/ml-eval-pure t)))
+  (ops/tensor-to-list (ops/ml-eval-pure t)))
 
 ;; Evaluates a pure scalar Tensor to f64.
 (def- eval-scalar ((t ten/Tensor)) -> f64
@@ -442,7 +442,7 @@
          (b2 (rec/csr-bag-from-lengths '(2) '(2 1) nil))
          (bags (put (put (put (map) "user" b0) "item" b1) "ctx" b2))
          (logits-t (rec/dlrm-forward-csr cfg params dense-t bags nil))
-         (logit (car (ten/tensor-to-list logits-t))))
+         (logit (car (ops/tensor-to-list logits-t))))
     (cons logit (mp/sigmoid logit))))
 
 ;; Builds a list of n identical valid predict JSON bodies.
@@ -692,7 +692,7 @@
          (b2 (rec/csr-bag-from-lengths '(2) '(2 1) nil))
          (bags (put (put (put (map) "user" b0) "item" b1) "ctx" b2))
          (logits-t (rec/dlrm-forward-csr cfg params dense-t bags nil))
-         (logit (car (ten/tensor-to-list logits-t))))
+         (logit (car (ops/tensor-to-list logits-t))))
     (cons logit (mp/sigmoid logit))))
 
 ;; Lists all (pid . stat) pairs from `ps -eo pid=,stat=,args=` whose command starts with target-bin.

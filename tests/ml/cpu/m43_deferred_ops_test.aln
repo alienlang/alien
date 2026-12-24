@@ -1,0 +1,1748 @@
+;;; tests/ml/cpu/m43_deferred_ops_test.aln -- Deferred conv and fused pure-eval ops carry only pure data.
+;;;
+;;; An escaping effectful closure in this module turns on whole-program !dyn isolation, so this file
+;;; compiling at all proves no ml module runs a closure read out of a tensor node. It also checks lazy
+;;; construction, fail-closed ml.tensor errors, and ops/ml-eval-pure over nested, fused, tagged, and view DAGs.
+
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.graph :as gr)
+
+;; Applies an effectful callback so effectful closures escape and whole-program !dyn isolation applies.
+(def- apply-io (f x) (!io !dyn)
+  (funcall f x))
+
+;; Reports the failing invariant and aborts the run.
+(def- check ((label str) (condition bool)) -> bool
+  (if condition t (error (cat "m43_deferred_ops_test: " label))))
+
+;; Compares two numeric lists elementwise within tol.
+(def- close-loop ((xs (list any)) (ys (list f64)) (tol f64)) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    (t (let ((d (f64- (car xs) (car ys))))
+         (and (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol)) (close-loop (cdr xs) (cdr ys) tol))))))
+
+;; Returns the attrs list of an 'op tensor node.
+(def- node-attrs ((t ten/Tensor)) -> any
+  (at (ten/tensor-node t) 3))
+
+;; Returns true when every attr is a number or boolean, so the node holds no closure at all.
+(def- pure-attrs-p ((attrs any)) -> bool
+  (cond
+    ((null attrs) t)
+    ((not (pairp attrs)) nil)
+    (t (let ((a (car attrs)))
+         (and (or (numberp a) (f64p a) (eq a t) (null a)) (pure-attrs-p (cdr attrs)))))))
+
+;; Returns true when no captured node still names a deferred conv op.
+(def- no-deferred-nodes-p ((nodes (list gr/MlNode))) -> bool
+  (if (null nodes)
+    t
+    (let ((op (gr/mlnode-op (car nodes))))
+      (and (not (or (eq op 'conv1d-f32) (eq op 'conv2d-f32) (eq op 'conv-transpose2d)))
+           (no-deferred-nodes-p (cdr nodes))))))
+
+;; Checks that evaluating t raises exactly the fail-closed ml.ops message.
+(def- check-requires-ops ((label str) (t ten/Tensor)) -> bool !try
+  (let ((r (xa-try (lambda () (ten/ml-eval-pure t)))))
+    (check label (and (eq (at r 0) 'err)
+                      (equal (str (at r 1)) "ml-eval-pure: op requires ml.ops/ml-eval-pure")))))
+
+;; Builds the transposed convolution used across these checks: a 2x2 input and kernel plus unit bias.
+(def- conv-t () -> ten/Tensor
+  (ops/t-conv-transpose2d (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 2.0 3.0 4.0))
+                          (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 2.0 3.0 4.0))
+                          (ten/tensor-from-f32-list '(1) '(1.0)) 0 0))
+
+;; Builds a four-point inverse STFT whose spectrum is a constant signal.
+(def- istft-t () -> ten/Tensor
+  (ops/t-istft (ten/tensor-from-f64-list '(1 3) '(4.0 0.0 0.0)) (ten/tensor-zeros '(1 3) 'f64)
+               (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) 4 4 nil 0))
+
+;; Verifies lazy construction, pure-data attrs, exact pure values, and fail-closed ml.tensor errors.
+(def- test-lazy-and-pure () -> bool !try
+  (let* ((ct (conv-t))
+         (is (istft-t))
+         (zero-win (ops/t-istft (ten/tensor-from-f64-list '(1 2) '(1.0 0.0)) (ten/tensor-zeros '(1 2) 'f64)
+                                (ten/tensor-from-f64-list '(2) '(0.0 0.0)) 2 1 nil 0))
+         (rx1 (ten/tensor-from-rt-handle 11 'f32 '(1 1 4)))
+         (rw1 (ten/tensor-from-rt-handle 12 'f32 '(1 1 3)))
+         (rx2 (ten/tensor-from-rt-handle 13 'f32 '(1 1 3 3)))
+         (rw2 (ten/tensor-from-rt-handle 14 'f32 '(1 1 2 2)))
+         (c1 (ops/t-conv1d rx1 rw1 nil 1 1 1))
+         (c2 (ops/t-conv2d rx2 rw2 nil 1 1 0 0))
+         (r (ops/ml-eval-pure ct))
+         (nola (xa-try (lambda () (ops/ml-eval-pure zero-win)))))
+    (check "conv-transpose2d stays lazy" (and (null (ten/tensor-storage ct)) (null (ten/tensor-is-pure-p ct))))
+    (check "istft stays lazy" (and (null (ten/tensor-storage is)) (null (ten/tensor-is-pure-p is))))
+    (check "zero-window istft constructs lazily"
+           (and (null (ten/tensor-storage zero-win)) (null (ten/tensor-is-pure-p zero-win))))
+    (check "zero window raises NOLA only inside ops/ml-eval-pure"
+           (and (eq (at nola 0) 'err) (equal (str (at nola 1)) "ml-eval-pure: istft-f64 NOLA violated")))
+    (check "conv-transpose2d attrs are pure data"
+           (and (fx= (len (node-attrs ct)) 9) (pure-attrs-p (node-attrs ct))))
+    (check "istft attrs are pure data" (and (fx= (len (node-attrs is)) 4) (pure-attrs-p (node-attrs is))))
+    (check "deferred conv1d attrs are pure data"
+           (and (eq (cadr (ten/tensor-node c1)) 'conv1d-f32) (fx= (len (node-attrs c1)) 8) (pure-attrs-p (node-attrs c1))))
+    (check "deferred conv2d attrs are pure data"
+           (and (eq (cadr (ten/tensor-node c2)) 'conv2d-f32) (fx= (len (node-attrs c2)) 11) (pure-attrs-p (node-attrs c2))))
+    (check "expand-conv-op expands deferred conv1d and conv2d"
+           (and (not (null (ops/expand-conv-op c1))) (not (null (ops/expand-conv-op c2)))
+                (null (ops/expand-conv-op is))))
+    (let ((e1 (ops/expand-conv-op c1)) (e2 (ops/expand-conv-op c2)))
+      (check "expand-conv-op keeps conv shapes"
+             (and (not (null e1)) (not (null e2))
+                  (equal (ten/tensor-shape e1) (ten/tensor-shape c1))
+                  (equal (ten/tensor-shape e2) (ten/tensor-shape c2)))))
+    (check "conv-transpose2d pure values"
+           (close-loop (ten/tensor-to-list r) '(2.0 5.0 5.0 7.0 21.0 17.0 10.0 25.0 17.0) 0.0))
+    (check "istft pure values" (close-loop (ten/tensor-to-list (ops/ml-eval-pure is)) '(1.0 1.0 1.0 1.0) 1.0e-12))
+    (check "realized tensor keeps id, shape, strides, offset, and original node"
+           (and (fx= (ten/tensor-id-lo r) (ten/tensor-id-lo ct)) (fx= (ten/tensor-id-hi r) (ten/tensor-id-hi ct))
+                (equal (ten/tensor-shape r) '(1 1 3 3)) (equal (ten/tensor-strides r) '(9 9 3 1))
+                (fx= (ten/tensor-offset r) 0) (eq (ten/tensor-node r) (ten/tensor-node ct)) (ten/tensor-is-pure-p r)))
+    (check-requires-ops "ml.tensor rejects conv-transpose2d" ct)
+    (check-requires-ops "ml.tensor rejects istft" is)
+    (check-requires-ops "ml.tensor rejects a nested conv-transpose2d"
+                        (ops/t-sum (ops/t-mul ct (ten/tensor-full '() 'f32 2.0)) nil nil))
+    t))
+
+;; Exercise both consumers of a raw declaration; construction itself must not be what throws.
+(def- reject-raw ((x ten/Tensor) (ins any) (attrs any)) -> bool !try
+  (let* ((op (cadr (ten/tensor-node x)))
+         (raw (ten/make-op-tensor-raw op (ten/tensor-dtype x) (ten/tensor-shape x) ins attrs))
+         (ev (xa-try (lambda () (ops/ml-eval-pure raw))))
+         (cap (xa-try (lambda () (gr/ml-capture "invalid" 1 (lambda (_ps) raw) nil nil))))
+         (label (cat (str op) " " (format-sexp attrs))))
+    (check (cat "eval accepted " label) (eq (at ev 0) 'err))
+    (check (cat "capture accepted " label) (eq (at cap 0) 'err))
+    (check (cat "different validation failures for " label) (equal (str (at ev 1)) (str (at cap 1))))))
+
+;; Reject short, long, dotted, ill-typed and shape-inconsistent metadata before touching either kernel.
+(def- test-invalid-declarations () -> bool !try
+  (let* ((is (istft-t)) (ct (conv-t)) (ai (at (ten/tensor-node is) 2)) (ci (at (ten/tensor-node ct) 2)))
+    (check "capture accepts well-formed deferred ops"
+           (eq (car (gr/ml-capture "valid" 1 (lambda (_ps) (list is ct)) nil nil)) 'ok))
+    (check "core rejects deferred ops" (eq (at (xa-try (lambda () (ops/ml-eval-core ct))) 0) 'err))
+    (reject-raw is ai '(4 4 nil 2))
+    (reject-raw is ai '(4 4 nil 0))
+    (reject-raw is ai '(4 4 nil 4 . junk))
+    (reject-raw is ai '(4 4 nil 4 junk))
+    (reject-raw is ai '(4 4 nil))
+    (reject-raw is ai '(4 4 0 4))
+    (reject-raw is ai '(4 4.0 nil 4))
+    (reject-raw is ai '(4 0 nil 4))
+    (reject-raw is (cdr ai) (node-attrs is))
+    (reject-raw is (reverse ai) (node-attrs is))
+    (reject-raw ct ci '(1 1 2 2 1 2 2 1 1))
+    (reject-raw ct ci '(1 1 2 2 1 2 2 0 0 . junk))
+    (reject-raw ct ci '(1 1 2 2 1 2 2 0 0 junk))
+    (reject-raw ct ci '(1 1 2 2 1 2 2 0))
+    (reject-raw ct ci '(1 1 2 2 1 2 2 0.0 0))
+    (reject-raw ct ci '(1 1 2 2 1 2 2 -1 0))
+    (reject-raw ct ci '(1 2 2 2 1 2 2 0 0))
+    (reject-raw ct (cons (car ci) ci) (node-attrs ct))
+    (reject-raw ct (reverse ci) (node-attrs ct))))
+
+;; Builds an f32 zeros tensor, the only input dtype a deferred conv may declare.
+(def- z32 ((sh (list i64))) -> ten/Tensor (ten/tensor-zeros sh 'f32))
+
+;; Builds an f64 zeros tensor, which no deferred conv input or bias may be.
+(def- z64 ((sh (list i64))) -> ten/Tensor (ten/tensor-zeros sh 'f64))
+
+;; Builds a raw deferred conv node exactly as declared, however malformed the declaration is.
+(def- raw-conv ((op sym) (dt sym) (sh (list i64)) (ins any) (a any)) -> ten/Tensor
+  (ten/make-op-tensor-raw op dt sh ins a))
+
+;; Pure evaluation has no conv1d/conv2d kernel and must fail closed, while expansion and graph capture,
+;; the consumers that do lower these nodes, must both raise the same validation error before lowering.
+(def- conv-rejected ((label str) (raw ten/Tensor) (msg str)) -> bool !try
+  (let* ((ev (xa-try (lambda () (ops/ml-eval-pure raw))))
+         (ex (xa-try (lambda () (ops/expand-conv-op raw))))
+         (cap (xa-try (lambda () (gr/ml-capture "invalid" 1 (lambda (_ps) raw) nil nil)))))
+    (check (cat "eval accepted " label)
+           (and (eq (at ev 0) 'err) (equal (str (at ev 1)) "ml-eval-pure: unsupported op")))
+    (check (cat "expansion accepted or misreported " label)
+           (and (eq (at ex 0) 'err) (equal (str (at ex 1)) msg)))
+    (check (cat "capture accepted or misreported " label)
+           (and (eq (at cap 0) 'err) (equal (str (at cap 1)) msg)))))
+
+;; Rejects a conv whose attrs or inputs break a rule its constructor enforces.
+(def- reject-conv ((label str) (raw ten/Tensor)) -> bool !try
+  (conv-rejected label raw "deferred op: invalid attrs or inputs"))
+
+;; Rejects an otherwise well-formed conv whose declared shape is not the expansion's shape.
+(def- reject-conv-shape ((label str) (raw ten/Tensor)) -> bool !try
+  (conv-rejected label raw "deferred op: inconsistent attrs, dtype or output shape"))
+
+;; Accepts a well-formed raw conv, so the checks above cannot pass by rejecting every deferred conv.
+(def- accept-conv ((label str) (raw ten/Tensor)) -> bool
+  (let ((ex (ops/expand-conv-op raw)) (cap (gr/ml-capture "valid" 1 (lambda (_ps) raw) nil nil)))
+    (check label (and (not (null ex)) (eq (car cap) 'ok) (no-deferred-nodes-p (gr/mlgraph-nodes (cdr cap)))
+                      (equal (ten/tensor-shape ex) (ten/tensor-shape raw))
+                      (eq (ten/tensor-dtype ex) (ten/tensor-dtype raw))))))
+
+;; Raw conv1d/conv2d nodes get no constructor checks, so exercise every rule expansion assumes, plus
+;; the layout tricks (dotted, trailing, short, ill-typed attrs) and the declared-shape lie.
+(def- test-invalid-convs () -> bool !try
+  (let* ((x1 (z32 '(1 1 5))) (w1 (z32 '(1 1 2))) (i1 (list x1 w1)) (a1 '(1 1 5 1 2 1 0 1))
+         (x2 (z32 '(1 1 3 3))) (w2 (z32 '(1 1 2 2))) (i2 (list x2 w2)) (a2 '(1 1 3 3 1 2 2 1 1 0 0)))
+    (accept-conv "capture accepts a well-formed raw conv1d" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 a1))
+    (accept-conv "capture accepts a well-formed raw conv2d" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 a2))
+    (accept-conv "capture accepts padded conv1d with bias"
+                 (raw-conv 'conv1d-f32 'f32 '(1 1 6) (list x1 w1 (z32 '(1))) '(1 1 5 1 2 1 1 1)))
+    (accept-conv "capture accepts depthwise conv1d"
+                 (raw-conv 'conv1d-f32 'f32 '(1 2 4) (list (z32 '(1 2 5)) (z32 '(2 1 2))) '(1 2 5 2 2 1 0 2)))
+    (accept-conv "capture accepts padded conv2d with bias"
+                 (raw-conv 'conv2d-f32 'f32 '(1 1 4 4) (list x2 w2 (z32 '(1))) '(1 1 3 3 1 2 2 1 1 1 1)))
+    (accept-conv "capture accepts patch-stride conv2d"
+                 (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) (list (z32 '(1 1 4 4)) w2) '(1 1 4 4 1 2 2 2 2 0 0)))
+    ;; The output has four values, whatever the node claims.
+    (reject-conv-shape "conv1d shape (1 1 9)" (raw-conv 'conv1d-f32 'f32 '(1 1 9) i1 a1))
+    (reject-conv-shape "conv1d shape channels" (raw-conv 'conv1d-f32 'f32 '(1 2 4) i1 a1))
+    (reject-conv-shape "conv1d shape rank" (raw-conv 'conv1d-f32 'f32 '(4) i1 a1))
+    (reject-conv-shape "conv2d shape (1 1 2 3)" (raw-conv 'conv2d-f32 'f32 '(1 1 2 3) i2 a2))
+    (reject-conv-shape "conv2d shape channels" (raw-conv 'conv2d-f32 'f32 '(1 2 2 2) i2 a2))
+    (reject-conv-shape "conv2d shape rank" (raw-conv 'conv2d-f32 'f32 '(2 2) i2 a2))
+    ;; Attrs that disagree with the inputs they describe.
+    (reject-conv "conv1d kernel size" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 5 1 3 1 0 1)))
+    (reject-conv "conv1d input length" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 6 1 2 1 0 1)))
+    (reject-conv "conv1d output channels" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 5 2 2 1 0 1)))
+    (reject-conv "conv1d input channels" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 2 5 1 2 1 0 1)))
+    (reject-conv "conv1d batch" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(2 1 5 1 2 1 0 1)))
+    (reject-conv "conv2d kernel height" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 3 1 3 2 1 1 0 0)))
+    (reject-conv "conv2d kernel width" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 3 1 2 3 1 1 0 0)))
+    (reject-conv "conv2d input height" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 4 3 1 2 2 1 1 0 0)))
+    (reject-conv "conv2d input width" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 4 1 2 2 1 1 0 0)))
+    (reject-conv "conv2d output channels" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 3 2 2 2 1 1 0 0)))
+    (reject-conv "conv1d reversed inputs" (raw-conv 'conv1d-f32 'f32 '(1 1 4) (reverse i1) a1))
+    (reject-conv "conv2d reversed inputs" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) (reverse i2) a2))
+    ;; Attrs layout: dotted, trailing, short, ill-typed, or not a list at all.
+    (reject-conv "conv1d dotted attrs" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 5 1 2 1 0 1 . junk)))
+    (reject-conv "conv2d dotted attrs" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 3 1 2 2 1 1 0 0 . junk)))
+    (reject-conv "conv1d trailing attrs" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 5 1 2 1 0 1 junk)))
+    (reject-conv "conv2d trailing attrs" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 3 1 2 2 1 1 0 0 junk)))
+    (reject-conv "conv1d trailing integer" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 5 1 2 1 0 1 1)))
+    (reject-conv "conv2d trailing integer" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 3 1 2 2 1 1 0 0 1)))
+    (reject-conv "conv1d short attrs" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 5 1 2 1 0)))
+    (reject-conv "conv2d short attrs" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 3 1 2 2 1 1 0)))
+    (reject-conv "conv1d float stride" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 5 1 2 1.0 0 1)))
+    (reject-conv "conv2d float padding" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 3 1 2 2 1 1 0.0 0)))
+    (reject-conv "conv1d symbol groups" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 5 1 2 1 0 junk)))
+    (reject-conv "conv2d symbol stride" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 3 1 2 2 junk 1 0 0)))
+    (reject-conv "conv1d atom attrs" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 'junk))
+    (reject-conv "conv2d empty attrs" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 nil))
+    ;; Dtype and input count, on the declaration and on every input.
+    (reject-conv "conv1d f64 output" (raw-conv 'conv1d-f32 'f64 '(1 1 4) i1 a1))
+    (reject-conv "conv2d f64 output" (raw-conv 'conv2d-f32 'f64 '(1 1 2 2) i2 a2))
+    (reject-conv "conv1d f64 inputs" (raw-conv 'conv1d-f32 'f32 '(1 1 4) (list (z64 '(1 1 5)) (z64 '(1 1 2))) a1))
+    (reject-conv "conv2d f64 inputs" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) (list (z64 '(1 1 3 3)) (z64 '(1 1 2 2))) a2))
+    (reject-conv "conv1d f64 weight" (raw-conv 'conv1d-f32 'f32 '(1 1 4) (list x1 (z64 '(1 1 2))) a1))
+    (reject-conv "conv2d f64 weight" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) (list x2 (z64 '(1 1 2 2))) a2))
+    (reject-conv "conv1d f64 bias" (raw-conv 'conv1d-f32 'f32 '(1 1 4) (list x1 w1 (z64 '(1))) a1))
+    (reject-conv "conv2d f64 bias" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) (list x2 w2 (z64 '(1))) a2))
+    (reject-conv "conv1d bias shape" (raw-conv 'conv1d-f32 'f32 '(1 1 4) (list x1 w1 (z32 '(1 1))) a1))
+    (reject-conv "conv2d bias shape" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) (list x2 w2 (z32 '(2))) a2))
+    (reject-conv "conv1d one input" (raw-conv 'conv1d-f32 'f32 '(1 1 4) (list x1) a1))
+    (reject-conv "conv2d one input" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) (list x2) a2))
+    (reject-conv "conv1d four inputs" (raw-conv 'conv1d-f32 'f32 '(1 1 4) (list x1 w1 (z32 '(1)) (z32 '(1))) a1))
+    (reject-conv "conv2d four inputs" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) (list x2 w2 (z32 '(1)) (z32 '(1))) a2))
+    (reject-conv "conv1d 4D input" (raw-conv 'conv1d-f32 'f32 '(1 1 4) (list x2 w1) a1))
+    (reject-conv "conv2d 3D input" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) (list x1 w2) a2))
+    ;; Ranges and supported shapes. Expansion silently computes the stride and group cases wrongly.
+    (reject-conv "conv1d zero stride" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 5 1 2 0 0 1)))
+    (reject-conv "conv2d zero stride" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 3 1 2 2 1 0 0 0)))
+    (reject-conv "conv1d negative padding" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 5 1 2 1 -1 1)))
+    (reject-conv "conv2d negative padding" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) i2 '(1 1 3 3 1 2 2 1 1 0 -1)))
+    (reject-conv "conv1d zero groups" (raw-conv 'conv1d-f32 'f32 '(1 1 4) i1 '(1 1 5 1 2 1 0 0)))
+    (reject-conv "conv1d grouped" (raw-conv 'conv1d-f32 'f32 '(1 2 4) (list (z32 '(1 4 5)) (z32 '(2 2 2))) '(1 4 5 2 2 1 0 2)))
+    (reject-conv "conv1d depthwise weight channels"
+                 (raw-conv 'conv1d-f32 'f32 '(2 2 4) (list (z32 '(2 2 5)) (z32 '(2 2 2))) '(2 2 5 2 2 1 0 2)))
+    (reject-conv "conv1d depthwise stride"
+                 (raw-conv 'conv1d-f32 'f32 '(1 2 2) (list (z32 '(1 2 5)) (z32 '(2 1 2))) '(1 2 5 2 2 2 0 2)))
+    (reject-conv "conv1d weight channels" (raw-conv 'conv1d-f32 'f32 '(1 1 4) (list (z32 '(1 2 5)) w1) '(1 2 5 1 2 1 0 1)))
+    (reject-conv "conv2d weight channels" (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) (list x2 (z32 '(1 2 2 2))) a2))
+    (reject-conv "conv2d stride 2 by 1"
+                 (raw-conv 'conv2d-f32 'f32 '(1 1 2 3) (list (z32 '(1 1 4 4)) w2) '(1 1 4 4 1 2 2 2 1 0 0)))
+    (reject-conv "conv2d patch stride with padding"
+                 (raw-conv 'conv2d-f32 'f32 '(1 1 3 2) (list (z32 '(1 1 4 4)) w2) '(1 1 4 4 1 2 2 2 2 1 0)))
+    (reject-conv "conv1d kernel past input"
+                 (raw-conv 'conv1d-f32 'f32 '(1 1 0) (list x1 (z32 '(1 1 6))) '(1 1 5 1 6 1 0 1)))
+    (reject-conv "conv2d kernel past input"
+                 (raw-conv 'conv2d-f32 'f32 '(1 1 0 2) (list x2 (z32 '(1 1 4 2))) '(1 1 3 3 1 4 2 1 1 0 0)))
+    (reject-conv "conv1d empty input" (raw-conv 'conv1d-f32 'f32 '(1 1 1) (list (z32 '(1 1 0)) w1) '(1 1 0 1 2 1 1 1)))))
+
+;; Verifies nested DAGs, views above and below deferred ops, fused verbs, tag leaves, and list targets.
+(def- test-nested-dags () -> bool
+  (let* ((ct (conv-t))
+         (is (istft-t))
+         (q (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 0.0 0.0 1.0)))
+         (sm (ops/t-softmax (ten/tensor-from-f32-list '(1 2) '(0.0 0.0)) -1))
+         (rn (ops/t-rmsnorm (ten/tensor-from-f32-list '(1 2) '(3.0 4.0))
+                            (ten/tensor-from-f32-list '(2) '(1.0 1.0)) 0.0))
+         (ln (ops/t-layer-norm (ten/tensor-from-f32-list '(1 2) '(1.0 3.0))
+                               (ten/tensor-from-f32-list '(2) '(1.0 1.0))
+                               (ten/tensor-from-f32-list '(2) '(0.0 0.0)) 0.0))
+         (view-x (ten/t-transpose (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 3.0 2.0 4.0)) 2 3))
+         (tagged (ag/make-tag-leaf ct "w" (cons 7 9)))
+         (sum (ops/t-sum ct nil nil))
+         (real (ops/ml-eval-pure sum))
+         (many (ops/ml-eval-pure (list ct is ct sm))))
+    (check "primitive retains original node and lazy child, not the substituted realized input"
+           (and (eq (ten/tensor-node real) (ten/tensor-node sum))
+                (eq (car (at (ten/tensor-node real) 2)) ct) (null (ten/tensor-storage ct))))
+    (check "core evaluator agrees on softmax, RMSNorm and LayerNorm"
+           (and (equal (ops/tensor-to-list-core sm) (ops/tensor-to-list sm))
+                (equal (ops/tensor-to-list-core rn) (ops/tensor-to-list rn))
+                (equal (ops/tensor-to-list-core ln) (ops/tensor-to-list ln))))
+    (check "nested sum of a scaled conv-transpose2d"
+           (close-loop (ten/tensor-to-list (ops/ml-eval-pure (ops/t-sum (ops/t-mul ct (ten/tensor-full '() 'f32 2.0)) nil nil)))
+                       '(218.0) 0.0))
+    (check "nested sum of an istft"
+           (close-loop (ten/tensor-to-list (ops/ml-eval-pure (ops/t-sum is nil nil))) '(4.0) 1.0e-12))
+    (check "view above a deferred op"
+           (close-loop (ten/tensor-to-list (ops/ml-eval-pure (ten/t-transpose (ten/t-reshape ct '(3 3)) 0 1)))
+                       '(2.0 7.0 10.0 5.0 21.0 25.0 5.0 17.0 17.0) 0.0))
+    (check "non-contiguous view below a deferred op"
+           (close-loop (ten/tensor-to-list (ops/ml-eval-pure
+                                             (ops/t-conv-transpose2d view-x
+                                                                     (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 2.0 3.0 4.0))
+                                                                     (ten/tensor-from-f32-list '(1) '(1.0)) 0 0)))
+                       '(2.0 5.0 5.0 7.0 21.0 17.0 10.0 25.0 17.0) 0.0))
+    (check "tag leaf over a deferred op"
+           (close-loop (ten/tensor-to-list (ops/ml-eval-pure (ops/t-sum tagged nil nil))) '(109.0) 0.0))
+    (check "softmax fused verb" (close-loop (ten/tensor-to-list (ops/ml-eval-pure sm)) '(0.5 0.5) 1.0e-7))
+    (check "rmsnorm fused verb"
+           (close-loop (ten/tensor-to-list (ops/ml-eval-pure rn)) '(0.8485281 1.1313708) 1.0e-6))
+    (check "layer-norm fused verb" (close-loop (ten/tensor-to-list (ops/ml-eval-pure ln)) '(-1.0 1.0) 1.0e-6))
+    (check "sdpa fused verb below a reduction"
+           (close-loop (ten/tensor-to-list (ops/ml-eval-pure (ops/t-sum (ops/t-sdpa q q q nil nil) nil nil))) '(2.0) 1.0e-6))
+    (check "fused verb over a deferred op"
+           (close-loop (ten/tensor-to-list (ops/ml-eval-pure (ops/t-sum (ops/t-softmax (ten/t-reshape ct '(3 3)) -1) nil nil)))
+                       '(3.0) 1.0e-6))
+    (check "shared subgraphs in one list target"
+           (and (fx= (len many) 4) (eq (nth 0 many) (nth 2 many))
+                (close-loop (ten/tensor-to-list (nth 1 many)) '(1.0 1.0 1.0 1.0) 1.0e-12)))
+    (check "empty list target" (null (ops/ml-eval-pure '())))
+    (check "a pure tensor passes through" (eq (ops/ml-eval-pure q) q))
+    t))
+
+;; Verifies autograd and graph capture reach the direct expander, with primitive nodes.
+(def- test-grad-and-capture () -> bool
+  (let* ((x (ten/tensor-from-f64-list '(1 1 2 2) '(1.0 2.0 3.0 4.0)))
+         (w (ten/tensor-from-f64-list '(1 1 3 3) '(0.5 -0.25 0.1 0.2 0.3 -0.4 0.7 -0.1 0.6)))
+         (b (ten/tensor-from-f64-list '(1) '(0.25)))
+         (gs (ag/grad (lambda (ps)
+                        (let ((y (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) (nth 2 ps) 1 1)))
+                          (ops/t-sum (ops/t-mul y y) nil nil)))
+                      (list x w b)))
+         (cap (gr/ml-capture "m43_deferred" 1
+                             (lambda (ps)
+                               (let ((shared (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) nil 1 1)))
+                                 (ops/t-add shared shared)))
+                             (list (list "x" 'f32 '(1 2 4 4)) (list "w" 'f32 '(2 2 3 3))) nil)))
+    (check "grad reaches a deferred conv and shapes its gradients"
+           (and (equal (ten/tensor-shape (nth 0 gs)) '(1 1 2 2))
+                (equal (ten/tensor-shape (nth 1 gs)) '(1 1 3 3))
+                (fx= (len (ten/tensor-to-list (ops/ml-eval-pure (nth 0 gs)))) 4)))
+    (check "grad bias term is twice the output sum"
+           (let* ((y (ten/tensor-to-list (ops/ml-eval-pure (ops/t-conv-transpose2d x w b 1 1))))
+                  (db (car (ten/tensor-to-list (ops/ml-eval-pure (nth 2 gs))))))
+             (close-loop (list db) (list (f64* 2.0 (f64+ (car y) (f64+ (cadr y) (f64+ (nth 2 y) (nth 3 y)))))) 1.0e-9)))
+    (check "capture succeeds over a shared deferred conv" (eq (car cap) 'ok))
+    (check "capture expands deferred convs to primitives" (no-deferred-nodes-p (gr/mlgraph-nodes (cdr cap))))
+    t))
+
+;; Verifies flat f32/f64 unary and reduction hints carry only data and change no result.
+;; ml.ops runs the flat kernel, while the primitive evaluator ignores the hint and runs its own loop.
+(def- test-flat-primitives () -> bool !try
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
+         (xt (ten/t-transpose x 0 1))
+         (y (ten/tensor-from-f64-list '(2 2) '(1.0 9.0 4.0 16.0)))
+         (nan (ten/tensor-from-f32-list '(2) (list (f64/ 0.0 0.0) -2.0)))
+         (empty (ten/tensor-zeros '(0) 'f32)))
+    (check "flat hints name a verb and plain arguments, never a closure"
+           (let* ((spec (at (ten/tensor-node (ops/t-sum x 0 nil)) 5))
+                  (uspec (at (ten/tensor-node (ops/t-exp x)) 5)))
+             (and (eq (car spec) 'pure-fuse) (eq (cadr spec) 'flat) (symbolp (cadr uspec))
+                  (equal (at spec 3) '(sum f32 1 2 3)) (fx= (len (ten/tensor-node (ops/t-sqrt x))) 4))))
+    (check "relu, neg, exp and silu agree through ml.tensor and ml.ops"
+           (and (close-loop (ten/tensor-to-list (ops/t-relu x)) '(0.0 2.0 0.0 4.0 0.0 6.0) 0.0)
+                (close-loop (ten/tensor-to-list (ops/t-neg x)) '(1.0 -2.0 3.0 -4.0 5.0 -6.0) 0.0)
+                (close-loop (ten/tensor-to-list (ops/t-exp (ten/tensor-zeros '(3) 'f64))) '(1.0 1.0 1.0) 0.0)
+                (close-loop (ten/tensor-to-list (ops/t-silu (ten/tensor-zeros '(2) 'f32))) '(0.0 0.0) 0.0)))
+    (check "flat sum and reduce-max on both axes"
+           (and (close-loop (ten/tensor-to-list (ops/t-sum x 0 nil)) '(3.0 -3.0 3.0) 0.0)
+                (close-loop (ten/tensor-to-list (ops/t-sum x 1 nil)) '(-2.0 5.0) 0.0)
+                (close-loop (ten/tensor-to-list (ops/t-sum x nil nil)) '(3.0) 0.0)
+                (close-loop (ten/tensor-to-list (ops/t-reduce-max x 0 nil)) '(4.0 2.0 6.0) 0.0)
+                (close-loop (ten/tensor-to-list (ops/t-reduce-max x 1 t)) '(2.0 6.0) 0.0)))
+    (check "flat kernels see a non-contiguous view in row-major order"
+           (and (close-loop (ten/tensor-to-list (ops/t-relu xt)) '(0.0 4.0 2.0 0.0 0.0 6.0) 0.0)
+                (close-loop (ten/tensor-to-list (ops/t-sum (ten/t-transpose y 0 1) 0 nil)) '(10.0 20.0) 0.0)))
+    (check "sqrt of a view stays on the scalar path, not the flat unary kernel"
+           (close-loop (ten/tensor-to-list (ops/t-sqrt (ten/t-transpose y 0 1))) '(1.0 2.0 3.0 4.0) 0.0))
+    (check "the flat kernels in ml.ops match the primitive loops exactly"
+           (and (equal (ops/tensor-to-list (ops/t-silu x)) (ten/tensor-to-list (ops/t-silu x)))
+                (equal (ops/tensor-to-list (ops/t-exp x)) (ten/tensor-to-list (ops/t-exp x)))
+                (equal (ops/tensor-to-list (ops/t-gelu x)) (ten/tensor-to-list (ops/t-gelu x)))
+                (equal (ops/tensor-to-list (ops/t-sum xt 0 nil)) (ten/tensor-to-list (ops/t-sum xt 0 nil)))
+                (equal (ops/tensor-to-list (ops/t-reduce-max x 0 nil)) (ten/tensor-to-list (ops/t-reduce-max x 0 nil)))
+                (equal (ops/tensor-to-list-core (ops/t-silu y)) (ten/tensor-to-list (ops/t-silu y)))))
+    (check "relu keeps NaN and integer ops keep the primitive loop"
+           (let ((r (ten/tensor-to-list (ops/t-relu nan))))
+             (and (not (f64= (car r) (car r))) (f64= (cadr r) 0.0)
+                  (equal (ten/tensor-to-list (ops/t-neg (ten/tensor-from-i32-list '(3) '(1 -2 3)))) '(-1 2 -3))
+                  (equal (ten/tensor-to-list (ops/t-sum (ten/tensor-from-i32-list '(2 2) '(1 2 3 4)) 0 nil)) '(4 6)))))
+    (check "an empty sum is zero and an empty reduce-max still fails"
+           (and (close-loop (ten/tensor-to-list (ops/t-sum empty nil nil)) '(0.0) 0.0)
+                (eq (at (xa-try (lambda () (ten/ml-eval-pure (ops/t-reduce-max empty nil nil)))) 0) 'err)
+                (eq (at (xa-try (lambda () (ten/ml-eval-pure (ops/t-reduce-max (ten/tensor-zeros '(2 0) 'f64) 1 nil)))) 0) 'err)))
+    (check "flat where, matmul, gather, scatter-add and concat match the primitive loops"
+           (let* ((mask (ten/tensor-from-bool-list '(2 3) (list t nil t nil t nil)))
+                  (a (ten/tensor-from-f64-list '(4 4) '(1.0 2.0 0.0 -1.0 0.0 1.0 3.0 2.0 2.0 -1.0 1.0 0.0 1.0 0.0 -2.0 1.0)))
+                  (b (ten/tensor-from-f64-list '(4 8) '(1.0 0.0 2.0 -1.0 0.0 1.0 3.0 2.0 -1.0 2.0 0.0 1.0 1.0 0.0 -2.0 1.0
+                                                       0.0 1.0 -1.0 2.0 2.0 1.0 0.0 -1.0 2.0 -1.0 1.0 0.0 -1.0 2.0 1.0 0.0)))
+                  (gs (list (ops/t-where mask x (ops/t-neg x))
+                            (ops/t-matmul a b)
+                            (ops/t-embedding x (ten/tensor-from-i64-list '(3) '(1 0 1)))
+                            (ops/t-scatter-add 3 (ten/tensor-from-i64-list '(3) '(2 0 2))
+                                               (ten/tensor-from-f32-list '(3 2) '(1.0 2.0 3.0 4.0 10.0 20.0)))
+                            (ops/t-concat (list x (ops/t-neg x)) 0)
+                            (ops/t-concat (list x x) 1))))
+             (and (close-loop (ops/tensor-to-list (nth 0 gs)) '(-1.0 -2.0 -3.0 -4.0 -5.0 -6.0) 0.0)
+                  (fx= (len (ops/tensor-to-list (nth 1 gs))) 32)
+                  (close-loop (ops/tensor-to-list (nth 3 gs)) '(3.0 4.0 0.0 0.0 11.0 22.0) 0.0)
+                  (equal (ops/tensor-to-list (nth 0 gs)) (ten/tensor-to-list (nth 0 gs)))
+                  (equal (ops/tensor-to-list (nth 1 gs)) (ten/tensor-to-list (nth 1 gs)))
+                  (equal (ops/tensor-to-list-core (nth 1 gs)) (ten/tensor-to-list (nth 1 gs)))
+                  (equal (ops/tensor-to-list (nth 2 gs)) (ten/tensor-to-list (nth 2 gs)))
+                  (equal (ops/tensor-to-list (nth 3 gs)) (ten/tensor-to-list (nth 3 gs)))
+                  (equal (ops/tensor-to-list (nth 4 gs)) (ten/tensor-to-list (nth 4 gs)))
+                  (equal (ops/tensor-to-list (nth 5 gs)) (ten/tensor-to-list (nth 5 gs))))))
+    (check "ml.tensor, core and ml.ops agree on flat primitives"
+           (let ((g (ops/t-sum (ops/t-relu (ops/t-mul x x)) 0 nil)))
+             (and (equal (ten/tensor-to-list g) '(17.0 29.0 45.0))
+                  (equal (ops/tensor-to-list-core g) (ten/tensor-to-list g))
+                  (equal (ops/tensor-to-list g) (ten/tensor-to-list g)))))
+    t))
+
+;; Attaches a crafted flat hint to a node, replacing any hint or CPU plan it carried.
+(def- with-flat-hint ((t ten/Tensor) (ins any) (args any)) -> ten/Tensor
+  (let ((nd (ten/tensor-node t)))
+    (ten/make-tensor (ten/tensor-id-lo t) (ten/tensor-id-hi t) (ten/tensor-dtype t) (ten/tensor-shape t)
+                     (ten/tensor-strides t) (ten/tensor-offset t) (ten/tensor-storage t)
+                     (list 'op (cadr nd) (at nd 2) (at nd 3) nil (list 'pure-fuse 'flat ins args)))))
+
+;; Attaches a crafted flat hint that at least names the node's own input list.
+(def- hint-on ((t ten/Tensor) (args any)) -> ten/Tensor
+  (with-flat-hint t (at (ten/tensor-node t) 2) args))
+
+;; True iff both ml.ops evaluators reject t rather than running a kernel for it.
+(def- flat-ops-rejected-p ((t ten/Tensor)) -> bool !try
+  (and (eq (at (xa-try (lambda () (ops/ml-eval-core t))) 0) 'err)
+       (eq (at (xa-try (lambda () (ops/ml-eval-pure t))) 0) 'err)))
+
+;; Rejects a crafted hint in every evaluator, the primitive one included.
+(def- reject-flat ((label str) (t ten/Tensor)) -> bool !try
+  (check (cat "an evaluator accepted " label)
+         (and (eq (at (xa-try (lambda () (ten/ml-eval-pure t))) 0) 'err) (flat-ops-rejected-p t))))
+
+;; Rejects a deferred node carrying a hint in every evaluator and in graph capture.
+(def- reject-flat-capture ((label str) (t ten/Tensor)) -> bool !try
+  (reject-flat label t)
+  (check (cat "capture accepted " label)
+         (eq (at (xa-try (lambda () (gr/ml-capture "invalid" 1 (lambda (_ps) t) nil nil))) 0) 'err)))
+
+;; True iff every evaluator and graph capture reject the tensor list ts.
+(def- batch-rejected-p ((ts any)) -> bool !try
+  (and (eq (at (xa-try (lambda () (ten/ml-eval-pure ts))) 0) 'err)
+       (eq (at (xa-try (lambda () (ops/ml-eval-core ts))) 0) 'err)
+       (eq (at (xa-try (lambda () (ops/ml-eval-pure ts))) 0) 'err)
+       (eq (at (xa-try (lambda () (gr/ml-capture "invalid" 1 (lambda (_ps) ts) nil nil))) 0) 'err)))
+
+;; Builds a list holding n references to the same tensor.
+(def- repeat-t ((t ten/Tensor) (n i64) (acc any)) -> any
+  (if (fx<= n 0) acc (repeat-t t (fx- n 1) (cons t acc))))
+
+;; Verifies crafted flat hints fail closed instead of selecting a kernel or crashing the loop.
+(def- test-invalid-flat-hints () -> bool !try
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
+         (sq (ten/tensor-from-f32-list '(3 3) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0)))
+         (neg (ops/t-neg x))
+         (x1 (z32 '(1 1 5))) (w1 (z32 '(1 1 2))) (x2 (z32 '(1 1 3 3))) (w2 (z32 '(1 1 2 2)))
+         (mask (ten/tensor-from-bool-list '(2 3) (list t nil t nil t nil))))
+    ;; A hint never makes a deferred node evaluable, expandable, or capturable.
+    (reject-flat-capture "flat conv-transpose2d" (hint-on (conv-t) '(relu f32)))
+    (reject-flat-capture "flat istft-f64" (hint-on (istft-t) '(relu f64)))
+    (reject-flat-capture "flat conv1d-f32"
+                         (hint-on (raw-conv 'conv1d-f32 'f32 '(1 1 4) (list x1 w1) '(1 1 5 1 2 1 0 1)) '(relu f32)))
+    (reject-flat-capture "flat conv2d-f32"
+                         (hint-on (raw-conv 'conv2d-f32 'f32 '(1 1 2 2) (list x2 w2) '(1 1 3 3 1 2 2 1 1 0 0)) '(relu f32)))
+    ;; Identity lies can't survive even the primitive evaluator, which runs no kernel at all.
+    (reject-flat "neg with a relu hint" (hint-on neg '(relu f32)))
+    (reject-flat "neg with a bogus unary op" (hint-on neg '(unary f32 bogus)))
+    (reject-flat "neg with (unary bogus f32)" (hint-on neg '(unary bogus f32)))
+    (reject-flat "neg with (unary)" (hint-on neg '(unary)))
+    (reject-flat "neg with a bogus dtype" (hint-on neg '(unary bogus neg)))
+    (reject-flat "integer neg with a flat hint"
+                 (hint-on (ops/t-neg (ten/tensor-from-i32-list '(3) '(1 -2 3))) '(unary i32 neg)))
+    (reject-flat "neg with args = 42" (hint-on neg 42))
+    (reject-flat "neg with no hint inputs" (with-flat-hint neg nil '(unary f32 neg)))
+    (reject-flat "zero-input tril-mask with a flat hint" (hint-on (ops/t-tril-mask 2 'f32) '(relu f32)))
+    (reject-flat "neg with other inputs"
+                 (with-flat-hint neg (list (ten/tensor-zeros '(2 3) 'f32)) '(unary f32 neg)))
+    (reject-flat "neg with a copy of its input list"
+                 (with-flat-hint neg (list x) '(unary f32 neg)))
+    ;; Dimension, arity, and cap lies fail everywhere, since every entry point re-derives the hint.
+    (reject-flat-capture "reduce-max with an empty axis" (hint-on (ops/t-reduce-max x 1 nil) '(reduce-max f32 1 0 1)))
+    (reject-flat-capture "sum with dimensions past the buffers" (hint-on (ops/t-sum x nil nil) '(sum f32 100 100 1)))
+    (reject-flat-capture "square sum with the other axis" (hint-on (ops/t-sum sq 0 nil) '(sum f32 3 3 1)))
+    (reject-flat-capture "sum with a negative dimension" (hint-on (ops/t-sum x 0 nil) '(sum f32 1 -2 3)))
+    (reject-flat-capture "sum with a float dimension" (hint-on (ops/t-sum x 0 nil) '(sum f32 1 2.0 3)))
+    (reject-flat-capture "sum with trailing arguments" (hint-on (ops/t-sum x 0 nil) '(sum f32 1 2 3 junk)))
+    (reject-flat-capture "sum with dotted arguments" (hint-on (ops/t-sum x 0 nil) '(sum f32 1 2 3 . junk)))
+    (reject-flat-capture "where with a short count" (hint-on (ops/t-where mask x x) '(where f32 5)))
+    (reject-flat-capture "gather with a tall table"
+                     (hint-on (ops/t-embedding x (ten/tensor-from-i64-list '(3) '(1 0 1))) '(gather f32 9 3 3)))
+    (reject-flat-capture "scatter-add with extra rows"
+                     (hint-on (ops/t-scatter-add 3 (ten/tensor-from-i64-list '(3) '(2 0 2))
+                                                 (ten/tensor-from-f32-list '(3 2) '(1.0 2.0 3.0 4.0 10.0 20.0)))
+                              '(scatter-add f32 4 2 3)))
+    (reject-flat-capture "concat with lying lengths" (hint-on (ops/t-concat (list x x) 0) '(concat f32 1 3 (2 3) 12)))
+    (reject-flat-capture "concat with a short length list" (hint-on (ops/t-concat (list x x) 0) '(concat f32 1 3 (4) 12)))
+    (reject-flat-capture "small f64 matmul with a flat hint"
+                     (hint-on (ops/t-matmul (ten/tensor-from-f64-list '(2 2) '(1.0 2.0 3.0 4.0))
+                                            (ten/tensor-from-f64-list '(2 2) '(1.0 0.0 0.0 1.0)))
+                              '(matmul f64 2 2 2)))
+    (check "zero-element shapes with large dimensions match upstream"
+           (let* ((z (ten/tensor-zeros '(0 33554433) 'f32))
+                  (c (ten/tensor-zeros '(0 3 4096 4096) 'f32))
+                  (g (ten/tensor-zeros '(8192 8192 0) 'f32))
+                  (gs (list (ops/t-sum z 1 nil) (ops/t-reduce-max z 1 nil) (ops/t-concat (list z z) 1)
+                            (ops/t-concat (list c c) 0) (ops/t-sum g nil nil) (ops/t-concat (list g g) 0)
+                            (ops/t-embedding (ten/tensor-zeros '(40000000 0) 'f32)
+                                             (ten/tensor-from-i64-list '(2) '(0 39999999)))
+                            (ops/t-scatter-add 40000000 (ten/tensor-from-i64-list '(3) '(2 0 2))
+                                               (ten/tensor-zeros '(3 0) 'f32)))))
+             (and (equal (ops/tensor-to-list (nth 0 gs)) (ten/tensor-to-list (nth 0 gs)))
+                  (equal (ops/tensor-to-list (nth 1 gs)) (ten/tensor-to-list (nth 1 gs)))
+                  (equal (ops/tensor-to-list (nth 2 gs)) (ten/tensor-to-list (nth 2 gs)))
+                  (equal (ops/tensor-to-list (nth 3 gs)) (ten/tensor-to-list (nth 3 gs)))
+                  (equal (ops/tensor-to-list (nth 4 gs)) '(0.0))
+                  (equal (ops/tensor-to-list (nth 5 gs)) (ten/tensor-to-list (nth 5 gs)))
+                  (equal (ops/tensor-to-list (nth 6 gs)) (ten/tensor-to-list (nth 6 gs)))
+                  (equal (ops/tensor-to-list-core (nth 7 gs)) (ten/tensor-to-list (nth 7 gs))))))
+    (check "a forged hint can't hide behind a memo hit"
+           (let ((both (list neg (hint-on neg '(relu f32)))))
+             (and (eq (at (xa-try (lambda () (ten/ml-eval-pure both))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/ml-eval-core both))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/ml-eval-pure both))) 0) 'err))))
+    (reject-flat "add with a unary hint" (hint-on (ops/t-add x x) '(unary f32 add)))
+    (reject-flat "zero-input concat with a flat hint"
+                 (hint-on (ten/make-op-tensor-raw 'concat 'f32 '(0) nil '(0)) '(concat f32 1 1 () 0)))
+    (check "every tensor-to-list rejects a reduction with the wrong output shape"
+           (let* ((s (ops/t-sum x 0 t))
+                  (bad (ten/make-tensor (ten/tensor-id-lo s) (ten/tensor-id-hi s) 'f32 '(3 1) '(1 1) 0 nil
+                                        (ten/tensor-node s))))
+             (and (eq (at (xa-try (lambda () (ten/tensor-to-list bad))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/tensor-to-list-core bad))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/tensor-to-list bad))) 0) 'err))))
+    (check "realized fused tensors can be reused through the primitive evaluator"
+           (let* ((s (ops/ml-eval-pure (ops/t-softmax x -1)))
+                  (r (ops/ml-eval-pure (ops/t-rmsnorm x (ten/tensor-from-f32-list '(3) '(1.0 1.0 1.0)) 0.0))))
+             (and (equal (ten/tensor-to-list (ops/t-mul s s)) (ops/tensor-to-list (ops/t-mul s s)))
+                  (fx= (len (ten/ml-eval-pure (list s s))) 2)
+                  (equal (ten/tensor-to-list (ops/t-mul r r)) (ops/tensor-to-list (ops/t-mul r r)))
+                  (fx= (len (ten/ml-eval-pure (list r r))) 2))))
+    (check "a thousand references to a shared concat stay linear and exact"
+           (let* ((c (ops/t-concat (repeat-t (ten/tensor-ones '(1) 'f32) 1000 nil) 0))
+                  (rs (ops/ml-eval-pure (repeat-t c 1000 nil))))
+             (and (fx= (len rs) 1000) (fx= (len (ten/tensor-to-list (car rs))) 1000)
+                  (eq (car rs) (cadr rs)))))
+    (check "a forged descriptor can't hide behind a memo hit"
+           (let* ((s (ops/t-sum x 0 t))
+                  (bad (ten/make-tensor (ten/tensor-id-lo s) (ten/tensor-id-hi s) 'f32 '(3 1) '(1 1) 0 nil
+                                        (ten/tensor-node s)))
+                  (both (list s bad)))
+             (and (eq (at (xa-try (lambda () (ten/ml-eval-pure both))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/ml-eval-core both))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/ml-eval-pure both))) 0) 'err))))
+    (check "every tensor-to-list rejects an unhinted reduction with the wrong shape"
+           (let ((bad (ten/make-op-tensor-raw 'sum 'f32 '(3 1) (list x) '(0 t))))
+             (and (eq (at (xa-try (lambda () (ten/tensor-to-list bad))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/tensor-to-list-core bad))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/tensor-to-list bad))) 0) 'err))))
+    (check "a forged unhinted descriptor can't hide behind a memo hit"
+           (let* ((s (ten/make-op-tensor-raw 'sum 'f32 '(1 3) (list x) '(0 t)))
+                  (bad (ten/make-tensor (ten/tensor-id-lo s) (ten/tensor-id-hi s) 'f32 '(3 1) '(1 1) 0 nil
+                                        (ten/tensor-node s)))
+                  (both (list s bad)))
+             (and (eq (at (xa-try (lambda () (ten/ml-eval-pure both))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/ml-eval-core both))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/ml-eval-pure both))) 0) 'err))))
+    (check "trailing reduction attrs don't skip the shape check"
+           (let ((bad (ten/make-op-tensor-raw 'sum 'f32 '(3 1) (list x) '(0 t nil))))
+             (and (eq (at (xa-try (lambda () (ten/tensor-to-list bad))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/tensor-to-list-core bad))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/tensor-to-list bad))) 0) 'err))))
+    t))
+
+;; True iff the primitive, core, and full evaluators all produce exactly expected for t.
+(def- agree ((t ten/Tensor) (expected any)) -> bool
+  (and (equal (ten/tensor-to-list t) expected)
+       (equal (ops/tensor-to-list-core t) expected)
+       (equal (ops/tensor-to-list t) expected)))
+
+;; True iff all three evaluators agree on t, whatever value the primitive loop derives.
+(def- agree-self ((t ten/Tensor)) -> bool (let ((v (ten/tensor-to-list t))) (agree t v)))
+
+;; True iff all three evaluators agree on every tensor in ts.
+(def- agree-all ((ts any)) -> bool (or (null ts) (and (agree-self (car ts)) (agree-all (cdr ts)))))
+
+;; True iff each tensor in ts evaluates to the matching list in expecteds everywhere.
+(def- agree-lists ((ts any) (expecteds any)) -> bool
+  (or (null ts) (and (agree (car ts) (car expecteds)) (agree-lists (cdr ts) (cdr expecteds)))))
+
+;; Builds a pvec from a list, for a bool mask that didn't come from the packed constructors.
+(def- pv-of ((xs any) (pv any)) -> any (if (null xs) pv (pv-of (cdr xs) (pvec-push pv (car xs)))))
+
+;; Copies a tensor with a different dtype, keeping its ID and node.
+(def- with-dtype ((t ten/Tensor) (dt sym)) -> ten/Tensor
+  (ten/make-tensor (ten/tensor-id-lo t) (ten/tensor-id-hi t) dt (ten/tensor-shape t)
+                   (ten/tensor-strides t) (ten/tensor-offset t) (ten/tensor-storage t) (ten/tensor-node t)))
+
+;; Copies a tensor with different pure storage, keeping its ID and node.
+(def- with-buf ((t ten/Tensor) (buf any)) -> ten/Tensor
+  (ten/make-tensor (ten/tensor-id-lo t) (ten/tensor-id-hi t) (ten/tensor-dtype t) (ten/tensor-shape t)
+                   (ten/tensor-strides t) (ten/tensor-offset t) (list 'pure-buf buf) (ten/tensor-node t)))
+
+;; Checks the packed bool storage, cmp hints, and the fused where-cmp hint against the primitive
+;; loops. The ml.ops evaluators run the SIMD kernels, while ml.tensor runs the node itself, and for
+;; where-cmp that means building the cond nobody else needed, so exact agreement is the whole point.
+(def- test-cmp-and-where-cmp () -> bool !try
+  (let* ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (av (list 1.0 2.0 nan 4.0 0.0 inf)) (bv (list 1.0 3.0 1.0 nan -1.0 inf))
+         (a (ten/tensor-from-f32-list '(2 3) av)) (b (ten/tensor-from-f32-list '(2 3) bv))
+         (a64 (ten/tensor-from-f64-list '(2 3) av)) (b64 (ten/tensor-from-f64-list '(2 3) bv))
+         (x (ten/tensor-from-f32-list '(2 3) '(10.0 20.0 30.0 40.0 50.0 60.0)))
+         (y (ten/tensor-from-f32-list '(2 3) '(-1.0 -2.0 -3.0 -4.0 -5.0 -6.0)))
+         (x64 (ten/tensor-from-f64-list '(2 3) '(10.0 20.0 30.0 40.0 50.0 60.0)))
+         (y64 (ten/tensor-from-f64-list '(2 3) '(-1.0 -2.0 -3.0 -4.0 -5.0 -6.0)))
+         (expected (list (list t nil nil nil nil t) (list nil t t t t nil) (list nil t nil nil nil nil)
+                         (list t t nil nil nil t) (list nil nil nil nil t nil) (list t nil nil nil t t)))
+         (cmps (list (ops/t-eq a b) (ops/t-ne a b) (ops/t-lt a b) (ops/t-le a b) (ops/t-gt a b) (ops/t-ge a b)))
+         (cmps64 (list (ops/t-eq a64 b64) (ops/t-ne a64 b64) (ops/t-lt a64 b64)
+                       (ops/t-le a64 b64) (ops/t-gt a64 b64) (ops/t-ge a64 b64)))
+         (mask (ten/tensor-from-bool-list '(2 3) (list t nil t nil t nil)))
+         (w (ops/t-where (nth 2 cmps) x y)))
+    (check "cmp and where-cmp hints are plain data on checked input lists"
+           (let ((cs (at (ten/tensor-node (nth 2 cmps)) 5)) (ws (at (ten/tensor-node w) 5)))
+             (and (eq (cadr cs) 'flat) (equal (at cs 3) '(cmp lt f32))
+                  (eq (at cs 2) (at (ten/tensor-node (nth 2 cmps)) 2))
+                  (equal (at ws 3) '(where-cmp lt f32)) (fx= (len (at ws 2)) 4)
+                  (fx= (len (at (ten/tensor-node w) 2)) 3) (eq (car (at ws 2)) a) (eq (at (at ws 2) 3) y)
+                  (null (ten/tensor-storage w)))))
+    (check "bool constructors and fills pack an f32-vec"
+           (and (f32-vecp (cadr (ten/tensor-storage mask)))
+                (f32-vecp (cadr (ten/tensor-storage (ops/ml-eval-pure (ten/tensor-full '(4) 'bool 1)))))
+                (f32-vecp (cadr (ten/tensor-storage (ops/ml-eval-pure (nth 2 cmps)))))
+                (f64-vecp (cadr (ten/tensor-storage (ops/ml-eval-pure (nth 2 cmps64)))))))
+    (check "all six f32 comparisons match IEEE semantics in every evaluator" (agree-lists cmps expected))
+    (check "all six f64 comparisons match IEEE semantics in every evaluator" (agree-lists cmps64 expected))
+    (check "fused where-cmp matches the primitive loop for all six ops in f32 and f64"
+           (and (agree w '(-1.0 20.0 -3.0 -4.0 -5.0 -6.0))
+                (agree-all (list (ops/t-where (nth 0 cmps) x y) (ops/t-where (nth 1 cmps) x y)
+                                 (ops/t-where (nth 3 cmps) x y) (ops/t-where (nth 4 cmps) x y)
+                                 (ops/t-where (nth 5 cmps) x y) (ops/t-where (nth 0 cmps64) x64 y64)
+                                 (ops/t-where (nth 1 cmps64) x64 y64) (ops/t-where (nth 2 cmps64) x64 y64)
+                                 (ops/t-where (nth 3 cmps64) x64 y64) (ops/t-where (nth 4 cmps64) x64 y64)
+                                 (ops/t-where (nth 5 cmps64) x64 y64)))))
+    (check "non-contiguous comparisons, masks, and fused where-cmp all agree"
+           (let* ((at2 (ten/t-transpose a 0 1)) (bt (ten/t-transpose b 0 1))
+                  (xt (ten/t-transpose x 0 1)) (yt (ten/t-transpose y 0 1))
+                  (gs (list (ops/t-lt at2 bt) (ops/t-ge (ten/t-transpose a64 0 1) (ten/t-transpose b64 0 1))
+                            (ops/t-where (ten/t-transpose mask 0 1) xt yt)
+                            (ops/t-where (ops/t-lt at2 bt) xt yt))))
+             (agree-all gs)))
+    (check "packed, pvec, filled, and cross-dtype masks all select the same branches"
+           (and (agree (ops/t-where mask x y) '(10.0 -2.0 30.0 -4.0 50.0 -6.0))
+                (agree (ops/t-where mask x64 y64) '(10.0 -2.0 30.0 -4.0 50.0 -6.0))
+                (agree (ops/t-where (with-buf mask (pv-of '(1 0 1 0 1 0) (pvec-empty))) x y)
+                       '(10.0 -2.0 30.0 -4.0 50.0 -6.0))
+                (agree-all (list (ops/t-where (ten/tensor-full '(2 3) 'bool 1) x y)
+                                 (ops/t-where (ten/tensor-full '(2 3) 'bool 0) x64 y64)
+                                 (ops/t-where (nth 2 cmps64) x y) (ops/t-where (nth 2 cmps) x64 y64)
+                                 (ops/t-where (ops/ml-eval-pure (nth 2 cmps)) x y)
+                                 (ops/t-where (ops/ml-eval-pure (nth 2 cmps64)) x y)))))
+    (check "broadcast comparisons and branches fuse or fall back to the same values"
+           (and (agree-all (list (ops/t-lt (ten/tensor-from-f32-list '(2 1) '(1.0 5.0)) b)
+                                 (ops/t-where (ops/t-lt (ten/tensor-from-f32-list '(2 1) '(1.0 5.0)) b) x y)
+                                 (ops/t-where (nth 2 cmps) (ten/tensor-scalar-f32 7.0) y)
+                                 (ops/t-where mask (ten/tensor-from-f32-list '(3) '(1.0 2.0 3.0)) y)
+                                 (ops/t-eq (ten/tensor-from-i64-list '(3) '(1 2 3))
+                                           (ten/tensor-from-i64-list '(3) '(1 9 3)))))))
+    (check "a shared cond works beside its fused where, in either order"
+           (let ((c (nth 2 cmps)))
+             (and (agree (car (ten/ml-eval-pure (list w c))) '(-1.0 20.0 -3.0 -4.0 -5.0 -6.0))
+                  (equal (ten/tensor-to-list (cadr (ops/ml-eval-pure (list w c)))) (nth 2 expected))
+                  (equal (ten/tensor-to-list (car (ops/ml-eval-core (list c w)))) (nth 2 expected))
+                  (agree (ops/t-add w w) '(-2.0 40.0 -6.0 -8.0 -10.0 -12.0)))))
+    (check "empty comparisons and fused where-cmp stay empty"
+           (let ((e (ten/tensor-zeros '(0) 'f32)) (e64 (ten/tensor-zeros '(0 3) 'f64)))
+             (and (agree (ops/t-lt e e) nil) (agree (ops/t-where (ops/t-lt e e) e e) nil)
+                  (agree (ops/t-ge e64 e64) nil) (agree (ops/t-where (ops/t-ge e64 e64) e64 e64) nil))))
+    (check "gradients flow through the branches of a fused where-cmp"
+           (agree (ag/grad (lambda (v) (ops/t-sum (ops/t-where (ops/t-lt a b) v y) nil nil)) x)
+                  '(0.0 1.0 0.0 0.0 0.0 0.0)))
+    (check "capture keeps a legitimate fused where-cmp as primitives"
+           (let ((cap (gr/ml-capture "m43_where_cmp" 1 (lambda (ps) (ops/t-where (ops/t-lt (nth 0 ps) (nth 1 ps)) x y))
+                                     (list (list "a" 'f32 '(2 3)) (list "b" 'f32 '(2 3))) nil)))
+             (and (eq (car cap) 'ok) (fx> (gr/graph-node-count (cdr cap)) 3))))
+    (check "cached rope pairs and causal SDPA agree with the uncached ops"
+           (let* ((q (ten/tensor-from-f32-list '(1 1 2 4) '(1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0)))
+                  (k (ten/tensor-from-f32-list '(1 1 2 4) '(0.0 1.0 0.0 0.0 1.0 0.0 0.0 0.0)))
+                  (v (ten/tensor-from-f32-list '(1 1 2 4) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+                  (r1 (ops/t-rope-pair-offset-cached q k 10000.0 0 nil))
+                  (r2 (ops/t-rope-pair-offset-cached q k 10000.0 0 (cdr r1)))
+                  (s1 (ops/t-causal-sdpa-cached q k v nil))
+                  (s2 (ops/t-causal-sdpa-cached q k v (cdr s1))))
+             (and (equal (ops/tensor-to-list (car (car r2))) (ops/tensor-to-list (car (ops/t-rope-pair-offset q k 10000.0 0))))
+                  (equal (ops/tensor-to-list (car s2)) (ops/tensor-to-list (ops/t-causal-sdpa q k v)))
+                  (equal (ops/tensor-to-list (car s1)) (ops/tensor-to-list (car s2))))))
+    t))
+
+;; Crafted cmp and where-cmp hints must fail closed everywhere, capture included. A hint only ever
+;; names a kernel, so no lie about the op, the inputs, the dtype, or a buffer can change a value.
+(def- test-invalid-cmp-hints () -> bool !try
+  (let* ((a (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (b (ten/tensor-from-f32-list '(2 3) '(1.0 3.0 1.0 4.0 9.0 0.0)))
+         (o (ten/tensor-from-f32-list '(2 3) '(9.0 9.0 9.0 9.0 9.0 9.0)))
+         (x (ten/tensor-from-f32-list '(2 3) '(10.0 20.0 30.0 40.0 50.0 60.0)))
+         (y (ten/tensor-from-f32-list '(2 3) '(-1.0 -2.0 -3.0 -4.0 -5.0 -6.0)))
+         (a64 (ten/tensor-from-f64-list '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (b64 (ten/tensor-from-f64-list '(2 3) '(1.0 3.0 1.0 4.0 9.0 0.0)))
+         (c (ops/t-lt a b)) (w (ops/t-where c x y))
+         (mask (ten/tensor-from-bool-list '(2 3) (list t nil t nil t nil)))
+         (junk-a (with-buf a (f64-vec-make 6 1.0))) (junk-x (with-buf x (f64-vec-make 6 1.0))))
+    (reject-flat-capture "lt with a gt cmp hint" (hint-on c '(cmp gt f32)))
+    (reject-flat-capture "lt with a bogus cmp op" (hint-on c '(cmp bogus f32)))
+    (reject-flat-capture "f32 lt with an f64 cmp hint" (hint-on c '(cmp lt f64)))
+    (reject-flat-capture "lt with trailing cmp arguments" (hint-on c '(cmp lt f32 6)))
+    (reject-flat-capture "lt with a dotted cmp hint" (hint-on c '(cmp lt f32 . 6)))
+    (reject-flat-capture "lt producing f32" (with-dtype c 'f32))
+    (reject-flat-capture "lt with a copy of its input list" (with-flat-hint c (list a b) '(cmp lt f32)))
+    (reject-flat-capture "lt with other inputs" (with-flat-hint c (list o b) '(cmp lt f32)))
+    (reject-flat-capture "lt with a where hint" (hint-on c '(where bool 6)))
+    (reject-flat-capture "integer lt with a cmp hint"
+                         (hint-on (ops/t-lt (ten/tensor-from-i64-list '(3) '(1 2 3))
+                                            (ten/tensor-from-i64-list '(3) '(1 9 3))) '(cmp lt i64)))
+    (reject-flat-capture "lt whose inputs don't share its shape"
+                         (hint-on (ten/make-op-tensor-raw 'lt 'bool '(2 3)
+                                                          (list a (ten/tensor-from-f32-list '(2 1) '(1.0 2.0))) nil)
+                                  '(cmp lt f32)))
+    (reject-flat-capture "lt carrying attrs" (hint-on (ten/make-op-tensor-raw 'lt 'bool '(2 3) (list a b) '(1)) '(cmp lt f32)))
+    (reject-flat-capture "lt over an f64-vec claiming to be f32" (ops/t-lt junk-a b))
+    (reject-flat-capture "lt over a string buffer" (ops/t-lt (with-buf a "junk") b))
+    (reject-flat-capture "where-cmp with a gt hint" (with-flat-hint w (list a b x y) '(where-cmp gt f32)))
+    (reject-flat-capture "where-cmp with an f64 hint" (with-flat-hint w (list a b x y) '(where-cmp lt f64)))
+    (reject-flat-capture "where-cmp with trailing arguments" (with-flat-hint w (list a b x y) '(where-cmp lt f32 6)))
+    (reject-flat-capture "where-cmp with swapped cond inputs" (with-flat-hint w (list b a x y) '(where-cmp lt f32)))
+    (reject-flat-capture "where-cmp with a stranger for a" (with-flat-hint w (list o b x y) '(where-cmp lt f32)))
+    (reject-flat-capture "where-cmp with a rebuilt a"
+                         (with-flat-hint w (list (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0)) b x y)
+                                         '(where-cmp lt f32)))
+    (reject-flat-capture "where-cmp with swapped branches" (with-flat-hint w (list a b y x) '(where-cmp lt f32)))
+    (reject-flat-capture "where-cmp with a stranger for y" (with-flat-hint w (list a b x o) '(where-cmp lt f32)))
+    (reject-flat-capture "where-cmp naming the node's own inputs" (hint-on w '(where-cmp lt f32)))
+    (reject-flat-capture "where-cmp with five inputs" (with-flat-hint w (list a b x y o) '(where-cmp lt f32)))
+    (reject-flat-capture "where-cmp over a constant mask"
+                         (with-flat-hint (ops/t-where mask x y) (list a b x y) '(where-cmp lt f32)))
+    (reject-flat-capture "where-cmp over a realized cond"
+                         (with-flat-hint (ops/t-where (ops/ml-eval-pure c) x y) (list a b x y) '(where-cmp lt f32)))
+    (reject-flat-capture "where-cmp hiding a forged cmp hint on the cond"
+                         (with-flat-hint (ops/t-where (hint-on c '(cmp gt f32)) x y) (list a b x y) '(where-cmp lt f32)))
+    (reject-flat-capture "where over a cond with a forged cmp hint" (ops/t-where (hint-on c '(cmp gt f32)) x y))
+    (reject-flat-capture "where-cmp producing f64 from f32 inputs" (with-dtype w 'f64))
+    (reject-flat-capture "where-cmp fusing an f64 cond into f32 branches"
+                         (with-flat-hint (ops/t-where (ops/t-lt a64 b64) x y) (list a64 b64 x y) '(where-cmp lt f32)))
+    (reject-flat-capture "where selecting by a string mask" (ops/t-where (with-buf mask "junk") x y))
+    (reject-flat-capture "where with a forged mask hint"
+                         (hint-on (ops/t-where (with-buf mask (f64-vec-make 6 1.0)) x y) '(where f64 6)))
+    (reject-flat-capture "where-cmp with an f64-vec branch" (with-flat-hint (ops/t-where c junk-x y) (list a b junk-x y) '(where-cmp lt f32)))
+    (check "a forged where-cmp can't hide behind a memo hit or capture CSE"
+           (let* ((bad (with-flat-hint w (list b a x y) '(where-cmp lt f32))) (both (list w bad)))
+             (and (eq (at (xa-try (lambda () (ten/ml-eval-pure both))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/ml-eval-core both))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/ml-eval-pure both))) 0) 'err)
+                  (eq (at (xa-try (lambda () (gr/ml-capture "invalid" 1 (lambda (_ps) both) nil nil))) 0) 'err))))
+    ;; The plain where over a forged f64 cmp hint shares the fused where-cmp's content ID, and in
+    ;; the ml.ops evaluators the cond isn't even cached. Validating the twin alone isn't enough:
+    ;; its children have to walk too, whichever order the pair arrives in.
+    (check "a forged cmp child can't hide under a same-ID where, in either order"
+           (let ((bad (ops/t-where (hint-on c '(cmp lt f64)) x y)))
+             (and (equal (ten/tensor-id w) (ten/tensor-id bad))
+                  (batch-rejected-p (list w bad))
+                  (batch-rejected-p (list bad w))
+                  (batch-rejected-p (list (ops/t-add w w) (ops/t-add bad bad))))))
+    (reject-flat-capture "2-element where with a 3-element count"
+                         (hint-on (ops/t-where (ten/tensor-from-bool-list '(2) (list t nil))
+                                               (ten/tensor-from-f32-list '(2) '(1.0 2.0))
+                                               (ten/tensor-from-f32-list '(2) '(3.0 4.0)))
+                                  '(where f32 3)))
+    (reject-flat-capture "where with trailing hint arguments"
+                         (hint-on (ops/t-where mask x y) '(where f32 6 9)))
+    t))
+
+;; Builds a shared DAG n levels deep, doubling the previous level at each step.
+(def- shared-dag ((x ten/Tensor) (n i64)) -> ten/Tensor
+  (if (fx<= n 0) x (let ((d (shared-dag x (fx- n 1)))) (ops/t-add d d))))
+
+;; Checks one evaluator's same-ID batch: both entries are the one memoized tensor, with exact values.
+(def- check-same-id-batch ((label str) (rs any)) -> bool
+  (check label (and (fx= (len rs) 2) (eq (car rs) (cadr rs))
+                    (close-loop (ten/tensor-to-list (car rs)) '(2.0 8.0 18.0 32.0 50.0 72.0) 0.0))))
+
+;; Content IDs, not node equality, decide memo hits. Rebuilt DAGs, rebuilt NaN fills, autograd's
+;; rebuilt pullback inputs, and a lazy tensor beside its realized twin all share an ID without
+;; sharing a node, and deep sharing must stay linear. Short reduction attrs still get shape checks.
+(def- test-content-id-memo-hits () -> bool (!io !try)
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
+         (w (ten/tensor-from-f64-list '(3) '(0.0 0.5 -1.0)))
+         (g (ag/grad (lambda (w) (ops/t-sum (ops/t-mul (ops/t-sin w) (ops/t-cos w)) nil nil)) w))
+         (z (ops/t-mul x x))
+         (r (ops/ml-eval-pure z))
+         (batch (list (ops/t-add z z) (ops/t-add r r))))
+    (check "grad of sin times cos is cos of twice the input"
+           (close-loop (ops/tensor-to-list g) '(1.0 0.5403023058681398 -0.4161468365471424) 1.0e-9))
+    (check "lazy and realized adds carry the same content ID"
+           (and (null (ten/tensor-storage z)) (ten/tensor-is-pure-p r)
+                (equal (ten/tensor-id (car batch)) (ten/tensor-id (cadr batch)))))
+    (check-same-id-batch "ml.tensor evaluates a lazy and realized same-ID batch" (ten/ml-eval-pure batch))
+    (check-same-id-batch "core evaluates a lazy and realized same-ID batch" (ops/ml-eval-core batch))
+    (check-same-id-batch "ml.ops evaluates a lazy and realized same-ID batch" (ops/ml-eval-pure batch))
+    (check "a NaN fill built twice works in one graph"
+           (let* ((a (ten/tensor-full '(3) 'f32 (f64/ 0.0 0.0)))
+                  (b (ten/tensor-full '(3) 'f32 (f64/ 0.0 0.0)))
+                  (vs (ten/tensor-to-list (ops/t-add a b))))
+             (and (equal (ten/tensor-id a) (ten/tensor-id b)) (fx= (len vs) 3)
+                  (not (f64= (nth 0 vs) (nth 0 vs))) (not (f64= (nth 1 vs) (nth 1 vs)))
+                  (not (f64= (nth 2 vs) (nth 2 vs))))))
+    (check "a 20-level shared DAG built twice stays linear"
+           (let* ((a (shared-dag x 20)) (b (shared-dag x 20)) (t0 (sys-time-ns))
+                  (rs (ten/ml-eval-pure (list a b))) (ns (fx- (sys-time-ns) t0)))
+             (and (eq (car rs) (cadr rs)) (fx< ns 50000000)
+                  (close-loop (ten/tensor-to-list (car rs))
+                              '(-1048576.0 2097152.0 -3145728.0 4194304.0 -5242880.0 6291456.0) 0.0))))
+    (check "a 20-level shared DAG built twice captures one graph"
+           (let* ((a (shared-dag x 20)) (b (shared-dag x 20))
+                  (one (gr/ml-capture "m43_dag" 1 (lambda (_ps) a) nil nil))
+                  (both (gr/ml-capture "m43_dag" 1 (lambda (_ps) (list a b a b)) nil nil)))
+             (and (eq (car one) 'ok) (eq (car both) 'ok)
+                  (fx= (gr/graph-node-count (cdr one)) (gr/graph-node-count (cdr both))))))
+    ;; Capture used to re-validate the concat's flat hint on every reference, which made this
+    ;; quadratic. The CSE entry now remembers the exact node, so repeats cost O(1) each.
+    (check "2000 references to a shared 2000-input concat capture in linear time"
+           (let* ((c (ops/t-concat (repeat-t (ten/tensor-ones '(1) 'f32) 2000 nil) 0))
+                  (outs (repeat-t c 2000 nil)) (t0 (sys-time-ns))
+                  (cap (gr/ml-capture "m43_concat" 1 (lambda (_ps) outs) nil nil))
+                  (ns (fx- (sys-time-ns) t0)))
+             (and (eq (car cap) 'ok) (fx< ns 50000000)
+                  (fx= (len (gr/mlgraph-output-idxs (cdr cap))) 2000)
+                  (fx= (car (gr/mlgraph-output-idxs (cdr cap))) (cadr (gr/mlgraph-output-idxs (cdr cap)))))))
+    (check "every tensor-to-list rejects an unhinted short-attrs sum with the wrong shape"
+           (let ((bad (ten/make-op-tensor-raw 'sum 'f32 '(3 1) (list x) '(0))))
+             (and (eq (at (xa-try (lambda () (ten/tensor-to-list bad))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/tensor-to-list-core bad))) 0) 'err)
+                  (eq (at (xa-try (lambda () (ops/tensor-to-list bad))) 0) 'err))))
+    (check "short and empty reduction attrs keep the evaluator defaults"
+           (and (close-loop (ten/tensor-to-list (ten/make-op-tensor-raw 'sum 'f32 '(3) (list x) '(0)))
+                            '(3.0 -3.0 3.0) 0.0)
+                (close-loop (ten/tensor-to-list (ten/make-op-tensor-raw 'sum 'f32 '() (list x) nil)) '(3.0) 0.0)))
+    t))
+
+;; Sums the whole previous layer into one fresh neuron.
+(def- dense-neuron ((layer any)) -> ten/Tensor
+  (ops/t-add (ops/t-add (nth 0 layer) (nth 1 layer)) (nth 2 layer)))
+
+;; Builds depth layers of three separately built identical neurons.
+(def- dense-network ((layer any) (depth i64)) -> any
+  (if (fx<= depth 0)
+    layer
+    (dense-network (list (dense-neuron layer) (dense-neuron layer) (dense-neuron layer)) (fx- depth 1))))
+
+;; Builds [a, b, c, b, c, ...] with n repeats of b and c. acc starts as (list a) and is reversed at the end.
+(def- twin-outputs ((b ten/Tensor) (c ten/Tensor) (n i64) (acc any)) -> any
+  (if (fx<= n 0) (reverse acc) (twin-outputs b c (fx- n 1) (cons c (cons b acc)))))
+
+;; True iff a, b and c carry one content ID without sharing a node.
+(def- same-id-twins-p ((a ten/Tensor) (b ten/Tensor) (c ten/Tensor)) -> bool
+  (and (equal (ten/tensor-id a) (ten/tensor-id b)) (equal (ten/tensor-id a) (ten/tensor-id c))
+       (not (eq (ten/tensor-node a) (ten/tensor-node b))) (not (eq (ten/tensor-node a) (ten/tensor-node c)))
+       (not (eq (ten/tensor-node b) (ten/tensor-node c)))))
+
+;; Alternating twins must not evict each other. Remembering only the latest twin made the dense
+;; network re-walk subgraphs exponentially despite its 41 content IDs, and made every repeated
+;; concat validate 1,000 inputs again, so both shapes time evaluation and capture here.
+(def- test-validated-twins () -> bool !io
+  (let* ((x (ten/tensor-from-f64-list '(1) '(1.0)))
+         (net (dense-network (list x x x) 20))
+         (one (ten/tensor-ones '(1) 'f32))
+         (a (ops/t-concat (repeat-t one 1000 nil) 0))
+         (b (ops/t-concat (repeat-t one 1000 nil) 0))
+         (c (ops/t-concat (repeat-t one 1000 nil) 0))
+         (outs (twin-outputs b c 1000 (list a))))
+    (check "dense neurons and concats are distinct same-ID twins"
+           (and (same-id-twins-p (nth 0 net) (nth 1 net) (nth 2 net)) (same-id-twins-p a b c)
+                (fx= (len outs) 2001)))
+    (check "a w=3, d=20 dense network evaluates through ml.ops in under 50 ms"
+           (let* ((t0 (sys-time-ns)) (rs (ops/ml-eval-pure net)) (ns (fx- (sys-time-ns) t0)))
+             (and (fx< ns 50000000) (eq (car rs) (cadr rs)) (eq (car rs) (nth 2 rs))
+                  (close-loop (ten/tensor-to-list (car rs)) '(3486784401.0) 0.0))))
+    (check "a w=3, d=20 dense network evaluates through ml.tensor in under 50 ms"
+           (let* ((t0 (sys-time-ns)) (rs (ten/ml-eval-pure net)) (ns (fx- (sys-time-ns) t0)))
+             (and (fx< ns 50000000) (eq (car rs) (cadr rs)) (eq (car rs) (nth 2 rs))
+                  (close-loop (ten/tensor-to-list (car rs)) '(3486784401.0) 0.0))))
+    (check "a w=3, d=20 dense network captures in under 50 ms"
+           (let* ((t0 (sys-time-ns))
+                  (cap (gr/ml-capture "m43_dense" 1 (lambda (_ps) net) nil nil))
+                  (ns (fx- (sys-time-ns) t0)) (idxs (gr/mlgraph-output-idxs (cdr cap))))
+             (and (eq (car cap) 'ok) (fx< ns 50000000) (fx= (gr/graph-node-count (cdr cap)) 41)
+                  (fx= (car idxs) (cadr idxs)) (fx= (car idxs) (nth 2 idxs)))))
+    (check "[A, B, C, B, C, ...] same-ID 1000-input concats with 1000 repeats evaluate through ml.ops in under 50 ms"
+           (let* ((t0 (sys-time-ns)) (rs (ops/ml-eval-pure outs)) (ns (fx- (sys-time-ns) t0))
+                  (vs (ten/tensor-to-list (car rs))))
+             (and (fx< ns 50000000) (fx= (len rs) 2001) (eq (car rs) (cadr rs)) (eq (car rs) (nth 2000 rs))
+                  (fx= (len vs) 1000) (f64= (car vs) 1.0) (f64= (nth 999 vs) 1.0))))
+    (check "[A, B, C, B, C, ...] same-ID 1000-input concats with 1000 repeats evaluate through ml.tensor in under 50 ms"
+           (let* ((t0 (sys-time-ns)) (rs (ten/ml-eval-pure outs)) (ns (fx- (sys-time-ns) t0))
+                  (vs (ten/tensor-to-list (car rs))))
+             (and (fx< ns 50000000) (fx= (len rs) 2001) (eq (car rs) (cadr rs)) (eq (car rs) (nth 2000 rs))
+                  (fx= (len vs) 1000) (f64= (car vs) 1.0) (f64= (nth 999 vs) 1.0))))
+    (check "[A, B, C, B, C, ...] same-ID 1000-input concats with 1000 repeats capture in under 50 ms"
+           (let* ((t0 (sys-time-ns))
+                  (cap (gr/ml-capture "m43_twins" 1 (lambda (_ps) outs) nil nil))
+                  (ns (fx- (sys-time-ns) t0)) (idxs (gr/mlgraph-output-idxs (cdr cap))))
+             (and (eq (car cap) 'ok) (fx< ns 50000000) (fx= (gr/graph-node-count (cdr cap)) 2)
+                  (fx= (len idxs) 2001) (fx= (car idxs) (cadr idxs)) (fx= (car idxs) (nth 2000 idxs)))))
+    t))
+
+;; Builds n distinct same-ID neg nodes sharing one input.
+(def- distinct-negs ((x ten/Tensor) (n i64) (acc any)) -> any
+  (if (fx<= n 0) acc (distinct-negs x (fx- n 1) (cons (ops/t-neg x) acc))))
+
+;; Returns the best ml.tensor evaluation time for outs over i runs, or -1 on a wrong result length.
+(def- best-eval-ns ((outs any) (i i64) (best i64)) -> i64 !io
+  (if (fx<= i 0)
+    best
+    (let* ((t0 (sys-time-ns)) (rs (ten/ml-eval-pure outs)) (ns (fx- (sys-time-ns) t0)))
+      (if (fx= (len rs) (len outs))
+        (best-eval-ns outs (fx- i 1) (if (or (fx< best 0) (fx< ns best)) ns best))
+        -1))))
+
+;; Thousands of distinct unary twins are the opposite shape from the dense network. Remembering
+;; every one made each new node scan all the earlier nodes, which is quadratic in the twin count,
+;; while their only child is already canonical and nobody needs them remembered at all.
+(def- test-unary-twins () -> bool (!io !try)
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
+         (outs (distinct-negs x 4000 nil))
+         (expected '(1.0 -2.0 3.0 -4.0 5.0 -6.0)))
+    (check "the unary outputs are distinct nodes sharing one content ID and input"
+           (and (fx= (len outs) 4000) (equal (ten/tensor-id (car outs)) (ten/tensor-id (cadr outs)))
+                (not (eq (ten/tensor-node (car outs)) (ten/tensor-node (cadr outs))))
+                (eq (car (at (ten/tensor-node (car outs)) 2)) x)
+                (eq (car (at (ten/tensor-node (nth 3999 outs)) 2)) x)))
+    (check "4000 distinct same-ID unary twins evaluate through ml.ops in under 50 ms"
+           (let* ((t0 (sys-time-ns)) (rs (ops/ml-eval-pure outs)) (ns (fx- (sys-time-ns) t0)))
+             (and (fx< ns 50000000) (fx= (len rs) 4000) (eq (car rs) (cadr rs)) (eq (car rs) (nth 3999 rs))
+                  (close-loop (ten/tensor-to-list (car rs)) expected 0.0))))
+    (check "4000 distinct same-ID unary twins evaluate through ml.tensor in under 50 ms"
+           (let* ((t0 (sys-time-ns)) (rs (ten/ml-eval-pure outs)) (ns (fx- (sys-time-ns) t0)))
+             (and (fx< ns 50000000) (fx= (len rs) 4000) (eq (car rs) (cadr rs)) (eq (car rs) (nth 3999 rs))
+                  (close-loop (ten/tensor-to-list (car rs)) expected 0.0))))
+    (check "4000 distinct same-ID unary twins capture two nodes in under 50 ms"
+           (let* ((t0 (sys-time-ns))
+                  (cap (gr/ml-capture "m43_unary_twins" 1 (lambda (_ps) outs) nil nil))
+                  (ns (fx- (sys-time-ns) t0)) (idxs (gr/mlgraph-output-idxs (cdr cap))))
+             (and (eq (car cap) 'ok) (fx< ns 50000000) (fx= (gr/graph-node-count (cdr cap)) 2)
+                  (fx= (len idxs) 4000) (fx= (car idxs) (cadr idxs)) (fx= (car idxs) (nth 3999 idxs)))))
+    ;; Best of three, with slack for a busy host. A quadratic twin scan measured over 80 ms at
+    ;; k=8000 (about 3.8x its k=4000 time), so both bounds here reject it with room to spare.
+    (check "unary-twin evaluation scales linearly from k=4000 to k=8000"
+           (let* ((ns4 (best-eval-ns outs 3 -1))
+                  (ns8 (best-eval-ns (distinct-negs x 8000 nil) 3 -1)))
+             (and (fx> ns4 0) (fx> ns8 0) (fx< ns8 50000000)
+                  (fx< ns8 (fx+ (fx* ns4 3) 8000000)))))
+    ;; Skipping canonical children must not skip their descriptors. This twin's child carries the
+    ;; canonical node itself under a forged shape, and a forged hint three levels down a cheap
+    ;; chain has to fail too, remembered or not.
+    (check "a forged descriptor on a canonical child and a deep forged hint still fail closed"
+           (let* ((u (ops/t-neg x))
+                  (bad-u (ten/make-tensor (ten/tensor-id-lo u) (ten/tensor-id-hi u) 'f32 '(3 2)
+                                          (ten/tensor-strides u) 0 nil (ten/tensor-node u))))
+             (and (batch-rejected-p (list (ops/t-add u x)
+                                          (ten/make-op-tensor-raw 'add 'f32 '(2 3) (list bad-u x) nil)))
+                  (batch-rejected-p (list (ops/t-neg (ops/t-abs (ops/t-neg x)))
+                                          (ops/t-neg (ops/t-abs (hint-on (ops/t-neg x) '(relu f32)))))))))
+    t))
+
+;; Builds one layer of separately built adds of neighbouring neurons, wrapping at the end.
+(def- pair-layer ((prev any) (first ten/Tensor) (acc any)) -> any
+  (if (null prev) (reverse acc)
+    (pair-layer (cdr prev) first
+                (cons (ops/t-add (car prev) (if (pairp (cdr prev)) (cadr prev) first)) acc))))
+
+;; Builds depth layers of pair-layer neurons that all share one content ID per layer.
+(def- pair-network ((layer any) (depth i64)) -> any
+  (if (fx<= depth 0) layer (pair-network (pair-layer layer (car layer) nil) (fx- depth 1))))
+
+;; Sums a whole layer into one neuron with a left fold of adds.
+(def- sum-layer ((xs any) (acc ten/Tensor)) -> ten/Tensor
+  (if (null xs) acc (sum-layer (cdr xs) (ops/t-add acc (car xs)))))
+
+;; Builds n separately built neurons that each sum the whole previous layer.
+(def- full-layer ((layer any) (n i64) (acc any)) -> any
+  (if (fx<= n 0) acc (full-layer layer (fx- n 1) (cons (sum-layer (cdr layer) (car layer)) acc))))
+
+;; Builds depth full layers, so every neuron reaches every neuron below it.
+(def- full-network ((layer any) (depth i64)) -> any
+  (if (fx<= depth 0) layer (full-network (full-layer layer (len layer) nil) (fx- depth 1))))
+
+;; Builds a chain of n square roots.
+(def- sqrt-chain ((x ten/Tensor) (n i64)) -> ten/Tensor
+  (if (fx<= n 0) x (sqrt-chain (ops/t-sqrt x) (fx- n 1))))
+
+;; True iff both evaluators and capture finish outs within limit ns each, with one shared result
+;; holding value and a graph of exactly nodes nodes.
+(def- dense-ok-p ((outs any) (value f64) (nodes i64) (limit i64)) -> bool !io
+  (let* ((t0 (sys-time-ns)) (rs (ten/ml-eval-pure outs)) (t1 (sys-time-ns))
+         (os (ops/ml-eval-pure outs)) (t2 (sys-time-ns))
+         (cap (gr/ml-capture "m43_dense_wide" 1 (lambda (_ps) outs) nil nil)) (t3 (sys-time-ns))
+         (idxs (gr/mlgraph-output-idxs (cdr cap))))
+    (and (fx< (fx- t1 t0) limit) (fx< (fx- t2 t1) limit) (fx< (fx- t3 t2) limit)
+         (eq (car rs) (nth (fx- (len rs) 1) rs)) (eq (car os) (nth (fx- (len os) 1) os))
+         (close-loop (ten/tensor-to-list (car rs)) (list value) 0.0)
+         (close-loop (ten/tensor-to-list (car os)) (list value) 0.0)
+         (eq (car cap) 'ok) (fx= (gr/graph-node-count (cdr cap)) nodes)
+         (fx= (car idxs) (nth (fx- (len idxs) 1) idxs)))))
+
+;; Width alone must not push a layer past a twin cap. These layers hold more than 64 branching
+;; twins per content ID, and forgetting any of them re-walked dense subgraphs exponentially: the
+;; full layers took tens of seconds, against tens of milliseconds once branching twins stay put.
+;; The limits here only reject that blowup, with room for -O1, a tiny GC, and a busy host.
+(def- test-dense-wide-twins () -> bool !io
+  (let ((one (ten/tensor-from-f64-list '(1) '(1.0))))
+    (check "w=67, d=14 and w=96, d=20 branching adds evaluate and capture in under 100 ms"
+           (and (dense-ok-p (pair-network (repeat-t one 67 nil) 14) 16384.0 15 100000000)
+                (dense-ok-p (pair-network (repeat-t one 96 nil) 20) 1048576.0 21 100000000)))
+    (check "a w=80, d=4 full-layer network evaluates and captures in under 500 ms"
+           (dense-ok-p (full-network (repeat-t one 80 nil) 4) 40960000.0 317 500000000))
+    (check "two 4000-deep sqrt chains stay linear in evaluation and capture"
+           (dense-ok-p (list (sqrt-chain (ten/tensor-ones '(1) 'f32) 4000)
+                              (sqrt-chain (ten/tensor-ones '(1) 'f32) 4000))
+                       1.0 4001 100000000))
+    t))
+
+;; Copies a tensor with different storage and node, keeping its ID and descriptor.
+(def- with-storage-node ((t ten/Tensor) (storage any) (node any)) -> ten/Tensor
+  (ten/make-tensor (ten/tensor-id-lo t) (ten/tensor-id-hi t) (ten/tensor-dtype t) (ten/tensor-shape t)
+                   (ten/tensor-strides t) (ten/tensor-offset t) storage node))
+
+;; Copies a tensor with a different shape, keeping its ID, storage, and node.
+(def- with-shape ((t ten/Tensor) (shape any)) -> ten/Tensor
+  (ten/make-tensor (ten/tensor-id-lo t) (ten/tensor-id-hi t) (ten/tensor-dtype t) shape
+                   (ten/tensor-strides t) (ten/tensor-offset t) (ten/tensor-storage t) (ten/tensor-node t)))
+
+;; Builds the raw f32 (2 3) add used as a parent, so crafted children reach the walks unedited.
+(def- add2 ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+  (ten/make-op-tensor-raw 'add 'f32 '(2 3) (list a b) nil))
+
+;; Builds an all-reduce collective under one fixed ID, so child and storage can vary alone.
+(def- collective-t ((x ten/Tensor) (storage any) (child ten/Tensor)) -> ten/Tensor
+  (ten/make-tensor 424242 131313 'f32 '(2 3) (ten/tensor-strides x) 0 storage
+                   (list 'collective 'all-reduce (list child) nil)))
+
+;; True iff capture rejects ts, whether it throws or returns an 'err pair.
+(def- capture-rejected-p ((ts any)) -> bool !try
+  (let ((r (xa-try (lambda () (gr/ml-capture "invalid" 1 (lambda (_ps) ts) nil nil)))))
+    (or (eq (at r 0) 'err) (eq (car (at r 1)) 'err))))
+
+;; True iff capture returns exactly the realized-handle error for ts.
+(def- capture-rt-err-p ((ts any)) -> bool
+  (let ((r (gr/ml-capture "invalid" 1 (lambda (_ps) ts) nil nil)))
+    (and (eq (car r) 'err)
+         (equal (cdr r) "ml-compile: captured realized handle must be passed as explicit input"))))
+
+;; True iff every evaluator rejects ts.
+(def- eval-rejected-p ((ts any)) -> bool !try
+  (and (eq (at (xa-try (lambda () (ten/ml-eval-pure ts))) 0) 'err)
+       (eq (at (xa-try (lambda () (ops/ml-eval-core ts))) 0) 'err)
+       (eq (at (xa-try (lambda () (ops/ml-eval-pure ts))) 0) 'err)))
+
+;; True iff every evaluator and capture reject a same-ID pair in both orders.
+(def- twin-rejected-p ((good ten/Tensor) (bad ten/Tensor)) -> bool !try
+  (and (eval-rejected-p (list good bad)) (eval-rejected-p (list bad good))
+       (capture-rejected-p (list good bad)) (capture-rejected-p (list bad good))))
+
+;; True iff capture alone rejects a same-ID pair in both orders.
+(def- twin-capture-rejected-p ((good ten/Tensor) (bad ten/Tensor)) -> bool !try
+  (and (capture-rejected-p (list good bad)) (capture-rejected-p (list bad good))))
+
+;; A child the twin walk skips has to be one the walk itself would pass in silence. Storage is the
+;; sharp edge: capture captures an op or collective node rather than its buffer, so a pure-buf can't
+;; excuse a forged hint or subtree there, while the evaluators run the buffer and accept it. An rt
+;; handle, a wrong descriptor, and symbolic or unknown kinds fail closed under a twin in both orders.
+(def- test-twin-child-validation () -> bool !try
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
+         (u (ops/t-neg x)) (w (ops/t-abs u)) (hinted (hint-on u '(relu f32)))
+         (u-buf (cadr (ten/tensor-storage (ten/ml-eval-pure u))))
+         (w-buf (cadr (ten/tensor-storage (ten/ml-eval-pure w))))
+         (p (add2 u x)) (pw (add2 w x)) (rt (list 'rt-handle 7)))
+    (check "capture rejects a forged pure-buf op hint and subtree under a twin, in both orders"
+           (and (twin-capture-rejected-p p (add2 (with-buf hinted u-buf) x))
+                (twin-capture-rejected-p pw (add2 (with-buf (ops/t-abs hinted) w-buf) x))
+                (twin-capture-rejected-p (add2 (collective-t x nil x) u)
+                                         (add2 (collective-t x (list 'pure-buf u-buf) hinted) u))))
+    (check "evaluators use a realized buffer instead of its history, in both orders"
+           (let ((bad (add2 (with-buf hinted u-buf) x)) (zeros '(0.0 0.0 0.0 0.0 0.0 0.0)))
+             (and (close-loop (ten/tensor-to-list (car (ten/ml-eval-pure (list p bad)))) zeros 0.0)
+                  (close-loop (ten/tensor-to-list (car (ops/ml-eval-core (list bad p)))) zeros 0.0)
+                  (close-loop (ten/tensor-to-list (car (ops/ml-eval-pure (list p bad)))) zeros 0.0)
+                  (fx= (len (ten/ml-eval-pure (list (add2 (with-buf (ops/t-abs hinted) w-buf) x) pw))) 2))))
+    (check "an rt handle under a twin fails closed with a canonical op or const node, in both orders"
+           (let ((bad-op (add2 (with-storage-node u rt (ten/tensor-node u)) x))
+                 (bad-const (add2 (with-storage-node x rt (ten/tensor-node x)) u))
+                 (good-const (add2 x u)))
+             (and (twin-rejected-p p bad-op) (twin-rejected-p good-const bad-const)
+                  (capture-rt-err-p (list p bad-op)) (capture-rt-err-p (list bad-op p))
+                  (capture-rt-err-p (list good-const bad-const))
+                  (capture-rt-err-p (list bad-const good-const)))))
+    (check "wrong descriptors fail closed for lazy, pure, and const children, in both orders"
+           (and (twin-rejected-p p (add2 (with-shape u '(3 2)) x))
+                (twin-rejected-p p (add2 (with-dtype u 'f64) x))
+                (twin-rejected-p p (add2 (with-shape (with-buf u u-buf) '(3 2)) x))
+                (twin-rejected-p (add2 x u) (add2 (with-shape x '(3 2)) u))
+                (twin-rejected-p (add2 x u) (add2 (with-dtype x 'f64) u))))
+    (check "symbolic and unknown children can't alias a canonical node, in both orders"
+           (and (twin-rejected-p p (add2 (with-storage-node u nil (list 'symbolic "z")) x))
+                (twin-rejected-p p (add2 (with-storage-node u nil '(const)) x))
+                (twin-rejected-p (add2 x u) (add2 (with-storage-node x nil '(bogus)) u))))
+    t))
+
+;; Attaches a crafted pure-fuse spec to a node, replacing any hint it carried.
+(def- with-fuse-spec ((t ten/Tensor) (spec any)) -> ten/Tensor
+  (let ((nd (ten/tensor-node t)))
+    (with-storage-node t nil (list 'op (cadr nd) (at nd 2) (at nd 3) nil (cons 'pure-fuse spec)))))
+
+;; True iff entry point i (0 primitive, 1 core, 2 full) rejects ts.
+(def- entry-rejected-p ((i i64) (ts any)) -> bool !try
+  (eq (at (xa-try (lambda () (case i (0 (ten/ml-eval-pure ts)) (1 (ops/ml-eval-core ts))
+                                    (else (ops/ml-eval-pure ts))))) 0) 'err))
+
+;; True iff every evaluator rejects a same-ID pair in both orders.
+(def- twin-eval-rejected-p ((good ten/Tensor) (bad ten/Tensor)) -> bool !try
+  (and (eval-rejected-p (list good bad)) (eval-rejected-p (list bad good))))
+
+;; A memo hit must validate exactly what the cold path would. Fusion specs get the evaluator's
+;; own verb whitelist, an unvalidated realized history can't excuse a lazy twin, and an unhinted
+;; twin still has to name a real operation with the right inputs and sound buffers.
+(def- test-memo-twin-validation () -> bool !try
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
+         (u (ops/t-neg x)) (sm (ops/t-softmax x -1)) (hinted (hint-on u '(relu f32)))
+         (u-buf (cadr (ten/tensor-storage (ten/ml-eval-pure u))))
+         (q (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 0.0 0.0 1.0)))
+         (x1 (z32 '(1 1 5))) (w1 (z32 '(1 1 2))) (x2 (z32 '(1 1 3 3))) (w2 (z32 '(1 1 2 2))))
+    (check "a bogus, short, empty-input, or trailing fusion spec fails in both orders"
+           (and (twin-eval-rejected-p sm (with-fuse-spec sm (list 'bogus-verb (list x) '(2 3))))
+                (twin-eval-rejected-p sm (with-fuse-spec sm '(pure-ln-fwd)))
+                (twin-eval-rejected-p sm (with-fuse-spec sm '(pure-ln-fwd nil nil)))
+                (twin-eval-rejected-p sm (with-fuse-spec sm (list 'softmax-fwd (list x) '(2 3) 'junk)))))
+    (check "a domain verb never enters the core evaluator, while the full one runs a real twin"
+           (let* ((bad (with-fuse-spec sm (list 'pure-sdpa (list x) '(2 3))))
+                  (a (ops/t-sdpa q q q nil nil)) (b (ops/t-sdpa q q q nil nil)))
+             (and (entry-rejected-p 1 (list sm bad)) (entry-rejected-p 1 (list bad sm))
+                  (entry-rejected-p 0 (list sm bad)) (entry-rejected-p 1 (list a b))
+                  (entry-rejected-p 1 (list b a)) (entry-rejected-p 0 (list a b))
+                  (fx= (len (ops/ml-eval-pure (list a b))) 2) (fx= (len (ops/ml-eval-pure (list b a))) 2)
+                  (equal (ten/tensor-to-list (car (ops/ml-eval-pure (list a b)))) (ops/tensor-to-list a)))))
+    (check "a rebuilt layer-norm twin still runs through the core evaluator"
+           (let ((w (ten/tensor-from-f32-list '(3) '(1.0 1.0 1.0))) (b (ten/tensor-zeros '(3) 'f32)))
+             (fx= (len (ops/ml-eval-core (list (ops/t-layer-norm x w b 0.001)
+                                               (ops/t-layer-norm x w b 0.001)))) 2)))
+    (let* ((is (istft-t)) (real (ops/ml-eval-pure is)) (ct (conv-t)) (real-ct (ops/ml-eval-pure ct)))
+      (check "a realized istft doesn't validate its lazy history, in either order"
+             (and (entry-rejected-p 0 (list real is)) (entry-rejected-p 0 (list is real))
+                  (entry-rejected-p 1 (list real is)) (entry-rejected-p 1 (list is real))
+                  (close-loop (ten/tensor-to-list (car (ops/ml-eval-pure (list real is)))) '(1.0 1.0 1.0 1.0) 1.0e-12)
+                  (close-loop (ten/tensor-to-list (car (ops/ml-eval-pure (list is real)))) '(1.0 1.0 1.0 1.0) 1.0e-12)
+                  (entry-rejected-p 0 (list real-ct ct)) (entry-rejected-p 1 (list real-ct ct))
+                  (fx= (len (ops/ml-eval-pure (list real-ct ct))) 2))))
+    (check "a pure buffer with a forged node doesn't excuse the same lazy node"
+           (twin-eval-rejected-p (with-buf hinted u-buf) hinted))
+    (check "unhinted conv, unknown, and raw operations fail as twins and cold"
+           (and (twin-rejected-p u (with-storage-node u nil (list 'op 'conv1d-f32 (list x1 w1) '(1 1 5 1 2 1 0 1))))
+                (twin-rejected-p u (with-storage-node u nil (list 'op 'conv2d-f32 (list x2 w2) '(1 1 3 3 1 2 2 1 1 0 0))))
+                (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'bogus-op (list x) nil)))
+                (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'topk-values (list x) '(2))))
+                (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'layer-norm (list x) '(0.001))))))
+    (check "missing, extra, dotted, and non-tensor inputs fail in both orders"
+           (and (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'add nil nil)))
+                (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'add (list x) nil)))
+                (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'add (list x x x) nil)))
+                (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'neg nil nil)))
+                (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'neg (list x x) nil)))
+                (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'concat nil '(0))))
+                (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'neg (cons x 'junk) nil)))
+                (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'neg '(42) nil)))))
+    (check "forged view attrs re-run and fail exactly as they do cold"
+           (and (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'transpose (list x) '(0 99))))
+                (twin-eval-rejected-p u (with-storage-node u nil (list 'op 'slice (list x) '(0 0 99))))))
+    (check "junk, short, and missing buffers fail everywhere, under a twin too"
+           (and (twin-rejected-p x (with-buf x "junk"))
+                (twin-rejected-p x (with-buf x (f32-vec-make 2 1.0)))
+                (twin-rejected-p x (with-storage-node x (list 'pure-buf) (ten/tensor-node x)))
+                (twin-rejected-p x (with-storage-node x (list 'pure-buf (cadr (ten/tensor-storage x)) 'junk)
+                                                      (ten/tensor-node x)))
+                (twin-rejected-p (add2 u x) (add2 u (with-buf x "junk")))
+                (fx= (len (ten/ml-eval-pure (list (ten/t-slice x 0 0 1) (ten/t-slice x 0 0 1)))) 2)))
+    t))
+
+;; True iff capture over the bound specs rejects what f builds, throwing or returning 'err.
+(def- (bound-capture-rejected-p !e) ((f (fn (any) any !e))) -> bool (!try !e)
+  (let ((r (xa-try (lambda () (gr/ml-capture "s" 1 f (list (list "bound" 'f32 '(2 3))) nil)))))
+    (or (eq (at r 0) 'err) (eq (car (at r 1)) 'err))))
+
+;; Capture has the same order-independence to prove: a symbolic name is part of the identity a
+;; bound entry can vouch for, a descendant can't steal an ancestor's ID under a new shape, and an
+;; rt handle on a tag-leaf wrapper itself isn't lost when the wrapper unwraps.
+(def- test-capture-twin-validation () -> bool !try
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
+         (u (ops/t-neg x)) (hinted (hint-on u '(relu f32))))
+    (check "an unbound symbolic name can't alias a bound input, directly or under a twin"
+           (and (bound-capture-rejected-p (lambda (ps) (let ((bd (nth 0 ps)))
+                                                  (list bd (with-storage-node bd nil (list 'symbolic "different"))))))
+                  (bound-capture-rejected-p (lambda (ps) (let ((bd (nth 0 ps)))
+                                                  (list (with-storage-node bd nil (list 'symbolic "different")) bd))))
+                  (bound-capture-rejected-p (lambda (ps) (let* ((bd (nth 0 ps))
+                                                       (fg (with-storage-node bd nil (list 'symbolic "different"))))
+                                                  (list (add2 bd x) (add2 fg x)))))
+                  (bound-capture-rejected-p (lambda (ps) (let* ((bd (nth 0 ps))
+                                                       (fg (with-storage-node bd nil (list 'symbolic "different"))))
+                                                  (list (add2 fg x) (add2 bd x)))))))
+    (let ((outer (ten/make-tensor (ten/tensor-id-lo u) (ten/tensor-id-hi u) 'f32 '(3 2) '(2 1) 0 nil
+                                  (list 'op 'neg (list u) nil))))
+      (check "a self-input outer tensor reusing its inner ID fails in both orders everywhere"
+             (twin-rejected-p outer u)))
+    (let* ((leaf (ag/make-tag-leaf u "w" (cons 7 9)))
+           (bad (with-storage-node leaf (list 'rt-handle 7) (ten/tensor-node leaf))))
+      (check "an rt handle on a tag-leaf wrapper itself fails closed, directly and under a twin"
+             (and (capture-rt-err-p (list bad)) (twin-rejected-p (add2 leaf x) (add2 bad x)))))
+    (check "a forged hint one level past the shallow proof still walks and fails"
+           (and (twin-rejected-p (add2 x (ops/t-neg (ops/t-neg (ops/t-neg x))))
+                                 (add2 x (ops/t-neg (ops/t-neg (ops/t-neg hinted)))))
+                (twin-rejected-p (add2 (ops/t-neg x) (ops/t-abs x)) (add2 hinted (ops/t-abs x)))))
+    t))
+
+;; True iff a forged node stays rejected when a sound buffer hides it under a parent first and a
+;; valid twin then upgrades its memo entry. The parent remembers the raw realized child, so a
+;; shallow proof that merely found a validated entry for the ID would accept the lazy forgery.
+(def- upgraded-forgery-rejected-p ((valid ten/Tensor) (bad-node any) (b ten/Tensor)) -> bool !try
+  (let* ((buf (cadr (ten/tensor-storage (ops/ml-eval-pure valid))))
+         (real (with-storage-node valid (list 'pure-buf buf) bad-node))
+         (lazy (with-storage-node valid nil bad-node)))
+    (and (eval-rejected-p (list lazy))
+         (eval-rejected-p (list (ops/t-add b (ops/t-abs real)) valid (ops/t-add b (ops/t-abs lazy))))
+         (eval-rejected-p (list (ops/t-add b (ops/t-abs lazy)) valid (ops/t-add b (ops/t-abs real)))))))
+
+;; True iff every tensor fails cold in every evaluator and in capture, one at a time.
+(def- cold-rejected-all-p ((ts any)) -> bool !try
+  (or (null ts) (and (batch-rejected-p (list (car ts))) (cold-rejected-all-p (cdr ts)))))
+
+;; Wraps a tensor in n absolute values, whose content IDs only depend on the tensor's own ID.
+(def- abs-n ((t ten/Tensor) (n i64)) -> ten/Tensor (if (fx<= n 0) t (abs-n (ops/t-abs t) (fx- n 1))))
+
+;; True iff a bad twin fails beside its good twin at depths 0 through 3, in both orders.
+(def- nested-twin-rejected-p ((good ten/Tensor) (bad ten/Tensor) (d i64)) -> bool !try
+  (or (fx> d 3)
+      (and (eval-rejected-p (list (abs-n good d) (abs-n bad d)))
+           (eval-rejected-p (list (abs-n bad d) (abs-n good d)))
+           (nested-twin-rejected-p good bad (fx+ d 1)))))
+
+;; True iff capture rejects a bad twin beside its good twin at depths 0 through 3, in both orders.
+(def- nested-capture-twin-rejected-p ((good ten/Tensor) (bad ten/Tensor) (d i64)) -> bool !try
+  (or (fx> d 3)
+      (and (capture-rejected-p (list (abs-n good d) (abs-n bad d)))
+           (capture-rejected-p (list (abs-n bad d) (abs-n good d)))
+           (nested-capture-twin-rejected-p good bad (fx+ d 1)))))
+
+;; True iff every evaluator and capture reject a bad twin at depths 0 through 3, in both orders.
+(def- nested-everywhere-rejected-p ((good ten/Tensor) (bad ten/Tensor)) -> bool !try
+  (and (nested-twin-rejected-p good bad 0) (nested-capture-twin-rejected-p good bad 0)))
+
+;; Attaches a flat hint to a crafted node, naming that node's own input list.
+(def- flat-node ((t ten/Tensor) (op sym) (ins any) (attrs any) (args any)) -> ten/Tensor
+  (with-storage-node t nil (list 'op op ins attrs nil (list 'pure-fuse 'flat ins args))))
+
+;; True iff a bad tensor fails cold and beside its good twin in both orders.
+(def- alone-and-twins-rejected-p ((good ten/Tensor) (bad ten/Tensor)) -> bool !try
+  (and (eval-rejected-p (list bad)) (twin-eval-rejected-p good bad)))
+
+;; Check the actual constructor decision, including the identity of the operands in the hint.
+(def- matrix-hint-p ((x ten/Tensor) (expected any)) -> bool
+  (let* ((nd (ten/tensor-node x)) (f (if (fx>= (len nd) 6) (at nd 5) nil)))
+    (if (null expected) (null f)
+      (and (pairp f) (eq (car f) 'pure-fuse) (eq (cadr f) 'flat) (eq (at f 2) (at nd 2))
+           (equal (at f 3) expected) (ten/check-flat-hint x (cdr f))))))
+
+;; Distinct rows and batches expose wrong panel offsets, strides and odd-K tails.
+(def- matrix-range ((dt sym) (sh (list i64))) -> ten/Tensor
+  (ten/t-reshape (ten/tensor-arange (ten/fast-shape-numel sh) dt) sh))
+
+;; Remove only the hint, keeping the original ID. Compare both variants with the primitive loop.
+(def- matrix-agrees-p ((x ten/Tensor) (expected any)) -> bool !try
+  (let* ((nd (ten/tensor-node x)) (bare (with-storage-node x nil (list 'op (cadr nd) (at nd 2) nil)))
+         (values (ten/tensor-to-list (ten/ml-eval-pure x))))
+    (and (matrix-hint-p x expected) (agree x values) (agree bare values)
+         (not (capture-rejected-p (list x bare))) (not (capture-rejected-p (list bare x))))))
+
+;; Every single bad hint must fail cold, not just the first failure in a batch of mutations.
+(def- matrix-rejected-p ((good ten/Tensor) (bad ten/Tensor)) -> bool !try
+  (and (equal (ten/tensor-id good) (ten/tensor-id bad))
+       (eval-rejected-p bad) (capture-rejected-p (list bad)) (twin-rejected-p good bad)))
+
+;; Vary one argument at a time, including arity and the kernel discriminator.
+(def- matrix-lies-p ((x ten/Tensor) (lies any)) -> bool !try
+  (or (null lies) (and (matrix-rejected-p x (hint-on x (car lies))) (matrix-lies-p x (cdr lies)))))
+
+;; Exercise both sides of each AutoBmm threshold with the real constructors and all three evaluators.
+(def- bmm-boundary-p ((dt sym) (bsz i64) (m i64) (k i64) (n i64) (fast bool)) -> bool !try
+  (let* ((a (matrix-range dt (list bsz m k))) (b (matrix-range dt (list bsz k n)))
+         (x (ops/t-bmm a b)) (args (list 'bmm dt bsz m k n)))
+    (and (matrix-agrees-p x (if fast args nil)) (or fast (matrix-rejected-p x (hint-on x args))))))
+
+;; Test each packed size independently at and above its limit without allocating giant matrices.
+;; For the over-limit case a scalar broadcast supplies a valid same-ID, same-shape memo entry.
+(def- matrix-cap-p ((dt sym) (bsz i64) (m i64) (k i64) (n i64) (fast bool)) -> bool !try
+  (let* ((a (ten/tensor-zeros (if (fx= bsz 0) (list m k) (list bsz m k)) dt))
+         (b (ten/tensor-zeros (if (fx= bsz 0) (list k n) (list bsz k n)) dt))
+         (x (if (fx= bsz 0) (ops/t-matmul a b) (ops/t-bmm a b)))
+         (args (if (fx= bsz 0) (list 'matmul dt m k n) (list 'bmm dt bsz m k n))))
+    (and (matrix-hint-p x (if fast args nil)) (not (capture-rejected-p (list x)))
+         (or fast
+             (let* ((v (ten/t-expand (ten/tensor-zeros '(1) dt) (ten/tensor-shape x)))
+                    (good (with-storage-node x nil (ten/tensor-node v))))
+               (and (not (capture-rejected-p (list good)))
+                    (equal (ten/tensor-shape (ten/ml-eval-pure good)) (ten/tensor-shape x))
+                    (matrix-rejected-p good (hint-on x args))))))))
+
+;; At the cap one of MK, KN and MN occupies exactly 2^25 elements, including the batch factor.
+(def- matrix-caps-p ((dt sym) (bsz i64) (r i64)) -> bool !try
+  (let ((over (fx+ r 1)))
+    (and (matrix-cap-p dt bsz r 4096 8 t) (matrix-cap-p dt bsz over 4096 8 nil)
+         (matrix-cap-p dt bsz 4 r 4096 t) (matrix-cap-p dt bsz 4 over 4096 nil)
+         (matrix-cap-p dt bsz r 4 4096 t) (matrix-cap-p dt bsz over 4 4096 nil))))
+
+;; Reject valid-looking tuples when the op, attrs, input descriptors or actual buffer disagree.
+(def- matrix-forgeries-p ((dt sym) (other sym)) -> bool !try
+  (let* ((a (ten/tensor-ones '(2 4 4) dt)) (b (ten/tensor-ones '(2 4 16) dt)) (x (ops/t-bmm a b))
+         (args (list 'bmm dt 2 4 4 16)) (ins (list a b))
+         (bad-a (with-buf a (if (eq dt 'f32) (f64-vec-make 32 1.0) (f32-vec-make 32 1.0)))))
+    (and (matrix-lies-p x (list (list 'bmm other 2 4 4 16) (list 'bmm dt 1 4 4 16)
+                                (list 'bmm dt 2 5 4 16) (list 'bmm dt 2 4 5 16) (list 'bmm dt 2 4 4 17)
+                                (list 'bmm dt 2 4 4 16 0) (list 'bmm dt 4 4 16) (list 'matmul dt 4 4 16)))
+         (matrix-rejected-p x (flat-node x 'bmm ins '(1) args))
+         (matrix-rejected-p x (flat-node x 'bmm (list bad-a b) nil args))
+         (matrix-rejected-p x (flat-node x 'bmm (list a (with-dtype b other)) nil args))
+         (matrix-rejected-p x (flat-node x 'bmm (list a (with-shape b '(1 4 16))) nil args))
+         (matrix-rejected-p x (flat-node x 'bmm (list a (with-shape b '(2 5 16))) nil args))
+         (matrix-rejected-p x (flat-node x 'bmm (list (with-shape a '(8 4)) b) nil args))
+         (matrix-rejected-p x (with-shape x '(2 16 4)))
+         (matrix-rejected-p x (with-flat-hint x (list a b) args)))))
+
+;; Cover packed and fallback matrix paths, the 256-column panel tail and exact AutoBmm cutoffs.
+(def- test-matrix-hints () -> bool !try
+  (let* ((a (matrix-range 'f32 '(4 4))) (b (matrix-range 'f32 '(4 8))) (mm (ops/t-matmul a b))
+         (small (ops/t-matmul a (matrix-range 'f32 '(4 7)))) (args '(matmul f32 4 4 8)))
+    (check "f32 matmul threshold, fallback, row and panel tails"
+           (and (matrix-agrees-p mm args) (matrix-agrees-p small nil)
+                (matrix-agrees-p (ops/t-matmul (matrix-range 'f32 '(5 5)) (matrix-range 'f32 '(5 257)))
+                                 '(matmul f32 5 5 257))))
+    (check "f32 matmul rejects every forged dimension, dtype, buffer, shape and threshold lie"
+           (and (matrix-lies-p mm '((matmul f64 4 4 8) (matmul f32 5 4 8) (matmul f32 4 5 8)
+                                   (matmul f32 4 4 9) (bmm f32 1 4 4 8)))
+                (matrix-rejected-p small (hint-on small '(matmul f32 4 4 7)))
+                (matrix-rejected-p mm (with-shape mm '(8 4)))
+                (matrix-rejected-p mm (flat-node mm 'matmul (list a b) '(1) args))
+                (matrix-rejected-p mm (flat-node mm 'matmul (list a (with-dtype b 'f64)) nil args))
+                (matrix-rejected-p mm (flat-node mm 'matmul (list (with-buf a (f64-vec-make 16 0.0)) b) nil args))))
+    (check "bmm eligibility and numerical parity in both precisions"
+           (and (bmm-boundary-p 'f32 1 4 4 16 t) (bmm-boundary-p 'f64 2 16 4 8 t)
+                (bmm-boundary-p 'f32 2 4 16 8 t) (bmm-boundary-p 'f64 2 5 5 257 t)
+                (bmm-boundary-p 'f32 2 5 5 257 t) (bmm-boundary-p 'f32 0 4 4 16 nil)
+                (bmm-boundary-p 'f64 2 3 4 16 nil) (bmm-boundary-p 'f32 2 4 3 16 nil)
+                (bmm-boundary-p 'f64 2 16 4 7 nil) (bmm-boundary-p 'f32 2 15 15 15 nil)))
+    (check "bmm rejects malformed operands and hints in both orders"
+           (and (matrix-forgeries-p 'f32 'f64) (matrix-forgeries-p 'f64 'f32)))
+    (check "all three packed size limits include the batch factor"
+           (and (matrix-caps-p 'f32 0 8192) (matrix-caps-p 'f32 2 4096) (matrix-caps-p 'f64 2 4096)))
+    t))
+
+;; Order could still matter where one walk trusted another node's history: an upgraded realized
+;; forgery in evaluation, and a wrapper's junk buffer or a dotted input list in capture.
+(def- test-upgraded-forgeries () -> bool !try
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
+         (u (ops/t-neg x)) (ins (list x)) (sm (ops/t-softmax x -1)) (is (istft-t))
+         (leaf (ag/make-tag-leaf u "w" (cons 7 9))))
+    (check "an upgraded realized forgery can't vouch for its lazy copy, whatever it forged"
+           (and (upgraded-forgery-rejected-p u (list 'op 'bogus-op ins nil) x)
+                (upgraded-forgery-rejected-p u (list 'op 'neg ins nil nil (list 'pure-fuse 'bogus-verb ins '(2 3))) x)
+                (upgraded-forgery-rejected-p sm (list 'op (cadr (ten/tensor-node sm)) (at (ten/tensor-node sm) 2)
+                                                      (at (ten/tensor-node sm) 3) nil
+                                                      (list 'pure-fuse 'pure-sdpa (at (ten/tensor-node sm) 2) '(2 3))) x)
+                (upgraded-forgery-rejected-p u (ten/tensor-node (hint-on u '(relu f32))) x)
+                (upgraded-forgery-rejected-p u (list 'op 'transpose ins '(0 99)) x)
+                (upgraded-forgery-rejected-p is (list 'op 'istft-f64 (at (ten/tensor-node is) 2) '(4 4 nil 2))
+                                             (ten/tensor-zeros '(4) 'f64))
+                (let* ((buf (cadr (ten/tensor-storage (ops/ml-eval-pure u)))) (bad (list 'op 'bogus-op ins nil))
+                       (fp (with-storage-node u (list 'pure-buf buf) bad)) (f (with-storage-node u nil bad)))
+                  (eval-rejected-p (list (ops/t-sqrt (ops/t-exp fp)) u (ops/t-sqrt (ops/t-exp f)))))))
+    (check "capture rejects a junk buffer on a tag leaf wrapper, alone and under a twin"
+           (let ((junk (with-buf leaf "junk")))
+             (and (capture-rejected-p (list (ops/t-add (ops/t-neg junk) x)))
+                  (twin-capture-rejected-p (ops/t-add (ops/t-neg leaf) x) (ops/t-add (ops/t-neg junk) x)))))
+    (check "capture rejects dotted and non-tensor inputs on first sight, just as it does for a twin"
+           (let ((dotted (with-storage-node u nil (list 'op 'neg (cons x 'junk) nil))))
+             (and (capture-rejected-p (list dotted)) (twin-capture-rejected-p u dotted)
+                  (capture-rejected-p (list (with-storage-node u nil (list 'op 'neg '(42) nil))))
+                  (capture-rejected-p (list (with-storage-node u nil (list 'collective 'all-reduce (cons x 'junk) nil)))))))
+    t))
+
+;; A flat hint is only a name for a kernel, so the primitive evaluator has to hold it to the same
+;; schema the kernel evaluators re-derive, over a node with exactly its operation's inputs.
+(def- test-flat-hint-schema () -> bool !try
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
+         (b (ten/tensor-from-f32-list '(2 3) '(1.0 3.0 1.0 4.0 9.0 0.0)))
+         (u (ops/t-neg x)) (relu (ops/t-relu x)) (ins2 (list x x))
+         (mask (ten/tensor-from-bool-list '(2 3) (list t nil t nil t nil)))
+         (mm (ops/t-matmul (ten/tensor-zeros '(4 4) 'f64) (ten/tensor-zeros '(4 8) 'f64)))
+         (g (ops/t-embedding x (ten/tensor-from-i64-list '(3) '(1 0 1))))
+         (sc (ops/t-scatter-add 3 (ten/tensor-from-i64-list '(3) '(2 0 2))
+                               (ten/tensor-from-f32-list '(3 2) '(1.0 2.0 3.0 4.0 10.0 20.0))))
+         (cc (ops/t-concat (list x x) 0)) (c (ops/t-lt x b))
+         (bad-neg (flat-node u 'neg ins2 nil '(unary f32 neg)))
+         (bad-relu (flat-node relu 'relu ins2 nil '(relu f32))))
+    (check "trailing, dotted, or junk arguments fail for every flat hint variant everywhere"
+           (cold-rejected-all-p
+             (list (hint-on u '(unary f32 neg 7)) (hint-on u '(unary f32 neg . 7))
+                   (hint-on relu '(relu f32 7)) (hint-on relu '(relu f32 . 7))
+                   (hint-on (ops/t-silu x) '(silu f32 7))
+                   (hint-on (ops/t-sum x 0 nil) '(sum f32 1 2 3 7))
+                   (hint-on (ops/t-sum x 0 nil) '(sum f32 junk junk junk))
+                   (hint-on (ops/t-reduce-max x 0 nil) '(reduce-max f32 1 2 3 . 7))
+                   (hint-on (ops/t-where mask x b) '(where f32 6 7))
+                   (hint-on c '(cmp lt f32 7))
+                   (with-flat-hint (ops/t-where c x b) (list x b x b) '(where-cmp lt f32 7))
+                   (hint-on mm '(matmul f64 4 4 8 7)) (hint-on mm '(matmul f64 4 4 . 8))
+                   (hint-on mm '(matmul f32 4 4 8))
+                   (hint-on g '(gather f32 2 3 3 7)) (hint-on sc '(scatter-add f32 3 2 3 7))
+                   (hint-on cc '(concat f32 1 3 (2 2) 12 7)) (hint-on cc '(concat f32 1 3 (2 . 2) 12))
+                   (hint-on cc '(concat f32 1 3 (4) 12)) (hint-on cc '(concat f32 1 3 junk 12))
+                   (flat-node u 'neg (list x) '(7) '(unary f32 neg))
+                   bad-neg bad-relu (flat-node u 'neg nil nil '(unary f32 neg))
+                   (flat-node u 'neg (cons x 'junk) nil '(unary f32 neg))
+                   (flat-node u 'neg '(42) nil '(unary f32 neg))
+                   (flat-node (ops/t-add x x) 'add (list x x) nil '(unary f32 add)))))
+    (check "a two-input hinted neg or relu fails at depths 0 through 3, in both orders"
+           (and (nested-twin-rejected-p u bad-neg 0) (nested-twin-rejected-p relu bad-relu 0)
+                (nested-twin-rejected-p u (hint-on u '(unary f32 neg 7)) 0)))
+    t))
+
+;; Views recompute their shape from a realized source and tag leaves borrow their inner tensor, so
+;; neither may declare something else. Checking only the memo hit made the sibling's fate depend
+;; on which of the pair the walk met first.
+(def- test-view-and-tag-declarations () -> bool !try
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0))) (u (ops/t-neg x))
+         (src (ops/t-neg (ten/tensor-from-f32-list '(1 2) '(1.0 2.0))))
+         (ex (ten/make-op-tensor-raw 'expand 'f32 '(3 2) (list src) '((3 2))))
+         (tr (ten/make-op-tensor-raw 'transpose 'f32 '(3 2) (list u) '(0 1)))
+         (pm (ten/make-op-tensor-raw 'permute 'f32 '(3 2) (list u) '((1 0))))
+         (sl (ten/make-op-tensor-raw 'slice 'f32 '(1 3) (list u) '(0 0 1)))
+         (rs (ten/make-op-tensor-raw 'reshape 'f32 '(3 2) (list u) '((3 2))))
+         (inner (ten/tensor-from-f32-list '(2) '(1.0 2.0)))
+         (tl0 (ag/make-tag-leaf inner "w" (cons 7 9)))
+         (tl (with-shape tl0 '(4)))
+         (sib (ten/make-tensor (ten/tensor-id-lo tl) (ten/tensor-id-hi tl) 'f32 '(4) '(1) 0
+                               (list 'pure-buf (f32-vec-make 4 1.0)) nil))
+         (tl-ex0 (ag/make-tag-leaf (with-shape ex '(2 2)) "w" (cons 7 9)))
+         (sib-ex (ten/make-tensor (ten/tensor-id-lo tl-ex0) (ten/tensor-id-hi tl-ex0) 'f32 '(2 2) '(2 1) 0
+                                  (list 'pure-buf (f32-vec-make 4 1.0)) nil)))
+    (check "normal lazy views still agree in every evaluator" (agree-all (list ex tr pm sl rs)))
+    (check "a misdeclared expand, transpose, permute, slice, or reshape fails in both orders"
+           (and (alone-and-twins-rejected-p ex (with-shape ex '(2 2)))
+                (alone-and-twins-rejected-p ex (with-storage-node ex nil (list 'op 'expand (list src) '((2 2)))))
+                (alone-and-twins-rejected-p ex (with-dtype ex 'f64))
+                (alone-and-twins-rejected-p tr (with-shape tr '(2 3)))
+                (alone-and-twins-rejected-p pm (with-shape pm '(2 3)))
+                (alone-and-twins-rejected-p sl (with-shape sl '(2 3)))
+                (alone-and-twins-rejected-p rs (with-dtype rs 'f64))))
+    (check "a tag leaf must declare its inner tensor, cold and beside a sibling in both orders"
+           (and (eval-rejected-p (list tl)) (twin-eval-rejected-p sib tl)
+                (eval-rejected-p (list (with-dtype tl0 'f64)))
+                (eval-rejected-p (list tl-ex0)) (twin-eval-rejected-p sib-ex tl-ex0)
+                (close-loop (ops/tensor-to-list tl0) '(1.0 2.0) 0.0)))
+    t))
+
+;; A hint's numbers, a reshape's target, a wrapper's declaration, and the buffer under a result
+;; all have to agree with the node that carries them. Checking only a hint's shape, or evaluating
+;; a reshape from its declaration alone, used to let the primitive evaluator accept lies the
+;; kernel evaluators rejected, and a shallow capture proof could lose a tag leaf entirely.
+(def- test-exact-flat-and-declarations () -> bool !try
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0))) (u (ops/t-neg x))
+         (sm (ops/t-sum x 0 nil)) (rm (ops/t-reduce-max x 0 nil))
+         (mm (ops/t-matmul (ten/tensor-zeros '(4 4) 'f64) (ten/tensor-zeros '(4 8) 'f64)))
+         (g (ops/t-embedding x (ten/tensor-from-i64-list '(3) '(1 0 1))))
+         (sc (ops/t-scatter-add 3 (ten/tensor-from-i64-list '(3) '(2 0 2))
+                               (ten/tensor-from-f32-list '(3 2) '(1.0 2.0 3.0 4.0 10.0 20.0))))
+         (cc (ops/t-concat (list x x) 0)) (src (ten/tensor-from-f32-list '(1 3) '(1.0 2.0 3.0)))
+         (mask (ten/tensor-from-bool-list '(2 3) (list t nil t nil t nil))))
+    (check "every numeric flat dimension has to match the node, cold in every entry point"
+           (cold-rejected-all-p
+             (list (hint-on sm '(sum f32 999 2 3)) (hint-on sm '(sum f32 1 999 3)) (hint-on sm '(sum f32 1 2 999))
+                   (hint-on rm '(reduce-max f32 999 2 3)) (hint-on rm '(reduce-max f32 1 999 3))
+                   (hint-on rm '(reduce-max f32 1 2 999))
+                   (hint-on mm '(matmul f64 999 4 8)) (hint-on mm '(matmul f64 4 999 8))
+                   (hint-on mm '(matmul f64 4 4 999))
+                   (hint-on g '(gather f32 999 3 3)) (hint-on g '(gather f32 2 999 3))
+                   (hint-on g '(gather f32 2 3 999))
+                   (hint-on sc '(scatter-add f32 999 2 3)) (hint-on sc '(scatter-add f32 3 999 3))
+                   (hint-on sc '(scatter-add f32 3 2 999))
+                   (hint-on cc '(concat f32 999 3 (2 2) 12)) (hint-on cc '(concat f32 1 999 (2 2) 12))
+                   (hint-on cc '(concat f32 1 3 (1 3) 12)) (hint-on cc '(concat f32 1 3 (2 2) 999))
+                   (flat-node u 'neg (list src) nil '(unary f32 neg))
+                   (flat-node (ops/t-relu x) 'relu (list src) nil '(relu f32))
+                   (flat-node (ops/t-silu x) 'silu (list src) nil '(silu f32))
+                   (flat-node (ops/t-where mask x x) 'where
+                              (list (ten/tensor-from-bool-list '(1 3) (list t nil t)) x x) nil '(where f32 6)))))
+    (check "forged flat dimensions for all six ops fail at depths 0 through 3, in both orders"
+           (and (nested-everywhere-rejected-p sm (hint-on sm '(sum f32 999 2 3)))
+                (nested-everywhere-rejected-p rm (hint-on rm '(reduce-max f32 999 2 3)))
+                (nested-everywhere-rejected-p mm (hint-on mm '(matmul f64 4 999 8)))
+                (nested-everywhere-rejected-p g (hint-on g '(gather f32 999 3 3)))
+                (nested-everywhere-rejected-p sc (hint-on sc '(scatter-add f32 3 2 999)))
+                (nested-everywhere-rejected-p cc (hint-on cc '(concat f32 1 3 (1 3) 12)))))
+    (check "a lazy i64 index that realizes as an f32-vec fails in every evaluator"
+           (let* ((idx (ten/make-op-tensor-raw 'contiguous 'i64 '(3)
+                          (list (with-buf (ten/tensor-from-i64-list '(3) '(1 0 1)) (f32-vec-make 3 1.0))) nil))
+                  (bad (flat-node g 'gather (list x idx) nil '(gather f32 2 3 3))))
+             (eval-rejected-p (list bad))))
+    (let* ((rs (ten/make-op-tensor-raw 'reshape 'f32 '(1 6) (list u) '((1 6))))
+           (rs-bad (with-storage-node rs nil (list 'op 'reshape (list u) '((3 2)))))
+           (short-neg (with-storage-node u nil (list 'op 'neg (list src) nil)))
+           (cg (ten/make-op-tensor-raw 'contiguous 'f32 '(2 3) (list x) nil)))
+      (check "normal reshapes, unsqueeze, squeeze, and bf16 buffers still agree everywhere"
+             (agree-all (list (ten/t-reshape u '(-1 2)) (ten/t-unsqueeze u 0)
+                              (ten/t-squeeze (ten/t-unsqueeze u 0) 0)
+                              (ten/t-reshape (ops/t-sum x nil nil) '(1))
+                              (ops/t-cast x 'bf16) (ops/t-neg (ten/tensor-ones '(2 3) 'bf16)))))
+      (check "reshape attrs must hold the declared shape, cold and at depths 0 through 3"
+             (and (eval-rejected-p (list rs-bad))
+                  (eval-rejected-p (list (with-storage-node rs nil (list 'op 'reshape (list u) nil))))
+                  (eval-rejected-p (list (with-storage-node rs nil (list 'op 'reshape (list u) '((1 6) junk)))))
+                  (eval-rejected-p (list (ten/make-op-tensor-raw 'reshape 'f32 '(1 5) (list u) '((1 5)))))
+                  (nested-twin-rejected-p rs rs-bad 0)))
+      (check "a result buffer must cover its declaration in an allowed type, at every depth"
+             (and (eval-rejected-p (list short-neg)) (nested-twin-rejected-p u short-neg 0)
+                  (eval-rejected-p
+                    (list (with-storage-node cg nil
+                            (list 'op 'contiguous (list (with-buf x (f64-vec-make 6 1.0))) nil)))))))
+    (let* ((leaf (ag/make-tag-leaf u "w" (cons 7 9))) (neg-leaf (ops/t-neg leaf)) (p (add2 neg-leaf x))
+           (shape-bad (add2 (flat-node neg-leaf 'neg (list (with-shape leaf '(2 2))) nil '(unary f32 neg)) x))
+           (dtype-bad (add2 (flat-node neg-leaf 'neg (list (with-dtype leaf 'f64)) nil '(unary f32 neg)) x))
+           (u-junk (with-buf u "junk")) (leaf-junk (ag/make-tag-leaf u-junk "w" (cons 7 9)))
+           (neg-junk (ops/t-neg leaf-junk)) (pj (add2 neg-junk x))
+           (junk-bad (add2 (flat-node neg-junk 'neg (list u-junk) nil '(unary f32 neg)) x)))
+      (check "capture still accepts the canonical tag leaves, junk hidden under one included"
+             (and (eq (car (gr/ml-capture "m43_leaf" 1 (lambda (_ps) (list p)) nil nil)) 'ok)
+                  (eq (car (gr/ml-capture "m43_leaf" 1 (lambda (_ps) (list pj)) nil nil)) 'ok)
+                  (capture-rejected-p (list shape-bad)) (capture-rejected-p (list dtype-bad))
+                  (capture-rejected-p (list junk-bad))))
+      (check "a shallow twin can't lose a tag leaf's shape, dtype, or wrapper at depths 0 through 3"
+             (and (nested-capture-twin-rejected-p p shape-bad 0)
+                  (nested-capture-twin-rejected-p p dtype-bad 0)
+                  (nested-capture-twin-rejected-p pj junk-bad 0))))
+    t))
+
+;; Wraps a (3) i64 index in a lazy contiguous (0), reshape (1), or tag leaf (2).
+(def- wrapped-i64-idx ((kind i64) (idx ten/Tensor)) -> ten/Tensor
+  (cond ((fx= kind 0) (ten/make-op-tensor-raw 'contiguous 'i64 '(3) (list idx) nil))
+        ((fx= kind 1) (ten/make-op-tensor-raw 'reshape 'i64 '(3) (list idx) '((3))))
+        (t (ag/make-tag-leaf idx "w" (cons 7 9)))))
+
+;; True iff gather over one wrapped i64 index agrees when sound, while an f32-vec or f64-vec
+;; index buffer fails in every evaluator alone, bad first, and good first.
+(def- wrapped-i64-gather-rejected-p ((x ten/Tensor) (idx ten/Tensor) (kind i64)) -> bool !try
+  (let ((good (ops/t-embedding x (wrapped-i64-idx kind idx))))
+    (and (agree-self good)
+         (alone-and-twins-rejected-p
+           good (ops/t-embedding x (wrapped-i64-idx kind (with-buf idx (f32-vec-make 3 1.0)))))
+         (alone-and-twins-rejected-p
+           good (ops/t-embedding x (wrapped-i64-idx kind (with-buf idx (f64-vec-make 3 1.0))))))))
+
+;; Sharing the validated node object doesn't validate storage a child added: a junk or short
+;; buffer on neg(x), even hidden under a tag leaf, used to ride its canonical twin when the good
+;; sibling came first. The buffer-type half covers every dtype but packed bf16, not just f32
+;; and f64, and contiguous has to check its source dtype too.
+(def- test-twin-storage-and-contiguous () -> bool !try
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0))) (u (ops/t-neg x))
+         (uj (with-buf u "junk")) (us (with-buf u (f32-vec-make 2 1.0)))
+         (leaf (ag/make-tag-leaf u "w" (cons 7 9))) (leaf-junk (ag/make-tag-leaf uj "w" (cons 7 9)))
+         (rs (ten/make-op-tensor-raw 'reshape 'f32 '(1 6) (list u) '((1 6))))
+         (rs-bad (ten/make-op-tensor-raw 'reshape 'f32 '(1 6)
+                                         (list (with-buf u (f64-vec-make 6 1.0))) '((1 6))))
+         (tr (ten/make-op-tensor-raw 'transpose 'f32 '(3 2) (list u) '(0 1))))
+    (check "junk or short storage can't ride a canonical twin, under a tag leaf or not"
+           (and (eval-rejected-p (list (add2 uj x))) (eval-rejected-p (list (add2 us x)))
+                (eval-rejected-p (list (add2 leaf-junk x)))
+                (eval-rejected-p (list (add2 (with-buf leaf "junk") x)))
+                (nested-twin-rejected-p (add2 u x) (add2 uj x) 0)
+                (nested-twin-rejected-p (add2 u x) (add2 us x) 0)
+                (nested-twin-rejected-p (add2 leaf x) (add2 leaf-junk x) 0)
+                (nested-twin-rejected-p (add2 leaf x) (add2 (with-buf leaf "junk") x) 0)))
+    (check "an f64-vec under an f32 reshape fails alone and at depths 0 through 3"
+           (and (eval-rejected-p (list rs-bad)) (nested-twin-rejected-p rs rs-bad 0)
+                (let ((bf (list (ops/t-neg (ten/tensor-ones '(2 3) 'bf16))
+                                (ops/t-neg (ten/tensor-ones '(2 3) 'bf16)))))
+                  (and (fx= (len (ten/ml-eval-pure bf)) 2) (fx= (len (ops/ml-eval-core bf)) 2)
+                       (fx= (len (ops/ml-eval-pure bf)) 2)))))
+    (check "float buffers under a wrapped i64 gather index fail alone and in both twin orders"
+           (let ((idx (ten/tensor-from-i64-list '(3) '(1 0 1))))
+             (and (wrapped-i64-gather-rejected-p x idx 0) (wrapped-i64-gather-rejected-p x idx 1)
+                  (wrapped-i64-gather-rejected-p x idx 2))))
+    (check "contiguous takes its source dtype, while a matching contiguous still agrees"
+           (and (eval-rejected-p (list (ten/make-op-tensor-raw 'contiguous 'f64 '(2 3) (list u) nil)))
+                (eval-rejected-p (list (ten/make-op-tensor-raw 'contiguous 'f64 '(3 2) (list tr) nil)))
+                (agree-all (list (ten/make-op-tensor-raw 'contiguous 'f32 '(3 2) (list tr) nil)))))
+    t))
+
+;; Builds n distinct concats of the whole previous layer.
+(def- concat-layer ((prev any) (n i64) (acc any)) -> any
+  (if (fx<= n 0) (reverse acc) (concat-layer prev (fx- n 1) (cons (ops/t-concat prev 0) acc))))
+
+;; Builds c distinct sqrt chains of depth d over x.
+(def- sqrt-chains ((x ten/Tensor) (c i64) (d i64) (acc any)) -> any
+  (if (fx<= c 0) (reverse acc) (sqrt-chains x (fx- c 1) d (cons (sqrt-chain x d) acc))))
+
+;; Appends n more references to the last tensor, which is where a forgotten twin used to re-walk.
+(def- with-last-repeats ((xs any) (n i64)) -> any (append xs (repeat-t (nth (fx- (len xs) 1) xs) n nil)))
+
+;; Builds n distinct copies of one shallow shape: 0 is add(x, neg(neg(x))), 1 is add(neg(x), abs(x)).
+(def- distinct-shallow ((kind i64) (x ten/Tensor) (n i64) (acc any)) -> any
+  (if (fx<= n 0) acc
+    (distinct-shallow kind x (fx- n 1)
+                      (cons (if (fx= kind 0) (ops/t-add x (ops/t-neg (ops/t-neg x)))
+                              (ops/t-add (ops/t-neg x) (ops/t-abs x))) acc))))
+
+;; Times entry point i (0 primitive, 1 core, 2 full, 3 capture) over outs once, or -1 if capture errs.
+(def- time-entry-ns ((i i64) (outs any)) -> i64 !io
+  (let* ((t0 (sys-time-ns))
+         (n (case i (0 (len (ten/ml-eval-pure outs))) (1 (len (ops/ml-eval-core outs)))
+                  (2 (len (ops/ml-eval-pure outs)))
+                  (else (let ((c (gr/ml-capture "m43_timed" 1 (lambda (_ps) outs) nil nil)))
+                          (if (eq (car c) 'ok) (len (gr/mlgraph-output-idxs (cdr c))) -1)))))
+         (ns (fx- (sys-time-ns) t0)))
+    (if (and (fx= n (len outs)) (fx> ns 0)) ns -1)))
+
+;; Best of three timings for entry point i, so a busy host doesn't decide a linearity check.
+(def- best-entry-ns ((i i64) (outs any) (r i64) (b i64)) -> i64 !io
+  (if (fx<= r 0) b
+    (let ((ns (time-entry-ns i outs)))
+      (best-entry-ns i outs (fx- r 1) (if (or (fx< b 0) (fx< ns b)) ns b)))))
+
+;; True iff all four entry points finish outs within limit ns and capture holds exactly nodes nodes.
+(def- all-entries-ok-p ((outs any) (nodes i64) (limit i64)) -> bool !io
+  (let ((cap (gr/ml-capture "m43_timed" 1 (lambda (_ps) outs) nil nil)))
+    (and (eq (car cap) 'ok) (fx= (gr/graph-node-count (cdr cap)) nodes)
+         (fx< (time-entry-ns 0 outs) limit) (fx< (time-entry-ns 1 outs) limit)
+         (fx< (time-entry-ns 2 outs) limit) (fx< (time-entry-ns 3 outs) limit)
+         (fx> (time-entry-ns 0 outs) 0))))
+
+;; True iff doubling kind's distinct twins from 4000 to 8000 roughly doubles every entry point.
+;; A quadratic twin scan measured 75-117 ms at k=8000 against a few milliseconds here, so the
+;; absolute bound rejects it even when host noise makes the ratio hard to read.
+(def- shallow-linear-p ((kind i64) (x ten/Tensor) (i i64)) -> bool !io
+  (or (fx> i 3)
+      (let ((ns4 (best-entry-ns i (distinct-shallow kind x 4000 nil) 3 -1))
+            (ns8 (best-entry-ns i (distinct-shallow kind x 8000 nil) 3 -1)))
+        (and (fx> ns4 0) (fx> ns8 0) (fx< ns8 50000000) (fx< ns8 (fx+ (fx* ns4 3) 10000000))
+             (shallow-linear-p kind x (fx+ i 1))))))
+
+;; Builds a chain of n five-input concats, each holding the previous link and four copies of one.
+(def- wide-concat-chain ((t ten/Tensor) (one ten/Tensor) (n i64)) -> ten/Tensor
+  (if (fx<= n 0) t (wide-concat-chain (ops/t-concat (list t one one one one) 0) one (fx- n 1))))
+
+;; Builds c distinct five-input concat chains of depth d over one.
+(def- wide-concat-chains ((one ten/Tensor) (c i64) (d i64) (acc any)) -> any
+  (if (fx<= c 0) (reverse acc) (wide-concat-chains one (fx- c 1) d (cons (wide-concat-chain one one d) acc))))
+
+;; More than 64 twins used to fall out of both walks' memory, and a shallow rebuilt child used to
+;; make its parent branching or deep, which remembered thousands of twins and scanned them all.
+;; The limits only reject those blowups (seconds, against tens or hundreds of milliseconds),
+;; with room for -O1, a tiny GC, and a busy host.
+(def- test-wide-deep-shallow-twins () -> bool !io
+  (let* ((one (ten/tensor-ones '(1) 'f32))
+         (x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
+         (l1 (concat-layer (repeat-t one 256 nil) 256 nil)))
+    (check "two layers of 256 concats stay fast at every entry point"
+           (let ((outs (concat-layer l1 256 nil)))
+             (and (fx= (len (ten/tensor-to-list (car (ten/ml-eval-pure outs)))) 65536)
+                  (all-entries-ok-p outs 3 500000000))))
+    (check "66 concats of 4000 inputs with the last referenced 4000 times stay fast"
+           (all-entries-ok-p (with-last-repeats (concat-layer (repeat-t one 4000 nil) 66 nil) 4000) 2 400000000))
+    (check "70 sqrt chains 2000 deep with the last referenced 2000 times stay fast"
+           (let ((outs (with-last-repeats (sqrt-chains one 70 2000 nil) 2000)))
+             (and (close-loop (ten/tensor-to-list (car (ten/ml-eval-pure outs))) '(1.0) 0.0)
+                  (all-entries-ok-p outs 2001 1500000000))))
+    (check "66 sqrt chains 1000 deep with the last referenced 1000 times stay fast"
+           (all-entries-ok-p (with-last-repeats (sqrt-chains one 66 1000 nil) 1000) 1001 700000000))
+    (check "66 chains of 1000 five-input concats with the last referenced 1000 times stay fast"
+           (let ((outs (with-last-repeats (wide-concat-chains one 66 1000 nil) 1000)))
+             (and (fx= (len (ten/tensor-to-list (car (ten/ml-eval-pure outs)))) 4001)
+                  (all-entries-ok-p outs 1001 1500000000))))
+    (check "add(x, neg(neg(x))) scales linearly from k=4000 to k=8000 everywhere"
+           (shallow-linear-p 0 x 0))
+    (check "add(neg(x), abs(x)) scales linearly from k=4000 to k=8000 everywhere"
+           (and (close-loop (ten/tensor-to-list (car (ops/ml-eval-pure (distinct-shallow 1 x 4 nil))))
+                            '(2.0 0.0 6.0 0.0 10.0 0.0) 0.0)
+                (shallow-linear-p 1 x 0)))
+    t))
+
+;; Runs the deferred-ops suite under whole-program !dyn isolation.
+(def main () -> i64 (!io !try !dyn)
+  (test-lazy-and-pure)
+  (test-invalid-declarations)
+  (test-invalid-convs)
+  (test-nested-dags)
+  (test-grad-and-capture)
+  (test-flat-primitives)
+  (test-matrix-hints)
+  (test-invalid-flat-hints)
+  (test-cmp-and-where-cmp)
+  (test-invalid-cmp-hints)
+  (test-content-id-memo-hits)
+  (test-validated-twins)
+  (test-unary-twins)
+  (test-dense-wide-twins)
+  (test-twin-child-validation)
+  (test-memo-twin-validation)
+  (test-capture-twin-validation)
+  (test-upgraded-forgeries)
+  (test-flat-hint-schema)
+  (test-view-and-tag-declarations)
+  (test-exact-flat-and-declarations)
+  (test-twin-storage-and-contiguous)
+  (test-wide-deep-shallow-twins)
+  (apply-io (lambda (msg) (print msg)) "M43_DEFERRED_OPS_PASSED")
+  0)

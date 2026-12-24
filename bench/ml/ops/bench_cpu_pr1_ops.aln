@@ -154,10 +154,10 @@
 (def- upload-pure-ffi! ((sess rtf/RtFfiSession) (tn ten/Tensor)) -> (pair sym any) !ffi
   (let ((dt (ten/tensor-dtype tn)))
     (cond
-      ((eq dt 'f32) (rtf/rtf-upload-f32 sess (f32-vec-from-list (ten/tensor-to-list tn))))
-      ((eq dt 'f64) (rtf/rtf-upload-f64 sess (f64-vec-from-list (ten/tensor-to-list tn))))
-      ((eq dt 'i64) (rtf/rtf-upload-i64 sess (i64-vec-from-list (ten/tensor-to-list tn))))
-      ((eq dt 'i32) (rtf/rtf-upload-i32 sess (i32-vec-from-list (ten/tensor-to-list tn))))
+      ((eq dt 'f32) (rtf/rtf-upload-f32 sess (f32-vec-from-list (ops/tensor-to-list tn))))
+      ((eq dt 'f64) (rtf/rtf-upload-f64 sess (f64-vec-from-list (ops/tensor-to-list tn))))
+      ((eq dt 'i64) (rtf/rtf-upload-i64 sess (i64-vec-from-list (ops/tensor-to-list tn))))
+      ((eq dt 'i32) (rtf/rtf-upload-i32 sess (i32-vec-from-list (ops/tensor-to-list tn))))
       (t (cons 'err "upload-pure-ffi!: unsupported dtype")))))
 
 ;; Runs inner iterations of a compiled plan (freeing each output) for jitter-free sub-50us timing.

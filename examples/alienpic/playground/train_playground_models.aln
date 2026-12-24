@@ -176,7 +176,7 @@
     (reverse acc)
     (let* ((k (car ks))
            (t0 (get ps k))
-           (vs (ten/tensor-to-list t0))
+           (vs (ops/tensor-to-list t0))
            (fv (f64-list->f32-vec vs 0 (f32-vec-make (len vs) 0.0))))
       (pack-params-list (cdr ks) ps pfx
         (cons (alnm/make-alnmtensor (cat pfx k) (alnm/ALNM-DTYPE-F32) (ten/tensor-shape t0) fv) acc)))))
@@ -231,8 +231,8 @@
          (n-te (pvec-len te-rows))
          (te-xy (build-eval-xy te-rows 0 n-te priors nil nil nil nil nil))
          (x-te (ten/tensor-from-f32-list (list n-te 8) (at te-xy 0)))
-         (epreds (ten/tensor-to-list (ops/t-sigmoid (rm/dcnv2-forward ecfg ep x-te))))
-         (vpreds-all (ten/tensor-to-list (ops/t-sigmoid
+         (epreds (ops/tensor-to-list (ops/t-sigmoid (rm/dcnv2-forward ecfg ep x-te))))
+         (vpreds-all (ops/tensor-to-list (ops/t-sigmoid
                                            (ops/t-linear (rec/mlp-fwd vp "mlp" 2 'relu t x-te)
                                              (get vp "head.w") (get vp "head.b")))))
          (eng-auc (rm/roc-auc epreds (at te-xy 1)))
@@ -443,7 +443,7 @@
            (t0 (get ps k))
            (sh (ten/tensor-shape t0))
            (dt (if (fx= (len sh) 2) (alnm/ALNM-DTYPE-Q8-ROW) (alnm/ALNM-DTYPE-F32)))
-           (vs (ten/tensor-to-list t0))
+           (vs (ops/tensor-to-list t0))
            (fv (f64-list->f32-vec vs 0 (f32-vec-make (len vs) 0.0))))
       (pack-gpt-tensors (cdr ks) ps (cons (alnm/make-alnmtensor k dt sh fv) acc)))))
 

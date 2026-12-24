@@ -18,9 +18,7 @@
   ;; (no !dyn) in programs that also pass effectful closures around.
   (type CpuFallback (fn (ten/Tensor sym (list ten/Tensor) (list str) any (list str) i64) any !pure))
 
-  ;; ---------------------------------------------------------------------------
   ;; Static register-ref and opcode tables
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds the list ("r:i" ... "r:(n-1)") at macro-expansion time for the static ref table.
   (def- build-reg-ref-list ((i i64) (n i64)) -> (list str)
@@ -76,9 +74,7 @@
       ((eq op 'ge) "EW_BINARY ge ")
       (t nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Affine CPU memo keyed by 120-bit content IDs
-  ;; ---------------------------------------------------------------------------
 
   ;; Borrows affine CPU memo via builtin get without consuming uniqueness.
   (defmacro cpu-memo-lookup (memo lo hi)
@@ -139,9 +135,7 @@
         (ref-reg-digits ref 2 n 0)
         -1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Direct CPU fusion formatting and clip+AdamW recognition
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats a trusted ref or nil optional ref as "0" (opt-ref) or "none" (none-ref).
   (def- opt-ref-str ((r any) (empty str)) -> str
@@ -337,9 +331,7 @@
           (non-nil-tensors (cdr ts) acc)
           (non-nil-tensors (cdr ts) (cons x acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Per-op CPU lowering (thin dispatcher plus named helpers)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns structural last-2-dim transpose source without reading memo (caller checks memo).
   (def- cpu-last2-transpose-cand ((x ten/Tensor) (rank i64)) -> (? ten/Tensor)
@@ -678,9 +670,7 @@
         ((eq op 'tril-mask) (cpu-lower-tril-mask tn attrs ops nr))
         (t (cpu-lower-fallback tn op ins in-refs attrs ops nr fb)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Iterative post-order DAG walk (explicit stack, O(1) native stack)
-  ;; ---------------------------------------------------------------------------
 
   ;; Collects optional lowered refs for a CpuFusion hint's inputs without consuming affine memo.
   (def- cpu-collect-opt-refs ((rem (list (? ten/Tensor))) (acc (list any)) (memo (&map i64 any))) -> (list any)
@@ -896,7 +886,7 @@
              (t
               (values 'done ref nil ops1 nr1 temp-hs)))))
         ((or (eq op 'conv1d-f32) (eq op 'conv2d-f32) (eq op 'conv-transpose2d))
-         (let ((exp (funcall (cdr (car (reverse attrs))) op inputs attrs (ten/tensor-dtype tn))))
+         (let ((exp (ops/expand-conv-with tn inputs)))
            (values 'push (cons 'alias exp) (list exp) ops nr temp-hs)))
         ((or (eq op 'matmul) (eq op 'bmm))
          (cpu-step-visit-matmul inputs ops nr memo temp-hs))
@@ -1009,9 +999,7 @@
                  (line (ew/fmt-copy-strided ref 0 sh-t cs (ten/tensor-numel tn) 0 cs)))
             (cpu-ensure-output-regs (cdr outs) memo (put used nr t) (cons line ops) (fx+ nr 1) (cons nr acc)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Transport-generic run and plan drivers
-  ;; ---------------------------------------------------------------------------
 
   ;; Lowers and runs lazy CPU Tensor DAGs through transport callbacks (daemon RtSession or in-process
   ;; RtFfiSession), freeing donated inputs and temporary uploads exactly as the batch contract requires.

@@ -10,6 +10,7 @@
 (import ml.philox :as philox)
 (import ml.num :as num)
 (import ml.tensor :as ten)
+(import ml.ops :as ops)
 (import ml.autograd :as ag)
 (import ml.optim :as optim)
 (import ml.ckpt :as ckpt)
@@ -23,14 +24,14 @@
 
 ;; Materializes every lazy tensor leaf in a parameter or optimizer tree.
 (def realize-tree (tree)
-  (ag/tree-map ten/ml-eval-pure tree))
+  (ag/tree-map ops/ml-eval-pure tree))
 
 ;; Executes one DLRM step using RowWiseAdagrad for sparse tables and Adam for dense MLPs.
 (def train-step (cfg params sp-opt dn-opt dense-x bags labels triu-idx)
   (let* ((vg (ag/value-and-grad
                (lambda (p) (rec/dlrm-loss cfg p dense-x bags labels nil triu-idx))
                params))
-         (loss-v (car (ten/tensor-to-list (car vg))))
+         (loss-v (car (ops/tensor-to-list (car vg))))
          (grads (cdr vg))
          (sp-upd (rec/rowwise-adagrad-step (get params "sparse") (get grads "sparse")
                                            sp-opt 0.08 0.0 0.0 1e-3))
@@ -95,8 +96,8 @@
                                                                      (put (make-map) "arch" "DLRM"))))
                           (reloaded (rec/unflatten-param-tree (car (unwrap "load" (ckpt/safetensors-load ckpt-path))))))
                      (and (f64< (at res 1) (f64* 0.3 (at res 0)))
-                          (equal (ten/tensor-to-list (get (get final-p "sparse") "cat0"))
-                                 (ten/tensor-to-list (get (get reloaded "sparse") "cat0"))))))))
+                          (equal (ops/tensor-to-list (get (get final-p "sparse") "cat0"))
+                                 (ops/tensor-to-list (get (get reloaded "sparse") "cat0"))))))))
              (_rm (sh/rm-rf tmpdir)))
         (if (and (eq (at run-res 0) 'ok) (at run-res 1))
           (progn (print "TRAIN_DLRM_OK") 0)

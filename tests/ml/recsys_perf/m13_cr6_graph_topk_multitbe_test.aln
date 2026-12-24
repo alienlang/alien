@@ -103,8 +103,8 @@
 (def- upload-ten! ((sess rt/RtSession) (t0 ten/Tensor)) -> ten/Tensor (!io !fs !net !try)
   (let* ((dt (ten/tensor-dtype t0))
          (h (cond
-              ((eq dt 'f32) (up-f32! sess (ten/tensor-to-list t0)))
-              ((eq dt 'i64) (up-i64! sess (ten/tensor-to-list t0)))
+              ((eq dt 'f32) (up-f32! sess (ops/tensor-to-list t0)))
+              ((eq dt 'i64) (up-i64! sess (ops/tensor-to-list t0)))
               (t (error (cat "CR6-W3: unsupported upload dtype " (str dt)))))))
     (ten/tensor-from-rt-handle h dt (ten/tensor-shape t0))))
 
@@ -112,7 +112,7 @@
 (def- ten-f32-vals! ((sess rt/RtSession) (t0 ten/Tensor)) -> (list f64) (!io !fs-ro !net !try)
   (if (ten/tensor-is-rt-p t0)
     (dl-f32! sess (ten/tensor-rt-handle t0))
-    (ten/tensor-to-list (ten/ml-eval-pure t0))))
+    (ops/tensor-to-list (ops/ml-eval-pure t0))))
 
 ;; Queries daemon active handle count via INFO.
 (def- live-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
@@ -441,8 +441,8 @@
          (d-wb (max-abs-diff wb-final (dl-f32! gpu (ten/tensor-rt-handle wb-r)) 0.0))
          (d-aa (max-abs-diff (dl-f32! gpu acca-f) (dl-f32! gpu acca-r) 0.0))
          (d-ab (max-abs-diff (dl-f32! gpu accb-f) (dl-f32! gpu accb-r) 0.0))
-         (move-a (max-abs-diff wa-final (ten/tensor-to-list wa0) 0.0))
-         (move-b (max-abs-diff wb-final (ten/tensor-to-list wb0) 0.0))
+         (move-a (max-abs-diff wa-final (ops/tensor-to-list wa0) 0.0))
+         (move-b (max-abs-diff wb-final (ops/tensor-to-list wb0) 0.0))
          (_cw (and (check (cat "table A weights diff=" (str d-wa)) (f64-le d-wa 1.0e-5))
                    (check (cat "table B weights diff=" (str d-wb)) (f64-le d-wb 1.0e-5))
                    (check (cat "table A acc diff=" (str d-aa)) (f64-le d-aa 1.0e-5))
@@ -496,7 +496,7 @@
          (a (sample-2d 4 3 2))
          (b (sample-2d 4 5 4))
          (c (sample-2d 4 6 6))
-         (ref (ten/tensor-to-list (ten/ml-eval-pure (car (concat-copy-fn (list a b c))))))
+         (ref (ops/tensor-to-list (ops/ml-eval-pure (car (concat-copy-fn (list a b c))))))
          ;; Pure fusion plan inspection: 7 unfused ops -> 2 launches (1 flattened concat + 1 relu)!
          (rc (ok! "cc-capture" (gr/ml-capture "cc_fuse" 1 concat-copy-fn specs nil)))
          (fp-cpu (ok! "cc-fuse-cpu" (fu/fuse-graph rc)))

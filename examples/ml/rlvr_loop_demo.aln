@@ -242,7 +242,7 @@
           (cons (ten/tensor-zeros (list 1) 'f32) acc))
         (let* ((input-ids (append prompt (butlast-ids gen)))
                (target-oh (make-target-one-hot gen vocab))
-               (ref-lp (ten/ml-eval-pure
+               (ref-lp (ops/ml-eval-pure
                          (teacher-forced-log-probs-tensor llama-cfg base-params
                            input-ids target-oh n-toks vocab))))
           (compute-ref-log-probs llama-cfg base-params (cdr results) vocab
@@ -263,7 +263,7 @@
   (if (null ks) acc
     (let* ((k (car ks))
            (gk (ops/t-mul (ten/tensor-scalar-f32 scale) (get g k)))
-           (summed (ten/ml-eval-pure (if (has acc k) (ops/t-add (get acc k) gk) gk))))
+           (summed (ops/ml-eval-pure (if (has acc k) (ops/t-add (get acc k) gk) gk))))
       (accum-grad-keys (cdr ks) (put acc k summed) g scale))))
 
 ;; Microbatched gradient accumulation over all G trajectories with GRPO + Schulman k3 KL.
@@ -295,8 +295,8 @@
                (eff-cur (lora/lora-apply-params base-params adapter-params lora-cfg))
                (lp-cur (teacher-forced-log-probs-tensor llama-cfg eff-cur
                          input-ids target-oh n-toks vocab))
-               (kl-val (car (ten/tensor-to-list
-                              (ten/ml-eval-pure
+               (kl-val (car (ops/tensor-to-list
+                              (ops/ml-eval-pure
                                 (ops/t-mean (schulman-k3-kl-tensor ref-lp lp-cur n-toks) nil nil)))))
                ;; Differentiable GRPO loss: -(A_i * mean(log_p_theta)) + beta * mean(k3_kl)
                (grads-i (ag/grad

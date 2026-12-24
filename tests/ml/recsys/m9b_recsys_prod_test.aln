@@ -203,9 +203,9 @@
          ;; Pure (--caps none) ml-eval-pure check first
          (bag-u (rec/make-csrbag 4 vals-h offs-h nil))
          (bag-w (rec/make-csrbag 4 vals-h offs-h ws-h))
-         (p-sum (ten/tensor-to-list (ten/ml-eval-pure (rec/embedding-bag-csr-fwd tbl-h bag-u 'sum))))
-         (p-mean (ten/tensor-to-list (ten/ml-eval-pure (rec/embedding-bag-csr-fwd tbl-h bag-u 'mean))))
-         (p-w (ten/tensor-to-list (ten/ml-eval-pure (rec/embedding-bag-csr-fwd tbl-h bag-w 'sum))))
+         (p-sum (ops/tensor-to-list (ops/ml-eval-pure (rec/embedding-bag-csr-fwd tbl-h bag-u 'sum))))
+         (p-mean (ops/tensor-to-list (ops/ml-eval-pure (rec/embedding-bag-csr-fwd tbl-h bag-u 'mean))))
+         (p-w (ops/tensor-to-list (ops/ml-eval-pure (rec/embedding-bag-csr-fwd tbl-h bag-w 'sum))))
          ;; Runtime C11 AVX-512F forward + autograd backward check
          (tbl (assert-ok "p2-t" (xrt/ml-upload-tensor! sess tbl-h)))
          (vals (assert-ok "p2-v" (xrt/ml-upload-tensor! sess vals-h)))
@@ -246,8 +246,8 @@
          (rwa-p-upd (rec/rowwise-adagrad-step (put (make-map) "t" tbl-h)
                                               (put (make-map) "t" (ten/tensor-from-f32-list '(10 6) c-sg))
                                               rwa-st0 0.05 0.0 0.0 1e-4))
-         (rwa-w-exp (ten/tensor-to-list (ten/ml-eval-pure (get (car rwa-p-upd) "t"))))
-         (rwa-s-exp (ten/tensor-to-list (ten/ml-eval-pure (get (rec/adagradstate-sums (cdr rwa-p-upd)) "t"))))
+         (rwa-w-exp (ops/tensor-to-list (ops/ml-eval-pure (get (car rwa-p-upd) "t"))))
+         (rwa-s-exp (ops/tensor-to-list (ops/ml-eval-pure (get (rec/adagradstate-sums (cdr rwa-p-upd)) "t"))))
          (_f1 (free-tensors! sess outs))
          (_f2 (free-tensors! sess rwa-res))
          (_f3 (free-tensors! sess (list tbl vals offs ws gout rwa-s-rt))))
@@ -308,8 +308,8 @@
          (uc-got (json-i64-list uc-vec))
          (_fu (assert-ok "p3-uc-fr" (rt/rt-free sess uc-oh)))
          ;; Also verify pure ml-eval-pure matches C11 on argsort & bucketize
-         (p-asa (ten/tensor-to-list (ten/ml-eval-pure (ops/t-argsort as-h 1 nil))))
-         (p-bkl (ten/tensor-to-list (ten/ml-eval-pure (ops/t-bucketize bk-h bd-h nil))))
+         (p-asa (ops/tensor-to-list (ops/ml-eval-pure (ops/t-argsort as-h 1 nil))))
+         (p-bkl (ops/tensor-to-list (ops/ml-eval-pure (ops/t-bucketize bk-h bd-h nil))))
          (_f1 (free-tensors! sess outs))
          (_f2 (free-tensors! sess (list jv jo pg asi bki bdi uci))))
     (assert-allclose "p3-padded" got-pad (json-f64-list (get jg "padded")) 1e-6 1e-6)
@@ -481,14 +481,14 @@
                                (dist/sharded-embedding-bag-fwd! pg (cdr r2) loc-tbls loc-vs loc-os '(2 1) 2 2 'sum)))
                          (got3 (assert-ok "w-dl3" (xrt/ml-to-host-list! sess (car r3))))
                          ;; Unsharded single-rank reference for my local micro-batch slice
-                         (ref-all (ten/ml-eval-pure
+                         (ref-all (ops/ml-eval-pure
                                     (ops/t-concat
                                       (list (ops/t-embedding-bag t0 v0 o0 nil 'sum)
                                             (ops/t-embedding-bag t1 v1 o1 nil 'sum)
                                             (ops/t-embedding-bag t2 v2 o2 nil 'sum))
                                       1)))
-                         (ref-slice (ten/tensor-to-list
-                                      (ten/ml-eval-pure
+                         (ref-slice (ops/tensor-to-list
+                                      (ops/ml-eval-pure
                                         (ten/t-slice ref-all 0 (fx* rank 2) (fx* (fx+ rank 1) 2)))))
                          (_ (assert-allclose "w-sharded-eq" got3 ref-slice 1e-6 1e-6))
                          (_f3 (assert-ok "w-f3" (rt/rt-free sess (ten/tensor-rt-handle (car r3)))))
@@ -583,16 +583,16 @@
                          (b-dx (assert-ok "p6-bdx" (mdata/alndata-read-dense-batch shd "dense_x" 2 5)))
                          (b-ys (assert-ok "p6-bys" (mdata/alndata-read-dense-batch shd "labels" 2 5)))
                          (b-cat (assert-ok "p6-bcat" (mdata/alndata-read-jagged-batch shd "cat0" 2 5)))
-                         (_ (assert-allclose "p6-dx-slice" (ten/tensor-to-list b-dx) '(5.0 6.0 7.0 8.0 9.0 10.0) 0.0 0.0))
-                         (_ (assert-allclose "p6-ys-slice" (ten/tensor-to-list b-ys) '(1.0 0.0 1.0) 0.0 0.0))
-                         (_ (assert-true "p6-j-offs" (equal (ten/tensor-to-list (rec/csrbag-offsets b-cat)) '(0 3 4 6))))
-                         (_ (assert-true "p6-j-vals" (equal (ten/tensor-to-list (rec/csrbag-values b-cat)) '(0 2 3 7 1 5))))
+                         (_ (assert-allclose "p6-dx-slice" (ops/tensor-to-list b-dx) '(5.0 6.0 7.0 8.0 9.0 10.0) 0.0 0.0))
+                         (_ (assert-allclose "p6-ys-slice" (ops/tensor-to-list b-ys) '(1.0 0.0 1.0) 0.0 0.0))
+                         (_ (assert-true "p6-j-offs" (equal (ops/tensor-to-list (rec/csrbag-offsets b-cat)) '(0 3 4 6))))
+                         (_ (assert-true "p6-j-vals" (equal (ops/tensor-to-list (rec/csrbag-values b-cat)) '(0 2 3 7 1 5))))
                          (bw (rec/csrbag-weights b-cat))
                          (empty (assert-ok "p6-empty-bag" (mdata/alndata-read-jagged-batch shd "cat0" 1 2)))
                          (_ (assert-true "empty weighted bag preserves weights"
                               (not (null (rec/csrbag-weights empty)))))
                          (_ (assert-allclose "p6-j-ws"
-                              (if (null bw) (error "expected weights") (ten/tensor-to-list bw))
+                              (if (null bw) (error "expected weights") (ops/tensor-to-list bw))
                               '(1.0 2.0 0.25 1.0 0.5 0.5) 1e-6 1e-6))
                          ;; Standalone inference bundle save, load, compile-fast serving, and tamper detection
                          (bdir (sh/path-join tmpdir "bundle"))

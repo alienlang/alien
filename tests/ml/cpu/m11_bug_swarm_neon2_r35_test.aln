@@ -111,8 +111,8 @@
          (_f1b (rt/rt-free sess (ten/tensor-rt-handle (at outs1 1))))
          (_fr1 (frt/ml-free-compiled! sess cg1))
          (pure1 (funcall f1 (list a-t b-t z-t)))
-         (dx-want (ten/tensor-to-list (ten/ml-eval-pure (at pure1 0))))
-         (le-want (ten/tensor-to-list (ten/ml-eval-pure (at pure1 1))))
+         (dx-want (ops/tensor-to-list (ops/ml-eval-pure (at pure1 0))))
+         (le-want (ops/tensor-to-list (ops/ml-eval-pure (at pure1 1))))
          (_ (assert-close-list "r35-1a-dx" dx-got dx-want 1.0e-5))
          (_ (assert-true "r35-1a-le" (equal le-got le-want)))
          ;; Case 1b: le(z, expand(0.0)) shared by two distinct relu_bwd matmuls (uc(cidx) == 2, non-output).
@@ -141,7 +141,7 @@
          (got2 (assert-ok "r35-1b-dl" (xrt/ml-to-host-list! sess (car outs2))))
          (_f2a (rt/rt-free sess (ten/tensor-rt-handle (car outs2))))
          (_fr2 (frt/ml-free-compiled! sess cg2))
-         (want2 (ten/tensor-to-list (ten/ml-eval-pure (funcall f2 (list a-t b-t c-t d-t z-t))))))
+         (want2 (ops/tensor-to-list (ops/ml-eval-pure (funcall f2 (list a-t b-t c-t d-t z-t))))))
     (assert-close-list "r35-1b-sum" got2 want2 1.0e-5)
     (print "  [OK] R35-1 fuse_rt.aln bwd-hit shared/output le(z, 0.0)")
     t))
@@ -330,7 +330,7 @@
   (if (null losses)
     t
     (let* ((sl (mp/grad-scaler-scale-loss sc (car losses)))
-           (vals (ten/tensor-to-list (ten/ml-eval-pure sl))))
+           (vals (ops/tensor-to-list (ops/ml-eval-pure sl))))
       (assert-true label (num/f64-finite-p (to-f64 (car vals))))
       (assert-scale-loss-ok-all! label sc (cdr losses)))))
 
@@ -347,7 +347,7 @@
   (if (null grads)
     t
     (let* ((ug (mp/grad-scaler-unscale-grads sc (list (car grads))))
-           (vals (ten/tensor-to-list (ten/ml-eval-pure (car ug)))))
+           (vals (ops/tensor-to-list (ops/ml-eval-pure (car ug)))))
       (assert-true label (num/f64-finite-p (to-f64 (car vals))))
       (assert-unscale-ok-all! label sc (cdr grads)))))
 
@@ -386,11 +386,11 @@
          (_ (assert-unscale-ok-all! "r35-5-unscale-inv-ok-lp" sc-inv-ok lp-grads))
          (_ (assert-unscale-err-all! "r35-5-unscale-inv-ovf-lp-err" sc-inv-ovf lp-grads))
          ;; f64 tensors remain supported across the full f64 range (including 1e46 unscale and boundary ties).
-         (ug-f64-tiny (ten/tensor-to-list (ten/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-tiny (list (ten/tensor-from-f64-list '(2) '(1.0 2.0))))))))
-         (ug-f64-huge (ten/tensor-to-list (ten/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-huge (list g-f64))))))
-         (sl-f64-huge (ten/tensor-to-list (ten/ml-eval-pure (mp/grad-scaler-scale-loss sc-huge loss-f64))))
-         (ug-f64-ovf (ten/tensor-to-list (ten/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-max-ovf (list g-f64))))))
-         (ug-f64-iovf (ten/tensor-to-list (ten/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-inv-ovf (list (ten/tensor-from-f64-list '(2) '(1.0 2.0)))))))))
+         (ug-f64-tiny (ops/tensor-to-list (ops/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-tiny (list (ten/tensor-from-f64-list '(2) '(1.0 2.0))))))))
+         (ug-f64-huge (ops/tensor-to-list (ops/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-huge (list g-f64))))))
+         (sl-f64-huge (ops/tensor-to-list (ops/ml-eval-pure (mp/grad-scaler-scale-loss sc-huge loss-f64))))
+         (ug-f64-ovf (ops/tensor-to-list (ops/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-max-ovf (list g-f64))))))
+         (ug-f64-iovf (ops/tensor-to-list (ops/ml-eval-pure (car (mp/grad-scaler-unscale-grads sc-inv-ovf (list (ten/tensor-from-f64-list '(2) '(1.0 2.0)))))))))
     (assert-true "r35-5-f64-tiny-unscale-finite" (num/f64-finite-p (to-f64 (car ug-f64-tiny))))
     (assert-close-list "r35-5-f64-huge-unscale-exact" ug-f64-huge '(1.0e-16 3.0e-8) 1.0e-14)
     (assert-true "r35-5-f64-huge-scale-finite" (num/f64-finite-p (to-f64 (car sl-f64-huge))))

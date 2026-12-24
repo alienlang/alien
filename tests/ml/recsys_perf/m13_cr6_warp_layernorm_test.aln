@@ -646,7 +646,7 @@
 ;; Uploads tensors in order.
 (def- upload-list! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list ten/Tensor) (!io !fs !net !try)
   (if (null xs) nil
-    (cons (ok "upload" (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (car xs)))) (upload-list! sess (cdr xs)))))
+    (cons (ok "upload" (xrt/ml-upload-tensor! sess (ops/ml-eval-pure (car xs)))) (upload-list! sess (cdr xs)))))
 
 ;; Downloads outputs as f64 lists.
 (def- download! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list (list f64)) (!io !fs-ro !net !try)
@@ -754,7 +754,7 @@
 
 ;; Adds the flagship head inputs to an HSTU feed.
 (def- flagship-feed ((b i64)) -> (map str ten/Tensor)
-  (let* ((m (hstu-feed b)) (offs (ten/tensor-to-list (get m "seq.off"))))
+  (let* ((m (hstu-feed b)) (offs (ops/tensor-to-list (get m "seq.off"))))
     (put (put (put (put (put m "seq.last" (ten/tensor-from-i32-list (list b) (last-rows (cdr offs))))
                         "dense" (nn/init-normal-tensor (cons 131 4597) (list b 48) 1.0))
                    "dense.w" (nn/init-normal-tensor (cons 137 4597) '(48) 1.0))

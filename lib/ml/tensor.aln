@@ -28,11 +28,9 @@
           tensor-zeros tensor-ones tensor-full tensor-arange
           t-reshape t-transpose t-permute t-slice t-unsqueeze t-squeeze t-expand t-contiguous
           tensor-to-list
-          ml-eval-pure)
-
+          ml-eval-pure ml-eval-with ml-eval-bufs check-flat-hint where-cmp-op)
   ;; 120-bit deterministic tensor identity pair (lo . hi).
   (type Id120 (pair i64 i64))
-
   ;; Core immutable Tensor descriptor supporting lazy DAGs, pure buffers, and runtime handles.
   (struct Tensor
     (id-lo i64)
@@ -43,87 +41,14 @@
     (offset i64)
     (storage any)
     (node any))
-
-  ;; ---------------------------------------------------------------------------
   ;; Dtype and scalar conversion helpers
-  ;; ---------------------------------------------------------------------------
-
-  ;; Non-acyclic integer converter so pure elementwise loops never inline the 5-way dispatch.
-  (def- to-int ((v any)) -> any
-    (cond
-      ((and (f32-vecp v) (fx< (f32-vec-len v) 0)) (to-int v))
-      ((numberp v) v)
-      ((f64p v) (f64->int (num/f64-trunc v)))
-      ((eq v t) 1)
-      ((null v) 0)
-      (t (error "tensor: cannot convert value to integer"))))
-
-  ;; Wraps an exact integer (fixnum or BigInt) into unsigned 8-bit [0, 255].
-  (def- wrap-u8 ((v any)) -> i64
-    (if (fixnump v)
-      (fxand v 255)
-      (let ((m (mod v 256)))
-        (if (< m 0) (fx+ 0 (+ m 256)) (fx+ 0 m)))))
-
-  ;; Wraps an exact integer (fixnum or BigInt) into signed 32-bit two's complement [-2^31, 2^31 - 1].
-  (def- wrap-i32 ((v any)) -> i64
-    (if (fixnump v)
-      (num/u32-to-i32 (num/i32-to-u32 v))
-      (let* ((m (mod v 4294967296))
-             (u (if (< m 0) (+ m 4294967296) m)))
-        (fx+ 0 (if (>= u 2147483648) (- u 4294967296) u)))))
-
-  ;; Wraps an exact integer (fixnum or BigInt) into signed 64-bit two's complement [-2^63, 2^63 - 1].
-  (def- wrap-i64 ((v any)) -> any
-    (if (and (>= v -9223372036854775808) (<= v 9223372036854775807))
-      v
-      (let* ((m (mod v 18446744073709551616))
-             (u (if (< m 0) (+ m 18446744073709551616) m)))
-        (if (>= u 9223372036854775808) (- u 18446744073709551616) u))))
-
-  ;; Truncates a float toward zero and saturates it into [lo, hi], mapping NaN to 0.
-  ;; Matches the runtime CAST's float-to-integer saturation and PTX cvt.rzi saturation.
-  (def- f64-to-int-sat ((x f64) (lo i64) (hi i64)) -> i64
-    (cond
-      ((num/f64-nan-p x) 0)
-      ((num/f64-le x (f64 lo)) lo)
-      ((num/f64-ge x (f64 hi)) hi)
-      (t (f64->int (num/f64-trunc x)))))
-
-  ;; Saturates to the full signed 64-bit tensor range, using boxed integers outside fixnum range.
-  (def- f64-to-tensor-i64 ((x f64)) -> any
-    (cond
-      ((num/f64-nan-p x) 0)
-      ((num/f64-le x -9223372036854775808.0) -9223372036854775808)
-      ((num/f64-ge x 9223372036854775808.0) 9223372036854775807)
-      (t (f64->int x))))
-
-  ;; Non-acyclic scalar dtype normalization (integer sources wrap mod 2^w; float sources truncate & saturate).
-  (def- normalize-scalar ((dt sym) (v any)) -> any
-    (cond
-      ((and (f32-vecp v) (fx< (f32-vec-len v) 0)) (normalize-scalar dt v))
-      ((eq dt 'f32) (num/f32-round (kern/to-f64 v)))
-      ((eq dt 'f64) (kern/to-f64 v))
-      ((eq dt 'bf16) (bc/bits-to-bf16 (bc/bf16-to-bits (kern/to-f64 v))))
-      ((eq dt 'f16) (bc/bits-to-f16 (bc/f16-to-bits (kern/to-f64 v))))
-      ((eq dt 'i32)
-       (if (f64p v)
-         (f64-to-int-sat v -2147483648 2147483647)
-         (wrap-i32 (to-int v))))
-      ((eq dt 'i64) (if (f64p v) (f64-to-tensor-i64 v) (wrap-i64 (to-int v))))
-      ((eq dt 'u8) (if (f64p v) (f64-to-int-sat v 0 255) (wrap-u8 (to-int v))))
-      ((eq dt 'bool) (if (or (null v) (and (numberp v) (= v 0)) (and (f64p v) (f64= v 0.0))) 0 1))
-      (t (error "tensor: unsupported dtype"))))
-
   ;; Exact bit-accurate IEEE-754 RNE bfloat16 rounding with hardware fast path (zero double-rounding on 0x8000 ties).
-  (def- round-bf16-fast ((x f64)) -> f64
-    (if (not (f64= x x))
+  (def- round-bf16-fast ((x f64)) -> f64 (if (not (f64= x x))
       (f64/ 0.0 0.0)
       (let ((u (f64->f32-bits x)))
         (if (fx= (fxand u 65535) 32768)
           (bc/bits-to-bf16 (bc/bf16-to-bits x))
           (f32-bits->f64 (fxand (fx+ u 32768) 4294901760))))))
-
   ;; Non-acyclic float dtype rounding so kernel loops never inline bf16/f16 codecs.
   (def- round-float-dtype ((dt sym) (v f64)) -> f64
     (cond
@@ -132,60 +57,34 @@
       ((eq dt 'bf16) (round-bf16-fast v))
       ((eq dt 'f16) (bc/bits-to-f16 (bc/f16-to-bits v)))
       (t v)))
-
-  ;; ---------------------------------------------------------------------------
   ;; Tensor predicates and metadata accessors
-  ;; ---------------------------------------------------------------------------
-
   ;; Returns the 120-bit content ID pair (id-lo . id-hi) of a Tensor.
-  (def tensor-id ((t Tensor)) -> Id120
-    (cons (tensor-id-lo t) (tensor-id-hi t)))
-
+  (def tensor-id ((t Tensor)) -> Id120 (cons (tensor-id-lo t) (tensor-id-hi t)))
   ;; Returns the total number of elements in a Tensor.
-  (def tensor-numel ((t Tensor)) -> i64
-    (shf/fast-shape-numel (tensor-shape t)))
-
+  (def tensor-numel ((t Tensor)) -> i64 (shf/fast-shape-numel (tensor-shape t)))
   ;; Returns the rank (number of dimensions) of a Tensor.
-  (def tensor-rank ((t Tensor)) -> i64
-    (length (tensor-shape t)))
-
+  (def tensor-rank ((t Tensor)) -> i64 (length (tensor-shape t)))
   ;; Returns t iff the Tensor has row-major contiguous strides.
-  (def tensor-contiguous-p ((t Tensor)) -> bool
-    (shf/fast-is-contiguous-p (tensor-shape t) (tensor-strides t)))
-
+  (def tensor-contiguous-p ((t Tensor)) -> bool (shf/fast-is-contiguous-p (tensor-shape t) (tensor-strides t)))
   ;; Returns t iff the Tensor is an unrealized symbolic placeholder.
-  (def tensor-is-symbolic-p ((t Tensor)) -> bool
-    (and (null (tensor-storage t))
+  (def tensor-is-symbolic-p ((t Tensor)) -> bool (and (null (tensor-storage t))
          (pairp (tensor-node t))
          (eq (car (tensor-node t)) 'symbolic)))
-
   ;; Returns t iff the Tensor is realized with an in-process pure-buf pvec.
-  (def tensor-is-pure-p ((t Tensor)) -> bool
-    (and (pairp (tensor-storage t))
+  (def tensor-is-pure-p ((t Tensor)) -> bool (and (pairp (tensor-storage t))
          (eq (car (tensor-storage t)) 'pure-buf)))
-
   ;; Returns t iff the Tensor is realized with an alien-ml-rt handle.
-  (def tensor-is-rt-p ((t Tensor)) -> bool
-    (and (pairp (tensor-storage t))
+  (def tensor-is-rt-p ((t Tensor)) -> bool (and (pairp (tensor-storage t))
          (eq (car (tensor-storage t)) 'rt-handle)))
-
   ;; Extracts the integer runtime handle from an rt-handle Tensor or raises an error.
-  (def tensor-rt-handle ((t Tensor)) -> i64
-    (if (tensor-is-rt-p t)
+  (def tensor-rt-handle ((t Tensor)) -> i64 (if (tensor-is-rt-p t)
       (car (cdr (tensor-storage t)))
       (error "tensor-rt-handle: tensor is not backed by rt-handle")))
-
   ;; Extracts the underlying pvec from a pure-buf Tensor.
-  (def- tensor-pure-vec ((t Tensor)) -> any
-    (car (cdr (tensor-storage t))))
-
-  ;; ---------------------------------------------------------------------------
+  (def- tensor-pure-vec ((t Tensor)) -> any (car (cdr (tensor-storage t))))
   ;; Deterministic 120-bit content hashing (zero-allocation unboxed 2-word state)
-  ;; ---------------------------------------------------------------------------
-
   ;; Acyclic raw-u64 single-step 120-bit sponge absorption (eliminates 7 tagged-fixnum shift pairs per step).
-  (def- h120-step-u ((a int) (b int) (x int) (y int)) -> (values int int)
-    (let* ((p0 (u64-xor a x))
+  (def- h120-step-u ((a int) (b int) (x int) (y int)) -> (values int int) (let* ((p0 (u64-xor a x))
            (p1 (u64-and (u64* (u64-xor p0 (u64-shr p0 30)) 484763065) 1152921504606846975))
            (p2 (u64-and (u64* (u64-xor p1 (u64-shr p1 27)) 321982955) 1152921504606846975))
            (a1 (u64-xor p2 (u64-shr p2 31)))
@@ -194,30 +93,21 @@
            (q2 (u64-and (u64* (u64-xor q1 (u64-shr q1 27)) 484763065) 1152921504606846975))
            (b1 (u64-xor q2 (u64-shr q2 31))))
       (values (u64-xor a1 (u64-shr b1 17)) b1)))
-
   ;; Acyclic single-step 120-bit sponge absorption returning unboxed fixnum (values lo hi) with zero allocations.
   (def- h120-step-in ((a i64) (b i64) (x i64) (y i64)) -> (values i64 i64)
     (bind (a1 b1) (h120-step-u a b x y) (values (u64->fx a1) (u64->fx b1))))
-
   ;; Non-acyclic sponge step for cold generic fallback arms (h120-any-mv, rare dtype fallback, non-empty attrs tail).
-  (def- h120-step-cold ((a i64) (b i64) (x i64) (y i64) (tag str)) -> (values i64 i64)
-    (if (fx< (len tag) 0)
+  (def- h120-step-cold ((a i64) (b i64) (x i64) (y i64) (tag str)) -> (values i64 i64) (if (fx< (len tag) 0)
       (h120-step-cold a b x y tag)
       (h120-step-in a b x y)))
-
   ;; Non-acyclic tag absorber for cold generic fallback arms (calls h120-step-cold).
   (def- h120-k-cold ((a i64) (b i64) (k i64)) -> (values i64 i64)
     (h120-step-cold a b k (fxxor (fxshr k 1) 1013904223) ""))
-
   ;; Absorbs a non-negative tag integer k into unboxed (a, b).
-  (def- h120-k-mv ((a i64) (b i64) (k i64)) -> (values i64 i64)
-    (h120-step-in a b k (fxxor (fxshr k 1) 1013904223)))
-
+  (def- h120-k-mv ((a i64) (b i64) (k i64)) -> (values i64 i64) (h120-step-in a b k (fxxor (fxshr k 1) 1013904223)))
   ;; Guards n as i64 (matching num/hash120-mix-int's BigInt error) and absorbs it without allocating.
-  (def- h120-int-mv ((a i64) (b i64) (n i64)) -> (values i64 i64)
-    (let ((v0 (fxand n 1152921504606846975)))
+  (def- h120-int-mv ((a i64) (b i64) (n i64)) -> (values i64 i64) (let ((v0 (fxand n 1152921504606846975)))
       (h120-step-in a b v0 (fxxor (fxshr v0 1) (if (fx< n 0) 2654435769 1013904223)))))
-
   ;; Absorbs bytes i..n of s into raw u64 (a, b), matching num/hash120-mix-str's 7-byte chunk loop.
   (def- h120-str-loop-mv ((a int) (b int) (s str) (i i64) (n i64)) -> (values i64 i64)
     (cond
@@ -232,25 +122,18 @@
       (t
        (bind (a b) (h120-step-u a b (fxor (byte s i) (fxshl (fxand i 268435455) 8)) 1013904223)
          (h120-str-loop-mv a b s (fx+ i 1) n)))))
-
   ;; Same result as num/hash120-mix-str in unboxed (values lo hi) with zero allocations (non-acyclic to avoid caller bloat).
-  (def- h120-str-mv ((a i64) (b i64) (s str) (tag str)) -> (values i64 i64)
-    (if (fx< (len tag) 0)
+  (def- h120-str-mv ((a i64) (b i64) (s str) (tag str)) -> (values i64 i64) (if (fx< (len tag) 0)
       (h120-str-mv a b s tag)
       (let ((n (len s)))
         (bind (a b) (h120-int-mv a b n)
           (h120-str-loop-mv a b s 0 n)))))
-
   ;; Fast exported replacement for (num/hash120-mix-str h s) allocating only the final ID pair.
-  (def h120-mix-str-pair ((h Id120) (s str)) -> Id120
-    (bind (a b) (h120-str-mv (car h) (cdr h) s "")
+  (def h120-mix-str-pair ((h Id120) (s str)) -> Id120 (bind (a b) (h120-str-mv (car h) (cdr h) s "")
       (cons a b)))
-
   ;; Fast exported replacement for (num/hash120-mix-id h id) allocating only the final ID pair.
-  (def h120-mix-id-pair ((h Id120) (lo i64) (hi i64)) -> Id120
-    (bind (a b) (h120-step-in (car h) (cdr h) lo hi)
+  (def h120-mix-id-pair ((h Id120) (lo i64) (hi i64)) -> Id120 (bind (a b) (h120-step-in (car h) (cdr h) lo hi)
       (cons a b)))
-
   ;; Names the dtype symbols every node hashes without allocating a fresh (str v) string.
   (def- sym-name ((v sym)) -> str
     (cond
@@ -263,7 +146,6 @@
       ((eq v 'f16) "f16")
       ((eq v 'u8) "u8")
       (t (str v))))
-
   ;; Non-acyclic 3-byte dtype symbol sponge helper (7, 4, 3, c0, c1, c2, 7) staying in raw u64 across all 7 steps.
   (def- h120-dtype3-7 ((a int) (b int) (c0 i64) (c1 i64) (c2 i64) (tag str)) -> (values i64 i64)
     (if (fx< (len tag) 0)
@@ -276,7 +158,6 @@
                 (bind (a b) (h120-step-u a b c2 1013904223)
                   (bind (a b) (h120-step-u a b 7 1013904220)
                     (values (u64->fx a) (u64->fx b)))))))))))
-
   ;; Non-acyclic 4-byte dtype symbol sponge helper (7, 4, 4, c0..c3, 7) staying in raw u64 across all 8 steps.
   (def- h120-dtype4-7 ((a int) (b int) (c0 i64) (c1 i64) (c2 i64) (c3 i64) (tag str)) -> (values i64 i64)
     (if (fx< (len tag) 0)
@@ -290,7 +171,6 @@
                   (bind (a b) (h120-step-u a b c3 1013904223)
                     (bind (a b) (h120-step-u a b 7 1013904220)
                       (values (u64->fx a) (u64->fx b))))))))))))
-
   ;; Same result as (h120-int (hash-any (h120-int h 7) dt) 7) without string allocation or consing.
   (def- h120-dtype-7-mv ((a i64) (b i64) (dt sym)) -> (values i64 i64)
     (cond
@@ -306,7 +186,6 @@
          (bind (a b) (h120-k-cold a b 4)
            (bind (a b) (h120-str-mv a b (sym-name dt) "")
              (h120-k-cold a b 7)))))))
-
   ;; Mixes a proper (list i64) staying in raw u64 across all elements, returning raw u64 (a, b).
   (def- h120-i64-list-u ((a int) (b int) (xs (list i64))) -> (values int int)
     (if (null xs) (h120-step-u a b 0 1013904223)
@@ -315,28 +194,23 @@
           (bind (a b) (h120-step-u a b 1 1013904223)
             (bind (a b) (h120-step-u a b v0 (fxxor (fxshr v0 1) (if (fx< n 0) 2654435769 1013904223)))
               (h120-i64-list-u a b (cdr xs))))))))
-
   ;; Mixes a proper (list i64) returning unboxed fixnum (values lo hi).
   (def- h120-i64-list-mv ((a int) (b int) (xs (list i64))) -> (values i64 i64)
     (bind (a b) (h120-i64-list-u a b xs) (values (u64->fx a) (u64->fx b))))
-
   ;; Mixes a proper (list i64) followed by pair tag 7, staying in raw u64 across all elements.
   (def- h120-i64-list-7-mv ((a int) (b int) (xs (list i64))) -> (values i64 i64)
     (bind (a b) (h120-i64-list-u a b xs)
       (bind (a b) (h120-step-u a b 7 1013904220) (values (u64->fx a) (u64->fx b)))))
-
   ;; Mixes a proper (list i64) followed by nil terminator 0, staying in raw u64 across all elements.
   (def- h120-i64-list-end0-mv ((a int) (b int) (xs (list i64))) -> (values i64 i64)
     (bind (a b) (h120-i64-list-u a b xs)
       (bind (a b) (h120-step-u a b 0 1013904223) (values (u64->fx a) (u64->fx b)))))
-
   ;; Mixes a proper (list i64) followed by (7 0 0) for empty-attrs op nodes, staying in raw u64 across all steps.
   (def- h120-i64-list-nil-end-mv ((a int) (b int) (xs (list i64))) -> (values i64 i64)
     (bind (a b) (h120-i64-list-u a b xs)
       (bind (a b) (h120-step-u a b 7 1013904220)
         (bind (a b) (h120-step-u a b 0 1013904223)
           (bind (a b) (h120-step-u a b 0 1013904223) (values (u64->fx a) (u64->fx b)))))))
-
   ;; Mixes an arbitrary canonical attribute value into unboxed (a, b) with zero hash consing.
   (def- h120-any-mv ((a i64) (b i64) (v any)) -> (values i64 i64)
     (cond
@@ -365,49 +239,32 @@
          (bind (a b) (h120-any-mv a b (car v))
            (h120-any-mv a b (cdr v)))))
       (t (h120-k-cold a b 8))))
-
   ;; Mixes a list of Tensor IDs into unboxed (a, b) with zero allocations.
-  (def- h120-tensor-list-mv ((a i64) (b i64) (ts (list Tensor))) -> (values i64 i64)
-    (if (null ts)
+  (def- h120-tensor-list-mv ((a i64) (b i64) (ts (list Tensor))) -> (values i64 i64) (if (null ts)
       (values a b)
       (let ((x (car ts)))
         (bind (a b) (h120-step-in a b (tensor-id-lo x) (tensor-id-hi x))
           (h120-tensor-list-mv a b (cdr ts))))))
-
-  ;; ---------------------------------------------------------------------------
   ;; Public fast shape helpers (implemented in ml.shape_fast, kept here for importers of ml.tensor)
-  ;; ---------------------------------------------------------------------------
-
   ;; Row-major contiguous strides of shape (ml.shape_fast).
   (def fast-contiguous-strides ((shape (list i64))) -> (list i64) (shf/fast-contiguous-strides shape))
-
   ;; Total element count of shape (ml.shape_fast).
   (def fast-shape-numel ((shape (list i64))) -> i64 (shf/fast-shape-numel shape))
-
   ;; True iff (shape, strides) is row-major contiguous (ml.shape_fast).
   (def fast-is-contiguous-p ((shape (list i64)) (strides (list i64))) -> bool (shf/fast-is-contiguous-p shape strides))
-
   ;; Same result as sh/shape-valid-p (ml.shape_fast).
   (def fast-shape-valid-p ((shape (list i64))) -> bool (shf/fast-shape-valid-p shape))
-
   ;; Same result as sh/shape-broadcast (ml.shape_fast).
   (def fast-shape-broadcast ((a (list i64)) (b (list i64))) -> (pair sym any) (shf/fast-shape-broadcast a b))
-
   ;; Same result as sh/shape-matmul (ml.shape_fast).
   (def fast-shape-matmul ((a (list i64)) (b (list i64))) -> (pair sym any) (shf/fast-shape-matmul a b))
-
   ;; Same result as sh/shape-expand (ml.shape_fast).
   (def fast-shape-expand ((src-shape (list i64)) (src-strides (list i64)) (target (list i64))) -> (pair sym any)
     (shf/fast-shape-expand src-shape src-strides target))
-
-  ;; ---------------------------------------------------------------------------
   ;; Node content IDs (unboxed hashing with precomputed op-name and arity prefixes)
-  ;; ---------------------------------------------------------------------------
-
   ;; Unboxed state after op-hash-prefix and input count n for the hottest op arities, else computed.
   ;; Each literal is (num/hash120-mix-int (num/hash120-mix-str (num/hash120-mix-str (num/hash120-init) "op") name) n).
-  (def- op-prefix-n-mv ((op sym) (n i64)) -> (values i64 i64)
-    (let ((pre (cond
+  (def- op-prefix-n-mv ((op sym) (n i64)) -> (values i64 i64) (let ((pre (cond
                  ((fx= n 2)
                   (cond
                     ((eq op 'mul) '(294406516719971325 . 780745619343619928))
@@ -465,14 +322,12 @@
         (bind (a b) (h120-str-mv 254461368352339318 276529672599032204 (str op) "")
           (h120-int-mv a b n))
         (values (car pre) (cdr pre)))))
-
   ;; Computes a 120-bit content address from the operation, inputs, and canonical attrs.
   (def hash-op-id ((op-sym sym) (inputs (list Tensor)) (attrs any)) -> Id120
     (bind (a b) (op-prefix-n-mv op-sym (length inputs))
       (bind (a b) (h120-tensor-list-mv a b inputs)
         (bind (a b) (h120-any-mv a b attrs)
           (cons a b)))))
-
   ;; State after hashing a zero-input op's prefix, input count 0, and its leading (7 dtype 7) attr words.
   ;; Each literal is the uncached chain from op-hash-prefix; nil for combinations without one.
   (def- zero-input-prefix ((op sym) (dtype sym)) -> (? Id120)
@@ -496,7 +351,6 @@
          ((eq dtype 'f64) '(1128176491574165517 . 159995674670175447))
          (t nil)))
       (t nil)))
-
   ;; Mixes op prefix, inputs (specialized for arity 0..2) and (7 dtype 7) with zero allocations.
   (def- op-prefix-inputs-dtype-mv ((op sym) (inputs (list Tensor)) (dtype sym)) -> (values i64 i64)
     (cond
@@ -522,7 +376,6 @@
        (bind (a b) (op-prefix-n-mv op (length inputs))
          (bind (a b) (h120-tensor-list-mv a b inputs)
            (h120-dtype-7-mv a b dtype))))))
-
   ;; Non-acyclic op node ID hasher (same ID as hash-op-id op inputs (dtype shape attrs)), zero allocations.
   (def- op-node-id-mv ((op sym) (inputs (list Tensor)) (dtype sym) (shape (list i64)) (attrs any) (tag str)) -> (values i64 i64)
     (if (fx< (len tag) 0)
@@ -533,7 +386,6 @@
           (bind (a b) (h120-i64-list-7-mv a b shape)
             (bind (a b) (h120-any-mv a b attrs)
               (h120-k-cold a b 0)))))))
-
   ;; Same ID as make-view-tensor's (hash-op-id view-op (list src) (list dtype shape strides offset attrs)), unboxed.
   (def- view-node-id-mv ((view-op sym) (src Tensor) (shape (list i64)) (strides (list i64)) (offset i64) (attrs any) (tag str)) -> (values i64 i64)
     (if (fx< (len tag) 0)
@@ -557,7 +409,6 @@
                         (t
                          (bind (a b) (h120-any-mv a b attrs)
                            (h120-k-mv a b 0))))))))))))))
-
   ;; True iff xs is a proper list of fixnums: the attr shape view-node-id-mv's unboxed hashers mix directly.
   ;; Any other attrs (make-view-tensor is exported) take the generic h120-any-mv encoding, as on main.
   (def- fixnum-list-p ((xs any)) -> bool
@@ -565,341 +416,206 @@
       ((null xs) t)
       ((and (pairp xs) (fixnump (car xs))) (fixnum-list-p (cdr xs)))
       (t nil)))
-
   ;; Builds a lazy op Tensor node with contiguous strides and nil storage (no LoRA matmul rewrite).
   (def make-op-tensor-raw ((op-sym sym) (dtype sym) (shape (list i64)) (inputs (list Tensor)) (attrs any)) -> Tensor
     (if (not (shf/fast-shape-valid-p shape))
       (error (cat "make-op-tensor: invalid or overflowing shape for " (str op-sym)))
       (bind (lo hi) (op-node-id-mv op-sym inputs dtype shape attrs "")
         (make-tensor lo hi dtype shape (shf/fast-contiguous-strides shape) 0 nil (list 'op op-sym inputs attrs)))))
-
   ;; Builds a zero-copy view Tensor sharing src storage and recording the view op node.
   (def make-view-tensor ((view-op sym) (src Tensor) (shape (list i64)) (strides (list i64)) (offset i64) (attrs any)) -> Tensor
     (bind (lo hi) (view-node-id-mv view-op src shape strides offset attrs "")
       (make-tensor lo hi (tensor-dtype src) shape strides offset
                    (tensor-storage src) (list 'op view-op (list src) attrs))))
-
-  ;; ---------------------------------------------------------------------------
   ;; Pure constructors
-  ;; ---------------------------------------------------------------------------
-
   ;; Non-acyclic validator for shape and element count on list-based tensor constructors.
   (def- check-list-shape ((fn-name str) (shape (list i64)) (n i64)) -> bool
-    (cond
-      ((fx< (len fn-name) 0) (check-list-shape fn-name shape n))
-      ((not (shf/fast-shape-valid-p shape))
-       (error (cat fn-name ": invalid shape")))
-      ((not (fx= (shf/fast-shape-numel shape) n))
-       (error (cat fn-name ": element count does not match shape")))
-      (t t)))
-
+    (cond ((fx< (len fn-name) 0) (check-list-shape fn-name shape n))
+          ((not (shf/fast-shape-valid-p shape)) (error (cat fn-name ": invalid shape")))
+          ((not (fx= (shf/fast-shape-numel shape) n)) (error (cat fn-name ": element count does not match shape")))
+          (t t)))
   ;; Builds a packed !f32-vec and 120-bit hash and constructs the realized f32 Tensor directly (inline f32 bits, raw u64).
   (def- build-f32-tensor ((shape (list i64)) (xs (list f64)) (i i64) (dst !f32-vec) (a i64) (b i64)) -> Tensor
-    (if (null xs)
-      (make-tensor a b 'f32 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf dst) '(const))
-      (let* ((raw (car xs))
-             (x (if (f64p raw) raw (kern/to-f64 raw)))
+    (if (null xs) (make-tensor a b 'f32 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf dst) '(const))
+      (let* ((raw (car xs)) (x (if (f64p raw) raw (kern/to-f64 raw)))
              (bits (if (f64= x x) (f64->f32-bits x) 2143289344)))
         (bind (a b) (h120-step-in a b bits (fxxor (fxshr bits 1) 1013904223))
           (build-f32-tensor shape (cdr xs) (fx+ i 1) (f32-vec-set dst i x) a b)))))
-
   ;; Non-acyclic f64-vec store helper for cold polymorphic loops (avoids pwf fallback & Wasm32 clone bloat).
   (def- ten-f64v-set ((dst !f64-vec) (i i64) (v f64) (tag str)) -> !f64-vec
     (if (fx< (len tag) 0) (ten-f64v-set dst i v tag) (f64-vec-set dst i v)))
-
   ;; Non-acyclic f32-vec store helper for cold polymorphic loops (avoids pwf fallback & Wasm32 clone bloat).
   (def- ten-f32v-set ((dst !f32-vec) (i i64) (v f64) (tag str)) -> !f32-vec
     (if (fx< (len tag) 0) (ten-f32v-set dst i v tag) (f32-vec-set dst i v)))
-
   ;; Builds a packed !f64-vec and 120-bit hash and constructs the realized f64 Tensor directly (zero _rmv bloat).
   (def- build-f64-tensor ((shape (list i64)) (xs (list f64)) (i i64) (dst !f64-vec) (a i64) (b i64)) -> Tensor
-    (if (null xs)
-      (make-tensor a b 'f64 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf dst) '(const))
-      (let* ((raw (car xs))
-             (v (if (f64p raw) raw (kern/to-f64 raw)))
-             (bits (bc/f64-to-bits v)))
-        (bind (a b) (h120-int-mv a b (car bits))
-          (bind (a b) (h120-int-mv a b (cdr bits))
+    (if (null xs) (make-tensor a b 'f64 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf dst) '(const))
+      (let* ((raw (car xs)) (v (if (f64p raw) raw (kern/to-f64 raw))) (bits (bc/f64-to-bits v)))
+        (bind (a b) (h120-int-mv a b (car bits)) (bind (a b) (h120-int-mv a b (cdr bits))
             (build-f64-tensor shape (cdr xs) (fx+ i 1) (ten-f64v-set dst i v "") a b))))))
-
   ;; Fallback pvec builder for realized f64 Tensors exceeding the 33,554,432-element f64-vec cap.
-  (def- build-f64-pvec-tensor ((shape (list i64)) (xs (list f64)) (pv any) (a i64) (b i64)) -> Tensor
-    (if (null xs)
+  (def- build-f64-pvec-tensor ((shape (list i64)) (xs (list f64)) (pv any) (a i64) (b i64)) -> Tensor (if (null xs)
       (make-tensor a b 'f64 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf pv) '(const))
-      (let* ((raw (car xs))
-             (v (if (f64p raw) raw (kern/to-f64 raw)))
-             (bits (bc/f64-to-bits v)))
-        (bind (a b) (h120-int-mv a b (car bits))
-          (bind (a b) (h120-int-mv a b (cdr bits))
+      (let* ((raw (car xs)) (v (if (f64p raw) raw (kern/to-f64 raw))) (bits (bc/f64-to-bits v)))
+        (bind (a b) (h120-int-mv a b (car bits)) (bind (a b) (h120-int-mv a b (cdr bits))
             (build-f64-pvec-tensor shape (cdr xs) (pvec-push pv v) a b))))))
-
   ;; Builds a pure-buf pvec and unboxed 120-bit hash for i32 elements.
-  (def- build-i32-pvec ((xs (list i64)) (pv any) (a i64) (b i64)) -> (values any i64 i64)
-    (if (null xs)
-      (values pv a b)
-      (let ((v (num/u32-to-i32 (num/i32-to-u32 (car xs)))))
-        (bind (a b) (h120-int-mv a b v)
+  (def- build-i32-pvec ((xs (list i64)) (pv any) (a i64) (b i64)) -> (values any i64 i64) (if (null xs)
+      (values pv a b) (let ((v (num/u32-to-i32 (num/i32-to-u32 (car xs))))) (bind (a b) (h120-int-mv a b v)
           (build-i32-pvec (cdr xs) (pvec-push pv v) a b)))))
-
   ;; Builds a pure-buf pvec and unboxed 120-bit hash for i64 elements. h120-int-mv's i64 parameter keeps the
   ;; runtime's "i64 overflow" error for out-of-range elements (an inline fxand would say "Expected integer").
-  (def- build-i64-pvec ((xs (list i64)) (pv any) (a i64) (b i64)) -> (values any i64 i64)
-    (if (null xs)
-      (values pv a b)
-      (let ((v (car xs)))
-        (bind (a b) (h120-int-mv a b v)
+  (def- build-i64-pvec ((xs (list i64)) (pv any) (a i64) (b i64)) -> (values any i64 i64) (if (null xs)
+      (values pv a b) (let ((v (car xs))) (bind (a b) (h120-int-mv a b v)
           (build-i64-pvec (cdr xs) (pvec-push pv v) a b)))))
-
   ;; Builds a packed !f32-vec (0.0/1.0) and 120-bit hash and constructs the realized bool Tensor directly (8-wide AVX2 where).
   (def- build-bool-tensor ((shape (list i64)) (xs (list bool)) (i i64) (dst !f32-vec) (a i64) (b i64)) -> Tensor
-    (if (null xs)
-      (make-tensor a b 'bool shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf dst) '(const))
-      (let ((c (car xs)))
-        (bind (a b) (h120-int-mv a b (if c 1 0))
+    (if (null xs) (make-tensor a b 'bool shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf dst) '(const))
+      (let ((c (car xs))) (bind (a b) (h120-int-mv a b (if c 1 0))
           (build-bool-tensor shape (cdr xs) (fx+ i 1) (f32-vec-set dst i (if c 1.0 0.0)) a b)))))
-
   ;; Fallback pvec builder for realized bool Tensors exceeding the 33,554,432-element f32-vec cap.
-  (def- build-bool-pvec ((xs (list bool)) (pv any) (a i64) (b i64)) -> (values any i64 i64)
-    (if (null xs)
-      (values pv a b)
-      (let ((v (if (car xs) 1 0)))
-        (bind (a b) (h120-int-mv a b v)
+  (def- build-bool-pvec ((xs (list bool)) (pv any) (a i64) (b i64)) -> (values any i64 i64) (if (null xs)
+      (values pv a b) (let ((v (if (car xs) 1 0))) (bind (a b) (h120-int-mv a b v)
           (build-bool-pvec (cdr xs) (pvec-push pv v) a b)))))
-
   ;; Non-acyclic empty persistent vector constructor so callers never inline 32-slot pvec allocations.
-  (def- empty-pv ((tag str)) -> any
-    (if (fx< (len tag) 0) (empty-pv tag) (pvec-empty)))
-
+  (def- empty-pv ((tag str)) -> any (if (fx< (len tag) 0) (empty-pv tag) (pvec-empty)))
   ;; Creates a realized f32 Tensor from a shape and flat list of f64 values (packed f32-vec).
-  (def tensor-from-f32-list ((shape (list i64)) (vals (list f64))) -> Tensor
-    (let* ((n (length vals))
+  (def tensor-from-f32-list ((shape (list i64)) (vals (list f64))) -> Tensor (let* ((n (length vals))
            (_ (check-list-shape "tensor-from-f32-list" shape n)))
       ;; (932025409582580662 . 502930366438311672) is (num/hash120-mix-str (num/hash120-init) "const-f32").
       (bind (a b) (h120-i64-list-mv 932025409582580662 502930366438311672 shape)
         (build-f32-tensor shape vals 0 (f32-vec-make n 0.0) a b))))
-
   ;; Creates a realized f64 Tensor from a shape and flat list of f64 values (packed f64-vec <= 33.5M, pvec fallback above).
-  (def tensor-from-f64-list ((shape (list i64)) (vals (list f64))) -> Tensor
-    (let* ((n (length vals))
+  (def tensor-from-f64-list ((shape (list i64)) (vals (list f64))) -> Tensor (let* ((n (length vals))
            (_ (check-list-shape "tensor-from-f64-list" shape n)))
       ;; (1114546775999671842 . 936136419322069228) is (num/hash120-mix-str (num/hash120-init) "const-f64").
-      (bind (a b) (h120-i64-list-mv 1114546775999671842 936136419322069228 shape)
-        (if (fx<= n 33554432)
+      (bind (a b) (h120-i64-list-mv 1114546775999671842 936136419322069228 shape) (if (fx<= n 33554432)
           (build-f64-tensor shape vals 0 (f64-vec-make n 0.0) a b)
           (build-f64-pvec-tensor shape vals (empty-pv "") a b)))))
-
   ;; Creates a realized i32 Tensor from a shape and flat list of i64 values.
   (def tensor-from-i32-list ((shape (list i64)) (vals (list i64))) -> Tensor
     (let ((_ (check-list-shape "tensor-from-i32-list" shape (length vals))))
       ;; (391601230265048876 . 208919606728928726) is (num/hash120-mix-str (num/hash120-init) "const-i32").
       (bind (a b) (h120-i64-list-mv 391601230265048876 208919606728928726 shape)
         (bind (pv lo hi) (build-i32-pvec vals (empty-pv "") a b)
-          (make-tensor lo hi 'i32 shape (shf/fast-contiguous-strides shape) 0
-                       (list 'pure-buf pv) '(const))))))
-
+          (make-tensor lo hi 'i32 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf pv) '(const))))))
   ;; Creates a realized i64 Tensor from a shape and flat list of i64 values.
   (def tensor-from-i64-list ((shape (list i64)) (vals (list i64))) -> Tensor
     (let ((_ (check-list-shape "tensor-from-i64-list" shape (length vals))))
       ;; (782793376644462894 . 1110293978991269582) is (num/hash120-mix-str (num/hash120-init) "const-i64").
       (bind (a b) (h120-i64-list-mv 782793376644462894 1110293978991269582 shape)
         (bind (pv lo hi) (build-i64-pvec vals (empty-pv "") a b)
-          (make-tensor lo hi 'i64 shape (shf/fast-contiguous-strides shape) 0
-                       (list 'pure-buf pv) '(const))))))
-
+          (make-tensor lo hi 'i64 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf pv) '(const))))))
   ;; Creates a realized bool Tensor from a shape and flat list of booleans (packed f32-vec 0.0/1.0 <= 33.5M).
-  (def tensor-from-bool-list ((shape (list i64)) (vals (list bool))) -> Tensor
-    (let* ((n (length vals))
+  (def tensor-from-bool-list ((shape (list i64)) (vals (list bool))) -> Tensor (let* ((n (length vals))
            (_ (check-list-shape "tensor-from-bool-list" shape n)))
       ;; (1072340009873062680 . 146337433294183741) is (num/hash120-mix-str (num/hash120-init) "const-bool").
-      (bind (a b) (h120-i64-list-mv 1072340009873062680 146337433294183741 shape)
-        (if (fx<= n 33554432)
+      (bind (a b) (h120-i64-list-mv 1072340009873062680 146337433294183741 shape) (if (fx<= n 33554432)
           (build-bool-tensor shape vals 0 (f32-vec-make n 0.0) a b)
           (bind (pv lo hi) (build-bool-pvec vals (empty-pv "") a b)
-            (make-tensor lo hi 'bool shape (shf/fast-contiguous-strides shape) 0
-                         (list 'pure-buf pv) '(const)))))))
-
+            (make-tensor lo hi 'bool shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf pv) '(const)))))))
   ;; Creates a rank-0 scalar f32 Tensor.
-  (def tensor-scalar-f32 ((v f64)) -> Tensor
-    (tensor-from-f32-list '() (list v)))
-
+  (def tensor-scalar-f32 ((v f64)) -> Tensor (tensor-from-f32-list '() (list v)))
   ;; Creates a rank-0 scalar f64 Tensor.
-  (def tensor-scalar-f64 ((v f64)) -> Tensor
-    (tensor-from-f64-list '() (list v)))
-
+  (def tensor-scalar-f64 ((v f64)) -> Tensor (tensor-from-f64-list '() (list v)))
   ;; Wraps an alien-ml-rt buffer handle into a realized Tensor with O(1) ID.
   (def tensor-from-rt-handle ((handle i64) (dtype sym) (shape (list i64))) -> Tensor
-    (if (not (shf/fast-shape-valid-p shape))
-      (error "tensor-from-rt-handle: invalid shape")
+    (if (not (shf/fast-shape-valid-p shape)) (error "tensor-from-rt-handle: invalid shape")
       ;; The literal is (num/hash120-mix-str (num/hash120-init) "rt"); the rest hashes (list dtype shape).
-      (bind (a b) (h120-int-mv 914465718809866633 278403104415366285 handle)
-        (bind (a b) (h120-dtype-7-mv a b dtype)
+      (bind (a b) (h120-int-mv 914465718809866633 278403104415366285 handle) (bind (a b) (h120-dtype-7-mv a b dtype)
           (bind (lo hi) (h120-i64-list-end0-mv a b shape)
             (make-tensor lo hi dtype shape (shf/fast-contiguous-strides shape) 0
                          (list 'rt-handle handle) '(const)))))))
-
   ;; Creates an unrealized symbolic Tensor placeholder with O(1) ID.
-  (def tensor-symbolic ((name str) (dtype sym) (shape (list i64))) -> Tensor
-    (if (not (shf/fast-shape-valid-p shape))
+  (def tensor-symbolic ((name str) (dtype sym) (shape (list i64))) -> Tensor (if (not (shf/fast-shape-valid-p shape))
       (error "tensor-symbolic: invalid shape")
       ;; The literal is (num/hash120-mix-str (num/hash120-init) "symbolic"); the rest hashes (list dtype shape).
-      (bind (a b) (h120-str-mv 117343406757634495 763403432826250044 name "")
-        (bind (a b) (h120-dtype-7-mv a b dtype)
+      (bind (a b) (h120-str-mv 117343406757634495 763403432826250044 name "") (bind (a b) (h120-dtype-7-mv a b dtype)
           (bind (lo hi) (h120-i64-list-end0-mv a b shape)
-            (make-tensor lo hi dtype shape (shf/fast-contiguous-strides shape) 0
-                         nil (list 'symbolic name)))))))
-
+            (make-tensor lo hi dtype shape (shf/fast-contiguous-strides shape) 0 nil (list 'symbolic name)))))))
   ;; Creates a lazy Tensor filled with zeros of the given shape and dtype.
   (def tensor-zeros ((shape (list i64)) (dtype sym)) -> Tensor
     (tensor-full shape dtype (if (kern/float-dtype-p dtype) 0.0 0)))
-
   ;; Creates a lazy Tensor filled with ones of the given shape and dtype.
   (def tensor-ones ((shape (list i64)) (dtype sym)) -> Tensor
     (tensor-full shape dtype (if (kern/float-dtype-p dtype) 1.0 1)))
-
   ;; Creates a lazy Tensor filled with a constant scalar value.
-  (def tensor-full ((shape (list i64)) (dtype sym) (val any)) -> Tensor
-    (if (not (shf/fast-shape-valid-p shape))
-      (error "tensor-full: invalid shape")
-      (let* ((nv (normalize-scalar dtype val)))
+  (def tensor-full ((shape (list i64)) (dtype sym) (val any)) -> Tensor (if (not (shf/fast-shape-valid-p shape))
+      (error "tensor-full: invalid shape") (let* ((nv (kern/normalize-scalar dtype val)))
         (make-op-tensor-raw 'fill dtype shape '() (list nv)))))
-
   ;; Creates a lazy 1D Tensor containing [0, 1, ..., n-1] of the given dtype.
-  (def tensor-arange ((n i64) (dtype sym)) -> Tensor
-    (if (fx< n 0)
-      (error "tensor-arange: length must be non-negative")
-      (make-op-tensor-raw 'arange dtype (list n) '() (list n))))
-
-  ;; ---------------------------------------------------------------------------
+  (def tensor-arange ((n i64) (dtype sym)) -> Tensor (if (fx< n 0)
+      (error "tensor-arange: length must be non-negative") (make-op-tensor-raw 'arange dtype (list n) '() (list n))))
   ;; Zero-copy views and materialization
-  ;; ---------------------------------------------------------------------------
-
   ;; Unwraps a (cons 'ok val) result from ml.shape or raises an error (non-acyclic to prevent inline bloat).
-  (def- unwrap-shape-res ((fn-name str) (res any)) -> any
-    (cond
-      ((fx< (len fn-name) 0) (unwrap-shape-res fn-name res))
-      ((eq (car res) 'ok) (cdr res))
-      (t (error (cat fn-name (cat ": " (str (cdr res))))))))
-
+  (def- unwrap-shape-res ((fn-name str) (res any)) -> any (cond ((fx< (len fn-name) 0) (unwrap-shape-res fn-name res))
+      ((eq (car res) 'ok) (cdr res)) (t (error (cat fn-name (cat ": " (str (cdr res))))))))
   ;; Reshapes a Tensor, materializing first if non-contiguous.
   (def t-reshape ((t Tensor) (new-shape (list i64))) -> Tensor
     (let* ((sh (tensor-shape t))
            (rp (if (shf/fast-shape-valid-p sh) (shf/fast-reshape-prod new-shape 1) -1))
-           (resolved (if (and (fx>= rp 0) (fx= rp (shf/fast-shape-numel sh)))
-                       new-shape
+           (resolved (if (and (fx>= rp 0) (fx= rp (shf/fast-shape-numel sh))) new-shape
                        (unwrap-shape-res "t-reshape" (sh/shape-reshape sh new-shape))))
            (base (if (tensor-contiguous-p t) t (t-contiguous t))))
       (make-view-tensor 'reshape base resolved (shf/fast-contiguous-strides resolved)
                         (tensor-offset base) (list resolved))))
-
   ;; Swaps two dimensions d0 and d1 of a Tensor as a zero-copy strided view.
-  (def t-transpose ((t Tensor) (d0 i64) (d1 i64)) -> Tensor
-    (let* ((sh (tensor-shape t))
-           (st (tensor-strides t))
-           (rank (length sh))
-           (a0 (norm-axis d0 rank))
-           (a1 (norm-axis d1 rank))
-           (lo (if (fx<= a0 a1) a0 a1))
-           (hi (if (fx<= a0 a1) a1 a0))
-           (fast-ok (and (fx>= rank 2) (fx<= rank 4) (fx= rank (length st))
-                         (fx>= lo 0) (fx< hi rank)))
-           (ns0 (if fast-ok (shf/fast-swap-axes sh rank lo hi) nil))
+  (def t-transpose ((t Tensor) (d0 i64) (d1 i64)) -> Tensor (let* ((sh (tensor-shape t)) (st (tensor-strides t))
+           (rank (length sh)) (a0 (norm-axis d0 rank)) (a1 (norm-axis d1 rank)) (lo (if (fx<= a0 a1) a0 a1))
+           (hi (if (fx<= a0 a1) a1 a0)) (fast-ok (and (fx>= rank 2) (fx<= rank 4) (fx= rank (length st))
+                         (fx>= lo 0) (fx< hi rank))) (ns0 (if fast-ok (shf/fast-swap-axes sh rank lo hi) nil))
            (nst0 (if (null ns0) nil (shf/fast-swap-axes st rank lo hi)))
            (res (if (null nst0) (unwrap-shape-res "t-transpose" (sh/shape-transpose sh st d0 d1)) nil))
-           (ns (if (null res) ns0 (car res)))
-           (nst (if (null res) nst0 (cadr res)))
-           (undo (transpose-inverse-source t d0 d1 ns nst)))
-      (if (null undo)
-        (make-view-tensor 'transpose t ns nst (tensor-offset t) (list d0 d1))
-        undo)))
-
+           (ns (if (null res) ns0 (car res))) (nst (if (null res) nst0 (cadr res)))
+           (undo (transpose-inverse-source t d0 d1 ns nst))) (if (null undo)
+        (make-view-tensor 'transpose t ns nst (tensor-offset t) (list d0 d1)) undo)))
   ;; Normalizes a possibly negative axis against rank.
-  (def- norm-axis ((d i64) (rank i64)) -> i64
-    (if (fx< d 0) (fx+ d rank) d))
-
+  (def- norm-axis ((d i64) (rank i64)) -> i64 (if (fx< d 0) (fx+ d rank) d))
   ;; Returns t iff two i64 lists are elementwise equal.
-  (def- i64-list-eq-p ((a (list i64)) (b (list i64))) -> bool
-    (cond
-      ((eq a b) t)
-      ((or (null a) (null b)) nil)
-      ((fx= (car a) (car b)) (i64-list-eq-p (cdr a) (cdr b)))
-      (t nil)))
-
+  (def- i64-list-eq-p ((a (list i64)) (b (list i64))) -> bool (cond ((eq a b) t) ((or (null a) (null b)) nil)
+      ((fx= (car a) (car b)) (i64-list-eq-p (cdr a) (cdr b))) (t nil)))
   ;; Returns src when t is transpose(src) over the same axis pair, so transposing it back yields
   ;; src itself (same shape, strides, offset and storage) instead of a double-transpose view
   ;; that lowering would materialize; nil otherwise.
   (def- transpose-inverse-source ((t Tensor) (d0 i64) (d1 i64) (ns (list i64)) (nst (list i64))) -> (? Tensor)
-    (let ((node (tensor-node t)))
-      (if (and (pairp node) (eq (car node) 'op) (eq (cadr node) 'transpose))
-        (let* ((src (car (at node 2)))
-               (attrs (at node 3))
-               (rank (length ns))
-               (a0 (norm-axis d0 rank))
-               (a1 (norm-axis d1 rank))
-               (e0 (norm-axis (car attrs) rank))
-               (e1 (norm-axis (cadr attrs) rank)))
+    (let ((node (tensor-node t))) (if (and (pairp node) (eq (car node) 'op) (eq (cadr node) 'transpose))
+        (let* ((src (car (at node 2))) (attrs (at node 3)) (rank (length ns)) (a0 (norm-axis d0 rank))
+               (a1 (norm-axis d1 rank)) (e0 (norm-axis (car attrs) rank)) (e1 (norm-axis (cadr attrs) rank)))
           (if (and (or (and (fx= a0 e0) (fx= a1 e1)) (and (fx= a0 e1) (fx= a1 e0)))
-                   (eq (tensor-storage t) (tensor-storage src))
-                   (fx= (tensor-offset t) (tensor-offset src))
-                   (i64-list-eq-p ns (tensor-shape src))
-                   (i64-list-eq-p nst (tensor-strides src)))
-            src
-            nil))
-        nil)))
-
+                   (eq (tensor-storage t) (tensor-storage src)) (fx= (tensor-offset t) (tensor-offset src))
+                   (i64-list-eq-p ns (tensor-shape src)) (i64-list-eq-p nst (tensor-strides src))) src nil)) nil)))
   ;; Permutes the dimensions of a Tensor according to order as a zero-copy view.
   (def t-permute ((t Tensor) (order (list i64))) -> Tensor
     (let* ((res (unwrap-shape-res "t-permute" (sh/shape-permute (tensor-shape t) (tensor-strides t) order)))
-           (ns (car res))
-           (nst (car (cdr res))))
-      (make-view-tensor 'permute t ns nst (tensor-offset t) (list order))))
-
+           (ns (car res)) (nst (car (cdr res)))) (make-view-tensor 'permute t ns nst (tensor-offset t) (list order))))
   ;; Replaces element at idx in a list of i64 with val.
-  (def- set-nth-i64 ((xs (list i64)) (idx i64) (val i64)) -> (list i64)
-    (if (fx= idx 0)
-      (cons val (cdr xs))
+  (def- set-nth-i64 ((xs (list i64)) (idx i64) (val i64)) -> (list i64) (if (fx= idx 0) (cons val (cdr xs))
       (cons (car xs) (set-nth-i64 (cdr xs) (fx- idx 1) val))))
-
   ;; Slices a Tensor along axis from start to end as a zero-copy strided view.
-  (def t-slice ((t Tensor) (axis i64) (start i64) (end i64)) -> Tensor
-    (let* ((sh (tensor-shape t))
-           (st (tensor-strides t))
-           (off (tensor-offset t))
-           (rank (length sh))
-           (ax (norm-axis axis rank))
-           (fast-noff
-             (if (and (fx= rank (length st)) (fx>= ax 0) (fx< ax rank)
-                      (fx>= off 0) (fx>= start 0) (fx>= end start))
-               (let ((dim (list-nth-i64 sh ax))
-                     (stride (list-nth-i64 st ax)))
+  (def t-slice ((t Tensor) (axis i64) (start i64) (end i64)) -> Tensor (let* ((sh (tensor-shape t))
+           (st (tensor-strides t)) (off (tensor-offset t)) (rank (length sh)) (ax (norm-axis axis rank)) (fast-noff
+             (if (and (fx= rank (length st)) (fx>= ax 0) (fx< ax rank) (fx>= off 0) (fx>= start 0) (fx>= end start))
+               (let ((dim (list-nth-i64 sh ax)) (stride (list-nth-i64 st ax)))
                  (if (and (fx>= dim 0) (fx<= end dim) (fx>= stride 0)
                           (fx< off 1073741824) (fx< start 1073741824) (fx< stride 1073741824))
-                   (let ((noff (fx+ off (fx* start stride))))
-                     (if (fx<= noff 1152921504606846975) noff -1))
-                   -1))
-               -1)))
+                   (let ((noff (fx+ off (fx* start stride)))) (if (fx<= noff 1152921504606846975) noff -1)) -1)) -1)))
       (if (fx>= fast-noff 0)
         (make-view-tensor 'slice t (set-nth-i64 sh ax (fx- end start)) st fast-noff (list axis start end))
         (let ((res (unwrap-shape-res "t-slice" (sh/shape-slice sh st off axis start end))))
           (make-view-tensor 'slice t (car res) (cadr res) (car (cddr res)) (list axis start end))))))
-
   ;; Inserts an element at index idx in a list of i64.
-  (def- list-insert-at ((xs (list i64)) (idx i64) (val i64)) -> (list i64)
-    (if (fx= idx 0)
-      (cons val xs)
+  (def- list-insert-at ((xs (list i64)) (idx i64) (val i64)) -> (list i64) (if (fx= idx 0) (cons val xs)
       (cons (car xs) (list-insert-at (cdr xs) (fx- idx 1) val))))
-
   ;; Removes the element at index idx in a list of i64.
   (def- list-remove-at ((xs (list i64)) (idx i64)) -> (list i64)
     (if (fx= idx 0)
       (cdr xs)
       (cons (car xs) (list-remove-at (cdr xs) (fx- idx 1)))))
-
   ;; Returns the element at index idx in a list of i64.
   (def- list-nth-i64 ((xs (list i64)) (idx i64)) -> i64
     (if (fx= idx 0)
       (car xs)
       (list-nth-i64 (cdr xs) (fx- idx 1))))
-
   ;; Inserts a size-1 dimension at axis (supports negative indexing) as a zero-copy view.
   (def t-unsqueeze ((t Tensor) (axis i64)) -> Tensor
     (let* ((r (tensor-rank t))
@@ -909,7 +625,6 @@
         (let* ((ns (list-insert-at (tensor-shape t) ax 1))
                (nst (list-insert-at (tensor-strides t) ax 0)))
           (make-view-tensor 'reshape t ns nst (tensor-offset t) (list ns))))))
-
   ;; Removes a size-1 dimension at axis (supports negative indexing) as a zero-copy view.
   (def t-squeeze ((x Tensor) (axis i64)) -> Tensor
     (let* ((r (tensor-rank x))
@@ -923,24 +638,16 @@
           (let* ((ns (list-remove-at (tensor-shape x) ax))
                  (nst (list-remove-at (tensor-strides x) ax)))
             (make-view-tensor 'reshape x ns nst (tensor-offset x) (list ns)))))))
-
   ;; Broadcasts a Tensor to target-shape using zero-stride views.
   (def t-expand ((t Tensor) (target-shape (list i64))) -> Tensor
     (let* ((res (unwrap-shape-res "t-expand" (shf/fast-shape-expand (tensor-shape t) (tensor-strides t) target-shape)))
-           (ns (car res))
-           (nst (car (cdr res))))
+           (ns (car res)) (nst (car (cdr res))))
       (make-view-tensor 'expand t ns nst (tensor-offset t) (list target-shape))))
-
   ;; Returns a contiguous Tensor with offset 0, materializing lazily if needed.
   (def t-contiguous ((t Tensor)) -> Tensor
-    (if (and (tensor-contiguous-p t) (fx= (tensor-offset t) 0))
-      t
+    (if (and (tensor-contiguous-p t) (fx= (tensor-offset t) 0)) t
       (make-op-tensor-raw 'contiguous (tensor-dtype t) (tensor-shape t) (list t) '())))
-
-  ;; ---------------------------------------------------------------------------
   ;; Public op constructor and LoRA low-rank matmul rewrite
-  ;; ---------------------------------------------------------------------------
-
   ;; Builds a lazy op Tensor with contiguous strides and nil storage. A matmul whose
   ;; right operand is a LoRA effective weight (see make-lora-eff-tensor) is built in its
   ;; low-rank activation form instead, so the full LoRA delta is never materialized.
@@ -949,7 +656,6 @@
       (if (null lowrank)
         (make-op-tensor-raw op-sym dtype shape inputs attrs)
         lowrank)))
-
   ;; Builds a lazy effective weight with validated metadata for both evaluation paths.
   ;; The caller supplies delta = s * (a @ b); the attrs let consuming matmuls use the low-rank form.
   (def make-lora-eff-tensor ((w Tensor) (delta Tensor) (a Tensor) (b Tensor) (s Tensor)) -> Tensor
@@ -969,7 +675,6 @@
              (not (eq dt (tensor-dtype b))) (not (eq dt (tensor-dtype s))))
          (error "lora: effective weight dtype mismatch"))
         (t (make-op-tensor-raw 'add dt ws (list w delta) (list 'lora-eff a b s))))))
-
   ;; Returns the (lora-eff a b s) attrs of an unrealized rank-2 LoRA effective weight, else nil.
   (def- lora-eff-attrs ((e Tensor)) -> any
     (let ((node (tensor-node e)))
@@ -981,13 +686,11 @@
         (let ((attrs (car (cdr (cdr (cdr node))))))
           (if (and (pairp attrs) (eq (car attrs) 'lora-eff)) attrs nil))
         nil)))
-
   ;; Builds the matmul node x @ y with its broadcast output shape.
   (def- lowrank-matmul-node ((x Tensor) (y Tensor)) -> Tensor
     (let ((info (unwrap-shape-res "lora low-rank matmul"
                   (shf/fast-shape-matmul (tensor-shape x) (tensor-shape y)))))
       (make-op-tensor 'matmul (tensor-dtype x) (car info) (list x y) '())))
-
   ;; Builds x @ e (or x @ e^T when transposed) for e = w + s*(a @ b) as
   ;; x@w + ((x@a)*s)@b (or x@w^T + ((x@b^T)*s)@a^T): the (.., r) activation is scaled,
   ;; so a forward or backward pass costs O(r * (d0 + d1)) per row instead of O(d0 * d1 * r).
@@ -1005,7 +708,6 @@
            (z-scaled (make-op-tensor-raw 'mul dtype z-shape (list z (t-expand s z-shape)) '()))
            (update (lowrank-matmul-node z-scaled out-proj)))
       (make-op-tensor-raw 'add dtype shape (list base update) '())))
-
   ;; Returns the low-rank expansion of matmul inputs (x e) or (x e^T) when e is a LoRA
   ;; effective weight (e^T as a 2D transpose view), else nil.
   (def- lora-lowrank-matmul ((dtype sym) (shape (list i64)) (inputs (list Tensor))) -> (? Tensor)
@@ -1033,11 +735,7 @@
                           nil))
                       nil))
                   nil))))))))
-
-  ;; ---------------------------------------------------------------------------
   ;; Pure strided indexing and materialization helpers
-  ;; ---------------------------------------------------------------------------
-
   ;; Computes flat buffer offset from a row-major linear index, shape, strides, and base offset.
   (def- linear-to-offset-loop ((rem i64) (sh-rev (list i64)) (st-rev (list i64)) (acc i64)) -> i64
     (if (null sh-rev)
@@ -1047,19 +745,16 @@
              (coord (fxmod rem d))
              (next-rem (fx/ rem d)))
         (linear-to-offset-loop next-rem (cdr sh-rev) (cdr st-rev) (fx+ acc (fx* coord s))))))
-
   ;; Reads the element at row-major linear index idx from a realized pure Tensor.
   (def- read-at-linear ((t Tensor) (sh-rev (list i64)) (st-rev (list i64)) (idx i64)) -> any
     (let* ((off (linear-to-offset-loop idx sh-rev st-rev (tensor-offset t))))
       (kern/pure-buf-ref (tensor-pure-vec t) off)))
-
   ;; Materializes a realized pure Tensor into a flat contiguous pvec.
   (def- materialize-pure-loop ((t Tensor) (sh-rev (list i64)) (st-rev (list i64)) (i i64) (n i64) (pv any)) -> any
     (if (fx>= i n)
       pv
       (materialize-pure-loop t sh-rev st-rev (fx+ i 1) n
                              (pvec-push pv (read-at-linear t sh-rev st-rev i)))))
-
   ;; Non-acyclic contiguous pure-buf extraction so eval-node-* helpers never inline it (O(1) when contiguous at offset 0).
   (def- ensure-pure-contiguous-vec ((t Tensor)) -> any
     (let* ((pv (tensor-pure-vec t))
@@ -1073,13 +768,11 @@
         (t
          (materialize-pure-loop t (reverse (tensor-shape t)) (reverse (tensor-strides t))
                                 0 n (empty-pv ""))))))
-
   ;; Wraps a newly computed contiguous pure-buf into a realized Tensor matching template t.
   (def- realize-with-pvec ((t Tensor) (pv any)) -> Tensor
     (make-tensor (tensor-id-lo t) (tensor-id-hi t) (tensor-dtype t) (tensor-shape t)
                  (sh/shape-contiguous-strides (tensor-shape t)) 0
                  (list 'pure-buf pv) (tensor-node t)))
-
   ;; Extracts a realized pure-buf (f32-vec, f64-vec, or pvec) into a flat Alien list in row-major order.
   (def- extract-to-list-loop ((pv any) (dt sym) (i i64) (acc (list any))) -> (list any)
     (if (fx< i 0)
@@ -1093,28 +786,22 @@
                    (t t))
                  raw)))
         (extract-to-list-loop pv dt (fx- i 1) (cons val acc)))))
-
   ;; Evaluates a Tensor purely if lazy and returns its elements as a flat row-major list.
   (def tensor-to-list ((t Tensor)) -> (list any)
     (let* ((real (if (tensor-is-pure-p t) t (ml-eval-pure t)))
            (pv (ensure-pure-contiguous-vec real)))
       (extract-to-list-loop pv (tensor-dtype real) (fx- (kern/pure-buf-len pv) 1) nil)))
-
-  ;; ---------------------------------------------------------------------------
   ;; Pure op kernels for ml-eval-pure
-  ;; ---------------------------------------------------------------------------
-
   ;; Builds a pvec containing [0, 1, ..., n-1] normalized to dtype (u8 wraps, bool is 0/1).
   (def- arange-pvec-loop ((i i64) (n i64) (dt sym) (pv any)) -> any
     (if (fx>= i n)
       pv
-      (let* ((v (if (kern/float-dtype-p dt) (round-float-dtype dt (f64 i)) (normalize-scalar dt i))))
+      (let* ((v (if (kern/float-dtype-p dt) (round-float-dtype dt (f64 i)) (kern/normalize-scalar dt i))))
         (arange-pvec-loop (fx+ i 1) n dt (pvec-push pv v)))))
-
   ;; Applies a unary op to a single scalar element.
   (def- apply-unary-elem ((op sym) (dt sym) (v any)) -> any
     (cond
-      ((eq op 'cast) (normalize-scalar dt v))
+      ((eq op 'cast) (kern/normalize-scalar dt v))
       ((kern/float-dtype-p dt)
        (let* ((x (kern/to-f64 v))
               (r
@@ -1139,20 +826,18 @@
                   (t (error "ml-eval-pure: unsupported float unary op")))))
          (round-float-dtype dt r)))
       (t
-       (let* ((x (to-int v)))
+       (let* ((x (kern/to-int v)))
          (cond
-           ((eq op 'neg) (normalize-scalar dt (- 0 x)))
-           ((eq op 'abs) (normalize-scalar dt (if (< x 0) (- 0 x) x)))
+           ((eq op 'neg) (kern/normalize-scalar dt (- 0 x)))
+           ((eq op 'abs) (kern/normalize-scalar dt (if (< x 0) (- 0 x) x)))
            ((eq op 'relu) (if (> x 0) x 0))
            (t (error "ml-eval-pure: unsupported int unary op")))))))
-
   ;; Evaluates a unary op elementwise across a contiguous pure-buf into a pvec.
   (def- eval-unary-loop ((op sym) (dt sym) (src-pv any) (i i64) (n i64) (dst any)) -> any
     (if (fx>= i n)
       dst
       (eval-unary-loop op dt src-pv (fx+ i 1) n
                        (pvec-push dst (apply-unary-elem op dt (kern/pure-buf-ref src-pv i))))))
-
   ;; Applies a binary op to two scalar elements.
   (def- apply-binary-elem ((op sym) (in-dt sym) (out-dt sym) (va any) (vb any)) -> any
     (if (kern/float-dtype-p in-dt)
@@ -1176,8 +861,8 @@
                (max (num/f64-max-nan a b))
                (min (num/f64-min-nan a b))
                (else (error "ml-eval-pure: unsupported float binary op")))))))
-      (let* ((a (to-int va))
-             (b (to-int vb)))
+      (let* ((a (kern/to-int va))
+             (b (kern/to-int vb)))
         (case op
           (max (if (>= a b) a b))
           (min (if (<= a b) a b))
@@ -1188,74 +873,87 @@
           (gt (if (> a b) 1 0))
           (ge (if (>= a b) 1 0))
           (else
-           (normalize-scalar out-dt
+           (kern/normalize-scalar out-dt
              (case op
                (add (+ a b))
                (sub (- a b))
                (mul (* a b))
                (div (if (= b 0) (error "ml-eval-pure: integer division by zero") (/ a b)))
                (else (error "ml-eval-pure: unsupported int binary op")))))))))
-
   ;; Detects a scalar broadcast without allocating the repeated values.
   (def- all-zero-strides-p ((strides (list i64))) -> bool
     (or (null strides) (and (fx= (car strides) 0) (all-zero-strides-p (cdr strides)))))
-
   ;; Returns (values storage step) for a scalar broadcast or dense operand with base offset zero.
   (def- binary-operand ((x Tensor) (n i64)) -> (values any i64)
     (if (and (fx> n 0) (fx= (tensor-offset x) 0) (all-zero-strides-p (tensor-strides x)))
       (values (tensor-pure-vec x) 0)
       (values (ensure-pure-contiguous-vec x) 1)))
-
   ;; Vectorized flat f32-vec binary ops (16-wide AVX-512 / 8-wide AVX2; exact binary32 single-rounding parity).
   (def- bin-f32-vv-add ((a f32-vec) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (bin-f32-vv-add a b (fx+ i 1) n (f32-vec-set dst i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))))))
+  ;; Subtract corresponding packed inputs before rounding to f32.
   (def- bin-f32-vv-sub ((a f32-vec) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (bin-f32-vv-sub a b (fx+ i 1) n (f32-vec-set dst i (f64- (f32-vec-ref a i) (f32-vec-ref b i))))))
+  ;; Multiply packed inputs without an intermediate vector.
   (def- bin-f32-vv-mul ((a f32-vec) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (bin-f32-vv-mul a b (fx+ i 1) n (f32-vec-set dst i (f64* (f32-vec-ref a i) (f32-vec-ref b i))))))
+  ;; Divide in operand order and narrow once on store.
   (def- bin-f32-vv-div ((a f32-vec) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (bin-f32-vv-div a b (fx+ i 1) n (f32-vec-set dst i (f64/ (f32-vec-ref a i) (f32-vec-ref b i))))))
+  ;; Broadcast the addend without allocating a repeated vector.
   (def- bin-f32-vs-add ((a f32-vec) (s f64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (bin-f32-vs-add a s (fx+ i 1) n (f32-vec-set dst i (f64+ (f32-vec-ref a i) s)))))
+  ;; Subtract a broadcast scalar from each packed input.
   (def- bin-f32-vs-sub ((a f32-vec) (s f64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (bin-f32-vs-sub a s (fx+ i 1) n (f32-vec-set dst i (f64- (f32-vec-ref a i) s)))))
+  ;; Preserve scalar-left subtraction, including signed zeros.
   (def- bin-f32-sv-sub ((s f64) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (bin-f32-sv-sub s b (fx+ i 1) n (f32-vec-set dst i (f64- s (f32-vec-ref b i))))))
+  ;; Scale packed inputs, narrowing only on store.
   (def- bin-f32-vs-mul ((a f32-vec) (s f64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (bin-f32-vs-mul a s (fx+ i 1) n (f32-vec-set dst i (f64* (f32-vec-ref a i) s)))))
+  ;; Divide by the scalar directly rather than a rounded reciprocal.
   (def- bin-f32-vs-div ((a f32-vec) (s f64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (bin-f32-vs-div a s (fx+ i 1) n (f32-vec-set dst i (f64/ (f32-vec-ref a i) s)))))
+  ;; Broadcast only the numerator for scalar-left division.
   (def- bin-f32-sv-div ((s f64) (b f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (bin-f32-sv-div s b (fx+ i 1) n (f32-vec-set dst i (f64/ s (f32-vec-ref b i))))))
-
   ;; Vectorized flat f64-vec binary ops (8-wide AVX-512 / 4-wide AVX2).
   (def- bin-f64-vv-add ((a f64-vec) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (bin-f64-vv-add a b (fx+ i 1) n (f64-vec-set dst i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))))))
+  ;; Subtract corresponding packed f64 lanes.
   (def- bin-f64-vv-sub ((a f64-vec) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (bin-f64-vv-sub a b (fx+ i 1) n (f64-vec-set dst i (f64- (f64-vec-ref a i) (f64-vec-ref b i))))))
+  ;; Multiply matching lanes directly into the destination.
   (def- bin-f64-vv-mul ((a f64-vec) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (bin-f64-vv-mul a b (fx+ i 1) n (f64-vec-set dst i (f64* (f64-vec-ref a i) (f64-vec-ref b i))))))
+  ;; Divide corresponding f64 lanes in operand order.
   (def- bin-f64-vv-div ((a f64-vec) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (bin-f64-vv-div a b (fx+ i 1) n (f64-vec-set dst i (f64/ (f64-vec-ref a i) (f64-vec-ref b i))))))
+  ;; Add one scalar across the packed input.
   (def- bin-f64-vs-add ((a f64-vec) (s f64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (bin-f64-vs-add a s (fx+ i 1) n (f64-vec-set dst i (f64+ (f64-vec-ref a i) s)))))
+  ;; Broadcast the subtrahend without expanding it.
   (def- bin-f64-vs-sub ((a f64-vec) (s f64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (bin-f64-vs-sub a s (fx+ i 1) n (f64-vec-set dst i (f64- (f64-vec-ref a i) s)))))
+  ;; Keep the broadcast scalar on the left of each difference.
   (def- bin-f64-sv-sub ((s f64) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (bin-f64-sv-sub s b (fx+ i 1) n (f64-vec-set dst i (f64- s (f64-vec-ref b i))))))
+  ;; Apply one scale factor to all packed lanes.
   (def- bin-f64-vs-mul ((a f64-vec) (s f64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (bin-f64-vs-mul a s (fx+ i 1) n (f64-vec-set dst i (f64* (f64-vec-ref a i) s)))))
+  ;; Preserve IEEE division by the original scalar, including zero.
   (def- bin-f64-vs-div ((a f64-vec) (s f64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (bin-f64-vs-div a s (fx+ i 1) n (f64-vec-set dst i (f64/ (f64-vec-ref a i) s)))))
+  ;; Divide a shared numerator by each packed denominator.
   (def- bin-f64-sv-div ((s f64) (b f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (bin-f64-sv-div s b (fx+ i 1) n (f64-vec-set dst i (f64/ s (f64-vec-ref b i))))))
-
   ;; Vectorized flat f32-vec / f64-vec sqrt (16-wide / 8-wide AVX-512 vsqrtps/vsqrtpd, 0 ULP diff).
   (def- un-f32-sqrt ((a f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (un-f32-sqrt a (fx+ i 1) n (f32-vec-set dst i (f64sqrt (f32-vec-ref a i))))))
+  ;; Take packed square roots without reducing precision.
   (def- un-f64-sqrt ((a f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (un-f64-sqrt a (fx+ i 1) n (f64-vec-set dst i (f64sqrt (f64-vec-ref a i))))))
-
   ;; Dispatches fast SIMD binary add/sub/mul/div over flat f32-vec operands (returns nil when fallback needed).
   (def- try-binary-f32 ((op sym) (apv f32-vec) (bpv f32-vec) (ast i64) (bst i64) (n i64)) -> any
     (cond
@@ -1283,7 +981,6 @@
            (div (bin-f32-sv-div s bpv 0 n (f32-vec-make n 0.0)))
            (else nil))))
       (t nil)))
-
   ;; Dispatches fast SIMD binary add/sub/mul/div over flat f64-vec operands (returns nil when fallback needed).
   (def- try-binary-f64 ((op sym) (apv f64-vec) (bpv f64-vec) (ast i64) (bst i64) (n i64)) -> any
     (cond
@@ -1311,7 +1008,6 @@
            (div (bin-f64-sv-div s bpv 0 n (f64-vec-make n 0.0)))
            (else nil))))
       (t nil)))
-
   ;; Evaluates a binary op elementwise into a pvec, keeping scalar broadcasts as stride-zero reads.
   (def- eval-binary-loop ((op sym) (in-dt sym) (out-dt sym) (apv any) (bpv any)
                           (ai i64) (bi i64) (ast i64) (bst i64) (left i64) (dst any)) -> any
@@ -1322,25 +1018,21 @@
              (v (apply-binary-elem op in-dt out-dt a b)))
         (eval-binary-loop op in-dt out-dt apv bpv (fx+ ai ast) (fx+ bi bst) ast bst (fx- left 1)
                           (pvec-push dst v)))))
-
   ;; Evaluates a ternary where op elementwise across three contiguous pure-bufs.
   (def- eval-where-loop ((cpv any) (xpv any) (ypv any) (i i64) (n i64) (dst any)) -> any
     (if (fx>= i n)
       dst
       (let* ((c (kern/pure-buf-ref cpv i))
-             (v (if (not (= (to-int c) 0)) (kern/pure-buf-ref xpv i) (kern/pure-buf-ref ypv i))))
+             (v (if (not (= (kern/to-int c) 0)) (kern/pure-buf-ref xpv i) (kern/pure-buf-ref ypv i))))
         (eval-where-loop cpv xpv ypv (fx+ i 1) n (pvec-push dst v)))))
-
   ;; Drops the first k elements of a list of i64.
   (def- list-drop-i64 ((xs (list i64)) (k i64)) -> (list i64)
     (if (or (fx<= k 0) (null xs))
       xs
       (list-drop-i64 (cdr xs) (fx- k 1))))
-
   ;; Copies pv[i..n) into a pre-allocated affine !f64-vec (handles legacy pvec inputs without cons list allocation).
   (def- pack-matmul-fill ((pv any) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (pack-matmul-fill pv (fx+ i 1) n (ten-f64v-set dst i (pvec-ref pv i) ""))))
-
   ;; Copies a flat f32-vec operand into a pre-allocated affine !f64-vec (4x unrolled ascending BCE loop).
   (def- pack-matmul-f32 ((v f32-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (cond
@@ -1352,7 +1044,6 @@
          (pack-matmul-f32 v (fx+ i 4) n d4)))
       ((fx< i n) (pack-matmul-f32 v (fx+ i 1) n (f64-vec-set dst i (f32-vec-ref v i))))
       (t dst)))
-
   ;; Non-acyclic packer converting a contiguous pure buffer (f64-vec, f32-vec, or pvec) into a flat f64-vec once per operand.
   (def- pack-matmul-input ((pv any) (tag str)) -> f64-vec
     (cond
@@ -1360,40 +1051,33 @@
       ((f64-vecp pv) pv)
       ((f32-vecp pv) (let ((n (f32-vec-len pv))) (pack-matmul-f32 pv 0 n (f64-vec-make n 0.0))))
       (t (let ((n (pvec-len pv))) (pack-matmul-fill pv 0 n (f64-vec-make n 0.0))))))
-
   ;; @opt-hot
   ;; Accumulates a unit-stride dot product left to right (used for N == 1, bit-exact IEEE-754 order).
   (def- matmul-dot-loop ((a f64-vec) (b f64-vec) (ai i64) (bi i64) (left i64) (acc f64)) -> f64
     (if (fx<= left 0) acc
       (matmul-dot-loop a b (fx+ ai 1) (fx+ bi 1) (fx- left 1) (f64+ acc (f64* (f64-vec-ref a ai) (f64-vec-ref b bi))))))
-
   ;; Accumulates a strided dot product (B stride = n) left to right with zero extra allocation (used when N < 8 or K == 1).
   (def- matmul-dot-strided ((a f64-vec) (b f64-vec) (ai i64) (bi i64) (n i64) (left i64) (acc f64)) -> f64
     (if (fx<= left 0) acc
       (matmul-dot-strided a b (fx+ ai 1) (fx+ bi n) n (fx- left 1) (f64+ acc (f64* (f64-vec-ref a ai) (f64-vec-ref b bi))))))
-
   ;; Loops over output columns j in [0, n) for a single row directly over untransposed B.
   (def- matmul-m1-col-loop ((apv f64-vec) (bpv f64-vec) (a-base i64) (b-base i64) (dt sym) (k i64) (j i64) (n i64) (dst any)) -> any
     (if (fx>= j n) dst
       (matmul-m1-col-loop apv bpv a-base b-base dt k (fx+ j 1) n
                           (pvec-push dst (round-float-dtype dt (matmul-dot-strided apv bpv a-base (fx+ b-base j) n k 0.0))))))
-
   ;; Loops over output rows i in [0, m) directly over untransposed B (zero extra allocation for N < 8 or K == 1).
   (def- matmul-skinny-m-loop ((apv f64-vec) (bpv f64-vec) (a-base i64) (b-base i64) (dt sym) (i i64) (m i64) (k i64) (n i64) (dst any)) -> any
     (if (fx>= i m) dst
       (matmul-skinny-m-loop apv bpv a-base b-base dt (fx+ i 1) m k n
                             (matmul-m1-col-loop apv bpv (fx+ a-base (fx* i k)) b-base dt k 0 n dst))))
-
   ;; Loops over output rows i in [0, m) when N == 1 (B is already unit-stride K x 1, zero extra allocation).
   (def- matmul-n1-row-loop ((apv f64-vec) (bpv f64-vec) (a-base i64) (b-base i64) (dt sym) (i i64) (m i64) (k i64) (dst any)) -> any
     (if (fx>= i m) dst
       (matmul-n1-row-loop apv bpv a-base b-base dt (fx+ i 1) m k
                           (pvec-push dst (round-float-dtype dt (matmul-dot-loop apv bpv (fx+ a-base (fx* i k)) b-base k 0.0))))))
-
   ;; Zeroes !f64-vec acc[i..n) in place (4-wide AVX2; eliminates separate init1/init4 Wasm32 code).
   (def- matmul-zero-acc ((acc !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) acc (matmul-zero-acc (f64-vec-set acc i 0.0) (fx+ i 1) n)))
-
   ;; @opt-hot
   ;; Accumulates 4 unit-stride B rows into row-acc[0..n) in exact left-to-right IEEE-754 order (7 params, 0 boxed f64 args).
   (def- matmul-row-axpy4 ((apv f64-vec) (bpv f64-vec) (ai i64) (bk i64) (j i64) (n i64) (acc !f64-vec)) -> !f64-vec
@@ -1404,14 +1088,12 @@
              (s2 (f64+ s1 (f64* (f64-vec-ref apv (fx+ ai 2)) (f64-vec-ref bpv (fx+ bk2 j)))))
              (s3 (f64+ s2 (f64* (f64-vec-ref apv (fx+ ai 3)) (f64-vec-ref bpv (fx+ bk3 j))))))
         (matmul-row-axpy4 apv bpv ai bk (fx+ j 1) n (f64-vec-set acc j s3)))))
-
   ;; @opt-hot
   ;; Accumulates 1 unit-stride B row into row-acc[0..n) (tail K remainder, 6 params, unboxed a0, bit-exact IEEE-754 order).
   (def- matmul-row-axpy1 ((bpv f64-vec) (bk0 i64) (a0 f64) (j i64) (n i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= j n) acc
       (matmul-row-axpy1 bpv bk0 a0 (fx+ j 1) n
                         (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64* a0 (f64-vec-ref bpv (fx+ bk0 j))))))))
-
   ;; Steps p across [0, k) accumulating unit-stride B rows into row-acc[0..n) (4 rows/step then 1 row/step).
   (def- matmul-row-k-loop ((apv f64-vec) (bpv f64-vec) (ai i64) (bk i64) (left i64) (n i64) (acc !f64-vec)) -> !f64-vec
     (cond ((fx>= left 4)
@@ -1419,21 +1101,18 @@
           ((fx<= left 0) acc)
           (t (matmul-row-k-loop apv bpv (fx+ ai 1) (fx+ bk n) (fx- left 1) n
                                 (matmul-row-axpy1 bpv bk (f64-vec-ref apv ai) 0 n acc)))))
-
   ;; Rounds row-acc[j..n) to dtype dt and pushes each value directly onto output pvec dst (inline f32/f64 fast path).
   (def- matmul-push-row ((acc &f64-vec) (dt sym) (j i64) (n i64) (dst any)) -> any
     (if (fx>= j n) dst
       (let* ((v (f64-vec-ref acc j))
              (rv (cond ((eq dt 'f64) v) ((eq dt 'f32) (f32-bits->f64 (f64->f32-bits v))) (t (round-float-dtype dt v)))))
         (matmul-push-row acc dt (fx+ j 1) n (pvec-push dst rv)))))
-
   ;; Computes reversed broadcast batch strides directly from reversed batch dims and 2D slice stride (zero intermediate lists).
   (def- matmul-bstrides-rev ((dims-rev (list i64)) (bsh-rev (list i64)) (stride i64)) -> (list i64)
     (if (null bsh-rev) nil
       (let ((d (if (null dims-rev) 1 (car dims-rev))))
         (cons (if (fx= d 1) 0 stride)
               (matmul-bstrides-rev (if (null dims-rev) nil (cdr dims-rev)) (cdr bsh-rev) (fx* stride d))))))
-
   ;; Loops over batch slices and output rows i in [0, m), reusing one O(N) row accumulator acc and pushing directly to dst.
   (def- matmul-batch-row-loop ((apv f64-vec) (bpv f64-vec) (bsh-rev (list i64)) (ast-rev (list i64)) (bst-rev (list i64))
                                (dt sym) (b i64) (nb i64) (i i64) (m i64) (ab i64) (bb i64) (k i64) (n i64)
@@ -1452,7 +1131,6 @@
               ((acc1 !f64-vec) (matmul-row-k-loop apv bpv ar bb k n acc0))
               (dst1 (matmul-push-row acc1 dt 0 n dst)))
          (matmul-batch-row-loop apv bpv bsh-rev ast-rev bst-rev dt b nb (fx+ i 1) m ab bb k n acc1 dst1)))))
-
   ;; Zero-allocation batch loop for N < 8 or K == 1.
   (def- matmul-direct-batch-loop ((apv f64-vec) (bpv f64-vec) (bsh-rev (list i64)) (ast-rev (list i64)) (bst-rev (list i64))
                                   (dt sym) (b i64) (nb i64) (m i64) (k i64) (n i64) (dst any)) -> any
@@ -1461,7 +1139,6 @@
         (matmul-direct-batch-loop apv bpv bsh-rev ast-rev bst-rev dt (fx+ b 1) nb m k n
                                   (if (fx= n 1) (matmul-n1-row-loop apv bpv ab bb dt 0 m k dst)
                                     (matmul-skinny-m-loop apv bpv ab bb dt 0 m k n dst))))))
-
   ;; Accumulates 4 unit-stride B rows into 2 tiled output rows acc[0..tc) & acc[64..64+tc) (constant dc=64 -> 4-wide AVX2!).
   (def- matmul-r2-axpy4 ((apv f64-vec) (bpv f64-vec) (a0 i64) (a1 i64) (bk i64) (n i64) (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= j tc) acc
@@ -1478,7 +1155,6 @@
                              (f64* (f64-vec-ref apv (fx+ a1 2)) b2))
                        (f64* (f64-vec-ref apv (fx+ a1 3)) b3))))
         (matmul-r2-axpy4 apv bpv a0 a1 bk n (fx+ j 1) tc (f64-vec-set (f64-vec-set acc j r0) j64 r1)))))
-
   ;; Accumulates 1 unit-stride B row into 2 tiled output rows acc[0..tc) & acc[64..64+tc) (constant dc=64 -> 4-wide AVX2!).
   (def- matmul-r2-axpy1 ((bpv f64-vec) (bk i64) (a0 f64) (a1 f64) (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= j tc) acc
@@ -1487,7 +1163,6 @@
              (r0 (f64+ (f64-vec-ref acc j) (f64* a0 bv)))
              (r1 (f64+ (f64-vec-ref acc j64) (f64* a1 bv))))
         (matmul-r2-axpy1 bpv bk a0 a1 (fx+ j 1) tc (f64-vec-set (f64-vec-set acc j r0) j64 r1)))))
-
   ;; Steps p across [0, k) accumulating unit-stride B rows into 2-row tiled accumulator acc[0..128).
   (def- matmul-r2-k-loop ((apv f64-vec) (bpv f64-vec) (a0 i64) (a1 i64) (bk i64) (left i64) (n i64) (tc i64) (acc !f64-vec)) -> !f64-vec
     (cond
@@ -1497,7 +1172,6 @@
       ((fx<= left 0) acc)
       (t (matmul-r2-k-loop apv bpv (fx+ a0 1) (fx+ a1 1) (fx+ bk n) (fx- left 1) n tc
                            (matmul-r2-axpy1 bpv bk (f64-vec-ref apv a0) (f64-vec-ref apv a1) 0 tc acc)))))
-
   ;; Stores acc[soff..soff+cnt) directly into flat !f32-vec dst[doff..doff+cnt) (4x unrolled f32 narrowing).
   (def- matmul-store-f32-only ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (dst !f32-vec)) -> !f32-vec
     (cond
@@ -1510,18 +1184,15 @@
          (matmul-store-f32-only acc soff doff (fx+ j 4) cnt v4)))
       ((fx< j cnt) (matmul-store-f32-only acc soff doff (fx+ j 1) cnt (f32-vec-set dst (fx+ doff j) (f64-vec-ref acc (fx+ soff j)))))
       (t dst)))
-
   ;; Stores acc[soff..soff+cnt) directly into flat !f32-vec dst[doff..doff+cnt) with exact bf16 rounding.
   (def- matmul-store-bf16-only ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= j cnt) dst
       (matmul-store-bf16-only acc soff doff (fx+ j 1) cnt
                               (f32-vec-set dst (fx+ doff j) (round-bf16-fast (f64-vec-ref acc (fx+ soff j)))))))
-
   ;; Stores acc[soff..soff+cnt) directly into flat !f64-vec dst[doff..doff+cnt) (8-wide AVX-512 / 4-wide AVX2 memcpy).
   (def- matmul-store-f64 ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j cnt) dst
       (matmul-store-f64 acc soff doff (fx+ j 1) cnt (f64-vec-set dst (fx+ doff j) (f64-vec-ref acc (fx+ soff j))))))
-
   ;; Column-panel-outer (j0 outer, i inner) 64-col tiled 2-row/1-row batch loop into flat !f32-vec dst.
   (def- matmul-batch-f32-loop ((apv f64-vec) (bpv f64-vec) (bsh-rev (list i64)) (ast-rev (list i64)) (bst-rev (list i64))
                                (bf16-p bool) (b i64) (nb i64) (j0 i64) (i i64) (m i64) (ab i64) (bb i64) (k i64) (n i64)
@@ -1553,7 +1224,6 @@
                                (matmul-store-f32-only acc1 64 (fx+ c0 n) 0 tc (matmul-store-f32-only acc1 0 c0 0 tc dst)))))
          (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b nb j0 (fx+ i 2) m ab bb k n acc1 d1)))
       (t (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b nb (fx+ j0 64) 0 m ab bb k n acc dst))))
-
   ;; Runs 64-col tiled 2-row/1-row batch loop directly into flat !f64-vec dst (zero pvec).
   (def- matmul-batch-f64-loop ((apv f64-vec) (bpv f64-vec) (bsh-rev (list i64)) (ast-rev (list i64)) (bst-rev (list i64))
                                (b i64) (nb i64) (i i64) (j0 i64) (m i64) (ab i64) (bb i64) (k i64) (n i64)
@@ -1582,7 +1252,6 @@
               ((acc1 !f64-vec) (matmul-row-k-loop apv bpv ar bb k n acc0))
               ((dst1 !f64-vec) (matmul-store-f64 acc1 0 (fx* (fx+ (fx* b m) i) n) 0 n dst)))
          (matmul-batch-f64-loop apv bpv bsh-rev ast-rev bst-rev b nb (fx+ i 1) 0 m ab bb k n acc1 dst1)))))
-
   ;; Evaluates 2D or batched ND matmul / bmm on two realized pure Tensors (non-acyclic so eval-op-buffer never inlines it).
   (def- eval-matmul ((a Tensor) (b Tensor) (dt sym) (tag str)) -> any
     (if (fx< (len tag) 0) (eval-matmul a b dt tag)
@@ -1618,24 +1287,22 @@
                (t
                 (matmul-batch-row-loop apv bpv bsh-rev a-bs-rev b-bs-rev
                                        dt 0 nb 0 m 0 0 k n (f64-vec-make n 0.0) (empty-pv ""))))))))))
-
   ;; Reduces a single slice along axis for sum or reduce-max (NaN-propagating).
   (def- reduce-axis-slice ((op sym) (dt sym) (pv any) (base i64) (step i64) (j i64) (alen i64) (acc any)) -> any
     (if (fx>= j alen)
-      (if (kern/float-dtype-p dt) (round-float-dtype dt (kern/to-f64 acc)) (normalize-scalar dt acc))
+      (if (kern/float-dtype-p dt) (round-float-dtype dt (kern/to-f64 acc)) (kern/normalize-scalar dt acc))
       (let* ((v (kern/pure-buf-ref pv (fx+ base (fx* j step))))
              (next-acc
                (cond
                  ((eq op 'sum)
                   (if (kern/float-dtype-p dt)
                     (f64+ (kern/to-f64 acc) (kern/to-f64 v))
-                    (normalize-scalar dt (+ (to-int acc) (to-int v)))))
+                    (kern/normalize-scalar dt (+ (kern/to-int acc) (kern/to-int v)))))
                  ((kern/float-dtype-p dt)
                   (num/f64-max-nan (kern/to-f64 acc) (kern/to-f64 v)))
-                 ((>= (to-int acc) (to-int v)) acc)
+                 ((>= (kern/to-int acc) (kern/to-int v)) acc)
                  (t v))))
         (reduce-axis-slice op dt pv base step (fx+ j 1) alen next-acc))))
-
   ;; Loops over inner coordinates for axis reduction.
   (def- reduce-inner-loop ((op sym) (dt sym) (pv any) (o-base i64) (alen i64) (in-i i64) (inner i64) (dst any)) -> any
     (if (fx>= in-i inner)
@@ -1648,7 +1315,6 @@
              (start-j (if (eq op 'sum) 0 1))
              (val (reduce-axis-slice op dt pv base inner start-j alen init)))
         (reduce-inner-loop op dt pv o-base alen (fx+ in-i 1) inner (pvec-push dst val)))))
-
   ;; Loops over outer coordinates for axis reduction.
   (def- reduce-outer-loop ((op sym) (dt sym) (pv any) (o i64) (outer i64) (alen i64) (inner i64) (dst any)) -> any
     (if (fx>= o outer)
@@ -1656,7 +1322,6 @@
       (let* ((o-base (fx* o (fx* alen inner)))
              (dst2 (reduce-inner-loop op dt pv o-base alen 0 inner dst)))
         (reduce-outer-loop op dt pv (fx+ o 1) outer alen inner dst2))))
-
   ;; Evaluates sum or reduce-max (full when axis is nil, or along an integer axis; non-acyclic).
   (def- eval-reduce ((op sym) (src Tensor) (axis (? i64)) (keepdim bool) (tag str)) -> any
     (if (fx< (len tag) 0)
@@ -1675,23 +1340,6 @@
             (if (and (eq op 'reduce-max) (fx= alen 0))
               (error "ml-eval-pure: reduce-max on empty axis")
               (reduce-outer-loop op dt pv 0 outer alen inner (empty-pv ""))))))))
-
-  ;; Copies row_len elements from table starting at row * row_len into dst.
-  (def- copy-row-loop ((tbl-pv any) (row-off i64) (c i64) (row-len i64) (dst any)) -> any
-    (if (fx>= c row-len)
-      dst
-      (copy-row-loop tbl-pv row-off (fx+ c 1) row-len (pvec-push dst (kern/pure-buf-ref tbl-pv (fx+ row-off c))))))
-
-  ;; Loops over all index positions for gather (supports arbitrary leading index dims).
-  (def- eval-gather-loop ((tbl-pv any) (idx-pv any) (v-rows i64) (row-len i64) (i i64) (n-idx i64) (dst any)) -> any
-    (if (fx>= i n-idx)
-      dst
-      (let* ((r (to-int (kern/pure-buf-ref idx-pv i))))
-        (if (or (not (fixnump r)) (fx< r 0) (fx>= r v-rows))
-          (error "ml-eval-pure: gather index out of bounds")
-          (eval-gather-loop tbl-pv idx-pv v-rows row-len (fx+ i 1) n-idx
-                            (copy-row-loop tbl-pv (fx* r row-len) 0 row-len dst))))))
-
   ;; Evaluates gather(table, idx) where table is (V, ...) and idx has arbitrary shape (non-acyclic).
   (def- eval-gather ((table Tensor) (idx Tensor) (tag str)) -> any
     (if (fx< (len tag) 0)
@@ -1701,8 +1349,7 @@
              (v-rows (car (tensor-shape table)))
              (row-len (sh/shape-numel (cdr (tensor-shape table))))
              (n-idx (tensor-numel idx)))
-        (eval-gather-loop tbl-pv idx-pv v-rows row-len 0 n-idx (empty-pv "")))))
-
+        (kern/eval-gather-loop tbl-pv idx-pv v-rows row-len 0 n-idx (empty-pv "")))))
   ;; Accumulates one src row into dst at row r for scatter-add.
   (def- scatter-add-row ((src-pv any) (src-off i64) (dst-off i64) (dt sym) (c i64) (cols i64) (dst any)) -> any
     (if (fx>= c cols)
@@ -1711,25 +1358,22 @@
              (addv (kern/pure-buf-ref src-pv (fx+ src-off c)))
              (nv (if (kern/float-dtype-p dt)
                    (round-float-dtype dt (f64+ (kern/to-f64 cur) (kern/to-f64 addv)))
-                   (normalize-scalar dt (+ (to-int cur) (to-int addv))))))
+                   (kern/normalize-scalar dt (+ (kern/to-int cur) (kern/to-int addv))))))
         (scatter-add-row src-pv src-off dst-off dt (fx+ c 1) cols (pvec-set dst (fx+ dst-off c) nv)))))
-
   ;; Loops over all index entries for scatter-add.
   (def- scatter-add-loop ((idx-pv any) (src-pv any) (rows i64) (cols i64) (dt sym) (i i64) (n i64) (dst any)) -> any
     (if (fx>= i n)
       dst
-      (let* ((r (to-int (kern/pure-buf-ref idx-pv i))))
+      (let* ((r (kern/to-int (kern/pure-buf-ref idx-pv i))))
         (if (or (not (fixnump r)) (fx< r 0) (fx>= r rows))
           (error "ml-eval-pure: scatter-add index out of bounds")
           (scatter-add-loop idx-pv src-pv rows cols dt (fx+ i 1) n
                             (scatter-add-row src-pv (fx* i cols) (fx* r cols) dt 0 cols dst))))))
-
   ;; Rounds each of the first n accumulator elements of pv to dtype dt, narrowing f32 scatter-add sums to f16/bf16.
   (def- round-pvec-loop ((dt sym) (pv any) (i i64) (n i64) (dst any)) -> any
     (if (fx>= i n)
       dst
       (round-pvec-loop dt pv (fx+ i 1) n (pvec-push dst (round-float-dtype dt (kern/to-f64 (pvec-ref pv i)))))))
-
   ;; Evaluates scatter-add(idx, src) into an output of shape (rows, cols) (non-acyclic).
   ;; f16/bf16 sources accumulate in f32 and round once per element, exactly like the runtime SCATTER_ADD.
   (def- eval-scatter-add ((idx Tensor) (src Tensor) (rows i64) (tag str)) -> any
@@ -1747,41 +1391,17 @@
         (if half-p
           (round-pvec-loop dt acc 0 (fx* rows cols) (empty-pv ""))
           acc))))
-
-  ;; Copies count contiguous elements from src-pv starting at off into dst.
-  (def- copy-chunk-loop ((src-pv any) (off i64) (i i64) (count i64) (dst any)) -> any
-    (if (fx>= i count)
-      dst
-      (copy-chunk-loop src-pv off (fx+ i 1) count (pvec-push dst (kern/pure-buf-ref src-pv (fx+ off i))))))
-
-  ;; Copies the o-th outer slice of every input tensor for concat.
-  (def- concat-inputs-loop ((pvs (list any)) (lens (list i64)) (o i64) (inner i64) (dst any)) -> any
-    (if (null pvs)
-      dst
-      (let* ((chunk (fx* (car lens) inner))
-             (dst2 (copy-chunk-loop (car pvs) (fx* o chunk) 0 chunk dst)))
-        (concat-inputs-loop (cdr pvs) (cdr lens) o inner dst2))))
-
-  ;; Loops over outer slices for concat.
-  (def- concat-outer-loop ((pvs (list any)) (lens (list i64)) (o i64) (outer i64) (inner i64) (dst any)) -> any
-    (if (fx>= o outer)
-      dst
-      (let* ((dst2 (concat-inputs-loop pvs lens o inner dst)))
-        (concat-outer-loop pvs lens (fx+ o 1) outer inner dst2))))
-
   ;; Tail-recursively extracts contiguous pure-bufs (or persistent vectors when as-pvec is t) for realized Tensors.
   (def- collect-pvecs-loop ((ts (list Tensor)) (as-pvec bool) (acc (list any))) -> (list any)
     (if (null ts)
       (reverse acc)
       (let ((pv (ensure-pure-contiguous-vec (car ts))))
         (collect-pvecs-loop (cdr ts) as-pvec (cons (if as-pvec (kern/pure-buf->pvec pv) pv) acc)))))
-
   ;; Tail-recursively extracts the size of dimension ax for each Tensor in a list (O(1) Wasm32 stack).
   (def- collect-axis-lens-loop ((ts (list Tensor)) (ax i64) (acc (list i64))) -> (list i64)
     (if (null ts)
       (reverse acc)
       (collect-axis-lens-loop (cdr ts) ax (cons (list-nth-i64 (tensor-shape (car ts)) ax) acc))))
-
   ;; Evaluates concat along axis for a non-empty list of realized pure Tensors (non-acyclic).
   (def- eval-concat ((inputs (list Tensor)) (axis i64) (tag str)) -> any
     (if (fx< (len tag) 0)
@@ -1794,38 +1414,24 @@
              (inner (car (cdr (cdr (cdr (cdr info))))))
              (pvs (collect-pvecs-loop inputs nil nil))
              (lens (collect-axis-lens-loop inputs ax nil)))
-        (concat-outer-loop pvs lens 0 outer inner (empty-pv "")))))
-
-  ;; Builds an (s, s) causal tril-mask pvec with -inf above diagonal and 0.0 on/below.
-  (def- eval-tril-mask-loop ((r i64) (c i64) (s i64) (ninf f64) (dst any)) -> any
-    (cond
-      ((fx>= r s) dst)
-      ((fx>= c s) (eval-tril-mask-loop (fx+ r 1) 0 s ninf dst))
-      (t (eval-tril-mask-loop r (fx+ c 1) s ninf (pvec-push dst (if (fx> c r) ninf 0.0))))))
-
+        (kern/concat-outer-loop pvs lens 0 outer inner (empty-pv "")))))
   ;; Tail-recursively collects shapes of realized pure input tensors for opt-in pure evaluators.
   (def- collect-shapes-loop ((ts (list Tensor)) (acc (list (list i64)))) -> (list (list i64))
     (if (null ts) (reverse acc) (collect-shapes-loop (cdr ts) (cons (tensor-shape (car ts)) acc))))
-
   ;; Tail-recursively collects dtypes of realized pure input tensors for opt-in pure evaluators.
   (def- collect-dtypes-loop ((ts (list Tensor)) (acc (list sym))) -> (list sym)
     (if (null ts) (reverse acc) (collect-dtypes-loop (cdr ts) (cons (tensor-dtype (car ts)) acc))))
-
-  ;; ---------------------------------------------------------------------------
   ;; Pure DAG evaluator with 120-bit ID memoization
-  ;; ---------------------------------------------------------------------------
-
   ;; Pushes (nil . t) entries for inputs in reverse so left-to-right input evaluation order is preserved.
-  (def- eval-push-ins ((ins (list Tensor)) (st (list (pair bool Tensor)))) -> (list (pair bool Tensor))
+  (def- eval-push-ins ((ins (list Tensor)) (st (list (pair any Tensor)))) -> (list (pair any Tensor))
     (if (null ins) st (eval-push-ins (cdr ins) (cons (cons nil (car ins)) st))))
-
-  ;; Collects already-memoized realized tensors for an op's input list in original order.
+  ;; Collects already-memoized realized tensors for an op's input list in original order. Each memo
+  ;; entry is (realized validated . validated-twin-nodes), so lookups take its car.
   (def- eval-lookup-ins ((ins (list Tensor)) (memo any) (acc (list Tensor))) -> (list Tensor)
     (if (null ins)
       (reverse acc)
       (let* ((t0 (car ins)) (k (cons (tensor-id-lo t0) (tensor-id-hi t0))))
-        (eval-lookup-ins (cdr ins) memo (cons (get memo k) acc)))))
-
+        (eval-lookup-ins (cdr ins) memo (cons (car (get memo k)) acc)))))
   ;; Recomputes view metadata against the realized source, whose strides may have changed (non-acyclic).
   (def- eval-node-view ((x Tensor) (op sym) (src Tensor) (attrs any) (dt sym) (tag str)) -> Tensor
     (if (fx< (len tag) 0)
@@ -1843,7 +1449,6 @@
              (out-offset (if (eq op 'slice) (car (cddr res)) offset)))
         (make-tensor (tensor-id-lo x) (tensor-id-hi x) dt (car res) (cadr res) out-offset
                      (tensor-storage src) (tensor-node x)))))
-
   ;; Evaluates binary nodes, keeping scalar broadcasts compact and comparisons in input dtype (non-acyclic).
   (def- eval-node-binary ((x Tensor) (ins (list Tensor)) (op sym) (dt sym) (tag str)) -> any
     (if (fx< (len tag) 0)
@@ -1863,14 +1468,12 @@
                           (t nil))))
               (if (not (null fast)) fast
                 (eval-binary-loop op in-dt dt apv bpv 0 0 ast bst n (empty-pv "")))))))))
-
   ;; Casts a contiguous pure-buf directly into a flat !f32-vec (for f32 or exact bf16 output).
   (def- eval-cast-f32v ((src any) (i i64) (n i64) (bf16-p bool) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst
       (let* ((v (kern/to-f64 (kern/pure-buf-ref src i)))
              (rv (if bf16-p (round-bf16-fast v) (num/f32-round v))))
         (eval-cast-f32v src (fx+ i 1) n bf16-p (ten-f32v-set dst i rv "")))))
-
   ;; Dispatches operations that produce a new flat buffer from realized inputs.
   (def- eval-op-buffer ((x Tensor) (op sym) (ins (list Tensor)) (attrs any) (dt sym)) -> any
     (case op
@@ -1879,7 +1482,7 @@
              (v (car attrs)))
          (cond
            ((and (or (eq dt 'f32) (eq dt 'bf16)) (fx<= n 33554432)) (f32-vec-make n (kern/to-f64 v)))
-           ((and (eq dt 'bool) (fx<= n 33554432)) (f32-vec-make n (if (= (to-int v) 0) 0.0 1.0)))
+           ((and (eq dt 'bool) (fx<= n 33554432)) (f32-vec-make n (if (= (kern/to-int v) 0) 0.0 1.0)))
            ((and (eq dt 'f64) (fx<= n 33554432)) (f64-vec-make n (kern/to-f64 v)))
            (t (kern/fill-pvec-loop n v (empty-pv ""))))))
       (arange (arange-pvec-loop 0 (car attrs) dt (empty-pv "")))
@@ -1901,7 +1504,11 @@
          (eval-where-loop cpv (ensure-pure-contiguous-vec (car (cdr ins)))
                           (ensure-pure-contiguous-vec (car (cddr ins))) 0 (kern/pure-buf-len cpv) (empty-pv ""))))
       ((matmul bmm) (eval-matmul (car ins) (car (cdr ins)) dt ""))
-      ((sum reduce-max) (eval-reduce op (car ins) (car attrs) (car (cdr attrs)) ""))
+      ((sum reduce-max)
+       (if (and (or (null attrs) (and (pairp attrs) (or (null (cdr attrs)) (pairp (cdr attrs)))))
+                (not (reduction-shape-p x ins attrs)))
+         (error "ml-eval-pure: invalid reduction shape")
+         (eval-reduce op (car ins) (car attrs) (car (cdr attrs)) "")))
       (gather (eval-gather (car ins) (car (cdr ins)) ""))
       (scatter-add
        (let ((rows (if (pairp attrs) (car attrs) (car (tensor-shape x)))))
@@ -1909,13 +1516,10 @@
       (concat (if (fx= (tensor-numel x) 0) (empty-pv "") (eval-concat ins (car attrs) "")))
       (tril-mask
        (let ((s (if (pairp attrs) (car attrs) (car (tensor-shape x)))))
-         (eval-tril-mask-loop 0 0 s (num/f64-ninf) (empty-pv ""))))
-      ((istft-f64 conv-transpose2d)
-       (funcall (car (car (reverse attrs))) (collect-pvecs-loop ins t nil) attrs dt))
+         (kern/eval-tril-mask-loop 0 0 s (num/f64-ninf) (empty-pv ""))))
       (else
        (kern/eval-fused-op-node op (collect-pvecs-loop ins nil nil) (collect-shapes-loop ins nil)
                                 (collect-dtypes-loop ins nil) attrs dt ""))))
-
   ;; Keeps view metadata separate from operations that produce a new storage buffer (non-acyclic).
   (def- eval-op-node ((x Tensor) (op sym) (ins (list Tensor)) (attrs any) (tag str)) -> Tensor
     (if (fx< (len tag) 0)
@@ -1931,7 +1535,6 @@
                             (tensor-storage src) (tensor-node x))
                (realize-with-pvec x (ensure-pure-contiguous-vec src)))))
           (else (realize-with-pvec x (eval-op-buffer x op ins attrs dt)))))))
-
   ;; Reads an optional tagged ('pure-fuse verb ins args) spec from index 5 of an 'op node (non-acyclic).
   (def- node-pure-fuse ((node any) (tag str)) -> any
     (if (fx< (len tag) 0)
@@ -1940,50 +1543,450 @@
         (if (and (pairp t4) (pairp (cdr t4)) (pairp (cadr t4)) (eq (car (cadr t4)) 'pure-fuse))
           (cdr (cadr t4))
           nil))))
-
-  ;; Iterative explicit-stack post-order DAG evaluator with O(V+E) 120-bit ID memoization (O(1) Wasm32 stack).
-  (def- eval-dag-loop ((stack (list (pair bool Tensor))) (memo any)) -> any
+  ;; True iff xs is a proper list of exactly n Tensors.
+  (def- tensor-list-n-p ((xs any) (n i64)) -> bool
+    (if (fx= n 0) (null xs) (and (pairp xs) (tensor-p (car xs)) (tensor-list-n-p (cdr xs) (fx- n 1)))))
+  ;; True iff a realized Tensor's buffer type fits its dtype. Lazy Tensors have no buffer to check,
+  ;; and the evaluator that realizes one checks the buffer it actually hands a kernel.
+  (def- pure-type-ok-p ((t Tensor)) -> bool
+    (or (not (tensor-is-pure-p t))
+        (and (pairp (cdr (tensor-storage t))) (kern/flat-buf-p (tensor-pure-vec t) (tensor-dtype t)))))
+  ;; True iff every Tensor in xs carries a buffer type its dtype allows.
+  (def- pure-types-ok-p ((xs any)) -> bool (or (null xs) (and (pure-type-ok-p (car xs)) (pure-types-ok-p (cdr xs)))))
+  ;; Returns the input dtype of a same-shape f32/f64 comparison eligible for fusion, or nil.
+  (def- cmp-in-dt ((x Tensor) (tag str)) -> any
+    (if (fx< (len tag) 0) (cmp-in-dt x tag)
+      (let ((nd (tensor-node x)))
+        (if (and (pairp nd) (eq (car nd) 'op) (pairp (cdr nd))
+                 (case (cadr nd) ((eq ne lt le gt ge) t) (else nil))
+                 (pairp (cddr nd)) (pairp (cdr (cddr nd))) (null (at nd 3))
+                 (eq (tensor-dtype x) 'bool) (shf/fast-shape-valid-p (tensor-shape x))
+                 (fx<= (tensor-numel x) 33554432) (tensor-list-n-p (at nd 2) 2))
+          (let* ((a (car (at nd 2))) (b (cadr (at nd 2))) (dt (tensor-dtype a)))
+            (if (and (or (eq dt 'f32) (eq dt 'f64)) (eq (tensor-dtype b) dt)
+                     (equal (tensor-shape a) (tensor-shape x)) (equal (tensor-shape b) (tensor-shape x))
+                     (pure-type-ok-p a) (pure-type-ok-p b))
+              dt nil))
+          nil))))
+  ;; Match (a b x y) by element identity to where(cmp(a,b), x, y). Validate the lazy comparison's
+  ;; own hint here because a fused kernel skips the comparison node entirely.
+  (def where-cmp-op ((x Tensor) (hins any)) -> any
+    (let ((nd (tensor-node x)))
+      (if (and (pairp nd) (eq (car nd) 'op) (pairp (cdr nd)) (eq (cadr nd) 'where)
+               (pairp (cddr nd)) (pairp (cdr (cddr nd))) (null (at nd 3))
+               (or (eq (tensor-dtype x) 'f32) (eq (tensor-dtype x) 'f64))
+               (shf/fast-shape-valid-p (tensor-shape x)) (fx<= (tensor-numel x) 33554432)
+               (tensor-list-n-p (at nd 2) 3) (tensor-list-n-p hins 4))
+        (let* ((ins (at nd 2)) (cond-t (car ins)) (cnd (tensor-node cond-t)) (dt (tensor-dtype x))
+               (cop (if (and (null (tensor-storage cond-t)) (equal (tensor-shape cond-t) (tensor-shape x))
+                             (eq (cmp-in-dt cond-t "") dt))
+                      (cadr cnd) nil)))
+          (if (and (not (null cop))
+                   (eq (car (at cnd 2)) (car hins)) (eq (cadr (at cnd 2)) (cadr hins))
+                   (eq (cadr ins) (at hins 2)) (eq (at ins 2) (at hins 3))
+                   (eq (tensor-dtype (at hins 2)) dt) (eq (tensor-dtype (at hins 3)) dt)
+                   (equal (tensor-shape (at hins 2)) (tensor-shape x))
+                   (equal (tensor-shape (at hins 3)) (tensor-shape x)) (pure-types-ok-p hins)
+                   (let ((f (node-pure-fuse cnd "")))
+                     (or (null f)
+                         (and (pairp f) (eq (car f) 'flat) (pairp (cdr f)) (pairp (cddr f))
+                              (null (cdr (cddr f))) (eq (cadr f) (at cnd 2))
+                              (equal (at f 2) (list 'cmp cop dt))))))
+            cop nil))
+        nil)))
+  ;; Returns a flat spec's arguments when the spec has exactly a tag, inputs, and arguments.
+  (def- flat-args ((fused any)) -> any
+    (if (and (pairp fused) (eq (car fused) 'flat) (pairp (cdr fused)) (pairp (cddr fused))
+             (null (cdr (cddr fused))))
+      (at fused 2) nil))
+  ;; Only a checked where-cmp may replace (cond x y) with (a b x y) to avoid building the mask.
+  ;; Other flat hints walk the original inputs; domain fusions name their own.
+  (def- eval-node-ins ((x Tensor) (node any) (fused any)) -> any
+    (cond ((null fused) (at node 2))
+          ((not (and (pairp fused) (eq (car fused) 'flat))) (cadr fused))
+          (t (let* ((args (flat-args fused))
+                    (cop (if (and (pairp args) (eq (car args) 'where-cmp)) (where-cmp-op x (cadr fused)) nil)))
+               (if (and (not (null cop)) (equal args (list 'where-cmp cop (tensor-dtype x))))
+                 (cadr fused) (at node 2))))))
+  ;; True iff node is in twins by identity. Identity matters: equal would deep-compare whole DAGs.
+  (def- node-seen-p ((node any) (twins any)) -> bool
+    (and (pairp twins) (or (eq node (car twins)) (node-seen-p node (cdr twins)))))
+  ;; Structural equality for attrs and hint arguments. Tensors compare by ID and descriptor, pairs
+  ;; recurse, and NaN equals NaN, so nothing here ever deep-compares a DAG the way equal would.
+  (def- data-eq-p ((a any) (b any)) -> bool
+    (cond ((eq a b) t)
+          ((and (pairp a) (pairp b)) (and (data-eq-p (car a) (car b)) (data-eq-p (cdr a) (cdr b))))
+          ((or (pairp a) (pairp b)) nil)
+          ((and (tensor-p a) (tensor-p b))
+           (and (fx= (tensor-id-lo a) (tensor-id-lo b)) (fx= (tensor-id-hi a) (tensor-id-hi b)) (eq (tensor-dtype a) (tensor-dtype b))
+                (equal (tensor-shape a) (tensor-shape b))))
+          ((or (tensor-p a) (tensor-p b)) nil)
+          ((and (f64p a) (f64p b)) (or (f64= a b) (and (not (f64= a a)) (not (f64= b b)))))
+          (t (equal a b))))
+  ;; True iff shape and strides address only indices inside a buffer of n elements. A -1 n records
+  ;; a zero dimension, which addresses nothing but still has to carry well-formed lists.
+  (def- buf-span-ok-p ((sh any) (st any) (lo i64) (hi i64) (n i64)) -> bool
+    (cond ((null sh) (and (null st) (or (fx< n 0) (and (fx>= lo 0) (fx< hi n)))))
+          ((not (and (pairp sh) (pairp st) (fixnump (car sh)) (fixnump (car st)) (fx>= (car sh) 0))) nil)
+          (t (let* ((d (car sh)) (s (car st)) (e (fx* (fx- d 1) s)))
+               (buf-span-ok-p (cdr sh) (cdr st) (if (and (fx> d 0) (fx< s 0)) (fx+ lo e) lo)
+                              (if (and (fx> d 0) (fx>= s 0)) (fx+ hi e) hi) (if (fx= d 0) -1 n))))))
+  ;; Views may share a larger buffer. Check span and type on cold results and memo hits alike;
+  ;; packed bf16 uses f32 storage and is exempt from the flat type check.
+  (def- pure-buf-ok-p ((t Tensor)) -> bool
+    (let ((st (tensor-storage t)))
+      (and (pairp st) (eq (car st) 'pure-buf) (pairp (cdr st)) (null (cddr st))
+           (let ((buf (cadr st)))
+             (and (or (f32-vecp buf) (f64-vecp buf) (pvecp buf))
+                  (or (eq (tensor-dtype t) 'bf16) (pure-type-ok-p t))
+                  (buf-span-ok-p (tensor-shape t) (tensor-strides t) (tensor-offset t) (tensor-offset t)
+                                 (kern/pure-buf-len buf)))))))
+  ;; Length of a proper list of Tensors, or -1 for a dotted list or a non-Tensor element.
+  (def- tensor-list-len ((xs any) (n i64)) -> i64
+    (cond ((null xs) n) ((and (pairp xs) (tensor-p (car xs))) (tensor-list-len (cdr xs) (fx+ n 1))) (t -1)))
+  ;; True iff nd has an operation symbol, an input slot, and an attrs slot.
+  (def- op-node-p ((nd any)) -> bool
+    (and (pairp nd) (eq (car nd) 'op) (pairp (cdr nd)) (symbolp (cadr nd)) (pairp (cddr nd)) (pairp (cdr (cddr nd)))))
+  ;; Require exactly the input count of a supported primitive, even on a memo hit.
+  (def- primitive-node-p ((x Tensor) (node any)) -> bool
+    (and (op-node-p node)
+         (let* ((op (cadr node)) (n (tensor-list-len (at node 2) 0)))
+           (and (case op
+                  ((fill arange tril-mask) (fx= n 0))
+                  ((contiguous neg abs exp log sqrt rsqrt tanh sigmoid relu silu gelu sin cos cast
+                    transpose permute slice expand reshape sum reduce-max argsort) (fx= n 1))
+                  ((add sub mul div pow max min eq ne lt le gt ge matmul bmm gather scatter-add
+                    bucketize jagged-to-padded padded-to-jagged) (fx= n 2))
+                  ((where rowwise-adagrad-state rowwise-adagrad-param) (fx= n 3))
+                  (concat (fx> n 0))
+                  (else nil))
+                (or (not (or (eq op 'sum) (eq op 'reduce-max))) (reduction-shape-p x (at node 2) (at node 3)))))))
+  ;; Rejects an unhinted node the dispatcher won't run, keeping the reduction-shape message exact.
+  ;; The cold path and memo twins both call this, so an extra input is as wrong as a missing one.
+  (def- check-primitive-node ((x Tensor) (node any)) -> bool
+    (cond ((primitive-node-p x node) t)
+          ((and (op-node-p node) (or (eq (cadr node) 'sum) (eq (cadr node) 'reduce-max))
+                (fx= (tensor-list-len (at node 2) 0) 1))
+           (error "ml-eval-pure: invalid reduction shape"))
+          ;; Preserve raw fused-op diagnostics without admitting either op as a primitive.
+          ((and (op-node-p node) (case (cadr node) ((layer-norm tbe-fwd) t) (else nil)))
+           (kern/eval-fused-op-node (cadr node) nil (collect-shapes-loop (at node 2) nil) nil (at node 3) (tensor-dtype x) "")
+           (error "ml-eval-pure: unsupported op"))
+          (t (error "ml-eval-pure: unsupported op"))))
+  ;; True iff two Tensors share an ID and the whole descriptor, strides and offset included.
+  (def- tensor-congruent-p ((a Tensor) (b Tensor)) -> bool
+    (and (fx= (tensor-id-lo a) (tensor-id-lo b)) (fx= (tensor-id-hi a) (tensor-id-hi b)) (eq (tensor-dtype a) (tensor-dtype b))
+         (equal (tensor-shape a) (tensor-shape b)) (equal (tensor-strides a) (tensor-strides b))
+         (fx= (tensor-offset a) (tensor-offset b))))
+  ;; True iff two proper input lists name the same content IDs in order. Descriptors don't belong
+  ;; here: the walk checks every child against its memo entry, and a rerun would read those buffers.
+  (def- ins-congruent-p ((ins any) (cins any)) -> bool
+    (cond ((null ins) (null cins))
+          ((not (and (pairp ins) (pairp cins) (tensor-p (car ins)) (tensor-p (car cins)))) nil)
+          (t (and (fx= (tensor-id-lo (car ins)) (tensor-id-lo (car cins)))
+                  (fx= (tensor-id-hi (car ins)) (tensor-id-hi (car cins)))
+                  (ins-congruent-p (cdr ins) (cdr cins))))))
+  ;; True iff f is a proper three-element (verb ins args) fusion spec.
+  (def- fuse-spec-p ((f any)) -> bool
+    (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (pairp (cddr f)) (null (cdr (cddr f)))))
+  ;; True iff a twin needs no fresh run of its own node: the validated canonical tensor already
+  ;; proves an identical operation, attrs, and inputs. A flat hint may differ or be absent, since
+  ;; the loop validates the twin's own flat hint first, but a domain hint must match exactly.
+  (def- node-congruent-p ((x Tensor) (prev Tensor)) -> bool
+    (let ((nd (tensor-node x)) (pnd (tensor-node prev)))
+      (and (op-node-p nd) (op-node-p pnd) (null (tensor-storage x)) (eq (cadr nd) (cadr pnd))
+           (ins-congruent-p (at nd 2) (at pnd 2)) (data-eq-p (at nd 3) (at pnd 3))
+           (let ((f (node-pure-fuse nd "")) (g (node-pure-fuse pnd "")))
+             (or (and (or (null f) (and (fuse-spec-p f) (eq (car f) 'flat)))
+                      (or (null g) (and (fuse-spec-p g) (eq (car g) 'flat))))
+                 (and (fuse-spec-p f) (fuse-spec-p g) (eq (car f) (car g))
+                      (ins-congruent-p (cadr f) (cadr g)) (data-eq-p (at f 2) (at g 2))))))))
+  ;; Pairwise shallow check of at most four inputs, so a wide child never costs more than O(1) here.
+  (def- shallow-ins-p ((ins any) (cins any) (memo any) (depth i64) (n i64)) -> bool
+    (cond ((null ins) (null cins))
+          ((not (and (fx< n 4) (pairp ins) (pairp cins) (tensor-p (car ins)) (tensor-p (car cins)))) nil)
+          (t (and (shallow-ok-p (car ins) (car cins) memo depth)
+                  (shallow-ins-p (cdr ins) (cdr cins) memo depth (fx+ n 1))))))
+  ;; Prove a rebuild in O(1): match descriptors, ops, attrs and hints down to identity within
+  ;; two levels. A canonical child must still be lazy and hold the exact node the memo validated.
+  (def- shallow-ok-p ((c Tensor) (canon Tensor) (memo any) (depth i64)) -> bool
+    (and (not (tensor-is-rt-p c))
+         (or (eq c canon)
+             ;; Inputs come first, so a dense child that can't end in identity within the depth
+             ;; fails down one spine without paying for a memo lookup or descriptor check.
+             (and (fx> depth 0) (null (tensor-storage c)) (or (fx= depth 2) (null (tensor-storage canon)))
+                  (let ((nd (tensor-node c)) (pnd (tensor-node canon)))
+                    (and (op-node-p nd) (op-node-p pnd) (eq (cadr nd) (cadr pnd))
+                         (shallow-ins-p (at nd 2) (at pnd 2) memo (fx- depth 1) 0)
+                         (tensor-congruent-p c canon)
+                         (let ((e (get-or memo (tensor-id c) nil)))
+                           (and (pairp e) (cadr e) (eq pnd (tensor-node (car e))) (data-eq-p (at nd 3) (at pnd 3))
+                                (let ((f (node-pure-fuse nd "")) (g (node-pure-fuse pnd "")))
+                                  (or (and (null f) (null g))
+                                      (and (fuse-spec-p f) (fuse-spec-p g) (eq (car f) (car g))
+                                           (eq (cadr f) (at nd 2)) (eq (cadr g) (at pnd 2))
+                                           (data-eq-p (at f 2) (at g 2)))))))))))))
+  ;; Reversed inputs a twin still checks. Only a hit the loop passes in silence is known: same
+  ;; descriptor, no rt handle, a sound buffer, or a lazy validated node itself or rebuilt shallowly.
+  ;; An unvalidated realized entry knows nothing about a lazy twin, so the twin always walks.
+  (def- twin-kids ((ins any) (memo any) (wide bool) (acc any)) -> any
+    (if (null ins) acc
+      (let* ((c (car ins)) (k (tensor-id c)) (e (get-or memo k nil)) (nd (tensor-node c))
+             (known (and (pairp e) (or (eq c (car e))
+                         (and (not (tensor-is-rt-p c)) (eq (tensor-dtype c) (tensor-dtype (car e)))
+                         (equal (tensor-shape c) (tensor-shape (car e)))
+                         (or (and (tensor-is-pure-p c) (pure-buf-ok-p c))
+                             (and (cadr e)
+                                  (or (and (pairp nd) (or (eq (car nd) 'op) (eq (car nd) 'tag-leaf))
+                                           (null (tensor-storage c)) (eq nd (tensor-node (car e))))
+                                      (shallow-ok-p c (car e) memo 2)))))))))
+        (twin-kids (cdr ins) memo wide (if (or known (and (not wide) (node-seen-p c acc))) acc (cons c acc))))))
+  ;; True iff a lone child expands again, which makes its parent a deep chain worth remembering.
+  ;; Wide children count too, since forgetting five-input concat chains re-walked them per repeat.
+  (def- kid-expands-p ((c Tensor) (memo any)) -> bool
+    (let ((nd (tensor-node c)))
+      (and (pairp nd) (or (eq (car nd) 'tag-leaf) (and (eq (car nd) 'op) (pairp (cddr nd)) (fx>= (tensor-list-len (at nd 2) 0) 0)
+                                                       (pairp (twin-kids (at nd 2) memo t nil)))))))
+  ;; Constructors resolve a reshape first, so attrs hold exactly the declared shape and the source holds
+  ;; that many elements (unsqueeze and squeeze included). A crafted (3 2) target under a (1 6) declaration
+  ;; would otherwise evaluate from the declaration and lose the lie entirely.
+  (def- reshape-node-ok-p ((x Tensor) (node any)) -> bool
+    (let ((a (at node 3)) (ins (at node 2)))
+      (and (tensor-list-n-p ins 1) (pairp a) (null (cdr a)) (equal (car a) (tensor-shape x))
+           (shf/fast-shape-valid-p (tensor-shape x)) (shf/fast-shape-valid-p (tensor-shape (car ins)))
+           (fx= (tensor-numel x) (tensor-numel (car ins))))))
+  ;; Explicit-stack postorder walk with a caller-supplied kernel and 120-bit ID memo (realized validated . twins).
+  ;; A buffer cannot validate its lazy history. Walk an unvalidated twin cold, re-run differing nodes and views,
+  ;; and reuse congruent results. Remember branching and deep twins to avoid exponential DAG walks, and wide
+  ;; twins while checking the list costs less than rechecking the inputs.
+  (def- (eval-dag-loop !e) ((stack (list (pair any Tensor))) (memo any) (kernel (fn (Tensor any any) any !e))) -> any !e
     (if (null stack)
       memo
-      (let* ((top (car stack))
-             (done-p (car top))
-             (x (cdr top))
-             (rest (cdr stack))
-             (key (cons (tensor-id-lo x) (tensor-id-hi x))))
+      (let* ((top (car stack)) (done-p (car top)) (x (cdr top)) (rest (cdr stack))
+             (key (tensor-id x)) (node (tensor-node x)))
         (cond
-          ((has memo key) (eval-dag-loop rest memo))
-          (done-p
-           (let ((node (tensor-node x)))
-             (if (and (pairp node) (eq (car node) 'tag-leaf))
-               (let* ((primal (car (cdr node)))
-                      (pk (cons (tensor-id-lo primal) (tensor-id-hi primal))))
-                 (eval-dag-loop rest (put memo key (get memo pk))))
-               (let* ((fused (node-pure-fuse node ""))
-                      (real-ins (eval-lookup-ins (if (null fused) (at node 2) (cadr fused)) memo '()))
-                      (out (if (null fused)
-                             (eval-op-node x (cadr node) real-ins (at node 3) "")
-                             (realize-with-pvec x
-                               (let ((pvs (collect-pvecs-loop real-ins nil nil))
-                                     (verb (car fused))
-                                     (fargs (car (cddr fused))))
-                                 (funcall verb pvs fargs))))))
-                 (eval-dag-loop rest (put memo key out))))))
-          ((tensor-is-pure-p x) (eval-dag-loop rest (put memo key x)))
+          ((or (eq done-p 'twin) (and done-p (not (has memo key))))
+           (if (and done-p (not (eq done-p 'twin)) (eq (car node) 'tag-leaf))
+             (let ((e (get memo (tensor-id (cadr node)))))
+               (if (and (eq (tensor-dtype x) (tensor-dtype (car e))) (equal (tensor-shape x) (tensor-shape (car e))))
+                 (eval-dag-loop rest (put memo key e) kernel)
+                 (error "ml-eval-pure: tensor descriptor mismatch")))
+             (let* ((op (cadr node)) (fused (node-pure-fuse node ""))
+                    (eins (eval-node-ins x node fused))
+                    (ins (eval-lookup-ins eins memo '()))
+                    (_rs (if (or (not (eq op 'reshape)) (reshape-node-ok-p x node)) t
+                           (error "ml-eval-pure: tensor descriptor mismatch")))
+                    (deferred (or (eq op 'istft-f64) (eq op 'conv-transpose2d)))
+                    (r (if (or deferred (not (null fused))) (kernel x fused ins) 'primitive))
+                    ;; A primitive fallback for where-cmp has (a b x y) in the memo but needs
+                    ;; (cond x y). One sub-walk over the node's own inputs builds just the cond,
+                    ;; since a, b, x, and y are memo hits, and it's one level deep by construction.
+                    (memo2 (if (and (eq r 'primitive) (not (eq eins (at node 2))))
+                             (eval-dag-loop (eval-push-ins (reverse (at node 2)) '()) memo kernel)
+                             memo))
+                    (out (if (eq r 'primitive)
+                           (eval-op-node x op (if (eq eins (at node 2)) ins (eval-lookup-ins (at node 2) memo2 '())) (at node 3) "")
+                           (realize-with-pvec x r))))
+               ;; A twin's declaration already matched its entry; views and contiguous take the source dtype.
+               ;; pure-buf-ok-p also makes the buffer cover the declaration, in a type the dtype
+               ;; allows; packed bf16 alone is exempt, since its buffers are f32-vecs, not pvecs.
+               (if (and (eq (tensor-dtype out) (tensor-dtype x)) (equal (tensor-shape out) (tensor-shape x))
+                        (pure-buf-ok-p out)
+                        (or (not (case op ((transpose permute slice expand reshape contiguous) t) (else nil)))
+                            (eq (tensor-dtype (car ins)) (tensor-dtype x))))
+                 (eval-dag-loop rest (if (eq done-p 'twin) memo2 (put memo2 key (list out t))) kernel)
+                 (error "ml-eval-pure: tensor descriptor mismatch")))))
+          ((has memo key)
+           (let* ((entry (get memo key)) (prev (car entry)) (twins (cdr (cdr entry)))
+                  (op-p (and (pairp node) (eq (car node) 'op)))
+                  (live (and (pairp node) (or op-p (eq (car node) 'tag-leaf)) (not (tensor-is-pure-p x))))
+                  (unval (and live (not (cadr entry))))
+                  (twin (and live (or unval (not (or (eq node (tensor-node prev)) (node-seen-p node twins))))))
+                  (fused (if op-p (node-pure-fuse node "") nil)))
+             (cond
+               ((tensor-is-rt-p x) (error "ml-eval-pure: cannot evaluate rt-handle tensor purely"))
+               ((not (and (eq (tensor-dtype x) (tensor-dtype prev)) (equal (tensor-shape x) (tensor-shape prev))))
+                (error "ml-eval-pure: tensor descriptor mismatch"))
+               ((not live) (cond ((not (tensor-is-pure-p x))
+                                   (error (if (tensor-is-symbolic-p x) "ml-eval-pure: cannot evaluate symbolic tensor"
+                                            "ml-eval-pure: unknown tensor node")))
+                                 ((pure-buf-ok-p x) nil)
+                                 (t (error "ml-eval-pure: malformed pure buffer"))))
+               ((and (eq (car node) 'tag-leaf)
+                     (not (and (tensor-p (cadr node)) (eq (tensor-dtype x) (tensor-dtype (cadr node)))
+                               (equal (tensor-shape x) (tensor-shape (cadr node))))))
+                (error "ml-eval-pure: tensor descriptor mismatch"))
+               ((not (and twin op-p)) nil)
+               ((or (eq (cadr node) 'istft-f64) (eq (cadr node) 'conv-transpose2d)) (kernel x fused nil))
+               ((not (null fused)) (kernel x fused 'validate))
+               (t (check-primitive-node x node)))
+             (if (not twin)
+               (eval-dag-loop rest memo kernel)
+               (let* ((ins (if op-p (eval-node-ins x node fused) (list (cadr node)))) (n (length ins))
+                      (kids (twin-kids ins memo (fx> n 4) nil)) (branching (and (pairp kids) (pairp (cdr kids))))
+                      (deep (and (pairp kids) (null (cdr kids)) (kid-expands-p (car kids) memo)))
+                      (keep (or branching deep (and (fx> n 4) (fx< (length twins) (if (fx> n 64) n 64)))))
+                      (rerun (and op-p (or unval (case (cadr node) ((transpose permute slice expand) t) (else nil))
+                                           (not (node-congruent-p x prev)))))
+                      ;; The validated node replaces an unexamined realized history, so later twins
+                      ;; only ever compare themselves against a node this walk actually checked.
+                      (prev2 (if unval (make-tensor (car key) (cdr key) (tensor-dtype prev) (tensor-shape prev)
+                                                    (tensor-strides prev) (tensor-offset prev) (tensor-storage prev) node)
+                               prev)))
+                 (eval-dag-loop (eval-push-ins kids (if rerun (cons (cons 'twin x) rest) rest))
+                                (if (or keep unval) (put memo key (cons prev2 (cons t (if keep (cons node twins) twins)))) memo)
+                                kernel)))))
+          ((tensor-is-pure-p x)
+           (if (pure-buf-ok-p x)
+             (eval-dag-loop rest (put memo key (list x (not (and (pairp node)
+                                                                 (or (eq (car node) 'op) (eq (car node) 'tag-leaf)))))) kernel)
+             (error "ml-eval-pure: malformed pure buffer")))
           ((tensor-is-symbolic-p x) (error "ml-eval-pure: cannot evaluate symbolic tensor"))
           ((tensor-is-rt-p x) (error "ml-eval-pure: cannot evaluate rt-handle tensor purely"))
-          ((and (pairp (tensor-node x)) (eq (car (tensor-node x)) 'tag-leaf))
-           (eval-dag-loop (cons (cons nil (car (cdr (tensor-node x)))) (cons (cons t x) rest)) memo))
-          ((and (pairp (tensor-node x)) (eq (car (tensor-node x)) 'op))
-           (let* ((node (tensor-node x))
-                  (fused (node-pure-fuse node ""))
-                  (ins (if (not (null fused)) (cadr fused) (at node 2))))
-             (eval-dag-loop (eval-push-ins (reverse ins) (cons (cons t x) rest)) memo)))
+          ((and (pairp node) (eq (car node) 'tag-leaf))
+           (eval-dag-loop (cons (cons nil (cadr node)) (cons (cons t x) rest)) memo kernel))
+          ((and (pairp node) (eq (car node) 'op))
+           (let* ((op (cadr node)) (fused (node-pure-fuse node "")) (ins (eval-node-ins x node fused)))
+             (cond ((or (eq op 'istft-f64) (eq op 'conv-transpose2d)) (kernel x fused nil))
+                   ((null fused) (check-primitive-node x node))
+                   ;; Reject forged over-cap matrix hints before materializing either operand.
+                   ((or (eq op 'matmul) (eq op 'bmm)) (kernel x fused 'validate))
+                   (t nil))
+             (eval-dag-loop (eval-push-ins (reverse ins) (cons (cons t x) rest)) memo kernel)))
           (t (error "ml-eval-pure: unknown tensor node"))))))
-
-  ;; Evaluates a Tensor or list of Tensors purely in-process with 120-bit ID memoization (O(1) stack).
-  (def ml-eval-pure ((target any)) -> any
+  ;; Shares one traversal and memo across primitive and opt-in evaluators, preserving original nodes even for views.
+  (def (ml-eval-with !e) ((target any) (kernel (fn (Tensor any any) any !e))) -> any !e
     (if (tensor-p target)
-      (let ((memo (eval-dag-loop (list (cons nil target)) (map))))
-        (get memo (cons (tensor-id-lo target) (tensor-id-hi target))))
-      (let ((memo (eval-dag-loop (eval-push-ins (reverse target) '()) (map))))
-        (eval-lookup-ins target memo '())))))
+      (car (get (eval-dag-loop (list (cons nil target)) (map) kernel) (tensor-id target)))
+      (eval-lookup-ins target (eval-dag-loop (eval-push-ins (reverse target) '()) (map) kernel) '())))
+  ;; Derives a reduction's exact output shape; ax -1 reduces every axis.
+  (def- reduce-out-shape ((sh any) (ax i64) (keep bool) (i i64)) -> any
+    (cond ((null sh) nil)
+          ((or (fx< ax 0) (fx= i ax))
+           (let ((rest (reduce-out-shape (cdr sh) ax keep (fx+ i 1))))
+             (if keep (cons 1 rest) rest)))
+          (t (cons (car sh) (reduce-out-shape (cdr sh) ax keep (fx+ i 1))))))
+  ;; True iff a reduction declares exactly the shape its input, axis, and keepdim derive; missing attrs are nil.
+  (def- reduction-shape-p ((x Tensor) (ins any) (a any)) -> bool
+    (and (pairp ins) (null (cdr ins))
+         (let* ((ax (car a)) (kd (cadr a)) (sh (tensor-shape (car ins))))
+           (and (or (eq kd t) (null kd))
+                (or (null ax) (and (fixnump ax) (fx< ax (length sh)) (fx>= ax (fx- 0 (length sh)))))
+                (equal (tensor-shape x) (reduce-out-shape sh (cond ((null ax) -1) ((fx< ax 0) (fx+ (length sh) ax)) (t ax)) kd 0))))))
+  ;; True iff xs is a proper list of exactly n elements.
+  (def- flat-list-p ((xs any) (n i64)) -> bool (if (fx= n 0) (null xs) (and (pairp xs) (flat-list-p (cdr xs) (fx- n 1)))))
+  ;; True iff xs is a proper list of non-negative fixnum dimensions under the constructors' bound.
+  (def- flat-dims-p ((xs any)) -> bool
+    (cond ((null xs) t) ((pairp xs) (and (fixnump (car xs)) (fx>= (car xs) 0) (fx<= (car xs) 1125899906842623) (flat-dims-p (cdr xs)))) (t nil)))
+  ;; Multiplies the first n validated dimensions, carrying -1 past the bound so a later zero still wins.
+  (def- flat-prod ((xs any) (n i64) (acc i64)) -> i64
+    (if (fx<= n 0) acc
+      (let ((d (car xs)))
+        (cond ((fx= d 0) 0) ((fx< acc 0) (flat-prod (cdr xs) (fx- n 1) acc))
+              ((fx> acc (fx/ 1125899906842623 d)) (flat-prod (cdr xs) (fx- n 1) -1))
+              (t (flat-prod (cdr xs) (fx- n 1) (fx* acc d)))))))
+  ;; A shape's element count, or -1 when malformed or past the bound; flat-range does dimensions [i, j).
+  (def- flat-numel ((sh any)) -> i64 (if (flat-dims-p sh) (flat-prod sh (length sh) 1) -1))
+  ;; Multiplies dimensions [i, j) of a validated shape, returning -1 past the bound.
+  (def- flat-range ((sh any) (i i64) (j i64)) -> i64 (flat-prod (list-drop-i64 sh i) (fx- j i) 1))
+  ;; True iff n fits the packed-vector cap the flat constructors apply.
+  (def- flat-cap-p ((n i64)) -> bool (and (fx>= n 0) (fx<= n 33554432)))
+  ;; True iff a's dimensions match b's leading dimensions, apart from the skipped axis.
+  (def- flat-dims-eq-p ((a any) (b any) (i i64) (skip i64)) -> bool
+    (cond ((null a) t) ((pairp b) (and (or (fx= i skip) (fx= (car a) (car b))) (flat-dims-eq-p (cdr a) (cdr b) (fx+ i 1) skip))) (t nil)))
+  ;; True iff every concat input shares the reference dtype, rank, and non-axis dimensions.
+  (def- flat-concat-p ((shapes any) (dts any) (ref any) (dt sym) (ax i64)) -> bool
+    (or (null shapes) (and (pairp dts) (eq (car dts) dt) (fx= (length (car shapes)) (length ref))
+                           (flat-dims-eq-p ref (car shapes) 0 ax) (flat-concat-p (cdr shapes) (cdr dts) ref dt ax))))
+  ;; True iff every input shape is a proper list of bounded dimensions. flat-sum totals axis lengths.
+  (def- flat-shapes-p ((shapes any)) -> bool (or (null shapes) (and (flat-dims-p (car shapes)) (flat-shapes-p (cdr shapes)))))
+  ;; Sums validated concat axis lengths.
+  (def- flat-sum ((xs any) (acc i64)) -> i64 (if (null xs) acc (flat-sum (cdr xs) (fx+ acc (car xs)))))
+  ;; Re-derive the only permissible hint once for all evaluators and capture. Keeping this here
+  ;; lets primitive-only programs check the entire schema without importing the opt-in kernels.
+  (def- flat-expected ((x Tensor) (eins any)) -> any
+    (let* ((nd (tensor-node x)) (op (cadr nd)) (attrs (at nd 3)) (odt (tensor-dtype x)) (osh (tensor-shape x))
+           (shapes (collect-shapes-loop eins nil)) (dts (collect-dtypes-loop eins nil)) (out-n (flat-numel osh)) (n (length shapes)))
+      (if (not (and (flat-cap-p out-n) (pairp shapes) (flat-shapes-p shapes)
+                    (or (eq odt 'f32) (eq odt 'f64) (and (eq odt 'bool) (case op ((eq ne lt le gt ge) t) (else nil))))))
+        nil
+        (case op
+          ((neg abs exp log rsqrt tanh sigmoid relu silu gelu sin cos)
+           (if (and (null attrs) (fx= n 1) (eq (car dts) odt) (fx= (flat-numel (car shapes)) out-n))
+             (if (or (eq op 'relu) (eq op 'silu)) (list op odt) (list 'unary odt op)) nil))
+          ((sum reduce-max)
+           (if (and (fx= n 1) (eq (car dts) odt) (flat-list-p attrs 2) (or (null (car attrs)) (fixnump (car attrs)))
+                    (or (eq (cadr attrs) t) (null (cadr attrs))))
+             (let* ((sh (car shapes)) (ax (car attrs))
+                    (dims (cond ((null ax) (list 1 (flat-numel sh) 1))
+                                ((and (fx>= ax 0) (fx< ax (length sh)))
+                                 (list (flat-range sh 0 ax) (at sh ax) (flat-range sh (fx+ ax 1) (length sh))))
+                                (t nil))))
+               (if (and (pairp dims) (fx>= (car dims) 0) (fx>= (at dims 2) 0) (flat-cap-p (flat-numel sh))
+                        (equal osh (reduce-out-shape sh (if (null ax) -1 ax) (cadr attrs) 0))
+                        (fx= out-n (flat-prod (list (car dims) (at dims 2)) 2 1)) (or (eq op 'sum) (fx> (cadr dims) 0)))
+                 (cons op (cons odt dims)) nil)) nil))
+          ((eq ne lt le gt ge)
+           (if (and (null attrs) (eq odt 'bool) (equal shapes (list osh osh))
+                    (or (eq (car dts) 'f32) (eq (car dts) 'f64)) (eq (cadr dts) (car dts)))
+             (list 'cmp op (car dts)) nil))
+          (where
+           (let ((cop (where-cmp-op x eins)))
+             (cond ((and (not (null cop)) (null attrs) (equal shapes (list osh osh osh osh)) (equal dts (list odt odt odt odt)))
+                    (list 'where-cmp cop odt))
+                   ((and (null attrs) (equal shapes (list osh osh osh)) (eq (car dts) 'bool)
+                         (eq (cadr dts) odt) (eq (at dts 2) odt)) (list 'where odt out-n))
+                   (t nil))))
+          ((matmul bmm)
+           (if (and (null attrs) (fx= n 2) (eq (car dts) odt) (eq (cadr dts) odt))
+             (kern/flat-mm-args op odt (car shapes) (cadr shapes) osh) nil))
+          (gather
+           (if (and (null attrs) (fx= n 2) (eq (car dts) odt) (or (eq (cadr dts) 'i32) (eq (cadr dts) 'i64))
+                    (fx>= (length (car shapes)) 2))
+             (let* ((tsh (car shapes)) (row (flat-range tsh 1 (length tsh))) (ids (flat-numel (cadr shapes))))
+               (if (and (fx>= row 0) (fx>= ids 0) (flat-cap-p (flat-numel tsh)) (fx= out-n (flat-prod (list ids row) 2 1)))
+                 (list 'gather odt (car tsh) row ids) nil)) nil))
+          (scatter-add
+           (if (and (fx= n 2) (flat-list-p attrs 1) (fixnump (car attrs)) (or (eq (car dts) 'i32) (eq (car dts) 'i64))
+                    (eq (cadr dts) odt) (fx>= (length (cadr shapes)) (length (car shapes)))
+                    (flat-dims-eq-p (car shapes) (cadr shapes) 0 -1))
+             (let* ((rows (car attrs)) (cols (flat-range (cadr shapes) (length (car shapes)) (length (cadr shapes))))
+                    (cnt (flat-numel (car shapes))))
+               (if (and (fx>= rows 0) (fx>= cols 0) (fx>= cnt 0) (flat-cap-p (flat-numel (cadr shapes)))
+                        (fx= out-n (flat-prod (list rows cols) 2 1))) (list 'scatter-add odt rows cols cnt) nil)) nil))
+          (concat
+           (if (and (flat-list-p attrs 1) (fixnump (car attrs)) (fx>= (car attrs) 0) (fx< (car attrs) (length (car shapes)))
+                    (flat-concat-p shapes dts (car shapes) odt (car attrs)))
+             (let* ((ref (car shapes)) (ax (car attrs)) (outer (flat-range ref 0 ax))
+                    (inner (flat-range ref (fx+ ax 1) (length ref))) (lens (collect-axis-lens-loop eins ax nil)))
+               (if (and (fx>= outer 0) (fx>= inner 0) (fx= out-n (flat-prod (list outer inner (flat-sum lens 0)) 3 1)))
+                 (list 'concat odt outer inner lens out-n) nil)) nil))
+          (else nil)))))
+  ;; True iff realized inputs hand a flat kernel buffers their dtypes allow. Materializing a strided
+  ;; or offset input always yields a pvec of the declared count, so only a contiguous exact buffer,
+  ;; which a kernel would read as it is, can carry the wrong type (an f32-vec of i64 indices, say).
+  (def- flat-bufs-ok-p ((ts any)) -> bool
+    (or (null ts) (and (let ((t (car ts)))
+                         (or (not (and (tensor-contiguous-p t) (fx= (tensor-offset t) 0)
+                                       (fx= (kern/pure-buf-len (tensor-pure-vec t)) (tensor-numel t))))
+                             (pure-type-ok-p t))) (flat-bufs-ok-p (cdr ts)))))
+  ;; Only where-cmp may name a different input list. Its derivation ties all four inputs to
+  ;; the comparison and branches by identity. Never trust an earlier check of a same-ID twin.
+  (def check-flat-hint ((x Tensor) (fused any)) -> bool
+    (let* ((nd (tensor-node x)) (args (flat-args fused)) (hins (if (pairp args) (cadr fused) nil)))
+      (if (and (pairp hins) (primitive-node-p x nd)
+               (if (eq (car args) 'where-cmp) (tensor-list-n-p hins 4) (eq (at nd 2) hins))
+               (pure-types-ok-p hins) (equal args (flat-expected x hins)))
+        t (error "ml-eval-pure: invalid flat hint"))))
+  ;; Validate data-only hints but execute the primitive itself, without linking opt-in kernels.
+  (def- require-ops ((x Tensor) (fused any) (ins any)) -> any
+    (if (and (pairp fused) (eq (car fused) 'flat))
+      (if (and (check-flat-hint x fused) (or (not (pairp ins)) (flat-bufs-ok-p ins)))
+        'primitive (error "ml-eval-pure: invalid flat buffer"))
+      (error "ml-eval-pure: op requires ml.ops/ml-eval-pure")))
+  ;; Collects contiguous buffers for realized inputs, as pvecs when a deferred kernel needs them.
+  ;; Kernels call this themselves, so the primitive evaluator never materializes a hint's inputs.
+  (def ml-eval-bufs ((ins (list Tensor)) (as-pvec bool)) -> (list any) (collect-pvecs-loop ins as-pvec nil))
+  ;; Evaluates primitive Tensor DAGs or lists of them, validating flat hints before running
+  ;; each node itself. Fused and deferred ops still require ml.ops/ml-eval-pure.
+  (def ml-eval-pure ((target any)) -> any (ml-eval-with target require-ops)))

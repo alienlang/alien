@@ -183,7 +183,7 @@
            (tpsw (if (null psw-opt)
                    nil
                    (ten/tensor-from-f32-list (list nnz-t)
-                                             (list-take nnz-t (list-drop psw-off (ten/tensor-to-list psw-opt))))))
+                                             (list-take nnz-t (list-drop psw-off (ops/tensor-to-list psw-opt))))))
            (ref-fwd-t (ops/t-embedding-bag tbl ti to tpsw mode-sym))
            (tdout-vals (extract-table-from-btd dout-flat 0 batch n-tables t-idx d '()))
            (tdout-t (ten/tensor-from-f32-list (list batch d) tdout-vals))
@@ -195,8 +195,8 @@
            (_fr2 (rt/rt-free sess (ten/tensor-rt-handle (car (cdr r-ref)))))
            (tbe-slice (extract-table-from-btd fwd-vals 0 batch n-tables t-idx d '()))
            (_chk-f (assert-allclose (cat "tbe fwd t=" (str t-idx) " " label) rf-vals tbe-slice 1e-5))
-           (active-flags (make-active-flags 0 v (ten/tensor-to-list ti) '()))
-           (ref-ada (ref-rowwise-adagrad-table (ten/tensor-to-list tbl) rg-vals
+           (active-flags (make-active-flags 0 v (ops/tensor-to-list ti) '()))
+           (ref-ada (ref-rowwise-adagrad-table (ops/tensor-to-list tbl) rg-vals
                                                (make-const-f64 v 0.05 '()) active-flags
                                                v d lr eps wd '() '()))
            (tbe-w-slice (list-take (fx* v d) (list-drop (fx* row-off d) new-w-vals)))
@@ -713,7 +713,7 @@
          (deq4-vals (assert-ok "dl deq4 fwd" (xrt/ml-to-host-list! sess
                                                (ten/tensor-from-rt-handle deq4-fwd-h 'f32 (list batch n-tables d)))))
          ;; Pure quantize -> dequantize roundtrip accuracy check
-         (flat-list (ten/tensor-to-list flat-w))
+         (flat-list (ops/tensor-to-list flat-w))
          (ref8 (tbe/tbe-quantize-int8-ref flat-list total-rows d))
          (ref8-deq (tbe/tbe-dequantize-int8-ref (car ref8) (cdr ref8) total-rows d))
          (ref4 (tbe/tbe-quantize-int4-ref flat-list total-rows d))
@@ -1019,8 +1019,8 @@
 ;; Builds a CSR batch with nonzero offsets[0]=3 and poison out-of-range prefix/suffix indices.
 (def make-nonzero-off0-csr (v global-b seed)
   (let* ((base (make-dist-csr v global-b seed))
-         (vals (append '(-99 9999 -1) (append (ten/tensor-to-list (car base)) '(888 -7))))
-         (offs (add-i64-all (ten/tensor-to-list (cdr base)) 3 '())))
+         (vals (append '(-99 9999 -1) (append (ops/tensor-to-list (car base)) '(888 -7))))
+         (offs (add-i64-all (ops/tensor-to-list (cdr base)) 3 '())))
     (cons (ten/tensor-from-i64-list (list (length vals)) vals)
           (ten/tensor-from-i64-list (list (length offs)) offs))))
 
