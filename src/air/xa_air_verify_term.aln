@@ -66,11 +66,18 @@
        (if (not (eq (xa-air-v-op-tag a) 'sw-arm))
          (xa-air-v-push-err errs fn-name blk-name src "switch arm must be sw-arm")
          (let ((k (xa-air-v-op-arg1 a)))
-           (if (xa-sb-has-p k seen-keys)
-             (xa-air-v-check-switch-arms (cdr rest) seen-keys fn-name blk-name src
-               (xa-air-v-push-err errs fn-name blk-name src
-                 (cat "Duplicate switch arm key " (format-sexp k))))
-             (xa-air-v-check-switch-arms (cdr rest) (xa-sb-put k t seen-keys) fn-name blk-name src errs))))))))
+           (cond
+             ((not (xa-air-v-sw-key-ok-p k))
+              (xa-air-v-check-switch-arms (cdr rest) seen-keys fn-name blk-name src
+                (xa-air-v-push-err errs fn-name blk-name src
+                  (cat "Invalid switch arm key " (format-sexp k)))))
+             ((xa-sb-has-p k seen-keys)
+              (xa-air-v-check-switch-arms (cdr rest) seen-keys fn-name blk-name src
+                (xa-air-v-push-err errs fn-name blk-name src
+                  (cat "Duplicate switch arm key " (format-sexp k)))))
+             (t
+              (xa-air-v-check-switch-arms (cdr rest) (xa-sb-put k t seen-keys)
+                fn-name blk-name src errs)))))))))
 ;;; Strided AoS 4-Field i32-vec Conditional Clamp-Reflect SIMD Loop Vectorizer
 ;; Match `(l.loadx (type i32) base iv (i 4) (i 11|15|19|23))`, returning `(base . off)` or nil.
 (def- xa-air-opt-ac-loadx-ok (ins (ivnm str))
@@ -2835,3 +2842,115 @@
           (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
             (xa-air-gels-rw-iv iv 0 (vec-len iv) fname tgt-nm pidx nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
           acc)))))
+
+;; True when `x` is a string or symbol identifier (rejects NaN, numbers, pairs, vectors).
+(def xa-air-v-ident-ok-p (x) -> bool (or (stringp x) (symbolp x)))
+
+;; True when `k` is a valid switch-arm key (integer, non-empty string, or symbol).
+(def xa-air-v-sw-key-ok-p (k) -> bool
+  (or (and (numberp k) (null (f64p k)))
+      (and (stringp k) (fx> (len k) 0))
+      (symbolp k)))
+
+;; Prepends vector elements `i..end-1` onto `acc` in reverse order.
+(def xa-air-v-vec-prefix-rev (v (i i64) (end i64) acc)
+  (if (fx>= i end) acc
+    (xa-air-v-vec-prefix-rev v (fx+ i 1) end (cons (vec-ref v i) acc))))
+
+;; Normalizes a block sequence and any list-backed inst sequences to vectors once.
+(def xa-air-v-norm-blks (blocks)
+  (cond
+    ((vecp blocks) (car (cdr (xa-air-v-blks-walk blocks 0 (vec-len blocks) nil nil nil nil))))
+    ((xa-air-proper-list-p blocks)
+     (let ((bvec (xa-air-list-to-vec blocks)))
+       (car (cdr (xa-air-v-blks-walk bvec 0 (vec-len bvec) nil nil nil nil)))))
+    (t blocks)))
+
+;; Verifies every entry in `valtbl` has an identifier key and proper list payload.
+(def xa-air-v-precheck-valtbl-loop (ks valtbl fn-name errs)
+  (if (null ks)
+    errs
+    (let* ((k (car ks))
+           (e1 (if (and (xa-air-v-ident-ok-p k) (xa-air-proper-list-p (get valtbl k)))
+                 errs
+                 (xa-air-v-push-err errs fn-name nil nil
+                   (cat "Malformed valtbl entry for " (str k))))))
+      (xa-air-v-precheck-valtbl-loop (cdr ks) valtbl fn-name e1))))
+
+;; Checks that a param or dst list and each `(name type [facts])` spec are well-shaped.
+(def xa-air-v-check-specs-proper (xs (max-len i64) fn-name blk-name msg errs)
+  (cond
+    ((null xs) errs)
+    ((not (pairp xs)) (xa-air-v-push-err errs fn-name blk-name nil msg))
+    (t
+     (let* ((p (car xs))
+            (ok (and (xa-air-v-list-rec-ok-p p 2) (fx<= (xa-list-len p) max-len)
+                     (xa-air-v-ident-ok-p (car p))))
+            (e1 (if ok errs (xa-air-v-push-err errs fn-name blk-name nil msg))))
+       (xa-air-v-check-specs-proper (cdr xs) max-len fn-name blk-name msg e1)))))
+
+;; Checks operand lists, operand record payloads, and nested blk-ref/sw-arm arg lists.
+(def xa-air-v-check-ops-proper (ops fn-name blk-name ctx errs)
+  (cond
+    ((null ops) errs)
+    ((not (pairp ops))
+     (xa-air-v-push-err errs fn-name blk-name nil (cat "Malformed operand list in " ctx)))
+    (t
+     (let* ((op (car ops))
+            (tg (xa-air-v-op-tag op))
+            (bref (cond
+                    ((eq tg 'blk-ref) op)
+                    ((and (eq tg 'sw-arm)
+                          (eq (xa-air-v-op-tag (xa-air-v-op-arg2 op)) 'blk-ref))
+                     (xa-air-v-op-arg2 op))
+                    (t nil)))
+            (ok (and (pairp op) (xa-air-proper-list-p op) (symbolp tg)
+                     (let ((n (xa-list-len op)))
+                       (cond
+                         ((or (eq tg 'var) (eq tg 'imm-sym) (eq tg 'imm-data)
+                              (eq tg 'imm-kind))
+                          (and (fx= n 2) (xa-air-v-ident-ok-p (nth 1 op))))
+                         ((eq tg 'imm-i)
+                          (and (fx= n 2) (let ((v (nth 1 op)))
+                                           (and (numberp v) (null (f64p v))))))
+                         ((eq tg 'imm-f)
+                          (and (fx= n 2) (let ((v (nth 1 op))) (or (stringp v) (numberp v)))))
+                         ((or (eq tg 'imm-nil) (eq tg 'imm-t)) (fx= n 1))
+                         ((eq tg 'imm-str) (and (fx= n 2) (stringp (nth 1 op))))
+                         ((or (eq tg 'imm-type) (eq tg 'imm-fact)) (fx= n 2))
+                         ((eq tg 'blk-ref) (and (fx= n 3) (xa-air-v-ident-ok-p (nth 1 op))))
+                         ((eq tg 'sw-arm)
+                          (and (fx= n 3) (xa-air-v-sw-key-ok-p (nth 1 op))
+                               (or (null bref)
+                                   (and (xa-air-proper-list-p bref)
+                                        (fx= (xa-list-len bref) 3)
+                                        (xa-air-v-ident-ok-p (nth 1 bref))))))
+                         (t t)))))
+            (e0 (xa-air-v-err-if ok errs (vec fn-name blk-name)
+                  (cat "Malformed operand record in " ctx)))
+            (bargs (if (null bref) nil (xa-air-v-op-arg2 bref)))
+            (bargs-ok (or (null bref) (xa-air-proper-list-p bargs)))
+            (e1 (if bargs-ok
+                  e0
+                  (xa-air-v-push-err e0 fn-name blk-name nil
+                    (cat "Malformed blk-ref arg list in " ctx))))
+            (nxt (if (and (not (null bref)) bargs-ok (pairp bargs))
+                   (xa-append-fast bargs (cdr ops))
+                   (cdr ops))))
+       (xa-air-v-check-ops-proper nxt fn-name blk-name ctx e1)))))
+
+;; Pre-checks instruction records in a vector and validates dsts/args shapes.
+(def xa-air-v-precheck-insts-vec (insts (i i64) (n i64) fn-name blk-name errs)
+  (if (fx>= i n)
+    errs
+    (let ((ins (vec-ref insts i)))
+      (if (not (and (xa-air-v-rec-ok-p ins 7)
+                    (eq (if (vecp ins) (vec-ref ins 0) (car ins)) 'air-inst)
+                    (xa-air-v-ident-ok-p (xa-air-inst-op ins))))
+        (xa-air-v-precheck-insts-vec insts (fx+ i 1) n fn-name blk-name
+          (xa-air-v-push-err errs fn-name blk-name nil "Malformed instruction record"))
+        (->> errs
+          (xa-air-v-check-specs-proper (xa-air-inst-dsts ins) 2 fn-name blk-name
+            "Malformed dsts list in instruction")
+          (xa-air-v-check-ops-proper (xa-air-inst-args ins) fn-name blk-name "instruction")
+          (xa-air-v-precheck-insts-vec insts (fx+ i 1) n fn-name blk-name))))))

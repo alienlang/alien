@@ -756,27 +756,22 @@
 (def- xa-acr-verify-merge (res-vec i n acc)
   (if (fx>= i n) acc (xa-acr-verify-merge res-vec (fx+ i 1) n (xa-append-fast (at res-vec i) acc))))
 
-;; Parallel twin of xa-air-verify-mod-opts: the same module-level data, name and entry-alias checks, then every
-;; function verified in contiguous parallel groups, returning the identical (ok-p errors) result in order.
+;; Parallel twin of xa-air-verify-mod-opts: runs the same module prechecks, data, name, and
+;; entry-alias checks, then verifies functions in parallel groups with identical errors.
 (def xa-acr-verify-mod-par (mod allow-priv-p)
-  (let ((funcs (xa-air-mod-funcs mod)))
-    (if (not (xa-acr-pg-p funcs))
-      (xa-air-verify-mod-opts mod allow-priv-p)
-      (let* ((mod-attrs (xa-air-mod-attrs mod))
-             (ep (if (and (null allow-priv-p) (xa-air-v-has-attr-p mod-attrs "privileged"))
-                   (list (cat "[AIR verify] " (cat (str (xa-air-mod-name mod)) ": Module declares privileged attr without allow-privileged-p")))
-                   nil))
-             (mod-priv-p (and allow-priv-p (xa-air-v-has-attr-p mod-attrs "privileged")))
-             (dm-res (xa-air-v-build-data-map-opts (xa-air-mod-data mod) (map) mod-priv-p ep))
-             (data-map (car dm-res))
-             (fm-res (xa-air-v-build-fn-map funcs (map) (cdr dm-res)))
-             (fn-map (xa-air-v-attach-eff-caps funcs (car fm-res) mod-priv-p))
-             (e1b (xa-air-v-check-all-entry-aliases funcs fn-map (map) (cdr fm-res)))
-             (tasks (xa-air-ptw-mk-tasks (xa-acr-pg-fn-groups funcs (xa-acr-pg-ntasks))
-                      mod-attrs fn-map data-map allow-priv-p nil))
-             (res-vec (pmap-vec xa-acr-verify-chunk tasks))
-             (errs (reverse (xa-acr-verify-merge res-vec 0 (vec-len res-vec) e1b))))
-        (list (null errs) errs)))))
+  (if (not (and (xa-air-v-list-rec-ok-p mod 5) (eq (car mod) 'air-mod)
+                (xa-air-proper-list-p (xa-air-mod-funcs mod))
+                (xa-acr-pg-p (xa-air-mod-funcs mod))))
+    (xa-air-verify-mod-opts mod allow-priv-p)
+    (let ((pm (xa-air-v-mod-prep mod allow-priv-p nil nil)))
+      (if (null (car pm))
+        (list nil (nth 1 pm))
+        (let* ((nfuncs (nth 3 pm))
+               (tasks (xa-air-ptw-mk-tasks (xa-acr-pg-fn-groups nfuncs (xa-acr-pg-ntasks))
+                        (nth 2 pm) (nth 4 pm) (nth 5 pm) allow-priv-p nil))
+               (res-vec (pmap-vec xa-acr-verify-chunk tasks))
+               (e1c (xa-acr-verify-merge res-vec 0 (vec-len res-vec) (nth 6 pm))))
+          (xa-air-v-mod-finish mod (nth 1 pm) nfuncs e1c))))))
 
 ;; Audit lmod/cmod0b/bclo-refs0 for unsupported features, rewrite actor ops/closures, optionally
 ;; insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
