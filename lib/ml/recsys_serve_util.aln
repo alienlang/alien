@@ -23,26 +23,6 @@
   (def int-in-range-p ((v any) (lo i64) (hi i64)) -> bool
     (and (exact-int-p v) (>= v lo) (<= v hi)))
 
-  ;; Converts an exact integer or finite f64 JSON number into (ok . f64) or (err . msg), enforcing finite f32 range.
-  (def- parse-finite-f64 ((v any) (ctx str)) -> (pair sym any)
-    (cond
-      ((f64p v)
-       (cond
-         ((not (num/f64-finite-p v))
-          (cons 'err (cat ctx ": non-finite float value")))
-         ((not (num/f64-finite-p (num/f32-round v)))
-          (cons 'err (cat ctx ": float value overflows finite f32 range")))
-         (t (cons 'ok v))))
-      ((exact-int-p v)
-       (let ((fv (f64 v)))
-         (cond
-           ((not (num/f64-finite-p fv))
-            (cons 'err (cat ctx ": integer overflows finite f64 range")))
-           ((not (num/f64-finite-p (num/f32-round fv)))
-            (cons 'err (cat ctx ": integer overflows finite f32 range")))
-           (t (cons 'ok fv)))))
-      (t (cons 'err (cat ctx ": expected finite number")))))
-
   ;; Returns the last element of a non-empty list of i64.
   (def last-i64 ((xs (list i64))) -> i64
     (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
@@ -86,14 +66,21 @@
       ((equal (car segs) "..") t)
       (t (has-dotdot-seg-loop (cdr segs)))))
 
-  ;; Parses and validates dense feature vector of exact length num-dense into (list f64).
+  ;; Cold error builder. A direct error cons in the loop would let return SROA clone it at -Os.
+  (def- dense-err ((i i64) (why str)) -> (pair sym any) (cons 'err (cat "dense[" (str i) "]: " why)))
+
+  ;; Keep the original f64 after checking f32 range. Format only the first rejected feature.
+  ;; @opt-hot
   (def parse-dense-loop ((v (vec any)) (i i64) (n i64) (acc (list f64))) -> (pair sym any)
-    (if (fx>= i n)
-      (cons 'ok (reverse acc))
-      (let ((rf (parse-finite-f64 (at v i) (cat "dense[" (str i) "]"))))
-        (if (eq (car rf) 'err)
-          rf
-          (parse-dense-loop v (fx+ i 1) n (cons (cdr rf) acc))))))
+    (if (fx>= i n) (cons 'ok (reverse acc))
+      (let* ((x (at v i)) (fp (f64p x)) (y (cond (fp x) ((numberp x) (f64 x)) (t nil)))
+             (why (cond ((null y) "expected finite number")
+                        ((not (num/f64-finite-p y)) (if fp "non-finite float value" "integer overflows finite f64 range"))
+                        ((not (num/f64-finite-p (num/f32-round y)))
+                         (if fp "float value overflows finite f32 range" "integer overflows finite f32 range"))
+                        (t nil))))
+        (if why (dense-err i why)
+          (parse-dense-loop v (fx+ i 1) n (cons y acc))))))
 
   ;; Parses and validates one sparse ID bag (non-negative integers, optionally bounded by vocab).
   (def parse-sparse-bag-loop ((v (vec any)) (i i64) (n i64) (vocab i64) (tidx i64)

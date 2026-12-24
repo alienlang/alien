@@ -621,36 +621,33 @@
           ((fx= (car xs) target) (find-all-tok (cdr xs) target (fx+ i 1) (cons i acc)))
           (t (find-all-tok (cdr xs) target (fx+ i 1) acc))))
 
-  ;; Builds arithmetic sequence [start, start + n).
-  (def- arange ((start i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx<= n 0) (reverse acc) (arange (fx+ start 1) (fx- n 1) (cons start acc))))
+  ;; Prepend [start, end) to the next axis without copying its tail.
+  ;; @opt-hot
+  (def- arange ((start i64) (end i64) (acc (list i64))) -> (list i64)
+    (if (fx<= end start) acc (arange start (fx- end 1) (cons (fx- end 1) acc))))
 
-  ;; Builds H coordinate list for (lh, lw) grid shifted by base.
-  (def- grid-h-coords ((r i64) (lh i64) (lw i64) (base i64) (acc (list i64))) -> (list i64)
-    (if (fx>= r lh) (reverse acc) (grid-h-coords (fx+ r 1) lh lw base (append (_cu/rep-go (fx+ base r) lw nil) acc))))
+  ;; Prepend whole rows of equal heights, starting with the last row.
+  ;; @opt-hot
+  (def- grid-h-coords ((lh i64) (lw i64) (base i64) (acc (list i64))) -> (list i64)
+    (if (fx<= lh 0) acc (grid-h-coords (fx- lh 1) lw base (_cu/rep-go (fx+ base (fx- lh 1)) lw acc))))
 
-  ;; Builds W coordinate list for (lh, lw) grid shifted by base in O(lh*lw).
-  (def- grid-w-coords ((r i64) (lh i64) (lw i64) (base i64) (acc (list i64))) -> (list i64)
-    (if (fx>= r lh) (reverse acc) (grid-w-coords (fx+ r 1) lh lw base (arange-rev base lw acc))))
-
-  ;; Prepends base..base+n-1 in order onto acc (so reversing acc yields base..base+n-1).
-  (def- arange-rev ((start i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx<= n 0) acc (arange-rev (fx+ start 1) (fx- n 1) (cons start acc))))
+  ;; Each width row restarts at the same base.
+  ;; @opt-hot
+  (def- grid-w-coords ((lh i64) (lw i64) (base i64) (acc (list i64))) -> (list i64)
+    (if (fx<= lh 0) acc (grid-w-coords (fx- lh 1) lw base (arange base (fx+ base lw) acc))))
 
   ;; Computes (pos-3d-flat img-indices rope-delta) for a single-image multimodal prompt.
   (def vlm-compute-rope-index ((c VlmConfig) (ids (list i64)) (gh i64) (gw i64)) -> (list any)
     (let* ((sl (length ids))
-           (ed (_cu/list-index ids (vlmconfig-img-tok c) 0))
            (img-idx (find-all-tok ids (vlmconfig-img-tok c) 0 nil)))
-      (if (fx< ed 0) (let ((ar (arange 0 sl nil))) (list (append ar (append ar ar)) nil 0))
-        (let* ((ms (vlmconfig-v-merge c)) (lh (fx/ gh ms)) (lw (fx/ gw ms)) (nimg (fx* lh lw))
-               (pre (arange 0 ed nil)) (t-img (_cu/rep-go ed nimg nil)) (h-img (grid-h-coords 0 lh lw ed nil))
-               (w-img (grid-w-coords 0 lh lw ed nil)) (st (fx+ ed nimg)) (max-hw (if (fx> lh lw) lh lw))
-               (st-idx (fx+ ed max-hw)) (rem (fx- sl st)) (suf (arange st-idx rem nil))
-               (pt (append pre (append t-img suf))) (ph (append pre (append h-img suf)))
-               (pw (append pre (append w-img suf))) (max-p (if (fx> rem 0) (fx- (fx+ st-idx rem) 1) (fx- st-idx 1)))
-               (delta (fx- (fx+ max-p 1) sl)))
-          (list (append pt (append ph pw)) img-idx delta)))))
+      (if (null img-idx) (list (arange 0 sl (arange 0 sl (arange 0 sl nil))) nil 0)
+        (let* ((ed (car img-idx)) (ms (vlmconfig-v-merge c)) (lh (fx/ gh ms)) (lw (fx/ gw ms)) (nimg (fx* lh lw))
+               (st-idx (fx+ ed (if (fx> lh lw) lh lw))) (rem (fx- sl (fx+ ed nimg)))
+               (end (fx+ st-idx (if (fx> rem 0) rem 0)))
+               (pw (arange 0 ed (grid-w-coords lh lw ed (arange st-idx end nil))))
+               (ph (arange 0 ed (grid-h-coords lh lw ed (arange st-idx end pw))))
+               (pt (arange 0 ed (_cu/rep-go ed nimg (arange st-idx end ph)))))
+          (list pt img-idx (fx- end sl))))))
 
   ;; --- Multimodal LLM Engine (W4A16 CUDA-Graph Decode + MRoPE/DeepStack Prefill) ---
 

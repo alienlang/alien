@@ -115,21 +115,18 @@
 
   ;; Strict weak order on (score id ann idx): non-NaN scores descending, NaN last, ties by retrieval rank idx.
   (def- ranked-before-p ((a (list any)) (b (list any))) -> bool
-    (let* ((sa (nth 0 a))
-           (sb (nth 0 b))
-           (na (num/f64-nan-p sa))
-           (nb (num/f64-nan-p sb)))
-      (cond
-        ((and na nb) (fx< (nth 3 a) (nth 3 b)))
-        (na nil)
-        (nb t)
-        (t (or (f64> sa sb) (and (f64= sa sb) (fx< (nth 3 a) (nth 3 b))))))))
+    (let ((sa (car a)) (sb (car b)))
+      (or (f64> sa sb)
+          (if (num/f64-nan-p sb)
+            (or (not (num/f64-nan-p sa)) (fx< (nth 3 a) (nth 3 b)))
+            (and (f64= sa sb) (fx< (nth 3 a) (nth 3 b)))))))
 
-  ;; Tail-recursively merges two ranked runs.
+  ;; Once a is empty, prepend the reversed prefix directly to the untouched run b.
+  ;; @opt-hot
   (def- merge-ranked ((a (list (list any))) (b (list (list any))) (acc (list (list any)))) -> (list (list any))
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
+      ((null a) (if (null acc) b (merge-ranked nil (cons (car acc) b) (cdr acc))))
+      ((null b) (merge-ranked nil a acc))
       ((ranked-before-p (car b) (car a)) (merge-ranked a (cdr b) (cons (car b) acc)))
       (t (merge-ranked (cdr a) b (cons (car a) acc)))))
 
@@ -145,11 +142,11 @@
       (let ((h (split-ranked xs nil nil)))
         (merge-ranked (sort-ranked (car h)) (sort-ranked (cdr h)) nil))))
 
-  ;; Builds (score id ann idx) entries in retrieval order.
+  ;; The original index breaks every tie, so sorting needs no initial reversal.
+  ;; @opt-hot
   (def- rank-entries ((ids (list i64)) (anns (list f64)) (scores (list f64)) (i i64) (acc (list (list any))))
     -> (list (list any))
-    (if (or (null ids) (null scores))
-      (reverse acc)
+    (if (or (null ids) (null scores)) acc
       (rank-entries (cdr ids) (cdr anns) (cdr scores) (fx+ i 1) (cons (list (car scores) (car ids) (car anns) i) acc))))
 
   ;; Sorts candidates by ranker score (task-0 logit) descending, keeping retrieval order for ties.

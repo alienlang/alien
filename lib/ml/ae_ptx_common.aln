@@ -10,7 +10,8 @@
   (def ptx70-hdr () -> (list str)
     (list ".version 7.0\n.target sm_80\n.address_size 64\n"))
 
-  ;; Collects (f i) for i = lo .. hi-1 in order (O(N) tail-recursive).
+  ;; Keep ascending callbacks. As in for-n, bypassing cat-lines can increase nursery promotions.
+  ;; @opt-hot
   (def- range-go ((i i64) (hi i64) (f (fn (i64) (list str))) (acc (list (list str)))) -> (list str)
     (if (fx>= i hi) (pu/cat-lines (reverse acc)) (range-go (fx+ i 1) hi f (cons (funcall f i) acc))))
 

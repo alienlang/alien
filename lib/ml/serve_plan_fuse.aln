@@ -20,24 +20,25 @@
       (if-some (v (strx/parse-int-strict (sub tok 2 (len tok)))) v -1)
       -1))
 
-  ;; Number of times register i is read by any line, plus one when it is the plan output.
-  (def- uses ((ls (vec (list str))) (i i64) (out i64)) -> i64
-    (uses-loop ls (cat "r:" (str i)) 0 (if (fx= i out) 1 0)))
+  ;; Track the sole reading line, including repeated operands: -1 means unused, -2 means multiple.
+  ;; @opt-hot
+  (def- read-tokens ((ts (list str)) (ref str) (k i64) (found i64)) -> i64
+    (if (null ts) found
+      (read-tokens (cdr ts) ref k (if (equal (car ts) ref) (if (fx= found -1) k -2) found))))
 
-  ;; Tail loop of uses over lines k.., counting operand tokens equal to ref.
-  (def- uses-loop ((ls (vec (list str))) (ref str) (k i64) (acc i64)) -> i64
-    (if (fx>= k (len ls)) acc (uses-loop ls ref (fx+ k 1) (fx+ acc (count-tok (cdr (at ls k)) ref 0)))))
-
-  ;; Occurrences of ref in a token list.
-  (def- count-tok ((ts (list str)) (ref str) (acc i64)) -> i64
-    (cond ((null ts) acc) ((equal (car ts) ref) (count-tok (cdr ts) ref (fx+ acc 1))) (t (count-tok (cdr ts) ref acc))))
+  ;; Scan once for both uniqueness and location. A live output counts as a read at its producer.
+  ;; @opt-hot
+  (def- sole-reader ((ls (vec (list str))) (ref str) (k i64) (found i64)) -> i64
+    (if (fx>= k (len ls)) found
+      (sole-reader ls ref (fx+ k 1) (read-tokens (cdr (at ls k)) ref k found))))
 
   ;; GEMM_EPI view of a GEMM or GEMM_EPI producer (11 tokens), or nil for any other op.
   (def- as-epi ((ts (list str))) -> (? (list str))
     (cond
       ((and (equal (car ts) "GEMM_EPI") (fx= (len ts) 11)) ts)
       ((and (equal (car ts) "GEMM") (fx= (len ts) 8))
-       (append (list "GEMM_EPI" "none" (nth 1 ts) (nth 2 ts) "none" "none") (cdr (cdr (cdr ts)))))
+       (let* ((a (cdr ts)) (b (cdr a)))
+         (cons "GEMM_EPI" (cons "none" (cons (car a) (cons (car b) (cons "none" (cons "none" (cdr b)))))))))
       (t nil)))
 
   ;; Activations the GEMM_EPI epilogue applies with the same lane function as EW_UNARY.
@@ -70,24 +71,18 @@
   (def- set-nth ((ts (list str)) (k i64) (v str)) -> (list str)
     (cond ((null ts) nil) ((fx= k 0) (cons v (cdr ts))) (t (cons (car ts) (set-nth (cdr ts) (fx- k 1) v)))))
 
-  ;; Index of the first line after i that reads register i, or -1.
-  (def- user-of ((ls (vec (list str))) (i i64) (k i64)) -> i64
-    (cond ((fx>= k (len ls)) -1)
-          ((fx> (count-tok (cdr (at ls k)) (cat "r:" (str i)) 0) 0) k)
-          (t (user-of ls i (fx+ k 1)))))
-
   ;; Fold the sole consumer j of line i's output into i's epilogue; returns (j . fused tokens), placed at
   ;; line j (every operand of either op is defined before j), or nil when no rule applies.
   (def- fold-next ((ls (vec (list str))) (i i64) (out i64)) -> (? (pair i64 (list str)))
-    (let ((e (as-epi (at ls i))) (r (cat "r:" (str i))))
-      (if (or (null e) (not (fx= (uses ls i out) 1))) nil
-        (let* ((j (user-of ls i (fx+ i 1))) (nx (if (fx< j 0) nil (at ls j))))
+    (let ((e (as-epi (at ls i))))
+      ;; Neither rule can follow an activation. Do not rescan the plan for a finished epilogue.
+      (if (or (null e) (not (equal (nth 1 e) "none"))) nil
+        (let* ((r (cat "r:" (str i))) (j (sole-reader ls r 0 (if (fx= i out) i -1))) (nx (if (fx> j i) (at ls j) nil)))
           (cond
             ((null nx) nil)
-            ((and (equal (car nx) "EW_UNARY") (fx= (len nx) 3) (equal (nth 2 nx) r) (epi-act? (nth 1 nx))
-                  (equal (nth 1 e) "none"))
+            ((and (equal (car nx) "EW_UNARY") (fx= (len nx) 3) (equal (nth 2 nx) r) (epi-act? (nth 1 nx)))
              (cons j (set-nth e 1 (nth 1 nx))))
-            ((and (equal (car nx) "EW_BINARY") (fx= (len nx) 4) (equal (nth 1 nx) "add") (equal (nth 1 e) "none")
+            ((and (equal (car nx) "EW_BINARY") (fx= (len nx) 4) (equal (nth 1 nx) "add")
                   (equal (nth 5 e) "none") (not (equal (nth 2 nx) (nth 3 nx))))
              (let ((z (if (equal (nth 2 nx) r) (nth 3 nx) (nth 2 nx))))
                (if (res-shaped? ls (reg z) e) (cons j (set-nth e 5 z)) nil)))
@@ -104,49 +99,58 @@
   ;; When d < i the replacement lands at line i - 1, which still follows every line it reads.
   (def- drop-line ((ls (vec (list str))) (out i64) (i i64) (new (list str)) (d i64) (target str))
     -> (pair i64 (vec (list str)))
-    (let ((ys (drop-loop ls 0 i new d target nil)))
+    (let ((ys (drop-loop ls (fx- (len ls) 1) i new d target nil)))
       (cons (cond ((fx= out d) (reg target)) ((fx> out d) (fx- out 1)) (t out)) (apply vec ys))))
 
-  ;; Tail loop of drop-line.
+  ;; Visit the last line first so the renumbered rows are ready for vec without reversing.
+  ;; @opt-hot
   (def- drop-loop ((ls (vec (list str))) (k i64) (i i64) (new (list str)) (d i64) (target str) (acc (list (list str))))
     -> (list (list str))
     (cond
-      ((fx>= k (len ls)) (reverse acc))
-      ((fx= k d) (drop-loop ls (fx+ k 1) i new d target acc))
-      (t (drop-loop ls (fx+ k 1) i new d target (cons (renum (if (fx= k i) new (at ls k)) d target) acc)))))
+      ((fx< k 0) acc)
+      ((fx= k d) (drop-loop ls (fx- k 1) i new d target acc))
+      (t (drop-loop ls (fx- k 1) i new d target (cons (renum (if (fx= k i) new (at ls k)) d target) acc)))))
 
   ;; Moves a residual row-bias broadcast into the bias slot when the broadcast has no other reader.
   (def- fold-bias ((ls (vec (list str))) (out i64) (i i64)) -> (? (pair i64 (vec (list str))))
     (let ((e (at ls i)))
       (if (or (not (equal (car e) "GEMM_EPI")) (not (fx= (len e) 11)) (not (equal (nth 4 e) "none"))) nil
         (let ((z (reg (nth 5 e))))
-          (if (or (fx< z 0) (fx>= z i) (not (fx= (uses ls z out) 1))) nil
+          (if (or (fx< z 0) (fx>= z i) (fx< (sole-reader ls (cat "r:" (str z)) 0 (if (fx= z out) z -1)) 0)) nil
             (if-some (b (bias-bcast (at ls z) e))
               (drop-line ls out i (set-nth (set-nth e 4 b) 5 "none") z "none")
               nil))))))
 
-  ;; One fold anywhere in the plan, scanning from line i; nil once nothing is left to fold.
-  (def- fold-once ((ls (vec (list str))) (out i64) (i i64)) -> (? (pair i64 (vec (list str))))
+  ;; Only producers before the last elementwise row can acquire an activation or residual.
+  (def- last-ew ((ls (vec (list str))) (k i64)) -> i64
+    (if (fx<= k 0) 0
+      (let ((op (car (at ls k))))
+        (if (or (equal op "EW_UNARY") (equal op "EW_BINARY")) k (last-ew ls (fx- k 1))))))
+
+  ;; Bias broadcasts can still fold after the last elementwise row.
+  (def- fold-once ((ls (vec (list str))) (out i64) (i i64) (end i64)) -> (? (pair i64 (vec (list str))))
     (if (fx>= i (len ls)) nil
-      (let ((f (fold-next ls i out)))
+      (let ((f (if (fx< i end) (fold-next ls i out) nil)))
         (if (null f)
-          (if-some (b (fold-bias ls out i)) b (fold-once ls out (fx+ i 1)))
+          (if-some (b (fold-bias ls out i)) b (fold-once ls out (fx+ i 1) end))
           (drop-line ls out (car f) (cdr f) i "none")))))
 
   ;; Applies folds until none applies (each removes a line, so this terminates within len(lines) rounds).
   (def- fuse-loop ((ls (vec (list str))) (out i64)) -> (pair i64 (vec (list str)))
-    (if-some (r (fold-once ls out 0)) (fuse-loop (cdr r) (car r)) (cons out ls)))
+    (if-some (r (fold-once ls out 0 (last-ew ls (fx- (len ls) 1))))
+      (fuse-loop (cdr r) (car r))
+      (cons out ls)))
 
   ;; Fuses a legalized plan (out-reg . lines) for the CUDA executor; plans with nothing to fold are unchanged.
   (def fuse-epilogues ((plan (pair i64 (list str)))) -> (pair i64 (list str))
     (let ((r (fuse-loop (apply vec (split-lines (cdr plan) nil)) (car plan))))
-      (cons (car r) (join-lines (cdr r) 0 nil))))
+      (cons (car r) (join-lines (cdr r) (len (cdr r)) nil))))
 
   ;; Token lists of every line.
   (def- split-lines ((ls (list str)) (acc (list (list str)))) -> (list (list str))
     (if (null ls) (reverse acc) (split-lines (cdr ls) (cons (strx/split-ws (car ls)) acc))))
 
-  ;; Joined lines in order.
+  ;; Walk backwards to build the result in order without a reversal.
+  ;; @opt-hot
   (def- join-lines ((v (vec (list str))) (k i64) (acc (list str))) -> (list str)
-    (if (fx>= k (len v)) (reverse acc) (join-lines v (fx+ k 1) (cons (string-join (at v k) " ") acc))))
-)
+    (if (fx= k 0) acc (join-lines v (fx- k 1) (cons (string-join (at v (fx- k 1)) " ") acc)))))

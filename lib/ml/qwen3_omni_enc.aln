@@ -215,13 +215,17 @@
 
   ;; Audio tower / vision tower tensor name helpers.
   (def- aname ((suffix str)) -> str (cat "thinker.audio_tower." suffix))
+  ;; Address one audio transformer layer in the checkpoint.
   (def- alname ((l i64) (suffix str)) -> str (cat "thinker.audio_tower.layers." (str l) "." suffix))
+  ;; Qualify a vision tower parameter.
   (def- vname ((suffix str)) -> str (cat "thinker.visual." suffix))
+  ;; Address one vision transformer block in the checkpoint.
   (def- vbname ((l i64) (suffix str)) -> str (cat "thinker.visual.blocks." (str l) "." suffix))
 
   ;; Patch input dim (3 * temporal_patch * patch^2) and merged ViT dim (v-dim * merge^2).
   (def- patch-dim ((c OmniConfig)) -> i64
     (fx* 3 (fx* (omniconfig-v-tpatch c) (fx* (omniconfig-v-patch c) (omniconfig-v-patch c)))))
+  ;; Width after grouping spatially adjacent patches.
   (def- merged-dim ((c OmniConfig)) -> i64
     (fx* (omniconfig-v-dim c) (fx* (omniconfig-v-merge c) (omniconfig-v-merge c))))
 
@@ -237,79 +241,66 @@
   ;; Synthetic encoder parameter specs (HF Qwen3-Omni names)
   ;; ---------------------------------------------------------------------------
 
-  ;; Audio encoder layer specs for layers l..n-1.
-  (def- audio-layer-specs ((c OmniConfig) (l i64) (acc (list any))) -> (list any)
-    (if (fx>= l (omniconfig-a-layers c))
-      acc
-      (let* ((d (omniconfig-a-dim c)) (f (omniconfig-a-ffn c))
-             (ps (list (list (alname l "self_attn_layer_norm.weight") (list d) 1.0 0.05)
-                       (list (alname l "self_attn_layer_norm.bias") (list d) 0.0 0.02)
-                       (list (alname l "self_attn.q_proj.weight") (list d d) 0.0 0.03)
-                       (list (alname l "self_attn.q_proj.bias") (list d) 0.0 0.02)
-                       (list (alname l "self_attn.k_proj.weight") (list d d) 0.0 0.03)
-                       (list (alname l "self_attn.k_proj.bias") (list d) 0.0 0.02)
-                       (list (alname l "self_attn.v_proj.weight") (list d d) 0.0 0.03)
-                       (list (alname l "self_attn.v_proj.bias") (list d) 0.0 0.02)
-                       (list (alname l "self_attn.out_proj.weight") (list d d) 0.0 0.03)
-                       (list (alname l "self_attn.out_proj.bias") (list d) 0.0 0.02)
-                       (list (alname l "final_layer_norm.weight") (list d) 1.0 0.05)
-                       (list (alname l "final_layer_norm.bias") (list d) 0.0 0.02)
-                       (list (alname l "fc1.weight") (list f d) 0.0 0.03)
-                       (list (alname l "fc1.bias") (list f) 0.0 0.02)
-                       (list (alname l "fc2.weight") (list d f) 0.0 0.03)
-                       (list (alname l "fc2.bias") (list d) 0.0 0.02))))
-        (audio-layer-specs c (fx+ l 1) (append acc ps)))))
+  ;; Prepend a weight and its output-channel bias without copying the remaining checkpoint.
+  (def- spec-pair ((name str) (shape (list i64)) (mean f64) (sd f64) (bias-sd f64) (tail (list any))) -> (list any)
+    (cons (list (cat name ".weight") shape mean sd)
+          (cons (list (cat name ".bias") (list (car shape)) 0.0 bias-sd) tail)))
 
-  ;; ViT block specs for blocks l..depth-1.
-  (def- vit-block-specs ((c OmniConfig) (l i64) (acc (list any))) -> (list any)
-    (if (fx>= l (omniconfig-v-depth c))
-      acc
-      (let* ((d (omniconfig-v-dim c)) (f (omniconfig-v-ffn c))
-             (ps (list (list (vbname l "norm1.weight") (list d) 1.0 0.05) (list (vbname l "norm1.bias") (list d) 0.0 0.01)
-                       (list (vbname l "attn.qkv.weight") (list (fx* 3 d) d) 0.0 0.02)
-                       (list (vbname l "attn.qkv.bias") (list (fx* 3 d)) 0.0 0.01)
-                       (list (vbname l "attn.proj.weight") (list d d) 0.0 0.02) (list (vbname l "attn.proj.bias") (list d) 0.0 0.01)
-                       (list (vbname l "norm2.weight") (list d) 1.0 0.05) (list (vbname l "norm2.bias") (list d) 0.0 0.01)
-                       (list (vbname l "mlp.linear_fc1.weight") (list f d) 0.0 0.02)
-                       (list (vbname l "mlp.linear_fc1.bias") (list f) 0.0 0.01)
-                       (list (vbname l "mlp.linear_fc2.weight") (list d f) 0.0 0.02)
-                       (list (vbname l "mlp.linear_fc2.bias") (list d) 0.0 0.01))))
-        (vit-block-specs c (fx+ l 1) (append acc ps)))))
+  ;; Walk layers backwards to keep seed order with linear list construction.
+  ;; @opt-hot
+  (def- audio-layer-specs ((c OmniConfig) (n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc
+      (let* ((l (fx- n 1)) (p (alname l "")) (d (omniconfig-a-dim c)) (f (omniconfig-a-ffn c)) (dd (list d d))
+             (fc2 (spec-pair (cat p "fc2") (list d f) 0.0 0.03 0.02 acc))
+             (fc1 (spec-pair (cat p "fc1") (list f d) 0.0 0.03 0.02 fc2))
+             (ln (spec-pair (cat p "final_layer_norm") (list d) 1.0 0.05 0.02 fc1))
+             (out (spec-pair (cat p "self_attn.out_proj") dd 0.0 0.03 0.02 ln))
+             (v (spec-pair (cat p "self_attn.v_proj") dd 0.0 0.03 0.02 out))
+             (k (spec-pair (cat p "self_attn.k_proj") dd 0.0 0.03 0.02 v))
+             (q (spec-pair (cat p "self_attn.q_proj") dd 0.0 0.03 0.02 k)))
+        (audio-layer-specs c l (spec-pair (cat p "self_attn_layer_norm") (list d) 1.0 0.05 0.02 q)))))
+
+  ;; Prepend ViT blocks directly to the merger specs.
+  ;; @opt-hot
+  (def- vit-block-specs ((c OmniConfig) (n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc
+      (let* ((l (fx- n 1)) (p (vbname l "")) (d (omniconfig-v-dim c)) (f (omniconfig-v-ffn c))
+             (fc2 (spec-pair (cat p "mlp.linear_fc2") (list d f) 0.0 0.02 0.01 acc))
+             (fc1 (spec-pair (cat p "mlp.linear_fc1") (list f d) 0.0 0.02 0.01 fc2))
+             (ln (spec-pair (cat p "norm2") (list d) 1.0 0.05 0.01 fc1))
+             (proj (spec-pair (cat p "attn.proj") (list d d) 0.0 0.02 0.01 ln))
+             (qkv (spec-pair (cat p "attn.qkv") (list (fx* 3 d) d) 0.0 0.02 0.01 proj)))
+        (vit-block-specs c l (spec-pair (cat p "norm1") (list d) 1.0 0.05 0.01 qkv)))))
 
   ;; Patch merger specs (ln_q, mlp.0, mlp.2) under pfx.
-  (def- merger-specs ((pfx str) (nd i64) (md i64) (od i64)) -> (list any)
-    (list (list (cat pfx ".ln_q.weight") (list nd) 1.0 0.05) (list (cat pfx ".ln_q.bias") (list nd) 0.0 0.01)
-          (list (cat pfx ".mlp.0.weight") (list md md) 0.0 0.02) (list (cat pfx ".mlp.0.bias") (list md) 0.0 0.01)
-          (list (cat pfx ".mlp.2.weight") (list od md) 0.0 0.02) (list (cat pfx ".mlp.2.bias") (list od) 0.0 0.01)))
+  (def- merger-specs ((pfx str) (nd i64) (md i64) (od i64) (acc (list any))) -> (list any)
+    (let* ((out (spec-pair (cat pfx ".mlp.2") (list od md) 0.0 0.02 0.01 acc))
+           (hidden (spec-pair (cat pfx ".mlp.0") (list md md) 0.0 0.02 0.01 out)))
+      (spec-pair (cat pfx ".ln_q") (list nd) 1.0 0.05 0.01 hidden)))
 
-  ;; DeepStack merger specs k..n-1.
-  (def- ds-merger-specs ((c OmniConfig) (k i64) (n i64) (acc (list any))) -> (list any)
-    (if (fx>= k n)
-      acc
-      (ds-merger-specs c (fx+ k 1) n (append acc (merger-specs (vname (cat "merger_list." (str k))) (merged-dim c)
-                                                               (merged-dim c) (omniconfig-v-out c))))))
+  ;; Prepend DeepStack mergers from last to first.
+  ;; @opt-hot
+  (def- ds-merger-specs ((n i64) (md i64) (od i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc
+      (let ((k (fx- n 1)))
+        (ds-merger-specs k md od (merger-specs (vname (cat "merger_list." (str k))) md md od acc)))))
 
   ;; Full audio-tower + vision-tower parameter spec list (name shape mean std).
   (def omni-enc-param-specs ((c OmniConfig)) -> (list any)
     (let* ((ad (omniconfig-a-dim c)) (ds (omniconfig-a-ds c)) (vd (omniconfig-v-dim c))
-           (ahead (list (list (aname "conv2d1.weight") (list ds 1 3 3) 0.0 0.2) (list (aname "conv2d1.bias") (list ds) 0.0 0.02)
-                        (list (aname "conv2d2.weight") (list ds ds 3 3) 0.0 0.03) (list (aname "conv2d2.bias") (list ds) 0.0 0.02)
-                        (list (aname "conv2d3.weight") (list ds ds 3 3) 0.0 0.03) (list (aname "conv2d3.bias") (list ds) 0.0 0.02)
-                        (list (aname "conv_out.weight") (list ad (conv-out-in c)) 0.0 0.03)))
-           (atail (list (list (aname "ln_post.weight") (list ad) 1.0 0.05) (list (aname "ln_post.bias") (list ad) 0.0 0.02)
-                        (list (aname "proj1.weight") (list ad ad) 0.0 0.03) (list (aname "proj1.bias") (list ad) 0.0 0.02)
-                        (list (aname "proj2.weight") (list (omniconfig-a-out c) ad) 0.0 0.03)
-                        (list (aname "proj2.bias") (list (omniconfig-a-out c)) 0.0 0.02)))
-           (vhead (list (list (vname "patch_embed.proj.weight")
-                              (list vd 3 (omniconfig-v-tpatch c) (omniconfig-v-patch c) (omniconfig-v-patch c)) 0.0 0.02)
-                        (list (vname "patch_embed.proj.bias") (list vd) 0.0 0.01)
-                        (list (vname "pos_embed.weight") (list (omniconfig-v-npos c) vd) 0.0 0.02))))
-      (append ahead (append (audio-layer-specs c 0 nil)
-                            (append atail (append vhead (append (vit-block-specs c 0 nil)
-                                                                (append (merger-specs (vname "merger") vd (merged-dim c)
-                                                                                      (omniconfig-v-out c))
-                                                                        (ds-merger-specs c 0 (length (omniconfig-v-ds c))
-                                                                                         nil)))))))))
+           (md (merged-dim c)) (od (omniconfig-v-out c)) (patch (omniconfig-v-patch c))
+           (ds-specs (ds-merger-specs (length (omniconfig-v-ds c)) md od nil))
+           (blocks (vit-block-specs c (omniconfig-v-depth c) (merger-specs (vname "merger") vd md od ds-specs)))
+           (pos (cons (list (vname "pos_embed.weight") (list (omniconfig-v-npos c) vd) 0.0 0.02) blocks))
+           (vision (spec-pair (vname "patch_embed.proj") (list vd 3 (omniconfig-v-tpatch c) patch patch) 0.0 0.02 0.01 pos))
+           (proj2 (spec-pair (aname "proj2") (list (omniconfig-a-out c) ad) 0.0 0.03 0.02 vision))
+           (proj1 (spec-pair (aname "proj1") (list ad ad) 0.0 0.03 0.02 proj2))
+           (post (spec-pair (aname "ln_post") (list ad) 1.0 0.05 0.02 proj1))
+           (layers (audio-layer-specs c (omniconfig-a-layers c) post))
+           (out (cons (list (aname "conv_out.weight") (list ad (conv-out-in c)) 0.0 0.03) layers))
+           (conv3 (spec-pair (aname "conv2d3") (list ds ds 3 3) 0.0 0.03 0.02 out))
+           (conv2 (spec-pair (aname "conv2d2") (list ds ds 3 3) 0.0 0.03 0.02 conv3)))
+      (spec-pair (aname "conv2d1") (list ds 1 3 3) 0.0 0.2 0.02 conv2)))
 
   ;; ---------------------------------------------------------------------------
   ;; Encoder weights
@@ -345,6 +336,7 @@
 
   ;; Loads one named tensor of audio layer l / ViT block l.
   (def- ald! ((sess rt/RtSession) (fid i64) (l i64) (sfx str)) -> i64 (!io !net !try) (ld! sess fid (alname l sfx)))
+  ;; Load a named vision block weight by file ID.
   (def- vld! ((sess rt/RtSession) (fid i64) (l i64) (sfx str)) -> i64 (!io !net !try) (ld! sess fid (vbname l sfx)))
 
   ;; Loads audio layers l..n-1.
@@ -393,18 +385,22 @@
     (list (omnialayer-n1w x) (omnialayer-n1b x) (omnialayer-qw x) (omnialayer-qb x) (omnialayer-kw x) (omnialayer-kb x)
           (omnialayer-vw x) (omnialayer-vb x) (omnialayer-ow x) (omnialayer-ob x) (omnialayer-n2w x) (omnialayer-n2b x)
           (omnialayer-f1w x) (omnialayer-f1b x) (omnialayer-f2w x) (omnialayer-f2b x)))
+  ;; Collect all handles owned by one vision block.
   (def- v-block-hs ((x OmniVBlock)) -> (list i64)
     (list (omnivblock-n1w x) (omnivblock-n1b x) (omnivblock-qkvw x) (omnivblock-qkvb x) (omnivblock-projw x)
           (omnivblock-projb x) (omnivblock-n2w x) (omnivblock-n2b x) (omnivblock-fc1w x) (omnivblock-fc1b x)
           (omnivblock-fc2w x) (omnivblock-fc2b x)))
+  ;; Collect the norm and projection handles of a merger.
   (def- merger-hs ((m OmniMerger)) -> (list i64)
     (list (omnimerger-nw m) (omnimerger-nb m) (omnimerger-fc1w m) (omnimerger-fc1b m) (omnimerger-fc2w m) (omnimerger-fc2b m)))
 
   ;; Handles of every audio layer, ViT block and merger in a list.
   (def- a-layers-hs ((xs (list OmniALayer))) -> (list i64)
     (if (null xs) nil (append (a-layer-hs (car xs)) (a-layers-hs (cdr xs)))))
+  ;; Flatten vision block handles for release.
   (def- v-blocks-hs ((xs (list OmniVBlock))) -> (list i64)
     (if (null xs) nil (append (v-block-hs (car xs)) (v-blocks-hs (cdr xs)))))
+  ;; Flatten DeepStack merger handles for release.
   (def- mergers-hs ((xs (list OmniMerger))) -> (list i64)
     (if (null xs) nil (append (merger-hs (car xs)) (mergers-hs (cdr xs)))))
 
