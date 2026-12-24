@@ -508,6 +508,7 @@
   ;; Explicit allowlist of the live top-level extraction registry defs in bench/verify/run_verify.aln (never arbitrary unused defs).
   (def- rv-live-registry-defs () -> (list sym)
     (list 'rv-alien-s-suite
+          'rv-browser-render-modules
           'rv-crypto-modules-core
           'rv-tls-quic-extraction
           'rv-tls-sansio-extraction
