@@ -14,25 +14,18 @@
 
 ;; List of string tokens (argv, lines, file paths, tool names).
 (type xrt-str-list (list str))
-
 ;; Fixed-arity command result triple #(rc stdout stderr).
 (type xrt-cmd-res (tuple i64 str str))
-
 ;; Timed job execution result #(rc stdout stderr elapsed-ms).
 (type xrt-job-res (tuple i64 str str i64))
-
 ;; Immutable runner accounting state #(fails-rev skipped-rev skiplines-rev capture-p captured-rev).
 (type xrt-state (tuple xrt-str-list xrt-str-list xrt-str-list bool xrt-str-list))
-
 ;; Tagged job specification #(kind label log-save payload).
 (type xrt-job (tuple sym str str any))
-
 ;; Indexed actor-wave work item #(idx job).
 (type xrt-idx-job (tuple i64 xrt-job))
-
 ;; Map from string keys to boolean membership flags.
 (type xrt-str-set (map str bool))
-
 ;; Map from worker actor PID to boolean live-monitor membership.
 (type xrt-pid-set (map pid bool))
 
@@ -1859,6 +1852,7 @@
       (xrt-cmd-job "large-o2-twin-budget" "" (xrt-aln-script repo "tests/multi_target/large_o2_twin_budget_test.aln" nil) env wd 300)
       (xrt-cmd-job "f32-cvt-fma-parity" "" (xrt-aln-script repo "tests/multi_target/f32_cvt_fma_parity_test.aln" nil) env wd 180)
       (xrt-cmd-job "w4k-avx2-mem-vbcast-parity" "" (xrt-aln-script repo "tests/multi_target/w4k_avx2_mem_vbcast_parity_test.aln" nil) env wd 180)
+      (xrt-cmd-job "sweep33-compiler-bigo-scaling" "" (xrt-aln-script repo "tests/multi_target/sweep33_compiler_bigo_scaling_test.aln" nil) env wd 180)
       (xrt-cmd-job "unboxed-u64-hash" "" (xrt-aln-script repo "tests/multi_target/unboxed_u64_hash_test.aln" nil) env wd 180)
       (xrt-cmd-job "stdlib-xao10-xis" "" (xrt-aln-script repo "tests/multi_target/stdlib_xao10_xis_test.aln" nil) env wd 600)
       (xrt-cmd-job "dense-airl-parity" "" (xrt-aln-script repo "tests/multi_target/dense_airl_parity_test.aln" nil) env wd 600)

@@ -10,11 +10,9 @@
 ;;;      moves, frame store->reload forwarding and flag-dead `cmp #0; b.eq/b.ne` -> `cbz`/`cbnz` after it).
 ;;;   4. W13-A dump evidence (dump compiles only): the exact per-pass ownership of every machine instruction and the
 ;;;      csp-v1 binding text (imap, def, calls, site) built from it.
-
 ;;; ============================================================================
 ;;; 1. f64 Constant Materialization
 ;;; ============================================================================
-
 ;; Encode an f64 bit pattern as the 8-bit VFP immediate of `fmov Dd, #imm`, or return -1 when it is not representable
 ;; (the low 48 bits must be zero and the exponent must be `!b:bbbbbbbb:cd`).
 (def xa-be-a64-fmov-imm8 (bits)
@@ -421,7 +419,7 @@
            ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq stp-d-off ldp-d-off stp-q-off ldp-q-off
            fcmp-d fcmp-s fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-di fmov-si fmov-dx scvtf-dx
            fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-           v-mov v-movi0 v-movi-b16 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+           v-mov v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
            v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
            v-orr v-and v-eor v-bsl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
            v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8)
@@ -819,7 +817,7 @@
                                 ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb
                                 ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq) t) (else nil))
                      (or (equal r3 29) (equal r3 30))))))
-         ((fmov-di fmov-si v-movi0 v-movi-b16 fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
+         ((fmov-di fmov-si v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
            fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs)
           nil)
          ((ldr-d ldur-d str-d stur-d ldr-s ldur-s str-s stur-s ldr-q ldur-q str-q stur-q)
@@ -2472,7 +2470,7 @@
       ((member op '(fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fmov-dd fmov-dx scvtf-dx fcsel-d ldr-d ldur-d fmov-di fmov-si
                     fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd ldr-s ldur-s
                     ldr-q ldur-q ldr-rd ldr-rs ldr-rq cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
-                    v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-dup-s v-dup-d v-movi0 v-movi-b16))
+                    v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2))
        (cat "d" (str (nth 1 ins))))
       ((member op '(v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr
                     v-and v-bsl v-addv v-sminv v-smaxv v-dup-gpr v-ushr v-usra v-sshr v-shl v-dup-elt v-fdiv v-fsqrt))
@@ -2944,9 +2942,7 @@
         (xa-be-a64-fsr-loop (cdr xs) (cons ins acc) chg)))))
 ;; Public O(N) AArch64 MIR pass (mirror of `xa-be-x64-fwd-stack-reload`): forward duplicate straight-line stack reloads.
 (def xa-be-a64-fwd-stack-reload (ir)
-  (if (not (xa-be-a64-fsr-has-cand-p ir 0)) ir
-    (let ((r (xa-be-a64-fsr-loop ir nil nil))) (if (null r) ir r))))
-
+  (if (not (xa-be-a64-fsr-has-cand-p ir 0)) ir (let ((r (xa-be-a64-fsr-loop ir nil nil))) (if (null r) ir r))))
 ;; True when AArch64 MIR instruction `ins` is guaranteed never to write scratch `x16` and is not a prologue boundary
 ;; (`stp-pre`, `ldp-post`, `(mov-rr 29 31)` reset `x16` so GC count-header prologue `movz x16` is never dropped).
 (def- xa-be-a64-keeps-x16-p (ins) -> bool
@@ -2961,12 +2957,10 @@
        (not (equal (nth 1 ins) 16)))
       (ldp-off (and (not (equal (nth 1 ins) 16)) (not (equal (nth 2 ins) 16))))
       (else nil))))
-
 ;; Single O(N) pass: drop redundant `(movz 16 imm 0)` / `(movn 16 imm 0)` when `x16` already holds that exact value
 ;; (AArch64 mirror of x86-64 `r11` constant-store hoisting).
 (def- xa-be-a64-reuse-imm16-loop (xs cur acc chg)
-  (if (null xs)
-    (if chg (reverse acc) nil)
+  (if (null xs) (if chg (reverse acc) nil)
     (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs))
            (next-movk16 (and (pairp rest) (eq (car (car rest)) 'movk) (equal (nth 1 (car rest)) 16))))
       (cond
@@ -2980,7 +2974,6 @@
         (t
          (xa-be-a64-reuse-imm16-loop rest (if (and (not (null cur)) (xa-be-a64-keeps-x16-p ins)) cur nil)
            (cons ins acc) chg))))))
-
 ;; Zero-alloc precheck: true when AArch64 `ir` has `>= 2` `(movz|movn 16 _ 0)` loads.
 (def- xa-be-a64-has2-imm16-p (xs (cnt i64)) -> bool
   (if (null xs) nil
@@ -2990,6 +2983,4 @@
         (xa-be-a64-has2-imm16-p (cdr xs) cnt)))))
 ;; Public AArch64 MIR pass: eliminate redundant `(movz|movn 16 imm 0)` across straight-line `x16`-preserving runs.
 (def xa-be-a64-reuse-imm16 (ir)
-  (if (not (xa-be-a64-has2-imm16-p ir 0)) ir
-    (let ((r (xa-be-a64-reuse-imm16-loop ir nil nil nil)))
-      (if (null r) ir r))))
+  (if (not (xa-be-a64-has2-imm16-p ir 0)) ir (let ((r (xa-be-a64-reuse-imm16-loop ir nil nil nil))) (if (null r) ir r))))

@@ -21,27 +21,28 @@ EXECUTIVE SUMMARY
 SECTION 1: CORE -- src/ COMPILER, RUNTIME, AUDIO_RT, DB, NET, MVC
 ================================================================================
 
-[CORE-01] [P0] src/xa_comp_mod_obj.aln:2219 (xa-obj-split-lines-loop)
-  Trap Class : D (Quadratic char-by-char string concat inside loop)
+[CORE-01] [P0] src/xa_comp_mod_obj.aln:2208 (xa-obj-split-lines-loop) [FIXED]
+  Trap Class : D (Quadratic char-by-char string concat inside loop + double manifest read)
   Code       : (xa-obj-split-lines-loop s (fx+ i 1) n (cat cur (sub s i (fx+ i 1))) acc)
   Bound      : Unbounded input file line length L (manifest / object source text)
   Complexity : O(L^2) time and allocation -> O(L)
-  Fix Sketch : Track segment start index `seg` instead of string accumulator `cur`;
-               on CR/LF emit `(sub s seg i)` (exact O(L) pattern already used in
-               `xa-obj-path-comps-loop` at line 1695 of the same file).
+  Status     : Fixed via segment-start slicing `(sub s seg i)` in `xa-obj-split-lines-loop`
+               with public `xa-obj-split-lines` and single `(read-file man)` call.
 
-[CORE-02] [P0] src/air/opt/xa_air_opt_lsr_b.aln:1347 (xa-air-r17ip-try-roots)
-  Trap Class : C (Repeated whole-function rewrite + rebuild per root parameter)
-  Code       : (xa-air-r17ip-try-roots (xa-air-opt-rebuild-fn fn
-                 (xa-air-opt-apply-subst-blks (xa-air-r17ip-rw-blks blks 0 nb bi eq1 root nil) 0 nb sm nil))
-                 (cdr roots) (fx+ pidx 1))
-  Bound      : Unbounded matching root parameters P x blocks B x instructions I
-  Complexity : O(P * (B + I)) -> O(B + I)
-  Fix Sketch : Unlike early-exit `try-hdrs` passes, `xa-air-r17ip-try-roots`
-               recurses on `(cdr roots)` after rebuilding the entire function for
-               each root. Collect all matching root substitutions into one merged
-               `sm` and `eq-all` map across `roots`, then run `rw-blks`,
-               `apply-subst-blks`, and `rebuild-fn` ONCE.
+[CORE-02] [P0] src/air/opt/xa_air_opt_lsr_b.aln:1471 (xa-air-r17ip-try-roots) [FIXED]
+  Trap Class : C (Repeated whole-function rewrite/rebuild, edge scans, and root-fact scans)
+  Code       : (xa-air-dbp-inst-tgts-blks blks 0 nb (map)) + per-root GFP + per-root rw-blks/rebuild
+  Bound      : Unbounded root parameters P x blocks B x instructions I x edges E x facts F
+  Complexity : O(P * (B + I + E) + F^2) -> O(B + I + E + F) across successful roots, rotated
+               params, unsuccessful roots, unreachable pure cycles, distinct root facts, and R17-10
+               single-source multi-call fact queries
+  Status     : Fixed via one-pass O(B + I + E) unique-root/multi (`0`) label-propagation graph
+               (`xa-air-r17ip-run`, height-2 lattice partitioning reachable candidates into disjoint
+               per-root buckets while skipping unlabeled unreachable pure cycles and ignoring
+               unlabeled unreachable predecessors), O(1) per-bucket root-fact HAMT index
+               (`xa-air-r17ip-fact-set`), per-bucket local GFP worklist with `sm`-substituted facts,
+               single merged `rw-blks` / `apply-subst-blks` / `rebuild-fn` at exit, and per-source
+               cached fact-set / non-unique indexing (`xa-air-r17rp-v-cover`) in R17-10.
 
 [CORE-03] [P0] lib/audio_rt/graph.aln:376 (reaches-back-p)
   Trap Class : B + E (Linear list-nth + linear member + list-append inside DFS)

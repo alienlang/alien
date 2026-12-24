@@ -2592,7 +2592,7 @@
        (cons (cat "invalid NEON lane-move operand at #" (str idx)) errs)))
     (v-movi0
      (if (xa-be-a64-chk-reg31-p (nth 1 ins)) errs (cons (cat "invalid NEON movi operand at #" (str idx)) errs)))
-    ((fmov-di fmov-si v-movi-b16)
+    ((fmov-di fmov-si v-movi-b16 v-fmov-s4 v-fmov-d2)
      (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-fx-p (nth 2 ins))
               (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 255))
        errs

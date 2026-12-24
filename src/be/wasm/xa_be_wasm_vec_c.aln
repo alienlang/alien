@@ -910,15 +910,11 @@
 
 ;; Build leaf-name -> `(list leaf-idx param-vts ret-vts emit-nm ret-s32s param-s32s)` map in O(N).
 (def- xa-fs-wasm-build-fn-map (leaves idx allow-fp m)
-  (if (null leaves)
-    m
-    (let* ((lf (car leaves)) (raw (nth 0 lf)) (emit (nth 1 lf))
-           (vts (xa-fs-wasm-abi-vts (nth 2 lf) allow-fp nil))
-           (ps32s (xa-be-wasm-p3-param-s32-flags (nth 2 lf) nil))
-           (rvts (xa-be-wasm-p3-ret-vts (nth 6 lf) (nth 5 lf) allow-fp raw))
+  (if (null leaves) m
+    (let* ((lf (car leaves)) (raw (nth 0 lf)) (emit (nth 1 lf)) (vts (xa-fs-wasm-abi-vts (nth 2 lf) allow-fp nil))
+           (ps32s (xa-be-wasm-p3-param-s32-flags (nth 2 lf) nil)) (rvts (xa-be-wasm-p3-ret-vts (nth 6 lf) (nth 5 lf) allow-fp raw))
            (rs32s (xa-be-wasm-p3-ret-s32s (nth 6 lf))))
       (xa-fs-wasm-build-fn-map (cdr leaves) (fx+ idx 1) allow-fp (put m raw (list idx vts rvts emit rs32s ps32s))))))
-
 ;; Virtual-local `local.get`/`local.set`/`local.tee` tokens `(lc op idx)`; `xa-fs-wasm-renum` drops dead locals and
 ;; stores and maps live ones to dense physical indices grouped by valtype.
 (def- xa-fs-wasm-lget (i acc) (cons (list 'lc 32 i) acc))
@@ -930,28 +926,15 @@
 (def xa-fs-wasm-ltee-pub (i acc) (xa-fs-wasm-ltee i acc))
 (def xa-fs-wasm-push-op-pub (op want fx acc) (xa-fs-wasm-push-op op want fx acc))
 (def xa-fs-wasm-emit-trap-pub (fx acc) (xa-fs-wasm-emit-trap fx acc))
-
-;; Emit bounds-trap sequence (`unreachable` or `call trap_sym; unreachable`), restoring
-;; `env.__stack_pointer` first (unwinding the full entry shadow stack when `sp-unwind` is active, else own `fsz`).
+;; Emit bounds-trap sequence (`unreachable` or `call trap_sym; unreachable`), restoring `env.__stack_pointer` first.
 (def- xa-fs-wasm-emit-trap (fx acc)
-  (let ((a0
-          (cond
-            ((get fx "sp-unwind") (xa-be-wasm-p3-emit-sp-unwind fx acc))
-            ((not (get fx "commit-sp")) acc)
-            (t (->> acc
-                 (xa-fs-wasm-lget (get fx "sp"))
-                 (xa-obj-wasm-i32-const (get fx "fsz"))
-                 (xa-obj-wasm-op 106)
-                 (xa-obj-wasm-op 36)
-                 (cons '(r-sp)))))))
-    (if (get fx "ext-trap")
-      (cons 0 (cons '(r-trap) (cons 16 a0)))
-      (cons 0 a0))))
-
-;; Push an `f64` IEEE bit pattern rounded to `f32` (`f32.const` for exact common values, else `f64.const; f32.demote_f64`).
-(def- xa-fs-wasm-push-f32-bits (bits acc)
-  (let ((fb (xa-be-wasm-f32-exact-bits bits)))
-    (if (null fb) (cons 182 (xa-obj-wasm-f64-const-bits bits acc)) (xa-obj-wasm-f32-const-bits fb acc))))
+  (let ((a0 (cond ((get fx "sp-unwind") (xa-be-wasm-p3-emit-sp-unwind fx acc))
+                  ((not (get fx "commit-sp")) acc)
+                  (t (cons '(r-sp) (xa-obj-wasm-op 36 (xa-obj-wasm-op 106 (xa-obj-wasm-i32-const (get fx "fsz")
+                       (xa-fs-wasm-lget (get fx "sp") acc)))))))))
+    (if (get fx "ext-trap") (cons 0 (cons '(r-trap) (cons 16 a0))) (cons 0 a0))))
+;; Push an `f64` IEEE bit pattern rounded to `f32` via exact IEEE-754 RNE `f32.const`.
+(def- xa-fs-wasm-push-f32-bits (bits acc) (xa-obj-wasm-f32-const-bits (xa-be-wasm-f32-exact-bits bits) acc))
 
 ;; Push an AIR-L operand `op` onto the Wasm stack with expected valtype `want` (`123`..`127`). A stackified
 ;; single-use var (`fx["stk"]`) already sits on the operand stack, and a folded pure single-use var (`fx["dfr"]`)

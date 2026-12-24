@@ -766,11 +766,18 @@
     ;; (v-smov-b xd vn idx) ...: lane moves sign-extended to 64 bits.
     (v-smov-b (xa-be-a64-v-copy-word 1308634112 8 a1 a2 a3)) (v-smov-h (xa-be-a64-v-copy-word 1308634112 16 a1 a2 a3))
     (v-smov-s (xa-be-a64-v-copy-word 1308634112 32 a1 a2 a3))
-    ;; (v-movi0 vd): MOVI Vd.2D, #0; (v-movi-b16 vd imm8): MOVI Vd.16B, #imm8.
+    ;; (v-movi0 vd): MOVI Vd.2D, #0; (v-movi-b16 vd imm8): MOVI Vd.16B, #imm8;
+    ;; (v-fmov-s4 vd imm8): FMOV Vd.4S, #imm8; (v-fmov-d2 vd imm8): FMOV Vd.2D, #imm8.
     (v-movi0 (xa-be-a64-u32 (fxor 1862329344 (xa-be-a64-chk-reg31 a1 "rd"))))
     (v-movi-b16
      (let ((im (xa-be-a64-chk-u a2 255 "movi imm8")))
        (xa-be-a64-u32 (fxor 1325458432 (fxor (fxshl (fxshr im 5) 16) (fxor (fxshl (fxand im 31) 5) (xa-be-a64-chk-reg31 a1 "rd")))))))
+    (v-fmov-s4
+     (let ((im (xa-be-a64-chk-u a2 255 "fmov imm8")))
+       (xa-be-a64-u32 (fxor 1325462528 (fxor (fxshl (fxshr im 5) 16) (fxor (fxshl (fxand im 31) 5) (xa-be-a64-chk-reg31 a1 "rd")))))))
+    (v-fmov-d2
+     (let ((im (xa-be-a64-chk-u a2 255 "fmov imm8")))
+       (xa-be-a64-u32 (fxor 1862333440 (fxor (fxshl (fxshr im 5) 16) (fxor (fxshl (fxand im 31) 5) (xa-be-a64-chk-reg31 a1 "rd")))))))
     ;; (fmov-di dd imm8): FMOV Dd, #imm (scalar double, 8-bit VFP-expanded immediate).
     (fmov-di (xa-be-a64-u32 (fxor 509612032 (fxor (fxshl (xa-be-a64-chk-u a2 255 "fmov imm8") 13) (xa-be-a64-chk-reg31 a1 "rd")))))
     (fmov-si (xa-be-a64-u32 (fxor 505417728 (fxor (fxshl (xa-be-a64-chk-u a2 255 "fmov imm8") 13) (xa-be-a64-chk-reg31 a1 "rd")))))
@@ -2743,7 +2750,7 @@
           fmov-dd fmov-dx scvtf-dx fmov-di fmov-si
           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
           v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
-          v-dup-s v-dup-d v-movi0 v-movi-b16 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+          v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
           v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32
           v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
           v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4

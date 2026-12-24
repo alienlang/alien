@@ -2860,7 +2860,7 @@
       v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-orr v-and v-eor v-bsl v-mov
       v-cmeq v-cmgt v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d v-addp-d
       v-addv v-sminv v-smaxv v-dup-elt v-dup-gpr v-dup-s v-dup-d
-      v-movi0 v-movi-b16 v-umov-b v-umov-h v-umov-s v-umov-d
+      v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-umov-b v-umov-h v-umov-s v-umov-d
       v-smov-b v-smov-h v-smov-s v-zip1-d) t)
     (else nil)))
 
@@ -2873,7 +2873,7 @@
         cnt-8b addv-8b v-add v-sub v-mul v-fadd v-fsub v-fmul v-fdiv v-fsqrt
         v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-orr v-and v-eor v-bsl v-mov
         v-cmeq v-cmgt v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d v-addp-d
-        v-addv v-sminv v-smaxv v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-zip1-d) nil)
+        v-addv v-sminv v-smaxv v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-zip1-d) nil)
       ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
        (list (nth 1 ins)))
       ((fmov-dx fmov-sx scvtf-dx ldr-d str-d ldur-d stur-d ldr-s str-s ldur-s stur-s ldr-q str-q ldur-q stur-q)

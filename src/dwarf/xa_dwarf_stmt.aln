@@ -784,7 +784,7 @@
     (let ((op (car ins)) (rd (nth 1 ins)))
       (cond
         ((or (eq op 'ldur-d) (eq op 'ldr-d) (eq op 'ldr-d-rx) (eq op 'ldr-d-sx)
-             (eq op 'fmov-dd) (eq op 'fmov-dx) (eq op 'fmov-ss) (eq op 'fmov-sx) (eq op 'fmov-di) (eq op 'fmov-si)
+             (eq op 'fmov-dd) (eq op 'fmov-dx) (eq op 'fmov-ss) (eq op 'fmov-sx) (eq op 'fmov-di) (eq op 'fmov-si) (eq op 'v-fmov-s4) (eq op 'v-fmov-d2)
              (eq op 'fadd-d) (eq op 'fsub-d) (eq op 'fmul-d) (eq op 'fdiv-d) (eq op 'fadd-s) (eq op 'fsub-s) (eq op 'fmul-s) (eq op 'fdiv-s)
              (eq op 'fsqrt-d) (eq op 'fneg-d) (eq op 'fabs-d) (eq op 'fsqrt-s) (eq op 'fneg-s) (eq op 'fabs-s) (eq op 'fmadd-d) (eq op 'fmsub-d) (eq op 'fmadd-s) (eq op 'fmsub-s)
              (eq op 'scvtf-dx) (eq op 'fcsel-d) (eq op 'fcsel-s) (eq op 'fcvt-ds) (eq op 'fcvt-sd))

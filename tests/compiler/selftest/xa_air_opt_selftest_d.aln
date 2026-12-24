@@ -3140,6 +3140,88 @@
         (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
           (xa-air-map-list-loop xa-air-opt-r17-post-mod-fn fns nil) (xa-air-mod-attrs m)))))))
 
+;; Direct AIR-L text wrapper for `xa-air-opt-r17-inv-bparam-fn` (verifies output with `xa-air-verify-mod`).
+(def xa-sweep33-r17ip-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (out (xa-air-map-list-loop xa-air-opt-r17-inv-bparam-fn (xa-air-mod-funcs m) nil))
+             (m2 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) out (xa-air-mod-attrs m)))
+             (ve (xa-air-verify-mod m2)))
+        (if (not (car ve)) (error (cat "xa-sweep33-r17ip-text verify failed: " (str (cdr ve)))) (xa-air-print-mod m2))))))
+
+;; Run `xa-air-opt-r17-inv-bparam-fn` `reps` times on `fn`, returning `(cons min-ns last-result)`.
+(def- xa-sweep33-r17ip-rep (fn (reps i64) (best i64) last) !io
+  (if (fx<= reps 0) (cons best last)
+    (let* ((t0 (sys-time-ns))
+           (r (xa-air-opt-r17-inv-bparam-fn fn))
+           (dt (fx- (sys-time-ns) t0))
+           (b1 (if (and (fx> dt 0) (or (fx<= best 0) (fx< dt best))) dt best)))
+      (xa-sweep33-r17ip-rep fn (fx- reps 1) b1 r))))
+
+;; Measure min single-rep time (ns) over `reps` runs of `xa-air-opt-r17-inv-bparam-fn`: returns `(list min-ns changed-p)`.
+(def xa-sweep33-r17ip-bench ((txt str) reps-in) !io
+  (let ((pr (xa-air-parse-str txt))
+        (reps (if (stringp reps-in) (string-to-number reps-in) reps-in)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((fn (car (xa-air-mod-funcs (cdr pr))))
+             (r (xa-sweep33-r17ip-rep fn reps 0 fn)))
+        (list (car r) (not (eq (cdr r) fn)))))))
+
+;; Direct AIR-L text wrapper for `xa-air-opt-r17-ret-param-fns` (verifies output with `xa-air-verify-mod`).
+(def xa-sweep33-r17rp-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (out (xa-air-opt-r17-ret-param-fns (xa-air-mod-funcs m)))
+             (m2 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) out (xa-air-mod-attrs m)))
+             (ve (xa-air-verify-mod m2)))
+        (if (not (car ve)) (error (cat "xa-sweep33-r17rp-text verify failed: " (str (cdr ve)))) (xa-air-print-mod m2))))))
+
+;; True when any element of `fns1` is not `eq` to the corresponding element of `fns0`.
+(def- xa-sweep33-fns-chg-p (fns0 fns1) -> bool
+  (cond ((or (null fns0) (null fns1)) (not (and (null fns0) (null fns1))))
+        ((not (eq (car fns0) (car fns1))) t)
+        (t (xa-sweep33-fns-chg-p (cdr fns0) (cdr fns1)))))
+
+;; Run `xa-air-opt-r17-ret-param-fns` `reps` times on `fns`, returning `(cons min-ns last-result)`.
+(def- xa-sweep33-r17rp-rep (fns (reps i64) (best i64) last) !io
+  (if (fx<= reps 0) (cons best last)
+    (let* ((t0 (sys-time-ns))
+           (r (xa-air-opt-r17-ret-param-fns fns))
+           (dt (fx- (sys-time-ns) t0))
+           (b1 (if (and (fx> dt 0) (or (fx<= best 0) (fx< dt best))) dt best)))
+      (xa-sweep33-r17rp-rep fns (fx- reps 1) b1 r))))
+
+;; Measure min single-rep time (ns) over `reps` runs of `xa-air-opt-r17-ret-param-fns`: returns `(list min-ns changed-p)`.
+(def xa-sweep33-r17rp-bench ((txt str) reps-in) !io
+  (let ((pr (xa-air-parse-str txt))
+        (reps (if (stringp reps-in) (string-to-number reps-in) reps-in)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((fns (xa-air-mod-funcs (cdr pr)))
+             (r (xa-sweep33-r17rp-rep fns reps 0 fns)))
+        (list (car r) (xa-sweep33-fns-chg-p fns (cdr r)))))))
+
+;; Run `xa-obj-split-lines` `reps` times on `s`, returning `(cons min-ns last-result)`.
+(def- xa-sweep33-split-rep ((s str) (reps i64) (best i64) last) !io
+  (if (fx<= reps 0) (cons best last)
+    (let* ((t0 (sys-time-ns))
+           (r (xa-obj-split-lines s))
+           (dt (fx- (sys-time-ns) t0))
+           (b1 (if (and (fx> dt 0) (or (fx<= best 0) (fx< dt best))) dt best)))
+      (xa-sweep33-split-rep s (fx- reps 1) b1 r))))
+
+;; Build a single-line string of `n` `'a'` bytes via O(N) doubling.
+(def- xa-sweep33-rep-a ((n i64) (chunk str) (acc str)) -> str
+  (if (fx<= n 0) acc
+    (xa-sweep33-rep-a (fxshr n 1) (cat chunk chunk) (if (fx= (fxand n 1) 1) (cat acc chunk) acc))))
+
+;; Measure min single-rep time (ns) over `reps` runs of `xa-obj-split-lines`: returns `(list min-ns line-len)`.
+(def xa-sweep33-split-lines-bench ((n i64) (reps i64)) !io
+  (let* ((s (xa-sweep33-rep-a n "a" ""))
+         (r (xa-sweep33-split-rep s reps 0 nil)))
+    (list (car r) (if (pairp (cdr r)) (len (car (cdr r))) -1))))
+
 ;; True if x86-64 MIR list `ir` contains an instruction `(op a1 a2 reg ...)` at opcode `op` with value GPR `reg` (index 3).
 (def- xa-be-r6-x64-has-sib-st-p (ir (op i64) (reg i64)) -> bool
   (cond
