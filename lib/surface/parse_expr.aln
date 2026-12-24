@@ -196,23 +196,29 @@
   (def- pn-lead ((pn any)) -> any
     (if (eq (at pn 0) 'emit) (at (at pn 1) 8) (at pn 8)))
 
-  ;; Strips leading trivia from a PNode while preserving depth, ftag, and fmeta slots.
+  ;; Strips leading trivia from a PNode while preserving depth and optional slot-11 form tag/meta (inline <= 12 slots).
   (def- pn-strip-lead ((pn any)) -> any
     (let ((tag (at pn 0)))
       (cond
         ((eq tag 'emit) pn)
         ((eq tag 'lcall)
          (vec 'lcall (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6)
-              nil (at pn 8) (at pn 9) (at pn 10) (at pn 11) (at pn 12)))
+              nil (at pn 8) (at pn 9) (at pn 10) (pl/pnode-fslot pn)))
+        ((fx> (vec-len pn) 11)
+         (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
+              nil (at pn 9) (at pn 10) (vec-ref pn 11)))
         (t
          (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
-              nil (at pn 9) (at pn 10) (at pn 11) (at pn 12))))))
+              nil (at pn 9) (at pn 10))))))
 
-  ;; Upgrades a bare identifier PNode from map-kind "U" to call-head "C" when invoked directly.
+  ;; Upgrades a bare identifier PNode from map-kind "U" to call-head "C" when invoked directly (inline 11/12-slot).
   (def- upgrade-call-head ((pn any)) -> any
     (if (and (eq (at pn 0) 'atom) (equal (at pn 6) "U"))
-      (vec 'atom (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) "C" (at pn 7)
-           nil (at pn 9) (at pn 10) (at pn 11) (at pn 12))
+      (if (fx> (vec-len pn) 11)
+        (vec 'atom (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) "C" (at pn 7)
+             nil (at pn 9) (at pn 10) (vec-ref pn 11))
+        (vec 'atom (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) "C" (at pn 7)
+             nil (at pn 9) (at pn 10)))
       (pn-strip-lead pn)))
 
   ;; Collects all Comment records from a list of strictly 'cmt PNodes, or returns nil if any non-'cmt is present.
@@ -307,11 +313,15 @@
             ((eq tag 'lcall)
              (vec 'lcall (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6)
                   (append-cmts extra (trivia->list (at pn 7))) (at pn 8)
-                  (at pn 9) (fxor (at pn 10) 2097152) (at pn 11) (at pn 12)))
+                  (at pn 9) (fxor (at pn 10) 2097152) (pl/pnode-fslot pn)))
+            ((fx> (vec-len pn) 11)
+             (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
+                  (append-cmts extra (trivia->list (at pn 8))) (at pn 9)
+                  (fxor (at pn 10) 2097152) (vec-ref pn 11)))
             (t
              (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
                   (append-cmts extra (trivia->list (at pn 8))) (at pn 9)
-                  (fxor (at pn 10) 2097152) (at pn 11) (at pn 12))))))))
+                  (fxor (at pn 10) 2097152))))))))
 
   ;; Appends extra trailing comments (lead + optional trail) onto PNode pn's trail slot, setting has-cmt bit 21.
   (def- pn-append-trail ((pn any) (extra-lead any) (extra-trail any)) -> any
@@ -328,11 +338,15 @@
             ((eq tag 'lcall)
              (vec 'lcall (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6)
                   (at pn 7) (append-cmts (trivia->list (at pn 8)) extra)
-                  (at pn 9) (fxor (at pn 10) 2097152) (at pn 11) (at pn 12)))
+                  (at pn 9) (fxor (at pn 10) 2097152) (pl/pnode-fslot pn)))
+            ((fx> (vec-len pn) 11)
+             (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
+                  (at pn 8) (append-cmts (trivia->list (at pn 9)) extra)
+                  (fxor (at pn 10) 2097152) (vec-ref pn 11)))
             (t
              (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
                   (at pn 8) (append-cmts (trivia->list (at pn 9)) extra)
-                  (fxor (at pn 10) 2097152) (at pn 11) (at pn 12))))))))
+                  (fxor (at pn 10) 2097152))))))))
 
   ;; Builds a binary operator PNode (lowering != to (not (equal lhs rhs))) preserving operator interior comments (zero slc/elc vec alloc).
   (def- mk-binop ((op str) (lhs any) (rhs any) (op-l0 i64) (op-c0 i64) (op-l1 i64) (op-c1 i64)
@@ -677,9 +691,9 @@
                                         "use 'datum syntax or sexp(...) instead of calling quote as a function")
                                       nil))
                           (:try _rs (check-not-raw-special-head lhs pl0 pc0))
-                          (:try _nc (if (eq (at lhs 11) 'const-ref)
+                          (:try _nc (if (eq (pl/pnode-ftag lhs) 'const-ref)
                                       (pt/p-fail-at pl0 pc0
-                                        (cat "constant '" (at lhs 12) "' must be referenced bare without '()'"))
+                                        (cat "constant '" (pl/pnode-fmeta lhs) "' must be referenced bare without '()'"))
                                       nil))
                           (is-fut-atom (and (eq (at lhs 0) 'atom) (equal (at lhs 6) "U") (equal (at lhs 7) "future")))
                           (fut-local (and is-fut-atom (not (null (pl/env-lookup-local env "future")))))

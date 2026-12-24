@@ -983,9 +983,9 @@
   ;; Absolute value of `v`.
   (def- q12-abs ((v i64)) -> i64 (if (fx< v 0) (fx- 0 v) v))
 
-  ;; Copy `src[i..n)` into `dst` for Q12 edge buffer growth.
+  ;; Copy `src[i..n)` into `dst` for Q12 edge buffer growth (direct inline i64-vec ops, zero v-at/v-set! call).
   (def- q12-copy! ((dst !i64-vec) (src i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) dst (q12-copy! (v-set! dst i (v-at src i)) src (fx+ i 1) n)))
+    (if (fx>= i n) dst (q12-copy! (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) n)))
 
   ;; Cold helper growing Q12 edge buffer `ed` to hold at least `need` words (capped at 65541).
   (def- q12-grow! ((ed !i64-vec) (pos i64) (need i64)) -> !i64-vec
@@ -1107,13 +1107,14 @@
             ((and (fx< d 39322) (fx>= rem-e 4))
              (let* ((need (fx+ pos 16))
                     ((ed1 !i64-vec) (if (fx<= need (i64-vec-len ed)) ed (q12-grow! ed pos need)))
-                    (q6x (fx* qx 6)) (q6y (fx* qy 6))
-                    (p1x (fxshr (fx+ (fx+ (fx* x0 9) q6x) x1) 4))
-                    (p1y (fxshr (fx+ (fx+ (fx* y0 9) q6y) y1) 4))
+                    (q6x (fxshl (fx+ qx (fxshl qx 1)) 1))
+                    (q6y (fxshl (fx+ qy (fxshl qy 1)) 1))
+                    (p1x (fxshr (fx+ (fx+ (fx+ x0 (fxshl x0 3)) q6x) x1) 4))
+                    (p1y (fxshr (fx+ (fx+ (fx+ y0 (fxshl y0 3)) q6y) y1) 4))
                     (p2x (fxshr (fx+ (fx+ x0 x1) (fxshl qx 1)) 2))
                     (p2y (fxshr (fx+ (fx+ y0 y1) (fxshl qy 1)) 2))
-                    (p3x (fxshr (fx+ (fx+ x0 q6x) (fx* x1 9)) 4))
-                    (p3y (fxshr (fx+ (fx+ y0 q6y) (fx* y1 9)) 4))
+                    (p3x (fxshr (fx+ (fx+ x0 q6x) (fx+ x1 (fxshl x1 3))) 4))
+                    (p3y (fxshr (fx+ (fx+ y0 q6y) (fx+ y1 (fxshl y1 3))) 4))
                     ((ed2 !i64-vec) (q12-put-edge! (q12-put-edge! ed1 (fx+ pos 12) p3x p3y x1 y1) (fx+ pos 8) p2x p2y p3x p3y))
                     ((ed3 !i64-vec) (q12-put-edge! (q12-put-edge! ed2 (fx+ pos 4) p1x p1y p2x p2y) pos x0 y0 p1x p1y)))
                (i64-vec-set ed3 0 need)))
@@ -1164,33 +1165,44 @@
         (q12-contours-raw! data ep-base xy flags yoff (fx+ c 1) nc (fx+ c1 1) ed1))))
 
   ;; Decode simple glyph `data[goff..gend)` into Q12 edge buffer `ed`; packs `end | (new-rem-pts << 20)` in `ed[0]` (`-1` on error).
+  ;; Fuses delta-decode + Q12 transform via `read-coords-q12!` when axis-aligned (`mb == 0 && mc == 0`, skipping `q12-xform-xy!`).
   (def- q12-simple! ((font TtfFont) (goff i64) (gend i64) (nc i64) (mt i64-vec) (rem-pts i64) (ed !i64-vec)) -> !i64-vec
     (let* ((data (ttffont-data font)) (lim (ttffont-limits font)) (ep-base (fx+ goff 10)) (ep-end (fx+ ep-base (fxshl nc 1)))
            (pt-cap (if (fx< rem-pts (ttflimits-max-points lim)) rem-pts (ttflimits-max-points lim))))
       (cond
-        ((fx= nc 0) (let ((e0 (i64-vec-ref ed 0))) (v-set! ed 0 (fxor e0 (fxshl rem-pts 20)))))
-        ((or (fx> nc (ttflimits-max-contours lim)) (fx> (fx+ ep-end 2) gend) (fx<= pt-cap 0)) (v-set! ed 0 -1))
+        ((fx= nc 0) (let ((e0 (i64-vec-ref ed 0))) (i64-vec-set ed 0 (fxor e0 (fxshl rem-pts 20)))))
+        ((or (fx> nc (ttflimits-max-contours lim)) (fx> (fx+ ep-end 2) gend) (fx<= pt-cap 0)) (i64-vec-set ed 0 -1))
         (t
          (let ((npts (validate-end-pts data ep-base 0 nc -1 pt-cap)))
-           (if (fx< npts 0) (v-set! ed 0 -1)
+           (if (fx< npts 0) (i64-vec-set ed 0 -1)
              (let ((fpos (fx+ (fx+ ep-end 2) (u16b data ep-end))))
                (if (or (fx>= fpos gend) (fx> npts (fx+ (fxshl (fxshr (fx- gend fpos) 1) 8) (fxand (fx- gend fpos) 1))))
-                 (v-set! ed 0 -1)
+                 (i64-vec-set ed 0 -1)
                  (let* (((fl !u8-vec) (read-flags! data fpos gend 4 (fx+ npts 4) (u8-vec-make (fx+ npts 4) 0)))
                         (xpos (fl-get-pos fl)))
-                   (if (fx< xpos 0) (v-set! ed 0 -1)
-                     (let* (((xy1 !i32-vec) (read-coords-axis! data fl (i32-vec-make (fx+ (fxshl npts 1) 1) 0) xpos gend 0 npts 1 2 16 0))
-                            (ypos (i32-vec-ref xy1 0)))
-                       (if (fx< ypos 0) (v-set! ed 0 -1)
-                         (let (((xy2 !i32-vec) (read-coords-axis! data fl xy1 ypos gend 0 npts (fx+ npts 1) 4 32 0)))
-                           (if (fx< (i32-vec-ref xy2 0) 0) (v-set! ed 0 -1)
-                             (let* ((yoff (fx+ npts 1))
-                                    (ma (i64-vec-ref mt 0)) (mb (i64-vec-ref mt 1)) (mc (i64-vec-ref mt 2))
-                                    (md (i64-vec-ref mt 3)) (me (i64-vec-ref mt 4)) (mf (i64-vec-ref mt 5))
-                                    ((xy3 !i32-vec) (q12-xform-xy! xy2 0 npts yoff ma mb mc md me mf))
-                                    ((ed1 !i64-vec) (q12-contours-raw! data ep-base xy3 fl yoff 0 nc 0 ed))
-                                    (e1 (i64-vec-ref ed1 0)))
-                               (v-set! ed1 0 (fxor e1 (fxshl (fx- rem-pts npts) 20))))))))))))))))))
+                   (if (fx< xpos 0) (i64-vec-set ed 0 -1)
+                     (let* ((yoff (fx+ npts 1))
+                            (ma (i64-vec-ref mt 0)) (mb (i64-vec-ref mt 1)) (mc (i64-vec-ref mt 2))
+                            (md (i64-vec-ref mt 3)) (me (i64-vec-ref mt 4)) (mf (i64-vec-ref mt 5)))
+                       (if (and (fx= mb 0) (fx= mc 0))
+                         (let* ((me2 (fx+ me 2048)) (mf2 (fx+ mf 2048))
+                                ((xy1 !i32-vec) (read-coords-q12! data fl (i32-vec-make (fx+ (fxshl npts 1) 1) 0) xpos gend 0 npts 1 4098 ma me2 0 (q12-coord-1 0 ma me2)))
+                                (ypos (i32-vec-ref xy1 0)))
+                           (if (fx< ypos 0) (i64-vec-set ed 0 -1)
+                             (let (((xy2 !i32-vec) (read-coords-q12! data fl xy1 ypos gend 0 npts yoff 8196 md mf2 0 (q12-coord-1 0 md mf2))))
+                               (if (fx< (i32-vec-ref xy2 0) 0) (i64-vec-set ed 0 -1)
+                                 (let* (((ed1 !i64-vec) (q12-contours-raw! data ep-base xy2 fl yoff 0 nc 0 ed))
+                                        (e1 (i64-vec-ref ed1 0)))
+                                   (i64-vec-set ed1 0 (fxor e1 (fxshl (fx- rem-pts npts) 20))))))))
+                         (let* (((xy1 !i32-vec) (read-coords-axis! data fl (i32-vec-make (fx+ (fxshl npts 1) 1) 0) xpos gend 0 npts 1 2 16 0))
+                                (ypos (i32-vec-ref xy1 0)))
+                           (if (fx< ypos 0) (i64-vec-set ed 0 -1)
+                             (let (((xy2 !i32-vec) (read-coords-axis! data fl xy1 ypos gend 0 npts yoff 4 32 0)))
+                               (if (fx< (i32-vec-ref xy2 0) 0) (i64-vec-set ed 0 -1)
+                                 (let* (((xy3 !i32-vec) (q12-xform-xy! xy2 0 npts yoff ma mb mc md me mf))
+                                        ((ed1 !i64-vec) (q12-contours-raw! data ep-base xy3 fl yoff 0 nc 0 ed))
+                                        (e1 (i64-vec-ref ed1 0)))
+                                   (i64-vec-set ed1 0 (fxor e1 (fxshl (fx- rem-pts npts) 20))))))))))))))))))))
 
   ;; Multiply one linear component `(x1*x2 + y1*y2) >> 14` clamped to `+/- 2^28`.
   (def- q12-mmul ((x1 i64) (y1 i64) (x2 i64) (y2 i64)) -> i64
@@ -1204,10 +1216,10 @@
                (bi (if (fx= need 8) (i16be data (fx+ pos 2)) 0))
                (ci (if (fx= need 8) (i16be data (fx+ pos 4)) 0))
                (di (cond ((fx= need 2) ai) ((fx= need 4) (i16be data (fx+ pos 2))) ((fx= need 8) (i16be data (fx+ pos 6))) (t 16384)))
-               (a1 (v-at mt 0)) (b1 (v-at mt 1)) (c1 (v-at mt 2)) (d1 (v-at mt 3)))
+               (a1 (i64-vec-ref mt 0)) (b1 (i64-vec-ref mt 1)) (c1 (i64-vec-ref mt 2)) (d1 (i64-vec-ref mt 3)))
           (cons (q24-mat (q12-mmul a1 c1 ai bi) (q12-mmul b1 d1 ai bi) (q12-mmul a1 c1 ci di) (q12-mmul b1 d1 ci di)
-                         (q12-clamp (fx+ (fx+ (fx* a1 dx) (fx* c1 dy)) (v-at mt 4)) -274877906944 274877906944)
-                         (q12-clamp (fx+ (fx+ (fx* b1 dx) (fx* d1 dy)) (v-at mt 5)) -274877906944 274877906944))
+                         (q12-clamp (fx+ (fx+ (fx* a1 dx) (fx* c1 dy)) (i64-vec-ref mt 4)) -274877906944 274877906944)
+                         (q12-clamp (fx+ (fx+ (fx* b1 dx) (fx* d1 dy)) (i64-vec-ref mt 5)) -274877906944 274877906944))
                 (fx+ pos need))))))
 
   ;; Single direct self-tail-recursive Q12 glyph-to-edges decoder (mode 0=enter gid, 1=step component, 2=return; O(1) stack).

@@ -107,9 +107,25 @@
                      (fxor (fx+ v4--x 16843009) (fx- v4--h 16843009))))
          2155905152)))
 
-  ;; Compact LUT-based tchar validator for arbitrary header names (tiny L1 footprint, fast on 4..20B header names).
+  ;; Pure-fixnum 4-byte SWAR predicate: true iff all 4 octets in `u32` word `x` are in `[A-Za-z0-9.-]` (zero u64 boxing).
+  (defmacro tchar4-ok? (x)
+    `(let* ((t4--x ,x)
+            (t4--f (fxor t4--x 538976288))
+            (t4--az (fxand (fx- (fxor t4--f 2155905152) 1633771873) (fx- 4210752250 (fxand t4--f 2139062143))))
+            (t4--d45 (fxand (fx- (fxor t4--x 2155905152) 757935405) (fx- 3115956665 (fxand t4--x 2139062143))))
+            (t4--t (fxxor t4--x 791621423))
+            (t4--is47 (fxand (fx- t4--t 16843009) (fxxor t4--t -1))))
+       (fx= (fxand (fxand (fxor t4--az (fxand t4--d45 (fxxor t4--is47 -1))) (fxxor t4--x -1)) 2155905152)
+            2155905152)))
+
+  ;; SWAR-accelerated tchar validator for arbitrary header names (pure-fx 4..8B fast path, LUT fallback).
   (def- all-tchar-loop ((s str) (i i64) (end i64)) -> bool
-    (fx= (scan-tchars-1 s i end) end))
+    (let ((rem (fx- end i)))
+      (if (and (fx>= rem 4) (fx<= rem 8)
+               (tchar4-ok? (bytes-u32-at s i))
+               (tchar4-ok? (bytes-u32-at s (fx- end 4))))
+        t
+        (fx= (scan-tchars-1 s i end) end))))
 
   ;; Single-stride 1-byte tail scanner for printable ASCII (0x20..0x7E).
   (def- scan-ascii-1 ((s str) (i i64) (end i64)) -> i64
@@ -243,6 +259,10 @@
            t (all-field-bytes-go s i end t)))
         ((fx<= rem 16)
          (if (u64= (u64-or (ascii8-bad (bytes-u64-at s (fx- end 8))) (ascii8-bad (bytes-u64-at s i))) 0)
+           t (all-field-bytes-go s i end t)))
+        ((fx<= rem 24)
+         (if (u64= (u64-or (u64-or (ascii8-bad (bytes-u64-at s i)) (ascii8-bad (bytes-u64-at s (fx+ i 8))))
+                           (ascii8-bad (bytes-u64-at s (fx- end 8)))) 0)
            t (all-field-bytes-go s i end t)))
         ((u64= (ascii8-bad (bytes-u64-at s (fx- end 8))) 0)
          (all-ascii-8 s i (fx- end 8) end))
@@ -549,7 +569,8 @@
   (def- scan-host-dns ((s str) (p i64) (end i64)) -> i64
     (cond
       ((and (fx<= (fx+ p 8) end) (host-dns8-ok? (bytes-u64-at s p)))
-       (scan-host-dns s (fx+ p 8) end))
+       (let ((p8 (fx+ p 8)))
+         (if (and (fx< p8 end) (fx= (byte s p8) 13)) p8 (scan-host-dns s p8 end))))
       ((and (fx< p end) (fx= (byte s p) 13)) p)
       (t (scan-host-dns-1 s p end))))
 
@@ -1189,17 +1210,45 @@
             (parse-hdr-slow-one raw i n max-line hdr-limit lim1 st cl-val)))
         (parse-hdr-slow-one raw i n max-line hdr-limit lim1 st cl-val))))
 
-  ;; Fast header-block loop with single case b0 dispatch, u64= matching, inline static pairs, and linear rt_fbip_reverse.
+  ;; Unboxed 8-byte SWAR header-name + `:` scanner (separate leaf keeps `parse-hdrs-bounded` within `u64` unboxing budget).
+  ;; Validates 1..7-byte `[A-Za-z0-9.-]` names before `:` in zero shifts, falling back to `scan-tchars-1` otherwise.
+  (def- scan-hdr-colon-swar ((raw str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx< i 0) (scan-hdr-colon-swar raw 0 n))
+      ((fx> (fx+ i 8) n) (scan-tchars-1 raw i n))
+      (t
+       (let* ((w0 (bytes-u64-at raw i))
+              (col (u64-xor w0 4195730024608447034))
+              (cm (u64-and (u64-and (u64- col 72340172838076673) (u64-not col)) 9259542123273814144)))
+         (if (u64= cm 0)
+           (scan-tchars-1 raw i n)
+           (let ((pre (u64-and (u64-and (u64- cm 1) (u64-not cm)) 9259542123273814144)))
+             (if (u64= pre 0)
+               (scan-tchars-1 raw i n)
+               (let* ((wf (u64-or w0 2314885530818453536))
+                      (az (u64-and (u64- (u64-or wf 9259542123273814144) 7016996765293437281)
+                                   (u64- 18085043209519168250 (u64-and wf 9187201950435737471))))
+                      (d45 (u64-and (u64- (u64-or w0 9259542123273814144) 3255307777713450285)
+                                    (u64- 13382931975044184505 (u64-and w0 9187201950435737471))))
+                      (t47 (u64-xor w0 3399988123389603631))
+                      (is47 (u64-and (u64- t47 72340172838076673) (u64-not t47)))
+                      (ok8 (u64-and (u64-and (u64-or az (u64-and d45 (u64-not is47))) (u64-not w0)) 9259542123273814144)))
+                 (if (u64= (u64-and (u64-not ok8) pre) 0)
+                   (fx+ i (fxshr (i64-ctz cm) 3))
+                   (scan-tchars-1 raw i n))))))))))
+
+  ;; Fast header-block loop with single u16 CRLF+b0 dispatch, u64= matching, SWAR custom header-name scan, and linear reverse.
   ;; Never returns acc un-reversed (fallback tag 4 returns nil so parse-hdrs-loop handles unusual lines from start).
   (def- parse-hdrs-bounded ((raw str) (i i64) (n i64) (lim1 i64) (st i64)
                             (acc (list (pair str str)))) -> (values i64 (list (pair str str)) i64 i64 i64 (? str))
-    (cond
-      ((and (fx<= (fx+ i 2) n) (fx= (bytes-u16-at raw i) 2573))
-       (values 0 (reverse acc) (fx+ i 2) st 0 nil))
-      ((fx> (fx+ i 8) n) (values 4 nil i st 0 nil))
-      (t
-       (let ((b0 (byte raw i)))
-         (case b0
+    (if (fx> (fx+ i 2) n)
+      (values 4 nil i st 0 nil)
+      (let ((u16 (bytes-u16-at raw i)))
+        (cond
+          ((fx= u16 2573) (values 0 (reverse acc) (fx+ i 2) st 0 nil))
+          ((fx> (fx+ i 8) n) (values 4 nil i st 0 nil))
+          (t
+           (case (fxand u16 255)
            ((72)
             (if (and (fx= (bytes-u32-at raw i) 1953722184) (fx= (bytes-u16-at raw (fx+ i 4)) 8250))
               (let* ((v0 (fx+ i 6)) (le (scan-host-dns raw v0 n)))
@@ -1235,7 +1284,7 @@
                             (ve (if (and (fx> le vs) (fx= (byte raw (fx- le 1)) 32)) (rskip-ows raw vs (fx- le 1)) le)))
                        (parse-hdrs-bounded raw (fx+ le 2) n lim1 (fx- st 4096) (cons (cons "Cookie" (sub raw vs ve)) acc)))
                      (values 4 nil i st 0 nil))))
-                (t (let ((c (scan-tchars-1 raw i n)))
+                (t (let ((c (scan-hdr-colon-swar raw i n)))
                      (if (and (fx> c i) (fx< c n) (fx= (byte raw c) 58))
                        (let ((slen (fx- c i)))
                          (if (or (fx= slen 10) (fx= slen 14))
@@ -1280,7 +1329,7 @@
                   (values 4 nil i st 0 nil)))
               (values 4 nil i st 0 nil)))
            (else
-            (let ((c (scan-tchars-1 raw i n)))
+            (let ((c (scan-hdr-colon-swar raw i n)))
               (if (and (fx> c i) (fx< c n) (fx= (byte raw c) 58))
                 (let ((slen (fx- c i)))
                   (if (or (fx= slen 4) (fx= slen 10) (fx= slen 14) (fx= slen 17))
@@ -1292,7 +1341,7 @@
                                (ve (if (and (fx> le vs) (fx= (byte raw (fx- le 1)) 32)) (rskip-ows raw vs (fx- le 1)) le)))
                           (parse-hdrs-bounded raw (fx+ le 2) n lim1 (fx- st 4096) (cons (cons (sub raw i c) (sub raw vs ve)) acc)))
                         (values 4 nil i st 0 nil)))))
-                (values 4 nil i st 0 nil)))))))))
+                (values 4 nil i st 0 nil))))))))))
 
   ;; Full-cap one-header step for buffers exceeding line/header-bytes/header-count fast bounds or carrying CL/TE/Host variations.
   (def- parse-hdr-one ((raw str) (i i64) (lim1 i64) (st i64) (cl-val i64)) -> (values i64 str str i64 i64 i64 (? str))
@@ -1478,34 +1527,35 @@
     (let ((hsz (hdrs-size-cap rest nb 67108864)))
       (and (fx>= hsz 0) (fx<= (fx+ (fx+ hsz 2) blen) 67108864))))
 
-  ;; Compact L1-hot single-pass header validator + emitter (fixed-header fast paths before string-length, fused u32 prefixes).
+  ;; Compact L1-hot single-pass header validator + emitter (`eq` before `cur <= 1048540` eliminates 3 redundant budget
+  ;; checks per non-fixed header; direct `fx+` `st` update under 1 MiB; zero extra u64 temps for 0-boxing unboxing).
   (def- fmt-emit-hdrs-lex ((hdrs (list (pair str str))) (st i64) (cl-val i64) (body str)
                           (trailers (list (pair str str))) (sb !strbuf)) -> !strbuf
     (if (null hdrs)
       (fmt-finish-msg-lex st cl-val body trailers sb)
       (let* ((kv (car hdrs)) ((name str) (car kv)) ((val str) (cdr kv)) (cur (fxshr st 12)))
         (cond
-          ((and (fx<= cur 1048540) (eq name "Connection") (eq val "keep-alive"))
+          ((and (eq name "Connection") (eq val "keep-alive") (fx<= cur 1048540))
            (fmt-emit-hdrs-lex (cdr hdrs) (fx+ st 98304) cl-val body trailers
                               (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 7598807758576447299 0)) (u64-or 8098991015672311407 0)) (u64-or 724346674325774637 0))))
-          ((and (fx<= cur 1048540) (eq name "Transfer-Encoding") (eq val "chunked"))
+          ((and (eq name "Transfer-Encoding") (eq val "chunked") (fx<= cur 1048540))
            (cond ((not (fx= (fxand st 512) 0)) (fmt-sb-err sb "http1: conflicting Transfer-Encoding and Content-Length headers"))
                  ((not (fx= (fxand st 128) 0)) (fmt-sb-err sb "http1: duplicate chunked in Transfer-Encoding"))
                  (t (fmt-emit-hdrs-lex (cdr hdrs) (fxor (fx+ st 114688) 448) cl-val body trailers
                                        (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 8243107338930713172 0)) (u64-or 7956000646299010349 0)) (u64-or 7741253900696566375 0)) 168649829)))))
-          ((and (fx<= cur 1048540) (eq name "Content-Type") (eq val "text/plain"))
+          ((and (eq name "Content-Type") (eq val "text/plain") (fx<= cur 1048540))
            (fmt-emit-hdrs-lex (cdr hdrs) (fx+ st 106496) cl-val body trailers
                               (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 3275364211029339971 0)) (u64-or 7310503530311219540 0)) (u64-or 7955997335093212280 0)) 2573)))
-          ((and (fx<= cur 1048540) (eq name "Accept") (eq val "application/json"))
+          ((and (eq name "Accept") (eq val "application/json") (fx<= cur 1048540))
            (fmt-emit-hdrs-lex (cdr hdrs) (fx+ st 106496) cl-val body trailers
                               (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 2322296583949083457 0)) (u64-or 8386093285582598241 0)) (u64-or 7957705966486450025 0)) 2573)))
           (t
            (let* ((nlen (string-length name)) (vlen (string-length val))
-                  (nb (fx+ cur (fx+ (fx+ nlen vlen) 4))))
+                  (add (fx+ (fx+ nlen vlen) 4)) (nb (fx+ cur add)))
              (if (and (fx> nb 1048576)
                       (or (fx> nb 67108864) (and (fx= (fxand st 1024) 0) (not (fmt-rest-fits? (cdr hdrs) nb (string-length body))))))
                (fmt-sb-err sb "http1: formatted output exceeds 64 MiB limit")
-               (let ((st-nb (fxor (fxand st 4095) (fxor (fxshl nb 12) (if (fx> nb 1048576) 1024 0)))))
+               (let ((st-nb (if (fx<= nb 1048576) (fx+ st (fxshl add 12)) (fxor (fxand st 4095) (fxor (fxshl nb 12) 1024)))))
                  (cond
                    ((and (eq name "Host") (not (fx= (fxand st 1) 0)))
                     (cond ((not (fx= (fxand st 32) 0)) (fmt-sb-err sb "http1: duplicate Host header"))
