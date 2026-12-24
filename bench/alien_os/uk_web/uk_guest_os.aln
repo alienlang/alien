@@ -741,6 +741,33 @@
               (return (bit-or (+ (load-u64 q0 (+ base K-BP-QGPA)) (+ (+ K-CONN (* cid K-CS)) (+ K-CF-TXB tail)))
                               (shl take 36))))))))
 
+    ;; Bytes `aos_tcp_tx_claim_cur` would accept right now for the active slot (0 when full, closing or closed, and while
+    ;; zero-copy frames still reference the ring: zc_busy then arms the wakeup for their completion). Ring fields out of
+    ;; range also give 0, matching the claim's refusal.
+    (def aos_tcp_tx_room_cur ((q0 (slice u8 mut))) -> i64
+      (if (< (len q0) K-QLEN) (return 0))
+      (let* ((slot i64 (load-u64 q0 K-P-HOST))
+             (dev i64 (shr slot 8))
+             (cid i64 (bit-and slot 255))
+             (base i64 (* dev K-QLEN)))
+        (if (or (< dev 0) (>= dev 8) (> (+ base K-QLEN) (len q0))) (return 0))
+        (slice-sub dq q0 base K-QLEN)
+        (let* ((c i64 (+ K-CONN (* cid K-CS)))
+               (txlen i64 (load-u64 dq (+ c K-CF-TXLEN)))
+               (txoff i64 (load-u64 dq (+ c K-CF-TXOFF))))
+          (if (or (!= (load-u64 dq (+ c K-CF-ST)) K-ST-ESTAB) (!= (bit-and (load-u64 dq (+ c K-CF-FLAGS)) K-FL-CLOSEREQ) 0)
+                  (< txlen 0) (>= txlen K-CF-TXCAP) (< txoff 0) (>= txoff K-CF-TXCAP)) (return 0))
+          (if (!= (call-leaf zc_busy dq c) 0) (return 0))
+          (return (- K-CF-TXCAP txlen)))))
+
+    ;; Marks connection `cid`'s stream as cut, so its pending close resets the peer instead of sending a FIN.
+    (def aos_tcp_abort ((q (slice u8 mut)) (cid i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return -1))
+      (let ((c i64 (+ K-CONN (* cid K-CS))))
+        (if (= (load-u64 q (+ c K-CF-ST)) K-ST-FREE) (return 0))
+        (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) K-FL-ABORT))
+        (return 1)))
+
     ;; Fused `aos_tcp_step_done` + `rdy_pop_view` + end-of-batch `ring_flush` in one C-ABI crossing on `q0`:
     ;; `packed = cid | (dev << 8) | (flags << 11) | (hcalls << 16) | (consumed << 32)`. Returns next ready slot's
     ;; packed view (`rdy_pop_view`, >= 0, also binding q0[K-P-HOST]), or -1 after flushing both virtio rings.

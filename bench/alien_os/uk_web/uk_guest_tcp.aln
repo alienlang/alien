@@ -189,7 +189,23 @@
 
 ;; Output path: response stream segmentation, FIN and pure ACKs.
 (def uk-tcp-out-src () -> list
-  '(;; Cold path of tcp_output: handles non-ESTABLISHED states, FIN/CLOSE, persist timer, K-S-BIGFULL,
+  '(;; Resets connection `c` now, whatever its window: a RST at SND.MAX (the peer's RCV.NXT once everything in flight has
+    ;; arrived), then the record is freed and unsent bytes are dropped. The record stays, marked CLOSEREQ and ABORT, while
+    ;; no TX descriptor is free; tcp_resume, tcp_output and tcp_timer_one then try again, so no reset is ever lost.
+    ;; Returns 1 when the RST was framed, else 0.
+    (def tcp_reset ((q (slice u8 mut)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (if (!= (call-leaf tcp_emit q c (bit-or (shl K-TF-RST 32) (load-u64 q (+ c K-CF-SMAX))) 0 0) 0)
+        (progn
+          (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) (bit-or K-FL-CLOSEREQ K-FL-ABORT)))
+          (put-u64! q K-H-TXBLK 1)
+          (return 0)))
+      (cnt! q K-S-RSTTX)
+      (call-leaf conn_free q c)
+      (return 1))
+
+    ;; Cold path of tcp_output: handles non-ESTABLISHED states, FIN/CLOSE, persist timer, K-S-BIGFULL,
     ;; ZC circular-ring wraps, zero/shrunk window, and multi-segment loops. Out-of-line so tcp_output's
     ;; single-segment keep-alive fast path keeps its locals in registers with minimal frame size.
     (def- tcp_output_cold ((q (slice u8 mut)) (c i64)) -> i64
@@ -210,6 +226,8 @@
              (segs i64 0))
         (if (and (!= st K-ST-ESTAB) (!= st K-ST-FINWAIT1) (!= st K-ST-CLOSING) (!= st K-ST-LASTACK))
           (return 0))
+        (if (= (bit-and fl (bit-or K-FL-CLOSEREQ K-FL-ABORT)) (bit-or K-FL-CLOSEREQ K-FL-ABORT))
+          (return (call-leaf tcp_reset q c)))
         (if (< cw wnd) (set! wnd cw))
         (if (or (< sent 0) (> sent txlen)) (return (at q -1)))
         ;; Nothing unsent and no close requested: no segment, FIN, SND.MAX or timer change can follow.
@@ -268,6 +286,7 @@
         (if (and (> segs 0) (!= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-PERSIST) 0))
           (progn
             (put-u64! q (+ c K-CF-FLAGS) (bit-and (load-u64 q (+ c K-CF-FLAGS)) (bit-not K-FL-PERSIST)))
+            (put-u64! q (+ c K-CF-RETRY) 0)
             (put-u64! q (+ c K-CF-RTOCYC) (load-u64 q (+ c K-CF-LOSSRTO)))
             (put-u64! q (+ c K-CF-RTO) (+ (load-u64 q K-H-NOW) (load-u64 q (+ c K-CF-RTOCYC)))))
           (if (and (> segs 0) (= smax una))
@@ -281,7 +300,8 @@
 
     ;; Sends pending response bytes within min(peer window, cwnd) as MSS (or TSO) segments, then FIN once a close was
     ;; requested, every byte is sent and the window has room; tracks SND.MAX, times one segment for RTT (Karn) and
-    ;; arms the RTO (also the persist timer). Returns the number of segments framed.
+    ;; arms the RTO (also the persist timer). With K-FL-ABORT the requested close is an immediate tcp_reset instead.
+    ;; Returns the number of segments framed.
     ;; Fast path handles steady-state ESTABLISHED single-segment sends (<= MSS or single-emit TSO without ring wrap)
     ;; inline with 4 callee-saved registers and zero stack spills; all other cases make an out-of-line call to tcp_output_cold.
     (def tcp_output ((q (slice u8 mut)) (c i64)) -> i64
@@ -452,6 +472,7 @@
                 (if (and (> wnd 0) (!= (bit-and fl K-FL-PERSIST) 0))
                   (progn
                     (put-u64! q (+ c K-CF-FLAGS) (bit-and fl (bit-not K-FL-PERSIST)))
+                    (put-u64! q (+ c K-CF-RETRY) 0)
                     (put-u64! q (+ c K-CF-RTOCYC) (load-u64 q (+ c K-CF-LOSSRTO)))
                     (if (!= (load-u64 q (+ c K-CF-RTO)) 0)
                       (put-u64! q (+ c K-CF-RTO) (+ (load-u64 q K-H-NOW) (load-u64 q (+ c K-CF-RTOCYC)))))))
@@ -546,7 +567,8 @@
 ;; Retransmission, persist and connection timers.
 (def uk-tcp-timer-src () -> list
   '(;; RTO expiry for record `c`. SYN_RCVD resends SYN-ACK. A zero window with unsent bytes sends a persist probe
-    ;; (an ACK at SND.UNA - 1 that elicits the peer's current window, never counted toward abort). Otherwise
+    ;; (an ACK at SND.UNA - 1 that elicits the peer's current window). Probes count toward abort only once the
+    ;; application has closed: nobody is left to time out a peer that answers probes but never reads. Otherwise
     ;; with nothing in flight the send is retried without counting a loss. Otherwise go-back-N from SND.UNA
     ;; (SND.MAX and the FIN sequence are kept), ssthresh = max(flight / 2, 2 MSS) once per loss episode,
     ;; cwnd = 1 MSS, exponential backoff, Karn's rule; aborts with RST after K-MAXRETRY tries.
@@ -570,11 +592,19 @@
         (if (= persist 1)
           (progn
             ;; Entering persist saves the loss RTO; probes back off on their own copy of the timer.
-            (if (= (bit-and fl K-FL-PERSIST) 0) (put-u64! q (+ c K-CF-LOSSRTO) (load-u64 q (+ c K-CF-RTOCYC))))
+            ;; The retry count starts over too, so losses before the stall never shorten the probing.
+            (if (= (bit-and fl K-FL-PERSIST) 0)
+              (progn
+                (put-u64! q (+ c K-CF-LOSSRTO) (load-u64 q (+ c K-CF-RTOCYC)))
+                (put-u64! q (+ c K-CF-RETRY) 0)))
             (if (> rc (* K-RTO-MAX-MS tick)) (set! rc (* K-RTO-MAX-MS tick)))
             (put-u64! q (+ c K-CF-RTOCYC) rc)
             (put-u64! q (+ c K-CF-RTO) (+ (load-u64 q K-H-NOW) rc))
             (put-u64! q (+ c K-CF-FLAGS) (bit-or fl K-FL-PERSIST))
+            (if (!= (bit-and fl K-FL-CLOSEREQ) 0)
+              (let ((probes i64 (+ (load-u64 q (+ c K-CF-RETRY)) 1)))
+                (if (> probes K-MAXRETRY) (return (call-leaf tcp_reset q c)))
+                (put-u64! q (+ c K-CF-RETRY) probes)))
             (return (call-leaf tcp_emit q c (bit-or (shl K-TF-ACK 32) (call-leaf sadd una 4294967295)) 0 0))))
         (if (and (= outstanding 0) (!= st K-ST-SYNRCVD))
           ;; Nothing in flight (for example the TX ring was full when the window reopened): retry the send on a
@@ -586,11 +616,7 @@
           (if (> rc (* K-RTO-MAX-MS tick)) (set! rc (* K-RTO-MAX-MS tick)))
           (put-u64! q (+ c K-CF-RTOCYC) rc)
           (put-u64! q (+ c K-CF-RTO) (+ (load-u64 q K-H-NOW) rc))
-          (if (> tries K-MAXRETRY)
-            (progn
-              (call-leaf tcp_emit q c (bit-or (shl K-TF-RST 32) (load-u64 q (+ c K-CF-SMAX))) 0 0)
-              (cnt! q K-S-RSTTX)
-              (return (call-leaf conn_free q c))))
+          (if (> tries K-MAXRETRY) (return (call-leaf tcp_reset q c)))
           (cnt! q K-S-RETX)
           (put-u64! q (+ c K-CF-RETRY) tries))
         (if (= st K-ST-SYNRCVD)
@@ -621,17 +647,15 @@
              (quiet i64 (if (and (= st K-ST-ESTAB) (= (load-u64 q (+ c K-CF-TXLEN)) 0)
                                  (= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ) 0)) 1 0)))
         (if (= st K-ST-FREE) (return 0))
+        ;; A reset still waiting for a TX descriptor (also in SYN_RCVD, which tcp_output skips).
+        (if (= (bit-and (load-u64 q (+ c K-CF-FLAGS)) (bit-or K-FL-CLOSEREQ K-FL-ABORT)) (bit-or K-FL-CLOSEREQ K-FL-ABORT))
+          (return (call-leaf tcp_reset q c)))
         (if (= st K-ST-TIMEWAIT)
           (progn (if (> now (load-u64 q (+ c K-CF-TW))) (call-leaf conn_free q c)) (return 0)))
         (if (and (= idle 1) (= st K-ST-FINWAIT2)) (progn (call-leaf conn_free q c) (return 0)))
         ;; No acceptable segment for the idle period while output is stuck (persist, pending FIN, closing
         ;; states): abort so a silent zero-window peer cannot hold the slot forever.
-        (if (and (= idle 1) (= quiet 0) (!= st K-ST-SYNRCVD))
-          (progn
-            (call-leaf tcp_emit q c (bit-or (shl K-TF-RST 32) (load-u64 q (+ c K-CF-SMAX))) 0 0)
-            (cnt! q K-S-RSTTX)
-            (call-leaf conn_free q c)
-            (return 1)))
+        (if (and (= idle 1) (= quiet 0) (!= st K-ST-SYNRCVD)) (return (call-leaf tcp_reset q c)))
         (if (and (!= rto 0) (> now rto)) (progn (call-leaf tcp_rto_fire q c) (return 1)))
         (if (and (= idle 1) (= st K-ST-ESTAB) (= (load-u64 q (+ c K-CF-TXLEN)) 0)
                  (= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ) 0))
