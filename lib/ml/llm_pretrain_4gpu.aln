@@ -110,12 +110,10 @@
   ;; Effectful map.
   (def- (map! !e) ((xs (list any)) (f (fn (any) any !e))) -> (list any) !e (map-go! xs f nil))
 
-  ;; Concatenates a list of lists.
+  ;; Consume chunks back to front so each element is copied at most once.
+  ;; @opt-hot
   (def- concat-go ((xss (list any)) (acc (list any))) -> (list any)
-    (if (null xss) acc (concat-go (cdr xss) (append acc (car xss)))))
-
-  ;; Flattens one level.
-  (def- concat ((xss (list any))) -> (list any) (concat-go xss nil))
+    (if (null xss) acc (concat-go (cdr xss) (append (car xss) acc))))
 
   ;; --- PT_* runtime verb client (ext/ml/rt_cuda_pretrain.h) ---
 
@@ -201,17 +199,17 @@
     (mru/pt-dims (ptmodel-family md) (ptmodel-vocab md) (ptmodel-dim md) (ptmodel-layers md)
                  (ptmodel-heads md) (ptmodel-kv-heads md) (ptmodel-ffn md) (ptmodel-smax md) tp))
 
-  ;; Builds the (name offset numel) layer entries of the unsharded layout.
-  (def- layout-layers ((l i64) (nlay i64) (ne i64) (nl i64) (acc (list any))) -> (list any)
-    (if (fx>= l nlay) (reverse acc)
-      (layout-layers (fx+ l 1) nlay ne nl (cons (list (cat "layer" (str l)) (fx+ ne (fx* l nl)) nl) acc))))
+  ;; Prepend layer records directly to the head descriptor in file order.
+  ;; @opt-hot
+  (def- layout-layers ((n i64) (ne i64) (nl i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc
+      (let ((l (fx- n 1))) (layout-layers l ne nl (cons (list (cat "layer" (str l)) (fx+ ne (fx* l nl)) nl) acc)))))
 
   ;; Unsharded flat layout: list of (name offset numel) for emb, each layer and head, in file order.
   (def pt-full-layout ((md PtModel)) -> (list any)
     (let* ((dm (dims md 1))
            (ne (get dm "n-emb")) (nl (get dm "n-layer")) (nh (get dm "n-head")) (nlay (get dm "L")))
-      (append (list (list "emb" 0 ne))
-              (append (layout-layers 0 nlay ne nl nil) (list (list "head" (fx+ ne (fx* nlay nl)) nh))))))
+      (cons (list "emb" 0 ne) (layout-layers nlay ne nl (list (list "head" (fx+ ne (fx* nlay nl)) nh))))))
 
   ;; Total unsharded flat parameter elements (padded).
   (def pt-full-n ((md PtModel)) -> i64
@@ -312,7 +310,9 @@
 
   ;; Buffer accessors on a live engine (bufs = emb, layers..., head).
   (def- buf-emb ((e PtEngine)) -> PtBuf (car (g e "bufs")))
+  ;; Skip the embedding buffer at index zero.
   (def- buf-layer ((e PtEngine) (l i64)) -> PtBuf (nth (fx+ l 1) (g e "bufs")))
+  ;; The output head follows the final layer.
   (def- buf-head ((e PtEngine)) -> PtBuf (nth (fx+ (dv e "L") 1) (g e "bufs")))
 
   ;; --- Activations & scratch ---
@@ -413,10 +413,13 @@
   ;; Fork/use/join helpers for intra-graph 2-stream dX || dW concurrency in single-fast mode.
   (def- pt-fork! ((e PtEngine)) -> any (!io !net !try)
     (if (g e "fast") (must (xf/xf-call! (es e) "PT_STREAM_FORK" nil) "pt fork") nil))
+  ;; Resume the main stream for the fast schedule.
   (def- pt-use-main! ((e PtEngine)) -> any (!io !net !try)
     (if (g e "fast") (must (xf/xf-call! (es e) "PT_STREAM_USE" (list "0")) "pt use main") nil))
+  ;; Select the auxiliary stream for independent work.
   (def- pt-use-aux! ((e PtEngine)) -> any (!io !net !try)
     (if (g e "fast") (must (xf/xf-call! (es e) "PT_STREAM_USE" (list "1")) "pt use aux") nil))
+  ;; Wait for auxiliary work before consuming its results.
   (def- pt-join! ((e PtEngine)) -> any (!io !net !try)
     (if (g e "fast") (must (xf/xf-call! (es e) "PT_STREAM_JOIN" nil) "pt join") nil))
 
@@ -778,49 +781,45 @@
   ;; 'sync items (DP gradient traffic) run on the last micro-batch only.
   ;; ---------------------------------------------------------------------------
 
-  ;; TP all-reduce item for scratch slot key (none without tensor parallelism).
-  (def- tp-items ((e PtEngine) (key str)) -> (list any)
-    (if (fx> (dv e "tp") 1) (list (list 'comm t (list 'tp-ar key))) nil))
+  ;; Prepend a tensor-parallel all-reduce only for sharded activations.
+  (def- tp-onto ((e PtEngine) (key str) (tail (list any))) -> (list any)
+    (if (fx> (dv e "tp") 1) (cons (list 'comm t (list 'tp-ar key)) tail) tail))
 
   ;; True iff this run synchronizes gradients across ranks.
   (def- syncs-p ((e PtEngine)) -> bool
     (or (eq (ptopts-strategy (ptengine-opts e)) 'zero1) (fx> (get (g e "dist") "dp") 1)))
 
   ;; Bucket sync item for buffer b (overlap mode only).
-  (def- sync-items ((e PtEngine) (b PtBuf)) -> (list any)
-    (if (and (syncs-p e) (ptopts-overlap (ptengine-opts e))) (list (list 'sync nil (list 'bucket-sync b))) nil))
+  (def- sync-onto ((e PtEngine) (b PtBuf) (tail (list any))) -> (list any)
+    (if (and (syncs-p e) (ptopts-overlap (ptengine-opts e))) (cons (list 'sync nil (list 'bucket-sync b)) tail) tail))
 
-  ;; ZeRO-1: compute-stream wait for the all-gather of buffer index i (0 = emb, L + 1 = head) issued by the
-  ;; previous optimizer step, so each layer's forward overlaps the remaining parameter all-gathers.
-  (def- ag-wait-items ((e PtEngine) (i i64)) -> (list any)
-    (let ((evs (g e "e-ag"))) (if (null evs) nil (list (list 'comm t (list 'ag-wait (nth i evs)))))))
+  ;; ZeRO-1 waits immediately before the next buffer's first read.
+  (def- wait-onto ((evs (list i64)) (tail (list any))) -> (list any)
+    (if (null evs) tail (cons (list 'comm t (list 'ag-wait (car evs))) tail)))
 
-  ;; Forward items of layer l (recompute: checkpoint replay without the next-layer residual/norm).
-  (def- fwd-items ((e PtEngine) (l i64) (recompute bool)) -> (list any)
-    (append (list (list 'seg t (list 'attn-fwd l)))
-            (append (tp-items e "ao")
-                    (append (list (list 'seg t (list 'mlp-fwd l)))
-                            (if recompute nil
-                              (append (tp-items e "mo")
-                                      (append (ag-wait-items e (fx+ l 2))
-                                              (list (list 'seg t (list 'next-norm l))))))))))
+  ;; The shared forward prefix is also the complete checkpoint replay.
+  (def- fwd-onto ((e PtEngine) (l i64) (tail (list any))) -> (list any)
+    (cons (list 'seg t (list 'attn-fwd l)) (tp-onto e "ao" (cons (list 'seg t (list 'mlp-fwd l)) tail))))
 
-  ;; Backward items of layer l (checkpointed layers first replay their forward).
-  (def- bwd-items ((e PtEngine) (l i64)) -> (list any) (append (if (get (act e l) "ckpt") (fwd-items e l t) nil)
-            (append (list (list 'seg t (list 'mlp-bwd l)))
-                    (append (tp-items e "dh")
-                            (append (list (list 'seg t (list 'attn-bwd l)))
-                                    (append (tp-items e "dh")
-                                            (append (list (list 'seg t (list 'norm1-bwd l)))
-                                                    (sync-items e (buf-layer e l)))))))))
+  ;; Walk events from the head buffer backwards, prepending forward layers in execution order.
+  ;; @opt-hot
+  (def- fwd-all ((e PtEngine) (n i64) (evs (list i64)) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc
+      (let* ((l (fx- n 1)) (norm (wait-onto evs (cons (list 'seg t (list 'next-norm l)) acc))))
+        (fwd-all e l (if evs (cdr evs) nil) (fwd-onto e l (tp-onto e "mo" norm))))))
 
-  ;; Forward items for layers [l, n).
-  (def- fwd-all ((e PtEngine) (l i64) (n i64) (acc (list any))) -> (list any)
-    (if (fx>= l n) acc (fwd-all e (fx+ l 1) n (append acc (fwd-items e l nil)))))
+  ;; Both gradient reductions precede their consumer, and bucket sync follows the norm.
+  (def- bwd-onto ((e PtEngine) (l i64) (b PtBuf) (acc (list any))) -> (list any)
+    (let* ((norm (cons (list 'seg t (list 'norm1-bwd l)) (sync-onto e b acc)))
+           (attn (cons (list 'seg t (list 'attn-bwd l)) (tp-onto e "dh" norm))))
+      (cons (list 'seg t (list 'mlp-bwd l)) (tp-onto e "dh" attn))))
 
-  ;; Backward items for layers l down to 0.
-  (def- bwd-all ((e PtEngine) (l i64) (acc (list any))) -> (list any)
-    (if (fx< l 0) acc (bwd-all e (fx- l 1) (append acc (bwd-items e l)))))
+  ;; Walk activations and buffers together; prepending emits the backward pass in reverse layer order.
+  ;; @opt-hot
+  (def- bwd-all ((e PtEngine) (l i64) (acts (list any)) (bufs (list PtBuf)) (acc (list any))) -> (list any)
+    (if (null acts) acc
+      (let ((mlp (bwd-onto e l (car bufs) acc)))
+        (bwd-all e (fx+ l 1) (cdr acts) (cdr bufs) (if (get (car acts) "ckpt") (fwd-onto e l mlp) mlp)))))
 
   ;; Copies micro-batch mb's token rows into the fixed per-micro slots (and resets the loss sum at mb 0).
   (def- load-micro! ((e PtEngine) (mb i64)) -> any (!io !net !try)
@@ -835,14 +834,14 @@
 
   ;; One micro-batch: load, embedding, layers, head (+ its bwd), layer bwds with bucket syncs, embedding bwd.
   (def- micro-items ((e PtEngine)) -> (list any)
-    (let ((nlay (dv e "L")))
-      (concat
-       (list (if (fx> (ptopts-n-micro (ptengine-opts e)) 1) (list (list 'load t (list 'load-micro))) nil)
-             (ag-wait-items e 0) (ag-wait-items e 1) (list (list 'seg t (list 'emb-fwd))) (fwd-all e 0 nlay nil)
-             (list (list 'seg t (list 'head))) (sync-items e (buf-head e)) (bwd-all e (fx- nlay 1) nil)
-             (list (list 'seg t (list 'emb-bwd))) (sync-items e (buf-emb e))
-             (if (and (syncs-p e) (not (ptopts-overlap (ptengine-opts e)))) (list (list 'sync nil (list 'sync-all)))
-               nil)))))
+    (let* ((opts (ptengine-opts e)) (evs (g e "e-ag"))
+           (end (if (and (syncs-p e) (not (ptopts-overlap opts))) (list (list 'sync nil (list 'sync-all))) nil))
+           (emb (cons (list 'seg t (list 'emb-bwd)) (sync-onto e (buf-emb e) end)))
+           (bwd (bwd-all e 0 (g e "acts") (cdr (g e "bufs")) emb))
+           (head (cons (list 'seg t (list 'head)) (sync-onto e (buf-head e) bwd)))
+           (fwd (cons (list 'seg t (list 'emb-fwd)) (fwd-all e (dv e "L") (reverse evs) head)))
+           (start (if evs (wait-onto evs (wait-onto (cdr evs) fwd)) fwd)))
+      (if (fx> (ptopts-n-micro opts) 1) (cons (list 'load t (list 'load-micro)) start) start)))
 
   ;; Optimizer lists of the engine ("main" or per-buffer lists when multi-tensor is off).
   (def- opt-lists ((e PtEngine)) -> (list any) (g e "lists"))
@@ -892,8 +891,7 @@
   ;; Optimizer step items for the strategy.
   (def- opt-items ((e PtEngine)) -> (list any)
     (let* ((strat (ptopts-strategy (ptengine-opts e))) (dist (g e "dist")) (multi (fx> (get dist "world") 1)))
-      (concat
-       (list (if multi (list (list 'comm t (list 'comm-join))) nil)
+      (append (if multi (list (list 'comm t (list 'comm-join))) nil)
         (cond
           ((eq strat 'zero1)
            (list (list 'seg t (list 'z1-norm)) (list 'sync nil (list 'z1-ar (get dist "world-pg")))
@@ -901,7 +899,7 @@
           ((eq strat 'tp2dp2)
            (list (list 'seg t (list 'tp2-norm)) (list 'comm t (list 'tp2-ar (get dist "tp-pg")))
                  (list 'seg t (list 'tp2-step))))
-          (t (list (list 'seg t (list 'plain-step)))))))))
+          (t (list (list 'seg t (list 'plain-step))))))))
 
   ;; --- Plan compilation (CUDA Graph capture of segment runs) and execution ---
 
@@ -1074,33 +1072,34 @@
             (span-rec (at p o1) (at gr o1) (at m o1) (at v o1) (at w o1) n1 1 nil 0)
             (span-rec (at p o2) (at gr o2) (at m o2) (at v o2) (at w o2) n2 1 nil 0))))
 
-  ;; Collects layer spans for l..n-1.
-  (def- all-layer-spans ((dm any) (bufs (list PtBuf)) (ng i64) (l i64) (n i64) (acc (list any))) -> (list any)
-    (if (fx>= l n) acc
-      (all-layer-spans dm bufs ng (fx+ l 1) n (append acc (layer-span-recs dm (nth (fx+ l 1) bufs) ng l)))))
+  ;; Prepend each fixed-size layer group to the head spans, consuming buffers once.
+  ;; @opt-hot
+  (def- all-layer-spans ((dm any) (bufs (list PtBuf)) (ng i64) (n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc
+      (let ((l (fx- n 1))) (all-layer-spans dm (cdr bufs) ng l (append (layer-span-recs dm (car bufs) ng l) acc)))))
 
-  ;; Splits at most n items off xs -> (cons taken rest).
+  ;; Keep the taken spans reversed for concat-go.
   (def- take-spans ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
-    (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (take-spans (cdr xs) (fx- n 1) (cons (car xs) acc))))
+    (if (or (fx<= n 0) (null xs)) (cons acc xs) (take-spans (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
   ;; Registers span chunks (<= 16 per RPC) into OPTIM_TRAIN_SPANS list sid.
   (def- register-spans-go! ((sess rt/RtSession) (sid str) (spans (list any)) (first i64)) -> any (!io !net !try)
     (if (null spans) nil
       (let* ((chunk (take-spans spans 16 nil))
-             (head (car chunk)) (rest (cdr chunk)) (flat (concat head)))
-        (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS" (append (list sid (str first) (str (length head))) flat))
+             (head (car chunk)) (rest (cdr chunk)) (flat (concat-go head nil)) (count (length head)))
+        (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS" (append (list sid (str first) (str count)) flat))
               "train spans")
-        (register-spans-go! sess sid rest (fx+ first (length head))))))
+        (register-spans-go! sess sid rest (fx+ first count)))))
 
   ;; Builds and packs the OPTIM_TRAIN_SPANS list for single-fast BF16 Llama mode (omits emb, handled by PT_EMB_LAZY_*).
   (def- make-train-spans! ((sess rt/RtSession) (dm any) (bufs (list PtBuf)) (scr any) (emask i64)) -> str (!io !net !try)
     (let* ((d (get dm "d")) (v (get dm "v")) (nl (get dm "L")) (_em emask)
-           (bh (nth (fx+ nl 1) bufs)) (ng (get scr "ng")) (ol (get dm "o-lm"))
+           (rev (reverse bufs)) (bh (car rev)) (ng (get scr "ng")) (ol (get dm "o-lm"))
            (s-fn (span-rec (at (ptbuf-p bh) 0) (at ng (fx* nl (fx* 2 d))) (at (ptbuf-m bh) 0)
                            (at (ptbuf-v bh) 0) (at (ptbuf-w bh) 0) d 0 nil 0))
            (s-lm (span-rec (at (ptbuf-p bh) ol) (at (ptbuf-g bh) ol) (at (ptbuf-m bh) ol)
                            (at (ptbuf-v bh) ol) (at (ptbuf-w bh) ol) (fx* v d) 1 nil 0))
-           (spans (append (all-layer-spans dm bufs ng 0 nl nil) (list s-fn s-lm)))
+           (spans (all-layer-spans dm (cdr rev) ng nl (list s-fn s-lm)))
            (sid (s/trim (str (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS_NEW" (list (str (length spans)))) "spans new")))))
       (register-spans-go! sess sid spans 0)
       (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS_PACK" (list sid)) "spans pack")

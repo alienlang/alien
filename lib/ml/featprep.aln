@@ -323,22 +323,23 @@
       (t (fx+ (car vocab) (hash-bucket-ref (hash-id-ref 'xxh64 (num/u64-from-fixnum id) seed) num-oov)))))
 
   ;; Collects a row window, optionally retaining only first occurrences.
-  (def- slice-loop ((row (list i64)) (n i64) (unique bool) (seen (map i64 bool)) (acc (list i64))) -> (list i64)
-    (if (or (null row) (fx<= n 0))
-      (reverse acc)
-      (let ((id (car row)))
-        (if (and unique (has seen id))
-          (slice-loop (cdr row) (fx- n 1) unique seen acc)
-          (slice-loop (cdr row) (fx- n 1) unique (if unique (put seen id t) seen) (cons id acc))))))
+  ;; @opt-hot
+  (def- slice-loop ((row (list i64)) (n i64) (seen (? (map i64 bool))) (acc (list i64))) -> (list i64)
+    (if (or (null row) (fx= n 0)) (reverse acc)
+      (let ((id (car row)) (rest (cdr row)) (left (fx- n 1)))
+        (if (and seen (has seen id)) (slice-loop rest left seen acc)
+          (slice-loop rest left (if seen (put seen id t) nil) (cons id acc))))))
 
   ;; Drops the prefix before the selected suffix of a row.
+  ;; @opt-hot
   (def- skip-row ((row (list i64)) (n i64)) -> (list i64)
     (if (fx<= n 0) row (skip-row (cdr row) (fx- n 1))))
 
-  ;; Slices a small row before deduplication, keeping original encounter order. A negative limit
-  ;; fails closed, as in the daemon's LIST_SLICE.
+  ;; Share plain suffixes and skip the seen map when the window cannot contain repeats.
   (def list-slice-ref ((row (list i64)) (n i64) (last bool) (unique bool)) -> (list i64)
     (cond
       ((fx< n 0) (error "list slice: non-negative limit required"))
       ((fx= n 0) nil)
-      (t (slice-loop (if last (skip-row row (fx- (len row) n)) row) n unique (map) nil)))))
+      (t (let ((xs (if last (skip-row row (fx- (len row) n)) row)))
+           (if (or unique (not last))
+             (slice-loop xs n (if (and unique (fx> n 1)) (map) nil) nil) xs))))))
