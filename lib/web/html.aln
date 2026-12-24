@@ -181,7 +181,7 @@
                 (bare (list (car xs) (cat " " nm)))
                 (code (list (car xs) i))
                 (else (list i (list 'quote (car xs)))))
-              (table-clauses (cdr xs) (+ i 1) kind)))))
+              (table-clauses (cdr xs) (fx+ i 1) kind)))))
 
   ;; Expand a constant case dispatch over a literal table, so every lookup returns a preallocated literal.
   (defmacro table-case (x table kind dflt)
@@ -1791,8 +1791,9 @@
       (let* ((uid (fx+ base i)) (nm (funcall name-fn uid)) (u (funcall url-fn uid))
              ((sb1 !strbuf) (esc/strbuf-push-i64-fast! sb uid))
              ((sb5 !strbuf) (if (or (fx<= (fx* 6 (fx+ (fx+ (string-length nm) (string-length u)) 2)) room) (esc/html-escaped-fit-p u nm room))
-               (let* (((sb3 !strbuf) (esc/strbuf-push-html-text! (strbuf-push-byte! (strbuf-push-u64! sb1 (u64 7238476739762204476)) 62) nm))
-                      ((sb4 !strbuf) (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! sb3 (u64 7238476739762204476)) (u64 7378429356061834302)) 8765)))
+               (let* (((sb2 !strbuf) (strbuf-push-str! sb1 "</td><td>"))
+                      ((sb3 !strbuf) (esc/strbuf-push-html-text! sb2 nm))
+                      ((sb4 !strbuf) (strbuf-push-str! sb3 "</td><td><a href=\"")))
                  (esc/strbuf-push-safe-url! sb4 u))
                (strbuf-push-str! sb1 "</td><td></td><td><a href=\"#blocked-url"))))
         (table-rows-safe-loop (fx+ i 1) end rows base name-fn url-fn tail-mid tail-last room

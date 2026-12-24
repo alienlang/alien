@@ -1,0 +1,124 @@
+;;; tests/web/web_ambient_store_shadow_test.aln -- A program's own strbuf-push-u56! and + are
+;;; harmless. Top-level definitions of a program are ambient: they shadow builtins inside
+;;; imported modules, macro-time code included. This program defines a strbuf-push-u56! that
+;;; pushes one "?" and a saturating +, then checks byte for byte the fixed markup lib/web
+;;; writes (status-200 head prefix, keep-alive framing tail, "#blocked-url", table page rows)
+;;; and the tag and attribute codes of builder programs, whose tables are numbered at macro
+;;; time.
+;;; Its companion web_ambient_shadow_test.aln covers *, u64, u64-or and an offset +.
+;;; Run with:
+;;;   build/alien --lib-dir lib --strict-types -O2 --caps none \
+;;;     --file tests/web/web_ambient_store_shadow_test.aln --run main
+;;;   (also -O1 and --gc-size 65536)
+
+(import web.html :as wh)
+(import web.html_escape :as esc)
+(import web.h1 :as h1)
+
+;; App-local 7-byte store: one "?" whatever the word.
+(def strbuf-push-u56! ((sb !strbuf) (v int)) -> !strbuf (strbuf-push-byte! sb 63))
+
+;; App-local saturating add: stops growing at 12.
+(def + ((a i64) (b i64)) -> i64 (if (fx< a 12) (fx+ a b) a))
+
+;; Abort on the first failing check with its label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL web_ambient_store_shadow_test: " label))))
+
+;; Response head prefix of status st (with or without "content-length: ").
+(def- head-of ((st i64) (bl bool)) -> str
+  (strbuf-to-str (h1/push-head-prefix! st nil bl (strbuf-new 64))))
+
+;; Keep-alive framing tail of body length n.
+(def- ka-tail ((n i64)) -> str
+  (strbuf-to-str (h1/append-framing-tail! nil n t (strbuf-new 64))))
+
+;; Emitted URL attribute value.
+(def- got-url ((u str)) -> str (strbuf-to-str (esc/strbuf-push-safe-url! (strbuf-new 16) u)))
+
+;; One rejected URL per blocking path: empty, bad bytes behind "https://" (short and long),
+;; a disallowed first byte, a disallowed scheme, bad bytes behind "/" (short and long).
+(def- blocked-checks ((us (list str)) (k i64)) -> i64
+  (if (null us) k
+    (progn (chk (cat "blocked url " (str k)) (equal (got-url (car us)) "#blocked-url"))
+           (blocked-checks (cdr us) (fx+ k 1)))))
+
+;; Spec table-page rows i..rows-1: name "ab", URL "https://e.x/" i (blocked for odd i).
+(def- page-rows ((i i64) (rows i64) (acc str)) -> str
+  (if (fx>= i rows) acc
+    (page-rows (fx+ i 1) rows
+      (cat acc "<tr><td>" (str i) "</td><td>ab</td><td><a href=\""
+           (if (fx= (fxand i 1) 0) (cat "https://e.x/" (str i)) "#blocked-url")
+           "\">go</a></td></tr>"))))
+
+;; A table page of rows rows matches its spec markup.
+(def- page-check ((rows i64)) -> bool
+  (chk (cat "table page " (str rows))
+       (equal (wh/safehtml-bytes
+                (wh/html-render-table-page-safe "T" 0 rows
+                  (lambda ((i i64)) -> str "ab")
+                  (lambda ((i i64)) -> str
+                    (cat (if (fx= (fxand i 1) 0) "https://e.x/" "javascript:") (str i)))
+                  "go"))
+              (cat "<!doctype html><html><head><title>T</title></head><body><table><tbody>"
+                   (page-rows 0 rows "") "</tbody></table></body></html>"))))
+
+;; Every allowlisted tag in builder-program code order.
+(def- tags () -> (list sym)
+  '(div span p a li ul strong em td tr th table tbody thead h1 h2 h3 label input button form
+    section article header footer nav main aside img br hr ol dl dt dd code pre small time
+    blockquote figure figcaption h4 h5 h6 select option textarea fieldset legend tfoot html
+    head body title meta link))
+
+;; Every allowlisted plain or URL attribute in builder-program code order.
+(def- attrs () -> (list sym)
+  '(class id href type name value for action method src alt title role placeholder rel target
+    autocomplete colspan rowspan scope min max step maxlength rows cols width height loading
+    charset content lang formaction cite poster))
+
+;; A tag's code is its position k, and the program opening code k opens that very tag.
+(def- tag-checks ((xs (list sym)) (k i64)) -> i64
+  (if (null xs) k
+    (let* ((nm (str (car xs))) (prog (cat "o" (wh/html-prog-char k) "e"))
+           (b (wh/html-sb-run (wh/html-builder-new) prog (vec "")))
+           (out (wh/safehtml-bytes (wh/html-sb-finish b))))
+      (chk (cat "tag code " nm) (fx= (wh/html-prog-tag-code (car xs)) k))
+      (chk (cat "tag open " nm) (string-eq-at out 0 (cat "<" nm ">")))
+      (tag-checks (cdr xs) (fx+ k 1)))))
+
+;; An attribute's code is its position k.
+(def- attr-checks ((xs (list sym)) (k i64)) -> i64
+  (if (null xs) k
+    (progn (chk (cat "attr code " (str (car xs))) (fx= (wh/html-prog-attr-code (car xs)) k))
+           (attr-checks (cdr xs) (fx+ k 1)))))
+
+;; Fixed markup first, then the macro-time code tables.
+(def main () -> str
+  (let* ((nosniff "HTTP/1.1 200 OK\r\nx-content-type-options: nosniff\r\n")
+         (ka "\r\nconnection: keep-alive\r\n\r\n")
+         (lf (bytes-byte 10))
+         (long "abcdefghijklmnopqrstuvwxyz0123456789")
+         (bad (list "" (cat "https://a" lf "b") (cat "https://" long lf) "javascript:alert(1)"
+                    "hxxps://e.x/" (cat "/a" lf) (cat "/" long lf))))
+    (chk "own strbuf-push-u56! and +"
+         (and (equal (strbuf-to-str (strbuf-push-u56! (strbuf-new 8) 0)) "?")
+              (fx= (+ 3 4) 7) (fx= (+ 12 1) 12)))
+    (chk "head 200" (equal (head-of 200 nil) (cat nosniff "content-length: ")))
+    (chk "head 200 bodyless" (equal (head-of 200 t) nosniff))
+    (chk "head 404" (equal (head-of 404 t)
+                           (cat "HTTP/1.1 404 Not Found" (sub nosniff 15 (len nosniff)))))
+    (chk "ka tail" (equal (ka-tail 5) (cat "5" ka)))
+    (chk "ka tail wide" (equal (ka-tail 1234567) (cat "1234567" ka)))
+    (page-check 1) (page-check 9)
+    (let* ((k (blocked-checks bad 0)) (n (tag-checks (tags) 0)) (m (attr-checks (attrs) 0))
+           (r (wh/html-sb-run (wh/html-builder-new)
+                (cat "o" (wh/html-prog-char 3) "u" (wh/html-prog-char 2) (wh/html-prog-char 0)
+                     "a" (wh/html-prog-char 14) (wh/html-prog-char 1) "t" (wh/html-prog-char 2)
+                     "c")
+                (vec "/x?a&b" "next" "<go>"))))
+      (chk "tag and attr counts" (and (fx= n 57) (fx= m 35)))
+      (chk "program markup"
+           (equal (wh/safehtml-bytes (wh/html-sb-finish r))
+                  "<a href=\"/x?a&amp;b\" rel=\"next\">&lt;go&gt;</a>"))
+      (cat "PASS web_ambient_store_shadow_test ("
+           (str (fx+ (fx+ (fx* n 2) m) (fx+ k 10))) " checks)"))))
