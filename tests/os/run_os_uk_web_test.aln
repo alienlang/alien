@@ -430,6 +430,8 @@
          (check-rtt-inline-and-emit-copy-unit work)
          (check-w7l-copy-and-emit-unit work)
          (check-w7i-hardening-unit work)
+         (check-w7m-objdump-gates work)
+         (check-w7m-tcp-cold-paths-unit work)
          (check-local-w4-fallback-guards work)
          (check-vmm-sys-zero-libc work)
          (check-vmm-uapi-static-asserts work)
@@ -2605,6 +2607,376 @@
            "          ((not ex-ok) 8)\n"
            "          ((not zc-ok) 9)\n"
            "          (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Parse lowercase/uppercase ASCII hex digits from `s` starting at `i` until non-hex; returns -1 on empty.
+(def- parse-hex-at ((s str) (i i64) (acc i64) (got bool)) -> i64
+  (if (fx>= i (len s)) (if got acc -1)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57)) (parse-hex-at s (fx+ i 1) (fx+ (fxshl acc 4) (fx- b 48)) t))
+        ((and (fx>= b 97) (fx<= b 102)) (parse-hex-at s (fx+ i 1) (fx+ (fxshl acc 4) (fx+ 10 (fx- b 97))) t))
+        ((and (fx>= b 65) (fx<= b 70)) (parse-hex-at s (fx+ i 1) (fx+ (fxshl acc 4) (fx+ 10 (fx- b 65))) t))
+        (t (if got acc -1))))))
+
+;; Extract max `sub $0x...,%rsp` stack frame (bytes), instruction count, and `mfence` count for symbol `sym`
+;; in `objdump -d --no-show-raw-insn` output `ls`. Returns `(list insns max-frame mfences)`.
+(def- objdump-fn-stats ((ls (list str)) (sym str) (in-fn bool) (insns i64) (max-fr i64) (mf i64)) -> (list i64)
+  (let ((hdr (cat "<" sym ">:")))
+    (cond
+      ((null ls) (list insns max-fr mf))
+      (t
+       (let ((ln (car ls)))
+         (cond
+           ((and (not in-fn) (s/contains ln hdr))
+            (objdump-fn-stats (cdr ls) sym t 0 0 0))
+           ((and in-fn (s/contains ln ">:"))
+            (list insns max-fr mf))
+           ((and in-fn (s/contains ln ":\t"))
+            (let* ((si (string-find ln "sub    $0x" 0))
+                   (fr (if (and (fx>= si 0) (s/contains ln ",%rsp"))
+                         (parse-hex-at ln (fx+ si 10) 0 nil)
+                         -1))
+                   (nfr (if (fx> fr max-fr) fr max-fr))
+                   (nmf (if (s/contains ln "\tmfence") (fx+ mf 1) mf)))
+              (objdump-fn-stats (cdr ls) sym t (fx+ insns 1) nfr nmf)))
+           (t (objdump-fn-stats (cdr ls) sym in-fn insns max-fr mf))))))))
+
+;; Disassembly gates on production `uk_os.o`:
+;; 1. Wave 7I follow-up: assert `mfence` count >= 1 in both `tx_publish_early` and `ring_flush`.
+;; 2. Wave 7M hot-size and stack-frame gates on `tcp_output`, `tcp_rx_prep`, and `tcp_conn_rx_os`.
+(def- check-w7m-objdump-gates ((work str)) -> bool (!fs-ro !exec !io)
+  (let* ((od (sh/exec-timeout 60 nil (list "objdump" "-d" "--no-show-raw-insn" (cat work "/uk_os.o")) nil))
+         (ls (if (= (at od 0) 0) (s/split-lines (at od 1)) nil))
+         (st-txp (objdump-fn-stats ls "tx_publish_early" nil 0 0 0))
+         (st-rf (objdump-fn-stats ls "ring_flush" nil 0 0 0))
+         (st-out (objdump-fn-stats ls "tcp_output" nil 0 0 0))
+         (st-prep (objdump-fn-stats ls "tcp_rx_prep" nil 0 0 0))
+         (st-rx (objdump-fn-stats ls "tcp_conn_rx_os" nil 0 0 0))
+         (mf-ok (and (= (at od 0) 0) (fx>= (nth 2 st-txp) 1) (fx>= (nth 2 st-rf) 1)))
+         (sz-ok (and (= (at od 0) 0)
+                     (fx> (nth 0 st-out) 0) (fx<= (nth 0 st-out) 180) (fx<= (nth 1 st-out) 56)
+                     (fx> (nth 0 st-prep) 0) (fx<= (nth 0 st-prep) 240) (fx<= (nth 1 st-prep) 40)
+                     (fx> (nth 0 st-rx) 0) (fx<= (nth 0 st-rx) 330) (fx<= (nth 1 st-rx) 64))))
+    (and (check "w7i/mfence-tx-publish-and-ring-flush" mf-ok
+                (cat "tx_publish_early.mfence=" (str (nth 2 st-txp)) " ring_flush.mfence=" (str (nth 2 st-rf))))
+         (check "w7m/tcp-hot-size-and-frame-gates" sz-ok
+                (cat "out=(" (str (nth 0 st-out)) "," (str (nth 1 st-out)) ") prep=("
+                     (str (nth 0 st-prep)) "," (str (nth 1 st-prep)) ") rxos=("
+                     (str (nth 0 st-rx)) "," (str (nth 1 st-rx)) ")")))))
+
+;; Wave 7M host unit test linked against production `uk_os.o`:
+;; Exercises every hot and out-of-line cold path split across `tcp_output`/`tcp_output_cold`,
+;; `tcp_rx_prep`/`tcp_rx_prep_cold`, and `tcp_conn_rx_os`/`tcp_conn_rx_cold`:
+;; - tcp_output: hot single-seg (<=MSS, fl=NEEDACK), hot ZC-TSO single-emit, cold FIN/CLOSE (ESTAB->FINWAIT1),
+;;   cold zero-window persist timer + K-FL-PERSIST LOSSRTO restore, cold K-S-BIGFULL, cold multi-segment loop,
+;;   cold ZC-TSO circular-ring wrap (K-S-TXWRAP), and window-capped send with bytes already in flight.
+;; - tcp_rx_prep: hot rk==1 hit, hot rk==2 unpadded hit, cold rk==2 Ethernet zero-pad pass vs bad-pad drop,
+;;   cold rk==0 SW checksum pass vs corrupt drop, cold hash-chain collision walk, cold LISTEN SYN (MSS opt),
+;;   and cold RST reply (wrong dport + unknown-peer ACK).
+;; - tcp_conn_rx_os: hot pure ACK+RTT, hot 80B RX data, hot pure ACK window update, cold SYN_RCVD->ESTAB
+;;   handshake ACK, cold peer FIN, cold RST at RCV.NXT free, cold partial ACK, cold OOO + duplicate ACK,
+;;   cold pipelined RX (tcp_take), cold close-request + incoming data, and cold ACK past SND.MAX.
+(def- check-w7m-tcp-cold-paths-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7m/tcp-cold-paths"
+    (host-unit-app work "w7m_tcp_cold_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c k-cnew \"conn_new\" ((q i64) (ql i64) (pip i64) (pp i64)) -> i64)\n"
+           "(extern-c k-bkt \"conn_bucket\" ((pip i64) (pp i64)) -> i64)\n"
+           "(extern-c k-tpl \"conn_tpl_init\" ((q i64) (ql i64) (c i64)) -> i64)\n"
+           "(extern-c k-out \"tcp_output\" ((q i64) (ql i64) (c i64)) -> i64)\n"
+           "(extern-c k-prep \"tcp_rx_prep\" ((q i64) (ql i64) (rb i64) (x i64)) -> i64)\n"
+           "(extern-c k-rxos \"tcp_conn_rx_os\" ((q i64) (ql i64) (c i64)) -> i64)\n"
+           "(def- bswap16 ((v i64)) -> i64 (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8)))\n"
+           "(def- bswap32 ((v i64)) -> i64\n"
+           "  (fxor (fxor (fxshl (fxand v 255) 24) (fxshl (fxand (fxshr v 8) 255) 16))\n"
+           "        (fxor (fxshl (fxand (fxshr v 16) 255) 8) (fxand (fxshr v 24) 255))))\n"
+           "(def- fill-stacks ((q i64) (i i64)) -> i64 !ffi\n"
+           "  (if (fx>= i 256) 0\n"
+           "    (progn (ffi-write-u16 q (fx+ 30720 (fxshl i 1)) (fx- 255 i))\n"
+           "           (ffi-write-u16 q (fx+ 31232 (fxshl i 1)) (fx- 255 i))\n"
+           "           (if (fx< i 128) (ffi-write-u16 q (fx+ 32256 (fxshl i 1)) (fx- 127 i)))\n"
+           "           (fill-stacks q (fx+ i 1)))))\n"
+           "(def- init-q ((q i64) (feat i64) (zc i64) (bign i64)) -> i64 !ffi\n"
+           "  (ffi-write-u64 q 32 167772162) (ffi-write-u64 q 48 16777216)\n"
+           "  (ffi-write-u64 q 72 73588229205) (ffi-write-u64 q 112 256)\n"
+           "  (ffi-write-u64 q 128 2000000000) (ffi-write-u64 q 144 256)\n"
+           "  (ffi-write-u64 q 176 1000000) (ffi-write-u64 q 184 (bswap16 8080))\n"
+           "  (ffi-write-u64 q 1280 feat) (ffi-write-u64 q 1288 bign) (ffi-write-u64 q 1512 zc)\n"
+           "  (fill-stacks q 0))\n"
+           "(def- mk-estab ((q i64) (pip i64) (pp i64) (txlen i64) (txoff i64)) -> i64 !ffi\n"
+           "  (let ((c (k-cnew q 8388608 pip pp)))\n"
+           "    (ffi-write-u64 q (fx+ c 0) 2) (ffi-write-u64 q (fx+ c 24) 112516266680849)\n"
+           "    (ffi-write-u64 q (fx+ c 32) 5000) (ffi-write-u64 q (fx+ c 40) 1000)\n"
+           "    (ffi-write-u64 q (fx+ c 48) 1000) (ffi-write-u64 q (fx+ c 64) 65535)\n"
+           "    (ffi-write-u64 q (fx+ c 72) 1460) (ffi-write-u64 q (fx+ c 80) txlen)\n"
+           "    (ffi-write-u64 q (fx+ c 104) 200000000) (ffi-write-u64 q (fx+ c 128) 65535)\n"
+           "    (ffi-write-u64 q (fx+ c 168) 1000) (ffi-write-u64 q (fx+ c 184) 5000)\n"
+           "    (ffi-write-u64 q (fx+ c 192) 1000) (ffi-write-u64 q (fx+ c 200) 65535)\n"
+           "    (ffi-write-u64 q (fx+ c 208) 65535) (ffi-write-u64 q (fx+ c 256) txoff)\n"
+           "    (k-tpl q 8388608 c) c))\n"
+           "(def- ph-sum ((sip i64) (dip i64) (tl i64)) -> i64\n"
+           "  (let* ((s (fx+ (fx+ (fx+ (fxand sip 65535) (fxand (fxshr sip 16) 65535))\n"
+           "                      (fx+ (fxand dip 65535) (fxand (fxshr dip 16) 65535)))\n"
+           "                 (fx+ 1536 (bswap16 tl))))\n"
+           "         (s1 (fx+ (fxand s 65535) (fxshr s 16))))\n"
+           "    (fx+ (fxand s1 65535) (fxshr s1 16))))\n"
+           "(def- sum-bytes ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi\n"
+           "  (cond\n"
+           "    ((fx>= i n) acc)\n"
+           "    ((fx< (fx+ i 1) n) (sum-bytes p (fx+ i 2) n (fx+ acc (ffi-read-u16 p i))))\n"
+           "    (t (fx+ acc (ffi-read-u8 p i)))))\n"
+           "(def- fold16 ((s i64)) -> i64\n"
+           "  (let* ((a (fx+ (fxand s 65535) (fxshr s 16)))\n"
+           "         (b (fx+ (fxand a 65535) (fxshr a 16))))\n"
+           "    (fxand (fxxor b 65535) 65535)))\n"
+           "(def- w32 ((p i64) (off i64) (v i64)) -> i64 !ffi\n"
+           "  (progn (ffi-write-u16 p off (fxand v 65535)) (ffi-write-u16 p (fx+ off 2) (fxand (fxshr v 16) 65535)) 0))\n"
+           "(def- write-tcp-pkt ((q i64) (rb i64) (pip i64) (sp i64) (dp i64) (seq i64) (ack i64)\n"
+           "                     (fl i64) (doff i64) (plen i64) (rk i64) (flen i64)) -> i64 !ffi\n"
+           "  (let* ((th (fx+ rb 46)) (tl (fx+ doff plen)) (tot (fx+ 20 tl)))\n"
+           "    (ffi-write-u64 q 1376 rk) (ffi-write-u64 q 1384 flen)\n"
+           "    (ffi-write-u16 q (fx+ rb 6) 34) (ffi-write-u16 q (fx+ rb 8) 16)\n"
+           "    (w32 q (fx+ rb 38) pip)\n"
+           "    (ffi-write-u16 q th sp) (ffi-write-u16 q (fx+ th 2) dp)\n"
+           "    (w32 q (fx+ th 4) (bswap32 seq)) (w32 q (fx+ th 8) (bswap32 ack))\n"
+           "    (ffi-write-u8 q (fx+ th 12) (fxshl (fxshr doff 2) 4)) (ffi-write-u8 q (fx+ th 13) fl)\n"
+           "    (ffi-write-u16 q (fx+ th 14) (bswap16 65535)) (ffi-write-u16 q (fx+ th 16) 0)\n"
+           "    (if (fx= rk 2) (ffi-write-u16 q (fx+ th 16) (ph-sum 167772162 pip tl)))\n"
+           "    (if (fx= rk 0)\n"
+           "      (ffi-write-u16 q (fx+ th 16)\n"
+           "        (fold16 (sum-bytes (fx+ q th) 0 tl (ph-sum 167772162 pip tl)))))\n"
+           "    (fxor 20 (fxshl tot 8))))\n"
+           "(def- find-coll-port ((pip i64) (pp i64) (b0 i64) (cand i64)) -> i64 !ffi\n"
+           "  (cond ((fx>= cand 65000) -1)\n"
+           "        ((and (not (fx= cand pp)) (fx= (k-bkt pip cand) b0)) cand)\n"
+           "        (t (find-coll-port pip pp b0 (fx+ cand 1)))))\n"
+           "(def- fill-pat ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi\n"
+           "  (if (fx>= i n) 0\n"
+           "    (progn (ffi-write-u8 p i (fxand (fx+ seed i) 255)) (fill-pat p (fx+ i 1) n seed))))\n"
+           "(def- check-pat ((p i64) (i i64) (n i64) (seed i64)) -> bool !ffi\n"
+           "  (or (fx>= i n)\n"
+           "      (and (fx= (ffi-read-u8 p i) (fxand (fx+ seed i) 255)) (check-pat p (fx+ i 1) n seed))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  ;; --- 1..7: tcp_output hot & cold paths ---\n"
+           "  ;; 1: hot single-seg <= MSS with fl=K-FL-NEEDACK (64)\n"
+           "  (let* ((q1 (c-calloc 1 8388608)) (_i1 (init-q q1 2083 0 128))\n"
+           "         (c1 (mk-estab q1 167772161 (bswap16 41001) 100 0))\n"
+           "         (_f1 (ffi-write-u64 q1 (fx+ c1 120) 64))\n"
+           "         (r1 (k-out q1 8388608 c1))\n"
+           "         (ok1 (and (fx= r1 1) (fx= (ffi-read-i64-fx q1 (fx+ c1 48)) 1100)\n"
+           "                   (fx= (ffi-read-i64-fx q1 (fx+ c1 168)) 1100)\n"
+           "                   (fx= (ffi-read-i64-fx q1 (fx+ c1 240)) 2000000000)\n"
+           "                   (fx= (ffi-read-i64-fx q1 (fx+ c1 96)) 2200000000)))\n"
+           "         ;; 2: hot ZC-TSO single-emit (4096 B, zc=1)\n"
+           "         (q2 (c-calloc 1 8388608)) (_i2 (init-q q2 2083 1 128))\n"
+           "         (c2 (mk-estab q2 167772161 (bswap16 41002) 4096 0))\n"
+           "         (r2 (k-out q2 8388608 c2))\n"
+           "         (ok2 (and (fx= r2 1) (fx= (ffi-read-i64-fx q2 (fx+ c2 48)) 5096)\n"
+           "                   (fx= (ffi-read-i64-fx q2 1528) 1) (fx= (ffi-read-i64-fx q2 1408) 1)))\n"
+           "         ;; 3: cold FIN/CLOSE (K-FL-CLOSEREQ=1 -> ESTAB->FINWAIT1=4, FINSENT|FINEVER=10)\n"
+           "         (q3 (c-calloc 1 8388608)) (_i3 (init-q q3 2083 0 128))\n"
+           "         (c3 (mk-estab q3 167772161 (bswap16 41003) 0 0))\n"
+           "         (_f3 (ffi-write-u64 q3 (fx+ c3 120) 1))\n"
+           "         (r3 (k-out q3 8388608 c3))\n"
+           "         (ok3 (and (fx= r3 1) (fx= (ffi-read-i64-fx q3 (fx+ c3 0)) 4)\n"
+           "                   (fx= (ffi-read-i64-fx q3 (fx+ c3 176)) 1000)\n"
+           "                   (fx= (ffi-read-i64-fx q3 (fx+ c3 48)) 1001)\n"
+           "                   (fx= (fxand (ffi-read-i64-fx q3 (fx+ c3 120)) 10) 10)))\n"
+           "         ;; 4: cold persist timer (SWND=0 arms RTO) + K-FL-PERSIST exit restores LOSSRTO\n"
+           "         (q4 (c-calloc 1 8388608)) (_i4 (init-q q4 2083 0 128))\n"
+           "         (c4 (mk-estab q4 167772161 (bswap16 41004) 100 0))\n"
+           "         (_w4 (ffi-write-u64 q4 (fx+ c4 64) 0))\n"
+           "         (r4a (k-out q4 8388608 c4))\n"
+           "         (rto4a (ffi-read-i64-fx q4 (fx+ c4 96)))\n"
+           "         (_p4 (progn (ffi-write-u64 q4 (fx+ c4 64) 65535)\n"
+           "                     (ffi-write-u64 q4 (fx+ c4 120) 16)\n"
+           "                     (ffi-write-u64 q4 (fx+ c4 288) 333000000)))\n"
+           "         (r4b (k-out q4 8388608 c4))\n"
+           "         (ok4 (and (fx= r4a 0) (fx= rto4a 2200000000) (fx= r4b 1)\n"
+           "                   (fx= (fxand (ffi-read-i64-fx q4 (fx+ c4 120)) 16) 0)\n"
+           "                   (fx= (ffi-read-i64-fx q4 (fx+ c4 104)) 333000000)))\n"
+           "         ;; 5: cold K-S-BIGFULL (TSO4 on, BIGN=0, txlen=3000 -> 3 MSS segs + BIGFULL>=2)\n"
+           "         (q5 (c-calloc 1 8388608)) (_i5 (init-q q5 2083 0 0))\n"
+           "         (c5 (mk-estab q5 167772161 (bswap16 41005) 3000 0))\n"
+           "         (r5 (k-out q5 8388608 c5))\n"
+           "         (ok5 (and (fx= r5 3) (fx= (ffi-read-i64-fx q5 (fx+ c5 48)) 4000)\n"
+           "                   (fx>= (ffi-read-i64-fx q5 1456) 2)))\n"
+           "         ;; 6: cold multi-segment loop (TSO4 off, txlen=3000 -> 3 segs)\n"
+           "         (q6 (c-calloc 1 8388608)) (_i6 (init-q q6 35 0 0))\n"
+           "         (c6 (mk-estab q6 167772161 (bswap16 41006) 3000 0))\n"
+           "         (r6 (k-out q6 8388608 c6))\n"
+           "         (ok6 (and (fx= r6 3) (fx= (ffi-read-i64-fx q6 (fx+ c6 48)) 4000)))\n"
+           "         ;; 7: cold ZC-TSO circular-ring wrap (txoff=15000, txlen=3000 -> 2 segs + K-S-TXWRAP=1)\n"
+           "         (q7 (c-calloc 1 8388608)) (_i7 (init-q q7 2083 1 128))\n"
+           "         (c7 (mk-estab q7 167772161 (bswap16 41007) 3000 15000))\n"
+           "         (r7 (k-out q7 8388608 c7))\n"
+           "         (ok7 (and (fx= r7 2) (fx= (ffi-read-i64-fx q7 (fx+ c7 48)) 4000)\n"
+           "                   (fx= (ffi-read-i64-fx q7 1504) 1)))\n"
+           "         ;; --- 8..14: tcp_rx_prep hot & cold paths ---\n"
+           "         (qp (c-calloc 1 8388608)) (_ip (init-q qp 2083 0 128))\n"
+           "         (pp0 (bswap16 42000)) (dp80 (bswap16 8080))\n"
+           "         (cp0 (mk-estab qp 167772161 pp0 0 0))\n"
+           "         ;; 8: hot rk==1 hit\n"
+           "         (x8 (write-tcp-pkt qp 65536 167772161 pp0 dp80 5000 1000 16 20 0 1 54))\n"
+           "         (r8 (k-prep qp 8388608 65536 x8))\n"
+           "         (ok8 (and (fx= r8 cp0) (fx= (ffi-read-i64-fx qp 1424) 1) (fx= (ffi-read-i64-fx qp 200) 5000)))\n"
+           "         ;; 9: hot rk==2 unpadded hit\n"
+           "         (x9 (write-tcp-pkt qp 65536 167772161 pp0 dp80 5000 1000 24 20 40 2 94))\n"
+           "         (r9 (k-prep qp 8388608 65536 x9))\n"
+           "         (ok9 (and (fx= r9 cp0) (fx= (ffi-read-i64-fx qp 1424) 2) (fx= (ffi-read-i64-fx qp 232) 40)))\n"
+           "         ;; 10: cold rk==2 Ethernet zero-pad pass vs non-zero pad drop\n"
+           "         (x10 (write-tcp-pkt qp 65536 167772161 pp0 dp80 5000 1000 16 20 0 2 60))\n"
+           "         (_z10 (progn (ffi-write-u8 qp (fx+ 65536 66) 0) (ffi-write-u8 qp (fx+ 65536 71) 0)))\n"
+           "         (r10a (k-prep qp 8388608 65536 x10))\n"
+           "         (_b10 (ffi-write-u8 qp (fx+ 65536 68) 7))\n"
+           "         (r10b (k-prep qp 8388608 65536 x10))\n"
+           "         (_c10 (ffi-write-u8 qp (fx+ 65536 68) 0))\n"
+           "         (ok10 (and (fx= r10a cp0) (fx= r10b -1) (fx= (ffi-read-i64-fx qp 320) 1)))\n"
+           "         ;; 11: cold rk==0 SW checksum pass (no RXOFF bump) vs bad checksum drop\n"
+           "         (rxo0 (ffi-read-i64-fx qp 1424))\n"
+           "         (x11 (write-tcp-pkt qp 65536 167772161 pp0 dp80 5000 1000 16 20 12 0 66))\n"
+           "         (r11a (k-prep qp 8388608 65536 x11))\n"
+           "         (_b11 (ffi-write-u16 qp (fx+ 65536 62) (fxxor (ffi-read-u16 qp (fx+ 65536 62)) 1)))\n"
+           "         (r11b (k-prep qp 8388608 65536 x11))\n"
+           "         (ok11 (and (fx= r11a cp0) (fx= (ffi-read-i64-fx qp 1424) rxo0)\n"
+           "                    (fx= r11b -1) (fx= (ffi-read-i64-fx qp 320) 2)))\n"
+           "         ;; 12: cold hash-chain collision walk (insert colliding head so cp0 is 2nd in chain)\n"
+           "         (pp-col (find-coll-port 167772161 pp0 (k-bkt 167772161 pp0) 1))\n"
+           "         (_ccol (mk-estab qp 167772161 pp-col 0 0))\n"
+           "         (x12 (write-tcp-pkt qp 65536 167772161 pp0 dp80 5000 1000 16 20 0 2 54))\n"
+           "         (r12 (k-prep qp 8388608 65536 x12))\n"
+           "         (ok12 (and (fx>= pp-col 0) (fx= r12 cp0)))\n"
+           "         ;; 13: cold LISTEN SYN (doff=24 with MSS option 1400 = 0x0578)\n"
+           "         (open0 (ffi-read-i64-fx qp 288))\n"
+           "         (x13 (write-tcp-pkt qp 65536 167772169 (bswap16 49001) dp80 7777 0 2 24 0 1 58))\n"
+           "         (_opt13 (progn (ffi-write-u8 qp (fx+ 65536 66) 2) (ffi-write-u8 qp (fx+ 65536 67) 4)\n"
+           "                        (ffi-write-u8 qp (fx+ 65536 68) 5) (ffi-write-u8 qp (fx+ 65536 69) 120)))\n"
+           "         (r13 (k-prep qp 8388608 65536 x13))\n"
+           "         (ok13 (and (fx= r13 -1) (fx= (ffi-read-i64-fx qp 288) (fx+ open0 1))))\n"
+           "         ;; 14: cold RST replies (wrong dport + unknown-peer ACK)\n"
+           "         (rst0 (ffi-read-i64-fx qp 304))\n"
+           "         (x14a (write-tcp-pkt qp 65536 167772161 pp0 (bswap16 9999) 5000 1000 16 20 0 1 54))\n"
+           "         (r14a (k-prep qp 8388608 65536 x14a))\n"
+           "         (x14b (write-tcp-pkt qp 65536 167772177 (bswap16 49009) dp80 5000 1000 16 20 0 1 54))\n"
+           "         (r14b (k-prep qp 8388608 65536 x14b))\n"
+           "         (ok14 (and (fx= r14a -1) (fx= r14b -1) (fx= (ffi-read-i64-fx qp 304) (fx+ rst0 2))))\n"
+           "         ;; --- 15..21: tcp_conn_rx_os hot & cold paths ---\n"
+           "         ;; 15: hot pure ACK+RTT + hot 80B RX data\n"
+           "         (qr (c-calloc 1 8388608)) (_ir (init-q qr 2083 0 128))\n"
+           "         (cr (mk-estab qr 167772161 (bswap16 43001) 200 0))\n"
+           "         (_sr (progn (ffi-write-u64 qr (fx+ cr 48) 1200) (ffi-write-u64 qr (fx+ cr 168) 1200)\n"
+           "                     (ffi-write-u64 qr (fx+ cr 232) 1200) (ffi-write-u64 qr (fx+ cr 240) 1500000000)\n"
+           "                     (ffi-write-u64 qr 192 16) (ffi-write-u64 qr 200 5000) (ffi-write-u64 qr 208 1200)\n"
+           "                     (ffi-write-u64 qr 216 65535) (ffi-write-u64 qr 224 65602) (ffi-write-u64 qr 232 0)))\n"
+           "         (_r15a (k-rxos qr 8388608 cr))\n"
+           "         (ok15a (and (fx= (ffi-read-i64-fx qr (fx+ cr 80)) 0) (fx= (ffi-read-i64-fx qr (fx+ cr 40)) 1200)\n"
+           "                     (fx= (ffi-read-i64-fx qr (fx+ cr 216)) 500000000) (fx= (ffi-read-i64-fx qr (fx+ cr 240)) 0)))\n"
+           "         (_d15 (progn (fill-pat (fx+ qr 65602) 0 80 19)\n"
+           "                      (ffi-write-u64 qr 192 24) (ffi-write-u64 qr 232 80) (ffi-write-u64 qr 520 80)))\n"
+           "         (_r15b (k-rxos qr 8388608 cr))\n"
+           "         (ok15 (and ok15a (fx= (ffi-read-i64-fx qr (fx+ cr 88)) 80) (fx= (ffi-read-i64-fx qr (fx+ cr 32)) 5080)\n"
+           "                    (fx= (ffi-read-i64-fx qr (fx+ cr 120)) 64) (not (fx= (ffi-read-i64-fx qr 1472) 0))\n"
+           "                    (check-pat (fx+ qr (fx+ cr 320)) 0 80 19)))\n"
+           "         ;; 16: cold SYN_RCVD -> ESTAB handshake ACK\n"
+           "         (csyn (mk-estab qr 167772162 (bswap16 43002) 0 0))\n"
+           "         (_ssyn (progn (ffi-write-u64 qr (fx+ csyn 0) 1) (ffi-write-u64 qr (fx+ csyn 40) 2000)\n"
+           "                       (ffi-write-u64 qr (fx+ csyn 48) 2001) (ffi-write-u64 qr (fx+ csyn 168) 2001)\n"
+           "                       (ffi-write-u64 qr (fx+ csyn 96) 3000000000)\n"
+           "                       (ffi-write-u64 qr 192 16) (ffi-write-u64 qr 200 5000) (ffi-write-u64 qr 208 2001)\n"
+           "                       (ffi-write-u64 qr 232 0) (ffi-write-u64 qr 520 0)))\n"
+           "         (_r16 (k-rxos qr 8388608 csyn))\n"
+           "         (ok16 (and (fx= (ffi-read-i64-fx qr (fx+ csyn 0)) 2) (fx= (ffi-read-i64-fx qr (fx+ csyn 40)) 2001)\n"
+           "                    (fx= (ffi-read-i64-fx qr (fx+ csyn 96)) 0)))\n"
+           "         ;; 17: cold peer FIN (K-FL-PEERFIN=4, K-S-FINRX bumped, RNXT+=1)\n"
+           "         (cfin (mk-estab qr 167772163 (bswap16 43003) 0 0))\n"
+           "         (_sfin (progn (ffi-write-u64 qr 192 17) (ffi-write-u64 qr 200 5000) (ffi-write-u64 qr 208 1000)\n"
+           "                       (ffi-write-u64 qr 232 0) (ffi-write-u64 qr 520 1)))\n"
+           "         (_r17 (k-rxos qr 8388608 cfin))\n"
+           "         (ok17 (and (fx= (fxand (ffi-read-i64-fx qr (fx+ cfin 120)) 4) 4)\n"
+           "                    (fx= (ffi-read-i64-fx qr (fx+ cfin 32)) 5001)\n"
+           "                    (fx= (ffi-read-i64-fx qr 496) 1)))\n"
+           "         ;; 18: cold RST at RCV.NXT frees connection (K-ST-FREE=0, K-S-RSTRX=1)\n"
+           "         (crst (mk-estab qr 167772164 (bswap16 43004) 0 0))\n"
+           "         (_srst (progn (ffi-write-u64 qr 192 4) (ffi-write-u64 qr 200 5000) (ffi-write-u64 qr 208 1000)\n"
+           "                       (ffi-write-u64 qr 232 0) (ffi-write-u64 qr 520 0)))\n"
+           "         (_r18 (k-rxos qr 8388608 crst))\n"
+           "         (ok18 (and (fx= (ffi-read-i64-fx qr (fx+ crst 0)) 0) (fx= (ffi-read-i64-fx qr 312) 1)))\n"
+           "         ;; 19: cold partial ACK (d0=100 < txlen=200 -> TXLEN=100, SUNA=1100)\n"
+           "         (cpa (mk-estab qr 167772165 (bswap16 43005) 200 0))\n"
+           "         (_spa (progn (ffi-write-u64 qr (fx+ cpa 48) 1200) (ffi-write-u64 qr (fx+ cpa 168) 1200)\n"
+           "                      (ffi-write-u64 qr 192 16) (ffi-write-u64 qr 200 5000) (ffi-write-u64 qr 208 1100)\n"
+           "                      (ffi-write-u64 qr 232 0) (ffi-write-u64 qr 520 0)))\n"
+           "         (_r19 (k-rxos qr 8388608 cpa))\n"
+           "         (ok19 (and (fx= (ffi-read-i64-fx qr (fx+ cpa 80)) 100) (fx= (ffi-read-i64-fx qr (fx+ cpa 40)) 1100)))\n"
+           "         ;; 20: cold OOO (pseq=5010 -> K-S-OOO=1 + ACK), old dup (pseq=4990 -> ACK), partial-dup left-trim\n"
+           "         (cooo (mk-estab qr 167772166 (bswap16 43006) 0 0))\n"
+           "         (tx20 (ffi-read-i64-fx qr 264))\n"
+           "         (_sooo (progn (ffi-write-u64 qr 192 16) (ffi-write-u64 qr 200 5010) (ffi-write-u64 qr 208 1000)\n"
+           "                       (ffi-write-u64 qr 232 10) (ffi-write-u64 qr 520 10)))\n"
+           "         (_r20a (k-rxos qr 8388608 cooo))\n"
+           "         (_sdup (progn (ffi-write-u64 qr 200 4990) (ffi-write-u64 qr 232 5) (ffi-write-u64 qr 520 5)))\n"
+           "         (_r20b (k-rxos qr 8388608 cooo))\n"
+           "         (_strim (progn (fill-pat (fx+ qr 65602) 0 10 33)\n"
+           "                        (ffi-write-u64 qr 200 4995) (ffi-write-u64 qr 224 65602)\n"
+           "                        (ffi-write-u64 qr 232 10) (ffi-write-u64 qr 520 10)))\n"
+           "         (_r20c (k-rxos qr 8388608 cooo))\n"
+           "         (ok20 (and (fx= (ffi-read-i64-fx qr 416) 1) (fx= (ffi-read-i64-fx qr 264) (fx+ tx20 2))\n"
+           "                    (fx= (ffi-read-i64-fx qr (fx+ cooo 32)) 5005) (fx= (ffi-read-i64-fx qr (fx+ cooo 88)) 5)\n"
+           "                    (check-pat (fx+ qr (fx+ cooo 320)) 0 5 38)))\n"
+           "         ;; 21: cold pipelined RX (rxlen0=20 > 0, plen=30 -> tcp_take appends, RXLEN=50)\n"
+           "         (cpip (mk-estab qr 167772167 (bswap16 43007) 0 0))\n"
+           "         (_spip (progn (fill-pat (fx+ qr (fx+ cpip 320)) 0 20 5)\n"
+           "                       (fill-pat (fx+ qr 65602) 0 30 77)\n"
+           "                       (ffi-write-u64 qr (fx+ cpip 88) 20)\n"
+           "                       (ffi-write-u64 qr 192 24) (ffi-write-u64 qr 200 5000) (ffi-write-u64 qr 208 1000)\n"
+           "                       (ffi-write-u64 qr 224 65602) (ffi-write-u64 qr 232 30) (ffi-write-u64 qr 520 30)))\n"
+           "         (_r21 (k-rxos qr 8388608 cpip))\n"
+           "         (ok21 (and (fx= (ffi-read-i64-fx qr (fx+ cpip 88)) 50)\n"
+           "                    (fx= (ffi-read-i64-fx qr (fx+ cpip 32)) 5030)\n"
+           "                    (check-pat (fx+ qr (fx+ cpip 320)) 0 20 5)\n"
+           "                    (check-pat (fx+ qr (fx+ cpip 340)) 0 30 77)))\n"
+           "         ;; 22: window-capped send (SWND=150, 100 in flight, TXLEN=200 -> (- wnd sent)=50, SND.NXT=1150)\n"
+           "         (q8 (c-calloc 1 8388608)) (_i8 (init-q q8 2083 0 128))\n"
+           "         (c8 (mk-estab q8 167772161 (bswap16 41008) 200 0))\n"
+           "         (_s8 (progn (ffi-write-u64 q8 (fx+ c8 48) 1100) (ffi-write-u64 q8 (fx+ c8 168) 1100)\n"
+           "                     (ffi-write-u64 q8 (fx+ c8 64) 150)))\n"
+           "         (r22 (k-out q8 8388608 c8))\n"
+           "         (ok22 (and (fx= r22 1) (fx= (ffi-read-i64-fx q8 (fx+ c8 48)) 1150)\n"
+           "                    (fx= (ffi-read-i64-fx q8 (fx+ c8 168)) 1150)))\n"
+           "         ;; 23: close request + 40 B incoming data (FLAGS==0 gate -> FINWAIT1=4, RXLEN=0, RNXT=5040)\n"
+           "         (ccls (mk-estab qr 167772168 (bswap16 43008) 0 0))\n"
+           "         (_scls (progn (ffi-write-u64 qr (fx+ ccls 120) 1)\n"
+           "                       (ffi-write-u64 qr 192 24) (ffi-write-u64 qr 200 5000) (ffi-write-u64 qr 208 1000)\n"
+           "                       (ffi-write-u64 qr 216 65535) (ffi-write-u64 qr 224 65602)\n"
+           "                       (ffi-write-u64 qr 232 40) (ffi-write-u64 qr 520 40)))\n"
+           "         (_r23 (k-rxos qr 8388608 ccls))\n"
+           "         (ok23 (and (fx= (ffi-read-i64-fx qr (fx+ ccls 0)) 4)\n"
+           "                    (fx= (ffi-read-i64-fx qr (fx+ ccls 88)) 0)\n"
+           "                    (fx= (ffi-read-i64-fx qr (fx+ ccls 32)) 5040)))\n"
+           "         ;; 24: ACK past SND.MAX (ACK=1200 > SMAX=1100, TXLEN=200 -> SUNA=1000, TXLEN=200, +1 ACK)\n"
+           "         (cama (mk-estab qr 167772169 (bswap16 43009) 200 0))\n"
+           "         (tx24 (ffi-read-i64-fx qr 264))\n"
+           "         (_sama (progn (ffi-write-u64 qr (fx+ cama 48) 1100) (ffi-write-u64 qr (fx+ cama 168) 1100)\n"
+           "                       (ffi-write-u64 qr 192 16) (ffi-write-u64 qr 200 5000) (ffi-write-u64 qr 208 1200)\n"
+           "                       (ffi-write-u64 qr 216 65535) (ffi-write-u64 qr 232 0) (ffi-write-u64 qr 520 0)))\n"
+           "         (_r24 (k-rxos qr 8388608 cama))\n"
+           "         (ok24 (and (fx= (ffi-read-i64-fx qr (fx+ cama 40)) 1000)\n"
+           "                    (fx= (ffi-read-i64-fx qr (fx+ cama 80)) 200)\n"
+           "                    (fx= (ffi-read-i64-fx qr 264) (fx+ tx24 1))))\n"
+           "         ;; 25: pure ACK window update on hot path (window=777 -> SWND=777)\n"
+           "         (cwnd (mk-estab qr 167772170 (bswap16 43010) 0 0))\n"
+           "         (_swnd (progn (ffi-write-u64 qr 192 16) (ffi-write-u64 qr 200 5000) (ffi-write-u64 qr 208 1000)\n"
+           "                       (ffi-write-u64 qr 216 777) (ffi-write-u64 qr 232 0) (ffi-write-u64 qr 520 0)))\n"
+           "         (_r25 (k-rxos qr 8388608 cwnd))\n"
+           "         (ok25 (fx= (ffi-read-i64-fx qr (fx+ cwnd 64)) 777)))\n"
+           "    (cond ((not ok1) 1) ((not ok2) 2) ((not ok3) 3) ((not ok4) 4)\n"
+           "          ((not ok5) 5) ((not ok6) 6) ((not ok7) 7) ((not ok8) 8)\n"
+           "          ((not ok9) 9) ((not ok10) 10) ((not ok11) 11) ((not ok12) 12)\n"
+           "          ((not ok13) 13) ((not ok14) 14) ((not ok15) 15) ((not ok16) 16)\n"
+           "          ((not ok17) 17) ((not ok18) 18) ((not ok19) 19) ((not ok20) 20)\n"
+           "          ((not ok21) 21) ((not ok22) 22) ((not ok23) 23) ((not ok24) 24)\n"
+           "          ((not ok25) 25) (t 0))))\n")
       (list (cat work "/uk_os.o")))))
 
 ;; Deterministic native -O2 unit test verifying `bwh/build-kv-table-pure` matches the exact naive formula
