@@ -99,19 +99,20 @@
       (let* ((ks (cdr (car cs))) (nk (len ks)))
         (pack-cs (cdr cs) (fx+ j 1) (fx+ p nk)
                  (i64-vec-set cx j (car (car cs))) (i64-vec-set coff j p) (write-ks ks p ck)))))
-  ;; Flat horizontal tap sum over RGB string src[p + 3*i] * ck[k0..k1).
-  (def- htap-sum ((src str) (p i64) (ck i64-vec) (k i64) (k1 i64) (acc i64)) -> i64
-    (if (fx>= k k1) acc (htap-sum src (fx+ p 3) ck (fx+ k 1) k1 (fx+ acc (fx* (byte src p) (i64-vec-ref ck k))))))
-  ;; Horizontal pass for source row y directly into flat !u8-vec hbuf[hoff..hoff+3*s) (0 string/cons alloc).
+  ;; Fused 3-channel (R,G,B) horizontal tap sum loading ck[k] ONCE per tap (3x fewer loads & loop hops, 0-ULP exact).
+  (def- htap-rgb ((src str) (p i64) (ck i64-vec) (k i64) (k1 i64) (r i64) (g i64) (b i64)) -> (values i64 i64 i64)
+    (if (fx>= k k1) (values r g b)
+      (let ((w (i64-vec-ref ck k)))
+        (htap-rgb src (fx+ p 3) ck (fx+ k 1) k1
+                  (fx+ r (fx* (byte src p) w)) (fx+ g (fx* (byte src (fx+ p 1)) w)) (fx+ b (fx* (byte src (fx+ p 2)) w))))))
+  ;; Horizontal pass for source row y directly into flat !u8-vec hbuf[hoff..hoff+3*s) (fused 3-channel taps).
   (def- hrow-flat! ((src str) (base i64) (cx i64-vec) (coff i64-vec) (ck i64-vec)
                     (j i64) (s i64) (off i64) (hbuf !u8-vec)) -> !u8-vec
     (if (fx>= j s) hbuf
-      (let* ((p (fx+ base (fx* 3 (i64-vec-ref cx j))))
-             (k0 (i64-vec-ref coff j)) (k1 (i64-vec-ref coff (fx+ j 1)))
-             ((d1 !u8-vec) (u8-vec-set hbuf off (clip8 (htap-sum src p ck k0 k1 2097152))))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) (clip8 (htap-sum src (fx+ p 1) ck k0 k1 2097152))))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ off 2) (clip8 (htap-sum src (fx+ p 2) ck k0 k1 2097152)))))
-        (hrow-flat! src base cx coff ck (fx+ j 1) s (fx+ off 3) d3))))
+      (let ((p (fx+ base (fx* 3 (i64-vec-ref cx j)))) (k0 (i64-vec-ref coff j)) (k1 (i64-vec-ref coff (fx+ j 1))))
+        (bind (r g b) (htap-rgb src p ck k0 k1 2097152 2097152 2097152)
+          (hrow-flat! src base cx coff ck (fx+ j 1) s (fx+ off 3)
+                      (u8-vec-set (u8-vec-set (u8-vec-set hbuf off (clip8 r)) (fx+ off 1) (clip8 g)) (fx+ off 2) (clip8 b)))))))
   ;; Column coefficient lists for crop columns j .. s - 1.
   (def- col-coefs ((w i64) (fw i64) (x0 i64) (j i64) (s i64) (km i64) (acc (list (pair i64 (list i64)))))
     -> (list (pair i64 (list i64)))
@@ -132,13 +133,30 @@
   (def- vsum-flat ((hbuf &u8-vec) (pos i64) (nb i64) (yk &i64-vec) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end) acc
       (vsum-flat hbuf (fx+ pos nb) nb yk (fx+ i 1) end (fx+ acc (fx* (u8-vec-ref hbuf pos) (i64-vec-ref yk i))))))
-  ;; Writes one vertical output row directly into !u8-vec dst[doff..doff+nb) from km-slot ring (no wrap branch in inner loop).
+  ;; 4-byte vertical tap sum loading yk[i] ONCE per 4 horizontal bytes (4x fewer yk loads & iterations, 0-ULP exact).
+  (def- vsum-flat4 ((hbuf &u8-vec) (pos i64) (nb i64) (yk &i64-vec) (i i64) (end i64)
+                    (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> (values i64 i64 i64 i64)
+    (if (fx>= i end) (values a0 a1 a2 a3)
+      (let ((w (i64-vec-ref yk i)))
+        (vsum-flat4 hbuf (fx+ pos nb) nb yk (fx+ i 1) end
+                    (fx+ a0 (fx* (u8-vec-ref hbuf pos) w)) (fx+ a1 (fx* (u8-vec-ref hbuf (fx+ pos 1)) w))
+                    (fx+ a2 (fx* (u8-vec-ref hbuf (fx+ pos 2)) w)) (fx+ a3 (fx* (u8-vec-ref hbuf (fx+ pos 3)) w))))))
+  ;; Writes one vertical output row directly into !u8-vec dst[doff..doff+nb) 4 bytes at a time (0-ULP exact).
   (def- vrow-flat! ((hbuf &u8-vec) (yoff i64) (nb i64) (yk &i64-vec) (n1 i64) (nk i64)
                     (b i64) (doff i64) (dst !u8-vec)) -> !u8-vec
-    (if (fx>= b nb) dst
-      (let* ((a1 (vsum-flat hbuf (fx+ yoff b) nb yk 0 n1 2097152))
-             (a2 (if (fx= n1 nk) a1 (vsum-flat hbuf b nb yk n1 nk a1))))
-        (vrow-flat! hbuf yoff nb yk n1 nk (fx+ b 1) doff (u8-vec-set dst (fx+ doff b) (clip8 a2))))))
+    (cond
+      ((fx<= (fx+ b 4) nb)
+       (bind (a0 a1 a2 a3) (vsum-flat4 hbuf (fx+ yoff b) nb yk 0 n1 2097152 2097152 2097152 2097152)
+         (bind (c0 c1 c2 c3) (if (fx= n1 nk) (values a0 a1 a2 a3) (vsum-flat4 hbuf b nb yk n1 nk a0 a1 a2 a3))
+           (let ((o (fx+ doff b)))
+             (vrow-flat! hbuf yoff nb yk n1 nk (fx+ b 4) doff
+                         (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst o (clip8 c0)) (fx+ o 1) (clip8 c1))
+                                                 (fx+ o 2) (clip8 c2)) (fx+ o 3) (clip8 c3)))))))
+      ((fx< b nb)
+       (let* ((a1 (vsum-flat hbuf (fx+ yoff b) nb yk 0 n1 2097152))
+              (a2 (if (fx= n1 nk) a1 (vsum-flat hbuf b nb yk n1 nk a1))))
+         (vrow-flat! hbuf yoff nb yk n1 nk (fx+ b 1) doff (u8-vec-set dst (fx+ doff b) (clip8 a2)))))
+      (t dst)))
   ;; Output rows r .. s - 1 of the resize written directly into !u8-vec dst using O(km*3*s) ring cache (safe for any h).
   (def- resize-rows-flat ((r i64) (s i64) (h i64) (fh i64) (y0 i64) (km i64) (rgb str) (stride i64)
                           (cx i64-vec) (coff i64-vec) (ck i64-vec) (htag !i64-vec) (hbuf !u8-vec)

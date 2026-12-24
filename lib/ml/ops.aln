@@ -346,7 +346,7 @@
                              fast-out))
                 (ins (list a b))
                 (out (ten/make-op-tensor 'matmul dta out-shape ins '())))
-           (if (and (eq dta 'f64)
+           (if (and (or (eq dta 'f32) (eq dta 'f64))
                     (pairp sa) (pairp (cdr sa)) (null (cddr sa))
                     (pairp sb) (pairp (cdr sb)) (null (cddr sb))
                     (pairp (ten/tensor-node out)) (eq (cadr (ten/tensor-node out)) 'matmul))
@@ -374,9 +374,17 @@
         ((not (fx= (_cu/nth-i64 sa 2) (_cu/nth-i64 sb 1)))
          (error "t-bmm: inner dimension mismatch"))
         (t
-         (let* ((out-shape (list (car sa) (_cu/nth-i64 sa 1) (_cu/nth-i64 sb 2))))
+         (let* ((bsz (car sa)) (m (cadr sa)) (k (_cu/nth-i64 sa 2)) (n (_cu/nth-i64 sb 2))
+                (out-shape (list bsz m n)))
            (if (shf/fast-shape-valid-p out-shape)
-             (ten/make-op-tensor-raw 'bmm dta out-shape (list a b) '())
+             (let* ((ins (list a b))
+                    (out (ten/make-op-tensor-raw 'bmm dta out-shape ins '())))
+               (if (and (or (eq dta 'f32) (eq dta 'f64)) (fx> bsz 0) (fx>= m 4) (fx>= k 4) (fx>= n 8)
+                        (or (fx>= m 16) (fx>= k 16) (fx>= n 16))
+                        (fx<= (fx* bsz (fx* m n)) 33554432) (fx<= (fx* bsz (fx* m k)) 33554432)
+                        (fx<= (fx* bsz (fx* k n)) 33554432))
+                 (with-pure-cb out p1k/eval-bmm-cb ins (list dta bsz m k n))
+                 out))
              (error "t-bmm: output shape overflow")))))))
   ;; Returns t iff x has 1D shape (n).
   (def- shape-1d-eq-p ((sh (list i64)) (n i64)) -> bool
