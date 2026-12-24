@@ -4,6 +4,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 **Coverage:** `2026-12-02` through `2026-12-23` (`22` complete days, `6,994` first-parent commits on `main`).
 
+## Unreleased
+
+- Added [PostgreSQL v3.0 checked framing](../lib/pgwire_checked.aln) and 16 canonical encoders.
+  The clean-room extraction and mutation methodology was inspired by [Rattle](https://github.com/anthropics/rattle).
+
 ## Daily Entries (Newest First)
 
 - **[2026-12-23](changelog/2026-12-23.md)** (435 commits):

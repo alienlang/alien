@@ -620,13 +620,13 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**410** Lean 4 proof files prove **15,423 public / 22,074 total deduplicated theorems** with
+**412** Lean 4 proof files prove **15,513 public / 22,173 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 140
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 141
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -639,7 +639,7 @@ promotion into `.github/workflows/multi-target.yml`).
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/PostgreSQL
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -657,7 +657,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-pgwire-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -3563,6 +3563,56 @@ promotion into `.github/workflows/multi-target.yml`).
     byte-padded rows (`-10`). Validation does not decompress data or verify palette contents.
   - **Encoder limits:** the canonical 8-bit, uncompressed, single-strip encoder accepts at most
     **16,777,216 gray pixels** or **5,592,405 RGB pixels** (16 MiB payload budget).
+- **PostgreSQL protocol 3.0 frontend and backend streams:**
+  - **Directory / Files:** [`bench/verify/pgwire_checked/`](../bench/verify/pgwire_checked/) (`PgwireCheckedExtracted`, `PgwireCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 90
+  - **Total Theorems:** 99
+  - **Make Target / Notes:** `make verify-pgwire-checked` checks the following admission and encoding contracts.
+  - Use [`lib/pgwire_checked.aln`](../lib/pgwire_checked.aln) at a message boundary. Pass a byte vector,
+    offset, span length, flags, maximum bytes, messages and fields to `pgwire-validate`. For a single
+    message set the message cap to one. Append an eight-word `pgwire-meta-new` buffer for
+    `pgwire-validate-into` and reuse its result. Only `rc = 0` accepts the stream. The registers are
+    status, message count, consumed bytes, last tag, total fields, auth code, ready byte and startup
+    protocol. A failure reports the committed prefix; do not forward that prefix on error.
+    `max-fields` limits the whole span, including startup pairs. For example, two one-column
+    DataRows need a budget of two. With one, the second returns `-10` and the first row's
+    metadata stays intact. Format arrays must fit the remaining budget but do not consume it.
+  - Flags: `1` backend (default frontend), `2` untagged frontend startup, `4` deny cleartext and MD5
+    challenges, `8` deny simple queries, `16` deny COPY. Bind parameters separately: rejecting simple
+    queries alone cannot prevent SQL injection. Startup requires exactly one nonempty `user` value;
+    a duplicate `database` is also invalid. Terminate, CancelRequest, SSLRequest and GSSENCRequest
+    end the frontend span. Never pass following plaintext through as part of the same stream. Handle
+    negotiation separately and validate subsequent messages only after establishing the transport.
+    A double Terminate from `pg_basebackup` in one span returns `-11`.
+  - Text accepts printable ASCII (`32..126`), tab (`9`), line feed (`10`), carriage return (`13`)
+    and well-formed UTF-8 scalars from U+00A0 through U+10FFFF. NUL is only a wire terminator.
+    Other C0 controls, DEL, C1, overlong encodings and surrogates are invalid. Values remain binary.
+    The overloaded `p` tag admits terminated passwords, length-delimited initial responses
+    and SCRAM-style text attributes, not arbitrary GSS tokens. It does not verify credentials,
+    authenticate a peer, parse SQL or track the full bidirectional session.
+  - This profile caps signed Int16 counts at 32,767 even with a larger field budget.
+    PostgreSQL itself accepts more than 32,767 Bind parameters.
+    Text COPY requires all column formats to be zero; binary COPY permits zero and one. The backend `v`
+    (NegotiateProtocolVersion) carries a nonnegative Int32 minor version and option count, then
+    exactly that many NUL-terminated text strings. The count is bounded by the field budget.
+  - Errors: `-1` arguments, `-2` capacity/truncation, `-3` tag or startup envelope, `-4` startup pairs
+    (including their cap), `-5` fixed lengths or extra bytes, `-6` string, `-7` frontend structure,
+    `-8` backend structure, `-9` policy, `-10` count cap and `-11` stream sequence. Bounds precede
+    policy. A truncated later frame header returns `-11`, while a truncated single frame returns `-2`.
+    The validator walks the span in linear time with constant scratch.
+  - The [Lean 4.36.0 suite](../bench/verify/pgwire_checked/) covers 80 typed roots, ten generated
+    fuel lemmas, seven generated bridges and 73 public companion theorems (82 including private
+    helpers). Universal contracts cover framing, text, policy, signed lengths, field and format
+    guards, negotiation, and acceptance of every nonempty result of all 16 checked constructors.
+    Invalid encoder inputs return an empty vector. The proofs also check unsigned cancellation
+    words, each ready byte, NULL versus empty Bind and every payload byte of published DataRows.
+    Concrete kernel witnesses pin the eleven errors and prefix metadata, not all PostgreSQL behavior.
+    They include short headers with extra backing bytes, second-value errors, startup at a
+    nonzero offset and three results that exactly exhaust the field budget.
+    Each of 188 single-site production mutations must fail a named runtime assertion and
+    its designated Lean theorem with exit code 1.
+    Clean-room checked-codec methodology inspired by [Rattle](https://github.com/anthropics/rattle).
 - **Checked Apache Parquet (PAR1) footer, page headers and minimal encoder:**
   - **Directory / Files:** [`bench/verify/parquet_checked/`](../bench/verify/parquet_checked/) (`ParquetCheckedExtracted`, `ParquetCheckedProof`)
   - **Files:** 2
@@ -3775,9 +3825,9 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; Tier-1 mechanically extracted Lean 4.36.0 proofs over zero-import pure [`lib/browser/render_math.aln`](../lib/browser/render_math.aln) with 42 mirrored production kernels = 21 direct 1-to-1 full-definition mirrors plus 21 structurally pinned compound/sub-AST kernels and 0 unpinned standalone exports, mechanically pinned with strict export uniqueness, per-file exact qualified helper checks, anti-shadowing checks, full ordered signatures, and O(N) structural AST checks across 35 production function pins in 10 `lib/browser/*.aln` modules plus 7 resolved-import pins and 5 transitive helper pins in `lib/common_util.aln` and `lib/browser/limits.aln` by [`bench/verify/browser/check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln), verifying CSS number and math-expression bit packing, exact `10^8` scanner overflow threshold, box sizing and min/max clamping against exact mathematical percentages, Q4 floor/span clipping, 8-byte-headroom `fill-end`/`u64-lane?` guard equivalence and zero-trap `AVal` bounds, sc=2 text and card-band guards establishing all admission invariants (`min_p <= plen`, text-range, width/height, `w = tw`, exact `band-lo`/`band-hi`, and `body1` row-length invariants), and `div255`/gradient/alpha-blend ranges and monotonicity; `0 sorry`, `0` custom axioms, paired with differential production parity and exhaustive 16,777,216/16,777,216 byte-triple `v15-blend-channel`, 65,536/65,536 byte-pair `v15-eff-opacity`, and 65,026/65,026 `[0..65025]` `v15-div255-exact` oracle checks in [`tests/browser/test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **410**
-  - **Public Theorems:** **15,423**
-  - **Total Theorems:** **22,074**
+  - **Files:** **412**
+  - **Public Theorems:** **15,513**
+  - **Total Theorems:** **22,173**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

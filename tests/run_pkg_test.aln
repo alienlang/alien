@@ -327,6 +327,7 @@
 ;;;         anti-CVE packet framing validator and canonical Ethernet II + IPv4 + UDP encoder
 ;;;         (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64,
 ;;;         and Wasm32 compact).
+;;;   pgwire_checked PostgreSQL v3.0 frontend/backend checked framing and encoders.
 ;;;   rtp_rtcp_checked rtp_rtcp_checked RFC 3550 / RFC 8285 / RFC 5761 RTP + RTCP compound packet &
 ;;;         header-extension validator and canonical RTP v2 encoder (--strict-types --caps none,
 ;;;         -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
@@ -4842,6 +4843,7 @@
     ;; Section pcap_checked: checked libpcap 2.4 / PCAPNG 1.0 anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "pcap_checked" '((rat run-checked-codec "pcap_checked" "tests/pcap_checked_test.aln" "PCAP_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "net_pkt_checked" '((rat run-checked-codec "net_pkt_checked" "tests/net_pkt_checked_test.aln" "NET_PKT_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "pgwire_checked" '((rat run-checked-codec "pgwire_checked" "tests/pgwire_checked_test.aln" "PGWIRE_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section rtp_rtcp_checked: checked RFC 3550/8285/5761 RTP + RTCP codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "rtp_rtcp_checked" '((rat run-checked-codec "rtp_rtcp_checked" "tests/rtp_rtcp_checked_test.aln" "RTP_RTCP_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "brotli_checked" '((rat run-checked-codec "brotli_checked" "tests/brotli_checked_test.aln" "BROTLI_CHECKED_OK ALL_TESTS_PASSED")))
@@ -5305,7 +5307,7 @@
     "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "parquet_checked" "ebml_checked" "jpeg_checked" "peg"
+    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "parquet_checked" "ebml_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "stack_depth"))
@@ -5353,7 +5355,7 @@
     "linalg" "autodiff" "ann" "stats" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "parquet_checked" "ebml_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "parquet_checked" "ebml_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked"))
 
 ;; Expand "all" into every unique section name, deduplicating repeated names in deterministic order.

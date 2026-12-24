@@ -3814,6 +3814,9 @@
     (vec "TiffCheckedExtracted" 'extracted-typed "bench/verify/tiff_checked/TiffCheckedExtracted.lean"
          "lib/tiff_checked.aln"
          "@manifest:bench/verify/tiff_checked/tiff_roots.txt")
+    (vec "PgwireCheckedExtracted" 'extracted-typed "bench/verify/pgwire_checked/PgwireCheckedExtracted.lean"
+         "lib/pgwire_checked.aln"
+         "@manifest:bench/verify/pgwire_checked/pgwire_roots.txt")
     (vec "ParquetCheckedExtracted" 'extracted-typed "bench/verify/parquet_checked/ParquetCheckedExtracted.lean"
          "lib/parquet_checked.aln"
          "@manifest:bench/verify/parquet_checked/parquet_roots.txt")
@@ -12082,6 +12085,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict tiff_checked Init-only allowlist")))
          ((null (member "TiffCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import TiffCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "PgwireCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "PgwireCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict pgwire_checked Init-only allowlist")))
+         ((null (member "PgwireCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import PgwireCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "ParquetCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
