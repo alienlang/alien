@@ -619,7 +619,11 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **408** Lean 4 proof files prove **15,249 public / 21,822 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
+**408** Lean 4 proof files prove **15,250 public / 21,823 total deduplicated theorems** with
+**`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
+[`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
+helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
 ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 139
@@ -1015,14 +1019,16 @@ promotion into `.github/workflows/multi-target.yml`).
 - **On-Device Mobile AI (`ml_mobile`) Proofs & Extracted Contracts:**
   - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/) (`MlMobileQuantContracts`, `MlMobileLayoutContracts`, `MlMobilePlanContracts`, `MlMobileQuantProofs`, `MlMobileLayoutProofs`, `MlMobilePlanProofs`)
   - **Files:** 6
-  - **Public Theorems:** 62
-  - **Total Theorems:** 106
+  - **Public Theorems:** 63
+  - **Total Theorems:** 107
   - **Make Target / Notes:** `make verify-ml-mobile` (also run by `make verify` and `make check`; see [Alien-ML Mobile Design](designs/ml/alien-ml-mobile-design.md#101-proofs)):
     - 8 mechanically extracted `[E]` contracts from `lib/ml_mobile/verify_{quant,layout,plan}.aln` (including B35 `encoder_kv_index_bound` for Whisper `ENCODER_KV`, with zero-`lean` byte-exact freshness verified by [`check-ml-mobile-extraction.aln`](../bench/verify/ml_mobile/check-ml-mobile-extraction.aln), importing the shared `AlienPrelude.lean` via `--import-prelude`).
-    - 54 `[M]` pinned-model proofs (imports limited to `Init` and the paired contract module) (+ 44 private helpers, tagged `-- @alien-proof: pinned-model`
-      with `.pins` manifests and live `lib/ml_mobile/` differential vectors verified by
-      [`check-ml-mobile-vectors.aln`](../bench/verify/ml_mobile/check-ml-mobile-vectors.aln)) covering block
-      quantization bounds (Q8_0, Q4_0, Q4_K, Q6_K, A8 group sum & clamp bounds, `smmla` 4-step lane bounds,
+    - 55 `[M]` pinned-model proofs and 44 private helpers (imports limited to `Init` and the paired
+      contract module). The proof files carry `-- @alien-proof: pinned-model` tags and `.pins`
+      manifests. Live `lib/ml_mobile/` differential vectors are verified by
+      [`check-ml-mobile-vectors.aln`](../bench/verify/ml_mobile/check-ml-mobile-vectors.aln).
+      Coverage includes block quantization bounds (Q8_0, Q4_0, Q4_K, Q6_K, A8 group sum &
+      clamp bounds, `smmla` 4-step lane bounds,
       zero-`c32` Q6_K `bsum16 * 32` algebraic equivalence and superblock non-overflow, WebAssembly SIMD128
       `i32x4.dot_i16x8_s` exactness, Q4_K/Q6_K vectorized lane-accumulation linearity, branchless 3x`uint32`
       Q4_K scale-unpack equivalence, `K_TILE=32` parity and even/odd split-sum exactness, and WebAssembly
@@ -1032,8 +1038,10 @@ promotion into `.github/workflows/multi-target.yml`).
       `le16_u8_pair_reinterpret_exact`), batched row-group output injectivity/chunk cover/Layout-0+3 weight
       bounds, static 1..64-thread row-group partition cover, 16 KiB-aligned Metal no-copy weight-span
       uniqueness and offset cover (`span_cover`, B20), buffer/interval non-aliasing, latest-writer init
-      coverage, view/tensor bounds across layouts 0..3, attention tile cover, 1D/2D op-ordered role write
-      completeness, non-vacuous STEP prefill/append row equivalence, CONV1D `<= 2048`-channel scratch
+      coverage, view/tensor bounds across layouts 0..3, tokenizer whitespace progress and last-break
+      bounds (a Tier B-DIFF claim replayed on 30 byte cuts by `test_plan.aln --full`), attention
+      tile cover, 1D/2D op-ordered role write completeness, non-vacuous STEP prefill/append row
+      equivalence, CONV1D `<= 2048`-channel scratch
       overflow freedom, static threadpool `slice_for` disjoint-complete partition, 4-token prefill tiling
       bounds, acyclic I8MM call-DAG (including external DotProd fallbacks) mutual exclusion and `<= 8,192 B`
       call-chain stack ceiling (`i8mm_dag_core_and_dotprod_exclusive`, `i8mm_dag_call_chain_stack_bound`),
@@ -3665,8 +3673,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **408**
-  - **Public Theorems:** **15,249**
-  - **Total Theorems:** **21,822**
+  - **Public Theorems:** **15,250**
+  - **Total Theorems:** **21,823**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

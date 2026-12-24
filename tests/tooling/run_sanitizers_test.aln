@@ -813,9 +813,10 @@
                                     "-pthread" "-lm" "-o" (art wd t0 "ampk_format_harness"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile tok_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs)
-                                  (list (sh/path-join wd "mlm_rt_tok_harness.o") "-pthread" "-lm" "-o" (art wd t0
-                                  "ampk_tok_harness"))))))
+                              (append (tier-base t0) (mlm-flags) (mlm-isa "") (mlm-tok-srcs)
+                                      (list (sh/path-join wd "mlm_rt_tok_harness.o")
+                                            (sh/path-join wd "mlm_ampk_view_s.o")
+                                            "-pthread" "-lm" "-o" (art wd t0 "ampk_tok_harness")))
                               nil nil 300)
                    (cons (mlm-native-link-job wd t0 "rt_ffi_e2e" (list "-DAMPK_SPEECH_STRONG=1"
                        "-DAMPK_VISION_STRONG=1") (mlm-rt-common-srcs wd))

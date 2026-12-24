@@ -4,11 +4,14 @@
 ;;; compatibility with `AlienWebWave7Safety.pins`, as this file has no generated vector marker),
 ;;; live constants derived from `lib/ml_mobile/{ampk_check,ampk_defs,ampk_plan_check,ref_sample,verify_plan}.aln`,
 ;;; and C/model-only constants checked against the Lean source text by `check-ml-mobile-vectors.aln`.
+;;; `piece-sha256` binds the trimmed `xa-mlm-piece-src` slice of `ext/ml_mobile/ampk_view_s.aln`
+;;; (Section 7.8), replayed against whitespaceEnd by tests/ml_mobile/mlm_view.aln.
 ;;; Update only in a reviewed diff.
 
 (ml-mobile-pin
   (lean-version "4.36.0")
-  (prefix-sha256 "d8948e17bd0096c789cc950b49a688dc0cf2dd319abac2882f68cd11a94b5356")
+  (prefix-sha256 "405c68a29da1625ef5f2649f3baaf157aea573b818c2d09e49c49740d63df1ad")
+  (piece-sha256 "be362abfde35b6a3801d49acb2a291f4b694ff74e55cefa6b305cec2ef3b4b22")
   (lean-file "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
   (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
   (pinned-constants

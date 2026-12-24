@@ -5,13 +5,14 @@
 ;;; Verifies (fail closed, zero `lean` binary required):
 ;;;   1. Full structure of `bench/verify/ml_mobile/theorems.txt` (unique valid `lean_version: version X.Y.Z,
 ;;;      commit <hex>` header, 3-token 64-hex obligation lines, no duplicates, canonical 6 ml_mobile Lean
-;;;      files only, exact per-file obligation counts totaling 62).
+;;;      files only, exact per-file obligation counts totaling 63).
 ;;;   2. Every non-generated ml_mobile proof file carries exactly one `-- @alien-proof: pinned-model`
 ;;;      and exactly one `-- @alien-pins: <path>` within its first 30 lines.
 ;;;   3. Every .pins file parses strictly as `(ml-mobile-pin ...)` with no unknown or duplicate fields,
 ;;;      matches `theorems.txt`'s Lean version, matches the exact SHA-256 of the normalized LF contents
 ;;;      of its Lean file, agrees with live constants derived from `lib/ml_mobile/*.aln`, and verifies
-;;;      C/model-only `model-constants` directly against the Lean source text.
+;;;      C/model-only `model-constants` directly against the Lean source text. The Plan pins also carry
+;;;      `piece-sha256`, the hash of the live `ampk_view_piece` production slice, checked fail closed.
 ;;;   4. Live differential vectors compare executable formulas, bounds, multi-block parity, and ties
 ;;;      from `MlMobile{Quant,Layout,Plan}Proofs.lean` directly against `lib/ml_mobile/{ref_numerics,
 ;;;      kernels_q8,ref_layout,ampk_defs,ampk_plan_check,ref_sample,verify_quant,verify_layout,
@@ -33,6 +34,9 @@
 (import ml_mobile.verify_plan :as vp)
 (import ml_mobile.verify_quant :as vq)
 
+;; The one proof file whose pins also bind a production source slice (piece-sha256).
+(def- plan-lean-path () -> str "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
+
 ;; Canonical (lean-file, pins-file) pairs for the three pinned-model proof files.
 (def- pinned-pairs () -> (list (pair str str))
   (list
@@ -43,7 +47,7 @@
     (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean"
           "bench/verify/ml_mobile/MlMobilePlanProofs.pins")))
 
-;; Exact expected obligation counts per canonical ml_mobile Lean file in bench/verify/ml_mobile/theorems.txt (total 62).
+;; Exact expected obligation counts per canonical ml_mobile Lean file in bench/verify/ml_mobile/theorems.txt (total 63).
 (def- manifest-expected-counts () -> (list (pair str i64))
   (list
     (cons "bench/verify/ml_mobile/MlMobileQuantContracts.lean" 1)
@@ -51,7 +55,7 @@
     (cons "bench/verify/ml_mobile/MlMobilePlanContracts.lean" 6)
     (cons "bench/verify/ml_mobile/MlMobileQuantProofs.lean" 22)
     (cons "bench/verify/ml_mobile/MlMobileLayoutProofs.lean" 12)
-    (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean" 20)))
+    (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean" 21)))
 
 ;; Build lookup map of canonical ml_mobile Lean file -> exact required obligation count.
 (def- manifest-expected-map ((xs (list (pair str i64))) (acc (map str i64))) -> (map str i64)
@@ -159,7 +163,7 @@
               ver
               "")))))))
 
-;; Strictly validate theorems.txt (unique valid lean_version, canonical 6 files only, exact 62 obligations).
+;; Strictly validate theorems.txt (unique valid lean_version, canonical 6 files only, exact 63 obligations).
 (def- parse-theorems-manifest ((raw str)) -> (pair bool str)
   (let ((exp-map (manifest-expected-map (manifest-expected-counts) (map))))
     (parse-manifest-loop (s/split-lines (normalize-lf raw)) 1 "" (map) (map) exp-map 0)))
@@ -172,7 +176,8 @@
       (cond
         ((fx= (len ver) 0) (cons nil "theorems.txt missing valid lean_version: line"))
         ((not (null cerr)) (cons nil cerr))
-        ((not (fx= cnt 62)) (cons nil (cat "theorems.txt total obligation count mismatch: got " (str cnt) ", expected 62")))
+        ((not (fx= cnt 63))
+         (cons nil (cat "theorems.txt total obligation count mismatch: got " (str cnt) ", expected 63")))
         (t (cons t ver))))
     (let ((tr (s/trim (car lines))))
       (cond
@@ -245,7 +250,7 @@
          (let ((k (str (car f))))
            (cond
              ((has seen k) (cons nil (cat "duplicate top-level field in .pins: " k)))
-             ((or (equal k "lean-version") (equal k "prefix-sha256")
+             ((or (equal k "lean-version") (equal k "prefix-sha256") (equal k "piece-sha256")
                   (equal k "lean-file") (equal k "vector-harness"))
               (if (and (proper-list-len-p f 2) (stringp (cadr f)))
                 (collect-pin-fields (cdr fields) (put seen k (cadr f)))
@@ -254,9 +259,9 @@
               (collect-pin-fields (cdr fields) (put seen k (cdr f))))
              (t (cons nil (cat "unknown top-level field in .pins: " k))))))))))
 
-;; Parse a `.pins` S-expression strictly into `(ok . #(lver psha lfile harn cm mconsts))` or `(nil . err)`.
+;; Parse a `.pins` S-expression strictly into `(ok . #(lver psha lfile harn cm mconsts piece))` or `(nil . err)`.
 (def- parse-pins ((pins-raw str)) -> (pair bool any)
-  (let ((pr (try-parse-lisp pins-raw)))
+  (let ((pr (try-parse-lisp (normalize-lf pins-raw))))
     (if (not (eq (at pr 0) 'ok))
       (cons nil (cat "failed to parse .pins: " (at pr 1)))
       (let ((forms (at pr 1)))
@@ -271,6 +276,7 @@
                      (psha (get-or fm "prefix-sha256" ""))
                      (lfile (get-or fm "lean-file" ""))
                      (harn (get-or fm "vector-harness" ""))
+                     (piece (get-or fm "piece-sha256" ""))
                      (has-pc (has fm "pinned-constants"))
                      (has-mc (has fm "model-constants")))
                 (cond
@@ -278,6 +284,7 @@
                   ((not (sha256-hex-p psha)) (cons nil "missing valid 64-hex prefix-sha256"))
                   ((fx= (len lfile) 0) (cons nil "missing lean-file"))
                   ((fx= (len harn) 0) (cons nil "missing vector-harness"))
+                  ((and (has fm "piece-sha256") (not (sha256-hex-p piece))) (cons nil "invalid piece-sha256"))
                   ((not has-pc) (cons nil "missing pinned-constants"))
                   ((not has-mc) (cons nil "missing model-constants"))
                   (t (let ((cm (parse-const-map (get fm "pinned-constants") (map)))
@@ -285,7 +292,7 @@
                        (cond
                          ((not (car cm)) (cons nil "invalid, dotted, non-fixnum, or duplicate entry in pinned-constants"))
                          ((not (car mc)) (cons nil "invalid, dotted, non-fixnum, or duplicate entry in model-constants"))
-                         (t (cons t (vec lver psha lfile harn (cdr cm) (cdr mc))))))))))))))))
+                         (t (cons t (vec lver psha lfile harn (cdr cm) (cdr mc) piece)))))))))))))))
 
 ;; Check exact key-set and value equality of pinned-constants map cm against live-derived expectations.
 (def- verify-consts ((cm (map str i64)) (want (list (pair str i64)))) -> (pair bool str)
@@ -660,9 +667,24 @@
             (cons nil (cat pins-file ": unexpected vector-harness '" harn "'")))
            ((not (equal got-sha want-sha))
             (cons nil (cat pins-file ": prefix-sha256 mismatch (got " got-sha ", pinned " want-sha ")")))
+           ((and (not (equal lean-file (plan-lean-path))) (fx> (len (at pv 6)) 0))
+            (cons nil (cat pins-file ": unexpected piece-sha256")))
            ((not (car cres)) (cons nil (cat pins-file ": " (cdr cres))))
            ((not (car mres)) (cons nil (cat pins-file ": " (cdr mres))))
            (t (cons t (cat pins-file " verified (sha256=" (sub got-sha 0 12) "...)")))))))))
+
+;; Bind the arithmetic model's differential replay to the production decoder and scanner, not other PLAN leaves.
+(def- audit-piece-pin ((pins-raw str) (view-raw str)) -> (pair bool str)
+  (let* ((src (normalize-lf view-raw))
+         (lo (string-find src "(def xa-mlm-piece-src" 0))
+         (hi (string-find src "(def xa-mlm-tail-src" 0))
+         (parsed (parse-pins pins-raw)))
+    (cond
+      ((not (car parsed)) (cons nil (cat "piece pin: " (cdr parsed))))
+      ((not (and (fx>= lo 0) (fx> hi lo))) (cons nil "piece-sha256: production slice not found"))
+      ((not (equal (at (cdr parsed) 6) (crypto/sha256-hex (s/trim (sub src lo hi)))))
+       (cons nil "piece-sha256 mismatch for the ampk_view_piece production slice"))
+      (t (cons t "ok")))))
 
 ;; Audit all three committed pinned-model pairs from disk, returning failure count.
 (def- check-all-pins ((pairs (list (pair str str))) (manifest-ver str)) -> i64 (!io !fs-ro !try)
@@ -677,7 +699,12 @@
          (progn (print-err (cat "[FAIL] missing pins file: " pf))
                 (fx+ 1 (check-all-pins (cdr pairs) manifest-ver))))
         (t
-         (let ((r (audit-pin-pair lf (read-file lf) pf (read-file pf) manifest-ver)))
+         (let* ((pins (read-file pf))
+                (a (audit-pin-pair lf (read-file lf) pf pins manifest-ver))
+                (p (if (and (car a) (equal lf (plan-lean-path)))
+                     (audit-piece-pin pins (read-file "ext/ml_mobile/ampk_view_s.aln"))
+                     a))
+                (r (if (car p) a p)))
            (if (car r)
              (progn (print (cat "[PASS] pin " (cdr r))) (check-all-pins (cdr pairs) manifest-ver))
              (progn (print-err (cat "[FAIL] pin " (cdr r)))
@@ -1313,7 +1340,7 @@
       (progn (print "[PASS] plan vectors: align-up 64..65536, masked/chunk4+tie argmax & NaN, regions-fit/scratch-fits/KV contracts") 0)
       (progn (print-err "[FAIL] plan vectors: differential mismatch against lib/ml_mobile plan/sampler modules") 1))))
 
-;; ---- Self-tests (positive + 21 fail-closed negative provenance/pin/manifest fixtures) ----
+;; ---- Self-tests (positive + 23 fail-closed negative provenance/pin/manifest fixtures) ----
 
 ;; Assert a negative fixture fails closed with the expected diagnostic substring.
 (def- expect-pin-fail ((label str) (res (pair bool str)) (want str)) -> i64 !io
@@ -1443,7 +1470,24 @@
                     (progn (print-err "[FAIL] self-test 21 (non-ident numeric boundary helper)") 1))))
     (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 (fx+ f19 (fx+ f20 (fx+ f21-pin f21-tok))))))))))
 
-;; Run positive live checks plus 21 fail-closed negative provenance/pin/manifest fixtures.
+;; Stale and absent piece-sha256 pins must both fail closed against the live production slice.
+(def- run-neg-fixtures-d ((mver str)) -> i64 (!io !fs-ro)
+  (let* ((lf (plan-lean-path))
+         (pf "bench/verify/ml_mobile/MlMobilePlanProofs.pins")
+         (pins (read-file pf))
+         (view (read-file "ext/ml_mobile/ampk_view_s.aln"))
+         (field "(piece-sha256 \"")
+         (run (lambda ((p0 str)) (audit-piece-pin p0 view)))
+         (f22 (expect-mutated-fail "22 (stale piece-sha256)" pins field
+                (cat "(piece-sha256 \"" (make-const-str 64 48) "\")\n  ;; ")
+                run "piece-sha256 mismatch"))
+         (f23 (expect-mutated-fail "23 (absent piece-sha256)" pins field ";; " run "piece-sha256 mismatch"))
+         (ok (audit-pin-pair lf (read-file lf) pf pins mver)))
+    (if (car ok)
+      (fx+ f22 f23)
+      (progn (print-err (cat "[FAIL] self-test 22/23 positive control: " (cdr ok))) 1))))
+
+;; Run positive live checks plus 23 fail-closed negative provenance/pin/manifest fixtures.
 (def- run-self-tests ((manifest-ver str)) -> i64 (!io !fs-ro !try)
   (let* ((qf "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
          (qp "bench/verify/ml_mobile/MlMobileQuantProofs.pins")
@@ -1454,9 +1498,10 @@
          (na (run-neg-fixtures-a qf qp q-raw p-raw manifest-ver))
          (nb (run-neg-fixtures-b qf qp q-raw p-raw manifest-ver))
          (nc (run-neg-fixtures-c qf qp q-raw p-raw manifest-ver))
-         (bad (fx+ p-ok (fx+ v-ok (fx+ na (fx+ nb nc))))))
+         (nd (run-neg-fixtures-d manifest-ver))
+         (bad (fx+ p-ok (fx+ v-ok (fx+ na (fx+ nb (fx+ nc nd)))))))
     (if (fx= bad 0)
-      (print "[PASS] check-ml-mobile-vectors self-test: 3 pins + live quant/layout/plan vectors + 21 negative fixtures passed")
+      (print "[PASS] check-ml-mobile-vectors self-test: 3 pins + live quant/layout/plan vectors + 23 negative fixtures passed")
       nil)
     bad))
 

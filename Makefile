@@ -2524,7 +2524,7 @@ test-ml-mobile: build/alien-compiler build/alien build/alien-ir-verify build/ali
 # Run the Lean 4 formal-verification gate for ml_mobile (docs/designs/ml/alien-ml-mobile-design.md, Section 10.1 & Appendix B):
 # checks zero-lean byte-exact alien-lean extraction freshness, 3-tier .pins provenance + live differential vectors,
 # pinned Lean 4.36.0 version + commit, run_verify.aln --verify-acr-file (0 sorry, standard axioms only, public
-# theorem count equality), kernel-elaborated SHA-256 obligation closures for all 62 obligations, and 16 self-tests.
+# theorem count equality), kernel-elaborated SHA-256 obligation closures for all 63 obligations, and 18 self-tests.
 # Fails closed (exit 1) if lean is missing.
 verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \

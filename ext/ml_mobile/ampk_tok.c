@@ -7,7 +7,8 @@ static __attribute__((noinline)) int tok_err(ampk_err *e, int code, const char *
 #define tok_fmt(e, m) tok_err((e), AMPK_ERR_FORMAT, (m))
 #define tok_arg(e, m) tok_err((e), AMPK_ERR_ARG, (m))
 typedef struct { int32_t tok, prev, next, hpos; } bpe_sym;
-typedef struct { uint32_t rank, sym; } bpe_heap_item;
+/* Unsigned order is rank first, then original byte order. */
+typedef uint64_t bpe_heap_item;
 typedef struct { uint32_t lo, hi, d; } tok_rs_frame;
 _Static_assert(sizeof(ampk_trie_node) == 16u && sizeof(bpe_sym) == 16u && sizeof(bpe_heap_item) == 8u &&
                (uint64_t)AMPK_TOKENIZER_INPUT_CAP * (sizeof(bpe_sym) + sizeof(bpe_heap_item)) == AMPK_TOKENIZER_SCRATCH_BYTES, "tokenizer layout mismatch");
@@ -127,62 +128,9 @@ int ampk_token_bytes(const ampk_model *m, int32_t token, const uint8_t **bytes, 
     const uint8_t *te = tok_ent(m->tok.sec + m->tok.tok_tab_off, (uint32_t)token);
     *bytes = m->tok.sec + m->tok.blob_off + ampk_le32(te); *len = (size_t)ampk_le32(te + 4u); return AMPK_OK;
 }
-/* ---- UTF-8 decode, Unicode category lookup, and Family 1/2/3 pre-tokenizers (Section 7.8) ---- */
-static inline int utf8_cont(uint8_t b) { return (b & 0xC0u) == 0x80u; }
-static inline uint8_t ascii_fold(uint8_t b, int ci) { return (ci && b >= 'A' && b <= 'Z') ? (uint8_t)(b + 32u) : b; }
-static size_t decode_utf8(const uint8_t *s, size_t pos, size_t end, uint32_t *cp) {
-    uint8_t b0 = s[pos]; if (b0 < 0x80u) { *cp = b0; return 1u; }
-    size_t n = (b0 >= 0xC2u && b0 <= 0xDFu) ? 2u : (b0 >= 0xE0u && b0 <= 0xEFu) ? 3u : (b0 >= 0xF0u && b0 <= 0xF4u) ? 4u : 0u;
-    if (n && end - pos >= n) {
-        uint8_t b1 = s[pos + 1u];
-        int ok = utf8_cont(b1) && (n < 3u || utf8_cont(s[pos + 2u])) && (n < 4u || utf8_cont(s[pos + 3u])) &&
-                 !(n == 3u && ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u))) &&
-                 !(n == 4u && ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u)));
-        if (ok) { uint32_t v = b0 & (uint32_t)((1u << (7u - n)) - 1u); for (size_t i = 1u; i < n; i++) v = (v << 6) | (s[pos + i] & 0x3Fu); *cp = v; return n; }
-    }
-    *cp = 0xFFFDu; return 1u;
-}
-static uint32_t ucat_of(const ampk_tok_info *tok, uint32_t cp) {
-    const uint8_t *base = tok->sec + tok->range_off;
-    for (uint32_t lo = 0u, hi = tok->ranges; lo < hi;) {
-        uint32_t mid = lo + ((hi - lo) >> 1); const uint8_t *re = base + 12ull * mid;
-        if (cp < ampk_le32(re)) hi = mid; else if (cp > ampk_le32(re + 4u)) lo = mid + 1u; else return ampk_le32(re + 8u);
-    }
-    return 0u;
-}
-static size_t match_contraction(const uint8_t *s, size_t pos, size_t end, int ci) {
-    if (pos + 1u >= end || s[pos] != '\'') return pos;
-    size_t rem = end - pos; uint8_t b1 = ascii_fold(s[pos + 1u], ci);
-    if (ci && rem >= 3u && s[pos + 1u] == 0xC5u && s[pos + 2u] == 0xBFu) return pos + 3u;
-    if (b1 == 's' || b1 == 't' || b1 == 'm' || b1 == 'd') return pos + 2u;
-    if (rem >= 3u) { uint8_t b2 = ascii_fold(s[pos + 2u], ci); if ((b1 == 'r' && b2 == 'e') || (b1 == 'v' && b2 == 'e') || (b1 == 'l' && b2 == 'l')) return pos + 3u; }
-    return pos;
-}
-static size_t scan_cat(const ampk_tok_info *tok, const uint8_t *s, size_t pos, size_t end, uint32_t want, size_t max_cnt, size_t cnt) {
-    for (uint32_t cp = 0u; pos < end && (!max_cnt || cnt < max_cnt); cnt++) { size_t nb = decode_utf8(s, pos, end, &cp); if (ucat_of(tok, cp) != want) break; pos += nb; }
-    return pos;
-}
-static size_t next_piece_end(const ampk_tok_info *tok, const uint8_t *s, size_t pos, size_t end) {
-    int f3 = (tok->family == 3u); size_t ce = match_contraction(s, pos, end, !f3); if (ce > pos) return ce;
-    uint32_t cp0 = 0u, cp1 = 0u; size_t p1 = pos + decode_utf8(s, pos, end, &cp0); uint32_t cat0 = ucat_of(tok, cp0);
-    if (cat0 == 1u) return scan_cat(tok, s, p1, end, 1u, 0u, 1u);
-    if (p1 < end) {
-        (void)decode_utf8(s, p1, end, &cp1);
-        if (ucat_of(tok, cp1) == 1u && (f3 ? (cp0 == ' ') : (cp0 != '\r' && cp0 != '\n' && cat0 != 2u))) return scan_cat(tok, s, p1, end, 1u, 0u, 0u);
-    }
-    if (cat0 == 2u) return scan_cat(tok, s, p1, end, 2u, (tok->family == 1u) ? 3u : 1u, 1u);
-    if ((cp0 == ' ' && p1 < end && ucat_of(tok, cp1) == 0u) || cat0 == 0u) {
-        size_t p = scan_cat(tok, s, p1, end, 0u, 0u, 0u); if (!f3) while (p < end && (s[p] == '\r' || s[p] == '\n')) p++; return p;
-    }
-    size_t p = pos, prev_ws = pos, last_nl = pos; uint32_t stop_cat = 3u;
-    while (p < end) {
-        uint32_t cp = 0u; size_t nb = decode_utf8(s, p, end, &cp); uint32_t c = ucat_of(tok, cp); if (c != 3u) { stop_cat = c; break; }
-        prev_ws = p; p += nb; if (cp == '\n' || cp == '\r') last_nl = p;
-    }
-    if (!f3 && last_nl > pos) return last_nl;
-    if (p == end || (f3 && stop_cat == 2u)) return p;
-    return (prev_ws > pos) ? prev_ws : ((p > pos) ? p : (pos + 1u));
-}
+/* Section 7.8. The pre-tokenizer receives only the current literal and validated Unicode ranges. */
+AMPK_INTERNAL int64_t ampk_view_piece(const uint8_t *s_base, int64_t s_len, const uint8_t *r_base,
+                                      int64_t r_len, int64_t family);
 /* ---- Special-token trie longest-match walk & binary-search merge lookup ---- */
 static int trie_longest_match(const ampk_tok_info *tok, const uint8_t *s, size_t pos, size_t end, int parse_sp, int32_t *out_tok, size_t *out_len) {
     if (!tok->trie || !tok->trie_nodes) return 0;
@@ -197,47 +145,54 @@ static int trie_longest_match(const ampk_tok_info *tok, const uint8_t *s, size_t
     if (best_tok < 0) return 0;
     *out_tok = best_tok; *out_len = best_len; return 1;
 }
-static int find_merge(const ampk_tok_info *tok, int32_t left, int32_t right, int32_t *out_dst, uint32_t *out_rank) {
-    if (left < 0 || right < 0) return 0;
-    uint64_t key = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right; const uint8_t *base = tok->sec + tok->merge_off;
+static const uint8_t *find_merge(const ampk_tok_info *tok, uint32_t left, uint32_t right) {
+    const uint8_t *base = tok->sec + tok->merge_off;
+    uint64_t key = ((uint64_t)left << 32) | right;
     for (uint32_t lo = 0u, hi = tok->merges; lo < hi;) {
-        uint32_t mid = lo + ((hi - lo) >> 1); const uint8_t *me = base + 16ull * mid; uint64_t mk = ((uint64_t)ampk_le32(me) << 32) | ampk_le32(me + 4u);
-        if (key < mk) hi = mid; else if (key > mk) lo = mid + 1u; else { *out_dst = (int32_t)ampk_le32(me + 8u); *out_rank = ampk_le32(me + 12u); return 1; }
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        const uint8_t *me = base + 16ull * mid;
+        uint64_t mk = ((uint64_t)ampk_le32(me) << 32) | ampk_le32(me + 4u);
+        if (key == mk) return me;
+        if (key < mk) hi = mid;
+        else lo = mid + 1u;
     }
-    return 0;
+    return NULL;
 }
 /* ---- Indexed min-heap for O(L log L) leftmost-first BPE inside TOKENIZER_SCRATCH ---- */
-static inline int heap_less(bpe_heap_item a, bpe_heap_item b) { return a.rank < b.rank || (a.rank == b.rank && a.sym < b.sym); }
-static inline void heap_swap(bpe_sym *syms, bpe_heap_item *h, uint32_t a, uint32_t b) {
-    bpe_heap_item t = h[a]; h[a] = h[b]; h[b] = t; syms[h[a].sym].hpos = (int32_t)a; syms[h[b].sym].hpos = (int32_t)b;
+static void heap_set(bpe_sym *syms, bpe_heap_item *h, uint32_t p, uint64_t key) {
+    h[p] = key;
+    syms[(uint32_t)key].hpos = (int32_t)p;
 }
-static void heap_sift_up(bpe_sym *syms, bpe_heap_item *h, uint32_t p) {
-    for (uint32_t par; p > 0u && heap_less(h[p], h[par = (p - 1u) >> 1]); p = par) heap_swap(syms, h, p, par);
-}
-static void heap_fix(bpe_sym *syms, bpe_heap_item *h, uint32_t hsz, uint32_t p) {
-    heap_sift_up(syms, h, p);
-    for (p = (uint32_t)syms[h[p].sym].hpos;;) {
-        uint32_t l = (p << 1) + 1u, r = l + 1u, best = p;
-        if (l < hsz && heap_less(h[l], h[best])) best = l;
-        if (r < hsz && heap_less(h[r], h[best])) best = r;
-        if (best == p) break;
-        heap_swap(syms, h, p, best); p = best;
+/* Move the hole, updating each displaced symbol's inverse index only once. */
+static void heap_fill(bpe_sym *syms, bpe_heap_item *h, uint32_t n, uint32_t p, uint64_t key) {
+    while (p && key < h[(p - 1) / 2]) {
+        heap_set(syms, h, p, h[(p - 1) / 2]);
+        p = (p - 1) / 2;
     }
-}
-static void heap_put(bpe_sym *syms, bpe_heap_item *h, uint32_t *hsz, uint32_t sym, uint32_t rank) {
-    int32_t hp = syms[sym].hpos;
-    if (hp >= 0) { h[hp].rank = rank; heap_fix(syms, h, *hsz, (uint32_t)hp); }
-    else { uint32_t p = (*hsz)++; h[p] = (bpe_heap_item){rank, sym}; syms[sym].hpos = (int32_t)p; heap_sift_up(syms, h, p); }
+    while (2 * p + 1 < n) {
+        uint32_t child = 2 * p + 1;
+        if (child + 1 < n && h[child + 1] < h[child]) child++;
+        if (key <= h[child]) break;
+        heap_set(syms, h, p, h[child]);
+        p = child;
+    }
+    heap_set(syms, h, p, key);
 }
 static void heap_del(bpe_sym *syms, bpe_heap_item *h, uint32_t *hsz, uint32_t sym) {
-    int32_t hp = syms[sym].hpos; if (hp < 0) return;
-    uint32_t last = --(*hsz), p = (uint32_t)hp; if (p != last) heap_swap(syms, h, p, last);
-    syms[sym].hpos = -1; if (p < *hsz) heap_fix(syms, h, *hsz, p);
+    int32_t hp = syms[sym].hpos;
+    if (hp < 0) return;
+    syms[sym].hpos = -1;
+    uint32_t last = --(*hsz);
+    if ((uint32_t)hp < last) heap_fill(syms, h, last, hp, h[last]);
 }
 static void bpe_refresh(const ampk_tok_info *tok, bpe_sym *syms, bpe_heap_item *h, uint32_t *hsz, int32_t a) {
     if (a < 0) return;
-    int32_t b = syms[a].next, dst = 0; uint32_t rk = 0u;
-    if (b >= 0 && find_merge(tok, syms[a].tok, syms[b].tok, &dst, &rk)) heap_put(syms, h, hsz, (uint32_t)a, rk); else heap_del(syms, h, hsz, (uint32_t)a);
+    int32_t b = syms[a].next;
+    const uint8_t *entry = b >= 0 ? find_merge(tok, syms[a].tok, syms[b].tok) : NULL;
+    if (entry) {
+        uint32_t pos = syms[a].hpos < 0 ? (*hsz)++ : (uint32_t)syms[a].hpos;
+        heap_fill(syms, h, *hsz, pos, ((uint64_t)ampk_le32(entry + 12u) << 32) | (uint32_t)a);
+    } else heap_del(syms, h, hsz, (uint32_t)a);
 }
 static __attribute__((noinline)) uint32_t tok_radix_key(const uint8_t *tab, const uint8_t *blob, uint32_t id, uint32_t d) {
     const uint8_t *e = tok_ent(tab, id); return (d < ampk_le32(e + 4u)) ? ((uint32_t)blob[ampk_le32(e) + d] + 1u) : 0u;
@@ -297,18 +252,31 @@ static int encode_bpe_piece(const ampk_tok_info *tok, uint8_t *scratch, const ui
     if (!sym_n) return AMPK_OK;
     for (size_t i = 0u; i + 1u < sym_n; i++) bpe_refresh(tok, syms, heap, &hsz, (int32_t)i);
     while (hsz > 0u) {
-        uint32_t i = heap[0].sym; heap_del(syms, heap, &hsz, i); int32_t j = syms[i].next, dst = 0; uint32_t rk = 0u; if (j < 0) continue;
-        heap_del(syms, heap, &hsz, (uint32_t)j); if (!find_merge(tok, syms[i].tok, syms[j].tok, &dst, &rk)) continue;
-        syms[i].tok = dst; int32_t k = syms[j].next, p = syms[i].prev; syms[i].next = k; if (k >= 0) syms[k].prev = (int32_t)i; syms[j].tok = -1;
-        bpe_refresh(tok, syms, heap, &hsz, p); bpe_refresh(tok, syms, heap, &hsz, (int32_t)i);
+        uint32_t i = (uint32_t)heap[0];
+        heap_del(syms, heap, &hsz, i);
+        int32_t j = syms[i].next;
+        if (j < 0) continue;
+        heap_del(syms, heap, &hsz, (uint32_t)j);
+        const uint8_t *entry = find_merge(tok, syms[i].tok, syms[j].tok);
+        if (!entry) continue;
+        syms[i].tok = (int32_t)ampk_le32(entry + 8u);
+        int32_t k = syms[j].next;
+        syms[i].next = k;
+        if (k >= 0) syms[k].prev = (int32_t)i;
+        bpe_refresh(tok, syms, heap, &hsz, syms[i].prev);
+        bpe_refresh(tok, syms, heap, &hsz, (int32_t)i);
     }
     for (int32_t cur = 0; cur >= 0; cur = syms[cur].next) if (emit_tok(out, cap, out_cnt, syms[cur].tok) != AMPK_OK) return AMPK_ERR_ARG;
     return AMPK_OK;
 }
-static int encode_literal_span(const ampk_tok_info *tok, uint8_t *scratch, const uint8_t *s, size_t start, size_t end, int32_t *out, int32_t cap, int32_t *out_cnt) {
+static int encode_literal_span(const ampk_tok_info *tok, uint8_t *scratch, const uint8_t *s,
+                               size_t start, size_t end, int32_t *out, int32_t cap, int32_t *out_cnt) {
     for (size_t pos = start, nxt; pos < end; pos = nxt) {
-        nxt = next_piece_end(tok, s, pos, end); if (nxt <= pos || nxt > end) nxt = pos + 1u;
-        int rc = encode_bpe_piece(tok, scratch, s + pos, nxt - pos, out, cap, out_cnt); if (rc != AMPK_OK) return rc;
+        int64_t n = ampk_view_piece(s + pos, end - pos, tok->sec + tok->range_off, 12ll * tok->ranges, tok->family);
+        if (n <= 0 || (uint64_t)n > end - pos) return AMPK_ERR_ARG;
+        nxt = pos + (size_t)n;
+        int rc = encode_bpe_piece(tok, scratch, s + pos, (size_t)n, out, cap, out_cnt);
+        if (rc != AMPK_OK) return rc;
     }
     return AMPK_OK;
 }

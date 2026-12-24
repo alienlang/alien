@@ -480,7 +480,7 @@
          (al-o (cat dir "/rt-tok-host.o"))
          (ca (compile-tok-aln (tc/host-alien-target) al-o))
          (srcs (cons "ext/ml_mobile/ampk_tok.c" (inputs-of "hosted")))
-         (ltail (append (list al-o) (append (tc/host-link-libs) (list "-lm"))))
+         (ltail (append (list al-o (tc/view-obj (tc/host-alien-target) dir)) (tc/host-link-libs) (list "-lm")))
          (f-cl (if (null cl)
                  (tc/skip "tokenizer clang: clang not found")
                  (let* ((bin (cat dir "/tok_clang"))
@@ -571,7 +571,8 @@
                                                    (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                                                                  "-nostdlibinc" "-fno-stack-protector"
                                                                  "-Os" "-nostdlib" "-static" (cat "--ld-path=" lld))
-                                                           (append srcs (list al-o "-o" bin))))) "")
+                                                           (append srcs (list al-o (tc/view-obj "aarch64-linux" dir)
+                                                                              "-o" bin))))) "")
                      ca)))
            (run-harness "aarch64" c (list qemu "-cpu" "max" bin fix)))))))
 
@@ -624,7 +625,7 @@
                             " --export=ampk_validate_tokenizer --export=ampk_tok_build_vocab_idx"
                             " --export=ampk_tokenize --export=ampk_token_bytes"))))
                 (l (if (fx= (at ca 0) 0)
-                     (sh/exec-cmd (cons ld (append lexp (cons "-o" (cons wasm (car res))))) "")
+                     (sh/exec-cmd (append (list ld) lexp (list "-o" wasm (tc/view-obj "wasm32-none" dir)) (car res)) "")
                      ca)))
            (if (not (fx= (at l 0) 0))
              (progn (print-err (cat "[FAIL] tokenizer wasm32 build: " (at l 2))) 1)
