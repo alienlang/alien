@@ -8,15 +8,19 @@
   (def- chk ((ok bool) (msg str)) -> bool
     (if ok t (error (cat "[FAIL] wasm_protocol: " msg))))
 
+  ;; Engine and transport faults carry their own marker: they say nothing about the module under test.
+  (def- broken ((msg str)) -> any (error (cat "[ERROR] wasm_engine: " msg)))
+
   ;; Require the exact loader exception code (zero for success), distinct from raw Wasm return codes.
   (def- invoke ((h i64) (args (vec any)) (code i64)) -> any !exec
     (let* ((req (j/encode args))
            (_ (proc-write h (cat req "\n")))
-           (line (proc-read-line h))
-           (dec (j/decode (or line "")))
-           (res (cdr dec)))
-      (chk (and (eq (car dec) 'ok) (vecp res) (fx= (len res) 2) (equal (at res 0) code))
-           (cat req " expected loader code " (str code) ", got " (str line)))
+           (line (or (proc-read-line h) (broken (cat "EOF after " req))))
+           (dec (j/decode line))
+           (res (cdr dec))
+           (_ (if (and (eq (car dec) 'ok) (vecp res) (fx= (len res) 2) (fixnump (at res 0))) t
+                (broken (cat "malformed reply to " req ": " line)))))
+      (chk (equal (at res 0) code) (cat req " expected loader code " (str code) ", got " line))
       (at res 1)))
 
   ;; Return a successful JS call's raw value, including typed array snapshots.
@@ -136,7 +140,7 @@
 
   ;; Locate the first request at a given stage without synthesizing results for absent stages.
   (def- find-stage ((qs (list Request)) (kind i64)) -> Request
-    (cond ((null qs) (error (cat "missing read stage " (str kind))))
+    (cond ((null qs) (error (cat "[FAIL] wasm_protocol: missing read stage " (str kind))))
           ((fx= (Request-kind (car qs)) kind) (car qs))
           (t (find-stage (cdr qs) kind))))
 
@@ -236,6 +240,7 @@
            (vis (call h (vec "budget" 1 1152 (at sizes 1) (options))))
            (total (get bud "totalBytes")) (init (get bud "wasmInitialExtent")))
       (expect h (vec "initialExtent") init)
+      (expect h (vec "retainedBytes") (get bud "wasmRetainedBytes"))
       (chk (and (fx= total (get bud "ownedBytes")) (fx= total (fx+ init (get bud "slabBytes")))) "budget")
       (chk (fx>= (get vis "slabBytes") 12582912) "vision default max_input=2048 >= 12 MiB"))
     (call h (vec "open" 0 (options)))
@@ -324,11 +329,15 @@
       (cons (if has-rel 0 2) (cat "[PASS] wasm_protocol: detected=" tier " simd128(" simd ") relaxed(" rel
                                   ") wasi(hash=" want " + RGB8 ingress guards) 0-grow"))))
 
-  ;; Always close stdin and reap the engine, even on a failed assertion or broken pipe.
+  ;; Always reap the engine. Its exit status outranks any assertion: tag 1 is a mismatch from a clean engine,
+  ;; tag 3 an abnormal exit, EOF, malformed reply or transport error.
   (def run-wasm-protocol ((eng str) (shim str) (loader str) (ws str) (wr str) (ww str)
                           (lp str) (want str) (vp str) (ep str)) -> (pair i64 str) (!exec !try)
     (let* ((h (proc-spawn (list eng shim loader ws wr ww lp vp ep)))
-           (tr (xa-try (lambda () (exercise h want)))) (rc (proc-wait h)))
-      (cond ((not (eq (at tr 0) 'ok)) (cons 1 (str (at tr 1))))
-            ((not (fx= rc 0)) (cons 1 (cat "protocol engine exit " (str rc))))
-            (t (at tr 1))))))
+           (tr (xa-try (lambda () (exercise h want)))) (rc (proc-wait h))
+           (why (if (eq (at tr 0) 'ok) "" (str (at tr 1)))))
+      (cond ((not (fx= rc 0)) (cons 3 (cat "[ERROR] wasm_engine: exit " (str rc) " " why)))
+            ((eq (at tr 0) 'ok) (at tr 1))
+            ((s/starts-with why "[FAIL] wasm_protocol:") (cons 1 why))
+            ((s/starts-with why "[ERROR] wasm_engine:") (cons 3 why))
+            (t (cons 3 (cat "[ERROR] wasm_engine: " why)))))))

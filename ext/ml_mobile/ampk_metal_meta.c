@@ -8,32 +8,16 @@ typedef int ampk_metal_meta_wasm_unused;
 #if defined(__clang__)
 #pragma clang attribute push (__attribute__((minsize)), apply_to = function)
 #endif
-#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 1 && !defined(AMPK_FREESTANDING)
-#if defined(__has_include)
-#if __has_include(<pthread.h>)
-#define AMPK_MTL_HOSTED 1
-#endif
-#else
-#define AMPK_MTL_HOSTED 1
-#endif
-#if defined(AMPK_MTL_HOSTED)
-#include <pthread.h>
-#endif
-#endif
 #if defined(__APPLE__)
-#if defined(__has_include)
-#if __has_include(<TargetConditionals.h>)
+#if defined(__has_include) && AMPK_HAS_HEADER(<TargetConditionals.h>)
 #include <TargetConditionals.h>
-#endif
 #endif
 int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 #endif
-#if defined(__GNUC__) || defined(__clang__)
-#define MTL_NOINLINE static __attribute__((noinline))
-#else
-#define MTL_NOINLINE static
-#endif
-#if defined(AMPK_MTL_HOSTED)
+#define MTL_NOINLINE AMPK_NOINLINE
+#if __STDC_HOSTED__ == 1 && !defined(AMPK_FREESTANDING) && AMPK_HAS_HEADER(<pthread.h>)
+#define AMPK_MTL_HOSTED 1
+#include <pthread.h>
 static pthread_mutex_t g_mtl_open_mu = PTHREAD_MUTEX_INITIALIZER, g_mtl_hook_mu = PTHREAD_MUTEX_INITIALIZER;
 MTL_NOINLINE void mtl_hlock(void) { pthread_mutex_lock(&g_mtl_hook_mu); }
 MTL_NOINLINE void mtl_hunlock(void) { pthread_mutex_unlock(&g_mtl_hook_mu); }

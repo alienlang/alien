@@ -347,7 +347,7 @@
                                        "--out-obj" (cat dir "/ampk_view_s.o")) ""))
               (layout (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
                                          "--verify-ir" "--file" "lib/ml_mobile/open_native.aln"
-                                         "--quoted-def" "xa-mlm-layout-src" "--out-obj" (cat dir "/layout.o")) ""))
+                                         "--quoted-def" "xa-mlm-wasm-src" "--out-obj" (cat dir "/layout.o")) ""))
               (fc (cond ((not (fx= (at view 0) 0)) (error (cat "Wasm32 PLAN geometry: " (at view 2))))
                         ((not (fx= (at layout 0) 0)) (error (cat "Wasm32 slab layout: " (at layout 2))))
                         (t (report-wasm-comps cl wld all-comps dir 300))))
