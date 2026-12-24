@@ -660,7 +660,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     witnesses. `make verify-tiff-checked TIFF_MUTANT_JOBS=2` runs the 100 production mutants against
     all 34 public companion theorems and fuzzes 500,000 structured and 10,000 raw inputs.
     See [verification and limits](verification-and-security.md) and the [proof suite](../bench/verify/tiff_checked/).
-- **`make verify-tv`:** Kernel-checks and `#print axioms`-audits all 8 Init-only Lean 4.36.0 Translation Validation kernel modules under [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`; 155 public / 437 total theorems, `0 sorry` (zero skipped proof steps inside Lean), standard axioms only; also run by `make verify` and `make check`; see [Translation Validation](translation-validation.md)).
+- **`make verify-tv`:** Kernel-checks and `#print axioms`-audits all 8 Init-only Lean 4.36.0 Translation Validation kernel modules under [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`; 178 public / 495 total theorems, `0 sorry` (zero skipped proof steps inside Lean), standard axioms only; also run by `make verify` and `make check`; see [Translation Validation](translation-validation.md)).
 - **`make verify-acr` / `verify-ml` / `verify-moe` / `verify-diffusion` / `verify-crypto-lean` / `verify-crypto` / `verify-mvc` / `verify-wave6`:**
   - `verify-acr` (`bench/verify/acr/*.lean`, 19 files), `verify-ml` (`bench/verify/ml/*.lean`, 6 files,
     including `ServingSafetyProofs.lean`, `RecSysProofs.lean`, and `PureAlnGpuProofs.lean` plus pure

@@ -30,7 +30,6 @@ import TvStage3Wasm
 import TvCompose
 
 namespace AlienTV
-set_option maxRecDepth 65536
 
 -- ============================================================================
 -- A. Closed End-to-End Composed Positive Execution Theorems (Non-Vacuity!)
@@ -128,23 +127,23 @@ def posAdd2Manifest : TvManifest :=
 theorem closed_wasm_pipeline_refines :
     WasmRefinesAirH posAdd2Air posAdd2BT posAdd2WasmBytes.length posAdd2Manifest posWasmRoles ∧
     WasmBehav posAdd2BT posAdd2WasmBytes.length 6 [19, 23] (.fin (.ret [42] [])) [] posWasmRoles.gShSp := by
-  have hValid : validateWasmModuleFull posAdd2BT posAdd2WasmBytes.length = true := by decide
+  have hValid : validateWasmModuleFull posAdd2BT posAdd2WasmBytes.length = true := by decide +kernel
   have hRef := source_to_wasm_sound posAdd2Air posAdd2Air posAdd2BT posAdd2WasmBytes.length
-    posAdd2Manifest posWasmRoles {} {} hValid (by decide) (by decide)
+    posAdd2Manifest posWasmRoles {} {} hValid (by decide) (by decide +kernel)
   refine ⟨hRef, ?_⟩
   obtain ⟨_, idx, hdec, _, _, _, _, _, _, _, _⟩ := hRef
   refine ⟨idx, 1, hdec, ?_⟩
   have hft : (idx.funcTypes[6]? >>= fun ti => idx.types[ti]?) = some { params := [126, 126], rets := [126] } := by
     have hok : (match decodeWasmModuleOnce posAdd2BT posAdd2WasmBytes.length with
       | some i => decide ((i.funcTypes[6]? >>= fun ti => i.types[ti]?) = some { params := [126, 126], rets := [126] })
-      | none => false) = true := by decide
+      | none => false) = true := by decide +kernel
     rw [hdec] at hok; exact of_decide_eq_true hok
   have hbd : (idx.codes[6]? >>= decodeWasmFuncBody posAdd2BT) =
       some { localTypes := [], insts := [.localGet 0, .localGet 1, .arithOp 0x7c, .endOp] } := by
     have hok : (match decodeWasmModuleOnce posAdd2BT posAdd2WasmBytes.length with
       | some i => decide ((i.codes[6]? >>= decodeWasmFuncBody posAdd2BT) =
           some { localTypes := [], insts := [.localGet 0, .localGet 1, .arithOp 0x7c, .endOp] })
-      | none => false) = true := by decide
+      | none => false) = true := by decide +kernel
     rw [hdec] at hok; exact of_decide_eq_true hok
   simp [evalWasmFuncSt, hft, hbd, initLocals, evalWasmInsts, wasmI32Cmp?, wasmI32Bin?, wasmOpToPureBin?, evalPureBin, tvAdd64]
 
@@ -367,19 +366,19 @@ theorem m19a_wasm_shr_sign_universal :
       checkWasmMod m19aOpt m19aBadBT m19aBadBytes.length posAdd2Manifest posWasmRoles wit = false := by
   refine stage3_reject_of_witness m19aOpt m19aBadBT m19aBadBytes.length posAdd2Manifest posWasmRoles "add2" 6
     (by simp [posAdd2Manifest]) [-2, 1] (.ret [tvShrU64 (-2) 1] []) (.ret [tvShrS64 (-2) 1] []) (by decide) 1 1
-    (by decide) (by simp [evalAirFn, m19aOpt, posMainAirFn, findFn?, envBindList, evalAirInsts, envSet, evalPureBin,
+    (by decide +kernel) (by simp [evalAirFn, m19aOpt, posMainAirFn, findFn?, envBindList, evalAirInsts, envSet, evalPureBin,
       evalVars]) fun idx hdec => ?_
   have hft : (idx.funcTypes[6]? >>= fun ti => idx.types[ti]?) = some { params := [126, 126], rets := [126] } := by
     have hok : (match decodeWasmModuleOnce m19aBadBT m19aBadBytes.length with
       | some i => decide ((i.funcTypes[6]? >>= fun ti => i.types[ti]?) = some { params := [126, 126], rets := [126] })
-      | none => false) = true := by decide
+      | none => false) = true := by decide +kernel
     rw [hdec] at hok; exact of_decide_eq_true hok
   have hbd : (idx.codes[6]? >>= decodeWasmFuncBody m19aBadBT) =
       some { localTypes := [], insts := [.localGet 0, .localGet 1, .arithOp 0x87, .endOp] } := by
     have hok : (match decodeWasmModuleOnce m19aBadBT m19aBadBytes.length with
       | some i => decide ((i.codes[6]? >>= decodeWasmFuncBody m19aBadBT) =
           some { localTypes := [], insts := [.localGet 0, .localGet 1, .arithOp 0x87, .endOp] })
-      | none => false) = true := by decide
+      | none => false) = true := by decide +kernel
     rw [hdec] at hok; exact of_decide_eq_true hok
   simp [evalWasmFuncSt, hft, hbd, initLocals, evalWasmInsts, wasmI32Cmp?, wasmI32Bin?, wasmOpToPureBin?, evalPureBin]
 
@@ -390,20 +389,20 @@ theorem m25_wasm_export_ret0_universal :
     ∀ wit : Stage3Witness,
       checkWasmMod posAdd2Air m25BadBT m25BadBytes.length posAdd2Manifest posWasmRoles wit = false := by
   refine stage3_reject_of_witness posAdd2Air m25BadBT m25BadBytes.length posAdd2Manifest posWasmRoles "add2" 6
-    (by simp [posAdd2Manifest]) [19, 23] (.ret [42] []) (.ret [0] []) (by decide) 1 1 (by decide)
+    (by simp [posAdd2Manifest]) [19, 23] (.ret [42] []) (.ret [0] []) (by decide) 1 1 (by decide +kernel)
     (by simp [evalAirFn, posAdd2Air, posMainAirFn, findFn?, envBindList, evalAirInsts, envSet, evalPureBin, tvAdd64,
       evalVars]) fun idx hdec => ?_
   have hft : (idx.funcTypes[6]? >>= fun ti => idx.types[ti]?) = some { params := [126, 126], rets := [126] } := by
     have hok : (match decodeWasmModuleOnce m25BadBT m25BadBytes.length with
       | some i => decide ((i.funcTypes[6]? >>= fun ti => i.types[ti]?) = some { params := [126, 126], rets := [126] })
-      | none => false) = true := by decide
+      | none => false) = true := by decide +kernel
     rw [hdec] at hok; exact of_decide_eq_true hok
   have hbd : (idx.codes[6]? >>= decodeWasmFuncBody m25BadBT) =
       some { localTypes := [], insts := [.i64Const 0, .endOp] } := by
     have hok : (match decodeWasmModuleOnce m25BadBT m25BadBytes.length with
       | some i => decide ((i.codes[6]? >>= decodeWasmFuncBody m25BadBT) =
           some { localTypes := [], insts := [.i64Const 0, .endOp] })
-      | none => false) = true := by decide
+      | none => false) = true := by decide +kernel
     rw [hdec] at hok; exact of_decide_eq_true hok
   simp [evalWasmFuncSt, hft, hbd, evalWasmInsts]
 
@@ -435,7 +434,7 @@ theorem r4_br_excess_stack_rejected :
     let wasm := mkMinimalWasmBinary body; let bt := ByteTree.ofByteList wasm
     let wrongAir : AirMod := { funcs := [{ name := "add2", params := [0, 1], blks := [{
       blkId := 0, params := [0, 1], insts := [{ dst := 2, op := .const64 1041 }], term := .ret [2] }] }] }
-    checkWasmMod wrongAir bt wasm.length posAdd2Manifest posWasmRoles {} = false := by decide
+    checkWasmMod wrongAir bt wasm.length posAdd2Manifest posWasmRoles {} = false := by decide +kernel
 
 -- Round 4 Panel A H-A: reading caller's uninitialized callee-saved reg `rbx` as if `0` MUST be rejected!
 theorem r4_seed_callee_zero_rejected : let optM : AirMod := { funcs := [{ name := "f", params := [0], blks := [{
@@ -465,14 +464,14 @@ theorem r4_nonfixpoint_callee_loop_rejected : let fn : MirFn := {
 theorem r4_shsp_wraparound_rejected :
     let body := [0x00, 0x23, 0x03, 0x42, 0x80, 0x80, 0x04, 0x7c, 0x24, 0x03, 0x42, 0x00, 0x0b]
     let wasm := mkMinimalWasmBinary body; let bt := ByteTree.ofByteList wasm
-    checkWasmMod posAdd2Air bt wasm.length posAdd2Manifest posWasmRoles {} = false := by decide
+    checkWasmMod posAdd2Air bt wasm.length posAdd2Manifest posWasmRoles {} = false := by decide +kernel
 
 -- Round 5 Panel A C1: direct export pointing at tagged user body (`ce.2.1 == userIdx`) MUST be rejected!
 theorem r5_direct_export_bypass_rejected : (match decodeWasmModuleOnce posAdd2BT posAdd2WasmBytes.length with
      | some idx =>
          checkWasmExportWrapper posAdd2BT idx.types.toArray idx.funcTypes.toArray (decodeAllWasmBodies posAdd2BT idx.codes) idx.datas
            posAdd2Manifest posWasmRoles (TvStrMap.ofList posAdd2Manifest.userFnMap)
-           (buildWasmToAirMap posAdd2Manifest.userFnMap) ("main", 4, "main") | none => true) = false := by decide
+           (buildWasmToAirMap posAdd2Manifest.userFnMap) ("main", 4, "main") | none => true) = false := by decide +kernel
 
 -- Round 5 Panel A H1: `alien_exit_code` reading `scratch + 0` (`alien_out_len`) MUST be rejected!
 theorem r5_exit_code_scratch0_rejected :
@@ -950,13 +949,9 @@ theorem fx_worker_and_bypass_guards_pinned : let srcF : AirFn := { name := "sumr
     checkStage1Mod srcM { funcs := [wrapOk, wrkOk, rogueFn] } wit = false :=
   ⟨by decide, by decide, by decide, by decide⟩
 
--- Pin O(size) linear scaling of `symTreeEqModBypass` under the certificate's own
--- elaboration limits (`maxRecDepth 131072`, `maxHeartbeats 1600000`) with 400 chained
--- call effects in front of a bypassed recursive call (quadratic rescans time out here).
-section
-set_option maxRecDepth 131072
-set_option maxHeartbeats 1600000
-
+-- Pin `symTreeEqModBypass` at 400 chained call effects in front of a bypassed recursive call.
+-- `decide +kernel` evaluates the whole `checkStage1Mod` run in the Lean kernel, which enforces the
+-- default 200,000-heartbeat budget.
 private def mkChainedCalls (k : Nat) (initArg : VarId) : List AirInst :=
   (List.range k).map fun i => { dst := 100 + i, op := .call "g" [if i == 0 then initArg else 99 + i] }
 theorem symTreeEqModBypass_linear_scaling_pinned :
@@ -985,7 +980,7 @@ theorem symTreeEqModBypass_linear_scaling_pinned :
       { blkId := 4, params := [], insts := [{ dst := 7, op := .call "sumr__fx" [6] },
           { dst := 8, op := .bin .add 0 7 }], term := .ret [8] }] }
     let wit : Stage1Witness := { fxWorkers := [{ workerName := "sumr__fx", ownerName := "sumr", fixParams := [0] }] }
-    checkStage1Mod srcM { funcs := [wrapOk, wrkOk] } wit = true := by decide
+    checkStage1Mod srcM { funcs := [wrapOk, wrkOk] } wit = true := by decide +kernel
 
 /-- Gap 3 (`h.check` subtags `i32-vec`=184 + `rt_b_i32_vec_len`):
     - Positive: `checkSubtag v 184` followed by `callRt "rt_b_i32_vec_len" [v]` lowers to a single
@@ -1134,9 +1129,360 @@ theorem r4_m2_isSubtag_tvecLen_linear_scaling :
     checkStage1Mod (mkLenMod "rt_b_i32_vec_len") (mkLenMod "rt_b_i32_vec_len") {} = true ∧
     checkStage1Mod (mkLenMod "rt_b_i32_vec_len") (mkLenMod "rt_b_i64_vec_len") {} = false := by decide
 
+private def r4LoadAddr (off : Nat) : SymExpr :=
+  normBinFacts [] .add (.slot 0) (.const (Int64.ofNat off))
+
+private def r4LoadTree : Nat -> Nat -> SymTree -> SymTree
+  | 0, _, tail => tail
+  | n + 1, off, tail => .eff (.load (r4LoadAddr off) 8) (r4LoadTree n (off + 8) tail)
+
+private def r4LoadAcc : Nat -> Nat -> SymExpr -> SymExpr
+  | 0, _, acc => acc
+  | n + 1, eff, acc => r4LoadAcc n (eff + 1) (normBinFacts [] .add acc (.eff eff))
+
+private theorem r4DirectOnly_loadChain (n off nxt acc : Nat) (tail : List AirInst) :
+    (mkDistinctLoadChain n off nxt acc ++ tail).all (fun ins => opIsDirectOnly ins.op) =
+    tail.all (fun ins => opIsDirectOnly ins.op) := by
+  induction n generalizing off nxt acc with
+  | zero => rfl
+  | succ n ih => exact ih (off + 8) (nxt + 2) (nxt + 1)
+
+private theorem r4Excl_loadChain (n off nxt acc : Nat) (tail : List AirInst) :
+    checkExclusiveList [] (mkDistinctLoadChain n off nxt acc ++ tail) = checkExclusiveList [] tail := by
+  induction n generalizing off nxt acc with
+  | zero => rfl
+  | succ n ih => exact ih (off + 8) (nxt + 2) (nxt + 1)
+
+private theorem r4SymExec_loadChain
+    (mod : AirMod) (fn : AirFn) (fnMap : TvStrMap AirFn) (blkMap : NatMap AirBlk)
+    (recFn : AirFn -> NatMap AirBlk -> List BlockId -> NatMap SymExpr -> List SymExpr -> Nat ->
+      List AirInst -> AirTerm -> Option SymTree)
+    (n off nxt acc eff : Nat) (accE : SymExpr) (m : NatMap SymExpr)
+    (tail : List AirInst) (term : AirTerm)
+    (h0 : m.find? 0 = some (.slot 0))
+    (hacc : m.find? acc = some accE)
+    (hacc_lt : acc < nxt)
+    (h0_lt : 0 < nxt) :
+    exists m',
+      m'.find? 0 = some (.slot 0) /\
+      (forall v, v < nxt -> m'.find? v = m.find? v) /\
+      (forall k, k < n -> m'.find? (nxt + 2 * k) = some (.eff (eff + k))) /\
+      m'.find? (if n = 0 then acc else nxt + 2 * n - 1) = some (r4LoadAcc n eff accE) /\
+      symExecAirInstsAux mod fn fnMap blkMap [] [] recFn m [] eff
+          (mkDistinctLoadChain n off nxt acc ++ tail) term =
+        (symExecAirInstsAux mod fn fnMap blkMap [] [] recFn m' [] (eff + n) tail term).map
+          (r4LoadTree n off) := by
+  induction n generalizing off nxt acc eff accE m with
+  | zero =>
+      refine Exists.intro m (And.intro h0 (And.intro (fun _ _ => rfl)
+        (And.intro (fun k hk => absurd hk (Nat.not_lt_zero k)) (And.intro (by simp [r4LoadAcc, hacc]) ?_))))
+      simp [mkDistinctLoadChain, r4LoadTree]
+  | succ n ih =>
+      have hne0 : (0 == nxt) = false := beq_false_of_ne (Nat.ne_of_lt h0_lt)
+      have hne0' : (0 == nxt + 1) = false := beq_false_of_ne (Nat.ne_of_lt (Nat.lt_succ_of_lt h0_lt))
+      have hne_acc : (acc == nxt) = false := beq_false_of_ne (Nat.ne_of_lt hacc_lt)
+      let m1 := m.insert nxt (.eff eff)
+      let accE1 := normBinFacts [] .add accE (.eff eff)
+      let m2 := m1.insert (nxt + 1) accE1
+      have hm1_acc : (m.insert nxt (.eff eff)).find? acc = some accE := by
+        simp [NatMap.find?_insert, hne_acc, hacc]
+      have hm1_nxt : (m.insert nxt (.eff eff)).find? nxt = some (.eff eff) := by
+        simp [NatMap.find?_insert]
+      have hm2_0 : m2.find? 0 = some (.slot 0) := by
+        simp [m2, m1, NatMap.find?_insert, hne0, hne0', h0]
+      have hm2_acc : m2.find? (nxt + 1) = some accE1 := by
+        simp [m2, NatMap.find?_insert]
+      have hih := ih (off + 8) (nxt + 2) (nxt + 1) (eff + 1) accE1 m2 hm2_0 hm2_acc (by omega) (by omega)
+      cases hih with
+      | intro m' hm' =>
+      have hm'0 := hm'.1
+      have hm'lt := hm'.2.1
+      have hm'k := hm'.2.2.1
+      have hm'acc := hm'.2.2.2.1
+      have hstep := hm'.2.2.2.2
+      refine Exists.intro m' (And.intro hm'0 (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_))))
+      . intro v hv
+        rw [hm'lt v (by omega)]
+        have hv1 : (v == nxt + 1) = false := beq_false_of_ne (by omega)
+        have hv0 : (v == nxt) = false := beq_false_of_ne (by omega)
+        simp [m2, m1, NatMap.find?_insert, hv1, hv0]
+      . intro k hk
+        cases k with
+        | zero =>
+            rw [hm'lt (nxt + 2 * 0) (by omega)]
+            have hneq : (nxt == nxt + 1) = false := beq_false_of_ne (by omega)
+            simp [m2, m1, NatMap.find?_insert, hneq]
+        | succ k' =>
+            have h1 := hm'k k' (by omega)
+            have hidx : nxt + 2 + 2 * k' = nxt + 2 * (k' + 1) := by omega
+            have heff : eff + 1 + k' = eff + (k' + 1) := by omega
+            rw [hidx, heff] at h1
+            exact h1
+      . cases n with
+        | zero => simpa [r4LoadAcc, accE1] using hm'acc
+        | succ n' =>
+            have h1 : nxt + 2 + 2 * (n' + 1) - 1 = nxt + 2 * (n' + 2) - 1 := by omega
+            simpa [r4LoadAcc, accE1, h1] using hm'acc
+      . simp only [mkDistinctLoadChain, List.cons_append, symExecAirInstsAux, h0, hm1_acc, hm1_nxt,
+          r4LoadAddr, r4LoadTree]
+        change Option.map _ (symExecAirInstsAux mod fn fnMap blkMap [] [] recFn m2 [] (eff + 1)
+            (mkDistinctLoadChain n (off + 8) (nxt + 2) (nxt + 1) ++ tail) term) = _
+        rw [hstep]
+        have heff : eff + 1 + n = eff + (n + 1) := by omega
+        rw [heff]
+        cases symExecAirInstsAux mod fn fnMap blkMap [] [] recFn m' [] (eff + (n + 1)) tail term <;> rfl
+
+private def r4BaseInsts : List AirInst :=
+  { dst := 1, op := .const64 0 } :: mkDistinctLoadChain 1024 0 2 1
+
+private def r4SrcBlk : AirBlk :=
+  { blkId := 0, params := [0],
+    insts := r4BaseInsts ++ [{ dst := 2050, op := .load 0 0 8 }, { dst := 2051, op := .bin .add 2049 2050 }],
+    term := .ret [2051] }
+
+private def r4OptBlk (reuseVar : VarId) : AirBlk :=
+  { blkId := 0, params := [0],
+    insts := r4BaseInsts ++ [{ dst := 2051, op := .bin .add 2049 reuseVar }],
+    term := .ret [2051] }
+
+private def r4SrcFn : AirFn := { name := "ld1024", params := [0], blks := [r4SrcBlk] }
+
+private def r4OptFn (reuseVar : VarId) : AirFn := { name := "ld1024", params := [0], blks := [r4OptBlk reuseVar] }
+
+private def r4SrcMod : AirMod := { funcs := [r4SrcFn] }
+
+private def r4OptMod (reuseVar : VarId) : AirMod := { funcs := [r4OptFn reuseVar] }
+
+private def r4SrcTree : SymTree :=
+  r4LoadTree 1024 0 (.eff (.load (r4LoadAddr 0) 8)
+    (.ret [normBinFacts [] .add (r4LoadAcc 1024 0 (.const 0)) (.eff 1024)]))
+
+private def r4OptTree (effIdx : Nat) : SymTree :=
+  r4LoadTree 1024 0 (.ret [normBinFacts [] .add (r4LoadAcc 1024 0 (.const 0)) (.eff effIdx)])
+
+private theorem r4_m3_bypass_pos :
+    symTreeEqModBypass r4SrcMod (buildAirFnMap r4SrcMod.funcs) 1 0 [] r4SrcTree (r4OptTree 0) = true := by
+  decide +kernel
+
+private theorem r4_m3_bypass_neg :
+    symTreeEqModBypass r4SrcMod (buildAirFnMap r4SrcMod.funcs) 1 0 [] r4SrcTree (r4OptTree 1) = false := by
+  decide +kernel
+
+private theorem r4SymExprEq_refl (e : SymExpr) : symExprEq e e = true := by
+  induction e with
+  | const c => simp [symExprEq]
+  | slot i => simp [symExprEq]
+  | eff i => simp [symExprEq]
+  | bin op a b iha ihb => cases op <;> simp [symExprEq, pureBinEq, iha, ihb]
+  | un op a iha => cases op <;> simp [symExprEq, pureUnEq, iha]
+  | select c t f ihc iht ihf => simp [symExprEq, ihc, iht, ihf]
+
+private theorem r4NormFx_loadTree (n off eff : Nat) (tail : SymTree)
+    (ht : normFxWorkerCalls (buildFxWorkerMap []) (eff + n) [] tail = some tail) :
+    normFxWorkerCalls (buildFxWorkerMap []) eff [] (r4LoadTree n off tail) =
+      some (r4LoadTree n off tail) := by
+  induction n generalizing off eff with
+  | zero => exact ht
+  | succ n ih =>
+      simp only [r4LoadTree, normFxWorkerCalls]
+      have h1 : eff + 1 + n = eff + (n + 1) := by omega
+      rw [ih (off + 8) (eff + 1) (by rw [h1]; exact ht)]
+      rfl
+
+private theorem r4RenameCuts_loadTree (n off : Nat) (tail : SymTree)
+    (ht : renameSymTreeCuts [] tail = tail) :
+    renameSymTreeCuts [] (r4LoadTree n off tail) = r4LoadTree n off tail := by
+  induction n generalizing off with
+  | zero => exact ht
+  | succ n ih =>
+      simp only [r4LoadTree, renameSymTreeCuts, ih]
+
+private theorem r4SymExec_src :
+    symExecAirTreeFast r4SrcMod r4SrcFn (buildAirFnMap r4SrcMod.funcs) (buildAirBlkMap [r4SrcBlk])
+      [] [] 32 (initSymMap [0]) [] 0 r4SrcBlk.insts r4SrcBlk.term = some r4SrcTree := by
+  rw [symExecAirTreeFast]
+  have hinst : r4SrcBlk.insts = { dst := 1, op := .const64 0 } ::
+      (mkDistinctLoadChain 1024 0 2 1 ++
+        [{ dst := 2050, op := .load 0 0 8 }, { dst := 2051, op := .bin .add 2049 2050 }]) := rfl
+  have hterm : r4SrcBlk.term = .ret [2051] := rfl
+  rw [hinst, hterm, symExecAirInstsAux]
+  have hch := r4SymExec_loadChain r4SrcMod r4SrcFn (buildAirFnMap r4SrcMod.funcs) (buildAirBlkMap [r4SrcBlk])
+    (fun f' bm' c' => symExecAirTreeFast r4SrcMod f' (buildAirFnMap r4SrcMod.funcs) bm' c' [] 31)
+    1024 0 2 1 0 (.const 0) ((initSymMap [0]).insert 1 (.const 0))
+    [{ dst := 2050, op := .load 0 0 8 }, { dst := 2051, op := .bin .add 2049 2050 }] (.ret [2051])
+    (by decide) (by decide) (by omega) (by omega)
+  cases hch with
+  | intro m' hm' =>
+  refine hm'.2.2.2.2.trans ?_
+  have hm0 := hm'.1
+  have hmacc : m'.find? 2049 = some (r4LoadAcc 1024 0 (.const 0)) := by simpa using hm'.2.2.2.1
+  have h1 : (m'.insert 2050 (.eff 1024)).find? 2049 = some (r4LoadAcc 1024 0 (.const 0)) := by
+    simp [NatMap.find?_insert, hmacc]
+  have h2 : (m'.insert 2050 (.eff 1024)).find? 2050 = some (.eff 1024) := by
+    simp [NatMap.find?_insert]
+  have h3 : ((m'.insert 2050 (.eff 1024)).insert 2051
+      (normBinFacts [] .add (r4LoadAcc 1024 0 (.const 0)) (.eff 1024))).find? 2051 =
+      some (normBinFacts [] .add (r4LoadAcc 1024 0 (.const 0)) (.eff 1024)) := by
+    simp [NatMap.find?_insert]
+  dsimp only [symExecAirInstsAux]
+  rw [hm0]
+  dsimp only [symExecAirInstsAux]
+  rw [h1, h2]
+  dsimp only [symExecAirInstsAux, symLookupList]
+  rw [h3]
+  rfl
+
+private theorem r4SymExec_opt (reuseVar effIdx : Nat) (hidx : reuseVar = 2 + 2 * effIdx) (hlt : effIdx < 1024) :
+    symExecAirTreeFast (r4OptMod reuseVar) (r4OptFn reuseVar)
+      (buildAirFnMap (r4OptMod reuseVar).funcs) (buildAirBlkMap [r4OptBlk reuseVar]) [] [] 32
+      (initSymMap [0]) [] 0 (r4OptBlk reuseVar).insts (r4OptBlk reuseVar).term =
+      some (r4OptTree effIdx) := by
+  rw [symExecAirTreeFast]
+  have hinst : (r4OptBlk reuseVar).insts = { dst := 1, op := .const64 0 } ::
+      (mkDistinctLoadChain 1024 0 2 1 ++ [{ dst := 2051, op := .bin .add 2049 reuseVar }]) := rfl
+  have hterm : (r4OptBlk reuseVar).term = .ret [2051] := rfl
+  rw [hinst, hterm, symExecAirInstsAux]
+  have hch := r4SymExec_loadChain (r4OptMod reuseVar) (r4OptFn reuseVar)
+    (buildAirFnMap (r4OptMod reuseVar).funcs) (buildAirBlkMap [r4OptBlk reuseVar])
+    (fun f' bm' c' => symExecAirTreeFast (r4OptMod reuseVar) f' (buildAirFnMap (r4OptMod reuseVar).funcs)
+      bm' c' [] 31)
+    1024 0 2 1 0 (.const 0) ((initSymMap [0]).insert 1 (.const 0))
+    [{ dst := 2051, op := .bin .add 2049 reuseVar }] (.ret [2051])
+    (by decide) (by decide) (by omega) (by omega)
+  cases hch with
+  | intro m' hm' =>
+  refine hm'.2.2.2.2.trans ?_
+  have hmacc : m'.find? 2049 = some (r4LoadAcc 1024 0 (.const 0)) := by simpa using hm'.2.2.2.1
+  have hmr : m'.find? reuseVar = some (.eff effIdx) := by
+    rw [hidx]; simpa using hm'.2.2.1 effIdx hlt
+  have h3 : (m'.insert 2051 (normBinFacts [] .add (r4LoadAcc 1024 0 (.const 0)) (.eff effIdx))).find? 2051 =
+      some (normBinFacts [] .add (r4LoadAcc 1024 0 (.const 0)) (.eff effIdx)) := by
+    simp [NatMap.find?_insert]
+  dsimp only [symExecAirInstsAux]
+  rw [hmacc, hmr]
+  dsimp only [symExecAirInstsAux, symLookupList]
+  rw [h3]
+  rfl
+
+private theorem r4_m3_check_eq (reuseVar effIdx : Nat) (hidx : reuseVar = 2 + 2 * effIdx) (hlt : effIdx < 1024) :
+    checkStage1Mod r4SrcMod (r4OptMod reuseVar) {} =
+      symTreeEqModBypass r4SrcMod (buildAirFnMap r4SrcMod.funcs) 1 0 [] r4SrcTree (r4OptTree effIdx) := by
+  have hdSrc : checkDirectOnlyMod r4SrcMod = true := by
+    simp only [checkDirectOnlyMod, checkDirectOnlyFn, r4SrcMod, r4SrcFn, r4SrcBlk, r4BaseInsts, List.all_cons,
+      List.all_nil, List.cons_append, Bool.and_true, r4DirectOnly_loadChain]
+    rfl
+  have hdOpt : checkDirectOnlyMod (r4OptMod reuseVar) = true := by
+    simp only [checkDirectOnlyMod, checkDirectOnlyFn, r4OptMod, r4OptFn, r4OptBlk, r4BaseInsts, List.all_cons,
+      List.all_nil, List.cons_append, Bool.and_true, r4DirectOnly_loadChain]
+    rfl
+  have hoSrc : checkFnOwnership r4SrcFn = true := by
+    simp only [checkFnOwnership, checkFnOwnership.go, checkBlkOwnership, r4SrcFn, r4SrcBlk, r4BaseInsts,
+      List.cons_append]
+    rw [checkExclusiveList]
+    simp only [checkExclusiveStep, List.filter_nil]
+    rw [r4Excl_loadChain]
+    rfl
+  have hoOpt : checkFnOwnership (r4OptFn reuseVar) = true := by
+    simp only [checkFnOwnership, checkFnOwnership.go, checkBlkOwnership, r4OptFn, r4OptBlk, r4BaseInsts,
+      List.cons_append]
+    rw [checkExclusiveList]
+    simp only [checkExclusiveStep, List.filter_nil]
+    rw [r4Excl_loadChain]
+    rfl
+  have hsymSrc := r4SymExec_src
+  have hsymOpt := r4SymExec_opt reuseVar effIdx hidx hlt
+  have hneq : symTreeEq r4SrcTree (r4OptTree effIdx) = false := by
+    have hgo : forall n off t1 t2, symTreeEq (r4LoadTree n off t1) (r4LoadTree n off t2) = symTreeEq t1 t2 := by
+      intro n
+      induction n with
+      | zero => intro _ _ _; rfl
+      | succ n ih =>
+          intro off t1 t2
+          simp only [r4LoadTree, symTreeEq, symEffEq, r4SymExprEq_refl, beq_self_eq_true, Bool.and_self,
+            Bool.true_and, ih]
+    exact (hgo 1024 0 _ _).trans rfl
+  have hnorm : normFxWorkerCalls (buildFxWorkerMap []) 0 [] (r4OptTree effIdx) = some (r4OptTree effIdx) :=
+    r4NormFx_loadTree 1024 0 0 _ rfl
+  have hren : renameSymTreeCuts [] (r4OptTree effIdx) = r4OptTree effIdx :=
+    r4RenameCuts_loadTree 1024 0 _ rfl
+  have hwit : resolveFnS1WitFast (TvStrMap.ofList []) r4SrcFn (r4OptFn reuseVar) = ([], [], 32) := rfl
+  have hSrcNm : r4SrcFn.name = "ld1024" := rfl
+  have hOptNm : (r4OptFn reuseVar).name = "ld1024" := rfl
+  have hSrcPs : r4SrcFn.params = [0] := rfl
+  have hOptPs : (r4OptFn reuseVar).params = [0] := rfl
+  have hSrcBlks : r4SrcFn.blks = [r4SrcBlk] := rfl
+  have hOptBlks : (r4OptFn reuseVar).blks = [r4OptBlk reuseVar] := rfl
+  have hfast : checkModFnsRefinesFast r4SrcMod (r4OptMod reuseVar) (buildAirFnMap r4SrcMod.funcs)
+      (buildAirFnMap (r4OptMod reuseVar).funcs) (TvStrMap.ofList []) [r4SrcFn] [r4OptFn reuseVar] = false := by
+    unfold checkModFnsRefinesFast checkFnRefinesFast
+    rw [hwit, hoSrc, hoOpt, hSrcNm, hOptNm, hSrcPs, hOptPs, hSrcBlks, hOptBlks]
+    simp only [List.map_nil]
+    rw [hsymSrc, hsymOpt]
+    dsimp only
+    rw [hren, hneq]
+    rfl
+  have hwrk : checkStage1WithWorkersFast r4SrcMod (r4OptMod reuseVar) (buildAirFnMap r4SrcMod.funcs)
+      (buildAirFnMap (r4OptMod reuseVar).funcs) (TvStrMap.ofList []) [] =
+      symTreeEqModBypass r4SrcMod (buildAirFnMap r4SrcMod.funcs) 1 0 [] r4SrcTree (r4OptTree effIdx) := by
+    have hfmL : (buildAirFnMap (r4OptMod reuseVar).funcs).find? "ld1024" = some (r4OptFn reuseVar) := by
+      rw [buildAirFnMap_find?]; rfl
+    have hfmH : (buildAirFnMap r4SrcMod.funcs).find? "ld1024" = some r4SrcFn := by
+      rw [buildAirFnMap_find?]; rfl
+    have hfsH : r4SrcMod.funcs = [r4SrcFn] := rfl
+    have hfsL : (r4OptMod reuseVar).funcs = [r4OptFn reuseVar] := rfl
+    unfold checkStage1WithWorkersFast
+    have hallOpt : (r4OptMod reuseVar).funcs.all (fun fL =>
+        ((buildAirFnMap r4SrcMod.funcs).find? fL.name).isSome ||
+        ((buildFxWorkerMap []).find? fL.name).isSome) = true := by
+      rw [hfsL]
+      simp only [List.all_cons, List.all_nil, hOptNm, hfmH, Option.isSome_some, Bool.true_or, Bool.and_true]
+    dsimp only
+    rw [hallOpt]
+    have hstep1 : List.all r4SrcMod.funcs = List.all [r4SrcFn] := congrArg List.all hfsH
+    rw [hstep1]
+    simp only [List.all_cons, List.all_nil, hSrcNm, hfmL, Bool.and_true]
+    unfold checkFnRefinesWFast
+    rw [hwit, hoSrc, hoOpt, hSrcNm, hOptNm, hSrcPs, hOptPs, hSrcBlks, hOptBlks]
+    simp only [List.map_nil]
+    rw [hsymSrc, hsymOpt]
+    dsimp only
+    rw [hnorm]
+    dsimp only
+    rw [hren]
+    have hv : varsDistinct [0] = true := rfl
+    have hp : pairsBijective [] = true := rfl
+    have hfn : fnNamesDistinct [] = true := rfl
+    rw [hv, hp, hfn]
+    simp only [beq_self_eq_true, List.length_cons, List.length_nil, Nat.zero_add,
+      Bool.and_true, Bool.true_and, List.all_nil]
+  unfold checkStage1Mod
+  rw [hdSrc, hdOpt]
+  have hfnH : fnNamesDistinct (r4SrcMod.funcs.map (fun f => f.name)) = true := rfl
+  have hfnL : fnNamesDistinct ((r4OptMod reuseVar).funcs.map (fun f => f.name)) = true := rfl
+  rw [hfnH, hfnL]
+  have hfsH : r4SrcMod.funcs = [r4SrcFn] := rfl
+  have hfsL : (r4OptMod reuseVar).funcs = [r4OptFn reuseVar] := rfl
+  have hEmpty : ({} : Stage1Witness).fxWorkers.isEmpty = true := rfl
+  have hWitMap : TvStrMap.ofList (({} : Stage1Witness).fnWits.reverse.map (fun w => (w.fnName, w))) =
+      TvStrMap.ofList [] := rfl
+  dsimp only
+  rw [hWitMap, hEmpty]
+  simp only [Bool.true_and, ite_true]
+  have hfast' : checkModFnsRefinesFast r4SrcMod (r4OptMod reuseVar) (buildAirFnMap r4SrcMod.funcs)
+      (buildAirFnMap (r4OptMod reuseVar).funcs) (TvStrMap.ofList []) r4SrcMod.funcs (r4OptMod reuseVar).funcs =
+      false := by
+    rw [hfsH, hfsL]; exact hfast
+  rw [hfast', hwrk]
+  simp only [Bool.false_or]
+
 /-- Round 4 MEDIUM-3 (`O(N log N)` `NatTrie` + deferred `substH`, zero `shiftDropTree`):
     1,024 distinct loads followed by 1 redundant repeat of load #0 in `tH` (eliminated in `tL`),
-    plus wrong-replacement negative mutant rejected! -/
+    plus wrong-replacement negative mutant rejected.
+    Proof structure: `r4_m3_check_eq` reduces `checkStage1Mod` to one `symTreeEqModBypass` call on the
+    closed trees `r4SrcTree` / `r4OptTree`, using induction over the load chain for symbolic execution
+    (`r4SymExec_src`, `r4SymExec_opt`) and the direct-only, ownership, worker-call and cut-renaming passes.
+    `decide +kernel` then evaluates that call, including its `NatTrie` load map, over all 1,024 loads
+    (`r4_m3_bypass_pos`, `r4_m3_bypass_neg`). -/
 theorem r4_m3_redundant_load_1024_scaling :
     let baseInsts := { dst := 1, op := .const64 0 } :: mkDistinctLoadChain 1024 0 2 1
     let lastAcc : VarId := 2049
@@ -1149,7 +1495,27 @@ theorem r4_m3_redundant_load_1024_scaling :
         insts := baseInsts ++ [{ dst := 2051, op := .bin .add lastAcc reuseVar }],
         term := .ret [2051] }] }] }
     checkStage1Mod srcM (mkOpt 2) {} = true ∧
-    checkStage1Mod srcM (mkOpt 4) {} = false := by decide
+    checkStage1Mod srcM (mkOpt 4) {} = false := by
+  dsimp only
+  have h1 : ({ funcs := [{ name := "ld1024", params := [0], blks := [
+      { blkId := 0, params := [0],
+        insts := ({ dst := 1, op := .const64 0 } :: mkDistinctLoadChain 1024 0 2 1) ++
+          [{ dst := 2050, op := .load 0 0 8 }, { dst := 2051, op := .bin .add 2049 2050 }],
+        term := .ret [2051] }] }] } : AirMod) = r4SrcMod := rfl
+  have h2 : ({ funcs := [{ name := "ld1024", params := [0], blks := [
+      { blkId := 0, params := [0],
+        insts := ({ dst := 1, op := .const64 0 } :: mkDistinctLoadChain 1024 0 2 1) ++
+          [{ dst := 2051, op := .bin .add 2049 2 }],
+        term := .ret [2051] }] }] } : AirMod) = r4OptMod 2 := rfl
+  have h3 : ({ funcs := [{ name := "ld1024", params := [0], blks := [
+      { blkId := 0, params := [0],
+        insts := ({ dst := 1, op := .const64 0 } :: mkDistinctLoadChain 1024 0 2 1) ++
+          [{ dst := 2051, op := .bin .add 2049 4 }],
+        term := .ret [2051] }] }] } : AirMod) = r4OptMod 4 := rfl
+  rw [h1, h2, h3]
+  exact And.intro
+    ((r4_m3_check_eq 2 0 rfl (by omega)).trans r4_m3_bypass_pos)
+    ((r4_m3_check_eq 4 1 rfl (by omega)).trans r4_m3_bypass_neg)
 private def mkBranchChainH : Nat → Nat → Int64 → Int64 → Int64 → SymTree
   | 0, _, _, _, defVal => .ret [.const defVal]
   | n + 1, i, k0, k1, defVal =>
@@ -1161,6 +1527,22 @@ private def mkSelectChainL : Nat → Nat → Int64 → SymExpr
       .select (.bin .eq (.slot 0) (.const (Int64.ofNat i))) (.const (Int64.ofNat i)) (mkSelectChainL n (i + 1) defVal)
 private def mkBranchSelectChain (n : Nat) (k0 k1 badLeaf : Int64) : SymTree × SymTree :=
   (mkBranchChainH n 0 k0 k1 (Int64.ofNat (n + 1)), .ret [mkSelectChainL n 0 badLeaf])
+
+private def r5MkClzMod (sym : String) : AirMod :=
+  { funcs := [{ name := "clz12", params := [0], blks := [
+    { blkId := 0, params := [0], insts := { dst := 1, op := .const64 0 } :: mkTvecLenChain 12 2 1 sym,
+      term := .ret [25] }] }] }
+
+private theorem r5_m1_clz12_pos :
+    checkStage1Mod (r5MkClzMod "rt_b_i64_clz") (r5MkClzMod "rt_b_i64_clz") {} = true := by decide
+
+private theorem r5_m1_clz12_neg :
+    checkStage1Mod (r5MkClzMod "rt_b_i64_clz") (r5MkClzMod "rt_b_len") {} = false :=
+  stage1_reject_of_witness (r5MkClzMod "rt_b_i64_clz") (r5MkClzMod "rt_b_len") "clz12" [0]
+    (.ret [6144] []) (.ret [-306244830348511070] []) (by decide) 1 1
+    (by simp [evalAirFn, r5MkClzMod, mkTvecLenChain, findFn?, envBindList, evalAirInsts, envSet, evalVars]; decide)
+    (by simp [evalAirFn, r5MkClzMod, mkTvecLenChain, findFn?, envBindList, evalAirInsts, envSet, evalVars]; decide)
+    (by decide) {}
 
 /-- Round 5 MEDIUM-1 (`O(n)` `rt_b_i64_clz` via single-continuation `SymEff.i64Clz`):
     - 12 chained unknown-tag `rt_b_i64_clz` calls (`2^12 = 4,096` leaves before -> 12 linear `.i64Clz` nodes now)
@@ -1187,7 +1569,26 @@ theorem r5_m1_i64Clz_linear_scaling :
     checkStage1Mod (mkClzMod "rt_b_i64_clz") (mkClzMod "rt_b_i64_clz") {} = true ∧
     checkStage1Mod (mkClzMod "rt_b_i64_clz") (mkClzMod "rt_b_len") {} = false ∧
     checkStage1Mod outerSrc (mkOuterOpt 3) {} = true ∧
-    checkStage1Mod outerSrc (mkOuterOpt 2) {} = false := by decide
+    checkStage1Mod outerSrc (mkOuterOpt 2) {} = false := by
+  dsimp only
+  have hc1 : ({ funcs := [{ name := "clz12", params := [0], blks := [
+      { blkId := 0, params := [0], insts := { dst := 1, op := .const64 0 } :: mkTvecLenChain 12 2 1 "rt_b_i64_clz",
+        term := .ret [25] }] }] } : AirMod) = r5MkClzMod "rt_b_i64_clz" := rfl
+  have hc2 : ({ funcs := [{ name := "clz12", params := [0], blks := [
+      { blkId := 0, params := [0], insts := { dst := 1, op := .const64 0 } :: mkTvecLenChain 12 2 1 "rt_b_len",
+        term := .ret [25] }] }] } : AirMod) = r5MkClzMod "rt_b_len" := rfl
+  rw [hc1, hc2]
+  exact And.intro r5_m1_clz12_pos (And.intro r5_m1_clz12_neg (by decide))
+
+private theorem r5_m2_pos_1024 :
+    symTreeEqModBypass { funcs := [] } (buildAirFnMap []) 1 0 []
+      (mkBranchChainH 1024 0 0 1 (Int64.ofNat (1024 + 1))) (.ret [mkSelectChainL 1024 0 1025]) = true := by
+  decide +kernel
+
+private theorem r5_m2_bad_1024 :
+    symTreeEqModBypass { funcs := [] } (buildAirFnMap []) 1 0 []
+      (mkBranchChainH 1024 0 0 1 (Int64.ofNat (1024 + 1))) (.ret [mkSelectChainL 1024 0 1026]) = false := by
+  decide +kernel
 
 /-- Round 5 MEDIUM-2 (`O(n)` branch-vs-nested-select chain via `peelSelectTop` + one-time `leafDef` caching):
     - 1,024-branch `cond` tree vs 1,024-deep nested `.select` leaf passes in linear time.
@@ -1210,7 +1611,9 @@ theorem r5_m2_branch_vs_select_1024_scaling : let (hPos, lPos) := mkBranchSelect
     symTreeEqModBypass emptyMod emptyFns 1 0 [] hPos lBadLeaf = false ∧
     symTreeEqModBypass emptyMod emptyFns 1 0 [] hSwap lNorm128 = false ∧
     symTreeEqModBypass emptyMod emptyFns 1 0 [] hReord (lReord 30) = true ∧
-    symTreeEqModBypass emptyMod emptyFns 1 0 [] hReord (lReord 31) = false := by decide
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hReord (lReord 31) = false := by
+  dsimp only [mkBranchSelectChain]
+  exact And.intro r5_m2_pos_1024 (And.intro r5_m2_bad_1024 (by decide +kernel))
 
 /-- Build a 256-branch reordered tree where an unmatched outer `.select cu L R` wraps two `n`-branch
     `.select` chains (`L` and `R`) while `tH` tests `c_0..c_{n-1}` first and `cu` at every leaf. -/
@@ -1282,7 +1685,7 @@ theorem r6_m1_reordered_branch_vs_select_256_scaling : let (hOut, lOutPos) := mk
     symTreeEqModBypass emptyMod emptyFns 2 0 [] hOut lOutBad = false ∧
     symTreeEqModBypass emptyMod emptyFns 1 0 [] hRev lRevPos = true ∧
     symTreeEqModBypass emptyMod emptyFns 1 0 [] hRev lRevBadLeaf = false ∧
-    symTreeEqModBypass emptyMod emptyFns 1 0 [] hRev lRevFlip = false := by decide
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hRev lRevFlip = false := by decide +kernel
 
 /-- Round 7 MEDIUM-1: shared outer prefix condition(s) above a 128-branch completely reversed conjunction chain
     peel in O(1) and trigger one-shot O(n log n) `checkFlatCondChain` at first divergence (same or distinct outer default,
@@ -1294,7 +1697,7 @@ theorem r7_m1_shared_prefix_reversed_chain_128_scaling : let (hPos, lPos) := mkS
     let emptyFns := buildAirFnMap []
     symTreeEqModBypass emptyMod emptyFns 2 0 [] hPos lPos = true ∧
     symTreeEqModBypass emptyMod emptyFns 2 0 [] hPos lBad = false ∧
-    symTreeEqModBypass emptyMod emptyFns 2 0 [] hDiff lDiff = true := by decide
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hDiff lDiff = true := by decide +kernel
 
 /-- Round 7 MEDIUM-2: `.un .zext32`-wrapped `.select` arms under an unmatched outer `.select cu`
     peel in strict O(n) via `isSmallExpr 4`-guarded `normSelectPeel` (same-arm, distinct-final-leaf, and corrupted-leaf mutant). -/
@@ -1305,9 +1708,7 @@ theorem r7_m2_zext_wrapped_outer_select_128_scaling : let (hSame, lSamePos) := m
     let emptyFns := buildAirFnMap []
     symTreeEqModBypass emptyMod emptyFns 2 0 [] hSame lSamePos = true ∧
     symTreeEqModBypass emptyMod emptyFns 2 0 [] hSame lSameBad = false ∧
-    symTreeEqModBypass emptyMod emptyFns 2 0 [] hDiff lDiffPos = true := by decide
-
-end
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hDiff lDiffPos = true := by decide +kernel
 
 -- ELF64 object-policy checks use actual ET_REL bytes, not manufactured decoded records.
 private def elfTestLE (width word : Nat) : List UInt8 :=
@@ -1376,7 +1777,7 @@ theorem elf_hidden_visibility_profile_gate :
     checkElfTest bytes { elfTestSpec 2 with profile := .freestandingLeaf } = false ∧
     checkElfTest bytes { elfTestSpec 2 with profile := .freestandingLeaf, allowHiddenVisibility := true } = true ∧
     checkElfTest bytes { elfTestSpec 0 with profile := .freestandingLeaf, allowHiddenVisibility := true } = false := by
-  decide
+  decide +kernel
 
 /-- The leaf opt-in covers defined globals, not uncommitted local symbols. -/
 theorem elf_hidden_local_symbol_rejected :
@@ -1384,7 +1785,7 @@ theorem elf_hidden_local_symbol_rejected :
     let hiddenBytes := elfTestBytes 2 false false 0 false true
     (decodeElf64RelObj (ByteTree.ofByteList defaultBytes) defaultBytes.length true).isSome = true ∧
     (decodeElf64RelObj (ByteTree.ofByteList hiddenBytes) hiddenBytes.length true).isSome = false := by
-  decide
+  decide +kernel
 
 /-- STV_INTERNAL, STV_PROTECTED and reserved bits fail even with the visibility opt-in. -/
 theorem elf_internal_and_protected_visibility_rejected :
@@ -1394,7 +1795,7 @@ theorem elf_internal_and_protected_visibility_rejected :
       { elfTestSpec 3 with profile := .freestandingLeaf, allowHiddenVisibility := true } = false ∧
     checkElfTest (elfTestBytes 6 false false)
       { elfTestSpec 6 with profile := .freestandingLeaf, allowHiddenVisibility := true } = false := by
-  decide
+  decide +kernel
 
 /-- The same exact symbol commitment is accepted by libRt and rejected for a freestanding leaf. -/
 theorem elf_freestanding_undefined_external_rejected :
@@ -1402,7 +1803,7 @@ theorem elf_freestanding_undefined_external_rejected :
     let spec := elfTestSpec 0 true false
     checkElfTest bytes spec = true ∧
     checkElfTest bytes { spec with profile := .freestandingLeaf } = false := by
-  decide
+  decide +kernel
 
 /-- A freestanding leaf rejects even a zero-byte .data section. -/
 theorem elf_freestanding_data_section_rejected :
@@ -1410,14 +1811,14 @@ theorem elf_freestanding_data_section_rejected :
     let spec := elfTestSpec 0 false true
     checkElfTest bytes spec = true ∧
     checkElfTest bytes { spec with profile := .freestandingLeaf } = false := by
-  decide
+  decide +kernel
 
 /-- The stack note flag is checked against actual bytes. -/
 theorem elf_freestanding_executable_stack_rejected :
     let spec := { elfTestSpec with profile := .freestandingLeaf }
     checkElfTest (elfTestBytes 0 false false) spec = true ∧
     checkElfTest (elfTestBytes 0 false false 4) spec = false := by
-  decide
+  decide +kernel
 
 /-- A nonempty .rela.text is permitted only when the leaf profile explicitly opts in. -/
 theorem elf_freestanding_text_relocations_profile_gate :
@@ -1428,7 +1829,7 @@ theorem elf_freestanding_text_relocations_profile_gate :
     let base := { elfTestSpec with profile := .freestandingLeaf, expectedTextBT := .leaf 0xc3 8 }
     let spec := { base with expectedTextLen := 8, textRelocs := [rela] }
     checkElfTest bytes spec = false ∧ checkElfTest bytes { spec with allowTextRelocs := true } = true := by
-  decide
+  decide +kernel
 
 private def elfTestSig : ExportAbiSig :=
   { cSym := "leaf", params := List.replicate 9 .i64, retTy := .i64,
@@ -1480,7 +1881,7 @@ theorem elf_local_undef_symbol_rejected :
     (decodeElf64RelObj (ByteTree.ofByteList localU) localU.length false).isSome = false ∧
     checkElfTest localU elfTestSpec = false ∧
     checkElfTest localU { elfTestSpec with profile := .freestandingLeaf } = false := by
-  decide
+  decide +kernel
 
 /-- Cross-module `checkElf64ObjBind` enforces exact `ExportAbiSig` parameter arity against AIR-H and MIR. -/
 theorem elf_export_abi_arity_mismatch_rejected :
@@ -1490,7 +1891,7 @@ theorem elf_export_abi_arity_mismatch_rejected :
         stackWords := 0, onErr := .signed 0, isFreestanding := false }
     checkElfTest bytes { elfTestSpec with exportSigs := [sigOk] } = true ∧
     checkElfTest bytes { elfTestSpec with exportSigs := [elfTestSig] } = false := by
-  decide
+  decide +kernel
 
 /-- Guarded `sync_memlim` prefixes must bind the guard global to the exact pages-cache global updated by `syncF`. -/
 theorem wasm_sync_memlim_unrelated_guard_rejected :
