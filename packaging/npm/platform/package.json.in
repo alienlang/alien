@@ -1,0 +1,11 @@
+{
+  "name": "@alienlang/@OS@-@CPU@",
+  "version": "@VERSION@",
+  "description": "Native Alien toolchain for @OS@-@CPU@",
+  "license": "(MIT OR Apache-2.0)",
+  "repository": { "type": "git", "url": "git+https://github.com/alienlang/alien.git" },
+  "publishConfig": { "access": "public" },
+  "os": ["@OS@"],
+  "cpu": ["@CPU@"],
+  "files": ["bin", "lib", "VERSION", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
+}

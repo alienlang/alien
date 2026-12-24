@@ -1,0 +1,29 @@
+class Alien < Formula
+  desc "Alien compiler, script runner and formatter"
+  homepage "https://github.com/alienlang/alien"
+  version "@VERSION@"
+  license any_of: ["MIT", "Apache-2.0"]
+
+  if OS.mac? && Hardware::CPU.arch == :arm64
+    url "https://github.com/alienlang/alien/releases/download/v@VERSION@/alien-darwin-arm64.tar.gz"
+    sha256 "@darwin-arm64@"
+  elsif OS.linux? && Hardware::CPU.arch == :x86_64
+    url "https://github.com/alienlang/alien/releases/download/v@VERSION@/alien-linux-x86_64.tar.gz"
+    sha256 "@linux-x64@"
+  elsif OS.linux? && Hardware::CPU.arch == :arm64
+    url "https://github.com/alienlang/alien/releases/download/v@VERSION@/alien-linux-aarch64.tar.gz"
+    sha256 "@linux-arm64@"
+  else
+    odie "Alien requires Apple Silicon macOS or x86_64/ARM64 Linux"
+  end
+
+  def install
+    # Homebrew already removed the archive's single alien/ directory.
+    libexec.install "bin", "lib", "VERSION", "README.md", "LICENSE-APACHE", "LICENSE-MIT"
+    bin.install_symlink Dir[libexec/"bin/*"]
+  end
+
+  test do
+    assert_equal "alien v#{version}", shell_output("#{bin}/alien --version").strip
+  end
+end

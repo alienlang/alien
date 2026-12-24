@@ -1290,13 +1290,12 @@
     (t (xac-probe-regular (cdr paths)))))
 
 ;; Locate bench/verify/alien_opt_rules.lean relative to the running binary for --verify --opt certification.
-(def xac-resolve-opt-rules-lean ((self-dir str)) -> any (!fs-ro !exec !try)
-  (let ((d (xac-real-self-dir self-dir)))
-    (if (xac-abs-path-p d)
-      (xac-probe-regular
-        (list (xac-path-join d "../bench/verify/alien_opt_rules.lean")
-              (xac-path-join d "bench/verify/alien_opt_rules.lean")))
-      nil)))
+(def xac-resolve-opt-rules-lean ((self-dir str)) -> any (!fs-ro !try)
+  (if (xac-abs-path-p self-dir)
+    (xac-probe-regular
+      (list (xac-path-join self-dir "../bench/verify/alien_opt_rules.lean")
+            (xac-path-join self-dir "bench/verify/alien_opt_rules.lean")))
+    nil))
 
 ;; Check whether a list of strings contains an exact match for needle.
 (def xac-str-list-contains-p ((xs xac-StrList) (needle str)) -> bool
