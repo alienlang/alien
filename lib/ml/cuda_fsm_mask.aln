@@ -18,6 +18,7 @@
 
   ;; Emits common 2D batch-row setup prologue shared by all 3 logit-mask kernels.
   ;; Outputs: %rd_row (row base byte ptr), %rd_msk (row bitmask ptr), %r_v (vocab), %r_base (base_idx).
+  ;; @opt-hot
   (def- mask-prologue ((name str) (elem-shift i64) (vec-shift i64) (done-lbl str)) -> (list str)
     (list (cat ".visible .entry " name "(")
           "  .param .u64 p_logits,\n  .param .u64 p_bitmasks,\n  .param .s32 p_batch,\n  .param .s32 p_vocab,\n  .param .s32 p_mw\n) .reqntid 256, 1, 1 {\n  .reg .pred %p0, %p1;\n  .reg .s32 %r_b, %r_bs, %r_v, %r_mw, %r_tx, %r_bx, %r_nx, %r_tid, %r_base, %r_end, %r_j, %r_idx;\n  .reg .u32 %u_bit0, %u_bits, %u_t, %u_lo, %u_hi, %r0, %r1, %r2, %r3;\n  .reg .u64 %rd_l, %rd_m, %rd_off, %rd_row, %rd_msk, %rd_p, %rd_w, %rd_mw, %rd_a;\n  ld.param.u64 %rd_l, [p_logits];\n  ld.param.u64 %rd_m, [p_bitmasks];"
@@ -61,6 +62,7 @@
             (pu/ins (cat "or.b32 " reg ", %u_lo, %u_hi")))))
 
   ;; Emits scalar/misaligned tail loop for vec-w elements with exact per-element bounds check.
+  ;; @opt-hot
   (def- emit-scalar-tail ((vec-w i64) (elem-shift i64) (st-op str) (ninf-lit str) (pfx str) (done-lbl str)) -> (list str)
     (let ((l-lp (cat pfx "_TL"))
           (l-nx (cat pfx "_TN")))
@@ -94,6 +96,7 @@
             (emit-scalar-tail 4 2 "st.global.u32" "0xFF800000" "F32" "F32_DN"))))
 
   ;; Emits alien_fsm_apply_mask_{fp16,bf16}_kernel (8 16-bit logits/thread, 128-bit v4.u32).
+  ;; @opt-hot
   (def- emit-16b-kernel ((is-bf16 bool)) -> (list str)
     (let ((name (if is-bf16 "alien_fsm_apply_mask_bf16_kernel" "alien_fsm_apply_mask_fp16_kernel"))
           (pfx (if is-bf16 "B16" "F16"))

@@ -95,6 +95,7 @@
     (if (infer-cfg-ok-p nr nf ntrees depth nt) t (error (cat who ": invalid MtGbdt infer dims"))))
   (def- ptx-hdr ((arch str)) -> str (u/ptx-hdr-ver arch "7.5" "8.0"))
   ;; O(N) linear PTX instruction block formatter via !strbuf (replaces quadratic concat).
+  ;; @opt-hot
   (def- map-ins ((xs (list str))) -> str (if (null xs) "" (cat (string-join (u/map-ins xs) "\n") "\n")))
 
   ;; O(N) linear string list joiner.
@@ -121,6 +122,7 @@
       "and.pred %p2, %p2, %p3" "or.pred %p1, %p1, %p2"))
 
   ;; Emits overflow-safe 64-bit histogram size check: fb=nf*nb, lfb=nl*fb, htot=nt*lfb <= 2^31-1, len1/len2 >= 2*htot.
+  ;; @opt-hot
   (def- ptx-guard-htot ((r-nf str) (r-nb str) (r-nl str) (r-nt str)
                         (r-fb str) (r-lfb str) (rd-tmp str) (rd-l1 str) (rd-l2 str)) -> (list str)
     (list
@@ -137,6 +139,7 @@
       (cat "setp.lt.u64 %p2, " rd-l2 ", " rd-tmp) "or.pred %p1, %p1, %p2"))
 
   ;; Branchless exact Newton term: (den-h + l2 > 0) ? (num-g^2 / (den-h + l2)) : 0.0 (avoids 0/0 NaN).
+  ;; @opt-hot
   (def- ptx-safe-div-sq ((num-g str) (den-h str) (l2 str) (out-s str) (tmp-d str)) -> (list str)
     (list
       (cat "add.f64 " tmp-d ", " den-h ", " l2)
@@ -413,6 +416,8 @@
       (make-mtgbdtkspec (go/gbdt-pick-feat-name) (go/gbdt-pick-feat-ptx-for arch) 1)))
   (def mtgbdt-all-kernels () -> (list MtGbdtKSpec) (mtgbdt-all-kernels-for "sm_80"))
 
+  ;; Emits histogram, split search and leaf advance for each remaining depth level.
+  ;; @opt-hot
   (def- emit-mt-levels ((p0 mr/Mpe) (c MtGbdtCfg) (lvl i64) (refs (map str str)) (kids (map str i64))
                         (r-gq i64) (r-hq i64) (r-lid i64) (r-hg i64) (r-hh i64)
                         (r-bg i64) (r-bb i64) (r-tf i64) (r-tb i64)) -> mr/Mpe

@@ -64,9 +64,7 @@
           fp8-dequant-plan-compile-for! fp8-dequant-plan-compile!
           fp8-plan-run! fp8-plan-free!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configs, Validation, Geometry, and Naming
-  ;; ---------------------------------------------------------------------------
 
   ;; FP8 quantization/dequantization config: src-dt ('bf16/'f16/'f32), fp8-dt ('e4m3/'e5m2),
   ;; matrix shape [m, k] (pass m=1, k=N for 1D tensors), and amax floor eps > 0 (default 1e-12).
@@ -169,10 +167,10 @@
   (def fp8-quant-dual-name ((sdt sym) (fdt sym)) -> str (cat "fp8_quant_dual_" (_cu/dt-tag sdt) "_" (fmt-tag fdt)))
   (def fp8-dequant-name ((fdt sym) (sdt sym)) -> str (cat "fp8_dequant_" (fmt-tag fdt) "_" (_cu/dt-tag sdt)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-Level PTX Helpers & Exact FP8 Converters (sm_90 HW + sm_80 IEEE RNE)
-  ;; ---------------------------------------------------------------------------
 
+  ;; Joins PTX lines with newlines, keeping the original allocation order for small heaps.
+  ;; @opt-hot
   (def- join-nl ((xs (list str))) -> str
     (cond
       ((null xs) "")
@@ -182,11 +180,15 @@
   (def- ptx-hdr ((arch str)) -> (list str)
     (list ".version 8.0" (cat ".target " arch) ".address_size 64" ""))
 
+  ;; Declares trailing scalar parameters, omitting the final comma.
+  ;; @opt-hot
   (def- scalar-params ((ps (list (pair str str)))) -> (list str)
     (if (null ps) nil
       (let ((ty (car (car ps))) (nm (cdr (car ps))) (sep (if (null (cdr ps)) "" ",")))
         (cons (cat "  .param ." ty " p_" nm sep) (scalar-params (cdr ps))))))
 
+  ;; Loads pointer and length parameter pairs starting at idx.
+  ;; @opt-hot
   (def- ld-ptrs ((names (list str)) (idx i64)) -> (list str)
     (if (null names) nil
       (let ((n (car names)))
@@ -346,6 +348,7 @@
               (f32x4-to-fp8x4 arch fdt "%r60" "%f14" "%f15" "%f16" "%f17"))))
 
   ;; Emits .visible .entry signature, SMEM/reg declarations, and ld-ptrs for an FP8 kernel.
+  ;; @opt-hot
   (def- fp8-entry-head ((kname str) (pnames (list str)) (sparams (list (pair str str)))
                         (smem-opt (? str)) (v-cnt i64) (r-cnt i64)) -> (list str)
     (append
@@ -357,9 +360,7 @@
               (list (cat "  .reg .pred %p<18>;\n  .reg .b16 %h<4>;\n  .reg .b32 %v<" (str v-cnt) ">;\n  .reg .u32 %r<" (str r-cnt) ">;\n  .reg .u64 %rd<40>;\n  .reg .f32 %f<42>;")))
       (ld-ptrs pnames 0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 1 & 2: Deterministic 0-Atomic 2-Stage Per-Tensor Amax -> Scale
-  ;; ---------------------------------------------------------------------------
 
   (def- amax-s1-entry ((sdt sym)) -> (list str)
     (let* ((vw (if (eq sdt 'f32) 4 8)) (vsh (if (eq sdt 'f32) 2 3))
@@ -422,9 +423,7 @@
   ;; Default sm_80 PTX for stage-2 amax scale computation.
   (def fp8-amax-scale-s2-ptx () -> str (fp8-amax-scale-s2-ptx-for "sm_80"))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 3: 128-bit Vectorized Per-Tensor FP8 Quantization (reads device scale[0])
-  ;; ---------------------------------------------------------------------------
 
   (def- quant-tensor-entry ((arch str) (sdt sym) (fdt sym)) -> (list str)
     (let* ((vw (if (eq sdt 'f32) 4 8)) (vsh (if (eq sdt 'f32) 2 3))
@@ -462,10 +461,8 @@
   ;; Default sm_80 PTX for per-tensor FP8 quantization.
   (def fp8-quant-tensor-ptx ((sdt sym) (fdt sym)) -> str (fp8-quant-tensor-ptx-for "sm_80" sdt fdt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 4: Fused Single-CTA-Per-Row Dynamic Rowwise FP8 Quantization
   ;;   1 CTA = 1 row m in [0, M); computes row amax -> inv_scale[m] + q_out[m, 0..K)
-  ;; ---------------------------------------------------------------------------
 
   (def- quant-rowwise-entry ((arch str) (sdt sym) (fdt sym)) -> (list str)
     (let* ((vw (if (eq sdt 'f32) 4 8)) (vsh (if (eq sdt 'f32) 2 3))
@@ -514,12 +511,10 @@
   ;; Default sm_80 PTX for fused per-row dynamic FP8 quantization.
   (def fp8-quant-rowwise-ptx ((sdt sym) (fdt sym)) -> str (fp8-quant-rowwise-ptx-for "sm_80" sdt fdt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 5 & 6: Fused 128-bit FP8 Quantization + 0-Bank-Conflict SMEM Transpose
   ;;   64x64 tile, 256 threads, 4352 B padded SMEM (sm[64][68], stride 68 B = 0 bank conflicts).
   ;;   dual-p = nil: writes q_t[K, M] (u8)
   ;;   dual-p = t:   writes BOTH q_row[M, K] (u8) AND q_t[K, M] (u8) in ONE read of X!
-  ;; ---------------------------------------------------------------------------
 
   ;; Fast interior/aligned read-quant-stage pass for 64x64 tile (bf16/f16: 2 passes; f32: 4 passes).
   (def- tr-read-pass ((arch str) (sdt sym) (fdt sym) (dual-p bool) (ip i64)) -> (list str)
@@ -621,9 +616,7 @@
   ;; Default sm_80 PTX for single-read dual FP8 quant + transpose.
   (def fp8-quant-dual-ptx ((sdt sym) (fdt sym)) -> str (fp8-quant-dual-ptx-for "sm_80" sdt fdt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 7: Fused FP8 Dequantization (per-tensor mode=0 or per-row mode=1)
-  ;; ---------------------------------------------------------------------------
 
   (def- dequant-entry ((arch str) (fdt sym) (sdt sym)) -> (list str)
     (let* ((vw (if (eq sdt 'f32) 4 8)) (vsh (if (eq sdt 'f32) 2 3))
@@ -679,9 +672,7 @@
   ;; Default sm_80 PTX for FP8 dequantization.
   (def fp8-dequant-ptx ((fdt sym) (sdt sym)) -> str (fp8-dequant-ptx-for "sm_80" fdt sdt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Full 34-Kernel Catalog & CUDA-Graph PLAN_CREATE Builders / Lifecycles
-  ;; ---------------------------------------------------------------------------
 
   (def- pair-kernels ((arch str) (sdt sym) (fdt sym)) -> (list Fp8KSpec)
     (list (make-fp8kspec (fp8-quant-tensor-name sdt fdt) (fp8-quant-tensor-ptx-for arch sdt fdt) 256)
@@ -837,6 +828,7 @@
       (make-fp8plan (reverse (mr/mpe-rev p2)) (list out-reg) (list "out") (put (map) "out" out-reg))))
 
   ;; Effect-polymorphic kernel loader & plan compile/run/free lifecycles (sm_80 & sm_90).
+  ;; @opt-hot
   (def- (load-ks! !e) ((load-k (fn (str str i64) (pair sym any) !e))
                        (ks (list Fp8KSpec)) (acc (map str i64))) -> (pair sym any) !e
     (if (null ks) (cons 'ok acc)

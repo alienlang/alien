@@ -1,0 +1,589 @@
+;;; CPU-only exact PTX, plan, validator, error and optimizer checks for batch 20. No device or daemon.
+(import sh :as sh)
+(import sjson :as j)
+(import ml.cuda_fp8_quant_fused :as fp)
+(import ml.cuda_gbdt_hist_leafwise :as lw)
+(import ml.cuda_gbdt_multitask :as mt)
+(import ml.cuda_gbdt_oblivious :as ob)
+(import ml.cuda_hstu_prefix_cache :as hp)
+(import ml.cuda_jagged_plan :as jp)
+(import ml.cuda_mmoe_tower_fused :as mm)
+(import ml.cuda_fsm_mask :as fm)
+
+;; FNV-1a style hash over bytes, kept in fixnum range by masking.
+(def- hgo ((s str) (i i64) (n i64) (a i64)) -> i64
+  (if (fx>= i n) a (hgo s (fx+ i 1) n (fxand (fx* (fxxor a (byte s i)) 1099511628211) 4503599627370495))))
+;; Hash and length of a string.
+(def- hs ((s str)) -> (list i64) (list (len s) (hgo s 0 (len s) 1469598103934665)))
+;; Hash every string.
+(def- hss ((xs (list str)) (a (list any))) -> (list any) (if (null xs) (reverse a) (hss (cdr xs) (cons (hs (car xs)) a))))
+;; Capture a result or its exact error.
+(def- tr ((label str) (f (fn () any !try))) -> any !try (list label (xa-try f)))
+;; Handle refs p:0.. for keys in order.
+(def- refs ((ks (list str)) (i i64) (a (map str str))) -> (map str str)
+  (if (null ks) a (refs (cdr ks) (fx+ i 1) (put a (car ks) (cat "p:" (str i))))))
+;; Kernel ids 1.. for names in order.
+(def- kids ((ks (list str)) (i i64) (a (map str i64))) -> (map str i64)
+  (if (null ks) a (kids (cdr ks) (fx+ i 1) (put a (car ks) i))))
+;; Fill an i64 vector from a list.
+(def- fillv ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
+  (if (null xs) v (fillv (cdr xs) (put v i (car xs)) (fx+ i 1))))
+;; i64 vector from a list.
+(def- i64v ((xs (list i64))) -> i64-vec (fillv xs (i64-vec-make (length xs) 0) 0))
+;; Dotted list, untyped on purpose.
+(def- dotted () -> any (cons 3 7))
+
+;; FP8 configurations.
+(def- fpc ((s sym) (f sym) (m i64) (k i64)) -> fp/Fp8QuantCfg (fp/make-fp8quantcfg s f m k 1e-12))
+;; FP8 kernel ids for one configuration.
+(def- fpkids ((s sym) (f sym)) -> (map str i64)
+  (kids (list (fp/fp8-amax-s1-name s) (fp/fp8-amax-scale-s2-name) (fp/fp8-quant-tensor-name s f)
+              (fp/fp8-quant-rowwise-name s f) (fp/fp8-quant-transpose-name s f) (fp/fp8-quant-dual-name s f)
+              (fp/fp8-dequant-name f s)) 1 (map)))
+;; FP8 plan as plain data.
+(def- fpplan ((p fp/Fp8Plan)) -> any
+  (list (fp/fp8plan-lines p) (fp/fp8plan-out-regs p) (fp/fp8plan-out-names p)
+        (get (fp/fp8plan-regs p) "q") (get (fp/fp8plan-regs p) "q_t") (get (fp/fp8plan-regs p) "out")))
+;; FP8 catalog summary.
+(def- fpks ((ks (list fp/Fp8KSpec)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a)
+    (fpks (cdr ks) (cons (list (fp/fp8kspec-name (car ks)) (fp/fp8kspec-threads (car ks)) (hs (fp/fp8kspec-ptx (car ks)))) a))))
+;; All FP8 plans for one configuration.
+(def- fpall ((c fp/Fp8QuantCfg)) -> any
+  (let ((r (refs (list "x" "q" "inv_scale") 0 (map)))
+        (k (fpkids (fp/fp8quantcfg-src-dt c) (fp/fp8quantcfg-fp8-dt c))))
+    (list (fpplan (fp/fp8-quant-tensor-plan-build c r k)) (fpplan (fp/fp8-quant-rowwise-plan-build c r k))
+          (fpplan (fp/fp8-quant-transpose-plan-build c r k)) (fpplan (fp/fp8-quant-dual-plan-build c r k))
+          (fpplan (fp/fp8-dequant-plan-build c 0 r k)) (fpplan (fp/fp8-dequant-plan-build c 1 r k))
+          (fpks (fp/fp8-quant-tensor-kernels-for "sm_80" c) nil) (fpks (fp/fp8-quant-rowwise-kernels-for "sm_90" c) nil)
+          (fpks (fp/fp8-quant-transpose-kernels-for "sm_80" c) nil) (fpks (fp/fp8-quant-dual-kernels-for "sm_90" c) nil)
+          (fpks (fp/fp8-dequant-kernels-for "sm_80" c) nil))))
+
+;; Oblivious kernel names shared by the GBDT plans.
+(def- obnames () -> (list str)
+  (list (ob/gbdt-quantize-name) (ob/gbdt-grad-hess-name 'bce) (ob/gbdt-grad-hess-name 'mse) (ob/gbdt-zero-u64-name)
+        (ob/gbdt-hist-build-name) (ob/gbdt-find-split-name) (ob/gbdt-advance-leaf-name) (ob/gbdt-leaf-totals-name)
+        (ob/gbdt-compute-leaves-name) (ob/gbdt-apply-leaves-name) (ob/gbdt-pick-feat-name)
+        (ob/gbdt-advance-leaf-dev-name) (ob/gbdt-zero-u32-name) (ob/gbdt-infer-name)))
+;; Oblivious configuration.
+(def- obc ((nr i64) (d i64) (loss sym)) -> ob/GbdtCudaCfg
+  (ob/make-gbdtcudacfg nr 16 32 d 2 loss 1249902592 880803840 1065353216 1065353216 1036831949 897988541))
+;; Oblivious plan as plain data.
+(def- obplan ((p ob/GbdtPlan)) -> any
+  (list (ob/gbdtplan-lines p) (ob/gbdtplan-out-regs p) (ob/gbdtplan-out-names p) (ob/gbdtplan-regs p)))
+;; Oblivious catalog summary.
+(def- obks ((ks (list ob/GbdtKSpec)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a)
+    (obks (cdr ks) (cons (list (ob/gbdtkspec-name (car ks)) (ob/gbdtkspec-threads (car ks)) (hs (ob/gbdtkspec-ptx (car ks)))) a))))
+;; All oblivious plans for one configuration.
+(def- oball ((c ob/GbdtCudaCfg)) -> any
+  (let ((r (refs (list "x" "cuts" "qmat" "leaf_id" "gh_q" "col_mask" "preds" "labels" "weights" "tree_feats" "tree_bins" "tree_leaves") 0 (map)))
+        (k (kids (obnames) 1 (map))))
+    (list (obplan (ob/gbdt-quantize-plan-build 1000 16 32 r k))
+          (obplan (ob/gbdt-level-plan-build c 0 r k))
+          (obplan (ob/gbdt-leaf-apply-plan-build c r k)) (obplan (ob/gbdt-tree-train-plan-build c r k))
+          (obplan (ob/gbdt-infer-plan-build 1000 16 7 4 0 r k)))))
+
+;; Leaf-wise configuration.
+(def- lwc ((ml i64) (loss sym)) -> lw/GbdtLwCfg
+  (lw/make-gbdtlwcfg 1000 16 32 ml 8 8 loss 1249902592 880803840 1065353216 1065353216 1036831949 897988541))
+;; Leaf-wise plan as plain data.
+(def- lwplan ((p lw/GbdtLwPlan)) -> any
+  (list (lw/gbdtlwplan-lines p) (lw/gbdtlwplan-out-regs p) (lw/gbdtlwplan-out-names p) (get (lw/gbdtlwplan-regs p) "leaf_vals")))
+;; Leaf-wise catalog summary.
+(def- lwks ((ks (list lw/GbdtLwKSpec)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a)
+    (lwks (cdr ks) (cons (list (lw/gbdtlwkspec-name (car ks)) (lw/gbdtlwkspec-threads (car ks)) (hs (lw/gbdtlwkspec-ptx (car ks)))) a))))
+;; Leaf-wise train and inference plans.
+(def- lwall ((c lw/GbdtLwCfg)) -> any
+  (let ((r (refs (list "qmat" "preds" "labels" "weights" "col_mask" "node_feat" "node_bin" "node_left" "node_right" "leaf_vals") 0 (map)))
+        (k (kids (append (list (lw/gbdt-lw-hist-leaf-name) (lw/gbdt-lw-hist-sub-name) (lw/gbdt-lw-find-split-name)
+                               (lw/gbdt-lw-pick-feat-name) (lw/gbdt-lw-pick-leaf-name) (lw/gbdt-lw-split-rows-name)
+                               (lw/gbdt-lw-infer-name)) (obnames)) 1 (map))))
+    (list (lwplan (lw/gbdt-lw-tree-train-plan-build c r k))
+          (lwplan (lw/gbdt-lw-infer-plan-build 1000 7 (lw/gbdtlwcfg-max-leaves c) 0 r k)))))
+
+;; Multi-task configuration.
+(def- mtc ((loss sym) (nr i64) (d i64) (hm i64)) -> mt/MtGbdtCfg
+  (mt/make-mtgbdtcfg loss nr 16 4 32 d 2 hm 1065353216 1065353216 1249902592 880803840))
+;; Multi-task plan as plain data.
+(def- mtplan ((p mt/MtGbdtPlan)) -> any
+  (list (mt/mtgbdtplan-lines p) (mt/mtgbdtplan-out-regs p) (mt/mtgbdtplan-out-names p) (get (mt/mtgbdtplan-regs p) "leaf_vals")))
+;; Multi-task catalog summary.
+(def- mtks ((ks (list mt/MtGbdtKSpec)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a)
+    (mtks (cdr ks) (cons (list (mt/mtgbdtkspec-name (car ks)) (mt/mtgbdtkspec-threads (car ks)) (hs (mt/mtgbdtkspec-ptx (car ks)))) a))))
+;; Multi-task train and inference plans.
+(def- mtall ((c mt/MtGbdtCfg)) -> any
+  (let ((r (refs (list "x_bin" "f_raw" "y" "row_w" "task_w" "col_mask" "tree_feats" "tree_bins" "leaf_vals" "base") 0 (map)))
+        (k (kids (append (list (mt/mtgbdt-grad-hess-name 'bce) (mt/mtgbdt-grad-hess-name 'mse) (mt/mtgbdt-hist-name)
+                               (mt/mtgbdt-find-split-name) (mt/mtgbdt-advance-leaf-name) (mt/mtgbdt-leaf-totals-name)
+                               (mt/mtgbdt-compute-leaves-name) (mt/mtgbdt-apply-leaves-name) (mt/mtgbdt-infer-name))
+                         (obnames)) 1 (map))))
+    (list (mtplan (mt/mtgbdt-tree-train-plan-build c r k))
+          (mtplan (mt/mtgbdt-infer-plan-build 1000 16 7 (mt/mtgbdtcfg-depth c) 4 r k))
+          (mtplan (mt/mtgbdt-infer-plan-build 1 1 0 1 1 r k)))))
+
+;; Fake kernel loader that pins the thread count of every spec it loads.
+;; Most kernels run 256 threads; the splits, the leaf picker and the
+;; single feature-picker thread are the only exceptions, so any wrong
+;; thread count in a compile path comes back as a loader error here.
+(def- load-ok ((name str) (ptx str) (threads i64)) -> (pair sym any)
+  (let ((want (cond
+                ((or (equal name "alien_gbdt_lw_find_split")
+                     (equal name "gbdt_find_best_split")) 128)
+                ((equal name "gbdt_mt_find_split") 64)
+                ((equal name "alien_gbdt_lw_pick_leaf") 32)
+                ((equal name "gbdt_pick_best_feat") 1)
+                (t 256))))
+    (if (and (fx= threads want) (fx>= (string-find ptx name 0) 0))
+      (cons 'ok threads)
+      (cons 'err (cat "bad spec " name " " (str threads))))))
+
+;; Fake loader that fails every kernel.
+(def- load-err ((name str) (ptx str) (threads i64)) -> (pair sym any) (cons 'err "load boom"))
+
+;; Fake plan creator that returns the input count as the plan id, so the
+;; handle shows exactly which count the compile path passed through.
+(def- create-ok ((nin i64) (outs (list i64)) (lines (list str))) -> (pair sym any)
+  (if (and (fx> nin 0) (pairp outs) (pairp lines)) (cons 'ok nin) (cons 'err "bad plan")))
+
+;; Fake plan creator that always fails.
+(def- create-err ((nin i64) (outs (list i64)) (lines (list str))) -> (pair sym any)
+  (cons 'err "create boom"))
+
+;; Compile result as plain data, with errors passed through unchanged.
+(def- fpcomp ((label str) (r any)) -> any
+  (if (eq (car r) 'err) r
+    (let* ((h (cdr r)) (p (fp/fp8handle-plan h)))
+      (list label (fp/fp8handle-pid h) (len (fp/fp8handle-kids h))
+            (fp/fp8plan-out-names p) (fp/fp8plan-out-regs p) (hs (format-sexp (fp/fp8plan-lines p)))))))
+
+;; Leaf-wise compile result as plain data.
+(def- lwcomp ((label str) (r any)) -> any
+  (if (eq (car r) 'err) r
+    (let* ((h (cdr r)) (p (lw/gbdtlwhandle-plan h)))
+      (list label (lw/gbdtlwhandle-pid h) (len (lw/gbdtlwhandle-kids h))
+            (lw/gbdtlwplan-out-names p) (lw/gbdtlwplan-out-regs p) (hs (format-sexp (lw/gbdtlwplan-lines p)))))))
+
+;; Multi-task compile result as plain data.
+(def- mtcomp ((label str) (r any)) -> any
+  (if (eq (car r) 'err) r
+    (let* ((h (cdr r)) (p (mt/mtgbdthandle-plan h)))
+      (list label (mt/mtgbdthandle-pid h) (len (mt/mtgbdthandle-kids h))
+            (mt/mtgbdtplan-out-names p) (mt/mtgbdtplan-out-regs p) (hs (format-sexp (mt/mtgbdtplan-lines p)))))))
+
+;; Oblivious compile result as plain data.
+(def- obcomp ((label str) (r any)) -> any
+  (if (eq (car r) 'err) r
+    (let* ((h (cdr r)) (p (ob/gbdthandle-plan h)))
+      (list label (ob/gbdthandle-pid h) (len (ob/gbdthandle-kids h))
+            (ob/gbdtplan-out-names p) (ob/gbdtplan-out-regs p) (hs (format-sexp (ob/gbdtplan-lines p)))))))
+
+;; Every plan-compile! entry point, run with the given loader and creator.
+;; The default wrappers also cover the -for! paths underneath them.
+(def- compiles ((load (fn (str str i64) (pair sym any)))
+                (create (fn (i64 (list i64) (list str)) (pair sym any)))) -> (list any)
+  (let ((fc (fpc 'bf16 'e4m3 19 37))
+        (fr (refs (list "x" "q" "inv_scale") 0 (map)))
+        (lr (refs (list "qmat" "preds" "labels" "weights" "col_mask" "node_feat" "node_bin"
+                        "node_left" "node_right" "leaf_vals") 0 (map)))
+        (mr2 (refs (list "x_bin" "f_raw" "y" "row_w" "task_w" "col_mask" "tree_feats" "tree_bins"
+                         "leaf_vals" "base") 0 (map)))
+        (or2 (refs (list "x" "cuts" "qmat" "leaf_id" "gh_q" "col_mask" "preds" "labels" "weights"
+                         "tree_feats" "tree_bins" "tree_leaves") 0 (map))))
+    (list (fpcomp "fp-tensor" (fp/fp8-quant-tensor-plan-compile! load create fc fr 1))
+          (fpcomp "fp-rowwise" (fp/fp8-quant-rowwise-plan-compile! load create fc fr 2))
+          (fpcomp "fp-transpose" (fp/fp8-quant-transpose-plan-compile! load create fc fr 3))
+          (fpcomp "fp-dual" (fp/fp8-quant-dual-plan-compile! load create fc fr 4))
+          (fpcomp "fp-dequant" (fp/fp8-dequant-plan-compile! load create fc 1 fr 5))
+          (lwcomp "lw-train" (lw/gbdt-lw-tree-train-plan-compile! load create (lwc 8 'bce) lr 6))
+          (lwcomp "lw-infer" (lw/gbdt-lw-infer-plan-compile! load create 1000 7 8 0 lr 7))
+          (mtcomp "mt-train" (mt/mtgbdt-tree-train-plan-compile! load create (mtc 'bce 1000 4 1) mr2 8))
+          (mtcomp "mt-infer" (mt/mtgbdt-infer-plan-compile! load create 1000 16 7 4 4 mr2 9))
+          (obcomp "ob-quantize" (ob/gbdt-quantize-plan-compile! load create 1000 16 32 or2 10))
+          (obcomp "ob-level" (ob/gbdt-level-plan-compile! load create (obc 1000 4 'bce) 0 or2 11))
+          (obcomp "ob-leaf-apply" (ob/gbdt-leaf-apply-plan-compile! load create (obc 1000 4 'bce) or2 12))
+          (obcomp "ob-train" (ob/gbdt-tree-train-plan-compile! load create (obc 1000 4 'bce) or2 13))
+          (obcomp "ob-infer" (ob/gbdt-infer-plan-compile! load create 1000 16 7 4 0 or2 14)))))
+
+;; Multi-task configuration with a chosen task count.
+(def- mtct ((nt i64)) -> mt/MtGbdtCfg
+  (mt/make-mtgbdtcfg 'bce 1000 16 nt 32 4 2 1 1065353216 1065353216 1249902592 880803840))
+
+;; Training upper bounds, each checked at the limit and just past it:
+;; oblivious depth 8, multi-task tasks 16, leaf-wise leaves 64.
+(def- bounds () -> (list any) !try
+  (list (ob/gbdt-cfg-ok-p (obc 1000 8 'bce)) (ob/gbdt-cfg-ok-p (obc 1000 9 'bce))
+        (mt/mtgbdt-cfg-ok-p (mtct 16)) (mt/mtgbdt-cfg-ok-p (mtct 17)) (mt/mtgbdt-cfg-ok-p (mtct 32))
+        (lw/gbdt-lw-cfg-ok-p (lwc 64 'bce)) (lw/gbdt-lw-cfg-ok-p (lwc 65 'bce))
+        (tr "ob-depth9" (lambda () (ob/gbdt-tree-train-plan-build (obc 1000 9 'bce) (map) (map))))
+        (tr "mt-tasks32" (lambda () (mt/mtgbdt-tree-train-plan-build (mtct 32) (map) (map))))
+        (tr "lw-leaves65" (lambda () (lw/gbdt-lw-tree-train-plan-build (lwc 65 'bce) (map) (map))))
+        (tr "lw-infer65" (lambda () (lw/gbdt-lw-infer-plan-build 1000 1 65 0 (map) (map))))))
+
+;; HSTU prefix plan as plain data, with its kernel spec hashed.
+(def- hpplan ((p hp/HstuPrefixPlan)) -> any
+  (let ((k (hp/hstuprefixplan-kspec p)))
+    (list (hp/hstuprefixplan-lines p) (hp/hstuprefixplan-out-regs p) (hp/hstuprefixplan-n-inputs p)
+          (hp/hstuprefixplan-grid p) (hp/hstuprefixplan-block p)
+          (hp/hstuprefixkspec-name k) (hs (hp/hstuprefixkspec-ptx k))
+          (hp/hstuprefixkspec-block k) (hp/hstuprefixkspec-smem-bytes k))))
+;; HSTU prefix plan for one shape.
+(def- hpall ((b i64) (c i64) (mlp i64) (d i64) (dt sym) (self bool)) -> any
+  (let ((cfg (hp/make-hstuprefixcfg b 8 c mlp d dt self 0.125 0.0)))
+    (list (hpplan (hp/hstu-prefix-cache-plan-build-default cfg 7))
+          (hp/hstu-prefix-grid dt b 8 c d) (hp/hstu-prefix-kernel-name dt d)
+          (hp/hstu-prefix-tc-eligible-p dt d) (hp/hstu-prefix-f32-tiled-p dt d))))
+
+;; Jagged validator verdicts, including empty, single and malformed inputs.
+(def- jpall () -> any
+  (list (jp/jagged-validate-offsets (i64v '(0 8 16)) 2 16 10)
+        (jp/jagged-validate-offsets (i64v '(0)) 0 0 0)
+        (jp/jagged-validate-offsets (i64v '(0 1)) 1 1 1)
+        (jp/jagged-validate-offsets (i64v nil) 0 0 0)
+        (jp/jagged-validate-offsets (i64v '(1 8 16)) 2 16 0)
+        (jp/jagged-validate-offsets (i64v '(0 20 4)) 2 4 0)
+        (jp/jagged-validate-offsets (i64v '(0 12 16)) 2 16 10)
+        (jp/jagged-validate-offsets (i64v '(0 8)) 2 16 0)
+        (jp/jagged-validate-offsets (i64v '(0 8 16)) 2 16 -1)
+        (jp/jagged-validate-cu-seqlens '(3 4 5) 12 8)
+        (jp/jagged-validate-cu-seqlens nil 0 8)
+        (jp/jagged-validate-cu-seqlens '(0) 0 8)
+        (jp/jagged-validate-cu-seqlens '(1) 1 1)
+        (jp/jagged-validate-cu-seqlens '(9 3) 12 8)
+        (jp/jagged-validate-cu-seqlens '(3 4) 12 8)
+        (jp/jagged-validate-cu-seqlens '(-1 13) 12 16)
+        (jp/jagged-validate-cu-seqlens '(576460752303423487 576460752303423487) 12 0)
+        (jp/jagged-hstu-lens-error '(3 4 5) 12 8)
+        (jp/jagged-hstu-lens-error nil 0 8)
+        (jp/jagged-hstu-lens-error '(0) 0 8)
+        (jp/jagged-hstu-lens-error '(1) 1 1)
+        (jp/jagged-hstu-lens-error '(-1) 12 8)
+        (jp/jagged-hstu-lens-error '(9) 12 8)
+        (jp/jagged-hstu-lens-error '(8 8) 12 8)
+        (jp/jagged-hstu-lens-error '(3 4) 12 8)))
+
+;; Every PTX string in the corpus, by module.
+(def- ptxs () -> (list str)
+  (append
+    (list (fp/fp8-amax-s1-ptx-for "sm_80" 'bf16) (fp/fp8-amax-s1-ptx-for "sm_80" 'f16)
+          (fp/fp8-amax-s1-ptx-for "sm_90" 'f32) (fp/fp8-amax-scale-s2-ptx-for "sm_80")
+          (fp/fp8-amax-scale-s2-ptx-for "sm_90") (fp/fp8-quant-tensor-ptx-for "sm_80" 'bf16 'e4m3)
+          (fp/fp8-quant-tensor-ptx-for "sm_90" 'f32 'e5m2) (fp/fp8-quant-rowwise-ptx-for "sm_80" 'f16 'e5m2)
+          (fp/fp8-quant-rowwise-ptx-for "sm_90" 'f32 'e4m3) (fp/fp8-quant-transpose-ptx-for "sm_80" 'bf16 'e4m3)
+          (fp/fp8-quant-transpose-ptx-for "sm_90" 'f32 'e5m2) (fp/fp8-quant-dual-ptx-for "sm_80" 'f16 'e4m3)
+          (fp/fp8-quant-dual-ptx-for "sm_90" 'bf16 'e5m2) (fp/fp8-dequant-ptx-for "sm_80" 'e4m3 'bf16)
+          (fp/fp8-dequant-ptx-for "sm_80" 'e5m2 'f32) (fp/fp8-dequant-ptx-for "sm_90" 'e4m3 'f16))
+    (append
+      (list (lw/gbdt-lw-hist-leaf-ptx-for "sm_80") (lw/gbdt-lw-hist-sub-ptx-for "sm_80")
+            (lw/gbdt-lw-find-split-ptx-for "sm_80") (lw/gbdt-lw-pick-feat-ptx-for "sm_80")
+            (lw/gbdt-lw-pick-leaf-ptx-for "sm_80") (lw/gbdt-lw-split-rows-ptx-for "sm_80")
+            (lw/gbdt-lw-infer-ptx-for "sm_80") (lw/gbdt-lw-infer-ptx-for "sm_100")
+            (mt/mtgbdt-grad-hess-ptx-for "sm_80" 'bce) (mt/mtgbdt-grad-hess-ptx-for "sm_80" 'mse)
+            (mt/mtgbdt-hist-ptx-for "sm_80") (mt/mtgbdt-hist-ptx-for "sm_90")
+            (mt/mtgbdt-find-split-ptx-for "sm_80") (mt/mtgbdt-advance-leaf-ptx-for "sm_80")
+            (mt/mtgbdt-leaf-totals-ptx-for "sm_80") (mt/mtgbdt-compute-leaves-ptx-for "sm_80")
+            (mt/mtgbdt-apply-leaves-ptx-for "sm_80") (mt/mtgbdt-infer-ptx-for "sm_80"))
+      (append
+        (list (ob/gbdt-quantize-ptx-for "sm_80") (ob/gbdt-grad-hess-ptx-for "sm_80" 'bce)
+              (ob/gbdt-grad-hess-ptx-for "sm_80" 'mse) (ob/gbdt-zero-u64-ptx-for "sm_80")
+              (ob/gbdt-zero-u32-ptx-for "sm_100") (ob/gbdt-hist-build-ptx-for "sm_80")
+              (ob/gbdt-find-split-ptx-for "sm_80") (ob/gbdt-advance-leaf-ptx-for "sm_80")
+              (ob/gbdt-pick-feat-ptx-for "sm_80") (ob/gbdt-advance-leaf-dev-ptx-for "sm_80")
+              (ob/gbdt-leaf-totals-ptx-for "sm_80") (ob/gbdt-compute-leaves-ptx-for "sm_80")
+              (ob/gbdt-apply-leaves-ptx-for "sm_80") (ob/gbdt-infer-ptx-for "sm_90"))
+        (append
+          (list (hp/hstu-prefix-ptx-for "sm_80" 'bf16 64) (hp/hstu-prefix-ptx-for "sm_90" 'f16 128)
+                (hp/hstu-prefix-ptx-for "sm_80" 'f32 64) (hp/hstu-prefix-ptx-for "sm_86" 'f32 128)
+                (hp/hstu-prefix-ptx-for "sm_80" 'bf16 0) (hp/hstu-prefix-ptx-for "sm_100" 'f32 37)
+                (hp/hstu-prefix-ptx-for "sm_80" 'f16 16))
+          (append
+            (list (mm/mmoe-tower01-tc-fwd-ptx-for "sm_80" 'bf16) (mm/mmoe-tower01-tc-fwd-ptx-for "sm_90" 'f16)
+                  (mm/mmoe-tower01-tc-fwd-train-ptx-for "sm_80" 'bf16) (mm/mmoe-tower01-tc-fwd-train-ptx-for "sm_90" 'f16)
+                  (mm/mmoe-dxgate-add-dx-ptx-for "sm_80" 'bf16) (mm/mmoe-dxgate-add-dx-ptx-for "sm_80" 'f32)
+                  (mm/mmoe-dxgate-add-dx-ptx-for "sm_90" 'f16))
+            (list (fm/fsm-mask-ptx) (fm/fsm-all-ptx))))))))
+
+;; Exact errors and boundaries for every module.
+(def- errs () -> (list any) !try
+  (list
+    (tr "fp-arch" (lambda () (fp/fp8-amax-s1-ptx-for "sm_70" 'bf16)))
+    (tr "fp-dt" (lambda () (fp/fp8-amax-s1-ptx-for "sm_80" 'i32)))
+    (tr "fp-both" (lambda () (fp/fp8-quant-tensor-ptx-for "sm_70" 'i32 'f8)))
+    (tr "fp-s2" (lambda () (fp/fp8-amax-scale-s2-ptx-for "sm_70")))
+    (tr "fp-all" (lambda () (fp/fp8-all-kernels-for "bogus")))
+    (tr "fp-cfg" (lambda () (fp/fp8-quant-tensor-plan-build (fpc 'bf16 'e4m3 0 16) (map) (map))))
+    (tr "fp-mode" (lambda () (fp/fp8-dequant-plan-build (fpc 'bf16 'e4m3 16 16) 2 (map) (map))))
+    (tr "fp-ref" (lambda () (fp/fp8-quant-tensor-plan-build (fpc 'bf16 'e4m3 16 16) (map) (map))))
+    (tr "fp-kid" (lambda () (fp/fp8-quant-rowwise-plan-build (fpc 'bf16 'e4m3 16 16) (refs '("x") 0 (map)) (map))))
+    (tr "fp-kernels-cfg" (lambda () (fp/fp8-dequant-kernels-for "sm_70" (fpc 'bf16 'e4m3 0 16))))
+    (tr "lw-arch" (lambda () (lw/gbdt-lw-hist-leaf-ptx-for "sm_70")))
+    (tr "lw-all" (lambda () (lw/gbdt-lw-all-kernels-for "bogus")))
+    (tr "lw-cfg" (lambda () (lw/gbdt-lw-tree-train-plan-build (lwc 1 'bce) (map) (map))))
+    (tr "lw-ref" (lambda () (lw/gbdt-lw-tree-train-plan-build (lwc 8 'bce) (map) (map))))
+    (tr "lw-infer" (lambda () (lw/gbdt-lw-infer-plan-build 0 1 8 0 (map) (map))))
+    (tr "lw-infer-base" (lambda () (lw/gbdt-lw-infer-plan-build 16 1 8 2143289344 (map) (map))))
+    (tr "mt-arch" (lambda () (mt/mtgbdt-hist-ptx-for "sm_70")))
+    (tr "mt-grad-arch" (lambda () (mt/mtgbdt-grad-hess-ptx-for "sm_70" 'bce)))
+    (tr "mt-all" (lambda () (mt/mtgbdt-all-kernels-for "sm_70")))
+    (tr "mt-cfg" (lambda () (mt/mtgbdt-tree-train-plan-build (mtc 'bogus 16 4 0) (map) (map))))
+    (tr "mt-ref" (lambda () (mt/mtgbdt-tree-train-plan-build (mtc 'bce 16 4 0) (map) (map))))
+    (tr "mt-infer" (lambda () (mt/mtgbdt-infer-plan-build 0 16 1 4 4 (map) (map))))
+    (tr "mt-infer-nt" (lambda () (mt/mtgbdt-infer-plan-build 16 16 1 4 17 (map) (map))))
+    (tr "ob-arch" (lambda () (ob/gbdt-quantize-ptx-for "sm_70")))
+    (tr "ob-zero-arch" (lambda () (ob/gbdt-zero-u32-ptx-for "sm_70")))
+    (tr "ob-all" (lambda () (ob/gbdt-all-kernels-for "bogus")))
+    (tr "ob-cfg" (lambda () (ob/gbdt-tree-train-plan-build (obc 0 4 'bce) (map) (map))))
+    (tr "ob-lvl" (lambda () (ob/gbdt-level-plan-build (obc 16 4 'bce) 4 (map) (map))))
+    (tr "ob-lvl-neg" (lambda () (ob/gbdt-level-plan-build (obc 16 4 'bce) -1 (map) (map))))
+    (tr "ob-quant" (lambda () (ob/gbdt-quantize-plan-build 0 16 32 (map) (map))))
+    (tr "ob-infer" (lambda () (ob/gbdt-infer-plan-build 16 16 0 4 0 (map) (map))))
+    (tr "ob-infer-base" (lambda () (ob/gbdt-infer-plan-build 16 16 1 4 2143289344 (map) (map))))
+    (tr "hp-arch" (lambda () (hp/hstu-prefix-ptx-for "sm_75" 'bf16 64)))
+    (tr "hp-dt" (lambda () (hp/hstu-prefix-ptx-for "sm_80" 'i64 64)))
+    (tr "hp-both" (lambda () (hp/hstu-prefix-ptx-for "sm_75" 'i64 999)))
+    (tr "hp-d" (lambda () (hp/hstu-prefix-ptx 'bf16 257)))
+    (tr "hp-name" (lambda () (hp/hstu-prefix-kernel-name 'i64 64)))
+    (tr "hp-kspec-arch" (lambda () (hp/hstu-prefix-kspec "sm_75" 'bf16 64)))
+    (tr "hp-kspec-both" (lambda () (hp/hstu-prefix-kspec "sm_75" 'i64 999)))
+    (tr "hp-kv" (lambda () (hp/hstu-prefix-kv-cache-make 65536 8 512 64 'bf16 "p:1" "p:2" "p:5")))
+    (tr "hp-kv-empty" (lambda () (hp/hstu-prefix-kv-cache-make 4 8 512 64 'bf16 "" "p:2" "p:5")))
+    (tr "hp-plan-kid" (lambda () (hp/hstu-prefix-cache-plan-build-default (hp/make-hstuprefixcfg 4 8 64 512 64 'bf16 t 0.125 0.0) 0)))
+    (tr "hp-plan-c" (lambda () (hp/hstu-prefix-cache-plan-build-default (hp/make-hstuprefixcfg 4 8 0 512 64 'bf16 t 0.125 0.0) 7)))
+    (tr "hp-plan-inv" (lambda () (hp/hstu-prefix-cache-plan-build-default (hp/make-hstuprefixcfg 4 8 64 512 64 'bf16 t 0.125 -0.1) 7)))
+    (tr "hp-plan-nan" (lambda () (hp/hstu-prefix-cache-plan-build-default (hp/make-hstuprefixcfg 4 8 64 512 64 'bf16 t 0.125 (f64/ 0.0 0.0)) 7)))
+    (tr "hp-plan-mismatch"
+        (lambda () (hp/hstu-prefix-cache-plan-build (hp/make-hstuprefixcfg 2 8 64 512 64 'bf16 t 0.125 0.0) 7
+                                                    (hp/hstu-prefix-kv-cache-make 4 8 512 64 'bf16 "p:1" "p:2" "p:5") "p:0" "p:3" "p:4")))
+    (tr "mm-arch" (lambda () (mm/mmoe-tower01-tc-fwd-ptx-for "sm_70" 'bf16)))
+    (tr "mm-dt" (lambda () (mm/mmoe-tower01-tc-fwd-ptx-for "sm_80" 'f32)))
+    (tr "mm-both" (lambda () (mm/mmoe-tower01-tc-fwd-train-ptx-for "sm_70" 'f32)))
+    (tr "mm-dx-arch" (lambda () (mm/mmoe-dxgate-add-dx-ptx-for "sm_70" 'f32)))
+    (tr "mm-dx-dt" (lambda () (mm/mmoe-dxgate-add-dx-ptx-for "sm_80" 'i32)))
+    (tr "mm-name" (lambda () (mm/mmoe-tower01-tc-fwd-name 'f32)))
+    (tr "jp-dotted" (lambda () (jp/jagged-validate-cu-seqlens (dotted) 12 8)))
+    (tr "jp-dotted-lens" (lambda () (jp/jagged-hstu-lens-error (dotted) 12 8)))))
+
+;; Whole differential corpus.
+(def- corpus () -> any !try
+  (list (ptxs)
+        (fpall (fpc 'bf16 'e4m3 19 37)) (fpall (fpc 'f32 'e5m2 1 1))
+        (fpks (fp/fp8-all-kernels-for "sm_80") nil)
+        (list (fp/fp8-amax-splits 0) (fp/fp8-amax-splits 1) (fp/fp8-amax-splits 524288)
+              (fp/fp8-amax-s1-grid 0) (fp/fp8-quant-1d-grid 'f32 0) (fp/fp8-quant-1d-grid 'bf16 100000000)
+              (fp/fp8-transpose-grid 19 37) (fp/fp8-dequant-grid 'f16 1) (fp/fp8-max-val 'e4m3)
+              (fp/fp8-max-val 'other) (fp/fp8-arch-ok-p "sm_80") (fp/fp8-arch-ok-p 7)
+              (fp/fp8-quant-cfg-ok-p (fpc 'bf16 'e4m3 65535 65535)))
+        (lwall (lwc 8 'bce)) (lwall (lwc 2 'mse)) (lwks (lw/gbdt-lw-all-kernels-for "sm_90") nil)
+        (list (lw/gbdt-lw-smem-copies 2) (lw/gbdt-lw-smem-copies 128) (lw/gbdt-lw-smem-copies 4096)
+              (lw/gbdt-lw-cfg-ok-p (lwc 64 'bce)))
+        (mtall (mtc 'bce 1000 4 1)) (mtall (mtc 'mse 1 1 0)) (mtks (mt/mtgbdt-all-kernels-for "sm_80") nil)
+        (list (mt/mtgbdt-arch-ok-p "sm_90") (mt/mtgbdt-cfg-ok-p (mtc 'bce 67108864 8 1)))
+        (oball (obc 1000 4 'bce)) (oball (obc 1 1 'mse)) (obks (ob/gbdt-all-kernels-for "sm_86") nil)
+        (list (ob/gbdt-n-words 0) (ob/gbdt-n-words 1) (ob/gbdt-pow2 0) (ob/gbdt-pow2 8)
+              (ob/gbdt-leaf-chunk 128 128) (ob/gbdt-leaf-chunk 1 2) (ob/gbdt-arch-ok-p "sm_100")
+              (ob/gbdt-f32-bits-scale-default) (ob/gbdt-f32-bits-one))
+        (hpall 4 64 512 64 'bf16 t) (hpall 2 13 0 37 'f32 nil) (hpall 1 1 0 64 'f32 nil)
+        (hpall 16 256 512 128 'f16 t)
+        (list (hp/hstu-prefix-block) (hp/hstu-prefix-smem-bytes 'bf16 64) (hp/hstu-prefix-grid 'bf16 2 4 0 64)
+              (hp/hstu-prefix-arch-ok-p 7) (hp/hstu-prefix-dt-ok-p "bf16"))
+        (jpall)
+        (list (mm/mmoe-tower01-tc-fwd-grid 0 4) (mm/mmoe-tower01-tc-fwd-grid 65 4)
+              (mm/mmoe-dxgate-add-dx-grid 'f32 33 65) (mm/mmoe-dxgate-add-dx-grid 'bf16 65 65)
+              (mm/mmoe-dxgate-add-dx-grid 'bf16 0 65) (mm/mmoe-tower01-tc-fwd-name 'f16)
+              (mm/mmoe-tower01-tc-fwd-train-name 'bf16) (mm/mmoe-dxgate-add-dx-name 'f32))
+        (errs)))
+
+;; Identify the failed invariant even in a multi-mode package run.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M66: " label))))
+
+;; Standalone targets, matched exactly so a removed annotation fails too.
+(def- targets () -> (list (list str))
+  '(("cuda_fp8_quant_fused" "fp8-entry-head" "join-nl" "ld-ptrs" "load-ks!" "scalar-params")
+    ("cuda_gbdt_hist_leafwise" "emit-lw-splits-lp" "hist-leaf-accum-lane" "push-ptrs-al!" "split-row-lane")
+    ("cuda_gbdt_multitask" "emit-mt-levels" "map-ins" "ptx-guard-htot" "ptx-safe-div-sq")
+    ("cuda_gbdt_oblivious" "emit-tree-levels" "gbdt-cfg-ok-p" "ptx-bfly-u64-step" "zero-u-ptx-for")
+    ("cuda_hstu_prefix_cache" "f32-load-tile" "gen-kv-step" "prefix-guards" "tc-load-tile" "tc-qk-mma")
+    ("cuda_jagged_plan" "all-pos-handles-p" "alloc-many!" "free-hs!" "hstu-layers-error" "hstu-lens-error")
+    ("cuda_mmoe_tower_fused" "dx-tc-kstep" "t01-epilogue-tile" "t01-mma-kstep" "t01-overlap-chk")
+    ("cuda_fsm_mask" "emit-16b-kernel" "emit-scalar-tail" "mask-prologue")))
+
+;; Build one check-only job per source file, not per transitive import.
+(def- jobs ((specs (list (list str)))) -> (list any)
+  (if (null specs) nil
+    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+           (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
+                       "--opt-notes" "--json" "--fail-on-opt-fallback")))
+      (cons (vec m args nil nil 300) (jobs (cdr specs))))))
+
+;; Require the sorted target names and status records to agree one for one.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((name (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
+           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+
+;; A timeout, a compiler error and bad JSON need different, readable diagnostics.
+(def- job-error ((m str) (r any)) -> str
+  (cond ((fx= (at r 1) 124) (cat m ": optimizer check timed out after 300s"))
+        ((not (fx= (at r 1) 0)) (cat m ": optimizer check exited " (str (at r 1)) ": " (at r 3) (at r 2)))
+        (t (cat m ": optimizer check returned malformed JSON: " (at r 2)))))
+
+;; Fail closed on compiler errors, missing jobs, malformed JSON or fallback.
+(def- verify ((specs (list (list str))) (rs (list any))) -> bool
+  (if (null specs) (check "extra result" (null rs))
+    (let* ((spec (car specs)) (m (car spec)) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (job-error m r) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check (job-error m r) (eq (car doc) 'ok)))
+           (notes (get (cdr doc) "opt_notes")))
+      (check m (and (fx= (get notes "target_bailout_count") 0)
+                    (active m (cdr spec) (get notes "targets") (get notes "target_status") 0)))
+      (verify (cdr specs) (cdr rs)))))
+
+;; Zero lengths for the constant-stack validator walk.
+(def- zeros ((n i64) (a (list i64))) -> (list i64) (if (fx<= n 0) a (zeros (fx- n 1) (cons 0 a))))
+
+;; Length and byte hash of every PTX variant, in corpus order. Any changed
+;; instruction, guard, label or parameter order changes a hash here.
+(def- ptx-expected () -> (list any)
+  '((4543 4499663963945623) (4414 1133390045110609) (3952 1033503809207710) (3950 3032897525671219) (3950 2907181453308402)
+    (9461 1674280590604941) (3171 1313047219275314) (12752 116217113324059) (6129 4358136349416301) (19688 3024289882760088)
+    (9461 2906992205878442) (19898 2646080501239247) (9333 1257052336171807) (7920 4064014485239162) (4337 2960906055462471)
+    (4802 2784686977907253) (9915 1602006211517226) (2508 4392457639562358) (14063 2132123741932507) (10866
+    4340314114232176) (7087 1872088960619063) (4073 2832113059674530) (5812 3369278094432973) (5813 1376298755539867) (3823
+    1140476609667316) (3515 1779929266059036) (5019 252035812697724) (5019 3195354579178337) (9129 636894299812851) (2961
+    3718935514190070) (3036 27595207698176) (2971 4001875247008876) (2574 370234496379498) (5336 1824199234259209) (2752
+    1395916417627879) (2689 3842624741093234) (2419 1992096096810047) (1041 3296933475939807) (1017 3064460216808819) (9138
+    1267864937111189) (6110 64291816445388) (2132 1426965240349840) (2092 714077403144554) (2704 1701404838433418) (2961
+    889311956822547) (2428 1101886396742369) (1791 2263552009632435) (3545 2056031738873576) (59673 1151602080068239)
+    (100351 2103591015254833) (33231 2666732656900362) (60354 2389180247025495) (21433 3798514416337798) (18672
+    128207467771920) (26876 2024014169977428) (29996 2281006717477868) (29789 2136412321285725) (41271 3824766542283258)
+    (40771 2226624105452036) (13334 3774048624328916) (9777 4294972554058031) (13232 2373297438390655) (10159
+    2422560828953894) (16597 31643437664804)))
+
+;; Exact errors, including which validation fires first.
+(def- errs-expected () -> (list any)
+  '(("fp-arch" #(err "fp8-amax-s1-ptx-for: unsupported arch/src sm_70/bf16")) ("fp-dt" #(err
+    "fp8-amax-s1-ptx-for: unsupported arch/src sm_80/i32")) ("fp-both" #(err
+    "fp8-quant-tensor-ptx-for: unsupported arch/src/fp8 sm_70/i32/f8")) ("fp-s2" #(err
+    "fp8-amax-scale-s2-ptx-for: bad arch sm_70")) ("fp-all" #(err "fp8-all-kernels-for: bad arch bogus")) ("fp-cfg" #(err
+    "fp8-quant-tensor-plan-build: invalid Fp8QuantCfg src=bf16 fp8=e4m3 M=0 K=16 eps=1.0e-12")) ("fp-mode" #(err
+    "fp8-dequant-plan-build: mode must be 0 or 1")) ("fp-ref" #(err "fp8-plan: missing input ref for x")) ("fp-kid" #(err
+    "fp8-plan: missing kernel id for fp8_quant_rowwise_bf16_e4m3")) ("fp-kernels-cfg" #(err
+    "fp8-dequant-kernels-for: invalid Fp8QuantCfg src=bf16 fp8=e4m3 M=0 K=16 eps=1.0e-12")) ("lw-arch" #(err
+    "gbdt-lw-hist-leaf-ptx-for: unsupported arch sm_70")) ("lw-all" #(err
+    "gbdt-lw-all-kernels-for: unsupported arch bogus")) ("lw-cfg" #(err "gbdt-lw-tree-train-plan-build: invalid GbdtLwCfg"))
+    ("lw-ref" #(err "lw-plan: missing input ref for qmat")) ("lw-infer" #(err
+    "gbdt-lw-infer-plan-build: invalid inference config")) ("lw-infer-base" #(err
+    "gbdt-lw-infer-plan-build: invalid inference config")) ("mt-arch" #(err "mtgbdt-hist: bad arch")) ("mt-grad-arch" #(err
+    "mtgbdt-grad-hess: bad arch")) ("mt-all" #(err "mtgbdt-grad-hess: bad arch")) ("mt-cfg" #(err
+    "mtgbdt-tree-train-plan-build: invalid MtGbdtCfg")) ("mt-ref" #(err "mt-plan: missing input ref for f_raw")) ("mt-infer"
+    #(err "mtgbdt-infer-plan-build: invalid MtGbdt infer dims")) ("mt-infer-nt" #(err
+    "mtgbdt-infer-plan-build: invalid MtGbdt infer dims")) ("ob-arch" #(err
+    "gbdt-quantize-ptx-for: unsupported arch sm_70")) ("ob-zero-arch" #(err
+    "gbdt-zero-u32-ptx-for: unsupported arch sm_70")) ("ob-all" #(err "gbdt-all-kernels-for: unsupported arch bogus"))
+    ("ob-cfg" #(err "gbdt-tree-train-plan-build: invalid GbdtCudaCfg")) ("ob-lvl" #(err
+    "gbdt-level-plan-build: lvl out of [0, depth)")) ("ob-lvl-neg" #(err "gbdt-level-plan-build: lvl out of [0, depth)"))
+    ("ob-quant" #(err "gbdt-quantize-plan-build: invalid n/nf/nb")) ("ob-infer" #(err
+    "gbdt-infer-plan-build: invalid inference dimensions or base-bits")) ("ob-infer-base" #(err
+    "gbdt-infer-plan-build: invalid inference dimensions or base-bits")) ("hp-arch" #(err
+    "hstu-prefix-ptx-for: unsupported arch sm_75")) ("hp-dt" #(err "hstu-prefix-ptx-for: unsupported dtype i64")) ("hp-both"
+    #(err "hstu-prefix-ptx-for: unsupported arch sm_75")) ("hp-d" #(err
+    "hstu-prefix-ptx-for: head dim out of [0, 256]: 257")) ("hp-name" #(err
+    "hstu-prefix-kernel-name: unsupported dtype i64")) ("hp-kspec-arch" #(err
+    "hstu-prefix-ptx-for: unsupported arch sm_75")) ("hp-kspec-both" #(err
+    "hstu-prefix-kernel-name: unsupported dtype i64")) ("hp-kv" #(err
+    "hstu-prefix-kv-cache-make: invalid KV-cache descriptor")) ("hp-kv-empty" #(err
+    "hstu-prefix-kv-cache-make: invalid KV-cache descriptor")) ("hp-plan-kid" #(err
+    "hstu-prefix-cache-plan-build: kid must be >= 1")) ("hp-plan-c" #(err
+    "hstu-prefix-cache-plan-build: c out of [1, 16777216]")) ("hp-plan-inv" #(err
+    "hstu-prefix-cache-plan-build: inv_norm must be >= 0.0 and non-NaN")) ("hp-plan-nan" #(err
+    "hstu-prefix-cache-plan-build: inv_norm must be >= 0.0 and non-NaN")) ("hp-plan-mismatch" #(err
+    "hstu-prefix-cache-plan-build: cfg does not match kv cache")) ("mm-arch" #(err
+    "mmoe-tower01-tc-fwd-ptx-for: unsupported arch sm_70")) ("mm-dt" #(err
+    "mmoe-tower01-tc-fwd-ptx-for: unsupported TC dtype f32")) ("mm-both" #(err
+    "mmoe-tower01-tc-fwd-train-ptx-for: unsupported arch sm_70")) ("mm-dx-arch" #(err
+    "mmoe-dxgate-add-dx-ptx-for: unsupported arch sm_70")) ("mm-dx-dt" #(err
+    "mmoe-dxgate-add-dx-ptx-for: unsupported dtype i32")) ("mm-name" #(err
+    "mmoe-tower01-tc-fwd-name: unsupported TC dtype f32")) ("jp-dotted" #(err "Runtime type error\n")) ("jp-dotted-lens"
+    #(err "Runtime type error\n"))))
+
+;; Run all CPU checks and the standalone optimization gate. The structured
+;; hash covers every plan, catalog, grid and validator verdict in the corpus;
+;; the readable checks below pin the most load-bearing ones directly, and the
+;; substring checks catch PTX mutants a length alone would miss.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (check "compiles" (equal (compiles load-ok create-ok)
+                            '(("fp-tensor" 1 3 ("q" "amax" "scale" "inv_scale") (6 2 3 4) (374 1185282931599820))
+                              ("fp-rowwise" 2 1 ("q" "inv_scale") (0 1) (158 3337715217490968))
+                              ("fp-transpose" 3 3 ("q_t" "amax" "scale" "inv_scale") (6 2 3 4) (382 2021875844896530))
+                              ("fp-dual" 4 3 ("q_row" "q_t" "amax" "scale" "inv_scale") (7 6 2 3 4) (413 790357073626061))
+                              ("fp-dequant" 5 1 ("out") (0) (119 2321142608997534))
+                              ("lw-train" 6 13 ("node_feat" "node_bin" "node_left" "node_right" "leaf_vals") (10 11 12 13 15)
+                               (6435 1045827665808987))
+                              ("lw-infer" 7 1 ("preds") (0) (187 2715771364817553))
+                              ("mt-train" 8 12 ("tree_feats" "tree_bins" "leaf_vals") (7 8 11) (3558 1504402432829411))
+                              ("mt-infer" 9 1 ("out") (0) (169 2153423353637694))
+                              ("ob-quantize" 10 14 ("qmat") (0) (133 3138771842657619))
+                              ("ob-level" 11 14 ("best_gain" "best_bin") (1 2) (429 807558334614733))
+                              ("ob-leaf-apply" 12 14 ("leaf_vals") (1) (422 4050590362106304))
+                              ("ob-train" 13 14 ("tree_feats" "tree_bins" "tree_leaves") (5 6 8) (3096 2617747548889791))
+                              ("ob-infer" 14 14 ("preds") (0) (170 4011592970085558)))))
+  (check "load errors" (equal (compiles load-err create-ok)
+                              '((err . "load boom") (err . "load boom") (err . "load boom") (err . "load boom")
+                                (err . "load boom") (err . "load boom") (err . "load boom") (err . "load boom")
+                                (err . "load boom") (err . "load boom") (err . "load boom") (err . "load boom")
+                                (err . "load boom") (err . "load boom"))))
+  (check "create errors" (equal (compiles load-ok create-err)
+                                '((err . "create boom") (err . "create boom") (err . "create boom") (err . "create boom")
+                                  (err . "create boom") (err . "create boom") (err . "create boom") (err . "create boom")
+                                  (err . "create boom") (err . "create boom") (err . "create boom") (err . "create boom")
+                                  (err . "create boom") (err . "create boom"))))
+  (check "bounds" (equal (bounds)
+                         '(t nil t nil nil t nil
+                           ("ob-depth9" #(err "gbdt-tree-train-plan-build: invalid GbdtCudaCfg"))
+                           ("mt-tasks32" #(err "mtgbdt-tree-train-plan-build: invalid MtGbdtCfg"))
+                           ("lw-leaves65" #(err "gbdt-lw-tree-train-plan-build: invalid GbdtLwCfg"))
+                           ("lw-infer65" #(err "gbdt-lw-infer-plan-build: invalid inference config")))))
+  (check "ptx" (equal (hss (ptxs) nil) (ptx-expected)))
+  (check "structured" (equal (hs (format-sexp (cdr (corpus)))) '(36487 2200071491290298)))
+  (check "errors" (equal (errs) (errs-expected)))
+  (check "jagged" (equal (jpall) '((ok . t) (err . "jagged-validate-offsets: b-cnt must be >= 1") (ok . t) (err .
+    "jagged-validate-offsets: b-cnt must be >= 1") (err . "jagged-validate-offsets: offsets[0] must be 0, got 1") (err .
+    "jagged-validate-offsets: offset out of [0, total-l] at batch 1: 20") (err .
+    "jagged-validate-offsets: sequence length 12 at batch 0 exceeds max-seq-len 10") (err .
+    "jagged-validate-offsets: offsets length must be b-cnt + 1 (3), got 2") (err .
+    "jagged-validate-offsets: max-seq-len must be >= 0") (ok . t) (err .
+    "jagged-validate-cu-seqlens: lens must be non-empty") (ok . t) (ok . t) (err .
+    "jagged-validate-cu-seqlens: sequence length 9 at index 0 exceeds max-seq-len 8") (err .
+    "jagged-validate-cu-seqlens: sum(lens)=7 does not equal total-l=12") (err .
+    "jagged-validate-cu-seqlens: negative sequence length -1 at index 0") (err .
+    "jagged-validate-cu-seqlens: sequence length sum exceeds total-l=12 at index 0") "" "lens must be non-empty" "" ""
+    "negative sequence length -1 at index 0" "sequence length 9 > max-seq-len 8 at index 0"
+    "sum(lens) exceeds stack total-l=12" "sum(lens)=7 != stack total-l=12")))
+  (check "hstu plan" (equal (hpall 4 64 512 64 'bf16 t) '((("ALLOC bf16 131072 UNINIT"
+    "KERNEL_LAUNCH 7 1 8 4 128 1 1 0 15 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 r:bf16:p:3 r:bf16:p:4 r:i32:p:5 w:bf16:r:0 s:u32:4 s:u32:8 s:u32:64 s:u32:512 s:u32:64 s:u32:1 s:f32:0.125 s:f32:0.0")
+    (0) 6 (1 8 4) 128 "alien_hstu_prefix_tc_bf16_d64" (59673 1151602080068239) 128 0) (1 8 4)
+    "alien_hstu_prefix_tc_bf16_d64" t nil)))
+  (check "fp8 plan" (equal (fpplan (fp/fp8-quant-tensor-plan-build (fpc 'bf16 'e4m3 19 37)
+                              (refs (list "x" "q" "inv_scale") 0 (map)) (fpkids 'bf16 'e4m3)))
+                            '(("ALLOC f32 1 UNINIT" "KERNEL_LAUNCH 1 1 1 1 256 1 1 0 4 r:bf16:p:0 w:f32:r:0 s:u32:703 s:u32:1" "ALLOC f32 1 UNINIT"
+    "ALLOC f32 1 UNINIT" "ALLOC f32 1 UNINIT"
+    "KERNEL_LAUNCH 2 1 1 1 256 1 1 0 7 r:f32:r:0 w:f32:r:2 w:f32:r:3 w:f32:r:4 s:u32:1 s:f32:448.0 s:f32:1.0e-12"
+    "ALLOC u8 703 UNINIT" "KERNEL_LAUNCH 3 1 1 1 256 1 1 0 4 r:bf16:p:0 r:f32:r:3 w:u8:r:6 s:u32:703") (6 2 3 4) ("q" "amax"
+    "scale" "inv_scale") 6 nil nil)))
+  (check "ptx text" (and (fx>= (string-find (fm/fsm-all-ptx) "alien_fsm_argmax_fp16_kernel" 0) 0)
+                         (fx>= (string-find (fm/fsm-mask-ptx) "0xFF800000" 0) 0)
+                         (fx>= (string-find (ob/gbdt-hist-build-ptx-for "sm_80") "gbdt_hist_build_u8" 0) 0)
+                         (fx>= (string-find (mt/mtgbdt-find-split-ptx-for "sm_80") "L_GAIN:" 0) 0)
+                         (fx>= (string-find (hp/hstu-prefix-ptx-for "sm_80" 'bf16 64) "alien_hstu_prefix_tc_bf16_d64" 0) 0)
+                         (fx>= (string-find (mm/mmoe-tower01-tc-fwd-ptx-for "sm_80" 'bf16) "mmoe_tower01_tc_fwd_bf16" 0) 0)
+                         (fx>= (string-find (fp/fp8-quant-tensor-ptx-for "sm_90" 'bf16 'e4m3) "cvt.rn.satfinite.e4m3x2.f32" 0) 0)
+                         (fx>= (string-find (lw/gbdt-lw-infer-ptx-for "sm_100") ".version 8.6" 0) 0)))
+  (check "deep lens" (equal (jp/jagged-hstu-lens-error (zeros 500000 nil) 0 8)
+                            "batch count exceeds CUDA gridDim.z limit 65535"))
+  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (print "M66_CPU_OPT_HOT_BATCH20_OK")
+  0)

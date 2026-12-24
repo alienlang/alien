@@ -91,6 +91,7 @@
             (au/ins-s "ld.param.u64 %rd1, [p_q]|ld.param.u64 %rd10, [p_q_len]|ld.param.u64 %rd2, [p_kp]|ld.param.u64 %rd11, [p_kp_len]|ld.param.u64 %rd3, [p_vp]|ld.param.u64 %rd12, [p_vp_len]|ld.param.u64 %rd4, [p_kc]|ld.param.u64 %rd13, [p_kc_len]|ld.param.u64 %rd5, [p_vc]|ld.param.u64 %rd14, [p_vc_len]|ld.param.u64 %rd6, [p_plens]|ld.param.u64 %rd15, [p_plens_len]|ld.param.u64 %rd7, [p_out]|ld.param.u64 %rd16, [p_out_len]|ld.param.u32 %r20, [p_b]|ld.param.u32 %r21, [p_h]|ld.param.u32 %r22, [p_c]|ld.param.u32 %r23, [p_max_lp]|ld.param.u32 %r24, [p_d]|ld.param.u32 %r25, [p_include_self]|ld.param.f32 %f30, [p_scale]|ld.param.f32 %f31, [p_inv_norm]"))))
 
   ;; Emit fail-closed 719 traps on launch dims, grid, 64-bit buffer bounds, alignment, and prefix_lens[b].
+  ;; @opt-hot
   (def- prefix-guards ((dt sym) (bm i64) (spec-d i64)) -> (list str)
     (let ((em (if (eq dt 'f32) "3" "1")) (esh (if (eq dt 'f32) "2" "1")) (bm-m1 (str (fx- bm 1))) (bm-sh (if (fx= bm 64) "6" "2"))
           (dchk (if (fx> spec-d 0) (cat "setp.ne.u32 %p1, %r24, " (str spec-d) "|or.pred %p0, %p0, %p1")
@@ -116,6 +117,7 @@
           (au/ins-s (cat "mov.b32 %w0, 0|mov.b32 %w1, 0|mov.b32 %w2, 0|mov.b32 %w3, 0|@%p1 ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%rd30]|" p2 "st.shared.v4.u32 [%r43], {%w0, %w1, %w2, %w3}"))))))
 
   ;; Emit full 16-bit tile load (n-rows x D) into smem[smem-off..] with 128-bit fast path + 2B scalar fallback.
+  ;; @opt-hot
   (def- tc-load-tile ((tag str) (n-rows i64) (d i64) (ptr-reg str) (base-reg str) (lim-reg str) (smem-off i64)) -> (list str)
     (let* ((n-dt (fx/ d 8)) (s-stride (fx+ (fx* d 2) 16)) (total (fx* n-rows n-dt)) (n-p (ceil-div total 128)))
       (au/cat-lines
@@ -126,6 +128,7 @@
               (list (cat "L_ld_" tag "_done:"))))))
 
   ;; Emit Q@K^T Tensor Core MMA loop over ks=0..(D/16-1).
+  ;; @opt-hot
   (def- tc-qk-mma ((dt sym) (d i64)) -> (list str)
     (let ((mma-op (cat "mma.sync.aligned.m16n8k16.row.col.f32." (str dt) "." (str dt) ".f32"))
           (half-k (str (fx* 16 (fx+ (fx* d 2) 16)))))
@@ -231,6 +234,7 @@
               (tc-epilogue dt d) (au/raw-s "L_end:|  ret;|}")))))
 
   ;; Emit cooperative FP32 SMEM load of 32xD tile from ptr-reg into smem[smem-off..].
+  ;; @opt-hot
   (def- f32-load-tile ((tag str) (d i64) (ptr-reg str) (smem-off i64)) -> (list str)
     (let* ((n-v4 (fx/ d 4)) (sh (if (fx= d 64) "4" "5")) (msk (str (fx- n-v4 1))) (n-p (fx/ (fx* 32 n-v4) 128))
            (rb (str (fx* d 4))) (so (str smem-off)))
@@ -289,6 +293,7 @@
     (au/ins-s (cat "add.u32 %r40, %r2, " (str (fx* j 32)) "|setp.lt.u32 %p1, %r40, %r24|and.pred %p1, %p1, " vp "|shl.b32 %r41, %r40, " esh "|cvt.u64.u32 %rd31, %r41|add.u64 %rd31, %rd30, %rd31")))
 
   ;; Emit one dot(q, K_row) -> silu*inv_norm -> o += w*V_row step for general fallback.
+  ;; @opt-hot
   (def- gen-kv-step ((dt sym) (k-ptr str) (v-ptr str) (row-reg str) (vp str)) -> (list str)
     (let ((esh (if (eq dt 'f32) "2" "1")))
       (au/cat-lines

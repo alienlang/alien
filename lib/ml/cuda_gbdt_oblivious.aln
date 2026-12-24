@@ -22,7 +22,6 @@
   (import common_util :as _cu)
   (import ml.cuda_ptx_util :as u)
   (import ml.cuda_moe_route_fused :as mr)
-
   (export GbdtCudaCfg make-gbdtcudacfg gbdtcudacfg-p
           gbdtcudacfg-n-rows gbdtcudacfg-n-feats gbdtcudacfg-n-bins
           gbdtcudacfg-depth gbdtcudacfg-n-tiles gbdtcudacfg-loss
@@ -119,6 +118,7 @@
          (or (and (fx>= d 0) (fx< d 2139095040)) (fx= d 2147483648))))
 
   ;; True iff GbdtCudaCfg satisfies all host and device PTX dimension, overflow, and finite-hyperparameter bounds.
+  ;; @opt-hot
   (def gbdt-cfg-ok-p ((c GbdtCudaCfg)) -> bool
     (let ((nr (gbdtcudacfg-n-rows c))
           (nf (gbdtcudacfg-n-feats c))
@@ -177,7 +177,6 @@
   (def gbdt-zero-u32-name () -> str "gbdt_zero_u32")
   (def gbdt-infer-name () -> str "gbdt_oblivious_infer_u8")
 
-  ;; =========================================================================
   (def gbdt-quantize-ptx-for ((arch str)) -> str
     (let ((_a (check-arch! "gbdt-quantize-ptx-for" arch)))
       (cat (ptx-hdr arch)
@@ -191,7 +190,6 @@
                        "  shl.b64 %off, %off, 2; add.u64 %addr, %pc, %off; ld.global.f32 %cv, [%addr];|  setp.gt.f32 %p1, %xv, %cv;|  @%p1 add.u32 %lo, %mid, 1;|  @!%p1 mov.u32 %hi, %mid;|  bra Q_BSEARCH;|Q_PACK:|  shl.b32 %sh, %k, 3; shl.b32 %lo, %lo, %sh; or.b32 %pack, %pack, %lo;|Q_NEXTK:|  add.u32 %k, %k, 1; bra Q_KLOOP;|Q_STORE:|  mul.wide.u32 %off, %f, %nw; cvt.u64.u32 %req, %w; add.u64 %off, %off, %req;|  shl.b64 %off, %off, 2; add.u64 %addr, %po, %off; st.global.u32 [%addr], %pack;|Q_RET:|  ret;|}")))))))
   (def gbdt-quantize-ptx () -> str (gbdt-quantize-ptx-for "sm_80"))
 
-  ;; =========================================================================
   (def gbdt-grad-hess-ptx-for ((arch str) (loss sym)) -> str
     (let ((_a (check-arch! "gbdt-grad-hess-ptx-for" arch))
           (nm (gbdt-grad-hess-name loss))
@@ -213,6 +211,7 @@
   (def gbdt-grad-hess-ptx ((loss sym)) -> str (gbdt-grad-hess-ptx-for "sm_80" loss))
 
   ;; Shared zeroing kernel PTX builder for u64 (is-u64=t) and u32 (is-u64=nil).
+  ;; @opt-hot
   (def- zero-u-ptx-for ((who str) (arch str) (is-u64 bool)) -> str
     (let ((_a (check-arch! who arch))
           (nm (if is-u64 "gbdt_zero_u64" "gbdt_zero_u32"))
@@ -230,7 +229,8 @@
   ;; PTX module for vectorized u64 buffer zeroing targeting arch.
   (def gbdt-zero-u64-ptx-for ((arch str)) -> str (zero-u-ptx-for "gbdt-zero-u64-ptx-for" arch t))
   (def gbdt-zero-u64-ptx () -> str (gbdt-zero-u64-ptx-for "sm_80"))
-  ;; =========================================================================
+  ;; Emits one warp butterfly step for the s64 gradient and Hessian pair.
+  ;; @opt-hot
   (def- ptx-bfly-u64-step ((d i64)) -> (list str)
     (let ((ds (str d)))
       (u/il (cat "mov.b64 {%glo, %ghi}, %ag; mov.b64 {%hlo, %hhi}, %ah|shfl.sync.bfly.b32 %oglo, %glo, " ds
@@ -264,7 +264,6 @@
                        "  add.u64 %ag, %ag, %g64; add.u64 %ah, %ah, %h64;|  add.u32 %k, %k, 1; bra HB_CP_LOOP;|HB_CP_DONE:|  or.b64 %old, %ag, %ah; setp.eq.u64 %p1, %old, 0; @%p1 bra HB_FNEXT;|  cvt.u64.u32 %off, %s; add.u64 %off, %req, %off; shl.b64 %off, %off, 4;|  add.u64 %addr, %ph, %off;|  red.global.add.u64 [%addr], %ag;|  red.global.add.u64 [%addr+8], %ah;|HB_FNEXT:|  add.u32 %s, %s, 256; bra HB_FLUSH;|HB_RET:|  ret;|}")))))))
   (def gbdt-hist-build-ptx () -> str (gbdt-hist-build-ptx-for "sm_80"))
 
-  ;; =========================================================================
   (def gbdt-find-split-ptx-for ((arch str)) -> str
     (let ((_a (check-arch! "gbdt-find-split-ptx-for" arch)))
       (cat (ptx-hdr arch)
@@ -285,7 +284,6 @@
                        "  add.u32 %j, %j, 1; bra FS_ARGMAX;|FS_WRITE:|  cvt.rn.f32.f64 %outg, %bestg;|  cvt.u64.u32 %off, %f; shl.b64 %off, %off, 2;|  add.u64 %addr, %pbg, %off; st.global.f32 [%addr], %outg;|  add.u64 %addr, %pbb, %off; st.global.u32 [%addr], %bb;|  bra FS_RET;|FS_SKIP:|  setp.ne.u32 %p0, %tidx, 0; @%p0 bra FS_RET;|  cvt.u64.u32 %off, %f; shl.b64 %off, %off, 2;|  add.u64 %addr, %pbg, %off; st.global.f32 [%addr], 0fC0000000;|  add.u64 %addr, %pbb, %off; st.global.u32 [%addr], 0;|FS_RET:|  ret;|}")))))))
   (def gbdt-find-split-ptx () -> str (gbdt-find-split-ptx-for "sm_80"))
 
-  ;; =========================================================================
   (def gbdt-advance-leaf-ptx-for ((arch str)) -> str
     (let ((_a (check-arch! "gbdt-advance-leaf-ptx-for" arch)))
       (cat (ptx-hdr arch)
@@ -301,7 +299,6 @@
   (def gbdt-zero-u32-ptx-for ((arch str)) -> str (zero-u-ptx-for "gbdt-zero-u32-ptx-for" arch nil))
   (def gbdt-zero-u32-ptx () -> str (gbdt-zero-u32-ptx-for "sm_80"))
 
-  ;; =========================================================================
   (def gbdt-pick-feat-ptx-for ((arch str)) -> str
     (let ((_a (check-arch! "gbdt-pick-feat-ptx-for" arch)))
       (cat (ptx-hdr arch)
@@ -314,7 +311,6 @@
                        "  add.u64 %addr, %pbg, %off; ld.global.f32 %cg, [%addr];|  setp.gt.f32 %p1, %cg, %bestg;|  @!%p1 bra PF_NEXT;|  mov.f32 %bestg, %cg; mov.u32 %bf, %f;|  add.u64 %addr, %pbb, %off; ld.global.u32 %bb, [%addr];|PF_NEXT:|  add.u32 %f, %f, 1; bra PF_LOOP;|PF_STORE:|  cvt.u64.u32 %off, %lvl; shl.b64 %off, %off, 2;|  add.u64 %addr, %pof, %off; st.global.u32 [%addr], %bf;|  add.u64 %addr, %pob, %off; st.global.u32 [%addr], %bb;|  ret;|}")))))))
   (def gbdt-pick-feat-ptx () -> str (gbdt-pick-feat-ptx-for "sm_80"))
 
-  ;; =========================================================================
   (def gbdt-advance-leaf-dev-ptx-for ((arch str)) -> str
     (let ((_a (check-arch! "gbdt-advance-leaf-dev-ptx-for" arch)))
       (cat (ptx-hdr arch)
@@ -328,7 +324,6 @@
                        "  setp.gt.u32 %p1, %bin, %bb; selp.u32 %bit, 1, 0, %p1;|  cvt.u64.u32 %off, %r; shl.b64 %off, %off, 2; add.u64 %addr, %plf, %off;|  ld.global.u32 %lf, [%addr]; shl.b32 %lf, %lf, 1; or.b32 %lf, %lf, %bit;|  st.global.u32 [%addr], %lf;|  shr.u32 %word, %word, 8; add.u32 %k, %k, 1; bra ALD_KLOOP;|ALD_RET:|  ret;|}")))))))
   (def gbdt-advance-leaf-dev-ptx () -> str (gbdt-advance-leaf-dev-ptx-for "sm_80"))
 
-  ;; =========================================================================
   (def gbdt-leaf-totals-ptx-for ((arch str)) -> str
     (let ((_a (check-arch! "gbdt-leaf-totals-ptx-for" arch)))
       (cat (ptx-hdr arch)
@@ -343,7 +338,6 @@
                        "  red.global.add.u64 [%addr], %g64;|  red.global.add.u64 [%addr+8], %h64;|LT_RET:|  ret;|}")))))))
   (def gbdt-leaf-totals-ptx () -> str (gbdt-leaf-totals-ptx-for "sm_80"))
 
-  ;; =========================================================================
   (def gbdt-compute-leaves-ptx-for ((arch str)) -> str
     (let ((_a (check-arch! "gbdt-compute-leaves-ptx-for" arch)))
       (cat (ptx-hdr arch)
@@ -357,7 +351,6 @@
                        "  setp.gt.f64 %p2, %den, 0d0000000000000000; and.pred %p1, %p1, %p2;|  mov.f64 %val, 0d0000000000000000;|  @%p1 div.rn.f64 %val, %gv, %den; @%p1 mul.f64 %val, %val, %lr; @%p1 neg.f64 %val, %val;|  cvt.rn.f32.f64 %out, %val;|  cvt.u64.u32 %off, %tidx; shl.b64 %off, %off, 2; add.u64 %addr, %pv, %off;|  st.global.f32 [%addr], %out;|CL_RET:|  ret;|}")))))))
   (def gbdt-compute-leaves-ptx () -> str (gbdt-compute-leaves-ptx-for "sm_80"))
 
-  ;; =========================================================================
   (def gbdt-apply-leaves-ptx-for ((arch str)) -> str
     (let ((_a (check-arch! "gbdt-apply-leaves-ptx-for" arch)))
       (cat (ptx-hdr arch)
@@ -370,7 +363,6 @@
                        "  setp.ge.u32 %p0, %lf, %nl; @%p0 bra AP_RET;|  cvt.u64.u32 %req, %lf; shl.b64 %req, %req, 2; add.u64 %addr, %pv, %req;|  ld.global.f32 %dv, [%addr];|  add.u64 %addr, %pp, %off; ld.global.f32 %z, [%addr];|  add.f32 %z, %z, %dv; st.global.f32 [%addr], %z;|AP_RET:|  ret;|}")))))))
   (def gbdt-apply-leaves-ptx () -> str (gbdt-apply-leaves-ptx-for "sm_80"))
 
-  ;; =========================================================================
   (def gbdt-infer-ptx-for ((arch str)) -> str
     (let ((_a (check-arch! "gbdt-infer-ptx-for" arch)))
       (cat (ptx-hdr arch)
@@ -387,7 +379,6 @@
                        "  cvt.u64.u32 %off, %r; shl.b64 %off, %off, 2; add.u64 %addr, %po, %off;|  st.global.f32 [%addr], %acc;|INF_RET:|  ret;|}")))))))
   (def gbdt-infer-ptx () -> str (gbdt-infer-ptx-for "sm_80"))
 
-  ;; =========================================================================
   (def gbdt-all-kernels-for ((arch str)) -> (list GbdtKSpec)
     (let ((_a (check-arch! "gbdt-all-kernels-for" arch)))
       (list
@@ -479,6 +470,7 @@
       (make-gbdtplan (reverse (mr/mpe-rev p6)) (list vr) (list "leaf_vals") (fx+ vr 1))))
 
   ;; Recursive level loop emitter for single-CUDA-Graph full depth-D oblivious tree growth.
+  ;; @opt-hot
   (def- emit-tree-levels ((c GbdtCudaCfg) (lvl i64) (dep i64) (rq str) (rc str) (kids (map str i64))
                           (lfr i64) (ghr i64) (hr i64) (bgr i64) (bbr i64) (tfr i64) (tbr i64)
                           (pe mr/Mpe)) -> mr/Mpe
