@@ -1535,19 +1535,18 @@
 ;; consistent (flags 0, gpa advanced by exactly the size consumed). Returns 0 to call again, 1 to stop (EINTR / EAGAIN
 ;; retry budget spent), 2 when KVM lacks the ioctl (ENOSYS / EOPNOTSUPP), 3 on any other error, -1 on malformed
 ;; progress, and -2 on a success without progress or past the step budget.
-(def vmm_prefault_step ((pf (slice u8)) (st (slice u8 mut)) (r i64) (err i64)) -> i64
-  (if (or (< (len pf) 24) (< (len st) 56)) (return -1))
+;; Scalar core of vmm_prefault_step taking unpacked (ng, ns, fl) from struct kvm_pre_fault_memory.
+(def vmm_prefault_step_sc ((ng i64) (ns i64) (fl i64) (st (slice u8 mut)) (r i64) (err i64)) -> i64
+  (if (< (len st) 56) (return -1))
   (let* ((bg i64 (load-u64 st 0))
          (bs i64 (load-u64 st 8))
-         (ng i64 (load-u64 pf 0))
-         (ns i64 (load-u64 pf 8))
          (adv i64 (- bs ns))
          (steps i64 (load-u64 st 16))
          (consec i64 (load-u64 st 24))
          (total i64 (load-u64 st 32))
          (budget i64 (load-u64 st 40)))
     (put-u64! st 48 0)
-    (if (or (!= (load-u64 pf 16) 0) (u> ns bs) (u< ng bg) (!= (- ng bg) adv) (!= (bit-and (bit-or ng ns) 4095) 0))
+    (if (or (!= fl 0) (u> ns bs) (u< ng bg) (!= (- ng bg) adv) (!= (bit-and (bit-or ng ns) 4095) 0))
       (return -1))
     (put-u64! st 0 ng)
     (put-u64! st 8 ns)
@@ -1566,6 +1565,10 @@
         (put-u64! st 32 (+ total 1))
         (return (if (>= (+ total 1) 256) 1 0))))
     (return 3)))
+
+(def vmm_prefault_step ((pf (slice u8)) (st (slice u8 mut)) (r i64) (err i64)) -> i64
+  (if (< (len pf) 24) (return -1))
+  (return (call-leaf vmm_prefault_step_sc (load-u64 pf 0) (load-u64 pf 8) (load-u64 pf 16) st r err)))
 
 ;; Copies s into out[pos..); returns the new position.
 (def vmm_put_bytes ((out (slice u8 mut)) (pos i64) (s (slice u8))) -> i64
