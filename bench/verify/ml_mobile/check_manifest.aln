@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/ml_mobile/check_manifest.aln -- Wave 1 formal-verification manifest gate for ml_mobile
-;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.1 and Appendix B).
+;;; (docs/designs/ml/alien-ml-mobile-design.md, Section 10.1 and Appendix B).
 ;;;
 ;;; Verifies (fail closed):
 ;;;   1. Lean 4 binary is present and its version + commit match bench/verify/ml_mobile/theorems.txt.
@@ -11,9 +11,9 @@
 ;;;      guillemets, with no leading closing delimiters) are stripped with an independent raw-byte diff check,
 ;;;      replaced by `#print axioms _root_.<name>` for every parsed public theorem, and audited through
 ;;;      bench/verify/run_verify.aln --verify-acr-file with exact public-theorem count equality.
-;;;   5. On the UNEDITED snapshot, a Lean 4 kernel frontend runner (`Lean.Elab.runFrontend`) verifies Init-only
+;;;   5. On the UNEDITED snapshot, a Lean 4 kernel frontend runner (`Lean.Elab.runFrontend`) verifies role-specific
 ;;;      imports and dumps the transitive elaborated obligation closure of every required theorem (`ci.type` for the
-;;;      root theorem, `ci.type` + `ci.value?` + constructors/projections/recursors for all reachable file-local
+;;;      root theorem, `ci.type` + `ci.value?` + constructors/projections/recursors for local and verified imported
 ;;;      constants including `def`, `private def`, `abbrev`, `structure`, `inductive`, `class`, `instance`, `opaque`)
 ;;;      under `pp.all = true` directly to per-theorem files (zero stdout marker parsing), whose SHA-256 must match
 ;;;      the pinned digests in theorems.txt.
@@ -395,13 +395,13 @@
 ;; ---- Kernel-elaborated obligation-closure runner (Lean.Elab.runFrontend on UNEDITED snapshot) ----
 
 ;; Lean 4.36.0 metaprogram run via `lean --run` on a snapshot file:
-;;   1. Verifies the snapshot imports ONLY `Init` (rejects `Std`, `Lean`, or external modules).
+;;   1. Besides Init, allow only AlienPrelude for [E] or the paired contract for [M], before loading imports.
 ;;   2. Elaborates the exact snapshot bytes with deterministic module name `modName`.
 ;;   3. For each required theorem `tStr`, asserts it is a `.thmInfo`, checks via `Lean.collectAxioms`
 ;;      that its axioms are strictly within `{propext, Classical.choice, Quot.sound}` (rejecting `sorryAx`
-;;      and custom axioms), and walks `Expr.getUsedConstants` transitively over all file-local constants:
+;;      and custom axioms), and walks `Expr.getUsedConstants` through local and verified imported constants:
 ;;      - root theorem: `ci.type` ONLY (so proof tactics are not hashed, while `let`/`have`/`ensures` ARE!);
-;;      - all other reachable file-local constants (`def`, `private def`, `abbrev`, `structure`, `inductive`,
+;;      - all other reachable non-theorem constants (`def`, `private def`, `abbrev`, `structure`, `inductive`,
 ;;        `class`, `instance`, `opaque`, `axiom`, constructors, structure projections, recursors): BOTH
 ;;        `ci.type` AND `ci.value?`!
 ;;   4. Pretty-prints every constant in canonical sorted order with `pp.all = true`, `pp.maxSteps = 100000000`,
@@ -428,18 +428,22 @@
       "  enableInitializersExecution"
       "  initSearchPath (<- findSysroot)"
       "  match args with"
-      "  | snapPath :: modName :: outDir :: targets =>"
+      "  | snapPath :: modName :: allowed :: outDir :: targets =>"
       "    let input <- IO.FS.readFile snapPath"
+      "    let (imports, _, _) <- Elab.parseImports input"
+      "    for imp in imports do"
+      "      if imp.module != `Init && imp.module != Name.mkSimple allowed then"
+      "        throw (IO.userError s!\"forbidden import for {modName}: {imp.module}\")"
       "    let opts : Options := {}"
       "    let some env <- Elab.runFrontend input opts modName (Name.mkSimple modName)"
       "      | throw (IO.userError s!\"elaboration failed for {modName}\")"
-      "    for imp in env.header.imports do"
-      "      if imp.module != `Init then"
-      "        throw (IO.userError s!\"forbidden non-Init import: {imp.module}\")"
+      "    let model := env.getModuleIdx? `AlienPrelude"
+      "    let paired := if allowed == \"Init\" then none else env.getModuleIdx? (Name.mkSimple allowed)"
       "    let ppOpts := ((((opts.setBool `pp.all true).set `pp.maxSteps (100000000 : Nat)).setBool `pp.deepTerms true).setBool `pp.rawOnError true).set `maxRecDepth (100000 : Nat)"
       "    let mut idx := 0"
       "    for tStr in targets do"
       "      let tName := tStr.toName"
+      "      if (env.getModuleIdxFor? tName).isSome then throw (IO.userError s!\"imported theorem {tStr}\")"
       "      let some rootCi := env.find? tName | throw (IO.userError s!\"missing theorem {tStr}\")"
       "      match rootCi with"
       "      | .thmInfo _ => pure ()"
@@ -456,7 +460,8 @@
       "        queue := queue.tail!"
       "        if seen.contains n then continue"
       "        seen := seen.insert n"
-      "        if env.getModuleIdxFor? n == none then"
+      "        let owner := env.getModuleIdxFor? n"
+      "        if owner.isNone || owner == model || owner == paired then"
       "          if let some c := env.find? n then"
       "            locals := n :: locals"
       "            let mut used := c.type.getUsedConstants"
@@ -504,7 +509,7 @@
       "              lines := lines.push s!\"val {n} := {sVal}\""
       "      IO.FS.writeFile s!\"{outDir}/ob_{idx}.txt\" (\"\\n\".intercalate lines.toList ++ \"\\n\")"
       "      idx := idx + 1"
-      "  | _ => throw (IO.userError \"usage: snap mod outDir targets...\")")
+      "  | _ => throw (IO.userError \"usage: snap mod allowed outDir targets...\")")
     "\n"))
 
 ;; Lowercase hex encoding of raw bytes.
@@ -531,20 +536,74 @@
             (cons nil (cons (cat "empty obligation closure for " tn) acc))
             (read-dumped-hashes (cdr tnames) out-dir (fx+ idx 1) (put acc tn (hex-bytes (sha256 txt))))))))))
 
+;; The module identity comes from the canonical file, never its namespace or a user-supplied suffix.
+(def- allowed-import ((mod str) (pairs (list (list str)))) -> str
+  (if (null pairs)
+    "Init"
+    (let ((contract (at (car pairs) 2)))
+      (cond
+        ((equal mod contract) "AlienPrelude")
+        ((equal mod (s/replace-all contract "Contracts" "Proofs")) contract)
+        (t (allowed-import mod (cdr pairs)))))))
+
+;; Compile only in the new private directory. Never consume an olean supplied by a caller.
+(def- compile-snapshot ((lean str) (dir str) (mod str)) -> (pair bool str) (!fs !fs-ro !exec)
+  (let* ((base (cat dir "/" mod))
+         (argv (list lean "-j" "1" "-DwarningAsError=true" "-R" dir "-o" (cat base ".olean") (cat base ".lean")))
+         (r (sh/exec-in-dir "." (list (cons "LEAN_PATH" dir)) argv "")))
+    (if (fx= (at r 0) 0)
+      (cons t dir)
+      (cons nil (cat "failed to compile " mod ".lean: " (at r 1) (at r 2))))))
+
+;; The parent reads the tracked prelude once. Workers copy only that source, recheck it, and build privately.
+(def- check-prelude ((dir str)) -> (pair bool str) (!fs !fs-ro !exec)
+  (let* ((fresh (cat dir "/fresh.lean"))
+         (r (sh/exec-cmd (list "build/alien-lean" "--emit-prelude" "--out" fresh) "")))
+    (cond
+      ((not (fx= (at r 0) 0)) (cons nil (cat "alien-lean --emit-prelude failed: " (at r 1) (at r 2))))
+      ((not (equal (read-file fresh) (read-file (cat dir "/AlienPrelude.lean"))))
+       (cons nil "AlienPrelude.lean differs from alien-lean --emit-prelude"))
+      (t (cons t dir)))))
+
+(def- prepare-prelude ((lean str) (dir str) (source-dir str) (need-olean bool)) -> (pair bool str) (!fs !fs-ro !exec)
+  (let ((src (cat source-dir "/AlienPrelude.lean")))
+    (if (not (sh/file-p src))
+      (cons nil "missing AlienPrelude.lean source snapshot")
+      (let* ((_ (write-file (cat dir "/AlienPrelude.lean") (read-file src)))
+             (fresh (check-prelude dir)))
+        (if (and (car fresh) need-olean) (compile-snapshot lean dir "AlienPrelude") fresh)))))
+
+;; [M] files currently need only Init. If one imports its pair, stage the fresh extraction, not a caller's olean.
+;; The text check only avoids unnecessary builds; Lean's parsed header enforces the actual allowlist.
+(def- stage-pair ((lean str) (dir str) (allowed str) (pairs (list (list str)))) -> (pair bool str) (!fs !fs-ro !exec)
+  (cond
+    ((null pairs) (cons nil "unknown paired contract"))
+    ((not (equal allowed (at (car pairs) 2))) (stage-pair lean dir allowed (cdr pairs)))
+    (t (let* ((path (cat dir "/" allowed ".lean"))
+              (cmd (list "build/alien-lean" "--file" (car (car pairs)) "--module" allowed "--import-prelude" "--out" path))
+              (r (sh/exec-cmd cmd "")))
+         (if (fx= (at r 0) 0) (compile-snapshot lean dir allowed)
+           (cons nil (cat "paired extraction failed: " (at r 1) (at r 2))))))))
+
 ;; Run the Lean kernel obligation dumper on an UNEDITED snapshot file `snap-path` with canonical module `mod-name`.
-(def- obligation-hashes-kernel ((lean str) (snap-path str) (mod-name str) (tnames (list str)) (dir str) (tag str))
+(def- obligation-hashes-kernel ((lean str) (snap-path str) (mod-name str) (tnames (list str)) (dir str) (pdir str) (tag str))
   -> (pair bool (pair str (map str str))) (!io !fs !fs-ro !exec)
-  (if (null tnames)
-    (cons t (cons "" (map)))
-    (let* ((dumper (cat dir "/ob_dump.lean"))
-           (_d (if (sh/file-p dumper) nil (write-file dumper (lean-ob-dumper-src))))
-           (out-dir (cat dir (cat "/ob_" tag)))
-           (_m (sh/mkdir-p out-dir))
-           (argv (append (list lean "--run" dumper snap-path mod-name out-dir) tnames))
-           (r (sh/exec-cmd argv "")))
-      (if (not (fx= (at r 0) 0))
-        (cons nil (cons (cat "kernel obligation dump failed for " (cat mod-name (cat ": " (cat (at r 1) (at r 2))))) (map)))
-        (read-dumped-hashes tnames out-dir 0 (map))))))
+  (let* ((allowed (allowed-import mod-name (contract-pairs)))
+         (pair-r (if (and (not (equal allowed "Init")) (not (equal allowed "AlienPrelude"))
+                          (s/contains (read-file snap-path) allowed))
+                   (stage-pair lean pdir allowed (contract-pairs))
+                   (cons t pdir))))
+    (if (not (car pair-r))
+      (cons nil (cons (cdr pair-r) (map)))
+      (let* ((dumper (cat dir "/ob_dump.lean"))
+             (_d (if (sh/file-p dumper) nil (write-file dumper (lean-ob-dumper-src))))
+             (out-dir (cat dir "/ob_" tag))
+             (_m (sh/mkdir-p out-dir))
+             (argv (append (list lean "-j" "1" "--run" dumper snap-path mod-name allowed out-dir) tnames))
+             (r (sh/exec-in-dir "." (list (cons "LEAN_PATH" pdir)) argv "")))
+        (if (not (fx= (at r 0) 0))
+          (cons nil (cons (cat "kernel obligation dump failed for " mod-name ": " (at r 1) (at r 2)) (map)))
+          (read-dumped-hashes tnames out-dir 0 (map)))))))
 
 ;; ---- Auditing one snapshot via run_verify.aln --verify-acr-file + kernel obligation hashing ----
 
@@ -613,8 +672,8 @@
 ;; Audit one private UNEDITED snapshot file `raw-snap` (whose contents are already in `raw`) with explicit
 ;; parsed theorem list `names` (allowing negative tests to inject bad parser outputs).
 ;; Binds `raw-snap` to `edited` by requiring BOTH to pass kernel obligation extraction (standard axioms only,
-;; Init-only imports, zero truncation) with IDENTICAL SHA-256 hashes matching `theorems.txt`.
-(def- audit-snapshot ((lean str) (raw-snap str) (raw str) (mod-name str) (names (list str)) (reqs (list ReqEntry)) (dir str) (tag str))
+;; role-specific imports, zero truncation) with IDENTICAL SHA-256 hashes matching `theorems.txt`.
+(def- audit-snapshot ((lean str) (raw-snap str) (raw str) (mod-name str) (names (list str)) (reqs (list ReqEntry)) (dir str) (pdir str) (tag str))
   -> (pair bool str) (!io !fs !fs-ro !exec)
   (let* ((st (strip-print-axioms raw))
          (stripped (car st))
@@ -639,8 +698,8 @@
                (if (not (null miss))
                  (cons nil (cat tag (cat ": missing required theorem " (car miss))))
                  (let* ((tnames (req-names reqs))
-                        (br-raw (obligation-hashes-kernel lean raw-snap mod-name tnames dir (cat tag "_raw")))
-                        (br-ed (obligation-hashes-kernel lean snap mod-name tnames dir (cat tag "_ed"))))
+                        (br-raw (obligation-hashes-kernel lean raw-snap mod-name tnames dir pdir (cat tag "_raw")))
+                        (br-ed (obligation-hashes-kernel lean snap mod-name tnames dir pdir (cat tag "_ed"))))
                    (cond
                      ((not (car br-raw)) (cons nil (car (cdr br-raw))))
                      ((not (car br-ed)) (cons nil (car (cdr br-ed))))
@@ -730,7 +789,7 @@
            (mod (car (cdr (cdr pr))))
            (snap (get-or snaps committed ""))
            (out (cat dir (cat "/ext_" (cat mod ".lean"))))
-           (r (sh/exec-cmd (list "build/alien-lean" "--file" src "--module" mod "--out" out) "")))
+           (r (sh/exec-cmd (list "build/alien-lean" "--file" src "--module" mod "--import-prelude" "--out" out) "")))
       (cond
         ((fx= (len snap) 0)
          (print-err (cat "[FAIL] extraction drift: missing snapshot for " committed))
@@ -744,19 +803,19 @@
         (t (print (cat "[PASS] extraction fresh: " committed)) (check-extraction-drift (cdr pairs) snaps dir))))))
 
 ;; Print pinned manifest entries for --print-hashes, using the kernel obligation dumper on snapshots.
-(def- print-hashes-files ((lean str) (files (list str)) (snaps (map str str)) (reqs (list ReqEntry)) (dir str) (idx i64))
+(def- print-hashes-files ((lean str) (files (list str)) (snaps (map str str)) (reqs (list ReqEntry)) (dir str) (pdir str) (idx i64))
   -> i64 (!io !fs !fs-ro !exec)
   (if (null files)
     0
     (let* ((f (car files)) (f-reqs (reqs-for-file f reqs)))
       (if (null f-reqs)
-        (print-hashes-files lean (cdr files) snaps reqs dir (fx+ idx 1))
+        (print-hashes-files lean (cdr files) snaps reqs dir pdir (fx+ idx 1))
         (let* ((snap (get-or snaps f f))
-               (br (obligation-hashes-kernel lean snap (mod-name-of f) (req-names f-reqs) dir (cat "ph_" (str idx)))))
+               (br (obligation-hashes-kernel lean snap (mod-name-of f) (req-names f-reqs) dir pdir (cat "ph_" (str idx)))))
           (if (not (car br))
             (progn (print-err (cat "[FAIL] " (car (cdr br)))) 1)
             (progn (emit-file-hashes f-reqs (cdr (cdr br)))
-                   (print-hashes-files lean (cdr files) snaps reqs dir (fx+ idx 1)))))))))
+                   (print-hashes-files lean (cdr files) snaps reqs dir pdir (fx+ idx 1)))))))))
 
 ;; Emit lines for one file's hashes.
 (def- emit-file-hashes ((reqs (list ReqEntry)) (hm (map str str))) -> i64 !io
@@ -766,7 +825,7 @@
       (print (cat (reqentry-file rq) (cat " " (cat (reqentry-name rq) (cat " " (get-or hm (reqentry-name rq) ""))))))
       (emit-file-hashes (cdr reqs) hm))))
 
-;; ---- Self-tests covering all 14 Section 10.1 positive, negative, lexer, and bypass fixtures ----
+;; ---- Section 10.1 positive, negative, lexer, and bypass fixtures ----
 
 ;; Helper: assert negative audit failed with expected diagnostic substring.
 (def- expect-reject ((label str) (res (pair bool str)) (want-sub str)) -> i64 !io
@@ -818,7 +877,31 @@
            (here (if ok 0 (progn (print-err (cat "[FAIL] self-test lexer diff " nm)) 1))))
       (fx+ here (run-lex-cases (cdr cs) dir)))))
 
-;; Run all 14 Section 10.1 positive, negative, lexer, and adversarial regression self-tests; returns failure count.
+;; Test freshness and closure independently. Only this negative fixture compiles a noncanonical model,
+;; in a separate directory that the real audits never search. The unchanged contract must still elaborate.
+(def- test-imported-model ((lean str) (dir str) (snaps (map str str)) (reqs (list ReqEntry)))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let* ((mut (cat dir "/mutant"))
+         (_m (sh/mkdir-p mut))
+         (src (read-file (cat dir "/AlienPrelude.lean")))
+         (bad (s/replace-all src "class AValModel where\n" "class AValModel where\n  extra : Bool\n"))
+         (_w (write-file (cat mut "/AlienPrelude.lean") bad))
+         (drift (expect-reject "mutant prelude" (check-prelude mut) "differs from alien-lean --emit-prelude"))
+         (built (compile-snapshot lean mut "AlienPrelude"))
+         (q (cadr (car (contract-pairs))))
+         (rs (reqs-for-file q reqs))
+         (sp (get-or snaps q "")))
+    (if (or (not (car built)) (null rs) (equal sp ""))
+      (progn (print-err "[FAIL] imported model mutant setup") 1)
+      (let* ((names (req-names rs))
+             (base (obligation-hashes-kernel lean sp (mod-name-of q) names dir dir "model_base"))
+             (changed (obligation-hashes-kernel lean sp (mod-name-of q) names dir mut "model_mut")))
+        (if (and (car base) (car changed) (car (compare-req-hashes rs (cdr (cdr base))))
+                 (not (car (compare-req-hashes rs (cdr (cdr changed))))))
+          (progn (print "[PASS] AValModel mutation rejected by freshness and obligation pins") drift)
+          (progn (print-err "[FAIL] expected only the mutated AValModel to fail the obligation pin") 1))))))
+
+;; Run the Section 10.1 self-tests; return the failure count.
 (def- run-self-test ((lean str) (dir str) (snaps (map str str)) (reqs (list ReqEntry))) -> i64 (!io !fs !fs-ro !exec)
   (let* (;; 1. Multiline string containing column-0 `#print axioms` survives strip byte for byte.
          (ml-src "def s : String := \"line1\n#print axioms fake\nline3\"\ntheorem t1 : True := trivial\n#print axioms t1\n")
@@ -833,47 +916,47 @@
          (mini "namespace Mini\nstructure S where\n  ok : Prop\ndef helper (x : S) : Prop := x.ok\ntheorem goal (x : S) (h : helper x) : x.ok := h\nend Mini\n")
          (mini-p (cat dir "/st_mini.lean"))
          (_wm (write-file mini-p mini))
-         (h0 (obligation-hashes-kernel lean mini-p "Mini" (list "Mini.goal") dir "st_h0"))
+         (h0 (obligation-hashes-kernel lean mini-p "Mini" (list "Mini.goal") dir dir "st_h0"))
          (pin0 (get-or (cdr (cdr h0)) "Mini.goal" ""))
          (req0 (list (make-reqentry "mini.lean" "Mini.goal" pin0)))
          ;; 3. Valid baseline passes.
-         (a3 (audit-snapshot lean mini-p mini "Mini" (list "Mini.goal") req0 dir "st_base"))
+         (a3 (audit-snapshot lean mini-p mini "Mini" (list "Mini.goal") req0 dir dir "st_base"))
          (f3 (if (and (car h0) (car a3)) 0 (progn (print-err (cat "[FAIL] self-test 3 baseline: " (cdr a3))) 1)))
          ;; 4. Def name swapped for theorem fails run_verify coverage.
          (f4 (expect-reject "self-test 4 (def swap)"
-                            (audit-snapshot lean mini-p mini "Mini" (list "Mini.helper") req0 dir "st_def_swap")
+                            (audit-snapshot lean mini-p mini "Mini" (list "Mini.helper") req0 dir dir "st_def_swap")
                             "verify-acr-file rejected"))
          ;; 5. Extra def name beside theorem fails public-theorem count equality.
          (f5 (expect-reject "self-test 5 (extra def)"
-                            (audit-snapshot lean mini-p mini "Mini" (list "Mini.goal" "Mini.helper") req0 dir "st_extra_def")
+                            (audit-snapshot lean mini-p mini "Mini" (list "Mini.goal" "Mini.helper") req0 dir dir "st_extra_def")
                             "public count"))
          ;; 6. Unrelated theorem with same count fails required-theorem check.
          (mini-alt "namespace Mini\nstructure S where\n  ok : Prop\ndef helper (x : S) : Prop := x.ok\ntheorem other : True := trivial\nend Mini\n")
          (alt-p (cat dir "/st_alt.lean"))
          (_wa (write-file alt-p mini-alt))
          (f6 (expect-reject "self-test 6 (wrong name)"
-                            (audit-snapshot lean alt-p mini-alt "Mini" (list "Mini.other") req0 dir "st_wrong_name")
+                            (audit-snapshot lean alt-p mini-alt "Mini" (list "Mini.other") req0 dir dir "st_wrong_name")
                             "missing required theorem"))
          ;; 7. Weakened theorem under same name fails obligation-closure hash.
          (mini-w "namespace Mini\nstructure S where\n  ok : Prop\ndef helper (x : S) : Prop := x.ok\ntheorem goal : True := trivial\nend Mini\n")
          (mw-p (cat dir "/st_weak.lean"))
          (_ww (write-file mw-p mini-w))
          (f7 (expect-reject "self-test 7 (weakened thm)"
-                            (audit-snapshot lean mw-p mini-w "Mini" (list "Mini.goal") req0 dir "st_weak_thm")
+                            (audit-snapshot lean mw-p mini-w "Mini" (list "Mini.goal") req0 dir dir "st_weak_thm")
                             "obligation-closure SHA-256 mismatch"))
          ;; 8. Weakened nested helper `def helper := False` fails obligation-closure hash.
          (mini-hb "namespace Mini\nstructure S where\n  ok : Prop\ndef helper (_x : S) : Prop := False\ntheorem goal (x : S) (h : helper x) : x.ok := False.elim h\nend Mini\n")
          (hb-p (cat dir "/st_hbad.lean"))
          (_wh (write-file hb-p mini-hb))
          (f8 (expect-reject "self-test 8 (weakened helper)"
-                            (audit-snapshot lean hb-p mini-hb "Mini" (list "Mini.goal") req0 dir "st_weak_helper")
+                            (audit-snapshot lean hb-p mini-hb "Mini" (list "Mini.goal") req0 dir dir "st_weak_helper")
                             "obligation-closure SHA-256 mismatch"))
          ;; 9. Mutated structure field type fails obligation-closure hash.
          (mini-sb "namespace Mini\nstructure S where\n  ok : Nat\ndef helper (x : S) : Nat := x.ok\ntheorem goal (x : S) : helper x = x.ok := rfl\nend Mini\n")
          (sb-p (cat dir "/st_sbad.lean"))
          (_ws (write-file sb-p mini-sb))
          (f9 (expect-reject "self-test 9 (mutated struct)"
-                            (audit-snapshot lean sb-p mini-sb "Mini" (list "Mini.goal") req0 dir "st_weak_struct")
+                            (audit-snapshot lean sb-p mini-sb "Mini" (list "Mini.goal") req0 dir dir "st_weak_struct")
                             "obligation-closure SHA-256 mismatch"))
          ;; 10. EXACT same-signature, same-requires, same-module Alien contract with ONLY `ensures` weakened!
          (q-src (read-file "lib/ml_mobile/verify_quant.aln"))
@@ -881,14 +964,14 @@
          (q-aln (cat dir "/weak_quant.aln"))
          (q-lean (cat dir "/WeakQuant.lean"))
          (_wq1 (write-file q-aln q-weak))
-         (q-ext (sh/exec-cmd (list "build/alien-lean" "--file" q-aln "--module" "MlMobileQuantContracts" "--out" q-lean) ""))
+         (q-ext (sh/exec-cmd (list "build/alien-lean" "--file" q-aln "--module" "MlMobileQuantContracts" "--import-prelude" "--out" q-lean) ""))
          (q-req (reqs-for-file "bench/verify/ml_mobile/MlMobileQuantContracts.lean" reqs))
          (f10 (if (or (equal q-src q-weak) (not (fx= (at q-ext 0) 0)))
                 (progn (print-err "[FAIL] self-test 10 setup: alien-lean failed on weakened ensures fixture") 1)
                 (let ((wraw (read-file q-lean)))
                   (expect-reject "self-test 10 (ensures-only weakening)"
                                  (audit-snapshot lean q-lean wraw "MlMobileQuantContracts"
-                                                 (parse-public-theorems wraw) q-req dir "st_weak_ens")
+                                                 (parse-public-theorems wraw) q-req dir dir "st_weak_ens")
                                  "obligation-closure SHA-256 mismatch"))))
          ;; 11. Weakening definitions referenced ONLY after destructuring `let (a, b) := ...` (exact B33 pattern)
          ;;     while keeping the theorem compiling MUST change its obligation-closure SHA-256!
@@ -896,8 +979,8 @@
          (l2 "namespace LetRef\ndef runA (_x : Nat) : Prod Nat Nat := (0, 0)\ndef runB (_x : Nat) : Prod Nat Nat := (0, 0)\ntheorem eq_ab (x : Nat) : let (a1, b1) := runA x; let (a2, b2) := runB x; a1 = a2 /\\ b1 = b2 := And.intro rfl rfl\nend LetRef\n")
          (_wl1 (write-file (cat dir "/st_let1.lean") l1))
          (_wl2 (write-file (cat dir "/st_let2.lean") l2))
-         (hl1 (obligation-hashes-kernel lean (cat dir "/st_let1.lean") "LetRef" (list "LetRef.eq_ab") dir "st_let1"))
-         (hl2 (obligation-hashes-kernel lean (cat dir "/st_let2.lean") "LetRef" (list "LetRef.eq_ab") dir "st_let2"))
+         (hl1 (obligation-hashes-kernel lean (cat dir "/st_let1.lean") "LetRef" (list "LetRef.eq_ab") dir dir "st_let1"))
+         (hl2 (obligation-hashes-kernel lean (cat dir "/st_let2.lean") "LetRef" (list "LetRef.eq_ab") dir dir "st_let2"))
          (f11 (if (and (car hl1) (car hl2)
                        (not (equal (get-or (cdr (cdr hl1)) "LetRef.eq_ab" "")
                                    (get-or (cdr (cdr hl2)) "LetRef.eq_ab" ""))))
@@ -908,8 +991,8 @@
          (ab2 "namespace Ab\nabbrev z_helper (_x : Nat) : Prop := False\ntheorem a_goal (x : Nat) (h : z_helper x) : x = x := by have _ := h; rfl\nend Ab\n")
          (_wab1 (write-file (cat dir "/st_ab1.lean") ab1))
          (_wab2 (write-file (cat dir "/st_ab2.lean") ab2))
-         (hab1 (obligation-hashes-kernel lean (cat dir "/st_ab1.lean") "Ab" (list "Ab.a_goal") dir "st_ab1"))
-         (hab2 (obligation-hashes-kernel lean (cat dir "/st_ab2.lean") "Ab" (list "Ab.a_goal") dir "st_ab2"))
+         (hab1 (obligation-hashes-kernel lean (cat dir "/st_ab1.lean") "Ab" (list "Ab.a_goal") dir dir "st_ab1"))
+         (hab2 (obligation-hashes-kernel lean (cat dir "/st_ab2.lean") "Ab" (list "Ab.a_goal") dir dir "st_ab2"))
          (f12 (if (and (car hab1) (car hab2)
                        (not (equal (get-or (cdr (cdr hab1)) "Ab.a_goal" "")
                                    (get-or (cdr (cdr hab2)) "Ab.a_goal" ""))))
@@ -920,8 +1003,8 @@
          (sp2 "namespace Sp\ndef aaa : String := \"MLM_OB_END Sp.goal\"\ntheorem goal (_h : aaa = aaa) : 2 + 2 = 4 := rfl\nend Sp\n")
          (_wsp1 (write-file (cat dir "/st_sp1.lean") sp1))
          (_wsp2 (write-file (cat dir "/st_sp2.lean") sp2))
-         (hsp1 (obligation-hashes-kernel lean (cat dir "/st_sp1.lean") "Sp" (list "Sp.goal") dir "st_sp1"))
-         (hsp2 (obligation-hashes-kernel lean (cat dir "/st_sp2.lean") "Sp" (list "Sp.goal") dir "st_sp2"))
+         (hsp1 (obligation-hashes-kernel lean (cat dir "/st_sp1.lean") "Sp" (list "Sp.goal") dir dir "st_sp1"))
+         (hsp2 (obligation-hashes-kernel lean (cat dir "/st_sp2.lean") "Sp" (list "Sp.goal") dir dir "st_sp2"))
          (f13 (if (and (car hsp1) (car hsp2)
                        (not (equal (get-or (cdr (cdr hsp1)) "Sp.goal" "")
                                    (get-or (cdr (cdr hsp2)) "Sp.goal" ""))))
@@ -941,7 +1024,7 @@
          (pol-p (cat dir "/st_pol.lean"))
          (_wpol (write-file pol-p pol-src))
          (pol-st (strip-print-axioms pol-src))
-         (pol-aud (audit-snapshot lean pol-p pol-src "Mini" (parse-public-theorems pol-src) req0 dir "st_pol"))
+         (pol-aud (audit-snapshot lean pol-p pol-src "Mini" (parse-public-theorems pol-src) req0 dir dir "st_pol"))
          (f15 (if (and (fx= (cdr pol-st) 0) (not (car pol-aud))) 0
                 (progn (print-err "[FAIL] self-test 15: glued '#print axioms foo/-' polarity-swap bypass was not rejected") 1)))
          ;; 16. Deep nested term (beyond default pp.maxSteps=5000) must hash WITHOUT ellipsis truncation and distinguish changes!
@@ -949,18 +1032,26 @@
          (dp2 (deep-term-src "2"))
          (_wdp1 (write-file (cat dir "/st_dp1.lean") dp1))
          (_wdp2 (write-file (cat dir "/st_dp2.lean") dp2))
-         (hdp1 (obligation-hashes-kernel lean (cat dir "/st_dp1.lean") "Deep" (list "Deep.goal") dir "st_dp1"))
-         (hdp2 (obligation-hashes-kernel lean (cat dir "/st_dp2.lean") "Deep" (list "Deep.goal") dir "st_dp2"))
+         (hdp1 (obligation-hashes-kernel lean (cat dir "/st_dp1.lean") "Deep" (list "Deep.goal") dir dir "st_dp1"))
+         (hdp2 (obligation-hashes-kernel lean (cat dir "/st_dp2.lean") "Deep" (list "Deep.goal") dir dir "st_dp2"))
          (f16 (if (and (car hdp1) (car hdp2)
                        (not (equal (get-or (cdr (cdr hdp1)) "Deep.goal" "")
                                    (get-or (cdr (cdr hdp2)) "Deep.goal" ""))))
                 0
                 (progn (print-err "[FAIL] self-test 16: deep term truncated or collided in obligation hash") 1)))
-         (bad (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4))
+         ;; 17. Importing the prelude directly is forbidden even for a valid [M] theorem.
+         (imp-path (cat dir "/st_import.lean"))
+         (_wi (write-file imp-path (cat "import AlienPrelude\n" mini)))
+         (imp (obligation-hashes-kernel lean imp-path "MlMobileQuantProofs" (list "Mini.goal") dir dir "st_import"))
+         (f17 (expect-reject "handwritten direct import" (cons (car imp) (car (cdr imp))) "forbidden import for MlMobileQuantProofs: AlienPrelude"))
+         ;; 18. A changed imported class must change the digest of an otherwise identical real obligation.
+         (f18 (test-imported-model lean dir snaps reqs))
+         (prior (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4))
                    (fx+ (fx+ (fx+ f5 f6) (fx+ f7 f8))
-                        (fx+ (fx+ (fx+ f9 f10) (fx+ f11 f12)) (fx+ (fx+ f13 f14) (fx+ f15 f16)))))))
+                        (fx+ (fx+ (fx+ f9 f10) (fx+ f11 f12)) (fx+ (fx+ f13 f14) (fx+ f15 f16))))))
+         (bad (fx+ prior (fx+ f17 f18))))
     (if (fx= bad 0)
-      (print "[PASS] check_manifest self-test: all 16 Section 10.1 positive, negative, lexer, and bypass fixtures passed")
+      (print "[PASS] check_manifest self-test: all 18 Section 10.1 positive, negative, lexer, and bypass fixtures passed")
       nil)
     bad))
 
@@ -977,12 +1068,12 @@
 ;; ---- Worker & parallel runner ----
 
 ;; Audit one already-snapshotted file `snap-path` with canonical path `canon-file`; returns 0 on pass, 1 on fail.
-(def- audit-one-snapshot ((lean str) (snap-path str) (canon-file str) (reqs (list ReqEntry)) (dir str) (tag str))
+(def- audit-one-snapshot ((lean str) (snap-path str) (canon-file str) (reqs (list ReqEntry)) (dir str) (pdir str) (tag str))
   -> i64 (!io !fs !fs-ro !exec)
   (let* ((raw (read-file snap-path))
          (names (parse-public-theorems raw))
          (f-reqs (reqs-for-file canon-file reqs))
-         (res (audit-snapshot lean snap-path raw (mod-name-of canon-file) names f-reqs dir tag)))
+         (res (audit-snapshot lean snap-path raw (mod-name-of canon-file) names f-reqs dir pdir tag)))
     (if (car res)
       (progn (print (cat "[PASS] " (cat canon-file (cat ": " (cat (str (len names)) (cat " public theorems audited, " (cat (str (len f-reqs)) " pinned obligation closures verified")))))))
              0)
@@ -990,15 +1081,16 @@
              1))))
 
 ;; Build parallel worker specs `#(id argv env dir timeout)` passing private snapshot paths (zero TOCTOU).
-(def- parallel-audit-specs ((lean str) (manifest-snap str) (files (list str)) (snaps (map str str)) (idx i64))
+(def- parallel-audit-specs ((lean str) (manifest-snap str) (files (list str)) (snaps (map str str)) (pdir str) (idx i64))
   -> (list (vec any))
   (if (null files)
     nil
     (let* ((f (car files)) (sp (get-or snaps f f)) (tag (cat "snap_" (str idx))))
       (cons (vec f (list "build/alien-run" "--lib-dir" "lib" "bench/verify/ml_mobile/check_manifest.aln"
-                         "--manifest" manifest-snap "--lean" lean "--audit-one" f "--snap" sp "--tag" tag)
+                         "--manifest" manifest-snap "--lean" lean "--prelude-dir" pdir
+                         "--audit-one" f "--snap" sp "--tag" tag)
                  nil nil nil)
-            (parallel-audit-specs lean manifest-snap (cdr files) snaps (fx+ idx 1))))))
+            (parallel-audit-specs lean manifest-snap (cdr files) snaps pdir (fx+ idx 1))))))
 
 ;; Print child stdout/stderr from parallel audit results `#(id rc out err ms)` and count failures.
 (def- report-parallel-results ((rs (list (vec any)))) -> i64 !io
@@ -1010,9 +1102,9 @@
       (fx+ (if (fx= rc 0) 0 1) (report-parallel-results (cdr rs))))))
 
 ;; Verify all `files` in parallel using up to `jobs` workers over their parent-taken private snapshots.
-(def- verify-files-parallel ((lean str) (manifest-snap str) (files (list str)) (snaps (map str str)) (jobs i64))
+(def- verify-files-parallel ((lean str) (manifest-snap str) (files (list str)) (snaps (map str str)) (pdir str) (jobs i64))
   -> i64 (!io !fs-ro !exec !actors !try)
-  (let ((specs (parallel-audit-specs lean manifest-snap files snaps 0)))
+  (let ((specs (parallel-audit-specs lean manifest-snap files snaps pdir 0)))
     (report-parallel-results (sh/run-parallel jobs specs))))
 
 ;; ---- CLI parsing & entry point ----
@@ -1033,7 +1125,8 @@
   (cond
     ((null args) nil)
     ((or (equal (car args) "--manifest") (equal (car args) "--lean") (equal (car args) "--jobs")
-         (equal (car args) "--audit-one") (equal (car args) "--snap") (equal (car args) "--tag"))
+         (equal (car args) "--audit-one") (equal (car args) "--snap") (equal (car args) "--tag")
+         (equal (car args) "--prelude-dir"))
      (pos-args (if (null (cdr args)) nil (cdr (cdr args)))))
     ((s/starts-with (car args) "--") (pos-args (cdr args)))
     (t (cons (car args) (pos-args (cdr args))))))
@@ -1051,6 +1144,7 @@
          (lean (if (fx> (len lean-opt) 0) lean-opt (sh/find-lean)))
          (audit-one (opt-val args "--audit-one" ""))
          (snap-opt (opt-val args "--snap" ""))
+         (pdir-opt (opt-val args "--prelude-dir" ""))
          (tag (opt-val args "--tag" "snap_0"))
          (jobs (parse-jobs (opt-val args "--jobs" (sh/getenv-or "VERIFY_JOBS" "4"))))
          (print-h (has-flag args "--print-hashes"))
@@ -1076,21 +1170,27 @@
            (let* ((want-ver (portable-lean-ver (car (cdr (cdr mf-parsed)))))
                   (reqs (cdr (cdr (cdr mf-parsed))))
                   (mf-snap (cat dir "/manifest.txt"))
-                  (_wm (write-file mf-snap mf-raw)))
+                  (_wm (write-file mf-snap mf-raw))
+                  (worker (fx> (len audit-one) 0))
+                  (source-dir (if (and worker (fx> (len pdir-opt) 0)) pdir-opt "bench/verify"))
+                  (input (if worker (read-file (if (fx> (len snap-opt) 0) snap-opt audit-one)) ""))
+                  (pre-r (prepare-prelude lean dir source-dir (or (not worker) (s/contains input "import")))))
              (cond
+               ((not (car pre-r)) (print-err (cat "[FAIL] " (cdr pre-r))) (sh/rm-rf dir) 1)
                (print-h
                 (let* ((snaps (snapshot-inputs files dir 0 (map)))
                        (rc (progn (print (cat "lean_version: " got-ver))
-                                  (print-hashes-files lean files snaps reqs dir 0))))
+                                  (print-hashes-files lean files snaps reqs dir dir 0))))
                   (sh/rm-rf dir) rc))
                ((not (equal got-ver want-ver))
                 (print-err (cat "[FAIL] verify-ml-mobile: Lean version mismatch (got '"
                                 (cat got-ver (cat "', pinned '" (cat want-ver "'; re-pin bench/verify/ml_mobile/theorems.txt after review)")))))
                 (sh/rm-rf dir) 1)
-               ((fx> (len audit-one) 0)
+               (worker
                 (let* ((cf (canon-path audit-one))
-                       (sp (if (fx> (len snap-opt) 0) snap-opt cf))
-                       (rc (audit-one-snapshot lean sp cf reqs dir tag)))
+                       (sp (cat dir "/input.lean"))
+                       (_ (write-file sp input))
+                       (rc (audit-one-snapshot lean sp cf reqs dir dir tag)))
                   (sh/rm-rf dir) rc))
                (self-t
                 (let* ((snaps (snapshot-inputs files dir 0 (map)))
@@ -1103,7 +1203,7 @@
                            (sh/rm-rf dir) 1)
                     (let* ((snaps (snapshot-inputs files dir 0 (map)))
                            (d-bad (check-extraction-drift (contract-pairs) snaps dir))
-                           (f-bad (verify-files-parallel lean mf-snap files snaps jobs))
+                           (f-bad (if (fx= d-bad 0) (verify-files-parallel lean mf-snap files snaps dir jobs) 0))
                            (st-bad (run-self-test lean dir snaps reqs))
                            (tot (fx+ d-bad (fx+ f-bad st-bad))))
                       (sh/rm-rf dir)
@@ -1111,6 +1211,6 @@
                         (progn (print (cat "[PASS] verify-ml-mobile: "
                                            (cat (str (len files))
                                                 (cat " Lean files, "
-                                                     (cat (str (len reqs)) " pinned obligations + extraction drift + 16 self-tests verified")))))
+                                                     (cat (str (len reqs)) " pinned obligations + extraction drift + 18 self-tests verified")))))
                                0)
                         (progn (print-err (cat "[FAIL] verify-ml-mobile: " (cat (str tot) " check(s) failed"))) 1))))))))))))))
