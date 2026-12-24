@@ -299,6 +299,30 @@
       "to": 23347026,
       "reason": "maintainer-approved re-baseline on clean parent cf3ac1ab2775 (+8.41% on EPYC-Genoa profile) for b248a23b75 short-circuit BCE split (-7.32% cycles, -1.25% insns; runtime.dom_png.branches untouched)",
       "approver": "maintainer (Yariv Sadan, 2026-12-23)"
+    },
+    {
+      "metric": "size.src.loc",
+      "old": 586377,
+      "new": 598190,
+      "to": 598190,
+      "reason": "compiler-size-policy: re-baseline to exact measured on 618859c9 post 6810660c73/a05fcc1a (+2.01%, all src/**/*.aln <= 3,000 LOC, Phase 0 PASS, S2==S3)",
+      "approver": "maintainer policy (Yariv Sadan, 2026-12-21)"
+    },
+    {
+      "metric": "size.compiler.text",
+      "old": 34636101,
+      "new": 35321056,
+      "to": 35321056,
+      "reason": "compiler-size-policy: re-baseline to exact measured on 618859c9 post 6810660c73/a05fcc1a (+1.98%, was 0.02% below limit, S2==S3)",
+      "approver": "maintainer policy (Yariv Sadan, 2026-12-21)"
+    },
+    {
+      "metric": "size.compiler.bytes",
+      "old": 42735824,
+      "new": 43502832,
+      "to": 43502832,
+      "reason": "compiler-size-policy: re-baseline to exact measured on 618859c9 post 6810660c73/a05fcc1a (+1.79%, was 0.20% below limit, S2==S3)",
+      "approver": "maintainer policy (Yariv Sadan, 2026-12-21)"
     }
   ],
   "goals": {
@@ -543,11 +567,11 @@
     "size.codec_yuv_only_a64.rodata": 5624,
     "size.codec_yuv_only_a64.text": 78472,
     "size.compiler.bss": 7206800,
-    "size.compiler.bytes": 42735824,
+    "size.compiler.bytes": 43502832,
     "size.compiler.data": 8095952,
     "size.compiler.dirty_pages": 3700,
     "size.compiler.rodata": 0,
-    "size.compiler.text": 34636101,
+    "size.compiler.text": 35321056,
     "size.deltablue_o0_x64.bss": 544,
     "size.deltablue_o0_x64.bytes": 101992,
     "size.deltablue_o0_x64.data": 7784,
@@ -703,7 +727,7 @@
     "size.queens_o1_wasm32.data": 2340,
     "size.richards_o2_x64.bytes": 128632,
     "size.rt_templates.bytes": 1414653,
-    "size.src.loc": 586377,
+    "size.src.loc": 598190,
     "size.symbolic_lisp_o1_x64.bytes": 212416,
     "size.symbolic_lisp_o2_wasm32.bytes": 170337,
     "size.symbolic_lisp_o2_wasm32.code": 147746,
