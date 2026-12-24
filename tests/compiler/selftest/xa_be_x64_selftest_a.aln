@@ -1403,6 +1403,381 @@
                (str (list jt-neg mv-neg mv8-neg unw-neg trp-pos w127-pos w128-neg and-ok bt-pos bt-neg
                           bt-tf-neg bt-ex-neg nc-tf-neg nc-190-neg gcd-rax-ok xor0-ok enc-ok)))))))
 
+;; True when the liveness pass leaves every fixture in `xs` unchanged.
+(def- xa-be-x64-bitscan-keep-all-p (xs)
+  (or (null xs)
+      (and (equal (xa-be-x64-liveness-opt (car xs)) (car xs))
+           (xa-be-x64-bitscan-keep-all-p (cdr xs)))))
+
+;; In-place scans have no separate clear to protect them from an unsafe retarget.
+;; Exercise adjacent, nonadjacent and read-modify-write copy folds with the same inputs.
+(def- xa-be-x64-bitscan-copy-ok-p (op partial)
+  (let* ((scan (list op 7 7)) (to-ax (list op 0 7))
+         (copy (list scan '(1 11 7) '(33 11 63) '(23 0 11) '(21)))
+         (gap (list scan '(11 1 8) '(1 0 7) '(23 0 1) '(21)))
+         (rmw (list scan '(33 7 63) '(1 0 7) '(21))))
+    (and (fx= (xa-be-x64-lv-prod-dst scan) (if partial -1 7))
+         (null (xa-be-x64-lv-retarget-prod scan 7 0 t))
+         (equal (xa-be-x64-liveness-opt copy)
+           (if partial copy (list (list op 11 7) '(33 11 63) '(23 0 11) '(21))))
+         (equal (xa-be-x64-liveness-opt gap)
+           (if partial gap (list to-ax '(11 1 8) '(23 0 1) '(21))))
+         (equal (xa-be-x64-liveness-opt rmw)
+           (if partial rmw (list to-ax '(33 0 63) '(21)))))))
+
+;; A retarget must keep a distinct source, absorb only its own producer, wait until the old
+;; destination is dead, never rename RSP or RBP, and leave a register that a divide-by-zero
+;; tag names within the next twelve instructions.
+(def- xa-be-x64-bitscan-retarget-ok-p (op partial)
+  (let ((dist (list (list op 6 2) '(1 0 6) '(21)))
+        (to6 (list (list op 7 2) '(1 6 7) '(3 8 0 6) '(3 8 8 6) '(21)))
+        (mis (list (list op 1 6) '(1 0 7) '(23 0 1) '(21)))
+        (live (list (list op 7 6) '(1 0 7) '(23 0 7) '(21)))
+        (st11 '((3 8 0 1) (3 8 0 1) (3 8 0 1) (3 8 0 1) (3 8 0 1) (3 8 0 1) (3 8 0 1)
+                (3 8 0 1) (3 8 0 1) (3 8 0 1) (3 8 0 1)))
+        (dv '((65 1 (xa-div "f" (gpr . 7) (gpr . 1))) (21))))
+    (and (equal (xa-be-x64-liveness-opt dist) (if partial dist (list (list op 0 2) '(21))))
+         (equal (xa-be-x64-liveness-opt to6)
+           (if partial to6 (list (list op 6 2) '(3 8 0 6) '(3 8 8 6) '(21))))
+         (xa-be-x64-bitscan-keep-all-p
+           (list mis live
+                 (list (list op 7 6) '(1 4 7) '(21)) (list (list op 7 6) '(1 5 7) '(21))
+                 (list (list op 4 6) '(1 7 4) '(3 8 0 7) '(7 31) '(0 31) '(7 31))
+                 (list (list op 5 6) '(1 7 5) '(3 8 0 7) '(7 31) '(0 31) '(7 31))
+                 (append (list (list op 7 6) '(1 0 7)) st11 dv)
+                 (append (list (list op 7 6) '(1 0 7) '(1 2 1) '(3 8 0 2) '(3 8 8 2)) dv)))
+         (equal (xa-be-x64-liveness-opt
+                  (append (list (list op 7 6) '(1 0 7) '(3 8 0 1)) st11 dv))
+           (append (if partial (list (list op 7 6) '(1 0 7)) (list (list op 0 6)))
+             '((3 8 0 1)) st11 dv)))))
+
+;; Source copies fold into any scan, but BSF and BSR may not rename a destination they read.
+(def- xa-be-x64-bitscan-subst-ok-p (op partial)
+  (let* ((al (list op 7 7)) (one (list op 7 6))
+         (live (list '(1 7 6) al '(23 0 7) '(21)))
+         (zf (list '(1 7 6) al '(76 "e" 0 8) '(21))))
+    (and (xa-be-x64-bitscan-keep-all-p (list (list '(1 7 6) (list op 0 7) '(23 0 7) '(21))))
+         (equal (xa-be-x64-liveness-opt (list '(1 1 7) (list op 2 1) '(3 8 0 2) '(21)))
+           (list (list op 2 7) '(3 8 0 2) '(21)))
+         (equal (xa-be-x64-liveness-opt live) (if partial live (cons one (cdr (cdr live)))))
+         (equal (xa-be-x64-liveness-opt zf) (if partial zf (cons one (cdr (cdr zf))))))))
+
+;; True when the producer `(op r . args)` takes over the later copy into RAX across `mid`.
+(def- xa-be-x64-bitscan-cross-p (op r args mid tl)
+  (let ((pr (cons op (cons r args))) (mv (list 1 0 r)))
+    (equal (xa-be-x64-liveness-opt (cons pr (append mid (cons mv tl))))
+      (cons (cons op (cons 0 args)) (append mid tl)))))
+
+;; True when every producer shape `(op . args)` in `ps`, writing RDX, crosses `mid`.
+(def- xa-be-x64-bitscan-cross-all-p (ps mid tl)
+  (or (null ps)
+      (and (xa-be-x64-bitscan-cross-p (car (car ps)) 2 (cdr (car ps)) mid tl)
+           (xa-be-x64-bitscan-cross-all-p (cdr ps) mid tl))))
+
+;; A producer before a scan may take over a later copy at most three instructions away. The
+;; scan must not touch either register, the old one must die at the copy, and the new one
+;; may not be RSP or RBP. Stack argument loads stay in place, two producers may cross the
+;; same scan, and a copy also folds into an indexed LEA that overwrites it.
+(def- xa-be-x64-bitscan-cross-ok-p (op)
+  (let* ((s6 (list op 7 6)) (s1 (list op 7 1)) (st '((3 8 0 7) (21)))
+         (far (list s1 '(3 8 0 7) '(3 8 8 7))) (use '((3 8 0 6) (3 8 8 6) (21))))
+    (and (xa-be-x64-bitscan-keep-all-p
+           (list (append (list '(4 2 5) (list op 7 0) '(3 8 8 7) '(1 0 2)) st)
+                 (list '(4 2 5) (list op 0 6) '(3 8 0 0) '(1 0 2) '(21))
+                 (append (list '(4 2 5) s6 '(1 0 2) '(3 8 8 2)) st)
+                 (append (list '(2 2 8 0) s6 '(1 0 1)) st)
+                 (append (list '(4 2 5) s6 '(1 4 2)) st)
+                 (append (list '(4 2 5) s6 '(1 5 2)) st)
+                 (append (list '(2 2 5 16) s1 '(1 0 2)) st)
+                 (append (list '(4 2 5) s1 '(1 6 1) '(3 8 0 7) '(3 8 8 7) '(1 0 2)) use)
+                 (append (list '(4 2 5) s1 '(1 1 6) '(0 31) '(3 8 0 1) '(3 8 8 2)) st)))
+         (xa-be-x64-bitscan-cross-all-p
+           '((1 6) (2 8 0) (4 5) (14 8 8) (15 "g") (16 "g") (38 8 0) (40 8 6) (42 8 6) (44 8 6)
+             (56 8) (69 8) (70 40) (77 8 7) (80 1) (84 1) (93 1) (120 8 6) (132 1) (135 8 0)
+             (143 8 0) (148 8 6 0 0) (187 8 6) (189 8) (245 8 0) (246 8 6) (247 8 6) (261 8 0)
+             (271 1) (272 1) (396 1) (397 1))
+           (list s1) st)
+         (equal (xa-be-x64-liveness-opt (append (list '(145 32 2 6) s1 '(1 0 2)) st))
+           (cons '(145 32 0 6) (cons s1 st)))
+         (xa-be-x64-bitscan-cross-p 4 7 '(5) (list (list op 1 2) '(3 8 0 1)) '((3 8 8 1) (21)))
+         (equal (xa-be-x64-liveness-opt (append (cons '(163 2 2) far) '((1 6 2)) use))
+           (append (cons '(163 6 6) far) use))
+         (equal (xa-be-x64-liveness-opt (append (list '(1 2 0) s1 '(1 0 2)) st)) (cons s1 st))
+         (equal (xa-be-x64-liveness-opt
+                  (append (list '(4 2 5) '(4 6 9) s1 '(1 0 6) '(1 8 2)) '((3 8 8 0)) st))
+           (append (list '(4 8 5) '(4 0 9) s1) '((3 8 8 0)) st))
+         (equal (xa-be-x64-liveness-opt '((1 0 7) (34 0 1) (23 0 8) (21)))
+           '((148 0 8 7 1 0) (21))))))
+
+;; Within a block, after a label and between two labels, every scan reads its source and
+;; kills RFLAGS, only POPCNT and TZCNT kill the old destination, and other registers keep
+;; their liveness. RDI is dead after the first two, so only the scan itself can read it.
+(def- xa-be-x64-bitscan-mask-ok-p (op partial)
+  (let* ((in '((4 0 37) (4 8 17) (4 7 5) (33 2 63) (4 6 9) (4 1 3)))
+         (out (append '((4 0 37) (4 8 17)) (if partial '((4 7 5)) nil) '((4 6 9))))
+         (def (list (list op 7 6) '(4 1 9)))
+         (use '((76 "b" 0 8) (3 8 0 0) (4 0 1) (23 0 1) (21)))
+         (l1 (append '((0 31)) def use))
+         (l2 (append '((0 31)) def '((0 32) (76 "b" 1 7)) use))
+         (last (list '(4 7 5) (list op 7 6) '(3 8 0 7) '(21))))
+    (and (equal (xa-be-x64-liveness-opt (append in def use)) (append out def use))
+         (equal (xa-be-x64-liveness-opt (append in l1)) (append out l1))
+         (equal (xa-be-x64-liveness-opt (append in l2)) (append out l2))
+         (equal (xa-be-x64-liveness-opt last) (if partial last (cdr last))))))
+
+;; A taken nonzero edge uses a different rewrite from the fall-through case, and two edges
+;; that prove the same source agree. An R11 source is not proven nonzero at the scan, since
+;; the guard reloads R11 first.
+(def- xa-be-x64-bitscan-taken-ok-p (op src)
+  (let* ((head (list (list 28 src src) '(5 "ne" 31) (list 10 src 0) '(6 "ne" 31)
+                 '(4 0 64) '(21) '(0 31)))
+         (scan (list op 7 src)) (tail (list scan '(1 0 7) '(21)))
+         (in (append head (list '(4 11 64) scan '(76 "e" 7 11) '(1 0 7) '(21)))))
+    (equal (xa-be-x64-liveness-opt in)
+      (cond ((fx= src 11) in) ((fx= src 7) (append head tail))
+            (t (append head (cons '(163 7 7) tail)))))))
+
+;; Keep the guard when the taken edge does not prove the source nonzero, when the move
+;; fires on nonzero, when R11 stays live, or when the guard shape does not match: another
+;; scratch, scan source, middle opcode, consumer opcode or CMOVE destination, or a label
+;; inside the guard.
+(def- xa-be-x64-bitscan-taken-neg-p (op src)
+  (let* ((scan (list op 7 src)) (tl '((1 0 7) (21)))
+         (nz (list (list 28 src src) '(5 "ne" 31) '(4 0 64) '(21) '(0 31)))
+         (z (list (list 28 src src) '(5 "e" 31) '(4 0 64) '(21) '(0 31)))
+         (c5 (list (list 10 src 5) '(5 "ne" 31) '(4 0 64) '(21) '(0 31)))
+         (cs (list (list 10 src "sym") '(5 "ne" 31) '(4 0 64) '(21) '(0 31)))
+         (self (list (list 22 src src) '(5 "ne" 31) '(4 0 64) '(21) '(0 31)))
+         (ld (list '(10 2 3) (list 2 src 0 8) '(5 "ne" 31) '(4 0 64) '(21) '(0 31)))
+         (g (list '(4 11 64) scan '(76 "e" 7 11))))
+    (xa-be-x64-bitscan-keep-all-p
+      (list (append z g tl) (append c5 g tl) (append cs g tl)
+            (append self g tl) (append ld g tl)
+            (append nz (list '(4 11 64) scan '(76 "ne" 7 11)) tl)
+            (append nz g '((1 0 7) (3 8 0 11) (21)))
+            (append nz (list '(3 11 0 7) scan '(76 "e" 7 11)) tl)
+            (append nz (list '(4 2 64) scan '(76 "e" 7 11) '(1 0 7) '(3 8 0 2) '(21)))
+            (append nz (list '(4 11 64) (list op 7 2) '(76 "e" 7 11)) tl)
+            (append nz (list '(4 11 64) (list 189 7 src) '(76 "e" 7 11)) tl)
+            (append nz (list '(4 11 64) (list 24 7 src) '(76 "e" 7 11)) tl)
+            (append nz (list '(4 11 64) scan '(140 "e" 7) '(1 0 7) '(3 8 0 11) '(21)))
+            (append nz (list '(4 11 64) scan '(76 "e" 0 11) '(23 0 7) '(21)))
+            (append nz (list '(4 11 64) '(0 32) scan '(76 "e" 7 11)) tl)
+            (append nz (list '(4 11 64) scan '(0 32) '(76 "e" 7 11)) tl)))))
+
+;; Keep the guard when any other path reaches the label of a taken nonzero edge: a
+;; fall-through, a stacked label, a JNE on another register in either order, a JNE whose test
+;; is in another block, an indirect jump, or any other use of the label, even in a later block.
+(def- xa-be-x64-bitscan-edge-neg-p (op src)
+  (let* ((jnz (list (list 28 src src) '(5 "ne" 31))) (jnz2 '((28 2 2) (5 "ne" 31)))
+         (cut '((4 0 64) (21) (0 31)))
+         (g0 (list '(4 11 64) (list op 7 src) '(76 "e" 7 11)))
+         (g (append g0 '((1 0 7) (21)))))
+    (xa-be-x64-bitscan-keep-all-p
+      (list (append jnz (list (list 163 src src) '(0 31)) g)
+            (append jnz '((7 32) (0 31) (0 32)) g)
+            (append jnz2 jnz cut g) (append jnz jnz2 cut g)
+            (append (list (list 28 src src) '(0 30) '(5 "ne" 31)) cut g)
+            (append jnz '((60 8) (0 31)) g) (append jnz cut g '((0 32) (60 8)))
+            (append jnz '((6 "e" 31)) cut g) (append jnz '((8 31) (0 31)) g)
+            (append jnz '((9 31)) cut g0 '((1 0 7) (4 11 1) (21)))
+            (append jnz '((15 0 31) (21) (0 31)) g) (append jnz '((16 0 31) (21) (0 31)) g)
+            (append jnz '((17 31 2)) cut g) (append jnz '((47 31)) cut g)
+            (append jnz '((180 0 31)) cut g) (append jnz '((420 0 31)) cut g)
+            (append jnz cut g0 '((3 8 0 7) (7 31)))))))
+
+;; Keep the guard at a label with no proven edge, at a loop header that is also the function
+;; entry, and at a named label that other code can reach.
+(def- xa-be-x64-bitscan-entry-neg-p (op src)
+  (let* ((test (list 28 src src)) (g (list '(4 11 64) (list op 7 src) '(76 "e" 7 11))))
+    (xa-be-x64-bitscan-keep-all-p
+      (list (append '((4 0 64) (21) (0 31)) g '((1 0 7) (21)))
+            (append '((0 31)) g (list '(3 8 0 7) test '(5 "ne" 31) '(21) '(0 32) '(21)))
+            (append (list test '(5 "ne" "g") '(4 0 64) '(21) '(0 "g")) g '((1 0 7) (21)))))))
+
+;; On the nonzero fall-through of a JE, keep the scan and its clear, drop dead earlier
+;; writes of the scan destination, R11 and RFLAGS, and keep RAX and R8 live into the
+;; continuation.
+(def- xa-be-x64-bitscan-ft-ok-p (op src)
+  (let* ((dist (not (fx= src 7))) (test (list 28 src src)) (scan (list op 7 src))
+         (tail (list scan '(23 0 8) '(23 0 7) '(21) '(0 31) '(4 0 64) '(21)))
+         (pre (append '((4 0 37) (4 8 17) (4 11 5) (33 2 63)) (if dist '((4 7 5)) nil)
+                (list test)))
+         (in (append pre (list '(5 "e" 31) '(4 11 64) scan '(76 "e" 7 11)) (cdr tail)))
+         (out (append (list '(4 0 37) '(4 8 17) test '(5 "e" 31))
+                (if dist (cons '(163 7 7) tail) tail))))
+    (equal (xa-be-x64-liveness-opt in) out)))
+
+;; Rebuilt liveness masks must keep a value read only at the JE target and a copy that feeds
+;; the scan. They must also be exact for later folds: a known-zero source turns the JE into
+;; a jump, and a SETCC source folds into the JE and frees RAX and the scan destination. The
+;; guard may also end its block, after an LEA of the source. The rewrite covers only BSF and
+;; BSR, so a TZCNT guard stays.
+(def- xa-be-x64-bitscan-ft-live-p (op src)
+  (let* ((pre (list '(4 1 5) (list 1 src 2) (list 28 src src) '(5 "e" 31)))
+         (scan (list op 7 src)) (clr (if (fx= src 7) nil '((163 7 7))))
+         (tl '((1 0 7) (76 "ne" 0 8) (21) (0 31) (1 0 1) (21)))
+         (in (append pre (list '(4 11 64) scan '(76 "e" 7 11)) tl))
+         (tz (append pre (list '(4 11 64) (list 189 7 src) '(76 "e" 7 11)) tl))
+         (z (cons (list 163 src src) (cdr (cdr in))))
+         (cmp '((4 1 5) (22 1 8))) (g (list '(4 11 64) scan '(76 "e" 7 11)))
+         (lea (list (list 14 src 2 8) (list 28 src src) '(5 "e" 31)))
+         (end '((0 32) (1 0 7) (21) (0 31) (4 0 64) (21)))
+         (sc (append '((4 0 9)) (if (fx= src 7) nil '((4 7 5))) cmp
+               (list (list 140 "e" src) (list 141 src src)) (cdr (cdr in)))))
+    (and (equal (xa-be-x64-liveness-opt in)
+           (append pre clr (cons scan tl)))
+         (equal (xa-be-x64-liveness-opt (append lea g end)) (append lea clr (cons scan end)))
+         (equal (xa-be-x64-liveness-opt tz) tz)
+         (equal (xa-be-x64-liveness-opt z)
+           (append '((7 31)) clr (cons scan tl)))
+         (equal (xa-be-x64-liveness-opt sc)
+           (append cmp (list '(5 "ne" 31) (list 4 src 1)) clr (cons scan tl))))))
+
+;; Keep the fall-through guard after a JNE, a nonzero compare, a move that fires on
+;; nonzero, a label inside the guard, or a ZF reader that is not a branch.
+(def- xa-be-x64-bitscan-ft-neg-p (op src)
+  (let* ((test (list 28 src src)) (scan (list op 7 src))
+         (je (list '(4 0 37) test '(5 "e" 31) '(4 11 64)))
+         (tl '((23 0 7) (21) (0 31) (4 0 64) (21)))
+         (g (list '(4 11 64) scan '(76 "e" 7 11))))
+    (xa-be-x64-bitscan-keep-all-p
+      (list (append (list '(4 0 37) test '(5 "ne" 31)) g tl)
+            (append (list '(4 0 37) (list 10 src 5) '(5 "e" 31)) g tl)
+            (append je (list scan '(76 "ne" 7 11)) tl)
+            (append je (list scan '(0 32) '(76 "e" 7 11)) tl)
+            (append je (list '(0 32) scan '(76 "e" 7 11)) tl)
+            (append (list test '(76 "e" 2 3)) g '((1 0 7) (3 8 0 2) (21)))))))
+
+;; Live RFLAGS at a taken target, on the fall-through, at a jcc in the next block, or at a
+;; CF reader must keep the flag-setting test or xor; dead or ZF-only flags still fold it.
+;; A test of two registers is not a zero test, a scan in a later block reads its old
+;; destination, and a scan changes no other summary bit that sets the registers live at a
+;; return: a local call before it keeps R11 live, and RDX is dead without a second result.
+(def- xa-be-x64-bitscan-flags-ok-p (op)
+  (let ((head '((23 0 6) (28 0 0) (5 "ne" 31))))
+    (and (xa-be-x64-bitscan-keep-all-p
+           (list (append head '((21) (0 31) (5 "b" 32) (21) (0 32) (4 0 19) (21)))
+                 (append head '((21) (0 31) (76 "b" 0 7) (21)))
+                 (append head '((76 "b" 0 7) (21) (0 31) (21)))
+                 (list (list op 7 6) '(33 7 63) '(0 31) '(5 "e" 32) '(4 0 19) '(21)
+                       '(0 32) '(21))
+                 '((23 0 6) (28 0 0) (76 "b" 0 7) (21))
+                 '((23 0 6) (28 0 7) (5 "ne" 31) (21) (0 31) (1 0 7) (21))
+                 (list '(4 7 64) '(28 2 2) '(5 "ne" 31) '(21) '(0 31) (list op 7 6) '(1 0 7)
+                       '(21))
+                 (list '(9 31) '(4 11 5) (list op 7 6) '(1 0 7) '(21) '(0 31) '(21))))
+         (equal (xa-be-x64-liveness-opt (list (list op 7 6) '(4 2 9) '(1 0 7) '(21)))
+           (list (list op 7 6) '(1 0 7) '(21)))
+         (equal (xa-be-x64-liveness-opt (append head '((21) (0 31) (1 0 7) (21))))
+           '((23 0 6) (5 "ne" 31) (21) (0 31) (1 0 7) (21)))
+         (equal (xa-be-x64-liveness-opt '((23 0 6) (28 0 0) (76 "e" 0 7) (21)))
+           '((23 0 6) (76 "e" 0 7) (21))))))
+
+;; True when a test of RSI after an ADD into RSI folds away before the flags reader `use`.
+(def- xa-be-x64-bitscan-elide-p (use tl)
+  (equal (xa-be-x64-liveness-opt (cons '(23 6 0) (cons '(28 6 6) (cons use tl))))
+    (cons '(23 6 0) (cons use tl))))
+
+;; Each ZF or SF reader folds the test when RFLAGS is dead at a local target, even with RAX
+;; live or nothing live there, or at an external target. An unknown local label, RSP or RBP,
+;; or an ADD more than eight instructions back keeps it.
+(def- xa-be-x64-bitscan-zero-test-ok-p ()
+  (let ((tl '((4 0 1) (21) (0 31) (21))) (lp '((4 0 1) (21) (0 31) (7 31)))
+        (add '((23 6 0))) (use '((28 6 6) (5 "ne" 31)))
+        (st7 '((3 8 0 7) (3 8 0 7) (3 8 0 7) (3 8 0 7) (3 8 0 7) (3 8 0 7) (3 8 0 7))))
+    (and (xa-be-x64-bitscan-elide-p '(5 "s" 31) tl) (xa-be-x64-bitscan-elide-p '(6 "ns" 31) tl)
+         (xa-be-x64-bitscan-elide-p '(5 "e" 31) lp)
+         (xa-be-x64-bitscan-elide-p '(140 "e" 0) '((21)))
+         (xa-be-x64-bitscan-elide-p '(5 "ne" "rt_g") '((21)))
+         (xa-be-x64-bitscan-keep-all-p
+           (list '((23 6 0) (28 6 6) (5 "ne" 33) (21))
+                 (append '((23 4 0) (28 4 4) (5 "ne" 31)) tl)
+                 (append '((23 5 0) (28 5 5) (5 "ne" 31)) tl)
+                 (append add '((3 8 0 7)) st7 use tl)))
+         (equal (xa-be-x64-liveness-opt (append add st7 use tl))
+           (append add st7 (cdr use) tl)))))
+
+;; True when `pre`, then SHR by 63 and a test of register `r` before `jcc`, folds to `out`.
+(def- xa-be-x64-bitscan-sign-p (pre r jcc out tl)
+  (equal (xa-be-x64-liveness-opt (append pre (list (list 35 r 63) (list 28 r r) jcc) tl))
+    (append out tl)))
+
+;; A test of an isolated sign bit becomes a sign test of the source, across the copy that made
+;; it unless that copy reads RSP, RBP or itself. The source and every value read at the target
+;; stay live. The shift stays when the bit is live after the jump, on either path.
+(def- xa-be-x64-bitscan-sign-test-ok-p ()
+  (let ((lp '((4 0 1) (21) (0 31) (7 31))) (ne '(5 "ne" 31)) (js '(5 "s" 31))
+        (t1 '((4 0 1) (21) (0 31) (1 0 1) (21))) (t2 '((4 0 1) (21) (0 31) (3 8 0 2) (21))))
+    (and (xa-be-x64-bitscan-sign-p nil 0 ne (list '(28 0 0) js) lp)
+         (xa-be-x64-bitscan-sign-p nil 0 '(6 "e" 31) '((28 0 0) (6 "ns" 31)) lp)
+         (xa-be-x64-bitscan-sign-p nil 6 '(5 "ns" 31) '((35 6 63) (5 "ns" 31)) lp)
+         (xa-be-x64-bitscan-sign-p '((4 1 5) (4 2 9) (1 6 2)) 6 ne
+           (list '(4 1 5) '(4 2 9) '(28 2 2) js) t1)
+         (xa-be-x64-bitscan-sign-p '((1 2 7) (1 6 2)) 6 ne (list '(1 2 7) '(28 2 2) js) t2)
+         (xa-be-x64-bitscan-sign-p '((1 6 1) (1 6 7)) 6 ne (list '(28 7 7) js) lp)
+         (xa-be-x64-bitscan-sign-p '((1 0 2) (33 7 63) (1 6 2)) 6 ne
+           (list '(1 0 2) '(33 7 63) '(28 2 2) js) '((0 31) (3 8 0 7) (21)))
+         (xa-be-x64-bitscan-sign-p '((1 0 6)) 1 ne (list '(1 0 6) '(28 1 1) js)
+           '((21) (0 31) (7 31)))
+         (xa-be-x64-bitscan-sign-p '((11 6 2)) 6 ne (list '(11 6 2) '(28 6 6) js) lp)
+         (xa-be-x64-bitscan-sign-p '((2 6 8 0)) 6 ne (list '(2 6 8 0) '(28 6 6) js) lp)
+         (xa-be-x64-bitscan-sign-p '((1 6 4)) 6 ne (list '(1 6 4) '(28 6 6) js) lp)
+         (xa-be-x64-bitscan-sign-p '((1 6 5)) 6 ne (list '(1 6 5) '(28 6 6) js) lp)
+         (xa-be-x64-bitscan-sign-p '((1 6 6)) 6 ne (list '(1 6 6) '(28 6 6) js) lp)
+         (xa-be-x64-bitscan-sign-p nil 6 ne (list '(35 6 63) ne) '((1 0 6) (21) (0 31) (7 31)))
+         (xa-be-x64-bitscan-sign-p nil 6 ne (list '(35 6 63) ne)
+           '((4 0 1) (21) (0 31) (1 0 6) (21)))
+         (equal (xa-be-x64-liveness-opt (append '((35 8 63) (28 2 2) (5 "ne" 31)) lp))
+           (append '((28 2 2) (5 "ne" 31)) lp))
+         (equal (xa-be-x64-liveness-opt (append '((35 6 3) (28 6 6) (5 "ne" 31)) lp))
+           (append '((35 6 3) (5 "ne" 31)) lp)))))
+
+;; Conditional edges join the liveness of their target: a value read past two jumps, only
+;; after the last one, only at an external target, or only by the next iteration of a loop
+;; whose header is the function entry, stays live, also through a chain of backward jumps. A
+;; loop does not make an unread value live.
+(def- xa-be-x64-bitscan-edge-live-ok-p ()
+  (let ((keep '((4 0 37) (4 2 9))) (exit '((0 31) (28 6 6) (5 "ne" 31) (4 0 1) (21)))
+        (ent '((0 32) (3 8 0 7) (4 7 5))) (back '((0 31) (28 6 6) (5 "ne" 32) (4 0 1) (21)))
+        (loop '((0 31) (28 6 6) (5 "ne" 31) (28 7 7) (6 "e" 31) (3 2 0 7) (3 8 0 0)
+                (4 0 1) (21))))
+    (and (xa-be-x64-bitscan-keep-all-p
+           '(((4 0 9) (4 1 5) (0 31) (28 6 6) (5 "e" "rt_g") (4 0 1) (21))
+             ((7 33) (0 32) (3 8 0 2) (21) (0 31) (7 32) (0 33) (4 2 9) (28 6 6) (5 "ne" 31)
+              (4 0 1) (21))))
+         (equal (xa-be-x64-liveness-opt (append keep '((4 1 5)) loop)) (append keep loop))
+         (equal (xa-be-x64-liveness-opt (cons '(4 0 37) exit)) exit)
+         (equal (xa-be-x64-liveness-opt (append ent '((4 2 9)) back)) (append ent back)))))
+
+;; Run every guard and fall-through case for one scan with distinct, aliased and RAX sources.
+(def- xa-be-x64-bitscan-guard-ok-p (op src)
+  (and (xa-be-x64-bitscan-taken-ok-p op src) (xa-be-x64-bitscan-taken-neg-p op src)
+       (xa-be-x64-bitscan-edge-neg-p op src) (xa-be-x64-bitscan-entry-neg-p op src)
+       (xa-be-x64-bitscan-ft-ok-p op src) (xa-be-x64-bitscan-ft-live-p op src)
+       (xa-be-x64-bitscan-ft-neg-p op src)))
+
+;; Run the copy, substitution and liveness mask checks for one scan.
+(def- xa-be-x64-bitscan-op-ok-p (op partial)
+  (and (xa-be-x64-bitscan-copy-ok-p op partial) (xa-be-x64-bitscan-retarget-ok-p op partial)
+       (xa-be-x64-bitscan-subst-ok-p op partial) (xa-be-x64-bitscan-mask-ok-p op partial)
+       (xa-be-x64-bitscan-cross-ok-p op)))
+
+;; Bit scan copy folds, retargets, nonzero guards and RFLAGS liveness in the x64 liveness pass.
+(def xa-be-x64-bitscan-copy-selftest ()
+  (let ((r (list (xa-be-x64-bitscan-op-ok-p 78 t) (xa-be-x64-bitscan-op-ok-p 139 t)
+                 (xa-be-x64-bitscan-op-ok-p 69 nil) (xa-be-x64-bitscan-op-ok-p 189 nil)
+                 (xa-be-x64-bitscan-guard-ok-p 78 6) (xa-be-x64-bitscan-guard-ok-p 78 7)
+                 (xa-be-x64-bitscan-guard-ok-p 78 0) (xa-be-x64-bitscan-taken-ok-p 78 11)
+                 (xa-be-x64-bitscan-guard-ok-p 139 6) (xa-be-x64-bitscan-guard-ok-p 139 7)
+                 (xa-be-x64-bitscan-guard-ok-p 139 0) (xa-be-x64-bitscan-taken-ok-p 139 11)
+                 (xa-be-x64-bitscan-flags-ok-p 78) (xa-be-x64-bitscan-flags-ok-p 139)
+                 (xa-be-x64-bitscan-zero-test-ok-p) (xa-be-x64-bitscan-sign-test-ok-p)
+                 (xa-be-x64-bitscan-edge-live-ok-p))))
+    (if (member nil r)
+      (error (cat "x64 selftest: bit scan copy fold or guard regression " (str r)))
+      t)))
+
 ;; Comprehensive built-in self-test covering runtime ABIs, full/fast RA codegen, SIMD/FP/atomics,
 ;; arenas/catches, privileged ops, SIB addressing, branch fusion, jump tables, and frameless retry.
 ;; Main entry point of x86-64 backend selftest: parses an AIR-L test module and cascades check batches.
@@ -1457,8 +1832,8 @@
          (eq (at r-ddb-wrap 0) 'ok) (equal (at r-ddb-wrap 1) ir-ddb-wrap)
          (eq (at r-ddb-257 0) 'ok) (equal (at r-ddb-257 1) ir-ddb-257))))
 
-;; Main x86-64 backend selftest suite.
-(def xa-be-x64-selftest () (!try)
+;; Run the standalone peephole, lowering and AIR unit selftests before the module checks.
+(def- xa-be-x64-selftest-units () (!try)
   (let* ((_jtbl-mask-check (xa-be-x64-jtbl-mask-selftest))
          (_lsr-sw2-check (xa-be-x64-lsr-sw2-selftest))
          (_sw-live-check (xa-be-x64-sw-live-selftest))
@@ -1472,6 +1847,7 @@
          (_nz-clz-check (xa-be-x64-nz-clz-selftest))
          (_vsib-sc-check (xa-be-x64-vsib-scalar-selftest))
          (_lea11-inv-check (xa-be-x64-lea11-inv-selftest))
+         (_bs-copy (xa-be-x64-bitscan-copy-selftest))
          (_rotate-check (xa-be-x64-rotate-selftest))
          (_mmio-check (xa-be-x64-mmio-selftest))
          (_crf-demote-check (xa-be-x64-crf-demote-selftest))
@@ -1484,7 +1860,13 @@
          (_sp-promote-check (xa-be-x64-sp-promote-selftest))
          (_word-abi-check (xa-word-abi-selftest))
          (_fev-funcall-check
-           (if (xa-fev-funcall-selftest) t (error "xa-fev selftest: funcall/lam-union/metering regression")))
+           (if (xa-fev-funcall-selftest) t
+             (error "xa-fev selftest: funcall/lam-union/metering regression"))))
+    t))
+
+;; Main x86-64 backend selftest suite.
+(def xa-be-x64-selftest () (!try)
+  (let* ((_unit-checks (xa-be-x64-selftest-units))
          ;; 1. ABI descriptor checks (incl. C10 rt_b_i64_vec_sum GC + rt_arena_unwind_to no-GC + M3 RT ABI)
          (abi-vec (xa-be-x64-rt-abi "rt_b_vec"))
          (abi-cons (xa-be-x64-rt-abi "rt_b_cons"))
