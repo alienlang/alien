@@ -18,9 +18,7 @@
   (import db.types :as dbt)
   (import db.vector :as vec)
 
-  ;; ---------------------------------------------------------------------------
-  ;; 0. Shared helpers: metric weights, augmented slabs, L1-sized scratch beams
-  ;; ---------------------------------------------------------------------------
+  ;; == 0. Shared helpers: metric weights, augmented slabs, L1-sized scratch beams ==
 
   ;; Larger of two i64 values.
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
@@ -103,8 +101,7 @@
     (cond
       ((fx>= i rw) dst)
       ((fx< i dsub)
-       (let* ((x (fx+ voff i))
-              (val (if (fx< x vlen) (f64* mds (f32-vec-ref v x)) 0.0)))
+       (let* ((x (fx+ voff i)) (val (if (fx< x vlen) (f64* mds (f32-vec-ref v x)) 0.0)))
          (qform-into v voff vlen dsub ns mds (fx+ i 1) rw (f32-vec-set dst i val))))
       ((fx= i dsub) (qform-into v voff vlen dsub ns mds (fx+ i 1) rw (f32-vec-set dst i ns)))
       (t (qform-into v voff vlen dsub ns mds (fx+ i 1) rw (f32-vec-set dst i 0.0)))))
@@ -112,8 +109,7 @@
   ;; Largest |q_i| across lanes i..n-1 of q (returns m).
   (def- vec-max-abs ((q f32-vec) (i i64) (n i64) (m f64)) -> f64
     (if (fx>= i n) m
-      (let* ((x (f32-vec-ref q i))
-             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (let* ((x (f32-vec-ref q i)) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
         (vec-max-abs q (fx+ i 1) n (if (f64> ax m) ax m)))))
 
   ;; Halve power-of-two scale sc while m * sc > 2^40 (floored at 2^-96 so non-finite m always terminates).
@@ -126,9 +122,7 @@
   ;; bit-identical), else 2^-e so |sc * q_i| <= 2^40 and SIMD f32 products never overflow FLT_MAX.
   (def- query-scale ((q f32-vec)) -> f64
     (let* ((m (vec-max-abs q 0 (f32-vec-len q) 0.0)))
-      (if (or (not (f64> m 1099511627776.0)) (not (f64= (f64- m m) 0.0)))
-        1.0
-        (scale-down-pow2 m 1.0))))
+      (if (or (not (f64> m 1099511627776.0)) (not (f64= (f64- m m) 0.0))) 1.0 (scale-down-pow2 m 1.0))))
 
   ;; Query-form norm weight sc*ns/ds (sc*0.5 for L2 so SIMD f32 products with -sc*q stay finite).
   (def- qform-ns ((mc i64) (sc f64)) -> f64 (if (fx= mc 0) (f64* sc 0.5) 0.0))
@@ -147,8 +141,7 @@
 
   ;; Lane i of v when it is in range and finite, else 0.0.
   (def- fit-lane ((v f32-vec) (i i64)) -> f64
-    (if (fx>= i (f32-vec-len v)) 0.0
-      (let* ((x (f32-vec-ref v i))) (if (f64= (f64- x x) 0.0) x 0.0))))
+    (if (fx>= i (f32-vec-len v)) 0.0 (let* ((x (f32-vec-ref v i))) (if (f64= (f64- x x) 0.0) x 0.0))))
 
   ;; Copy of v fitted to exactly dim lanes (truncated or zero padded, non-finite lanes zeroed) so a malformed build
   ;; vector can never trap a slab write or poison a centroid; well-formed vectors are returned unchanged.
@@ -168,11 +161,8 @@
 
   ;; Fit v to dim finite lanes, prepare for metric mc, and zero any vector whose squared norm overflows an f32 norm lane.
   (def- prep-fit ((mc i64) (dim i64) (v f32-vec)) -> f32-vec
-    (let* ((pv (prep mc (fit-vec v dim)))
-           (n2 (f32-vec-dot pv pv)))
-      (if (or (not (f64= (f64- n2 n2) 0.0)) (f64> n2 (f32-norm-max)))
-        (f32-vec-make (imax 0 dim) 0.0)
-        pv)))
+    (let* ((pv (prep mc (fit-vec v dim))) (n2 (f32-vec-dot pv pv)))
+      (if (or (not (f64= (f64- n2 n2) 0.0)) (f64> n2 (f32-norm-max))) (f32-vec-make (imax 0 dim) 0.0) pv)))
 
   ;; Fit (to dim lanes) and prepare every vector of a build batch for metric mc.
   (def- prep-all ((mc i64) (dim i64) (vs (vec f32-vec)) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
@@ -227,9 +217,7 @@
   (def- i64-range ((n i64) (i i64) (d !i64-vec)) -> i64-vec
     (if (fx>= i n) d (i64-range n (fx+ i 1) (i64-vec-set d i i))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. k-means codebooks (shared by the BQ1 coarse lists and the PQ8 subspaces)
-  ;; ---------------------------------------------------------------------------
+  ;; == 1. k-means codebooks (shared by the BQ1 coarse lists and the PQ8 subspaces) ==
 
   ;; Codebook shape: m subspaces of dsub lanes, kc (<= 256) centroids each, stored as augmented rows of srw lanes
   ;; (centroid c of subspace j at row j*kc + c).
@@ -237,8 +225,7 @@
 
   ;; Subvector j of v (dsub lanes, zeros past the vector's end).
   (def- subvec ((v f32-vec) (j i64) (dsub i64)) -> f32-vec
-    (let* ((lo (_cu/imin (f32-vec-len v) (fx* j dsub)))
-           (hi (_cu/imin (f32-vec-len v) (fx* (fx+ j 1) dsub))))
+    (let* ((lo (_cu/imin (f32-vec-len v) (fx* j dsub))) (hi (_cu/imin (f32-vec-len v) (fx* (fx+ j 1) dsub))))
       (bytes-to-f32-vec (bytes-concat (list (bytes-from-tvec v lo (fx- hi lo)) (pad-bytes (fx- dsub (fx- hi lo))))) 0 dsub)))
 
   ;; Centroid rows c..0 of subspace j (initial centroids: training vectors spread through the sample).
@@ -259,10 +246,7 @@
       ((fx>= i (len vs)) out)
       ((fx>= j (km-m km)) (km-codes-loop s cents vs km (fx+ i 1) 0 ei eu out))
       (t
-       (let* ((kc (km-kc km))
-              (srw (km-srw km))
-              (ds (km-dsub km))
-              (v (vec-ref vs i))
+       (let* ((kc (km-kc km)) (srw (km-srw km)) (ds (km-dsub km)) (v (vec-ref vs i))
               (qf (qform-into v (fx* j ds) (f32-vec-len v) ds 1.0 -2.0 0 srw (f32-vec-make srw 0.0)))
               ((s1 !f64-vec) (f32-vec-dot-rows qf cents srw srw (fx* j kc) kc s))
               ((s2 !f64-vec) (f64-beam-merge (f64-beam-reset s1 520 1 0) 0 ei 0 kc 520 eu))
@@ -276,8 +260,7 @@
 
   ;; Add subvector j of v into the f64 sums of centroid slot (lanes slot*dsub ..).
   (def- acc-sub ((sums !f64-vec) (v f32-vec) (j i64) (slot i64) (dsub i64) (d i64)) -> !f64-vec
-    (let* ((x (fx+ (fx* j dsub) d))
-           (o (fx+ (fx* slot dsub) d)))
+    (let* ((x (fx+ (fx* j dsub) d)) (o (fx+ (fx* slot dsub) d)))
       (if (fx>= d dsub) sums
         (acc-sub (f64-vec-set sums o (f64+ (f64-vec-ref sums o) (if (fx< x (f32-vec-len v)) (f32-vec-ref v x) 0.0)))
           v j slot dsub (fx+ d 1)))))
@@ -296,8 +279,7 @@
   ;; New centroid rows slot..0 (empty clusters keep their old centroid).
   (def- mean-rows ((old f32-vec) (sums f64-vec) (cnt i64-vec) (km Km) (slot i64) (acc (list str))) -> (list str)
     (if (fx< slot 0) acc
-      (let* ((c (i64-vec-ref cnt slot))
-             (ds (km-dsub km))
+      (let* ((c (i64-vec-ref cnt slot)) (ds (km-dsub km))
              (row (if (fx= c 0) (bytes-to-f32-vec (bytes-from-tvec old (fx* slot (km-srw km)) ds) 0 ds)
                     (mean-of sums (fx* slot ds) ds (f64/ 1.0 (f64 c)) 0 (f32-vec-make ds 0.0)))))
         (mean-rows old sums cnt km (fx- slot 1) (cons (row-bytes 0 row ds (km-srw km)) acc)))))
@@ -309,8 +291,7 @@
   ;; Lloyd iterations over the training sample: encode, then move every centroid to its members' mean.
   (def- km-lloyd ((cents f32-vec) (tr (vec f32-vec)) (km Km) (iters i64)) -> f32-vec
     (if (fx<= iters 0) cents
-      (let* ((nslot (fx* (km-m km) (km-kc km)))
-             (codes (km-codes cents tr km))
+      (let* ((nslot (fx* (km-m km) (km-kc km))) (codes (km-codes cents tr km))
              (sc (acc-all (f64-zeros (fx* nslot (km-dsub km))) (i64-vec-make nslot 0) tr codes km 0 0))
              (rows (mean-rows cents (car sc) (cdr sc) km (fx- nslot 1) nil)))
         (km-lloyd (bytes-to-f32-vec (bytes-concat rows) 0 (fx* nslot (km-srw km))) tr km (fx- iters 1)))))
@@ -326,12 +307,9 @@
 
   ;; Codebook trained by iters Lloyd rounds on at most 20000 sampled vectors of vs (non-empty).
   (def- km-train ((vs (vec f32-vec)) (km Km) (iters i64)) -> f32-vec
-    (let* ((tr (sample vs 20000)))
-      (km-lloyd (init-cents tr km (fx- (km-m km) 1) nil) tr km (imax 0 iters))))
+    (let* ((tr (sample vs 20000))) (km-lloyd (init-cents tr km (fx- (km-m km) 1) nil) tr km (imax 0 iters))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. BQ1: one bit per dimension of the residual to a coarse centroid, Hamming scan, exact rerank
-  ;; ---------------------------------------------------------------------------
+  ;; == 2. BQ1: one bit per dimension of the residual to a coarse centroid, Hamming scan, exact rerank ==
 
   ;; Binary-quantized index. Vectors are grouped by their nearest of nlist coarse k-means centroids (nlist = 1: the mean
   ;; vector) into lists: positions offs[c] .. offs[c+1]-1 hold list c. Code row p (nb = ceil(dim/8) bytes) holds bit d =
@@ -377,8 +355,7 @@
   ;; Position order: vector i goes to the next free position of its list (cursor lanes count from offs).
   (def- place ((asg u8-vec) (i i64) (cur !i64-vec) (perm !i64-vec)) -> i64-vec
     (if (fx>= i (u8-vec-len asg)) perm
-      (let* ((c (u8-vec-ref asg i))
-             (p (i64-vec-ref cur c)))
+      (let* ((c (u8-vec-ref asg i)) (p (i64-vec-ref cur c)))
         (place asg (fx+ i 1) (i64-vec-set cur c (fx+ p 1)) (i64-vec-set perm p i)))))
 
   ;; Copy lanes i.. of src into dst.
@@ -389,8 +366,7 @@
   (def- bq-codes ((vs (vec f32-vec)) (perm i64-vec) (asg u8-vec) (cents f32-vec) (rw i64) (dim i64) (nb i64) (p i64)
                   (out !u8-vec)) -> u8-vec
     (if (fx>= p (i64-vec-len perm)) out
-      (let* ((i (i64-vec-ref perm p))
-             (coff (fx* (u8-vec-ref asg i) rw)))
+      (let* ((i (i64-vec-ref perm p)) (coff (fx* (u8-vec-ref asg i) rw)))
         (bq-codes vs perm asg cents rw dim nb (fx+ p 1) (code-into-at (vec-ref vs i) cents coff dim nb 0 (fx* p nb) out)))))
 
   ;; Elements perm[p].. of xs (vectors) in position order.
@@ -404,8 +380,7 @@
   ;; Verify that coarse list offset table offs[0..nl] is non-decreasing and bounded by [0, n].
   (def- bq1-offs-ok? ((offs i64-vec) (i i64) (nl i64) (prev i64) (n i64)) -> bool
     (if (fx> i nl) t
-      (let ((cur (i64-vec-ref offs i)))
-        (and (fx>= cur prev) (fx<= cur n) (bq1-offs-ok? offs (fx+ i 1) nl cur n)))))
+      (let ((cur (i64-vec-ref offs i))) (and (fx>= cur prev) (fx<= cur n) (bq1-offs-ok? offs (fx+ i 1) nl cur n)))))
 
   ;; O(1) structural invariant check for a Bq1Index (seals forged make-bq1index OOB/OOM traps at entry).
   (def- bq1-valid? ((ix Bq1Index)) -> bool
@@ -435,9 +410,7 @@
       -> Bq1Index
     (if (or (fx<= dim 0) (fx> dim 65536) (fx> (len data) (fx/ 134217724 (row-width dim))))
       (empty-bq1 metric)
-      (let* ((mc (metric-code metric))
-             (vs (prep-all mc dim data (fx- (len data) 1) nil))
-             (n (len vs))
+      (let* ((mc (metric-code metric)) (vs (prep-all mc dim data (fx- (len data) 1) nil)) (n (len vs))
              (nb (fxshr (fx+ dim 7) 3))
              (rw (row-width dim))
              (nl (imax 1 (_cu/imin 256 (_cu/imin nlist (imax 1 n)))))
@@ -462,9 +435,7 @@
                   (ei i32-vec) (eu u8-vec)) -> !f64-vec
     (let* ((o (fx+ pb (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j np) (not (f64< (f64-vec-ref s o) 1.0e299))) s
-        (let* ((c (f64->int (f64-vec-ref s (fx+ o 1))))
-               (nb (bq1index-nb ix))
-               (coff (fx* c (bq1index-rw ix)))
+        (let* ((c (f64->int (f64-vec-ref s (fx+ o 1)))) (nb (bq1index-nb ix)) (coff (fx* c (bq1index-rw ix)))
                (qc (code-into-at q (bq1index-cents ix) coff (bq1index-dim ix) nb 0 0 (u8-vec-make nb 0)))
                (offs (bq1index-offs ix))
                ((s1 !f64-vec) (scan-ham s qc (bq1index-codes ix) nb (i64-vec-ref offs c)
@@ -474,16 +445,13 @@
   ;; Run coarse BQ1 Hamming scan for one prepared query q (with prescale sc) into sorted beam at beam-off.
   (def- bq1-coarse ((s !f64-vec) (ix Bq1Index) (q f32-vec) (sc f64) (r i64) (kk i64)
                     (bb i64) (pb i64) (ei i32-vec) (eu u8-vec)) -> !f64-vec
-    (let* ((nl (bq1index-nlist ix))
-           (np (bq1index-nprobe ix))
-           (bo (beam-off))
+    (let* ((nl (bq1index-nlist ix)) (np (bq1index-nprobe ix)) (bo (beam-off))
            ((s0 !f64-vec) (f64-beam-reset (f64-beam-reset (f64-beam-reset s bo r 0) bb kk 0) pb np 0)))
       (if (fx= nl 1)
         (let* ((nb (bq1index-nb ix))
                (qc (code-into-at q (bq1index-cents ix) 0 (bq1index-dim ix) nb 0 0 (u8-vec-make nb 0))))
           (f64-beam-sort (scan-ham s0 qc (bq1index-codes ix) nb 0 (bq1index-n ix) bo ei eu) bo r))
-        (let* ((rw (bq1index-rw ix))
-               (q0b (qform-vec 0 q (bq1index-dim ix) rw sc (f32-vec-make rw 0.0)))
+        (let* ((rw (bq1index-rw ix)) (q0b (qform-vec 0 q (bq1index-dim ix) rw sc (f32-vec-make rw 0.0)))
                ((s1 !f64-vec) (f32-vec-dot-rows q0b (bq1index-cents ix) rw rw 0 nl s0))
                ((s2 !f64-vec) (f64-beam-sort (f64-beam-merge s1 0 ei 0 nl pb eu) pb np)))
           (f64-beam-sort (bq-probe s2 ix q pb 0 np ei eu) bo r)))))
@@ -492,10 +460,7 @@
   ;; into k*oversample candidates, then rerank them exactly.
   (def bq1-search ((ix Bq1Index) (query f32-vec) (k i64)) -> (list (pair i64 f64))
     (if (or (fx<= k 0) (not (bq1-valid? ix)) (fx= (bq1index-n ix) 0) (not (query-ok query (bq1index-dim ix)))) nil
-      (let* ((mc (bq1index-mc ix))
-             (rw (bq1index-rw ix))
-             (q (prep mc query))
-             (sc (query-scale q))
+      (let* ((mc (bq1index-mc ix)) (rw (bq1index-rw ix)) (q (prep mc query)) (sc (query-scale q))
              (kk (_cu/imin k (bq1index-n ix)))
              (r (safe-mul-cap (bq1index-n ix) kk (bq1index-oversample ix)))
              (bb (fx+ (fx+ (beam-off) 4) (fx* 2 r)))
@@ -521,8 +486,7 @@
     (let* ((o (fx+ (fx+ (beam-off) 4) (fx* 2 j))))
       (if (or (fx>= j r) (not (f64< (f64-vec-ref s o) 1.0e299)))
         (values j cand)
-        (let* ((p (f64->int (f64-vec-ref s (fx+ o 1)))))
-          (gather-beam-cands s (fx+ j 1) r (i32-vec-set cand j p))))))
+        (let* ((p (f64->int (f64-vec-ref s (fx+ o 1))))) (gather-beam-cands s (fx+ j 1) r (i32-vec-set cand j p))))))
 
   ;; Copy up to kk external ids from sorted beam b (borrowing s) into row i of out.
   (def- emit-beam-row ((ids i64-vec) (k i64) (kk i64) (b i64) (i i64) (j i64) (s &f64-vec) (out !i64-vec)) -> !i64-vec
@@ -539,15 +503,12 @@
       ((fx>= i (len qs)) out)
       ((not (query-ok (vec-ref qs i) (bq1index-dim ix))) (bq1-batch-loop ix qs k kk r bb pb raw (fx+ i 1) s ei eu out))
       (t
-       (let* ((mc (bq1index-mc ix))
-              (q (prep mc (vec-ref qs i)))
-              (sc (query-scale q))
+       (let* ((mc (bq1index-mc ix)) (q (prep mc (vec-ref qs i))) (sc (query-scale q))
               ((s1 !f64-vec) (bq1-coarse s ix q sc r kk bb pb ei eu)))
          (if raw
            (let* (((out1 !i64-vec) (emit-beam-row (bq1index-ids ix) k kk (beam-off) i 0 s1 out)))
              (bq1-batch-loop ix qs k kk r bb pb raw (fx+ i 1) s1 ei eu out1))
-           (let* ((rw (bq1index-rw ix))
-                  (qf (qform-vec mc q (bq1index-dim ix) rw sc (f32-vec-make rw 0.0))))
+           (let* ((rw (bq1index-rw ix)) (qf (qform-vec mc q (bq1index-dim ix) rw sc (f32-vec-make rw 0.0))))
              (bind ((nc i64) (cand i32-vec)) (gather-beam-cands s1 0 r (i32-vec-make (imax r 1) 0))
                (let* (((s2 !f64-vec) (f64-beam-sort (rerank s1 qf (bq1index-flat ix) rw cand 0 nc bb eu) bb kk))
                       ((out1 !i64-vec) (emit-beam-row (bq1index-ids ix) k kk bb i 0 s2 out)))
@@ -560,12 +521,9 @@
 
   ;; Shared driver for BQ1 batch search (raw = nil reranks top k*oversample exactly; raw = t returns Hamming top-k).
   (def- bq1-batch-run ((ix Bq1Index) (qs (vec f32-vec)) (k i64) (raw bool)) -> i64-vec
-    (let* ((kk0 (imax 0 k))
-           (nq (len qs))
-           (n (bq1index-n ix)))
+    (let* ((kk0 (imax 0 k)) (nq (len qs)) (n (bq1index-n ix)))
       (if (or (fx= kk0 0) (fx= nq 0) (fx= n 0) (not (bq1-valid? ix))) (i64-vec-make (batch-lanes nq kk0) -1)
-        (let* ((kk (_cu/imin kk0 n))
-               (r (if raw kk (safe-mul-cap n kk (bq1index-oversample ix))))
+        (let* ((kk (_cu/imin kk0 n)) (r (if raw kk (safe-mul-cap n kk (bq1index-oversample ix))))
                (bb (fx+ (fx+ (beam-off) 4) (fx* 2 r)))
                (pb (fx+ bb (fx+ 4 (fx* 2 kk))))
                (np (bq1index-nprobe ix)))
@@ -581,9 +539,7 @@
   (def bq1-search-raw-batch ((ix Bq1Index) (qs (vec f32-vec)) (k i64)) -> i64-vec
     (bq1-batch-run ix qs k t))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. PQ8: m subspaces x 256 centroids, ADC lookup-table scan, optional exact rerank
-  ;; ---------------------------------------------------------------------------
+  ;; == 3. PQ8: m subspaces x 256 centroids, ADC lookup-table scan, optional exact rerank ==
 
   ;; Product-quantized index: subspace j covers lanes [j*dsub, (j+1)*dsub) (zero padded past dim); the centroid slab
   ;; holds 256 augmented rows of srw lanes per subspace (centroid c of j at row j*256 + c); code row r is m bytes. The
@@ -619,14 +575,10 @@
       -> Pq8Index
     (if (or (fx<= dim 0) (fx> dim 65536))
       (empty-pq8 metric)
-      (let* ((mm (imax 1 (_cu/imin m (imax 1 dim))))
-             (ds (fx/ (fx+ dim (fx- mm 1)) mm))
-             (srw (row-width ds)))
+      (let* ((mm (imax 1 (_cu/imin m (imax 1 dim)))) (ds (fx/ (fx+ dim (fx- mm 1)) mm)) (srw (row-width ds)))
         (if (or (fx> mm (fx/ 16777216 (fx* 256 srw))) (fx> (len data) (fx/ 134217724 (imax mm (row-width dim)))))
           (empty-pq8 metric)
-          (let* ((mc (metric-code metric))
-                 (vs (prep-all mc dim data (fx- (len data) 1) nil))
-                 (n (len vs))
+          (let* ((mc (metric-code metric)) (vs (prep-all mc dim data (fx- (len data) 1) nil)) (n (len vs))
                  (km (make-km mm ds srw 256))
                  (cents (km-train (if (fx= n 0) (vec (f32-vec-make dim 0.0)) vs) km iters)))
             (make-pq8index metric mc dim mm ds srw n (clamp-u31 0 rerank) cents
@@ -642,15 +594,12 @@
   ;; Copy 256 f64 lanes from borrowed s[0..255] into lut[j*256..], keeping s unique.
   (def- pq-lut-copy ((j i64) (c i64) (s &f64-vec) (lut !f64-vec)) -> !f64-vec
     (if (fx>= c 256) lut
-      (let* ((v (f64-vec-ref s c)))
-        (pq-lut-copy j (fx+ c 1) s (f64-vec-set lut (fx+ (fx* j 256) c) v)))))
+      (let* ((v (f64-vec-ref s c))) (pq-lut-copy j (fx+ c 1) s (f64-vec-set lut (fx+ (fx* j 256) c) v)))))
 
   ;; Fill ADC lookup table lut[0..m*256) in-place using scratch s[0..255] and prescale sc (strictly self-tail-recursive).
   (def- pq-lut-into ((ix Pq8Index) (q f32-vec) (sc f64) (j i64) (s !f64-vec) (lut !f64-vec)) -> !f64-vec
     (if (fx>= j (pq8index-m ix)) lut
-      (let* ((mc (pq8index-mc ix))
-             (srw (pq8index-srw ix))
-             (ds (pq8index-dsub ix))
+      (let* ((mc (pq8index-mc ix)) (srw (pq8index-srw ix)) (ds (pq8index-dsub ix))
              (sq (qform-sub mc q (fx* j ds) ds srw sc))
              ((s1 !f64-vec) (f32-vec-dot-rows sq (pq8index-cents ix) srw srw (fx* j 256) 256 s))
              ((lut1 !f64-vec) (pq-lut-copy j 0 s1 lut)))
@@ -668,10 +617,7 @@
   ;; Top-k (external id . distance) ascending by ADC, reranked exactly when the index keeps its f32 slab.
   (def pq8-search ((ix Pq8Index) (query f32-vec) (k i64)) -> (list (pair i64 f64))
     (if (or (fx<= k 0) (not (pq8-valid? ix)) (fx= (pq8index-n ix) 0) (not (query-ok query (pq8index-dim ix)))) nil
-      (let* ((mc (pq8index-mc ix))
-             (q (prep mc query))
-             (sc (query-scale q))
-             (m (pq8index-m ix))
+      (let* ((mc (pq8index-mc ix)) (q (prep mc query)) (sc (query-scale q)) (m (pq8index-m ix))
              (kk (_cu/imin k (pq8index-n ix)))
              (r (if (fx> (pq8index-rerank ix) 0) (safe-mul-cap (pq8index-n ix) kk (pq8index-rerank ix)) kk))
              (bo (beam-off))
@@ -684,8 +630,7 @@
              (qc (metric-qc mc q)))
         (if (fx= (f32-vec-len (pq8index-flat ix)) 0)
           (beam-pairs s1 bo (pq8index-ids ix) mc qc sc 0 kk nil)
-          (let* ((rw (pq8index-rw ix))
-                 (qf (qform-vec mc q (pq8index-dim ix) rw sc (f32-vec-make rw 0.0))))
+          (let* ((rw (pq8index-rw ix)) (qf (qform-vec mc q (pq8index-dim ix) rw sc (f32-vec-make rw 0.0))))
             (pq8-single-rerank s1 0 r (i32-vec-make (imax r 1) 0) qf ix rw bb kk mc qc sc eu))))))
 
   ;; Strictly self-tail-recursive PQ8 batch search loop reusing one affine scratch across all queries (O(1) Wasm32 stack).
@@ -703,9 +648,7 @@
             (pq8-batch-loop ix qs q1 (query-scale q1) k kk r bb i 0 s
               (f64-zeros (fx* (pq8index-m ix) 256)) ei eu out)))))
       ((fx< j (pq8index-m ix))
-       (let* ((mc (pq8index-mc ix))
-              (srw (pq8index-srw ix))
-              (ds (pq8index-dsub ix))
+       (let* ((mc (pq8index-mc ix)) (srw (pq8index-srw ix)) (ds (pq8index-dsub ix))
               (sq (qform-sub mc q (fx* j ds) ds srw sc))
               ((s1 !f64-vec) (f32-vec-dot-rows sq (pq8index-cents ix) srw srw (fx* j 256) 256 s))
               ((lut1 !f64-vec) (pq-lut-copy j 0 s1 lut)))
@@ -718,8 +661,7 @@
          (if (fx= (f32-vec-len (pq8index-flat ix)) 0)
            (let* (((out1 !i64-vec) (emit-beam-row (pq8index-ids ix) k kk bo i 0 s1 out)))
              (pq8-batch-loop ix qs q sc k kk r bb (fx+ i 1) -1 s1 (f64-zeros 0) ei eu out1))
-           (let* ((mc (pq8index-mc ix))
-                  (rw (pq8index-rw ix))
+           (let* ((mc (pq8index-mc ix)) (rw (pq8index-rw ix))
                   (qf (qform-vec mc q (pq8index-dim ix) rw sc (f32-vec-make rw 0.0))))
              (bind ((nc i64) (cand i32-vec)) (gather-beam-cands s1 0 r (i32-vec-make (imax r 1) 0))
                (let* (((s2 !f64-vec) (f64-beam-sort (rerank s1 qf (pq8index-flat ix) rw cand 0 nc bb eu) bb kk))
@@ -728,9 +670,7 @@
 
   ;; Batch search: nq*k external ids, row-major and -1 padded.
   (def pq8-search-batch ((ix Pq8Index) (qs (vec f32-vec)) (k i64)) -> i64-vec
-    (let* ((kk0 (imax 0 k))
-           (nq (len qs))
-           (n (pq8index-n ix)))
+    (let* ((kk0 (imax 0 k)) (nq (len qs)) (n (pq8index-n ix)))
       (if (or (fx= kk0 0) (fx= nq 0) (fx= n 0) (not (pq8-valid? ix))) (i64-vec-make (batch-lanes nq kk0) -1)
         (let* ((kk (_cu/imin kk0 n))
                (r (if (fx> (pq8index-rerank ix) 0) (safe-mul-cap n kk (pq8index-rerank ix)) kk))
@@ -739,9 +679,7 @@
             (f64-zeros (fx+ bb (fx+ 4 (fx* 2 kk)))) (f64-zeros 0)
             (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make (batch-lanes nq kk0) -1))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Binary serialization (AVQ1: magic, kind, header fields, payload sections, CRC32C seal)
-  ;; ---------------------------------------------------------------------------
+  ;; == 4. Binary serialization (AVQ1: magic, kind, header fields, payload sections, CRC32C seal) ==
 
   ;; Little-endian 8-byte field.
   (def- u64b ((x i64)) -> str (bytes-u64 x))
@@ -821,10 +759,7 @@
 
   ;; Validate the BQ1 header fields of a body of at least 60 bytes, then decode the payload sections.
   (def- bq1-header ((b str)) -> (res/Result Bq1Index dbt/DbErr)
-    (let* ((mc (field-at b 12))
-           (dim (field-at b 20))
-           (n (field-at b 28))
-           (os (field-at b 36))
+    (let* ((mc (field-at b 12)) (dim (field-at b 20)) (n (field-at b 28)) (os (field-at b 36))
            (nl (field-at b 44))
            (np (field-at b 52)))
       (if (not (and (field-ok mc) (fx<= mc 2) (field-ok dim) (fx>= dim 1) (field-ok n) (field-ok os) (fx>= nl 1) (fx<= nl 256)
@@ -840,17 +775,13 @@
 
   ;; BQ1 payload sections after a validated header (exact total length required).
   (def- bq1-body ((b str) (mc i64) (dim i64) (n i64) (os i64) (nl i64) (np i64)) -> (res/Result Bq1Index dbt/DbErr)
-    (let* ((nb (fxshr (fx+ dim 7) 3))
-           (rw (row-width dim))
-           (o1 60)
-           (o2 (fx+ o1 (fx* 4 (fx* nl rw))))
+    (let* ((nb (fxshr (fx+ dim 7) 3)) (rw (row-width dim)) (o1 60) (o2 (fx+ o1 (fx* 4 (fx* nl rw))))
            (o3 (fx+ o2 (fx* 8 (fx+ nl 1))))
            (o4 (fx+ o3 (fx* n nb)))
            (o5 (fx+ o4 (fx* 8 n)))
            (o6 (fx+ o5 (fx* 4 (fx* n rw)))))
       (if (not (fx= o6 (len b))) (res/Err (corrupt "bad length"))
-        (let* ((cents (bytes-to-f32-vec b o1 (fx* nl rw)))
-               (offs (bytes-to-i64-vec b o2 (fx+ nl 1)))
+        (let* ((cents (bytes-to-f32-vec b o1 (fx* nl rw))) (offs (bytes-to-i64-vec b o2 (fx+ nl 1)))
                (ids (bytes-to-i64-vec b o4 n))
                (flat (bytes-to-f32-vec b o5 (fx* n rw))))
           (cond
@@ -868,10 +799,7 @@
 
   ;; Validate the PQ8 header fields of a body of at least 52 bytes, then decode the payload sections.
   (def- pq8-header ((b str)) -> (res/Result Pq8Index dbt/DbErr)
-    (let* ((mc (field-at b 12))
-           (dim (field-at b 20))
-           (n (field-at b 28))
-           (m (field-at b 36))
+    (let* ((mc (field-at b 12)) (dim (field-at b 20)) (n (field-at b 28)) (m (field-at b 36))
            (rr (field-at b 44)))
       (if (not (and (field-ok mc) (fx<= mc 2) (field-ok dim) (fx>= dim 1) (field-ok n) (field-ok m) (fx>= m 1) (fx<= m dim)
                     (field-ok rr)
@@ -883,9 +811,7 @@
 
   ;; PQ8 payload sections after a validated header (the slab is present exactly when rerank > 0).
   (def- pq8-body ((b str) (mc i64) (dim i64) (n i64) (m i64) (rr i64)) -> (res/Result Pq8Index dbt/DbErr)
-    (let* ((ds (fx/ (fx+ dim (fx- m 1)) m))
-           (srw (row-width ds))
-           (rw (row-width dim))
+    (let* ((ds (fx/ (fx+ dim (fx- m 1)) m)) (srw (row-width ds)) (rw (row-width dim))
            (nf (if (fx> rr 0) (fx* n rw) 0))
            (o1 52)
            (o2 (fx+ o1 (fx* 4 (fx* (fx* m 256) srw))))
@@ -894,8 +820,7 @@
            (o5 (fx+ o4 (fx* 4 nf))))
       (if (not (fx= o5 (len b)))
         (res/Err (corrupt "bad length"))
-        (let* ((cents (bytes-to-f32-vec b o1 (fx* (fx* m 256) srw)))
-               (ids (bytes-to-i64-vec b o3 n))
+        (let* ((cents (bytes-to-f32-vec b o1 (fx* (fx* m 256) srw))) (ids (bytes-to-i64-vec b o3 n))
                (flat (bytes-to-f32-vec b o4 nf)))
           (cond
             ((not (fix-lanes-p ids 0)) (res/Err (corrupt "external id outside the 61-bit range")))

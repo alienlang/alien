@@ -12,26 +12,20 @@
   (import db.embed_wasm_accounts :as acct)
 
   ;; Deterministic balance in [0, 99999]; reducing id first keeps the multiply inside the 61-bit range.
-  (def gen-bal ((id i64)) -> i64
-    (fxmod (fx+ (fx* (fxmod id 100000) 7919) 13) 100000))
+  (def gen-bal ((id i64)) -> i64 (fxmod (fx+ (fx* (fxmod id 100000) 7919) 13) 100000))
 
   ;; Deterministic secondary index code in [0, 4999]; reduces out-of-range IDs before multiply to prevent 61-bit wrap.
   (def gen-code ((id i64)) -> i64
-    (let ((r (if (fx= (fxshr id 45) 0) id (fxmod id 5000))))
-      (fxmod (fx+ (fx* r 31337) 7) 5000)))
+    (let ((r (if (fx= (fxshr id 45) 0) id (fxmod id 5000)))) (fxmod (fx+ (fx* r 31337) 7) 5000)))
 
   ;; Fixture row for account id with balance bal and the deterministic code.
-  (def account-fixture-row ((id i64) (bal i64)) -> dbt/DbRow
-    (acct/account-row id bal (gen-code id)))
+  (def account-fixture-row ((id i64) (bal i64)) -> dbt/DbRow (acct/account-row id bal (gen-code id)))
 
   ;; Overflow-safe pseudo-random probe key in [0, n-1] matching the JS, C and Python baselines.
-  (def- probe-key ((im i64) (cm i64) (n i64)) -> i64
-    (fxmod (fx* im cm) n))
+  (def- probe-key ((im i64) (cm i64) (n i64)) -> i64 (fxmod (fx* im cm) n))
 
   ;; Advance im = i mod n by one step without division.
-  (def- next-mod ((im i64) (n i64)) -> i64
-    (let ((j (fx+ im 1)))
-      (if (fx>= j n) 0 j)))
+  (def- next-mod ((im i64) (n i64)) -> i64 (let ((j (fx+ im 1))) (if (fx>= j n) 0 j)))
 
   ;; Probe the persistent PK map directly, bypassing per-lookup Result allocation.
   (def- pk-loop ((rows (map i64 dbt/DbRow)) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
@@ -58,9 +52,7 @@
     (match (st/db-build-col-segment snap 1 2)
       ((res/Err _) nil)
       ((res/Ok seg)
-       (match (st/db-col-sum-where-ge seg thresh)
-         ((res/Ok pr) pr)
-         ((res/Err _) nil)))))
+       (match (st/db-col-sum-where-ge seg thresh) ((res/Ok pr) pr) ((res/Err _) nil)))))
 
   ;; Repeat st/db-col-sum-where-ge rem times over one ColSegment, returning the last sum or -1.
   (def- col-sum-rep-loop ((seg st/ColSegment) (thresh i64) (rem i64) (last i64)) -> i64
@@ -71,14 +63,11 @@
 
   ;; Build the balance ColSegment once and run reps filtered SUM (>= thresh) scans, or -1 on error.
   (def sum-ge-reps ((snap st/DbSnap) (thresh i64) (reps i64)) -> i64
-    (match (st/db-build-col-segment snap 1 2)
-      ((res/Ok seg) (col-sum-rep-loop seg thresh reps 0))
-      ((res/Err _) -1)))
+    (match (st/db-build-col-segment snap 1 2) ((res/Ok seg) (col-sum-rep-loop seg thresh reps 0)) ((res/Err _) -1)))
 
   ;; Fill a ColSegment's balance lane from the deterministic accounts fixture without boxing DbRows.
   (def- fill-fixture-vals ((vals !i64-vec) (i i64) (n i64)) -> i64-vec
-    (if (fx>= i n) vals
-      (fill-fixture-vals (i64-vec-set vals i (gen-bal i)) (fx+ i 1) n)))
+    (if (fx>= i n) vals (fill-fixture-vals (i64-vec-set vals i (gen-bal i)) (fx+ i 1) n)))
 
   ;; Build the balance ColSegment directly from the fixture and run reps filtered SUM (>= thresh) scans.
   (def fixture-sum-ge-reps ((n-rows i64) (thresh i64) (reps i64)) -> i64
@@ -91,8 +80,7 @@
   (def- react-loop ((snap st/DbSnap) (th i64) (sum i64) (cnt i64) (ver i64) (n-rows i64) (i i64) (n-ticks i64))
       -> (? (pair i64 i64))
     (if (fx>= i n-ticks)
-      (let ((pr (seg-sum-ge snap th)))
-        (if (and pr (fx= (car pr) sum) (fx= (cdr pr) cnt)) (cons sum ver) nil))
+      (let ((pr (seg-sum-ge snap th))) (if (and pr (fx= (car pr) sum) (fx= (cdr pr) cnt)) (cons sum ver) nil))
       (let* ((pk (fxmod (fx* i 37) n-rows))
              (new-bal (fxmod (fx+ (fx* (fxmod i 100000) 7919) 101) 100000))
              (old-bal (acct/row-balance (get (acct/account-rows snap) pk)))

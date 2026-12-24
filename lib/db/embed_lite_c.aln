@@ -27,14 +27,11 @@
   (def- max-rows () -> i64 2000000)
 
   ;; True when n is a valid positive row count within the embedded bound.
-  (def- valid-rows-p ((n i64)) -> bool
-    (and (fx> n 0) (fx<= n (max-rows))))
+  (def- valid-rows-p ((n i64)) -> bool (and (fx> n 0) (fx<= n (max-rows))))
 
   ;; Generate n deterministic account DbRow values into a packed vector for bulk load.
   (def- gen-rows-loop ((out (!vec dbt/DbRow)) (i i64) (n i64)) -> (vec dbt/DbRow)
-    (if (fx>= i n)
-      out
-      (gen-rows-loop (vec-set out i (core/account-fixture-row i (core/gen-bal i))) (fx+ i 1) n)))
+    (if (fx>= i n) out (gen-rows-loop (vec-set out i (core/account-fixture-row i (core/gen-bal i))) (fx+ i 1) n)))
 
   ;; Build a fresh DbSnap with accounts table and n deterministic rows via transactional bulk load.
   (def- build-snap ((n i64)) -> st/DbSnap
@@ -115,8 +112,7 @@
     (if (or (fx<= n-rows 0) (fx> n-rows 4096) (fx< n-ticks 0) (fx> n-ticks 100000))
       -1
       (with-arena
-        (let ((pr (core/reactive-run (build-snap n-rows) n-rows n-ticks thresh)))
-          (if pr (car pr) -1)))))
+        (let ((pr (core/reactive-run (build-snap n-rows) n-rows n-ticks thresh))) (if pr (car pr) -1)))))
 
   (export-c "alndb_lite_reactive_delta" alndb-lite-reactive-delta
     ((n_rows i64) (n_ticks i64) (thresh i64)) -> i64))

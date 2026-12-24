@@ -58,13 +58,11 @@
 
   ;; Serialize finite float32 lanes without a decimal round trip.
   (def- encode-dense ((v f32-vec) (i i64) (out !strbuf)) -> str
-    (if (fx= i (len v)) (strbuf-to-str out)
-      (encode-dense v (fx+ i 1) (strbuf-push-f32! out (at v i)))))
+    (if (fx= i (len v)) (strbuf-to-str out) (encode-dense v (fx+ i 1) (strbuf-push-f32! out (at v i)))))
 
   ;; Encode nonnegative IDs as fixed-width little-endian integers.
   (def- encode-entities ((ids (list i64)) (out !strbuf)) -> str
-    (if (null ids) (strbuf-to-str out)
-      (encode-entities (cdr ids) (strbuf-push-u64! out (car ids)))))
+    (if (null ids) (strbuf-to-str out) (encode-entities (cdr ids) (strbuf-push-u64! out (car ids)))))
 
   ;; Decode in reverse offset order to preserve the item's list order.
   (def- decode-entities ((s str) (i i64) (out (list i64))) -> (list i64)
@@ -76,19 +74,16 @@
 
   ;; Require a finite, nonzero norm before handing an embedding to cosine HNSW.
   (def- valid-embedding ((v f32-vec) (dim i64)) -> bool
-    (and (fx= (len v) dim)
-      (let ((norm (f32-vec-dot v v))) (and (dt/db-f64-finite-p norm) (f64> norm 0.0)))))
+    (and (fx= (len v) dim) (let ((norm (f32-vec-dot v v))) (and (dt/db-f64-finite-p norm) (f64> norm 0.0)))))
 
   ;; Widen before dividing so the inverse norm itself never overflows f32.
   (def- unit-lanes ((v f32-vec) (norm f64) (i i64) (out !f32-vec)) -> f32-vec
-    (if (fx= i (len v)) out
-      (unit-lanes v norm (fx+ i 1) (put out i (f64/ (at v i) norm)))))
+    (if (fx= i (len v)) out (unit-lanes v norm (fx+ i 1) (put out i (f64/ (at v i) norm)))))
 
   ;; HNSW's cosine kernel skips normalization below squared norm 1e-30.
   ;; Rescale extreme inputs before indexing or querying; retain original lanes for exact reranking.
   (def- dense-input ((v f32-vec) (norm f64)) -> f32-vec
-    (if (or (f64< norm 1.0e-14) (f64> norm 1.0e37))
-      (unit-lanes v norm 0 (f32-vec-make (len v) 0.0)) v))
+    (if (or (f64< norm 1.0e-14) (f64> norm 1.0e37)) (unit-lanes v norm 0 (f32-vec-make (len v) 0.0)) v))
 
   ;; Validate the typed row before it can become part of any revision.
   (def- encode-item ((m MemItem) (dim i64)) -> (r/Result dt/DbRow dt/DbErr)
@@ -172,8 +167,7 @@
       (match (st/db-create-table (st/db-empty-snap uuid) (memory-schema))
         ((r/Err e) (r/Err e))
         ((r/Ok snap)
-         (let ((v (index-snap snap dim)) (b (br/branch-create "main" snap 0)))
-           (r/Ok (make-memspace b v b nil nil)))))))
+         (let ((v (index-snap snap dim)) (b (br/branch-create "main" snap 0))) (r/Ok (make-memspace b v b nil nil)))))))
 
   ;; Return the immutable current read view for threaded recall or ordinary AQL.
   (def mem-head ((s MemSpace)) -> MemView (memspace-head s))
@@ -182,8 +176,7 @@
   ;; rather than pinning a full set of search slabs for every write in the history.
   (def mem-as-of ((s MemSpace) (lsn i64)) -> (? MemView)
     (let ((snap (br/branch-as-of (memspace-branch s) lsn)) (head (mem-head s)))
-      (cond ((null snap) nil) ((eq snap (memview-snap head)) head)
-            (t (index-snap snap (memview-dim head))))))
+      (cond ((null snap) nil) ((eq snap (memview-snap head)) head) (t (index-snap snap (memview-dim head))))))
 
   ;; Fetch one memory by primary key from a current or historical view.
   (def mem-get ((v MemView) (id i64)) -> (? MemItem)
@@ -218,8 +211,7 @@
 
   ;; Publish one revision for a batch of distinct IDs. Empty roots take the bulk-load path.
   (def mem-put-batch ((s MemSpace) (items (vec MemItem)) (lsn i64) (ts i64)) -> (r/Result MemSpace dt/DbErr)
-    (let* ((v (mem-head s)) (snap (memview-snap v))
-           (stub (dt/make-dbrow 0 (vec))))
+    (let* ((v (mem-head s)) (snap (memview-snap v)) (stub (dt/make-dbrow 0 (vec))))
       (match (encode-batch items (memview-dim v) 0 (vec-make (len items) stub) (map))
         ((r/Err e) (r/Err e))
         ((r/Ok rows)
@@ -260,8 +252,7 @@
            (match outcome
              ((br/Conflicted cs) (r/Ok (MemConflicted cs)))
              ((br/Merged snap)
-              (match (publish parent snap lsn ts)
-                ((r/Err e) (r/Err e)) ((r/Ok next) (r/Ok (MemCommitted next)))))))))))
+              (match (publish parent snap lsn ts) ((r/Err e) (r/Err e)) ((r/Ok next) (r/Ok (MemCommitted next)))))))))))
 
   ;; Apply both optional filters at the candidate boundary and again before returning hits.
   (def- eligible ((q MemQuery) (m MemItem)) -> bool
@@ -280,8 +271,7 @@
 
   ;; Expand each related entity one hop further to the memories that mention it.
   (def- expand-related ((g gr/GraphStore) (edges (list gr/GraphEdge)) (out (map i64 i64))) -> (map i64 i64)
-    (if (null edges) out
-      (expand-related g (cdr edges) (mentions g (gr/graphedge-id2 (car edges)) 2 out))))
+    (if (null edges) out (expand-related g (cdr edges) (mentions g (gr/graphedge-id2 (car edges)) 2 out))))
 
   ;; Expand one and two graph edges per seed within a single namespace.
   (def- seed-hops ((g gr/GraphStore) (seeds (list i64)) (out (map i64 i64))) -> (map i64 i64)
@@ -350,20 +340,15 @@
              (fx< (memitem-id (memhit-item a)) (memitem-id (memhit-item b))))))
 
   ;; Return true when a is strictly worse than b (sits closer to the Top-K min-heap root).
-  (def- heap-worse ((a MemHit) (b MemHit)) -> bool
-    (better b a))
+  (def- heap-worse ((a MemHit) (b MemHit)) -> bool (better b a))
 
   ;; Restore min-heap invariant upward from index i in-place.
   (def- heap-sift-up ((hv (!vec MemHit)) (i i64)) -> (!vec MemHit)
     (if (fx<= i 0)
       hv
-      (let* ((p (fxshr (fx- i 1) 1))
-             (cur (at hv i))
-             (par (at hv p)))
+      (let* ((p (fxshr (fx- i 1) 1)) (cur (at hv i)) (par (at hv p)))
         (if (heap-worse cur par)
-          (let* (((h1 (!vec MemHit)) (put hv i par))
-                 ((h2 (!vec MemHit)) (put h1 p cur)))
-            (heap-sift-up h2 p))
+          (let* (((h1 (!vec MemHit)) (put hv i par)) ((h2 (!vec MemHit)) (put h1 p cur))) (heap-sift-up h2 p))
           hv))))
 
   ;; Restore min-heap invariant downward from index i within [0, sz) in-place.
@@ -371,9 +356,7 @@
     (let ((l (fx+ (fxshl i 1) 1)))
       (if (fx>= l sz)
         hv
-        (let* ((r (fx+ l 1))
-               (vl (at hv l))
-               (best (if (and (fx< r sz) (heap-worse (at hv r) vl)) r l))
+        (let* ((r (fx+ l 1)) (vl (at hv l)) (best (if (and (fx< r sz) (heap-worse (at hv r) vl)) r l))
                (cur (at hv i))
                (vb (at hv best)))
           (if (heap-worse vb cur)
@@ -386,8 +369,7 @@
   (def- heap-extract-desc ((hv (!vec MemHit)) (sz i64) (acc (list MemHit))) -> (list MemHit)
     (if (fx<= sz 0)
       acc
-      (let* ((worst (at hv 0))
-             (sz1 (fx- sz 1)))
+      (let* ((worst (at hv 0)) (sz1 (fx- sz 1)))
         (if (fx= sz1 0)
           (cons worst acc)
           (let* ((last (at hv sz1))
@@ -403,14 +385,12 @@
     (let ((use-slot (not (null slots))))
       (if (and (not use-slot) (fx>= i n))
         (heap-extract-desc hv sz nil)
-        (let* ((slot (if use-slot (car slots) i))
-               (nslots (if use-slot (cdr slots) nil))
+        (let* ((slot (if use-slot (car slots) i)) (nslots (if use-slot (cdr slots) nil))
                (ni (if use-slot i (fx+ i 1)))
                (m (at (memview-items v) slot)))
           (if (not (eligible q m))
             (rank v q qn nslots ni n lex hops hv sz cap root-sc root-id)
-            (let* ((hv-hops (get-or hops slot 0))
-                   (sc (score-val v q qn slot m (get-or lex slot 0.0) hv-hops))
+            (let* ((hv-hops (get-or hops slot 0)) (sc (score-val v q qn slot m (get-or lex slot 0.0) hv-hops))
                    (id (memitem-id m)))
               (cond
                 ((fx< sz cap)

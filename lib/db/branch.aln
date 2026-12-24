@@ -46,8 +46,7 @@
 
   ;; Return the most recent entry at or before the LSN (nil before branch history).
   (def branch-revision-as-of ((b Branch) (lsn i64)) -> (? Revision)
-    (let* ((h (branch-history b)) (i (upper h lsn 0 (pvec-len h))))
-      (if (fx= i 0) nil (pvec-ref h (fx- i 1)))))
+    (let* ((h (branch-history b)) (i (upper h lsn 0 (pvec-len h)))) (if (fx= i 0) nil (pvec-ref h (fx- i 1)))))
 
   ;; Expose just the historical root for ordinary read-only AQL queries.
   (def branch-as-of ((b Branch) (lsn i64)) -> (? st/DbSnap)
@@ -59,8 +58,7 @@
 
   ;; Compare storage values, including exact f64 bits, so diff preserves signed zero and NaN payloads.
   (def- val-same ((a dbt/DbVal) (b dbt/DbVal)) -> bool
-    (match a ((dbt/DbReal x) (match b ((dbt/DbReal y) (= (f64->bits x) (f64->bits y))) (_ nil)))
-      (_ (equal a b))))
+    (match a ((dbt/DbReal x) (match b ((dbt/DbReal y) (= (f64->bits x) (f64->bits y))) (_ nil))) (_ (equal a b))))
 
   ;; Walk equally sized value vectors without allocating a row encoding.
   (def- vals-same ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (i i64)) -> bool
@@ -69,8 +67,7 @@
   ;; Compare optional row states, using shared identity as the fast path.
   (def branch-row-equal ((a (? dbt/DbRow)) (b (? dbt/DbRow))) -> bool
     (or (eq a b) (and (not (null a)) (not (null b)) (fx= (dbt/dbrow-pk a) (dbt/dbrow-pk b))
-      (let ((av (dbt/dbrow-vals a)) (bv (dbt/dbrow-vals b)))
-        (and (fx= (len av) (len bv)) (vals-same av bv 0))))))
+      (let ((av (dbt/dbrow-vals a)) (bv (dbt/dbrow-vals b))) (and (fx= (len av) (len bv)) (vals-same av bv 0))))))
 
   ;; Merge ordered PK streams, emitting only changed rows.
   (def- diff-rows ((a (list dbt/DbRow)) (b (list dbt/DbRow)) (tid i64) (acc (list RowChange))) -> (list RowChange)

@@ -16,29 +16,22 @@
   (import result :as res)
 
   ;; Column value of a Jsonb document (stored as its AJNB bytes).
-  (def pschema-jsonb ((j jb/Jsonb)) -> dbt/DbVal
-    (dbt/DbBytes (jb/jsonb-raw j)))
+  (def pschema-jsonb ((j jb/Jsonb)) -> dbt/DbVal (dbt/DbBytes (jb/jsonb-raw j)))
 
   ;; The validated Jsonb a jsonb column value holds, or nil for any other value or invalid bytes.
   (def pschema-val-jsonb ((v dbt/DbVal)) -> (? jb/Jsonb)
-    (match v
-      ((dbt/DbBytes bs) (match (jb/jsonb-from-raw bs) ((res/Ok j) j) ((res/Err _) nil)))
-      (_ nil)))
+    (match v ((dbt/DbBytes bs) (match (jb/jsonb-from-raw bs) ((res/Ok j) j) ((res/Err _) nil))) (_ nil)))
 
   ;; True unless v is DbBytes that do not decode as AJNB (DbBytes is only accepted by jsonb columns).
   (def pschema-jsonb-ok-p ((v dbt/DbVal)) -> bool
-    (match v
-      ((dbt/DbBytes bs) (match (jb/jsonb-from-raw bs) ((res/Ok _) t) ((res/Err _) nil)))
-      (_ t)))
+    (match v ((dbt/DbBytes bs) (match (jb/jsonb-from-raw bs) ((res/Ok _) t) ((res/Err _) nil))) (_ t)))
 
   ;; True when values vs[i..n) all pass pschema-jsonb-ok-p.
   (def- vals-ok-p ((vs (vec dbt/DbVal)) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((pschema-jsonb-ok-p (at vs i)) (vals-ok-p vs (fx+ i 1) n)) (t nil)))
 
   ;; True when every jsonb (DbBytes) value of row is valid AJNB.
-  (def pschema-row-jsonb-ok-p ((row dbt/DbRow)) -> bool
-    (let ((vs (dbt/dbrow-vals row)))
-      (vals-ok-p vs 0 (len vs))))
+  (def pschema-row-jsonb-ok-p ((row dbt/DbRow)) -> bool (let ((vs (dbt/dbrow-vals row))) (vals-ok-p vs 0 (len vs))))
 
   ;; True when rows[i..n) all pass pschema-row-jsonb-ok-p.
   (def- rows-ok-p ((rows (vec dbt/DbRow)) (i i64) (n i64)) -> bool

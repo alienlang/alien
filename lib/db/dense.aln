@@ -52,9 +52,7 @@
     (let ((n (i64-vec-len st)))
       (if (fx< n 4)
         nil
-        (let ((nc (i64-vec-ref st 0))
-              (lo (i64-vec-ref st 1))
-              (nr (i64-vec-ref st 2)))
+        (let ((nc (i64-vec-ref st 0)) (lo (i64-vec-ref st 1)) (nr (i64-vec-ref st 2)))
           (and (fx>= nc 1) (fx<= nc 4096) (fx>= nr 0)
                (fx<= nr (fx/ (fx- n 4) nc))
                (or (fx= nr 0) (fx<= lo (fx- (dt/DB-I61-MAX) (fx- nr 1)))))))))
@@ -78,8 +76,7 @@
       ((null rows) st)
       ((fx= c nc) (load-loop st (cdr rows) (fx+ i 1) 0 lo nc))
       (t
-       (let* ((row (car rows))
-              (vals (dt/dbrow-vals row)))
+       (let* ((row (car rows)) (vals (dt/dbrow-vals row)))
          (if (or (not (fx= (dt/dbrow-pk row) (fx+ lo i))) (not (fx= (len vals) nc)))
            (i64-vec-make 4 0)
            (match (at vals c)
@@ -92,20 +89,15 @@
     (let ((rows (db/db-snap-all-rows snap tid)))
       (if (null rows)
         (i64-vec-make 4 0)
-        (let* ((lo (dt/dbrow-pk (car rows)))
-               (nc (len (dt/dbrow-vals (car rows))))
+        (let* ((lo (dt/dbrow-pk (car rows))) (nc (len (dt/dbrow-vals (car rows))))
                ((st !i64-vec) (dense-new lo (len rows) nc)))
-          (if (fx= (i64-vec-ref st 0) 0)
-            st
-            (load-loop st rows 0 0 lo nc))))))
+          (if (fx= (i64-vec-ref st 0) 0) st (load-loop st rows 0 0 lo nc))))))
 
   ;; Overwrite one column of one existing row in place; a missing key or column is a fatal error.
   (def dense-set ((st !i64-vec) (pk i64) (col i64) (v i64)) -> !i64-vec
     (if (not (dense-valid-p st))
       (error "dense-set: key or column out of range")
-      (let ((lo (i64-vec-ref st 1))
-            (nr (i64-vec-ref st 2))
-            (nc (i64-vec-ref st 0)))
+      (let ((lo (i64-vec-ref st 1)) (nr (i64-vec-ref st 2)) (nc (i64-vec-ref st 0)))
         (if (and (fx> nr 0) (fx>= pk lo) (fx<= pk (fx+ lo (fx- nr 1))) (fx>= col 0) (fx< col nc))
           (i64-vec-set st (fx+ 4 (fx+ (fx* (fx- pk lo) nc) col)) v)
           (error "dense-set: key or column out of range")))))
@@ -129,20 +121,15 @@
   (def dense-set-batch ((st !i64-vec) (col i64) (kv i64-vec)) -> !i64-vec
     (if (not (dense-valid-p st))
       st
-      (let ((lo (i64-vec-ref st 1))
-            (nr (i64-vec-ref st 2))
-            (nc (i64-vec-ref st 0)))
+      (let ((lo (i64-vec-ref st 1)) (nr (i64-vec-ref st 2)) (nc (i64-vec-ref st 0)))
         (if (and (fx>= col 0) (fx< col nc) (fx= (fxand (len kv) 1) 0) (keys-ok kv 0 lo nr))
-          (let* (((s1 !i64-vec) (write-loop st kv 0 lo nc col))
-                 (ver (i64-vec-ref s1 3)))
+          (let* (((s1 !i64-vec) (write-loop st kv 0 lo nc col)) (ver (i64-vec-ref s1 3)))
             (i64-vec-set s1 3 (if (fx< ver (dt/DB-I61-MAX)) (fx+ ver 1) ver)))
           st))))
 
   ;; Build one row's DbInt values from column c down to 0.
   (def- row-vals ((st i64-vec) (base i64) (c i64) (out (!vec dt/DbVal))) -> (!vec dt/DbVal)
-    (if (fx< c 0)
-      out
-      (row-vals st base (fx- c 1) (put out c (dt/DbInt (i64-vec-ref st (fx+ base c)))))))
+    (if (fx< c 0) out (row-vals st base (fx- c 1) (put out c (dt/DbInt (i64-vec-ref st (fx+ base c)))))))
 
   ;; Prepend rows from index i down to 0 so the result is in ascending key order.
   (def- export-loop ((st i64-vec) (i i64) (lo i64) (nc i64) (acc (list dt/DbRow))) -> (list dt/DbRow)
