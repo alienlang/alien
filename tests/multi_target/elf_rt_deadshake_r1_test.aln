@@ -1,0 +1,811 @@
+#!/usr/bin/env alien-run
+;;; Regression & soundness suite for standalone-ELF runtime dead-shaking (`elf-rt-deadshake`).
+;;; Verifies BOTH positive runtime behavior when features are used AND negative dead-symbol absence /
+;;; size ceilings / adversarial soundness across x86-64, AArch64 (`qemu-aarch64`), `-O1/-O2/-Os`, `--sandbox`, and `--lib`.
+
+(import sh :as sh)
+(import str :as s)
+
+(def- no-skip-p () -> bool !exec
+  (equal (sh/getenv "ALIEN_NO_SKIP") "1"))
+
+(def- find-qemu () -> any (!fs-ro !exec)
+  (let ((loc (sh/which "qemu-aarch64")))
+    (if (stringp loc) loc (sh/which "qemu-aarch64-static"))))
+
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 300 "..."))) (fx+ fail 1))))
+
+(def- run-bin ((bin str) (args (list str)) (qemu any)) -> vec (!fs-ro !exec)
+  (let ((cmd (cons bin args)))
+    (sh/exec-timeout 60 nil (if (stringp qemu) (cons qemu cmd) cmd) "")))
+
+(def- compile-elf ((alien str) (src str) (out str) (flags (list str))) -> vec (!fs-ro !exec)
+  (sh/exec-cmd (append (list alien) (append flags (list "--file" src "--out-elf" out))) ""))
+
+(def- compile-obj ((alien str) (src str) (out str) (flags (list str))) -> vec (!fs-ro !exec)
+  (sh/exec-cmd (append (list alien) (append flags (list "--file" src "--out-obj" out))) ""))
+
+;; Parse `readelf -sW` output into `sym -> byte-size` (tail-recursive).
+(def- parse-sym-lines ((lines (list str)) (acc (map str i64))) -> (map str i64)
+  (if (null lines)
+    acc
+    (let* ((ws (s/split-ws (car lines))) (n (len ws)))
+      (if (fx>= n 8)
+        (let* ((sz-s (nth 2 ws)) (nm (nth 7 ws))
+               (sz (if (s/starts-with sz-s "0x") 0 (string-to-number sz-s))))
+          (parse-sym-lines (cdr lines) (put acc nm (if (fixnump sz) sz 0))))
+        (parse-sym-lines (cdr lines) acc)))))
+
+;; Return `(vec ok-bool map err-detail)` from `readelf -sW`; fails closed on `readelf` errors or empty tables.
+(def- read-sym-sizes ((path str)) -> vec (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "readelf" "-sW" path) "")))
+    (if (not (fx= (at r 0) 0))
+      (vec nil (map) (cat "readelf rc=" (str (at r 0)) " " (at r 2)))
+      (let ((sm (parse-sym-lines (s/split-lines (at r 1)) (map))))
+        (vec (fx> (map-len sm) 0) sm (if (fx> (map-len sm) 0) "" "readelf returned 0 symbols"))))))
+
+(def- sym-has-p ((sm (map str i64)) (sym str)) -> bool
+  (not (null (get sm sym))))
+
+(def- sym-size-ge-p ((sm (map str i64)) (sym str) (min-b i64)) -> bool
+  (let ((sz (get sm sym)))
+    (and (fixnump sz) (fx>= sz min-b))))
+
+;; Little-endian ELF64 readers to count AArch64 `ldr x*, [x28, #320]` sandbox-mode-2 loads inside one symbol.
+(def- elf-u16 ((b str) (i i64)) -> i64 (fxor (byte b i) (fxshl (byte b (fx+ i 1)) 8)))
+(def- elf-u32 ((b str) (i i64)) -> i64 (fxor (elf-u16 b i) (fxshl (elf-u16 b (fx+ i 2)) 16)))
+(def- elf-u64 ((b str) (i i64)) -> i64 (+ (elf-u32 b i) (* (elf-u32 b (fx+ i 4)) 4294967296)))
+
+(def- elf-cstr ((b str) (o i64) (i i64)) -> str
+  (if (or (fx>= i (len b)) (fx= (byte b i) 0)) (sub b o i) (elf-cstr b o (fx+ i 1))))
+
+(def- elf-sec-span ((b str) (want str) (shoff i64) (shnum i64) (sho i64) (i i64)) -> (vec i64)
+  (if (fx>= i shnum) (vec 0 0 0)
+    (let* ((sh (fx+ shoff (fx* i 64))) (nm (elf-cstr b (fx+ sho (elf-u32 b sh)) (fx+ sho (elf-u32 b sh)))))
+      (if (equal nm want)
+        (vec (elf-u64 b (fx+ sh 16)) (elf-u64 b (fx+ sh 24)) (elf-u64 b (fx+ sh 32)))
+        (elf-sec-span b want shoff shnum sho (fx+ i 1))))))
+
+(def- elf-sym-span ((b str) (want str) (so i64) (se i64) (sro i64)) -> (vec i64)
+  (if (fx>= (fx+ so 24) (fx+ se 1)) (vec 0 0)
+    (let* ((no (elf-u32 b so)) (nm (elf-cstr b (fx+ sro no) (fx+ sro no))))
+      (if (equal nm want)
+        (vec (elf-u64 b (fx+ so 8)) (elf-u64 b (fx+ so 16)))
+        (elf-sym-span b want (fx+ so 24) se sro)))))
+
+(def- count-a64-sb2-ldrs-loop ((b str) (i i64) (e i64) (acc i64)) -> i64
+  (if (fx> (fx+ i 4) e) acc
+    (let ((hit (fx= (fxand (elf-u32 b i) 4294967264) 4181762944)))
+      (count-a64-sb2-ldrs-loop b (fx+ i 4) e (if hit (fx+ acc 1) acc)))))
+
+;; Count AArch64 `ldr x*, [x28, #320]` instructions inside `-g` ELF symbol `sym` (returns `-1` if symbol absent).
+(def- count-a64-sb2-ldrs ((path str) (sym str)) -> i64 !fs-ro
+  (let* ((b (read-file path)) (shoff (elf-u64 b 40)) (shnum (elf-u16 b 60)) (shstr (elf-u16 b 62))
+         (sho (elf-u64 b (fx+ (fx+ shoff (fx* shstr 64)) 24)))
+         (tx (elf-sec-span b ".text" shoff shnum sho 0))
+         (st (elf-sec-span b ".symtab" shoff shnum sho 0))
+         (sr (elf-sec-span b ".strtab" shoff shnum sho 0))
+         (sp (elf-sym-span b sym (at st 1) (fx+ (at st 1) (at st 2)) (at sr 1))))
+    (if (fx<= (at sp 1) 0) -1
+      (let ((fo (fx+ (at tx 1) (fx- (at sp 0) (at tx 0)))))
+        (count-a64-sb2-ldrs-loop b fo (fx+ fo (at sp 1)) 0)))))
+
+;; Check that every symbol in `syms` is either absent or a <= `max-b` byte zero-stub alias; returns leaked names.
+(def- find-leaked ((sm (map str i64)) (syms (list str)) (max-b i64) (acc (list str))) -> (list str)
+  (if (null syms)
+    (reverse acc)
+    (let* ((nm (car syms)) (sz (get sm nm)))
+      (find-leaked sm (cdr syms) max-b
+        (if (and (fixnump sz) (fx> sz max-b)) (cons (cat nm "(" (str sz) "B)") acc) acc)))))
+
+;; ----------------------------------------------------------------------------
+;; Test 1: Strict-bool non-pair export & non-float CLI args (`crypto_ct_verified`)
+;; ----------------------------------------------------------------------------
+(def- test-crypto-deadshake ((alien str) (qemu any) (wd str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src "examples/crypto_ct_verified.aln")
+         (bx64 (sh/path-join wd "crypto_x64"))
+         (bx64g (sh/path-join wd "crypto_x64_g"))
+         (ba64 (sh/path-join wd "crypto_a64"))
+         (ba64g (sh/path-join wd "crypto_a64_g"))
+         (bx64os (sh/path-join wd "crypto_x64_os"))
+         (r1 (compile-elf alien src bx64 '("-O2")))
+         (r1g (compile-elf alien src bx64g '("-O2" "-g")))
+         (r2 (compile-elf alien src ba64 '("-O2" "--target" "aarch64-linux")))
+         (r2g (compile-elf alien src ba64g '("-O2" "-g" "--target" "aarch64-linux")))
+         (r3 (compile-elf alien src bx64os '("-Os")))
+         (f0 (->> fail
+               (chk (fx= (at r1 0) 0) "crypto x64 -O2 compiles" (at r1 2))
+               (chk (fx= (at r1g 0) 0) "crypto x64 -O2 -g compiles" (at r1g 2))
+               (chk (fx= (at r2 0) 0) "crypto a64 -O2 compiles" (at r2 2))
+               (chk (fx= (at r2g 0) 0) "crypto a64 -O2 -g compiles" (at r2g 2))
+               (chk (fx= (at r3 0) 0) "crypto x64 -Os compiles" (at r3 2)))))
+    (if (not (fx= f0 fail))
+      f0
+      (let* ((rsx (read-sym-sizes bx64g))
+             (rsa (read-sym-sizes ba64g))
+             (sx (at rsx 1))
+             (sa (at rsa 1))
+             (forbid '("rt_f64_parse_exact" "rt_f64_parse_str_diet"
+                       "rt_w1s_gc_scan_jit_minor" "rt_w1s_gc_scan_jit_2gen" "rt_w1s_fwd_jit"
+                       "rt_w1s_gc_scan_hnd_minor" "rt_w1s_gc_scan_hnd_2gen" "rt_w1s_fwd_hnd"
+                       "rt_w2s_alloc_sb_pre" "rt_w2s_alloc_acr_large" "rt_w2s_alloc_sb_post"))
+             (lx (find-leaked sx forbid 24 nil))
+             (la (find-leaked sa forbid 24 nil))
+             (sz-x (sh/file-size bx64))
+             (sz-a (sh/file-size ba64))
+             (rx1 (run-bin bx64 '("--call" "bytes-ct-eq" "--args" "(\"abc\" \"abc\")") nil))
+             (rx2 (run-bin bx64 '("--call" "bytes-ct-eq" "--args" "(\"abc\" \"abd\")") nil))
+             (rx3 (run-bin bx64 '("--call" "select-fallback-key" "--args" "(1 \"k1\" \"k2\")") nil))
+             (rxf (run-bin bx64 '("--call" "bytes-ct-eq" "--args" "(3.14 2.71)") nil))
+             (rxos (run-bin bx64os '("--call" "bytes-ct-eq" "--args" "(\"ok\" \"ok\")") nil))
+             (f1 (->> f0
+                   (chk (at rsx 0) "crypto x64 readelf valid" (at rsx 2))
+                   (chk (at rsa 0) "crypto a64 readelf valid" (at rsa 2))
+                   (chk (null lx) "crypto x64 zero dead-rt leaks" (string-join lx " "))
+                   (chk (null la) "crypto a64 zero dead-rt leaks" (string-join la " "))
+                   (chk (sym-has-p sx "rt_cli_emit_result_nopair") "crypto x64 uses rt_cli_emit_result_nopair" "")
+                   (chk (sym-has-p sx "rt_f64_parse_box0") "crypto x64 uses rt_f64_parse_box0" "")
+                   (chk (fx<= sz-x 124000) (cat "crypto x64 size ceiling (" (str sz-x) " <= 124000 B)") (str sz-x))
+                   (chk (fx<= sz-a 96000) (cat "crypto a64 size ceiling (" (str sz-a) " <= 96000 B)") (str sz-a))
+                   (chk (and (fx= (at rx1 0) 0) (equal (s/trim (at rx1 1)) "t")) "crypto x64 bytes-ct-eq true" (at rx1 1))
+                   (chk (and (fx= (at rx2 0) 0) (equal (s/trim (at rx2 1)) "nil")) "crypto x64 bytes-ct-eq false" (at rx2 1))
+                   (chk (and (fx= (at rx3 0) 0) (equal (s/trim (at rx3 1)) "\"k1\"")) "crypto x64 select-fallback-key" (at rx3 1))
+                   (chk (not (fx= (at rxf 0) 0)) "crypto x64 float CLI arg still traps via rt_f64_parse_box0" (at rxf 2))
+                   (chk (and (fx= (at rxos 0) 0) (equal (s/trim (at rxos 1)) "t")) "crypto x64 -Os bytes-ct-eq true" (at rxos 1)))))
+        (if (stringp qemu)
+          (let ((ra1 (run-bin ba64 '("--call" "bytes-ct-eq" "--args" "(\"abc\" \"abc\")") qemu))
+                (raf (run-bin ba64 '("--call" "bytes-ct-eq" "--args" "(3.14 2.71)") qemu)))
+            (->> f1
+              (chk (and (fx= (at ra1 0) 0) (equal (s/trim (at ra1 1)) "t")) "crypto a64 qemu bytes-ct-eq true" (at ra1 1))
+              (chk (not (fx= (at raf 0) 0)) "crypto a64 qemu float CLI arg traps" (at raf 2))))
+          f1)))))
+
+;; ----------------------------------------------------------------------------
+;; Test 2: Adversarial CLI & strict-bool shadowing + O(M+N) shared chain
+;; ----------------------------------------------------------------------------
+(def- test-cli-adversarial ((alien str) (qemu any) (wd str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((s-ntc (sh/path-join wd "adv_ntc_bool.aln"))
+         (b-ntc (sh/path-join wd "adv_ntc_bool"))
+         (s-flt (sh/path-join wd "adv_flt_any.aln"))
+         (b-flt (sh/path-join wd "adv_flt_any"))
+         (s-fp (sh/path-join wd "adv_fmt_prog.aln"))
+         (b-fp (sh/path-join wd "adv_fmt_prog"))
+         (s-sh (sh/path-join wd "adv_sbool_shadow.aln"))
+         (b-sh-x (sh/path-join wd "adv_sbool_shadow_x64"))
+         (b-sh-a (sh/path-join wd "adv_sbool_shadow_a64"))
+         (s-ch (sh/path-join wd "adv_sbool_chain.aln"))
+         (b-ch-x (sh/path-join wd "adv_sbool_chain_x64")))
+    (write-file s-ntc "(def f ((x i64)) -> bool (if (fx= x 0) '((def foo (a) (+ a 1))) t))\n")
+    (write-file s-flt "(def id-any ((x any)) -> any x)\n")
+    (write-file s-fp "(def main () '((def foo (x) (+ x 1)) (print (foo 2))))\n")
+    (write-file s-sh
+      (cat "(def- mk-prog ((x i64)) -> any (if (fx= x 0) (list (list 'def 'foo '(a) '(+ a 1))) (if (fx= x 1) 1 nil)))\n"
+           "(def- not ((x any)) -> any x)\n"
+           "(def- equal ((x i64) (y i64)) -> any (mk-prog x))\n"
+           "(def- pairp ((x any)) -> any x)\n"
+           "(def- listp ((x any)) -> any x)\n"
+           "(def- rest-id (a &rest rest) -> any (if (fx= a 0) (mk-prog 0) rest))\n"
+           "(def f-not ((x i64)) -> bool (not (mk-prog x)))\n"
+           "(def f-eq ((x i64)) -> bool (equal x 0))\n"
+           "(def f-pairp ((x i64)) -> bool (pairp (mk-prog x)))\n"
+           "(def f-listp ((x i64)) -> bool (listp (mk-prog x)))\n"
+           "(def f-rest ((x i64)) -> bool (rest-id x 1 2))\n"))
+    (write-file s-ch
+      (cat "(def- h3 ((x i64)) -> bool (fx= x 0))\n"
+           "(def- h2 ((x i64)) -> bool (h3 (fx- x 1)))\n"
+           "(def- h1 ((x i64)) -> bool (if (fx< x 0) nil (h2 x)))\n"
+           "(def e1 ((x i64)) -> bool (h1 x))\n"
+           "(def e2 ((x i64)) -> bool (or (h1 x) (h2 x)))\n"
+           "(def e3 ((x i64)) -> bool (and (h1 x) (h3 x)))\n"))
+    (let* ((r1 (compile-elf alien s-ntc b-ntc '("-O2" "-g" "--no-typecheck")))
+           (r2 (compile-elf alien s-flt b-flt '("-O2")))
+           (r3 (compile-elf alien s-fp b-fp '("-O2")))
+           (r4 (compile-elf alien s-sh b-sh-x '("-O2" "-g")))
+           (r5 (compile-elf alien s-sh b-sh-a '("-O2" "--target" "aarch64-linux")))
+           (r6 (compile-elf alien s-ch b-ch-x '("-O2" "-g")))
+           (f0 (->> fail
+                 (chk (fx= (at r1 0) 0) "adv --no-typecheck bool->pair compiles" (at r1 2))
+                 (chk (fx= (at r2 0) 0) "adv any->f64 export compiles" (at r2 2))
+                 (chk (fx= (at r3 0) 0) "adv 0-arity --format-program compiles" (at r3 2))
+                 (chk (fx= (at r4 0) 0) "adv strict-bool shadow x64 compiles" (at r4 2))
+                 (chk (fx= (at r5 0) 0) "adv strict-bool shadow a64 compiles" (at r5 2))
+                 (chk (fx= (at r6 0) 0) "adv strict-bool shared chain compiles" (at r6 2)))))
+      (if (not (fx= f0 fail))
+        f0
+        (let* ((rntc (read-sym-sizes b-ntc))
+               (rsh (read-sym-sizes b-sh-x))
+               (rch (read-sym-sizes b-ch-x))
+               (e1 (run-bin b-ntc '("--call" "f" "--args" "(0)" "--format-program") nil))
+               (e2 (run-bin b-flt '("--call" "id-any" "--args" "(3.14)") nil))
+               (e3 (run-bin b-fp '("--call" "main" "--format-program") nil))
+               (en (run-bin b-sh-x '("--call" "f-not" "--args" "(0)" "--format-program") nil))
+               (ee (run-bin b-sh-x '("--call" "f-eq" "--args" "(0)" "--format-program") nil))
+               (ep (run-bin b-sh-x '("--call" "f-pairp" "--args" "(0)" "--format-program") nil))
+               (el (run-bin b-sh-x '("--call" "f-listp" "--args" "(0)" "--format-program") nil))
+               (er (run-bin b-sh-x '("--call" "f-rest" "--args" "(0)" "--format-program") nil))
+               (ec (run-bin b-ch-x '("--call" "e2" "--args" "(1)") nil))
+               (f1 (->> f0
+                     (chk (at rntc 0) "adv --no-typecheck readelf valid" (at rntc 2))
+                     (chk (at rsh 0) "adv shadow readelf valid" (at rsh 2))
+                     (chk (at rch 0) "adv chain readelf valid" (at rch 2))
+                     (chk (not (sym-has-p (at rntc 1) "rt_cli_emit_result_nopair"))
+                       "adv --no-typecheck rejects rt_cli_emit_result_nopair" "")
+                     (chk (not (sym-has-p (at rsh 1) "rt_cli_emit_result_nopair"))
+                       "adv shadowed predicates reject rt_cli_emit_result_nopair" "")
+                     (chk (sym-has-p (at rch 1) "rt_cli_emit_result_nopair")
+                       "adv genuine strict-bool shared chain keeps rt_cli_emit_result_nopair" "")
+                     (chk (and (fx= (at e1 0) 0) (s/contains (at e1 1) "(def foo (a)"))
+                       "adv --no-typecheck bool->pair --format-program uses pair emitter" (cat (at e1 1) (at e1 2)))
+                     (chk (and (fx= (at e2 0) 0) (equal (s/trim (at e2 1)) "3.14"))
+                       "adv any export preserves exact float parsing" (at e2 1))
+                     (chk (and (fx= (at e3 0) 0) (s/contains (at e3 1) "(def foo (x)"))
+                       "adv 0-arity pair export retains --format-program interning" (at e3 1))
+                     (chk (and (fx= (at en 0) 0) (s/contains (at en 1) "(def foo (a)"))
+                       "adv shadowed not --format-program succeeds x64" (cat (at en 1) (at en 2)))
+                     (chk (and (fx= (at ee 0) 0) (s/contains (at ee 1) "(def foo (a)"))
+                       "adv shadowed equal --format-program succeeds x64" (cat (at ee 1) (at ee 2)))
+                     (chk (and (fx= (at ep 0) 0) (s/contains (at ep 1) "(def foo (a)"))
+                       "adv shadowed pairp --format-program succeeds x64" (cat (at ep 1) (at ep 2)))
+                     (chk (and (fx= (at el 0) 0) (s/contains (at el 1) "(def foo (a)"))
+                       "adv non-builtin listp --format-program succeeds x64" (cat (at el 1) (at el 2)))
+                     (chk (and (fx= (at er 0) 0) (s/contains (at er 1) "(def foo (a)"))
+                       "adv dotted rest param --format-program succeeds x64" (cat (at er 1) (at er 2)))
+                     (chk (and (fx= (at ec 0) 0) (equal (s/trim (at ec 1)) "t"))
+                       "adv strict-bool shared chain returns t" (at ec 1)))))
+          (if (stringp qemu)
+            (let ((ena (run-bin b-sh-a '("--call" "f-not" "--args" "(0)" "--format-program") qemu))
+                  (eea (run-bin b-sh-a '("--call" "f-eq" "--args" "(0)" "--format-program") qemu)))
+              (->> f1
+                (chk (and (fx= (at ena 0) 0) (s/contains (at ena 1) "(def foo (a)"))
+                  "adv shadowed not --format-program succeeds a64" (cat (at ena 1) (at ena 2)))
+                (chk (and (fx= (at eea 0) 0) (s/contains (at eea 1) "(def foo (a)"))
+                  "adv shadowed equal --format-program succeeds a64" (cat (at eea 1) (at eea 2)))))
+            f1))))))
+
+;; ----------------------------------------------------------------------------
+;; Test 2b: Sol M1 / Opus HIGH-1 pair-passthrough + LOW-1/2 strict-bool guard mutants
+;; ----------------------------------------------------------------------------
+(def- chk-nopair-neg ((alien str) (qemu any) (wd str) (tag str) (src str) (call-fn str) (args str)
+                      (want str) (also-a64 bool) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((sf (sh/path-join wd (cat tag ".aln")))
+         (bx (sh/path-join wd (cat tag "_x64")))
+         (ba (sh/path-join wd (cat tag "_a64")))
+         (_ (write-file sf src))
+         (rx (compile-elf alien sf bx '("-O2" "-g")))
+         (ra (if also-a64 (compile-elf alien sf ba '("-O2" "--target" "aarch64-linux")) (vec 0 "" "")))
+         (f00 (chk (fx= (at rx 0) 0) (cat tag " x64 compiles") (at rx 2) fail))
+         (f0 (if also-a64 (chk (fx= (at ra 0) 0) (cat tag " a64 compiles") (at ra 2) f00) f00)))
+    (if (not (fx= f0 fail)) f0
+      (let* ((rsx (read-sym-sizes bx))
+             (ex (run-bin bx (list "--call" call-fn "--args" args "--format-program") nil))
+             (f1 (->> f0
+                   (chk (at rsx 0) (cat tag " readelf valid") (at rsx 2))
+                   (chk (not (sym-has-p (at rsx 1) "rt_cli_emit_result_nopair"))
+                     (cat tag " rejects rt_cli_emit_result_nopair") "")
+                   (chk (and (fx= (at ex 0) 0) (s/contains (at ex 1) want))
+                     (cat tag " --format-program x64 exact") (cat (at ex 1) (at ex 2))))))
+        (if (and also-a64 (stringp qemu))
+          (let ((ea (run-bin ba (list "--call" call-fn "--args" args "--format-program") qemu)))
+            (chk (and (fx= (at ea 0) 0) (s/contains (at ea 1) want))
+              (cat tag " --format-program a64 exact") (cat (at ea 1) (at ea 2)) f1))
+          f1)))))
+
+(def- test-r3-nopair-and-sbool-mutants ((alien str) (qemu any) (wd str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((p-arg "(((def foo (x) (+ x 1))))")
+         (a-arg "(((def foo (a) (+ a 1))))")
+         (f1 (chk-nopair-neg alien qemu wd "r3_pair_pass"
+               "(def f ((p pair)) -> pair p)\n(def id (x) x)\n" "f" p-arg "(def foo (x)" t fail))
+         (bx (sh/path-join wd "r3_pair_pass_x64"))
+         (ba (sh/path-join wd "r3_pair_pass_a64"))
+         (ex-id (run-bin bx (list "--call" "id" "--args" p-arg "--format-program") nil))
+         (f2 (chk (and (fx= (at ex-id 0) 0) (s/contains (at ex-id 1) "(def foo (x)"))
+               "r3_pair_pass id --format-program x64 exact" (cat (at ex-id 1) (at ex-id 2)) f1))
+         (f3 (if (stringp qemu)
+               (let ((ea-id (run-bin ba (list "--call" "id" "--args" p-arg "--format-program") qemu)))
+                 (chk (and (fx= (at ea-id 0) 0) (s/contains (at ea-id 1) "(def foo (x)"))
+                   "r3_pair_pass id --format-program a64 exact" (cat (at ea-id 1) (at ea-id 2)) f2))
+               f2)))
+    (->> f3
+      (chk-nopair-neg alien qemu wd "r3_sbool_rebt"
+        "(def- g ((t any)) -> bool t)\n(def f ((p any)) -> bool (g p))\n" "f" a-arg "(def foo (a)" t)
+      (chk-nopair-neg alien qemu wd "r3_sbool_lvar"
+        "(def f ((p any)) -> bool (let ((not (lambda (y) y))) (not p)))\n" "f" a-arg "(def foo (a)" nil)
+      (chk-nopair-neg alien qemu wd "r3_sbool_else"
+        "(def f ((x i64) (p any)) -> bool (if (fx= x 0) t p))\n" "f" "(1 ((def foo (a) (+ a 1))))" "(def foo (a)" nil)
+      (chk-nopair-neg alien qemu wd "r3_sbool_or"
+        "(def f ((p any)) -> bool (or p nil))\n" "f" a-arg "(def foo (a)" nil)
+      (chk-nopair-neg alien qemu wd "r3_sbool_cond"
+        "(def f ((p any)) -> bool (cond (p) (t nil)))\n" "f" a-arg "(def foo (a)" nil)
+      (chk-nopair-neg alien qemu wd "r4_or_pair_2nd"
+        "(def f ((p (or str pair))) -> (or str pair) p)\n" "f" p-arg "(def foo (x)" nil))))
+
+;; ----------------------------------------------------------------------------
+;; Test 3: Static-only symbols (`no-dyn-sym-p`) vs dynamic interning
+;; ----------------------------------------------------------------------------
+(def- test-sym-deadshake ((alien str) (qemu any) (wd str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((s-st (sh/path-join wd "sym_static.aln"))
+         (b-st-x (sh/path-join wd "sym_static_x64"))
+         (b-st-a (sh/path-join wd "sym_static_a64"))
+         (s-dyn (sh/path-join wd "sym_dyn.aln"))
+         (b-dyn-x (sh/path-join wd "sym_dyn_x64"))
+         (b-dyn-a (sh/path-join wd "sym_dyn_a64")))
+    (write-file s-st
+      (cat "(def- mk-list ((n i64) (acc list)) -> list (if (fx<= n 0) acc (mk-list (fx- n 1) (cons 'alpha acc))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((xs (mk-list 5000 nil)))\n"
+           "    (if (and (eq (car xs) 'alpha) (not (eq 'alpha 'beta)) (equal (symbol-to-string 'gamma) \"gamma\") (eq 'delta 'delta) (eq 'epsilon 'epsilon))\n"
+           "      (progn (print \"SYM_STATIC_OK\") 0) 1)))\n"))
+    (write-file s-dyn
+      (cat "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((s1 (sym (cat \"dyn_\" (str 42))))\n"
+           "        (s2 (sym (cat \"very_long_dynamic_symbol_name_\" (str 99)))))\n"
+           "    (if (and (eq s1 'dyn_42) (eq s2 'very_long_dynamic_symbol_name_99))\n"
+           "      (progn (print \"SYM_DYN_OK\") 0) 1)))\n"))
+    (let* ((r1 (compile-elf alien s-st b-st-x '("-O2" "-g")))
+           (r2 (compile-elf alien s-st b-st-a '("-O2" "-g" "--target" "aarch64-linux")))
+           (r3 (compile-elf alien s-dyn b-dyn-x '("-O2" "-g")))
+           (r4 (compile-elf alien s-dyn b-dyn-a '("-O2" "--target" "aarch64-linux")))
+           (f0 (->> fail
+                 (chk (fx= (at r1 0) 0) "static-sym x64 compiles" (at r1 2))
+                 (chk (fx= (at r2 0) 0) "static-sym a64 compiles" (at r2 2))
+                 (chk (fx= (at r3 0) 0) "dyn-sym x64 compiles" (at r3 2))
+                 (chk (fx= (at r4 0) 0) "dyn-sym a64 compiles" (at r4 2)))))
+      (if (not (fx= f0 fail))
+        f0
+        (let* ((rsx (read-sym-sizes b-st-x))
+               (rsa (read-sym-sizes b-st-a))
+               (rsd (read-sym-sizes b-dyn-x))
+               (forbid '("rt_st_intern_buf_ptr" "rt_st_intern_long" "rt_w2p_sym_ensure" "rt_intern_t_only"
+                         "rt_w2p_sym_drain_find" "rt_w1s_gc_scan_jit_minor" "rt_w1s_gc_scan_hnd_minor" "rt_w2s_alloc_sb_pre"))
+               (lx (find-leaked (at rsx 1) forbid 24 nil))
+               (la (find-leaked (at rsa 1) forbid 24 nil))
+               (ex1 (run-bin b-st-x '("--gc-size" "65536") nil))
+               (ed1 (run-bin b-dyn-x nil nil))
+               (f1 (->> f0
+                     (chk (at rsx 0) "static-sym x64 readelf valid" (at rsx 2))
+                     (chk (at rsa 0) "static-sym a64 readelf valid" (at rsa 2))
+                     (chk (at rsd 0) "dyn-sym x64 readelf valid" (at rsd 2))
+                     (chk (null lx) "static-sym x64 shakes dynamic interners" (string-join lx " "))
+                     (chk (null la) "static-sym a64 shakes dynamic interners" (string-join la " "))
+                     (chk (sym-has-p (at rsd 1) "rt_intern_buf_long") "dyn-sym x64 retains long interner" "")
+                     (chk (and (fx= (at ex1 0) 0) (equal (s/trim (at ex1 1)) "SYM_STATIC_OK"))
+                       "static-sym x64 GC64K parity" (at ex1 1))
+                     (chk (and (fx= (at ed1 0) 0) (equal (s/trim (at ed1 1)) "SYM_DYN_OK"))
+                       "dyn-sym x64 long intern parity" (at ed1 1)))))
+          (if (stringp qemu)
+            (let ((ea1 (run-bin b-st-a '("--gc-size" "65536") qemu))
+                  (eda (run-bin b-dyn-a nil qemu)))
+              (->> f1
+                (chk (and (fx= (at ea1 0) 0) (equal (s/trim (at ea1 1)) "SYM_STATIC_OK"))
+                  "static-sym a64 qemu GC64K parity" (at ea1 1))
+                (chk (and (fx= (at eda 0) 0) (equal (s/trim (at eda 1)) "SYM_DYN_OK"))
+                  "dyn-sym a64 qemu long intern parity" (at eda 1))))
+            f1))))))
+
+;; ----------------------------------------------------------------------------
+;; Test 4: BigInt formatting & unbounded `(int argv)` soundness (NO truncation, NO quadratic -O2)
+;; ----------------------------------------------------------------------------
+(def- rep-digits ((n i64) (s str)) -> str
+  (if (fx<= n 0) s (rep-digits (fx- n 1) (cat s s))))
+
+(def- test-bigint-soundness ((alien str) (qemu any) (wd str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((want200 "1606938044258990275541962092341162602522202993782792835301376")
+         (want200p1 "1606938044258990275541962092341162602522202993782792835301377")
+         (s-shad (sh/path-join wd "big_shadow_inl.aln"))
+         (b-sh-x2 (sh/path-join wd "big_shadow_x64_o2"))
+         (b-sh-xs (sh/path-join wd "big_shadow_x64_os"))
+         (b-sh-a2 (sh/path-join wd "big_shadow_a64_o2"))
+         (s-err (sh/path-join wd "big_err_payload.aln"))
+         (b-er-x (sh/path-join wd "big_err_x64"))
+         (b-er-a (sh/path-join wd "big_err_a64"))
+         (s-int (sh/path-join wd "big_argv_int.aln"))
+         (b-in-x (sh/path-join wd "big_argv_int_x64"))
+         (b-in-a (sh/path-join wd "big_argv_int_a64")))
+    (write-file s-shad
+      (cat "(def- pow2 ((n i64) (acc int)) -> int (if (fx<= n 0) acc (pow2 (fx- n 1) (* acc 2))))\n"
+           "(def- len ((x int)) -> int x)\n"
+           "(def- fx+ ((a int) (b int)) -> int (+ a b))\n"
+           "(def- fmt ((x int)) -> str (number-to-string x))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((b (pow2 200 1)))\n"
+           "    (print (cat (number-to-string (len b)) \"|\" (number-to-string (fx+ b 1)) \"|\" (fmt b))) 0))\n"))
+    (write-file s-err
+      (cat "(def- pow2 ((n i64) (acc int)) -> int (if (fx<= n 0) acc (pow2 (fx- n 1) (* acc 2))))\n"
+           "(def xa-cli-main () -> i64 (!io !try)\n"
+           "  (let* ((a (sys-argv))\n"
+           "         (b (pow2 200 1)))\n"
+           "    (if (and (fx> (len a) 1) (equal (at a 1) \"uncaught\"))\n"
+           "      (progn (error b) 0)\n"
+           "      (let ((r (xa-try (lambda () (error b)))))\n"
+           "        (print (cat (number-to-string (len \"hi\")) \"|\" (at r 1))) 0))))\n"))
+    (write-file s-int
+      (cat "(def xa-cli-main () -> i64 !io\n"
+           "  (let* ((a (sys-argv))\n"
+           "         (s (at a 1))\n"
+           "         (n (int s)))\n"
+           "    (print (cat (number-to-string (len s)) \":\" (if (> n 1) \"OK\" \"BAD\"))) 0))\n"))
+    (let* ((r1 (compile-elf alien s-shad b-sh-x2 '("-O2")))
+           (r2 (compile-elf alien s-shad b-sh-xs '("-Os")))
+           (r3 (compile-elf alien s-shad b-sh-a2 '("-O2" "--target" "aarch64-linux")))
+           (r4 (compile-elf alien s-err b-er-x '("-O2")))
+           (r5 (compile-elf alien s-err b-er-a '("-O2" "--target" "aarch64-linux")))
+           (r6 (compile-elf alien s-int b-in-x '("-O2" "-g")))
+           (r7 (compile-elf alien s-int b-in-a '("-O2" "-g" "--target" "aarch64-linux")))
+           (f0 (->> fail
+                 (chk (fx= (at r1 0) 0) "big shadow+inline x64 -O2 compiles" (at r1 2))
+                 (chk (fx= (at r2 0) 0) "big shadow+inline x64 -Os compiles" (at r2 2))
+                 (chk (fx= (at r3 0) 0) "big shadow+inline a64 -O2 compiles" (at r3 2))
+                 (chk (fx= (at r4 0) 0) "big error payload x64 -O2 compiles" (at r4 2))
+                 (chk (fx= (at r5 0) 0) "big error payload a64 -O2 compiles" (at r5 2))
+                 (chk (fx= (at r6 0) 0) "big argv int x64 -O2 compiles" (at r6 2))
+                 (chk (fx= (at r7 0) 0) "big argv int a64 -O2 compiles" (at r7 2)))))
+      (if (not (fx= f0 fail))
+        f0
+        (let* ((want-sh (cat want200 "|" want200p1 "|" want200))
+               (want-ec (cat "2|" want200))
+               (big-arg (rep-digits 13 "1234567890"))
+               (rin-x (read-sym-sizes b-in-x))
+               (rin-a (read-sym-sizes b-in-a))
+               (ex2 (run-bin b-sh-x2 nil nil))
+               (exs (run-bin b-sh-xs nil nil))
+               (eec (run-bin b-er-x nil nil))
+               (eeu (run-bin b-er-x '("uncaught") nil))
+               (eix (run-bin b-in-x (list big-arg) nil))
+               (f1 (->> f0
+                     (chk (at rin-x 0) "big argv int x64 readelf valid" (at rin-x 2))
+                     (chk (at rin-a 0) "big argv int a64 readelf valid" (at rin-a 2))
+                     (chk (sym-size-ge-p (at rin-x 1) "rt_w1n_s2n_dc" 180)
+                       "big argv int x64 -O2 retains sub-quadratic rt_w1n_s2n_dc" "")
+                     (chk (sym-size-ge-p (at rin-a 1) "rt_w1n_s2n_dc" 180)
+                       "big argv int a64 -O2 retains sub-quadratic rt_w1n_s2n_dc" "")
+                     (chk (and (fx= (at ex2 0) 0) (equal (s/trim (at ex2 1)) want-sh))
+                       "big shadow(len/fx+)+inlined def- exact x64 -O2" (at ex2 1))
+                     (chk (and (fx= (at exs 0) 0) (equal (s/trim (at exs 1)) want-sh))
+                       "big shadow(len/fx+)+inlined def- exact x64 -Os" (at exs 1))
+                     (chk (and (fx= (at eec 0) 0) (equal (s/trim (at eec 1)) want-ec))
+                       "caught (error big) exact x64 -O2" (at eec 1))
+                     (chk (and (not (fx= (at eeu 0) 0)) (s/contains (at eeu 2) want200))
+                       "uncaught (error big) exact stderr x64 -O2" (at eeu 2))
+                     (chk (and (fx= (at eix 0) 0) (equal (s/trim (at eix 1)) "81920:OK"))
+                       "unbounded argv (int s) 81920 digits exact x64 -O2" (at eix 1)))))
+          (if (stringp qemu)
+            (let ((ea2 (run-bin b-sh-a2 nil qemu))
+                  (eeca (run-bin b-er-a nil qemu))
+                  (eeua (run-bin b-er-a '("uncaught") qemu))
+                  (eia (run-bin b-in-a (list big-arg) qemu)))
+              (->> f1
+                (chk (and (fx= (at ea2 0) 0) (equal (s/trim (at ea2 1)) want-sh))
+                  "big shadow(len/fx+)+inlined def- exact a64 -O2" (at ea2 1))
+                (chk (and (fx= (at eeca 0) 0) (equal (s/trim (at eeca 1)) want-ec))
+                  "caught (error big) exact a64 -O2" (at eeca 1))
+                (chk (and (not (fx= (at eeua 0) 0)) (s/contains (at eeua 2) want200))
+                  "uncaught (error big) exact stderr a64 -O2" (at eeua 2))
+                (chk (and (fx= (at eia 0) 0) (equal (s/trim (at eia 1)) "81920:OK"))
+                  "unbounded argv (int s) 81920 digits exact a64 -O2" (at eia 1))))
+            f1))))))
+
+;; ----------------------------------------------------------------------------
+;; Test 5: Large-vector GC resume, DeltaBlue AArch64 non-sandbox parity, & `--sandbox` control
+;; ----------------------------------------------------------------------------
+(def- test-gc-and-a64-nosb ((alien str) (qemu any) (wd str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((db-src "bench/perf_guard/awfy/DeltaBlue.aln")
+         (db-x (sh/path-join wd "db_x64"))
+         (db-a (sh/path-join wd "db_a64"))
+         (db-ag (sh/path-join wd "db_a64_g"))
+         (s-gc (sh/path-join wd "gc_vec_resume.aln"))
+         (b-gc-x (sh/path-join wd "gc_vec_resume_x64"))
+         (b-gc-a (sh/path-join wd "gc_vec_resume_a64"))
+         (s-sb (sh/path-join wd "a64_sb_ctrl.aln"))
+         (b-sb-a (sh/path-join wd "a64_sb_ctrl_a64"))
+         (s-nosb (sh/path-join wd "a64_nosb_ctrl.aln"))
+         (b-nosb-a (sh/path-join wd "a64_nosb_ctrl_a64")))
+    (write-file s-gc
+      (cat "(def- fill-pairs ((v vec) (i i64) (n i64)) -> vec\n"
+           "  (if (fx>= i n) v (fill-pairs (vec-set v i (cons i (fx+ i 1))) (fx+ i 1) n)))\n"
+           "(def- sum-pairs ((v vec) (i i64) (n i64) (acc i64)) -> i64\n"
+           "  (if (fx>= i n) acc (let ((p (vec-ref v i))) (sum-pairs v (fx+ i 1) n (fx+ acc (fx+ (car p) (cdr p)))))))\n"
+           "(def- rounds ((r i64) (acc i64)) -> i64\n"
+           "  (if (fx<= r 0) acc (rounds (fx- r 1) (fx+ acc (sum-pairs (fill-pairs (vec-make 25000 nil) 0 25000) 0 25000 0)))))\n"
+           "(def xa-cli-main () -> i64 !io (print (number-to-string (rounds 3 0))) 0)\n"))
+    (write-file s-sb
+      (cat "(def- host-set-fbip ((v !i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+           "  (if (fx>= i n) v (host-set-fbip (i64-vec-set v i (fx+ i 1)) (fx+ i 1) n)))\n"
+           "(def- host-set ((v i64-vec)) -> i64 (i64-vec-ref (i64-vec-set v 0 99) 0))\n"
+           "(def main () (!jit)\n"
+           "  (let* ((p-ok '((def f () (+ 20 22))))\n"
+           "         (p-inf '((def spin (n) (if (= n 0) 0 (spin (+ n 1)))) (def f () (spin 1))))\n"
+           "         (p-clo '((def f (cb v) (funcall cb v))))\n"
+           "         (v0 (i64-vec-make 4 7))\n"
+           "         (vf (host-set-fbip (i64-vec-make 4 0) 0 4))\n"
+           "         (r1 (xa-jit-sandbox p-ok \"f\" nil \"none\" 1048576 100000))\n"
+           "         (r2 (xa-jit-sandbox p-inf \"f\" nil \"none\" 1048576 2000))\n"
+           "         (r3 (xa-jit-sandbox p-clo \"f\" (list host-set v0) \"none\" 1048576 100000)))\n"
+           "    (if (and (eq (at r1 0) 'ok) (equal (at r1 1) 42)\n"
+           "             (not (eq (at r2 0) 'ok)) (fx= (i64-vec-ref vf 3) 4)\n"
+           "             (eq (at r3 0) 'ok) (equal (at r3 1) 99) (fx= (i64-vec-ref v0 0) 7))\n"
+           "      \"SB_OK\"\n"
+           "      (str (list r1 r2 r3 (i64-vec-ref v0 0))))))\n"))
+    (write-file s-nosb
+      (cat "(def- host-set-fbip ((v !i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+           "  (if (fx>= i n) v (host-set-fbip (i64-vec-set v i (fx+ i 1)) (fx+ i 1) n)))\n"
+           "(def main () -> i64 (i64-vec-ref (host-set-fbip (i64-vec-make 8 0) 0 8) 0))\n"))
+    (let* ((r1 (compile-elf alien db-src db-x '("-O2")))
+           (r2 (compile-elf alien db-src db-a '("-O2" "--target" "aarch64-linux")))
+           (r2g (compile-elf alien db-src db-ag '("-O2" "-g" "--target" "aarch64-linux")))
+           (r3 (compile-elf alien s-gc b-gc-x '("-O2")))
+           (r4 (compile-elf alien s-gc b-gc-a '("-O2" "--target" "aarch64-linux")))
+           (r5 (compile-elf alien s-sb b-sb-a '("-O2" "-g" "--target" "aarch64-linux")))
+           (r6 (compile-elf alien s-nosb b-nosb-a '("-O2" "-g" "--target" "aarch64-linux")))
+           (f0 (->> fail
+                 (chk (fx= (at r1 0) 0) "DeltaBlue x64 -O2 compiles" (at r1 2))
+                 (chk (fx= (at r2 0) 0) "DeltaBlue a64 -O2 compiles" (at r2 2))
+                 (chk (fx= (at r2g 0) 0) "DeltaBlue a64 -O2 -g compiles" (at r2g 2))
+                 (chk (fx= (at r3 0) 0) "large-vec GC resume x64 compiles" (at r3 2))
+                 (chk (fx= (at r4 0) 0) "large-vec GC resume a64 compiles" (at r4 2))
+                 (chk (fx= (at r5 0) 0) "AArch64 xa-jit-sandbox host-closure control compiles" (at r5 2))
+                 (chk (fx= (at r6 0) 0) "AArch64 non-JIT FBIP control compiles" (at r6 2)))))
+      (if (not (fx= f0 fail))
+        f0
+        (let* ((rsa (read-sym-sizes db-ag))
+               (rsb (read-sym-sizes b-sb-a))
+               (sb-ldrs (count-a64-sb2-ldrs b-sb-a "host-set-fbip"))
+               (nosb-ldrs (count-a64-sb2-ldrs b-nosb-a "host-set-fbip"))
+               (forbid '("rt_w1s_gc_scan_jit_minor" "rt_w1s_gc_scan_hnd_minor" "rt_w2s_alloc_sb_pre" "rt_w2s_alloc_sb_post"))
+               (la (find-leaked (at rsa 1) forbid 24 nil))
+               (sz-dx (sh/file-size db-x))
+               (sz-da (sh/file-size db-a))
+               (edb-x (run-bin db-x '("2" "2000") nil))
+               (egc-x (run-bin b-gc-x '("--gc-size" "65536") nil))
+               (esb-jit (sh/exec-timeout 60 nil (list "./build/alien-compiler" "--jit-aln" s-sb "--call" "main") ""))
+               (f1 (->> f0
+                     (chk (at rsa 0) "DeltaBlue a64 readelf valid" (at rsa 2))
+                     (chk (at rsb 0) "AArch64 sandbox-control readelf valid" (at rsb 2))
+                     (chk (null la) "DeltaBlue a64 shakes JIT/hnd scanners and sb alloc helpers" (string-join la " "))
+                     (chk (fx>= sb-ldrs 1)
+                       (cat "AArch64 uses-jit-pre guard keeps TC[320] sandbox-2 checks in host-set-fbip (got=" (str sb-ldrs) ")")
+                       (str sb-ldrs))
+                     (chk (fx= nosb-ldrs 0)
+                       (cat "AArch64 non-JIT elides TC[320] sandbox-2 checks in host-set-fbip (got=" (str nosb-ldrs) ")")
+                       (str nosb-ldrs))
+                     (chk (sym-size-ge-p (at rsb 1) "rt_w1s_gc_scan_jit_minor" 64)
+                       "AArch64 xa-jit-sandbox control retains full rt_w1s_gc_scan_jit_minor" "")
+                     (chk (sym-size-ge-p (at rsb 1) "rt_w2s_alloc_sb_pre" 64)
+                       "AArch64 xa-jit-sandbox control retains full rt_w2s_alloc_sb_pre" "")
+                     (chk (fx<= sz-dx 142552) (cat "DeltaBlue x64 size ceiling (" (str sz-dx) " <= 142552 B)") (str sz-dx))
+                     (chk (fx<= sz-da 135000)
+                       (cat "DeltaBlue a64 no-sb2+deadshake ceiling (" (str sz-da) " <= 135000 B)") (str sz-da))
+                     (chk (and (fx= (at edb-x 0) 0) (s/contains (at edb-x 1) "verify=OK"))
+                       "DeltaBlue x64 runtime verify=OK" (at edb-x 1))
+                     (chk (and (fx= (at egc-x 0) 0) (equal (s/trim (at egc-x 1)) "1875000000"))
+                       "large-vec GC resume x64 GC64K exact" (at egc-x 1))
+                     (chk (and (fx= (at esb-jit 0) 0) (equal (s/trim (at esb-jit 1)) "\"SB_OK\""))
+                       "xa-jit-sandbox fuel + host-closure immutability preserved" (cat (at esb-jit 1) (at esb-jit 2))))))
+          (if (stringp qemu)
+            (let ((edb-a (run-bin db-a '("1" "1000") qemu))
+                  (egc-a (run-bin b-gc-a '("--gc-size" "65536") qemu)))
+              (->> f1
+                (chk (and (fx= (at edb-a 0) 0) (s/contains (at edb-a 1) "verify=OK"))
+                  "DeltaBlue a64 qemu verify=OK" (at edb-a 1))
+                (chk (and (fx= (at egc-a 0) 0) (equal (s/trim (at egc-a 1)) "1875000000"))
+                  "large-vec GC resume a64 qemu GC64K exact" (at egc-a 1))))
+            f1))))))
+
+;; ----------------------------------------------------------------------------
+;; Test 6: `rt_w1s_env_parse_cap`, `rt_w1s_read_stream`, `--lib` `.o`, & `hello_pure`
+;; ----------------------------------------------------------------------------
+(def- rep-a ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (string-join acc "") (rep-a (fx- n 1) (cons "abcdefgh" acc))))
+
+(def- test-io-env-and-lib ((alien str) (qemu any) (wd str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((s-io (sh/path-join wd "io_stream.aln"))
+         (b-io-x (sh/path-join wd "io_stream_x64"))
+         (b-io-a (sh/path-join wd "io_stream_a64"))
+         (f0p (sh/path-join wd "d0.txt"))
+         (f4k (sh/path-join wd "d4k.txt"))
+         (f4k1 (sh/path-join wd "d4k1.txt"))
+         (f70k (sh/path-join wd "d70k.txt"))
+         (s-lib (sh/path-join wd "lib_chk.aln"))
+         (o-x (sh/path-join wd "lib_chk_x64.o"))
+         (o-a (sh/path-join wd "lib_chk_a64.o"))
+         (s-lh (sh/path-join wd "lib_hnd.aln"))
+         (o-ha (sh/path-join wd "lib_hnd_a64.o"))
+         (s-acr (sh/path-join wd "acr_a64.aln"))
+         (b-acr (sh/path-join wd "acr_a64_g"))
+         (h-o1 (sh/path-join wd "hello_o1_x64"))
+         (h-o2 (sh/path-join wd "hello_o2_x64"))
+         (h-os (sh/path-join wd "hello_os_a64")))
+    (write-file f0p "")
+    (write-file f4k (rep-a 512 nil))
+    (write-file f4k1 (cat (rep-a 512 nil) "Z"))
+    (write-file f70k (cat (rep-a 8750 nil) "END"))
+    (write-file s-io
+      (cat "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+           "  (let* ((a (sys-argv))\n"
+           "         (s0 (read-file (at a 1)))\n"
+           "         (s1 (read-file (at a 2)))\n"
+           "         (s2 (read-file (at a 3)))\n"
+           "         (s3 (read-file (at a 4))))\n"
+           "    (print (cat (str (len s0)) \",\" (str (len s1)) \",\" (str (len s2)) \",\" (str (len s3))))\n"
+           "    0))\n"))
+    (write-file s-lib
+      (cat "(def mk-str ((n i64)) -> str (cat \"v=\" (str n)))\n"
+           "(export-c \"mk_str_len\" mk-str-len ((n i64)) -> i64)\n"
+           "(def mk-str-len ((n i64)) -> i64 (len (mk-str n)))\n"))
+    (write-file s-lh
+      (cat "(export-c \"mk_h\" mk-h ((n i64)) -> i64)\n"
+           "(def mk-h ((n i64)) -> i64 !ffi (let ((h (ffi-handle-new (cat \"v=\" (str n))))) (ffi-handle-free h) n))\n"))
+    (write-file s-acr
+      (cat "(def xa-cli-main () -> i64 !io (print \"ACR_OK\") 0)\n"))
+    (let* ((r1 (compile-elf alien s-io b-io-x '("-O2")))
+           (r2 (compile-elf alien s-io b-io-a '("-O2" "--target" "aarch64-linux")))
+           (r3 (compile-obj alien s-lib o-x '("-O2" "--lib")))
+           (r4 (compile-obj alien s-lib o-a '("-Os" "--lib" "--target" "aarch64-linux")))
+           (r4h (compile-obj alien s-lh o-ha '("-Os" "--lib" "--target" "aarch64-linux")))
+           (r4c (compile-elf alien s-acr b-acr '("-Os" "-g" "--acr" "--target" "aarch64-linux")))
+           (r5 (compile-elf alien "examples/hello_pure.aln" h-o1 '("-O1")))
+           (r6 (compile-elf alien "examples/hello_pure.aln" h-o2 '("-O2")))
+           (r7 (compile-elf alien "examples/hello_pure.aln" h-os '("-Os" "--target" "aarch64-linux")))
+           (f0 (->> fail
+                 (chk (fx= (at r1 0) 0) "io_stream x64 compiles" (at r1 2))
+                 (chk (fx= (at r2 0) 0) "io_stream a64 compiles" (at r2 2))
+                 (chk (fx= (at r3 0) 0) "lib x64 -O2 --lib compiles" (at r3 2))
+                 (chk (fx= (at r4 0) 0) "lib a64 -Os --lib compiles" (at r4 2))
+                 (chk (fx= (at r4h 0) 0) "lib-hnd a64 -Os --lib compiles" (at r4h 2))
+                 (chk (fx= (at r4c 0) 0) "acr a64 -Os -g compiles" (at r4c 2))
+                 (chk (fx= (at r5 0) 0) "hello_pure x64 -O1 compiles" (at r5 2))
+                 (chk (fx= (at r6 0) 0) "hello_pure x64 -O2 compiles" (at r6 2))
+                 (chk (fx= (at r7 0) 0) "hello_pure a64 -Os compiles" (at r7 2)))))
+      (if (not (fx= f0 fail))
+        f0
+        (let* ((rsox (read-sym-sizes o-x))
+               (rsoa (read-sym-sizes o-a))
+               (rsha (read-sym-sizes o-ha))
+               (rsac (read-sym-sizes b-acr))
+               (sox (at rsox 1))
+               (soa (at rsoa 1))
+               (sha (at rsha 1))
+               (sac (at rsac 1))
+               (lib-forbid '("rt_w2s_alloc_sb_pre" "rt_w2s_alloc_acr_large" "rt_w2s_alloc_sb_post"
+                             "rt_w1s_gc_scan_jit_minor" "rt_w1s_gc_scan_jit_2gen" "rt_w1s_fwd_jit"
+                             "rt_w1s_gc_scan_hnd_minor" "rt_w1s_gc_scan_hnd_2gen" "rt_w1s_fwd_hnd"))
+               (hnd-forbid '("rt_w2s_alloc_sb_pre" "rt_w2s_alloc_acr_large" "rt_w2s_alloc_sb_post"
+                             "rt_w1s_gc_scan_jit_minor" "rt_w1s_gc_scan_jit_2gen" "rt_w1s_fwd_jit"))
+               (acr-forbid '("rt_w2s_alloc_sb_pre" "rt_w2s_alloc_sb_post"
+                             "rt_w1s_gc_scan_jit_minor" "rt_w1s_gc_scan_hnd_minor"))
+               (lx (find-leaked sox lib-forbid 24 nil))
+               (la (find-leaked soa lib-forbid 24 nil))
+               (lha (find-leaked sha hnd-forbid 24 nil))
+               (lac (find-leaked sac acr-forbid 24 nil))
+               (eio (run-bin b-io-x (list f0p f4k f4k1 f70k) nil))
+               (eenv (sh/exec-cmd (list "env" "ALIEN_MAX_HEAP=16777216" "ALIEN_OLD_VA_CAP=33554432" b-io-x f0p f4k f4k1 f70k) ""))
+               (eenv-bad (sh/exec-cmd (list "env" "ALIEN_MAX_HEAP=notnum" "ALIEN_OLD_VA_CAP=0" b-io-x f0p f4k f4k1 f70k) ""))
+               (eh1 (run-bin h-o1 nil nil))
+               (eh2 (run-bin h-o2 nil nil))
+               (f1 (->> f0
+                     (chk (at rsox 0) "lib x64 readelf valid" (at rsox 2))
+                     (chk (at rsoa 0) "lib a64 readelf valid" (at rsoa 2))
+                     (chk (at rsha 0) "lib-hnd a64 readelf valid" (at rsha 2))
+                     (chk (at rsac 0) "acr a64 readelf valid" (at rsac 2))
+                     (chk (sym-has-p sox "rt_alloc_slow") "lib x64 preserves rt_alloc_slow symbol" "")
+                     (chk (sym-has-p soa "rt_alloc_slow") "lib a64 preserves rt_alloc_slow symbol" "")
+                     (chk (null lx) "lib x64 shakes outlined sandbox/ACR/JIT/handle helpers" (string-join lx " "))
+                     (chk (null la) "lib a64 shakes outlined sandbox/ACR/JIT/handle helpers" (string-join la " "))
+                     (chk (null lha) "lib-hnd a64 shakes JIT/sb/ACR helpers while splitting handles" (string-join lha " "))
+                     (chk (sym-size-ge-p sha "rt_w1s_gc_scan_hnd_minor" 40)
+                       "lib-hnd a64 retains full rt_w1s_gc_scan_hnd_minor" "")
+                     (chk (null lac) "acr a64 shakes sb_pre/sb_post and JIT/handle scanners" (string-join lac " "))
+                     (chk (sym-size-ge-p sac "rt_w2s_alloc_acr_large" 40)
+                       "acr a64 retains full rt_w2s_alloc_acr_large" "")
+                     (chk (and (fx= (at eio 0) 0) (equal (s/trim (at eio 1)) "0,4096,4097,70003"))
+                       "rt_w1s_read_stream x64 0/4K/4K+1/70K exact" (at eio 1))
+                     (chk (and (fx= (at eenv 0) 0) (equal (s/trim (at eenv 1)) "0,4096,4097,70003"))
+                       "rt_w1s_env_parse_cap valid ALIEN_MAX_HEAP + ALIEN_OLD_VA_CAP" (at eenv 1))
+                     (chk (and (fx= (at eenv-bad 0) 0) (equal (s/trim (at eenv-bad 1)) "0,4096,4097,70003"))
+                       "rt_w1s_env_parse_cap invalid/zero env vars" (at eenv-bad 1))
+                     (chk (and (fx= (at eh1 0) 0) (fx= (at eh2 0) 0)) "hello_pure -O1/-O2 execute cleanly" (at eh1 1)))))
+          (if (stringp qemu)
+            (let ((eioa (run-bin b-io-a (list f0p f4k f4k1 f70k) qemu))
+                  (eha (run-bin h-os nil qemu)))
+              (->> f1
+                (chk (and (fx= (at eioa 0) 0) (equal (s/trim (at eioa 1)) "0,4096,4097,70003"))
+                  "rt_w1s_read_stream a64 qemu 0/4K/4K+1/70K exact" (at eioa 1))
+                (chk (fx= (at eha 0) 0) "hello_pure a64 -Os qemu executes cleanly" (at eha 1))))
+            f1))))))
+
+;; ----------------------------------------------------------------------------
+;; Test 7: R4 pins for `(not try-p)` in `no-dyn-sym-p` and ACR handle-scan under GC
+;; ----------------------------------------------------------------------------
+(def- test-r4-try-sym-and-acr-hnd ((alien str) (qemu any) (wd str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((s-ts (sh/path-join wd "try_sym_pin.aln"))
+         (b-ts-x (sh/path-join wd "try_sym_pin_x64"))
+         (b-ts-a (sh/path-join wd "try_sym_pin_a64"))
+         (s-ah (sh/path-join wd "acr_hnd_gc.aln"))
+         (b-ah-x (sh/path-join wd "acr_hnd_gc_x64"))
+         (b-ah-a (sh/path-join wd "acr_hnd_gc_a64")))
+    ;; Static `'ok`/`'err` plus `xa-try` with NO user `(sym ...)` calls: pins `(not try-p)` in `no-dyn-sym-p`.
+    (write-file s-ts
+      (cat "(def xa-cli-main () -> i64 (!io !try)\n"
+           "  (let* ((r1 (xa-try (lambda () 42)))\n"
+           "         (r2 (xa-try (lambda () (error \"boom\")))))\n"
+           "    (if (and (eq (at r1 0) 'ok) (fx= (at r1 1) 42)\n"
+           "             (eq (at r2 0) 'err) (equal (at r2 1) \"boom\"))\n"
+           "      (progn (print \"TRY_SYM_OK\") 0) 1)))\n"))
+    ;; Main-thread `ffi-handle-new` surviving minor + major GC churn in an actor-spawning `--acr` ELF:
+    ;; pins `xa-air-rt-standalone-jit-alts-for` (x86-64 `xa_acr_compile.aln`) and `xa_acr_compile_a64.aln:959`.
+    (write-file s-ah
+      (cat "(def- worker ((me pid)) -> i64 !actors (send me 7) 0)\n"
+           "(def- churn ((n i64) (acc str)) -> str\n"
+           "  (if (fx<= n 0) acc (churn (fx- n 1) (cat \"junk_\" (str n) \"_pad_0123456789abcdef\"))))\n"
+           "(def xa-cli-main () -> i64 (!io !actors !ffi)\n"
+           "  (let* ((me (self))\n"
+           "         (_p (spawn worker (list me)))\n"
+           "         (got (recv))\n"
+           "         (h (ffi-handle-new (cons (cat \"acr-hnd-\" (str got)) (vec 10 20 30))))\n"
+           "         (_g1 (churn 6000 \"\"))\n"
+           "         (_g2 (churn 6000 \"\"))\n"
+           "         (okv (ffi-handle-valid-p h))\n"
+           "         (v (ffi-handle-get h)))\n"
+           "    (ffi-handle-free h)\n"
+           "    (if (and (fx= got 7) okv (pairp v) (equal (car v) \"acr-hnd-7\") (fx= (at (cdr v) 2) 30))\n"
+           "      (progn (print \"ACR_HND_GC_OK\") 0) 1)))\n"))
+    (let* ((r1 (compile-elf alien s-ts b-ts-x '("-O2" "-g")))
+           (r2 (compile-elf alien s-ts b-ts-a '("-O2" "-g" "--target" "aarch64-linux")))
+           (r3 (compile-elf alien s-ah b-ah-x '("-Os" "-g" "--acr")))
+           (r4 (compile-elf alien s-ah b-ah-a '("-Os" "-g" "--acr" "--target" "aarch64-linux")))
+           (f0 (->> fail
+                 (chk (fx= (at r1 0) 0) "try-sym x64 -O2 compiles" (at r1 2))
+                 (chk (fx= (at r2 0) 0) "try-sym a64 -O2 compiles" (at r2 2))
+                 (chk (fx= (at r3 0) 0) "acr-hnd-gc x64 -Os --acr compiles" (at r3 2))
+                 (chk (fx= (at r4 0) 0) "acr-hnd-gc a64 -Os --acr compiles" (at r4 2)))))
+      (if (not (fx= f0 fail))
+        f0
+        (let* ((rsx (read-sym-sizes b-ah-x))
+               (rsa (read-sym-sizes b-ah-a))
+               (ets (run-bin b-ts-x nil nil))
+               (eah (run-bin b-ah-x '("--gc-size" "65536") nil))
+               (f1 (->> f0
+                     (chk (at rsx 0) "acr-hnd-gc x64 readelf valid" (at rsx 2))
+                     (chk (at rsa 0) "acr-hnd-gc a64 readelf valid" (at rsa 2))
+                     (chk (sym-size-ge-p (at rsx 1) "rt_w1s_gc_scan_hnd_minor" 40)
+                       "acr-hnd-gc x64 retains full rt_w1s_gc_scan_hnd_minor" "")
+                     (chk (sym-size-ge-p (at rsa 1) "rt_w1s_gc_scan_hnd_minor" 40)
+                       "acr-hnd-gc a64 retains full rt_w1s_gc_scan_hnd_minor" "")
+                     (chk (and (fx= (at ets 0) 0) (equal (s/trim (at ets 1)) "TRY_SYM_OK"))
+                       "try-sym (not try-p) x64 (eq (at r 0) 'ok)/'err exact" (at ets 1))
+                     (chk (and (fx= (at eah 0) 0) (equal (s/trim (at eah 1)) "ACR_HND_GC_OK"))
+                       "acr-hnd-gc x64 handle survives GC64K under --acr" (at eah 1)))))
+          (if (stringp qemu)
+            (let ((etsa (run-bin b-ts-a nil qemu))
+                  (eaha (run-bin b-ah-a '("--gc-size" "65536") qemu)))
+              (->> f1
+                (chk (and (fx= (at etsa 0) 0) (equal (s/trim (at etsa 1)) "TRY_SYM_OK"))
+                  "try-sym (not try-p) a64 qemu (eq (at r 0) 'ok)/'err exact" (at etsa 1))
+                (chk (and (fx= (at eaha 0) 0) (equal (s/trim (at eaha 1)) "ACR_HND_GC_OK"))
+                  "acr-hnd-gc a64 qemu handle survives GC64K under --acr" (at eaha 1))))
+            f1))))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((alien "./build/alien")
+         (qemu (find-qemu))
+         (noskip (no-skip-p))
+         (wd (sh/mktemp-dir "elf-rt-deadshake-r2")))
+    (print "=== Standalone-ELF Runtime Dead-Shaking & AArch64 Parity Regression Suite ===")
+    (let* ((f0 (if (and noskip (not (stringp qemu)))
+                 (chk nil "qemu-aarch64 required when ALIEN_NO_SKIP=1" "qemu-aarch64 not found in PATH" 0)
+                 0))
+           (fails (->> f0
+                    (test-crypto-deadshake alien qemu wd)
+                    (test-cli-adversarial alien qemu wd)
+                    (test-r3-nopair-and-sbool-mutants alien qemu wd)
+                    (test-sym-deadshake alien qemu wd)
+                    (test-bigint-soundness alien qemu wd)
+                    (test-gc-and-a64-nosb alien qemu wd)
+                    (test-io-env-and-lib alien qemu wd)
+                    (test-r4-try-sym-and-acr-hnd alien qemu wd))))
+      (sh/rm-rf wd)
+      (if (fx= fails 0)
+        (progn (print "=== elf_rt_deadshake_r1_test: ALL PASSED (FAIL=0) ===") 0)
+        (progn (print (cat "=== elf_rt_deadshake_r1_test: FAIL=" (str fails) " ===")) 1)))))

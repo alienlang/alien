@@ -109,8 +109,24 @@
     ((fx= (pin-a64-u32 bs (fx+ shoff (fx+ (fx* i shent) 4))) want-type) i)
     (t (pin-elf-find-sh bs shoff shent (fx+ i 1) n want-type))))
 
-;; Scan ELF64 `.symtab` entries `[off..end)` for symbol `want`; return `(file-start . file-end)` or nil.
-(def- pin-elf-scan-sym ((bs str) (shoff i64) (shent i64) (str-off i64) (off i64) (end i64) (want str))
+;; Scan ELF64 `.symtab` entries `[off..end)` for symbol matching virtual address `want-va`; return `(file-start . file-end)` or nil.
+(def- pin-elf-scan-va ((bs str) (shoff i64) (shent i64) (off i64) (end i64) (want-va i64))
+  (if (fx> (fx+ off 24) end) nil
+    (let ((st-val (pin-a64-u64 bs (fx+ off 8)))
+          (st-sz (pin-a64-u64 bs (fx+ off 16))))
+      (if (and (fx= st-val want-va) (fx> st-sz 0))
+        (let* ((shndx (pin-a64-u16 bs (fx+ off 6)))
+               (sec (fx+ shoff (fx* shndx shent)))
+               (sh-addr (pin-a64-u64 bs (fx+ sec 16)))
+               (sh-off (pin-a64-u64 bs (fx+ sec 24)))
+               (foff (fx+ sh-off (fx- st-val sh-addr))))
+          (if (and (fx>= foff 0) (fx<= (fx+ foff st-sz) (len bs)))
+            (cons foff (fx+ foff st-sz))
+            nil))
+        (pin-elf-scan-va bs shoff shent (fx+ off 24) end want-va)))))
+
+;; Scan ELF64 `.symtab` entries `[off..end)` for symbol `want`; follows collapsed AArch64 wrapper tail-jump `b <__pwf>`.
+(def- pin-elf-scan-sym ((bs str) (shoff i64) (shent i64) (str-off i64) (sym0 i64) (off i64) (end i64) (want str))
   (if (fx> (fx+ off 24) end) nil
     (let ((st-name (pin-a64-u32 bs off)))
       (if (pin-cstr-eq bs (fx+ str-off st-name) want 0 (len want))
@@ -121,10 +137,17 @@
                (sh-addr (pin-a64-u64 bs (fx+ sec 16)))
                (sh-off (pin-a64-u64 bs (fx+ sec 24)))
                (foff (fx+ sh-off (fx- st-val sh-addr))))
-          (if (and (fx> st-sz 0) (fx>= foff 0) (fx<= (fx+ foff st-sz) (len bs)))
-            (cons foff (fx+ foff st-sz))
-            nil))
-        (pin-elf-scan-sym bs shoff shent str-off (fx+ off 24) end want)))))
+          (if (not (and (fx> st-sz 0) (fx>= foff 0) (fx<= (fx+ foff st-sz) (len bs))))
+            nil
+            (let* ((sp (cons foff (fx+ foff st-sz)))
+                   (w (if (and (fx>= st-sz 4) (fx<= st-sz 64)) (pin-a64-u32 bs (fx+ foff (fx- st-sz 4))) 0)))
+              (if (fx= (fxand w 4227858432) 335544320)
+                (let* ((u26 (fxand w 67108863))
+                       (s26 (if (fx>= u26 33554432) (fx- u26 67108864) u26))
+                       (tgt (pin-elf-scan-va bs shoff shent sym0 end (fx+ (fx+ st-val (fx- st-sz 4)) (fx* s26 4)))))
+                  (if (pairp tgt) tgt sp))
+                sp))))
+        (pin-elf-scan-sym bs shoff shent str-off sym0 (fx+ off 24) end want)))))
 
 ;; Return `(file-start . file-end)` of ELF64 symbol `want` in `-g` binary `bs`, or nil.
 (def- pin-elf-fn-span ((bs str) (want str))
@@ -146,7 +169,7 @@
                   (let ((str-off (pin-a64-u64 bs (fx+ (fx+ shoff (fx* str-i shent)) 24))))
                     (if (or (fx< str-off 0) (fx> str-off blen))
                       nil
-                      (pin-elf-scan-sym bs shoff shent str-off sym-off (fx+ sym-off sym-sz) want))))))))))))
+                      (pin-elf-scan-sym bs shoff shent str-off sym-off sym-off (fx+ sym-off sym-sz) want))))))))))))
 
 ;; Extract AIR-L text of function `fname`, or "".
 (def- pin-fn-text ((ir str) (fname str)) -> str

@@ -1567,6 +1567,8 @@
               "rt_f64_box"
               (bits->f64 (if (!= neg 0) (xor 9218868437227405312 -9223372036854775808) 9218868437227405312)))))
         (tailcall "rt_f64_parse_exact" s)))
+    (parse-s "rt_f64_parse_box0" ((s val)) (val) nil
+      "(routine\"rt_f64_parse_box0\"((s val))->(val)(tailcall\"rt_f64_box\"(f 0.0)))")
     (parse-s "rt_w1n_div5_pow_p" (($x7 x q)) (i64) (attrs noguard)
       "(routine\"rt_w1n_div5_pow_p\"(($x7 x q))->(i64)(attrs noguard)($x9(t x k 0 m5 -3689348814741910323)(
   while(< k q)($x9(qt($x17 t m5 2))($x14(!= t(* qt 5))0)(set! t qt)($x23 k 1)))(ret 1)))")

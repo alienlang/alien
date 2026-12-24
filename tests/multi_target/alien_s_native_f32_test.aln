@@ -685,6 +685,29 @@
         (vec (rd-u64 b (fx+ sym-off 8)) (rd-u64 b (fx+ sym-off 16)))
         (elf-find-sym b want (fx+ sym-off 24) sym-end str-off)))))
 
+;; Locate symbol `(st_value st_size)` matching exact virtual address `want-va` in ELF64 `.symtab`.
+(def- elf-find-sym-va ((b str) (want-va i64) (sym-off i64) (sym-end i64)) -> (vec i64)
+  (if (fx>= (fx+ sym-off 24) (fx+ sym-end 1))
+    (vec 0 0)
+    (let ((sv (rd-u64 b (fx+ sym-off 8))) (sz (rd-u64 b (fx+ sym-off 16))))
+      (if (and (fx= sv want-va) (fx> sz 0))
+        (vec sv sz)
+        (elf-find-sym-va b want-va (fx+ sym-off 24) sym-end)))))
+
+;; Follow a collapsed AArch64 wrapper's trailing unconditional `b <__pwf>` tail-jump to its real `__pwf` twin.
+(def- elf-follow-a64-pwf ((b str) (sym (vec i64)) (tx-va i64) (tx-off i64) (sym-off i64) (sym-end i64)) -> (vec i64)
+  (let ((sv (at sym 0)) (sz (at sym 1)))
+    (if (or (fx< sz 4) (fx> sz 64))
+      sym
+      (let* ((last-va (fx+ sv (fx- sz 4)))
+             (w (rd-u32 b (fx+ tx-off (fx- last-va tx-va)))))
+        (if (not (fx= (fxand w 4227858432) 335544320))
+          sym
+          (let* ((u26 (fxand w 67108863))
+                 (s26 (if (fx>= u26 33554432) (fx- u26 67108864) u26))
+                 (tgt (elf-find-sym-va b (fx+ last-va (fx* s26 4)) sym-off sym-end)))
+            (if (fx> (at tgt 1) 0) tgt sym)))))))
+
 ;; Count AArch64 `ldur qN, [x29, #simm9]` stack reloads (`(w & 0xffe00fe0) == 0x3cc003a0`) across `b[off..end)`.
 (def- count-a64-q-reloads ((b str) (off i64) (end i64) (acc i64)) -> i64
   (if (fx>= (fx+ off 4) (fx+ end 1))
@@ -707,7 +730,9 @@
          (st (elf-find-sec b ".symtab" shoff shnum sho 0))
          (sr (elf-find-sec b ".strtab" shoff shnum sho 0))
          (tx-va (at tx 0)) (tx-off (at tx 1)) (tx-sz (at tx 2))
-         (kf (elf-find-sym b "k-fadd" (at st 1) (fx+ (at st 1) (at st 2)) (at sr 1)))
+         (st-off (at st 1)) (st-end (fx+ st-off (at st 2)))
+         (kf0 (elf-find-sym b "k-fadd" st-off st-end (at sr 1)))
+         (kf (elf-follow-a64-pwf b kf0 tx-va tx-off st-off st-end))
          (kf-off (fx+ tx-off (fx- (at kf 0) tx-va)))
          (kf-sz (at kf 1))
          (q-all (count-a64-q-reloads b tx-off (fx+ tx-off tx-sz) 0))

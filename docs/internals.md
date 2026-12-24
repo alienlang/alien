@@ -67,7 +67,7 @@ The compiler source is organized into **270 modular `.aln` files** (250 core mod
   - **Responsibility:** AIR-H / AIR-L data structures, op/type/effect/trap tables (`call.ext`/`call.ext.raw`), 10-bit capability mask (`0..1023`), header kinds and TC slots, parser, canonical printer, verifier
 - **n/a:**
   - **Module:** [`src/air/xa_air_lower.aln`](../src/air/xa_air_lower.aln)
-  - **Responsibility:** AST -> AIR-H lowering (continuation machine), closed-world `def-` guard elision and the unboxed `f64` internal calling convention, `(pvec T)`, struct and ADT guards, [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1015) classification, interprocedural effect fixpoint, and AIR-H -> AIR-L legalization (including vector shape facts)
+  - **Responsibility:** AST -> AIR-H lowering (continuation machine), closed-world `def-` guard elision and the unboxed `f64` internal calling convention, `(pvec T)`, struct and ADT guards, [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1053) classification, interprocedural effect fixpoint, and AIR-H -> AIR-L legalization (including vector shape facts)
 - **n/a:**
   - **Module:** [`src/comp/xa_ffi_abi.aln`](../src/comp/xa_ffi_abi.aln)
   - **Responsibility:** `(export-c ...)` / `(extern-c ...)` parsing, closed v1 FFI type and ABI validation, `--lib-prefix` collision checks, and deterministic C99/C++ `--emit-header` generation
@@ -812,7 +812,7 @@ Alien has no mutable variables and no mutable globals. Because user values are s
 
 - Lowered user code emits **zero heap write barriers**; the few runtime routines that store into possibly-old objects use the `l.store.wb` barrier (`rt_rem_slot`).
 - Post-initialization constant globals live in **immortal read-only memory** (`0` static const roots scanned during GC).
-  - When deep-copying into the perm heap (AOT `--gc-size 65536` fallback or JIT constant freezing), [`rt_w1s_freeze_val_nolock`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1713) walks graphs iteratively with an explicit worklist in O(1) native stack.
+  - When deep-copying into the perm heap (AOT `--gc-size 65536` fallback or JIT constant freezing), [`rt_w1s_freeze_val_nolock`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1725) walks graphs iteratively with an explicit worklist in O(1) native stack.
 - A top-level `--jit-aln` unit builds its quote and bigint constants in the main heap at init;
   if the process is already multicore (parallel compile),
   [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L725) freezes them into the perm heap before
@@ -822,7 +822,7 @@ Alien has no mutable variables and no mutable globals. Because user values are s
 
 ### Init Prefix and Static Quote Images
 
-Everything a program allocates before its first user code runs is its **init prefix**: `xa_init_program` interns every symbol literal and builds quoted constants, then the zero-copy freeze retires that prefix ([`rt_w1s_promote_init_prefix`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1913)).
+Everything a program allocates before its first user code runs is its **init prefix**: `xa_init_program` interns every symbol literal and builds quoted constants, then the zero-copy freeze retires that prefix ([`rt_w1s_promote_init_prefix`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L1929)).
 It stays resident in every process, setting the startup time and memory floor of `alien-compiler`, the compile daemon, and JIT hosts.
 
 - **Static quote DAG images (x86-64 ELF64, Win64 COFF, Linux AArch64 ELF64, and Apple Silicon Mach-O 64)**:
@@ -1135,7 +1135,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   models. Unprivileged AIR-L that abuses them can still forge a val.
 
 - **Tail calls from `struct`/`data`/`pvec` (or multi-value) return-guarded functions to unverified
-  callees**: [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1015) gives O(1)-stack tail calls on both
+  callees**: [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1053) gives O(1)-stack tail calls on both
   targets for all primitive return guards (`-> any`, `-> i64`, `-> f64`, `-> str`, `-> list`, `-> vec`,
   `-> map`, packed vectors, etc.), including dynamic `funcall`/`apply` and multi-value callees, and direct
   mutual `struct`/`data`/`pvec` tail recursion sharing the same guard also runs in O(1) stack.

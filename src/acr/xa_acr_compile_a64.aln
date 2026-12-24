@@ -956,7 +956,7 @@
                   ;; `xa-try` uses mode 3), so compact non-JIT aliasing strips unreachable JIT evacuation (`rt_w2s_jev_*`)
                   ;; and sandbox slow paths.
                   (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-mode rt-tgt nil extra-roots nil
-                           (cons 'compact (xa-air-rt-standalone-jit-alts))))
+                           (cons 'compact (xa-air-rt-append-nohnd-alts (xa-air-rt-refs-use-hnd-p extra-roots) (xa-air-rt-standalone-jit-alts)))))
                   (rt-mod (car rt-pr))
                   (rt-fn-lbl-map (cdr rt-pr))
                   (bclo-refs3 (xa-be-a64-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))

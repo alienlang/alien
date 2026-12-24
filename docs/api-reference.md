@@ -520,12 +520,12 @@ targets and in `alien-eval`. See
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L44):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1015)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1053)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L48):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
   - **Description:** Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics.
-- **[`parse-lisp`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2228):**
+- **[`parse-lisp`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2246):**
   - **Signature:** `(parse-lisp src)`
   - **Cap:** `pure`
   - **Description:** Parse string `src` into a list of S-expressions (supports `#(...)`, `|...|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated |symbol|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6).
@@ -533,7 +533,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(format-sexp x)`
   - **Cap:** `pure`
   - **Description:** Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `|...|` escaping for special symbols).
-- **[`format-program`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2353):**
+- **[`format-program`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2371):**
   - **Signature:** `(format-program forms)`
   - **Cap:** `pure`
   - **Description:** Pretty-print a list of top-level S-expression forms into formatted Alien source.
@@ -565,7 +565,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(write-stdout s)`
   - **Cap:** `!io`
   - **Description:** Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure).
-- **[`cli-args`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2097):**
+- **[`cli-args`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2113):**
   - **Signature:** `(cli-args)`
   - **Cap:** `!io`
   - **Description:** Return program user arguments (after `--` or runtime flags) as a list of strings.
@@ -2476,15 +2476,15 @@ and host-callable JIT/sandbox entry functions reject affine unique (`!T`) parame
 Tier 2 `seccomp-bpf` guarantees, see
 [Verification & Security](verification-and-security.md#6-hardened-wx-sandboxing-tier-1--tier-2).
 
-- **[`xa-jit-call`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L478):**
+- **[`xa-jit-call`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L486):**
   - **Signature:** `(xa-jit-call forms fn-name args)`
   - **Cap:** `!jit`
   - **Description:** Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here; use `xa-jit-sandbox*` instead.
-- **[`xa-jit-sandbox`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L638):**
+- **[`xa-jit-sandbox`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L646):**
   - **Signature:** `(xa-jit-sandbox forms fn-name args caps max-bytes max-steps)`
   - **Cap:** `!jit`
   - **Description:** Tier 1 in-process W^X sandbox: enforces capability list `caps` (`jit` always stripped), cumulative nursery + oldgen + `with-arena` `max-bytes`, hard `max-steps` fuel (incl. BigInt, SHA-256, `map-keys`), 16 MiB `mmap` stack, and pre/post-macro AST budgets (`<= 10,000` / `<= 20,000` nodes, `<= 64` `or`-branches).
-- **[`xa-jit-sandbox-stats`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L639):**
+- **[`xa-jit-sandbox-stats`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L647):**
   - **Signature:** `(xa-jit-sandbox-stats forms fn-name args caps max-bytes max-steps)`
   - **Cap:** `!jit`
   - **Description:** Same as `xa-jit-sandbox`, additionally returning execution resource telemetry (bytes allocated, steps consumed).
@@ -2499,7 +2499,7 @@ Tier 2 `seccomp-bpf` guarantees, see
 
 ### OS, Filesystem & Process Syscalls
 
-- **[`sys-argv`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2100):**
+- **[`sys-argv`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2116):**
   - **Signature:** `(sys-argv)`
   - **Cap:** `!io`
   - **Description:** Raw process `argv` vector from the Linux kernel as a list of strings.
@@ -2507,7 +2507,7 @@ Tier 2 `seccomp-bpf` guarantees, see
   - **Signature:** `(sys-time-ns)`
   - **Cap:** `!io`
   - **Description:** Current monotonic/system timestamp in nanoseconds.
-- **[`sys-wall-seconds`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2127):**
+- **[`sys-wall-seconds`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2143):**
   - **Signature:** `(sys-wall-seconds)`
   - **Cap:** `!io`
   - **Description:** Current Unix epoch wall-clock time in whole seconds (`CLOCK_REALTIME`; Linux vDSO under `--acr`, OS PAL on Darwin/Windows, WASI realtime on `wasm32-wasi`), or `-1` on error (always on hostless `wasm32-unknown-unknown`, which has no wall clock).

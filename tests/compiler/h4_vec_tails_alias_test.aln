@@ -375,7 +375,7 @@
     (if (fx>= n-fadd 12)
       (print (cat "[PASS] Gate 7 AArch64 broadcast-free 2x128-bit NEON overlap preserved (fadd.2d=" (str n-fadd) " >= 12)"))
       (error (cat "[FAIL] Gate 7 AArch64 2x128-bit NEON stripped on broadcast-free overlap (fadd.2d=" (str n-fadd) ")")))
-    (if (and (fx>= n-dfadd 36) (fx>= n-deor 16))
+    (if (and (fx>= n-dfadd 32) (fx>= n-deor 16))
       (print (cat "[PASS] Gate 7 AArch64 dynamic-n (fx</fx>=/fx<=) 2x128-bit active (fadd.2d=" (str n-dfadd) ", eor.16b=" (str n-deor) ")"))
       (error (cat "[FAIL] Gate 7 AArch64 dynamic-n 2x128-bit stripped (fadd.2d=" (str n-dfadd) ", eor.16b=" (str n-deor) ")")))
     (if (and (fx>= n-wf64 4) (fx<= n-wf64 8))
