@@ -21,22 +21,20 @@ set_option linter.unusedVariables false
 
 private theorem cbor_put_u8_eq (xs : List Int) (wp b : Int) (h0 : 0 <= wp)
     (h1 : wp < aU8VecLenTyped xs) (hb0 : 0 <= b) (hb1 : b <= 255) :
-    cbor_checked_put_u8_typed xs wp b = aU8VecSetTyped xs wp b := by
-  simp only [cbor_checked_put_u8_typed, h0, h1, hb0, hb1, decide_true, Bool.and_self, reduceDIte, dite_true, dite_false]
+    cbor_checked_put_u8_typed xs wp b = aU8VecSetTyped xs wp b :=
+  alien_put_u8_eq xs wp b h0 h1 hb0 hb1
 
 private theorem cbor_get_u8_eq (xs : List Int) (i : Int) (h0 : 0 <= i) (h1 : i < aU8VecLenTyped xs) :
-    cbor_checked_get_u8_typed xs i = aU8VecRefTyped xs i := by
-  simp only [cbor_checked_get_u8_typed, h0, h1, decide_true, Bool.and_self, reduceDIte, dite_true, dite_false]
+    cbor_checked_get_u8_typed xs i = aU8VecRefTyped xs i :=
+  alien_get_u8_in_bounds xs i h0 h1
 
 private theorem cbor_put_i64_eq (xs : List Int) (i v : Int) (h0 : 0 <= i) (h1 : i < aI64VecLenTyped xs) :
-    cbor_checked_put_i64_typed xs i v = aI64VecSetTyped xs i v := by
-  simp only [cbor_checked_put_i64_typed, h0, h1, decide_true, Bool.and_self, reduceDIte, dite_true, dite_false]
+    cbor_checked_put_i64_typed xs i v = aI64VecSetTyped xs i v :=
+  alien_put_i64_eq xs i v h0 h1
 
 private theorem cbor_put_i64_len (xs : List Int) (i v : Int) :
-    aI64VecLenTyped (cbor_checked_put_i64_typed xs i v) = aI64VecLenTyped xs := by
-  unfold cbor_checked_put_i64_typed; split
-  . exact alien_i64Len_set xs i v
-  . rfl
+    aI64VecLenTyped (cbor_checked_put_i64_typed xs i v) = aI64VecLenTyped xs :=
+  alien_put_i64_len xs i v
 
 private theorem get_i64_ib (stk : List Int) (idx : Int) (h0 : 0 <= idx) (h1 : idx < aI64VecLenTyped stk) :
     (if _h : ((decide (idx >= 0)) && (decide (idx < aI64VecLenTyped stk))) = true
@@ -44,18 +42,13 @@ private theorem get_i64_ib (stk : List Int) (idx : Int) (h0 : 0 <= idx) (h1 : id
   simp only [h0, h1, decide_true, Bool.and_self, reduceDIte, dite_true, dite_false]
 
 private theorem put_i64_ref_same (xs : List Int) (i v : Int) (h0 : 0 <= i)
-    (h1 : i < aI64VecLenTyped xs) : aI64VecRefTyped (cbor_checked_put_i64_typed xs i v) i = v := by
-  rw [cbor_put_i64_eq xs i v h0 h1, alien_i64Ref_set_same xs i v h0 h1]
+    (h1 : i < aI64VecLenTyped xs) : aI64VecRefTyped (cbor_checked_put_i64_typed xs i v) i = v :=
+  alien_put_i64_ref_same xs i v h0 h1
 
-private theorem put_i64_ref_ne (xs : List Int) (i j v : Int) (hi : 0 <= i)
-    (hib : i < aI64VecLenTyped xs) (hj : 0 <= j) (hne : Ne j i) :
-    aI64VecRefTyped (cbor_checked_put_i64_typed xs i v) j = aI64VecRefTyped xs j := by
-  rw [cbor_put_i64_eq xs i v hi hib, alien_i64Ref_set_ne xs i j v hi hj hne]
-
-private theorem dite_i64_len {P : Prop} [Decidable P] {a : P -> List Int} {b : Not P -> List Int} {n : Int}
-    (ha : forall h, aI64VecLenTyped (a h) = n) (hb : forall h, aI64VecLenTyped (b h) = n) :
-    aI64VecLenTyped (dite P a b) = n := by
-  split <;> first | apply ha | apply hb
+private theorem put_i64_ref_ne (xs : List Int) (i j v : Int) (_hi : 0 <= i)
+    (_hib : i < aI64VecLenTyped xs) (hj : 0 <= j) (hne : Ne j i) :
+    aI64VecRefTyped (cbor_checked_put_i64_typed xs i v) j = aI64VecRefTyped xs j :=
+  alien_put_i64_ref_ne xs i j v hj hne
 
 /-! ## Independent Textbook Specifications (RFC 8949 & RFC 3629) -/
 
@@ -1811,20 +1804,20 @@ private theorem scan_indef_loop_len (k : Nat) :
     intro buf pos endp mt items stk rem hrem hk
     rw [cbor_checked_cbor_scan_indef_loop_typed]
     simp only [show Not (rem <= 0) by omega, reduceDIte, dite_true, dite_false]
-    apply dite_i64_len; . intro _; exact put_res2_len stk _ _
-    intro _; apply dite_i64_len; . intro _; exact put_res2_len stk _ _
-    intro _; apply dite_i64_len; . intro _; exact put_res2_len stk _ _
-    intro _; apply dite_i64_len; . intro _; rw [put_res2_len, decode_head_into_len]
-    intro _; apply dite_i64_len; . intro _; rw [put_res2_len, decode_head_into_len]
-    intro _; apply dite_i64_len; . intro _; rw [put_res2_len, decode_head_into_len]
-    intro _; apply dite_i64_len; . intro _; rw [put_res2_len, decode_head_into_len]
-    intro _; apply dite_i64_len; . intro _; rw [put_res2_len, decode_head_into_len]
+    apply alien_dite_i64_len; . intro _; exact put_res2_len stk _ _
+    intro _; apply alien_dite_i64_len; . intro _; exact put_res2_len stk _ _
+    intro _; apply alien_dite_i64_len; . intro _; exact put_res2_len stk _ _
+    intro _; apply alien_dite_i64_len; . intro _; rw [put_res2_len, decode_head_into_len]
+    intro _; apply alien_dite_i64_len; . intro _; rw [put_res2_len, decode_head_into_len]
+    intro _; apply alien_dite_i64_len; . intro _; rw [put_res2_len, decode_head_into_len]
+    intro _; apply alien_dite_i64_len; . intro _; rw [put_res2_len, decode_head_into_len]
+    intro _; apply alien_dite_i64_len; . intro _; rw [put_res2_len, decode_head_into_len]
     intro _; rw [ih _ _ _ _ _ _ (rem - 1) (by omega) (by omega), decode_head_into_len]
 
 private theorem scan_indef_str_len (buf : List Int) (pos endp mt items : Int) (stk : List Int) :
     aI64VecLenTyped (cbor_checked_cbor_scan_indef_str_typed buf pos endp mt items stk) = aI64VecLenTyped stk := by
   unfold cbor_checked_cbor_scan_indef_str_typed
-  apply dite_i64_len; . intro _; exact put_res2_len stk _ _
+  apply alien_dite_i64_len; . intro _; exact put_res2_len stk _ _
   intro h
   have hle : 0 <= endp - pos := by simp only [Bool.or_eq_true, decide_eq_true_eq] at h; omega
   exact scan_indef_loop_len (endp - pos).toNat buf pos endp mt items stk (endp - pos) hle (by omega)
@@ -1843,31 +1836,31 @@ private theorem complete_loop_len (k : Nat) :
     intro buf pos sp stk maxd det zf hsp hk
     rw [cbor_checked_cbor_complete_loop_typed]
     simp only [show Not (sp <= 0) by omega, reduceDIte, dite_true, dite_false]
-    apply dite_i64_len
-    . intro _; apply dite_i64_len; . intro _; exact ih buf pos (sp - 1) stk maxd det _ (by omega) (by omega)
+    apply alien_dite_i64_len
+    . intro _; apply alien_dite_i64_len; . intro _; exact ih buf pos (sp - 1) stk maxd det _ (by omega) (by omega)
       intro _; rw [put_res2_len, cbor_put_i64_len]
-    intro _; apply dite_i64_len
-    . intro _; apply dite_i64_len; . intro _; exact put_res2_len stk _ _
+    intro _; apply alien_dite_i64_len
+    . intro _; apply alien_dite_i64_len; . intro _; exact put_res2_len stk _ _
       intro _; rw [put_res2_len, cbor_put_i64_len, cbor_put_i64_len, cbor_put_i64_len]
-    intro _; apply dite_i64_len
-    . intro _; apply dite_i64_len
-      . intro _; apply dite_i64_len
-        . intro _; apply dite_i64_len
+    intro _; apply alien_dite_i64_len
+    . intro _; apply alien_dite_i64_len
+      . intro _; apply alien_dite_i64_len
+        . intro _; apply alien_dite_i64_len
           . intro _; exact put_res2_len stk _ _
           . intro _; rw [ih buf pos (sp - 1) _ maxd det _ (by omega) (by omega), cbor_put_i64_len]
         . intro _; exact ih buf pos (sp - 1) stk maxd det _ (by omega) (by omega)
       . intro _; rw [put_res2_len, cbor_put_i64_len]
-    intro _; apply dite_i64_len; . intro _; rw [put_res2_len, cbor_put_i64_len]
-    intro _; apply dite_i64_len; . intro _; rw [put_res2_len, cbor_put_i64_len]
-    intro _; apply dite_i64_len; . intro _; rw [put_res2_len, cbor_put_i64_len]
-    intro _; apply dite_i64_len; . intro _; exact ih buf pos (sp - 1) stk maxd det _ (by omega) (by omega)
+    intro _; apply alien_dite_i64_len; . intro _; rw [put_res2_len, cbor_put_i64_len]
+    intro _; apply alien_dite_i64_len; . intro _; rw [put_res2_len, cbor_put_i64_len]
+    intro _; apply alien_dite_i64_len; . intro _; rw [put_res2_len, cbor_put_i64_len]
+    intro _; apply alien_dite_i64_len; . intro _; exact ih buf pos (sp - 1) stk maxd det _ (by omega) (by omega)
     intro _; exact put_res2_len stk _ _
 
 private theorem complete_item_len (buf : List Int) (pos sp : Int) (stk : List Int) (maxd : Int) (det : Bool) (zf : Int)
   :
     aI64VecLenTyped (cbor_checked_cbor_complete_item_typed buf pos sp stk maxd det zf) = aI64VecLenTyped stk := by
   unfold cbor_checked_cbor_complete_item_typed
-  apply dite_i64_len; . intro _; exact put_res2_len stk _ _
+  apply alien_dite_i64_len; . intro _; exact put_res2_len stk _ _
   intro h; exact complete_loop_len sp.toNat buf pos sp stk maxd det zf (by omega) (by omega)
 
 private theorem finish_item_step_len (buf : List Int) (npos sp : Int) (stk : List Int) (maxd items : Int) (det : Bool)
@@ -1875,13 +1868,13 @@ private theorem finish_item_step_len (buf : List Int) (npos sp : Int) (stk : Lis
     aI64VecLenTyped (cbor_checked_finish_item_step_typed buf npos sp stk maxd items det zf) = aI64VecLenTyped stk := by
   unfold cbor_checked_finish_item_step_typed
   repeat' (first | (simp only [put_step4_len, complete_item_len]; done) |
-    (apply dite_i64_len <;> intro _))
+    (apply alien_dite_i64_len <;> intro _))
 
 private theorem val_step_len (buf : List Int) (pos endp sp : Int) (stk : List Int) (maxd items : Int) (det : Bool) :
     aI64VecLenTyped (cbor_checked_cbor_val_step_typed buf pos endp sp stk maxd items det) = aI64VecLenTyped stk := by
   unfold cbor_checked_cbor_val_step_typed
   repeat' (first | (simp only [put_step4_len, finish_item_step_len, push_frame_len,
-    scan_indef_str_len, decode_head_into_len, start_key_len]; done) | (apply dite_i64_len <;> intro _))
+    scan_indef_str_len, decode_head_into_len, start_key_len]; done) | (apply alien_dite_i64_len <;> intro _))
 
 private theorem val_loop_len (k : Nat) :
     forall (buf : List Int) (pos endp sp : Int) (stk : List Int) (maxd items rem : Int) (det : Bool) (hrem : 0 <= rem),
@@ -1897,8 +1890,9 @@ private theorem val_loop_len (k : Nat) :
     intro buf pos endp sp stk maxd items rem det hrem hk
     rw [cbor_checked_cbor_val_loop_typed]
     simp only [show Not (rem <= 0) by omega, reduceDIte, dite_true, dite_false]
-    apply dite_i64_len; . intro _; exact val_step_len buf pos endp sp stk maxd items det
-    intro _; apply dite_i64_len; . intro _; rw [cbor_put_i64_len]; exact val_step_len buf pos endp sp stk maxd items det
+    apply alien_dite_i64_len; . intro _; exact val_step_len buf pos endp sp stk maxd items det
+    intro _; apply alien_dite_i64_len
+    . intro _; rw [cbor_put_i64_len]; exact val_step_len buf pos endp sp stk maxd items det
     intro _; rw [ih _ _ _ _ _ _ _ (rem - 1) det (by omega) (by omega)]
     exact val_step_len buf pos endp sp stk maxd items det
 
@@ -2107,7 +2101,7 @@ private theorem validate_into_len (buf stk : List Int) (off n maxd maxit : Int) 
     aI64VecLenTyped (cbor_checked_cbor_validate_into_typed buf off n maxd maxit det exact stk) =
       aI64VecLenTyped stk := by
   unfold cbor_checked_cbor_validate_into_typed
-  apply dite_i64_len; . intro _; exact cbor_put_i64_len stk 0 (-1)
+  apply alien_dite_i64_len; . intro _; exact cbor_put_i64_len stk 0 (-1)
   intro h
   have hn : 0 <= n := by
     by_cases h0 : 0 <= n
@@ -2120,7 +2114,7 @@ private theorem validate_into_len (buf stk : List Int) (off n maxd maxit : Int) 
       (cbor_checked_put_i64_typed stk 5 (n * 8 + 256)) maxd maxit det n (by omega)) =
       aI64VecLenTyped stk := by
     rw [val_loop_len n.toNat buf off (off + n) 0 _ maxd maxit n det (by omega) (by omega), cbor_put_i64_len]
-  apply dite_i64_len
+  apply alien_dite_i64_len
   . intro _; rw [cbor_put_i64_len]; exact hll
   . intro _; exact hll
 

@@ -20,36 +20,25 @@ set_option linter.unusedVariables false
 
 /-! ## Shared Byte-Buffer, Stack-Vector & Arithmetic Helpers -/
 
-private theorem not_bang_eq_true {b : Bool} (h : Not ((!b) = true)) : b = true := by
-  cases b with | true => rfl | false => exact False.elim (h rfl)
-
 private theorem check_span_iff (n pos k : Int) : asn1_checked_check_span_typed n pos k = true <-> 0 <= n /\ 0 <= pos /\
-    pos <= n /\ 0 <= k /\ k <= n - pos := by
-  unfold asn1_checked_check_span_typed; simp only [Bool.and_eq_true, decide_eq_true_eq]
-  constructor <;> intro h <;> omega
+    pos <= n /\ 0 <= k /\ k <= n - pos :=
+  alien_check_span_iff n pos k
 
 private theorem get_u8_eq (xs : List Int) (i : Int) (h0 : 0 <= i) (h1 : i < aU8VecLenTyped xs) :
-    asn1_checked_get_u8_typed xs i = aU8VecRefTyped xs i := by
-  unfold asn1_checked_get_u8_typed; simp only [show ((decide (i >= 0)) && (decide (i < aU8VecLenTyped xs))) = true by
-               simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, reduceDIte]
+    asn1_checked_get_u8_typed xs i = aU8VecRefTyped xs i :=
+  alien_get_u8_in_bounds xs i h0 h1
 
 private theorem get_u8_bounds (xs : List Int) (i : Int) : 0 <= asn1_checked_get_u8_typed xs i /\
-    asn1_checked_get_u8_typed xs i <= 255 := by
-  unfold asn1_checked_get_u8_typed; split
-  . exact alien_u8Ref_bounds xs i
-  . omega
+    asn1_checked_get_u8_typed xs i <= 255 :=
+  alien_get_u8_bounds xs i
 
 private theorem put_u8_eq (xs : List Int) (wp b : Int) (h0 : 0 <= wp) (h1 : wp < aU8VecLenTyped xs) (hb0 : 0 <= b) (hb1
-    : b <= 255) : asn1_checked_put_u8_typed xs wp b = aU8VecSetTyped xs wp b := by
-  unfold asn1_checked_put_u8_typed
-  simp only [show ((((decide (wp >= 0)) && (decide (wp < aU8VecLenTyped xs))) && (decide (b >= 0))) && (decide (b <=
-    255))) = true by simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, reduceDIte]
+    : b <= 255) : asn1_checked_put_u8_typed xs wp b = aU8VecSetTyped xs wp b :=
+  alien_put_u8_eq xs wp b h0 h1 hb0 hb1
 
 private theorem put_u8_len (xs : List Int) (wp b : Int) : aU8VecLenTyped (asn1_checked_put_u8_typed xs wp b) =
-    aU8VecLenTyped xs := by
-  unfold asn1_checked_put_u8_typed; split
-  . exact alien_u8Len_set xs wp b
-  . rfl
+    aU8VecLenTyped xs :=
+  alien_put_u8_len xs wp b
 
 private theorem st_get_eq (st : List Int) (i : Int) (h0 : 0 <= i) (h1 : i < aI64VecLenTyped st) :
     asn1_checked_st_get_typed st i = aI64VecRefTyped st i := by
@@ -57,14 +46,12 @@ private theorem st_get_eq (st : List Int) (i : Int) (h0 : 0 <= i) (h1 : i < aI64
                simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, reduceDIte]
 
 private theorem st_set_eq (st : List Int) (i v : Int) (h0 : 0 <= i) (h1 : i < aI64VecLenTyped st) :
-    asn1_checked_st_set_typed st i v = aI64VecSetTyped st i v := by
-  grind [asn1_checked_st_set_typed, alien_fdiv_pos_eq, alien_fmod_pos_eq]
+    asn1_checked_st_set_typed st i v = aI64VecSetTyped st i v :=
+  alien_put_i64_eq st i v h0 h1
 
 private theorem st_set_len (st : List Int) (i v : Int) : aI64VecLenTyped (asn1_checked_st_set_typed st i v) =
-    aI64VecLenTyped st := by
-  unfold asn1_checked_st_set_typed; split
-  . exact alien_i64Len_set st i v
-  . rfl
+    aI64VecLenTyped st :=
+  alien_put_i64_len st i v
 
 private theorem st_ret_len (st : List Int) (r : Int) : aI64VecLenTyped (asn1_checked_st_ret_typed st r) =
     aI64VecLenTyped st := by

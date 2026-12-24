@@ -8,252 +8,148 @@
   Attribution: Clean-room checked-wire pattern inspired by `anthropics/rattle`
   (`https://github.com/anthropics/rattle`, Anthropic PBC, Apache-2.0).
 -/
+import AlienTypedPrelude
 import PcapCheckedExtracted
 
 namespace PcapCheckedProof
-open AlienPrelude PcapCheckedExtracted
+open AlienPrelude AlienTypedPrelude PcapCheckedExtracted
 set_option linter.unusedSectionVars false
 set_option linter.unusedSimpArgs false
 set_option linter.unusedVariables false
 
 /-! ## Section 1: Private Vector, Arithmetic, Bitwise & Witness Buffer Helpers -/
 
-private theorem u8Len_nonneg (xs : List Int) : 0 ≤ aU8VecLenTyped xs := by
-  unfold aU8VecLenTyped; rw [Int.ofNat_eq_natCast]; exact Int.natCast_nonneg _
-
-private theorem i64Len_nonneg (xs : List Int) : 0 ≤ aI64VecLenTyped xs := by
-  unfold aI64VecLenTyped; rw [Int.ofNat_eq_natCast]; exact Int.natCast_nonneg _
-
-private theorem i64Len_set (xs : List Int) (i v : Int) :
-    aI64VecLenTyped (aI64VecSetTyped xs i v) = aI64VecLenTyped xs := by
-  unfold aI64VecLenTyped aI64VecSetTyped; dsimp only; repeat (first | rfl | split | simp)
-
-private theorem i64Ref_set_same (xs : List Int) (i v : Int) (hi0 : 0 ≤ i)
-    (hi1 : i < aI64VecLenTyped xs) :
-    aI64VecRefTyped (aI64VecSetTyped xs i v) i = v := by
-  rw [show aI64VecLenTyped xs = (xs.length : Int) from Int.ofNat_eq_natCast _] at hi1
-  unfold aI64VecRefTyped aI64VecSetTyped
-  have hlt : i.toNat < xs.length := by omega
-  simp only [show ¬ (i < 0) by omega, ↓reduceIte, List.getElem?_set_self hlt, Option.getD_some]
-
-private theorem i64Ref_set_ne (xs : List Int) (i j v : Int) (hi0 : 0 ≤ i) (hj0 : 0 ≤ j)
-    (hne : j ≠ i) :
-    aI64VecRefTyped (aI64VecSetTyped xs i v) j = aI64VecRefTyped xs j := by
-  unfold aI64VecRefTyped aI64VecSetTyped
-  simp only [show ¬ (i < 0) by omega, show ¬ (j < 0) by omega, ↓reduceIte,
-             List.getElem?_set_ne (show i.toNat ≠ j.toNat by omega)]
-
 private theorem put_i64_len (mt : List Int) (i v : Int) :
-    aI64VecLenTyped (pcap_checked_put_i64_typed mt i v) = aI64VecLenTyped mt := by
-  unfold pcap_checked_put_i64_typed; split
-  · exact i64Len_set mt i v
-  · rfl
+    aI64VecLenTyped (pcap_checked_put_i64_typed mt i v) = aI64VecLenTyped mt :=
+  alien_put_i64_len mt i v
 
-private theorem put_i64_ref_same (mt : List Int) (i v : Int) (h0 : 0 ≤ i)
+private theorem put_i64_ref_same (mt : List Int) (i v : Int) (h0 : 0 <= i)
     (h1 : i < aI64VecLenTyped mt) :
-    aI64VecRefTyped (pcap_checked_put_i64_typed mt i v) i = v := by
-  unfold pcap_checked_put_i64_typed
-  simp only [show ((decide (i ≥ 0)) && (decide (i < aI64VecLenTyped mt))) = true by
-               simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
-  exact i64Ref_set_same mt i v h0 h1
+    aI64VecRefTyped (pcap_checked_put_i64_typed mt i v) i = v :=
+  alien_put_i64_ref_same mt i v h0 h1
 
-private theorem put_i64_ref_ne (mt : List Int) (i j v : Int) (hj : 0 ≤ j) (hne : j ≠ i) :
-    aI64VecRefTyped (pcap_checked_put_i64_typed mt i v) j = aI64VecRefTyped mt j := by
-  unfold pcap_checked_put_i64_typed; split
-  · rename_i h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-    exact i64Ref_set_ne mt i j v (by omega) hj hne
-  · rfl
+private theorem put_i64_ref_ne (mt : List Int) (i j v : Int) (hj : 0 <= j) (hne : Ne j i) :
+    aI64VecRefTyped (pcap_checked_put_i64_typed mt i v) j = aI64VecRefTyped mt j :=
+  alien_put_i64_ref_ne mt i j v hj hne
 
-private theorem get_i64_in_bounds (mt : List Int) (i : Int) (h0 : 0 ≤ i)
+private theorem get_i64_in_bounds (mt : List Int) (i : Int) (h0 : 0 <= i)
     (h1 : i < aI64VecLenTyped mt) :
-    pcap_checked_get_i64_typed mt i = aI64VecRefTyped mt i := by
-  unfold pcap_checked_get_i64_typed
-  simp only [show ((decide (i ≥ 0)) && (decide (i < aI64VecLenTyped mt))) = true by
-               simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
+    pcap_checked_get_i64_typed mt i = aI64VecRefTyped mt i :=
+  alien_get_i64_in_bounds mt i h0 h1
 
-private theorem meta_rc_in_bounds (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt) :
+private theorem meta_rc_in_bounds (mt : List Int) (hm : 10 <= aI64VecLenTyped mt) :
     pcap_checked_pcap_meta_rc_typed mt = aI64VecRefTyped mt 0 := by
-  unfold pcap_checked_pcap_meta_rc_typed
-  simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, ↓reduceDIte]
-  exact get_i64_in_bounds mt 0 (by omega) (by omega)
+  unfold pcap_checked_pcap_meta_rc_typed; split
+  . omega
+  . exact get_i64_in_bounds mt 0 (by omega) (by omega)
 
 private theorem meta_write_len (mt : List Int) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : Int) :
     aI64VecLenTyped (pcap_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) =
-      aI64VecLenTyped mt := by
-  unfold pcap_checked_meta_write_typed; split
-  · rfl
-  · repeat rw [put_i64_len]
+      aI64VecLenTyped mt :=
+  alien_meta_write10_len mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9
 
 private theorem meta_fail_len (mt : List Int) (e : Int) :
     aI64VecLenTyped (pcap_checked_meta_fail_typed mt e) = aI64VecLenTyped mt := by
-  unfold pcap_checked_meta_fail_typed
-  exact meta_write_len mt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+  unfold pcap_checked_meta_fail_typed; exact meta_write_len mt _ _ _ _ _ _ _ _ _ _
 
-private theorem meta_write_ref (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
-    (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 i : Int) (hi0 : 0 ≤ i) (hi1 : i < 10) :
+private theorem meta_write_ref (mt : List Int) (hm : 10 <= aI64VecLenTyped mt)
+    (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 i : Int) (hi0 : 0 <= i) (hi1 : i < 10) :
     aI64VecRefTyped (pcap_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) i =
     if i = 0 then s0 else if i = 1 then s1 else if i = 2 then s2 else if i = 3 then s3
     else if i = 4 then s4 else if i = 5 then s5 else if i = 6 then s6 else if i = 7 then s7
-    else if i = 8 then s8 else s9 := by
-  unfold pcap_checked_meta_write_typed
-  simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, ↓reduceDIte]
-  have hcases : i = 9 ∨ i = 8 ∨ i = 7 ∨ i = 6 ∨ i = 5 ∨ i = 4 ∨ i = 3 ∨ i = 2 ∨ i = 1 ∨ i = 0 := by omega
-  rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  all_goals
-    repeat (rw [put_i64_ref_ne _ _ _ _ (by omega) (by omega)])
-    rw [put_i64_ref_same _ _ _ (by omega) (by (try simp only [put_i64_len]); omega)]
-    rfl
+    else if i = 8 then s8 else s9 :=
+  alien_meta_write10_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 i hi0 hi1
 
-private theorem meta_fail_rc (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
+private theorem meta_fail_rc (mt : List Int) (e : Int) (hm : 10 <= aI64VecLenTyped mt) :
     pcap_checked_pcap_meta_rc_typed (pcap_checked_meta_fail_typed mt e) = e := by
   rw [meta_rc_in_bounds _ (by rw [meta_fail_len]; exact hm)]
   unfold pcap_checked_meta_fail_typed
-  rw [meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) 0 (by omega) (by omega)]
-  rfl
+  rw [meta_write_ref mt hm _ _ _ _ _ _ _ _ _ _ 0 (by omega) (by omega)]; rfl
 
-private theorem meta_fail_ref_hi (mt : List Int) (e j : Int) (hm : 10 ≤ aI64VecLenTyped mt)
-    (hj1 : 1 ≤ j) (hj10 : j < 10) :
-    aI64VecRefTyped (pcap_checked_meta_fail_typed mt e) j = -1 := by
-  unfold pcap_checked_meta_fail_typed
-  rw [meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj10]
-  simp only [show j ≠ 0 by omega, ↓reduceIte, ite_self]
+private theorem meta_fail_ref_hi (mt : List Int) (e j : Int) (hm : 10 <= aI64VecLenTyped mt)
+    (hj1 : 1 <= j) (hj10 : j < 10) :
+    aI64VecRefTyped (pcap_checked_meta_fail_typed mt e) j = -1 :=
+  alien_meta_fail10_ref_tail mt e j hm hj1 hj10
 
-private theorem clear_short_meta_loop_len (mt : List Int) (rem : Int) (hrem : rem ≥ 0) :
+private theorem clear_short_meta_loop_len (mt : List Int) (rem : Int) (hrem : rem >= 0) :
     aI64VecLenTyped (pcap_checked_clear_short_meta_loop_typed mt rem hrem) = aI64VecLenTyped mt := by
   fun_induction pcap_checked_clear_short_meta_loop_typed mt rem hrem
-  · rfl
-  · rename_i ih; rw [ih, put_i64_len]
+  . rfl
+  . rename_i ih; rw [ih, put_i64_len]
 
-private theorem clear_short_meta_loop_ref_ge (mt : List Int) (rem j : Int) (hrem : rem ≥ 0)
-    (hj0 : 0 ≤ j) (hge : rem ≤ j) :
+private theorem clear_short_meta_loop_ref_ge (mt : List Int) (rem j : Int) (hrem : rem >= 0)
+    (hj0 : 0 <= j) (hge : rem <= j) :
     aI64VecRefTyped (pcap_checked_clear_short_meta_loop_typed mt rem hrem) j =
       aI64VecRefTyped mt j := by
   fun_induction pcap_checked_clear_short_meta_loop_typed mt rem hrem
-  · rfl
-  · rename_i ih; rw [ih (by omega), put_i64_ref_ne _ _ _ _ hj0 (by omega)]
+  . rfl
+  . rename_i ih; rw [ih (by omega), put_i64_ref_ne _ _ _ _ hj0 (by omega)]
 
-private theorem clear_short_meta_loop_ref_lt (mt : List Int) (rem j : Int) (hrem : rem ≥ 0)
-    (hj0 : 0 ≤ j) (hj1 : j < rem) (hrlen : rem ≤ aI64VecLenTyped mt) :
+private theorem clear_short_meta_loop_ref_lt (mt : List Int) (rem j : Int) (hrem : rem >= 0)
+    (hj0 : 0 <= j) (hj1 : j < rem) (hrlen : rem <= aI64VecLenTyped mt) :
     aI64VecRefTyped (pcap_checked_clear_short_meta_loop_typed mt rem hrem) j = -1 := by
   fun_induction pcap_checked_clear_short_meta_loop_typed mt rem hrem
-  · omega
-  · rename_i mt1 rem1 hrem1 hgt ih
+  . omega
+  . rename_i mt1 rem1 hrem1 hgt ih
     by_cases hjeq : j = rem1 - 1
-    · subst hjeq
+    . subst hjeq
       rw [clear_short_meta_loop_ref_ge _ _ _ _ hj0 (by omega)]
       exact put_i64_ref_same mt1 (rem1 - 1) (-1) (by omega) (by omega)
-    · exact ih (by omega) (by rw [put_i64_len]; omega)
+    . exact ih (by omega) (by rw [put_i64_len]; omega)
 
 private theorem clear_short_meta_len (mt : List Int) :
     aI64VecLenTyped (pcap_checked_clear_short_meta_typed mt) = aI64VecLenTyped mt := by
   unfold pcap_checked_clear_short_meta_typed; dsimp only; split
-  · rfl
-  · exact clear_short_meta_loop_len mt (aI64VecLenTyped mt) (i64Len_nonneg mt)
+  . rfl
+  . exact clear_short_meta_loop_len mt (aI64VecLenTyped mt) (alien_i64Len_nonneg mt)
 
 private theorem clear_short_meta_ref_all (mt : List Int) (j : Int)
-    (hj0 : 0 ≤ j) (hj1 : j < aI64VecLenTyped mt) :
+    (hj0 : 0 <= j) (hj1 : j < aI64VecLenTyped mt) :
     aI64VecRefTyped (pcap_checked_clear_short_meta_typed mt) j = -1 := by
   unfold pcap_checked_clear_short_meta_typed; dsimp only; split
-  · omega
-  · exact clear_short_meta_loop_ref_lt mt (aI64VecLenTyped mt) j (i64Len_nonneg mt) hj0 hj1 (by omega)
-
-private theorem u8Len_set (xs : List Int) (i v : Int) :
-    aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by
-  unfold aU8VecLenTyped aU8VecSetTyped; dsimp only; repeat (first | rfl | split | simp)
-
-private theorem u8Ref_set_same (xs : List Int) (i v : Int) (hi0 : 0 ≤ i)
-    (hi1 : i < aU8VecLenTyped xs) (hv0 : 0 ≤ v) (hv1 : v < 256) :
-    aU8VecRefTyped (aU8VecSetTyped xs i v) i = v := by
-  rw [show aU8VecLenTyped xs = (xs.length : Int) from Int.ofNat_eq_natCast _] at hi1
-  unfold aU8VecRefTyped aU8VecSetTyped aU8Wrap
-  have hlt : i.toNat < xs.length := by omega
-  simp only [show ¬ (i < 0) by omega, ↓reduceIte, List.getElem?_set_self hlt, Option.getD_some]
-  omega
-
-private theorem u8Ref_set_ne (xs : List Int) (i j v : Int) (hi0 : 0 ≤ i) (hj0 : 0 ≤ j)
-    (hne : j ≠ i) :
-    aU8VecRefTyped (aU8VecSetTyped xs i v) j = aU8VecRefTyped xs j := by
-  unfold aU8VecRefTyped aU8VecSetTyped
-  simp only [show ¬ (i < 0) by omega, show ¬ (j < 0) by omega, ↓reduceIte,
-             List.getElem?_set_ne (show i.toNat ≠ j.toNat by omega)]
+  . omega
+  . exact clear_short_meta_loop_ref_lt mt (aI64VecLenTyped mt) j (alien_i64Len_nonneg mt) hj0 hj1 (by omega)
 
 private theorem put_u8_len (dst : List Int) (wp b : Int) :
-    aU8VecLenTyped (pcap_checked_put_u8_typed dst wp b) = aU8VecLenTyped dst := by
-  unfold pcap_checked_put_u8_typed; split
-  · exact u8Len_set dst wp b
-  · rfl
+    aU8VecLenTyped (pcap_checked_put_u8_typed dst wp b) = aU8VecLenTyped dst :=
+  alien_put_u8_len dst wp b
 
 private theorem get_u8_put_u8_same (dst : List Int) (wp b : Int)
-    (h0 : 0 ≤ wp) (h1 : wp < aU8VecLenTyped dst) (hb0 : 0 ≤ b) (hb1 : b ≤ 255) :
-    pcap_checked_get_u8_typed (pcap_checked_put_u8_typed dst wp b) wp = b := by
-  unfold pcap_checked_get_u8_typed pcap_checked_put_u8_typed
-  have hc1 : ((((decide (wp ≥ 0)) && (decide (wp < aU8VecLenTyped dst))) &&
-               (decide (b ≥ 0))) && (decide (b ≤ 255))) = true := by
-    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-  simp only [hc1, ↓reduceDIte, u8Len_set]
-  have hc2 : ((decide (wp ≥ 0)) && (decide (wp < aU8VecLenTyped dst))) = true := by
-    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-  simp only [hc2, ↓reduceDIte]
-  exact u8Ref_set_same dst wp b h0 h1 hb0 (by omega)
+    (h0 : 0 <= wp) (h1 : wp < aU8VecLenTyped dst) (hb0 : 0 <= b) (hb1 : b <= 255) :
+    pcap_checked_get_u8_typed (pcap_checked_put_u8_typed dst wp b) wp = b :=
+  alien_get_u8_put_u8_same dst wp b h0 h1 hb0 hb1
 
-private theorem get_u8_put_u8_ne (dst : List Int) (wp j b : Int) (hne : j ≠ wp) :
+private theorem get_u8_put_u8_ne (dst : List Int) (wp j b : Int) (hne : Ne j wp) :
     pcap_checked_get_u8_typed (pcap_checked_put_u8_typed dst wp b) j =
-      pcap_checked_get_u8_typed dst j := by
-  unfold pcap_checked_get_u8_typed pcap_checked_put_u8_typed; split
-  · rename_i h
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-    rw [u8Len_set]; split
-    · rename_i hj; simp only [Bool.and_eq_true, decide_eq_true_eq] at hj
-      exact u8Ref_set_ne dst wp j b (by omega) (by omega) hne
-    · rfl
-  · rfl
+      pcap_checked_get_u8_typed dst j :=
+  alien_get_u8_put_u8_ne dst wp j b hne
 
 private theorem get_u8_range (buf : List Int) (i : Int) :
-    0 ≤ pcap_checked_get_u8_typed buf i ∧ pcap_checked_get_u8_typed buf i < 256 := by
-  unfold pcap_checked_get_u8_typed; split
-  · unfold aU8VecRefTyped aU8Wrap; dsimp only; split <;> omega
-  · omega
-
-private theorem check_span_iff (n off slen : Int) :
-    pcap_checked_check_span_typed n off slen = true ↔
-      0 ≤ n ∧ 0 ≤ off ∧ off ≤ n ∧ 0 ≤ slen ∧ slen ≤ n - off := by
-  unfold pcap_checked_check_span_typed
-  simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-
-private theorem sparseBuf_exists (n : Nat) (f : Nat → Int) :
-    ∃ xs : List Int, xs.length = n ∧ ∀ k : Nat, k < n → xs[k]? = some (f k) :=
-  ⟨List.ofFn (fun i : Fin n => f i.val), by simp, fun k hk => by simp [hk]⟩
-
-private noncomputable def sparseBuf (n : Nat) (f : Nat → Int) : List Int :=
-  Classical.choose (sparseBuf_exists n f)
-
-private theorem sparseBuf_len (n : Nat) (f : Nat → Int) :
-    aU8VecLenTyped (sparseBuf n f) = (n : Int) := by
-  unfold aU8VecLenTyped sparseBuf
-  rw [(Classical.choose_spec (sparseBuf_exists n f)).1]; rfl
-
-private theorem sparseBuf_get (n : Nat) (f : Nat → Int) (j : Int)
-    (hj0 : 0 ≤ j) (hj1 : j < (n : Int)) (hf0 : 0 ≤ f j.toNat) (hf1 : f j.toNat < 256) :
-    pcap_checked_get_u8_typed (sparseBuf n f) j = f j.toNat := by
-  unfold pcap_checked_get_u8_typed sparseBuf aU8VecLenTyped aU8VecRefTyped aU8Wrap
-  have hspec := Classical.choose_spec (sparseBuf_exists n f)
-  rw [hspec.1]
-  have hcond : ((decide (j ≥ 0)) && (decide (j < Int.ofNat n))) = true := by
-    rw [Int.ofNat_eq_natCast]
-    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-  simp only [hcond, ↓reduceDIte, show ¬ (j < 0) by omega, ↓reduceIte,
-             hspec.2 j.toNat (by omega), Option.getD_some]
+    0 <= pcap_checked_get_u8_typed buf i /\ pcap_checked_get_u8_typed buf i < 256 := by
+  have h : 0 <= pcap_checked_get_u8_typed buf i /\ pcap_checked_get_u8_typed buf i <= 255 :=
+    alien_get_u8_bounds buf i
   omega
 
-private theorem dirtyMeta_exists :
-    ∃ xs : List Int, xs.length = 10 := ⟨List.replicate 10 99, by simp⟩
+private theorem check_span_iff (n off slen : Int) :
+    pcap_checked_check_span_typed n off slen = true <->
+      0 <= n /\ 0 <= off /\ off <= n /\ 0 <= slen /\ slen <= n - off :=
+  alien_check_span_iff n off slen
 
-private noncomputable def dirtyMeta : List Int :=
-  Classical.choose dirtyMeta_exists
+private noncomputable def sparseBuf (n : Nat) (f : Nat -> Int) : List Int :=
+  alienSparseBuf n f
 
-private theorem dirtyMeta_len : aI64VecLenTyped dirtyMeta = 10 := by
-  unfold aI64VecLenTyped dirtyMeta
-  rw [Classical.choose_spec dirtyMeta_exists]; rfl
+private theorem sparseBuf_len (n : Nat) (f : Nat -> Int) :
+    aU8VecLenTyped (sparseBuf n f) = (n : Int) :=
+  alien_sparseBuf_len n f
+
+private theorem sparseBuf_get (n : Nat) (f : Nat -> Int) (j : Int)
+    (hj0 : 0 <= j) (hj1 : j < (n : Int)) (hf0 : 0 <= f j.toNat) (hf1 : f j.toNat < 256) :
+    pcap_checked_get_u8_typed (sparseBuf n f) j = f j.toNat :=
+  alien_sparseBuf_get n f j hj0 hj1 hf0 (by omega)
+
+private noncomputable def dirtyMeta : List Int := alienDirtyMeta 10
+
+private theorem dirtyMeta_len : aI64VecLenTyped dirtyMeta = 10 := alien_dirtyMeta_len 10
 
 /-! ## Section 2: Public Theorems -/
 
@@ -349,7 +245,7 @@ theorem pcap_validate_bad_args_and_caps_universal
     pcap_checked_pcap_meta_rc_typed res = -1 ∧
     (∀ j : Int, 1 ≤ j → j < 10 → aI64VecRefTyped res j = -1) := by
   dsimp only
-  have hn := u8Len_nonneg buf
+  have hn := alien_u8Len_nonneg buf
   have hcond :
       (if _h : (!(pcap_checked_check_span_typed (aU8VecLenTyped buf) off slen)) then true
        else if _h : (!(pcap_checked_pcap_flags_valid_p_typed flags)) then true
@@ -388,7 +284,7 @@ theorem pcap_validate_short_or_bad_magic_universal
     pcap_checked_pcap_meta_rc_typed res = -2 ∧
     (∀ j : Int, 1 ≤ j → j < 10 → aI64VecRefTyped res j = -1) := by
   dsimp only
-  have hn := u8Len_nonneg buf
+  have hn := alien_u8Len_nonneg buf
   have hspan : pcap_checked_check_span_typed (aU8VecLenTyped buf) off slen = true :=
     (check_span_iff _ _ _).mpr ⟨hn, hoff.1, hoff.2, hslen.1, hslen.2⟩
   have hfv : pcap_checked_pcap_flags_valid_p_typed flags = true := by
@@ -2228,7 +2124,8 @@ theorem pcap_encode_classic_size_and_check_universal
       have hok2 : ¬ (((decide (pay_len < 0)) || (decide (pay_len > snaplen))) = true) := by
         simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
       have hspan : pcap_checked_check_span_typed (aU8VecLenTyped payload) pay_off pay_len = true :=
-        (check_span_iff _ _ _).mpr ⟨u8Len_nonneg payload, hpo0, hpo1, hp0, hplen⟩
+        (check_span_iff _ _ _).mpr (And.intro (alien_u8Len_nonneg payload)
+          (And.intro hpo0 (And.intro hpo1 (And.intro hp0 hplen))))
       refine ⟨?_, ?_⟩
       · intro hcap
         unfold pcap_checked_pcap_encode_classic_check_typed
@@ -2284,7 +2181,7 @@ theorem pcap_encode_classic_into_fail_and_canary_universal
         payload pay_off pay_len (aU8VecLenTyped dst) wp = 40 + pay_len :=
       ((((pcap_encode_classic_size_and_check_universal linktype snaplen ts_sec ts_usec
             payload pay_off pay_len (aU8VecLenTyped dst) wp).2.2
-          hl0 hl1 hs0 hs1 ht0 ht1 hu0 hu1 (u8Len_nonneg dst) hwp0 (by omega)).2
+          hl0 hl1 hs0 hs1 ht0 ht1 hu0 hu1 (alien_u8Len_nonneg dst) hwp0 (by omega)).2
         hp0 hp1 hpo0 hpo1 hplen).2 hcap)
     have hunfold :
         pcap_checked_pcap_encode_classic_into_typed linktype snaplen ts_sec ts_usec
@@ -2375,7 +2272,7 @@ private theorem encode_classic_fields_1
       payload pay_off pay_len (aU8VecLenTyped dst) wp = 40 + pay_len :=
     ((((pcap_encode_classic_size_and_check_universal linktype snaplen ts_sec ts_usec
           payload pay_off pay_len (aU8VecLenTyped dst) wp).2.2
-        hl0 hl1 hs0 hs1 ht0 ht1 hu0 hu1 (u8Len_nonneg dst) hwp0 (by omega)).2
+        hl0 hl1 hs0 hs1 ht0 ht1 hu0 hu1 (alien_u8Len_nonneg dst) hwp0 (by omega)).2
       hp0 hp1 hpo0 hpo1 hplen).2 hcap)
   rcases (⟨_, rfl⟩ : ∃ d0, d0 = pcap_checked_put_le32_typed dst wp 2712847316) with ⟨d0, hd0⟩
   rcases (⟨_, rfl⟩ : ∃ d1a, d1a = pcap_checked_put_le16_typed d0 (wp + 4) 2) with ⟨d1a, hd1a⟩
@@ -2486,7 +2383,7 @@ private theorem encode_classic_fields_2
       payload pay_off pay_len (aU8VecLenTyped dst) wp = 40 + pay_len :=
     ((((pcap_encode_classic_size_and_check_universal linktype snaplen ts_sec ts_usec
           payload pay_off pay_len (aU8VecLenTyped dst) wp).2.2
-        hl0 hl1 hs0 hs1 ht0 ht1 hu0 hu1 (u8Len_nonneg dst) hwp0 (by omega)).2
+        hl0 hl1 hs0 hs1 ht0 ht1 hu0 hu1 (alien_u8Len_nonneg dst) hwp0 (by omega)).2
       hp0 hp1 hpo0 hpo1 hplen).2 hcap)
   rcases (⟨_, rfl⟩ : ∃ d0, d0 = pcap_checked_put_le32_typed dst wp 2712847316) with ⟨d0, hd0⟩
   rcases (⟨_, rfl⟩ : ∃ d1a, d1a = pcap_checked_put_le16_typed d0 (wp + 4) 2) with ⟨d1a, hd1a⟩
@@ -2616,8 +2513,9 @@ theorem pcap_encode_classic_roundtrip_universal
   clear hbuf_eq
   -- Evaluate pcap_validate_into -> validate_classic -> scan_classic_loop (1 step)
   have hspan : pcap_checked_check_span_typed (aU8VecLenTyped buf) wp (40 + pay_len) = true :=
-    (check_span_iff _ _ _).mpr ⟨u8Len_nonneg buf, hwp0, by rw [hlen_out]; omega, by omega,
-                                by rw [hlen_out]; omega⟩
+    (check_span_iff _ _ _).mpr (And.intro (alien_u8Len_nonneg buf)
+      (And.intro hwp0 (And.intro (by rw [hlen_out]; omega)
+        (And.intro (by omega) (by rw [hlen_out]; omega)))))
   have hval_eq :
       pcap_checked_pcap_validate_into_typed buf wp (40 + pay_len) 0 max_pkts max_snap mt =
       pcap_checked_scan_classic_loop_typed buf (wp + 24) (wp + (40 + pay_len)) false 1 0 max_pkts

@@ -21,45 +21,36 @@ set_option linter.unusedVariables false
 /-! ## Section 1: Private Vector, Arithmetic & Bitwise Helpers (Pure Typed Extraction) -/
 
 private theorem put_i64_len (mt : List Int) (i v : Int) :
-    aI64VecLenTyped (ttf_checked_put_i64_typed mt i v) = aI64VecLenTyped mt := by
-  unfold ttf_checked_put_i64_typed; split; exact alien_i64Len_set mt i v; rfl
+    aI64VecLenTyped (ttf_checked_put_i64_typed mt i v) = aI64VecLenTyped mt :=
+  alien_put_i64_len mt i v
 
 private theorem put_i64_ref_same (mt : List Int) (i v : Int) (h0 : 0 <= i) (h1 : i < aI64VecLenTyped mt) :
-    aI64VecRefTyped (ttf_checked_put_i64_typed mt i v) i = v := by
-  unfold ttf_checked_put_i64_typed; simp only [show ((decide (i >= 0)) && (decide (i < aI64VecLenTyped mt))) = true by
-               simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, reduceDIte]
-  exact alien_i64Ref_set_same mt i v h0 h1
+    aI64VecRefTyped (ttf_checked_put_i64_typed mt i v) i = v :=
+  alien_put_i64_ref_same mt i v h0 h1
 
 private theorem put_i64_ref_ne (mt : List Int) (i j v : Int) (hj : 0 <= j) (hne : Ne j i) :
-    aI64VecRefTyped (ttf_checked_put_i64_typed mt i v) j = aI64VecRefTyped mt j := by
-  unfold ttf_checked_put_i64_typed; split; rename_i h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  exact alien_i64Ref_set_ne mt i j v (by omega) hj hne; rfl
+    aI64VecRefTyped (ttf_checked_put_i64_typed mt i v) j = aI64VecRefTyped mt j :=
+  alien_put_i64_ref_ne mt i j v hj hne
 
 private theorem meta_write_len (mt : List Int) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : Int) :
-    aI64VecLenTyped (ttf_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) = aI64VecLenTyped mt := by
-  unfold ttf_checked_meta_write_typed; split; rfl; repeat rw [put_i64_len]
+    aI64VecLenTyped (ttf_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) = aI64VecLenTyped mt :=
+  alien_meta_write10_len mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9
 
 private theorem meta_write_ref (mt : List Int) (hm : 10 <= aI64VecLenTyped mt)
     (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 i : Int) (hi0 : 0 <= i) (hi1 : i < 10) :
     aI64VecRefTyped (ttf_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) i =
     if i = 0 then s0 else if i = 1 then s1 else if i = 2 then s2 else if i = 3 then s3
     else if i = 4 then s4 else if i = 5 then s5 else if i = 6 then s6 else if i = 7 then s7
-    else if i = 8 then s8 else s9 := by
-  unfold ttf_checked_meta_write_typed; simp only [show Not (aI64VecLenTyped mt < 10) by omega, reduceDIte]
-  have hcases : i = 9 \/ i = 8 \/ i = 7 \/ i = 6 \/ i = 5 \/ i = 4 \/ i = 3 \/ i = 2 \/ i = 1 \/ i = 0 := by omega
-  rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  all_goals
-    repeat (rw [put_i64_ref_ne _ _ _ _ (by omega) (by omega)])
-    rw [put_i64_ref_same _ _ _ (by omega) (by (try simp only [put_i64_len]); omega)]; rfl
+    else if i = 8 then s8 else s9 :=
+  alien_meta_write10_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 i hi0 hi1
 
 private theorem meta_write_rc (mt : List Int) (hm : 10 <= aI64VecLenTyped mt) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : Int) :
     ttf_checked_ttf_meta_rc_typed (ttf_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) = s0 := by
   have hlen := meta_write_len mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9
-  unfold ttf_checked_ttf_meta_rc_typed ttf_checked_get_i64_typed; rw [hlen]
-  simp only [show Not (aI64VecLenTyped mt < 10) by omega, reduceDIte,
-             show ((decide ((0 : Int) >= 0)) && (decide ((0 : Int) < aI64VecLenTyped mt))) = true by
-               simp only [Bool.and_eq_true, decide_eq_true_eq]; omega]
-  exact meta_write_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 0 (by omega) (by omega)
+  unfold ttf_checked_ttf_meta_rc_typed; split
+  . omega
+  . exact Eq.trans (alien_get_i64_in_bounds _ 0 (by omega) (by omega))
+      (meta_write_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 0 (by omega) (by omega))
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 <= aI64VecLenTyped mt) :
     ttf_checked_ttf_meta_rc_typed (ttf_checked_meta_fail_typed mt e) = e := by
@@ -95,8 +86,8 @@ private theorem clear_short_meta_ref (mt : List Int) (j : Int) (hj0 : 0 <= j) (h
   exact clear_short_meta_loop_ref mt (aI64VecLenTyped mt) (by omega) j hj0 hj1 (by omega)
 
 private theorem put_u8_len (xs : List Int) (i v : Int) :
-    aU8VecLenTyped (ttf_checked_put_u8_typed xs i v) = aU8VecLenTyped xs := by
-  unfold ttf_checked_put_u8_typed; split; exact alien_u8Len_set xs i v; rfl
+    aU8VecLenTyped (ttf_checked_put_u8_typed xs i v) = aU8VecLenTyped xs :=
+  alien_put_u8_len xs i v
 
 private theorem put_be16_len (xs : List Int) (p v : Int) :
     aU8VecLenTyped (ttf_checked_put_be16_typed xs p v) = aU8VecLenTyped xs := by
@@ -107,9 +98,8 @@ private theorem put_be32_len (xs : List Int) (p v : Int) :
   unfold ttf_checked_put_be32_typed; dsimp only; repeat rw [put_u8_len]
 
 private theorem get_u8_bounds (buf : List Int) (i : Int) :
-    0 <= ttf_checked_get_u8_typed buf i /\ ttf_checked_get_u8_typed buf i <= 255 := by
-  unfold ttf_checked_get_u8_typed; split; unfold aU8VecRefTyped aU8Wrap; dsimp only; split <;> (try split) <;> omega
-  omega
+    0 <= ttf_checked_get_u8_typed buf i /\ ttf_checked_get_u8_typed buf i <= 255 :=
+  alien_get_u8_bounds buf i
 
 private theorem get_be16_bounds (buf : List Int) (p : Int) :
     0 <= ttf_checked_get_be16_typed buf p /\ ttf_checked_get_be16_typed buf p <= 65535 := by
@@ -1445,26 +1435,12 @@ theorem ttf_find_tag_binary_search_universal (buf : List Int) (pos ntab tag : In
 
 private theorem get_u8_put_u8_same (xs : List Int) (i v : Int)
     (hi0 : 0 <= i) (hi1 : i < aU8VecLenTyped xs) (hv0 : 0 <= v) (hv1 : v <= 255) :
-    ttf_checked_get_u8_typed (ttf_checked_put_u8_typed xs i v) i = v := by
-  unfold ttf_checked_get_u8_typed ttf_checked_put_u8_typed
-  have hcond : ((((decide (i >= 0)) && (decide (i < aU8VecLenTyped xs))) &&
-                 (decide (v >= 0))) && (decide (v <= 255))) = true := by
-    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-  simp only [hcond, reduceDIte]; rw [alien_u8Len_set]
-  have hcond2 : ((decide (i >= 0)) && (decide (i < aU8VecLenTyped xs))) = true := by
-    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-  simp only [hcond2, reduceDIte]; rw [show aU8VecLenTyped xs = (xs.length : Int) from Int.ofNat_eq_natCast _] at hi1
-  unfold aU8VecRefTyped aU8VecSetTyped aU8Wrap; have hlt : i.toNat < xs.length := by omega
-  simp only [show Not (i < 0) by omega, reduceIte, List.getElem?_set_self hlt, Option.getD_some]; omega
+    ttf_checked_get_u8_typed (ttf_checked_put_u8_typed xs i v) i = v :=
+  alien_get_u8_put_u8_same xs i v hi0 hi1 hv0 hv1
 
 private theorem get_u8_put_u8_ne (xs : List Int) (i j v : Int) (hne : Ne j i) :
-    ttf_checked_get_u8_typed (ttf_checked_put_u8_typed xs i v) j = ttf_checked_get_u8_typed xs j := by
-  unfold ttf_checked_put_u8_typed; split; rename_i h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  unfold ttf_checked_get_u8_typed; rw [alien_u8Len_set]; split; rename_i hj
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hj; unfold aU8VecRefTyped aU8VecSetTyped
-  simp only [show Not (i < 0) by omega, show Not (j < 0) by omega, reduceIte,
-             List.getElem?_set_ne (show Ne i.toNat j.toNat by omega)]
-  rfl; rfl
+    ttf_checked_get_u8_typed (ttf_checked_put_u8_typed xs i v) j = ttf_checked_get_u8_typed xs j :=
+  alien_get_u8_put_u8_ne xs i j v hne
 
 private theorem get_u8_put_be16_disjoint (xs : List Int) (p j v : Int) (hdisj : j < p \/ p + 2 <= j) :
     ttf_checked_get_u8_typed (ttf_checked_put_be16_typed xs p v) j = ttf_checked_get_u8_typed xs j := by
@@ -1641,13 +1617,8 @@ private theorem ttf_table_checksum_congr (b1 b2 : List Int) (abs_off tlen : Int)
 
 /-! ### Sparse Witness Buffers (`Classical.choose`, zero WHNF explosion) -/
 
-private theorem sparseBuf_exists (n : Nat) (f : Nat -> Int) :
-    exists xs : List Int, xs.length = n /\ forall i : Nat, i < n -> xs[i]? = some (f i) :=
-  (.intro (List.ofFn (fun i : Fin n => f i.1)) (.intro List.length_ofFn
-      (fun i hi => by rw [List.getElem?_eq_getElem (by rw [List.length_ofFn]; exact hi), List.getElem_ofFn])))
-
 private noncomputable def sparseBuf (n : Nat) (f : Nat -> Int) : List Int :=
-  Classical.choose (sparseBuf_exists n f)
+  alienSparseBuf n f
 
 private theorem choose_eq_map {n : Nat} {f : Nat -> Int} {l : List Int}
     (h : l.length = n /\ forall j : Nat, j < n -> l[j]? = some (f j)) : l = (List.range n).map f := by
@@ -1657,18 +1628,14 @@ private theorem choose_eq_map {n : Nat} {f : Nat -> Int} {l : List Int}
       (by simp only [List.length_map, List.length_range]; omega)]
 
 private theorem sparseBuf_eq (n : Nat) (f : Nat -> Int) : sparseBuf n f = (List.range n).map f :=
-  choose_eq_map (Classical.choose_spec (sparseBuf_exists n f))
+  choose_eq_map (Classical.choose_spec (alien_sparseBuf_exists n f))
 
-private theorem sparseBuf_len (n : Nat) (f : Nat -> Int) : aU8VecLenTyped (sparseBuf n f) = (n : Int) := by
-  unfold aU8VecLenTyped; exact congrArg Int.ofNat (Classical.choose_spec (sparseBuf_exists n f)).1
+private theorem sparseBuf_len (n : Nat) (f : Nat -> Int) : aU8VecLenTyped (sparseBuf n f) = (n : Int) :=
+  alien_sparseBuf_len n f
 
-private theorem dirtyMeta_exists : exists xs : List Int, aI64VecLenTyped xs = 10 :=
-  (.intro ttf_checked_ttf_meta_new_typed (by decide))
+private noncomputable def dirtyMeta : List Int := alienDirtyMeta 10
 
-private noncomputable def dirtyMeta : List Int := Classical.choose dirtyMeta_exists
-
-private theorem dirtyMeta_len : aI64VecLenTyped dirtyMeta = 10 :=
-  Classical.choose_spec dirtyMeta_exists
+private theorem dirtyMeta_len : aI64VecLenTyped dirtyMeta = 10 := alien_dirtyMeta_len 10
 
 private noncomputable def witnessDst296 : List Int :=
   sparseBuf 296 (fun _ => 170)
@@ -2302,7 +2269,7 @@ theorem witness_otto_cff_accepted :
       ttf_checked_meta_write_typed m s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 = [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9] := by
     intro m hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9
     match m, hm with | [_, _, _, _, _, _, _, _, _, _], _ => simp [ttf_checked_meta_write_typed, aI64VecSetTyped]
-  have hm : dirtyMeta.length = 10 := Int.ofNat.inj (Classical.choose_spec dirtyMeta_exists)
+  have hm : dirtyMeta.length = 10 := Int.ofNat.inj dirtyMeta_len
   simp only [witnessOttoCffBuf, sparseBuf_eq]
   simp only [ttf_checked_ttf_validate_into_typed, ttf_checked_validate_core_tables_typed, ttf_checked_meta_fail_typed,
     hw dirtyMeta hm, aI64VecLenTyped, hm]; decide +kernel
@@ -2633,7 +2600,7 @@ theorem witness_overlapping_tables_rejected :
       ttf_checked_meta_write_typed m s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 = [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9] := by
     intro m hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9
     match m, hm with | [_, _, _, _, _, _, _, _, _, _], _ => simp [ttf_checked_meta_write_typed, aI64VecSetTyped]
-  have hm : dirtyMeta.length = 10 := Int.ofNat.inj (Classical.choose_spec dirtyMeta_exists)
+  have hm : dirtyMeta.length = 10 := Int.ofNat.inj dirtyMeta_len
   simp only [witnessOverlapTwoTableBuf, sparseBuf_eq]
   simp only [ttf_checked_ttf_validate_into_typed, ttf_checked_validate_core_tables_typed, ttf_checked_meta_fail_typed,
     hw dirtyMeta hm, aI64VecLenTyped, hm]

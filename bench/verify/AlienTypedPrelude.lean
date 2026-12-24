@@ -1433,4 +1433,307 @@ theorem alien_fmod_pos_eq (v m : Int) (hm : 0 <= m) : Int.fmod v m = v % m := by
 theorem alien_not_bang_eq_true (b : Bool) : (!b) = true <-> b = false := by
   cases b <;> decide
 
+/-! ## Section 10: Shared Checked-Codec Buffer, Metadata, Bitwise & Witness Helpers -/
+
+theorem alien_dneg {c : Prop} [Decidable c] {a : Sort u} {t : c -> a} {e : Not c -> a} (h : Not c) :
+    dite c t e = e h := by simp only [h, reduceDIte]
+
+theorem alien_dpos {c : Prop} [Decidable c] {a : Sort u} {t : c -> a} {e : Not c -> a} (h : c) :
+    dite c t e = t h := by simp only [h, reduceDIte]
+
+theorem alien_not_bang_eq_true_of {b : Bool} (h : Not ((!b) = true)) : b = true := by
+  cases b with | true => rfl | false => exact False.elim (h rfl)
+
+theorem alien_dite_i64_len {P : Prop} [Decidable P] {a : P -> List Int} {b : Not P -> List Int} {n : Int}
+    (ha : forall h, aI64VecLenTyped (a h) = n) (hb : forall h, aI64VecLenTyped (b h) = n) :
+    aI64VecLenTyped (dite P a b) = n := by
+  split <;> first | apply ha | apply hb
+
+theorem alien_dite_u8_len {P : Prop} [Decidable P] {a : P -> List Int} {b : Not P -> List Int} {n : Int}
+    (ha : forall h, aU8VecLenTyped (a h) = n) (hb : forall h, aU8VecLenTyped (b h) = n) :
+    aU8VecLenTyped (dite P a b) = n := by
+  split <;> first | apply ha | apply hb
+
+theorem alien_lB : (forall a b : Bool, ((a && b) = true) = (a = true /\ b = true)) /\
+    (forall a b : Bool, ((a || b) = true) = (a = true \/ b = true)) /\
+    (forall b : Bool, ((!b) = true) = (b = false)) /\
+    (forall b : Bool, ((!b) = false) = (b = true)) /\
+    (forall a b : Bool, ((a && b) = false) = (a = false \/ b = false)) /\
+    (forall a b : Bool, ((a || b) = false) = (a = false /\ b = false)) /\
+    (forall {p : Prop} [Decidable p], (decide p = true) = p) /\
+    (forall {p : Prop} [Decidable p], (decide p = false) = Not p) /\
+    ((false = true) = False) /\ ((true = false) = False) /\
+    ((!true) = false) /\ ((!false) = true) /\
+    (forall a b : Prop, (Not (a \/ b)) = (Not a /\ Not b)) /\
+    ((Not True) = False) /\ (forall {p : Prop} [Decidable p], (Not (Not p)) = p) :=
+  And.intro Bool.and_eq_true (And.intro Bool.or_eq_true (And.intro Bool.not_eq_true'
+    (And.intro Bool.not_eq_false' (And.intro (fun _ _ => propext Bool.and_eq_false_iff)
+    (And.intro (fun _ _ => propext Bool.or_eq_false_iff)
+    (And.intro (fun {_} {_} => decide_eq_true_eq)
+    (And.intro (fun {_} {_} => propext decide_eq_false_iff_not)
+    (And.intro Bool.false_eq_true (And.intro Bool.true_eq_false
+    (And.intro Bool.not_true (And.intro Bool.not_false
+    (And.intro (fun _ _ => propext not_or) (And.intro not_true_eq_false
+    (fun {_} {_} => propext Decidable.not_not))))))))))))))
+
+theorem alien_fxWrap_of_nonneg {x : Int} (h0 : 0 <= x) (h1 : x < aFxHalf) : aFxWrap x = x :=
+  alien_fxWrap_of_bounds (And.intro (by unfold aFxHalf; omega) h1)
+
+theorem alien_two_pow_nat_eq (k : Nat) : (2 : Int) ^ k = Int.ofNat (2 ^ k) := by
+  induction k with
+  | zero => rfl
+  | succ n ih =>
+    rw [Int.pow_succ, Nat.pow_succ, ih]
+    simp only [Int.ofNat_eq_natCast, Int.natCast_mul]; rfl
+
+theorem alien_two_pow_pos (k : Nat) : (0 : Int) < (2 : Int) ^ k := by
+  rw [alien_two_pow_nat_eq]
+  have h : 0 < 2 ^ k := Nat.two_pow_pos k
+  simp only [Int.ofNat_eq_natCast]; omega
+
+theorem alien_fxShr_nonneg {x : Int} {k : Nat} (h0 : 0 <= x) (h1 : x < aFxHalf) (hk : k < 64) :
+    aFxShrInt x (Int.ofNat k) = x / ((2 : Int) ^ k) := by
+  unfold aFxShrInt
+  have hk_cast : Int.ofNat k = (k : Int) := Int.ofNat_eq_natCast k
+  have hkw : aFxWrap (Int.ofNat k) = Int.ofNat k :=
+    alien_fxWrap_of_nonneg (by rw [hk_cast]; omega) (by unfold aFxHalf; rw [hk_cast]; omega)
+  have hmod : (Int.emod (Int.ofNat k) 64).toNat = k := by
+    have : Int.emod (Int.ofNat k) 64 = Int.ofNat k :=
+      Int.emod_eq_of_lt (by rw [hk_cast]; omega) (by rw [hk_cast]; omega)
+    rw [this]; rfl
+  simp only [hkw, hmod, alien_fxWrap_of_nonneg h0 h1]
+  have hpos : (0 : Int) < (2 : Int) ^ k := alien_two_pow_pos k
+  rw [alien_fdiv_pos_eq x ((2 : Int) ^ k) (by omega)]
+  have hdiv0 : 0 <= x / ((2 : Int) ^ k) := Int.ediv_nonneg h0 (by omega)
+  have hdiv1 : x / ((2 : Int) ^ k) <= x := Int.ediv_le_self ((2 : Int) ^ k) h0
+  exact alien_fxWrap_of_nonneg hdiv0 (by omega)
+
+theorem alien_fxAnd_pow2_sub1 {x : Int} {k : Nat}
+    (h0 : 0 <= x) (h1 : x < aFxHalf) (hk : k <= 32) :
+    aFxAndInt x ((2 : Int) ^ k - 1) = x % ((2 : Int) ^ k) := by
+  unfold aFxAndInt
+  have hpow_le : (2 : Nat) ^ k <= (2 : Nat) ^ 32 := Nat.pow_le_pow_right (by omega) hk
+  have hpow_eq : (2 : Int) ^ k = Int.ofNat (2 ^ k) := alien_two_pow_nat_eq k
+  have hpow_pos : (0 : Int) < (2 : Int) ^ k := alien_two_pow_pos k
+  have hpow_lt_half : (2 : Int) ^ k < aFxHalf := by
+    unfold aFxHalf; rw [hpow_eq, Int.ofNat_eq_natCast]; omega
+  have hm : (2 : Int) ^ k - 1 < aFxModVal := by unfold aFxModVal aFxHalf at *; omega
+  have hxmod : Int.emod x aFxModVal = x :=
+    Int.emod_eq_of_lt h0 (by unfold aFxModVal aFxHalf at *; omega)
+  have hbmod : Int.emod ((2 : Int) ^ k - 1) aFxModVal = (2 : Int) ^ k - 1 :=
+    Int.emod_eq_of_lt (by omega) hm
+  rw [hxmod, hbmod]
+  have hpow_nat : ((2 : Int) ^ k - 1).toNat = 2 ^ k - 1 := by
+    rw [hpow_eq, Int.ofNat_eq_natCast]; omega
+  rw [hpow_nat, Nat.and_two_pow_sub_one_eq_mod]
+  have hnat_mod : Int.ofNat (x.toNat % 2 ^ k) = x % ((2 : Int) ^ k) := by
+    have hx : Int.ofNat x.toNat = x := by rw [Int.ofNat_eq_natCast]; omega
+    rw [<- hx, hpow_eq]; rfl
+  rw [hnat_mod]
+  have hrem0 : 0 <= x % ((2 : Int) ^ k) := Int.emod_nonneg x (by omega)
+  have hrem1 : x % ((2 : Int) ^ k) < (2 : Int) ^ k := Int.emod_lt_of_pos x hpow_pos
+  exact alien_fxWrap_of_nonneg hrem0 (by omega)
+
+theorem alien_fxAnd_255 {x : Int} (h0 : 0 <= x) (h1 : x < aFxHalf) :
+    aFxAndInt x 255 = x % 256 := alien_fxAnd_pow2_sub1 (k := 8) h0 h1 (by omega)
+
+theorem alien_fxAnd_255_bounds (a : Int) : 0 <= aFxAndInt a 255 /\ aFxAndInt a 255 <= 255 :=
+  alien_fxAndInt_mask_bounds a 255 (by omega)
+
+def alienCheckSpan (n pos k : Int) : Bool :=
+  (((((decide (n >= 0)) && (decide (pos >= 0))) && (decide (pos <= n))) &&
+    (decide (k >= 0))) && (decide (k <= (n - pos))))
+
+theorem alien_check_span_iff (n pos k : Int) :
+    alienCheckSpan n pos k = true <-> 0 <= n /\ 0 <= pos /\ pos <= n /\ 0 <= k /\ k <= n - pos := by
+  unfold alienCheckSpan; simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+
+def alienGetU8 (buf : List Int) (i : Int) : Int :=
+  (if _h : ((decide (i >= 0)) && (decide (i < (aU8VecLenTyped buf)))) then (aU8VecRefTyped buf i) else 0)
+
+def alienPutU8 (out : List Int) (wp b : Int) : List Int :=
+  (if _h : ((((decide (wp >= 0)) && (decide (wp < (aU8VecLenTyped out)))) && (decide (b >= 0))) &&
+    (decide (b <= 255))) then (aU8VecSetTyped out wp b) else out)
+
+def alienGetI64 (m : List Int) (i : Int) : Int :=
+  (if _h : ((decide (i >= 0)) && (decide (i < (aI64VecLenTyped m)))) then (aI64VecRefTyped m i) else (-1))
+
+def alienPutI64 (m : List Int) (i v : Int) : List Int :=
+  (if _h : ((decide (i >= 0)) && (decide (i < (aI64VecLenTyped m)))) then (aI64VecSetTyped m i v) else m)
+
+theorem alien_get_u8_bounds (buf : List Int) (i : Int) :
+    0 <= alienGetU8 buf i /\ alienGetU8 buf i <= 255 := by
+  unfold alienGetU8; split
+  . exact alien_u8Ref_bounds buf i
+  . omega
+
+theorem alien_get_u8_in_bounds (buf : List Int) (i : Int) (h0 : 0 <= i) (h1 : i < aU8VecLenTyped buf) :
+    alienGetU8 buf i = aU8VecRefTyped buf i := by
+  unfold alienGetU8
+  simp only [show ((decide (i >= 0)) && (decide (i < aU8VecLenTyped buf))) = true by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, reduceDIte]
+
+theorem alien_get_u8_oob (buf : List Int) (i : Int) (h : i < 0 \/ aU8VecLenTyped buf <= i) :
+    alienGetU8 buf i = 0 := by
+  unfold alienGetU8
+  simp only [show ((decide (i >= 0)) && (decide (i < aU8VecLenTyped buf))) = false by
+    cases h <;> simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not] <;> omega,
+    Bool.false_eq_true, reduceDIte]
+
+theorem alien_put_u8_eq (xs : List Int) (wp b : Int) (h0 : 0 <= wp) (h1 : wp < aU8VecLenTyped xs)
+    (hb0 : 0 <= b) (hb1 : b <= 255) : alienPutU8 xs wp b = aU8VecSetTyped xs wp b := by
+  unfold alienPutU8
+  simp only [show ((((decide (wp >= 0)) && (decide (wp < aU8VecLenTyped xs))) &&
+    (decide (b >= 0))) && (decide (b <= 255))) = true by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, reduceDIte]
+
+theorem alien_put_u8_len (xs : List Int) (wp b : Int) :
+    aU8VecLenTyped (alienPutU8 xs wp b) = aU8VecLenTyped xs := by
+  unfold alienPutU8; split
+  . exact alien_u8Len_set xs wp b
+  . rfl
+
+theorem alien_put_u8_ref_same (xs : List Int) (wp b : Int) (h0 : 0 <= wp)
+    (h1 : wp < aU8VecLenTyped xs) (hb0 : 0 <= b) (hb1 : b <= 255) :
+    aU8VecRefTyped (alienPutU8 xs wp b) wp = b := by
+  rw [alien_put_u8_eq xs wp b h0 h1 hb0 hb1]
+  exact alien_u8Ref_set_same xs wp b h0 h1 hb0 hb1
+
+theorem alien_put_u8_ref_ne (xs : List Int) (wp j b : Int) (hj : 0 <= j) (hne : Ne j wp) :
+    aU8VecRefTyped (alienPutU8 xs wp b) j = aU8VecRefTyped xs j := by
+  unfold alienPutU8; split
+  . rename_i h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact alien_u8Ref_set_ne xs wp j b (by omega) hj hne
+  . rfl
+
+theorem alien_get_u8_put_u8_same (xs : List Int) (wp b : Int) (h0 : 0 <= wp)
+    (h1 : wp < aU8VecLenTyped xs) (hb0 : 0 <= b) (hb1 : b <= 255) :
+    alienGetU8 (alienPutU8 xs wp b) wp = b := by
+  rw [alien_get_u8_in_bounds _ wp h0 (by rw [alien_put_u8_len]; exact h1)]
+  exact alien_put_u8_ref_same xs wp b h0 h1 hb0 hb1
+
+theorem alien_get_u8_put_u8_ne (xs : List Int) (wp j b : Int) (hne : Ne j wp) :
+    alienGetU8 (alienPutU8 xs wp b) j = alienGetU8 xs j := by
+  by_cases hj : 0 <= j /\ j < aU8VecLenTyped xs
+  . rw [alien_get_u8_in_bounds _ j hj.1 (by rw [alien_put_u8_len]; exact hj.2),
+        alien_get_u8_in_bounds _ j hj.1 hj.2]
+    exact alien_put_u8_ref_ne xs wp j b hj.1 hne
+  . rw [alien_get_u8_oob _ j (by rw [alien_put_u8_len]; omega), alien_get_u8_oob _ j (by omega)]
+
+theorem alien_get_i64_in_bounds (mt : List Int) (i : Int) (h0 : 0 <= i) (h1 : i < aI64VecLenTyped mt) :
+    alienGetI64 mt i = aI64VecRefTyped mt i := by
+  unfold alienGetI64
+  simp only [show ((decide (i >= 0)) && (decide (i < aI64VecLenTyped mt))) = true by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, reduceDIte]
+
+theorem alien_put_i64_eq (mt : List Int) (i v : Int) (h0 : 0 <= i) (h1 : i < aI64VecLenTyped mt) :
+    alienPutI64 mt i v = aI64VecSetTyped mt i v := by
+  unfold alienPutI64
+  simp only [show ((decide (i >= 0)) && (decide (i < aI64VecLenTyped mt))) = true by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, reduceDIte]
+
+theorem alien_put_i64_len (mt : List Int) (i v : Int) :
+    aI64VecLenTyped (alienPutI64 mt i v) = aI64VecLenTyped mt := by
+  unfold alienPutI64; split
+  . exact alien_i64Len_set mt i v
+  . rfl
+
+theorem alien_put_i64_ref_same (mt : List Int) (i v : Int) (h0 : 0 <= i) (h1 : i < aI64VecLenTyped mt) :
+    aI64VecRefTyped (alienPutI64 mt i v) i = v := by
+  rw [alien_put_i64_eq mt i v h0 h1]
+  exact alien_i64Ref_set_same mt i v h0 h1
+
+theorem alien_put_i64_ref_ne (mt : List Int) (i j v : Int) (hj : 0 <= j) (hne : Ne j i) :
+    aI64VecRefTyped (alienPutI64 mt i v) j = aI64VecRefTyped mt j := by
+  unfold alienPutI64; split
+  . rename_i h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact alien_i64Ref_set_ne mt i j v (by omega) hj hne
+  . rfl
+
+def alienMetaWrite10 (mt : List Int) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : Int) : List Int :=
+  (if _h : (aI64VecLenTyped mt) < 10 then mt else
+    (alienPutI64 (alienPutI64 (alienPutI64 (alienPutI64 (alienPutI64
+      (alienPutI64 (alienPutI64 (alienPutI64 (alienPutI64 (alienPutI64
+        mt 0 s0) 1 s1) 2 s2) 3 s3) 4 s4) 5 s5) 6 s6) 7 s7) 8 s8) 9 s9))
+
+def alienMetaRc10 (mt : List Int) : Int :=
+  (if _h : (aI64VecLenTyped mt) < 10 then (-1) else alienGetI64 mt 0)
+
+theorem alien_meta_rc10_in_bounds (mt : List Int) (hm : 10 <= aI64VecLenTyped mt) :
+    alienMetaRc10 mt = aI64VecRefTyped mt 0 := by
+  unfold alienMetaRc10
+  simp only [show Not (aI64VecLenTyped mt < 10) by omega, reduceDIte]
+  exact alien_get_i64_in_bounds mt 0 (by omega) (by omega)
+
+theorem alien_meta_write10_len (mt : List Int) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : Int) :
+    aI64VecLenTyped (alienMetaWrite10 mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) = aI64VecLenTyped mt := by
+  unfold alienMetaWrite10; split
+  . rfl
+  . simp only [alien_put_i64_len]
+
+theorem alien_meta_write10_ref (mt : List Int) (hm : 10 <= aI64VecLenTyped mt)
+    (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 i : Int) (hi0 : 0 <= i) (hi1 : i < 10) :
+    aI64VecRefTyped (alienMetaWrite10 mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) i =
+    if i = 0 then s0 else if i = 1 then s1 else if i = 2 then s2 else if i = 3 then s3
+    else if i = 4 then s4 else if i = 5 then s5 else if i = 6 then s6 else if i = 7 then s7
+    else if i = 8 then s8 else s9 := by
+  unfold alienMetaWrite10
+  simp only [show Not (aI64VecLenTyped mt < 10) by omega, reduceDIte]
+  have hc : i = 9 \/ i = 8 \/ i = 7 \/ i = 6 \/ i = 5 \/ i = 4 \/ i = 3 \/ i = 2 \/ i = 1 \/ i = 0 := by omega
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals
+    repeat (rw [alien_put_i64_ref_ne _ _ _ _ (by omega) (by omega)])
+    rw [alien_put_i64_ref_same _ _ _ (by omega) (by (try simp only [alien_put_i64_len]); omega)]
+    rfl
+
+theorem alien_meta_write10_rc (mt : List Int) (hm : 10 <= aI64VecLenTyped mt)
+    (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : Int) :
+    alienMetaRc10 (alienMetaWrite10 mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) = s0 := by
+  rw [alien_meta_rc10_in_bounds _ (by rw [alien_meta_write10_len]; exact hm)]
+  exact alien_meta_write10_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 0 (by omega) (by omega)
+
+theorem alien_meta_fail10_ref_tail (mt : List Int) (e j : Int) (hm : 10 <= aI64VecLenTyped mt)
+    (hj1 : 1 <= j) (hj10 : j < 10) :
+    aI64VecRefTyped (alienMetaWrite10 mt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)) j = -1 := by
+  rw [alien_meta_write10_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj10]
+  simp only [show Ne j 0 by omega, reduceIte, ite_self]
+
+theorem alien_sparseBuf_exists (n : Nat) (f : Nat -> Int) :
+    Exists (fun xs : List Int => xs.length = n /\ forall k : Nat, k < n -> xs[k]? = some (f k)) :=
+  Exists.intro (List.ofFn (fun i : Fin n => f i.val))
+    (And.intro (by simp) (fun k hk => by simp [hk]))
+
+noncomputable def alienSparseBuf (n : Nat) (f : Nat -> Int) : List Int :=
+  Classical.choose (alien_sparseBuf_exists n f)
+
+theorem alien_sparseBuf_len (n : Nat) (f : Nat -> Int) :
+    aU8VecLenTyped (alienSparseBuf n f) = (n : Int) := by
+  unfold aU8VecLenTyped alienSparseBuf
+  rw [(Classical.choose_spec (alien_sparseBuf_exists n f)).1]; rfl
+
+theorem alien_sparseBuf_ref (n : Nat) (f : Nat -> Int) (j : Int)
+    (hj0 : 0 <= j) (hj1 : j < (n : Int)) (hf0 : 0 <= f j.toNat) (hf1 : f j.toNat <= 255) :
+    aU8VecRefTyped (alienSparseBuf n f) j = f j.toNat := by
+  unfold aU8VecRefTyped alienSparseBuf
+  have hspec := Classical.choose_spec (alien_sparseBuf_exists n f)
+  have hlt : j.toNat < n := by omega
+  simp only [show Not (j < 0) by omega, reduceIte, hspec.2 j.toNat hlt, Option.getD_some]
+  exact alien_u8Wrap_of_range hf0 hf1
+
+theorem alien_sparseBuf_get (n : Nat) (f : Nat -> Int) (j : Int)
+    (hj0 : 0 <= j) (hj1 : j < (n : Int)) (hf0 : 0 <= f j.toNat) (hf1 : f j.toNat <= 255) :
+    alienGetU8 (alienSparseBuf n f) j = f j.toNat := by
+  rw [alien_get_u8_in_bounds _ j hj0 (by rw [alien_sparseBuf_len]; exact hj1)]
+  exact alien_sparseBuf_ref n f j hj0 hj1 hf0 hf1
+
+theorem alien_dirtyMeta_exists (n : Nat) : Exists (fun xs : List Int => xs.length = n) :=
+  Exists.intro (List.replicate n 99) (by simp)
+
+noncomputable def alienDirtyMeta (n : Nat) : List Int :=
+  Classical.choose (alien_dirtyMeta_exists n)
+
+theorem alien_dirtyMeta_len (n : Nat) : aI64VecLenTyped (alienDirtyMeta n) = (n : Int) := by
+  unfold aI64VecLenTyped alienDirtyMeta
+  rw [Classical.choose_spec (alien_dirtyMeta_exists n)]; rfl
+
 end AlienTypedPrelude

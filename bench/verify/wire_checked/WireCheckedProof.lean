@@ -16,26 +16,18 @@ set_option linter.unusedSectionVars false
 set_option linter.unusedSimpArgs false
 set_option linter.unusedVariables false
 
-private theorem dneg {c : Prop} [Decidable c] {a : Sort u} {t : c -> a} {e : Not c -> a} (h : Not c) :
-    dite c t e = e h := by simp only [h, reduceDIte]
-
-private theorem dpos {c : Prop} [Decidable c] {a : Sort u} {t : c -> a} {e : Not c -> a} (h : c) :
-    dite c t e = t h := by simp only [h, reduceDIte]
-
 /-! ## Shared Byte-Buffer & Base-128 Helpers -/
 
 private theorem u8Ref_nonneg (xs : List Int) (i : Int) : 0 <= aU8VecRefTyped xs i :=
   (alien_u8Ref_bounds xs i).1
 
 private theorem wasm_put_eq (xs : List Int) (wp b : Int) (h0 : 0 <= wp) (h1 : wp < aU8VecLenTyped xs) (hb0 : 0 <= b)
-    (hb1 : b <= 255) : wasm_checked_put_u8_typed xs wp b = aU8VecSetTyped xs wp b := by
-  unfold wasm_checked_put_u8_typed
-  rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+    (hb1 : b <= 255) : wasm_checked_put_u8_typed xs wp b = aU8VecSetTyped xs wp b :=
+  alien_put_u8_eq xs wp b h0 h1 hb0 hb1
 
 private theorem wasm_get_eq (xs : List Int) (i : Int) (h0 : 0 <= i) (h1 : i < aU8VecLenTyped xs) :
-    wasm_checked_get_u8_typed xs i = aU8VecRefTyped xs i := by
-  unfold wasm_checked_get_u8_typed
-  rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+    wasm_checked_get_u8_typed xs i = aU8VecRefTyped xs i :=
+  alien_get_u8_in_bounds xs i h0 h1
 
 private theorem hpack_put_eq (xs : List Int) (wp b : Int) (h0 : 0 <= wp)
     (h1 : wp < aU8VecLenTyped xs) (hb0 : 0 <= b) (hb1 : b <= 255) :
@@ -154,7 +146,7 @@ private theorem write_read_u32_leb_aux (k : Nat) : forall (out : List Int) (wp e
         rw [wasm_checked_write_leb_digits_typed]
         simp only [show ((0 + 1 : Nat) : Int) = 1 by rfl, show Not ((1 : Int) <= 0) by omega, hlo, reduceDIte,
           show (1 : Int) - 1 = 0 by rfl]
-        rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+        rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
         rw [wasm_checked_write_leb_digits_typed]; simp
       rw [hwrite, wasm_checked_read_u32_leb_loop_typed]
       simp only [u8_oob3_false (aU8VecSetTyped out wp v) wp endv hwp0 (by omega) (by rw [alien_u8Len_set]; exact hend),
@@ -202,7 +194,7 @@ theorem wasm_leb_u32_roundtrip (out : List Int) (wp endv v : Int)
       Int) (by omega) := by
     unfold wasm_checked_write_u32_leb_typed
     simp only [sz, reduceDIte, show (sz.toNat : Int) = sz by omega]
-    rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+    rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   have hp := write_leb_digits_props sz.toNat out wp v; rw [hwrite]
   refine (.intro hp.1 (.intro (fun j hj ho => hp.2 j hj (by omega)) ?_)); unfold wasm_checked_read_u32_leb_typed
   simp only [u8_oob4_false _ wp endv hwp0 (by omega) (by rw [hp.1]; exact hend), Bool.false_eq_true, reduceDIte]
@@ -341,7 +333,7 @@ theorem wasm_leb_s32_roundtrip (out : List Int) (wp endv v : Int) :
           rw [wasm_checked_write_leb_digits_typed]
           simp only [show ((0 + 1 : Nat) : Int) = 1 by rfl, show Not ((1 : Int) <= 0) by omega, hlo, reduceDIte,
             show (1 : Int) - 1 = 0 by rfl]
-          rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+          rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
           rw [wasm_checked_write_leb_digits_typed]; simp
         rw [hwrite, wasm_checked_read_s32_leb_loop_typed]
         simp only [u8_oob3_false (aU8VecSetTyped out wp u) wp endv hwp0 (by omega)
@@ -355,7 +347,7 @@ theorem wasm_leb_s32_roundtrip (out : List Int) (wp endv v : Int) :
             rcases hsgn with h | h | h; (. omega); . exact Or.inl (by simpa using h)
             . exact Or.inr (by simpa using h)
           simp only [hs4, show Not (u >= 128) by omega, Bool.false_eq_true, reduceDIte, hm]
-          rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+          rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
           rcases hsgn' with hu8 | hu120; . simp only [hu8, show u < 64 by omega, reduceDIte, reduceIte]; rfl
           . simp only [show Not (u < 8) by omega, show Not (u < 64) by omega, reduceDIte, reduceIte]; congr 1; omega
         . simp only [hs4, hu128, reduceDIte]; by_cases hu64 : u < 64; . simp only [hu64, reduceDIte, reduceIte]; rfl
@@ -405,7 +397,7 @@ theorem wasm_leb_s32_roundtrip (out : List Int) (wp endv v : Int) :
           simp only [Int.sub_mul] at hsum |-; rw [hpow2]; omega
   refine (.intro (fun hout => ?_) (fun (.intro hv0 hv1) => ?_))
   . unfold wasm_checked_leb_s32_size_typed
-    rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+    rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   . have hsz : 1 <= wasm_checked_leb_s32_size_typed v /\ wasm_checked_leb_s32_size_typed v <= 5 /\
         ((-64 <= v /\ v <= 63) -> wasm_checked_leb_s32_size_typed v = 1) /\
         ((Not (-64 <= v /\ v <= 63) /\ -8192 <= v /\ v <= 8191) -> wasm_checked_leb_s32_size_typed v = 2) /\
@@ -422,7 +414,7 @@ theorem wasm_leb_s32_roundtrip (out : List Int) (wp endv v : Int) :
         wasm_checked_write_leb_digits_typed out wp u0 (sz.toNat : Int) (by omega) := by
       unfold wasm_checked_write_s32_leb_typed
       simp only [sz, u0, reduceDIte, show (sz.toNat : Int) = sz by omega, dite_eq_ite]
-      rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+      rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
     have hp := write_leb_digits_props sz.toNat out wp u0; rw [hwrite]
     refine (.intro hp.1 (.intro (fun j hj ho => hp.2 j hj (by omega)) ?_)); unfold wasm_checked_read_s32_leb_typed
     simp only [u8_oob4_false _ wp endv hwp0 (by omega) (by rw [hp.1]; exact hend), Bool.false_eq_true, reduceDIte]
@@ -966,11 +958,11 @@ theorem wasm_section_order_monotone (buf : List Int) (pos endv prev : Int) (mvp 
         simp only [show Not (pos >= endv) by omega, show Not (endv - pos <= 0) by omega, hnb1, hrk0, hnp,
           show Not ((0 : Int) < 0) by omega, show Not ((0 : Int) > 0) by omega, decide_false, Bool.false_and,
           Bool.false_eq_true, reduceDIte]
-        rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+        rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
       . have hnp : wasm_checked_wasm_sec_next_pos_typed buf (aU8VecRefTyped buf pos) (pos + 1) endv = q + sz := by
           unfold wasm_checked_wasm_sec_next_pos_typed; rw [hleb, hid]; dsimp only; simp only [Int.add_zero]
           simp only [Bool.false_eq_true, hcn, Bool.not_true, reduceDIte]
-          rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+          rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
         rw [hopen, wasm_checked_wasm_validate_secs_loop_typed]
         have hb2 : ((decide (q + sz <= pos)) || (decide (q + sz > endv))) = false := by
           simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
@@ -1013,7 +1005,7 @@ private theorem copy_u8_span_props (k : Nat) :
     intro out src wp sp hwp0 hwp1 hsp0 hsp1; dsimp only; rw [wasm_checked_copy_u8_span_typed]
     simp only [show Not (((k + 1 : Nat) : Int) <= 0) by omega, reduceDIte,
       show ((k + 1 : Nat) : Int) - 1 = (k : Int) by omega]
-    rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+    rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
     have hb := alien_u8Ref_bounds src sp; rw [wasm_put_eq out wp (aU8VecRefTyped src sp) hwp0 (by omega) hb.1 hb.2]
     have h := ih (aU8VecSetTyped out wp (aU8VecRefTyped src sp)) src (wp + 1) (sp + 1)
       (by omega) (by rw [alien_u8Len_set]; omega) (by omega) (by omega)
@@ -1046,7 +1038,7 @@ private theorem read_u32_leb_loop_shift_congr (k : Nat) :
         . simp only [show Not (p1 + 1 < 0) by omega, reduceIte, show p2 + (p1 + 1 - p1) = p2 + 1 by omega]
     . have h1 : (((decide (p1 < 0)) || (decide (p1 >= e1))) || (decide (p1 >= aU8VecLenTyped b1))) = true := by
         simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
-      simp only [h1, reduceDIte]; rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true,
+      simp only [h1, reduceDIte]; rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true,
                                                  decide_eq_true_eq]; omega)]; simp
   | succ k ih =>
     intro b1 b2 p1 e1 p2 e2 step mult acc hs hk hp1 hpe1 he1 hp2 hpe2 he2 hspan hagg
@@ -1069,7 +1061,7 @@ private theorem read_u32_leb_loop_shift_congr (k : Nat) :
           rw [hres] at hr; dsimp only at hr; rw [hr]; by_cases hq : q1 < 0 <;> simp only [hq, reduceIte]; congr 1; omega
     . have h1 : (((decide (p1 < 0)) || (decide (p1 >= e1))) || (decide (p1 >= aU8VecLenTyped b1))) = true := by
         simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
-      simp only [h1, reduceDIte]; rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true,
+      simp only [h1, reduceDIte]; rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true,
                                                  decide_eq_true_eq]; omega)]; simp
 
 private theorem custom_name_valid_shift_congr (b1 b2 : List Int) (p1 p2 plen : Int) (hp1 : 0 <= p1) (he1 : p1 + plen <=
@@ -1405,7 +1397,7 @@ private theorem emit_secs_loop_valid (k : Nat) :
             wasm_checked_emit_secs_loop_typed out1 (wp + wsz) payloads plan (idx + 1) n_secs mvp (by omega) := by
           rw [wasm_checked_emit_secs_loop_typed]
           simp only [show Not (idx >= n_secs) by omega, hplan, Bool.false_eq_true, reduceDIte, id, sp, plen, out1, wsz]
-          rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+          rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
         rw [hemit]
         have hw_id : aU8VecRefTyped (wasm_checked_emit_secs_loop_typed out1 (wp + wsz) payloads plan (idx + 1) n_secs
             mvp (by omega)) wp = id := by
@@ -1449,7 +1441,7 @@ private theorem emit_secs_loop_valid (k : Nat) :
           have hnp : wasm_checked_wasm_sec_next_pos_typed (wasm_checked_emit_secs_loop_typed out1 (wp + wsz) payloads
               plan (idx + 1) n_secs mvp (by omega)) id (wp + 1) total = wp + wsz := by
             unfold wasm_checked_wasm_sec_next_pos_typed; rw [hw_leb]; dsimp only; simp only [Int.add_zero]
-            rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+            rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
             have hcn_eq : (if _h : id = 0 then !wasm_checked_wasm_custom_name_valid_p_typed
                 (wasm_checked_emit_secs_loop_typed out1 (wp + wsz) payloads plan (idx + 1) n_secs mvp (by omega))
                 (wp + 1 + wasm_checked_leb_u32_size_typed plen) (wp + 1 + wasm_checked_leb_u32_size_typed plen +
@@ -1588,7 +1580,7 @@ theorem wasm_emit_module_valid (payloads plan : List Int) (n_secs : Int) (mvp : 
                   (decide (n_secs * 3 = aI32VecLenTyped plan))) = true := by
         simp only [Bool.and_eq_true, decide_eq_true_eq]; exact (.intro (.intro hplan.1 hplan.2.1) hplan.2.2.1)
       simp only [hc1, Bool.not_true, Bool.false_eq_true, reduceDIte, total, init]
-      rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+      rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
     have hloop := emit_secs_loop_valid n_secs.toNat init payloads plan 8 0 n_secs 0 total mvp (.intro (by omega) hnn)
       (by omega) (by omega) (by omega) hge.2.1 (by rw [hhdr.1, hinit_len]) rfl rfl
     dsimp only at hloop; rw [hemit_eq]
@@ -1608,7 +1600,7 @@ theorem wasm_emit_module_valid (payloads plan : List Int) (n_secs : Int) (mvp : 
         0 n_secs mvp (.intro (by omega) hnn)) mvp = true := by
       unfold wasm_checked_wasm_module_envelope_valid_p_typed wasm_checked_wasm_validate_sections_typed; dsimp only
       simp only [hloop.1, hhdr_wire, show total >= 8 by omega, Bool.false_eq_true, reduceDIte, decide_eq_true_eq]
-      rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+      rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
       exact hloop.2.2.2 (total - 8) (by omega)
     have hchk : wasm_checked_wasm_emit_module_checked_typed payloads plan n_secs mvp =
         ResultResult.result_ok (wasm_checked_emit_secs_loop_typed init 8 payloads plan 0 n_secs mvp (.intro (by omega)
@@ -1626,7 +1618,7 @@ theorem wasm_emit_module_valid (payloads plan : List Int) (n_secs : Int) (mvp : 
           simp only [Bool.and_eq_true, decide_eq_true_eq] at hc1; exact (.intro hc1.1.1 (.intro hc1.1.2 hc1.2))
         simp only [hp.1, hp.2.1, hp.2.2, reduceDIte, decide_eq_false_iff_not] at hinv
         have hlt8 : wasm_checked_sec_plan_size_loop_typed payloads plan 0 n_secs 0 8 mvp (by omega) < 8 := by omega
-        rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]; rfl
+        rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]; rfl
       . simp only [hc1, Bool.not_false, reduceDIte]; rfl
     refine (.intro hnil ?_); unfold wasm_checked_wasm_emit_module_checked_typed; rw [hnil]
     simp only [show aU8VecLenTyped [] < 8 by decide, reduceDIte]; exact (.intro _ rfl)
@@ -1703,7 +1695,7 @@ private theorem hpack_read_cont_eq_wasm (k : Nat) : forall (buf : List Int) (pos
         . simp only [h128, h15, reduceDIte] at hw; cases hw
           simp only [Bool.false_eq_true,
               show Not (acc + aU8VecRefTyped buf pos * 268435456 >
-                  4294967295) by omega, reduceDIte]; rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true,
+                  4294967295) by omega, reduceDIte]; rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true,
                                                                     decide_eq_true_eq]; omega)]
   | succ k ih =>
     intro buf pos endv step mult acc val nxt h4 hst0 _ hval hnxt hw
@@ -1737,7 +1729,7 @@ theorem hpack_int_roundtrip (out : List Int) (wp endv prefix_bits n v : Int)
   have hpb : 0 <= pb /\ pb <= 255 := by dsimp only [pb]; split <;> omega
   unfold hpack_checked_hpack_write_int_typed; dsimp only
   simp only [Bool.false_eq_true, reduceDIte, dite_eq_ite, hpb_eq]
-  rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   by_cases hlt : v < hpack_checked_hpack_prefix_mask_typed n
   . have hsz1 : hpack_checked_hpack_int_size_typed n v = 1 := hsz.2.2.1 hlt
     have hhi := hpack_hi_byte_ok n pb v hn1 hn8 hpb.1 hpb.2 hv0 (by omega); simp only [hlt, reduceIte]
@@ -1824,7 +1816,7 @@ theorem hpack_int_overflow_rejected (buf : List Int) (pos endv n : Int) (hn1 : 1
     aU8VecRefTyped buf (pos + 5) * 268435456 > 4294967295) : hpack_checked_hpack_read_int_typed buf pos endv n =
     hpack_checked_hpackintres 0 (-2) := by
   have hm := (hpack_mask_spec n).1 (.intro hn1 hn8); unfold hpack_checked_hpack_read_int_typed; dsimp only
-  rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   rw [hpack_get_eq buf pos hpos0 (by omega), hp]; simp only [Int.lt_irrefl, reduceDIte]
   rw [hpack_read_cont_step buf (pos + 1) endv 0 1 _ (by omega) (by omega) hend (by omega) (by omega) hb1]
   simp only [show pos + 1 + 1 = pos + 2 by omega, show (0 : Int) + 1 = 1 by rfl, show (1 : Int) * 128 = 128 by rfl]
@@ -1938,14 +1930,14 @@ theorem hpack_int_decode_sound (buf : List Int) (pos endv n val nxt : Int) (heq 
 private theorem read_be16_eq (buf : List Int) (pos : Int) (hp0 : 0 <= pos) (h2 : pos + 2 <= aU8VecLenTyped buf) :
     hpack_checked_read_be16_typed buf pos = aU8VecRefTyped buf pos * 256 + aU8VecRefTyped buf (pos + 1) := by
   unfold hpack_checked_read_be16_typed
-  rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   rw [hpack_get_eq buf pos (by omega) (by omega), hpack_get_eq buf (pos + 1) (by omega) (by omega)]
 
 private theorem read_be32_eq (buf : List Int) (pos : Int) (hp0 : 0 <= pos) (h4 : pos + 4 <= aU8VecLenTyped buf) :
     hpack_checked_read_be32_typed buf pos = aU8VecRefTyped buf pos * 16777216 + aU8VecRefTyped buf (pos + 1) * 65536 +
     aU8VecRefTyped buf (pos + 2) * 256 + aU8VecRefTyped buf (pos + 3) := by
   unfold hpack_checked_read_be32_typed; dsimp only
-  rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   rw [hpack_get_eq buf pos (by omega) (by omega), hpack_get_eq buf (pos + 1) (by omega) (by omega),
       hpack_get_eq buf (pos + 2) (by omega) (by omega), hpack_get_eq buf (pos + 3) (by omega) (by omega)]
 
@@ -1953,7 +1945,7 @@ private theorem read_be31_eq (buf : List Int) (pos : Int) (hp0 : 0 <= pos) (h4 :
     hpack_checked_read_be31_typed buf pos = (aU8VecRefTyped buf pos % 128) * 16777216 + aU8VecRefTyped buf (pos + 1) *
     65536 + aU8VecRefTyped buf (pos + 2) * 256 + aU8VecRefTyped buf (pos + 3) := by
   unfold hpack_checked_read_be31_typed; dsimp only
-  rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   rw [hpack_get_eq buf pos (by omega) (by omega), hpack_get_eq buf (pos + 1) (by omega) (by omega),
       hpack_get_eq buf (pos + 2) (by omega) (by omega), hpack_get_eq buf (pos + 3) (by omega) (by omega),
       alien_fmod_pos_eq _ 128 (by omega)]
@@ -1977,13 +1969,13 @@ theorem h2_frame_hdr_roundtrip (out : List Int) (wp endv plen ftype flags stream
       ResultResult.result_ok (hpack_checked_h2_write_frame_hdr_typed (aU8VecMakeTyped 9 0) 0 plen ftype flags stream_id
           mfs) := by
     unfold hpack_checked_h2_emit_frame_hdr_checked_typed
-    rw [dneg (by simp only [hm, Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq]; omega)]
+    rw [alien_dneg (by simp only [hm, Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq]; omega)]
   rw [hemit]; unfold hpack_checked_h2_write_frame_hdr_typed hpack_checked_h2_read_frame_hdr_typed
-  rw [dneg (by simp only [hm, Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dneg (by simp only [hm, Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq]; omega)]
   simp (disch := (try simp only [alien_u8Len_set]); omega) only [alien_fdiv_pos_eq, alien_fmod_pos_eq, hpack_put_eq,
     alien_u8Len_set]
   simp +contextual (disch := (try simp only [alien_u8Len_set]); omega) only [alien_u8Ref_set_same, alien_u8Ref_set_ne,
-    hpack_get_eq, hm, Bool.not_true, Bool.false_eq_true, reduceDIte, dneg, Bool.or_eq_true, decide_eq_true_eq,
+    hpack_get_eq, hm, Bool.not_true, Bool.false_eq_true, reduceDIte, alien_dneg, Bool.or_eq_true, decide_eq_true_eq,
     true_and, and_true, alien_fmod_pos_eq, implies_true]
   exact .intro (by omega) (by congr 1 <;> omega)
 
@@ -2013,26 +2005,27 @@ theorem h2_frame_hdr_rejects_invalid (buf : List Int) (pos endv mfs : Int) :
     (fun out wp plen ftype flags stream_id hsid => .intro ?_ ?_))))
   . unfold hpack_checked_h2_read_frame_hdr_typed
     simp (disch := omega) only [hpack_checked_h2_valid_max_frame_size_p_typed, Bool.or_eq_true, Bool.and_eq_true,
-      Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, dpos, dneg]
+      Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, alien_dpos, alien_dneg]
   . unfold hpack_checked_h2_read_frame_hdr_typed
     simp (disch := omega) only [hpack_checked_h2_valid_max_frame_size_p_typed, Bool.or_eq_true, Bool.and_eq_true,
-      Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, dpos, dneg]
+      Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, alien_dpos, alien_dneg]
   . unfold hpack_checked_h2_read_frame_hdr_typed
     simp (disch := omega) only [hpack_checked_h2_valid_max_frame_size_p_typed, Bool.or_eq_true, Bool.and_eq_true,
-      Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, dpos, dneg, hpack_get_eq]
+      Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not,
+      alien_dpos, alien_dneg, hpack_get_eq]
     exact .intro _ (.intro _ (.intro _ rfl))
   . unfold hpack_checked_h2_read_frame_hdr_typed at heq
     simp (disch := omega) only [hpack_checked_h2_valid_max_frame_size_p_typed, Bool.or_eq_true, Bool.and_eq_true,
-      Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, dpos, dneg, hpack_get_eq,
-      alien_fmod_pos_eq] at heq
+      Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not,
+      alien_dpos, alien_dneg, hpack_get_eq, alien_fmod_pos_eq] at heq
     have := alien_u8Ref_bounds buf (pos + 5); have := alien_u8Ref_bounds buf (pos + 6)
     have := alien_u8Ref_bounds buf (pos + 7); have := alien_u8Ref_bounds buf (pos + 8)
     split at heq <;> (cases heq; omega)
   . unfold hpack_checked_h2_write_frame_hdr_typed
-    exact dpos (by simp only [hpack_checked_h2_valid_max_frame_size_p_typed, Bool.or_eq_true, Bool.and_eq_true,
+    exact alien_dpos (by simp only [hpack_checked_h2_valid_max_frame_size_p_typed, Bool.or_eq_true, Bool.and_eq_true,
       Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not]; omega)
   . unfold hpack_checked_h2_emit_frame_hdr_checked_typed
-    exact .intro _ (dpos (by simp only [hpack_checked_h2_valid_max_frame_size_p_typed, Bool.or_eq_true,
+    exact .intro _ (alien_dpos (by simp only [hpack_checked_h2_valid_max_frame_size_p_typed, Bool.or_eq_true,
       Bool.and_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not]; omega))
 
 theorem h2_pad_bounds_safe (buf : List Int) (pos plen flags hdr_extra : Int) : (forall start slen,
@@ -2049,21 +2042,21 @@ theorem h2_pad_bounds_safe (buf : List Int) (pos plen flags hdr_extra : Int) : (
     0 6) := by
   refine .intro (fun start slen hok => ?_) (.intro (fun h => ?_) (fun h => ?_))
   . unfold hpack_checked_h2_unpad_span_typed at hok
-    simp (disch := omega) only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, dpos,
-      dneg, hpack_get_eq, alien_fmod_pos_eq, alien_fdiv_pos_eq] at hok
+    simp (disch := omega) only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not,
+      alien_dpos, alien_dneg, hpack_get_eq, alien_fmod_pos_eq, alien_fdiv_pos_eq] at hok
     rcases Int.emod_two_eq (flags / 8) with hp | hp <;> simp (disch := omega) only [hp, reduceIte, reduceDIte,
-      dpos, dneg, not_true_eq_false, not_false_eq_true, Int.add_zero, Int.zero_add] at hok
+      alien_dpos, alien_dneg, not_true_eq_false, not_false_eq_true, Int.add_zero, Int.zero_add] at hok
     all_goals (repeat' split at hok) <;> injection hok <;> (try simp (disch := omega) only [hpack_get_eq] at *) <;>
       (have := alien_u8Ref_bounds buf pos; omega)
   . unfold hpack_checked_h2_unpad_span_typed
-    simp (disch := omega) only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, dpos,
-      dneg, hpack_get_eq, alien_fmod_pos_eq, alien_fdiv_pos_eq, h, reduceIte, reduceDIte, not_true_eq_false,
-      not_false_eq_true, Int.add_zero, Int.zero_add]
+    simp (disch := omega) only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not,
+      alien_dpos, alien_dneg, hpack_get_eq, alien_fmod_pos_eq, alien_fdiv_pos_eq, h, reduceIte, reduceDIte,
+      not_true_eq_false, not_false_eq_true, Int.add_zero, Int.zero_add]
   . unfold hpack_checked_h2_unpad_span_typed
     rcases Int.emod_two_eq (flags / 8) with hp | hp <;>
       simp (disch := omega) only [hp, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not,
-        dpos, dneg, hpack_get_eq, alien_fmod_pos_eq, alien_fdiv_pos_eq, reduceIte, reduceDIte, not_true_eq_false,
-        not_false_eq_true, Int.add_zero, Int.zero_add] at h |-
+        alien_dpos, alien_dneg, hpack_get_eq, alien_fmod_pos_eq, alien_fdiv_pos_eq, reduceIte, reduceDIte,
+        not_true_eq_false, not_false_eq_true, Int.add_zero, Int.zero_add] at h |-
 
 theorem h2_settings_valid_sound (buf : List Int) (pos plen : Int) :
     (forall id v,
