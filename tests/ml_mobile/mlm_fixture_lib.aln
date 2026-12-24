@@ -824,9 +824,8 @@
                               " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
                               " --export=hx_stack_low"
                               " --export=hx_guarded --export=hx_guarded_lead --export=hx_guarded_free"
-                              " --export=fh_prefix_info_size --export=fh_diag_size"
                               " --export=hx_buf_alloc --export=hx_buf_free"
-                              " --export=fh_alloc_untyped --export=hx_read_file --export=fh_plan_call"
+                              " --export=hx_read_file --export=fh_wasm_arena --export=ampk_validate_plan_full"
                               " --export=ampk_validate_prefix --export=ampk_validate_tensors"))))
                   (c (if (fx= (at ca 0) 0)
                        (sh/exec-cmd (cons ld (append lexp (cons "-o" (cons wasm (car objs))))) "")

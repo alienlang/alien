@@ -1306,7 +1306,7 @@
                        (pref-exp (s/split-ws (bytes-concat
                          (list "hx_puts hx_wasm_buffer hx_wasm_capacity hx_wasm_arg_buffer hx_scratch_base"
                                " hx_scratch_cap hx_stack_low dt_target_kind"
-                               " dt_ptr_size dt_scalar_tier dt_detect_feats dt_select_detected dt_select_forced"
+                               " dt_scalar_tier dt_detect_feats dt_select_detected dt_select_forced"
                                " ampk_find_tier dt_tier_supported dt_sym_count dt_sym_name dt_sym_addr dt_quant"
                                " dt_dot1 dt_dot_l3 dt_dot_l1 dt_dot_mt dt_dot_q8_4r dt_dot_q8_l2_rg"
                                " dt_dot_qk_mt dt_dot_qk_4r hx_buf_alloc hx_buf_free")))))))
