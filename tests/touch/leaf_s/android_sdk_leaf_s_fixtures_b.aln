@@ -158,9 +158,40 @@
       "    assert(am_sdk_s_scalar_plan(11, INT64_MAX, 0, 0) == 258);\n"
       "  }\n"))
 
+  ;; Check the exact frame scratch ABI, unchanged rejection, and all dirty masks under sanitizers.
+  (def- c11-anim-frame () -> str
+    (cat
+      "  {\n"
+      "    int64_t f[13] = {0}, save[13];\n"
+      "    assert(am_sdk_s_anim_frame(NULL, 13, 0, 0, 0) == -1);\n"
+      "    for (int n = -1; n <= 36; ++n) {\n"
+      "      if (n != 13) assert(am_sdk_s_pool_typo_op(f, n, 18, 0, 0, 0) == -1);\n"
+      "    }\n"
+      "    assert(am_sdk_s_anim_frame(f, 13, INT64_MIN, 0, 0) == -1);\n"
+      "    assert(am_sdk_s_anim_frame(f, 13, 0, UINT32_MAX, 0) == -1);\n"
+      "    assert(am_sdk_s_anim_frame(f, 13, 0, 0, -1) == -1);\n"
+      "    assert(am_sdk_s_anim_frame(f, 13, 0, 0, 262144) == -1);\n"
+      "    for (int i = 0; i < 13; ++i) {\n"
+      "      f[i] = i % 2 ? INT64_MIN : INT64_MAX;\n"
+      "      memcpy(save, f, sizeof f);\n"
+      "      assert(am_sdk_s_pool_typo_op(f, 13, 18, 1, 0, 0) == -1);\n"
+      "      assert(!memcmp(f, save, sizeof f));\n"
+      "      f[i] = fbits(i - 5.0f);\n"
+      "    }\n"
+      "    memcpy(save, f, sizeof f);\n"
+      "    for (int d = 0; d < 262144; ++d) {\n"
+      "      memcpy(f, save, sizeof f);\n"
+      "      int64_t want = ref_xform_apply(-3, -2, -1, 0, 3, 4, 5, 6, 7, d);\n"
+      "      assert(am_sdk_s_pool_typo_op(f, 13, 18, 1, fbits(0.5f), d) == (4194304 | want));\n"
+      "      assert(!memcmp(f, save, 8 * sizeof *f) && f[12] == save[12]);\n"
+      "      for (int i = 0; i < 4; ++i) assert(f[i + 8] == fbits(i - 3.0f));\n"
+      "    }\n"
+      "  }\n"))
+
   ;; Compare tagged plans to the old raw writes with independent Java rounding, including invalid IDs and buffers.
   (def c11-style () -> str
     (cat
+      (c11-anim-frame)
       (c11-pool-reset)
       (c11-chrome-walk)
       (c11-bind-plan)
@@ -371,6 +402,7 @@
       "      f.setAccessible(true);\n"
       "      return tv.getText() + \"|\" + tv.getAlpha() + \"|\" + tv.getMaxLines() + \"|\" + tv.getMaxHeight()\n"
       "          + \"|\" + tv.getTextColors() + \"|\" + tv.getGravity() + \"|\" + tv.getTypeface()\n"
+      "          + \"|\" + tv.getTextSize() + \"|\" + tv.isPressed()\n"
       "          + \"|\" + tv.getPaint().isFakeBoldText() + \"|\" + java.util.Arrays.toString((long[]) f.get(tv));\n"
       "    } catch (ReflectiveOperationException e) {\n"
       "      throw new AssertionError(e);\n"
@@ -387,6 +419,8 @@
       "    AndroidViewTypes.ViewPool pool = new AndroidViewTypes.ViewPool();\n"
       "    AndroidViewTypes.NodeRecord rec = new AndroidViewTypes.NodeRecord(tv, kind);\n"
       "    tv.setText(\"reset\");\n"
+      "    tv.setPressed(true);\n"
+      "    AndroidViewTypes.applyTypo(tv, 11, 288, 1f);\n"
       "    tv.setMaxHeight(73);\n"
       "    AndroidViewTypes.applyTypo(tv, 12, 42, 1f);\n"
       "    AndroidViewTypes.applyTypo(tv, 13, face == android.graphics.Typeface.DEFAULT_BOLD ? 0 : 1, 1f);\n"
@@ -402,7 +436,8 @@
       "      if (!\"Invalid SDK typography reset\".equals(e.getMessage())) throw e;\n"
       "      return snap(tv).equals(before) ? 98 : 115;\n"
       "    }\n"
-      "    if (tv.length() != 0 || tv.getAlpha() != 1f || tv.getPaint().isFakeBoldText()) return 100;\n"
+      "    if (tv.length() != 0 || tv.getAlpha() != 1f || tv.getPaint().isFakeBoldText()\n"
+      "        || tv.isPressed()) return 100;\n"
       "    if (tv.getTypeface() != (face == null ? android.graphics.Typeface.DEFAULT : face)) return 101;\n"
       "    if (lines < 0 ? tv.getMaxHeight() != Integer.MAX_VALUE : tv.getMaxLines() != lines) return 102;\n"
       "    if (tv.getGravity() != gravity) return 103;\n"
@@ -433,6 +468,20 @@
       "      android.widget.TextView.themeFace = android.graphics.Typeface.DEFAULT;\n"
       "      android.widget.TextView.themeLines = Integer.MAX_VALUE;\n"
       "    }\n"
+      "    AndroidViewTypes.PooledButton button = new AndroidViewTypes.PooledButton(ctx);\n"
+      "    AndroidViewTypes.NodeRecord r = new AndroidViewTypes.NodeRecord(button, AmProtocol.VIEW_BUTTON);\n"
+      "    android.animation.StateListAnimator press = new android.animation.StateListAnimator();\n"
+      "    button.setStateListAnimator(press);\n"
+      "    button.setTranslationZ(19f);\n"
+      "    AndroidViewTypes.resetPooledView(r, null);\n"
+      "    if (button.getStateListAnimator() != press || button.getTranslationZ() != button.defaultTranslationZ)\n"
+      "      return 126;\n"
+      "    r.setFlag(TextMeasureCache.NF_HAS_APP_Z, true);\n"
+      "    r.state[TextMeasureCache.NS_APP_Z] = -3;\n"
+      "    button.setElevation(7f);\n"
+      "    AndroidViewChromeStyle.restoreAppChromeProps(r, 8);\n"
+      "    if (button.getElevation() != button.defaultElevation || button.getZ() != -3f\n"
+      "        || (r.dirtyFlags & AndroidViewTypes.DIRTY_Z) == 0) return 127;\n"
       "    if (TextMeasureCache.poolTypoOp(null, 17, 1, 1, 1) != -1) return 108;\n"
       "    if (TextMeasureCache.poolTypoOp(new long[9], 17, 1, 1, 1) != 0) return 109;\n"
       "    if (TextMeasureCache.poolTypoOp(new long[10], 17, 2, 1, 1) != 0) return 110;\n"
@@ -474,6 +523,258 @@
       "    return 0;\n"
       "  }\n"))
 
+  ;; Differential check against the original Java float evaluation order, including non-finite inputs.
+  (def- jvm-frame-parity () -> str
+    (cat
+      "  private static void frameParity() {\n"
+      "    java.util.Random random = new java.util.Random(14016);\n"
+      "    long[] frame = new long[13];\n"
+      "    int[] curves = {0, 1, 2, 3, 10, -1, Integer.MIN_VALUE};\n"
+      "    float[] v = new float[9];\n"
+      "    for (int i = 0; i < 32768; i++) {\n"
+      "      int curve = curves[i % curves.length];\n"
+      "      float u = i % 4 == 0 ? pickF(random) : random.nextFloat();\n"
+      "      float e = TextMeasureCache.animEaseF32(curve, u);\n"
+      "      int dirty = random.nextInt(1 << 18);\n"
+      "      for (int j = 0; j < 4; j++) {\n"
+      "        float start = pickF(random), end = pickF(random);\n"
+      "        frame[j] = Float.floatToRawIntBits(start);\n"
+      "        frame[j + 4] = Float.floatToRawIntBits(end);\n"
+      "        v[j] = start + (end - start) * e;\n"
+      "      }\n"
+      "      for (int j = 4; j < 9; j++) {\n"
+      "        v[j] = random.nextBoolean() ? pickF(random) : v[Math.min(j - 4, 3)];\n"
+      "        frame[j + 4] = Float.floatToRawIntBits(v[j]);\n"
+      "      }\n"
+      "      int got = TextMeasureCache.poolTypoOp(frame, 18, curve, Float.floatToRawIntBits(u), dirty);\n"
+      "      chk(got == (0x400000 | refApply(v, dirty)), \"frame mask \" + i);\n"
+      "      for (int j = 0; j < 4; j++) {\n"
+      "        chk(Float.compare(v[j], Float.intBitsToFloat((int) frame[j + 8])) == 0, \"frame value \" + i);\n"
+      "      }\n"
+      "    }\n"
+      "    AndroidViewTypes.NodeRecord r = restRecord(new Context());\n"
+      "    for (int i = 0; i < 32768; i++) {\n"
+      "      r.view.setTranslationX(pickF(random));\n"
+      "      r.view.setTranslationY(pickF(random));\n"
+      "      r.view.setRotation(pickF(random));\n"
+      "      r.view.setScaleX(pickF(random));\n"
+      "      r.view.setScaleY(pickF(random));\n"
+      "      r.dirtyFlags = random.nextInt(1 << 18);\n"
+      "      tick(r.transformAnimator, i % 2 == 0 ? pickF(random) : random.nextFloat());\n"
+      "    }\n"
+      "    System.out.println(\"[OK] SDK animated compositor: 32768 Java interpolation and setter plans\");\n"
+      "  }\n"))
+
+  ;; Drive the real animator callbacks retained by the stub, including stale, cancelled and rejected frames.
+  (def- jvm-frame-probe () -> str
+    (cat
+      "  private static void tick(android.animation.ValueAnimator a, float u) {\n"
+      "    try {\n"
+      "      java.lang.reflect.Field f = a.getClass().getDeclaredField(\"cur\");\n"
+      "      f.setAccessible(true);\n"
+      "      f.setFloat(a, u);\n"
+      "    } catch (ReflectiveOperationException e) {\n"
+      "      throw new AssertionError(e);\n"
+      "    }\n"
+      "    for (Object l : (java.util.List<?>) field(a, \"ul\")) {\n"
+      "      ((android.animation.ValueAnimator.AnimatorUpdateListener) l).onAnimationUpdate(a);\n"
+      "    }\n"
+      "  }\n"
+      "  private static void finishAnim(android.animation.ValueAnimator a) {\n"
+      "    for (Object l : (java.util.List<?>) field(a, \"ll\")) {\n"
+      "      ((android.animation.Animator.AnimatorListener) l).onAnimationEnd(a);\n"
+      "    }\n"
+      "  }\n"
+      "  private static String transformSnap(AndroidViewTypes.NodeRecord r) {\n"
+      "    android.view.View v = r.view;\n"
+      "    return java.util.Arrays.toString(r.state) + r.dirtyFlags + \"/\" + r.transformAnimator\n"
+      "        + \"/\" + v.getTranslationX() + \"/\" + v.getTranslationY() + \"/\" + v.getRotation()\n"
+      "        + \"/\" + v.getScaleX() + \"/\" + v.getScaleY() + \"/\" + v.getPivotX() + \"/\" + v.getPivotY();\n"
+      "  }\n"
+      "  private static int frameProbe(Context ctx) {\n"
+      "    android.view.View v = new android.view.View(ctx);\n"
+      "    AndroidViewTypes.NodeRecord r = new AndroidViewTypes.NodeRecord(v, AmProtocol.VIEW_BOX);\n"
+      "    r.incarnation = 3;\n"
+      "    r.dirtyFlags = 129;\n"
+      "    r.setFlag(TextMeasureCache.NF_HAS_INIT_FRAME, true);\n"
+      "    r.state[18] = 512;\n"
+      "    r.state[19] = 80;\n"
+      "    r.state[20] = -64;\n"
+      "    r.state[21] = 160;\n"
+      "    r.state[22] = 250;\n"
+      "    r.state[23] = 1;\n"
+      "    v.setTranslationX(2f);\n"
+      "    v.setTranslationY(4f);\n"
+      "    v.setRotation(-6f);\n"
+      "    AndroidViewChromeStyle.applyCompositorTransform(r, 2f);\n"
+      "    android.animation.ValueAnimator a = r.transformAnimator;\n"
+      "    if (a == null || !r.hasFlag(TextMeasureCache.NF_HAS_ANIM_TARGET)) return 124;\n"
+      "    AndroidViewChromeStyle.applyCompositorTransform(r, 2f);\n"
+      "    if (r.transformAnimator != a) return 124;\n"
+      "    String before = transformSnap(r);\n"
+      "    long calls = SdkLeafJniProbe.calls();\n"
+      "    try {\n"
+      "      tick(a, 0.25f);\n"
+      "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (!\"Invalid SDK animation frame\".equals(e.getMessage())) throw e;\n"
+      "      if (!before.equals(transformSnap(r))) return 118;\n"
+      "      // Retry after rejection: scratch corrupted by native code must not move the endpoints.\n"
+      "      try {\n"
+      "        tick(a, 1f);\n"
+      "      } catch (UnsatisfiedLinkError again) {\n"
+      "        return 117;\n"
+      "      }\n"
+      "      return v.getTranslationX() == 10f ? 128 : 129;\n"
+      "    }\n"
+      "    if (SdkLeafJniProbe.calls() != calls + 1) return 125;\n"
+      "    if (v.getTranslationX() != 3.25f || v.getTranslationY() != 2.125f || v.getRotation() != -3.5f\n"
+      "        || v.getScaleX() != 1.15625f || v.getScaleY() != 1.15625f || r.dirtyFlags != 253) return 119;\n"
+      "    r.incarnation++;\n"
+      "    before = transformSnap(r);\n"
+      "    tick(a, 1f);\n"
+      "    finishAnim(a);\n"
+      "    if (!before.equals(transformSnap(r))) return 120;\n"
+      "    r.incarnation--;\n"
+      "    tick(a, 1f);\n"
+      "    if (v.getTranslationX() != 10f || v.getTranslationY() != -8f || v.getRotation() != 10f\n"
+      "        || v.getScaleX() != 2f || v.getScaleY() != 2f) return 119;\n"
+      "    finishAnim(a);\n"
+      "    if (r.transformAnimator != null || r.hasFlag(TextMeasureCache.NF_HAS_ANIM_TARGET)) return 121;\n"
+      "    r.state[18] = 256;\n"
+      "    AndroidViewChromeStyle.startFeedbackScale(r, 0.94f, 180);\n"
+      "    android.animation.ValueAnimator feedback = r.transformAnimator;\n"
+      "    before = transformSnap(r);\n"
+      "    tick(a, 0f);\n"
+      "    finishAnim(a);\n"
+      "    if (!before.equals(transformSnap(r))) return 123;\n"
+      "    tick(feedback, 0.98f);\n"
+      "    if (v.getScaleX() != 0.98f || v.getScaleY() != 0.98f) return 122;\n"
+      "    feedback.cancel();\n"
+      "    finishAnim(feedback);\n"
+      "    if (r.transformAnimator != null || (r.dirtyFlags & 32) == 0) return 122;\n"
+      "    AndroidViewChromeStyle.startFeedbackScale(r, 0.94f, 180);\n"
+      "    tick(r.transformAnimator, 1f);\n"
+      "    finishAnim(r.transformAnimator);\n"
+      "    return r.transformAnimator == null && (r.dirtyFlags & 32) == 0 ? restProbe(ctx) : 122;\n"
+      "  }\n"))
+
+  ;; Return-to-identity frame: one dirty property to clear and three clean ones that must never be written.
+  (def- jvm-rest-probe () -> str
+    (cat
+      "  private static AndroidViewTypes.NodeRecord restRecord(Context ctx) {\n"
+      "    android.view.View v = new android.view.View(ctx);\n"
+      "    AndroidViewTypes.NodeRecord r = new AndroidViewTypes.NodeRecord(v, AmProtocol.VIEW_BOX);\n"
+      "    r.dirtyFlags = AndroidViewTypes.DIRTY_TRANSLATE_X;\n"
+      "    r.setFlag(TextMeasureCache.NF_HAS_INIT_FRAME, true);\n"
+      "    r.state[18] = 256;\n"
+      "    r.state[19] = 0;\n"
+      "    r.state[20] = 0;\n"
+      "    r.state[21] = 0;\n"
+      "    r.state[22] = 250;\n"
+      "    r.state[23] = 10;\n"
+      "    v.setTranslationX(4f);\n"
+      "    AndroidViewChromeStyle.applyCompositorTransform(r, 2f);\n"
+      "    return r;\n"
+      "  }\n"
+      "  private static int restProbe(Context ctx) {\n"
+      "    AndroidViewTypes.NodeRecord r = restRecord(ctx);\n"
+      "    String before = transformSnap(r);\n"
+      "    try {\n"
+      "      tick(r.transformAnimator, 1f);\n"
+      "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (!\"Invalid SDK animation frame\".equals(e.getMessage())) throw e;\n"
+      "      return before.equals(transformSnap(r)) ? 130 : 118;\n"
+      "    }\n"
+      "    return r.view.getTranslationX() == 0f && (r.dirtyFlags & AndroidViewTypes.DIRTY_TRANSLATE_X) == 0\n"
+      "        ? setterProbe(ctx) : 131;\n"
+      "  }\n"
+      (jvm-setter-probe)
+      (jvm-reentry-probe)))
+
+  ;; A non-identity frame where tx, rot and scale move but ty already rests on its target: any wrong setter bit
+  ;; (omitted or spurious) must reject the whole frame and leave the view snapshot unchanged.
+  (def- jvm-setter-probe () -> str
+    (cat
+      "  private static int setterProbe(Context ctx) {\n"
+      "    android.view.View v = new android.view.View(ctx);\n"
+      "    AndroidViewTypes.NodeRecord r = new AndroidViewTypes.NodeRecord(v, AmProtocol.VIEW_BOX);\n"
+      "    r.setFlag(TextMeasureCache.NF_HAS_INIT_FRAME, true);\n"
+      "    r.state[18] = 512;\n"
+      "    r.state[19] = 160;\n"
+      "    r.state[20] = -128;\n"
+      "    r.state[21] = 160;\n"
+      "    r.state[22] = 250;\n"
+      "    r.state[23] = 3;\n"
+      "    v.setTranslationX(2f);\n"
+      "    v.setTranslationY(-8f);\n"
+      "    v.setRotation(-6f);\n"
+      "    AndroidViewChromeStyle.applyCompositorTransform(r, 1f);\n"
+      "    String before = transformSnap(r);\n"
+      "    try {\n"
+      "      tick(r.transformAnimator, 0.25f);\n"
+      "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (!\"Invalid SDK animation frame\".equals(e.getMessage())) throw e;\n"
+      "      return before.equals(transformSnap(r)) ? 132 : 118;\n"
+      "    }\n"
+      "    return v.getTranslationX() != 2f && v.getTranslationY() == -8f && v.getRotation() != -6f\n"
+      "        && v.getScaleX() != 1f && v.getScaleY() != 1f ? reentryProbe(ctx) : 119;\n"
+      "  }\n"))
+
+  ;; Nested animated transforms started by a setter (133) or a cancel callback (134) overwrite the shared plan
+  ;; words with 9.0 or 7.0 targets; the outer immediate update must still apply its own 1, 2, 3, 4.
+  (def- jvm-reentry-probe () -> str
+    (cat
+      "  private static final class ReentrantView extends android.view.View {\n"
+      "    Runnable nested;\n"
+      "    ReentrantView(Context c) { super(c); }\n"
+      "    @Override public void setTranslationX(float x) {\n"
+      "      super.setTranslationX(x);\n"
+      "      Runnable run = nested;\n"
+      "      nested = null;\n"
+      "      if (run != null) run.run();\n"
+      "    }\n"
+      "  }\n"
+      "  private static void targets(AndroidViewTypes.NodeRecord r, int tx, int ty, int rot, int sc) {\n"
+      "    r.state[19] = tx * 16;\n"
+      "    r.state[20] = ty * 16;\n"
+      "    r.state[21] = rot * 16;\n"
+      "    r.state[18] = sc * 256;\n"
+      "  }\n"
+      "  private static void startNested(AndroidViewTypes.NodeRecord r, int k) {\n"
+      "    r.setFlag(TextMeasureCache.NF_HAS_INIT_FRAME, true);\n"
+      "    targets(r, k, k, k, k);\n"
+      "    AndroidViewChromeStyle.applyCompositorTransform(r, 1f);\n"
+      "  }\n"
+      "  private static boolean outerApplied(android.view.View v) {\n"
+      "    return v.getTranslationX() == 1f && v.getTranslationY() == 2f && v.getRotation() == 3f\n"
+      "        && v.getScaleX() == 4f && v.getScaleY() == 4f;\n"
+      "  }\n"
+      "  private static int reentryProbe(Context ctx) {\n"
+      "    ReentrantView v = new ReentrantView(ctx);\n"
+      "    AndroidViewTypes.NodeRecord r = new AndroidViewTypes.NodeRecord(v, AmProtocol.VIEW_BOX);\n"
+      "    r.state[22] = 250;\n"
+      "    targets(r, 1, 2, 3, 4);\n"
+      "    v.nested = () -> startNested(r, 9);\n"
+      "    AndroidViewChromeStyle.applyCompositorTransform(r, 1f);\n"
+      "    if (v.nested != null || r.transformAnimator == null || !outerApplied(v)) return 133;\n"
+      "    r.transformAnimator.addListener(new android.animation.AnimatorListenerAdapter() {\n"
+      "      private boolean entered;\n"
+      "      @Override public void onAnimationCancel(android.animation.Animator a) {\n"
+      "        if (entered) return;\n"
+      "        entered = true;\n"
+      "        startNested(r, 7);\n"
+      "      }\n"
+      "    });\n"
+      "    r.setFlag(TextMeasureCache.NF_HAS_INIT_FRAME, false);\n"
+      "    targets(r, 1, 2, 3, 4);\n"
+      "    v.setTranslationX(0f);\n"
+      "    v.setTranslationY(0f);\n"
+      "    v.setRotation(0f);\n"
+      "    AndroidViewTypes.setScale(v, 1f);\n"
+      "    AndroidViewChromeStyle.applyCompositorTransform(r, 1f);\n"
+      "    return r.state[19] == 112 && outerApplied(v) ? 0 : 134;\n"
+      "  }\n"))
+
   ;; Exercise the same real JNI and backend paths in the baseline and mutants. Only the exact probe error counts.
   (def jvm-style () -> str
     (cat
@@ -481,6 +782,8 @@
       "    try {\n"
       "      new TextMeasureCache();\n"
       "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (\"Incompatible SDK animation plan\".equals(e.getMessage())\n"
+      "          && \"<clinit>\".equals(e.getStackTrace()[0].getMethodName())) return 116;\n"
       "      if (\"Incompatible SDK pool plan\".equals(e.getMessage())\n"
       "          && \"<clinit>\".equals(e.getStackTrace()[0].getMethodName())) return 97;\n"
       "      if (\"Incompatible SDK chrome walk\".equals(e.getMessage())\n"
@@ -493,6 +796,8 @@
       "      return 41;\n"
       "    }\n"
       "    Context ctx = new Context();\n"
+      "    int frame = frameProbe(ctx);\n"
+      "    if (frame != 0) return frame;\n"
       "    int pool = poolProbe(ctx);\n"
       "    if (pool != 0) return pool;\n"
       "    int walk = walkProbe(ctx);\n"
@@ -558,6 +863,9 @@
       "    b.destroy();\n"
       "    return code;\n"
       "  }\n"
+      (jvm-frame-probe)
+      (jvm-rest-probe)
+      (jvm-frame-parity)
       (jvm-pool-probe)
       (jvm-trim-probe)
       (jvm-walk-probe)
@@ -732,6 +1040,7 @@
   (def- jvm-style-parity () -> str
     (cat
       "  private static void styleParity() {\n"
+      "    frameParity();\n"
       "    textParity();\n"
       "    bindParity();\n"
       "    walkParity();\n"
@@ -760,19 +1069,63 @@
       "    System.out.println(\"[OK] SDK tagged vs raw style plans: 17 x 4096 state, output and action checks\");\n"
       "  }\n"))
 
+  ;; Separate stale dispatch, rejected scratch, incorrect interpolation and stale callback failures.
+  (def- frame-specs () -> (list (vec str))
+    (list
+      (vec "leaf" "(= op 18) (return (call-leaf" "(= op 19) (return (call-leaf" "116")
+      (vec "leaf" "(return (bit-or 4194304 plan))"
+           "(if (= curve 1) (ptr-put-i64! buf 11 4294967296)) (return (bit-or 4194304 plan))" "117")
+      (vec "leaf" "(bit-or 4194304 plan)" "(bit-or (if (= curve 1) 0 4194304) plan)" "117")
+      (vec "leaf" "(bit-or 4194304 plan)" "(bit-or (if (= curve 1) 4299161600 4194304) plan)" "117")
+      (vec "leaf" "(bit-or 4194304 plan)" "(bit-or 4194304 (bit-xor plan (if (= curve 1) 16 0)))" "117")
+      (vec "leaf" "(bit-or 4194304 plan)" "(bit-or 4194304 (bit-xor plan (if (= curve 3) 4 0)))" "132")
+      (vec "leaf" "(bit-or 4194304 plan)" "(bit-or 4194304 (bit-xor plan (if (= curve 3) 1 0)))" "132")
+      (vec "leaf" "(bit-or 4194304 plan)" "(bit-or 4194304 (bit-xor plan (if (= curve 3) 2 0)))" "132")
+      (vec "leaf" "(bit-or 4194304 plan)" "(bit-or 4194304 (bit-xor plan (if (= curve 3) 8 0)))" "132")
+      (vec "leaf" "(f32- end start)" "(f32- start end)" "119")
+      (vec "leaf" "(bit-or 4194304 plan)" "(bit-or 4194304 (bit-xor plan (if (= curve 1) 512 0)))" "117")
+      (vec "leaf" "(return (bit-or 4194304 plan))"
+           (cat "(if (and (= curve 1) (= u 1048576000)) (progn (ptr-put-i64! buf 4 1088421888) (return 0)))"
+                " (return (bit-or 4194304 plan))")
+           "128")
+      (vec "leaf" "(bit-or 4194304 plan)" "(bit-or 4194304 (bit-and plan (if (= curve 10) -2 -1)))" "130")
+      (vec "leaf" "(bit-or 4194304 plan)" "(bit-or 4194304 (bit-or plan (if (= curve 10) 4 0)))" "130")
+      (vec "chrome" "if ((m & ~0x3fffff) != 0x400000" "v.setRotation(0f);\n            if (m != 0" "118")
+      (vec "chrome" "frame, 18, curve," "frame, 18, 0," "119")
+      (vec "chrome" "setTransformValues(rec, act >>> 4, tx, ty, rot, sc);"
+           (cat "{ v.setTranslationX(tx);"
+                " setTransformValues(rec, act >>> 4 & ~1, tx, intBitsToFloat((int) xo[1]), rot, sc); }")
+           "133")
+      (vec "chrome" "cancelTransformAnimation(rec);\n        if ((act & 4)"
+           "{ cancelTransformAnimation(rec); ty = intBitsToFloat((int) xo[1]); }\n        if ((act & 4)" "134")
+      (vec "chrome" "rec.transformAnimator != anim ||" "" "123")
+      (vec "chrome" "rec.transformAnimator != a || rec.incarnation != inc ||" "rec.transformAnimator != a ||" "120")
+      (vec "chrome" "frame == null && rec.transformAnimator == a" "false" "122")
+      (vec "types" "animator == null || !zChanged(v)" "true" "126")
+      (vec "chrome" "if (appZ) v.setZ" "if (false) v.setZ" "127")))
+
   ;; Missing ops fail at class load. Corrupt only non-probe results to exercise both live i64 guards.
   (def- pool-specs () -> (list (vec str))
     (list
       (vec "leaf" "(or (= op 16) (= op 17))" "(= op 16)" "97")
       (vec "leaf" "(= op 11) (return (cond ((>= a0 40)" "(= op -11) (return (cond ((>= a0 40)" "97")
       (vec "leaf" "(bit-or 256 mask)" "(bit-or (if (= mask 79) 4294967552 256) mask)" "98")
+      (vec "leaf" "(return (bit-or 256 mask))"
+           "(if (= mask 79) (ptr-put-i64! buf 2 -1)) (return (bit-or 256 mask))" "98")
+      (vec "leaf" "(return (bit-or 256 mask))"
+           "(if (= mask 79) (ptr-put-i64! buf 4 7)) (return (bit-or 256 mask))" "98")
       (vec "leaf" "(bit-or 256 mask)" "(if (= mask 79) 351 (bit-or 256 mask))" "98")
       (vec "leaf" "(bit-or 256 mask)" "(if (= mask 79) 367 (bit-or 256 mask))" "98")
+      (vec "leaf" "(bit-or 256 mask)" "(if (= mask 94) 351 (bit-or 256 mask))" "98")
+      (vec "leaf" "(bit-or 256 mask)" "(if (= mask 79) 333 (bit-or 256 mask))" "98")
+      (vec "types" "if ((mask & ~127) != 256" "tv.setPressed(false);\n        if ((mask & ~127) == 256" "115")
+      (vec "types" "if ((mask & ~127) != 256" "tv.setTextSize(0, 4f);\n        if ((mask & ~127) == 256" "115")
       (vec "types" "(mask & 32)" "(mask & 36)" "102")
       (vec "types" "tv.setTypeface(null, Typeface.NORMAL);" "tv.setTypeface(face);" "100")
       (vec "leaf" "(!= (ptr-load-i64 buf 0) 0)) (set! mask"
-           "(or (= a0 0) (!= (ptr-load-i64 buf 0) 0))) (set! mask" "101")
-      (vec "leaf" "(bit-xor mask 36)" "mask" "102")
+           "(or (= a0 0) (!= (ptr-load-i64 buf 0) 0))) (set! mask" "98")
+      (vec "types" "if ((mask & 64) != 0) tv.setTypeface(face);" "" "101")
+      (vec "leaf" "(bit-xor mask 36)" "mask" "98")
       (vec "types" "tv.setGravity((int) typo[1])" "tv.setGravity((int) typo[2])" "103")
       (vec "types" "tv.setTextColor(b.defaultColors)" "tv.setTextColor(Color.BLACK)" "104")
       (vec "types" "tv.getTextColors() != b.defaultColors" "false" "106")
@@ -916,7 +1269,7 @@
                           target "-O2")))
       (if (style-run java cls so "0")
         (style-loop java javac wd cls so leaf hosts compile link
-          (append (pool-specs) (append (walk-specs) (style-specs))) 0)
+          (append (frame-specs) (append (pool-specs) (append (walk-specs) (style-specs)))) 0)
         -1)))
 
   ;; Emit the C11 exhaustive sweep of am_sdk_s_m3_tint_plan against the replaced Java branch shapes.

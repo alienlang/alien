@@ -832,6 +832,8 @@
 ;; unchanged), else -1. op 5=obtain: pops the kind's pool, returning pool | (slot + 1) << 3 (slot -1 when empty).
 (def am_sdk_s_pool_typo_op ((buf (ptr i64 mut)) (buf_len i64) (op i64) (idx i64) (a0 i64) (a1 i64)) -> i64
   (if (ptr-null? buf) (return -1))
+  ;; Reuse stateOp 6's bounded scratch copy for animated view properties. Never pass the live node here.
+  (if (= op 18) (return (call-leaf am_sdk_s_anim_frame buf buf_len idx a0 a1)))
   (if (< op 10)
     (progn
       (if (< buf_len 8) (return -1))
@@ -1402,7 +1404,7 @@
     (if (= ua ub) (return 1))
     (return (if (= (bit-and (bit-or ua ub) 2147483647) 0) 1 0))))
 
-;; applyTransformValues planner over raw float32 bits (target t*, current c*):
+;; JNI xformApply and animation-frame setter planner over raw float32 bits (target t*, current c*):
 ;; returns b0=setTx, b1=setTy, b2=setRot, b3=setScale, and bits 4.. = updated dirty flags
 ;; (DIRTY_TRANSLATE_X=4, DIRTY_TRANSLATE_Y=8, DIRTY_ROTATION=16, DIRTY_SCALE=32 recomputed from targets).
 ;; All DIRTY_* bits are <= bit 17 (well within 28 bits), so `m | (dirty << 4)` always fits a positive jint.
@@ -1428,6 +1430,28 @@
       (if (!= nz_rot 0) (set! nd (bit-or nd 16)))
       (if (!= ne_sc 0) (set! nd (bit-or nd 32)))
       (return (bit-or m (shl nd 4))))))
+
+;; Animator-local scratch: immutable starts [0..3], targets [4..7], live tx/ty/rot/sx/sy [8..12].
+;; Replace [8..11] with Java-order f32 interpolation. Tag the setter/dirty plan even on an unchanged frame.
+(def am_sdk_s_anim_frame ((buf (ptr i64 mut)) (n i64) (curve i64) (u i64) (dirty i64)) -> i64
+  (if (or (ptr-null? buf) (!= n 13) (< dirty 0) (> dirty 262143)
+          (!= curve (sar (shl curve 32) 32)) (!= u (sar (shl u 32) 32))) (return -1))
+  (let ((i i64 0))
+    (while (< i 13)
+      (let ((x i64 (ptr-load-i64 buf i)))
+        (if (or (< x -2147483648) (> x 4294967295)) (return -1)))
+      (set! i (+ i 1))))
+  (let ((e f32 (bits->f32 (call-leaf am_sdk_s_anim_ease_f32 curve u)))
+        (cx i64 (ptr-load-i64 buf 8)) (cy i64 (ptr-load-i64 buf 9))
+        (cr i64 (ptr-load-i64 buf 10)) (cs i64 (ptr-load-i64 buf 11)) (i i64 0))
+    (while (< i 4)
+      (let ((start f32 (bits->f32 (ptr-load-i64 buf i)))
+            (end f32 (bits->f32 (ptr-load-i64 buf (+ i 4)))))
+        (ptr-put-i64! buf (+ i 8) (bit-and (f32->bits (f32+ start (f32* (f32- end start) e))) 4294967295)))
+      (set! i (+ i 1)))
+    (let ((plan i64 (call-leaf am_sdk_s_xform_apply (ptr-load-i64 buf 8) (ptr-load-i64 buf 9)
+                       (ptr-load-i64 buf 10) (ptr-load-i64 buf 11) cx cy cr cs (ptr-load-i64 buf 12) dirty)))
+      (return (bit-or 4194304 plan)))))
 
 ;; applyCompositorTransform planner: float32 targets tx=(txQ4/16f)*d, ty=(tyQ4/16f)*d, rot=rotQ4/16f,
 ;; scale=scaleQ8/256f (slots hold Java int32 values, so i64->f32 via f64 has zero double rounding) vs the

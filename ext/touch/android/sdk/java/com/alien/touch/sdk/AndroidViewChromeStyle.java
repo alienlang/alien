@@ -33,6 +33,9 @@ import com.alien.touch.sdk.AndroidViewTypes.TextFieldState;
 
 import java.util.IdentityHashMap;
 
+import static java.lang.Float.floatToRawIntBits;
+import static java.lang.Float.intBitsToFloat;
+
 /**
  * Package-private Material 3 chrome styling, background/clip, compositor transform
  * animation, accessibility, and Wave 3 gesture wiring for AndroidViewBackend.
@@ -132,19 +135,12 @@ final class AndroidViewChromeStyle {
     }
 
     static void restoreAppChromeProps(NodeRecord rec, int oldId) {
-        long[] out = new long[3];
-        int act = TextMeasureCache.chromeApply(rec.state, -1, oldId, 0f, out);
-        if ((act & 16) != 0) {
-            View v = rec.view;
-            float defElev = (v instanceof PooledButton) ? ((PooledButton) v).defaultElevation : 0f;
-            if (rec.hasFlag(TextMeasureCache.NF_HAS_APP_Z)) {
-                v.setElevation(defElev);
-                v.setZ((float) rec.state[TextMeasureCache.NS_APP_Z]);
-                updateZDirty(rec);
-            } else {
-                setChromeElevation(rec, defElev);
-            }
-        }
+        if ((TextMeasureCache.chromeApply(rec.state, -1, oldId, 0f, new long[3]) & 16) == 0) return;
+        View v = rec.view;
+        boolean appZ = rec.hasFlag(TextMeasureCache.NF_HAS_APP_Z);
+        v.setElevation(v instanceof PooledButton ? ((PooledButton) v).defaultElevation : 0f);
+        if (appZ) v.setZ((float) rec.state[TextMeasureCache.NS_APP_Z]);
+        updateZDirty(rec);
     }
 
     /**
@@ -165,22 +161,14 @@ final class AndroidViewChromeStyle {
                 : AndroidViewTypes.M3_TINT_LIGHT, viewIndex, visited, 1);
         }
         if ((act & 8) != 0) {
-            setChromeElevation(rec, (out[0] * 0.25f) * density);
+            rec.view.setElevation((out[0] * 0.25f) * density);
+            updateZDirty(rec);
         }
         return (act & 1) != 0;
     }
 
-    static void setChromeElevation(NodeRecord rec, float elevation) {
-        rec.view.setElevation(elevation);
-        updateZDirty(rec);
-    }
-
     static void updateZDirty(NodeRecord rec) {
-        View v = rec.view;
-        PooledButton button = v instanceof PooledButton ? (PooledButton) v : null;
-        rec.setDirty(AndroidViewTypes.DIRTY_Z,
-            v.getElevation() != (button != null ? button.defaultElevation : 0f)
-            || v.getTranslationZ() != (button != null ? button.defaultTranslationZ : 0f));
+        rec.setDirty(AndroidViewTypes.DIRTY_Z, AndroidViewTypes.zChanged(rec.view));
     }
 
     static void applyRoundedClip(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
@@ -206,12 +194,9 @@ final class AndroidViewChromeStyle {
             }
             rec.view.setClipToOutline(true);
         } else {
-            if (act == 2) {
-                rec.view.setOutlineProvider(ViewOutlineProvider.BOUNDS);
-                rec.view.setClipToOutline(true);
-            } else if (act == 3) {
-                rec.view.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
-                rec.view.setClipToOutline(false);
+            if (act == 2 || act == 3) {
+                rec.view.setOutlineProvider(act == 2 ? ViewOutlineProvider.BOUNDS : ViewOutlineProvider.BACKGROUND);
+                rec.view.setClipToOutline(act == 2);
             }
             if (pool != null && existing instanceof RoundRectOutlineProvider) {
                 pool.recycleOutlineProvider((RoundRectOutlineProvider) existing);
@@ -230,28 +215,17 @@ final class AndroidViewChromeStyle {
         float rad = Float.intBitsToFloat((int) out[2]);
         int bw = (int) out[3];
         int bc = (int) out[4];
-        if (act == 1) {
+        if (act == 1 || act == 2) {
             GradientDrawable old = rec.bgDrawable;
             rec.bgDrawable = null;
-            rec.view.setBackground(null);
-            if (old != null && pool != null) {
-                pool.recycleBgDrawable(old);
-            }
-        } else if (act == 2) {
-            /* Solid background fast path (no radius or border): use setBackgroundColor instead of GradientDrawable. */
-            GradientDrawable old = rec.bgDrawable;
-            rec.bgDrawable = null;
+            /* Act 2 is the solid fast path (no radius or border): setBackgroundColor instead of GradientDrawable. */
             /* Never mutate a PooledButton's themed ColorDrawable defaultBackground in place. */
-            if (rec.view instanceof PooledButton) {
-                android.graphics.drawable.Drawable defBg = ((PooledButton) rec.view).defaultBackground;
-                if (defBg instanceof ColorDrawable && rec.view.getBackground() == defBg) {
-                    rec.view.setBackground(null);
-                }
+            Object defBg = rec.view instanceof PooledButton ? ((PooledButton) rec.view).defaultBackground : null;
+            if (act == 1 || (defBg instanceof ColorDrawable && rec.view.getBackground() == defBg)) {
+                rec.view.setBackground(null);
             }
-            rec.view.setBackgroundColor(bgColor);
-            if (old != null && pool != null) {
-                pool.recycleBgDrawable(old);
-            }
+            if (act == 2) rec.view.setBackgroundColor(bgColor);
+            if (pool != null) pool.recycleBgDrawable(old);
         } else if (act == 3) {
             GradientDrawable d = rec.bgDrawable;
             boolean newlyBound = (d == null);
@@ -326,71 +300,78 @@ final class AndroidViewChromeStyle {
         rec.setFlag(TextMeasureCache.NF_HAS_ANIM_TARGET, false);
     }
 
-    /**
-     * Launch a short tactile or alert scale-pop tracked in rec.transformAnimator so
-     * cancelTransformAnimation() on app transform writes, retirement, reset, or pool
-     * recycling always stops it cleanly without touching View.animate() (shared with opacity).
-     */
-    static void startFeedbackScale(final NodeRecord rec, final float fromScale, long durationMs) {
+    /** Feedback and app transforms share cancellation and incarnation fences, independent of View.animate() alpha. */
+    static void startFeedbackScale(NodeRecord rec, float fromScale, long durationMs) {
         if (rec == null || rec.view == null || !ValueAnimator.areAnimatorsEnabled()) return;
         cancelTransformAnimation(rec);
-        final View targetView = rec.view;
-        final long expectedInc = rec.incarnation;
-        rec.dirtyFlags |= AndroidViewTypes.DIRTY_SCALE;
-        targetView.setScaleX(fromScale);
-        targetView.setScaleY(fromScale);
-        final ValueAnimator va = ValueAnimator.ofFloat(fromScale, 1.0f);
-        va.setDuration(durationMs);
-        va.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));
-        va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-            @Override
-            public void onAnimationUpdate(ValueAnimator animation) {
-                if (rec.incarnation != expectedInc || rec.view != targetView
-                        || rec.transformAnimator != va) {
-                    return;
-                }
-                float s = (Float) animation.getAnimatedValue();
-                targetView.setScaleX(s);
-                targetView.setScaleY(s);
+        runTransform(rec, fromScale, durationMs, null);
+    }
+
+    private static void runTransform(NodeRecord rec, float from, long duration, long[] init) {
+        View v = rec.view;
+        long inc = rec.incarnation;
+        int curve = (int) rec.state[TextMeasureCache.NS_ANIM_CURVE];
+        // Native writes only reach scratch, never the immutable starts and targets.
+        long[] frame = init == null ? null : new long[13];
+        ValueAnimator va = ValueAnimator.ofFloat(from, 1f);
+        va.setDuration(duration);
+        if (frame == null) {
+            rec.dirtyFlags |= AndroidViewTypes.DIRTY_SCALE;
+            AndroidViewTypes.setScale(v, from);
+            va.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));
+        }
+        va.addUpdateListener(anim -> {
+            if (rec.transformAnimator != anim || rec.incarnation != inc || rec.view != v) return;
+            float u = (Float) anim.getAnimatedValue();
+            if (frame == null) {
+                AndroidViewTypes.setScale(v, u);
+                return;
             }
+            System.arraycopy(init, 0, frame, 0, 8);
+            float tx = v.getTranslationX(), ty = v.getTranslationY(), rot = v.getRotation();
+            float sx = v.getScaleX(), sy = v.getScaleY();
+            frame[8] = floatToRawIntBits(tx);
+            frame[9] = floatToRawIntBits(ty);
+            frame[10] = floatToRawIntBits(rot);
+            frame[11] = floatToRawIntBits(sx);
+            frame[12] = floatToRawIntBits(sy);
+            int dirty = rec.dirtyFlags;
+            int m = TextMeasureCache.poolTypoOp(frame, 18, curve, floatToRawIntBits(u), dirty);
+            float x = intBitsToFloat((int) frame[8]), y = intBitsToFloat((int) frame[9]);
+            float r = intBitsToFloat((int) frame[10]), s = intBitsToFloat((int) frame[11]);
+            int next = (x != 0f ? AndroidViewTypes.DIRTY_TRANSLATE_X : 0)
+                | (y != 0f ? AndroidViewTypes.DIRTY_TRANSLATE_Y : 0)
+                | (r != 0f ? AndroidViewTypes.DIRTY_ROTATION : 0) | (s != 1f ? AndroidViewTypes.DIRTY_SCALE : 0);
+            int moved = (tx != x ? 1 : 0) | (ty != y ? 2 : 0) | (rot != r ? 4 : 0) | (sx != s || sy != s ? 8 : 0);
+            // Exact dirty bits and setters, before any write.
+            if ((m & ~0x3fffff) != 0x400000 || ((m >>> 4) & 0x3ffff) != (dirty & ~0x3c | next)
+                    || (m & 15) != ((dirty | next) >>> 2 & moved)
+                    || ((frame[8] | frame[9] | frame[10] | frame[11]) >>> 32) != 0) {
+                throw new UnsatisfiedLinkError("Invalid SDK animation frame");
+            }
+            setTransformValues(rec, m & 0x3fffff, x, y, r, s);
         });
         va.addListener(new AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(Animator animation) {
-                if (rec.transformAnimator == va) {
-                    rec.transformAnimator = null;
-                    if (rec.incarnation == expectedInc && rec.view == targetView) {
-                        rec.setDirty(AndroidViewTypes.DIRTY_SCALE,
-                            rec.state[TextMeasureCache.NS_SCALE_Q8] != 256L);
-                    }
-                }
+            @Override public void onAnimationCancel(Animator a) {
+                if (frame == null && rec.transformAnimator == a) rec.transformAnimator = null;
             }
-            @Override
-            public void onAnimationCancel(Animator animation) {
-                if (rec.transformAnimator == va) rec.transformAnimator = null;
+            @Override public void onAnimationEnd(Animator a) {
+                if (rec.transformAnimator != a || rec.incarnation != inc || rec.view != v) return;
+                rec.transformAnimator = null;
+                if (frame != null) rec.setFlag(TextMeasureCache.NF_HAS_ANIM_TARGET, false);
+                else rec.setDirty(AndroidViewTypes.DIRTY_SCALE, rec.state[TextMeasureCache.NS_SCALE_Q8] != 256L);
             }
         });
         rec.transformAnimator = va;
         va.start();
     }
 
-    /**
-     * Write only the changed compositor properties; which setters run and the recomputed
-     * translate/rotate/scale dirty bits are planned over raw float32 bits in am_sdk_s_xform_apply.
-     */
-    static void applyTransformValues(NodeRecord rec, float tx, float ty, float rotation, float scale) {
-        View v = rec.view;
-        int m = TextMeasureCache.xformApply(tx, ty, rotation, scale, v.getTranslationX(), v.getTranslationY(),
-            v.getRotation(), v.getScaleX(), v.getScaleY(), rec.dirtyFlags);
-        setTransformValues(rec, m, tx, ty, rotation, scale);
-    }
-
-    private static void setTransformValues(NodeRecord rec, int m, float tx, float ty, float rotation, float scale) {
+    private static void setTransformValues(NodeRecord rec, int m, float tx, float ty, float rot, float sc) {
         View v = rec.view;
         if ((m & 1) != 0) v.setTranslationX(tx);
         if ((m & 2) != 0) v.setTranslationY(ty);
-        if ((m & 4) != 0) v.setRotation(rotation);
-        if ((m & 8) != 0) { v.setScaleX(scale); v.setScaleY(scale); }
+        if ((m & 4) != 0) v.setRotation(rot);
+        if ((m & 8) != 0) AndroidViewTypes.setScale(v, sc);
         rec.dirtyFlags = m >>> 4;
     }
 
@@ -400,64 +381,26 @@ final class AndroidViewChromeStyle {
         int inFlags = (rec.transformAnimator != null ? 1 : 0)
             | (ValueAnimator.areAnimatorsEnabled() ? 2 : 0)
             | (rec.dirtyFlags << 4);
-        /* Live 120 Hz pinch/pan/scroll zero-alloc fast path (animDurationMs <= 0),
-         * lazy centered pivot on first non-identity scale/rotate, same-endpoint
-         * animation coalescing, and the float32 q4/density targets are planned in
-         * am_sdk_s_compositor_plan (xo[0..3] = target bits, xo[4..5] = pivot frame px); immediate updates
-         * also get the setter mask (act bits 4..7) and dirty flags (bits 8..) in this single JNI crossing. */
+        // One call plans targets [0..3], lazy pivot [4..5], setters and dirty bits, without allocating.
         int act = TextMeasureCache.compositorPlan(rec.state, density, v.getTranslationX(), v.getTranslationY(),
             v.getRotation(), v.getScaleX(), v.getScaleY(), inFlags, xo);
-        final float targetTx = Float.intBitsToFloat((int) xo[0]);
-        final float targetTy = Float.intBitsToFloat((int) xo[1]);
-        final float targetRot = Float.intBitsToFloat((int) xo[2]);
-        final float targetScale = Float.intBitsToFloat((int) xo[3]);
+        // Snapshot: setters and cancel callbacks may reenter.
+        float tx = intBitsToFloat((int) xo[0]), ty = intBitsToFloat((int) xo[1]);
+        float rot = intBitsToFloat((int) xo[2]), sc = intBitsToFloat((int) xo[3]);
         if ((act & 1) != 0) {
             v.setPivotX(xo[4] * 0.5f);
             v.setPivotY(xo[5] * 0.5f);
             rec.dirtyFlags |= AndroidViewTypes.DIRTY_PIVOT;
         }
-        if ((act & 2) != 0) {
-            cancelTransformAnimation(rec);
-        }
-        if ((act & 4) != 0) {
-            setTransformValues(rec, act >>> 4, targetTx, targetTy, targetRot, targetScale);
-            return;
-        }
-        if ((act & 8) == 0) {
-            return;
-        }
+        if ((act & 2) != 0) cancelTransformAnimation(rec);
+        if ((act & 4) != 0) setTransformValues(rec, act >>> 4, tx, ty, rot, sc);
+        if ((act & 8) == 0) return;
         rec.setFlag(TextMeasureCache.NF_HAS_ANIM_TARGET, true);
-        final float sTx = v.getTranslationX();
-        final float sTy = v.getTranslationY();
-        final float sRot = v.getRotation();
-        final float sSc = v.getScaleX();
-        final int curve = (int) rec.state[TextMeasureCache.NS_ANIM_CURVE];
-        ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
-        va.setDuration((int) rec.state[TextMeasureCache.NS_ANIM_DUR]);
-        va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-            @Override
-            public void onAnimationUpdate(ValueAnimator anim) {
-                if (rec.transformAnimator != anim) {
-                    return;
-                }
-                float u = ((Float) anim.getAnimatedValue()).floatValue();
-                float e = TextMeasureCache.animEaseF32(curve, u);
-                applyTransformValues(rec, sTx + (targetTx - sTx) * e,
-                    sTy + (targetTy - sTy) * e, sRot + (targetRot - sRot) * e,
-                    sSc + (targetScale - sSc) * e);
-            }
-        });
-        va.addListener(new AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(Animator animation) {
-                if (rec.transformAnimator == animation) {
-                    rec.transformAnimator = null;
-                    rec.setFlag(TextMeasureCache.NF_HAS_ANIM_TARGET, false);
-                }
-            }
-        });
-        rec.transformAnimator = va;
-        va.start();
+        // Immutable starts [0..3] and targets [4..7].
+        long[] init = {floatToRawIntBits(v.getTranslationX()), floatToRawIntBits(v.getTranslationY()),
+            floatToRawIntBits(v.getRotation()), floatToRawIntBits(v.getScaleX()), floatToRawIntBits(tx),
+            floatToRawIntBits(ty), floatToRawIntBits(rot), floatToRawIntBits(sc)};
+        runTransform(rec, 0f, (int) rec.state[TextMeasureCache.NS_ANIM_DUR], init);
     }
 
     static void applyWave3Accessibility(int profile, NodeRecord rec) {
@@ -468,11 +411,9 @@ final class AndroidViewChromeStyle {
             rec.hasFlag(TextMeasureCache.NF_ENABLED));
         View target = AndroidViewTypes.semanticView(rec);
         if (sem.hidden) {
-            rec.view.setContentDescription(null);
-            rec.view.setAccessibilityDelegate(null);
+            clearSemantics(rec.view);
             if (rec.scrollView != null) {
-                rec.scrollView.setContentDescription(null);
-                rec.scrollView.setAccessibilityDelegate(null);
+                clearSemantics(rec.scrollView);
                 rec.scrollView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
             }
             /* Hide the entire host (scroll container, overlay spinner, and descendants) in one step. */
@@ -483,8 +424,7 @@ final class AndroidViewChromeStyle {
         }
         if (rec.scrollView != null) {
             /* Keep the FrameLayout overlay host transparent so TalkBack binds label/role to AlienScrollView. */
-            rec.view.setContentDescription(null);
-            rec.view.setAccessibilityDelegate(null);
+            clearSemantics(rec.view);
             rec.view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
         boolean stop = AlienAccessibility.isAccessibilityStop(
@@ -509,6 +449,11 @@ final class AndroidViewChromeStyle {
                 info.setEnabled(sem.enabled);
             }
         });
+    }
+
+    private static void clearSemantics(View v) {
+        v.setContentDescription(null);
+        v.setAccessibilityDelegate(null);
     }
 
     static void cancelLongPress(Handler uiHandler, NodeRecord rec) {
