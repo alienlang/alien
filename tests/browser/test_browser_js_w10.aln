@@ -1,0 +1,120 @@
+;;; Run: ./build/alien --lib-dir lib --file tests/browser/test_browser_js_w10.aln --run main
+;;; Operator lookahead, bytecode fallback boundaries and String prototype dispatch.
+(import result :as res)
+(import browser.limits :as lim)
+(import browser.js_builtins :as bi)
+(import browser.js_compile :as jc)
+(import browser.js_dom_v15 :as d15)
+(import browser.js_vm :as js)
+
+;; Check both the token width and the kind consumed by the Pratt parser.
+(def- first-token? ((src str) (end i64) (expected str)) -> bool
+  (match (bi/lex-loop src 0 end 0 64 nil nil)
+    ((res/Err _) nil)
+    ((res/Ok ts)
+     (let ((tk (at ts 0)))
+       (and (equal (bi/jtok-kind tk) (if (fx= (len expected) 1) "punc" "op"))
+            (equal (bi/jtok-val tk) expected))))))
+
+;; Check longest match at EOF and before a following identifier.
+(def- operators? ((ops (list str))) -> bool
+  (if (null ops) t
+    (let ((s (car ops)))
+      (and (first-token? s (len s) s) (first-token? (cat s "x") (fx+ (len s) 1) s)
+           (operators? (cdr ops))))))
+
+;; Template expressions can end before the backing string does. Never read through that boundary.
+(def- check-lex () -> bool
+  (and (operators? (list "===" "!==" "==" "!=" "<=" ">=" "&&" "||" "+=" "-=" "*=" "/=" "++" "--" "=>" "??" "?."))
+       (first-token? "!==" 1 "!") (first-token? "!==" 2 "!=") (first-token? "===" 2 "==")
+       (first-token? "?.5" 2 "?.") (first-token? "?.5" 3 "?") (first-token? "?.0" 3 "?")
+       (first-token? "?.9" 3 "?") (first-token? "?.a" 3 "?.") (first-token? "??." 3 "??")
+       (first-token? "++=" 3 "++") (first-token? "<==" 3 "<=") (first-token? "**" 2 "*")
+       (first-token? "&&" 1 "&") (first-token? "+-" 2 "+") (first-token? "=+" 2 "=")))
+
+;; Each excluded identifier must still bail to the VM even in an otherwise compilable declaration.
+(def- fallback? ((names (list str))) -> bool
+  (or (null names) (and (null (jc/js-compile (cat "let " (car names) "=1;"))) (fallback? (cdr names)))))
+
+;; Run verified bytecode directly so a silent AST fallback cannot mask a bad jump or register order.
+(def- check-bytecode () -> bool
+  (let ((p (jc/js-compile "let x=1;let y=3;while(x<5){if(x<3){y=y+x;}else{y=y+4;}x=x+1;}let z=y*2;for(var i=0;i<6;i=i+2){z=z+i;}")))
+    (and (not (null p))
+         (match (jc/js-exec-compiled p (js/js-realm-new (map)) (lim/browser-default-limits))
+           ((res/Err _) nil)
+           ((res/Ok r)
+            (let ((vs (js/jsrealm-vars r)))
+              (and (equal (get vs "x") (js/JNum 5.0)) (equal (get vs "y") (js/JNum 14.0))
+                   (equal (get vs "z") (js/JNum 34.0)) (equal (get vs "i") (js/JNum 6.0)))))))))
+
+;; Pin the exact instruction count so neither loop form can lose its superinstruction.
+(def- compiled-len ((src str)) -> i64
+  (let ((p (jc/js-compile src))) (if (null p) -1 (jc/jbcprog-n-ins p))))
+
+;; Reuse the capped string repeat from the DOM helpers.
+(def- repeat ((s str) (n i64)) -> str (res/ok-val (d15/v15-str-repeat s n)))
+
+;; At most 64 registers and 4096 instructions. A `for` literal still counts its temporary and its move.
+(def- check-caps () -> bool
+  (let ((loop ";for(var i=0;i<1;i=i+1){}"))
+    (and (fx> (compiled-len (cat "let x=1" (repeat "*1" 60) loop)) 0)
+         (fx= (compiled-len (cat "let x=1" (repeat "*1" 61) loop)) -1)
+         (fx= (compiled-len (cat "var x=0;" (repeat "x=x+1;" 4089) loop)) 4096)
+         (fx= (compiled-len (cat "var x=0;" (repeat "x=x+1;" 4090) loop)) -1))))
+
+;; `let` literal binding must cost the same fuel as the load and move it replaces.
+(def- fuel-of ((src str)) -> i64
+  (match (jc/js-exec-fast src (js/js-realm-new (map)) (lim/browser-default-limits))
+    ((res/Err _) -1) ((res/Ok pr) (js/jsrealm-fuel-used (cdr pr)))))
+
+;; The fast path must match whole identifiers, never prefixes, suffixes or case variants.
+(def- check-compiler () -> bool
+  (and (check-caps) (fx= (compiled-len "let s=0;let i=0;while(i<5){s=s+i;i=i+1;}") 4)
+       (fx= (compiled-len "var s=0;for(var i=0;i<5;i=i+1){s=s+i;}") 5)
+       (fx= (fuel-of "let s=0;let i=0;while(i<5){s=s+i;i=i+1;}") 25) (fx= (fuel-of "var s=0;for(var i=0;i<5;i=i+1){s=s+i;}") 25)
+       (fallback? (list "eval" "Function" "innerHTML" "outerHTML" "insertAdjacentHTML" "write" "__proto__" "constructor"
+                        "prototype" "function" "try" "catch" "fetch" "classList" "addEventListener" "querySelector"
+                        "querySelectorAll" "console" "true" "false" "null" "undefined" "const"))
+       (not (null (jc/js-compile "let x=1;let tr=2;let tryIt=x+tr;let Eval=tryIt;let prefetch=Eval;let querySelectorA=1;")))
+       (null (jc/js-compile "let x=1;x=x+")) (null (jc/js-compile "let x=1;while(x<"))
+       (null (jc/js-compile "for(var i=0;i<5;i=i+1"))
+       ;; Statements end at `;`, `}` or EOF. Any other trailing token must fall back.
+       (not (null (jc/js-compile "let x=1;if(x<2){let y=x}document.getElementById('e').textContent='n'+x")))
+       (null (jc/js-compile "let x=1 let y=2;")) (null (jc/js-compile "let x=1 2;")) (null (jc/js-compile "let x=1;x=x+1 2;")) (null (jc/js-compile "for(var i=0}i<5;i=i+1){}"))
+       (null (jc/js-compile "var j=0;for(var i=0;i<5;i=j+1){}")) (null (jc/js-compile "var j=0;for(var i=0;i<5;j=i+1){}"))
+       (null (jc/js-compile "for(var i=1;i<9;i=i*2){}")) (null (jc/js-compile "for(var i=9;i<10;i=i-1){}"))
+       (null (jc/js-compile "document.getElementById('e').textContent='n' 2;"))
+       (null (jc/js-compile "let x=1;document.getElementById('e').textContent='n'+x+1;"))
+       (res/err-p (jc/js-exec-fast "eval('1');" (js/js-realm-new (map)) (lim/browser-default-limits)))))
+
+;; Exercise public VM dispatch, including the catchable error and the fatal growth limit.
+(def- eval-str ((src str)) -> str
+  (match (js/js-exec-source src (js/js-realm-new (map)) (lim/browser-default-limits))
+    ((res/Err e) e) ((res/Ok pr) (js/js-val-to-str (car pr)))))
+
+;; Invalid names must not alias trim; char offsets truncate once, with NaN and out-of-range behavior intact.
+(def- check-strings () -> bool
+  (and (equal (eval-str "' x '.trim() + ' y '.trimStart() + ' z '.trimEnd()") "xy  z")
+       (equal (eval-str "'['+' x '.trimLeft()+']['+' y '.trimRight()+']'+' z '.valueOf()") "[x ][ y] z ")
+       (equal (eval-str "let c=0;try{' x '.Trim();}catch(e){c=1;}c") "1")
+       (fx>= (string-find (eval-str "' x '.noSuchMethod()") "TypeError" 0) 0)
+       (equal (eval-str "'abc'.charAt(-0.9)+'abc'.charAt(1.9)+'abc'.charAt(3)") "ab")
+       (equal (eval-str "'abc'.charCodeAt(0/0)") "97")
+       (equal (eval-str "'abc'.charCodeAt(-1)") "NaN")
+       (equal (eval-str "'abc'.charAt(1/0)") "")
+       (equal (eval-str "'x'.repeat(65536.75).length") "65536")
+       (equal (eval-str "'xy'.repeat(32768.5).length") "65536")
+       (fx= (string-find (eval-str "'x'.repeat(65537)") "ERR_LIMIT" 0) 0)
+       (fx= (string-find (eval-str "'xy'.repeat(32769)") "ERR_LIMIT" 0) 0)
+       (fx= (string-find (eval-str "'x'.repeat(1e300)") "ERR_LIMIT" 0) 0)))
+
+;; Verify parser behavior as well as raw lexer output, including strict equality and nullish access.
+(def main () -> i64 !io
+  (cond ((not (check-lex)) (progn (print "FAIL: operator lookahead\n") 1))
+        ((not (check-compiler)) (progn (print "FAIL: bytecode fallback\n") 1))
+        ((not (check-bytecode)) (progn (print "FAIL: bytecode packing or jumps\n") 1))
+        ((not (check-strings)) (progn (print "FAIL: String methods\n") 1))
+        ((not (and (equal (eval-str "let a=null; a?.x ?? 42") "42")
+                   (equal (eval-str "let f=x=>x!==1 && x===2; f(2)?.5:0") "0.5")))
+         (progn (print "FAIL: VM operator dispatch\n") 1))
+        (t (progn (print "ALL_TESTS_PASSED\n") 0))))
