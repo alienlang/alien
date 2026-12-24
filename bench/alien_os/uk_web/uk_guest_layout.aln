@@ -38,7 +38,7 @@
     ;; quarantined (K-H-ZCNPEND counts them) and a writer refused while its frames are in flight is marked
     ;; K-FL-ZCWAIT (K-H-ZCWAIT counts them) until the last completion (zc_done). K-H-RDYCUR is the rotating
     ;; ready-bitmap scan cursor (0..255) used by rdy_pop_view to prevent higher-CID starvation across chain caps.
-    (K-H-ZC 1512) (K-H-ZCNPEND 1520) (K-S-ZCTX 1528) (K-S-ZCQUAR 1536) (K-H-ZCWAIT 1544) (K-H-RDYCUR 1552)
+    (K-H-ZC 1512) (K-H-ZCNPEND 1520) (K-S-ZCTX 1528) (K-S-ZCQUAR 1536) (K-H-ZCWAIT 1544) (K-H-RDYCUR 1552) (K-H-POLLSEQ 1560)
     ;; Per-descriptor ZC head owner (connection index + 1, 0 = none) and chained payload descriptor (id + 1, 0 =
     ;; none), K-Q u16 each, after the TSO slots; 64-byte per-connection TX header/checksum templates at K-CONN-TPL.
     (K-ZCOWN 8192000) (K-ZCTAIL 8192512) (K-CONN-TPL 8200192)
@@ -49,7 +49,7 @@
     (K-S-OOO 416) (K-S-H404 424) (K-S-CFULL 432) (K-S-KSKIP 440) (K-S-CYCHTTP 448) (K-S-CYCTOT 456)
     (K-S-BATCH 464) (K-S-DARP 472) (K-S-RXB 480) (K-S-TXB 488) (K-S-FINRX 496) (K-S-TSCAN 504)
     ;; Split virtqueues (256 entries): descriptor table, avail (driver) ring, used (device) ring.
-    (K-Q 256) (K-QM 255) (K-RXD 4096) (K-RXA 8192) (K-RXU 12288) (K-TXD 16384) (K-TXA 20480) (K-TXU 24576)
+    (K-Q 256) (K-QM 255) (K-RX-KICK-LOW 128) (K-RXD 4096) (K-RXA 8192) (K-RXU 12288) (K-TXD 16384) (K-TXA 20480) (K-TXU 24576)
     ;; Connection hash (1024 u16 bucket heads), free-connection and free-TX-descriptor stacks, the large slot
     ;; held by each TX descriptor (index + 1, 0 = its own 2 KiB slot), the free large-slot stack, W4 row scratch.
     (K-HASH 28672) (K-HMASK 1023) (K-CFREES 30720) (K-TXFREES 31232) (K-TXBIG 31744) (K-BIGFREES 32256)
