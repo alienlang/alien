@@ -1,5 +1,5 @@
 ;;; tests/os/uk_h1_fast_test.aln -- Deterministic differential & unit tests for bench/alien_os/uk_web/uk_h1_fast.aln.
-;;; Covers web-h1-conn-step-mv3 lockstep parity (full writes, 97B partial writes, max-ka exhaustion, RespHtml 2-span
+;;; Covers web-h1-conn-step-mv3 lockstep parity (full writes, 97B partial writes, max-ka exhaustion, RespHtml 3-span
 ;;; writes, and all 128 KA-CL-TAILS body lengths 0..127 + 128 boundary), web-h1-conn-try-fast-get,
 ;;; web-h1-conn-has-cached-hdrs, web-h1-conn-cached-head, web-h1-conn-commit-fast, web-h1-conn-finish-partial,
 ;;; and web-h1-conn-finish-partial-close.
@@ -25,12 +25,13 @@
 (def- json-hdrs () -> (list (pair str str))
   '(("content-type" . "application/json") ("x-test" . "ok")))
 
-;; Shared pointer-identical HTML response headers so consecutive RespHtml requests hit the 2-span write3-fn path.
+;; Include application metadata and conflicting, mixed-case framing fields. Only validated headers may reach the cache.
 (def- html-hdrs () -> (list (pair str str))
-  '(("content-type" . "text/html; charset=utf-8") ("x-html" . "1")))
+  '(("content-type" . "text/html; charset=utf-8") ("x-html" . "1") ("Date" . "Tue, 14 Nov 2023 22:13:20 GMT")
+    ("Content-Length" . "17") ("Connection" . "close") ("Transfer-Encoding" . "chunked") ("X-Content-Type-Options" . "bad")))
 
-;; Handler covering W1 JSON, W8a KV, W4 SafeHtml (pointer-identical hh 2-span RespHtml), /len/<n>,
-;; /created (201), /hints (103 Early Hints), /crash (handler panic), and 404.
+;; Handler covering W1 JSON, W8a KV, W4 SafeHtml (pointer-identical hh 3-span RespHtml), small/empty/deferred RespHtml,
+;; /len/<n>, /created (201), /hints (103 Early Hints), /crash (handler panic), and 404.
 (def- make-handler ((jh (list (pair str str))) (hh (list (pair str str)))) -> (fn (wt/WebReq wt/ReqEnv) wt/WebResp)
   (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
     (let ((p (wt/webreq-path req)))
@@ -42,6 +43,19 @@
         ((equal p "/page/w4")
          (wt/make-webresp 200 hh nil
            (wt/RespHtml (wh/html-render-id-table-safe "Page " 4 100 12 "User #" "" "/u/" 0 "" "view")) nil))
+        ((equal p "/page/small")
+         (wt/make-webresp 200 hh nil (wt/RespHtml (wh/html-render-safe (wh/h-el 'p nil (list (wh/h-text "hi"))))) nil))
+        ((equal p "/page/empty")
+         (wt/make-webresp 200 hh nil (wt/RespHtml (wh/html-render-safe (wh/h-frag nil))) nil))
+        ((equal p "/page/deferred")
+         (wt/make-webresp 200 hh nil
+           (wt/RespHtml (wh/html-render-table-page-safe "Def" 10 4
+                          (lambda ((i i64)) -> str (cat "Row " (str i)))
+                          (lambda ((i i64)) -> str (cat "/r/" (str i)))
+                          "go"))
+           nil))
+        ((equal p "/page/204")
+         (wt/make-webresp 204 hh nil (wt/RespHtml (wh/html-render-safe (wh/h-text "must not escape"))) nil))
         ((equal p "/created")
          (wt/make-webresp 201 jh nil (wt/RespBytes "{\"created\":true}") nil))
         ((equal p "/nocontent")
@@ -136,32 +150,48 @@
           (chk (cat lb " handled") (fx= (h1/h1conn-handled cb1) (h1/h1conn-handled ca1)))
           (check-ka-cl-tails-loop (fx+ lo 1) hi ca1 cra1 cb1 crb1 opts-cap opts-live now-ns env handler))))))
 
-;; Verify consecutive warm RespHtml requests with pointer-identical headers invoke write3-fn directly
-;; (both full 2-span write AND 97-byte partial write + clean drain), forbidding fallback to write-fn on the write step.
+;; Verify consecutive warm RespHtml requests with pointer-identical headers invoke write3-fn directly with
+;; 3-span `prefix + cl_tail + body` (full write, 97B partial-in-head, partial-in-body, small <128B, empty 0B,
+;; deferred TablePage, 204 bodyless, and over-max-resp 500), forbidding fallback to write-fn on fast hits.
 (def- test-warm-resphtml-mv3 ((hh (list (pair str str)))
                               (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
   (let* ((opts-cap (h1/make-h1opts 100 5000 30000 30000 65536 262144 262144 nil t))
          (opts-live (h1/make-h1opts 100 5000 30000 30000 65536 262144 262144 nil nil))
+         (opts-tiny-max (h1/make-h1opts 100 5000 30000 30000 65536 262144 512 nil nil))
+         (opts-tiny-cap (h1/make-h1opts 100 5000 30000 30000 65536 262144 512 nil t))
          (env0 (h1/web-h1-env-at nil 2000000 1700000000))
          (w4 "GET /page/w4 HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (wsmall "GET /page/small HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (wempty "GET /page/empty HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (wdef "GET /page/deferred HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (w204 "GET /page/204 HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
          ;; Reference wire bytes from h1/web-h1-conn-step on warm /page/w4.
          (ra0 (h1/web-h1-conn-step (h1/web-h1-conn-new 0 60 60 "127.0.0.1" 1000000 opts-cap)
                 (h1/default-h1-credit) opts-cap w4 0 (len w4) nil 2000000 0 handler (full-w1)))
          (ra1 (h1/web-h1-conn-step (h1/h1stepres-conn ra0) (h1/h1stepres-credit ra0)
                 opts-cap w4 0 (len w4) nil 2000000 0 handler (full-w1)))
          (want (h1/h1stepres-tx-out ra1))
-         ;; Abort if fallback write-fn is invoked when the 2-span RespHtml write3-fn path must fire.
+         ;; Abort if fallback write-fn is invoked when the 3-span RespHtml write3-fn path must fire.
          (w1-forbid (lambda ((_s str) (_off i64) (_n i64)) -> i64
                       (error "uk_h1_fast_test FAIL: warm RespHtml fell back to write-fn instead of write3-fn")))
          (w3-full-chk (lambda ((a str) (b str) (c str)) -> i64
-                        (chk "warm RespHtml full b empty" (equal b ""))
-                        (chk "warm RespHtml full head+body nonempty" (and (fx> (len a) 0) (fx> (len c) 0)))
-                        (chk "warm RespHtml full exact wire" (equal (cat a c) want))
-                        (fx+ (len a) (len c))))
+                        (chk "warm RespHtml full 3-span nonempty"
+                          (and (fx> (len a) 0) (fx> (len b) 0) (fx> (len c) 0)))
+                        (chk "warm RespHtml full exact wire" (equal (cat a b c) want))
+                        (fx+ (len a) (fx+ (len b) (len c)))))
          (w3-part97-chk (lambda ((a str) (b str) (c str)) -> i64
-                          (chk "warm RespHtml part97 b empty" (equal b ""))
-                          (chk "warm RespHtml part97 exact wire" (equal (cat a c) want))
-                          97)))
+                          (chk "warm RespHtml part97 3-span nonempty"
+                            (and (fx> (len a) 0) (fx> (len b) 0) (fx> (len c) 0)))
+                          (chk "warm RespHtml part97 exact wire" (equal (cat a b c) want))
+                          97))
+         (w3-part-body-chk (lambda ((a str) (b str) (c str)) -> i64
+                             (chk "warm RespHtml part-body exact wire" (equal (cat a b c) want))
+                             (fx+ (len a) (fx+ (len b) 17)))))
+    (chk "W4 cached prefix keeps user fields and only canonical framing"
+      (equal want (cat "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-html: 1\r\n"
+                       "Date: Tue, 14 Nov 2023 22:13:20 GMT\r\nx-content-type-options: nosniff\r\ncontent-length: "
+                       (let ((body (wh/safehtml-bytes (wh/html-render-id-table-safe "Page " 4 100 12 "User #" "" "/u/" 0 "" "view"))))
+                         (cat (str (len body)) "\r\nconnection: keep-alive\r\n\r\n" body)))))
     ;; Warm connection on pointer-identical hh with first /page/w4 request.
     (mv-let (c1 cr1 _cons0 _fl0 _hc0)
       (ukf/web-h1-conn-step-mv3 (h1/web-h1-conn-new 0 61 61 "127.0.0.1" 1000000 opts-live)
@@ -174,7 +204,7 @@
         (chk "warm RespHtml full flags 0" (fx= fl2 0))
         (chk "warm RespHtml full hcalls 1" (fx= hc2 1))
         (chk "warm RespHtml full handled +1" (fx= (h1/h1conn-handled c2) (fx+ (h1/h1conn-handled c1) 1)))
-        ;; 3rd consecutive warm RespHtml (97B partial write): must invoke w3-part97-chk and queue exact remainder.
+        ;; 3rd consecutive warm RespHtml (97B partial write in head): must invoke w3-part97-chk and queue exact remainder.
         (mv-let (c3 cr3 cons3 fl3 hc3)
           (ukf/web-h1-conn-step-mv3 c2 cr2 opts-live w4 0 (len w4) nil 2000000 env0 handler w1-forbid w3-part97-chk)
           (chk "warm RespHtml part97 consumed" (fx= cons3 (len w4)))
@@ -188,7 +218,44 @@
             (chk "warm RespHtml part97 drain pending 0"
               (fx= (h1/h1conn-tx-pending-bytes (h1/h1stepres-conn dr-head)) 0))
             (chk "warm RespHtml part97 drain idle phase 0"
-              (fx= (h1/h1conn-phase (h1/h1stepres-conn dr-head)) 0))))))))
+              (fx= (h1/h1conn-phase (h1/h1stepres-conn dr-head)) 0))
+            ;; 4th warm RespHtml (partial write past head into body): must queue only body remainder.
+            (mv-let (c4 cr4 _cons4 fl4 _hc4)
+              (ukf/web-h1-conn-step-mv3 (h1/h1stepres-conn dr-head) (h1/h1stepres-credit dr-head)
+                opts-live w4 0 (len w4) nil 2200000 env0 handler w1-forbid w3-part-body-chk)
+              (chk "warm RespHtml part-body want-tx bit" (fx= (fxand fl4 1) 1))
+              (let* ((dr-body (h1/web-h1-conn-step c4 cr4 opts-cap "" 0 0 nil 2300000 0 handler (full-w1)))
+                     (pend (h1/h1conn-tx-pending-bytes c4)))
+                (chk "only remaining body bytes pending" (fx= pend (fx- (len want) (fx+ (string-find want "\r\n\r\n" 0) 21))))
+                (chk "warm RespHtml part-body drain exact suffix"
+                  (equal (h1/h1stepres-tx-out dr-body) (sub want (fx- (len want) pend) (len want))))
+                (chk "warm RespHtml part-body drain idle"
+                  (fx= (h1/h1conn-tx-pending-bytes (h1/h1stepres-conn dr-body)) 0))))))))
+    ;; Lockstep parity across warm small (<128B), empty (0B), deferred TablePage, and 204 bodyless RespHtml.
+    (mv3-lockstep "mv3-resphtml-variants"
+      (h1/web-h1-conn-new 0 62 62 "127.0.0.1" 1000000 opts-live) (h1/default-h1-credit)
+      (h1/web-h1-conn-new 0 62 62 "127.0.0.1" 1000000 opts-live) (h1/default-h1-credit)
+      opts-live (list w4 wsmall wempty wdef w4 w204 wsmall w4) 0 2000000 env0 handler (full-w1) (full-w3))
+    ;; Lockstep parity for max-resp-bytes overflow on warm RespHtml (must emit 500 + close).
+    (let* ((wa0 (h1/web-h1-conn-step (h1/web-h1-conn-new 0 63 63 "127.0.0.1" 1000000 opts-tiny-cap)
+                  (h1/default-h1-credit) opts-tiny-cap wsmall 0 (len wsmall) nil 2000000 0 handler (full-w1)))
+           (wa1 (h1/web-h1-conn-step (h1/h1stepres-conn wa0) (h1/h1stepres-credit wa0)
+                  opts-tiny-cap w4 0 (len w4) nil 2000000 0 handler (full-w1))))
+      (mv-let (wb0 crb0 _c0 _f0 _h0)
+        (ukf/web-h1-conn-step-mv3 (h1/web-h1-conn-new 0 63 63 "127.0.0.1" 1000000 opts-tiny-max)
+          (h1/default-h1-credit) opts-tiny-max wsmall 0 (len wsmall) nil 2000000 env0 handler (full-w1) (full-w3))
+        (mv-let (wb1 crb1 cons1 fl1 hc1)
+          (ukf/web-h1-conn-step-mv3 wb0 crb0 opts-tiny-max w4 0 (len w4) nil 2000000 env0 handler
+            (lambda ((s str) (off i64) (n i64)) -> i64
+              (chk "warm RespHtml over-max 500 wire" (equal (sub s off (fx+ off n)) (h1/h1stepres-tx-out wa1)))
+              n)
+            (full-w3))
+          (chk "warm RespHtml over-max consumed" (fx= cons1 (h1/h1stepres-consumed wa1)))
+          (chk "warm RespHtml over-max flags" (fx= fl1 (mv-flags wa1)))
+          (chk "warm RespHtml over-max closed" (fx= (fxand fl1 4) 4))
+          (chk "warm RespHtml over-max hcalls" (fx= hc1 (h1/h1stepres-handler-calls wa1)))
+          (chk "warm RespHtml over-max credit"
+            (fx= (h1/h1credit-used-bytes crb1) (h1/h1credit-used-bytes (h1/h1stepres-credit wa1)))))))))
 
 ;; Test all mv3 lockstep modes (full, capped 97B partial, max-ka exhaustion, KA-CL-TAILS table, and 0..128 parity).
 (def- test-mv3-lockstep ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
@@ -390,7 +457,7 @@
 (def- room-w1 ((room i64)) -> (fn (str i64 i64) i64)
   (lambda ((_s str) (_o i64) (n i64)) -> i64 (if (or (fx= n 0) (fx> n room)) room n)))
 
-;; With no credit left and `room` below the response size, both mv3 write paths (small 3-span body, and 2-span RespHtml)
+;; With no credit left and `room` below the response size, both mv3 write paths (small body and flat RespHtml)
 ;; must park the unconsumed request instead of cutting it; full room then serves it without charging credit.
 (def- check-mv3-no-credit ((label str) (rq str) (sat h1/H1Credit) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
   (let* ((opts (h1/default-h1-opts)) (env0 (h1/web-h1-env-at nil 2000000 0)) (n (len rq))
@@ -456,6 +523,180 @@
     (check-one-call "MV3 warm bytes" t t big edge handler)
     (check-one-call "MV3 cold html" nil t w4 edge handler)))
 
+;; Serialize independently of both engine fast paths, including any eligible informational response.
+(def- html-wire ((r wt/WebResp) (head bool) (ka bool)) -> str
+  (match (h1/web-serialize-h1-response r head ka)
+    ((res/Ok w) (cat (h1/web-serialize-h1-early-hints r) w))
+    ((res/Err _) (h1/build-err-wire 500 "Internal Server Error"))))
+
+;; Offer zero room to force retention, then drain through the capturing writer. Assert which callback was used,
+;; not just that the final connection state agrees. Reuse the same document and headers across requests.
+(def- check-html-wire ((warm wt/WebResp) (r wt/WebResp) (head bool) (ka bool) (direct bool) (over bool)) -> bool !try
+  (let* ((get "GET /page HTTP/1.1\r\nHost: h\r\n\r\n")
+         (rq (cond (head "HEAD /page HTTP/1.1\r\nHost: h\r\n\r\n") (ka get) (t "GET /page HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")))
+         (ref (html-wire r head ka)) (want (if over (h1/build-err-wire 500 "Internal Server Error") ref))
+         (limit (cond (over (fx- (len ref) 1)) (direct (len ref)) (t 262144)))
+         (opts (h1/make-h1opts 100 5000 30000 30000 65536 262144 limit t nil))
+         (env (h1/web-h1-env-at nil 2000000 0)) (h (lambda ((_q wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp r))
+         (s (h1/web-h1-conn-step (h1/web-h1-conn-new 0 81 81 "127.0.0.1" 0 opts) (h1/default-h1-credit)
+              (h1/default-h1-opts) get 0 (len get) nil 1000000 0 (lambda ((_q wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp warm) (full-w1))))
+    (mv-let (c cr took fl hc)
+      (ukf/web-h1-conn-step-mv3 (h1/h1stepres-conn s) (h1/h1stepres-credit s) opts rq 0 (len rq) nil 2000000 env h
+        (lambda ((_s str) (_o i64) (_n i64)) -> i64 (chk "unexpected HTML fallback" (not direct)) 0)
+        (lambda ((a str) (b str) (body str)) -> i64
+          (chk "unexpected HTML direct write" direct)
+          (chk "three spans match public serializer" (equal (cat a b body) want)) 0))
+      (chk "HTML pending intact" (and (fx= took (len rq)) (fx= hc 1) (fx= (fxand fl 1) 1) (fx= (h1/h1conn-tx-pending-bytes c) (len want))))
+      (let ((dr (h1/web-h1-conn-step c cr (h1/h1-opts-with-capture opts t) "" 0 0 nil 3000000 0 h (full-w1))))
+        (chk "HTML byte-exact drain" (equal (h1/h1stepres-tx-out dr) want))
+        (chk "HTML drain releases queued backing" (and (fx= (h1/h1credit-tx-bytes (h1/h1stepres-credit dr)) 0)
+          (fx= (h1/h1credit-ctrl-used (h1/h1stepres-credit dr)) 0)))
+        (chk "HTML drain close policy" (eq (h1/h1stepres-closed dr) (or (not ka) over (string-eq-at want 0 "HTTP/1.1 500 "))))))))
+
+;; Exercise both sides of table and decimal length transitions at the exact wire cap and one byte below it.
+(def- html-limits ((ns (list i64)) (hh (list (pair str str)))) -> bool !try
+  (if (null ns) t
+    (let* ((n (car ns)) (doc (wh/html-render-safe (wh/h-text (make-body n 0 (strbuf-new n)))))
+           (r (wt/make-webresp 200 hh nil (wt/RespHtml doc) nil)))
+      (chk "HTML fixture length" (fx= (wh/safehtml-byte-len doc) n))
+      (check-html-wire r r nil t t nil)
+      (check-html-wire r r nil t nil t)
+      (html-limits (cdr ns) hh))))
+
+;; Deferred table page of `rows` rows, rendered again for every response.
+(def- table-doc ((rows i64)) -> wh/SafeHtml
+  (wh/html-render-table-page-safe "Page" 0 rows (lambda ((i i64)) -> str (cat "Row " (str i)))
+    (lambda ((i i64)) -> str (cat "/r/" (str i))) "go"))
+
+;; Cached non-200 statuses are allowed only on an exact match. HEAD, bodyless, hints and changed headers stay generic.
+(def- test-html-wire ((hh (list (pair str str)))) -> bool !try
+  (let* ((doc (wh/html-render-safe (wh/h-text "<body>&"))) (b (wt/RespHtml doc)) (ok (wt/make-webresp 200 hh nil b nil))
+         (nf (wt/make-webresp 404 hh nil b nil)) (empty (wt/make-webresp 204 hh nil b nil))
+         (hint (wt/resp-with-early-hints ok (match (wt/early-hint-link "</app.css>; rel=preload; as=style")
+                 ((res/Ok eh) (list eh)) ((res/Err e) (error e)))))
+         (bad (wt/make-webresp 200 (cons (cons "x-bad" "a\r\nb: c") hh) nil b nil))
+         (other (wt/make-webresp 200 (cons (cons "x-new" "yes") hh) nil b nil))
+         (leaf (wh/html-render-safe (wh/h-text (make-body 1024 0 (strbuf-new 1024)))))
+         (multi (wh/html-dx-render-flat (cat "m" (wh/html-prog-char 0) "m" (wh/html-prog-char 1)) nil nil (list leaf leaf) 256))
+         (deferred (table-doc 4)) (bytes (wt/make-webresp 200 (json-hdrs) nil (wt/RespBytes (make-body 6000 0 (strbuf-new 6000))) nil)))
+    (chk "streamed documents are not flat" (and (null (wh/safehtml-flat-bytes multi)) (null (wh/safehtml-flat-bytes deferred))))
+    (check-html-wire ok (wt/make-webresp 200 hh nil (wt/RespHtml multi) nil) nil t nil nil)
+    (check-html-wire ok (wt/make-webresp 200 hh nil (wt/RespHtml deferred) nil) nil t nil t)
+    (check-html-wire ok (wt/make-webresp 200 (cons (cons "x-new" "yes") hh) nil (wt/RespHtml deferred) nil) nil t nil nil)
+    (check-html-wire bytes bytes nil t nil nil)
+    (html-limits (list 0 9 10 99 100 127 128 999 1000 9999 10000 65536 100000) hh)
+    (check-html-wire ok ok t t nil nil)
+    (check-html-wire ok ok nil nil nil nil)
+    (check-html-wire ok nf nil t nil nil)
+    (check-html-wire nf nf nil t t nil)
+    (check-html-wire empty empty nil t nil nil)
+    (check-html-wire hint hint nil t nil nil)
+    (check-html-wire ok other nil t nil nil)
+    (check-html-wire ok bad nil t nil nil)))
+
+;; Add one to the counter at byte `off` of `cnt`, then return `n`.
+(def- bump ((cnt i64) (off i64) (n i64)) -> i64 !ffi
+  (progn (ffi-write-u64 cnt off (fx+ (ffi-read-i64-fx cnt off) 1)) n))
+
+;; Step a warm page `r` once over a transport that takes `room` bytes: one fused write3, no plain write, and a charge for
+;; only the `nodes` spans still queued. A cut in the head keeps every span, a later one only the body. Then drain it.
+(def- check-fused ((label str) (r wt/WebResp) (nodes i64) (room i64)) -> bool (!ffi !try)
+  (let* ((opts (h1/default-h1-opts)) (rq "GET /page HTTP/1.1\r\nHost: h\r\n\r\n") (want (html-wire r nil t)) (tot (len want))
+         (hlen (fx+ (string-find want "\r\n\r\n" 0) 4)) (cnt (ffi-alloc-buf 16)) (_z (ffi-write-u64 cnt 0 0)) (_y (ffi-write-u64 cnt 8 0))
+         (h (lambda ((_q wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp r))
+         (s (h1/web-h1-conn-step (h1/web-h1-conn-new 0 83 83 "127.0.0.1" 0 opts) (h1/default-h1-credit) opts rq 0 (len rq) nil 1000000 0 h (full-w1)))
+         (used (h1/h1credit-used-bytes (h1/h1stepres-credit s))) (left (fx- tot room)) (node (h1/H1-CHUNK-NODE-OVERHEAD))
+         (back (cond ((fx= left 0) 0) ((fx< room hlen) (fx+ tot (fx* nodes node))) (t (fx+ (fx- tot hlen) node)))) (lb (cat label " at " (str room))))
+    (mv-let (c cr took fl hc)
+      (ukf/web-h1-conn-step-mv3 (h1/h1stepres-conn s) (h1/h1stepres-credit s) opts rq 0 (len rq) nil 2000000 (h1/web-h1-env-at nil 2000000 0) h
+        (lambda ((_s str) (_o i64) (n i64)) -> i64 (bump cnt 0 n))
+        (lambda ((a str) (b str) (body str)) -> i64 (chk (cat lb " spans") (equal (cat a b body) want)) (bump cnt 8 room)))
+      (let ((plain (ffi-read-i64-fx cnt 0)) (fused (ffi-read-i64-fx cnt 8)))
+        (ffi-free-buf cnt 16)
+        (chk (cat lb " is one write3 and no write") (and (fx= plain 0) (fx= fused 1))))
+      (chk (cat lb " state") (and (fx= took (len rq)) (fx= hc 1) (fx= fl (if (fx= left 0) 0 1)) (fx= (h1/h1conn-handled c) 2) (fx= (h1/h1conn-tx-pending-bytes c) left)))
+      (chk (cat lb " charge") (and (fx= (h1/h1credit-tx-bytes cr) back) (fx= (h1/h1credit-used-bytes cr) (fx+ used back))))
+      (let ((dr (h1/web-h1-conn-step c cr (h1/h1-opts-with-capture opts t) "" 0 0 nil 3000000 0 h (full-w1))))
+        (chk (cat lb " drain") (and (equal (h1/h1stepres-tx-out dr) (sub want room tot)) (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit dr)) used)))))
+    ;; The engine's own fast path rebuilds the same spans from the packed response, so a cut costs the same there.
+    (mv-let (_c cr _t _f _h)
+      (h1/web-h1-conn-step-mv (h1/h1stepres-conn s) (h1/h1stepres-credit s) opts rq 0 (len rq) nil 2000000 (h1/web-h1-env-at nil 2000000 0) h (cap-w1 1))
+      (chk (cat lb " engine charge") (fx= (h1/h1credit-tx-bytes cr) (fx+ tot (fx* nodes node)))))))
+
+;; Check every kind of cut of one page: nothing, one byte, around the end of the head, one byte short, and none.
+(def- check-fused-cuts ((label str) (r wt/WebResp) (nodes i64)) -> bool (!ffi !try)
+  (let* ((want (html-wire r nil t)) (tot (len want)) (hlen (fx+ (string-find want "\r\n\r\n" 0) 4)))
+    (check-fused label r nodes 0)
+    (check-fused label r nodes 1)
+    (check-fused label r nodes (fx- hlen 1))
+    (check-fused label r nodes hlen)
+    (check-fused label r nodes (fx- tot 1))
+    (check-fused label r nodes tot)))
+
+;; Flat, empty and deferred pages all leave in one fused call. An empty page queues its head alone, so it pays for one node.
+(def- test-fused-html ((hh (list (pair str str)))) -> bool (!ffi !try)
+  (let ((page (lambda ((d wh/SafeHtml)) -> wt/WebResp (wt/make-webresp 200 hh nil (wt/RespHtml d) nil)))
+        (cap (h1/h1-opts-with-capture (h1/default-h1-opts) t)) (rq "GET /page HTTP/1.1\r\nHost: h\r\n\r\n"))
+    (check-fused-cuts "flat page" (page (wh/html-render-safe (wh/h-text "<body>&"))) 2)
+    (check-fused-cuts "empty page" (page (wh/html-render-safe (wh/h-frag nil))) 1)
+    (check-fused-cuts "deferred page" (page (table-doc 4)) 2)
+    (check-fused-cuts "large deferred page" (page (table-doc 100)) 2)
+    ;; Captured output is collected from the plain writer, so it never takes the fused call.
+    (let* ((h (lambda ((_q wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp (page (table-doc 4))))
+           (s (h1/web-h1-conn-step (h1/web-h1-conn-new 0 84 84 "127.0.0.1" 0 cap) (h1/default-h1-credit) cap rq 0 (len rq) nil 1000000 0 h (full-w1))))
+      (mv-let (_c _cr took fl hc)
+        (ukf/web-h1-conn-step-mv3 (h1/h1stepres-conn s) (h1/h1stepres-credit s) cap rq 0 (len rq) nil 2000000 (h1/web-h1-env-at nil 2000000 0) h (full-w1)
+          (lambda ((_a str) (_b str) (_d str)) -> i64 (error "uk_h1_fast_test FAIL: captured page took write3")))
+        (chk "captured deferred page" (and (fx= took (len rq)) (fx= fl 0) (fx= hc 1)))))))
+
+;; A warm GET passes the small-TX guard here. One byte short of the full two-node reservation must still park
+;; before write3, even if a partial write would fit. Retry the untouched request with two more pipelined behind it.
+(def- test-html-credit ((hh (list (pair str str))) (doc wh/SafeHtml)) -> bool !try
+  (let* ((opts (h1/default-h1-opts)) (cap (h1/h1-opts-with-capture opts t)) (env (h1/web-h1-env-at nil 2000000 0))
+         (rq "GET /large HTTP/1.1\r\nHost: h\r\n\r\n") (burst (cat rq rq rq))
+         (r (wt/make-webresp 200 hh nil (wt/RespHtml doc) nil)) (want (html-wire r nil t))
+         (h (lambda ((_q wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp r))
+         (s (h1/web-h1-conn-step (h1/web-h1-conn-new 0 82 82 "127.0.0.1" 0 opts) (h1/default-h1-credit)
+              opts rq 0 (len rq) nil 1000000 0 h (full-w1))) (c (h1/h1stepres-conn s))
+         (back (fx+ (len want) 128)) (line (h1/h1-safe-line opts 2097152)) (used (fx- line back))
+         (exact (h1/make-h1credit 2097152 used 65536 0 800000 0 0))
+         (short (h1/make-h1credit 2097152 (fx+ used 1) 65536 0 800000 0 0))
+         (probe (lambda ((_s str) (_o i64) (n i64)) -> i64 (chk "no prefix while parked" (fx= n 0)) (fx- (len want) 1)))
+         (never (lambda ((_a str) (_b str) (_c str)) -> i64 (error "unreserved write3"))))
+    (chk "credit straddles TX line" (and (h1/h1-small-tx-ok short opts) (not (h1/h1-tx-credit-ok short opts back))
+      (h1/h1-tx-credit-ok exact opts back)))
+    ;; The same document as a POST result may queue right up to the last byte of U. Never replay its handler. A deferred
+    ;; page is capped by an estimate of its head, so only flat HTML can be that large.
+    (if (null (wh/safehtml-flat-bytes doc)) t
+      (let* ((post "POST /large HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nx")
+             (po (h1/make-h1opts 100 5000 30000 30000 65536 262144 (len want) t nil))
+             (pu (fx- 2097152 (h1/h1-resp-reserve po 2097152))) (pre (h1/make-h1credit 2097152 pu 65536 0 800000 0 0)))
+        (mv-let (q qc took fl hc)
+          (ukf/web-h1-conn-step-mv3 c pre po post 0 (len post) nil 2000000 env h (cap-w1 0) never)
+          (chk "POST can use all of U" (and (fx= took (len post)) (fx= hc 1) (fx= (fxand fl 1) 1) (fx= (h1/h1credit-used-bytes qc) 2097152)))
+          (let ((dr (h1/web-h1-conn-step q qc (h1/h1-opts-with-capture po t) "" 0 0 nil 3000000 0 h (full-w1))))
+            (chk "POST drains intact without replay" (and (equal (h1/h1stepres-tx-out dr) want) (fx= (h1/h1stepres-handler-calls dr) 0)
+              (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit dr)) pu)))))))
+    (mv-let (q qc took fl hc)
+      (ukf/web-h1-conn-step-mv3 c exact opts rq 0 (len rq) nil 2000000 env h probe (cap-w3 1))
+      (chk "exact credit admits full backing" (and (fx= took (len rq)) (fx= fl 1) (fx= hc 1) (fx= (h1/h1credit-used-bytes qc) line)))
+      (let ((dr (h1/web-h1-conn-step q qc cap "" 0 0 nil 3000000 0 h (full-w1))))
+        (chk "short write drains once" (and (equal (h1/h1stepres-tx-out dr) (sub want 1 (len want)))
+          (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit dr)) used)))))
+    (mv-let (p pc took fl hc)
+      (ukf/web-h1-conn-step-mv3 c short opts rq 0 (len rq) nil 2000000 env h probe never)
+      (chk "one byte short parks" (and (fx= took 0) (fx= fl 3) (fx= hc 0) (h1/h1conn-parked-p p) (equal pc short)))
+      (let* ((wait (h1/web-h1-conn-step p pc cap burst 0 (len burst) nil 3000000 0 h probe))
+             (go (h1/web-h1-conn-step (h1/h1stepres-conn wait) pc cap burst 0 (len burst) nil 4000000 0 h (room-w1 (len want)))))
+        (chk "pipeline stays unconsumed" (and (fx= (h1/h1stepres-consumed wait) 0) (equal (h1/h1stepres-tx-out wait) "")))
+        (chk "complete pipeline resumes on room alone" (and (fx= (h1/h1stepres-consumed go) (len burst))
+          (fx= (h1/h1stepres-handler-calls go) 3) (equal (h1/h1stepres-tx-out go) (cat want want want))
+          (fx= (h1/h1credit-tx-bytes (h1/h1stepres-credit go)) 800000)))
+        ;; A pipeline can evict the single-request memo. Account for that release, not just queued TX.
+        (chk "pipeline returns all non-cache credit"
+          (fx= (fx- (h1/h1credit-used-bytes (h1/h1stepres-credit go)) (h1/h1conn-cache-bytes (h1/h1stepres-conn go)))
+               (fx- (fx+ used 1) (h1/h1conn-cache-bytes c))))))))
+
 ;; Run all uk_h1_fast differential and unit checks.
 (def main () -> str (!ffi !try)
   (let* ((jh (json-hdrs))
@@ -463,6 +704,10 @@
          (handler (make-handler jh hh)))
     (test-mv3-lockstep handler)
     (test-warm-resphtml-mv3 hh handler)
+    (test-html-wire hh)
+    (test-fused-html hh)
+    (test-html-credit hh (wh/html-render-safe (wh/h-text (make-body 65536 0 (strbuf-new 65536)))))
+    (test-html-credit hh (table-doc 100))
     (test-spsc-fast-helpers jh handler)
     (test-mv3-edge-guards jh handler)
     (check-mv3-no-credit "mv3 small" "GET /kv/42 HTTP/1.1\r\nHost: ex.com\r\n\r\n" (h1/make-h1credit 2097152 2097152 65536 0 0 0 0) handler)

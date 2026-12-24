@@ -1883,6 +1883,53 @@
                  "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 131072\r\n\r\nx" 16384 (fixed-handler "ok"))))
         (and (h1/h1stepres-want-credit s) (fx= (h1/h1stepres-consumed s) 0))))))
 
+;; Control replies to HEAD have the GET representation length but stop at the empty line, even across a short write.
+(def- head-error ((st i64) (msg str)) -> str
+  (match (h1/web-serialize-h1-response (wt/resp-text st msg) t nil) ((res/Ok s) s) ((res/Err e) (error e))))
+
+;; Exercise HEAD suppression beyond the normal serializer: split method, 413, invalid response, cap failure, park and timeout.
+(def- test-head-control ((h (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (test-opts)) (c (h1/web-h1-conn-new 0 88 88 "127.0.0.1" 1000000 opts)) (cr (h1/default-h1-credit))
+         (hd "HEAD /table/7 HTTP/1.1\r\nHost: h\r\n\r\n") (crash "HEAD /crash HTTP/1.1\r\nHost: h\r\n\r\n")
+         (err (head-error 500 "Internal Server Error")) (part (room-step c cr opts crash 7 h))
+         (dr (drain-tx-loop (h1/h1stepres-conn part) (h1/h1stepres-credit part) opts 4000000 0
+               (list (h1/h1stepres-tx-out part)) 0 h (full-writer)))
+         (too-big "HEAD /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 300000\r\n\r\n")
+         (tr (feed-trickle-loop c cr opts too-big 0 (len too-big) 2000000 nil 0 h (full-writer)))
+         (warm (room-step c cr opts hd 4096 h)) (wc (h1/h1stepres-conn warm))
+         (sat (h1/make-h1credit 2097152 2097152 65536 0 1572864 0 0)) (park (room-step wc sat opts hd 0 h))
+         (expired (h1/web-h1-conn-check-timeouts (h1/h1stepres-conn park) sat opts 40000000000 (full-writer)))
+         (get "GET /crash HTTP/1.1\r\nHost: h\r\n\r\n") (pipe (room-step c cr opts (cat hd get) 4096 h)))
+    (chk "HEAD 500 partial drain is head only" (and (equal (at dr 3) err) (fx= (h1/h1credit-ctrl-used (at dr 2)) 0)))
+    (chk "HEAD response cap 500" (equal (h1/h1stepres-tx-out (room-step c cr (resp-opts 16) hd 4096 h)) err))
+    (chk "split HEAD 413" (and (equal (at tr 2) (head-error 413 "Content Too Large")) (fx= (at tr 3) 0)))
+    (chk "parked HEAD 503" (and (parked-step-p park sat) (equal (h1/h1stepres-tx-out expired) (head-error 503 "Service Unavailable"))))
+    (chk "HEAD suppression never leaks to next GET" (equal (h1/h1stepres-tx-out pipe)
+      (cat (oracle-wire hd t h) (h1/build-err-wire 500 "Internal Server Error"))))))
+
+;; HEAD must survive every rebuild of the receive state: a body that starts beside its head, one that goes on in a later
+;; segment, and a refusal before the connection is admitted. Each then fails with a 408, 400 or 503 that has no body.
+(def- test-head-split-control ((h (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (test-opts)) (cr (h1/default-h1-credit)) (c (h1/web-h1-conn-new 0 89 89 "127.0.0.1" 1000000 opts))
+         (late (lambda ((s h1/H1StepRes)) -> str
+                 (h1/h1stepres-tx-out (h1/web-h1-conn-check-timeouts (h1/h1stepres-conn s) (h1/h1stepres-credit s) opts 40000000000 (full-writer)))))
+         (eof (lambda ((s h1/H1StepRes) (rq str)) -> str
+                (h1/h1stepres-tx-out (h1/web-h1-conn-step (h1/h1stepres-conn s) (h1/h1stepres-credit s) opts rq 0 (len rq) t 4000000 0 h (full-writer)))))
+         (e408 (head-error 408 "Request Timeout")) (e400 (head-error 400 "Bad Request"))
+         (hd "HEAD /table/7 HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n") (get "GET /crash HTTP/1.1\r\nHost: h\r\n\r\n")
+         (s1 (room-step c cr opts (cat hd "ab") 4096 h)) (s2 (room-step (h1/h1stepres-conn s1) (h1/h1stepres-credit s1) opts "cd" 4096 h))
+         (done (room-step (h1/h1stepres-conn s2) (h1/h1stepres-credit s2) opts (cat "efghij" get) 4096 h))
+         (full (h1/make-h1credit 2097152 2097152 65536 0 0 0 0)) (no-head (room-step c full opts hd 4096 h)) (no-get (room-step c full opts get 4096 h)))
+    (chk "HEAD body stays open" (and (fx= (h1/h1conn-phase (h1/h1stepres-conn s1)) (h1/H1-PHASE-BODY)) (fx= (h1/h1conn-phase (h1/h1stepres-conn s2)) (h1/H1-PHASE-BODY))))
+    (chk "HEAD with a started body: 408 and 400 are head only" (and (equal (late s1) e408) (equal (eof s1 "") e400)))
+    (chk "HEAD with a continued body: 408 and 400 are head only" (and (equal (late s2) e408) (equal (eof s2 "") e400) (equal (eof s1 "cd") e400)))
+    (chk "split HEAD does not mute the next GET" (equal (h1/h1stepres-tx-out done)
+      (cat (oracle-wire (cat hd "abcdefghij") t h) (h1/build-err-wire 500 "Internal Server Error"))))
+    (chk "HEAD and GET refused before admission" (and (not (h1/h1conn-admitted (h1/h1stepres-conn no-head))) (fx= (h1/h1stepres-consumed no-head) 0)
+      (h1/h1stepres-want-credit no-head) (not (h1/h1conn-admitted (h1/h1stepres-conn no-get)))))
+    (chk "refused HEAD 503 is head only" (equal (late no-head) (head-error 503 "Service Unavailable")))
+    (chk "refused GET 503 keeps its body" (equal (late no-get) (h1/build-err-wire 503 "Service Unavailable")))))
+
 ;; Run all H1 engine parity, streaming, containment, and 768-slot credit-stress tests.
 (def main () -> str !try
   (let* ((r (make-test-router))
@@ -1892,6 +1939,8 @@
     (test-parity-and-fast-path handler)
     (test-trickle-pipeline-100-maxka handler)
     (test-errors-timeouts-containment handler)
+    (test-head-control handler)
+    (test-head-split-control handler)
     (test-partial-write-streaming handler)
     (test-credit-stress-768 handler)
     (test-tx-budget-and-trickle-cap handler)

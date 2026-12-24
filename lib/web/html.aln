@@ -10,7 +10,7 @@
   (export
     HtmlAttr AAttr AUrl AData AAria ABool
     HtmlNode HText HElem HFrag HJsonScript HScriptBootstrap
-    SafeHtml safehtml-bytes safehtml-byte-len safehtml-chunks-list safehtml-part-count safehtml-push-part!
+    SafeHtml safehtml-bytes safehtml-flat-bytes safehtml-byte-len safehtml-chunks-list safehtml-part-count safehtml-push-part!
     SafeHtmlBuilder html-builder-new html-sb-open html-sb-attr html-sb-attr-url html-sb-attr-id html-sb-end-open
     html-sb-text html-sb-int html-sb-close html-sb-finish
     HTML-MAX-BUILDER-BYTES html-builder-new-with-limit html-sb-finish-checked
@@ -59,6 +59,10 @@
   ;; Materialize a non-deferred SafeHtml's raw bytes (zero-copy when already a single string).
   (def- doc-raw-str ((doc SafeHtml)) -> str
     (if (null (safehtml-chunks doc)) (safehtml-raw doc) (bytes-concat (safehtml-chunks doc))))
+
+  ;; Borrow immutable bytes only when already contiguous. Leave deferred and chunked documents to the streaming serializer.
+  (def safehtml-flat-bytes ((doc SafeHtml)) -> (? str)
+    (if (and (null (safehtml-page doc)) (null (safehtml-chunks doc))) (safehtml-raw doc) nil))
 
   ;; Exact byte length of a non-deferred SafeHtml without concatenating chunks (-1 for deferred TablePage).
   (def safehtml-byte-len ((doc SafeHtml)) -> i64

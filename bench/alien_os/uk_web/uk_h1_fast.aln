@@ -78,43 +78,48 @@
       "124\r\nconnection: keep-alive\r\n\r\n" "125\r\nconnection: keep-alive\r\n\r\n"
       "126\r\nconnection: keep-alive\r\n\r\n" "127\r\nconnection: keep-alive\r\n\r\n"))
 
-  ;; Cold fallback for fast-get-h11-mv3 (RespHtml 2-span write, uncached headers, error/partial writes).
-  (def- (fast-get-h11-mv3-slow !e) ((conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64)
-                                    (hc h1/HdrCache) (tr h1/H1TryResp)
-                                    (write-fn (fn (str i64 i64) i64 !e))
-                                    (write3-fn (fn (str str str) i64 !e)))
-    -> (values bool h1/H1Conn h1/H1Credit bool (list str)) !e
+  ;; The small-response gate does not cover HTML. Reserve the entire head and body plus both queue nodes
+  ;; before writing even one byte; otherwise let the normal writer probe room, park, or reject the response.
+  (def- (fast-get-html !e) ((conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64)
+                            (hc h1/HdrCache) (tr h1/H1TryResp) (write-fn (fn (str i64 i64) i64 !e))
+                            (write3-fn (fn (str str str) i64 !e))) -> (values bool h1/H1Conn h1/H1Credit bool (list str)) !e
+    (let* ((bv (h1/h1tryresp-bv tr)) (blen (len bv)) (prefix (h1/hdrcache-prefix hc))
+           (tail (if (fx< blen 128) (at (KA-CL-TAILS) blen)
+                   (strbuf-to-str (h1/append-framing-tail! nil blen t (strbuf-new 48)))))
+           (hlen (fx+ (len prefix) (len tail))) (tot (fx+ hlen blen)))
+      (if (not (h1/h1-tx-credit-ok credit opts (fx+ tot (fx* 2 (h1/H1-CHUNK-NODE-OVERHEAD)))))
+        (h1/h1-write-wire-mv conn credit opts now-ns (h1/h1-fast-get-wire tr hc) write-fn)
+        (let ((w (funcall write3-fn prefix tail bv)))
+          (if (fx>= w tot)
+            (values t (web-h1-conn-commit-fast conn opts now-ns) credit nil nil)
+            (let ((head (cat prefix tail)))
+              (h1/h1-finish-partial-chunks conn credit opts now-ns
+                (if (fx= blen 0) (list head) (list head bv)) hlen w tot)))))))
+
+  ;; Write a response that is not flat cached bytes. An HTML page serialized as one head and one body chunk leaves in one
+  ;; fused write3 instead of two writes, under the same reservation as fast-get-html. The rest takes the normal writer.
+  (def- (fast-get-wire !e) ((conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64) (hc h1/HdrCache)
+                            (tr h1/H1TryResp) (write-fn (fn (str i64 i64) i64 !e))
+                            (write3-fn (fn (str str str) i64 !e))) -> (values bool h1/H1Conn h1/H1Credit bool (list str)) !e
     (let ((wr (h1/h1tryresp-wire tr)))
-      (cond
-        ((or (not (h1/h1tryresp-ok tr)) (null wr))
-         (h1/h1-write-wire-mv conn credit opts now-ns (h1/h1-wire-err hc) write-fn))
-        ((and (fx= (h1/h1tryresp-bkind tr) 2) (h1/h1wireresp-ok wr) (h1/h1wireresp-ka wr) (eq (h1/h1wireresp-hc wr) hc)
-              (not (h1/h1opts-capture-tx opts)) (fx= (len (h1/h1wireresp-single wr)) 0)
-              (pairp (h1/h1wireresp-chunks wr)) (pairp (cdr (h1/h1wireresp-chunks wr)))
-              (null (cddr (h1/h1wireresp-chunks wr)))
-              ;; Without credit for a full remainder, h1-write-wire-mv probes TX room before the first byte.
-              (h1/h1-tx-credit-ok credit opts (fx+ (h1/h1wireresp-tot-bytes wr) (fx* 2 (h1/H1-CHUNK-NODE-OVERHEAD)))))
-         (let* ((cs (h1/h1wireresp-chunks wr))
-                (hpart (car cs))
-                (bpart (cadr cs))
-                (tot (h1/h1wireresp-tot-bytes wr))
-                (w (funcall write3-fn hpart "" bpart)))
-           (if (fx>= w tot)
-             (values t
-               (h1/make-h1conn (h1/h1conn-core conn) (fxshl (fx+ (h1/h1conn-handled conn) 1) 3)
-                 (h1/h1conn-held-credit conn) (fx+ now-ns (fx* (h1/h1opts-idle-timeout-ms opts) 1000000)))
-               credit nil nil)
-             (h1/h1-finish-partial-chunks conn credit opts now-ns cs (len hpart) w tot))))
-        (t
-         (h1/h1-write-wire-mv conn credit opts now-ns wr write-fn)))))
+      (if (and (fx= (h1/h1tryresp-bkind tr) 3) (not (null wr)) (h1/h1wireresp-ok wr) (h1/h1wireresp-ka wr)
+               (eq (h1/h1wireresp-hc wr) hc) (not (h1/h1opts-capture-tx opts)) (fx= (len (h1/h1wireresp-single wr)) 0)
+               (pairp (h1/h1wireresp-chunks wr)) (pairp (cdr (h1/h1wireresp-chunks wr)))
+               (null (cddr (h1/h1wireresp-chunks wr)))
+               (h1/h1-tx-credit-ok credit opts (fx+ (h1/h1wireresp-tot-bytes wr) (fx* 2 (h1/H1-CHUNK-NODE-OVERHEAD)))))
+        (let* ((cs (h1/h1wireresp-chunks wr)) (head (car cs)) (tot (h1/h1wireresp-tot-bytes wr))
+               (w (funcall write3-fn head "" (cadr cs))))
+          (if (fx>= w tot)
+            (values t (web-h1-conn-commit-fast conn opts now-ns) credit nil nil)
+            (h1/h1-finish-partial-chunks conn credit opts now-ns cs (len head) w tot)))
+        (h1/h1-write-wire-mv conn credit opts now-ns (h1/h1-fast-get-wire tr hc) write-fn))))
 
   ;; Hot keep-alive GET HTTP/1.1 step with 3-span zero-concat writer `write3-fn :: (a b c) -> written`.
   (def- (fast-get-h11-mv3 !e) ((conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts)
                                (rx str) (rx-off i64) (rx-len i64) (now-ns i64) (env wt/ReqEnv)
                                (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
                                (write-fn (fn (str i64 i64) i64 !e))
-                               (write3-fn (fn (str str str) i64 !e)))
-    -> (values bool h1/H1Conn h1/H1Credit bool (list str)) (!try !e)
+                               (write3-fn (fn (str str str) i64 !e))) -> (values bool h1/H1Conn h1/H1Credit bool (list str)) (!try !e)
     (let* ((k (h1/h1conn-core conn))
            (hc (h1/h1conncore-hc k))
            (hm0 (h1/hdrcache-hm0 hc)))
@@ -129,22 +134,27 @@
                       (let ((htail (h1/hdrblockmemo-tail hm0)))
                         (h1/try-fast-get-req-base rx rx-len (h1/h1opts-max-header-bytes opts) htail (len htail) breq))
                       (h1/try-fast-get-req rx rx-off (fx+ rx-off rx-len) (h1/h1opts-max-header-bytes opts) hm0 hc))))
-          (if (null req) (values nil conn credit nil nil)
+          (if (null req)
+            (values nil conn credit nil nil)
             (let ((tr (h1/h1-run-handler-fast-get req env opts hc handler)))
-              (if (and (h1/h1tryresp-ok tr) (fx= (h1/h1tryresp-bkind tr) 0))
-                (let* ((bv (h1/h1tryresp-bv tr))
-                       (blen (len bv))
-                       (prefix (h1/hdrcache-prefix hc))
-                       (tail (at (KA-CL-TAILS) blen))
-                       (tot (fx+ (fx+ (len prefix) (len tail)) blen))
-                       (w (funcall write3-fn prefix tail bv)))
-                  (if (fx>= w tot)
-                    (values t
-                      (h1/make-h1conn k (fxshl (fx+ (h1/h1conn-handled conn) 1) 3)
-                        (h1/h1conn-held-credit conn) (fx+ now-ns (fx* (h1/h1opts-idle-timeout-ms opts) 1000000)))
-                      credit nil nil)
-                    (h1/h1-finish-partial-ka conn credit opts now-ns (cat prefix tail bv) w tot)))
-                (fast-get-h11-mv3-slow conn credit opts now-ns hc tr write-fn write3-fn))))))))
+              (cond
+                ((and (h1/h1tryresp-ok tr) (fx= (h1/h1tryresp-bkind tr) 0))
+                 (let* ((bv (h1/h1tryresp-bv tr))
+                        (blen (len bv))
+                        (prefix (h1/hdrcache-prefix hc))
+                        (tail (at (KA-CL-TAILS) blen))
+                        (tot (fx+ (fx+ (len prefix) (len tail)) blen))
+                        (w (funcall write3-fn prefix tail bv)))
+                   (if (fx>= w tot)
+                     (values t
+                       (h1/make-h1conn k (fxshl (fx+ (h1/h1conn-handled conn) 1) 3)
+                         (h1/h1conn-held-credit conn) (fx+ now-ns (fx* (h1/h1opts-idle-timeout-ms opts) 1000000)))
+                       credit nil nil)
+                     (h1/h1-finish-partial-ka conn credit opts now-ns (cat prefix tail bv) w tot))))
+                ((fx= (h1/h1tryresp-bkind tr) 2)
+                 (fast-get-html conn credit opts now-ns hc tr write-fn write3-fn))
+                (t
+                 (fast-get-wire conn credit opts now-ns hc tr write-fn write3-fn)))))))))
 
   ;; Multiple-values web-h1-conn-step with 3-span zero-concat keep-alive writer `write3-fn :: (a b c) -> written`.
   (def (web-h1-conn-step-mv3 !e)
