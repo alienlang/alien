@@ -2778,9 +2778,9 @@
       (xa-be-x64-bmi2-orig-blks blks (fx+ b 1) nb base sfx vsub
         (cons (xa-air-mk-blk (fx+ base b) (xa-air-blk-name blk) nps niv ntm (xa-air-blk-attrs blk)) acc)))))
 
-;; General-purpose x86-64 BMI2(+SSE4.1+AVX2/AVX-512 wide-copy) hot-loop function versioning: clones hot loops behind
-;; cached `(l.cpu.has bmi2)`/`(l.cpu.has sse41)`/`(l.cpu.has avx512vl-dq|avx2-fma)` dispatch (disabled on -Os / freestanding).
+;; General-purpose x86-64 BMI2(+SSE4.1+AVX2/AVX-512 wide-copy) hot-loop function versioning wrapper (`allow-wc = t`).
 (def xa-be-x64-bmi2-ver-fn (fn) (xa-be-x64-bmi2-ver-fn-ex fn t))
+;; Clone eligible x86-64 hot loops behind cached `(l.cpu.has bmi2|sse41|avx*)` dispatch (disabled on `-Os` / freestanding).
 (def xa-be-x64-bmi2-ver-fn-ex (fn allow-wc)
   (let* ((blks (xa-air-fn-blocks fn))
          (nb (if (vecp blks) (vec-len blks) 0))
