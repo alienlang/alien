@@ -1,0 +1,247 @@
+;;; tests/stdlib/formats/jsonpath_wasi_test.aln -- Strict zero-caps Wasm32 compact/no-tail-call & fast-path regression suite for jtools.jsonpath.
+;;;
+;;; Exercises lazy 17+ element sibling key-cache parsing (escaped/unicode/long/empty/colliding keys + unique-key rejection),
+;;; 8-byte SWAR key scanning (raw control bytes 0x09..0x1F, lone 0x80..0x9F, invalid UTF-8), zero-alloc obj-scan-kids and
+;;; lazy DfArr descendant traversal (depth 15 multi-frame append-stk exact pre-order + depth 420 O(1) Wasm stack),
+;;; no-restart mixed JArr+JObj child-seg-fast-filt, exact scalar step caps, and jval-array/jval-stringify round-trips.
+;;; Run with `--strict-types --caps none`; prints ALL_TESTS_PASSED.
+
+(import jtools.jsonpath :as jp)
+(import result :as r)
+
+;; Builds a JSON array of n catalog-like objects with nested meta and variants arrays to exercise sibling key caching.
+(def- mk-catalog-items ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb "]}"))
+    (let* (((s0 !strbuf) (if (fx= i 0) (strbuf-push-str! sb "{\"items\":[") (strbuf-push-byte! sb 44)))
+           (st0 (fxmod i 3))
+           (pr0 (fx+ 20 (fx* (fxmod i 5) 25)))
+           (item (cat "{\"id\":" (str i) ",\"name\":\"Item-" (str i) "\",\"price\":" (str pr0)
+                      ".5,\"active\":" (if (fx= (fxand i 1) 0) "true" "false")
+                      ",\"meta\":{\"weight\":1.25,\"supplier\":\"Sup-" (str (fxmod i 4)) "\"}"
+                      ",\"variants\":[{\"sku\":\"S" (str i) "A\",\"stock\":" (str st0) ",\"price\":" (str pr0)
+                      ".25},{\"sku\":\"S" (str i) "B\",\"stock\":0,\"price\":15.0}]}")))
+      (mk-catalog-items n (fx+ i 1) (strbuf-push-str! s0 item)))))
+
+;; Builds a deeply nested JSON document of depth d with {"a": ..., "b": {"v": d}} to test O(1) Wasm32 stack.
+(def- mk-deep ((d i64)) -> str
+  (if (fx<= d 0) "{\"v\":0,\"x\":1}"
+    (cat "{\"a\":" (mk-deep (fx- d 1)) ",\"b\":{\"v\":" (str d) "}}")))
+
+;; Builds a wide JSON object with n keys ("k0".."k{n-1}") plus "target": 99 to exercise mn > 64 fallback.
+(def- mk-wide-obj ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb ",\"target\":99}"))
+    (let* (((s0 !strbuf) (if (fx= i 0) (strbuf-push-byte! sb 123) (strbuf-push-byte! sb 44)))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s0 "\"k") i) "\":1")))
+      (mk-wide-obj n (fx+ i 1) s1))))
+
+;; Tests sibling key cache on arrays of objects, escaped/long/empty keys, hash collisions, and duplicate-key rejection.
+(def- test-kcache-and-parse () -> bool
+  (let* ((edge-json "[{\"\":1,\"a\\\"b\":2,\"long_key_exceeding_thirty_two_bytes_0123456789\":3,\"ab\":4,\"ia\":5},{\"\":6,\"a\\\"b\":7,\"long_key_exceeding_thirty_two_bytes_0123456789\":8,\"ab\":9,\"ia\":10}]")
+         (dup-json "[{\"id\":1,\"name\":\"ok\"},{\"id\":2,\"id\":3}]")
+         (ok-edge (match (jp/jval-parse edge-json)
+                    ((r/Err _) nil)
+                    ((r/Ok doc)
+                     (and (match (jp/jpath-query "$[*]['']" doc) ((r/Ok xs) (fx= (length xs) 2)) (_ nil))
+                          (match (jp/jpath-query "$[*]['a\"b']" doc) ((r/Ok xs) (fx= (length xs) 2)) (_ nil))
+                          (match (jp/jpath-query "$[*].long_key_exceeding_thirty_two_bytes_0123456789" doc)
+                            ((r/Ok xs) (fx= (length xs) 2)) (_ nil))
+                          (match (jp/jpath-query "$[*].ab" doc) ((r/Ok xs) (fx= (length xs) 2)) (_ nil))
+                          (match (jp/jpath-query "$[*].ia" doc) ((r/Ok xs) (fx= (length xs) 2)) (_ nil))))))
+         (ok-dup (match (jp/jval-parse-unique dup-json) ((r/Err _) t) ((r/Ok _) nil)))
+         (ok-uniq (match (jp/jval-parse-unique edge-json) ((r/Ok _) t) ((r/Err _) nil))))
+    (and ok-edge ok-dup ok-uniq)))
+
+;; Tests zero-alloc obj-scan-kids, lazy-DfArr, and child-seg-fast-filt on catalog, wide (>64 keys), mixed JObj, and deep trees.
+(def- test-desc-and-filters () -> bool
+  (let* ((cat-doc (match (jp/jval-parse (mk-catalog-items 60 0 (strbuf-new 16384))) ((r/Ok v) v) ((r/Err _) (jp/JNull))))
+         (q1-v (match (jp/jpath-query "$..price" cat-doc) ((r/Ok xs) (length xs)) (_ -1)))
+         (q1-p (match (jp/jpath-query-paths "$..price" cat-doc) ((r/Ok xs) (length xs)) (_ -1)))
+         (q5-v (match (jp/jpath-query "$..variants[?(@.stock > 0 && @.price < 100)].sku" cat-doc) ((r/Ok xs) (length xs)) (_ -1)))
+         (q5-p (match (jp/jpath-query-paths "$..variants[?(@.stock > 0 && @.price < 100)].sku" cat-doc) ((r/Ok xs) (length xs)) (_ -1)))
+         (q2-v (match (jp/jpath-query "$.items[?(@.price > 50 && @.active == true)].name" cat-doc) ((r/Ok xs) (length xs)) (_ -1)))
+         ;; Mixed JArr + JObj container for no-restart child-seg-fast-filt JObj handoff check
+         (mix-doc (match (jp/jval-parse "{\"g\":[[{\"x\":1},{\"x\":5}],{\"k1\":{\"x\":1},\"k2\":{\"x\":5}}]}") ((r/Ok v) v) ((r/Err _) (jp/JNull))))
+         (mix-n (match (jp/jpath-query "$.g[*][?(@.x > 2)].x" mix-doc) ((r/Ok xs) (length xs)) (_ -1)))
+         ;; Absent / scalar / object / array nested filter inputs for lazy FastFilt compilation check
+         (nest-doc (match (jp/jval-parse "[{},{\"items\":5},{\"items\":{\"a\":{\"x\":1,\"y\":2}}},{\"items\":[{\"x\":1,\"y\":2}]}]") ((r/Ok v) v) ((r/Err _) (jp/JNull))))
+         (nest-n (match (jp/jpath-query "$[?@.items[?@.x==1 && @.y==2]]" nest-doc) ((r/Ok xs) (length xs)) (_ -1)))
+         ;; Wide object (> 64 keys) fallback + empty object mn=0
+         (wide-doc (match (jp/jval-parse (cat "{\"e\":{},\"w\":" (mk-wide-obj 75 0 (strbuf-new 1024)) "}")) ((r/Ok v) v) ((r/Err _) (jp/JNull))))
+         (wide-n (match (jp/jpath-query "$..target" wide-doc) ((r/Ok xs) (length xs)) (_ -1)))
+         ;; Deep tree depth 40 (O(1) stack on Wasm32 --wasm-compact --wasm-no-tail-call)
+         (deep-doc (match (jp/jval-parse (mk-deep 40)) ((r/Ok v) v) ((r/Err _) (jp/JNull))))
+         (deep-n (match (jp/jpath-query "$..v" deep-doc) ((r/Ok xs) (length xs)) (_ -1)))
+         ;; Exact cap boundary checks (max-nodes and max-depth)
+         (o-mn (match (jp/jpath-opts 65536 256 10 1000000) ((r/Ok o) o) ((r/Err _) (jp/default-jpath-opts))))
+         (o-md (match (jp/jpath-opts 65536 10 100000 1000000) ((r/Ok o) o) ((r/Err _) (jp/default-jpath-opts))))
+         (cap-mn (match (jp/jpath-query-opts "$..price" cat-doc o-mn) ((r/Err e) (fx>= (string-find e "max-nodes" 0) 0)) (_ nil)))
+         (cap-md (match (jp/jpath-query-opts "$..v" deep-doc o-md) ((r/Err e) (fx>= (string-find e "max-depth" 0) 0)) (_ nil)))
+         ;; jval-array + jval-stringify round-trip
+         (rt-ok (match (jp/jpath-query "$..price" cat-doc)
+                  ((r/Ok xs) (match (jp/jval-stringify (jp/jval-array xs))
+                               ((r/Ok s) (match (jp/jval-parse s) ((r/Ok v) (jp/jval-equal? v (jp/jval-array xs))) (_ nil)))
+                               (_ nil)))
+                  (_ nil))))
+    (and (fx= q1-v 180) (fx= q1-p 180) (fx> q5-v 0) (fx= q5-v q5-p) (fx> q2-v 0)
+         (fx= mix-n 2) (fx= nest-n 2) (fx= wide-n 1) (fx= deep-n 41) cap-mn cap-md rt-ok)))
+
+;; Builds a depth-d nested JArr [[[[...{"v":1}...]]]] directly to exercise visit-arr-loop O(1)-stack handoff at depth >= 12.
+(def- mk-deep-jarr ((d i64) (inner jp/JVal)) -> jp/JVal
+  (if (fx<= d 0) inner (mk-deep-jarr (fx- d 1) (jp/JArr (vec inner)))))
+
+;; Builds a branching deep tree at depth 15 with 2 sibling array items and 2 sibling object keys at depth 12..15.
+(def- mk-branch-deep ((d i64)) -> str
+  (cond
+    ((fx<= d 0) "[{\"v\":1},{\"v\":2}]")
+    ((fx<= d 3)
+     (cat "{\"a\":[{\"v\":" (str (fx* d 10)) "}," (mk-branch-deep (fx- d 1)) "],\"b\":{\"v\":" (str (fx+ (fx* d 10) 5)) "}}"))
+    (t (cat "{\"n\":" (mk-branch-deep (fx- d 1)) "}"))))
+
+;; Builds JSON array [{"k":1},0,1,...,n-1,{"k":2}] to pin visit-arr-loop exact scalar step charging (+2 per scalar).
+(def- mk-scalar-arr ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb ",{\"k\":2}]"))
+    (mk-scalar-arr n (fx+ i 1) (strbuf-push-i64! (strbuf-push-byte! sb 44) i))))
+
+;; Builds an n-element array of colliding-slot objects ("a1z".."a5z") to exercise lazy 17+ sibling key-cache verification.
+(def- mk-coll-arr ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let* (((s0 !strbuf) (if (fx= i 0) (strbuf-push-byte! sb 91) (strbuf-push-byte! sb 44)))
+           (m (fxmod i 5))
+           (item (cond
+                   ((fx= m 0) "{\"a1z\":1,\"b1z\":2,\"k01\":3}")
+                   ((fx= m 1) "{\"a2z\":4,\"b2z\":5,\"k02\":6}")
+                   ((fx= m 2) "{\"a3z\":7,\"b3z\":8,\"k03\":9}")
+                   ((fx= m 3) "{\"a4z\":10,\"b4z\":11,\"k04\":12}")
+                   (t "{\"a5z\":13,\"b5z\":14,\"k05\":15}"))))
+      (mk-coll-arr n (fx+ i 1) (strbuf-push-str! s0 item)))))
+
+;; Builds a depth-14 nested-array tree with multiple multi-frame subtrees past depth 12 so $..k must yield [1,2,3,4,5].
+(def- mk-append-order ((d i64) (leaf str)) -> str
+  (if (fx<= d 0) leaf (cat "[" (mk-append-order (fx- d 1) leaf) "]")))
+
+;; Wraps bad-obj as element 18 of a 19-element object array so scan-plain-short (kc active) is exercised on bad keys.
+(def- mk-bad-in-arr ((bad-obj str)) -> str
+  (let ((ok "{\"id\":1,\"name\":\"a\",\"price\":9}"))
+    (cat "[" ok "," ok "," ok "," ok "," ok "," ok "," ok "," ok "," ok "," ok ","
+         ok "," ok "," ok "," ok "," ok "," ok "," ok "," bad-obj "]")))
+
+;; Tests mutant-killing edge cases: invalid UTF-8, lone 0x80..0x9F, & raw 0x09..0x1F in keys/strings (standalone &
+;; inside kc-active 18-obj arrays), exact visit-arr-loop scalar step charge (M4), 20-obj kcache same-slot collisions
+;; (J8), multi-frame append-stk order ([1,2,3,4,5]) + depth-420 JArr Wasm stack (J1/XL3), and multi-filter.
+(def- test-mutant-killers () -> bool
+  (let* (;; J5/J11/M3/XL3: invalid UTF-8, lone 0x80..0x9F, and raw control bytes (0x09, 0x1F) in keys/strings must fail.
+         (bad-ff (cat "\"" "abc" (bytes-byte 255) "d\""))
+         (bad-c3 (cat "{\"" "k" (bytes-byte 195) "\":1}"))
+         (bad-k80 (cat "{\"" "a" (bytes-byte 128) "b\":12345}"))
+         (bad-k9f (cat "{\"" "a" (bytes-byte 159) "b\":12345}"))
+         (bad-k09 (cat "{\"" "ab" (bytes-byte 9) "cd\":12345}"))
+         (bad-k1f (cat "{\"" "ab" (bytes-byte 31) "cd\":12345}"))
+         (bad-k24 (cat "{\"long_object_key_" (bytes-byte 31) "tail\":1}"))
+         (bad-s1f (cat "\"str" (bytes-byte 31) "val\""))
+         (ok-utf8 (and (match (jp/jval-parse bad-ff) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (jp/jval-parse bad-c3) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (jp/jval-parse bad-k80) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (jp/jval-parse bad-k9f) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (jp/jval-parse bad-k09) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (jp/jval-parse bad-k1f) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (jp/jval-parse (mk-bad-in-arr bad-k80)) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (jp/jval-parse (mk-bad-in-arr bad-k9f)) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (jp/jval-parse (mk-bad-in-arr bad-k09)) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (jp/jval-parse (mk-bad-in-arr bad-k1f)) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (jp/jval-parse bad-k24) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (jp/jval-parse bad-s1f) ((r/Err _) t) ((r/Ok _) nil))))
+         ;; M4: visit-arr-loop exact scalar step charge (+2/scalar): 50 scalars -> max-steps 111 Err, 112 Ok!
+         (sc-doc (match (jp/jval-parse (mk-scalar-arr 50 0 (strbuf-push-str! (strbuf-new 256) "[{\"k\":1}")))
+                   ((r/Ok v) v) ((r/Err _) (jp/JNull))))
+         (o111 (match (jp/jpath-opts 65536 64 1000 111) ((r/Ok o) o) ((r/Err _) (jp/default-jpath-opts))))
+         (o112 (match (jp/jpath-opts 65536 64 1000 112) ((r/Ok o) o) ((r/Err _) (jp/default-jpath-opts))))
+         (ok-m4 (and (match (jp/jpath-query-opts "$..k" sc-doc o111)
+                       ((r/Err e) (fx>= (string-find e "max-steps" 0) 0)) (_ nil))
+                     (match (jp/jpath-query-opts "$..k" sc-doc o112)
+                       ((r/Ok xs) (fx= (length xs) 2)) (_ nil))))
+         ;; J8: 20-element object array (>= 17 triggers lazy kcache!) with same-slot collisions ("a1z".."a5z").
+         (coll-json (mk-coll-arr 20 0 (strbuf-new 1024)))
+         (ok-j8 (match (jp/jval-parse coll-json)
+                  ((r/Err _) nil)
+                  ((r/Ok d)
+                   (and (match (jp/jpath-query "$[*].a1z" d) ((r/Ok xs) (fx= (length xs) 4)) (_ nil))
+                        (match (jp/jpath-query "$[*].a2z" d) ((r/Ok xs) (fx= (length xs) 4)) (_ nil))
+                        (match (jp/jpath-query "$[*].a3z" d) ((r/Ok xs) (fx= (length xs) 4)) (_ nil))
+                        (match (jp/jpath-query "$[*].a4z" d) ((r/Ok xs) (fx= (length xs) 4)) (_ nil))
+                        (match (jp/jpath-query "$[*].a5z" d) ((r/Ok xs) (fx= (length xs) 4)) (_ nil))))))
+         ;; J1/XL3: depth-15 multi-branch pre-order + multi-frame append-stk exact [1,2,3,4,5] order + depth-420 JArr Wasm stack.
+         (ao-json (mk-append-order 10 "[[[[{\"k\":1}],[{\"k\":2}]],[[{\"k\":3}],[{\"k\":4}]]],[{\"k\":5}]]"))
+         (ok-ao (match (jp/jval-parse ao-json)
+                  ((r/Err _) nil)
+                  ((r/Ok d)
+                   (match (jp/jpath-query "$..k" d)
+                     ((r/Ok xs) (match (jp/jval-stringify (jp/jval-array xs))
+                                  ((r/Ok s) (equal s "[1,2,3,4,5]"))
+                                  (_ nil)))
+                     (_ nil)))))
+         (ok-j1 (and ok-ao
+                     (match (jp/jval-parse (mk-branch-deep 14))
+                       ((r/Err _) nil)
+                       ((r/Ok d)
+                        (match (jp/jpath-query "$..v" d)
+                          ((r/Ok xs) (match (jp/jval-stringify (jp/jval-array xs))
+                                       ((r/Ok s) (equal s "[30,20,10,1,2,15,25,35]"))
+                                       (_ nil)))
+                          (_ nil))))
+                     (match (jp/jval-parse (mk-deep 90))
+                       ((r/Err _) nil)
+                       ((r/Ok d) (match (jp/jpath-query "$..v" d) ((r/Ok xs) (fx= (length xs) 91)) (_ nil))))
+                     (match (jp/jpath-opts 65536 512 100000 1000000)
+                       ((r/Err _) nil)
+                       ((r/Ok o512)
+                        (match (jp/jval-parse "{\"v\":1}")
+                          ((r/Err _) nil)
+                          ((r/Ok leaf)
+                           (match (jp/jpath-query-opts "$..v" (mk-deep-jarr 420 leaf) o512)
+                             ((r/Ok xs) (fx= (length xs) 1))
+                             (_ nil))))))))
+         ;; Multi-filter selector in jp-step-sels, exact step pins on [[{"x":1}]] ($[*][?@.x]: 6 Err/7 Ok;
+         ;; $[*][?@.x==1]: 7 Err/8 Ok), [{},[{"x":1}]] ($[*][?@.x==1]: 9 Err/10 Ok), $[?@.x <= @.y], and empty-object array.
+         (ok-mf (match (jp/jval-parse (mk-catalog-items 20 0 (strbuf-new 8192)))
+                  ((r/Err _) nil)
+                  ((r/Ok d) (match (jp/jpath-query "$.items[?@.price<50, ?@.id==3]" d)
+                              ((r/Ok xs) (fx> (length xs) 0)) (_ nil)))))
+         (ok-step67 (match (jp/jval-parse "[{\"x\":1}]")
+                      ((r/Err _) nil)
+                      ((r/Ok d1)
+                       (let ((d2 (jp/JArr (vec d1)))
+                             (d3 (jp/JArr (vec (jp/JObj (map)) d1)))
+                             (o6 (match (jp/jpath-opts 65536 64 1000 6) ((r/Ok o) o) ((r/Err _) (jp/default-jpath-opts))))
+                             (o7 (match (jp/jpath-opts 65536 64 1000 7) ((r/Ok o) o) ((r/Err _) (jp/default-jpath-opts))))
+                             (o8 (match (jp/jpath-opts 65536 64 1000 8) ((r/Ok o) o) ((r/Err _) (jp/default-jpath-opts))))
+                             (o9 (match (jp/jpath-opts 65536 64 1000 9) ((r/Ok o) o) ((r/Err _) (jp/default-jpath-opts))))
+                             (o10 (match (jp/jpath-opts 65536 64 1000 10) ((r/Ok o) o) ((r/Err _) (jp/default-jpath-opts)))))
+                         (and (match (jp/jpath-query-opts "$[*][?@.x]" d2 o6)
+                                ((r/Err e) (fx>= (string-find e "max-steps" 0) 0)) (_ nil))
+                              (match (jp/jpath-query-opts "$[*][?@.x]" d2 o7)
+                                ((r/Ok xs) (fx= (length xs) 1)) (_ nil))
+                              (match (jp/jpath-query-opts "$[*][?@.x==1]" d2 o7)
+                                ((r/Err e) (fx>= (string-find e "max-steps" 0) 0)) (_ nil))
+                              (match (jp/jpath-query-opts "$[*][?@.x==1]" d2 o8)
+                                ((r/Ok xs) (fx= (length xs) 1)) (_ nil))
+                              (match (jp/jpath-query-opts "$[*][?@.x==1]" d3 o9)
+                                ((r/Err e) (fx>= (string-find e "max-steps" 0) 0)) (_ nil))
+                              (match (jp/jpath-query-opts "$[*][?@.x==1]" d3 o10)
+                                ((r/Ok xs) (fx= (length xs) 1)) (_ nil))
+                              (match (jp/jval-parse "[{\"x\":1,\"y\":2},{\"x\":2,\"y\":1},{\"x\":2,\"y\":2}]")
+                                ((r/Ok d4) (match (jp/jpath-query "$[?@.x <= @.y]" d4) ((r/Ok xs) (fx= (length xs) 2)) (_ nil)))
+                                ((r/Err _) nil)))))))
+         (ok-emp (match (jp/jval-parse "[{},{},{},{},{},{}]")
+                   ((r/Ok (jp/JArr xs)) (fx= (len xs) 6)) (_ nil))))
+    (and ok-utf8 ok-m4 ok-j8 ok-j1 ok-mf ok-step67 ok-emp)))
+
+;; Runs all JSONPath Wasm32 & fast-path regression checks, returning ALL_TESTS_PASSED on success.
+(def main () -> str
+  (cond
+    ((not (test-kcache-and-parse)) "FAIL: sibling key cache and parse edge cases")
+    ((not (test-desc-and-filters)) "FAIL: descendant single-pass, fast-filt, deep stack, and caps")
+    ((not (test-mutant-killers)) "FAIL: mutant-killing utf8/kcache/deep-preorder/multifilt regressions")
+    (t "ALL_TESTS_PASSED")))

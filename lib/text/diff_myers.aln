@@ -674,8 +674,40 @@
                         (i32-vec-set xyv k id) (i32-vec-set xyi k i) mk)
           (split-kept-a maxd maxw ids cnt na nb (fx+ i 1) k xyv xyi (u8-vec-set mk (fx+ 1 i) 1))))))
 
+  ;; Single-function zero-alloc provably-unique subsequence solver (phase 0=mark L, 1=verify R==L, 2=commit, 3=rollback).
+  ;; Only succeeds (mk[0]=0) when L[j] == R[j] for every j (unique optimal LCS => 100% bit-exact to un-split Myers).
+  (def- subseq-unique-run ((xyv i32-vec) (xyi i32-vec) (lb i64) (sb i64) (mb i64)
+                           (i0 i64) (i1 i64) (j0 i64) (j1 i64) (phase i64) (i i64) (j i64) (mk !u8-vec)) -> !u8-vec
+    (cond
+      ((fx= phase 0)
+       (cond
+         ((fx>= j j1) (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 1 (fx- i1 1) (fx- j1 1) mk))
+         ((fx>= i i1) (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 3 i0 j0 mk))
+         ((fx= (i32-vec-ref xyv (fx+ lb i)) (i32-vec-ref xyv (fx+ sb j)))
+          (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 0 (fx+ i 1) (fx+ j 1)
+                             (u8-vec-set mk (fx+ mb (i32-vec-ref xyi (fx+ lb i))) 2)))
+         (t (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 0 (fx+ i 1) j mk))))
+      ((fx= phase 1)
+       (cond
+         ((fx< j j0) (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 2 i0 j0 mk))
+         ((fx< i i0) (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 3 i0 j0 mk))
+         ((fx= (i32-vec-ref xyv (fx+ lb i)) (i32-vec-ref xyv (fx+ sb j)))
+          (if (fx= (u8-vec-ref mk (fx+ mb (i32-vec-ref xyi (fx+ lb i)))) 2)
+            (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 1 (fx- i 1) (fx- j 1) mk)
+            (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 3 i0 j0 mk)))
+         (t (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 1 (fx- i 1) j mk))))
+      (t
+       (if (fx>= i i1)
+         (u8-vec-set mk 0 (if (fx= phase 2) 0 3))
+         (let* ((idx (fx+ mb (i32-vec-ref xyi (fx+ lb i))))
+                (v (u8-vec-ref mk idx)))
+           (subseq-unique-run xyv xyi lb sb mb i0 i1 j0 j1 phase (fx+ i 1) j
+                              (cond ((fx= v 2) (u8-vec-set mk idx 0))
+                                    ((fx= phase 2) (u8-vec-set mk idx 1))
+                                    (t mk))))))))
+
   ;; Launches linear-space Myers mm-run on one trimmed box [x0..x1) x [y0..y1) with starting work w.
-  ;; Pre-computes root anchor-p-bound before allocating vv so vv fits inside L1D (ad + 2*pmax + 8 instead of dx + dy + 8).
+  ;; Pre-computes root anchor-p-bound before allocating vv; solves p0 == 0 with provably unique L == R in O(dx + dy).
   (def- run-mm-box ((xyv i32-vec) (xyi i32-vec) (cnt i32-vec) (ybase i64) (cn i64) (cm i64) (mb i64)
                     (maxd i64) (maxw i64) (x0 i64) (x1 i64) (y0 i64) (y1 i64) (mk !u8-vec) (w i64)) -> !u8-vec
     (let* ((dx (fx- x1 x0))
@@ -689,10 +721,20 @@
            (w0 (fx+ w (fxand bd 1073741823))))
       (if (or (fx= p0 -2) (fx> w0 maxw))
         (mm-fail mk 1)
-        (let* ((bo0 (band-words dx dy))
-               (bo (if (fx>= p0 0) (_cu/imin bo0 (fx+ (fx+ ad (fxshl p0 1)) 8)) bo0))
-               ((stk !i32-vec) (push-1box (i32-vec-make 320 0) 0 x0 x1 y0 y1 p0)))
-          (mm-run xyv xyi cnt ybase cm mb bo maxd maxw stk 5 (i32-vec-make (fx+ (fx* 2 bo) 4) 0) mk w0)))))
+        (let* ((try-u (and (fx= p0 0) (fx<= ad maxd) (fx<= ad 100000000)
+                           (fx<= (fx+ w0 (fx+ (fx* (fx+ ad 2) (fx+ ad 2)) (fx* 24 (fx+ dx dy)))) maxw)))
+               (a-long (fx>= dx dy))
+               ((m1 !u8-vec) (if try-u
+                               (subseq-unique-run xyv xyi (if a-long 0 ybase) (if a-long ybase 0) (if a-long 1 mb)
+                                                  (if a-long x0 y0) (if a-long x1 y1) (if a-long y0 x0) (if a-long y1 x1)
+                                                  0 (if a-long x0 y0) (if a-long y0 x0) (u8-vec-set mk 0 0))
+                               (u8-vec-set mk 0 3))))
+          (if (fx= (u8-vec-ref m1 0) 0)
+            m1
+            (let* ((bo0 (band-words dx dy))
+                   (bo (if (fx>= p0 0) (_cu/imin bo0 (fx+ (fx+ ad (fxshl p0 1)) 8)) bo0))
+                   ((stk !i32-vec) (push-1box (i32-vec-make 320 0) 0 x0 x1 y0 y1 p0)))
+              (mm-run xyv xyi cnt ybase cm mb bo maxd maxw stk 5 (i32-vec-make (fx+ (fx* 2 bo) 4) 0) (u8-vec-set m1 0 0) w0)))))))
 
   ;; Dispatches a compressed pair (xyv, xyi) after trimming through exact linear-space 3-band Myers.
   (def- dispatch-myers ((xyv i32-vec) (xyi i32-vec) (cnt i32-vec) (na i64) (cn i64) (cm i64) (maxd i64) (maxw i64)
