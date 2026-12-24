@@ -209,16 +209,16 @@
               (oct (fxor (fxshl lo pad) (fx- (fxshl 1 pad) 1))))
          (strbuf-to-str (strbuf-push-byte! sb (fxand oct 255)))))))
 
-  ;; Flush 32 big-endian bits if nb1 >= 32 and continue huff-encode-packed (single u64 flush site -> compact Wasm32 + fast x86-64).
+  ;; Flush 32 big-endian bits if nb1 >= 32 and continue huff-encode-packed (branchless rem mask, single u64 flush site).
   (defmacro huff-enc-cont! (sb s ni n enc a1 nb1)
     `(if (fx>= ,nb1 32)
        (let* ((rem# (fx- ,nb1 32))
               (w0# (u64->i64 (u64-shr (u64-bswap (u64-shr ,a1 rem#)) 32)))
               (w32# (if (fixnump w0#) w0# 0))
-              (r0# (if (fx= rem# 0) 0 (u64->i64 (u64-and ,a1 (fx- (fxshl 1 rem#) 1)))))
+              (r0# (u64->i64 (u64-and ,a1 (fx- (fxshl 1 rem#) 1))))
               (a2# (if (fixnump r0#) r0# 0)))
          (huff-encode-packed (strbuf-push-u32! ,sb w32#) ,s ,ni ,n ,enc a2# rem#))
-       (let ((r0# (u64->i64 (u64-and ,a1 4294967295))))
+       (let ((r0# (u64->i64 ,a1)))
          (huff-encode-packed ,sb ,s ,ni ,n ,enc (if (fixnump r0#) r0# 0) ,nb1))))
 
   ;; Fast 4-byte unrolled u64 Huffman encoder using 512-entry i32-vec enc (code at 2*b, len at 2*b+1; sb param 0).
@@ -311,17 +311,25 @@
     (match ht
       ((HuffTab _ _ left right syms _ _)
        (let ((pos (fxshr pboff 3)) (boff (fxand pboff 7)) (tlen (i64-vec-len left)))
-         (if (fx= boff 0)
-           (huff-decode-loop s pos end 0 -1 0 0 t left right syms tlen sb 0 rem)
-           (huff-decode-loop s (fx+ pos 1) end (byte s pos) (fx- 7 boff) 0 0 t left right syms tlen sb 0 rem))))))
+         (huff-decode-loop s (if (fx= boff 0) pos (fx+ pos 1)) end (if (fx= boff 0) 0 (byte s pos))
+           (if (fx= boff 0) -1 (fx- 7 boff)) 0 0 t left right syms tlen sb 0 rem)))))
 
-  ;; Fast 4x12-bit LUT sliding-window decoder (1 u64-bswap -> 4 LUT hits -> 1 branch + 2 strbuf-push-u32! for 8 bytes!).
-  ;; Bit budget: boff <= 7 and each LUT hit <= 12 bits -> boff + c0 + c1 + c2 + c3 <= 55 <= 64 valid bits from 1 load!
+  ;; Fast 4x12-bit LUT sliding-window decoder (1 u64-bswap -> 4 LUT hits -> 1 branch + 1 strbuf-push-u64! for 8 bytes!)
+  ;; with inline 3-byte 12-bit LUT tail draining 3..7-byte remainders and short headers without a second loop!
   ;; @opt-hot
   (def- huff-decode-lut12 ((sb !strbuf) (s str) (pboff i64) (end i64) (lut i32-vec) (ht HuffTable) (rem i64)) -> (res/Result str str)
     (let ((pos (fxshr pboff 3)))
       (if (or (fx> (fx+ pos 8) end) (fx< rem 8))
-        (huff-decode-tail-ht sb s pboff end ht rem)
+        (if (and (fx<= (fx+ pos 3) end) (fx>= rem 2))
+          (let* ((b2 (byte s (fx+ pos 2)))
+                 (w3 (fxor (fxshl (byte s pos) 16) (fxor (fxshl (byte s (fx+ pos 1)) 8) b2)))
+                 (e0 (i32-vec-ref lut (fxand (fxshr w3 (fx- 12 (fxand pboff 7))) 4095))))
+            (if (fx= e0 0)
+              (huff-decode-tail-ht sb s pboff end ht rem)
+              (let* ((n0 (fxshr e0 20)) (c0 (fxand (fxshr e0 16) 15))
+                     ((sb1 !strbuf) (if (fx= n0 2) (strbuf-push-u16! sb (fxand e0 65535)) (strbuf-push-byte! sb (fxand e0 255)))))
+                (huff-decode-lut12 sb1 s (fx+ pboff c0) end lut ht (fx- rem n0)))))
+          (huff-decode-tail-ht sb s pboff end ht rem))
         (let* ((w0 (u64-shl (u64-bswap (bytes-u64-at s pos)) (fxand pboff 7)))
                (k0 (u64->i64 (u64-shr w0 52)))
                (e0 (i32-vec-ref lut (if (fixnump k0) k0 0)))
@@ -342,7 +350,7 @@
              (let* ((c3 (fxand (fxshr e3 16) 15))
                     (lo32 (fxor (fxand e0 65535) (fxshl (fxand e1 65535) 16)))
                     (hi32 (fxor (fxand e2 65535) (fxshl (fxand e3 65535) 16))))
-               (huff-decode-lut12 (strbuf-push-u32! (strbuf-push-u32! sb lo32) hi32) s
+               (huff-decode-lut12 (strbuf-push-u64! sb (u64-or lo32 (u64-shl hi32 32))) s
                  (fx+ pboff (fx+ (fx+ c0 c1) (fx+ c2 c3))) end lut ht (fx- rem 8))))
             ((fx= e0 0)
              (match ht

@@ -110,19 +110,26 @@
   (def- line-safe-p ((s str)) -> bool
     (and (fx<= (len s) 65536) (fx< (bytes-find-byte s 0 13) 0) (fx< (bytes-find-byte s 0 10) 0)))
 
-  ;; Append CRLF ("\r\n") directly into !strbuf via two inline byte writes (faster than strbuf-push-str! memcpy call).
+  ;; Append CRLF ("\r\n") directly into !strbuf via one 16-bit write (13 | (10 << 8) = 2573).
   (def- sb-push-crlf! ((sb !strbuf)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb 13) 10))
+    (strbuf-push-u16! sb 2573))
 
   ;; Append a tagged line "<tag><text>\r\n" directly into !strbuf.
   (def- sb-push-line! ((sb !strbuf) (tag i64) (s str)) -> !strbuf
     (sb-push-crlf! (strbuf-push-str! (strbuf-push-byte! sb tag) s)))
 
-  ;; Append a tagged integer header "<tag><n>\r\n" directly into !strbuf (1x strbuf-push-u32! fast path for 0..9).
+  ;; Append a tagged integer header "<tag><n>\r\n" directly into !strbuf (zero-div fast paths for 0..9 and 10..99).
   (def- sb-push-hdr! ((sb !strbuf) (tag i64) (n i64)) -> !strbuf
-    (if (and (fx>= n 0) (fx< n 10))
-      (strbuf-push-u32! sb (fxor tag (fxor (fxshl (fx+ 48 n) 8) 168624128)))
-      (sb-push-crlf! (strbuf-push-i64! (strbuf-push-byte! sb tag) n))))
+    (cond
+      ((and (fx>= n 0) (fx< n 10))
+       (strbuf-push-u32! sb (fxor tag (fxor (fxshl (fx+ 48 n) 8) 168624128))))
+      ((and (fx>= n 10) (fx< n 100))
+       (let* ((q (fxshr (fx* n 52429) 19))
+              (r (fx- n (fx* q 10))))
+         (strbuf-push-byte!
+           (strbuf-push-u32! sb (fxor tag (fxor (fxshl (fx+ 48 q) 8) (fxor (fxshl (fx+ 48 r) 16) 218103808))))
+           10)))
+      (t (sb-push-crlf! (strbuf-push-i64! (strbuf-push-byte! sb tag) n)))))
 
   ;; Append a length-prefixed bulk blob "<tag><len>\r\n<bytes>\r\n" directly into !strbuf.
   (def- sb-push-blob! ((sb !strbuf) (tag i64) (s str)) -> !strbuf
@@ -602,6 +609,22 @@
   ;; Shared bailout return for decode-leaf-fast (avoids 7 repeated (values -1 (RespNull)) constructors -> compact Wasm32!).
   (def- dlf-miss () -> (values i64 RespVal) (values -1 (RespNull)))
 
+  ;; Single-pass zero-find-crlf non-negative decimal integer + CRLF parser returning (values next-pos val), or (-1, 0) on miss.
+  ;; Bails out once ndig reaches 64 so hostile >64 KiB leading-zero lines hit find-crlf's exact 64 KiB limit error.
+  (def- parse-uint-crlf ((buf str) (pos i64) (n i64) (acc i64) (ndig i64)) -> (values i64 i64)
+    (if (or (fx>= pos n) (fx>= ndig 64))
+      (values -1 0)
+      (let ((b (byte buf pos)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (let ((d (fx- b 48)))
+             (if (or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
+               (values -1 0)
+               (parse-uint-crlf buf (fx+ pos 1) n (fx+ (fx* acc 10) d) (fx+ ndig 1)))))
+          ((and (fx= b 13) (fx> ndig 0) (fx< (fx+ pos 1) n) (fx= (byte buf (fx+ pos 1)) 10))
+           (values (fx+ pos 2) acc))
+          (t (values -1 0))))))
+
   ;; Decode one flat RESP3 leaf ($, _, #, :, +) at pos, returning (values next-pos val) or (-1, RespNull) to bail out.
   ;; Shared by both decode-seq-fast and decode-map-fast for zero duplication and tiny Wasm32 footprint!
   (def- decode-leaf-fast ((buf str) (n i64) (pos i64)) -> (values i64 RespVal)
@@ -623,13 +646,12 @@
                    ((fx= bc 102) (values (fx+ pos 4) (RespBool nil)))
                    (t (dlf-miss))))
            (dlf-miss)))
-        ((or (fx= prefix 58) (fx= prefix 43))
+        ((fx= prefix 58)
+         (bind ((np i64) (v i64)) (parse-uint-crlf buf lstart n 0 0)
+           (if (fx< np 0) (dlf-miss) (values np (RespInt v)))))
+        ((fx= prefix 43)
          (let ((cr (find-crlf buf n lstart 65536)))
-           (cond
-             ((fx< cr 0) (dlf-miss))
-             ((fx= prefix 43) (values (fx+ cr 2) (RespSimple (sub buf lstart cr))))
-             (t (let ((v (parse-resp-len-i buf lstart cr nil -1)))
-                  (if (fx< v 0) (dlf-miss) (values (fx+ cr 2) (RespInt v))))))))
+           (if (fx< cr 0) (dlf-miss) (values (fx+ cr 2) (RespSimple (sub buf lstart cr))))))
         (t (dlf-miss)))))
 
   ;; Purely self-tail-recursive flat DecSeq leaf decoder returning (values npos rem items) (zero DecSeq/Ok/DecAttr churn!).
@@ -652,11 +674,10 @@
           (values pos rem entries)
           (bind ((p2 i64) (v RespVal))
                 (if (and (fx= (byte buf vp) 42) (fx< depth 64))
-                  (let* ((cr (find-crlf buf n (fx+ vp 1) 65536))
-                         (cnt (if (fx< cr 0) -1 (parse-resp-len-i buf (fx+ vp 1) cr nil -1))))
-                    (if (or (fx<= cnt 0) (fx> cnt 65536))
+                  (bind ((ap0 i64) (cnt i64)) (parse-uint-crlf buf (fx+ vp 1) n 0 0)
+                    (if (or (fx< ap0 0) (fx<= cnt 0) (fx> cnt 65536))
                       (dlf-miss)
-                      (bind ((ap i64) (ar i64) (its (list RespVal))) (decode-seq-fast buf n (fx+ cr 2) cnt nil)
+                      (bind ((ap i64) (ar i64) (its (list RespVal))) (decode-seq-fast buf n ap0 cnt nil)
                         (if (fx= ar 0) (values ap (RespArray (reverse its))) (dlf-miss)))))
                   (decode-leaf-fast buf n vp))
             (if (fx< p2 0)
@@ -699,8 +720,25 @@
                      (if done (Ok (cons v dp)) (decode-resp-loop buf n dp d2 fs))))))))))))
 
   ;; Decode one RESP3/RESP2 frame starting at pos, returning (Ok (cons RespVal next-pos)).
+  ;; Zero-frame fast path for top-level flat RespArray (*) and flat/1-level RespMap (%) frames (falls back cleanly to loop).
   (def resp-decode-at ((buf str) (pos i64)) -> (Result (pair RespVal i64) str)
-    (if (fx< pos 0) (Err "protocol: negative decode offset") (decode-resp-loop buf (len buf) pos 0 nil)))
+    (let ((n (len buf)))
+      (cond
+        ((fx< pos 0) (Err "protocol: negative decode offset"))
+        ((fx>= pos n) (Err "incomplete: empty buffer"))
+        (t
+         (let ((prefix (byte buf pos)))
+           (if (or (fx= prefix 42) (fx= prefix 37))
+             (bind ((p0 i64) (cnt i64)) (parse-uint-crlf buf (fx+ pos 1) n 0 0)
+               (cond
+                 ((or (fx< p0 0) (fx<= cnt 0) (fx> cnt 65536)) (decode-resp-loop buf n pos 0 nil))
+                 ((fx= prefix 42)
+                  (bind ((p2 i64) (r2 i64) (its2 (list RespVal))) (decode-seq-fast buf n p0 cnt nil)
+                    (if (fx= r2 0) (Ok (cons (RespArray (reverse its2)) p2)) (decode-resp-loop buf n pos 0 nil))))
+                 (t
+                  (bind ((p2 i64) (r2 i64) (es2 (list (pair RespVal RespVal)))) (decode-map-fast buf n p0 cnt 1 nil)
+                    (if (fx= r2 0) (Ok (cons (RespMap (reverse es2)) p2)) (decode-resp-loop buf n pos 0 nil))))))
+             (decode-resp-loop buf n pos 0 nil)))))))
 
   ;; Decode a single RESP3/RESP2 frame from buf starting at offset 0.
   (def resp-decode ((buf str)) -> (Result RespVal str)

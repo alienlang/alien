@@ -131,13 +131,10 @@
 
   ;; Limits at p as a WLimits struct.
   (def- rd-limits ((s str) (p i64) (end i64)) -> (values WLimits i64)
-    (bind ((mn i64) (mx i64) (q i64)) (rd-limits-raw s p end)
-      (values (make-wlimits mn mx) q)))
-
+    (bind ((mn i64) (mx i64) (q i64)) (rd-limits-raw s p end) (values (make-wlimits mn mx) q)))
   ;; Table type at p as a WLimits struct.
   (def- rd-tabletype ((s str) (p i64) (end i64)) -> (values WLimits i64)
-    (bind ((mn i64) (mx i64) (q i64)) (rd-tabletype-raw s p end)
-      (values (make-wlimits mn mx) q)))
+    (bind ((mn i64) (mx i64) (q i64)) (rd-tabletype-raw s p end) (values (make-wlimits mn mx) q)))
 
   ;; One constant-expression instruction at p and the offset after it (negative on failure, -8 for a non-constant
   ;; instruction); the end opcode reads as (COp 11), an op no other instruction produces.
@@ -166,66 +163,44 @@
           (else (values (CNull) -8))))))
 
   ;; True for the (COp 11) end marker of rd-ci.
-  (def- ci-end? ((ci CI)) -> bool
-    (match ci ((COp op) (fx= op 11)) (_ nil)))
-
+  (def- ci-end? ((ci CI)) -> bool (match ci ((COp op) (fx= op 11)) (_ nil)))
   ;; Instruction count and first instruction of the constant expression at p and the offset after its end opcode
   ;; (negative on a malformed expression, -8 for a non-constant instruction), without building the expression.
   (def- scan-cexpr ((s str) (p i64) (end i64) (n i64) (first CI)) -> (values i64 CI i64)
     (bind ((ci CI) (q i64)) (rd-ci s p end)
-      (cond
-        ((fx< q 0) (values 0 first q))
-        ((ci-end? ci) (values n first q))
-        (t (scan-cexpr s q end (fx+ n 1) (if (fx= n 0) ci first))))))
-
-  ;; Offset after the constant expression at p (negative when malformed); the decoder keeps only its start offset and
-  ;; validation and instantiation re-read it with rd-ci, so a long expression never becomes a list.
+      (cond ((fx< q 0) (values 0 first q)) ((ci-end? ci) (values n first q))
+            (t (scan-cexpr s q end (fx+ n 1) (if (fx= n 0) ci first))))))
+  ;; Offset after the constant expression at p (negative when malformed); re-read on demand with rd-ci.
   (def- skip-cexpr ((s str) (p i64) (end i64)) -> i64
-    (bind ((_n i64) (_ci CI) (q i64)) (scan-cexpr s p end 0 (CNull))
-      q))
-
-  ;; Function index (-1 for ref.null) of the element item at p and the offset after it: a u32 index, or (exprs) a
-  ;; ref.func or ref.null expression (-10 for any other well-formed constant expression).
+    (bind ((_n i64) (_ci CI) (q i64)) (scan-cexpr s p end 0 (CNull)) q))
+  ;; Function index (-1 for ref.null) of the element item at p and the offset after it.
   (def- rd-elem-item ((s str) (p i64) (end i64) (exprs bool)) -> (values i64 i64)
-    (if (not exprs)
-      (rd-u32 s p end)
+    (if (not exprs) (rd-u32 s p end)
       (bind ((n i64) (ci CI) (q i64)) (scan-cexpr s p end 0 (CNull))
-        (cond
-          ((fx< q 0) (values 0 q))
-          ((not (fx= n 1)) (values 0 -10))
-          (t (match ci ((CFunc f) (values f q)) ((CNull) (values -1 q)) (_ (values 0 -10))))))))
-
+        (cond ((fx< q 0) (values 0 q)) ((not (fx= n 1)) (values 0 -10))
+              (t (match ci ((CFunc f) (values f q)) ((CNull) (values -1 q)) (_ (values 0 -10))))))))
   ;; Offset after the n items of an element segment at p, each read as rd-elem-item does (negative on failure).
   (def- skip-elem-items ((s str) (p i64) (end i64) (n i64) (exprs bool)) -> i64
-    (if (fx= n 0)
-      p
+    (if (fx= n 0) p
       (bind ((_f i64) (q i64)) (rd-elem-item s p end exprs)
         (if (fx< q 0) q (skip-elem-items s q end (fx- n 1) exprs)))))
-
   ;; Imports of one kind, in order.
   (def- imports-of ((ims (list WImport)) (kind i64) (acc (list WImport))) -> (list WImport)
-    (cond
-      ((null ims) (reverse acc))
-      ((fx= (wimport-kind (car ims)) kind) (imports-of (cdr ims) kind (cons (car ims) acc)))
-      (t (imports-of (cdr ims) kind acc))))
-
+    (cond ((null ims) (reverse acc))
+          ((fx= (wimport-kind (car ims)) kind) (imports-of (cdr ims) kind (cons (car ims) acc)))
+          (t (imports-of (cdr ims) kind acc))))
   ;; Type index of each imported function or tag.
   (def- import-idxs ((ims (list WImport)) (acc (list i64))) -> (list i64)
     (if (null ims) (reverse acc) (import-idxs (cdr ims) (cons (wimport-idx (car ims)) acc))))
-
   ;; Limits of each imported table or memory.
   (def- import-lims ((ims (list WImport)) (acc (list WLimits))) -> (list WLimits)
     (if (null ims) (reverse acc) (import-lims (cdr ims) (cons (wimport-lim (car ims)) acc))))
-
   ;; Global records of the imported globals.
   (def- import-globals ((ims (list WImport)) (acc (list WGlobal))) -> (list WGlobal)
-    (if (null ims)
-      (reverse acc)
+    (if (null ims) (reverse acc)
       (import-globals (cdr ims) (cons (make-wglobal (wimport-vt (car ims)) (wimport-mut (car ims)) -1 t) acc))))
-
   ;; Signature key of a function type, used to canonicalize structurally equal types.
-  (def- ftype-key ((ft FType)) -> str
-    (cat (format-sexp (ftype-params ft)) "->" (format-sexp (ftype-results ft))))
+  (def- ftype-key ((ft FType)) -> str (cat (format-sexp (ftype-params ft)) "->" (format-sexp (ftype-results ft))))
 
   ;; Canonical type id of every type index (the first index with the same signature).
   (def- canon-types ((ts (list FType)) (i i64) (seen (map str i64)) (acc (list i64))) -> i64-vec
@@ -538,21 +513,21 @@
       ((and (fx>= (dm-datacount dm) 0) (not (fx= (dm-datacount dm) (length (dm-datas dm)))))
        (r/Err "wasm: malformed: data count and data section have inconsistent lengths"))
       (t
-       (let* ((ims (reverse (dm-imports dm)))
-              (fims (imports-of ims 0 nil))
-              (tims (imports-of ims 1 nil))
-              (mims (imports-of ims 2 nil))
-              (gims (imports-of ims 3 nil))
-              (xims (imports-of ims 4 nil))
+       (let* ((ims (if (null (dm-imports dm)) nil (reverse (dm-imports dm))))
+              (fims (if (null ims) nil (imports-of ims 0 nil)))
+              (tims (if (null ims) nil (imports-of ims 1 nil)))
+              (mims (if (null ims) nil (imports-of ims 2 nil)))
+              (gims (if (null ims) nil (imports-of ims 3 nil)))
+              (xims (if (null ims) nil (imports-of ims 4 nil)))
               (types (reverse (dm-types dm))))
          (r/Ok (make-wasmmodule s cfg (apply vec types)
                  (if (or (null types) (null (cdr types))) (i64-vec-make (if (null types) 0 1) 0) (canon-types types 0 (map) nil))
-                 (apply vec ims)
-                 (i64-vec-from-list (append (import-idxs fims nil) (reverse (dm-funcs dm)))) (length fims)
-                 (apply vec (append (import-lims tims nil) (reverse (dm-tables dm)))) (length tims)
-                 (apply vec (append (import-lims mims nil) (reverse (dm-mems dm)))) (length mims)
-                 (apply vec (append (import-globals gims nil) (reverse (dm-globals dm))))
-                 (i64-vec-from-list (append (import-idxs xims nil) (reverse (dm-tags dm))))
+                 (if (null ims) (vec) (apply vec ims))
+                 (i64-vec-from-list (if (null fims) (reverse (dm-funcs dm)) (append (import-idxs fims nil) (reverse (dm-funcs dm))))) (length fims)
+                 (apply vec (if (null tims) (reverse (dm-tables dm)) (append (import-lims tims nil) (reverse (dm-tables dm))))) (length tims)
+                 (apply vec (if (null mims) (reverse (dm-mems dm)) (append (import-lims mims nil) (reverse (dm-mems dm))))) (length mims)
+                 (apply vec (if (null gims) (reverse (dm-globals dm)) (append (import-globals gims nil) (reverse (dm-globals dm)))))
+                 (i64-vec-from-list (if (null xims) (reverse (dm-tags dm)) (append (import-idxs xims nil) (reverse (dm-tags dm)))))
                  (apply vec (reverse (dm-exports dm))) (dm-start dm) (apply vec (reverse (dm-elems dm)))
                  (apply vec (reverse (dm-datas dm))) (dm-datacount dm) (apply vec (reverse (dm-codes dm)))
                  (apply vec (reverse (dm-customs dm))) nil))))))
@@ -727,24 +702,26 @@
                   (cexpr-ok m (wglobal-init g) (wglobal-vt g) (if (wasmconfig-mvp (wasmmodule-cfg m)) nimp i))))))
         (if (fx> (len e) 0) e (check-globals m (fx+ i 1) nimp)))))
 
+  ;; Validates one export index and mutability constraint.
+  (def- check-export-one ((m WasmModule) (ex WExport)) -> str
+    (let ((ix (wexport-idx ex)))
+      (case (wexport-kind ex)
+        (0 (if (fx< ix (nfuncs m)) "" (cat "wasm: invalid: unknown function " (str ix))))
+        (1 (if (fx< ix (len (wasmmodule-tables m))) "" (cat "wasm: invalid: unknown table " (str ix))))
+        (2 (if (fx< ix (len (wasmmodule-mems m))) "" (cat "wasm: invalid: unknown memory " (str ix))))
+        (3 (cond ((fx>= ix (len (wasmmodule-globals m))) (cat "wasm: invalid: unknown global " (str ix)))
+                 ((and (wasmconfig-mvp (wasmmodule-cfg m)) (wglobal-mut (at (wasmmodule-globals m) ix)))
+                  "wasm: invalid: mutable global export")
+                 (t "")))
+        (else (if (fx< ix (len (wasmmodule-tags m))) "" (cat "wasm: invalid: unknown tag " (str ix)))))))
+
   ;; Validates exports: unique names, index bounds and (Wasm 1.0) immutable exported globals.
   (def- check-exports ((m WasmModule) (i i64) (seen (map str bool))) -> str
-    (if (fx>= i (len (wasmmodule-exports m)))
-      ""
+    (if (fx>= i (len (wasmmodule-exports m))) ""
       (let* ((ex (at (wasmmodule-exports m) i))
-             (ix (wexport-idx ex))
-             (e (cond
-                  ((has seen (wexport-name ex)) (cat "wasm: invalid: duplicate export name " (format-sexp (wexport-name ex))))
-                  (t (case (wexport-kind ex)
-                       (0 (if (fx< ix (nfuncs m)) "" (cat "wasm: invalid: unknown function " (str ix))))
-                       (1 (if (fx< ix (len (wasmmodule-tables m))) "" (cat "wasm: invalid: unknown table " (str ix))))
-                       (2 (if (fx< ix (len (wasmmodule-mems m))) "" (cat "wasm: invalid: unknown memory " (str ix))))
-                       (3 (cond
-                            ((fx>= ix (len (wasmmodule-globals m))) (cat "wasm: invalid: unknown global " (str ix)))
-                            ((and (wasmconfig-mvp (wasmmodule-cfg m)) (wglobal-mut (at (wasmmodule-globals m) ix)))
-                             "wasm: invalid: mutable global export")
-                            (t "")))
-                       (else (if (fx< ix (len (wasmmodule-tags m))) "" (cat "wasm: invalid: unknown tag " (str ix)))))))))
+             (e (if (has seen (wexport-name ex))
+                  (cat "wasm: invalid: duplicate export name " (format-sexp (wexport-name ex)))
+                  (check-export-one m ex))))
         (if (fx> (len e) 0) e (check-exports m (fx+ i 1) (put seen (wexport-name ex) t))))))
 
   ;; Validates the start function: it must exist and take and return nothing.
@@ -793,12 +770,17 @@
                   (t (cexpr-ok m (wdata-offset d) 127 (offset-gmax m))))))
         (if (fx> (len e) 0) e (check-datas m (fx+ i 1))))))
 
-  ;; Validates every module-level constraint outside function bodies.
+  ;; Validates every module-level constraint outside function bodies (short-circuits cleanly, 0-map fast path for <=1 export).
   (def- check-module ((m WasmModule)) -> str
-    (first-err
-      (list (check-types m 0) (check-imports m 0) (check-funcs m 0) (check-tabmem m) (check-tags m 0)
-            (check-globals m 0 (nglobal-imports m 0 0)) (check-exports m 0 (map)) (check-start m) (check-elems m 0)
-            (check-datas m 0))))
+    (let* ((e (check-types m 0)) (e (if (fx> (len e) 0) e (check-imports m 0)))
+           (e (if (fx> (len e) 0) e (check-funcs m 0))) (e (if (fx> (len e) 0) e (check-tabmem m)))
+           (e (if (fx> (len e) 0) e (check-tags m 0)))
+           (e (if (fx> (len e) 0) e (check-globals m 0 (nglobal-imports m 0 0))))
+           (es (wasmmodule-exports m))
+           (e (cond ((fx> (len e) 0) e) ((fx= (len es) 0) "")
+                    ((fx= (len es) 1) (check-export-one m (at es 0))) (t (check-exports m 0 (map)))))
+           (e (if (fx> (len e) 0) e (check-start m))) (e (if (fx> (len e) 0) e (check-elems m 0))))
+      (if (fx> (len e) 0) e (check-datas m 0))))
 
   ;; Value types of every global.
   (def- global-vts ((gs (vec WGlobal)) (i i64) (acc (list i64))) -> (list i64)
@@ -1245,10 +1227,14 @@
           (173 (hot-at (fx+ pc 1) (sput-s st sp 0) (fx+ sp 1) f1))
           (else (st-exit! st 2 pc sp fp fuel dleft 0))))))
 
-  ;; Outer interpreter loop: delegates hot execution to call-free leaf run-hot and services memory writes, store loops & cold ops.
+  ;; Outer interpreter loop: delegates hot execution to call-free leaf run-hot and services memory writes, store loops & cold ops
+  ;; via direct self-tail-calls (O(1) Wasm32 stack under --wasm-no-tail-call); pc < 0 reuses pre-populated st exit lanes from invoke-hot-entry.
   (def- run ((st !i32-vec) (px Px) (code i32-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
              (depth i64)) -> RunOut
-    (let* (((st1 !i32-vec) (run-hot (sput-s st (fx- (i32-vec-len st) 1) (px-maxslots px)) code (px-frames32 px) (px-tab0 px) pc sp fp mem msz fuel (fx- (px-maxdepth px) depth)))
+    (let* (((st1 !i32-vec)
+            (if (fx< pc 0)
+              st
+              (run-hot (sput-s st (fx- (i32-vec-len st) 1) (px-maxslots px)) code (px-frames32 px) (px-tab0 px) pc sp fp mem msz fuel (fx- (px-maxdepth px) depth))))
            (m (fx- (i32-vec-len st1) 8))
            (sk (sref-s st1 m)) (pc1 (sref-s st1 (fx+ m 1))) (sp1 (sref-s st1 (fx+ m 2)))
            (fp1 (sref-s st1 (fx+ m 3))) (fl1 (meta-fuel st1 m))
@@ -1715,8 +1701,9 @@
 
   ;; Instantiation of a validated module.
   (def- instantiate-checked ((m WasmModule) (hosts (map str HostFn))) -> (r/Result WasmInstance str)
-    (let* ((cfg (wasmmodule-cfg m)) (c (wasmmodule-comp m)) (nmem (len (wasmmodule-mems m))))
-      (bind ((hl (list HostFn)) (herr str)) (link-hosts (vec-to-list (wasmmodule-imports m) 0 nil) hosts nil)
+    (let* ((cfg (wasmmodule-cfg m)) (c (wasmmodule-comp m)) (nmem (len (wasmmodule-mems m))) (imps (wasmmodule-imports m)))
+      (bind ((hl (list HostFn)) (herr str))
+            (if (fx= (len imps) 0) (values nil "") (link-hosts (vec-to-list imps 0 nil) hosts nil))
         (cond
           ((null c) (r/Err "wasm: internal: module not compiled"))
           ((fx> (len herr) 0) (r/Err herr))
@@ -1826,9 +1813,7 @@
     (let* (((st2 !i32-vec) (run-hot (sput-s (sput-s (sput-s st1 (fx- (i32-vec-len st1) 1) (px-maxslots px)) nls -1) (fx+ nls 1) -1) (px-code px) (px-frames32 px) (px-tab0 px)
                              en (fx+ nls 2) 0 (wasminstance-mem inst) (wasminstance-msz inst) fuel (fx- (px-maxdepth px) 1)))
            (mt (fx- (i32-vec-len st2) 8)) (sk (sref-s st2 mt))
-           (pc2 (sref-s st2 (fx+ mt 1))) (sp2 (sref-s st2 (fx+ mt 2)))
-           (fp2 (sref-s st2 (fx+ mt 3))) (fl2 (meta-fuel st2 mt))
-           (dl2 (sref-s st2 (fx+ mt 6))) (ec2 (sref-s st2 (fx+ mt 7))))
+           (pc2 (sref-s st2 (fx+ mt 1))) (fl2 (meta-fuel st2 mt)) (ec2 (sref-s st2 (fx+ mt 7))))
       (cond
         ((fx= sk 0)
          (let ((rs (ftype-results ft)))
@@ -1836,7 +1821,7 @@
                                      (list (WI32 (s32 (sref st2 pc2)))) (read-results st2 pc2 rs nil)) inst fl2))))
         ((fx= sk 1) (r/Err (trap-code-msg ec2 0)))
         (t (invoke-finish inst px gs 0 ft
-             (run st2 px (px-code px) pc2 sp2 fp2 (clone-i32-vec (wasminstance-mem inst)) (wasminstance-msz inst) fl2 (fx- (px-maxdepth px) dl2)))))))
+             (run st2 px (px-code px) -1 0 0 (clone-i32-vec (wasminstance-mem inst)) (wasminstance-msz inst) fl2 0))))))
 
   ;; Runs defined function f of inst on a fresh value stack of at least need slots (lazily clones memory only on write).
   (def- invoke-defined ((inst WasmInstance) (f i64) (ft FType) (args (list WasmVal)) (fuel i64) (need i64)) -> (r/Result WasmOutcome str)
@@ -1897,9 +1882,20 @@
                   (_ (r/Err "wasm: argument type mismatch")))
                 (invoke-func inst f args fuel))))))))
 
-  ;; Invokes the exported function name with args and the module's configured fuel.
+  ;; Invokes exported function name with args and the module's configured fuel (direct inline single-export leaf fast path).
   (def wasm-invoke ((inst WasmInstance) (name str) (args (list WasmVal))) -> (r/Result WasmOutcome str)
-    (wasm-invoke-fuel inst name args (px-fuel (wasminstance-px inst))))
+    (let* ((px (wasminstance-px inst)) (leaf (px-exp0-leaf px)) (fuel (px-fuel px)) (e0n (px-exp0-name px)))
+      (if (and (fx>= leaf 0) (fx>= fuel 4) (or (eq e0n name) (equal e0n name)) (pairp args) (null (cdr args)))
+        (match (car args)
+          ((WI32 a0)
+           (let* ((a (fxand a0 4294967295)) (b (if (fx>= leaf 1099511627776) a (fxand leaf 4294967295)))
+                  (alu (fxand (fxshr leaf 32) 255)))
+             (if (and (fx>= alu 106) (fx<= alu 108))
+               (let ((r (case alu (108 (fx* a b)) (106 (fx+ a b)) (else (fx- a b)))))
+                 (r/Ok (make-wasmoutcome (list (WI32 (fxshr (fxshl r 29) 29))) inst (fx- fuel 4))))
+               (r/Ok (make-wasmoutcome (list (WI32 (eval-leaf1-i32 leaf a0))) inst (fx- fuel 4))))))
+          (_ (r/Err "wasm: argument type mismatch")))
+        (wasm-invoke-fuel inst name args fuel))))
 
   ;; ---------------------------------------------------------------------------
   ;; Module, memory and value helpers

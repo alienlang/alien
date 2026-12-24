@@ -49,7 +49,7 @@
   (defmacro u64-fx-ets (x)
     `(let ((u# ,x)) (if (fixnump u#) (fx+ u# 0) 0)))
 
-  ;; Accumulate decimal digits with 8-digit Lemire SWAR fast path and zero-div overflow check; nil on bad input.
+  ;; Accumulate decimal digits with 8-digit & 4-digit Lemire SWAR fast paths and zero-div overflow check; nil on bad input.
   (def- parse-digits ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
     (cond
       ((fx>= i n) acc)
@@ -66,6 +66,16 @@
                                 (u64-and (u64-shr p1 16) 281470681808895)))
                       (v8 (u64-fx-ets (u64+ (u64* (u64-and p2 4294967295) 10000) (u64-shr p2 32)))))
                  (parse-digits s (fx+ i 8) n (fx+ (fx* acc 100000000) v8))))))))
+      ((and (fx<= (fx+ i 4) n) (fx< acc 115292150460684))
+       (let ((w (bytes-u32-at s i)))
+         (if (not (fx= (fxand w 4042322160) 808464432))
+           nil
+           (let ((d (fxxor w 808464432)))
+             (if (not (fx= (fxand (fx+ d 101058054) 269488144) 0))
+               nil
+               (let* ((p1 (fx+ (fx* (fxand d 16711935) 10) (fxand (fxshr d 8) 16711935)))
+                      (v4 (fx+ (fx* (fxand p1 65535) 100) (fxshr p1 16))))
+                 (parse-digits s (fx+ i 4) n (fx+ (fx* acc 10000) v4))))))))
       (t
        (let ((b (byte s i)))
          (if (or (fx< b 48) (fx> b 57))
@@ -83,7 +93,7 @@
            (start (if neg 1 0)))
       (cond
         ((fx>= start n) nil)
-        ((equal s "-1152921504606846976") (ets-fx-min))
+        ((and neg (fx= n 20) (equal s "-1152921504606846976")) (ets-fx-min))
         (t
          (let ((mag (parse-digits s start n 0)))
            (cond
@@ -327,26 +337,26 @@
   (def i64t-has ((tab &i64-vec) (key i64)) -> bool
     (not (fx= (i64t-find-slot tab key) -1)))
 
-  ;; Insert a distinct nonzero (key, val) pair into an empty slot during table resize.
+  ;; Insert a distinct nonzero (key, val) pair into an empty slot during table resize (high-offset-first BCE).
   (def- i64t-rehash-insert ((dst !i64-vec) (key i64) (val i64) (slot i64) (mask i64)) -> !i64-vec
     (let ((off (fx+ (it-off-slots) (fxshl slot 1))))
       (if (fx= (i64-vec-ref dst off) 0)
-        (i64-vec-set (i64-vec-set dst off key) (fx+ off 1) val)
+        (i64-vec-set (i64-vec-set dst (fx+ off 1) val) off key)
         (i64t-rehash-insert dst key val (fxand (fx+ slot 1) mask) mask))))
 
-  ;; Scan old slots [i..old-cap) and rehash all nonzero entries into dst under seed.
-  (def- i64t-resize-loop ((old &i64-vec) (dst !i64-vec) (i i64) (old-cap i64)
+  ;; Scan old slots [i..old-cap) and rehash all nonzero entries into dst (dst param 0, high-offset-first reads).
+  (def- i64t-resize-loop ((dst !i64-vec) (old &i64-vec) (i i64) (old-cap i64)
                           (nmask i64) (seed i64)) -> !i64-vec
     (if (fx>= i old-cap)
       dst
       (let* ((off (fx+ (it-off-slots) (fxshl i 1)))
              (k (i64-vec-ref old off)))
         (if (fx= k 0)
-          (i64t-resize-loop old dst (fx+ i 1) old-cap nmask seed)
+          (i64t-resize-loop dst old (fx+ i 1) old-cap nmask seed)
           (let ((v (i64-vec-ref old (fx+ off 1))))
-            (i64t-resize-loop old
+            (i64t-resize-loop
               (i64t-rehash-insert dst k v (fxand (splitmix61-seeded-m k seed) nmask) nmask)
-              (fx+ i 1) old-cap nmask seed))))))
+              old (fx+ i 1) old-cap nmask seed))))))
 
   ;; Allocate a table of capacity ncap and rehash all entries from old (preserving key 0, seed, init-cap).
   (def i64t-resize-copy ((old &i64-vec) (ncap i64)) -> !i64-vec
@@ -365,7 +375,7 @@
                                                       (it-off-nid0) (i64-vec-ref old (it-off-nid0)))
                                          (it-off-seed) seed))
              ((d3 !i64-vec) (i64-vec-set d2 (it-off-icap) (i64-vec-ref old (it-off-icap)))))
-        (i64t-resize-loop old d3 0 ocap nmask seed))))
+        (i64t-resize-loop d3 old 0 ocap nmask seed))))
 
   ;; Allocate a 2x-capacity table and rehash all entries from borrowed old table.
   (def i64t-grow-copy ((old &i64-vec)) -> !i64-vec
@@ -400,7 +410,7 @@
             (i64t-remap-wheel old ntab otn (if (fx>= ns 0) (wh/wheel-set-ht w nid ns) w)
               (fx+ i 1) ocap))))))
 
-  ;; Insert or update (key, val) assuming capacity already suffices; sets ret0=slot (-2 for key 0).
+  ;; Insert or update (key, val) assuming capacity already suffices; sets ret0=slot (-2 for key 0; high-offset-first BCE).
   (def i64t-put-no-grow ((tab !i64-vec) (key i64) (val i64)) -> !i64-vec
     (if (fx= key 0)
       (let* ((was0 (i64-vec-ref tab (it-off-has0)))
@@ -418,8 +428,8 @@
           (let* ((slot (fx- -1 r))
                  (off (fx+ (it-off-slots) (fxshl slot 1)))
                  (cnt (i64-vec-ref tab (it-off-cnt)))
-                 ((t1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set tab off key)
-                                                          (fx+ off 1) val)
+                 ((t1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set tab (fx+ off 1) val)
+                                                          off key)
                                              (it-off-cnt) (fx+ cnt 1))))
             (i64-vec-set t1 (it-off-ret0) slot))))))
 
@@ -470,18 +480,18 @@
           (seed (i64-vec-ref tab (it-off-seed))))
       (i64t-shift-tn-loop tab tn mask seed hole (fxand (fx+ hole 1) mask))))
 
-  ;; Pass 3: backward-shift [key, val] slots in tab and zero the vacated tail slot (0 tombstones).
+  ;; Pass 3: backward-shift [key, val] slots in tab and zero the vacated tail slot (high-offset-first BCE).
   (def- i64t-shift-tab-loop ((tab !i64-vec) (mask i64) (seed i64) (hole i64) (cur i64)) -> !i64-vec
     (let* ((coff (fx+ (it-off-slots) (fxshl cur 1)))
            (k (i64-vec-ref tab coff)))
       (if (fx= k 0)
         (let ((hoff (fx+ (it-off-slots) (fxshl hole 1))))
-          (i64-vec-set (i64-vec-set tab hoff 0) (fx+ hoff 1) 0))
+          (i64-vec-set (i64-vec-set tab (fx+ hoff 1) 0) hoff 0))
         (let ((home (fxand (splitmix61-seeded-m k seed) mask)))
           (if (shift-needed-p hole cur home mask)
             (let* ((v (i64-vec-ref tab (fx+ coff 1)))
                    (hoff (fx+ (it-off-slots) (fxshl hole 1)))
-                   ((t1 !i64-vec) (i64-vec-set (i64-vec-set tab hoff k) (fx+ hoff 1) v)))
+                   ((t1 !i64-vec) (i64-vec-set (i64-vec-set tab (fx+ hoff 1) v) hoff k)))
               (i64t-shift-tab-loop t1 mask seed cur (fxand (fx+ cur 1) mask)))
             (i64t-shift-tab-loop tab mask seed hole (fxand (fx+ cur 1) mask)))))))
 
@@ -740,15 +750,15 @@
             (u8-vec-u32-at slab (fx+ soff 4))
             (u8-vec-u32-at slab (fx+ soff (tag-klen tag))))))))
 
-  ;; Copy rem bytes from borrowed slab[off..off+rem) into !strbuf via 8-byte u64 stores and zero-copy freeze.
-  (def- slab-read-sb ((slab &u8-vec) (off i64) (rem i64) (sb !strbuf)) -> str
+  ;; Copy rem bytes from borrowed slab[off..off+rem) into !strbuf via 8-byte u64 stores (sb is param 0 for __pwf!).
+  (def- slab-read-sb ((sb !strbuf) (slab &u8-vec) (off i64) (rem i64)) -> str
     (cond
       ((fx>= rem 8)
-       (slab-read-sb slab (fx+ off 8) (fx- rem 8) (strbuf-push-u64! sb (u8-vec-u64-at slab off))))
+       (slab-read-sb (strbuf-push-u64! sb (u8-vec-u64-at slab off)) slab (fx+ off 8) (fx- rem 8)))
       ((fx>= rem 4)
-       (slab-read-sb slab (fx+ off 4) (fx- rem 4) (strbuf-push-u32! sb (u8-vec-u32-at slab off))))
+       (slab-read-sb (strbuf-push-u32! sb (u8-vec-u32-at slab off)) slab (fx+ off 4) (fx- rem 4)))
       ((fx>= rem 2)
-       (slab-read-sb slab (fx+ off 2) (fx- rem 2) (strbuf-push-u16! sb (u8-vec-u16-at slab off))))
+       (slab-read-sb (strbuf-push-u16! sb (u8-vec-u16-at slab off)) slab (fx+ off 2) (fx- rem 2)))
       ((fx= rem 1) (strbuf-to-str (strbuf-push-byte! sb (u8-vec-ref slab off))))
       (t (strbuf-to-str sb))))
 
@@ -759,7 +769,7 @@
       ((fx= n 1) (bytes-byte (u8-vec-ref slab off)))
       ((fx= n 4) (bytes-u32 (u8-vec-u32-at slab off)))
       ((fx= n 8) (bytes-u64 (u8-vec-u64-at slab off)))
-      (t (slab-read-sb slab off n (strbuf-new n)))))
+      (t (slab-read-sb (strbuf-new n) slab off n))))
 
   ;; Tail-recursive 8-byte unboxed u64 chunk comparison for strings longer than 16 bytes.
   (def- slab-eq-long ((slab &u8-vec) (off i64) (s str) (i i64) (n i64)) -> bool
@@ -832,11 +842,11 @@
         (strt-probe-small meta slab mask key klen (fxor (fxshl h31 14) klen) (fxand h31 mask))
         (strt-probe-large meta slab mask key klen h31 (fxand h31 mask)))))
 
-  ;; Return the stored value at occupied slot s (zero-copy from bigs for >=1 KiB values).
+  ;; Return the stored value at occupied slot s (zero-copy from bigs for >=1 KiB values; high-offset-first BCE).
   (def strt-slot-val-at ((meta &i64-vec) (slab &u8-vec) (bigs (&vec str)) (s i64)) -> str
     (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
-           (tag (i64-vec-ref meta moff))
-           (soff (i64-vec-ref meta (fx+ moff 1))))
+           (soff (i64-vec-ref meta (fx+ moff 1)))
+           (tag (i64-vec-ref meta moff)))
       (cond
         ((tag-side-val-p tag)
          (let ((vid (if (tag-large-key-p tag)
@@ -906,19 +916,19 @@
       (let ((a (align64 (if (fx< min-bytes 256) 256 min-bytes))))
         (if (fx> a (sm-max-slab)) (sm-max-slab) a))))
 
-  ;; Compaction Pass 1: copy all live entries sequentially into fresh nslab while borrowing meta & old-slab.
-  (def- strt-compact-slab-loop ((meta &i64-vec) (oslab &u8-vec) (nslab !u8-vec)
+  ;; Compaction Pass 1: copy all live entries sequentially into fresh nslab (nslab is param 0 for __pwf!).
+  (def- strt-compact-slab-loop ((nslab !u8-vec) (meta &i64-vec) (oslab &u8-vec)
                                 (s i64) (cap i64) (cur i64)) -> !u8-vec
     (if (fx>= s cap)
       nslab
       (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
              (tag (i64-vec-ref meta moff)))
         (if (fx= tag 0)
-          (strt-compact-slab-loop meta oslab nslab (fx+ s 1) cap cur)
+          (strt-compact-slab-loop nslab meta oslab (fx+ s 1) cap cur)
           (let* ((soff (i64-vec-ref meta (fx+ moff 1)))
                  (eb (tag-entry-bytes oslab tag soff))
                  ((ns1 !u8-vec) (if (fx> eb 0) (u8-vec-copy nslab cur oslab soff eb) nslab)))
-            (strt-compact-slab-loop meta oslab ns1 (fx+ s 1) cap (fx+ cur eb)))))))
+            (strt-compact-slab-loop ns1 meta oslab (fx+ s 1) cap (fx+ cur eb)))))))
 
   ;; Allocate and populate a compacted slab targeting ~1.25x (live + need) bytes (tight memory footprint).
   (def strt-compact-slab ((meta &i64-vec) (oslab &u8-vec) (need i64)) -> !u8-vec
@@ -928,7 +938,7 @@
            (pad (fx+ req (fxshr req 2)))
            (want (if (fx< pad isl) isl pad))
            (tcap (strt-slab-target-cap (if (fx> want (sm-max-slab)) req want))))
-      (strt-compact-slab-loop meta oslab (u8-vec-make tcap 0) 0 (i64-vec-ref meta (sm-off-cap)) 0)))
+      (strt-compact-slab-loop (u8-vec-make tcap 0) meta oslab 0 (i64-vec-ref meta (sm-off-cap)) 0)))
 
   ;; Allocate and populate a shrunk slab targeting max(init-slab, ~1.5x live bytes) after mass deletes.
   (def strt-shrink-slab ((meta &i64-vec) (oslab &u8-vec)) -> !u8-vec
@@ -936,7 +946,7 @@
            (isl (i64-vec-ref meta (sm-off-islab)))
            (want (fx+ live (fxshr live 1)))
            (tcap (strt-slab-target-cap (if (fx< want isl) isl want))))
-      (strt-compact-slab-loop meta oslab (u8-vec-make tcap 0) 0 (i64-vec-ref meta (sm-off-cap)) 0)))
+      (strt-compact-slab-loop (u8-vec-make tcap 0) meta oslab 0 (i64-vec-ref meta (sm-off-cap)) 0)))
 
   ;; Compaction Pass 2: rewrite each live slot's slab_off to match compacted layout and reset used=live.
   (def- strt-compact-meta-loop ((meta !i64-vec) (oslab &u8-vec) (s i64) (cap i64) (cur i64)) -> !i64-vec
@@ -985,26 +995,26 @@
         (let (((s0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 slab off kl) (fx+ off 4) vid)))
           (if (fx> kl 0) (u8-vec-copy-str s0 (fx+ off 8) key) s0)))))
 
-  ;; Write inline-val slot s and update cnt/used/live (old-bytes=0 on fresh insert).
+  ;; Write inline-val slot s and update cnt/used/live (old-bytes=0 on fresh insert; high-offset-first BCE).
   (def strt-meta-write-slot ((meta !i64-vec) (s i64) (h31 i64) (klen i64) (vlen i64)
                              (new-off i64) (need i64) (old-bytes i64) (is-new bool)) -> !i64-vec
     (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
            (tag (pack-inline-tag h31 klen vlen))
            (cnt (i64-vec-ref meta (sm-off-cnt)))
            (live (i64-vec-ref meta (sm-off-live)))
-           ((m1 !i64-vec) (i64-vec-set (i64-vec-set meta moff tag) (fx+ moff 1) new-off))
+           ((m1 !i64-vec) (i64-vec-set (i64-vec-set meta (fx+ moff 1) new-off) moff tag))
            ((m2 !i64-vec) (i64-vec-set (i64-vec-set m1 (sm-off-used) (fx+ new-off need))
                                        (sm-off-live) (fx+ (fx- live old-bytes) need))))
       (if is-new (i64-vec-set m2 (sm-off-cnt) (fx+ cnt 1)) m2)))
 
-  ;; Write side-val slot s and update cnt/used/live (old-bytes=0 on fresh insert).
+  ;; Write side-val slot s and update cnt/used/live (old-bytes=0 on fresh insert; high-offset-first BCE).
   (def strt-meta-write-side-slot ((meta !i64-vec) (s i64) (h31 i64) (klen i64)
                                   (new-off i64) (need i64) (old-bytes i64) (is-new bool)) -> !i64-vec
     (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
            (tag (pack-side-tag h31 klen))
            (cnt (i64-vec-ref meta (sm-off-cnt)))
            (live (i64-vec-ref meta (sm-off-live)))
-           ((m1 !i64-vec) (i64-vec-set (i64-vec-set meta moff tag) (fx+ moff 1) new-off))
+           ((m1 !i64-vec) (i64-vec-set (i64-vec-set meta (fx+ moff 1) new-off) moff tag))
            ((m2 !i64-vec) (i64-vec-set (i64-vec-set m1 (sm-off-used) (fx+ new-off need))
                                        (sm-off-live) (fx+ (fx- live old-bytes) need))))
       (if is-new (i64-vec-set m2 (sm-off-cnt) (fx+ cnt 1)) m2)))
@@ -1048,25 +1058,25 @@
   (def strt-grow-bfree ((bfree &i32-vec) (bfree-len i64) (ncap i64)) -> !i32-vec
     (copy-i32-vec bfree (i32-vec-make ncap 0) 0 bfree-len))
 
-  ;; Rehash one (tag, soff) slot into an empty bucket of resized meta dst.
+  ;; Rehash one (tag, soff) slot into an empty bucket of resized meta dst (high-offset-first BCE).
   (def- strt-rehash-put ((dst !i64-vec) (tag i64) (soff i64) (slot i64) (nmask i64)) -> !i64-vec
     (let ((moff (fx+ (sm-off-slots) (fxshl slot 1))))
       (if (fx= (i64-vec-ref dst moff) 0)
-        (i64-vec-set (i64-vec-set dst moff tag) (fx+ moff 1) soff)
+        (i64-vec-set (i64-vec-set dst (fx+ moff 1) soff) moff tag)
         (strt-rehash-put dst tag soff (fxand (fx+ slot 1) nmask) nmask))))
 
-  ;; Single-pass meta resize loop: rehashes directly from stored h31 without touching slab.
-  (def- strt-meta-resize-loop ((old &i64-vec) (dst !i64-vec) (i i64) (ocap i64) (nmask i64)) -> !i64-vec
+  ;; Single-pass meta resize loop (dst param 0, rehashes directly from stored h31 without touching slab).
+  (def- strt-meta-resize-loop ((dst !i64-vec) (old &i64-vec) (i i64) (ocap i64) (nmask i64)) -> !i64-vec
     (if (fx>= i ocap)
       dst
       (let* ((moff (fx+ (sm-off-slots) (fxshl i 1)))
              (tag (i64-vec-ref old moff)))
         (if (fx= tag 0)
-          (strt-meta-resize-loop old dst (fx+ i 1) ocap nmask)
+          (strt-meta-resize-loop dst old (fx+ i 1) ocap nmask)
           (let ((soff (i64-vec-ref old (fx+ moff 1))))
-            (strt-meta-resize-loop old
+            (strt-meta-resize-loop
               (strt-rehash-put dst tag soff (fxand (tag-h31 tag) nmask) nmask)
-              (fx+ i 1) ocap nmask))))))
+              old (fx+ i 1) ocap nmask))))))
 
   ;; Allocate a string metadata table of capacity ncap and rehash all entries in one pass (preserving headers).
   (def strt-meta-resize-copy ((old &i64-vec) (ncap i64)) -> !i64-vec
@@ -1086,7 +1096,7 @@
                                          (sm-off-bfree) (i64-vec-ref old (sm-off-bfree))))
              ((d4 !i64-vec) (i64-vec-set (i64-vec-set d3 (sm-off-icap) (i64-vec-ref old (sm-off-icap)))
                                          (sm-off-islab) (i64-vec-ref old (sm-off-islab)))))
-        (strt-meta-resize-loop old d4 0 ocap nmask))))
+        (strt-meta-resize-loop d4 old 0 ocap nmask))))
 
   ;; Allocate a 2x-capacity string metadata table and rehash all entries in one pass.
   (def strt-meta-grow-copy ((old &i64-vec)) -> !i64-vec
