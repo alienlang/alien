@@ -811,6 +811,7 @@
       "tests/touch/leaf_s/android_leaf_s_helpers.aln"
       "tests/touch/leaf_s/android_leaf_s_settle_helpers.aln"
       "tests/touch/leaf_s/android_leaf_s_track_helpers.aln"
+      "tests/touch/leaf_s/android_leaf_s_tree_helpers.aln"
       "tests/touch/fixtures/r15_textfield.aln"
       "tests/touch/fixtures/r72_mcache_thrash.aln"
       "tests/touch/c11/touch_ffi_core.aln"

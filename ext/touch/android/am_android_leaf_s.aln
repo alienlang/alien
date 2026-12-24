@@ -460,6 +460,27 @@
         (if (and (= mode 1) (= prop 109) (!= kind 12)) (return (call-leaf am_and_s_tv 1280 5)))))
     (return skip)))
 
+;; Structural admission on the Pass-1 overlay. Old flags: exists/main/present/child (1/2/4/8), live roots:
+;; main/present (1/2). Count is the pre-edit child count (-1 for non-container parents). Valid 1024, allow 1.
+(def am_and_s_tree ((op i64) (old i64) (roots i64) (parent i64) (owner i64) (count i64) (idx i64)) -> i64
+  (let ((deny i64 1024) (allow i64 1025))
+    (if (or (= op 4) (= op 6))
+      (progn
+        (if (or (!= parent owner) (<= count 0)) (return deny))
+        ;; MOVE inserts after removal, so the original count is an exclusive upper bound.
+        (return (if (or (= op 4) (and (>= idx 0) (< idx count))) allow deny))))
+    (if (!= parent 0) (return deny))
+    (if (= op 5) (return (if (and (= roots 0) (= count 0)) allow deny)))
+    ;; Match committed role precedence even when multiple prior flags are set. Detached is not new.
+    (if (!= old 0)
+      (let ((role i64 (if (!= (bit-and old 2) 0) 2
+                        (if (!= (bit-and old 4) 0) 3 (if (!= (bit-and old 8) 0) 7 0)))))
+        (if (or (= (bit-and old 1) 0) (!= (bit-and old -16) 0) (= role 0) (!= role op)) (return deny))))
+    (if (= op 2) (return (if (= (bit-and roots -2) 0) allow deny)))
+    (if (= op 3) (return (if (= (bit-and roots -3) 0) allow deny)))
+    (if (or (!= op 7) (!= roots 0) (< idx 0) (> idx count) (>= count 65536)) (return deny))
+    (return allow)))
+
 ;; Scalar dispatcher behind the single `nativeLeafScalar` JNI entry point (op codes in AlienJniBridge.LEAF_*).
 (def am_and_s_scalar ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
   (if (= op 0) (return (call-leaf am_and_s_prop_ok a b)))
@@ -499,6 +520,7 @@
   (if (= op 28) (return (call-leaf am_and_s_track a b c d)))
   (if (= op 29) (return (call-leaf am_and_s_scroll_ok a b c d e f g)))
   (if (= op 30) (return (call-leaf am_and_s_stage a b c d e f g)))
+  (if (= op 31) (return (call-leaf am_and_s_tree a b c d e f g)))
   (return 0))
 
 ;; 1 iff slice s is a well-formed C-ABI region: length >= 0 and a NULL base only when empty. Every slice
