@@ -312,6 +312,7 @@
          (host-c (cat dir "/am_android_leaf_jni.c"))
          (core-o (cat dir "/am_core_leaf_s.o"))
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
+         (anim-o (cat dir "/am_anim_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
          (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
          (alien-run (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
@@ -325,12 +326,8 @@
                 (run (list alien-run "--lib-dir" "lib"
                            "ext/touch/android/sdk/gen_sdk_jni.aln" sdk-c))
                 (android-host-leaf alien alien-run host-o host-c)
-                (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
-                           "--android-api" "29" "-O2" "--verify-ir"
-                           "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o))
-                (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
-                           "--android-api" "29" "-O2" "--verify-ir"
-                           "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o))
+                (pack-leaves alien dir ".o" (list "--target" "aarch64-linux-android" "--android-api" "29")
+                             (pack-common-leaves))
                 (or release
                     (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
                                "--android-api" "29" "-O2" "--verify-ir"
@@ -338,9 +335,9 @@
          (args
            (append (list cc "-shared" "-fPIC" "-Wl,-z,max-page-size=16384"
                          "-Wl,--no-undefined" (cat "-I" dir))
-                   (cflags release) (core)
+                   (cflags release) (pack-core-sources)
                    (list "ext/touch/android/am_jni_bridge.c" sdk-c host-c
-                         leaf-o sdk-o host-o core-o aot-o "-o" lib))))
+                         leaf-o sdk-o host-o core-o aot-o anim-o "-o" lib))))
     (cond
       ((not ok-leaf) nil)
       ((not release) (run (append args (list "ext/touch/core/am_reload.c" rl-o))))
