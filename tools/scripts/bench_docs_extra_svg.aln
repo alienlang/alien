@@ -102,21 +102,16 @@
            (rg-sub (cat "N=" (s/fmt-commas rg-n) ", M=" (s/fmt-commas rg-m) " (" (fmt-count-short rg-h) " hops)" mdot-sep "Lower is better"))
            (ch-n (get-conc-param-int conc "churn" "n" 10000))
            (ch-sub (cat (s/fmt-commas ch-n) " spawn+reply+exit" mdot-sep "Lower is better")))
-      (append
-        (bresp/stack-panel-pair bench-dir "conc-1" 0.0 0.0 0.0 0.0
-          "Actor Ping-Pong (ns/hop)" pp-sub "6-language actor ping-pong latency."
-          pp-rows nil conc-fmt-ns (bsvg/conc-wl-lower-badge conc "pingpong" "ns_per_hop"))
-        (append
-          (bresp/stack-panel-pair bench-dir "conc-2" 0.0 0.0 0.0 0.0
-            "HTTP/1.1 Keep-Alive (req/s)" ht-sub "6-language HTTP/1.1 keep-alive throughput."
-            ht-rows t conc-fmt-rps ht-b)
-          (append
-            (bresp/stack-panel-pair bench-dir "conc-3" 0.0 0.0 0.0 0.0
-              rg-t rg-sub (cat "6-language " (s/fmt-commas rg-n) "-actor ring hop latency.")
-              rg-rows nil conc-fmt-ns (bsvg/conc-wl-lower-badge conc "ring" "ns_per_hop"))
-            (bresp/stack-panel-pair bench-dir "conc-4" 0.0 0.0 0.0 0.0
-              "Actor Churn (us/actor)" ch-sub "6-language actor spawn/reply/exit latency."
-              ch-rows nil conc-fmt-us (bsvg/conc-wl-lower-badge conc "churn" "us_per_actor")))))))
+      (bresp/stack-panel-pairs bench-dir
+        (list
+          (vec "conc-1" "Actor Ping-Pong (ns/hop)" pp-sub "6-language actor ping-pong latency."
+               pp-rows nil conc-fmt-ns (bsvg/conc-wl-lower-badge conc "pingpong" "ns_per_hop"))
+          (vec "conc-2" "HTTP/1.1 Keep-Alive (req/s)" ht-sub "6-language HTTP/1.1 keep-alive throughput."
+               ht-rows t conc-fmt-rps ht-b)
+          (vec "conc-3" rg-t rg-sub (cat "6-language " (s/fmt-commas rg-n) "-actor ring hop latency.")
+               rg-rows nil conc-fmt-ns (bsvg/conc-wl-lower-badge conc "ring" "ns_per_hop"))
+          (vec "conc-4" "Actor Churn (us/actor)" ch-sub "6-language actor spawn/reply/exit latency."
+               ch-rows nil conc-fmt-us (bsvg/conc-wl-lower-badge conc "churn" "us_per_actor"))))))
 
   ;; ===========================================================================
   ;; 2. Alien-ML Quantized Inference (ml-inf-1..2) -- Mobile-First Cards
@@ -649,30 +644,21 @@
              (p50-b (if (and (pos-f64-p p50-al) (pos-f64-p p50-bn) (pos-f64-p p50-go))
                       (cat "AlienWeb p50: " (fmt-rx p50-bn p50-al) " lower vs Bun" mdot-sep (fmt-rx p50-go p50-al) " vs Go")
                       nil)))
-        (append
-          (bresp/stack-panel-pair bench-dir "te-1" 0.0 0.0 0.0 0.0
-            "TechEmpower: /json (req/s)" sub "Serialize a JSON message across 5 stacks."
-            (te-rows te "json" "median_req_per_sec") t fmt-web-rps (te-badge te "json" mdot-sep))
-          (append
-            (bresp/stack-panel-pair bench-dir "te-2" 0.0 0.0 0.0 0.0
-              "TechEmpower: /db (req/s)" sub "Single random World row lookup across 5 stacks."
-              (te-rows te "db" "median_req_per_sec") t fmt-web-rps (te-badge te "db" mdot-sep))
-            (append
-              (bresp/stack-panel-pair bench-dir "te-3" 0.0 0.0 0.0 0.0
-                "TechEmpower: /fortunes (req/s)" sub "Fetch, sort, and escape 13 HTML rows across 5 stacks."
-                (te-rows te "fortunes" "median_req_per_sec") t fmt-web-rps (te-badge te "fortunes" mdot-sep))
-              (append
-                (bresp/stack-panel-pair bench-dir "te-4" 0.0 0.0 0.0 0.0
-                  "TechEmpower: /queries (req/s)" sub "Read 20 World rows from one snapshot across 5 stacks."
-                  (te-rows te "queries" "median_req_per_sec") t fmt-web-rps (te-badge te "queries" mdot-sep))
-                (append
-                  (bresp/stack-panel-pair bench-dir "te-5" 0.0 0.0 0.0 0.0
-                    "TechEmpower: /updates (req/s)" sub "Read and update 20 World rows atomically across 5 stacks."
-                    (te-rows te "updates" "median_req_per_sec") t fmt-web-rps (te-badge te "updates" mdot-sep))
-                  (bresp/stack-panel-pair bench-dir "te-6" 0.0 0.0 0.0 0.0
-                    "TechEmpower: /json p50 Latency" (cat "Median latency (us)" mdot-sep "Lower is better")
-                    "Median p50 latency on /json across all 5 stacks."
-                    (te-rows te "json" "median_p50_us") nil fmt-us-lat p50-b)))))))))
+        (bresp/stack-panel-pairs bench-dir
+          (list
+            (vec "te-1" "TechEmpower: /json (req/s)" sub "Serialize a JSON message across 5 stacks."
+                 (te-rows te "json" "median_req_per_sec") t fmt-web-rps (te-badge te "json" mdot-sep))
+            (vec "te-2" "TechEmpower: /db (req/s)" sub "Single random World row lookup across 5 stacks."
+                 (te-rows te "db" "median_req_per_sec") t fmt-web-rps (te-badge te "db" mdot-sep))
+            (vec "te-3" "TechEmpower: /fortunes (req/s)" sub "Fetch, sort, and escape 13 HTML rows across 5 stacks."
+                 (te-rows te "fortunes" "median_req_per_sec") t fmt-web-rps (te-badge te "fortunes" mdot-sep))
+            (vec "te-4" "TechEmpower: /queries (req/s)" sub "Read 20 World rows from one snapshot across 5 stacks."
+                 (te-rows te "queries" "median_req_per_sec") t fmt-web-rps (te-badge te "queries" mdot-sep))
+            (vec "te-5" "TechEmpower: /updates (req/s)" sub "Read and update 20 World rows atomically across 5 stacks."
+                 (te-rows te "updates" "median_req_per_sec") t fmt-web-rps (te-badge te "updates" mdot-sep))
+            (vec "te-6" "TechEmpower: /json p50 Latency" (cat "Median latency (us)" mdot-sep "Lower is better")
+                 "Median p50 latency on /json across all 5 stacks."
+                 (te-rows te "json" "median_p50_us") nil fmt-us-lat p50-b))))))
 
   ;; ===========================================================================
   ;; 6. AlienMVC Suite (mvc-1..6) from bench/web/mvc/results.json
@@ -759,35 +745,26 @@
              (rss-b (if (and (pos-f64-p m-am) (pos-f64-p m-bn) (pos-f64-p m-nd))
                       (cat (fmt-rx m-bn m-am) " less RAM vs Bun" mdot-sep (fmt-rx m-nd m-am) " vs Node")
                       nil)))
-        (append
-          (bresp/stack-panel-pair bench-dir "mvc-1" 0.0 0.0 0.0 0.0
-            "MVC M1: SSR Index (req/s)" (cat "AEAD + CSRF + 50 posts HTML" mdot-sep "Higher is better")
-            "AlienMVC M1 SSR Index throughput across 6 stacks."
-            (mvc-rps-rows mvc "m1") t fmt-web-rps (mvc-wk-badge mvc "m1" mdot-sep))
-          (append
-            (bresp/stack-panel-pair bench-dir "mvc-2" 0.0 0.0 0.0 0.0
-              "MVC M2: JSON REST API (req/s)" (cat "HS256 JWT + 50 posts JSON" mdot-sep "Higher is better")
-              "AlienMVC M2 JSON REST API throughput across 6 stacks."
-              (mvc-rps-rows mvc "m2") t fmt-web-rps (mvc-wk-badge mvc "m2" mdot-sep))
-            (append
-              (bresp/stack-panel-pair bench-dir "mvc-3" 0.0 0.0 0.0 0.0
-                "MVC M3: Form POST Create (req/s)" (cat "AEAD + CSRF + DB commit" mdot-sep "Higher is better")
-                "AlienMVC M3 Form POST Create throughput across 6 stacks."
-                (mvc-rps-rows mvc "m3") t fmt-web-rps (mvc-wk-badge mvc "m3" mdot-sep))
-              (append
-                (bresp/stack-panel-pair bench-dir "mvc-4" 0.0 0.0 0.0 0.0
-                  "MVC M4: Validation 422 (req/s)" (cat "AEAD + CSRF + escaped 422 SSR" mdot-sep "Higher is better")
-                  "AlienMVC M4 Validation Error 422 throughput across 6 stacks."
-                  (mvc-rps-rows mvc "m4") t fmt-web-rps (mvc-wk-badge mvc "m4" mdot-sep))
-                (append
-                  (bresp/stack-panel-pair bench-dir "mvc-5" 0.0 0.0 0.0 0.0
-                    "MVC: Feature-Parity App LOC" (cat "Exact wc -l counts" mdot-sep "Lower is better")
-                    "Matched feature-parity application code size across all 6 stacks."
-                    loc-rows nil fmt-loc loc-b)
-                  (bresp/stack-panel-pair bench-dir "mvc-6" 0.0 0.0 0.0 0.0
-                    "MVC: Peak Read RSS (VmHWM)" (cat "Max of M1/M2/M4 (MB)" mdot-sep "Lower is better")
-                    "Peak read-workload resident memory across all 6 stacks."
-                    rss-rows nil fmt-mb1 rss-b)))))))))
+        (bresp/stack-panel-pairs bench-dir
+          (list
+            (vec "mvc-1" "MVC M1: SSR Index (req/s)" (cat "AEAD + CSRF + 50 posts HTML" mdot-sep "Higher is better")
+                 "AlienMVC M1 SSR Index throughput across 6 stacks."
+                 (mvc-rps-rows mvc "m1") t fmt-web-rps (mvc-wk-badge mvc "m1" mdot-sep))
+            (vec "mvc-2" "MVC M2: JSON REST API (req/s)" (cat "HS256 JWT + 50 posts JSON" mdot-sep "Higher is better")
+                 "AlienMVC M2 JSON REST API throughput across 6 stacks."
+                 (mvc-rps-rows mvc "m2") t fmt-web-rps (mvc-wk-badge mvc "m2" mdot-sep))
+            (vec "mvc-3" "MVC M3: Form POST Create (req/s)" (cat "AEAD + CSRF + DB commit" mdot-sep "Higher is better")
+                 "AlienMVC M3 Form POST Create throughput across 6 stacks."
+                 (mvc-rps-rows mvc "m3") t fmt-web-rps (mvc-wk-badge mvc "m3" mdot-sep))
+            (vec "mvc-4" "MVC M4: Validation 422 (req/s)" (cat "AEAD + CSRF + escaped 422 SSR" mdot-sep "Higher is better")
+                 "AlienMVC M4 Validation Error 422 throughput across 6 stacks."
+                 (mvc-rps-rows mvc "m4") t fmt-web-rps (mvc-wk-badge mvc "m4" mdot-sep))
+            (vec "mvc-5" "MVC: Feature-Parity App LOC" (cat "Exact wc -l counts" mdot-sep "Lower is better")
+                 "Matched feature-parity application code size across all 6 stacks."
+                 loc-rows nil fmt-loc loc-b)
+            (vec "mvc-6" "MVC: Peak Read RSS (VmHWM)" (cat "Max of M1/M2/M4 (MB)" mdot-sep "Lower is better")
+                 "Peak read-workload resident memory across all 6 stacks."
+                 rss-rows nil fmt-mb1 rss-b))))))
 
   ;; ===========================================================================
   ;; 7. Classical + Post-Quantum Crypto (crypto-1..2) from bench/crypto/results.json

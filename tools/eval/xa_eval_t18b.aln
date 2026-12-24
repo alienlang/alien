@@ -92,19 +92,9 @@
         (string-downcase (str (car targs)))
         nil))))
 
-;; Lexicographic byte comparison `a < b` on strings for canonical effect sorting.
-(def- xae-t18b-str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-  (cond
-    ((and (fx>= i na) (fx>= i nb)) nil)
-    ((fx>= i na) t)
-    ((fx>= i nb) nil)
-    ((fx< (at a i) (at b i)) t)
-    ((fx> (at a i) (at b i)) nil)
-    (t (xae-t18b-str-lt-loop a b (fx+ i 1) na nb))))
-
 ;; True when string `a` sorts strictly before string `b`.
 (def- xae-t18b-str-lt-p ((a str) (b str)) -> bool
-  (xae-t18b-str-lt-loop a b 0 (len a) (len b)))
+  (xae-t15-str-lt-p a b))
 
 ;; Inserts string `s` into a sorted, deduplicated list of strings.
 (def- xae-t18b-insert-sorted ((s str) xs)
@@ -300,26 +290,9 @@
 
 ;; Parses a Wave-T18B trait header `(Name tp ... ep ...)` into `(values tname tps eps)`.
 (def- xae-t18b-parse-trait-hdr (hdr smap)
-  (if (or (not (pairp hdr)) (not (xae-case-proper-p hdr))
-          (not (symbolp (car hdr))) (null (car hdr))
-          (not (pairp (cdr hdr))))
-    (xae-raise "Trait error: expected (trait (Name a ...) ...)")
-    (let* ((raw (str (car hdr)))
-           (_sp (xae-t15-chk-no-lead-space raw))
-           (low (string-downcase raw)))
-      (cond
-        ((or (xae-sym-bang-p (car hdr)) (xae-user-type-name-clash-p (sym (xae-base-name low)))
-             (xae-t15-kw-sym-p (xae-base-name low)) (not (xae-qual-name-ok-p low)))
-         (xae-raise (cat "Trait error: invalid trait name " low)))
-        ((not (null (xae-lookup-trait low smap)))
-         (xae-raise (cat "Trait error: duplicate trait " low)))
-        ((or (not (null (get smap (sym (cat "__stype:" low)))))
-             (not (null (get smap (sym (cat "__dtype:" low)))))
-             (not (null (xae-lookup-alias low smap))))
-         (xae-raise (cat "Trait error: trait " low " conflicts with an existing type")))
-        (t
-         (bind (tps eps) (xae-t18b-parse-trait-params (cdr hdr) low (map) nil nil)
-           (values low tps eps)))))))
+  (let ((low (xae-t15-validate-trait-name hdr smap)))
+    (bind (tps eps) (xae-t18b-parse-trait-params (cdr hdr) low (map) nil nil)
+      (values low tps eps))))
 
 ;; Validates an effect argument expression against capabilities, `!pure`, and declared `effset`.
 (def- xae-t18b-chk-eff-arg (e effset (ctx str)) -> bool
@@ -396,62 +369,9 @@
            (xae-validate-and-expand-ret-type (cadr p) smap tpset effset)
            (xae-t18b-chk-method-params (cdr ps) mlow tname smap tpset effset)))))))
 
-;; Parses one method signature or default method of an effect-parameterized trait.
-(def- xae-t18b-parse-trait-method (item (tname str) tps tpset effset amap seen smap)
-  (let* ((is-def (and (pairp item) (xae-impl-def-head-p (car item))))
-         (msig (if is-def (cdr item) item))
-         (n (if (pairp msig) (xae-proper-list-len-loop msig 0) -1)))
-    (if (or (not (pairp msig)) (not (symbolp (car msig))) (null (car msig)))
-      (xae-raise (cat "Trait error: malformed method signature in trait " tname))
-      (let* ((mraw (str (car msig)))
-             (mlow (string-downcase mraw))
-             (params0 (if (fx>= n 2) (cadr msig) nil))
-             (arrow (if (fx>= n 3) (nth 2 msig) nil))
-             (ret0 (if (fx>= n 4) (nth 3 msig) nil))
-             (tail (if (fx>= n 4) (cddr (cddr msig)) nil))
-             (has-eff (and (pairp tail) (xae-trait-cap-form-p (car tail))))
-             (eff (if has-eff (car tail) nil))
-             (rest (if has-eff (cdr tail) tail))
-             (owner (xae-trait-of-method mlow smap)))
-        (cond
-          ((or (fx= (len mraw) 0) (not (xae-qual-name-ok-p mlow)) (xae-sym-bang-p (car msig)))
-           (xae-raise (cat "Trait error: invalid method name " mlow " in trait " tname)))
-          ((or (has seen mlow) (not (null owner)) (not (null (get smap (sym (cat "__trait_at:" mlow))))))
-           (xae-raise (cat "Trait error: method " mlow " of trait " tname " collides with an existing trait member")))
-          ((or (fx< n 4) (not (symbolp arrow)) (not (equal (string-downcase (str arrow)) "->")))
-           (xae-raise (cat "Trait error: method " mlow " of trait " tname " must declare a return type")))
-          ((fx< (xae-proper-list-len-loop params0 0) 1)
-           (xae-raise (cat "Trait error: method " mlow " of trait " tname " requires at least 1 parameter")))
-          ((xae-params-bind-result-p params0)
-           (xae-raise (cat "Trait error: method " mlow " of trait " tname " may not name a parameter result")))
-          (t
-           (let* ((_rn (xae-chk-reserved-name (sym mlow)))
-                  (_ef (xae-t18b-chk-method-eff eff effset mlow tname))
-                  (params (xae-t15-expand-params-assoc params0 amap tps nil))
-                  (ret (xae-t15-expand-bare-assoc ret0 amap tps))
-                  (_uq (xae-trait-chk-unique params ret mlow tname))
-                  (_pc (xae-t18b-chk-method-params params mlow tname smap tpset effset))
-                  (_rc (xae-validate-and-expand-ret-type
-                         (car (xae-split-ret-refinement ret smap tpset)) smap tpset effset))
-                  (_mn (xae-t15-chk-method-mentions-all tps params ret mlow tname smap))
-                  (self (let ((si (xae-trait-self-idx params (car tps) 0))) (if (fx< si 0) 0 si)))
-                  (ar (xae-proper-list-len-loop params 0)))
-             (if is-def
-               (bind (ctrs body) (xae-trait-split-ctrs rest nil)
-                 (if (not (pairp body))
-                   (xae-raise (cat "Trait error: default method " mlow " of trait " tname " has no body"))
-                   (let ((_bv (xae-validate-exprs-types body smap tpset effset)))
-                     (vec mlow params ret eff self ar ctrs (vec (if has-eff (list eff) nil) body)))))
-               (progn
-                 (xae-trait-chk-contracts rest mlow tname)
-                 (vec mlow params ret eff self ar rest))))))))))
-
-;; Parses all methods of an effect-parameterized trait in declaration order.
+;; Parses all methods of an effect-parameterized trait in declaration order via the shared T15/T18b parser.
 (def- xae-t18b-parse-trait-methods (ms (tname str) tps tpset effset amap seen smap acc)
-  (if (not (pairp ms))
-    (reverse acc)
-    (let ((rec (xae-t18b-parse-trait-method (car ms) tname tps tpset effset amap seen smap)))
-      (xae-t18b-parse-trait-methods (cdr ms) tname tps tpset effset amap (put seen (at rec 0) t) smap (cons rec acc)))))
+  (xae-t15-parse-trait-methods-ex ms tname tps tpset effset amap seen smap t acc))
 
 ;; True when any method in `ms` mentions effect parameter `ep` in its params, return type, or effect clause.
 (def- xae-t18b-ms-use-ep-p (ms (ep str)) -> bool

@@ -796,30 +796,7 @@
 
 ;; Look up a function's prescanned `(erlang-name . arity)` pair so bare function-value references emit `fun name/arity`.
 (def xar-erl-lookup-fun-entry (raw env stbl)
-  (let* ((funs (xar-erl-env-funs env))
-         (kw (xar-erl-env-kw env))
-         (n (len raw))
-         (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
-               -1
-               (xar-last-slash-loop raw 0 n -1))))
-    (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok raw (sub raw 0 sl) kw))
-      (let* ((pfx (string-downcase (sub raw 0 sl)))
-             (meml (string-downcase (sub raw (fx+ sl 1) n)))
-             (al (xar-erl-env-aliases env))
-             (tm (if (null al) pfx (get-or al pfx pfx))))
-        (get funs (cat tm "/" meml)))
-      (let* ((low (string-downcase raw))
-             (cm (xar-erl-env-curmod env))
-             (hit-cm (if (null cm) nil (get funs (cat cm "/" low)))))
-        (cond
-          ((not (null hit-cm)) hit-cm)
-          ((and (not (null cm)) (xar-mod-has-def-p cm low stbl)) nil)
-          (t
-           (let* ((uq (xar-erl-env-unqual env))
-                  (tm (if (null uq) nil (get uq low))))
-             (if (not (null tm))
-               (get funs (cat tm "/" low))
-               (get funs low)))))))))
+  (xar-erl-lookup-fun-meta "" raw env stbl))
 
 ;; Look up a prescanned metadata entry (`pfx` + module-qualified or bare key) in `env`'s `funs` table.
 (def- xar-erl-lookup-fun-meta ((pfx str) (raw str) env stbl)
@@ -1747,8 +1724,8 @@
             (not (xar-adt-zero-field-in-p pat env stbl)))))
     (t nil)))
 
-;; Emit Erlang `case` clauses for each expanded pattern alternative, placing guard-safe `:when` tests in `when` and user-call guards in body fallbacks.
-(def xar-erl-render-match-alts (alts has-g guard body rem-clauses env stbl is-adt lvl acc)
+;; Emit Erlang `case` (`is-recv = nil`) or `receive` (`is-recv = t`) clauses for expanded pattern alternatives.
+(def- xar-erl-render-alts (alts has-g guard body fall-arg env stbl is-adt (is-recv bool) lvl acc)
   (if (null alts)
     (values acc (xar-erl-env-used env))
     (let ((pat (car alts))
@@ -1757,34 +1734,41 @@
         (cond
           ((not has-g)
            (bind (bstr u2) (xar-erl-render-body body env1 stbl t (fx+ lvl 1))
-             (xar-erl-render-match-alts (cdr alts) has-g guard body rem-clauses
-               (xar-erl-env-with-used env u2) stbl is-adt lvl
+             (xar-erl-render-alts (cdr alts) has-g guard body fall-arg
+               (xar-erl-env-with-used env u2) stbl is-adt is-recv lvl
                (cons (cat cpad pstr " -> " bstr) acc))))
           ((xar-erl-guard-safe-p guard env1)
            (bind (gstr u2) (xar-erl-guard-expr guard env1 stbl)
              (bind (bstr u3) (xar-erl-render-body body (xar-erl-env-with-used env1 u2) stbl t (fx+ lvl 1))
-               (xar-erl-render-match-alts (cdr alts) has-g guard body rem-clauses
-                 (xar-erl-env-with-used env u3) stbl is-adt lvl
+               (xar-erl-render-alts (cdr alts) has-g guard body fall-arg
+                 (xar-erl-env-with-used env u3) stbl is-adt is-recv lvl
                  (cons (cat cpad pstr " when " gstr " -> " bstr) acc)))))
           (t
-           ;; Guard calls a user function (illegal in Erlang `when`): check guard inside body with fallthrough!
            (bind (gstr u2) (xar-erl-cond guard env1 stbl)
-             (let ((env2 (xar-erl-env-with-used env1 u2)))
+             (let ((env2 (xar-erl-env-with-used env1 u2))
+                   (bpad (xar-indent (fx+ lvl 2))))
                (bind (bstr u3) (xar-erl-render-body body env2 stbl t (fx+ lvl 2))
-                 (bind (vnm env3) (xar-erl-fresh-tmp "AlVal" (xar-erl-env-with-used env u3))
-                   (bind (fstr u4) (if (null rem-clauses)
-                                     (values "nil" (xar-erl-env-used env3))
-                                     (xar-erl-render-match-on-var vnm rem-clauses env3 stbl is-adt (fx+ lvl 2)))
-                     (let* ((pbind (if (equal pstr "_") vnm (cat pstr " = " vnm)))
-                            (bpad (xar-indent (fx+ lvl 2)))
-                            (cl-s (cat cpad pbind " ->\n"
-                                       bpad "case " gstr " of\n"
-                                       bpad "    true -> " bstr ";\n"
-                                       bpad "    false -> " fstr "\n"
-                                       bpad "end")))
-                       (xar-erl-render-match-alts (cdr alts) has-g guard body rem-clauses
-                         (xar-erl-env-with-used env u4) stbl is-adt lvl
-                         (cons cl-s acc))))))))))))))
+                 (if is-recv
+                   (bind (fstr u4) (if (not (null fall-arg))
+                                     (xar-erl-render-body fall-arg (xar-erl-env-with-used env u3) stbl t (fx+ lvl 2))
+                                     (values "error(invalid_message)" u3))
+                     (let ((cl-s (cat cpad pstr " ->\n" bpad "case " gstr " of\n"
+                                      bpad "    true -> " bstr ";\n" bpad "    false -> " fstr "\n" bpad "end")))
+                       (xar-erl-render-alts (cdr alts) has-g guard body fall-arg
+                         (xar-erl-env-with-used env u4) stbl is-adt is-recv lvl (cons cl-s acc))))
+                   (bind (vnm env3) (xar-erl-fresh-tmp "AlVal" (xar-erl-env-with-used env u3))
+                     (bind (fstr u4) (if (null fall-arg)
+                                       (values "nil" (xar-erl-env-used env3))
+                                       (xar-erl-render-match-on-var vnm fall-arg env3 stbl is-adt (fx+ lvl 2)))
+                       (let* ((pbind (if (equal pstr "_") vnm (cat pstr " = " vnm)))
+                              (cl-s (cat cpad pbind " ->\n" bpad "case " gstr " of\n"
+                                         bpad "    true -> " bstr ";\n" bpad "    false -> " fstr "\n" bpad "end")))
+                         (xar-erl-render-alts (cdr alts) has-g guard body fall-arg
+                           (xar-erl-env-with-used env u4) stbl is-adt is-recv lvl (cons cl-s acc)))))))))))))))
+
+;; Emit Erlang `case` clauses for each expanded pattern alternative.
+(def xar-erl-render-match-alts (alts has-g guard body rem-clauses env stbl is-adt lvl acc)
+  (xar-erl-render-alts alts has-g guard body rem-clauses env stbl is-adt nil lvl acc))
 
 ;; Walk `(match ...)` clauses expanding `(or ...)` patterns, stopping after an unguarded wildcard, and appending `_ -> nil` if non-exhaustive.
 (def xar-erl-render-match-clauses (clauses env stbl is-adt lvl has-wild acc)
@@ -1834,42 +1818,9 @@
             (xar-erl-find-wild-clause (cdr clauses) env stbl is-adt)))
         (xar-erl-find-wild-clause (cdr clauses) env stbl is-adt)))))
 
-;; Emit Erlang `receive` clauses for expanded `recv-match` patterns, falling back to a body check when a `:when` guard calls user functions.
+;; Emit Erlang `receive` clauses for expanded `recv-match` patterns.
 (def xar-erl-render-recv-alts (alts has-g guard body wild-body env stbl is-adt lvl acc)
-  (if (null alts)
-    (values acc (xar-erl-env-used env))
-    (let ((pat (car alts))
-          (cpad (xar-indent (fx+ lvl 1))))
-      (bind (pstr env1 _pv) (xar-erl-render-pat pat env stbl is-adt (map))
-        (cond
-          ((not has-g)
-           (bind (bstr u2) (xar-erl-render-body body env1 stbl t (fx+ lvl 1))
-             (xar-erl-render-recv-alts (cdr alts) has-g guard body wild-body
-               (xar-erl-env-with-used env u2) stbl is-adt lvl
-               (cons (cat cpad pstr " -> " bstr) acc))))
-          ((xar-erl-guard-safe-p guard env1)
-           (bind (gstr u2) (xar-erl-guard-expr guard env1 stbl)
-             (bind (bstr u3) (xar-erl-render-body body (xar-erl-env-with-used env1 u2) stbl t (fx+ lvl 1))
-               (xar-erl-render-recv-alts (cdr alts) has-g guard body wild-body
-                 (xar-erl-env-with-used env u3) stbl is-adt lvl
-                 (cons (cat cpad pstr " when " gstr " -> " bstr) acc)))))
-          (t
-           ;; Non-guard predicate inside receive: validate in body and fall back cleanly
-           (bind (gstr u2) (xar-erl-cond guard env1 stbl)
-             (let ((env2 (xar-erl-env-with-used env1 u2)))
-               (bind (bstr u3) (xar-erl-render-body body env2 stbl t (fx+ lvl 2))
-                 (bind (fstr u4) (if (not (null wild-body))
-                                   (xar-erl-render-body wild-body (xar-erl-env-with-used env u3) stbl t (fx+ lvl 2))
-                                   (values "error(invalid_message)" u3))
-                   (let* ((bpad (xar-indent (fx+ lvl 2)))
-                          (cl-s (cat cpad pstr " ->\n"
-                                     bpad "case " gstr " of\n"
-                                     bpad "    true -> " bstr ";\n"
-                                     bpad "    false -> " fstr "\n"
-                                     bpad "end")))
-                     (xar-erl-render-recv-alts (cdr alts) has-g guard body wild-body
-                       (xar-erl-env-with-used env u4) stbl is-adt lvl
-                       (cons cl-s acc)))))))))))))
+  (xar-erl-render-alts alts has-g guard body wild-body env stbl is-adt t lvl acc))
 
 ;; Walk `recv-match` pattern clauses, expanding `(or ...)` patterns and rendering each into Erlang `receive` arms.
 (def xar-erl-render-recv-clauses (clauses wild-body env stbl is-adt lvl acc)

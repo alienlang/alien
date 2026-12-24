@@ -1858,46 +1858,61 @@
 ;;; Section 9: Swift & Kotlin Dyn & Trait Lowering
 ;;; ============================================================================
 
-;; Render a dyn-used Swift `protocol` with receiver-less methods (and primary associated types when present).
-(def xar-t18b-sw-dyn-trait (f (lvl i64) env stbl) -> str
+;; Render a dyn-used Swift `protocol` or Kotlin `interface` with receiver-less methods (and associated types when present).
+(def- xar-t18b-sk-dyn-trait (f (lvl i64) env stbl (kt bool)) -> str
   (bind (traw _tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-env-kw env))
-           (pad (xar-sw-indent lvl))
+           (pad (xar-indent lvl))
            (tname (xar-sw-lookup-pascal traw env stbl kw))
            (sups (xar-map-list (xar-trait-super-raws f) (lambda (r) (xar-sw-lookup-pascal r env stbl kw))))
            (anames (xar-t15-nat-trait-assoc-names f))
            (avars (xar-map-list anames (lambda (a) (xar-pascal-ident (str a) kw))))
            (tpset (xar-t18b-assoc-tpset anames avars (map)))
            (stbl-tp (xar-stbl-with-tpset stbl tpset))
-           (at-lines (bytes-concat (xar-map-list avars (lambda (v) (cat (xar-sw-indent (fx+ lvl 1)) "associatedtype " v "\n")))))
-           (ms-code (xar-t18b-sw-dyn-methods (xar-trait-methods f) (fx+ lvl 1) env stbl-tp kw tpset nil)))
+           (at-lines (if kt "" (bytes-concat (xar-map-list avars (lambda (v) (cat (xar-indent (fx+ lvl 1)) "associatedtype " v "\n"))))))
+           (ms-code (xar-t18b-sk-dyn-methods (xar-trait-methods f) (fx+ lvl 1) env stbl-tp kw tpset kt nil)))
       (cat (xar-t18b-trait-eff-comment f (cat pad "// "))
-        pad "protocol " tname
+        pad (if kt "interface " "protocol ") tname
         (if (null avars) "" (cat "<" (string-join avars ", ") ">"))
-        (if (null sups) "" (cat ": " (string-join sups ", "))) " {\n"
+        (if (null sups) "" (cat (if kt " : " ": ") (string-join sups ", "))) " {\n"
         at-lines ms-code pad "}\n\n"))))
 
-;; Render receiver-less Swift protocol method signatures for a dyn-used trait.
-(def- xar-t18b-sw-dyn-methods (ms (lvl i64) env stbl kw tpset acc) -> str
+;; Render receiver-less Swift or Kotlin method signatures for a dyn-used trait.
+(def- xar-t18b-sk-dyn-methods (ms (lvl i64) env stbl kw tpset (kt bool) acc) -> str
   (if (null ms)
     (bytes-concat (reverse acc))
     (bind (mraw params has-ret ret) (xar-trait-method-parts (car ms))
       (let ((rest-ps (if (pairp params) (cdr params) nil)))
         (bind (pn pt _hr _pr _uq _e2) (xar-sw-bind-params rest-ps nil env stbl)
-          (let ((rty (if has-ret (xar-sw-render-type-tp ret kw env stbl tpset) "Any")))
-            (xar-t18b-sw-dyn-methods (cdr ms) lvl env stbl kw tpset
-              (cons (cat (xar-sw-indent lvl) "func " (xar-sw-sanitize-ident mraw kw)
-                      "(" (xar-sw-fmt-fn-params pn pt nil nil) ") -> " rty "\n") acc))))))))
+          (let ((rty
+                  (cond
+                    (has-ret (xar-sw-render-type-tp ret kw env stbl tpset))
+                    (kt "Any?")
+                    (t "Any"))))
+            (xar-t18b-sk-dyn-methods (cdr ms) lvl env stbl kw tpset kt
+              (cons (cat (xar-indent lvl) (if kt "fun " "func ") (xar-sw-sanitize-ident mraw kw)
+                      "(" (xar-sk-fmt-fn-params pn pt nil kt nil) ")" (if kt ": " " -> ") rty "\n") acc))))))))
 
-;; Render `(__xar_t18b_dyn_pack meta expr)` in Swift as `(e as any Source)` per Design Section 10.2.
-(def xar-t18b-sw-dyn-pack (args env stbl) -> str
+;; Render a dyn-used Swift `protocol` with receiver-less methods.
+(def xar-t18b-sw-dyn-trait (f (lvl i64) env stbl) -> str (xar-t18b-sk-dyn-trait f lvl env stbl nil))
+
+;; Render a dyn-used Kotlin `interface` with receiver-less methods.
+(def xar-t18b-kt-dyn-trait (f (lvl i64) env stbl) -> str (xar-t18b-sk-dyn-trait f lvl env stbl t))
+
+;; Render `(__xar_t18b_dyn_pack meta expr)` in Swift or Kotlin.
+(def- xar-t18b-sk-dyn-pack (args env stbl (lang str)) -> str
   (let* ((meta (car args))
-         (ret-ty (nth 3 meta))
          (e-str (xar-sw-render-expr (cadr args) env stbl))
-         (dty (xar-t18b-render-dyn-type ret-ty "swift" (xar-env-kw env) env stbl nil)))
+         (dty (xar-t18b-render-dyn-type (nth 3 meta) lang (xar-env-kw env) env stbl nil)))
     (cat "(" e-str " as " dty ")")))
 
-;; Render `(__xar_t18b_dyn_call meta recv args...)` in Swift as `d.method(args...)`.
+;; Render `(__xar_t18b_dyn_pack meta expr)` in Swift as `(e as any Source)` per Design Section 10.2.
+(def xar-t18b-sw-dyn-pack (args env stbl) -> str (xar-t18b-sk-dyn-pack args env stbl "swift"))
+
+;; Render `(__xar_t18b_dyn_pack meta expr)` in Kotlin as `(e as Source)` per Design Section 10.2.
+(def xar-t18b-kt-dyn-pack (args env stbl) -> str (xar-t18b-sk-dyn-pack args env stbl "kotlin"))
+
+;; Render `(__xar_t18b_dyn_call meta recv args...)` in Swift or Kotlin as `d.method(args...)`.
 (def xar-t18b-sw-dyn-call (args env stbl) -> str
   (let* ((meta (car args))
          (mraw (str (nth 2 meta)))
@@ -1906,52 +1921,8 @@
          (vals (xar-sw-render-expr-list (cddr args) env stbl nil)))
     (cat recv "." (xar-sw-sanitize-ident mraw kw) "(" (string-join vals ", ") ")")))
 
-;; Render a dyn-used Kotlin `interface` with receiver-less methods (and associated type params when present).
-(def xar-t18b-kt-dyn-trait (f (lvl i64) env stbl) -> str
-  (bind (traw _tyvar) (xar-trait-hdr f)
-    (let* ((kw (xar-env-kw env))
-           (pad (xar-kt-indent lvl))
-           (tname (xar-kt-lookup-pascal traw env stbl kw))
-           (sups (xar-map-list (xar-trait-super-raws f) (lambda (r) (xar-kt-lookup-pascal r env stbl kw))))
-           (anames (xar-t15-nat-trait-assoc-names f))
-           (avars (xar-map-list anames (lambda (a) (xar-pascal-ident (str a) kw))))
-           (tpset (xar-t18b-assoc-tpset anames avars (map)))
-           (stbl-tp (xar-stbl-with-tpset stbl tpset))
-           (ms-code (xar-t18b-kt-dyn-methods (xar-trait-methods f) (fx+ lvl 1) env stbl-tp kw tpset nil)))
-      (cat (xar-t18b-trait-eff-comment f (cat pad "// "))
-        pad "interface " tname
-        (if (null avars) "" (cat "<" (string-join avars ", ") ">"))
-        (if (null sups) "" (cat " : " (string-join sups ", "))) " {\n"
-        ms-code pad "}\n\n"))))
-
-;; Render receiver-less Kotlin interface method signatures for a dyn-used trait.
-(def- xar-t18b-kt-dyn-methods (ms (lvl i64) env stbl kw tpset acc) -> str
-  (if (null ms)
-    (bytes-concat (reverse acc))
-    (bind (mraw params has-ret ret) (xar-trait-method-parts (car ms))
-      (let ((rest-ps (if (pairp params) (cdr params) nil)))
-        (bind (pn pt _hr _pr _uq _e2) (xar-kt-bind-params rest-ps nil env stbl)
-          (let ((rty (if has-ret (xar-kt-render-type-tp ret kw env stbl tpset) "Any?")))
-            (xar-t18b-kt-dyn-methods (cdr ms) lvl env stbl kw tpset
-              (cons (cat (xar-kt-indent lvl) "fun " (xar-kt-sanitize-ident mraw kw)
-                      "(" (xar-kt-fmt-fn-params pn pt nil nil) "): " rty "\n") acc))))))))
-
-;; Render `(__xar_t18b_dyn_pack meta expr)` in Kotlin as `(e as Source)` per Design Section 10.2.
-(def xar-t18b-kt-dyn-pack (args env stbl) -> str
-  (let* ((meta (car args))
-         (ret-ty (nth 3 meta))
-         (e-str (xar-kt-render-expr (cadr args) env stbl))
-         (dty (xar-t18b-render-dyn-type ret-ty "kotlin" (xar-env-kw env) env stbl nil)))
-    (cat "(" e-str " as " dty ")")))
-
 ;; Render `(__xar_t18b_dyn_call meta recv args...)` in Kotlin as `d.method(args...)`.
-(def xar-t18b-kt-dyn-call (args env stbl) -> str
-  (let* ((meta (car args))
-         (mraw (str (nth 2 meta)))
-         (kw (xar-env-kw env))
-         (recv (xar-kt-render-expr (cadr args) env stbl))
-         (vals (xar-kt-render-expr-list (cddr args) env stbl nil)))
-    (cat recv "." (xar-kt-sanitize-ident mraw kw) "(" (string-join vals ", ") ")")))
+(def xar-t18b-kt-dyn-call (args env stbl) -> str (xar-t18b-sw-dyn-call args env stbl))
 
 ;; Render each method of a Kotlin dyn-used T15 witness object/class without `override`.
 (def- xar-t18b-kt-dyn-impl-methods (ds (lvl i64) env stbl acc) -> str

@@ -101,34 +101,58 @@
                       (xar-go-render-expr prod env stbl))))
           (values env2 (cat pad (string-join nms ", ") op rhs "\n")))))))
 
-;; Tail-recursively render arbitrarily deep nested Go `if`/`cond` statements in O(1) stack and O(N) time.
-(def- xar-go-ifcond-loop (work mode stbl multi-ret acc) -> str
+;; Emit a Go or C++20 indentation string for level `lvl`.
+(def- xar-gc-indent ((lvl i64) (cpp bool)) -> str
+  (if cpp (xar-cpp-indent lvl) (xar-go-indent lvl)))
+
+;; Emit a Go or C++20 nil/empty-block fallback statement.
+(def- xar-gc-nil-fallback (mode (lvl i64) env stbl multi-ret (cpp bool)) -> str
+  (if cpp
+    (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret)
+    (xar-go-emit-nil-fallback mode lvl multi-ret)))
+
+;; Emit a Go or C++20 empty-statement pass fallback.
+(def- xar-gc-pass (mode (lvl i64) env stbl multi-ret (cpp bool)) -> str
+  (if cpp
+    (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret)
+    (xar-go-emit-pass mode lvl multi-ret)))
+
+;; Render a Go or C++20 boolean condition string (stripping outer parens for C++ `if (...)`).
+(def- xar-gc-cond (tst env stbl (pad str) (cpp bool)) -> str
+  (xar-indent-cont
+    (if cpp (xar-cpp-strip-outer-parens (xar-cpp-render-cond tst env stbl)) (xar-go-render-cond tst env stbl))
+    pad))
+
+;; Tail-recursively render arbitrarily deep nested Go or C++20 `if`/`cond` statements in O(1) stack and O(N) time.
+(def xar-gc-ifcond-loop (work mode stbl multi-ret (cpp bool) acc) -> str
   (if (null work)
     (bytes-concat (reverse acc))
     (let* ((fr (car work))
            (rem (cdr work))
            (tag (at fr 0)))
       (cond
-        ((eq tag 'raw) (xar-go-ifcond-loop rem mode stbl multi-ret (cons (at fr 1) acc)))
+        ((eq tag 'raw) (xar-gc-ifcond-loop rem mode stbl multi-ret cpp (cons (at fr 1) acc)))
         ((eq tag 'stmts)
-         (xar-go-ifcond-loop rem mode stbl multi-ret
-           (cons (xar-go-render-stmts (at fr 1) mode (at fr 2) (at fr 3) stbl multi-ret nil) acc)))
+         (xar-gc-ifcond-loop rem mode stbl multi-ret cpp
+           (cons (xar-gc-render-stmts (at fr 1) mode (at fr 2) (at fr 3) stbl multi-ret cpp nil) acc)))
         ((eq tag 'stmt)
          (let* ((e (at fr 1)) (lvl (at fr 2)) (env (at fr 3)) (ip (xar-if-parts e)))
            (cond
              ((not (null ip))
-              (xar-go-ifcond-loop (cons (vec 'if-chain (at ip 0) (at ip 1) (at ip 2) lvl t env) rem)
-                mode stbl multi-ret acc))
+              (xar-gc-ifcond-loop (cons (vec 'if-chain (at ip 0) (at ip 1) (at ip 2) lvl t env) rem)
+                mode stbl multi-ret cpp acc))
              ((and (pairp e) (symbolp (car e)) (eq (car e) 'cond))
-              (xar-go-ifcond-loop (cons (vec 'cond-chain (cdr e) lvl t env) rem) mode stbl multi-ret acc))
+              (xar-gc-ifcond-loop (cons (vec 'cond-chain (cdr e) lvl t env) rem) mode stbl multi-ret cpp acc))
              (t
-              (xar-go-ifcond-loop rem mode stbl multi-ret
-                (cons (xar-go-render-stmts (list e) mode lvl env stbl multi-ret nil) acc))))))
+              (xar-gc-ifcond-loop rem mode stbl multi-ret cpp
+                (cons (xar-gc-render-stmts (list e) mode lvl env stbl multi-ret cpp nil) acc))))))
         ((eq tag 'if-chain)
          (let* ((tst (at fr 1)) (thn (at fr 2)) (els (at fr 3)) (lvl (at fr 4)) (is-first (at fr 5)) (env (at fr 6))
-                (pad (xar-go-indent lvl))
-                (cstr (xar-indent-cont (xar-go-render-cond tst env stbl) pad))
-                (hdr (cat pad (if is-first "if " "} else if ") cstr " {\n"))
+                (pad (xar-gc-indent lvl cpp))
+                (cstr (xar-gc-cond tst env stbl pad cpp))
+                (hdr (if cpp
+                       (cat pad (if is-first "if (" "} else if (") cstr ") {\n")
+                       (cat pad (if is-first "if " "} else if ") cstr " {\n")))
                 (eip (xar-if-parts els))
                 (after
                   (cond
@@ -137,63 +161,73 @@
                     ((and (null els) (equal mode "void")) (cons (vec 'raw (cat pad "}\n")) rem))
                     ((and (null els) (equal mode "ret-typed"))
                      (cons (vec 'raw (cat pad "} else {\n"
-                                          (xar-go-emit-nil-fallback mode (fx+ lvl 1) multi-ret)
+                                          (xar-gc-nil-fallback mode (fx+ lvl 1) env stbl multi-ret cpp)
                                           pad "}\n")) rem))
                     (t
                      (cons (vec 'raw (cat pad "} else {\n"))
                        (cons (vec 'stmt els (fx+ lvl 1) env) (cons (vec 'raw (cat pad "}\n")) rem)))))))
-           (xar-go-ifcond-loop (cons (vec 'stmt thn (fx+ lvl 1) env) after) mode stbl multi-ret (cons hdr acc))))
+           (xar-gc-ifcond-loop (cons (vec 'stmt thn (fx+ lvl 1) env) after) mode stbl multi-ret cpp (cons hdr acc))))
         (t
          (let ((clauses (at fr 1)) (lvl (at fr 2)) (is-first (at fr 3)) (env (at fr 4)))
            (if (not (pairp clauses))
              (let ((tail
                      (cond
                        ((not (equal mode "void"))
-                        (let ((pad (xar-go-indent lvl)))
+                        (let ((pad (xar-gc-indent lvl cpp)))
                           (if is-first
-                            (xar-go-emit-nil-fallback mode lvl multi-ret)
-                            (cat pad "} else {\n" (xar-go-emit-nil-fallback mode (fx+ lvl 1) multi-ret) pad "}\n"))))
+                            (xar-gc-nil-fallback mode lvl env stbl multi-ret cpp)
+                            (cat pad "} else {\n"
+                                 (xar-gc-nil-fallback mode (fx+ lvl 1) env stbl multi-ret cpp) pad "}\n"))))
                        (is-first "")
-                       (t (cat (xar-go-indent lvl) "}\n")))))
-               (xar-go-ifcond-loop rem mode stbl multi-ret (if (fx= (len tail) 0) acc (cons tail acc))))
+                       (t (cat (xar-gc-indent lvl cpp) "}\n")))))
+               (xar-gc-ifcond-loop rem mode stbl multi-ret cpp (if (fx= (len tail) 0) acc (cons tail acc))))
              (let ((cl (car clauses)) (crem (cdr clauses)))
                (if (not (pairp cl))
-                 (xar-go-ifcond-loop (cons (vec 'cond-chain crem lvl is-first env) rem) mode stbl multi-ret acc)
+                 (xar-gc-ifcond-loop (cons (vec 'cond-chain crem lvl is-first env) rem) mode stbl multi-ret cpp acc)
                  (let* ((tst (car cl))
                         (no-body (null (cdr cl)))
                         (body (if no-body (list tst) (cdr cl)))
                         (is-else (or (and (eq tst t) (null (get (xar-env-rmap env) "t")))
                                      (and (pairp tst) (eq (car tst) 'quote) (eq (cadr tst) t))))
-                        (pad (xar-go-indent lvl))
+                        (pad (xar-gc-indent lvl cpp))
                         (bfr (if (and (pairp body) (null (cdr body)))
                                (vec 'stmt (car body) (if (and is-else is-first) lvl (fx+ lvl 1)) env)
                                (vec 'stmts body (if (and is-else is-first) lvl (fx+ lvl 1)) env))))
                    (cond
                      (is-else
                       (if is-first
-                        (xar-go-ifcond-loop (cons bfr rem) mode stbl multi-ret acc)
-                        (xar-go-ifcond-loop (cons bfr (cons (vec 'raw (cat pad "}\n")) rem))
-                          mode stbl multi-ret (cons (cat pad "} else {\n") acc))))
+                        (xar-gc-ifcond-loop (cons bfr rem) mode stbl multi-ret cpp acc)
+                        (xar-gc-ifcond-loop (cons bfr (cons (vec 'raw (cat pad "}\n")) rem))
+                          mode stbl multi-ret cpp (cons (cat pad "} else {\n") acc))))
                      (no-body
-                      (bind (cv env2) (xar-go-env-alloc '__xar_cond env)
-                        (let* ((tstr (xar-indent-cont (xar-go-render-expr tst env stbl) pad))
-                               (hdr (cat pad (if is-first "if " "} else if ") cv " := " tstr "; alTruthy(" cv ") {\n"))
-                               (bstr (xar-go-emit-ret-str cv mode (fx+ lvl 1) multi-ret)))
-                          (xar-go-ifcond-loop (cons (vec 'cond-chain crem lvl nil env2) rem)
-                            mode stbl multi-ret (cons bstr (cons hdr acc))))))
+                      (bind (cv env2) (if cpp (xar-cpp-env-alloc 'xar_cond env) (xar-go-env-alloc '__xar_cond env))
+                        (let* ((tstr (xar-indent-cont (if cpp (xar-cpp-render-expr tst env stbl) (xar-go-render-expr tst env stbl)) pad))
+                               (hdr (if cpp
+                                      (let ((tchk (if (xar-cpp-expr-is-list-p tst env stbl)
+                                                    (cat "!al_list_empty(" cv ")")
+                                                    (cat "al_truthy(" cv ")"))))
+                                        (cat pad (if is-first "if (" "} else if (") "const auto " cv " = " tstr "; " tchk ") {\n"))
+                                      (cat pad (if is-first "if " "} else if ") cv " := " tstr "; alTruthy(" cv ") {\n")))
+                               (bstr (if cpp
+                                       (xar-cpp-emit-ret-str cv mode (fx+ lvl 1) multi-ret)
+                                       (xar-go-emit-ret-str cv mode (fx+ lvl 1) multi-ret))))
+                          (xar-gc-ifcond-loop (cons (vec 'cond-chain crem lvl nil env2) rem)
+                            mode stbl multi-ret cpp (cons bstr (cons hdr acc))))))
                      (t
-                      (let* ((cstr (xar-indent-cont (xar-go-render-cond tst env stbl) pad))
-                             (hdr (cat pad (if is-first "if " "} else if ") cstr " {\n")))
-                        (xar-go-ifcond-loop (cons bfr (cons (vec 'cond-chain crem lvl nil env) rem))
-                          mode stbl multi-ret (cons hdr acc)))))))))))))))
+                      (let* ((cstr (xar-gc-cond tst env stbl pad cpp))
+                             (hdr (if cpp
+                                    (cat pad (if is-first "if (" "} else if (") cstr ") {\n")
+                                    (cat pad (if is-first "if " "} else if ") cstr " {\n"))))
+                        (xar-gc-ifcond-loop (cons bfr (cons (vec 'cond-chain crem lvl nil env) rem))
+                          mode stbl multi-ret cpp (cons hdr acc)))))))))))))))
 
 ;; Render nested `(if ...)` trees as flat Go `if` / `else if` / `else` chains, omitting empty `else` blocks in void mode.
 (def xar-go-render-if-chain (tst thn els mode lvl env stbl is-first multi-ret acc)
-  (xar-go-ifcond-loop (list (vec 'if-chain tst thn els lvl is-first env)) mode stbl multi-ret acc))
+  (xar-gc-ifcond-loop (list (vec 'if-chain tst thn els lvl is-first env)) mode stbl multi-ret nil acc))
 
 ;; Render `(cond ...)` clauses as Go `if` / `else if` / `else` statements, preserving single-eval test-only clauses.
 (def xar-go-render-cond-chain (clauses mode lvl env stbl is-first multi-ret acc)
-  (xar-go-ifcond-loop (list (vec 'cond-chain clauses lvl is-first env)) mode stbl multi-ret acc))
+  (xar-gc-ifcond-loop (list (vec 'cond-chain clauses lvl is-first env)) mode stbl multi-ret nil acc))
 
 ;; Render a list of `(case ...)` datum keys as comma-separated Go `case` literal expressions.
 (def xar-go-switch-keys-list (ks acc)
@@ -266,161 +300,233 @@
                        (t (cat pad mv " := " sstr "\n")))))
         (cat bind-s mstr)))))
 
-;; Render `(recv-match ...)` in Go using `alRecv()` or `alRecvTimeout(...)` with timeout and message-matching branches.
-(def xar-go-render-recv-match-stmt (clauses mode lvl env stbl multi-ret)
+;; Render `(recv-match ...)` in Go or C++20 using `alRecv`/`al_recv` and timeout variants.
+(def xar-gc-render-recv-match-stmt (clauses mode (lvl i64) env stbl multi-ret (cpp bool)) -> str
   (bind (pcls has-after to-e abody) (xar-split-recv-clauses clauses nil)
-    (let ((pad (xar-go-indent lvl))
+    (let ((pad (xar-gc-indent lvl cpp))
           (is-adt (xar-match-adt-in-p pcls env stbl)))
       (if (not has-after)
-        (bind (mv env2) (xar-go-env-alloc '__xar_msg env)
-          (cat pad mv " := alRecv() // recv-match\n"
-            (if (null pcls)
-              (xar-go-emit-pass mode lvl multi-ret)
-              (xar-go-render-match-clauses mv pcls mode lvl env2 stbl t is-adt multi-ret nil))))
-        (bind (msgv env1) (xar-go-env-alloc '__xar_msg env)
-          (bind (mv env2) (xar-go-env-alloc '__xar_m env1)
-            (let* ((tstr (xar-go-render-expr to-e env stbl))
-                   (pad1 (xar-go-indent (fx+ lvl 1)))
-                   (astr (xar-go-render-stmts abody mode (fx+ lvl 1) env1 stbl multi-ret nil))
-                   (mstr (if (null pcls)
-                           (xar-go-emit-pass mode (fx+ lvl 1) multi-ret)
-                           (xar-go-render-match-clauses mv pcls mode (fx+ lvl 1) env2 stbl t is-adt multi-ret nil))))
-              (cat pad msgv " := alRecvTimeout(" tstr ") // recv-match\n"
-                pad "if " msgv " == nil {\n"
+        (bind (mv env2)
+          (if cpp (xar-cpp-env-alloc 'xar_msg env) (xar-go-env-alloc '__xar_msg env))
+          (cat pad
+            (if cpp (cat "const auto " mv " = al_recv(); // recv-match\n") (cat mv " := alRecv() // recv-match\n"))
+            (cond
+              ((null pcls) (xar-gc-pass mode lvl env stbl multi-ret cpp))
+              (cpp
+               (xar-cpp-render-match-clauses mv pcls mode lvl env2 stbl is-adt multi-ret))
+              (t
+               (xar-go-render-match-clauses mv pcls mode lvl env2 stbl t is-adt multi-ret nil)))))
+        (bind (msgv env1)
+          (if cpp (xar-cpp-env-alloc 'xar_msg env) (xar-go-env-alloc '__xar_msg env))
+          (bind (mv env2)
+            (if cpp (xar-cpp-env-alloc 'xar_m env1) (xar-go-env-alloc '__xar_m env1))
+            (let* ((tstr (if cpp (xar-cpp-render-expr to-e env stbl) (xar-go-render-expr to-e env stbl)))
+                   (pad1 (xar-gc-indent (fx+ lvl 1) cpp))
+                   (astr (xar-gc-render-stmts abody mode (fx+ lvl 1) env1 stbl multi-ret cpp nil))
+                   (mstr
+                     (cond
+                       ((null pcls)
+                        (xar-gc-pass mode (fx+ lvl 1) env stbl multi-ret cpp))
+                       (cpp
+                        (xar-cpp-render-match-clauses mv pcls mode (fx+ lvl 1) env2 stbl is-adt multi-ret))
+                       (t
+                        (xar-go-render-match-clauses mv pcls mode (fx+ lvl 1) env2 stbl t is-adt multi-ret nil)))))
+              (cat pad
+                (if cpp
+                  (cat "const auto " msgv " = al_recv_timeout(" tstr "); // recv-match\n"
+                       pad "if (al_is_null(" msgv ")) {\n")
+                  (cat msgv " := alRecvTimeout(" tstr ") // recv-match\n"
+                       pad "if " msgv " == nil {\n"))
                 astr
-                pad "} else {\n"
-                (if (null pcls) "" (cat pad1 mv " := alAt(" msgv ", 1)\n"))
+                pad
+                "} else {\n"
+                (cond
+                  ((null pcls) "")
+                  (cpp
+                   (cat pad1 "const auto " mv " = al_at_c<1>(" msgv ");\n"))
+                  (t (cat pad1 mv " := alAt(" msgv ", 1)\n")))
                 mstr
-                pad "}\n"))))))))
+                pad
+                "}\n"))))))))
 
-;; Render a sequence of Alien body forms into Go statements in either `ret` or `void` mode, wrapping
-;; non-tail binding blocks in `{ ... }` so sequential `let`/`let*` bindings never redeclare Go locals.
-(def xar-go-render-stmts (stmts mode lvl env stbl multi-ret acc)
+;; Render `(recv-match ...)` in Go using `alRecv()` or `alRecvTimeout(...)` with timeout and message-matching branches.
+(def xar-go-render-recv-match-stmt (clauses mode lvl env stbl multi-ret)
+  (xar-gc-render-recv-match-stmt clauses mode lvl env stbl multi-ret nil))
+
+;; Render Go or C++20 statement tail forms (`error`, `setq`, `while`, `catch-return`, `return-val`, `values`, default expr).
+(def- xar-gc-render-stmt-tail ((hn str) args cur mode (lvl i64) env stbl multi-ret (cpp bool) acc) -> str
+  (let ((pad (xar-gc-indent lvl cpp)))
+    (cond
+      ((equal hn "error")
+       (let* ((vals (if cpp (xar-cpp-render-expr-list args env stbl nil) (xar-go-render-expr-list args env stbl nil)))
+              (arg-s (list-head-or vals "\"error\""))
+              (line (if cpp
+                      (cat pad "throw std::runtime_error(al_str(" arg-s "));\n")
+                      (cat pad "panic(" arg-s ")\n"))))
+         (bytes-concat (reverse (cons line acc)))))
+      ((and (equal hn "setq") (fx= (xar-proper-list-len args) 2) (symbolp (car args)))
+       (let* ((vnm (if cpp (xar-cpp-env-lookup (str (car args)) env stbl) (xar-go-env-lookup (str (car args)) env stbl)))
+              (val (xar-indent-cont (if cpp (xar-cpp-render-expr (cadr args) env stbl) (xar-go-render-expr (cadr args) env stbl)) pad))
+              (semi (if cpp ";" ""))
+              (asgn (cat pad vnm " = " val semi "\n"))
+              (tail (if (equal mode "void") "" (cat pad "return " vnm semi "\n"))))
+         (bytes-concat (reverse (cons (cat asgn tail) acc)))))
+      ((and (equal hn "while") (pairp args))
+       (let* ((cstr (xar-gc-cond (car args) env stbl pad cpp))
+              (bstr (xar-gc-render-stmts (cdr args) "void" (fx+ lvl 1) env stbl nil cpp nil))
+              (loop-s (if cpp
+                        (cat pad "while (" cstr ") {\n" bstr pad "}\n")
+                        (cat pad "for " cstr " {\n" bstr pad "}\n")))
+              (tail (cond
+                      ((equal mode "void") "")
+                      (cpp (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret))
+                      (t (xar-go-emit-ret-str "nil" mode lvl multi-ret)))))
+         (bytes-concat (reverse (cons (cat loop-s tail) acc)))))
+      ((equal hn "catch-return")
+       (let* ((cbody (if (null args) (list nil) args))
+              (stbl-any
+                (cond
+                  (cpp (put (xar-cpp-stbl-in-fn stbl) "__cpp_cur_ret_ty" nil))
+                  ((null stbl) nil)
+                  (t (put stbl "__go_cur_ret_ty" nil))))
+              (bstr (xar-gc-render-stmts cbody "ret" (fx+ lvl 1) env stbl-any nil cpp nil))
+              (call (if cpp
+                      (cat "al_catch_return(" (xar-cpp-cap-ref stbl) "() -> AlVal {\n" bstr pad "})")
+                      (cat "alCatchReturn(func() any {\n" bstr pad "})")))
+              (line (if cpp (xar-cpp-emit-ret-str call mode lvl multi-ret) (xar-go-emit-ret-str call mode lvl multi-ret))))
+         (bytes-concat (reverse (cons line acc)))))
+      ((equal hn "return-val")
+       (let ((vstr (if (null args)
+                     (if cpp "nullptr" "nil")
+                     (xar-indent-cont (if cpp (xar-cpp-render-expr (car args) env stbl) (xar-go-render-expr (car args) env stbl)) pad))))
+         (bytes-concat (reverse (cons (cat pad (if cpp "al_return_val(" "alReturnVal(") vstr (if cpp ");\n" ")\n")) acc)))))
+      ((equal hn "values")
+       (let* ((rty-cur (if (or (not cpp) (not multi-ret) (null stbl))
+                         nil
+                         (xar-cpp-resolve-alias (get stbl "__cpp_cur_ret_ty") env stbl)))
+              (tup-ets (if cpp (xar-cpp-tuple-elem-tys rty-cur) nil))
+              (vals (cond
+                      ((and cpp multi-ret (not (null tup-ets))) (xar-cpp-render-tuple-args args tup-ets env stbl nil))
+                      (cpp (xar-cpp-render-expr-list args env stbl nil))
+                      (t (xar-go-render-expr-list args env stbl nil))))
+              (n (xar-proper-list-len vals))
+              (joined (xar-indent-cont (string-join vals ", ") pad)))
+         (cond
+           ((equal mode "void")
+            (bytes-concat (reverse (cons (cat pad (if cpp "(void)al_values(" "_ = alValues(") joined (if cpp ");\n" ")\n")) acc))))
+           ((fx= n 0)
+            (bytes-concat (reverse (cons (if cpp (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret) (cat pad "return nil\n")) acc))))
+           ((fx= n 1)
+            (bytes-concat (reverse (cons (cat pad "return " (xar-indent-cont (car vals) pad) (if cpp ";\n" "\n")) acc))))
+           (multi-ret
+            (bytes-concat (reverse (cons (if cpp
+                                           (cat pad "return std::make_tuple(" joined ");\n")
+                                           (cat pad "return " joined "\n"))
+                                         acc))))
+           (t
+            (bytes-concat (reverse (cons (cat pad (if cpp "return al_values(" "return alValues(") joined (if cpp ");\n" ")\n")) acc)))))))
+      (t
+       (let* ((estr (cond
+                      ((and cpp (equal mode "void")) (xar-cpp-render-expr cur env stbl))
+                      (cpp (xar-cpp-render-ret-expr cur env stbl))
+                      ((equal mode "void") (xar-go-render-expr cur env stbl))
+                      (t (xar-go-render-ret-expr cur env stbl))))
+              (line (if cpp (xar-cpp-emit-ret-str estr mode lvl multi-ret) (xar-go-emit-ret-str estr mode lvl multi-ret))))
+         (bytes-concat (reverse (cons line acc))))))))
+
+;; Render a sequence of Alien body forms into Go (`cpp = nil`) or C++20 (`cpp = t`) statements.
+(def xar-gc-render-stmts (stmts mode (lvl i64) env stbl multi-ret (cpp bool) acc) -> str
   (if (not (pairp stmts))
-    (bytes-concat (reverse (cons (xar-go-emit-pass mode lvl multi-ret) acc)))
+    (bytes-concat (reverse (cons (xar-gc-pass mode lvl env stbl multi-ret cpp) acc)))
     (let ((cur (car stmts))
           (rem (cdr stmts)))
       (cond
         ((pairp rem)
          (let ((s1 (if (xar-stmt-needs-block-p cur t)
-                     (let ((pad (xar-go-indent lvl)))
+                     (let ((pad (xar-gc-indent lvl cpp)))
                        (cat pad "{\n"
-                         (xar-go-render-stmts (list cur) "void" (fx+ lvl 1) env stbl nil nil)
+                         (xar-gc-render-stmts (list cur) "void" (fx+ lvl 1) env stbl nil cpp nil)
                          pad "}\n"))
-                     (xar-go-render-stmts (list cur) "void" lvl env stbl nil nil))))
-           (xar-go-render-stmts rem mode lvl env stbl multi-ret (cons s1 acc))))
+                     (xar-gc-render-stmts (list cur) "void" lvl env stbl nil cpp nil))))
+           (xar-gc-render-stmts rem mode lvl env stbl multi-ret cpp (cons s1 acc))))
         ((and (pairp cur) (symbolp (car cur)))
          (let ((hn (str (car cur)))
                (args (cdr cur)))
            (cond
              ((equal hn "progn")
               (if (null args)
-                (bytes-concat (reverse (cons (xar-go-emit-pass mode lvl multi-ret) acc)))
-                (xar-go-render-stmts args mode lvl env stbl multi-ret acc)))
+                (bytes-concat (reverse (cons (xar-gc-pass mode lvl env stbl multi-ret cpp) acc)))
+                (xar-gc-render-stmts args mode lvl env stbl multi-ret cpp acc)))
              ((equal hn "with-arena")
-              (let* ((pad (xar-go-indent lvl))
+              (let* ((pad (xar-gc-indent lvl cpp))
                      (cbody (if (null args) (list nil) args)))
                 (bytes-concat (reverse (cons (cat pad "// with-arena\n"
-                                               (xar-go-render-stmts cbody mode lvl env stbl multi-ret nil))
+                                               (xar-gc-render-stmts cbody mode lvl env stbl multi-ret cpp nil))
                                              acc)))))
              ((and (xar-str-eq2 hn "let" "par-let") (pairp args))
               (let ((bnds (car args))
                     (body (if (null (cdr args)) (list nil) (cdr args)))
                     (is-par (equal hn "par-let"))
-                    (pad (xar-go-indent lvl)))
+                    (pad (xar-gc-indent lvl cpp)))
                 (if (not (xar-proper-list-p bnds))
-                  (xar-go-render-stmts body mode lvl env stbl multi-ret acc)
-                  (bind (pbnds env2 stbl2) (xar-go-let-prep-loop bnds env env stbl nil)
+                  (xar-gc-render-stmts body mode lvl env stbl multi-ret cpp acc)
+                  (bind (pbnds env2 stbl2)
+                    (if cpp
+                      (xar-cpp-let-prep-loop bnds body env env stbl nil)
+                      (xar-go-let-prep-loop bnds env env stbl nil))
                     (let* ((cmt (if is-par (cat pad "// par-let\n") ""))
-                           (bstr (cat cmt (xar-go-emit-let-bnds pbnds lvl nil))))
-                      (xar-go-render-stmts body mode lvl env2 stbl2 multi-ret (cons bstr acc)))))))
+                           (bstr (cat cmt (if cpp (xar-cpp-emit-let-bnds pbnds lvl nil) (xar-go-emit-let-bnds pbnds lvl nil)))))
+                      (xar-gc-render-stmts body mode lvl env2 stbl2 multi-ret cpp (cons bstr acc)))))))
              ((and (equal hn "let*") (pairp args))
               (let ((bnds (car args))
                     (body (if (null (cdr args)) (list nil) (cdr args))))
                 (if (not (xar-proper-list-p bnds))
-                  (xar-go-render-stmts body mode lvl env stbl multi-ret acc)
-                  (bind (env2 stbl2 bstr) (xar-go-letstar-emit-loop bnds lvl env stbl nil)
-                    (xar-go-render-stmts body mode lvl env2 stbl2 multi-ret (cons bstr acc))))))
+                  (xar-gc-render-stmts body mode lvl env stbl multi-ret cpp acc)
+                  (bind (env2 stbl2 bstr)
+                    (if cpp
+                      (xar-cpp-letstar-emit-loop bnds body lvl env stbl nil)
+                      (xar-go-letstar-emit-loop bnds lvl env stbl nil))
+                    (xar-gc-render-stmts body mode lvl env2 stbl2 multi-ret cpp (cons bstr acc))))))
              ((and (xar-str-eq2 hn "mv-let" "bind") (pairp args) (pairp (cdr args)))
               (let ((vars (car args))
                     (prod (cadr args))
                     (body (if (null (cddr args)) (list nil) (cddr args))))
-                (bind (env2 bstr) (xar-go-emit-mvlet vars prod body lvl env stbl)
-                  (xar-go-render-stmts body mode lvl env2 stbl multi-ret (cons bstr acc)))))
+                (if cpp
+                  (bind (env2 stbl2 bstr) (xar-cpp-emit-mvlet vars prod lvl env stbl)
+                    (xar-gc-render-stmts body mode lvl env2 stbl2 multi-ret cpp (cons bstr acc)))
+                  (bind (env2 bstr) (xar-go-emit-mvlet vars prod body lvl env stbl)
+                    (xar-gc-render-stmts body mode lvl env2 stbl multi-ret cpp (cons bstr acc))))))
              ((equal hn "if")
               (let ((n (xar-proper-list-len args)))
                 (if (fx< n 2)
-                  (bytes-concat (reverse (cons (xar-go-emit-pass mode lvl multi-ret) acc)))
-                  (let* ((tst (car args))
-                         (thn (cadr args))
-                         (els (if (fx>= n 3) (car (cddr args)) nil))
-                         (s (xar-go-render-if-chain tst thn els mode lvl env stbl t multi-ret nil)))
+                  (bytes-concat (reverse (cons (xar-gc-pass mode lvl env stbl multi-ret cpp) acc)))
+                  (let* ((els (if (fx>= n 3) (car (cddr args)) nil))
+                         (s (xar-gc-ifcond-loop (list (vec 'if-chain (car args) (cadr args) els lvl t env))
+                              mode stbl multi-ret cpp nil)))
                     (bytes-concat (reverse (cons s acc)))))))
              ((equal hn "cond")
-              (bytes-concat (reverse (cons (xar-go-render-cond-chain args mode lvl env stbl t multi-ret nil) acc))))
+              (bytes-concat (reverse (cons (xar-gc-ifcond-loop (list (vec 'cond-chain args lvl t env))
+                                             mode stbl multi-ret cpp nil) acc))))
              ((equal hn "->>")
-              (xar-go-render-stmts (list (xar-desugar-thread args env)) mode lvl env stbl multi-ret acc))
+              (xar-gc-render-stmts (list (xar-desugar-thread args env)) mode lvl env stbl multi-ret cpp acc))
              ((and (equal hn "case") (pairp args))
-              (bytes-concat (reverse (cons (xar-go-render-case-stmt (car args) (cdr args) mode lvl env stbl multi-ret) acc))))
+              (bytes-concat (reverse (cons (if cpp
+                                             (xar-cpp-render-case-stmt (car args) (cdr args) mode lvl env stbl multi-ret)
+                                             (xar-go-render-case-stmt (car args) (cdr args) mode lvl env stbl multi-ret))
+                                           acc))))
              ((and (equal hn "match") (pairp args))
-              (bytes-concat (reverse (cons (xar-go-render-match-stmt (car args) (cdr args) mode lvl env stbl multi-ret) acc))))
+              (bytes-concat (reverse (cons (if cpp
+                                             (xar-cpp-render-match-stmt (car args) (cdr args) mode lvl env stbl multi-ret)
+                                             (xar-go-render-match-stmt (car args) (cdr args) mode lvl env stbl multi-ret))
+                                           acc))))
              ((and (equal hn "recv-match") (pairp args))
-              (bytes-concat (reverse (cons (xar-go-render-recv-match-stmt args mode lvl env stbl multi-ret) acc))))
-             ((equal hn "error")
-              (let* ((pad (xar-go-indent lvl))
-                     (vals (xar-go-render-expr-list args env stbl nil))
-                     (arg-s (list-head-or vals "\"error\"")))
-                (bytes-concat (reverse (cons (cat pad "panic(" arg-s ")\n") acc)))))
-             ((and (equal hn "setq") (fx= (xar-proper-list-len args) 2) (symbolp (car args)))
-              (let* ((pad (xar-go-indent lvl))
-                     (vnm (xar-go-env-lookup (str (car args)) env stbl))
-                     (val (xar-indent-cont (xar-go-render-expr (cadr args) env stbl) pad))
-                     (asgn (cat pad vnm " = " val "\n"))
-                     (tail (if (equal mode "void") "" (cat pad "return " vnm "\n"))))
-                (bytes-concat (reverse (cons (cat asgn tail) acc)))))
-             ((and (equal hn "while") (pairp args))
-              (let* ((pad (xar-go-indent lvl))
-                     (cstr (xar-indent-cont (xar-go-render-cond (car args) env stbl) pad))
-                     (bstr (xar-go-render-stmts (cdr args) "void" (fx+ lvl 1) env stbl nil nil))
-                     (loop-s (cat pad "for " cstr " {\n" bstr pad "}\n"))
-                     (tail (if (equal mode "void") "" (xar-go-emit-ret-str "nil" mode lvl multi-ret))))
-                (bytes-concat (reverse (cons (cat loop-s tail) acc)))))
-             ((equal hn "catch-return")
-              (let* ((pad (xar-go-indent lvl))
-                     (cbody (if (null args) (list nil) args))
-                     (stbl-any (if (null stbl) nil (put stbl "__go_cur_ret_ty" nil)))
-                     (bstr (xar-go-render-stmts cbody "ret" (fx+ lvl 1) env stbl-any nil nil))
-                     (call (cat "alCatchReturn(func() any {\n" bstr pad "})")))
-                (bytes-concat (reverse (cons (xar-go-emit-ret-str call mode lvl multi-ret) acc)))))
-             ((equal hn "return-val")
-              (let* ((pad (xar-go-indent lvl))
-                     (vstr (if (null args) "nil" (xar-indent-cont (xar-go-render-expr (car args) env stbl) pad))))
-                (bytes-concat (reverse (cons (cat pad "alReturnVal(" vstr ")\n") acc)))))
-             ((equal hn "values")
-              (let* ((vals (xar-go-render-expr-list args env stbl nil))
-                     (n (xar-proper-list-len vals))
-                     (pad (xar-go-indent lvl)))
-                (cond
-                  ((equal mode "void")
-                   (bytes-concat (reverse (cons (cat pad "_ = alValues(" (xar-indent-cont (string-join vals ", ") pad) ")\n") acc))))
-                  ((fx= n 0)
-                   (bytes-concat (reverse (cons (cat pad "return nil\n") acc))))
-                  ((fx= n 1)
-                   (bytes-concat (reverse (cons (cat pad "return " (xar-indent-cont (car vals) pad) "\n") acc))))
-                  (multi-ret
-                   (bytes-concat (reverse (cons (cat pad "return " (xar-indent-cont (string-join vals ", ") pad) "\n") acc))))
-                  (t
-                   (bytes-concat (reverse (cons (cat pad "return alValues(" (xar-indent-cont (string-join vals ", ") pad) ")\n") acc)))))))
-             (t
-              (let ((estr (if (equal mode "void")
-                            (xar-go-render-expr cur env stbl)
-                            (xar-go-render-ret-expr cur env stbl))))
-                (bytes-concat (reverse (cons (xar-go-emit-ret-str estr mode lvl multi-ret) acc))))))))
-        (t
-         (let ((estr (if (equal mode "void")
-                       (xar-go-render-expr cur env stbl)
-                       (xar-go-render-ret-expr cur env stbl))))
-           (bytes-concat (reverse (cons (xar-go-emit-ret-str estr mode lvl multi-ret) acc)))))))))
+              (bytes-concat (reverse (cons (xar-gc-render-recv-match-stmt args mode lvl env stbl multi-ret cpp) acc))))
+             (t (xar-gc-render-stmt-tail hn args cur mode lvl env stbl multi-ret cpp acc)))))
+        (t (xar-gc-render-stmt-tail "" nil cur mode lvl env stbl multi-ret cpp acc))))))
+
+;; Render a sequence of Alien body forms into Go statements in either `ret` or `void` mode.
+(def xar-go-render-stmts (stmts mode lvl env stbl multi-ret acc)
+  (xar-gc-render-stmts stmts mode lvl env stbl multi-ret nil acc))
 
 ;; ---- Go Top-Level Forms (def/defun/defmacro, struct/defstruct, data, module, import, export) ----
 

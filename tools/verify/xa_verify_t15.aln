@@ -2337,35 +2337,42 @@
         (let ((r (xan-t15-tw-tails (cdr cl) (if pat (xan-t15-env-none (xan-t15-pat-syms (car cl) nil) env) env) nil gt nil nil)))
           (if (null (at r 0)) r (xan-t15-tw-arms (cdr cls) env pat gt (cons (cons (car cl) (at r 1)) acc))))))))
 
-;; A call with no Wave-T15 meaning: rewrite its arguments; its type comes from the builtin tables.
+;; A call with no Wave-T15 meaning (or Wave-T18b plain call when `gt` is `(cons 't18b st)`).
 (def- xan-t15-tw-plain (e env gt)
   (let ((r (xan-t15-tw-args (cdr e) nil env gt nil nil)))
-    (if (null (at r 0)) r (xan-t15-wok (cons (car e) (at r 1)) (if (has env (car e)) nil (xan-t15-builtin-ty (car e) (at r 2)))))))
+    (if (null (at r 0)) r
+      (xan-t15-wok (cons (car e) (at r 1))
+        (cond
+          ((has env (car e)) nil)
+          ((and (pairp gt) (eq (car gt) 't18b)) (xan-t18b-plain-ret (car e) (at r 2) (cdr gt)))
+          (t (xan-t15-builtin-ty (car e) (at r 2))))))))
 
-;; Calls: Wave-T15 trait methods, constrained generics, known plain defs, everything else.
+;; Calls: Wave-T15 trait methods, constrained generics, known plain defs, or Wave-T18b call dispatch.
 (def- xan-t15-tw-call (e env want gt)
-  (let ((h (string-downcase (str (car e)))))
-    (cond
-      ((has (at gt 1) h)
-       (let* ((tr (get (at gt 0) (get (at gt 1) h)))
-              (mrec (xan-t15-find-mrec (at tr 3) h))
-              (r (xan-t15-tw-args (cdr e) (xan-t15-closed-wants (xan-t15-param-tys (at mrec 1) nil) (at tr 1) (at gt 6)) env gt nil nil)))
-         (if (null (at r 0)) r
-           (let ((rr (xan-t15-res-method tr mrec (at r 2) want gt)))
-             (if (null (at rr 0)) rr (xan-t15-wok (cons (at rr 1) (at r 1)) (at rr 2)))))))
-      ((has (at gt 4) h)
-       (let* ((gr (get (at gt 4) h))
-              (r (xan-t15-tw-args (cdr e) (xan-t15-closed-wants (xan-t15-param-tys (nth 2 (at gr 4)) nil) (at gr 1) (at gt 6)) env gt nil nil)))
-         (if (null (at r 0)) r
-           (let ((rr (xan-t15-res-gen gr (at r 2) want gt)))
-             (if (null (at rr 0)) rr (xan-t15-wok (cons (at rr 1) (at r 1)) (at rr 2)))))))
-      ((has (at gt 7) h)
-       (let* ((sig (get (at gt 7) h))
-              (r (xan-t15-tw-args (cdr e) (xan-t15-closed-wants (cadr sig) (car sig) (at gt 6)) env gt nil nil)))
-         (if (null (at r 0)) r
-           (xan-t15-wok (cons (car e) (at r 1))
-                        (if (and (not (null (nth 2 sig))) (null (xan-t15-vars-in (list (nth 2 sig)) (car sig) nil))) (nth 2 sig) nil)))))
-      (t (xan-t15-tw-plain e env gt)))))
+  (if (and (pairp gt) (eq (car gt) 't18b))
+    (xan-t18b-tw-call e env want (cdr gt))
+    (let ((h (string-downcase (str (car e)))))
+      (cond
+        ((has (at gt 1) h)
+         (let* ((tr (get (at gt 0) (get (at gt 1) h)))
+                (mrec (xan-t15-find-mrec (at tr 3) h))
+                (r (xan-t15-tw-args (cdr e) (xan-t15-closed-wants (xan-t15-param-tys (at mrec 1) nil) (at tr 1) (at gt 6)) env gt nil nil)))
+           (if (null (at r 0)) r
+             (let ((rr (xan-t15-res-method tr mrec (at r 2) want gt)))
+               (if (null (at rr 0)) rr (xan-t15-wok (cons (at rr 1) (at r 1)) (at rr 2)))))))
+        ((has (at gt 4) h)
+         (let* ((gr (get (at gt 4) h))
+                (r (xan-t15-tw-args (cdr e) (xan-t15-closed-wants (xan-t15-param-tys (nth 2 (at gr 4)) nil) (at gr 1) (at gt 6)) env gt nil nil)))
+           (if (null (at r 0)) r
+             (let ((rr (xan-t15-res-gen gr (at r 2) want gt)))
+               (if (null (at rr 0)) rr (xan-t15-wok (cons (at rr 1) (at r 1)) (at rr 2)))))))
+        ((has (at gt 7) h)
+         (let* ((sig (get (at gt 7) h))
+                (r (xan-t15-tw-args (cdr e) (xan-t15-closed-wants (cadr sig) (car sig) (at gt 6)) env gt nil nil)))
+           (if (null (at r 0)) r
+             (xan-t15-wok (cons (car e) (at r 1))
+                          (if (and (not (null (nth 2 sig))) (null (xan-t15-vars-in (list (nth 2 sig)) (car sig) nil))) (nth 2 sig) nil)))))
+        (t (xan-t15-tw-plain e env gt))))))
 
 ;; Method record by name.
 (def- xan-t15-find-mrec (ms (h str)) (cond ((null ms) nil) ((equal (at (car ms) 0) h) (car ms)) (t (xan-t15-find-mrec (cdr ms) h))))
@@ -2432,6 +2439,7 @@
     (vec t
       (reverse acc)
       (cond
+        ((and (pairp gt) (eq (car gt) 't18b)) (if (and all (pairp tys) (not (null (car tys)))) (car tys) nil))
         ((and all (pairp tys) (xan-t15-all-ty tys (car tys))) (car tys))
         (all nil)
         ((pairp tys) (car tys))
@@ -2452,7 +2460,9 @@
     (let ((cl (car cls)))
       (if (not (and (pairp cl) (xan-proper-list-p cl)))
         (xan-t15-tw-cls (cdr cls) env want gt (cons cl acc))
-        (let ((r (xan-t15-tw-args cl (cons nil (xan-t15-last-want (cdr cl) want)) env gt nil nil)))
+        (let ((r (if (and (pairp gt) (eq (car gt) 't18b))
+                   (xan-t15-tw-tails cl env want gt nil nil)
+                   (xan-t15-tw-args cl (cons nil (xan-t15-last-want (cdr cl) want)) env gt nil nil))))
           (if (null (at r 0)) r (xan-t15-tw-cls (cdr cls) env want gt (cons (at r 1) acc))))))))
 
 ;; Expected types for a clause body: only its last form inherits.
