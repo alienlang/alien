@@ -544,15 +544,21 @@
         (xa-xao-dedup-tagged-helpers (cdr tforms) seen acc)
         (xa-xao-dedup-tagged-helpers (cdr tforms) (xa-avl-put k t seen) (cons it acc))))))
 
-;; Pass 1a of XAO macro-prelude extraction: normalize, module-flatten, and collect initial mangling maps without
+;; Prepare source once, before either prelude prescan or XME expansion. Module export validation and
+;; macro helper indexing need the same newtype carriers (including generated names) as XIF derivation.
+(def xa-xao-prepare-unit (forms)
+  (let* ((u (xa-norm-vec-lits (xa-umac-nt-desugar-fast forms)))
+         (_chk1 (xa-check-no-internal-syms-only u))
+         (_chk2 (xa-mod-chk-nested-modimp u))
+         (_chk3 (xa-umac-chk-no-xam-pre-only u)))
+    u))
+
+;; Pass 1a of XAO macro-prelude extraction: module-flatten and collect initial mangling maps without
 ;; expanding private module macros yet (so sibling pure helpers from all units can be indexed first).
 (def- xa-xao-pass1a-units (units uid pub-rmap uinfo-acc outer-types outer-mods)
   (if (null units)
     (cons pub-rmap (reverse uinfo-acc))
-    (let* ((u0 (xa-norm-vec-lits (car units)))
-           (_chk1 (xa-check-no-internal-syms-only u0))
-           (_chk2 (xa-mod-chk-nested-modimp u0))
-           (_chk3 (xa-umac-chk-no-xam-pre-only u0))
+    (let* ((u0 (car units))
            (hasm (xa-mod-has-forms-p u0))
            (mod-exps (if hasm (xa-xao-unit-mod-exports u0 nil) nil))
            (seed-mods (if (and hasm (not (null outer-mods)))
@@ -739,24 +745,22 @@
              (ext0 (xa-xao-collect-mac-type-ext-refs pmacs hmap tmap (cdr rr)))
              (ext-refs (xa-xao-collect-helpers-ext-refs helpers hmap tmap mmap ext0))
              (need-full (or (not (null (xa-xao-macgen-set pmacs nil)))
-                            (and (not (null ext-refs)) (xa-xao-unit-has-unqual-import-stk (list u0))))))
+                            (and (not (null ext-refs)) (xa-xao-unit-has-import-stk (list u0) t)))))
         (cons ext-refs need-full)))))
 
-;; Tail-recursively test whether a unit contains any unqualified `(import M)` (without `:as` alias).
-(def- xa-xao-unit-has-unqual-import-stk (stk)
+;; Look for imports at unit or module scope, ignoring `:as` aliases only for private macro fallback.
+(def xa-xao-unit-has-import-stk (stk unqual-only)
   (cond
     ((null stk) nil)
-    ((null (pairp (car stk))) (xa-xao-unit-has-unqual-import-stk (cdr stk)))
+    ((null (pairp (car stk))) (xa-xao-unit-has-import-stk (cdr stk) unqual-only))
     (t
-     (let ((f (car (car stk))) (rest (cdr (car stk))))
+     (let* ((f (car (car stk))) (rest (cons (cdr (car stk)) (cdr stk)))
+            (hn (if (and (pairp f) (symbolp (car f))) (string-downcase (str (car f))) nil)))
        (cond
-         ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "import"))
-          (if (xa-xao-imp-has-as-p (cdr (cdr f)))
-            (xa-xao-unit-has-unqual-import-stk (cons rest (cdr stk)))
-            t))
-         ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module") (pairp (cdr f)))
-          (xa-xao-unit-has-unqual-import-stk (cons (cdr (cdr f)) (cons rest (cdr stk)))))
-         (t (xa-xao-unit-has-unqual-import-stk (cons rest (cdr stk)))))))))
+         ((and (equal hn "import") (or (not unqual-only) (not (xa-xao-imp-has-as-p (cdr (cdr f)))))) t)
+         ((and (equal hn "module") (pairp (cdr f)))
+          (xa-xao-unit-has-import-stk (cons (cdr (cdr f)) rest) unqual-only))
+         (t (xa-xao-unit-has-import-stk rest unqual-only)))))))
 
 ;; True when an `(import M ...)` option list carries `:as`.
 (def- xa-xao-imp-has-as-p (opts)
@@ -1173,7 +1177,7 @@
   (if (fx< i 0)
     acc
     (let* ((it (at v i)) (val (if (eq it '__xa_deep_unit) (xa-std-parse-lisp (at srcv i)) it)))
-      (xa-xao-vec-to-list-rev v srcv (fx- i 1) (cons val acc)))))
+      (xa-xao-vec-to-list-rev v srcv (fx- i 1) (cons (xa-xao-prepare-unit val) acc)))))
 
 ;; Parse a list of unit source strings into S-expression lists for `xa-xao-macro-prelude-srcs`, using `pmap-vec` for >=4 units.
 (def- xa-xao-parse-unit-srcs (srcs acc)
@@ -1194,7 +1198,7 @@
      (let ((s (car srcs)))
        (if (null (stringp s))
          (error "Malformed XAO unit source entry")
-         (xa-xao-parse-unit-srcs-seq (cdr srcs) (cons (xa-std-parse-lisp s) acc)))))))
+         (xa-xao-parse-unit-srcs-seq (cdr srcs) (cons (xa-xao-prepare-unit (xa-std-parse-lisp s)) acc)))))))
 
 ;; Convenience entrypoints building the cross-unit XAO macro prelude directly from raw source strings (`-hdr`: header-only
 ;; mode for canonical closures without exported macros).
@@ -1302,9 +1306,8 @@
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude, checking per-wave and
 ;; post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names privmap ifm)`.
 (def xa-xao-expand-unit-core (unit-forms prelude-items unit-idx-str) (!jit !try)
-  (let* ((uforms (xa-norm-vec-lits unit-forms))
+  (let* ((uforms (xa-xao-prepare-unit unit-forms))
          (prelude (xa-norm-vec-lits prelude-items))
-         (_chk1 (xa-check-no-internal-syms-only uforms))
          (_chk2 (xa-check-no-internal-syms-only prelude))
          (has-types (and (pairp prelude) (pairp (car prelude)) (equal (car (car prelude)) 'xao-pre-types)))
          (_thdr (if (and has-types (not (and (pairp (cdr (car prelude))) (null (cdr (cdr (car prelude)))))))
@@ -1318,10 +1321,8 @@
                   t))
          (outer-mods (if has-mods (xa-xao-read-pre-mods (nth 1 (car pitems0)) nil) nil))
          (pitems (if has-mods (cdr pitems0) pitems0))
-         (_chk3 (xa-umac-chk-no-xam-pre-only uforms))
          (_chk3b (xa-umac-chk-no-xam-defs uforms))
          (_chk3p (xa-umac-chk-no-xam-in pitems t))
-         (_nchk (xa-mod-chk-nested-modimp uforms))
          (hasm (xa-mod-has-forms-p uforms))
          (other-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mod-metas uforms outer-mods nil) nil))
          (seed-mods (if (null other-mods) nil (xa-mod-ifm-mods other-mods nil)))
@@ -1896,6 +1897,55 @@
                      (let ((prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil)))
                        (car (xa-air-prep-cmod-tail mod1c mres0 o2 (not (null prety)) nil)))))))
     (if (equal (at r 0) 'ok) (at r 1) (xa-air-prep-cmod-canon-tail-exact mod1c mres0 o2))))
+
+;; Only reconstruct external constructors whose variant metadata and generated signature agree.
+;; Ordinary imported generic functions still have no body and must fail closed on effect rechecks.
+(def- xa-xif-variant-bodies (vars metas tps ret funs st acc)
+  (if (or (null vars) (null metas))
+    acc
+    (let* ((v (car vars)) (vm (car metas)) (name (car v)) (fn (xa-sb-get-val name funs))
+           (sig (xa-sb-get-val (cat " ?gfn:" name) st))
+           (match-p (and fn (null (nth 3 fn)) sig (equal (car vm) name) (equal (cdr sig) ret)
+                         (equal (car sig) (cdr v)) (equal (xa-sb-get-val (cat " ?gfntp:" name) st) tps)
+                         (equal (nth 1 fn) (xa-list-len (nth 2 vm))) (equal (nth 1 fn) (xa-list-len (cdr v))))))
+      (xa-xif-variant-bodies (cdr vars) (cdr metas) tps ret funs st
+        (if match-p
+          (let* ((ps (nth 2 vm)) (body (xa-mac-variant-body (nth 1 vm) ps '__xa_b_vec)))
+            (cons (cons name (list (car fn) (nth 1 fn) ps (list body))) acc))
+          acc)))))
+
+;; Visit imported variants once, pairing each raw signature with its assigned tag and field names.
+(def- xa-xif-ctor-bodies (ifm funs st acc)
+  (if (null ifm)
+    acc
+    (let* ((m (car ifm)) (vars (if (eq (car m) '__xa_data_meta) (xa-nth-safe 6 m) nil))
+           (tps (if vars (nth 5 m) nil)))
+      (xa-xif-ctor-bodies (cdr ifm) funs st
+        (if tps
+          (xa-xif-variant-bodies vars (nth 3 m) tps (cons (sym (nth 1 m)) (xa-mac-strs-to-syms tps nil)) funs st acc)
+          acc)))))
+
+;; Keep the bodies checker-only: no new definitions in the code generator, object or interface.
+(def xa-xif-seed-ctor-bodies (ifm mod)
+  (if (null ifm)
+    mod
+    (let* ((tt (xa-cmod-typtbl mod)) (st (xa-nth-safe 1 tt))
+           (ctors (xa-xif-ctor-bodies ifm (xa-cmod-xcmfuns mod) st nil)))
+      (if ctors (xa-cmod-set-typtbl mod (list (car tt) (xa-sb-put " ?xif-ctors" ctors st))) mod))))
+
+;; Shared XAO frontend for x86-64 and AArch64. Keep the exact profile through the optimization tail.
+(def xa-xao-type-unit (mod1a gen-refs o2) (!io !try !jit)
+  (let* ((mod1 (xa-rstl-lower-cmod (xa-xao-seed-gen-refs gen-refs mod1a)))
+         (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
+         (mod1s0 (xa-shake-mod (xa-trm-keep-impls mod1u) nil))
+         (mod1s (if (eq (xa-cmod-xcmfunord mod1s0) (xa-cmod-xcmfunord mod1u))
+                  mod1s0
+                  (xa-check-fn-caps-mod mod1s0 nil)))
+         (mod1o (xa-otel-frontend-stage mod1s t nil))
+         (mod1f (xa-infer-fixparams mod1o))
+         (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1f) (xa-cmod-xcmfuns mod1f) nil) nil))
+         (mod1ty0 (if o2 (xa-air-prep-cmod-canon-tail mod1f mres0 o2) (xa-infer-types-mod-opts-try mod1f t t))))
+    (xa-xao-eta-wrap-effpoly-mod mod1ty0)))
 
 ;; Frontend through the caps check and OTel stage (default `--no-otel`), returning `#(mod1c mres0)`.
 (def xa-air-prep-cmod-head (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts) (!jit !try)

@@ -730,7 +730,10 @@
     (let ((other (or (xac-active-non-compile-flag opts)
                      (if (get opts "check-only") "--check-only" nil)
                      (if (get opts "assemble") "--assemble" nil)
-                     (if (get opts "acr") "--acr" nil))))
+                     ;; Only incremental ELF units verify ACR code. Debug and direct ACR use the whole-program driver.
+                     (if (and (get opts "acr")
+                              (or (null (get opts "xao-cache")) (get opts "debug-info") (get opts "opt")
+                                  (not (xac-elf-exe-target-p opts)) (xac-obj-mode-p opts))) "--acr" nil))))
       (if other (cons "cli" (cat "--verify-ir cannot be combined with " other)) nil))
     nil))
 

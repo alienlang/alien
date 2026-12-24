@@ -5,7 +5,7 @@
 
 ;;; Options vec (17 slots):
 ;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-;;; 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
+;;; 11:fp-contract ("", "off" or "fast") 12:optimization (nil, t or 'size) 13:acr-mode ("", "acr" or "acr-coop")
 ;;; 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off") 16:otel ("", "on" or "off")
 ;; Encode raw string bytes as lowercase hex for collision-free embedding in build-mode cache keys.
 (def- xal-hex-encode-loop ((s str) (i i64) (n i64) (acc xal-StrList)) -> str
@@ -63,13 +63,13 @@
           (xal-parse-cli rem (put opts 6 t)))
          ((equal flag "--verify-ir")
           (xal-parse-cli rem (put opts 10 t)))
-         ((or (equal flag "-O2") (equal flag "--O2"))
+         ((or (equal flag "-O2") (equal flag "--O2") (equal flag "-Os") (equal flag "--Os"))
           (cond
             ((fx< (len opts) 14)
-             (values nil "Internal error: -O2 requires a 14-slot options vector"))
+             (values nil "Internal error: optimization requires a 14-slot options vector"))
             ((equal (at opts 13) "acr-coop")
-             (values nil "CLI error: --acr-coop cannot be combined with -O2"))
-            (t (xal-parse-cli rem (put opts 12 t)))))
+             (values nil (cat "CLI error: --acr-coop cannot be combined with " flag)))
+            (t (xal-parse-cli rem (put opts 12 (if (or (equal flag "-Os") (equal flag "--Os")) 'size t))))))
          ((equal flag "--acr")
           (cond
             ((fx< (len opts) 14)
@@ -84,7 +84,7 @@
             ((equal (at opts 13) "acr")
              (values nil "CLI error: --acr-coop cannot be combined with --acr"))
             ((at opts 12)
-             (values nil "CLI error: --acr-coop cannot be combined with -O2"))
+             (values nil (cat "CLI error: --acr-coop cannot be combined with " (if (eq (at opts 12) 'size) "-Os" "-O2"))))
             (t (xal-parse-cli rem (put opts 13 "acr-coop")))))
          ((or (equal flag "--fp-contract=fast") (equal flag "--fp-contract=off"))
           (if (fx< (len opts) 12)

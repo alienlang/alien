@@ -2384,11 +2384,20 @@
                      (not (eq (not (null (get selfs-k u))) (not (null (get selfs-d u))))))))
       (xa-gtyp-dep-diff-seeds (cdr xs) deps-k deps-d selfs-k selfs-d (if diff (put acc u t) acc)))))
 
+;; Only the generic checker needs imported constructor bodies for bottom probes and effect rechecks.
+(def- xa-gtyp-with-ctors (ctors names funs)
+  (if (null ctors) (cons names funs)
+    (let ((c (car ctors)))
+      (xa-gtyp-with-ctors (cdr ctors) (cons (car c) names) (xa-sb-put (car c) (cdr c) funs)))))
+
 ;; Runs generic inference and body checks over `names`/`chk-names` using pre-indexed `st0`, returning
 ;; `#(grtbl deps selfs inames all-ord full post-r1 c2-nonempty-p c1-ok-p dment dext-ok)` for dead-closure reuse.
-(def- xa-gtyp-check-indexed-ex (names chk-names funs tops ft2 st0 has-gen msets wlim d-ext)
-  (let* ((eligible (xa-gtyp-infer-names names funs st0 has-gen nil))
-         (c1 (if has-gen (xa-gtyp-flag-cands names funs st0 nil t nil) nil))
+(def- xa-gtyp-check-indexed-ex (names chk-names funs0 tops ft2 st0 has-gen msets wlim d-ext)
+  (let* ((ctors (if has-gen (xa-sb-get-val " ?xif-ctors" st0) nil))
+         (ext (if ctors (xa-gtyp-with-ctors ctors names funs0) nil))
+         (funs (if ext (cdr ext) funs0))
+         (eligible (xa-gtyp-infer-names names funs st0 has-gen nil))
+         (c1 (if has-gen (xa-gtyp-flag-cands (if ext (car ext) names) funs st0 nil t nil) nil))
          (f1e (if (null c1) (vec nil 1 t) (xa-gtyp-flags-fix c1 funs ft2 st0 msets (xa-gtyp-flags-seed c1 nil) 0 wlim 1)))
          (f1 (cons (at f1e 0) (at f1e 1)))
          (c1ok (at f1e 2))

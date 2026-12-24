@@ -2570,7 +2570,7 @@
                           (cwd str) (dbg-srcs xal-StrList)) -> xal-StrList
   (let* ((b0 (list comp-bin "--call" "xa-compile-air-obj-cli" "--"
                    "--target" "aarch64-apple-darwin" "--out-obj" out-obj))
-         (b1 (if (xal-o2-mode-p tc-mode) (append b0 (list "-O2")) (append b0 (list "-O1"))))
+         (b1 (append b0 (list (xal-opt-flag tc-mode))))
          (b2 (cond
                ((fx>= (string-find tc-mode "strict" 0) 0) (append b1 (list "--strict-types")))
                ((fx>= (string-find tc-mode "notc" 0) 0) (append b1 (list "--no-typecheck")))

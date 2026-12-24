@@ -1298,7 +1298,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   any name an imported template calls, so every instance of one specialization calls the same functions.
   Instances keep the template's deterministic `<fn>__xat_<types>` name, and the linker folds two units'
   definitions of one instance when their exports agree
-  ([`xal-check-dup-syms`](../tools/xao_linker/xa_xao_build_b.aln#L1186)), while any other `xfn:`/`xclo:`
+  ([`xal-check-dup-syms`](../tools/xao_linker/xa_xao_build_b.aln#L1191)), while any other `xfn:`/`xclo:`
   symbol two user units define is a link error. A template whose closure calls a private top-level
   (unqualified) helper, or a variadic or effect-polymorphic helper, is not published: its unit publishes an
   `__xa_tgen_none` record instead, and a sibling that calls it gets a compile-time error naming the helper

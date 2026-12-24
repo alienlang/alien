@@ -1,0 +1,82 @@
+#!/usr/bin/env alien-run
+;;; XAO prescans must see newtype carriers before validating module exports. A successful fallback
+;;; to whole-program compilation is not a cache hit: also check the actual unit objects on disk.
+(import sh :as sh)
+(import str :as s)
+
+;; Surface compiler diagnostics and require the program's exact stdout, not just a successful exit.
+(def- run-ok ((args (list str))) -> str !exec
+  (let ((r (sh/exec-cmd args "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat (string-join args " ") "\n" (at r 1) (at r 2))))))
+
+;; Ignore authentication sidecars and unrelated runtime, compiler and prelude cache entries.
+(def- count-objects ((names (list str)) (prefix str) (n i64)) -> i64
+  (if (null names) n
+    (count-objects (cdr names) prefix
+      (if (and (s/starts-with (car names) prefix) (s/ends-with (car names) ".xao2")) (fx+ n 1) n))))
+
+;; Every flag change should materialize a distinct entry; the return to the initial profile must reuse it.
+(def- build ((dir str) (name str) (flags (list str)) (want str) (entries i64)) -> str (!fs-ro !exec)
+  (let* ((cache (cat dir "/cache")) (bin (cat dir "/" name ".bin"))
+         (args (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" dir "--file" (cat dir "/" name ".aln")
+                             "--bin" bin "--workers" "1" "--xao-cache" cache) flags))
+         (log (run-ok args))
+         (out (run-ok (list bin)))
+         (n (count-objects (sys-readdir cache) (cat name "_") 0)))
+    (if (and (equal out want) (fx= n entries) (fx>= (string-find log "backend=xao" 0) 0))
+      (read-file bin)
+      (error (cat log "expected " want ", got " out "; expected " (str entries) " unit objects, got " (str n))))))
+
+;; Compile the real module twice and require byte-identical verified ELFs across a cold and a warm cache.
+(def- web-case ((dir str)) -> bool (!fs !exec)
+  (let* ((_ (write-file (cat dir "/page.aln")
+              (cat "(import web.html :as h)\n"
+                   "(def xa-cli-main () -> i64 !io (progn (print (h/html-escape-text \"a<b\")) 0))\n")))
+         (flags (list "--acr" "--strict-types" "-O1" "--verify-ir"))
+         (cold (build dir "page" flags "a&lt;b\n" 1))
+         (warm (build dir "page" flags "a&lt;b\n" 1)))
+    (equal cold warm)))
+
+;; Use both roots, export a newtype and its generated helpers, and force the full prelude via an
+;; exported macro with an import. An absent Result payload must not become an unknown callback.
+(def- profile-case ((dir str)) -> bool (!fs !exec)
+  (let* ((_ (write-file (cat dir "/ticket.aln")
+              (cat "(module ticket (export Ticket make-ticket ticket-val bump rejected)\n"
+                   "  (import result :as r) (newtype Ticket i64)\n"
+                   "  (struct Action (call (fn (i64) i64 !pure)))\n"
+                   "  (defmacro bump (x) `(+ ,x 1))\n"
+                   "  (def rejected () -> (r/Result Action str) (r/Err \"no\")))\n")))
+         (_ (write-file (cat dir "/client.aln")
+              (cat "(import ticket :as tkt) (import result :as r)\n"
+                   "(def value ((x tkt/Ticket)) -> i64 (tkt/bump (tkt/ticket-val x)))\n"
+                   "(def xa-cli-main () -> i64 !io\n"
+                   "  (progn (print (if (r/err-p (tkt/rejected)) (value (tkt/make-ticket 41)) 0)) 0))\n")))
+         (flags (list "--verify-ir" "--strict-types" "-O1"))
+         (cold (build dir "client" flags "42\n" 1))
+         (_ (build dir "client" (cons "--acr" flags) "42\n" 2))
+         (_ (build dir "client" (list "--verify-ir" "-O1") "42\n" 3))
+         (_ (build dir "client" (list "--strict-types" "-O1") "42\n" 4))
+         (_ (build dir "client" (list "--verify-ir" "--strict-types" "-O2") "42\n" 5))
+         (_ (build dir "client" (list "--verify-ir" "--strict-types" "-Os") "42\n" 6))
+         (warm (build dir "client" flags "42\n" 6)))
+    (equal cold warm)))
+
+;; Unlike a generated constructor, an ordinary external generic cannot be effect-checked from its
+;; signature. Verified ACR must surface the error instead of retrying an unverified whole program.
+(def- reject-opaque ((dir str)) -> bool (!fs !exec)
+  (let* ((_ (write-file (cat dir "/other.aln") "(module other (export relay) (def (relay a) ((x a)) -> a x))\n"))
+         (bad (cat dir "/bad.aln"))
+         (_ (write-file bad (cat "(import other :as o)\n(struct Action (call (fn (i64) i64 !pure)))\n"
+                                 "(def echo ((x Action)) -> Action (o/relay x))\n(def main () -> i64 42)\n")))
+         (r (sh/exec-cmd (list "build/alien" "--acr" "--strict-types" "--verify-ir" "-O1" "--workers" "1"
+                               "--lib-dir" dir "--file" bad "--xao-cache" (cat dir "/cache") "--bin" (cat dir "/bad")) "")))
+    (and (not (fx= (at r 0) 0))
+         (fx>= (string-find (cat (at r 1) (at r 2)) "generic other/relay is defined in a separately compiled unit" 0) 0))))
+
+;; Isolate the cache and remove all compiler snapshots even on a failed assertion.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "xao-prelude"
+    (lambda ((dir str))
+      (if (and (web-case dir) (profile-case dir) (reject-opaque dir))
+        (progn (print "PASS XAO web.html, exported newtypes, verified cold/warm parity and profile isolation") 0)
+        (progn (print "FAIL XAO cold/warm ELF mismatch or missing generic rejection") 1)))))

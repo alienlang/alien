@@ -18,16 +18,17 @@
         (label "xfn___xa_format_program") (jmp "xfn:xa-std-format-program")
         (label "xfn___xa_sort_keys") (jmp "xfn:xa-std-sort-keys")
         (label "xfn___xa_f64_parse") (jmp "xfn:xa-std-f64-parse")))))
-;; Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
+;; Read the optimization profile after the compiler's `--` delimiter, skipping option values.
 (def- xa-cli-o2-loop (av)
   (if (not (pairp av))
     nil
     (let ((a (car av)) (rest (cdr av)))
       (cond
         ((or (equal a "-O2") (equal a "--O2")) t)
+        ((or (equal a "-Os") (equal a "--Os")) 'size)
         ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-cli-o2-loop (cdr rest)) nil))
         (t (xa-cli-o2-loop rest))))))
-;; True when `-O2` or `--O2` was passed after `--` to the native compiler process.
+;; Return the XAO cmod optimization profile after `--`: nil, t, or 'size.
 (def xa-cli-o2-p () (!io !try) (xa-cli-o2-loop (xa-cli-argv-after-dd)))
 ;; Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
 (def- xa-cli-acr-loop (av mode)
@@ -282,17 +283,7 @@
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
          (_ffi (xa-ffi-validate-mod mod1a))
          (gen-refs (xa-xao-gen-std-refs (xa-cmod-xcmfuns mod1a)))
-         (mod1 (xa-rstl-lower-cmod (xa-xao-seed-gen-refs gen-refs mod1a)))
-         (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
-         (mod1s0 (xa-shake-mod (xa-trm-keep-impls mod1u) nil))
-         (mod1s (if (eq (xa-cmod-xcmfunord mod1s0) (xa-cmod-xcmfunord mod1u))
-                  mod1s0
-                  (xa-check-fn-caps-mod mod1s0 nil)))
-         (mod1o (xa-otel-frontend-stage mod1s t nil))
-         (mod1f (xa-infer-fixparams mod1o))
-         (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1f) (xa-cmod-xcmfuns mod1f) nil) nil))
-         (mod1ty0 (if o2 (xa-air-prep-cmod-canon-tail mod1f mres0 t) (xa-infer-types-mod-opts-try mod1f t t)))
-         (mod1ty (xa-xao-eta-wrap-effpoly-mod mod1ty0))
+         (mod1ty (xa-xao-type-unit mod1a gen-refs o2))
          (local-set (xa-air-l-rcc-name-set (xa-cmod-xcmfunord mod1ty) nil))
          (extalist1 (xa-xao-gen-ref-externs gen-refs local-set extalist))
          (alias-metas (xa-append-fast ifm (xa-ta-own-metas mforms ifm)))
@@ -1521,6 +1512,7 @@
       (xa-scan-pre-metas xforms)
       (xa-scan-top-raw xforms)
       (xa-xif-apply-sigs-loop items alias-metas)
+      (xa-xif-seed-ctor-bodies ifm)
       (xa-tgx-mark-mod linked))))
 ;; Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
 (def- xa-uxd-ws-p ((ch i64)) -> bool (or (equal ch 32) (equal ch 9) (equal ch 13)))
@@ -2177,18 +2169,6 @@
     acc
     (let ((c (char-code-at s i)))
       (if (and (fx>= c 48) (fx<= c 57)) (xa-xao-parse-uid-loop s (fx+ i 1) n (+ (* acc 10) (- c 48))) 0))))
-;; Tail-recursively walk a worklist of form lists to test whether any `(import ...)` declaration appears.
-(def- xa-xao-unit-has-import-stk (stk)
-  (cond
-    ((null stk) nil)
-    ((null (pairp (car stk))) (xa-xao-unit-has-import-stk (cdr stk)))
-    (t
-     (let ((f (car (car stk))) (rest (cdr (car stk))))
-       (cond
-         ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "import")) t)
-         ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module") (pairp (cdr f)))
-          (xa-xao-unit-has-import-stk (cons (cdr (cdr f)) (cons rest (cdr stk)))))
-         (t (xa-xao-unit-has-import-stk (cons rest (cdr stk)))))))))
 ;; Collect lowercase export names from `(export ...)` forms inside a module body into an AVL set.
 (def- xa-xao-mod-export-set (body acc)
   (if (null (pairp body))
@@ -2304,10 +2284,7 @@
 ;; Extract one unit's cached prelude slice `(xao-unit-pre types mods has-exp-mac self-items need-full-pre pub-defs ext-refs)`
 ;; for incremental per-unit prelude assembly in `alien-link`.
 (def xa-xao-unit-prelude-slice (uforms uid-str) !jit
-  (let* ((u0 (xa-norm-vec-lits uforms))
-         (_chk1 (xa-check-no-internal-syms-only u0))
-         (_chk2 (xa-mod-chk-nested-modimp u0))
-         (_chk3 (xa-umac-chk-no-xam-pre-only u0))
+  (let* ((u0 (xa-xao-prepare-unit uforms))
          (types-avl (xa-mod-prescan-types u0 nil))
          (types (if (null types-avl) nil (xa-xao-pre-type-entries (xa-avl-keys-stk (list types-avl) nil) types-avl nil)))
          (hasm (xa-mod-has-forms-p u0))
@@ -2318,7 +2295,7 @@
       ((null (xa-xao-unit-has-exp-mac-p u0))
        (let ((pr (xa-xao-priv-mac-ext-refs u0 types-avl)))
          (list (list 'xao-unit-pre types mods nil nil (cdr pr) pub-defs (car pr)))))
-      ((xa-xao-unit-has-import-stk (list u0)) (list (list 'xao-unit-pre types mods t nil t pub-defs nil)))
+      ((xa-xao-unit-has-import-stk (list u0) nil) (list (list 'xao-unit-pre types mods t nil t pub-defs nil)))
       (t
        (let* ((uid (if (and (stringp uid-str) (fx> (len uid-str) 0)) (xa-xao-parse-uid-loop uid-str 0 (len uid-str) 0) 0))
               (p1 (xa-xao-pass1-units (list u0) uid nil nil types-avl nil))

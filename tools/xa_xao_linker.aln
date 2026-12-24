@@ -1,7 +1,7 @@
 
 ;; Return the single-line CLI usage string for alien-link.
 (def xal-usage-line () -> str
-  "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [-g|--debug-info] [--debug-prefix-map OLD=NEW] [--fp-contract=fast|off] [--otel|--no-otel] [--a64-lse|--no-a64-lse] [--a64-dotprod|--no-a64-dotprod] [--json] | --self-test | --help")
+  "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2|-Os] [--acr|--acr-coop] [--verify-ir] [-g|--debug-info] [--debug-prefix-map OLD=NEW] [--fp-contract=fast|off] [--otel|--no-otel] [--a64-lse|--no-a64-lse] [--a64-dotprod|--no-a64-dotprod] [--json] | --self-test | --help")
 
 ;; Check whether the leading CLI argument requests help (--help or -h).
 (def xal-help-arg-p ((cli-args xal-StrList)) -> bool
@@ -27,7 +27,7 @@
     ((not (equal (at opts 8) "x86_64-linux")) "--target cannot be combined with --self-test")
     ((not (equal (at opts 9) "")) "typecheck/debug flags cannot be combined with --self-test")
     ((not (equal (vec-get-or opts 11 "") "")) "--fp-contract cannot be combined with --self-test")
-    ((vec-get-or opts 12 nil) "-O2 cannot be combined with --self-test")
+    ((vec-get-or opts 12 nil) (cat (if (eq (at opts 12) 'size) "-Os" "-O2") " cannot be combined with --self-test"))
     ((not (equal (vec-get-or opts 13 "") "")) "--acr/--acr-coop cannot be combined with --self-test")
     ((not (equal (vec-get-or opts 14 "") "")) "--a64-lse/--no-a64-lse cannot be combined with --self-test")
     ((not (equal (vec-get-or opts 15 "") "")) "--a64-dotprod/--no-a64-dotprod cannot be combined with --self-test")

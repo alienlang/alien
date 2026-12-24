@@ -478,14 +478,19 @@
        (cat "Cannot access XAO cache directory (permission denied): " cache-dir))
       (t nil))))
 
-;; Encode typechecking, verification, float contraction, `-O2`, `--acr`/`--acr-coop`, and AArch64 LSE into the cache key.
-(def xal-compiler-build-mode-ex ((tc-mode str) (verify-ir bool) (fpc str) (o2 bool) (acr-mode str) (a64-lse str)) -> str
-  (let* ((m0 (xal-compiler-build-mode tc-mode verify-ir fpc)) (m1 (if o2 (cat m0 "+O2") m0)) (m2 (cond
+;; Keep size and speed profiles distinct in the cache key as well as the compiler invocation.
+(def xal-compiler-build-mode-ex ((tc-mode str) (verify-ir bool) (fpc str) o2 (acr-mode str) (a64-lse str)) -> str
+  (let* ((m0 (xal-compiler-build-mode tc-mode verify-ir fpc))
+         (m1 (cond ((eq o2 'size) (cat m0 "+Os")) (o2 (cat m0 "+O2")) (t m0))) (m2 (cond
                ((equal acr-mode "acr") (cat m1 "+acr")) ((equal acr-mode "acr-coop") (cat m1 "+acr-coop")) (t m1))))
     (xal-compiler-build-mode-lse m2 a64-lse)))
 
-;; Detect the `+O2` optimization suffix in a compiler build mode.
-(def xal-o2-mode-p ((mode str)) -> bool (fx>= (string-find mode "+O2" 0) 0))
+;; Recover the exact optimization flag for unit, object and debug builds.
+(def xal-opt-flag ((mode str)) -> str
+  (cond ((fx>= (string-find mode "+Os" 0) 0) "-Os") ((fx>= (string-find mode "+O2" 0) 0) "-O2") (t "-O1")))
+
+;; Both optimized profiles can require the alternate runtime.
+(def xal-o2-mode-p ((mode str)) -> bool (not (equal (xal-opt-flag mode) "-O1")))
 
 ;; Recover the ACR runtime mode (`"acr-coop"`, `"acr"`, or `""`) from a compiler build mode.
 (def xal-acr-mode-of ((mode str)) -> str (cond ((fx>= (string-find mode "+acr-coop" 0) 0) "acr-coop")
@@ -513,7 +518,7 @@
         (otel-p (fx>= (string-find mode "+otel" 0) 0)))
     (append (if (xal-verify-ir-mode-p mode) (list "--verify-ir") nil)
             (append (if (fx>= (string-find mode "+fp-contract=fast" 0) 0) (list "--fp-contract=fast") nil)
-                    (append (if otel-p (list "--otel") nil) (append (if (xal-o2-mode-p mode) (list "-O2") nil)
+                    (append (if otel-p (list "--otel") nil) (append (if (xal-o2-mode-p mode) (list (xal-opt-flag mode)) nil)
                                     (append (cond ((equal acr "acr") (list "--acr"))
                                               ((equal acr "acr-coop") (list "--acr-coop")) (t nil))
                                             (append (if lse (list lse) nil)
@@ -1328,7 +1333,7 @@
   (let* ((is-ios (or (equal target "aarch64-apple-ios") (equal target "aarch64-apple-ios-sim")))
          (b0 (append (list comp-bin "--call" "xa-compile-air-obj-cli" "--" "--target" target)
                      (if is-ios (list "--lib" "--out-obj" out-obj) (list "--out-obj" out-obj))))
-         (b1 (if (xal-o2-mode-p tc-mode) (append b0 (list "-O2")) (append b0 (list "-O1"))))
+         (b1 (append b0 (list (xal-opt-flag tc-mode))))
          (b2 (cond ((fx>= (string-find tc-mode "strict" 0) 0) (append b1 (list "--strict-types")))
                ((fx>= (string-find tc-mode "notc" 0) 0) (append b1 (list "--no-typecheck"))) (t b1)))
          (b3 (if (fx>= (string-find tc-mode "verify-ir" 0) 0) (append b2 (list "--verify-ir")) b2))
@@ -1518,16 +1523,17 @@
 
 ;; Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot, placing compiler-side flags after `--`.
 (def- xal-dbg-compile-argv ((comp-bin str) (target str) (tc-mode str) (man-path str) (out-elf str) (dbg-spec str)) -> xal-StrList
-  (let* ((is-a64 (equal target "aarch64-linux")) (o2 (xal-o2-mode-p tc-mode)) (acr (xal-acr-mode-of tc-mode))
+  (let* ((is-a64 (equal target "aarch64-linux")) (opt (xal-opt-flag tc-mode)) (acr (xal-acr-mode-of tc-mode))
+         (profile (cond ((equal opt "-Os") "size ") ((equal opt "-O2") "t ") (t "nil ")))
          (vir (xal-verify-ir-mode-p tc-mode)) (plus (string-find tc-mode "+" 0))
          (tcm (if (fx< plus 0) tc-mode (sub tc-mode 0 plus)))
          (entry (cond ((not (equal acr "")) (if is-a64 "xa-acr-compile-a64-elf-opts" "xa-acr-compile-elf-opts"))
                   (vir "xa-compile-air-elf-verified") (is-a64 "xa-compile-air-a64-elf-dbg")
                   (t "xa-compile-air-m4b-elf-dbg")))
          (args-s (cond ((not (equal acr ""))
-                    (cat "(" (if o2 "t " "nil ") (if (equal acr "acr-coop") "nil " "t ") "nil \"all\" nil " dbg-spec ")"))
-                   (vir (cat "(\"all\" t nil t " (if o2 "t " "nil ") "nil nil " (if is-a64 "t " "nil ") dbg-spec ")"))
-                   (t (cat "(\"all\" t nil t " (if o2 "t " "nil ") "nil nil " dbg-spec ")"))))
+                    (cat "(" profile (if (equal acr "acr-coop") "nil " "t ") "nil \"all\" nil " dbg-spec ")"))
+                   (vir (cat "(\"all\" t nil t " profile "nil nil " (if is-a64 "t " "nil ") dbg-spec ")"))
+                   (t (cat "(\"all\" t nil t " profile "nil nil " dbg-spec ")"))))
          (b0 (list comp-bin "--call" entry "--aln-manifest" man-path "--args" args-s "--out-elf" out-elf))
          (b1 (cond ((equal tcm "strict") (append b0 (list "--strict-types")))
                ((equal tcm "notc") (append b0 (list "--no-typecheck"))) (t b0)))
@@ -2122,7 +2128,7 @@
         (t (cat "--" (car ks)))))
 (def- xal-sc-mode-keys ((m str)) -> xal-StrList
   (let ((fw (xal-sc-mode-hex-val m "scopts")) (acr (xal-acr-mode-of m)))
-    (append (xal-sc-split-csv fw 0 (len fw) nil)
+    (append (xal-sc-split-csv fw 0 (len fw) (if (equal (xal-opt-flag m) "-Os") (list "opt-size") nil))
       (append (if (xal-sc-mode-has-p m "dbg") (list "debug-info") nil) (append (if (fx>= (string-find m "+dmap:" 0) 0) (list "debug-prefix-map") nil)
           (append (if (xal-verify-ir-mode-p m) (list "verify-ir") nil) (if (equal acr "") nil (list acr))))))))
 

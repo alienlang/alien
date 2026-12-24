@@ -1337,6 +1337,10 @@
                     (list 'defun (xa-mac-gen-hdr accsym tpsyms) (list (list '__xa_sx tsym)) chk))))
       (xa-mac-data-field-fns vname tsym tpsyms tagk nf (cdr fspecs) (+ idx 1) tpset stbl (cons accfn acc)))))
 
+;; Share the exact tag and payload layout with the generic checker's imported constructor bodies.
+(def xa-mac-variant-body (tagk fnames vec-op)
+  (if (null fnames) (list '__xa_vec_lit tagk) (cons vec-op (cons tagk fnames))))
+
 ;; Generates variant constructors, `<variant>-p` predicates, and field accessors for all variants of an ADT.
 (def- xa-mac-data-expand-vars (vars tsym tpsyms base idx tpset stbl acc)
   (if (null vars)
@@ -1351,9 +1355,7 @@
            (mkparams (xa-mac-struct-mk-params fspecs nil))
            (vsym (sym vname))
            (vpredsym (sym (cat vname "-p")))
-           (mkbody (if (fx= m 0)
-                     (list '__xa_vec_lit tagk)
-                     (cons (xa-mac-bi-sym "vec" stbl) (cons tagk fnames))))
+           (mkbody (xa-mac-variant-body tagk fnames (xa-mac-bi-sym "vec" stbl)))
            (mkfn (xa-mac-gen-defun vsym tpsyms mkparams tsym mkbody))
            (vpredfn (list 'defun vpredsym (list 'x) '-> 'bool
                       (list 'if (list (xa-mac-bi-sym "vecp" stbl) 'x)

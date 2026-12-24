@@ -2054,6 +2054,7 @@
       #("m8-irv-parity-wasm" "m8t1" "tests/compiler/m8_irv_parity_wasm_test.aln")
       #("m8-xao-wasm-stack-warn" "m8t3" "tests/multi_target/m8_xao_wasm_stack_warn_test.aln")
       #("cache-conc-elf-parity" "ccelf" "tests/multi_target/cache_concurrency_elf_parity_test.aln")
+      #("xao-cache-prelude" "xaopre" "tests/multi_target/xao_cache_prelude_test.aln")
       #("p9-a64-lib-simd-ffi" "p9a64lib" "tests/multi_target/p9_a64_lib_simd_ffi_test.aln")
       #("p9-wasm-frame-f64-acr-obj" "p9t1" "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln")
       #("m8-simd-copy-bce-a64" "m8t4" "tests/compiler/m8_simd_copy_bce_a64_test.aln")

@@ -733,7 +733,7 @@
                       (r3 (xac-push-opt-flag r2 "--verify-ir" (get opts "verify-ir")))
                       (r4 (xac-push-opt-flag r3 "--strict-types" (get opts "strict-types")))
                       (r5 (xac-push-opt-flag r4 "--no-typecheck" (get opts "no-typecheck")))
-                      (r6 (xac-push-opt-flag r5 "-O2" (get opts "o2")))
+                      (r6 (xac-push-opt-flag r5 (xac-opt-flag opts) (get opts "o2")))
                       (r7 (cond
                             ((get opts "acr-coop") (cons "--acr-coop" r6))
                             ((get opts "acr") (cons "--acr" r6))
@@ -758,6 +758,8 @@
                      ((and (not (fx= rc 0))
                            (xac-elf-exe-target-p opts)
                            (get opts "xao-nan-fallback")
+                           ;; Never retry a verified ACR unit via the unverified whole-program ACR driver.
+                           (not (and (get opts "acr") (get opts "verify-ir")))
                            (null man-opt)
                            (let ((comb (cat out err)))
                              (or (fx>= (string-find comb "Cannot serialize f64 NaN as Alien source" 0) 0)
