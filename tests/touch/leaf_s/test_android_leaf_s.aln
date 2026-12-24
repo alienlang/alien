@@ -299,7 +299,7 @@
   (let* ((cc (or (alh/find-tool "clang") (alh/find-tool "gcc")))
          (jh (alh/java-home))
          (base (list "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-c"
-                     (cat "-I" (sh/path-join root "ext/touch/core"))))
+                     (cat "-I" root "/ext/touch/android") (cat "-I" (sh/path-join root "ext/touch/core"))))
          (shim (if (null cc) nil
                  (sh/exec-cmd (append (cons cc base) (list "-DALIEN_TOUCH_ANDROID_SHIM" jc "-o"
                                                            (sh/path-join wd "jni_shim.o"))) "")))
@@ -1497,15 +1497,19 @@
   (let* ((inc (cat root "/ext/touch/android")) (hdr (cat wd "/bridge_emit.h")) (obj (cat wd "/bridge.o"))
          (src (read-file (cat root "/lib/touch/am_jni_leaf_s.aln"))) (leaf (cat wd "/bridge.aln"))
          (csrc (read-file (cat inc "/am_jni_bridge.c"))) (cfile (cat wd "/am_jni_bridge.c"))
+         (host (read-file (cat wd "/am_android_leaf_jni.c"))) (host-file (cat wd "/host_probe.c"))
+         (_host (write-file host-file host))
          (killed "leaf mutant killed: JNI bridge")
          (cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--verify-ir" "--target" htgt "-O2"
                     "--emit-header" hdr "--file" leaf "--out-obj" obj))
          (probe (cat wd "/bridge_probe.c")) (_ (write-file probe (bridge/bridge-plan-c)))
          (link (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-ffunction-sections"
                      "-fdata-sections" "-Wl,--gc-sections" (cat "-I" inc) (cat "-I" root "/ext/touch/core")
-                     probe obj "-o" (cat wd "/bridge_probe"))))
+                     probe obj (cat wd "/am_android_leaf_s_" htgt ".o") "-o" (cat wd "/bridge_probe"))))
     (if (or (< (bridge/bridge-plan-runs cmd link wd leaf src killed (list (vec "baseline" "" "0"))) 0)
             (< (check-header-parity (cat inc "/am_jni_leaf_s.h") hdr) 0)
+            (< (bridge/bridge-plan-runs cmd link wd host-file host "JNI wrapper mutant killed: pending exception"
+                                        (bridge/wrapper-mutants)) 0)
             (< (bridge/bridge-plan-runs cmd link wd cfile csrc "JNI bridge mutant killed: AMDP length guard"
                                         (bridge/bridge-guard-mutants)) 0)) -1
       (bridge/bridge-plan-runs cmd link wd leaf src killed (bridge/bridge-plan-mutants)))))
