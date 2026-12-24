@@ -317,7 +317,8 @@
              (wr (cat dir "/ampk_text_relaxed.wasm"))
              (ww (cat dir "/ampk_wasi_text.wasm"))
              (lbase (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
-                          (tc/view-obj "wasm32-none" dir)))
+                          (tc/view-obj "wasm32-none" dir)
+                          (tc/layout-obj (input-of "open-native") "wasm32-none" dir)))
              (s-objs (car c-s))
              (r-objs (car c-r))
              (ls (let ((ce (cdr c-w)))

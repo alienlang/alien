@@ -94,17 +94,19 @@ static int wasm_validate_prefix_opts(const uint8_t *prefix, uint64_t fsize, cons
     return ampk_validate_prefix(prefix, fsize, 0, pi, &diag) == AMPK_OK ? AMPK_OK : W_ERR(e, FORMAT, "prefix validation failed");
 }
 static int compute_wasm_budget(const ampk_prefix_info *pi, const ampk_open_opts *o, ampk_layout *lay, ampk_budget_info *binfo, uint64_t *out_b, ampk_err *e) {
-    ampk_open_opts eff = o ? *o : (ampk_open_opts){0}; eff.threads = 1u; eff.weights = AMPK_WEIGHTS_COPY; ampk_budget_info bi; int rc;
-    if ((rc = ampk_compute_layout(pi, &eff, (sizeof(ampk_model) + 63u) & ~(uint64_t)63u, 0u, lay, &bi, e)) != AMPK_OK) return rc;
+    /* Wasm charges linear memory, not the native stack and mapping budget. */
+    int rc = ampk_compute_layout(pi, o, (sizeof(ampk_model) + 63u) & ~(uint64_t)63u, 0u, lay, NULL, e);
+    if (rc != AMPK_OK) return rc;
     uint64_t init_b = ampk_wasm_initial_extent(), max_b = AMPK_WASM_MAX_PAGES * 65536ull;
     if (init_b >= max_b || lay->slab_size > max_b - init_b) return W_ERR(e, MEMORY, "model exceeds 4 GiB WebAssembly linear memory limit");
     uint64_t total_b = init_b + lay->slab_size; if (out_b) *out_b = total_b;
     if (binfo) {
         uint64_t margin = (total_b / 20u < AMPK_MARGIN_FLOOR) ? AMPK_MARGIN_FLOOR : (total_b / 20u);
         if (o && o->margin_bytes > margin) margin = o->margin_bytes;
-        bi.total_bytes = bi.owned_bytes = bi.cgroup_bytes = total_b; bi.measured_bytes = bi.mapped_weights_bytes = 0u;
-        bi.margin_bytes = margin; bi.slab_bytes = lay->slab_size; bi.wasm_initial_extent = init_b;
-        bi.wasm_retained_bytes = ampk_wasm_retained_bytes(); *binfo = bi;
+        *binfo = (ampk_budget_info){.total_bytes = total_b, .owned_bytes = total_b, .cgroup_bytes = total_b,
+            .margin_bytes = margin, .slab_bytes = lay->slab_size,
+            .eff_ctx = lay->eff_ctx, .eff_threads = lay->eff_threads,
+            .wasm_initial_extent = init_b, .wasm_retained_bytes = ampk_wasm_retained_bytes()};
     }
     return AMPK_OK;
 }

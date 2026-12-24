@@ -69,90 +69,55 @@ RUN_MINSIZE int ampk_verify_hash(const ampk_reader *r, ampk_err *e) {
     if (reader_read_once(r, fsize, &b, 1u, &extra) != 0 || extra != 0u) return run_fmt(e, "trailing bytes past file size");
     return (ampk_xxh64_final(&st) == expected) ? AMPK_OK : run_fmt(e, "XXH64 hash mismatch");
 }
-static uint64_t sec_size_of(const ampk_prefix_info *pi, uint32_t kind) { int slot = pi->idx[kind]; return (slot >= 0) ? pi->sec[slot].size : 0u; }
-static inline int mul48_ok(uint64_t a, uint64_t b, uint64_t *out) { uint64_t v = ampk_mul48(a, b); if (v == UINT64_MAX) return 0; *out = v; return 1; }
-RUN_COLD int next_region_off(uint64_t prev_off, uint64_t prev_sz, uint64_t align, uint64_t *out) {
-    uint64_t sz = 0u; return ampk_add48(prev_off, prev_sz, &sz) && ampk_align_up_checked(sz, align, out);
-}
-static int append_aligned(uint64_t *cur, uint64_t align, uint64_t sz, uint64_t *out_off) {
-    return ampk_align_up_checked(*cur, align, out_off) && ampk_add48(*out_off, sz, cur);
-}
-static int fill_budget_info(const ampk_open_opts *opts, uint32_t wmode, uint64_t w_sz, uint64_t worker_stack_bytes,
-                            const ampk_layout *lay, ampk_budget_info *binfo, ampk_err *e) {
-    uint64_t spawned = (lay->eff_threads > 1u) ? (uint64_t)(lay->eff_threads - 1u) : 0u;
-    uint64_t stacks = 0u, owned = 0u, total_b = 0u, b_cg = 0u, mapped_w = (wmode == AMPK_WEIGHTS_MAP) ? w_sz : 0u;
-    uint64_t measured = 131072u + (uint64_t)lay->eff_threads * 16384u + ((lay->slab_size + mapped_w + 511u) / 512u);
-    if (!mul48_ok(spawned, worker_stack_bytes, &stacks) || !ampk_add48(lay->slab_size, 65536u, &owned) ||
-        !ampk_add48(owned, stacks, &owned) || !ampk_add48(owned, measured, &total_b) || !ampk_add48(total_b, mapped_w, &b_cg))
-        return run_fmt(e, "budget overflow");
-    uint64_t margin = total_b / 20u;
-    if (margin < AMPK_MARGIN_FLOOR) margin = AMPK_MARGIN_FLOOR;
-    if (opts && opts->margin_bytes > margin) margin = opts->margin_bytes;
-    *binfo = (ampk_budget_info){.total_bytes = total_b, .owned_bytes = owned, .measured_bytes = measured, .cgroup_bytes = b_cg,
-                                .margin_bytes = margin, .slab_bytes = lay->slab_size, .worker_stack_bytes = worker_stack_bytes,
-                                .mapped_weights_bytes = mapped_w, .eff_ctx = lay->eff_ctx, .eff_threads = lay->eff_threads};
-    return AMPK_OK;
-}
-RUN_MINSIZE int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, uint64_t r0_struct_bytes,
-                                    uint64_t worker_stack_bytes, ampk_layout *lay, ampk_budget_info *binfo, ampk_err *e) {
-    AMPK_MEMSET(lay, 0, sizeof(*lay));
-    uint32_t kind = ampk_meta32(pi, AMPK_M_MODEL_KIND), tmax = ampk_meta32(pi, AMPK_M_T_MAX);
-    uint32_t max_t = ampk_meta32(pi, AMPK_M_MAX_THREADS), wmode = opts ? opts->weights : AMPK_WEIGHTS_COPY;
-    if (wmode != AMPK_WEIGHTS_COPY && wmode != AMPK_WEIGHTS_MAP) return run_arg(e, "invalid weights mode");
-    uint32_t eff_ctx = 0u, req_t = (opts && opts->threads > 0u) ? opts->threads : max_t;
-    if (kind == AMPK_KIND_TEXT || kind == AMPK_KIND_WHISPER) {
-        uint32_t req = (opts && opts->max_ctx > 0u) ? opts->max_ctx : tmax;
-        eff_ctx = (req < tmax) ? req : tmax; if (eff_ctx < 1u) return run_arg(e, "eff_ctx must be >= 1");
-    }
-    uint32_t eff_t = (req_t < 1u) ? 1u : (req_t > max_t ? max_t : req_t);
-    lay->eff_ctx = eff_ctx; lay->eff_threads = eff_t;
-    uint64_t r0_cur = 0u, c = 0u, tok_sz = sec_size_of(pi, AMPK_SEC_TOKENIZER);
-    if (!ampk_add48(r0_struct_bytes, AMPK_BOUNCE_BYTES, &r0_cur) || !append_aligned(&r0_cur, 64u, sizeof(ampk_mtl_gpu_ctrl), &lay->r0_gpu_off)) goto ovf;
-    lay->r0_size = lay->r1_off = r0_cur;
-    uint32_t merges = ampk_meta32(pi, AMPK_M_MERGES), sp_bytes = ampk_meta32(pi, AMPK_M_SPECIAL_BYTES);
-    lay->rank_bmp_size = ((uint64_t)merges + 7u) / 8u;
-    lay->trie_size = tok_sz > 0u ? (16ull * ((uint64_t)sp_bytes + 1u)) : 0u;
-    lay->vocab_idx_size = tok_sz > 0u ? ampk_tok_vocab_idx_bytes(ampk_meta32(pi, AMPK_M_ARCH), ampk_meta32(pi, AMPK_M_VOCAB), merges) : 0u;
-    lay->plan_work_size = (uint64_t)ampk_plan_work_bytes(pi);
-    static const uint16_t k_r1_o[9] = {
-        (uint16_t)offsetof(ampk_layout, meta_off), (uint16_t)offsetof(ampk_layout, tensors_off), (uint16_t)offsetof(ampk_layout, plan_off),
-        (uint16_t)offsetof(ampk_layout, memplan_off), (uint16_t)offsetof(ampk_layout, tok_off), (uint16_t)offsetof(ampk_layout, rank_bmp_off),
-        (uint16_t)offsetof(ampk_layout, trie_off), (uint16_t)offsetof(ampk_layout, vocab_idx_off), (uint16_t)offsetof(ampk_layout, plan_work_off)
-    };
-    uint64_t r1_sz[9] = {
-        sec_size_of(pi, AMPK_SEC_META), sec_size_of(pi, AMPK_SEC_TENSORS), sec_size_of(pi, AMPK_SEC_PLAN),
-        sec_size_of(pi, AMPK_SEC_MEMPLAN), tok_sz, lay->rank_bmp_size, lay->trie_size, lay->vocab_idx_size, lay->plan_work_size
-    };
-    for (int i = 0; i < 9; i++) { *(uint64_t *)(void *)((uint8_t *)lay + k_r1_o[i]) = c; if (!next_region_off(c, r1_sz[i], 64u, &c)) goto ovf; }
-    lay->r1_size = c; lay->r2_size = ampk_le64(pi->meta + AMPK_M_STATIC_REGION);
-    if (!next_region_off(lay->r1_off, lay->r1_size, 16384u, &lay->r2_off) || !next_region_off(lay->r2_off, lay->r2_size, 64u, &lay->r3_off)) goto ovf;
-    if (eff_ctx > 0u) {
-        uint32_t hd = ampk_meta32(pi, AMPK_M_HEAD_DIM), kv_fmt = ampk_meta32(pi, AMPK_M_KV_FORMAT);
-        lay->kv_row_bytes = (kv_fmt == AMPK_DT_F16) ? (2ull * hd) : (34ull * (hd / 32u));
-        if (!mul48_ok(eff_ctx, lay->kv_row_bytes, &lay->kv_head_stride) ||
-            !mul48_ok(ampk_meta32(pi, AMPK_M_KV_HEADS), lay->kv_head_stride, &lay->kv_side_stride) ||
-            !mul48_ok(2u, lay->kv_side_stride, &lay->kv_layer_stride) || !mul48_ok(ampk_meta32(pi, AMPK_M_LAYERS), lay->kv_layer_stride, &lay->r3_size)) goto ovf;
-    }
-    lay->per_thread_scratch = ampk_per_thread_scratch(pi);
-    if (!next_region_off(lay->r3_off, lay->r3_size, 64u, &lay->r4_off) || !mul48_ok(eff_t, lay->per_thread_scratch, &lay->r4_size)) goto ovf;
-    if (kind == AMPK_KIND_VISION) {
-        ampk_vis_ws_layout vw; ampk_vis_ws(ampk_meta32(pi, AMPK_M_IMAGE_SIZE), &vw);
-        if (!append_aligned(&lay->r4_size, 64u, vw.size, &lay->vis_ws_off)) goto ovf;
-        lay->vis_ws_size = vw.size;
+/* The layout leaf consumes the validated prefix, not raw section headers. */
+#define L(f,o) (offsetof(ampk_layout,f)==(o))
+_Static_assert(sizeof(ampk_layout)==296 && L(r0_off,0) && L(r0_size,8) && L(r0_gpu_off,16) && L(r1_off,24) &&
+    L(r1_size,32) && L(r2_off,40) && L(r2_size,48) && L(r3_off,56) && L(r3_size,64) && L(r4_off,72) &&
+    L(r4_size,80) && L(r5_off,88) && L(r5_size,96) && L(slab_size,104) && L(per_thread_scratch,112) &&
+    L(kv_row_bytes,120) && L(kv_head_stride,128) && L(kv_side_stride,136) && L(kv_layer_stride,144) &&
+    L(plan_work_off,152) && L(plan_work_size,160) && L(rank_bmp_off,168) && L(rank_bmp_size,176) &&
+    L(trie_off,184) && L(trie_size,192) && L(vocab_idx_off,200) && L(vocab_idx_size,208) && L(meta_off,216) &&
+    L(tensors_off,224) && L(plan_off,232) && L(memplan_off,240) && L(tok_off,248) && L(wasm_ingress_off,256) &&
+    L(wasm_ingress_size,264) && L(vis_ws_off,272) && L(vis_ws_size,280) && L(eff_ctx,288) && L(eff_threads,292),
+    "ampk_open_layout ABI");
+#define O(f,n) (offsetof(ampk_open_opts,f)==(n))
+_Static_assert(O(weights,0) && O(max_ctx,4) && O(threads,8) && O(margin_bytes,24) && O(max_input,40) &&
+    AMPK_SEC_META==1 && AMPK_SEC_TENSORS==2 && AMPK_SEC_WEIGHTS==3 && AMPK_SEC_PLAN==4 && AMPK_SEC_MEMPLAN==5 &&
+    AMPK_SEC_TOKENIZER==6 && AMPK_M_STATIC_REGION==8 && AMPK_M_LAYERS==36 && AMPK_M_T_MAX==68 &&
+    AMPK_M_MERGES==164 && AMPK_M_SPECIAL_BYTES==168 && AMPK_M_MAX_THREADS==172 && AMPK_BOUNCE_BYTES==65536 &&
+    AMPK_WEIGHTS_COPY==0 && AMPK_WEIGHTS_MAP==1 && AMPK_KIND_VISION==4 && AMPK_M_MODEL_KIND==0 &&
+    AMPK_M_KV_HEADS==56 && AMPK_M_HEAD_DIM==60 && AMPK_M_KV_FORMAT==76 && AMPK_DT_F16==1, "ampk_open_layout inputs");
+#define B(f,n) (offsetof(ampk_budget_info,f)==(n))
+_Static_assert(sizeof(ampk_budget_info)==88 && B(total_bytes,0) && B(owned_bytes,8) && B(measured_bytes,16) &&
+    B(cgroup_bytes,24) && B(margin_bytes,32) && B(slab_bytes,40) && B(worker_stack_bytes,48) &&
+    B(mapped_weights_bytes,56) && B(eff_ctx,64) && B(eff_threads,68) && B(wasm_initial_extent,72) &&
+    B(wasm_retained_bytes,80), "ampk_budget_info ABI");
+AMPK_INTERNAL int64_t ampk_open_layout(uint8_t *l_base, int64_t l_len, const uint8_t *s_base, int64_t s_len,
+    const uint8_t *m_base, int64_t m_len, const uint8_t *o_base, int64_t o_len, uint8_t *b_base, int64_t b_len);
+RUN_MINSIZE int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *o, uint64_t base,
+                                    uint64_t stack, ampk_layout *lay, ampk_budget_info *bi, ampk_err *e) {
+    static const char msg[][30] = {"", "invalid weights mode", "eff_ctx must be >= 1",
+        "vision max_input exceeds 4096", "layout overflow", "budget overflow"};
+    uint64_t sizes[13];
+    for (unsigned k = 1; k <= 6; ++k) sizes[k-1] = pi->idx[k] < 0 ? 0 : pi->sec[pi->idx[k]].size;
+    sizes[6] = base;
+    sizes[7] = ampk_per_thread_scratch(pi);
+    sizes[8] = ampk_plan_work_bytes(pi);
+    sizes[9] = sizes[5] ? ampk_tok_vocab_idx_bytes(ampk_meta32(pi, AMPK_M_ARCH), ampk_meta32(pi, AMPK_M_VOCAB),
+                                                  ampk_meta32(pi, AMPK_M_MERGES)) : 0;
+    ampk_vis_ws_layout vw = {0};
+    if (ampk_meta32(pi, AMPK_M_MODEL_KIND) == AMPK_KIND_VISION) ampk_vis_ws(ampk_meta32(pi, AMPK_M_IMAGE_SIZE), &vw);
+    sizes[10] = vw.size;
+    sizes[11] = 0;
 #if defined(__wasm__)
-        uint32_t mi = (opts && opts->max_input > 0u) ? opts->max_input : 2048u;
-        if (mi > 4096u) return run_arg(e, "vision max_input exceeds 4096");
-        uint64_t ing_sz = 3ull * (uint64_t)mi * (uint64_t)mi;
-        if (!append_aligned(&lay->r4_size, 64u, ing_sz, &lay->wasm_ingress_off)) goto ovf;
-        lay->wasm_ingress_size = ing_sz;
+    sizes[11] = 1;
 #endif
-    }
-    uint64_t w_sz = sec_size_of(pi, AMPK_SEC_WEIGHTS);
-    lay->r5_size = (wmode == AMPK_WEIGHTS_COPY) ? w_sz : 0u;
-    if (!next_region_off(lay->r4_off, lay->r4_size, 65536u, &lay->r5_off) || !next_region_off(lay->r5_off, lay->r5_size, 65536u, &lay->slab_size)) goto ovf;
-    return binfo ? fill_budget_info(opts, wmode, w_sz, worker_stack_bytes, lay, binfo, e) : AMPK_OK;
-ovf:
-    return run_fmt(e, "layout overflow");
+    sizes[12] = stack;
+    AMPK_MEMSET(lay, 0, sizeof(*lay));
+    int64_t r = ampk_open_layout((uint8_t *)lay, sizeof(*lay), (const uint8_t *)sizes, sizeof(sizes), pi->meta,
+        AMPK_META_PREFIX_BYTES, (const uint8_t *)(o ? o : &(ampk_open_opts){0}), sizeof(*o),
+        (uint8_t *)bi, bi ? sizeof(*bi) : 0);
+    return r ? run_err(e, r <= 3 ? AMPK_ERR_ARG : AMPK_ERR_FORMAT, msg[r]) : AMPK_OK;
 }
 static inline void wpg_reset(ampk_model *m) { AMPK_MEMSET(&m->wpg, 0, sizeof(m->wpg)); m->wpg.valid = 1; m->wpg_tent.valid = 0; }
 RUN_COLD uint32_t wpg_advance_one(const ampk_whisper_meta *wm, ampk_wpg_cache *c, int32_t tok, uint32_t idx) {

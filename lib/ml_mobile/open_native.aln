@@ -1,18 +1,138 @@
-;;; lib/ml_mobile/open_native.aln -- Freestanding Typed Alien-S parsers and Step 4 admission
-;;; ledger retired from ext/ml_mobile/ampk_open.c (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.3-7.4).
+;;; lib/ml_mobile/open_native.aln -- Freestanding Typed Alien-S slab layout, budget, admission and proc parsers.
+;;; Wasm32 links only xa-mlm-layout-src. Native builds include the same leaf in open_native_fits.o.
 ;;;
 ;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --verify-ir
 ;;; --visibility hidden into two code-only (.text) objects with 0 UND, 0 relocations, 0 GC, 0 libc,
 ;;; 0 data/rodata/bss, 0 OOB traps, and 0 FP/SIMD instructions across all 7 native targets:
-;;;   - open_native_fits.o (xa-mlm-open-fits-src): portable Step 4 admission ledger
+;;;   - open_native_fits.o (xa-mlm-open-fits-src): slab layout and portable Step 4 admission ledger
 ;;;     (`ampk_open_admit`, `ampk_open_ledger_set`). Apple -dead_strip shipping builds
 ;;;     retain only this archive member (`ampk_test_find_cgroup2_mount_fd` is hidden internal).
 ;;;   - open_native_proc.o (xa-mlm-open-proc-src): Linux /proc parsers and mountinfo test hook
 ;;;     (`ampk_open_parse_u64`, `ampk_open_parse_meminfo`, `ampk_open_find_cg0`,
 ;;;     `ampk_open_build_cg_dir`, `ampk_open_parse_cg2_mount`).
 
-;; Returns the freestanding Typed Alien-S module for the portable Step 4 admission ledger.
+;; Lay out the six regions from validated META and section sizes indexed by kind (minus one).
+;; C zeroes the layout. After the six sizes come base, scratch, work, vocab index, vision, Wasm flag and stack.
+(def xa-mlm-layout-src ()
+  '((def ampk_open_layout ((l (slice u8 mut)) (s (slice u8)) (m (slice u8)) (o (slice u8)) (b (slice u8 mut))) -> i64
+      (if (or (< (len m) 176) (< (len o) 44) (< (len s) 104) (< (len l) 296)) (return 4))
+      (if (> (load-u32 o 0) 1) (return 1))
+      ;; Wasm validates COPY before layout and runs without a worker pool.
+      (let* ((ctx i64 (load-u32 m 68)) (nt i64 (if (= (load-u64 s 88) 0) (load-u32 m 172) 1))
+             (limit i64 281474976710656))
+        (let ((mc i64 (load-u32 o 4)) (threads i64 (load-u32 o 8)))
+          (if (and (> mc 0) (< mc ctx)) (set! ctx mc))
+          (if (and (> threads 0) (< threads nt)) (set! nt threads)))
+        (if (<= (load-u32 m 0) 2) (if (= ctx 0) (return 2)) (set! ctx 0))
+        (if (or (u>= (- nt 1) 64) (> ctx 131072) (u>= (load-u64 m 8) limit)) (return 4))
+        ;; Eleven 48-bit sizes, at most 64 workers and bounded KV dimensions keep every sum below 2^56.
+        ;; All aligned ends are monotone, so one final slab check covers every intermediate region.
+        (let ((i i64 80))
+          (while (and (>= i 0) (<= i (- (len s) 8)))
+            (if (u>= (load-u64 s i) limit) (return 4))
+            (set! i (- i 8))))
+        (put-u32! l 288 ctx)
+        (put-u32! l 292 nt)
+        ;; R0: model and pool, bounce, then the 64-byte Metal control block.
+        (let ((gpu i64 (bit-and (+ (load-u64 s 48) 65599) -64)))
+          (put-u64! l 16 gpu)
+          (put-u64! l 8 (+ gpu 64))
+          (put-u64! l 24 (+ gpu 64)))
+        ;; R1: round each section separately. No running sum can wrap: nine addends below 2^48.
+        (let ((cur i64 (bit-and (+ (load-u64 s 0) 63) -64)))
+          (put-u64! l 224 cur)
+          (set! cur (bit-and (+ (+ cur (load-u64 s 8)) 63) -64))
+          (put-u64! l 232 cur)
+          (set! cur (bit-and (+ (+ cur (load-u64 s 24)) 63) -64))
+          (put-u64! l 240 cur)
+          (set! cur (bit-and (+ (+ cur (load-u64 s 32)) 63) -64))
+          (put-u64! l 248 cur)
+          (set! cur (bit-and (+ (+ cur (load-u64 s 40)) 63) -64))
+          (put-u64! l 168 cur)
+          (let ((rank i64 (shr (+ (load-u32 m 164) 7) 3)))
+            (put-u64! l 176 rank)
+            (set! cur (bit-and (+ (+ cur rank) 63) -64)))
+          (put-u64! l 184 cur)
+          (if (!= (load-u64 s 40) 0)
+            (let ((trie i64 (shl (+ (load-u32 m 168) 1) 4)))
+              (put-u64! l 192 trie)
+              (set! cur (bit-and (+ (+ cur trie) 63) -64))))
+          (put-u64! l 200 cur)
+          (put-u64! l 208 (load-u64 s 72))
+          (set! cur (bit-and (+ (+ cur (load-u64 s 72)) 63) -64))
+          (put-u64! l 152 cur)
+          (put-u64! l 160 (load-u64 s 64))
+          (set! cur (bit-and (+ (+ cur (load-u64 s 64)) 63) -64))
+          (put-u64! l 32 cur)
+          (put-u64! l 40 (bit-and (+ (+ (load-u64 l 24) cur) 16383) -16384)))
+        ;; R2 and R3: prefix caps bound the KV product by 2 * 256 * 256 * 131072 * 512.
+        (put-u64! l 48 (load-u64 m 8))
+        (put-u64! l 56 (bit-and (+ (+ (load-u64 l 40) (load-u64 m 8)) 63) -64))
+        (if (> ctx 0)
+          (let* ((hd i64 (load-u32 m 60)) (stride i64 (* 2 hd)))
+            (if (or (> hd 256) (> (load-u32 m 56) 256) (> (load-u32 m 36) 256)) (return 4))
+            (if (!= (load-u32 m 76) 1) (set! stride (* 34 (shr hd 5))))
+            (put-u64! l 120 stride)
+            (set! stride (* stride ctx))
+            (put-u64! l 128 stride)
+            (set! stride (* stride (load-u32 m 56)))
+            (put-u64! l 136 stride)
+            (put-u64! l 144 (* 2 stride))
+            (put-u64! l 64 (* (* 2 stride) (load-u32 m 36)))))
+        ;; R4 and R5: align vision workspace and optional Wasm ingress, then page-align copied weights.
+        (let* ((r4 i64 (bit-and (+ (+ (load-u64 l 56) (load-u64 l 64)) 63) -64))
+               (scratch i64 (load-u64 s 56)) (sz i64 (* nt scratch)))
+          (put-u64! l 72 r4)
+          (put-u64! l 112 scratch)
+          (if (= (load-u32 m 0) 4)
+            (progn
+              (set! sz (bit-and (+ sz 63) -64))
+              (put-u64! l 272 sz)
+              (put-u64! l 280 (load-u64 s 80))
+              (set! sz (+ sz (load-u64 s 80)))
+              (if (!= (load-u64 s 88) 0)
+                (let ((edge i64 (load-u32 o 40)))
+                  (if (= edge 0) (set! edge 2048))
+                  (if (> edge 4096) (return 3))
+                  (set! sz (bit-and (+ sz 63) -64))
+                  (put-u64! l 256 sz)
+                  (put-u64! l 264 (* 3 (* edge edge)))
+                  (set! sz (+ sz (* 3 (* edge edge))))))))
+          (put-u64! l 80 sz)
+          (let* ((weights i64 (load-u64 s 16)) (mapped i64 (if (= (load-u32 o 0) 1) weights 0))
+                 (r5 i64 (bit-and (+ (+ r4 sz) 65535) -65536)) (copy i64 (- weights mapped))
+                 (slab i64 (bit-and (+ (+ r5 copy) 65535) -65536)))
+            (if (>= slab limit) (return 4))
+            (put-u64! l 88 r5)
+            (put-u64! l 96 copy)
+            (put-u64! l 104 slab)
+            (if (= (len b) 0) (return 0))
+            (if (or (< (len b) 88) (u>= (load-u64 s 96) limit)) (return 5))
+            (let* ((stack i64 (load-u64 s 96)) (owned i64 (+ (+ slab 65536) (* (- nt 1) stack)))
+                   (meas i64 (+ (+ 131072 (* nt 16384)) (shr (+ (+ slab mapped) 511) 9)))
+                   (total i64 (+ owned meas)) (cg i64 (+ total mapped)) (floor i64 (udiv total 20))
+                   (margin i64 (load-u64 o 24)))
+              (if (>= cg limit) (return 5))
+              (if (< floor 33554432) (set! floor 33554432))
+              (put-u64! b 0 total)
+              (put-u64! b 8 owned)
+              (put-u64! b 16 meas)
+              (put-u64! b 24 cg)
+              (put-u64! b 32 (if (u> margin floor) margin floor))
+              (put-u64! b 40 slab)
+              (put-u64! b 48 stack)
+              (put-u64! b 56 mapped)
+              (put-u64! b 64 (load-u64 l 288))
+              (put-u64! b 72 0)
+              (put-u64! b 80 0))))
+        (return 0)))))
+
+;; Native builds keep the portable layout with the admission ledger in one archive member.
 (def xa-mlm-open-fits-src ()
+  (append (xa-mlm-layout-src) (xa-mlm-ledger-src)))
+
+;; Returns the freestanding Typed Alien-S module for the portable Step 4 admission ledger.
+(def- xa-mlm-ledger-src ()
   '(
     ;; Prefix of ext/ml_mobile/ampk.h ampk_budget_info (88 bytes; total@0, cgroup@24, margin@32).
     (struct-layout BudgetInfo

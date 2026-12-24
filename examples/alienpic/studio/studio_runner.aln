@@ -119,9 +119,14 @@
                       (list "build/alien" "--target" "wasm32-none" "--hidden" "-O2"
                             "--file" "ext/ml_mobile/ampk_view_s.aln"
                             "--quoted-def" "xa-mlm-view-src" "--out-obj" view)))
-                (lrc (if (= (+ vr (car r1) (car r2)) 0)
+                (layout (cat odir "/layout.o"))
+                (lr (run "Build Wasm32 slab layout"
+                      (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
+                            "--file" "lib/ml_mobile/open_native.aln" "--quoted-def" "xa-mlm-layout-src"
+                            "--out-obj" layout)))
+                (lrc (if (= (+ vr lr (car r1) (car r2)) 0)
                        (run "Link ml_mobile Wave 3 ampk_text_simd128.wasm"
-                         (append (list wld "--no-entry" "--gc-sections" "--initial-memory=10485760" view
+                         (append (list wld "--no-entry" "--gc-sections" "--initial-memory=10485760" view layout
                                        "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage"
                                        "--export=ampk_wasm_image_ingress" "--export=ampk_wasm_open_write"
                                        "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"
