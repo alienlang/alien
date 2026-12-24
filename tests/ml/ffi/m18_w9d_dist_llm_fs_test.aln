@@ -14,6 +14,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (find-tool))
 (import ml_ffi_effect_helpers :only (path-mtime))
 (import ml_ffi_pure_helpers :only (rd-cstr rd-u32-le strip-us))
@@ -686,6 +687,434 @@
         (print "[SKIP] Fail-closed #error checks: no C compiler found")))
     t))
 
+;; Minimal C driver-interop callbacks and FIFO queue for production alien_ml_rt_lib.c staging probes.
+(def- fx-c-callbacks-src () -> str
+  (string-join
+    (list
+      "#include \"ext/ml/rt_common.h\""
+      "static int64_t g_vms;"
+      "static int fx_vclock(clockid_t id, struct timespec *ts) {"
+      "  if (!g_vms || id != CLOCK_MONOTONIC) return clock_gettime(id, ts);"
+      "  ts->tv_sec = (time_t)(g_vms / 1000); ts->tv_nsec = (long)((g_vms % 1000) * 1000000); return 0;"
+      "}"
+      "static int fx_vsleep(const struct timespec *ts, struct timespec *rem) {"
+      "  if (!g_vms) return nanosleep(ts, rem);"
+      "  g_vms += (int64_t)ts->tv_sec * 1000 + ((int64_t)ts->tv_nsec + 999999) / 1000000; return 0;"
+      "}"
+      "#define clock_gettime fx_vclock"
+      "#define nanosleep fx_vsleep"
+      "#include \"ext/ml/alien_ml_rt_lib.c\""
+      "#define FX_NS 32"
+      "#define FX_NQ 64"
+      "#define FX_INF (INT64_MAX / 4)"
+      "typedef struct { int dur, mode, comm, verified; const uint8_t *hbuf; CUdeviceptr dbuf; uint8_t snap[RT_FX_HDR]; int64_t at; } FxOp;"
+      "static FxOp g_q[FX_NS][FX_NQ];"
+      "static int g_qn[FX_NS], g_exch, g_fexch, g_fkind, g_sdur, g_smode, g_amode, g_sfault;"
+      "static int g_ss0, g_sl0, g_ags, g_agl, g_ag_calls, g_amask, g_syncs, g_sync_unb, g_ovlp, g_stale, g_udev, g_uhost, g_npin;"
+      "static int64_t g_cabort[8];"
+      "static RtFxHdr g_hdrs[3];"
+      "static void *g_pin[16];"
+      "static int g_pin_free[16];"
+      "static const uint8_t *g_h1, *g_h2;"
+      "static CUdeviceptr g_d1, g_d2;"
+      "static int64_t fx_end_of(int s, int n) {"
+      "  int64_t t = 0;"
+      "  for (int i = 0; i < n; ++i) {"
+      "    FxOp *o = &g_q[s][i];"
+      "    int64_t b = t > o->at ? t : o->at, a = o->comm ? g_cabort[o->comm] : 0;"
+      "    t = (b >= FX_INF || o->mode == 2) ? FX_INF : (o->mode == 1 ? (a ? (a > b ? a : b) + 2 : FX_INF) : b + o->dur);"
+      "  }"
+      "  return t;"
+      "}"
+      "static int fx_any_live(const void *h, CUdeviceptr d) {"
+      "  for (int s = 0; s < FX_NS; ++s) for (int i = 0; i < g_qn[s]; ++i)"
+      "    if (((h && g_q[s][i].hbuf == (const uint8_t *)h) || (d && g_q[s][i].dbuf == d)) && fx_end_of(s, i + 1) > g_vms) return 1;"
+      "  return 0;"
+      "}"
+      "static void fx_check_stage(void) {"
+      "  for (int s = 0; s < FX_NS; ++s) for (int i = 0; i < g_qn[s]; ++i) {"
+      "    FxOp *o = &g_q[s][i];"
+      "    if (!o->hbuf) continue;"
+      "    if (fx_end_of(s, i + 1) > g_vms) { if (memcmp(o->hbuf, o->snap, RT_FX_HDR) != 0) g_stale++; }"
+      "    else if (!o->verified) { if (memcmp(o->hbuf, o->snap, RT_FX_HDR) != 0) g_stale++; o->verified = 1; }"
+      "  }"
+      "}"
+      "static void fx_enq(CUstream cs, int dur, int mode, int comm, const uint8_t *h, CUdeviceptr d) {"
+      "  int s = (int)(uintptr_t)cs;"
+      "  FxOp *o = &g_q[s][g_qn[s]++];"
+      "  *o = (FxOp){ dur, mode, comm, 0, h, d, {0}, g_vms };"
+      "  if (h) memcpy(o->snap, h, RT_FX_HDR);"
+      "}"
+      "static CUresult fx_query(CUstream cs) { fx_check_stage(); int s = (int)(uintptr_t)cs; return fx_end_of(s, g_qn[s]) <= g_vms ? CUDA_SUCCESS : (CUresult)RT_CUDA_ERROR_NOT_READY; }"
+      "static CUresult fx_capture(CUstream s, int *cap) {"
+      "  (void)s; *cap = g_sfault == 2 && g_exch == g_fexch;"
+      "  return g_sfault == 3 && g_exch == g_fexch ? (CUresult)906 : CUDA_SUCCESS;"
+      "}"
+      "static CUresult fx_sync(CUstream cs) {"
+      "  fx_check_stage(); g_syncs++;"
+      "  if (g_sfault) return (CUresult)999;"
+      "  int s = (int)(uintptr_t)cs; int64_t e = fx_end_of(s, g_qn[s]);"
+      "  if (e >= FX_INF) { g_sync_unb++; return (CUresult)999; }"
+      "  if (e > g_vms) g_vms = e;"
+      "  fx_check_stage(); return CUDA_SUCCESS;"
+      "}"
+      "static CUresult fx_alloc_dev(CUdeviceptr *p, size_t n) { static CUdeviceptr nxt = 0x900000; (void)n; *p = nxt; nxt += 0x10000; return CUDA_SUCCESS; }"
+      "static CUresult fx_free_dev(CUdeviceptr p) { if (p && fx_any_live(NULL, p)) g_udev++; return CUDA_SUCCESS; }"
+      "static CUresult fx_alloc_host(void **p, size_t n, unsigned int f) { (void)f; *p = calloc(1, n); g_pin[g_npin] = *p; g_pin_free[g_npin++] = 0; return CUDA_SUCCESS; }"
+      "static CUresult fx_free_host(void *p) {"
+      "  if (p && fx_any_live(p, 0)) { g_uhost++; return CUDA_SUCCESS; }"
+      "  for (int i = 0; i < g_npin; ++i) if (g_pin[i] == p && !g_pin_free[i]) { free(p); g_pin_free[i] = 1; break; }"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "static CUresult fx_devptr(CUdeviceptr *d, void *h, unsigned int f) { (void)h; (void)f; *d = 0x700000; return CUDA_SUCCESS; }"
+      "static CUresult fx_memset32(CUdeviceptr p, unsigned int v, size_t n, CUstream s) { (void)p;(void)v;(void)n;(void)s; return CUDA_SUCCESS; }"
+      "static CUresult fx_ev_create(CUevent *e, unsigned f) { (void)f; *e = (CUevent)(uintptr_t)100; return CUDA_SUCCESS; }"
+      "static CUresult fx_ev_op(CUevent e, CUstream s) { (void)e;(void)s; return CUDA_SUCCESS; }"
+      "static CUresult fx_ev_rf(CUevent e, CUstream s, unsigned f) { (void)e;(void)s;(void)f; return CUDA_SUCCESS; }"
+      "static CUresult fx_ev_one(CUevent e) { (void)e; return CUDA_SUCCESS; }"
+      "static CUresult fx_wait_ev(CUstream s, CUevent e, unsigned f) { (void)s;(void)e;(void)f; return CUDA_SUCCESS; }"
+      "static CUresult fx_g_beg(CUstream s, int m) { (void)s;(void)m; return CUDA_SUCCESS; }"
+      "static CUresult fx_g_end(CUstream s, CUgraph *g) { (void)s; *g = (CUgraph)(uintptr_t)1; return CUDA_SUCCESS; }"
+      "static CUresult fx_g_inst(CUgraphExec *e, CUgraph g, unsigned long long f) { (void)g;(void)f; *e = (CUgraphExec)(uintptr_t)2; return CUDA_SUCCESS; }"
+      "static CUresult fx_g_launch(CUgraphExec e, CUstream s) { (void)e; fx_enq(s, 3, 0, 1, NULL, 0); return CUDA_SUCCESS; }"
+      "static CUresult fx_g_free(CUgraph g) { (void)g; return CUDA_SUCCESS; }"
+      "static CUresult fx_g_xfree(CUgraphExec e) { (void)e; return CUDA_SUCCESS; }"
+      "static CUresult fx_mod_unload(CUmodule m) { (void)m; return CUDA_SUCCESS; }"
+      "static CUresult fx_sfree(CUstream s) { (void)s; return CUDA_SUCCESS; }"
+      "static CUresult fx_h2d(CUdeviceptr d, const void *p, size_t n, CUstream s) {"
+      "  fx_check_stage();"
+      "  if (d != g_fx.dbuf || n != RT_FX_HDR) return CUDA_SUCCESS;"
+      "  int h = (int)(uintptr_t)s; ++g_exch;"
+      "  if (fx_any_live(p, d)) g_ovlp++;"
+      "  if (g_exch == g_fexch) { g_h1 = (const uint8_t *)p; g_d1 = d; } else if (g_exch > g_fexch) { g_h2 = (const uint8_t *)p; g_d2 = d; }"
+      "  memcpy(&g_hdrs[0], p, RT_FX_HDR);"
+      "  fx_enq(s, g_exch == g_fexch ? g_sdur : 1, g_exch == g_fexch ? g_smode : 0, 0, (const uint8_t *)p, d);"
+      "  if (g_exch == g_fexch) { g_ss0 = h; g_sl0 = g_qn[h]; }"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "static CUresult fx_d2d(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) { (void)d;(void)s;(void)n;(void)st; return (g_exch == g_fexch && g_fkind == 3) ? (CUresult)999 : CUDA_SUCCESS; }"
+      "static CUresult fx_d2h(void *d, CUdeviceptr src, size_t n, CUstream s) {"
+      "  (void)s; if (g_fkind == 5 && g_exch == g_fexch) return (CUresult)999;"
+      "  if (src > g_fx.dbuf && src <= g_fx.dbuf + 256) memcpy(d, &g_hdrs[(src - g_fx.dbuf) / 128], n);"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "static CUresult fx_kernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **p, void **e) {"
+      "  (void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sm;(void)p;(void)e;"
+      "  if (f == g_fx.fn_stage) { ++g_exch; if (g_exch == g_fexch && g_fkind == 4) return (CUresult)999; fx_enq(s, 1, 0, 0, NULL, g_fx.dbuf); }"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "static ncclResult_t fx_ag(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclComm_t c, CUstream s) {"
+      "  (void)dt;(void)rb;(void)n; fx_check_stage(); ++g_ag_calls;"
+      "  if ((uintptr_t)sb != g_fx.dbuf) return ncclSuccess;"
+      "  if (g_exch == g_fexch && g_fkind == 1) return (ncclResult_t)1;"
+      "  g_hdrs[1] = g_hdrs[0]; RtFxHdr *h = &g_hdrs[0];"
+      "  DllmFxHdrCfg cfg = { 1, h->block_cap, h->flags, (int64_t)h->trust_hash, h->trust_n, h->inline_req, h->trust_req, h->audit_n, (int64_t)h->audit_hash, h->audit_req, h->graph_req, 0, (int64_t)h->os_host, 0 };"
+      "  (void)dllm_as_fx_build_hdr((uint8_t *)&g_hdrs[2], RT_FX_HDR, (const uint8_t *)&h->pf, sizeof(h->pf), (const uint8_t *)&cfg, sizeof(cfg));"
+      "  int part = (g_exch == g_fexch && g_fkind == 2);"
+      "  fx_enq(s, 1, part ? 1 : 0, (int)(uintptr_t)c, NULL, g_fx.dbuf);"
+      "  if (part) { g_ags = (int)(uintptr_t)s; g_agl = g_qn[g_ags]; }"
+      "  return part ? (ncclResult_t)1 : ncclSuccess;"
+      "}"
+      "static ncclResult_t fx_ar(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclRedOp_t op, ncclComm_t c, CUstream s) { (void)sb;(void)rb;(void)n;(void)dt;(void)op;(void)c;(void)s; return ncclSuccess; }"
+      "static ncclResult_t fx_abort(ncclComm_t c) {"
+      "  int id = (int)(uintptr_t)c; g_amask |= (1 << (id - 1));"
+      "  if (g_amode == 2) return (ncclResult_t)1;"
+      "  if (!g_cabort[id]) g_cabort[id] = g_vms;"
+      "  return ncclSuccess;"
+      "}")
+    "\n"))
+
+;; Minimal C FFI runner executing Alien-provided scenario specs via alien_ml_ffi_rpc and emitting telemetry rows.
+(def- fx-c-runner-src () -> str
+  (string-join
+    (list
+      "static void fx_rpc(RtFfiState *h, char *out, size_t cap, const char *fmt, ...) {"
+      "  char cmd[220], line[256]; va_list ap; va_start(ap, fmt); vsnprintf(cmd, sizeof(cmd), fmt, ap); va_end(ap);"
+      "  snprintf(line, sizeof(line), \"V1 7 %s\", cmd); uint64_t n = 0;"
+      "  (void)alien_ml_ffi_rpc(h, line, strlen(line), out, (uint64_t)cap, &n);"
+      "  out[n < cap ? n : cap - 1] = 0; out[strcspn(out, \"\\r\\n\\t\")] = 0;"
+      "}"
+      "static RtFfiState *fx_mk_ctx(int idx, int sb) {"
+      "  RtState *st = (RtState *)calloc(1, sizeof(*st)); RtCudaStreamsState *ss = (RtCudaStreamsState *)calloc(1, sizeof(*ss));"
+      "  st->streams_state = ss; st->is_cuda = st->cu.loaded = true; st->cu.stream = (CUstream)(uintptr_t)(sb);"
+      "  st->cu.cuStreamSynchronize = fx_sync; st->cu.cuStreamDestroy_v2 = fx_sfree; st->cu.cuMemAlloc_v2 = fx_alloc_dev;"
+      "  st->cu.cuMemFree_v2 = fx_free_dev; st->cu.cuMemsetD32Async = fx_memset32; st->cu.cuMemcpyHtoDAsync_v2 = fx_h2d;"
+      "  st->cu.cuMemcpyDtoHAsync_v2 = fx_d2h; st->cu.cuMemcpyDtoDAsync_v2 = fx_d2d; st->cu.cuLaunchKernel = fx_kernel;"
+      "  st->cu.cuEventCreate = fx_ev_create; st->cu.cuEventRecord = fx_ev_op; st->cu.cuEventSynchronize = fx_ev_one;"
+      "  st->cu.cuEventDestroy_v2 = fx_ev_one; st->cu.cuStreamWaitEvent = fx_wait_ev; ss->cuStreamWaitEvent = fx_wait_ev;"
+      "  st->cu.cuStreamBeginCapture_v2 = (__typeof__(st->cu.cuStreamBeginCapture_v2))fx_g_beg; st->cu.cuStreamEndCapture = fx_g_end;"
+      "  st->cu.cuGraphInstantiateWithFlags = (__typeof__(st->cu.cuGraphInstantiateWithFlags))fx_g_inst;"
+      "  st->cu.cuGraphLaunch = fx_g_launch; st->cu.cuGraphDestroy = fx_g_free; st->cu.cuGraphExecDestroy = fx_g_xfree;"
+      "  st->cu.cuModuleUnload = fx_mod_unload; ss->default_stream = st->cu.stream; st->has_user_streams = true;"
+      "  for (int i = 1; i <= 3; ++i) { ss->stream_used[i] = true; ss->streams[i] = (CUstream)(uintptr_t)(sb + i); }"
+      "  for (int i = 1; i <= 2; ++i) st->slots[i] = (RtSlot){ .in_use = true, .gen = 1, .is_cuda = true, .dtype = DT_F32, .numel = 16, .nbytes = 64, .alloc_bytes = 64, .dev_ptr = 0x10000u * (uint64_t)i };"
+      "  st->active_handles = st->last_new_slot = 2;"
+      "  RtFfiState *h = (RtFfiState *)(uintptr_t)(0x1001 + idx);"
+      "  g_ffi_ctxs[idx] = (FfiCtxSlot){ .in_use = true, .session_id = (uint64_t)(idx + 1), .handle = h, .st = st };"
+      "  return h;"
+      "}"
+      "static void fx_run_one(const char *nm, int fe, int fk, int sd, int sm, int wq, int am, int sf, int inl, int kp, int cg, int two, int dir) {"
+      "  memset(g_q, 0, sizeof(g_q)); memset(g_qn, 0, sizeof(g_qn)); memset(g_cabort, 0, sizeof(g_cabort)); memset(g_hdrs, 0, sizeof(g_hdrs));"
+      "  memset(&g_fx, 0, sizeof(g_fx)); memset(&g_dg, 0, sizeof(g_dg)); memset(g_dgraph, 0, sizeof(g_dgraph));"
+      "  memset(g_ffi_ctxs, 0, sizeof(g_ffi_ctxs)); memset(g_dist_groups, 0, sizeof(g_dist_groups));"
+      "  g_exch = g_ss0 = g_sl0 = g_ags = g_agl = g_ag_calls = g_amask = g_syncs = g_sync_unb = g_ovlp = g_stale = g_udev = g_uhost = g_npin = 0;"
+      "  g_h1 = g_h2 = NULL; g_d1 = g_d2 = 0; g_fexch = fe; g_fkind = fk; g_sdur = sd; g_smode = sm; g_amode = am; g_sfault = sf;"
+      "  RtFfiState *ha = fx_mk_ctx(0, 8), *hb = two ? fx_mk_ctx(1, 16) : NULL; g_ffi_live_count = two ? 2 : 1;"
+      "  RtState *sta = g_ffi_ctxs[0].st, *stb = two ? g_ffi_ctxs[1].st : NULL;"
+      "  g_fx.syms = true; g_fx.enabled = 1; g_fx.inline_env = 0; g_fx.cuMemHostAlloc = fx_alloc_host; g_fx.cuMemFreeHost = fx_free_host;"
+      "  g_dg.tried = g_dg.env = true; g_dg.cuEventRecordWithFlags = fx_ev_rf;"
+      "  g_nccl.loaded = true; g_nccl.ncclAllGather = fx_ag; g_nccl.ncclAllReduce = fx_ar; g_nccl.ncclCommAbort = am ? fx_abort : NULL;"
+      "  g_nccl_p2p.tried = g_nccl_p2p.cu_tried = true; g_nccl_p2p.ncclCommAbort = am ? fx_abort : NULL;"
+      "  g_nccl_p2p.cuStreamQuery = wq ? fx_query : NULL; g_nccl_p2p.cuEventQuery = fx_ev_one;"
+      "  for (int i = 0; i < 2; ++i) g_dist_groups[i] = (RtDistGroup){ .active = true, .is_nccl = true, .pg_id = i, .world_size = 2, .owner = (two && i == 1) ? stb : sta, .send_fd = -1, .recv_fd = -1, .timeout_ms = 200, .fx_graph_ok = 1, .nccl_comm = (ncclComm_t)(uintptr_t)(i + 1) };"
+      "  if (inl) { g_fx.mod = (CUmodule)(uintptr_t)1; g_dist_groups[0].fx_inline_max = g_dist_groups[0].fx_mode_cap = 256; }"
+      "  if (kp) { g_fx.cuMemHostGetDevicePointer = fx_devptr; g_fx.mod = (CUmodule)(uintptr_t)1; g_fx.fn_stage = (CUfunction)(uintptr_t)1; }"
+      "  uint64_t h1 = rt_make_handle(1, 1), h2 = rt_make_handle(2, 1); char tmp[256], r1[256], r2s[256], r2[256]; int gid = 0;"
+      "  if (sf >= 2) sta->cu.cuStreamIsCapturing = fx_capture;"
+      "  g_vms = 1000;"
+      "  if (cg) { fx_rpc(ha, tmp, sizeof tmp, \"CGRAPH_BEGIN\"); fx_rpc(ha, tmp, sizeof tmp, \"DIST_ALLREDUCE 0 1 sum %llu %llu\", (unsigned long long)h1, (unsigned long long)h2); fx_rpc(ha, tmp, sizeof tmp, \"CGRAPH_END\"); sscanf(tmp, \"OK 7 %d\", &gid); }"
+      "  fx_rpc(ha, tmp, sizeof tmp, \"STREAM_SET 2\");"
+      "  int64_t t0 = g_vms; int s0 = g_syncs, u0 = g_sync_unb;"
+      "  if (dir) { DistPreflight pf = { .op_code = 1, .seq_num = 1 }; char ec[64] = {0}, eb[180] = {0}; g_wire_st = sta; g_rt_reg_owner = sta; (void)rt_fx_exchange(sta, &g_dist_groups[0], &pf, false, NULL, NULL, NULL, ec, eb, sizeof eb); snprintf(r1, sizeof r1, \"%s %s\", ec, eb); }"
+      "  else if (cg) fx_rpc(ha, r1, sizeof r1, \"CGRAPH_RUN %d 1 1\", gid);"
+      "  else if (inl) fx_rpc(ha, r1, sizeof r1, \"DIST_ALLREDUCE 0 1 sum %llu %llu\", (unsigned long long)h1, (unsigned long long)h2);"
+      "  else fx_rpc(ha, r1, sizeof r1, \"DIST_BARRIER 0 1\");"
+      "  int64_t dt = g_vms - t0; int sr1 = g_syncs - s0, su = g_sync_unb - u0, agc = g_ag_calls, am1 = g_amask;"
+      "  int pa = sta->poisoned ? 1 : 0, abt = g_dist_groups[0].aborted ? 1 : 0, cnull = g_dist_groups[0].nccl_comm == NULL ? 1 : 0;"
+      "  int sdone = (!g_sl0 || fx_end_of(g_ss0, g_sl0) <= g_vms) ? 1 : 0, adone = (g_agl && fx_end_of(g_ags, g_agl) <= g_vms) ? 1 : 0;"
+      "  int det = (g_fx.dbuf == 0 && g_fx.hbuf == NULL) ? 1 : 0;"
+      "  if (kp) { g_fx.fn_stage = NULL; g_fx.hbuf_mapped = false; }"
+      "  g_sfault = 0; RtFfiState *hnext = two ? hb : ha;"
+      "  fx_rpc(hnext, r2s, sizeof r2s, \"STREAM_SET 3\"); fx_rpc(hnext, r2, sizeof r2, \"DIST_BARRIER 1 1\");"
+      "  int pb = two ? (stb->poisoned ? 1 : 0) : 0, sh = (g_h1 && g_h2 && g_h1 == g_h2) ? 1 : 0, sd_eq = (g_d1 && g_d2 && g_d1 == g_d2) ? 1 : 0;"
+      "  if (cg && gid > 0) fx_rpc(ha, tmp, sizeof tmp, \"CGRAPH_FREE %d\", gid);"
+      "  (void)alien_ml_ffi_destroy(ha); if (two) (void)alien_ml_ffi_destroy(hb);"
+      "  int hend = g_fx.hbuf == NULL ? 1 : 0, dend = g_fx.dbuf == 0 ? 1 : 0;"
+      "  for (int i = 0; i < g_npin; ++i) if (!g_pin_free[i]) { free(g_pin[i]); g_pin_free[i] = 1; }"
+      "  g_vms = 0;"
+      "  printf(\"name=%s\\tr1=%s\\tr2_s3=%s\\tr2=%s\\tdt=%lld\\tabort_mask=%d\\taborted=%d\\tcomm_null=%d\\tpois_a=%d\\tpois_b=%d\\tsync_r1=%d\\tsync_unb=%d\\tag_calls=%d\\tstage_done=%d\\tag_done=%d\\tdetached=%d\\tsame_h=%d\\tsame_d=%d\\tovlp=%d\\tstale_w=%d\\tudev=%d\\tuhost=%d\\thbuf_end=%d\\tdbuf_end=%d\\n\","
+      "         nm, r1, r2s, r2, (long long)dt, am1, abt, cnull, pa, pb, sr1, su, agc, sdone, adone, det, sh, sd_eq, g_ovlp, g_stale, g_udev, g_uhost, hend, dend);"
+      "}"
+      "int main(void) {"
+      "  char nm[64]; int fe, fk, sd, sm, wq, am, sf, inl, kp, cg, two, dir;"
+      "  while (scanf(\"%63s %d %d %d %d %d %d %d %d %d %d %d %d\", nm, &fe, &fk, &sd, &sm, &wq, &am, &sf, &inl, &kp, &cg, &two, &dir) == 13)"
+      "    fx_run_one(nm, fe, fk, sd, sm, wq, am, sf, inl, kp, cg, two, dir);"
+      "  printf(\"W9D_FX_LIFETIME_OK\\n\"); return 0;"
+      "}")
+    "\n"))
+
+;; Declarative Alien scenario table: (name fault-exch fault-kind stage-dur stage-mode query abort sync-fault inline kpath cgraph two-ctx direct).
+;; fault-kind: 0=WAIT 1=AG_ERR 2=AG_PARTIAL 3=STAGE_D2D 4=KPATH_STAGE 5=READBACK; stage-mode: 0=RUNS 1=STUCK 2=DEAD.
+;; abort: 0=ABSENT 1=OK 2=STALLED; sync-fault: 1=FAULT 2=CAPTURING 3=IMPLICIT.
+(def- fx-scenarios () -> (list (list any))
+  (list
+    (list "agfail_preflight" 1 1 40 0 1 1 0 0 0 0 0 0)
+    (list "agpartial_preflight" 1 2 40 0 1 1 0 0 0 0 0 0)
+    (list "commitfail_cgraph" 3 1 40 0 1 1 0 0 0 1 0 0)
+    (list "stage_d2d_fail_inline" 1 3 40 0 1 1 0 1 0 0 0 0)
+    (list "stage_stalled_copy" 1 3 40 2 1 1 0 1 0 0 0 0)
+    (list "ag_stalled_copy" 1 1 40 2 1 1 0 0 0 0 0 0)
+    (list "kpath_stage_fail" 1 4 1 0 1 1 0 0 1 0 0 0)
+    (list "ag_no_query_syncfault" 1 1 40 0 0 1 1 0 0 0 0 0)
+    (list "ag_no_query_runs_nosync" 1 1 40 0 0 1 0 0 0 0 0 0)
+    (list "ag_no_query_stalled_nosync" 1 1 40 2 0 1 0 0 0 0 0 0)
+    (list "agpartial_no_query_no_abort" 1 2 40 0 0 0 0 0 0 0 0 0)
+    (list "agpartial_absent_abort_query" 1 2 40 0 1 0 0 0 0 0 0 0)
+    (list "agpartial_stalled_abort_query" 1 2 40 0 1 2 0 0 0 0 0 0)
+    (list "h1_two_ctx_ffi_stalled_ag" 1 1 40 2 1 1 0 0 0 0 1 0)
+    (list "h1_two_ctx_ffi_no_query" 1 1 40 2 0 1 0 0 0 0 1 0)
+    (list "direct_fx_stalled_poison" 1 1 40 2 1 1 0 0 0 0 0 1)
+    (list "direct_fx_no_query_poison" 1 1 40 2 0 1 0 0 0 0 0 1)
+    (list "wait_sync_capture" 1 0 40 0 0 1 2 0 0 0 1 0)
+    (list "wait_sync_implicit" 1 0 40 0 0 1 3 0 0 0 1 0)
+    (list "wait_sync_fault" 1 0 40 0 0 1 1 0 0 0 1 0)
+    (list "wait_stalled" 1 0 40 2 1 1 0 0 0 0 1 0)
+    (list "readback_stalled" 1 5 40 2 1 1 0 0 0 0 1 0)))
+
+;; Joins one Alien scenario spec row into a space-delimited stdin line.
+(def- fx-join-row ((xs (list any)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ")
+    (fx-join-row (cdr xs) (cons (str (car xs)) acc))))
+
+;; Serializes the Alien scenario table into newline-delimited stdin rows for the C driver adapter.
+(def- fx-encode-scenarios ((rows (list (list any))) (acc (list str))) -> str
+  (if (null rows) (string-join (reverse acc) "\n")
+    (fx-encode-scenarios (cdr rows) (cons (fx-join-row (car rows) nil) acc))))
+
+;; Parses tab-separated key=value fields into a map.
+(def- fx-parse-kv-loop ((parts (list str)) (acc (map str str))) -> (map str str)
+  (if (null parts) acc
+    (let* ((part (car parts))
+           (eqi (s/index-of part "=")))
+      (fx-parse-kv-loop (cdr parts)
+                        (if (fx< eqi 0) acc
+                          (put acc (sub part 0 eqi) (sub part (fx+ eqi 1) (len part))))))))
+
+;; Indexes telemetry lines emitted by the C driver adapter by scenario name.
+(def- fx-index-rows ((lines (list str)) (acc (map str (map str str)))) -> (map str (map str str))
+  (if (null lines) acc
+    (let ((ln (car lines)))
+      (fx-index-rows (cdr lines)
+                     (if (s/starts-with ln "name=")
+                       (let ((kv (fx-parse-kv-loop (s/split-str ln "\t") (map))))
+                         (put acc (get-or kv "name" "") kv))
+                       acc)))))
+
+;; Derives expected staging-lifetime policy invariants in Pure Alien from a scenario spec row.
+(def- fx-policy-eval ((row (list any))) -> (map str any)
+  (let* ((fk (int (at row 2)))
+         (sdur (int (at row 3)))
+         (smode (int (at row 4)))
+         (wq (int (at row 5)))
+         (amode (int (at row 6)))
+         (cg (int (at row 10)))
+         (two (int (at row 11)))
+         (is-stage (or (fx= fk 3) (fx= fk 4)))
+         (base-code (if is-stage "ERR_CUDA" "ERR_DIST_NCCL"))
+         (base-msg (cond
+                     ((fx= fk 0) (if (fx= wq 0) "cuStreamSynchronize failed" "timed out"))
+                     ((fx= fk 5) "schedule exchange post-op launch failed")
+                     (is-stage "schedule exchange staging copy failed")
+                     (t "NCCL schedule exchange all-gather failed")))
+         (stuck-unhealed (or (fx= smode 2) (and (fx= fk 2) (not (fx= amode 1)))))
+         (poisons (or (fx= wq 0) stuck-unhealed))
+         (min-dt (cond ((fx= wq 0) 0) (stuck-unhealed 10000) ((fx= fk 4) 0) ((fx= fk 2) (fx+ sdur 2)) (t sdur)))
+         (max-dt (cond ((fx= wq 0) 0) (stuck-unhealed 11000) ((fx= fk 4) 5) (t (fx+ sdur 20))))
+         (want-ag
+           (cond
+             (is-stage 0)
+             ((fx= cg 1) 3)
+             (t 1)))
+         (r2-tok (if (and poisons (fx= two 0)) "ERR_SESSION_POISONED" "OK")))
+    (map "r1-code" (if poisons "ERR_SESSION_POISONED" base-code)
+         "r1-msg" base-msg
+         "r2-tok" r2-tok
+         "pois-a" (if poisons 1 0)
+         "abort-mask" (if (fx= amode 0) 0 1)
+         "min-dt" min-dt
+         "max-dt" max-dt
+         "ag-calls" want-ag
+         "stage-done" (if (or (fx= wq 0) (fx= smode 2)) 0 1)
+         "ag-done" (if (and (fx= fk 2) (not poisons)) 1 0)
+         "detached" (if poisons 1 0)
+         "two-ctx" two)))
+
+;; Reads an integer telemetry field from a parsed key=value row.
+(def- fx-kv-int ((kv (map str str)) (k str)) -> i64
+  (int (get-or kv k "-999999")))
+
+;; Asserts every Alien policy invariant against one scenario's observed telemetry map.
+(def- fx-verify-row! ((row (list any)) (kv (map str str))) -> bool
+  (let* ((nm (str (at row 0)))
+         (exp (fx-policy-eval row))
+         (r1 (get-or kv "r1" ""))
+         (r2s (get-or kv "r2_s3" ""))
+         (r2 (get-or kv "r2" ""))
+         (dt (fx-kv-int kv "dt"))
+         (r1-code (str (get-or exp "r1-code" "")))
+         (r1-msg (str (get-or exp "r1-msg" "")))
+         (r2-tok (str (get-or exp "r2-tok" ""))))
+    (chk! (cat nm ": r1 code missing " r1-code " in [" r1 "]") (s/contains r1 r1-code))
+    (chk! (cat nm ": r1 msg missing " r1-msg " in [" r1 "]") (s/contains r1 r1-msg))
+    (chk! (cat nm ": r2_s3 expected " r2-tok " got [" r2s "]") (s/contains r2s r2-tok))
+    (chk! (cat nm ": r2 expected " r2-tok " got [" r2 "]") (s/contains r2 r2-tok))
+    (chk! (cat nm ": abort_mask mismatch got=" (str (fx-kv-int kv "abort_mask")))
+          (fx= (fx-kv-int kv "abort_mask") (int (get-or exp "abort-mask" 0))))
+    (chk! (cat nm ": pg0 must be aborted with comm==NULL")
+          (and (fx= (fx-kv-int kv "aborted") 1) (fx= (fx-kv-int kv "comm_null") 1)))
+    (chk! (cat nm ": pois_a mismatch got=" (str (fx-kv-int kv "pois_a")))
+          (fx= (fx-kv-int kv "pois_a") (int (get-or exp "pois-a" 0))))
+    (chk! (cat nm ": healthy ctx B must not be poisoned") (fx= (fx-kv-int kv "pois_b") 0))
+    (chk! (cat nm ": unexpected cuStreamSynchronize count on wait or abort sync_r1="
+               (str (fx-kv-int kv "sync_r1")) " unb=" (str (fx-kv-int kv "sync_unb")))
+          (and (fx= (fx-kv-int kv "sync_r1") (if (equal nm "wait_sync_fault") 1 0)) (fx= (fx-kv-int kv "sync_unb") 0)))
+    (chk! (cat nm ": ag_calls mismatch got=" (str (fx-kv-int kv "ag_calls")))
+          (fx= (fx-kv-int kv "ag_calls") (int (get-or exp "ag-calls" 0))))
+    (chk! (cat nm ": dt out of range got=" (str dt) " want=["
+               (str (int (get-or exp "min-dt" 0))) "," (str (int (get-or exp "max-dt" 0))) "]")
+          (and (fx>= dt (int (get-or exp "min-dt" 0))) (fx<= dt (int (get-or exp "max-dt" 0)))))
+    (chk! (cat nm ": stage_done mismatch got=" (str (fx-kv-int kv "stage_done")))
+          (fx= (fx-kv-int kv "stage_done") (int (get-or exp "stage-done" 0))))
+    (chk! (cat nm ": ag_done mismatch got=" (str (fx-kv-int kv "ag_done")))
+          (fx= (fx-kv-int kv "ag_done") (int (get-or exp "ag-done" 0))))
+    (chk! (cat nm ": H1 g_fx detach mismatch got=" (str (fx-kv-int kv "detached")))
+          (fx= (fx-kv-int kv "detached") (int (get-or exp "detached" 0))))
+    (chk! (cat nm ": H1 cross-context buffer reuse same_h=" (str (fx-kv-int kv "same_h"))
+               " same_d=" (str (fx-kv-int kv "same_d")))
+          (or (fx= (int (get-or exp "two-ctx" 0)) 0)
+              (and (fx= (fx-kv-int kv "same_h") 0) (fx= (fx-kv-int kv "same_d") 0))))
+    (chk! (cat nm ": staging safety violation ovlp=" (str (fx-kv-int kv "ovlp"))
+               " stale_w=" (str (fx-kv-int kv "stale_w"))
+               " udev=" (str (fx-kv-int kv "udev")) " uhost=" (str (fx-kv-int kv "uhost")))
+          (and (fx= (fx-kv-int kv "ovlp") 0) (fx= (fx-kv-int kv "stale_w") 0)
+               (fx= (fx-kv-int kv "udev") 0) (fx= (fx-kv-int kv "uhost") 0)
+               (fx= (fx-kv-int kv "hbuf_end") 1) (fx= (fx-kv-int kv "dbuf_end") 1)))
+    t))
+
+;; Verifies every Alien scenario row against the parsed telemetry lines keyed by scenario name.
+(def- fx-verify-all! ((rows (list (list any))) (by-name (map str (map str str)))) -> bool
+  (if (null rows) t
+    (let* ((r (car rows))
+           (nm (str (at r 0)))
+           (kv (get-or by-name nm (map))))
+      (chk! (cat "missing telemetry row for scenario " nm) (equal (get-or kv "name" "") nm))
+      (fx-verify-row! r kv)
+      (fx-verify-all! (cdr rows) by-name))))
+
+;; Compiles ext/ml/rt_metal_ops.m separately on macOS with ARC and no-gen-MSL; returns nil elsewhere.
+(def- fx-darwin-metal-obj! ((cc str) (tmp str) (is-mac bool) (defs (list str))) -> (list str) (!fs !fs-ro !exec)
+  (if (not is-mac) nil
+    (let* ((mtl-o (sh/path-join tmp "w9d_rt_metal_ops.o"))
+           (rm (sh/exec-cmd (append (list cc "-O1" "-ffp-contract=off" "-fno-fast-math"
+                                          "-Wall" "-Wextra" "-Werror" "-fobjc-arc" "-fPIC"
+                                          "-DALIEN_ML_NO_GEN_MSL=1" "-I." "-Iext/ml")
+                                    defs (list "-c" "ext/ml/rt_metal_ops.m" "-o" mtl-o)) "")))
+      (chk! (cat "Darwin rt_metal_ops.m compile failed: " (at rm 2)) (fx= (at rm 0) 0))
+      (list mtl-o))))
+
+;; Always build the two FFI leaf objects from the same sources as the driver.
+(def- fx-rt-lib-objs! ((tmp str)) -> (list str) (!fs !fs-ro !exec)
+  (let* ((ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                               "--repo" "." "--alien" al "--out-dir" tmp) "")))
+    (chk! (cat "build_rt_lib_leaves.aln failed: " (at r 2)) (fx= (at r 0) 0))
+    (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o"))))
+
+;; Compiles the minimal C FFI driver adapter and runs all table-driven Alien staging-lifetime scenarios.
+(def- run-fx-staging-lifetime-probes! ((tmp str) (is-mac bool)) -> bool (!io !fs !fs-ro !exec)
+  (let ((cc (or (sh/which "clang") (sh/which "gcc") (sh/which "cc"))))
+    (if (not (stringp cc))
+      (progn (print "[SKIP] rt_fx_exchange staging lifetime probe: no C11 compiler found") t)
+      (let* ((csrc (sh/path-join tmp "w9d_fx_lifetime_probe.c"))
+             (bin (sh/path-join tmp "w9d_fx_lifetime_probe"))
+             (_w (write-file csrc (cat (fx-c-callbacks-src) "\n" (fx-c-runner-src) "\n")))
+             (defs (rb/cpu-leaf-defs))
+             (objs (append (fx-rt-lib-objs! tmp) (rb/cpu-leaf-objs ".")))
+             (mtl-objs (fx-darwin-metal-obj! (str cc) tmp is-mac defs))
+             (ub (if (s/contains (str cc) "clang")
+                   (list "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                   nil))
+             (link (if is-mac
+                     (list "-framework" "Metal" "-framework" "Foundation")
+                     (list "-Wl,--gc-sections")))
+             (cmd (append (list (str cc) "-std=c11" "-O0" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                                "-ffunction-sections" "-fdata-sections" "-I." "-Iext/ml")
+                          ub defs (list csrc) objs mtl-objs (list "-o" bin) link (list "-pthread" "-ldl" "-lm")))
+             (cr (sh/exec-cmd cmd ""))
+             (_c (chk! (cat "rt_fx_exchange lifetime probe compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
+             (rows (fx-scenarios))
+             (rr (sh/exec-cmd (list bin) (cat (fx-encode-scenarios rows nil) "\n")))
+             (_ok (chk! (cat "rt_fx_exchange lifetime probe failed: " (at rr 1) (at rr 2))
+                        (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9D_FX_LIFETIME_OK"))))
+             (by-name (fx-index-rows (s/split-lines (at rr 1)) (map))))
+        (fx-verify-all! rows by-name)
+        (print (cat "[OK] Production rt_fx_exchange table-driven Alien staging-lifetime probe passed ("
+                    (str (len rows)) "/" (str (len rows))
+                    " scenarios: two-context FFI, failed waits, missing queries and stalled aborts, 0 stale writes, 0 unsafe frees)"))
+        t))))
+
 ;; Entrypoint for Wave 9D freestanding Typed Alien-S dist+LLM leaf certification suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "m18_w9d_fs"))
@@ -710,6 +1139,7 @@
                    (audit-symbols-and-rt! x64 a64 mac is-mac)
                    (run-direct-cabi! tmp host-o)
                    (run-sanitizers-and-neg! tmp host-o)
+                   (run-fx-staging-lifetime-probes! tmp is-mac)
                    t))))
          (_rm (sh/rm-rf tmp)))
     (if (eq (at tr 0) 'ok)

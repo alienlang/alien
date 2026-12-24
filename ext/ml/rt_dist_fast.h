@@ -272,6 +272,7 @@ static uint64_t rt_os_host(RtState *st);
 static uint32_t rt_os_req_two(RtState *st, const RtDistGroup *pg);
 static bool rt_os_after_exchange(RtState *st, RtDistGroup *pg, int op_code, char *errcode, char *errbuf, size_t errsz);
 static void rt_os_pg_info(RtState *st, const RtDistGroup *pg, char *buf, size_t sz);
+static void rt_nccl_abort_drain_ex(RtState *, RtDistGroup *, bool);
 
 static int64_t rt_fx_now_ns(void) {
     struct timespec ts;
@@ -450,16 +451,14 @@ static void rt_fx_shutdown(RtState *st) {
     if (!st || !st->is_cuda || !st->cu.loaded) return;
     bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
     bool can_cu = !st->poisoned && !cap_blocked;
-    if (g_fx.dbuf && st->cu.cuMemFree_v2 && can_cu) (void)st->cu.cuMemFree_v2(g_fx.dbuf);
-    for (int i = 0; i < g_fx.n_retired; ++i) {
-        if (g_fx.retired[i] && st->cu.cuMemFree_v2 && can_cu) (void)st->cu.cuMemFree_v2(g_fx.retired[i]);
-        g_fx.retired[i] = 0;
+    if (can_cu && st->cu.cuMemFree_v2) {
+        if (g_fx.dbuf) (void)st->cu.cuMemFree_v2(g_fx.dbuf);
+        for (int i = 0; i < g_fx.n_retired; ++i) (void)st->cu.cuMemFree_v2(g_fx.retired[i]);
+        if (g_fx.preconn) (void)st->cu.cuMemFree_v2(g_fx.preconn);
+        if (g_fx.adbuf) (void)st->cu.cuMemFree_v2(g_fx.adbuf);
     }
     g_fx.n_retired = 0;
-    if (g_fx.preconn && st->cu.cuMemFree_v2 && can_cu) (void)st->cu.cuMemFree_v2(g_fx.preconn);
-    g_fx.preconn = 0;
-    if (g_fx.adbuf && st->cu.cuMemFree_v2 && can_cu) (void)st->cu.cuMemFree_v2(g_fx.adbuf);
-    g_fx.adbuf = 0;
+    g_fx.preconn = g_fx.adbuf = 0;
     if (g_fx.vd_host) {
         if (g_fx.cuMemFreeHost && can_cu) (void)g_fx.cuMemFreeHost(g_fx.vd_host);
         else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(g_fx.vd_host);
@@ -509,9 +508,13 @@ static void rt_fx_trust_note(RtDistGroup *pg, const DistPreflight *p) {
     pg->fx_trust_n++;
 }
 
-static void rt_fx_fail(RtDistGroup *pg, bool abort_group, char *errcode, const char *code) {
-    if (abort_group) rt_dist_abort_group(pg);
-    strcpy(errcode, code);
+/* Other FFI sessions share these buffers. Never reuse or free a live DMA target. */
+static void rt_fx_quarantine(void) {
+    (void)rt_cublas_defer_stuck_handle(g_fx.hbuf);
+    (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)g_fx.dbuf);
+    g_fx.hbuf = NULL;
+    g_fx.hbuf_mapped = false;
+    g_fx.hbuf_dev = g_fx.dbuf = g_fx.dbuf_bytes = 0;
 }
 
 /* Enqueues the post-op consuming gathered blocks (inline reduce/pick kernel, header write-back, or driver-copy fallback). */
@@ -596,9 +599,8 @@ static bool rt_fx_exchange(RtState *st, RtDistGroup *pg, const DistPreflight *lo
         return false;
     }
     if (inl && (inl->nbytes > cap || (inl->kind != RT_FX_KIND_ALLTOALL && !g_fx.mod))) {
-        rt_fx_fail(pg, true, errcode, "ERR_INTERNAL");
-        snprintf(errbuf, errsz, "inline payload does not fit the agreed exchange block");
-        return false;
+        rt_dist_abort_group(pg);
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INTERNAL", "inline payload does not fit the agreed exchange block");
     }
     /* Payload this rank stages into its own block: none off-root for a broadcast. */
     size_t stage_nb = inl ? inl->nbytes : 0;
@@ -615,9 +617,8 @@ static bool rt_fx_exchange(RtState *st, RtDistGroup *pg, const DistPreflight *lo
                           (int64_t)rt_os_host(st), rt_os_req_two(st, pg) };
     if (dllm_as_fx_build_hdr((uint8_t *)hs, (int64_t)sizeof(*hs), (const uint8_t *)local, (int64_t)sizeof(*local),
                              (const uint8_t *)&hcfg, (int64_t)sizeof(hcfg)) != 0) {
-        rt_fx_fail(pg, true, errcode, "ERR_INTERNAL");
-        snprintf(errbuf, errsz, "schedule exchange header build failed");
-        return false;
+        rt_dist_abort_group(pg);
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INTERNAL", "schedule exchange header build failed");
     }
 
     /* Kernel path (3 stream ops: stage, all-gather, post with header write-back into mapped memory)
@@ -639,29 +640,16 @@ static bool rt_fx_exchange(RtState *st, RtDistGroup *pg, const DistPreflight *lo
         if (ok) st->cuda_launches++;
     } else {
         ok = st->cu.cuMemcpyHtoDAsync_v2(dsend, hs, RT_FX_HDR, stream) == CUDA_SUCCESS;
-        if (ok && stage_nb > 0) {
+        if (ok && stage_nb)
             ok = st->cu.cuMemcpyDtoDAsync_v2(dsend + RT_FX_HDR, inl->src, stage_nb, stream) == CUDA_SUCCESS;
-        }
     }
-    if (!ok) {
-        rt_fx_fail(pg, true, errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "schedule exchange staging copy failed");
-        return false;
-    }
-    rt_nccl_mark_launch(st); /* M5: the group timeout starts when the stream reaches the all-gather */
-    if (g_nccl.ncclAllGather((const void *)(uintptr_t)dsend, (void *)(uintptr_t)drecv, stride, ncclUint8,
-                             pg->nccl_comm, stream) != ncclSuccess) {
-        rt_fx_fail(pg, true, errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "NCCL schedule exchange all-gather failed");
-        return false;
-    }
-    /* From here on peers may complete: failures abort this rank's communicator (they then fail at
-     * their bounded wait or next collective) exactly like C1's post-preflight failures. */
-    if (kpath) {
-        ok = rt_fx_post_op(st, inl, drecv, stride, W, pg->rank, g_fx.hbuf_dev + RT_FX_HDR, stream);
-    } else if (inl && !rt_fx_post_op(st, inl, drecv, stride, W, pg->rank, 0, stream)) {
-        ok = false;
-    }
+    bool staged = ok;
+    if (staged) rt_nccl_mark_launch(st); /* M5: timeout starts at AllGather. */
+    bool gathered = staged && g_nccl.ncclAllGather((const void *)(uintptr_t)dsend, (void *)(uintptr_t)drecv,
+                                                    stride, ncclUint8, pg->nccl_comm, stream) == ncclSuccess;
+    /* Peers may complete: abort on any local failure, as in C1's post-preflight path. */
+    ok = gathered && ((!kpath && !inl) || rt_fx_post_op(st, inl, drecv, stride, W, pg->rank,
+                                                         kpath ? g_fx.hbuf_dev + RT_FX_HDR : 0, stream));
     if (ok && !kpath) {
         if (g_fx.cuMemcpy2DAsync) {
             RtFxMemcpy2D c;
@@ -683,11 +671,17 @@ static bool rt_fx_exchange(RtState *st, RtDistGroup *pg, const DistPreflight *lo
         }
     }
     if (!ok) {
-        rt_nccl_abort_comm(pg);
-        if (!st->poisoned && rt_cuda_sync(st) != CUDA_SUCCESS) st->poisoned = true;
-        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA", "schedule exchange post-op launch failed");
+        rt_nccl_abort_drain_ex(st, pg, true);
+        const char *code = staged && !gathered ? "ERR_DIST_NCCL" : "ERR_CUDA";
+        rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : code,
+                     !staged ? "schedule exchange staging copy failed" : !gathered ? "NCCL schedule exchange all-gather failed"
+                                                                                  : "schedule exchange post-op launch failed");
     }
-    if (!rt_nccl_wait(st, pg, "NCCL schedule exchange", errcode, errbuf, errsz)) return false;
+    if (!ok || !rt_nccl_wait(st, pg, "NCCL schedule exchange", errcode, errbuf, errsz)) {
+        if (pg->nccl_comm) rt_nccl_abort_drain_ex(st, pg, true);
+        if (st->poisoned) rt_fx_quarantine();
+        return false;
+    }
     if (inl) g_fx.n_inline++;
     else g_fx.n_hdr++;
 

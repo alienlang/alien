@@ -524,22 +524,19 @@ static int64_t g_rt_teardown_deadline_ms = 0; /* >0: single absolute deadline (d
 /* Aborts pg after an NCCL call failed part-way (a failing ncclGroupEnd may already have
  * launched some kernels), then drains the session stream, bounded, so callers never return
  * buffers those kernels still touch to the device pool. A stream that does not drain poisons. */
-static void rt_nccl_abort_drain(RtState *st, RtDistGroup *pg) {
+static void rt_nccl_abort_drain_ex(RtState *st, RtDistGroup *pg, bool bounded) {
     rt_nccl_abort_comm(pg);
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing || st->poisoned) return;
     rt_nccl_p2p_resolve(st);
-    if (g_rt_teardown_deadline_ms > 0) {
-        int64_t rem = g_rt_teardown_deadline_ms - dist_now_ms();
-        if (!g_nccl_p2p.cuStreamQuery || rem <= 0 ||
-            rt_p2p_poll_cu(st->cu.stream, NULL, rem, 1, NULL, NULL) != 0)
-            st->poisoned = true;
-        return;
-    }
-    if (!g_nccl_p2p.cuStreamQuery) {
-        (void)rt_cuda_sync(st); /* Aborted NCCL kernels exit; a failed sync poisons. */
-        return;
-    }
-    if (rt_p2p_poll_cu(st->cu.stream, NULL, 10000, 1, NULL, NULL) != 0) st->poisoned = true;
+    int64_t dl = g_rt_teardown_deadline_ms, rem = dl > 0 ? dl - dist_now_ms() : 10000;
+    if (g_nccl_p2p.cuStreamQuery)
+        st->poisoned = rem <= 0 || rt_p2p_poll_cu(st->cu.stream, NULL, rem, 1, NULL, NULL) != 0;
+    else if (bounded || dl > 0) st->poisoned = true;
+    else (void)rt_cuda_sync(st);
+}
+
+static void rt_nccl_abort_drain(RtState *st, RtDistGroup *pg) {
+    rt_nccl_abort_drain_ex(st, pg, false);
 }
 
 /* Parses ALIEN_ML_NCCL_TIMEOUT_MS (0 = unbounded); malformed or out-of-range values keep dflt. */
