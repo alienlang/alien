@@ -884,15 +884,45 @@
        "(142 5 -16 7) (142 5 -24 7) (142 5 -32 7) (142 5 -40 7) (142 5 -48 7) (142 5 -56 7) (7 \".Lrj\")\n"
        "(0 \".Lrj\")\n" (s/join-nonempty (o1-rejoin-reads 0 43 -64 nil) "\n") "\n(1 4 5)\n(21)\n"))
 
+;; Emit `n` sequential stack ops `fmt-pre + off + fmt-suf` starting at `base` stepping by `-8`.
+(def- o1-p2-seq ((i i64) (n i64) (base i64) (pre str) (suf str) acc) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (o1-p2-seq (fx+ i 1) n base pre suf (cons (cat pre (str (fx- base (fx* 8 i))) suf) acc))))
+
+;; Synthetic cold-stub MIR with `n` phase-1 reloads, `n` matching scrubs, and `n` disjoint phase-2 reloads (Sweep #35).
+(def- o1-p2-disjoint-mir ((n i64)) -> str
+  (cat "(0 \"f\")\n(18 5)\n(1 5 4)\n(9 \"rt_alloc\")\n"
+       (s/join-nonempty (o1-p2-seq 0 n -16 "(2 0 5 " ")" nil) "\n") "\n"
+       (s/join-nonempty (o1-p2-seq 0 n -16 "(142 5 " " 7)" nil) "\n") "\n"
+       (s/join-nonempty (o1-p2-seq 0 n (fx- -16 (fx* 8 n)) "(2 1 5 " ")" nil) "\n")
+       "\n(7 \".Lrj\")\n(0 \".Lrj\")\n(21)\n"))
+
+;; Synthetic cold-stub MIR with `n` 1-slot stubs sharing `.Lrj` carrying `n` distinct stack reads (Astra/Opus M1 `-Os`).
+(def- o1-rejoin-distinct-mir ((n i64)) -> str
+  (cat "(0 \"f\")\n" (s/join-nonempty (o1-rejoin-arms 0 n nil) "\n") "\n(0 \".Lrj\")\n"
+       (s/join-nonempty (o1-p2-seq 0 n -24 "(2 1 5 " ")" nil) "\n") "\n(1 4 5)\n(21)\n"))
+
+;; Single-scrub cold-stub MIR (`-32` dropped) followed by a phase-2 reload at exact offset string `off-s` (`+/-7` vs `+/-8`).
+(def- o1-p2-ovlp-mir ((off-s str)) -> str
+  (cat "(0 \"f\")\n(18 5)\n(1 5 4)\n(9 \"rt_alloc\")\n(2 0 5 -32)\n(142 5 -32 7)\n(2 1 5 " off-s ")\n(7 \".Lrj\")\n(0 \".Lrj\")\n(21)\n"))
+
+;; Single-scrub cold-stub MIR (`-32` dropped) jumping to `.Lrj` carrying a rejoin read at `off-s` (BigInt rejoin safety).
+(def- o1-rj-ovlp-mir ((off-s str)) -> str
+  (cat "(0 \"f\")\n(18 5)\n(1 5 4)\n(9 \"rt_alloc\")\n(2 0 5 -32)\n(142 5 -32 7)\n(7 \".Lrj\")\n(0 \".Lrj\")\n(2 1 5 " off-s ")\n(21)\n"))
+
 ;; Run Section 8: verify unmarked-cycle rejection for `o1-big-p`, 49-param `-Os` dead-CSP-scrub preservation (258 > 256),
-;; and sub-quadratic `-O1` compile scaling bounds (4x size growth must stay at most `6.8x` for `500 -> 2000`
-;; `--compiler-host` lifted-lambda `has` sites, at most `5.5x` for `1000 -> 4000` shared-rejoin
-;; `drop-dead-csp-scrubs-host` arms, and at most `6.5x` for `1000 -> 4000` acyclic `has` / `680 -> 2720` `car` sites).
+;; exact `+/-7` overlap vs `+/-8` non-overlap phase-2 reload boundaries, and sub-quadratic `-O1` compile scaling bounds.
 (def- run-o1-scaling ((st (pair i64 (pair i64 i64))) (td str)) -> (pair i64 (pair i64 i64)) (!io !fs-ro !fs !exec !try)
   (let* ((mc (cat td "/m2_cyc.air")) (ma (cat td "/m2_acyc.air"))
          (mp (cat td "/p49_mir.aln")) (sp (cat td "/p49.aln")) (bp (cat td "/p49_os"))
+         (ov-m7 (cat td "/ov_m7.aln")) (ov-p7 (cat td "/ov_p7.aln"))
+         (ov-m8 (cat td "/ov_m8.aln")) (ov-p8 (cat td "/ov_p8.aln")) (ov-big (cat td "/ov_big.aln")) (ov-rbig (cat td "/ov_rbig.aln"))
          (_wc (write-file mc (o1-m2-airh t))) (_wa (write-file ma (o1-m2-airh nil)))
          (_wm (write-file mp (o1-p49-mir))) (_ws (write-file sp (o1-p49-src)))
+         (_wo1 (write-file ov-m7 (o1-p2-ovlp-mir "-39"))) (_wo2 (write-file ov-p7 (o1-p2-ovlp-mir "-25")))
+         (_wo3 (write-file ov-m8 (o1-p2-ovlp-mir "-40"))) (_wo4 (write-file ov-p8 (o1-p2-ovlp-mir "-24")))
+         (_wo5 (write-file ov-big (o1-p2-ovlp-mir "-1152921504606846990")))
+         (_wo6 (write-file ov-rbig (o1-rj-ovlp-mir "-1152921504606846990")))
          (rc (sh/exec-cmd (list "build/alien-compiler-selftest" "--call" "xa-air-h2l-text" "--file-arg" mc "--raw") ""))
          (ra (sh/exec-cmd (list "build/alien-compiler-selftest" "--call" "xa-air-h2l-text" "--file-arg" ma "--raw") ""))
          (s0a (t2-chk st "o1-big-p structural acyclicity: unmarked 16-block cycle keeps inline has probe; acyclic delegates"
@@ -902,6 +932,23 @@
                 (cat "rc=" (str (at rc 0)) " ra=" (str (at ra 0)) " err=" (at rc 2) (at ra 2))))
          (rm-os (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs" "--aln-file-arg" mp) ""))
          (rm-h (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs-host" "--aln-file-arg" mp) ""))
+         (ro-m7 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs-host" "--aln-file-arg" ov-m7) ""))
+         (ro-p7 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs-host" "--aln-file-arg" ov-p7) ""))
+         (ro-m8 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs-host" "--aln-file-arg" ov-m8) ""))
+         (ro-p8 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs-host" "--aln-file-arg" ov-p8) ""))
+         (ro-big (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs-host" "--aln-file-arg" ov-big) ""))
+         (ro-rbh (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs-host" "--aln-file-arg" ov-rbig) ""))
+         (ro-rbo (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs" "--aln-file-arg" ov-rbig) ""))
+         (s0b (t2-chk s0a "drop-dead-csp-scrubs phase-2 & rejoin overlap boundary: +/-7 keeps scrub; +/-8 & BigInt drop scrub"
+                (and (fx= (at ro-m7 0) 0) (s/contains (at ro-m7 1) "(142 5 -32 7)")
+                     (fx= (at ro-p7 0) 0) (s/contains (at ro-p7 1) "(142 5 -32 7)")
+                     (fx= (at ro-m8 0) 0) (not (s/contains (at ro-m8 1) "(142 5 -32 7)"))
+                     (fx= (at ro-p8 0) 0) (not (s/contains (at ro-p8 1) "(142 5 -32 7)"))
+                     (fx= (at ro-big 0) 0) (not (s/contains (at ro-big 1) "(142 5 -32 7)"))
+                     (fx= (at ro-rbh 0) 0) (not (s/contains (at ro-rbh 1) "(142 5 -32 7)"))
+                     (fx= (at ro-rbo 0) 0) (not (s/contains (at ro-rbo 1) "(142 5 -32 7)")))
+                (cat "m7=" (str (at ro-m7 0)) " p7=" (str (at ro-p7 0)) " m8=" (str (at ro-m8 0)) " p8=" (str (at ro-p8 0))
+                     " big=" (str (at ro-big 0)) " rbh=" (str (at ro-rbh 0)) " rbo=" (str (at ro-rbo 0)))))
          (cp49 (sh/exec-cmd (list "./build/alien" "-Os" "-g" "--no-macro-cache" "--lib-dir" "lib" "--file" sp "--out-elf" bp) ""))
          (rp49 (if (fx= (at cp49 0) 0) (sh/exec-cmd (list bp) "") (vec 1 "" "")))
          (objd (find-tool "objdump"))
@@ -909,7 +956,7 @@
                  (sh/exec-cmd (list objd "-d" "--disassemble=f" bp) "") (vec 0 "" "")))
          (cold-s (let ((p (string-find (at od49 1) "<rt_alloc>" 0)))
                    (if (fx< p 0) "" (sub (at od49 1) p (len (at od49 1))))))
-         (s0 (t2-chk s0a "49-param -Os dead-CSP-scrub preservation: unbounded -Os drops 6 scrubs (258 > 256 checks); 'o1-host caps"
+         (s0 (t2-chk s0b "49-param -Os dead-CSP-scrub preservation: unbounded -Os drops 6 scrubs (258 > 256 checks); 'o1-host caps"
                (and (fx= (at rm-os 0) 0) (fx= (at rm-h 0) 0)
                     (not (s/contains (at rm-os 1) "(142 5 -16 7)")) (s/contains (at rm-h 1) "(142 5 -16 7)")
                     (fx= (at cp49 0) 0) (fx= (at rp49 0) 0) (equal (s/trim (at rp49 1)) "5")
@@ -922,16 +969,28 @@
       (t
        (let* ((l1 (cat td "/lam500.aln")) (l4 (cat td "/lam2000.aln"))
               (r1 (cat td "/rj1000.aln")) (r4 (cat td "/rj4000.aln"))
+              (rd1 (cat td "/rjd200.aln")) (rd4 (cat td "/rjd800.aln"))
+              (p1 (cat td "/p2d400.aln")) (p4 (cat td "/p2d1600.aln"))
               (a1 (cat td "/acyc1000.aln")) (a4 (cat td "/acyc4000.aln"))
               (c1 (cat td "/car680.aln")) (c4 (cat td "/car2720.aln"))
               (_w1 (write-file l1 (o1-has-fixture 500 t))) (_w2 (write-file l4 (o1-has-fixture 2000 t)))
               (_w3 (write-file r1 (o1-rejoin-fixture 1000))) (_w4 (write-file r4 (o1-rejoin-fixture 4000)))
+              (_wrd1 (write-file rd1 (o1-rejoin-distinct-mir 200))) (_wrd4 (write-file rd4 (o1-rejoin-distinct-mir 800)))
+              (_wp1 (write-file p1 (o1-p2-disjoint-mir 400))) (_wp4 (write-file p4 (o1-p2-disjoint-mir 1600)))
               (_w5 (write-file a1 (o1-has-fixture 1000 nil))) (_w6 (write-file a4 (o1-has-fixture 4000 nil)))
               (_w7 (write-file c1 (o1-car-fixture 680))) (_w8 (write-file c4 (o1-car-fixture 2720)))
               (il1 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" l1 "--out-elf" (cat td "/lam500") "--" "--compiler-host")))
               (il4 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" l4 "--out-elf" (cat td "/lam2000") "--" "--compiler-host")))
               (ir1 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs-host" "--aln-file-arg" r1)))
               (ir4 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs-host" "--aln-file-arg" r4)))
+              (iro1 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs" "--aln-file-arg" r1)))
+              (iro4 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs" "--aln-file-arg" r4)))
+              (ird1 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs" "--aln-file-arg" rd1)))
+              (ird4 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs" "--aln-file-arg" rd4)))
+              (ip1 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs-host" "--aln-file-arg" p1)))
+              (ip4 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs-host" "--aln-file-arg" p4)))
+              (io1 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs" "--aln-file-arg" p1)))
+              (io4 (perf-insns perf (list "./build/alien-compiler" "--call" "xa-be-x64-drop-dead-csp-scrubs" "--aln-file-arg" p4)))
               (ia1 (perf-insns perf (list "./build/alien" "-O1" "--no-macro-cache" "--file" a1 "--out-elf" (cat td "/acyc1000"))))
               (ia4 (perf-insns perf (list "./build/alien" "-O1" "--no-macro-cache" "--file" a4 "--out-elf" (cat td "/acyc4000"))))
               (ic1 (perf-insns perf (list "./build/alien" "-O1" "--no-macro-cache" "--file" c1 "--out-elf" (cat td "/car680"))))
@@ -939,10 +998,16 @@
               (s1 (t2-chk s0 (cat "-O1 --compiler-host large-lambda MIR diet scaling 500->2000 has sites (" (str il1) " -> " (str il4) " insns, <= 6.8x)")
                     (and (fx> il1 0) (fx> il4 0) (fx<= (fx* il4 10) (fx* il1 68)))
                     (cat "il1=" (str il1) " il4=" (str il4))))
-              (s2 (t2-chk s1 (cat "drop-dead-csp-scrubs shared-rejoin MIR scaling 1000->4000 arms (" (str ir1) " -> " (str ir4) " insns, <= 5.5x)")
-                    (and (fx> ir1 0) (fx> ir4 0) (fx<= (fx* ir4 10) (fx* ir1 55)))
-                    (cat "ir1=" (str ir1) " ir4=" (str ir4))))
-              (s3 (t2-chk s2 (cat "-O1 giant-acyclic has scaling 1000->4000 sites (" (str ia1) " -> " (str ia4) " insns, <= 6.5x)")
+              (s2 (t2-chk s1 (cat "drop-dead-csp-scrubs shared-rejoin MIR scaling (host 1000->4000 " (str ir1) "->" (str ir4) ", -Os same " (str iro1) "->" (str iro4) ", -Os distinct 200->800 " (str ird1) "->" (str ird4) ", <= 5.5x)")
+                    (and (fx> ir1 0) (fx> ir4 0) (fx<= (fx* ir4 10) (fx* ir1 55))
+                         (fx> iro1 0) (fx> iro4 0) (fx<= (fx* iro4 10) (fx* iro1 55))
+                         (fx> ird1 0) (fx> ird4 0) (fx<= (fx* ird4 10) (fx* ird1 55)))
+                    (cat "ir=" (str ir1) "->" (str ir4) " iro=" (str iro1) "->" (str iro4) " ird=" (str ird1) "->" (str ird4))))
+              (s2p (t2-chk s2 (cat "drop-dead-csp-scrubs phase-2 disjoint reload scaling 400->1600 (host " (str ip1) "->" (str ip4) ", -Os " (str io1) "->" (str io4) ", <= 5.5x)")
+                     (and (fx> ip1 0) (fx> ip4 0) (fx<= (fx* ip4 10) (fx* ip1 55))
+                          (fx> io1 0) (fx> io4 0) (fx<= (fx* io4 10) (fx* io1 55)))
+                     (cat "ip=" (str ip1) "->" (str ip4) " io=" (str io1) "->" (str io4))))
+              (s3 (t2-chk s2p (cat "-O1 giant-acyclic has scaling 1000->4000 sites (" (str ia1) " -> " (str ia4) " insns, <= 6.5x)")
                     (and (fx> ia1 0) (fx> ia4 0) (fx<= (fx* ia4 10) (fx* ia1 65)))
                     (cat "ia1=" (str ia1) " ia4=" (str ia4)))))
          (t2-chk s3 (cat "-O1 branched car scaling 680->2720 sites (" (str ic1) " -> " (str ic4) " insns, <= 6.5x)")
