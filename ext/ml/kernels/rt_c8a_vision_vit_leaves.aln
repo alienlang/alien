@@ -1,0 +1,109 @@
+;;; ext/ml/kernels/rt_c8a_vision_vit_leaves.aln -- Wave C8A freestanding zero-UND hidden Typed Alien-S
+;;; leaves for ext/ml/rt_cuda_vision_vit.h (12-verb VITF_* classifier + arity + op-config descriptor
+;;; table, and slot validation/packing).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat C-ABI struct layouts pinned with _Static_assert in ext/ml/rt_cuda_vision_vit.h.
+(def xa-c8a-vitf-layout-src ()
+  '(
+    ;; Generic 64-byte flat I/O block (8 x i64).
+    (struct-layout C8aVitfIo8
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64))
+
+    ;; Mirror of W4dVitSlot (48 bytes).
+    (struct-layout C8aVitfSlot
+      (present u64) (dtype u64) (numel u64) (ptr u64) (blen u64) (slot_id u64))))
+
+;; VITF_* verb classifier, op-config descriptor table, and slot/float helpers.
+(def xa-c8a-vitf-core-src ()
+  '(
+    ;; Compares slice s[off..off+n) against packed little-endian 8-byte ASCII word w (n <= 8).
+    (def- c8a_vf_eqw ((s (slice u8)) (off i64) (w i64) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (if (!= (at s (+ off i)) (bit-and (shr w (shl i 3)) 255)) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Compares slice s[5..len) against two packed 8-byte ASCII words (suffix length slen <= 16).
+    (def- c8a_vf_suf ((s (slice u8)) (slen i64) (w0 i64) (w1 i64)) -> i64
+      (if (!= (len s) (+ 5 slen)) (return 0))
+      (let ((n0 i64 (if (<= slen 8) slen 8)))
+        (if (= (call-leaf c8a_vf_eqw s 5 w0 n0) 0) (return 0))
+        (if (> slen 8)
+          (return (call-leaf c8a_vf_eqw s 13 w1 (- slen 8))))
+        (return 1)))
+
+    ;; Classifies VITF_* verb, checks ntoks == 3 + nargs, and populates op-config descriptor in out[0..64).
+    ;; Table for ops 0..10 (vi 1..11): ns, opt_mask, nints, nfloats, is_u64_p0.
+    ;; out: v0=vi, v1=nargs, v2=ns, v3=nints, v4=nfloats, v5=u64_p0, v6=opt_mask.
+    ;; Returns 0 (not VITF_), -1 (unknown VITF_), -2 (arity mismatch, out.v1=nargs), or 1 (matched).
+    (def c8a_vitf_match_verb ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 64) (return -1))
+      (let ((vn i64 (len verb)))
+        (if (or (< vn 5) (!= (load-u32 verb 0) 1179928918) (!= (at verb 4) 95)) ;; "VITF_"
+          (return 0))
+        (let ((vi i64 -1) (nargs i64 0) (ns i64 0) (ni i64 0) (nf i64 0) (u64p i64 0) (opt i64 0)
+              (c5 i64 (if (> vn 5) (at verb 5) 0)))
+          (if (= c5 80) ;; 'P': PREPARE, PATCHIFY, PAD_ROWS
+            (if (!= (call-leaf c8a_vf_suf verb 7 19512213866107472 0) 0) ;; PREPARE
+              (progn (set! vi 0) (set! nargs 0))
+              (if (!= (call-leaf c8a_vf_suf verb 8 6432909692461400400 0) 0) ;; PATCHIFY
+                (progn (set! vi 1) (set! nargs 7) (set! ns 2) (set! ni 5))
+                (if (!= (call-leaf c8a_vf_suf verb 8 6005355843326067024 0) 0) ;; PAD_ROWS
+                  (progn (set! vi 2) (set! nargs 5) (set! ns 2) (set! ni 3))))))
+          (if (= c5 66) ;; 'B': BICUBIC_POS, BIAS_ACT
+            (if (!= (call-leaf c8a_vf_suf verb 11 6864410806289910082 5459792) 0) ;; BICUBIC_POS
+              (progn (set! vi 3) (set! nargs 7) (set! ns 2) (set! ni 5))
+              (if (!= (call-leaf c8a_vf_suf verb 8 6071768600300046658 0) 0) ;; BIAS_ACT (opt: 1 = 0x02)
+                (progn (set! vi 10) (set! nargs 6) (set! ns 3) (set! ni 3) (set! opt 2)))))
+          (if (= c5 69) ;; 'E': EMBED_VIS, EMBED_TXT
+            (if (!= (call-leaf c8a_vf_suf verb 9 5284515959590243653 83) 0) ;; EMBED_VIS (opt: 2,4,5,6,7,9 = 0x2F4 = 756)
+              (progn (set! vi 4) (set! nargs 17) (set! ns 10) (set! ni 5) (set! nf 2) (set! opt 756))
+              (if (!= (call-leaf c8a_vf_suf verb 9 6364816920205741381 84) 0) ;; EMBED_TXT (opt: 3,4,6,7 = 0xD8 = 216)
+                (progn (set! vi 5) (set! nargs 13) (set! ns 8) (set! ni 4) (set! nf 1) (set! opt 216)))))
+          (if (= c5 70) ;; 'F': FA2_QKV
+            (if (!= (call-leaf c8a_vf_suf verb 7 24289660858679622 0) 0) ;; FA2_QKV
+              (progn (set! vi 6) (set! nargs 8) (set! ns 2) (set! ni 5) (set! nf 1))))
+          (if (= c5 82) ;; 'R': RES_BIAS_LS_LN
+            (if (!= (call-leaf c8a_vf_suf verb 14 5999156728050173266 86089923775583) 0) ;; RES_BIAS_LS_LN (opt: 2,3,4,5,6 = 0x7C = 124)
+              (progn (set! vi 7) (set! nargs 10) (set! ns 7) (set! ni 2) (set! nf 1) (set! opt 124))))
+          (if (= c5 67) ;; 'C': CLIP_POOL_LN, CAST
+            (if (!= (call-leaf c8a_vf_suf verb 12 5714874822455544899 1313627980) 0) ;; CLIP_POOL_LN (opt: 1,2,3 = 0x0E = 14)
+              (progn (set! vi 8) (set! nargs 11) (set! ns 7) (set! ni 3) (set! nf 1) (set! opt 14))
+              (if (!= (call-leaf c8a_vf_suf verb 4 1414742339 0) 0) ;; CAST
+                (progn (set! vi 11) (set! nargs 3) (set! ns 2) (set! ni 1) (set! u64p 1)))))
+          (if (= c5 76) ;; 'L': L2NORM
+            (if (!= (call-leaf c8a_vf_suf verb 6 85015913181772 0) 0) ;; L2NORM (opt: 2 = 0x04)
+              (progn (set! vi 9) (set! nargs 6) (set! ns 3) (set! ni 2) (set! nf 1) (set! opt 4))))
+          (if (< vi 0) (return -1))
+          (field-put! C8aVitfIo8 v0 out 0 vi)
+          (field-put! C8aVitfIo8 v1 out 0 nargs)
+          (if (!= ntoks (+ 3 nargs)) (return -2))
+          (field-put! C8aVitfIo8 v2 out 0 ns)
+          (field-put! C8aVitfIo8 v3 out 0 ni)
+          (field-put! C8aVitfIo8 v4 out 0 nf)
+          (field-put! C8aVitfIo8 v5 out 0 u64p)
+          (field-put! C8aVitfIo8 v6 out 0 opt)
+          (return 1))))
+
+    ;; Validates and packs one resolved CUDA slot into 48-byte W4dVitSlot at slot_out[0..48).
+    ;; io in: v0=is_cuda, v1=dtype, v2=numel, v3=dev_ptr, v4=nbytes, v5=alloc_bytes, v6=slot_id.
+    ;; Returns 0 ok, or -1 if invalid (!is_cuda, dev_ptr==0, or numel < 0).
+    (def c8a_vitf_pack_slot ((io (slice u8)) (slot_out (slice u8 mut))) -> i64
+      (if (or (< (len io) 64) (< (len slot_out) 48)) (return -1))
+      (let* ((is_cu i64 (field-get C8aVitfIo8 v0 io 0))
+             (dt i64 (field-get C8aVitfIo8 v1 io 0))
+             (numel i64 (field-get C8aVitfIo8 v2 io 0))
+             (dptr i64 (field-get C8aVitfIo8 v3 io 0))
+             (nb i64 (field-get C8aVitfIo8 v4 io 0))
+             (ab i64 (field-get C8aVitfIo8 v5 io 0))
+             (sid i64 (field-get C8aVitfIo8 v6 io 0)))
+        (if (or (= is_cu 0) (= dptr 0) (< numel 0)) (return -1))
+        (field-put! C8aVitfSlot present slot_out 0 1)
+        (field-put! C8aVitfSlot dtype slot_out 0 dt)
+        (field-put! C8aVitfSlot numel slot_out 0 numel)
+        (field-put! C8aVitfSlot ptr slot_out 0 dptr)
+        (field-put! C8aVitfSlot blen slot_out 0 (if (u> nb ab) nb ab))
+        (field-put! C8aVitfSlot slot_id slot_out 0 sid)
+        (return 0)))))

@@ -1,0 +1,265 @@
+;;; ext/ml/kernels/rt_c8a_video_dit_leaves.aln -- Wave C8A freestanding zero-UND hidden Typed Alien-S
+;;; leaves for ext/ml/rt_cuda_video_dit.h (26-verb VD_* classifier + arg grammar table, epilogue parser,
+;;; 96-slot cuBLASLt plan lookup & LRU victim selection, slot/capture packing, GIF growth planning,
+;;; and filmstrip blit geometry).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden --prelude rt_w3_common_leaves.aln).
+
+;; Shared flat C-ABI struct layouts pinned with _Static_assert in ext/ml/rt_cuda_video_dit.h.
+(def xa-c8a-vd-layout-src ()
+  '(
+    ;; Generic 64-byte flat I/O block (8 x i64).
+    (struct-layout C8aVdIo8
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64))
+
+    ;; Mirror of RtVdPlanKey (88 bytes; 96 slots = 8448 bytes).
+    (struct-layout C8aVdPlanKey
+      (used u64) (m i64) (n i64) (k i64) (ep i64) (wt i64)
+      (cdt i64) (adt i64) (lda i64) (ldb i64) (ldc i64))
+
+    ;; Mirror of RtVdPtrTok (24 bytes).
+    (struct-layout C8aVdPtrTok
+      (handle u64) (off u64) (has_plus i64))
+
+    ;; Mirror of RtVdSlotDesc (48 bytes).
+    (struct-layout C8aVdSlotDesc
+      (slot_id u64) (dev_ptr u64) (off u64) (numel u64) (dtype i64) (has_plus i64))
+
+    ;; Mirror of RtVdBlitCfg (56 bytes).
+    (struct-layout C8aVdBlitCfg
+      (sw i64) (f i64) (h i64) (w i64) (sc i64) (x0 i64) (y0 i64))))
+
+;; Verb classification, epilogue parsing, cuBLASLt cache lookup/eviction, slot packing, and media helpers.
+(def xa-c8a-vd-core-src ()
+  '(
+    ;; Compares slice s[off..off+n) against packed little-endian 8-byte ASCII word w (n <= 8).
+    (def- c8a_vd_eqw ((s (slice u8)) (off i64) (w i64) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (if (!= (at s (+ off i)) (bit-and (shr w (shl i 3)) 255)) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Compares slice s[3..len) against two packed 8-byte words (total suffix length slen <= 16).
+    (def- c8a_vd_suf ((s (slice u8)) (slen i64) (w0 i64) (w1 i64)) -> i64
+      (if (!= (len s) (+ 3 slen)) (return 0))
+      (let ((n0 i64 (if (<= slen 8) slen 8)))
+        (if (= (call-leaf c8a_vd_eqw s 3 w0 n0) 0) (return 0))
+        (if (> slen 8)
+          (return (call-leaf c8a_vd_eqw s 11 w1 (- slen 8))))
+        (return 1)))
+
+    ;; Classifies VD_* verb, validates ntoks == 3 + nargs, and emits arg-parsing metadata in out[0..64).
+    ;; out: v0=vi, v1=nargs, v2=nps, v3=cap_n, v4=ptr_off, v5=int_off, v6=nints, v7=flags.
+    ;; flags: bit0=ew_prefix_int(a[0]->d[0]), bit1=conv_env_narrow, bit2=softmax_flt(a[4]->d[2]).
+    ;; Returns 0 (not VD_), -1 (unknown VD_), -2 (arity mismatch, out.v1=nargs), or 1 (matched).
+    (def c8a_vd_match_verb ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 64) (return -1))
+      (let ((vn i64 (len verb)))
+        (if (or (< vn 3) (!= (at verb 0) 86) (!= (at verb 1) 68) (!= (at verb 2) 95))
+          (return 0))
+        (let ((vi i64 -1) (nargs i64 0) (nps i64 0) (capn i64 0)
+              (poff i64 0) (ioff i64 0) (nints i64 0) (fl i64 0)
+              (c3 i64 (if (> vn 3) (at verb 3) 0)))
+          ;; Dispatch by first suffix byte verb[3] for fast O(1) branching.
+          (if (= c3 80) ;; 'P': PREPARE, PATCHIFY
+            (if (!= (call-leaf c8a_vd_suf verb 7 19512213866107472 0) 0) ;; PREPARE
+              (progn (set! vi 0) (set! nargs 0))
+              (if (!= (call-leaf c8a_vd_suf verb 8 6432909692461400400 0) 0) ;; PATCHIFY
+                (progn (set! vi 7) (set! nargs 7) (set! nps 2) (set! capn 2) (set! ioff 2) (set! nints 5)))))
+          (if (= c3 71) ;; 'G': GEMM
+            (if (!= (call-leaf c8a_vd_suf verb 4 1296909639 0) 0)
+              (progn (set! vi 1) (set! nargs 12))))
+          (if (= c3 76) ;; 'L': LN_MOD
+            (if (!= (call-leaf c8a_vd_suf verb 6 75107391196748 0) 0)
+              (progn (set! vi 2) (set! nargs 17))))
+          (if (= c3 81) ;; 'Q': QKNORM_ROPE
+            (if (!= (call-leaf c8a_vd_suf verb 11 5935547849810791249 4542543) 0)
+              (progn (set! vi 3) (set! nargs 16))))
+          (if (= c3 66) ;; 'B': BHSD_TO_TOK
+            (if (!= (call-leaf c8a_vd_suf verb 11 6867800724908230722 4935508) 0)
+              (progn (set! vi 4) (set! nargs 6) (set! nps 2) (set! capn 2) (set! ioff 2) (set! nints 4))))
+          (if (= c3 69) ;; 'E': EW, EW32
+            (if (!= (call-leaf c8a_vd_suf verb 2 22341 0) 0)
+              (progn (set! vi 5) (set! nargs 6) (set! nps 3) (set! capn 3) (set! poff 1) (set! ioff 4) (set! nints 2) (set! fl 1))
+              (if (!= (call-leaf c8a_vd_suf verb 4 842225477 0) 0)
+                (progn (set! vi 6) (set! nargs 5) (set! nps 3) (set! capn 3) (set! poff 1) (set! ioff 4) (set! nints 1) (set! fl 1)))))
+          (if (= c3 85) ;; 'U': UNIPC, UPSAMPLE, UNPATCH_RGB
+            (if (!= (call-leaf c8a_vd_suf verb 5 289109790293 0) 0) ;; UNIPC
+              (progn (set! vi 8) (set! nargs 17))
+              (if (!= (call-leaf c8a_vd_suf verb 8 4993454379585720405 0) 0) ;; UPSAMPLE
+                (progn (set! vi 13) (set! nargs 9) (set! nps 3) (set! capn 3) (set! ioff 3) (set! nints 6))
+                (if (!= (call-leaf c8a_vd_suf verb 11 6865811661078416981 4343634) 0) ;; UNPATCH_RGB
+                  (progn (set! vi 16) (set! nargs 7) (set! nps 3) (set! capn 3) (set! ioff 3) (set! nints 4))))))
+          (if (= c3 86) ;; 'V': VAE_PREP
+            (if (!= (call-leaf c8a_vd_suf verb 8 5784119801576505686 0) 0)
+              (progn (set! vi 9) (set! nargs 6) (set! nps 4) (set! capn 4) (set! ioff 4) (set! nints 2))))
+          (if (= c3 84) ;; 'T': TO_PADDED, TPROJ
+            (if (!= (call-leaf c8a_vd_suf verb 9 4991189334345338708 68) 0) ;; TO_PADDED
+              (progn (set! vi 10) (set! nargs 8) (set! nps 3) (set! capn 3) (set! ioff 3) (set! nints 5))
+              (if (!= (call-leaf c8a_vd_suf verb 5 319158374484 0) 0) ;; TPROJ
+                (progn (set! vi 19) (set! nargs 4)))))
+          (if (= c3 82) ;; 'R': RMSN, ROPE_TABLE
+            (if (!= (call-leaf c8a_vd_suf verb 4 1314082130 0) 0) ;; RMSN
+              (progn (set! vi 11) (set! nargs 9) (set! nps 3) (set! capn 3) (set! ioff 3) (set! nints 6))
+              (if (!= (call-leaf c8a_vd_suf verb 10 4774189848150953810 17740) 0) ;; ROPE_TABLE
+                (progn (set! vi 21) (set! nargs 5)))))
+          (if (= c3 67) ;; 'C': CONV, COMPARE
+            (if (!= (call-leaf c8a_vd_suf verb 4 1447972675 0) 0) ;; CONV
+              (progn (set! vi 12) (set! nargs 14) (set! nps 5) (set! capn 5) (set! ioff 5) (set! nints 9) (set! fl 2))
+              (if (!= (call-leaf c8a_vd_suf verb 7 19512213866630979 0) 0) ;; COMPARE
+                (progn (set! vi 18) (set! nargs 3)))))
+          (if (= c3 68) ;; 'D': DUPUP
+            (if (!= (call-leaf c8a_vd_suf verb 5 345028711748 0) 0)
+              (progn (set! vi 14) (set! nargs 8) (set! nps 2) (set! capn 2) (set! ioff 2) (set! nints 6))))
+          (if (= c3 83) ;; 'S': SOFTMAX, SCHED, SAVE_PNG, SAVE_GIF
+            (if (!= (call-leaf c8a_vd_suf verb 7 24841598332718931 0) 0) ;; SOFTMAX
+              (progn (set! vi 15) (set! nargs 5) (set! nps 2) (set! capn 2) (set! ioff 2) (set! nints 2) (set! fl 4))
+              (if (!= (call-leaf c8a_vd_suf verb 5 293220139859 0) 0) ;; SCHED
+                (progn (set! vi 20) (set! nargs 2))
+                (if (!= (call-leaf c8a_vd_suf verb 8 5138132594991710547 0) 0) ;; SAVE_PNG
+                  (progn (set! vi 22) (set! nargs 4))
+                  (if (!= (call-leaf c8a_vd_suf verb 8 5064657730465579347 0) 0) ;; SAVE_GIF
+                    (progn (set! vi 23) (set! nargs 6)))))))
+          (if (= c3 87) ;; 'W': WREORDER, WPHASE
+            (if (!= (call-leaf c8a_vd_suf verb 8 5928219604811076183 0) 0) ;; WREORDER
+              (progn (set! vi 17) (set! nargs 7) (set! nps 2) (set! capn 0) (set! ioff 2) (set! nints 5))
+              (if (!= (call-leaf c8a_vd_suf verb 6 76223879860311 0) 0) ;; WPHASE
+                (progn (set! vi 25) (set! nargs 5) (set! nps 2) (set! capn 0) (set! ioff 2) (set! nints 3)))))
+          (if (= c3 70) ;; 'F': FILMSTRIP
+            (if (!= (call-leaf c8a_vd_suf verb 9 5283378029614876998 80) 0)
+              (progn (set! vi 24) (set! nargs 8))))
+          (if (< vi 0) (return -1))
+          (field-put! C8aVdIo8 v0 out 0 vi)
+          (field-put! C8aVdIo8 v1 out 0 nargs)
+          (if (!= ntoks (+ 3 nargs)) (return -2))
+          (field-put! C8aVdIo8 v2 out 0 nps)
+          (field-put! C8aVdIo8 v3 out 0 capn)
+          (field-put! C8aVdIo8 v4 out 0 poff)
+          (field-put! C8aVdIo8 v5 out 0 ioff)
+          (field-put! C8aVdIo8 v6 out 0 nints)
+          (field-put! C8aVdIo8 v7 out 0 fl)
+          (return 1))))
+
+    ;; Maps VD_GEMM epilogue string ("none"->0, "bias"->1, "gelu_bias"->2, else -1).
+    (def c8a_vd_epilogue_id ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (= n 4)
+          (progn
+            (if (= (load-u32 s 0) 1701736302) (return 0)) ;; "none"
+            (if (= (load-u32 s 0) 1935763810) (return 1)) ;; "bias"
+            (return -1)))
+        (if (and (= n 9) (= (load-u64 s 0) 7019249656365081959) (= (at s 8) 115)) ;; "gelu_bias"
+          (return 2))
+        (return -1)))
+
+    ;; Looks up key (88 B) in 96-slot RtVdPlanKey array (8448 B). Returns slot 0..95 or -1.
+    (def c8a_vd_plan_lookup ((keys (slice u8)) (key (slice u8))) -> i64
+      (if (or (< (len keys) 8448) (< (len key) 88)) (return -1))
+      (let* ((km i64 (field-get C8aVdPlanKey m key 0))
+             (kn i64 (field-get C8aVdPlanKey n key 0))
+             (kk i64 (field-get C8aVdPlanKey k key 0))
+             (kep i64 (field-get C8aVdPlanKey ep key 0))
+             (kwt i64 (field-get C8aVdPlanKey wt key 0))
+             (kcdt i64 (field-get C8aVdPlanKey cdt key 0))
+             (kadt i64 (field-get C8aVdPlanKey adt key 0))
+             (klda i64 (field-get C8aVdPlanKey lda key 0))
+             (kldb i64 (field-get C8aVdPlanKey ldb key 0))
+             (kldc i64 (field-get C8aVdPlanKey ldc key 0))
+             (i i64 0))
+        (while (< i 96)
+          (let ((off i64 (* i 88)))
+            (if (and (!= (field-get C8aVdPlanKey used keys off) 0)
+                     (= (field-get C8aVdPlanKey m keys off) km)
+                     (= (field-get C8aVdPlanKey n keys off) kn)
+                     (= (field-get C8aVdPlanKey k keys off) kk)
+                     (= (field-get C8aVdPlanKey ep keys off) kep)
+                     (= (field-get C8aVdPlanKey wt keys off) kwt)
+                     (= (field-get C8aVdPlanKey cdt keys off) kcdt)
+                     (= (field-get C8aVdPlanKey adt keys off) kadt)
+                     (= (field-get C8aVdPlanKey lda keys off) klda)
+                     (= (field-get C8aVdPlanKey ldb keys off) kldb)
+                     (= (field-get C8aVdPlanKey ldc keys off) kldc))
+              (return i)))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Selects first free slot (used == 0) or minimum-used LRU victim in 96-slot RtVdPlanKey array.
+    (def c8a_vd_plan_victim ((keys (slice u8))) -> i64
+      (if (< (len keys) 8448) (return -1))
+      (let ((best i64 0)
+            (best_u i64 (field-get C8aVdPlanKey used keys 0))
+            (i i64 0))
+        (while (< i 96)
+          (let ((u i64 (field-get C8aVdPlanKey used keys (* i 88))))
+            (if (= u 0) (return i))
+            (if (u< u best_u) (progn (set! best i) (set! best_u u))))
+          (set! i (+ i 1)))
+        (return best)))
+
+    ;; Populates RtVdSlotDesc from parsed pointer token + resolved slot properties (no extra I/O struct).
+    (def c8a_vd_slot_pack ((pt (slice u8)) (parse_ok i64) (slot_valid i64)
+                           (slot_id i64) (dev_ptr i64) (numel i64) (dtype i64)
+                           (desc (slice u8 mut))) -> i64
+      (if (or (< (len pt) 24) (< (len desc) 48)) (return -1))
+      (field-put! C8aVdSlotDesc slot_id desc 0 0)
+      (field-put! C8aVdSlotDesc dev_ptr desc 0 0)
+      (field-put! C8aVdSlotDesc off desc 0 0)
+      (field-put! C8aVdSlotDesc numel desc 0 0)
+      (field-put! C8aVdSlotDesc dtype desc 0 -2)
+      (field-put! C8aVdSlotDesc has_plus desc 0 0)
+      (if (= parse_ok 0) (return -1))
+      (let ((h i64 (field-get C8aVdPtrTok handle pt 0))
+            (off i64 (field-get C8aVdPtrTok off pt 0))
+            (hp i64 (field-get C8aVdPtrTok has_plus pt 0)))
+        (field-put! C8aVdSlotDesc off desc 0 off)
+        (field-put! C8aVdSlotDesc has_plus desc 0 hp)
+        (if (= h 0) (progn (field-put! C8aVdSlotDesc dtype desc 0 -1) (return 0)))
+        (if (= slot_valid 0) (return -1))
+        (field-put! C8aVdSlotDesc slot_id desc 0 slot_id)
+        (field-put! C8aVdSlotDesc dev_ptr desc 0 dev_ptr)
+        (field-put! C8aVdSlotDesc numel desc 0 numel)
+        (field-put! C8aVdSlotDesc dtype desc 0 dtype)
+        (return 0)))
+
+    ;; Overflow-checked GIF output buffer growth: returns 0 (no grow), new_cap (> cur_cap, <= INT64_MAX), or -1 (overflow).
+    (def c8a_vd_gif_grow_cap ((out_n i64) (fn i64) (cur_cap i64)) -> i64
+      (if (or (< fn 0) (< out_n 0) (< cur_cap 0)
+              (>= fn 9223372036854775807)
+              (> (+ fn 1) (- 9223372036854775807 out_n)))
+        (return -1))
+      (let ((need i64 (+ out_n (+ fn 1))))
+        (if (<= need cur_cap) (return 0))
+        (let ((nc i64 cur_cap))
+          (if (= nc 0) (set! nc need))
+          (while (< nc need)
+            (if (> nc 4611686018427387903)
+              (set! nc need)
+              (set! nc (shl nc 1))))
+          (return nc))))
+
+    ;; Computes filmstrip frame index and populates 56-byte RtVdBlitCfg for row 0 or row 1.
+    ;; dim_pk = F | (H<<16) | (W<<32) | (sc<<48); lay_pk = sw | (fw<<24) | (fh<<40) | (row<<56).
+    (def c8a_vd_filmstrip_blit_cfg ((i i64) (cnt i64) (dim_pk i64) (lay_pk i64)
+                                    (cfg (slice u8 mut))) -> i64
+      (if (or (< (len cfg) 56) (= (bit-and dim_pk 65535) 0) (<= cnt 0) (< i 0) (>= i cnt)) (return -1))
+      (let* ((nf i64 (bit-and dim_pk 65535))
+             (h i64 (bit-and (shr dim_pk 16) 65535))
+             (w i64 (bit-and (shr dim_pk 32) 65535))
+             (sc i64 (shr dim_pk 48))
+             (sw i64 (bit-and lay_pk 16777215))
+             (fw i64 (bit-and (shr lay_pk 24) 65535))
+             (fh i64 (bit-and (shr lay_pk 40) 65535))
+             (row i64 (shr lay_pk 56))
+             (f i64 (if (> cnt 1)
+                      (call-leaf w3_udiv64 (+ (* i (- nf 1)) (shr (- cnt 1) 1)) (- cnt 1))
+                      0))
+             (x0 i64 (+ 8 (* i (+ fw 8))))
+             (y0 i64 (if (!= row 0) (+ 16 fh) 8)))
+        (field-put! C8aVdBlitCfg sw cfg 0 sw)
+        (field-put! C8aVdBlitCfg f cfg 0 f)
+        (field-put! C8aVdBlitCfg h cfg 0 h)
+        (field-put! C8aVdBlitCfg w cfg 0 w)
+        (field-put! C8aVdBlitCfg sc cfg 0 sc)
+        (field-put! C8aVdBlitCfg x0 cfg 0 x0)
+        (field-put! C8aVdBlitCfg y0 cfg 0 y0)
+        (return 0)))))

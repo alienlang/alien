@@ -63,6 +63,26 @@ extern int64_t flx_as_cache_insert(uint8_t *keys, int64_t keys_len, uint8_t *idx
 extern int64_t flx_as_plan_op(const uint8_t *args, int64_t args_len, const uint8_t *slots, int64_t slots_len,
                               uint8_t *plan, int64_t plan_len);
 
+#ifndef ALIEN_ML_HAVE_C8A_LEAVES
+#error "rt_cuda_flux.h requires -DALIEN_ML_HAVE_C8A_LEAVES and rt_c8a_vit_flux_leaves.o"
+#endif
+typedef struct {
+    int64_t v[8];
+} C8aFlxIo8;
+typedef struct {
+    uint64_t handle, off;
+    int64_t has_plus;
+} C8aFlxPtrTok;
+_Static_assert(sizeof(C8aFlxIo8) == 64 && sizeof(C8aFlxPtrTok) == 24 && offsetof(C8aFlxPtrTok, has_plus) == 16,
+               "Wave C8A FLUX leaf ABI layouts");
+extern int64_t c8a_flx_parse_ptr(const uint8_t *tok, int64_t t_len, uint8_t *out, int64_t out_len);
+extern int64_t c8a_flx_epilogue_id(const uint8_t *s, int64_t s_len);
+extern int64_t c8a_flx_check_ptr(int64_t present, int64_t optional, int64_t slot_dt, int64_t want_dt,
+                                 int64_t numel, int64_t off, int64_t need);
+extern int64_t c8a_flx_select_best_cand(const uint8_t *states, int64_t st_len, const uint8_t *ws, int64_t ws_len,
+                                        const uint8_t *scores, int64_t sc_len, int64_t count, int64_t tune, int64_t max_ws);
+extern int64_t c8a_flx_match_verb(const uint8_t *verb, int64_t v_len, int64_t ntoks, uint8_t *out, int64_t out_len);
+
 typedef struct { RtLtOp op; RtLtLayout la, lb, lc; RtLtAlgo algo; size_t ws; } RtFlxPlanBody;
 
 typedef struct {
@@ -83,15 +103,11 @@ static CUdeviceptr rt_flx_dev(const RtFlxPtr *p) {
 }
 
 static bool rt_flx_raw_ptr(RtState *st, const char *tok, RtFlxPtr *p, RtFlxSlotDesc *d) {
-    char buf[64]; const char *plus = strchr(tok, '+');
+    C8aFlxPtrTok pt = {0, 0, 0};
     memset(p, 0, sizeof(*p)); memset(d, 0, sizeof(*d));
-    if (strlen(tok) >= sizeof(buf)) return false;
-    if (plus) {
-        memcpy(buf, tok, (size_t)(plus - tok)); buf[plus - tok] = '\0';
-        if (!rt_parse_u64(buf, &p->h) || !rt_parse_u64(plus + 1, &p->off) || p->h == 0) return false;
-    } else if (!rt_parse_u64(tok, &p->h)) {
-        return false;
-    }
+    if (c8a_flx_parse_ptr((const uint8_t *)tok, (int64_t)strnlen(tok, 64), (uint8_t *)&pt, (int64_t)sizeof(pt)) != 0) return false;
+    p->h = pt.handle;
+    p->off = pt.off;
     if (p->h == 0) return true;
     p->s = rt_lookup_handle(st, p->h);
     if (!p->s || !p->s->is_cuda || !p->s->dev_ptr) return false;
@@ -113,10 +129,8 @@ static bool rt_flx_load_idx(RtState *st, char **a, const int *idx, int n, RtFlxP
 static bool rt_flx_ptr(RtState *st, const char *tok, bool optional, int dt, uint64_t need, RtFlxPtr *p) {
     RtFlxSlotDesc d;
     if (!rt_flx_raw_ptr(st, tok, p, &d)) return false;
-    if (!p->s) return optional;
-    if (dt >= 0 && (int)p->s->dtype != dt) return false;
-    if (dt < 0 && p->s->dtype != DT_F32 && p->s->dtype != DT_BF16 && p->s->dtype != DT_U8) return false;
-    return p->off <= (uint64_t)p->s->numel && need <= (uint64_t)p->s->numel - p->off;
+    return c8a_flx_check_ptr(p->s ? 1 : 0, optional ? 1 : 0, p->s ? (int64_t)p->s->dtype : 0, (int64_t)dt,
+                             p->s ? p->s->numel : 0, (int64_t)p->off, (int64_t)need) != 0;
 }
 
 static bool rt_flx_dims(char **a, int n, int64_t *out, int64_t lo, int64_t hi) {
@@ -276,9 +290,17 @@ static int rt_flx_plan_make(RtState *st, RtLtStreamWs *sw, const RtFlxPlanKey *k
     RtLtHeuristic cand[48]; int count = 0;
     RtLtPreference pref = rt_gemm_fp32_reduction() ? lt->pref : (lt->pref16 ? lt->pref16 : lt->pref);
     if (s == CUBLAS_STATUS_SUCCESS) s = lt->heuristic(lt->handle, pb.op, pb.la, pb.lb, pb.lc, pb.lc, pref, 48, cand, &count);
-    int best = -1; float best_ms = INFINITY, score[48];
+    if (s != CUBLAS_STATUS_SUCCESS || count < 0 || count > 48) count = 0;
+    int best = -1;
+    float score[48];
+    uint32_t c_st[48] = {0};
+    uint64_t c_ws[48] = {0};
     bool tune = !st->cu.is_capturing && st->cu.has_batch_events && (double)key->m * key->n * key->k >= 1.0e8;
-    for (int i = 0; i < count; ++i) score[i] = INFINITY;
+    for (int i = 0; i < count; ++i) {
+        score[i] = INFINITY;
+        c_st[i] = (uint32_t)cand[i].state;
+        if (!c_st[i]) c_ws[i] = cand[i].workspace_size;
+    }
     if (tune && s == CUBLAS_STATUS_SUCCESS) {
         if (st->cu.aux_forked && st->cu.cuStreamSynchronize) {
             if (st->cu.aux_saved_stream) (void)st->cu.cuStreamSynchronize(st->cu.aux_saved_stream);
@@ -298,11 +320,10 @@ static int rt_flx_plan_make(RtState *st, RtLtStreamWs *sw, const RtFlxPlanKey *k
             score[i] = isfinite(r) ? (score[i] + r) : INFINITY;
         }
     }
-    for (int i = 0; s == CUBLAS_STATUS_SUCCESS && i < count; ++i) {
-        if (cand[i].state != CUBLAS_STATUS_SUCCESS || cand[i].workspace_size > RT_LT_WORKSPACE_BYTES) continue;
-        if (!tune) { best = i; break; }
-        if (best < 0 || score[i] < best_ms) { best = i; best_ms = score[i]; }
-    }
+    if (count > 0)
+        best = (int)c8a_flx_select_best_cand((const uint8_t *)c_st, (int64_t)sizeof(c_st), (const uint8_t *)c_ws,
+                                             (int64_t)sizeof(c_ws), (const uint8_t *)score, (int64_t)sizeof(score),
+                                             (int64_t)count, tune ? 1 : 0, (int64_t)RT_LT_WORKSPACE_BYTES);
     if (best < 0) {
         rt_flx_destroy_body(lt, &pb);
         RT_FLX_ERR("ERR_UNSUPPORTED", "no cuBLASLt plan for FX_GEMM %lldx%lldx%lld", (long long)key->m, (long long)key->n, (long long)key->k);
@@ -321,7 +342,7 @@ static int rt_flx_plan_make(RtState *st, RtLtStreamWs *sw, const RtFlxPlanKey *k
 static int rt_flx_gemm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
     static const int si[4] = {1, 3, 5, 6};
     RtFlxState *fx = (RtFlxState *)st->cu.flux; RtFlxPtr ps[4]; RtFlxSlotDesc ds[4]; RtFlxArgsDesc ar = {0}; RtFlxPlanDesc pl;
-    int ep = strcmp(a[0], "none") == 0 ? 0 : strcmp(a[0], "bias") == 0 ? 1 : strcmp(a[0], "gelu_bias") == 0 ? 2 : -1;
+    int ep = (int)c8a_flx_epilogue_id((const uint8_t *)a[0], (int64_t)strnlen(a[0], 16));
     int64_t d[7];
     if (ep < 0 || !rt_flx_dims(a + 2, 1, &d[0], 1, INT32_MAX) || !rt_flx_dims(a + 4, 1, &d[1], 1, INT32_MAX) ||
         !rt_flx_dims(a + 7, 1, &d[2], 1, INT32_MAX) || !rt_flx_dims(a + 8, 4, &d[3], 0, INT32_MAX) ||
@@ -563,111 +584,101 @@ static int rt_flx_save_png(RtState *st, char **a, char *errcode, char *errbuf, s
     return 1;
 }
 
-static int rt_flx_run_dev(RtState *st, int vi, char **a, char *errcode, char *errbuf, size_t errsz) {
+static int rt_flx_run_dev(RtState *st, const C8aFlxIo8 *vm, const char *verb, char **a,
+                          char *errcode, char *errbuf, size_t errsz) {
+    int vi = (int)vm->v[0], pop = (int)vm->v[2], nps = (int)vm->v[3];
+    int doff = (int)vm->v[4], nd = (int)vm->v[5];
+    int64_t dlo = vm->v[6], dhi = vm->v[7];
     RtFlxPtr ps[5]; RtFlxSlotDesc ds[5]; RtFlxArgsDesc ar = {0}; RtFlxPlanDesc pl; double f0 = 0.0, f1 = 0.0;
+    int poff = (vi == 5) ? 1 : 0;
+    bool ok = true;
+    for (int i = 0; i < nps && ok; ++i)
+        ok = rt_flx_raw_ptr(st, a[poff + i], &ps[i], &ds[i]);
+    if (ok && vi == 5) ok = rt_flx_dims(a, 1, &ar.d[0], 0, 2) && rt_flx_dims(a + doff, nd, &ar.d[1], dlo, dhi);
+    else if (ok && vi == 18) ok = rt_flx_dims(a + doff, nd, &ar.d[1], dlo, dhi);
+    else if (ok) ok = rt_flx_dims(a + doff, nd, ar.d, dlo, dhi);
+    if (ok && vi == 6) ok = rt_flx_float(a[3], &f0) && rt_flx_float(a[4], &f1);
+    if (ok && vi == 7) ok = rt_flx_float(a[5], &f0) && f0 != 0.0 && rt_flx_float(a[6], &f1);
+    if (ok && (vi == 11 || vi == 18)) {
+        const char *ft = a[vi == 11 ? 4 : 7];
+        ok = rt_flx_float(ft, &f0) && (f0 > 0.0) && isfinite((float)f0) && ((float)f0 > 0.0f) &&
+             isfinite((float)f0 * 1.4426950408889634f);
+    }
+    if (!ok) {
+        RT_FLX_ERR("ERR_INVALID_ARG", "%s", verb);
+        return -1;
+    }
+    if (!rt_flx_plan(pop, &ar, ds, nps, &pl, verb, errcode, errbuf, errsz)) return -1;
+    if (vi != 13 && !rt_flx_capture(st, ps, nps, errcode, errbuf, errsz)) return -1;
+    CUdeviceptr dp[5] = {0};
+    for (int i = 0; i < nps; ++i)
+        dp[i] = rt_flx_dev(&ps[i]);
+    uint32_t u[5] = {(uint32_t)ar.d[0], (uint32_t)ar.d[1], (uint32_t)ar.d[2], (uint32_t)ar.d[3], (uint32_t)ar.d[4]};
     switch (vi) {
-        case 4: {
-            static const int si[2] = {0, 1};
-            if (!rt_flx_dims(a + 2, 3, ar.d, 1, INT32_MAX) || !rt_flx_load_idx(st, a, si, 2, ps, ds)) { RT_FLX_ERR("ERR_INVALID_ARG", "FX_BHSD_TO_TOK"); return -1; }
-            if (!rt_flx_plan(5, &ar, ds, 2, &pl, "FX_BHSD_TO_TOK", errcode, errbuf, errsz) || !rt_flx_capture(st, ps, 2, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr po = rt_flx_dev(&ps[0]), pt = rt_flx_dev(&ps[1]); uint32_t u0 = (uint32_t)ar.d[0], u1 = (uint32_t)ar.d[1], u2 = (uint32_t)ar.d[2];
-            void *p[] = {&po, &pt, &u0, &u1, &u2}; return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
-        }
         case 5: {
-            static const int si[3] = {1, 2, 3};
-            if (!rt_flx_dims(a, 1, &ar.d[0], 0, 2) || !rt_flx_dims(a + 4, 2, &ar.d[1], 0, INT64_MAX / 4) || !rt_flx_load_idx(st, a, si, 3, ps, ds)) { RT_FLX_ERR("ERR_INVALID_ARG", "FX_EW"); return -1; }
-            if (!rt_flx_plan(6, &ar, ds, 3, &pl, "FX_EW", errcode, errbuf, errsz) || !rt_flx_capture(st, ps, 3, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr pa = rt_flx_dev(&ps[0]), pb = rt_flx_dev(&ps[1]), py = rt_flx_dev(&ps[2]);
-            uint32_t op = (uint32_t)ar.d[0]; uint64_t n8 = (uint64_t)pl.aux0, bc = (uint64_t)ar.d[2];
-            void *p[] = {&op, &pa, &pb, &py, &n8, &bc}; return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
+            uint64_t n8 = (uint64_t)pl.aux0, bc = (uint64_t)ar.d[2];
+            void *p[] = {&u[0], &dp[0], &dp[1], &dp[2], &n8, &bc};
+            return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
         }
         case 6: {
-            static const int si[2] = {0, 1};
-            if (!rt_flx_dims(a + 2, 1, &ar.d[0], 8, INT64_MAX / 4) || !rt_flx_float(a[3], &f0) || !rt_flx_float(a[4], &f1) || !rt_flx_load_idx(st, a, si, 2, ps, ds)) { RT_FLX_ERR("ERR_INVALID_ARG", "FX_EULER"); return -1; }
-            if (!rt_flx_plan(7, &ar, ds, 2, &pl, "FX_EULER", errcode, errbuf, errsz) || !rt_flx_capture(st, ps, 2, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr p0 = rt_flx_dev(&ps[0]), p1 = rt_flx_dev(&ps[1]); uint64_t n8 = (uint64_t)pl.aux0; float dt = (float)f1 - (float)f0;
-            void *p[] = {&p0, &p1, &n8, &dt}; return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
+            uint64_t n8 = (uint64_t)pl.aux0;
+            float dt = (float)f1 - (float)f0;
+            void *p[] = {&dp[0], &dp[1], &n8, &dt};
+            return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
         }
         case 7: {
-            static const int si[2] = {0, 1};
-            if (!rt_flx_dims(a + 2, 3, ar.d, 2, 1 << 14) || !rt_flx_float(a[5], &f0) || f0 == 0.0 || !rt_flx_float(a[6], &f1) || !rt_flx_load_idx(st, a, si, 2, ps, ds)) { RT_FLX_ERR("ERR_INVALID_ARG", "FX_UNPACK"); return -1; }
-            if (!rt_flx_plan(8, &ar, ds, 2, &pl, "FX_UNPACK", errcode, errbuf, errsz) || !rt_flx_capture(st, ps, 2, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr p0 = rt_flx_dev(&ps[0]), p1 = rt_flx_dev(&ps[1]); uint32_t u0 = (uint32_t)ar.d[0], u1 = (uint32_t)ar.d[1], u2 = (uint32_t)ar.d[2];
-            float inv = 1.0f / (float)f0, sh = (float)f1; void *p[] = {&p0, &p1, &u0, &u1, &u2, &inv, &sh};
+            float inv = 1.0f / (float)f0, sh = (float)f1;
+            void *p[] = {&dp[0], &dp[1], &u[0], &u[1], &u[2], &inv, &sh};
             return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
         }
         case 9: {
-            static const int si[5] = {0, 1, 2, 3, 4};
-            if (!rt_flx_dims(a + 5, 5, ar.d, 1, 1 << 20) || !rt_flx_load_idx(st, a, si, 5, ps, ds)) { RT_FLX_ERR("ERR_INVALID_ARG", "FX_CONV"); return -1; }
-            if (!rt_flx_plan(10, &ar, ds, 5, &pl, "FX_CONV", errcode, errbuf, errsz) || !rt_flx_capture(st, ps, 5, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr p0 = rt_flx_dev(&ps[0]), p1 = rt_flx_dev(&ps[1]), p2 = rt_flx_dev(&ps[2]), p3 = rt_flx_dev(&ps[3]), p4 = rt_flx_dev(&ps[4]);
-            uint32_t mv = (uint32_t)pl.aux0, pit = (uint32_t)pl.aux1, uW = (uint32_t)ar.d[1], uCi = (uint32_t)ar.d[2], uCo = (uint32_t)ar.d[3], ut = (uint32_t)ar.d[4];
-            void *p[] = {&p0, &p1, &p2, &p3, &p4, &mv, &pit, &uW, &uCi, &uCo, &ut};
-            return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, 128u, (unsigned)pl.smem, p, errcode, errbuf, errsz);
+            uint32_t mv = (uint32_t)pl.aux0, pit = (uint32_t)pl.aux1;
+            void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &dp[4], &mv, &pit, &u[1], &u[2], &u[3], &u[4]};
+            return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, 128u, (unsigned)pl.smem, p,
+                                 errcode, errbuf, errsz);
         }
         case 10: {
-            static const int si[2] = {0, 1};
-            if (!rt_flx_dims(a + 2, 3, ar.d, 1, 1 << 16) || !rt_flx_load_idx(st, a, si, 2, ps, ds)) { RT_FLX_ERR("ERR_INVALID_ARG", "FX_UPSAMPLE"); return -1; }
-            if (!rt_flx_plan(11, &ar, ds, 2, &pl, "FX_UPSAMPLE", errcode, errbuf, errsz) || !rt_flx_capture(st, ps, 2, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr p0 = rt_flx_dev(&ps[0]), p1 = rt_flx_dev(&ps[1]); uint32_t uH = (uint32_t)ar.d[0], uW = (uint32_t)ar.d[1], uC = (uint32_t)ar.d[2], h2 = 2u * uH, w2 = 2u * uW;
-            void *pp[] = {&p1, &h2, &w2, &uC}, *p[] = {&p0, &p1, &uH, &uW, &uC};
-            if (rt_flx_launch(st, RT_FLX_PAD_ZERO, (unsigned)pl.pad_gx, 1u, 256u, 0u, pp, errcode, errbuf, errsz) < 0) return -1;
+            uint32_t h2 = 2u * u[0], w2 = 2u * u[1];
+            void *pp[] = {&dp[1], &h2, &w2, &u[2]}, *p[] = {&dp[0], &dp[1], &u[0], &u[1], &u[2]};
+            if (rt_flx_launch(st, RT_FLX_PAD_ZERO, (unsigned)pl.pad_gx, 1u, 256u, 0u, pp, errcode, errbuf, errsz) < 0)
+                return -1;
             return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
         }
         case 11: {
-            static const int si[2] = {0, 1};
-            if (!rt_flx_dims(a + 2, 2, ar.d, 1, 1 << 24) || !rt_flx_float(a[4], &f0) || !(f0 > 0.0) || !isfinite((float)f0) ||
-                !((float)f0 > 0.0f) || !isfinite((float)f0 * 1.4426950408889634f) || !rt_flx_load_idx(st, a, si, 2, ps, ds)) { RT_FLX_ERR("ERR_INVALID_ARG", "FX_SOFTMAX"); return -1; }
-            if (!rt_flx_plan(12, &ar, ds, 2, &pl, "FX_SOFTMAX", errcode, errbuf, errsz) || !rt_flx_capture(st, ps, 2, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr p0 = rt_flx_dev(&ps[0]), p1 = rt_flx_dev(&ps[1]); uint32_t uc = (uint32_t)ar.d[1]; float fs = (float)f0;
-            void *p[] = {&p0, &p1, &uc, &fs}; return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
+            float fs = (float)f0;
+            void *p[] = {&dp[0], &dp[1], &u[1], &fs};
+            return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
         }
-        case 12: {
-            static const int si[5] = {0, 1, 2, 3, 4};
-            if (!rt_flx_dims(a + 5, 3, ar.d, 1, 1 << 16) || !rt_flx_load_idx(st, a, si, 5, ps, ds)) { RT_FLX_ERR("ERR_INVALID_ARG", "FX_CONV_OUT"); return -1; }
-            if (!rt_flx_plan(13, &ar, ds, 5, &pl, "FX_CONV_OUT", errcode, errbuf, errsz) || !rt_flx_capture(st, ps, 5, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr p0 = rt_flx_dev(&ps[0]), p1 = rt_flx_dev(&ps[1]), p2 = rt_flx_dev(&ps[2]), p3 = rt_flx_dev(&ps[3]), p4 = rt_flx_dev(&ps[4]);
-            uint32_t uH = (uint32_t)ar.d[0], uW = (uint32_t)ar.d[1], uC = (uint32_t)ar.d[2];
-            void *p[] = {&p0, &p1, &p2, &p3, &p4, &uH, &uW, &uC}; return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
+        case 18: return rt_flx_attn_launch(st, &pl, dp[0], dp[1], dp[2], dp[3], u[1], 128u, u[3], (float)f0, errcode, errbuf, errsz);
+        default: {
+            void *p[10];
+            int np = 0;
+            for (int i = 0; i < nps; ++i)
+                p[np++] = &dp[i];
+            for (int i = 0; i < nd; ++i)
+                p[np++] = &u[i];
+            return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
         }
-        case 13: {
-            static const int si[2] = {0, 1};
-            if (!rt_flx_dims(a + 2, 4, ar.d, 1, 1 << 16) || !rt_flx_load_idx(st, a, si, 2, ps, ds)) { RT_FLX_ERR("ERR_INVALID_ARG", "FX_WREORDER"); return -1; }
-            if (!rt_flx_plan(14, &ar, ds, 2, &pl, "FX_WREORDER", errcode, errbuf, errsz)) return -1;
-            CUdeviceptr p0 = rt_flx_dev(&ps[0]), p1 = rt_flx_dev(&ps[1]);
-            uint32_t u[4] = {(uint32_t)ar.d[0], (uint32_t)ar.d[1], (uint32_t)ar.d[2], (uint32_t)ar.d[3]};
-            void *p[] = {&p0, &p1, &u[0], &u[1], &u[2], &u[3]}; return rt_flx_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, 0u, p, errcode, errbuf, errsz);
-        }
-        case 18: {
-            static const int si[4] = {0, 1, 2, 3};
-            if (!rt_flx_dims(a + 4, 3, &ar.d[1], 1, 16777215) || !rt_flx_float(a[7], &f0) || !(f0 > 0.0) || !isfinite((float)f0) ||
-                !((float)f0 > 0.0f) || !isfinite((float)f0 * 1.4426950408889634f) || !rt_flx_load_idx(st, a, si, 4, ps, ds)) { RT_FLX_ERR("ERR_INVALID_ARG", "FX_ATTN_TOK"); return -1; }
-            if (!rt_flx_plan(15, &ar, ds, 4, &pl, "FX_ATTN_TOK", errcode, errbuf, errsz) || !rt_flx_capture(st, ps, 4, errcode, errbuf, errsz)) return -1;
-            return rt_flx_attn_launch(st, &pl, rt_flx_dev(&ps[0]), rt_flx_dev(&ps[1]), rt_flx_dev(&ps[2]), rt_flx_dev(&ps[3]),
-                                      (uint32_t)ar.d[1], 128u, (uint32_t)ar.d[3], (float)f0, errcode, errbuf, errsz);
-        }
-        default: return -1;
     }
 }
 
 static int rt_cuda_flux_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload, size_t psz,
                                      char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "FX_", 3) != 0) return 0;
+    C8aFlxIo8 vm = {0};
+    int64_t mr = c8a_flx_match_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 32), (int64_t)ntoks, (uint8_t *)&vm, (int64_t)sizeof(vm));
+    if (mr == 0) return 0;
     payload[0] = '\0';
-    static const struct { const char *name; int nargs; } verbs[] = {
-        {"FX_PREPARE", 0}, {"FX_GEMM", 12}, {"FX_LN_MOD", 12}, {"FX_QKNORM_ROPE", 14}, {"FX_BHSD_TO_TOK", 5},
-        {"FX_EW", 6}, {"FX_EULER", 5}, {"FX_UNPACK", 7}, {"FX_GN", 10}, {"FX_CONV", 10}, {"FX_UPSAMPLE", 5},
-        {"FX_SOFTMAX", 5}, {"FX_CONV_OUT", 8}, {"FX_WREORDER", 6}, {"FX_COMPARE", 3}, {"FX_TPROJ", 2},
-        {"FX_ROPE_TABLE", 5}, {"FX_SAVE_PNG", 4}, {"FX_ATTN_TOK", 8}, {"FX_QKNORM_ROPE_INPLACE", 11},
-        {"FX_ATTN_QKV", 7}, {"FX_STREAM_FORK", 0}, {"FX_STREAM_USE", 1}, {"FX_STREAM_JOIN", 0},
-    };
-    int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i) if (strcmp(verb, verbs[i].name) == 0) vi = i;
-    if (vi < 0) { RT_FLX_ERR("ERR_PARSE", "unknown FX verb"); return -1; }
-    if (ntoks != 3 + verbs[vi].nargs) { RT_FLX_ERR("ERR_PARSE", "%s expects %d args", verb, verbs[vi].nargs); return -1; }
+    if (mr == -1) {
+        RT_FLX_ERR("ERR_PARSE", "unknown FX verb");
+        return -1;
+    }
+    if (mr == -2) {
+        RT_FLX_ERR("ERR_PARSE", "%s expects %d args", verb, (int)vm.v[1]);
+        return -1;
+    }
     if (!rt_flx_ensure(st, errcode, errbuf, errsz)) return -1;
     char **a = toks + 3;
-    switch (vi) {
+    switch ((int)vm.v[0]) {
         case 0: return 1;
         case 1: return rt_flx_gemm(st, a, errcode, errbuf, errsz);
         case 2: return rt_flx_ln_mod(st, a, errcode, errbuf, errsz);
@@ -682,7 +693,7 @@ static int rt_cuda_flux_try_dispatch(RtState *st, const char *verb, char **toks,
         case 21: return rt_cu_aux_fork(st, errcode, errbuf, errsz) ? 1 : -1;
         case 22: { int64_t w = 0; if (!rt_flx_dims(a, 1, &w, 0, 1)) { RT_FLX_ERR("ERR_INVALID_ARG", "FX_STREAM_USE"); return -1; } return rt_cu_aux_use(st, (int)w, errcode, errbuf, errsz) ? 1 : -1; }
         case 23: return rt_cu_aux_join(st, errcode, errbuf, errsz) ? 1 : -1;
-        default: return rt_flx_run_dev(st, vi, a, errcode, errbuf, errsz);
+        default: return rt_flx_run_dev(st, &vm, verb, a, errcode, errbuf, errsz);
     }
 }
 

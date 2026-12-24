@@ -81,6 +81,45 @@ extern int64_t vit_as_adamw_validate(const uint8_t *slots, int64_t slots_len, ui
 extern int64_t vit_as_plan_op(const uint8_t *args, int64_t args_len, const uint8_t *slots, int64_t slots_len,
                               uint8_t *plan, int64_t plan_len);
 
+#ifndef ALIEN_ML_HAVE_C8A_LEAVES
+#error "rt_cuda_vit_fused.h requires -DALIEN_ML_HAVE_C8A_LEAVES and rt_c8a_vit_flux_leaves.o"
+#endif
+typedef struct {
+    int64_t v[8];
+} C8aVitIo8;
+typedef struct {
+    int64_t v[16];
+} C8aVitIo16;
+typedef struct {
+    int64_t ti, g, si, sw, red, ntile, nst, swz_max, splitk, red_mask, flags;
+} C8aVitSweepSt;
+typedef struct {
+    uint32_t best_bits, best_rt_bits;
+    uint64_t e_algo_ws, best_rt_ws, failed_mask, flags;
+    int64_t nkeep, q;
+    uint32_t ms_bits, pad0;
+    uint64_t r[8];
+} C8aVitRetimeSt;
+_Static_assert(sizeof(RtLtAlgo) == 64 && sizeof(size_t) == 8 && sizeof(float) == 4 &&
+               sizeof(C8aVitIo8) == 64 && sizeof(C8aVitIo16) == 128 && sizeof(C8aVitSweepSt) == 88 &&
+               sizeof(C8aVitRetimeSt) == 128 && offsetof(C8aVitRetimeSt, r) == 64 &&
+               RT_LT_GELU_BIAS == 36 && RT_LT_GELU_AUX_BIAS == 164 && RT_LT_DGELU_BGRAD == 208 &&
+               RT_LT_RED_COMPUTE_TYPE == 2,
+               "Wave C8A ViT leaf ABI layouts");
+extern int64_t c8a_vit_match_verb(const uint8_t *verb, int64_t v_len, int64_t ntoks, uint8_t *out, int64_t out_len);
+extern int64_t c8a_vit_fp32_epi_bad(int64_t present, int64_t dt, int64_t ep);
+extern int64_t c8a_vit_gemm_cand_ok(int64_t state, int64_t ws_sz, int64_t max_ws, int64_t bad_sk, int64_t force_sk, int64_t sk);
+extern int64_t c8a_vit_sweep_budget(uint8_t *io, int64_t io_len);
+extern int64_t c8a_vit_sweep_next(uint8_t *st, int64_t st_len, uint8_t *out, int64_t out_len);
+extern int64_t c8a_vit_sweep_keep_insert(uint8_t *keep_algos, int64_t ka_len, uint8_t *keep_ws, int64_t kw_len,
+                                         uint8_t *keep_ms, int64_t km_len, const uint8_t *cand_algo, int64_t ca_len,
+                                         uint8_t *io, int64_t io_len);
+extern int64_t c8a_vit_sweep_keep_sort(uint8_t *keep_algos, int64_t ka_len, uint8_t *keep_ws, int64_t kw_len,
+                                       uint8_t *keep_ms, int64_t km_len, int64_t nkeep);
+extern int64_t c8a_vit_retime_step(int64_t action, uint8_t *st, int64_t st_len, const uint8_t *keep_algos, int64_t ka_len,
+                                   const uint8_t *keep_ws, int64_t kw_len, const uint8_t *keep_ms, int64_t km_len,
+                                   uint8_t *e_algo, int64_t ea_len);
+
 static bool rt_vit_load(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.vit_mod) return true;
     if (!st->is_cuda || !st->cu.loaded) { VT_ERR("ERR_NO_CUDA", "ViT kernels need a CUDA session"); return false; }
@@ -319,40 +358,45 @@ static float rt_vit_gemm_time(RtState *st, VtGemmEntry *e, const RtLtAlgo *algo,
 
 #define VT_GEMM_SWEEP_MAX 1024
 #define VT_GEMM_SWEEP_KEEP 6
+_Static_assert(VT_GEMM_SWEEP_KEEP == 6, "c8a_vit_sweep_keep_* and c8a_vit_retime_step hard-code six finalists");
 #define VT_GEMM_SWEEP_BAIL 1.35f
 #define VT_GEMM_SWEEP_MS_DEFAULT 1000L
+
+static inline uint32_t rt_vit_f2u(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4u);
+    return u;
+}
+static inline float rt_vit_u2f(uint32_t u) {
+    float f = 0.f;
+    memcpy(&f, &u, 4u);
+    return f;
+}
 
 static void rt_vit_retime_finalists(RtState *st, VtGemmEntry *e, const RtLtAlgo *keep, const size_t *keep_ws,
                                     const float *keep_ms, int nkeep, CUdeviceptr a, CUdeviceptr b, CUdeviceptr d,
                                     CUdeviceptr ws, CUevent ev0, CUevent ev1, int64_t deadline, float *best) {
-    bool any_retimed = false, incumbent_valid = isfinite(*best), failed[VT_GEMM_SWEEP_KEEP] = {0};
-    float best_rt_ms = INFINITY; RtLtAlgo best_rt_algo; size_t best_rt_ws = 0; memset(&best_rt_algo, 0, sizeof(best_rt_algo));
+    C8aVitRetimeSt rs = {.best_bits = rt_vit_f2u(*best), .best_rt_bits = 0x7f800000u,
+                         .e_algo_ws = (uint64_t)e->algo_ws, .flags = isfinite(*best) ? 2u : 0u, .nkeep = nkeep};
+    int64_t kal = (int64_t)(sizeof(RtLtAlgo) * (size_t)nkeep), kwl = (int64_t)(sizeof(size_t) * (size_t)nkeep);
+    int64_t kml = (int64_t)(sizeof(float) * (size_t)nkeep);
     for (int q = 0; q < nkeep; ++q) {
         if (deadline > 0 && rt_vit_now_ns() >= deadline) break;
         bool timed_out = false;
         float ms = rt_vit_gemm_time(st, e, &keep[q], keep_ws[q], a, b, d, ws, ev0, ev1, 7, 0.f, deadline, &timed_out);
         if (timed_out) break;
-        if (!isfinite(ms)) {
-            if (q < VT_GEMM_SWEEP_KEEP) failed[q] = true;
-            if (incumbent_valid && memcmp(&keep[q], &e->algo, sizeof(RtLtAlgo)) == 0) {
-                if (isfinite(best_rt_ms)) { *best = best_rt_ms; e->algo = best_rt_algo; e->algo_ws = best_rt_ws; }
-                else { *best = INFINITY; incumbent_valid = false; memset(&e->algo, 0, sizeof(e->algo)); e->algo_ws = 0; }
-            }
-            continue;
-        }
-        any_retimed = true;
-        if (ms < best_rt_ms) { best_rt_ms = ms; best_rt_algo = keep[q]; best_rt_ws = keep_ws[q]; }
-        if (ms < *best) { *best = ms; e->algo = keep[q]; e->algo_ws = keep_ws[q]; incumbent_valid = true; }
+        rs.q = q;
+        rs.ms_bits = rt_vit_f2u(ms);
+        (void)c8a_vit_retime_step(0, (uint8_t *)&rs, (int64_t)sizeof(rs), (const uint8_t *)keep, kal,
+                                  (const uint8_t *)keep_ws, kwl, (const uint8_t *)keep_ms, kml,
+                                  (uint8_t *)&e->algo, (int64_t)sizeof(e->algo));
         if (deadline > 0 && rt_vit_now_ns() >= deadline) break;
     }
-    if (!any_retimed) {
-        for (int q = 0; q < nkeep; ++q) {
-            bool is_f = (q < VT_GEMM_SWEEP_KEEP && failed[q]);
-            for (int f = 0; !is_f && f < nkeep && f < VT_GEMM_SWEEP_KEEP; ++f)
-                if (failed[f] && memcmp(&keep[q], &keep[f], sizeof(RtLtAlgo)) == 0) is_f = true;
-            if (!is_f && isfinite(keep_ms[q]) && keep_ms[q] < *best) { *best = keep_ms[q]; e->algo = keep[q]; e->algo_ws = keep_ws[q]; }
-        }
-    }
+    (void)c8a_vit_retime_step(1, (uint8_t *)&rs, (int64_t)sizeof(rs), (const uint8_t *)keep, kal,
+                              (const uint8_t *)keep_ws, kwl, (const uint8_t *)keep_ms, kml,
+                              (uint8_t *)&e->algo, (int64_t)sizeof(e->algo));
+    *best = rt_vit_u2f(rs.best_bits);
+    e->algo_ws = (size_t)rs.e_algo_ws;
 }
 
 typedef cublasStatus_t (*VtLtAlgoIdsFn)(RtLtHandle, int, int, int, int, int, int, int, int *, int *);
@@ -395,11 +439,9 @@ static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdevi
     VtLtAlgoCapFn cap = (VtLtAlgoCapFn)dlsym(lt->lib, "cublasLtMatmulAlgoCapGetAttribute");
     if (!get_ids || !init || !cap) return;
     const char *benv = getenv("ALIEN_ML_VIT_GEMM_SWEEP_MS");
-    long budget_ms = benv && benv[0] ? strtol(benv, NULL, 10) : VT_GEMM_SWEEP_MS_DEFAULT;
-    if (budget_ms <= 0) budget_ms = VT_GEMM_SWEEP_MS_DEFAULT;
-    if (budget_ms > 3600000L) budget_ms = 3600000L;
-    const int64_t deadline = rt_vit_now_ns() + (int64_t)budget_ms * 1000000LL;
-    const int64_t screen_deadline = deadline - (budget_ms >= 750 ? 150000000LL : (int64_t)budget_ms * 200000LL);
+    C8aVitIo8 bio = {{(benv && benv[0]) ? 1 : 0, (benv && benv[0]) ? (int64_t)strtol(benv, NULL, 10) : 0, rt_vit_now_ns(), 0, 0, 0, 0, 0}};
+    (void)c8a_vit_sweep_budget((uint8_t *)&bio, (int64_t)sizeof(bio));
+    const int64_t deadline = bio.v[4], screen_deadline = bio.v[5];
     enum { COMPUTE_32F = 68, R_32F = 0, R_16BF = 14, CAP_SPLITK = 0, CAP_RED = 1, CAP_SWZ = 2, CAP_TILES = 6,
            CAP_STAGES = 13, CFG_TILE = 1, CFG_SPLITK = 2, CFG_RED = 3, CFG_SWZ = 4, CFG_STAGES = 6 };
     const int adt = e->dt == DT_F32 ? R_32F : R_16BF, odt = e->out_dt == DT_F32 ? R_32F : R_16BF;
@@ -407,8 +449,9 @@ static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdevi
     if (get_ids(lt->handle, COMPUTE_32F, R_32F, adt, adt, odt, odt, 128, ids, &nids) != CUBLAS_STATUS_SUCCESS) return;
     if (nids > 128) nids = 128;
     RtLtAlgo keep[VT_GEMM_SWEEP_KEEP]; size_t keep_ws[VT_GEMM_SWEEP_KEEP]; float keep_ms[VT_GEMM_SWEEP_KEEP];
-    int nkeep = 0, tried = 0; bool stop = false; float sbest = *best;
-    static const int splits[] = {1, 2, 3, 4, 5, 6, 8, 9};
+    C8aVitIo8 kio = {{0, (int64_t)rt_vit_f2u(*best), 0, 0, 0, 0, 0, 0}};
+    int tried = 0;
+    bool stop = false;
     for (int ii = 0; ii < nids && !stop; ++ii) {
         RtLtAlgo base; if (init(lt->handle, COMPUTE_32F, R_32F, adt, adt, odt, odt, ids[ii], &base) != CUBLAS_STATUS_SUCCESS) continue;
         int tiles[64], stages[64], splitk = 0, swz = 0, ntile = 0, nst = 0; uint32_t red_mask = 0; size_t sz = 0;
@@ -419,47 +462,61 @@ static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdevi
         if (ntile <= 0) { tiles[0] = 0; ntile = 1; }
         if (nst <= 0) { stages[0] = 0; nst = 1; }
         (void)cap(&base, CAP_SPLITK, &splitk, sizeof(splitk), &sz); (void)cap(&base, CAP_SWZ, &swz, sizeof(swz), &sz); (void)cap(&base, CAP_RED, &red_mask, sizeof(red_mask), &sz);
-        for (int ti = ntile - 1; ti >= 0 && !stop; --ti)
-            for (int g = 0; g < nst && !stop; ++g)
-                for (int si = 0; si < 8 && !stop; ++si)
-                    for (int sw = 0; sw <= (swz ? 1 : 0) && !stop; ++sw)
-                        for (uint32_t red = 1; red <= 2 && !stop; ++red) {
-                            if (tried >= VT_GEMM_SWEEP_MAX || rt_vit_now_ns() > screen_deadline) { stop = true; break; }
-                            int sk = splits[si];
-                            if ((force_sk && sk <= 1) || (sk > 1 && (!splitk || !(red_mask & red))) ||
-                                (sk > 1 && e->out_dt == DT_BF16 && red != (uint32_t)RT_LT_RED_COMPUTE_TYPE) || (sk == 1 && red != 1)) continue;
-                            uint32_t r2 = sk > 1 ? red : 0u; RtLtAlgo cfg = base; RtLtHeuristic chk; memset(&chk, 0, sizeof(chk));
-                            if (lt->algo_cfg_set(&cfg, CFG_TILE, &tiles[ti], sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
-                                lt->algo_cfg_set(&cfg, CFG_STAGES, &stages[g], sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
-                                lt->algo_cfg_set(&cfg, CFG_SPLITK, &sk, sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
-                                lt->algo_cfg_set(&cfg, CFG_SWZ, &sw, sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
-                                lt->algo_cfg_set(&cfg, CFG_RED, &r2, sizeof(r2)) != CUBLAS_STATUS_SUCCESS) continue;
-                            if (rt_vit_now_ns() > screen_deadline) { stop = true; break; }
-                            if (lt->algo_check(lt->handle, e->op, e->first, e->second, e->out, e->out, &cfg, &chk) != CUBLAS_STATUS_SUCCESS ||
-                                chk.state != CUBLAS_STATUS_SUCCESS || (int64_t)chk.workspace_size > e->ws) continue;
-                            if (rt_vit_now_ns() >= screen_deadline) { stop = true; break; }
-                            ++tried; bool screen_to = false;
-                            float ms = rt_vit_gemm_time(st, e, &cfg, chk.workspace_size, a, b, d, ws, ev0, ev1, 3, VT_GEMM_SWEEP_BAIL * sbest, screen_deadline, &screen_to);
-                            if (screen_to) { stop = true; break; }
-                            if (!isfinite(ms)) continue;
-                            if (ms < sbest) sbest = ms;
-                            int at = nkeep < VT_GEMM_SWEEP_KEEP ? nkeep++ : -1;
-                            if (at < 0) {
-                                int worst = 0; for (int q = 1; q < nkeep; ++q) if (keep_ms[q] > keep_ms[worst]) worst = q;
-                                if (ms >= keep_ms[worst]) continue;
-                                at = worst;
-                            }
-                            keep[at] = cfg; keep_ws[at] = chk.workspace_size; keep_ms[at] = ms;
-                        }
-    }
-    for (int i = 0; i < nkeep; ++i)
-        for (int j = i + 1; j < nkeep; ++j)
-            if (keep_ms[j] < keep_ms[i]) {
-                RtLtAlgo ta = keep[i]; keep[i] = keep[j]; keep[j] = ta;
-                size_t tw = keep_ws[i]; keep_ws[i] = keep_ws[j]; keep_ws[j] = tw;
-                float tm = keep_ms[i]; keep_ms[i] = keep_ms[j]; keep_ms[j] = tm;
+        C8aVitSweepSt sst = {ntile - 1, 0, 0, 0, 1, ntile, nst, swz ? 1 : 0, splitk, (int64_t)red_mask,
+                             (force_sk ? 1 : 0) | (e->out_dt == DT_BF16 ? 2 : 0)};
+        C8aVitIo8 tup = {0};
+        while (!stop) {
+            if (tried >= VT_GEMM_SWEEP_MAX || rt_vit_now_ns() > screen_deadline) {
+                stop = true;
+                break;
             }
+            if (!c8a_vit_sweep_next((uint8_t *)&sst, (int64_t)sizeof(sst), (uint8_t *)&tup, (int64_t)sizeof(tup))) break;
+            int ti = (int)tup.v[0], g = (int)tup.v[1], sk = (int)tup.v[2], sw = (int)tup.v[3];
+            uint32_t r2 = (uint32_t)tup.v[4];
+            RtLtAlgo cfg = base;
+            RtLtHeuristic chk;
+            memset(&chk, 0, sizeof(chk));
+            if (lt->algo_cfg_set(&cfg, CFG_TILE, &tiles[ti], sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
+                lt->algo_cfg_set(&cfg, CFG_STAGES, &stages[g], sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
+                lt->algo_cfg_set(&cfg, CFG_SPLITK, &sk, sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
+                lt->algo_cfg_set(&cfg, CFG_SWZ, &sw, sizeof(int)) != CUBLAS_STATUS_SUCCESS ||
+                lt->algo_cfg_set(&cfg, CFG_RED, &r2, sizeof(r2)) != CUBLAS_STATUS_SUCCESS) continue;
+            if (rt_vit_now_ns() > screen_deadline) {
+                stop = true;
+                break;
+            }
+            if (lt->algo_check(lt->handle, e->op, e->first, e->second, e->out, e->out, &cfg, &chk) != CUBLAS_STATUS_SUCCESS ||
+                chk.state != CUBLAS_STATUS_SUCCESS || (int64_t)chk.workspace_size > e->ws) continue;
+            if (rt_vit_now_ns() >= screen_deadline) {
+                stop = true;
+                break;
+            }
+            ++tried;
+            bool screen_to = false;
+            float ms = rt_vit_gemm_time(st, e, &cfg, chk.workspace_size, a, b, d, ws, ev0, ev1, 3,
+                                        VT_GEMM_SWEEP_BAIL * rt_vit_u2f((uint32_t)kio.v[1]), screen_deadline, &screen_to);
+            if (screen_to) {
+                stop = true;
+                break;
+            }
+            kio.v[2] = (int64_t)chk.workspace_size;
+            kio.v[3] = (int64_t)rt_vit_f2u(ms);
+            (void)c8a_vit_sweep_keep_insert((uint8_t *)keep, (int64_t)sizeof(keep), (uint8_t *)keep_ws, (int64_t)sizeof(keep_ws),
+                                            (uint8_t *)keep_ms, (int64_t)sizeof(keep_ms), (const uint8_t *)&cfg, (int64_t)sizeof(cfg),
+                                            (uint8_t *)&kio, (int64_t)sizeof(kio));
+        }
+    }
+    int nkeep = (int)kio.v[0];
+    (void)c8a_vit_sweep_keep_sort((uint8_t *)keep, (int64_t)sizeof(keep), (uint8_t *)keep_ws, (int64_t)sizeof(keep_ws),
+                                  (uint8_t *)keep_ms, (int64_t)sizeof(keep_ms), nkeep);
     rt_vit_retime_finalists(st, e, keep, keep_ws, keep_ms, nkeep, a, b, d, ws, ev0, ev1, deadline, best);
+}
+
+static bool rt_vit_candidate(const struct RtCublasLt *lt, const VtGemmEntry *e, const RtLtHeuristic *h, bool force) {
+    if (h->state != CUBLAS_STATUS_SUCCESS || h->workspace_size > (size_t)e->ws) return false;
+    if (rt_vit_bf16_bad_splitk(lt, &h->algo, e->out_dt)) return false;
+    return c8a_vit_gemm_cand_ok(h->state, h->workspace_size, e->ws, 0, force,
+                                force ? rt_vit_algo_splitk(lt, &h->algo, NULL) : 2);
 }
 
 static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdeviceptr a, CUdeviceptr b,
@@ -470,21 +527,19 @@ static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdevi
     if (!st->cu.cuEventCreate || !st->cu.cuEventRecord || !st->cu.cuEventSynchronize || !st->cu.cuEventElapsedTime || !st->cu.cuEventDestroy_v2) {
         VT_ERR("ERR_UNSUPPORTED", "VIT_GEMM: CUDA events unavailable"); return false;
     }
-    if (s != CUBLAS_STATUS_SUCCESS || count <= 0 || st->cu.cuEventCreate(&ev0, 0) != CUDA_SUCCESS || st->cu.cuEventCreate(&ev1, 0) != CUDA_SUCCESS) {
+    if (s != CUBLAS_STATUS_SUCCESS || count <= 0 || count > VT_GEMM_CANDS || st->cu.cuEventCreate(&ev0, 0) != CUDA_SUCCESS || st->cu.cuEventCreate(&ev1, 0) != CUDA_SUCCESS) {
         if (ev0) st->cu.cuEventDestroy_v2(ev0);
         VT_ERR("ERR_UNSUPPORTED", "VIT_GEMM: no cuBLASLt heuristic for %dx%dx%d", e->m, e->n, e->k); return false;
     }
     const bool force_sk = rt_vit_force_splitk_test(e);
     for (int i = 0; i < count; ++i) {
-        if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws ||
-            rt_vit_bf16_bad_splitk(lt, &cand[i].algo, e->out_dt) || (force_sk && rt_vit_algo_splitk(lt, &cand[i].algo, NULL) < 2)) continue;
+        if (!rt_vit_candidate(lt, e, &cand[i], force_sk)) continue;
         for (int r = 0; r < 12; ++r) (void)rt_vit_gemm_run(st, e, &cand[i].algo, cand[i].workspace_size, a, b, d, ws);
         (void)st->cu.cuStreamSynchronize(st->cu.stream); break;
     }
     float best = INFINITY;
     for (int i = 0; i < count; ++i) {
-        if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws ||
-            rt_vit_bf16_bad_splitk(lt, &cand[i].algo, e->out_dt) || (force_sk && rt_vit_algo_splitk(lt, &cand[i].algo, NULL) < 2)) continue;
+        if (!rt_vit_candidate(lt, e, &cand[i], force_sk)) continue;
         float ms = rt_vit_gemm_time(st, e, &cand[i].algo, cand[i].workspace_size, a, b, d, ws, ev0, ev1, 7, 0.f, 0, NULL);
         if (ms < best) { best = ms; e->algo = cand[i].algo; e->algo_ws = cand[i].workspace_size; }
     }
@@ -541,13 +596,13 @@ static VtGemmEntry *rt_vit_gemm_entry(RtState *st, VtGemmEntry key, CUdeviceptr 
 static bool rt_vit_gemm(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
     XfArg a[6]; RtVitSlotDesc ds[6]; RtVitArgsDesc ar = {0}; RtVitPlanDesc pl;
     int m = 0, n = 0, k = 0, ta = 0, tb = 0;
-    int ep = ntoks == 15 ? (int)vit_as_epilogue_id((const uint8_t *)toks[14], (int64_t)strlen(toks[14])) : 0;
+    int ep = ntoks == 15 ? (int)vit_as_epilogue_id((const uint8_t *)toks[14], (int64_t)strnlen(toks[14], 16)) : 0;
     if (ntoks != 15 || !ep || !rt_vit_load_args(st, toks, 3, 6, a, ds, errcode, errbuf, errsz) ||
         !rt_xf_int(toks[9], 1, XF_MAX_DIM, &m) || !rt_xf_int(toks[10], 1, XF_MAX_DIM, &n) ||
         !rt_xf_int(toks[11], 1, XF_MAX_DIM, &k) || !rt_xf_int(toks[12], 0, 1, &ta) || !rt_xf_int(toks[13], 0, 1, &tb) || (n & 7)) {
         VT_ERR("ERR_PARSE", "VIT_GEMM: bad args"); return false;
     }
-    if (a[0].present && a[0].dt == DT_F32 && (ep == RT_LT_GELU_BIAS || ep == RT_LT_GELU_AUX_BIAS || ep == RT_LT_DGELU_BGRAD)) {
+    if (c8a_vit_fp32_epi_bad(a[0].present ? 1 : 0, (int64_t)a[0].dt, ep)) {
         VT_ERR("ERR_UNSUPPORTED", "VIT_GEMM: FP32 GELU/dGELU epilogues disallowed"); return false;
     }
     char lt_err[256] = {0};
@@ -574,114 +629,108 @@ static bool rt_vit_gemm(RtState *st, char **toks, int ntoks, char *errcode, char
 
 static int rt_cuda_vit_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                     char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "VIT_", 4) != 0) return 0;
+    C8aVitIo16 vm = {0};
+    int64_t mr = c8a_vit_match_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 32), (int64_t)ntoks, (uint8_t *)&vm, (int64_t)sizeof(vm));
+    if (mr == 0) return 0;
     if (!rt_vit_load(st, errcode, errbuf, errsz)) return -1;
-    XfArg a[11]; RtVitSlotDesc ds[11]; RtVitArgsDesc ar = {0}; RtVitPlanDesc pl; CUdeviceptr p[11];
-    int m = 0, n = 0, ld = 0, emb = 0; double eps = 0.0; bool ok = false;
-    if (strcmp(verb, "VIT_PREPARE") == 0) { ok = ntoks == 3; if (!ok) VT_ERR("ERR_PARSE", "VIT_PREPARE"); }
-    else if (strcmp(verb, "VIT_ADAMW") == 0) ok = rt_vit_adamw(st, toks, ntoks, errcode, errbuf, errsz);
-    else if (strcmp(verb, "VIT_GEMM") == 0) ok = rt_vit_gemm(st, toks, ntoks, errcode, errbuf, errsz);
-    else if (strcmp(verb, "VIT_PATCHIFY") == 0) {
-        if (ntoks == 6 && rt_vit_load_args(st, toks, 3, 2, a, ds, errcode, errbuf, errsz) && rt_xf_int(toks[5], 1, 65536, &m)) {
-            ar.d[0] = m; if (rt_vit_plan(1, &ar, ds, 2, &pl, verb, errcode, errbuf, errsz)) {
-                p[0] = a[0].ptr; p[1] = a[1].ptr; void *pr[] = {&p[0], &p[1], &m};
-                ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 1u, 256u, 0u, pr, errcode, errbuf, errsz);
-            }
-        } else VT_ERR("ERR_PARSE", "VIT_PATCHIFY img out B");
-    } else if (strcmp(verb, "VIT_LN") == 0) {
-        if (ntoks == 16 && rt_vit_load_args(st, toks, 3, 10, a, ds, errcode, errbuf, errsz) &&
-            rt_xf_int(toks[13], 1, XF_MAX_DIM / VT_HID, &m) && rt_xf_f64(toks[14], &eps) && eps > 0.0 && eps < 1.0 && rt_xf_int(toks[15], 0, 1, &emb)) {
-            ar.d[0] = m; ar.d[1] = emb; if (rt_vit_plan(2, &ar, ds, 10, &pl, verb, errcode, errbuf, errsz)) {
-                for (int i = 0; i < 10; ++i) p[i] = rt_xf_p(&a[i]);
-                float fe = (float)eps; void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9], &m, &fe};
-                ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 1u, 256u, 0u, pr, errcode, errbuf, errsz);
-            }
-        } else VT_ERR("ERR_PARSE", "VIT_LN");
-    } else if (strcmp(verb, "VIT_ATTN_FWD") == 0) {
-        memset(a, 0, sizeof(a)); memset(ds, 0, sizeof(ds));
-        if ((ntoks == 7 || ntoks == 8) && rt_vit_load_args(st, toks, 3, 3, a, ds, errcode, errbuf, errsz) &&
-            rt_xf_int(toks[6], 1, 65535, &m) && (ntoks == 7 || rt_vit_load_args(st, toks, 7, 1, &a[3], &ds[3], errcode, errbuf, errsz))) {
-            ar.d[0] = m; if (rt_vit_plan(3, &ar, ds, 4, &pl, verb, errcode, errbuf, errsz)) {
-                for (int i = 0; i < 4; ++i) p[i] = rt_xf_p(&a[i]);
-                float sc = a[0].dt == DT_BF16 ? (float)(0.125 * 1.4426950408889634) : 0.125f;
-                void *pr[] = {&p[0], &p[1], &p[2], &sc}, *sp[] = {&p[0], &p[1], &p[2], &sc, &p[3]}, *cp[] = {&p[3], &p[1], &p[2], &m};
-                ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.gz, (unsigned)pl.bx,
-                                   (unsigned)pl.smem, pl.fn_idx2 >= 0 ? sp : pr, errcode, errbuf, errsz);
-                if (ok && pl.fn_idx2 >= 0)
-                    ok = rt_xf_launch_after_write(st, rt_vit_launch(st, (int)pl.fn_idx2, (unsigned)pl.gx2, 1u, 1u, (unsigned)pl.bx2, 0u, cp, errcode, errbuf, errsz), true);
-            }
-        } else VT_ERR("ERR_PARSE", "VIT_ATTN_FWD");
-    } else if (strcmp(verb, "VIT_TRANSPOSE") == 0) {
-        if (ntoks == 7 && rt_vit_load_args(st, toks, 3, 2, a, ds, errcode, errbuf, errsz) &&
-            rt_xf_int(toks[5], 1, 65535 * 32, &m) && rt_xf_int(toks[6], 1, 1 << 24, &n)) {
-            ar.d[0] = m; ar.d[1] = n; if (rt_vit_plan(4, &ar, ds, 2, &pl, verb, errcode, errbuf, errsz)) {
-                p[0] = a[0].ptr; p[1] = a[1].ptr; void *pr[] = {&p[0], &p[1], &m, &n};
-                ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 256u, 0u, pr, errcode, errbuf, errsz);
-            }
-        } else VT_ERR("ERR_PARSE", "VIT_TRANSPOSE");
-    } else if (strcmp(verb, "VIT_ATTN_BWD") == 0) {
-        if (ntoks == 10 && rt_vit_load_args(st, toks, 3, 6, a, ds, errcode, errbuf, errsz) && rt_xf_int(toks[9], 1, 65535, &m)) {
-            ar.d[0] = m; if (rt_vit_plan(5, &ar, ds, 6, &pl, verb, errcode, errbuf, errsz)) {
-                for (int i = 0; i < 6; ++i) p[i] = a[i].ptr;
-                bool bf = a[0].dt == DT_BF16; CUdeviceptr delta = p[5] + (CUdeviceptr)pl.aux0;
-                int rows = m * VT_HEADS * VT_TOK, mi = m * VT_TOK;
-                float sl2 = (float)(0.125 * 1.4426950408889634), sc = 0.125f;
-                void *dp[] = {&p[1], &p[2], &delta, &rows}, *fp[] = {&p[5], &p[4], &mi, &sc};
-                void *bp32[] = {&p[0], &p[2], &p[3], &delta, &p[4], &p[5], &sc}, *bp16[] = {&p[0], &p[2], &p[3], &delta, &p[4], &p[5], &sl2, &sc};
-                ok = rt_vit_launch(st, bf ? VT_FN_DELTA_BF16 : VT_FN_DELTA_F32, (unsigned)((rows + 7) / 8), 1u, 1u, 256u, 0u, dp, errcode, errbuf, errsz);
-                if (ok && bf) { XfArg av = a[5]; ok = rt_xf_launch_after_write(st, rt_xf_memset0(st, &av, pl.aux1, errcode, errbuf, errsz), true); }
-                if (ok) ok = rt_xf_launch_after_write(st, rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.gz, 128u, (unsigned)pl.smem, bf ? bp16 : bp32, errcode, errbuf, errsz), true);
-                if (ok) ok = rt_xf_launch_after_write(st, rt_vit_launch(st, (int)pl.fn_idx2, (unsigned)pl.gx2, 1u, 1u, 256u, 0u, fp, errcode, errbuf, errsz), true);
-            }
-        } else VT_ERR("ERR_PARSE", "VIT_ATTN_BWD");
-    } else if (strcmp(verb, "VIT_LN_BWD") == 0) {
-        if (ntoks == 15 && rt_vit_load_args(st, toks, 3, 11, a, ds, errcode, errbuf, errsz) && rt_xf_int(toks[14], 1, XF_MAX_DIM / VT_HID, &m)) {
-            ar.d[0] = m; if (rt_vit_plan(6, &ar, ds, 11, &pl, verb, errcode, errbuf, errsz)) {
-                for (int i = 0; i < 11; ++i) p[i] = rt_xf_p(&a[i]);
-                void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[10], &m};
-                ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 1u, 256u, 0u, pr, errcode, errbuf, errsz) &&
-                     rt_vit_part_reduce(st, p[10], (int)pl.aux0, 3, VT_HID, p[7], p[8], p[9], errcode, errbuf, errsz);
-            }
-        } else VT_ERR("ERR_PARSE", "VIT_LN_BWD");
-    } else if (strcmp(verb, "VIT_COLSUM") == 0) {
-        if (ntoks == 9 && rt_vit_load_args(st, toks, 3, 2, a, ds, errcode, errbuf, errsz) &&
-            rt_vit_load_args(st, toks, 8, 1, &a[2], &ds[2], errcode, errbuf, errsz) &&
-            rt_xf_int(toks[5], 1, 65535 * 64, &m) && rt_xf_int(toks[6], 2, 1 << 20, &n) && rt_xf_int(toks[7], n, 1 << 24, &ld)) {
-            ar.d[0] = m; ar.d[1] = n; ar.d[2] = ld; if (rt_vit_plan(7, &ar, ds, 3, &pl, verb, errcode, errbuf, errsz)) {
-                p[0] = a[0].ptr; p[1] = a[1].ptr; p[2] = a[2].ptr; void *cp[] = {&p[0], &m, &n, &ld, &p[2]};
-                ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 256u, 0u, cp, errcode, errbuf, errsz) &&
-                     rt_vit_part_reduce(st, p[2], (int)pl.aux0, 1, n, p[1], 0, 0, errcode, errbuf, errsz);
-            }
-        } else VT_ERR("ERR_PARSE", "VIT_COLSUM");
-    } else if (strcmp(verb, "VIT_EMBED_BWD") == 0) {
-        if (ntoks == 8 && rt_vit_load_args(st, toks, 3, 4, a, ds, errcode, errbuf, errsz) && rt_xf_int(toks[7], 1, 65535, &m)) {
-            ar.d[0] = m; if (rt_vit_plan(8, &ar, ds, 4, &pl, verb, errcode, errbuf, errsz)) {
-                for (int i = 0; i < 4; ++i) p[i] = a[i].ptr;
-                void *pr[] = {&p[0], &p[1], &p[2], &p[3], &m};
-                ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 1u, 96u, 0u, pr, errcode, errbuf, errsz);
-            }
-        } else VT_ERR("ERR_PARSE", "VIT_EMBED_BWD");
-    } else if (strcmp(verb, "VIT_BIAS_GELU") == 0) {
-        if (ntoks == 8 && rt_vit_load_args(st, toks, 3, 3, a, ds, errcode, errbuf, errsz) &&
-            rt_xf_int(toks[6], 1, XF_MAX_DIM, &m) && rt_xf_int(toks[7], 4, 1 << 20, &n)) {
-            ar.d[0] = m; ar.d[1] = n; if (rt_vit_plan(10, &ar, ds, 3, &pl, verb, errcode, errbuf, errsz)) {
-                for (int i = 0; i < 3; ++i) p[i] = a[i].ptr;
-                void *pr[] = {&p[0], &p[1], &p[2], &m, &n};
-                ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 1u, 256u, 0u, pr, errcode, errbuf, errsz);
-            }
-        } else VT_ERR("ERR_PARSE", "VIT_BIAS_GELU");
-    } else if (strcmp(verb, "VIT_DGELU_BGRAD") == 0) {
-        if (ntoks == 10 && rt_vit_load_args(st, toks, 3, 5, a, ds, errcode, errbuf, errsz) &&
-            rt_xf_int(toks[8], 1, 65535 * 64, &m) && rt_xf_int(toks[9], 4, 1 << 20, &n)) {
-            ar.d[0] = m; ar.d[1] = n; if (rt_vit_plan(11, &ar, ds, 5, &pl, verb, errcode, errbuf, errsz)) {
-                for (int i = 0; i < 5; ++i) p[i] = rt_xf_p(&a[i]);
-                void *pr[] = {&p[0], &p[1], &p[2], &p[4], &m, &n};
-                ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 128u, 0u, pr, errcode, errbuf, errsz) &&
-                     rt_vit_part_reduce(st, p[4], (int)pl.aux0, 1, n, p[3], 0, 0, errcode, errbuf, errsz);
-            }
-        } else VT_ERR("ERR_PARSE", "VIT_DGELU_BGRAD");
-    } else {
+    if (mr < 0) {
         VT_ERR("ERR_PARSE", "unknown ViT verb %s", verb);
+        return -1;
+    }
+    int vi = (int)vm.v[0], pop = (int)vm.v[1], ns = (int)vm.v[2], ioff = (int)vm.v[4], ni = (int)vm.v[5], fl = (int)vm.v[13];
+    bool arity_ok = vm.v[3] != 0;
+    if (vi == 0) {
+        if (!arity_ok)
+            VT_ERR("ERR_PARSE", "VIT_PREPARE");
+        return arity_ok ? 1 : -1;
+    }
+    if (vi == 1) return rt_vit_adamw(st, toks, ntoks, errcode, errbuf, errsz) ? 1 : -1;
+    if (vi == 2) return rt_vit_gemm(st, toks, ntoks, errcode, errbuf, errsz) ? 1 : -1;
+    XfArg a[11] = {0};
+    RtVitSlotDesc ds[11] = {0};
+    RtVitArgsDesc ar = {0};
+    RtVitPlanDesc pl;
+    CUdeviceptr p[11] = {0};
+    int iv[3] = {0}, emb = 0;
+    double eps = 0.0;
+    int load_n = (vi == 9) ? 2 : ns;
+    if (!arity_ok || !rt_vit_load_args(st, toks, 3, load_n, a, ds, errcode, errbuf, errsz) ||
+        (vi == 9 && !rt_vit_load_args(st, toks, 8, 1, &a[2], &ds[2], errcode, errbuf, errsz))) goto parse_error;
+    for (int i = 0; i < ni; ++i) {
+        int lo = (fl & 2) && i == 2 ? iv[1] : (int)vm.v[6 + i * 2];
+        if (!rt_xf_int(toks[ioff + i], lo, (int)vm.v[7 + i * 2], &iv[i])) goto parse_error;
+        ar.d[i] = iv[i];
+    }
+    if ((vi == 5 && ntoks == 8 && !rt_vit_load_args(st, toks, 7, 1, &a[3], &ds[3], errcode, errbuf, errsz)) ||
+        ((fl & 1) && (!rt_xf_f64(toks[14], &eps) || !(eps > 0.0 && eps < 1.0) || !rt_xf_int(toks[15], 0, 1, &emb)))) {
+parse_error:
+        VT_ERR("ERR_PARSE", "%s", vi == 3 ? "VIT_PATCHIFY img out B" : verb);
+        return -1;
+    }
+    if (fl & 1) ar.d[1] = emb;
+    if (!rt_vit_plan(pop, &ar, ds, vi == 5 ? 4 : ns, &pl, verb, errcode, errbuf, errsz)) return -1;
+    for (int i = 0; i < 11; ++i)
+        p[i] = rt_xf_p(&a[i]);
+    if (fl & 4) {
+        void *pr[8];
+        int np = 0;
+        for (int i = 0; i < ns; ++i)
+            pr[np++] = &p[i];
+        for (int i = 0; i < ni; ++i)
+            pr[np++] = &iv[i];
+        return rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)(vi == 6 ? pl.gy : 1), 1u, (unsigned)vm.v[12], 0u, pr, errcode, errbuf, errsz) ? 1 : -1;
+    }
+    bool ok = false;
+    switch (vi) {
+        case 4: {
+            float fe = (float)eps;
+            void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9], &iv[0], &fe};
+            ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 1u, 256u, 0u, pr, errcode, errbuf, errsz);
+            break;
+        }
+        case 5: {
+            float sc = a[0].dt == DT_BF16 ? (float)(0.125 * 1.4426950408889634) : 0.125f;
+            void *pr[] = {&p[0], &p[1], &p[2], &sc}, *sp[] = {&p[0], &p[1], &p[2], &sc, &p[3]}, *cp[] = {&p[3], &p[1], &p[2], &iv[0]};
+            ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.gz, (unsigned)pl.bx,
+                               (unsigned)pl.smem, pl.fn_idx2 >= 0 ? sp : pr, errcode, errbuf, errsz);
+            if (ok && pl.fn_idx2 >= 0)
+                ok = rt_xf_launch_after_write(st, rt_vit_launch(st, (int)pl.fn_idx2, (unsigned)pl.gx2, 1u, 1u, (unsigned)pl.bx2, 0u, cp, errcode, errbuf, errsz), true);
+            break;
+        }
+        case 7: {
+            bool bf = a[0].dt == DT_BF16;
+            CUdeviceptr delta = p[5] + (CUdeviceptr)pl.aux0;
+            int rows = iv[0] * VT_HEADS * VT_TOK, mi = iv[0] * VT_TOK;
+            float sl2 = (float)(0.125 * 1.4426950408889634), sc = 0.125f;
+            void *dp[] = {&p[1], &p[2], &delta, &rows}, *fp[] = {&p[5], &p[4], &mi, &sc};
+            void *bp32[] = {&p[0], &p[2], &p[3], &delta, &p[4], &p[5], &sc}, *bp16[] = {&p[0], &p[2], &p[3], &delta, &p[4], &p[5], &sl2, &sc};
+            ok = rt_vit_launch(st, bf ? VT_FN_DELTA_BF16 : VT_FN_DELTA_F32, (unsigned)((rows + 7) / 8), 1u, 1u, 256u, 0u, dp, errcode, errbuf, errsz);
+            if (ok && bf) {
+                XfArg av = a[5];
+                ok = rt_xf_launch_after_write(st, rt_xf_memset0(st, &av, pl.aux1, errcode, errbuf, errsz), true);
+            }
+            if (ok) ok = rt_xf_launch_after_write(st, rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.gz, 128u, (unsigned)pl.smem, bf ? bp16 : bp32, errcode, errbuf, errsz), true);
+            if (ok) ok = rt_xf_launch_after_write(st, rt_vit_launch(st, (int)pl.fn_idx2, (unsigned)pl.gx2, 1u, 1u, 256u, 0u, fp, errcode, errbuf, errsz), true);
+            break;
+        }
+        case 8: {
+            void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[10], &iv[0]};
+            ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 1u, 256u, 0u, pr, errcode, errbuf, errsz) &&
+                 rt_vit_part_reduce(st, p[10], (int)pl.aux0, 3, VT_HID, p[7], p[8], p[9], errcode, errbuf, errsz);
+            break;
+        }
+        case 9: {
+            void *cp[] = {&p[0], &iv[0], &iv[1], &iv[2], &p[2]};
+            ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 256u, 0u, cp, errcode, errbuf, errsz) &&
+                 rt_vit_part_reduce(st, p[2], (int)pl.aux0, 1, iv[1], p[1], 0, 0, errcode, errbuf, errsz);
+            break;
+        }
+        default: {
+            void *pr[] = {&p[0], &p[1], &p[2], &p[4], &iv[0], &iv[1]};
+            ok = rt_vit_launch(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 128u, 0u, pr, errcode, errbuf, errsz) &&
+                 rt_vit_part_reduce(st, p[4], (int)pl.aux0, 1, iv[1], p[3], 0, 0, errcode, errbuf, errsz);
+            break;
+        }
     }
     return ok ? 1 : -1;
 }

@@ -1184,6 +1184,21 @@
           (list "ext/ml/kernels/rt_w8f_shampoo_pretrain_leaves_c.aln" "auto" "rt_w8f_shampoo_pretrain_leaves_c.o"))
     nil))
 
+;; Returns true iff batch selector sel includes Wave C8A (Parquet + Vision/DiT/FLUX) freestanding Typed Alien-S leaves.
+(def- c8a-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "c8a") (equal sel "fs-leaves")))
+
+;; Returns Wave C8A (Parquet/VideoDiT/VisionViT/ViT-Fused/FLUX) freestanding Typed Alien-S leaf specs.
+(def- c8a-leaf-specs ((sel str)) -> (list (list str))
+  (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln"))
+    (if (c8a-selected-p sel)
+      (list (list "ext/ml/kernels/rt_c8a_parquet_leaves.aln" "auto" "rt_c8a_parquet_leaves.o" p)
+            (list "ext/ml/kernels/rt_c8a_video_dit_leaves.aln" "auto" "rt_c8a_video_dit_leaves.o" p)
+            (list "ext/ml/kernels/rt_c8a_vision_vit_leaves.aln" "auto" "rt_c8a_vision_vit_leaves.o")
+            (list "ext/ml/kernels/rt_c8a_vit_flux_leaves.aln" "auto" "rt_c8a_vit_flux_leaves.o"))
+      nil)))
+
 ;; Returns true iff batch selector sel includes Wave 8E freestanding Typed Alien-S leaves.
 (def- w8e-io-ckpt-selected-p ((sel str)) -> bool
   (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
@@ -1453,7 +1468,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7b-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (c7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (w8f-leaf-specs sel) (append (w8e-io-ckpt-leaf-specs sel) (append (w7-dlpack-feat-leaf-specs sel) (append (w10-hopper-flash-leaf-specs sel) (append (c7b-leaf-specs sel) (append (w8d-nccl-tp-ep-leaf-specs sel) (w11-cuda-dist-graph-leaf-specs sel))))))))))))))))))))))))))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7b-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (c7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (c8a-leaf-specs sel) (append (w8f-leaf-specs sel) (append (w8e-io-ckpt-leaf-specs sel) (append (w7-dlpack-feat-leaf-specs sel) (append (w10-hopper-flash-leaf-specs sel) (append (c7b-leaf-specs sel) (append (w8d-nccl-tp-ep-leaf-specs sel) (w11-cuda-dist-graph-leaf-specs sel)))))))))))))))))))))))))))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1531,6 +1546,7 @@
       (if (w8a-cublas-selected-p sel) (list "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES") nil)
       (if (w8c-dist-selected-p sel) (list "-DALIEN_ML_HAVE_W8C_DIST_LEAVES") nil)
       (if (dist-llm-selected-p sel) (list "-DALIEN_ML_HAVE_DIST_LLM_LEAVES") nil)
+      (if (c8a-selected-p sel) (list "-DALIEN_ML_HAVE_C8A_LEAVES") nil)
       (if (w8f-selected-p sel) (list "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES") nil)
       (if (w8e-io-ckpt-selected-p sel) (list "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES") nil)
       (if (w7-dlpack-feat-selected-p sel) (list "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES") nil)

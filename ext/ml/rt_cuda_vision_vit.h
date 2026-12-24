@@ -105,6 +105,15 @@ _Static_assert(DT_F32 == 0 && DT_I32 == 2 && DT_F16 == 7 && DT_BF16 == 8, "VITF 
 extern int64_t w4d_vitf_plan_op(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen, uint8_t *out,
                                 int64_t olen);
 #endif
+#ifndef ALIEN_ML_HAVE_C8A_LEAVES
+#error "rt_cuda_vision_vit.h requires -DALIEN_ML_HAVE_C8A_LEAVES + rt_c8a_vision_vit_leaves.o"
+#endif
+typedef struct {
+    int64_t v[8];
+} C8aVitfIo8;
+_Static_assert(sizeof(C8aVitfIo8) == 64, "C8aVitfIo8 layout");
+extern int64_t c8a_vitf_match_verb(const uint8_t *verb, int64_t vlen, int64_t ntoks, uint8_t *out, int64_t olen);
+extern int64_t c8a_vitf_pack_slot(const uint8_t *io, int64_t iolen, uint8_t *slot_out, int64_t slen);
 
 #define RT_VITF_ERR(code, ...)                                                                                         \
     do {                                                                                                               \
@@ -113,7 +122,7 @@ extern int64_t w4d_vitf_plan_op(const uint8_t *req, int64_t rlen, const uint8_t 
     } while (0)
 
 #ifdef ALIEN_ML_HAVE_W4D_LEAVES
-static inline bool rt_vitf_slot(RtState *st, const char *tok, bool opt, RtSlot **out) {
+static inline bool rt_vitf_slot(RtState *st, const char *tok, bool opt, RtSlot **out, W4dVitSlot *sm) {
     *out = NULL;
     uint64_t h = 0;
     if (!rt_parse_u64(tok, &h))
@@ -121,7 +130,11 @@ static inline bool rt_vitf_slot(RtState *st, const char *tok, bool opt, RtSlot *
     if (h == 0u)
         return opt;
     RtSlot *s = rt_lookup_handle(st, h);
-    if (!s || !s->is_cuda || !s->dev_ptr || s->numel < 0)
+    if (!s)
+        return false;
+    C8aVitfIo8 io = {{s->is_cuda ? 1 : 0, (int64_t)s->dtype, s->numel, (int64_t)s->dev_ptr, (int64_t)s->nbytes,
+                      (int64_t)s->alloc_bytes, (int64_t)(uintptr_t)s, 0}};
+    if (c8a_vitf_pack_slot((const uint8_t *)&io, (int64_t)sizeof(io), (uint8_t *)sm, (int64_t)sizeof(*sm)) != 0)
         return false;
     *out = s;
     return true;
@@ -216,26 +229,10 @@ static bool rt_vitf_ensure_module(RtState *st, char *errcode, char *errbuf, size
  *   VITF_L2NORM in out_f32 out_bf16 B D eps
  *   VITF_BIAS_ACT x bias out N D mode (exact in-place out == x allowed; partial overlap or bias alias rejected)
  *   VITF_CAST src dst N */
-static int rt_vitf_dispatch_op(RtState *st, int vi, char **a, char *errcode, char *errbuf, size_t errsz) {
-    /* Table for ops 0..10 (vi 1..11): ns, opt_mask, nints, nfloats, is_u64_p0 */
-    static const struct {
-        uint8_t ns, nints, nfloats, u64_p0;
-        uint16_t opt;
-    } cfg[] = {
-        {2, 5, 0, 0, 0},    /* 0: PATCHIFY */
-        {2, 3, 0, 0, 0},    /* 1: PAD_ROWS */
-        {2, 5, 0, 0, 0},    /* 2: BICUBIC_POS */
-        {10, 5, 2, 0, 756}, /* 3: EMBED_VIS (opt: 2,4,5,6,7,9 = 0x2F4 = 756) */
-        {8, 4, 1, 0, 216},  /* 4: EMBED_TXT (opt: 3,4,6,7 = 0xD8 = 216) */
-        {2, 5, 1, 0, 0},    /* 5: FA2_QKV */
-        {7, 2, 1, 0, 124},  /* 6: RES_BIAS_LS_LN (opt: 2,3,4,5,6 = 0x7C = 124) */
-        {7, 3, 1, 0, 14},   /* 7: CLIP_POOL_LN (opt: 1,2,3 = 0x0E = 14) */
-        {3, 2, 1, 0, 4},    /* 8: L2NORM (opt: 2 = 0x04) */
-        {3, 3, 0, 0, 2},    /* 9: BIAS_ACT (opt: 1 = 0x02) */
-        {2, 1, 0, 1, 0},    /* 10: CAST */
-    };
-    const int op = vi - 1;
-    const int ns = cfg[op].ns, ni = cfg[op].nints, nf = cfg[op].nfloats;
+static int rt_vitf_dispatch_op(RtState *st, const C8aVitfIo8 *vm, char **a, char *errcode, char *errbuf, size_t errsz) {
+    const int op = (int)vm->v[0] - 1, ns = (int)vm->v[2], ni = (int)vm->v[3], nf = (int)vm->v[4];
+    const bool u64_p0 = vm->v[5] != 0;
+    const uint16_t opt = (uint16_t)vm->v[6];
     RtSlot *s[10] = {0};
     W4dVitSlot sm[10];
     W4dVitReq req;
@@ -246,24 +243,16 @@ static int rt_vitf_dispatch_op(RtState *st, int vi, char **a, char *errcode, cha
     req.op = (uint64_t)op;
     req.nslots = (uint64_t)ns;
     for (int i = 0; i < ns; ++i) {
-        if (!rt_vitf_slot(st, a[i], (cfg[op].opt & (1u << i)) != 0u, &s[i])) {
+        if (!rt_vitf_slot(st, a[i], (opt & (1u << i)) != 0u, &s[i], &sm[i])) {
             RT_VITF_ERR("ERR_INVALID_ARG", "VITF op %d: invalid slot handle", op);
             return -1;
-        }
-        if (s[i]) {
-            sm[i].present = 1u;
-            sm[i].dtype = (uint64_t)s[i]->dtype;
-            sm[i].numel = (uint64_t)s[i]->numel;
-            sm[i].ptr = (uint64_t)s[i]->dev_ptr;
-            sm[i].blen = (uint64_t)(s[i]->nbytes > s[i]->alloc_bytes ? s[i]->nbytes : s[i]->alloc_bytes);
-            sm[i].slot_id = (uint64_t)(uintptr_t)s[i];
         }
     }
     uint32_t u[6] = {0};
     uint64_t u64_0 = 0;
     float fv[2] = {0.0f, 0.0f};
     uint64_t fb[2] = {0, 0};
-    if (cfg[op].u64_p0) {
+    if (u64_p0) {
         if (!rt_parse_u64(a[ns], &u64_0) || u64_0 > (uint64_t)INT64_MAX) {
             RT_VITF_ERR("ERR_INVALID_ARG", "VITF_CAST: invalid args or bounds");
             return -1;
@@ -304,7 +293,7 @@ static int rt_vitf_dispatch_op(RtState *st, int vi, char **a, char *errcode, cha
     int np = 0;
     for (int i = 0; i < ns; ++i)
         params[np++] = &dp[i];
-    if (cfg[op].u64_p0) {
+    if (u64_p0) {
         params[np++] = &u64_0;
     } else if (op == 5) {
         /* FA2_QKV skips D (index 3), passing B, S, H, causal, scale */
@@ -334,43 +323,37 @@ static int rt_vitf_dispatch_op(RtState *st, int vi, char **a, char *errcode, cha
 static int rt_cuda_vitf_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload, size_t psz,
                                      char *errcode, char *errbuf, size_t errsz) {
     (void)psz;
+#ifndef ALIEN_ML_HAVE_W4D_LEAVES
     if (strncmp(verb, "VITF_", 5) != 0)
         return 0;
     payload[0] = '\0';
-#ifndef ALIEN_ML_HAVE_W4D_LEAVES
     (void)st;
     (void)toks;
     (void)ntoks;
     RT_VITF_ERR("ERR_NO_CUDA", "VITF kernels require -DALIEN_ML_HAVE_W4D_LEAVES");
     return -1;
 #else
-    static const struct {
-        const char *name;
-        int nargs;
-    } verbs[] = {
-        {"VITF_PREPARE", 0},       {"VITF_PATCHIFY", 7},   {"VITF_PAD_ROWS", 5}, {"VITF_BICUBIC_POS", 7},
-        {"VITF_EMBED_VIS", 17},    {"VITF_EMBED_TXT", 13}, {"VITF_FA2_QKV", 8},  {"VITF_RES_BIAS_LS_LN", 10},
-        {"VITF_CLIP_POOL_LN", 11}, {"VITF_L2NORM", 6},     {"VITF_BIAS_ACT", 6}, {"VITF_CAST", 3},
-    };
-    int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i)
-        if (strcmp(verb, verbs[i].name) == 0)
-            vi = i;
-    if (vi < 0) {
+    C8aVitfIo8 vm = {0};
+    int64_t mr = c8a_vitf_match_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 32), (int64_t)ntoks, (uint8_t *)&vm,
+                                     (int64_t)sizeof(vm));
+    if (mr == 0)
+        return 0;
+    payload[0] = '\0';
+    if (mr == -1) {
         RT_VITF_ERR("ERR_PARSE", "unknown VITF verb");
         return -1;
     }
-    if (ntoks != 3 + verbs[vi].nargs) {
-        RT_VITF_ERR("ERR_PARSE", "%s expects %d arguments", verb, verbs[vi].nargs);
+    if (mr == -2) {
+        RT_VITF_ERR("ERR_PARSE", "%s expects %d arguments", verb, (int)vm.v[1]);
         return -1;
     }
     if (!rt_l3_supported(st)) {
         RT_VITF_ERR("ERR_UNSUPPORTED", "VITF kernels require an sm_80+ NVIDIA CUDA device");
         return -1;
     }
-    if (vi == 0)
+    if (vm.v[0] == 0)
         return rt_vitf_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
-    return rt_vitf_dispatch_op(st, vi, toks + 3, errcode, errbuf, errsz);
+    return rt_vitf_dispatch_op(st, &vm, toks + 3, errcode, errbuf, errsz);
 #endif
 }
 

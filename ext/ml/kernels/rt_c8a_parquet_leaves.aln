@@ -1,0 +1,1325 @@
+;;; ext/ml/kernels/rt_c8a_parquet_leaves.aln -- Wave C8A freestanding zero-UND hidden Typed Alien-S
+;;; leaves for ext/ml/rt_parquet_ops.h (buffer growth policy, footer/page/window/Arrow framing,
+;;; bytes dictionary decode, full resumable Parquet data-page decoder, bytes hash emission,
+;;; batch planning, schema reply formatting, and error code/message synthesis).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden --prelude rt_w3_common_leaves.aln).
+
+;; Shared flat C-ABI struct layouts pinned with _Static_assert in ext/ml/rt_parquet_ops.h.
+(def xa-c8a-pq-layout-src ()
+  '(
+    ;; Generic 64-byte flat I/O block (8 x i64).
+    (struct-layout C8aPqIo8
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64))
+
+    ;; Extended 128-byte flat I/O block (16 x i64).
+    (struct-layout C8aPqIo16
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64)
+      (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64) (v15 i64))
+
+    ;; Mirror of PqRunState (72 bytes; flags: bit0=bits, bit1=bad).
+    (struct-layout C8aPqRun
+      (pos u64) (end u64) (p_off u64) (p_len u64)
+      (left u64) (bit_pos u64) (repeated u64) (remaining u64)
+      (width u32) (flags u32))
+
+    ;; Mirror of PqColDesc (96 bytes).
+    (struct-layout C8aPqColDesc
+      (name_off u64) (name_len u64)
+      (p0_off u64) (p0_len u64) (p1_off u64) (p1_len u64) (p2_off u64) (p2_len u64)
+      (type_id u32) (list_w u32) (depth u32) (def u32) (empty_lv u32) (arrow_null u32)
+      (bits u64))
+
+    ;; Resumable data-page decoder I/O state (544 bytes = 3*72 run states + 41*8 scalars).
+    ;; Offsets: rep=0, def=72, ids=144, scalars start at 216.
+    (struct-layout C8aPqDpHdr
+      (phase i64)
+      (col_type i64) (col_list i64) (col_def i64) (col_empty i64)
+      (p_n i64) (p_enc i64) (p_def i64) (p_rep i64) (p_rows i64) (p_nulls i64) (p_flags i64)
+      (has_dict i64) (dict_count i64) (limit i64) (begin i64) (need i64) (end i64)
+      (count i64) (prefetch i64)
+      (rows i64) (in_list i64) (start_rows i64)
+      (val_pos i64) (val_end i64) (ids_base i64) (ids_len i64) (use_lev_vals i64)
+      (i i64) (written i64) (first i64) (kept i64) (keep i64)
+      (pend_off i64) (pend_len i64) (pend_n i64)
+      (data_n i64) (str_n i64) (list_n i64)
+      (grow_which i64) (grow_extra i64))))
+
+;; Shared low-level helpers, buffer growth policy, footer/page/window/Arrow framing, and bytes dict decode.
+(def xa-c8a-pq-core-src ()
+  '(
+    ;; Reads w (0..8) little-endian bytes from buf[pos..pos+w); caller checks bounds.
+    (def- c8a_pq_le ((buf (slice u8)) (pos i64) (w i64)) -> i64
+      (if (= w 1) (return (at buf pos)))
+      (if (= w 2) (return (load-u16 buf pos)))
+      (if (= w 4) (return (load-u32 buf pos)))
+      (if (= w 8) (return (load-u64 buf pos)))
+      (let ((x i64 0) (i i64 0))
+        (while (< i w)
+          (set! x (bit-or x (shl (at buf (+ pos i)) (shl i 3))))
+          (set! i (+ i 1)))
+        (return x)))
+
+    ;; Copies n bytes between disjoint slices: 64-byte blocks with one bounds check per side, then words,
+    ;; then one overlapping word for the tail (values of 4..7 bytes use two overlapping halves).
+    (def- c8a_pq_copy ((dst (slice u8 mut)) (doff i64) (src (slice u8)) (soff i64) (n i64)) -> i64
+      (let ((i i64 0))
+        (if (>= n 8)
+          (progn
+            (while (<= (+ i 64) n)
+              (slice-sub s src (+ soff i) 64)
+              (slice-sub d dst (+ doff i) 64)
+              (put-u64! d 0 (load-u64 s 0))
+              (put-u64! d 8 (load-u64 s 8))
+              (put-u64! d 16 (load-u64 s 16))
+              (put-u64! d 24 (load-u64 s 24))
+              (put-u64! d 32 (load-u64 s 32))
+              (put-u64! d 40 (load-u64 s 40))
+              (put-u64! d 48 (load-u64 s 48))
+              (put-u64! d 56 (load-u64 s 56))
+              (set! i (+ i 64)))
+            (while (<= (+ i 8) n)
+              (put-u64! dst (+ doff i) (load-u64 src (+ soff i)))
+              (set! i (+ i 8)))
+            (if (< i n) (put-u64! dst (- (+ doff n) 8) (load-u64 src (- (+ soff n) 8))))
+            (return 0)))
+        (if (>= n 4)
+          (progn
+            (put-u32! dst doff (load-u32 src soff))
+            (put-u32! dst (- (+ doff n) 4) (load-u32 src (- (+ soff n) 4)))
+            (return 0)))
+        (while (< i n)
+          (put! dst (+ doff i) (at src (+ soff i)))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Returns scalar element width in bytes for PqType (I32/F32 -> 4, else 8).
+    (def- c8a_pq_width ((ty i64)) -> i64
+      (return (if (or (= ty 1) (= ty 3)) 4 8)))
+
+    ;; Computes buffer-growth decision under PQ_MEMORY (256 MiB) and ceiling.
+    ;; io in:  v0=cur_n, v1=cur_cap, v2=extra, v3=ceiling, v4=used.
+    ;; io out: v5=new_cap, v6=new_used.
+    ;; Returns 0 (already fits), 1 (need realloc to v5, update used=v6), or -1 (OOM/overflow).
+    (def c8a_pq_grow_plan ((io (slice u8 mut))) -> i64
+      (if (< (len io) 64) (return -1))
+      (let* ((cur_n i64 (field-get C8aPqIo8 v0 io 0))
+             (cur_cap i64 (field-get C8aPqIo8 v1 io 0))
+             (extra i64 (field-get C8aPqIo8 v2 io 0))
+             (ceil i64 (field-get C8aPqIo8 v3 io 0))
+             (used i64 (field-get C8aPqIo8 v4 io 0))
+             (mem i64 268435456))
+        (if (or (u> cur_n mem) (u> used mem) (u> extra (- mem cur_n))) (return -1))
+        (let ((need i64 (+ cur_n extra)))
+          (if (u<= need cur_cap)
+            (progn (field-put! C8aPqIo8 v5 io 0 cur_cap) (field-put! C8aPqIo8 v6 io 0 used) (return 0)))
+          (let ((cap i64 (if (!= cur_cap 0) (if (u> cur_cap 134217728) mem (shl cur_cap 1)) 64)))
+            (if (u< cap need) (set! cap need))
+            (if (and (u<= cur_cap ceil) (u> cap ceil))
+              (set! cap (if (u> need ceil) need ceil)))
+            (if (u> (- cap cur_cap) (- mem used)) (set! cap need))
+            (if (u> (- cap cur_cap) (- mem used)) (return -1))
+            (field-put! C8aPqIo8 v5 io 0 cap)
+            (field-put! C8aPqIo8 v6 io 0 (+ used (- cap cur_cap)))
+            (return 1)))))
+
+    ;; Computes append buffer ceiling given cache capacities and prefetch limit.
+    (def c8a_pq_append_ceiling ((data_cap i64) (str_cap i64) (list_cap i64) (b_cap i64) (prefetch i64)) -> i64
+      (let ((other i64 (- (+ (+ data_cap str_cap) list_cap) b_cap)))
+        (return (if (and (!= prefetch 0) (u<= other prefetch)) (- prefetch other) 268435456))))
+
+    ;; Validates Parquet file header ("PAR1") and 8-byte trailer (u32 meta_len + "PAR1").
+    ;; io out: v0=data_end, v1=meta_len. Returns PQ_OK(0), PQ_INVALID(1), or PQ_META_LIMIT(12).
+    (def c8a_pq_footer_check ((file_size i64) (head (slice u8)) (tail (slice u8)) (io (slice u8 mut))) -> i64
+      (if (or (< (len head) 4) (< (len tail) 8) (< (len io) 64) (u< file_size 12)) (return 1))
+      (if (or (!= (load-u32 head 0) 827474256) (!= (load-u32 tail 4) 827474256)) (return 1))
+      (let ((n i64 (load-u32 tail 0)))
+        (if (or (= n 0) (u> n (- file_size 12))) (return 1))
+        (if (u> n 67108864) (return 12))
+        (field-put! C8aPqIo8 v0 io 0 (- (- file_size 8) n))
+        (field-put! C8aPqIo8 v1 io 0 n)
+        (return 0)))
+
+    ;; Decodes n length-prefixed PQ_BYTES plain dictionary values into pre-grown data_out and str_out.
+    ;; With both outputs empty, validate only, before the caller reserves storage.
+    ;; Returns PQ_OK(0) or PQ_INVALID(1).
+    (def c8a_pq_decode_bytes_dict ((payload (slice u8)) (n i64)
+                                   (data_out (slice u8 mut)) (str_out (slice u8 mut))) -> i64
+      (let ((plen i64 (len payload)))
+        (if (or (< plen 0) (< n 0) (u> n (shr plen 2))) (return 1))
+        (let ((need_str i64 (shl (+ n 1) 3))
+              (need_data i64 (- plen (shl n 2))))
+          (if (and (= (len str_out) 0) (= (len data_out) 0))
+            (let ((pos i64 0) (k i64 0))
+              (while (< k n)
+                (if (u> 4 (- plen pos)) (return 1))
+                (let ((sl i64 (load-u32 payload pos)))
+                  (if (u> sl (- (- plen pos) 4)) (return 1))
+                  (set! pos (+ (+ pos 4) sl)))
+                (set! k (+ k 1)))
+              (return (if (= pos plen) 0 1))))
+          (if (or (u< (len str_out) need_str) (u< (len data_out) need_data)) (return 1))
+          (put-u64! str_out 0 0)
+          (let ((pos i64 0) (dpos i64 0) (i i64 0))
+            (while (< i n)
+              (if (u> 4 (- plen pos)) (return 1))
+              (let ((sl i64 (load-u32 payload pos)))
+                (set! pos (+ pos 4))
+                (if (or (u> sl (- plen pos)) (u> sl (- need_data dpos))) (return 1))
+                (if (> sl 0) (call-leaf c8a_pq_copy data_out dpos payload pos sl))
+                (set! pos (+ pos sl))
+                (set! dpos (+ dpos sl))
+                (put-u64! str_out (shl (+ i 1) 3) dpos))
+              (set! i (+ i 1)))
+            (if (!= pos plen) (return 1))
+            (return 0)))))
+
+    ;; Plans page header probe sizing and post-header bounds checks for pq_load_page.
+    ;; phase 0 (init):     v0=available -> v1=init_n, v2=max_n; returns 0.
+    ;; phase 1 (step):     v0=available, v1=cur_n, v2=max_n -> v1=next_n; returns 0 ok, 1 PQ_INVALID, 12 PQ_META_LIMIT.
+    ;; phase 2 (validate): v0=available, v1=head, v2=p_raw, v3=p_comp, v4=p_n -> v5=total_size; returns 0/1/13.
+    (def c8a_pq_load_page_plan ((phase i64) (io (slice u8 mut))) -> i64
+      (if (< (len io) 64) (return 1))
+      (let ((avail i64 (field-get C8aPqIo8 v0 io 0)))
+        (if (= phase 0)
+          (let ((mx i64 (if (u< avail 67108864) avail 67108864))
+                (n i64 (if (u<= avail 1048576) avail 4096)))
+            (field-put! C8aPqIo8 v1 io 0 n)
+            (field-put! C8aPqIo8 v2 io 0 mx)
+            (return 0)))
+        (if (= phase 1)
+          (let ((cur_n i64 (field-get C8aPqIo8 v1 io 0))
+                (mx i64 (field-get C8aPqIo8 v2 io 0)))
+            (if (= cur_n mx) (return (if (= mx avail) 1 12)))
+            (let ((nxt i64 (if (u> cur_n (shr mx 1)) mx (shl cur_n 1))))
+              (field-put! C8aPqIo8 v1 io 0 nxt)
+              (return 0))))
+        (if (= phase 2)
+          (let ((head i64 (field-get C8aPqIo8 v1 io 0))
+                (raw i64 (field-get C8aPqIo8 v2 io 0))
+                (comp i64 (field-get C8aPqIo8 v3 io 0))
+                (pn i64 (field-get C8aPqIo8 v4 io 0)))
+            ;; INDEX_PAGE has no value count (pn = -1). Check extent before page limits.
+            (if (or (u> head avail) (u> comp (- avail head))) (return 1))
+            (if (or (> raw 67108864) (> comp 67108864) (> pn 8388608)) (return 13))
+            (if (or (< raw 0) (< pn -1)) (return 1))
+            (field-put! C8aPqIo8 v5 io 0 (+ head comp))
+            (return 0)))
+        (return 1)))
+
+    ;; Selects best starting PqPosition index (0=first, 1=anchor, 2=resume, 3=next) and reload flag.
+    ;; io in:  v0=start, v1=begin, v2=has_dict,
+    ;;         v3=first.pos, v4=anchor.pos, v5=anchor.rows, v6=resume.pos, v7=resume.rows,
+    ;;         v8=next.pos, v9=next.rows.
+    ;; io out: v10=best_idx(0..3), v11=reload(0/1).
+    (def c8a_pq_win_begin ((io (slice u8 mut))) -> i64
+      (if (< (len io) 128) (return 1))
+      (let ((start i64 (field-get C8aPqIo16 v0 io 0))
+            (begin i64 (field-get C8aPqIo16 v1 io 0))
+            (has_dict i64 (field-get C8aPqIo16 v2 io 0))
+            (f_pos i64 (field-get C8aPqIo16 v3 io 0))
+            (best_idx i64 0)
+            (best_pos i64 (field-get C8aPqIo16 v3 io 0)))
+        (if (and (u<= (field-get C8aPqIo16 v5 io 0) begin) (u> (field-get C8aPqIo16 v4 io 0) best_pos))
+          (progn (set! best_idx 1) (set! best_pos (field-get C8aPqIo16 v4 io 0))))
+        (if (and (u<= (field-get C8aPqIo16 v7 io 0) begin) (u> (field-get C8aPqIo16 v6 io 0) best_pos))
+          (progn (set! best_idx 2) (set! best_pos (field-get C8aPqIo16 v6 io 0))))
+        (if (and (u<= (field-get C8aPqIo16 v9 io 0) begin) (u> (field-get C8aPqIo16 v8 io 0) best_pos))
+          (set! best_idx 3))
+        (field-put! C8aPqIo16 v10 io 0 best_idx)
+        (field-put! C8aPqIo16 v11 io 0 (if (and (u> f_pos start) (= has_dict 0)) 1 0))
+        (return 0)))
+
+    ;; Validates one Parquet page header & computes V2 level/input split and snappy requirement.
+    ;; io in:  v0=flags, v1=kind, v2=p_n, v3=p_enc, v4=p_raw, v5=p_rep, v6=p_def, v7=body_n,
+    ;;         v8=reload, v9=at, v10=next_pos, v11=first_pos, v12=start,
+    ;;         v13=m_data, v14=m_dict, v15=packed(m_codec | (has_dict<<8) | (has_data<<16) | ((m_cells-pos_cells)<<24)).
+    ;; io out: v0=action(0=data,1=dict,2=skip_index), v1=lev_n, v2=in_off, v3=in_n, v4=raw_rem, v5=need_snappy.
+    ;; Returns PQ_OK(0), PQ_INVALID(1), or PQ_ENCODING(8).
+    (def c8a_pq_win_page_check ((io (slice u8 mut))) -> i64
+      (if (< (len io) 128) (return 1))
+      (let* ((flags i64 (field-get C8aPqIo16 v0 io 0))
+             (kind i64 (field-get C8aPqIo16 v1 io 0))
+             (pn i64 (field-get C8aPqIo16 v2 io 0))
+             (penc i64 (field-get C8aPqIo16 v3 io 0))
+             (raw i64 (field-get C8aPqIo16 v4 io 0))
+             (prep i64 (field-get C8aPqIo16 v5 io 0))
+             (pdef i64 (field-get C8aPqIo16 v6 io 0))
+             (body_n i64 (field-get C8aPqIo16 v7 io 0))
+             (reload i64 (field-get C8aPqIo16 v8 io 0))
+             (at i64 (field-get C8aPqIo16 v9 io 0))
+             (npos i64 (field-get C8aPqIo16 v10 io 0))
+             (fpos i64 (field-get C8aPqIo16 v11 io 0))
+             (start i64 (field-get C8aPqIo16 v12 io 0))
+             (m_data i64 (field-get C8aPqIo16 v13 io 0))
+             (m_dict i64 (field-get C8aPqIo16 v14 io 0))
+             (pk i64 (field-get C8aPqIo16 v15 io 0))
+             (codec i64 (bit-and pk 255))
+             (has_dict i64 (bit-and (shr pk 8) 1))
+             (has_data i64 (bit-and (shr pk 16) 1))
+             (cells_rem i64 (shr pk 24))
+             (is_dict i64 (if (!= (bit-and flags 8) 0) 1 0))
+             (is_v2 i64 (if (!= (bit-and flags 4) 0) 1 0))
+             (comp_vals i64 (if (!= (bit-and flags 16) 0) 1 0)))
+        (if (and (!= reload 0) (or (= is_dict 0) (!= npos fpos))) (return 1))
+        (if (= kind 1) (progn (field-put! C8aPqIo16 v0 io 0 2) (return 0)))
+        (if (or (< pn 0) (< penc 0) (< raw 0) (< body_n 0)) (return 1))
+        (if (!= is_dict 0)
+          (progn
+            (if (or (!= has_dict 0) (!= has_data 0) (!= at start)) (return 1))
+            (if (and (!= penc 0) (!= penc 2)) (return 8)))
+          (let ((inline_d i64 (if (and (!= has_dict 0) (or (< m_dict 0) (= m_dict m_data))) 1 0)))
+            (if (or (u< at m_data)
+                    (and (= has_data 0) (= inline_d 0) (!= at m_data))
+                    (and (>= m_dict 0) (= has_dict 0))
+                    (u> pn cells_rem))
+              (return 1))))
+        (let ((lev_n i64 body_n) (in_off i64 0) (in_n i64 body_n) (raw_rem i64 raw))
+          (if (!= is_v2 0)
+            (progn
+              (if (or (< prep 0) (< pdef 0)) (return 1))
+              (let ((ll i64 (+ prep pdef)))
+                (if (or (u> ll raw) (u> ll body_n)) (return 1))
+                (set! lev_n ll) (set! in_off ll) (set! in_n (- body_n ll)) (set! raw_rem (- raw ll)))))
+          (let ((need_snappy i64 (if (and (= codec 1) (or (= is_v2 0) (!= comp_vals 0))) 1 0)))
+            (if (and (= need_snappy 0) (!= in_n raw_rem)) (return 1))
+            (field-put! C8aPqIo16 v0 io 0 (if (!= is_dict 0) 1 0))
+            (field-put! C8aPqIo16 v1 io 0 lev_n)
+            (field-put! C8aPqIo16 v2 io 0 in_off)
+            (field-put! C8aPqIo16 v3 io 0 in_n)
+            (field-put! C8aPqIo16 v4 io 0 raw_rem)
+            (field-put! C8aPqIo16 v5 io 0 (if (and (!= need_snappy 0) (or (!= in_n 0) (!= raw_rem 0))) 1 0))
+            (return 0)))))
+
+    ;; Validates end-of-window invariants after decoding a column window.
+    ;; io in: v0=pos_eq_limit, v1=rows, v2=g_rows, v3=cells, v4=m_cells, v5=need_dict_missing,
+    ;;        v6=col_list, v7=list_n, v8=count, v9=end, v10=begin.
+    ;; Returns PQ_OK(0) or PQ_INVALID(1).
+    (def c8a_pq_win_finish ((io (slice u8))) -> i64
+      (if (< (len io) 128) (return 1))
+      (if (!= (field-get C8aPqIo16 v0 io 0) 0)
+        (if (or (!= (field-get C8aPqIo16 v1 io 0) (field-get C8aPqIo16 v2 io 0))
+                (!= (field-get C8aPqIo16 v3 io 0) (field-get C8aPqIo16 v4 io 0))
+                (!= (field-get C8aPqIo16 v5 io 0) 0))
+          (return 1)))
+      (let ((want i64 (- (field-get C8aPqIo16 v9 io 0) (field-get C8aPqIo16 v10 io 0))))
+        (if (!= (field-get C8aPqIo16 v6 io 0) 0)
+          (if (!= (shr (field-get C8aPqIo16 v7 io 0) 3) want) (return 1))
+          (if (!= (field-get C8aPqIo16 v8 io 0) want) (return 1)))
+        (return 0)))
+
+    ;; Parses Arrow IPC message length prefix (handles 0xFFFFFFFF continuation marker).
+    ;; io in:  v0=at, v1=limit, v2=has_cont, v3=p0_u32, v4=p1_u32.
+    ;; io out: v5=start, v6=msg_len, v7=is_eos.
+    ;; Returns 0 (ready), -1 (need 4 more continuation bytes at at+4), 1 (PQ_INVALID), or 12 (PQ_META_LIMIT).
+    (def c8a_pq_arrow_msg_prefix ((io (slice u8 mut))) -> i64
+      (if (< (len io) 64) (return 1))
+      (let ((at i64 (field-get C8aPqIo8 v0 io 0))
+            (lim i64 (field-get C8aPqIo8 v1 io 0))
+            (hc i64 (field-get C8aPqIo8 v2 io 0))
+            (p0 i64 (bit-and (field-get C8aPqIo8 v3 io 0) 4294967295))
+            (p1 i64 (bit-and (field-get C8aPqIo8 v4 io 0) 4294967295)))
+        (if (or (u> at lim) (u< (- lim at) 4)) (return 1))
+        (let ((start i64 (+ at 4)) (mlen i64 p0))
+          (if (= p0 4294967295)
+            (progn
+              (if (u< (- lim start) 4) (return 1))
+              (if (= hc 0) (return -1))
+              (set! mlen p1)
+              (set! start (+ start 4))))
+          (field-put! C8aPqIo8 v5 io 0 start)
+          (field-put! C8aPqIo8 v6 io 0 mlen)
+          (field-put! C8aPqIo8 v7 io 0 (if (= mlen 0) 1 0))
+          (if (= mlen 0) (return 0))
+          (if (u> mlen (- lim start)) (return 1))
+          (if (u> mlen 67108864) (return 12))
+          (return 0))))
+
+    ;; Checks Arrow IPC file magic ("ARROW1") & 10-byte trailer (u32 footer_len + "ARROW1").
+    ;; io out: v0=is_file(0=stream,1=file), v1=data_end, v2=meta_len.
+    ;; Returns PQ_OK(0), PQ_INVALID(1), or PQ_META_LIMIT(12).
+    (def c8a_pq_arrow_footer_check ((file_size i64) (head (slice u8)) (tail (slice u8))
+                                    (has_tail i64) (io (slice u8 mut))) -> i64
+      (if (or (< (len head) 6) (< (len io) 64) (u< file_size 6)) (return 1))
+      (let ((is_magic i64 (if (and (= (load-u32 head 0) 1330795073) (= (load-u16 head 4) 12631)) 1 0)))
+        (field-put! C8aPqIo8 v0 io 0 is_magic)
+        (if (= is_magic 0)
+          (progn (field-put! C8aPqIo8 v1 io 0 file_size) (field-put! C8aPqIo8 v2 io 0 0) (return 0)))
+        (if (or (u< file_size 18) (= has_tail 0) (< (len tail) 10)) (return 1))
+        (if (or (!= (load-u32 tail 4) 1330795073) (!= (load-u16 tail 8) 12631)) (return 1))
+        (let ((n i64 (load-u32 tail 0)))
+          (if (or (= n 0) (u> n (- file_size 18))) (return 1))
+          (if (u> n 67108864) (return 12))
+          (field-put! C8aPqIo8 v1 io 0 (- (- file_size 10) n))
+          (field-put! C8aPqIo8 v2 io 0 n)
+          (return 0))))
+
+    ;; Validates a 24-byte Arrow Footer RecordBatch Block descriptor against [prev_end, data_end].
+    ;; io out: v0=start, v1=meta_len, v2=body_len. Returns PQ_OK(0) or PQ_INVALID(1).
+    (def c8a_pq_arrow_block_check ((blk (slice u8)) (prev_end i64) (data_end i64) (io (slice u8 mut))) -> i64
+      (if (or (< (len blk) 24) (< (len io) 64)) (return 1))
+      (let ((start i64 (load-u64 blk 0))
+            (mlen i64 (load-u32 blk 8))
+            (blen i64 (load-u64 blk 16)))
+        (if (or (u< start prev_end) (u> start data_end)) (return 1))
+        (field-put! C8aPqIo8 v0 io 0 start)
+        (field-put! C8aPqIo8 v1 io 0 mlen)
+        (field-put! C8aPqIo8 v2 io 0 blen)
+        (return 0)))))
+
+;; Self-contained RLE/bit-pack stepping and resumable Parquet data-page decoder.
+(def xa-c8a-pq-datapage-src ()
+  '(
+    ;; Initializes C8aPqRun at io[roff..roff+72) from levels[cur_pos..cur_end).
+    ;; Returns new cur_pos >= 0 on success, or -1 on invalid input.
+    (def- c8a_dp_run_init ((io (slice u8 mut)) (roff i64) (lev (slice u8))
+                           (cur_pos i64) (cur_end i64) (max_lv i64) (n_vals i64)
+                           (is_v2 i64) (v2_b i64)) -> i64
+      (let ((w i64 (if (u> max_lv 1) 2 (bit-and max_lv 3)))
+            (rem i64 (if (!= max_lv 0) n_vals 0)))
+        (field-put! C8aPqRun pos io roff 0)
+        (field-put! C8aPqRun end io roff 0)
+        (field-put! C8aPqRun p_off io roff 0)
+        (field-put! C8aPqRun p_len io roff 0)
+        (field-put! C8aPqRun left io roff 0)
+        (field-put! C8aPqRun bit_pos io roff 0)
+        (field-put! C8aPqRun repeated io roff 0)
+        (field-put! C8aPqRun remaining io roff rem)
+        (field-put! C8aPqRun width io roff w)
+        (field-put! C8aPqRun flags io roff 0)
+        (if (or (< (len lev) 0) (u> max_lv 3) (u> n_vals 8388608) (u> cur_end (len lev)) (u> cur_pos cur_end))
+          (progn (field-put! C8aPqRun flags io roff 2) (return -1)))
+        (if (= max_lv 0)
+          (if (and (!= is_v2 0) (!= v2_b 0))
+            (progn (field-put! C8aPqRun flags io roff 2) (return -1))
+            (return cur_pos)))
+        (let ((rlen i64 0))
+          (if (!= is_v2 0)
+            (if (< v2_b 0)
+              (progn (field-put! C8aPqRun flags io roff 2) (return -1))
+              (set! rlen v2_b))
+            (if (u> 4 (- cur_end cur_pos))
+              (progn (field-put! C8aPqRun flags io roff 2) (return -1))
+              (progn (set! rlen (load-u32 lev cur_pos)) (set! cur_pos (+ cur_pos 4)))))
+          (if (u> rlen (- cur_end cur_pos))
+            (progn (field-put! C8aPqRun flags io roff 2) (return -1)))
+          (field-put! C8aPqRun pos io roff cur_pos)
+          (field-put! C8aPqRun end io roff (+ cur_pos rlen))
+          (return (+ cur_pos rlen)))))
+
+    ;; Returns 1 iff C8aPqRun at io[roff] finished cleanly.
+    (def- c8a_dp_run_end ((io (slice u8)) (roff i64)) -> i64
+      (let* ((flags i64 (field-get C8aPqRun flags io roff))
+             (pos i64 (field-get C8aPqRun pos io roff))
+             (end i64 (field-get C8aPqRun end io roff))
+             (rem i64 (field-get C8aPqRun remaining io roff))
+             (left i64 (field-get C8aPqRun left io roff))
+             (pad_lim i64 (if (!= (bit-and flags 1) 0) 7 0)))
+        (return (if (and (= (bit-and flags 2) 0) (= pos end) (= rem 0) (u<= left pad_lim)) 1 0))))
+
+    ;; Extracts nbits (0..57) starting bit positions after base; end bounds the packed payload.
+    (def- c8a_dp_bits ((src (slice u8)) (base i64) (end i64) (bit i64) (nbits i64)) -> i64
+      (let* ((off i64 (+ base (shr bit 3)))
+             (sh i64 (bit-and bit 7))
+             (word i64 (if (>= (- end off) 8) (load-u64 src off)
+                         (call-leaf c8a_pq_le src off (shr (+ (+ nbits sh) 7) 3)))))
+        (return (bit-and (shr word sh) (- (shl 1 nbits) 1)))))
+
+    ;; Ensures C8aPqRun at io[roff] has a decoded run header over src[src_base..src_base+src_lim).
+    ;; Returns the values available from that run (>= 1), or -1 after marking the run invalid.
+    (def- c8a_dp_run_load ((io (slice u8 mut)) (roff i64) (src (slice u8)) (src_base i64) (src_lim i64)) -> i64
+      (let* ((flags i64 (field-get C8aPqRun flags io roff))
+             (rem i64 (field-get C8aPqRun remaining io roff))
+             (width i64 (field-get C8aPqRun width io roff))
+             (pos i64 (field-get C8aPqRun pos io roff))
+             (end i64 (field-get C8aPqRun end io roff))
+             (left i64 (field-get C8aPqRun left io roff)))
+        (field-put! C8aPqRun flags io roff (bit-or flags 2))
+        (if (or (!= (bit-and flags 2) 0) (= rem 0) (u> end src_lim) (u> pos end) (> width 32)) (return -1))
+        (if (= left 0)
+          (let ((tag i64 0) (sh i64 0) (vok i64 0))
+            (while (and (< sh 64) (< pos end))
+              (let ((b i64 (at src (+ src_base pos))))
+                (set! pos (+ pos 1))
+                (if (and (= sh 63) (> b 1)) (break))
+                (set! tag (bit-or tag (shl (bit-and b 127) sh)))
+                (if (= (bit-and b 128) 0) (progn (set! vok 1) (break))))
+              (set! sh (+ sh 7)))
+            (if (= vok 0) (return -1))
+            (let* ((n i64 (shr tag 1))
+                   (is_bits i64 (bit-and tag 1))
+                   (lim i64 (if (!= is_bits 0) (shr (+ rem 7) 3) rem))
+                   (nb i64 (if (!= is_bits 0) (* n width) (shr (+ width 7) 3))))
+              ;; rem <= 8388608 and width <= 32, so a run length inside lim cannot wrap nb.
+              (if (or (= n 0) (u> n lim) (u> nb (- end pos))) (return -1))
+              (if (!= is_bits 0)
+                (progn
+                  (field-put! C8aPqRun p_off io roff pos)
+                  (field-put! C8aPqRun p_len io roff nb)
+                  (set! left (shl n 3)))
+                (let ((rep i64 (call-leaf c8a_pq_le src (+ src_base pos) nb)))
+                  (if (u> rep (- (shl 1 width) 1)) (return -1))
+                  (field-put! C8aPqRun repeated io roff rep)
+                  (set! left n)))
+              (set! flags is_bits)
+              (field-put! C8aPqRun bit_pos io roff 0)
+              (field-put! C8aPqRun left io roff left)
+              (field-put! C8aPqRun pos io roff (+ pos nb)))))
+        (field-put! C8aPqRun flags io roff flags)
+        (return (if (u< left rem) left rem))))
+
+    ;; Consumes k values from the loaded run (k never exceeds the count run_load returned).
+    (def- c8a_dp_run_skip ((io (slice u8 mut)) (roff i64) (k i64)) -> i64
+      (field-put! C8aPqRun left io roff (- (field-get C8aPqRun left io roff) k))
+      (field-put! C8aPqRun remaining io roff (- (field-get C8aPqRun remaining io roff) k))
+      (field-put! C8aPqRun bit_pos io roff (+ (field-get C8aPqRun bit_pos io roff) k))
+      (return 0))
+
+    ;; One mask bit per packed 1-bit or 2-bit level that is >= lv.
+    (def- c8a_dp_level_ge ((x i64) (width i64) (lv i64)) -> i64
+      (if (= lv 0) (return -1))
+      (if (u> lv 3) (return 0))
+      (if (= width 1) (return (if (= lv 1) x 0)))
+      (let* ((hi i64 (shr x 1))
+             (m i64 (bit-and (if (= lv 1) (bit-or x hi) (if (= lv 2) hi (bit-and x hi))) 0x5555555555555555)))
+        (set! m (bit-and (bit-or m (shr m 1)) 0x3333333333333333))
+        (set! m (bit-and (bit-or m (shr m 2)) 0x0f0f0f0f0f0f0f0f))
+        (set! m (bit-and (bit-or m (shr m 4)) 0x00ff00ff00ff00ff))
+        (set! m (bit-and (bit-or m (shr m 8)) 0x0000ffff0000ffff))
+        (return (bit-and (bit-or m (shr m 16)) 0xffffffff))))
+
+    ;; Scans n definition levels, one RLE run or packed word at a time.
+    ;; Returns present count >= 0, -1 (PQ_INVALID), or -9 (PQ_NULL), whichever comes first in the page.
+    (def- c8a_dp_scan_def ((io (slice u8 mut)) (roff i64) (lev (slice u8))
+                           (n i64) (max_d i64) (rej_null i64)) -> i64
+      (let ((pres i64 0) (i i64 0) (ln i64 (len lev)) (width i64 (field-get C8aPqRun width io roff)))
+        (while (< i n)
+          (let ((k i64 (call-leaf c8a_dp_run_load io roff lev 0 ln)))
+            (if (< k 0) (return -1))
+            (if (> k (- n i)) (set! k (- n i)))
+            (if (= (bit-and (field-get C8aPqRun flags io roff) 1) 0)
+              (let ((dl i64 (field-get C8aPqRun repeated io roff)))
+                (if (u> dl max_d) (return -1))
+                (if (= dl max_d) (set! pres (+ pres k))
+                  (if (!= rej_null 0) (return -9))))
+              (let ((base i64 (field-get C8aPqRun p_off io roff)))
+                (if (> (* k width) 56) (set! k (if (= width 1) 56 28)))
+                (let* ((x i64 (call-leaf c8a_dp_bits lev base (+ base (field-get C8aPqRun p_len io roff))
+                                         (* (field-get C8aPqRun bit_pos io roff) width) (* k width)))
+                       (full i64 (call-leaf c8a_dp_level_ge x width max_d))
+                       (bad i64 (ctz (call-leaf c8a_dp_level_ge x width (+ max_d 1)))))
+                  (if (and (!= rej_null 0) (u< (ctz (bit-not full)) (if (u< bad k) bad k))) (return -9))
+                  (if (u< bad k) (return -1))
+                  (set! pres (+ pres (popcnt-swar full))))))
+            (call-leaf c8a_dp_run_skip io roff k)
+            (set! i (+ i k))))
+        (if (= (call-leaf c8a_dp_run_end io roff) 0) (return -1))
+        (return pres)))
+
+    ;; Copies 72 bytes (one C8aPqRun) from io[soff] to io[doff].
+    (def- c8a_dp_copy_run ((io (slice u8 mut)) (doff i64) (soff i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 72)
+          (put-u64! io (+ doff k) (load-u64 io (+ soff k)))
+          (set! k (+ k 8)))
+        (return 0)))
+
+    ;; Fixed-width dictionaries: validates the first `stop` keys of the page and gathers keys [lo, hi)
+    ;; straight from the dictionary into dst, one run at a time. The caller checks the run end,
+    ;; which does not apply when the page already failed at key `stop`.
+    (def- c8a_dp_keys ((io (slice u8 mut)) (src (slice u8)) (dict (slice u8)) (dst (slice u8 mut))
+                       (w i64) (lo i64) (hi i64) (stop i64)) -> i64
+      (let ((i i64 0)
+            (width i64 (field-get C8aPqRun width io 144))
+            (keys i64 (field-get C8aPqDpHdr dict_count io 216))
+            (base i64 (field-get C8aPqDpHdr ids_base io 216))
+            (size i64 (field-get C8aPqDpHdr ids_len io 216))
+            (dn i64 (field-get C8aPqDpHdr data_n io 216)))
+        (if (or (u> width 32) (u> base (len src)) (u> size (- (len src) base))
+                (u> keys (shr (len dict) (if (= w 4) 2 3)))) (return 1))
+        (while (< i stop)
+          (let ((take i64 (call-leaf c8a_dp_run_load io 144 src base size)))
+            (if (< take 0) (return 1))
+            (if (> take (- stop i)) (set! take (- stop i)))
+            (let ((a i64 (if (> lo i) (- lo i) 0))
+                  (b i64 (if (< (- hi i) take) (- hi i) take)))
+              (if (= (bit-and (field-get C8aPqRun flags io 144) 1) 0)
+                (let ((key i64 (field-get C8aPqRun repeated io 144)))
+                  (if (u>= key keys) (return 1))
+                  (if (= w 8)
+                    (let ((v i64 (load-u64 dict (shl key 3))))
+                      (while (< a b) (put-u64! dst dn v) (set! dn (+ dn 8)) (set! a (+ a 1))))
+                    (let ((v i64 (load-u32 dict (shl key 2))))
+                      (while (< a b) (put-u32! dst dn v) (set! dn (+ dn 4)) (set! a (+ a 1))))))
+                (let* ((start i64 (+ base (field-get C8aPqRun p_off io 144)))
+                       (end i64 (+ start (field-get C8aPqRun p_len io 144)))
+                       (mask i64 (- (shl 1 width) 1))
+                       (bit i64 (* (field-get C8aPqRun bit_pos io 144) width))
+                       (j i64 0))
+                  (while (< j take)
+                    (let* ((off i64 (+ start (shr bit 3)))
+                           (key i64 (if (>= (- end off) 8) (bit-and (shr (load-u64 src off) (bit-and bit 7)) mask)
+                                      (call-leaf c8a_dp_bits src start end bit width))))
+                      (if (u>= key keys) (return 1))
+                      (if (and (>= j a) (< j b))
+                        (if (= w 8)
+                          (progn (put-u64! dst dn (load-u64 dict (shl key 3))) (set! dn (+ dn 8)))
+                          (progn (put-u32! dst dn (load-u32 dict (shl key 2))) (set! dn (+ dn 4))))))
+                    (set! bit (+ bit width))
+                    (set! j (+ j 1))))))
+            (call-leaf c8a_dp_run_skip io 144 take)
+            (set! i (+ i take))))
+        (field-put! C8aPqDpHdr data_n io 216 dn)
+        (return 0)))
+
+    ;; Appends up to cnt plain PQ_BYTES values (bounds-checked but not stored when keep = 0). Stops before a
+    ;; value that needs growth (grow_which >= 0) or, from value `free` on, once data + str reach `room`.
+    ;; Returns the values consumed, or -1 (PQ_INVALID).
+    (def- c8a_dp_bytes_plain ((io (slice u8 mut)) (src (slice u8)) (data_out (slice u8 mut)) (str_out (slice u8 mut))
+                              (cnt i64) (keep i64) (free i64) (room i64)) -> i64
+      (let ((i i64 0) (grow i64 -1)
+            (vp i64 (field-get C8aPqDpHdr val_pos io 216))
+            (ve i64 (field-get C8aPqDpHdr val_end io 216))
+            (dn i64 (field-get C8aPqDpHdr data_n io 216))
+            (sn i64 (field-get C8aPqDpHdr str_n io 216)))
+        (while (< i cnt)
+          (if (u> 4 (- ve vp)) (return -1))
+          (let ((pl i64 (load-u32 src vp)))
+            (if (u> pl (- (- ve vp) 4)) (return -1))
+            (if (!= keep 0)
+              (progn
+                (if (and (>= i free) (> i 0) (>= (+ dn sn) room)) (break))
+                (if (> pl (- (len data_out) dn))
+                  (progn (field-put! C8aPqDpHdr grow_extra io 216 pl) (set! grow 0) (break)))
+                (if (> 8 (- (len str_out) sn))
+                  (progn (field-put! C8aPqDpHdr grow_extra io 216 8) (set! grow 1) (break)))
+                (call-leaf c8a_pq_copy data_out dn src (+ vp 4) pl)
+                (set! dn (+ dn pl))
+                (put-u64! str_out sn dn)
+                (set! sn (+ sn 8))))
+            (set! vp (+ (+ vp 4) pl)))
+          (set! i (+ i 1)))
+        (field-put! C8aPqDpHdr val_pos io 216 vp)
+        (field-put! C8aPqDpHdr data_n io 216 dn)
+        (field-put! C8aPqDpHdr str_n io 216 sn)
+        (field-put! C8aPqDpHdr grow_which io 216 grow)
+        (return i)))
+
+    ;; Dictionary form of c8a_dp_bytes_plain: resolves cnt keys through dict_s offsets into dict_d.
+    (def- c8a_dp_bytes_dict ((io (slice u8 mut)) (src (slice u8)) (dict_d (slice u8)) (dict_s (slice u8))
+                             (data_out (slice u8 mut)) (str_out (slice u8 mut))
+                             (cnt i64) (keep i64) (free i64) (room i64)) -> i64
+      (let ((i i64 0) (grow i64 -1)
+            (width i64 (field-get C8aPqRun width io 144))
+            (keys i64 (field-get C8aPqDpHdr dict_count io 216))
+            (base i64 (field-get C8aPqDpHdr ids_base io 216))
+            (size i64 (field-get C8aPqDpHdr ids_len io 216))
+            (dn i64 (field-get C8aPqDpHdr data_n io 216))
+            (sn i64 (field-get C8aPqDpHdr str_n io 216)))
+        (if (u>= keys (shr (len dict_s) 3)) (return -1))
+        (while (and (< grow 0) (< i cnt))
+          (let ((take i64 (call-leaf c8a_dp_run_load io 144 src base size)))
+            (if (< take 0) (return -1))
+            (if (> take (- cnt i)) (set! take (- cnt i)))
+            (let* ((packed i64 (bit-and (field-get C8aPqRun flags io 144) 1))
+                   (key i64 (field-get C8aPqRun repeated io 144))
+                   (start i64 (+ base (field-get C8aPqRun p_off io 144)))
+                   (end i64 (+ start (field-get C8aPqRun p_len io 144)))
+                   (bit i64 (* (field-get C8aPqRun bit_pos io 144) width))
+                   (j i64 0))
+              (while (< j take)
+                (if (!= packed 0) (set! key (call-leaf c8a_dp_bits src start end bit width)))
+                (if (u>= key keys) (return -1))
+                (let* ((po i64 (load-u64 dict_s (shl key 3)))
+                       (pl i64 (- (load-u64 dict_s (shl (+ key 1) 3)) po)))
+                  (if (or (u> po (len dict_d)) (u> pl (- (len dict_d) po))) (return -1))
+                  (if (!= keep 0)
+                    (progn
+                      (if (and (>= (+ i j) free) (> (+ i j) 0) (>= (+ dn sn) room)) (progn (set! cnt 0) (break)))
+                      (if (> pl (- (len data_out) dn))
+                        (progn (field-put! C8aPqDpHdr grow_extra io 216 pl) (set! grow 0) (break)))
+                      (if (> 8 (- (len str_out) sn))
+                        (progn (field-put! C8aPqDpHdr grow_extra io 216 8) (set! grow 1) (break)))
+                      (call-leaf c8a_pq_copy data_out dn dict_d po pl)
+                      (set! dn (+ dn pl))
+                      (put-u64! str_out sn dn)
+                      (set! sn (+ sn 8)))))
+                (set! bit (+ bit width))
+                (set! j (+ j 1)))
+              (call-leaf c8a_dp_run_skip io 144 j)
+              (set! i (+ i j)))))
+        (field-put! C8aPqDpHdr data_n io 216 dn)
+        (field-put! C8aPqDpHdr str_n io 216 sn)
+        (field-put! C8aPqDpHdr grow_which io 216 grow)
+        (return i)))
+
+    ;; Resumable complete Parquet V1/V2 data-page decoder.
+    ;; Returns 0 (PQ_OK), -1 (PQ_NEED_GROW: grow_which 0=data/1=str/2=list, grow_extra bytes),
+    ;; -2 (validated plain memcpy span), or PqStatus > 0 (1=PQ_INVALID, 8=PQ_ENCODING, 9=PQ_NULL).
+    ;; Dictionary pages gather straight into data_out, so C only copies contiguous plain spans.
+    (def c8a_pq_data_page_step ((lev (slice u8)) (vals (slice u8))
+                                (dict_d (slice u8)) (dict_s (slice u8))
+                                (data_out (slice u8 mut)) (str_out (slice u8 mut))
+                                (list_out (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (if (or (< (len io) 544) (< (len lev) 0) (< (len vals) 0) (< (len dict_d) 0) (< (len dict_s) 0)
+              (< (len data_out) 0) (< (len str_out) 0) (< (len list_out) 0)) (return 1))
+      (let* ((h i64 216)
+             (phase i64 (field-get C8aPqDpHdr phase io h))
+             (col_type i64 (field-get C8aPqDpHdr col_type io h))
+             (col_list i64 (field-get C8aPqDpHdr col_list io h))
+             (col_def i64 (field-get C8aPqDpHdr col_def io h))
+             (col_empty i64 (field-get C8aPqDpHdr col_empty io h))
+             (n i64 (field-get C8aPqDpHdr p_n io h))
+             (enc i64 (field-get C8aPqDpHdr p_enc io h))
+             (p_rows i64 (field-get C8aPqDpHdr p_rows io h))
+             (p_nulls i64 (field-get C8aPqDpHdr p_nulls io h))
+             (v2 i64 (if (!= (bit-and (field-get C8aPqDpHdr p_flags io h) 4) 0) 1 0))
+             (w i64 (call-leaf c8a_pq_width col_type))
+             (indexed i64 (if (!= enc 0) 1 0))
+             (fixed_plain i64 (if (and (= indexed 0) (!= col_type 5)) 1 0)))
+        (if (or (u> n 8388608) (u> (field-get C8aPqDpHdr data_n io h) (len data_out))
+                (u> (field-get C8aPqDpHdr str_n io h) (len str_out))
+                (u> (field-get C8aPqDpHdr list_n io h) (len list_out))
+                (u> (field-get C8aPqDpHdr rows io h) (field-get C8aPqDpHdr limit io h))) (return 1))
+        ;; Phase 0: validate header, init rep/def/ids runs, handle fast path.
+        (if (= phase 0)
+          (progn
+            (if (and (= v2 0) (or (and (!= col_list 0) (!= (field-get C8aPqDpHdr p_rep io h) 3))
+                                  (and (!= col_def 0) (!= (field-get C8aPqDpHdr p_def io h) 3))))
+              (return 8))
+            (let ((cp i64 (call-leaf c8a_dp_run_init io 0 lev 0 (len lev)
+                                     (if (!= col_list 0) 1 0) n v2 (field-get C8aPqDpHdr p_rep io h))))
+              (if (< cp 0) (return 1))
+              (set! cp (call-leaf c8a_dp_run_init io 72 lev cp (len lev)
+                                  col_def n v2 (field-get C8aPqDpHdr p_def io h)))
+              (if (< cp 0) (return 1))
+              (if (and (!= v2 0) (!= cp (len lev))) (return 1))
+              (if (and (!= enc 0) (!= enc 2) (!= enc 8)) (return 8))
+              (if (and (!= indexed 0) (= (field-get C8aPqDpHdr has_dict io h) 0)) (return 1))
+              (let ((use_lv i64 (if (= v2 0) 1 0))
+                    (vp i64 (if (= v2 0) cp 0))
+                    (ve i64 (if (= v2 0) (len lev) (len vals))))
+                (field-put! C8aPqDpHdr use_lev_vals io h use_lv)
+                (field-put! C8aPqDpHdr val_pos io h vp)
+                (field-put! C8aPqDpHdr val_end io h ve)
+                (field-put! C8aPqDpHdr start_rows io h (field-get C8aPqDpHdr rows io h))
+                ;; Fast path: fixed-width plain scalar column.
+                (if (and (!= fixed_plain 0) (= col_list 0))
+                  (progn
+                    (if (!= col_def 0)
+                      (let ((sr i64 (call-leaf c8a_dp_scan_def io 72 lev n col_def 1)))
+                        (if (= sr -9) (return 9))
+                        (if (< sr 0) (return 1)))
+                      (if (= (call-leaf c8a_dp_run_end io 72) 0) (return 1)))
+                    (let ((rows i64 (field-get C8aPqDpHdr rows io h))
+                          (lim i64 (field-get C8aPqDpHdr limit io h)))
+                      (if (or (!= (- ve vp) (* n w)) (u> n (- lim rows))
+                              (and (!= v2 0) (or (!= p_nulls 0) (< p_rows 0) (!= p_rows n))))
+                        (return 1))
+                      (let* ((beg i64 (field-get C8aPqDpHdr begin io h))
+                             (end i64 (field-get C8aPqDpHdr end io h))
+                             (first i64 (if (u> rows beg) rows beg))
+                             (nrows i64 (+ rows n))
+                             (last i64 (if (u< nrows end) nrows end)))
+                        (field-put! C8aPqDpHdr rows io h nrows)
+                        (if (u>= first last) (return 0))
+                        (let ((cnt i64 (- last first))
+                              (soff i64 (+ vp (* (- first rows) w))))
+                          (field-put! C8aPqDpHdr count io h (+ (field-get C8aPqDpHdr count io h) cnt))
+                          (field-put! C8aPqDpHdr pend_off io h soff)
+                          (field-put! C8aPqDpHdr pend_len io h (* cnt w))
+                          (field-put! C8aPqDpHdr phase io h 4)
+                          (return -2)))))
+                  ;; General path initialization.
+                  (let ((present i64 n))
+                    (if (and (!= col_def 0) (!= indexed 0))
+                      (progn
+                        ;; Temporarily use ids slot (offset 144) to prescan def without disturbing def.
+                        (call-leaf c8a_dp_copy_run io 144 72)
+                        (let ((sr i64 (call-leaf c8a_dp_scan_def io 144 lev n col_def 0)))
+                          (if (< sr 0) (return 1))
+                          (set! present sr))))
+                    (if (and (!= v2 0) (or (< p_nulls 0) (< p_rows 0))) (return 1))
+                    (if (!= indexed 0)
+                      (let ((vrem i64 (- ve vp)))
+                        (let ((iw i64 0))
+                          (if (> vrem 0)
+                            (progn
+                              (set! iw (if (!= use_lv 0) (at lev vp) (at vals vp)))
+                              (set! vp (+ vp 1))
+                              (set! vrem (- vrem 1))))
+                          (if (or (> iw 32) (and (!= present 0) (= vrem 0))) (return 1))
+                          (field-put! C8aPqDpHdr ids_base io h vp)
+                          (field-put! C8aPqDpHdr ids_len io h vrem)
+                          (field-put! C8aPqRun pos io 144 0)
+                          (field-put! C8aPqRun end io 144 vrem)
+                          (field-put! C8aPqRun p_off io 144 0)
+                          (field-put! C8aPqRun p_len io 144 0)
+                          (field-put! C8aPqRun left io 144 0)
+                          (field-put! C8aPqRun bit_pos io 144 0)
+                          (field-put! C8aPqRun repeated io 144 0)
+                          (field-put! C8aPqRun remaining io 144 present)
+                          (field-put! C8aPqRun width io 144 iw)
+                          (field-put! C8aPqRun flags io 144 0))))
+                    (let ((rows i64 (field-get C8aPqDpHdr rows io h))
+                          (beg i64 (field-get C8aPqDpHdr begin io h))
+                          (end i64 (field-get C8aPqDpHdr end io h)))
+                      (if (and (!= indexed 0) (!= col_type 5) (= col_list 0) (= present n)
+                               (u<= n (- (field-get C8aPqDpHdr limit io h) rows))
+                               (or (= v2 0) (and (= p_nulls 0) (= p_rows n))))
+                        (let* ((lo i64 (if (u> beg rows) (- beg rows) 0))
+                               (stop i64 (if (u> end rows) (- end rows) 0))
+                               (hi i64 (if (u< stop n) stop n))
+                               (cnt i64 (if (u> hi lo) (- hi lo) 0)))
+                          (field-put! C8aPqDpHdr first io h lo)
+                          (field-put! C8aPqDpHdr kept io h cnt)
+                          (field-put! C8aPqDpHdr written io h n)
+                          (field-put! C8aPqDpHdr count io h (+ (field-get C8aPqDpHdr count io h) cnt))
+                          (field-put! C8aPqDpHdr rows io h (+ rows n))
+                          (if (!= n 0) (field-put! C8aPqDpHdr in_list io h (if (u>= col_def col_empty) 1 0)))
+                          (field-put! C8aPqDpHdr phase io h 3)
+                          (set! phase 3))
+                        (progn
+                          (field-put! C8aPqDpHdr i io h 0)
+                          (field-put! C8aPqDpHdr written io h 0)
+                          (field-put! C8aPqDpHdr first io h 0)
+                          (field-put! C8aPqDpHdr kept io h 0)
+                          (field-put! C8aPqDpHdr keep io h (if (and (u> rows beg) (u<= rows end)) 1 0))
+                          (field-put! C8aPqDpHdr pend_n io h 0)
+                          (field-put! C8aPqDpHdr phase io h 2)
+                          (set! phase 2))))))))))
+
+        ;; Phase 2: levels, one RLE run or packed word (up to 56 levels) at a time. Fixed-width pages only
+        ;; record which value span survives; PQ_BYTES values append as their levels are accepted. A growth
+        ;; request commits the levels and values before it, so the call resumes at the same value.
+        (if (= phase 2)
+          (let ((i i64 (field-get C8aPqDpHdr i io h))
+                (rows i64 (field-get C8aPqDpHdr rows io h))
+                (in_list i64 (field-get C8aPqDpHdr in_list io h))
+                (written i64 (field-get C8aPqDpHdr written io h))
+                (first i64 (field-get C8aPqDpHdr first io h))
+                (kept i64 (field-get C8aPqDpHdr kept io h))
+                (total i64 (field-get C8aPqDpHdr count io h))
+                (keep i64 (field-get C8aPqDpHdr keep io h))
+                (pend i64 (field-get C8aPqDpHdr pend_n io h))
+                (end i64 (field-get C8aPqDpHdr end io h))
+                (beg i64 (field-get C8aPqDpHdr begin io h))
+                (need i64 (field-get C8aPqDpHdr need io h))
+                (lim i64 (field-get C8aPqDpHdr limit io h))
+                (pref i64 (field-get C8aPqDpHdr prefetch io h))
+                (fixed_w i64 (if (= col_type 5) 0 w))
+                (wide i64 (if (or (!= col_list 0) (= col_type 5)) 1 0))
+                (ln i64 (field-get C8aPqDpHdr list_n io h))
+                (vp i64 (field-get C8aPqDpHdr val_pos io h))
+                (ve i64 (field-get C8aPqDpHdr val_end io h))
+                (use_lv i64 (field-get C8aPqDpHdr use_lev_vals io h))
+                (ids_base i64 (field-get C8aPqDpHdr ids_base io h))
+                (ids_len i64 (field-get C8aPqDpHdr ids_len io h))
+                (lev_n i64 (len lev))
+                (grow i64 -1) (null_at i64 0))
+            (if (or (u> vp ve) (u> ve (if (!= use_lv 0) lev_n (len vals)))
+                    (u> ids_base ve) (u> ids_len (- ve ids_base))) (return 1))
+            (while (and (< grow 0) (= null_at 0) (or (< i n) (> pend 0)))
+              ;; Bit j of rep/full/item: level j continues a row, holds a value, or opens a list.
+              (let ((m i64 (- n i)) (j i64 0) (rep i64 0) (full i64 -1) (item i64 (if (= col_empty 0) -1 0)))
+                (if (> m 56) (set! m 56))
+                (if (and (> m 0) (!= col_list 0))
+                  (let ((k i64 (call-leaf c8a_dp_run_load io 0 lev 0 lev_n)))
+                    (if (< k 0) (return 1))
+                    (if (< k m) (set! m k))
+                    (if (= (bit-and (field-get C8aPqRun flags io 0) 1) 0)
+                      (set! rep (- 0 (field-get C8aPqRun repeated io 0)))
+                      (let ((base i64 (field-get C8aPqRun p_off io 0)))
+                        (set! rep (call-leaf c8a_dp_bits lev base (+ base (field-get C8aPqRun p_len io 0))
+                                             (field-get C8aPqRun bit_pos io 0) m))))))
+                (if (and (> m 0) (!= col_def 0))
+                  (let ((k i64 (call-leaf c8a_dp_run_load io 72 lev 0 lev_n))
+                        (dw i64 (field-get C8aPqRun width io 72)))
+                    (if (< k 0) (return 1))
+                    (if (< k m) (set! m k))
+                    (if (= (bit-and (field-get C8aPqRun flags io 72) 1) 0)
+                      (let ((dl i64 (field-get C8aPqRun repeated io 72)))
+                        (if (u> dl col_def) (return 1))
+                        (set! full (if (= dl col_def) -1 0))
+                        (set! item (if (u>= dl col_empty) -1 0)))
+                      (let ((base i64 (field-get C8aPqRun p_off io 72)))
+                        (if (and (= dw 2) (> m 28)) (set! m 28))
+                        (let* ((x i64 (call-leaf c8a_dp_bits lev base (+ base (field-get C8aPqRun p_len io 72))
+                                                 (* (field-get C8aPqRun bit_pos io 72) dw) (* m dw)))
+                               (bad i64 (ctz (call-leaf c8a_dp_level_ge x dw (+ col_def 1)))))
+                          (if (= bad 0) (return 1))
+                          (if (< bad m) (set! m bad))
+                          (set! full (call-leaf c8a_dp_level_ge x dw col_def))
+                          (set! item (call-leaf c8a_dp_level_ge x dw col_empty)))))))
+                (while (or (< j m) (> pend 0))
+                  (if (> pend 0)
+                    ;; Append accepted PQ_BYTES values. Scalar rows not appended are handed back to the row logic.
+                    (let ((free i64 (if (!= col_list 0) pend (+ (- need rows) pend)))
+                          (room i64 (- pref ln))
+                          (done i64 0))
+                      (set! done
+                        (if (!= indexed 0)
+                          (if (!= use_lv 0)
+                            (call-leaf c8a_dp_bytes_dict io lev dict_d dict_s data_out str_out pend keep free room)
+                            (call-leaf c8a_dp_bytes_dict io vals dict_d dict_s data_out str_out pend keep free room))
+                          (if (!= use_lv 0)
+                            (call-leaf c8a_dp_bytes_plain io lev data_out str_out pend keep free room)
+                            (call-leaf c8a_dp_bytes_plain io vals data_out str_out pend keep free room))))
+                      (if (< done 0) (return 1))
+                      (set! pend (- pend done))
+                      (if (and (= col_list 0) (> pend 0))
+                        (progn
+                          (set! rows (- rows pend))
+                          (set! written (- written pend))
+                          (if (!= keep 0) (set! total (- total pend)))
+                          (set! j (- j pend))
+                          (set! pend 0)))
+                      (set! grow (field-get C8aPqDpHdr grow_which io h))
+                      (if (>= grow 0) (break)))
+                    (let ((run i64 1))
+                      (if (= (bit-and (shr rep j) 1) 0)
+                        (progn
+                          (if (u>= rows lim) (return 1))
+                          (set! keep (if (and (u>= rows beg) (u< rows end)) 1 0))
+                          (if (and (!= wide 0) (!= keep 0) (u>= rows need)
+                                   (u>= (+ (+ (+ (field-get C8aPqDpHdr data_n io h) (field-get C8aPqDpHdr str_n io h)) ln)
+                                           (* kept fixed_w)) pref))
+                            (progn (set! end rows) (set! keep 0)))
+                          (if (and (!= col_list 0) (!= keep 0))
+                            (progn
+                              (if (u> 8 (- (len list_out) ln)) (progn (field-put! C8aPqDpHdr grow_extra io h 8) (set! grow 2) (break)))
+                              (put-u64! list_out ln total)
+                              (set! ln (+ ln 8))))
+                          (set! rows (+ rows 1))
+                          (set! in_list (bit-and (shr item j) 1)))
+                        (if (or (= rows 0) (= in_list 0) (= (bit-and (shr item j) 1) 0)
+                                (and (!= v2 0) (= (+ i j) 0)))
+                          (return 1)))
+                      (if (!= (bit-and (shr full j) 1) 0)
+                        (progn
+                          ;; Batch following levels that hold more values of this row (LIST) or of kept rows (scalar).
+                          (set! run (+ 1 (ctz (bit-not (shr (if (!= col_list 0) (bit-and (bit-and rep full) item) full)
+                                                            (+ j 1))))))
+                          (if (> run (- m j)) (set! run (- m j)))
+                          (if (= col_list 0)
+                            ;; Scalar rows batch up to the next row where limit or keep can change.
+                            (let ((stop i64 (if (!= keep 0) end (if (u<= rows beg) beg lim))))
+                              (if (u> stop lim) (set! stop lim))
+                              (if (u> run (- (+ stop 1) rows)) (set! run (- (+ stop 1) rows)))
+                              (set! rows (+ rows (- run 1)))))
+                          (if (!= keep 0)
+                            (progn
+                              (if (= kept 0) (set! first written))
+                              (set! kept (+ kept run))
+                              (set! total (+ total run))))
+                          (set! written (+ written run))
+                          (if (= fixed_w 0) (set! pend run)))
+                        (if (or (= col_list 0) (!= (bit-and (shr item j) 1) 0))
+                          (progn (set! null_at 1) (break))))
+                      (set! j (+ j run)))))
+                (if (> j 0)
+                  (progn
+                    (if (!= col_list 0) (call-leaf c8a_dp_run_skip io 0 j))
+                    (if (!= col_def 0) (call-leaf c8a_dp_run_skip io 72 j))
+                    (set! i (+ i j))))))
+            (field-put! C8aPqDpHdr i io h i)
+            (field-put! C8aPqDpHdr rows io h rows)
+            (field-put! C8aPqDpHdr in_list io h in_list)
+            (field-put! C8aPqDpHdr written io h written)
+            (field-put! C8aPqDpHdr first io h first)
+            (field-put! C8aPqDpHdr kept io h kept)
+            (field-put! C8aPqDpHdr count io h total)
+            (field-put! C8aPqDpHdr keep io h keep)
+            (field-put! C8aPqDpHdr pend_n io h pend)
+            (field-put! C8aPqDpHdr end io h end)
+            (field-put! C8aPqDpHdr list_n io h ln)
+            (if (>= grow 0)
+              (progn
+                (field-put! C8aPqDpHdr grow_which io h grow)
+                (return -1)))
+            (if (!= null_at 0)
+              ;; A bad key before the null still reports PQ_INVALID, as value-at-a-time decoding did.
+              (if (or (= indexed 0) (= col_type 5)) (return 9)
+                (return (if (= (if (!= use_lv 0) (call-leaf c8a_dp_keys io lev dict_d data_out w 0 0 written)
+                                 (call-leaf c8a_dp_keys io vals dict_d data_out w 0 0 written)) 0) 9 1))))
+            (if (or (and (!= v2 0) (or (!= p_rows (- rows (field-get C8aPqDpHdr start_rows io h)))
+                                       (!= p_nulls (- n written))))
+                    (= (call-leaf c8a_dp_run_end io 0) 0) (= (call-leaf c8a_dp_run_end io 72) 0))
+              (return 1))
+            (if (!= fixed_plain 0)
+              (progn
+                (if (!= (- ve vp) (* written w)) (return 1))
+                (field-put! C8aPqDpHdr phase io h 4)
+                (if (= kept 0) (return 0))
+                (field-put! C8aPqDpHdr pend_off io h (+ vp (* first w)))
+                (field-put! C8aPqDpHdr pend_len io h (* kept w))
+                (return -2)))
+            (if (= col_type 5)
+              (return (if (= (if (!= indexed 0) (call-leaf c8a_dp_run_end io 144) (if (= (field-get C8aPqDpHdr val_pos io h) ve) 1 0)) 0) 1 0)))
+            (field-put! C8aPqDpHdr phase io h 3)
+            (set! phase 3)))
+
+        ;; Phase 3: every key of a fixed-width dictionary page, gathered for the surviving span.
+        (if (= phase 3)
+          (let ((first i64 (field-get C8aPqDpHdr first io h))
+                (kept i64 (field-get C8aPqDpHdr kept io h))
+                (written i64 (field-get C8aPqDpHdr written io h)))
+            (if (u> (* kept w) (- (len data_out) (field-get C8aPqDpHdr data_n io h)))
+              (progn
+                (field-put! C8aPqDpHdr grow_which io h 0)
+                (field-put! C8aPqDpHdr grow_extra io h (* kept w))
+                (return -1)))
+            (field-put! C8aPqDpHdr phase io h 4)
+            (if (or (!= (if (= v2 0) (call-leaf c8a_dp_keys io lev dict_d data_out w first (+ first kept) written)
+                          (call-leaf c8a_dp_keys io vals dict_d data_out w first (+ first kept) written)) 0)
+                    (= (call-leaf c8a_dp_run_end io 144) 0))
+              (return 1))
+            (return 0)))
+        (return 1)))))
+
+;; Emission planning, bulk PQ_BYTES hashing, batch planning, schema formatting, and error text synthesis.
+(def xa-c8a-pq-emit-src ()
+  '(
+    ;; Rotates 32-bit unsigned x left by n bits.
+    (def- c8a_rot32 ((x i64) (n i64)) -> i64
+      (let ((u i64 (bit-and x 4294967295)))
+        (return (bit-and (bit-or (shl u n) (shr u (- 32 n))) 4294967295))))
+
+    ;; Rotates 64-bit x left by n bits.
+    (def- c8a_rot64 ((x i64) (n i64)) -> i64
+      (return (bit-or (shl x n) (shr x (- 64 n)))))
+
+    ;; Unsigned bucket reduction h % buckets (0 -> h, pow2 -> mask, else w3_udiv64).
+    (def- c8a_bucket ((h i64) (buckets i64)) -> i64
+      (if (= buckets 0) (return h))
+      (if (= (bit-and buckets (- buckets 1)) 0) (return (bit-and h (- buckets 1))))
+      (let ((q i64 (call-leaf w3_udiv64 h buckets)))
+        (return (- h (* q buckets)))))
+
+    ;; Murmur32 key mixer.
+    (def- c8a_m32_key ((x i64)) -> i64
+      (let ((k i64 (bit-and (* (bit-and x 4294967295) 3432918353) 4294967295)))
+        (return (bit-and (* (call-leaf c8a_rot32 k 15) 461845907) 4294967295))))
+
+    ;; Murmur32 block step.
+    (def- c8a_m32_blk ((h i64) (x i64)) -> i64
+      (let ((r i64 (call-leaf c8a_rot32 (bit-xor h (call-leaf c8a_m32_key x)) 13)))
+        (return (bit-and (+ (* r 5) 3864292196) 4294967295))))
+
+    ;; Murmur32 finalizer.
+    (def- c8a_m32_fin ((h i64)) -> i64
+      (let ((u i64 (bit-and h 4294967295)))
+        (set! u (bit-and (* (bit-xor u (shr u 16)) 2246822507) 4294967295))
+        (set! u (bit-and (* (bit-xor u (shr u 13)) 3266489909) 4294967295))
+        (return (bit-and (bit-xor u (shr u 16)) 4294967295))))
+
+    ;; Murmur128 fmix64.
+    (def- c8a_mix64 ((h i64)) -> i64
+      (set! h (* (bit-xor h (shr h 33)) -49064778989728563))
+      (set! h (* (bit-xor h (shr h 33)) -4265267296055464877))
+      (return (bit-xor h (shr h 33))))
+
+    ;; XXH64 round.
+    (def- c8a_xround ((h i64) (k i64)) -> i64
+      (return (* (call-leaf c8a_rot64 (+ h (* k -4417276706812531889)) 31) -7046029288634856825)))
+
+    ;; XXH64 word mixer.
+    (def- c8a_xword ((h i64) (k i64)) -> i64
+      (let ((r i64 (call-leaf c8a_xround 0 k)))
+        (return (+ (* (call-leaf c8a_rot64 (bit-xor h r) 27) -7046029288634856825) -8796714831421723037))))
+
+    ;; Hashes data[off..off+n) with alg (0=MUR32, 1=MUR128, 2=XXH64), seed, and bucket reduction.
+    (def- c8a_hash_slice ((p (slice u8)) (off i64) (n i64) (alg i64) (seed i64) (buckets i64)) -> i64
+      (let ((i i64 0) (res i64 0))
+        (if (= alg 0)
+          (let ((h i64 (bit-and seed 4294967295)))
+            (while (<= (+ i 4) n)
+              (set! h (call-leaf c8a_m32_blk h (load-u32 p (+ off i))))
+              (set! i (+ i 4)))
+            (let ((tl i64 (if (< i n) (call-leaf c8a_pq_le p (+ off i) (- n i)) 0)))
+              (set! res (call-leaf c8a_m32_fin (bit-xor (bit-xor h (call-leaf c8a_m32_key tl)) (bit-and n 4294967295))))))
+          (if (= alg 1)
+            (let ((a i64 seed) (b i64 seed))
+              (while (<= (+ i 16) n)
+                (set! a (bit-xor a (* (call-leaf c8a_rot64 (* (load-u64 p (+ off i)) -8663945395140668459) 31) 5545529020109919103)))
+                (set! a (+ (* (+ (call-leaf c8a_rot64 a 27) b) 5) 1390208809))
+                (set! b (bit-xor b (* (call-leaf c8a_rot64 (* (load-u64 p (+ (+ off i) 8)) 5545529020109919103) 33) -8663945395140668459)))
+                (set! b (+ (* (+ (call-leaf c8a_rot64 b 31) a) 5) 944331445))
+                (set! i (+ i 16)))
+              (let ((tl i64 (- n i)))
+                (if (> tl 0)
+                  (progn
+                    (let ((w1 i64 (if (< tl 8) tl 8)))
+                      (set! a (bit-xor a (* (call-leaf c8a_rot64 (* (call-leaf c8a_pq_le p (+ off i) w1) -8663945395140668459) 31) 5545529020109919103))))
+                    (if (> tl 8)
+                      (set! b (bit-xor b (* (call-leaf c8a_rot64 (* (call-leaf c8a_pq_le p (+ (+ off i) 8) (- tl 8)) 5545529020109919103) 33) -8663945395140668459)))))))
+              (set! a (+ (bit-xor a n) (bit-xor b n)))
+              (set! b (+ (bit-xor b n) a))
+              (set! res (+ (call-leaf c8a_mix64 a) (call-leaf c8a_mix64 b))))
+            (let ((h i64 (+ seed 2870177450012600261)))
+              (if (>= n 32)
+                (let ((v0 i64 (+ (+ seed -7046029288634856825) -4417276706812531889))
+                      (v1 i64 (+ seed -4417276706812531889)) (v2 i64 seed)
+                      (v3 i64 (- seed -7046029288634856825)))
+                  (while (<= (+ i 32) n)
+                    (set! v0 (call-leaf c8a_xround v0 (load-u64 p (+ off i))))
+                    (set! v1 (call-leaf c8a_xround v1 (load-u64 p (+ (+ off i) 8))))
+                    (set! v2 (call-leaf c8a_xround v2 (load-u64 p (+ (+ off i) 16))))
+                    (set! v3 (call-leaf c8a_xround v3 (load-u64 p (+ (+ off i) 24))))
+                    (set! i (+ i 32)))
+                  (set! h (+ (+ (+ (call-leaf c8a_rot64 v0 1) (call-leaf c8a_rot64 v1 7))
+                                (call-leaf c8a_rot64 v2 12)) (call-leaf c8a_rot64 v3 18)))
+                  (set! h (+ (* (bit-xor h (call-leaf c8a_xround 0 v0)) -7046029288634856825) -8796714831421723037))
+                  (set! h (+ (* (bit-xor h (call-leaf c8a_xround 0 v1)) -7046029288634856825) -8796714831421723037))
+                  (set! h (+ (* (bit-xor h (call-leaf c8a_xround 0 v2)) -7046029288634856825) -8796714831421723037))
+                  (set! h (+ (* (bit-xor h (call-leaf c8a_xround 0 v3)) -7046029288634856825) -8796714831421723037))))
+              (set! h (+ h n))
+              (while (<= (+ i 8) n)
+                (set! h (call-leaf c8a_xword h (load-u64 p (+ off i))))
+                (set! i (+ i 8)))
+              (if (<= (+ i 4) n)
+                (progn
+                  (set! h (+ (* (call-leaf c8a_rot64 (bit-xor h (* (load-u32 p (+ off i)) -7046029288634856825)) 23)
+                                -4417276706812531889) 1609587929392839161))
+                  (set! i (+ i 4))))
+              (while (< i n)
+                (set! h (* (call-leaf c8a_rot64 (bit-xor h (* (at p (+ off i)) 2870177450012600261)) 11) -7046029288634856825))
+                (set! i (+ i 1)))
+              (set! h (* (bit-xor h (shr h 33)) -4417276706812531889))
+              (set! h (* (bit-xor h (shr h 29)) 1609587929392839161))
+              (set! res (bit-xor h (shr h 32))))))
+        (return (call-leaf c8a_bucket res buckets))))
+
+    ;; Validates pq_emit ranges and extracts (first, last, count, raw_dtype) for scalar/list projections.
+    ;; io in:  v0=t, v1=mode, v2=start, v3=n, v4=v_data_n, v5=v_str_n, v6=v_list_n,
+    ;;         v7=v_sw, v8=v_lw, v9=v_count.
+    ;; io out: v10=first, v11=last, v12=count, v13=raw_dt.
+    ;; Returns PQ_OK(0) or PQ_INVALID(1).
+    (def c8a_pq_emit_plan ((list_buf (slice u8)) (io (slice u8 mut))) -> i64
+      (if (< (len io) 128) (return 1))
+      (let* ((ty i64 (field-get C8aPqIo16 v0 io 0))
+             (mode i64 (field-get C8aPqIo16 v1 io 0))
+             (start i64 (field-get C8aPqIo16 v2 io 0))
+             (n i64 (field-get C8aPqIo16 v3 io 0))
+             (dn i64 (field-get C8aPqIo16 v4 io 0))
+             (sn i64 (field-get C8aPqIo16 v5 io 0))
+             (ln i64 (field-get C8aPqIo16 v6 io 0))
+             (sw i64 (field-get C8aPqIo16 v7 io 0))
+             (lw i64 (field-get C8aPqIo16 v8 io 0))
+             (vcnt i64 (field-get C8aPqIo16 v9 io 0))
+             (w i64 (call-leaf c8a_pq_width ty)))
+        (if (= mode 0)
+          (let ((cells i64 (if (= w 4) (shr dn 2) (shr dn 3))))
+            (if (or (= ty 5) (= ty 0) (= n 0) (!= lw 0)
+                    (u> start vcnt) (u> n (- vcnt start))
+                    (u> start cells) (u> n (- cells start)))
+              (return 1))
+            (let ((dt i64 (if (= ty 3) 0 (if (= ty 4) 1 (if (= ty 1) 2 4)))))
+              (field-put! C8aPqIo16 v12 io 0 n)
+              (field-put! C8aPqIo16 v13 io 0 dt)
+              (return 0))))
+        (if (= ty 0) (return 1))
+        (if (!= lw 0)
+          (let ((lcells i64 (if (= lw 4) (shr ln 2) (if (= lw 8) (shr ln 3) 0))))
+            (if (or (and (!= lw 4) (!= lw 8)) (u>= start lcells) (u>= n (- lcells start))
+                    (u< (len list_buf) (* (+ (+ start n) 1) lw)))
+              (return 1)))
+          (if (or (u> start vcnt) (u> n (- vcnt start))) (return 1)))
+        (let ((first i64 (if (!= lw 0) (call-leaf c8a_pq_le list_buf (* start lw) lw) start))
+              (last i64 (if (!= lw 0) (call-leaf c8a_pq_le list_buf (* (+ start n) lw) lw) (+ start n))))
+          (if (or (u> first last) (u> last vcnt)) (return 1))
+          (let ((cnt i64 (- last first)))
+            (if (= ty 5)
+              (if (!= cnt 0)
+                (let ((scells i64 (if (= sw 4) (shr sn 2) (if (= sw 8) (shr sn 3) 0))))
+                  (if (or (and (!= sw 4) (!= sw 8)) (u>= first scells) (u>= cnt (- scells first)))
+                    (return 1))))
+              (let ((dcells i64 (if (= w 4) (shr dn 2) (shr dn 3))))
+                (if (u> last dcells) (return 1))))
+            (field-put! C8aPqIo16 v10 io 0 first)
+            (field-put! C8aPqIo16 v11 io 0 last)
+            (field-put! C8aPqIo16 v12 io 0 cnt)
+            (return 0)))))
+
+    ;; Bulk hashes PQ_BYTES items [first..last) into out_vals[0..(last-first)) with monotonic offset checks.
+    ;; io in: v0=sw, v1=first, v2=last, v3=alg, v4=seed, v5=buckets.
+    ;; Returns PQ_OK(0) or PQ_INVALID(1).
+    (def c8a_pq_emit_bytes_hash ((data (slice u8)) (str_buf (slice u8))
+                                 (io (slice u8)) (out_vals (slice u8 mut))) -> i64
+      (if (< (len io) 64) (return 1))
+      (let* ((sw i64 (field-get C8aPqIo8 v0 io 0))
+             (first i64 (field-get C8aPqIo8 v1 io 0))
+             (last i64 (field-get C8aPqIo8 v2 io 0))
+             (alg i64 (field-get C8aPqIo8 v3 io 0))
+             (seed i64 (field-get C8aPqIo8 v4 io 0))
+             (buckets i64 (field-get C8aPqIo8 v5 io 0))
+             (dn i64 (len data))
+             (cnt i64 (- last first)))
+        (if (= cnt 0) (return 0))
+        (if (or (and (!= sw 4) (!= sw 8)) (u> first last)
+                (< (len out_vals) 0) (< (len str_buf) 0)
+                (u> cnt (shr (len out_vals) 3))
+                (u>= last (shr (len str_buf) (if (= sw 4) 2 3))))
+          (return 1))
+        (let ((lo i64 (call-leaf c8a_pq_le str_buf (* first sw) sw))
+              (i i64 first))
+          (if (u> lo dn) (return 1))
+          (while (u< i last)
+            (let ((hi i64 (call-leaf c8a_pq_le str_buf (* (+ i 1) sw) sw)))
+              (if (or (u< hi lo) (u> hi dn)) (return 1))
+              (let ((hv i64 (call-leaf c8a_hash_slice data lo (- hi lo) alg seed buckets)))
+                (put-u64! out_vals (shl (- i first) 3) hv))
+              (set! lo hi))
+            (set! i (+ i 1)))
+          (return 0))))
+
+    ;; Plans batch window, dense matrix column count, distinct wide column count, and prefetch cap.
+    ;; io in:  v0=row, v1=want, v2=g_row, v3=g_rows, v4=arrow, v5=nproj.
+    ;; proj_u32: pairs of u32 (col_idx, mode) for 0..nproj-1.
+    ;; col_meta: pairs of u32 (type_id, list_w) for 0..63.
+    ;; io out: v0=offset, v1=left, v2=n, v3=dense_cols, v4=wide_cols, v5=prefetch.
+    (def c8a_pq_batch_plan ((proj_u32 (slice u8)) (col_meta (slice u8)) (io (slice u8 mut))) -> i64
+      (if (or (< (len io) 64) (< (len col_meta) 512)) (return 1))
+      (let* ((row i64 (field-get C8aPqIo8 v0 io 0))
+             (want i64 (field-get C8aPqIo8 v1 io 0))
+             (g_row i64 (field-get C8aPqIo8 v2 io 0))
+             (g_rows i64 (field-get C8aPqIo8 v3 io 0))
+             (arrow i64 (field-get C8aPqIo8 v4 io 0))
+             (nproj i64 (field-get C8aPqIo8 v5 io 0)))
+        (if (or (u< row g_row) (u> (- row g_row) g_rows) (< nproj 0) (> nproj 64) (< (len proj_u32) (shl nproj 3)))
+          (return 1))
+        (let* ((off i64 (- row g_row))
+               (left i64 (- g_rows off)))
+          (if (= arrow 0)
+            (let ((wrem i64 (- 65536 (bit-and off 65535))))
+              (if (u> left wrem) (set! left wrem))))
+          (let ((n i64 (if (u< left want) left want))
+                (d i64 0) (wide i64 0) (seen i64 0) (i i64 0))
+            (while (< i nproj)
+              (let* ((ci i64 (load-u32 proj_u32 (shl i 3)))
+                     (md i64 (load-u32 proj_u32 (+ (shl i 3) 4))))
+                (if (u>= ci 64) (return 1))
+                (if (or (= md 1) (= md 2)) (set! d (+ d 1)))
+                (let ((bit i64 (shl 1 ci)))
+                  (if (= (bit-and seen bit) 0)
+                    (let ((ty i64 (load-u32 col_meta (shl ci 3)))
+                          (lw i64 (load-u32 col_meta (+ (shl ci 3) 4))))
+                      (if (or (!= lw 0) (= ty 5)) (set! wide (+ wide 1)))
+                      (set! seen (bit-or seen bit))))))
+              (set! i (+ i 1)))
+            (let ((pref i64 (if (!= wide 0) (call-leaf w3_udiv64 268435456 (shl wide 2)) 8388608)))
+              (if (u< pref 262144) (set! pref 262144))
+              (if (u> pref 8388608) (set! pref 8388608))
+              (field-put! C8aPqIo8 v0 io 0 off)
+              (field-put! C8aPqIo8 v1 io 0 left)
+              (field-put! C8aPqIo8 v2 io 0 n)
+              (field-put! C8aPqIo8 v3 io 0 d)
+              (field-put! C8aPqIo8 v4 io 0 wide)
+              (field-put! C8aPqIo8 v5 io 0 pref)
+              (return 0))))))
+
+    ;; Appends unsigned 64-bit decimal integer v into out[pos..lim); returns new pos or -1 on overflow.
+    (def- c8a_fmt_u64 ((out (slice u8 mut)) (pos i64) (lim i64) (v i64)) -> i64
+      (if (or (< pos 0) (>= pos lim) (> lim (len out))) (return -1))
+      (if (= v 0) (progn (put! out pos 48) (return (+ pos 1))))
+      ;; Compute length by dividing by 10, then emit from right to left.
+      (let ((tmp i64 v) (nd i64 0))
+        (while (!= tmp 0)
+          (set! tmp (call-leaf w3_udiv64 tmp 10))
+          (set! nd (+ nd 1)))
+        (if (u> nd (- lim pos)) (return -1))
+        (let ((end i64 (+ pos nd)) (cur i64 (+ pos nd)))
+          (set! tmp v)
+          (while (> cur pos)
+            (set! cur (- cur 1))
+            (let ((q i64 (call-leaf w3_udiv64 tmp 10)))
+              (put! out cur (+ 48 (- tmp (* q 10))))
+              (set! tmp q)))
+          (return end))))
+
+    ;; Appends one ASCII byte into out[pos..lim); returns new pos or -1.
+    (def- c8a_put_ch ((out (slice u8 mut)) (pos i64) (lim i64) (b i64)) -> i64
+      (if (or (< pos 0) (>= pos lim)) (return -1))
+      (put! out pos b)
+      (return (+ pos 1)))
+
+    ;; Appends an up-to-8-byte packed little-endian ASCII chunk of length k into out[pos..lim).
+    (def- c8a_put_pack ((out (slice u8 mut)) (pos i64) (lim i64) (word i64) (k i64)) -> i64
+      (if (or (< pos 0) (> (+ pos k) lim)) (return -1))
+      (let ((i i64 0))
+        (while (< i k)
+          (put! out (+ pos i) (bit-and (shr word (shl i 3)) 255))
+          (set! i (+ i 1)))
+        (return (+ pos k))))
+
+    ;; Formats the entire PQ_SCHEMA / ARROW_SCHEMA reply into out (NUL-terminated).
+    ;; Returns byte length >= 0 (excluding NUL) or -1 on error.
+    (def c8a_pq_format_schema ((rows i64) (ncols i64) (meta (slice u8))
+                               (descs (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((lim i64 (- (len out) 1)))
+        (if (or (< lim 4) (< ncols 0) (> ncols 64) (< (len descs) (* ncols 96))) (return -1))
+        (let ((pos i64 (call-leaf c8a_fmt_u64 out 0 lim rows)))
+          (if (< pos 0) (return -1))
+          (set! pos (call-leaf c8a_put_ch out pos lim 32))
+          (set! pos (call-leaf c8a_fmt_u64 out pos lim ncols))
+          (if (< pos 0) (return -1))
+          (let ((i i64 0))
+            (while (< i ncols)
+              (let* ((doff i64 (* i 96))
+                     (noff i64 (field-get C8aPqColDesc name_off descs doff))
+                     (nlen i64 (field-get C8aPqColDesc name_len descs doff))
+                     (tid i64 (field-get C8aPqColDesc type_id descs doff))
+                     (lw i64 (field-get C8aPqColDesc list_w descs doff)))
+                (if (or (u> noff (len meta)) (u> nlen (- (len meta) noff))) (return -1))
+                (set! pos (call-leaf c8a_put_ch out pos lim 32))
+                (if (< pos 0) (return -1))
+                (if (u> nlen (shr (- lim pos) 1)) (return -1))
+                (let ((j i64 0))
+                  (while (< j nlen)
+                    (let* ((b i64 (at meta (+ noff j)))
+                           (hi i64 (shr b 4))
+                           (lo i64 (bit-and b 15)))
+                      (put! out pos (if (< hi 10) (+ 48 hi) (+ 87 hi)))
+                      (put! out (+ pos 1) (if (< lo 10) (+ 48 lo) (+ 87 lo)))
+                      (set! pos (+ pos 2)))
+                    (set! j (+ j 1))))
+                ;; Space + type name + space + is_list ('0'/'1').
+                (if (= tid 1) (set! pos (call-leaf c8a_put_pack out pos lim 842230048 4))      ;; " i32"
+                  (if (= tid 2) (set! pos (call-leaf c8a_put_pack out pos lim 875981088 4))    ;; " i64"
+                    (if (= tid 3) (set! pos (call-leaf c8a_put_pack out pos lim 842229280 4))  ;; " f32"
+                      (if (= tid 4) (set! pos (call-leaf c8a_put_pack out pos lim 875980320 4)) ;; " f64"
+                        (if (= tid 5) (set! pos (call-leaf c8a_put_pack out pos lim 126879583003168 6)) ;; " bytes"
+                          (progn
+                            ;; " unsupported"
+                            (set! pos (call-leaf c8a_put_pack out pos lim 8030041785351697696 8)) ;; " unsuppo"
+                            (set! pos (call-leaf c8a_put_pack out pos lim 1684370546 4))))))))    ;; "rted"
+                (set! pos (call-leaf c8a_put_ch out pos lim 32))
+                (set! pos (call-leaf c8a_put_ch out pos lim (if (!= lw 0) 49 48)))
+                (if (< pos 0) (return -1)))
+              (set! i (+ i 1))))
+          (put! out pos 0)
+          (return pos))))
+
+    ;; Returns error category code id for PqStatus:
+    ;;   0="ERR_INVALID_ARG", 1="ERR_ALLOC", 2="ERR_IO", 3="ERR_UNSUPPORTED".
+    ;; Also maps (status, arrow, opening) -> canonical message id (0..16) packed as (msg_id << 8) | code_id.
+    (def c8a_pq_error_classify ((status i64) (arrow i64) (opening i64)) -> i64
+      (let* ((cid i64 (if (>= status 5) 3
+                        (if (or (= status 3) (= status 4)) 2
+                          (if (= status 2) 1 0))))
+             (mid i64 (if (= status 3) 0
+                        (if (= status 4) 1
+                          (if (= status 2) 2
+                            (if (= status 5) 3
+                              (if (= status 6) 4
+                                (if (= status 7) (if (!= arrow 0) 5 6)
+                                  (if (= status 8) 7
+                                    (if (= status 9) 8
+                                      (if (= status 10) 9
+                                        (if (= status 11) 10
+                                          (if (= status 12) 11
+                                            (if (= status 13) 12
+                                              (if (= status 14) 13
+                                                (if (= status 15) 14
+                                                  (if (= status 16) 15
+                                                    (if (!= opening 0) 16 17))))))))))))))))))
+        (return (bit-or (shl mid 8) cid))))))

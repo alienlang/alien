@@ -1505,8 +1505,8 @@
     (expect-true "leaf-only subset selector w2d carries no W1C object (so naming it never wires a harness)"
                  (and (eq (car sub) 'ok) (fx= (count-w1c-objs (cdr sub)) 0) (not (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" (cdr sub))))
                  (str (cdr sub)))
-    (expect-true "cpu-leaf-defs = the W1C guard + 41 Wave guards (exact 1:1 parity with Makefile ML_RT_FLAGS)"
-                 (and (fx= (length guards) 42) (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7B_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7C_LEAVES" guards)
+    (expect-true "cpu-leaf-defs = the W1C guard + 42 Wave guards (exact 1:1 parity with Makefile ML_RT_FLAGS)"
+                 (and (fx= (length guards) 43) (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7B_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7C_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7_RT_LEAVES" guards)
@@ -1517,6 +1517,7 @@
                       (has-str-p "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_C7B_LEAVES" guards)
+                      (has-str-p "-DALIEN_ML_HAVE_C8A_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" guards))
                  (string-join guards " "))

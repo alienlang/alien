@@ -2578,6 +2578,7 @@
              (list "Wave 8A freestanding Typed Alien-S cuBLAS/cuBLASLt/FP8/FP4 leaves (m18_w8a_cublas_fs_test)" '("tests/ml/m18_w8a_cublas_fs_test.aln") "M18_W8A_CUBLAS_FS_OK")
              (list "Wave 8C Distributed Suite freestanding Typed Alien-S leaves (m18_w8c_dist_suite_fs_test)" '("tests/ml/m18_w8c_dist_suite_fs_test.aln") "M18_W8C_DIST_SUITE_FS_OK")
              (list "Wave 9D dist+LLM freestanding Typed Alien-S leaves (m18_w9d_dist_llm_fs_test)" '("tests/ml/ffi/m18_w9d_dist_llm_fs_test.aln") "M18_W9D_DIST_LLM_FS_OK")
+             (list "Wave C8A Parquet + Vision/DiT/FLUX freestanding leaves (m18_c8a)" '("tests/ml/ffi/m18_c8a_parquet_vision_dit_fs_test.aln") "M18_C8A_PARQUET_VISION_DIT_FS_OK")
              (list "Wave 8F Shampoo/SwishLN/Pretrain/Skinny-GEMM/AWQ-GPTQ leaves (m18_w8f)" '("tests/ml/m18_w8f_shampoo_pretrain_fs_test.aln") "M18_W8F_SHAMPOO_PRETRAIN_FS_OK")
              (list "Wave A H100 W4A16 Pure-Alien PTX & collector cert suite (test_h100_w4a16_pure_aln_cert)" '("tests/ml/test_h100_w4a16_pure_aln_cert.aln") "H100_W4A16_WAVE_A_CERT_PASS")
              (list "Wave C7D DW stream + Hopper SoC freestanding leaves (m18_c7d)" '("tests/ml/ffi/m18_c7d_dw_stream_hsoc_fs_test.aln") "M18_C7D_DW_STREAM_HSOC_FS_OK")

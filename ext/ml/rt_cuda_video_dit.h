@@ -37,18 +37,21 @@ enum {
 
 typedef struct {
     uint64_t used;
-    int m, n, k, ep, wt, cdt, adt;
-    int64_t lda, ldb, ldc;
+    int64_t m, n, k, ep, wt, cdt, adt, lda, ldb, ldc;
+} RtVdPlanKey;
+
+typedef struct {
     RtLtOp op;
     RtLtLayout la, lb, lc;
     RtLtAlgo algo;
     size_t ws;
-} RtVdPlan;
+} RtVdPlanBody;
 
 typedef struct {
     CUmodule mod;
     CUfunction fn[RT_VD_NFN];
-    RtVdPlan plans[RT_VD_PLANS];
+    RtVdPlanKey keys[RT_VD_PLANS];
+    RtVdPlanBody body[RT_VD_PLANS];
     uint64_t clock;
     CUdeviceptr scratch;
     size_t scratch_bytes;
@@ -110,6 +113,26 @@ extern int64_t vd_as_gif_lzw_frame(uint8_t *ws, int64_t ws_len, uint8_t *out, in
 extern int64_t vd_as_filmstrip_blit(uint8_t *strip, int64_t strip_len, const uint8_t *src, int64_t src_len, const uint8_t *cfg, int64_t cfg_len);
 extern int64_t vd_as_plan(const uint8_t *req, int64_t req_len, uint8_t *out, int64_t out_len);
 
+#ifndef ALIEN_ML_HAVE_C8A_LEAVES
+#error "rt_cuda_video_dit.h requires -DALIEN_ML_HAVE_C8A_LEAVES and rt_c8a_video_dit_leaves.o"
+#endif
+typedef struct {
+    int64_t v[8];
+} C8aVdIo8;
+_Static_assert(sizeof(C8aVdIo8) == 64 && sizeof(RtVdPlanKey) == 88 && offsetof(RtVdPlanKey, ldc) == 80 &&
+                   RT_VD_PLANS == 96,
+               "Wave C8A Video DiT leaf ABI layouts");
+extern int64_t c8a_vd_match_verb(const uint8_t *verb, int64_t v_len, int64_t ntoks, uint8_t *out, int64_t out_len);
+extern int64_t c8a_vd_epilogue_id(const uint8_t *s, int64_t s_len);
+extern int64_t c8a_vd_plan_lookup(const uint8_t *keys, int64_t keys_len, const uint8_t *key, int64_t key_len);
+extern int64_t c8a_vd_plan_victim(const uint8_t *keys, int64_t keys_len);
+extern int64_t c8a_vd_slot_pack(const uint8_t *pt, int64_t pt_len, int64_t parse_ok, int64_t slot_valid,
+                                int64_t slot_id, int64_t dev_ptr, int64_t numel, int64_t dtype,
+                                uint8_t *desc, int64_t desc_len);
+extern int64_t c8a_vd_gif_grow_cap(int64_t out_n, int64_t fn, int64_t cur_cap);
+extern int64_t c8a_vd_filmstrip_blit_cfg(int64_t i, int64_t cnt, int64_t dim_pk, int64_t lay_pk,
+                                         uint8_t *cfg, int64_t cfg_len);
+
 typedef struct { RtSlot *s; uint64_t h, off; } RtVdPtr;
 
 static CUdeviceptr rt_vd_dev(const RtVdPtr *p) {
@@ -125,20 +148,19 @@ static void rt_vd_req_init(RtVdPlanReq *req, int verb) {
 /* Parses "<handle>[+<offset>]" via Alien-S vd_as_parse_ptr and populates RtVdPtr + RtVdSlotDesc. */
 static void rt_vd_resolve(RtState *st, const char *tok, RtVdPtr *p, RtVdSlotDesc *d) {
     memset(p, 0, sizeof(*p));
-    memset(d, 0, sizeof(*d));
     RtVdPtrTok pt = {0, 0, 0};
-    if (vd_as_parse_ptr((const uint8_t *)tok, (int64_t)strlen(tok), (uint8_t *)&pt, (int64_t)sizeof(pt)) != 0) {
-        d->dtype = -2;
-        return;
+    bool ok = vd_as_parse_ptr((const uint8_t *)tok, (int64_t)strnlen(tok, 64), (uint8_t *)&pt, (int64_t)sizeof(pt)) == 0;
+    if (ok) {
+        p->h = pt.handle;
+        p->off = pt.off;
     }
-    p->h = pt.handle; p->off = pt.off; d->off = pt.off; d->has_plus = pt.has_plus;
-    if (pt.handle == 0) { d->dtype = -1; return; }
-    p->s = rt_lookup_handle(st, pt.handle);
-    if (!p->s || !p->s->is_cuda || !p->s->dev_ptr) { p->s = NULL; d->dtype = -2; return; }
-    d->slot_id = (uint64_t)(uintptr_t)p->s;
-    d->dev_ptr = (uint64_t)rt_vd_dev(p);
-    d->numel = (uint64_t)p->s->numel;
-    d->dtype = (int64_t)p->s->dtype;
+    RtSlot *s = (ok && pt.handle != 0) ? rt_lookup_handle(st, pt.handle) : NULL;
+    bool valid = s && s->is_cuda && s->dev_ptr;
+    p->s = valid ? s : NULL;
+    (void)c8a_vd_slot_pack((const uint8_t *)&pt, (int64_t)sizeof(pt), ok ? 1 : 0, valid ? 1 : 0,
+                           (int64_t)(uintptr_t)p->s, (int64_t)rt_vd_dev(p),
+                           valid ? (int64_t)s->numel : 0, valid ? (int64_t)s->dtype : -2,
+                           (uint8_t *)d, (int64_t)sizeof(*d));
 }
 
 static bool rt_vd_float(const char *s, double *out) {
@@ -166,7 +188,7 @@ static bool rt_vd_capture(RtState *st, const RtVdPtr *ps, int n, char *errcode, 
     return rt_cuda_flash_capture_slots(st, hs, c, errcode, errbuf, errsz);
 }
 
-static void rt_vd_plan_free(struct RtCublasLt *lt, RtVdPlan *p) {
+static void rt_vd_plan_free(struct RtCublasLt *lt, RtVdPlanBody *p) {
     if (p->lc) lt->layout_destroy(p->lc);
     if (p->lb) lt->layout_destroy(p->lb);
     if (p->la) lt->layout_destroy(p->la);
@@ -180,7 +202,7 @@ static void rt_vd_teardown(void *vst) {
     RtVdState *vd = (RtVdState *)st->cu.vdit;
     if (!vd) return;
     for (int i = 0; i < RT_VD_PLANS && st->cublaslt; ++i)
-        if (vd->plans[i].used) rt_vd_plan_free(st->cublaslt, &vd->plans[i]);
+        if (vd->keys[i].used) rt_vd_plan_free(st->cublaslt, &vd->body[i]);
     bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
     bool cu_ok = st->cu.loaded && !st->poisoned && !cap_blocked;
     if (cu_ok && vd->scratch && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(vd->scratch);
@@ -257,19 +279,9 @@ static bool rt_vd_scratch(RtState *st, size_t bytes, char *errcode, char *errbuf
 }
 
 /* ---------------------------------------------------------------------------
- * cuBLASLt GEMM driver (validation delegated to vd_as_plan verb 1)
+ * cuBLASLt GEMM driver (validation delegated to vd_as_plan verb 1, cache to c8a_vd_plan_*)
  * ------------------------------------------------------------------------- */
-static RtVdPlan *rt_vd_plan_find(RtVdState *vd, const RtVdPlan *key) {
-    for (int i = 0; i < RT_VD_PLANS; ++i) {
-        RtVdPlan *p = &vd->plans[i];
-        if (p->used && p->m == key->m && p->n == key->n && p->k == key->k && p->ep == key->ep && p->wt == key->wt &&
-            p->cdt == key->cdt && p->adt == key->adt && p->lda == key->lda && p->ldb == key->ldb && p->ldc == key->ldc)
-            return p;
-    }
-    return NULL;
-}
-
-static cublasStatus_t rt_vd_matmul(RtState *st, RtLtStreamWs *sw, const RtVdPlan *p, const RtLtAlgo *algo, size_t ws,
+static cublasStatus_t rt_vd_matmul(RtState *st, RtLtStreamWs *sw, const RtVdPlanBody *p, const RtLtAlgo *algo, size_t ws,
                                    CUdeviceptr a, CUdeviceptr b, CUdeviceptr c) {
     struct RtCublasLt *lt = st->cublaslt;
     const float alpha = 1.0f, beta = 0.0f;
@@ -278,7 +290,7 @@ static cublasStatus_t rt_vd_matmul(RtState *st, RtLtStreamWs *sw, const RtVdPlan
                       (void *)(uintptr_t)sw->workspace, ws, st->cu.stream);
 }
 
-static float rt_vd_time_algo(RtState *st, RtLtStreamWs *sw, const RtVdPlan *p, const RtLtHeuristic *h,
+static float rt_vd_time_algo(RtState *st, RtLtStreamWs *sw, const RtVdPlanBody *p, const RtLtHeuristic *h,
                              CUdeviceptr a, CUdeviceptr b, CUdeviceptr c) {
     CudaApi *cu = &st->cu; float ms = INFINITY;
     if (rt_vd_matmul(st, sw, p, &h->algo, h->workspace_size, a, b, c) != CUBLAS_STATUS_SUCCESS ||
@@ -290,71 +302,82 @@ static float rt_vd_time_algo(RtState *st, RtLtStreamWs *sw, const RtVdPlan *p, c
     return ms;
 }
 
-static bool rt_vd_plan_make(RtState *st, RtLtStreamWs *sw, RtVdPlan *key, CUdeviceptr a, CUdeviceptr b, CUdeviceptr c,
-                            CUdeviceptr bias, char *errcode, char *errbuf, size_t errsz) {
+static int rt_vd_plan_make(RtState *st, RtLtStreamWs *sw, const RtVdPlanKey *key, CUdeviceptr a, CUdeviceptr b,
+                           CUdeviceptr c, CUdeviceptr bias, char *errcode, char *errbuf, size_t errsz) {
     struct RtCublasLt *lt = st->cublaslt; RtVdState *vd = (RtVdState *)st->cu.vdit;
+    RtVdPlanBody pb;
+    memset(&pb, 0, sizeof(pb));
     int32_t ta = key->wt ? CUBLAS_OP_T : CUBLAS_OP_N, tb = CUBLAS_OP_N;
     uint32_t ep = key->ep == 0 ? RT_LT_NONE : (key->ep == 1 ? RT_LT_BIAS : RT_LT_GELU_BIAS);
     cudaDataType_t cdt = key->cdt == DT_F32 ? CUDA_R_32F : CUDA_R_16BF;
     cudaDataType_t adt = key->adt == DT_F32 ? CUDA_R_32F : CUDA_R_16BF;
     void *bp = (void *)(uintptr_t)bias;
-    cublasStatus_t s = lt->op_create(&key->op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    if (s == CUBLAS_STATUS_SUCCESS) s = lt->op_set(key->op, RT_LT_DESC_TRANSA, &ta, sizeof(ta));
-    if (s == CUBLAS_STATUS_SUCCESS) s = lt->op_set(key->op, RT_LT_DESC_TRANSB, &tb, sizeof(tb));
-    if (s == CUBLAS_STATUS_SUCCESS) s = lt->op_set(key->op, RT_LT_DESC_EPILOGUE, &ep, sizeof(ep));
-    if (s == CUBLAS_STATUS_SUCCESS && bias) s = lt->op_set(key->op, RT_LT_DESC_BIAS_POINTER, &bp, sizeof(bp));
-    if (s == CUBLAS_STATUS_SUCCESS) s = lt->layout_create(&key->la, adt, key->wt ? (uint64_t)key->k : (uint64_t)key->n,
+    cublasStatus_t s = lt->op_create(&pb.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    if (s == CUBLAS_STATUS_SUCCESS) s = lt->op_set(pb.op, RT_LT_DESC_TRANSA, &ta, sizeof(ta));
+    if (s == CUBLAS_STATUS_SUCCESS) s = lt->op_set(pb.op, RT_LT_DESC_TRANSB, &tb, sizeof(tb));
+    if (s == CUBLAS_STATUS_SUCCESS) s = lt->op_set(pb.op, RT_LT_DESC_EPILOGUE, &ep, sizeof(ep));
+    if (s == CUBLAS_STATUS_SUCCESS && bias) s = lt->op_set(pb.op, RT_LT_DESC_BIAS_POINTER, &bp, sizeof(bp));
+    if (s == CUBLAS_STATUS_SUCCESS) s = lt->layout_create(&pb.la, adt, key->wt ? (uint64_t)key->k : (uint64_t)key->n,
                                                           key->wt ? (uint64_t)key->n : (uint64_t)key->k, key->ldb);
-    if (s == CUBLAS_STATUS_SUCCESS) s = lt->layout_create(&key->lb, adt, (uint64_t)key->k, (uint64_t)key->m, key->lda);
-    if (s == CUBLAS_STATUS_SUCCESS) s = lt->layout_create(&key->lc, cdt, (uint64_t)key->n, (uint64_t)key->m, key->ldc);
+    if (s == CUBLAS_STATUS_SUCCESS) s = lt->layout_create(&pb.lb, adt, (uint64_t)key->k, (uint64_t)key->m, key->lda);
+    if (s == CUBLAS_STATUS_SUCCESS) s = lt->layout_create(&pb.lc, cdt, (uint64_t)key->n, (uint64_t)key->m, key->ldc);
     RtLtHeuristic cand[24]; int count = 0, best = -1; float best_ms = INFINITY;
     if (s == CUBLAS_STATUS_SUCCESS)
-        s = lt->heuristic(lt->handle, key->op, key->la, key->lb, key->lc, key->lc, lt->pref, 24, cand, &count);
+        s = lt->heuristic(lt->handle, pb.op, pb.la, pb.lb, pb.lc, pb.lc, lt->pref, 24, cand, &count);
     bool tune = st->cu.has_batch_events && (double)key->m * key->n * key->k >= 1.0e8;
     for (int i = 0; s == CUBLAS_STATUS_SUCCESS && i < count; ++i) {
         if (cand[i].state != CUBLAS_STATUS_SUCCESS || cand[i].workspace_size > RT_LT_WORKSPACE_BYTES) continue;
         if (!tune) { best = i; break; }
-        float ms = rt_vd_time_algo(st, sw, key, &cand[i], a, b, c);
+        float ms = rt_vd_time_algo(st, sw, &pb, &cand[i], a, b, c);
         if (best < 0 || ms < best_ms) { best = i; best_ms = ms; }
     }
-    if (best < 0) { rt_vd_plan_free(lt, key); RT_VD_ERR("ERR_UNSUPPORTED", "no cuBLASLt plan for VD_GEMM (status %d)", s); return false; }
-    key->algo = cand[best].algo; key->ws = cand[best].workspace_size;
-    RtVdPlan *slot = &vd->plans[0];
-    for (int i = 0; i < RT_VD_PLANS; ++i) {
-        if (!vd->plans[i].used) { slot = &vd->plans[i]; break; }
-        if (vd->plans[i].used < slot->used) slot = &vd->plans[i];
+    if (best < 0) {
+        rt_vd_plan_free(lt, &pb);
+        RT_VD_ERR("ERR_UNSUPPORTED", "no cuBLASLt plan for VD_GEMM (status %d)", s);
+        return -1;
     }
-    if (slot->used) rt_vd_plan_free(lt, slot);
-    key->used = ++vd->clock; *slot = *key;
-    return true;
+    pb.algo = cand[best].algo;
+    pb.ws = cand[best].workspace_size;
+    int idx = (int)c8a_vd_plan_victim((const uint8_t *)vd->keys, (int64_t)sizeof(vd->keys));
+    if (idx < 0 || idx >= RT_VD_PLANS) {
+        rt_vd_plan_free(lt, &pb);
+        RT_VD_ERR("ERR_INTERNAL", "VD_GEMM plan cache has no victim slot");
+        return -1;
+    }
+    if (vd->keys[idx].used) rt_vd_plan_free(lt, &vd->body[idx]);
+    vd->keys[idx] = *key;
+    vd->keys[idx].used = ++vd->clock;
+    vd->body[idx] = pb;
+    return idx;
 }
 
 static int rt_vd_gemm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
     RtVdPlanReq req; RtVdPlanOut out; RtVdPtr ps[4];
     rt_vd_req_init(&req, 1);
-    req.d[0] = strcmp(a[0], "none") == 0 ? 0 : strcmp(a[0], "bias") == 0 ? 1 : strcmp(a[0], "gelu_bias") == 0 ? 2 : -1;
+    req.d[0] = c8a_vd_epilogue_id((const uint8_t *)a[0], (int64_t)strnlen(a[0], 16));
     if (!rt_parse_i64(a[2], &req.d[1]) || !rt_parse_i64(a[4], &req.d[2]) || !rt_vd_i64s(a + 7, 5, req.d + 3)) {
         RT_VD_ERR("ERR_INVALID_ARG", "VD_GEMM: invalid dimension arguments"); return -1;
     }
     rt_vd_resolve(st, a[1], &ps[0], &req.p[0]); rt_vd_resolve(st, a[3], &ps[1], &req.p[1]);
     rt_vd_resolve(st, a[5], &ps[2], &req.p[2]); rt_vd_resolve(st, a[6], &ps[3], &req.p[3]);
     if (!rt_vd_run_plan(&req, &out, "VD_GEMM: pointer, dtype, bounds, alignment or alias error", errcode, errbuf, errsz)) return -1;
-    RtVdPlan key; memset(&key, 0, sizeof(key));
-    key.ep = (int)req.d[0]; key.lda = req.d[1]; key.ldb = req.d[2]; key.ldc = req.d[3];
-    key.m = (int)req.d[4]; key.n = (int)req.d[5]; key.k = (int)req.d[6]; key.wt = (int)req.d[7];
-    key.adt = (int)out.aux0; key.cdt = (int)out.aux1;
+    RtVdPlanKey key = {0, req.d[4], req.d[5], req.d[6], req.d[0], req.d[7], out.aux1, out.aux0, req.d[1], req.d[2], req.d[3]};
     CUdeviceptr pa = rt_vd_dev(&ps[0]), pb = rt_vd_dev(&ps[1]), pbias = rt_vd_dev(&ps[2]), pc = rt_vd_dev(&ps[3]);
     RtLtStreamWs *sw = rt_lt_stream_ws(st, errcode, errbuf, errsz);
     if (!sw) return -1;
     RtVdState *vd = (RtVdState *)st->cu.vdit;
-    RtVdPlan *p = rt_vd_plan_find(vd, &key);
-    if (!p) {
-        if (st->cu.is_capturing) { RT_VD_ERR("ERR_CAPTURE", "VD_GEMM shape %dx%dx%d is cold", key.m, key.n, key.k); return -1; }
-        if (!rt_vd_plan_make(st, sw, &key, pa, pb, pc, pbias, errcode, errbuf, errsz)) return -1;
-        p = rt_vd_plan_find(vd, &key);
-    }
-    p->used = ++vd->clock;
+    int idx = (int)c8a_vd_plan_lookup((const uint8_t *)vd->keys, (int64_t)sizeof(vd->keys), (const uint8_t *)&key, (int64_t)sizeof(key));
+    if (idx < 0) {
+        if (st->cu.is_capturing) {
+            RT_VD_ERR("ERR_CAPTURE", "VD_GEMM shape %lldx%lldx%lld is cold", (long long)key.m, (long long)key.n,
+                      (long long)key.k);
+            return -1;
+        }
+        idx = rt_vd_plan_make(st, sw, &key, pa, pb, pc, pbias, errcode, errbuf, errsz);
+        if (idx < 0) return -1;
+    } else vd->keys[idx].used = ++vd->clock;
     if (!rt_vd_capture(st, ps, 4, errcode, errbuf, errsz)) return -1;
+    RtVdPlanBody *p = &vd->body[idx];
     struct RtCublasLt *lt = st->cublaslt; void *bp = (void *)(uintptr_t)pbias;
     cublasStatus_t s = pbias ? lt->op_set(p->op, RT_LT_DESC_BIAS_POINTER, &bp, sizeof(bp)) : CUBLAS_STATUS_SUCCESS;
     if (s == CUBLAS_STATUS_SUCCESS) s = rt_vd_matmul(st, sw, p, &p->algo, p->ws, pa, pb, pc);
@@ -463,35 +486,22 @@ static int rt_vd_qknorm_rope(RtState *st, char **a, char *errcode, char *errbuf,
     return rt_vd_launch_planned(st, &out, ps, 8, pr, errcode, errbuf, errsz);
 }
 
-/* Executes standard launch verbs (4..7, 9..17, 25) via Alien-S vd_as_plan. */
-static int rt_vd_exec_simple(RtState *st, int vi, char **a, char *errcode, char *errbuf, size_t errsz) {
+/* Executes standard launch verbs (4..7, 9..17, 25) via Alien-S c8a_vd_match_verb + vd_as_plan. */
+static int rt_vd_exec_simple(RtState *st, const C8aVdIo8 *vm, char **a, char *errcode, char *errbuf, size_t errsz) {
     RtVdPlanReq req; RtVdPlanOut out; RtVdPtr ps[5]; CUdeviceptr p[5] = {0}; uint32_t u[8] = {0};
     double flt_d = 0.0; float flt = 0.0f;
+    int vi = (int)vm->v[0], nps = (int)vm->v[2], cap_n = (int)vm->v[3];
+    int poff = (int)vm->v[4], ioff = (int)vm->v[5], nints = (int)vm->v[6], fl = (int)vm->v[7];
     rt_vd_req_init(&req, vi);
-    int nps = 0, cap_n = 0;
-    bool ok = true;
-    switch (vi) {
-        case 4: nps = cap_n = 2; ok = rt_vd_i64s(a + 2, 4, req.d); break;
-        case 5: nps = cap_n = 3; for (int i = 0; i < 3; ++i) rt_vd_resolve(st, a[1 + i], &ps[i], &req.p[i]);
-                ok = rt_parse_i64(a[0], &req.d[0]) && rt_vd_i64s(a + 4, 2, req.d + 1); break;
-        case 6: nps = cap_n = 3; for (int i = 0; i < 3; ++i) rt_vd_resolve(st, a[1 + i], &ps[i], &req.p[i]);
-                ok = rt_parse_i64(a[0], &req.d[0]) && rt_parse_i64(a[4], &req.d[1]); break;
-        case 7: nps = cap_n = 2; ok = rt_vd_i64s(a + 2, 5, req.d); break;
-        case 9: nps = cap_n = 4; ok = rt_vd_i64s(a + 4, 2, req.d); break;
-        case 10: nps = cap_n = 3; ok = rt_vd_i64s(a + 3, 5, req.d); break;
-        case 11: nps = cap_n = 3; ok = rt_vd_i64s(a + 3, 6, req.d); break;
-        case 12: nps = cap_n = 5; ok = rt_vd_i64s(a + 5, 9, req.d);
-                 req.d[9] = getenv("ALIEN_VD_CONV_NARROW") != NULL ? 1 : 0; break;
-        case 13: nps = cap_n = 3; ok = rt_vd_i64s(a + 3, 6, req.d); break;
-        case 14: nps = cap_n = 2; ok = rt_vd_i64s(a + 2, 6, req.d); break;
-        case 15: nps = cap_n = 2; ok = rt_vd_i64s(a + 2, 2, req.d);
-                 req.d[2] = rt_vd_float(a[4], &flt_d) ? 1 : 0; flt = (float)flt_d; break;
-        case 16: nps = cap_n = 3; ok = rt_vd_i64s(a + 3, 4, req.d); break;
-        case 17: nps = 2; ok = rt_vd_i64s(a + 2, 5, req.d); break;
-        default: nps = 2; ok = rt_vd_i64s(a + 2, 3, req.d); break;
+    for (int i = 0; i < nps; ++i)
+        rt_vd_resolve(st, a[poff + i], &ps[i], &req.p[i]);
+    bool ok = (fl & 1) ? (rt_parse_i64(a[0], &req.d[0]) && rt_vd_i64s(a + ioff, nints, req.d + 1))
+                       : rt_vd_i64s(a + ioff, nints, req.d);
+    if (fl & 2) req.d[9] = getenv("ALIEN_VD_CONV_NARROW") != NULL ? 1 : 0;
+    if (fl & 4) {
+        req.d[2] = rt_vd_float(a[4], &flt_d) ? 1 : 0;
+        flt = (float)flt_d;
     }
-    if (vi != 5 && vi != 6)
-        for (int i = 0; i < nps; ++i) rt_vd_resolve(st, a[i], &ps[i], &req.p[i]);
     if (!ok || !rt_vd_run_plan(&req, &out, "VD launch: invalid args, bounds, alignment or alias", errcode, errbuf, errsz))
         return -1;
     for (int i = 0; i < nps; ++i) p[i] = rt_vd_dev(&ps[i]);
@@ -499,22 +509,32 @@ static int rt_vd_exec_simple(RtState *st, int vi, char **a, char *errcode, char 
     uint32_t ua0 = (uint32_t)out.aux0;
     uint64_t n8 = (uint64_t)req.d[1] / 8u, bc = (uint64_t)req.d[2], n64 = (uint64_t)req.d[1];
     switch (vi) {
-        case 4:  { void *pr[] = {&p[0], &p[1], &u[0], &u[1], &u[2], &u[3]}; return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
         case 5:  { void *pr[] = {&u[0], &p[0], &p[1], &p[2], &n8, &bc}; return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
         case 6:  { void *pr[] = {&u[0], &p[0], &p[1], &p[2], &n64}; return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
-        case 7:  { void *pr[] = {&p[0], &p[1], &u[0], &u[1], &u[2], &u[3], &u[4]}; return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
-        case 9:  { void *pr[] = {&p[0], &p[1], &p[2], &p[3], &u[0], &u[1]}; return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
-        case 10: { void *pr[] = {&p[0], &p[1], &p[2], &u[0], &u[1], &u[2], &u[3], &u[4]}; return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
         case 11: { float sc = (float)sqrt((double)req.d[3]); void *pr[] = {&p[0], &p[1], &p[2], &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &sc};
                    return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
         case 12: { if (out.aux0) { void *sp[] = {&p[0], &p[1], &p[2], &p[4], &out.conv}; return rt_vd_launch_planned(st, &out, ps, cap_n, sp, errcode, errbuf, errsz); }
                    void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &out.conv}; return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
-        case 13: { void *pr[] = {&p[0], &p[1], &p[2], &ua0, &u[1], &u[2], &u[3], &u[4], &u[5]}; return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
-        case 14: { void *pr[] = {&p[0], &p[1], &ua0, &u[1], &u[2], &u[3], &u[4], &u[5]}; return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
         case 15: { void *pr[] = {&p[0], &p[1], &u[1], &flt}; return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
-        case 16: { void *pr[] = {&p[0], &p[1], &p[2], &u[0], &u[1], &u[2], &u[3]}; return rt_vd_launch_planned(st, &out, ps, cap_n, pr, errcode, errbuf, errsz); }
-        case 17: { void *pr[] = {&p[0], &p[1], &u[0], &u[1], &u[2], &u[3], &ua0}; return rt_vd_launch_planned(st, &out, NULL, 0, pr, errcode, errbuf, errsz); }
-        default: { void *pr[] = {&p[0], &p[1], &u[0], &u[1], &u[2]}; return rt_vd_launch_planned(st, &out, NULL, 0, pr, errcode, errbuf, errsz); }
+        default: {
+            void *pr[12];
+            int np = 0;
+            for (int i = 0; i < nps; ++i)
+                pr[np++] = &p[i];
+            if (vi == 13 || vi == 14) {
+                pr[np++] = &ua0;
+                for (int i = 1; i < 6; ++i)
+                    pr[np++] = &u[i];
+            } else if (vi == 17) {
+                for (int i = 0; i < 4; ++i)
+                    pr[np++] = &u[i];
+                pr[np++] = &ua0;
+            } else {
+                for (int i = 0; i < nints; ++i)
+                    pr[np++] = &u[i];
+            }
+            return rt_vd_launch_planned(st, &out, cap_n ? ps : NULL, cap_n, pr, errcode, errbuf, errsz);
+        }
     }
 }
 
@@ -583,34 +603,32 @@ static uint8_t *rt_vd_gif_encode(const uint8_t *rgb, uint32_t F, uint32_t H, uin
     uint64_t gp[7] = {0};
     if (vd_as_gif_plan((int64_t)F, (int64_t)H, (int64_t)W, (uint8_t *)gp, (int64_t)sizeof(gp)) != 0) return NULL;
     size_t fpx = (size_t)gp[0], trgb = (size_t)gp[2], ws_sz = (size_t)gp[3], fb_sz = (size_t)gp[4];
-    size_t step = (size_t)gp[5], ns = (size_t)gp[6], scr_sz = 6144u + ns * 4u;
-    uint8_t *smp = (uint8_t *)malloc(ns * 4u), *scr = (uint8_t *)malloc(scr_sz);
-    uint8_t *ws = (uint8_t *)malloc(ws_sz), *fbuf = (uint8_t *)malloc(fb_sz), pal[768];
-    size_t cap = (size_t)1u << 20, out_n = 0;
-    if (cap < 800u + fb_sz + 1u) cap = 800u + fb_sz + 1u;
-    uint8_t *out = (uint8_t *)malloc(cap);
+    size_t step = (size_t)gp[5], ns = (size_t)gp[6], scr_sz = 6144u + ns * 4u, cap = (size_t)1u << 20, out_n = 0;
+    if (cap < 801u + fb_sz) cap = 801u + fb_sz;
+    int64_t wh = ((int64_t)W << 32) | (int64_t)H, wh_d = ((int64_t)W << 32) | ((int64_t)H << 16) | (int64_t)(delay & 0xffffu);
+    uint8_t *smp = (uint8_t *)malloc(ns * 4u), *scr = (uint8_t *)malloc(scr_sz), *ws = (uint8_t *)malloc(ws_sz);
+    uint8_t *fbuf = (uint8_t *)malloc(fb_sz), *out = (uint8_t *)malloc(cap), pal[768];
     bool ok = smp && scr && ws && fbuf && out;
-    int64_t wh = ((int64_t)W << 32) | (int64_t)H;
-    int64_t wh_d = ((int64_t)W << 32) | ((int64_t)H << 16) | (int64_t)(delay & 0xffffu);
     if (ok) ok = vd_as_gif_sample(rgb, (int64_t)trgb, smp, (int64_t)(ns * 4u), (int64_t)step, (int64_t)ns) == 0 &&
                  vd_as_gif_median_cut(smp, (int64_t)(ns * 4u), pal, 768, scr, (int64_t)scr_sz) > 0 &&
                  vd_as_gif_lut(pal, 768, ws, (int64_t)ws_sz) == 0 &&
                  vd_as_gif_header(pal, 768, out, (int64_t)cap, wh) == 800;
     if (ok) out_n = 800u;
     for (uint32_t f = 0; ok && f < F; ++f) {
-        const uint8_t *fr = rgb + (size_t)f * fpx * 3u;
         int64_t fn = 0;
-        ok = vd_as_gif_dither(fr, (int64_t)(fpx * 3u), ws, (int64_t)ws_sz, wh) == 0 &&
+        ok = vd_as_gif_dither(rgb + (size_t)f * fpx * 3u, (int64_t)(fpx * 3u), ws, (int64_t)ws_sz, wh) == 0 &&
              (fn = vd_as_gif_lzw_frame(ws, (int64_t)ws_sz, fbuf, (int64_t)fb_sz, wh_d)) > 0;
         if (!ok) break;
-        size_t need = 0;
-        if (__builtin_add_overflow(out_n, (size_t)fn + 1u, &need)) { ok = false; break; }
-        if (need > cap) {
-            size_t nc = cap;
-            while (nc < need) nc = (nc > SIZE_MAX / 2u) ? need : nc * 2u;
-            uint8_t *np = (uint8_t *)realloc(out, nc);
+        int64_t nc = c8a_vd_gif_grow_cap((int64_t)out_n, fn, (int64_t)cap);
+        if (nc < 0) {
+            ok = false;
+            break;
+        }
+        if (nc > 0) {
+            uint8_t *np = (uint8_t *)realloc(out, (size_t)nc);
             if (!np) { ok = false; break; }
-            out = np; cap = nc;
+            out = np;
+            cap = (size_t)nc;
         }
         memcpy(out + out_n, fbuf, (size_t)fn); out_n += (size_t)fn;
     }
@@ -752,15 +770,13 @@ static int rt_vd_save_media(RtState *st, char **a, int v, char *errcode, char *e
     if (ha && (hb || !ps[1].s) && strip) {
         memset(strip, 255, ssz);
         bool blit_ok = true;
-        for (uint32_t i = 0; blit_ok && i < cnt; ++i) {
-            uint32_t f = cnt > 1 ? (uint32_t)(((uint64_t)i * (F - 1) + (cnt - 1) / 2) / (cnt - 1)) : 0;
-            RtVdBlitCfg c1 = {sw, f, H, W, sc, 8 + i * (fw + 8), 8};
-            if (vd_as_filmstrip_blit(strip, (int64_t)ssz, ha, (int64_t)n, (const uint8_t *)&c1, (int64_t)sizeof(c1)) != 0)
-                blit_ok = false;
-            if (blit_ok && hb) {
-                RtVdBlitCfg c2 = {sw, f, H, W, sc, 8 + i * (fw + 8), 16 + fh};
-                if (vd_as_filmstrip_blit(strip, (int64_t)ssz, hb, (int64_t)n, (const uint8_t *)&c2, (int64_t)sizeof(c2)) != 0)
-                    blit_ok = false;
+        uint64_t dpk = F | ((uint64_t)H << 16) | ((uint64_t)W << 32) | ((uint64_t)sc << 48);
+        uint64_t lpk = sw | ((uint64_t)fw << 24) | ((uint64_t)fh << 40);
+        for (uint64_t row = 0; blit_ok && row <= (hb != NULL); ++row) {
+            for (uint32_t i = 0; blit_ok && i < cnt; ++i) {
+                RtVdBlitCfg cfg;
+                blit_ok = !c8a_vd_filmstrip_blit_cfg(i, cnt, dpk, lpk | (row << 56), (uint8_t *)&cfg, sizeof(cfg)) &&
+                          !vd_as_filmstrip_blit(strip, ssz, row ? hb : ha, n, (const uint8_t *)&cfg, sizeof(cfg));
             }
         }
         if (blit_ok) png = rt_vd_png_encode(strip, sw, sh, &len);
@@ -772,7 +788,9 @@ static int rt_vd_save_media(RtState *st, char **a, int v, char *errcode, char *e
     return 1;
 }
 
-static int rt_vd_run_verb(RtState *st, int vi, char **a, char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
+static int rt_vd_run_verb(RtState *st, const C8aVdIo8 *vm, char **a, char *payload, size_t psz,
+                          char *errcode, char *errbuf, size_t errsz) {
+    int vi = (int)vm->v[0];
     switch (vi) {
         case 0: return 1;
         case 1: return rt_vd_gemm(st, a, errcode, errbuf, errsz);
@@ -783,26 +801,25 @@ static int rt_vd_run_verb(RtState *st, int vi, char **a, char *payload, size_t p
         case 19: return rt_vd_tproj(st, a, errcode, errbuf, errsz);
         case 21: return rt_vd_rope_table(st, a, errcode, errbuf, errsz);
         case 22: case 23: case 24: return rt_vd_save_media(st, a, vi, errcode, errbuf, errsz);
-        default: return rt_vd_exec_simple(st, vi, a, errcode, errbuf, errsz);
+        default: return rt_vd_exec_simple(st, vm, a, errcode, errbuf, errsz);
     }
 }
 
 static int rt_cuda_video_dit_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload,
                                           size_t psz, char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "VD_", 3) != 0) return 0;
+    C8aVdIo8 vm = {0};
+    int64_t mr = c8a_vd_match_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 32), (int64_t)ntoks, (uint8_t *)&vm, (int64_t)sizeof(vm));
+    if (mr == 0) return 0;
     payload[0] = '\0';
-    static const struct { const char *name; int nargs; } verbs[] = {
-        {"VD_PREPARE", 0}, {"VD_GEMM", 12}, {"VD_LN_MOD", 17}, {"VD_QKNORM_ROPE", 16}, {"VD_BHSD_TO_TOK", 6},
-        {"VD_EW", 6}, {"VD_EW32", 5}, {"VD_PATCHIFY", 7}, {"VD_UNIPC", 17}, {"VD_VAE_PREP", 6}, {"VD_TO_PADDED", 8},
-        {"VD_RMSN", 9}, {"VD_CONV", 14}, {"VD_UPSAMPLE", 9}, {"VD_DUPUP", 8}, {"VD_SOFTMAX", 5},
-        {"VD_UNPATCH_RGB", 7}, {"VD_WREORDER", 7}, {"VD_COMPARE", 3}, {"VD_TPROJ", 4}, {"VD_SCHED", 2},
-        {"VD_ROPE_TABLE", 5}, {"VD_SAVE_PNG", 4}, {"VD_SAVE_GIF", 6}, {"VD_FILMSTRIP", 8}, {"VD_WPHASE", 5},
-    };
-    int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i)
-        if (strcmp(verb, verbs[i].name) == 0) vi = i;
-    if (vi < 0) { RT_VD_ERR("ERR_PARSE", "unknown VD verb"); return -1; }
-    if (ntoks != 3 + verbs[vi].nargs) { RT_VD_ERR("ERR_PARSE", "%s expects %d arguments", verb, verbs[vi].nargs); return -1; }
+    if (mr == -1) {
+        RT_VD_ERR("ERR_PARSE", "unknown VD verb");
+        return -1;
+    }
+    if (mr == -2) {
+        RT_VD_ERR("ERR_PARSE", "%s expects %d arguments", verb, (int)vm.v[1]);
+        return -1;
+    }
+    int vi = (int)vm.v[0];
     char **a = toks + 3;
     if (vi == 20) return rt_vd_sched_verb(a, payload, psz, errcode, errbuf, errsz);
     if (!rt_vd_ensure(st, errcode, errbuf, errsz)) return -1;
@@ -817,11 +834,11 @@ static int rt_cuda_video_dit_try_dispatch(RtState *st, const char *verb, char **
             snprintf(name, sizeof(name), "%s", verb);
         sample = rt_prof_begin(st, st->cu.stream, name, RT_PROF_UNKNOWN, RT_PROF_UNKNOWN, 1, false);
     }
-    int r = rt_vd_run_verb(st, vi, a, payload, psz, errcode, errbuf, errsz);
+    int r = rt_vd_run_verb(st, &vm, a, payload, psz, errcode, errbuf, errsz);
     if (sample) rt_prof_end(st, sample, r > 0);
     return r;
 #else
-    return rt_vd_run_verb(st, vi, a, payload, psz, errcode, errbuf, errsz);
+    return rt_vd_run_verb(st, &vm, a, payload, psz, errcode, errbuf, errsz);
 #endif
 }
 

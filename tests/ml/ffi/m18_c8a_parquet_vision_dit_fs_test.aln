@@ -1,0 +1,1714 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/m18_c8a_parquet_vision_dit_fs_test.aln
+;;; Wave C8A certification suite for freestanding zero-UND hidden Typed Alien-S leaves:
+;;;   - ext/ml/kernels/rt_c8a_parquet_leaves.aln    (17 GLOBAL HIDDEN c8a_pq_* symbols)
+;;;   - ext/ml/kernels/rt_c8a_video_dit_leaves.aln  (7 GLOBAL HIDDEN c8a_vd_* symbols)
+;;;   - ext/ml/kernels/rt_c8a_vision_vit_leaves.aln (2 GLOBAL HIDDEN c8a_vitf_* symbols)
+;;;   - ext/ml/kernels/rt_c8a_vit_flux_leaves.aln   (13 GLOBAL HIDDEN c8a_vit_* + c8a_flx_* symbols)
+;;;
+;;; Verifies:
+;;;   1. 3-target cross-compile & Pure-Alien lib/elf + lib/macho audit (x86-64 ELF64,
+;;;      AArch64 ELF64, AArch64 Mach-O64): 0 UND, 0 relocs, 100% hidden (STV_HIDDEN / N_PEXT),
+;;;      exact 39-symbol census across all 4 modules.
+;;;   2. Independent per-artifact export audit of alien-ml-rt, libalien_ml_rt.so, and
+;;;      libalien_ml_rt.dylib (when built): 0 dynamic exports of any c8a_* leaf symbol PLUS
+;;;      positive control asserting expected runtime symbols exist, plus Pure-Alien Mach-O64
+;;;      dyld export trie + ELF64 .dynsym synthetic negative & positive controls.
+;;;   3. Fail-closed #ifndef ALIEN_ML_HAVE_C8A_LEAVES -> #error guards on all 5 locked headers.
+;;;   4. Differential C11 + trapping-UBSan (-fsanitize=undefined -fno-sanitize-recover=all -fsanitize-trap=undefined,
+;;;      verified with deliberate-UB probe, fail-closed on invalid ALIEN_ML_SAN_CC override)
+;;;      oracle covering all 39/39 leaves across boundary/overflow/error-precedence edge cases.
+;;;   5. End-to-end live runtime/caller tests (Parquet V1/V2 + Arrow File + host callers).
+
+(import sh :as sh)
+(import str :as s)
+(import result :as r)
+(import elf :as elf)
+(import macho :as macho)
+(import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
+
+;; Resolves a repo-local tool under build/ or falls back to PATH.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (sh/path-join "build" name)))
+    (if (sh/exec-p local) local (or (sh/which name) name))))
+
+;; Asserts ok is true, raising a diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_c8a_parquet_vision_dit_fs_test FAIL: " msg))))
+
+;; Exact 17 GLOBAL HIDDEN exports of rt_c8a_parquet_leaves.aln.
+(def- pq-syms () -> (list str)
+  (list "c8a_pq_grow_plan" "c8a_pq_append_ceiling" "c8a_pq_footer_check"
+        "c8a_pq_decode_bytes_dict" "c8a_pq_load_page_plan" "c8a_pq_win_begin"
+        "c8a_pq_win_page_check" "c8a_pq_win_finish" "c8a_pq_arrow_msg_prefix"
+        "c8a_pq_arrow_footer_check" "c8a_pq_arrow_block_check" "c8a_pq_data_page_step"
+        "c8a_pq_emit_plan" "c8a_pq_emit_bytes_hash" "c8a_pq_batch_plan"
+        "c8a_pq_format_schema" "c8a_pq_error_classify"))
+
+;; Exact 7 GLOBAL HIDDEN exports of rt_c8a_video_dit_leaves.aln.
+(def- vd-syms () -> (list str)
+  (list "c8a_vd_match_verb" "c8a_vd_epilogue_id" "c8a_vd_plan_lookup"
+        "c8a_vd_plan_victim" "c8a_vd_slot_pack" "c8a_vd_gif_grow_cap"
+        "c8a_vd_filmstrip_blit_cfg"))
+
+;; Exact 2 GLOBAL HIDDEN exports of rt_c8a_vision_vit_leaves.aln.
+(def- vitf-syms () -> (list str)
+  (list "c8a_vitf_match_verb" "c8a_vitf_pack_slot"))
+
+;; Exact 13 GLOBAL HIDDEN exports of rt_c8a_vit_flux_leaves.aln.
+(def- vf-syms () -> (list str)
+  (list "c8a_vit_match_verb" "c8a_vit_fp32_epi_bad" "c8a_vit_gemm_cand_ok"
+        "c8a_vit_sweep_budget" "c8a_vit_sweep_next" "c8a_vit_sweep_keep_insert"
+        "c8a_vit_sweep_keep_sort" "c8a_vit_retime_step" "c8a_flx_parse_ptr"
+        "c8a_flx_epilogue_id" "c8a_flx_check_ptr" "c8a_flx_select_best_cand"
+        "c8a_flx_match_verb"))
+
+;; Strips a single leading '_' from a Mach-O symbol name if present.
+(def- strip-us ((nm str)) -> str
+  (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
+
+;; Verifies every expected symbol name in want is present in got.
+(def- chk-symset-loop ((tag str) (want (list str)) (got (map str bool))) -> bool
+  (if (null want) t
+    (progn
+      (chk! (cat tag ": missing symbol " (car want)) (get-or got (car want) nil))
+      (chk-symset-loop tag (cdr want) got))))
+
+;; Asserts got contains the exact symbol set want.
+(def- assert-exact-symset! ((tag str) (want (list str)) (got (map str bool))) -> bool
+  (chk-symset-loop tag want got)
+  (chk! (cat tag ": symbol count got=" (str (map-len got)) " want=" (str (len want)))
+        (fx= (map-len got) (len want)))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: 3-target cross-compile & Pure-Alien lib/elf + lib/macho audit
+;; ---------------------------------------------------------------------------
+
+;; Scans ElfSym vector from lib/elf: 0 UND, 100% STB_GLOBAL + STV_HIDDEN for non-LOCAL symbols.
+(def- audit-elf-syms ((tag str) (syms (vec elf/ElfSym)) (i i64) (n i64) (acc (map str bool))) -> (map str bool)
+  (if (fx>= i n) acc
+    (let* ((sym (at syms i))
+           (idx (elf/elfsym-index sym))
+           (bind (elf/elfsym-bind sym))
+           (vis (fxand (elf/elfsym-other sym) 3))
+           (shndx (elf/elfsym-shndx sym))
+           (nm (elf/elfsym-name sym)))
+      (cond
+        ((or (fx= idx 0) (fx= bind 0)) (audit-elf-syms tag syms (fx+ i 1) n acc))
+        ((fx= shndx 0) (error (cat tag ": unexpected ELF64 UND symbol " nm)))
+        (t
+         (chk! (cat tag ": non-GLOBAL bind=" (str bind) " for " nm) (fx= bind 1))
+         (chk! (cat tag ": non-HIDDEN vis=" (str vis) " for " nm) (fx= vis 2))
+         (audit-elf-syms tag syms (fx+ i 1) n (put acc nm t)))))))
+
+;; Audits an ELF64 .o via Pure-Alien lib/elf: 0 relocs, 0 UND, 100% GLOBAL HIDDEN, exact symbol set.
+(def- audit-elf-obj! ((tag str) (obj str) (want (list str))) -> bool !fs-ro
+  (let* ((raw (read-file obj))
+         (pr (elf/elf-parse raw)))
+    (chk! (cat tag ": lib/elf parse failed on " obj) (r/ok-p pr))
+    (let* ((ef (r/ok-val pr))
+           (rels (elf/elffile-relas ef))
+           (st (elf/elffile-symtab ef)))
+      (chk! (cat tag ": expected 0 ELF relocations, got " (str (len rels))) (fx= (len rels) 0))
+      (assert-exact-symset! tag want (audit-elf-syms tag st 0 (len st) (map))))))
+
+;; Sums nreloc across all sections of a Mach-O64 segment via lib/macho.
+(def- macho-sum-sect-relocs ((sects (vec macho/MachoSection64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (macho-sum-sect-relocs sects (fx+ i 1) n (fx+ acc (macho/machosection64-nreloc (at sects i))))))
+
+;; Sums nreloc across all Mach-O64 segments via lib/macho.
+(def- macho-sum-seg-relocs ((segs (vec macho/MachoSegment64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((ss (macho/machosegment64-sections (at segs i))))
+      (macho-sum-seg-relocs segs (fx+ i 1) n (macho-sum-sect-relocs ss 0 (len ss) acc)))))
+
+;; Scans MachoSym vector from lib/macho: 0 N_UNDF and every N_EXT has N_PEXT (0x10).
+(def- audit-macho-syms ((tag str) (syms (vec macho/MachoSym)) (i i64) (n i64) (acc (map str bool))) -> (map str bool)
+  (if (fx>= i n) acc
+    (let* ((sym (at syms i))
+           (nty (macho/machosym-n-type sym))
+           (is-stab (not (fx= (fxand nty 224) 0)))
+           (ty (fxand nty 14))
+           (is-ext (not (fx= (fxand nty 1) 0)))
+           (is-pext (not (fx= (fxand nty 16) 0)))
+           (nm (strip-us (macho/machosym-name sym))))
+      (cond
+        (is-stab (audit-macho-syms tag syms (fx+ i 1) n acc))
+        ((fx= ty 0) (error (cat tag ": unexpected Mach-O64 N_UNDF symbol " nm)))
+        (is-ext
+         (chk! (cat tag ": Mach-O64 external missing N_PEXT: " nm) is-pext)
+         (audit-macho-syms tag syms (fx+ i 1) n (put acc nm t)))
+        (t (audit-macho-syms tag syms (fx+ i 1) n acc))))))
+
+;; Audits an AArch64 Mach-O64 .o via Pure-Alien lib/macho: 0 relocs, 0 N_UNDF, 100% N_PEXT, exact symbol set.
+(def- audit-macho-obj! ((tag str) (obj str) (want (list str))) -> bool !fs-ro
+  (let* ((raw (read-file obj))
+         (pr (macho/macho-parse raw)))
+    (chk! (cat tag ": lib/macho parse failed on " obj) (r/ok-p pr))
+    (let* ((mf (r/ok-val pr))
+           (segs (macho/machofile-segments mf))
+           (syms (macho/machofile-syms mf)))
+      (chk! (cat tag ": expected 0 Mach-O relocations")
+            (fx= (macho-sum-seg-relocs segs 0 (len segs) 0) 0))
+      (assert-exact-symset! tag want (audit-macho-syms tag syms 0 (len syms) (map))))))
+
+;; Compiles one C8A leaf module across all 3 targets via build_fs_leaf_obj.aln and audits all 3 objects.
+(def- audit-module-3targets! ((ar str) (tmp str) (name str) (src str) (pre str) (want (list str))) -> bool (!fs !fs-ro !exec)
+  (let* ((bscript "ext/ml/kernels/build_fs_leaf_obj.aln")
+         (pargs (if (fx> (len pre) 0) (list "--prelude" pre) nil))
+         (o-x64 (sh/path-join tmp (cat name "_x64.o")))
+         (o-a64 (sh/path-join tmp (cat name "_a64.o")))
+         (o-mac (sh/path-join tmp (cat name "_mac.o")))
+         (r1 (sh/exec-cmd (append (list ar "--lib-dir" "lib" bscript "--src" src "--quoted-def" "auto")
+                                  pargs (list "--out" o-x64 "--target" "x86-64-none" "--format" "elf64" "--visibility" "hidden")) ""))
+         (r2 (sh/exec-cmd (append (list ar "--lib-dir" "lib" bscript "--src" src "--quoted-def" "auto")
+                                  pargs (list "--out" o-a64 "--target" "aarch64-none" "--format" "elf64" "--visibility" "hidden")) ""))
+         (r3 (sh/exec-cmd (append (list ar "--lib-dir" "lib" bscript "--src" src "--quoted-def" "auto")
+                                  pargs (list "--out" o-mac "--target" "aarch64-none" "--format" "macho64" "--visibility" "hidden")) "")))
+    (chk! (cat name " x86-64 ELF64 build failed: " (at r1 2)) (fx= (at r1 0) 0))
+    (chk! (cat name " aarch64 ELF64 build failed: " (at r2 2)) (fx= (at r2 0) 0))
+    (chk! (cat name " aarch64 Mach-O64 build failed: " (at r3 2)) (fx= (at r3 0) 0))
+    (audit-elf-obj! (cat name " x86-64") o-x64 want)
+    (audit-elf-obj! (cat name " aarch64") o-a64 want)
+    (audit-macho-obj! (cat name " darwin-a64") o-mac want)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Pure-Alien ELF64 .dynsym + Mach-O64 dyld export trie audits & controls
+;; ---------------------------------------------------------------------------
+
+;; Reads little-endian u16 from byte string b at offset off.
+(def- rd-u16-le ((b str) (off i64)) -> i64
+  (fx+ (byte b off) (fx* (byte b (fx+ off 1)) 256)))
+
+;; Reads little-endian u32 from byte string b at offset off.
+(def- rd-u32-le ((b str) (off i64)) -> i64
+  (fx+ (byte b off)
+       (fx+ (fx* (byte b (fx+ off 1)) 256)
+            (fx+ (fx* (byte b (fx+ off 2)) 65536)
+                 (fx* (byte b (fx+ off 3)) 16777216)))))
+
+;; Encodes u16 little-endian as 2 bytes.
+(def- u16-le-s ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Encodes u32 little-endian as 4 bytes.
+(def- u32-le-s ((v i64)) -> str
+  (cat (u16-le-s (fxand v 65535)) (u16-le-s (fxand (fxshr v 16) 65535))))
+
+;; Encodes u64 little-endian as 8 bytes.
+(def- u64-le-s ((v i64)) -> str
+  (cat (u32-le-s (fxand v 4294967295)) (u32-le-s (fxand (fxshr v 32) 4294967295))))
+
+;; Returns n zero bytes.
+(def- zeros-s ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (zeros-s (fx- n 1) (cons (bytes-byte 0) acc))))
+
+;; Reject overflowing file spans before converting ELF64 sizes to fixnums.
+(def- file-u64 ((b str) (p i64)) -> i64
+  (let ((hi (rd-u32-le b (fx+ p 4))))
+    (chk! "oversized file offset" (fx< hi 268435456))
+    (fx+ (rd-u32-le b p) (fxshl hi 32))))
+
+;; Bound a string independently of any following table or command.
+(def- name-end ((b str) (p i64) (lim i64)) -> i64
+  (chk! "unterminated symbol" (fx< p lim))
+  (if (fx= (byte b p) 0) p (name-end b (fx+ p 1) lim)))
+
+;; No Mach-O decoration stripping here. A positive control must be an export, not an import.
+(def- elf-entries ((b str) (p i64) (end i64) (strings i64) (lim i64) (exe bool) (hit bool)) -> bool
+  (if (fx= p end) hit
+    (let* ((off (fx+ strings (rd-u32-le b p))) (name (sub b off (name-end b off lim)))
+           (binding (fxshr (byte b (fx+ p 4)) 4)) (vis (fxand (byte b (fx+ p 5)) 3))
+           (defined (fx> (rd-u16-le b (fx+ p 6)) 0))
+           (positive (and defined (fx> binding 0) (or (fx= vis 0) (fx= vis 3))
+                          (if exe (or (equal name "_IO_stdin_used") (equal name "stdout") (equal name "stderr")
+                                      (equal name "__bss_start") (equal name "_start") (equal name "main"))
+                            (equal name "alien_ml_ffi_create")))))
+      (chk! (cat "leaked ELF symbol " name) (not (s/starts-with name "c8a_")))
+      (elf-entries b (fx+ p 24) end strings lim exe (or hit positive)))))
+
+;; Check every file-backed section; SHT_NOBITS can legitimately extend beyond EOF.
+(def- elf-sections ((b str) (sh i64) (n i64) (i i64) (exe bool) (hit bool)) -> bool
+  (if (fx= i n) (chk! "ELF missing positive export" hit)
+    (let* ((p (fx+ sh (fx* i 64))) (kind (rd-u32-le b (fx+ p 4))))
+      (if (fx= kind 8) (elf-sections b sh n (fx+ i 1) exe hit)
+        (let ((off (file-u64 b (fx+ p 24))) (sz (file-u64 b (fx+ p 32))))
+          (chk! "bad ELF section span" (fx<= sz (fx- (len b) off)))
+          (if (not (fx= kind 11)) (elf-sections b sh n (fx+ i 1) exe hit)
+            (let ((link (rd-u32-le b (fx+ p 40))))
+              (chk! "bad dynsym stride" (and (fx= (file-u64 b (fx+ p 56)) 24) (fx= (fx* (fx/ sz 24) 24) sz)))
+              (chk! "bad dynstr index" (fx< link n))
+              (let ((s0 (fx+ sh (fx* link 64))))
+                (chk! "bad dynstr type" (fx= (rd-u32-le b (fx+ s0 4)) 3))
+                (let ((so (file-u64 b (fx+ s0 24))) (ss (file-u64 b (fx+ s0 32))))
+                  (chk! "bad dynstr extent" (and (fx> ss 0) (fx<= ss (fx- (len b) so))))
+                  (elf-sections b sh n (fx+ i 1) exe (elf-entries b off (fx+ off sz) so (fx+ so ss) exe hit)))))))))))
+
+;; ULEB128 must fit the positive 60-bit fixnum range, including the ninth byte.
+(def- uleb ((b str) (pos i64) (lim i64) (acc i64) (shift i64)) -> (vec i64)
+  (chk! "truncated ULEB128" (fx< pos lim))
+  (let ((v (byte b pos)))
+    (chk! "ULEB128 overflow" (or (fx< shift 56) (fx< v 16)))
+    (let ((x (fxor acc (fxshl (fxand v 127) shift))))
+      (if (fx< v 128) (vec x (fx+ pos 1)) (uleb b (fx+ pos 1) lim x (fx+ shift 7))))))
+
+;; A regular address, re-export ordinal/name, or stub/resolver pair must fill the terminal exactly.
+(def- terminal! ((b str) (p i64) (lim i64)) -> bool
+  (let* ((f (uleb b p lim 0 0)) (flags (at f 0)) (kind (fxand flags 3))
+         (re (fx> (fxand flags 8) 0)) (stub (fx> (fxand flags 16) 0)))
+    (chk! "bad terminal flags" (and (fx< flags 32) (fx< kind 3) (not (and re stub))
+                                    (or (fx= kind 0) (not (or re stub)))))
+    (let* ((r (uleb b (at f 1) lim 0 0)) (q (at r 1))
+           (end (cond (re (fx+ 1 (name-end b q lim))) (stub (at (uleb b q lim 0 0) 1)) (t q))))
+      (chk! "trailing terminal bytes" (fx= end lim)))))
+
+;; Return #(visits positive). Immutable ancestors are path-local: shared suffixes are legal.
+(def- trie-edges ((b str) (base i64) (lim i64) (pos i64) (n i64) (prefix str) (needle str)
+                  (anc (map i64 bool)) (depth i64) (st (vec any))) -> (vec any)
+  (if (fx= n 0) st
+    (let* ((q (name-end b pos lim)) (r (uleb b (fx+ q 1) lim 0 0)) (child (at r 0)))
+      (chk! "invalid trie edge" (and (fx> q pos) (fx< child (fx- lim base)) (fx<= (fx+ (len prefix) (fx- q pos)) 4096)))
+      (let ((st1 (trie-node b base lim child (cat prefix (sub b pos q)) needle anc (fx+ depth 1) st)))
+        (trie-edges b base lim (at r 1) (fx- n 1) prefix needle anc depth st1)))))
+
+;; Bound work even for a compact diamond DAG with exponentially many paths.
+(def- trie-node ((b str) (base i64) (lim i64) (off i64) (prefix str) (needle str)
+                 (anc (map i64 bool)) (depth i64) (st (vec any))) -> (vec any)
+  (chk! "trie cycle" (not (get-or anc off nil)))
+  (chk! "trie visit cap" (and (fx<= depth 256) (fx< (at st 0) (fx* 4 (fx- lim base)))))
+  (let* ((r (uleb b (fx+ base off) lim 0 0)) (sz (at r 0)) (p (at r 1)))
+    (chk! "truncated trie node" (fx< sz (fx- lim p)))
+    (let ((q (fx+ p sz)) (term (fx> sz 0)))
+      (if term
+        (progn (terminal! b p q)
+               (chk! (cat "leaked Mach-O export " prefix) (not (s/starts-with (strip-us prefix) "c8a_")))) t)
+      (trie-edges b base lim (fx+ q 1) (byte b q) prefix needle (put anc off t) depth
+                  (vec (fx+ 1 (at st 0)) (or (at st 1) (and term (equal prefix needle))))))))
+
+;; Validate every nlist name, even for local and undefined symbols. Never seed a trie hit here.
+(def- nlists! ((b str) (p i64) (n i64) (so i64) (lim i64)) -> bool
+  (if (fx= n 0) t
+    (let* ((a (fx+ so (rd-u32-le b p))) (name (sub b a (name-end b a lim))) (ty (byte b (fx+ p 4))))
+      (if (and (fx= (fxand ty 241) 1) (fx> (fxand ty 14) 0))
+        (chk! "leaked symtab export" (not (s/starts-with (strip-us name) "c8a_"))) t)
+      (nlists! b (fx+ p 16) (fx- n 1) so lim))))
+
+;; Validate each load command immediately, continuing past the first valid trie.
+(def- load-cmds! ((b str) (p i64) (lim i64) (n i64) (needle str) (hit bool)) -> bool
+  (if (fx= n 0)
+    (progn (chk! "command end mismatch" (fx= p lim)) (chk! "missing export trie" hit))
+    (progn
+      (chk! "truncated load command" (fx>= (fx- lim p) 8))
+      (let* ((cmd (rd-u32-le b p)) (sz (rd-u32-le b (fx+ p 4))) (trie (fx= cmd 2147483699))
+             (info (or (fx= cmd 34) (fx= cmd 2147483682)))
+             (minimum (cond (trie 16) (info 48) ((fx= cmd 2) 24) ((fx= cmd 25) 72) ((fx= cmd 11) 80)
+                            ((or (fx= cmd 12) (fx= cmd 13) (fx= cmd 2147483672) (fx= cmd 2147483679)
+                                 (fx= cmd 2147483688) (fx= cmd 27) (fx= cmd 50)) 24)
+                            ((or (fx= cmd 29) (fx= cmd 38) (fx= cmd 41) (fx= cmd 2147483700)) 16) (t 8))))
+        (chk! "bad command size" (and (fx>= sz minimum) (fx= (fxand sz 7) 0) (fx<= sz (fx- lim p))))
+        (if (fx= cmd 25) (chk! "short segment sections" (fx<= (rd-u32-le b (fx+ p 64)) (fx/ (fx- sz 72) 80))) t)
+        (if (fx= cmd 2)
+          (let ((o (rd-u32-le b (fx+ p 8))) (cnt (rd-u32-le b (fx+ p 12)))
+                (so (rd-u32-le b (fx+ p 16))) (ss (rd-u32-le b (fx+ p 20))))
+            (chk! "bad LC_SYMTAB" (and (fx<= (fx* cnt 16) (fx- (len b) o)) (fx<= ss (fx- (len b) so))
+                                       (or (fx= cnt 0) (and (fx>= o lim) (fx>= so lim)))))
+            (nlists! b o cnt so (fx+ so ss))) t)
+        (let ((found (if (or trie info)
+                       (let* ((q (fx+ p (if trie 8 40))) (base (rd-u32-le b q)) (size (rd-u32-le b (fx+ q 4))))
+                         (chk! "bad trie span" (and (fx>= base lim) (fx> size 0) (fx<= size (fx- (len b) base))))
+                         (let ((res (trie-node b base (fx+ base size) 0 "" needle (map) 0 (vec 0 nil))))
+                           (chk! "missing Mach-O positive export" (at res 1)))) hit)))
+          (load-cmds! b (fx+ p sz) lim (fx- n 1) needle found))))))
+
+;; Select the parser from the image, independently of the host and filename extension.
+(def- audit-image! ((b str) (exe bool)) -> bool
+  (chk! "short image" (fx>= (len b) 32))
+  (let ((magic (rd-u32-le b 0)))
+    (cond
+      ((fx= magic 1179403647)
+       (chk! "bad ELF header" (and (fx>= (len b) 64) (fx= (byte b 4) 2) (fx= (byte b 5) 1)
+                                   (or (fx= (rd-u16-le b 16) 3) (and exe (fx= (rd-u16-le b 16) 2)))
+                                   (fx= (rd-u16-le b 58) 64)))
+       (let ((sh (file-u64 b 40)) (n (rd-u16-le b 60)))
+         (chk! "bad ELF section table" (and (fx>= sh 64) (fx<= (fx* 64 n) (fx- (len b) sh))))
+         (elf-sections b sh n 0 exe nil)))
+      ((fx= magic 4277009103)
+       (let ((lim (fx+ 32 (rd-u32-le b 20))) (n (rd-u32-le b 16)))
+         (chk! "bad Mach-O header" (and (fx= (rd-u32-le b 12) (if exe 2 6)) (fx<= lim (len b))))
+         (load-cmds! b 32 lim n (if exe "__mh_execute_header" "_alien_ml_ffi_create") nil)))
+      (t (error "unknown image magic")))))
+
+;; Builds a minimal synthetic ELF64 ET_DYN image with .dynsym containing the given symbol name.
+(def- synth-elf64-dynsym ((sym-name str)) -> str
+  (let* ((shstr (cat (bytes-byte 0) ".shstrtab" (bytes-byte 0) ".dynstr" (bytes-byte 0) ".dynsym" (bytes-byte 0)))
+         (dynstr (cat (bytes-byte 0) sym-name (bytes-byte 0)))
+         (dynsym (cat (zeros-s 24 nil)
+                      (u32-le-s 1) (bytes-byte 18) (bytes-byte 0) (u16-le-s 1) (u64-le-s 4096) (u64-le-s 16)))
+         (shstr-off 64)
+         (dynstr-off (fx+ shstr-off (len shstr)))
+         (dynsym-off (fx+ dynstr-off (len dynstr)))
+         (pad-n (fxand (fx- 8 (fxand dynsym-off 7)) 7))
+         (dynsym-off2 (fx+ dynsym-off pad-n))
+         (shoff (fx+ dynsym-off2 (len dynsym)))
+         (ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (zeros-s 9 nil)
+                    (u16-le-s 3) (u16-le-s 62) (u32-le-s 1)
+                    (u64-le-s 0) (u64-le-s 0) (u64-le-s shoff)
+                    (u32-le-s 0) (u16-le-s 64) (u16-le-s 0) (u16-le-s 0)
+                    (u16-le-s 64) (u16-le-s 4) (u16-le-s 1)))
+         (sh0 (zeros-s 64 nil))
+         (sh1 (cat (u32-le-s 1) (u32-le-s 3) (u64-le-s 0) (u64-le-s 0)
+                   (u64-le-s shstr-off) (u64-le-s (len shstr))
+                   (u32-le-s 0) (u32-le-s 0) (u64-le-s 1) (u64-le-s 0)))
+         (sh2 (cat (u32-le-s 11) (u32-le-s 3) (u64-le-s 2) (u64-le-s 0)
+                   (u64-le-s dynstr-off) (u64-le-s (len dynstr))
+                   (u32-le-s 0) (u32-le-s 0) (u64-le-s 1) (u64-le-s 0)))
+         (sh3 (cat (u32-le-s 19) (u32-le-s 11) (u64-le-s 2) (u64-le-s 0)
+                   (u64-le-s dynsym-off2) (u64-le-s (len dynsym))
+                   (u32-le-s 2) (u32-le-s 1) (u64-le-s 8) (u64-le-s 24))))
+    (cat ehdr shstr dynstr (zeros-s pad-n nil) dynsym sh0 sh1 sh2 sh3)))
+
+;; Change exactly one field of a valid image.
+(def- patch ((b str) (p i64) (v str)) -> str
+  (cat (sub b 0 p) v (sub b (fx+ p (len v)) (len b))))
+
+;; Match the diagnostic so a different parser failure cannot mask a missing check.
+(def- reject! ((b str) (why str)) -> bool !try
+  (let ((r (xa-try (lambda () -> bool (audit-image! b nil)))))
+    (chk! (cat "expected " why ", got " (str r)) (and (not (eq (at r 0) 'ok)) (s/contains (str (at r 1)) why)))))
+
+;; One or more pairs of edges to the same child form a shared DAG, not an ancestor cycle.
+(def- shared-trie ((levels i64) (off i64) (rest str)) -> str
+  (if (fx= levels 0) rest
+    (let ((next (bytes-byte (fx+ off 8))))
+      (cat (u16-le-s 512) "a" (bytes-byte 0) next "b" (bytes-byte 0) next
+           (shared-trie (fx- levels 1) (fx+ off 8) rest)))))
+
+;; Minimal LC_DYLD_EXPORTS_TRIE image with optional LC_SYMTAB after the export command.
+(def- mach-img ((trie str) (sym bool)) -> str
+  (let* ((size (if sym 40 16)) (base (fx+ 32 size)) (off (fx+ base (len trie)))
+         (hdr (cat (u32-le-s 4277009103) (u32-le-s 16777228) (u32-le-s 0) (u32-le-s 6)
+                   (u32-le-s (if sym 2 1)) (u32-le-s size) (u64-le-s 0)))
+         (lc (cat (u32-le-s 2147483699) (u32-le-s 16) (u32-le-s base) (u32-le-s (len trie))))
+         (names (cat (bytes-byte 0) "_alien_ml_ffi_create" (bytes-byte 0)))
+         (tab (cat (u32-le-s 2) (u32-le-s 24) (u32-le-s off) (u32-le-s 1) (u32-le-s (fx+ off 16)) (u32-le-s (len names)))))
+    (cat hdr lc (if sym tab "") trie (if sym (cat (u32-le-s 1) (bytes-byte 15) (zeros-s 11 nil) names) ""))))
+
+;; Encode one root edge and a terminal plus its empty children list.
+(def- edge-trie ((name str) (payload str)) -> str
+  (cat (u16-le-s 256) name (bytes-byte 0) (bytes-byte (fx+ 4 (len name))) (bytes-byte (len payload)) payload (bytes-byte 0)))
+
+;; Exercise both parsers on every OS, including malformed sections, symbols and command tails.
+(def- run-synthetic-audit-controls! () -> bool (!io !try)
+  (let* ((name "alien_ml_ffi_create") (b (synth-elf64-dynsym name)) (sh (file-u64 b 40))
+         (sym (fx- sh 24)) (ds (fx+ sh 192)) (nul (bytes-byte 0))
+         (mn (cat "_" name)) (term (u16-le-s 0)) (tr (edge-trie mn term))
+         (m (mach-img tr t)) (mo (fx+ 72 (len tr))) (small (mach-img tr nil))
+         (dag (cat (u16-le-s 512) "_x" nul (bytes-byte (fx+ 8 (len mn))) mn nul (bytes-byte (fx+ 8 (len mn))) (u32-le-s 2))))
+    (audit-image! b nil)
+    (audit-image! (patch b (fx+ sym 5) (bytes-byte 3)) nil)
+    (audit-image! (synth-elf64-dynsym "_IO_stdin_used") t)
+    (audit-image! (patch (patch b (fx+ sh 4) (u32-le-s 8)) (fx+ sh 32) (u64-le-s 9999999)) nil)
+    (reject! (patch b 0 (u32-le-s 0)) "unknown image")
+    (reject! (patch b 40 (u64-le-s (len b))) "section table")
+    (reject! (patch b (fx+ sh 32) (u64-le-s 9999999)) "section span")
+    (reject! (patch (patch b (fx+ ds 56) (u64-le-s 48)) (fx+ ds 32) (u64-le-s 96)) "dynsym stride")
+    (reject! (patch b (fx+ ds 32) (u64-le-s 47)) "dynsym stride")
+    (reject! (patch b (fx+ ds 40) (u32-le-s 4)) "dynstr index")
+    (reject! (patch b (fx+ sh 132) (u32-le-s 8)) "dynstr type")
+    (reject! (patch b (fx+ sh 132) (u32-le-s 1)) "dynstr type")
+    (reject! (patch b (fx+ sym 5) (bytes-byte 2)) "missing positive")
+    (reject! (patch b (fx+ sym 5) (bytes-byte 1)) "missing positive")
+    (reject! (patch b (fx+ sym 4) (bytes-byte 2)) "missing positive")
+    (reject! (patch b (fx+ sym 6) (u16-le-s 0)) "missing positive")
+    (reject! (patch b sym (u32-le-s 1000)) "unterminated symbol")
+    (reject! (synth-elf64-dynsym mn) "missing positive")
+    (reject! (synth-elf64-dynsym "c8a_pq_grow_plan") "leaked ELF")
+    (audit-image! m nil)
+    (audit-image! small nil)
+    (audit-image! (patch (mach-img (edge-trie "__mh_execute_header" term) nil) 12 (u32-le-s 2)) t)
+    (audit-image! (mach-img dag nil) nil)
+    ;; EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION (0x04) is valid alone, thread-local, re-exported or with a stub.
+    (audit-image! (mach-img (edge-trie mn (cat (bytes-byte 4) nul)) nil) nil)
+    (audit-image! (mach-img (edge-trie mn (cat (bytes-byte 5) nul)) nil) nil)
+    (audit-image! (mach-img (edge-trie mn (cat (bytes-byte 12) (bytes-byte 1) nul)) nil) nil)
+    (audit-image! (mach-img (edge-trie mn (cat (bytes-byte 20) term)) nil) nil)
+    (reject! (mach-img (edge-trie "_c8a_hidden" (cat (bytes-byte 4) nul)) nil) "leaked Mach-O")
+    (reject! (mach-img (edge-trie mn (cat (bytes-byte 7) nul)) nil) "bad terminal flags")
+    (audit-image! (mach-img (edge-trie mn (cat (bytes-byte 8) (bytes-byte 1) nul)) nil) nil)
+    (audit-image! (mach-img (edge-trie mn (cat (bytes-byte 16) term)) nil) nil)
+    (audit-image! (cat (patch (sub small 0 20) 16 (u32-le-s 1)) (u32-le-s 48) (u64-le-s 0)
+                       (u32-le-s 2147483682) (u32-le-s 48) (zeros-s 32 nil) (u32-le-s 80) (u32-le-s (len tr)) tr) nil)
+    (reject! (patch m 12 (u32-le-s 1)) "Mach-O header")
+    (reject! (patch m 32 (u32-le-s 99)) "missing export trie")
+    (reject! (patch m 16 (u32-le-s 1)) "command end mismatch")
+    (reject! (patch m 16 (u32-le-s 3)) "truncated load command")
+    (reject! (patch m 36 (u32-le-s 8)) "bad command size")
+    (reject! (patch m 32 (u32-le-s 34)) "bad command size")
+    (reject! (patch m 52 (u32-le-s 16)) "bad command size")
+    (reject! (patch m 52 (u32-le-s 32)) "bad command size")
+    (reject! (patch m 44 (u32-le-s 99999)) "bad trie span")
+    (reject! (patch m 56 (u32-le-s (len m))) "bad LC_SYMTAB")
+    (reject! (patch m 68 (u32-le-s (len m))) "bad LC_SYMTAB")
+    (reject! (patch (patch m (fx+ mo 4) nul) mo (u32-le-s 99)) "unterminated symbol")
+    (reject! (patch m (fx- (len m) 1) "z") "unterminated symbol")
+    (reject! (mach-img (edge-trie "_other" term) t) "missing Mach-O positive")
+    (reject! (mach-img (edge-trie "_c8a_hidden" term) nil) "leaked Mach-O")
+    (reject! (mach-img (edge-trie mn (u16-le-s 3)) nil) "bad terminal flags")
+    (reject! (mach-img (edge-trie mn (u16-le-s 24)) nil) "bad terminal flags")
+    (reject! (mach-img (edge-trie mn (u16-le-s 32)) nil) "bad terminal flags")
+    (reject! (mach-img (edge-trie mn (u16-le-s 8)) nil) "unterminated symbol")
+    (reject! (mach-img (edge-trie mn (u16-le-s 16)) nil) "truncated ULEB128")
+    (reject! (mach-img (edge-trie mn (cat term nul)) nil) "trailing terminal")
+    (reject! (mach-img (edge-trie mn (s/hex-to-bytes "00808080808080808010")) nil) "ULEB128 overflow")
+    (reject! (mach-img (patch tr (fx- (len tr) 5) nul) nil) "trie cycle")
+    (reject! (mach-img (shared-trie 12 0 (u32-le-s 2)) nil) "visit cap")
+    (print "[PASS] Gate 2A: ELF64 and Mach-O64 export and malformed-image controls")
+    t))
+
+;; Existing artifacts are independent inputs. A missing daemon never hides a bad library.
+(def- artifact! ((name str) (exe bool)) -> bool (!io !fs-ro)
+  (let ((p (cat "ext/ml/build/" name)))
+    (if (sh/file-p p)
+      (progn (audit-image! (read-file p) exe) (print (cat "[PASS] Gate 2B: defined export, no C8A leaks: " p)))
+      (print (cat "[SKIP] optional artifact absent: " p)))
+    t))
+
+;; Audit all available runtime formats by magic, not by build-host OS.
+(def- audit-runtime-artifacts! () -> bool (!io !fs-ro)
+  (artifact! "alien-ml-rt" t)
+  (artifact! "libalien_ml_rt.so" nil)
+  (artifact! "libalien_ml_rt.dylib" nil))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: Fail-closed #ifndef ALIEN_ML_HAVE_C8A_LEAVES -> #error across all 5 headers
+;; ---------------------------------------------------------------------------
+
+(def- audit-fail-closed-headers! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((defs (list "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
+                     "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES"
+                     "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES"
+                     "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"))
+         (hdrs (list "rt_parquet_ops.h" "rt_cuda_video_dit.h" "rt_cuda_vision_vit.h"
+                     "rt_cuda_vit_fused.h" "rt_cuda_flux.h")))
+    (chk-one-hdr! cc tmp defs hdrs)
+    (chk-one-hdr! cc tmp nil (list "rt_cuda_vision_vit.h"))
+    (print "[PASS] Gate 3: All 5 locked Wave C8A headers fail closed with #error without -DALIEN_ML_HAVE_C8A_LEAVES")
+    t))
+
+;; Verifies each header in rem fails to compile with an ALIEN_ML_HAVE_C8A_LEAVES #error diagnostic.
+(def- chk-one-hdr! ((cc str) (tmp str) (defs (list str)) (rem (list str))) -> bool (!fs !exec)
+  (if (null rem) t
+    (let* ((hdr (car rem))
+           (src (sh/path-join tmp (cat "no_c8a_" hdr ".c")))
+           (pre "#define _GNU_SOURCE\n#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n")
+           (_w (write-file src (cat pre "#include \"" hdr "\"\nint x;\n")))
+           (r (sh/exec-cmd (append (list cc "-std=c11" "-E" "-Iext/ml") defs (list src)) "")))
+      (chk! (cat hdr " must fail closed with ALIEN_ML_HAVE_C8A_LEAVES #error; stderr=" (at r 2))
+            (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_C8A_LEAVES")))
+      (chk-one-hdr! cc tmp defs (cdr rem)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: Differential C11 + trapping-UBSan oracle covering all 39/39 leaves
+;; ---------------------------------------------------------------------------
+
+;; Resolves C11 compiler for UBSan (fail-closed on invalid ALIEN_ML_SAN_CC override) and verifies deliberate-UB trap.
+(def- resolve-ubsan-cc! ((tmp str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((env-cc (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
+         (cc (if (fx> (len env-cc) 0)
+               (let ((p (if (s/contains env-cc "/") env-cc (or (sh/which env-cc) ""))))
+                 (chk! (cat "invalid ALIEN_ML_SAN_CC override: " env-cc) (and (fx> (len p) 0) (sh/exec-p p)))
+                 p)
+               (or (sh/which "clang") (error "Clang is required for trapping UBSan")))))
+    ;; Deliberate-UB probe: verify -fsanitize=undefined -fno-sanitize-recover=all actually traps!
+    (let* ((psrc (sh/path-join tmp "ub_probe.c"))
+           (pexe (sh/path-join tmp "ub_probe"))
+           (_w (write-file psrc (cat "#include <limits.h>\nvolatile int g = INT_MAX;\n"
+                                     "int main(void) {\n    volatile int x = g + 1;\n"
+                                     "    (void)x;\n    return 0;\n}\n")))
+           (cr (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-fsanitize=undefined" "-fno-sanitize-recover=all" "-fsanitize-trap=undefined" psrc "-o" pexe) "")))
+      (chk! (cat "trapping-UBSan compiler build failed (" cc "): " (at cr 2)) (fx= (at cr 0) 0))
+      (let ((rr (sh/exec-cmd (list pexe) "")))
+        (chk! (cat "deliberate-UB probe did NOT trap under " cc " (rc=" (str (at rr 0)) ")")
+              ;; Clang emits SIGILL on x86 and SIGTRAP on AArch64.
+              (or (fx= (at rr 0) 132) (fx= (at rr 0) 133)))))
+    cc))
+
+;; Compact-protocol Parquet, one INT32 leaf ids.list.element: [[11,12],[],[13]].
+;; Repetition [0,1,0,0], definition [3,3,1,3]. V1 prefixes each level stream
+;; with its length; V2 puts lengths and the null/row counts in DataPageHeaderV2.
+(def- list-file ((v2 bool)) -> str
+  (let* ((rep (s/hex-to-bytes "0302")) (defs (s/hex-to-bytes "03df00"))
+         (header (s/hex-to-bytes (if v2 "1506152215225c150815021506150015061504120000" "1500153215322c15081500150615060000")))
+         (levels (if v2 (cat rep defs) (cat (u32-le-s 2) rep (u32-le-s 3) defs)))
+         (index-page (s/hex-to-bytes "1502150015003c0000"))
+         (chunk (cat header levels (u32-le-s 11) (u32-le-s 12) (u32-le-s 13) index-page))
+         (sz (bytes-byte (fx* 2 (len chunk))))
+         ;; root -> optional LIST -> repeated group -> optional INT32, then one row group.
+         (schema (s/hex-to-bytes "1502194c35001806736368656d61150200350218036964731502150600350418046c697374150200150225021807656c656d656e7400"))
+         (column (s/hex-to-bytes "1606191c191c26001c150219250600193803696473046c69737407656c656d656e741500160816"))
+         (meta (cat schema column sz (bytes-byte 22) sz (s/hex-to-bytes "2608000016") sz (s/hex-to-bytes "16060000"))))
+    (cat "PAR1" chunk meta (u32-le-s (len meta)) "PAR1")))
+
+;; C ABI tests against protocol arity tables and boundary vectors.
+(def- oracle-smoke () -> str
+  (string-join
+    (list
+      "#define main c8a_daemon_main"
+      "#define c8a_vd_plan_victim c8a_test_victim"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "#undef c8a_vd_plan_victim"
+      "#include <limits.h>"
+      "#include <sys/mman.h>"
+      "/* Lets caller tests force a corrupt victim index; otherwise forwards to the leaf. */"
+      "extern int64_t c8a_vd_plan_victim(const uint8_t *keys, int64_t keys_len);"
+      "static int64_t forced_victim = INT64_MIN;"
+      "int64_t c8a_test_victim(const uint8_t *keys, int64_t keys_len) {"
+      "    return forced_victim == INT64_MIN ? c8a_vd_plan_victim(keys, keys_len) : forced_victim;"
+      "}"
+      "#define CK(x)                                                                                                  \\"
+      "    do {                                                                                                       \\"
+      "        if (!(x)) {                                                                                            \\"
+      "            fprintf(stderr, \"FAIL C8A oracle line %d: %s\\n\", __LINE__, #x);                                    \\"
+      "            return 1;                                                                                          \\"
+      "        }                                                                                                      \\"
+      "    } while (0)"
+      "typedef struct {"
+      "    int64_t v[8];"
+      "} Io8;"
+      "typedef struct {"
+      "    int64_t v[16];"
+      "} Io16;"
+      "typedef C8aPqDpIO PqDpIO;"
+      "typedef struct {"
+      "    uint64_t used;"
+      "    int64_t m, n, k, ep, wt, cdt, adt, lda, ldb, ldc;"
+      "} VdPlanKey;"
+      "typedef struct {"
+      "    uint64_t handle, off;"
+      "    int64_t has_plus;"
+      "} PtrTok;"
+      "typedef struct {"
+      "    uint64_t slot_id, dev_ptr, off, numel;"
+      "    int64_t dtype, has_plus;"
+      "} VdSlot;"
+      "typedef struct {"
+      "    int64_t sw, f, h, w, sc, x0, y0;"
+      "} VdBlit;"
+      "typedef struct {"
+      "    uint64_t present, dtype, numel, ptr, blen, slot_id;"
+      "} VitfSlot;"
+      "typedef struct {"
+      "    int64_t ti, g, si, sw, red, ntile, nst, swz_max, splitk, red_mask, flags;"
+      "} VitSwSt;"
+      "typedef struct {"
+      "    uint32_t best_bits, best_rt_bits;"
+      "    uint64_t e_algo_ws, best_rt_ws, failed_mask, flags;"
+      "    int64_t nkeep, q;"
+      "    uint32_t ms_bits, pad0;"
+      "    uint64_t r[8];"
+      "} VitRtSt;"
+      "static uint32_t f2u(float f) {"
+      "    uint32_t u = 0;"
+      "    memcpy(&u, &f, 4);"
+      "    return u;"
+      "}"
+      "static int test_pq(void) {"
+      "    Io8 io = {{10, 64, 20, 1024, 64, 0, 0, 0}};"
+      "    CK(c8a_pq_grow_plan((uint8_t *)&io, 64) == 0 && io.v[5] == 64);"
+      "    io = (Io8){{60, 64, 20, 100, 64, 0, 0, 0}};"
+      "    CK(c8a_pq_grow_plan((uint8_t *)&io, 64) == 1 && io.v[5] == 100 && io.v[6] == 100);"
+      "    io = (Io8){{10, 64, (256LL << 20), 1024, 64, 0, 0, 0}};"
+      "    CK(c8a_pq_grow_plan((uint8_t *)&io, 64) == -1);"
+      "    CK(c8a_pq_append_ceiling(100, 200, 300, 100, 800) == 300);"
+      "    CK(c8a_pq_append_ceiling(100, 200, 300, 100, 0) == (256LL << 20));"
+      "    uint8_t hd[4] = {'P', 'A', 'R', '1'}, tl[8] = {16, 0, 0, 0, 'P', 'A', 'R', '1'};"
+      "    CK(c8a_pq_footer_check(100, hd, 4, tl, 8, (uint8_t *)&io, 64) == 0 && io.v[0] == 76 && io.v[1] == 16);"
+      "    CK(c8a_pq_footer_check(11, hd, 4, tl, 8, (uint8_t *)&io, 64) == 1);"
+      "    uint8_t dp[] = {2, 0, 0, 0, 'a', 'b', 3, 0, 0, 0, 'x', 'y', 'z'}, dout[16] = {0}, sout[32] = {0};"
+      "    CK(c8a_pq_decode_bytes_dict(dp, sizeof(dp), 2, dout, 16, sout, 32) == 0);"
+      "    CK(memcmp(dout, \"abxyz\", 5) == 0);"
+      "    uint64_t so[3];"
+      "    memcpy(so, sout, 24);"
+      "    CK(so[0] == 0 && so[1] == 2 && so[2] == 5);"
+      "    CK(c8a_pq_decode_bytes_dict(dp, sizeof(dp) - 1, 2, dout, 16, sout, 32) == 1);"
+      "    io = (Io8){{(2LL << 20), 0, 0, 0, 0, 0, 0, 0}};"
+      "    CK(c8a_pq_load_page_plan(0, (uint8_t *)&io, 64) == 0 && io.v[1] == 4096);"
+      "    CK(c8a_pq_load_page_plan(1, (uint8_t *)&io, 64) == 0 && io.v[1] == 8192);"
+      "    io = (Io8){{1000, 16, 100, 50, 10, 0, 0, 0}};"
+      "    CK(c8a_pq_load_page_plan(2, (uint8_t *)&io, 64) == 0 && io.v[5] == 66);"
+      "    io = (Io8){{1000, 16, (65LL << 20), 50, 10, 0, 0, 0}};"
+      "    CK(c8a_pq_load_page_plan(2, (uint8_t *)&io, 64) == 13);"
+      "    Io16 wio = {{100, 50, 0, 200, 250, 40, 300, 60, 280, 45, 0, 0, 0, 0, 0, 0}};"
+      "    CK(c8a_pq_win_begin((uint8_t *)&wio, 128) == 0 && wio.v[10] == 3 && wio.v[11] == 1);"
+      "    Io16 pio = {{4 | 16, 3, 10, 0, 50, 4, 6, 40, 0, 100, 140, 100, 100, 100, -1, 1 | (100LL << 24)}};"
+      "    CK(c8a_pq_win_page_check((uint8_t *)&pio, 128) == 0 && pio.v[0] == 0 && pio.v[1] == 10 && pio.v[2] == 10 &&"
+      "       pio.v[3] == 30 && pio.v[4] == 40 && pio.v[5] == 1);"
+      "    Io16 fio = {{1, 10, 10, 10, 10, 0, 0, 0, 5, 5, 0, 0, 0, 0, 0, 0}};"
+      "    CK(c8a_pq_win_finish((const uint8_t *)&fio, 128) == 0);"
+      "    fio.v[8] = 4;"
+      "    CK(c8a_pq_win_finish((const uint8_t *)&fio, 128) == 1);"
+      "    io = (Io8){{0, 100, 0, 0xFFFFFFFFu, 0, 0, 0, 0}};"
+      "    CK(c8a_pq_arrow_msg_prefix((uint8_t *)&io, 64) == -1);"
+      "    io.v[2] = 1;"
+      "    io.v[4] = 32;"
+      "    CK(c8a_pq_arrow_msg_prefix((uint8_t *)&io, 64) == 0 && io.v[5] == 8 && io.v[6] == 32 && io.v[7] == 0);"
+      "    uint8_t ah[6] = {'A', 'R', 'R', 'O', 'W', '1'}, at[10] = {20, 0, 0, 0, 'A', 'R', 'R', 'O', 'W', '1'};"
+      "    CK(c8a_pq_arrow_footer_check(100, ah, 6, at, 10, 1, (uint8_t *)&io, 64) == 0 && io.v[0] == 1 &&"
+      "       io.v[1] == 70 && io.v[2] == 20);"
+      "    uint8_t blk[24] = {0};"
+      "    uint64_t b0 = 16, b2 = 64;"
+      "    uint32_t b1 = 32;"
+      "    memcpy(blk, &b0, 8);"
+      "    memcpy(blk + 8, &b1, 4);"
+      "    memcpy(blk + 16, &b2, 8);"
+      "    CK(c8a_pq_arrow_block_check(blk, 24, 8, 70, (uint8_t *)&io, 64) == 0 && io.v[0] == 16 && io.v[1] == 32 &&"
+      "       io.v[2] == 64);"
+      "    uint8_t lev[12] = {10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0};"
+      "    PqDpIO dpio;"
+      "    memset(&dpio, 0, sizeof(dpio));"
+      "    dpio.col_type = 1;"
+      "    dpio.p_n = 3;"
+      "    dpio.limit = 3;"
+      "    dpio.begin = 0;"
+      "    dpio.need = 3;"
+      "    dpio.end = 3;"
+      "    uint8_t dbuf[16] = {0}, sbuf[16] = {0}, lbuf[16] = {0};"
+      "    CK(c8a_pq_data_page_step(lev, 12, lev, 12, lev, 0, lev, 0, dbuf, 4, sbuf, 16, lbuf, 16, (uint8_t *)&dpio,"
+      "                             sizeof(dpio)) == -2 &&"
+      "       dpio.pend_off == 0 && dpio.pend_len == 12);"
+      "    /* Emit plan + bytes hash parity vs pqa_as_hash_bytes_bucket across MUR32/MUR128/XXH64 */"
+      "    Io16 eio = {{1, 0, 1, 2, 16, 0, 0, 8, 0, 4, 0, 0, 0, 0, 0, 0}};"
+      "    CK(c8a_pq_emit_plan(lbuf, 0, (uint8_t *)&eio, 128) == 0 && eio.v[12] == 2 && eio.v[13] == 2);"
+      "    const uint8_t bdata[] = \"alpha\""
+      "                            \"beta\""
+      "                            \"gamma\";"
+      "    uint64_t boffs[4] = {0, 5, 9, 14}, hgot[3] = {0};"
+      "    for (int alg = 0; alg < 3; ++alg) {"
+      "        Io8 hio = {{8, 0, 3, alg, 0x123456789ULL, 997, 0, 0}};"
+      "        CK(c8a_pq_emit_bytes_hash(bdata, 14, (const uint8_t *)boffs, 32, (const uint8_t *)&hio, 64,"
+      "                                  (uint8_t *)hgot, 24) == 0);"
+      "        for (int k = 0; k < 3; ++k)"
+      "            CK(hgot[k] == (uint64_t)pqa_as_hash_bytes_bucket("
+      "                              bdata + boffs[k], (int64_t)(boffs[k + 1] - boffs[k]), alg, 0x123456789LL, 997));"
+      "    }"
+      "    uint32_t pm[4] = {0, 1, 1, 5}, cm[128] = {0};"
+      "    cm[0] = 3;"
+      "    cm[2] = 5;"
+      "    cm[3] = 4;"
+      "    io = (Io8){{10, 100, 0, 50, 0, 2, 0, 0}};"
+      "    CK(c8a_pq_batch_plan((const uint8_t *)pm, 16, (const uint8_t *)cm, sizeof(cm), (uint8_t *)&io, 64) == 0);"
+      "    CK(io.v[0] == 10 && io.v[1] == 40 && io.v[2] == 40 && io.v[3] == 1 && io.v[4] == 1);"
+      "    const uint8_t meta[] = \"idname\";"
+      "    PqColDesc cd[2];"
+      "    memset(cd, 0, sizeof(cd));"
+      "    cd[0].name_off = 0;"
+      "    cd[0].name_len = 2;"
+      "    cd[0].type_id = 1;"
+      "    cd[1].name_off = 2;"
+      "    cd[1].name_len = 4;"
+      "    cd[1].type_id = 5;"
+      "    cd[1].list_w = 4;"
+      "    char sreply[128] = {0};"
+      "    CK(c8a_pq_format_schema(42, 2, meta, 6, (const uint8_t *)cd, sizeof(cd), (uint8_t *)sreply,"
+      "                            sizeof(sreply)) > 0);"
+      "    CK(strcmp(sreply, \"42 2 6964 i32 0 6e616d65 bytes 1\") == 0);"
+      "    CK(c8a_pq_error_classify(7, 1, 0) == ((5 << 8) | 3) && c8a_pq_error_classify(7, 0, 0) == ((6 << 8) | 3));"
+      "    CK(c8a_pq_error_classify(1, 0, 1) == ((16 << 8) | 0) && c8a_pq_error_classify(1, 0, 0) == ((17 << 8) | 0));"
+      "    return 0;"
+      "}"
+      "static int test_vd_vitf(void) {"
+      "    static const struct {"
+      "        const char *n;"
+      "        int a;"
+      "    } vds[26] = {{\"VD_PREPARE\", 0},     {\"VD_GEMM\", 12},      {\"VD_LN_MOD\", 17},   {\"VD_QKNORM_ROPE\", 16},"
+      "                 {\"VD_BHSD_TO_TOK\", 6}, {\"VD_EW\", 6},         {\"VD_EW32\", 5},      {\"VD_PATCHIFY\", 7},"
+      "                 {\"VD_UNIPC\", 17},      {\"VD_VAE_PREP\", 6},   {\"VD_TO_PADDED\", 8}, {\"VD_RMSN\", 9},"
+      "                 {\"VD_CONV\", 14},       {\"VD_UPSAMPLE\", 9},   {\"VD_DUPUP\", 8},     {\"VD_SOFTMAX\", 5},"
+      "                 {\"VD_UNPATCH_RGB\", 7}, {\"VD_WREORDER\", 7},   {\"VD_COMPARE\", 3},   {\"VD_TPROJ\", 4},"
+      "                 {\"VD_SCHED\", 2},       {\"VD_ROPE_TABLE\", 5}, {\"VD_SAVE_PNG\", 4},  {\"VD_SAVE_GIF\", 6},"
+      "                 {\"VD_FILMSTRIP\", 8},   {\"VD_WPHASE\", 5}};"
+      "    Io8 o = {0};"
+      "    for (int i = 0; i < 26; ++i) {"
+      "        CK(c8a_vd_match_verb((const uint8_t *)vds[i].n, (int64_t)strlen(vds[i].n), 3 + vds[i].a, (uint8_t *)&o,"
+      "                             64) == 1 &&"
+      "           o.v[0] == i);"
+      "        CK(c8a_vd_match_verb((const uint8_t *)vds[i].n, (int64_t)strlen(vds[i].n), 4 + vds[i].a, (uint8_t *)&o,"
+      "                             64) == -2 &&"
+      "           o.v[1] == vds[i].a);"
+      "    }"
+      "    CK(c8a_vd_match_verb((const uint8_t *)\"NOPE\", 4, 3, (uint8_t *)&o, 64) == 0);"
+      "    CK(c8a_vd_match_verb((const uint8_t *)\"VD_BOGUS\", 8, 3, (uint8_t *)&o, 64) == -1);"
+      "    CK(c8a_vd_epilogue_id((const uint8_t *)\"none\", 4) == 0 &&"
+      "       c8a_vd_epilogue_id((const uint8_t *)\"bias\", 4) == 1 &&"
+      "       c8a_vd_epilogue_id((const uint8_t *)\"gelu_bias\", 9) == 2 &&"
+      "       c8a_vd_epilogue_id((const uint8_t *)\"bad\", 3) == -1);"
+      "    VdPlanKey ks[96];"
+      "    memset(ks, 0, sizeof(ks));"
+      "    for (int i = 0; i < 96; ++i) {"
+      "        ks[i].used = (uint64_t)(100 + i);"
+      "        ks[i].m = i + 1;"
+      "    }"
+      "    ks[42].used = 5;"
+      "    CK(c8a_vd_plan_victim((const uint8_t *)ks, sizeof(ks)) == 42);"
+      "    VdPlanKey q = ks[77];"
+      "    CK(c8a_vd_plan_lookup((const uint8_t *)ks, sizeof(ks), (const uint8_t *)&q, sizeof(q)) == 77);"
+      "    q.m = 999;"
+      "    CK(c8a_vd_plan_lookup((const uint8_t *)ks, sizeof(ks), (const uint8_t *)&q, sizeof(q)) == -1);"
+      "    PtrTok pt = {7, 16, 1};"
+      "    VdSlot vs = {0};"
+      "    CK(c8a_vd_slot_pack((const uint8_t *)&pt, 24, 1, 1, 0x100, 0x2000, 1024, 8, (uint8_t *)&vs, 48) == 0 &&"
+      "       vs.dtype == 8 && vs.off == 16);"
+      "    PtrTok pt0 = {0, 0, 0};"
+      "    CK(c8a_vd_slot_pack((const uint8_t *)&pt0, 24, 1, 0, 0, 0, 0, -2, (uint8_t *)&vs, 48) == 0 &&"
+      "       vs.dtype == -1);"
+      "    CK(c8a_vd_gif_grow_cap(100, 50, 200) == 0 && c8a_vd_gif_grow_cap(100, 200, 200) == 400 &&"
+      "       c8a_vd_gif_grow_cap(INT64_MAX, 10, 200) == -1);"
+      "    VdBlit bc = {0};"
+      "    int64_t dpk = 16LL | (64LL << 16) | (128LL << 32) | (2LL << 48),"
+      "            lpk = 600LL | (64LL << 24) | (32LL << 40) | (1LL << 56);"
+      "    CK(c8a_vd_filmstrip_blit_cfg(3, 4, dpk, lpk, (uint8_t *)&bc, 56) == 0 && bc.f == 15 &&"
+      "       bc.x0 == 8 + 3 * 72 && bc.y0 == 48);"
+      "    /* Vision ViT (2/2 leaves) */"
+      "    static const struct {"
+      "        const char *n;"
+      "        int a;"
+      "    } vfs[12] = {{\"VITF_PREPARE\", 0},     {\"VITF_PATCHIFY\", 7},        {\"VITF_PAD_ROWS\", 5},"
+      "                 {\"VITF_BICUBIC_POS\", 7}, {\"VITF_EMBED_VIS\", 17},      {\"VITF_EMBED_TXT\", 13},"
+      "                 {\"VITF_FA2_QKV\", 8},     {\"VITF_RES_BIAS_LS_LN\", 10}, {\"VITF_CLIP_POOL_LN\", 11},"
+      "                 {\"VITF_L2NORM\", 6},      {\"VITF_BIAS_ACT\", 6},        {\"VITF_CAST\", 3}};"
+      "    for (int i = 0; i < 12; ++i)"
+      "        CK(c8a_vitf_match_verb((const uint8_t *)vfs[i].n, (int64_t)strlen(vfs[i].n), 3 + vfs[i].a,"
+      "                               (uint8_t *)&o, 64) == 1 &&"
+      "           o.v[0] == i);"
+      "    CK(c8a_vitf_match_verb((const uint8_t *)\"VITF_BAD\", 8, 3, (uint8_t *)&o, 64) == -1);"
+      "    Io8 sio = {{1, 8, 512, 0x4000, 1024, 2048, 0x99, 0}};"
+      "    VitfSlot fsl = {0};"
+      "    CK(c8a_vitf_pack_slot((const uint8_t *)&sio, 64, (uint8_t *)&fsl, 48) == 0 && fsl.present == 1 &&"
+      "       fsl.blen == 2048);"
+      "    sio.v[0] = 0;"
+      "    CK(c8a_vitf_pack_slot((const uint8_t *)&sio, 64, (uint8_t *)&fsl, 48) == -1);"
+      "    for (int i = 0; i < 12; i++) {"
+      "        for (int n = 3; n < 24; n++) {"
+      "            int ref = n == 3 + vfs[i].a ? 1 : -2;"
+      "            CK(c8a_vitf_match_verb((const uint8_t *)vfs[i].n, strlen(vfs[i].n), n, (uint8_t *)&o, 64) == ref);"
+      "        }"
+      "    }"
+      "    return 0;"
+      "}"
+      "static int test_vit_flx(void) {"
+      "    static const struct {"
+      "        const char *n;"
+      "        int a;"
+      "    } vts[13] = {{\"VIT_PREPARE\", 3},     {\"VIT_ADAMW\", 16},   {\"VIT_GEMM\", 15},     {\"VIT_PATCHIFY\", 6},"
+      "                 {\"VIT_LN\", 16},         {\"VIT_ATTN_FWD\", 7}, {\"VIT_TRANSPOSE\", 7}, {\"VIT_ATTN_BWD\", 10},"
+      "                 {\"VIT_LN_BWD\", 15},     {\"VIT_COLSUM\", 9},   {\"VIT_EMBED_BWD\", 8}, {\"VIT_BIAS_GELU\", 8},"
+      "                 {\"VIT_DGELU_BGRAD\", 10}};"
+      "    Io16 vmo = {0};"
+      "    for (int i = 0; i < 13; ++i)"
+      "        CK(c8a_vit_match_verb((const uint8_t *)vts[i].n, (int64_t)strlen(vts[i].n), vts[i].a, (uint8_t *)&vmo,"
+      "                              128) == 1 &&"
+      "           vmo.v[0] == i && vmo.v[3] == 1);"
+      "    for (int i = 0; i < 13; i++) {"
+      "        for (int n = 3; n < 20; n++) {"
+      "            bool accepted = i == 1 ? n >= 10 : (n == vts[i].a || (i == 5 && n == 8));"
+      "            CK(c8a_vit_match_verb((const uint8_t *)vts[i].n, strlen(vts[i].n), n, (uint8_t *)&vmo, 128) == 1 &&"
+      "               vmo.v[3] == accepted);"
+      "        }"
+      "    }"
+      "    CK(c8a_vit_fp32_epi_bad(1, 0, 36) == 1 && c8a_vit_fp32_epi_bad(1, 0, 164) == 1 &&"
+      "       c8a_vit_fp32_epi_bad(1, 0, 208) == 1 && c8a_vit_fp32_epi_bad(1, 8, 36) == 0);"
+      "    CK(c8a_vit_gemm_cand_ok(0, 1024, 4096, 0, 1, 2) == 1 && c8a_vit_gemm_cand_ok(0, 1024, 4096, 0, 1, 1) == 0 &&"
+      "       c8a_vit_gemm_cand_ok(0, 8192, 4096, 0, 0, 1) == 0);"
+      "    Io8 bio = {{1, -5, 1000000000LL, 0, 0, 0, 0, 0}};"
+      "    CK(c8a_vit_sweep_budget((uint8_t *)&bio, 64) == 0 && bio.v[3] == 1000 && bio.v[4] == 2000000000LL &&"
+      "       bio.v[5] == 1850000000LL);"
+      "    VitSwSt sst = {0, 0, 0, 0, 1, 1, 1, 0, 1, 3, 3};"
+      "    Io8 tup = {0};"
+      "    int cnt = 0;"
+      "    while (c8a_vit_sweep_next((uint8_t *)&sst, sizeof(sst), (uint8_t *)&tup, 64)) {"
+      "        CK(tup.v[2] > 1 && tup.v[4] == 2);"
+      "        cnt++;"
+      "    }"
+      "    CK(cnt == 7);"
+      "    uint8_t kalgos[6 * 64] = {0}, cand[64] = {0};"
+      "    uint64_t kws[6] = {0};"
+      "    float kms[6] = {0};"
+      "    Io8 kio = {{0, (int64_t)f2u(INFINITY), 0, 0, 0, 0, 0, 0}};"
+      "    float vals[8] = {5.0f, 1.0f, -0.0f, NAN, 3.0f, 2.0f, 0.5f, 4.0f};"
+      "    for (int i = 0; i < 8; ++i) {"
+      "        cand[0] = (uint8_t)(i + 1);"
+      "        kio.v[2] = (int64_t)(i * 10);"
+      "        kio.v[3] = (int64_t)f2u(vals[i]);"
+      "        (void)c8a_vit_sweep_keep_insert(kalgos, sizeof(kalgos), (uint8_t *)kws, sizeof(kws), (uint8_t *)kms,"
+      "                                        sizeof(kms), cand, 64, (uint8_t *)&kio, 64);"
+      "    }"
+      "    CK(kio.v[0] == 6);"
+      "    CK(c8a_vit_sweep_keep_sort(kalgos, sizeof(kalgos), (uint8_t *)kws, sizeof(kws), (uint8_t *)kms, sizeof(kms),"
+      "                               6) == 0);"
+      "    CK(kms[0] == 0.0f && kms[1] == 0.5f && kms[2] == 1.0f && kms[3] == 2.0f && kms[4] == 3.0f &&"
+      "       kms[5] == 4.0f);"
+      "    /* Retime step: incumbent fails -> invalidated, then fallback picks non-failed best */"
+      "    uint8_t ealgo[64] = {0};"
+      "    memcpy(ealgo, kalgos, 64);"
+      "    VitRtSt rs = {0};"
+      "    rs.best_bits = f2u(0.25f);"
+      "    rs.best_rt_bits = f2u(INFINITY);"
+      "    rs.e_algo_ws = 99;"
+      "    rs.flags = 2;"
+      "    rs.nkeep = 2;"
+      "    rs.q = 0;"
+      "    rs.ms_bits = f2u(INFINITY);"
+      "    CK(c8a_vit_retime_step(0, (uint8_t *)&rs, sizeof(rs), kalgos, 128, (const uint8_t *)kws, 16,"
+      "                           (const uint8_t *)kms, 8, ealgo, 64) == 0);"
+      "    CK(rs.best_bits == f2u(INFINITY) && rs.e_algo_ws == 0);"
+      "    CK(c8a_vit_retime_step(1, (uint8_t *)&rs, sizeof(rs), kalgos, 128, (const uint8_t *)kws, 16,"
+      "                           (const uint8_t *)kms, 8, ealgo, 64) == 0);"
+      "    CK(rs.best_bits == f2u(0.5f) && ealgo[0] == kalgos[64]);"
+      "    /* FLUX (5/5 leaves) */"
+      "    PtrTok fpt = {0};"
+      "    CK(c8a_flx_parse_ptr((const uint8_t *)\"42+128\", 6, (uint8_t *)&fpt, 24) == 0 && fpt.handle == 42 &&"
+      "       fpt.off == 128 && fpt.has_plus == 1);"
+      "    CK(c8a_flx_parse_ptr((const uint8_t *)\"0+1\", 3, (uint8_t *)&fpt, 24) == -1);"
+      "    CK(c8a_flx_parse_ptr((const uint8_t *)\"18446744073709551616\", 20, (uint8_t *)&fpt, 24) == -1);"
+      "    CK(c8a_flx_epilogue_id((const uint8_t *)\"none\", 4) == 0 &&"
+      "       c8a_flx_epilogue_id((const uint8_t *)\"bias\", 4) == 1 &&"
+      "       c8a_flx_epilogue_id((const uint8_t *)\"gelu_bias\", 9) == 2 &&"
+      "       c8a_flx_epilogue_id((const uint8_t *)\"x\", 1) == -1);"
+      "    CK(c8a_flx_check_ptr(1, 0, 8, 8, 100, 20, 80) == 1 && c8a_flx_check_ptr(1, 0, 8, 8, 100, 21, 80) == 0 &&"
+      "       c8a_flx_check_ptr(0, 1, 0, 8, 0, 0, 0) == 1);"
+      "    uint32_t sts[3] = {1, 0, 0};"
+      "    uint64_t wss[3] = {0, 100, 200};"
+      "    float scs[3] = {0.1f, 3.0f, 1.5f};"
+      "    CK(c8a_flx_select_best_cand((const uint8_t *)sts, 12, (const uint8_t *)wss, 24, (const uint8_t *)scs, 12, 3,"
+      "                                1, 500) == 2);"
+      "    CK(c8a_flx_select_best_cand((const uint8_t *)sts, 12, (const uint8_t *)wss, 24, (const uint8_t *)scs, 12, 3,"
+      "                                0, 500) == 1);"
+      "    static const struct {"
+      "        const char *n;"
+      "        int a;"
+      "    } fxs[24] = {"
+      "        {\"FX_PREPARE\", 0},     {\"FX_GEMM\", 12},       {\"FX_LN_MOD\", 12},    {\"FX_QKNORM_ROPE\", 14},"
+      "        {\"FX_BHSD_TO_TOK\", 5}, {\"FX_EW\", 6},          {\"FX_EULER\", 5},      {\"FX_UNPACK\", 7},"
+      "        {\"FX_GN\", 10},         {\"FX_CONV\", 10},       {\"FX_UPSAMPLE\", 5},   {\"FX_SOFTMAX\", 5},"
+      "        {\"FX_CONV_OUT\", 8},    {\"FX_WREORDER\", 6},    {\"FX_COMPARE\", 3},    {\"FX_TPROJ\", 2},"
+      "        {\"FX_ROPE_TABLE\", 5},  {\"FX_SAVE_PNG\", 4},    {\"FX_ATTN_TOK\", 8},   {\"FX_QKNORM_ROPE_INPLACE\", 11},"
+      "        {\"FX_ATTN_QKV\", 7},    {\"FX_STREAM_FORK\", 0}, {\"FX_STREAM_USE\", 1}, {\"FX_STREAM_JOIN\", 0}};"
+      "    Io8 fo = {0};"
+      "    for (int i = 0; i < 24; ++i) {"
+      "        CK(c8a_flx_match_verb((const uint8_t *)fxs[i].n, (int64_t)strlen(fxs[i].n), 3 + fxs[i].a,"
+      "                              (uint8_t *)&fo, 64) == 1 &&"
+      "           fo.v[0] == i);"
+      "        CK(c8a_flx_match_verb((const uint8_t *)fxs[i].n, (int64_t)strlen(fxs[i].n), 4 + fxs[i].a,"
+      "                              (uint8_t *)&fo, 64) == -2 &&"
+      "           fo.v[1] == fxs[i].a);"
+      "    }"
+      "    return 0;"
+      "}") "\n"))
+
+;; Driver doubles and actual runtime callers, including wide PNG output and both LIST formats.
+(def- oracle-callers () -> str
+  (string-join
+    (list
+      "/* Compact-protocol fixtures have one LIST column [[11,12],[],[13]] and a trailing INDEX_PAGE. */"
+      "static int read_list(const char *path) {"
+      "    PqReader *r = calloc(1, sizeof(*r));"
+      "    CK(r);"
+      "    r->fd = open(path, O_RDONLY);"
+      "    CK(r->fd >= 0);"
+      "    r->file_size = lseek(r->fd, 0, SEEK_END);"
+      "    CK(pq_footer(r) == PQ_OK && r->cols == 1 && r->col[0].list && r->rows == 3);"
+      "    PqGroup g = r->groups[0];"
+      "    PqDecode *d = &r->decode[0];"
+      "    CK(pq_decode(r, g, 0, 0, 3, 3, PQ_PREFETCH) == PQ_OK);"
+      "    PqView v = pq_view(PQ_I32, &d->window);"
+      "    CK(v.count == 3 && v.list.n == 32);"
+      "    const unsigned lengths[] = {2, 0, 1};"
+      "    unsigned off = 0;"
+      "    for (int i = 0; i < 3; ++i) {"
+      "        CK(pq_word(v.list.p + 8 * i, 8) == off);"
+      "        off += lengths[i];"
+      "        CK(pq_word(v.data.p + 4 * i, 4) == 11u + i);"
+      "    }"
+      "    CK(pq_word(v.list.p + 24, 8) == off);"
+      "    PqPageWork page;"
+      "    PqSpan body;"
+      "    uint64_t next;"
+      "    CK(pq_load_page(r, r->data_end - 9, r->data_end, &page, &body, &next) == PQ_OK);"
+      "    CK(page.kind == 1 && page.n == -1 && next == r->data_end);"
+      "    pq_drop_window(r, d);"
+      "    d->chunk.cells = (INT64_C(1) << 39);"
+      "    CK(pq_decode_window(r, g, 0, 0, 1, 1, PQ_PREFETCH) == PQ_OK);"
+      "    pq_drop_window(r, d);"
+      "    d->chunk.cells = (INT64_C(1) << 40);"
+      "    /* A prefix read stops before INDEX_PAGE; the large remaining count must not truncate to zero. */"
+      "    CK(pq_decode_window(r, g, 0, 0, 1, 1, PQ_PREFETCH) == PQ_OK);"
+      "    CK(d->window.list.n == 16 && pq_word(d->window.list.p + 8, 8) == 2);"
+      "    pq_destroy(r);"
+      "    free(r);"
+      "    return 0;"
+      "}"
+      ""
+      "/* CPU driver doubles exercise the real caller control flow without loading CUDA. */"
+      "static int cfg_queries, heuristic_calls;"
+      "static cublasStatus_t cfg_get(const RtLtAlgo *a, int k, void *v, size_t n, size_t *s) {"
+      "    ++cfg_queries;"
+      "    return 1;"
+      "}"
+      "static cublasStatus_t create_op(RtLtOp *p, cublasComputeType_t c, cudaDataType_t d) {"
+      "    return 0;"
+      "}"
+      "static cublasStatus_t set_op(RtLtOp p, RtLtOpAttr a, const void *v, size_t n) {"
+      "    return 0;"
+      "}"
+      "static cublasStatus_t layout(RtLtLayout *p, cudaDataType_t t, uint64_t m, uint64_t n, int64_t d) {"
+      "    return 0;"
+      "}"
+      "static cublasStatus_t heuristic(RtLtHandle h, RtLtOp op, RtLtLayout a, RtLtLayout b, RtLtLayout c, RtLtLayout d,"
+      "                                RtLtPreference pref, int cap, RtLtHeuristic *r, int *count) {"
+      "    ++heuristic_calls;"
+      "    if (heuristic_calls == 2) {"
+      "        *count = INT_MAX;"
+      "        return 1;"
+      "    }"
+      "    *count = 2;"
+      "    r[0].state = 1;"
+      "    r[1].state = 0;"
+      "    r[1].workspace_size = 4097;"
+      "    return 0;"
+      "}"
+      "static CUresult ev_create(CUevent *p, unsigned flags) {"
+      "    *p = (CUevent)(uintptr_t)1;"
+      "    return 0;"
+      "}"
+      "static CUresult ev_record(CUevent e, CUstream s) {"
+      "    return 0;"
+      "}"
+      "static CUresult ev_one(CUevent e) {"
+      "    return 0;"
+      "}"
+      "static CUresult ev_time(float *p, CUevent a, CUevent b) {"
+      "    return 0;"
+      "}"
+      "static CUresult mock_read(void *p, CUdeviceptr src, size_t n, CUstream s) {"
+      "    memset(p, 73, n);"
+      "    return 0;"
+      "}"
+      "static CUresult mock_sync(CUstream s) {"
+      "    return 0;"
+      "}"
+      "static int callers(const char *png) {"
+      "    RtState *st = calloc(1, sizeof(*st));"
+      "    CK(st);"
+      "    char ec[64] = {0}, msg[256] = {0}, handle[32];"
+      "    snprintf(handle, sizeof(handle), \"%llu\", (unsigned long long)rt_make_handle(1, 1));"
+      "    RtSlot *slot = &st->slots[1];"
+      "    slot->in_use = true;"
+      "    slot->gen = 1;"
+      "    slot->is_cuda = true;"
+      "    slot->dtype = DT_U8;"
+      "    slot->dev_ptr = 4096;"
+      "    slot->numel = 16 * 4096 * 3;"
+      "    slot->nbytes = slot->numel;"
+      "    st->cu.cuMemcpyDtoHAsync_v2 = mock_read;"
+      "    st->cu.cuStreamSynchronize = mock_sync;"
+      "    char *args[] = {handle, handle, \"16\", \"1\", \"4096\", \"16\", \"1\", (char *)png};"
+      "    CK(rt_vd_save_media(st, args, 24, ec, msg, sizeof(msg)) == 1);"
+      "    uint8_t hdr[24];"
+      "    int fd = open(png, O_RDONLY);"
+      "    CK(fd >= 0 && read(fd, hdr, sizeof(hdr)) == 24);"
+      "    close(fd);"
+      "    CK(hdr[16] == 0 && hdr[17] == 1 && hdr[18] == 0 && hdr[19] == 136 && hdr[23] == 26);"
+      "    W4dVitSlot sm = {0};"
+      "    RtSlot *found = NULL;"
+      "    CK(rt_vitf_slot(st, handle, false, &found, &sm) && found == slot && sm.numel == (uint64_t)slot->numel);"
+      "    st->cu.vit_mod = (CUmodule)(uintptr_t)1;"
+      "    char *tokens[] = {NULL, NULL, NULL, NULL, NULL, NULL, \"2\", \"123\", \"123\"};"
+      "    CK(rt_cuda_vit_try_dispatch(st, \"VIT_ATTN_FWD\", tokens, 8, ec, msg, sizeof(msg)) == -1);"
+      "    CK(!strcmp(ec, \"ERR_PARSE\") && !strcmp(msg, \"VIT_ATTN_FWD\"));"
+      "    CK(rt_cuda_vit_try_dispatch(st, \"VIT_COLSUM\", tokens, 9, ec, msg, sizeof(msg)) == -1);"
+      "    CK(!strcmp(ec, \"ERR_PARSE\") && !strcmp(msg, \"VIT_COLSUM\"));"
+      "    CK(rt_cuda_vit_try_dispatch(st, \"VIT_PATCHIFY\", tokens, 5, ec, msg, sizeof(msg)) == -1);"
+      "    CK(!strcmp(ec, \"ERR_PARSE\") && !strcmp(msg, \"VIT_PATCHIFY img out B\"));"
+      "    /* No terminator before an unmapped page: rejecting a foreign verb must stay a bounded read. */"
+      "    long pg = sysconf(_SC_PAGESIZE);"
+      "    char *map = mmap(NULL, 2 * (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);"
+      "    CK(map != MAP_FAILED && !mprotect(map + pg, (size_t)pg, PROT_NONE));"
+      "    memset(map, 'Z', (size_t)pg);"
+      "    char *verb = map + pg - 32, *epi[13] = {map + pg - 16, handle, \"8\", handle, \"8\", handle, handle, \"8\", \"8\", \"8\", \"8\", \"0\", \"0\"};"
+      "    char payload[64];"
+      "    CK(!rt_cuda_vit_try_dispatch(st, verb, tokens, 4, ec, msg, sizeof(msg)));"
+      "    CK(!rt_cuda_vitf_try_dispatch(st, verb, tokens, 4, payload, sizeof(payload), ec, msg, sizeof(msg)));"
+      "    CK(!rt_cuda_flux_try_dispatch(st, verb, tokens, 4, payload, sizeof(payload), ec, msg, sizeof(msg)));"
+      "    CK(!rt_cuda_video_dit_try_dispatch(st, verb, tokens, 4, payload, sizeof(payload), ec, msg, sizeof(msg)));"
+      "    CK(!pq_dispatch(st, -1, 0, verb, NULL));"
+      "    CK(rt_flx_gemm(st, epi, ec, msg, sizeof(msg)) == -1 && !strcmp(ec, \"ERR_INVALID_ARG\"));"
+      "    CK(rt_vd_gemm(st, epi, ec, msg, sizeof(msg)) == -1);"
+      "    RtFlxPtr fp;"
+      "    RtFlxSlotDesc fs;"
+      "    RtVdPtr vp;"
+      "    RtVdSlotDesc vs;"
+      "    CK(!rt_flx_raw_ptr(st, map + pg - 64, &fp, &fs));"
+      "    rt_vd_resolve(st, map + pg - 64, &vp, &vs);"
+      "    CK(!vp.s && vs.dtype == -2);"
+      "    PqProject proj;"
+      "    PqStatus ps = PQ_INVALID;"
+      "    CK(!pq_projection((uint32_t[]){PQ_I32, 0}, 1, map + pg - 192, &proj, &ps) && ps == PQ_INVALID);"
+      "    CK(!munmap(map, 2 * (size_t)pg));"
+      "    struct RtCublasLt lt = {.heuristic = heuristic,"
+      "                            .algo_cfg_get = cfg_get,"
+      "                            .op_create = create_op,"
+      "                            .op_set = set_op,"
+      "                            .layout_create = layout};"
+      "    st->cublaslt = &lt;"
+      "    st->cu.cuEventCreate = ev_create;"
+      "    st->cu.cuEventRecord = ev_record;"
+      "    st->cu.cuEventSynchronize = ev_one;"
+      "    st->cu.cuEventElapsedTime = ev_time;"
+      "    st->cu.cuEventDestroy_v2 = ev_one;"
+      "    VtGemmEntry e = {.out_dt = DT_BF16, .ws = 4096};"
+      "    VtGemmCache *cache = calloc(1, sizeof(*cache));"
+      "    CK(cache && !rt_vit_gemm_tune(st, cache, &e, 0, 0, 0, 0, ec, msg, sizeof(msg)));"
+      "    CK(heuristic_calls == 1 && cfg_queries == 0 && strstr(msg, \"no runnable candidate\"));"
+      "    RtLtHeuristic good = {0};"
+      "    (void)rt_vit_candidate(&lt, &e, &good, false);"
+      "    CK(cfg_queries > 0);"
+      "    RtFlxPlanKey key = {.m = 8, .n = 8, .k = 8};"
+      "    CK(rt_flx_plan_make(st, NULL, &key, 0, 0, 0, 0, ec, msg, sizeof(msg)) == -1);"
+      "    CK(heuristic_calls == 2 && !strcmp(ec, \"ERR_UNSUPPORTED\"));"
+      "    /* A corrupt victim index must fail closed without touching the plan cache. */"
+      "    RtVdState *vd = calloc(1, sizeof(*vd)), *zero = calloc(1, sizeof(*zero));"
+      "    CK(vd && zero);"
+      "    st->cu.vdit = vd;"
+      "    RtVdPlanKey vk = {.m = 8, .n = 8, .k = 8};"
+      "    for (int i = 0; i < 3; ++i) {"
+      "        forced_victim = (int64_t[]){-1, RT_VD_PLANS, INT_MAX}[i];"
+      "        CK(rt_vd_plan_make(st, NULL, &vk, 0, 0, 0, 0, ec, msg, sizeof(msg)) == -1);"
+      "        CK(!strcmp(ec, \"ERR_INTERNAL\") && !memcmp(vd, zero, sizeof(*vd)));"
+      "    }"
+      "    forced_victim = INT64_MIN;"
+      "    CK(rt_vd_plan_make(st, NULL, &vk, 0, 0, 0, 0, ec, msg, sizeof(msg)) == 0 && vd->keys[0].used == 1);"
+      "    CK(c8a_vd_plan_victim((const uint8_t *)vd->keys, (int64_t)sizeof(vd->keys) - 1) == -1);"
+      "    st->cu.vdit = NULL;"
+      "    free(vd);"
+      "    free(zero);"
+      "    free(cache);"
+      "    free(st);"
+      "    return 0;"
+      "}") "\n"))
+
+;; Parquet framing, allocation, dictionary, hashing and scalar reference tests.
+(def- oracle-pq () -> str
+  (string-join
+    (list
+      "/* Differential references: derive outputs from input data, not from the planner. */"
+      "#define BYTES(x) (uint8_t *)&(x), sizeof(x)"
+      "static uint32_t ref_murmur(uint32_t x, uint32_t seed) {"
+      "    x *= 0xcc9e2d51u;"
+      "    x = ((x << 15) | (x >> 17)) * 0x1b873593u;"
+      "    uint32_t h = seed ^ x;"
+      "    h = (((h << 13) | (h >> 19)) * 5 + 0xe6546b64u) ^ 4;"
+      "    h = (h ^ (h >> 16)) * 0x85ebca6bu;"
+      "    h = (h ^ (h >> 13)) * 0xc2b2ae35u;"
+      "    return h ^ (h >> 16);"
+      "}"
+      "static uint64_t mrng = 88172645463325252u;"
+      "static unsigned rnd(unsigned n) {"
+      "    mrng ^= mrng << 13;"
+      "    mrng ^= mrng >> 7;"
+      "    mrng ^= mrng << 17;"
+      "    return (unsigned)(mrng >> 20) % n;"
+      "}"
+      "/* Mixes RLE runs with packed groups; only the last group may be padded. */"
+      "static size_t encode_runs(uint8_t *out, const uint8_t *v, int n, int width) {"
+      "    size_t at = 0;"
+      "    for (int i = 0; i < n;) {"
+      "        int run = 1, groups = 1 + (int)rnd(20);"
+      "        while (i + run < n && v[i + run] == v[i])"
+      "            ++run;"
+      "        if (run >= 8 || rnd(4) == 0) {"
+      "            out[at++] = (uint8_t)((run << 1 & 127) | 128);"
+      "            out[at++] = (uint8_t)(run >> 6);"
+      "            out[at++] = v[i];"
+      "            i += run;"
+      "            continue;"
+      "        }"
+      "        if (groups > (n - i + 7) / 8)"
+      "            groups = (n - i + 7) / 8;"
+      "        out[at++] = (uint8_t)(groups << 1 | 1);"
+      "        memset(out + at, 0, (size_t)(groups * width));"
+      "        for (int j = 0; j < groups * 8 && i < n; ++j, ++i)"
+      "            for (int k = 0; k < width; ++k)"
+      "                out[at + (size_t)((j * width + k) / 8)] |= (uint8_t)((v[i] >> k & 1) << ((j * width + k) % 8));"
+      "        at += (size_t)(groups * width);"
+      "    }"
+      "    return at;"
+      "}"
+      "/* Checks whole-run decoding against a value-at-a-time model over random levels, windows and faults. */"
+      "static int pq_run_model(PqReader *reader) {"
+      "    static const uint8_t shapes[6][3] = {{0, 0, 0}, {0, 1, 0}, {1, 1, 1}, {1, 2, 1}, {1, 2, 2}, {1, 3, 2}};"
+      "    static const PqType types[3] = {PQ_I64, PQ_F32, PQ_BYTES};"
+      "    uint8_t text[1024], num[32 * 8], page[16384];"
+      "    uint64_t offs[33] = {0};"
+      "    int seen[3] = {0};"
+      "    for (int i = 0; i < 1024; ++i)"
+      "        text[i] = (uint8_t)(i * 7);"
+      "    for (int i = 0; i < 32; ++i)"
+      "        offs[i + 1] = offs[i] + (uint64_t)(i % 4 == 3 ? 64 + i : i % 12);"
+      "    for (int iter = 0; iter < 6000; ++iter) {"
+      "        const uint8_t *sh = shapes[rnd(6)];"
+      "        PqType type = types[rnd(3)];"
+      "        bool dict = rnd(2), v2 = rnd(2), list = sh[0];"
+      "        unsigned w = pq_width(type), n = 0, rows = 0, nv = 0, span = 1 + rnd(12), fault = rnd(8);"
+      "        uint8_t rl[700], dl[700], ids[700];"
+      "        for (unsigned target = 1 + rnd(400); n < target; ++rows) {"
+      "            unsigned items = list ? rnd(span) : 1;"
+      "            if (!items && sh[2] == 0)"
+      "                items = 1;"
+      "            for (unsigned k = 0; k < (items ? items : 1); ++k, ++n) {"
+      "                rl[n] = k != 0;"
+      "                dl[n] = items ? sh[1] : (uint8_t)rnd(sh[2]);"
+      "            }"
+      "        }"
+      "        if (fault == 0 && sh[1])"
+      "            dl[rnd(n)] = (uint8_t)rnd(sh[1]);"
+      "        for (unsigned i = 0; i < n; ++i)"
+      "            if (dl[i] == sh[1])"
+      "                ids[nv++] = (uint8_t)rnd(iter % 3 ? 32 : 2);"
+      "        if (fault <= 1 && dict && nv)"
+      "            ids[rnd(nv)] = 40;"
+      "        unsigned begin = rnd(rows), need = begin + 1 + rnd(rows - begin), stop = need + rnd(rows - need + 1);"
+      "        size_t prefetch = rnd(3) ? rnd(3000) : PQ_PREFETCH;"
+      "        PqDecode d = {.has_dict = dict};"
+      "        d.window.prefetch = list || type == PQ_BYTES ? prefetch : 0;"
+      "        CK(type != PQ_BYTES || pq_offset(reader, &d.window, &d.window.str, 0));"
+      "        for (int i = 0; i < 32; ++i)"
+      "            for (unsigned k = 0; k < w; ++k)"
+      "                num[(unsigned)i * w + k] = (uint8_t)(i * 5 + (int)k);"
+      "        d.dict.data = type == PQ_BYTES ? (PqBuf){text, 1024, 0} : (PqBuf){num, 32 * w, 0};"
+      "        d.dict.str = type == PQ_BYTES ? (PqBuf){(uint8_t *)offs, sizeof(offs), 0} : (PqBuf){0};"
+      "        /* Reference: one level and one value at a time. */"
+      "        uint8_t data[700 * 100];"
+      "        uint64_t str[701] = {0}, lists[701], total = 0, last = stop;"
+      "        size_t dn = 0, sn = type == PQ_BYTES, ln = 0;"
+      "        unsigned row = 0, vi = 0;"
+      "        bool keep = false, open = false;"
+      "        PqStatus want = PQ_OK;"
+      "        for (unsigned i = 0; i < n && want == PQ_OK; ++i) {"
+      "            if (!rl[i]) {"
+      "                keep = row >= begin && row < last;"
+      "                if ((list || type == PQ_BYTES) && keep && row >= need && dn + 8 * (sn + ln) >= prefetch) {"
+      "                    last = row;"
+      "                    keep = false;"
+      "                }"
+      "                if (list && keep)"
+      "                    lists[ln++] = total;"
+      "                ++row;"
+      "                open = dl[i] >= sh[2];"
+      "            } else if (!open || dl[i] < sh[2])"
+      "                want = PQ_INVALID;"
+      "            if (want != PQ_OK || (dl[i] != sh[1] && list && dl[i] < sh[2]))"
+      "                continue;"
+      "            if (dl[i] != sh[1]) {"
+      "                want = PQ_NULL;"
+      "                continue;"
+      "            }"
+      "            unsigned id = ids[vi++];"
+      "            if (id >= 32) {"
+      "                want = PQ_INVALID;"
+      "                continue;"
+      "            }"
+      "            size_t len = type == PQ_BYTES ? (size_t)(offs[id + 1] - offs[id]) : w;"
+      "            if (!keep)"
+      "                continue;"
+      "            memcpy(data + dn, type == PQ_BYTES ? text + offs[id] : num + id * w, len);"
+      "            dn += len;"
+      "            ++total;"
+      "            if (type == PQ_BYTES)"
+      "                str[sn++] = dn;"
+      "        }"
+      "        /* The same page as bytes: levels, then plain values or a dictionary index stream. */"
+      "        size_t at = 0, lev, part[2] = {0};"
+      "        for (int k = 0; k < 2; ++k) {"
+      "            if (k ? !sh[1] : !list)"
+      "                continue;"
+      "            size_t head = at;"
+      "            at += v2 ? 0 : 4;"
+      "            part[k] = encode_runs(page + at, k ? dl : rl, (int)n, k && sh[1] > 1 ? 2 : 1);"
+      "            if (!v2)"
+      "                memcpy(page + head, &(uint32_t){(uint32_t)part[k]}, 4);"
+      "            at += part[k];"
+      "        }"
+      "        lev = at;"
+      "        if (dict) {"
+      "            page[at++] = 6;"
+      "            at += encode_runs(page + at, ids, (int)nv, 6);"
+      "        }"
+      "        for (unsigned i = 0; !dict && i < nv; ++i) {"
+      "            uint32_t len = type == PQ_BYTES ? (uint32_t)(offs[ids[i] + 1] - offs[ids[i]]) : w;"
+      "            if (type == PQ_BYTES) {"
+      "                memcpy(page + at, &len, 4);"
+      "                at += 4;"
+      "            }"
+      "            memcpy(page + at, type == PQ_BYTES ? text + offs[ids[i]] : num + ids[i] * w, len);"
+      "            at += len;"
+      "        }"
+      "        CK(at <= sizeof(page));"
+      "        PqColumn col = {.type = type, .list = list, .def = sh[1], .empty = sh[2]};"
+      "        PqPageWork p = {.n = n, .enc = dict ? 8 : 0, .rep = v2 ? (int64_t)part[0] : 3, .def = v2 ? (int64_t)part[1] : 3,"
+      "                        .rows = rows, .nulls = n - nv, .flags = v2 ? 4 : 0};"
+      "        PqPosition pos = {0};"
+      "        uint64_t end = stop, count = 0;"
+      "        PqStatus got = pq_data_page(reader, &col, &p, (PqSpan){page, v2 ? lev : at}, (PqSpan){page + lev, at - lev}, &d,"
+      "                                    &pos, rows, begin, need, &end, &count);"
+      "        CK(got == want);"
+      "        ++seen[want == PQ_OK ? 0 : want == PQ_NULL ? 1 : 2];"
+      "        if (want == PQ_OK) {"
+      "            CK(pos.rows == rows && end == last && count == total && d.window.data.n == dn);"
+      "            CK(d.window.list.n == 8 * ln && d.window.str.n == 8 * sn);"
+      "            CK(!dn || !memcmp(d.window.data.p, data, dn));"
+      "            CK((!ln || !memcmp(d.window.list.p, lists, 8 * ln)) && (!sn || !memcmp(d.window.str.p, str, 8 * sn)));"
+      "        }"
+      "        pq_cache_free(reader, &d.window);"
+      "    }"
+      "    CK(seen[0] > 3000 && seen[1] > 100 && seen[2] > 100 && !reader->used);"
+      "    return 0;"
+      "}"
+      "static int pq_reference(void) {"
+      "    PqReader *reader = calloc(1, sizeof(*reader));"
+      "    CK(reader);"
+      "    PqCache cache = {0};"
+      "    reader->used = PQ_MEMORY;"
+      "    const uint8_t malformed[] = {1, 0, 0, 0, 'x', 2, 0, 0, 0, 'y'};"
+      "    CK(pq_dictionary(reader, PQ_BYTES, (PqSpan){malformed, sizeof(malformed)}, 2, &cache) == PQ_INVALID);"
+      "    CK(!cache.data.cap && !cache.str.cap);"
+      "    reader->used = 0;"
+      "    for (int i = 0; i < 96; ++i) {"
+      "        int extra = i * 3, cap = 64, need = 32 + extra;"
+      "        Io8 g = {{32, cap, extra, 1024, 128}};"
+      "        if (need > cap)"
+      "            cap = need > 128 ? need : 128;"
+      "        CK(c8a_pq_grow_plan(BYTES(g)) == (need > 64) && g.v[5] == cap && g.v[6] == 64 + cap);"
+      "        CK(c8a_pq_append_ceiling(64, i, 16, 64, 64) == (i <= 48 ? 48 - i : (int)PQ_MEMORY));"
+      "        uint8_t tail[] = {i, 0, 0, 0, 'P', 'A', 'R', '1'};"
+      "        int valid = i > 0 && i <= 52;"
+      "        CK(c8a_pq_footer_check(64, (const uint8_t *)\"PAR1\", 4, BYTES(tail), BYTES(g)) == !valid);"
+      "        if (valid)"
+      "            CK(g.v[0] == 56 - i && g.v[1] == i);"
+      "        uint8_t atail[] = {i, 0, 0, 0, 'A', 'R', 'R', 'O', 'W', '1'};"
+      "        valid = i > 0 && i <= 46;"
+      "        CK(c8a_pq_arrow_footer_check(64, (const uint8_t *)\"ARROW1\", 6, BYTES(atail), 1, BYTES(g)) == !valid);"
+      "        if (valid)"
+      "            CK(g.v[1] == 54 - i && g.v[2] == i);"
+      "        Io8 prefix = {{i, 100, 1, UINT32_MAX, 16}};"
+      "        CK(c8a_pq_arrow_msg_prefix(BYTES(prefix)) == (i + 8 + 16 > 100));"
+      "        if (i <= 76)"
+      "            CK(prefix.v[5] == i + 8 && prefix.v[6] == 16);"
+      "        uint64_t blk[] = {i, 12, 8};"
+      "        CK(c8a_pq_arrow_block_check(BYTES(blk), 8, 64, BYTES(g)) == (i < 8 || i > 64));"
+      "        if (i >= 8 && i <= 64)"
+      "            CK(g.v[0] == i && g.v[1] == 12 && g.v[2] == 8);"
+      "        Io8 plan = {{80, 16, i % 2 ? PQ_PAGE + 1 : 0, i, -1}};"
+      "        int status = i > 64 ? PQ_INVALID : (i % 2 ? PQ_PAGE_LIMIT : PQ_OK);"
+      "        CK(c8a_pq_load_page_plan(2, BYTES(plan)) == status);"
+      "        Io16 win = {{4, i, 0, 4, 80, 45, 64, 15, 102, 70}};"
+      "        int best = 0;"
+      "        for (int j = 1; j < 4; ++j) {"
+      "            int k = 2 * j + 2;"
+      "            if (win.v[k + 1] <= i && win.v[k] > win.v[best ? best * 2 + 2 : 3])"
+      "                best = j;"
+      "        }"
+      "        CK(!c8a_pq_win_begin(BYTES(win)) && win.v[10] == best);"
+      "        Io16 page = {{4, 3, i, 0, 64, 2, 3, 64, 0, 4, 68, 4, 4, 4, -1, 40LL << 24}};"
+      "        CK(c8a_pq_win_page_check(BYTES(page)) == (i > 40));"
+      "        if (i <= 40)"
+      "            CK(page.v[1] == 2 + 3 && page.v[3] == 64 - 2 - 3 && page.v[4] == page.v[3]);"
+      "        Io16 finish = {{1, 3, 3, 4, 4, 0, 1, i * 8, 4, 7, 3}};"
+      "        CK(c8a_pq_win_finish(BYTES(finish)) == (i != 7 - 3));"
+      "        uint8_t data[128], payload[132], out[128];"
+      "        uint64_t offsets[2];"
+      "        memset(data, 65 + i, i);"
+      "        memcpy(payload, &i, 4);"
+      "        memcpy(payload + 4, data, i);"
+      "        CK(!c8a_pq_decode_bytes_dict(payload, i + 4, 1, BYTES(out), BYTES(offsets)));"
+      "        CK(!memcmp(data, out, i) && offsets[0] == 0 && offsets[1] == (uint64_t)i);"
+      "        Io16 emit = {{PQ_I32, PP_RAW, i, 8, 256, 0, 0, 8, 0, 64}};"
+      "        CK(c8a_pq_emit_plan(NULL, 0, BYTES(emit)) == (i + 8 > 64));"
+      "        if (i <= 56)"
+      "            CK(emit.v[12] == 8 && emit.v[13] == DT_I32);"
+      "        Io8 hash = {{8, 0, 1, 0, 77, 997}};"
+      "        uint64_t val = 0;"
+      "        offsets[1] = 4;"
+      "        CK(!c8a_pq_emit_bytes_hash(BYTES(i), BYTES(offsets), BYTES(hash), BYTES(val)) &&"
+      "           val == ref_murmur(i, 77) % 997);"
+      "        hash.v[2] = (i & 1) ? -1 : INT64_C(1) << 61;"
+      "        CK(c8a_pq_emit_bytes_hash(BYTES(i), BYTES(offsets), BYTES(hash), BYTES(val)) == PQ_INVALID);"
+      "        uint32_t projection[] = {0, PP_DENSE, 1, PP_IDS, 1, PP_IDS}, meta[128] = {0};"
+      "        meta[2] = PQ_BYTES;"
+      "        Io8 batch = {{65500 + i, 64, 0, 70000, 0, 3}};"
+      "        int room = 65536 - (int)(batch.v[0] % 65536);"
+      "        CK(!c8a_pq_batch_plan(BYTES(projection), BYTES(meta), BYTES(batch)));"
+      "        CK(batch.v[2] == (room < 64 ? room : 64) && batch.v[3] == 1 && batch.v[4] == 1);"
+      "        char expected[64];"
+      "        int len = snprintf(expected, sizeof(expected), \"%d 1 %02x i32 0\", i, i);"
+      "        PqColDesc col = {.name_len = 1, .type_id = PQ_I32};"
+      "        CK(c8a_pq_format_schema(i, 1, BYTES(i), BYTES(col), BYTES(out)) == len &&"
+      "           !strcmp((char *)out, expected));"
+      "        CK(c8a_pq_format_schema(1234, 1, BYTES(i), BYTES(col), out, 5) == -1);"
+      "        int code = 1 + i % 16, arrow = i & 1, opening = i & 2;"
+      "        int category = code >= 5 ? 3 : code >= 3 ? 2 : code - 1;"
+      "        int message = code == 1            ? (opening ? 16 : 17)"
+      "                      : code == 2          ? 2"
+      "                      : code <= 4          ? code - 3"
+      "                      : code == 7 && arrow ? 5"
+      "                      : code < 7           ? code - 2"
+      "                                           : code - 1;"
+      "        CK(c8a_pq_error_classify(code, arrow, opening) == (message * 256 + category));"
+      "    }"
+      "    /* Generate packed runs at every width, including non-byte-aligned tail keys. */"
+      "    uint64_t dict[256];"
+      "    for (int j = 0; j < 256; ++j)"
+      "        dict[j] = 17 + 3 * j;"
+      "    for (int width = 0; width <= 32; ++width) {"
+      "        uint8_t packed[2 + 32 * 4] = {width, 9};"
+      "        uint32_t keys[32];"
+      "        for (int j = 0; j < 32; ++j) {"
+      "            keys[j] = (j * 43u) & 255u & ((UINT64_C(1) << width) - 1);"
+      "            for (int k = 0; k < width; ++k) {"
+      "                int bit = j * width + k;"
+      "                packed[2 + bit / 8] |= ((keys[j] >> k) & 1u) << (bit % 8);"
+      "            }"
+      "        }"
+      "        PqSpan src = {packed, 2 + 4 * width};"
+      "        PqColumn col = {.type = PQ_I64};"
+      "        PqPageWork p = {.n = 31, .enc = 8, .flags = 4, .rows = 31};"
+      "        PqDecode d = {.has_dict = true};"
+      "        d.dict.data.p = (uint8_t *)dict;"
+      "        d.dict.data.n = sizeof(dict);"
+      "        PqPosition pos = {0};"
+      "        uint64_t end = 28, count = 0;"
+      "        CK(pq_data_page(reader, &col, &p, (PqSpan){0}, src, &d, &pos, 31, 3, 28, &end, &count) == PQ_OK);"
+      "        CK(count == end - 3 && d.window.data.n == 8 * count);"
+      "        for (unsigned j = 0; j < count; ++j)"
+      "            CK(pq_word(d.window.data.p + 8 * j, 8) == dict[keys[j + 3]]);"
+      "        pq_cache_free(reader, &d.window);"
+      "    }"
+      "    CK(!pq_run_model(reader));"
+      "    uint8_t ids[] = {1, 2, 0}, buf[16] = {0};"
+      "    uint64_t starts[] = {2, 1};"
+      "    for (int k = 0; k < 7; ++k) {"
+      "        PqDpIO state = {.col_type = k == 0 ? PQ_I64 : PQ_BYTES,"
+      "                        .p_n = 1,"
+      "                        .p_enc = 8,"
+      "                        .has_dict = 1,"
+      "                        .dict_count = 1,"
+      "                        .limit = 1,"
+      "                        .end = 1,"
+      "                        .need = 1};"
+      "        if (k == 3)"
+      "            starts[1] = 17;"
+      "        if (k >= 4)"
+      "            starts[1] = 3;"
+      "        state.data_n = k == 4 ? 17 : 0;"
+      "        state.str_n = k == 5 ? 17 : 0;"
+      "        state.list_n = k == 6 ? 17 : 0;"
+      "        CK(c8a_pq_data_page_step(BYTES(ids), NULL, 0, buf, k == 0 ? 7 : 16, (uint8_t *)starts, k == 1 ? 8 : 16,"
+      "                                 BYTES(buf), BYTES(buf), BYTES(buf), BYTES(state)) == PQ_INVALID);"
+      "    }"
+      "    free(reader);"
+      "    return 0;"
+      "}") "\n"))
+
+;; Independent cache, launch, selection, sweep-order and retiming references.
+(def- oracle-gpu () -> str
+  (string-join
+    (list
+      ""
+      "static int reference_sweep(void) {"
+      "    const int splits[] = {1, 2, 3, 4, 5, 6, 8, 9};"
+      "    for (int flags = 0; flags < 4; ++flags) {"
+      "        VitSwSt cursor = {1, 0, 0, 0, 1, 2, 2, 1, 1, 3, flags};"
+      "        Io8 result = {0};"
+      "        for (int ti = 1; ti >= 0; --ti)"
+      "            for (int g = 0; g < 2; ++g)"
+      "                for (int si = 0; si < 8; ++si)"
+      "                    for (int sw = 0; sw <= 1; ++sw)"
+      "                        for (int red = 1; red <= 2; ++red) {"
+      "                            if (si == 0 ? ((flags & 1) || red != 1) : ((flags & 2) && red != 2))"
+      "                                continue;"
+      "                            CK(c8a_vit_sweep_next(BYTES(cursor), BYTES(result)) == 1);"
+      "                            CK(result.v[0] == ti && result.v[1] == g && result.v[2] == splits[si] &&"
+      "                               result.v[3] == sw && result.v[4] == (si ? red : 0));"
+      "                        }"
+      "        CK(!c8a_vit_sweep_next(BYTES(cursor), BYTES(result)));"
+      "    }"
+      "    uint8_t alg[6][64] = {0}, best[64] = {0};"
+      "    uint64_t ws[6] = {0};"
+      "    float ms[6] = {0}, sorted[32];"
+      "    Io8 k = {{0, f2u(INFINITY)}};"
+      "    for (int i = 0; i < 32; ++i) {"
+      "        float time = (float)((i * 17 + 13) % 37 + 1);"
+      "        int j = i;"
+      "        while (j && sorted[j - 1] > time) {"
+      "            sorted[j] = sorted[j - 1];"
+      "            --j;"
+      "        }"
+      "        sorted[j] = time;"
+      "        uint8_t candidate[64] = {(uint8_t)time};"
+      "        k.v[2] = (int64_t)time * 5;"
+      "        k.v[3] = f2u(time);"
+      "        CK(c8a_vit_sweep_keep_insert(BYTES(alg), BYTES(ws), BYTES(ms), BYTES(candidate), BYTES(k)) == (j < 6));"
+      "        CK(k.v[1] == f2u(sorted[0]) && k.v[0] == (i < 6 ? i + 1 : 6));"
+      "    }"
+      "    CK(!c8a_vit_sweep_keep_sort(BYTES(alg), BYTES(ws), BYTES(ms), 6));"
+      "    VitRtSt rs = {.best_bits = f2u(INFINITY), .best_rt_bits = f2u(INFINITY), .nkeep = 6};"
+      "    int ref = -1;"
+      "    float fastest = INFINITY;"
+      "    for (int i = 0; i < 6; ++i) {"
+      "        CK(ms[i] == sorted[i] && alg[i][0] == ms[i] && ws[i] == ms[i] * 5);"
+      "        float time = (float)((i * 7 + 3) % 11);"
+      "        rs.q = i;"
+      "        rs.ms_bits = f2u(time);"
+      "        if (time < fastest) {"
+      "            fastest = time;"
+      "            ref = i;"
+      "        }"
+      "        CK(!c8a_vit_retime_step(0, BYTES(rs), BYTES(alg), BYTES(ws), BYTES(ms), BYTES(best)));"
+      "        CK(rs.best_rt_bits == f2u(fastest) && rs.best_rt_ws == ws[ref]);"
+      "    }"
+      "    CK(!c8a_vit_retime_step(1, BYTES(rs), BYTES(alg), BYTES(ws), BYTES(ms), BYTES(best)));"
+      "    CK(!memcmp(best, alg[ref], 64) && rs.e_algo_ws == ws[ref]);"
+      "    return 0;"
+      "}"
+      "static int differential(void) {"
+      "    CK(!pq_reference() && !reference_sweep());"
+      "    VdPlanKey plans[96] = {0};"
+      "    const char *ep[] = {\"none\", \"bias\", \"gelu_bias\", \"other\"};"
+      "    for (int i = 0; i < 96; ++i) {"
+      "        plans[i].used = (i * 31) % 97 + 1;"
+      "        plans[i].m = i + 10;"
+      "        plans[i].k = i;"
+      "        VdPlanKey query = plans[i];"
+      "        if (i % 3 == 0)"
+      "            ++query.k;"
+      "        int victim = 0, match = -1;"
+      "        for (int j = 0; j < 96; ++j) {"
+      "            if (plans[j].used < plans[victim].used)"
+      "                victim = j;"
+      "            if (plans[j].used && !memcmp(&plans[j].m, &query.m, sizeof(query) - 8))"
+      "                match = j;"
+      "        }"
+      "        CK(c8a_vd_plan_lookup(BYTES(plans), BYTES(query)) == match &&"
+      "           c8a_vd_plan_victim(BYTES(plans)) == victim);"
+      "        const char *s = ep[i % 4];"
+      "        int id = !strcmp(s, \"none\") ? 0 : !strcmp(s, \"bias\") ? 1 : !strcmp(s, \"gelu_bias\") ? 2 : -1;"
+      "        CK(c8a_vd_epilogue_id((const uint8_t *)s, strlen(s)) == id &&"
+      "           c8a_flx_epilogue_id((const uint8_t *)s, strlen(s)) == id);"
+      "        char token[48];"
+      "        int nt = snprintf(token, sizeof(token), \"%d+%d\", i + 1, 2 * i);"
+      "        PtrTok ptr = {0};"
+      "        CK(!c8a_flx_parse_ptr((uint8_t *)token, nt, BYTES(ptr)) && ptr.handle == strtoull(token, NULL, 10) &&"
+      "           ptr.off == strtoull(strchr(token, '+') + 1, NULL, 10));"
+      "        VdSlot v = {0};"
+      "        CK(!c8a_vd_slot_pack(BYTES(ptr), 1, 1, i + 1, 256 + i, i, 8, BYTES(v)));"
+      "        CK(v.slot_id == ptr.handle && v.off == ptr.off && v.dev_ptr == 256u + i && v.numel == (unsigned)i &&"
+      "           v.has_plus);"
+      "        int cap = 16;"
+      "        while (cap < i * 4 + 1)"
+      "            cap *= 2;"
+      "        CK(c8a_vd_gif_grow_cap(i, 3 * i, 16) == (cap == 16 ? 0 : cap));"
+      "        VdBlit blit = {0};"
+      "        int cnt = i % 16 + 1, frame = i % cnt;"
+      "        uint64_t dim = 97 | (1ULL << 16) | (4096ULL << 32) | (1ULL << 48);"
+      "        uint64_t layout = 65672 | (4096ULL << 24) | (1ULL << 40) | ((uint64_t)(i % 2) << 56);"
+      "        CK(!c8a_vd_filmstrip_blit_cfg(frame, cnt, dim, layout, BYTES(blit)));"
+      "        CK(blit.sw == 65672 && blit.x0 == 8 + frame * 4104 && blit.y0 == (i % 2 ? 17 : 8));"
+      "        CK(blit.f == (cnt == 1 ? 0 : (int)floor(96.0 * frame / (cnt - 1) + 0.5)));"
+      "        CK(c8a_vd_filmstrip_blit_cfg(cnt, cnt, dim, layout, BYTES(blit)) == -1);"
+      "        CK(c8a_vd_filmstrip_blit_cfg(-1, cnt, dim, layout, BYTES(blit)) == -1);"
+      "        CK(c8a_vd_filmstrip_blit_cfg(0, 0, dim, layout, BYTES(blit)) == -1);"
+      "        CK(c8a_vd_filmstrip_blit_cfg(0, cnt, 0, layout, BYTES(blit)) == -1);"
+      "        Io8 desc = {{1, 8, i, 1000 + i, i, 50, i + 1}};"
+      "        VitfSlot slot = {0};"
+      "        CK(!c8a_vitf_pack_slot(BYTES(desc), BYTES(slot)) && slot.blen == (uint64_t)(i > 50 ? i : 50) &&"
+      "           slot.ptr == 1000u + i);"
+      "        int epi = (int[]){36, 164, 208, 1}[i % 4], dt = i % 3 ? DT_F32 : DT_BF16, present = i % 5 != 0;"
+      "        CK(c8a_vit_fp32_epi_bad(present, dt, epi) == (present && dt == DT_F32 && epi != 1));"
+      "        CK(c8a_flx_check_ptr(present, i % 2, dt, DT_F32, 128, i, 60) =="
+      "           (present ? dt == DT_F32 && i + 60 <= 128 : i % 2));"
+      "        int force = i % 2, sk = i % 4, bad = i % 7 == 0;"
+      "        CK(c8a_vit_gemm_cand_ok(i % 3, i, 80, bad, force, sk) =="
+      "           (i % 3 == 0 && i <= 80 && !bad && (!force || sk >= 2)));"
+      "        Io8 budget = {{1, i * 50000, 17}};"
+      "        int64_t b = i == 0 ? 1000 : (i > 72 ? 3600000 : i * 50000);"
+      "        CK(!c8a_vit_sweep_budget(BYTES(budget)) && budget.v[4] == 17 + b * 1000000 &&"
+      "           budget.v[5] == budget.v[4] - 150000000);"
+      "        uint32_t states[7];"
+      "        uint64_t sizes[7];"
+      "        float scores[7];"
+      "        int best = -1;"
+      "        for (int j = 0; j < 7; ++j) {"
+      "            states[j] = (i + j) % 3;"
+      "            sizes[j] = j * 10;"
+      "            scores[j] = (float)((i + 7 * j) % 11);"
+      "            if (!states[j] && sizes[j] <= 50 && (best < 0 || ((i & 1) && scores[j] < scores[best])))"
+      "                best = j;"
+      "        }"
+      "        CK(c8a_flx_select_best_cand(BYTES(states), BYTES(sizes), BYTES(scores), 7, i & 1, 50) == best);"
+      "    }"
+      "    return 0;"
+      "}") "\n"))
+
+;; Entry point for the trapping host.
+(def- oracle-main () -> str
+  (string-join
+    (list
+      "int main(int argc, char **argv) {"
+      "    if (argc != 4 || test_pq() || test_vd_vitf() || test_vit_flx() || read_list(argv[1]) ||"
+      "        read_list(argv[2]) || differential() || callers(argv[3]))"
+      "        return 1;"
+      "    puts(\"C8A_DIFF_ORACLE_OK\");"
+      "    return 0;"
+      "}") "\n"))
+
+;; Run the real daemon translation unit with temporary w2+w4 objects and trapping UBSan.
+(def- run-diff-oracle! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((br (sh/exec-cmd (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--batch-w2" "w2+w4" "--repo-root" "." "--out-dir" tmp "--visibility" "hidden"
+                                "--alien" (find-tool "alien") "--verifier" (find-tool "alien-ir-verify")) ""))
+         (_b (chk! (cat "emit temporary w2+w4: " (at br 2)) (fx= (at br 0) 0)))
+         ;; Keep the W1C CPU leaves in tmp as well: the default cache would create ext/ml/build in a clean checkout.
+         (cpu (rb/cpu-leaf-link-flags-at "." (sh/path-join tmp "cpu_leaves")))
+         (_c (chk! (cat "build temporary CPU leaves: " (str (cdr cpu))) (eq (car cpu) 'ok)))
+         (flags (append (s/split-lines (s/trim (at br 1))) (cdr cpu)))
+         (v1 (sh/path-join tmp "list_v1.parquet")) (v2 (sh/path-join tmp "list_v2.parquet"))
+         (png (sh/path-join tmp "wide.png"))
+         (_v1 (write-file v1 (list-file nil))) (_v2 (write-file v2 (list-file t)))
+         (src (sh/path-join tmp "c8a_oracle.c")) (exe (sh/path-join tmp "c8a_oracle"))
+         (_w (write-file src (string-join (list (oracle-smoke) (oracle-callers) (oracle-pq) (oracle-gpu) (oracle-main)) "\n")))
+         (cr (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Wno-unused-parameter"
+                                        "-I." "-Iext/ml" "-ffp-contract=off" "-fno-fast-math"
+                                        "-fsanitize=undefined" "-fno-sanitize-recover=all" "-fsanitize-trap=undefined" src)
+                                  flags (list "-o" exe "-pthread" "-ldl" "-lm")) "")))
+    (chk! (cat "C8A trapping-UBSan oracle compile failed: " (at cr 2)) (fx= (at cr 0) 0))
+    (let ((rr (sh/exec-cmd (list exe v1 v2 png) "")))
+      (chk! (cat "C8A trapping-UBSan oracle failed: " (str (at rr 0)) (at rr 1) (at rr 2))
+            (and (fx= (at rr 0) 0) (s/contains (at rr 1) "C8A_DIFF_ORACLE_OK")))
+      (print "[PASS] Gate 4: trapping UBSan, deliberate overflow trap, 39 leaves, 5 real headers, V1/V2 LIST + INDEX_PAGE, wide filmstrip, mock cuBLASLt")
+      t)))
+
+;; Optional external suites are separate from the mandatory host regressions.
+(def- optional-deps! () -> bool (!io !fs-ro !exec)
+  (let ((python (sh/getenv-or "ALIEN_PARQUET_PYTHON" (or (sh/which "python3") ""))))
+    (if (and (sh/exec-p python) (fx= (at (sh/exec-cmd (list python "-c" "import pyarrow, numpy") "") 0) 0))
+      (print "[INFO] PyArrow available for m12_parquet_stream_test")
+      (print "[SKIP] optional PyArrow fixtures unavailable; pure-byte LIST cases ran")))
+  (if (and (sh/which "nvidia-smi") (fx= (at (sh/exec-cmd (list "nvidia-smi" "-L") "") 0) 0))
+    (print "[INFO] CUDA device detected; host tests use deterministic driver doubles")
+    (print "[SKIP] CUDA hardware unavailable; cuBLASLt caller tests used driver doubles"))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 5: End-to-end live runtime caller test (Parquet V2 + Arrow File)
+;; ---------------------------------------------------------------------------
+
+;; Hex-encodes a file path for PARQUET_OPEN / ARROW_OPEN.
+(def- str-to-hex ((p str)) -> str
+  (s/bytes-to-hex p))
+
+;; Extracts whitespace-delimited token idx from an (ok . line) RPC reply.
+(def- reply-tok ((r any) (idx i64)) -> i64
+  (if (and (pairp r) (eq (car r) 'ok))
+    (let ((ts (s/split-ws (s/trim (str (cdr r))))))
+      (if (fx< idx (length ts)) (int (nth idx ts)) -1))
+    -1))
+
+;; Check the row count, values count and nonzero value/offset handles for a LIST batch.
+(def- list-reply-ok ((r any)) -> bool
+  (and (eq (car r) 'ok) (s/starts-with (str (cdr r)) "OK ") (fx= (reply-tok r 2) 3)
+       (> (reply-tok r 5) 0) (fx= (reply-tok r 6) 3) (> (reply-tok r 7) 0)))
+
+;; Exercise both pure-byte fixtures through the daemon in addition to the direct C oracle.
+(def- run-live-e2e! ((tmp str)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((fp1 (sh/path-join tmp "flat_dict_snappy_v2.parquet"))
+         (fp2 (sh/path-join tmp "groups_crc_v2.parquet"))
+         (fa1 (sh/path-join tmp "floats.arrow"))
+         (_c1 (sh/exec-cmd (list "cp" "tests/data/parquet/flat_dict_snappy_v2.parquet" fp1) ""))
+         (_c2 (sh/exec-cmd (list "cp" "tests/data/parquet/groups_crc_v2.parquet" fp2) ""))
+         (_c3 (sh/exec-cmd (list "cp" "tests/data/arrow/floats.arrow" fa1) ""))
+         (sr (rt/rt-start "ext/ml/build/alien-ml-rt" "cpu"))
+         (s (if (and (pairp sr) (eq (car sr) 'ok)) (cdr sr) nil)))
+    (chk! (cat "failed to start ext/ml/build/alien-ml-rt: " (str sr)) (not (null s)))
+    (let* ((r1 (rt/rt-raw-rpc s (cat "V1 1 PARQUET_OPEN " (str-to-hex fp1))))
+           (id1 (reply-tok r1 2))
+           (rs1 (rt/rt-raw-rpc s (cat "V1 2 PARQUET_SCHEMA " (str id1))))
+           (rb1 (rt/rt-raw-rpc s (cat "V1 3 PARQUET_READ_BATCH " (str id1) " 0 1 4,ids")))
+           (_c1r (rt/rt-raw-rpc s (cat "V1 4 PARQUET_CLOSE " (str id1))))
+           (r2 (rt/rt-raw-rpc s (cat "V1 5 PARQUET_OPEN " (str-to-hex fp2))))
+           (id2 (reply-tok r2 2))
+           (rb2 (rt/rt-raw-rpc s (cat "V1 6 PARQUET_READ_BATCH " (str id2) " 0 4 2,murmur32,7,1000")))
+           (_c2r (rt/rt-raw-rpc s (cat "V1 7 PARQUET_CLOSE " (str id2))))
+           (r3 (rt/rt-raw-rpc s (cat "V1 8 ARROW_OPEN " (str-to-hex fa1))))
+           (id3 (reply-tok r3 2))
+           (rb3 (rt/rt-raw-rpc s (cat "V1 9 ARROW_READ_BATCH " (str id3) " 0 4 1,raw 2,raw")))
+           (_c3r (rt/rt-raw-rpc s (cat "V1 10 ARROW_CLOSE " (str id3))))
+           (lv1 (rt/rt-raw-rpc s (cat "V1 11 PARQUET_OPEN " (str-to-hex (sh/path-join tmp "list_v1.parquet")))))
+           (h1 (str (reply-tok lv1 2)))
+           (b1 (rt/rt-raw-rpc s (cat "V1 12 PARQUET_READ_BATCH " h1 " 0 3 0,ids")))
+           (_lc1 (rt/rt-raw-rpc s (cat "V1 13 PARQUET_CLOSE " h1)))
+           (lv2 (rt/rt-raw-rpc s (cat "V1 14 PARQUET_OPEN " (str-to-hex (sh/path-join tmp "list_v2.parquet")))))
+           (h2 (str (reply-tok lv2 2)))
+           (b2 (rt/rt-raw-rpc s (cat "V1 15 PARQUET_READ_BATCH " h2 " 0 3 0,ids")))
+           (_lc2 (rt/rt-raw-rpc s (cat "V1 16 PARQUET_CLOSE " h2)))
+           (_st (rt/rt-stop s)))
+      (chk! (cat "Parquet LIST V1/V2 live batches: " (str b1) " / " (str b2))
+            (and (list-reply-ok b1) (list-reply-ok b2)))
+      (chk! (cat "Parquet schema reply failed: " (str rs1))
+            (and (eq (car rs1) 'ok) (s/starts-with (s/trim (str (cdr rs1))) "OK 2 48 26 ")))
+      (chk! (cat "Parquet V2 Dict PQ_NULL E2E failed: " (str rb1))
+            (and (eq (car rb1) 'ok) (s/contains (str (cdr rb1)) "null value")))
+      (chk! (cat "Parquet V2 CRC32 multi-group E2E failed: " (str rb2))
+            (and (eq (car rb2) 'ok) (s/starts-with (s/trim (str (cdr rb2))) "OK ")))
+      (chk! (cat "Arrow File E2E failed: " (str rb3))
+            (and (eq (car rb3) 'ok) (s/starts-with (s/trim (str (cdr rb3))) "OK ")))
+      (print "[PASS] Gate 5: Live alien-ml-rt CPU E2E (V1/V2 LIST + V2 Dict/CRC32/schema/PQ_NULL + Arrow File)")
+      t)))
+
+;; Main entrypoint: runs all 5 Wave C8A certification gates and prints M18_C8A_PARQUET_VISION_DIT_FS_OK.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((ar (find-tool "alien-run"))
+         (tmp (sh/mktemp-dir "m18_c8a_fs_")))
+    (chk! "mktemp-dir failed" (stringp tmp))
+    (let ((tr (xa-try
+                (lambda () -> bool
+                  (let* ((cc (resolve-ubsan-cc! (str tmp)))
+                         (_o-pq (audit-module-3targets! ar (str tmp) "pq"
+                                                       "ext/ml/kernels/rt_c8a_parquet_leaves.aln"
+                                                       "ext/ml/kernels/rt_w3_common_leaves.aln" (pq-syms)))
+                         (_o-vd (audit-module-3targets! ar (str tmp) "vd"
+                                                       "ext/ml/kernels/rt_c8a_video_dit_leaves.aln"
+                                                       "ext/ml/kernels/rt_w3_common_leaves.aln" (vd-syms)))
+                         (_o-vf (audit-module-3targets! ar (str tmp) "vitf"
+                                                       "ext/ml/kernels/rt_c8a_vision_vit_leaves.aln"
+                                                       "" (vitf-syms)))
+                         (_o-fl (audit-module-3targets! ar (str tmp) "vflx"
+                                                       "ext/ml/kernels/rt_c8a_vit_flux_leaves.aln"
+                                                       "" (vf-syms))))
+                    (print "[PASS] Gate 1: 3-target cross-compile & Pure-Alien lib/elf+lib/macho audit (39/39 hidden, 0 UND, 0 relocs)")
+                    (run-synthetic-audit-controls!)
+                    (audit-runtime-artifacts!)
+                    (audit-fail-closed-headers! cc (str tmp))
+                    (run-diff-oracle! cc (str tmp))
+                    (optional-deps!)
+                    (if (sh/exec-p "ext/ml/build/alien-ml-rt")
+                      (run-live-e2e! (str tmp))
+                      (print "[SKIP] Gate 5: prebuilt daemon absent; Gate 4 exercised real callers"))
+                    t)))))
+      (sh/rm-rf (str tmp))
+      (if (eq (at tr 0) 'ok)
+        (progn (print "M18_C8A_PARQUET_VISION_DIT_FS_OK") 0)
+        (error (str (at tr 1)))))))

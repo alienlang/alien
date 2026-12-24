@@ -1,0 +1,567 @@
+;;; ext/ml/kernels/rt_c8a_vit_flux_leaves.aln -- Wave C8A freestanding zero-UND hidden Typed Alien-S
+;;; leaves for ext/ml/rt_cuda_vit_fused.h and ext/ml/rt_cuda_flux.h:
+;;;   - ViT-Fused: 13-verb VIT_* classifier + arity + arg bounds, cuBLASLt sweep budget/deadline,
+;;;     5-axis sweep cursor iterator, IEEE-754 f32 top-6 keep insert & sort, finalist retiming
+;;;     state machine (incumbent invalidation + non-retimed fallback), candidate filter & FP32 epilogue guard.
+;;;   - FLUX: 24-verb FX_* classifier + arity + arg grammar table, epilogue parser, "<handle>[+<off>]"
+;;;     pointer token parser, slot/pointer bounds check, and cuBLASLt candidate selection.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat C-ABI struct layouts pinned with _Static_assert in rt_cuda_vit_fused.h and rt_cuda_flux.h.
+(def xa-c8a-vf-layout-src ()
+  '(
+    ;; Generic 64-byte flat I/O block (8 x i64).
+    (struct-layout C8aVfIo8
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64))
+
+    ;; Extended 128-byte flat I/O block (16 x i64).
+    (struct-layout C8aVfIo16
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64)
+      (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64) (v15 i64))
+
+    ;; ViT 5-axis sweep cursor state (88 bytes = 11 x i64).
+    (struct-layout C8aVitSweepSt
+      (ti i64) (g i64) (si i64) (sw i64) (red i64)
+      (ntile i64) (nst i64) (swz_max i64)
+      (splitk i64) (red_mask i64) (flags i64))
+
+    ;; ViT finalist retiming state (128 bytes: 8 scalars + 64-byte best_rt_algo).
+    ;; flags: bit0=any_retimed, bit1=incumbent_valid.
+    (struct-layout C8aVitRetimeSt
+      (best_bits u32) (best_rt_bits u32)
+      (e_algo_ws u64) (best_rt_ws u64)
+      (failed_mask u64) (flags u64) (nkeep i64) (q i64) (ms_bits u32) (pad0 u32)
+      (r0 u64) (r1 u64) (r2 u64) (r3 u64) (r4 u64) (r5 u64) (r6 u64) (r7 u64))
+
+    ;; FLUX pointer token parse output (24 bytes).
+    (struct-layout C8aFlxPtrTok
+      (handle u64) (off u64) (has_plus i64))))
+
+;; Shared ASCII matching, IEEE-754 binary32 bit-order helpers, and ViT-Fused leaves.
+(def xa-c8a-vit-src ()
+  '(
+    ;; Compares slice s[off..off+n) against packed little-endian 8-byte ASCII word w (n <= 8).
+    (def- c8a_vf_eqw ((s (slice u8)) (off i64) (w i64) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (if (!= (at s (+ off i)) (bit-and (shr w (shl i 3)) 255)) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Compares slice s[pfx..len) against up to 3 packed 8-byte words (slen <= 24).
+    (def- c8a_vf_suf3 ((s (slice u8)) (pfx i64) (slen i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
+      (if (!= (len s) (+ pfx slen)) (return 0))
+      (let ((n0 i64 (if (<= slen 8) slen 8)))
+        (if (= (call-leaf c8a_vf_eqw s pfx w0 n0) 0) (return 0))
+        (if (> slen 8)
+          (let ((n1 i64 (if (<= slen 16) (- slen 8) 8)))
+            (if (= (call-leaf c8a_vf_eqw s (+ pfx 8) w1 n1) 0) (return 0))
+            (if (> slen 16)
+              (return (call-leaf c8a_vf_eqw s (+ pfx 16) w2 (- slen 16))))))
+        (return 1)))
+
+    ;; True (1) iff 32-bit IEEE-754 float bit pattern u is finite (exponent != 0xFF).
+    (def- c8a_f32_finite ((u i64)) -> i64
+      (return (if (!= (bit-and u 2139095040) 2139095040) 1 0)))
+
+    ;; Maps IEEE-754 binary32 bits (finite or +Inf) to monotonic unsigned 32-bit order key (-0.0 == +0.0).
+    (def- c8a_f32_key ((u i64)) -> i64
+      (let ((v i64 (bit-and u 4294967295)))
+        (if (= v 2147483648) (set! v 0))
+        (if (!= (bit-and v 2147483648) 0)
+          (return (bit-xor v 4294967295))
+          (return (bit-or v 2147483648)))))
+
+    ;; True (1) iff finite f32 bits a < f32 bits b (where b is finite or +Inf; never NaN).
+    (def- c8a_f32_lt ((a i64) (b i64)) -> i64
+      (if (= (call-leaf c8a_f32_finite a) 0) (return 0))
+      (let ((bu i64 (bit-and b 4294967295)))
+        ;; Reject NaN for b (exp == 0xFF and mantissa != 0); allow +Inf (0x7F800000) and -Inf (0xFF800000).
+        (if (and (= (bit-and bu 2139095040) 2139095040) (!= (bit-and bu 8388607) 0)) (return 0))
+        (return (if (u< (call-leaf c8a_f32_key a) (call-leaf c8a_f32_key bu)) 1 0))))
+
+    ;; Compares 64 bytes at a[aoff..aoff+64) and b[boff..boff+64); returns 1 if equal else 0.
+    (def- c8a_eq64 ((a (slice u8)) (aoff i64) (b (slice u8)) (boff i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 64)
+          (if (!= (load-u64 a (+ aoff k)) (load-u64 b (+ boff k))) (return 0))
+          (set! k (+ k 8)))
+        (return 1)))
+
+    ;; Copies 64 bytes from src[soff..soff+64) to dst[doff..doff+64).
+    (def- c8a_cp64 ((dst (slice u8 mut)) (doff i64) (src (slice u8)) (soff i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 64)
+          (put-u64! dst (+ doff k) (load-u64 src (+ soff k)))
+          (set! k (+ k 8)))
+        (return 0)))
+
+    ;; Zeroes 64 bytes at dst[doff..doff+64).
+    (def- c8a_zero64 ((dst (slice u8 mut)) (doff i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 64)
+          (put-u64! dst (+ doff k) 0)
+          (set! k (+ k 8)))
+        (return 0)))
+
+    ;; Classifies VIT_* verb, checks ntoks, and populates descriptor + int bounds in out[0..128).
+    ;; vi: 0=PREPARE, 1=ADAMW, 2=GEMM, 3=PATCHIFY, 4=LN, 5=ATTN_FWD, 6=TRANSPOSE,
+    ;;     7=ATTN_BWD, 8=LN_BWD, 9=COLSUM, 10=EMBED_BWD, 11=BIAS_GELU, 12=DGELU_BGRAD.
+    ;; out (C8aVfIo16): v0=vi, v1=plan_op, v2=nslots, v3=ok_arity, v4=int_off, v5=nints,
+    ;;                  v6=lo0, v7=hi0, v8=lo1, v9=hi1, v10=lo2, v11=hi2, v12=bx, v13=flags.
+    ;; flags: bit0=ln_eps_emb(toks[14]=eps, toks[15]=emb), bit1=ld_ge_n, bit2=simple_launch.
+    ;; Returns 0 (not VIT_), -1 (unknown VIT_), or 1 (recognized VIT_).
+    (def c8a_vit_match_verb ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 128) (return -1))
+      (let ((vn i64 (len verb)))
+        (if (or (< vn 4) (!= (load-u32 verb 0) 1599359318)) (return 0)) ;; "VIT_"
+        (let ((vi i64 -1) (pop i64 0) (ns i64 0) (ok_a i64 0)
+              (ioff i64 0) (ni i64 0) (lo0 i64 1) (hi0 i64 65535)
+              (lo1 i64 1) (hi1 i64 1048576) (lo2 i64 1) (hi2 i64 16777216)
+              (bx i64 256) (fl i64 0)
+              (c4 i64 (if (> vn 4) (at verb 4) 0)))
+          (if (= c4 80) ;; 'P': PREPARE, PATCHIFY
+            (if (!= (call-leaf c8a_vf_suf3 verb 4 7 19512213866107472 0 0) 0)
+              (progn (set! vi 0) (set! ok_a (if (= ntoks 3) 1 0)))
+              (if (!= (call-leaf c8a_vf_suf3 verb 4 8 6432909692461400400 0 0) 0)
+                (progn (set! vi 3) (set! pop 1) (set! ns 2) (set! ok_a (if (= ntoks 6) 1 0))
+                       (set! ioff 5) (set! ni 1) (set! hi0 65536) (set! fl 4)))))
+          (if (= c4 65) ;; 'A': ADAMW, ATTN_FWD, ATTN_BWD
+            (if (!= (call-leaf c8a_vf_suf3 verb 4 5 374958277697 0 0) 0)
+              (progn (set! vi 1) (set! ok_a (if (>= ntoks 10) 1 0)))
+              (if (!= (call-leaf c8a_vf_suf3 verb 4 8 4924482092702913601 0 0) 0)
+                (progn (set! vi 5) (set! pop 3) (set! ns 3) (set! ok_a (if (or (= ntoks 7) (= ntoks 8)) 1 0))
+                       (set! ioff 6) (set! ni 1) (set! hi0 65535))
+                (if (!= (call-leaf c8a_vf_suf3 verb 4 8 4924477694656402497 0 0) 0)
+                  (progn (set! vi 7) (set! pop 5) (set! ns 6) (set! ok_a (if (= ntoks 10) 1 0))
+                         (set! ioff 9) (set! ni 1) (set! hi0 65535))))))
+          (if (= c4 71) ;; 'G': GEMM
+            (if (!= (call-leaf c8a_vf_suf3 verb 4 4 1296909639 0 0) 0)
+              (progn (set! vi 2) (set! pop 9) (set! ns 6) (set! ok_a (if (= ntoks 15) 1 0)))))
+          (if (= c4 76) ;; 'L': LN, LN_BWD
+            (if (!= (call-leaf c8a_vf_suf3 verb 4 2 20044 0 0) 0)
+              (progn (set! vi 4) (set! pop 2) (set! ns 10) (set! ok_a (if (= ntoks 16) 1 0))
+                     (set! ioff 13) (set! ni 1) (set! hi0 1398101) (set! fl 1))
+              (if (!= (call-leaf c8a_vf_suf3 verb 4 6 75141566385740 0 0) 0)
+                (progn (set! vi 8) (set! pop 6) (set! ns 11) (set! ok_a (if (= ntoks 15) 1 0))
+                       (set! ioff 14) (set! ni 1) (set! hi0 1398101)))))
+          (if (= c4 84) ;; 'T': TRANSPOSE
+            (if (!= (call-leaf c8a_vf_suf3 verb 4 9 6003105147033571924 69 0) 0)
+              (progn (set! vi 6) (set! pop 4) (set! ns 2) (set! ok_a (if (= ntoks 7) 1 0))
+                     (set! ioff 5) (set! ni 2) (set! hi0 2097120) (set! hi1 16777216) (set! fl 4))))
+          (if (= c4 67) ;; 'C': COLSUM
+            (if (!= (call-leaf c8a_vf_suf3 verb 4 6 85028865068867 0 0) 0)
+              (progn (set! vi 9) (set! pop 7) (set! ns 3) (set! ok_a (if (= ntoks 9) 1 0))
+                     (set! ioff 5) (set! ni 3) (set! hi0 4194240) (set! lo1 2) (set! hi1 1048576) (set! fl 2))))
+          (if (= c4 69) ;; 'E': EMBED_BWD
+            (if (!= (call-leaf c8a_vf_suf3 verb 4 9 6287692776587021637 68 0) 0)
+              (progn (set! vi 10) (set! pop 8) (set! ns 4) (set! ok_a (if (= ntoks 8) 1 0))
+                     (set! ioff 7) (set! ni 1) (set! hi0 65535) (set! bx 96) (set! fl 4))))
+          (if (= c4 66) ;; 'B': BIAS_GELU
+            (if (!= (call-leaf c8a_vf_suf3 verb 4 9 5495877395019811138 85 0) 0)
+              (progn (set! vi 11) (set! pop 10) (set! ns 3) (set! ok_a (if (= ntoks 8) 1 0))
+                     (set! ioff 6) (set! ni 2) (set! hi0 1073741824) (set! lo1 4) (set! hi1 1048576) (set! fl 4))))
+          (if (= c4 68) ;; 'D': DGELU_BGRAD
+            (if (!= (call-leaf c8a_vf_suf3 verb 4 11 5134771345112254276 4473170 0) 0)
+              (progn (set! vi 12) (set! pop 11) (set! ns 5) (set! ok_a (if (= ntoks 10) 1 0))
+                     (set! ioff 8) (set! ni 2) (set! hi0 4194240) (set! lo1 4) (set! hi1 1048576) (set! bx 128))))
+          (if (< vi 0) (return -1))
+          (field-put! C8aVfIo16 v0 out 0 vi)
+          (field-put! C8aVfIo16 v1 out 0 pop)
+          (field-put! C8aVfIo16 v2 out 0 ns)
+          (field-put! C8aVfIo16 v3 out 0 ok_a)
+          (field-put! C8aVfIo16 v4 out 0 ioff)
+          (field-put! C8aVfIo16 v5 out 0 ni)
+          (field-put! C8aVfIo16 v6 out 0 lo0)
+          (field-put! C8aVfIo16 v7 out 0 hi0)
+          (field-put! C8aVfIo16 v8 out 0 lo1)
+          (field-put! C8aVfIo16 v9 out 0 hi1)
+          (field-put! C8aVfIo16 v10 out 0 lo2)
+          (field-put! C8aVfIo16 v11 out 0 hi2)
+          (field-put! C8aVfIo16 v12 out 0 bx)
+          (field-put! C8aVfIo16 v13 out 0 fl)
+          (return 1))))
+
+    ;; True (1) iff VIT_GEMM FP32 input uses a disallowed GELU/dGELU epilogue.
+    (def c8a_vit_fp32_epi_bad ((present i64) (dt i64) (ep i64)) -> i64
+      (if (and (!= present 0) (= dt 0) (or (= ep 36) (= ep 164) (= ep 208))) (return 1))
+      (return 0))
+
+    ;; True (1) iff a cuBLASLt heuristic candidate is eligible in rt_vit_gemm_tune.
+    (def c8a_vit_gemm_cand_ok ((state i64) (ws_sz i64) (max_ws i64) (bad_sk i64) (force_sk i64) (sk i64)) -> i64
+      (if (or (!= state 0) (> ws_sz max_ws) (!= bad_sk 0) (and (!= force_sk 0) (< sk 2))) (return 0))
+      (return 1))
+
+    ;; Computes sweep budget clamping + deadline & screen_deadline in nanoseconds.
+    ;; io in:  v0=has_env, v1=raw_ms, v2=now_ns.
+    ;; io out: v3=budget_ms, v4=deadline, v5=screen_deadline.
+    (def c8a_vit_sweep_budget ((io (slice u8 mut))) -> i64
+      (if (< (len io) 64) (return -1))
+      (let* ((he i64 (field-get C8aVfIo8 v0 io 0))
+             (raw i64 (field-get C8aVfIo8 v1 io 0))
+             (now i64 (field-get C8aVfIo8 v2 io 0))
+             (b i64 (if (!= he 0) raw 1000)))
+        (if (<= b 0) (set! b 1000))
+        (if (> b 3600000) (set! b 3600000))
+        (let* ((dl i64 (+ now (* b 1000000)))
+               (resv i64 (if (>= b 750) 150000000 (* b 200000))))
+          (field-put! C8aVfIo8 v3 io 0 b)
+          (field-put! C8aVfIo8 v4 io 0 dl)
+          (field-put! C8aVfIo8 v5 io 0 (- dl resv))
+          (return 0))))
+
+    ;; Advances 5-axis ViT GEMM sweep cursor to next eligible (ti, g, sk, sw, r2) tuple.
+    ;; st.flags: bit0=force_sk, bit1=out_bf16.
+    ;; out: v0=ti, v1=g, v2=sk, v3=sw, v4=r2.
+    ;; Returns 1 if a valid config was yielded, 0 when exhausted.
+    (def c8a_vit_sweep_next ((st (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len st) 88) (< (len out) 64)) (return 0))
+      (let* ((ti i64 (field-get C8aVitSweepSt ti st 0))
+            (g i64 (field-get C8aVitSweepSt g st 0))
+            (si i64 (field-get C8aVitSweepSt si st 0))
+            (sw i64 (field-get C8aVitSweepSt sw st 0))
+            (red i64 (field-get C8aVitSweepSt red st 0))
+            (nst i64 (field-get C8aVitSweepSt nst st 0))
+            (swm i64 (field-get C8aVitSweepSt swz_max st 0))
+            (splitk i64 (field-get C8aVitSweepSt splitk st 0))
+            (rmask i64 (field-get C8aVitSweepSt red_mask st 0))
+            (fl i64 (field-get C8aVitSweepSt flags st 0))
+            (force_sk i64 (bit-and fl 1))
+            (out_bf16 i64 (bit-and (shr fl 1) 1)))
+        (while (>= ti 0)
+          (let* ((sk i64 (if (< si 6) (+ si 1) (+ si 2))) ;; {1,2,3,4,5,6,8,9}
+                 (skip i64 (if (or (and (!= force_sk 0) (<= sk 1))
+                                   (and (> sk 1) (or (= splitk 0) (= (bit-and rmask red) 0)))
+                                   (and (> sk 1) (!= out_bf16 0) (!= red 2))
+                                   (and (= sk 1) (!= red 1)))
+                             1 0))
+                 (cti i64 ti) (cg i64 g) (csw i64 sw) (cred i64 red))
+            ;; Advance cursor to next tuple before returning.
+            (set! red (+ red 1))
+            (if (> red 2)
+              (progn
+                (set! red 1) (set! sw (+ sw 1))
+                (if (> sw swm)
+                  (progn
+                    (set! sw 0) (set! si (+ si 1))
+                    (if (>= si 8)
+                      (progn
+                        (set! si 0) (set! g (+ g 1))
+                        (if (>= g nst)
+                          (progn (set! g 0) (set! ti (- ti 1))))))))))
+            (if (= skip 0)
+              (progn
+                (field-put! C8aVitSweepSt ti st 0 ti)
+                (field-put! C8aVitSweepSt g st 0 g)
+                (field-put! C8aVitSweepSt si st 0 si)
+                (field-put! C8aVitSweepSt sw st 0 sw)
+                (field-put! C8aVitSweepSt red st 0 red)
+                (field-put! C8aVfIo8 v0 out 0 cti)
+                (field-put! C8aVfIo8 v1 out 0 cg)
+                (field-put! C8aVfIo8 v2 out 0 sk)
+                (field-put! C8aVfIo8 v3 out 0 csw)
+                (field-put! C8aVfIo8 v4 out 0 (if (> sk 1) cred 0))
+                (return 1)))))
+        (field-put! C8aVitSweepSt ti st 0 -1)
+        (return 0)))
+
+    ;; Inserts a timed sweep candidate into top-6 keep[] arrays using exact IEEE-754 f32 order.
+    ;; io in/out: v0=nkeep, v1=sbest_bits, v2=cand_ws, v3=cand_ms_bits.
+    ;; Returns 1 if inserted/replaced, 0 if ignored.
+    (def c8a_vit_sweep_keep_insert ((keep_algos (slice u8 mut)) (keep_ws (slice u8 mut))
+                                    (keep_ms (slice u8 mut)) (cand_algo (slice u8))
+                                    (io (slice u8 mut))) -> i64
+      (if (or (< (len keep_algos) 384) (< (len keep_ws) 48) (< (len keep_ms) 24)
+              (< (len cand_algo) 64) (< (len io) 64))
+        (return 0))
+      (let ((nkeep i64 (field-get C8aVfIo8 v0 io 0))
+            (sbest i64 (field-get C8aVfIo8 v1 io 0))
+            (cws i64 (field-get C8aVfIo8 v2 io 0))
+            (cms i64 (field-get C8aVfIo8 v3 io 0)))
+        (if (or (< nkeep 0) (> nkeep 6) (= (call-leaf c8a_f32_finite cms) 0)) (return 0))
+        (if (!= (call-leaf c8a_f32_lt cms sbest) 0)
+          (field-put! C8aVfIo8 v1 io 0 (bit-and cms 4294967295)))
+        (let ((at_i i64 -1))
+          (if (< nkeep 6)
+            (progn (set! at_i nkeep) (field-put! C8aVfIo8 v0 io 0 (+ nkeep 1)))
+            (let ((worst i64 0) (q i64 1))
+              (while (< q nkeep)
+                (if (!= (call-leaf c8a_f32_lt (load-u32 keep_ms (shl worst 2)) (load-u32 keep_ms (shl q 2))) 0)
+                  (set! worst q))
+                (set! q (+ q 1)))
+              (if (= (call-leaf c8a_f32_lt cms (load-u32 keep_ms (shl worst 2))) 0) (return 0))
+              (set! at_i worst)))
+          (call-leaf c8a_cp64 keep_algos (shl at_i 6) cand_algo 0)
+          (put-u64! keep_ws (shl at_i 3) cws)
+          (put-u32! keep_ms (shl at_i 2) cms)
+          (return 1))))
+
+    ;; Sorts up to 6 sweep finalists ascending by IEEE-754 f32 keep_ms.
+    (def c8a_vit_sweep_keep_sort ((keep_algos (slice u8 mut)) (keep_ws (slice u8 mut))
+                                  (keep_ms (slice u8 mut)) (nkeep i64)) -> i64
+      (if (or (< nkeep 0) (> nkeep 6) (< (len keep_algos) (* nkeep 64))
+              (< (len keep_ws) (shl nkeep 3)) (< (len keep_ms) (shl nkeep 2)))
+        (return -1))
+      (let ((i i64 0))
+        (while (< i nkeep)
+          (let ((j i64 (+ i 1)))
+            (while (< j nkeep)
+              (let ((mi i64 (load-u32 keep_ms (shl i 2)))
+                    (mj i64 (load-u32 keep_ms (shl j 2))))
+                (if (!= (call-leaf c8a_f32_lt mj mi) 0)
+                  (progn
+                    ;; Swap 64-byte algo word-by-word, ws, and ms.
+                    (let ((k i64 0))
+                      (while (< k 64)
+                        (let ((ti i64 (load-u64 keep_algos (+ (shl i 6) k))))
+                          (put-u64! keep_algos (+ (shl i 6) k) (load-u64 keep_algos (+ (shl j 6) k)))
+                          (put-u64! keep_algos (+ (shl j 6) k) ti))
+                        (set! k (+ k 8))))
+                    (let ((tw i64 (load-u64 keep_ws (shl i 3))))
+                      (put-u64! keep_ws (shl i 3) (load-u64 keep_ws (shl j 3)))
+                      (put-u64! keep_ws (shl j 3) tw))
+                    (put-u32! keep_ms (shl i 2) mj)
+                    (put-u32! keep_ms (shl j 2) mi))))
+              (set! j (+ j 1))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Finalist retiming state machine (action=0: process timed finalist st.q with st.ms_bits;
+    ;; action=1: post-loop fallback when !any_retimed). Updates st and e_algo (64 B).
+    (def c8a_vit_retime_step ((action i64) (st (slice u8 mut)) (keep_algos (slice u8))
+                              (keep_ws (slice u8)) (keep_ms (slice u8))
+                              (e_algo (slice u8 mut))) -> i64
+      (if (or (< (len st) 128) (< (len e_algo) 64)) (return -1))
+      (let ((nkeep i64 (field-get C8aVitRetimeSt nkeep st 0))
+            (fl i64 (field-get C8aVitRetimeSt flags st 0))
+            (fmask i64 (field-get C8aVitRetimeSt failed_mask st 0))
+            (best_b i64 (field-get C8aVitRetimeSt best_bits st 0))
+            (brt_b i64 (field-get C8aVitRetimeSt best_rt_bits st 0)))
+        (if (or (< nkeep 0) (> nkeep 6) (< (len keep_algos) (* nkeep 64))
+                (< (len keep_ws) (shl nkeep 3)) (< (len keep_ms) (shl nkeep 2)))
+          (return -1))
+        (if (= action 0)
+          (let ((q i64 (field-get C8aVitRetimeSt q st 0))
+                (ms i64 (field-get C8aVitRetimeSt ms_bits st 0)))
+            (if (or (< q 0) (>= q nkeep)) (return -1))
+            (if (= (call-leaf c8a_f32_finite ms) 0)
+              (progn
+                (set! fmask (bit-or fmask (shl 1 q)))
+                (field-put! C8aVitRetimeSt failed_mask st 0 fmask)
+                (if (and (!= (bit-and fl 2) 0) (!= (call-leaf c8a_eq64 keep_algos (shl q 6) e_algo 0) 0))
+                  (if (!= (call-leaf c8a_f32_finite brt_b) 0)
+                    (progn
+                      (field-put! C8aVitRetimeSt best_bits st 0 brt_b)
+                      (call-leaf c8a_cp64 e_algo 0 st 64)
+                      (field-put! C8aVitRetimeSt e_algo_ws st 0 (field-get C8aVitRetimeSt best_rt_ws st 0)))
+                    (progn
+                      (field-put! C8aVitRetimeSt best_bits st 0 2139095040) ;; +Inf
+                      (field-put! C8aVitRetimeSt flags st 0 (bit-and fl 1))
+                      (call-leaf c8a_zero64 e_algo 0)
+                      (field-put! C8aVitRetimeSt e_algo_ws st 0 0))))
+                (return 0)))
+            ;; Finite retimed ms.
+            (set! fl (bit-or fl 1))
+            (if (!= (call-leaf c8a_f32_lt ms brt_b) 0)
+              (progn
+                (field-put! C8aVitRetimeSt best_rt_bits st 0 ms)
+                (call-leaf c8a_cp64 st 64 keep_algos (shl q 6))
+                (field-put! C8aVitRetimeSt best_rt_ws st 0 (load-u64 keep_ws (shl q 3)))))
+            (if (!= (call-leaf c8a_f32_lt ms best_b) 0)
+              (progn
+                (field-put! C8aVitRetimeSt best_bits st 0 ms)
+                (call-leaf c8a_cp64 e_algo 0 keep_algos (shl q 6))
+                (field-put! C8aVitRetimeSt e_algo_ws st 0 (load-u64 keep_ws (shl q 3)))
+                (set! fl (bit-or fl 2))))
+            (field-put! C8aVitRetimeSt flags st 0 fl)
+            (return 0)))
+        ;; Action 1: post-loop fallback when !any_retimed.
+        (if (= (bit-and fl 1) 0)
+          (let ((q i64 0))
+            (while (< q nkeep)
+              (let ((is_f i64 (if (!= (bit-and fmask (shl 1 q)) 0) 1 0))
+                    (f i64 0))
+                (while (and (= is_f 0) (< f nkeep))
+                  (if (and (!= (bit-and fmask (shl 1 f)) 0)
+                           (!= (call-leaf c8a_eq64 keep_algos (shl q 6) keep_algos (shl f 6)) 0))
+                    (set! is_f 1))
+                  (set! f (+ f 1)))
+                (if (= is_f 0)
+                  (let ((kms i64 (load-u32 keep_ms (shl q 2))))
+                    (if (!= (call-leaf c8a_f32_lt kms best_b) 0)
+                      (progn
+                        (set! best_b kms)
+                        (field-put! C8aVitRetimeSt best_bits st 0 kms)
+                        (call-leaf c8a_cp64 e_algo 0 keep_algos (shl q 6))
+                        (field-put! C8aVitRetimeSt e_algo_ws st 0 (load-u64 keep_ws (shl q 3))))))))
+              (set! q (+ q 1)))))
+        (return 0)))))
+
+;; FLUX.1 leaves: 24-verb classifier + arg grammar, pointer parser, epilogue parser, ptr checks, cand select.
+(def xa-c8a-flx-src ()
+  '(
+    ;; Parses unsigned decimal integer in tok[pos..end) into out_u64 (strict digits, u64 overflow checked).
+    ;; Returns 1 ok, 0 invalid.
+    (def- c8a_flx_parse_u64 ((tok (slice u8)) (pos i64) (end i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (if (>= pos end) (return 0))
+      (let ((v i64 0) (i i64 pos))
+        (while (< i end)
+          (let ((c i64 (- (at tok i) 48)))
+            (if (or (< c 0) (> c 9)) (return 0))
+            ;; Unsigned overflow check: v > (UINT64_MAX - c) / 10.
+            ;; UINT64_MAX / 10 = 1844674407370955161, rem 5.
+            (if (or (u> v 1844674407370955161) (and (= v 1844674407370955161) (> c 5))) (return 0))
+            (set! v (+ (* v 10) c)))
+          (set! i (+ i 1)))
+        (put-u64! out ooff v)
+        (return 1)))
+
+    ;; Parses FLUX pointer token "<handle>[+<offset>]" (len < 64, '+' requires handle != 0).
+    ;; Writes 24-byte C8aFlxPtrTok to out. Returns 0 ok, -1 invalid.
+    (def c8a_flx_parse_ptr ((tok (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len tok)))
+        (if (or (< (len out) 24) (<= n 0) (>= n 64)) (return -1))
+        (field-put! C8aFlxPtrTok handle out 0 0)
+        (field-put! C8aFlxPtrTok off out 0 0)
+        (field-put! C8aFlxPtrTok has_plus out 0 0)
+        (let ((plus i64 -1) (i i64 0))
+          (while (< i n)
+            (if (= (at tok i) 43) (progn (set! plus i) (break)))
+            (set! i (+ i 1)))
+          (if (>= plus 0)
+            (progn
+              (if (= (call-leaf c8a_flx_parse_u64 tok 0 plus out 0) 0) (return -1))
+              (if (= (call-leaf c8a_flx_parse_u64 tok (+ plus 1) n out 8) 0) (return -1))
+              (if (= (field-get C8aFlxPtrTok handle out 0) 0) (return -1))
+              (field-put! C8aFlxPtrTok has_plus out 0 1)
+              (return 0))
+            (progn
+              (if (= (call-leaf c8a_flx_parse_u64 tok 0 n out 0) 0) (return -1))
+              (return 0))))))
+
+    ;; Maps FX_GEMM epilogue string ("none"->0, "bias"->1, "gelu_bias"->2, else -1).
+    (def c8a_flx_epilogue_id ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (= n 4)
+          (progn
+            (if (= (load-u32 s 0) 1701736302) (return 0))
+            (if (= (load-u32 s 0) 1935763810) (return 1))
+            (return -1)))
+        (if (and (= n 9) (= (load-u64 s 0) 7019249656365081959) (= (at s 8) 115)) (return 2))
+        (return -1)))
+
+    ;; Validates rt_flx_ptr invariants: optionality, dtype (dt<0 => F32|BF16|U8), and off + need <= numel.
+    ;; Returns 1 ok, 0 invalid.
+    (def c8a_flx_check_ptr ((present i64) (optional i64) (slot_dt i64) (want_dt i64)
+                            (numel i64) (off i64) (need i64)) -> i64
+      (if (= present 0) (return (if (!= optional 0) 1 0)))
+      (if (>= want_dt 0)
+        (if (!= slot_dt want_dt) (return 0))
+        (if (and (!= slot_dt 0) (!= slot_dt 8) (!= slot_dt 9)) (return 0)))
+      (if (or (< numel 0) (u> off numel) (u> need (- numel off))) (return 0))
+      (return 1))
+
+    ;; Selects best cuBLASLt heuristic candidate in rt_flx_plan_make.
+    ;; states: u32[count], ws: u64[count], scores: u32[count] (f32 bits).
+    ;; Returns best index 0..count-1 or -1 if none runnable.
+    (def c8a_flx_select_best_cand ((states (slice u8)) (ws (slice u8)) (scores (slice u8))
+                                   (count i64) (tune i64) (max_ws i64)) -> i64
+      (if (or (< count 0) (> count 48) (< (len states) (shl count 2))
+              (< (len ws) (shl count 3)) (< (len scores) (shl count 2)))
+        (return -1))
+      (let ((best i64 -1) (best_b i64 2139095040) (i i64 0))
+        (while (< i count)
+          (let ((st i64 (load-u32 states (shl i 2)))
+                (w i64 (load-u64 ws (shl i 3))))
+            (if (and (= st 0) (u<= w max_ws))
+              (if (= tune 0)
+                (return i)
+                (let ((sb i64 (load-u32 scores (shl i 2))))
+                  (if (or (< best 0) (!= (call-leaf c8a_f32_lt sb best_b) 0))
+                    (progn (set! best i) (set! best_b sb)))))))
+          (set! i (+ i 1)))
+        (return best)))
+
+    ;; Classifies FX_* verb, checks ntoks == 3 + nargs, and emits arg-parsing metadata in out[0..64).
+    ;; out: v0=vi, v1=nargs, v2=plan_op, v3=nps, v4=dim_off, v5=ndims, v6=dim_lo, v7=dim_hi.
+    ;; Returns 0 (not FX_), -1 (unknown FX_), -2 (arity mismatch, out.v1=nargs), or 1 (matched).
+    (def c8a_flx_match_verb ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 64) (return -1))
+      (let ((vn i64 (len verb)))
+        (if (or (< vn 3) (!= (at verb 0) 70) (!= (at verb 1) 88) (!= (at verb 2) 95))
+          (return 0))
+        (let ((vi i64 -1) (nargs i64 0) (pop i64 0) (nps i64 0)
+              (doff i64 0) (nd i64 0) (dlo i64 1) (dhi i64 2147483647)
+              (c3 i64 (if (> vn 3) (at verb 3) 0)))
+          (if (= c3 80) ;; 'P': PREPARE
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 7 19512213866107472 0 0) 0)
+              (progn (set! vi 0) (set! nargs 0))))
+          (if (= c3 71) ;; 'G': GEMM, GN
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 4 1296909639 0 0) 0)
+              (progn (set! vi 1) (set! nargs 12) (set! pop 1))
+              (if (!= (call-leaf c8a_vf_suf3 verb 3 2 20039 0 0) 0)
+                (progn (set! vi 8) (set! nargs 10) (set! pop 9)))))
+          (if (= c3 76) ;; 'L': LN_MOD
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 6 75107391196748 0 0) 0)
+              (progn (set! vi 2) (set! nargs 12) (set! pop 2))))
+          (if (= c3 81) ;; 'Q': QKNORM_ROPE, QKNORM_ROPE_INPLACE
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 11 5935547849810791249 4542543 0) 0)
+              (progn (set! vi 3) (set! nargs 14) (set! pop 4))
+              (if (!= (call-leaf c8a_vf_suf3 verb 3 19 5935547849810791249 5498981222057332815 4539201) 0)
+                (progn (set! vi 19) (set! nargs 11) (set! pop 3)))))
+          (if (= c3 66) ;; 'B': BHSD_TO_TOK
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 11 6867800724908230722 4935508 0) 0)
+              (progn (set! vi 4) (set! nargs 5) (set! pop 5) (set! nps 2) (set! doff 2) (set! nd 3) (set! dlo 1) (set! dhi 2147483647))))
+          (if (= c3 69) ;; 'E': EW, EULER
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 2 22341 0 0) 0)
+              (progn (set! vi 5) (set! nargs 6) (set! pop 6) (set! nps 3) (set! doff 4) (set! nd 2) (set! dlo 0) (set! dhi 2305843009213693951))
+              (if (!= (call-leaf c8a_vf_suf3 verb 3 5 353349948741 0 0) 0)
+                (progn (set! vi 6) (set! nargs 5) (set! pop 7) (set! nps 2) (set! doff 2) (set! nd 1) (set! dlo 8) (set! dhi 2305843009213693951)))))
+          (if (= c3 85) ;; 'U': UNPACK, UPSAMPLE
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 6 82752230674005 0 0) 0)
+              (progn (set! vi 7) (set! nargs 7) (set! pop 8) (set! nps 2) (set! doff 2) (set! nd 3) (set! dlo 2) (set! dhi 16384))
+              (if (!= (call-leaf c8a_vf_suf3 verb 3 8 4993454379585720405 0 0) 0)
+                (progn (set! vi 10) (set! nargs 5) (set! pop 11) (set! nps 2) (set! doff 2) (set! nd 3) (set! dlo 1) (set! dhi 65536)))))
+          (if (= c3 67) ;; 'C': CONV, CONV_OUT, COMPARE
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 4 1447972675 0 0) 0)
+              (progn (set! vi 9) (set! nargs 10) (set! pop 10) (set! nps 5) (set! doff 5) (set! nd 5) (set! dlo 1) (set! dhi 1048576))
+              (if (!= (call-leaf c8a_vf_suf3 verb 3 8 6076850543094812483 0 0) 0)
+                (progn (set! vi 12) (set! nargs 8) (set! pop 13) (set! nps 5) (set! doff 5) (set! nd 3) (set! dlo 1) (set! dhi 65536))
+                (if (!= (call-leaf c8a_vf_suf3 verb 3 7 19512213866630979 0 0) 0)
+                  (progn (set! vi 14) (set! nargs 3))))))
+          (if (= c3 83) ;; 'S': SOFTMAX, SAVE_PNG, STREAM_FORK, STREAM_USE, STREAM_JOIN
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 7 24841598332718931 0 0) 0)
+              (progn (set! vi 11) (set! nargs 5) (set! pop 12) (set! nps 2) (set! doff 2) (set! nd 2) (set! dlo 1) (set! dhi 16777216))
+              (if (!= (call-leaf c8a_vf_suf3 verb 3 8 5138132594991710547 0 0) 0)
+                (progn (set! vi 17) (set! nargs 4))
+                (if (!= (call-leaf c8a_vf_suf3 verb 3 11 5070856648173704275 4936271 0) 0)
+                  (progn (set! vi 21) (set! nargs 0))
+                  (if (!= (call-leaf c8a_vf_suf3 verb 3 10 6151720558742623315 17747 0) 0)
+                    (progn (set! vi 22) (set! nargs 1))
+                    (if (!= (call-leaf c8a_vf_suf3 verb 3 11 5359087024325416019 5130575 0) 0)
+                      (progn (set! vi 23) (set! nargs 0))))))))
+          (if (= c3 87) ;; 'W': WREORDER
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 8 5928219604811076183 0 0) 0)
+              (progn (set! vi 13) (set! nargs 6) (set! pop 14) (set! nps 2) (set! doff 2) (set! nd 4) (set! dlo 1) (set! dhi 65536))))
+          (if (= c3 84) ;; 'T': TPROJ
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 5 319158374484 0 0) 0)
+              (progn (set! vi 15) (set! nargs 2))))
+          (if (= c3 82) ;; 'R': ROPE_TABLE
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 10 4774189848150953810 17740 0) 0)
+              (progn (set! vi 16) (set! nargs 5))))
+          (if (= c3 65) ;; 'A': ATTN_TOK, ATTN_QKV
+            (if (!= (call-leaf c8a_vf_suf3 verb 3 8 5426648844317512769 0 0) 0)
+              (progn (set! vi 18) (set! nargs 8) (set! pop 15) (set! nps 4) (set! doff 4) (set! nd 3) (set! dlo 1) (set! dhi 16777215))
+              (if (!= (call-leaf c8a_vf_suf3 verb 3 8 6218153180292994113 0 0) 0)
+                (progn (set! vi 20) (set! nargs 7) (set! pop 16)))))
+          (if (< vi 0) (return -1))
+          (field-put! C8aVfIo8 v0 out 0 vi)
+          (field-put! C8aVfIo8 v1 out 0 nargs)
+          (if (!= ntoks (+ 3 nargs)) (return -2))
+          (field-put! C8aVfIo8 v2 out 0 pop)
+          (field-put! C8aVfIo8 v3 out 0 nps)
+          (field-put! C8aVfIo8 v4 out 0 doff)
+          (field-put! C8aVfIo8 v5 out 0 nd)
+          (field-put! C8aVfIo8 v6 out 0 dlo)
+          (field-put! C8aVfIo8 v7 out 0 dhi)
+          (return 1))))))
