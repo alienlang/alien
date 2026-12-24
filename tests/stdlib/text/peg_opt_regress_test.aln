@@ -1,0 +1,850 @@
+;;; tests/stdlib/text/peg_opt_regress_test.aln -- Regression & security test suite for
+;;; lib/text/peg_fast.aln FastPlan optimizations (compile-time pre-verification, compacted
+;;; EV_PAIR2 capture events, 2-level direct-LR statement loop, fail-closed FastPlan entry
+;;; validation, 11-bit pcid guard, budget parity, and runtime mutant killers).
+;;;
+;;; Capabilities: --strict-types --caps none (runs identically on x86-64, AArch64, and Wasm32 compact).
+
+(import result :as r)
+(import text.peg :as peg)
+(import text.peg_syntax :as syn)
+(import text.peg_opt :as opt)
+(import text.peg_fast :as pf)
+(import text.peg_vm :as vm)
+
+;; Multi-statement left-recursive arithmetic grammar exercising 2-level direct-LR statement fusion.
+(def- stmt-arith-src () -> str
+  (cat "Program <- (WS Add WS ';' WS)+\n"
+       "Add     <- <add: Add WS '+' WS Mul> / <sub: Add WS '-' WS Mul> / Mul\n"
+       "Mul     <- <mul: Mul WS '*' WS Unary> / <div: Mul WS '/' WS Unary> / Unary\n"
+       "Unary   <- <neg: '-' WS Unary> / Primary\n"
+       "Primary <- '(' WS Add WS ')' / <num: [0-9]+>\n"
+       "WS      <- [ \\t\\r\\n]*\n"))
+
+;; Hybrid left-recursive + JSON-object grammar exercising EV_PAIR2 under has-lr=true.
+(def- hybrid-lr-obj-src () -> str
+  (cat "Start <- WS Obj / WS Expr\n"
+       "Expr  <- <add: Expr WS '+' WS Num> / Num\n"
+       "Num   <- <num: [0-9]+>\n"
+       "Obj   <- <obj: '{' WS (Pair (WS ',' WS Pair)*)? WS '}'>\n"
+       "Pair  <- <pair: Str WS ':' WS Val>\n"
+       "Val   <- Obj / Str / Num\n"
+       "Str   <- <str: '\"' (!'\"' !'\\\\' . / '\\\\' [\"\\\\nrt])* '\"'>\n"
+       "WS    <- [ \\t\\r\\n]*\n"))
+
+;; Repeats string s n times in O(log n) concatenations.
+(def- rep-s ((s str) (n i64)) -> str
+  (if (fx<= n 0) ""
+    (let ((h (rep-s s (fxshr n 1))))
+      (if (fx= (fxand n 1) 0) (cat h h) (cat h (cat h s))))))
+
+;; Unwraps a Result or aborts with message.
+(def- must-compile ((src str)) -> peg/PegGrammar
+  (match (peg/peg-compile src) ((r/Ok g) g) ((r/Err e) (error e))))
+
+;; Unwraps FastPlan from a compiled PegGrammar or aborts.
+(def- must-fastplan ((g peg/PegGrammar)) -> opt/FastPlan
+  (let ((x (vm/peggrammar-fast g)))
+    (if (not (null x)) (pf/sealed-fastplan-plan x) (error "expected SealedFastPlan"))))
+
+;; Computes deterministic structural hash of a PegNode subtree.
+(def- ast-hash ((nd peg/PegNode)) -> i64
+  (let* ((kids (peg/pegnode-children nd)) (nk (vec-len kids))
+         (h0 (fxor (fx* (string-length (peg/pegnode-rule nd)) 1315423911)
+               (fxor (fx* (peg/pegnode-start nd) 2654435761)
+                 (fxor (fx* (peg/pegnode-end nd) 1099511628211) (string-length (peg/pegnode-text nd)))))))
+    (ast-hash-kids kids 0 nk h0)))
+
+;; Folds structural hashes over child nodes [i..nk).
+(def- ast-hash-kids ((kids (vec peg/PegNode)) (i i64) (nk i64) (acc i64)) -> i64
+  (if (fx>= i nk) acc
+    (ast-hash-kids kids (fx+ i 1) nk (fxxor (fx* acc 1099511628211) (ast-hash (vec-ref kids i))))))
+
+;; Counts total nodes in a PegNode subtree.
+(def- count-nodes ((nd peg/PegNode)) -> i64
+  (let ((kids (peg/pegnode-children nd))) (count-kids kids 0 (vec-len kids) 1)))
+
+;; Accumulates node counts over child slice [i..nk).
+(def- count-kids ((kids (vec peg/PegNode)) (i i64) (nk i64) (acc i64)) -> i64
+  (if (fx>= i nk) acc (count-kids kids (fx+ i 1) nk (fx+ acc (count-nodes (vec-ref kids i))))))
+
+;; Compares two PegNode trees for exact structural and textual equality.
+(def- node-eq? ((a peg/PegNode) (b peg/PegNode)) -> bool
+  (and (equal (peg/pegnode-rule a) (peg/pegnode-rule b))
+       (fx= (peg/pegnode-start a) (peg/pegnode-start b))
+       (fx= (peg/pegnode-end a) (peg/pegnode-end b))
+       (equal (peg/pegnode-text a) (peg/pegnode-text b))
+       (let ((ka (peg/pegnode-children a)) (kb (peg/pegnode-children b)))
+         (and (fx= (vec-len ka) (vec-len kb)) (kids-eq? ka kb 0 (vec-len ka))))))
+
+;; Compares two PegNode child vectors elementwise over [i..n).
+(def- kids-eq? ((ka (vec peg/PegNode)) (kb (vec peg/PegNode)) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t (and (node-eq? (vec-ref ka i) (vec-ref kb i)) (kids-eq? ka kb (fx+ i 1) n))))
+
+;; Returns true iff stride-4 code[pc..cl) contains exact opcode want.
+(def- scan-op? ((code i32-vec) (pc i64) (cl i64) (want i64)) -> bool
+  (cond
+    ((fx>= pc cl) nil)
+    ((fx= (i32-vec-ref code pc) want) t)
+    (t (scan-op? code (fx+ pc 4) cl want))))
+
+;; Finds first PC in stride-4 code[pc..cl) matching exact opcode want, or -1.
+(def- find-op ((code i32-vec) (pc i64) (cl i64) (want i64)) -> i64
+  (cond
+    ((fx>= pc cl) -1)
+    ((fx= (i32-vec-ref code pc) want) pc)
+    (t (find-op code (fx+ pc 4) cl want))))
+
+;; Copies i32-vec src[i..n) into mutable dst.
+(def- copy-i32 ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) dst (copy-i32 (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
+
+;; Remaps Pair capture id old-cid -> new-cid across op=24/25/57 and every op=57 separator rtpc+2 so fsep-fast-loop sees cc-id==oc-id==new-cid.
+(def- remap-pair-cid! ((dst !i32-vec) (src i32-vec) (pc i64) (cl i64) (old-cid i64) (new-cid i64)) -> !i32-vec
+  (if (fx>= pc cl) dst
+    (let* ((op (i32-vec-ref src pc)) (a (i32-vec-ref src (fx+ pc 1)))
+           ((d1 !i32-vec) (cond ((and (or (fx= op 24) (fx= op 25)) (fx= a old-cid))
+                                 (i32-vec-set dst (fx+ pc 1) new-cid))
+                                ((and (fx= op 57) (fx= a old-cid))
+                                 (let* ((rtpc (i32-vec-ref src (fx+ pc 3))) (rpk (i32-vec-ref src (fx+ rtpc 2)))
+                                        ((da !i32-vec) (i32-vec-set dst (fx+ pc 1) new-cid)))
+                                   (if (fx= (fx- (fxshr rpk 11) 1) old-cid)
+                                     (i32-vec-set da (fx+ rtpc 2) (fxor (fxand rpk 2047) (fxshl (fx+ new-cid 1) 11)))
+                                     da)))
+                                (t dst))))
+      (remap-pair-cid! d1 src (fx+ pc 4) cl old-cid new-cid))))
+
+;; Sweeps direct-LR statement counts k in [k..end-k] verifying flat64 never falls back with Err "" and matches uncompacted AST.
+(def- sweep-lr-stmts? ((ag peg/PegGrammar) (afp opt/FastPlan) (k i64) (end-k i64)) -> bool
+  (if (fx> k end-k) t
+    (let* ((inp (cat (rep-s "1+2*3;" k) "4;"))
+           (lim-hi (peg/default-peg-limits))
+           (lim-lo (peg/peglimits-with-max-nodes lim-hi 4095))
+           (fo (pf/run-fast-vm afp inp 0 (opt/fastplan-start-rule afp) lim-hi))
+           (flat (pf/build-ast-flat64 (opt/fastplan-cap-names afp) inp (pf/fastout-cap-log fo) (pf/fastout-cap-len fo)
+                   (peg/peglimits-max-nodes lim-hi) (peg/peglimits-max-ast-depth lim-hi) (peg/peglimits-max-text-bytes lim-hi) 'leaf t))
+           (flat-ok (match flat ((r/Ok _) t) ((r/Err _) nil)))
+           (r-hi (peg/peg-parse-opts ag inp (peg/pegparseopts-with-limits (peg/default-parse-opts) lim-hi)))
+           (r-lo (peg/peg-parse-opts ag inp (peg/pegparseopts-with-limits (peg/default-parse-opts) lim-lo)))
+           (eq-ok (match r-hi ((r/Ok a) (match r-lo ((r/Ok b) (node-eq? a b)) (_ nil))) (_ nil))))
+      (if (and flat-ok eq-ok) (sweep-lr-stmts? ag afp (fx+ k 17) end-k) nil))))
+
+;; Verifies direct-LR statement-loop bailout on 168,822 B cap-growth input, k-sweep, and PEEK_SET fail-target rejection.
+(def- verify-lr-stmt-cap-growth? () -> bool
+  (let* ((ag (must-compile (stmt-arith-src))) (afp (must-fastplan ag))
+         (po (peg/default-parse-opts)) (lim (peg/default-peg-limits))
+         (big-inp (cat (rep-s "((1+2)*(3-4))+((5-6)/(7+8))--9;" 3331)
+                    (cat (rep-s "1;" 11) (cat "1+" (cat (rep-s "2" 65534) ";1;")))))
+         (big-r (peg/peg-parse-opts ag big-inp po))
+         (big-h (match big-r ((r/Ok nd) (ast-hash nd)) ((r/Err _) 0)))
+         (big-fo (pf/run-fast-vm afp big-inp 0 (opt/fastplan-start-rule afp) lim))
+         (big-flat (pf/build-ast-flat64 (opt/fastplan-cap-names afp) big-inp (pf/fastout-cap-log big-fo) (pf/fastout-cap-len big-fo)
+                     (peg/peglimits-max-nodes lim) (peg/peglimits-max-ast-depth lim) (peg/peglimits-max-text-bytes lim) 'leaf t))
+         (big-ok (and (fx= (string-length big-inp) 168822) (fx= big-h -408981121220723292)
+                      (match big-flat ((r/Ok _) t) ((r/Err _) nil))))
+         (s500 (rep-s "1+2*3;" 500))
+         (ok500 (match (peg/peg-parse-opts ag s500 po) ((r/Ok nd) (fx= (count-nodes nd) 2501)) ((r/Err _) nil)))
+         ;; Verify op=214 is tagged on raw compiled FastPlan and rejected when PEEK_SET fail target (p214+10) is mutated away from p214+16
+         (code0 (opt/fastplan-code afp)) (cl (i32-vec-len code0))
+         (p214 (find-op code0 0 cl 214))
+         (peek-mut-ok
+           (if (fx< p214 0) nil
+             (match (syn/parse-grammar (stmt-arith-src) lim)
+               ((r/Err _) nil)
+               ((r/Ok rls)
+                (match (syn/validate-rules rls (peg/default-compile-opts))
+                  ((r/Err _) nil)
+                  ((r/Ok vg)
+                   (let* ((cinl (i32-vec-set (i32-vec-make (vec-len (syn/validatedgrammar-rules vg)) 0) 5 1))
+                          (raw-fp (opt/compile-fast-plan vg 'leaf 65536 cinl)))
+                     (if (not (opt/fastplan-p raw-fp)) nil
+                       (let* ((opt-ok (pf/optimize-fastplan raw-fp))
+                              (rp214 (find-op (opt/fastplan-code opt-ok) 0 (i32-vec-len (opt/fastplan-code opt-ok)) 214)))
+                         (if (fx< rp214 0) nil
+                           (let* ((rc (opt/fastplan-code raw-fp)) (rcl (i32-vec-len rc))
+                                  ((mc !i32-vec) (i32-vec-set (copy-i32 (i32-vec-make rcl 0) rc 0 rcl) (fx+ rp214 10) 4))
+                                  (fp-mut (pf/optimize-fastplan (opt/make-fastplan mc (opt/fastplan-bsets raw-fp) (opt/fastplan-luts raw-fp)
+                                                                  (opt/fastplan-lits raw-fp) (opt/fastplan-cap-names raw-fp)
+                                                                  (opt/fastplan-rule-pcs raw-fp) (opt/fastplan-start-rule raw-fp) t))))
+                             (not (scan-op? (opt/fastplan-code fp-mut) 0 (i32-vec-len (opt/fastplan-code fp-mut)) 214))))))))))))))
+    (and big-ok ok500 peek-mut-ok (sweep-lr-stmts? ag afp 1 260))))
+
+;; Sweeps max-steps in [s..end-s] asserting identical Ok/Err decisions at max-nodes=4095 vs 4096.
+(def- sweep-steps-parity? ((g peg/PegGrammar) (inp str) (po peg/PegParseOpts) (s i64) (end-s i64)) -> bool
+  (if (fx> s end-s) t
+    (let* ((l1 (peg/peglimits-with-max-steps (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4095) s))
+           (l2 (peg/peglimits-with-max-steps (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096) s))
+           (r1 (peg/peg-parse-opts g inp (peg/pegparseopts-with-limits po l1)))
+           (r2 (peg/peg-parse-opts g inp (peg/pegparseopts-with-limits po l2)))
+           (ok1 (match r1 ((r/Ok _) t) ((r/Err _) nil)))
+           (ok2 (match r2 ((r/Ok _) t) ((r/Err _) nil))))
+      (if (eq ok1 ok2) (sweep-steps-parity? g inp po (fx+ s 1) end-s) nil))))
+
+;; Verifies max-nodes capture-limit parity (ERR never unwinds to OK) and max-steps independence from max-nodes.
+(def- verify-budget-parity? () -> bool
+  (let* ((jsrc (peg/peg-json-grammar-src))
+         (multi-g (must-compile (cat "Start <- (WS Value WS)+\n" jsrc)))
+         (jg (must-compile jsrc))
+         (ag (must-compile (stmt-arith-src)))
+         (po (peg/default-parse-opts))
+         (u-inp (cat "{} {" (cat (rep-s "\"a\":1," 4100) "BAD")))
+         (u-po (peg/pegparseopts-with-full-match
+                 (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096)) nil))
+         (u-ok (match (peg/peg-parse-opts multi-g u-inp u-po)
+                 ((r/Err e) (and (equal (car (peg/pegerror-expected e)) "limit: max-nodes capture limit exceeded")
+                                 (fx= (peg/pegerror-offset e) 24590)))
+                 ((r/Ok _) nil)))
+         (inv-inp (cat "{" (cat (rep-s "\"a\":1," 4100) "BAD")))
+         (inv-po (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096)))
+         (inv-ok (match (peg/peg-parse-opts jg inv-inp inv-po)
+                   ((r/Err e) (equal (car (peg/pegerror-expected e)) "limit: max-nodes capture limit exceeded"))
+                   ((r/Ok _) nil)))
+         (j-inp (cat "{" (cat (rep-s "\"a\":1,\"b\":\"hi\"," 30) "\"z\":0}")))
+         ;; Memo-free backtracking-prefixed JSON & LR grammars (>8 and >24 steps/byte) so sweep-steps-parity? actually runs inside p2 mode!
+         (bt-jg (must-compile (cat "Root <- " (cat (rep-s "'x'* '!' / " 14) (cat "'x'* WS Value WS\n" jsrc)))))
+         (bt-ag (must-compile (cat "Root <- " (cat (rep-s "'x'* '!' / " 32) (cat "'x'* Program\n" (stmt-arith-src))))))
+         (j-p2-inp (cat (rep-s "x" 120) (cat "{" (cat (rep-s "\"a\":1," 15) "\"z\":0}"))))
+         (a-inp (cat (rep-s "((1+2)*(3-4))+((5-6)/(7+8))--9;" 30) "1;"))
+         (a-p2-inp (cat (rep-s "x" 120) "1+2;3+4;5+6;7+8;9+1;"))
+         (s-inp (rep-s "1;" 100))
+         (jfp (must-fastplan jg)) (bt-jfp (must-fastplan bt-jg)) (afp (must-fastplan ag)) (bt-afp (must-fastplan bt-ag))
+         (js (pf/fastout-steps-used (pf/run-fast-vm jfp j-inp 0 0 (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4095))))
+         (js2 (pf/fastout-steps-used (pf/run-fast-vm bt-jfp j-p2-inp 0 0 (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4095))))
+         (as (pf/fastout-steps-used (pf/run-fast-vm afp a-inp 0 0 (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4095))))
+         (as2 (pf/fastout-steps-used (pf/run-fast-vm bt-afp a-p2-inp 0 0 (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4095))))
+         (ss (pf/fastout-steps-used (pf/run-fast-vm afp s-inp 0 0 (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4095))))
+         (p2-fo (pf/run-fast-vm bt-jfp j-p2-inp 0 0 (peg/peglimits-with-max-steps (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096) (fx+ js2 2000))))
+         (p2-sweep-live (and (fx>= js2 (fx* 8 (string-length j-p2-inp)))
+                             (fx>= as2 (fx* 24 (string-length a-p2-inp)))
+                             (has-tag5? (pf/fastout-cap-log p2-fo) 3 (pf/fastout-cap-len p2-fo)))))
+    (and u-ok inv-ok p2-sweep-live
+         (sweep-steps-parity? jg j-inp po (fx- js 15) (fx+ js 15))
+         (sweep-steps-parity? bt-jg j-p2-inp po (fx- js2 35) (fx+ js2 15))
+         (sweep-steps-parity? ag a-inp po (fx- as 15) (fx+ as 15))
+         (sweep-steps-parity? bt-ag a-p2-inp po (fx- as2 35) (fx+ as2 15))
+         (sweep-steps-parity? ag s-inp po (fx- ss 15) (fx+ ss 15)))))
+
+;; Finds first pre-verified container op=27 PC in code[pc..cl) where code[pc+4] < 0, or -1.
+(def- find-nest27 ((code i32-vec) (pc i64) (cl i64)) -> i64
+  (cond
+    ((fx>= (fx+ pc 4) cl) -1)
+    ((and (fx= (i32-vec-ref code pc) 27) (fx< (i32-vec-ref code (fx+ pc 4)) 0))
+     pc)
+    (t (find-nest27 code (fx+ pc 4) cl))))
+
+;; Constructs a minimal forged FastPlan jumping via JMP 8 (sp=0) to custom instruction (op a b c) at PC=8;
+;; asserts BOTH compile-time validator rejection (seal-fastplan -> nil) AND run-fast-vm fail-closed ec=1.
+(def- forged-fails? ((op i64) (a i64) (b i64) (c i64) (luts i32-vec) (bsets u8-vec) (inp str)) -> bool
+  (let* (((code !i32-vec) (i32-vec-make 16 0))
+         ((c1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set code 0 14) 1 8) 2 0) 3 0))
+         ((c2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set c1 8 op) 9 a) 10 b) 11 c))
+         (fp (opt/make-fastplan c2 bsets luts (vec "x") (vec "r0") (i32-vec-set (i32-vec-make 1 0) 0 8) 0 nil))
+         (out (pf/run-fast-vm fp inp 0 0 (peg/default-peg-limits))))
+    (and (null (pf/seal-fastplan fp)) (fx= (pf/fastout-err-code out) 1))))
+
+;; Constructs a syntactically valid FastPlan exercising runtime sp<2 stack-underflow abort (op=16/17/18/19 or op=29 mode=1).
+(def- forged-rt-fails? ((op i64) (a i64) (b i64) (c i64) (luts i32-vec) (bsets u8-vec) (inp str)) -> bool
+  (let* (((code !i32-vec) (i32-vec-make 16 0))
+         ((c1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set code 0 14) 1 8) 2 0) 3 0))
+         ((c2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set c1 8 op) 9 a) 10 b) 11 c))
+         (fp (opt/make-fastplan c2 bsets luts (vec "x") (vec "r0") (i32-vec-set (i32-vec-make 1 0) 0 8) 0 nil))
+         (out (pf/run-fast-vm fp inp 0 0 (peg/default-peg-limits))))
+    (and (fx= (pf/fastout-err-code out) 1) (fx= (pf/fastout-end-pos out) -1))))
+
+;; Verifies forged/malformed FastPlans fail closed with exact err-code=1 and zero OOB traps across all opcodes and table refs.
+(def- verify-forged-plans? () -> bool
+  (let* ((eluts (i32-vec-make 0 0)) (ebsets (u8-vec-make 0 0))
+         (bad-lut (i32-vec-set (i32-vec-make 256 -1) 97 9999))
+         (unal-lut (i32-vec-set (i32-vec-make 256 -1) 97 9))
+         (ok-lut (i32-vec-make 256 -1))
+         ;; Valid meta[0..3] (cids=0 < nc=1, lb0=4) + operator LUT with out-of-range capture ID (3000 >= nc=1)
+         (bad-lr-lut (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 260 -1) 0 0) 1 0) 2 0) 3 4) 47 3000))
+         ;; Crafted negative dtag in a pre-verified nested JSON container (dead slot pc+4) MUST fail closed with exact ec=1
+         (jg (must-compile (peg/peg-json-grammar-src))) (jfp (must-fastplan jg))
+         (jcode0 (opt/fastplan-code jfp)) (jcl (i32-vec-len jcode0))
+         (p27 (find-nest27 jcode0 8 jcl))
+         (crafted-dtag-ok
+           (if (fx< p27 0) nil
+             (let* (((jc !i32-vec) (copy-i32 (i32-vec-make jcl 0) jcode0 0 jcl))
+                    ((jc2 !i32-vec) (i32-vec-set jc (fx+ p27 4) -99999))
+                    (fp-bad (opt/make-fastplan jc2 (opt/fastplan-bsets jfp) (opt/fastplan-luts jfp)
+                              (opt/fastplan-lits jfp) (opt/fastplan-cap-names jfp)
+                              (opt/fastplan-rule-pcs jfp) (opt/fastplan-start-rule jfp) nil))
+                    (out (pf/run-fast-vm fp-bad "[{\"a\":1}]" 0 0 (peg/default-peg-limits)))
+                    ;; Also corrupt descriptor w0.ca -> 999999 (OOB LUT) and verify exact ec=1 and seal-fastplan -> nil
+                    (dtag0 (i32-vec-ref jcode0 (fx+ p27 4))) (doff0 (fxshr (fx- -12 dtag0) 5))
+                    (jl0 (opt/fastplan-luts jfp)) (jll (i32-vec-len jl0))
+                    ((jl-ca !i32-vec) (i32-vec-set (copy-i32 (i32-vec-make jll 0) jl0 0 jll) doff0 (fxor (fxand (i32-vec-ref jl0 doff0) -262144) 262143)))
+                    (fp-ca (opt/make-fastplan jcode0 (opt/fastplan-bsets jfp) jl-ca (opt/fastplan-lits jfp)
+                             (opt/fastplan-cap-names jfp) (opt/fastplan-rule-pcs jfp) (opt/fastplan-start-rule jfp) nil))
+                    ;; Also corrupt descriptor ocid (w1 >> 16) -> 999 >= nc and verify exact ec=1
+                    ((jl-cid !i32-vec) (i32-vec-set (copy-i32 (i32-vec-make jll 0) jl0 0 jll) (fx+ doff0 1) (fxshl 999 16)))
+                    (fp-cid (opt/make-fastplan jcode0 (opt/fastplan-bsets jfp) jl-cid (opt/fastplan-lits jfp)
+                              (opt/fastplan-cap-names jfp) (opt/fastplan-rule-pcs jfp) (opt/fastplan-start-rule jfp) nil))
+                    ;; Also corrupt ONLY dtag low 5 bits (dtag0-1 -> (dtag&31)==19 != 20, SAME valid doff0!) -> MUST fail closed!
+                    ((jc-tag !i32-vec) (i32-vec-set (copy-i32 (i32-vec-make jcl 0) jcode0 0 jcl) (fx+ p27 4) (fx- dtag0 1)))
+                    (fp-tag (opt/make-fastplan jc-tag (opt/fastplan-bsets jfp) (opt/fastplan-luts jfp)
+                              (opt/fastplan-lits jfp) (opt/fastplan-cap-names jfp)
+                              (opt/fastplan-rule-pcs jfp) (opt/fastplan-start-rule jfp) nil))
+                    ;; Also verify valid dtag encodes FOP_FAIL (dtag & 31 == 20) so a forged JMP to pc+4 cannot execute arbitrary ops
+                    (dtag-fail-ok (fx= (fxand dtag0 31) 20)))
+               (and dtag-fail-ok (fx= (pf/fastout-err-code out) 1) (null (pf/seal-fastplan fp-bad))
+                    (null (pf/seal-fastplan fp-tag)) (fx= (pf/fastout-err-code (pf/run-fast-vm fp-tag "[{\"a\":1}]" 0 0 (peg/default-peg-limits))) 1)
+                    (null (pf/seal-fastplan fp-ca)) (fx= (pf/fastout-err-code (pf/run-fast-vm fp-ca "[{\"a\":1}]" 0 0 (peg/default-peg-limits))) 1)
+                    (null (pf/seal-fastplan fp-cid)) (fx= (pf/fastout-err-code (pf/run-fast-vm fp-cid "[{\"a\":1}]" 0 0 (peg/default-peg-limits))) 1)))))
+         ;; Valid pair-sep target for testing op=57 with invalid b even when c points to valid psep
+         (op57-badb-ok
+           (let* ((p57 (find-op jcode0 8 jcl 57)))
+             (if (fx< p57 0) nil
+               (let* (((jc !i32-vec) (i32-vec-set (copy-i32 (i32-vec-make jcl 0) jcode0 0 jcl) (fx+ p57 2) 9999))
+                      (fp57 (opt/make-fastplan jc (opt/fastplan-bsets jfp) (opt/fastplan-luts jfp) (opt/fastplan-lits jfp)
+                              (opt/fastplan-cap-names jfp) (opt/fastplan-rule-pcs jfp) (opt/fastplan-start-rule jfp) nil)))
+                 (and (null (pf/seal-fastplan fp57)) (fx= (pf/fastout-err-code (pf/run-fast-vm fp57 "{\"a\":1}" 0 0 (peg/default-peg-limits))) 1))))))
+         ;; Truncated / unaligned code fails closed
+         (trunc-ok
+           (let* ((fp2 (opt/make-fastplan (i32-vec-make 6 0) ebsets eluts (vec) (vec) (i32-vec-make 1 0) 0 nil))
+                  (o2 (pf/run-fast-vm fp2 "a" 0 0 (peg/default-peg-limits))))
+             (and (null (pf/seal-fastplan fp2)) (fx= (pf/fastout-err-code o2) 1)))))
+    (and crafted-dtag-ok op57-badb-ok trunc-ok
+         ;; Unknown high-bits opcodes (bs != 31 or hi != 0 on bs=31)
+         (forged-fails? 36 0 0 0 eluts ebsets "a")
+         (forged-fails? 45 0 0 0 ok-lut ebsets "a")
+         (forged-fails? 46 8 0 0 eluts ebsets "a")
+         (forged-fails? 63 0 0 0 eluts ebsets "a")
+         ;; Negative hi on bs=22 (with valid a=0, b=0, c=0, ok-lut) and out-of-18-bit-range a on cf=2/3/4
+         (forged-fails? -10 0 0 0 ok-lut ebsets "a")
+         (forged-fails? 118 262144 0 8 ok-lut ebsets "a")
+         ;; LR operator LUT entry >= nc
+         (forged-fails? 182 8 0 0 bad-lr-lut ebsets "1+2")
+         ;; op=15 CHOICE invalid tag >= 4 or < 0; op=3 LIT_INLINE ml < 2 or negative c1; op=2 LIT step <= 0
+         (forged-fails? 15 12 4 0 eluts ebsets "a")
+         (forged-fails? 15 12 -1 0 eluts ebsets "a")
+         (forged-fails? 3 1 97 0 eluts ebsets "a")
+         (forged-fails? 3 0 97 0 eluts ebsets "a")
+         (forged-fails? 3 -14 97 0 eluts ebsets "aa")
+         (forged-fails? 2 0 0 0 eluts ebsets "x")
+         (forged-fails? 2 0 -1 0 eluts ebsets "x")
+         ;; op=29 mode=1 miss/EOF at sp=0 MUST abort at runtime with exact ec=1 (fpc=12 is FOP_END; missing sp<2 guard returns ec=0!)
+         (forged-rt-fails? 29 1 1 12 ok-lut ebsets "z")
+         (forged-rt-fails? 29 1 1 12 ok-lut ebsets "")
+         ;; op=30 escape bit with OOB sid, k=0 with OOB sid, and truncated pc+8 when bit 23 set at final slot
+         (forged-fails? 30 0 (fxor 16777218 (fxshl 99 3)) 8 eluts ebsets "\"a\\nb\"")
+         (forged-fails? 30 0 (fxshl 99 3) 8 eluts ebsets "\"a\"")
+         (forged-fails? 30 0 8388610 8 eluts ebsets "\"a\"")
+         ;; op=6/7 table-backed k=0 with OOB sid fails closed; negative hi/cid/oc fail closed
+         (forged-fails? 6 99 0 0 eluts ebsets "a")
+         (forged-fails? 7 99 0 0 eluts ebsets "a")
+         (forged-fails? 7 0 1 99 eluts ebsets " ")
+         (forged-fails? -5 0 1 0 eluts ebsets "a")
+         (forged-fails? -3 0 1 8 ok-lut ebsets "a")
+         (forged-fails? -2 0 2 8 eluts ebsets "a")
+         (forged-fails? 86 9999 0 0 ok-lut ebsets "a")
+         (forged-fails? 86 0 9999 0 ok-lut ebsets "a")
+         (forged-fails? 86 0 0 0 bad-lut ebsets "a")
+         (forged-fails? 86 0 0 0 unal-lut ebsets "a")
+         (forged-fails? 118 0 0 9999 ok-lut ebsets "a")
+         (forged-fails? 182 8 0 9999 ok-lut ebsets "a")
+         (forged-fails? 214 8 0 0 ok-lut ebsets "a")
+         (forged-fails? 13 9999 -1 0 ok-lut ebsets "a")
+         (forged-fails? 13 0 -1 0 bad-lut ebsets "a")
+         (forged-fails? 13 0 -1 0 unal-lut ebsets "a")
+         (forged-fails? 29 9 9999 0 ok-lut ebsets "a")
+         (forged-fails? 29 16 0 0 ok-lut ebsets "a")
+         (forged-fails? 29 9 0 9999 ok-lut ebsets "a")
+         (forged-fails? 24 9999 0 0 eluts ebsets "a")
+         (forged-fails? 25 9999 -2 0 eluts ebsets "a")
+         (forged-fails? 57 0 0 9999 eluts ebsets "a")
+         (forged-fails? 27 99 0 0 eluts ebsets "a")
+         (forged-fails? 28 0 0 9999 eluts ebsets "a")
+         (forged-fails? 30 (fxshl 99 16) 2 8 eluts ebsets "a")
+         (forged-fails? 30 0 16777218 8 eluts ebsets "a")
+         (forged-fails? 31 300 4096 8 eluts ebsets "a")
+         (forged-fails? 8 0 255 99 eluts ebsets "a")
+         (forged-fails? 2 99 1 0 eluts ebsets "a")
+         (forged-fails? 4 99 0 0 eluts ebsets "a")
+         (forged-fails? 14 9999 0 0 eluts ebsets "a")
+         (forged-rt-fails? 16 12 0 0 eluts ebsets "a")
+         (forged-rt-fails? 17 12 0 0 eluts ebsets "a")
+         (forged-rt-fails? 18 12 0 0 eluts ebsets "a")
+         (forged-rt-fails? 19 0 0 0 eluts ebsets "a"))))
+
+;; Verifies additional validator boundary seals: op=29 mode 0 + b&4, op=7 negative c, op=22 LR meta/lb0/c ranges,
+;; 22-bit PC ceiling, slot-0/4 and >=8 target invariants, start-rule bounds, and 12-bit/11-bit capture-ID widths.
+(def- verify-forged-bounds-seals? () -> bool
+  (let* ((eluts (i32-vec-make 0 0)) (ebsets (u8-vec-make 0 0))
+         (ok-lut (i32-vec-make 256 -1))
+         (lut-t0 (i32-vec-set (i32-vec-make 256 -1) 97 0))
+         (lut-t4 (i32-vec-set (i32-vec-make 256 -1) 97 4))
+         (mk-lr-meta (lambda ((m0 i64) (m1 i64) (cch i64) (lb0 i64)) -> i32-vec
+                       (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 260 -1) 0 m0) 1 m1) 2 cch) 3 lb0)))
+         ;; lb0 = 262144 overflows 18-bit lb0 field in flr-enter! into sch bits even when lb0+256 <= llen
+         (big-lb0-luts (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 262400 -1) 0 0) 1 0) 2 0) 3 262144))
+         (reject-fp? (lambda ((fp opt/FastPlan) (inp str)) -> bool
+                       (and (null (pf/seal-fastplan fp))
+                            (fx= (pf/fastout-err-code (pf/run-fast-vm fp inp 0 0 (peg/default-peg-limits))) 1))))
+         ;; Base valid 12-word code: pc=0 JMP 8, pc=4 END, pc=8 END
+         (base-c0 (i32-vec-set (i32-vec-set (i32-vec-make 12 0) 0 14) 1 8))
+         ;; Slot-0 invalid opcode (op0=1), non-END slot-4 (code[4]=1), rule-pcs targeting 0 or 4, start-rule OOB (-1 or nr)
+         (fp-bad-op0 (opt/make-fastplan (i32-vec-set (i32-vec-make 12 0) 0 1) ebsets eluts (vec) (vec) (i32-vec-make 1 8) 0 nil))
+         (fp-bad-op4 (opt/make-fastplan (i32-vec-set (copy-i32 (i32-vec-make 12 0) base-c0 0 12) 4 1) ebsets eluts (vec) (vec) (i32-vec-make 1 8) 0 nil))
+         (fp-rpc0 (opt/make-fastplan base-c0 ebsets eluts (vec) (vec) (i32-vec-make 1 0) 0 nil))
+         (fp-rpc4 (opt/make-fastplan base-c0 ebsets eluts (vec) (vec) (i32-vec-make 1 4) 0 nil))
+         (fp-sr-neg (opt/make-fastplan base-c0 ebsets eluts (vec) (vec) (i32-vec-make 1 8) -1 nil))
+         (fp-sr-hi (opt/make-fastplan base-c0 ebsets eluts (vec) (vec) (i32-vec-make 1 8) 1 nil))
+         ;; 22-bit PC ceiling: cl = 4194304 > 4194300 MUST be rejected immediately
+         ((huge-c !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 4194304 0) 0 14) 1 8))
+         (fp-huge (opt/make-fastplan huge-c ebsets eluts (vec) (vec) (i32-vec-make 1 8) 0 nil))
+         ;; 12-bit capture-ID width on op=86 (cc-id = 4096 with nc = 4097 overflows 12-bit cfg field)
+         (jg (must-compile (peg/peg-json-grammar-src))) (jfp (must-fastplan jg))
+         (jc0 (opt/fastplan-code jfp)) (jcl (i32-vec-len jc0)) (p57 (find-op jc0 8 jcl 57))
+         (op86-12bit-ok
+           (if (fx< p57 0) nil
+             (let* ((old-cid (i32-vec-ref jc0 (fx+ p57 1)))
+                    ((jc !i32-vec) (remap-pair-cid! (copy-i32 (i32-vec-make jcl 0) jc0 0 jcl) jc0 0 jcl old-cid 4096))
+                    (fp4096 (opt/make-fastplan jc (opt/fastplan-bsets jfp) (opt/fastplan-luts jfp) (opt/fastplan-lits jfp)
+                              (vec-make 4097 "p") (opt/fastplan-rule-pcs jfp) (opt/fastplan-start-rule jfp) nil)))
+               (reject-fp? fp4096 "{\"a\":1,\"b\":2}"))))
+         ;; 11-bit LR operator LUT width: opv = 2047 with nc = 2048 overflows 11-bit (opv+1) field in flr-fast-loop
+         (lr2047-luts (i32-vec-set (mk-lr-meta 0 0 0 4) 47 2047))
+         ((c-lr !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (copy-i32 (i32-vec-make 16 0) base-c0 0 12) 8 182) 9 8) 10 12) 11 0))
+         (fp-lr2047 (opt/make-fastplan c-lr ebsets lr2047-luts (vec) (vec-make 2048 "r") (i32-vec-make 1 8) 0 t))
+         ;; Skip-8 sentinel aliasing repro (d): @8 op=13 a=1073741824 b=-1, @12 op=4 a=9999 (OOB bset!), @16 op=14 a=12
+         ((c-sk8 !i32-vec)
+          (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
+            (copy-i32 (i32-vec-make 20 0) base-c0 0 12) 8 13) 9 1073741824) 10 -1) 12 4) 13 9999) 16 14) 17 12))
+         (fp-sk8 (opt/make-fastplan c-sk8 ebsets ok-lut (vec) (vec) (i32-vec-make 1 8) 0 nil))
+         ;; Forged CUT vs RET plans (0 OOB traps; CUT sets tag=5 without writing 4194303 sentinel into saved PC):
+         ;; (1) CHOICE 20 -> CUT -> RET -> FAIL (returns to pc=20 FAIL -> ec=1, 0 traps!)
+         ((c-cut1 !i32-vec)
+          (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
+            (copy-i32 (i32-vec-make 24 0) base-c0 0 12) 8 15) 9 20) 12 21) 16 23) 20 20))
+         (fp-cut1 (opt/make-fastplan c-cut1 ebsets eluts (vec) (vec) (i32-vec-make 1 8) 0 nil))
+         ;; (2) CALL 16 (rpc=12) -> FAIL -> CUT -> RET (CALL tag=4 untouched by CUT -> RET to pc=12 FAIL -> ec=1, 0 traps!)
+         ((c-cut2 !i32-vec)
+          (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
+            (copy-i32 (i32-vec-make 24 0) base-c0 0 12) 8 22) 9 16) 10 12) 12 20) 16 21) 20 23))
+         (fp-cut2 (opt/make-fastplan c-cut2 ebsets eluts (vec) (vec) (i32-vec-make 1 8) 0 nil))
+         ;; (3) CHOICE 20 -> CUT -> FAIL -> END (CUT disables choice frame so FAIL does NOT jump to pc=20 END -> ec=1!)
+         ((c-cut3 !i32-vec)
+          (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
+            (copy-i32 (i32-vec-make 24 0) base-c0 0 12) 8 15) 9 20) 12 21) 16 20))
+         (fp-cut3 (opt/make-fastplan c-cut3 ebsets eluts (vec) (vec) (i32-vec-make 1 8) 0 nil))
+         (dlim (peg/default-peg-limits)))
+    (and ;; 1. op=29 mode 0 + b&4 with invalid c MUST fail closed
+         (forged-fails? 29 1 4 9999 ok-lut ebsets "a")
+         (forged-fails? 29 1 4 0 ok-lut ebsets "a")
+         ;; 2. op=7 negative c MUST fail closed
+         (forged-fails? 7 0 1 -1 eluts ebsets " ")
+         (forged-fails? 7 0 1 -99 eluts ebsets " ")
+         ;; 3. op=22 hi=5,6 negative/overflow m0, m1, cch MUST fail closed
+         (forged-fails? 182 8 12 0 (mk-lr-meta -1 0 0 4) ebsets "1")
+         (forged-fails? 182 8 12 0 (mk-lr-meta 67108864 0 0 4) ebsets "1")
+         (forged-fails? 182 8 12 0 (mk-lr-meta 0 -1 0 4) ebsets "1")
+         (forged-fails? 182 8 12 0 (mk-lr-meta 0 67108864 0 4) ebsets "1")
+         (forged-fails? 182 8 12 0 (mk-lr-meta 0 0 -1 4) ebsets "1")
+         (forged-fails? 182 8 12 0 (mk-lr-meta 0 0 256 4) ebsets "1")
+         (forged-fails? 214 8 12 0 (mk-lr-meta -1 0 0 4) ebsets "1")
+         ;; 4. op=22 hi=5,6 c < 0 and lb0 >= 262144 overflow MUST fail closed
+         (forged-fails? 182 8 12 -4 (mk-lr-meta 0 0 0 4) ebsets "1")
+         (forged-fails? 182 8 12 0 big-lb0-luts ebsets "1")
+         ;; 5. 22-bit PC cl ceiling (> 4194300)
+         (reject-fp? fp-huge "a")
+         ;; 6. Slot-0/4 and >=8 target invariants (JMP 0/4, LUT target 0/4, rule-pcs 0/4, bad code[0]/code[4])
+         (reject-fp? fp-bad-op0 "a") (reject-fp? fp-bad-op4 "a")
+         (reject-fp? fp-rpc0 "a") (reject-fp? fp-rpc4 "a")
+         (forged-fails? 14 0 0 0 eluts ebsets "a")
+         (forged-fails? 14 4 0 0 eluts ebsets "a")
+         (forged-fails? 13 0 -1 0 lut-t0 ebsets "a")
+         (forged-fails? 13 0 -1 0 lut-t4 ebsets "a")
+         ;; 7. start-rule bounds
+         (reject-fp? fp-sr-neg "a") (reject-fp? fp-sr-hi "a")
+         ;; 8. 12-bit op=86 and 11-bit LR LUT capture-ID widths
+         op86-12bit-ok (reject-fp? fp-lr2047 "1+2")
+         ;; 9. lb sentinel aliasing: negative a/b (-2) and bit-30 (1073741824) on op=13 & op=29 MUST fail closed
+         (forged-fails? 13 -2 -1 0 ok-lut ebsets "a")
+         (forged-fails? 13 1073741824 -1 0 ok-lut ebsets "a")
+         (forged-fails? 29 1 1073741826 16 ok-lut ebsets "a")
+         (forged-fails? 29 1 -2 16 ok-lut ebsets "a")
+         (reject-fp? fp-sk8 "a")
+         ;; 10. CUT (op=21) tag=5 safety: CHOICE->CUT->RET, CALL->CUT->RET, and CHOICE->CUT->FAIL all exit ec=1 with 0 OOB traps
+         (fx= (pf/fastout-err-code (pf/run-fast-vm fp-cut1 "a" 0 0 dlim)) 1)
+         (fx= (pf/fastout-err-code (pf/run-fast-vm fp-cut2 "a" 0 0 dlim)) 1)
+         (fx= (pf/fastout-err-code (pf/run-fast-vm fp-cut3 "a" 0 0 dlim)) 1)
+         ;; 11. Forged ValidatedGrammar (start-idx=-1, cinl=[0]) MUST be rejected by compile-and-seal-fastplan -> nil
+         (let ((bad-vg (syn/make-validatedgrammar (vec (syn/make-pegrule "S" (syn/PLit "a"))) (map "S" 0) -1
+                         (i32-vec-make 1 0) (i32-vec-make 1 0) (i32-vec-make 8 0) nil)))
+           (null (pf/compile-and-seal-fastplan bad-vg 'all 65536 (i32-vec-make 1 0))))
+         ;; 12. Preverified op=27 negative descriptor capture-ID bounds (w3 & w4 all 5 10-bit fields < nc)
+         (desc-cid-seals?))))
+
+;; Verifies op=27 preverified object descriptor rejects out-of-range capture IDs across all 5 packed 10-bit fields in w3/w4.
+(def- desc-cid-seals? () -> bool
+  (let* ((mk-fp (lambda ((w3 i64) (w4 i64)) -> opt/FastPlan
+                  (let* (((c0 !i32-vec) (i32-vec-make 20 0))
+                         ((c1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set c0 0 14) 1 8) 8 27))
+                         ((c2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set c1 10 1) 11 1147) 12 (fx- -12 (fxshl 256 5))))
+                         ((l0 !i32-vec) (i32-vec-make 261 -1))
+                         ((l1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set l0 256 262144) 257 0) 258 0))
+                         ((l2 !i32-vec) (i32-vec-set (i32-vec-set l1 259 w3) 260 w4)))
+                    (opt/make-fastplan c2 (u8-vec-make 0 0) l2 (vec) (vec "x") (i32-vec-make 1 8) 0 nil)))))
+    (and (not (null (pf/seal-fastplan (mk-fp 0 0))))
+         (null (pf/seal-fastplan (mk-fp 1 0)))
+         (null (pf/seal-fastplan (mk-fp 1024 0)))
+         (null (pf/seal-fastplan (mk-fp 1048576 0)))
+         (null (pf/seal-fastplan (mk-fp 0 1)))
+         (null (pf/seal-fastplan (mk-fp 0 1024))))))
+
+;; Verifies all table-free span kinds (k=1..6) pass both sealed execution and direct run-fast-vm / seal-fastplan with nsets=0.
+(def- verify-table-free-spans? () -> bool
+  (let* ((g-rng (must-compile "S <- [a-z]*\n"))
+         (g-asc (must-compile "S <- [\\x00-\\x7f]+\n"))
+         (g-ws (must-compile "S <- [ \\t\\r\\n]*\n"))
+         (g-nb (must-compile "S <- [^x]*\n"))
+         (g-ht (must-compile "S <- [^<>&\"]*\n"))
+         (g-js (must-compile "S <- '\"' (!'\"' !'\\\\' .)* '\"'\n"))
+         (lim (peg/default-peg-limits))
+         (chk (lambda ((g peg/PegGrammar) (inp str) (want-end i64)) -> bool
+                (let* ((fp (must-fastplan g))
+                       (o1 (pf/run-fast-vm fp inp 0 (opt/fastplan-start-rule fp) lim))
+                       (m1 (peg/peg-match? g inp))
+                       (p1 (match (peg/peg-parse g inp) ((r/Ok nd) (fx= (peg/pegnode-end nd) want-end)) ((r/Err _) nil))))
+                  (and (not (null (pf/seal-fastplan fp))) (fx= (pf/fastout-err-code o1) 0)
+                       (fx= (pf/fastout-end-pos o1) want-end) m1 p1)))))
+    (and (chk g-rng "abc" 3) (chk g-rng "" 0)
+         (chk g-asc "abc" 3) (chk g-asc "hello 123" 9)
+         (chk g-ws " \t\r\n" 4) (chk g-ws "" 0)
+         (chk g-nb "abc" 3) (chk g-ht "hello world" 11)
+         (chk g-js "\"hello\"" 7))))
+
+;; Verifies EV_PAIR2 duplicate key==value interning, hybrid has-lr hpool depth, truncated EV_PAIR2, and 11-bit pcid guard.
+(def- verify-pair2-invariants? () -> bool
+  (let* ((jg (must-compile (peg/peg-json-grammar-src)))
+         (hg (must-compile (hybrid-lr-obj-src)))
+         (po (peg/default-parse-opts))
+         (kv-inp "{\"k1\":\"k1\",\"same\":\"same\",\"longkey12345\":\"longkey12345\",\"a1234567890123456\":\"a1234567890123456\"}")
+         (r-kv-hi (peg/peg-parse-opts jg kv-inp po))
+         (r-kv-lo (peg/peg-parse-opts jg kv-inp (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4095))))
+         (kv-ok (match r-kv-hi ((r/Ok a) (match r-kv-lo ((r/Ok b) (node-eq? a b)) (_ nil))) (_ nil)))
+         ;; Hybrid has-lr=true + JSON object EV_PAIR2 hpool depth enforcement (n >= 32 -> p2 ON, Obj -> Pair -> Str = depth 3)
+         (h-inp "{\"a\":\"a\",\"b\":\"c\",\"d\":\"e\",\"f\":\"g\",\"h\":\"i\"}")
+         (h-po2 (peg/pegparseopts-with-limits po (peg/peglimits-with-max-ast-depth (peg/default-peg-limits) 2)))
+         (h-po3 (peg/pegparseopts-with-limits po (peg/peglimits-with-max-ast-depth (peg/default-peg-limits) 3)))
+         (h-ok (and (match (peg/peg-parse-opts hg h-inp h-po2) ((r/Err _) t) ((r/Ok _) nil))
+                    (match (peg/peg-parse-opts hg h-inp h-po3) ((r/Ok nd) (fx= (count-nodes nd) 17)) ((r/Err _) nil))))
+         ;; Truncated EV_PAIR2 (tag 5 at final capture slot, nx >= clen) returns Err ""
+         (tcap (i64-vec-set (i64-vec-make 4 0) 3 (fxor 720575940379279360 (fxor 0 (fxshl 1 27)))))
+         (tr-nolr (pf/build-ast-flat64 (vec "k" "v" "p") "ab" tcap 4 100 100 1000 'leaf nil))
+         (tr-lr (pf/build-ast-flat64 (vec "k" "v" "p") "ab" tcap 4 100 100 1000 'leaf t))
+         (tr-ok (and (match tr-nolr ((r/Err s) (equal s "")) (_ nil))
+                     (match tr-lr ((r/Err s) (equal s "")) (_ nil))))
+         ;; Direct EV_PAIR2 with has-lr=true respects exact dn+3 count (Ok at max-n=3, Err at max-n=2) and hpool height=2 (wrapped by EV_WRAP2 -> height=3: Ok at max-d=3, Err at max-d=2)
+         (pcap (i64-vec-set (i64-vec-set (i64-vec-make 5 0) 3 (fxor 720575940379279360 (fxor 0 (fxshl 3 27))))
+                 4 (fxor 1 (fxor (fxshl 3 16) (fxor (fxshl 1 32) (fxshl 2 46))))))
+         (wcap (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 7 0)
+                                                        3 (fxor 720575940379279360 (fxor 0 (fxshl 3 27))))
+                                           4 (fxor 1 (fxor (fxshl 3 16) (fxor (fxshl 1 32) (fxshl 2 46)))))
+                              5 (fxor 0 (fxshl 1 27)))
+                 6 (fxor 432345564227567616 (fxor 0 (fxor (fxshl 7 27) (fxshl 2 43))))))
+         (p-ok2 (and (match (pf/build-ast-flat64 (vec "k" "v" "p") "abc:def" pcap 5 3 2 1000 'leaf t) ((r/Ok bt) (fx= (vec-ref bt 1) 3)) (_ nil))
+                     (match (pf/build-ast-flat64 (vec "k" "v" "p") "abc:def" pcap 5 2 2 1000 'leaf t) ((r/Err _) t) (_ nil))
+                     (match (pf/build-ast-flat64 (vec "k" "v" "p") "abc:def" wcap 7 100 3 1000 'leaf t) ((r/Ok _) t) (_ nil))
+                     (match (pf/build-ast-flat64 (vec "k" "v" "p") "abc:def" wcap 7 100 2 1000 'leaf t) ((r/Err _) t) (_ nil))))
+         (p-err1 (match (pf/build-ast-flat64 (vec "k" "v" "p") "abc:def" pcap 5 100 1 1000 'leaf t) ((r/Err _) t) (_ nil)))
+         ;; 11-bit pcid guard: rewriting Pair open+close+rpk cid to 2048 on n>=32 input (p2 ON!) must NEVER emit tag-5
+         (jfp (must-fastplan jg)) (jc0 (opt/fastplan-code jfp)) (jcl (i32-vec-len jc0))
+         (p57 (find-op jc0 8 jcl 57))
+         (pcid-ok
+           (if (fx< p57 0) nil
+             (let* ((old-cid (i32-vec-ref jc0 (fx+ p57 1)))
+                    ((jc !i32-vec) (copy-i32 (i32-vec-make jcl 0) jc0 0 jcl))
+                    ((jc2 !i32-vec) (remap-pair-cid! jc jc0 0 jcl old-cid 2048))
+                    (cn2050 (vec-set (vec-make 2050 "p") 2048 "pair2048"))
+                    (fp2048 (opt/make-fastplan jc2 (opt/fastplan-bsets jfp) (opt/fastplan-luts jfp)
+                              (opt/fastplan-lits jfp) cn2050 (opt/fastplan-rule-pcs jfp) (opt/fastplan-start-rule jfp) nil))
+                    (out (pf/run-fast-vm fp2048 "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6}" 0 0 (peg/default-peg-limits)))
+                    (cln (pf/fastout-cap-len out)) (clog (pf/fastout-cap-log out)))
+               (and (fx= (pf/fastout-err-code out) 0) (not (has-tag5? clog 3 cln)))))))
+    (and kv-ok h-ok tr-ok p-ok2 p-err1 pcid-ok)))
+
+;; Returns true iff capture tape clog[i..n) contains any EV_PAIR2 (tag 5) event.
+(def- has-tag5? ((clog i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((fx= (fxshr (i64-vec-ref clog i) 57) 5) t)
+    (t (has-tag5? clog (fx+ i 1) n))))
+
+;; O(n) strbuf builder for JSON object with n unique short pairs ("k<i>":"v<i>") exercising EV_PAIR2 slow-insert path.
+(def- mk-uniq-pairs-loop ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb "}"))
+    (let* ((s (str i))
+           ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb (if (fx= i 0) "{\"k" ",\"k")) s))
+           ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb1 "\":\"v") s) "\"")))
+      (mk-uniq-pairs-loop sb2 (fx+ i 1) n))))
+
+;; Builds JSON object with n unique short key/value pairs in O(n) time via strbuf.
+(def- mk-uniq-pairs ((n i64)) -> str (mk-uniq-pairs-loop (strbuf-new (fx* n 16)) 0 n))
+
+;; Verifies exact capture-limit parity between compacted and uncompacted FastPlan under speculative backtracking peak occupancy.
+(def- bt-cap-check? ((g peg/PegGrammar) (inp str) (mn i64) (want-off i64)) -> bool
+  (let* ((lim (peg/peglimits-with-max-nodes (peg/peglimits-with-max-steps (peg/default-peg-limits) 10000000) mn))
+         (po (peg/pegparseopts-with-limits (peg/default-parse-opts) lim)))
+    (match (peg/peg-parse-opts g inp po)
+      ((r/Ok nd) (and (fx< want-off 0) (fx= (peg/pegnode-end nd) (string-length inp))))
+      ((r/Err e) (and (fx>= want-off 0) (fx= (peg/pegerror-offset e) want-off)
+                      (equal (car (peg/pegerror-expected e)) "limit: max-nodes capture limit exceeded"))))))
+
+;; Verifies max-stack-depth parity across numeric (p28/p60), escaped (k=26/k=52/101/2711/wide), and nested containers.
+(def- stack-depth-p2-parity? ((jg peg/PegGrammar)) -> bool
+  (let* ((mk-d8 (lambda ((k i64) (tail str)) -> str (cat (rep-s "[" 6) (cat "{" (cat (rep-s "\"\":1," k) (cat tail (rep-s "]" 6)))))))
+         (p28 (mk-d8 28 "\"\":1}")) (p60 (mk-d8 60 "\"\":1}"))
+         (e26 (mk-d8 26 "\"\":\"\\n\"}")) (e52 (mk-d8 52 "\"\":\"\\n\"}")) (em26 (mk-d8 26 "\"\":\"\\n\\t\\r\\b\\f\"}"))
+         (e101 (mk-d8 26 (cat "\"\":\"" (cat (rep-s "\\n" 101) "\"}"))))
+         (e2711 (mk-d8 26 (cat "\"\":\"" (cat (rep-s "\\n" 2711) "\"}"))))
+         (e70k (mk-d8 26 (cat "\"\":\"" (cat (rep-s "\\n" 35000) "\"}"))))
+         (nest-esc (cat "[[[{\"s\":\"" (cat (rep-s "\\n" 200) "\",\"k\\n\":1}]]]")))
+         (wide-nest (cat "[{\"s\":\"" (cat (rep-s "\\n" 35000) "\"}]")))
+         (p490-emp (cat "[[[{" (cat (rep-s "\"s\":\"\"," 490) "\"a\":1}]]]")))
+         (p490-esc (cat "[[[{" (cat (rep-s "\"s\":\"\\n\"," 490) "\"a\":1}]]]")))
+         (n28 (cat "[{" (cat (rep-s "\"\":1," 35) "\"a\":[[[[[1]]]]]}]")))
+         (ok-at (lambda ((inp str) (dep i64) (mn i64) (ms i64)) -> bool
+                  (let* ((l0 (peg/peglimits-with-max-stack-depth (peg/default-peg-limits) dep))
+                         (l0b (if (fx> mn 0) (peg/peglimits-with-max-nodes l0 mn) l0))
+                         (l1 (if (fx> ms 0) (peg/peglimits-with-max-steps l0b ms) l0b))
+                         (po (peg/pegparseopts-with-limits (peg/default-parse-opts) l1))
+                         (n (string-length inp)))
+                    (and (fx= (vm/vm-match-at jg inp 0 po) n)
+                         (match (peg/peg-parse-opts jg inp po) ((r/Ok nd) (fx= (peg/pegnode-end nd) n)) ((r/Err _) nil)))))))
+    (and (ok-at p28 8 4095 0) (ok-at p28 8 4096 0) (ok-at p28 8 4096 1263) (ok-at p28 8 4096 1264)
+         (ok-at p60 8 4095 0) (ok-at p60 8 4096 0)
+         (ok-at e26 8 4095 0) (ok-at e26 8 4096 0) (ok-at e26 8 4096 1207) (ok-at e26 8 4096 1208)
+         (ok-at e52 8 4095 0) (ok-at e52 8 4096 0) (ok-at e52 8 4096 2247) (ok-at e52 8 4096 2248)
+         (ok-at em26 8 4095 0) (ok-at em26 8 4096 0)
+         (ok-at e101 8 4095 2808) (ok-at e101 8 4096 2808) (ok-at e101 8 4095 2807) (ok-at e101 8 4096 2807)
+         (ok-at e2711 8 4095 100000000) (ok-at e2711 8 4096 100000000)
+         (ok-at e70k 8 4095 100000000) (ok-at e70k 8 4096 100000000)
+         (fx= (string-length nest-esc) 422) (ok-at nest-esc 64 0 2000)
+         (ok-at nest-esc 64 4095 1681) (ok-at nest-esc 64 4096 1681)
+         (ok-at nest-esc 64 4095 1684) (ok-at nest-esc 64 4096 1684)
+         (fx= (string-length p490-emp) 3443) (ok-at p490-emp 64 4095 6000) (ok-at p490-emp 64 4096 6000)
+         (fx= (string-length p490-esc) 4423) (ok-at p490-esc 64 4095 10000) (ok-at p490-esc 64 4096 10000)
+         (fx= (string-length wide-nest) 70010)
+         (ok-at wide-nest 8 4095 300000) (ok-at wide-nest 8 4096 300000)
+         ;; Low max-stack-depth object doc exercising 3-event capture emission (femit-cap3-go! / fcap-pushn!)
+         (let* ((obj3 "[[[{\"a\":{\"x\":1},\"b\":2}]]]")
+                (po8 (peg/pegparseopts-with-limits (peg/default-parse-opts)
+                       (peg/peglimits-with-max-stack-depth (peg/default-peg-limits) 8)))
+                (want3 "(Json 0..25 (array 0..25 (array 1..24 (array 2..23 (object 3..22 (pair 4..15 (string 4..7 \"\\\"a\\\"\") (object 8..15 (pair 9..14 (string 9..12 \"\\\"x\\\"\") (number 13..14 \"1\")))) (pair 16..21 (string 16..19 \"\\\"b\\\"\") (number 20..21 \"2\")))))))"))
+           (and (ok-at obj3 8 0 0)
+                (match (peg/peg-parse-opts jg obj3 po8)
+                  ((r/Ok nd) (equal (peg/peg-format-ast nd) want3))
+                  ((r/Err _) nil))))
+         (ok-at n28 8 4095 0) (ok-at n28 8 4096 0))))
+
+;; Verifies monotonic max-steps behavior across compaction threshold (mn=4095 vs 4096) on array-only backtracking grammars.
+(def- array-bt-mono? () -> bool
+  (let* ((g14 (must-compile (cat "Root <- " (cat (rep-s "'x'* '!' / " 14) (cat "'x'* WS Value WS\n" (peg/peg-json-grammar-src))))))
+         (g40 (must-compile (cat "Root <- " (cat (rep-s "'x'* '!' / " 40) (cat "'x'* WS Value WS\n" (peg/peg-json-grammar-src))))))
+         (ok-pm (lambda ((g peg/PegGrammar) (inp str) (mn i64) (ms i64)) -> bool
+                  (let* ((lim (peg/peglimits-with-max-steps (peg/peglimits-with-max-nodes (peg/peglimits-with-max-stack-depth (peg/default-peg-limits) 64) mn) ms))
+                         (po (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+                         (n (string-length inp)))
+                    (and (fx= (vm/vm-match-at g inp 0 po) n)
+                         (match (peg/peg-parse-opts g inp po) ((r/Ok nd) (fx= (peg/pegnode-end nd) n)) ((r/Err _) nil))))))
+         (a1 "xxx[1,1,1,1,1,1,1]")
+         (a2 (cat (rep-s "x" 120) "[1,2,3,4,5,6,7,8]"))
+         (o1 (cat (rep-s "x" 60) (cat "[" (cat (rep-s "1," 49) "1]")))))
+    (and (ok-pm g14 a1 4095 143) (ok-pm g14 a1 4095 144) (ok-pm g14 a1 4095 145)
+         (ok-pm g14 a1 4096 143) (ok-pm g14 a1 4096 144) (ok-pm g14 a1 4096 145)
+         (ok-pm g14 a2 4095 1896) (ok-pm g14 a2 4096 1896)
+         (ok-pm g14 a2 4095 1897) (ok-pm g14 a2 4096 1897)
+         (not (ok-pm g14 a2 4095 1895)) (not (ok-pm g14 a2 4096 1895))
+         (not (ok-pm g40 o1 4095 2788)) (not (ok-pm g40 o1 4096 2788))
+         (ok-pm g40 o1 4095 2789) (ok-pm g40 o1 4096 2789))))
+
+;; Verifies mixed docs and long escaped strings avoid re-parse and keep capture logs bounded under compaction.
+(def- no-double-parse-p2? ((jg peg/PegGrammar)) -> bool
+  (let* ((jfp (must-fastplan jg))
+         (mix-s (cat "{\"id\":1,\"v\":[" (cat (rep-s "[-1,-2]," 1000) "[-1,-2]]}")))
+         (lim-8n (peg/peglimits-with-max-steps (peg/default-peg-limits) (fx* 8 (string-length mix-s))))
+         (fo-8n (pf/run-fast-vm jfp mix-s 0 0 lim-8n))
+         (mix-c (cat "{\"id\":1,\"v\":[" (cat (rep-s "[1]," 2800) "1]}")))
+         (lim-c (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096))
+         (fo-c (pf/run-fast-vm jfp mix-c 0 0 lim-c))
+         (esc3k (cat "{\"a\":1,\"b\":2,\"c\":3,\"s\":\"" (cat (rep-s "\\n" 3000) "\"}")))
+         (fo-e3k (pf/run-fast-vm jfp esc3k 0 0 lim-c))
+         (esc70k (cat "{\"a\":1,\"s\":\"" (cat (rep-s "\\n" 35000) "\"}")))
+         (fo-e70k (pf/run-fast-vm jfp esc70k 0 0 (peg/peglimits-with-max-steps (peg/default-peg-limits) 100000000)))
+         (fo-ecap (pf/run-fast-vm jfp (cat "[[[[[[{" (cat "\"a\":\"" (cat (rep-s "\\n" 200) "\"}]]]]]]"))) 0 0
+                    (peg/peglimits-with-max-steps (peg/peglimits-with-max-stack-depth (peg/default-peg-limits) 8) 600)))
+         (fo-e2s (pf/run-fast-vm jfp (cat "{\"a\":\"" (cat (rep-s "\\n" 200) (cat "\",\"b\":\"" (cat (rep-s "\\n" 200) "\"}")))) 0 0
+                   (peg/peglimits-with-max-steps (peg/default-peg-limits) 1500)))
+         (dg (must-compile (cat "Root <- WS Value WS (<a: <b: <c: <d: <e: <f: <g: 'z'>>>>>>>)*\n" (peg/peg-json-grammar-src))))
+         (d-inp (cat (cat "{" (cat (rep-s "\"\":1," 1330) "\"z\":0}")) (rep-s "z" 860)))
+         (fo-d (pf/run-fast-vm (must-fastplan dg) d-inp 0 0 lim-c)))
+    (and (fx= (pf/fastout-err-code fo-8n) 0) (has-tag5? (pf/fastout-cap-log fo-8n) 3 (pf/fastout-cap-len fo-8n))
+         (fx= (pf/fastout-err-code fo-c) 0) (has-tag5? (pf/fastout-cap-log fo-c) 3 (pf/fastout-cap-len fo-c))
+         (fx= (pf/fastout-err-code fo-e3k) 0) (has-tag5? (pf/fastout-cap-log fo-e3k) 3 (pf/fastout-cap-len fo-e3k))
+         (fx<= (pf/fastout-cap-len fo-e3k) 24) (fx<= (i64-vec-len (pf/fastout-cap-log fo-e3k)) 4096)
+         (fx= (pf/fastout-err-code fo-e70k) 0) (fx<= (pf/fastout-cap-len fo-e70k) 24)
+         (fx<= (i64-vec-len (pf/fastout-cap-log fo-e70k)) 32768)
+         (fx= (pf/fastout-err-code fo-ecap) 2) (fx= (pf/fastout-err-code fo-e2s) 2)
+         (fx= (pf/fastout-err-code fo-d) 4) (stack-depth-p2-parity? jg) (array-bt-mono?))))
+
+;; Verifies targeted runtime mutant killers: malformed nested pair, depth bomb, >65535B WS gap,
+;; 15..21B interner length/middle-7B/bucket collisions, PAIR2 slow-path & has-lr node counts, cf=6 gating, ek=3 bailout, and 2nd EV_WRAP2 depth.
+(def- verify-mutant-killers? () -> bool
+  (let* ((jg (must-compile (peg/peg-json-grammar-src)))
+         (hg (must-compile (hybrid-lr-obj-src)))
+         (ag (must-compile (stmt-arith-src)))
+         (po (peg/default-parse-opts))
+         ;; Malformed nested pair [{"a"X1}] fails at exact offset 5
+         (nest-err-ok (match (peg/peg-parse-opts jg "[{\"a\"X1}]" po) ((r/Err e) (fx= (peg/pegerror-offset e) 5)) ((r/Ok _) nil)))
+         ;; Nested container depth beyond bounded ndep<=2 + tight max-stack-depth abort
+         (dep-a (match (peg/peg-parse-opts jg "[0,[0,[0,{\"a\":1,\"b\":[true,false,null]}]]]" po) ((r/Ok _) t) ((r/Err _) nil)))
+         (d8 (cat (rep-s "[0," 8) (cat "1" (rep-s "]" 8))))
+         (dep-b (match (peg/peg-parse-opts jg d8 po) ((r/Ok _) t) ((r/Err _) nil)))
+         (dep-c (match (peg/peg-parse-opts jg d8
+                         (peg/pegparseopts-with-limits po (peg/peglimits-with-max-stack-depth (peg/default-peg-limits) 8)))
+                  ((r/Err e) (equal (car (peg/pegerror-expected e)) "limit: max-stack-depth exceeded")) ((r/Ok _) nil)))
+         ;; EV_PAIR2 >65535 B whitespace gap between key and value on comma-separated & trailing pair falls back cleanly (max-n >= n/4 -> p2 ON!)
+         (ws-inp (cat "{\"a\":" (cat (rep-s " " 65540) "1,\"b\":2}")))
+         (ws-hi (peg/peg-parse-opts jg ws-inp (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 20000))))
+         (ws-lo (peg/peg-parse-opts jg ws-inp (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4095))))
+         (wsgap-ok (match ws-hi ((r/Ok a) (match ws-lo ((r/Ok b) (node-eq? a b)) (_ nil))) (_ nil)))
+         ;; Half-cap retry parity: n=11203, max-n=4096 >= n/4 (p2 ON, ec=8196); 2800 "[1]," elements emit 8406 captures > 8196 (ec=4),
+         ;; triggering clean retry (max-cap=16392) which succeeds with err-code=0 and cap-len > 8196
+         (hc-inp (cat "[" (cat (rep-s "[1]," 2800) "1]")))
+         (hc-fo (pf/run-fast-vm (must-fastplan jg) hc-inp 0 0 (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096)))
+         ;; Tight max-nodes=4096 capture-limit parity between compacted and uncompacted FastPlan
+         ;; on top-level AND nested-in-array EV_PAIR2 objects + 3-capture/byte suffix:
+         ;; 100 pairs (200 p2 words, 400 non-p2 words) + 5370 'z's (16110 words) -> p2 fits (<=16392) while non-p2 exceeds max-cap (>16392);
+         ;; both top-level {...} and nested [{...}] (via fsep-nested! setting bit 31 saw-p2) MUST retry and return ec=4 matching max-nodes=4095!
+         (cap-p2-g (must-compile (cat "Root <- WS Value WS (<a: <b: 'z'>>)*\n" (peg/peg-json-grammar-src))))
+         (cap-p2-inp (cat (cat "{" (cat (rep-s "\"a\":1," 99) "\"z\":0}")) (rep-s "z" 5370)))
+         (cap-p2-fo (pf/run-fast-vm (must-fastplan cap-p2-g) cap-p2-inp 0 0 (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096)))
+         (nest-p2-inp (cat (cat "[{" (cat (rep-s "\"a\":1," 99) "\"z\":0}]")) (rep-s "z" 5370)))
+         (nest-p2-fo (pf/run-fast-vm (must-fastplan cap-p2-g) nest-p2-inp 0 0 (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096)))
+         (nest-p2-lo (pf/run-fast-vm (must-fastplan cap-p2-g) nest-p2-inp 0 0 (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4095)))
+         ;; Backtracking peak capture occupancy parity: failed '!' branch pushes >16K speculative captures then rolls back
+         ;; to tiny live cap-len before succeeding via 'z'*; monotonic clen-v MUST trigger clean retry on BOTH top-level
+         ;; and array-nested EV_PAIR2 objects with exact single-node boundary offsets across 4095..16384!
+         (bt-cap-g (must-compile (cat "Root <- WS Value WS ((<a: <b: 'z'>>)* '!' / 'z'*)\n" (peg/peg-json-grammar-src))))
+         (bt-cap-ok (and (bt-cap-check? bt-cap-g nest-p2-inp 4095 5930)
+                         (bt-cap-check? bt-cap-g nest-p2-inp 4096 5931)
+                         (bt-cap-check? bt-cap-g nest-p2-inp 4127 5973)
+                         (bt-cap-check? bt-cap-g nest-p2-inp 4128 -1)
+                         (bt-cap-check? bt-cap-g nest-p2-inp 5000 -1)
+                         (bt-cap-check? bt-cap-g nest-p2-inp 8192 -1)
+                         (bt-cap-check? bt-cap-g nest-p2-inp 16384 -1)
+                         (bt-cap-check? bt-cap-g cap-p2-inp 4095 5929)
+                         (bt-cap-check? bt-cap-g cap-p2-inp 4096 5930)
+                         (bt-cap-check? bt-cap-g cap-p2-inp 4126 5970)
+                         (bt-cap-check? bt-cap-g cap-p2-inp 4127 -1)
+                         (bt-cap-check? bt-cap-g cap-p2-inp 5000 -1)
+                         (bt-cap-check? bt-cap-g cap-p2-inp 8192 -1)
+                         (bt-cap-check? bt-cap-g cap-p2-inp 16384 -1)))
+         (hc-ok (and (fx= (pf/fastout-err-code hc-fo) 0) (fx> (pf/fastout-cap-len hc-fo) 8196)
+                     (fx= (pf/fastout-err-code cap-p2-fo) 4)
+                     (fx= (pf/fastout-err-code nest-p2-fo) 4)
+                     (fx= (pf/fastout-err-code nest-p2-lo) 4)
+                     bt-cap-ok (no-double-parse-p2? jg)
+                     (fx< (vm/vm-match-at cap-p2-g cap-p2-inp 0 (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096))) 0)
+                     (fx< (vm/vm-match-at cap-p2-g nest-p2-inp 0 (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096))) 0)))
+         ;; 15..21B interner length & middle-7B differentiation + bucket-145 collision + escapes + EOF boundaries
+         (i-inp (cat "{\"123456A890123\":\"123456B890123\","
+                     "\"123456789012345\":\"1234567890123456\","
+                     "\"1234567ABCDEFG8901234\":\"1234567XYZPQRS8901234\","
+                     "\"abcdefan\":\"abcdefca\","
+                     "\"e0\":\"\",\"e1\":\"x\",\"e7\":\"1234567\",\"e8\":\"12345678\",\"e14\":\"12345678901234\","
+                     "\"esc\":\"a\\nb\\tc\\\"d\\\\e\",\"u\":\"\\u0041\"}"))
+         (ri-hi (peg/peg-parse-opts jg i-inp po))
+         (ri-lo (peg/peg-parse-opts jg i-inp (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4095))))
+         (intern-ok (match ri-hi
+                      ((r/Ok a)
+                       (and (match ri-lo ((r/Ok b) (node-eq? a b)) (_ nil))
+                            (let* ((ps (peg/pegnode-children (vec-ref (peg/pegnode-children a) 0)))
+                                   (p0 (peg/pegnode-children (vec-ref ps 0)))
+                                   (p1 (peg/pegnode-children (vec-ref ps 1)))
+                                   (p2 (peg/pegnode-children (vec-ref ps 2)))
+                                   (p3 (peg/pegnode-children (vec-ref ps 3))))
+                              (and (not (equal (peg/pegnode-text (vec-ref p0 0)) (peg/pegnode-text (vec-ref p0 1))))
+                                   (not (equal (peg/pegnode-text (vec-ref p1 0)) (peg/pegnode-text (vec-ref p1 1))))
+                                   (not (equal (peg/pegnode-text (vec-ref p2 0)) (peg/pegnode-text (vec-ref p2 1))))
+                                   (not (equal (peg/pegnode-text (vec-ref p3 0)) (peg/pegnode-text (vec-ref p3 1))))))))
+                      ((r/Err _) nil)))
+         ;; EV_PAIR2 fast (>24B), compact short pairs, unique short pairs, AND hybrid has-lr exact dn+3 node counts (max-n >= n/4 -> p2 ON!)
+         (s-inp (cat "{" (cat (rep-s "\"a\":1," 1364) "\"b\":2}")))
+         (u-inp (mk-uniq-pairs 1600))
+         (pair2-cnt-ok
+           (and (match (peg/peg-parse-opts jg s-inp (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4097)))
+                  ((r/Ok nd) (fx= (count-nodes nd) 4097)) ((r/Err _) nil))
+                (match (peg/peg-parse-opts jg s-inp (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096)))
+                  ((r/Err e) (equal (car (peg/pegerror-expected e)) "limit: max-nodes exceeded")) ((r/Ok _) nil))
+                (match (peg/peg-parse-opts jg u-inp (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4802)))
+                  ((r/Ok nd) (fx= (count-nodes nd) 4802)) ((r/Err _) nil))
+                (match (peg/peg-parse-opts jg u-inp (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4801)))
+                  ((r/Err e) (equal (car (peg/pegerror-expected e)) "limit: max-nodes exceeded")) ((r/Ok _) nil))
+                ;; Explicit EV_PAIR2 tag-5 liveness check at max-n=5845 (>= n/4) proving p2 compaction runs without retrying
+                (let ((u-fo (pf/run-fast-vm (must-fastplan jg) u-inp 0 0 (peg/peglimits-with-max-nodes (peg/default-peg-limits) 5845))))
+                  (and (fx= (pf/fastout-err-code u-fo) 0) (has-tag5? (pf/fastout-cap-log u-fo) 3 (pf/fastout-cap-len u-fo))))
+                (match (peg/peg-parse-opts jg u-inp (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 5845)))
+                  ((r/Ok nd) (fx= (count-nodes nd) 4802)) ((r/Err _) nil))
+                ;; Hybrid has-lr EV_PAIR2 dn+3 exact count killer (4097 nodes on s-inp, n=8191 -> n/4=2047 <= 4096 -> p2 ON!)
+                (match (peg/peg-parse-opts hg s-inp (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4097)))
+                  ((r/Ok nd) (fx= (count-nodes nd) 4097)) ((r/Err _) nil))
+                (match (peg/peg-parse-opts hg s-inp (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096)))
+                  ((r/Err e) (equal (car (peg/pegerror-expected e)) "limit: max-nodes exceeded")) ((r/Ok _) nil))))
+         ;; Direct cf=6 pair2-ok gating killer: at max-nodes=4095 (pair2-ok=false), op=214 must NOT swallow multiple statements at once,
+         ;; so exact step counts match single-stmt execution at tight max-steps boundary on 120 statements
+         (afp (must-fastplan ag))
+         (cf6-inp (rep-s "1+2*3;" 120))
+         (cf6-fo-lo (pf/run-fast-vm afp cf6-inp 0 0 (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4095)))
+         (cf6-fo-hi (pf/run-fast-vm afp cf6-inp 0 0 (peg/default-peg-limits)))
+         (cf6-gate-ok (fx> (pf/fastout-steps-used cf6-fo-lo) (pf/fastout-steps-used cf6-fo-hi)))
+         ;; Direct flr-enter! ek=3 non-destructive headroom bailout killer: branch 1 writes 285 leaf captures (growing cap 128->192->288 and
+         ;; writing mk-ev-leaf(pos=284) into cap[287]=cap[caplen-1]), fails '!', and backtracks to pos=0; branch 2 emits 269 leaves (clen+16>=288)
+         ;; before entering cf=6 (op=214) at pos=273; ek=3 MUST ignore stale cap[287] (mutating ek=3 -> ek=1 reads stale leaf as sv and corrupts parse!)
+         (ek3-g (must-compile
+                  (cat "Program <- (<k: [a0-9+;]>)* '!' / (<k: 'a'>)* (WS Add WS ';' WS)+\n"
+                       "Add     <- <add: Add WS '+' WS Mul> / <sub: Add WS '-' WS Mul> / Mul\n"
+                       "Mul     <- <mul: Mul WS '*' WS Unary> / <div: Mul WS '/' WS Unary> / Unary\n"
+                       "Unary   <- <neg: '-' WS Unary> / Primary\n"
+                       "Primary <- '(' WS Add WS ')' / <num: [0-9]+>\n"
+                       "WS      <- [ \\t\\r\\n]*\n")))
+         (ek3-inp (cat (rep-s "a" 269) (rep-s "1+2;" 4)))
+         (ek3-ok (and (match (peg/peg-parse-opts ek3-g ek3-inp po)
+                        ((r/Ok nd) (fx= (count-nodes nd) 282)) ((r/Err _) nil))
+                      ;; Single-expr LR mid-parse bailout must preserve ek=1 bit when updating watermark (not return ek=0!)
+                      (match (peg/peg-compile-arith)
+                        ((r/Ok a1g)
+                         (let ((p-inp (cat "((1+2)*(3-4))" (rep-s "+((5+6)*(7-8))" 400))))
+                           (match (peg/peg-parse-opts a1g p-inp po)
+                             ((r/Ok nd) (fx= (peg/pegnode-end nd) (string-length p-inp))) ((r/Err _) nil))))
+                        ((r/Err _) nil))))
+         ;; 2nd EV_WRAP2 lookahead depth & node-count killers
+         (a4097 (cat (rep-s "1+2*3;" 819) "1;"))
+         (wrap2-cnt-ok (and (match (peg/peg-parse-opts ag "3;1+2*3;1;1;1;1;"
+                                     (peg/pegparseopts-with-limits po (peg/peglimits-with-max-ast-depth (peg/default-peg-limits) 2)))
+                              ((r/Err e) (equal (car (peg/pegerror-expected e)) "limit: max-ast-depth exceeded")) ((r/Ok _) nil))
+                            (match (peg/peg-parse-opts ag "3;1+2*3;1;1;1;1;"
+                                     (peg/pegparseopts-with-limits po (peg/peglimits-with-max-ast-depth (peg/default-peg-limits) 3)))
+                              ((r/Ok nd) (fx= (count-nodes nd) 11)) ((r/Err _) nil))
+                            (match (peg/peg-parse-opts ag a4097
+                                     (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4097)))
+                              ((r/Ok nd) (fx= (count-nodes nd) 4097)) ((r/Err _) nil))
+                            (match (peg/peg-parse-opts ag a4097
+                                     (peg/pegparseopts-with-limits po (peg/peglimits-with-max-nodes (peg/default-peg-limits) 4096)))
+                              ((r/Err e) (equal (car (peg/pegerror-expected e)) "limit: max-nodes exceeded")) ((r/Ok _) nil)))))
+    (and nest-err-ok dep-a dep-b dep-c wsgap-ok hc-ok intern-ok pair2-cnt-ok cf6-gate-ok ek3-ok wrap2-cnt-ok)))
+
+;; Entry point returning pass marker when all FastPlan optimization and security checks succeed.
+(def main () -> str
+  (cond
+    ((not (verify-lr-stmt-cap-growth?)) "FAIL: lr-stmt-cap-growth")
+    ((not (verify-budget-parity?)) "FAIL: budget-parity")
+    ((not (verify-forged-plans?)) "FAIL: forged-plans")
+    ((not (verify-forged-bounds-seals?)) "FAIL: forged-bounds-seals")
+    ((not (verify-table-free-spans?)) "FAIL: table-free-spans")
+    ((not (verify-pair2-invariants?)) "FAIL: pair2-invariants")
+    ((not (verify-mutant-killers?)) "FAIL: mutant-killers")
+    (t "PEG_OPT_REGRESS_OK ALL_TESTS_PASSED")))

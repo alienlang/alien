@@ -343,10 +343,12 @@
 ;;;   jpeg_checked jpeg_checked ITU-T T.81 JPEG anti-CVE marker/frame/DQT/DHT/SOS/DRI/RST validator and
 ;;;         checked 1x1 baseline encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact; also run under jpeg and all without duplication).
-;;;   peg      text.peg, text.peg_syntax and text.peg_vm pure Packrat PEG parser generator and left-recursive bytecode VM:
-;;;         zero-caps strict compile checks of all 3 modules, pure unit/self-hosting/JSON-oracle/LR/5k-parens suite
-;;;         (tests/stdlib/text/peg_test.aln, deterministic digest parity across -O1/-O2/GC64K/AArch64), and crafted hostile +
-;;;         80,000-mutant grammar/input fuzz suite (tests/stdlib/text/peg_hostile_test.aln, 0 raises, bounded RSS, all modes + AArch64).
+;;;   peg      text.peg, text.peg_syntax, text.peg_opt, text.peg_fast and text.peg_vm pure Packrat PEG parser generator
+;;;         and left-recursive bytecode VM: zero-caps strict compile checks of all 5 modules, dual-target x86-64/AArch64
+;;;         --opt-notes --fail-on-opt-fallback on text.peg_fast, pure unit/self-hosting/JSON-oracle/LR/5k-parens suite
+;;;         (tests/stdlib/text/peg_test.aln, deterministic digest parity across -O1/-O2/GC64K/AArch64), FastPlan
+;;;         optimization/security regressions (tests/stdlib/text/peg_opt_regress_test.aln across -O1/-O2/GC64K/AArch64/
+;;;         Wasm32 compact with --verify-ir & strict marker checks), and crafted hostile + 80,000-mutant fuzz suite.
 ;;;   scicomp  num.sparse, num.ode and num.interp (and their submodules) zero-caps strict compiles, the pure suite
 ;;;         (tests/stdlib/math/scicomp_test.aln) and the adversarial-review regressions (tests/stdlib/math/scicomp_regress_test.aln,
 ;;;         22 checks) in every mode and AArch64 -O2 under qemu-aarch64, the 56,000-case hostile fuzz
@@ -869,6 +871,38 @@
            (progn (print "[FAIL] jsonschema_regress wasi-h12: .wasm output missing") (cons (car t3) (fx+ (cdr t3) 1)))
            (run-strict-marker-check repo-dir "jsonschema_regress wasi-h12 1000-key O(1)-stack (node --stack-size=200)"
              (list node "--stack-size=200" "-e" js rout) nil "OK" t3)))))))
+
+;; Runs tests/stdlib/text/peg_opt_regress_test.aln with --verify-ir and strict marker checks on x86-64, AArch64, and Wasm32 compact.
+(def- run-peg-opt-regress ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+  (let* ((file "tests/stdlib/text/peg_opt_regress_test.aln")
+         (mk "PEG_OPT_REGRESS_OK ALL_TESTS_PASSED")
+         (qmk (cat "\"" mk "\""))
+         (xbin (sh/path-join tmp-dir "peg_opt_regress_x64"))
+         (t0 (let ((b0 (run-marker-check repo-dir "peg_opt_regress build x86-64 -O2 --strict-types --caps none --verify-ir"
+                         (list alien "-O2" "--strict-types" "--caps" "none" "--verify-ir"
+                               "--lib-dir" "lib" "--file" file "--bin" xbin) nil nil tally)))
+               (if (sh/file-p xbin)
+                 (run-strict-marker-check repo-dir "peg_opt_regress x86-64 -O2 --verify-ir" (list xbin "--call" "main") nil qmk b0)
+                 b0)))
+         (abin (sh/path-join tmp-dir "peg_opt_regress_a64"))
+         (qemu (if (pkg-fast-p) nil (sh/find-qemu-aarch64)))
+         (t1 (cond
+               ((pkg-fast-p) t0)
+               ((null qemu) (progn (print "[SKIP] peg_opt_regress aarch64 -O2: qemu-aarch64 not found") t0))
+               (t (let ((b1 (run-marker-check repo-dir "peg_opt_regress build aarch64 -O2 --strict-types --caps none --verify-ir"
+                              (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--verify-ir"
+                                    "--lib-dir" "lib" "--file" file "--bin" abin) nil nil t0)))
+                    (if (sh/file-p abin)
+                      (run-strict-marker-check repo-dir "peg_opt_regress aarch64 -O2 --verify-ir (qemu-aarch64)"
+                        (list qemu abin "--call" "main") nil qmk b1)
+                      b1)))))
+         (wsrc (sh/path-join tmp-dir "peg_opt_regress_wasi.aln"))
+         (_w (write-file wsrc (cat (s/replace-all (read-file (sh/path-join repo-dir file)) "(def main () -> str"
+                                     "(def wasm-test-main () -> str")
+                                "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n"))))
+    (run-wasm32-compact-marker repo-dir alien tmp-dir "peg_opt_regress" wsrc
+      (list "--strict-types" "--caps" "io" "--verify-ir") mk t1)))
 
 ;; /bin/sh harness: create dir $1, enter it, remove it, then exec $2 with the remaining arguments, so the program
 ;; starts in a deleted current directory (getcwd fails with ENOENT).
@@ -4810,11 +4844,17 @@
     ;; Section tiff_checked: checked TIFF 6.0 & EXIF IFD cycle-free hardened codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "tiff_checked" '((rat run-checked-codec "tiff_checked" "tests/tiff_checked_test.aln" "TIFF_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "parquet_checked" '((rat run-checked-codec "parquet_checked" "tests/parquet_checked_test.aln" "PARQUET_CHECKED_OK ALL_TESTS_PASSED")))
-    ;; Section peg: zero-caps strict compiles of text.peg_syntax/text.peg_vm/text.peg, deterministic self-hosting/JSON-oracle/LR suite,
+    ;; Section peg: zero-caps strict compiles of text.peg_syntax/text.peg_opt/text.peg_fast/text.peg_vm/text.peg,
+    ;; dual-target --opt-notes --fail-on-opt-fallback, deterministic self-hosting/JSON-oracle/LR suite,
+    ;; FastPlan optimization & security regressions (x86-64/AArch64/Wasm32 compact with --verify-ir & strict marker checks),
     ;; and crafted hostile + 80,000-mutant grammar/input fuzz suite across all modes and AArch64.
-    (sec "peg" '((rat run-pdf-compiles ("text.peg_syntax" "text.peg_vm" "text.peg"))
+    (sec "peg" '((rat run-pdf-compiles ("text.peg_syntax" "text.peg_opt" "text.peg_fast" "text.peg_vm" "text.peg"))
+      (ra run-opt-fallback-dual "peg_fast" "lib/text/peg_fast.aln")
       (ra run-modes "peg --strict-types --caps none" "tests/stdlib/text/peg_test.aln" strict "ALL_TESTS_PASSED digest=1573908768876304" all)
       (rat run-pure-a64 "peg" "tests/stdlib/text/peg_test.aln")
+      (ra run-modes "peg_opt_regress --strict-types --caps none" "tests/stdlib/text/peg_opt_regress_test.aln" strict
+        "PEG_OPT_REGRESS_OK ALL_TESTS_PASSED" all)
+      (rat run-peg-opt-regress)
       (ra run-modes "peg_hostile crafted + 80,000 mutants (0 raises) --strict-types --caps io,fs-ro,try" "tests/stdlib/text/peg_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "peg_hostile" "tests/stdlib/text/peg_hostile_test.aln" "io,fs-ro,try")
