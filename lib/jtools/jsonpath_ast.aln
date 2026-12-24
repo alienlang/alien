@@ -12,7 +12,8 @@
           ExExists ExFn ExCmp PrLit PrQuery
           APrim AExpr parse-slice-rest
           rel-field-name FastPred make-fastpred fastpred-op fastpred-key fastpred-kcost fastpred-lit
-          FastFilt make-fastfilt fastfilt-stop-on fastfilt-ps compile-fast-filter)
+          FastFilt make-fastfilt fastfilt-stop-on fastfilt-ps compile-fast-filter
+          single-nonamp-child?)
   (import jtools.jsonpath_lex :as lex)
 
   ;; One selector: member name, wildcard, array index, slice (omitted parts hold slice-none), filter, or a constant-false
@@ -255,4 +256,9 @@
       ((ExCmp _ _ _) (let ((p (extract-pred e))) (if p (make-fastfilt nil (list p)) nil)))
       ((ExAnd xs) (if (null xs) nil (let ((ps (extract-preds xs nil))) (if (pairp ps) (make-fastfilt nil ps) nil))))
       ((ExOr xs) (if (null xs) nil (let ((ps (extract-preds xs nil))) (if (pairp ps) (make-fastfilt t ps) nil))))
-      (_ nil))))
+      (_ nil)))
+
+  ;; True when a child segment has a single non-amplifying selector (SelName or SelIndex, output <= input).
+  (def- (single-nonamp-child? a) ((desc bool) (sels (list (JpSel a)))) -> bool
+    (and (not desc) (pairp sels) (null (cdr sels))
+         (match (car sels) ((SelName _) t) ((SelIndex _) t) (_ nil)))))

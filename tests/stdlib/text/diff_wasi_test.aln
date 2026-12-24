@@ -1,0 +1,203 @@
+;;; tests/stdlib/text/diff_wasi_test.aln -- Strict zero-caps Wasm32 compact/no-tail-call & fast-path regression suite for text.diff.
+;;;
+;;; Exercises O(1)-stack alternating-line diffs (2,000 lines under --wasm-no-tail-call), provable unique-anchor cut-point
+;;; decomposition (dx + dy >= 256 with crossed/non-monotone anchors and repeated templates), u56 bulk-match & alignment
+;;; resync across short (<7 B), medium (7..28 B), long (>28 B & 4 KiB), CRLF, missing final newline, and empty/disjoint cases.
+;;; Run with `--strict-types --caps none`; prints ALL_TESTS_PASSED.
+
+(import text.diff :as df)
+(import result :as r)
+
+;; Repeats s k times into a string via one affine !strbuf.
+(def- rep-s ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-s s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Verifies unified-format + unified-apply reproduces b byte-for-byte.
+(def- rt-ok? ((a str) (b str)) -> bool
+  (match (df/unified-format "a" "b" a b)
+    ((r/Err _) nil)
+    ((r/Ok patch)
+     (if (equal a b)
+       (fx= (len patch) 0)
+       (match (df/unified-apply a patch)
+         ((r/Err _) nil)
+         ((r/Ok got) (equal got b)))))))
+
+;; Builds n alternating matched/modified lines to stress intern-b-fast O(1) Wasm32 stack without tail calls.
+(def- mk-alt ((n i64) (edit bool) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((chg (and edit (fx= (fxand i 1) 1)))
+           ((s1 !strbuf) (strbuf-push-str! sb (if chg "MOD_LINE_PAYLOAD_" "RAW_LINE_PAYLOAD_")))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s1 i) 10)))
+      (mk-alt n edit (fx+ i 1) s2))))
+
+;; Builds n lines exercising unique-anchor cut-point decomposition with crossed anchors, repeated templates, and insertions.
+(def- mk-anchor-case ((n i64) (side-b bool) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((m (fxmod i 16))
+           (ln (cond
+                 ((fx= m 0) (cat "UNIQUE_ANCHOR_BLOCK_" (str i) "\n"))
+                 ((and side-b (fx= m 1)) "REPEATED_TEMPLATE_BETA\n")
+                 ((fx= m 5) (cat "CROSS_" (str (if side-b (fx- n i) i)) "\n"))
+                 ((fx= m 9) (if side-b "REPEATED_TEMPLATE_ALPHA\n" "REPEATED_TEMPLATE_BETA\n"))
+                 ((and side-b (fx= m 13)) (cat "INSERTED_EXTRA_ROW_" (str i) "\n"))
+                 (t (cat "common_row_data_" (str i) "\n")))))
+      (mk-anchor-case n side-b (fx+ i 1) (strbuf-push-str! sb ln)))))
+
+;; Builds n lines of given width bucket (<7 B, 7..28 B, >28 B) with optional CRLF and trailing newline control.
+(def- mk-shape ((n i64) (pfx str) (sep str) (trail bool) (ed-mod i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((use-p (if (and (fx> ed-mod 0) (fx= (fxmod i ed-mod) 0)) (cat "X" pfx) pfx))
+           ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb use-p) i))
+           ((s2 !strbuf) (if (or trail (fx< (fx+ i 1) n)) (strbuf-push-str! s1 sep) s1)))
+      (mk-shape n pfx sep trail ed-mod (fx+ i 1) s2))))
+
+;; Tests 2,000 alternating lines (strict O(1) stack on --wasm-compact --wasm-no-tail-call) and resync after inserts/deletes.
+(def- test-alt-and-resync () -> bool
+  (let* ((a (mk-alt 2000 nil 0 (strbuf-new 48000)))
+         (b (mk-alt 2000 t 0 (strbuf-new 48000)))
+         (c (cat "HEADER_INS_1\nHEADER_INS_2\n" a "TAIL_INS\n"))
+         (d (sub a 24 (fx- (len a) 24))))
+    (and (rt-ok? a b) (rt-ok? b a) (rt-ok? a c) (rt-ok? a d))))
+
+;; Tests unique-anchor cut-point decomposition (dx + dy >= 256), exact minimal Myers edit distance (including
+;; non-optimal anchor bypass & boundary tie smd == pref_min - 1), and patience round-trip.
+(def- test-anchor-cuts () -> bool
+  (let* ((a (mk-anchor-case 400 nil 0 (strbuf-new 12000)))
+         (b (mk-anchor-case 400 t 0 (strbuf-new 12000)))
+         (ok-rt (and (rt-ok? a b) (rt-ok? b a)))
+         (ok-pat (match (df/unified-format-with (df/default-limits) 3 t "a" "b" a b)
+                   ((r/Err _) nil)
+                   ((r/Ok p) (match (df/unified-apply a p) ((r/Ok g) (equal g b)) ((r/Err _) nil)))))
+         ;; Adversarial anchor bypass: unique anchor "U" sits off the optimal diagonal (true D = 2, cutting at U gives 280).
+         (aa (rep-s "A\n" 140 (strbuf-new 300)))
+         (bb (rep-s "B\n" 140 (strbuf-new 300)))
+         (byp-a (cat aa "U\n" bb))
+         (byp-b (cat "U\n" aa bb))
+         (d-byp (match (df/diff-lines byp-a byp-b) ((r/Ok d) (df/diff-distance d)) ((r/Err _) -1)))
+         ;; Untrimmed dx + dy >= 256 box (repeated R/S bookends prevent trimming without creating false edge anchors):
+         ;; exercises unique-anchor cut-point proof, non-optimal anchor bypass (U0), and kept insertion after unique anchor U1.
+         (rr (rep-s "R\n" 130 (strbuf-new 300)))
+         (ss (rep-s "S\n" 130 (strbuf-new 300)))
+         (tie-a (cat "S\n" rr "U0\nR\nR\nU1\n" ss "R\n"))
+         (tie-b (cat "R\n" rr "R\nR\nU0\nU1\nR\n" ss "S\n"))
+         (d-tie (match (df/diff-lines tie-a tie-b) ((r/Ok d) (df/diff-distance d)) ((r/Err _) -1)))
+         ;; Exact minimal distance on 400-line crossed-anchor fixture.
+         (d-anc (match (df/diff-lines a b) ((r/Ok d) (df/diff-distance d)) ((r/Err _) -1))))
+    (and ok-rt ok-pat (fx= d-byp 2) (fx= d-tie 7) (rt-ok? tie-a tie-b) (fx= d-anc 200))))
+
+;; Tests short (<7 B), medium (7..28 B), long (>28 B & 4 KiB), CRLF, missing trailing NL, identical, empty, and 100%-diff.
+(def- test-shapes () -> bool
+  (let* ((s-a (mk-shape 120 "a" "\n" t 0 0 (strbuf-new 1024)))
+         (s-b (mk-shape 120 "a" "\n" t 7 0 (strbuf-new 1024)))
+         (m-a (mk-shape 120 "medium_line_" "\n" t 0 0 (strbuf-new 4096)))
+         (m-b (mk-shape 120 "medium_line_" "\n" nil 9 0 (strbuf-new 4096)))
+         (crlf-a (mk-shape 200 "crlf_rec_" "\r\n" nil 0 0 (strbuf-new 4096)))
+         (crlf-b (mk-shape 200 "crlf_rec_" "\r\n" t 11 0 (strbuf-new 4096)))
+         (pad (rep-s "0123456789abcdef" 256 (strbuf-new 4096)))
+         (lg-a (mk-shape 30 pad "\n" t 0 0 (strbuf-new 131072)))
+         (lg-b (mk-shape 30 pad "\n" t 5 0 (strbuf-new 131072)))
+         (dis-a (mk-shape 150 "old_unique_entry_" "\n" t 0 0 (strbuf-new 4096)))
+         (dis-b (mk-shape 150 "new_unique_entry_" "\n" t 0 0 (strbuf-new 4096))))
+    (and (rt-ok? "" "") (rt-ok? "" "one\n") (rt-ok? "one" "two") (rt-ok? m-a m-a)
+         (rt-ok? s-a s-b) (rt-ok? m-a m-b) (rt-ok? crlf-a crlf-b) (rt-ok? lg-a lg-b) (rt-ok? dis-a dis-b))))
+
+;; Builds paired (a, b) with 45 unique anchors U_k separated by gaps ("A\nP\nB\nP\nC\n" vs "P\n") plus kept A/B/C tail:
+;; guarantees dx=274, dy=94, ad=180>=48, dx+dy=368>=256, p0=0, L!=R, and non-shiftable Myers ("-A/-P/-B/ P/-C") != greedy L!
+(def- mk-nonuniq-sub ((n i64) (side-b bool) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb "A\nB\nC\nZ_END\n"))
+    (let* (((s1 !strbuf) (strbuf-push-str! sb (if side-b "P\n" "A\nP\nB\nP\nC\n")))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! s1 "U_ANC_") i) 10)))
+      (mk-nonuniq-sub n side-b (fx+ i 1) s2))))
+
+;; Builds n lines of exact width w - 1 + NL with single-byte replacement at column col (0 <= col < w - 1) on line target.
+(def- mk-col-diff ((n i64) (w i64) (target i64) (col i64) (mut bool) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((pfx (rep-s "a" (fx- w 4) (strbuf-new w)))
+           (row (cat pfx (str (fx+ 100 (fxmod i 899)))))
+           (row2 (if (and mut (fx= i target))
+                   (cat (sub row 0 col) "Z" (sub row (fx+ col 1) (len row)))
+                   row)))
+      (mk-col-diff n w target col mut (fx+ i 1) (strbuf-push-byte! (strbuf-push-str! sb row2) 10)))))
+
+;; Builds 16 unique lines "U_k_0..U_k_15" inside block k for M2 exact max-work gate verification.
+(def- mk-u-blk ((k i64) (j i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= j 16) sb
+    (mk-u-blk k (fx+ j 1) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb "U_") k) 95) j) 10))))
+
+;; Builds 60 blocks with optional deleted kept line "T_k" at each block start (ad=61, dx+dy=2101, unique L==R).
+(def- mk-m2-blocks ((k i64) (with-del bool) (sb !strbuf)) -> !strbuf
+  (if (fx>= k 60) sb
+    (let* (((s0 !strbuf) (if with-del (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb "T_") k) 10) sb))
+           ((s1 !strbuf) (mk-u-blk k 0 s0)))
+      (mk-m2-blocks (fx+ k 1) with-del s1))))
+
+;; Appends kept tail "T_0..T_59" locking all deleted lines into unique subsequence L==R positions.
+(def- mk-t-tail ((k i64) (sb !strbuf)) -> str
+  (if (fx>= k 60) (strbuf-to-str sb)
+    (mk-t-tail (fx+ k 1) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb "T_") k) 10))))
+
+;; Tests deterministic edge cases killing fast-path mutants: streak>=4 & nb>=64 bulk-match-b stride 7->8 at byte 7,
+;; try-u work gate, missing trailing NL (ai-cap), provably-unique vs non-unique rollback, 31-bit hash collision, u56 widths.
+(def- test-mutant-killers () -> bool
+  (let* (;; M1: 5 identical header lines (0..4, >= 8 B, builds streak >= 4) + 60-line tail (nb = 66 >= 64 -> enters bulk-match-b),
+         ;; then line 5 differs ONLY at byte 7! Stride 7 checks [0..6] then [7..13] (catches byte 7); stride 8 skips byte 7 -> KILLED!
+         (hdr "HEADER_LINE_0_0123456\nHEADER_LINE_1_0123456\nHEADER_LINE_2_0123456\nHEADER_LINE_3_0123456\nHEADER_LINE_4_0123456\n")
+         (tail60 (mk-shape 60 "TAIL_MATCH_LINE_" "\n" t 0 0 (strbuf-new 2048)))
+         (st-a (cat hdr "0123456X89abcdefghijklmno\n" tail60))
+         (st-b (cat hdr "0123456Y89abcdefghijklmno\n" tail60))
+         (ok-m1 (and (rt-ok? st-a st-b) (match (df/diff-lines st-a st-b) ((r/Ok d) (fx= (df/diff-distance d) 2)) (_ nil))))
+         ;; M2: unique-subseq (ad=61, dx+dy=2101, L==R) exact max-work gate: 8000 must Err (kills dropping 24*(dx+dy)), 9238 Ok.
+         (m2-a (cat (mk-t-tail 0 (mk-m2-blocks 0 t (strbuf-new 16384))) "T_0\n"))
+         (m2-b (mk-t-tail 0 (mk-m2-blocks 0 nil (strbuf-new 16384))))
+         (ok-m2 (and (match (df/unified-format-with (df/make-difflimits 10000 500 1000000 8000) 3 nil "a" "b" m2-a m2-b)
+                       ((r/Err e) (fx>= (string-find e "max-work" 0) 0)) (_ nil))
+                     (match (df/unified-format-with (df/make-difflimits 10000 500 1000000 9238) 3 nil "a" "b" m2-a m2-b)
+                       ((r/Ok _) t) (_ nil))))
+         ;; D12: na = 70 without trailing NL, b extends last line -> must NOT match line 69 via match-bytes-u56.
+         (no-nl-a (mk-shape 70 "line_payload_" "\n" nil 0 0 (strbuf-new 2048)))
+         (no-nl-b (cat no-nl-a "_EXTENDED\n"))
+         (ok-d12 (and (rt-ok? no-nl-a no-nl-b) (rt-ok? no-nl-b no-nl-a)
+                      (match (df/diff-lines no-nl-a no-nl-b) ((r/Ok d) (fx= (df/diff-distance d) 2)) (_ nil))))
+         ;; D1/D2: unique subsequence (L == R, p0 == 0, ad = 60 >= 48) vs non-unique rollback (L != R).
+         (ua (mk-shape 200 "uniq_row_" "\n" t 0 0 (strbuf-new 4096)))
+         (ub (cat (mk-shape 70 "uniq_row_" "\n" t 0 0 (strbuf-new 2048))
+                  (sub ua (bytes-find-byte ua (fxshr (len ua) 1) 10) (len ua))))
+         (ok-uniq (and (rt-ok? ua ub) (rt-ok? ub ua)))
+         (na (mk-nonuniq-sub 45 nil 0 (strbuf-new 2048)))
+         (nb (mk-nonuniq-sub 45 t 0 (strbuf-new 1024)))
+         (p-nu (match (df/unified-format "a" "b" na nb) ((r/Ok s) s) ((r/Err _) "")))
+         (ok-nonuniq (and (rt-ok? na nb) (rt-ok? nb na)
+                          (fx>= (string-find p-nu "-A\n-P\n-B\n P\n-C\n" 0) 0)))
+         ;; D7: exact 31-bit hash-range collision with identical first 7 bytes ("COLLIDE") and different last 7 bytes!
+         (ok-coll (and (rt-ok? "COLLIDE036596\n" "COLLIDE050257\n")
+                       (match (df/diff-lines "COLLIDE036596\n" "COLLIDE050257\n") ((r/Ok d) (fx= (df/diff-distance d) 2)) (_ nil))))
+         ;; Single-byte replacement (equal length!) at last payload byte w - 2 (12, 26, 40) across line widths 14, 28, 42.
+         (w14a (mk-col-diff 70 14 35 12 nil 0 (strbuf-new 2048)))
+         (w14b (mk-col-diff 70 14 35 12 t 0 (strbuf-new 2048)))
+         (w28a (mk-col-diff 70 28 35 26 nil 0 (strbuf-new 4096)))
+         (w28b (mk-col-diff 70 28 35 26 t 0 (strbuf-new 4096)))
+         (w42a (mk-col-diff 70 42 35 40 nil 0 (strbuf-new 4096)))
+         (w42b (mk-col-diff 70 42 35 40 t 0 (strbuf-new 4096)))
+         (ok-cols (and (fx= (len w14a) (len w14b)) (fx= (len w28a) (len w28b)) (fx= (len w42a) (len w42b))
+                       (rt-ok? w14a w14b) (rt-ok? w28a w28b) (rt-ok? w42a w42b)
+                       (match (df/diff-lines w42a w42b) ((r/Ok d) (fx= (df/diff-distance d) 2)) (_ nil))))
+         ;; DiffLimits exact max-edit-d error boundary (max-edit-d = 50 < ad = 180 must Err with max-edit-d!).
+         (lim-d (df/make-difflimits 10000 50 1000000 1000000))
+         (ok-lim (match (df/unified-format-with lim-d 3 nil "a" "b" na nb)
+                   ((r/Err e) (fx>= (string-find e "max-edit-d" 0) 0)) (_ nil))))
+    (and ok-m1 ok-m2 ok-d12 ok-uniq ok-nonuniq ok-coll ok-cols ok-lim)))
+
+;; Runs all diff Wasm32 & fast-path regression checks, returning ALL_TESTS_PASSED on success.
+(def main () -> str
+  (cond
+    ((not (test-alt-and-resync)) "FAIL: alt and resync")
+    ((not (test-anchor-cuts)) "FAIL: unique-anchor cut decomposition")
+    ((not (test-shapes)) "FAIL: short/medium/long/crlf/no-nl/disjoint shapes")
+    ((not (test-mutant-killers)) "FAIL: mutant-killing boundary regressions")
+    (t "ALL_TESTS_PASSED")))

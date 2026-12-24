@@ -5,7 +5,9 @@
           str-cmp ptr-toks ptr-valid? escape-tok ptr-join qtok
           arr-index arr-index-span index-msg toks-equal? toks-prefix? esc-len
           loc-len loc-ptr max-path-bytes steps-bytes path-join
-          emit-fail plain-keys? emit-jstr stringify-err sort-kv-pairs jpath-code-msg escape-checked)
+          emit-fail plain-keys? emit-jstr stringify-err sort-kv-pairs jpath-code-msg escape-checked
+          fill-rev-vec vec-insert-at vec-remove-at big-str-cost
+          map-key-bytes fill-raw-map take-n push-elems push-vals)
   (import result :as res)
   (import common_util :as _cu)
   (import json :as json)
@@ -338,7 +340,7 @@
       ((fx<= (str-cmp (car p) (car (car xs))) 0) (rev-prepend acc (cons p xs)))
       (t (ins-kv p (cdr xs) (cons (car xs) acc)))))
 
-  ;; Insertion-sorts a short (<= 8) list of (key . val) pairs by bytewise key order (larger objects fall back to O(n log n) map-keys).
+  ;; Insertion-sorts a short (<= 8) list of (key . val) pairs by bytewise key order.
   (def- (sort-kv-pairs a) ((ps (list (pair str a))) (acc (list (pair str a)))) -> (list (pair str a))
     (if (null ps) acc (sort-kv-pairs (cdr ps) (ins-kv (car ps) acc nil))))
 
@@ -354,4 +356,48 @@
     (let* ((n (len tok)) (m (esc-len tok 0 n 0)))
       (cond ((fx> m (max-text-bytes)) (res/Err "jsonpath: pointer exceeds 64 MiB"))
             ((fx= m n) (res/Ok tok))
-            (t (res/Ok (strbuf-to-str (escape-tok tok 0 0 n (strbuf-new m)))))))))
+            (t (res/Ok (strbuf-to-str (escape-tok tok 0 0 n (strbuf-new m))))))))
+
+  ;; Fills fresh unique dst[idx..0] backwards from reversed list acc in one zero-alloc pass.
+  (def- (fill-rev-vec v) ((acc (list v)) (dst (!vec v)) (idx i64)) -> (vec v)
+    (if (fx< idx 0) (let ((done dst)) done) (fill-rev-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
+
+  ;; Copies src[lo..hi) into dst starting at dst-off in place.
+  (def- (vec-blit v) ((src (vec v)) (lo i64) (hi i64) (dst (!vec v)) (dst-off i64)) -> (!vec v)
+    (if (fx>= lo hi) dst (vec-blit src (fx+ lo 1) hi (put dst dst-off (at src lo)) (fx+ dst-off 1))))
+
+  ;; Inserts val at index i of xs using a single unique vector allocation (zero cons cells).
+  (def- (vec-insert-at v) ((xs (vec v)) (i i64) (val v)) -> (vec v)
+    (let* ((n (len xs)) ((d0 (!vec v)) (vec-make (fx+ n 1) val))
+           ((d1 (!vec v)) (vec-blit xs 0 i d0 0)) ((d2 (!vec v)) (vec-blit xs i n d1 (fx+ i 1)))) d2))
+
+  ;; Removes element at index i of xs using a single unique vector allocation (zero cons cells).
+  (def- (vec-remove-at v) ((xs (vec v)) (i i64)) -> (vec v)
+    (let ((n (len xs)))
+      (if (fx<= n 1) (vec)
+        (let* (((d0 (!vec v)) (vec-make (fx- n 1) (at xs 0)))
+               ((d1 (!vec v)) (vec-blit xs 0 i d0 0)) ((d2 (!vec v)) (vec-blit xs (fx+ i 1) n d1 i))) d2))))
+
+  ;; Steps for converting one JBig digit string d.
+  (def- big-str-cost ((d str)) -> i64
+    (let ((n (len d))) (if (fx> n 4302) (fx+ 1 (text-cost n)) (fx+ 1 (fx/ (fx* n n) 4096)))))
+
+  ;; Total byte length of member names in m without allocating a sorted key list.
+  (def- (map-key-bytes v) ((m (map str v))) -> i64
+    (map-fold (lambda ((acc i64) (k str) (_v v)) -> i64 (fx+ acc (len k))) 0 m))
+
+  ;; Populates an affine !map from (key . raw) pairs in one pass.
+  (def- (fill-raw-map r) ((ps (list (pair str r))) (acc (!map str r))) -> (map str r)
+    (if (null ps) (let ((done acc)) done) (fill-raw-map (cdr ps) (put acc (car (car ps)) (cdr (car ps))))))
+
+  ;; The first k entries of a list.
+  (def- (take-n a) ((xs (list a)) (k i64)) -> (list a)
+    (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-n (cdr xs) (fx- k 1)))))
+
+  ;; Pushes elements xs[i, n) at level lv onto work.
+  (def- (push-elems v) ((xs (vec v)) (i i64) (n i64) (lv i64) (work (list (pair v i64)))) -> (list (pair v i64))
+    (if (fx>= i n) work (push-elems xs (fx+ i 1) n lv (cons (cons (at xs i) lv) work))))
+
+  ;; Pushes member values named by ks at level lv onto work.
+  (def- (push-vals v) ((m (map str v)) (ks (list str)) (lv i64) (work (list (pair v i64)))) -> (list (pair v i64))
+    (if (null ks) work (push-vals m (cdr ks) lv (cons (cons (get m (car ks)) lv) work)))))

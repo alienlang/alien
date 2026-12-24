@@ -223,10 +223,60 @@
     (let ((n (length xs)))
       (rev-fill xs (fx- n 1) (vec-make n (car xs)))))
 
-  ;; Parses comma-separated array elements directly into a JArr.
-  (def- (parse-arr v) ((c (JCodec v)) (s str) (i i64) (n i64) (acc (list v)) (depth i64) (uniq bool))
-                      -> (values bool v str i64)
-    (bind ((ok bool) val (err str) (next i64)) (parse-val c s i n (fx+ depth 1) uniq)
+  ;; Compile-time-constant 8-byte u64 SWAR JSON-special detector (zero multiplies, zero boxing): zero iff every byte in w
+  ;; is ASCII [32..127] and not '"' or '\\'; lowest set bit gives exact first special byte via (fxshr (i64-ctz m) 3).
+  (defmacro swar-json-bad (w)
+    (let ((c20 (* 32 72340172838076673))
+          (c22 (* 34 72340172838076673))
+          (c5c (* 92 72340172838076673))
+          (c01 72340172838076673)
+          (c80 (* 128 72340172838076673)))
+      `(let* ((sw--w ,w)
+              (sw--a (u64-or sw--w (u64- sw--w ,c20)))
+              (sw--b (u64-or sw--a (u64- (u64-xor sw--w ,c22) ,c01)))
+              (sw--c (u64-or sw--b (u64- (u64-xor sw--w ,c5c) ,c01))))
+         (u64-and sw--c ,c80))))
+
+  ;; @opt-hot Non-recursive 8-byte compile-time-SWAR object-key scanner for ASCII-leading keys (caller guarantees
+  ;; i + 8 <= n and byte[i] < 128): handles 0..7 B keys inline with zero calls and continues directly at i + 8 via SIMD scan-plain.
+  (def- scan-plain-short ((s str) (i i64) (n i64)) -> i64
+    (let ((m0 (swar-json-bad (bytes-u64-at s i))))
+      (if (not (u64= m0 0))
+        (let ((j (fx+ i (fxshr (i64-ctz m0) 3))))
+          (if (fx>= (byte s j) 128) (scan/scan-plain s j n) j))
+        (scan/scan-plain s (fx+ i 8) n))))
+
+  ;; Looks up plain ASCII-leading key s[k0..ke) in active 64-slot cache kc (caller checks non-null kc), zero alloc on hit.
+  (def- intern-key ((s str) (k0 i64) (ke i64) (kc (vec str))) -> str
+    (let ((w (fx- ke k0)))
+      (if (and (fx> w 0) (fx<= w 32) (fx< (byte s k0) 128))
+        (let* ((sl (fxand (fx+ (fxshl (byte s k0) 2) (fx+ (fxshl w 3) (byte s (fx- ke 1)))) 63))
+               (ck (vec-ref kc sl)))
+          (if (and (fx= (string-length ck) w) (string-eq-at s k0 ck)) ck (sub s k0 ke)))
+        (sub s k0 ke))))
+
+  ;; Scans sample JSON object text s[i..end) to populate a 64-slot key cache once > 16 elements (17th element) appear (O(end - i)).
+  (def- collect-keys ((s str) (i i64) (end i64) (dst (!vec str))) -> (vec str)
+    (cond
+      ((fx>= i end) (let ((done dst)) done))
+      ((not (fx= (byte s i) 34)) (collect-keys s (fx+ i 1) end dst))
+      (t
+       (let* ((k0 (fx+ i 1))
+              (ke (scan/scan-plain s k0 end)))
+         (if (and (fx< ke end) (fx= (byte s ke) 34))
+           (let ((cp (skip-ws s (fx+ ke 1) end))
+                 (w (fx- ke k0)))
+             (if (and (fx< cp end) (fx= (byte s cp) 58) (fx> w 0) (fx<= w 32) (fx< (byte s k0) 128))
+               (let ((sl (fxand (fx+ (fxshl (byte s k0) 2) (fx+ (fxshl w 3) (byte s (fx- ke 1)))) 63)))
+                 (collect-keys s (fx+ cp 1) end (put dst sl (sub s k0 ke))))
+               (collect-keys s (fx+ ke 1) end dst)))
+           (let ((done dst)) done))))))
+
+  ;; Parses comma-separated array elements into a JArr; when rem > 0, counts down elements 5..16 before lazily
+  ;; populating a 64-slot sibling key cache from s[i0..e0) only if a 17th element arrives and starts with a 1..32 B ASCII key.
+  (def- (parse-arr v) ((c (JCodec v)) (s str) (i i64) (n i64) (acc (list v)) (depth i64) (uniq bool)
+                       (kc (? (vec str))) (rem i64) (i0 i64) (e0 i64)) -> (values bool v str i64)
+    (bind ((ok bool) val (err str) (next i64)) (parse-val c s i n (fx+ depth 1) uniq kc)
       (if (not ok)
         (values nil val err next)
         (let ((j (skip-ws s next n)))
@@ -236,59 +286,91 @@
                   (acc1 (cons val acc)))
               (cond
                 ((fx= b 93) (values t (funcall (jcodec-mk-arr c) (rev-list->vec acc1)) "" (fx+ j 1)))
-                ((fx= b 44) (parse-arr c s (skip-ws s (fx+ j 1) n) n acc1 depth uniq))
-                (t (values nil (jcodec-v-null c) "expected ',' or ']' in JSON array" j)))))))))
+                ((not (fx= b 44)) (values nil (jcodec-v-null c) "expected ',' or ']' in JSON array" j))
+                ((fx= rem 1)
+                 (let* ((p (skip-ws s (fx+ i0 1) e0))
+                        (k0 (fx+ p 1))
+                        (ke (if (and (fx< k0 e0) (fx= (byte s p) 34) (fx< (byte s k0) 128))
+                              (scan/scan-plain s k0 e0) -1))
+                        (w (fx- ke k0))
+                        (kc1 (if (and (fx> w 0) (fx<= w 32) (fx< ke e0) (fx= (byte s ke) 34))
+                               (collect-keys s p e0 (vec-make 64 "")) nil)))
+                   (parse-arr c s (skip-ws s (fx+ j 1) n) n acc1 depth uniq kc1 0 0 0)))
+                (t
+                 (parse-arr c s (skip-ws s (fx+ j 1) n) n acc1 depth uniq kc
+                            (if (fx> rem 1) (fx- rem 1) 0) i0 e0)))))))))
 
-  ;; Parses array elements 1..4 without cons-list allocation, spilling to parse-arr on 5+ elements.
-  (def- (parse-arr-fast v) ((c (JCodec v)) (s str) (i i64) (n i64) (depth i64) (uniq bool))
+  ;; Cold syntax-error helper shared across parse-arr-fast elements 1..4 (eliminates duplicate error blocks).
+  (def- (arr-bad v) ((c (JCodec v)) (j i64) (n i64)) -> (values bool v str i64)
+    (values nil (jcodec-v-null c)
+            (if (fx>= j n) "unterminated JSON array" "expected ',' or ']' in JSON array") j))
+
+  ;; Parses array elements 1..4 without cons-list or kcache allocation; loads separator byte once per element and
+  ;; warms toward a sibling key cache only when element 0 is a <= 512 B JSON object and kc is nil (> 16 elements).
+  (def- (parse-arr-fast v) ((c (JCodec v)) (s str) (i i64) (n i64) (depth i64) (uniq bool) (kc (? (vec str))))
                            -> (values bool v str i64)
-    (bind ((ok0 bool) v0 (e0 str) (p0 i64)) (parse-val c s i n (fx+ depth 1) uniq)
+    (bind ((ok0 bool) v0 (e0 str) (p0 i64)) (parse-val c s i n (fx+ depth 1) uniq kc)
       (if (not ok0)
         (values nil v0 e0 p0)
         (let ((j0 (skip-ws s p0 n)))
-          (cond
-            ((fx>= j0 n) (values nil (jcodec-v-null c) "unterminated JSON array" j0))
-            ((fx= (byte s j0) 93) (values t (funcall (jcodec-mk-arr c) (vec v0)) "" (fx+ j0 1)))
-            ((not (fx= (byte s j0) 44)) (values nil (jcodec-v-null c) "expected ',' or ']' in JSON array" j0))
-            (t
-             (bind ((ok1 bool) v1 (e1 str) (p1 i64)) (parse-val c s (skip-ws s (fx+ j0 1) n) n (fx+ depth 1) uniq)
-               (if (not ok1)
-                 (values nil v1 e1 p1)
-                 (let ((j1 (skip-ws s p1 n)))
-                   (cond
-                     ((fx>= j1 n) (values nil (jcodec-v-null c) "unterminated JSON array" j1))
-                     ((fx= (byte s j1) 93) (values t (funcall (jcodec-mk-arr c) (vec v0 v1)) "" (fx+ j1 1)))
-                     ((not (fx= (byte s j1) 44)) (values nil (jcodec-v-null c) "expected ',' or ']' in JSON array" j1))
-                     (t
-                      (bind ((ok2 bool) v2 (e2 str) (p2 i64)) (parse-val c s (skip-ws s (fx+ j1 1) n) n (fx+ depth 1) uniq)
-                        (if (not ok2)
-                          (values nil v2 e2 p2)
-                          (let ((j2 (skip-ws s p2 n)))
-                            (cond
-                              ((fx>= j2 n) (values nil (jcodec-v-null c) "unterminated JSON array" j2))
-                              ((fx= (byte s j2) 93) (values t (funcall (jcodec-mk-arr c) (vec v0 v1 v2)) "" (fx+ j2 1)))
-                              ((not (fx= (byte s j2) 44)) (values nil (jcodec-v-null c) "expected ',' or ']' in JSON array" j2))
-                              (t
-                               (bind ((ok3 bool) v3 (e3 str) (p3 i64)) (parse-val c s (skip-ws s (fx+ j2 1) n) n (fx+ depth 1) uniq)
-                                 (if (not ok3)
-                                   (values nil v3 e3 p3)
-                                   (let ((j3 (skip-ws s p3 n)))
-                                     (cond
-                                       ((fx>= j3 n) (values nil (jcodec-v-null c) "unterminated JSON array" j3))
-                                       ((fx= (byte s j3) 93) (values t (funcall (jcodec-mk-arr c) (vec v0 v1 v2 v3)) "" (fx+ j3 1)))
-                                       ((not (fx= (byte s j3) 44)) (values nil (jcodec-v-null c) "expected ',' or ']' in JSON array" j3))
-                                       (t (parse-arr c s (skip-ws s (fx+ j3 1) n) n (cons v3 (cons v2 (cons v1 (cons v0 nil)))) depth uniq))))))))))))))))))))))
+          (if (fx>= j0 n)
+            (arr-bad c j0 n)
+            (let ((b0 (byte s j0)))
+              (cond
+                ((fx= b0 93) (values t (funcall (jcodec-mk-arr c) (vec v0)) "" (fx+ j0 1)))
+                ((not (fx= b0 44)) (arr-bad c j0 n))
+                (t
+                 (bind ((ok1 bool) v1 (e1 str) (p1 i64)) (parse-val c s (skip-ws s (fx+ j0 1) n) n (fx+ depth 1) uniq kc)
+                   (if (not ok1)
+                     (values nil v1 e1 p1)
+                     (let ((j1 (skip-ws s p1 n)))
+                       (if (fx>= j1 n)
+                         (arr-bad c j1 n)
+                         (let ((b1 (byte s j1)))
+                           (cond
+                             ((fx= b1 93) (values t (funcall (jcodec-mk-arr c) (vec v0 v1)) "" (fx+ j1 1)))
+                             ((not (fx= b1 44)) (arr-bad c j1 n))
+                             (t
+                              (bind ((ok2 bool) v2 (e2 str) (p2 i64)) (parse-val c s (skip-ws s (fx+ j1 1) n) n (fx+ depth 1) uniq kc)
+                                (if (not ok2)
+                                  (values nil v2 e2 p2)
+                                  (let ((j2 (skip-ws s p2 n)))
+                                    (if (fx>= j2 n)
+                                      (arr-bad c j2 n)
+                                      (let ((b2 (byte s j2)))
+                                        (cond
+                                          ((fx= b2 93) (values t (funcall (jcodec-mk-arr c) (vec v0 v1 v2)) "" (fx+ j2 1)))
+                                          ((not (fx= b2 44)) (arr-bad c j2 n))
+                                          (t
+                                           (bind ((ok3 bool) v3 (e3 str) (p3 i64)) (parse-val c s (skip-ws s (fx+ j2 1) n) n (fx+ depth 1) uniq kc)
+                                             (if (not ok3)
+                                               (values nil v3 e3 p3)
+                                               (let ((j3 (skip-ws s p3 n)))
+                                                 (if (fx>= j3 n)
+                                                   (arr-bad c j3 n)
+                                                   (let ((b3 (byte s j3)))
+                                                     (cond
+                                                       ((fx= b3 93) (values t (funcall (jcodec-mk-arr c) (vec v0 v1 v2 v3)) "" (fx+ j3 1)))
+                                                       ((not (fx= b3 44)) (arr-bad c j3 n))
+                                                       (t
+                                                        (let ((acc4 (cons v3 (cons v2 (cons v1 (cons v0 nil)))))
+                                                              (nxt (skip-ws s (fx+ j3 1) n))
+                                                              (warm (if (and (null kc) (fx>= (fx- p0 i) 16)
+                                                                             (fx<= (fx- p0 i) 512) (fx= (byte s i) 123)) 12 0)))
+                                                          (parse-arr c s nxt n acc4 depth uniq kc warm i p0)))))))))))))))))))))))))))))))
 
-  ;; Parses object members directly into an affine !map with inline plain-key fast path (strictly self-tail-recursive).
-  (def- (parse-obj v) ((c (JCodec v)) (s str) (i i64) (n i64) (m (!map str v)) (depth i64) (uniq bool))
+  ;; Parses object members directly into an affine !map using 8-byte SWAR scan-plain-short (ASCII keys) and optional kc.
+  (def- (parse-obj v) ((c (JCodec v)) (s str) (i i64) (n i64) (m (!map str v)) (depth i64) (uniq bool) (kc (? (vec str))))
                       -> (values bool v str i64)
     (if (or (fx>= i n) (not (fx= (byte s i) 34)))
       (values nil (jcodec-v-null c) "expected string key in JSON object" i)
       (let* ((k0 (fx+ i 1))
-             (ke (scan/scan-plain s k0 n)))
+             (ke (if (and (not (null kc)) (fx<= (fx+ k0 8) n) (fx< (byte s k0) 128))
+                   (scan-plain-short s k0 n)
+                   (scan/scan-plain s k0 n))))
         (bind ((kok bool) (key str) (kn i64))
               (if (and (fx< ke n) (fx= (byte s ke) 34))
-                (values t (sub s k0 ke) (fx+ ke 1))
+                (values t (if (null kc) (sub s k0 ke) (intern-key s k0 ke kc)) (fx+ ke 1))
                 (parse-str-loop s k0 n nil 0))
           (if (not kok)
             (values nil (jcodec-v-null c) key kn)
@@ -299,7 +381,7 @@
                 ((and uniq (has m key))
                  (values nil (jcodec-v-null c) (cat "duplicate JSON object key at offset " (str i)) i))
                 (t
-                 (bind ((vok bool) val (err str) (vn i64)) (parse-val c s (skip-ws s (fx+ cpos 1) n) n (fx+ depth 1) uniq)
+                 (bind ((vok bool) val (err str) (vn i64)) (parse-val c s (skip-ws s (fx+ cpos 1) n) n (fx+ depth 1) uniq kc)
                    (if (not vok)
                      (values nil val err vn)
                      (let* ((j (skip-ws s vn n))
@@ -309,7 +391,7 @@
                          (let ((b (byte s j)))
                            (cond
                              ((fx= b 125) (values t (funcall (jcodec-mk-obj c) m1) "" (fx+ j 1)))
-                             ((fx= b 44) (parse-obj c s (skip-ws s (fx+ j 1) n) n m1 depth uniq))
+                             ((fx= b 44) (parse-obj c s (skip-ws s (fx+ j 1) n) n m1 depth uniq kc))
                              (t (values nil (jcodec-v-null c) "expected ',' or '}' in JSON object" j))))))))))))))))
 
   ;; Continuation frame for O(1)-stack deep JSON container parsing (depth >= 20 on Wasm32 --wasm-compact).
@@ -337,7 +419,7 @@
                (values 2 (fx+ p1 1) depth (funcall (jcodec-mk-arr c) (vec)) "" (map) ks)
                (values 0 p1 (fx+ depth 1) (jcodec-v-null c) "" (map) (cons (DPKArr nil) ks)))))
           (t
-           (bind ((ok bool) val (err str) (nxt i64)) (parse-val c s p n depth uniq)
+           (bind ((ok bool) val (err str) (nxt i64)) (parse-val c s p n depth uniq nil)
              (if ok
                (values 2 nxt depth val "" (map) ks)
                (values 4 nxt depth val err (map) nil))))))))
@@ -409,8 +491,9 @@
         ((fx= m1 4) (values nil v1 e1 p1))
         (t (parse-deep-run c s p1 n d1 uniq m1 v1 mp1 ks1)))))
 
-  ;; Dispatches one JSON value at whitespace-skipped offset p.
-  (def- (parse-val v) ((c (JCodec v)) (s str) (p i64) (n i64) (depth i64) (uniq bool)) -> (values bool v str i64)
+  ;; Dispatches one JSON value at whitespace-skipped offset p with optional sibling object key cache kc (nil = none).
+  (def- (parse-val v) ((c (JCodec v)) (s str) (p i64) (n i64) (depth i64) (uniq bool) (kc (? (vec str))))
+                      -> (values bool v str i64)
     (if (fx>= p n)
       (values nil (jcodec-v-null c) "unexpected end of JSON input" p)
       (let ((b (byte s p)))
@@ -430,12 +513,12 @@
            (let ((p1 (skip-ws s (fx+ p 1) n)))
              (if (and (fx< p1 n) (fx= (byte s p1) 125))
                (values t (funcall (jcodec-mk-obj c) (map)) "" (fx+ p1 1))
-               (parse-obj c s p1 n (map) depth uniq))))
+               (parse-obj c s p1 n (map) depth uniq kc))))
           ((fx= b 91)
            (let ((p1 (skip-ws s (fx+ p 1) n)))
              (if (and (fx< p1 n) (fx= (byte s p1) 93))
                (values t (funcall (jcodec-mk-arr c) (vec)) "" (fx+ p1 1))
-               (parse-arr-fast c s p1 n depth uniq))))
+               (parse-arr-fast c s p1 n depth uniq kc))))
           ((and (fx= b 116) (fx<= (fx+ p 4) n) (string-eq-at s p "true"))
            (values t (jcodec-v-true c) "" (fx+ p 4)))
           ((and (fx= b 102) (fx<= (fx+ p 5) n) (string-eq-at s p "false"))
@@ -449,7 +532,7 @@
   ;; Parses RFC 8259 JSON text directly into v via codec c, enforcing unique keys when uniq is true.
   (def (parse-jval v) ((c (JCodec v)) (s str) (uniq bool)) -> (res/Result v str)
     (let ((n (len s)))
-      (bind ((ok bool) val (err str) (pos i64)) (parse-val c s (skip-ws s 0 n) n 0 uniq)
+      (bind ((ok bool) val (err str) (pos i64)) (parse-val c s (skip-ws s 0 n) n 0 uniq nil)
         (if (not ok)
           (res/Err (cat "jsonpath: invalid JSON: " err))
           (let ((end (skip-ws s pos n)))
