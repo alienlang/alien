@@ -32,7 +32,21 @@
     (parse-s "rt_lib_alloc_tc_raw" ((non_main i64)) (i64) (attrs noguard no-tc)
       "(routine\"rt_lib_alloc_tc_raw\"((non_main i64))->(i64)(attrs noguard no-tc)($x9(slim(call\"rt_pal_stack_limit_raw\"))($x14(== slim -1)0)($x9(tc(call\"rt_pal_mmap_anon_raw\"131072))($x14(or(<= tc 0)(u> tc -4096))0)($x45 tc 0 tc)($x45(+ tc 272)0 non_main)($x45(+ tc 320)0 3)($x45(+ tc 504)0 slim)($x45(+ tc 73808)0 slim)($x45(+ tc 70136)0 1)(ret tc))))")
     (parse-s "rt_init_main_tc" (($x7 argc argv nursery_bytes)) nil (attrs noguard)
-      "(routine\"rt_init_main_tc\"(($x7 argc argv nursery_bytes))->()(attrs noguard)(let((nur i64(call\"rt_pal_mmap_anon_raw\"nursery_bytes)))(if(or(<= nur 0)(u> nur -4096))(call-void\"rt_pal_exit\"1))($x48(sym-addr\"rt_semi_size\")0 nursery_bytes)(let((end i64(+ nur nursery_bytes)))(tc-store nursery-start nur)(tc-store nursery-end end)(tc-store nursery-size nursery_bytes)(tc-store semi-size nursery_bytes)(tc-store ffi-saved-hp nur)(tc-store ffi-saved-hl end)(hp-set nur)(hl-set end))($x45(sym-addr\"rt_cli_argc\")0 argc)($x45(sym-addr\"rt_cli_argv\")0 argv)($x45(sym-addr\"rt_hash_seed\")0 -7046029254386353131)(let((tab i64(call\"rt_pal_mmap_anon_raw\"532480)))(if(or(<= tab 0)(u> tab -4096))(call-void\"rt_pal_exit\"1))($x45(sym-addr\"rt_sym_buckets\")0 tab))($x45(sym-addr\"rt_val_empty_str\")0(+(sym-addr\"rt_str_empty\")2))(let((tv val(call\"rt_intern_buf\"(+(-(val->i64(data\"rt_d_sym_t\"))2)16)1)))($x50(sym-addr\"rt_val_t\")0 tv))(tc-store ffi-saved-hp(hp-get))(tc-store ffi-saved-hl(hl-get))(tc-store ffi-tramp-prev 1)))")
+      "(routine\"rt_init_main_tc\"(($x7 argc argv nursery_bytes))->()(attrs noguard)(let
+        ((nur i64(call\"rt_pal_mmap_anon_raw\"nursery_bytes)))(if(or(<= nur 0)(u> nur -4096))
+        (call-void\"rt_pal_exit\"1))($x48(sym-addr\"rt_semi_size\")0 nursery_bytes)(let
+        ((end i64(+ nur nursery_bytes)))(tc-store nursery-start nur)(tc-store nursery-end end)
+        (tc-store nursery-size nursery_bytes)(tc-store semi-size nursery_bytes)
+        (tc-store ffi-saved-hp nur)(tc-store ffi-saved-hl end)(hp-set nur)(hl-set end))($x45
+        (sym-addr\"rt_cli_argc\")0 argc)($x45(sym-addr\"rt_cli_argv\")0 argv)(impl(windows
+        (call-void\"rt_win_init_argv\"))(portable(progn)))($x45
+        (sym-addr\"rt_hash_seed\")0 -7046029254386353131)(let((tab i64
+        (call\"rt_pal_mmap_anon_raw\"532480)))(if(or(<= tab 0)(u> tab -4096))
+        (call-void\"rt_pal_exit\"1))($x45(sym-addr\"rt_sym_buckets\")0 tab))($x45
+        (sym-addr\"rt_val_empty_str\")0(+(sym-addr\"rt_str_empty\")2))(let((tv val
+        (call\"rt_intern_buf\"(+(-(val->i64(data\"rt_d_sym_t\"))2)16)1)))($x50
+        (sym-addr\"rt_val_t\")0 tv))(tc-store ffi-saved-hp(hp-get))(tc-store ffi-saved-hl
+        (hl-get))(tc-store ffi-tramp-prev 1)))")
     (parse-s "rt_lib_init_globals_on_tc" nil nil (attrs noguard)
       "(routine\"rt_lib_init_globals_on_tc\"()->()(attrs noguard)($x45(sym-addr\"rt_hash_seed\")0 -7046029254386353131)(let((tab i64(call\"rt_pal_mmap_anon_raw\"532480)))(if(or(<= tab 0)(u> tab -4096))(progn(call-void\"rt_gc_oom\")(ret)))($x45(sym-addr\"rt_sym_buckets\")0 tab))($x45(sym-addr\"rt_val_empty_str\")0(+(sym-addr\"rt_str_empty\")2))(let((tv val(call\"rt_intern_buf\"(+(-(val->i64(data\"rt_d_sym_t\"))2)16)1)))($x50(sym-addr\"rt_val_t\")0 tv))(call-void\"xa_init_program\")(call-void\"rt_freeze_const_globals\"))")
     (parse-s "rt_lib_release_globals" nil nil (attrs noguard no-tc)

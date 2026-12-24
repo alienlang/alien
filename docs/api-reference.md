@@ -525,7 +525,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
   - **Description:** Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics.
-- **[`parse-lisp`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2240):**
+- **[`parse-lisp`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2241):**
   - **Signature:** `(parse-lisp src)`
   - **Cap:** `pure`
   - **Description:** Parse string `src` into a list of S-expressions (supports `#(...)`, `|...|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated |symbol|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6).
@@ -533,23 +533,23 @@ targets and in `alien-eval`. See
   - **Signature:** `(format-sexp x)`
   - **Cap:** `pure`
   - **Description:** Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `|...|` escaping for special symbols).
-- **[`format-program`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2365):**
+- **[`format-program`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2366):**
   - **Signature:** `(format-program forms)`
   - **Cap:** `pure`
   - **Description:** Pretty-print a list of top-level S-expression forms into formatted Alien source.
-- **[`read-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L444):**
+- **[`read-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L452):**
   - **Signature:** `(read-file path)`
   - **Cap:** `!fs-ro`
   - **Description:** Read file contents as a string. Reads pipes, devices, and `/proc` files until EOF (**64 MiB** cap for non-regular/unsized files, **256 MiB** cap for regular files; exceeding raises `LispError`).
-- **[`write-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L481):**
+- **[`write-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L489):**
   - **Signature:** `(write-file path str)`
   - **Cap:** `!fs`
   - **Description:** Write string `str` to `path` (creates/truncates file), returning `t`.
-- **[`append-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L485):**
+- **[`append-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L493):**
   - **Signature:** `(append-file path str)`
   - **Cap:** `!fs`
   - **Description:** Append string `str` to `path` (`O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC`, mode `0644`), returning `t` or raising `LispError`.
-- **[`read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L568):**
+- **[`read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L576):**
   - **Signature:** `(read-line)`
   - **Cap:** `!io`
   - **Description:** Read one newline-delimited line from stdin (stripping optional `\r\n`, dynamic buffer growth up to 16 MiB, or `nil` on EOF).
@@ -561,7 +561,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(print-err x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stderr.
-- **[`write-stdout`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L685):**
+- **[`write-stdout`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L697):**
   - **Signature:** `(write-stdout s)`
   - **Cap:** `!io`
   - **Description:** Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure).
@@ -2499,15 +2499,15 @@ Tier 2 `seccomp-bpf` guarantees, see
 
 ### OS, Filesystem & Process Syscalls
 
-- **[`sys-argv`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2112):**
+- **[`sys-argv`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2113):**
   - **Signature:** `(sys-argv)`
   - **Cap:** `!io`
-  - **Description:** Raw process `argv` vector from the Linux kernel as a list of strings.
+  - **Description:** Raw process `argv` vector from the Linux kernel as a list of strings. On Win64, the UTF-8 form of `GetCommandLineW`; a command line that is not valid UTF-16 (unpaired surrogate) ends the program at startup with exit code 1.
 - **[`sys-time-ns`](../src/air/rt/xa_air_rt_core_str.aln#L479):**
   - **Signature:** `(sys-time-ns)`
   - **Cap:** `!io`
   - **Description:** Current monotonic/system timestamp in nanoseconds.
-- **[`sys-wall-seconds`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2139):**
+- **[`sys-wall-seconds`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2140):**
   - **Signature:** `(sys-wall-seconds)`
   - **Cap:** `!io`
   - **Description:** Current Unix epoch wall-clock time in whole seconds (`CLOCK_REALTIME`; Linux vDSO under `--acr`, OS PAL on Darwin/Windows, WASI realtime on `wasm32-wasi`), or `-1` on error (always on hostless `wasm32-unknown-unknown`, which has no wall clock).
@@ -2515,55 +2515,55 @@ Tier 2 `seccomp-bpf` guarantees, see
   - **Signature:** `(sys-random-bytes n)`
   - **Cap:** `!fs-ro`
   - **Description:** Return `n` (`0 <= n <= 256`) cryptographically secure random bytes from the OS CSPRNG (`getrandom` / `arc4random_buf` / `BCryptGenRandom`), retrying short reads/`EINTR` and failing closed on errors.
-- **[`sys-stat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L652):**
+- **[`sys-stat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L660):**
   - **Signature:** `(sys-stat path)`
   - **Cap:** `!fs-ro`
-  - **Description:** `stat(2)` metadata for `path` (following symlinks; automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos.
-- **[`sys-lstat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L657):**
+  - **Description:** `stat(2)` metadata for `path` (following symlinks; automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos. On Win64, `mode` is `0100444` for a read-only file and `0100644` for any other regular file.
+- **[`sys-lstat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L665):**
   - **Signature:** `(sys-lstat path)`
   - **Cap:** `!fs-ro`
   - **Description:** `lstat(2)` metadata for `path` without following symlinks (automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos.
-- **[`sys-eaccess-x`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L658):**
+- **[`sys-eaccess-x`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L666):**
   - **Signature:** `(sys-eaccess-x path)`
   - **Cap:** `!fs-ro`
-  - **Description:** Effective-ID execute-permission check (`faccessat2(AT_FDCWD, path, X_OK, AT_EACCESS)` on Linux; `faccessat(..., AT_EACCESS)` on Darwin; `CreateFileA` requesting `FILE_EXECUTE` + `FILE_FLAG_BACKUP_SEMANTICS` on Win64). Rejects embedded NUL bytes with an error. Strictly fail-closed: returns `t` only when the OS confirms `X_OK`, and `nil` on any denial, missing path, or unavailable syscall (`ENOSYS`/`EPERM` seccomp, or Android API 26-29 where `faccessat2` is never invoked). On `wasm32`/`wasm32-wasi`, compiling calls to `sys-eaccess-x` is rejected because `!fs-ro` filesystem syscalls are unsupported on Wasm32.
-- **[`sys-eaccess-x-status`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L665):**
+  - **Description:** Effective-ID execute-permission check (`faccessat2(AT_FDCWD, path, X_OK, AT_EACCESS)` on Linux; `faccessat(..., AT_EACCESS)` on Darwin; `CreateFileW` requesting `FILE_EXECUTE` + `FILE_FLAG_BACKUP_SEMANTICS` on Win64). Rejects embedded NUL bytes with an error. Strictly fail-closed: returns `t` only when the OS confirms `X_OK`, and `nil` on any denial, missing path, or unavailable syscall (`ENOSYS`/`EPERM` seccomp, or Android API 26-29 where `faccessat2` is never invoked). On `wasm32`/`wasm32-wasi`, compiling calls to `sys-eaccess-x` is rejected because `!fs-ro` filesystem syscalls are unsupported on Wasm32.
+- **[`sys-eaccess-x-status`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L673):**
   - **Signature:** `(sys-eaccess-x-status path)`
   - **Cap:** `!fs-ro`
   - **Description:** Three-state effective-ID execute-permission probe matching `sys-eaccess-x` (same `!fs-ro` capability, NUL-byte trap, and `wasm32`/`wasm32-wasi` compile-time rejection): returns `1` if the OS confirmed `X_OK`, `0` if execution was denied or the path is absent (`EACCES`, `ENOENT`, `noexec`, etc.), and `-1` if the probe syscall itself is unavailable (`-ENOSYS`/`-EPERM` seccomp on Linux, or Android where no syscall is issued). Note: `-1` means the preflight check was unavailable, not that execution was denied.
-- **[`sys-readlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L675):**
+- **[`sys-readlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L683):**
   - **Signature:** `(sys-readlink path)`
   - **Cap:** `!fs-ro`
   - **Description:** `readlink(2)` target string for symlink `path`, or `nil` if not a symlink or absent.
-- **[`sys-getcwd`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L681):**
+- **[`sys-getcwd`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L689):**
   - **Signature:** `(sys-getcwd)`
   - **Cap:** `!fs-ro`
   - **Description:** `getcwd(2)` current working directory absolute path string.
-- **[`sys-readdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L779):**
+- **[`sys-readdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L791):**
   - **Signature:** `(sys-readdir dir)`
   - **Cap:** `!fs-ro`
   - **Description:** List of entry names in directory `dir`.
-- **[`sys-readdir-result`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L842):**
+- **[`sys-readdir-result`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L854):**
   - **Signature:** `(sys-readdir-result path)`
   - **Cap:** `!fs-ro`
   - **Description:** Fail-closed directory listing for `path` returning a list of entry names (excluding `"."` and `".."`, or `nil` for an empty directory) or a negative `-errno` fixnum (never partial entries on error; `-22` `-EINVAL` for embedded NUL bytes; traps on non-string `path`). Opens `path` with `O_RDONLY|O_DIRECTORY|O_CLOEXEC` and delegates to the same `EINTR`-retrying `getdents64` / Darwin `fdopendir`+`readdir` cursor reader as `fd-readdir`, closing the cursor fd on every exit/error/OOM/stack-unwind path. On Linux, `getdents64` records are validated for 8-byte aligned `d_reclen >= 20`, remaining buffer bounds, and NUL termination (`-5` `-EIO` on corrupt records); on Apple Darwin, both `fdopendir` and `readdir` retry `EINTR`, `d_namlen` (`1..1023`) is verified against exact NUL termination with no embedded NULs (`-5` `-EIO` on mismatch), and `readdir(3)` returning `NULL` with `errno == 0` is treated as EOF per POSIX `readdir(3)`. Returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`.
-- **[`sys-mkdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L749):**
+- **[`sys-mkdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L761):**
   - **Signature:** `(sys-mkdir path)`
   - **Cap:** `!fs`
   - **Description:** Create directory `path`.
-- **[`sys-rename`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L757):**
+- **[`sys-rename`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L769):**
   - **Signature:** `(sys-rename old new)`
   - **Cap:** `!fs`
   - **Description:** Atomically rename `old` to `new`.
-- **[`sys-rename-noreplace`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L770):**
+- **[`sys-rename-noreplace`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L782):**
   - **Signature:** `(sys-rename-noreplace old new)`
   - **Cap:** `!fs` (`!fs-rw`)
   - **Description:** Atomically rename `old` to `new` without replacing an existing destination (`EINTR`-retrying `renameat2(..., RENAME_NOREPLACE)` on Linux; `renameatx_np(..., RENAME_EXCL)` on Apple Darwin; returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`). Returns `0` on success or `-errno` (for example `-17` `-EEXIST` if `new` exists, `-2` `-ENOENT` if `old` is absent); traps on non-string arguments or embedded NUL bytes.
-- **[`sys-rename-exchange`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L772):**
+- **[`sys-rename-exchange`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L784):**
   - **Signature:** `(sys-rename-exchange old new)`
   - **Cap:** `!fs` (`!fs-rw`)
   - **Description:** Atomically swap `old` and `new` (`EINTR`-retrying `renameat2(..., RENAME_EXCHANGE)` on Linux; `renameatx_np(..., RENAME_SWAP)` on Apple Darwin; returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`). Returns `0` on success or `-errno` (for example `-2` `-ENOENT` if either path is absent); traps on non-string arguments or embedded NUL bytes.
-- **[`sys-unlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L774):**
+- **[`sys-unlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L786):**
   - **Signature:** `(sys-unlink path)`
   - **Cap:** `!fs`
   - **Description:** Remove file `path`.
@@ -2588,11 +2588,11 @@ Tier 2 `seccomp-bpf` guarantees, see
   - **Signature:** `(proc-wait handle)`
   - **Cap:** `!exec`
   - **Description:** Close the child's stdin, drain its unread stdout (with no size cap, so a child that is still writing never gets `SIGPIPE`), reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled).
-- **[`mmap-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L492):**
+- **[`mmap-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L500):**
   - **Signature:** `(mmap-file path)`
   - **Cap:** `!fs-ro`
   - **Description:** GC-managed immutable snapshot of regular file `path`. Empty or `st_size == 0` files (such as `/proc/...`) fall back to reading to EOF; any other non-regular file raises `mmap-file: not a regular file`.
-- **[`xa-write-elf-raw`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L621):**
+- **[`xa-write-elf-raw`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L629):**
   - **Signature:** `(xa-write-elf-raw path bytes)`
   - **Cap:** `!fs`
   - **Description:** Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`).
@@ -2799,35 +2799,35 @@ Batch Linux `io_uring` storage submission, direct raw-fd byte/pointer I/O, and c
 
 Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval-fast`). Socket handles carry generation tags to prevent stale-FD reuse bugs.
 
-- **[`unix-listen`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L989):**
+- **[`unix-listen`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1001):**
   - **Signature:** `(unix-listen sock-path)`
   - **Cap:** `!net`
   - **Description:** Bind and listen on an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-accept`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1019):**
+- **[`unix-accept`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1031):**
   - **Signature:** `(unix-accept listener-fd)`
   - **Cap:** `!net`
   - **Description:** Accept an incoming connection on `listener-fd`.
-- **[`unix-connect`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1010):**
+- **[`unix-connect`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1022):**
   - **Signature:** `(unix-connect sock-path)`
   - **Cap:** `!net`
   - **Description:** Connect to an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1120):**
+- **[`unix-read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1132):**
   - **Signature:** `(unix-read-line fd)`
   - **Cap:** `!net`
   - **Description:** Read one newline-delimited line from `fd`.
-- **[`unix-read-line-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1121):**
+- **[`unix-read-line-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1133):**
   - **Signature:** `(unix-read-line-bounded fd max-bytes timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Read a line from `fd` with hard byte and millisecond timeout bounds.
-- **[`unix-write`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1127):**
+- **[`unix-write`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1139):**
   - **Signature:** `(unix-write fd data)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd`.
-- **[`unix-write-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1134):**
+- **[`unix-write-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1146):**
   - **Signature:** `(unix-write-bounded fd data timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd` bounded by `timeout-ms`.
-- **[`unix-close`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1148):**
+- **[`unix-close`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1160):**
   - **Signature:** `(unix-close fd)`
   - **Cap:** `!net`
   - **Description:** Close socket handle `fd` and invalidate its generation tag.
