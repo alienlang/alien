@@ -1,0 +1,387 @@
+;;; CPU-only exact PTX, plan, packing, error and optimizer checks for batch 17. No device or daemon.
+(import sh :as sh)
+(import sjson :as j)
+(import ml.cuda_bfm_tc :as bf)
+(import ml.cuda_dcn_tc_wide :as dw)
+(import ml.cuda_dlrm_fused :as dl)
+(import ml.cuda_fused_qkv_rope :as fq)
+(import ml.cuda_fused_swiglu :as fs)
+(import ml.cuda_listwise_attn_tc :as lw)
+(import ml.cuda_node_flash :as nf)
+(import ml.cuda_recsys_sparse_emb :as rs)
+
+;; FNV-1a style hash over bytes, kept in fixnum range by masking.
+(def- hgo ((s str) (i i64) (n i64) (a i64)) -> i64
+  (if (fx>= i n) a (hgo s (fx+ i 1) n (fxand (fx* (fxxor a (byte s i)) 1099511628211) 4503599627370495))))
+;; Hash and length of a string.
+(def- hs ((s str)) -> (list i64) (list (len s) (hgo s 0 (len s) 1469598103934665)))
+;; Hash every string.
+(def- hss ((xs (list str)) (a (list any))) -> (list any) (if (null xs) (reverse a) (hss (cdr xs) (cons (hs (car xs)) a))))
+;; Capture a result or its exact error.
+(def- tr ((label str) (f (fn () any !try))) -> any !try (list label (xa-try f)))
+;; Handle refs h:1.. for keys in order.
+(def- refs ((ks (list str)) (i i64) (a (map str str))) -> (map str str)
+  (if (null ks) a (refs (cdr ks) (fx+ i 1) (put a (car ks) (cat "h:" (str i))))))
+;; Repeat a dim.
+(def- dims ((n i64) (d i64) (a (list i64))) -> (list i64) (if (fx<= n 0) a (dims (fx- n 1) d (cons d a))))
+;; Deterministic float vector.
+(def- fill ((v !f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) v (fill (put v i (f64 (fx- (fxmod (fx* i 37) 193) 96))) (fx+ i 1) n)))
+;; Deterministic float vector of length n.
+(def- fv ((n i64)) -> f32-vec (fill (f32-vec-make n 0.0) 0 n))
+;; Selected float values.
+(def- pick ((v f32-vec) (is (list i64)) (a (list f64))) -> (list f64)
+  (if (null is) (reverse a) (pick v (cdr is) (cons (at v (car is)) a))))
+
+;; DLRM configurations.
+(def- dc1 () -> dl/DlrmFusedCfg (dl/make-dlrmfusedcfg 'f32 64 32 (list 64 16) 4 16 (list 32 1) 'sum t nil))
+;; DLRM bf16 configuration.
+(def- dc2 () -> dl/DlrmFusedCfg (dl/make-dlrmfusedcfg 'bf16 128 16 (list 16) 3 16 (list 16 8) 'mean t t))
+;; DLRM many-layer configuration.
+(def- dc3 ((n i64)) -> dl/DlrmFusedCfg
+  (dl/make-dlrmfusedcfg 'f16 32 16 (dims n 16 nil) 2 16 (dims n 16 (list 1)) 'sum nil nil))
+;; DLRM pack configuration: transposed dense weight, padded skinny head.
+(def- dcp () -> dl/DlrmFusedCfg (dl/make-dlrmfusedcfg 'f32 8 300 (list 4) 2 4 (list 1) 'sum t t))
+;; DLRM kernel ids.
+(def- dkids ((c dl/DlrmFusedCfg)) -> (map str i64)
+  (let ((dt (dl/dlrm-dt (dl/dlrmfusedcfg-prec c))))
+    (map (dl/dlrm-dot-interact-concat-name dt 'f32 dt) 1 (dl/dlrm-bias-relu-inplace-name 'f32) 2
+         (dl/dlrm-skinny-out-name dt 'f32) 3)))
+;; DLRM plan as plain data.
+(def- dplan ((c dl/DlrmFusedCfg)) -> any
+  (let ((p (dl/dlrm-fused-plan-compile! c (dkids c) (refs (dl/dlrm-fused-input-keys c) 1 (map)))))
+    (list (dl/dlrmplan-lines p) (dl/dlrmplan-out-regs p) (dl/dlrmplan-out-names p) (dl/dlrmplan-inter-stride p)
+          (get (dl/dlrmplan-regs p) "embs") (get (dl/dlrmplan-regs p) "bottom")
+          (get (dl/dlrmplan-regs p) "inter") (get (dl/dlrmplan-regs p) "logits"))))
+;; Packed parameter summary.
+(def- dpack () -> any
+  (let* ((raw (map "dense_arch.0.w" (fv 1200) "dense_arch.0.b" (fv 4) "over_arch.0.w" (fv 7) "over_arch.0.b" (fv 1)))
+         (m (dl/dlrm-fused-pack-params (dcp) raw))
+         (w (get m "dense_arch.0.w")) (o (get m "over_arch.0.w")) (b (get m "dense_arch.0.b")))
+    (list (dl/dlrmpackedparam-shape w) (dl/dlrmpackedparam-dt w) (pick (dl/dlrmpackedparam-data w) (list 0 1 3 4 5 299 600 1199) nil)
+          (dl/dlrmpackedparam-shape o) (dl/dlrmpackedparam-dt o) (pick (dl/dlrmpackedparam-data o) (list 0 1 6 7) nil)
+          (dl/dlrmpackedparam-shape b) (pick (dl/dlrmpackedparam-data b) (list 0 3) nil))))
+;; Three padded over_arch.0 rows, so a wrong row offset cannot hide in row 0.
+(def- dpack-multi () -> any
+  (let* ((c (dl/make-dlrmfusedcfg 'f32 8 300 (list 4) 2 4 (list 3 1) 'sum t t))
+         (raw (map "dense_arch.0.w" (fv 1200) "dense_arch.0.b" (fv 4) "over_arch.0.w" (fv 21) "over_arch.0.b" (fv 3) "over_arch.1.w" (fv 3) "over_arch.1.b" (fv 1)))
+         (w (get (dl/dlrm-fused-pack-params c raw) "over_arch.0.w")))
+    (list (dl/dlrmpackedparam-shape w) (pick (dl/dlrmpackedparam-data w) (list 0 6 7 8 14 15 16 22 23) nil))))
+;; Dotted dims, untyped on purpose.
+(def- dotted () -> any (cons 16 7))
+
+;; Sparse embedding configurations.
+(def- rc1 () -> rs/RseCfg (rs/make-rsecfg 'f32 'mean 1000 5000 9000 64 700 (rs/rse-f32-bits-lr-default) (rs/rse-f32-bits-eps-default)))
+;; Sparse bf16 configuration with no unique rows.
+(def- rc2 () -> rs/RseCfg (rs/make-rsecfg 'bf16 'sum 17 33 0 128 0 1008981770 841731191))
+;; Sparse plan as plain data.
+(def- rplan ((p rs/RsePlan)) -> any (list (rs/rseplan-lines p) (rs/rseplan-out-regs p) (rs/rseplan-out-names p)))
+;; Kernel names, threads and PTX hashes.
+(def- rks ((ks (list rs/RseKSpec)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a) (rks (cdr ks) (cons (list (rs/rsekspec-name (car ks)) (rs/rsekspec-threads (car ks)) (hs (rs/rsekspec-ptx (car ks)))) a))))
+
+;; QKV configuration.
+(def- qc ((qkn bool) (up bool)) -> fq/FusedQkvRopeCfg
+  (fq/make-fusedqkvropecfg 'bf16 'half-split 'nhd qkn up 64 8 2 128 512 1.0e-6))
+;; QKV kernel ids.
+(def- qkids () -> (map str i64)
+  (map (fq/fqr-fwd-name 'bf16) 1 (fq/fqr-bwd-name 'bf16) 2 (fq/fqr-dw-s1-name 'bf16) 3 (fq/fqr-dw-s2-name 'bf16) 4))
+;; QKV plan as plain data.
+(def- qplan ((p fq/FqrPlan)) -> any (list (fq/fqrplan-lines p) (fq/fqrplan-out-regs p) (fq/fqrplan-out-names p)))
+;; QKV kernels summary.
+(def- qks ((ks (list fq/FqrKernel)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a) (qks (cdr ks) (cons (list (fq/fqrkernel-name (car ks)) (fq/fqrkernel-threads (car ks)) (hs (fq/fqrkernel-ptx (car ks)))) a))))
+;; All QKV keys and plans for one configuration.
+(def- qall ((c fq/FusedQkvRopeCfg)) -> any
+  (let ((r (refs (list "qkv" "cos" "sin" "wq" "wk" "pos" "dq" "dk" "dv" "rstd") 1 (map))))
+    (list (fq/fqr-fwd-input-keys c) (fq/fqr-fwd-output-keys c t) (fq/fqr-fwd-output-keys c nil)
+          (fq/fqr-bwd-input-keys c) (fq/fqr-bwd-output-keys c) (fq/fqr-train-input-keys c) (fq/fqr-train-output-keys c)
+          (fq/fqr-flags c t) (fq/fqr-fwd-grid c) (fq/fqr-dw-s1-grid c)
+          (qplan (fq/fqr-fwd-plan-build c r (qkids) t)) (qplan (fq/fqr-fwd-plan-build c r (qkids) nil))
+          (qplan (fq/fqr-bwd-plan-build c r (qkids))) (qplan (fq/fqr-train-plan-build c r (qkids))))))
+
+;; SwiGLU kernel ids for a dtype.
+(def- skids ((dt sym)) -> (map str i64)
+  (map (fs/fsg-fwd-name dt) 1 (fs/fsg-bwd-name dt) 2 (fs/fsg-bias-s1-name dt) 3 (fs/fsg-bias-s2-name dt) 4))
+;; SwiGLU plan as plain data.
+(def- splan ((p fs/FsgPlan)) -> any
+  (list (fs/fsgplan-lines p) (fs/fsgplan-out-regs p) (fs/fsgplan-out-names p) (fs/fsgplan-n-launches p)))
+;; SwiGLU kernels summary.
+(def- sks ((ks (list fs/FsgKernel)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a) (sks (cdr ks) (cons (list (fs/fsgkernel-name (car ks)) (fs/fsgkernel-threads (car ks)) (hs (fs/fsgkernel-ptx (car ks)))) a))))
+;; All SwiGLU keys and plans for one configuration.
+(def- sall ((c fs/FusedSwigluCfg)) -> any
+  (let ((r (refs (list "gu" "bias_gu" "gate" "up" "bias_g" "bias_u" "dy") 1 (map))) (k (skids (fs/fusedswiglucfg-dt c))))
+    (list (fs/fsg-fwd-input-keys c) (fs/fsg-bwd-input-keys c) (fs/fsg-train-input-keys c) (fs/fsg-flags c)
+          (fs/fsg-elem-grid (fs/fusedswiglucfg-dt c) (fs/fusedswiglucfg-m c) (fs/fusedswiglucfg-h c))
+          (splan (fs/fsg-fwd-plan-build c r k)) (splan (fs/fsg-bwd-plan-build c r k)) (splan (fs/fsg-train-plan-build c r k)))))
+
+;; BFM catalog summary.
+(def- bks ((ks (list (list any))) (a (list any))) -> (list any)
+  (if (null ks) (reverse a) (bks (cdr ks) (cons (list (car (car ks)) (hs (cadr (car ks))) (car (cddr (car ks)))) a))))
+;; DLRM catalog summary.
+(def- dks ((ks (list dl/DlrmKSpec)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a) (dks (cdr ks) (cons (list (dl/dlrmkspec-name (car ks)) (dl/dlrmkspec-threads (car ks)) (hs (dl/dlrmkspec-ptx (car ks)))) a))))
+
+;; Every PTX string in the corpus, by module.
+(def- ptxs () -> (list str)
+  (append
+    (list (dl/dlrm-bias-relu-inplace-ptx 'f32) (dl/dlrm-bias-relu-inplace-ptx 'bf16) (dl/dlrm-bias-relu-inplace-ptx 'f16)
+          (dl/dlrm-skinny-out-ptx 'f32 'f32) (dl/dlrm-skinny-out-ptx 'bf16 'f32) (dl/dlrm-skinny-out-ptx 'f16 'bf16)
+          (dl/dlrm-dot-interact-concat-ptx 'f32 'f32 'f32) (dl/dlrm-dot-interact-concat-ptx 'bf16 'f32 'bf16)
+          (dl/dlrm-dot-interact-concat-ptx 'f16 'bf16 'f32) (dl/dlrm-ptx-module nil) (dl/dlrm-ptx-module (list (list "x") nil (list "y" "z"))))
+    (append
+      (list (rs/rse-fwd-ptx-for "sm_80" 'f32 'mean 64) (rs/rse-fwd-ptx-for "sm_90a" 'bf16 'sum 128) (rs/rse-fwd-ptx-for "sm_120" 'f16 'mean 32)
+            (rs/rse-bwd-scatter-ptx-for "sm_80" 'f32 'sum 64) (rs/rse-bwd-scatter-ptx-for "sm_90" 'bf16 'mean 128)
+            (rs/rse-bwd-scatter-ptx-for "sm_100" 'f16 'sum 32) (rs/rse-bwd-adagrad-ptx-for "sm_86" 'f32 64)
+            (rs/rse-bwd-adagrad-ptx-for "sm_90a" 'bf16 128) (rs/rse-bwd-adagrad-ptx-for "sm_89" 'f16 32))
+      (append
+        (list (fq/fqr-fwd-ptx "sm_80" 'bf16) (fq/fqr-fwd-ptx "sm_90" 'f32) (fq/fqr-bwd-ptx "sm_80" 'f16)
+              (fq/fqr-bwd-ptx "sm_90" 'bf16) (fq/fqr-dw-s1-ptx "sm_80" 'f32) (fq/fqr-dw-s1-ptx "sm_90" 'bf16)
+              (fq/fqr-dw-s2-ptx "sm_80" 'f16) (fq/fqr-dw-s2-ptx "sm_90" 'f32)
+              (fs/fsg-fwd-ptx "sm_80" 'bf16) (fs/fsg-fwd-ptx "sm_90" 'f32) (fs/fsg-bwd-ptx "sm_80" 'f16)
+              (fs/fsg-bwd-ptx "sm_90" 'bf16) (fs/fsg-bias-s1-ptx "sm_80" 'f32) (fs/fsg-bias-s1-ptx "sm_90" 'bf16)
+              (fs/fsg-bias-s2-ptx "sm_80" 'f16) (fs/fsg-bias-s2-ptx "sm_90" 'f32))
+        (append
+          (list (nf/node-flash-leaf-fwd-ptx-for "sm_80" 'f32 nil) (nf/node-flash-leaf-fwd-ptx-for "sm_90" 'bf16 t)
+                (nf/node-flash-leaf-fwd-ptx-for "sm_80" 'f16 t) (nf/node-flash-leaf-bwd-s1-ptx-for "sm_80" 'f32 nil 1)
+                (nf/node-flash-leaf-bwd-s1-ptx-for "sm_90" 'bf16 t 6) (nf/node-flash-leaf-bwd-s1-ptx-for "sm_80" 'f16 t 3))
+          (append
+            (list (bf/bfm-tc-fwd-ptx-for "sm_80" 'bf16 nil) (bf/bfm-tc-fwd-ptx-for "sm_90" 'bf16 t)
+                  (bf/bfm-tc-fwd-ptx-for "sm_80" 'f16 t) (bf/bfm-tc-bwd-dx-ptx-for "sm_90" 'bf16)
+                  (bf/bfm-tc-bwd-dx-ptx-for "sm_80" 'f16) (bf/bfm-tc-bwd-dv-s1-ptx-for "sm_80" 'bf16)
+                  (bf/bfm-tc-bwd-dv-s1-ptx-for "sm_90" 'f16) (bf/bfm-tc-bwd-dv-s2-ptx-for "sm_80" 'bf16)
+                  (bf/bfm-tc-bwd-dv-s2-ptx-for "sm_90" 'f16))
+            (append
+              (list (lw/lw-tc-fwd-ptx-for "sm_80" 'bf16 'none 32) (lw/lw-tc-fwd-ptx-for "sm_90" 'bf16 'f32 64)
+                    (lw/lw-tc-fwd-ptx-for "sm_80" 'f16 'i32 96) (lw/lw-tc-fwd-ptx-for "sm_90" 'f16 'none 128)
+                    (lw/lw-tc-bwd-dq-ptx-for "sm_80" 'bf16 'none 64) (lw/lw-tc-bwd-dq-ptx-for "sm_90" 'f16 'f32 128)
+                    (lw/lw-tc-bwd-dq-ptx-for "sm_80" 'f16 'i32 32) (lw/lw-tc-bwd-dkv-ptx-for "sm_80" 'bf16 'f32 96)
+                    (lw/lw-tc-bwd-dkv-ptx-for "sm_90" 'f16 'none 64) (lw/lw-tc-bwd-dkv-ptx-for "sm_80" 'bf16 'i32 128))
+              (list (dw/dcn-tc-wide-fwd-ptx-for "sm_80" 'bf16 t 'f32) (dw/dcn-tc-wide-fwd-ptx-for "sm_90" 'f16 nil 'f16)
+                    (dw/dcn-tc-wide-fwd-train-ptx-for "sm_80" 'bf16 nil 'bf16) (dw/dcn-tc-wide-fwd-train-ptx-for "sm_90" 'f16 t 'f32)
+                    (dw/dcn-tc-wide-bwd-dx-prep-ptx-for "sm_80" 'bf16 t t) (dw/dcn-tc-wide-bwd-dx-prep-ptx-for "sm_90" 'f16 nil nil)
+                    (dw/dcn-tc-wide-zero-db-ptx-for "sm_80") (dw/dcn-tc-wide-zero-db-ptx-for "sm_90")
+                    (dw/dcn-tc-wide-zero-db1-ptx-for "sm_80") (dw/dcn-f32-fused-fwd-ptx-for "sm_80")
+                    (dw/dcn-f32-fused-fwd-ptx-for "sm_90") (dw/dcn-tc-wide-ptx-module nil "sm_80")))))))))
+
+;; Exact errors and boundaries for every module.
+(def- errs () -> (list any) !try
+  (list
+    (tr "dl-dt" (lambda () (dl/dlrm-bias-relu-inplace-ptx 'u8)))
+    (tr "dl-cfg" (lambda () (dl/dlrm-fused-input-keys (dl/make-dlrmfusedcfg 'f32 0 16 (list 16) 2 16 (list 1) 'sum t nil))))
+    (tr "dl-dotted" (lambda () (dl/dlrm-fused-input-keys (dl/make-dlrmfusedcfg 'f32 8 16 (dotted) 2 16 (list 1) 'sum t nil))))
+    (tr "dl-ref" (lambda () (dl/dlrm-fused-plan-compile! (dc1) (dkids (dc1)) (map))))
+    (tr "dl-kid" (lambda () (dl/dlrm-fused-plan-compile! (dc1) (map) (refs (dl/dlrm-fused-input-keys (dc1)) 1 (map)))))
+    (tr "dl-pack-missing" (lambda () (dl/dlrm-fused-pack-params (dcp) (map))))
+    (tr "dl-pack-short" (lambda () (dl/dlrm-fused-pack-params (dcp) (map "dense_arch.0.w" (fv 3) "dense_arch.0.b" (fv 4)))))
+    (tr "rs-arch" (lambda () (rs/rse-fwd-ptx-for "sm_70" 'f32 'sum 64)))
+    (tr "rs-dt" (lambda () (rs/rse-fwd-ptx-for "sm_80" 'u8 'sum 64)))
+    (tr "rs-mode" (lambda () (rs/rse-fwd-ptx-for "sm_80" 'f32 'max 64)))
+    (tr "rs-dim" (lambda () (rs/rse-fwd-ptx-for "sm_80" 'f32 'sum 63)))
+    (tr "rs-cfg" (lambda () (rs/rse-fwd-plan-build (rs/make-rsecfg 'f32 'sum 0 1 0 64 0 1 1) (map) (map))))
+    (tr "rs-all-arch" (lambda () (rs/rse-all-kernels-for "bogus")))
+    (tr "rs-ref" (lambda () (rs/rse-fwd-plan-build (rc1) (map) (map))))
+    (tr "fq-arch" (lambda () (fq/fqr-fwd-ptx "sm_70" 'bf16)))
+    (tr "fq-dt" (lambda () (fq/fqr-fwd-ptx "sm_80" 'u8)))
+    (tr "fq-cfg" (lambda () (fq/fqr-fwd-plan-build (fq/make-fusedqkvropecfg 'bf16 'half-split 'nhd t nil 0 8 2 128 512 1.0e-6) (map) (map) t)))
+    (tr "fq-ref" (lambda () (fq/fqr-fwd-plan-build (qc t t) (map) (qkids) t)))
+    (tr "fs-arch" (lambda () (fs/fsg-fwd-ptx "sm_70" 'bf16)))
+    (tr "fs-dt" (lambda () (fs/fsg-fwd-ptx "sm_80" 'u8)))
+    (tr "fs-cfg" (lambda () (fs/fsg-fwd-input-keys (fs/make-fusedswiglucfg 'f32 'swiglu 'packed nil 0 8))))
+    (tr "fs-ref" (lambda () (fs/fsg-fwd-plan-build (fs/make-fusedswiglucfg 'bf16 'swiglu 'packed t 67 256) (map) (skids 'bf16))))
+    (tr "nf-depth0" (lambda () (nf/node-flash-leaf-bwd-s1-ptx-for "sm_80" 'f32 nil 0)))
+    (tr "nf-depth7" (lambda () (nf/node-flash-leaf-bwd-s1-ptx-for "sm_80" 'f32 nil 7)))
+    (tr "nf-dt" (lambda () (nf/node-flash-leaf-fwd-ptx-for "sm_80" 'u8 nil)))
+    (tr "nf-arch" (lambda () (nf/node-flash-leaf-fwd-ptx-for "sm_70" 'f32 nil)))
+    (tr "bf-arch" (lambda () (bf/bfm-tc-all-kernels-for "sm_70")))
+    (tr "bf-dt" (lambda () (bf/bfm-tc-fwd-ptx-for "sm_80" 'f32 nil)))
+    (tr "bf-both" (lambda () (bf/bfm-tc-bwd-dv-s2-ptx-for "sm_70" 'u8)))
+    (tr "lw-arch" (lambda () (lw/lw-tc-fwd-ptx-for "sm_70" 'bf16 'none 64)))
+    (tr "lw-dt" (lambda () (lw/lw-tc-fwd-ptx-for "sm_80" 'f32 'none 64)))
+    (tr "lw-mask" (lambda () (lw/lw-tc-fwd-ptx-for "sm_80" 'bf16 'bogus 64)))
+    (tr "lw-dim" (lambda () (lw/lw-tc-bwd-dkv-ptx-for "sm_80" 'bf16 'none 63)))
+    (tr "lw-grid" (lambda () (lw/lw-tc-fwd-grid 0 1 32)))
+    (tr "lw-grid2" (lambda () (lw/lw-tc-bwd-dkv-grid 1 1 257)))
+    (tr "dw-arch" (lambda () (dw/dcn-tc-wide-fwd-ptx-for "sm_70" 'bf16 t 'f32)))
+    (tr "dw-dt" (lambda () (dw/dcn-tc-wide-fwd-ptx-for "sm_80" 'f32 t 'f32)))
+    (tr "dw-bdt" (lambda () (dw/dcn-tc-wide-fwd-ptx-for "sm_80" 'bf16 t 'f16)))
+    (tr "dw-mod" (lambda () (dw/dcn-tc-wide-ptx-module nil "bogus")))
+    (tr "dw-both" (lambda () (dw/dcn-tc-wide-fwd-ptx-for "sm_70" 'f32 t 'f16)))
+    (tr "dw-train-both" (lambda () (dw/dcn-tc-wide-fwd-train-ptx-for "sm_70" 'f32 t 'f16)))
+    (tr "dw-bwd-both" (lambda () (dw/dcn-tc-wide-bwd-dx-prep-ptx-for "sm_70" 'f32 t t)))
+    (tr "dw-bwd-arch" (lambda () (dw/dcn-tc-wide-bwd-dx-prep-ptx-for "sm_70" 'bf16 t t)))
+    (tr "dw-zero-arch" (lambda () (dw/dcn-tc-wide-zero-db-ptx-for "sm_70")))
+    (tr "dw-f32-arch" (lambda () (dw/dcn-f32-fused-fwd-ptx-for "sm_70")))
+    (tr "nf-both" (lambda () (nf/node-flash-leaf-fwd-ptx-for "sm_70" 'u8 nil)))
+    (tr "nf-bwd-both" (lambda () (nf/node-flash-leaf-bwd-s1-ptx-for "sm_70" 'f32 nil 7)))
+    (tr "nf-bwd-arch" (lambda () (nf/node-flash-leaf-bwd-s1-ptx-for "sm_70" 'f32 nil 3)))))
+
+;; Whole differential corpus.
+(def- corpus () -> any !try
+  (list (ptxs)
+        (dl/dlrm-fused-input-keys (dc1)) (dl/dlrm-fused-input-keys (dc2)) (dl/dlrm-fused-input-keys (dc3 20))
+        (dplan (dc1)) (dplan (dc2)) (dplan (dc3 5)) (dpack) (dks (dl/dlrm-fused-kernels (dc1)) nil) (dks (dl/dlrm-fused-kernels (dc2)) nil)
+        (list (dl/dlrm-cfg-ok-p (dc1)) (dl/dlrm-num-pairs 0) (dl/dlrm-num-pairs 4) (dl/dlrm-inter-stride 4 16 t)
+              (dl/dlrm-inter-stride 4 16 nil) (dl/dlrm-layer-tb 'f32 8 4 300 t) (dl/dlrm-layer-use-lt 'bf16 8 4 300 t))
+        (rks (rs/rse-all-kernels-for "sm_80") nil)
+        (list (rs/rse-fwd-input-keys) (rs/rse-bwd-scatter-input-keys) (rs/rse-bwd-adagrad-input-keys)
+              (rs/rse-fwd-grid 'f32 64 1000) (rs/rse-bwd-adagrad-grid 'bf16 128 0) (rs/rse-cfg-ok-p (rc2)))
+        (rplan (rs/rse-fwd-plan-build (rc1) (refs (rs/rse-fwd-input-keys) 1 (map)) (map (rs/rse-fwd-name 'f32 'mean 64) 1)))
+        (rplan (rs/rse-bwd-scatter-plan-build (rc2) (refs (rs/rse-bwd-scatter-input-keys) 1 (map)) (map (rs/rse-bwd-scatter-name 'bf16 'sum 128) 2)))
+        (rplan (rs/rse-bwd-adagrad-plan-build (rc1) (refs (rs/rse-bwd-adagrad-input-keys) 1 (map)) (map (rs/rse-bwd-adagrad-name 'f32 64) 3)))
+        (rplan (rs/rse-bwd-adagrad-plan-build (rc2) (refs (rs/rse-bwd-adagrad-input-keys) 1 (map)) (map (rs/rse-bwd-adagrad-name 'bf16 128) 3)))
+        (qall (qc t t)) (qall (qc t nil)) (qall (qc nil t)) (qall (qc nil nil))
+        (qks (fq/fqr-train-kernels "sm_80" (qc t t)) nil) (qks (fq/fqr-train-kernels "sm_90" (qc nil nil)) nil)
+        (sall (fs/make-fusedswiglucfg 'bf16 'swiglu 'packed t 67 256))
+        (sall (fs/make-fusedswiglucfg 'f16 'geglu 'split t 67 37))
+        (sall (fs/make-fusedswiglucfg 'f32 'reglu 'split nil 1 1))
+        (sall (fs/make-fusedswiglucfg 'f32 'swiglu 'packed nil 33 37))
+        (sks (fs/fsg-train-kernels "sm_80" (fs/make-fusedswiglucfg 'bf16 'swiglu 'packed t 67 256)) nil)
+        (sks (fs/fsg-bwd-kernels "sm_90" (fs/make-fusedswiglucfg 'f32 'reglu 'split nil 19 128)) nil)
+        (list (nf/node-flash-eligible-p 1 1 1 1) (nf/node-flash-eligible-p 65536 1 1 1) (nf/node-flash-eligible-p 10 10 6 4)
+              (nf/node-flash-num-splits 1 100) (nf/node-flash-num-splits 100000 16) (nf/node-flash-num-splits 100000 100000000)
+              (nf/node-flash-leaf-fwd-grid 7) (nf/node-flash-leaf-bwd-s1-grid 1000 10 6 4) (nf/node-flash-leaf-bwd-s1-grid 1 1 1 1))
+        (bks (bf/bfm-tc-all-kernels-for "sm_80") nil)
+        (list (bf/bfm-tc-eligible-p 'bf16 1024 256 128) (bf/bfm-tc-eligible-p 'f32 1024 256 128)
+              (bf/bfm-tc-eligible-p 'bf16 1 16 16) (bf/bfm-tc-dv-splits 100000 256 128) (bf/bfm-tc-dv-splits 16 16 16)
+              (bf/bfm-tc-fwd-grid 65 128) (bf/bfm-tc-bwd-dv-s1-grid 100000 256 128) (bf/bfm-tc-bwd-dv-s2-grid 256 128))
+        (list (lw/lw-tc-fwd-grid 3 4 64) (lw/lw-tc-bwd-dq-grid 3 4 1) (lw/lw-tc-bwd-dkv-grid 3 4 256)
+              (lw/lw-tc-fwd-name 'bf16 'i32 96) (lw/lw-tc-bwd-dkv-name 'f16 'none 32))
+        (list (dw/dcn-tc-wide-eligible-p 4096 1024) (dw/dcn-tc-wide-eligible-p 64 128) (dw/dcn-tc-wide-grid-x 4096 1024)
+              (dw/dcn-tc-wide-zero-db-grid-x 513) (dw/dcn-f32-fused-fwd-eligible-p 4096 512) (dw/dcn-f32-fused-fwd-grid-x 4096 512)
+              (dw/dcn-tc-wide-fwd-name 'bf16 t 'f32) (dw/dcn-tc-wide-bwd-dx-prep-name 'f16 nil nil))
+        (errs)))
+
+
+;; Identify the failed invariant even in a multi-mode package run.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M63: " label))))
+
+;; Standalone targets, matched exactly so a removed annotation fails too.
+(def- targets () -> (list (list str))
+  '(("cuda_bfm_tc" "chk-nonnull" "lfor" "ptr-params")
+    ("cuda_dcn_tc_wide" "guard-aligns" "guard-lens" "launch-guards" "zero-loads")
+    ("cuda_dlrm_fused" "dedup-kspecs" "elem-align-checks" "emit-mlp" "misaligned-or" "mlp-keys" "pack-mlp-params" "row-copy-loop")
+    ("cuda_fused_qkv_rope" "emit-precomp-pairs" "ld-ptrs-lp" "load-ks!" "scalar-params")
+    ("cuda_fused_swiglu" "ld-ptrs" "load-ks!" "ptr-params" "scalar-params")
+    ("cuda_listwise_attn_tc" "chk-lens-go" "tc-common-guards" "tc-stage-tile-gen")
+    ("cuda_node_flash" "emit-mask-bcast" "flash-bwd-entry" "flash-bwd-meta" "flash-fwd-entry")
+    ("cuda_recsys_sparse_emb" "ada-apply-store" "all-k-ds" "all-k-dts")))
+
+;; Build one check-only job per source file, not per transitive import.
+(def- jobs ((specs (list (list str)))) -> (list any)
+  (if (null specs) nil
+    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+           (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
+                       "--opt-notes" "--json" "--fail-on-opt-fallback")))
+      (cons (vec m args nil nil 300) (jobs (cdr specs))))))
+
+;; Require the sorted target names and status records to agree one for one.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((name (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
+           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+
+;; A timeout, a compiler error and bad JSON need different, readable diagnostics.
+(def- job-error ((m str) (r any)) -> str
+  (cond ((fx= (at r 1) 124) (cat m ": optimizer check timed out after 300s"))
+        ((not (fx= (at r 1) 0)) (cat m ": optimizer check exited " (str (at r 1)) ": " (at r 3) (at r 2)))
+        (t (cat m ": optimizer check returned malformed JSON: " (at r 2)))))
+
+;; Fail closed on compiler errors, missing jobs, malformed JSON or fallback.
+(def- verify ((specs (list (list str))) (rs (list any))) -> bool
+  (if (null specs) (check "extra result" (null rs))
+    (let* ((spec (car specs)) (m (car spec)) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (job-error m r) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check (job-error m r) (eq (car doc) 'ok)))
+           (notes (get (cdr doc) "opt_notes")))
+      (check m (and (fx= (get notes "target_bailout_count") 0)
+                    (active m (cdr spec) (get notes "targets") (get notes "target_status") 0)))
+      (verify (cdr specs) (cdr rs)))))
+
+;; Length and byte hash of every PTX variant, in corpus order. Any changed
+;; instruction, guard, label or parameter order changes a hash here.
+(def- ptx-expected () -> (list any)
+  '((5681 939826052190569) (6466 2519372920410940) (6404 2926740846755270) (4220 1084108959774924) (4585 4100573222274826) (4610 2897244181926382)
+    (12960 2429419531885792) (18391 205108136600975) (13412 2968732500785300) (45 1525442724033767) (51 2576412676616926) (3609 2204062820507778)
+    (4043 2969248316557817) (4621 2795688842874025) (3390 3990264371183227) (3964 1394350881161865) (3769 4231907842189460) (7077 4023382395270922)
+    (8908 3161209465222787) (9234 808213431435641) (16828 3852764209279660) (15355 1402378962179576) (19315 1066514621036362) (20740 3100489444056205)
+    (8235 122318957973961) (8500 4173117458165156) (3303 1897599626837485) (3278 1950253177156095) (20018 315920187747762) (12687 1484075071587167)
+    (30491 4087176083670456) (30388 3295694969132921) (2702 3778339463679979) (2747 3644221354106277) (2451 1584982430455523) (2426 2955477114863716)
+    (9941 2153956631506627) (11006 1139438132803107) (10952 718275917656539) (15714 394352901102429) (16795 40911114595228) (16735 457026427737656)
+    (94171 4166887088641122) (77070 64597111826921) (75981 3980342048044074) (35637 3802249137716687) (34850 1675174624378492)
+    (38995 4164540036968207) (32832 2196423093124454) (11741 3876122424962802) (11698 3269411180681677) (29193 1417155140056187)
+    (38461 1731708091264693) (46281 2080449464855013) (53115 1528290407863510) (47188 3874471763020146) (68173 1376027430319925)
+    (38264 1549528994063423) (70875 4081276589947732) (54942 49940009835804) (85324 3201735385832267) (62636 3914374110036006) (62766 457634055895409)
+    (65331 915664112178080) (62607 1784485720944193) (65211 2547120111212831) (64009 2688868705991618) (3708 1690423251686069) (3708 2589100239956784)
+    (2130 3880132857672025) (69789 2601076994486806) (69789 848755118509673) (44 4009795949045821)))
+
+;; Exact errors, including which validation fires first.
+(def- errs-expected () -> (list any)
+  '(("dl-dt" #(err "dlrm-bias-relu-inplace-entry: unsupported dtype u8"))
+    ("dl-cfg" #(err "dlrm-fused-input-keys: invalid DlrmFusedCfg prec=f32 B=0 T=2 D=16"))
+    ("dl-dotted" #(err "Runtime type error\n"))
+    ("dl-ref" #(err "dlrm-fused-plan-compile!: missing input ref for a.w"))
+    ("dl-kid" #(err "dlrm-fused-plan-compile!: missing kernel id for dlrm_bias_relu_inplace_f32"))
+    ("dl-pack-missing" #(err "dlrm-fused-pack-params: missing parameter dense_arch.0.w"))
+    ("dl-pack-short" #(err "dlrm-fused-pack-params: bad weight length for dense_arch.0.w got=3 expected=1200"))
+    ("rs-arch" #(err "rse-fwd-ptx-for: bad arch sm_70"))
+    ("rs-dt" #(err "rse-fwd-ptx-for: bad dt u8"))
+    ("rs-mode" #(err "rse-fwd-ptx-for: bad mode max"))
+    ("rs-dim" #(err "rse-fwd-ptx-for: bad dim 63"))
+    ("rs-cfg" #(err "rse-fwd-plan-build: invalid RseCfg"))
+    ("rs-all-arch" #(err "rse-all-kernels-for: bad arch bogus"))
+    ("rs-ref" #(err "rse-plan: missing input ref for weights"))
+    ("fq-arch" #(err "cuda_fused_qkv_rope: bad arch sm_70"))
+    ("fq-dt" #(err "cuda_fused_qkv_rope: bad dt u8"))
+    ("fq-cfg" #(err "cuda_fused_qkv_rope: n-tok must be >= 1"))
+    ("fq-ref" #(err "fqr-plan: missing input ref for qkv"))
+    ("fs-arch" #(err "cuda_fused_swiglu: bad arch sm_70"))
+    ("fs-dt" #(err "cuda_fused_swiglu: bad dt u8"))
+    ("fs-cfg" #(err "cuda_fused_swiglu: m must be in [1, 16777216]"))
+    ("fs-ref" #(err "fsg-plan: missing input ref for gu"))
+    ("nf-depth0" #(err "node-flash-leaf-bwd-s1-name: flash depth must be in [1, 6]"))
+    ("nf-depth7" #(err "node-flash-leaf-bwd-s1-name: flash depth must be in [1, 6]"))
+    ("nf-dt" #(err "node-flash-leaf-fwd-name: unsupported dtype u8"))
+    ("nf-arch" #(err "cuda_node_flash: unsupported arch sm_70"))
+    ("bf-arch" #(err "bfm-tc-all-kernels-for: bad arch sm_70"))
+    ("bf-dt" #(err "bfm-tc-fwd-ptx-for: unsupported arch/dt sm_80/f32"))
+    ("bf-both" #(err "bfm-tc-bwd-dv-s2-ptx-for: unsupported arch/dt sm_70/u8"))
+    ("lw-arch" #(err "lw-tc-fwd-ptx-for: unsupported arch sm_70"))
+    ("lw-dt" #(err "lw-tc-fwd-ptx-for: unsupported tc dtype f32"))
+    ("lw-mask" #(err "lw-tc-fwd-ptx-for: unsupported mask mode bogus"))
+    ("lw-dim" #(err "lw-tc-bwd-dkv-ptx-for: unsupported head dim 63"))
+    ("lw-grid" #(err "lw-tc-fwd-grid: invalid grid dimensions"))
+    ("lw-grid2" #(err "lw-tc-bwd-dkv-grid: invalid grid dimensions"))
+    ("dw-arch" #(err "dcn-tc-wide-ptx-module: unsupported PTX target sm_70"))
+    ("dw-dt" #(err "dcn-tc-wide-fwd-name: unsupported dtype f32"))
+    ("dw-bdt" #(err "dcn-tc-wide-fwd-name: unsupported bias dtype f16 for bf16"))
+    ("dw-mod" #(err "dcn-tc-wide-ptx-module: unsupported PTX target bogus"))
+    ("dw-both" #(err "dcn-tc-wide-fwd-name: unsupported dtype f32"))
+    ("dw-train-both" #(err "dcn-tc-wide-fwd-train-name: unsupported dtype f32"))
+    ("dw-bwd-both" #(err "dcn-tc-wide-bwd-dx-prep-name: unsupported dtype f32"))
+    ("dw-bwd-arch" #(err "dcn-tc-wide-ptx-module: unsupported PTX target sm_70"))
+    ("dw-zero-arch" #(err "dcn-tc-wide-ptx-module: unsupported PTX target sm_70"))
+    ("dw-f32-arch" #(err "dcn-tc-wide-ptx-module: unsupported PTX target sm_70"))
+    ("nf-both" #(err "node-flash-leaf-fwd-name: unsupported dtype u8"))
+    ("nf-bwd-both" #(err "node-flash-leaf-bwd-s1-name: flash depth must be in [1, 6]"))
+    ("nf-bwd-arch" #(err "cuda_node_flash: unsupported arch sm_70"))))
+
+;; Run all CPU checks and the standalone optimization gate. The structured
+;; hash covers every plan, key list, catalog, grid and packed value in the
+;; corpus; the readable checks below pin the most load-bearing ones directly.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (check "ptx" (equal (hss (ptxs) nil) (ptx-expected)))
+  (check "structured" (equal (hs (format-sexp (cdr (corpus)))) '(26139 937208908447427)))
+  (check "errors" (equal (errs) (errs-expected)))
+  (check "pack" (equal (dpack) '((300 4) f32 (-96.0 3.0 8.0 -59.0 40.0 44.0 50.0 70.0) (1 8) f32 (-96.0 -59.0 -67.0 0.0) (4) (-96.0 15.0))))
+  (check "pack multi" (equal (dpack-multi) '((3 8) (-96.0 -67.0 0.0 -30.0 -1.0 0.0 36.0 65.0 0.0))))
+  (check "dlrm keys" (equal (dl/dlrm-fused-input-keys (dc1)) '("a.w" "a.ro" "a.idx" "a.bo" "a.x" "dense_arch.0.w" "dense_arch.0.b" "dense_arch.1.w" "dense_arch.1.b" "over_arch.0.w" "over_arch.0.b" "over_arch.1.w" "over_arch.1.b")))
+  (check "dlrm many keys" (equal (dl/dlrm-fused-input-keys (dc3 3)) '("a.w" "a.ro" "a.idx" "a.bo" "a.x" "dense_arch.0.w" "dense_arch.0.b" "dense_arch.1.w" "dense_arch.1.b" "dense_arch.2.w" "dense_arch.2.b" "over_arch.0.w" "over_arch.0.b" "over_arch.1.w" "over_arch.1.b" "over_arch.2.w" "over_arch.2.b" "over_arch.3.w" "over_arch.3.b")))
+  (check "qkv" (equal (qall (qc t t)) '(("qkv" "cos" "sin" "wq" "wk" "pos") ("q_out" "k_out" "v_out" "rstd") ("q_out" "k_out" "v_out") ("dq" "dk" "dv" "cos" "sin" "qkv" "wq" "wk" "rstd" "pos") ("dqkv" "dw_q" "dw_k") ("qkv" "cos" "sin" "wq" "wk" "pos" "dq" "dk" "dv") ("q_out" "k_out" "v_out" "dqkv" "dw_q" "dw_k") 28 (96 1 1) (1 10 1) (("ALLOC bf16 65536 UNINIT" "ALLOC bf16 16384 UNINIT" "ALLOC bf16 16384 UNINIT" "ALLOC f32 640 UNINIT" "KERNEL_LAUNCH 1 96 1 1 256 1 1 0 17 r:bf16:h:1 r:f32:h:2 r:f32:h:3 r:bf16:h:4 r:bf16:h:5 r:i32:h:6 w:bf16:r:0 w:bf16:r:1 w:bf16:r:2 w:f32:r:3 s:u32:64 s:u32:8 s:u32:2 s:u32:128 s:u32:512 s:f32:1.0e-6 s:u32:28") (0 1 2 3) ("q_out" "k_out" "v_out" "rstd")) (("ALLOC bf16 65536 UNINIT" "ALLOC bf16 16384 UNINIT" "ALLOC bf16 16384 UNINIT" "ALLOC f32 1 UNINIT" "KERNEL_LAUNCH 1 96 1 1 256 1 1 0 17 r:bf16:h:1 r:f32:h:2 r:f32:h:3 r:bf16:h:4 r:bf16:h:5 r:i32:h:6 w:bf16:r:0 w:bf16:r:1 w:bf16:r:2 w:f32:r:3 s:u32:64 s:u32:8 s:u32:2 s:u32:128 s:u32:512 s:f32:1.0e-6 s:u32:12") (0 1 2) ("q_out" "k_out" "v_out")) (("ALLOC bf16 98304 UNINIT" "KERNEL_LAUNCH 2 96 1 1 256 1 1 0 17 r:bf16:h:7 r:bf16:h:8 r:bf16:h:9 r:f32:h:2 r:f32:h:3 r:bf16:h:1 r:bf16:h:4 r:bf16:h:5 r:f32:h:10 r:i32:h:6 w:bf16:r:0 s:u32:64 s:u32:8 s:u32:2 s:u32:128 s:u32:512 s:u32:12" "ALLOC f32 1024 UNINIT" "ALLOC f32 256 UNINIT" "ALLOC bf16 128 UNINIT" "ALLOC bf16 128 UNINIT" "KERNEL_LAUNCH 3 1 10 1 128 1 1 0 16 r:bf16:h:7 r:bf16:h:8 r:bf16:h:1 r:f32:h:2 r:f32:h:3 r:f32:h:10 r:i32:h:6 w:f32:r:2 w:f32:r:3 s:u32:64 s:u32:8 s:u32:2 s:u32:128 s:u32:512 s:u32:1 s:u32:12" "KERNEL_LAUNCH 4 2 1 1 256 1 1 0 7 r:f32:r:2 r:f32:r:3 w:bf16:r:4 w:bf16:r:5 s:u32:128 s:u32:8 s:u32:2") (0 4 5) ("dqkv" "dw_q" "dw_k")) (("ALLOC bf16 65536 UNINIT" "ALLOC bf16 16384 UNINIT" "ALLOC bf16 16384 UNINIT" "ALLOC f32 640 UNINIT" "KERNEL_LAUNCH 1 96 1 1 256 1 1 0 17 r:bf16:h:1 r:f32:h:2 r:f32:h:3 r:bf16:h:4 r:bf16:h:5 r:i32:h:6 w:bf16:r:0 w:bf16:r:1 w:bf16:r:2 w:f32:r:3 s:u32:64 s:u32:8 s:u32:2 s:u32:128 s:u32:512 s:f32:1.0e-6 s:u32:28" "ALLOC bf16 98304 UNINIT" "KERNEL_LAUNCH 2 96 1 1 256 1 1 0 17 r:bf16:h:7 r:bf16:h:8 r:bf16:h:9 r:f32:h:2 r:f32:h:3 r:bf16:h:1 r:bf16:h:4 r:bf16:h:5 r:f32:r:3 r:i32:h:6 w:bf16:r:5 s:u32:64 s:u32:8 s:u32:2 s:u32:128 s:u32:512 s:u32:12" "ALLOC f32 1024 UNINIT" "ALLOC f32 256 UNINIT" "ALLOC bf16 128 UNINIT" "ALLOC bf16 128 UNINIT" "KERNEL_LAUNCH 3 1 10 1 128 1 1 0 16 r:bf16:h:7 r:bf16:h:8 r:bf16:h:1 r:f32:h:2 r:f32:h:3 r:f32:r:3 r:i32:h:6 w:f32:r:7 w:f32:r:8 s:u32:64 s:u32:8 s:u32:2 s:u32:128 s:u32:512 s:u32:1 s:u32:12" "KERNEL_LAUNCH 4 2 1 1 256 1 1 0 7 r:f32:r:7 r:f32:r:8 w:bf16:r:9 w:bf16:r:10 s:u32:128 s:u32:8 s:u32:2") (0 1 2 5 9 10) ("q_out" "k_out" "v_out" "dqkv" "dw_q" "dw_k")))))
+  (check "swiglu" (equal (sall (fs/make-fusedswiglucfg 'bf16 'swiglu 'packed t 67 256)) '(("gu" "bias_gu") ("dy" "gu" "bias_gu") ("gu" "bias_gu" "dy") 12 (9 1 1) (("ALLOC bf16 1 UNINIT" "ALLOC bf16 1 UNINIT" "ALLOC bf16 17152 UNINIT" "KERNEL_LAUNCH 1 9 1 1 256 1 1 0 8 r:bf16:h:1 r:bf16:r:0 r:bf16:h:2 r:bf16:r:1 w:bf16:r:2 s:u32:67 s:u32:256 s:u32:12") (2) ("out") 1) (("ALLOC bf16 1 UNINIT" "ALLOC bf16 1 UNINIT" "ALLOC bf16 34304 UNINIT" "ALLOC bf16 1 UNINIT" "KERNEL_LAUNCH 2 9 1 1 256 1 1 0 10 r:bf16:h:7 r:bf16:h:1 r:bf16:r:0 r:bf16:h:2 r:bf16:r:1 w:bf16:r:2 w:bf16:r:3 s:u32:67 s:u32:256 s:u32:12" "ALLOC f32 1536 UNINIT" "KERNEL_LAUNCH 3 2 3 1 256 1 1 0 5 r:bf16:r:2 w:f32:r:5 s:u32:67 s:u32:512 s:u32:3" "ALLOC bf16 512 UNINIT" "KERNEL_LAUNCH 4 2 1 1 256 1 1 0 4 r:f32:r:5 w:bf16:r:7 s:u32:512 s:u32:3") (2 7) ("dgu" "dbias_gu") 3) (("ALLOC bf16 1 UNINIT" "ALLOC bf16 1 UNINIT" "ALLOC bf16 17152 UNINIT" "KERNEL_LAUNCH 1 9 1 1 256 1 1 0 8 r:bf16:h:1 r:bf16:r:0 r:bf16:h:2 r:bf16:r:1 w:bf16:r:2 s:u32:67 s:u32:256 s:u32:12" "ALLOC bf16 1 UNINIT" "ALLOC bf16 1 UNINIT" "ALLOC bf16 34304 UNINIT" "ALLOC bf16 1 UNINIT" "KERNEL_LAUNCH 2 9 1 1 256 1 1 0 10 r:bf16:h:7 r:bf16:h:1 r:bf16:r:4 r:bf16:h:2 r:bf16:r:5 w:bf16:r:6 w:bf16:r:7 s:u32:67 s:u32:256 s:u32:12" "ALLOC f32 1536 UNINIT" "KERNEL_LAUNCH 3 2 3 1 256 1 1 0 5 r:bf16:r:6 w:f32:r:9 s:u32:67 s:u32:512 s:u32:3" "ALLOC bf16 512 UNINIT" "KERNEL_LAUNCH 4 2 1 1 256 1 1 0 4 r:f32:r:9 w:bf16:r:11 s:u32:512 s:u32:3") (2 6 11) ("out" "dgu" "dbias_gu") 4))))
+  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (print "M63_CPU_OPT_HOT_BATCH17_OK")
+  0)

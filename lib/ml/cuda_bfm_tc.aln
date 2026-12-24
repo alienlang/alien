@@ -93,6 +93,7 @@
   ;; Joins PTX lines with newlines.
   (def- join-nl ((xs (list str))) -> str (string-join xs "\n"))
   ;; Appends results of f over [i, hi).
+  ;; @opt-hot
   (def- lfor ((i i64) (hi i64) (f (fn (i64) (list str)))) -> (list str)
     (if (fx>= i hi) nil (append (funcall f i) (lfor (fx+ i 1) hi f))))
   ;; PTX 8.0 header lines for arch.
@@ -100,6 +101,7 @@
   ;; MMA operand dtype tag.
   (def- mma-ty ((dt sym)) -> str (if (eq dt 'bf16) "bf16" "f16"))
   ;; Declares (ptr, len) parameter pairs for names.
+  ;; @opt-hot
   (def- ptr-params ((names (list str))) -> (list str)
     (if (null names) nil (cons (cat "  .param .u64 p_" (car names) ",") (cons (cat "  .param .u64 p_" (car names) "_len,") (ptr-params (cdr names))))))
   ;; Declares trailing u32 scalar parameters.
@@ -121,6 +123,7 @@
   (def- chk-align ((preg str) (mask i64)) -> (list str)
     (pu/ls (cat "  and.b64 %rd37, " preg ", " (str mask) ";|  setp.ne.u64 %p1, %rd37, 0; or.pred %p0, %p0, %p1;")))
   ;; Fail-closed non-null pointer traps, emitted right after `@%p0 trap`.
+  ;; @opt-hot
   (def- chk-nonnull ((pregs (list str))) -> (list str)
     (if (null pregs) nil (cons (cat "  setp.eq.u64 %p1, " (car pregs) ", 0; @%p1 trap;") (chk-nonnull (cdr pregs)))))
   ;; Check block dims = (bx, 1, 1) and initialize %p0.

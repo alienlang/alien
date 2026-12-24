@@ -119,6 +119,7 @@
     (u/load-params ps rd ru rf 10 t))
 
   ;; Tail-recursive O(N) length-register check against %rd36 accumulated into %p28.
+  ;; @opt-hot
   (def- chk-lens-go ((lrs (list str)) (acc (list str))) -> (list str)
     (if (null lrs) (reverse acc)
       (chk-lens-go (cdr lrs)
@@ -135,6 +136,7 @@
 
   ;; Shared launch-shape / dimension / positive-finite-scale / alignment / numel guard block.
   ;; Expects u32 params: %r10=B, %r11=H (<= 65535), %r12=Lq (<= 64), %r13=Lk (<= 256), %r14=layout (<= 1); f32 %f0=scale.
+  ;; @opt-hot
   (def- tc-common-guards ((gz-dim str) (d i64) (q-lens (list str)) (k-lens (list str))
                           (lse-lens (list str)) (mask-len str) (aligns (list (pair str i64)))) -> (list str)
     (append
@@ -200,6 +202,7 @@
          (list (cat "  mul.wide.u32 %rd42, " kreg ", 4;\n  add.u64 %rd42, %rd28, %rd42;\n  mov.s32 %r52, 0;\n  @%p1 ld.global.nc.s32 %r52, [%rd42];\n  setp.gt.s32 %p2, %r52, 0;\n  and.pred %p1, %p1, %p2;"))))))
 
   ;; Unified 64-thread staging of a 32xD tile (async-p=t uses cp.async.cg + commit_group).
+  ;; @opt-hot
   (def- tc-stage-tile-gen ((async-p bool) (tag str) (d i64) (base-reg str) (row-base str) (lim-reg str) (mm sym)
                            (smem-off i64) (valid-smem-off i64) (align-pred str)) -> (list str)
     (let ((rs (fx+ (fx* d 2) 16)) (dw (fx/ d 32))
