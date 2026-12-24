@@ -334,13 +334,15 @@
     ;; once up front (fail-closed -1 outside [0, 2^59)), so masking each 512-byte group base with 2^59 - 1 is the
     ;; identity and lets the compiler prove all 64 constant-displacement stores in range: zero per-store checks.
     (def pal_zero_pages ((ctx (ptr u64 mut)) (addr i64) (npages i64)) -> i64
-      (let ((woff i64 (shr (- addr (ptr-addr ctx)) 3))
-            (nwords i64 (shl npages 9))
-            (i i64 0))
-        (if (or (u< addr (ptr-addr ctx)) (< npages 0) (> npages 16384) (u> (+ woff nwords) 576460752303423487))
+      (if (ptr-null? ctx) (return -1))
+      (let* ((woff i64 (shr (- addr (ptr-addr ctx)) 3))
+             (nwords i64 (shl npages 9))
+             (wend i64 (+ woff nwords))
+             (w i64 woff))
+        (if (or (u< addr (ptr-addr ctx)) (< npages 0) (> npages 16384) (u> wend 576460752303423487))
           (return -1))
-        (while (< i nwords)
-          (let ((b i64 (bit-and (+ woff i) 576460752303423487)))
+        (while (< w wend)
+          (let ((b i64 (bit-and w 576460752303423487)))
             (ptr-put-u64! ctx b 0) (ptr-put-u64! ctx (+ b 1) 0) (ptr-put-u64! ctx (+ b 2) 0) (ptr-put-u64! ctx (+ b 3) 0)
             (ptr-put-u64! ctx (+ b 4) 0) (ptr-put-u64! ctx (+ b 5) 0) (ptr-put-u64! ctx (+ b 6) 0) (ptr-put-u64! ctx (+ b 7) 0)
             (ptr-put-u64! ctx (+ b 8) 0) (ptr-put-u64! ctx (+ b 9) 0) (ptr-put-u64! ctx (+ b 10) 0) (ptr-put-u64! ctx (+ b 11) 0)
@@ -357,7 +359,7 @@
             (ptr-put-u64! ctx (+ b 52) 0) (ptr-put-u64! ctx (+ b 53) 0) (ptr-put-u64! ctx (+ b 54) 0) (ptr-put-u64! ctx (+ b 55) 0)
             (ptr-put-u64! ctx (+ b 56) 0) (ptr-put-u64! ctx (+ b 57) 0) (ptr-put-u64! ctx (+ b 58) 0) (ptr-put-u64! ctx (+ b 59) 0)
             (ptr-put-u64! ctx (+ b 60) 0) (ptr-put-u64! ctx (+ b 61) 0) (ptr-put-u64! ctx (+ b 62) 0) (ptr-put-u64! ctx (+ b 63) 0))
-          (set! i (+ i 64)))
+          (set! w (+ w 64)))
         (return 0)))
 
     ;; Idle virgin-page EPT warmer: touches one virgin page >= hwm (up to `cap_pages`) in vCPU `v`'s own shard with a

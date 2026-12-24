@@ -7,7 +7,7 @@
 ;;;      malformed ELF64 loader rejection (16 corrupt ELF fixtures), hardware W^X / Guard-page / Page-0 triple-fault
 ;;;      traps (rc=4), SIMD mask (`--simd sse2|avx2|max`), and TAP altname / concurrent-lock / stray-queue rejection.
 ;;;   4. Live KVM AlienWeb-on-AlienOS (`uk_alienweb.elf`) suites: differential Linux-vs-AlienOS HTTP/1.1 parity
-;;;      (`http` + `kv` modes), credit/stalled-header stress, multi-queue-per-vCPU (`1v3q`, `2v6q`), and `4v4q` GC
+;;;      (`http` + `kv` modes), credit/stalled-header stress, multi-queue-per-vCPU (`1v3q`, `1v5q`, `2v6q`), and `4v4q` GC
 ;;;      isolation stress.
 ;;;   5. Wave 2 Typed Alien-S (`uk_guest.bin`) compatibility suites (poll/halt, 1v/4v, offload on/off, raw-frame
 ;;;      `uk_wire_probe` + pure-Alien `uk_http_probe -- uk-s`, W4 TSO/CSUM burst, round-robin 4-vCPU steering).
@@ -435,6 +435,10 @@
          (check-w7i-hardening-unit work)
          (check-w7m-objdump-gates work)
          (check-w7m-tcp-cold-paths-unit work)
+         (check-w7o-objdump-gates work)
+         (check-w7o-poll-any-unit work)
+         (check-w7o-poll-next-unit work)
+         (check-w7o-pal-poison-reuse-unit work)
          (check-local-w4-fallback-guards work)
          (check-vmm-sys-zero-libc work)
          (check-vmm-uapi-static-asserts work)
@@ -2625,28 +2629,47 @@
         ((and (fx>= b 65) (fx<= b 70)) (parse-hex-at s (fx+ i 1) (fx+ (fxshl acc 4) (fx+ 10 (fx- b 65))) t))
         (t (if got acc -1))))))
 
-;; Extract max `sub $0x...,%rsp` stack frame (bytes), instruction count, and `mfence` count for symbol `sym`
-;; in `objdump -d --no-show-raw-insn` output `ls`. Returns `(list insns max-frame mfences)`.
-(def- objdump-fn-stats ((ls (list str)) (sym str) (in-fn bool) (insns i64) (max-fr i64) (mf i64)) -> (list i64)
+;; Alien-S saves callee registers consecutively just after sub $frame,%rsp. Match only those
+;; register/slot pairs, not a fixed offset range: poll_next uses -0x30(%rbp) for a real spill.
+(def- callee-save-move ((prologue (list str)) (ln str)) -> bool
+  (if (null prologue) nil
+    (let* ((save (car prologue)) (i (string-find save "\tmov    %" 0)) (j (string-find save ",-0x" 0)))
+      (and (fx>= i 0) (fx> j (fx+ i 8)) (s/ends-with save "(%rbp)")
+           (let ((reg (sub save (fx+ i 8) j)) (slot (sub save (fx+ j 1) (len save))))
+             (and (or (equal reg "%rbx") (equal reg "%r12") (equal reg "%r13") (equal reg "%r14") (equal reg "%r15"))
+                  (or (equal ln save) (s/ends-with ln (cat "\tmov    " slot "," reg))
+                      (callee-save-move (cdr prologue) ln))))))))
+
+;; Return (instructions frame-bytes mfences spills). Count (%rsp) and negative %rbp slots,
+;; excluding callee saves/restores. Push/pop have no explicit frame-slot operand.
+(def- objdump-fn-walk ((ls (list str)) (sym str) (in-fn bool) (insns i64) (max-fr i64) (mf i64) (sp i64)
+                      (prologue (list str))) -> (list i64)
   (let ((hdr (cat "<" sym ">:")))
     (cond
-      ((null ls) (list insns max-fr mf))
+      ((null ls) (list insns max-fr mf sp))
       (t
        (let ((ln (car ls)))
          (cond
            ((and (not in-fn) (s/contains ln hdr))
-            (objdump-fn-stats (cdr ls) sym t 0 0 0))
+            (objdump-fn-walk (cdr ls) sym t 0 0 0 0 nil))
            ((and in-fn (s/contains ln ">:"))
-            (list insns max-fr mf))
+            (list insns max-fr mf sp))
            ((and in-fn (s/contains ln ":\t"))
             (let* ((si (string-find ln "sub    $0x" 0))
                    (fr (if (and (fx>= si 0) (s/contains ln ",%rsp"))
                          (parse-hex-at ln (fx+ si 10) 0 nil)
                          -1))
                    (nfr (if (fx> fr max-fr) fr max-fr))
-                   (nmf (if (s/contains ln "\tmfence") (fx+ mf 1) mf)))
-              (objdump-fn-stats (cdr ls) sym t (fx+ insns 1) nfr nmf)))
-           (t (objdump-fn-stats (cdr ls) sym in-fn insns max-fr mf))))))))
+                   (nmf (if (s/contains ln "\tmfence") (fx+ mf 1) mf))
+                   (spill (or (s/contains ln "(%rsp)")
+                              (and (s/contains ln "-0x") (s/contains ln "(%rbp)")
+                                   (not (callee-save-move prologue ln))))))
+              (objdump-fn-walk (cdr ls) sym t (fx+ insns 1) nfr nmf (if spill (fx+ sp 1) sp)
+                               (if (fx>= fr 0) (cdr ls) prologue))))
+           (t (objdump-fn-walk (cdr ls) sym in-fn insns max-fr mf sp prologue))))))))
+
+(def- objdump-fn-stats ((ls (list str)) (sym str) (in-fn bool) (insns i64) (max-fr i64) (mf i64) (sp i64)) -> (list i64)
+  (objdump-fn-walk ls sym in-fn insns max-fr mf sp nil))
 
 ;; Disassembly gates on production `uk_os.o`:
 ;; 1. Wave 7I follow-up: assert `mfence` count >= 1 in both `tx_publish_early` and `ring_flush`.
@@ -2654,11 +2677,11 @@
 (def- check-w7m-objdump-gates ((work str)) -> bool (!fs-ro !exec !io)
   (let* ((od (sh/exec-timeout 60 nil (list "objdump" "-d" "--no-show-raw-insn" (cat work "/uk_os.o")) nil))
          (ls (if (= (at od 0) 0) (s/split-lines (at od 1)) nil))
-         (st-txp (objdump-fn-stats ls "tx_publish_early" nil 0 0 0))
-         (st-rf (objdump-fn-stats ls "ring_flush" nil 0 0 0))
-         (st-out (objdump-fn-stats ls "tcp_output" nil 0 0 0))
-         (st-prep (objdump-fn-stats ls "tcp_rx_prep" nil 0 0 0))
-         (st-rx (objdump-fn-stats ls "tcp_conn_rx_os" nil 0 0 0))
+         (st-txp (objdump-fn-stats ls "tx_publish_early" nil 0 0 0 0))
+         (st-rf (objdump-fn-stats ls "ring_flush" nil 0 0 0 0))
+         (st-out (objdump-fn-stats ls "tcp_output" nil 0 0 0 0))
+         (st-prep (objdump-fn-stats ls "tcp_rx_prep" nil 0 0 0 0))
+         (st-rx (objdump-fn-stats ls "tcp_conn_rx_os" nil 0 0 0 0))
          (mf-ok (and (= (at od 0) 0) (fx>= (nth 2 st-txp) 1) (fx>= (nth 2 st-rf) 1)))
          (sz-ok (and (= (at od 0) 0)
                      (fx> (nth 0 st-out) 0) (fx<= (nth 0 st-out) 180) (fx<= (nth 1 st-out) 56)
@@ -2670,6 +2693,209 @@
                 (cat "out=(" (str (nth 0 st-out)) "," (str (nth 1 st-out)) ") prep=("
                      (str (nth 0 st-prep)) "," (str (nth 1 st-prep)) ") rxos=("
                      (str (nth 0 st-rx)) "," (str (nth 1 st-rx)) ")")))))
+
+;; Wave 7O disassembly gates on production `uk_os.o`:
+;; Bound instructions, frame size and combined spill references. Parent: 98 in poll_any, 36 in rx_poll_os.
+(def- check-w7o-objdump-gates ((work str)) -> bool (!fs-ro !exec !io)
+  (let* ((od (sh/exec-timeout 60 nil (list "objdump" "-d" "--no-show-raw-insn" (cat work "/uk_os.o")) nil))
+         (ls (if (= (at od 0) 0) (s/split-lines (at od 1)) nil))
+         (st-any (objdump-fn-stats ls "aos_net_poll_any" nil 0 0 0 0))
+         (st-scan (objdump-fn-stats ls "aos_poll_any_scan" nil 0 0 0 0))
+         (st-next (objdump-fn-stats ls "aos_net_poll_next" nil 0 0 0 0))
+         (st-spin (objdump-fn-stats ls "aos_poll_next_spin" nil 0 0 0 0))
+         (st-rxp (objdump-fn-stats ls "rx_poll_os" nil 0 0 0 0))
+         (st-pal (objdump-fn-stats ls "pal_zero_pages" nil 0 0 0 0))
+         (ok (and (= (at od 0) 0)
+                  (fx> (nth 0 st-any) 0) (fx<= (nth 0 st-any) 250) (fx<= (nth 1 st-any) 96) (fx<= (nth 3 st-any) 22)
+                  (fx> (nth 0 st-scan) 0) (fx<= (nth 0 st-scan) 160) (fx<= (nth 1 st-scan) 48) (fx= (nth 3 st-scan) 0)
+                  (fx> (nth 0 st-next) 0) (fx<= (nth 0 st-next) 160) (fx<= (nth 1 st-next) 64) (fx<= (nth 3 st-next) 6)
+                  (fx> (nth 0 st-spin) 0) (fx<= (nth 0 st-spin) 96) (fx= (nth 1 st-spin) 0) (fx= (nth 3 st-spin) 0)
+                  (fx> (nth 0 st-rxp) 0) (fx<= (nth 0 st-rxp) 175) (fx<= (nth 1 st-rxp) 64) (fx<= (nth 3 st-rxp) 4)
+                  (fx> (nth 0 st-pal) 0) (fx<= (nth 0 st-pal) 110) (fx= (nth 1 st-pal) 0) (fx= (nth 3 st-pal) 0))))
+    (check "w7o/poll-and-pal-frame-spill-gates" ok
+      (cat "any=(" (str (nth 0 st-any)) "," (str (nth 1 st-any)) ",sp=" (str (nth 3 st-any))
+           ") scan=(" (str (nth 0 st-scan)) "," (str (nth 1 st-scan)) ",sp=" (str (nth 3 st-scan))
+           ") next=(" (str (nth 0 st-next)) "," (str (nth 1 st-next)) ",sp=" (str (nth 3 st-next))
+           ") spin=(" (str (nth 0 st-spin)) "," (str (nth 1 st-spin)) ",sp=" (str (nth 3 st-spin))
+           ") rxp=(" (str (nth 0 st-rxp)) "," (str (nth 1 st-rxp)) ",sp=" (str (nth 3 st-rxp))
+           ") pal=(" (str (nth 0 st-pal)) "," (str (nth 1 st-pal)) ",sp=" (str (nth 3 st-pal)) ")"))))
+
+;; Exhaust all 203 (ndev, start, offset) combinations with both a ready view and clean RX (oth == 0).
+;; Neither blocking flag on the first queue should hide a sibling view or force a busy retry with no TX completion.
+(def- check-w7o-poll-any-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7o/poll-any-rotations-and-blocked-siblings"
+    (host-unit-app work "w7o_poll_any_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c k-poll \"aos_net_poll_any\" ((q i64) (ql i64) (m i64) (ml i64) (nd i64) (sd i64)) -> i64)\n"
+           "(def- clean-rx ((q i64) (m i64) (n i64) (s i64) (p i64)) -> bool !ffi\n"
+           "  ;; One short frame, no ready bits. Device 0 at offset 1 encodes hit 256, not a timer.\n"
+           "  (ffi-write-u64 p 80 0) (ffi-write-u64 p 672 3)\n"
+           "  (ffi-write-u64 p 12292 (fxshl 10 32)) (ffi-write-u16 p 12290 1)\n"
+           "  (and (fx= (k-poll q (fx* n 8388608) m (fx* n 4096) n s) -2) (fx= (ffi-read-i64-fx p 80) 1)))\n"
+           "(def- rotations ((q i64) (m i64) (n i64) (s i64) (k i64)) -> bool !ffi\n"
+           "  (cond ((fx> n 8) t) ((fx= s n) (rotations q m (fx+ n 1) 0 0))\n"
+           "        ((fx= k n) (rotations q m n (fx+ s 1) 0))\n"
+           "        (t (let* ((d0 (fx+ s k)) (d (if (fx>= d0 n) (fx- d0 n) d0)) (p (fx+ q (fx* d 8388608))))\n"
+           "             ;; CID 0, ESTAB, generation 1. No other device has a ready bit.\n"
+           "             (ffi-write-u64 p 1114112 2) (ffi-write-u64 p 1114408 1) (ffi-write-u64 p 1472 1)\n"
+           "             (let ((rv (k-poll q (fx* n 8388608) m (fx* n 4096) n s)))\n"
+           "               (and (fx= rv (fxor (fxshl d 57) (fxshl 1 33))) (fx= (ffi-read-i64-fx p 1472) 0)\n"
+           "                    (fx= (ffi-read-i64-fx q 248) (fxshl d 8)) (clean-rx q m n s p)\n"
+           "                    (rotations q m n s (fx+ k 1))))))))\n"
+           "(def- blocked ((q i64) (m i64) (mode i64) (off i64)) -> bool !ffi\n"
+           "  (let ((p (fx+ q 8388608)))\n"
+           "    (ffi-write-u64 q 16 mode) (ffi-write-u64 p 16 mode)\n"
+           "    (ffi-write-u64 q off 1) (ffi-write-u64 p 1472 1)\n"
+           "    (let* ((rv (k-poll q 16777216 m 8192 2 0)) (_b (ffi-write-u64 p off 1))\n"
+           "           (idle (k-poll q 16777216 m 8192 2 0))\n"
+           "           ;; One non-app completion must count whether it occurs first or in the continuation.\n"
+           "           (i (ffi-read-i64-fx p 80))\n"
+           "           (_rx (progn (ffi-write-u64 p off 0) (ffi-write-u64 p 672 3)\n"
+           "                       (ffi-write-u64 p (fx+ 12292 (fxshl i 3)) (fxshl 10 32))\n"
+           "                       (ffi-write-u16 p 12290 (fx+ i 1))))\n"
+           "           (tail (k-poll q 16777216 m 8192 2 0))\n"
+           "           (_more (progn (ffi-write-u64 p (fx+ 12300 (fxshl i 3)) (fx+ 1 (fxshl 10 32)))\n"
+           "                         (ffi-write-u16 p 12290 (fx+ i 2))))\n"
+           "           (head (k-poll q 16777216 m 8192 2 1))\n"
+           "           (stuck (ffi-read-i64-fx q off)))\n"
+           "      (ffi-write-u64 q off 0)\n"
+           "      (and (fx= rv (fxor (fxshl 1 57) (fxshl 1 33))) (fx= idle -1) (fx= stuck 1)\n"
+           "           (fx= tail -2) (fx= head -2) (fx= (ffi-read-i64-fx p 80) (fx+ i 2))))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let ((q (c-calloc 8 8388608)) (m (c-calloc 8 4096)))\n"
+           "    (cond ((not (rotations q m 2 0 0)) 10)\n"
+           "          ((not (blocked q m 0 560)) 11) ((not (blocked q m 1 560)) 12)\n"
+           "          ((not (blocked q m 0 1544)) 13) ((not (blocked q m 1 1544)) 14) (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Exercise the single-device spin, halt/SPSC non-spin and timer paths, then isolate the RX sampling stride
+;; and scale using a controlled start timestamp instead of comparing noisy single-frame execution times.
+(def- check-w7o-poll-next-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7o/poll-next-spin-timer-halt-spsc"
+    (host-unit-app work "w7o_poll_next_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c k-cnew \"conn_new\" ((q i64) (ql i64) (pip i64) (pp i64)) -> i64)\n"
+           "(extern-c k-poll-next \"aos_net_poll_next\" ((q i64) (ql i64) (m i64) (ml i64) (dev i64)) -> i64)\n"
+           "(extern-c k-poll-any \"aos_net_poll_any\" ((q i64) (ql i64) (m i64) (ml i64) (nd i64) (sd i64)) -> i64)\n"
+           "(def- fill-ff ((p i64) (o i64) (n i64)) -> i64 !ffi\n"
+           "  (if (fx<= n 0) 0 (progn (ffi-write-u8 p o 255) (fill-ff p (fx+ o 1) (fx- n 1)))))\n"
+           "(def- init-dev ((q i64) (mode i64) (ncpu i64) (mdev i64)) -> i64 !ffi\n"
+           "  (ffi-write-u64 q 16 mode) (ffi-write-u64 q 48 q) (ffi-write-u64 q 56 ncpu)\n"
+           "  (ffi-write-u64 q 112 256) (ffi-write-u64 q 144 256) (ffi-write-u64 q 176 1000000000000)\n"
+           "  (ffi-write-u64 q 624 mdev) (ffi-write-u64 q 712 2) (ffi-write-u16 q 12288 1)\n"
+           "  (fill-ff q 672 32) 0)\n"
+           "(extern-c k-rx \"rx_poll_os\" ((q i64) (ql i64) (m i64) (ml i64)) -> i64)\n"
+           "(def- post-rx ((q i64) (i i64)) -> i64 !ffi\n"
+           "  (ffi-write-u64 q (fx+ 12292 (fxshl i 3)) (fxor i (fxshl 10 32)))\n"
+           "  (ffi-write-u16 q 12290 (fx+ i 1)) 0)\n"
+           "(def- busy-rx ((q i64) (m i64) (i i64)) -> bool !ffi\n"
+           "  (if (fx= i 4) t\n"
+           "    (progn (post-rx q i)\n"
+           "           ;; conn_free posts a final wake for CID 0 on the first batch.\n"
+           "           (and (fx= (k-poll-any q 8388608 m 4096 1 0) (if (fx= i 0) 0 -2))\n"
+           "                (busy-rx q m (fx+ i 1))))))\n"
+           "(def- samples ((q i64) (m i64) (b i64) (first i64)) -> bool !ffi\n"
+           "  (if (fx> b 17) t\n"
+           "    (let* ((before (ffi-read-i64-fx q 392)) (_p (post-rx q (fx+ b 3)))\n"
+           "           (rx (k-rx q 8388608 m 4096)) (jump (fx- (ffi-read-i64-fx q 392) before)))\n"
+           "      (and (fx= rx 1) (fx= (ffi-read-i64-fx q 464) b)\n"
+           "           (cond ((fx= b 1) (and (fx>= jump 1000000000) (fx< jump 2000000000)))\n"
+           "                 ((fx= b 16) (and (fx= (fxand jump 15) 0) (fx>= jump (fx* first 16))\n"
+           "                                  (fx< jump (fx* first 17))))\n"
+           "                 (t (fx= jump 0)))\n"
+           "           (samples q m (fx+ b 1) (if (fx= b 1) jump first))))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let* ((q (c-calloc 2 8388608)) (m (c-calloc 2 4096))\n"
+           "         ;; 1. Non-SPSC poll mode (mode=0, ncpu=2, mdev=2): 1 idle call spins 16 rounds -> K-S-POLL == 16.\n"
+           "         (_i1 (init-dev q 0 2 2))\n"
+           "         (r1 (k-poll-next q 8388608 m 4096 0))\n"
+           "         (ok1 (and (fx= r1 -1) (fx= (ffi-read-i64-fx q 400) 16)))\n"
+           "         ;; 2. Mid-spin timer firing: set K-S-POLL=60 with expired TIME_WAIT conn; round 4 hits p=64,\n"
+           "         ;;    reclaims conn (state->0), bumps K-S-TSCAN>=1, and exits mid-spin without wasting rounds 5..16.\n"
+           "         (c0 (k-cnew q 8388608 167772162 40001))\n"
+           "         (_i2 (progn (ffi-write-u64 q (fx+ c0 0) 6) (ffi-write-u64 q (fx+ c0 136) 1)\n"
+           "                     (ffi-write-u64 q 136 0) (ffi-write-u64 q 176 1) (ffi-write-u64 q 400 60)))\n"
+           "         (r2 (k-poll-next q 8388608 m 4096 0))\n"
+           "         (ok2 (and (fx= r2 -1) (fx= (ffi-read-i64-fx q 400) 64)\n"
+           "                   (fx= (ffi-read-i64-fx q (fx+ c0 0)) 0) (fx>= (ffi-read-i64-fx q 504) 1)))\n"
+           "         ;; 3. Halt mode (mode=1, ncpu=2, mdev=2): strictly 1 scan (K-S-POLL += 1), zero spin.\n"
+           "         (_i3 (progn (ffi-write-u64 q 1472 0) (ffi-write-u64 q 16 1) (ffi-write-u64 q 400 10)))\n"
+           "         (r3 (k-poll-next q 8388608 m 4096 0))\n"
+           "         (ok3 (and (fx= r3 -1) (fx= (ffi-read-i64-fx q 400) 11)))\n"
+           "         ;; 4. SPSC poll mode (mode=0, ncpu=5, mdev=3): strictly 1 scan (K-S-POLL += 1), zero spin.\n"
+           "         (_i4 (progn (ffi-write-u64 q 16 0) (ffi-write-u64 q 56 5)\n"
+           "                     (ffi-write-u64 q 624 3) (ffi-write-u64 q 400 10)))\n"
+           "         (r4 (k-poll-next q 8388608 m 4096 0))\n"
+           "         (ok4 (and (fx= r4 -1) (fx= (ffi-read-i64-fx q 400) 11)))\n"
+           "         ;; 5. A fresh expired TIME_WAIT must be reclaimed without a single idle poll.\n"
+           "         (tw (k-cnew q 8388608 167772162 40002))\n"
+           "         (_i5 (progn (ffi-write-u64 q 56 1) (ffi-write-u64 q 624 1) (ffi-write-u64 q 136 0)\n"
+           "                     (ffi-write-u64 q tw 6) (ffi-write-u64 q (fx+ tw 136) 1)\n"
+           "                     (ffi-write-u64 q 504 0) (ffi-write-u64 q 400 0)))\n"
+           "         (ok5 (and (busy-rx q m 0) (fx= (ffi-read-i64-fx q 400) 0) (fx= (ffi-read-i64-fx q 464) 4)\n"
+           "                   (fx>= (ffi-read-i64-fx q 504) 1) (fx= (ffi-read-i64-fx q tw) 0)))\n"
+           "         ;; Bias K-H-NOW by 1G cycles so the 17 direct batches share a stable reference interval.\n"
+           "         (_ts (progn (ffi-write-u64 q 128 (fx- (ffi-read-i64-fx q 128) 1000000000))\n"
+           "                     (ffi-write-u64 q 392 0) (ffi-write-u64 q 464 0)))\n"
+           "         (scaled (and ok5 (samples q m 1 0)))\n"
+           "         ;; 6. aos_net_poll_any(ndev=1) routes to aos_net_poll_next and runs 16 rounds in non-SPSC poll mode.\n"
+           "         (_i6 (ffi-write-u64 q 400 0))\n"
+           "         (r6 (k-poll-any q 8388608 m 4096 1 0))\n"
+           "         (ok6 (and (fx= r6 -1) (fx= (ffi-read-i64-fx q 400) 16))))\n"
+           "    (cond ((not ok1) 10) ((not ok2) 11) ((not ok3) 12) ((not ok4) 13) ((not ok5) 14) ((not ok6) 15)\n"
+           "          ((not scaled) 16) (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Wave 7O host unit test linked against production `uk_os.o`:
+;; Verifies strict 100% zero-fill across large 512 KiB poison-and-reuse cycles, partial head/middle/tail unmap
+;; reuse, and fail-closed `pal_zero_pages(NULL, ...)` handling.
+(def- check-w7o-pal-poison-reuse-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7o/pal-poison-and-reuse-zero-fill"
+    (host-unit work "w7o_pal_poison_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c pal-mmap \"alienos_pal_mmap\" ((ctx i64) (sz i64) (sp i64)) -> i64)\n"
+           "(extern-c pal-munmap \"alienos_pal_munmap\" ((ctx i64) (a i64) (sz i64) (sp i64)) -> i64)\n"
+           "(extern-c pal-zero \"pal_zero_pages\" ((ctx i64) (a i64) (np i64)) -> i64)\n"
+           "(def uk-main-stub ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 0)\n"
+           "(export-c \"uk_main\" uk-main-stub ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n"
+           "(def- poison-u64 ((a i64) (i i64) (n i64) (v i64)) -> i64 !ffi\n"
+           "  (if (fx>= i n) 0 (progn (ffi-write-u64 a i v) (poison-u64 a (fx+ i 8) n v))))\n"
+           "(def- all-zero-u64 ((a i64) (i i64) (n i64)) -> bool !ffi\n"
+           "  (if (fx>= i n) t (if (fx= (ffi-read-i64-fx a i) 0) (all-zero-u64 a (fx+ i 8) n) nil)))\n"
+           "(def- all-val-u64 ((a i64) (i i64) (n i64) (v i64)) -> bool !ffi\n"
+           "  (if (fx>= i n) t (if (fx= (ffi-read-i64-fx a i) v) (all-val-u64 a (fx+ i 8) n v) nil)))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let* ((raw (c-calloc 1 4325376)) (ctx (fxand (fx+ raw 4095) -4096))\n"
+           "         (heap (fx+ ctx 73728)) (sp (fx+ ctx 71536))\n"
+           "         (_i (progn (ffi-write-u64 ctx 0 83843404222273) (ffi-write-u64 ctx 8 1)\n"
+           "                    (ffi-write-u64 ctx 16 (fx+ ctx 65536)) (ffi-write-u64 ctx 24 13)\n"
+           "                    (ffi-write-u64 ctx 72 heap) (ffi-write-u64 ctx 80 4194304)))\n"
+           "         ;; 1. Fail-closed NULL ctx and out-of-range npages on pal_zero_pages.\n"
+           "         (n0 (pal-zero 0 heap 1))\n"
+           "         (n1 (pal-zero ctx heap 16385))\n"
+           "         (n2 (pal-zero ctx (fx- ctx 4096) 1))\n"
+           "         ;; 2. Full 512 KiB (128-page) poison with 0x055A5A5A5A5A5A5A -> unmap -> reuse -> 100% zero.\n"
+           "         (p0 (pal-mmap ctx 524288 sp))\n"
+           "         (_p0 (poison-u64 p0 0 524288 385719818873854554))\n"
+           "         (u0 (pal-munmap ctx p0 524288 sp))\n"
+           "         (p1 (pal-mmap ctx 524288 sp))\n"
+           "         (z1 (all-zero-u64 p1 0 524288))\n"
+           "         ;; 3. Partial middle (64 KiB at +128 KiB) + partial tail (64 KiB at +448 KiB) poison/reuse;\n"
+           "         ;;    adjacent live pages stay intact while reused holes return 100% zero.\n"
+           "         (_p1 (poison-u64 p1 0 524288 746007789063494234))\n"
+           "         (u1 (pal-munmap ctx (fx+ p1 131072) 65536 sp))\n"
+           "         (u2 (pal-munmap ctx (fx+ p1 458752) 65536 sp))\n"
+           "         (h1 (pal-mmap ctx 65536 sp))\n"
+           "         (h2 (pal-mmap ctx 65536 sp))\n"
+           "         (zh1 (and (fx= h1 (fx+ p1 131072)) (all-zero-u64 h1 0 65536)))\n"
+           "         (zh2 (and (fx= h2 (fx+ p1 458752)) (all-zero-u64 h2 0 65536)))\n"
+           "         (keep (and (all-val-u64 p1 0 131072 746007789063494234)\n"
+           "                    (all-val-u64 (fx+ p1 196608) 0 262144 746007789063494234))))\n"
+           "    (cond ((not (and (fx= n0 -1) (fx= n1 -1) (fx= n2 -1))) 10)\n"
+           "          ((not (and (fx= p0 heap) (fx= u0 0) (fx= p1 heap) z1)) 11)\n"
+           "          ((not (and (fx= u1 0) (fx= u2 0) zh1 zh2 keep)) 12)\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
 
 ;; Wave 7M host unit test linked against production `uk_os.o`:
 ;; Exercises every hot and out-of-line cold path split across `tcp_output`/`tcp_output_cold`,
@@ -4253,7 +4479,7 @@
        "  if [ \"$AMODE\" = http ]; then sed 's/^/DIFF_HTTP_/' \"$4.$AMODE\"; else cat \"$4.$AMODE\"; fi; "
        "done; exit $R"))
 
-;; Shell script for multi-queue-per-vCPU (`1v3q`, `2v6q`) and `4v4q` GC isolation + SIMD (`sse2|avx2|max`) tests.
+;; Shell script for multi-queue-per-vCPU (`1v3q`, `1v5q`, `2v6q`) and `4v4q` GC isolation + SIMD (`sse2|avx2|max`) tests.
 (def- aw-scale-simd-script () -> str
   (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
        "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; R=0; "
@@ -4267,6 +4493,7 @@
        "  sed \"s/^/CFG_${TAG}_/\" \"$PFX.$TAG\"; sed \"s/^/LG_${TAG}_/\" \"$PFX.$TAG.lg\"; }; "
        "VMM=$1; ELF=$2; LG=$3; PFX=$4; "
        "run_cfg 1v3q 1 3 max w1 32 100 http; "
+       "run_cfg 1v5q 1 5 max w1 64 100 http; "
        "run_cfg 2v6q 2 6 max w1 48 100 http; "
        "run_cfg 4v4q 4 4 max w4 32 30 http; "
        "run_cfg sse2 1 1 sse2 w1 8 20 http; "
@@ -4450,6 +4677,8 @@
          (q13 (strip-prefix (filter-prefix s-ls "CFG_1v3q_UK_STATS") "CFG_1v3q_" nil))
          (b13 (strip-prefix (filter-prefix s-ls "CFG_1v3q_UK_BOOT") "CFG_1v3q_" nil))
          (r13 (strip-prefix (filter-prefix s-ls "CFG_1v3q_UK_READY") "CFG_1v3q_" nil))
+         (q15 (strip-prefix (filter-prefix s-ls "CFG_1v5q_UK_STATS") "CFG_1v5q_" nil))
+         (b15 (strip-prefix (filter-prefix s-ls "CFG_1v5q_UK_BOOT") "CFG_1v5q_" nil))
          (q26 (strip-prefix (filter-prefix s-ls "CFG_2v6q_UK_STATS") "CFG_2v6q_" nil))
          (b26 (strip-prefix (filter-prefix s-ls "CFG_2v6q_UK_BOOT") "CFG_2v6q_" nil))
          (q44 (strip-prefix (filter-prefix s-ls "CFG_4v4q_UK_STATS") "CFG_4v4q_" nil))
@@ -4478,6 +4707,10 @@
                      (> (us-tenths (car b13) "guest_vnet_us") 0))
                 (cat "1v3q devs=" (str (length q13)) " http=" (string-join (key-vals q13 "http" nil) " ")
                      " boot=" (string-join b13 " | ")))
+         (check "w7o/multiqueue-1v5q"
+                (and (dev-ids-p q15 0 5) (all-at-least q15 "http" 100) (boot-lines-valid-p b15 1 5)
+                     (>= (stat-sum q15 "http" 0) 6400))
+                (cat "1v5q devs=" (str (length q15)) " http=" (string-join (key-vals q15 "http" nil) " ")))
          (check "w3/multiqueue-2v6q"
                 (and (dev-ids-p q26 0 6) (all-at-least q26 "http" 100) (boot-lines-valid-p b26 2 6))
                 (cat "2v6q devs=" (str (length q26)) " http=" (string-join (key-vals q26 "http" nil) " ")
