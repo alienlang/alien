@@ -1,0 +1,641 @@
+;;; tests/browser/test_browser_w9c_raster.aln -- Comprehensive Wave 9C regression suite for
+;;; browser.web_v18_rrect, browser.web_v16_mat, browser.web_v16_fx, and browser.web_canvas2d.
+;;; Covers implicit closure budget, transformed/off-screen strokeRect budget, PaintRRectV18 pattern
+;;; matching, local subpath boundary tracking, exact large-radius SDF, exact rational radii
+;;; normalization, sequential CSS filter clamping/order, transform parser overflow/dot/bounds,
+;;; general-CTM gradient/drawImage/fillText parity, and symmetric arc rounding/zero-sweep.
+;;; Compile & run:
+;;;   ./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w9c_raster.aln --bin /tmp/tw9c && /tmp/tw9c --call main
+
+(import result :as res)
+(import browser.verify_sec :as vs)
+(import browser.web_v18_rrect :as r18)
+(import browser.web_v18_paint :as p18)
+(import browser.web_v16_mat :as m16)
+(import browser.web_v16_fx :as fx)
+(import browser.web_v17 :as v17)
+(import browser.web_lv17 :as lv17)
+(import browser.web_live_v17 :as live17)
+(import browser.web_paint_v11 :as wp11)
+(import browser.web_engine_core :as ec)
+(import browser.web_canvas2d :as c2d)
+
+;; Record a passing assertion or print the failing check name and poison the tally.
+(def check ((ok bool) (name str) (passed i64)) -> i64 !io
+  (if ok
+    (fx+ passed 1)
+    (progn (print (cat "[FAIL] " name "\n")) -1000000)))
+
+;; Unwrap a Result or abort the test suite with its error message.
+(def (ok-c a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "unexpected Err: " e)))))
+
+;; True when `r` is an Err whose message contains `sub-s`.
+(def (err-has? a) ((r (res/Result a str)) (sub-s str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (fx>= (string-find e sub-s 0) 0))))
+
+;; Count non-transparent pixels (alpha > 0) in an RGBA buffer.
+(def count-painted-go ((buf u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (count-painted-go buf (fx+ i 4) n (if (fx> (u8-vec-ref buf (fx+ i 3)) 0) (fx+ acc 1) acc))))
+
+;; Count painted pixels in a CanvasStateV16.
+(def count-painted ((c c2d/CanvasStateV16)) -> i64
+  (let ((b (c2d/canvasstatev16-rgba c))) (count-painted-go b 0 (u8-vec-len b) 0)))
+
+;; True when two u8-vecs have identical length and byte contents.
+(def u8-eq-go? ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-go? a b (fx+ i 1) n))))
+
+;; Compare two u8-vecs byte-for-byte.
+(def u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (let ((n (u8-vec-len a))) (and (fx= n (u8-vec-len b)) (u8-eq-go? a b 0 n))))
+
+;; True when two RGBA buffers have identical painted-alpha masks (alpha > 0 at the exact same pixels).
+(def mask-eq-go? ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (eq (fx> (u8-vec-ref a (fx+ i 3)) 0) (fx> (u8-vec-ref b (fx+ i 3)) 0))) nil)
+    (t (mask-eq-go? a b (fx+ i 4) n))))
+
+;; Compare painted-pixel alpha masks of two CanvasStateV16s.
+(def mask-eq? ((c1 c2d/CanvasStateV16) (c2 c2d/CanvasStateV16)) -> bool
+  (let ((a (c2d/canvasstatev16-rgba c1)) (b (c2d/canvasstatev16-rgba c2)))
+    (and (fx= (u8-vec-len a) (u8-vec-len b)) (mask-eq-go? a b 0 (u8-vec-len a)))))
+
+;; Construct a fresh untainted CanvasStateV16 with a custom Q16 CTM, initial raster-px, and opaque red fill/stroke.
+(def mk-canvas-ctm-rp ((w i64) (h i64) (m fx/Mat2D) (rp i64)) -> c2d/CanvasStateV16
+  (c2d/make-canvasstatev16 1 1 1 w h (u8-vec-make (fxshl (fx* w h) 2) 0) nil "https://a.test"
+    4278190335 4278190335 16 255 m nil 0 rp nil 0 0 0 0 0 nil))
+
+;; Construct a fresh untainted CanvasStateV16 with a custom Q16 CTM and opaque red fill/stroke.
+(def mk-canvas-ctm ((w i64) (h i64) (m fx/Mat2D)) -> c2d/CanvasStateV16
+  (mk-canvas-ctm-rp w h m 0))
+
+;; Read little-endian packed u32 RGBA pixel at `(x, y)` from a `CanvasStateV16` of width `w`.
+(def px-at ((c c2d/CanvasStateV16) (w i64) (x i64) (y i64)) -> i64
+  (u8-vec-u32-at (c2d/canvasstatev16-rgba c) (fxshl (fx+ x (fx* y w)) 2)))
+
+;; True when `v16-parse-transform s 0 0` parses to exact Q16 matrix `(a, b, c, d, tx, ty)`.
+(def mat-eq? ((s str) (a i64) (b i64) (c i64) (d i64) (tx i64) (ty i64)) -> bool
+  (let ((m (car (fx/v16-parse-transform s 0 0))))
+    (and (not (null m))
+         (fx= (fx/mat2d-a m) a) (fx= (fx/mat2d-b m) b) (fx= (fx/mat2d-c m) c)
+         (fx= (fx/mat2d-d m) d) (fx= (fx/mat2d-tx m) tx) (fx= (fx/mat2d-ty m) ty))))
+
+;; Add `n` open subpaths `(i, 0) -> (1000001, 512)` (optionally explicitly closed).
+(def add-open-subs ((c c2d/CanvasStateV16) (i i64) (n i64) (close? bool)) -> c2d/CanvasStateV16
+  (if (fx>= i n) c
+    (let* ((c1 (c2d/canvas2d-move-to c i 0))
+           (c2 (ok-c (c2d/canvas2d-line-to c1 1000001 512)))
+           (c3 (if close? (ok-c (c2d/canvas2d-close-path c2)) c2)))
+      (add-open-subs c3 (fx+ i 1) n close?))))
+
+;; Repeat `strokeRect` `k` times, returning the final Result (or first Err).
+(def stroke-rect-loop ((c c2d/CanvasStateV16) (rx i64) (ry i64) (rw i64) (rh i64) (k i64)) -> (res/Result c2d/CanvasStateV16 str)
+  (if (fx<= k 0) (res/Ok c)
+    (match (c2d/canvas2d-stroke-rect c rx ry rw rh k)
+      ((res/Err e) (res/Err e))
+      ((res/Ok c1) (stroke-rect-loop c1 rx ry rw rh (fx- k 1))))))
+
+;; Group 1 + 2: Implicit closure fill budget and transformed/off-screen strokeRect budget.
+(def test-budgets ((p0 i64)) -> i64 !io
+  (let* ((c480 (mk-canvas-ctm 480 512 (fx/v16-mat-id)))
+         (c-open (add-open-subs c480 0 16 nil))
+         (c-closed (add-open-subs c480 0 16 t))
+         (p (check (and (err-has? (c2d/canvas2d-fill-path c-open 1) "ERR_LIMIT:")
+                        (err-has? (c2d/canvas2d-fill-path c-closed 1) "ERR_LIMIT:"))
+              "h1-implicit-closure-fill-budget-matches-explicit" p0))
+         (m-shear (fx/make-mat2d 65536 65536 65536 66560 0 0))
+         (c-sh (mk-canvas-ctm 512 512 m-shear))
+         (p (check (err-has? (stroke-rect-loop c-sh 0 0 512 3 8) "ERR_LIMIT:")
+              "h2-sheared-strokerect-budget-rejected" p))
+         (c64 (mk-canvas-ctm 64 64 (fx/v16-mat-id)))
+         (r-off (stroke-rect-loop c64 -100 -100 1000 1000 200))
+         (p (check (match r-off
+                     ((res/Err _) nil)
+                     ((res/Ok co) (and (fx= (c2d/canvasstatev16-raster-px co) 0)
+                                       (fx= (c2d/canvasstatev16-ops co) 0)
+                                       (fx= (count-painted co) 0))))
+              "l1-offscreen-strokerect-200x-zero-charge" p))
+         (c-alpha (c2d/canvas2d-set-stroke (c2d/canvas2d-set-line-width c64 32) 4278190208))
+         (c-sr (ok-c (c2d/canvas2d-stroke-rect c-alpha 4 4 10 10 1)))
+         (p (check (and (fx= (c2d/canvasstatev16-ops c-sr) 1)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba c-sr) (fx+ (fxshl (fx+ (fx* 4 64) 4) 2) 3))
+                             (u8-vec-ref (c2d/canvasstatev16-rgba c-sr) (fx+ (fxshl (fx+ (fx* 4 64) 8) 2) 3))))
+              "strokerect-single-op-no-corner-double-blend" p))
+         ;; M7: adjacent off-screen strokeRect(512, 0, 4, 4) x 20 on 512x512 identity canvas charges 0 ops & 0 raster-px.
+         (c512 (mk-canvas-ctm 512 512 (fx/v16-mat-id)))
+         (r-adj (stroke-rect-loop c512 512 0 4 4 20))
+         (p (check (match r-adj
+                     ((res/Err _) nil)
+                     ((res/Ok co) (and (fx= (c2d/canvasstatev16-ops co) 0)
+                                       (fx= (c2d/canvasstatev16-raster-px co) 0)
+                                       (fx= (count-painted co) 0))))
+              "m7-adjacent-offscreen-strokerect-20x-zero-charge" p))
+         ;; Opus & Astra M7 mutant pins: strokeRect sum-of-4-edges budget, transformed fillText `+ apx` budget, singular CTM drawImage no-op.
+         (s2 (fx/make-mat2d 131072 0 0 131072 0 0))
+         (z-sing (fx/make-mat2d 65536 65536 65536 65536 0 0))
+         (im2 (c2d/make-imgsnapv16 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 8 0) 0 4278190335) 4 4294901760)
+                2 1 "https://a.test" nil nil t))
+         (sr-32 (ok-c (c2d/canvas2d-stroke-rect (mk-canvas-ctm 32 32 (fx/v16-mat-id)) 8 8 10 10 1)))
+         (ft-ok (ok-c (c2d/canvas2d-fill-text (mk-canvas-ctm-rp 32 32 s2 4192800) "AAA" 1 1 1)))
+         (di-sing (ok-c (c2d/canvas2d-draw-image (mk-canvas-ctm 32 32 z-sing) im2 1 1 2 1 1)))
+         (p (check (and (fx= (c2d/canvasstatev16-raster-px sr-32) 1060)
+                        (err-has? (c2d/canvas2d-fill-text (mk-canvas-ctm-rp 32 32 s2 4193000) "AAA" 1 1 1) "ERR_LIMIT:")
+                        (fx> (c2d/canvasstatev16-raster-px ft-ok) (fx+ 4192800 1024))
+                        (fx= (c2d/canvasstatev16-ops di-sing) 0))
+              "opus-m7-pins-strokerect-sum-filltext-apx-budget-singular-drawimg" p)))
+    p))
+
+;; True when `fill-rrect!`, axis-aligned `box-hit-dev?`, and `(1, 1)`-Q16 transformed `box-hit-dev?` agree at every device pixel `(x, y)` at DPR Q4 `dq`.
+(def dpr-rrect-agree-go? ((fb u8-vec) (dw i64) (dh i64) (ax lv17/PresentedBoxV17) (tr lv17/PresentedBoxV17)
+                          (vp v17/ViewportDesc) (x i64) (y i64)) -> bool
+  (cond
+    ((fx>= y dh) t)
+    ((fx>= x dw) (dpr-rrect-agree-go? fb dw dh ax tr vp 0 (fx+ y 1)))
+    (t (let ((hp (fx> (u8-vec-ref fb (fx+ (fxshl (fx+ x (fx* y dw)) 2) 3)) 0))
+             (ha (lv17/box-hit-dev? ax vp x y))
+             (ht (lv17/box-hit-dev? tr vp x y)))
+         (and (eq hp ha) (eq ha ht) (dpr-rrect-agree-go? fb dw dh ax tr vp (fx+ x 1) y))))))
+
+;; Exhaustively verify DPR Q4 `dq` parity across `fill-rrect!`, axis-aligned `box-hit-dev?`, and transformed `box-hit-dev?` on `w x h` box with radius `r`.
+(def dpr-rrect-agree? ((dq i64) (w i64) (h i64) (r i64)) -> bool
+  (let* ((dw (fx/ (fx* w dq) 16)) (dh (fx/ (fx* h dq) 16)) (rp (fx/ (fx* r dq) 16))
+         (ax (lv17/make-presentedboxv17-o 1 1 0 0 w h "x" "" "" 0 (m16/make-mat2d 65536 0 0 65536 0 0) 0 0 w h nil t t r "" 255 0))
+         (tr (lv17/make-presentedboxv17-o 1 1 0 0 w h "x" "" "" 0 (m16/make-mat2d 65536 0 0 65536 1 1) 0 0 w h nil t t r "" 255 0))
+         (vp (v17/make-viewportdesc t w h dq dw dh))
+         (fb (wp11/fill-rrect! (u8-vec-make (fxshl (fx* dw dh) 2) 0) dw dh 0 0 dw dh rp 4294967295)))
+    (dpr-rrect-agree-go? fb dw dh ax tr vp 0 0)))
+
+;; Count device-pixel mismatches between `v17-paint-transformed-box!` and `box-hit-dev?` over `[0, dw) x [0, dh)`.
+(def xform-paint-hit-mismatches-go ((fb u8-vec) (dw i64) (dh i64) (bx lv17/PresentedBoxV17) (vp v17/ViewportDesc) (x i64) (y i64) (acc i64)) -> i64
+  (cond
+    ((fx>= y dh) acc)
+    ((fx>= x dw) (xform-paint-hit-mismatches-go fb dw dh bx vp 0 (fx+ y 1) acc))
+    (t (let ((hp (fx> (u8-vec-ref fb (fx+ (fxshl (fx+ x (fx* y dw)) 2) 3)) 0))
+             (hh (lv17/box-hit-dev? bx vp x y)))
+         (xform-paint-hit-mismatches-go fb dw dh bx vp (fx+ x 1) y (if (eq hp hh) acc (fx+ acc 1)))))))
+
+;; Verify `v17-paint-transformed-box!` and `box-hit-dev?` agree at every device pixel for a transformed `bw x bh` box at DPR Q4 `dq`.
+(def xform-paint-hit-mismatches ((dq i64) (vw i64) (vh i64) (bw i64) (bh i64) (m m16/Mat2D)) -> i64
+  (let* ((dw (fx/ (fx* vw dq) 16)) (dh (fx/ (fx* vh dq) 16))
+         (vp (v17/make-viewportdesc t vw vh dq dw dh))
+         (bx (lv17/make-presentedboxv17-o 2 2 0 0 bw bh "fg" "" "" 0 m 0 0 vw vh nil t t 0 "" 255 0))
+         (fb (live17/v17-paint-transformed-box! (u8-vec-make (fxshl (fx* dw dh) 2) 0) dw dh bw bh m dq 4294967295 0 0 dw dh)))
+    (xform-paint-hit-mismatches-go fb dw dh bx vp 0 0 0)))
+
+;; True when rounded-rect paint (`fill-rrect!`), axis-aligned `box-hit-dev?`, 1-Q16-translated `box-hit-dev?`, and `hit-viewport` all agree with `exp`.
+(def rrect-all-agree? ((r i64) (w i64) (h i64) (x i64) (y i64) (exp bool)) -> bool
+  (let* ((b (ec/make-webbox 1 1 0 0 w h 4294967295 0 0 0 r 0 0 "" "x" "btn" nil nil 255))
+         (pg (ec/make-webpage-v8 "" "" 0 h w h (vec b) 0 0 0 nil (map) ""))
+         (vp (v17/make-viewportdesc t w h 16 w h))
+         (ax (lv17/make-presentedboxv17-o 1 1 0 0 w h "x" "" "" 0 (m16/make-mat2d 65536 0 0 65536 0 0) 0 0 w h nil t t r "" 255 0))
+         (tr (lv17/make-presentedboxv17-o 1 1 0 0 w h "x" "" "" 0 (m16/make-mat2d 65536 0 0 65536 1 1) 0 0 w h nil t t r "" 255 0))
+         (px (wp11/fill-rrect! (u8-vec-make 4 0) 1 1 (fx- 0 x) (fx- 0 y) (fx- w x) (fx- h y) r 4294967295))
+         (h-paint (fx> (u8-vec-ref px 3) 0))
+         (h-ax (lv17/box-hit-dev? ax vp x y))
+         (h-tr (lv17/box-hit-dev? tr vp x y))
+         (h-eng (fx>= (ec/hit-viewport pg x y 0) 0)))
+    (and (eq h-paint exp) (eq h-ax exp) (eq h-tr exp) (eq h-eng exp))))
+
+;; Group 3 + 5 + 6 + M6: PaintRRectV18 pattern matching, exact large-radius SDF, rational radii normalization, and paint/hit/engine parity.
+(def test-rrect-and-sdf ((p0 i64)) -> i64 !io
+  (let* ((rr0 (r18/make-paintrrectv18 1 2 3 4 5 6 7 8))
+         (pm-sum (match rr0 ((r18/PaintRRectV18 a b c d e f g h) (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g h)))))))) (_ 0)))
+         (pm-a (match rr0 ((r18/PaintRRectV18 a _ _ _ _ _ _ _) a) (_ 0)))
+         (p (check (and (fx= pm-sum 36) (fx= pm-a 1)
+                        (fx= (r18/paintrrectv18-x rr0) 1) (fx= (r18/paintrrectv18-bl rr0) 8)
+                        (fx= (p18/paintrrectv18-tl (p18/make-paintrrectv18 1 2 3 4 5 6 7 8)) 5))
+              "m1-paintrrectv18-pattern-match-and-accessors" p0))
+         (rr-lg (r18/v18-norm-radii-p 0 0 20000 20000 10000 10000 10000 10000))
+         (rr-asym (r18/v18-norm-radii-p 0 0 100 100 0 50 20 5))
+         (p (check (and (not (r18/v18-point-in-rrect-p-q16? rr-lg 262111232 131039232))
+                        (r18/v18-point-in-rrect-p-q16? rr-lg 262144000 131072000)
+                        (not (r18/v18-point-in-rrect-u? 0 0 20000 20000 10000 3999 1999))
+                        (r18/v18-point-in-rrect-u? 0 0 20000 20000 10000 4000 2000)
+                        (r18/v18-point-in-rrect-p-q16? rr-asym 32768 32768)
+                        (not (r18/v18-point-in-rrect-p-q16? rr-asym 6520832 32768))
+                        (not (r18/v18-point-in-rrect-p-q16? rr-asym 6520832 6520832))
+                        (r18/v18-point-in-rrect-p-q16? rr-asym (fxshl 90 16) (fxshl 90 16))
+                        (not (r18/v18-point-in-rrect-p-q16? rr-asym 32768 6520832))
+                        (not (r18/v18-point-in-rrect-u? 0 0 20 20 10 19 0))
+                        (not (r18/v18-point-in-rrect-u? 0 0 20 20 10 0 19))
+                        (not (r18/v18-point-in-rrect-u? 0 0 20 20 10 19 19))
+                        (r18/v18-point-in-rrect-u? 0 0 20 20 10 13 18))
+              "m3-v18-rrect-exact-large-radius-and-per-corner-sdf" p))
+         (r2p50 1125899906842624)
+         (p (check (and (not (fx/v16-point-in-rrect? 0 536870912 1073741826 1073741826 536870913))
+                        (not (fx/v16-point-in-rrect? 0 0 100000000000000 100000000000000 50000000000000))
+                        (not (fx/v16-point-in-rrect? 0 0 (fxshl r2p50 1) (fxshl r2p50 1) r2p50))
+                        (not (fx/v16-point-in-rrect? (fx- r2p50 1) 0 (fxshl r2p50 1) (fxshl r2p50 1) r2p50))
+                        (not (fx/v16-point-in-rrect? r2p50 0 (fxshl r2p50 1) (fxshl r2p50 1) r2p50))
+                        (fx/v16-point-in-rrect? r2p50 1 (fxshl r2p50 1) (fxshl r2p50 1) r2p50)
+                        (not (fx/v16-point-in-rrect? 0 0 20 20 10))
+                        (fx/v16-point-in-rrect? 4 2 20 20 10))
+              "m3-n2-v16-fx-exact-large-radius-sdf" p))
+         (rn1 (r18/v18-norm-radii-p 0 0 300 300 1000000000 500000000 0 0))
+         (rn2 (r18/v18-norm-radii-p 0 0 1000000000 700000000 10 10 10 10))
+         (rn3 (r18/v18-norm-radii-p 0 0 200 40 999 999 999 999))
+         (rn4 (r18/v18-norm-radii-p 0 0 200 40 100000000 100000000 100000000 100000000))
+         (rn5 (r18/v18-norm-radii-p 0 0 200 40 r2p50 r2p50 r2p50 r2p50))
+         (rn6 (r18/v18-norm-radii-p 0 0 300 300 r2p50 (fxshr r2p50 1) 0 0))
+         (p (check (and (fx= (r18/paintrrectv18-tl rn1) 200) (fx= (r18/paintrrectv18-tr rn1) 100)
+                        (fx= (r18/paintrrectv18-br rn1) 0) (fx= (r18/paintrrectv18-bl rn1) 0)
+                        (fx= (r18/paintrrectv18-w rn2) 1000000000) (fx= (r18/paintrrectv18-h rn2) 700000000)
+                        (fx= (r18/paintrrectv18-tl rn2) 10)
+                        (fx= (r18/paintrrectv18-tl rn3) 20) (fx= (r18/paintrrectv18-tl rn4) 20)
+                        (fx= (r18/paintrrectv18-tl rn5) 20) (fx= (r18/v18-norm-rad-u 200 40 r2p50) 20)
+                        (fx= (r18/paintrrectv18-tl rn6) 200) (fx= (r18/paintrrectv18-tr rn6) 100))
+              "m4-rational-normalization-full-range" p))
+         ;; M6: unified rounded-rect coverage across fill-rrect!, axis-aligned/transformed box-hit-dev?, and hit-viewport.
+         (p (check (and (rrect-all-agree? 999 20 20 9 0 nil) (rrect-all-agree? 999 20 20 7 0 nil)
+                        (rrect-all-agree? 999 20 20 6 0 nil) (rrect-all-agree? 999 20 20 1 1 nil)
+                        (rrect-all-agree? 999 20 20 6 1 t) (rrect-all-agree? 999 20 20 5 1 nil)
+                        (rrect-all-agree? 999 21 21 10 0 t) (rrect-all-agree? 999 21 21 9 0 nil)
+                        (rrect-all-agree? 999 2 2 0 0 t)
+                        (rrect-all-agree? 10000 20000 20000 4000 2000 t)
+                        (rrect-all-agree? 10000 20000 20000 3999 1999 nil))
+              "m6-unified-rrect-paint-hit-engine-parity" p))
+         ;; Opus M1 + Astra M6 pins: hit-viewport parity on rounded boxes & DPR 16/24/32 transformed rrect parity.
+         (b-dev0 (ec/make-webbox 0 1 9 9 20 21 4294967295 0 0 0 14 0 0 "" "u0" "d0" nil nil 255))
+         (b-dev1 (ec/make-webbox 1 1 9 10 20 20 4294967295 0 0 0 10 0 0 "" "u1" "d1" nil nil 255))
+         (pg-dev (ec/make-webpage-v8 "" "" 0 64 64 64 (vec b-dev0 b-dev1) 0 0 0 nil (map) ""))
+         (vp32 (v17/make-viewportdesc t 20 20 32 40 40))
+         (tr32 (lv17/make-presentedboxv17-o 1 1 0 0 20 20 "x" "" "" 0 (m16/make-mat2d 65536 0 0 65536 1 1) 0 0 20 20 nil t t 10 "" 255 0))
+         (p (check (and (fx= (ec/hit-viewport pg-dev 19 9 0) -1)
+                        (fx= (ec/hit-viewport pg-dev 19 10 0) 0)
+                        (dpr-rrect-agree? 16 20 20 10)
+                        (dpr-rrect-agree? 24 20 20 10)
+                        (dpr-rrect-agree? 32 20 20 10)
+                        (dpr-rrect-agree? 32 20 20 999)
+                        (lv17/box-hit-dev? tr32 vp32 14 1)
+                        (lv17/box-hit-dev? tr32 vp32 15 1)
+                        (lv17/box-hit-dev? tr32 vp32 10 3))
+              "opus-m1-devtools-and-astra-m6-dpr-rrect-parity" p))
+         ;; R5 Opus M1 / Astra M1: fractional-DPR transformed box bounds stay in CSS units matching `v17-paint-transformed-box!`.
+         (vp-24 (v17/make-viewportdesc t 60 30 24 90 45))
+         (bg-24 (lv17/make-presentedboxv17-o 1 1 0 0 60 30 "bg" "" "" 0 (m16/make-mat2d 65536 0 0 65536 0 0) 0 0 60 30 nil t t 0 "" 255 0))
+         (fg-24 (lv17/make-presentedboxv17-o 2 2 0 0 21 20 "fg" "" "" 0 (m16/make-mat2d 131072 0 0 65536 0 0) 0 0 60 30 nil t t 0 "" 255 0))
+         (pf-24 (lv17/make-presentedframe 1 1 vp-24 0 t 0 0 (map) (vec) (vec bg-24 fg-24) nil))
+         (hit-24 (lv17/pf-hit-dev-box pf-24 62 10))
+         (p (check (and (lv17/box-hit-dev? fg-24 vp-24 62 10)
+                        (not (null hit-24)) (fx= (lv17/presentedboxv17-uid hit-24) 2)
+                        (fx= (xform-paint-hit-mismatches 24 20 20 5 5 (m16/make-mat2d 262144 0 0 262144 0 0)) 0)
+                        (fx= (xform-paint-hit-mismatches 24 44 20 21 20 (m16/make-mat2d -131072 0 0 65536 2752512 0)) 0)
+                        (fx= (xform-paint-hit-mismatches 17 24 24 21 20 (m16/make-mat2d 65536 0 0 65536 1 1)) 0))
+              "r5-m1-fractional-dpr-transformed-box-paint-hit-parity" p)))
+    p))
+
+;; Group 4: Coincident-endpoint and scale-quantized subpath boundary isolation.
+(def test-subpaths ((p0 i64)) -> i64 !io
+  (let* ((c0 (mk-canvas-ctm 32 32 (fx/v16-mat-id)))
+         (ca1 (ok-c (c2d/canvas2d-line-to (c2d/canvas2d-move-to c0 1 1) 10 1)))
+         (ca2 (ok-c (c2d/canvas2d-line-to (c2d/canvas2d-move-to ca1 10 1) 10 10)))
+         (ca-f (ok-c (c2d/canvas2d-fill-path ca2 1)))
+         (p (check (fx= (count-painted ca-f) 0) "m1-coincident-endpoint-two-lines-zero-px" p0))
+         (tb1 (ok-c (c2d/canvas2d-line-to (ok-c (c2d/canvas2d-line-to (c2d/canvas2d-move-to c0 0 0) 10 0)) 10 10)))
+         (tb2 (ok-c (c2d/canvas2d-line-to (ok-c (c2d/canvas2d-line-to (c2d/canvas2d-move-to tb1 10 10) 20 10)) 20 0)))
+         (tb-imp (ok-c (c2d/canvas2d-fill-path tb2 1)))
+         (te1 (ok-c (c2d/canvas2d-close-path tb1)))
+         (te2 (ok-c (c2d/canvas2d-close-path (ok-c (c2d/canvas2d-line-to (ok-c (c2d/canvas2d-line-to (c2d/canvas2d-move-to te1 10 10) 20 10)) 20 0)))))
+         (tb-exp (ok-c (c2d/canvas2d-fill-path te2 1)))
+         (p (check (and (fx> (count-painted tb-imp) 0)
+                        (u8-eq? (c2d/canvasstatev16-rgba tb-imp) (c2d/canvasstatev16-rgba tb-exp)))
+              "m1-touching-triangles-match-explicit-close" p))
+         (cs0 (mk-canvas-ctm 40 40 (fx/make-mat2d 6554 0 0 6554 0 0)))
+         (sq1 (ok-c (c2d/canvas2d-line-to (ok-c (c2d/canvas2d-line-to (c2d/canvas2d-move-to cs0 0 0) 100 0)) 100 100)))
+         (sq2 (ok-c (c2d/canvas2d-line-to (ok-c (c2d/canvas2d-line-to (c2d/canvas2d-move-to sq1 105 105) 0 200)) 0 300)))
+         (sq-imp (ok-c (c2d/canvas2d-fill-path sq2 1)))
+         (se1 (ok-c (c2d/canvas2d-close-path sq1)))
+         (se2 (ok-c (c2d/canvas2d-close-path (ok-c (c2d/canvas2d-line-to (ok-c (c2d/canvas2d-line-to (c2d/canvas2d-move-to se1 105 105) 0 200)) 0 300)))))
+         (sq-exp (ok-c (c2d/canvas2d-fill-path se2 1)))
+         (p (check (and (fx> (count-painted sq-imp) 0)
+                        (u8-eq? (c2d/canvasstatev16-rgba sq-imp) (c2d/canvasstatev16-rgba sq-exp)))
+              "m2-scale-0.1-quantized-subpaths-stay-separate" p)))
+    p))
+
+;; Run a parsed CSS filter on a 128x1 layer with `[0, 64)` opaque white at DPR Q4 `dq` and return alpha at `x` (-1 if layer invalid).
+(def eval-blur-strip-a ((sp fx/FilterSpecV16) (dq i64) (x i64)) -> i64
+  (let* ((ly0 (fx/v16-filter-layer-new 0 0 128 1 sp 0))
+         (ly1 (fx/v16-filter-layer-paint-rect ly0 0 0 64 1 4294967295))
+         (ly2 (fx/v16-filter-layer-run-ops ly1 sp dq)))
+    (if (fx/filterlayerv16-valid ly2) (u8-vec-ref (fx/filterlayerv16-rgba ly2) (fx+ (fxshl x 2) 3)) -1)))
+
+;; True when `a_occ[i] >= a_vis[i]` for every pixel `i in [0, n)`.
+(def aocc-ge-avis? ((rgba u8-vec) (aocc u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx< (u8-vec-ref aocc i) (u8-vec-ref rgba (fx+ (fxshl i 2) 3))) nil)
+    (t (aocc-ge-avis? rgba aocc (fx+ i 1) n))))
+
+;; Run a filter string on a 9x9 layer with a 1x1 center pixel `(4, 4)` and return packed u32 RGBA at flat pixel `k`.
+(def eval-filter-9x9-u32 ((css str) (k i64)) -> i64
+  (let* ((sp (fx/v16-parse-filter css))
+         (ly0 (fx/v16-filter-layer-paint-rect (fx/v16-filter-layer-new 0 0 9 9 sp 0) 4 4 5 5 3355443455))
+         (ly1 (fx/v16-filter-layer-run-ops ly0 sp 16)))
+    (u8-vec-u32-at (fx/filterlayerv16-rgba ly1) (fxshl k 2))))
+
+;; Group 7 + 8 + Astra M1/M2/M3/M4: Pure 6-field `FilterSpecV16` contract, forged rejection, DPR blur budget, and exact decimal-to-Q16 parser.
+(def test-filters-and-xform ((p0 i64)) -> i64 !io
+  (let* (;; Astra M1 + M2: public 6-field `(struct FilterSpecV16 ...)` keeps `ops in 0..4` satisfying `sec-css-filter-ok`, and forged `ops` is rejected.
+         (sp-b (fx/v16-parse-filter "brightness(200%)"))
+         (sp-3 (fx/v16-parse-filter "brightness(200%) blur(2px) contrast(50%)"))
+         (sp-4 (fx/v16-parse-filter "grayscale(50%) brightness(150%) contrast(120%) blur(2px)"))
+         (pm-b (match sp-b ((fx/FilterSpecV16 t 1 0 0 b 100) b) (_ -1)))
+         (pm-3 (match sp-3 ((fx/FilterSpecV16 t ops br gp bp cp)
+                            (and (fx= ops 3) (fx= br 2) (fx= gp 0) (fx= bp 200) (fx= cp 50)
+                                 (fx= (vs/sec-css-filter-ok ops br gp bp cp 144 144) 1)))
+                 (_ nil)))
+         (pm-4 (match sp-4 ((fx/FilterSpecV16 t 4 2 50 150 120) t) (_ nil)))
+         (sp-forged (fx/make-filterspecv16 t 34087042 8 0 100 100))
+         (p (check (and (fx= pm-b 200) pm-3 pm-4
+                        (fx= (eval-blur-strip-a sp-forged 16 72) -1))
+              "astra-m1-m2-filterspecv16-6field-ops-contract-and-forged-reject" p0))
+         ;; Astra M3 + Opus blur/grayscale pins: cumulative 8px blur cap at DPR 16/17/64 and v17-paint-filtered-box! zero edge bleed.
+         (sp-8 (fx/v16-parse-filter "blur(8px)"))
+         (sp-44 (fx/v16-parse-filter "blur(4px) blur(4px)"))
+         (sp-88 (fx/v16-parse-filter "blur(8px) blur(8px)"))
+         (ly-88 (fx/v16-filter-layer-run-ops
+                  (fx/v16-filter-layer-paint-rect (fx/v16-filter-layer-new 0 0 64 64 sp-88 0) 8 8 32 32 4294967295) sp-88 16))
+         (fb-88 (live17/v17-paint-filtered-box! (u8-vec-make 16384 0) 64 64 8 8 24 24 4294967295 "blur(8px) blur(8px)" 0 0 64 64))
+         (fb-88-full (live17/v17-blit-object-fit-rgba! (u8-vec-make 16384 0) 64 64 (fx/filterlayerv16-rgba ly-88) 64 64 0 0 64 64 0 0 0 64 64))
+         (sp-55 (fx/v16-parse-filter "blur(5px) blur(5px)"))
+         (ly-55 (fx/v16-filter-layer-run-ops
+                  (fx/v16-filter-layer-paint-rect (fx/v16-filter-layer-new 0 0 64 64 sp-55 0) 8 8 32 32 4294967295) sp-55 16))
+         (off-40 (fxshl (fx+ (fx* 20 64) 40) 2))
+         (sp-bb (fx/v16-parse-filter "blur(3px) brightness(200%)"))
+         (ly-b1 (fx/v16-filter-layer-run-ops
+                  (fx/v16-filter-layer-paint-rect (fx/v16-filter-layer-new 0 0 16 16 sp-bb 0) 4 4 12 12 3355443455) sp-bb 16))
+         (p (check (and (fx= (fx/filterspecv16-blur-r sp-88) 8)
+                        (fx= (u8-vec-ref (fx/filterlayerv16-rgba ly-88) (fx+ off-40 3)) 0)
+                        (fx= (u8-vec-ref fb-88 (fx+ off-40 3)) 0)
+                        (u8-eq? fb-88-full fb-88)
+                        (fx= (u8-vec-ref (fx/filterlayerv16-rgba ly-55) (fx+ off-40 3)) 0)
+                        (fx> (eval-blur-strip-a sp-44 17 72) 0) (fx= (eval-blur-strip-a sp-44 17 73) 0)
+                        (fx= (eval-blur-strip-a sp-8 17 73) 0)
+                        (fx> (eval-blur-strip-a sp-44 64 87) 0) (fx= (eval-blur-strip-a sp-44 64 88) 0)
+                        (fx= (eval-blur-strip-a sp-8 64 88) 0)
+                        (fx= (eval-filter-9x9-u32 "grayscale(100%)" 40) 4282137660)
+                        (fx= (u8-vec-u32-at (fx/filterlayerv16-rgba (fx/v16-filter-layer-run-ops (fx/v16-filter-layer-paint-rect (fx/v16-filter-layer-new 0 0 1 1 (fx/v16-parse-filter "brightness(200%)") 0) 0 0 1 1 1684301055) (fx/v16-parse-filter "brightness(200%)") 16)) 0) 4291348680)
+                        (fx= (u8-vec-u32-at (fx/filterlayerv16-rgba (fx/v16-filter-layer-run-ops (fx/v16-filter-layer-paint-rect (fx/v16-filter-layer-new 0 0 1 1 (fx/v16-parse-filter "contrast(200%)") 0) 0 0 1 1 1684301055) (fx/v16-parse-filter "contrast(200%)") 16)) 0) 4282927176)
+                        (fx= (eval-filter-9x9-u32 "blur(1px) blur(1px)" 38) (eval-filter-9x9-u32 "blur(1px) blur(1px)" 42))
+                        (fx> (eval-filter-9x9-u32 "blur(1px) blur(1px)" 38) 0)
+                        (fx/filterlayerv16-valid ly-b1)
+                        (aocc-ge-avis? (fx/filterlayerv16-rgba ly-b1) (fx/filterlayerv16-a-occ ly-b1) 0 256)
+                        (fx> (u8-vec-ref (fx/filterlayerv16-rgba ly-b1) (fx+ (fxshl (fx+ (fx* 8 16) 8) 2) 3)) 0))
+              "astra-m3-blur-8px-dpr-budget-parity-and-grayscale-pins" p))
+         ;; M2 + Opus + Astra M4: exact decimal-to-Q16 parsing, subpixel rounding, unitless-nonzero & tiny-negative rejection.
+         (pr-sing (fx/v16-parse-transform "matrix(.0625,.5,1,8,0,.5)" 0 0))
+         (pr-val (fx/v16-parse-transform "matrix(.0625,0,0,.0625,0,0)" 0 0))
+         (cm-sing (fx/v16-compose-node-mat (fx/v16-mat-id) 0 0 0 0 0 (car pr-sing) (cdr pr-sing)))
+         (cm-val (fx/v16-compose-node-mat (fx/v16-mat-id) 0 0 0 0 0 (car pr-val) (cdr pr-val)))
+         (m-halfp (car (fx/v16-parse-transform "translate(.50000763px)" 0 0)))
+         (cv-hp (if (null m-halfp) (mk-canvas-ctm 2 1 (fx/v16-mat-id))
+                  (ok-c (c2d/canvas2d-fill-rect (mk-canvas-ctm 2 1 m-halfp) 0 0 1 1 1))))
+         (p (check (and (mat-eq? "matrix(.0625,.5,1,8,0,.5)" 4096 65536 32768 524288 0 32768)
+                        (null cm-sing)
+                        (mat-eq? "matrix(.0625,0,0,.0625,0,0)" 4096 0 0 4096 0 0)
+                        (not (null cm-val))
+                        (mat-eq? "matrix(1,2,3,4,5,6)" 65536 196608 131072 262144 327680 393216)
+                        (null (car (fx/v16-parse-transform "matrix(1,0,0,1,0,0,0)" 0 0)))
+                        (null (car (fx/v16-parse-transform "matrix(9,0,0,1,0,0)" 0 0)))
+                        (mat-eq? "skewX(45deg)" 65536 65536 0 65536 0 0)
+                        (mat-eq? "skewY(45deg)" 65536 0 65536 65536 0 0)
+                        (mat-eq? "skew(45deg,0)" 65536 65536 0 65536 0 0)
+                        (null (car (fx/v16-parse-transform "skewX(83deg)" 0 0)))
+                        (null (car (fx/v16-parse-transform "skewX(89.9deg)" 0 0)))
+                        (null (car (fx/v16-parse-transform "skewX(0.0001)" 0 0)))
+                        (mat-eq? "translate(.50000763px)" 65536 0 0 65536 32769 0)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba cv-hp) 3) 0)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba cv-hp) 7) 255)
+                        (mat-eq? "matrix(1,0,0,1,.00000763,-.00000763)" 65536 0 0 65536 1 -1)
+                        (mat-eq? "matrix(.99999237060546875,0,0,1,.00000762939453125,-.00000762939453125)" 65536 0 0 65536 0 0)
+                        (mat-eq? "scale(.00000763)" 1 0 0 1 0 0)
+                        (null (car (fx/v16-parse-transform "translate(.00000001)" 0 0)))
+                        (null (car (fx/v16-parse-transform "skewX(.00000001)" 0 0)))
+                        (null (car (fx/v16-parse-transform "rotate(.00000001)" 0 0)))
+                        (not (fx/filterspecv16-active (fx/v16-parse-filter "blur(-.00000001px)")))
+                        (not (fx/filterspecv16-active (fx/v16-parse-filter "brightness(-.00000001)"))))
+              "astra-m4-exact-dec-to-q16-matrix-skew-unitless-and-neg-pins" p))
+         (sk-bad (car (fx/v16-parse-transform "skewX(10000170deg)" 0 0)))
+         (sk-id (car (fx/v16-parse-transform "skewX(10000080deg)" 0 0)))
+         (sk-ovf (car (fx/v16-parse-transform "skewX(10000000000deg)" 0 0)))
+         (mat-dot (car (fx/v16-parse-transform "matrix(1.,0,0,1,7,0)" 0 0)))
+         (mat-ok (car (fx/v16-parse-transform "matrix(.5,0,0,.5,7,0)" 0 0)))
+         (tr-4096 (car (fx/v16-parse-transform "translate(4096.5px)" 0 0)))
+         (tr-4097 (car (fx/v16-parse-transform "translate(4097px)" 0 0)))
+         (p (check (and (null sk-bad)
+                        (not (null sk-id)) (fx= (fx/mat2d-a sk-id) 65536) (fx= (fx/mat2d-b sk-id) 0)
+                        (fx= (fx/mat2d-c sk-id) 0) (fx= (fx/mat2d-d sk-id) 65536)
+                        (null sk-ovf)
+                        (null mat-dot)
+                        (not (null mat-ok)) (fx= (fx/mat2d-a mat-ok) 32768) (fx= (fx/mat2d-tx mat-ok) 458752)
+                        (not (null tr-4096)) (fx= (fx/mat2d-tx tr-4096) 268468224)
+                        (null tr-4097))
+              "m6-l2-xform-skew-overflow-dot-translate4096p5" p))
+         ;; R5 Astra M2: exact DecVal-to-angle conversion before millidegree quantization across turn/grad/deg/rad.
+         (sk-turn (fx/v16-parse-transform "skew(.0625turn, .1875turn)" 0 0))
+         (sk-deg (fx/v16-parse-transform "skew(22.5deg, 67.5deg)" 0 0))
+         (sk-grad (fx/v16-parse-transform "skew(25grad, 75grad)" 0 0))
+         (cm-st (fx/v16-compose-node-mat (fx/v16-mat-id) 0 0 0 0 0 (car sk-turn) (cdr sk-turn)))
+         (cm-sd (fx/v16-compose-node-mat (fx/v16-mat-id) 0 0 0 0 0 (car sk-deg) (cdr sk-deg)))
+         (cm-sg (fx/v16-compose-node-mat (fx/v16-mat-id) 0 0 0 0 0 (car sk-grad) (cdr sk-grad)))
+         (p (check (and (mat-eq? "skew(.0625turn, .1875turn)" 65536 27146 158216 65536 0 0)
+                        (mat-eq? "skew(22.5deg, 67.5deg)" 65536 27146 158216 65536 0 0)
+                        (mat-eq? "skew(25grad, 75grad)" 65536 27146 158216 65536 0 0)
+                        (null cm-st) (null cm-sd) (null cm-sg)
+                        (null (car (fx/v16-parse-transform "skewX(.2309turn)" 0 0)))
+                        (null (car (fx/v16-parse-transform "skewX(83.124deg)" 0 0)))
+                        (mat-eq? "skewX(.0009turn)" 65536 370 0 65536 0 0)
+                        (mat-eq? "skewX(.324deg)" 65536 370 0 65536 0 0))
+              "r5-m2-exact-angle-unit-conversion-before-mdeg" p)))
+    p))
+
+;; Group 9 + 10: General CTM parity on fillLinearGradient/drawImage/fillText and symmetric arc rounding/zero-sweep.
+(def test-ctm-and-arc ((p0 i64)) -> i64 !io
+  (let* ((m-s2 (fx/make-mat2d 131072 0 0 131072 0 0))
+         (c-id (mk-canvas-ctm 32 32 (fx/v16-mat-id)))
+         (c-s2 (mk-canvas-ctm 32 32 m-s2))
+         (snap (c2d/make-imgsnapv16 (u8-vec-make 16 255) 2 2 "https://a.test" nil nil t))
+         (fr-s2 (ok-c (c2d/canvas2d-fill-rect c-s2 2 3 3 2 1)))
+         (gr-s2 (ok-c (c2d/canvas2d-fill-linear-gradient c-s2 2 3 3 2 4278190335 16711935 2 1)))
+         (di-s2 (ok-c (c2d/canvas2d-draw-image c-s2 snap 2 3 3 2 1)))
+         (tx-id (ok-c (c2d/canvas2d-fill-text c-id "A" 2 3 1)))
+         (tx-s2 (ok-c (c2d/canvas2d-fill-text c-s2 "A" 2 3 1)))
+         (p (check (and (fx= (count-painted fr-s2) 24)
+                        (fx= (count-painted gr-s2) 24)
+                        (fx= (count-painted di-s2) 24)
+                        (mask-eq? fr-s2 gr-s2)
+                        (mask-eq? fr-s2 di-s2)
+                        (fx= (count-painted tx-id) 13)
+                        (fx= (count-painted tx-s2) 52))
+              "m7-scale2-ctm-parity-rect-grad-img-text" p0))
+         (m-frac (fx/make-mat2d 65536 0 0 65536 32768 32768))
+         (c-fr (mk-canvas-ctm 32 32 m-frac))
+         (fr-f (ok-c (c2d/canvas2d-fill-rect c-fr 2 3 4 3 1)))
+         (gr-f (ok-c (c2d/canvas2d-fill-linear-gradient c-fr 2 3 4 3 4278190335 16711935 2 1)))
+         (di-f (ok-c (c2d/canvas2d-draw-image c-fr snap 2 3 4 3 1)))
+         (p (check (and (fx> (count-painted fr-f) 0) (mask-eq? fr-f gr-f) (mask-eq? fr-f di-f))
+              "l3-fractional-translate-ctm-parity" p))
+         (a-pos (ok-c (c2d/canvas2d-arc c-id 8 8 3 30000 30000)))
+         (a-neg (ok-c (c2d/canvas2d-arc c-id 8 8 3 -30000 -30000)))
+         (st-pos (ok-c (c2d/canvas2d-stroke-path (ok-c (c2d/canvas2d-line-to a-pos 8 8)) 1)))
+         (st-neg (ok-c (c2d/canvas2d-stroke-path (ok-c (c2d/canvas2d-line-to a-neg 8 8)) 1)))
+         (y10-hit (fx> (u8-vec-ref (c2d/canvasstatev16-rgba st-pos) (fx+ (fxshl (fx+ (fx* 10 32) 11) 2) 3)) 0))
+         (y6-hit (fx> (u8-vec-ref (c2d/canvasstatev16-rgba st-neg) (fx+ (fxshl (fx+ (fx* 6 32) 11) 2) 3)) 0))
+         (a-zero (ok-c (c2d/canvas2d-arc (c2d/canvas2d-move-to c-id 11 8) 8 8 3 0 0)))
+         (st-zero (ok-c (c2d/canvas2d-stroke-path a-zero 1)))
+         (a-conn (ok-c (c2d/canvas2d-arc (c2d/canvas2d-move-to c-id 10 10) 10 10 5 0 90000)))
+         (p (check (and y10-hit y6-hit
+                        (fx= (c2d/canvasstatev16-segs a-zero) 0)
+                        (fx= (count-painted st-zero) 0)
+                        (fx= (c2d/canvasstatev16-segs a-conn) 25))
+              "m8-symmetric-arc-rounding-and-zero-sweep" p)))
+    p))
+
+;; Verify M4 (fractional Q16 inverse in gradient & drawImage), M5 (fillText boundary clipping parity), and Opus CTM pins.
+(def test-ctm-subpixel-and-clip ((p0 i64)) -> i64 !io
+  (let* ((m-sx2 (fx/make-mat2d 131072 0 0 65536 0 0))
+         (m-eps (fx/make-mat2d 65536 0 0 65536 1 0))
+         (m-tr (fx/make-mat2d 65536 0 0 65536 (fx* 4 65536) (fx* 5 65536)))
+         (m-s2 (fx/make-mat2d 131072 0 0 131072 0 0))
+         (im2 (c2d/make-imgsnapv16 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 8 0) 0 4278190335) 4 4294901760)
+                2 1 "https://a.test" nil nil t))
+         ;; M4: scaleX(2) over 1px local gradient -> [0, 127], matching identity 2px dest and 1/65536 CTM byte-for-byte.
+         (g-sx2 (ok-c (c2d/canvas2d-fill-linear-gradient (mk-canvas-ctm 4 2 m-sx2) 0 0 1 1 255 4294967295 2 1)))
+         (g-id2 (ok-c (c2d/canvas2d-fill-linear-gradient (mk-canvas-ctm 4 2 (fx/v16-mat-id)) 0 0 2 1 255 4294967295 2 1)))
+         (g-ep2 (ok-c (c2d/canvas2d-fill-linear-gradient (mk-canvas-ctm 4 2 m-eps) 0 0 2 1 255 4294967295 2 1)))
+         ;; M4: scaleX(2) over 1px local of 2px red/blue drawImage -> [red, blue], matching identity 2px dest & 1/65536 CTM.
+         (i-sx2 (ok-c (c2d/canvas2d-draw-image (mk-canvas-ctm 4 2 m-sx2) im2 0 0 1 1 1)))
+         (i-id2 (ok-c (c2d/canvas2d-draw-image (mk-canvas-ctm 4 2 (fx/v16-mat-id)) im2 0 0 2 1 1)))
+         (i-ep2 (ok-c (c2d/canvas2d-draw-image (mk-canvas-ctm 4 2 m-eps) im2 0 0 2 1 1)))
+         (p (check (and (fx= (u8-vec-ref (c2d/canvasstatev16-rgba g-sx2) 0) 0)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba g-sx2) 4) 127)
+                        (u8-eq? (c2d/canvasstatev16-rgba g-sx2) (c2d/canvasstatev16-rgba g-id2))
+                        (u8-eq? (c2d/canvasstatev16-rgba g-id2) (c2d/canvasstatev16-rgba g-ep2))
+                        (fx= (px-at i-sx2 4 0 0) 4278190335) (fx= (px-at i-sx2 4 1 0) 4294901760)
+                        (u8-eq? (c2d/canvasstatev16-rgba i-sx2) (c2d/canvasstatev16-rgba i-id2))
+                        (u8-eq? (c2d/canvasstatev16-rgba i-id2) (c2d/canvasstatev16-rgba i-ep2)))
+              "m4-q16-fractional-grad-and-drawimage-parity" p0))
+         ;; M5: fillText("A") partial boundary clipping at (-1,0), (0,10), (12,0) on 16x16 matches identity == 1/65536 CTM.
+         (t1-id (ok-c (c2d/canvas2d-fill-text (mk-canvas-ctm 16 16 (fx/v16-mat-id)) "A" -1 0 1)))
+         (t1-ep (ok-c (c2d/canvas2d-fill-text (mk-canvas-ctm 16 16 m-eps) "A" -1 0 1)))
+         (t2-id (ok-c (c2d/canvas2d-fill-text (mk-canvas-ctm 16 16 (fx/v16-mat-id)) "A" 0 10 1)))
+         (t2-ep (ok-c (c2d/canvas2d-fill-text (mk-canvas-ctm 16 16 m-eps) "A" 0 10 1)))
+         (t3-id (ok-c (c2d/canvas2d-fill-text (mk-canvas-ctm 16 16 (fx/v16-mat-id)) "A" 12 0 1)))
+         (t3-ep (ok-c (c2d/canvas2d-fill-text (mk-canvas-ctm 16 16 m-eps) "A" 12 0 1)))
+         (p (check (and (fx= (count-painted t1-id) 12) (u8-eq? (c2d/canvasstatev16-rgba t1-id) (c2d/canvasstatev16-rgba t1-ep))
+                        (fx= (count-painted t2-id) 13) (u8-eq? (c2d/canvasstatev16-rgba t2-id) (c2d/canvasstatev16-rgba t2-ep))
+                        (fx= (count-painted t3-id) 12) (u8-eq? (c2d/canvasstatev16-rgba t3-id) (c2d/canvasstatev16-rgba t3-ep)))
+              "m5-filltext-boundary-clip-fast-vs-xform-parity" p))
+         ;; Astra M5: exact rational inverse parity on scaleX(3) and reflected scaleX(-3)/scaleX(-1) without double-rounding.
+         (m-sx3 (fx/make-mat2d 196608 0 0 65536 0 0))
+         (m-ns3 (fx/make-mat2d -196608 0 0 65536 196608 0))
+         (m-ns1 (fx/make-mat2d -65536 0 0 65536 196608 0))
+         (im6 (c2d/make-imgsnapv16
+                (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32
+                  (u8-vec-make 24 0) 0 4278190080) 4 4278190081) 8 4278190082) 12 4278190083) 16 4278190084) 20 4278190085)
+                6 1 "https://a.test" nil nil t))
+         (i-id3 (ok-c (c2d/canvas2d-draw-image (mk-canvas-ctm 3 1 (fx/v16-mat-id)) im6 0 0 3 1 1)))
+         (i-sx3 (ok-c (c2d/canvas2d-draw-image (mk-canvas-ctm 3 1 m-sx3) im6 0 0 1 1 1)))
+         (i-ns3 (ok-c (c2d/canvas2d-draw-image (mk-canvas-ctm 3 1 m-ns3) im6 0 0 1 1 1)))
+         (i-ns1 (ok-c (c2d/canvas2d-draw-image (mk-canvas-ctm 3 1 m-ns1) im6 0 0 3 1 1)))
+         (g-id3 (ok-c (c2d/canvas2d-fill-linear-gradient (mk-canvas-ctm 3 1 (fx/v16-mat-id)) 0 0 3 1 255 4294967295 2 1)))
+         (g-sx3 (ok-c (c2d/canvas2d-fill-linear-gradient (mk-canvas-ctm 3 1 m-sx3) 0 0 1 1 255 4294967295 2 1)))
+         (g-ns3 (ok-c (c2d/canvas2d-fill-linear-gradient (mk-canvas-ctm 3 1 m-ns3) 0 0 1 1 255 4294967295 2 1)))
+         (p (check (and (fx= (u8-vec-ref (c2d/canvasstatev16-rgba i-sx3) 0) 1)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba i-sx3) 4) 3)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba i-sx3) 8) 5)
+                        (u8-eq? (c2d/canvasstatev16-rgba i-sx3) (c2d/canvasstatev16-rgba i-id3))
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba i-ns3) 0) 5)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba i-ns3) 4) 3)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba i-ns3) 8) 1)
+                        (u8-eq? (c2d/canvasstatev16-rgba i-ns3) (c2d/canvasstatev16-rgba i-ns1))
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba g-sx3) 0) 0)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba g-sx3) 4) 85)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba g-sx3) 8) 170)
+                        (u8-eq? (c2d/canvasstatev16-rgba g-sx3) (c2d/canvasstatev16-rgba g-id3))
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba g-ns3) 0) 255)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba g-ns3) 4) 170)
+                        (fx= (u8-vec-ref (c2d/canvasstatev16-rgba g-ns3) 8) 85))
+              "astra-m5-exact-rational-inverse-scale3-and-reflected-parity" p))
+         ;; Opus CTM pins: integer-translate gradient/drawImage/fillText + scale2 gradient color variation & drawImage color.
+         (g-tr (ok-c (c2d/canvas2d-fill-linear-gradient (mk-canvas-ctm 32 32 m-tr) 1 1 2 2 4278190335 4278190335 2 1)))
+         (i-tr (ok-c (c2d/canvas2d-draw-image (mk-canvas-ctm 32 32 m-tr) im2 1 1 2 1 1)))
+         (t-tr (ok-c (c2d/canvas2d-fill-text (mk-canvas-ctm 32 32 m-tr) "A" 1 1 1)))
+         (i-s2 (ok-c (c2d/canvas2d-draw-image (mk-canvas-ctm 32 32 m-s2) im2 1 1 2 1 1)))
+         (g-s2 (ok-c (c2d/canvas2d-fill-linear-gradient (mk-canvas-ctm 32 32 m-s2) 1 1 4 4 4278190335 16711935 2 1)))
+         (p (check (and (fx= (px-at g-tr 32 5 6) 4278190335) (fx= (px-at i-tr 32 6 6) 4294901760)
+                        (fx= (px-at t-tr 32 7 9) 4278190335) (fx= (px-at i-s2 32 4 2) 4294901760)
+                        (not (fx= (px-at g-s2 32 2 2) (px-at g-s2 32 9 2))))
+              "opus-pins-int-trans-and-scale2-ctm" p))
+         ;; R5 Astra M3: out-of-range CTM fails closed cleanly without violating `sec-css-transform-ok` requires under `--check-contracts`.
+         (c-oob (mk-canvas-ctm 8 8 (fx/v16-mat-scale 1048577 65536)))
+         (oob-tx (ok-c (c2d/canvas2d-fill-text c-oob "A" 1 1 1)))
+         (oob-gr (ok-c (c2d/canvas2d-fill-linear-gradient c-oob 0 0 4 4 4278190335 16711935 2 1)))
+         (oob-di (ok-c (c2d/canvas2d-draw-image c-oob im2 0 0 2 1 1)))
+         (p (check (and (fx= (c2d/canvasstatev16-ops oob-tx) 0) (fx= (count-painted oob-tx) 0)
+                        (fx= (c2d/canvasstatev16-ops oob-gr) 0) (fx= (count-painted oob-gr) 0)
+                        (fx= (c2d/canvasstatev16-ops oob-di) 0) (fx= (count-painted oob-di) 0))
+              "r5-m3-oob-ctm-fail-closed-under-check-contracts" p)))
+    p))
+
+;; Repeat string `s` `n` times in O(log n) concatenations.
+(def rep-str ((s str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (rep-str (cat s s) (fxshr n 1) (cat acc s)))
+    (t (rep-str (cat s s) (fxshr n 1) acc))))
+
+;; Build `"skewX(.2302069" + n*'4' + tail + "turn)"` for arbitrary-precision rational digit-streaming tests.
+(def mk-turn-stress ((n i64) (tail str)) -> str
+  (cat "skewX(.2302069" (rep-str "4" n "") tail "turn)"))
+
+;; R6 Astra M1: exact arbitrary-precision decimal-to-mdeg rounding across turn/grad/deg/rad at the 82.874/82.875 skewX boundary.
+(def test-angle-boundary ((p0 i64)) -> i64 !io
+  (let* ((p (check (and (null (car (fx/v16-parse-transform "skewX(.230206944444444445turn)" 0 0)))
+                        (mat-eq? "skewX(.230206944444444444turn)" 65536 524231 0 65536 0 0)
+                        (null (car (fx/v16-parse-transform "skewX(92.082777777777777778grad)" 0 0)))
+                        (mat-eq? "skewX(92.082777777777777777grad)" 65536 524231 0 65536 0 0)
+                        (null (car (fx/v16-parse-transform "skewX(1.44643289094406rad)" 0 0)))
+                        (mat-eq? "skewX(1.44643289094404rad)" 65536 524231 0 65536 0 0)
+                        (null (car (fx/v16-parse-transform "skewX(82.8745000000000002deg)" 0 0)))
+                        (mat-eq? "skewX(82.874499999999999999999deg)" 65536 524231 0 65536 0 0)
+                        (null (car (fx/v16-parse-transform "skewX(82.8745deg)" 0 0))))
+              "r6-m1-exact-skewx-boundary-all-4-units-pos" p0))
+         (p (check (and (null (car (fx/v16-parse-transform "skewX(-.230206944444444445turn)" 0 0)))
+                        (mat-eq? "skewX(-.230206944444444444turn)" 65536 -524232 0 65536 0 0)
+                        (null (car (fx/v16-parse-transform "skewX(-92.082777777777777778grad)" 0 0)))
+                        (mat-eq? "skewX(-92.082777777777777777grad)" 65536 -524232 0 65536 0 0)
+                        (null (car (fx/v16-parse-transform "skewX(-1.44643289094406rad)" 0 0)))
+                        (mat-eq? "skewX(-1.44643289094404rad)" 65536 -524232 0 65536 0 0)
+                        (null (car (fx/v16-parse-transform "skewX(-82.8745deg)" 0 0)))
+                        (mat-eq? "skewX(-82.874499999999999999999deg)" 65536 -524232 0 65536 0 0))
+              "r6-m1-exact-skewx-boundary-all-4-units-neg" p))
+         (m-maxr (car (fx/v16-parse-transform "skewX(999999999.999999999999999999rad)" 0 0)))
+         (m-33d (car (fx/v16-parse-transform "skewX(33.082deg)" 0 0)))
+         (p (check (and (null (car (fx/v16-parse-transform "skewX(628318532.164400265rad)" 0 0)))
+                        (not (null m-maxr)) (not (null m-33d))
+                        (fx= (fx/mat2d-b m-maxr) (fx/mat2d-b m-33d))
+                        (null (car (fx/v16-parse-transform (mk-turn-stress 100 "5") 0 0)))
+                        (mat-eq? (mk-turn-stress 100 "4") 65536 524231 0 65536 0 0))
+              "r6-m1-large-rad-overflow-safe-and-long-digit-stream" p)))
+    p))
+
+;; Run all Wave 9C raster/fx/canvas2d regression checks and return 0 on 100% pass.
+(def main () -> i64 !io
+  (let* ((p0 0)
+         (p1 (test-budgets p0))
+         (p2 (test-rrect-and-sdf p1))
+         (p3 (test-subpaths p2))
+         (p4 (test-filters-and-xform p3))
+         (p5 (test-ctm-and-arc p4))
+         (p6 (test-ctm-subpixel-and-clip p5))
+         (p7 (test-angle-boundary p6)))
+    (if (fx>= p7 32)
+      (progn (print (cat "[OK] " (str p7) "/" (str p7) " Wave 9C raster/fx/canvas2d assertions PASSED\n")) 0)
+      (progn (print (cat "[FAIL] Wave 9C raster/fx/canvas2d suite failed (score=" (str p7) ")\n")) 1))))

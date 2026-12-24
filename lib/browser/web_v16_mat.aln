@@ -46,8 +46,8 @@
 
   ;; Canonical device-pixel center in viewport CSS-pixel Q16 (`dpr-q4` in 16..48).
   (def v16-dev-sample-q16 ((ix i64) (iy i64) (dpr-q4 i64)) -> (pair i64 i64)
-    (cons (div-floor (fx* (fx+ (fxshl ix 1) 1) 524288) dpr-q4)
-          (div-floor (fx* (fx+ (fxshl iy 1) 1) 524288) dpr-q4)))
+    (cons (div-floor (fx+ (fxshl ix 20) 524288) dpr-q4)
+          (div-floor (fx+ (fxshl iy 20) 524288) dpr-q4)))
 
   ;; Exact single-division floor inverse M^{-1}(vx_q16, vy_q16) -> integer local (lx, ly) (zero double-rounding!).
   (def v16-mat-inv-exact ((m Mat2D) (vx-q16 i64) (vy-q16 i64)) -> (pair i64 i64)
@@ -58,4 +58,4 @@
       (if (fx= det 0)
         (cons -999999 -999999)
         (cons (div-floor (fx- (fx* d dx) (fx* b dy)) det)
-              (div-floor (fx+ (fx* (fx- 0 c) dx) (fx* a dy)) det))))))
+              (div-floor (fx- (fx* a dy) (fx* c dx)) det))))))
