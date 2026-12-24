@@ -111,6 +111,7 @@ int64_t adm_sp_s_name_dir_plan(int64_t mode, int64_t step, int64_t k);
 int64_t adm_sp_s_pinned_fd(const uint8_t *nm_base, int64_t nm_len, int64_t m0, int64_t m1, int64_t lfd, int64_t lseq);
 int64_t adm_sp_s_rows_copy(uint8_t *d_base, int64_t d_len, const uint8_t *s_base, int64_t s_len, int64_t n, int64_t w);
 int64_t adm_sp_s_name_class(const uint8_t *nm_base, int64_t nm_len);
+int64_t adm_sp_s_delete(const uint8_t *nm_base, int64_t nm_len, int64_t active, int64_t pois, int64_t wr, int64_t prep);
 int64_t adm_sp_s_errno_status(int64_t site, int64_t err, const uint8_t *errs_base, int64_t errs_len);
 int64_t adm_sp_s_comp_next(uint8_t *comp_base, int64_t comp_len, const uint8_t *rel_base, int64_t rel_len, int64_t pos);
 int64_t adm_sp_s_boot_ok(const uint8_t *b_base, int64_t b_len);
@@ -120,6 +121,7 @@ int64_t adm_sp_s_boot_take(uint8_t *out_base, int64_t out_len, const uint8_t *ra
 int64_t adm_sp_s_ed_verdict(uint8_t *cls_base, int64_t cls_len, int64_t lk, int64_t lsz, int64_t scan, int64_t unr);
 int64_t adm_sp_s_man_plan(const uint8_t *rows_base, int64_t rows_len);
 int64_t adm_sp_s_log_step(uint8_t *logs_base, int64_t logs_len, int64_t idx, int64_t op, int64_t flen, int64_t lsn);
+int64_t adm_sp_s_log_plan(int64_t seq, int64_t pin, int64_t app, int64_t lsn, int64_t n, int64_t pois, int64_t wr);
 int64_t adm_s_root_dir_plan(const uint8_t *root_base, int64_t root_len, const uint8_t *cont_base, int64_t cont_len, int64_t *out);
 int64_t adm_s_core_policy(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_boot_id_op(uint8_t *dst_base, int64_t dst_len, const uint8_t *src_base, int64_t src_len, int64_t mode, int64_t flag);
