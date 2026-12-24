@@ -49,10 +49,10 @@
              (equal (xa-air-opt-loop-imm (nth 4 args)) off)
              (xa-air-opt-lv-idx-ok-p (nth 2 args) (xa-air-opt-loop-imm (nth 3 args)) sc iv fx)
              (xa-air-opt-licm-var-p (nth 1 args))
-             (xa-air-opt-loop-kind-p (xa-air-opt-licm-facts-of (nth 1 (nth 1 args)) (vec-ref fx 2)) kind)
+             (xa-air-opt-loop-kind-p
+               (xa-air-val-facts (nth 1 (nth 1 args)) (vec-ref fx 2)) kind)
              (xa-air-opt-loop-inv-p (nth 1 args) lp fx))
-      (nth 1 args)
-      nil)))
+      (nth 1 args) nil)))
 
 ;; True when operand `a` is `(l.loadx ...)` matching `xa-air-opt-lv-loadx-base`; returns base operand or nil.
 (def xa-air-opt-lv-loadx-op (a ety (sc i64) (off i64) kind lp iv fx)
@@ -850,8 +850,7 @@
     (if (null st) nil
       (let* ((sins (cdr st)) (sargs (xa-air-inst-args sins))
              (ety (if (and (fx= (xa-list-len sargs) 6) (pairp (nth 0 sargs)) (eq (car (nth 0 sargs)) 'imm-type))
-                    (str (nth 1 (nth 0 sargs)))
-                    nil))
+                    (str (nth 1 (nth 0 sargs))) nil))
              (sc (cond ((or (equal ety "f64") (equal ety "i64")) 8) ((or (equal ety "f32") (equal ety "i32")) 4)
                        ((equal ety "i8") 1) (t 0)))
              (kind (cond ((equal ety "f64") "f64-vec") ((equal ety "f32") "f32-vec")
@@ -863,7 +862,8 @@
                       (equal (xa-air-opt-loop-imm (nth 4 sargs)) 11)
                       (xa-air-opt-lv-idx-ok-p (nth 2 sargs) (xa-air-opt-loop-imm (nth 3 sargs)) sc iv fx)
                       (xa-air-opt-licm-var-p dstop)
-                      (xa-air-opt-loop-kind-p (xa-air-opt-licm-facts-of (nth 1 dstop) (vec-ref fx 2)) kind)))
+                      (xa-air-opt-loop-kind-p
+                        (xa-air-val-facts (nth 1 dstop) (vec-ref fx 2)) kind)))
           nil
           (let* ((didx (xa-air-opt-loop-param-idx hps (nth 1 dstop) 0))
                  (pwf-idx (xa-air-opt-lv-find-pwf-idx hps 0 (xa-air-blk-attrs (vec-ref blocks (vec-ref lp 0)))))
@@ -1880,7 +1880,7 @@
          (as (if (and (not (null ins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.loadx")) (xa-air-inst-args ins) nil))
          (pval (vec-ref iv 2)) (unit (if pval 8 1)) (sc (if (fx= (xa-list-len as) 5) (xa-air-opt-loop-imm (nth 3 as)) nil))
          (disp (if (fx= (xa-list-len as) 5) (xa-air-opt-loop-imm (nth 4 as)) nil))
-         (idx (if (fx= (xa-list-len as) 5) (nth 2 as) nil))
+         (idx (if (fx= (xa-list-len as) 5) (nth 2 as) nil)) (vt (vec-ref fx 2))
          (idx-ok (cond
                    ((fx= delta 0) (and (equal disp 11) (xa-air-opt-lv-idx-ok-p idx sc 8 iv fx)))
                    ((and (equal disp 19) (xa-air-opt-lv-idx-ok-p idx sc 8 iv fx)) t)
@@ -1892,7 +1892,7 @@
                    (t nil))))
     (if (and idx-ok (pairp (nth 0 as)) (eq (car (nth 0 as)) 'imm-type) (equal (str (nth 1 (nth 0 as))) "f64")
              (xa-air-opt-licm-var-p (nth 1 as))
-             (xa-air-opt-loop-kind-p (xa-air-opt-licm-facts-of (nth 1 (nth 1 as)) (vec-ref fx 2)) "f64-vec")
+             (xa-air-opt-loop-kind-p (xa-air-val-facts (nth 1 (nth 1 as)) vt) "f64-vec")
              (xa-air-opt-loop-inv-p (nth 1 as) lp fx))
       (nth 1 as) nil)))
 
@@ -2820,11 +2820,11 @@
                (xa-air-inst-args ins) nil))
          (sc (if (fx= (xa-list-len as) 5) (xa-air-opt-loop-imm (nth 3 as)) nil))
          (disp (if (fx= (xa-list-len as) 5) (xa-air-opt-loop-imm (nth 4 as)) nil))
-         (want-sc (if (vec-ref iv 2) 1 8))
+         (want-sc (if (vec-ref iv 2) 1 8)) (vt (vec-ref fx 2))
          (d0 (if (and (numberp disp) (fx>= disp 11) (fx<= disp 67) (fx= (mod (fx- disp 11) 8) 0)) (fx/ (fx- disp 11) 8) -1)))
     (if (and (fx>= d0 0) (equal sc want-sc) (pairp (nth 0 as)) (eq (car (nth 0 as)) 'imm-type)
              (equal (str (nth 1 (nth 0 as))) "f64") (xa-air-opt-licm-var-p (nth 1 as))
-             (xa-air-opt-loop-kind-p (xa-air-opt-licm-facts-of (nth 1 (nth 1 as)) (vec-ref fx 2)) "f64-vec")
+             (xa-air-opt-loop-kind-p (xa-air-val-facts (nth 1 (nth 1 as)) vt) "f64-vec")
              (xa-air-opt-loop-inv-p (nth 1 as) lp fx))
       (let ((p (xa-air-opt-lv-fr-peel-idx (nth 2 as) iv lp fx nil d0 4)))
         (if (null p) nil (list (nth 1 as) (car p) (cdr p))))

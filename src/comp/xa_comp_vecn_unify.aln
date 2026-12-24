@@ -1549,11 +1549,13 @@
       (let* ((fs (if (and (pairp v) (pairp (cdr v)) (pairp (cddr v))) (car (cddr v)) nil))
              (fref-m (nth 0 st)) (pvk-m (nth 1 st)) (pvlen-m (nth 2 st)) (vfl-m (nth 3 st))
              (fr1 (xa-air-plg-fact-refs fs hp-set fref-m))
-             (kb (xa-air-licm-pvec-kind-bit fs))
+             (vfs (xa-air-pval-facts v))
+             (kb (xa-air-licm-pvec-kind-bit vfs))
              (pk1 (if (fx> kb 0) (put pvk-m k kb) pvk-m))
              (ln (if (fx> kb 0) (xa-air-dp-len-is-fact fs) nil))
              (pl1 (if (and (numberp ln) (fx> ln 0) (fx<= ln 268435456)) (put pvlen-m k ln) pvlen-m))
-             (vf (fxor (if (xa-air-opt-licm-nonptr-facts-p fs) 1 0) (if (xa-air-opt-licm-str-kind-p fs) 2 0))))
+             (vf (fxor (if (xa-air-opt-licm-nonptr-facts-p vfs) 1 0)
+                       (if (xa-air-opt-licm-str-kind-p vfs) 2 0))))
         (list fr1 pk1 pl1 (if (fx= vf 0) vfl-m (put vfl-m k vf)))))
     (list (map) (map) (map) (map)) valtbl))
 ;; True when any parameter in `hps` is referenced by a relational fact in `fref-m`.
@@ -2233,7 +2235,7 @@
 
 ;; True when SSA `'var` `op` has `(kind u8-vec)` in `valtbl`.
 (def xa-air-u8fill-is-u8-p (op valtbl) -> bool
-  (let ((kf (xa-air-v-get-fact (xa-air-v-val-facts (xa-air-v-op-arg1 op) valtbl) "kind")))
+  (let ((kf (xa-air-v-get-fact (xa-air-val-facts (xa-air-v-op-arg1 op) valtbl) "kind")))
     (and (pairp kf) (equal (str (cdr kf)) "u8-vec"))))
 
 ;; True when SSA `'var` `op` has `fix` fact or `l.fix.word` definition in `valtbl`.

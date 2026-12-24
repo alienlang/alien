@@ -1325,7 +1325,8 @@
       (if (not (and (pairp arg) (eq (xa-air-v-op-tag arg) 'var)))
         nil
         (let ((av (xa-air-v-op-arg1 arg)))
-          (if (or (has (car g) (cat "pv:" av)) (xa-air-dp-packed-vec-kind-p (xa-air-v-val-facts av valtbl)))
+          (if (or (has (car g) (cat "pv:" av))
+                  (xa-air-dp-packed-vec-kind-p (xa-air-val-facts av valtbl)))
             (xa-air-opt-dp-join-param-pv-p (cdr gps) j valtbl)
             nil))))))
 
@@ -1361,7 +1362,7 @@
            (p1 (if (null lb) p0 (put p0 (cat "lbv:" d0) lb)))
            (is-pv (or (and (equal op "call.rt") (xa-air-opt-dp-len-pres-rt-p (xa-air-v-callee-name args)))
                       (has ptr-m (cat "pv:" ref-src)) (has ptr-m (cat "pv:" rv))
-                      (xa-air-dp-packed-vec-kind-p (xa-air-v-val-facts ref-src valtbl)))))
+                      (xa-air-dp-packed-vec-kind-p (xa-air-val-facts ref-src valtbl)))))
       (if is-pv (put p1 (cat "pv:" d0) t) p1))))
 
 ;; ============================================================================
@@ -1802,7 +1803,7 @@
               nil)))))))
 
 ;; True when `v` has an immutable `(kind string)` fact in `valtbl` (cannot alias any mutable `!strbuf`).
-(def- xa-air-sbb-imm-str-p (v valtbl) (xa-air-opt-licm-str-kind-p (xa-air-v-val-facts v valtbl)))
+(def- xa-air-sbb-imm-str-p (v valtbl) (xa-air-opt-licm-str-kind-p (xa-air-val-facts v valtbl)))
 
 ;; Parse fast-store block `fblk` matching `cap`: pure prep insts (never reading `sb`, `cap`'s defs `{ln, cp, nx, ok}`,
 ;; or `extra-forb`) + `(l.storex T sb ln 1 19 val)` + `ln1 = (l.add ln W)` + `(l.store i64 sb 3 ln1)` + `(jump J sb [(i 1)])`.

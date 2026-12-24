@@ -1159,7 +1159,8 @@
            (lge-p (and lge-on val-p (pairp e) (fx= (nth 2 e) 200) (fx= (nth 0 e) i) (fx>= (nth 1 e) 1) (null (xa-air-dp-len-is-fact pfs))
                        (or (xa-air-opt-licm-str-kind-p pfs) (xa-air-opt-licm-pvec-kind-p pfs))))
            (sp (if (and fix-p (pairp e) (not (fx= (nth 2 e) 200)) (fx>= (nth 0 e) 0) (fx< (nth 0 e) np)) (vec-ref ps-v (nth 0 e)) nil))
-           (ok (or lge-p (and (not (null sp)) (let ((sfs (xa-air-v-param-facts sp))) (or (xa-air-opt-licm-str-kind-p sfs) (xa-air-opt-licm-pvec-kind-p sfs))))))
+           (ok (or lge-p (and (not (null sp)) (let ((sfs (xa-air-pval-facts sp)))
+                 (or (xa-air-opt-licm-str-kind-p sfs) (xa-air-opt-licm-pvec-kind-p sfs))))))
            (sh0 (if ok (nth 2 e) 0))
            (gm (or (eq (get ub-res (list 'm nm i)) t)
                    (eq (get ub-res (list 'g nm i)) t)))
@@ -2961,7 +2962,8 @@
                (is-st (and (null (xa-air-inst-attrs ins))
                            (or (equal op "l.store") (equal op "l.storex") (equal op "v.store"))
                            (pairp as) (pairp (cdr as)) (xa-air-opt-licm-var-p (nth 1 as))))
-               (kb (if is-st (xa-air-licm-pvec-kind-bit (xa-air-opt-licm-facts-of (nth 1 (nth 1 as)) valtbl)) 0)))
+               (bn (if is-st (nth 1 (nth 1 as)) nil))
+               (kb (if (null bn) 0 (xa-air-licm-pvec-kind-bit (xa-air-val-facts bn valtbl)))))
           (xa-air-licm-wmask-insts insts (fx+ i 1) n valtbl (if (fx> kb 0) (fxor mask kb) -1)))))))
 
 ;; Compute the written packed-vector kind bitmask across all loop body blocks (`-1` if any write may alias arbitrarily).
@@ -2987,7 +2989,7 @@
              (ps (vec-ref cx 2))
              (mp (if (has ps bn0) (get ps bn0) nil))
              (bn (if (and (not (null mp)) (xa-air-opt-licm-var-p mp)) (nth 1 mp) bn0))
-             (fs (xa-air-opt-licm-facts-of bn (vec-ref cx 3)))
+             (fs (xa-air-val-facts bn (vec-ref cx 3)))
              (kb (xa-air-licm-pvec-kind-bit fs))
              (esz (xa-air-licm-pvec-esz kb))
              (ln (xa-air-dp-len-is-fact fs)))

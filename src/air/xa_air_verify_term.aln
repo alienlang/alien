@@ -686,7 +686,7 @@
                  (add-m (if (null sc) nil (nth 2 sc)))
                  (bbr (if (null bblk) nil (xa-air-opt-ac-br0 (xa-air-blk-term bblk)))))
             (if (or (null sc) (null base) (null bbr)
-                    (not (xa-air-opt-loop-kind-p (xa-air-v-val-facts base valtbl) "i32-vec"))
+                    (not (xa-air-opt-loop-kind-p (xa-air-val-facts base valtbl) "i32-vec"))
                     (not (and (has ld-m 11) (has ld-m 15) (has ld-m 19) (has ld-m 23))))
               nil
               (let ((g

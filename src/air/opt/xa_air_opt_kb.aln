@@ -336,7 +336,7 @@
        (let ((n (get slen-m (xa-air-v-op-arg1 base)))) (if (null n) nil (xa-air-opt-kb-k n))))
       ((and (eq (xa-air-v-op-tag ty) 'imm-type) (equal (str (xa-air-v-op-arg1 ty)) "i64")
             (eq (xa-air-v-op-tag base) 'var) (equal off '(imm-i 3))
-            (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts (xa-air-v-op-arg1 base) valtbl)))
+            (xa-air-opt-licm-pvec-kind-p (xa-air-val-facts (xa-air-v-op-arg1 base) valtbl)))
        (xa-air-opt-kb-mk nil 0 2251799813685247 0 1125899906842624)) (t nil))))
 
 ;; Abstract value of a `val` constant's word: a fixnum n is n << 3 and nil is 7.

@@ -540,7 +540,7 @@
 (def- xa-air-pwf-has-pvec-p (ps)
   (cond
     ((null ps) nil)
-    ((let ((p (car ps))) (and (pairp (cdr (cdr p))) (xa-air-opt-licm-pvec-kind-p (nth 2 p)))) t)
+    ((xa-air-opt-licm-pvec-kind-p (xa-air-pval-facts (car ps))) t)
     (t (xa-air-pwf-has-pvec-p (cdr ps)))))
 
 ;; True when the second/third walks may carry proofs into cycle header `blk` (block `b`): up to 6 total params, or
@@ -2593,7 +2593,8 @@
     (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (v (get rel-m (cat nm ":" (str j))))
            (fix-p (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix"))
            (sp (if (and fix-p (pairp v) (fx>= (car v) 0) (fx< (car v) (xa-list-len all-ps))) (nth (car v) all-ps) nil))
-           (ok (and (not (null sp)) (let ((sfs (xa-air-v-param-facts sp))) (or (xa-air-opt-licm-str-kind-p sfs) (xa-air-opt-licm-pvec-kind-p sfs)))))
+           (ok (and (not (null sp)) (let ((sfs (xa-air-pval-facts sp)))
+                 (or (xa-air-opt-licm-str-kind-p sfs) (xa-air-opt-licm-pvec-kind-p sfs)))))
            (st1 (cond (ok (put st (cat "lbv:" pn) (cons (xa-air-v-param-name sp) (cdr v))))
                       ((and top-p fix-p (null v)) (put st (cat "lbv:" pn) 'top))
                       (t st))))

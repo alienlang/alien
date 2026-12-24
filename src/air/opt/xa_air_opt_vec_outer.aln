@@ -1130,7 +1130,7 @@
                (fx/ (fx- disp 11) eb) -1)))
     (if (and (fx>= c0 0) (fx<= c0 1073741824) (pairp (nth 0 as)) (eq (car (nth 0 as)) 'imm-type)
              (equal (str (nth 1 (nth 0 as))) want-ety) (xa-air-opt-licm-var-p (nth 1 as))
-             (xa-air-opt-loop-kind-p (xa-air-opt-licm-facts-of (nth 1 (nth 1 as)) (vec-ref fx 2)) kind)
+             (xa-air-opt-loop-kind-p (xa-air-val-facts (nth 1 (nth 1 as)) (vec-ref fx 2)) kind)
              (xa-air-opt-loop-inv-p (nth 1 as) lp fx))
       (let ((p (xa-lv3-peel-idx (nth 2 as) iv untag-p lp fx nil c0 4)))
         (if (null p) nil (list want-ety (nth 1 as) (car p) (cdr p))))

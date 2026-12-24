@@ -433,7 +433,7 @@
 (def- xa-air-r5ua-i32vec-params (ps m)
   (if (null ps) m
     (let* ((p (car ps)) (pnm (xa-air-v-param-name p))
-           (ok (and (fx>= (xa-list-len p) 3) (car (xa-air-r4-pvec-facts (nth 2 p) nil -1)))))
+           (ok (car (xa-air-r4-pvec-facts (xa-air-pval-facts p) nil -1))))
       (xa-air-r5ua-i32vec-params (cdr ps) (if ok (put m pnm t) m)))))
 (def- xa-air-r5ua-cpl-iv ((iv vec) (i i64) (n i64) iv-set lset sub-m uge-m)
   (if (fx>= i n) lset
@@ -1933,7 +1933,7 @@
                (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 as))) "i64")
                (eq (xa-air-v-op-tag (nth 1 as)) 'var)
                (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 2 as)) 3))
-        (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (fs (xa-air-v-val-facts v vt))
+        (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (fs (xa-air-val-facts v vt))
                (lk (if (xa-air-dp-packed-vec-kind-p fs) (xa-air-r6vl-len-k fs) nil))
                (prev (if (xa-air-r6vl-fixed-vec-p fs) (get len-m v) nil)))
           (cond
@@ -2007,7 +2007,7 @@
                       (if (and (or (eq o 'l.load) (and (stringp o) (equal o "l.load"))) (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
                                (not (null (xa-air-sroa-dst1 ins))) (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type)
                                (equal (str (xa-air-v-op-arg1 (nth 0 as))) "i64") (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 2 as)) 3))
-                        (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (fs (xa-air-v-val-facts v vt)))
+                        (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (fs (xa-air-val-facts v vt)))
                           (cond ((and (xa-air-dp-packed-vec-kind-p fs) (not (null (xa-air-r6vl-len-k fs)))) t)
                                 ((and (xa-air-r6vl-fixed-vec-p fs) (has seen v)) t)
                                 ((xa-air-r6vl-fixed-vec-p fs) (xa-air-r6vl-has-cand-u blks b nb iv (fx+ i 1) ni vt (put seen v t)))
@@ -2364,9 +2364,10 @@
 (def xa-air-r3lp-hdr-prescan ((blks vec) (nb i64) lp-m allow-fbip-p) (xa-air-r3lp-prescan-u blks 0 nb (vec) 0 0 0 lp-m allow-fbip-p 1 (map) (map)))
 ;; Build `(cons 'pvk ((base . lk) ...))` restricted to `st-bases` (or all packed-vec vars when `st-bases` is nil).
 (def xa-air-r3lp-pvk-of-st (vt l1 st-bases)
-  (cons 'pvk (if (not (null st-bases))
-    (map-fold (lambda (acc base _t) (let* ((fs (xa-air-v-val-facts base vt)) (lk (if (xa-air-dp-packed-vec-kind-p fs) (xa-air-r6-r3lp-len-k-ex base fs l1) nil))) (if (null lk) acc (cons (cons base lk) acc)))) nil st-bases)
-    (map-fold (lambda (acc base ent) (let* ((fs (nth 2 ent)) (lk (if (xa-air-dp-packed-vec-kind-p fs) (xa-air-r6-r3lp-len-k-ex base fs l1) nil))) (if (null lk) acc (cons (cons base lk) acc)))) nil vt))))
+  (cons 'pvk (if (null st-bases)
+    (map-fold (lambda (a b e) (xa-air-r3lp-pvk-add a b (xa-air-pval-facts e) l1)) nil vt)
+    (map-fold (lambda (a b _t)
+      (xa-air-r3lp-pvk-add a b (xa-air-val-facts b vt) l1)) nil st-bases))))
 ;; Entry wrapper for `xa-air-r3lp-pvk-of-st` without a store-target filter.
 (def xa-air-r3lp-pvk-of (vt l1) (xa-air-r3lp-pvk-of-st vt l1 nil))
 (def xa-air-r3lp-nn-const-ult (a0 (kv i64) def-m vt nn-m l1)
@@ -2591,7 +2592,7 @@
 (def- xa-air-r6-r3lp-mark-const-p (ks pn (kmax i64) vt nn-m l1)
   (if (null ks) nn-m
     (let* ((e (car ks)) (base (if (pairp e) (car e) e))
-           (lk (if (pairp e) (cdr e) (let ((fs (xa-air-v-val-facts base vt))) (if (xa-air-dp-packed-vec-kind-p fs) (xa-air-r6-r3lp-len-k-ex base fs l1) nil)))))
+           (lk (if (pairp e) (cdr e) (xa-air-r3lp-pvk-lk base (xa-air-val-facts base vt) l1))))
       (xa-air-r6-r3lp-mark-const-p (cdr ks) pn kmax vt
         (if (and (not (null lk)) (fx<= kmax lk)) (put nn-m (xa-air-r3lp-pair-key base (cat "v:" pn)) t) nn-m) l1))))
 (def- xa-air-r6-r3lp-add-const-param (pn (pi i64) preds (blks vec) knm idom pc def-m vt nn-m l1)
@@ -2637,7 +2638,7 @@
 (def- xa-air-r6-r3lp-add-const-ult (ks a0 k1 ak bc bsfx (kv i64) (ml i64) def-m vt nn-m l1)
   (if (null ks) nn-m
     (let* ((e (car ks)) (base (if (pairp e) (car e) e))
-           (lk (if (pairp e) (cdr e) (let ((fs (xa-air-v-val-facts base vt))) (if (xa-air-dp-packed-vec-kind-p fs) (xa-air-r6-r3lp-len-k-ex base fs l1) nil)))))
+           (lk (if (pairp e) (cdr e) (xa-air-r3lp-pvk-lk base (xa-air-val-facts base vt) l1))))
       (if (or (null lk) (fx> kv lk))
         (xa-air-r6-r3lp-add-const-ult (cdr ks) a0 k1 ak bc bsfx kv ml def-m vt nn-m l1)
         (let* ((n1 (if (null k1) nn-m (put nn-m (xa-air-r3lp-pair-key base k1) t)))

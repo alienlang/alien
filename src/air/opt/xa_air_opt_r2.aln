@@ -633,7 +633,8 @@
               (eq (xa-air-v-op-tag (nth 1 as)) 'var) (equal (xa-air-v-op-arg1 (nth 1 as)) (nth 0 pend-st))
               (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 2 as)) (fx+ (nth 1 pend-st) 8))
               (eq (xa-air-v-op-tag (nth 3 as)) 'var)
-              (let ((blim (xa-air-r2v-f64-lim-scan (xa-air-v-val-facts (nth 0 pend-st) vt) -1 nil)))
+              (let ((blim (xa-air-r2v-f64-lim-scan
+                            (xa-air-val-facts (nth 0 pend-st) vt) -1 nil)))
                 (and (fx> blim 0) (fx>= (nth 1 pend-st) 11) (fx<= (fx+ (nth 1 pend-st) 16) blim)))
               (not (null (get pair-m (cat (nth 2 pend-st) (cat "|" (xa-air-v-op-arg1 (nth 3 as))))))))
          (let* ((vv (get pair-m (cat (nth 2 pend-st) (cat "|" (xa-air-v-op-arg1 (nth 3 as))))))
@@ -1255,7 +1256,8 @@
                 (is-plen (and (or (eq o0 'l.load) (and (stringp o0) (equal o0 "l.load"))) (fx= (xa-list-len args) 3)
                               (eq (xa-air-v-op-tag (nth 0 args)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 args))) "i64")
                               (eq (xa-air-v-op-tag (nth 1 args)) 'var) (equal (nth 2 args) '(imm-i 3))
-                              (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts (xa-air-v-op-arg1 (nth 1 args)) valtbl)))))
+                              (xa-air-opt-licm-pvec-kind-p
+                                (xa-air-val-facts (xa-air-v-op-arg1 (nth 1 args)) valtbl)))))
            (xa-air-r2t-prescan-u blocks b nb iv (fx+ i 1) ni valtbl dm1 (if is-plen (put plen-m d0 t) plen-m))))))
     ((fx>= b nb) (cons def-m plen-m))
     (t (let ((nis (vec-ref (vec-ref blocks b) 4))) (xa-air-r2t-prescan-u blocks (fx+ b 1) nb nis 0 (vec-len nis) valtbl def-m plen-m)))))

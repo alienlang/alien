@@ -1348,7 +1348,7 @@
       (cond
         ((not (equal (xa-air-v-param-name p) nm)) (xa-air-r17sp-param-len (cdr ps) nm))
         ((fx< (xa-list-len p) 3) -1)
-        (t (xa-air-r17sp-facts-i32len (nth 2 p) nil -1))))))
+        (t (xa-air-r17sp-facts-i32len (xa-air-pval-facts p) nil -1))))))
 (def- xa-air-r17sp-facts-i32len (fs kind-ok (ln i64)) -> i64
   (if (null fs) (if kind-ok ln -1)
     (let ((f (car fs)))
@@ -1370,7 +1370,7 @@
               ((fx> bpl 0) bpl) ((fx= db hbid) -1)
               (t (let ((ins (get def-m base)))
                    (if (null ins) -1
-                     (let ((fl (xa-air-r17sp-facts-i32len (xa-air-inst-facts ins) nil -1)))
+                     (let ((fl (xa-air-r17sp-facts-i32len (xa-air-pval-facts ve) nil -1)))
                        (if (fx> fl 0) fl
                          (let* ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
                            (if (and (equal op "call.rt") (fx>= (xa-list-len as) 2)

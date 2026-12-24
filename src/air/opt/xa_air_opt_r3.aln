@@ -884,12 +884,13 @@
           (if (and (equal iop "l.load") (fx= (xa-list-len as) 3)
                    (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 as))) "i64")
                    (eq (xa-air-v-op-tag (nth 1 as)) 'var)
-                   (xa-air-dp-vec-kind-p (xa-air-v-val-facts (xa-air-v-op-arg1 (nth 1 as)) vt))
+                   (xa-air-dp-vec-kind-p
+                     (xa-air-val-facts (xa-air-v-op-arg1 (nth 1 as)) vt))
                    (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 2 as)) 3))
             (xa-air-v-op-arg1 (nth 1 as)) nil))))))
 ;; True when `base` has `(len-is L)` (`L > 0`) and constant `k` satisfies `0 <= k < L`.
 (def- xa-air-r3lp-const-in-base-p (base (k i64) vt)
-  (let ((lf (xa-air-r3lp-len-fact (xa-air-v-val-facts base vt))))
+  (let ((lf (xa-air-r3lp-len-fact (xa-air-val-facts base vt))))
     (and (pairp lf) (pairp (cdr lf)) (xa-air-s3-fixnum-p (cadr lf)) (fx>= k 0) (fx< k (cadr lf)))))
 ;; True when `(base, idx-op)` is proven strictly in-bounds of `base`'s own element payload `[0, len(base))`!
 (def xa-air-r3lp-idx-safe-p (base idx-op vt nn-m)
@@ -901,7 +902,7 @@
       ((eq tg 'var)
        (let* ((v (xa-air-v-op-arg1 idx-op))
               (rg (xa-air-opt-bw-range-fact (xa-air-v-val-facts v vt)))
-              (lf (xa-air-r3lp-len-fact (xa-air-v-val-facts base vt))))
+              (lf (xa-air-r3lp-len-fact (xa-air-val-facts base vt))))
          (or (has nn-m (xa-air-r3lp-pair-key base (cat "v:" v)))
              (and (not (null rg)) (pairp lf) (pairp (cdr lf))
                   (xa-air-s3-fixnum-p (car rg)) (xa-air-s3-fixnum-p (cdr rg)) (xa-air-s3-fixnum-p (cadr lf))
@@ -919,6 +920,12 @@
     ((and (equal ty-s "i8") (xa-air-r3lp-kind-is-p fs "u8-vec")) 1)
     ((and (equal ty-s "val") (xa-air-r3lp-kind-is-p fs "vec")) 8)
     (t -1)))
+;; Return proven packed-vector length `lk` from `val`-gated facts `fs`, else nil.
+(def xa-air-r3lp-pvk-lk (base fs l1)
+  (if (xa-air-dp-packed-vec-kind-p fs) (xa-air-r6-r3lp-len-k-ex base fs l1) nil))
+;; Prepend `(base . lk)` to `acc` when `fs` proves a packed vector with known length `lk`.
+(def xa-air-r3lp-pvk-add (acc base fs l1)
+  (let ((lk (xa-air-r3lp-pvk-lk base fs l1))) (if (null lk) acc (cons (cons base lk) acc))))
 ;; Optional inductive `l1` map (`var -> (len-is L)`) proven solely via entry facts + header-safe `lp-m` ret0 calls + phis.
 ;; By strong induction on execution step `t`, verifying every store in `fn` lies strictly in `[11, 11+L*esz)` under `l1`
 ;; proves zero headers are ever mutated, establishing `len(v) == L` for all `v in l1` at every step `t`!
@@ -930,7 +937,7 @@
     ((and (equal op "l.store") (fx>= (xa-list-len as) 3)
           (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
           (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 2 as))))
-     (let* ((base (xa-air-v-op-arg1 (nth 1 as))) (fs (xa-air-v-val-facts base vt))
+     (let* ((base (xa-air-v-op-arg1 (nth 1 as))) (fs (xa-air-val-facts base vt))
             (esz (xa-air-r3lp-elem-sz fs (str (xa-air-v-op-arg1 (nth 0 as)))))
             (d (xa-air-v-op-arg1 (nth 2 as))))
        (and (fx> esz 0) (fx>= d 11) (fx= (fx- d 11) (fx* (/ (fx- d 11) esz) esz))
@@ -943,7 +950,7 @@
           (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
           (eq (xa-air-v-op-tag (nth 3 as)) 'imm-i) (eq (xa-air-v-op-tag (nth 4 as)) 'imm-i)
           (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 4 as))))
-     (let* ((base (xa-air-v-op-arg1 (nth 1 as))) (fs (xa-air-v-val-facts base vt))
+     (let* ((base (xa-air-v-op-arg1 (nth 1 as))) (fs (xa-air-val-facts base vt))
             (esz (xa-air-r3lp-elem-sz fs (str (xa-air-v-op-arg1 (nth 0 as)))))
             (disp (xa-air-v-op-arg1 (nth 4 as))))
        (and (fx> esz 0) (equal (xa-air-v-op-arg1 (nth 3 as)) esz)
@@ -1072,7 +1079,7 @@
         (t (xa-air-r3lp-len-fact (cdr fs)))))
 (def- xa-air-r3lp-add-facts (vs fs)
   (if (null vs) fs
-    (let* ((v (car vs)) (vfs (xa-air-v-param-facts v))
+    (let* ((v (car vs)) (vfs (xa-air-pval-facts v))
            (lf (if (xa-air-dp-vec-kind-p vfs) (xa-air-r3lp-len-fact vfs) nil)))
       (xa-air-r3lp-add-facts (cdr vs) (if (null lf) fs (put fs (xa-air-v-param-name v) lf))))))
 (def xa-air-r3lp-init-blks ((blks vec) (b i64) (nb i64) acc)
@@ -1081,10 +1088,13 @@
       (xa-air-r3lp-init-blks blks (fx+ b 1) nb (xa-air-r3lp-init-is (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) a1)))))
 (def- xa-air-r3lp-init-is ((iv vec) (i i64) (n i64) acc)
   (if (fx>= i n) acc
-    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (ifs (xa-air-inst-facts ins))
+    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins))
+           (one (and (pairp ds) (null (cdr ds))
+                     (xa-air-v-type-is-p (xa-air-v-param-type (car ds)) "val")))
+           (ifs (if one (xa-air-inst-facts ins) nil))
            (lf (if (xa-air-dp-vec-kind-p ifs) (xa-air-r3lp-len-fact ifs) nil)))
       (xa-air-r3lp-init-is iv (fx+ i 1) n
-        (if (and (pairp ds) (null (cdr ds)) (not (null lf))) (put acc (xa-air-v-param-name (car ds)) lf) acc)))))
+        (if (not (null lf)) (put acc (xa-air-v-param-name (car ds)) lf) acc)))))
 (def- xa-air-r3lp-edge-len (vs lmap pn cur)
   (cond ((null vs) cur)
         ((equal (car vs) pn) (xa-air-r3lp-edge-len (cdr vs) lmap pn cur))
@@ -1205,7 +1215,7 @@
   (if (or (null as) (not (eq (xa-air-v-op-tag (car as)) 'var))) (put cs-m cnm 'bad)
     (let ((anm (xa-air-v-op-arg1 (car as))))
       (if (and (equal cnm self-nm) (equal anm p0nm)) cs-m
-        (let ((lf (xa-air-r3lp-len-fact (xa-air-v-val-facts anm vt))) (cur (get cs-m cnm)))
+        (let ((lf (xa-air-r3lp-len-fact (xa-air-val-facts anm vt))) (cur (get cs-m cnm)))
           (cond
             ((null lf) (put cs-m cnm 'bad))
             ((eq cur 'bad) cs-m)
@@ -1269,13 +1279,13 @@
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (at (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn))
            (nb (vec-len blks)) (lf (get cs-m nm))
            (ps0 (if (fx>= nb 1) (xa-air-blk-params (vec-ref blks 0)) nil))
+           (p0fs (if (pairp ps0) (xa-air-pval-facts (car ps0)) nil))
            (ok (and (not (null lf)) (not (eq lf 'bad)) (not (has bad-m nm))
                     (or (has ptw-m nm) (xa-air-v-has-attr-p at "mod-local") (xa-air-v-has-attr-p at "closed-world"))
                     (xa-air-opt-loop-enabled-p fn) (pairp ps0)
                     (not (xa-air-v-has-attr-p at "entry")) (not (xa-air-v-has-attr-p at "ffi-export"))
                     (not (xa-air-v-has-attr-p at "wproof-body"))
-                    (xa-air-dp-vec-kind-p (xa-air-v-param-facts (car ps0)))
-                    (null (xa-air-r3lp-len-fact (xa-air-v-param-facts (car ps0))))
+                    (xa-air-dp-vec-kind-p p0fs) (null (xa-air-r3lp-len-fact p0fs))
                     (xa-air-r3lp-b0-in-ok-p fn blks nb (xa-air-fn-blkidx fn) (str (xa-air-blk-name (vec-ref blks 0)))
                       (xa-air-v-param-name (car ps0)) lp-m))))
       (if (not ok)

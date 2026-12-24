@@ -2724,7 +2724,7 @@
 
 ;; Canonical `"<param>:6"` or `"<param>:3"` length key from entry parameter facts.
 (def xa-air-dsb-param-len-key (p)
-  (let ((pn (xa-air-v-param-name p)) (fs (xa-air-v-param-facts p)))
+  (let ((pn (xa-air-v-param-name p)) (fs (xa-air-pval-facts p)))
     (cond
       ((xa-air-opt-licm-str-kind-p fs) (cat pn ":6"))
       ((xa-air-opt-licm-pvec-kind-p fs) (cat pn ":3"))

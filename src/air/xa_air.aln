@@ -1137,6 +1137,12 @@
       (t nil))))
 ;; Tests whether a non-nil AIR type equals a given scalar type name.
 (def xa-air-v-type-is-p (ty name) (and (not (null ty)) (equal (str ty) name)))
+;; Return facts of a `(name/id ty facts ...)` entry only when its AIR type is `val`, else nil.
+(def xa-air-pval-facts (p)
+  (if (xa-air-v-type-is-p (xa-air-v-param-type p) "val") (xa-air-v-param-facts p) nil))
+;; Return refinement facts of `vname` from `valtbl` only when its AIR type is `val`, else nil.
+(def xa-air-val-facts (vname valtbl)
+  (xa-air-pval-facts (xa-air-v-val-entry vname valtbl)))
 ;; Checks whether a static data kind represents a tagged heap `val` constant.
 (def xa-air-v-data-kind-val-p (kind)
   (or (equal kind "string") (equal kind "bytes") (equal kind "symbol") (equal kind "bigint") (equal kind "u8-vec")

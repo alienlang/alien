@@ -649,7 +649,7 @@
 
 ;; True when `v` carries a statically proven packed-vector kind fact (`f32-vec`, `f64-vec`, `i64-vec`, `i32-vec`, `u8-vec`).
 (def- xa-air-sbce-oh-pvec-ok-p (v valtbl) -> bool
-  (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of v valtbl)))
+  (xa-air-opt-licm-pvec-kind-p (xa-air-val-facts v valtbl)))
 
 ;; Element byte width of packed-vector `v` in `valtbl`, or 0 if not a `val` with proven packed-vector kind.
 (def- xa-air-sbce-oh-pvec-elem-sz (v valtbl) -> i64

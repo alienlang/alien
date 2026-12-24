@@ -45,7 +45,7 @@
   (cond
     ((null ps) (cons nil -1))
     ((equal (xa-air-v-param-name (car ps)) vnm)
-     (if (fx< (xa-list-len (car ps)) 3) (cons nil -1) (xa-air-r4-pvec-facts (nth 2 (car ps)) nil -1)))
+     (xa-air-r4-pvec-facts (xa-air-pval-facts (car ps)) nil -1))
     (t (xa-air-r4-param-i32vec-info (cdr ps) vnm))))
 
 (def xa-air-r4-pvec-facts (fs is-iv (lv i64))

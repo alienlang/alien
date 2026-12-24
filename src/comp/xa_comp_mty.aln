@@ -2722,7 +2722,8 @@
   (or (xa-air-opt-licm-vec-len-args-p as vt)
       (and (fx= al 3) (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 as))) "i64")
            (equal (nth 2 as) '(imm-i 6)) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
-           (xa-air-opt-licm-str-kind-p (xa-air-opt-licm-facts-of (xa-air-ipa-ub-ref (xa-air-v-op-arg1 (nth 1 as)) rm1 8) vt)))))
+           (xa-air-opt-licm-str-kind-p
+             (xa-air-val-facts (xa-air-ipa-ub-ref (xa-air-v-op-arg1 (nth 1 as)) rm1 8) vt)))))
 
 ;; True when every predecessor id in `eps` lies inside versioning region `rg-set`.
 (def xa-air-opt-loop-preds-in-set-p (eps rg-set) -> bool

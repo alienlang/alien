@@ -2120,7 +2120,8 @@
                      (and has-pm (equal off 3)
                           (or (has ptr-m (cat "s104:" v)) (has ptr-m (cat "s104:" rv))
                               (has ptr-m (cat "pv:" v)) (has ptr-m (cat "pv:" rv))
-                              (and (not (equal rv v)) (xa-air-dp-packed-vec-kind-p (xa-air-v-val-facts rv valtbl))))))
+                              (and (not (equal rv v)) (xa-air-dp-packed-vec-kind-p
+                                                        (xa-air-val-facts rv valtbl))))))
                (let ((p1 (put (put ptr-m (cat "lv:" d0) rv) (cat "lb:" d0) (cons rv 0))))
                  (if rel-p (put (put p1 (cat "ge0:" d0) t) (cat "lo61:" d0) t) p1))
                ptr-m))
@@ -2596,7 +2597,8 @@
 ;; Build `var -> entry-root` across fixed-length packed-vector entry params of `blks[0]` using shared `prep`.
 (def- xa-air-r8-build-rm (ps (idx i64) (blks vec) (nb i64) self lpres in-m prep rm)
   (if (null ps) rm
-    (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (ok (xa-air-r8-fixed-pvec-p (xa-air-v-param-facts p)))
+    (let* ((p (car ps)) (pn (xa-air-v-param-name p))
+           (ok (xa-air-r8-fixed-pvec-p (xa-air-pval-facts p)))
            (pr (if (and ok (null prep)) (xa-air-r8-gfp-prep blks nb self lpres in-m) prep)) (rm0 (if ok (put rm pn pn) rm))
            (rm1 (if (or (not ok) (null pr) (and (null (nth 0 pr)) (null (nth 1 pr)))) rm0
                   (let ((cm (xa-air-r8-gfp-loop (nth 0 pr) (nth 1 pr) (nth 3 pr) (put (nth 2 pr) pn t) idx 32)))
@@ -2652,7 +2654,7 @@
 (def- xa-air-r8-any-fixed-pvec-p (ps) -> bool
   (cond
     ((null ps) nil)
-    ((xa-air-r8-fixed-pvec-p (xa-air-v-param-facts (car ps))) t)
+    ((xa-air-r8-fixed-pvec-p (xa-air-pval-facts (car ps))) t)
     (t (xa-air-r8-any-fixed-pvec-p (cdr ps)))))
 ;; Hoist repeated fixed-length packed-vector length loads (`>= 2` sharing entry root `R`) into block 0 and CSE derived loads.
 (def xa-air-r8-len-root-cse-fn (fn lpres)
@@ -2828,7 +2830,8 @@
                          (let ((ve (get vt bufnm)))
                            (and (pairp ve) (numberp (nth 3 ve)) (not (fx= (nth 3 ve) hbid))
                                 (xa-air-r2bs-dom-o1-p (nth 3 ve) hbid tt)))
-                         (equal (xa-air-h2l-extract-fact-kind (xa-air-v-val-facts bufnm vt)) "u8-vec"))
+                         (equal (xa-air-h2l-extract-fact-kind
+                                  (xa-air-val-facts bufnm vt)) "u8-vec"))
                   (list bufnm eff-disp (xa-air-v-op-arg1 (nth 1 a3)) is-ne mbid sbid)
                   nil)))))))))
 

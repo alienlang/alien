@@ -113,7 +113,7 @@
 ;; dominator of block `b` proves a packed or plain vector by a subtag test (xa-air-opt-bw-kind-dom-p). A `(kind vec)`
 ;; fact alone does not do: it also holds for a raw struct (subtags 120 and 152), whose word at +3 is no length.
 (def- xa-air-opt-bw-vec-p (vn (b i64) cx)
-  (or (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of vn (vec-ref cx 2)))
+  (or (xa-air-opt-licm-pvec-kind-p (xa-air-val-facts vn (vec-ref cx 2)))
       (xa-air-opt-bw-kind-dom-p (xa-air-opt-bw-unref vn cx 0) 0 b cx 64)))
 ;; Root of SSA name `vn` through `h.refine` copies.
 (def- xa-air-opt-bw-unref (vn cx (d i64))
@@ -236,7 +236,7 @@
       (if (or (null r) (equal x r)) (xa-air-opt-bw-lroot-all (cdr ns) cx d stk x) nil))))
 ;; True when the facts of SSA value `vn` prove an immutable string, whose byte length at +6 never changes.
 (def- xa-air-opt-bw-str-p (vn cx)
-  (xa-air-opt-licm-str-kind-p (xa-air-opt-licm-facts-of vn (vec-ref cx 2))))
+  (xa-air-opt-licm-str-kind-p (xa-air-val-facts vn (vec-ref cx 2))))
 ;; Length root (xa-air-opt-bw-lroot) of S when operand `n` is `(l.load (type i64) S (i 6))` and that root is a string
 ;; proven by its facts (xa-air-opt-bw-str-p), so `n` is its byte length; else nil.
 (def- xa-air-opt-bw-str-count (n cx)
@@ -2905,7 +2905,7 @@
 ;; Collect entry parameters whose facts prove an immutable length word (`+3` packed-vec, `+6` string).
 (def- xa-air-ho-ep-map (ps m)
   (if (null ps) m
-    (let* ((p (car ps)) (fs (xa-air-v-param-facts p))
+    (let* ((p (car ps)) (fs (xa-air-pval-facts p))
            (off (cond ((xa-air-opt-licm-pvec-kind-p fs) 3) ((xa-air-opt-licm-str-kind-p fs) 6) (t 0))))
       (xa-air-ho-ep-map (cdr ps) (if (fx> off 0) (put m (xa-air-v-param-name p) off) m)))))
 ;; Return base param name when `ins` is a matching immutable `(l.load i64 v (i ep-m[v]))`, else nil.

@@ -60,14 +60,16 @@
   (or (and (equal op "l.tc.load") (pairp args) (pairp (cdr args))
            (eq (car (nth 1 args)) 'imm-sym) (equal (str (nth 1 (nth 1 args))) "sandbox"))
       (and (equal op "l.cpu.has") (xa-be-x64-cpu-has-flag-p args))))
-;; True when `l.load` reads an immutable length word: offset 3 (+8 untagged) of a `val` with proven packed-vector
-;; kind, or offset 6 (+8 under the string tag) of a `val` with proven string kind.
+;; True when `l.load` reads an immutable `val` pvec (+3) or string (+6) length word.
 (def xa-air-opt-licm-vec-len-args-p (args valtbl)
   (and (pairp args) (pairp (cdr args)) (pairp (cddr args))
        (let ((a0 (car args)) (a1 (cadr args)) (a2 (car (cddr args))))
-         (and (pairp a2) (eq (car a2) 'imm-i) (or (equal (cadr a2) 3) (equal (cadr a2) 6)) (pairp a1) (eq (car a1) 'var)
-              (pairp a0) (eq (car a0) 'imm-type) (equal (let ((t0 (cadr a0))) (if (stringp t0) t0 (str t0))) "i64")
-              (let ((fs (xa-air-opt-licm-facts-of (cadr a1) valtbl))) (if (equal (cadr a2) 3) (xa-air-opt-licm-pvec-kind-p fs) (xa-air-opt-licm-str-kind-p fs)))))))
+         (and (pairp a2) (eq (car a2) 'imm-i) (or (equal (cadr a2) 3) (equal (cadr a2) 6))
+              (pairp a1) (eq (car a1) 'var) (pairp a0) (eq (car a0) 'imm-type)
+              (equal (let ((t0 (cadr a0))) (if (stringp t0) t0 (str t0))) "i64")
+              (let ((fs (xa-air-val-facts (cadr a1) valtbl)))
+                (if (equal (cadr a2) 3)
+                  (xa-air-opt-licm-pvec-kind-p fs) (xa-air-opt-licm-str-kind-p fs)))))))
 ;; True when an AIR fact list proves a string (`(kind string)` or `(tag 2)`, whose +8 length word is immutable).
 (def xa-air-opt-licm-str-kind-p (facts)
   (cond ((null facts) nil)
@@ -2373,7 +2375,7 @@
   (let* ((ins (get (vec-ref cx 8) vn)) (rv (if (null ins) nil (xa-air-r8-load3-var ins nil))))
     (cond
       ((and (not (null rv)) (xa-air-r8us-inv-op-p (xa-air-vop rv) dset h cx)
-            (xa-air-r8-fixed-pvec-p (xa-air-v-val-facts rv (vec-ref cx 1))))
+            (xa-air-r8-fixed-pvec-p (xa-air-val-facts rv (vec-ref cx 1))))
        (cons 'pvec-len rv))
       ((xa-air-r8us-inv-op-p (xa-air-vop vn) dset h cx) (cons 'inv-var vn))
       (t nil))))

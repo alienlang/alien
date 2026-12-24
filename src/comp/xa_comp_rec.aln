@@ -1189,7 +1189,7 @@
     ((string-eq-at k 0 "l.load.imm:") t)
     ((string-eq-at k 0 "l.load:var:-5:i64:") t)
     ((and (not (null valtbl)) (string-eq-at k 0 "l.load:var:3:i64:") (fx> (len k) 17))
-     (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts (sub k 17 (len k)) valtbl)))
+     (xa-air-opt-licm-pvec-kind-p (xa-air-val-facts (sub k 17 (len k)) valtbl)))
     (t nil)))
 
 ;; True when GVN key `k` survives a plain store (`val-el-p` true for val-element stores at offset >= 11).

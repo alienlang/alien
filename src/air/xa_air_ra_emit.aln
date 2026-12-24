@@ -2301,7 +2301,7 @@
 ;; True when `op` is a var carrying `(kind <kind>)` in `fx`'s `valtbl` (proves safe memory/type access before loop entry).
 (def- xa-air-lv-tr-kind-ok-p (op kind fx)
   (and (xa-air-opt-licm-var-p op)
-       (xa-air-opt-loop-kind-p (xa-air-opt-licm-facts-of (nth 1 op) (vec-ref fx 2)) kind)))
+       (xa-air-opt-loop-kind-p (xa-air-val-facts (nth 1 op) (vec-ref fx 2)) kind)))
 
 ;; True when `op` is a constant, raw `i64` var, or a `val` var already carrying `fix` in `fx`'s `valtbl`.
 (def- xa-air-lv-tr-fix-ok-p (op fx)

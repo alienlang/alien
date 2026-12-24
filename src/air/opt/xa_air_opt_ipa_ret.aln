@@ -2142,7 +2142,7 @@
                                 (equal (xa-air-opt-loop-imm (nth 2 a1)) 6)))))
              (b-load (if ok-u (get blkidx (nth 1 tr)) nil)))
         (if (or (null s-nm) (null se) (not mid-ok) (null b-load) (fx= b-load j) (fx= b-load b-chk)
-                (not (xa-air-opt-licm-str-kind-p (nth 2 se)))
+                (not (xa-air-opt-licm-str-kind-p (xa-air-pval-facts se)))
                 (not (and (numberp (nth 3 se)) (xa-air-v-dom-p (nth 3 se) j idom))))
           nil
           (let ((lm (xa-air-opt-sb-match-load b-load s-nm idx-v (nth 2 tr) blocks blkidx)))
@@ -2529,8 +2529,11 @@
                    (pvlen-p (and (fx>= rl 8) (or (fx= rb5 105) (fx= rb5 117) (fx= rb5 102) (fx= rb5 108))
                                  (or (equal rtn "rt_b_i32_vec_len") (equal rtn "rt_b_i64_vec_len") (equal rtn "rt_b_u8_vec_len")
                                      (equal rtn "rt_b_f64_vec_len") (equal rtn "rt_b_f32_vec_len")
-                                     (and (fx= rl 8) (equal rtn "rt_b_len") (pairp (cdr args)) (pairp (cadr args)) (eq (car (cadr args)) 'var)
-                                          (let ((fs (xa-air-v-val-facts (cadr (cadr args)) valtbl)))
+                                     (and (fx= rl 8) (equal rtn "rt_b_len")
+                                          (pairp (cdr args)) (pairp (cadr args))
+                                          (eq (car (cadr args)) 'var)
+                                          (let ((fs (xa-air-val-facts
+                                                      (cadr (cadr args)) valtbl)))
                                             (or (xa-air-opt-licm-str-kind-p fs) (xa-air-opt-licm-pvec-kind-p fs)))))))
                    (vrm1 (cond ((fx< rl 8) vrm) (pvlen-p (put vrm d0 (cons 0 1152921504606846975)))
                                ((and (or (fx= rb5 105) (fx= rb5 117))

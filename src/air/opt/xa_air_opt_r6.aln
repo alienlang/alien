@@ -2767,7 +2767,7 @@
 (def- xa-air-r6ni-len-vec (lv def-m vt)
   (let* ((li (get def-m lv)) (as (if (and (not (null li)) (equal (str (xa-air-inst-op li)) "l.load")) (xa-air-inst-args li) nil)))
     (if (and (fx= (xa-list-len as) 3) (equal (nth 2 as) '(imm-i 3)) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
-             (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts (xa-air-v-op-arg1 (nth 1 as)) vt)))
+             (xa-air-opt-licm-pvec-kind-p (xa-air-val-facts (xa-air-v-op-arg1 (nth 1 as)) vt)))
       (xa-air-v-op-arg1 (nth 1 as)) nil)))
 ;; Find param name `idx_res` on `M` receiving `idx` from `b` and `idx2` from `C`, else nil.
 (def- xa-air-r6ni-find-res (ps t-as c-as idx idx2)

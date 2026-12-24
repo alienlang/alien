@@ -2923,7 +2923,10 @@
 ;; True iff any key in `ks` maps to count >= 2 in `cnt`.
 (def xa-air-r8hl-any-ge2 (ks cnt) -> bool (cond ((null ks) nil) ((fx>= (get cnt (car ks)) 2) t) (t (xa-air-r8hl-any-ge2 (cdr ks) cnt))))
 ;; True iff parameter list `ps` includes any `(kind u8-vec)` parameter.
-(def xa-air-r8ml-ps-u8v (ps) -> bool (and (pairp ps) (or (xa-air-opt-loop-kind-p (xa-air-v-param-facts (car ps)) "u8-vec") (xa-air-r8ml-ps-u8v (cdr ps)))))
+(def xa-air-r8ml-ps-u8v (ps) -> bool
+  (and (pairp ps)
+       (or (xa-air-opt-loop-kind-p (xa-air-pval-facts (car ps)) "u8-vec")
+           (xa-air-r8ml-ps-u8v (cdr ps)))))
 ;; Applies queued `(code bref st)` edge pushes into dense `!vec` `in-m` in place.
 (def xa-air-opt-l-dp-push-specs (from-b specs cfg (in-m !vec)) -> !vec
   (if (null specs) in-m
