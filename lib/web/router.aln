@@ -15,47 +15,26 @@
   (import web.types :as wt)
 
   ;; Typed path-segment capture constraint.
-  (data ParamKind
-    (ParamStr)
-    (ParamI64))
+  (data ParamKind (ParamStr) (ParamI64))
 
   ;; Declarative route specification registered before router compilation.
-  (struct RouteSpec
-    (method str)
-    (pattern str)
-    (id i64))
+  (struct RouteSpec (method str) (pattern str) (id i64))
 
   ;; Successful route match holding route ID and compact captured-parameter vector.
-  (struct RouteMatch
-    (id i64)
-    (params (vec (pair str str))))
+  (struct RouteMatch (id i64) (params (vec (pair str str))))
 
   ;; Outcome of matching (method, path) against a compiled Router.
-  (data RouteOutcome
-    (RouteHit (m RouteMatch))
-    (RouteNotFound)
-    (RouteMethodNotAllowed (allow str)))
+  (data RouteOutcome (RouteHit (m RouteMatch)) (RouteNotFound) (RouteMethodNotAllowed (allow str)))
 
   ;; Parsed path pattern segment.
-  (data PatSeg
-    (SegLit (lit str))
-    (SegParam (name str) (kind ParamKind))
-    (SegWild (name str)))
+  (data PatSeg (SegLit (lit str)) (SegParam (name str) (kind ParamKind)) (SegWild (name str)))
 
   ;; One immutable trie node: exact static children (map + flat list + 128-entry ASCII first-byte fast table
   ;; for O(1) unique-first-byte static lookup, plus build-time static-keys cleared on freeze),
   ;; optional single param child, and optional terminal wildcard.
-  (struct TrieNode
-    (handler-id (? i64))
-    (statics (map str TrieNode))
-    (static-list (list (pair str TrieNode)))
-    (static-b0 (? (vec (? (pair str TrieNode)))))
-    (static-keys (list str))
-    (param-name str)
-    (param-kind ParamKind)
-    (param-child (? TrieNode))
-    (wild-name str)
-    (wild-id (? i64)))
+  (struct TrieNode (handler-id (? i64)) (statics (map str TrieNode)) (static-list (list (pair str TrieNode)))
+    (static-b0 (? (vec (? (pair str TrieNode))))) (static-keys (list str)) (param-name str)
+    (param-kind ParamKind) (param-child (? TrieNode)) (wild-name str) (wild-id (? i64)))
 
   ;; Compiled fast-path descriptor for a root GET prefix with a unique ASCII first byte:
   ;;   shape 0: exact canonical static /<lit0> (pre-built immutable static-hit for zero per-request allocation)
@@ -64,30 +43,14 @@
   ;; flags packs (exact-free:1 | shape:2 | p0-i64:1 | p1-i64:1 | lit0-len:12 | lit1-len:12) into 1 i64 field.
   ;; Shape 1/2: lit0-w / lit1-w pack "/<lit>/" into a 3..7 B little-endian fixnum with lit0-mask / lit1-mask.
   ;; Shape 0: lit0-w / lit0-mask pack start/end u16 (2..3 B), u32 (4..7 B), or u56 (8..14 B) words for 0-call matching.
-  (struct FastRootRoute
-    (flags i64)
-    (rid i64)
-    (lit0 str)
-    (lit0-w i64)
-    (lit0-mask i64)
-    (p0-name str)
-    (lit1 str)
-    (lit1-w i64)
-    (lit1-mask i64)
-    (p1-name str)
-    (static-hit RouteOutcome))
+  (struct FastRootRoute (flags i64) (rid i64) (lit0 str) (lit0-w i64) (lit0-mask i64) (p0-name str)
+    (lit1 str) (lit1-w i64) (lit1-mask i64) (p1-name str) (static-hit RouteOutcome))
 
   ;; Compiled immutable router: O(1) exact static table + per-method radix trie + registered method list,
   ;; plus pre-resolved GET exact table, GET trie, O(1) 128-byte GET fast-kind dispatch string + fast-route table,
   ;; and shared empty params vec.
-  (struct Router
-    (exact (map str (map str i64)))
-    (tries (map str TrieNode))
-    (methods (list str))
-    (get-exact (? (map str i64)))
-    (get-trie (? TrieNode))
-    (get-fast-kind str)
-    (get-fast (vec FastRootRoute))
+  (struct Router (exact (map str (map str i64))) (tries (map str TrieNode)) (methods (list str))
+    (get-exact (? (map str i64))) (get-trie (? TrieNode)) (get-fast-kind str) (get-fast (vec FastRootRoute))
     (empty-params (vec (pair str str))))
 
   ;; Shared non-acyclic, ret-sroa-opaque route conflict error builder (1 copy, 0 __ipa_ret clones at -O2/-Os).

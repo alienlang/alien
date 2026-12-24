@@ -34,6 +34,7 @@
     drain-reload-gen drain-status drain-coord-stop drain-coord-stop-deadline drain-503-resp drain-handle-req)
 
   (import result :as res)
+  (import cidr :as cidr)
   (import common_util :as _cu)
   (import acr_net :as net)
   (import acr_http_parse :as hp)
@@ -61,87 +62,15 @@
   (def- u32-prefix-mask ((plen i64)) -> i64
     (cond ((fx<= plen 0) 0) ((fx>= plen 32) 4294967295) (t (fx- 4294967295 (fx- (fxshl 1 (fx- 32 plen)) 1)))))
 
-  ;; Parse a single strict IPv4 decimal octet 0..255 in s[lo..hi), rejecting leading zeros.
-  (def- parse-v4-octet ((s str) (lo i64) (hi i64)) -> (? i64)
-    (let ((n (fx- hi lo)))
-      (cond
-        ((or (fx<= n 0) (fx> n 3)) nil)
-        ((and (fx> n 1) (fx= (byte s lo) 48)) nil)
-        (t (parse-v4-octet-digits s lo hi 0)))))
-
-  ;; Accumulate decimal digits for a single IPv4 octet, rejecting non-digits and values > 255.
-  (def- parse-v4-octet-digits ((s str) (i i64) (hi i64) (acc i64)) -> (? i64)
-    (if (fx>= i hi)
-      (if (fx<= acc 255) acc nil)
-      (let ((b (byte s i)))
-        (if (or (fx< b 48) (fx> b 57)) nil (parse-v4-octet-digits s (fx+ i 1) hi (fx+ (fx* acc 10) (fx- b 48)))))))
-
-  ;; Parse dotted IPv4 address from s[pos..n) into a 32-bit unsigned integer (exact 4 octets).
-  (def- parse-ipv4-loop ((s str) (pos i64) (n i64) (idx i64) (acc i64)) -> (? i64)
-    (if (fx= idx 3)
-      (let ((oct (parse-v4-octet s pos n))) (if (null oct) nil (fxor (fxshl acc 8) oct)))
-      (let ((dot (bytes-find-byte-in s pos n 46)))
-        (if (fx< dot 0)
-          nil
-          (let ((oct (parse-v4-octet s pos dot)))
-            (if (null oct) nil (parse-ipv4-loop s (fx+ dot 1) n (fx+ idx 1) (fxor (fxshl acc 8) oct))))))))
-
-  ;; Strictly parse an IPv4 dotted-quad string, rejecting whitespace, controls, and octal octets.
+  ;; Strictly parse an IPv4 dotted-quad string via lib/cidr, rejecting whitespace, controls, and leading zeros.
   (def- parse-ipv4 ((s str)) -> (? i64)
-    (let ((n (len s))) (if (or (fx< n 7) (fx> n 15)) nil (parse-ipv4-loop s 0 n 0 0))))
+    (match (cidr/ipv4-parse s) ((res/Ok a) (cidr/ipaddr-w0 a)) ((res/Err _) nil)))
 
-  ;; Parse 1..4 ASCII hex digits in s[lo..hi) as a 16-bit IPv6 hextet.
-  (def- parse-v6-hextet ((s str) (lo i64) (hi i64) (acc i64)) -> (? i64)
-    (if (fx>= lo hi)
-      acc
-      (let ((v (_cu/hex-val (byte s lo))))
-        (if (fx< v 0) nil (parse-v6-hextet s (fx+ lo 1) hi (fxor (fxshl acc 4) v))))))
-
-  ;; Parse colon-separated IPv6 hextets (and optional terminal IPv4) in s[pos..end), appending newest-first.
-  (def- parse-v6-side ((s str) (pos i64) (end i64) (allow-v4 bool) (acc (list i64))) -> (? (list i64))
-    (if (fx= pos end)
-      (reverse acc)
-      (let* ((col (bytes-find-byte-in s pos end 58)) (seg-end (if (fx< col 0) end col)) (slen (fx- seg-end pos)))
-        (cond
-          ((fx<= slen 0) nil)
-          ((and allow-v4 (fx< col 0) (fx>= (bytes-find-byte-in s pos seg-end 46) 0))
-           (let ((v4 (parse-ipv4 (sub s pos seg-end))))
-             (if (null v4) nil (reverse (cons (fxand v4 65535) (cons (fxshr v4 16) acc))))))
-          ((fx> slen 4) nil)
-          (t
-           (let ((h (parse-v6-hextet s pos seg-end 0)))
-             (cond
-               ((null h) nil)
-               ((fx< col 0) (reverse (cons h acc)))
-               ((fx= (fx+ col 1) end) nil)
-               (t (parse-v6-side s (fx+ col 1) end allow-v4 (cons h acc))))))))))
-
-  ;; Pack eight 16-bit hextets into four 32-bit words inside an IpV6 value.
-  (def- hextets-to-ipv6 ((hs (list i64))) -> (? IpAddr)
-    (if (not (fx= (len hs) 8))
-      nil
-      (let* ((h0 (nth 0 hs)) (h1 (nth 1 hs)) (h2 (nth 2 hs)) (h3 (nth 3 hs))
-             (h4 (nth 4 hs)) (h5 (nth 5 hs)) (h6 (nth 6 hs)) (h7 (nth 7 hs)))
-        (IpV6 (fxor (fxshl h0 16) h1) (fxor (fxshl h2 16) h3) (fxor (fxshl h4 16) h5) (fxor (fxshl h6 16) h7)))))
-
-  ;; Strictly parse an unbracketed RFC 4291 IPv6 address (with optional single :: and trailing IPv4).
+  ;; Strictly parse an unbracketed RFC 4291 IPv6 address via lib/cidr (with optional single :: and trailing IPv4).
   (def- parse-ipv6 ((s str)) -> (? IpAddr)
-    (let ((n (len s)))
-      (if (or (fx< n 2) (fx> n 45))
-        nil
-        (let ((dc (string-find s "::" 0)))
-          (cond
-            ((fx< dc 0) (let ((hs (parse-v6-side s 0 n t nil))) (if (null hs) nil (hextets-to-ipv6 hs))))
-            ((fx>= (string-find s "::" (fx+ dc 2)) 0) nil)
-            (t
-             (let ((lhs (if (fx= dc 0) nil (parse-v6-side s 0 dc nil nil)))
-                   (rhs (if (fx= (fx+ dc 2) n) nil (parse-v6-side s (fx+ dc 2) n t nil))))
-               (cond
-                 ((and (fx> dc 0) (null lhs)) nil)
-                 ((and (fx< (fx+ dc 2) n) (null rhs)) nil)
-                 (t
-                  (let* ((lh (if (null lhs) nil lhs)) (rh (if (null rhs) nil rhs)) (tot (fx+ (len lh) (len rh))))
-                    (if (fx> tot 7) nil (hextets-to-ipv6 (append lh (_cu/zeros (fx- 8 tot) rh))))))))))))))
+    (match (cidr/ipv6-parse s)
+      ((res/Ok a) (IpV6 (cidr/ipaddr-w0 a) (cidr/ipaddr-w1 a) (cidr/ipaddr-w2 a) (cidr/ipaddr-w3 a)))
+      ((res/Err _) nil)))
 
   ;; Parse a strict IPv4 or IPv6 literal string (no brackets, port, whitespace, or control bytes).
   (def ip-parse ((s str)) -> (? IpAddr)
@@ -722,22 +651,11 @@
   (data LbStrategy (LbRoundRobin) (LbLeastConns))
 
   ;; Mutable-in-actor snapshot of a single backend target and its passive circuit breaker state.
-  (struct UpstreamTarget
-    (host str)
-    (port i64)
-    (weight i64)
-    (healthy bool)
-    (conns i64)
-    (failures i64)
-    (open-until-ms i64))
+  (struct UpstreamTarget (host str) (port i64) (weight i64) (healthy bool) (conns i64) (failures i64) (open-until-ms i64))
 
   ;; Passive circuit breaker and upstream transport timeout/size configuration.
-  (struct CircuitCfg
-    (failure-threshold i64)
-    (cooldown-ms i64)
-    (connect-timeout-ms i64)
-    (read-timeout-ms i64)
-    (max-body-bytes i64))
+  (struct CircuitCfg (failure-threshold i64) (cooldown-ms i64) (connect-timeout-ms i64)
+    (read-timeout-ms i64) (max-body-bytes i64))
 
   ;; Construct a fresh healthy UpstreamTarget with clamped positive weight.
   (def upstream-target-new ((host str) (port i64) (weight i64)) -> UpstreamTarget
@@ -762,25 +680,19 @@
     (let ((mx 1152921504606846975) (cap-ms 1152921504606))
       (cond ((fx<= ms 0) now-ns) ((fx>= ms cap-ms) mx) (t (sat-add-i61 now-ns (fx* ms 1000000))))))
 
-  ;; Update mutable circuit/connection fields on UpstreamTarget preserving host, port, and weight.
-  (def- tgt-upd ((tgt UpstreamTarget) (healthy bool) (conns i64) (fails i64) (until i64)) -> UpstreamTarget
-    (make-upstreamtarget (upstreamtarget-host tgt) (upstreamtarget-port tgt) (upstreamtarget-weight tgt)
-      healthy conns fails until))
-
   ;; Increment in-flight connection counter on target (saturating below 61-bit overflow).
   (def upstream-acquire-conn ((tgt UpstreamTarget)) -> UpstreamTarget
-    (tgt-upd tgt (upstreamtarget-healthy tgt) (sat-add-i61 (upstreamtarget-conns tgt) 1)
-      (upstreamtarget-failures tgt) (upstreamtarget-open-until-ms tgt)))
+    (upstreamtarget-with-conns tgt (sat-add-i61 (upstreamtarget-conns tgt) 1)))
 
   ;; Neutrally release one in-flight connection slot without altering healthy/failures/cooldown state.
   (def upstream-release-conn ((tgt UpstreamTarget)) -> UpstreamTarget
-    (let ((c1 (fx- (upstreamtarget-conns tgt) 1)))
-      (tgt-upd tgt (upstreamtarget-healthy tgt) (if (fx< c1 0) 0 c1)
-        (upstreamtarget-failures tgt) (upstreamtarget-open-until-ms tgt))))
+    (let ((c1 (fx- (upstreamtarget-conns tgt) 1))) (upstreamtarget-with-conns tgt (if (fx< c1 0) 0 c1))))
 
   ;; Record a successful upstream exchange: decrements conns, resets failures, and closes half-open circuit.
   (def upstream-record-success ((tgt UpstreamTarget)) -> UpstreamTarget
-    (let ((c1 (fx- (upstreamtarget-conns tgt) 1))) (tgt-upd tgt t (if (fx< c1 0) 0 c1) 0 0)))
+    (let ((c1 (fx- (upstreamtarget-conns tgt) 1)))
+      (make-upstreamtarget (upstreamtarget-host tgt) (upstreamtarget-port tgt) (upstreamtarget-weight tgt)
+        t (if (fx< c1 0) 0 c1) 0 0)))
 
   ;; Record a failed upstream exchange: trips/re-opens passive circuit once failures reach threshold.
   (def upstream-record-failure ((tgt UpstreamTarget) (threshold i64) (cooldown-ms i64) (now-ms i64)) -> UpstreamTarget
@@ -789,7 +701,8 @@
            (f1 (sat-add-i61 (upstreamtarget-failures tgt) 1))
            (trip (or (fx>= f1 th) (not (upstreamtarget-healthy tgt))))
            (until (if (fx< now-ms 0) cd (sat-add-i61 now-ms cd))))
-      (tgt-upd tgt (not trip) conns f1 (if trip until (upstreamtarget-open-until-ms tgt)))))
+      (make-upstreamtarget (upstreamtarget-host tgt) (upstreamtarget-port tgt) (upstreamtarget-weight tgt)
+        (not trip) conns f1 (if trip until (upstreamtarget-open-until-ms tgt)))))
 
   ;; Scan targets round-robin starting at start, returning first available index or nil.
   (def- select-rr-loop ((ts (pvec UpstreamTarget)) (n i64) (start i64) (step i64) (now-ms i64)) -> (? i64)
@@ -841,18 +754,12 @@
   (data PoolOutcome (PoolOk) (PoolFail) (PoolNeutral))
 
   ;; Replies emitted by the ProxyPool actor.
-  (data PoolAck
-    (PoolAcquired (tag i64) (lid i64) (idx i64) (target UpstreamTarget))
-    (PoolNone (tag i64))
-    (PoolSnap (tag i64) (targets (pvec UpstreamTarget)))
-    (PoolStopped (tag i64)))
+  (data PoolAck (PoolAcquired (tag i64) (lid i64) (idx i64) (target UpstreamTarget)) (PoolNone (tag i64))
+    (PoolSnap (tag i64) (targets (pvec UpstreamTarget))) (PoolStopped (tag i64)))
 
   ;; Requests handled by the ProxyPool actor.
-  (data PoolMsg
-    (PoolAcquire (who (pid PoolAck)) (tag i64))
-    (PoolReport (lid i64) (outcome PoolOutcome))
-    (PoolCancel (who (pid PoolAck)) (tag i64))
-    (PoolSnapshot (who (pid PoolAck)) (tag i64))
+  (data PoolMsg (PoolAcquire (who (pid PoolAck)) (tag i64)) (PoolReport (lid i64) (outcome PoolOutcome))
+    (PoolCancel (who (pid PoolAck)) (tag i64)) (PoolSnapshot (who (pid PoolAck)) (tag i64))
     (PoolStop (who (pid PoolAck)) (tag i64)))
 
   ;; Opaque handle to a running ProxyPool actor.
@@ -1169,11 +1076,15 @@
   (data BodyReadRes (BrOk (body str)) (BrLimit) (BrFail (status i64)))
 
   ;; Internal upstream forwarding outcome separating client rejections, local body limits, and upstream failures.
-  (data FwdResult
-    (FwdOk (resp wt/WebResp))
-    (FwdClientErr (status i64))
-    (FwdLimitErr (status i64))
+  (data FwdResult (FwdOk (resp wt/WebResp)) (FwdClientErr (status i64)) (FwdLimitErr (status i64))
     (FwdUpstreamErr (status i64)))
+
+  ;; Perform one deadline-bounded read of up to cap bytes from fd; returns (values err-status chunk) with 0 on success (zero wrapper alloc).
+  (def- upstream-read-step ((fd i64) (cap i64) (dl-ns i64)) -> (values i64 str) !io
+    (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (if (fx<= rem-ms 0) (values 504 "")
+        (let ((c (net/acr-tcp-read-opt fd cap (fx+ rem-ms 1))))
+          (if (null c) (values (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502) "") (values 0 c))))))
 
   ;; Read exact need bytes from fd starting with existing chunks under dl-ns.
   (def- upstream-read-exact ((fd i64) (chunks (list str)) (tot i64) (need i64) (dl-ns i64))
@@ -1181,40 +1092,25 @@
     (if (fx>= tot need)
       (let ((full (if (null (cdr chunks)) (car chunks) (bytes-concat (reverse chunks)))))
         (BrOk (if (fx= (len full) need) full (sub full 0 need))))
-      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
-        (if (fx<= rem-ms 0)
-          (BrFail 504)
-          (let* ((want (fx- need tot)) (cap (if (fx> want 8192) 8192 want))
-                 (c (net/acr-tcp-read-opt fd cap (fx+ rem-ms 1))))
-            (cond
-              ((null c) (BrFail (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
-              ((fx= (len c) 0) (BrFail 502))
-              (t (upstream-read-exact fd (cons c chunks) (fx+ tot (len c)) need dl-ns))))))))
+      (let ((want (fx- need tot)))
+        (bind ((st i64) (c str)) (upstream-read-step fd (if (fx> want 8192) 8192 want) dl-ns)
+          (cond ((fx> st 0) (BrFail st)) ((fx= (len c) 0) (BrFail 502))
+                (t (upstream-read-exact fd (cons c chunks) (fx+ tot (len c)) need dl-ns)))))))
 
   ;; Read until EOF from fd bounded by max-body bytes under dl-ns (BrLimit on max-body exceeded).
   (def- upstream-read-eof ((fd i64) (chunks (list str)) (tot i64) (max-body i64) (dl-ns i64))
     -> BodyReadRes !io
-    (if (fx> tot max-body)
-      (BrLimit)
-      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
-        (if (fx<= rem-ms 0)
-          (BrFail 504)
-          (let ((c (net/acr-tcp-read-opt fd 8192 (fx+ rem-ms 1))))
-            (cond
-              ((null c) (BrFail (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
+    (if (fx> tot max-body) (BrLimit)
+      (bind ((st i64) (c str)) (upstream-read-step fd 8192 dl-ns)
+        (cond ((fx> st 0) (BrFail st))
               ((fx= (len c) 0) (BrOk (if (null chunks) "" (bytes-concat (reverse chunks)))))
-              (t (upstream-read-eof fd (cons c chunks) (fx+ tot (len c)) max-body dl-ns))))))))
+              (t (upstream-read-eof fd (cons c chunks) (fx+ tot (len c)) max-body dl-ns))))))
 
   ;; Append one bounded 4 KiB read from fd to buf under dl-ns (504 past the deadline, 502 on EOF or error).
   (def- read-more-buf ((fd i64) (buf str) (dl-ns i64)) -> (res/Result str i64) !io
-    (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
-      (if (fx<= rem-ms 0)
-        (res/Err 504)
-        (let ((c (net/acr-tcp-read-opt fd 4096 (fx+ rem-ms 1))))
-          (cond
-            ((null c) (res/Err (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
-            ((fx= (len c) 0) (res/Err 502))
-            (t (res/Ok (if (fx= (len buf) 0) c (cat buf c)))))))))
+    (bind ((st i64) (c str)) (upstream-read-step fd 4096 dl-ns)
+      (cond ((fx> st 0) (res/Err st)) ((fx= (len c) 0) (res/Err 502))
+            (t (res/Ok (if (fx= (len buf) 0) c (cat buf c)))))))
 
   ;; True iff s[i..end) holds no control byte other than HTAB (DEL included), as chunk extensions require.
   (def- no-ctl-p ((s str) (i i64) (end i64)) -> bool
@@ -1311,15 +1207,12 @@
   ;; Stream the need data bytes still missing from the current chunk out of fd into sb with bounded 8 KiB reads
   ;; (never buffering the whole chunk); bytes read past the data are kept for the CRLF check.
   (def- upstream-chunk-stream ((fd i64) (need i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64)) -> BodyReadRes !io
-    (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
-      (if (fx<= rem-ms 0)
-        (BrFail 504)
-        (let ((c (net/acr-tcp-read-opt fd 8192 (fx+ rem-ms 1))))
-          (cond
-            ((null c) (BrFail (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
-            ((fx= (len c) 0) (BrFail 502))
-            ((fx< (len c) need) (upstream-chunk-stream fd (fx- need (len c)) (strbuf-push-str! sb c) rem bud dl-ns))
-            (t (upstream-chunk-crlf fd c need (strbuf-push-slice! sb c 0 need) rem bud dl-ns)))))))
+    (bind ((st i64) (c str)) (upstream-read-step fd 8192 dl-ns)
+      (cond
+        ((fx> st 0) (BrFail st))
+        ((fx= (len c) 0) (BrFail 502))
+        ((fx< (len c) need) (upstream-chunk-stream fd (fx- need (len c)) (strbuf-push-str! sb c) rem bud dl-ns))
+        (t (upstream-chunk-crlf fd c need (strbuf-push-slice! sb c 0 need) rem bud dl-ns)))))
 
   ;; Require the CRLF that ends chunk data at buf[p..), reading more when it is not buffered yet, then parse the
   ;; next chunk-size line in place.
@@ -1478,21 +1371,14 @@
   (struct DrainStatus (generation i64) (draining bool) (in-flight i64))
 
   ;; Replies sent by the DrainCoord actor (DrainEntered piggybacks cached meta such as bound Alt-Svc).
-  (data DrainAck
-    (DrainEntered (tag i64) (ok bool) (gen i64) (meta str))
-    (DrainDrained (tag i64) (ok bool))
+  (data DrainAck (DrainEntered (tag i64) (ok bool) (gen i64) (meta str)) (DrainDrained (tag i64) (ok bool))
     (DrainStatusReply (tag i64) (st DrainStatus)))
 
   ;; Commands received by the DrainCoord actor.
-  (data DrainMsg
-    (DrainEnter (who (pid DrainAck)) (tag i64))
-    (DrainLeave (who (pid DrainAck)))
-    (DrainCancel (who (pid DrainAck)) (tag i64))
-    (DrainSetMeta (meta str) (who (pid DrainAck)) (tag i64))
-    (DrainBegin (who (pid DrainAck)) (tag i64))
-    (DrainReload (who (pid DrainAck)) (tag i64))
-    (DrainQuery (who (pid DrainAck)) (tag i64))
-    (DrainStop (who (pid DrainAck)) (tag i64)))
+  (data DrainMsg (DrainEnter (who (pid DrainAck)) (tag i64)) (DrainLeave (who (pid DrainAck)))
+    (DrainCancel (who (pid DrainAck)) (tag i64)) (DrainSetMeta (meta str) (who (pid DrainAck)) (tag i64))
+    (DrainBegin (who (pid DrainAck)) (tag i64)) (DrainReload (who (pid DrainAck)) (tag i64))
+    (DrainQuery (who (pid DrainAck)) (tag i64)) (DrainStop (who (pid DrainAck)) (tag i64)))
 
   ;; Opaque handle to a running DrainCoord actor.
   (struct DrainCoord (pid (pid DrainMsg)))

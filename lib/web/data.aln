@@ -39,6 +39,7 @@
     data-pool-get-row data-pool-insert-auto data-pool-put-row)
 
   (import result :as res)
+  (import macros :only (let-result))
   (import db.store :as db)
   (import db.types :as dt)
   (import db.btree :as bt)
@@ -72,25 +73,15 @@
   (struct DbWriteCap (tenant str) (principal str) (table str) (auth-tag i64))
 
   ;; Internal per-lease MVCC state tracking owner PID, auth tag, and all registered reader PIDs.
-  (struct LeaseEntry
-    (id i64)
-    (owner (pid sym))
-    (tag i64)
-    (snap-tx i64)
-    (deadline-ms i64)
-    (revoked bool)
-    (readers (list (pid sym)))
-    (pinned bool))
+  (struct LeaseEntry (id i64) (owner (pid sym)) (tag i64) (snap-tx i64) (deadline-ms i64)
+    (revoked bool) (readers (list (pid sym))) (pinned bool))
 
   ;; Authority loop state threaded out of a handler that may mint a lease (table, next lease id, tag seed).
   (struct LeaseState (leases (map i64 LeaseEntry)) (next-id i64) (tag-seed i64))
 
   ;; Tagged reply ADT carrying unique request ID ref so a late timed-out reply can NEVER satisfy a later call!
-  (data LeaseReply
-    (LRepCap (ref i64) (v (res/Result DbReadCap str)))
-    (LRepRes (ref i64) (v (res/Result bool str)))
-    (LRepBool (ref i64) (v bool))
-    (LRepInt (ref i64) (v i64)))
+  (data LeaseReply (LRepCap (ref i64) (v (res/Result DbReadCap str))) (LRepRes (ref i64) (v (res/Result bool str)))
+    (LRepBool (ref i64) (v bool)) (LRepInt (ref i64) (v i64)))
 
   ;; Opaque command ADT for LeaseAuthority (constructors intentionally unexported, request-ID correlated replies).
   (data LeaseCmd
@@ -103,9 +94,7 @@
     (LeaseAdvanceAsync (cap DbReadCap) (caller (pid sym)) (new-snap-tx i64))
     (LeaseRefresh (ref i64) (cap DbReadCap) (caller (pid sym)) (new-snap-tx i64) (ttl-ms i64) (deadline-ms i64) (reply (pid LeaseReply)))
     (LeaseRelease (ref i64) (cap DbReadCap) (caller (pid sym)) (force-kill bool) (reply (pid LeaseReply)))
-    (LeaseExpireTtl (ref i64) (reply (pid LeaseReply)))
-    (LeasePinned (ref i64) (reply (pid LeaseReply)))
-    (LeaseStop))
+    (LeaseExpireTtl (ref i64) (reply (pid LeaseReply))) (LeasePinned (ref i64) (reply (pid LeaseReply))) (LeaseStop))
 
   ;; Remove all occurrences of p from list ps.
   (def- pid-remove ((ps (list (pid sym))) (p (pid sym)) (acc (list (pid sym)))) -> (list (pid sym))
@@ -128,7 +117,7 @@
       (del leases (leaseentry-id e))
       (put leases (leaseentry-id e) e)))
 
-  ;; Replace revoked and readers fields on an active LeaseEntry.
+  ;; Replace revoked and readers fields on an active LeaseEntry in a single allocation.
   (def- le-set ((e LeaseEntry) (rev bool) (rs (list (pid sym)))) -> LeaseEntry
     (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
       (leaseentry-snap-tx e) (leaseentry-deadline-ms e) rev rs t))
@@ -178,9 +167,7 @@
           (kill-all-leases-readers (cdr ks) leases leases-out)
           (let ((rs (leaseentry-readers e)))
             (kill-readers rs)
-            (let ((e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
-                        (leaseentry-snap-tx e) (leaseentry-deadline-ms e) t rs t)))
-              (kill-all-leases-readers (cdr ks) leases (maybe-release-pin leases-out e1))))))))
+            (kill-all-leases-readers (cdr ks) leases (maybe-release-pin leases-out (le-set e t rs))))))))
 
   ;; Wait until EVERY killed reader emits DOWN (re-sending kill every 100ms in case a reader was in dirty I/O!).
   ;; Never discards pins while any reader remains live.
@@ -223,40 +210,27 @@
   (def- handle-lease-update ((leases (map i64 LeaseEntry)) (ref i64) (cap DbReadCap) (caller (pid sym))
                              (new-snap-tx i64) (ttl-ms i64) (advance-p bool) (reply (pid LeaseReply)))
     -> (map i64 LeaseEntry) (!io !actors)
-    (let ((e (get leases (dbreadcap-lease-id cap))) (now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
-      (cond
-        ((not (ttl-ok-p ttl-ms))
-         (send reply (LRepCap ref (res/Err "lease: invalid ttl-ms (must be 1..86400000)")))
-         leases)
-        ((not (if advance-p (cap-tag-valid-p e cap) (cap-valid-p e cap)))
-         (send reply (LRepCap ref (res/Err "lease: invalid or forged capability")))
-         leases)
-        ((not (equal (leaseentry-owner e) caller))
-         (send reply (LRepCap ref (res/Err "lease: unauthorized update")))
-         leases)
-        ((or (leaseentry-revoked e) (fx> now-ms (leaseentry-deadline-ms e)))
-         (send reply (LRepCap ref (res/Err "lease: revoked or expired")))
-         leases)
-        ((and advance-p (fx< new-snap-tx (leaseentry-snap-tx e)))
-         (send reply (LRepCap ref (res/Err "lease: snap-tx must advance monotonically")))
-         leases)
-        ((and advance-p (has-helper-readers-p (leaseentry-readers e) (leaseentry-owner e)))
-         (send reply (LRepCap ref (res/Err "lease: helper readers active")))
-         leases)
-        (t (advance-in-place leases e ref cap (if advance-p new-snap-tx (leaseentry-snap-tx e)) now-ms ttl-ms reply)))))
+    (let* ((e (get leases (dbreadcap-lease-id cap))) (now-ms (fx/ (net/acr-monotonic-ns) 1000000))
+           (err (cond
+                  ((not (ttl-ok-p ttl-ms)) "lease: invalid ttl-ms (must be 1..86400000)")
+                  ((not (if advance-p (cap-tag-valid-p e cap) (cap-valid-p e cap))) "lease: invalid or forged capability")
+                  ((not (equal (leaseentry-owner e) caller)) "lease: unauthorized update")
+                  ((or (leaseentry-revoked e) (fx> now-ms (leaseentry-deadline-ms e))) "lease: revoked or expired")
+                  ((and advance-p (fx< new-snap-tx (leaseentry-snap-tx e))) "lease: snap-tx must advance monotonically")
+                  ((and advance-p (has-helper-readers-p (leaseentry-readers e) (leaseentry-owner e))) "lease: helper readers active")
+                  (t ""))))
+      (if (fx> (len err) 0)
+        (progn (send reply (LRepCap ref (res/Err err))) leases)
+        (advance-in-place leases e ref cap (if advance-p new-snap-tx (leaseentry-snap-tx e)) now-ms ttl-ms reply))))
 
   ;; Handle fire-and-forget monotonic snap-tx watermark advance (no-op if any helper reader is registered).
   (def- handle-lease-advance-async ((leases (map i64 LeaseEntry)) (cap DbReadCap)
                                     (caller (pid sym)) (new-snap-tx i64)) -> (map i64 LeaseEntry)
     (let ((e (get leases (dbreadcap-lease-id cap))))
-      (if (and (cap-tag-valid-p e cap)
-               (equal (leaseentry-owner e) caller)
-               (not (leaseentry-revoked e))
+      (if (and (cap-tag-valid-p e cap) (equal (leaseentry-owner e) caller) (not (leaseentry-revoked e))
                (not (has-helper-readers-p (leaseentry-readers e) (leaseentry-owner e)))
                (fx>= new-snap-tx (leaseentry-snap-tx e)))
-        (let ((e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
-                    new-snap-tx (leaseentry-deadline-ms e) nil (leaseentry-readers e) t)))
-          (put leases (leaseentry-id e) e1))
+        (put leases (leaseentry-id e) (leaseentry-with-snap-tx e new-snap-tx))
         leases)))
 
   ;; Advance 60-bit-safe deterministic tag seed (zero overflow beyond 61-bit signed fixnums).
@@ -294,15 +268,11 @@
         ((fx> (len why) 0) (send reply (LRepCap ref (res/Err why))) st)
         ((or (leaseentry-revoked e) (fx> now-ms (leaseentry-deadline-ms e))
              (has-helper-readers-p (leaseentry-readers e) (leaseentry-owner e)))
-         (let* ((old (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
-                       (leaseentry-snap-tx e) (leaseentry-deadline-ms e) t
-                       (pid-remove (leaseentry-readers e) caller nil) t))
-                (st1 (make-leasestate (maybe-release-pin leases old) (leasestate-next-id st) (leasestate-tag-seed st)))
+         (let* ((st1 (leasestate-with-leases st (maybe-release-pin leases (le-set e t (pid-remove (leaseentry-readers e) caller nil)))))
                 (m (mint-lease st1 (dbreadcap-tenant cap) (dbreadcap-principal cap) new-snap-tx ttl-ms caller now-ms)))
            (send reply (LRepCap ref (res/Ok (cdr m))))
            (car m)))
-        (t (make-leasestate (advance-in-place leases e ref cap new-snap-tx now-ms ttl-ms reply)
-                            (leasestate-next-id st) (leasestate-tag-seed st))))))
+        (t (leasestate-with-leases st (advance-in-place leases e ref cap new-snap-tx now-ms ttl-ms reply))))))
 
   ;; Main LeaseAuthority event loop with inline monotonic TTL sweep under load and complete shutdown fencing.
   (def- lease-authority-loop ((leases0 (map i64 LeaseEntry)) (next-id i64) (tag-seed i64) (next-sweep-ms i64))
@@ -548,32 +518,27 @@
   ;;      (Note: if LeaseAuthority stalls >5 s and times out, clearing the local cap means a late authority
   ;;      commit can only be cleaned up by TTL expiry.)
   ;;   4. make-amortizedlease, amortizedlease-cap, and amortizedlease-owner are intentionally unexported.
-  (struct AmortizedLease
-    (auth (pid LeaseCmd))
-    (tenant str)
-    (principal str)
-    (ttl-ms i64)
-    (refresh-margin-ms i64)
-    (cap (? DbReadCap))
-    (refreshes i64)
-    (local-hits i64)
-    (owner (? (pid sym))))
+  (struct AmortizedLease (auth (pid LeaseCmd)) (tenant str) (principal str) (ttl-ms i64)
+    (refresh-margin-ms i64) (cap (? DbReadCap)) (refreshes i64) (local-hits i64) (owner (? (pid sym))))
 
-  ;; Return a copy of al with cap and owner cleared to nil while preserving config and counters.
+  ;; Return a copy of al with cap and owner cleared to nil in a single allocation.
   (def- al-clear ((al AmortizedLease)) -> AmortizedLease
     (make-amortizedlease (amortizedlease-auth al) (amortizedlease-tenant al) (amortizedlease-principal al)
-      (amortizedlease-ttl-ms al) (amortizedlease-refresh-margin-ms al)
-      nil (amortizedlease-refreshes al) (amortizedlease-local-hits al) nil))
+      (amortizedlease-ttl-ms al) (amortizedlease-refresh-margin-ms al) nil
+      (amortizedlease-refreshes al) (amortizedlease-local-hits al) nil))
+
+  ;; Return a copy of al with updated cap, owner, and incremented refreshes in a single allocation.
+  (def- al-set-cap ((al AmortizedLease) (new-cap DbReadCap) (owner (pid sym))) -> AmortizedLease
+    (make-amortizedlease (amortizedlease-auth al) (amortizedlease-tenant al) (amortizedlease-principal al)
+      (amortizedlease-ttl-ms al) (amortizedlease-refresh-margin-ms al) new-cap
+      (fx+ (amortizedlease-refreshes al) 1) (amortizedlease-local-hits al) owner))
 
   ;; Construct an unacquired AmortizedLease with clamped bounds (50 <= ttl-ms <= 86400000 and
   ;; 0 <= refresh-margin-ms < ttl-ms; idle owners MUST use refresh-margin-ms > 0 with an :after tick
   ;; shorter than refresh-margin-ms). Ownership binds to (self) on first acquire in the owner loop.
   (def amortized-lease-new ((auth (pid LeaseCmd)) (tenant str) (principal str)
                             (ttl-ms i64) (refresh-margin-ms i64)) -> AmortizedLease
-    (let* ((ttl (cond
-                  ((fx< ttl-ms 50) 50)
-                  ((fx> ttl-ms 86400000) 86400000)
-                  (t ttl-ms)))
+    (let* ((ttl (cond ((fx< ttl-ms 50) 50) ((fx> ttl-ms 86400000) 86400000) (t ttl-ms)))
            (max-m (fx- ttl 1))
            (margin (cond ((fx< refresh-margin-ms 0) 0) ((fx> refresh-margin-ms max-m) max-m) (t refresh-margin-ms))))
       (make-amortizedlease auth tenant principal ttl margin nil 0 0 nil)))
@@ -593,29 +558,24 @@
   ;;     a subsequent same-tx ensure on al1 cannot hit any stale local fast path.
   (def amortized-lease-ensure ((al AmortizedLease) (snap-tx i64))
     -> (res/Result (pair AmortizedLease DbReadCap) (pair AmortizedLease str)) (!io !actors)
-    (let* ((auth (amortizedlease-auth al)) (tenant (amortizedlease-tenant al)) (princ (amortizedlease-principal al))
-           (ttl (amortizedlease-ttl-ms al)) (margin (amortizedlease-refresh-margin-ms al))
-           (cap (amortizedlease-cap al)) (refs (amortizedlease-refreshes al)) (hits (amortizedlease-local-hits al))
-           (owner (amortizedlease-owner al)) ((me (pid sym)) (self)))
+    (let* ((auth (amortizedlease-auth al)) (ttl (amortizedlease-ttl-ms al))
+           (cap (amortizedlease-cap al)) (owner (amortizedlease-owner al)) ((me (pid sym)) (self)))
       (cond
         ((null cap)
-         (match (lease-acquire auth tenant princ snap-tx ttl)
+         (match (lease-acquire auth (amortizedlease-tenant al) (amortizedlease-principal al) snap-tx ttl)
            ((res/Err e) (res/Err (cons (al-clear al) e)))
-           ((res/Ok new-cap)
-            (res/Ok (cons (make-amortizedlease auth tenant princ ttl margin new-cap (fx+ refs 1) hits me) new-cap)))))
+           ((res/Ok new-cap) (res/Ok (cons (al-set-cap al new-cap me) new-cap)))))
         ((or (null owner) (not (equal owner me))) (res/Err (cons (al-clear al) "lease: unauthorized update")))
         ((fx< snap-tx (dbreadcap-snap-tx cap)) (res/Err (cons al "lease: snap-tx must advance monotonically")))
         ((and (fx= (dbreadcap-snap-tx cap) snap-tx)
               (let ((now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
                 (and (fx>= now-ms (fx- (dbreadcap-deadline-ms cap) ttl))
-                     (lease-cap-valid-local-p cap snap-tx now-ms margin))))
-         (res/Ok (cons (make-amortizedlease auth tenant princ ttl margin cap refs (fx+ hits 1) me) cap)))
+                     (lease-cap-valid-local-p cap snap-tx now-ms (amortizedlease-refresh-margin-ms al)))))
+         (res/Ok (cons (amortizedlease-with-local-hits al (fx+ (amortizedlease-local-hits al) 1)) cap)))
         (t
          (match (lease-refresh auth cap snap-tx ttl)
            ((res/Err e) (res/Err (cons (al-clear al) e)))
-           ((res/Ok new-cap)
-            (res/Ok (cons (make-amortizedlease auth tenant princ ttl margin new-cap (fx+ refs 1) hits me)
-                          new-cap))))))))
+           ((res/Ok new-cap) (res/Ok (cons (al-set-cap al new-cap me) new-cap))))))))
 
   ;; Release the held DbReadCap (if any) without self-killing the owner, returning (cleared-al . release-result).
   ;; Callers MUST inspect release-result (Err means the authority may still hold the lease/reader registration)
@@ -667,29 +627,17 @@
   (struct PoolDelta (txid i64) (lsn i64) (ops (list db/TxnOp)) (nops i64))
 
   ;; Paused outbound chunk stream held on a Reader when a client's bounded mailbox is temporarily full.
-  (struct PoolStream
-    (ref i64)
-    (sid i64)
-    (idx i64)
-    (tot i64)
-    (rem (list str))
-    (next-sid i64)
-    (next-chunks (list str))
-    (reply (pid PoolReply))
-    (deadline-ns i64))
+  (struct PoolStream (ref i64) (sid i64) (idx i64) (tot i64) (rem (list str)) (next-sid i64)
+    (next-chunks (list str)) (reply (pid PoolReply)) (deadline-ns i64))
 
   ;; Typed reply messages correlated by request ref so late replies never satisfy a later request.
   ;; need-ack is nil on the fast path (zero extra messages) and t only once a bounded client mailbox triggers backpressure.
-  (data PoolReply
-    (PRepChunk (ref i64) (stream i64) (idx i64) (total i64) (data str) (need-ack bool))
-    (PRepRow (ref i64) (row (? dt/DbRow)))
-    (PRepInt (ref i64) (val i64))
-    (PRepAck (ref i64) (ok bool))
-    (PRepErr (ref i64) (msg str)))
+  (data PoolReply (PRepChunk (ref i64) (stream i64) (idx i64) (total i64) (data str) (need-ack bool))
+    (PRepRow (ref i64) (row (? dt/DbRow))) (PRepInt (ref i64) (val i64))
+    (PRepAck (ref i64) (ok bool)) (PRepErr (ref i64) (msg str)))
 
   ;; Pending read specification queued while a behind Reader catches up via delta log or snapshot.
-  (data PoolReadOp
-    (OpPkScan (tid i64) (lo i64) (hi i64) (lim i64))
+  (data PoolReadOp (OpPkScan (tid i64) (lo i64) (hi i64) (lim i64))
     (OpPreloadFk (ctid i64) (fk-spec str) (pks (list i64)) (lim i64))
     (OpPkScanFk (tid i64) (lo i64) (hi i64) (lim i64) (ctid i64) (fk-spec str) (fk-lim i64))
     (OpGetRow (tid i64) (pk i64)))
@@ -699,18 +647,13 @@
 
   ;; Commands accepted by each delta-replicated Reader actor (unexported).
   ;; PRDeltaRange carries more=t for proactive background rotation drains (keeps behind=t) and more=nil for final catch-up.
-  (data PoolReaderCmd
-    (PRRead (ref i64) (op PoolReadOp) (reply (pid PoolReply)) (deadline-ns i64))
-    (PRStreamAck (ref i64))
-    (PRDelta (txid i64) (lsn i64) (ops (list db/TxnOp)) (more bool))
-    (PRDeltaRange (deltas (list PoolDelta)) (more bool))
-    (PRMarkBehind)
-    (PRFullSnap (snap db/DbSnap))
+  (data PoolReaderCmd (PRRead (ref i64) (op PoolReadOp) (reply (pid PoolReply)) (deadline-ns i64))
+    (PRStreamAck (ref i64)) (PRDelta (txid i64) (lsn i64) (ops (list db/TxnOp)) (more bool))
+    (PRDeltaRange (deltas (list PoolDelta)) (more bool)) (PRMarkBehind) (PRFullSnap (snap db/DbSnap))
     (PRStop (ref i64) (reply (pid PoolReply))))
 
   ;; Commands accepted by the serialized MVCC Writer actor (unexported).
-  (data PoolWriterCmd
-    (PWInsertAuto (ref i64) (tid i64) (row dt/DbRow) (reply (pid PoolReply)))
+  (data PoolWriterCmd (PWInsertAuto (ref i64) (tid i64) (row dt/DbRow) (reply (pid PoolReply)))
     (PWPutRow (ref i64) (tid i64) (row dt/DbRow) (reply (pid PoolReply)))
     (PWGetRow (ref i64) (tid i64) (pk i64) (reply (pid PoolReply)))
     (PWSyncReader (idx i64) (have-tx i64) (rpid (pid PoolReaderCmd)))
@@ -722,36 +665,16 @@
   (struct PoolQIns (ref i64) (tid i64) (row dt/DbRow) (reply (pid PoolReply)))
 
   ;; Per-group staging outcome for one queued auto-PK insert.
-  (data PoolGrpOut
-    (PGrpOk (ref i64) (reply (pid PoolReply)) (pk i64))
-    (PGrpErr (ref i64) (reply (pid PoolReply)) (msg str)))
+  (data PoolGrpOut (PGrpOk (ref i64) (reply (pid PoolReply)) (pk i64)) (PGrpErr (ref i64) (reply (pid PoolReply)) (msg str)))
 
   ;; State owned by each Reader actor (including paused backpressure streams for bounded client mailboxes).
-  (struct PoolReaderState
-    (idx i64)
-    (writer (pid PoolWriterCmd))
-    (snap db/DbSnap)
-    (rc rp/ReadCache)
-    (behind bool)
-    (sync-pending bool)
-    (waiters (list PoolWaiter))
-    (streams (list PoolStream)))
+  (struct PoolReaderState (idx i64) (writer (pid PoolWriterCmd)) (snap db/DbSnap) (rc rp/ReadCache)
+    (behind bool) (sync-pending bool) (waiters (list PoolWaiter)) (streams (list PoolStream)))
 
   ;; State owned by the serialized Writer actor: O(1) double-buffered delta log + behind/notify/active-reader bitmasks.
-  (struct PoolWriterState
-    (eng db/DbEngine)
-    (seqs (map i64 i64))
-    (readers (vec (pid PoolReaderCmd)))
-    (nreaders i64)
-    (burst-count i64)
-    (last-write-ms i64)
-    (behind-mask i64)
-    (notify-mask i64)
-    (active-mask i64)
-    (dlog-cur (list PoolDelta))
-    (dlog-cur-tx i64)
-    (dlog-cur-ops i64)
-    (dlog-prev (list PoolDelta)))
+  (struct PoolWriterState (eng db/DbEngine) (seqs (map i64 i64)) (readers (vec (pid PoolReaderCmd))) (nreaders i64)
+    (burst-count i64) (last-write-ms i64) (behind-mask i64) (notify-mask i64) (active-mask i64)
+    (dlog-cur (list PoolDelta)) (dlog-cur-tx i64) (dlog-cur-ops i64) (dlog-prev (list PoolDelta)))
 
   ;; Count chunks and sum byte lengths in cs against remaining chunk/byte budgets; returns (cnt . bytes) or (-1 . 0).
   (def- pool-chunks-preflight ((cs (list str)) (cnt i64) (bytes i64) (max-c i64) (max-b i64)) -> (pair i64 i64)
@@ -932,6 +855,21 @@
             (poolreaderstate-with-sync-pending
               (poolreaderstate-with-waiters rs (cons (make-poolwaiter ref op rto dl-ns) (poolreaderstate-waiters rs))) sp))))))
 
+  ;; Install updated snapshot ns (resetting ReadCache) with behind/sync-pending flags, draining waiters when caught up.
+  (def- reader-install-snap ((rs PoolReaderState) (ns db/DbSnap) (behind bool) (sync-p bool))
+      -> PoolReaderState (!actors !try)
+    (let* ((ws (poolreaderstate-waiters rs))
+           (rs1 (make-poolreaderstate (poolreaderstate-idx rs) (poolreaderstate-writer rs) ns
+                  (rp/read-cache-empty (db/dbsnap-tx-id ns)) behind sync-p (if behind ws nil) (poolreaderstate-streams rs))))
+      (if (or behind (null ws)) rs1 (reader-drain-waiters rs1 (reverse ws)))))
+
+  ;; Request a full snapshot from the Writer and mark rs behind (keeping sync-pending if already requested unless force).
+  (def- reader-req-full-snap ((rs PoolReaderState) (cur i64) (force bool)) -> PoolReaderState (!actors !try)
+    (let* (((me (pid PoolReaderCmd)) (self))
+           (sp (if (and (not force) (poolreaderstate-sync-pending rs)) t
+                 (pool-try-send (poolreaderstate-writer rs) (PWNeedFullSnap (poolreaderstate-idx rs) cur me force)))))
+      (poolreaderstate-with-sync-pending (poolreaderstate-with-behind rs t) sp)))
+
   ;; Apply one committed delta to rs's snapshot; on defensive replay failure always request force-full snapshot.
   (def- reader-on-delta ((rs PoolReaderState) (txid i64) (lsn i64) (ops (list db/TxnOp)) (more bool))
       -> PoolReaderState (!actors !try)
@@ -944,19 +882,8 @@
                (reader-drain-waiters rs1 (reverse (poolreaderstate-waiters rs1)))))))
         ((fx= txid (fx+ cur 1))
          (let ((ns (db/db-apply-delta-to-snap snap txid lsn ops)))
-           (if (null ns)
-             (let* (((me (pid PoolReaderCmd)) (self))
-                    (sp (pool-try-send (poolreaderstate-writer rs) (PWNeedFullSnap (poolreaderstate-idx rs) cur me t))))
-               (poolreaderstate-with-sync-pending (poolreaderstate-with-behind rs t) sp))
-             (let ((rs1 (make-poolreaderstate (poolreaderstate-idx rs) (poolreaderstate-writer rs) ns
-                          (rp/read-cache-empty txid) more more (poolreaderstate-waiters rs) (poolreaderstate-streams rs))))
-               (if (or more (null (poolreaderstate-waiters rs1))) rs1
-                 (reader-drain-waiters rs1 (reverse (poolreaderstate-waiters rs1))))))))
-        (t
-         (let* (((me (pid PoolReaderCmd)) (self))
-                (sp (if (poolreaderstate-sync-pending rs) t
-                      (pool-try-send (poolreaderstate-writer rs) (PWNeedFullSnap (poolreaderstate-idx rs) cur me nil)))))
-           (poolreaderstate-with-sync-pending (poolreaderstate-with-behind rs t) sp))))))
+           (if (null ns) (reader-req-full-snap rs cur t) (reader-install-snap rs ns more more))))
+        (t (reader-req-full-snap rs cur nil)))))
 
   ;; Apply a single-message coalesced range of ascending deltas to snap; returns updated DbSnap or nil on gap/replay failure.
   (def- reader-apply-delta-list ((snap db/DbSnap) (ds (list PoolDelta))) -> (? db/DbSnap)
@@ -972,23 +899,11 @@
   ;; Handle one coalesced PRDeltaRange message: when more=t (proactive rotation drain), advances snap while keeping
   ;; behind=t without triggering spurious full snapshots; when more=nil (final catch-up), clears behind and drains waiters.
   (def- reader-on-delta-range ((rs PoolReaderState) (ds (list PoolDelta)) (more bool)) -> PoolReaderState (!actors !try)
-    (let* ((snap (poolreaderstate-snap rs)) (cur (db/dbsnap-tx-id snap)) (ns (reader-apply-delta-list snap ds)))
+    (let* ((snap (poolreaderstate-snap rs)) (ns (reader-apply-delta-list snap ds)))
       (cond
-        ((null ns)
-         (if more
-           (poolreaderstate-with-behind rs t)
-           (let* (((me (pid PoolReaderCmd)) (self))
-                  (sp (pool-try-send (poolreaderstate-writer rs) (PWNeedFullSnap (poolreaderstate-idx rs) cur me t))))
-             (poolreaderstate-with-sync-pending (poolreaderstate-with-behind rs t) sp))))
-        (more
-         (make-poolreaderstate (poolreaderstate-idx rs) (poolreaderstate-writer rs) ns
-           (rp/read-cache-empty (db/dbsnap-tx-id ns)) t (poolreaderstate-sync-pending rs)
-           (poolreaderstate-waiters rs) (poolreaderstate-streams rs)))
-        (t
-         (let* ((ws (poolreaderstate-waiters rs))
-                (rs1 (make-poolreaderstate (poolreaderstate-idx rs) (poolreaderstate-writer rs) ns
-                       (rp/read-cache-empty (db/dbsnap-tx-id ns)) nil nil nil (poolreaderstate-streams rs))))
-           (if (null ws) rs1 (reader-drain-waiters rs1 (reverse ws))))))))
+        ((null ns) (if more (poolreaderstate-with-behind rs t) (reader-req-full-snap rs (db/dbsnap-tx-id snap) t)))
+        (more (reader-install-snap rs ns t (poolreaderstate-sync-pending rs)))
+        (t (reader-install-snap rs ns nil nil)))))
 
   ;; Periodic Reader maintenance: flush paused streams, expire waiters, and check tx freshness against Writer.
   (def- reader-on-tick ((rs PoolReaderState)) -> PoolReaderState (!io !actors !try)
@@ -1037,11 +952,7 @@
                   (sp (pool-try-send (poolreaderstate-writer rs) (PWSyncReader (poolreaderstate-idx rs) have-tx me))))
              (pool-reader-loop (poolreaderstate-with-sync-pending (poolreaderstate-with-behind rs t) sp)))
            (pool-reader-loop (poolreaderstate-with-behind rs t))))
-        ((PRFullSnap ns)
-         (let* ((ws (poolreaderstate-waiters rs))
-                (rs1 (make-poolreaderstate (poolreaderstate-idx rs) (poolreaderstate-writer rs) ns
-                       (rp/read-cache-empty (db/dbsnap-tx-id ns)) nil nil nil (poolreaderstate-streams rs))))
-           (pool-reader-loop (if (null ws) rs1 (reader-drain-waiters rs1 (reverse ws))))))
+        ((PRFullSnap ns) (pool-reader-loop (reader-install-snap rs ns nil nil)))
         ((PRStop ref rto)
          (reader-fail-waiters (reverse (poolreaderstate-waiters rs)) "data-pool: stopped")
          (pool-try-send rto (PRepAck ref t))
@@ -1529,12 +1440,9 @@
            (rpid (pool-send-reader pool (PRRead ref (OpPkScanFk tid lo-pk hi-pk limit ctid fk-spec fk-limit) me (fx+ now-ns 5000000000)))))
       (if (null rpid)
         (res/Err "data-pool: readers busy or stopped")
-        (match (pool-recv-stream rpid ref 0 0 -1 nil dl-ms t)
-          ((res/Err e) (res/Err e))
-          ((res/Ok pcs)
-           (match (pool-recv-stream rpid ref 1 0 -1 nil dl-ms nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok fcs) (res/Ok (cons pcs fcs)))))))))
+        (let-result ((pcs (pool-recv-stream rpid ref 0 0 -1 nil dl-ms t))
+                     (fcs (pool-recv-stream rpid ref 1 0 -1 nil dl-ms nil)))
+          (res/Ok (cons pcs fcs))))))
 
   ;; Point-read one row by primary key (authoritative=t reads directly from Writer for read-your-writes).
   (def data-pool-get-row ((pool DataPool) (tid i64) (pk i64) (authoritative bool)) -> (res/Result (? dt/DbRow) str) (!io !actors !try)

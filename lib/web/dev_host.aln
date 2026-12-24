@@ -16,8 +16,8 @@
     dev-host-ws-start dev-host-write-sse-event dev-host-send-sse)
 
   (import result :as res)
+  (import macros :only (let-result))
   (import acr_net :as net)
-  (import acr_supervisor :as sup)
   (import json :as json)
   (import web.types :as wt)
   (import web.http_cond :as hc)
@@ -25,6 +25,7 @@
   (import web.server :as srv)
   (import web.ws :as ws)
   (import web.sse :as sse)
+  (import web.dev_reload :as dr)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Configuration, MIME Resolution, CSP & Pure Asset Handler
@@ -62,22 +63,12 @@
 
   ;; Validate that req carries at most one loopback Host header agreeing with any non-empty authority (blocks DNS rebinding).
   (def- req-host-ok-p ((req wt/WebReq)) -> bool
-    (let* ((hs (wt/req-headers-all req "host"))
-           (au (wt/trim-ows (wt/webreq-authority req))))
-      (cond
-        ((null hs) (dev-host-valid-host-p au))
-        ((not (null (cdr hs))) nil)
-        (t
-         (let ((h (wt/trim-ows (car hs))))
-           (and (dev-host-valid-host-p h)
-                (or (fx= (len au) 0) (equal (wt/ascii-lower h) (wt/ascii-lower au)))))))))
+    (dr/dev-req-host-ok-p req (lambda ((h str)) -> bool (dev-host-valid-host-p h))))
 
   ;; Check whether path ends with lowercase ASCII suffix suf.
   (def- ends-with-ci-p ((path str) (suf str)) -> bool
-    (let ((pl (len path))
-          (sl (len suf)))
-      (and (fx>= pl sl)
-           (equal (wt/ascii-lower (sub path (fx- pl sl) pl)) suf))))
+    (let ((pl (len path)) (sl (len suf)))
+      (and (fx>= pl sl) (equal (wt/ascii-lower (sub path (fx- pl sl) pl)) suf))))
 
   ;; Resolve canonical Content-Type for static and Wasm dev-host asset paths.
   (def dev-mime-for-path ((path str)) -> str
@@ -92,35 +83,20 @@
 
   ;; Build hardened Content-Security-Policy with opt-in 'wasm-unsafe-eval' (never 'unsafe-eval').
   (def dev-host-csp ((enable-wasm-csp bool) (nonce str)) -> str
-    (let ((has-n (html/html-nonce-valid-p nonce)))
-      (cond
-        ((and enable-wasm-csp has-n)
-         (cat "default-src 'self'; script-src 'self' 'nonce-" nonce
-              "' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'; form-action 'self'"))
-        (enable-wasm-csp
-         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'; form-action 'self'")
-        (has-n
-         (cat "default-src 'self'; script-src 'self' 'nonce-" nonce
-              "'; object-src 'none'; base-uri 'none'; form-action 'self'"))
-        (t
-         "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"))))
+    (cat "default-src 'self'; script-src 'self'"
+         (if (html/html-nonce-valid-p nonce) (cat " 'nonce-" nonce "'") "")
+         (if enable-wasm-csp " 'wasm-unsafe-eval'" "")
+         "; object-src 'none'; base-uri 'none'; form-action 'self'"))
 
   ;; Register an in-memory VerifiedAsset into cfg after validating RFC 9110 entity-tag syntax.
   (def dev-host-add-asset ((cfg DevHostCfg) (root-dir str) (url-path str)
                            (body str) (etag str) (allow-html bool)) -> (res/Result DevHostCfg str)
     (if (null (hc/etag-parse etag))
       (res/Err "dev-host: invalid RFC 9110 ETag syntax")
-      (match (wt/verified-asset-create root-dir url-path (dev-mime-for-path url-path) (len body) etag allow-html)
-        ((res/Err e) (res/Err e))
-        ((res/Ok va)
-         (res/Ok
-           (make-devhostcfg
-             (put (devhostcfg-assets cfg) url-path va)
-             (put (devhostcfg-contents cfg) url-path body)
-             (devhostcfg-enable-wasm-csp cfg)
-             (devhostcfg-enable-coop-coep cfg)
-             (devhostcfg-allowed-origins cfg)
-             (devhostcfg-hot-reload-path cfg)))))))
+      (let-result ((va (wt/verified-asset-create root-dir url-path (dev-mime-for-path url-path) (len body) etag allow-html)))
+        (res/Ok (make-devhostcfg (put (devhostcfg-assets cfg) url-path va) (put (devhostcfg-contents cfg) url-path body)
+                  (devhostcfg-enable-wasm-csp cfg) (devhostcfg-enable-coop-coep cfg)
+                  (devhostcfg-allowed-origins cfg) (devhostcfg-hot-reload-path cfg))))))
 
   ;; Attach dev-host security, CSP, caching, and optional COOP/COEP headers to resp.
   (def- apply-dev-headers ((resp wt/WebResp) (cfg DevHostCfg) (etag str) (nonce str)) -> wt/WebResp
@@ -192,142 +168,63 @@
     (acceptor (pid sym))
     (hub (pid DevHubCmd)))
 
-  ;; Remove a client PID from a list of WebSocket client PIDs.
-  (def- remove-ws-pid ((xs (list (pid DevWsMsg))) (p (pid DevWsMsg)) (acc (list (pid DevWsMsg))))
-    -> (list (pid DevWsMsg))
-    (cond
-      ((null xs) (reverse acc))
-      ((equal (car xs) p) (remove-ws-pid (cdr xs) p acc))
-      (t (remove-ws-pid (cdr xs) p (cons (car xs) acc)))))
-
-  ;; Broadcast a reload JSON payload to every connected WebSocket client actor.
-  (def- broadcast-ws-loop ((xs (list (pid DevWsMsg))) (msg str) (cnt i64)) -> i64 !actors
-    (if (null xs)
-      cnt
-      (progn
-        (send (car xs) (DevWsSendText msg))
-        (broadcast-ws-loop (cdr xs) msg (fx+ cnt 1)))))
-
-  ;; Send DevWsClose to every connected WebSocket client actor on shutdown.
-  (def- close-ws-clients ((xs (list (pid DevWsMsg)))) -> bool !actors
-    (if (null xs)
-      t
-      (progn
-        (send (car xs) (DevWsClose))
-        (close-ws-clients (cdr xs)))))
-
   ;; Single-owner DevReloadHub event loop tracking live WS clients with automatic DOWN cleanup.
   (def- hub-loop ((clients (list (pid DevWsMsg)))) -> bool !actors
     (recv-match
-      ((DevHubJoin c)
-       (monitor c)
-       (hub-loop (cons c (remove-ws-pid clients c nil))))
-      ((DevHubLeave c)
-       (hub-loop (remove-ws-pid clients c nil)))
+      ((DevHubJoin c) (monitor c) (hub-loop (cons c (dr/dev-pid-remove clients c nil))))
+      ((DevHubLeave c) (hub-loop (dr/dev-pid-remove clients c nil)))
       ((DevHubNotify ref ver reply)
        (let* ((payload (cat "{\"type\":\"reload\",\"version\":" (json/quote-str ver) "}"))
-              (cnt (broadcast-ws-loop clients payload 0)))
+              (cnt (dr/dev-send-all clients (DevWsSendText payload) 0)))
          (send reply (DevHubAck ref cnt))
          (hub-loop clients)))
-      ((DevHubCount ref reply)
-       (send reply (DevHubAck ref (len clients)))
-       (hub-loop clients))
-      ((DevHubStop)
-       (close-ws-clients clients)
-       t)
-      ((list 'down from _reason)
-       (hub-loop (remove-ws-pid clients from nil)))))
+      ((DevHubCount ref reply) (send reply (DevHubAck ref (len clients))) (hub-loop clients))
+      ((DevHubStop) (dr/dev-send-all clients (DevWsClose) 0) t)
+      ((list 'down from _reason) (hub-loop (dr/dev-pid-remove clients from nil)))))
 
   ;; Start a DevReloadHub actor that fans out hot-reload notifications to WebSocket clients.
-  (def dev-reload-hub-start () -> (pid DevHubCmd) !actors
-    (spawn (lambda () (hub-loop nil)) nil))
+  (def dev-reload-hub-start () -> (pid DevHubCmd) !actors (spawn (lambda () (hub-loop nil)) nil))
 
   ;; Wait for a DevHubAck matching ref within timeout-ms, ignoring stale replies.
   (def- wait-hub-ack ((ref i64) (dl-ns i64)) -> i64 (!io !actors)
     (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
-      (if (fx<= rem-ms 0)
-        0
+      (if (fx<= rem-ms 0) 0
         (recv-match
           ((DevHubAck r cnt) (if (fx= r ref) cnt (wait-hub-ack ref dl-ns)))
           ((:after rem-ms) 0)))))
 
   ;; Push a hot-reload notification with version to all connected WebSocket clients; returns count notified.
   (def dev-reload-notify ((hub (pid DevHubCmd)) (version str)) -> i64 (!io !actors)
-    (let* ((ref (net/acr-monotonic-ns))
-           ((me (pid DevHubReply)) (self)))
+    (let* ((ref (net/acr-monotonic-ns)) ((me (pid DevHubReply)) (self)))
       (send hub (DevHubNotify ref version me))
       (wait-hub-ack ref (fx+ ref 2000000000))))
 
   ;; Query the number of currently connected WebSocket reload clients on hub.
   (def dev-reload-client-count ((hub (pid DevHubCmd))) -> i64 (!io !actors)
-    (let* ((ref (net/acr-monotonic-ns))
-           ((me (pid DevHubReply)) (self)))
+    (let* ((ref (net/acr-monotonic-ns)) ((me (pid DevHubReply)) (self)))
       (send hub (DevHubCount ref me))
       (wait-hub-ack ref (fx+ ref 2000000000))))
 
   ;; Gracefully stop a DevReloadHub actor and close all registered WebSocket clients.
-  (def dev-reload-hub-stop ((hub (pid DevHubCmd))) -> bool !actors
-    (send hub (DevHubStop))
-    t)
-
-  ;; Write all bytes of data to fd within timeout-ms, looping on partial writes.
-  (def- write-all-tcp ((fd i64) (data str) (off i64) (n i64) (timeout-ms i64)) -> bool !io
-    (if (fx>= off n)
-      t
-      (let* ((chunk (if (fx= off 0) data (sub data off n)))
-             (w (net/acr-tcp-write-opt fd chunk timeout-ms)))
-        (if (or (null w) (fx<= w 0))
-          nil
-          (write-all-tcp fd data (fx+ off w) n timeout-ms)))))
+  (def dev-reload-hub-stop ((hub (pid DevHubCmd))) -> bool !actors (send hub (DevHubStop)) t)
 
   ;; Write one SSE event frame to an already-open TCP socket fd.
   (def dev-host-write-sse-event ((fd i64) (event str) (data str) (id str) (timeout-ms i64)) -> bool !io
     (match (sse/sse-event-bytes event data id)
       ((res/Err _) nil)
-      ((res/Ok wire) (write-all-tcp fd wire 0 (len wire) timeout-ms))))
+      ((res/Ok wire) (dr/dev-write-all-tcp fd wire 0 (len wire) timeout-ms))))
 
   ;; Stream a list of (event, data, id) SSE tuples over TCP fd after sending hardened SSE headers.
   (def- send-sse-loop ((fd i64) (evs (list (tuple str str str))) (timeout-ms i64)) -> bool !io
-    (if (null evs)
-      t
+    (if (null evs) t
       (let ((ev (car evs)))
         (if (dev-host-write-sse-event fd (at ev 0) (at ev 1) (at ev 2) timeout-ms)
-          (send-sse-loop fd (cdr evs) timeout-ms)
-          nil))))
+          (send-sse-loop fd (cdr evs) timeout-ms) nil))))
 
   ;; Send HTTP/1.1 200 OK SSE headers followed by all encoded events over TCP fd.
   (def dev-host-send-sse ((fd i64) (events (list (tuple str str str))) (timeout-ms i64)) -> bool !io
     (let ((head (sse/sse-resp-head-bytes)))
-      (if (write-all-tcp fd head 0 (len head) timeout-ms)
-        (send-sse-loop fd events timeout-ms)
-        nil)))
-
-  ;; Read HTTP/1.1 request headers until "\r\n\r\n" in O(N) using chunk accumulation and a 3-byte overlap tail.
-  (def- read-h1-head-go ((fd i64) (chunks (list str)) (probe str) (tot i64) (max-bytes i64) (dl-ns i64))
-      -> (res/Result (pair str i64) i64) !io
-    (let ((phit (if (fx> (len probe) 0) (string-find probe "\r\n\r\n" 0) -1)))
-      (cond
-        ((fx>= phit 0)
-         (let ((hit (fx+ (fx- tot (len probe)) phit)))
-           (if (fx> hit max-bytes)
-             (res/Err 431)
-             (res/Ok (cons (if (null (cdr chunks)) (car chunks) (bytes-concat (reverse chunks))) hit)))))
-        ((fx>= tot max-bytes) (res/Err 431))
-        (t
-         (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
-           (if (fx<= rem-ms 0)
-             (res/Err 408)
-             (let ((chunk (net/acr-tcp-read-opt fd 4096 rem-ms)))
-               (if (or (null chunk) (fx= (len chunk) 0))
-                 (res/Err 0)
-                 (let* ((pn (len probe))
-                        (tail (if (fx> pn 3) (sub probe (fx- pn 3) pn) probe))
-                        (next-probe (if (fx= (len tail) 0) chunk (cat tail chunk))))
-                   (read-h1-head-go fd (cons chunk chunks) next-probe (fx+ tot (len chunk)) max-bytes dl-ns))))))))))
-
-  ;; Read HTTP/1.1 request headers until "\r\n\r\n" up to max-bytes within dl-ns.
-  (def- read-h1-head ((fd i64) (buf str) (max-bytes i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
-    (read-h1-head-go fd (if (fx= (len buf) 0) nil (list buf)) buf (len buf) max-bytes dl-ns))
+      (if (dr/dev-write-all-tcp fd head 0 (len head) timeout-ms) (send-sse-loop fd events timeout-ms) nil)))
 
   ;; Accumulate incoming WebSocket chunks in O(N) until at least need bytes arrive, draining hub pushes and idle deadline.
   (def- ws-read-until ((fd i64) (chunks (list str)) (tot i64) (need i64) (idle-ns i64)) -> (? str) (!io !actors)
@@ -349,23 +246,18 @@
     (recv-match
       ((DevWsSendText txt)
        (let ((frame (ws/ws-encode-frame t (ws/WS-OP-TEXT) txt)))
-         (if (write-all-tcp fd frame 0 (len frame) 2000)
+         (if (dr/dev-write-all-tcp fd frame 0 (len frame) 2000)
            (if (fx>= (net/acr-monotonic-ns) idle-ns) t (drain-ws-pushes fd idle-ns))
            nil)))
-      ((DevWsClose)
-       (let ((cf (ws/ws-encode-frame t (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload 1000 "shutdown"))))
-         (write-all-tcp fd cf 0 (len cf) 500)
-         nil))
+      ((DevWsClose) (ws-send-control fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload 1000 "shutdown")) nil)
       ((:after 0) t)))
 
   ;; Allow 60 seconds between complete inbound frames, including the first frame after upgrade.
-  (def- ws-idle-deadline () -> i64 !io
-    (fx+ (net/acr-monotonic-ns) 60000000000))
+  (def- ws-idle-deadline () -> i64 !io (fx+ (net/acr-monotonic-ns) 60000000000))
 
   ;; Write one control frame within the shutdown response budget.
   (def- ws-send-control ((fd i64) (op i64) (payload str)) -> bool !io
-    (let ((frame (ws/ws-encode-frame t op payload)))
-      (write-all-tcp fd frame 0 (len frame) 500)))
+    (let ((frame (ws/ws-encode-frame t op payload))) (dr/dev-write-all-tcp fd frame 0 (len frame) 500)))
 
   ;; Service control frames and validate messages, without dispatching any client data.
   (def- ws-conn-loop ((fd i64) (buf str) (frag ws/WsFragment) (idle-ns i64)) -> bool (!io !actors)
@@ -377,19 +269,13 @@
        (match (ws/ws-decode-message-frame buf t 65536 frag)
          ((ws/WsNeedMore need)
           (let ((filled (ws-read-until fd (if (fx= (len buf) 0) nil (list buf)) (len buf) need idle-ns)))
-            (cond
-              ((null filled) nil)
-              ((fx= (len filled) 0) t)
-              (t (ws-conn-loop fd filled frag idle-ns)))))
-         ((ws/WsErr code msg)
-          (ws-send-control fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code msg)))
+            (cond ((null filled) nil) ((fx= (len filled) 0) t) (t (ws-conn-loop fd filled frag idle-ns)))))
+         ((ws/WsErr code msg) (ws-send-control fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code msg)))
          ((ws/WsFrame f consumed)
           (match (ws/ws-fragment-step frag f 65536)
-            ((res/Err code)
-             (ws-send-control fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code "invalid message")))
+            ((res/Err code) (ws-send-control fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code "invalid message")))
             ((res/Ok next)
-             (let ((op (ws/wsframedata-opcode f))
-                   (pl (ws/wsframedata-payload f)))
+             (let ((op (ws/wsframedata-opcode f)) (pl (ws/wsframedata-payload f)))
                (cond
                  ((fx= op (ws/WS-OP-CLOSE)) (ws-send-control fd op pl))
                  ((and (fx= op (ws/WS-OP-PING)) (not (ws-send-control fd (ws/WS-OP-PONG) pl))) nil)
@@ -398,15 +284,14 @@
   ;; Handle one accepted TCP connection: upgrade /__alien_dev/ws to RFC 6455 or serve static/Wasm HTTP.
   (def- handle-dev-conn ((fd i64) (cfg DevHostCfg) (hub (pid DevHubCmd))) -> bool (!io !actors)
     (let ((dl-ns (fx+ (net/acr-monotonic-ns) 5000000000)))
-      (match (read-h1-head fd "" (wt/WEB-MAX-HEADER-BYTES) dl-ns)
+      (match (dr/dev-read-h1-head fd "" (wt/WEB-MAX-HEADER-BYTES) dl-ns)
         ((res/Err _) nil)
         ((res/Ok ph)
-         (let* ((buf (car ph))
-                (hend (cdr ph)))
+         (let ((buf (car ph)) (hend (cdr ph)))
            (match (srv/web-parse-h1-request buf hend)
              ((res/Err st)
               (let ((wire (cat "HTTP/1.1 " (str st) " " (wt/http-status-reason st) "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")))
-                (write-all-tcp fd wire 0 (len wire) 2000)))
+                (dr/dev-write-all-tcp fd wire 0 (len wire) 2000)))
              ((res/Ok h)
               (let* ((req (wt/make-webreq (wt/ProtoH1) (srv/h1head-method h) (srv/h1head-path h)
                             (srv/h1head-raw-query h) (srv/h1head-authority h) (srv/h1head-headers h)
@@ -417,100 +302,48 @@
                   (if (not (req-host-ok-p req))
                     (let ((wire (ws/ws-upgrade-error-response-bytes
                                   (wt/WebErrForbidden "Host not permitted by dev-host allowlist"))))
-                      (write-all-tcp fd wire 0 (len wire) 2000))
+                      (dr/dev-write-all-tcp fd wire 0 (len wire) 2000))
                     (match (ws/ws-upgrade-validate req (devhostcfg-allowed-origins cfg))
                       ((res/Err e)
                        (let ((wire (ws/ws-upgrade-error-response-bytes e)))
-                         (write-all-tcp fd wire 0 (len wire) 2000)))
+                         (dr/dev-write-all-tcp fd wire 0 (len wire) 2000)))
                       ((res/Ok accept-key)
                        (let ((resp101 (ws/ws-upgrade-response-bytes accept-key))
                              (extra (sub buf (srv/h1head-body-start h) (len buf)))
                              ((me (pid DevWsMsg)) (self)))
-                         (if (write-all-tcp fd resp101 0 (len resp101) 2000)
-                           (progn
-                             (send hub (DevHubJoin me))
-                             (ws-conn-loop fd extra (ws/ws-fragment-new) (ws-idle-deadline))
-                             (send hub (DevHubLeave me))
-                             t)
+                         (if (dr/dev-write-all-tcp fd resp101 0 (len resp101) 2000)
+                           (progn (send hub (DevHubJoin me))
+                                  (ws-conn-loop fd extra (ws/ws-fragment-new) (ws-idle-deadline))
+                                  (send hub (DevHubLeave me)) t)
                            nil)))))
                   (let* ((env (wt/make-reqenv 0 (fx/ (net/acr-monotonic-ns) 1000000) "" nil "" ""))
                          (resp (dev-host-handle-req cfg req env))
                          (is-head (equal (wt/webreq-method req) "HEAD")))
                     (match (srv/web-serialize-h1-response resp is-head nil)
                       ((res/Err _) nil)
-                      ((res/Ok wire) (write-all-tcp fd wire 0 (len wire) 2000)))))))))))))
-
-  ;; Close the socket once its worker can no longer use it.
-  (def- dev-reap-conn ((active (map (pid sym) i64)) (p (pid sym))) -> (map (pid sym) i64) !io
-    (let ((fd (get active p)))
-      (if (null fd) active (progn (net/acr-tcp-close fd) (del active p)))))
-
-  ;; Drain all queued DOWN notifications non-blockingly (selective receive preserves stop).
-  (def- dev-reap-pending-downs ((active (map (pid sym) i64))) -> (map (pid sym) i64) (!io !actors)
-    (recv-match
-      ((list 'down p _reason) (dev-reap-pending-downs (dev-reap-conn active p)))
-      ((:after 0) active)))
-
-  ;; Interrupt any remaining pre-upgrade or upgraded workers when the server stops.
-  (def- dev-kill-workers ((ps (list (pid sym)))) -> bool !actors
-    (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (dev-kill-workers (cdr ps)))))
-
-  ;; Finish shutdown only after all worker-owned I/O has stopped.
-  (def- dev-drain-workers ((active (map (pid sym) i64))) -> bool (!io !actors)
-    (if (fx= (len active) 0)
-      t
-      (recv-match
-        ((list 'down p _reason) (dev-drain-workers (dev-reap-conn active p))))))
-
-  ;; Give the hub's Close broadcasts time to finish before killing remaining workers.
-  (def- dev-stop-workers ((active (map (pid sym) i64)) (deadline i64)) -> bool (!io !actors)
-    (if (fx= (len active) 0)
-      t
-      (let ((rem (fx/ (fx- deadline (net/acr-monotonic-ns)) 1000000)))
-        (if (fx<= rem 0)
-          (progn (dev-kill-workers (map-keys active)) (dev-drain-workers active))
-          (recv-match
-            ((list 'down p _reason) (dev-stop-workers (dev-reap-conn active p) deadline))
-            ((:after rem) (dev-stop-workers active deadline)))))))
+                      ((res/Ok wire) (dr/dev-write-all-tcp fd wire 0 (len wire) 2000)))))))))))))
 
   ;; Limit the server to 64 live TCP workers, including WebSocket upgrades and pending headers.
   (def- dev-acceptor-loop ((lfd i64) (cfg DevHostCfg) (hub (pid DevHubCmd))
                           (active (map (pid sym) i64))) -> bool (!io !actors)
     (recv-match
-      ('stop
-       (net/acr-tcp-close lfd)
-       (dev-stop-workers active (fx+ (net/acr-monotonic-ns) 100000000)))
-      ((list 'down p _reason)
-       (dev-acceptor-loop lfd cfg hub (dev-reap-conn active p)))
+      ('stop (net/acr-tcp-close lfd) (dr/dev-stop-workers active (fx+ (net/acr-monotonic-ns) 100000000)))
+      ((list 'down p _reason) (dev-acceptor-loop lfd cfg hub (dr/dev-reap-worker active p)))
       ((:after 0)
        (let ((cfd (net/acr-tcp-accept-opt lfd 50)))
          (if (null cfd)
            (dev-acceptor-loop lfd cfg hub active)
-           (let ((a1 (if (fx>= (len active) 64)
-                       (dev-reap-pending-downs active)
-                       active)))
+           (let ((a1 (if (fx>= (len active) 64) (dr/dev-reap-pending-downs active) active)))
              (if (fx>= (len a1) 64)
-               (progn
-                 (net/acr-tcp-close cfd)
-                 (dev-acceptor-loop lfd cfg hub a1))
+               (progn (net/acr-tcp-close cfd) (dev-acceptor-loop lfd cfg hub a1))
                (let (((p (pid sym)) (spawn (lambda () (handle-dev-conn cfd cfg hub)) nil)))
                  (monitor p)
                  (dev-acceptor-loop lfd cfg hub (put a1 p cfd))))))))))
 
   ;; Build the effective DevHostCfg with default loopback Origin allowlist for bound port bp when empty.
   (def- cfg-with-bound-origins ((cfg DevHostCfg) (bp i64)) -> DevHostCfg
-    (if (not (null (devhostcfg-allowed-origins cfg)))
-      cfg
-      (let ((ps (str bp)))
-        (make-devhostcfg
-          (devhostcfg-assets cfg)
-          (devhostcfg-contents cfg)
-          (devhostcfg-enable-wasm-csp cfg)
-          (devhostcfg-enable-coop-coep cfg)
-          (list (cat "http://localhost:" ps)
-                (cat "http://127.0.0.1:" ps)
-                (cat "http://[::1]:" ps))
-          (devhostcfg-hot-reload-path cfg)))))
+    (if (not (null (devhostcfg-allowed-origins cfg))) cfg
+      (devhostcfg-with-allowed-origins cfg (dr/dev-reload-allowed-origins bp))))
 
   ;; Start a live ACR static/Wasm + RFC 6455 hot-reload dev-host server on port (0 for ephemeral).
   (def dev-host-ws-start ((port i64) (cfg DevHostCfg)) -> (res/Result DevHostServer str) (!io !actors)

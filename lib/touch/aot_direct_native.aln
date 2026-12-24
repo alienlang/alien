@@ -124,74 +124,61 @@
         (if (null dt) nil (extract-state-dtys (cdr fs) (cons dt acc))))))
   ;; Allocate a fresh sanitized local variable name `_v<N>`.
   (def- fresh-var ((st DSt)) -> (pair DSt str)
-    (let ((k (dst-next-var st)))
-      (cons (make-dst (fx+ k 1) (dst-used-st-fields st) (dst-list-ids st) (dst-vnodes st) (dst-nodes st)
-                      (dst-expr-cap st) (dst-work-est st) (dst-arena-est st) (dst-used-st-whole st))
-            (cat "_v" (str k)))))
+    (let ((k (dst-next-var st))) (cons (dst-with-next-var st (fx+ k 1)) (cat "_v" (str k)))))
   ;; Record a State field index read from `_st` so flat-init emits only referenced local vals.
   (def- record-st-field ((st DSt) (fidx i64)) -> DSt
-    (if (has (dst-used-st-fields st) fidx) st
-      (make-dst (dst-next-var st) (put (dst-used-st-fields st) fidx t) (dst-list-ids st) (dst-vnodes st) (dst-nodes st)
-                (dst-expr-cap st) (dst-work-est st) (dst-arena-est st) (dst-used-st-whole st))))
+    (if (has (dst-used-st-fields st) fidx) st (dst-with-used-st-fields st (put (dst-used-st-fields st) fidx t))))
   ;; Mark that whole `_st` or `<App>DirectState` is referenced as a value (requires DirectState class).
-  (def- mark-st-whole ((st DSt)) -> DSt
-    (if (dst-used-st-whole st) st
-      (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-vnodes st) (dst-nodes st)
-                (dst-expr-cap st) (dst-work-est st) (dst-arena-est st) t)))
+  (def- mark-st-whole ((st DSt)) -> DSt (if (dst-used-st-whole st) st (dst-with-used-st-whole st t)))
   ;; Charge conservative canonical per-turn work (<= 400k of 1M) and C frame-arena bytes (<= 1 MiB of 4 MiB).
   (def- charge-res ((st DSt) (u i64) (ab i64)) -> (? DSt)
     (let ((w (fx+ (dst-work-est st) u)) (a (fx+ (dst-arena-est st) ab)))
       (if (or (fx> w 400000) (fx> a 1048576)) nil
-        (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-vnodes st) (dst-nodes st)
-                  (dst-expr-cap st) w a (dst-used-st-whole st)))))
-  ;; Increment visited AST node counter and charge per-node canonical work/arena (fails closed at > expr-cap/512).
-  (def- bump-nodes ((st DSt)) -> (? DSt)
-    (let ((n (fx+ (dst-nodes st) 1)) (w (fx+ (dst-work-est st) 32)) (a (fx+ (dst-arena-est st) 96)))
-      (if (or (fx> n (dst-expr-cap st)) (fx> w 400000) (fx> a 1048576)) nil
-        (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-vnodes st) n
-                  (dst-expr-cap st) w a (dst-used-st-whole st)))))
-  ;; Increment emitted VNode counter (strict cap <= 64 to keep DirectView Composable well below JVM 64 KB method limit).
-  (def- bump-vnodes ((st DSt)) -> (? DSt)
-    (let ((vn (fx+ (dst-vnodes st) 1)) (n (fx+ (dst-nodes st) 1))
+        (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-vnodes st)
+          (dst-nodes st) (dst-expr-cap st) w a (dst-used-st-whole st)))))
+  ;; Increment visited AST node counter (and optionally vnodes) while charging canonical work/arena.
+  (def- bump-counts ((st DSt) (add-vn bool)) -> (? DSt)
+    (let ((vn (if add-vn (fx+ (dst-vnodes st) 1) (dst-vnodes st))) (n (fx+ (dst-nodes st) 1))
           (w (fx+ (dst-work-est st) 32)) (a (fx+ (dst-arena-est st) 96)))
-      (if (or (fx> vn 64) (fx> n (dst-expr-cap st)) (fx> w 400000) (fx> a 1048576)) nil
-        (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) vn n
-                  (dst-expr-cap st) w a (dst-used-st-whole st)))))
-  ;; Update DSt expr-cap without altering other counters.
-  (def- set-expr-cap ((st DSt) (cap i64)) -> DSt
-    (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-vnodes st) (dst-nodes st)
-              cap (dst-work-est st) (dst-arena-est st) (dst-used-st-whole st)))
-  ;; Fetch nth DVal from a list (nil if out of bounds).
-  (def- nth-dval ((xs (list DVal)) (i i64)) -> (? DVal)
-    (cond ((null xs) nil) ((fx= i 0) (car xs)) (t (nth-dval (cdr xs) (fx- i 1)))))
-  ;; Fetch nth DTy from a list (nil if out of bounds).
-  (def- nth-dty ((xs (list DTy)) (i i64)) -> (? DTy)
-    (cond ((null xs) nil) ((fx= i 0) (car xs)) (t (nth-dty (cdr xs) (fx- i 1)))))
+      (if (or (and add-vn (fx> vn 64)) (fx> n (dst-expr-cap st)) (fx> w 400000) (fx> a 1048576)) nil
+        (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) vn n (dst-expr-cap st) w a (dst-used-st-whole st)))))
+  ;; Increment visited AST node counter and charge per-node canonical work/arena (fails closed at > expr-cap/512).
+  (def- bump-nodes ((st DSt)) -> (? DSt) (bump-counts st nil))
+  ;; Increment emitted VNode counter (strict cap <= 64 to keep DirectView Composable well below JVM 64 KB method limit).
+  (def- bump-vnodes ((st DSt)) -> (? DSt) (bump-counts st t))
+  ;; Fetch nth item from a list (nil if out of bounds).
+  (def- (nth-opt a) ((xs (list a)) (i i64)) -> (? a)
+    (cond ((null xs) nil) ((fx= i 0) (car xs)) (t (nth-opt (cdr xs) (fx- i 1)))))
   ;; ---------------------------------------------------------------------------
-  ;; Call-graph acyclicity check (DFS over reachable functions from roots)
+  ;; Generic MirExpr AST fold & call-graph acyclicity check
   ;; ---------------------------------------------------------------------------
+  ;; Pre-order fold over all subexpressions of MirExpr e with pure visitor fn.
+  (def- (fold-mir-expr a) ((e fe/MirExpr) (acc a) (visit (fn (fe/MirExpr a) a !pure))) -> a
+    (let ((acc1 (funcall visit e acc)))
+      (match e
+        ((fe/MELet bs b) (fold-mir-expr b (fold-mir-binds bs acc1 visit) visit))
+        ((fe/MEIf c t1 e1) (fold-mir-expr e1 (fold-mir-expr t1 (fold-mir-expr c acc1 visit) visit) visit))
+        ((fe/MEAnd xs) (fold-mir-list xs acc1 visit))
+        ((fe/MEOr xs) (fold-mir-list xs acc1 visit))
+        ((fe/MENot x) (fold-mir-expr x acc1 visit))
+        ((fe/MEBinOp _ x y) (fold-mir-expr y (fold-mir-expr x acc1 visit) visit))
+        ((fe/MEStrOp _ xs) (fold-mir-list xs acc1 visit))
+        ((fe/MEPrim _ xs) (fold-mir-list xs acc1 visit))
+        ((fe/MEMkStruct _ _ xs) (fold-mir-list xs acc1 visit))
+        ((fe/MEStructGet o _ _) (fold-mir-expr o acc1 visit))
+        ((fe/MEMkVNode _ k pr bd ch sy ex) (fold-mir-list (list k pr bd ch sy ex) acc1 visit))
+        ((fe/MECall _ _ xs _ _) (fold-mir-list xs acc1 visit))
+        (_ acc1))))
+  ;; Fold pure visitor over a MirBind list.
+  (def- (fold-mir-binds a) ((bs (list fe/MirBind)) (acc a) (visit (fn (fe/MirExpr a) a !pure))) -> a
+    (if (null bs) acc (fold-mir-binds (cdr bs) (fold-mir-expr (fe/mirbind-val (car bs)) acc visit) visit)))
+  ;; Fold pure visitor over a MirExpr list.
+  (def- (fold-mir-list a) ((xs (list fe/MirExpr)) (acc a) (visit (fn (fe/MirExpr a) a !pure))) -> a
+    (if (null xs) acc (fold-mir-list (cdr xs) (fold-mir-expr (car xs) acc visit) visit)))
   ;; Collect all direct MECall fn-idx targets inside an expression.
   (def- expr-callees ((e fe/MirExpr) (acc (list i64))) -> (list i64)
-    (match e
-      ((fe/MELet bs b) (expr-callees b (binds-callees bs acc)))
-      ((fe/MEIf c t1 e1) (expr-callees e1 (expr-callees t1 (expr-callees c acc))))
-      ((fe/MEAnd xs) (exprs-callees xs acc))
-      ((fe/MEOr xs) (exprs-callees xs acc))
-      ((fe/MENot a) (expr-callees a acc))
-      ((fe/MEBinOp _ a b) (expr-callees b (expr-callees a acc)))
-      ((fe/MEStrOp _ xs) (exprs-callees xs acc))
-      ((fe/MEPrim _ xs) (exprs-callees xs acc))
-      ((fe/MEMkStruct _ _ xs) (exprs-callees xs acc))
-      ((fe/MEStructGet o _ _) (expr-callees o acc))
-      ((fe/MEMkVNode _ k pr bd ch sy ex) (exprs-callees (list k pr bd ch sy ex) acc))
-      ((fe/MECall _ fidx xs _ _) (exprs-callees xs (cons fidx acc)))
-      (_ acc)))
-  ;; Collect direct callees across a MirBind list.
-  (def- binds-callees ((bs (list fe/MirBind)) (acc (list i64))) -> (list i64)
-    (if (null bs) acc (binds-callees (cdr bs) (expr-callees (fe/mirbind-val (car bs)) acc))))
-  ;; Collect direct callees across a MirExpr list.
-  (def- exprs-callees ((xs (list fe/MirExpr)) (acc (list i64))) -> (list i64)
-    (if (null xs) acc (exprs-callees (cdr xs) (expr-callees (car xs) acc))))
+    (fold-mir-expr e acc (lambda ((n fe/MirExpr) (a (list i64))) -> (list i64)
+                           (match n ((fe/MECall _ fidx _ _ _) (cons fidx a)) (_ a)))))
   ;; DFS cycle check returning updated done-map or nil if a cycle or unknown callee exists.
   (def- check-acyclic-fn ((fidx i64) (fmap (map i64 fe/MirFn))
                           (active (map i64 bool)) (done (map i64 bool))) -> (? (map i64 bool))
@@ -286,6 +273,29 @@
              (DOk st1 (make-dval (DTBool) (cat "(" (dval-kt a) " " kop " " (dval-kt b) ")")
                                  sw-ex nil 0 0 0 nil nil 0 -1 nil)))))
         (t (DFail)))))
+  ;; Replace ty, kt, sw, and state-fields of DVal v in a single allocation while preserving all static bounds.
+  (def- dval-rebind-full ((v DVal) (ty DTy) (kt str) (sw str) (sfs (list DVal))) -> DVal
+    (make-dval ty kt sw (dval-has-ci v) (dval-ci v) (dval-min-i v) (dval-max-i v)
+      (dval-has-cb v) (dval-cb v) (dval-max-sb v) (dval-exact-sb v) sfs))
+  ;; Replace kt and sw code strings of DVal v in a single allocation while preserving all static bounds.
+  (def- dval-rebind ((v DVal) (kt str) (sw str)) -> DVal
+    (dval-rebind-full v (dval-ty v) kt sw (dval-state-fields v)))
+  ;; Wrap lowered DVal rv in Kotlin `run { k-pre rv }` and Swift typed closure `({ () -> T in s-pre return rv }())`.
+  (def- dval-wrap-block ((ctx DCtx) (k-pre str) (s-pre str) (rv DVal)) -> DVal
+    (let ((sw-t (match (dval-ty rv) ((DTState) (cat (dctx-app ctx) "DirectState")) (_ (sw-dty (dval-ty rv))))))
+      (dval-rebind rv (cat "run { " k-pre (dval-kt rv) " }")
+        (cat "({ () -> " sw-t " in " s-pre "return " (dval-sw rv) " }())"))))
+  ;; Lower one leaf (non-cat) expression inside a str-cat tree, charging leaves <= 64.
+  (def- lower-str-cat-leaf ((e fe/MirExpr) (ctx DCtx) (env (map str DBind)) (st DSt)
+                            (depth i64) (leaves i64) (k-acc (list str)) (s-acc (list str))) -> CatRes
+    (match (lower-expr e ctx env st depth)
+      ((DFail) (CatFail))
+      ((DOk st1 v)
+       (let ((nl (fx+ leaves 1)))
+         (if (or (not (dty-eq? (dval-ty v) (DTStr))) (fx> nl 64)) (CatFail)
+           (CatOk st1 (dval-max-sb v) (dval-exact-sb v) nl
+                  (if (null k-acc) (cons (dval-kt v) k-acc) (cons (dval-kt v) (cons " + " k-acc)))
+                  (cons (cat "\\(" (dval-sw v) ")") s-acc)))))))
   ;; Lower one expression inside a str-cat tree, charging canonical work/arena and capping leaves <= 64.
   (def- lower-str-cat-node ((e fe/MirExpr) (ctx DCtx) (env (map str DBind)) (st DSt)
                             (depth i64) (leaves i64) (k-acc (list str)) (s-acc (list str))) -> CatRes
@@ -293,25 +303,9 @@
       ((fe/MEStrOp op sub)
        (if (equal op "cat")
          (let ((st0 (bump-nodes st)))
-           (if (null st0) (CatFail)
-             (lower-str-cat-args sub ctx env st0 depth nil 0 0 leaves k-acc s-acc)))
-         (match (lower-expr e ctx env st depth)
-           ((DFail) (CatFail))
-           ((DOk st1 v)
-            (let ((nl (fx+ leaves 1)))
-              (if (or (not (dty-eq? (dval-ty v) (DTStr))) (fx> nl 64)) (CatFail)
-                (CatOk st1 (dval-max-sb v) (dval-exact-sb v) nl
-                       (if (null k-acc) (cons (dval-kt v) k-acc) (cons (dval-kt v) (cons " + " k-acc)))
-                       (cons (cat "\\(" (dval-sw v) ")") s-acc))))))))
-      (_
-       (match (lower-expr e ctx env st depth)
-         ((DFail) (CatFail))
-         ((DOk st1 v)
-          (let ((nl (fx+ leaves 1)))
-            (if (or (not (dty-eq? (dval-ty v) (DTStr))) (fx> nl 64)) (CatFail)
-              (CatOk st1 (dval-max-sb v) (dval-exact-sb v) nl
-                     (if (null k-acc) (cons (dval-kt v) k-acc) (cons (dval-kt v) (cons " + " k-acc)))
-                     (cons (cat "\\(" (dval-sw v) ")") s-acc)))))))))
+           (if (null st0) (CatFail) (lower-str-cat-args sub ctx env st0 depth nil 0 0 leaves k-acc s-acc)))
+         (lower-str-cat-leaf e ctx env st depth leaves k-acc s-acc)))
+      (_ (lower-str-cat-leaf e ctx env st depth leaves k-acc s-acc))))
   ;; Fold args of one unflattened MEStrOp "cat", charging canonical intermediate work & frame-arena allocations.
   (def- lower-str-cat-args ((xs (list fe/MirExpr)) (ctx DCtx) (env (map str DBind)) (st DSt)
                             (depth i64) (started bool) (cur-sb i64) (cur-esb i64) (leaves i64)
@@ -391,42 +385,27 @@
        (cons st (cons env (cons (bytes-concat (reverse k-acc)) (bytes-concat (reverse s-acc))))))
       ((or (null ps) (null vs)) nil)
       (t
-       (let* ((nm (fe/mirparam-name (car ps)))
-              (v (car vs)) (pr (fresh-var st)) (st1 (car pr)) (loc (cdr pr))
-              (bv (make-dval (dval-ty v) loc loc (dval-has-ci v) (dval-ci v)
-                             (dval-min-i v) (dval-max-i v) (dval-has-cb v) (dval-cb v)
-                             (dval-max-sb v) (dval-exact-sb v) (dval-state-fields v)))
-              (env1 (if (equal nm "_") env (put env nm (make-dbind nm loc bv))))
-              (kl (cat "val " loc " = " (dval-kt v) "; "))
-              (sl (cat "let " loc " = " (dval-sw v) "; ")))
-         (bind-params (cdr ps) (cdr vs) env1 st1 (cons kl k-acc) (cons sl s-acc))))))
+       (let* ((nm (fe/mirparam-name (car ps))) (v (car vs)) (pr (fresh-var st)) (loc (cdr pr))
+              (env1 (if (equal nm "_") env (put env nm (make-dbind nm loc (dval-rebind v loc loc))))))
+         (bind-params (cdr ps) (cdr vs) env1 (car pr)
+                      (cons (cat "val " loc " = " (dval-kt v) "; ") k-acc)
+                      (cons (cat "let " loc " = " (dval-sw v) "; ") s-acc))))))
   ;; Lower sequential MELet bindings wrapping final expression in Kotlin run {} / Swift closure.
   (def- lower-let-expr ((bs (list fe/MirBind)) (body fe/MirExpr) (ctx DCtx) (env (map str DBind))
                         (st DSt) (depth i64) (k-acc (list str)) (s-acc (list str))) -> DRes
     (if (null bs)
       (match (lower-expr body ctx env st depth)
         ((DFail) (DFail))
-        ((DOk st1 rv)
-         (let ((k-pre (bytes-concat (reverse k-acc))) (s-pre (bytes-concat (reverse s-acc)))
-               (sw-t (match (dval-ty rv) ((DTState) (cat (dctx-app ctx) "DirectState")) (_ (sw-dty (dval-ty rv))))))
-           (DOk st1 (make-dval (dval-ty rv)
-                               (cat "run { " k-pre (dval-kt rv) " }")
-                               (cat "({ () -> " sw-t " in " s-pre "return " (dval-sw rv) " }())")
-                               (dval-has-ci rv) (dval-ci rv) (dval-min-i rv) (dval-max-i rv)
-                               (dval-has-cb rv) (dval-cb rv) (dval-max-sb rv) (dval-exact-sb rv)
-                               (dval-state-fields rv))))))
+        ((DOk st1 rv) (DOk st1 (dval-wrap-block ctx (bytes-concat (reverse k-acc)) (bytes-concat (reverse s-acc)) rv))))
       (let ((b (car bs)))
         (match (lower-expr (fe/mirbind-val b) ctx env st depth)
           ((DFail) (DFail))
           ((DOk st1 v)
-           (let* ((nm (fe/mirbind-name b)) (pr (fresh-var st1)) (st2 (car pr)) (loc (cdr pr))
-                  (bv (make-dval (dval-ty v) loc loc (dval-has-ci v) (dval-ci v)
-                                 (dval-min-i v) (dval-max-i v) (dval-has-cb v) (dval-cb v)
-                                 (dval-max-sb v) (dval-exact-sb v) (dval-state-fields v)))
-                  (env1 (if (equal nm "_") env (put env nm (make-dbind nm loc bv))))
-                  (kl (cat "val " loc " = " (dval-kt v) "; "))
-                  (sl (cat "let " loc " = " (dval-sw v) "; ")))
-             (lower-let-expr (cdr bs) body ctx env1 st2 depth (cons kl k-acc) (cons sl s-acc))))))))
+           (let* ((nm (fe/mirbind-name b)) (pr (fresh-var st1)) (loc (cdr pr))
+                  (env1 (if (equal nm "_") env (put env nm (make-dbind nm loc (dval-rebind v loc loc))))))
+             (lower-let-expr (cdr bs) body ctx env1 (car pr) depth
+                             (cons (cat "val " loc " = " (dval-kt v) "; ") k-acc)
+                             (cons (cat "let " loc " = " (dval-sw v) "; ") s-acc))))))))
   ;; Flatten nested same-operator MEAnd / non-empty MEOr in O(N), capping <= 64 leaves to prevent kotlinc stack overflow.
   (def- flatten-bool-rev ((xs (list fe/MirExpr)) (is-and bool) (acc (list fe/MirExpr)) (n i64)) -> BoolFlat
     (cond
@@ -472,9 +451,9 @@
   (def- lower-top-expr ((e fe/MirExpr) (ctx DCtx) (env (map str DBind)) (st DSt)) -> DRes
     (let* ((prev-cap (dst-expr-cap st))
            (cap (min64 prev-cap (fx+ (dst-nodes st) 256))))
-      (match (lower-expr e ctx env (set-expr-cap st cap) 0)
+      (match (lower-expr e ctx env (dst-with-expr-cap st cap) 0)
         ((DFail) (DFail))
-        ((DOk st1 v) (DOk (set-expr-cap st1 prev-cap) v)))))
+        ((DOk st1 v) (DOk (dst-with-expr-cap st1 prev-cap) v)))))
   ;; Lower a pure MIR-Mob expression to typed Kotlin & Swift expressions with static bounds and strict depth cap.
   (def- lower-expr ((e fe/MirExpr) (ctx DCtx) (env (map str DBind)) (st DSt) (depth i64)) -> DRes
     (let ((st0 (if (fx> depth 16) nil (bump-nodes st)))
@@ -573,21 +552,15 @@
                  ((DFail) (DFail))
                  ((DOk st1 ov)
                   (if (not (dty-eq? (dval-ty ov) (DTState))) (DFail)
-                    (let ((ft (nth-dty (dctx-state-tys ctx) fidx)))
+                    (let ((ft (nth-opt (dctx-state-tys ctx) fidx)))
                       (if (null ft) (DFail)
-                        (let* ((fv (nth-dval (dval-state-fields ov) fidx))
+                        (let* ((fv (nth-opt (dval-state-fields ov) fidx))
                                (st2 (if direct-root (record-st-field st1 fidx) st1))
-                               (k-ref (if direct-root (cat "_st_f" (str fidx)) (cat (dval-kt ov) ".f" (str fidx)))))
-                          (DOk st2 (make-dval ft k-ref (cat (dval-sw ov) ".f" (str fidx))
-                                              (if (null fv) nil (dval-has-ci fv))
-                                              (if (null fv) 0 (dval-ci fv))
-                                              (if (null fv) (I59-MIN) (dval-min-i fv))
-                                              (if (null fv) (I59-MAX) (dval-max-i fv))
-                                              (if (null fv) nil (dval-has-cb fv))
-                                              (if (null fv) nil (dval-cb fv))
-                                              (if (null fv) (nc/AM-STR-MAX-BYTES) (dval-max-sb fv))
-                                              (if (null fv) -1 (dval-exact-sb fv))
-                                              nil)))))))))))
+                               (k-ref (if direct-root (cat "_st_f" (str fidx)) (cat (dval-kt ov) ".f" (str fidx))))
+                               (s-ref (cat (dval-sw ov) ".f" (str fidx))))
+                          (DOk st2 (if (null fv)
+                                     (make-dval ft k-ref s-ref nil 0 (I59-MIN) (I59-MAX) nil nil (nc/AM-STR-MAX-BYTES) -1 nil)
+                                     (dval-rebind-full fv ft k-ref s-ref nil))))))))))))
           ((fe/MECall _ fidx args _ _)
            (if (not (has (dctx-fn-map ctx) fidx)) (DFail)
              (let* ((callee (get (dctx-fn-map ctx) fidx))
@@ -599,15 +572,7 @@
                             (k-pre (car (cdr (cdr bp)))) (s-pre (cdr (cdr (cdr bp)))))
                        (match (lower-expr (fe/mirfn-body callee) ctx cenv st1 d1)
                          ((DFail) (DFail))
-                         ((DOk st2 rv)
-                          (let ((sw-t (match (dval-ty rv) ((DTState) (cat (dctx-app ctx) "DirectState"))
-                                        (_ (sw-dty (dval-ty rv))))))
-                            (DOk st2 (make-dval (dval-ty rv)
-                                                (cat "run { " k-pre (dval-kt rv) " }")
-                                                (cat "({ () -> " sw-t " in " s-pre "return " (dval-sw rv) " }())")
-                                                (dval-has-ci rv) (dval-ci rv) (dval-min-i rv) (dval-max-i rv)
-                                                (dval-has-cb rv) (dval-cb rv) (dval-max-sb rv) (dval-exact-sb rv)
-                                                (dval-state-fields rv)))))))))))))
+                         ((DOk st2 rv) (DOk st2 (dval-wrap-block ctx k-pre s-pre rv)))))))))))
           (_ (DFail))))))
   ;; ---------------------------------------------------------------------------
   ;; Static style, prop, bind, and VNode lowering
@@ -647,6 +612,23 @@
   ;; Construct empty default DProps.
   (def- empty-dprops () -> DProps
     (make-dprops nil "\"\"" "\"\"" nil 0 nil 0 nil 0 nil 0 nil 0 nil 0 nil 0 nil nil))
+  ;; Validate literal integer prop expression within [lo..hi], returning the integer or nil.
+  (def- lit-int-range ((e fe/MirExpr) (lo i64) (hi i64)) -> (? i64)
+    (let ((v (lit-int e))) (if (and (not (null v)) (fx>= v lo) (fx<= v hi)) v nil)))
+  ;; Lookup an override for field symbol f in alist ovs, falling back to (dprops-<f> pr).
+  (def- dprops-field-ast (pr-sym f ovs)
+    (cond
+      ((null ovs) (list (sym (cat "dprops-" (str f))) pr-sym))
+      ((eq (car (car ovs)) f) (car (cdr (car ovs))))
+      (t (dprops-field-ast pr-sym f (cdr ovs)))))
+  ;; Map each DProps field name to its override or existing getter expression.
+  (def- dprops-args-ast (pr-sym fs ovs)
+    (if (null fs) nil (cons (dprops-field-ast pr-sym (car fs) ovs) (dprops-args-ast pr-sym (cdr fs) ovs))))
+  ;; Update one or more DProps fields in a single make-dprops allocation at compile time.
+  (defmacro dprops-set (pr . ovs)
+    (cons 'make-dprops
+      (dprops-args-ast pr '(has-txt txt-kt txt-sw has-fg fg has-fs fs has-fw fw has-ml ml has-ta ta
+                            has-bg bg has-rad rad has-clip clip) ovs)))
   ;; Parse one (cons pid val) entry into DProps with strict per-kind allowlist and duplicate rejection.
   (def- parse-one-prop ((kind i64) (e fe/MirExpr) (ctx DCtx) (env (map str DBind))
                         (st DSt) (depth i64) (pr DProps) (seen (map i64 bool)))
@@ -656,102 +638,35 @@
        (if (not (and (equal op "cons") (fx= (len xs) 2))) nil
          (let ((pid (lit-int (car xs))) (ve (car (cdr xs))))
            (if (or (null pid) (has seen pid)) nil
-             (let ((seen1 (put seen pid t)))
+             (let ((seen1 (put seen pid t)) (is-txt (fx= kind (p/AM-VIEW-TEXT))))
                (cond
-                 ((and (fx= pid 100) (fx= kind (p/AM-VIEW-TEXT)))
+                 ((and (fx= pid 100) is-txt)
                   (match (lower-top-expr ve ctx env st)
                     ((DFail) nil)
                     ((DOk st1 dv)
                      (if (not (dty-eq? (dval-ty dv) (DTStr))) nil
-                       (cons st1 (cons (make-dprops t (dval-kt dv) (dval-sw dv)
-                                                    (dprops-has-fg pr) (dprops-fg pr) (dprops-has-fs pr) (dprops-fs pr)
-                                                    (dprops-has-fw pr) (dprops-fw pr) (dprops-has-ml pr) (dprops-ml pr)
-                                                    (dprops-has-ta pr) (dprops-ta pr) (dprops-has-bg pr) (dprops-bg pr)
-                                                    (dprops-has-rad pr) (dprops-rad pr) (dprops-has-clip pr) (dprops-clip pr))
-                                       seen1))))))
-                 ((and (fx= pid 2) (fx= kind (p/AM-VIEW-TEXT)))
-                  (let ((v (lit-int ve)))
-                    (if (and (not (null v)) (fx>= v -2147483648) (fx<= v 4294967295))
-                      (cons st (cons (make-dprops (dprops-has-txt pr) (dprops-txt-kt pr) (dprops-txt-sw pr)
-                                                  t (fxand v 4294967295) (dprops-has-fs pr) (dprops-fs pr)
-                                                  (dprops-has-fw pr) (dprops-fw pr) (dprops-has-ml pr) (dprops-ml pr)
-                                                  (dprops-has-ta pr) (dprops-ta pr) (dprops-has-bg pr) (dprops-bg pr)
-                                                  (dprops-has-rad pr) (dprops-rad pr) (dprops-has-clip pr) (dprops-clip pr))
-                                     seen1))
-                      nil)))
-                 ((and (fx= pid 3) (fx= kind (p/AM-VIEW-TEXT)))
-                  (let ((v (lit-int ve)))
-                    (if (and (not (null v)) (fx>= v 16) (fx<= v 4096))
-                      (cons st (cons (make-dprops (dprops-has-txt pr) (dprops-txt-kt pr) (dprops-txt-sw pr)
-                                                  (dprops-has-fg pr) (dprops-fg pr) t v
-                                                  (dprops-has-fw pr) (dprops-fw pr) (dprops-has-ml pr) (dprops-ml pr)
-                                                  (dprops-has-ta pr) (dprops-ta pr) (dprops-has-bg pr) (dprops-bg pr)
-                                                  (dprops-has-rad pr) (dprops-rad pr) (dprops-has-clip pr) (dprops-clip pr))
-                                     seen1))
-                      nil)))
-                 ((and (fx= pid 4) (fx= kind (p/AM-VIEW-TEXT)))
-                  (let ((v (lit-int ve)))
-                    (if (and (not (null v)) (fx>= v 100) (fx<= v 900))
-                      (cons st (cons (make-dprops (dprops-has-txt pr) (dprops-txt-kt pr) (dprops-txt-sw pr)
-                                                  (dprops-has-fg pr) (dprops-fg pr) (dprops-has-fs pr) (dprops-fs pr)
-                                                  t v (dprops-has-ml pr) (dprops-ml pr)
-                                                  (dprops-has-ta pr) (dprops-ta pr) (dprops-has-bg pr) (dprops-bg pr)
-                                                  (dprops-has-rad pr) (dprops-rad pr) (dprops-has-clip pr) (dprops-clip pr))
-                                     seen1))
-                      nil)))
-                 ((and (fx= pid 14) (fx= kind (p/AM-VIEW-TEXT)))
-                  (let ((v (lit-int ve)))
-                    (if (and (not (null v)) (fx>= v 0) (fx<= v 65535))
-                      (cons st (cons (make-dprops (dprops-has-txt pr) (dprops-txt-kt pr) (dprops-txt-sw pr)
-                                                  (dprops-has-fg pr) (dprops-fg pr) (dprops-has-fs pr) (dprops-fs pr)
-                                                  (dprops-has-fw pr) (dprops-fw pr) t v
-                                                  (dprops-has-ta pr) (dprops-ta pr) (dprops-has-bg pr) (dprops-bg pr)
-                                                  (dprops-has-rad pr) (dprops-rad pr) (dprops-has-clip pr) (dprops-clip pr))
-                                     seen1))
-                      nil)))
-                 ((and (fx= pid 15) (fx= kind (p/AM-VIEW-TEXT)))
-                  (let ((v (lit-int ve)))
-                    (if (and (not (null v)) (fx>= v 0) (fx<= v 2))
-                      (cons st (cons (make-dprops (dprops-has-txt pr) (dprops-txt-kt pr) (dprops-txt-sw pr)
-                                                  (dprops-has-fg pr) (dprops-fg pr) (dprops-has-fs pr) (dprops-fs pr)
-                                                  (dprops-has-fw pr) (dprops-fw pr) (dprops-has-ml pr) (dprops-ml pr)
-                                                  t v (dprops-has-bg pr) (dprops-bg pr)
-                                                  (dprops-has-rad pr) (dprops-rad pr) (dprops-has-clip pr) (dprops-clip pr))
-                                     seen1))
-                      nil)))
-                 ((fx= pid 1)
-                  (let ((v (lit-int ve)))
-                    (if (and (not (null v)) (fx>= v -2147483648) (fx<= v 4294967295))
-                      (cons st (cons (make-dprops (dprops-has-txt pr) (dprops-txt-kt pr) (dprops-txt-sw pr)
-                                                  (dprops-has-fg pr) (dprops-fg pr) (dprops-has-fs pr) (dprops-fs pr)
-                                                  (dprops-has-fw pr) (dprops-fw pr) (dprops-has-ml pr) (dprops-ml pr)
-                                                  (dprops-has-ta pr) (dprops-ta pr) t (fxand v 4294967295)
-                                                  (dprops-has-rad pr) (dprops-rad pr) (dprops-has-clip pr) (dprops-clip pr))
-                                     seen1))
-                      nil)))
-                 ((fx= pid 5)
-                  (let ((v (lit-int ve)))
-                    (if (and (not (null v)) (fx>= v 0) (fx<= v 536870911))
-                      (cons st (cons (make-dprops (dprops-has-txt pr) (dprops-txt-kt pr) (dprops-txt-sw pr)
-                                                  (dprops-has-fg pr) (dprops-fg pr) (dprops-has-fs pr) (dprops-fs pr)
-                                                  (dprops-has-fw pr) (dprops-fw pr) (dprops-has-ml pr) (dprops-ml pr)
-                                                  (dprops-has-ta pr) (dprops-ta pr) (dprops-has-bg pr) (dprops-bg pr)
-                                                  t v (dprops-has-clip pr) (dprops-clip pr))
-                                     seen1))
-                      nil)))
-                 ((fx= pid 12)
-                  (let ((v (lit-int ve)))
-                    (if (and (not (null v)) (or (fx= v 0) (fx= v 1)))
-                      (cons st (cons (make-dprops (dprops-has-txt pr) (dprops-txt-kt pr) (dprops-txt-sw pr)
-                                                  (dprops-has-fg pr) (dprops-fg pr) (dprops-has-fs pr) (dprops-fs pr)
-                                                  (dprops-has-fw pr) (dprops-fw pr) (dprops-has-ml pr) (dprops-ml pr)
-                                                  (dprops-has-ta pr) (dprops-ta pr) (dprops-has-bg pr) (dprops-bg pr)
-                                                  (dprops-has-rad pr) (dprops-rad pr) t (fx= v 1))
-                                     seen1))
-                      nil)))
-                 ((fx= pid 11)
-                  (let ((v (lit-int ve))) (if (and (not (null v)) (or (fx= v 0) (fx= v 1))) (cons st (cons pr seen1)) nil)))
-                 (t nil)))))))
+                       (cons st1 (cons (dprops-set pr (has-txt t) (txt-kt (dval-kt dv)) (txt-sw (dval-sw dv))) seen1))))))
+                 (t
+                  (let ((np (cond
+                              ((and (fx= pid 2) is-txt)
+                               (let ((v (lit-int-range ve -2147483648 4294967295))) (if (null v) nil (dprops-set pr (has-fg t) (fg (fxand v 4294967295))))))
+                              ((and (fx= pid 3) is-txt)
+                               (let ((v (lit-int-range ve 16 4096))) (if (null v) nil (dprops-set pr (has-fs t) (fs v)))))
+                              ((and (fx= pid 4) is-txt)
+                               (let ((v (lit-int-range ve 100 900))) (if (null v) nil (dprops-set pr (has-fw t) (fw v)))))
+                              ((and (fx= pid 14) is-txt)
+                               (let ((v (lit-int-range ve 0 65535))) (if (null v) nil (dprops-set pr (has-ml t) (ml v)))))
+                              ((and (fx= pid 15) is-txt)
+                               (let ((v (lit-int-range ve 0 2))) (if (null v) nil (dprops-set pr (has-ta t) (ta v)))))
+                              ((fx= pid 1)
+                               (let ((v (lit-int-range ve -2147483648 4294967295))) (if (null v) nil (dprops-set pr (has-bg t) (bg (fxand v 4294967295))))))
+                              ((fx= pid 5)
+                               (let ((v (lit-int-range ve 0 536870911))) (if (null v) nil (dprops-set pr (has-rad t) (rad v)))))
+                              ((fx= pid 12)
+                               (let ((v (lit-int-range ve 0 1))) (if (null v) nil (dprops-set pr (has-clip t) (clip (fx= v 1))))))
+                              ((fx= pid 11) (if (null (lit-int-range ve 0 1)) nil pr))
+                              (t nil))))
+                    (if (null np) nil (cons st (cons np seen1)))))))))))
       (_ nil)))
   ;; Parse all entries of a VNode props vector.
   (def- parse-props-list ((kind i64) (xs (list fe/MirExpr)) (ctx DCtx) (env (map str DBind))
@@ -1249,11 +1164,11 @@
       ((fe/MEMkStruct tidx cid args)
        (if (not (and (fx= tidx (dctx-state-tidx ctx)) (fx= cid 0))) (DFail)
          (let* ((prev-cap (dst-expr-cap st))
-                (st0 (bump-nodes (set-expr-cap st (min64 prev-cap (fx+ (dst-nodes st) 256))))))
+                (st0 (bump-nodes (dst-with-expr-cap st (min64 prev-cap (fx+ (dst-nodes st) 256))))))
            (if (null st0) (DFail)
              (let ((lr (lower-expr-list args ctx (map) st0 1 nil)))
                (if (null lr) (DFail)
-                 (let ((st1 (set-expr-cap (car lr) prev-cap)) (vs (cdr lr)))
+                 (let ((st1 (dst-with-expr-cap (car lr) prev-cap)) (vs (cdr lr)))
                    (if (not (check-state-args vs (dctx-state-tys ctx))) (DFail)
                      (DOk st1 (make-dval (DTState)
                                          (cat (dctx-app ctx) "DirectState(" (join-kt-vals vs nil) ")")
@@ -1339,32 +1254,13 @@
                                   ((DVOk st2 vkt vsw)
                                    (assemble-direct-plan app-name st-tys flat-init rbox sw-rvn init-v vkt vsw st2))))))))))))))))
         (_ nil))))
-  ;; Build dummy string-index map from MirMod strings for Swift standalone direct-native eject.
-  (def- collect-mir-strs ((e fe/MirExpr) (acc (map str i64))) -> (map str i64)
-    (match e
-      ((fe/MEStr s) (if (has acc s) acc (put acc s 0)))
-      ((fe/MELet bs b) (collect-mir-strs b (collect-binds-strs bs acc)))
-      ((fe/MEIf c t1 e1) (collect-mir-strs e1 (collect-mir-strs t1 (collect-mir-strs c acc))))
-      ((fe/MEAnd xs) (collect-exprs-strs xs acc))
-      ((fe/MEOr xs) (collect-exprs-strs xs acc))
-      ((fe/MENot a) (collect-mir-strs a acc))
-      ((fe/MEBinOp _ a b) (collect-mir-strs b (collect-mir-strs a acc)))
-      ((fe/MEStrOp _ xs) (collect-exprs-strs xs acc))
-      ((fe/MEPrim _ xs) (collect-exprs-strs xs acc))
-      ((fe/MEMkStruct _ _ xs) (collect-exprs-strs xs acc))
-      ((fe/MEStructGet o _ _) (collect-mir-strs o acc))
-      ((fe/MEMkVNode _ k pr bd ch sy ex) (collect-exprs-strs (list k pr bd ch sy ex) acc))
-      ((fe/MECall _ _ xs _ _) (collect-exprs-strs xs acc))
-      (_ acc)))
-  ;; Collect string literals across MirBind list.
-  (def- collect-binds-strs ((bs (list fe/MirBind)) (acc (map str i64))) -> (map str i64)
-    (if (null bs) acc (collect-binds-strs (cdr bs) (collect-mir-strs (fe/mirbind-val (car bs)) acc))))
-  ;; Collect string literals across MirExpr list.
-  (def- collect-exprs-strs ((xs (list fe/MirExpr)) (acc (map str i64))) -> (map str i64)
-    (if (null xs) acc (collect-exprs-strs (cdr xs) (collect-mir-strs (car xs) acc))))
-  ;; Collect all string literals across MirFn list.
+  ;; Collect all string literals across MirFn list using shared fold-mir-expr.
   (def- collect-fns-strs ((fs (list fe/MirFn)) (acc (map str i64))) -> (map str i64)
-    (if (null fs) acc (collect-fns-strs (cdr fs) (collect-mir-strs (fe/mirfn-body (car fs)) acc))))
+    (if (null fs) acc
+      (collect-fns-strs (cdr fs)
+        (fold-mir-expr (fe/mirfn-body (car fs)) acc
+          (lambda ((n fe/MirExpr) (a (map str i64))) -> (map str i64)
+            (match n ((fe/MEStr s) (if (has a s) a (put a s 0))) (_ a)))))))
   ;; Emit standalone zero-runtime Direct Native SwiftUI source for --mode eject --release (nil if ineligible).
   (def aot-compile-swift-direct-eject ((src str) (opts nc/SwiftEmitOpts)) -> (? str)
     (let ((app (nc/swiftemitopts-app-name opts)))

@@ -17,6 +17,7 @@
     alnr-client-connect alnr-client-call-unary alnr-client-ping alnr-client-close)
 
   (import result :as res)
+  (import macros :only (let-result))
   (import acr_net :as net)
   (import acr_supervisor :as sup)
   (import web.types :as wt)
@@ -25,17 +26,10 @@
   (import web.server :as srv)
 
   ;; Handle to a running multi-acceptor loopback ALNR v1 RPC server.
-  (struct AlnrServer
-    (port i64)
-    (stop-pids (list (pid sym))))
+  (struct AlnrServer (port i64) (stop-pids (list (pid sym))))
 
   ;; Handle to a connected pure-Alien ALNR v1 RPC client retaining any unread pipelined carry bytes.
-  (struct AlnrClient
-    (fd i64)
-    (next-sid i64)
-    (service-id i64)
-    (schema-hash i64)
-    (carry str))
+  (struct AlnrClient (fd i64) (next-sid i64) (service-id i64) (schema-hash i64) (carry str))
 
   ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
   (def- __acr_rt_tcp_read ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? str) !io
@@ -90,18 +84,12 @@
         ((not (string-eq-at b0 0 "ALNR")) (res/Err "alnr: bad magic"))
         (t
          (let ((plen (bytes-u32-at b0 12)))
-           (if (or (fx< plen 0) (fx> plen max-frame))
-             (res/Err "alnr: frame payload exceeds max_frame")
+           (if (or (fx< plen 0) (fx> plen max-frame)) (res/Err "alnr: frame payload exceeds max_frame")
              (let ((b1 (read-at-least-dl fd b0 (fx+ 16 plen) dl-ns)))
-               (if (null b1)
-                 (res/Err "eof")
-                 (match (alnr/alnr-decode-frame b1 0 max-frame)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok fp)
-                    (let* ((fr (car fp))
-                           (nxt (cdr fp))
-                           (rem (if (fx> (len b1) nxt) (sub b1 nxt (len b1)) "")))
-                      (res/Ok (cons fr rem)))))))))))))
+               (if (null b1) (res/Err "eof")
+                 (let-result ((fp (alnr/alnr-decode-frame b1 0 max-frame)))
+                   (let ((nxt (cdr fp)))
+                     (res/Ok (cons (car fp) (if (fx> (len b1) nxt) (sub b1 nxt (len b1)) "")))))))))))))
 
   ;; Send an ALNR v1 frame on fd under absolute deadline-ns, returning t on success.
   (def- send-frame-dl ((fd i64) (fr alnr/AlnrFrame) (max-frame i64) (dl-ns i64)) -> bool !io
@@ -183,14 +171,8 @@
             (_ (seed-unary-method svc (cdr ms))))))))
 
   ;; Immutable per-server connection config packed into one struct so hot loops stay within register arg limits.
-  (struct (AlnrConnCfg !e)
-    (wall-off-s i64)
-    (max-frame i64)
-    (svc-id i64)
-    (svc-sh i64)
-    (cmid i64)
-    (cfn (fn (str wt/ReqEnv) (res/Result str rpc/RpcErr) !e))
-    (svc (rpc/RpcService !e)))
+  (struct (AlnrConnCfg !e) (wall-off-s i64) (max-frame i64) (svc-id i64) (svc-sh i64) (cmid i64)
+    (cfn (fn (str wt/ReqEnv) (res/Result str rpc/RpcErr) !e)) (svc (rpc/RpcService !e)))
 
   ;; Invoke a unary handler via the 1-entry cache when mid matches, falling back to rpc-call-local on miss.
   (def- (reply-local! !e) ((sb !strbuf) (sid i64) (mid i64) (body str) (cfg (AlnrConnCfg !e))) -> !strbuf (!io !e)
@@ -520,28 +502,17 @@
   ;; completed replies are flushed before dispatching the next REQ_OPEN.
   (def (alnr-server-start !e) ((port i64) (acceptors i64) (svc (rpc/RpcService !e)))
     -> (res/Result AlnrServer str) (!io !fs-ro !actors !e)
-    (if (fx< port 0)
-      (res/Err "alnr-server: cleartext ALNR v1 requires non-negative loopback port")
-      (match (wt/validate-socket-budget (wt/default-socket-budget))
-        ((res/Err e) (res/Err e))
-        ((res/Ok b)
-         (let* ((max-fds (wt/socketbudget-web-max-fds b))
-                (max-acc (if (fx> max-fds 1) (fx- max-fds 1) 1))
-                (n0 (cond ((fx< acceptors 1) 1) ((fx> acceptors 16) 16) (t acceptors)))
-                (n (if (fx> n0 max-acc) max-acc n0))
-                (per-cap (fx/ (fx- max-fds n) n)))
-           (if (fx< per-cap 1)
-             (res/Err "alnr-server: SocketBudget too small")
-             (match (alnr-bind-all port 0 n nil port)
-               ((res/Err e) (res/Err e))
-               ((res/Ok bp-lfds)
-                (let* ((wall-off-s (srv/web-wall-clock-offset-s))
-                       (seeded (seed-unary-method svc (alnr/servicemeta-methods (rpc/rpcservice-meta svc))))
-                       (cfg (make-alnrconncfg wall-off-s (alnr/ALNR-DEFAULT-MAX-FRAME)
-                              (rpc/rpcservice-id svc) (rpc/rpcservice-schema-hash svc)
-                              (car seeded) (cdr seeded) svc))
-                       (pids (alnr-spawn-bound (cdr bp-lfds) per-cap cfg nil)))
-                  (res/Ok (make-alnrserver (car bp-lfds) pids)))))))))))
+    (if (fx< port 0) (res/Err "alnr-server: cleartext ALNR v1 requires non-negative loopback port")
+      (let-result ((b (wt/validate-socket-budget (wt/default-socket-budget))))
+        (let* ((max-fds (wt/socketbudget-web-max-fds b)) (max-acc (if (fx> max-fds 1) (fx- max-fds 1) 1))
+               (n0 (cond ((fx< acceptors 1) 1) ((fx> acceptors 16) 16) (t acceptors)))
+               (n (if (fx> n0 max-acc) max-acc n0)) (per-cap (fx/ (fx- max-fds n) n)))
+          (if (fx< per-cap 1) (res/Err "alnr-server: SocketBudget too small")
+            (let-result ((bp-lfds (alnr-bind-all port 0 n nil port)))
+              (let* ((seeded (seed-unary-method svc (alnr/servicemeta-methods (rpc/rpcservice-meta svc))))
+                     (cfg (make-alnrconncfg (srv/web-wall-clock-offset-s) (alnr/ALNR-DEFAULT-MAX-FRAME)
+                            (rpc/rpcservice-id svc) (rpc/rpcservice-schema-hash svc) (car seeded) (cdr seeded) svc)))
+                (res/Ok (make-alnrserver (car bp-lfds) (alnr-spawn-bound (cdr bp-lfds) per-cap cfg nil))))))))))
 
   ;; Return the TCP port bound by an AlnrServer.
   (def alnr-server-port ((srv AlnrServer)) -> i64 (alnrserver-port srv))
@@ -551,15 +522,13 @@
     (if (null ps) t (progn (send (car ps) 'stop) (stop-all (cdr ps)))))
 
   ;; Signal abortive stop: acceptors kill and drain workers, discarding unsent response batches.
-  (def alnr-server-stop ((srv AlnrServer)) -> bool !actors
-    (stop-all (alnrserver-stop-pids srv)))
+  (def alnr-server-stop ((srv AlnrServer)) -> bool !actors (stop-all (alnrserver-stop-pids srv)))
 
   ;; Connect a pure-Alien ALNR v1 client to host:port.
   (def alnr-client-connect ((host str) (port i64) (service-id i64) (schema-hash i64) (timeout-ms i64))
     -> (res/Result AlnrClient str) !io
     (let ((fd (net/acr-tcp-connect-opt host port timeout-ms)))
-      (if (null fd)
-        (res/Err "alnr-client: connect failed")
+      (if (null fd) (res/Err "alnr-client: connect failed")
         (res/Ok (make-alnrclient fd 1 service-id schema-hash "")))))
 
   ;; Invalidate and close an AlnrClient socket after timeout or protocol desync (prevents stale-response reuse).
@@ -567,54 +536,48 @@
     (if (fx>= (alnrclient-fd c) 0) (net/acr-tcp-close (alnrclient-fd c)) nil)
     (make-alnrclient -1 (alnrclient-next-sid c) (alnrclient-service-id c) (alnrclient-schema-hash c) ""))
 
+  ;; Return an RPC error paired with invalidated client c (closes socket on transport/protocol error).
+  (def- cli-fail ((c AlnrClient) (code i64) (msg str)) -> (pair (res/Result str rpc/RpcErr) AlnrClient) !io
+    (cons (res/Err (rpc/make-rpcerr code msg "")) (invalidate-client c)))
+
   ;; Issue one unary ALNR v1 RPC under ONE shared absolute deadline-ns, verifying stream_id & FIN and preserving carry.
   (def alnr-client-call-unary ((c AlnrClient) (method-id i64) (body str) (timeout-ms i64))
     -> (pair (res/Result str rpc/RpcErr) AlnrClient) !io
     (let ((fd (alnrclient-fd c)))
       (if (fx< fd 0)
         (cons (res/Err (rpc/make-rpcerr (wt/RPC-UNAVAILABLE) "client closed" "")) c)
-        (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000)))
-               (sid (alnrclient-next-sid c))
-               (ro (alnr/make-alnrreqopen (alnrclient-service-id c) method-id (alnrclient-schema-hash c)
-                     0 1 65536 nil body)))
+        (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000))) (sid (alnrclient-next-sid c))
+               (ro (alnr/make-alnrreqopen (alnrclient-service-id c) method-id (alnrclient-schema-hash c) 0 1 65536 nil body)))
           (match (alnr/alnr-encode-req-open ro nil)
             ((res/Err e) (cons (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")) c))
             ((res/Ok pl)
              (if (not (send-frame-dl fd (alnr/make-alnrframe (alnr/ALNR-K-REQ-OPEN) (alnr/ALNR-F-FIN) sid pl)
                         (alnr/ALNR-DEFAULT-MAX-FRAME) dl-ns))
-               (cons (res/Err (rpc/make-rpcerr (wt/RPC-UNAVAILABLE) "send failed" "")) (invalidate-client c))
+               (cli-fail c (wt/RPC-UNAVAILABLE) "send failed")
                (match (read-one-frame-dl fd (alnrclient-carry c) (alnr/ALNR-DEFAULT-MAX-FRAME) dl-ns)
-                 ((res/Err e)
-                  (cons (res/Err (rpc/make-rpcerr (wt/RPC-UNAVAILABLE) e "")) (invalidate-client c)))
+                 ((res/Err e) (cli-fail c (wt/RPC-UNAVAILABLE) e))
                  ((res/Ok fp)
-                  (let* ((fr (car fp))
-                         (rem (cdr fp))
-                         (k (alnr/alnrframe-kind fr))
-                         (fl (alnr/alnrframe-flags fr))
-                         (rsid (alnr/alnrframe-stream-id fr))
-                         (c1 (make-alnrclient fd (fx+ sid 2) (alnrclient-service-id c) (alnrclient-schema-hash c) rem)))
+                  (let* ((fr (car fp)) (k (alnr/alnrframe-kind fr)) (fl (alnr/alnrframe-flags fr))
+                         (c1 (make-alnrclient fd (fx+ sid 2) (alnrclient-service-id c) (alnrclient-schema-hash c) (cdr fp))))
                     (cond
-                      ((or (not (fx= rsid sid)) (not (fx= fl (alnr/ALNR-F-FIN))))
-                       (cons (res/Err (rpc/make-rpcerr (wt/RPC-INTERNAL) "stream_id or unary FIN mismatch" ""))
-                         (invalidate-client c)))
+                      ((or (not (fx= (alnr/alnrframe-stream-id fr) sid)) (not (fx= fl (alnr/ALNR-F-FIN))))
+                       (cli-fail c (wt/RPC-INTERNAL) "stream_id or unary FIN mismatch"))
                       ((fx= k (alnr/ALNR-K-RESP-OK))
                        (match (alnr/alnr-decode-resp-ok (alnr/alnrframe-payload fr))
                          ((res/Ok ok) (cons (res/Ok (alnr/alnrrespok-body ok)) c1))
-                         ((res/Err e) (cons (res/Err (rpc/make-rpcerr (wt/RPC-INTERNAL) e "")) (invalidate-client c)))))
+                         ((res/Err e) (cli-fail c (wt/RPC-INTERNAL) e))))
                       ((fx= k (alnr/ALNR-K-RESP-ERR))
                        (match (alnr/alnr-decode-resp-err (alnr/alnrframe-payload fr))
                          ((res/Ok re)
                           (cons (res/Err (rpc/make-rpcerr (alnr/alnrresperr-code re) (alnr/alnrresperr-msg re)
                                            (alnr/alnrresperr-detail re))) c1))
-                         ((res/Err e) (cons (res/Err (rpc/make-rpcerr (wt/RPC-INTERNAL) e "")) (invalidate-client c)))))
-                      (t (cons (res/Err (rpc/make-rpcerr (wt/RPC-INTERNAL) "unexpected response frame" ""))
-                           (invalidate-client c))))))))))))))
+                         ((res/Err e) (cli-fail c (wt/RPC-INTERNAL) e))))
+                      (t (cli-fail c (wt/RPC-INTERNAL) "unexpected response frame")))))))))))))
 
   ;; Send an 8-byte ALNR v1 PING under ONE shared deadline, updating carry on PONG and invalidating on failure/timeout!
   (def alnr-client-ping ((c AlnrClient) (cookie8 str) (timeout-ms i64)) -> (pair bool AlnrClient) !io
     (let ((fd (alnrclient-fd c)))
-      (if (or (fx< fd 0) (not (fx= (len cookie8) 8)))
-        (cons nil c)
+      (if (or (fx< fd 0) (not (fx= (len cookie8) 8))) (cons nil c)
         (let ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000))))
           (if (not (send-frame-dl fd (alnr/make-alnrframe (alnr/ALNR-K-PING) 0 0 cookie8)
                      (alnr/ALNR-DEFAULT-MAX-FRAME) dl-ns))
@@ -622,21 +585,14 @@
             (match (read-one-frame-dl fd (alnrclient-carry c) (alnr/ALNR-DEFAULT-MAX-FRAME) dl-ns)
               ((res/Err _) (cons nil (invalidate-client c)))
               ((res/Ok fp)
-               (let* ((fr (car fp))
-                      (rem (cdr fp))
-                      (c1 (make-alnrclient fd (alnrclient-next-sid c) (alnrclient-service-id c)
-                            (alnrclient-schema-hash c) rem)))
+               (let ((fr (car fp)))
                  (if (and (fx= (alnr/alnrframe-kind fr) (alnr/ALNR-K-PONG))
-                          (fx= (alnr/alnrframe-stream-id fr) 0)
-                          (equal (alnr/alnrframe-payload fr) cookie8))
-                   (cons t c1)
+                          (fx= (alnr/alnrframe-stream-id fr) 0) (equal (alnr/alnrframe-payload fr) cookie8))
+                   (cons t (alnrclient-with-carry c (cdr fp)))
                    (cons nil (invalidate-client c)))))))))))
 
   ;; Send graceful client GOAWAY(last_stream_id=0) and close the TCP socket (idempotent on closed client).
   (def alnr-client-close ((c AlnrClient)) -> bool !io
     (let ((fd (alnrclient-fd c)))
-      (if (fx< fd 0)
-        t
-        (progn
-          (flush-alnr fd (goaway-wire 0 0 "bye" (alnr/ALNR-DEFAULT-MAX-FRAME)))
-          (net/acr-tcp-close fd))))))
+      (if (fx< fd 0) t
+        (progn (flush-alnr fd (goaway-wire 0 0 "bye" (alnr/ALNR-DEFAULT-MAX-FRAME))) (net/acr-tcp-close fd))))))

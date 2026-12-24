@@ -73,52 +73,25 @@
     (if (fx<= n 0) (bytes-concat acc) (spaces-loop (fx- n 1) (cons "  " acc))))
   ;; Append one indented Kotlin source line to st.
   (def- emit-line ((st KtSt) (line str)) -> KtSt
-    (let ((ind (spaces-loop (ktst-indent st) nil)))
-      (make-ktst (ktst-app-name st) (ktst-rt st) (ktst-cur-fn-idx st)
-                 (ktst-param-names st) (ktst-param-cnt st) (ktst-use-frame st)
-                 (cons (cat ind line) (ktst-stmts st)) (ktst-indent st)
-                 (ktst-next-slot st) (ktst-free-slots st) (ktst-next-lbl st) (ktst-str-pool st))))
+    (ktst-with-stmts st (cons (cat (spaces-loop (ktst-indent st) nil) line) (ktst-stmts st))))
   ;; Increase indentation level by 1.
-  (def- indent+1 ((st KtSt)) -> KtSt
-    (make-ktst (ktst-app-name st) (ktst-rt st) (ktst-cur-fn-idx st)
-               (ktst-param-names st) (ktst-param-cnt st) (ktst-use-frame st) (ktst-stmts st) (fx+ (ktst-indent st) 1)
-               (ktst-next-slot st) (ktst-free-slots st) (ktst-next-lbl st) (ktst-str-pool st)))
+  (def- indent+1 ((st KtSt)) -> KtSt (ktst-with-indent st (fx+ (ktst-indent st) 1)))
   ;; Decrease indentation level by 1.
-  (def- indent-1 ((st KtSt)) -> KtSt
-    (make-ktst (ktst-app-name st) (ktst-rt st) (ktst-cur-fn-idx st)
-               (ktst-param-names st) (ktst-param-cnt st) (ktst-use-frame st) (ktst-stmts st) (fx- (ktst-indent st) 1)
-               (ktst-next-slot st) (ktst-free-slots st) (ktst-next-lbl st) (ktst-str-pool st)))
+  (def- indent-1 ((st KtSt)) -> KtSt (ktst-with-indent st (fx- (ktst-indent st) 1)))
   ;; Allocate a reusable temporary slot index from free-slots or next-slot.
   (def- alloc-slot ((st KtSt)) -> (pair KtSt i64)
     (let ((fs (ktst-free-slots st)))
       (if (null fs)
-        (let ((s (ktst-next-slot st)))
-          (cons (make-ktst (ktst-app-name st) (ktst-rt st) (ktst-cur-fn-idx st)
-                           (ktst-param-names st) (ktst-param-cnt st) (ktst-use-frame st)
-                           (ktst-stmts st) (ktst-indent st) (fx+ s 1) nil (ktst-next-lbl st) (ktst-str-pool st))
-                s))
-        (cons (make-ktst (ktst-app-name st) (ktst-rt st) (ktst-cur-fn-idx st)
-                         (ktst-param-names st) (ktst-param-cnt st) (ktst-use-frame st)
-                         (ktst-stmts st) (ktst-indent st) (ktst-next-slot st) (cdr fs) (ktst-next-lbl st)
-                         (ktst-str-pool st))
-              (car fs)))))
+        (let ((s (ktst-next-slot st))) (cons (ktst-with-next-slot st (fx+ s 1)) s))
+        (cons (ktst-with-free-slots st (cdr fs)) (car fs)))))
   ;; Return slot index s (>= 0) to the free-slots pool; ignores -1.
   (def- free-slot ((st KtSt) (s i64)) -> KtSt
-    (if (fx< s 0) st
-      (make-ktst (ktst-app-name st) (ktst-rt st) (ktst-cur-fn-idx st)
-                 (ktst-param-names st) (ktst-param-cnt st) (ktst-use-frame st)
-                 (ktst-stmts st) (ktst-indent st) (ktst-next-slot st) (cons s (ktst-free-slots st)) (ktst-next-lbl st)
-                 (ktst-str-pool st))))
+    (if (fx< s 0) st (ktst-with-free-slots st (cons s (ktst-free-slots st)))))
   ;; Release a list of temporary slot indices back to free-slots.
   (def- free-slots ((st KtSt) (ss (list i64))) -> KtSt (if (null ss) st (free-slots (free-slot st (car ss)) (cdr ss))))
   ;; Allocate a fresh monotonic helper identifier suffix integer.
   (def- fresh-lbl ((st KtSt)) -> (pair KtSt i64)
-    (let ((id (ktst-next-lbl st)))
-      (cons (make-ktst (ktst-app-name st) (ktst-rt st) (ktst-cur-fn-idx st)
-                       (ktst-param-names st) (ktst-param-cnt st) (ktst-use-frame st)
-                       (ktst-stmts st) (ktst-indent st) (ktst-next-slot st) (ktst-free-slots st)
-                       (fx+ id 1) (ktst-str-pool st))
-            id)))
+    (let ((id (ktst-next-lbl st))) (cons (ktst-with-next-lbl st (fx+ id 1)) id)))
   ;; Format reusable slot expression s<idx> (or f[<P+idx>] in frame mode).
   (def- slot-name ((st KtSt) (s i64)) -> str
     (if (ktst-use-frame st) (cat "f[" (str (fx+ (ktst-param-cnt st) s)) "]") (cat "s" (str s))))
@@ -145,11 +118,7 @@
       (if (has imap s) (cons st (get imap s))
         (let* ((idx (ktstrpool-count sp))
                (sp1 (make-ktstrpool (cons (cons s idx) (ktstrpool-items sp)) (put imap s idx) (fx+ idx 1))))
-          (cons (make-ktst (ktst-app-name st) (ktst-rt st) (ktst-cur-fn-idx st)
-                           (ktst-param-names st) (ktst-param-cnt st) (ktst-use-frame st)
-                           (ktst-stmts st) (ktst-indent st) (ktst-next-slot st) (ktst-free-slots st)
-                           (ktst-next-lbl st) sp1)
-                idx)))))
+          (cons (ktst-with-str-pool st sp1) idx)))))
   ;; Look up lexical variable name in scoped assoc env.
   (def- env-get ((env (list (pair str str))) (nm str)) -> (res/Option str)
     (cond ((null env) (res/None)) ((equal (car (car env)) nm) (res/Some (cdr (car env)))) (t (env-get (cdr env) nm))))

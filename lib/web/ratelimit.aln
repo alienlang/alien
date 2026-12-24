@@ -5,6 +5,7 @@
 
 (module web.ratelimit
   (import result :as res)
+  (import macros :only (let-result))
   (import web.ratelimit_core :as rlc)
   (import web.cache_attach :as ca)
   (import web.http_cond :as hc)
@@ -43,44 +44,27 @@
   (type ShellHandler (mw/WebHandler (!io !actors !try !fs-ro !fs)))
 
   ;; Route-to-policy binding for one stage (anon-policy-id defaults to policy-id when empty).
-  (struct RateRoute
-    (prefix str)
-    (policy-id str)
-    (anon-policy-id str))
+  (struct RateRoute (prefix str) (policy-id str) (anon-policy-id str))
 
   ;; Explicit limiter execution stage carried on every check and validated inside each shard.
-  (data RlStage
-    (RlStageNetwork)
-    (RlStagePrincipal))
+  (data RlStage (RlStageNetwork) (RlStagePrincipal))
 
   ;; Outcome of rl-check!.
-  (data RateCheckOutcome
-    (RateOk (d rlc/GcraDecision) (overflowed bool))
-    (RateUnavailable))
+  (data RateCheckOutcome (RateOk (d rlc/GcraDecision) (overflowed bool)) (RateUnavailable))
 
   ;; Validated route with resolved RatePolicyIds for principal and network/anonymous keys.
-  (struct ValidRateRoute
-    (prefix str)
-    (pid rlc/RatePolicyId)
-    (anon-pid rlc/RatePolicyId))
+  (struct ValidRateRoute (prefix str) (pid rlc/RatePolicyId) (anon-pid rlc/RatePolicyId))
 
   ;; Opaque joint plan for both rate-limit stages, guaranteeing disjoint stage policy sets.
-  (struct RlStagePlan
-    (policies rlc/RatePolicySet)
-    (key-plan rlc/RateKeyPlan)
-    (net-routes (list ValidRateRoute))
-    (princ-routes (list ValidRateRoute))
-    (net-pols (map str bool))
-    (princ-pols (map str bool)))
+  (struct RlStagePlan (policies rlc/RatePolicySet) (key-plan rlc/RateKeyPlan)
+    (net-routes (list ValidRateRoute)) (princ-routes (list ValidRateRoute))
+    (net-pols (map str bool)) (princ-pols (map str bool)))
 
   ;; Alias for RlStagePlan.
   (type RlStagesPlan RlStagePlan)
 
   ;; Per-shard limiter state shared by web.ratelimit and mvc.ratelimit.
-  (struct RlShardState
-    (plan RlStagePlan)
-    (table rlc/RateTable)
-    (valid bool))
+  (struct RlShardState (plan RlStagePlan) (table rlc/RateTable) (valid bool))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Joint Stage Plan Validation & Shared Pure Shard Decision Step
@@ -91,17 +75,12 @@
                                (seen-pfx (map str bool)) (pol-set (map str bool))
                                (acc (list ValidRateRoute)))
     -> (res/Result (pair (list ValidRateRoute) (map str bool)) str)
-    (if (null rs)
-      (res/Ok (cons (reverse acc) pol-set))
-      (let* ((r (car rs))
-             (pfx (rateroute-prefix r))
-             (pid-s (rateroute-policy-id r))
+    (if (null rs) (res/Ok (cons (reverse acc) pol-set))
+      (let* ((r (car rs)) (pfx (rateroute-prefix r)) (pid-s (rateroute-policy-id r))
              (apid-s (let ((a (rateroute-anon-policy-id r))) (if (equal a "") pid-s a))))
         (cond
-          ((not (hc/path-prefix-valid-p pfx))
-           (res/Err (cat "ratelimit: invalid route prefix: " pfx)))
-          ((has seen-pfx pfx)
-           (res/Err (cat "ratelimit: duplicate route prefix: " pfx)))
+          ((not (hc/path-prefix-valid-p pfx)) (res/Err (cat "ratelimit: invalid route prefix: " pfx)))
+          ((has seen-pfx pfx) (res/Err (cat "ratelimit: duplicate route prefix: " pfx)))
           (t
            (match (rlc/rate-policy-id ps pid-s)
              ((res/Err _) (res/Err (cat "ratelimit: unknown policy id: " pid-s)))
@@ -109,48 +88,33 @@
               (match (rlc/rate-policy-id ps apid-s)
                 ((res/Err _) (res/Err (cat "ratelimit: unknown anon-policy id: " apid-s)))
                 ((res/Ok apid)
-                 (let ((ps1 (put (put pol-set pid-s t) apid-s t)))
-                   (validate-stage-routes (cdr rs) ps (put seen-pfx pfx t) ps1
-                                          (cons (make-validrateroute pfx pid apid) acc))))))))))))
+                 (validate-stage-routes (cdr rs) ps (put seen-pfx pfx t) (put (put pol-set pid-s t) apid-s t)
+                   (cons (make-validrateroute pfx pid apid) acc)))))))))))
 
   ;; Return the first policy id present in both a and b, or nil when disjoint.
   (def- first-overlap ((ks (list str)) (b (map str bool))) -> (? str)
-    (cond
-      ((null ks) nil)
-      ((has b (car ks)) (car ks))
-      (t (first-overlap (cdr ks) b))))
+    (cond ((null ks) nil) ((has b (car ks)) (car ks)) (t (first-overlap (cdr ks) b))))
 
   ;; Validate policies, table config, key config, both stage route lists, and strict stage policy disjointness.
   (def rl-stages-plan ((policies (list rlc/RatePolicy)) (tcfg rlc/RateTableCfg) (kcfg rlc/RateKeyCfg)
                        (network (list RateRoute)) (principal (list RateRoute))) -> (res/Result RlStagePlan str)
-    (match (rlc/rate-policies-validate policies tcfg)
-      ((res/Err e) (res/Err e))
-      ((res/Ok ps)
-       (match (rlc/rate-key-cfg-validate kcfg)
-         ((res/Err e) (res/Err e))
-         ((res/Ok kp)
-          (match (validate-stage-routes network ps (map) (map) nil)
-            ((res/Err e) (res/Err e))
-            ((res/Ok net-pair)
-             (match (validate-stage-routes principal ps (map) (map) nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok pr-pair)
-                (let ((ov (first-overlap (map-keys (cdr net-pair)) (cdr pr-pair))))
-                  (if (not (null ov))
-                    (res/Err (cat "ratelimit: policy shared by network and principal stages: " ov))
-                    (res/Ok (make-rlstageplan ps kp (car net-pair) (car pr-pair)
-                                              (cdr net-pair) (cdr pr-pair))))))))))))))
+    (let-result ((ps (rlc/rate-policies-validate policies tcfg))
+                 (kp (rlc/rate-key-cfg-validate kcfg))
+                 (net-pair (validate-stage-routes network ps (map) (map) nil))
+                 (pr-pair (validate-stage-routes principal ps (map) (map) nil)))
+      (let ((ov (first-overlap (map-keys (cdr net-pair)) (cdr pr-pair))))
+        (if (not (null ov))
+          (res/Err (cat "ratelimit: policy shared by network and principal stages: " ov))
+          (res/Ok (make-rlstageplan ps kp (car net-pair) (car pr-pair) (cdr net-pair) (cdr pr-pair)))))))
 
   ;; Convert ValidRateRoute list back to public RateRoute list.
   (def- valid-routes-to-public ((rs (list ValidRateRoute)) (acc (list RateRoute))) -> (list RateRoute)
-    (if (null rs)
-      (reverse acc)
+    (if (null rs) (reverse acc)
       (let ((r (car rs)))
         (valid-routes-to-public (cdr rs)
-                                (cons (make-rateroute (validrateroute-prefix r)
-                                                      (rlc/rate-policy-id-str (validrateroute-pid r))
-                                                      (rlc/rate-policy-id-str (validrateroute-anon-pid r)))
-                                      acc)))))
+          (cons (make-rateroute (validrateroute-prefix r)
+                  (rlc/rate-policy-id-str (validrateroute-pid r))
+                  (rlc/rate-policy-id-str (validrateroute-anon-pid r))) acc)))))
 
   ;; Return the validated RatePolicySet of plan.
   (def rl-plan-policies ((plan RlStagePlan)) -> rlc/RatePolicySet (rlstageplan-policies plan))
@@ -174,9 +138,7 @@
 
   ;; Validate that plan's per-policy and per-tenant caps can be cleanly divided across shards (1..16).
   (def rl-plan-validate-shards ((plan RlStagePlan) (shards i64)) -> (res/Result bool str)
-    (match (rlc/rate-table-new-sharded (rlstageplan-policies plan) shards)
-      ((res/Err e) (res/Err e))
-      ((res/Ok _) (res/Ok t))))
+    (let-result ((_ (rlc/rate-table-new-sharded (rlstageplan-policies plan) shards))) (res/Ok t)))
 
   ;; Construct one shard's RlShardState for shard index (0..shards-1); fails closed if shares are invalid.
   (def rl-shard-state-new ((plan RlStagePlan) (_shard i64) (shards i64)) -> RlShardState
@@ -187,67 +149,48 @@
   ;; Pure single-shard decision step shared with mvc.ratelimit: validates stage, then checks table.
   (def rl-shard-decide ((st RlShardState) (stage RlStage) (k rlc/RateKey) (now-ns i64))
     -> (pair RateCheckOutcome RlShardState)
-    (cond
-      ((not (rlshardstate-valid st)) (cons (RateUnavailable) st))
-      ((not (rl-plan-stage-policy-p (rlshardstate-plan st) stage (rlc/ratekey-policy-id k)))
-       (cons (RateUnavailable) st))
-      (t
-       (let ((res (rlc/rate-table-check (rlshardstate-table st) k now-ns)))
-         (match (car res)
-           ((rlc/RateDecided d ovf)
-            (cons (RateOk d ovf) (make-rlshardstate (rlshardstate-plan st) (cdr res) t)))
-           ((rlc/RateInvalid _)
-            (cons (RateUnavailable) st)))))))
+    (if (or (not (rlshardstate-valid st))
+            (not (rl-plan-stage-policy-p (rlshardstate-plan st) stage (rlc/ratekey-policy-id k))))
+      (cons (RateUnavailable) st)
+      (let ((res (rlc/rate-table-check (rlshardstate-table st) k now-ns)))
+        (match (car res)
+          ((rlc/RateDecided d ovf) (cons (RateOk d ovf) (make-rlshardstate (rlshardstate-plan st) (cdr res) t)))
+          ((rlc/RateInvalid _) (cons (RateUnavailable) st))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Private Bounded Slot-Gate Protocol & Actors
   ;; ---------------------------------------------------------------------------
 
   ;; Non-inlinable hook rewritten by xa_acr_pass to (call.rt (sym rt_acr_pid_alive) p).
-  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
-    (let ((_s (self)))
-      (if (eq p _s) t (pidp p))))
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors (let ((_s (self))) (if (eq p _s) t (pidp p))))
 
   ;; Non-raising local send under xa-try.
-  (def- (safe-send a) ((p (pid a)) (msg a)) -> bool (!actors !try)
-    (ca/safe-send p msg))
+  (def- (safe-send a) ((p (pid a)) (msg a)) -> bool (!actors !try) (ca/safe-send p msg))
 
   ;; Private caller reply messages (never exported).
   (data RlCallerReply
     (RlBound (ref i64) (b i64) (call-p (pid RlSlotCallMsg)) (ctl-p (pid RlSlotCtlMsg)) (d-clamped i64))
-    (RlDenied (ref i64))
-    (RlAns (b i64) (out RateCheckOutcome))
-    (RlStale (b i64)))
+    (RlDenied (ref i64)) (RlAns (b i64) (out RateCheckOutcome)) (RlStale (b i64)))
 
   ;; Private caller-facing slot-call filter messages.
-  (data RlSlotCallMsg
-    (RlArm (b i64) (caller (pid RlCallerReply)) (bd i64))
-    (RlCall (b i64) (caller (pid RlCallerReply)) (stage RlStage) (k rlc/RateKey))
-    (RlScStop))
+  (data RlSlotCallMsg (RlArm (b i64) (caller (pid RlCallerReply)) (bd i64))
+    (RlCall (b i64) (caller (pid RlCallerReply)) (stage RlStage) (k rlc/RateKey)) (RlScStop))
 
   ;; Private control-only slot-ctl messages (hard mailbox bound <= 6).
-  (data RlSlotCtlMsg
-    (RlCtlInitGate (gate (pid RlGateMsg)))
-    (RlBind (b i64) (caller (pid RlCallerReply)) (d-clamped i64) (bd i64) (live-mask i64))
-    (RlUnbind (b i64))
+  (data RlSlotCtlMsg (RlCtlInitGate (gate (pid RlGateMsg)))
+    (RlBind (b i64) (caller (pid RlCallerReply)) (d-clamped i64) (bd i64) (live-mask i64)) (RlUnbind (b i64))
     (RlForwarded (b i64) (caller (pid RlCallerReply)) (stage RlStage) (k rlc/RateKey))
-    (RlShardTell (b i64) (out RateCheckOutcome))
-    (RlShardExpired (b i64))
-    (RlCtlStop))
+    (RlShardTell (b i64) (out RateCheckOutcome)) (RlShardExpired (b i64)) (RlCtlStop))
 
   ;; Private shard messages (hard mailbox bound <= slots + 64).
-  (data RlShardMsg
-    (RlShardCheck (b i64) (slot (pid RlSlotCtlMsg)) (d-clamped i64) (stage RlStage) (k rlc/RateKey))
+  (data RlShardMsg (RlShardCheck (b i64) (slot (pid RlSlotCtlMsg)) (d-clamped i64) (stage RlStage) (k rlc/RateKey))
     (RlShardStop))
 
   ;; Private test-stats reply from gate.
-  (data RlGateStatsReply
-    (RlGateStatsAns (kvs (list (pair sym i64)))))
+  (data RlGateStatsReply (RlGateStatsAns (kvs (list (pair sym i64)))))
 
   ;; Private gate messages (fixed-size tickets, frees, downs, stop).
-  (data RlGateMsg
-    (RlAsk (ref i64) (caller (pid RlCallerReply)) (deadline-ns i64))
-    (RlFree (slot i64) (b i64))
+  (data RlGateMsg (RlAsk (ref i64) (caller (pid RlCallerReply)) (deadline-ns i64)) (RlFree (slot i64) (b i64))
     (RlDown (role sym) (idx i64))
     (RlQueryStats (reply (pid RlGateStatsReply)))
     (RlGateStop))
@@ -462,29 +405,19 @@
 
   ;; Permanently retire slot i, clear its active bind, and send best-effort stop to any surviving half.
   (def- rl-gate-retire ((st RlGateState) (i i64)) -> RlGateState (!actors !try)
-    (if (has (rlgatestate-retired st) i)
-      st
-      (let ((cp (at (rlgatestate-calls st) i))
-            (lp (at (rlgatestate-ctls st) i)))
+    (if (has (rlgatestate-retired st) i) st
+      (let ((cp (at (rlgatestate-calls st) i)) (lp (at (rlgatestate-ctls st) i)))
         (if (__acr_rt_pid_alive cp) (safe-send cp (RlScStop)) nil)
         (if (__acr_rt_pid_alive lp) (safe-send lp (RlCtlStop)) nil)
-        (make-rlgatestate (rlgatestate-shards st) (rlgatestate-calls st) (rlgatestate-ctls st)
-                          (rlgatestate-pool st) (del (rlgatestate-active-binds st) i)
-                          (put (rlgatestate-retired st) i t)
-                          (rlgatestate-live-shards st) (rlgatestate-next-bind st)
-                          (rlgatestate-binds-issued st) (rlgatestate-frees-ok st)))))
+        (make-rlgatestate (rlgatestate-shards st) (rlgatestate-calls st) (rlgatestate-ctls st) (rlgatestate-pool st)
+          (del (rlgatestate-active-binds st) i) (put (rlgatestate-retired st) i t) (rlgatestate-live-shards st)
+          (rlgatestate-next-bind st) (rlgatestate-binds-issued st) (rlgatestate-frees-ok st)))))
 
   ;; Pop the first non-retired slot whose BOTH halves are alive, retiring dead slots along the way.
   (def- rl-gate-pop-live ((st RlGateState)) -> (pair (? i64) RlGateState) (!actors !try)
     (let ((popped (ca/iq-pop (rlgatestate-pool st))))
-      (if (null popped)
-        (cons nil st)
-        (let* ((idx (car popped))
-               (st1 (make-rlgatestate (rlgatestate-shards st) (rlgatestate-calls st) (rlgatestate-ctls st)
-                                      (cdr popped) (rlgatestate-active-binds st)
-                                      (rlgatestate-retired st) (rlgatestate-live-shards st)
-                                      (rlgatestate-next-bind st) (rlgatestate-binds-issued st)
-                                      (rlgatestate-frees-ok st))))
+      (if (null popped) (cons nil st)
+        (let* ((idx (car popped)) (st1 (rlgatestate-with-pool st (cdr popped))))
           (cond
             ((has (rlgatestate-retired st1) idx) (rl-gate-pop-live st1))
             ((rl-slot-both-alive-p st1 idx) (cons idx st1))
@@ -493,27 +426,19 @@
   ;; Handle one RlAsk ticket in amortized O(1).
   (def- rl-gate-handle-ask ((st RlGateState) (ref i64) (caller (pid RlCallerReply)) (d i64))
     -> RlGateState (!io !actors !try)
-    (let* ((now (net/acr-monotonic-ns))
-           (tmo-ns (fx* (RL-CALL-TIMEOUT-MS) 1000000))
-           (d-cap (fx+ now tmo-ns))
-           (d-clamped (if (fx< d d-cap) d d-cap))
-           (live (rlgatestate-live-shards st)))
+    (let* ((now (net/acr-monotonic-ns)) (tmo-ns (fx* (RL-CALL-TIMEOUT-MS) 1000000))
+           (d-cap (fx+ now tmo-ns)) (d-clamped (if (fx< d d-cap) d d-cap)) (live (rlgatestate-live-shards st)))
       (if (or (fx>= now d-clamped) (fx= live 0))
         (progn (safe-send caller (RlDenied ref)) st)
-        (let* ((popped (rl-gate-pop-live st))
-               (idx (car popped)))
+        (let* ((popped (rl-gate-pop-live st)) (idx (car popped)))
           (if (null idx)
             (progn (safe-send caller (RlDenied ref)) (cdr popped))
-            (let* ((st1 (cdr popped))
-                   (b (rlgatestate-next-bind st1))
-                   (bd (fx+ now tmo-ns))
-                   (cp (at (rlgatestate-calls st1) idx))
-                   (lp (at (rlgatestate-ctls st1) idx))
-                   (ab1 (put (rlgatestate-active-binds st1) idx b))
-                   (st2 (make-rlgatestate (rlgatestate-shards st1) (rlgatestate-calls st1)
-                                          (rlgatestate-ctls st1) (rlgatestate-pool st1) ab1
-                                          (rlgatestate-retired st1) live (fx+ b 1)
-                                          (fx+ (rlgatestate-binds-issued st1) 1) (rlgatestate-frees-ok st1))))
+            (let* ((st1 (cdr popped)) (b (rlgatestate-next-bind st1)) (bd (fx+ now tmo-ns))
+                   (cp (at (rlgatestate-calls st1) idx)) (lp (at (rlgatestate-ctls st1) idx))
+                   (st2 (make-rlgatestate (rlgatestate-shards st1) (rlgatestate-calls st1) (rlgatestate-ctls st1)
+                          (rlgatestate-pool st1) (put (rlgatestate-active-binds st1) idx b) (rlgatestate-retired st1)
+                          (rlgatestate-live-shards st1) (fx+ b 1) (fx+ (rlgatestate-binds-issued st1) 1)
+                          (rlgatestate-frees-ok st1))))
               (safe-send lp (RlBind b caller d-clamped bd live))
               (if (not (safe-send cp (RlArm b caller bd)))
                 (progn (safe-send lp (RlUnbind b)) (safe-send caller (RlDenied ref)) st2)
@@ -524,26 +449,15 @@
   ;; Handle RlFree: reject stale/duplicate frees via active-binds, then probe both halves before recycle.
   (def- rl-gate-handle-free ((st RlGateState) (idx i64) (b i64)) -> RlGateState (!actors !try)
     (let ((cur (get (rlgatestate-active-binds st) idx)))
-      (if (or (null cur) (not (fx= cur b)))
-        st
+      (if (or (null cur) (not (fx= cur b))) st
         (let ((ab1 (del (rlgatestate-active-binds st) idx)))
           (cond
-            ((has (rlgatestate-retired st) idx)
-             (make-rlgatestate (rlgatestate-shards st) (rlgatestate-calls st) (rlgatestate-ctls st)
-                               (rlgatestate-pool st) ab1 (rlgatestate-retired st)
-                               (rlgatestate-live-shards st) (rlgatestate-next-bind st)
-                               (rlgatestate-binds-issued st) (rlgatestate-frees-ok st)))
+            ((has (rlgatestate-retired st) idx) (rlgatestate-with-active-binds st ab1))
             ((rl-slot-both-alive-p st idx)
              (make-rlgatestate (rlgatestate-shards st) (rlgatestate-calls st) (rlgatestate-ctls st)
-                               (ca/iq-push (rlgatestate-pool st) idx) ab1 (rlgatestate-retired st)
-                               (rlgatestate-live-shards st) (rlgatestate-next-bind st)
-                               (rlgatestate-binds-issued st) (fx+ (rlgatestate-frees-ok st) 1)))
-            (t (rl-gate-retire (make-rlgatestate (rlgatestate-shards st) (rlgatestate-calls st)
-                                                 (rlgatestate-ctls st) (rlgatestate-pool st) ab1
-                                                 (rlgatestate-retired st) (rlgatestate-live-shards st)
-                                                 (rlgatestate-next-bind st) (rlgatestate-binds-issued st)
-                                                 (rlgatestate-frees-ok st))
-                               idx)))))))
+               (ca/iq-push (rlgatestate-pool st) idx) ab1 (rlgatestate-retired st) (rlgatestate-live-shards st)
+               (rlgatestate-next-bind st) (rlgatestate-binds-issued st) (fx+ (rlgatestate-frees-ok st) 1)))
+            (t (rl-gate-retire st idx)))))))
 
   ;; Main limiter gate loop (probes both slot halves before bind and before RlFree recycle).
   (def- rl-gate-loop ((st RlGateState)) -> bool (!io !actors !try)
@@ -557,12 +471,7 @@
       ((RlFree idx b) (rl-gate-loop (rl-gate-handle-free st idx b)))
       ((RlDown role idx)
        (if (eq role 'shard)
-         (let ((live1 (fxand (rlgatestate-live-shards st) (fxxor -1 (fxshl 1 idx)))))
-           (rl-gate-loop (make-rlgatestate (rlgatestate-shards st) (rlgatestate-calls st)
-                                           (rlgatestate-ctls st) (rlgatestate-pool st)
-                                           (rlgatestate-active-binds st)
-                                           (rlgatestate-retired st) live1 (rlgatestate-next-bind st)
-                                           (rlgatestate-binds-issued st) (rlgatestate-frees-ok st))))
+         (rl-gate-loop (rlgatestate-with-live-shards st (fxand (rlgatestate-live-shards st) (fxxor -1 (fxshl 1 idx)))))
          (rl-gate-loop (rl-gate-retire st idx))))
       ((RlQueryStats reply)
        (let ((kvs (list (cons 'free-pool (ca/iq-len (rlgatestate-pool st)))
@@ -577,37 +486,23 @@
   ;; Flush pending RlDown notices to gate under xa-try.
   (def- flush-rl-downs ((gate (pid RlGateMsg)) (ds (list (pair sym i64)))
                         (rem (list (pair sym i64)))) -> (list (pair sym i64)) (!actors !try)
-    (if (null ds)
-      (reverse rem)
+    (if (null ds) (reverse rem)
       (let ((d (car ds)))
-        (if (safe-send gate (RlDown (car d) (cdr d)))
-          (flush-rl-downs gate (cdr ds) rem)
-          (flush-rl-downs gate (cdr ds) (cons d rem))))))
+        (flush-rl-downs gate (cdr ds) (if (safe-send gate (RlDown (car d) (cdr d))) rem (cons d rem))))))
 
   ;; Supervisor loop monitoring gate, shards, slot-calls, and slot-ctls once at startup.
   (def- rl-sup-loop ((gate (pid RlGateMsg)) (shards (vec (pid RlShardMsg)))
                      (calls (vec (pid RlSlotCallMsg))) (ctls (vec (pid RlSlotCtlMsg)))
                      (pds (list (pair sym i64)))) -> bool (!io !actors !try)
-    (if (not (__acr_rt_pid_alive gate))
-      t
+    (if (not (__acr_rt_pid_alive gate)) t
       (let ((pd1 (if (null pds) nil (flush-rl-downs gate pds nil))))
         (recv-match
           ((RlSupStop) t)
           ((list 'down from _reason)
-           (if (equal from gate)
-             t
-             (let ((si (ca/find-pid-in-vec shards from 0 (len shards))))
-               (if (fx>= si 0)
-                 (rl-sup-loop gate shards calls ctls (cons (cons 'shard si) pd1))
-                 (let ((ci (ca/find-pid-in-vec calls from 0 (len calls))))
-                   (if (fx>= ci 0)
-                     (rl-sup-loop gate shards calls ctls (cons (cons 'slot ci) pd1))
-                     (let ((li (ca/find-pid-in-vec ctls from 0 (len ctls))))
-                       (if (fx>= li 0)
-                         (rl-sup-loop gate shards calls ctls (cons (cons 'slot li) pd1))
-                         (rl-sup-loop gate shards calls ctls pd1)))))))))
-          ((:after (if (null pd1) 100 10))
-           (rl-sup-loop gate shards calls ctls pd1))))))
+           (if (equal from gate) t
+             (let ((hit (ca/classify-down-pid shards calls ctls from)))
+               (rl-sup-loop gate shards calls ctls (if (null hit) pd1 (cons hit pd1))))))
+          ((:after (if (null pd1) 100 10)) (rl-sup-loop gate shards calls ctls pd1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Public Limiter Start, Check, Stop & Two-Stage Middleware
@@ -744,47 +639,11 @@
   (def rl-check! ((h RateLimitHandle) (stage RlStage) (k rlc/RateKey)) -> RateCheckOutcome (!io !actors !try)
     (rl-check-ref! h stage k (net/acr-monotonic-ns)))
 
-  ;; True iff every actor owned by h has exited.
-  (def- rl-all-dead-p ((h RateLimitHandle)) -> bool !actors
-    (and (not (__acr_rt_pid_alive (ratelimithandle-gate h)))
-         (not (__acr_rt_pid_alive (ratelimithandle-sup h)))
-         (ca/vec-all-dead-p (ratelimithandle-shard-pids h) 0 (len (ratelimithandle-shard-pids h)))
-         (ca/vec-all-dead-p (ratelimithandle-slot-calls h) 0 (len (ratelimithandle-slot-calls h)))
-         (ca/vec-all-dead-p (ratelimithandle-slot-ctls h) 0 (len (ratelimithandle-slot-ctls h)))))
-
-  ;; Wait in 10 ms slices until all actors of h exit or dl-ns passes, retrying gate/sup stop if flooded.
-  (def- wait-rl-stop ((h RateLimitHandle) (dl-ns i64)) -> bool (!io !actors)
-    (cond
-      ((rl-all-dead-p h) t)
-      ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
-      (t
-       (let ((gate (ratelimithandle-gate h))
-             (sp (ratelimithandle-sup h)))
-         (if (__acr_rt_pid_alive gate) (spawn (lambda () (if (__acr_rt_pid_alive gate) (send gate (RlGateStop)) nil) t) nil) nil)
-         (if (__acr_rt_pid_alive sp) (spawn (lambda () (if (__acr_rt_pid_alive sp) (send sp (RlSupStop)) nil) t) nil) nil)
-         (recv-match ((:after 10) (wait-rl-stop h dl-ns)))))))
-
   ;; Stop all limiter actors cleanly, force-killing stragglers at deadline-ns.
   (def rl-stop ((h RateLimitHandle) (deadline-ns i64)) -> bool (!io !actors)
-    (let* ((gate (ratelimithandle-gate h))
-           (sp (ratelimithandle-sup h))
-           (sh (ratelimithandle-shard-pids h))
-           (sc (ratelimithandle-slot-calls h))
-           (sl (ratelimithandle-slot-ctls h)))
-      (ca/direct-send-vec sl (RlCtlStop) 0 (len sl))
-      (ca/direct-send-vec sh (RlShardStop) 0 (len sh))
-      (spawn (lambda () (ca/direct-send-vec sc (RlScStop) 0 (len sc)) t) nil)
-      (if (__acr_rt_pid_alive gate) (spawn (lambda () (if (__acr_rt_pid_alive gate) (send gate (RlGateStop)) nil) t) nil) nil)
-      (if (__acr_rt_pid_alive sp) (spawn (lambda () (if (__acr_rt_pid_alive sp) (send sp (RlSupStop)) nil) t) nil) nil)
-      (if (wait-rl-stop h deadline-ns)
-        t
-        (progn
-          (if (__acr_rt_pid_alive gate) (sup/exit-actor gate 'kill) nil)
-          (if (__acr_rt_pid_alive sp) (sup/exit-actor sp 'kill) nil)
-          (ca/kill-vec-alive sc 0 (len sc))
-          (ca/kill-vec-alive sl 0 (len sl))
-          (ca/kill-vec-alive sh 0 (len sh))
-          (wait-rl-stop h (fx+ (net/acr-monotonic-ns) 100000000))))))
+    (ca/stop-actor-pool (ratelimithandle-gate h) (ratelimithandle-sup h) (ratelimithandle-shard-pids h)
+      (ratelimithandle-slot-calls h) (ratelimithandle-slot-ctls h)
+      (RlGateStop) (RlSupStop) (RlShardStop) (RlScStop) (RlCtlStop) deadline-ns))
 
   ;; Find the longest matching ValidRateRoute for path on segment boundaries using web.http_cond.
   (def- match-longest-route ((rs (list ValidRateRoute)) (path str)
@@ -979,43 +838,24 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Force-kill shard idx for fault-injection testing.
-  (def rl-test-kill-shard! ((h RateLimitHandle) (idx i64)) -> bool !actors
-    (if (or (fx< idx 0) (fx>= idx (ratelimithandle-shards h)))
-      nil
-      (sup/exit-actor (at (ratelimithandle-shard-pids h) idx) 'kill)))
+  (def rl-test-kill-shard! ((h RateLimitHandle) (idx i64)) -> bool !actors (ca/kill-vec-idx! (ratelimithandle-shard-pids h) idx))
 
   ;; Force-kill slot-call idx for fault-injection testing.
-  (def rl-test-kill-slot-call! ((h RateLimitHandle) (idx i64)) -> bool !actors
-    (if (or (fx< idx 0) (fx>= idx (len (ratelimithandle-slot-calls h))))
-      nil
-      (sup/exit-actor (at (ratelimithandle-slot-calls h) idx) 'kill)))
+  (def rl-test-kill-slot-call! ((h RateLimitHandle) (idx i64)) -> bool !actors (ca/kill-vec-idx! (ratelimithandle-slot-calls h) idx))
 
   ;; Force-kill slot-ctl idx for fault-injection testing.
-  (def rl-test-kill-slot-ctl! ((h RateLimitHandle) (idx i64)) -> bool !actors
-    (if (or (fx< idx 0) (fx>= idx (len (ratelimithandle-slot-ctls h))))
-      nil
-      (sup/exit-actor (at (ratelimithandle-slot-ctls h) idx) 'kill)))
+  (def rl-test-kill-slot-ctl! ((h RateLimitHandle) (idx i64)) -> bool !actors (ca/kill-vec-idx! (ratelimithandle-slot-ctls h) idx))
 
   ;; Force-kill gate actor for fault-injection testing.
-  (def rl-test-kill-gate! ((h RateLimitHandle)) -> bool !actors
-    (sup/exit-actor (ratelimithandle-gate h) 'kill))
+  (def rl-test-kill-gate! ((h RateLimitHandle)) -> bool !actors (sup/exit-actor (ratelimithandle-gate h) 'kill))
 
   ;; Force-kill supervisor actor for fault-injection testing.
-  (def rl-test-kill-supervisor! ((h RateLimitHandle)) -> bool !actors
-    (sup/exit-actor (ratelimithandle-sup h) 'kill))
+  (def rl-test-kill-supervisor! ((h RateLimitHandle)) -> bool !actors (sup/exit-actor (ratelimithandle-sup h) 'kill))
 
   ;; Query liveness of a named actor role ('gate, 'sup, 'shard, 'slot-call, 'slot-ctl).
   (def rl-test-actor-alive-p ((h RateLimitHandle) (role sym) (idx i64)) -> bool !actors
-    (cond
-      ((eq role 'gate) (__acr_rt_pid_alive (ratelimithandle-gate h)))
-      ((eq role 'sup) (__acr_rt_pid_alive (ratelimithandle-sup h)))
-      ((and (eq role 'shard) (fx>= idx 0) (fx< idx (ratelimithandle-shards h)))
-       (__acr_rt_pid_alive (at (ratelimithandle-shard-pids h) idx)))
-      ((and (eq role 'slot-call) (fx>= idx 0) (fx< idx (len (ratelimithandle-slot-calls h))))
-       (__acr_rt_pid_alive (at (ratelimithandle-slot-calls h) idx)))
-      ((and (eq role 'slot-ctl) (fx>= idx 0) (fx< idx (len (ratelimithandle-slot-ctls h))))
-       (__acr_rt_pid_alive (at (ratelimithandle-slot-ctls h) idx)))
-      (t nil)))
+    (ca/pool-actor-alive-p (ratelimithandle-gate h) (ratelimithandle-sup h) (ratelimithandle-shard-pids h)
+      (ratelimithandle-slot-calls h) (ratelimithandle-slot-ctls h) role idx))
 
   ;; Query lightweight diagnostic counters from the limiter gate actor.
   (def rl-test-gate-stats ((h RateLimitHandle)) -> (res/Result (list (pair sym i64)) str) (!io !actors !try)

@@ -7,6 +7,7 @@
   (import result :as res)
   (import web.cache_core :as cc)
   (import compress_xxh :as xxh)
+  (import acr_net :as net)
   (import acr_supervisor :as sup)
   (export
     CACHE-ENVELOPE-OVERHEAD CACHE-LANE-GRACE-MS PERSIST-MAX-VALUE-BYTES
@@ -17,7 +18,8 @@
     TargetSlot make-targetslot targetslot-phase targetslot-outcome targetslot-p-dl-ns
     any-target-phase-p all-targets-final-p agg-write-sym
     pid-alive-p safe-send read-proc-environ
-    list-to-vec monitor-vec find-pid-in-vec vec-all-dead-p kill-vec-alive safe-send-vec direct-send-vec)
+    list-to-vec monitor-vec find-pid-in-vec vec-all-dead-p kill-vec-alive safe-send-vec direct-send-vec
+    kill-vec-idx! pool-actor-alive-p classify-down-pid stop-actor-pool)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Shared Constants & Fail-Closed /proc/self/environ Check
@@ -284,8 +286,70 @@
 
   ;; Send msg directly (without !try, for hard-bounded mailboxes) to every live actor in ps.
   (def (direct-send-vec a) ((ps (vec (pid a))) (msg a) (i i64) (n i64)) -> bool !actors
-    (if (fx>= i n)
+    (if (fx>= i n) t
+      (progn (if (__acr_rt_pid_alive (at ps i)) (send (at ps i) msg) nil)
+             (direct-send-vec ps msg (fx+ i 1) n))))
+
+  ;; Force-kill element idx of pid vector v when idx is in bounds.
+  (def (kill-vec-idx! m) ((v (vec (pid m))) (idx i64)) -> bool !actors
+    (if (or (fx< idx 0) (fx>= idx (len v))) nil (sup/exit-actor (at v idx) 'kill)))
+
+  ;; Query liveness of a named actor role ('gate, 'sup, 'shard, 'slot-call, 'slot-ctl) across a sharded pool.
+  (def (pool-actor-alive-p g sp sh sc sl) ((gate (pid g)) (sup-p (pid sp)) (shards (vec (pid sh)))
+                                           (calls (vec (pid sc))) (ctls (vec (pid sl)))
+                                           (role sym) (idx i64)) -> bool !actors
+    (cond
+      ((eq role 'gate) (__acr_rt_pid_alive gate))
+      ((eq role 'sup) (__acr_rt_pid_alive sup-p))
+      ((and (eq role 'shard) (fx>= idx 0) (fx< idx (len shards))) (__acr_rt_pid_alive (at shards idx)))
+      ((and (eq role 'slot-call) (fx>= idx 0) (fx< idx (len calls))) (__acr_rt_pid_alive (at calls idx)))
+      ((and (eq role 'slot-ctl) (fx>= idx 0) (fx< idx (len ctls))) (__acr_rt_pid_alive (at ctls idx)))
+      (t nil)))
+
+  ;; Classify a monitored DOWN pid against shard, slot-call, and slot-ctl vectors; returns (role . idx) or nil.
+  (def (classify-down-pid sh sc sl p) ((shards (vec (pid sh))) (calls (vec (pid sc)))
+                                       (ctls (vec (pid sl))) (from p)) -> (? (pair sym i64))
+    (let ((si (find-pid-in-vec shards from 0 (len shards))))
+      (if (fx>= si 0) (cons 'shard si)
+        (let ((ci (find-pid-in-vec calls from 0 (len calls))))
+          (if (fx>= ci 0) (cons 'slot ci)
+            (let ((li (find-pid-in-vec ctls from 0 (len ctls))))
+              (if (fx>= li 0) (cons 'slot li) nil)))))))
+
+  ;; True iff gate, supervisor, shards, slot-calls, and slot-ctls have all exited.
+  (def- (pool-all-dead-p g sp sh sc sl) ((gate (pid g)) (sup-p (pid sp)) (shards (vec (pid sh)))
+                                         (calls (vec (pid sc))) (ctls (vec (pid sl)))) -> bool !actors
+    (and (not (__acr_rt_pid_alive gate)) (not (__acr_rt_pid_alive sup-p))
+         (vec-all-dead-p shards 0 (len shards)) (vec-all-dead-p calls 0 (len calls)) (vec-all-dead-p ctls 0 (len ctls))))
+
+  ;; Wait in 10 ms slices until all pool actors exit or dl-ns passes, retrying gate/sup stop if flooded.
+  (def- (wait-pool-stop g sp sh sc sl) ((gate (pid g)) (sup-p (pid sp)) (shards (vec (pid sh)))
+                                        (calls (vec (pid sc))) (ctls (vec (pid sl)))
+                                        (g-stop g) (sp-stop sp) (dl-ns i64)) -> bool (!io !actors)
+    (cond
+      ((pool-all-dead-p gate sup-p shards calls ctls) t)
+      ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+      (t
+       (if (__acr_rt_pid_alive gate) (spawn (lambda () (if (__acr_rt_pid_alive gate) (send gate g-stop) nil) t) nil) nil)
+       (if (__acr_rt_pid_alive sup-p) (spawn (lambda () (if (__acr_rt_pid_alive sup-p) (send sup-p sp-stop) nil) t) nil) nil)
+       (recv-match ((:after 10) (wait-pool-stop gate sup-p shards calls ctls g-stop sp-stop dl-ns))))))
+
+  ;; Stop a bounded sharded actor pool cleanly, force-killing stragglers at deadline-ns.
+  (def (stop-actor-pool g sp sh sc sl) ((gate (pid g)) (sup-p (pid sp)) (shards (vec (pid sh)))
+                                        (calls (vec (pid sc))) (ctls (vec (pid sl)))
+                                        (g-stop g) (sp-stop sp) (sh-stop sh) (sc-stop sc) (sl-stop sl)
+                                        (deadline-ns i64)) -> bool (!io !actors)
+    (direct-send-vec ctls sl-stop 0 (len ctls))
+    (direct-send-vec shards sh-stop 0 (len shards))
+    (spawn (lambda () (direct-send-vec calls sc-stop 0 (len calls)) t) nil)
+    (if (__acr_rt_pid_alive gate) (spawn (lambda () (if (__acr_rt_pid_alive gate) (send gate g-stop) nil) t) nil) nil)
+    (if (__acr_rt_pid_alive sup-p) (spawn (lambda () (if (__acr_rt_pid_alive sup-p) (send sup-p sp-stop) nil) t) nil) nil)
+    (if (wait-pool-stop gate sup-p shards calls ctls g-stop sp-stop deadline-ns)
       t
       (progn
-        (if (__acr_rt_pid_alive (at ps i)) (send (at ps i) msg) nil)
-        (direct-send-vec ps msg (fx+ i 1) n)))))
+        (if (__acr_rt_pid_alive gate) (sup/exit-actor gate 'kill) nil)
+        (if (__acr_rt_pid_alive sup-p) (sup/exit-actor sup-p 'kill) nil)
+        (kill-vec-alive calls 0 (len calls))
+        (kill-vec-alive ctls 0 (len ctls))
+        (kill-vec-alive shards 0 (len shards))
+        (wait-pool-stop gate sup-p shards calls ctls g-stop sp-stop (fx+ (net/acr-monotonic-ns) 100000000))))))

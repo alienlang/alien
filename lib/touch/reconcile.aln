@@ -1024,13 +1024,8 @@
                                         oidx asc1)))))))))
 
   ;; Build dense old-idx -> kept-idx mapping in O(M) from retained flags vector.
-  (def- build-old-to-kept ((ret-flags i64-vec) (i i64) (m i64) (ki i64)
-                           (o2k !i64-vec)) -> !i64-vec
-    (cond
-      ((>= i m) o2k)
-      ((= (i64-vec-ref ret-flags i) 1)
-       (build-old-to-kept ret-flags (fx+ i 1) m (fx+ ki 1) (i64-vec-set o2k i ki)))
-      (t (build-old-to-kept ret-flags (fx+ i 1) m ki o2k))))
+  (def- build-old-to-kept ((ret-flags i64-vec) (i i64) (m i64) (ki i64) (o2k !i64-vec)) -> !i64-vec
+    (build-old-to-kept-at ret-flags 0 i m ki o2k))
 
   ;; Remove and destroy unretained old children using O(1) retained-flag lookup.
   (def- destroy-unretained-flags ((parent-id i64) (old-cs (list MountedNode))

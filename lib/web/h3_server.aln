@@ -45,6 +45,7 @@
   (import acr_h3 :as h3)
   (import web.html :as html)
   (import web.types :as wt)
+  (import web.http_cond :as hc)
   (import web.router :as wr)
   (import web.mw :as mw)
   (import web.h1 :as h1)
@@ -56,20 +57,9 @@
 
   ;; Server configuration. key-seed is a 32-byte Ed25519 seed ("" mints a fresh identity at start);
   ;; cert-der, when set, must carry the matching public key. alt-svc-max-age < 0 disables Alt-Svc.
-  (struct H3ServerCfg
-    (host str)
-    (port i64)
-    (cert-der str)
-    (key-seed str)
-    (max-conns i64)
-    (max-streams-per-conn i64)
-    (idle-timeout-ms i64)
-    (max-body-bytes i64)
-    (allow-0rtt-idempotent bool)
-    (alt-svc-max-age i64)
-    (sec-headers bool)
-    (csp-cfg mw/CspCfg)
-    (strict-host-allowlist (list str)))
+  (struct H3ServerCfg (host str) (port i64) (cert-der str) (key-seed str) (max-conns i64)
+    (max-streams-per-conn i64) (idle-timeout-ms i64) (max-body-bytes i64) (allow-0rtt-idempotent bool)
+    (alt-svc-max-age i64) (sec-headers bool) (csp-cfg mw/CspCfg) (strict-host-allowlist (list str)))
 
   ;; Loopback defaults: ephemeral port, fresh identity, 64 conns x 100 streams, 30 s idle, 1 MiB bodies,
   ;; idempotent early data allowed, Alt-Svc ma=86400, security headers with the default CSP, any host.
@@ -169,34 +159,8 @@
            (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
          (scheme-tail-p s 1)))
 
-  ;; True when s[i..end) holds only valid host reg-name bytes (alnum, '.', '-', '_', or valid %HH).
-  (def- reg-host-ok-p ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (let* ((b (byte s i)) (lc (fxor b 32)))
-        (cond
-          ((or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 122)) (fx= b 46) (fx= b 45) (fx= b 95))
-           (reg-host-ok-p s (fx+ i 1) end))
-          ((and (fx= b 37) (fx<= (fx+ i 3) end) (hex-digit-p (byte s (fx+ i 1))) (hex-digit-p (byte s (fx+ i 2))))
-           (reg-host-ok-p s (fx+ i 3) end))
-          (t nil)))))
-
   ;; True when a is a valid RFC 9114 :authority / Host (host[:port] or [ipv6][:port], no userinfo/path/space/CTL).
-  (def- authority-ok-p ((a str)) -> bool
-    (let ((n (len a)))
-      (cond
-        ((or (fx<= n 0) (fx> n 255)) nil)
-        ((fx= (byte a 0) 91)
-         (let ((rb (bytes-find-byte a 1 93)))
-           (and (fx> rb 1) (wt/valid-ipv6-lit-p a 1 rb)
-                (or (fx= (fx+ rb 1) n)
-                    (and (fx= (byte a (fx+ rb 1)) 58) (port-suffix-ok a (fx+ rb 2)))))))
-        (t
-         (let ((col (bytes-find-byte a 0 58)))
-           (if (fx< col 0)
-             (reg-host-ok-p a 0 n)
-             (and (fx> col 0) (fx< (bytes-find-byte a (fx+ col 1) 58) 0)
-                  (reg-host-ok-p a 0 col) (port-suffix-ok a (fx+ col 1)))))))))
+  (def- authority-ok-p ((a str)) -> bool (hc/valid-http-authority-p a 255))
 
   ;; True when v is a valid 3-digit HTTP/3 :status code (100..599, excluding 101 Switching Protocols).
   (def- status-ok-p ((v str)) -> bool
@@ -276,20 +240,6 @@
   ;; Final status a handler may put on the wire: 200..599 pass through, anything else fails closed to 500.
   (def h3-final-status ((st i64)) -> i64 (if (wt/resp-status-final-p st) st 500))
 
-  ;; True when s[i..] is all ASCII digits.
-  (def- digits-from ((s str) (i i64)) -> bool
-    (cond
-      ((fx>= i (len s)) t)
-      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-from s (fx+ i 1)))
-      (t nil)))
-
-  ;; True when s[i..] is a decimal port 1..65535 (1 to 5 digits, no leading zero).
-  (def- port-suffix-ok ((s str) (i i64)) -> bool
-    (let ((n (fx- (len s) i)))
-      (and (fx> n 0) (fx<= n 5) (not (fx= (byte s i) 48)) (digits-from s i)
-           (let ((p (wt/parse-nonneg-i64-strict (sub s i (len s)))))
-             (and (not (null p)) (fx>= p 1) (fx<= p 65535))))))
-
   ;; Host part of an authority, lowercased: IPv6 brackets and a trailing ":<port 1..65535>" are stripped only
   ;; when the suffix is exactly that; any other suffix keeps the full string so allowlist matching fails closed.
   (def- authority-host ((a str)) -> str
@@ -299,10 +249,10 @@
           (cond
             ((fx< e 0) l)
             ((fx= (fx+ e 1) (len l)) (sub l 1 e))
-            ((and (fx= (byte l (fx+ e 1)) 58) (port-suffix-ok l (fx+ e 2))) (sub l 1 e))
+            ((and (fx= (byte l (fx+ e 1)) 58) (hc/valid-port-suffix-p l (fx+ e 2))) (sub l 1 e))
             (t l)))
         (let ((c (bytes-find-byte l 0 58)))
-          (if (and (fx> c 0) (port-suffix-ok l (fx+ c 1))) (sub l 0 c) l)))))
+          (if (and (fx> c 0) (hc/valid-port-suffix-p l (fx+ c 1))) (sub l 0 c) l)))))
 
   ;; True when allow is empty or authority (exactly, or by host part) matches an allowlisted entry.
   (def h3-host-allowed-p ((allow (list str)) (authority str)) -> bool
@@ -336,10 +286,6 @@
 
   ;; Length of a request body.
   (def- body-len ((b wt/ReqBody)) -> i64 (match b ((wt/ReqEmpty) 0) ((wt/ReqBytes d) (len d))))
-
-  ;; True for an ASCII hex digit.
-  (def- hex-digit-p ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
 
   ;; Validate an HTTP/3 request path or query string using the HTTP/1.1 target byte rule.
   (def- target-ok ((s str) (i i64)) -> bool

@@ -284,114 +284,71 @@
                                     nil)
                                   acc)))))
 
-  ;; Explicit-stack preorder collection of updated ListRtStates (O(1) stack on Wasm32).
-  (def- collect-list-rt-loop ((xs (list rec/MountedNode)) (stk (list (list rec/MountedNode)))
-                              (prev (list ListRtState)) (is-reset bool)
-                              (acc (list ListRtState))) -> (list ListRtState)
-    (if (null xs)
-      (if (null stk) acc (collect-list-rt-loop (car stk) (cdr stk) prev is-reset acc))
-      (let* ((mn (car xs))
-             (rest (cdr xs))
-             (acc1 (if (= (rec/mountednode-kind mn) (p/AM-VIEW-LAZY-LIST))
-                     (match (rec/mountednode-list-window mn)
-                       ((res/None) acc)
-                       ((res/Some lw)
-                        (let* ((lid (lay/listwindowinfo-list-id lw))
-                               (old (get-list-rt prev lid))
-                               (new-gen (if is-reset 0 (lay/listwindowinfo-scroll-gen lw)))
-                               (reset-sseq (or is-reset (not (= new-gen (listrtstate-committed-scroll-gen old)))))
-                               (sseq (if reset-sseq 0 (listrtstate-last-sample-seq old)))
-                               (nst (make-listrtstate lid
-                                                      (lay/listwindowinfo-restore-scroll-y-q4 lw)
-                                                      0
-                                                      (lay/listwindowinfo-max-scroll lw)
-                                                      (lay/listwindowinfo-jump-seq lw)
-                                                      new-gen
-                                                      sseq
-                                                      (fx/ (abs-i64 (listrtstate-velocity-q4 old)) 256))))
-                          (put-list-rt acc nst))))
-                     acc))
-             (kids (rec/mountednode-children mn)))
-        (if (null kids)
-          (collect-list-rt-loop rest stk prev is-reset acc1)
-          (collect-list-rt-loop kids (if (null rest) stk (cons rest stk)) prev is-reset acc1)))))
+  ;; Build the updated ListRtState for a single mounted LazyList node when it carries a ListWindowInfo.
+  (def- list-rt-from-mounted ((mn rec/MountedNode) (prev (list ListRtState)) (is-reset bool)) -> (? ListRtState)
+    (match (rec/mountednode-list-window mn)
+      ((res/None) nil)
+      ((res/Some lw)
+       (let* ((lid (lay/listwindowinfo-list-id lw)) (old (get-list-rt prev lid))
+              (new-gen (if is-reset 0 (lay/listwindowinfo-scroll-gen lw)))
+              (reset-sseq (or is-reset (not (= new-gen (listrtstate-committed-scroll-gen old))))))
+         (make-listrtstate lid (lay/listwindowinfo-restore-scroll-y-q4 lw) 0 (lay/listwindowinfo-max-scroll lw)
+           (lay/listwindowinfo-jump-seq lw) new-gen (if reset-sseq 0 (listrtstate-last-sample-seq old))
+           (fx/ (abs-i64 (listrtstate-velocity-q4 old)) 256))))))
 
-  ;; Collect updated ListRtStates from laid-out MountedNode subtree (O(1) stack).
-  (def- collect-list-rt-from-node ((mn rec/MountedNode) (prev (list ListRtState))
-                                   (is-reset bool) (acc (list ListRtState))) -> (list ListRtState)
-    (collect-list-rt-loop (list mn) nil prev is-reset acc))
-
-  ;; Collect updated ListRtStates from presentation stack entries.
-  (def- collect-list-rt-from-pres ((ps (list rec/MountedPresentEntry)) (prev (list ListRtState))
-                                   (is-reset bool) (acc (list ListRtState))) -> (list ListRtState)
-    (if (null ps)
-      acc
-      (collect-list-rt-from-pres (cdr ps) prev is-reset
-                                 (collect-list-rt-from-node (rec/mountedpresententry-root (car ps))
-                                                            prev is-reset acc))))
-
-  ;; Explicit-stack preorder collection of ListRtStates and ScrollViewStates (O(1) stack on Wasm32).
+  ;; Explicit-stack preorder collection of ListRtStates and optional ScrollViewStates (O(1) stack on Wasm32).
   (def- collect-scroll-and-list-loop ((xs (list rec/MountedNode)) (stk (list (list rec/MountedNode)))
-                                      (prev (list ListRtState)) (is-reset bool)
+                                      (prev (list ListRtState)) (is-reset bool) (want-scroll bool)
                                       (acc (pair (list ListRtState) (list lay/ScrollViewState))))
     -> (pair (list ListRtState) (list lay/ScrollViewState))
     (if (null xs)
-      (if (null stk) acc (collect-scroll-and-list-loop (car stk) (cdr stk) prev is-reset acc))
-      (let* ((mn (car xs))
-             (rest (cdr xs))
-             (k (rec/mountednode-kind mn))
+      (if (null stk) acc (collect-scroll-and-list-loop (car stk) (cdr stk) prev is-reset want-scroll acc))
+      (let* ((mn (car xs)) (rest (cdr xs)) (k (rec/mountednode-kind mn))
              (acc1 (cond
                      ((= k (p/AM-VIEW-LAZY-LIST))
-                      (match (rec/mountednode-list-window mn)
-                        ((res/None) acc)
-                        ((res/Some lw)
-                         (let* ((lid (lay/listwindowinfo-list-id lw))
-                                (old (get-list-rt prev lid))
-                                (new-gen (if is-reset 0 (lay/listwindowinfo-scroll-gen lw)))
-                                (reset-sseq (or is-reset (not (= new-gen (listrtstate-committed-scroll-gen old)))))
-                                (sseq (if reset-sseq 0 (listrtstate-last-sample-seq old)))
-                                (nst (make-listrtstate lid
-                                                       (lay/listwindowinfo-restore-scroll-y-q4 lw)
-                                                       0
-                                                       (lay/listwindowinfo-max-scroll lw)
-                                                       (lay/listwindowinfo-jump-seq lw)
-                                                       new-gen
-                                                       sseq
-                                                       (fx/ (abs-i64 (listrtstate-velocity-q4 old)) 256))))
-                           (cons (put-list-rt (car acc) nst) (cdr acc))))))
-                     ((= k (p/AM-VIEW-SCROLL-VIEW))
+                      (let ((nst (list-rt-from-mounted mn prev is-reset)))
+                        (if (null nst) acc (cons (put-list-rt (car acc) nst) (cdr acc)))))
+                     ((and want-scroll (= k (p/AM-VIEW-SCROLL-VIEW)))
                       (match (rec/mountednode-scroll-info mn)
                         ((res/None) acc)
                         ((res/Some si)
                          (cons (car acc)
                                (put-scroll-sv (cdr acc)
-                                              (lay/make-scrollviewstate
-                                                (rec/mountednode-key mn)
-                                                (lay/scrollviewinfo-restore-scroll-y-q4 si)
-                                                (lay/scrollviewinfo-jump-seq si)))))))
+                                 (lay/make-scrollviewstate (rec/mountednode-key mn)
+                                   (lay/scrollviewinfo-restore-scroll-y-q4 si) (lay/scrollviewinfo-jump-seq si)))))))
                      (t acc)))
              (kids (rec/mountednode-children mn)))
         (if (null kids)
-          (collect-scroll-and-list-loop rest stk prev is-reset acc1)
-          (collect-scroll-and-list-loop kids (if (null rest) stk (cons rest stk)) prev is-reset acc1)))))
+          (collect-scroll-and-list-loop rest stk prev is-reset want-scroll acc1)
+          (collect-scroll-and-list-loop kids (if (null rest) stk (cons rest stk)) prev is-reset want-scroll acc1)))))
+
+  ;; Collect updated ListRtStates from laid-out MountedNode subtree (O(1) stack).
+  (def- collect-list-rt-from-node ((mn rec/MountedNode) (prev (list ListRtState))
+                                   (is-reset bool) (acc (list ListRtState))) -> (list ListRtState)
+    (car (collect-scroll-and-list-loop (list mn) nil prev is-reset nil (cons acc nil))))
+
+  ;; Collect updated ListRtStates from presentation stack entries.
+  (def- collect-list-rt-from-pres ((ps (list rec/MountedPresentEntry)) (prev (list ListRtState))
+                                   (is-reset bool) (acc (list ListRtState))) -> (list ListRtState)
+    (if (null ps) acc
+      (collect-list-rt-from-pres (cdr ps) prev is-reset
+        (collect-list-rt-from-node (rec/mountedpresententry-root (car ps)) prev is-reset acc))))
 
   ;; Collect list and scroll states in one preorder traversal for each root (O(1) stack).
   (def- collect-scroll-and-list-node ((mn rec/MountedNode) (prev (list ListRtState))
                                       (is-reset bool)
                                       (acc (pair (list ListRtState) (list lay/ScrollViewState))))
     -> (pair (list ListRtState) (list lay/ScrollViewState))
-    (collect-scroll-and-list-loop (list mn) nil prev is-reset acc))
+    (collect-scroll-and-list-loop (list mn) nil prev is-reset t acc))
 
   ;; Collect updated ListRtStates and ScrollViewStates from presentation stack entries.
   (def- collect-scroll-and-list-pres ((ps (list rec/MountedPresentEntry)) (prev (list ListRtState))
                                       (is-reset bool)
                                       (acc (pair (list ListRtState) (list lay/ScrollViewState))))
     -> (pair (list ListRtState) (list lay/ScrollViewState))
-    (if (null ps)
-      acc
+    (if (null ps) acc
       (collect-scroll-and-list-pres (cdr ps) prev is-reset
-                                    (collect-scroll-and-list-node (rec/mountedpresententry-root (car ps))
-                                                                  prev is-reset acc))))
+        (collect-scroll-and-list-node (rec/mountedpresententry-root (car ps)) prev is-reset acc))))
 
   ;; Look up staged last-host-rev for node-id nid in assoc list, falling back to committed rev.
   (def- get-staged-host-rev ((revs (list (pair i64 i64))) (nid i64) (fallback i64)) -> i64

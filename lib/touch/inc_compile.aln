@@ -25,11 +25,7 @@
   (def INC-MODE-SCHEMA () -> i64 3)
 
   ;; An exact source range and its eight little-endian FNV-1a-64 hash bytes.
-  (struct TopForm
-    (start i64)
-    (end i64)
-    (raw str)
-    (hash str))
+  (struct TopForm (start i64) (end i64) (raw str) (hash str))
 
   ;; Find the next top-level form, ignoring whitespace and comments outside forms.
   (def- skip-trivia ((src str) (i i64) (n i64)) -> i64
@@ -145,43 +141,23 @@
     (split-loop src (shebang-end src) (len src) nil))
 
   ;; Cache source identity separately from the function chunk indexed by fn-idx.
-  (struct CachedForm
-    (form TopForm)
-    (fn-idx i64)
-    (fn-name str))
+  (struct CachedForm (form TopForm) (fn-idx i64) (fn-name str))
 
   ;; One module of a multi-file session: its SHA-256 and its slice of the form cache.
-  (struct CachedMod
-    (name str)
-    (sha str)
-    (first i64)
-    (count i64))
+  (struct CachedMod (name str) (sha str) (first i64) (count i64))
 
   ;; Snapshot of the cold declarations, immutable pool prefixes and flat compiled function cache.
   ;; `forms` and `fns` are flat vectors for O(1) indexed scan/assembly; `chunks` holds exact 8-form source spans
   ;; (empty string = invalidated) so `stage-edits` skips 8 unchanged forms per single AVX2 `string-eq-at` call.
-  (struct IncSession
-    (env fe/FeEnv)
-    (meta fe/MirMod)
-    (forms (vec CachedForm))
-    (fns (vec bc/CompiledFn))
-    (pools bc/BcPools)
-    (pool-bytes bc/BcPoolBytes)
-    (ambc str)
-    (ambc-sha256 str)
-    (base-const-count i64)
-    (base-str-count i64)
-    (mods (pvec CachedMod))
-    (chunks (vec str)))
+  (struct IncSession (env fe/FeEnv) (meta fe/MirMod) (forms (vec CachedForm)) (fns (vec bc/CompiledFn))
+    (pools bc/BcPools) (pool-bytes bc/BcPoolBytes) (ambc str) (ambc-sha256 str)
+    (base-const-count i64) (base-str-count i64) (mods (pvec CachedMod)) (chunks (vec str)))
 
   ;; Report which path ran and how many functions were emitted on that path.
-  (struct IncStats
-    (mode i64)
-    (recompiled-fns i64))
+  (struct IncStats (mode i64) (recompiled-fns i64))
 
   ;; Errors carry the cold compiler's code/message and do not publish a new session.
-  (data IncResult
-    (IncOk (session IncSession) (ambc str) (delta-amdp str) (stats IncStats))
+  (data IncResult (IncOk (session IncSession) (ambc str) (delta-amdp str) (stats IncStats))
     (IncErr (code i64) (msg str)))
 
   ;; Fill flat affine CachedForm vector from raw forms and frontend declaration indices.
@@ -340,41 +316,25 @@
       ((ColdMods mods) (cold-mods mods schema))))
 
   ;; Replace only the module hashes; a no-op edit keeps every compiled byte.
-  (def- with-mods ((s IncSession) (mods (pvec CachedMod))) -> IncSession
-    (make-incsession (incsession-env s) (incsession-meta s) (incsession-forms s) (incsession-fns s)
-      (incsession-pools s) (incsession-pool-bytes s) (incsession-ambc s) (incsession-ambc-sha256 s)
-      (incsession-base-const-count s) (incsession-base-str-count s) mods (incsession-chunks s)))
+  (def- with-mods ((s IncSession) (mods (pvec CachedMod))) -> IncSession (incsession-with-mods s mods))
 
   ;; Stage the edit, deferring flat CachedForm and CompiledFn vector patching to publish (zero copy on NOOP).
-  (struct StagedEdit
-    (form-patches (list (pair i64 CachedForm)))
-    (fn-patches (list (pair i64 bc/CompiledFn)))
-    (pools bc/BcPools)
-    (changed (list i64)))
+  (struct StagedEdit (form-patches (list (pair i64 CachedForm))) (fn-patches (list (pair i64 bc/CompiledFn)))
+    (pools bc/BcPools) (changed (list i64)))
 
-  ;; Copy src CachedForm vector into a fresh affine buffer [i..n).
-  (def- clone-forms-loop ((src (vec CachedForm)) (i i64) (n i64) (dst (!vec CachedForm))) -> (!vec CachedForm)
-    (if (fx>= i n) dst (clone-forms-loop src (fx+ i 1) n (put dst i (vec-ref src i)))))
+  ;; Clone non-empty vector src and apply deferred (idx . val) patches in place (zero work when empty).
+  (def- (vec-clone-loop a) ((src (vec a)) (i i64) (n i64) (dst (!vec a))) -> (!vec a)
+    (if (fx>= i n) dst (vec-clone-loop src (fx+ i 1) n (put dst i (vec-ref src i)))))
 
-  ;; Apply deferred (pos . CachedForm) patches in place onto the cloned form vector.
-  (def- apply-form-patches ((ps (list (pair i64 CachedForm))) (dst (!vec CachedForm))) -> (vec CachedForm)
+  ;; Apply deferred (idx . val) patches in place onto a freshly cloned affine vector.
+  (def- (vec-patch-loop a) ((ps (list (pair i64 a))) (dst (!vec a))) -> (vec a)
     (if (null ps) dst
-      (let ((p (car ps)))
-        (apply-form-patches (cdr ps) (put dst (car p) (cdr p))))))
+      (let ((p (car ps))) (vec-patch-loop (cdr ps) (put dst (car p) (cdr p))))))
 
-  ;; Copy src CompiledFn vector into a fresh affine buffer [i..n).
-  (def- clone-fns-loop ((src (vec bc/CompiledFn)) (i i64) (n i64) (dst (!vec bc/CompiledFn))) -> (!vec bc/CompiledFn)
-    (if (fx>= i n) dst (clone-fns-loop src (fx+ i 1) n (put dst i (vec-ref src i)))))
-
-  ;; Apply deferred (idx . CompiledFn) patches in place onto the cloned function vector.
-  (def- apply-fn-patches ((ps (list (pair i64 bc/CompiledFn))) (dst (!vec bc/CompiledFn))) -> (vec bc/CompiledFn)
-    (if (null ps) dst
-      (let ((p (car ps)))
-        (apply-fn-patches (cdr ps) (put dst (car p) (cdr p))))))
-
-  ;; Copy chunks vector [i..n) into a fresh affine buffer.
-  (def- clone-chunks-loop ((src (vec str)) (i i64) (n i64) (dst (!vec str))) -> (!vec str)
-    (if (fx>= i n) dst (clone-chunks-loop src (fx+ i 1) n (put dst i (vec-ref src i)))))
+  ;; Clone non-empty vector src and apply deferred (idx . val) patches in place (zero work when empty).
+  (def- (vec-clone-patch a) ((src (vec a)) (ps (list (pair i64 a)))) -> (vec a)
+    (let ((n (vec-len src)))
+      (if (or (fx= n 0) (null ps)) src (vec-patch-loop ps (vec-clone-loop src 0 n (vec-make n (vec-ref src 0)))))))
 
   ;; Invalidate any 8-form chunk containing a patched form position.
   (def- invalidate-chunks ((ps (list (pair i64 CachedForm))) (nc i64) (dst (!vec str))) -> (vec str)
@@ -387,7 +347,7 @@
     (let ((nc (vec-len old)))
       (if (or (fx= nc 0) (null ps))
         old
-        (invalidate-chunks ps nc (clone-chunks-loop old 0 nc (vec-make nc ""))))))
+        (invalidate-chunks ps nc (vec-clone-loop old 0 nc (vec-make nc ""))))))
 
   ;; Lower/emit only a slot whose source changed and whose declaration still matches.
   (def- stage-one ((sess IncSession) (new TopForm) (old CachedForm) (pos i64)
@@ -416,25 +376,24 @@
       (cond
         ((fx= start n) (if (fx= i nf) (res/Some edit) (res/None)))
         ((fx= i nf) (res/None))
-        ((and (fx= (fxand i 7) 0) (fx< (fxshr i 3) nc)
-              (let ((cstr (vec-ref chunks (fxshr i 3))))
-                (and (fx> (len cstr) 0) (string-eq-at src start cstr))))
-         (let ((cstr (vec-ref chunks (fxshr i 3))))
-           (stage-edits sess forms chunks nc src (fx+ start (len cstr)) n (fx+ i 8) nf edit)))
         (t
-         (let* ((old (vec-ref forms i))
-                (raw (topform-raw (cachedform-form old))))
-           (cond
-             ((string-eq-at src start raw)
-              (stage-edits sess forms chunks nc src (fx+ start (len raw)) n (fx+ i 1) nf edit))
-             ((or (fx< (cachedform-fn-idx old) 0) (not (fx= (byte src start) 40))) (res/None))
-             (t
-              (let ((end (scan-form-end src start n 0 0 0)))
-                (if (fx< end 0) (res/None)
-                  (let ((form (make-topform start end (sub src start end) "")))
-                    (match (stage-one sess form old i edit)
-                      ((res/None) (res/None))
-                      ((res/Some e) (stage-edits sess forms chunks nc src end n (fx+ i 1) nf e)))))))))))))
+         (let ((hit-len (if (and (fx= (fxand i 7) 0) (fx< (fxshr i 3) nc))
+                          (let ((cstr (vec-ref chunks (fxshr i 3))))
+                            (if (and (fx> (len cstr) 0) (string-eq-at src start cstr)) (len cstr) 0))
+                          0)))
+           (if (fx> hit-len 0)
+             (stage-edits sess forms chunks nc src (fx+ start hit-len) n (fx+ i 8) nf edit)
+             (let* ((old (vec-ref forms i)) (raw (topform-raw (cachedform-form old))))
+               (cond
+                 ((string-eq-at src start raw)
+                  (stage-edits sess forms chunks nc src (fx+ start (len raw)) n (fx+ i 1) nf edit))
+                 ((or (fx< (cachedform-fn-idx old) 0) (not (fx= (byte src start) 40))) (res/None))
+                 (t
+                  (let ((end (scan-form-end src start n 0 0 0)))
+                    (if (fx< end 0) (res/None)
+                      (match (stage-one sess (make-topform start end (sub src start end) "") old i edit)
+                        ((res/None) (res/None))
+                        ((res/Some e) (stage-edits sess forms chunks nc src end n (fx+ i 1) nf e))))))))))))))
 
   ;; Encode only newly appended strings as AMDP (len:u32, raw bytes) records.
   (def- delta-strings! ((off-tbl str) (raw str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -500,20 +459,12 @@
         ((null ids) (IncOk (with-mods sess mods) (incsession-ambc sess) "" (make-incstats (INC-MODE-NOOP) 0)))
         ((compact? sess pools) (recompile in schema))
         (t
-         (let* ((old-fns (incsession-fns sess))
-                (nfn (vec-len old-fns))
-                (fns (if (fx= nfn 0) old-fns
-                       (apply-fn-patches (reverse (stagededit-fn-patches edit))
-                         (clone-fns-loop old-fns 0 nfn (vec-make nfn (vec-ref old-fns 0))))))
+         (let* ((fns (vec-clone-patch (incsession-fns sess) (stagededit-fn-patches edit)))
                 (packed (bc/bc-pack-pools (incsession-pool-bytes sess) pools)))
            (match (bc/bc-assemble meta packed fns)
              ((bc/BcErr _ _) (recompile in schema))
              ((bc/BcOk ambc)
-              (let* ((old-forms (incsession-forms sess))
-                     (nf (vec-len old-forms))
-                     (new-forms (if (fx= nf 0) old-forms
-                                  (apply-form-patches (reverse (stagededit-form-patches edit))
-                                    (clone-forms-loop old-forms 0 nf (vec-make nf (vec-ref old-forms 0))))))
+              (let* ((new-forms (vec-clone-patch (incsession-forms sess) (stagededit-form-patches edit)))
                      (next (make-incsession (incsession-env sess) meta new-forms fns
                             (bc/bc-pool-checkpoint pools) packed ambc (digest ambc)
                             (incsession-base-const-count sess) (incsession-base-str-count sess) mods

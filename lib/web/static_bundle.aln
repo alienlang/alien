@@ -47,24 +47,16 @@
     (static-bundle-empty))
 
   ;; Return a copy of bundle using an explicit CspCfg (e.g. wasm-csp-cfg with a loopback dev WS port).
-  (def static-bundle-with-csp ((b StaticBundle) (cfg mw/CspCfg)) -> StaticBundle
-    (make-staticbundle (staticbundle-assets b) (staticbundle-contents b) cfg
-      (staticbundle-sw-scope b) (staticbundle-default-index b) (staticbundle-encoded b)
-      (staticbundle-variant-tags b) (staticbundle-manifest-variants b)))
+  (def static-bundle-with-csp ((b StaticBundle) (cfg mw/CspCfg)) -> StaticBundle (staticbundle-with-csp-cfg b cfg))
 
   ;; Return a copy of bundle configuring the Service-Worker-Allowed scope header emitted on sw.js responses.
   (def static-bundle-with-sw-scope ((b StaticBundle) (scope str)) -> (res/Result StaticBundle str)
     (if (and (fx> (len scope) 0) (not (wt/valid-header-val-p scope)))
       (res/Err "static-bundle: invalid Service-Worker-Allowed scope header value")
-      (res/Ok (make-staticbundle (staticbundle-assets b) (staticbundle-contents b)
-                (staticbundle-csp-cfg b) scope (staticbundle-default-index b) (staticbundle-encoded b)
-                (staticbundle-variant-tags b) (staticbundle-manifest-variants b)))))
+      (res/Ok (staticbundle-with-sw-scope b scope))))
 
   ;; Return a copy of bundle configuring the default index asset path mapped from "/".
-  (def static-bundle-with-default-index ((b StaticBundle) (idx str)) -> StaticBundle
-    (make-staticbundle (staticbundle-assets b) (staticbundle-contents b)
-      (staticbundle-csp-cfg b) (staticbundle-sw-scope b) idx (staticbundle-encoded b)
-      (staticbundle-variant-tags b) (staticbundle-manifest-variants b)))
+  (def static-bundle-with-default-index ((b StaticBundle) (idx str)) -> StaticBundle (staticbundle-with-default-index b idx))
 
   ;; True iff path ends with lowercase ASCII suffix suf.
   (def- ends-with-ci-p ((path str) (suf str)) -> bool
@@ -151,37 +143,27 @@
     (let ((mv (get (staticbundle-manifest-variants b) url-path)))
       (if (null mv) (staticbundle-assets b) (drop-manifest-keys (staticbundle-assets b) (map-keys (cdr mv)) (cdr mv)))))
 
+  ;; Shared asset registration helper updating assets, contents, and clearing stale variants for url-path.
+  (def- add-asset-common ((b StaticBundle) (root-dir str) (url-path str) (size i64)
+                          (body (? str)) (etag str) (allow-html bool)) -> (res/Result StaticBundle str)
+    (match (register-verified-asset root-dir url-path size etag allow-html)
+      ((res/Err e) (res/Err e))
+      ((res/Ok va)
+       (res/Ok (make-staticbundle (put (purge-manifest-assets b url-path) url-path va)
+                 (if (null body) (del (staticbundle-contents b) url-path) (put (staticbundle-contents b) url-path body))
+                 (staticbundle-csp-cfg b) (staticbundle-sw-scope b) (staticbundle-default-index b)
+                 (del (staticbundle-encoded b) url-path) (del (staticbundle-variant-tags b) url-path)
+                 (del (staticbundle-manifest-variants b) url-path))))))
+
   ;; Register an in-memory VerifiedAsset into bundle via verified-asset-create (rejecting traversal and raw SVG).
   (def static-bundle-add-asset ((b StaticBundle) (root-dir str) (url-path str)
                                 (body str) (etag str) (allow-html bool)) -> (res/Result StaticBundle str)
-    (match (register-verified-asset root-dir url-path (len body) etag allow-html)
-      ((res/Err e) (res/Err e))
-      ((res/Ok va)
-       (res/Ok (make-staticbundle
-                 (put (purge-manifest-assets b url-path) url-path va)
-                 (put (staticbundle-contents b) url-path body)
-                 (staticbundle-csp-cfg b)
-                 (staticbundle-sw-scope b)
-                 (staticbundle-default-index b)
-                 (del (staticbundle-encoded b) url-path)
-                 (del (staticbundle-variant-tags b) url-path)
-                 (del (staticbundle-manifest-variants b) url-path))))))
+    (add-asset-common b root-dir url-path (len body) body etag allow-html))
 
   ;; Register a disk-backed RespAssetId VerifiedAsset into bundle without storing body bytes in memory.
   (def static-bundle-add-manifest-asset ((b StaticBundle) (root-dir str) (url-path str)
                                          (size i64) (etag str) (allow-html bool)) -> (res/Result StaticBundle str)
-    (match (register-verified-asset root-dir url-path size etag allow-html)
-      ((res/Err e) (res/Err e))
-      ((res/Ok va)
-       (res/Ok (make-staticbundle
-                 (put (purge-manifest-assets b url-path) url-path va)
-                 (del (staticbundle-contents b) url-path)
-                 (staticbundle-csp-cfg b)
-                 (staticbundle-sw-scope b)
-                 (staticbundle-default-index b)
-                 (del (staticbundle-encoded b) url-path)
-                 (del (staticbundle-variant-tags b) url-path)
-                 (del (staticbundle-manifest-variants b) url-path))))))
+    (add-asset-common b root-dir url-path size nil etag allow-html))
 
   ;; Restrict registration to codings with a supported pre-compressed representation.
   (def- variant-codings () -> (list hc/Coding)

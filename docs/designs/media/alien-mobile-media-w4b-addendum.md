@@ -141,7 +141,7 @@
 
 - **Predictor hot modes ([`undo-predict!`](../../../lib/webp_transform.aln#L141)):** unroll 2x/4x data-independent `pred-m0!`, `pred-m2!`, `pred-m3!`, `pred-m4!`, `pred-m8!`, `pred-m9!` and 2x pixel-serial `pred-m1!`, `pred-m5!`, `pred-m7!`, `pred-m11!`, `pred-m12!`, `pred-m13!` (later consolidated into R5 `i32-vec-vp8l-xform`), keeping sequential dependencies and the rightmost-column `TR = buf[y * w]` invariant.
 - **Cross-color & subtract-green (`color-row-tiles!`, `undo-color!`, `undo-green!`):** 2x unrolled `color-tile-run!` specialized for `g2r == 0` or `r2b == 0`, and 2x unrolled `undo-green!`. **RGBA pack (`rgba-u8!`, `rgba-green-u8!`, `rgba-pal-u8!`):** 2x unrolled `u8-vec-set-u32` + 1-pixel tail.
-- **Hard invariants preserved verbatim:** CVE-2023-4863 `8,388,608`-entry (`32 MiB`) aggregate LUT cap in [`read-tree`](../../../lib/webp_huffman.aln#L338) (`lib/webp_huffman.aln`) and `decode-pixels-owned` / `decode-pixels-lim`, `safe_end = bitinput-end - 128` 58-bit match / 60-bit literal reload safety, deferred single-owner `!i32-vec` allocation, 100% verbatim transcript parity across 100,000 VP8L mutants.
+- **Hard invariants preserved verbatim:** CVE-2023-4863 `8,388,608`-entry (`32 MiB`) aggregate LUT cap in [`read-tree`](../../../lib/webp_huffman.aln#L347) (`lib/webp_huffman.aln`) and `decode-pixels-owned` / `decode-pixels-lim`, `safe_end = bitinput-end - 128` 58-bit match / 60-bit literal reload safety, deferred single-owner `!i32-vec` allocation, 100% verbatim transcript parity across 100,000 VP8L mutants.
 
 ## 6. Verification, Platform Publication, and Merge Gates
 

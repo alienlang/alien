@@ -31,16 +31,10 @@
   (def WS-OP-PONG () -> i64 10)
 
   ;; Decoded RFC 6455 WebSocket frame with unmasked payload bytes.
-  (struct WsFrameData
-    (fin bool)
-    (opcode i64)
-    (masked bool)
-    (payload str))
+  (struct WsFrameData (fin bool) (opcode i64) (masked bool) (payload str))
 
   ;; Structured result of incremental RFC 6455 frame decoding.
-  (data WsDecodeResult
-    (WsFrame (frame WsFrameData) (consumed i64))
-    (WsNeedMore (needed i64))
+  (data WsDecodeResult (WsFrame (frame WsFrameData) (consumed i64)) (WsNeedMore (needed i64))
     (WsErr (code i64) (msg str)))
 
   ;; ---------------------------------------------------------------------------
@@ -52,20 +46,16 @@
     (cat (u16-be-bytes (fxand (fxshr v 16) 65535)) (u16-be-bytes (fxand v 65535))))
 
   ;; Compute the raw 20-byte SHA-1 digest of msg for RFC 6455 Sec-WebSocket-Accept.
-  (def ws-sha1 ((msg str)) -> str
-    (bytes-sha1 msg))
+  (def ws-sha1 ((msg str)) -> str (bytes-sha1 msg))
 
   ;; Encode raw bytes using standard RFC 4648 Base64 with '=' padding.
-  (def ws-base64 ((data str)) -> str
-    (crypto/base64-encode data))
+  (def ws-base64 ((data str)) -> str (crypto/base64-encode data))
 
   ;; Decode standard RFC 4648 Base64, failing closed on malformed input.
-  (def ws-base64-decode ((b64 str)) -> (res/Result str str)
-    (crypto/base64-decode b64))
+  (def ws-base64-decode ((b64 str)) -> (res/Result str str) (crypto/base64-decode b64))
 
   ;; Compute the RFC 6455 Sec-WebSocket-Accept header value from client-key.
-  (def ws-accept-key ((client-key str)) -> str
-    (ws-base64 (ws-sha1 (cat client-key (WS-GUID)))))
+  (def ws-accept-key ((client-key str)) -> str (ws-base64 (ws-sha1 (cat client-key (WS-GUID)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. RFC 6455 Handshake Upgrade Validation & 101 Response Serialization

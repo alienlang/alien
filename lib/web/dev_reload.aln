@@ -17,9 +17,12 @@
     dev-reload-encode-payload dev-reload-decode-payload
     dev-reload-start dev-reload-start-with
     dev-reload-publish dev-reload-publish-error
-    dev-reload-client-count dev-reload-current-rev dev-reload-stop)
+    dev-reload-client-count dev-reload-current-rev dev-reload-stop
+    dev-write-all-tcp dev-read-h1-head dev-pid-remove dev-send-all dev-req-host-ok-p
+    dev-reap-worker dev-reap-pending-downs dev-stop-workers)
 
   (import result :as res)
+  (import macros :only (let-result))
   (import acr_net :as net)
   (import acr_supervisor :as sup)
   (import crypto :as crypto)
@@ -45,20 +48,11 @@
   (def DEV-RELOAD-MAX-RX-BYTES () -> i64 1024)
 
   ;; Encode an unsigned 32-bit integer as 4 little-endian bytes.
-  (def dev-reload-encode-u32-le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255))
-         (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand (fxshr v 16) 255))
-         (bytes-byte (fxand (fxshr v 24) 255))))
+  (def dev-reload-encode-u32-le ((v i64)) -> str (bytes-u32 (fxand v 4294967295)))
 
   ;; Decode an unsigned 32-bit little-endian integer from s at byte offset off (0 when out of bounds).
   (def dev-reload-decode-u32-le ((s str) (off i64)) -> i64
-    (if (or (fx< off 0) (fx> off (fx- (len s) 4)))
-      0
-      (fxor (byte s off)
-            (fxor (fxshl (byte s (fx+ off 1)) 8)
-                  (fxor (fxshl (byte s (fx+ off 2)) 16)
-                        (fxshl (byte s (fx+ off 3)) 24))))))
+    (if (or (fx< off 0) (fx> off (fx- (len s) 4))) 0 (bytes-u32-at s off)))
 
   ;; Pack a monotonic revision and AMBC payload into [rev:u32 LE][ambc] wire bytes.
   (def dev-reload-encode-payload ((rev i64) (ambc str)) -> str
@@ -126,32 +120,27 @@
   (def dev-reload-has-subproto-p ((req wt/WebReq)) -> bool
     (subproto-list-p (wt/req-headers-all req "sec-websocket-protocol") (DEV-RELOAD-SUBPROTO)))
 
-  ;; Validate at most one loopback Host header agreeing with any non-empty authority (blocks duplicate Host / DNS rebinding).
-  (def- req-host-allowed-p ((req wt/WebReq) (port i64)) -> bool
-    (let* ((hs (wt/req-headers-all req "host"))
-           (au (wt/trim-ows (wt/webreq-authority req))))
+  ;; Validate at most one Host header matching ok-p and agreeing with any non-empty authority (blocks DNS rebinding).
+  (def dev-req-host-ok-p ((req wt/WebReq) (ok-p (fn (str) bool !pure))) -> bool
+    (let* ((hs (wt/req-headers-all req "host")) (au (wt/trim-ows (wt/webreq-authority req))))
       (cond
-        ((null hs) (dev-reload-host-allowed-p au port))
+        ((null hs) (funcall ok-p au))
         ((not (null (cdr hs))) nil)
-        (t
-         (let ((h (wt/trim-ows (car hs))))
-           (and (dev-reload-host-allowed-p h port)
-                (or (fx= (len au) 0) (equal (wt/ascii-lower h) (wt/ascii-lower au)))))))))
+        (t (let ((h (wt/trim-ows (car hs))))
+             (and (funcall ok-p h) (or (fx= (len au) 0) (equal (wt/ascii-lower h) (wt/ascii-lower au)))))))))
 
   ;; Validate a dev hot-reload WebSocket upgrade request (path, single Host/authority, Origin, RFC 6455, alien-dev-v1).
   (def dev-reload-upgrade-validate ((req wt/WebReq) (port i64)) -> (res/Result str wt/WebErr)
     (cond
       ((not (equal (wt/webreq-path req) (DEV-RELOAD-WS-PATH)))
        (res/Err (wt/WebErrNotFound "unknown dev-reload endpoint")))
-      ((not (req-host-allowed-p req port))
+      ((not (dev-req-host-ok-p req (lambda ((h str)) -> bool (dev-reload-host-allowed-p h port))))
        (res/Err (wt/WebErrForbidden "Host not permitted by dev-reload loopback allowlist")))
       (t
-       (match (ws/ws-upgrade-validate req (dev-reload-allowed-origins port))
-         ((res/Err e) (res/Err e))
-         ((res/Ok accept-key)
-          (if (not (dev-reload-has-subproto-p req))
-            (res/Err (wt/WebErrBadRequest "missing or unsupported Sec-WebSocket-Protocol (expected alien-dev-v1)"))
-            (res/Ok accept-key)))))))
+       (let-result ((accept-key (ws/ws-upgrade-validate req (dev-reload-allowed-origins port))))
+         (if (not (dev-reload-has-subproto-p req))
+           (res/Err (wt/WebErrBadRequest "missing or unsupported Sec-WebSocket-Protocol (expected alien-dev-v1)"))
+           (res/Ok accept-key))))))
 
   ;; Serialize HTTP/1.1 101 Switching Protocols response echoing Sec-WebSocket-Protocol: alien-dev-v1.
   (def dev-reload-upgrade-response-bytes ((accept-key str)) -> str
@@ -208,37 +197,15 @@
     (acceptor (pid DevRelAccMsg))
     (hub (pid DevRelHubCmd)))
 
-  ;; Remove client PID p from xs.
-  (def- remove-client ((xs (list (pid DevRelClientMsg))) (p (pid DevRelClientMsg))
-                       (acc (list (pid DevRelClientMsg)))) -> (list (pid DevRelClientMsg))
-    (cond
-      ((null xs) (reverse acc))
-      ((equal (car xs) p) (remove-client (cdr xs) p acc))
-      (t (remove-client (cdr xs) p (cons (car xs) acc)))))
+  ;; Remove all occurrences of PID p from xs.
+  (def (dev-pid-remove a) ((xs (list (pid a))) (p (pid a)) (acc (list (pid a)))) -> (list (pid a))
+    (cond ((null xs) (reverse acc))
+          ((equal (car xs) p) (dev-pid-remove (cdr xs) p acc))
+          (t (dev-pid-remove (cdr xs) p (cons (car xs) acc)))))
 
-  ;; Broadcast a binary payload to all connected client actors, returning count notified.
-  (def- broadcast-bin-loop ((xs (list (pid DevRelClientMsg))) (payload str) (cnt i64)) -> i64 !actors
-    (if (null xs)
-      cnt
-      (progn
-        (send (car xs) (DevRelSendBin payload))
-        (broadcast-bin-loop (cdr xs) payload (fx+ cnt 1)))))
-
-  ;; Broadcast a text JSON message to all connected client actors, returning count notified.
-  (def- broadcast-text-loop ((xs (list (pid DevRelClientMsg))) (msg str) (cnt i64)) -> i64 !actors
-    (if (null xs)
-      cnt
-      (progn
-        (send (car xs) (DevRelSendText msg))
-        (broadcast-text-loop (cdr xs) msg (fx+ cnt 1)))))
-
-  ;; Send DevRelClose to every active client actor on server shutdown.
-  (def- close-all-clients ((xs (list (pid DevRelClientMsg)))) -> bool !actors
-    (if (null xs)
-      t
-      (progn
-        (send (car xs) (DevRelClose))
-        (close-all-clients (cdr xs)))))
+  ;; Send msg to every PID in xs and return the count sent.
+  (def (dev-send-all a) ((xs (list (pid a))) (msg a) (cnt i64)) -> i64 !actors
+    (if (null xs) cnt (progn (send (car xs) msg) (dev-send-all (cdr xs) msg (fx+ cnt 1)))))
 
   ;; Single-owner hub loop serializing subscribe+snapshot atomically with monotonic publishes.
   (def- hub-loop ((clients (list (pid DevRelClientMsg))) (session-id str) (app str)
@@ -246,25 +213,17 @@
     (recv-match
       ((DevRelJoin c)
        (if (fx>= (len clients) (DEV-RELOAD-MAX-CLIENTS))
-         (progn
-           (send c (DevRelWelcome nil session-id app rev "" ""))
-           (hub-loop clients session-id app rev cur-ambc cur-err))
-         (progn
-           (monitor c)
-           (send c (DevRelWelcome t session-id app rev cur-ambc cur-err))
-           (hub-loop (cons c (remove-client clients c nil)) session-id app rev cur-ambc cur-err))))
-      ((DevRelLeave c)
-       (hub-loop (remove-client clients c nil) session-id app rev cur-ambc cur-err))
+         (progn (send c (DevRelWelcome nil session-id app rev "" ""))
+                (hub-loop clients session-id app rev cur-ambc cur-err))
+         (progn (monitor c) (send c (DevRelWelcome t session-id app rev cur-ambc cur-err))
+                (hub-loop (cons c (dev-pid-remove clients c nil)) session-id app rev cur-ambc cur-err))))
+      ((DevRelLeave c) (hub-loop (dev-pid-remove clients c nil) session-id app rev cur-ambc cur-err))
       ((DevRelPublish ref ambc reply)
-       (let* ((new-rev (fx+ rev 1))
-              (payload (dev-reload-encode-payload new-rev ambc))
-              (cnt (broadcast-bin-loop clients payload 0)))
+       (let* ((new-rev (fx+ rev 1)) (cnt (dev-send-all clients (DevRelSendBin (dev-reload-encode-payload new-rev ambc)) 0)))
          (send reply (DevRelAck ref new-rev cnt))
          (hub-loop clients session-id app new-rev ambc "")))
       ((DevRelPublishErr ref err-msg reply)
-       (let* ((new-rev (fx+ rev 1))
-              (txt (format-error-json new-rev err-msg))
-              (cnt (broadcast-text-loop clients txt 0)))
+       (let* ((new-rev (fx+ rev 1)) (cnt (dev-send-all clients (DevRelSendText (format-error-json new-rev err-msg)) 0)))
          (send reply (DevRelAck ref new-rev cnt))
          (hub-loop clients session-id app new-rev "" err-msg)))
       ((DevRelInfo ref reply)
@@ -272,11 +231,10 @@
        (hub-loop clients session-id app rev cur-ambc cur-err))
       ((DevRelStop ref reply)
        (let ((cnt (len clients)))
-         (close-all-clients clients)
+         (dev-send-all clients (DevRelClose) 0)
          (send reply (DevRelAck ref rev cnt))
          t))
-      ((list 'down from _reason)
-       (hub-loop (remove-client clients from nil) session-id app rev cur-ambc cur-err))))
+      ((list 'down from _reason) (hub-loop (dev-pid-remove clients from nil) session-id app rev cur-ambc cur-err))))
 
   ;; Wait for a correlated DevRelAck matching ref within dl-ns, returning (cons rev cnt).
   (def- wait-hub-ack ((ref i64) (dl-ns i64)) -> (pair i64 i64) (!io !actors)
@@ -291,20 +249,17 @@
   ;; 3. TCP I/O, Client Connection Loop & Cumulative 1 KiB Payload Cap
   ;; ---------------------------------------------------------------------------
 
-  ;; Write all bytes of data to fd within timeout-ms, looping on partial writes.
-  (def- write-all-tcp ((fd i64) (data str) (off i64) (n i64) (timeout-ms i64)) -> bool !io
-    (if (fx>= off n)
-      t
-      (let* ((chunk (if (fx= off 0) data (sub data off n)))
+  ;; Write data[off..n) to fd within timeout-ms, looping on partial writes.
+  (def dev-write-all-tcp ((fd i64) (data str) (off i64) (n i64) (timeout-ms i64)) -> bool !io
+    (if (fx>= off n) t
+      (let* ((chunk (if (and (fx= off 0) (fx= n (len data))) data (sub data off n)))
              (w (net/acr-tcp-write-opt fd chunk timeout-ms)))
-        (if (or (null w) (fx<= w 0))
-          nil
-          (write-all-tcp fd data (fx+ off w) n timeout-ms)))))
+        (if (or (null w) (fx<= w 0)) nil (dev-write-all-tcp fd data (fx+ off w) n timeout-ms)))))
 
   ;; Send an RFC 6455 Close frame with status code and reason.
   (def- send-ws-close ((fd i64) (code i64) (reason str)) -> bool !io
     (let ((cf (ws/ws-encode-frame t (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code reason))))
-      (write-all-tcp fd cf 0 (len cf) 500)))
+      (dev-write-all-tcp fd cf 0 (len cf) 500)))
 
   ;; Read HTTP/1.1 request headers until "\r\n\r\n" in O(N) using chunk accumulation and a 3-byte overlap tail.
   (def- read-h1-head-go ((fd i64) (chunks (list str)) (probe str) (tot i64) (max-bytes i64) (dl-ns i64))
@@ -313,44 +268,33 @@
       (cond
         ((fx>= phit 0)
          (let ((hit (fx+ (fx- tot (len probe)) phit)))
-           (if (fx> hit max-bytes)
-             (res/Err 431)
+           (if (fx> hit max-bytes) (res/Err 431)
              (res/Ok (cons (if (null (cdr chunks)) (car chunks) (bytes-concat (reverse chunks))) hit)))))
         ((fx>= tot max-bytes) (res/Err 431))
         (t
          (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
-           (if (fx<= rem-ms 0)
-             (res/Err 408)
+           (if (fx<= rem-ms 0) (res/Err 408)
              (let ((chunk (net/acr-tcp-read-opt fd 4096 rem-ms)))
-               (if (or (null chunk) (fx= (len chunk) 0))
-                 (res/Err 0)
-                 (let* ((pn (len probe))
-                        (tail (if (fx> pn 3) (sub probe (fx- pn 3) pn) probe))
+               (if (or (null chunk) (fx= (len chunk) 0)) (res/Err 0)
+                 (let* ((pn (len probe)) (tail (if (fx> pn 3) (sub probe (fx- pn 3) pn) probe))
                         (next-probe (if (fx= (len tail) 0) chunk (cat tail chunk))))
                    (read-h1-head-go fd (cons chunk chunks) next-probe (fx+ tot (len chunk)) max-bytes dl-ns))))))))))
 
   ;; Read HTTP/1.1 request headers until "\r\n\r\n" up to max-bytes within dl-ns.
-  (def- read-h1-head ((fd i64) (buf str) (max-bytes i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
+  (def dev-read-h1-head ((fd i64) (buf str) (max-bytes i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
     (read-h1-head-go fd (if (fx= (len buf) 0) nil (list buf)) buf (len buf) max-bytes dl-ns))
+
+  ;; Write one server-to-client WebSocket frame with 2s timeout.
+  (def- write-ws-frame ((fd i64) (op i64) (payload str)) -> bool !io
+    (let ((f (ws/ws-encode-frame t op payload))) (dev-write-all-tcp fd f 0 (len f) 2000)))
 
   ;; Drain pending hub pushes from mailbox and write RFC 6455 binary/text/close frames.
   (def- drain-client-pushes ((fd i64)) -> bool (!io !actors)
     (recv-match
-      ((DevRelSendBin payload)
-       (let ((frame (ws/ws-encode-frame t (ws/WS-OP-BIN) payload)))
-         (if (write-all-tcp fd frame 0 (len frame) 2000)
-           (drain-client-pushes fd)
-           nil)))
-      ((DevRelSendText txt)
-       (let ((frame (ws/ws-encode-frame t (ws/WS-OP-TEXT) txt)))
-         (if (write-all-tcp fd frame 0 (len frame) 2000)
-           (drain-client-pushes fd)
-           nil)))
-      ((DevRelClose)
-       (send-ws-close fd 1000 "shutdown")
-       nil)
-      ((DevRelWelcome _ _ _ _ _ _)
-       (drain-client-pushes fd))
+      ((DevRelSendBin payload) (if (write-ws-frame fd (ws/WS-OP-BIN) payload) (drain-client-pushes fd) nil))
+      ((DevRelSendText txt) (if (write-ws-frame fd (ws/WS-OP-TEXT) txt) (drain-client-pushes fd) nil))
+      ((DevRelClose) (send-ws-close fd 1000 "shutdown") nil)
+      ((DevRelWelcome _ _ _ _ _ _) (drain-client-pushes fd))
       ((:after 0) t)))
 
   ;; Decode all complete client frames in buf, enforcing the <= 1,024-byte raw frame byte cap and rejecting client data frames.
@@ -381,10 +325,7 @@
             (send-ws-close fd 1008 "client data frames not permitted")
             (vec nil "" new-rx))
            ((fx= op (ws/WS-OP-PING))
-            (let ((pf (ws/ws-encode-frame t (ws/WS-OP-PONG) pl)))
-              (if (write-all-tcp fd pf 0 (len pf) 2000)
-                (process-ws-buf fd rest new-rx)
-                (vec nil "" new-rx))))
+            (if (write-ws-frame fd (ws/WS-OP-PONG) pl) (process-ws-buf fd rest new-rx) (vec nil "" new-rx)))
            (t (process-ws-buf fd rest new-rx)))))))
 
   ;; Run one live WebSocket connection alternating hub pushes and inbound frame processing.
@@ -401,16 +342,11 @@
 
   ;; Send hello and optional initial snapshot (binary [rev:u32 LE][ambc] or error text) atomically after subscribe.
   (def- send-initial-snapshot ((fd i64) (sid str) (app str) (rev i64) (ambc str) (err-msg str)) -> bool !io
-    (let ((hello-f (ws/ws-encode-frame t (ws/WS-OP-TEXT) (format-hello-json sid app rev))))
-      (cond
-        ((not (write-all-tcp fd hello-f 0 (len hello-f) 2000)) nil)
-        ((fx<= rev 0) t)
-        ((fx> (len err-msg) 0)
-         (let ((ef (ws/ws-encode-frame t (ws/WS-OP-TEXT) (format-error-json rev err-msg))))
-           (write-all-tcp fd ef 0 (len ef) 2000)))
-        (t
-         (let ((bf (ws/ws-encode-frame t (ws/WS-OP-BIN) (dev-reload-encode-payload rev ambc))))
-           (write-all-tcp fd bf 0 (len bf) 2000))))))
+    (cond
+      ((not (write-ws-frame fd (ws/WS-OP-TEXT) (format-hello-json sid app rev))) nil)
+      ((fx<= rev 0) t)
+      ((fx> (len err-msg) 0) (write-ws-frame fd (ws/WS-OP-TEXT) (format-error-json rev err-msg)))
+      (t (write-ws-frame fd (ws/WS-OP-BIN) (dev-reload-encode-payload rev ambc)))))
 
   ;; Atomically register with hub, emit hello + initial snapshot, then enter the live connection loop.
   (def- subscribe-and-serve ((fd i64) (extra str) (hub (pid DevRelHubCmd))) -> bool (!io !actors)
@@ -440,16 +376,15 @@
   ;; Handle one accepted loopback TCP connection: validate upgrade or reject fail-closed.
   (def- handle-reload-conn ((fd i64) (port i64) (hub (pid DevRelHubCmd))) -> bool (!io !actors)
     (let ((dl-ns (fx+ (net/acr-monotonic-ns) 5000000000)))
-      (match (read-h1-head fd "" (wt/WEB-MAX-HEADER-BYTES) dl-ns)
+      (match (dev-read-h1-head fd "" (wt/WEB-MAX-HEADER-BYTES) dl-ns)
         ((res/Err _) nil)
         ((res/Ok ph)
-         (let ((buf (car ph))
-               (hend (cdr ph)))
+         (let ((buf (car ph)) (hend (cdr ph)))
            (match (srv/web-parse-h1-request buf hend)
              ((res/Err st)
               (let ((wire (cat "HTTP/1.1 " (str st) " " (wt/http-status-reason st)
                                "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")))
-                (write-all-tcp fd wire 0 (len wire) 2000)))
+                (dev-write-all-tcp fd wire 0 (len wire) 2000)))
              ((res/Ok h)
               (let ((req (wt/make-webreq (wt/ProtoH1) (srv/h1head-method h) (srv/h1head-path h)
                            (srv/h1head-raw-query h) (srv/h1head-authority h) (srv/h1head-headers h)
@@ -457,11 +392,11 @@
                 (match (dev-reload-upgrade-validate req port)
                   ((res/Err e)
                    (let ((wire (ws/ws-upgrade-error-response-bytes e)))
-                     (write-all-tcp fd wire 0 (len wire) 2000)))
+                     (dev-write-all-tcp fd wire 0 (len wire) 2000)))
                   ((res/Ok accept-key)
                    (let ((resp101 (dev-reload-upgrade-response-bytes accept-key))
                          (extra (sub buf (srv/h1head-body-start h) (len buf))))
-                     (if (write-all-tcp fd resp101 0 (len resp101) 2000)
+                     (if (dev-write-all-tcp fd resp101 0 (len resp101) 2000)
                        (subscribe-and-serve fd extra hub)
                        nil))))))))))))
 
@@ -469,14 +404,14 @@
   (def- DEV-RELOAD-MAX-CONNS () -> i64 64)
 
   ;; Close the socket of a finished worker; the acceptor owns every accepted fd so a crashed worker cannot leak it.
-  (def- reap-worker ((active (map (pid sym) i64)) (p (pid sym))) -> (map (pid sym) i64) !io
+  (def dev-reap-worker ((active (map (pid sym) i64)) (p (pid sym))) -> (map (pid sym) i64) !io
     (let ((fd (get active p)))
       (if (null fd) active (progn (net/acr-tcp-close fd) (del active p)))))
 
-  ;; Drain all queued DOWN notifications non-blockingly (selective receive preserves DevRelAccStop).
-  (def- reap-pending-downs ((active (map (pid sym) i64))) -> (map (pid sym) i64) (!io !actors)
+  ;; Drain all queued DOWN notifications non-blockingly (selective receive preserves stop commands).
+  (def dev-reap-pending-downs ((active (map (pid sym) i64))) -> (map (pid sym) i64) (!io !actors)
     (recv-match
-      ((list 'down p _reason) (reap-pending-downs (reap-worker active p)))
+      ((list 'down p _reason) (dev-reap-pending-downs (dev-reap-worker active p)))
       ((:after 0) active)))
 
   ;; Kill every remaining worker after the shutdown grace period.
@@ -485,21 +420,18 @@
 
   ;; Wait for DOWN from every worker, closing each socket only after its worker has exited.
   (def- drain-workers ((active (map (pid sym) i64))) -> bool (!io !actors)
-    (if (fx= (len active) 0)
-      t
-      (recv-match
-        ((list 'down p _reason) (drain-workers (reap-worker active p))))))
+    (if (fx= (len active) 0) t (recv-match ((list 'down p _reason) (drain-workers (dev-reap-worker active p))))))
 
   ;; After stop: let clients finish their Close 1000 handshake until deadline, then kill stragglers and reclaim fds.
-  (def- stop-workers ((active (map (pid sym) i64)) (deadline i64)) -> bool (!io !actors)
+  (def dev-stop-workers ((active (map (pid sym) i64)) (deadline i64)) -> bool (!io !actors)
     (if (fx= (len active) 0)
       t
       (let ((rem (fx/ (fx- deadline (net/acr-monotonic-ns)) 1000000)))
         (if (fx<= rem 0)
           (progn (kill-workers (map-keys active)) (drain-workers active))
           (recv-match
-            ((list 'down p _reason) (stop-workers (reap-worker active p) deadline))
-            ((:after rem) (stop-workers active deadline)))))))
+            ((list 'down p _reason) (dev-stop-workers (dev-reap-worker active p) deadline))
+            ((:after rem) (dev-stop-workers active deadline)))))))
 
   ;; Accept loopback connections under the live-worker cap, one monitored actor per client; on stop, close lfd,
   ;; ack, then drain workers so no accepted fd outlives the server.
@@ -508,20 +440,15 @@
       ((DevRelAccStop ref reply)
        (net/acr-tcp-close lfd)
        (send reply (DevRelAck ref 0 0))
-       (stop-workers active (fx+ (net/acr-monotonic-ns) 3000000000)))
-      ((list 'down p _reason)
-       (acceptor-loop lfd port hub (reap-worker active p)))
+       (dev-stop-workers active (fx+ (net/acr-monotonic-ns) 3000000000)))
+      ((list 'down p _reason) (acceptor-loop lfd port hub (dev-reap-worker active p)))
       ((:after 0)
        (let ((cfd (net/acr-tcp-accept-opt lfd 20)))
          (if (null cfd)
            (acceptor-loop lfd port hub active)
-           (let ((a1 (if (fx>= (len active) (DEV-RELOAD-MAX-CONNS))
-                       (reap-pending-downs active)
-                       active)))
+           (let ((a1 (if (fx>= (len active) (DEV-RELOAD-MAX-CONNS)) (dev-reap-pending-downs active) active)))
              (if (fx>= (len a1) (DEV-RELOAD-MAX-CONNS))
-               (progn
-                 (net/acr-tcp-close cfd)
-                 (acceptor-loop lfd port hub a1))
+               (progn (net/acr-tcp-close cfd) (acceptor-loop lfd port hub a1))
                (let (((w (pid sym)) (spawn (lambda () (handle-reload-conn cfd port hub)) nil)))
                  (monitor w)
                  (acceptor-loop lfd port hub (put a1 w cfd))))))))))

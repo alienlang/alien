@@ -176,11 +176,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Configuration for double-submit + HMAC-bound CSRF protection middleware.
-  (struct CsrfCfg
-    (secret str)
-    (cookie-name str)
-    (header-name str)
-    (expected-origin str))
+  (struct CsrfCfg (secret str) (cookie-name str) (header-name str) (expected-origin str))
 
   ;; Construct a validated CsrfCfg, failing closed on weak secrets (< 32 B) or invalid names/origin.
   (def csrf-cfg-build ((secret str) (cookie-name str) (header-name str) (expected-origin str))
@@ -375,31 +371,17 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Token-bucket rate limiter parameters with hard key cardinality ceiling against OOM attacks.
-  (struct RateLimitCfg
-    (capacity i64)
-    (refill-per-sec i64)
-    (max-keys i64))
+  (struct RateLimitCfg (capacity i64) (refill-per-sec i64) (max-keys i64))
 
   ;; Per-key bucket state storing milli-tokens (tokens * 1000) and monotonic LRU sequence number.
-  (struct RateBucket
-    (tokens-milli i64)
-    (last-ms i64)
-    (seq i64))
+  (struct RateBucket (tokens-milli i64) (last-ms i64) (seq i64))
 
   ;; Pure immutable rate limiter state tracking up to max-keys active buckets with O(1) amortized FIFO eviction.
-  (struct RateLimiter
-    (cfg RateLimitCfg)
-    (buckets (map str RateBucket))
-    (seq i64)
-    (evict-front (list str))
-    (evict-rear (list str)))
+  (struct RateLimiter (cfg RateLimitCfg) (buckets (map str RateBucket)) (seq i64)
+    (evict-front (list str)) (evict-rear (list str)))
 
   ;; Pure transition result from rate-limiter-check.
-  (struct RateLimitRes
-    (allowed bool)
-    (limiter RateLimiter)
-    (retry-after-ms i64)
-    (remaining i64))
+  (struct RateLimitRes (allowed bool) (limiter RateLimiter) (retry-after-ms i64) (remaining i64))
 
   ;; Construct an empty RateLimiter after validating positive capacity, refill rate, and bounded max-keys (<= 65536).
   (def rate-limiter-new ((cfg RateLimitCfg)) -> (res/Result RateLimiter str)
