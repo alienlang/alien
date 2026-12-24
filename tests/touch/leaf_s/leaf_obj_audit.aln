@@ -1,12 +1,14 @@
 ;;; tests/touch/leaf_s/leaf_obj_audit.aln -- Shared 8-target object audit for Touch Typed Alien-S leaf tests
 ;;; (test_anim_leaf_s.aln, test_layout_leaf_s.aln, test_reload_leaf_s.aln): ELF64 / Mach-O64 / Wasm32 symbol
-;;; tables (0 UND, exact hidden leaf set), --emit-header prototype parity and the AArch64 reserved-register scan.
+;;; tables (0 UND, exact hidden leaf set, no weak symbols, ELF STT_FUNC leaves, no memory64), --emit-header
+;;; prototype parity and the AArch64 reserved-register scan.
 ;;; A leaf set is `(prefix names)`; a compile job is `(src stem leaf-set flags)`.
 
 (module leaf_obj_audit
   (import sh :as sh)
   (import str :as s)
-  (export find-tool not= need-absent outputs-written target-specs run-targets c-protos header-drift check-a64-regs)
+  (export find-tool not= need-absent outputs-written target-specs run-targets c-protos header-drift check-a64-regs
+          audit-elf audit-macho audit-wasm)
 
   ;; Probe a host binary on PATH, then the conventional LLVM prefix.
   (def find-tool ((name str)) -> (? str) (!exec !fs-ro)
@@ -58,16 +60,18 @@
   (def- mark ((lf (tuple str (list str))) (nm str) (seen (list str))) -> (? (list str))
     (if (or (not (includes nm (at lf 1))) (includes nm seen)) nil (cons nm seen)))
 
-  ;; Walk ELF64 symbols: 0 SHN_UNDEF (beyond the null entry) and every prefixed GLOBAL + STV_HIDDEN.
+  ;; Walk ELF64 symbols: 0 SHN_UNDEF (beyond the null entry), 0 STB_WEAK and every prefixed GLOBAL STT_FUNC
+  ;; + STV_HIDDEN.
   (def- elf-syms ((lf (tuple str (list str))) (bs str) (so i64) (es i64) (n i64) (stro i64) (strl i64)
     (i i64) (seen (list str))) -> i64
     (if (>= i n) (if (= (len seen) (len (at lf 1))) 0 -1)
       (let* ((e (+ so (* i es))) (nm (cstr-at bs (+ stro (rd-u32 bs e)) (+ stro strl)))
-             (bind (fxshr (byte bs (+ e 4)) 4)) (vis (fxand (byte bs (+ e 5)) 3)) (shndx (rd-u16 bs (+ e 6))))
+             (bind (fxshr (byte bs (+ e 4)) 4)) (kind (fxand (byte bs (+ e 4)) 15))
+             (vis (fxand (byte bs (+ e 5)) 3)) (shndx (rd-u16 bs (+ e 6))))
         (cond
-          ((= shndx 0) -1)
+          ((or (= shndx 0) (= bind 2)) -1)
           ((s/starts-with nm (at lf 0))
-           (let ((ns (if (and (= bind 1) (= vis 2)) (mark lf nm seen) nil)))
+           (let ((ns (if (and (= bind 1) (= kind 2) (= vis 2)) (mark lf nm seen) nil)))
              (if (null ns) -1 (elf-syms lf bs so es n stro strl (+ i 1) ns))))
           (t (elf-syms lf bs so es n stro strl (+ i 1) seen))))))
 
@@ -89,14 +93,15 @@
       -1
       (elf-shdrs lf bs (rd-u64 bs 40) (rd-u16 bs 58) (rd-u16 bs 60) 0)))
 
-  ;; Walk Mach-O64 nlist_64 entries: 0 N_UNDF and every prefixed N_PEXT|N_EXT|N_SECT.
+  ;; Walk Mach-O64 nlist_64 entries: 0 N_UNDF, 0 N_WEAK_REF (0x40) / N_WEAK_DEF (0x80) in n_desc and every
+  ;; prefixed N_PEXT|N_EXT|N_SECT. Other n_desc bits (N_ALT_ENTRY) are free.
   (def- macho-syms ((lf (tuple str (list str))) (bs str) (so i64) (n i64) (stro i64) (strl i64)
     (i i64) (seen (list str))) -> i64
     (if (>= i n) (if (= (len seen) (len (at lf 1))) 0 -1)
       (let* ((e (+ so (* i 16))) (ty (byte bs (+ e 4))) (nm (cstr-at bs (+ stro (rd-u32 bs e)) (+ stro strl))))
         (cond
           ((not= (fxand ty 224) 0) (macho-syms lf bs so n stro strl (+ i 1) seen))
-          ((= (fxand ty 14) 0) -1)
+          ((or (= (fxand ty 14) 0) (not= (fxand (rd-u16 bs (+ e 6)) 192) 0)) -1)
           ((s/starts-with nm (cat "_" (at lf 0)))
            (let ((ns (if (= ty 31) (mark lf (sub nm 1 (len nm)) seen) nil)))
              (if (null ns) -1 (macho-syms lf bs so n stro strl (+ i 1) ns))))
@@ -142,14 +147,24 @@
                  (if (null ns) -1 (wasm-syms lf bs nx (- n 1) ns)))
                (wasm-syms lf bs nx (- n 1) seen))))))))
 
-  ;; True iff every Wasm import entry from `q` (`k` left) is a memory import (kind 2, limits skipped).
+  ;; Position after the memory limits at `p`, or -1 for a memory64 (flag 4) memory.
+  (def- wasm-limits ((bs str) (p i64)) -> i64
+    (let* ((fl (uleb bs p 0 0)) (mn (uleb bs (at fl 1) 0 0)))
+      (cond ((not= (fxand (at fl 0) 4) 0) -1)
+            ((= (fxand (at fl 0) 1) 1) (at (uleb bs (at mn 1) 0 0) 1))
+            (t (at mn 1)))))
+
+  ;; True iff none of the `k` memory section entries from `q` is memory64.
+  (def- wasm-mems ((bs str) (q i64) (k i64)) -> bool
+    (or (= k 0) (let ((nx (wasm-limits bs q))) (and (>= nx 0) (wasm-mems bs nx (- k 1))))))
+
+  ;; True iff every Wasm import entry from `q` (`k` left) is a wasm32 memory import (kind 2).
   (def- wasm-imports-mem ((bs str) (q i64) (k i64)) -> bool
     (if (= k 0) t
       (let* ((m (uleb bs q 0 0)) (q1 (+ (at m 1) (at m 0))) (f (uleb bs q1 0 0)) (q2 (+ (at f 1) (at f 0))))
         (if (not= (byte bs q2) 2) nil
-          (let* ((fl (uleb bs (+ q2 1) 0 0)) (mn (uleb bs (at fl 1) 0 0))
-                 (nx (if (= (fxand (at fl 0) 1) 1) (at (uleb bs (at mn 1) 0 0) 1) (at mn 1))))
-            (wasm-imports-mem bs nx (- k 1)))))))
+          (let ((nx (wasm-limits bs (+ q2 1))))
+            (and (>= nx 0) (wasm-imports-mem bs nx (- k 1))))))))
 
   ;; Walk `linking` subsections in [r, end) and audit WASM_SYMBOL_TABLE (-1 if absent).
   (def- wasm-subsecs ((lf (tuple str (list str))) (bs str) (r i64) (end i64)) -> i64
@@ -159,13 +174,15 @@
           (let ((c (uleb bs (at pl 1) 0 0))) (wasm-syms lf bs (at c 1) (at c 0) nil))
           (wasm-subsecs lf bs (+ (at pl 1) (at pl 0)) end)))))
 
-  ;; Walk Wasm sections from `p`: memory-only imports (`ok`) and the linking symtab verdict `rc`.
+  ;; Walk Wasm sections from `p`: wasm32 memory-only imports and memories (`ok`) and the linking symtab verdict `rc`.
   (def- wasm-secs ((lf (tuple str (list str))) (bs str) (p i64) (ok bool) (rc i64)) -> i64
     (if (>= p (len bs)) (if ok rc -1)
       (let* ((id (byte bs p)) (sz (uleb bs (+ p 1) 0 0)) (b (at sz 1)) (end (+ b (at sz 0))))
         (cond
           ((= id 2) (let ((cn (uleb bs b 0 0)))
                       (wasm-secs lf bs end (and ok (wasm-imports-mem bs (at cn 1) (at cn 0))) rc)))
+          ((= id 5) (let ((cn (uleb bs b 0 0)))
+                      (wasm-secs lf bs end (and ok (wasm-mems bs (at cn 1) (at cn 0))) rc)))
           ((= id 0)
            (let* ((nl (uleb bs b 0 0)) (q (+ (at nl 1) (at nl 0))))
              (if (equal (sub bs (at nl 1) q) "linking")
@@ -173,7 +190,7 @@
                (wasm-secs lf bs end ok rc))))
           (t (wasm-secs lf bs end ok rc))))))
 
-  ;; Audit a Wasm32 relocatable: only memory imports, linking v2 symtab with exactly the hidden leaf set.
+  ;; Audit a Wasm32 relocatable: only wasm32 memory imports, linking v2 symtab with exactly the hidden leaf set.
   (def- audit-wasm ((lf (tuple str (list str))) (bs str)) -> i64
     (if (not (and (>= (len bs) 8) (= (rd-u32 bs 0) 1836278016) (= (rd-u32 bs 4) 1))) -1
       (wasm-secs lf bs 8 t -1)))

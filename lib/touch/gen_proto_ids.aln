@@ -97,11 +97,15 @@
 (def- id-names ((groups (list sym))) -> (list str)
   (if (null groups) nil (append (id-group (car groups)) (id-names (cdr groups)))))
 
-;; Java public static final int declarations keep AM_ only on error, margin and native limit names.
+;; Keep the public Android spelling of legacy IDs, including the OP_ prefix for patch opcodes.
 (def- java-name ((name str)) -> str
-  (if (or (s/starts-with name "AM_ERR_") (s/starts-with name "AM_NATIVE_") (equal name "AM_SHEET_TOP_MARGIN_Q4"))
-    name
-    (sub name 3 (len name))))
+  (cond
+    ((s/starts-with name "AM_BP_") (cat "OP_" (sub name 6 (len name))))
+    ((or (s/starts-with name "AM_ERR_") (s/starts-with name "AM_NATIVE_") (s/starts-with name "AM_ABORT_")
+         (s/starts-with name "AM_STATUS_") (s/starts-with name "AM_MAGIC_") (s/starts-with name "AM_Q4_")
+         (s/starts-with name "AM_EV_FLAG_") (s/ends-with name "_SIZE") (equal name "AMBP_FLAG_FULL_RESET")
+         (equal name "AM_OK") (equal name "AM_PROTO_VERSION") (equal name "AM_SHEET_TOP_MARGIN_Q4")) name)
+    (t (sub name 3 (len name)))))
 
 ;; Build a C enum entry line with 4-space indentation.
 (def- c-enum ((name str) (v i64)) -> str
@@ -111,9 +115,15 @@
 (def- c-def ((name str) (v i64)) -> str
   (cat "#define " name " " (n v) "U"))
 
-;; Build a Java public static final int constant line.
-(def- j-int ((name str) (v i64)) -> str
-  (cat "    public static final int " name " = " (n v) ";"))
+;; Wrap each related group independently; keep Java compile-time constants (no JNI class initializer).
+(def- j-decl ((xs (list str)) (line str)) -> str
+  (cond
+    ((null xs) (cat line ";\n"))
+    ((> (+ (len line) (len (car xs))) 116) (cat line ",\n" (j-decl (cdr xs) (cat "        " (car xs)))))
+    (t (j-decl (cdr xs) (cat line ", " (car xs))))))
+
+;; Emit one initializer without repeating the modifiers for every field.
+(def- j-int ((name str) (v i64)) -> str (cat name " = " (n v)))
 
 ;; Build a compact ES module export const assignment for comma grouping.
 (def- js-const ((name str) (v i64)) -> str
@@ -139,6 +149,9 @@
          (body `(string-join (list ,@(funcall expand expand (id-names groups) nil)) ,sep)))
     (cond
       (enum `(cat "typedef enum {\n" ,body ,(cat "\n} " kind ";\n")))
+      ((eq kind 'java)
+        `(let ((xs (list ,@(funcall expand expand (id-names groups) nil))))
+           (j-decl (cdr xs) (cat "    public static final int " (car xs)))))
       ((eq kind 'js) `(cat "export const " ,body ";\n"))
       (t `(cat ,body "\n")))))
 
@@ -238,10 +251,27 @@
 (def- gen-c-block () -> str
   (cat (gen-c-enums) "\n" (gen-c-ids) "\n" (gen-c-predicates)))
 
-;; Generate the Java profile, error, view, prop, event, effect, and cap additions.
+;; Source shared Java IDs from proto_ids, not handwritten copies of the legacy wire values.
 (def- gen-java-consts () -> str
-  (id-block java async-errors profiles margin limits native-view extra-scalars extra-strings curves detents
-                 inputs returns lifecycle gestures extra-events native-effect native-cap))
+  (cat (id-block java status) (id-block java errors async-errors) (id-block java abort) (id-block java profiles)
+       (id-block java coords margin) (id-block java limits) (id-block java magic) (id-block java headers)
+       (id-block java views native-view) (id-block java presentation) (id-block java opcodes)
+       (id-block java scalars extra-scalars) (id-block java strings extra-strings) (id-block java curves detents)
+       (id-block java inputs returns) (id-block java lifecycle) (id-block java gestures)
+       (id-block java events extra-events) (id-block java effects native-effect) (id-block java caps native-cap)))
+
+;; Evaluate the canonical admission predicates at generation time for offline Java callers, including hole 10.
+(def- event-mask ((profile i64) (view i64) (ev i64)) -> i64
+  (if (> ev (p/AM-EV-LIFECYCLE)) 0
+    (let ((ok (if (< view 0) (p/am-profile-event-admitted-p profile ev)
+                (p/am-profile-event-bindable-p profile view ev))))
+      (fxor (if ok (fxshl 1 ev) 0) (event-mask profile view (+ ev 1))))))
+
+;; Three 20-bit sets fit in a constant long. Reject new profile/width drift before overlapping their bits.
+(def- masks ((view i64)) -> str
+  (if (or (> (p/AM-EV-LIFECYCLE) 19) (not (= (p/AM-PROFILE-MAX) 2))) (error "update Android event mask width"))
+  (cat (n (fxor (event-mask 0 view 0)
+                (fxor (fxshl (event-mask 1 view 0) 20) (fxshl (event-mask 2 view 0) 40)))) "L"))
 
 ;; Generate Java explicit profile-admission predicates (JDK 8 compatible).
 (def- gen-java-predicates () -> str
@@ -275,27 +305,22 @@
       "        return false;"
       "    }"
       ""
-      "    public static boolean isProfileEventAdmitted(int profile, int evKind) {"
-      "        boolean legacy = evKind >= EV_VIEWPORT && evKind <= EV_EFFECT_RESULT;"
-      "        if (profile == PROFILE_LEGACY_V1) return legacy;"
-      "        if (profile == PROFILE_WAVE3_V1)  return legacy || (evKind >= EV_SWIPE && evKind <= EV_DEEP_LINK);"
-      "        if (profile == PROFILE_UI_V1)     return legacy || (evKind >= EV_SWIPE && evKind <= EV_LIFECYCLE);"
-      "        return false;"
+      "    /* Offline queries: three 20-bit masks per long, indexed by validated profile. */"
+      "    private static boolean member(long masks, int profile, int ev) {"
+      "        return ev > 0 && ev <= EV_LIFECYCLE && (masks & (1L << (20 * profile + ev))) != 0;"
       "    }"
-      ""
+      "    public static boolean isProfileEventAdmitted(int profile, int evKind) {"
+      (cat "        return isValidProfile(profile) && member(" (masks -1) ", profile, evKind);")
+      "    }"
       "    public static boolean isProfileEventBindable(int profile, int viewKind, int evKind) {"
-      "        if (!isProfileViewAdmitted(profile, viewKind)) return false;"
-      "        boolean base = evKind >= EV_TAP && evKind <= EV_SCROLL;"
-      "        boolean w3   = evKind == EV_SWIPE || evKind == EV_REFRESH;"
-      "        boolean uig  = evKind == EV_PINCH || evKind == EV_PAN || evKind == EV_DOUBLE_TAP;"
-      "        if (profile == PROFILE_LEGACY_V1) return base;"
-      "        if (profile == PROFILE_WAVE3_V1)  return base || w3;"
-      "        if (profile == PROFILE_UI_V1)     return base || w3 || uig || (evKind == EV_NATIVE_EVENT && viewKind == VIEW_NATIVE);"
-      "        return false;"
+      (cat "        long masks = viewKind == VIEW_NATIVE ? " (masks (p/AM-VIEW-NATIVE)) " : "
+           (masks (p/AM-VIEW-BOX)) ";")
+      "        return isProfileViewAdmitted(profile, viewKind) && member(masks, profile, evKind);"
       "    }"
       ""
       "    public static boolean isProfileEffectAdmitted(int profile, int effKind) {"
-      "        if (profile == PROFILE_LEGACY_V1 || profile == PROFILE_WAVE3_V1) return effKind >= EFF_TIMER && effKind <= EFF_STORAGE;"
+      "        if (profile == PROFILE_LEGACY_V1 || profile == PROFILE_WAVE3_V1)"
+      "            return effKind >= EFF_TIMER && effKind <= EFF_STORAGE;"
       "        if (profile == PROFILE_UI_V1) return effKind >= EFF_TIMER && effKind <= EFF_NATIVE;"
       "        return false;"
       "    }"

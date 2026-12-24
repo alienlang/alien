@@ -191,6 +191,35 @@
       (set! i (+ i 1)))
     (return total)))
 
+;; AMBP Pass 1 after wire decode. Zero rejects, 1 accepts, 2 also requests a write or a validation mark.
+;; Field/list identity: a=node, b=requested id, c=current id, d=overlay owner (nonpositive means free).
+(def am_jni_s_protocol ((op i64) (kind i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64
+  (if (or (= op 8) (= op 13))
+    (progn
+      (if (or (= b 0) (and (!= c 0) (!= c b)) (and (> d 0) (!= d a))) (return 0))
+      (if (= op 13) (return (if (= kind 9) 1 0)))
+      (return (if (= c b) 1 2))))
+  ;; Binding: a=profile, b=event. Only strict Wave 3 marks refresh for post-validation.
+  (if (= op 11)
+    (progn
+      (if (or (u> a 2) (u> kind (if (= a 2) 12 11))) (return 0))
+      (if (= a 1)
+        (progn
+          (if (= b 12) (return (if (or (= kind 8) (= kind 9)) 2 0)))
+          (if (and (= kind 11) (or (= b 3) (= b 11))) (return 0))))
+      (if (and (>= b 2) (<= b 6)) (return 1))
+      (if (and (> a 0) (or (= b 11) (= b 12))) (return 1))
+      (if (and (= a 2) (>= b 15) (<= b (if (= kind 12) 18 17))) (return 1))
+      (return 0)))
+  ;; Frame: a=has frame, b/c=prior packed xy/wh, d/e=new xy/wh. 3 marks a resized lazy surface.
+  (if (= op 12)
+    (progn
+      (if (= a 0) (return 2))
+      (if (and (= b d) (= c e)) (return 1))
+      (return (if (and (= kind 9) (!= (shr c 32) (shr e 32))) 3 2))))
+  (if (= op 14) (return (if (or (= kind 8) (= kind 9)) 2 0)))
+  (return (if (and (= op 15) (= kind 8)) 1 0)))
+
 ;; Anim helpers: mode 0=pack(slot,gen), 1=unpack(packed), 2=start_valid(node,prop,fmt), 3=tick_cap(dt,len).
 (def am_jni_s_anim_op ((mode i64) (a i64) (b i64) (c i64)) -> i64
   (if (= mode 0) (return (if (or (< a 0) (>= a 64) (<= b 0) (> b 65535)) -1 (bit-or (shl b 16) a))))

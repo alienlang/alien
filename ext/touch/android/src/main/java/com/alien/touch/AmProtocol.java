@@ -13,300 +13,63 @@ import java.util.List;
 public final class AmProtocol {
     private AmProtocol() {}
 
-    /* ===================================================================== */
-    /* Status and Error Codes                                                */
-    /* ===================================================================== */
-
-    public static final int AM_OK                     =  0;
-    public static final int AM_STATUS_MEASURE_PENDING =  1;
-    public static final int AM_STATUS_PATCH_PENDING   =  2;
-
-    public static final int AM_ERR_INVALID            = -1;
-    public static final int AM_ERR_OVERFLOW           = -2;
-    public static final int AM_ERR_DIV_ZERO           = -3;
-    public static final int AM_ERR_SHIFT              = -4;
-    public static final int AM_ERR_FUEL               = -5;
-    public static final int AM_ERR_STACK              = -6;
-    public static final int AM_ERR_OOM                = -7;
-    public static final int AM_ERR_FRAME_LIMIT        = -8;
-    public static final int AM_ERR_STATE_TOO_LARGE    = -9;
-    public static final int AM_ERR_SCHEMA_MISMATCH    = -10;
-    public static final int AM_ERR_VIEWPORT_ROWS      = -11;
-    public static final int AM_ERR_NO_ROW_RENDERER    = -12;
-    public static final int AM_ERR_DUP_KEY            = -13;
-    public static final int AM_ERR_MEASURE_LIMIT      = -14;
-    public static final int AM_ERR_MEASURE_ENV        = -15;
-    public static final int AM_ERR_PENDING            = -16;
-    public static final int AM_ERR_EFFECTS_PENDING    = -17;
-    public static final int AM_ERR_EPOCH_EXHAUSTED    = -18;
-    public static final int AM_ERR_EFFECT_CAP         = -19;
-    public static final int AM_ERR_WRONG_THREAD       = -20;
-    public static final int AM_ERR_BUSY               = -21;
-    public static final int AM_ERR_VERIFY             = -22;
-    public static final int AM_ERR_CAP_DENIED         = -23;
-    public static final int AM_ERR_UTF8               = -24;
-    public static final int AM_ERR_POLICY_DENIED      = -25;
-    public static final int AM_ERR_DISPATCH_FAILED    = -26;
-    public static final int AM_ERR_PAYLOAD_TOO_LARGE  = -27;
-    public static final int AM_ERR_AUTH               = -28;
-    public static final int AM_ERR_RELOAD_SEQ         = -29;
-
-    /* Host-side event rejection (matches iOS AM_IOS_ERR_STALE_EVENT) */
-    public static final int AM_ERR_STALE_EVENT        = -102;
-
-    /* Abort reasons */
-    public static final int AM_ABORT_VALIDATION       = 1;
-    public static final int AM_ABORT_HOST_RESET       = 2;
-
-    /* ===================================================================== */
-    /* Normative Limits                                                      */
-    /* ===================================================================== */
-
-    public static final int  AM_Q4_UNIT               = 16;
-    public static final int  AM_Q4_COORD_MIN          = -536870912; /* -2^29 */
-    public static final int  AM_Q4_COORD_MAX          =  536870911; /*  2^29 - 1 */
-    public static final int  AM_MAX_CHILDREN          = 65536;
-    public static final int  AM_MAX_TREE_DEPTH        = 256;
-    public static final int  AM_MAX_PRESENT_DEPTH     = 8;
-    public static final long AM_MAX_LAZY_TOTAL        = 16777216L;  /* 2^24 */
-    public static final int  AM_LAZY_ITEM_H_MIN       = 16;
-    public static final int  AM_LAZY_ITEM_H_MAX       = 65536;
-    public static final int  AM_MAX_LAZY_ROWS         = 256;
-    public static final int  AM_SCALE_Q4_MIN          = 16;
-    public static final int  AM_SCALE_Q4_MAX          = 128;
-    public static final long AM_PHYS_SCROLL_MAX_PX    = 4194304L;
-    public static final long AM_WINDOW_SPAN_MAX_PX    = 2097152L;
-
-    public static final int  AM_PATCH_BUF_BYTES       = 4 * 1024 * 1024;
-    public static final int  AM_EFFECT_BUF_BYTES      = 256 * 1024;
-    public static final int  AM_EVENT_BUF_MAX_BYTES   = 1024 * 1024;
-    public static final int  AM_STR_MAX_BYTES         = 65535;
-    public static final int  AM_MAX_PATCH_OPS         = 65536;
-    public static final int  AM_MAX_EVENTS_PER_BATCH  = 1024;
-    public static final int  AM_MAX_EFFECTS_LIVE      = 256;
-    public static final int  AM_MAX_MEASURE_BATCH     = 512;
-    public static final long AM_ROLLOVER_LIMIT        = 0xFFFFFF00L;
-
-    /* ===================================================================== */
-    /* Wire Magics (LE u32) and Header Sizes                                 */
-    /* ===================================================================== */
-
-    public static final int AM_MAGIC_AMBP             = 0x50424D41; /* "AMBP" */
-    public static final int AM_MAGIC_AMEV             = 0x56454D41; /* "AMEV" */
-    public static final int AM_MAGIC_AMEF             = 0x46454D41; /* "AMEF" */
-    public static final int AM_MAGIC_AMMQ             = 0x514D4D41; /* "AMMQ" */
-    public static final int AM_MAGIC_AMMR             = 0x524D4D41; /* "AMMR" */
-    public static final int AM_MAGIC_AMST             = 0x54534D41; /* "AMST" */
-    public static final int AM_MAGIC_AMBC             = 0x43424D41; /* "AMBC" */
-
-    public static final int AM_PROTO_VERSION          = 1;
-    public static final int AM_AMBP_HDR_SIZE          = 20;
-    public static final int AM_AMEV_HDR_SIZE          = 20;
-    public static final int AM_AMEV_REC_HDR_SIZE      = 44;
-    public static final int AM_AMEF_HDR_SIZE          = 16;
-    public static final int AM_AMMQ_HDR_SIZE          = 24;
-    public static final int AM_AMMR_HDR_SIZE          = 24;
-
-    /* AMBP flags */
-    public static final int AMBP_FLAG_FULL_RESET      = 0x0001;
-
-    /* AMEV flags */
-    public static final int AM_EV_FLAG_REQUEST_RESET    = 0x0001;
-    public static final int AM_EV_FLAG_QUARANTINE_ASYNC = 0x0002;
-
-    /* ===================================================================== */
-    /* View Kinds, Presentation Kinds, Opcodes, Props, Events, Effects       */
-    /* ===================================================================== */
-
-    public static final int VIEW_BOX                  = 0;
-    public static final int VIEW_VSTACK               = 1;
-    public static final int VIEW_HSTACK               = 2;
-    public static final int VIEW_ZSTACK               = 3;
-    public static final int VIEW_TEXT                 = 4;
-    public static final int VIEW_BUTTON               = 5;
-    public static final int VIEW_TEXT_FIELD           = 6;
-    public static final int VIEW_IMAGE                = 7;
-    public static final int VIEW_SCROLL_VIEW          = 8;
-    public static final int VIEW_LAZY_LIST            = 9;
-    public static final int VIEW_TOGGLE               = 10;
-    public static final int VIEW_SPACER               = 11;
-    public static final int VIEW_KIND_COUNT           = 12;
-
-    public static final int PRES_NAV                  = 1;
-    public static final int PRES_SHEET                = 2;
-    public static final int PRES_ALERT                = 3;
-
-    /* AMBP v1 opcodes */
-    public static final int OP_CREATE                 = 0x01;
-    public static final int OP_SET_ROOT               = 0x02;
-    public static final int OP_PRESENT_STACK          = 0x03;
-    public static final int OP_REMOVE_CHILD           = 0x04;
-    public static final int OP_DESTROY                = 0x05;
-    public static final int OP_MOVE_CHILD             = 0x06;
-    public static final int OP_INSERT_CHILD           = 0x07;
-    public static final int OP_SET_PROP_I32           = 0x08;
-    public static final int OP_SET_PROP_STR           = 0x09;
-    public static final int OP_UNSET_PROP             = 0x0A;
-    public static final int OP_BIND_EVENT             = 0x0B;
-    public static final int OP_SET_FRAME              = 0x0C;
-    public static final int OP_LIST_WINDOW            = 0x0D;
-    public static final int OP_SCROLL_TO              = 0x0E;
-    public static final int OP_SCROLL_RESTORE         = 0x0F;
-
-    /* Scalar i32 props (1..17) */
-    public static final int PROP_BG_RGBA              = 1;
-    public static final int PROP_FG_RGBA              = 2;
-    public static final int PROP_FONT_SIZE_Q4         = 3;
-    public static final int PROP_FONT_WEIGHT          = 4;
-    public static final int PROP_RADIUS_Q4            = 5;
-    public static final int PROP_BORDER_W_Q4          = 6;
-    public static final int PROP_BORDER_RGBA          = 7;
-    public static final int PROP_OPACITY_Q8           = 8;
-    public static final int PROP_Z_INDEX              = 9;
-    public static final int PROP_CHECKED              = 10;
-    public static final int PROP_ENABLED              = 11;
-    public static final int PROP_CLIP                 = 12;
-    public static final int PROP_TEXT_REV             = 13;
-    public static final int PROP_MAX_LINES            = 14;
-    public static final int PROP_TEXT_ALIGN           = 15;
-    public static final int PROP_FIELD_ID             = 16;
-    public static final int PROP_SCROLL_CONTENT_H     = 17;
-
-    /* UTF-8 string props (100..105) */
-    public static final int PROP_TEXT                 = 100;
-    public static final int PROP_PLACEHOLDER          = 101;
-    public static final int PROP_ASSET_ID             = 102;
-    public static final int PROP_A11Y_LABEL           = 103;
-    public static final int PROP_A11Y_ROLE            = 104;
-    public static final int PROP_TEST_ID              = 105;
-
-    /* Event kinds (wire 1..9 + host convenience constants) */
-    public static final int EV_VIEWPORT               = 1;
-    public static final int EV_TAP                    = 2;
-    public static final int EV_LONG_PRESS             = 3;
-    public static final int EV_TEXT_CHANGE            = 4;
-    public static final int EV_TOGGLE                 = 5;
-    public static final int EV_SCROLL                 = 6;
-    public static final int EV_NAV_POP                = 7;
-    public static final int EV_DISMISS_MODAL          = 7; /* Wire alias of EV_NAV_POP */
-    public static final int EV_TIMER                  = 8;
-    public static final int EV_EFFECT_RESULT          = 9;
-    public static final int EV_KIND_MAX               = 9;
-    /** Host-only IME submit token (deprecated in place; reserved hole 10 on the wire). */
-    public static final int EV_TEXT_SUBMIT            = 10;
-
-    /* Wave 3 image fit, navigation transition, swipe direction, and accessibility trait constants */
-    public static final int IMAGE_FIT_CONTAIN         = 0;
-    public static final int IMAGE_FIT_COVER           = 1;
-    public static final int IMAGE_FIT_STRETCH         = 2;
-
-    public static final int NAV_TRANSITION_NONE       = 0;
-    public static final int NAV_TRANSITION_FADE       = 1;
-    public static final int NAV_TRANSITION_SLIDE      = 2;
-
-    public static final int A11Y_TRAIT_HEADING        = 0x01;
-    public static final int A11Y_TRAIT_SELECTED       = 0x02;
-    public static final int A11Y_TRAIT_HIDDEN         = 0x04;
-
-    public static final int SWIPE_DIR_LEFT            = 1;
-    public static final int SWIPE_DIR_RIGHT           = 2;
-    public static final int SWIPE_DIR_UP              = 3;
-    public static final int SWIPE_DIR_DOWN            = 4;
-
-    /* AMEF v1 effect kinds */
-    public static final int EFF_TIMER                 = 1;
-    public static final int EFF_LOG                   = 2;
-    public static final int EFF_HAPTIC                = 3;
-    public static final int EFF_HTTP                  = 4;
-    public static final int EFF_STORAGE               = 5;
-
-    /* Capability masks */
-    public static final int CAP_NONE                  = 0x00000000;
-    public static final int CAP_TIMER                 = 0x00000001;
-    public static final int CAP_LOG                   = 0x00000002;
-    public static final int CAP_HAPTIC                = 0x00000004;
-    public static final int CAP_NET                   = 0x00000008;
-    public static final int CAP_STORAGE               = 0x00000010;
-
-    /* ===================================================================== */
-    /* Wave 3 & Alien-UI v1 Extensions (Single Source of Truth)              */
-    /* ===================================================================== */
+    /* Shared wire IDs and offline profile queries. */
 
     /* BEGIN GENERATED BY lib/touch/gen_proto_ids.aln */
-    public static final int AM_ERR_CANCELLED = -30;
-    public static final int AM_ERR_UNAVAILABLE = -31;
-    public static final int PROFILE_LEGACY_V1 = 0;
-    public static final int PROFILE_WAVE3_V1 = 1;
-    public static final int PROFILE_UI_V1 = 2;
-    public static final int PROFILE_MAX = 2;
-    public static final int AM_SHEET_TOP_MARGIN_Q4 = 864;
-    public static final int AM_NATIVE_KIND_MAX_BYTES = 64;
-    public static final int AM_NATIVE_CONFIG_MAX_BYTES = 8192;
-    public static final int AM_NATIVE_CONFIG_AGG_WIDGET = 8192;
-    public static final int AM_NATIVE_CONFIG_AGG_LARGE = 65536;
-    public static final int AM_NATIVE_EVENT_STR_MAX = 4096;
-    public static final int AM_NATIVE_EFF_SVC_MAX = 64;
-    public static final int AM_NATIVE_EFF_BODY_MAX = 8192;
-    public static final int VIEW_NATIVE = 12;
-    public static final int VIEW_KIND_COUNT_UI = 13;
-    public static final int PROP_IMAGE_FIT = 18;
-    public static final int PROP_IMAGE_ASPECT_Q4 = 19;
-    public static final int PROP_REFRESHING = 20;
-    public static final int PROP_NAV_TRANSITION = 21;
-    public static final int PROP_A11Y_TRAITS = 22;
-    public static final int PROP_SCALE_Q8 = 23;
-    public static final int PROP_TRANSLATE_X_Q4 = 24;
-    public static final int PROP_TRANSLATE_Y_Q4 = 25;
-    public static final int PROP_ROTATE_Q4 = 26;
-    public static final int PROP_ANIM_DURATION_MS = 27;
-    public static final int PROP_ANIM_CURVE = 28;
-    public static final int PROP_SHEET_DETENT = 29;
-    public static final int PROP_INPUT_TYPE = 30;
-    public static final int PROP_RETURN_KEY = 31;
-    public static final int PROP_FOCUSED = 32;
-    public static final int PROP_IMAGE_URI = 106;
-    public static final int PROP_IMAGE_PLACEHOLDER = 107;
-    public static final int PROP_NATIVE_KIND = 108;
-    public static final int PROP_NATIVE_CONFIG = 109;
-    public static final int ANIM_CURVE_LINEAR = 0;
-    public static final int ANIM_CURVE_EASE_IN_OUT = 1;
-    public static final int ANIM_CURVE_SPRING_SNAPPY = 2;
-    public static final int ANIM_CURVE_SPRING_BOUNCY = 3;
-    public static final int SHEET_DETENT_LARGE = 0;
-    public static final int SHEET_DETENT_MEDIUM = 1;
-    public static final int SHEET_DETENT_MEDIUM_AND_LARGE = 2;
-    public static final int INPUT_TEXT = 0;
-    public static final int INPUT_EMAIL = 1;
-    public static final int INPUT_NUMBER = 2;
-    public static final int INPUT_SEARCH = 3;
-    public static final int INPUT_PASSWORD = 4;
-    public static final int RETURN_DEFAULT = 0;
-    public static final int RETURN_DONE = 1;
-    public static final int RETURN_NEXT = 2;
-    public static final int RETURN_SEARCH = 3;
-    public static final int RETURN_SEND = 4;
-    public static final int LIFECYCLE_FOREGROUND = 0;
-    public static final int LIFECYCLE_BACKGROUND = 1;
-    public static final int LIFECYCLE_MEMORY_WARN = 2;
-    public static final int LIFECYCLE_THEME_LIGHT = 3;
-    public static final int LIFECYCLE_THEME_DARK = 4;
-    public static final int GEST_PHASE_BEGIN = 0;
-    public static final int GEST_PHASE_CHANGE = 1;
-    public static final int GEST_PHASE_END = 2;
-    public static final int GEST_PHASE_CANCEL = 3;
-    public static final int EV_SWIPE = 11;
-    public static final int EV_REFRESH = 12;
-    public static final int EV_INSETS = 13;
-    public static final int EV_DEEP_LINK = 14;
-    public static final int EV_KIND_MAX_WAVE3 = 14;
-    public static final int EV_PINCH = 15;
-    public static final int EV_PAN = 16;
-    public static final int EV_DOUBLE_TAP = 17;
-    public static final int EV_NATIVE_EVENT = 18;
-    public static final int EV_KIND_MAX_UI = 18;
-    public static final int EV_LIFECYCLE = 19;
-    public static final int EFF_NATIVE = 6;
-    public static final int CAP_NATIVE = 32;
+    public static final int AM_OK = 0, AM_STATUS_MEASURE_PENDING = 1, AM_STATUS_PATCH_PENDING = 2;
+    public static final int AM_ERR_INVALID = -1, AM_ERR_OVERFLOW = -2, AM_ERR_DIV_ZERO = -3, AM_ERR_SHIFT = -4,
+        AM_ERR_FUEL = -5, AM_ERR_STACK = -6, AM_ERR_OOM = -7, AM_ERR_FRAME_LIMIT = -8, AM_ERR_STATE_TOO_LARGE = -9,
+        AM_ERR_SCHEMA_MISMATCH = -10, AM_ERR_VIEWPORT_ROWS = -11, AM_ERR_NO_ROW_RENDERER = -12, AM_ERR_DUP_KEY = -13,
+        AM_ERR_MEASURE_LIMIT = -14, AM_ERR_MEASURE_ENV = -15, AM_ERR_PENDING = -16, AM_ERR_EFFECTS_PENDING = -17,
+        AM_ERR_EPOCH_EXHAUSTED = -18, AM_ERR_EFFECT_CAP = -19, AM_ERR_WRONG_THREAD = -20, AM_ERR_BUSY = -21,
+        AM_ERR_VERIFY = -22, AM_ERR_CAP_DENIED = -23, AM_ERR_UTF8 = -24, AM_ERR_POLICY_DENIED = -25,
+        AM_ERR_DISPATCH_FAILED = -26, AM_ERR_PAYLOAD_TOO_LARGE = -27, AM_ERR_AUTH = -28, AM_ERR_RELOAD_SEQ = -29,
+        AM_ERR_CANCELLED = -30, AM_ERR_UNAVAILABLE = -31;
+    public static final int AM_ABORT_VALIDATION = 1, AM_ABORT_HOST_RESET = 2;
+    public static final int PROFILE_LEGACY_V1 = 0, PROFILE_WAVE3_V1 = 1, PROFILE_UI_V1 = 2, PROFILE_MAX = 2;
+    public static final int AM_Q4_UNIT = 16, AM_Q4_COORD_MIN = -536870912, AM_Q4_COORD_MAX = 536870911,
+        AM_SHEET_TOP_MARGIN_Q4 = 864;
+    public static final int AM_NATIVE_KIND_MAX_BYTES = 64, AM_NATIVE_CONFIG_MAX_BYTES = 8192,
+        AM_NATIVE_CONFIG_AGG_WIDGET = 8192, AM_NATIVE_CONFIG_AGG_LARGE = 65536, AM_NATIVE_EVENT_STR_MAX = 4096,
+        AM_NATIVE_EFF_SVC_MAX = 64, AM_NATIVE_EFF_BODY_MAX = 8192;
+    public static final int AM_MAGIC_AMBP = 1346522433, AM_MAGIC_AMEV = 1447382337, AM_MAGIC_AMEF = 1178946881,
+        AM_MAGIC_AMMQ = 1364020545, AM_MAGIC_AMMR = 1380797761, AM_MAGIC_AMST = 1414745409, AM_MAGIC_AMBC = 1128418625;
+    public static final int AM_PROTO_VERSION = 1, AM_AMBP_HDR_SIZE = 20, AM_AMEV_HDR_SIZE = 20,
+        AM_AMEV_REC_HDR_SIZE = 44, AM_AMEF_HDR_SIZE = 16, AM_AMMQ_HDR_SIZE = 24, AM_AMMR_HDR_SIZE = 24,
+        AMBP_FLAG_FULL_RESET = 1, AM_EV_FLAG_REQUEST_RESET = 1, AM_EV_FLAG_QUARANTINE_ASYNC = 2;
+    public static final int VIEW_BOX = 0, VIEW_VSTACK = 1, VIEW_HSTACK = 2, VIEW_ZSTACK = 3, VIEW_TEXT = 4,
+        VIEW_BUTTON = 5, VIEW_TEXT_FIELD = 6, VIEW_IMAGE = 7, VIEW_SCROLL_VIEW = 8, VIEW_LAZY_LIST = 9,
+        VIEW_TOGGLE = 10, VIEW_SPACER = 11, VIEW_KIND_COUNT = 12, VIEW_NATIVE = 12, VIEW_KIND_COUNT_UI = 13;
+    public static final int PRES_NAV = 1, PRES_SHEET = 2, PRES_ALERT = 3;
+    public static final int OP_CREATE = 1, OP_SET_ROOT = 2, OP_PRESENT_STACK = 3, OP_REMOVE_CHILD = 4, OP_DESTROY = 5,
+        OP_MOVE_CHILD = 6, OP_INSERT_CHILD = 7, OP_SET_PROP_I32 = 8, OP_SET_PROP_STR = 9, OP_UNSET_PROP = 10,
+        OP_BIND_EVENT = 11, OP_SET_FRAME = 12, OP_LIST_WINDOW = 13, OP_SCROLL_TO = 14, OP_SCROLL_RESTORE = 15;
+    public static final int PROP_BG_RGBA = 1, PROP_FG_RGBA = 2, PROP_FONT_SIZE_Q4 = 3, PROP_FONT_WEIGHT = 4,
+        PROP_RADIUS_Q4 = 5, PROP_BORDER_W_Q4 = 6, PROP_BORDER_RGBA = 7, PROP_OPACITY_Q8 = 8, PROP_Z_INDEX = 9,
+        PROP_CHECKED = 10, PROP_ENABLED = 11, PROP_CLIP = 12, PROP_TEXT_REV = 13, PROP_MAX_LINES = 14,
+        PROP_TEXT_ALIGN = 15, PROP_FIELD_ID = 16, PROP_SCROLL_CONTENT_H = 17, PROP_IMAGE_FIT = 18,
+        PROP_IMAGE_ASPECT_Q4 = 19, PROP_REFRESHING = 20, PROP_NAV_TRANSITION = 21, PROP_A11Y_TRAITS = 22,
+        PROP_SCALE_Q8 = 23, PROP_TRANSLATE_X_Q4 = 24, PROP_TRANSLATE_Y_Q4 = 25, PROP_ROTATE_Q4 = 26,
+        PROP_ANIM_DURATION_MS = 27, PROP_ANIM_CURVE = 28, PROP_SHEET_DETENT = 29, PROP_INPUT_TYPE = 30,
+        PROP_RETURN_KEY = 31, PROP_FOCUSED = 32;
+    public static final int PROP_TEXT = 100, PROP_PLACEHOLDER = 101, PROP_ASSET_ID = 102, PROP_A11Y_LABEL = 103,
+        PROP_A11Y_ROLE = 104, PROP_TEST_ID = 105, PROP_IMAGE_URI = 106, PROP_IMAGE_PLACEHOLDER = 107,
+        PROP_NATIVE_KIND = 108, PROP_NATIVE_CONFIG = 109;
+    public static final int ANIM_CURVE_LINEAR = 0, ANIM_CURVE_EASE_IN_OUT = 1, ANIM_CURVE_SPRING_SNAPPY = 2,
+        ANIM_CURVE_SPRING_BOUNCY = 3, SHEET_DETENT_LARGE = 0, SHEET_DETENT_MEDIUM = 1,
+        SHEET_DETENT_MEDIUM_AND_LARGE = 2;
+    public static final int INPUT_TEXT = 0, INPUT_EMAIL = 1, INPUT_NUMBER = 2, INPUT_SEARCH = 3, INPUT_PASSWORD = 4,
+        RETURN_DEFAULT = 0, RETURN_DONE = 1, RETURN_NEXT = 2, RETURN_SEARCH = 3, RETURN_SEND = 4;
+    public static final int LIFECYCLE_FOREGROUND = 0, LIFECYCLE_BACKGROUND = 1, LIFECYCLE_MEMORY_WARN = 2,
+        LIFECYCLE_THEME_LIGHT = 3, LIFECYCLE_THEME_DARK = 4;
+    public static final int GEST_PHASE_BEGIN = 0, GEST_PHASE_CHANGE = 1, GEST_PHASE_END = 2, GEST_PHASE_CANCEL = 3;
+    public static final int EV_VIEWPORT = 1, EV_TAP = 2, EV_LONG_PRESS = 3, EV_TEXT_CHANGE = 4, EV_TOGGLE = 5,
+        EV_SCROLL = 6, EV_NAV_POP = 7, EV_TIMER = 8, EV_EFFECT_RESULT = 9, EV_KIND_MAX = 9, EV_SWIPE = 11,
+        EV_REFRESH = 12, EV_INSETS = 13, EV_DEEP_LINK = 14, EV_KIND_MAX_WAVE3 = 14, EV_PINCH = 15, EV_PAN = 16,
+        EV_DOUBLE_TAP = 17, EV_NATIVE_EVENT = 18, EV_KIND_MAX_UI = 18, EV_LIFECYCLE = 19;
+    public static final int EFF_TIMER = 1, EFF_LOG = 2, EFF_HAPTIC = 3, EFF_HTTP = 4, EFF_STORAGE = 5, EFF_NATIVE = 6;
+    public static final int CAP_NONE = 0, CAP_TIMER = 1, CAP_LOG = 2, CAP_HAPTIC = 4, CAP_NET = 8, CAP_STORAGE = 16,
+        CAP_NATIVE = 32;
 
     public static boolean isValidProfile(int profile) {
         return profile == PROFILE_LEGACY_V1 || profile == PROFILE_WAVE3_V1 || profile == PROFILE_UI_V1;
@@ -336,27 +99,21 @@ public final class AmProtocol {
         return false;
     }
 
-    public static boolean isProfileEventAdmitted(int profile, int evKind) {
-        boolean legacy = evKind >= EV_VIEWPORT && evKind <= EV_EFFECT_RESULT;
-        if (profile == PROFILE_LEGACY_V1) return legacy;
-        if (profile == PROFILE_WAVE3_V1)  return legacy || (evKind >= EV_SWIPE && evKind <= EV_DEEP_LINK);
-        if (profile == PROFILE_UI_V1)     return legacy || (evKind >= EV_SWIPE && evKind <= EV_LIFECYCLE);
-        return false;
+    /* Offline queries: three 20-bit masks per long, indexed by validated profile. */
+    private static boolean member(long masks, int profile, int ev) {
+        return ev > 0 && ev <= EV_LIFECYCLE && (masks & (1L << (20 * profile + ev))) != 0;
     }
-
+    public static boolean isProfileEventAdmitted(int profile, int evKind) {
+        return isValidProfile(profile) && member(1151793438960649214L, profile, evKind);
+    }
     public static boolean isProfileEventBindable(int profile, int viewKind, int evKind) {
-        if (!isProfileViewAdmitted(profile, viewKind)) return false;
-        boolean base = evKind >= EV_TAP && evKind <= EV_SCROLL;
-        boolean w3   = evKind == EV_SWIPE || evKind == EV_REFRESH;
-        boolean uig  = evKind == EV_PINCH || evKind == EV_PAN || evKind == EV_DOUBLE_TAP;
-        if (profile == PROFILE_LEGACY_V1) return base;
-        if (profile == PROFILE_WAVE3_V1)  return base || w3;
-        if (profile == PROFILE_UI_V1)     return base || w3 || uig || (evKind == EV_NATIVE_EVENT && viewKind == VIEW_NATIVE);
-        return false;
+        long masks = viewKind == VIEW_NATIVE ? 547323694167359488L : 259093324588122236L;
+        return isProfileViewAdmitted(profile, viewKind) && member(masks, profile, evKind);
     }
 
     public static boolean isProfileEffectAdmitted(int profile, int effKind) {
-        if (profile == PROFILE_LEGACY_V1 || profile == PROFILE_WAVE3_V1) return effKind >= EFF_TIMER && effKind <= EFF_STORAGE;
+        if (profile == PROFILE_LEGACY_V1 || profile == PROFILE_WAVE3_V1)
+            return effKind >= EFF_TIMER && effKind <= EFF_STORAGE;
         if (profile == PROFILE_UI_V1) return effKind >= EFF_TIMER && effKind <= EFF_NATIVE;
         return false;
     }
@@ -367,6 +124,25 @@ public final class AmProtocol {
         return 0;
     }
 /* END GENERATED BY lib/touch/gen_proto_ids.aln */
+
+    /* Host aliases, buffer sizes and geometry limits. Event 10 is never admitted on the wire. */
+    public static final int AM_ERR_STALE_EVENT = -102, EV_DISMISS_MODAL = EV_NAV_POP, EV_TEXT_SUBMIT = 10;
+    public static final int AM_MAX_CHILDREN = 65536, AM_MAX_TREE_DEPTH = 256, AM_MAX_PRESENT_DEPTH = 8;
+    public static final long AM_MAX_LAZY_TOTAL = 16777216L, AM_PHYS_SCROLL_MAX_PX = 4194304L;
+    public static final long AM_WINDOW_SPAN_MAX_PX = 2097152L, AM_ROLLOVER_LIMIT = 0xFFFFFF00L;
+    public static final int AM_LAZY_ITEM_H_MIN = 16, AM_LAZY_ITEM_H_MAX = 65536, AM_MAX_LAZY_ROWS = 256;
+    public static final int AM_SCALE_Q4_MIN = 16, AM_SCALE_Q4_MAX = 128;
+    public static final int AM_PATCH_BUF_BYTES = 4 * 1024 * 1024, AM_EFFECT_BUF_BYTES = 256 * 1024;
+    public static final int AM_EVENT_BUF_MAX_BYTES = 1024 * 1024, AM_STR_MAX_BYTES = 65535;
+    public static final int AM_MAX_PATCH_OPS = 65536, AM_MAX_EVENTS_PER_BATCH = 1024;
+    public static final int AM_MAX_EFFECTS_LIVE = 256, AM_MAX_MEASURE_BATCH = 512;
+    public static final int IMAGE_FIT_CONTAIN = 0, IMAGE_FIT_COVER = 1, IMAGE_FIT_STRETCH = 2;
+    public static final int NAV_TRANSITION_NONE = 0, NAV_TRANSITION_FADE = 1, NAV_TRANSITION_SLIDE = 2;
+    public static final int A11Y_TRAIT_HEADING = 1, A11Y_TRAIT_SELECTED = 2, A11Y_TRAIT_HIDDEN = 4;
+    public static final int SWIPE_DIR_LEFT = 1, SWIPE_DIR_RIGHT = 2, SWIPE_DIR_UP = 3, SWIPE_DIR_DOWN = 4;
+
+    /** AMBP shadow-dependent actions, called only after native wire decode has bound the library. */
+    static native int plan(int op, int kind, long a, long b, long c, long d, long e);
 
     /* Classification, Validation, LazyList Geometry & Little-Endian Codecs */
 

@@ -1,10 +1,13 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/leaf_s/test_jni_leaf_s.aln -- 4-target ELF64 binary audit, AArch64 x18/x28 disassembly
+;;; tests/touch/leaf_s/test_jni_leaf_s.aln -- 8-target binary audit at -O2 and -Os, AArch64 x18/x28 disassembly
 ;;; check, C99/C11 --emit-header parity, 4-mode shared-library 0 JUMP_SLOT + hidden-visibility
-;;; check, and exhaustive ASan/UBSan + Valgrind unit suite for `lib/touch/am_jni_leaf_s.aln` (Wave 3E).
+;;; check, object-audit mutation negatives, and exhaustive ASan/UBSan + Valgrind unit suite for
+;;; `lib/touch/am_jni_leaf_s.aln` (Wave 3E). Each missing optional tool skips only its own leg.
 
 (import sh :as sh)
 (import str :as s)
+(import leaf_obj_audit :as oa)
+(import san_probe :as sp)
 
 ;; Walk upward from `dir` looking for `lib/touch/am_jni_leaf_s.aln`.
 (def- find-root-up ((dir (? str))) -> str (!fs-ro)
@@ -46,7 +49,7 @@
   (list "am_jni_s_slots" "am_jni_s_key_eq" "am_jni_s_registry" "am_jni_s_tape_turn"
         "am_jni_s_check_len" "am_jni_s_check_args" "am_jni_s_pack_staged_meta"
         "am_jni_s_pack_receipts" "am_jni_s_anim_op" "am_jni_s_pack_v2"
-        "am_jni_s_sticky_op"))
+        "am_jni_s_sticky_op" "am_jni_s_protocol"))
 
 ;; Map `nm` to its index in `names`, or -1 if unexpected.
 (def- jni-leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
@@ -196,14 +199,6 @@
     (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
           ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
           (t ""))))
-
-;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
-(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
-  (let* ((src (sh/path-join wd "san_probe.c"))
-         (bin (sh/path-join wd "san_probe"))
-         (_ (write-file src "int main(void) { return 0; }\n"))
-         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
-    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
 
 ;; Prefix each relative path in `ps` with `root`.
 (def- join-paths ((root str) (ps (list str))) -> (list str)
@@ -548,6 +543,10 @@
     "  printf(\"[OK] test_jni_leaf_s (unit + boundary + overflow + generation + thread-owner + header parity)\\n\");\n"
     "  return 0;\n}\n"))
 
+;; Print `[SKIP] test_jni_leaf_s (leg): why` and count one skipped leg.
+(def- skip-leg ((leg str) (why str)) -> i64 !io
+  (progn (print (cat "[SKIP] test_jni_leaf_s (" leg "): " why)) 1))
+
 ;; Run C99/C11 header checks, 4-mode shared .so 0 JUMP_SLOT check, and O2 + ASan/UBSan + Valgrind unit runs.
 (def- run-host-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((htgt (host-target)))
@@ -569,18 +568,19 @@
                (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
                (r-san (if (fx= (at e-o2 0) 0)
-                        (if (probe-san cc wd san-fl)
-                          (let* ((b-s (sh/path-join wd "am_jni_leaf_unit_asan"))
-                                 (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                                                (cat "-I" inc-core) (cat "-I" inc-and))
-                                                          (append san-fl (list src obj "-o" b-s))) "")))
-                            (if (fx= (at cs 0) 0)
-                              (let ((es (sh/exec-cmd (list b-s) "")))
-                                (if (fx= (at es 0) 0)
-                                  (progn (print "[OK] test_jni_leaf_s (ASan + UBSan)") 0)
-                                  (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2))) -1)))
-                              (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) -1)))
-                          (progn (print "[SKIP] test_jni_leaf_s (ASan+UBSan): sanitizer runtime unavailable") 1))
+                        (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
+                          (if (eq (car san) 'ok)
+                            (let* ((b-s (sh/path-join wd "am_jni_leaf_unit_asan"))
+                                   (cs (sh/exec-cmd (append (list (cdr san) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                                                  "-Wpedantic" (cat "-I" inc-core) (cat "-I" inc-and))
+                                                            (append san-fl (list src obj "-o" b-s))) "")))
+                              (if (fx= (at cs 0) 0)
+                                (let ((es (sh/exec-cmd (list b-s) "")))
+                                  (if (fx= (at es 0) 0)
+                                    (progn (print "[OK] test_jni_leaf_s (ASan + UBSan)") 0)
+                                    (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2))) -1)))
+                                (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) -1)))
+                            (skip-leg "ASan+UBSan" (cdr san))))
                         -1))
                (r-vg (if (fx>= r-san 0)
                        (if-some (vg (find-tool "valgrind"))
@@ -598,7 +598,309 @@
             (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-san r-vg))))))
         (progn (print "[SKIP] test_jni_leaf_s (host C11 checks): no C compiler found") 1)))))
 
-;; Entry point: verify 4 ELF64 targets, AArch64 disasm hygiene, C99/C11 header parity, 0 JUMP_SLOT, ASan/UBSan, Valgrind.
+;; Production mutation, replacement, seven scalar inputs and expected plan. Each row is also a positive baseline.
+(def- plan-cases () -> (list (vec str))
+  (list
+    (vec "(= op 8)" "(= op 7)" "8,6,4,7,0,-1,0" "2")
+    (vec "(= b 0) (and (!= c 0)" "(= b -1) (and (!= c 0)" "8,6,4,0,0,0,0" "0")
+    (vec "(!= c 0) (!= c b)" "(!= c -1) (!= c b)" "8,6,4,7,0,4,0" "2")
+    (vec "(!= c b)" "(= c b)" "8,6,4,7,6,0,0" "0")
+    (vec "(> d 0) (!= d a)" "(>= d 0) (!= d a)" "8,6,4,7,0,0,0" "2")
+    (vec "(!= d a)" "(= d a)" "13,9,4,7,7,8,0" "0")
+    (vec "(= c b) 1 2" "(= c b) 2 1" "8,6,4,7,7,4,0" "1")
+    (vec "(= op 13) (return" "(= op 10) (return" "13,8,4,7,0,-1,0" "0")
+    (vec "(= kind 9) 1 0" "(= kind 8) 1 0" "13,9,4,7,0,4,0" "1")
+    (vec "(= op 11)" "(= op 10)" "11,0,0,2,0,0,0" "1")
+    (vec "(u> a 2)" "(> a 2)" "11,0,-1,2,0,0,0" "0")
+    (vec "(u> kind" "(> kind" "11,-1,1,2,0,0,0" "0")
+    (vec "(= a 2) 12 11" "(= a 2) 12 12" "11,12,1,2,0,0,0" "0")
+    (vec "(= a 2) 12 11" "(= a 2) 11 11" "11,12,2,18,0,0,0" "1")
+    (vec "(if (= a 1)\n        (progn" "(if (= a 2)\n        (progn" "11,4,1,12,0,0,0" "0")
+    (vec "(= b 12) (return" "(= b 13) (return" "11,8,1,12,0,0,0" "2")
+    (vec "(= b 12) (return (if (or (= kind 8) (= kind 9)" "(= b 12) (return (if (or (= kind 8) (= kind 7)"
+         "11,9,1,12,0,0,0" "2")
+    (vec "(= kind 11)" "(= kind 10)" "11,11,1,3,0,0,0" "0")
+    (vec "(= b 3) (= b 11)" "(= b 3) (= b 10)" "11,11,1,11,0,0,0" "0")
+    (vec "(>= b 2) (<= b 6)" "(>= b 1) (<= b 6)" "11,0,0,1,0,0,0" "0")
+    (vec "(>= b 2) (<= b 6)" "(>= b 2) (<= b 7)" "11,0,0,7,0,0,0" "0")
+    (vec "(> a 0) (or (= b 11)" "(>= a 0) (or (= b 11)" "11,8,0,11,0,0,0" "0")
+    (vec "(= b 11) (= b 12)" "(= b 10) (= b 12)" "11,1,1,10,0,0,0" "0")
+    (vec "(= a 2) (>= b 15)" "(= a 1) (>= b 15)" "11,1,1,15,0,0,0" "0")
+    (vec "(>= b 15)" "(>= b 14)" "11,1,2,14,0,0,0" "0")
+    (vec "(= kind 12) 18 17" "(= kind 12) 18 18" "11,1,2,18,0,0,0" "0")
+    (vec "(= kind 12) 18 17" "(= kind 12) 19 17" "11,12,2,19,0,0,0" "0")
+    (vec "(= a 0) (return 2)" "(= a 0) (return 1)" "12,9,0,0,0,0,0" "2")
+    (vec "(= b d)" "(!= b d)" "12,9,1,-1,7,-1,7" "1")
+    (vec "(= c e)" "(= c c)" "12,9,1,0,3,0,4" "2")
+    (vec "(= kind 9) (!= (shr c 32)" "(= kind 8) (!= (shr c 32)" "12,9,1,0,0,0,4294967296L" "3")
+    (vec "(shr e 32)" "(shr e 31)" "12,9,1,0,0,0,2147483648L" "2")
+    (vec "(= op 14)" "(= op 15)" "14,9,0,0,0,0,0" "2")
+    (vec "(= op 14) (return (if (or (= kind 8) (= kind 9)" "(= op 14) (return (if (or (= kind 8) (= kind 7)"
+         "14,7,0,0,0,0,0" "0")
+    (vec "(= op 15)" "(= op 16)" "15,8,0,0,0,0,0" "1")
+    (vec "(= op 15) (= kind 8)" "(= op 15) (= kind 9)" "15,9,0,0,0,0,0" "0")))
+
+;; Use the very same vectors for Java, hosted C and the freestanding AArch64 driver.
+(def- plan-checks ((xs (list (vec str))) (i i64) (java bool)) -> str
+  (if (null xs) ""
+    (let ((m (car xs)))
+      (cat "  if (" (if java "AmProtocol.plan(" "am_jni_s_protocol(") (at m 2) ") != " (at m 3) ") "
+           (if java (cat "throw new AssertionError(" (str i) ");") (cat "return " (str i) ";")) "\n"
+           (plan-checks (cdr xs) (+ i 1) java)))))
+
+;; Signals, stale binaries and compiler errors never count as successful kills.
+(def- exact ((cmd (list str)) (want i64)) -> i64 (!io !exec)
+  (let ((r (sys-exec cmd "")))
+    (if (or (not (= (car r) want)) (and (> want 0) (not (equal (cat (cadr r) (nth 2 r)) ""))))
+      (error (cat (string-join cmd " ") " expected " (str want) ", got " (str (car r)) "\n" (cadr r) (nth 2 r))))
+    0))
+
+;; Isolate every source, object and executable. Mutate only the production plan, never a sibling guard.
+(def- kill-plans ((xs (list (vec str))) (i i64) (src str) (wd str) (cc str) (alien str)) -> i64 (!io !fs !exec)
+  (if (null xs) (- i 1)
+    (let* ((m (car xs)) (anchor (at m 0)) (path (cat wd "/mutant-" (str i)))
+           (a (string-find src "(def am_jni_s_protocol " 0)) (b (string-find src "(def am_jni_s_anim_op " a))
+           (body (sub src a b)) (obj (cat path ".o")) (file (cat path ".aln")))
+      (if (not (= (len (s/split-str body anchor)) 2)) (error (cat "nonunique plan anchor: " anchor)))
+      (write-file file (cat (sub src 0 a) (s/replace-all body anchor (at m 1)) (sub src b (len src))))
+      (exact (list alien "--alien-s" "--hidden" "--target" (host-target) "--verify-ir" "-O2" "--file" file
+                   "--out-obj" obj) 0)
+      (exact (list cc (cat wd "/case-" (str i) ".c") obj "-o" path) 0)
+      (exact (list path) i)
+      (kill-plans (cdr xs) (+ i 1) src wd cc alien))))
+
+;; A separate per-mutant main tests just its designated witness, even when an earlier case would also fail.
+(def- witnesses ((xs (list (vec str))) (wd str) (i i64) (target str)) -> i64 !fs
+  (if (null xs) 0
+    (progn
+      (write-file (cat wd "/case-" (str i) ".c")
+                  (cat "#include \"am_jni_leaf_s_" target ".h\"\nint main(void) {\n"
+                       (plan-checks (list (car xs)) i nil) "  return 0;\n}\n"))
+      (witnesses (cdr xs) wd (+ i 1) target))))
+
+;; Offset of the first SHT_SYMTAB section header of ELF64 `bs` from index `i`, or -1.
+(def- elf-symtab-hdr ((bs str) (i i64)) -> i64
+  (if (>= i (rd-u16 bs 60)) -1
+    (let ((h (+ (rd-u64 bs 40) (* i (rd-u16 bs 58)))))
+      (if (= (rd-u32 bs (+ h 4)) 2) h (elf-symtab-hdr bs (+ i 1))))))
+
+;; Offset of the LC_SYMTAB command of Mach-O64 `bs`, scanning `k` load commands from `p`, or -1.
+(def- macho-symtab-cmd ((bs str) (p i64) (k i64)) -> i64
+  (cond ((<= k 0) -1)
+        ((= (rd-u32 bs p) 2) p)
+        (t (macho-symtab-cmd bs (+ p (rd-u32 bs (+ p 4))) (- k 1)))))
+
+;; Offset of the first `st`-byte entry in [p, end) whose byte `k` equals `want`, or -1.
+(def- find-entry ((bs str) (p i64) (end i64) (st i64) (k i64) (want i64)) -> i64
+  (cond ((> (+ p st) end) -1)
+        ((= (byte bs (+ p k)) want) p)
+        (t (find-entry bs (+ p st) end st k want))))
+
+;; `bs` with the byte at `off` replaced by `v`; raises when the mutation locator missed.
+(def- patch-byte ((bs str) (off i64) (v i64)) -> str
+  (if (< off 0) (error "JNI audit mutant: locator missed")
+    (cat (sub bs 0 off) (bytes-byte v) (sub bs (+ off 1) (len bs)))))
+
+;; Require the object audit verdict `got` to equal `want`.
+(def- verdict ((label str) (got i64) (want i64)) -> i64 !io
+  (if (= got want) 0 (error (cat "JNI audit mutant " label ": verdict " (str got) ", want " (str want)))))
+
+;; ELF64 mutants: a leaf typed STT_OBJECT and a weak non-leaf function must both be rejected.
+(def- elf-mutants ((lf (tuple str (list str))) (bs str)) -> i64 !io
+  (let* ((h (elf-symtab-hdr bs 0))
+         (so (rd-u64 bs (+ h 24)))
+         (end (+ so (rd-u64 bs (+ h 32))))
+         (leaf (find-entry bs so end 24 4 18))
+         (helper (find-entry bs so end 24 4 2)))
+    (verdict "ELF baseline" (oa/audit-elf lf bs 183) 0)
+    (verdict "ELF STT_OBJECT leaf" (oa/audit-elf lf (patch-byte bs (+ leaf 4) 17) 183) -1)
+    (verdict "ELF weak helper" (oa/audit-elf lf (patch-byte bs (+ helper 4) 34) 183) -1)))
+
+;; Mach-O mutants: N_WEAK_REF / N_WEAK_DEF on a leaf are rejected (the baseline proves both bits clear),
+;; N_ALT_ENTRY set or clear stays accepted.
+(def- macho-mutants ((lf (tuple str (list str))) (bs str)) -> i64 !io
+  (let* ((c (macho-symtab-cmd bs 32 (rd-u32 bs 16)))
+         (so (rd-u32 bs (+ c 8)))
+         (e (find-entry bs so (+ so (* 16 (rd-u32 bs (+ c 12)))) 16 4 31))
+         (lo (byte bs (+ e 6))))
+    (verdict "Mach-O baseline" (oa/audit-macho lf bs) 0)
+    (verdict "Mach-O N_WEAK_REF" (oa/audit-macho lf (patch-byte bs (+ e 6) (fxor lo 64))) -1)
+    (verdict "Mach-O N_WEAK_DEF" (oa/audit-macho lf (patch-byte bs (+ e 6) (fxor lo 128))) -1)
+    (verdict "Mach-O N_ALT_ENTRY clear" (oa/audit-macho lf (patch-byte bs (+ e 7) 0)) 0)
+    (verdict "Mach-O N_ALT_ENTRY set" (oa/audit-macho lf (patch-byte bs (+ e 7) 2)) 0)))
+
+;; Wasm mutants: a memory64 imported or defined memory is rejected, a defined wasm32 memory stays accepted.
+(def- wasm-mutants ((lf (tuple str (list str))) (bs str)) -> i64 !io
+  (let* ((i (string-find bs "__linear_memory" 0))
+         (fl (if (and (>= i 0) (= (byte bs (+ i 15)) 2)) (+ i 16) -1))
+         (sec (lambda ((flags i64)) -> str
+                (cat bs (bytes-byte 5) (bytes-byte 3) (bytes-byte 1) (bytes-byte flags) (bytes-byte 1)))))
+    (verdict "Wasm baseline" (oa/audit-wasm lf bs) 0)
+    (verdict "Wasm64 imported memory" (oa/audit-wasm lf (patch-byte bs fl 4)) -1)
+    (verdict "Wasm32 defined memory" (oa/audit-wasm lf (sec 0)) 0)
+    (verdict "Wasm64 defined memory" (oa/audit-wasm lf (sec 4)) -1)))
+
+;; Binary mutation negatives over the freshly built JNI leaf objects in `dir`.
+(def- audit-mutants ((dir str)) -> i64 (!io !fs-ro)
+  (let ((lf (vec "am_jni_s_" (expected-jni-leaf-names)))
+        (stem (cat dir "/am_jni_leaf_s_")))
+    (elf-mutants lf (read-file (cat stem "aarch64-linux.o")))
+    (macho-mutants lf (read-file (cat stem "aarch64-apple-ios.o")))
+    (wasm-mutants lf (read-file (cat stem "wasm32-none.o")))
+    (print "[PASS] JNI object audit mutants: ELF STT_OBJECT/weak, Mach-O weak ref/def, Wasm64 memory rejected")
+    0))
+
+;; Every private prototype in header text `h` must carry AM_JNI_LEAF_HIDDEN.
+(def- hidden-decls ((h str) (names (list str))) -> bool
+  (or (null names)
+      (and (>= (string-find h (cat "\nAM_JNI_LEAF_HIDDEN int64_t " (car names) "(") 0) 0)
+           (hidden-decls h (cdr names)))))
+
+;; Check the complete private header against each generated header, not one generated file against another.
+;; Returns the AArch64 register audit's skip count (llvm-objdump missing).
+(def- plan-audit ((root str) (dir str) (opt str)) -> i64 (!io !fs !exec !fs-ro)
+  (let* ((src (cat root "/lib/touch/am_jni_leaf_s.aln")) (stem "am_jni_leaf_s") (names (expected-jni-leaf-names))
+         (job (vec src stem (vec "am_jni_s_" names) (list opt))) (specs (oa/target-specs))
+         (h (read-file (cat root "/ext/touch/android/am_jni_leaf_s.h"))) (priv (cat dir "/private.h")))
+    (if (not (hidden-decls h names)) (error "JNI header: a leaf prototype lacks AM_JNI_LEAF_HIDDEN"))
+    (sh/mkdir-p dir)
+    (write-file priv (cat "#pragma GCC visibility push(hidden)\n" (s/replace-all h "AM_JNI_LEAF_HIDDEN " "")
+                          "\n#pragma GCC visibility pop\n"))
+    (let ((want (oa/c-protos "am_jni_s_" priv)))
+      (if (or (not (= (len specs) 8)) (not (= (len want) 12)) (not (= (len names) 12))
+              (not (= (oa/run-targets (cat root "/build/alien") job dir specs 0) 0))
+              (oa/header-drift job dir specs want))
+        (error (cat "JNI object/header audit failed: " opt))))
+    (let ((regs (oa/check-a64-regs dir stem)))
+      (if (< regs 0) (error (cat "JNI register audit failed: " opt)))
+      (print (cat "[PASS] JNI " opt ": 8/8, 12 exact hidden prototypes, 0 UND"))
+      regs)))
+
+;; Freestanding AArch64 leg under QEMU. No sysroot needed: Linux exit(93) conveys the exact failed assertion.
+;; Tools are absolute paths, "" when missing.
+(def- plan-arm ((dir str) (opt str) (clang str) (qemu str) (lld str)) -> i64 (!io !exec)
+  (if (or (equal clang "") (equal qemu "") (equal lld ""))
+    (skip-leg (cat "AArch64 QEMU " opt) "needs clang, ld.lld and qemu-aarch64")
+    (let ((arm (cat dir "/arm")))
+      (exact (list clang opt "--target=aarch64-linux-gnu" "-DARM_TEST" "-ffreestanding" "-nostdlib" "-static"
+                   (cat "--ld-path=" lld) "-Wl,-e,_start" (cat dir "/driver.c")
+                   (cat dir "/am_jni_leaf_s_aarch64-linux.o") "-o" arm) 0)
+      (exact (list qemu arm) 0)
+      (print (cat "[PASS] JNI protocol " opt ": AArch64 QEMU"))
+      0)))
+
+;; Native protocol vectors, then the optional Valgrind, ASan/UBSan (own binary) and AArch64 QEMU legs; returns the
+;; skipped leg count. `san` is san_probe's `(ok . cc)` or `(skip . reason)`.
+(def- plan-run ((dir str) (opt str) (cc str) (vg str) (san (pair sym str)) (clang str) (qemu str) (lld str))
+    -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/driver.c")) (exe (cat dir "/driver")) (san-exe (cat dir "/driver-san"))
+         (obj (cat dir "/am_jni_leaf_s_" (host-target) ".o"))
+         (args (list "-std=c11" "-Wall" "-Wextra" "-Werror" opt src obj)))
+    (write-file src (cat "#include \"am_jni_leaf_s_" (host-target) ".h\"\n"
+                         "static int check(void) {\n" (plan-checks (plan-cases) 1 nil) "  return 0;\n}\n"
+                         "#ifdef ARM_TEST\nvoid _start(void) {\n  register long x0 __asm__(\"x0\") = check();\n"
+                         "  register long x8 __asm__(\"x8\") = 93;\n"
+                         "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8) : \"memory\");\n"
+                         "  __builtin_unreachable();\n}\n#else\nint main(void) { return check(); }\n#endif\n"))
+    (exact (cons cc (append args (list "-o" exe))) 0)
+    (exact (list exe) 0)
+    (print (cat "[PASS] JNI protocol " opt ": native"))
+    (let* ((s-vg (if (equal vg "")
+                   (skip-leg (cat "Valgrind " opt) "valgrind not found")
+                   (progn (exact (list vg "-q" "--error-exitcode=99" "--leak-check=full" exe) 0)
+                          (print (cat "[PASS] JNI protocol " opt ": Valgrind"))
+                          0)))
+           (s-san (if (eq (car san) 'ok)
+                    (progn (exact (cons (cdr san) (append args (list "-fsanitize=address,undefined"
+                                                                     "-fno-sanitize-recover=all" "-o" san-exe)))
+                                  0)
+                           (exact (list san-exe) 0)
+                           (print (cat "[PASS] JNI protocol " opt ": ASan/UBSan"))
+                           0)
+                    (skip-leg (cat "ASan+UBSan " opt) (cdr san)))))
+      (+ s-vg (+ s-san (plan-arm dir opt clang qemu lld))))))
+
+;; Check offline APIs independently before binding JNI, then exhaustively cross the event/profile/view grid.
+(def- java-probe () -> str
+  (cat "package com.alien.touch;\nimport static com.alien.touch.AmProtocol.*;\n"
+       "final class ProtocolProbe {\n static void check(boolean ok) { if (!ok) throw new AssertionError(); }\n"
+       " public static void main(String[] args) {\n"
+       "  int[] ends = {-1, 0, 1, 2, 3, Integer.MIN_VALUE, Integer.MAX_VALUE};\n"
+       "  for (int p : ends) {\n"
+       "   boolean valid = p >= 0 && p <= 2;\n"
+       "   check(isValidProfile(p) == valid && profileCapMask(p) == (!valid ? 0 : p == 2 ? 63 : 31));\n"
+       "   for (int i = -2; i < 120; ++i) {\n"
+       "    check(isProfileI32Prop(p,i) == (valid && i >= 1 && i <= (p == 0 ? 17 : p == 1 ? 22 : 32)));\n"
+       "    check(isProfileStrProp(p,i) == (valid && i >= 100 && i <= 105 + p*2));\n"
+       "    check(isProfileEventAdmitted(p,i) == (valid && ((i >= 1 && i <= 9) ||\n"
+       "        (p > 0 && i >= 11 && i <= (p == 1 ? 14 : 19)))));\n"
+       "   }\n  }\n  check(!AlienJniBridge.isLoaded());\n  AlienJniBridge.loadLibrary();\n"
+       "  for (int p : ends) for (int k = -1; k <= 14; ++k) for (int e = -1; e <= 65; ++e) {\n"
+       "   boolean base = p >= 0 && p <= 2 && k >= 0 && k < (p == 2 ? 13 : 12) &&\n"
+       "       ((e >= 2 && e <= 6) || (p > 0 && (e == 11 || e == 12)) ||\n"
+       "        (p == 2 && ((e >= 15 && e <= 17) || (e == 18 && k == 12))));\n"
+       "   check(isProfileEventBindable(p,k,e) == base);\n"
+       "   boolean strict = base && (p != 1 || (e == 12 ? k == 8 || k == 9 : k != 11 || e != 3 && e != 11));\n"
+       "   if (p == 1) check(isWave3EventBindable(k,e) == strict);\n"
+       "   check(AmProtocol.plan(11,k,p,e,0,0,0) == (!strict ? 0 : p == 1 && e == 12 ? 2 : 1));\n  }\n"
+       (plan-checks (plan-cases) 1 t)
+       "  check(AmProtocol.plan(8,6,0xffffffffL,0x80000000L,0,0xffffffffL,0) == 2);\n"
+       "  check(AmProtocol.plan(12,9,1,0,Long.MIN_VALUE,0,0) == 3);\n"
+       "  System.out.println(\"JNI_PLAN_OK\");\n }\n}\n"))
+
+;; Exercise the actual Java declaration and C entry point, including JNI name and argument order; skips without a
+;; java / javac pair whose JDK ships include/jni.h.
+(def- live-plan ((root str) (dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((path (cat root "/ext/touch/android")) (j (cat path "/src/main/java/com/alien/touch/"))
+         (java (or (find-tool "java") "")) (javac (or (find-tool "javac") ""))
+         (home (if (equal javac "") ""
+                 (sh/dirname (sh/dirname (s/trim (at (sh/exec-cmd (list "readlink" "-f" javac) "") 1))))))
+         (probe (cat dir "/ProtocolProbe.java")))
+    (if (or (equal java "") (equal javac "") (not (sh/file-p (cat home "/include/jni.h"))))
+      (skip-leg "live JNI protocol" "needs java, javac and jni.h")
+      (progn
+        (write-file probe (java-probe))
+        (exact (list javac "-Xlint:all" "-Werror" "-h" dir "-d" dir (cat j "AlienJniBridge.java")
+                     (cat j "AmProtocol.java") probe) 0)
+        (exact (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-shared" "-fPIC" "-DAM_JNI_PROTOCOL_ONLY"
+                     (cat "-I" home "/include") (cat "-I" home "/include/linux") (cat "-I" root "/ext/touch/core")
+                     "-include" (cat dir "/com_alien_touch_AmProtocol.h") (cat path "/am_jni_bridge.c")
+                     (cat dir "/am_jni_leaf_s_" (host-target) ".o") "-o" (cat dir "/libalien_touch_jni.so")) 0)
+        (let ((r (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" dir
+                                    "com.alien.touch.ProtocolProbe") "")))
+          (if (or (not (= (at r 0) 0)) (not (equal (at r 1) "JNI_PLAN_OK\n")) (s/contains (at r 2) "WARNING"))
+            (error (cat "protocol JVM probe failed: " (at r 1) (at r 2)))))
+        (print "[PASS] AmProtocol offline + live JNI profile, binding, frame, identity and scroll parity")
+        0))))
+
+;; Every production plan mutant must be killed by its own witness.
+(def- plan-mutants ((root str) (dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cases (plan-cases)))
+    (witnesses cases dir 1 (host-target))
+    (let* ((src (read-file (cat root "/lib/touch/am_jni_leaf_s.aln")))
+           (n (kill-plans cases 1 src dir cc (cat root "/build/alien"))))
+      (if (or (< n 30) (not (= n (len cases)))) (error "missing JNI mutants"))
+      (print (cat "[PASS] JNI unique-path exact-exit production mutants: " (str n) "/" (str n)))
+      0)))
+
+;; Object, header and register audits always run; runtime legs gate their optional tools independently and only the
+;; compiler and host target are required by the native and mutant legs. Returns the skipped leg count.
+(def- protocol-suite ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((o2 (cat wd "/o2")) (os (cat wd "/os"))
+         (clang (or (find-tool "clang") ""))
+         (cc (if (equal clang "") (or (find-tool "gcc") "") clang))
+         (s-audit (+ (plan-audit root o2 "-O2") (plan-audit root os "-Os"))))
+    (audit-mutants o2)
+    (if (or (equal cc "") (equal (host-target) ""))
+      (+ s-audit (skip-leg "protocol runtime" "needs a supported Linux host and clang or gcc"))
+      (let* ((vg (or (find-tool "valgrind") "")) (qemu (or (sh/find-qemu-aarch64) ""))
+             (lld (or (find-tool "ld.lld") "")) (san (sp/probe-sanitizer-cc 'asan-ubsan nil))
+             (s-o2 (plan-run o2 "-O2" cc vg san clang qemu lld))
+             (s-os (plan-run os "-Os" cc vg san clang qemu lld)))
+        (plan-mutants root o2 cc)
+        (+ s-audit (+ s-o2 (+ s-os (live-plan root o2 cc))))))))
+
+;; Run the protocol gates and retain the separate nm, C99, shared-library and bridge checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-root-up (sh/cwd)))
          (alien (sh/path-join root "build/alien"))
@@ -613,13 +915,14 @@
       (lambda ((tmp str)) -> i64
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                (hdr (sh/path-join wd "am_jni_leaf_s_emit.h"))
-               (s1 (run-target-specs alien src wd hdr nm specs t 0))
+               (plan (protocol-suite root wd))
+               (s1 (run-target-specs alien src wd hdr nm specs t plan))
                (s2 (if (fx>= s1 0) (audit-a64-disasm wd) -1))
                (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1)))
           (cond
             ((or (fx< s1 0) (fx< s2 0) (fx< s3 0)) 1)
             ((fx= (fx+ s1 (fx+ s2 s3)) 0)
-             (progn (print "[PASS] test_jni_leaf_s (4 ELF64 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind)")
+             (progn (print "[PASS] test_jni_leaf_s (16 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind)")
                     (print "TOUCH_JNI_LEAF_S_OK") 0))
-            (t (progn (print "[PASS-WITH-SKIPS] test_jni_leaf_s (4 ELF64 targets verified; see [SKIP] lines above)")
+            (t (progn (print "PASSED-WITH-SKIPS test_jni_leaf_s (all executed checks passed; see [SKIP] lines above)")
                       (print "TOUCH_JNI_LEAF_S_OK") 0))))))))
