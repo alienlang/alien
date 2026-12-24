@@ -141,7 +141,7 @@
          (timed "gemv" 5 64 64 0 caps)
          (load-bench)))
 
-  ;; Construct the host timing calls (untimed warmup first), keeping memory snapshots outside intervals.
+  ;; Construct the host timing calls (unreported warmup first), keeping memory snapshots outside intervals.
   (def- timings ((c bool) (caps (vec i64))) -> (vec any)
     (vec (vec "batch" (warmup c caps))
          (timed "noop" 100000 64 64 0 caps)
@@ -364,6 +364,8 @@
       (reject-timing argv 123 1 1 caps unk)
       (reject-timing argv nil 1 1 caps unk)
       (reject-timing argv t 1 1 caps unk)
+      (reject-timing argv (vec "noop") 1 1 caps unk)
+      (reject-timing argv (vec "gemv") 1 1 caps unk)
       (let ((e (reject-timing argv "toString" 1 1 caps unk)))
         (chk (and (not (stderr-has-error? e "timing shape exceeds Wasm allocation"))
                   (not (stderr-has-error? e "row timing needs at least one row")))
@@ -373,7 +375,9 @@
       (reject-timing argv "unknown" 1 1 caps unk)
       (reject-calls argv (vec (vec 123)) caps bad-call "ops non-string int")
       (reject-calls argv (vec (vec nil)) caps bad-call "ops non-string null")
-      (reject-calls argv (vec 123) caps bad-call "ops non-array call")
+      (reject-calls argv (vec (vec (vec "memory"))) caps bad-call "ops coerced array key")
+      (reject-calls argv (vec 123) caps bad-call "ops non-array call int")
+      (reject-calls argv (vec nil) caps bad-call "ops non-array call null")
       (reject-calls argv (vec (vec "toString")) caps bad-call "ops proto toString")
       (reject-calls argv (vec (vec "constructor")) caps bad-call "ops proto constructor")
       (reject-calls argv (vec (vec "unknown_call")) caps bad-call "ops unknown")
