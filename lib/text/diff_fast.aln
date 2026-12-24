@@ -27,20 +27,29 @@
   ;; Single-pass zero-substring line-offset scanner
   ;; ---------------------------------------------------------------------------
 
-  ;; @opt-hot Tight inner line-end scanner while idx < lim and idx <= ml, growing offs on overflow.
-  (def- scan-offs-fast ((s str) (p i64) (n i64) (idx i64) (lim i64) (ml i64) (offs !i32-vec)) -> i32-vec
-    (cond
-      ((fx> idx ml) (i32-vec-set offs lim idx))
-      ((fx>= idx lim)
-       (let ((nlim (imin (fx+ (fxshl lim 1) 1) (fx+ ml 2))))
-         (scan-offs-fast s p n idx nlim ml (grow-i32 offs idx (fx+ nlim 1)))))
-      (t
-       (let* ((k (bytes-find-byte s p 10))
-              (end (if (fx< k 0) n (fx+ k 1)))
-              ((v1 !i32-vec) (i32-vec-set offs idx end)))
-         (if (or (fx< k 0) (fx>= end n))
-           (i32-vec-set v1 lim idx)
-           (scan-offs-fast s end n (fx+ idx 1) lim ml v1))))))
+  ;; @opt-hot 6-GP-param zero-spill line-end scanner (offs at param 0 -> __pwf; single combined stop check!).
+  ;; Stores final idx at offs[0] (when idx == stop) or offs[lim] (on EOF); caller restores offs[0] = 0.
+  (def- scan-offs-fast ((offs !i32-vec) (s str) (p i64) (n i64) (idx i64) (stop i64)) -> !i32-vec
+    (if (fx>= idx stop)
+      (i32-vec-set offs 0 p)
+      (let* ((k (bytes-find-byte s p 10))
+             (end (if (fx< k 0) n (fx+ k 1)))
+             ((v1 !i32-vec) (i32-vec-set offs idx end)))
+        (if (or (fx< k 0) (fx>= end n))
+          (let ((last (fx- (i32-vec-len v1) 1))) (i32-vec-set (i32-vec-set v1 0 -1) last idx))
+          (scan-offs-fast v1 s end n (fx+ idx 1) stop)))))
+
+  ;; Outer grow driver for scan-offs-fast (keeps grow-i32 cold out of the per-line hot loop).
+  (def- scan-offs-drv ((offs !i32-vec) (s str) (p i64) (n i64) (idx i64) (lim i64) (ml i64)) -> i32-vec
+    (let* ((stop (imin lim (fx+ ml 1)))
+           ((v1 !i32-vec) (scan-offs-fast offs s p n idx stop))
+           (np (i32-vec-ref v1 0)))
+      (cond
+        ((fx< np 0) (i32-vec-set v1 0 0))
+        ((fx>= stop (fx+ ml 1)) (i32-vec-set (i32-vec-set v1 0 0) lim stop))
+        (t
+         (let ((nlim (imin (fx+ (fxshl lim 1) 1) (fx+ ml 2))))
+           (scan-offs-drv (grow-i32 (i32-vec-set v1 0 0) stop (fx+ nlim 1)) s np n stop nlim ml))))))
 
   ;; Returns offs i32-vec where line k is s[offs[k]..offs[k+1)) and offs[len-1] == nlines (capped at ml + 1).
   (def- scan-line-offs ((s str) (ml i64)) -> i32-vec
@@ -49,7 +58,7 @@
         (i32-vec-make 2 0)
         (let* ((mlc (imin ml n))
                (lim (imax (imin (fx+ (fxshr n 4) 64) (fx+ mlc 2)) 8)))
-          (scan-offs-fast s 0 n 1 lim mlc (i32-vec-make (fx+ lim 1) 0))))))
+          (scan-offs-drv (i32-vec-make (fx+ lim 1) 0) s 0 n 1 lim mlc)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-allocation exact range comparison and fast 31-bit inline hashing
