@@ -3,11 +3,15 @@
 ;;; Exercises:
 ;;;   1. End-to-end Alien -> Wasm32 SIMD128 vs --wasm-no-simd parity (Node V8 + Bun JSC), with bytecode cap verification:
 ;;;      - Genuine untagged-IV kernels (cap=268435454, scale=8, step=1):
-;;;        * variable-start masked kernels (`uiv-kp-dir9`, `uiv-kp-dir8`, `uiv-kp-flag9`, `uiv-kp-retparam`, `uiv-kp-64`):
+;;;        * variable-start masked kernels (`uiv-kp-{dir9,dir8,flag9,64}`):
 ;;;          lane 0/1, middle even/odd, both lanes, odd-length tail, even/odd miss, non-zero even/odd start j,
-;;;          non-dir-ret loop-invariant parameter return (`ret tag`), and full-range 64-element coverage;
+;;;          and full-range 64-element coverage;
 ;;;        * fixed-start kernels (`uiv-thr-9`, `uiv-cold-9`, `uiv-framed-9`, `uiv-rec-9`): NaN/-0.0/+0.0 threshold edges,
 ;;;          dir-ret cold-alloc (100k loop), framed K=1 non-dir-ret (100k loop), and shrink-wrapped ssp-only rec.
+;;;      - Loop-invariant parameter return (`uiv-kp-retparam`, `ret tag`): the hit block does
+;;;        not use the IV, so the 4-wide AIR search loop fires first. Mode-2 clones it into an
+;;;        unchecked fast and a checked slow twin (2 bitmasks each), and the 2-wide pre-loop
+;;;        (1 bitmask, tagged cap) takes the remainder.
 ;;;      - Tagged-IV parity kernels (cap=2147483632, unconstrained j0): `uiv-dir-9`, `uiv-dir-8`, `uiv-flag-9`.
 ;;;      - Negative-start no-SIMD parity kernel (0 SIMD ops): `uiv-neg-9` (`j = -2`).
 ;;;      - Dynamic f64x2.lt -> eq/gt mutation witnesses including half-range coverage pin on `uiv-kp-64`.
@@ -464,7 +468,7 @@
     "function scanBody(body) {\n"
     "  let [ld, p] = readUleb(body, 0);\n"
     "  for (let i = 0; i < ld; i++) { [, p] = readUleb(body, p); p = skipVal(body, p); }\n"
-    "  const simd = new Map(), i64Consts = new Set();\n"
+    "  const simd = new Map(), i64Consts = new Set(), calls = [];\n"
     "  while (p < body.length) {\n"
     "    const op = body[p++];\n"
     "    if (op === 0x02 || op === 0x03 || op === 0x04 || op === 0x06) {\n"
@@ -473,7 +477,11 @@
     "      let n; [n, p] = readUleb(body, p); for (let i = 0; i <= n; i++) [, p] = readUleb(body, p);\n"
     "    } else if (op === 0x11 || op === 0x13) { [, p] = readUleb(body, p); [, p] = readUleb(body, p); }\n"
     "    else if (op === 0x1c) { let n; [n, p] = readUleb(body, p); p += n; }\n"
-    "    else if (op === 0x07 || op === 0x08 || op === 0x09 || op === 0x0c || op === 0x0d || op === 0x10 || op === 0x12 ||\n"
+    "    else if (op === 0x10) {\n"
+    "      const at = p - 1; let fi; [fi, p] = readUleb(body, p); calls.push([at, fi]);\n"
+    "    }\n"
+    "    else if (op === 0x07 || op === 0x08 || op === 0x09 || op === 0x0c || op === 0x0d ||\n"
+    "             op === 0x12 ||\n"
     "             op === 0x18 || (op >= 0x20 && op <= 0x26) || op === 0x3f || op === 0x40 || op === 0xd2) { [, p] = readUleb(body, p); }\n"
     "    else if (op === 0xd0) { p++; }\n"
     "    else if (op >= 0x28 && op <= 0x3e) { [, p] = readUleb(body, p); [, p] = readUleb(body, p); }\n"
@@ -495,13 +503,13 @@
     "      else if (sub >= 84 && sub <= 91) { [, p] = readUleb(body, p); [, p] = readUleb(body, p); p += 1; }\n"
     "    }\n"
     "  }\n"
-    "  return { simd, i64Consts };\n"
+    "  return { simd, i64Consts, calls };\n"
     "}\n"
     "function bodyOf(bytes, mod, nm) {\n"
     "  const fi = mod.names.get(nm); assert.ok(fi !== undefined, `missing func ${nm}`);\n"
     "  const b = mod.bodies[fi - mod.impFuncs];\n"
     "  const sc = scanBody(b);\n"
-    "  return { body: b, base: b.byteOffset - bytes.byteOffset, simd: sc.simd, i64Consts: sc.i64Consts };\n"
+    "  return { body: b, base: b.byteOffset - bytes.byteOffset, ...sc };\n"
     "}\n"))
 
 ;; JS checker part 1: E2E bytecode classification, SIMD128 vs --wasm-no-simd parity, 100k loops, and mutation witnesses.
@@ -511,13 +519,14 @@
     "const sBytes = new Uint8Array(fs.readFileSync(simdPath));\n"
     "const nBytes = new Uint8Array(fs.readFileSync(nosimdPath));\n"
     "const sMod = parseMod(sBytes), nMod = parseMod(nBytes);\n"
-    "const untagFns = ['uiv-kp-dir9', 'uiv-kp-dir8', 'uiv-kp-flag9', 'uiv-kp-retparam', 'uiv-kp-64',\n"
-    "                  'uiv-thr-9', 'uiv-cold-9', 'uiv-framed-9', 'uiv-rec-9'];\n"
+    "const untagFns = ['uiv-kp-dir9', 'uiv-kp-dir8', 'uiv-kp-flag9', 'uiv-kp-64',\n"
+    "                  'uiv-cold-9', 'uiv-framed-9', 'uiv-rec-9'];\n"
     "const tagFns = ['uiv-dir-9', 'uiv-dir-8', 'uiv-flag-9'];\n"
-    "for (const nm of untagFns) {\n"
+    "// The 5 `uiv-thr-9` calls of `run-edge-cases` are inlined, one untagged pre-loop each.\n"
+    "for (const [nm, k] of [...untagFns.map((f) => [f, 1]), ['run-edge-cases', 5]]) {\n"
     "  const info = bodyOf(sBytes, sMod, nm);\n"
-    "  assert.equal((info.simd.get(0x49) || []).length, 1, `${nm} must emit exactly 1 f64x2.lt`);\n"
-    "  assert.equal((info.simd.get(0xc4) || []).length, 1, `${nm} must emit exactly 1 i64x2.bitmask`);\n"
+    "  for (const [sub, op] of [[0x49, 'f64x2.lt'], [0xc4, 'i64x2.bitmask']])\n"
+    "    assert.equal((info.simd.get(sub) || []).length, k, `${nm} must emit ${k} ${op}`);\n"
     "  assert.ok(info.i64Consts.has(268435454n), `${nm} must use untagged lim-cap 268435454`);\n"
     "}\n"
     "for (const nm of tagFns) {\n"
@@ -571,7 +580,6 @@
     "mutRun('uiv-kp-dir9', 0x4a, 'run_kp_dir9', [5, 2], 2);\n"
     "mutRun('uiv-kp-flag9', 0x47, 'run_kp_flag9', [3, 0, 0], 9);\n"
     "mutRun('uiv-kp-flag9', 0x47, 'run_kp_flag9', [3, 0, 1], 9);\n"
-    "mutRun('uiv-kp-retparam', 0x4a, 'run_kp_retparam', [3, 0, 77017], 77017);\n"
     "// Full-range SIMD coverage pin: kills half-range tend-shift mutations.\n"
     "mutRun('uiv-kp-64', 0x47, 'run_kp_64', [40, 0], 64);\n"
     "mutRun('uiv-kp-64', 0x47, 'run_kp_64', [62, 0], 64);\n"
@@ -583,6 +591,61 @@
     "mutRun('uiv-framed-9', 0x4a, 'run_framed9', [], 3);\n"
     "mutRun('uiv-rec-9', 0x47, 'run_rec9', [], 10);\n"
     "mutRun('uiv-rec-9', 0x4a, 'run_rec9', [], 3);\n"))
+
+;; JS checker for `uiv-kp-retparam`: pins the unchecked fast and checked slow 4-wide twins plus
+;; the 2-wide remainder pre-loop, runs both twins on every hit/start, and mutates each compare.
+(def- js-checker-retparam-src () -> str
+  (cat
+    "{\n"
+    "  const nm = 'uiv-kp-retparam', info = bodyOf(sBytes, sMod, nm), bd = info.body;\n"
+    "  const at = (sub) => info.simd.get(sub) || [];\n"
+    "  const gt = at(0x4a), lt = at(0x49), bm = at(0xc4), ld = at(0);\n"
+    "  // Order: fast twin (gt, gt), slow twin (gt, gt), remainder pre-loop (lt).\n"
+    "  assert.equal(gt.length, 4, `${nm} must emit 2 f64x2.gt per 4-wide twin`);\n"
+    "  assert.equal(lt.length, 1, `${nm} must emit 1 f64x2.lt in its pre-loop`);\n"
+    "  assert.ok(lt[0] > gt[3], `${nm} remainder pre-loop must follow both twins`);\n"
+    "  assert.equal(bm.length, 5, `${nm} must emit 2+2+1 i64x2.bitmask`);\n"
+    "  const cmp = [...gt, ...lt];\n"
+    "  cmp.forEach((o, i) => assert.ok(bm[i] > o && !(bm[i] > cmp[i + 1]),\n"
+    "    `${nm} bitmask ${i} must consume compare ${i}`));\n"
+    "  assert.ok(info.i64Consts.has(2147483632n), `${nm} must use the tagged lim-cap`);\n"
+    "  assert.deepEqual([[0, gt[1]], [gt[1], gt[3]], [gt[3], lt[0]]].map(([a, b]) =>\n"
+    "    ld.filter((o) => o > a && o < b).length), [4, 4, 2], `${nm} v128.load per loop`);\n"
+    "  // The fast twin calls nothing, the slow twin checks each base once.\n"
+    "  const chk = sMod.names.get('__wasm_chk32');\n"
+    "  const fns = info.calls.filter(([o]) => o < gt[3]);\n"
+    "  assert.deepEqual(fns.map(([, f]) => f), [chk, chk], `${nm} calls in both twins`);\n"
+    "  assert.ok(fns.every(([o]) => o > gt[1]), `${nm} fast twin must be unchecked`);\n"
+    "  // Twin selector `i32.eqz else i32.const 0 end if`: eqz -> popcnt inverts it.\n"
+    "  const pat = [0x45, 0x05, 0x41, 0x00, 0x0b, 0x04, 0x40], sel = [];\n"
+    "  for (let i = 0; i < ld[0]; i++)\n"
+    "    if (pat.every((x, k) => bd[i + k] === x)) sel.push(i);\n"
+    "  assert.equal(sel.length, 1, `${nm} must select its twin with one guard`);\n"
+    "  const slow = [sel[0], 0x69], fn = 'run_kp_retparam';\n"
+    "  const load = (...muts) => {\n"
+    "    const m = new Uint8Array(sBytes);\n"
+    "    for (const [o, x] of muts) m[info.base + o] = x;\n"
+    "    const inst = new WebAssembly.Instance(new WebAssembly.Module(m), {});\n"
+    "    inst.exports.alien_lib_init();\n"
+    "    return (...a) => Number(inst.exports[fn](...a));\n"
+    "  };\n"
+    "  const forced = load(slow);\n"
+    "  for (let h = -1; h < 9; h++) for (let j0 = 0; j0 < 8; j0++) {\n"
+    "    const w = h >= j0 ? 77017 : 9;\n"
+    "    eq(fn, [h, j0, 77017], w);\n"
+    "    assert.equal(forced(h, j0, 77017), w, `slow twin ${fn}(${h}, ${j0})`);\n"
+    "  }\n"
+    "  // Each compare -> f64x2.eq loses exactly the hits of its own lanes (0-1 or 2-3 of\n"
+    "  // the running twin, or the pre-loop pair), never a hit of the other twin.\n"
+    "  const lost = (h, j0, ...muts) => load(...muts)(h, j0, 77017) === 9;\n"
+    "  for (const h of [0, 1, 2, 3, 4, 5, 6, 7]) for (let g = 0; g < 4; g++) {\n"
+    "    const own = (h & 2) === ((g & 1) << 1), m = [gt[g], 0x47], at = `${g}, hit ${h}`;\n"
+    "    assert.equal(lost(h, 0, m), g < 2 && own, `fast run, compare ${at}`);\n"
+    "    assert.equal(lost(h, 0, slow, m), g > 1 && own, `slow run, compare ${at}`);\n"
+    "  }\n"
+    "  for (const [h, w] of [[5, false], [6, true], [7, true], [8, false]])\n"
+    "    assert.equal(lost(h, 2, [lt[0], 0x47]), w, `remainder compare, hit ${h}`);\n"
+    "}\n"))
 
 ;; JS checker part 2: raw AIR-L soundness, dir-ret, side-effect trap, bound identity, overflow cap, and coverage checks.
 (def- js-checker-air-src () -> str
@@ -659,7 +722,7 @@
 
 ;; Combine JS Wasm decoder, E2E checker, and raw AIR-L checker scripts.
 (def- js-checker-src () -> str
-  (cat (js-decoder-src) (js-checker-e2e-src) (js-checker-air-src)))
+  (cat (js-decoder-src) (js-checker-e2e-src) (js-checker-retparam-src) (js-checker-air-src)))
 
 ;; Resolve optional selftest compiler binary for raw AIR-L fixture compilation.
 (def- find-selftest () -> (? str) (!exec !fs-ro)

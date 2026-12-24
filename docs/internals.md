@@ -1273,7 +1273,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
     via portable `v.sdot`), and `gap-runtime-dispatch-q8` (AArch64 runtime `AT_HWCAP` multi-versioning).
 - **Wasm32 `i32-vec` arena-spill FBIP copy-on-write memory growth (resolved)**:
   [`rt_w1d_vec_writable`](../src/air/rt/xa_air_rt_w1_data.aln#L483) and its Wasm32 inline fast path
-  ([`xa-be-wasm-emit-call-inline`](../src/be/wasm/xa_be_wasm_cfg.aln#L1841)) now accept mutable thread-local
+  ([`xa-be-wasm-emit-call-inline`](../src/be/wasm/xa_be_wasm_cfg.aln#L1865)) now accept mutable thread-local
   old-space scalar packed vectors (`[old-start, old-bump)`) even when `arena-depth != 0` on single-threaded
   Wasm32 (every caller is a certified affine scalar-leaf mutation with zero GC pointers, while
   `rt_w1d_in_nursery` for boxed vectors still enforces `[max(ns, ab), ne)`). This eliminates the `O(N^2)`
