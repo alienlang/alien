@@ -77,21 +77,28 @@
         (put! rows (+ base n) 0)
         (return (+ cnt 1))))))
 
-;; Index of the first non-digit byte of s in [i, lim), or lim when every byte there is a decimal digit.
-(def- adm_sp_s_dec_end ((s (slice u8)) (i i64) (lim i64)) -> i64
-  (let ((p i64 i))
-    (while (and (< p lim) (>= (at s p) 48) (<= (at s p) 57)) (set! p (+ p 1)))
-    (return p)))
-
-;; Value of the all-digit span s[i..end) when it fits ADM_U60_MAX (2^60 - 1), else -1 (overflow rejected).
+;; Parse a canonical positive decimal (1..U60_MAX) in one pass. Caller bounds the span; -1 on rejection.
 (def- adm_sp_s_dec_u60 ((s (slice u8)) (i i64) (end i64)) -> i64
   (let ((acc i64 0) (p i64 i))
+    (if (or (>= i end) (> (- end i) 19) (= (at s i) 48)) (return -1))
     (while (< p end)
       (let ((d i64 (- (at s p) 48)))
-        (if (> acc (/ (- 1152921504606846975 d) 10)) (return -1))
+        (if (or (u> d 9) (> acc (/ (- 1152921504606846975 d) 10))) (return -1))
         (set! acc (+ (* acc 10) d)))
       (set! p (+ p 1)))
     (return acc)))
+
+;; A segment yields its row sequence for lazy prefetch, zero for other valid segments, -1 on mismatch.
+(def- adm_sp_s_segment ((s (slice u8))) -> i64
+  (let ((n i64 (len s)) (d i64 4))
+    (if (or (< n 12) (> n 32) (!= (load-u32 s 0) 761750899) (!= (at s (- n 5)) 46)
+            (!= (load-u32 s (- n 4)) 1936548961)) (return -1))
+    (let ((end i64 (- n 5)))
+      (while (and (< d end) (!= (at s d) 45)) (set! d (+ d 1)))
+      (let ((seq i64 (call-leaf adm_sp_s_dec_u60 s 4 d)) (i i64 (+ d 1)))
+        (if (< seq 0) (return -1))
+        (if (and (= (+ i 1) end) (= (at s i) 48)) (return seq))
+        (return (if (>= (call-leaf adm_sp_s_dec_u60 s i end) 0) 0 -1))))))
 
 ;; Sequence of a canonical engine file name: mode 0 = exact "log-<seq>.adml", mode 1 = exact "seg-<seq>-0.adms",
 ;; seq decimal in 1..ADM_U60_MAX without a leading zero. Returns seq, or 0 on mismatch, overflow, unknown mode, or
@@ -99,19 +106,11 @@
 ;; adm_s_log_name_eq canonical recheck for logs) on the POSIX scan and delete paths.
 (def adm_sp_s_seq_name ((mode i64) (fname (slice u8))) -> i64
   (let ((n i64 (len fname)))
-    (if (or (slice-null? fname) (< n 10) (< mode 0) (> mode 1)) (return 0))
-    (let ((c0 i64 (at fname 4)) (tail i64 (if (= mode 0) 5 7)))
-      (if (or (< c0 49) (> c0 57) (< n (+ tail 5)) (> n (+ tail 23))) (return 0))
-      (if (!= (load-u32 fname 0) (if (= mode 0) 761753452 761750899)) (return 0))
-      (let ((end i64 (call-leaf adm_sp_s_dec_end fname 4 n)))
-        (if (!= (- n end) tail) (return 0))
-        (if (= mode 0)
-          (if (or (!= (at fname end) 46) (!= (load-u32 fname (+ end 1)) 1819108449)) (return 0))
-          (if (or (!= (at fname end) 45) (!= (at fname (+ end 1)) 48) (!= (at fname (+ end 2)) 46)
-                  (!= (load-u32 fname (+ end 3)) 1936548961))
-            (return 0)))
-        (let ((v i64 (call-leaf adm_sp_s_dec_u60 fname 4 end)))
-          (return (if (> v 0) v 0)))))))
+    (if (or (slice-null? fname) (< n 10) (> n 30) (u> mode 1)) (return 0))
+    (if (and (= mode 0) (or (!= (load-u32 fname 0) 761753452) (!= (at fname (- n 5)) 46)
+                           (!= (load-u32 fname (- n 4)) 1819108449))) (return 0))
+    (let ((v i64 (if (= mode 0) (call-leaf adm_sp_s_dec_u60 fname 4 (- n 5)) (call-leaf adm_sp_s_segment fname))))
+      (return (if (> v 0) v 0)))))
 
 ;; Return -1 if any of the first ed_cnt 944-byte AdmEdClass rows (adm_types.h; pinned by _Static_assert in
 ;; adm_store_posix.c) carries a state outside ADM_ED_DESTROYING (1) .. ADM_ED_GARBAGE (6), else 0; the caller has
@@ -218,15 +217,6 @@
         (set! i (+ i 1)))
       (return n))))
 
-;; 1 iff s[i..end) is a canonical u60 decimal: 1..19 digits, no leading zero (a lone "0" only when z = 1), <= 2^60 - 1.
-(def- adm_sp_s_canon_u60 ((s (slice u8)) (i i64) (end i64) (z i64)) -> i64
-  (let ((n i64 (- end i)))
-    (if (or (< i 0) (< n 1) (> n 19) (> end (len s))) (return 0))
-    (if (and (= z 1) (= n 1) (= (at s i) 48)) (return 1))
-    (if (or (< (at s i) 49) (> (at s i) 57)) (return 0))
-    (if (!= (call-leaf adm_sp_s_dec_end s i end) end) (return 0))
-    (return (if (>= (call-leaf adm_sp_s_dec_u60 s i end) 0) 1 0))))
-
 ;; 1 iff s[3..19) is 16 lowercase hex digits (the edition id of an "ed-" directory name); caller checks len 19.
 (def- adm_sp_s_hex16 ((s (slice u8))) -> i64
   (let ((i i64 3))
@@ -236,9 +226,9 @@
       (set! i (+ i 1)))
     (return 1)))
 
-;; Classify once for both listings and deletion. Logs retain their full sequence (negated); all other names
-;; have the public name_class value. In particular class 2 here means a protected manifest or genesis file.
-(def- adm_sp_s_entry ((nm (slice u8))) -> i64
+;; Shared listing, deletion and lazy scan classifier. Logs retain their negated sequence. A row segment
+;; carries its sequence above class 3; class 2 protects manifests and genesis.
+(def- adm_sp_s_entry ((nm (slice u8)) (lazy i64)) -> i64
   (let ((n i64 (len nm)))
     (if (or (slice-null? nm) (< n 10) (> n 32)) (return 0))
     (if (and (= (at nm 0) 101) (= (at nm 1) 100) (= (at nm 2) 45))
@@ -247,25 +237,39 @@
       (return 2))
     (if (and (= n 12) (= (load-u64 nm 0) 3347134892410299751) (= (load-u32 nm 8) 1936548961)) (return 2))
     (if (= (load-u32 nm 0) 761753452) (return (- 0 (call-leaf adm_sp_s_seq_name 0 nm))))
-    (if (or (< n 12) (!= (load-u32 nm 0) 761750899) (!= (at nm (- n 5)) 46) (!= (load-u32 nm (- n 4)) 1936548961))
-      (return 0))
-    (let ((d i64 (call-leaf adm_sp_s_dec_end nm 4 (- n 5))))
-      (if (or (<= d 4) (>= d (- n 5)) (!= (at nm d) 45)) (return 0))
-      (if (= (call-leaf adm_sp_s_canon_u60 nm 4 d 0) 0) (return 0))
-      (return (if (= (call-leaf adm_sp_s_canon_u60 nm (+ d 1) (- n 5) 1) 1) 3 0)))))
+    (let ((seq i64 (call-leaf adm_sp_s_segment nm)))
+      (if (< seq 0) (return 0))
+      (return (if (!= lazy 0) (+ 3 seq) 3)))))
+
+;; S7 scan after fixed-name recognition: skip invalid names and edition dirs (-1), otherwise list (0)
+;; and nominate only a lazy row segment for prefetch (positive sequence). Fixed entries have no row id.
+(def adm_sp_s_scan ((nm (slice u8)) (kind i64) (lazy i64)) -> i64
+  (if (!= kind 0) (return 0))
+  (let ((k i64 (call-leaf adm_sp_s_entry nm lazy)))
+    (if (u<= k 1) (return -1))
+    (return (if (> k 3) (- k 3) 0))))
 
 ;; Wave 12F zero-GC name class replacing the GC host-codec adm_edition_dir_valid / adm_engine_file_name_valid /
 ;; adm_post_create_engine_file FFI round trips: 1 = "ed-<16 lowercase hex>", 2 = engine file written by S4 creation
 ;; ("manifest.0", "manifest.1", "genesis.adms", "log-1.adml"), 3 = any other engine file ("log-<u60>.adml",
 ;; "seg-<u60>-<u60 or 0>.adms", canonical, <= 32 bytes), 0 = anything else, NULL, or out-of-range length.
 (def adm_sp_s_name_class ((nm (slice u8))) -> i64
-  (let ((k i64 (call-leaf adm_sp_s_entry nm)))
+  (let ((k i64 (call-leaf adm_sp_s_entry nm 0)))
     (return (if (< k 0) (if (= k -1) 2 3) k))))
+
+;; Directory listing policy: editions (20), engine files (64), or all names for deletion (256).
+;; Never classify arbitrary delete entries. The shared push skips dot names and checks row bounds.
+(def adm_sp_s_list ((r (slice u8 mut)) (cnt i64) (w i64) (nm (slice u8))) -> i64
+  (if (!= w 256)
+    (let ((k i64 (call-leaf adm_sp_s_name_class nm)))
+      (if (and (!= w 20) (!= w 64)) (return -2))
+      (if (if (= w 20) (!= k 1) (< k 2)) (return cnt))))
+  (return (call-leaf adm_sp_s_row_push r cnt w nm)))
 
 ;; Negative status or the ledger sequence to retire (0 for segments). Invalid names precede handle errors,
 ;; protected names follow them. Even log-1 is deletable after rotation; the active sequence needs no open fd.
 (def adm_sp_s_delete ((nm (slice u8)) (active i64) (pois i64) (wr i64) (prep i64)) -> i64
-  (let ((k i64 (call-leaf adm_sp_s_entry nm)))
+  (let ((k i64 (call-leaf adm_sp_s_entry nm 0)))
     (if (or (= k 0) (= k 1)) (return -1))
     (if (!= pois 0) (return -13))
     (if (or (= wr 0) (= prep 0)) (return -9))

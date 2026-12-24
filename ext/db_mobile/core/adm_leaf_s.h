@@ -110,7 +110,9 @@ int64_t adm_sp_s_retire(const uint8_t *a_base, int64_t a_len, uint8_t *ops_base,
 int64_t adm_sp_s_name_dir_plan(int64_t mode, int64_t step, int64_t k);
 int64_t adm_sp_s_pinned_fd(const uint8_t *nm_base, int64_t nm_len, int64_t m0, int64_t m1, int64_t lfd, int64_t lseq);
 int64_t adm_sp_s_rows_copy(uint8_t *d_base, int64_t d_len, const uint8_t *s_base, int64_t s_len, int64_t n, int64_t w);
+int64_t adm_sp_s_scan(const uint8_t *nm_base, int64_t nm_len, int64_t kind, int64_t lazy);
 int64_t adm_sp_s_name_class(const uint8_t *nm_base, int64_t nm_len);
+int64_t adm_sp_s_list(uint8_t *r_base, int64_t r_len, int64_t cnt, int64_t w, const uint8_t *nm_base, int64_t nm_len);
 int64_t adm_sp_s_delete(const uint8_t *nm_base, int64_t nm_len, int64_t active, int64_t pois, int64_t wr, int64_t prep);
 int64_t adm_sp_s_errno_status(int64_t site, int64_t err, const uint8_t *errs_base, int64_t errs_len);
 int64_t adm_sp_s_comp_next(uint8_t *comp_base, int64_t comp_len, const uint8_t *rel_base, int64_t rel_len, int64_t pos);
