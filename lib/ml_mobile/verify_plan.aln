@@ -145,8 +145,9 @@
 
   ;; B34 [E] W1 + W6: Per-thread scratch formula matching `ampk_per_thread_scratch` in `ext/ml_mobile/ampk_plan_ops.c`
   ;; (and `per-thread-scratch` in `lib/ml_mobile/ampk_plan_ops_check.aln`) across the full META caps of
-  ;; `ext/ml_mobile/ampk_validate.c`: `emb in [0, 32768]` (0 for VAD, >= 1 otherwise), `vad_ch0..3, vad_kw0..3 in
-  ;; [0, 1024]` with `vad_c_j = 4 * vad_ch_j * vad_kw_j <= 4,194,304`, the vision `patch_size in [1, 32]` with the
+  ;; `ampk_meta_fields` in `ext/ml_mobile/ampk_view_s.aln`: `emb in [0, 32768]` (0 for VAD, >= 1 otherwise),
+  ;; `vad_ch0..3, vad_kw0..3 in [0, 1024]` with `vad_c_j = 4 * vad_ch_j * vad_kw_j <= 4,194,304`, and the
+  ;; vision `patch_size in [1, 32]` with the
   ;; PATCH_EMBED gathered patch `pe_scr = 12 * patch_size^2 <= 12,288` (patch_size 0 otherwise), and
   ;; `need <= 4,194,304`. Computes `align64(need)` and proves every op's scratch demand within META's caps is
   ;; `<= result`, 64-byte aligned, `>= 64`, and `< 2^48`.

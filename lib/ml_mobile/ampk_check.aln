@@ -1,9 +1,9 @@
 ;;; lib/ml_mobile/ampk_check.aln -- the Alien checker of the AMPK container.
 ;;;
 ;;; Pure (--caps none). Mirrors the native validator rule for rule and in the same order (Section 4.1 to 4.3,
-;;; Section 7.3 steps 2 and 6, Appendix A). ext/ml_mobile/ampk_validate.c checks the header through the file
-;;; size and the TENSORS boundary. The remaining header, section-table, placement and cap rules live in
-;;; ext/ml_mobile/ampk_view_s.aln. For a package with one defect both report the same AMPK_CHK_* id; tests
+;;; Section 7.3 steps 2 and 6, Appendix A). The header, section-table, placement, caps and record rules
+;;; live in ext/ml_mobile/ampk_view_s.aln; ext/ml_mobile/ampk_validate.c handles the C ABI boundary.
+;;; For a package with one defect both report the same AMPK_CHK_* id; tests
 ;;; compare the two on fixtures and on random mutations. Verdicts are (status check where) (status 0 accepted
 ;;; or 2 AMPK_ERR_FORMAT, rule id and byte offset or index).
 
