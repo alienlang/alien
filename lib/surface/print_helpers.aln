@@ -7,7 +7,7 @@
     print-sexp-escape clamp-indent inc-indent print-spaces print-comments print-trail-comment print-trail-comments
     is-valid-al-float-p is-quote-node-p quote-node-inner
     sym-folded-eq-p join-strs
-    rope-cat2 rope-cat3 rope-cat4 rope-join rope-to-str rope-short-single-line-p
+    rope-cat2 rope-cat3 rope-cat4 rope-join rope-to-str rope-to-str-cap rope-short-single-line-p
     print-effects print-len-expr print-type-with print-type
     print-pattern print-datum print-case-key)
 
@@ -88,44 +88,61 @@
       ((null (cdr xs)) (car xs))
       (t (rope-join-rev (reverse xs) sep nil))))
 
-  ;; Iteratively flattens a rope worklist into sb in exact O(output) time.
-  (def- rope-push-loop ((stk list) (sb !strbuf)) -> !strbuf
-    (if (null stk)
-      sb
-      (let ((cur (car stk))
-            (rem (cdr stk)))
-        (cond
-          ((null cur) (rope-push-loop rem sb))
-          ((stringp cur) (rope-push-loop rem (strbuf-push-str! sb cur)))
-          ((pairp cur) (rope-push-loop (cons (car cur) (cons (cdr cur) rem)) sb))
-          (t (rope-push-loop rem sb))))))
+  ;; Zero-cons right-spine rope flattener into !strbuf (inline 1-byte pushes, O(output) time).
+  (def- rope-push-cur ((cur any) (rem list) (sb !strbuf)) -> !strbuf
+    (cond
+      ((null cur) (if (null rem) sb (rope-push-cur (car rem) (cdr rem) sb)))
+      ((stringp cur)
+       (let (((sb1 !strbuf) (if (fx= (len cur) 1) (strbuf-push-byte! sb (byte cur 0)) (strbuf-push-str! sb cur))))
+         (if (null rem) sb1 (rope-push-cur (car rem) (cdr rem) sb1))))
+      ((pairp cur)
+       (let ((a (car cur)) (b (cdr cur)))
+         (cond
+           ((null a) (rope-push-cur b rem sb))
+           ((stringp a)
+            (let (((sb1 !strbuf) (if (fx= (len a) 1) (strbuf-push-byte! sb (byte a 0)) (strbuf-push-str! sb a))))
+              (rope-push-cur b rem sb1)))
+           ((null b) (rope-push-cur a rem sb))
+           (t (rope-push-cur a (cons b rem) sb)))))
+      (t (if (null rem) sb (rope-push-cur (car rem) (cdr rem) sb)))))
 
-  ;; Flattens a rope (str | nil | pair of ropes) into a single str in exact O(output) time.
-  (def rope-to-str ((r any)) -> str
+  ;; Flattens a rope (str | nil | pair of ropes) into a single str with explicit initial strbuf capacity.
+  (def rope-to-str-cap ((r any) (cap i64)) -> str
     (cond
       ((null r) "")
       ((stringp r) r)
-      (t (strbuf-to-str (rope-push-loop (list r) (strbuf-new 128))))))
+      (t (strbuf-to-str (rope-push-cur r nil (strbuf-new (if (fx< cap 128) 128 cap)))))))
 
-  ;; Bounded O(limit) check verifying rope has no LF byte and total length < limit.
-  (def- rope-short-loop ((stk list) (acc i64) (limit i64)) -> bool
-    (if (null stk)
-      t
-      (let ((cur (car stk))
-            (rem (cdr stk)))
-        (cond
-          ((null cur) (rope-short-loop rem acc limit))
-          ((stringp cur)
-           (let ((nacc (fx+ acc (len cur))))
-             (if (or (fx>= nacc limit) (fx>= (string-find cur "\n" 0) 0))
-               nil
-               (rope-short-loop rem nacc limit))))
-          ((pairp cur) (rope-short-loop (cons (car cur) (cons (cdr cur) rem)) acc limit))
-          (t (rope-short-loop rem acc limit))))))
+  ;; Flattens a rope (str | nil | pair of ropes) into a single str in exact O(output) time.
+  (def rope-to-str ((r any)) -> str
+    (rope-to-str-cap r 256))
+
+  ;; Bounded O(limit) zero-cons check verifying rope has no LF byte and total length < limit.
+  (def- rope-short-cur ((cur any) (rem list) (acc i64) (limit i64)) -> bool
+    (cond
+      ((null cur) (if (null rem) t (rope-short-cur (car rem) (cdr rem) acc limit)))
+      ((stringp cur)
+       (let ((nacc (fx+ acc (len cur))))
+         (cond
+           ((or (fx>= nacc limit) (fx>= (bytes-find-byte cur 0 10) 0)) nil)
+           ((null rem) t)
+           (t (rope-short-cur (car rem) (cdr rem) nacc limit)))))
+      ((pairp cur)
+       (let ((a (car cur)) (b (cdr cur)))
+         (cond
+           ((null a) (rope-short-cur b rem acc limit))
+           ((stringp a)
+            (let ((nacc (fx+ acc (len a))))
+              (if (or (fx>= nacc limit) (fx>= (bytes-find-byte a 0 10) 0))
+                nil
+                (rope-short-cur b rem nacc limit))))
+           ((null b) (rope-short-cur a rem acc limit))
+           (t (rope-short-cur a (cons b rem) acc limit)))))
+      (t (if (null rem) t (rope-short-cur (car rem) (cdr rem) acc limit)))))
 
   ;; Returns t iff rope r is a single line shorter than limit bytes (O(limit) worst case).
   (def rope-short-single-line-p ((r any) (limit i64)) -> bool
-    (rope-short-loop (list r) 0 limit))
+    (rope-short-cur r nil 0 limit))
 
   ;; Returns t iff node is a 'sym SNode whose ASCII-folded value equals target.
   (def sym-folded-eq-p ((node any) (target str)) -> bool
@@ -165,14 +182,14 @@
   (def- ident-rest-p ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((ident-cont-p (char-code-at s i)) (ident-rest-p s (fx+ i 1) n))
+      ((ident-cont-p (byte s i)) (ident-rest-p s (fx+ i 1) n))
       (t nil)))
 
   ;; Returns t iff s is a plain non-keyword .al identifier matching [A-Za-z_][A-Za-z0-9_]*.
   (def is-plain-ident-p ((s str)) -> bool
     (let ((n (len s)))
       (and (fx> n 0)
-           (ident-start-p (char-code-at s 0))
+           (ident-start-p (byte s 0))
            (ident-rest-p s 1 n)
            (not (lx/is-keyword-p s)))))
 
@@ -180,7 +197,7 @@
   (def- backtick-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str (strbuf-push-byte! sb 96))
-      (let ((cc (char-code-at s i)))
+      (let ((cc (byte s i)))
         (cond
           ((fx= cc 96) (backtick-loop s (fx+ i 1) n (strbuf-push-str! sb "\\`")))
           ((fx= cc 92) (backtick-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))

@@ -236,7 +236,7 @@
 
   ;; Byte-swaps a 32-bit word so strbuf-push-u32! emits big-endian bytes in one 4-byte store.
   (def- bswap32 ((v i64)) -> i64
-    (let ((w (u64->i64 (u64-shr (u64-bswap (u64 (fxand v 4294967295))) 32))))
+    (let ((w (u64->i64 (u64-shr (u64-bswap (u64-or (fxand v 4294967295) 0)) 32))))
       (if (fixnump w) w 0)))
 
   ;; Big-endian 32-bit word.
@@ -247,22 +247,21 @@
   (def- be16 ((v i64)) -> str
     (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) (fxor (fxshr (fxand v 65535) 8) (fxshl (fxand v 255) 8)))))
 
-  ;; Inline macro pushing a 9-octet RFC 9113 frame header directly into !strbuf sb (2 stores: u64 + byte, 0 calls, 0 allocs).
+  ;; Inline macro pushing a 9-octet RFC 9113 frame header directly into !strbuf sb (single bswap + 2 stores, 0 calls, 0 allocs).
   (defmacro h2-push-header-into (sb n ty fl sid)
     `(let* ((n# (fxand ,n 16777215))
             (ty# (fxand ,ty 255))
             (fl# (fxand ,fl 255))
             (s# (fxand ,sid 2147483647))
-            (w0# (u64-or (u64-shr (u64-bswap (u64 (fxor (fxshl n# 8) ty#))) 32)
-                         (u64-or (u64-shl (u64 fl#) 32)
-                                 (u64-shl (u64-shr (u64-bswap (u64 s#)) 32) 40)))))
+            (w0# (u64-bswap (u64-or (u64-shl (u64-or (fxor (fxshl n# 8) ty#) 0) 32)
+                                    (u64-or (fxor (fxshl fl# 24) (fxshr s# 8)) 0)))))
        (strbuf-push-byte! (strbuf-push-u64! ,sb w0#) (fxand s# 255))))
 
   ;; Inline macro pushing a 13-octet RFC 9113 WINDOW_UPDATE frame directly into !strbuf sb (3 stores: u64 + byte + u32, 0 calls).
   (defmacro h2-push-window-update-into (sb sid inc)
     `(let* ((s# (fxand ,sid 2147483647))
-            (w0# (u64-or (u64 134479872) (u64-shl (u64-shr (u64-bswap (u64 s#)) 32) 40)))
-            (wi# (u64-shr (u64-bswap (u64 (fxand ,inc 2147483647))) 32)))
+            (w0# (u64-bswap (u64-or 4432406249472 (u64-or (fxshr s# 8) 0))))
+            (wi# (u64-shr (u64-bswap (u64-or (fxand ,inc 2147483647) 0)) 32)))
        (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! ,sb w0#) (fxand s# 255)) wi#)))
 
   ;; Appends the 9-octet RFC 9113 frame header directly into sb (zero intermediate allocations).
@@ -299,7 +298,7 @@
 
   ;; Converts big-endian 32-bit word v into little-endian u32 store order.
   (defmacro be32-word (v)
-    `(u64-shr (u64-bswap (u64 (fxand ,v 4294967295))) 32))
+    `(u64-shr (u64-bswap (u64-or (fxand ,v 4294967295) 0)) 32))
 
   ;; Converts big-endian 16-bit word v into little-endian u16 store order.
   (defmacro be16-word (v)

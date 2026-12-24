@@ -1132,7 +1132,7 @@
                    (ph/print-sexp-escape orig-slice)
                    (let ((cand (print-top-form node 0 orig-src)))
                      (if cand
-                       (let ((cand-str (ph/rope-to-str cand)))
+                       (let ((cand-str (ph/rope-to-str-cap cand (fx+ (len orig-slice) 64))))
                          (if (verify-top-chunk orig-slice cand-str)
                            cand-str
                            (ph/print-sexp-escape orig-slice)))

@@ -854,19 +854,20 @@
                                                      (strbuf-push-slice! sb raw next (fx+ next csz)))))))))))))))))
 
   ;; Reads a 1- or 2-hex-digit chunk size followed by "\r\n" at raw[pos..n); returns (values csz data-start) or (-1 0).
-  (def- fast-chunk-sz2 ((raw str) (pos i64) (n i64)) -> (values i64 i64)
-    (if (fx> (fx+ pos 3) n)
-      (values -1 0)
-      (let ((d0 (hex-val (byte raw pos))))
-        (cond
-          ((fx< d0 0) (values -1 0))
-          ((fx= (bytes-u16-at raw (fx+ pos 1)) 2573) (values d0 (fx+ pos 3)))
-          ((fx> (fx+ pos 4) n) (values -1 0))
-          (t
-           (let ((d1 (hex-val (byte raw (fx+ pos 1)))))
-             (if (and (fx>= d1 0) (fx= (bytes-u16-at raw (fx+ pos 2)) 2573))
-               (values (fxor (fxshl d0 4) d1) (fx+ pos 4))
-               (values -1 0))))))))
+  (defmacro fast-chunk-sz2-m (raw-e pos-e n-e)
+    `(let ((r# ,raw-e) (p# ,pos-e) (n# ,n-e))
+       (if (fx> (fx+ p# 3) n#)
+         (values -1 0)
+         (let ((d0# (hex-val (byte r# p#))))
+           (cond
+             ((fx< d0# 0) (values -1 0))
+             ((fx= (bytes-u16-at r# (fx+ p# 1)) 2573) (values d0# (fx+ p# 3)))
+             ((fx> (fx+ p# 4) n#) (values -1 0))
+             (t
+              (let ((d1# (hex-val (byte r# (fx+ p# 1)))))
+                (if (and (fx>= d1# 0) (fx= (bytes-u16-at r# (fx+ p# 2)) 2573))
+                  (values (fxor (fxshl d0# 4) d1#) (fx+ p# 4))
+                  (values -1 0)))))))))
 
   ;; Concatenates two slices into an exact-size zero-copy !strbuf frozen once via rt_fbip_strbuf_to_str.
   (def- concat-two-slices ((raw str) (a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> str
@@ -879,17 +880,17 @@
   (def- decode-chunked-mv ((raw str) (start i64) (n i64) (lim1 i64) (lim2 i64)
                            (base-hdr-cnt i64) (trailer-budget i64)) -> (values i64 str (list (pair str str)) i64 i64 str)
     (let ((max-body (fxshr lim1 27)) (max-chunks (fxshr lim2 18)))
-      (bind ((c1 i64) (d1 i64)) (fast-chunk-sz2 raw start n)
+      (bind ((c1 i64) (d1 i64)) (fast-chunk-sz2-m raw start n)
         (if (and (fx> c1 0) (fx<= c1 max-body) (fx>= max-chunks 1) (fx>= (fxand lim1 134217727) 2)
                  (fx<= (fx+ d1 (fx+ c1 7)) n) (fx= (bytes-u16-at raw (fx+ d1 c1)) 2573))
           (let* ((e1 (fx+ d1 c1)) (p2 (fx+ e1 2)))
-            (if (and (fx= (bytes-u32-at raw p2) 218762544) (fx= (byte raw (fx+ p2 4)) 10))
+            (if (and (fx= (byte raw (fx+ p2 4)) 10) (fx= (bytes-u32-at raw p2) 218762544))
               (values 0 (sub raw d1 e1) nil (fx- (fx+ p2 5) start) 1 "")
-              (bind ((c2 i64) (d2 i64)) (fast-chunk-sz2 raw p2 n)
+              (bind ((c2 i64) (d2 i64)) (fast-chunk-sz2-m raw p2 n)
                 (if (and (fx> c2 0) (fx<= (fx+ c1 c2) max-body) (fx>= max-chunks 2)
                          (fx<= (fx+ d2 (fx+ c2 7)) n) (fx= (bytes-u16-at raw (fx+ d2 c2)) 2573)
                          (let ((p3 (fx+ d2 (fx+ c2 2))))
-                           (and (fx= (bytes-u32-at raw p3) 218762544) (fx= (byte raw (fx+ p3 4)) 10))))
+                           (and (fx= (byte raw (fx+ p3 4)) 10) (fx= (bytes-u32-at raw p3) 218762544))))
                   (let ((e2 (fx+ d2 c2)))
                     (values 0 (concat-two-slices raw d1 e1 d2 e2) nil (fx- (fx+ e2 7) start) 2 ""))
                   (let* ((rem (fx- n start))

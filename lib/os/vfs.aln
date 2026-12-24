@@ -119,8 +119,8 @@
 
   ;; True when a proper ancestor of `path` is a file (a file cannot be used as a directory).
   (def- parent-file-p ((files (map str any)) (path str) (i i64)) -> bool
-    (let ((sl (string-find path "/" i)))
-      (and (fx> sl 0) (or (has files (sub path 0 sl)) (parent-file-p files path (fx+ sl 1))))))
+    (let ((sl (bytes-find-byte path i 47)))
+      (and (fx> sl 0) (or (not (null (get files (sub path 0 sl)))) (parent-file-p files path (fx+ sl 1))))))
 
   ;; A failed write leaves the entire VFS unchanged, including its global revision.
   (def- reject-write ((v (map str any)) (code str) (detail str)) -> (vec any)
@@ -158,19 +158,20 @@
   ;; List one directory level: `#(ok sorted-names-or-error)`; files are not directories.
   (def os-vfs-list ((v (map str any)) (dir any)) -> (vec any)
     (let ((files (get v "files")))
-      (cond ((not (os-vfs-canon-p dir)) (vec nil (y/os-err "ERR_PATH" "non-canonical directory")))
+      (cond ((and (stringp dir) (fx= (len dir) 1) (fx= (byte dir 0) 47))
+             (vec t (child-names-root files)))
+            ((not (os-vfs-canon-p dir)) (vec nil (y/os-err "ERR_PATH" "non-canonical directory")))
             ((has files dir) (vec nil (y/os-err "ERR_ARG" (cat dir " is a file"))))
-            (t (let* ((prefix (if (equal dir "/") "/" (cat dir "/")))
-                      (names (child-names files prefix)))
-                 (if (and (null names) (not (equal dir "/")))
+            (t (let ((names (child-names files (cat dir "/"))))
+                 (if (null names)
                    (vec nil (y/os-err "ERR_ENOENT" dir))
                    (vec t names)))))))
 
   ;; Check proper ancestors of length >= min-len against the full manifest; skips prefixes shorter than any file.
   (def- parent-file-min-p ((files (map str any)) (path str) (i i64) (min-len i64)) -> bool
-    (let ((sl (string-find path "/" i)))
+    (let ((sl (bytes-find-byte path i 47)))
       (and (fx> sl 0)
-           (or (and (fx>= sl min-len) (has files (sub path 0 sl)))
+           (or (and (fx>= sl min-len) (not (null (get files (sub path 0 sl)))))
                (parent-file-min-p files path (fx+ sl 1) min-len)))))
 
   ;; Verify no entry in flattened `(k v ...)` has a proper ancestor file in `init` when `max-dir >= min-len`.
@@ -218,38 +219,40 @@
   ;; Fast-path CAS update on an already-validated existing file, skipping redundant path rescan and non-growing quotas.
   (def- write-existing ((v (map str any)) (files (map str any)) (path str) (f (map str any))
                         (data str) (rev i64)) -> (vec any)
-    (cond
-      ((os-vfs-immutable-p v path)
-       (reject-write v "ERR_RO" (cat "immutable prefix covers " path)))
-      ((not (fx= rev (get f "rev")))
-       (reject-write v "ERR_CAS" (cat path " rev " (str (get f "rev")) " != expected " (str rev))))
-      (t
-       (let ((old (len (get f "data"))) (n (len data)))
-         (cond
-           ((fx<= n old)
-            (let ((nrev (y/os-ctr-next (get v "rev"))))
-              (if (fx< nrev 0)
-                (reject-write v "ERR_LIMIT" "revision counter exhausted")
-                (let* (((e0 (!map str any)) (map))
-                       ((e1 (!map str any)) (put e0 "data" data))
-                       (v1 (put (put v "files" (put files path (put e1 "rev" nrev))) "rev" nrev)))
-                  (vec t nrev (if (fx= old n) v1 (put v1 "used" (fx- (get v "used") (fx- old n)))))))))
-           (t
-            (let ((used (get v "used")) (delta (fx- n old)))
-              (cond
-                ((fx> n (get v "quota_file"))
-                 (reject-write v "ERR_QUOTA" (cat "file quota " (str (get v "quota_file")))))
-                ((fx> delta (fx- (get v "quota_total") used))
-                 (reject-write v "ERR_QUOTA" (cat "total quota " (str (get v "quota_total")))))
-                (t (let ((nrev (y/os-ctr-next (get v "rev"))))
-                     (if (fx< nrev 0)
-                       (reject-write v "ERR_LIMIT" "revision counter exhausted")
-                       (let* (((e0 (!map str any)) (map))
-                              ((e1 (!map str any)) (put e0 "data" data)))
-                         (vec t nrev
-                              (put (put (put v "files" (put files path (put e1 "rev" nrev)))
-                                        "rev" nrev)
-                                   "used" (fx+ used delta)))))))))))))))
+    (let ((im (get v "immutable"))
+          (frev (get f "rev")))
+      (cond
+        ((and (not (null im)) (immut-loop im path))
+         (reject-write v "ERR_RO" (cat "immutable prefix covers " path)))
+        ((not (fx= rev frev))
+         (reject-write v "ERR_CAS" (cat path " rev " (str frev) " != expected " (str rev))))
+        (t
+         (let ((old (len (get f "data"))) (n (len data)))
+           (cond
+             ((fx<= n old)
+              (let ((nrev (y/os-ctr-next (get v "rev"))))
+                (if (fx< nrev 0)
+                  (reject-write v "ERR_LIMIT" "revision counter exhausted")
+                  (let* (((e0 (!map str any)) (map))
+                         ((e1 (!map str any)) (put e0 "data" data))
+                         (v1 (put (put v "files" (put files path (put e1 "rev" nrev))) "rev" nrev)))
+                    (vec t nrev (if (fx= old n) v1 (put v1 "used" (fx- (get v "used") (fx- old n)))))))))
+             (t
+              (let ((used (get v "used")) (delta (fx- n old)))
+                (cond
+                  ((fx> n (get v "quota_file"))
+                   (reject-write v "ERR_QUOTA" (cat "file quota " (str (get v "quota_file")))))
+                  ((fx> delta (fx- (get v "quota_total") used))
+                   (reject-write v "ERR_QUOTA" (cat "total quota " (str (get v "quota_total")))))
+                  (t (let ((nrev (y/os-ctr-next (get v "rev"))))
+                       (if (fx< nrev 0)
+                         (reject-write v "ERR_LIMIT" "revision counter exhausted")
+                         (let* (((e0 (!map str any)) (map))
+                                ((e1 (!map str any)) (put e0 "data" data)))
+                           (vec t nrev
+                                (put (put (put v "files" (put files path (put e1 "rev" nrev)))
+                                          "rev" nrev)
+                                     "used" (fx+ used delta))))))))))))))))
 
   ;; Unordered fold checking whether any key in `files` starts with `path + "/"`.
   (def- dir-fold ((files (map str any)) (path str) (plen i64)) -> bool
@@ -257,14 +260,24 @@
                 (or hit (and (fx> (len k) plen) (fx= (byte k plen) 47) (string-eq-at k 0 path))))
               nil files))
 
-  ;; Deduplicate one level's children; map-keys already orders the resulting byte strings.
+  ;; Deduplicate root `/` children in one fold using SIMD slash scan and zero-alloc slice lookup (`rt_b_map_get_str_sub`).
+  (def- child-names-root ((files (map str any))) -> (list str)
+    (map-keys
+      (map-fold (lambda ((acc (map str bool)) (p str) (_v any)) -> (map str bool)
+                  (let* ((sl (bytes-find-byte p 1 47))
+                         (e (if (fx< sl 0) (len p) sl)))
+                    (if (get acc (sub p 1 e)) acc (put acc (sub p 1 e) t))))
+                (map) files)))
+
+  ;; Deduplicate one non-root directory level's children; map-keys orders the resulting byte strings.
   (def- child-names ((files (map str any)) (prefix str)) -> (list str)
     (let ((plen (len prefix)))
       (map-keys
         (map-fold (lambda ((acc (map str bool)) (p str) (_v any)) -> (map str bool)
                     (if (string-eq-at p 0 prefix)
-                      (let* ((sl (string-find p "/" plen)) (name (sub p plen (if (fx< sl 0) (len p) sl))))
-                        (if (has acc name) acc (put acc name t)))
+                      (let* ((sl (bytes-find-byte p plen 47))
+                             (e (if (fx< sl 0) (len p) sl)))
+                        (if (get acc (sub p plen e)) acc (put acc (sub p plen e) t)))
                       acc))
                   (map) files))))
 

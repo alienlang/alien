@@ -92,15 +92,6 @@
   (def p-lcall ((loop-folded str) (args any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
     (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail nil (fx+ 1 (max-pnode-depth args 0)) nil nil))
 
-  ;; True iff every child PNode in xs is already a leaf EmitNode ('atom, 'raw, or 'cmt) needing zero conversion.
-  (def- all-leaf-pnodes-p ((xs (list any))) -> bool
-    (if (null xs)
-      t
-      (let ((tag (vec-ref (car xs) 0)))
-        (if (or (eq tag 'atom) (eq tag 'raw) (eq tag 'cmt))
-          (all-leaf-pnodes-p (cdr xs))
-          nil))))
-
   ;; Inline 1..4 element list reversal before falling back to reverse (cuts rt_b_reverse on small AST lists).
   (def- rev-emit-list ((xs (list any))) -> (list any)
     (if (null xs)
@@ -116,42 +107,60 @@
                   (cons (car r2) (cons (car r1) (cons (car xs) nil)))
                   (reverse xs)))))))))
 
-  ;; Converts a PNode tree into an EmitNode tree reusing cached depth and leaf/leaf-list nodes directly, enforcing depth <= 512.
-  (def pnode->emit ((pn any)) -> any
-    (let ((d (pnode-depth pn)))
-      (if (fx> d 512)
-        (pt/p-fail-at (at pn 2) (at pn 3) "nesting depth exceeds maximum (512)")
-        (let ((tag (vec-ref pn 0)))
-          (cond
-            ((or (eq tag 'atom) (eq tag 'raw) (eq tag 'cmt)) pn)
-            ((eq tag 'emit) (vec-ref pn 1))
-            ((or (eq tag 'list) (eq tag 'vec))
-             (let ((raw-items (vec-ref pn 1)))
-               (if (all-leaf-pnodes-p raw-items)
-                 pn
-                 (p-let* ((items (pnodes->emits raw-items)))
-                   (em/mk-emit-node-depth tag items (vec-ref pn 2) (vec-ref pn 3) (vec-ref pn 4) (vec-ref pn 5)
-                                          (vec-ref pn 6) (vec-ref pn 7) (vec-ref pn 8) (vec-ref pn 9) d)))))
-            ((eq tag 'quote)
-             (let ((sub (vec-ref pn 1))
-                   (st (vec-ref (vec-ref pn 1) 0)))
-               (if (or (eq st 'atom) (eq st 'raw) (eq st 'cmt))
-                 pn
-                 (p-let* ((inner (pnode->emit sub)))
-                   (em/mk-emit-node-depth 'quote inner (vec-ref pn 2) (vec-ref pn 3) (vec-ref pn 4) (vec-ref pn 5)
-                                          (vec-ref pn 6) (vec-ref pn 7) (vec-ref pn 8) (vec-ref pn 9) d)))))
-            (t (pt/p-fail-at (at pn 3) (at pn 4) "internal error: unresolved loop call placeholder")))))))
+  ;; Prepends the first k elements of orig in reverse onto acc (called only on the rare ~5% changed-list slow path).
+  (def- take-rev-pnodes ((xs (list any)) (k i64) (acc (list any))) -> (list any)
+    (if (or (fx<= k 0) (null xs)) acc (take-rev-pnodes (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
-  ;; Tail-recursively converts PNodes in xs to EmitNodes in reverse accumulator acc.
-  (def- pnodes->emits-loop ((xs (list any)) (acc (list any))) -> any
+  ;; Converts remaining tail elements after the first changed child into reverse acc.
+  (def- pnodes->emits-dirty ((xs (list any)) (acc (list any))) -> any
     (if (null xs)
       (rev-emit-list acc)
       (p-let* ((h (pnode->emit (car xs))))
-        (pnodes->emits-loop (cdr xs) (cons h acc)))))
+        (pnodes->emits-dirty (cdr xs) (cons h acc)))))
+
+  ;; Zero-alloc prefix walker: allocates zero cons cells while every child is unchanged, falling back to dirty copy on change.
+  (def- pnodes->emits-clean ((orig (list any)) (xs (list any)) (k i64)) -> any
+    (if (null xs)
+      orig
+      (let ((c (car xs)))
+        (p-let* ((h (pnode->emit c)))
+          (if (eq h c)
+            (pnodes->emits-clean orig (cdr xs) (fx+ k 1))
+            (pnodes->emits-dirty (cdr xs) (cons h (take-rev-pnodes orig k nil))))))))
+
+  ;; Converts a PNode tree into an EmitNode tree reusing unchanged subtrees directly in one pass, enforcing depth <= 512.
+  (def pnode->emit ((pn any)) -> any
+    (let ((tag (vec-ref pn 0)))
+      (cond
+        ((or (eq tag 'atom) (eq tag 'raw) (eq tag 'cmt)) pn)
+        ((eq tag 'emit)
+         (if (fx> (pnode-depth pn) 512)
+           (pt/p-fail-at (at pn 2) (at pn 3) "nesting depth exceeds maximum (512)")
+           (vec-ref pn 1)))
+        (t
+         (let ((d (pnode-depth pn)))
+           (cond
+             ((fx> d 512)
+              (pt/p-fail-at (at pn 2) (at pn 3) "nesting depth exceeds maximum (512)"))
+             ((or (eq tag 'list) (eq tag 'vec))
+              (let ((raw-items (vec-ref pn 1)))
+                (p-let* ((items (pnodes->emits-clean raw-items raw-items 0)))
+                  (if (eq items raw-items)
+                    pn
+                    (em/mk-emit-node-depth tag items (vec-ref pn 2) (vec-ref pn 3) (vec-ref pn 4) (vec-ref pn 5)
+                                           (vec-ref pn 6) (vec-ref pn 7) (vec-ref pn 8) (vec-ref pn 9) d)))))
+             ((eq tag 'quote)
+              (let ((sub (vec-ref pn 1)))
+                (p-let* ((inner (pnode->emit sub)))
+                  (if (eq inner sub)
+                    pn
+                    (em/mk-emit-node-depth 'quote inner (vec-ref pn 2) (vec-ref pn 3) (vec-ref pn 4) (vec-ref pn 5)
+                                           (vec-ref pn 6) (vec-ref pn 7) (vec-ref pn 8) (vec-ref pn 9) d)))))
+             (t (pt/p-fail-at (at pn 3) (at pn 4) "internal error: unresolved loop call placeholder"))))))))
 
   ;; Converts a list of PNodes to EmitNodes preserving order in O(1) stack, propagating any error.
   (def pnodes->emits ((xs (list any))) -> any
-    (pnodes->emits-loop xs nil))
+    (pnodes->emits-clean xs xs 0))
 
   ;; ---- LiftAcc (lifted helpers, loop-recs, used names, loop captures, lcall-count, prefix-idx) ----
 
@@ -380,15 +389,18 @@
             t))
         t)))
 
-  ;; Looks up folded name fnm in the active loop map in O(1), returning #(is-innermost arity) or nil.
+  ;; Looks up folded name fnm in the active loop map in O(1), returning #(is-innermost arity) or nil (fast-exits when outside loops).
   (def env-lookup-loop ((e any) (fnm str)) -> any
-    (let ((lm (at e 9)))
-      (if (has lm fnm)
-        (let ((entry (get lm fnm)))
-          (if (null entry)
-            nil
-            (vec (fx= (at entry 0) (at e 10)) (at entry 1))))
-        nil)))
+    (let ((ld (at e 10)))
+      (if (fx<= ld 0)
+        nil
+        (let ((lm (at e 9)))
+          (if (has lm fnm)
+            (let ((entry (get lm fnm)))
+              (if (null entry)
+                nil
+                (vec (fx= (at entry 0) ld) (at entry 1))))
+            nil)))))
 
   ;; Looks up folded name fnm in the lexical binding map in O(1), returning its entry or nil.
   (def env-lookup-local ((e any) (fnm str)) -> any
