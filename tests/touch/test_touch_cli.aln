@@ -262,16 +262,21 @@
                (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
                                   "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) "")
                rf))
+         (rec-o (cat out "_reconcile_leaf_s.o"))
+         (rf2 (if (= (at yf 0) 0)
+                (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec-o) "")
+                yf))
          (delta-o (cat out ".reload_leaf.o"))
-         (df (if (= (at yf 0) 0)
+         (df (if (= (at rf2 0) 0)
                (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                                   "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o) "")
-               yf)))
+               rf2)))
     (if (not (= (at df 0) 0))
       df
       (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                  "-DAM_TEST_WITH_POSIX" "-Iext/touch/core")
-                           (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o delta-o)
+                           (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o delta-o)
                            (core-sources) (list "-o" out)) ""))))
 
 ;; Release guard, -O1 parity build, hardening suite (malformed AMBC -22, FIFO key, 16-RST eviction,

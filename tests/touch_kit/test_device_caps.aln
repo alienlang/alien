@@ -571,6 +571,11 @@
                                                  "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
                          (_rf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                                  "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
+                         (rec-o (cat dir "/am_reconcile_leaf_s.o"))
+                         (rec (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
+                                                 "--verify-ir" "--file" "ext/touch/core/am_reconcile_leaf_s.aln"
+                                                 "--out-obj" rec-o) ""))
+                         (_ (if (not (= (at rec 0) 0)) (error (at rec 2))))
                          (_yf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt
                            "-O2"
                                                  "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln"
@@ -584,7 +589,7 @@
                                      "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
                                      "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
                                      "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-                                     "ext/touch/core/am_vm.c" core-o aot-o rl-o lay-o delta-o "-o" bin) ""))
+                                     "ext/touch/core/am_vm.c" core-o aot-o rl-o lay-o rec-o delta-o "-o" bin) ""))
                          (caps (dev/kit-cap-set (p/AM-CAP-NATIVE) 255))
                          (j-sh (native-json-body (ok-payload (dev/device-share caps "Title" "Hello\nWorld" ""))))
                          (j-cb (native-json-body (ok-payload (dev/device-clipboard-write caps "Copied\t\"text\""))))

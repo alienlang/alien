@@ -127,6 +127,10 @@
                     (vec "am_core_aot_leaf_s (iphonesimulator)" "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)
                     (vec "am_uikit_leaf_s (aarch64-apple-ios)" "ext/touch/ios/am_uikit_leaf_s.aln" "am_uikit_leaf_s_ios_arm64.o" "aarch64-apple-ios" t)
                     (vec "am_uikit_leaf_s (aarch64-apple-ios-sim)" "ext/touch/ios/am_uikit_leaf_s.aln" "am_uikit_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" t)
+                    (vec "am_reconcile_leaf_s (iphoneos)" "ext/touch/core/am_reconcile_leaf_s.aln"
+                      "am_reconcile_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
+                    (vec "am_reconcile_leaf_s (iphonesimulator)" "ext/touch/core/am_reconcile_leaf_s.aln"
+                      "am_reconcile_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)
                     (vec "am_layout_leaf_s (iphoneos)" "ext/touch/core/am_layout_leaf_s.aln"
                       "am_layout_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
                     (vec "am_layout_leaf_s (iphonesimulator)" "ext/touch/core/am_layout_leaf_s.aln"

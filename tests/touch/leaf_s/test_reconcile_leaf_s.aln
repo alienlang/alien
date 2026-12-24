@@ -1,0 +1,536 @@
+#!/usr/bin/env alien-run
+;;; Differential C11 oracle, production mutants and object audits for Touch reconciliation.
+;;; All reference code is embedded: no parent revision, git history or generated fixture is needed.
+;;; A missing optional tool prints [SKIP] and ends PASSED-WITH-SKIPS; `--strict` (certification) fails instead.
+(import sh :as sh)
+(import str :as s)
+(import leaf_obj_audit :as oa)
+
+;; Production paths and object naming follow the shared audit's convention.
+(def- source () -> str "ext/touch/core/am_reconcile_leaf_s.aln")
+
+;; Demand exact statuses, including for negative tests. A crash is never a semantic kill.
+(def- run ((argv (list str)) (want i64)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) want) (at r 1)
+      (error (cat (s/join-nonempty argv " ") ": expected " (str want) ", got " (str (at r 0)) "\n"
+                  (at r 1) (at r 2))))))
+
+;; Use a literal remove/insert sequence instead of Fenwick arithmetic. Quadratic simulation
+;; is confined to the small test arrays; independently check the final permutation too.
+(def- move-oracle () -> str
+  "#include \"am_runtime.h\"
+#define CAP 129U
+static uint32_t pos[CAP], keys[CAP+1], targets[CAP+1], scratch[AM_LIS_SCRATCH(CAP)+1];
+static uint32_t tails[CAP], prev[CAP], kept[CAP], live[CAP];
+static uint32_t seed = 0x78ef23U;
+static uint32_t draw(void) { seed = seed * 1664525U + 1013904223U; return seed; }
+static int same(uint32_t m) {
+    uint32_t len = 0, moves = 0;
+    for (uint32_t k = 0; k < m; ++k) {
+        uint32_t j = 0;
+        while (j < len && pos[tails[j]] < pos[k]) ++j;
+        prev[k] = j ? tails[j-1] : m;
+        tails[j] = k;
+        if (j == len) ++len;
+        kept[k] = 0; live[k] = k;
+        keys[k] = targets[k] = UINT32_MAX;
+    }
+    for (uint32_t k = tails[len-1]; k != m; k = prev[k]) kept[k] = 1;
+    for (uint32_t k = 0; k <= AM_LIS_SCRATCH(m); ++k) scratch[k] = 0xa57eU;
+    keys[m] = targets[m] = 0xfedcba98U;
+    int64_t count = am_rec_s_moves(pos, m, keys, targets, scratch);
+    if (count != m-len || keys[m] != 0xfedcba98U || targets[m] != 0xfedcba98U ||
+        scratch[AM_LIS_SCRATCH(m)] != 0xa57eU) return 0;
+    for (uint32_t k = m; k-- > 0;) {
+        if (kept[k]) continue;
+        uint32_t j = 0;
+        while (j < m && live[j] != pos[k]) ++j;
+        if (j == m) return 0;
+        for (; j+1 < m; ++j) live[j] = live[j+1];
+        j = 0;
+        if (k+1 == m) j = m-1;
+        else while (j+1 < m && live[j] != pos[k+1]) ++j;
+        if (keys[moves] != k || targets[moves] != j) return 0;
+        ++moves;
+        for (uint32_t i = m-1; i > j; --i) live[i] = live[i-1];
+        live[j] = pos[k];
+    }
+    for (uint32_t k = 0; k < m; ++k) if (live[k] != pos[k]) return 0;
+    for (uint32_t k = moves; k < m; ++k)
+        if (keys[k] != UINT32_MAX || targets[k] != UINT32_MAX) return 0;
+    return moves == m-len;
+}
+static int check_moves(void) {
+    pos[0] = 1; pos[1] = 0;
+    if (am_rec_s_moves(pos, 0, keys, targets, scratch) || am_rec_s_moves(pos, 1, keys, targets, scratch)) return 10;
+    if (am_rec_s_moves(pos, 429496729, keys, targets, scratch)) return 11;
+    if (am_rec_s_moves(NULL, 2, keys, targets, scratch) || am_rec_s_moves(pos, 2, NULL, targets, scratch) ||
+        am_rec_s_moves(pos, 2, keys, NULL, scratch) || am_rec_s_moves(pos, 2, keys, targets, NULL)) return 12;
+    if (!same(2)) return 13;
+    pos[0] = 0; pos[1] = 1; scratch[0] = 123;
+    if (am_rec_s_moves(pos, 2, keys, targets, scratch) || scratch[0] != 123) return 14;
+    pos[0] = 2; pos[1] = 0; scratch[6] = 0; keys[0] = targets[0] = 321;
+    if (am_rec_s_moves(pos, 2, keys, targets, scratch) || keys[0] != 321 || targets[0] != 321) return 15;
+    pos[0] = 1; pos[1] = 1;
+    if (am_rec_s_moves(pos, 2, keys, targets, scratch) || keys[0] != 321 || targets[0] != 321) return 16;
+    pos[0] = 1; pos[1] = 2; pos[2] = 0;
+    if (!same(3)) return 17;
+    pos[0] = 2; pos[1] = 1; pos[2] = 0;
+    if (!same(3)) return 18;
+    /* Factoradic enumeration of every permutation through length eight. */
+    for (uint32_t m = 2, fact = 1; m <= 8; ++m) {
+        fact *= m;
+        for (uint32_t n = 0; n < fact; ++n) {
+            uint32_t r = n;
+            for (uint32_t i = 0; i < m; ++i) {
+                uint32_t j = r % (i+1); r /= i+1;
+                pos[i] = pos[j]; pos[j] = i;
+            }
+            if (!same(m)) return (int)(20+m);
+        }
+    }
+    for (uint32_t n = 0; n < 1024; ++n) {
+        uint32_t m = 2 + n % (CAP-1);
+        for (uint32_t i = 0; i < m; ++i) {
+            uint32_t j = draw() % (i+1);
+            pos[i] = pos[j]; pos[j] = i;
+        }
+        if (!same(m)) return 30;
+    }
+    return 0;
+}
+")
+
+;; Independently count wire categories using named C fields rather than packed word offsets.
+(def- metric-oracle () -> str
+  "typedef struct {
+    AmTreeHdr h;
+    AmTNode n[9];
+    AmTPresent screen[8];
+    AmTProp p[9][7];
+} Snapshot;
+static Snapshot snap;
+static int metrics(void) {
+    const AmTreeHdr *h = &snap.h;
+    uint64_t children = 0, ints = 0, strings = 0, payload = 0, binds = 0, lists = 0, scroll = 0, titles = 0;
+    for (unsigned i = 0; i < h->node_count; ++i) {
+        const AmTNode *n = &snap.n[i];
+        children += n->child_count;
+        lists += n->kind == AM_VIEW_LAZY_LIST;
+        scroll += n->kind == AM_VIEW_SCROLL_VIEW;
+        binds += n->bind_count;
+        for (unsigned j = 0; j < n->prop_count; ++j) {
+            if (snap.p[i][j].is_str) { ++strings; payload += snap.p[i][j].str_len; }
+            else ++ints;
+        }
+    }
+    for (unsigned i = 0; i < h->present_count; ++i) titles += snap.screen[i].title_len;
+    uint64_t root = h->main_root != 0, n = h->node_count, screens = h->present_count;
+    uint64_t ops = n+root+1+children+ints+strings+binds+n+lists+scroll;
+    uint64_t bytes = AM_AMBP_HDR_SIZE+n*(6+21)+root*5+2+screens*11+titles+children*13+
+                     ints*11+strings*9+payload+binds*10+lists*57+scroll*17;
+    uint64_t bound = AM_AMBP_HDR_SIZE+8+n*(6+13+21)+ints*11+strings*9+payload+binds*10+
+                     lists*57+scroll*17+screens*12+titles;
+    uint64_t out[4];
+    out[0] = out[1] = out[2] = out[3] = UINT64_MAX;
+    int64_t work = am_rec_s_metrics((const uint32_t *)(const void *)&snap, out);
+    return work == (int64_t)(children+3*n) && out[0] == ops && out[1] == bytes && out[2] == bound &&
+           out[3] == UINT64_MAX;
+}
+static int check_metrics(void) {
+    if (!metrics()) return 40;
+    snap.h.main_root = 1; snap.h.node_count = 1;
+    if (!metrics()) return 41;
+    snap.n[0].kind = AM_VIEW_SCROLL_VIEW;
+    if (!metrics()) return 42;
+    snap.n[0].kind = AM_VIEW_LAZY_LIST;
+    if (!metrics()) return 43;
+    snap.n[0].flags = 255; snap.n[0].child_count = 1; snap.h.node_count = 2;
+    snap.n[0].bind_count = UINT16_MAX; snap.n[0].extra_off = offsetof(Snapshot,p);
+    snap.n[0].prop_count = 2; snap.p[0][0].prop_id = UINT16_MAX; snap.p[0][0]._pad = 255;
+    snap.p[0][1].is_str = 1;
+    if (!metrics()) return 44;
+    snap.p[0][1].str_len = UINT32_MAX; snap.p[0][1].is_str = 128;
+    if (!metrics()) return 45;
+    snap.h.present_count = 2; snap.h.present_off = offsetof(Snapshot,screen);
+    snap.screen[0].title_len = UINT16_MAX; snap.screen[1].title_len = 7; snap.screen[1].pres_kind = 2;
+    if (!metrics()) return 46;
+    for (uint32_t k = 0; k < 2048; ++k) {
+        snap.h.node_count = draw()%10; snap.h.main_root = draw()%3; snap.h.present_count = draw()%9;
+        for (unsigned i = 0; i < snap.h.present_count; ++i) snap.screen[i].title_len = (uint16_t)draw();
+        for (unsigned i = 0; i < snap.h.node_count; ++i) {
+            AmTNode *n = &snap.n[i];
+            n->extra_off = offsetof(Snapshot,p) + i*sizeof(snap.p[0]);
+            n->kind = (uint8_t)(draw()%12); n->flags = (uint8_t)draw(); n->child_count = draw()%120;
+            n->prop_count = (uint16_t)((draw() >> 8)%8); n->bind_count = (uint16_t)draw();
+            for (unsigned j = 0; j < n->prop_count; ++j) {
+                snap.p[i][j].is_str = (uint8_t)(draw() >> 31); snap.p[i][j].str_len = draw();
+            }
+        }
+        if (!metrics()) return 47;
+    }
+    return 0;
+}
+int run(void) { int rc = check_metrics(); return rc ? rc : check_moves(); }
+")
+
+;; Compile strict C11 harnesses against the emitted header for the target under test.
+(def- flags ((cc str) (opt str) (dir str) (tgt str)) -> (list str)
+  (list cc opt "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
+        "-include" (cat dir "/am_reconcile_leaf_s_" tgt ".h")))
+
+;; The C compiler and coreutils timeout are the only hard host prerequisites.
+(def- required ((path (? str)) (name str)) -> str
+  (if path path (error (cat "missing " name))))
+
+;; Count one optional check that cannot run on this host.
+(def- skip ((check str) (tool str)) -> i64 !io
+  (progn (print (cat "[SKIP] " check ": " tool " not found")) 1))
+
+;; Keep multicall LLVM linker basenames intact.
+(def- linker ((cc str) (name str)) -> (? str) (!fs-ro !exec)
+  (let ((near (sh/path-join (sh/dirname cc) name)))
+    (if (sh/safe-exe-p near) near (oa/find-tool name))))
+
+;; Link and run the freestanding AArch64 object under QEMU without libc or a cross sysroot.
+(def- cross-arm ((cc str) (opt str) (dir str) (driver str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((arm (cat dir "/arm")) (src (cat dir "/arm.c")) (check (cat "reconcile " opt " AArch64 cross run"))
+        (qemu (sh/find-qemu-aarch64)) (ld (linker cc "ld.lld")))
+    (cond
+      ((null qemu) (skip check "qemu-aarch64"))
+      ((null ld) (skip check "ld.lld"))
+      (t
+       (write-file src (cat driver
+         "void _start(void) {
+    register long x0 __asm__(\"x0\") = run();
+    register long x8 __asm__(\"x8\") = 93;
+    __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8) : \"memory\");
+    __builtin_unreachable();
+}
+"))
+       (run (append (flags cc opt dir "aarch64-linux")
+              (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-nostdlib" "-static"
+                    (cat "--ld-path=" ld) "-Wl,-e,_start" src
+                    (cat dir "/am_reconcile_leaf_s_aarch64-linux.o") "-o" arm)) 0)
+       (run (list qemu arm) 0)
+       (print (cat "[PASS] reconcile " opt " AArch64 QEMU")) 0))))
+
+;; Link and run the freestanding Wasm32 object under Node.
+(def- cross-wasm ((cc str) (opt str) (dir str) (driver str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((wasm (cat dir "/test.wasm")) (src (cat dir "/wasm.c")) (check (cat "reconcile " opt " Wasm32 run"))
+        (node (oa/find-tool "node")) (ld (linker cc "wasm-ld")))
+    (cond
+      ((null node) (skip check "node"))
+      ((null ld) (skip check "wasm-ld"))
+      (t
+       (write-file src driver)
+       (run (append (flags cc opt dir "wasm32-none")
+              (list "--target=wasm32" "-ffreestanding" "-fno-builtin" "-c" src "-o" (cat dir "/oracle.o"))) 0)
+       (run (list ld "--no-entry" "--export=run" (cat dir "/oracle.o")
+                  (cat dir "/am_reconcile_leaf_s_wasm32-none.o") "-o" wasm) 0)
+       (run (list node "-e" (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
+                                 "if(new WebAssembly.Instance(m,{}).exports.run()!==0)process.exit(1);") wasm) 0)
+       (print (cat "[PASS] reconcile " opt " Wasm32 Node")) 0))))
+
+;; Validate symbols, reserved registers and zero shadow-stack usage on the exact objects executed below.
+;; Returns 1 when the AArch64 disassembly scan was skipped.
+(def- audit ((dir str) (opt str)) -> i64 (!io !exec !fs-ro)
+  (let* ((lf (vec "am_rec_s_" (list "am_rec_s_moves" "am_rec_s_metrics")))
+         (job (vec (source) "am_reconcile_leaf_s" lf (list opt))) (specs (oa/target-specs))
+         (want (oa/c-protos "am_rec_s_" "ext/touch/core/am_reconcile.c")))
+    (if (not (and (= (len specs) 8) (= (len want) 2) (= (oa/run-targets "build/alien" job dir specs 0) 0)
+                  (null (oa/header-drift job dir specs want))))
+      (error (cat "reconcile ABI failure: " opt)))
+    (run (list "build/alien-ir-verify" "--target" "wasm32-none" "--strict-unpriv" "--max-stack-bytes" "0"
+               "--verify-wasm-fs" (cat dir "/am_reconcile_leaf_s_wasm32-none.o")) 0)
+    (print (cat "[PASS] reconcile " opt " 8/8 exact hidden symbols, 0 UND, --emit-header, Wasm shadow stack 0 B"))
+    (let ((regs (oa/check-a64-regs dir "am_reconcile_leaf_s")))
+      (if (< regs 0) (error (cat "reconcile objdump failure: " opt)) regs))))
+
+;; A real shared link must retain both private kernels without a relocation or an exported symbol.
+(def- check-so ((cc str) (opt str) (dir str) (obj str) (target str)) -> i64 (!io !exec !fs-ro)
+  (let ((so (cat dir "/reconcile.so")) (re (oa/find-tool "readelf")) (check (cat "reconcile " opt " hidden .so link")))
+    (cond
+      ((not (s/ends-with target "-linux")) (progn (print (cat "[SKIP] " check ": ELF audit needs a Linux host")) 1))
+      ((null re) (skip check "readelf"))
+      (t
+       (run (append (flags cc opt dir target)
+              (list "-fPIC" "-shared" "ext/touch/core/am_reconcile.c" obj "-o" so)) 0)
+       (let ((syms (run (list re "-sW" so) 0)))
+         (if (not (and (s/contains syms "am_rec_s_moves") (s/contains syms "am_rec_s_metrics")
+                       (not (s/contains (run (list re "--dyn-syms" "-W" so) 0) "am_rec_s_"))
+                       (not (s/contains (run (list re "-rW" so) 0) "am_rec_s_"))))
+           (error "missing, exported or relocated reconciliation leaf")))
+       (print (cat "[PASS] " check)) 0))))
+
+;; Exercise the production traversal, including arena lifetimes across hashed siblings. Keep the
+;; private helper private by including its C translation unit only in this host test link.
+(def- matcher-driver () -> str
+  "#include \"am_reconcile.c\"
+#include <string.h>
+static AmApp app;
+#define NODES (AM_MAX_TREE_DEPTH+3U)
+static AmTNode old[NODES], fresh[NODES];
+static uint32_t links[NODES];
+static _Alignas(8) uint8_t buf[1024];
+static Rec r;
+static int match(size_t cap, int64_t fuel) {
+    memset(links, 0, sizeof links);
+    for (unsigned i = 0; i < NODES; ++i) fresh[i].match = 0;
+    am_arena_init(&app.scratch, buf, cap, 0);
+    r.app = &app; r.ctx = &app.ctx; r.on = old; r.nn = fresh; r.old_to_new = links;
+    r.ctx->work = fuel;
+    return rec_match_pair(&r, 0, 0);
+}
+int main(void) {
+    /* Seven children per parent: 16 hash slots plus 7 pairs = 120 bytes per live level. */
+    for (unsigned p = 0; p < 3; ++p) {
+        unsigned first = 1+7*p;
+        old[p].first_child = fresh[p].first_child = first;
+        old[p].child_count = fresh[p].child_count = 7;
+        for (unsigned j = 0; j < 7; ++j) {
+            old[first+j].parent = fresh[first+j].parent = p+1;
+            old[first+j].key = j;
+            fresh[first+j].key = j < 2 ? j : 8-j;
+        }
+    }
+    if (match(239, 42) != AM_ERR_OOM || match(240, 41) != AM_ERR_FUEL) return 70;
+    if (match(240, 42) || app.scratch.used || app.ctx.work) return 71;
+    for (unsigned i = 1; i <= 21; ++i) {
+        unsigned j = (i-1)%7, o = j < 2 ? i : i-j+8-j;
+        if (links[o] != i+1 || fresh[i].match != o+1) return 72;
+    }
+    /* A new parent invalidates the whole old subtree, not the adjacent matched subtree. */
+    fresh[1].key = -1;
+    if (match(240, 28) || links[1] || fresh[1].match || app.ctx.work || !fresh[15].match) return 73;
+    for (unsigned i = 8; i <= 14; ++i) if (links[i] || fresh[i].match) return 74;
+    memset(old, 0, sizeof old); memset(fresh, 0, sizeof fresh);
+    for (unsigned i = 0; i < AM_MAX_TREE_DEPTH+1; ++i) {
+        old[i].first_child = fresh[i].first_child = i+1;
+        old[i].child_count = fresh[i].child_count = 1;
+        old[i+1].parent = fresh[i+1].parent = i+1;
+    }
+    if (match(0, 2*(AM_MAX_TREE_DEPTH+1)) || app.ctx.work) return 75;
+    unsigned limit = AM_MAX_TREE_DEPTH+1;
+    old[limit].first_child = fresh[limit].first_child = limit+1;
+    old[limit].child_count = fresh[limit].child_count = 1;
+    if (match(0, 2*(AM_MAX_TREE_DEPTH+1)) != AM_ERR_INVALID) return 76;
+    return 0;
+}
+")
+
+;; Run the iterative matcher against the production arena and hash table allocator.
+(def- matcher ((args (list str)) (dir str) (obj str) (san (list str)) (target str)) -> i64 (!io !exec !fs)
+  (let ((src (cat dir "/matcher.c")) (bin (cat dir "/matcher"))
+        (gc (if (s/ends-with target "-darwin") "-Wl,-dead_strip" "-Wl,--gc-sections")))
+    (write-file src (matcher-driver))
+    (run (append args (append san (list "-ffunction-sections" "-fdata-sections" gc src
+                                        "ext/touch/core/am_runtime.c" obj "-o" bin))) 0)
+    (run (list bin) 0)
+    (print "[PASS] reconcile production matcher: depth, nested scratch, fuel, unmatched subtrees") 0))
+
+;; The ASan/UBSan flags when `cc` can build and run a trivial instrumented program, else nil.
+(def- san-flags ((cc str) (dir str)) -> (list str) (!exec !fs)
+  (let ((src (cat dir "/probe.c")) (bin (cat dir "/probe"))
+        (want (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all")))
+    (write-file src "int main(void) { return 0; }\n")
+    (if (and (= (at (sh/exec-cmd (append (list cc) (append want (list src "-o" bin))) "") 0) 0)
+             (= (at (sh/exec-cmd (list bin) "") 0) 0))
+      want nil)))
+
+;; Ordinary, instrumented and memory-checked host executions share the freestanding reference.
+(def- native ((cc str) (opt str) (dir str) (driver str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((src (cat dir "/native.c")) (bin (cat dir "/native")) (inst (cat dir "/san"))
+         (obj (cat dir "/am_reconcile_leaf_s_" target ".o"))
+         (args (flags cc opt dir target)) (san (san-flags cc dir)) (vg (oa/find-tool "valgrind")))
+    (write-file src (cat driver "int main(void) { return run(); }\n"))
+    (run (append args (list "-c" src "-o" (cat dir "/native.o"))) 0)
+    (run (list cc (cat dir "/native.o") obj "-o" bin) 0)
+    (run (list bin) 0)
+    (print (cat "[PASS] reconcile " opt " native " target ": permutations through 8 + 3072 seeded cases"))
+    (let ((s1 (if (null san) (skip (cat "reconcile " opt " ASan/UBSan") "sanitizer runtime")
+                (progn (run (append args (append san (list src obj "-o" inst))) 0)
+                       (run (list inst) 0)
+                       (print (cat "[PASS] reconcile " opt " ASan/UBSan")) 0)))
+          (s2 (if (null vg) (skip (cat "reconcile " opt " Valgrind") "valgrind")
+                (progn (run (list vg "--quiet" "--error-exitcode=97" bin) 0)
+                       (print (cat "[PASS] reconcile " opt " Valgrind")) 0))))
+      (+ s1 s2 (matcher args dir obj san target) (check-so cc opt dir obj target)))))
+
+;; Each optimization level owns all its artifacts; do not reuse an audit or binary across levels.
+(def- suite ((cc str) (opt str) (dir str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+  (if (not (sh/mkdir-p dir)) (error "reconcile scratch creation failed"))
+  (let* ((regs (audit dir opt))
+         (driver (cat (move-oracle) (metric-oracle)))
+         (host (if (equal target "")
+                 (skip (cat "reconcile " opt " native") "supported host (Linux x86-64/AArch64 or macOS arm64)")
+                 (native cc opt dir driver target))))
+    (+ regs host (cross-arm cc opt dir driver) (cross-wasm cc opt dir driver))))
+
+;; Minimal little-endian field of `n` bytes for the synthetic audit fixtures.
+(def- le ((x i64) (n i64)) -> str
+  (if (= n 0) "" (cat (bytes-byte (fxand x 255)) (le (fxshr x 8) (- n 1)))))
+
+;; ELF64 x86-64 relocatable defining one hidden global leaf whose st_info byte is `info`.
+(def- elf-fixture ((info i64)) -> str
+  (cat (le 127 1) "ELF" (le 2 1) (le 1 1) (le 1 1) (le 0 9) (le 1 2) (le 62 2) (le 1 4) (le 0 16) (le 128 8)
+       (le 0 4) (le 64 2) (le 0 4) (le 64 2) (le 3 2) (le 0 2)
+       (le 0 1) "am_rec_s_moves" (le 0 1)
+       (le 0 24) (le 1 4) (le info 1) (le 2 1) (le 1 2) (le 0 16)
+       (le 0 64)
+       (le 0 4) (le 2 4) (le 0 16) (le 80 8) (le 48 8) (le 2 4) (le 0 12) (le 24 8)
+       (le 0 4) (le 3 4) (le 0 16) (le 64 8) (le 16 8) (le 0 24)))
+
+;; Mach-O arm64 object defining one private extern leaf whose n_desc is `desc`.
+(def- macho-fixture ((desc i64)) -> str
+  (cat (le 4277009103 4) (le 16777228 4) (le 0 4) (le 1 4) (le 1 4) (le 24 4) (le 0 8)
+       (le 2 4) (le 24 4) (le 56 4) (le 1 4) (le 72 4) (le 17 4)
+       (le 1 4) (le 31 1) (le 1 1) (le desc 2) (le 0 8)
+       (le 0 1) "_am_rec_s_moves" (le 0 1)))
+
+;; Wasm32 relocatable with memory-limit flags `imem` (import) and `dmem` (definition) and one hidden leaf.
+(def- wasm-fixture ((imem i64) (dmem i64)) -> str
+  (cat (le 1836278016 4) (le 1 4)
+       (le 2 1) (le 24 1) (le 1 1) (le 3 1) "env" (le 15 1) "__linear_memory" (le 2 1) (le imem 1) (le 0 1)
+       (le 5 1) (le 3 1) (le 1 1) (le dmem 1) (le 1 1)
+       (le 0 1) (le 30 1) (le 7 1) "linking" (le 2 1) (le 8 1) (le 19 1)
+       (le 1 1) (le 0 1) (le 4 1) (le 0 1) (le 14 1) "am_rec_s_moves"))
+
+;; Require the exact audit verdict for one fixture.
+(def- expect ((label str) (bs str) (fmt i64) (want i64)) -> i64
+  (let* ((lf (vec "am_rec_s_" (list "am_rec_s_moves")))
+         (got (cond ((= fmt 0) (oa/audit-elf lf bs 62)) ((= fmt 1) (oa/audit-macho lf bs)) (t (oa/audit-wasm lf bs)))))
+    (if (= got want) 0 (error (cat "audit fixture " label ": expected " (str want) ", got " (str got))))))
+
+;; Each rejected fixture differs from an accepted control in one field, so only that rule can reject it.
+(def- fixtures () -> i64 !io
+  (expect "ELF STT_FUNC control" (elf-fixture 18) 0 0)
+  (expect "ELF STT_OBJECT" (elf-fixture 17) 0 -1)
+  (expect "Mach-O strong control" (macho-fixture 0) 1 0)
+  (expect "Mach-O N_ALT_ENTRY control" (macho-fixture 512) 1 0)
+  (expect "Mach-O N_WEAK_DEF" (macho-fixture 128) 1 -1)
+  (expect "Mach-O N_WEAK_REF" (macho-fixture 64) 1 -1)
+  (expect "Wasm memory32 control" (wasm-fixture 0 0) 2 0)
+  (expect "Wasm imported memory64" (wasm-fixture 4 0) 2 -1)
+  (expect "Wasm defined memory64" (wasm-fixture 0 4) 2 -1)
+  (print "[PASS] reconcile audit fixtures: ELF STT_OBJECT, Mach-O weak def/ref and Wasm memory64 rejected")
+  0)
+
+;; Production substitutions carry the exact first differential witness, not just an arbitrary nonzero exit.
+(def- mu ((code i64) (before str) (after str)) -> (tuple i64 str str) (vec code before after))
+
+;; Guard boundaries, lower-bound tie policy, chain reconstruction and exclusive-prefix moves.
+(def- move-mutants () -> (list (tuple i64 str str))
+  (list (mu 13 "(< m 2)" "(<= m 2)")
+        (mu 13 "(if (= k m) (return 0))" "(if (>= k (- m 1)) (return 0))")
+        (mu 13 "(k i64 1)" "(k i64 2)")
+        (mu 13 "(> (ptr-load-u32 pos k)" "(< (ptr-load-u32 pos k)")
+        (mu 14 "(if (= k m) (return 0))" "(if (> k m) (return 0))")
+        (mu 15 "(>= x m)" "(> x m)")
+        (mu 16 "(!= (ptr-load-u32 buf (+ tree x)) 0)" "(> (ptr-load-u32 buf (+ tree x)) 1)")
+        (mu 16 "(ptr-put-u32! buf (+ tree x) 1)" "(ptr-put-u32! buf (+ tree x) 0)")
+        (mu 13 "(ptr-put-u32! buf (+ tree k) 0)" "(ptr-put-u32! buf (+ tree k) 1)")
+        (mu 13 "(< (ptr-load-u32 pos (ptr-load-u32 buf mid)) x)" "(> (ptr-load-u32 pos (ptr-load-u32 buf mid)) x)")
+        (mu 13 "(ptr-put-u32! buf lo k)" "(ptr-put-u32! buf lo 0)")
+        (mu 13 "(if (= lo 0) m" "(if (= lo 0) 0")
+        (mu 17 "(if (= lo 0) m" "(if (<= lo 1) m")
+        (mu 17 "(bit-and k (- 0 k))" "1")
+        (mu 17 "(anchor i64 m)" "(anchor i64 0)")
+        (mu 13 "(set! anchor x)" "(set! anchor m)")
+        (mu 24 "(while (<= i m)" "(while (< i m)")
+        (mu 17 "(- (ptr-load-u32 buf (+ tree i)) 1)" "(ptr-load-u32 buf (+ tree i))")
+        (mu 13 "(rank i64 0)" "(rank i64 1)")
+        (mu 17 "(set! i anchor)" "(set! i (- anchor 1))")
+        (mu 13 "(ptr-put-u32! keys moves k)" "(ptr-put-u32! keys moves x)")
+        (mu 13 "(ptr-put-u32! targets moves rank)" "(ptr-put-u32! targets moves x)")
+        (mu 13 "(return moves)" "(return (+ moves 1))")))
+
+;; Independently vary wire widths, empty and nonempty counts, neighboring fields and upper bits.
+(def- metric-mutants () -> (list (tuple i64 str str))
+  (list (mu 40 "(+ 20 (* n 27))" "(+ 19 (* n 27))")
+        (mu 40 "(+ (* n 2) 1)" "(* n 2)")
+        (mu 40 "(+ 8 (+ (* screens 12)" "(+ 7 (+ (* screens 12)")
+        (mu 40 "(+ 2 (* root 5))" "(+ 1 (* root 5))")
+        (mu 41 "(* n 27)" "(* n 26)")
+        (mu 41 "(* n 13)" "(* n 12)")
+        (mu 41 "(* n 3)" "(* n 2)")
+        (mu 41 "(* n 2)" "(* n 1)")
+        (mu 41 "(* root 5)" "(* root 4)")
+        (mu 41 "(= (ptr-load-u32 tb 3) 0)" "(<= (ptr-load-u32 tb 3) 1)")
+        (mu 42 "(= kind 8)" "(= kind 7)")
+        (mu 43 "(or (= kind 8) (= kind 9))" "(= kind 8)")
+        (mu 42 "57 17" "57 16")
+        (mu 43 "57 17" "56 17")
+        (mu 44 "(+ i 8)) 255" "(+ i 8)) 65535")
+        (mu 44 "(* children 13)" "(* children 12)")
+        (mu 44 "(* binds 10)" "(* binds 9)")
+        (mu 44 "(shr counts 16)" "(shr counts 17)")
+        (mu 44 "(* props 11)" "(* props 10)")
+        (mu 44 "(* props 4)" "(* props 2)")
+        (mu 44 "0xff0000" "0xffff0000")
+        (mu 44 "(+ p 3)) 2" "(+ p 3)) 1")
+        (mu 45 "0xff0000" "0x10000")
+        (mu 45 "(ptr-load-u32 tb (+ p 3))" "(ptr-load-u32 tb (+ p 2))")
+        (mu 46 "(* screens 11)" "(* screens 10)")
+        (mu 46 "(* screens 12)" "(* screens 11)")
+        (mu 46 "(* screens 4)" "(* screens 2)")
+        (mu 46 "(+ i 2)) 16" "(+ i 2)) 17")))
+
+;; Compile into a fresh directory for each mutant. Never accept stale objects, hangs or linker failures.
+(def- kill ((cc str) (target str) (dir str) (src str) (cases (list (tuple i64 str str))) (idx i64)
+            (timeout-bin str)) -> i64 (!exec !fs !fs-ro)
+  (if (null cases) idx
+    (let* ((m (car cases)) (old (at m 1)) (d (cat dir "/mutant-" (str idx)))
+           (bad (cat d "/leaf.aln")) (obj (cat d "/leaf.o")) (bin (cat d "/test")))
+      (if (not (and (sh/mkdir-p d) (= (len (s/split-str src old)) 2) (not (equal old (at m 2)))))
+        (error (cat "mutant path or non-unique anchor: " old)))
+      (write-file bad (s/replace-all src old (at m 2)))
+      (oa/need-absent (list obj bin))
+      (run (list "build/alien" "--alien-s" "--hidden" "--target" target "-O2" "--verify-ir"
+                 "--file" bad "--out-obj" obj) 0)
+      (run (list cc (cat dir "/native.o") obj "-o" bin) 0)
+      (if (not (oa/outputs-written (list obj bin))) (error (cat "mutant output missing: " old)))
+      (run (list timeout-bin "10" bin) (at m 0))
+      (kill cc target dir src (cdr cases) (+ idx 1) timeout-bin))))
+
+;; Kill exactly 23 move and 28 metric mutants against the -O2 native oracle left in `dir`.
+(def- mutants ((cc str) (target str) (dir str) (timeout-bin str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((moves (move-mutants)) (metrics (metric-mutants)))
+    (if (not (and (= (len moves) 23) (= (len metrics) 28))) (error "mutant table drift: want 23 move + 28 metric"))
+    (if (equal target "")
+      (skip "reconcile mutants" "supported host (Linux x86-64/AArch64 or macOS arm64)")
+      (let ((n (kill cc target dir (read-file (source)) (append moves metrics) 0 timeout-bin)))
+        (if (not (= n 51)) (error (cat "mutant count: expected 51, got " (str n))))
+        (print "[PASS] reconcile exact-exit mutants: 51/51 (23 move + 28 metric)")
+        0))))
+
+;; The only accepted argument is `--strict`.
+(def- strict-arg ((args (list str))) -> bool
+  (cond ((null args) nil)
+        ((and (equal (car args) "--strict") (null (cdr args))) t)
+        (t (error "usage: test_reconcile_leaf_s.aln [--strict]"))))
+
+;; Native Alien-S target for this host OS and architecture, or "" when there is none.
+(def- host-target ((os str) (arch str)) -> str
+  (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+        ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-linux")
+        ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
+        (t "")))
+
+;; Optional checks may skip; `--strict` turns any skip into a failure.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((strict (strict-arg (cdr (sys-argv))))
+         (cc (required (or (sh/getenv "ALIEN_ML_SAN_CC") (oa/find-tool "clang")) "clang"))
+         (timeout-bin (required (or (oa/find-tool "timeout") (oa/find-tool "gtimeout")) "timeout"))
+         (target (host-target (s/trim (run (list "uname" "-s") 0)) (s/trim (run (list "uname" "-m") 0)))))
+    (fixtures)
+    (let ((skips (sh/with-temp-dir "touch-reconcile-leaf"
+                   (lambda (dir) -> i64
+                     (let ((o2 (suite cc "-O2" (cat dir "/o2") target))
+                           (os (suite cc "-Os" (cat dir "/os") target)))
+                       (+ o2 os (mutants cc target (cat dir "/o2") timeout-bin)))))))
+      (cond
+        ((= skips 0) (progn (print "[PASS] test_reconcile_leaf_s: PASSED") 0))
+        (strict (error (cat "--strict: " (str skips) " optional checks skipped")))
+        (t (progn (print (cat "[PASS] test_reconcile_leaf_s: PASSED-WITH-SKIPS (" (str skips) ")")) 0))))))

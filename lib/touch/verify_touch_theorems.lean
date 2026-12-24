@@ -789,23 +789,23 @@ theorem iphone13_svg_readability_floor :
 
 /-! ## Wave 8 Formal Proofs (Theorems 32–41: C11 Core, Wasm32 AOT v2, ARM64 M6, iOS & Android) -/
 
-/-- Linear O(N) FULL_RESET exact op count matching rec_reset_metrics in am_reconcile.c. -/
+/-- Linear O(N) FULL_RESET exact op count matching am_rec_s_metrics in am_reconcile_leaf_s.aln. -/
 def fullResetOps (n hasRoot children i32p strp binds lazy scroll : Nat) : Nat :=
   n + hasRoot + 1 + children + i32p + strp + binds + n + lazy + scroll
 
-/-- Linear O(N) FULL_RESET exact wire byte count matching rec_reset_metrics in am_reconcile.c. -/
+/-- Linear O(N) FULL_RESET exact wire byte count matching am_rec_s_metrics in am_reconcile_leaf_s.aln. -/
 def fullResetBytes (n hasRoot present presentTitleBytes children i32p strp strBytes
                     binds lazy scroll : Nat) : Nat :=
   20 + n * 27 + hasRoot * 5 + 2 + present * 11 + presentTitleBytes +
   children * 13 + i32p * 11 + strp * 9 + strBytes + binds * 10 + lazy * 57 + scroll * 17
 
-/-- Conservative §3.1 FULL_RESET wire upper bound matching rec_reset_metrics. -/
+/-- Conservative section 3.1 FULL_RESET wire upper bound matching am_rec_s_metrics. -/
 def fullResetBound (n present presentTitleBytes i32p strp strBytes binds lazy scroll : Nat) : Nat :=
   20 + 8 + n * 40 + i32p * 11 + strp * 9 + strBytes + binds * 10 +
   lazy * 57 + scroll * 17 + present * 12 + presentTitleBytes
 
 /-- Theorem 32 (C11 Core Linear O(N) FULL_RESET Op Exactness):
-    The single-pass rec_reset_metrics op formula equals the sum of all 8 rec_emit(true)
+    The single-pass am_rec_s_metrics op formula equals the sum of all 8 rec_emit(true)
     passes (CREATE + SET_ROOT + PRESENT_STACK + INSERT_CHILD + props + binds + FRAME +
     LIST_WINDOW + SCROLL_RESTORE) and is strictly >= 2*N + 1. -/
 theorem c11_full_reset_wire_ops_exact

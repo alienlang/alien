@@ -199,7 +199,7 @@
   (let ((o (cat dir "/am_core_leaf_s_" tgt ".o"))
         (ao (cat dir "/am_core_aot_leaf_s_" tgt ".o"))
         (ro (cat dir "/am_core_reload_leaf_s_" tgt ".o"))
-        (lo (cat dir "/am_layout_leaf_s_" tgt ".o"))
+        (lo (cat dir "/am_layout_leaf_s_" tgt ".o")) (rec (cat dir "/am_reconcile_leaf_s_" tgt ".o"))
         (delta (cat dir "/am_reload_leaf_s_" tgt ".o")))
     (if (sh/file-p o) nil
       (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
@@ -221,7 +221,11 @@
       (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                     "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta)
               (cat "compile am_reload_leaf_s (" tgt ")")))
-    (list o ao ro lo delta)))
+    (if (sh/file-p rec) nil
+      (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                    "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec)
+              (cat "compile am_reconcile_leaf_s (" tgt ")")))
+    (list o ao ro lo rec delta)))
 
 ;; Resolve host --target triple for am_core_leaf_s.aln.
 (def- core-host-target () -> str !exec

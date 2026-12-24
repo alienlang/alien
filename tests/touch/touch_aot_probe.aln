@@ -57,7 +57,7 @@
   ;; Compile one Pure-Alien probe object plus the core and layout Alien-S leaf objects into target paths.
   ;; Returns 0 when every object compiled cleanly, else non-zero.
   (def compile-probe-and-leaves ((probe-label str) (probe-src str) (obj str)
-                                 (core-o str) (aot-o str) (rl-o str) (lay-o str) (delta-o str)
+                                  (core-o str) (aot-o str) (rl-o str) (lay-o str) (rec-o str) (delta-o str)
                                  (with-reload bool) (quiet bool)) -> i64 (!io !exec)
     (let* ((tgt (host-alien-target))
            (f0 (run-step quiet probe-label
@@ -74,15 +74,18 @@
                    (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                          "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
                  0))
+           (f5 (run-step quiet "am_reconcile_leaf_s build"
+                 (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                       "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec-o)))
            (f4 (run-step quiet "am_layout_leaf_s build"
                  (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                        "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o)))
-           (f5 (if with-reload
+           (f6 (if with-reload
                  (run-step quiet "am_reload_leaf_s build"
                    (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                          "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o))
                  0)))
-      (+ f0 f1 f2 f3 f4 f5)))
+      (+ f0 f1 f2 f3 f4 f5 f6)))
 
   ;; Discover clang's freestanding builtin-header include directory.
   (def clang-resource-include () -> str (!exec !io)

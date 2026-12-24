@@ -33,7 +33,7 @@
 ;; Compile the same verified host leaves as the Touch app, with reload only linked into AMBC.
 (def- leaf ((dir str) (target str) (opt str) (name str)) -> str (!io !exec)
   (let ((obj (cat dir "/" name ".o"))
-        (root (if (member name (list "am_layout_leaf_s" "am_reload_leaf_s")) "ext/touch/core/" "lib/touch/")))
+        (root (if (member name (list "am_layout_leaf_s" "am_reload_leaf_s" "am_reconcile_leaf_s")) "ext/touch/core/" "lib/touch/")))
     (run (list "./build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir"
                "--file" (cat root name ".aln") "--out-obj" obj))
     obj))
@@ -52,7 +52,7 @@
                          "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/ios/am_ios_reconciler.c"
                          "ext/touch/ios/AMUIKitMockRuntime.c" (leaf dir target opt "am_ios_leaf_s")
                          (leaf dir target opt "am_core_leaf_s") (leaf dir target opt "am_core_aot_leaf_s")
-                         (leaf dir target opt "am_layout_leaf_s")))))
+                         (leaf dir target opt "am_layout_leaf_s") (leaf dir target opt "am_reconcile_leaf_s")))))
     ;; Disable unrelated reload forwarders only in the test bridge. Audit the runtime
     ;; under AOT_ONLY alone so RELEASE cannot mask a missing AOT_ONLY guard.
     (run (append flags only (list "-DALIEN_TOUCH_RELEASE" "-c" bridge "-o" abi)))

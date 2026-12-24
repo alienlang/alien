@@ -249,10 +249,10 @@
     (append (list "build/alien" "--alien-s" "--hidden" "--target" tgt)
             (append extra (list opt "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" o)))))
 
-;; Compile the am_core, am_core_aot and am_layout leaves every core link needs once per scratch dir for the host.
+;; Compile the hidden core leaves once per scratch dir for the host.
 (def- core-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
   (let ((o (cat dir "/am_core_leaf_s.o")) (ao (cat dir "/am_core_aot_leaf_s.o"))
-        (lo (cat dir "/am_layout_leaf_s.o")))
+        (lo (cat dir "/am_layout_leaf_s.o")) (rec (cat dir "/am_reconcile_leaf_s.o")))
     (if (sh/file-p o) nil
       (run "Compile core Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
@@ -263,7 +263,11 @@
               "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" ao)))
     (if (sh/file-p lo) nil
       (layout-leaf-build "Compile layout Typed Alien-S leaf" (dbm-host-alien-target) "-O2" nil lo))
-    (list o ao lo)))
+    (if (sh/file-p rec) nil
+      (run "Compile reconcile Typed Alien-S leaf"
+        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
+              "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec)))
+    (list o ao lo rec)))
 
 ;; Compile the dev-only authentication and delta validation leaves once per scratch dir.
 (def- core-reload-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
@@ -827,6 +831,7 @@
       "ext/touch/core/am_reload_leaf_s.aln"
       "ext/touch/core/am_anim_leaf_s.aln"
       "ext/touch/core/am_layout_leaf_s.aln"
+      "ext/touch/core/am_reconcile_leaf_s.aln"
       "lib/touch/am_ios_leaf_s.aln"
       "lib/touch/am_jni_leaf_s.aln"
       "ext/touch/android/sdk/am_sdk_leaf_s.aln"
@@ -839,6 +844,7 @@
       "tests/touch/leaf_s/test_anim_leaf_s.aln"
       "tests/touch/leaf_s/leaf_obj_audit.aln"
       "tests/touch/leaf_s/test_layout_leaf_s.aln"
+      "tests/touch/leaf_s/test_reconcile_leaf_s.aln"
       "tests/touch/leaf_s/test_ios_leaf_s.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln"
@@ -1860,6 +1866,9 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_layout_leaf_s.aln")))
          (f7f (run "AMDP Typed Alien-S leaf parity and sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_reload_leaf_s.aln")))
+         (f7g (run "am_reconcile Typed Alien-S leaf suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/leaf_s"
+                      "tests/touch/leaf_s/test_reconcile_leaf_s.aln")))
          (f9 (hygiene pure))
          (f10 (c11-warning-gate r15))
          (f11 (r15-sanitizer-suite r15 assets))
@@ -1870,7 +1879,7 @@
          (f26 (diff-reload-suite r15))
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
-    (+ f4 f5 f7c f7d f7e f7f f9 f10 f11 f14 f24 f26 f28)))
+    (+ f4 f5 f7c f7d f7e f7f f7g f9 f10 f11 f14 f24 f26 f28)))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
 ;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;
