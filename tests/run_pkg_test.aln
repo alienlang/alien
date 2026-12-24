@@ -2971,6 +2971,23 @@
       ((and (fx= (at res 0) 0) (s/contains out "[SKIP]")) (progn (print-skips (skip-lines out)) tally))
       (t (progn (print (cat "[FAIL] " desc)) (print (s/rstrip-nl out)) (cons (car tally) (fx+ (cdr tally) 1)))))))
 
+;; Runs raft_opt_regress_test and raft_safety_regress_test under Node WASI (--wasm-compact --wasm-no-tail-call --verify-ir) with exact standalone stdout markers.
+(def- run-raft-opt-wasm ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((f1 "tests/stdlib/net/raft_opt_regress_test.aln")
+         (f2 "tests/stdlib/net/raft_safety_regress_test.aln")
+         (w1 (sh/path-join tmp-dir "raft_opt_wasi.aln"))
+         (w2 (sh/path-join tmp-dir "raft_safety_wasi.aln"))
+         (_w1 (write-file w1 (cat (s/replace-all (read-file (sh/path-join repo-dir f1)) "(def main () -> str"
+                                    "(def wasm-test-main () -> str")
+                               "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
+         (_w2 (write-file w2 (cat (s/replace-all (read-file (sh/path-join repo-dir f2)) "(def main () -> str"
+                                    "(def wasm-test-main () -> str")
+                               "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
+         (t1 (run-wasm32-compact-exact-line repo-dir alien tmp-dir "raft_opt" w1
+               (list "--strict-types" "--caps" "io" "--verify-ir") "RAFT_OPT_REGRESS_OK ALL_TESTS_PASSED" tally)))
+    (run-wasm32-compact-exact-line repo-dir alien tmp-dir "raft_safety" w2
+      (list "--strict-types" "--caps" "io" "--verify-ir") "RAFT_SAFETY_REGRESS_OK ALL_TESTS_PASSED" t1)))
+
 ;; Runs rope_crdt_regress_test under Node WASI with --wasm-compact --wasm-no-tail-call --verify-ir.
 (def- run-ropecrdt-wasm ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((file "tests/stdlib/text/rope_crdt_regress_test.aln")
@@ -4604,16 +4621,23 @@
     ;; the 80,000-mutant hostile wire/state suite across all modes plus 20,000 mutants on AArch64, and the bench/raft C
     ;; baseline under ASan/LSan/UBSan.
     (sec "raft" '((rat run-pdf-compiles ("store.raft_log" "store.raft" "store.raft_sim"))
-      (r run-marker-check "raft hot kernels -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--lib-dir" "lib" "--file" "bench/raft/driver.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "store.raft_log/decode-append-req-gf2,store.raft_log/decode-append-resp-gf2,store.raft_log/encode-append-req,store.raft_log/encode-append-resp,store.raft_log/encode-req-emit-16,store.raft_log/encode-resp-emit,store.raft_log/raft-decode-rpc,store.raft_log/pack-u16-loop,store.raft_log/raft-log-propose-one,store.raft_log/raft-log-try-append-rpc,store.raft/raft-step,store.raft/handle-append-req,store.raft/fast-ack-peer,store.raft/handle-propose")
+      (r run-marker-check "raft hot kernels x86-64 -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--check-only" "--target" "x86-64-linux" "--lib-dir" "lib" "--file" "bench/raft/driver.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "store.raft_log/decode-append-req-gf2,store.raft_log/decode-append-resp-gf2,store.raft_log/encode-append-req,store.raft_log/encode-append-resp,store.raft_log/encode-req-emit-16,store.raft_log/encode-resp-emit,store.raft_log/raft-decode-rpc,store.raft_log/pack-u16-loop,store.raft_log/raft-log-propose-one,store.raft_log/raft-log-try-append-rpc,store.raft_log/decode-req-ok-gf2,store.raft_log/decode-resp-ok-69,store.raft/raft-step,store.raft/handle-append-req,store.raft/fast-ack-peer,store.raft/fast-ack-dc0,store.raft/handle-propose")
+        nil nil)
+      (r run-marker-check "raft hot kernels aarch64 -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--check-only" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" "bench/raft/driver.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "store.raft_log/decode-append-req-gf2,store.raft_log/decode-append-resp-gf2,store.raft_log/encode-append-req,store.raft_log/encode-append-resp,store.raft_log/encode-req-emit-16,store.raft_log/encode-resp-emit,store.raft_log/raft-decode-rpc,store.raft_log/pack-u16-loop,store.raft_log/raft-log-propose-one,store.raft_log/raft-log-try-append-rpc,store.raft_log/decode-req-ok-gf2,store.raft_log/decode-resp-ok-69,store.raft/raft-step,store.raft/handle-append-req,store.raft/fast-ack-peer,store.raft/fast-ack-dc0,store.raft/handle-propose")
         nil nil)
       (ra run-modes "raft Figure-8 + 2,048 Jepsen chaos runs --strict-types --caps none" "tests/stdlib/net/raft_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "raft" "tests/stdlib/net/raft_test.aln")
       (ra run-modes "raft_opt 32-entry chunk + wire/conf/restart/introselect/dc0/O(1)-stack regressions --strict-types --caps none"
         "tests/stdlib/net/raft_opt_regress_test.aln" strict "RAFT_OPT_REGRESS_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "raft_opt" "tests/stdlib/net/raft_opt_regress_test.aln")
-      (rat run-wasm32-compact-marker "raft_opt" "tests/stdlib/net/raft_opt_regress_test.aln" strict nil)
+      (ra run-modes "raft_safety stale-term/codec-parity/60-bit-packing/safety regressions --strict-types --caps none"
+        "tests/stdlib/net/raft_safety_regress_test.aln" strict "RAFT_SAFETY_REGRESS_OK ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "raft_safety" "tests/stdlib/net/raft_safety_regress_test.aln")
+      (rat run-raft-opt-wasm)
       (ra run-modes "raft_r64 non-member clock + 1,212-run PersistAction-replay chaos oracle --strict-types --caps none"
         "tests/stdlib/net/raft_r64_regress_test.aln" strict "RAFT_R64_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "raft_r64" "tests/stdlib/net/raft_r64_regress_test.aln")

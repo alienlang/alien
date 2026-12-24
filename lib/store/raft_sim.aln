@@ -1125,10 +1125,11 @@
   ;; Execute one complete seeded Jepsen-style chaos simulation (with membership changes & transfers) and verify safety + liveness.
   (def sim-run-chaos ((seed i64) (cfg ChaosConfig)) -> ChaosResult
     (let* ((n0 (chaosconfig-n-nodes cfg))
-           (rcfg (rf/make-raftconfig 6 12 2 16 (chaosconfig-pre-vote cfg) t (rl/raft-default-limits)))
+           (lim (rl/raft-default-limits))
+           (rcfg (rf/make-raftconfig 6 12 2 16 (chaosconfig-pre-vote cfg) t lim))
            (ncfg (make-netconfig (chaosconfig-min-latency cfg) (chaosconfig-max-latency cfg)
                                  (chaosconfig-drop-pct cfg) (chaosconfig-dup-pct cfg)
-                                 (chaosconfig-wire-roundtrip cfg) (rl/raft-default-limits))))
+                                 (chaosconfig-wire-roundtrip cfg) lim)))
       (match (sim-new n0 rcfg ncfg seed)
         ((r/Err e) (make-chaosresult seed nil nil e 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
         ((r/Ok sim-init)
@@ -1138,7 +1139,7 @@
            (bind ((sim1 SimCluster) (_r1 i64) (xfers i64))
              (chaos-phase-loop sim0 cfg seed 1 (chaosconfig-chaos-ticks cfg) r0 1 0 0)
              (let* ((sim1c (sim-check-all-invariants sim1))
-                    (heal-net (make-netconfig 1 2 0 0 (chaosconfig-wire-roundtrip cfg) (rl/raft-default-limits)))
+                    (heal-net (make-netconfig 1 2 0 0 (chaosconfig-wire-roundtrip cfg) lim))
                     (ora1 (simcluster-oracle sim1c))
                     (c-peers (replay-committed-peers (safetyoracle-committed ora1) 1
                                                      (safetyoracle-max-committed ora1) init-ps 1024))

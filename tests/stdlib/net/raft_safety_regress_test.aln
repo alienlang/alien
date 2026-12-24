@@ -1,0 +1,261 @@
+;; Safety, codec parity, and zero-bias 60-bit packing boundary regression suite for store.raft and store.raft_log.
+;; Covers max-entries<=0 decode rejection, raw ARFast/ASFast negative-seq/zero-term guards, echoed follower
+;; AppendResp seq parity, stale-term bit-bleed, pli=0/plt=term parity, TimeoutNow large leader-id, Log Matching /
+;; entry-term / entry-index / max-entry-bytes follower guards, fast-ack term/seq guards, and 60-bit pack limits.
+(import store.raft_log :as rl)
+(import store.raft :as rf)
+(import result :as r)
+
+;; Deterministic 16-byte command payload for index i.
+(def- mk-cmd16 ((i i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 16))
+         ((sb !strbuf) (strbuf-push-u64! sb (fx+ 1000000 i)))
+         ((sb !strbuf) (strbuf-push-u64! sb (fx+ 2000000 (fx* i 3)))))
+    (strbuf-to-str sb)))
+
+;; Find the first RPC addressed to peer id `to`, raising if absent.
+(def- find-to ((rpcs (list rl/RaftRpc)) (to i64)) -> rl/RaftRpc
+  (cond ((null rpcs) (error "missing rpc"))
+        ((fx= (rl/raftrpc-to (car rpcs)) to) (car rpcs))
+        (t (find-to (cdr rpcs) to))))
+
+;; Return true iff rpc encodes and decodes back to an equal RaftRpc under lim.
+(def- rpc-rt-ok ((rpc rl/RaftRpc) (lim rl/RaftLimits)) -> bool
+  (match (rl/raft-encode-rpc rpc lim)
+    ((r/Ok bs)
+     (match (rl/raft-decode-rpc bs lim)
+       ((r/Ok rpc2) (equal rpc rpc2))
+       (_ nil)))
+    (_ nil)))
+
+;; Propose and commit k entries on a 3-node cluster in O(1) stack.
+(def- step-commit3 ((n1 rf/RaftNode) (n2 rf/RaftNode) (n3 rf/RaftNode) (k i64))
+  -> (values rf/RaftNode rf/RaftNode rf/RaftNode)
+  (if (fx<= k 0) (values n1 n2 n3)
+    (mv-let (a1 r1 _c1 _p1) (rf/raft-step n1 (rf/InPropose (mk-cmd16 k)))
+      (mv-let (a2 r2 _c2 _p2) (rf/raft-step n2 (rf/InRpc (find-to r1 2)))
+        (mv-let (a3 r3 _c3 _p3) (rf/raft-step n3 (rf/InRpc (find-to r1 3)))
+          (mv-let (b1 _o1 _c4 _p4) (rf/raft-step a1 (rf/InRpc (car r2)))
+            (mv-let (b2 _o2 _c5 _p5) (rf/raft-step b1 (rf/InRpc (car r3)))
+              (step-commit3 b2 a2 a3 (fx- k 1)))))))))
+
+;; Check wire codec parity (max-entries<=0, pli=0/plt=term, pli=70000, TimeoutNow large leader-id, raw ARFast/ASFast
+;; rejection) and every zero-bias 60-bit constructor boundary limit.
+(def- test-codec-and-ctor-boundaries () -> bool
+  (let* ((lim (rl/raft-default-limits))
+         (d16 (mk-cmd16 42))
+         (e1 (rl/make-logentry 1 6 (rl/EntryNormal) d16))
+         (e2 (rl/make-logentry 1 7 (rl/EntryNormal) d16))
+         (e-bad-idx (rl/make-logentry 1 9 (rl/EntryNormal) d16))
+         (r-70k (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 70000 1 70000 70001 (list (rl/make-logentry 1 70001 (rl/EntryNormal) d16))))))
+         (bs-70k (match (rl/raft-encode-rpc r-70k lim) ((r/Ok b) b) (_ "")))
+         (lim-e0 (rl/make-raftlimits 0 1024 4096 65536 65536 16 64))
+         (lim-en (rl/make-raftlimits -5 1024 4096 65536 65536 16 64))
+         (max-e-ok (and (match (rl/raft-decode-rpc bs-70k lim-e0)
+                          ((r/Err s) (equal s "raft: entry count exceeds limit")) (_ nil))
+                        (match (rl/raft-decode-rpc bs-70k lim-en)
+                          ((r/Err s) (equal s "raft: entry count exceeds limit")) (_ nil))))
+         (pli0-req (rl/make-appendreq 1 1 0 1 0 1 (list (rl/make-logentry 1 1 (rl/EntryNormal) d16))))
+         (pli0-ok (and (match pli0-req ((rl/ARFull _ _ _ _ _ _ _) t) (_ nil))
+                       (match (rl/raft-encode-rpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq pli0-req)) lim)
+                         ((r/Err _) t) (_ nil))))
+         (big-id (fx+ (rl/raft-max-index) 7))
+         (tn-ok (and (rpc-rt-ok (rl/make-raftrpc 1 2 (rl/BodyTimeoutNow (rl/make-timeoutnow 1 big-id))) lim)
+                     (match (rl/raft-encode-rpc (rl/make-raftrpc 2 1 (rl/BodyInstallSnapResp (rl/make-installsnapresp 1 big-id))) lim)
+                       ((r/Err _) t) (_ nil))))
+         (raw-enc-rej (and (match (rl/raft-encode-rpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/ARFast (fxor 1 (fxshl 1 30)) -1 (list e1)))) lim)
+                             ((r/Err _) t) (_ nil))
+                           (match (rl/raft-encode-rpc (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/ASFast (fxor 1 (fxshl 5 26)) -1))) lim)
+                             ((r/Err _) t) (_ nil))))
+         (seq56 72057594037927936)
+         (as-ok (and (not (rl/appendresp-success (rl/make-appendresp 1 nil 5 0 0 5)))
+                     (let ((r (rl/make-appendresp 1 t 5 1 2 5)))
+                       (and (fx= (rl/appendresp-conflict-term r) 1) (fx= (rl/appendresp-conflict-index r) 2)))
+                     (fx= (rl/appendresp-term (rl/make-appendresp 67108864 t 5 0 0 5)) 67108864)
+                     (fx= (rl/appendresp-match-index (rl/make-appendresp 1 t 17179869184 0 0 17179869184)) 17179869184)
+                     (rpc-rt-ok (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/make-appendresp 1 t 17179869184 0 0 17179869184))) lim)
+                     (match (rl/make-appendresp 1 t 10 0 0 -1) ((rl/ASFull _ _ _ _ _ s) (fx= s -1)) (_ nil))
+                     (let ((as56 (rl/make-appendresp 1 t 10 0 0 seq56)))
+                       (and (match as56 ((rl/ASFull _ _ _ _ _ s) (fx= s seq56)) (_ nil))
+                            (rpc-rt-ok (rl/make-raftrpc 2 1 (rl/BodyAppendResp as56)) lim)))))
+         (ar-ok (and (fx= (rl/appendreq-term (rl/make-appendreq 1073741824 1 5 1073741824 5 6 (list e1))) 1073741824)
+                     (fx= (rl/appendreq-leader-id (rl/make-appendreq 1 1073741824 5 1 5 6 (list e1))) 1073741824)
+                     (match (rl/make-appendreq 1 1 5 1 5 6 (list e-bad-idx)) ((rl/ARFull _ _ p _ _ _ _) (fx= p 5)) (_ nil))
+                     (match (rl/make-appendreq 1 1 5 1 5 -1 (list e1)) ((rl/ARFull _ _ _ _ _ s _) (fx= s -1)) (_ nil))
+                     (let ((ar56 (rl/make-appendreq 1 1 5 1 5 seq56 (list e1))))
+                       (and (match ar56 ((rl/ARFull _ _ _ _ _ s _) (fx= s seq56)) (_ nil))
+                            (rpc-rt-ok (rl/make-raftrpc 1 2 (rl/BodyAppendReq ar56)) lim)))
+                     (rpc-rt-ok (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 5 1 5 6 nil))) lim)
+                     (rpc-rt-ok (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 5 1 5 6 (list e1 e2)))) lim))))
+    (and (rpc-rt-ok r-70k lim) max-e-ok pli0-ok tn-ok raw-enc-rej as-ok ar-ok)))
+
+;; Check stale-term bit-bleed (term=4097, 8193, 2^26+1, 2^30+1), Log Matching (lt!=rterm), entry-term, entry-index,
+;; max-entry-bytes, malformed ConfChange, raw negative-seq/zero-term ARFast, and exact echoed AppendResp seq.
+(def- test-follower-safety-guards () -> bool
+  (let* ((d16 (mk-cmd16 7))
+         (lim16 (rl/make-raftlimits 64 16 1024 4096 8192 16 64))
+         (cfg16 (rf/make-raftconfig 10 20 3 64 nil nil lim16))
+         (chk-stale (lambda ((ftm i64))
+                      (let* ((lg (rl/raft-log-append-list (rl/raft-log-empty (list 1 2 3))
+                                   (list (rl/make-logentry ftm 1 (rl/EntryNormal) d16) (rl/make-logentry ftm 2 (rl/EntryNormal) d16))))
+                             (f0 (match (rf/raft-restart (rl/make-persistentstate 2 ftm 0 lg) cfg16 2) ((r/Ok x) x) (_ (error "fhi")))))
+                        (mv-let (f1 _r0 _c0 _p0)
+                          (rf/raft-step f0 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq ftm 1 2 ftm 1 2 nil)))))
+                          (mv-let (f2 _r1 _c1 _p1)
+                            (rf/raft-step f1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq
+                                                  (rl/make-appendreq 1 1 2 1 2 3 (list (rl/make-logentry ftm 3 (rl/EntryNormal) d16)))))))
+                            (fx= (rf/raft-last-index f2) 2))))))
+         (lg-lm (rl/raft-log-append-list (rl/raft-log-empty (list 1 2 3))
+                  (list (rl/make-logentry 1 1 (rl/EntryNormal) d16) (rl/make-logentry 1 2 (rl/EntryNormal) d16))))
+         (f-lm0 (match (rf/raft-restart (rl/make-persistentstate 2 2 0 lg-lm) cfg16 3) ((r/Ok x) x) (_ (error "flm"))))
+         (lm-ok (mv-let (f-lm1 _r0 _c0 _p0)
+                  (rf/raft-step f-lm0 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 2 1 2 1 1 2 nil)))))
+                  (mv-let (f-lm2 _r1 _c1 _p1)
+                    (rf/raft-step f-lm1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq
+                                          (rl/make-appendreq 2 1 2 2 2 3 (list (rl/make-logentry 2 3 (rl/EntryNormal) d16)))))))
+                    (fx= (rf/raft-last-index f-lm2) 2))))
+         (lg-var (rl/raft-log-append-list (rl/raft-log-empty (list 1 2 3))
+                   (list (rl/make-logentry 1 1 (rl/EntryNormal) "0123456789") (rl/make-logentry 1 2 (rl/EntryNormal) "0123456789"))))
+         (f-dc0 (match (rf/raft-restart (rl/make-persistentstate 2 1 0 lg-var) cfg16 4) ((r/Ok x) x) (_ (error "fdc"))))
+         (f-guards-ok
+          (mv-let (f1 _r0 _c0 _p0)
+            (rf/raft-step f-dc0 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 2 1 1 2 nil)))))
+            (let ((chk-echo (lambda ((sq i64))
+                              (mv-let (fe rpe _ce _pe)
+                                (rf/raft-step f1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq
+                                                   (rl/make-appendreq 1 1 2 1 2 sq (list (rl/make-logentry 1 3 (rl/EntryNormal) "0123456789")))))))
+                                (and (fx= (rf/raft-last-index fe) 3) (pairp rpe)
+                                     (match (rl/raftrpc-body (car rpe))
+                                       ((rl/BodyAppendResp ar) (and (rl/appendresp-success ar) (fx= (rl/appendresp-seq ar) sq)))
+                                       (_ nil)))))))
+              (and
+                (chk-echo 0) (chk-echo 1) (chk-echo 50000)
+                (mv-let (fa _ra _ca _pa) (rf/raft-step f1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq
+                                           (rl/make-appendreq 1 1 2 1 2 3 (list (rl/make-logentry 2 3 (rl/EntryNormal) d16)))))))
+                  (fx= (rf/raft-last-index fa) 2))
+                (mv-let (fb _rb _cb _pb) (rf/raft-step f1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq
+                                           (rl/make-appendreq 1 1 3 1 3 4 (list (rl/make-logentry 1 4 (rl/EntryNormal) "0123456789")))))))
+                  (fx= (rf/raft-last-index fb) 2))
+                (mv-let (fc _rc _cc _pc) (rf/raft-step f1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq
+                                           (rl/make-appendreq 1 1 2 1 2 3 (list (rl/make-logentry 1 3 (rl/EntryNormal) "0123456789abcdefX")))))))
+                  (fx= (rf/raft-last-index fc) 2))
+                (mv-let (fd rpcs _cd _pd) (rf/raft-step f1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq
+                                            (rl/make-appendreq 1 1 2 1 2 3 (list (rl/make-logentry 1 3 (rl/EntryConfChange) "bad")))))))
+                  (and (fx= (rf/raft-last-index fd) 2) (null rpcs)))
+                ;; Raw ARFast with negative seq, zero term, or seq==2^56 must never advance follower last-index,
+                ;; while valid ARFull with seq==2^56 advances last-index and echoes seq==2^56 cleanly.
+                (mv-let (fneg _rn _cn _pn) (rf/raft-step f1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq
+                                             (rl/ARFast (fxor 1 (fxshl 1 30)) -1 (list (rl/make-logentry 1 3 (rl/EntryNormal) "0123456789")))))))
+                  (fx= (rf/raft-last-index fneg) 2))
+                (mv-let (f56 _r56 _c56 _p56) (rf/raft-step f1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq
+                                               (rl/ARFast 1073741825 72057594037927936 (list (rl/make-logentry 1 3 (rl/EntryNormal) "0123456789")))))))
+                  (fx= (rf/raft-last-index f56) 2))
+                (mv-let (fv56 rv56 _cv56 _pv56) (rf/raft-step f1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq
+                                                  (rl/ARFull 1 1 2 1 2 72057594037927936 (list (rl/make-logentry 1 3 (rl/EntryNormal) "0123456789")))))))
+                  (and (fx= (rf/raft-last-index fv56) 3) (pairp rv56)
+                       (match (rl/raftrpc-body (car rv56))
+                         ((rl/BodyAppendResp ar) (and (rl/appendresp-success ar) (fx= (rl/appendresp-seq ar) 72057594037927936)))
+                         (_ nil))))
+                (mv-let (fz _rz _cz _pz) (rf/raft-step f1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq
+                                           (rl/ARFast 0 3 (list (rl/make-logentry 1 3 (rl/EntryNormal) "0123456789")))))))
+                  (fx= (rf/raft-last-index fz) 2))))))
+         ;; Compacted empty log (si=10, cnt=0, old-ci=9, lc=10): try-append-one misses cleanly (-1) and raft-step
+         ;; appends entry 11 / advances commit to 10 with 0 commits and no raise.
+         (lg-c10 (rl/make-raftlog 10 1 "S" (list 1 2 3) (pvec-empty) 0))
+         (req-c11 (rl/make-appendreq 1 1 10 1 10 11 (list (rl/make-logentry 1 11 (rl/EntryNormal) "0123456789abcdef"))))
+         (c10-one-ok (mv-let (_lg ci _ce _es _rp) (rl/raft-log-try-append-one lg-c10 req-c11 1 1 9 16) (fx= ci -1)))
+         (c10-step-ok
+          (let* ((lg-9 (rl/make-raftlog 9 1 "S" (list 1 2 3) (pvec-empty) 0))
+                 (f9 (match (rf/raft-restart (rl/make-persistentstate 2 1 0 lg-9) cfg16 5) ((r/Ok x) x) (_ (error "f9")))))
+            (mv-let (f9a _r9 _c9 _p9)
+              (rf/raft-step f9 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 9 1 9 10 nil)))))
+              (let ((f10 (rf/raftnode-with-log f9a lg-c10)))
+                (mv-let (f11 _r11 c11 _p11)
+                  (rf/raft-step f10 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq req-c11))))
+                  (and (fx= (rf/raft-last-index f11) 11) (fx= (rf/raftnode-commit-index f11) 10) (null c11))))))))
+    (and (chk-stale 4097) (chk-stale 8193) (chk-stale 67108865) (chk-stale 1073741825) lm-ok f-guards-ok c10-one-ok c10-step-ok)))
+
+;; Check leader fast-ack-dc0 / fast-ack-peer term & raw negative-seq guards, high-term propose (2^30) on both
+;; 31/32 fast path and chunk flush, and compacted snap-index>0 steady-state commits.
+(def- test-leader-ack-and-propose-guards () -> bool
+  (let* ((lim (rl/raft-default-limits))
+         (d16 (mk-cmd16 9))
+         (cfg (rf/make-raftconfig 20000 30000 3 64 nil nil lim))
+         (l0 (match (rf/raft-new 1 (list 1 2 3) cfg 11) ((r/Ok x) x) (_ (error "l0"))))
+         (p2 (match (rf/raft-new 2 (list 1 2 3) cfg 22) ((r/Ok x) x) (_ (error "p2"))))
+         (p3 (match (rf/raft-new 3 (list 1 2 3) cfg 33) ((r/Ok x) x) (_ (error "p3")))))
+    (mv-let (c1 vrs _a _b) (rf/raft-step l0 (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyTimeoutNow (rl/make-timeoutnow 0 2)))))
+      (mv-let (p2a rv2 _c _d) (rf/raft-step p2 (rf/InRpc (find-to vrs 2)))
+        (mv-let (p3a rv3 _e _f) (rf/raft-step p3 (rf/InRpc (find-to vrs 3)))
+          (mv-let (l1 ars _g _h) (rf/raft-step c1 (rf/InRpc (car rv2)))
+            (mv-let (l2 _i _j _k) (rf/raft-step l1 (rf/InRpc (car rv3)))
+              (mv-let (p2b ra2 _l _m) (rf/raft-step p2a (rf/InRpc (find-to ars 2)))
+                (mv-let (p3b ra3 _n _o) (rf/raft-step p3a (rf/InRpc (find-to ars 3)))
+                  (mv-let (l3 _p _q _r) (rf/raft-step l2 (rf/InRpc (car ra2)))
+                    (mv-let (l4 _s _t _u) (rf/raft-step l3 (rf/InRpc (car ra3)))
+                      (let* ((dc0-term-ok
+                              (mv-let (lx _rx _cx _px)
+                                (rf/raft-step l4 (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/make-appendresp 2 t 1 0 0 1)))))
+                                (and (fx= (rf/raftnode-current-term lx) 2) (not (rf/raft-is-leader-p lx)))))
+                             (dc1-ok
+                              (mv-let (lp _rp _cp _pp) (rf/raft-step l4 (rf/InPropose d16))
+                                (and
+                                  (mv-let (ly _ry _cy _py)
+                                    (rf/raft-step lp (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/make-appendresp 2 t 2 0 0 2)))))
+                                    (and (fx= (rf/raftnode-current-term ly) 2) (not (rf/raft-is-leader-p ly))))
+                                  ;; Raw ASFast with negative seq, zero term, or seq==2^56 must never advance leader commit-index,
+                                  ;; while valid ASFull with seq==2^56 advances leader commit cleanly.
+                                  (mv-let (ln _rn cn _pn)
+                                    (rf/raft-step lp (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/ASFast (fxor 1 (fxshl 2 26)) -1)))))
+                                    (and (null cn) (fx= (rf/raftnode-commit-index ln) 1)))
+                                  (mv-let (l56 _r56 c56 _p56)
+                                    (rf/raft-step lp (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/ASFast 134217729 72057594037927936)))))
+                                    (and (null c56) (fx= (rf/raftnode-commit-index l56) 1)))
+                                  (mv-let (lv56 _rv56 cv56 _pv56)
+                                    (rf/raft-step lp (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/ASFull 1 t 2 0 0 72057594037927936)))))
+                                    (and (pairp cv56) (fx= (rf/raftnode-commit-index lv56) 2)))
+                                  (mv-let (lz _rz cz _pz)
+                                    (rf/raft-step lp (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/ASFast 0 2)))))
+                                    (and (null cz) (fx= (rf/raftnode-commit-index lz) 1))))))
+                             ;; High-term leader (term = 2^30) on both tlen<31 (handle-propose) and tlen==31 (handle-propose-flush-ok).
+                             (ht-tm 1073741824)
+                             (ht-lg (rl/raft-log-append-one (rl/raft-log-empty (list 1 2 3)) (rl/make-logentry 1 1 (rl/EntryNormal) d16)))
+                             (ht0 (match (rf/raft-restart (rl/make-persistentstate 1 (fx- ht-tm 1) 0 ht-lg) cfg 1) ((r/Ok x) x) (_ (error "ht0"))))
+                             (hp2 (match (rf/raft-restart (rl/make-persistentstate 2 (fx- ht-tm 1) 0 ht-lg) cfg 2) ((r/Ok x) x) (_ (error "hp2"))))
+                             (hp3 (match (rf/raft-restart (rl/make-persistentstate 3 (fx- ht-tm 1) 0 ht-lg) cfg 3) ((r/Ok x) x) (_ (error "hp3"))))
+                             (hi-term-ok
+                              (mv-let (hc1 hvrs _ha _hb) (rf/raft-step ht0 (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyTimeoutNow (rl/make-timeoutnow (fx- ht-tm 1) 2)))))
+                                (mv-let (hp2a hrv2 _hc _hd) (rf/raft-step hp2 (rf/InRpc (find-to hvrs 2)))
+                                  (mv-let (hp3a hrv3 _he _hf) (rf/raft-step hp3 (rf/InRpc (find-to hvrs 3)))
+                                    (mv-let (hl1 hars _hg _hh) (rf/raft-step hc1 (rf/InRpc (car hrv2)))
+                                      (mv-let (hl2 _hi _hj _hk) (rf/raft-step hl1 (rf/InRpc (car hrv3)))
+                                        (mv-let (hp2b hra2 _hl _hm) (rf/raft-step hp2a (rf/InRpc (find-to hars 2)))
+                                          (mv-let (hp3b hra3 _hn _ho) (rf/raft-step hp3a (rf/InRpc (find-to hars 3)))
+                                            (mv-let (hl3 _hp _hq _hr) (rf/raft-step hl2 (rf/InRpc (car hra2)))
+                                              (mv-let (hl4 _hs _ht _hu) (rf/raft-step hl3 (rf/InRpc (car hra3)))
+                                                (mv-let (_hl5 hr5 _hc5 _hp5) (rf/raft-step hl4 (rf/InPropose d16))
+                                                  (mv-let (hq1 _hq2 _hq3) (step-commit3 hl4 hp2b hp3b 29)
+                                                    (mv-let (_hqf hrf _hcf _hpf) (rf/raft-step hq1 (rf/InPropose d16))
+                                                      (and (match (rl/raftrpc-body (car hr5))
+                                                             ((rl/BodyAppendReq ar) (fx= (rl/appendreq-term ar) ht-tm)) (_ nil))
+                                                           (match (rl/raftrpc-body (car hrf))
+                                                             ((rl/BodyAppendReq ar) (fx= (rl/appendreq-term ar) ht-tm)) (_ nil))))))))))))))))
+                             ;; Compacted snap-index>0 cluster commits cleanly.
+                             (snap-ok
+                              (mv-let (s1 s2 s3) (step-commit3 l4 p2b p3b 40)
+                                (mv-let (c1 _r1 _k1 _p1) (rf/raft-step s1 (rf/InCompact 35 "S"))
+                                  (mv-let (c2 _r2 _k2 _p2) (rf/raft-step s2 (rf/InCompact 35 "S"))
+                                    (mv-let (c3 _r3 _k3 _p3) (rf/raft-step s3 (rf/InCompact 35 "S"))
+                                      (mv-let (z1 z2 z3) (step-commit3 c1 c2 c3 40)
+                                        (and (fx= (rf/raftnode-commit-index z1) 81)
+                                             (fx= (rf/raft-last-index z2) 81)
+                                             (fx= (rf/raft-last-index z3) 81)))))))))
+                        (and dc0-term-ok dc1-ok hi-term-ok snap-ok)))))))))))))
+
+;; Entry point: raises on any failure and returns exact marker when all safety & boundary checks pass.
+(def main () -> str
+  (cond
+    ((not (test-codec-and-ctor-boundaries)) (error "FAIL: codec and ctor boundaries"))
+    ((not (test-follower-safety-guards)) (error "FAIL: follower safety guards"))
+    ((not (test-leader-ack-and-propose-guards)) (error "FAIL: leader ack and propose guards"))
+    (t "RAFT_SAFETY_REGRESS_OK ALL_TESTS_PASSED")))
