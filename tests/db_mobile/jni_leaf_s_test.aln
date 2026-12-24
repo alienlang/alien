@@ -1349,6 +1349,8 @@
     "  CHK(legacy_chk(8, (int64_t)UINT32_MAX, 0, 0, 0) == INT32_MAX && legacy_chk(8, 7, 0, 0, 0) == 7, 65);\n"
     "  CHK(adm_jni_s_check_args(9, 1, 1, 2) == 0 && adm_jni_s_check_args(9, 1, 2, 2) == -1, 66);\n"
     "  CHK(adm_jni_s_check_args(9, 0, 0, 1) == -1, 66);\n"
+    "  CHK(adm_jni_s_check_args(9, 1, 3, 4) == 0, 209);\n"
+    "  CHK(adm_jni_s_check_args(9, INT32_MAX, 1, 128) == -1, 210);\n"
     "  CHK(legacy_chk(10, 1, 0, 0, 0) == 0 && legacy_chk(10, 2, 0, 0, 0) == 0, 67);\n"
     "  CHK(legacy_chk(10, 3, 0, 0, 0) == -1, 67);\n"
     "  /* Retired modes, including the old response check, fail closed. */\n"
@@ -1450,10 +1452,10 @@
     "                             int64_t *plan, int64_t *w) {\n"
     "  *w = 0;\n"
     "  if (adm_jni_s_bytes_plan(kind, plan) != 0) return -1;\n"
+    "  if (out_len < 0) return -1;\n"
     "  int64_t n = (plan[0] & 4) != 0 ? 3 : 1;\n"
-    "  if (n == 3 && out_len < 3) { *w = 1; return -1; }\n"
-    "  if ((plan[0] & 8) != 0 && out_len < 1) return -1;\n"
-    "  *w = n;\n"
+    "  *w = out_len >= n ? n : (out_len > 0);\n"
+    "  if (out_len < n && (n == 3 || (plan[0] & 8) != 0)) return -1;\n"
     "  if ((plan[0] & 128) != 0 && x < 0) return -1;\n"
     "  return (plan[0] & 32) == 0 ? 0 : legacy_chk(6, role, x, y, 0);\n"
     "}\n"
@@ -1461,12 +1463,9 @@
     "   fmt for every mode. */\n"
     "static int64_t ref_open_pre(int64_t mode, int64_t out_len, int64_t mm, int64_t ver, int64_t fmt, int64_t *w) {\n"
     "  *w = 0;\n"
-    "  if (mode < 1 || mode > 3) return -1;\n"
-    "  if (mode != 1 && out_len < 3) {\n"
-    "    if (mode == 3) *w = 1;\n"
-    "    return -1;\n"
-    "  }\n"
-    "  *w = 3;\n"
+    "  if (out_len < 0 || mode < 1 || mode > 3) return -1;\n"
+    "  *w = out_len >= 3 ? 3 : (mode == 3 && out_len > 0);\n"
+    "  if (mode != 1 && out_len < 3) return -1;\n"
     "  return legacy_chk(3, mm, ver, fmt, 1);\n"
     "}\n"
     "static uint64_t g_rng = 0x9E3779B97F4A7C15ULL;\n"
@@ -1519,6 +1518,16 @@
   (cat
     (unit-c-part4-ref)
     "static int test_shell_pre(void) {\n"
+    "  int64_t p[4] = { 0 };\n"
+    "  AdmOpenOptsV2 opts;\n"
+    "  uint8_t *o = (uint8_t *)&opts;\n"
+    "  CHK(adm_jni_s_bytes_pre(2, -2, 0, 0, 0, p) == -1 && p[3] == 0, 211);\n"
+    "  CHK(adm_jni_s_bytes_pre(0, 0, 0, 0, 0, p) == 0 && p[3] == 0, 212);\n"
+    "  CHK(adm_jni_s_bytes_pre(6, 0, 0, 0, 0, p) == -1 && p[3] == 0, 213);\n"
+    "  CHK(adm_jni_s_open_pre(o, 40, 1, -2, 0, 0, 0, 0, p) == -1 && p[0] == 0, 214);\n"
+    "  CHK(adm_jni_s_open_pre(o, 40, 1, 2, 0, 0, 0, 0, p) == 0 && p[0] == 0, 215);\n"
+    "  CHK(adm_jni_s_open_pre(o, 40, 3, 0, 0, 0, 0, 0, p) == -1 && p[0] == 0, 216);\n"
+    "  CHK(adm_jni_s_open_pre(o, 40, 2, 2, 0, 0, 0, 0, p) == -1 && p[0] == 0, 217);\n"
     "  static const int64_t sm[7] = {INT64_MIN, -1, 0, 1, 2, 3, INT64_MAX};\n"
     "  for (int64_t k = -2; k <= 11; k++)\n"
     "    for (int64_t ol = -1; ol <= 4; ol++)\n"
@@ -1544,7 +1553,7 @@
     "  CHK(adm_jni_s_bytes_pre(10, 3, 0, 0, 0, io) == -1 && io[0] == 9 && io[3] == 0, 207);\n"
     "  CHK(adm_jni_s_bytes_pre(-1, 3, 0, 0, 0, io) == -1 && io[3] == 0, 207);\n"
     "  CHK(adm_jni_s_bytes_pre(0, 0, 0, 0, 0, io) == 0 && io[0] == 513 && io[1] == -11, 208);\n"
-    "  CHK(io[2] == -2 && io[3] == 1, 208);\n"
+    "  CHK(io[2] == -2 && io[3] == 0, 208);\n"
     "  CHK(adm_jni_s_bytes_pre(4, 0, 0, 0, 0, io) == -1 && io[3] == 0, 118);\n"
     "  CHK(adm_jni_s_bytes_pre(5, 1, 0, 0, 0, io) == 0 && io[0] == 585 && io[3] == 1, 119);\n"
     "  CHK(adm_jni_s_bytes_pre(6, 2, 0, -1, -1, io) == -1 && io[3] == 1, 128);\n"
@@ -1554,14 +1563,14 @@
     "  CHK(adm_jni_s_bytes_pre(7, 3, 1, INT64_MAX, INT64_MAX, io) == 0 && io[3] == 3, 129);\n"
     "  /* Wave 12P creates: shell pin, name + request, -11/-2 maps, heap >= 0, sealed int[1] status precheck. */\n"
     "  CHK(adm_jni_s_bytes_pre(8, 0, 7, 0, -1, io) == 0 && io[0] == 643 && io[1] == -11 && io[2] == -2, 136);\n"
-    "  CHK(io[3] == 1 && adm_jni_s_bytes_pre(8, 0, 7, -1, 0, io) == -1 && io[3] == 1, 136);\n"
+    "  CHK(io[3] == 0 && adm_jni_s_bytes_pre(8, 0, 7, -1, 0, io) == -1 && io[3] == 0, 136);\n"
     "  CHK(adm_jni_s_bytes_pre(9, 0, 0, 0, 0, io) == -1 && io[3] == 0, 137);\n"
     "  CHK(adm_jni_s_bytes_pre(9, 0, 0, -1, 0, io) == -1 && io[3] == 0, 137);\n"
     "  CHK(adm_jni_s_bytes_pre(9, 1, -5, INT64_MAX, -9, io) == 0 && io[0] == 907 && io[3] == 1, 137);\n"
     "  CHK(adm_jni_s_open_pre(ub, 40, 0, 3, 1, 0, 0, 0, w) == -1 && w[0] == 0, 130);\n"
     "  CHK(adm_jni_s_open_pre(ub, 40, 4, 3, 1, 0, 0, 0, w) == -1 && w[0] == 0, 130);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 1, 0, 1, 0, 0, 0, w) == 0 && w[0] == 3, 131);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 1, 0, 1, 3, 0, 0, w) == -1 && w[0] == 3, 131);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 1, 0, 1, 0, 0, 0, w) == 0 && w[0] == 0, 131);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 1, 0, 1, 3, 0, 0, w) == -1 && w[0] == 0, 131);\n"
     "  CHK(adm_jni_s_open_pre(ub, 40, 2, 2, 1, 0, 0, 0, w) == -1 && w[0] == 0, 132);\n"
     "  CHK(adm_jni_s_open_pre(ub, 40, 3, 2, 1, 0, 0, 0, w) == -1 && w[0] == 1, 133);\n"
     "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 1, 2, 2, 2, w) == 0 && w[0] == 3, 134);\n"
@@ -1790,7 +1799,7 @@
 
 ;; adm_jni_s_seal_plan validation blocks as source text: the u60 id/floor check (at `ind` spaces) and the key checks.
 (def- seal-u60-src ((ind str)) -> str
-  (cat ind "(if (or (< group_id 0) (> group_id 1152921504606846975) (< min_gen 0) (> min_gen 1152921504606846975))\n"
+  (cat ind "(if (u> (bit-or group_id min_gen) 1152921504606846975)\n"
        ind "  (return -1))\n"))
 ;; adm_jni_s_seal_plan key-length checks as source text: corrupt (< -1) lengths, required did/ar, optional sy.
 (def- seal-keys-src () -> str
@@ -1816,7 +1825,7 @@
         (vec "(if (and (>= kind 4) (<= kind 7)) -11 -2)" "(if (>= kind 4) -11 -2)" "85"
              "PLAN kind=8 got=643,-11,-11")
         (vec "(and (!= (bit-and fl 128) 0) (< x 0))" "(and (!= (bit-and fl 128) 0) (< x -1))" "120"
-             "BYTES PRE k=8 ol=-1 ro=-9223372036854775808 x=-1 y=-9223372036854775808 got=0,1 want=-1,1")
+             "BYTES PRE k=8 ol=0 ro=-9223372036854775808 x=-1 y=-9223372036854775808 got=0,0 want=-1,0")
         (vec "(and (> sy 0) (!= sy 32))" "(and (> sy 1) (!= sy 32))" "140"
              "SEAL MISMATCH lens=32,32,1 got=2 want=-19")
         (vec "(or (!= did 32) (!= ar 32))" "(!= did 32)" "140" "SEAL MISMATCH lens=32,-1,-1 got=2 want=-19")
@@ -1868,18 +1877,14 @@
         (vec "fmt u 0 fmt)" "fmt u 0 verify)" "90" "")
         (vec "  (field-put! AdmJniOpenOpts defs u 0 0)\n" "" "91" "")
         (vec "  (field-put! AdmJniOpenOpts defs_len u 0 0)\n" "" "91" "")
-        (vec "(or (u> mmap 2)" "(or (u> mmap 3)" "121" "OPEN PRE m=1 ol=-1 mm=3 ve=0 fm=0 got=0,3 want=-1,3 same=0")
+        (vec "(or (u> mmap 2)" "(or (u> mmap 3)" "121" "OPEN PRE m=1 ol=0 mm=3 ve=0 fm=0 got=0,0 want=-1,0 same=0")
         (vec "(u> verify 2) (u> fmt 2)" "(u> verify 3) (u> fmt 2)" "121"
-             "OPEN PRE m=1 ol=-1 mm=0 ve=3 fm=0 got=0,3 want=-1,3 same=0")
+             "OPEN PRE m=1 ol=0 mm=0 ve=3 fm=0 got=0,0 want=-1,0 same=0")
         (vec "(u> verify 2) (u> fmt 2)" "(u> verify 2) (u> fmt 3)" "121"
-             "OPEN PRE m=1 ol=-1 mm=0 ve=0 fm=3 got=0,3 want=-1,3 same=0")
+             "OPEN PRE m=1 ol=0 mm=0 ve=0 fm=3 got=0,0 want=-1,0 same=0")
         (vec "(and (!= mode 1) (< out_len 3))" "(< out_len 3)" "92" "")
-        (vec "(and (!= mode 1) (< out_len 3))" "(and (!= mode 1) (< out_len 2))" "121"
-             (cat "OPEN PRE m=2 ol=2 mm=-9223372036854775808 ve=-9223372036854775808 "
-                  "fm=-9223372036854775808 got=-1,3 want=-1,0 same=1"))
-        (vec "(if (= mode 3) (ptr-put-i64! io 0 1))" "(ptr-put-i64! io 0 1)" "121"
-             (cat "OPEN PRE m=2 ol=-1 mm=-9223372036854775808 ve=-9223372036854775808 "
-                  "fm=-9223372036854775808 got=-1,1 want=-1,0 same=1"))
+        (vec "(and (!= mode 1) (< out_len 3))" "(and (!= mode 1) (< out_len 2))" "217" "")
+        (vec "(and (= mode 3) (> out_len 0))" "(> out_len 0)" "217" "")
         (vec "(< mode 1) (> mode 3)" "(< mode 1) (> mode 4)" "121"
              (cat "OPEN PRE m=4 ol=3 mm=-9223372036854775808 ve=-9223372036854775808 "
                   "fm=-9223372036854775808 got=-1,3 want=-1,0 same=1"))
@@ -1930,6 +1935,19 @@
         (vec "16777216 16777196" "16777215 16777196" "57" "REQ LEN n=16777216 plan=513 got=-1 want=0" "lib")
         (vec "16777216 16777196" "16777216 16777216" "57" "REQ LEN n=16777197 plan=1154 got=0 want=-1" "lib")
         (vec "16777216 16777196" "16777216 16777195" "57" "REQ LEN n=16777196 plan=1154 got=-1 want=0" "lib")))
+
+;; Drop each length guard independently. A zero-length optional output is not a failed JNI read.
+(def- region-mutants () -> (list (vec str))
+  (list (vec "(<= a 0) (< b a)" "(< a 0) (< b a)" "66" "" "lib")
+        (vec "(< b a) (>= b c)" "(< b 0) (>= b c)" "210" "" "lib")
+        (vec "(< b a) (>= b c)" "(< b a) (> b c)" "66" "" "lib")
+        (vec "(< out_len 0) (return -1))\n    (if (> out_len 0)" "(< out_len -2) (return -1))\n    (if (> out_len 0)"
+             "211" "")
+        (vec "(> out_len 0) (ptr-put-i64! io 3 1)" "(>= out_len 0) (ptr-put-i64! io 3 1)" "212" "")
+        (vec "(< out_len 0) (return -1))\n  (if (and (!= mode" "(< out_len -2) (return -1))\n  (if (and (!= mode"
+             "214" "")
+        (vec "(>= out_len 3) (ptr-put-i64! io 0 3)" "(>= out_len 2) (ptr-put-i64! io 0 3)" "215" "")
+        (vec "(and (= mode 3) (> out_len 0))" "(= mode 3)" "216" "")))
 
 ;; Pin distinct error, width, buffer, and wipe decisions to their first failing whitebox case.
 (def- post-mutants () -> (list (vec str))
@@ -2169,7 +2187,8 @@
                                           (list (cat "-I" inc-core) (cat "-I" inc-and))
                                           (vec (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")
                                                (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln"))
-                                          (append (post-mutants) (leaf-mutants) (open-leaf-mutants) (lib-leaf-mutants)
+                                          (append (region-mutants) (post-mutants) (leaf-mutants) (open-leaf-mutants)
+                                                  (lib-leaf-mutants)
                                                   (slot-leaf-mutants-a) (slot-leaf-mutants-b))
                                           0)
                         -1)))
