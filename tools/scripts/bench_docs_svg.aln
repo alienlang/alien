@@ -995,8 +995,9 @@
            (acc1 (emit-panel-frame p1 panel-y panel-w panel-h "Handwritten Lean 4 Proof LOC" p1-sub acc))
            (ext-note (cond
                        ((and (not (null alien-ext-ms)) (not (null alien-ext-loc)))
-                        (cat (fmt1 alien-ext-ms) " ms AST extraction ("
-                             (fmt-int-compact alien-ext-loc) " LOC)"))
+                        (cat (fmt1 alien-ext-ms) " ms AST: " (fmt-int-compact alien-ext-loc) " LOC"
+                             (if (pos-int-p (valid-nonneg-int (jget-raw alien-l "prelude_lean_loc")))
+                               " (+ shared prelude)" "")))
                        ((not (null alien-ext-ms))
                         (cat (fmt1 alien-ext-ms) " ms mechanical AST extraction"))
                        ((eq (jget-bool-tri alien-l "mechanical_extraction") 'true)

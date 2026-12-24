@@ -10,12 +10,13 @@
   <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">103 LOC</text>
   <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="96.0" width="69.6" height="11.0" rx="4" fill="#0f766e"/>
-  <text x="16.0" y="116.0" font-size="13.0" fill="#57606a">8.1 ms AST extraction (2,430 LOC)</text>
-  <text x="16.0" y="144.0" font-size="14.5" font-weight="600" fill="#57606a">C11 Machine Model</text>
-  <text x="370.0" y="144.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">524 LOC</text>
-  <rect x="16.0" y="151.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="151.0" width="354.0" height="11.0" rx="4" fill="#475569"/>
-  <text x="16.0" y="171.0" font-size="13.0" fill="#57606a">Manual heap + int64 UB model</text>
-  <rect x="16.0" y="370.0" width="354.0" height="30.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="389.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">80% less handwritten Lean</text>
+  <text x="16.0" y="116.0" font-size="13.0" fill="#57606a">5.2 ms AST extraction:</text>
+  <text x="16.0" y="132.5" font-size="13.0" fill="#57606a">72 LOC (+ shared prelude)</text>
+  <text x="16.0" y="160.5" font-size="14.5" font-weight="600" fill="#57606a">C11 Machine Model</text>
+  <text x="370.0" y="160.5" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">524 LOC</text>
+  <rect x="16.0" y="167.5" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="167.5" width="354.0" height="11.0" rx="4" fill="#475569"/>
+  <text x="16.0" y="187.5" font-size="13.0" fill="#57606a">Manual heap + int64 UB model</text>
+  <rect x="16.0" y="369.5" width="354.0" height="30.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="389.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">80% less handwritten Lean</text>
 </svg>

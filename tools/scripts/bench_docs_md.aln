@@ -841,6 +841,11 @@
            (ext-ms (valid-nonneg-float (jget-raw al-l "extraction_ms"))))
       (let-jints al-l
         ((al-ext-loc "extracted_lean_loc")
+         (al-pre-loc "prelude_lean_loc")
+         (al-pre-ms "prelude_lean_check_ms")
+         (al-ext-ms "lean_extract_check_ms")
+         (al-proof-ms "lean_proofs_check_ms")
+         (al-cold-ms "lean_total_check_ms")
          (al-ploc "proofs_lean_loc")
          (al-pcode "proofs_lean_code_loc")
          (al-tloc0 "total_lean_loc")
@@ -851,13 +856,14 @@
          (al-sorry "sorry_count"))
         (let-jints c-l
           ((c-ploc "model_and_proofs_lean_loc")
+           (c-cold-ms "lean_total_check_ms")
            (c-pcode "model_and_proofs_code_loc")
            (c-hyps "total_hypotheses_7_theorems")
            (c-proved "core_theorems_proved")
            (c-total "core_theorems_total")
            (c-sorry "sorry_count"))
           (let* ((al-tloc (if (and (null al-tloc0) (not (null al-ext-loc)) (not (null al-ploc)))
-                            (+ al-ext-loc al-ploc)
+                            (+ (+ al-ext-loc al-ploc) (if (null al-pre-loc) 0 al-pre-loc))
                             al-tloc0))
                  (r-hw0 (valid-pos-float (jget-raw ratios "c_vs_alien_handwritten_loc")))
                  (r-hw (if (and (not (null r-hw0)) (f64< r-hw0 1.0e9))
@@ -867,11 +873,15 @@
                  (r-hw-code (if (and (not (null r-hw-code0)) (f64< r-hw-code0 1.0e9))
                               r-hw-code0
                               (if (null r-hw-code0) (safe-nonneg-int-ratio c-pcode al-pcode) nil)))
+                 (ext-label (if (null al-pre-loc)
+                              " LOC auto"
+                              (cat " module-specific LOC auto-extracted + " (s/fmt-commas al-pre-loc)
+                                   " LOC in shared `AlienPrelude.lean`")))
                  (al-ext-cell (cond
                                 ((and (not (null ext-ms)) (not (null al-ext-loc)))
-                                 (cat "**" (fmt2 ext-ms) " ms** *(" (s/fmt-commas al-ext-loc) " LOC auto)*"))
+                                 (cat "**" (fmt2 ext-ms) " ms** *(" (s/fmt-commas al-ext-loc) ext-label ")*"))
                                 ((not (null ext-ms)) (cat "**" (fmt2 ext-ms) " ms**"))
-                                ((not (null al-ext-loc)) (cat "**" (s/fmt-commas al-ext-loc) " LOC auto**"))
+                                ((not (null al-ext-loc)) (cat "**" (s/fmt-commas al-ext-loc) ext-label "**"))
                                 (t "n/a")))
                  (c-mech (jget-bool-tri c-l "mechanical_extraction"))
                  (c-ext-cell (cond ((eq c-mech 'false) "manual") ((eq c-mech 'true) "automated") (t "n/a")))
@@ -942,8 +952,15 @@
                               (list al-ext-cell c-ext-cell ratio-ext-cell))
                             (md-bullet-zip "Handwritten Lean 4 proof/model LOC" lean-hdrs
                               (list al-hw-cell c-hw-cell r-hw-cell))
-                            (md-bullet-zip "Total Lean LOC (auto + handwritten)" lean-hdrs
+                            (md-bullet-zip "Total Lean LOC (including dependencies)" lean-hdrs
                               (list al-tloc-cell c-tloc-cell tloc-ratio-cell))
+                            (md-bullet-zip "Lean kernel check (cold)" (list "Alien" "C11 Machine Model")
+                              (list (if (or (null al-cold-ms) (null al-pre-ms) (null al-ext-ms) (null al-proof-ms))
+                                      "n/a"
+                                      (cat (s/fmt-commas al-cold-ms) " ms = " (s/fmt-commas al-pre-ms)
+                                           " ms shared prelude + " (s/fmt-commas al-ext-ms)
+                                           " ms extracted module (warm) + " (s/fmt-commas al-proof-ms) " ms proofs"))
+                                    (if (null c-cold-ms) "n/a" (cat (s/fmt-commas c-cold-ms) " ms"))))
                             (md-bullet-zip hyp-label lean-hdrs
                               (list al-hyp-cell c-hyp-cell r-hyp-cell))
                             (md-bullet-zip "Kernel result (`#print axioms`)" lean-hdrs

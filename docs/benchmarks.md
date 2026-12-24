@@ -2238,7 +2238,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
   - **Node.js:** no
   - **C11:** no
 - **Direct 1-to-1 Lean 4 extraction:**
-  - **Alien:** **YES (`8.07 ms`)**
+  - **Alien:** **YES (`5.23 ms`)**
   - **Erlang/OTP:** no
   - **Python:** no
   - **Rust:** no *(Charon/Aeneas)*
@@ -2251,17 +2251,20 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 #### Live Lean 4.36.0 Kernel Proof Comparison (7/7 Universal Theorems)
 
 - **Mechanical AST -> Lean 4 extraction:**
-  - **Alien:** **8.07 ms** *(2,430 LOC auto)*
+  - **Alien:** **5.23 ms** *(72 module-specific LOC auto-extracted + 2,453 LOC in shared `AlienPrelude.lean`)*
   - **C11 Machine Model:** manual
   - **Ratio (C11 / Alien):** automated
 - **Handwritten Lean 4 proof/model LOC:**
   - **Alien:** **103 LOC** *(77 code LOC)*
   - **C11 Machine Model:** 524 LOC *(433 code LOC)*
   - **Ratio (C11 / Alien):** **5.09x** *(5.62x code)*
-- **Total Lean LOC (auto + handwritten):**
-  - **Alien:** 2,533 LOC
+- **Total Lean LOC (including dependencies):**
+  - **Alien:** 2,628 LOC
   - **C11 Machine Model:** 524 LOC
-  - **Ratio (C11 / Alien):** 0.21x
+  - **Ratio (C11 / Alien):** 0.20x
+- **Lean kernel check (cold):**
+  - **Alien:** 33,405 ms = 30,634 ms shared prelude + 651 ms extracted module (warm) + 2,120 ms proofs
+  - **C11 Machine Model:** 2,786 ms
 - **Side-condition hypotheses (7 thms):**
   - **Alien:** **1** *(`k1 != k2` only)*
   - **C11 Machine Model:** 53 *(ptr/alias/frame/UB)*

@@ -3601,6 +3601,10 @@
 (def rv-crypto-modules-core ()
   (list
     (vec "AlienPrelude" 'prelude "bench/verify/AlienPrelude.lean" nil nil)
+    ;; Optional paired imports in mobile proofs must also pass the isolated --verify-acr-file gate.
+    (vec "MlMobileQuantContracts" 'extracted "bench/verify/ml_mobile/MlMobileQuantContracts.lean" "lib/ml_mobile/verify_quant.aln" nil)
+    (vec "MlMobileLayoutContracts" 'extracted "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" "lib/ml_mobile/verify_layout.aln" nil)
+    (vec "MlMobilePlanContracts" 'extracted "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "lib/ml_mobile/verify_plan.aln" nil)
     (vec "AlienTypedPrelude" 'support-lib "bench/verify/AlienTypedPrelude.lean" nil nil)
     (vec "AlienSimp" 'tactic-pack "bench/verify/AlienSimp.lean" nil nil)
     (vec "Field25519Extracted" 'extracted "bench/verify/crypto/Field25519Extracted.lean" "lib/crypto_field25519.aln"
@@ -6465,14 +6469,20 @@
         (t nil)))))
 
 ;; Strictly validate the optional `; validators PASS: <item> + <item> ...` suffix on an IR-VERIFY PASS line.
-;; Rejects empty bodies, chained ";" clauses, malformed items, or any FAIL/ERROR/SKIP/contradictory token.
+;; The live verifier may append one final `; N wasm-fs cases` with a positive count. No other clauses.
 (def rv-ir-validators-suffix-ok-p (sfx)
   (if (not (s/starts-with sfx "; validators PASS: "))
     nil
-    (let* ((body (s/trim (sub sfx 19 (len sfx))))
+    (let* ((end (len sfx))
+           (sep (string-find sfx ";" 19))
+           (body (s/trim (sub sfx 19 (if (fx< sep 0) end sep))))
            (low (string-downcase body)))
       (and (fx> (len body) 0)
-           (not (s/contains body ";"))
+           (or (fx< sep 0)
+               (and (string-eq-at sfx sep "; ")
+                    (let* ((start (fx+ sep 2)) (stop (rv-scan-digits sfx start end)))
+                      (and (fx> stop start) (not (fx= (byte sfx start) 48))
+                           (equal (sub sfx stop end) " wasm-fs cases")))))
            (not (s/contains low "fail"))
            (not (s/contains low "error"))
            (not (s/contains low "skip"))
@@ -7222,6 +7232,13 @@
                "IR verifier line with valid validators PASS suffix must pass"))
          (ok (rv-st-check ok (not (null (rv-parse-ir-verify-line (cat ir-sk "; validators PASS: alloc-cases=20"))))
                "IR verifier SKIPPED line with valid validators PASS suffix must pass"))
+         (wasm-head (cat ir-base "; validators PASS: alloc-cases=20; "))
+         (ok (rv-st-check ok (not (null (rv-parse-ir-verify-line (cat wasm-head "217 wasm-fs cases"))))
+                          "live wasm-fs case count must parse"))
+         (ok (rv-st-check ok (and (null (rv-parse-ir-verify-line (cat wasm-head "0 wasm-fs cases")))
+                                  (null (rv-parse-ir-verify-line (cat wasm-head "17x wasm-fs cases")))
+                                  (null (rv-parse-ir-verify-line (cat wasm-head "217 wasm-fs cases; FAIL"))))
+                          "malformed or contradictory wasm-fs suffix accepted"))
          (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: alloc-cases=20; validators FAIL: boom")))
                "IR verifier line with chained validators FAIL clause must be rejected"))
          (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: alloc-cases=20 + scaling(x)=FAIL")))
@@ -8777,18 +8794,36 @@
 (def rv-extraction-runs (env-map)
   (if (rv-gate-mode-p env-map) 1 5))
 
-;; Fail closed unless the fresh extraction at fresh-path equals the checked-in bench/verify/alien_extracted.lean byte
-;; for byte, so the tracked file can never drift from verif_targets.aln. Returns ('ok . nil) or ('err . msg).
-(def rv-check-extracted-fresh (verify-dir fresh-path) (!fs-ro !exec !try)
-  (let ((fr (rv-read-nonlink-file fresh-path))
-        (ck (rv-read-nonlink-file (sh/path-join verify-dir "alien_extracted.lean"))))
+;; Only the freshly generated private files are later audited and compiled.
+(def rv-check-extracted-fresh (verify-dir fresh-path flags) (!fs-ro !exec !try)
+  (let* ((base (sh/basename fresh-path))
+         (fr (rv-read-nonlink-file fresh-path))
+         (ck (rv-read-nonlink-file (sh/path-join verify-dir base))))
     (cond
       ((not (car fr)) (cons 'err (cat "cannot read fresh extraction " fresh-path ": " (cdr fr))))
-      ((not (car ck)) (cons 'err (cat "cannot read bench/verify/alien_extracted.lean: " (cdr ck))))
+      ((not (car ck)) (cons 'err (cat "cannot read bench/verify/" base ": " (cdr ck))))
       ((not (equal (cdr fr) (cdr ck)))
-       (cons 'err (cat "bench/verify/alien_extracted.lean is stale: it differs from a fresh alien-lean extraction of"
-                       " bench/verify/verif_targets.aln (regenerate with build/alien-lean --file"
-                       " bench/verify/verif_targets.aln --out bench/verify/alien_extracted.lean)")))
+       (cons 'err (cat "bench/verify/" base " is stale (regenerate with build/alien-lean " flags
+                       " --out bench/verify/" base ")")))
+      (t (cons 'ok nil)))))
+
+(def rv-check-workload-sources (verify-dir alien-lean extracted prelude timeout-s) (!fs !exec !try)
+  (let ((r (sh/exec-timeout timeout-s nil (list alien-lean "--emit-prelude" "--out" prelude) "")))
+    (if (not (fx= (at r 0) 0))
+      (cons 'err (cat "alien-lean --emit-prelude failed: " (at r 1) (at r 2)))
+      (let ((pr (rv-check-extracted-fresh verify-dir prelude "--emit-prelude")))
+        (if (eq (car pr) 'ok)
+          (rv-check-extracted-fresh verify-dir extracted
+            "--file bench/verify/verif_targets.aln --module AlienExtracted --import-prelude")
+          pr)))))
+
+(def rv-check-workload-output (label result)
+  (let ((out (rv-combine-out-err result)))
+    (cond
+      ((or (s/contains out "sorryAx") (s/contains out "uses 'sorry'") (s/contains out "uses `sorry`"))
+       (cons 'err (cat label ": sorry/sorryAx appeared in Lean output!")))
+      ((s/contains (string-downcase out) "warning:")
+       (cons 'err (cat label ": Lean emitted warnings:\n" out)))
       (t (cons 'ok nil)))))
 
 ;; Run timed extraction of verif_targets.aln via alien-lean rem times; returns (ok . #(med-ms stats)) or (err . msg).
@@ -8797,7 +8832,8 @@
     (cons 'ok (vec (rv-round-ms-2 (s/median-f64 times)) last-stats))
     (let* ((t0 (sys-time-ns))
            (res (sh/exec-timeout timeout-s nil
-                  (list alien-lean "--file" verif-targets "--out" extracted-lean "--module" "AlienExtracted" "--stats")
+                  (list alien-lean "--file" verif-targets "--out" extracted-lean "--module" "AlienExtracted"
+                        "--import-prelude" "--stats")
                   ""))
            (t1 (sys-time-ns))
            (rc (at res 0)))
@@ -9399,6 +9435,8 @@
          (verif-targets (sh/path-join verify-dir "verif_targets.aln"))
          (vt-elf (sh/path-join tmp-dir "verif_targets.elf"))
          (extracted-lean (sh/path-join tmp-dir "alien_extracted.lean"))
+         (prelude-lean (sh/path-join tmp-dir "AlienPrelude.lean"))
+         (prelude-olean (sh/path-join tmp-dir "AlienPrelude.olean"))
          (extracted-olean (sh/path-join tmp-dir "alien_extracted.olean"))
          (opt-rules-olean (sh/path-join tmp-dir "alien_opt_rules.olean"))
          (compiler-proofs-olean (sh/path-join tmp-dir "alien_compiler_proofs.olean"))
@@ -9434,7 +9472,7 @@
                                  (ext-n (rv-extraction-runs env-map))
                                  (ext-r0 (rv-time-extraction-loop alien-lean verif-targets extracted-lean step-timeout ext-n nil ""))
                                  (ext-r (if (eq (car ext-r0) 'ok)
-                                          (let ((fr (rv-check-extracted-fresh verify-dir extracted-lean)))
+                                          (let ((fr (rv-check-workload-sources verify-dir alien-lean extracted-lean prelude-lean step-timeout)))
                                             (if (eq (car fr) 'ok) ext-r0 fr))
                                           ext-r0)))
                             (if (not (eq (car ext-r) 'ok))
@@ -9444,6 +9482,7 @@
                                      (snap-dir (sh/path-join tmp-dir "lean_snap"))
                                      (mk-snap (and (sh/mkdir-p snap-dir) (sh/chmod "700" snap-dir)))
                                      (audit-specs (list
+                                                    (vec "alien_prelude" prelude-lean)
                                                     (vec "extracted" extracted-lean)
                                                     (vec "alien_proofs" alien-proofs)
                                                     (vec "c_proofs" c-proofs)
@@ -9515,7 +9554,7 @@
                                                      (w1-core (list
                                                                 (vec "suite:actor_sandbox_proofs" (list lean-bin "-j" hj (get snap-map "actor_sandbox_proofs")) nil nil step-timeout)
                                                                 (vec "suite:compiler_proofs" (list lean-bin "-j" hj "-R" snap-dir "-o" compiler-proofs-olean (get snap-map "compiler_proofs")) nil nil step-timeout)
-                                                                (vec "extracted" (list lean-bin "-j" hj "-R" snap-dir "-o" extracted-olean (get snap-map "extracted")) nil nil step-timeout)
+                                                                (vec "alien_prelude" (list lean-bin "-j" hj "-DwarningAsError=true" "-R" snap-dir "-o" prelude-olean (get snap-map "alien_prelude")) nil nil step-timeout)
                                                                 (vec "suite:opt_rules" (list lean-bin "-j" hj "-R" snap-dir "-o" opt-rules-olean (get snap-map "opt_rules")) nil nil step-timeout)
                                                                 (vec "suite:gc_hamt_proofs" (list lean-bin "-j" mj (get snap-map "gc_hamt_proofs")) nil nil step-timeout)
                                                                 (vec "ir_o1_prep" (list compiler "--call" "xa-dump-air-lean-to" "--aln-file-arg" verif-targets "--arg" ir-o1-lean) nil nil step-timeout)
@@ -9548,6 +9587,8 @@
                                                                w1-st))
                                                      (init-specs (append heavy-first (append w1-cfg mac-specs)))
                                                      (wait-entries (list
+                                                                     (vec (list "alien_prelude")
+                                                                          (vec "extracted" (list lean-bin "-j" hj "-DwarningAsError=true" "-R" snap-dir "-o" extracted-olean (get snap-map "extracted")) lp-ap nil step-timeout))
                                                                      (vec (list "suite:compiler_proofs" "ir_o1_prep")
                                                                           (vec "live_ir_o1" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o1-lean) lp-ir nil step-timeout))
                                                                      (vec (list "suite:compiler_proofs" "ir_o2_prep")
@@ -9581,8 +9622,9 @@
                                                             (print "[OK] bench/verify/verif_targets.aln passed native pure-by-default compilation")
                                                             (print (cat "  Extraction (" (if (rv-gate-mode-p env-map) "1 run, gate mode" "median of 5") "): "
                                                                         (f64->str extract-ms) " ms | " ext-stats))
-                                                            (print "[OK] bench/verify/alien_extracted.lean matches a fresh extraction of verif_targets.aln")
-                                                            (let* ((r-ext (get rmap "extracted"))
+                                                            (print "[OK] AlienPrelude.lean and alien_extracted.lean match fresh alien-lean output")
+                                                            (let* ((r-pre (get rmap "alien_prelude"))
+                                                                   (r-ext (get rmap "extracted"))
                                                                    (r-c (get rmap "c_proofs"))
                                                                    (r-laws (get rmap "builtin_laws"))
                                                                    (r-ir1-p (get rmap "ir_o1_prep"))
@@ -9598,6 +9640,8 @@
                                                                                     rmap 0))
                                                                    (live-macro-ms (rv-round-ms-2 (f64+ mac-static-ms (f64 mac-probe-max)))))
                                                               (cond
+                                                                ((not (fx= (at r-pre 1) 0))
+                                                                 (cons 'err (cat "Lean failed on AlienPrelude.lean (exit " (str (at r-pre 1)) ")\n" (at r-pre 2) (at r-pre 3))))
                                                                 ((not (fx= (at r-ext 1) 0))
                                                                  (cons 'err (cat "Lean failed on alien_extracted.lean (exit " (str (at r-ext 1)) ")\n" (at r-ext 2) (at r-ext 3))))
                                                                 ((not (eq (car sw1-rc) 'ok)) sw1-rc)
@@ -9663,8 +9707,10 @@
         ir-o1-lean ir-o2-lean oc-lean ir1-info ir2-info oc-stripped
         rmap1 rmap2)
   (!io !fs !exec !try)
-  (let* ((r-ext (get rmap1 "extracted"))
-         (ext-out (rv-combine-out-err r-ext))
+  (let* ((r-pre (get rmap1 "alien_prelude"))
+         (pre-check (rv-check-workload-output "AlienPrelude.lean" r-pre))
+         (r-ext (get rmap1 "extracted"))
+         (ext-check (rv-check-workload-output "alien_extracted.lean" r-ext))
          (extract-lean-ms (at r-ext 4))
          (r-c (get rmap1 "c_proofs"))
          (cp-out (rv-combine-out-err r-c))
@@ -9675,12 +9721,11 @@
          (r-ir2 (get rmap2 "live_ir_o2"))
          (r-oc (get rmap2 "opt_cert")))
     (progn
-      (print (cat "  Lean 4 kernel check (alien_extracted.lean): " (str extract-lean-ms) " ms | exit=0"))
+      (print (cat "  Lean 4 kernel check (AlienPrelude.lean): " (str (at r-pre 4)) " ms | exit=0"))
+      (print (cat "  Lean 4 kernel check (alien_extracted.lean, warm): " (str extract-lean-ms) " ms | exit=0"))
       (cond
-        ((or (s/contains ext-out "sorryAx") (s/contains ext-out "uses 'sorry'") (s/contains ext-out "uses `sorry`"))
-         (cons 'err "alien_extracted.lean: sorry/sorryAx appeared in Lean output!"))
-        ((s/contains (string-downcase ext-out) "warning:")
-         (cons 'err (cat "alien_extracted.lean: Lean emitted warnings:\n" ext-out)))
+        ((eq (car pre-check) 'err) pre-check)
+        ((eq (car ext-check) 'err) ext-check)
         (t
          ;; c_model_proofs.lean audits every one of its 17 public theorems: full coverage is required, and every
          ;; audited theorem must report exactly once under its exact name.
@@ -9865,7 +9910,7 @@
                                   (put "alien_extract_stats" ext-stats)
                                   (put "alien_extract_lean_ms" extract-lean-ms)
                                   (put "alien_proofs_lean_ms" proofs-lean-ms)
-                                  (put "alien_total_lean_ms" (+ extract-lean-ms proofs-lean-ms))
+                                  (put "prelude_lean_check_ms" (at (get rmap1 "alien_prelude") 4))
                                   (put "c_model_lean_ms" c-lean-ms)
                                   (put "alien_sorry_count" 0)
                                   (put "alien_sorry_ax_count" alien-sorry-ax)
@@ -9941,6 +9986,7 @@
                                               "--root" root
                                               "--timings-json" timings-json
                                               "--extracted-lean" extracted-lean
+                                              "--prelude-lean" (sh/path-join tmp-dir "AlienPrelude.lean")
                                               "--out" (if (rv-gate-mode-p env-map)
                                                         (sh/path-join tmp-dir "verif_results.json")
                                                         (sh/path-join verify-dir "verif_results.json")))
