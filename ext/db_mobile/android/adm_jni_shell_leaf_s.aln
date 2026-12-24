@@ -68,6 +68,18 @@
   (field-put! AdmJniOpenOpts fmt u 0 fmt)
   (return 0))
 
+;; Successful DB publication consumes the shell pin (word 1). On exhaustion keep it live through close, but
+;; suppress both open flags (status[1..2] after the 32-byte pin). Use ordinary, unaligned-safe slice stores.
+(def adm_jni_s_publish_post ((handle i64) (frame (slice u8 mut))) -> i64
+  (if (or (slice-null? frame) (< (len frame) 44)) (return -1))
+  (if (!= handle 0)
+    (progn
+      (put-u64! frame 8 0)
+      (return 0)))
+  (put-u32! frame 36 0)
+  (put-u32! frame 40 0)
+  (return -11))
+
 ;; Plan sealed-key copies into AdmJniSealKeys `k` from Java lengths lens[0..2] (did, ar, sy; 0 or -1 = NULL array):
 ;; checks u60 group_id/min_gen, then did/ar (32B required) and sy (32B, or absent/empty to skip) in order, and
 ;; points AdmSealKeyConfig (words 12..19 of `k`: did@0, ar@32, sy@64, cfg@96; 160B) at the key buffers, with

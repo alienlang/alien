@@ -177,7 +177,7 @@
                      "adm_jni_s_bytes_pre" "adm_jni_s_open_pre" "adm_jni_s_call_pre" "adm_jni_s_seal_plan"
                      "adm_jni_s_slot_op" "adm_jni_s_bytes_post" "adm_jni_s_wipe_inputs(" "adm_jni_s_wipe("
                      "ADM_JNI_DB_CLOSE_END" "ADM_JNI_UNPIN" "AdmJniPin" "AdmJniCall"
-                     "adm_jni_s_pin_plan(" "adm_jni_s_wipe_aligned(")
+                     "adm_jni_s_pin_plan(" "adm_jni_s_wipe_aligned(" "adm_jni_s_publish_post(")
                (list "GetByteArrayElements" "GetPrimitiveArrayCritical" "GetStringUTFChars" "#pragma weak")))
          (f2 (audit-file root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"
                (list "Executors.newSingleThreadExecutor" "no_backup" "AlienDB-Mobile-v1"
@@ -1821,7 +1821,7 @@
              "if (c->pin.shell != NULL && c->pin.is_shell == 0) (void)locked_op" "97")
         (vec "if (c->pin.shell != NULL) (void)locked_op"
              "if (c->pin.shell != NULL && c->pin.is_shell != 0) (void)locked_op" "33")
-        (vec "            c.pin.shell = NULL;\n" "" "97")
+        (vec "rc = (int32_t)adm_jni_s_publish_post" "rc = handle ? ADM_OK : (int32_t)adm_jni_s_publish_post" "97")
         (vec "    call_end(&c);\n    if (write_region(env, out_flags" "    if (write_region(env, out_flags" "26")
         (vec "    call_end(&c);\n    if (write_region(env, out," "    if (write_region(env, out," "33")
         (vec "    call_end(&c);\n    jsize n" "    jsize n" "35")
@@ -1834,7 +1834,7 @@
         (vec "WIPE_INPUTS(c, plan[0]);" "if (c.pin.shell) WIPE_INPUTS(c, plan[0]);" "84")
         (vec "sizeof((c).keys.key))" "0)" "82")
         (vec "sizeof((c).keys.key))" "sizeof((c).keys.key[0]))" "82")
-        (vec "        if (c->pin.resp == NULL) rc = ADM_ERR_CAPACITY_EXCEEDED;\n" "" "104")
+        (vec "        if (c->pin.resp == NULL) return ADM_ERR_CAPACITY_EXCEEDED;\n" "" "104")
         (vec "(plan & ADM_JNI_PLAN_RESP) != 0 && c->pin.resp == NULL)" "(plan & ADM_JNI_PLAN_RESP) != 0)" "112")
         (vec "(plan & ADM_JNI_PLAN_RESP) != 0 && c" "op == ADM_JNI_PIN_DB && c" "5")
         (vec "locked_op(op, handle," "locked_op(op == ADM_JNI_PIN_DB ? ADM_JNI_PIN_SHELL : ADM_JNI_PIN_DB, handle," "2")
@@ -1858,7 +1858,7 @@
         (vec "(void *)(uintptr_t)p->handle)" "p->dbh)" "20")
         (vec "{ (int64_t)from_lsn, (int64_t)to_lsn }" "{ (int64_t)to_lsn, (int64_t)from_lsn }" "20")
         (vec "    if (handle != 0) (void)close_db_impl(NULL, handle, NULL);\n" "" "60")
-        (vec "            (void)adm_db_close(dbh);\n" "" "25")
+        (vec "else (void)adm_db_close(dbh);" "" "25")
         (vec "    if (rc == ADM_OK && dbh == NULL) rc = ADM_ERR_IO;\n" "" "72")
         (vec "write_region(env, out_range, -2, io + 1) ? ADM_ERR_IO : lost;"
              "write_region(env, out_range, -2, io + 1) ? ADM_OK : lost;" "123")
@@ -1898,9 +1898,16 @@
         (vec "kind == SC_DESTROY_DB ? NULL : obj" "obj" "13")
         (vec "kind == SC_DESTROY_DB ? NULL : obj" "NULL" "3")
         (vec "op, handle, owner, io)" "op, owner, handle, io)" "1")
-        (vec "            c.status[1] = c.status[2] = 0;\n" "" "25")
+        (vec "rc = (int32_t)adm_jni_s_publish_post"
+             "rc = !handle ? ADM_ERR_CAPACITY_EXCEEDED : (int32_t)adm_jni_s_publish_post" "25")
+        (vec "adm_jni_s_publish_post(handle," "adm_jni_s_publish_post(0," "6")
+        (vec "adm_jni_s_publish_post(handle," "adm_jni_s_publish_post(c.pin.handle," "25")
+        (vec "adm_jni_s_publish_post(handle, (uint8_t *)&c, sizeof(c))"
+             "adm_jni_s_publish_post(handle, (uint8_t *)&c, sizeof(c.pin))" "6")
         (vec "    c->req_len = (size_t)n;\n" "" "5")
-        (vec "if (rc != ADM_OK || n == 0) return rc;" "if (n == 0) return rc;" "104")))
+        (vec "if (c->pin.resp == NULL) return ADM_ERR_CAPACITY_EXCEEDED;"
+             "if (c->pin.resp == NULL) rc = ADM_ERR_CAPACITY_EXCEEDED;" "104"
+             "return pending(env) ? ADM_ERR_BAD_ARG : ADM_OK;" "return pending(env) ? ADM_ERR_BAD_ARG : rc;")))
 
 ;; Wave 14E shell-create rollback mutants: a published handle after a failed status write, or a leaked core shell or
 ;; table slot.
