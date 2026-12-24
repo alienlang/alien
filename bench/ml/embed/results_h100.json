@@ -1,18 +1,330 @@
 {
   "benchmark": "alien-embed-h100",
   "benchmark_scope": "synthetic_block_stack_matched_seq_dist",
-  "provenance": {"base_commit":"a430563622e47b60130360616ebe342516f33196","code_commit":"wave2a-pure-aln-on-a430563622e4","dirty_tree":false,"source_tree_sha256":"149fd03b125aa766d8c153c91b4637da651afc8634480d4b25ddae2974b4d768","script_sha256":"912f6d1ac973742d65fa0668d31eff1e38d2aa799018377820fd4f5f690d9046","lib1_sha256":"17a0f0359dc52502cfb7e0b401a6c2e5543df6b506f60b4cc50cfe6031bef7d3","lib2_sha256":"00ca533cac935ee1b2c8007268a420fe347f506273cc7f0cec10231462e159dc","sanity_bin_sha256":"92070311012d6f51633b979dfb878493838a180d71299f539e8cd690db9fd55d","build_flags":"alien --lib -O2 --strict-c-abi --lib-prefix h100b2_ --out-obj + cc -std=c11 -O2 -fPIC -fvisibility=hidden -Wl,-z,nodelete (Pure .aln -> PTX 8.5 sm_90a)","nvcc_version":"pure-aln (Batch 2); nvcc 12.8 (Batch 1)","lib1_compiler":"nvcc 12.8 (Batch 1)","lib1_build_flags":"-O3 -std=c++17 -arch=sm_90a","lib2_compiler":"Pure-Alien .aln -> PTX 8.5 sm_90a","lib2_build_flags":"alien --lib -O2 --strict-c-abi --lib-prefix h100b2_ --out-obj + cc -std=c11 -O2 -fPIC -fvisibility=hidden -Wl,-z,nodelete (Pure .aln -> PTX 8.5 sm_90a)","gpu":"NVIDIA H100","compute_capability":"9.0","python_version":"3.14.10","torch_version":"2.17.0a0","torch_cuda_version":"13.3.0","triton_version":"3.8.0","version_note":"stripped internal build suffix after '+' for Pure-OSS hygiene","selected_suites":["2"],"torch_compile_enabled":true,"rng_policy":"per-suite deterministic seed (42 + suite_id), invariant to --suites split","source_tree_hash_recipe":"sha256 over sorted(ext/ml/hopper/* + lib/common_util.aln + lib/ml/cuda_ptx_util.aln + lib/ml/cuda_hopper_sm90a_isa.aln) encoded as path\\0bytes\\0","classification_statistic":"median_ms","tie_band":[0.98,1.02],"timing_protocol":"interleaved counterbalanced A-B-B-A CUDA Graph with 256 MiB L2 eviction once per inner-replay sample group (per-suite inner_replays_per_evict recorded in each entry)"},
+  "provenance": {
+    "base_commit": "eb1367c55563718066123f18131a5604271f7904",
+    "code_commit": "ce47dd8b4a14077911a647ecbdd1ca6e652aeb96",
+    "dirty_tree": false,
+    "source_tree_sha256": "50ae85895ee205aab49dc333894ccc829af54e1b7223e3c590a33d123a5e5847",
+    "script_sha256": "912f6d1ac973742d65fa0668d31eff1e38d2aa799018377820fd4f5f690d9046",
+    "lib1_sha256": "1f107ade269cd04bcebd358a7a475553ee2e2878f870069194c3dbc45a163ee6",
+    "lib2_sha256": "06d5a3b1f26b5606bd125554d2988da7a7aa4a41be8cc776935ea534a2ced2f4",
+    "sanity_bin_sha256": "446afd3683dfceadb2f2f419ee6daa8c9ef2bfcd8ac99cb03de4e0c8cee6f0af",
+    "build_flags": "alien --lib -O2 --strict-c-abi --lib-prefix h100b2_ --out-obj + cc -std=c11 -O2 -fPIC -fvisibility=hidden -Wl,-z,nodelete (Pure .aln -> PTX 8.5 sm_90a)",
+    "nvcc_version": "pure-aln (Batch 1 + Batch 2)",
+    "lib1_compiler": "Pure-Alien .aln -> PTX 8.5 sm_90a",
+    "lib1_build_flags": "alien --lib -O2 --strict-c-abi --lib-prefix h100b1_ --out-obj + cc -std=c11 -O2 -fPIC -fvisibility=hidden -Wl,-z,nodelete (Pure .aln -> PTX 8.5 sm_90a)",
+    "lib2_compiler": "Pure-Alien .aln -> PTX 8.5 sm_90a",
+    "lib2_build_flags": "alien --lib -O2 --strict-c-abi --lib-prefix h100b2_ --out-obj + cc -std=c11 -O2 -fPIC -fvisibility=hidden -Wl,-z,nodelete (Pure .aln -> PTX 8.5 sm_90a)",
+    "gpu": "NVIDIA H100",
+    "compute_capability": "9.0",
+    "python_version": "3.14.11",
+    "torch_version": "2.17.0a0",
+    "torch_cuda_version": "13.3.0",
+    "triton_version": "3.8.0",
+    "version_note": "stripped internal build suffix after '+' for Pure-OSS hygiene",
+    "selected_suites": [
+      "2",
+      "3"
+    ],
+    "torch_compile_enabled": true,
+    "rng_policy": "per-suite deterministic seed (42 + suite_id), invariant to --suites split",
+    "source_tree_hash_recipe": "sha256 over sorted(ext/ml/hopper/* + lib/common_util.aln + lib/ml/cuda_ptx_util.aln + lib/ml/cuda_hopper_sm90a_isa.aln) encoded as path\\0bytes\\0",
+    "classification_statistic": "median_ms",
+    "tie_band": [
+      0.98,
+      1.02
+    ],
+    "timing_protocol": "interleaved counterbalanced A-B-B-A CUDA Graph with 256 MiB L2 eviction once per inner-replay sample group (per-suite inner_replays_per_evict recorded in each entry)"
+  },
   "precision": "bfloat16",
   "baselines_note": "Synthetic shared-weight RMSNorm/SwiGLU block-stack matching layer count, dimensions (Vision-SigLIP2 uses synthetic Dh=64 proxy vs model Dh=72), and ragged length distribution. Causal right-padded baselines pass is_causal=True with attn_mask=None to unlock native FA2/cuDNN SDPA. vLLM is not installed in this H100 environment; comparisons are live interleaved A-B-B-A vs PyTorch HF-padded CG, tuned-bucket exact-repacked length-sorted CG, and torch.compile sorted CG.",
-  "summary_vs_padded_cg": {"win":5,"tie":1,"loss":0},
-  "summary_vs_sorted_cg": {"win":5,"tie":0,"loss":1},
-  "summary_vs_sorted_compile_cg": {"win":1,"tie":1,"loss":4},
+  "summary_vs_padded_cg": {
+    "win": 6,
+    "tie": 0,
+    "loss": 0
+  },
+  "summary_vs_sorted_cg": {
+    "win": 6,
+    "tie": 0,
+    "loss": 0
+  },
+  "summary_vs_sorted_compile_cg": {
+    "win": 6,
+    "tie": 0,
+    "loss": 0
+  },
   "offline_workloads": [
-    {"workload":"Text-200","model_architecture_template":"Qwen/Qwen3-Embedding-0.6B","docs_per_pass":512,"tokens_per_pass":102400,"sorted_chunk_bs":64,"alien_embed":{"ms":235.237,"qps":2176.5,"tok_per_sec":435306.0,"kv_cache_bytes":0},"alien_paired_sorted_ms":235.9,"pytorch_hf_padded_cg":{"ms":255.427,"qps":2004.5,"tok_per_sec":400898.0},"pytorch_sorted_cg":{"ms":256.0,"qps":2000.0,"tok_per_sec":400000.0},"pytorch_sorted_compile_cg":{"ms":220.377,"alien_paired_ms":235.244,"speedup_x":0.937,"classification":"loss"},"speedup_vs_pytorch_padded_cg":1.086,"speedup_vs_pytorch_sorted_cg":1.085,"classification_vs_padded":"win","classification_vs_sorted":"win","inner_replays_per_evict":1,"parity_vs_padded":{"cos":0.999947,"rel_l2":0.010273,"max_abs":0.003418},"parity_vs_sorted":{"cos":0.999947,"rel_l2":0.010273,"max_abs":0.003418},"status":"Active WIP (optimization in progress)"},
-    {"workload":"Text-Mixed","model_architecture_template":"Qwen/Qwen3-Embedding-0.6B","docs_per_pass":512,"tokens_per_pass":134836,"sorted_chunk_bs":32,"alien_embed":{"ms":318.004,"qps":1610.0,"tok_per_sec":424007.0,"kv_cache_bytes":0},"alien_paired_sorted_ms":317.035,"pytorch_hf_padded_cg":{"ms":643.977,"qps":795.1,"tok_per_sec":209380.0},"pytorch_sorted_cg":{"ms":362.268,"qps":1413.3,"tok_per_sec":372200.0},"pytorch_sorted_compile_cg":{"ms":313.111,"alien_paired_ms":318.221,"speedup_x":0.984,"classification":"tie"},"speedup_vs_pytorch_padded_cg":2.025,"speedup_vs_pytorch_sorted_cg":1.143,"classification_vs_padded":"win","classification_vs_sorted":"win","inner_replays_per_evict":1,"parity_vs_padded":{"cos":0.999946,"rel_l2":0.010385,"max_abs":0.003906},"parity_vs_sorted":{"cos":0.999946,"rel_l2":0.010385,"max_abs":0.003906}},
-    {"workload":"Text-450","model_architecture_template":"Qwen/Qwen3-Embedding-0.6B","docs_per_pass":256,"tokens_per_pass":115200,"sorted_chunk_bs":64,"alien_embed":{"ms":294.054,"qps":870.6,"tok_per_sec":391765.0,"kv_cache_bytes":0},"alien_paired_sorted_ms":293.658,"pytorch_hf_padded_cg":{"ms":303.317,"qps":844.0,"tok_per_sec":379801.0},"pytorch_sorted_cg":{"ms":303.941,"qps":842.3,"tok_per_sec":379021.0},"pytorch_sorted_compile_cg":{"ms":266.723,"alien_paired_ms":294.143,"speedup_x":0.907,"classification":"loss"},"speedup_vs_pytorch_padded_cg":1.032,"speedup_vs_pytorch_sorted_cg":1.035,"classification_vs_padded":"win","classification_vs_sorted":"win","inner_replays_per_evict":1,"parity_vs_padded":{"cos":0.999945,"rel_l2":0.010461,"max_abs":0.003906},"parity_vs_sorted":{"cos":0.999945,"rel_l2":0.010461,"max_abs":0.003906},"status":"Active WIP (optimization in progress)"},
-    {"workload":"Long-Stress","model_architecture_template":"Qwen/Qwen3-Embedding-0.6B","docs_per_pass":128,"tokens_per_pass":140351,"sorted_chunk_bs":32,"alien_embed":{"ms":450.636,"qps":284.0,"tok_per_sec":311451.0,"kv_cache_bytes":0},"alien_paired_sorted_ms":448.956,"pytorch_hf_padded_cg":{"ms":750.988,"qps":170.4,"tok_per_sec":186888.0},"pytorch_sorted_cg":{"ms":480.287,"qps":266.5,"tok_per_sec":292223.0},"pytorch_sorted_compile_cg":{"ms":425.442,"alien_paired_ms":447.741,"speedup_x":0.95,"classification":"loss"},"speedup_vs_pytorch_padded_cg":1.667,"speedup_vs_pytorch_sorted_cg":1.07,"classification_vs_padded":"win","classification_vs_sorted":"win","inner_replays_per_evict":1,"parity_vs_padded":{"cos":0.999942,"rel_l2":0.010789,"max_abs":0.003662},"parity_vs_sorted":{"cos":0.999942,"rel_l2":0.010789,"max_abs":0.003662},"status":"Active WIP (optimization in progress)"},
-    {"workload":"Vision-SigLIP2","model_architecture_template":"google/siglip2-so400m-synthetic-proxy-dh64","docs_per_pass":64,"tokens_per_pass":46656,"sorted_chunk_bs":64,"alien_embed":{"ms":140.719,"qps":454.8,"tok_per_sec":331554.0,"kv_cache_bytes":0},"alien_paired_sorted_ms":141.38,"pytorch_hf_padded_cg":{"ms":138.018,"qps":463.7,"tok_per_sec":338042.0},"pytorch_sorted_cg":{"ms":137.857,"qps":464.3,"tok_per_sec":338439.0},"pytorch_sorted_compile_cg":{"ms":116.944,"alien_paired_ms":141.617,"speedup_x":0.826,"classification":"loss"},"speedup_vs_pytorch_padded_cg":0.981,"speedup_vs_pytorch_sorted_cg":0.975,"classification_vs_padded":"tie","classification_vs_sorted":"loss","inner_replays_per_evict":1,"parity_vs_padded":{"cos":0.999993,"rel_l2":0.003791,"max_abs":0.000977},"parity_vs_sorted":{"cos":0.999993,"rel_l2":0.003791,"max_abs":0.000977},"proxy_note":"Synthetic Dh=64 proxy (true SigLIP2-SO400M uses Dh=72).","status":"Active WIP (optimization in progress)"},
-    {"workload":"Multimodal-Qwen3-VL-8B","model_architecture_template":"Qwen/Qwen3-VL-8B-Instruct","docs_per_pass":64,"tokens_per_pass":45028,"sorted_chunk_bs":16,"alien_embed":{"ms":1055.014,"qps":60.7,"tok_per_sec":42680.0,"kv_cache_bytes":0},"alien_paired_sorted_ms":1053.805,"pytorch_hf_padded_cg":{"ms":1577.214,"qps":40.6,"tok_per_sec":28549.0},"pytorch_sorted_cg":{"ms":1200.725,"qps":53.3,"tok_per_sec":37501.0},"pytorch_sorted_compile_cg":{"ms":1126.527,"alien_paired_ms":1060.668,"speedup_x":1.062,"classification":"win"},"speedup_vs_pytorch_padded_cg":1.495,"speedup_vs_pytorch_sorted_cg":1.139,"classification_vs_padded":"win","classification_vs_sorted":"win","inner_replays_per_evict":1,"parity_vs_padded":{"cos":0.999946,"rel_l2":0.010424,"max_abs":0.001953},"parity_vs_sorted":{"cos":0.999946,"rel_l2":0.010424,"max_abs":0.001953}}
+    {
+      "workload": "Text-200",
+      "model_architecture_template": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 512,
+      "tokens_per_pass": 102400,
+      "sorted_chunk_bs": 64,
+      "alien_embed": {
+        "ms": 225.234,
+        "qps": 2273.2,
+        "tok_per_sec": 454638.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 225.26,
+      "pytorch_hf_padded_cg": {
+        "ms": 280.444,
+        "qps": 1825.7,
+        "tok_per_sec": 365136.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 283.029,
+        "qps": 1809.0,
+        "tok_per_sec": 361801.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 242.394,
+        "alien_paired_ms": 224.676,
+        "speedup_x": 1.079,
+        "classification": "win"
+      },
+      "speedup_vs_pytorch_padded_cg": 1.245,
+      "speedup_vs_pytorch_sorted_cg": 1.256,
+      "classification_vs_padded": "win",
+      "classification_vs_sorted": "win",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999956,
+        "rel_l2": 0.009416,
+        "max_abs": 0.003174
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999956,
+        "rel_l2": 0.009416,
+        "max_abs": 0.003174
+      }
+    },
+    {
+      "workload": "Text-Mixed",
+      "model_architecture_template": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 512,
+      "tokens_per_pass": 134836,
+      "sorted_chunk_bs": 32,
+      "alien_embed": {
+        "ms": 294.237,
+        "qps": 1740.1,
+        "tok_per_sec": 458257.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 294.779,
+      "pytorch_hf_padded_cg": {
+        "ms": 712.861,
+        "qps": 718.2,
+        "tok_per_sec": 189148.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 406.18,
+        "qps": 1260.5,
+        "tok_per_sec": 331961.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 349.288,
+        "alien_paired_ms": 295.404,
+        "speedup_x": 1.182,
+        "classification": "win"
+      },
+      "speedup_vs_pytorch_padded_cg": 2.423,
+      "speedup_vs_pytorch_sorted_cg": 1.378,
+      "classification_vs_padded": "win",
+      "classification_vs_sorted": "win",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999956,
+        "rel_l2": 0.009424,
+        "max_abs": 0.003418
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999956,
+        "rel_l2": 0.009424,
+        "max_abs": 0.003418
+      }
+    },
+    {
+      "workload": "Text-450",
+      "model_architecture_template": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 256,
+      "tokens_per_pass": 115200,
+      "sorted_chunk_bs": 64,
+      "alien_embed": {
+        "ms": 265.115,
+        "qps": 965.6,
+        "tok_per_sec": 434528.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 264.354,
+      "pytorch_hf_padded_cg": {
+        "ms": 335.678,
+        "qps": 762.6,
+        "tok_per_sec": 343186.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 336.247,
+        "qps": 761.3,
+        "tok_per_sec": 342605.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 290.319,
+        "alien_paired_ms": 266.556,
+        "speedup_x": 1.089,
+        "classification": "win"
+      },
+      "speedup_vs_pytorch_padded_cg": 1.266,
+      "speedup_vs_pytorch_sorted_cg": 1.272,
+      "classification_vs_padded": "win",
+      "classification_vs_sorted": "win",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999953,
+        "rel_l2": 0.009724,
+        "max_abs": 0.003906
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999953,
+        "rel_l2": 0.009724,
+        "max_abs": 0.003906
+      }
+    },
+    {
+      "workload": "Long-Stress",
+      "model_architecture_template": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 128,
+      "tokens_per_pass": 140351,
+      "sorted_chunk_bs": 32,
+      "alien_embed": {
+        "ms": 360.444,
+        "qps": 355.1,
+        "tok_per_sec": 389384.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 359.177,
+      "pytorch_hf_padded_cg": {
+        "ms": 825.82,
+        "qps": 155.0,
+        "tok_per_sec": 169954.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 528.594,
+        "qps": 242.2,
+        "tok_per_sec": 265518.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 468.997,
+        "alien_paired_ms": 359.968,
+        "speedup_x": 1.303,
+        "classification": "win"
+      },
+      "speedup_vs_pytorch_padded_cg": 2.291,
+      "speedup_vs_pytorch_sorted_cg": 1.472,
+      "classification_vs_padded": "win",
+      "classification_vs_sorted": "win",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999948,
+        "rel_l2": 0.010172,
+        "max_abs": 0.00293
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999948,
+        "rel_l2": 0.010172,
+        "max_abs": 0.00293
+      }
+    },
+    {
+      "workload": "Vision-SigLIP2",
+      "model_architecture_template": "google/siglip2-so400m-synthetic-proxy-dh64",
+      "docs_per_pass": 64,
+      "tokens_per_pass": 46656,
+      "sorted_chunk_bs": 64,
+      "alien_embed": {
+        "ms": 127.591,
+        "qps": 501.6,
+        "tok_per_sec": 365669.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 127.976,
+      "pytorch_hf_padded_cg": {
+        "ms": 153.535,
+        "qps": 416.8,
+        "tok_per_sec": 303879.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 152.176,
+        "qps": 420.6,
+        "tok_per_sec": 306591.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 135.787,
+        "alien_paired_ms": 125.311,
+        "speedup_x": 1.084,
+        "classification": "win"
+      },
+      "speedup_vs_pytorch_padded_cg": 1.203,
+      "speedup_vs_pytorch_sorted_cg": 1.189,
+      "classification_vs_padded": "win",
+      "classification_vs_sorted": "win",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999993,
+        "rel_l2": 0.00373,
+        "max_abs": 0.000977
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999993,
+        "rel_l2": 0.00373,
+        "max_abs": 0.000977
+      },
+      "proxy_note": "Synthetic Dh=64 proxy (true SigLIP2-SO400M uses Dh=72)."
+    },
+    {
+      "workload": "Multimodal-Qwen3-VL-8B",
+      "model_architecture_template": "Qwen/Qwen3-VL-8B-Instruct",
+      "docs_per_pass": 64,
+      "tokens_per_pass": 45028,
+      "sorted_chunk_bs": 16,
+      "alien_embed": {
+        "ms": 1154.597,
+        "qps": 55.4,
+        "tok_per_sec": 38999.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 1157.598,
+      "pytorch_hf_padded_cg": {
+        "ms": 1828.363,
+        "qps": 35.0,
+        "tok_per_sec": 24627.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 1384.269,
+        "qps": 46.2,
+        "tok_per_sec": 32528.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 1301.797,
+        "alien_paired_ms": 1158.745,
+        "speedup_x": 1.123,
+        "classification": "win"
+      },
+      "speedup_vs_pytorch_padded_cg": 1.584,
+      "speedup_vs_pytorch_sorted_cg": 1.196,
+      "classification_vs_padded": "win",
+      "classification_vs_sorted": "win",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999952,
+        "rel_l2": 0.009787,
+        "max_abs": 0.002686
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999952,
+        "rel_l2": 0.009787,
+        "max_abs": 0.002686
+      }
+    }
   ]
 }
