@@ -1813,7 +1813,6 @@
           (xa-air-mk-inst (if vp (vec-ref ins 1) (xa-air-inst-dsts ins)) op kept-args
             nfacts (if vp (vec-ref ins 5) (xa-air-inst-src ins)) (if vp (vec-ref ins 6) (xa-air-inst-attrs ins))))))))
 
-
 ;;; ============================================================================
 ;;; 7b. Range-Proven Fixnum Round-Trip Folding (xa-air-opt-rt61-fn)
 ;;; ============================================================================
@@ -2211,3 +2210,233 @@
                  (sub (xa-air-rt61-walk rpo blocks (nth 2 g) (xa-air-opt-idom-s-run rpo (nth 1 g) nil) valtbl cm (map) (map) (map))))
             (if (fx= (map-len sub) 0) fn
               (xa-air-rt61-dce fn (xa-air-opt-apply-subst-blks blocks 0 nb sub nil) blkidx rpo))))))))
+
+;; Tail-recursive budgeted operand check (`'var`/`'blk-ref`/`'sw-arm`/`'imm-fact`) vs `dset`.
+;; Returns remaining `bud` (clean), `('hit . rem)`, or `'out` (`bud < 0` unbounded).
+(def- xa-air-opt-ops-hit-go (wl stk dset (bud i64))
+  (cond
+    ((null wl)
+     (if (null stk) bud (xa-air-opt-ops-hit-go (car stk) (cdr stk) dset bud)))
+    ((fx= bud 0) 'out)
+    (t (let* ((a (car wl)) (rem (cdr wl)) (tg (xa-air-v-op-tag a)) (b1 (fx- bud 1)))
+         (cond
+           ((and (eq tg 'var) (has dset (xa-air-v-op-arg1 a))) (cons 'hit b1))
+           ((eq tg 'blk-ref)
+            (let ((as (xa-air-v-op-arg2 a)))
+              (if (null as)
+                (xa-air-opt-ops-hit-go rem stk dset b1)
+                (xa-air-opt-ops-hit-go as (if (null rem) stk (cons rem stk)) dset b1))))
+           ((eq tg 'sw-arm)
+            (let ((br (nth 2 a)))
+              (if (and (eq (xa-air-v-op-tag br) 'blk-ref) (null (xa-air-v-op-arg2 br)))
+                (if (fx= b1 0) 'out (xa-air-opt-ops-hit-go rem stk dset (fx- b1 1)))
+                (xa-air-opt-ops-hit-go (cons br rem) stk dset b1))))
+           ((eq tg 'imm-fact)
+            (let ((r (xa-air-opt-facts-hit-b (list (nth 1 a)) dset b1)))
+              (if (numberp r) (xa-air-opt-ops-hit-go rem stk dset r) r)))
+           (t (xa-air-opt-ops-hit-go rem stk dset b1)))))))
+
+;; Budgeted operand check (`'var`/`'blk-ref`/`'sw-arm`/`'imm-fact`) against `dset`.
+(def xa-air-opt-ops-hit-b (wl dset (bud i64)) (xa-air-opt-ops-hit-go wl nil dset bud))
+
+;; True when branch target `ref` is a `blk-ref` with `<= 32` edge args none referencing `cd`.
+(def xa-air-r4jt-ref-ok-p (ref cd) -> bool
+  (and (eq (xa-air-v-op-tag ref) 'blk-ref)
+       (let ((as (xa-air-v-op-arg2 ref)))
+         (or (null as)
+             (and (not (xa-air-list-over-p as 32))
+                  (not (pairp (xa-air-opt-ops-hit-b as (put (map) cd t) -1))))))))
+
+;; O(1)-dom check that every use of `v` outside `jid` is dominated by `tid` or `fid`.
+(def xa-air-r4sb-uses-split-ok
+     ((bs vec) (b i64) (nb i64) (jid i64) (tid i64) (fid i64) eu v)
+  (cond
+    ((fx>= b nb) t)
+    ((or (fx= b jid) (not (xa-air-r4jp-uses-in-p (list b) bs v)))
+     (xa-air-r4sb-uses-split-ok bs (fx+ b 1) nb jid tid fid eu v))
+    ((or (xa-air-v-dom-p tid b eu) (xa-air-v-dom-p fid b eu))
+     (xa-air-r4sb-uses-split-ok bs (fx+ b 1) nb jid tid fid eu v))
+    (t nil)))
+
+;; O(1)-dom check that no predecessor of `jid` is `jid` or dominated by `tid`/`fid`.
+(def xa-air-r4sb-preds-ok (ps (jid i64) (tid i64) (fid i64) eu)
+  (cond
+    ((null ps) t)
+    ((or (fx= (car ps) jid) (xa-air-v-dom-p tid (car ps) eu)
+         (xa-air-v-dom-p fid (car ps) eu))
+     nil)
+    (t (xa-air-r4sb-preds-ok (cdr ps) jid tid fid eu))))
+
+;; Tail-recursive count of operands (including nested `blk-ref`/`sw-arm` args) in `ops`.
+(def- xa-air-vsu-tc-ops-cnt (ops stk (acc i64)) -> i64
+  (if (null ops)
+    (if (null stk) acc (xa-air-vsu-tc-ops-cnt (car stk) (cdr stk) acc))
+    (let* ((a (car ops)) (rem (cdr ops)) (tg (xa-air-v-op-tag a)))
+      (cond
+        ((eq tg 'blk-ref)
+         (xa-air-vsu-tc-ops-cnt (xa-air-v-op-arg2 a)
+           (if (null rem) stk (cons rem stk)) (fx+ acc 1)))
+        ((eq tg 'sw-arm) (xa-air-vsu-tc-ops-cnt (cons (nth 2 a) rem) stk (fx+ acc 1)))
+        (t (xa-air-vsu-tc-ops-cnt rem stk (fx+ acc 1)))))))
+
+;; Shared linear scan budget for `xa-air-vsu-thread-const`, proportional to function size.
+(def xa-air-vsu-tc-fn-budget ((blocks vec) (b i64) (nb i64) (acc i64)) -> i64
+  (if (fx>= b nb)
+    (fx+ 256 (fx* 4 acc))
+    (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk))
+           (bsz (fx+ 4
+                  (fx+ (xa-list-len (xa-air-blk-params blk))
+                    (fx+ (fx* 4 (vec-len (xa-air-blk-insts blk)))
+                      (if (null tm) 0 (xa-air-vsu-tc-ops-cnt (xa-air-term-args tm) nil 0)))))))
+      (xa-air-vsu-tc-fn-budget blocks (fx+ b 1) nb (fx+ acc bsz)))))
+
+;; Initial cache and shared budget tuple `(list dm em rm bud)` for `xa-air-vsu-thread-const`.
+(def xa-air-vsu-tc-mk-cc ((bud i64)) (list (map) (map) (map) bud))
+
+;; Budgeted block-parameter fact scan against `dset`.
+(def- xa-air-vsu-tc-ps-hit-b (ps dset (bud i64))
+  (cond
+    ((null ps) bud)
+    ((fx= bud 0) 'out)
+    (t (let ((r (xa-air-opt-facts-hit-b (xa-air-v-param-facts (car ps)) dset (fx- bud 1))))
+         (if (numberp r) (xa-air-vsu-tc-ps-hit-b (cdr ps) dset r) r)))))
+
+;; Budgeted instruction-vector scan (`h.case`, operands, facts) against `dset`.
+(def- xa-air-vsu-tc-iv-hit-b ((iv vec) (i i64) (n i64) dset (bud i64))
+  (cond
+    ((fx>= i n) bud)
+    ((fx= bud 0) 'out)
+    (t (let ((ins (vec-ref iv i)) (b1 (fx- bud 1)))
+         (if (equal (str (xa-air-inst-op ins)) "h.case")
+           (cons 'hit b1)
+           (let ((r1 (xa-air-opt-ops-hit-b (xa-air-inst-args ins) dset b1)))
+             (if (not (numberp r1))
+               r1
+               (let ((r2 (xa-air-opt-facts-hit-b (xa-air-inst-facts ins) dset r1)))
+                 (if (numberp r2) (xa-air-vsu-tc-iv-hit-b iv (fx+ i 1) n dset r2) r2)))))))))
+
+;; Budgeted reverse-prepend of successor IDs `ss` onto worklist `wl`.
+(def- xa-air-vsu-tc-push-succs (ss wl (bud i64))
+  (cond
+    ((null ss) (cons wl bud))
+    ((fx= bud 0) 'out)
+    (t (xa-air-vsu-tc-push-succs (cdr ss) (cons (car ss) wl) (fx- bud 1)))))
+
+;; Collect deduplicated `dset` vars referenced in edge args `ops`, placing header inst dsts
+;; (`idset`, e.g. compare/bits results) first so unmapped inst dsts reject in O(1).
+(def- xa-air-vsu-tc-edge-req (ops dset idset seen ireq preq (bud i64))
+  (cond
+    ((null ops) (cons (append ireq preq) bud))
+    ((fx= bud 0) 'out)
+    (t (let* ((a (car ops)) (b1 (fx- bud 1))
+              (vn (if (eq (xa-air-v-op-tag a) 'var) (xa-air-v-op-arg1 a) nil)))
+         (if (and (not (null vn)) (has dset vn) (not (has seen vn)))
+           (if (fx= b1 0)
+             'out
+             (let ((is-i (has idset vn)))
+               (xa-air-vsu-tc-edge-req (cdr ops) dset idset (put seen vn t)
+                 (if is-i (cons vn ireq) ireq) (if is-i preq (cons vn preq)) (fx- b1 1))))
+           (xa-air-vsu-tc-edge-req (cdr ops) dset idset seen ireq preq b1))))))
+
+;; Budgeted check that every required header def in `req` is mapped in `sm`.
+(def- xa-air-vsu-tc-req-ok-b (req sm (bud i64))
+  (cond
+    ((null req) bud)
+    ((fx= bud 0) 'out)
+    ((not (has sm (car req))) (cons 'miss (fx- bud 1)))
+    (t (xa-air-vsu-tc-req-ok-b (cdr req) sm (fx- bud 1)))))
+
+;; Budgeted DFS from `wl` stopping at `tid` over all CFG edges (including `h.catch.enter`).
+;; Returns `(seen . rem-bud)` when clean, `('bad . rem-bud)` on hazard, or `'out`.
+(def- xa-air-vsu-tc-arm-walk (wl (blocks vec) bi dset seen (bud i64))
+  (cond
+    ((null wl) (cons seen bud))
+    ((fx= bud 0) 'out)
+    (t
+     (let ((u (car wl))
+           (rem (cdr wl))
+           (b1 (fx- bud 1)))
+       (cond
+         ((has seen u) (xa-air-vsu-tc-arm-walk rem blocks bi dset seen b1))
+         ((fx= b1 0) 'out)
+         (t
+          (let* ((ub (vec-ref blocks u)) (iv (xa-air-blk-insts ub))
+                 (tm (xa-air-blk-term ub))
+                 (r1 (xa-air-vsu-tc-ps-hit-b (xa-air-blk-params ub) dset (fx- b1 1)))
+                 (r2 (if (numberp r1)
+                       (xa-air-vsu-tc-iv-hit-b iv 0 (vec-len iv) dset r1) r1))
+                 (r3 (if (and (numberp r2) (not (null tm)))
+                       (xa-air-opt-ops-hit-b (xa-air-term-args tm) dset r2) r2)))
+            (cond
+              ((eq r3 'out) 'out)
+              ((pairp r3) (cons 'bad (cdr r3)))
+              (t (let ((pr (xa-air-vsu-tc-push-succs
+                             (xa-air-opt-blk-succs ub bi) rem r3)))
+                   (if (eq pr 'out)
+                     'out
+                     (xa-air-vsu-tc-arm-walk (car pr) blocks bi dset
+                       (put seen u t) (cdr pr)))))))))))))
+
+;; Tail-recursive zero-alloc check whether list `xs` has strictly more than `n` elements.
+(def xa-air-list-over-p (xs (n i64)) -> bool
+  (cond ((null xs) nil) ((fx<= n 0) t) (t (xa-air-list-over-p (cdr xs) (fx- n 1)))))
+
+;; Cached, linearly budgeted guard for threading `b -> tblk` directly to branch `arm`
+;; (`aid`, branch position `arm-idx` in `{0, 1}`). Cache `cc = (list dm em rm bud)` reuses
+;; per-`tid` header defs `(dset . idset)`, per-`(tid, arm-idx)` required header defs, and
+;; per-`(tid, aid)` region reachability/hazard. Returns `(cons ok-or-out cc1)`; never
+;; caches incomplete walks on budget exhaustion.
+(def xa-air-vsu-tc-arm-check ((aid i64) (arm-idx i64) (tid i64) (b i64)
+                              (blocks vec) bi tblk tps arm sm cc)
+  (let ((dm (nth 0 cc)) (em (nth 1 cc)) (rm (nth 2 cc)) (bud (nth 3 cc)))
+    (cond
+      ((fx<= bud 0) (cons 'out (list dm em rm 0)))
+      ((or (fx= aid tid)
+           (let ((ats (xa-air-blk-attrs (vec-ref blocks aid))))
+             (or (xa-air-list-over-p ats 32) (xa-air-v-has-attr-p ats "handler"))))
+       (cons nil (list dm em rm (fx- bud 1))))
+      (t
+       (let* ((d0 (get dm tid))
+              (dr (if (not (null d0))
+                    (list d0 dm (fx- bud 1))
+                    (let* ((tiv (xa-air-blk-insts tblk))
+                           (dc (fx+ 1 (fx+ (xa-list-len tps) (vec-len tiv)))))
+                      (if (fx< bud dc)
+                        'out
+                        (let* ((ids (xa-air-opt-loop-dset-insts tiv 0 (vec-len tiv) (map)))
+                               (ds (xa-air-opt-loop-dset tps ids))
+                               (dp (cons ds ids)))
+                          (list dp (put dm tid dp) (fx- bud dc))))))))
+         (if (eq dr 'out)
+           (cons 'out (list dm em rm 0))
+           (let* ((dp (nth 0 dr)) (dset (car dp)) (idset (cdr dp))
+                  (dm1 (nth 1 dr)) (bud1 (nth 2 dr))
+                  (ek (fx+ (fx* tid 2) arm-idx))
+                  (er (if (has em ek)
+                        (list (get em ek) em bud1)
+                        (let ((rq (xa-air-vsu-tc-edge-req
+                                    (nth 2 arm) dset idset (map) nil nil bud1)))
+                          (if (eq rq 'out)
+                            'out
+                            (list (car rq) (put em ek (car rq)) (cdr rq)))))))
+             (if (eq er 'out)
+               (cons 'out (list dm1 em rm 0))
+               (let* ((req (nth 0 er)) (em1 (nth 1 er)) (bud2 (nth 2 er))
+                      (ok-e (xa-air-vsu-tc-req-ok-b req sm bud2)))
+                 (cond
+                   ((eq ok-e 'out) (cons 'out (list dm1 em1 rm 0)))
+                   ((pairp ok-e) (cons nil (list dm1 em1 rm (cdr ok-e))))
+                   ((fx= ok-e 0) (cons 'out (list dm1 em1 rm 0)))
+                   (t
+                    (let* ((rk (fx+ (fx* tid (vec-len blocks)) aid))
+                           (r0 (get rm rk)))
+                      (if (not (null r0))
+                        (cons (and (mapp r0) (not (has r0 b)))
+                          (list dm1 em1 rm (fx- ok-e 1)))
+                        (let ((wk (xa-air-vsu-tc-arm-walk (list aid) blocks bi dset
+                                    (put (map) tid t) (fx- ok-e 1))))
+                          (if (eq wk 'out)
+                            (cons 'out (list dm1 em1 rm 0))
+                            (let ((reg (car wk)))
+                              (cons (and (mapp reg) (not (has reg b)))
+                                (list dm1 em1 (put rm rk reg) (cdr wk)))))))))))))))))))
