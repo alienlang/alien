@@ -37,11 +37,11 @@
       "workloads_faster": 140
     },
     "node": {
-      "suite_geomean": 11.839,
+      "suite_geomean": 11.876,
       "suite_median": 10.67,
       "suites": 30,
       "suites_faster": 30,
-      "workload_geomean": 12.197,
+      "workload_geomean": 12.26,
       "workload_median": 11.188,
       "workload_p25": 5.726,
       "workload_p75": 21.64,
@@ -370,7 +370,7 @@
       "workloads": 4
     },
     "wasm": {
-      "node": 31.078,
+      "node": 34.1,
       "workloads": 7
     },
     "wire": {
