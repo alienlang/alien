@@ -362,7 +362,7 @@ structure ByteSpan where
   lo : Nat
   hi : Nat
 
-/-- Validator sorted-span sweep (`spans_cover_all` in `ampk_plan_ops.c`). -/
+/-- Sorted-span model of the per-row coverage required by `covers_buffer` in `ampk_plan_ops.c`. -/
 def spansCoverFrom (reach target : Nat) : List ByteSpan -> Prop
   | [] => target <= reach
   | sp :: rest =>
@@ -394,7 +394,7 @@ structure StridedSpan where
   colLo : Nat
   colHi : Nat
 
-/-- Validator 2D strided cover check (`check_strided_cover` in `ampk_plan_ops.c`): for every
+/-- Validator 2D strided cover check (`covers_buffer` in `ampk_plan_ops.c`): for every
     row `r < totalRows`, the column spans of writes covering row `r` cover `[0, rowBytes)`. -/
 def stridedCoverAll (totalRows rowBytes : Nat) (ws : List StridedSpan) : Prop :=
   forall r, r < totalRows ->

@@ -1,4 +1,4 @@
-;;; AMPK v1 tensor, PLAN and MEMPLAN validation. Buffer rows must have 0 < width <= stride.
+;;; AMPK v1 prefix, tensor, PLAN and MEMPLAN validation. Buffer rows must have 0 < width <= stride.
 ;;; Operand checks pin one stride per buffer and validate each end before testing aliasing or initialization.
 
 ;; Tensor storage and view geometry share the same dtype and layout rules.
@@ -264,6 +264,92 @@
           (set! i (+ i 1)))
         (return 0)))))
 
+;; Appendix A.1-A.2. The C boundary checks the fixed header through file size and decodes the output slots.
+(def xa-mlm-prefix-src ()
+  '(
+    ;; A slot's last word includes the reserved high half.
+    (struct-layout Section (kind u32) (flags u32) (offset u64) (size u64) (alignment u64))
+
+    ;; The unused slots and both header padding ranges must be zero. Return the first nonzero byte position.
+    (def- ampk_skip_zero ((p (slice u8)) (i i64) (end i64)) -> i64
+      (while (and (< i end) (= (at p i) 0)) (set! i (+ i 1)))
+      (return i))
+
+    ;; Preserve phase order: unused slots, active records, required kinds, placement, then caps.
+    (def- ampk_sections ((p (slice u8))) -> i64
+      (if (< (len p) 640) (return (+ 5 (* 256 16))))
+      (let* ((count i64 (load-u32 p 12)) (limit i64 (+ 128 (* 32 count))) (file i64 (load-u64 p 16))
+             (i i64 32) (b i64 128) (seen i64 0) (prev i64 0) (unknown i64 0)
+             (ten i64 0) (weights i64 0) (tok i64 32) (after i64 0) (over i64 0))
+        (while (and (< i 56) (u< (- (at p i) 1) 127)) (set! i (+ i 1)))
+        (let ((bad i64 (cond
+                         ((!= (load-u32 p 24) 0) (+ 7 (* 256 24)))
+                         ((!= (call-leaf ampk_skip_zero p i 56) 56) (+ 8 (* 256 i)))
+                         ((!= (load-u32 p 28) 0) (+ 9 (* 256 28)))
+                         ((!= (call-leaf ampk_skip_zero p 64 128) 128) (+ 9 (* 256 64)))
+                         (t 0))))
+          (if (!= bad 0) (return bad)))
+        (let ((unused i64 (call-leaf ampk_skip_zero p limit 640)))
+          (if (< unused 640) (return (+ 20 (* 256 (- (shr unused 5) 4))))))
+        (while (< b limit)
+          (let* ((exp i64 (field-get Section alignment p b)) (k i64 (field-get Section kind p b))
+                 (flags i64 (field-get Section flags p b)) (j i64 128) (pos i64 (* 8 (- b 128)))
+                 (bad i64 (cond
+                            ((!= (shr exp 32) 0) 21)
+                            ((or (> flags 1) (and (u< (- k 1) 5) (!= flags 0))) 22)
+                            ((or (u> (- exp 6) 10) (and (= k 1) (> exp 7)) (and (= k 3) (!= exp 16))) 23)
+                            ((or (= k 0) (and (> k 6) (= flags 0))) 24)
+                            (t 0))))
+            (while (and (< j b) (!= (load-u32 p j) k)) (set! j (+ j 32)))
+            (if (or (!= bad 0) (< j b)) (return (+ pos (if (= bad 0) 25 bad))))
+            ;; Remember the first known section after WEIGHTS even when its size is zero.
+            (if (<= k 6)
+              (progn
+                (if (and (!= (bit-and seen 8) 0) (= after 0)) (set! after (+ pos 29)))
+                (set! seen (bit-or seen (shl 1 k))))))
+          (set! b (+ b 32)))
+        (let ((missing i64 (bit-and 62 (bit-not seen))))
+          (if (or (!= missing 0) (!= (load-u32 p 128) 1) (!= (load-u64 p 136) 640))
+            (return (if (= missing 0) 27 (+ 26 (* 256 (ctz missing)))))))
+        (set! b 128)
+        (while (< b limit)
+          (let* ((exp i64 (field-get Section alignment p b)) (k i64 (field-get Section kind p b))
+                 (off i64 (field-get Section offset p b)) (size i64 (field-get Section size p b))
+                 (align i64 (shl 1 exp)) (pos i64 (* 8 (- b 128))))
+            (let ((bad i64 (cond
+                             ((or (u> size file) (u> off (- file size))) 30)
+                             ((and (> b 128) (!= off (bit-and (+ prev (- align 1)) (- 0 align)))) 28)
+                             (t 0))))
+              (if (!= bad 0) (return (+ bad pos))))
+            (set! prev (+ off size))
+            (cond
+              ((= k 2) (set! ten size))
+              ((= k 3) (set! weights size))
+              ((= k 6) (set! tok size))
+              ((> k 6)
+               (set! unknown (+ unknown size))
+               (if (and (u> unknown 16777216) (= over 0)) (set! over (+ pos 32))))))
+          (set! b (+ b 32)))
+        (let ((meta i64 (load-u64 p 144)))
+          (return (cond
+                    ((!= after 0) after)
+                    ((!= prev file) (+ 31 (* 256 (- count 1))))
+                    ((!= over 0) over)
+                    ((u> (- meta 512) (- 65536 512)) (+ 33 256))
+                    ((u> (- ten 96) (- 1064976 96)) (+ 33 512))
+                    ((u> (- tok 32) (- 50331648 32)) (+ 33 1536))
+                    ((or (= weights 0) (!= (bit-and weights 65535) 0)) (+ 36 768))
+                    (t 0))))))
+
+    ;; Validate the prefix before using any of the decoded section lengths.
+    (def ampk_view_meta ((a (slice u8)) (plan i64) (mem i64) (tok i64)) -> i64
+      (if (< (len a) 1152) (return (+ 45 (* 256 180))))
+      (if (> (load-u32 a 12) 16) (return (+ 4 (* 256 12))))
+      (let ((bad i64 (call-leaf ampk_sections a)))
+        (if (!= bad 0) (return bad)))
+      (slice-sub meta a 640 512)
+      (return (call-leaf ampk_meta_fields meta plan mem tok)))))
+
 ;; META words 0..44 in wire order. Use immediates so the freestanding leaf needs no data relocations.
 (def xa-mlm-meta-src ()
   '(
@@ -292,7 +378,7 @@
         (return (if (and (<= v hi) (>= v (if (= i 7) 256 1))) 1 0))))
 
     ;; Appendix A.7. Check kind, architecture, counts and section lengths before model-specific fields.
-    (def ampk_view_meta ((a (slice u8)) (plan i64) (mem i64) (tok i64)) -> i64
+    (def- ampk_meta_fields ((a (slice u8)) (plan i64) (mem i64) (tok i64)) -> i64
       (if (< (len a) 512) (return (+ 45 (* 256 180))))
       (let ((kind i64 (load-u32 a 0)) (arch i64 (load-u32 a 4))
             (nb i64 (load-u32 a 16)) (nr i64 (load-u32 a 20)) (np i64 (load-u32 a 24))
@@ -367,4 +453,4 @@
 ;; Shared by the native archive and the freestanding Wasm32 validator.
 (def xa-mlm-view-src ()
   (append (xa-mlm-geometry-src) (xa-mlm-tensors-src) (xa-mlm-memory-src)
-          (xa-mlm-plan-src) (xa-mlm-meta-src) (xa-mlm-scratch-src)))
+          (xa-mlm-plan-src) (xa-mlm-meta-src) (xa-mlm-prefix-src) (xa-mlm-scratch-src)))
