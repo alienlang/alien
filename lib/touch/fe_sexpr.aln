@@ -212,6 +212,16 @@
           -1
           (parse-uint-fast s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
 
+  ;; Single-pass unsigned decimal literal scanner for <= 17 digits ending at space or ')'; returns (values end val) or (values -1 0).
+  (def- scan-uint-delim ((s str) (i i64) (n i64) (rem i64) (acc i64)) -> (values i64 i64)
+    (if (fx>= i n) (values i acc)
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 32) (fx= b 41)) (values i acc))
+          ((and (fx>= b 48) (fx<= b 57) (fx> rem 0))
+           (scan-uint-delim s (fx+ i 1) n (fx- rem 1) (fx+ (fx* acc 10) (fx- b 48))))
+          (t (values -1 0))))))
+
   ;; Lowercase ASCII slice s[i..end) directly into affine !strbuf (sb FIRST -> PWF!) with 8B u64-SWAR fast path.
   (def- ascii-lower-slice ((sb !strbuf) (s str) (i i64) (end i64)) -> str
     (cond
@@ -339,10 +349,17 @@
                       (if (null cur-acc) (SNil) (SList (rev-sexpr-list cur-acc)))) stk))
                  ((fx= b 40)
                   (parse-loop 1 s p1 n (fx+ depth 1) nil nil val (cons (PFList cur-acc cur-vec depth) stk)))
-                 ((and (fx< p1 n) (let ((nb (byte s p1))) (or (fx= nb 32) (fx= nb 41)))
-                       (or (and (fx>= b 48) (fx<= b 57)) (fx> (len (sym-1byte b)) 0)))
-                  (let ((atom (if (and (fx>= b 48) (fx<= b 57)) (SInt (fx- b 48)) (SSym (sym-1byte b)))))
-                    (parse-loop 1 s p1 n depth (cons atom cur-acc) cur-vec val stk)))
+                 ((and (fx>= b 48) (fx<= b 57))
+                  (if (and (fx< p1 n) (let ((nb (byte s p1))) (or (fx= nb 32) (fx= nb 41))))
+                    (parse-loop 1 s p1 n depth (cons (SInt (fx- b 48)) cur-acc) cur-vec val stk)
+                    (bind ((ue i64) (uv i64)) (scan-uint-delim s p1 n 16 (fx- b 48))
+                      (if (fx>= ue 0)
+                        (parse-loop 1 s ue n depth (cons (SInt uv) cur-acc) cur-vec val stk)
+                        (let* ((pk (scan-atom-end-pk s p0 n 0))
+                               (end (fxand pk 288230376151711743)))
+                          (parse-loop 1 s end n depth
+                                      (cons (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) cur-acc)
+                                      cur-vec val stk))))))
                  ((or (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 44) (fx= b 124)
                       (and (fx= b 35) (fx< p1 n) (fx= (byte s p1) 40)))
                   (parse-loop 0 s p0 n depth nil nil val (cons (PFList cur-acc cur-vec depth) stk)))
@@ -353,13 +370,16 @@
                       (parse-loop 1 s p1 n depth (cons (SSym ".") cur-acc) cur-vec val stk)
                       (parse-loop 0 s p2 n depth nil nil val (cons (PFDot cur-acc cur-vec depth) stk)))))
                  (t
-                  (let* ((pk (scan-atom-end-pk s p0 n 0))
-                         (end (fxand pk 288230376151711743)))
-                    (if (fx= end p0)
-                      (StepErr (p/AM-ERR-INVALID) "unexpected character in form")
-                      (parse-loop 1 s end n depth
-                                  (cons (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) cur-acc)
-                                  cur-vec val stk))))))))))
+                  (let ((s1 (if (and (fx< p1 n) (let ((nb (byte s p1))) (or (fx= nb 32) (fx= nb 41)))) (sym-1byte b) "")))
+                    (if (fx> (len s1) 0)
+                      (parse-loop 1 s p1 n depth (cons (SSym s1) cur-acc) cur-vec val stk)
+                      (let* ((pk (scan-atom-end-pk s p0 n 0))
+                             (end (fxand pk 288230376151711743)))
+                        (if (fx= end p0)
+                          (StepErr (p/AM-ERR-INVALID) "unexpected character in form")
+                          (parse-loop 1 s end n depth
+                                      (cons (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) cur-acc)
+                                      cur-vec val stk))))))))))))
       ((fx= mode 0)
        (let ((p0 (skip-ws s pos n)))
          (cond
@@ -443,14 +463,25 @@
   ;; String/symbol utility helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff s[i..n) contains any ASCII uppercase byte 'A'..'Z'.
+  ;; True iff s[i..n) contains any ASCII uppercase byte 'A'..'Z' (8B/4B SWAR fast path, zero carry across all 256 byte values).
   (def- has-ascii-upper? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let ((b (byte s i)))
-        (if (and (fx>= b 65) (fx<= b 90))
-          t
-          (has-ascii-upper? s (fx+ i 1) n)))))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (m8 (u64-or (u64-shl 2155905152 32) 2155905152))
+              (w7 (u64-and w (u64-or (u64-shl 2139062143 32) 2139062143)))
+              (h (u64-and (u64-and (u64+ w7 (u64-or (u64-shl 1061109567 32) 1061109567))
+                                   (u64-not (u64+ w7 (u64-or (u64-shl 623191333 32) 623191333))))
+                          (u64-and (u64-not w) m8))))
+         (if (not (u64= h 0)) t (has-ascii-upper? s (fx+ i 8) n))))
+      ((fx<= (fx+ i 4) n)
+       (let* ((w (bytes-u32-at s i))
+              (w7 (fxand w 2139062143))
+              (h (fxand (fxand (fx+ w7 1061109567) (fxxor -1 (fx+ w7 623191333)))
+                        (fxand (fxxor -1 w) 2155905152))))
+         (if (not (fx= h 0)) t (has-ascii-upper? s (fx+ i 4) n))))
+      ((fx>= i n) nil)
+      (t (let ((b (byte s i))) (if (and (fx>= b 65) (fx<= b 90)) t (has-ascii-upper? s (fx+ i 1) n))))))
 
   ;; Return ASCII-lowercased copy of string s (zero allocation when already lowercase).
   (def ascii-lower ((s str)) -> str
