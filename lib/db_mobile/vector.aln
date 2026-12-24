@@ -279,28 +279,31 @@
                    (res/Ok (pack-f32-scaled raw 0 dim inv (f32-vec-make dim 0.0)))))))
             (_ (res/Ok (pack-f32-unscaled raw 0 dim (f32-vec-make dim 0.0))))))))))
 
-  ;; Validate an already-canonical `f32-vec` (4x-unrolled, zero cross-module calls, exact left-to-right `n2` accumulation).
-  ;; Note: binary32 ULP at 2^30 is 128, so `(-2^30 - 1 < x < 2^30 + 1)` rejects NaN, +-Inf, and |x| > 2^30 exactly.
-  (def- check-canon-f32-loop ((fv f32-vec) (i i64) (dim i64) (n2 f64)) -> (res/Result f64 VecErr)
-    (cond
-      ((fx<= (fx+ i 4) dim)
-       (let ((x0 (f32-vec-ref fv i)) (x1 (f32-vec-ref fv (fx+ i 1)))
-             (x2 (f32-vec-ref fv (fx+ i 2))) (x3 (f32-vec-ref fv (fx+ i 3))))
-         (if (or (not (and (f64> x0 -1073741825.0) (f64< x0 1073741825.0))) (and (f64= x0 0.0) (f64< (f64/ 1.0 x0) 0.0))
-                 (not (and (f64> x1 -1073741825.0) (f64< x1 1073741825.0))) (and (f64= x1 0.0) (f64< (f64/ 1.0 x1) 0.0))
-                 (not (and (f64> x2 -1073741825.0) (f64< x2 1073741825.0))) (and (f64= x2 0.0) (f64< (f64/ 1.0 x2) 0.0))
-                 (not (and (f64> x3 -1073741825.0) (f64< x3 1073741825.0))) (and (f64= x3 0.0) (f64< (f64/ 1.0 x3) 0.0)))
-           (res/Err (VecBadLane))
-           (let* ((a0 (f64+ n2 (f64* x0 x0)))
-                  (a1 (f64+ a0 (f64* x1 x1)))
-                  (a2 (f64+ a1 (f64* x2 x2))))
-             (check-canon-f32-loop fv (fx+ i 4) dim (f64+ a2 (f64* x3 x3)))))))
-      ((fx>= i dim) (res/Ok n2))
-      (t
-       (let ((x (f32-vec-ref fv i)))
-         (if (or (not (and (f64> x -1073741825.0) (f64< x 1073741825.0))) (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
-           (res/Err (VecBadLane))
-           (check-canon-f32-loop fv (fx+ i 1) dim (f64+ n2 (f64* x x))))))))
+  ;; Zero-branch IEEE-754 bit-exact lane invalidity bit (bit 63 == 1 iff NaN, +-Inf, |x| > 2^30, or -0.0).
+  (defmacro lane-bad-bit63 (x)
+    `(let* ((__b (f64->bits ,x))
+            (__ab (u64-and __b 9223372036854775807)))
+       (u64-or (u64- 4742290407621132288 __ab) (u64-and __b (u64-not (u64- __b 1))))))
+
+  ;; Scalar tail for `check-canon-f32-loop`, checking accumulated bit-63 invalidity once at exit.
+  (def- check-canon-f32-tail ((fv f32-vec) (i i64) (dim i64) (n2 f64) (bad int)) -> (res/Result f64 VecErr)
+    (if (fx>= i dim)
+      (if (u64= (u64-shr bad 63) 0) (res/Ok n2) (res/Err (VecBadLane)))
+      (let ((x (f32-vec-ref fv i)))
+        (check-canon-f32-tail fv (fx+ i 1) dim (f64+ n2 (f64* x x)) (u64-or bad (lane-bad-bit63 x))))))
+
+  ;; Validate an already-canonical `f32-vec` (4x-unrolled, zero branches inside loop, single backedge -> #505 BCE, exact order).
+  (def- check-canon-f32-loop ((fv f32-vec) (i i64) (dim i64) (n2 f64) (bad int)) -> (res/Result f64 VecErr)
+    (if (fx> (fx+ i 4) dim)
+      (check-canon-f32-tail fv i dim n2 bad)
+      (let* ((x0 (f32-vec-ref fv i)) (x1 (f32-vec-ref fv (fx+ i 1)))
+             (x2 (f32-vec-ref fv (fx+ i 2))) (x3 (f32-vec-ref fv (fx+ i 3)))
+             (b1 (u64-or (u64-or bad (lane-bad-bit63 x0)) (lane-bad-bit63 x1)))
+             (b2 (u64-or (u64-or b1 (lane-bad-bit63 x2)) (lane-bad-bit63 x3)))
+             (a0 (f64+ n2 (f64* x0 x0)))
+             (a1 (f64+ a0 (f64* x1 x1)))
+             (a2 (f64+ a1 (f64* x2 x2))))
+        (check-canon-f32-loop fv (fx+ i 4) dim (f64+ a2 (f64* x3 x3)) b2))))
 
   ;; True iff f64 squared norm `n2` matches binary32 unit-vector rounding for `dim` (exact 1.0 when dim == 1,
   ;; within 1e-6 of 1.0 when dim >= 2; rejects impossible canonical cosine states without re-normalizing).
@@ -310,7 +313,7 @@
   (def vec-validate-canon-f32 ((metric VecMetric) (dim i64) (fv f32-vec)) -> (res/Result bool VecErr)
     (if (not (fx= (f32-vec-len fv) dim))
       (res/Err (VecBadDim))
-      (match (check-canon-f32-loop fv 0 dim 0.0)
+      (match (check-canon-f32-loop fv 0 dim 0.0 0)
         ((res/Err e) (res/Err e))
         ((res/Ok n2)
          (match metric

@@ -15,12 +15,21 @@
   ;; Maximum of two fixnums.
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
-  ;; Copy slice `src[s-off .. s-off + n)` into `dst[d-off .. d-off + n)`.
-  (def copy-f64-slice ((dst !f64-vec) (d-off i64) (src f64-vec) (s-off i64) (i i64) (n i64)) -> !f64-vec
+  ;; Scalar tail for `copy-f64-slice`.
+  (def- copy-f64-tail ((dst !f64-vec) (d-off i64) (src f64-vec) (s-off i64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n)
       dst
-      (copy-f64-slice (f64-vec-set dst (fx+ d-off i) (f64-vec-ref src (fx+ s-off i)))
-                      d-off src s-off (fx+ i 1) n)))
+      (copy-f64-tail (f64-vec-set dst (fx+ d-off i) (f64-vec-ref src (fx+ s-off i)))
+                     d-off src s-off (fx+ i 1) n)))
+
+  ;; 2x-unrolled single-backedge copy `src[s-off .. s-off + n)` into `dst[d-off .. d-off + n)` (#505 BCE, compact Wasm32).
+  (def copy-f64-slice ((dst !f64-vec) (d-off i64) (src f64-vec) (s-off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx> (fx+ i 2) n)
+      (copy-f64-tail dst d-off src s-off i n)
+      (let* ((di (fx+ d-off i)) (si (fx+ s-off i))
+             ((d0 !f64-vec) (f64-vec-set dst di (f64-vec-ref src si))))
+        (copy-f64-slice (f64-vec-set d0 (fx+ di 1) (f64-vec-ref src (fx+ si 1)))
+                        d-off src s-off (fx+ i 2) n))))
 
   ;; Build `thresh` and `trim_offset` vectors for `clt_compute_allocation`.
   (def build-thresh-trim ((j i64) (end i64) (eb i64-vec) (ch i64) (lm i64) (trim i64)
