@@ -3922,11 +3922,8 @@ verify-browser: build/alien-compiler build/alien build/alien-verify build/alien-
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	./build/alien-run --lib-dir lib tests/browser/verify_browser_proofs.aln --require-lean
 
-# AlienBrowser rendering math Lean 4.36.0 files (mechanical alien-lean extraction of lib/browser/render_math.aln + bounds proofs).
-BROWSER_RENDER_LEAN_FILES := bench/verify/browser/BrowserRenderMathExtracted.lean bench/verify/browser/BrowserRenderMath.lean
-
 # Verify the AlienBrowser rendering math proofs (production AST pins, byte-exact extraction, Lean compile with warnings as errors, axiom audit).
-verify-browser-render: build/alien-compiler build/alien build/alien-lean build/alien-run $(BROWSER_RENDER_LEAN_FILES)
+verify-browser-render: build/alien-compiler build/alien build/alien-lean build/alien-run bench/verify/browser/BrowserRenderMathExtracted.lean bench/verify/browser/BrowserRenderMath.lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean}"; \
 	[ -x "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
