@@ -1387,12 +1387,12 @@ zscr:1D4CF zwj:200D zwnj:200C")
                        (t 0)))
           (else 0)))))
 
-  ;; Shared single-site entity/lt match handler for decode-lt-swar (zero bare u64!).
+  ;; Shared single-site entity/lt match handler for decode-lt-swar (branchless 8B write via cap = len-24 headroom, zero bare u64!).
   (defmacro ent-hit-swar! (dst p s i cap n w h hl)
     `(let* ((eh--k (fxshr (i64-ctz ,h) 3))
             (eh--j (fx+ ,i eh--k))
             (eh--p1 (fx+ ,p eh--k))
-            ((eh--d1 !u8-vec) (if (fx= eh--k 0) ,dst (u8-vec-set-u64 ,dst ,p ,w))))
+            ((eh--d1 !u8-vec) (u8-vec-set-u64 ,dst ,p ,w)))
        (cond
          ((not (u64= (u64-and (u64-and ,h (u64- 0 ,h)) ,hl) 0))
           (u8-vec-set-u32 (u8-vec-set-u32 eh--d1 0 eh--p1) 4 eh--j))

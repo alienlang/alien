@@ -208,19 +208,24 @@
         (116 (equal nm "to-f64"))
         (else nil))))
 
-  ;; Return true iff symbol name is a forbidden unordered map operator (zero-allocation first-byte dispatch).
+  ;; Return true iff symbol name is a forbidden unordered map operator (zero-allocation first-byte + fast prefix reject).
   (def forbidden-map-op? ((nm str)) -> bool
-    (if (fx= (len nm) 0)
-      nil
-      (case (byte nm 0)
-        (109 (or (equal nm "make-map") (equal nm "map") (equal nm "map-get") (equal nm "map-put")
-                 (equal nm "map-set") (equal nm "map-has") (equal nm "map-del") (equal nm "map-keys")
-                 (equal nm "map-vals") (equal nm "map-len")))
-        (112 (equal nm "put"))
-        (103 (equal nm "get"))
-        (104 (equal nm "has"))
-        (100 (equal nm "del"))
-        (else nil))))
+    (let ((n (len nm)))
+      (if (fx< n 3)
+        nil
+        (case (byte nm 0)
+          (109 (cond
+                 ((fx= n 3) (equal nm "map"))
+                 ((fx= n 8) (or (equal nm "make-map") (equal nm "map-keys") (equal nm "map-vals")))
+                 ((and (fx= n 7) (fx= (byte nm 2) 112))
+                  (or (equal nm "map-get") (equal nm "map-put") (equal nm "map-set")
+                      (equal nm "map-has") (equal nm "map-del") (equal nm "map-len")))
+                 (t nil)))
+          (112 (equal nm "put"))
+          (103 (equal nm "get"))
+          (104 (equal nm "has"))
+          (100 (equal nm "del"))
+          (else nil)))))
 
   ;; Return true iff symbol name is a forbidden effectful builtin (zero-allocation first-byte dispatch).
   (def forbidden-effect-op? ((nm str)) -> bool
