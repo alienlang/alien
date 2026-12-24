@@ -164,14 +164,16 @@
         (t (fmax2 -1.0e6 (fmin2 x 1.0e6))))))
 
   ;; Tests circle (cx, cy, r) against axis-aligned box [rx, rx+rw] x [ry, ry+rh].
-  ;; Compact branchless fast path with merged non-negative/safe-square guard and zero-alloc interior-normal constants.
+  ;; Compact branchless fast path reusing rx+rw / ry+rh in finiteness check and clamping.
   (def circle-aabb-test ((cx f64) (cy f64) (r f64) (rx f64) (ry f64) (rw f64) (rh f64)) -> CircleAabbHit
-    (let ((s (f64+ (f64+ (f64+ cx cy) (f64+ r rx)) (f64+ ry (f64+ rw rh)))))
+    (let* ((x2 (f64+ rx rw))
+           (y2 (f64+ ry rh))
+           (s (f64+ (f64+ cx cy) (f64+ r (f64+ x2 y2)))))
       (if (and (f64= (f64- s s) 0.0)
                (not (f64< (fmin2 (fmin2 rw rh) (f64- r 1.0e-150)) 0.0))
                (f64< r 1.0e154))
-        (let* ((qx (clamp-span cx rx rw))
-               (qy (clamp-span cy ry rh))
+        (let* ((qx (fmin2 (fmax2 cx rx) x2))
+               (qy (fmin2 (fmax2 cy ry) y2))
                (dx (f64- cx qx))
                (dy (f64- cy qy))
                (d2 (f64+ (f64* dx dx) (f64* dy dy)))
@@ -183,9 +185,9 @@
                (make-circleaabbhit t (clean-unit (f64/ dx d)) (clean-unit (f64/ dy d)) (clean-pos (f64- r d)))))
             (t
              (let* ((dl (f64- cx rx))
-                    (dr (f64- (f64+ rx rw) cx))
+                    (dr (f64- x2 cx))
                     (dt (f64- cy ry))
-                    (db (f64- (f64+ ry rh) cy))
+                    (db (f64- y2 cy))
                     (es (f64+ (f64+ dl dr) (f64+ dt db))))
                (if (not (f64= (f64- es es) 0.0))
                  (mv-let (h nx ny pen) (circle-aabb-inside-mv cx cy r rx ry rw rh qx qy) (make-circleaabbhit h nx ny pen))
@@ -220,16 +222,16 @@
           (scaled-dist-le? x0 y0 x1 y1 r0 r1)
           (not (f64> d2 rs2))))))
 
-  ;; Circle-circle overlap predicate; fails closed on non-finite coordinates or negative radii.
+  ;; Circle-circle overlap predicate; fails closed on non-finite coordinates or negative radii (reuses dx/dy/rs in finiteness check).
   (def circle-circle-hit? ((x0 f64) (y0 f64) (r0 f64) (x1 f64) (y1 f64) (r1 f64)) -> bool
-    (let* ((s (f64+ (f64+ (f64+ x0 y0) (f64+ r0 x1)) (f64+ y1 r1)))
-           (rs (f64+ r0 r1)))
+    (let* ((dx (f64- x1 x0))
+           (dy (f64- y1 y0))
+           (rs (f64+ r0 r1))
+           (s (f64+ (f64+ dx dy) rs)))
       (if (and (f64= (f64- s s) 0.0)
                (not (f64< (fmin2 (fmin2 r0 r1) (f64- rs 1.0e-150)) 0.0))
                (f64< rs 1.0e154))
-        (let ((dx (f64- x1 x0))
-              (dy (f64- y1 y0)))
-          (not (f64> (f64+ (f64* dx dx) (f64* dy dy)) (f64* rs rs))))
+        (not (f64> (f64+ (f64* dx dx) (f64* dy dy)) (f64* rs rs)))
         (circle-circle-cold? x0 y0 r0 x1 y1 r1))))
 
   ;; Cold exact finiteness check for aabb-aabb-hit? when fast sum overflows on extreme (~1e308) finite inputs.
@@ -245,16 +247,18 @@
            (not (f64> y0 (f64+ y1 h1)))
            (not (f64> y1 (f64+ y0 h0))))))
 
-  ;; Axis-aligned box overlap predicate; fails closed on non-finite coordinates or negative extents (branchless minsd/maxsd).
+  ;; Axis-aligned box overlap predicate; fails closed on non-finite coordinates or negative extents (reuses x+w/y+h, branchless!).
   (def aabb-aabb-hit? ((x0 f64) (y0 f64) (w0 f64) (h0 f64)
                        (x1 f64) (y1 f64) (w1 f64) (h1 f64)) -> bool
-    (let ((s (f64+ (f64+ (f64+ x0 y0) (f64+ w0 h0)) (f64+ (f64+ x1 y1) (f64+ w1 h1)))))
+    (let* ((ax1 (f64+ x0 w0)) (bx1 (f64+ x1 w1))
+           (ay1 (f64+ y0 h0)) (by1 (f64+ y1 h1))
+           (s (f64+ (f64+ ax1 bx1) (f64+ ay1 by1))))
       (cond
         ((not (f64= (f64- s s) 0.0)) (aabb-aabb-cold? x0 y0 w0 h0 x1 y1 w1 h1))
         ((f64< (fmin2 (fmin2 w0 h0) (fmin2 w1 h1)) 0.0) nil)
         (t
-         (let ((ox (if (f64> (fmax2 x0 x1) (fmin2 (f64+ x0 w0) (f64+ x1 w1))) 1 0))
-               (oy (if (f64> (fmax2 y0 y1) (fmin2 (f64+ y0 h0) (f64+ y1 h1))) 1 0)))
+         (let ((ox (if (f64> (fmax2 x0 x1) (fmin2 ax1 bx1)) 1 0))
+               (oy (if (f64> (fmax2 y0 y1) (fmin2 ay1 by1)) 1 0)))
            (fx= (fxor ox oy) 0))))))
 
   ;; Shared velocity reflection component helper (keeps Wasm32 compact without duplicating clean-f64-fast).
