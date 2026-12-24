@@ -1010,8 +1010,7 @@
           (if (u>= totb 4096)
             (progn
               (if (and (u>= totb 1048576) (== (tc-load gc-major-cnt) 0))
-                (let ((p0 i64 (and dst -4096)))
-                  (call-void "rt_w1s_thp_hint" p0 (and (+ (- (+ dst totb) p0) 4095) -4096) -1)))
+                (call-void "rt_w1s_thp_hint" dst totb -1))
               (memcpy (i64->ptr dst) (i64->ptr obj) totb))
             (let ((dp ptr (i64->ptr dst)))
               (store i64 dp 0 hdr)

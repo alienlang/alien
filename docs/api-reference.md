@@ -302,15 +302,15 @@ These **12** 1-token defaults are statically specialized when operand types are 
 
 ### Pairs & Lists (`15`)
 
-- **[`cons`](../src/air/rt/xa_air_rt_core.aln#L682):**
+- **[`cons`](../src/air/rt/xa_air_rt_core.aln#L690):**
   - **Signature:** `(cons a d)`
   - **Cap:** `pure`
   - **Description:** Construct a pair `(a . d)`.
-- **[`car`](../src/air/rt/xa_air_rt_core.aln#L686):**
+- **[`car`](../src/air/rt/xa_air_rt_core.aln#L694):**
   - **Signature:** `(car p)`
   - **Cap:** `pure`
   - **Description:** First element of pair (`nil` -> `nil`).
-- **[`cdr`](../src/air/rt/xa_air_rt_core.aln#L689):**
+- **[`cdr`](../src/air/rt/xa_air_rt_core.aln#L697):**
   - **Signature:** `(cdr p)`
   - **Cap:** `pure`
   - **Description:** Rest of pair (`nil` -> `nil`).
@@ -330,27 +330,27 @@ These **12** 1-token defaults are statically specialized when operand types are 
   - **Signature:** `(cddr p)`
   - **Cap:** `pure`
   - **Description:** `(cdr (cdr p))`.
-- **[`list`](../src/air/rt/xa_air_rt_core.aln#L739):**
+- **[`list`](../src/air/rt/xa_air_rt_core.aln#L747):**
   - **Signature:** `(list x ...)`
   - **Cap:** `pure`
   - **Description:** Build a proper list from 0 or more elements (variadic; unbounded via `apply`).
-- **[`append`](../src/air/rt/xa_air_rt_core.aln#L749):**
+- **[`append`](../src/air/rt/xa_air_rt_core.aln#L757):**
   - **Signature:** `(append xs ...)`
   - **Cap:** `pure`
   - **Description:** Concatenate 0 or more lists (variadic; unbounded via `apply`).
-- **[`reverse`](../src/air/rt/xa_air_rt_core.aln#L731):**
+- **[`reverse`](../src/air/rt/xa_air_rt_core.aln#L739):**
   - **Signature:** `(reverse xs)`
   - **Cap:** `pure`
   - **Description:** Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L157) in `-O2`).
-- **[`length`](../src/air/rt/xa_air_rt_core.aln#L692):**
+- **[`length`](../src/air/rt/xa_air_rt_core.aln#L700):**
   - **Signature:** `(length xs)`
   - **Cap:** `pure`
   - **Description:** Number of elements in a proper list.
-- **[`nth`](../src/air/rt/xa_air_rt_core.aln#L702):**
+- **[`nth`](../src/air/rt/xa_air_rt_core.aln#L710):**
   - **Signature:** `(nth i xs)`
   - **Cap:** `pure`
   - **Description:** 0-based `i`-th element of list `xs` (note argument order: index first).
-- **[`elt`](../src/air/rt/xa_air_rt_core.aln#L713):**
+- **[`elt`](../src/air/rt/xa_air_rt_core.aln#L721):**
   - **Signature:** `(elt xs i)`
   - **Cap:** `pure`
   - **Description:** 0-based `i`-th element of list/sequence `xs` (sequence first).
@@ -367,43 +367,43 @@ These **12** 1-token defaults are statically specialized when operand types are 
 
 Integers use tagged 61-bit fixnums on the fast path and automatically promote to arbitrary-precision BigInts on overflow. Annotate such a value `int` to keep the promotion (the `i64` annotation guards the 61-bit range and rejects a promoted result), and `num` where an `f64` is also expected.
 
-- **[`+`](../src/air/rt/xa_air_rt_core.aln#L540):**
+- **[`+`](../src/air/rt/xa_air_rt_core.aln#L548):**
   - **Signature:** `(+ x ...)`
   - **Cap:** `pure`
   - **Description:** Sum of 0+ integers (0 args -> `0`; unbounded via `apply`); also `f64` for 2+ `f64` args.
-- **[`-`](../src/air/rt/xa_air_rt_core.aln#L616):**
+- **[`-`](../src/air/rt/xa_air_rt_core.aln#L624):**
   - **Signature:** `(- x y ...)`
   - **Cap:** `pure`
   - **Description:** Unary negation `(- x)` (integers only) or left-associative difference (2+ integers or `f64`).
-- **[`*`](../src/air/rt/xa_air_rt_core.aln#L609):**
+- **[`*`](../src/air/rt/xa_air_rt_core.aln#L617):**
   - **Signature:** `(* x ...)`
   - **Cap:** `pure`
   - **Description:** Product of 0+ integers (0 args -> `1`; unbounded via `apply`); also `f64` for 2+ `f64` args.
-- **[`/`](../src/air/rt/xa_air_rt_core.aln#L499):**
+- **[`/`](../src/air/rt/xa_air_rt_core.aln#L507):**
   - **Signature:** `(/ a b)`
   - **Cap:** `pure`
   - **Description:** Floored integer division (traps on zero); also binary `f64` division. In [Typed Alien-S](alien-s.md#arithmetic-bit-manipulation-hardware-crc32c-and-comparisons) (`--alien-s`), binary `(/ a b)` performs signed 64-bit `i64` division truncating toward zero, trapping fail-closed on zero via `rt_prim_oob` and wrapping `INT64_MIN / -1` to `INT64_MIN`.
-- **[`mod`](../src/air/rt/xa_air_rt_core.aln#L505):**
+- **[`mod`](../src/air/rt/xa_air_rt_core.aln#L513):**
   - **Signature:** `(mod a b)`
   - **Cap:** `pure`
   - **Description:** Floored integer remainder (sign matches divisor `b`; traps on zero). In [Typed Alien-S](alien-s.md#arithmetic-bit-manipulation-hardware-crc32c-and-comparisons) (`--alien-s`), binary `(mod a b)` performs signed 64-bit `i64` truncating remainder paired with `/` (sign matches dividend `a`, `a = (+ (* (/ a b) b) (mod a b))`), trapping fail-closed on zero via `rt_prim_oob` and returning `0` for `(mod INT64_MIN -1)`.
-- **[`<`](../src/air/rt/xa_air_rt_core.aln#L492):**
+- **[`<`](../src/air/rt/xa_air_rt_core.aln#L500):**
   - **Signature:** `(< a b)`
   - **Cap:** `pure`
   - **Description:** Strictly less than (`t`/`nil`); also `f64`.
-- **[`>`](../src/air/rt/xa_air_rt_core.aln#L492):**
+- **[`>`](../src/air/rt/xa_air_rt_core.aln#L500):**
   - **Signature:** `(> a b)`
   - **Cap:** `pure`
   - **Description:** Strictly greater than (`t`/`nil`); also `f64`.
-- **[`<=`](../src/air/rt/xa_air_rt_core.aln#L493):**
+- **[`<=`](../src/air/rt/xa_air_rt_core.aln#L501):**
   - **Signature:** `(<= a b)`
   - **Cap:** `pure`
   - **Description:** Less than or equal (integers only; `Expected integer` on `f64`).
-- **[`>=`](../src/air/rt/xa_air_rt_core.aln#L494):**
+- **[`>=`](../src/air/rt/xa_air_rt_core.aln#L502):**
   - **Signature:** `(>= a b)`
   - **Cap:** `pure`
   - **Description:** Greater than or equal (integers only; `Expected integer` on `f64`).
-- **[`=`](../src/air/rt/xa_air_rt_core.aln#L495):**
+- **[`=`](../src/air/rt/xa_air_rt_core.aln#L503):**
   - **Signature:** `(= a b)`
   - **Cap:** `pure`
   - **Description:** Numeric equality (`t`/`nil`); also `f64` (`NaN` is never equal).
@@ -463,27 +463,27 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - Core predicates: `null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, `integerp`, `fixnump`, `functionp`, `f64p`
 - Container & handle predicates: `vecp`, `pvecp`, `mapp`, `slicep`, [`pidp`](#os-thread-actors--distributed-tcp-nodes) (tests `pid` and `(pid M)`), `futurep`, `strbufp`, packed vector predicates, and `<struct>-p`/`<data>-p`
 
-- **[`null`](../src/air/rt/xa_air_rt_core.aln#L563):**
+- **[`null`](../src/air/rt/xa_air_rt_core.aln#L571):**
   - **Signature:** `(null x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is `nil`; narrows `(? T)` to `nil` in the true branch and `T` in the false branch.
-- **[`not`](../src/air/rt/xa_air_rt_core.aln#L564):**
+- **[`not`](../src/air/rt/xa_air_rt_core.aln#L572):**
   - **Signature:** `(not x)`
   - **Cap:** `pure`
   - **Description:** Logical negation (`t` iff `x` is `nil`); composes with `(null x)` and predicates for flow-sensitive narrowing.
-- **[`pairp`](../src/air/rt/xa_air_rt_core.aln#L556):**
+- **[`pairp`](../src/air/rt/xa_air_rt_core.aln#L564):**
   - **Signature:** `(pairp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a cons pair (narrows `(? T)` / `any`).
-- **[`symbolp`](../src/air/rt/xa_air_rt_core.aln#L556):**
+- **[`symbolp`](../src/air/rt/xa_air_rt_core.aln#L564):**
   - **Signature:** `(symbolp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an interned symbol (narrows `(? T)` / `any`).
-- **[`stringp`](../src/air/rt/xa_air_rt_core.aln#L556):**
+- **[`stringp`](../src/air/rt/xa_air_rt_core.aln#L564):**
   - **Signature:** `(stringp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a string (narrows `(? T)` / `any`).
-- **[`numberp`](../src/air/rt/xa_air_rt_core.aln#L561):**
+- **[`numberp`](../src/air/rt/xa_air_rt_core.aln#L569):**
   - **Signature:** `(numberp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an exact integer (fixnum or BigInt; `nil` for `f64`; narrows `(? i64)` / `(? f64)`). It is also the guard behind the `int` annotation, and narrows a `num`-typed value to the exact-integer case.
@@ -495,15 +495,15 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(fixnump x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an exact integer inside the 61-bit tagged-fixnum range `[-1152921504606846976, 1152921504606846975]`; `nil` for a wider BigInt, for an `f64` and for every non-number. It is the guard behind the `i64` annotation: in the true branch of a `fixnump` test an `int`- or `num`-typed value narrows to `i64`, which is what makes the [`fx` operators](#7-unchecked-61-bit-fixnum--bitwise-operations-16) available on it. The false branch, an unrelated boolean guard and a shadowed `fixnump` narrow nothing.
-- **[`functionp`](../src/air/rt/xa_air_rt_core.aln#L557):**
+- **[`functionp`](../src/air/rt/xa_air_rt_core.aln#L565):**
   - **Signature:** `(functionp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a closure/function value (narrows `(? T)` / `any`).
-- **[`eq`](../src/air/rt/xa_air_rt_core.aln#L526):**
+- **[`eq`](../src/air/rt/xa_air_rt_core.aln#L534):**
   - **Signature:** `(eq a b)`
   - **Cap:** `pure`
   - **Description:** Value equality for fixnums, symbols, `nil`, `t`; pointer identity (implementation-defined) on heap objects. See [Equality](language-guide.md#equality-eq-vs-equal).
-- **[`equal`](../src/air/rt/xa_air_rt_core.aln#L960):**
+- **[`equal`](../src/air/rt/xa_air_rt_core.aln#L968):**
   - **Signature:** `(equal a b)`
   - **Cap:** `pure`
   - **Description:** Deep structural equality across all types (IEEE-style on `f64` and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`).
@@ -520,12 +520,12 @@ targets and in `alien-eval`. See
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L44):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1013)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1015)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L48):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
   - **Description:** Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics.
-- **[`parse-lisp`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2229):**
+- **[`parse-lisp`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2228):**
   - **Signature:** `(parse-lisp src)`
   - **Cap:** `pure`
   - **Description:** Parse string `src` into a list of S-expressions (supports `#(...)`, `|...|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated |symbol|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6).
@@ -533,23 +533,23 @@ targets and in `alien-eval`. See
   - **Signature:** `(format-sexp x)`
   - **Cap:** `pure`
   - **Description:** Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `|...|` escaping for special symbols).
-- **[`format-program`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2354):**
+- **[`format-program`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2353):**
   - **Signature:** `(format-program forms)`
   - **Cap:** `pure`
   - **Description:** Pretty-print a list of top-level S-expression forms into formatted Alien source.
-- **[`read-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L436):**
+- **[`read-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L432):**
   - **Signature:** `(read-file path)`
   - **Cap:** `!fs-ro`
   - **Description:** Read file contents as a string. Reads pipes, devices, and `/proc` files until EOF (**64 MiB** cap for non-regular/unsized files, **256 MiB** cap for regular files; exceeding raises `LispError`).
-- **[`write-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L473):**
+- **[`write-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L469):**
   - **Signature:** `(write-file path str)`
   - **Cap:** `!fs`
   - **Description:** Write string `str` to `path` (creates/truncates file), returning `t`.
-- **[`append-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L477):**
+- **[`append-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L473):**
   - **Signature:** `(append-file path str)`
   - **Cap:** `!fs`
   - **Description:** Append string `str` to `path` (`O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC`, mode `0644`), returning `t` or raising `LispError`.
-- **[`read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L560):**
+- **[`read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L556):**
   - **Signature:** `(read-line)`
   - **Cap:** `!io`
   - **Description:** Read one newline-delimited line from stdin (stripping optional `\r\n`, dynamic buffer growth up to 16 MiB, or `nil` on EOF).
@@ -561,15 +561,15 @@ targets and in `alien-eval`. See
   - **Signature:** `(print-err x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stderr.
-- **[`write-stdout`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L677):**
+- **[`write-stdout`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L673):**
   - **Signature:** `(write-stdout s)`
   - **Cap:** `!io`
   - **Description:** Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure).
-- **[`cli-args`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2098):**
+- **[`cli-args`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2097):**
   - **Signature:** `(cli-args)`
   - **Cap:** `!io`
   - **Description:** Return program user arguments (after `--` or runtime flags) as a list of strings.
-- **[`error`](../src/air/rt/xa_air_rt_core_str.aln#L462):**
+- **[`error`](../src/air/rt/xa_air_rt_core_str.aln#L464):**
   - **Signature:** `(error msg ...)`
   - **Cap:** `pure`
   - **Description:** Abort execution with a `LispError` diagnostic (trappable by `xa-try` or sandbox). The message joins every argument with single spaces (strings verbatim, other values as `format-sexp` prints them), caught or uncaught, on every backend: `(xa-try (lambda () (error "bad" 2)))` returns `#(err "bad 2")`, and an argument-free `(error)` reports `error`. Inside `xa-jit-sandbox` a message with a compound heap argument is reported as `Sandbox runtime error`.
@@ -611,7 +611,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `(vec-make n init)`
   - **Cap:** `pure`
   - **Description:** `i64 a -> (vec a)`, or `(vec a N)` for a literal count `N`. Allocates a fresh `n`-slot flat vector with every slot holding `init` (shared, not copied). `0 <= n <= 33554432`; raises `Expected integer` for a non-integer count and `Vector size out of range` past the cap. **Uniqueness**: the result is a fresh `!vec`; a `!T` `init` (a unique variable or a fresh unique value) is rejected at compile time, since every slot would alias one unique handle.
-- **[`vecp`](../src/air/rt/xa_air_rt_core.aln#L522):**
+- **[`vecp`](../src/air/rt/xa_air_rt_core.aln#L530):**
   - **Signature:** `(vecp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a flat vector (narrows `(? T)` / `any`).
@@ -2225,79 +2225,79 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 
 Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 2^60 - 1`). Arithmetic ops (`fx+`, `fx-`, `fx*`, `fxshl`) wrap modulo 61 bits without promoting to BigInt; passing a BigInt traps at runtime.
 
-- **[`fx+`](../src/air/rt/xa_air_rt_core.aln#L484):**
+- **[`fx+`](../src/air/rt/xa_air_rt_core.aln#L492):**
   - **Signature:** `(fx+ a b)`
   - **Cap:** `pure`
   - **Description:** 61-bit wrapping addition.
-- **[`fx-`](../src/air/rt/xa_air_rt_core.aln#L484):**
+- **[`fx-`](../src/air/rt/xa_air_rt_core.aln#L492):**
   - **Signature:** `(fx- a)` or `(fx- a b)`
   - **Cap:** `pure`
   - **Description:** 61-bit wrapping unary negation (1 arg) or subtraction (2 args).
-- **[`fx*`](../src/air/rt/xa_air_rt_core.aln#L485):**
+- **[`fx*`](../src/air/rt/xa_air_rt_core.aln#L493):**
   - **Signature:** `(fx* a b)`
   - **Cap:** `pure`
   - **Description:** 61-bit wrapping multiplication.
-- **[`fx/`](../src/air/rt/xa_air_rt_core.aln#L485):**
+- **[`fx/`](../src/air/rt/xa_air_rt_core.aln#L493):**
   - **Signature:** `(fx/ a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum division (traps on zero).
-- **[`fxmod`](../src/air/rt/xa_air_rt_core.aln#L486):**
+- **[`fxmod`](../src/air/rt/xa_air_rt_core.aln#L494):**
   - **Signature:** `(fxmod a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum remainder (traps on zero).
-- **[`fx<`](../src/air/rt/xa_air_rt_core.aln#L486):**
+- **[`fx<`](../src/air/rt/xa_air_rt_core.aln#L494):**
   - **Signature:** `(fx< a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `<`.
-- **[`fx>`](../src/air/rt/xa_air_rt_core.aln#L487):**
+- **[`fx>`](../src/air/rt/xa_air_rt_core.aln#L495):**
   - **Signature:** `(fx> a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `>`.
-- **[`fx<=`](../src/air/rt/xa_air_rt_core.aln#L487):**
+- **[`fx<=`](../src/air/rt/xa_air_rt_core.aln#L495):**
   - **Signature:** `(fx<= a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `<=`.
-- **[`fx>=`](../src/air/rt/xa_air_rt_core.aln#L488):**
+- **[`fx>=`](../src/air/rt/xa_air_rt_core.aln#L496):**
   - **Signature:** `(fx>= a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `>=`.
-- **[`fx=`](../src/air/rt/xa_air_rt_core.aln#L488):**
+- **[`fx=`](../src/air/rt/xa_air_rt_core.aln#L496):**
   - **Signature:** `(fx= a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `=`.
-- **[`fxand`](../src/air/rt/xa_air_rt_core.aln#L573):**
+- **[`fxand`](../src/air/rt/xa_air_rt_core.aln#L581):**
   - **Signature:** `(fxand a b)`
   - **Cap:** `pure`
   - **Description:** Bitwise AND.
-- **[`fxor`](../src/air/rt/xa_air_rt_core.aln#L573):**
+- **[`fxor`](../src/air/rt/xa_air_rt_core.aln#L581):**
   - **Signature:** `(fxor a b)`
   - **Cap:** `pure`
   - **Description:** Bitwise OR.
-- **[`fxxor`](../src/air/rt/xa_air_rt_core.aln#L574):**
+- **[`fxxor`](../src/air/rt/xa_air_rt_core.aln#L582):**
   - **Signature:** `(fxxor a b)`
   - **Cap:** `pure`
   - **Description:** Bitwise XOR.
-- **[`fxshl`](../src/air/rt/xa_air_rt_core.aln#L575):**
+- **[`fxshl`](../src/air/rt/xa_air_rt_core.aln#L583):**
   - **Signature:** `(fxshl a n)`
   - **Cap:** `pure`
   - **Description:** Bitwise left shift by `n` (wraps at 61 bits).
-- **[`fxshr`](../src/air/rt/xa_air_rt_core.aln#L576):**
+- **[`fxshr`](../src/air/rt/xa_air_rt_core.aln#L584):**
   - **Signature:** `(fxshr a n)`
   - **Cap:** `pure`
   - **Description:** Arithmetic right shift by `n`.
-- **[`fxmulhi`](../src/air/rt/xa_air_rt_core.aln#L578):**
+- **[`fxmulhi`](../src/air/rt/xa_air_rt_core.aln#L586):**
   - **Signature:** `(fxmulhi a b)`
   - **Cap:** `pure`
   - **Description:** High half of the exact product, `floor(a * b / 2^60)` (signed; a negative product rounds toward negative infinity), so `a * b = (fxmulhi a b) * 2^60 + (fxand (fx* a b) (2^60 - 1))`. Only `(fxmulhi -2^60 -2^60)` wraps, to `-2^60`. Lowered to one `imul` (x86-64) or `smulh` (AArch64) plus two ALU ops.
-- **[`i64-popcnt`](../src/air/rt/xa_air_rt_core.aln#L664):**
+- **[`i64-popcnt`](../src/air/rt/xa_air_rt_core.aln#L672):**
   - **Signature:** `(i64-popcnt x)`
   - **Cap:** `pure`
   - **Description:** 64-bit population count (`0..64`) of the two's-complement bit pattern of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to hardware `popcnt` (x86-64) or `cnt`/`addv` (AArch64).
-- **[`i64-ctz`](../src/air/rt/xa_air_rt_core.aln#L665):**
+- **[`i64-ctz`](../src/air/rt/xa_air_rt_core.aln#L673):**
   - **Signature:** `(i64-ctz x)`
   - **Cap:** `pure`
   - **Description:** 64-bit trailing zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) on x86-64 to `tzcnt` inside BMI2 clones, a bare `bsf` when proven nonzero, or branch-free `bsf`+`cmov`, and to `rbit`+`clz` on AArch64.
-- **[`i64-clz`](../src/air/rt/xa_air_rt_core.aln#L666):**
+- **[`i64-clz`](../src/air/rt/xa_air_rt_core.aln#L674):**
   - **Signature:** `(i64-clz x)`
   - **Cap:** `pure`
   - **Description:** 64-bit leading zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to branch-free `bsr`+`cmov`+`xor 63` (x86-64) and `clz` (AArch64).
@@ -2476,15 +2476,15 @@ and host-callable JIT/sandbox entry functions reject affine unique (`!T`) parame
 Tier 2 `seccomp-bpf` guarantees, see
 [Verification & Security](verification-and-security.md#6-hardened-wx-sandboxing-tier-1--tier-2).
 
-- **[`xa-jit-call`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L472):**
+- **[`xa-jit-call`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L478):**
   - **Signature:** `(xa-jit-call forms fn-name args)`
   - **Cap:** `!jit`
   - **Description:** Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here; use `xa-jit-sandbox*` instead.
-- **[`xa-jit-sandbox`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L632):**
+- **[`xa-jit-sandbox`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L638):**
   - **Signature:** `(xa-jit-sandbox forms fn-name args caps max-bytes max-steps)`
   - **Cap:** `!jit`
   - **Description:** Tier 1 in-process W^X sandbox: enforces capability list `caps` (`jit` always stripped), cumulative nursery + oldgen + `with-arena` `max-bytes`, hard `max-steps` fuel (incl. BigInt, SHA-256, `map-keys`), 16 MiB `mmap` stack, and pre/post-macro AST budgets (`<= 10,000` / `<= 20,000` nodes, `<= 64` `or`-branches).
-- **[`xa-jit-sandbox-stats`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L633):**
+- **[`xa-jit-sandbox-stats`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L639):**
   - **Signature:** `(xa-jit-sandbox-stats forms fn-name args caps max-bytes max-steps)`
   - **Cap:** `!jit`
   - **Description:** Same as `xa-jit-sandbox`, additionally returning execution resource telemetry (bytes allocated, steps consumed).
@@ -2499,15 +2499,15 @@ Tier 2 `seccomp-bpf` guarantees, see
 
 ### OS, Filesystem & Process Syscalls
 
-- **[`sys-argv`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2101):**
+- **[`sys-argv`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2100):**
   - **Signature:** `(sys-argv)`
   - **Cap:** `!io`
   - **Description:** Raw process `argv` vector from the Linux kernel as a list of strings.
-- **[`sys-time-ns`](../src/air/rt/xa_air_rt_core_str.aln#L479):**
+- **[`sys-time-ns`](../src/air/rt/xa_air_rt_core_str.aln#L481):**
   - **Signature:** `(sys-time-ns)`
   - **Cap:** `!io`
   - **Description:** Current monotonic/system timestamp in nanoseconds.
-- **[`sys-wall-seconds`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2128):**
+- **[`sys-wall-seconds`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2127):**
   - **Signature:** `(sys-wall-seconds)`
   - **Cap:** `!io`
   - **Description:** Current Unix epoch wall-clock time in whole seconds (`CLOCK_REALTIME`; Linux vDSO under `--acr`, OS PAL on Darwin/Windows, WASI realtime on `wasm32-wasi`), or `-1` on error (always on hostless `wasm32-unknown-unknown`, which has no wall clock).
@@ -2515,55 +2515,55 @@ Tier 2 `seccomp-bpf` guarantees, see
   - **Signature:** `(sys-random-bytes n)`
   - **Cap:** `!fs-ro`
   - **Description:** Return `n` (`0 <= n <= 256`) cryptographically secure random bytes from the OS CSPRNG (`getrandom` / `arc4random_buf` / `BCryptGenRandom`), retrying short reads/`EINTR` and failing closed on errors.
-- **[`sys-stat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L644):**
+- **[`sys-stat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L640):**
   - **Signature:** `(sys-stat path)`
   - **Cap:** `!fs-ro`
   - **Description:** `stat(2)` metadata for `path` (following symlinks; automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos.
-- **[`sys-lstat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L649):**
+- **[`sys-lstat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L645):**
   - **Signature:** `(sys-lstat path)`
   - **Cap:** `!fs-ro`
   - **Description:** `lstat(2)` metadata for `path` without following symlinks (automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos.
-- **[`sys-eaccess-x`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L650):**
+- **[`sys-eaccess-x`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L646):**
   - **Signature:** `(sys-eaccess-x path)`
   - **Cap:** `!fs-ro`
   - **Description:** Effective-ID execute-permission check (`faccessat2(AT_FDCWD, path, X_OK, AT_EACCESS)` on Linux; `faccessat(..., AT_EACCESS)` on Darwin; `CreateFileA` requesting `FILE_EXECUTE` + `FILE_FLAG_BACKUP_SEMANTICS` on Win64). Rejects embedded NUL bytes with an error. Strictly fail-closed: returns `t` only when the OS confirms `X_OK`, and `nil` on any denial, missing path, or unavailable syscall (`ENOSYS`/`EPERM` seccomp, or Android API 26-29 where `faccessat2` is never invoked). On `wasm32`/`wasm32-wasi`, compiling calls to `sys-eaccess-x` is rejected because `!fs-ro` filesystem syscalls are unsupported on Wasm32.
-- **[`sys-eaccess-x-status`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L657):**
+- **[`sys-eaccess-x-status`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L653):**
   - **Signature:** `(sys-eaccess-x-status path)`
   - **Cap:** `!fs-ro`
   - **Description:** Three-state effective-ID execute-permission probe matching `sys-eaccess-x` (same `!fs-ro` capability, NUL-byte trap, and `wasm32`/`wasm32-wasi` compile-time rejection): returns `1` if the OS confirmed `X_OK`, `0` if execution was denied or the path is absent (`EACCES`, `ENOENT`, `noexec`, etc.), and `-1` if the probe syscall itself is unavailable (`-ENOSYS`/`-EPERM` seccomp on Linux, or Android where no syscall is issued). Note: `-1` means the preflight check was unavailable, not that execution was denied.
-- **[`sys-readlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L667):**
+- **[`sys-readlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L663):**
   - **Signature:** `(sys-readlink path)`
   - **Cap:** `!fs-ro`
   - **Description:** `readlink(2)` target string for symlink `path`, or `nil` if not a symlink or absent.
-- **[`sys-getcwd`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L673):**
+- **[`sys-getcwd`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L669):**
   - **Signature:** `(sys-getcwd)`
   - **Cap:** `!fs-ro`
   - **Description:** `getcwd(2)` current working directory absolute path string.
-- **[`sys-readdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L771):**
+- **[`sys-readdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L767):**
   - **Signature:** `(sys-readdir dir)`
   - **Cap:** `!fs-ro`
   - **Description:** List of entry names in directory `dir`.
-- **[`sys-readdir-result`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L834):**
+- **[`sys-readdir-result`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L830):**
   - **Signature:** `(sys-readdir-result path)`
   - **Cap:** `!fs-ro`
   - **Description:** Fail-closed directory listing for `path` returning a list of entry names (excluding `"."` and `".."`, or `nil` for an empty directory) or a negative `-errno` fixnum (never partial entries on error; `-22` `-EINVAL` for embedded NUL bytes; traps on non-string `path`). Opens `path` with `O_RDONLY|O_DIRECTORY|O_CLOEXEC` and delegates to the same `EINTR`-retrying `getdents64` / Darwin `fdopendir`+`readdir` cursor reader as `fd-readdir`, closing the cursor fd on every exit/error/OOM/stack-unwind path. On Linux, `getdents64` records are validated for 8-byte aligned `d_reclen >= 20`, remaining buffer bounds, and NUL termination (`-5` `-EIO` on corrupt records); on Apple Darwin, both `fdopendir` and `readdir` retry `EINTR`, `d_namlen` (`1..1023`) is verified against exact NUL termination with no embedded NULs (`-5` `-EIO` on mismatch), and `readdir(3)` returning `NULL` with `errno == 0` is treated as EOF per POSIX `readdir(3)`. Returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`.
-- **[`sys-mkdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L741):**
+- **[`sys-mkdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L737):**
   - **Signature:** `(sys-mkdir path)`
   - **Cap:** `!fs`
   - **Description:** Create directory `path`.
-- **[`sys-rename`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L749):**
+- **[`sys-rename`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L745):**
   - **Signature:** `(sys-rename old new)`
   - **Cap:** `!fs`
   - **Description:** Atomically rename `old` to `new`.
-- **[`sys-rename-noreplace`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L762):**
+- **[`sys-rename-noreplace`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L758):**
   - **Signature:** `(sys-rename-noreplace old new)`
   - **Cap:** `!fs` (`!fs-rw`)
   - **Description:** Atomically rename `old` to `new` without replacing an existing destination (`EINTR`-retrying `renameat2(..., RENAME_NOREPLACE)` on Linux; `renameatx_np(..., RENAME_EXCL)` on Apple Darwin; returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`). Returns `0` on success or `-errno` (for example `-17` `-EEXIST` if `new` exists, `-2` `-ENOENT` if `old` is absent); traps on non-string arguments or embedded NUL bytes.
-- **[`sys-rename-exchange`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L764):**
+- **[`sys-rename-exchange`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L760):**
   - **Signature:** `(sys-rename-exchange old new)`
   - **Cap:** `!fs` (`!fs-rw`)
   - **Description:** Atomically swap `old` and `new` (`EINTR`-retrying `renameat2(..., RENAME_EXCHANGE)` on Linux; `renameatx_np(..., RENAME_SWAP)` on Apple Darwin; returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`). Returns `0` on success or `-errno` (for example `-2` `-ENOENT` if either path is absent); traps on non-string arguments or embedded NUL bytes.
-- **[`sys-unlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L766):**
+- **[`sys-unlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L762):**
   - **Signature:** `(sys-unlink path)`
   - **Cap:** `!fs`
   - **Description:** Remove file `path`.
@@ -2588,11 +2588,11 @@ Tier 2 `seccomp-bpf` guarantees, see
   - **Signature:** `(proc-wait handle)`
   - **Cap:** `!exec`
   - **Description:** Close the child's stdin, drain its unread stdout (with no size cap, so a child that is still writing never gets `SIGPIPE`), reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled).
-- **[`mmap-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L484):**
+- **[`mmap-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L480):**
   - **Signature:** `(mmap-file path)`
   - **Cap:** `!fs-ro`
   - **Description:** GC-managed immutable snapshot of regular file `path`. Empty or `st_size == 0` files (such as `/proc/...`) fall back to reading to EOF; any other non-regular file raises `mmap-file: not a regular file`.
-- **[`xa-write-elf-raw`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L613):**
+- **[`xa-write-elf-raw`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L609):**
   - **Signature:** `(xa-write-elf-raw path bytes)`
   - **Cap:** `!fs`
   - **Description:** Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`).
@@ -2799,35 +2799,35 @@ Batch Linux `io_uring` storage submission, direct raw-fd byte/pointer I/O, and c
 
 Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval-fast`). Socket handles carry generation tags to prevent stale-FD reuse bugs.
 
-- **[`unix-listen`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L981):**
+- **[`unix-listen`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L977):**
   - **Signature:** `(unix-listen sock-path)`
   - **Cap:** `!net`
   - **Description:** Bind and listen on an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-accept`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1011):**
+- **[`unix-accept`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1007):**
   - **Signature:** `(unix-accept listener-fd)`
   - **Cap:** `!net`
   - **Description:** Accept an incoming connection on `listener-fd`.
-- **[`unix-connect`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1002):**
+- **[`unix-connect`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L998):**
   - **Signature:** `(unix-connect sock-path)`
   - **Cap:** `!net`
   - **Description:** Connect to an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1112):**
+- **[`unix-read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1108):**
   - **Signature:** `(unix-read-line fd)`
   - **Cap:** `!net`
   - **Description:** Read one newline-delimited line from `fd`.
-- **[`unix-read-line-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1113):**
+- **[`unix-read-line-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1109):**
   - **Signature:** `(unix-read-line-bounded fd max-bytes timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Read a line from `fd` with hard byte and millisecond timeout bounds.
-- **[`unix-write`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1119):**
+- **[`unix-write`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1115):**
   - **Signature:** `(unix-write fd data)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd`.
-- **[`unix-write-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1126):**
+- **[`unix-write-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1122):**
   - **Signature:** `(unix-write-bounded fd data timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd` bounded by `timeout-ms`.
-- **[`unix-close`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1140):**
+- **[`unix-close`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1136):**
   - **Signature:** `(unix-close fd)`
   - **Cap:** `!net`
   - **Description:** Close socket handle `fd` and invalidate its generation tag.
