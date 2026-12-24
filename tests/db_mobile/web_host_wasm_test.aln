@@ -36,10 +36,10 @@
         (t (check-wasm-sections b next n))))))
 
 ;; Shipped web_codec.wasm size budgets: raw bytes and `gzip -9n` bytes (the transfer size browsers fetch).
-(def- web-codec-raw-max () -> i64 108544)
+(def- web-codec-raw-max () -> i64 96500)
 
 ;; Shipped web_codec.wasm gz9 budget (40 KiB).
-(def- web-codec-gz9-max () -> i64 40960)
+(def- web-codec-gz9-max () -> i64 39400)
 
 ;; Enforce the raw budget, then the gz9 budget: gzip -9n writes dst into a temp file (paths passed as positional sh
 ;; arguments, never interpolated into shell source), whose zero exit status and positive byte size are checked
@@ -251,11 +251,11 @@
     "    (chk (fx= (wctl/web-ctl 34 buf 7 st out 128) -1) \"ctl trunc list op34\")\n"
     "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 0)\n"
     "    (chk (and (fx= (wctl/web-ctl 0 buf 5 st out 128) 5) (fx= (ffi-read-u8 out 0) 9)\n"
-    "              (fx= (ffi-read-u32 out 1) 12)) \"ctl op0 ABI probe MvU32 12\")\n"
+    "              (fx= (ffi-read-u32 out 1) 13)) \"ctl op0 ABI probe MvU32 13\")\n"
     "    (ffi-write-u8 buf 0 6)\n"
     "    (wc/write-u32-le! buf 1 4)\n"
     "    (wc/write-u32-le! buf 5 0)\n"
-    "    (chk (and (fx= (wctl/web-ctl 52 buf 9 st out 43) 0) (fx= (ffi-read-u32 out 1) 12)\n"
+    "    (chk (and (fx= (wctl/web-ctl 52 buf 9 st out 43) 0) (fx= (ffi-read-u32 out 1) 13)\n"
     "              (fx= (wctl/web-ctl 52 buf 8 st out 43) -1) (fx= (wctl/web-ctl 52 buf 9 st out 44) -1))\n"
     "         \"op52 exact name prefix, read-only, rejects truncation and unknown origin\")\n"
     "    (wc/write-u32-le! buf 5 4294967295)\n"
@@ -264,6 +264,9 @@
     "    (chk (fx= (wctl/web-ctl 23 buf 5 st out 128) -1) \"retired single-log replay op\")\n"
     "    (let ((p (w-num buf (w-int buf (w-tag buf (w-list buf 0 3) 1) 2097152) 1094713344)))\n"
     "      (chk (fx= (out-int out (wctl/web-ctl 38 buf p st out 128)) -2) \"stream 2 MiB segment\")\n"
+    "      (chk (fx= (wctl/web-ctl 53 out 9 st buf p) 0) \"verified stream plan\")\n"
+    "      (ffi-write-i64 out 1 2097152)\n"
+    "      (chk (fx= (wctl/web-ctl 53 out 9 st buf p) -1) \"reject forged whole read\")\n"
     "      (chk (fx= (out-int out (wctl/web-ctl 38 buf (fx- p 1) st out 128)) -1) \"short size\")\n"
     "      (ffi-write-u8 buf 5 2)\n"
     "      (chk (fx= (out-int out (wctl/web-ctl 38 buf p st out 128)) 2097152) \"whole envelope\"))\n"
@@ -631,12 +634,34 @@
     "      (chk (fx= (perr b o sc n2) -1) \"ctl op20 edition list count 2^32 - 1 fails closed before the walk\"))\n"
     "    (ffi-free-buf b 1024) (ffi-free-buf o 4608) (ffi-free-buf sc 4096) 0))\n"))
 
+;; Emit op 19 checks: invalid log sizes are unreadable, and read flags stop at the declared element count.
+(def- native-driver-inspect-src () -> str
+  (cat
+    ;; decl = declared count; tail tags cre..log1Head; lk/lo/hi encode log1Stat. Returns the edition stateId.
+    "(def- insp ((b int) (o int) (sc int) (decl i64) (tail i64) (lk i64) (lo i64) (hi i64)) -> i64 !ffi\n"
+    "  (let* ((p (w-str b (w-str b (w-list b 0 decl) \"0123456789abcdef\") \"db\"))\n"
+    "         (p (w-tags b (w-tag b (w-int b (w-int b p 1) 1) 0) 4 tail))\n"
+    "         (p (cond ((fx= lk 3) (w-int b p lo)) ((fx= lk 4) (w-f64 b p lo hi)) (t (w-tag b p lk))))\n"
+    "         (p (w-tag b (w-tags b p 2 tail) 1)))\n"
+    "    (if (fx> (wctl/web-ctl 19 b p sc o 4608) 0) (ffi-read-u32 o 18) -1)))\n"
+    "(def- test-ffi-inspect () -> i64 !ffi\n"
+    "  (let* ((b (ffi-alloc-buf 1024)) (o (ffi-alloc-buf 4608)) (sc (ffi-alloc-buf 196608)))\n"
+    "    (chk (fx= (insp b o sc 13 0 0 0 0) 5) \"op19 absent log is garbage\")\n"
+    "    (chk (fx= (insp b o sc 13 0 1 0 0) 1) \"op19 log MvFalse unreadable\")\n"
+    "    (chk (and (fx= (insp b o sc 13 0 2 0 0) 1) (fx= (insp b o sc 13 0 3 -1 0) 1)\n"
+    "              (fx= (insp b o sc 13 0 4 0 3220176896) 1) (fx= (insp b o sc 13 0 4 0 1073217536) 1))\n"
+    "         \"op19 log true/-1n/-1/1.5 unreadable\")\n"
+    "    (chk (fx= (insp b o sc 5 2 2 0 0) 5) \"op19 ignores flags past the declared count\")\n"
+    "    (chk (fx= (insp b o sc 6 2 0 0 0) 1) \"op19 reads the last declared flag\")\n"
+    "    (ffi-free-buf b 1024) (ffi-free-buf o 4608) (ffi-free-buf sc 196608) 0))\n"))
+
 ;; Emit native Alien parity driver exercising web_host_codec, web_host_state, and adm_web_ctl exports.
 (def- native-driver-src () -> str
   (cat (native-driver-scalars-src) (native-driver-codecs-src) (native-driver-ctl-src) (native-driver-mv-src)
-       (native-driver-num-src) (native-driver-plan-src)
+       (native-driver-num-src) (native-driver-plan-src) (native-driver-inspect-src)
        "(def xa-cli-main () -> i64 (!io !ffi)\n"
        "  (test-scalars) (test-ffi-codecs) (test-ffi-ctl) (test-ffi-num) (test-ffi-plan) (test-ffi-plan-ctl)\n"
+       "  (test-ffi-inspect)\n"
        "  (print \"PARITY_OK\") 0)\n"))
 
 ;; Emit pure (--caps none -O2) scalar verification driver exercising pure web_host_{codec,state} logic.

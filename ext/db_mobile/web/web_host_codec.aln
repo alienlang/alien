@@ -48,8 +48,8 @@
 
   ;; True iff the 8-byte LE word at ptr+off has canonical signed 61-bit top 4 bits (0x0 or 0xf).
   (def canon-i61-ok-p ((ptr int) (off i64)) -> bool !ffi
-    (let ((top4 (fxand (read-u32 ptr (fx+ off 4)) 4026531840)))
-      (or (fx= top4 0) (fx= top4 4026531840))))
+    ;; Adding 0x10000000 maps the two valid high nibbles to 0 and 1 modulo 2^32.
+    (fx= (fxand (fx+ (read-u32 ptr (fx+ off 4)) 268435456) 3758096384) 0))
 
   ;; Decode a canonical signed 61-bit LE integer at ptr+off (caller verified canon-i61-ok-p).
   (def canon-i61-val ((ptr int) (off i64)) -> i64 !ffi
@@ -92,15 +92,15 @@
       -7
       (let ((tag (ffi-read-u8 ptr off)) (p (fx+ off 1)) (lim (fx- end rsv)))
         (cond
-          ((or (fx= tag 0) (fx= tag 1) (fx= tag 2)) (fxor (fxshl p 26) left))
-          ((fx= tag 3)
-           (cond ((fx> (fx+ p 8) lim) -7) ((not (canon-i61-ok-p ptr p)) -9) (t (fxor (fxshl (fx+ p 8) 26) left))))
-          ((fx= tag 4)
-           (cond
-             ((fx> (fx+ p 8) lim) -7)
-             ((fx= (fxand (read-u32 ptr (fx+ p 4)) 2146435072) 2146435072) -10)
-             (t (fxor (fxshl (fx+ p 8) 26) left))))
-          ((or (fx= tag 5) (fx= tag 6))
+          ((fx<= tag 2) (fxor (fxshl p 26) left))
+          ((fx<= tag 4)
+           (let ((q (fx+ p 8)))
+             (cond
+               ((fx> q lim) -7)
+               ((if (fx= tag 3) (not (canon-i61-ok-p ptr p))
+                  (fx= (fxand (read-u32 ptr (fx+ p 4)) 2146435072) 2146435072)) (fx- -6 tag))
+               (t (fxor (fxshl q 26) left)))))
+          ((fx<= tag 6)
            (if (fx> (fx+ p 4) lim)
              -7
              (let* ((slen (read-u32 ptr p)) (s (fx+ p 4)) (bc (fxand (fx+ slen 8) -8)))
@@ -238,13 +238,18 @@
       ((fx= kind 2) (if (or (fx= val 1) (fx= val 2) (fx= val 30)) 1 0))
       (t -1)))
 
+  ;; Shared body check: the single root must consume the complete body, excluding the frame CRC.
+  (def- admp-body-check ((ptr int) (end i64) (left i64)) -> i64 !ffi
+    (let ((st (validate-mv-ptr ptr end 16 1 left 0)))
+      (cond ((fx< st 0) st) ((not (fx= (fxshr st 26) end)) -15) (t 0))))
+
   ;; Zero-alloc validate raw ADMQ (is-req != 0) or ADMR (is-req == 0) in ptr[0..n); returns 0 or -proto_err_code.
   (def web-admp-validate ((is-req i64) (ptr int) (n i64) (budget i64)) -> i64 !ffi
     (let* ((req-p (not (fx= is-req 0)))
            (lim (if req-p (pr/ADMQ-MAX-BYTES) (pr/ADMR-MAX-BYTES)))
            (magic (if req-p 1364018241 1380795457)))
       (cond
-        ((fx< n 0) -2) ((fx> n lim) -1) ((or (fx< n (pr/ADMP-MIN-BYTES)) (ffi-ptr-null? ptr)) -2)
+        ((fx> n lim) -1) ((or (fx< n (pr/ADMP-MIN-BYTES)) (ffi-ptr-null? ptr)) -2)
         ((not (fx= (read-u32 ptr 8) n)) -2) ((not (fx= (read-u32 ptr 0) magic)) -3)
         ((not (fx= (read-u32 ptr 4) (pr/ADMP-VERSION))) -4)
         ((not (fx= (ffi-crc32c ptr (fx- n 4)) (read-u32 ptr (fx- n 4)))) -5)
@@ -254,10 +259,9 @@
                (let* ((tot-rem (let ((d (fx- (pr/ADMP-MAX-TOTAL-BYTES) n))) (if (fx< d 0) 0 d)))
                       (b1 (if (fx< budget (pr/ADMP-MAX-HEAP-BYTES)) budget (pr/ADMP-MAX-HEAP-BYTES)))
                       (eff (if (fx< b1 tot-rem) b1 tot-rem)))
-                 (if (or (fx< budget 0) (fx< eff (pr/ADMP-VALUE-CHARGE)))
+                 (if (fx< eff (pr/ADMP-VALUE-CHARGE))
                    -14
-                   (let ((st (validate-mv-ptr ptr (fx- n 4) 16 1 (fx- eff (pr/ADMP-VALUE-CHARGE)) 0)))
-                     (cond ((fx< st 0) st) ((not (fx= (fxshr st 26) (fx- n 4))) -15) (t 0)))))))))))
+                   (admp-body-check ptr (fx- n 4) (fx- eff (pr/ADMP-VALUE-CHARGE)))))))))))
 
   ;; Zero-alloc frame ADMQ/ADMR header + CRC32C in place around Mv body at buf[16..16+body-len) within buf-cap.
   (def web-admp-frame ((is-req i64) (code i64) (buf int) (body-len i64) (buf-cap i64)) -> i64 !ffi
@@ -268,13 +272,13 @@
         ((not (if req-p (pr/admq-op-valid-p code) (pr/admr-status-valid-p code))) -6)
         ((or (fx< body-len 1) (ffi-ptr-null? buf) (fx< buf-cap total)) -2)
         ((fx> total lim) -1)
-        (t (let ((st (validate-mv-ptr buf (fx+ 16 body-len) 16 1 67108863 0)))
-             (cond
-               ((fx< st 0) st) ((not (fx= (fxshr st 26) (fx+ 16 body-len))) -15)
-               (t (write-u32-le! buf 0 (if req-p 1364018241 1380795457))
-                  (write-u32-le! buf 4 (pr/ADMP-VERSION)) (write-u32-le! buf 8 total)
-                  (write-u32-le! buf 12 code) (write-u32-le! buf (fx- total 4) (ffi-crc32c buf (fx- total 4)))
-                  total)))))))
+        (t (let ((st (admp-body-check buf (fx+ 16 body-len) 67108863)))
+             (if (fx< st 0) st
+               (progn
+                 (write-u32-le! buf 0 (if req-p 1364018241 1380795457))
+                 (write-u32-le! buf 4 (pr/ADMP-VERSION)) (write-u32-le! buf 8 total)
+                 (write-u32-le! buf 12 code) (write-u32-le! buf (fx- total 4) (ffi-crc32c buf (fx- total 4)))
+                 total)))))))
 
   ;; Verify all bytes of s[i..n) are ASCII [A-Za-z0-9_-].
   (def- raw-name-loop ((s str) (i i64) (n i64)) -> bool
@@ -341,19 +345,21 @@
 
   ;; Classify segment kind (1..6) from ADMS header bytes (is-bytes != 0) or filename prefix (is-bytes == 0).
   (def web-seg-kind ((is-bytes i64) (ptr int) (n i64) (fb i64)) -> i64 !ffi
-    (if (not (fx= is-bytes 0))
-      (if (and (not (ffi-ptr-null? ptr)) (fx>= n 9) (fx= (read-u32 ptr 0) 1397572673))
-        (let ((k (ffi-read-u8 ptr 8))) (if (and (fx>= k 1) (fx<= k 6)) k fb)) fb)
-      (let ((s (read-bytes-max ptr n 64)))
-        (cond
-          ((null s) 0)
-          ((equal s "genesis.adms") 1)
-          ((and (fx>= n 4) (string-eq-at s 0 "seg-")) 2)
-          ((and (fx>= n 4) (string-eq-at s 0 "reg-")) 3)
-          ((and (fx>= n 4) (string-eq-at s 0 "idx-")) 4)
-          ((and (fx>= n 4) (string-eq-at s 0 "fts-")) 5)
-          ((and (fx>= n 4) (string-eq-at s 0 "vec-")) 6)
-          (t 0)))))
+    (cond
+      ((not (fx= is-bytes 0))
+       (if (and (not (ffi-ptr-null? ptr)) (fx>= n 9) (fx= (read-u32 ptr 0) 1397572673))
+         (let ((k (ffi-read-u8 ptr 8))) (if (and (fx>= k 1) (fx<= k 6)) k fb)) fb))
+      ((or (ffi-ptr-null? ptr) (fx< n 4) (fx> n 64)) 0)
+      (t
+       (case (read-u32 ptr 0)
+         (1701733735 ; "gene": require the complete genesis.adms name.
+          (if (and (fx= n 12) (fx= (read-u32 ptr 4) 779315571) (fx= (read-u32 ptr 8) 1936548961)) 1 0))
+         (761750899 2) ; seg-
+         (761750898 3) ; reg-
+         (762864745 4) ; idx-
+         (762541158 5) ; fts-
+         (761488758 6) ; vec-
+         (else 0)))))
 
   ;; Validate unsealed ADML frame header in ptr[0..n); writes (0:opcode u32, 4:plen u32, 8:flsn u64) to out.
   (def web-check-adml-frame ((ptr int) (n i64) (has-exp i64) (exp-lsn int) (out int) (out-cap i64)) -> i64 !ffi
