@@ -12,15 +12,9 @@
   (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
   (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
-  (extern-c x-fenv-beg "kh_fenv_begin" ((hostile i32) (regs32 c-ptr)) -> void)
-  (extern-c x-fenv-end "kh_fenv_end" ((regs32 c-ptr)) -> void)
-  (extern-c x-quant "kh_quant" ((t c-ptr) (is256 i32) (x c-ptr) (k u32) (out c-ptr)) -> i32)
-  (extern-c x-dot-qa "kh_dot_qa" ((t c-ptr) (tag i32) (w c-ptr) (a c-ptr) (nb u32)) -> u32)
-  (extern-c x-dot-l3 "kh_dot_l3" ((t c-ptr) (is-q6 i32) (q c-ptr) (h c-ptr) (a c-ptr) (nb u32)) -> u32)
-  (extern-c x-dot-l12 "kh_dot_l12" ((t c-ptr) (q4 i32) (is-l2 i32) (w c-ptr) (ws c-ptr) (a c-ptr)
-                                    (ap c-ptr) (m u32) (nb u32) (out c-ptr)) -> void)
+  (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt))
+  (import rt_fenv_bracket :as fe)
   (extern-c x-scalar-op "kh_scalar_op" ((op i32) (a u32) (b u32)) -> u32)
-  (extern-c x-dot-f32 "kh_dot_f32" ((t c-ptr) (x c-ptr) (y c-ptr) (n u32)) -> u32)
   (extern-c x-dot-f16 "kh_dot_f16" ((w c-ptr) (x c-ptr) (n u32)) -> u32)
   (extern-c x-sum-op "kh_sum_op" ((op i32) (x c-ptr) (a u32) (n u32)) -> u32)
   (extern-c x-arsc "kh_arsc" ((x c-ptr) (y c-ptr) (a u32) (b u32) (n u32)) -> void)
@@ -187,7 +181,7 @@
                (_ (x-memcpy gw (ffi-ptr-add buf pos) wb))
                (_ (x-memcpy ga (ffi-ptr-add buf (fx+ pos wb)) ab))
                (want (ffi-read-u32 buf (fx+ pos (fx+ wb ab))))
-               (got (x-dot-qa tr tag gw ga nb))
+               (got (x-dot1 tr (fx- tag 4) gw ga nb))
                (nm (cond ((fx= tag 5) "DQ8") ((fx= tag 6) "DQ4") ((fx= tag 7) "DQ4K") (t "DQ6K")))
                (nf1 (if (fx= got want) nf (report nf nm idx got want)))
                (nf2 (if (not is-k) nf1
@@ -233,7 +227,9 @@
                  (_ (x-memcpy (KhBufs-ws2 bs) (ffi-ptr-add buf (fx+ pos qbytes)) sbytes))
                  (_ (x-memcpy ga (ffi-ptr-add buf (fx+ pos (fx+ qbytes sbytes))) tot-a))
                  (_ (if (fx= is-l2 1) (fill-l2-ap (KhBufs-ap bs) (KhBufs-is32 bs) ga abytes 0 m) 0))
-                 (_ (x-dot-l12 tr q4 is-l2 gw (KhBufs-ws2 bs) ga (KhBufs-ap bs) m nb (KhBufs-out-f bs)))
+                 (_ (if (fx= is-l2 1)
+                      (x-dot-mt tr (fx+ q4 2) gw (KhBufs-ws2 bs) (KhBufs-ap bs) m nb (KhBufs-out-f bs))
+                      (x-dot-l1 tr q4 gw (KhBufs-ws2 bs) ga nb (KhBufs-out-f bs))))
                  (nm
                    (cond
                      ((fx= is-l2 1) (if (fx= q4 1) "DL24" "DL28"))
@@ -393,7 +389,7 @@
                       (_ (x-memcpy gx (ffi-ptr-add buf p) xb))
                       (_ (x-memcpy gy (ffi-ptr-add buf (fx+ p xb)) xb))
                       (w (ffi-read-u32 buf (fx+ p (fx* xb 2))))
-                      (g (x-dot-f32 tr gx gy n)))
+                      (g (x-dot1 tr 0 gx gy n)))
                  (cons (fx+ p (fx+ (fx* xb 2) 4)) (if (fx= g w) nf (report nf "DF32" idx g w)))))))
           ((fx= tag 14)
            (let ((wb (fx* n 2)) (xb (fx* n 4)))
@@ -487,7 +483,7 @@
   ;; Release all 10 individually allocated C-facing scratch buffers in reverse acquisition order.
   (def- release-scratch ((free-fn (fn (int i64) i64 !ffi)) (aux0 int) (aux1 int) (out-f int) (wq3 int) (wh3 int)
                          (ws2 int) (got int) (want int) (ap int) (is32 bool) (regs int)) -> i64 !ffi
-    (if (not (= regs 0)) (funcall free-fn regs 32) 0)
+    (if (not (= regs 0)) (funcall free-fn regs (fe/bytes)) 0)
     (if (not (= ap 0)) (funcall free-fn ap (ap-bytes is32)) 0)
     (if (not (= want 0)) (funcall free-fn want (k-a-sz)) 0)
     (if (not (= got 0)) (funcall free-fn got (k-got-sz)) 0)
@@ -512,7 +508,7 @@
     (let* ((aux0 (funcall alloc-fn 1024)) (aux1 (funcall alloc-fn 1024)) (out-f (funcall alloc-fn 8320))
            (wq3 (funcall alloc-fn 49152)) (wh3 (funcall alloc-fn 4608)) (ws2 (funcall alloc-fn 512))
            (got (funcall alloc-fn (k-got-sz))) (want (funcall alloc-fn (k-a-sz)))
-           (ap (funcall alloc-fn (ap-bytes is32))) (regs (funcall alloc-fn 32)))
+           (ap (funcall alloc-fn (ap-bytes is32))) (regs (funcall alloc-fn (fe/bytes))))
       (if (or (= aux0 0) (= aux1 0) (= out-f 0) (= wq3 0) (= wh3 0) (= ws2 0)
               (= got 0) (= want 0) (= ap 0) (= regs 0))
         (progn
@@ -549,7 +545,7 @@
                   (t
                    (let* ((want-cnt (ffi-read-u32 buf 4))
                           (regs (KhBufs-regs bs))
-                          (_ (x-fenv-beg (if hostile 1 0) regs))
+                          (_ (fe/enter hostile regs))
                           (nf0
                             (if (fx= (x-quant tr 0 (KhBufs-xb bs) 33 (KhBufs-got bs)) 1)
                               0
@@ -559,7 +555,7 @@
                               nf0
                               (report nf0 "QA256 k = 257 status" 0 0 1)))
                           (res (records-loop buf 8 nlen tr bs 0 nf1))
-                          (_ (x-fenv-end regs))
+                          (_ (fe/leave regs))
                           (c0 (ffi-read-u64 regs 0)) (s0 (ffi-read-u64 regs 8))
                           (c1 (ffi-read-u64 regs 16)) (s1 (ffi-read-u64 regs 24))
                           (nf2

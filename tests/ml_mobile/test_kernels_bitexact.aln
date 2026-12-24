@@ -1105,6 +1105,8 @@
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "harness-hosted" (list "tests/ml_mobile/kernels_bridge.c" "tests/ml_mobile/harness_hosted.c"))
+        (cons "mem" (list "tests/ml_mobile/rt_freestanding_mem.aln"))
+        (cons "io" (list "tests/ml_mobile/rt_nolibc.aln"))
         (cons "harness-nolibc" (list "tests/ml_mobile/kernels_bridge.c" "tests/ml_mobile/nolibc_start.c"))
         (cons "harness-wasm" (list "tests/ml_mobile/kernels_bridge.c" "tests/ml_mobile/harness_wasm.c"))
         (cons "harness-aln" (list "tests/ml_mobile/rt_kernels_harness.aln"))
@@ -1285,7 +1287,8 @@
                  (cons c3 nil))))
     (if (not (fx= (at (car e10r) 0) 0))
       (car e10r)
-      (let ((tail (append (cdr e10r) (list al-o dp i8 fenv "-o" bin)))
+      (let ((tail (append (cdr e10r) (tc/nolibc-objs (input-of "mem") (input-of "io") (sh/dirname bin))
+                          (list al-o dp i8 fenv "-o" bin)))
             (ldfl (append flags (list "-nostdlib" "-static" (cat "--ld-path=" lld)))))
         (sh/exec-cmd (cons cl (append (tc/base-flags)
                                       (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a"
@@ -1402,7 +1405,7 @@
 (def- build-wasm-var ((cl str) (ld str) (opt str) (tag str) (extra (list str)) (relaxed bool) (dir str) (wasm str))
   -> (vec any) (!io !fs-ro !exec)
   (let* ((srcs (append (wasm-srcs) (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_wasm_relaxed.c")))
-         (objs (wasm-objs-ext cl opt tag extra relaxed srcs dir nil))
+         (objs (wasm-objs-ext cl opt tag extra relaxed srcs dir (list (tc/wasm-mem-obj (input-of "mem") dir))))
          (err (cdr objs))
          (e10r (if (null err) (tc/build-e10-leaves-pfx "wasm32-none" "scalar" dir "khw32_") (cons err nil)))
          (lexp
@@ -1415,8 +1418,10 @@
                      " --export=hx_stack_low --export=hx_guarded --export=hx_guarded_free"
                      " --export=hx_buf_alloc --export=hx_buf_free"
                      " --export=ampk_find_tier"
-                     " --export=kh_fenv_begin --export=kh_fenv_end --export=kh_quant --export=kh_dot_qa"
-                     " --export=kh_dot_l3 --export=kh_dot_l12 --export=kh_scalar_op --export=kh_dot_f32"
+                     " --export=ampk_fenv_enter --export=ampk_fenv_leave --export=ampk_fenv_read"
+                     " --export=hx_set_hostile --export=hx_reset --export=hx_set_mode --export=hx_ptr_width"
+                     " --export=hx_quant --export=hx_dot_qa --export=hx_dot_f32 --export=kh_scalar_op"
+                     " --export=hx_dot_l3 --export=hx_dot_l1 --export=hx_dot_mt"
                      " --export=kh_dot_f16 --export=kh_sum_op --export=kh_arsc --export=kh_rope"
                      " --export=kh_silu_row --export=kh_simd4_quad --export=kh_store_f16"
                      " --export=ampk_quant_a8_32_scalar --export=ampk_dot_q8_0_a8_32_scalar"

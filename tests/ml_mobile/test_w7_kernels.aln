@@ -29,6 +29,8 @@
         (cons "hosted-srcs" (list "tests/ml_mobile/w7_bridge.c" "tests/ml_mobile/harness_hosted.c"))
         (cons "a64-main" (list "tests/ml_mobile/w7_bridge.c"))
         (cons "harness-aln" (list "tests/ml_mobile/rt_w7_harness.aln"))
+        (cons "mem" (list "tests/ml_mobile/rt_freestanding_mem.aln"))
+        (cons "io" (list "tests/ml_mobile/rt_nolibc.aln"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
         (cons "wasm-driver" (list "tests/ml_mobile/w7_wasm_shim.mjs"))))
 
@@ -452,11 +454,12 @@
            cf2
            (let* ((elf (cat dir "/w7_a64.elf"))
                   (elf-dp (cat dir "/w7_a64_dp.elf"))
-                  (e10a (cdr (tc/build-e10-leaves-pfx "aarch64-none" "scalar" dir "w7a64_")))
+                  (leaves (append (tc/nolibc-objs (input-of "mem") (input-of "io") dir)
+                                  (cdr (tc/build-e10-leaves-pfx "aarch64-none" "scalar" dir "w7a64_"))))
                   (lk (sh/exec-cmd (append (list lld "-static" "-o" elf o-st o-h o-al o-sc o-ne o-dp
-                                                 o-i8 o-ti o-cp o-fe lib-obj) e10a) ""))
+                                                 o-i8 o-ti o-cp o-fe lib-obj) leaves) ""))
                   (lk-dp (sh/exec-cmd (append (list lld "-static" "-o" elf-dp o-st o-h o-al o-sc o-ne o-dp
-                                                    o-i8 o-ti o-cp o-fe dp-obj) e10a) "")))
+                                                    o-i8 o-ti o-cp o-fe dp-obj) leaves) "")))
              (if (or (not (fx= (at lk 0) 0)) (not (fx= (at lk-dp 0) 0)))
                (progn (print-err (cat "[FAIL] w7 aarch64 link: " (cat (at lk 2) (at lk-dp 2)))) 1)
                (let* ((r1 (sh/exec-cmd (list qemu "-cpu" "cortex-a53" elf "--tier" "scalar" "--pack" pack-file
