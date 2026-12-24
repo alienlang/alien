@@ -9,7 +9,8 @@
   (import browser.limits :as lim)
   (import common_util :as _cu)
   (import html5_tags :as tg)
-  (import browser.sec_url :as u) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
+  (import browser.sec_url :as u)
+  (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Skip leading ASCII whitespace from i in s[0, n).
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -21,32 +22,47 @@
 
   ;; Trim leading and trailing ASCII whitespace.
   (def- trim ((s str)) -> str
-    (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n a)))
-      (if (fx>= a b) "" (sub s a b))))
+    (let* ((n (len s))
+           (a (skip-ws s 0 n))
+           (b (trim-r s n a)))
+      (cond
+        ((fx>= a b) "")
+        ((and (fx= a 0) (fx= b n)) s)
+        (t (sub s a b)))))
 
-  ;; Push a JSON-escaped byte sequence for s[i, n) into sb.
-  (def- json-esc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  ;; Find first byte index in s[i, n) requiring JSON string escaping (< 32, '"', or '\'), or n if clean.
+  (def- json-esc-scan ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
-      (strbuf-to-str sb)
+      n
       (let ((b (lim/lim-b-at s i)))
-        (cond
-          ((fx= b 34) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
-          ((fx= b 92) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
-          ((fx= b 8) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\b")))
-          ((fx= b 12) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\f")))
-          ((fx= b 10) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
-          ((fx= b 13) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
-          ((fx= b 9) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
-          ((fx< b 32)
-           (let* (((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
-                  ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-hi (fxand (fxshr b 4) 15))))
-                  ((s3 !strbuf) (strbuf-push-byte! s2 (_cu/hex-hi (fxand b 15)))))
-             (json-esc-go s (fx+ i 1) n s3)))
-          (t (json-esc-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+        (if (or (fx< b 32) (fx= b 34) (fx= b 92)) i (json-esc-scan s (fx+ i 1) n)))))
 
-  ;; Escape a string for safe embedding inside JSON double quotes (without outer quotes).
+  ;; Push JSON-escaped bytes for s[i, n) into sb using bulk-slice copies across clean spans.
+  (def- json-esc-into! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((p (json-esc-scan s i n))
+             ((s0 !strbuf) (if (fx> p i) (strbuf-push-slice! sb s i p) sb)))
+        (if (fx>= p n)
+          s0
+          (let* ((b (lim/lim-b-at s p))
+                 (ec (cond ((fx= b 34) 34) ((fx= b 92) 92) ((fx= b 8) 98) ((fx= b 12) 102)
+                           ((fx= b 10) 110) ((fx= b 13) 114) ((fx= b 9) 116) (t 0))))
+            (if (fx> ec 0)
+              (json-esc-into! s (fx+ p 1) n (strbuf-push-byte! (strbuf-push-byte! s0 92) ec))
+              (let* (((s1 !strbuf) (strbuf-push-str! s0 "\\u00"))
+                     ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-hi (fxand (fxshr b 4) 15))))
+                     ((s3 !strbuf) (strbuf-push-byte! s2 (_cu/hex-hi (fxand b 15)))))
+                (json-esc-into! s (fx+ p 1) n s3))))))))
+
+  ;; Escape a string for safe embedding inside JSON double quotes (zero-alloc fast path when clean).
   (def web-json-escape ((s str)) -> str
-    (json-esc-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
+    (let* ((n (len s)) (p (json-esc-scan s 0 n)))
+      (if (fx>= p n)
+        s
+        (let* (((s0 !strbuf) (strbuf-new (fx+ n 16)))
+               ((s1 !strbuf) (if (fx> p 0) (strbuf-push-slice! s0 s 0 p) s0)))
+          (strbuf-to-str (json-esc-into! s p n s1))))))
 
   ;; --- URL auditing & resolution (http/https only, SSRF/private IPs blocked) ---
 
@@ -54,53 +70,71 @@
   (def- media-url-policy () -> u/UrlPolicy
     (u/make-urlpolicy t nil nil 524288))
 
-  ;; Parse base-url under media-url-policy, returning nil on invalid/blocked base URLs.
-  (def- parse-base-url ((base-url str)) -> (? u/SafeUrl)
+  ;; Zero-alloc ASCII case-insensitive match of s[i, i+plen) against lowercase ASCII literal pat.
+  (def- ci-bytes-eq? ((s str) (i i64) (pat str) (k i64) (plen i64)) -> bool
+    (cond
+      ((fx>= k plen) t)
+      ((let ((b (lim/lim-b-at s (fx+ i k))) (p (lim/lim-b-at pat k)))
+         (or (fx= b p) (and (fx>= p 97) (fx<= p 122) (fx= (fxor b 32) p))))
+       (ci-bytes-eq? s i pat (fx+ k 1) plen))
+      (t nil)))
+
+  ;; True when tag slice s[t0, te) equals lowercase ASCII literal pat of length plen.
+  (def- tag-ci-eq? ((s str) (t0 i64) (te i64) (pat str) (plen i64)) -> bool
+    (and (fx= (fx- te t0) plen) (ci-bytes-eq? s t0 pat 0 plen)))
+
+  ;; Parse base-url under pol, returning nil on invalid/blocked base URLs.
+  (def- parse-base-url ((base-url str) (pol u/UrlPolicy)) -> (? u/SafeUrl)
     (let ((b (trim base-url)))
       (if (fx= (len b) 0)
         nil
-        (match (u/sec-url-parse b (media-url-policy))
+        (match (u/sec-url-parse b pol)
           ((res/Ok su) su)
           ((res/Err _) nil)))))
 
   ;; True when raw starts with a non-network or active scheme (data:, javascript:, vbscript:, file:, mailto:).
   (def- skip-scheme? ((raw str)) -> bool
-    (let* ((n (len raw))
-           (p (bytes-ascii-downcase (sub raw 0 (if (fx< n 12) n 12)))))
-      (or (and (fx>= (len p) 5) (se? (sub p 0 5) "data:"))
-          (and (fx>= (len p) 5) (se? (sub p 0 5) "file:"))
-          (and (fx>= (len p) 7) (se? (sub p 0 7) "mailto:"))
-          (and (fx>= (len p) 9) (se? (sub p 0 9) "vbscript:"))
-          (and (fx>= (len p) 11) (se? (sub p 0 11) "javascript:")))))
+    (let ((n (len raw)))
+      (if (fx< n 5)
+        nil
+        (let ((c0 (fxor (lim/lim-b-at raw 0) 32)))
+          (cond
+            ((fx= c0 100) (ci-bytes-eq? raw 0 "data:" 0 5))
+            ((fx= c0 102) (ci-bytes-eq? raw 0 "file:" 0 5))
+            ((fx= c0 109) (and (fx>= n 7) (ci-bytes-eq? raw 0 "mailto:" 0 7)))
+            ((fx= c0 118) (and (fx>= n 9) (ci-bytes-eq? raw 0 "vbscript:" 0 9)))
+            ((fx= c0 106) (and (fx>= n 11) (ci-bytes-eq? raw 0 "javascript:" 0 11)))
+            (t nil))))))
 
   ;; Resolve raw against optional base SafeUrl and audit under sec_url (http/https public hosts only,
   ;; enforcing mixed-content protection via `sec-url-check-subresource` whenever base is https://).
-  (def- audit-http-url ((base (? u/SafeUrl)) (raw0 str)) -> str
+  (def- audit-http-url ((base (? u/SafeUrl)) (pol u/UrlPolicy) (raw0 str)) -> str
     (let ((raw (trim raw0)))
-      (cond
-        ((or (fx= (len raw) 0) (skip-scheme? raw)) "")
-        (t
-         (let ((pol (media-url-policy)))
-           (match (if (null base) (u/sec-url-parse raw pol) (u/sec-url-resolve base raw pol))
-             ((res/Err _) "")
-             ((res/Ok su)
-               (let ((sc (u/safeurl-scheme su)))
-                 (cond
-                   ((not (or (se? sc "https") (se? sc "http"))) "")
-                   ((null base) (u/safeurl-canonical su))
-                   (t
-                    (match (u/sec-url-check-subresource (u/safeurl-origin base) su pol)
-                      ((res/Ok _) (u/safeurl-canonical su))
-                      ((res/Err _) ""))))))))))))
+      (if (or (fx= (len raw) 0) (skip-scheme? raw))
+        ""
+        (match (if (null base) (u/sec-url-parse raw pol) (u/sec-url-resolve base raw pol))
+          ((res/Err _) "")
+          ((res/Ok su)
+           (let ((sc (u/safeurl-scheme su)))
+             (cond
+               ((not (or (se? sc "https") (se? sc "http"))) "")
+               ((null base) (u/safeurl-canonical su))
+               (t
+                (match (u/sec-url-check-subresource (u/safeurl-origin base) su pol)
+                  ((res/Ok _) (u/safeurl-canonical su))
+                  ((res/Err _) ""))))))))))
 
-  ;; Decode basic `&amp;` entity in HTML attribute URLs.
+  ;; Decode basic `&amp;` entity in HTML attribute URLs via SIMD `&` search and bulk slice copies.
   (def- unescape-amp-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (cond
-      ((fx>= i n) (strbuf-to-str sb))
-      ((and (fx= (lim/lim-b-at s i) 38) (fx<= (fx+ i 5) n)
-            (se? (bytes-ascii-downcase (sub s i (fx+ i 5))) "&amp;"))
-       (unescape-amp-go s (fx+ i 5) n (strbuf-push-byte! sb 38)))
-      (t (unescape-amp-go s (fx+ i 1) n (strbuf-push-byte! sb (lim/lim-b-at s i))))))
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((amp (bytes-find-byte s i 38)))
+        (if (or (fx< amp 0) (fx>= amp n))
+          (strbuf-to-str (strbuf-push-slice! sb s i n))
+          (let (((s0 !strbuf) (if (fx> amp i) (strbuf-push-slice! sb s i amp) sb)))
+            (if (and (fx<= (fx+ amp 5) n) (ci-bytes-eq? s amp "&amp;" 0 5))
+              (unescape-amp-go s (fx+ amp 5) n (strbuf-push-byte! s0 38))
+              (unescape-amp-go s (fx+ amp 1) n (strbuf-push-byte! s0 38))))))))
 
   ;; Unescape `&amp;` in an HTML attribute string without allocating when absent.
   (def- unescape-amp ((s str)) -> str
@@ -122,38 +156,6 @@
       (let ((b (lim/lim-b-at s i)))
         (if (or (_cu/ws?-2 b) (fx= b 47) (fx= b 62) (fx= b 61)) i (scan-attr-name-end s (fx+ i 1) n)))))
 
-  ;; Zero-alloc ASCII case-insensitive match of s[i, i+plen) against lowercase ASCII literal pat.
-  (def- ci-bytes-eq? ((s str) (i i64) (pat str) (k i64) (plen i64)) -> bool
-    (cond
-      ((fx>= k plen) t)
-      ((let ((b (lim/lim-b-at s (fx+ i k))) (p (lim/lim-b-at pat k)))
-         (or (fx= b p) (and (fx>= p 97) (fx<= p 122) (fx= (fxor b 32) p))))
-       (ci-bytes-eq? s i pat (fx+ k 1) plen))
-      (t nil)))
-
-  ;; True when tag s[t0, te) equals 3-byte lowercase literal with bytes b0, b1, b2 (c0 already lowercased).
-  (def- tag3-eq? ((s str) (t0 i64) (te i64) (b1 i64) (b2 i64)) -> bool
-    (and (fx= (fx- te t0) 3) (fx= (fxor (lim/lim-b-at s (fx+ t0 1)) 32) b1) (fx= (fxor (lim/lim-b-at s (fx+ t0 2)) 32) b2)))
-
-  ;; True when tag s[t0, te) equals 4-byte lowercase literal with bytes b1, b2, b3 (c0 already checked).
-  (def- tag4-eq? ((s str) (t0 i64) (te i64) (b1 i64) (b2 i64) (b3 i64)) -> bool
-    (and (fx= (fx- te t0) 4)
-         (fx= (fxor (lim/lim-b-at s (fx+ t0 1)) 32) b1)
-         (fx= (fxor (lim/lim-b-at s (fx+ t0 2)) 32) b2)
-         (fx= (fxor (lim/lim-b-at s (fx+ t0 3)) 32) b3)))
-
-  ;; True when tag s[t0, te) equals 5-byte lowercase literal with bytes b1..b4 (c0 already checked).
-  (def- tag5-eq? ((s str) (t0 i64) (te i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> bool
-    (and (fx= (fx- te t0) 5)
-         (fx= (fxor (lim/lim-b-at s (fx+ t0 1)) 32) b1)
-         (fx= (fxor (lim/lim-b-at s (fx+ t0 2)) 32) b2)
-         (fx= (fxor (lim/lim-b-at s (fx+ t0 3)) 32) b3)
-         (fx= (fxor (lim/lim-b-at s (fx+ t0 4)) 32) b4)))
-
-  ;; True when tag slice s[t0, te) equals lowercase ASCII literal pat of length plen.
-  (def- tag-ci-eq? ((s str) (t0 i64) (te i64) (pat str) (plen i64)) -> bool
-    (and (fx= (fx- te t0) plen) (ci-bytes-eq? s t0 pat 0 plen)))
-
   ;; Scan end index of an unquoted attribute value starting at i (HTML5 13.2.5.38: whitespace or `>` ends it).
   (def- scan-unquoted-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
@@ -167,63 +169,54 @@
 
   ;; Skip unquoted attribute value in s[i, lim) up to first whitespace or lim.
   (def- skip-unq-to ((s str) (i i64) (lim i64)) -> i64
-    (cond
-      ((fx>= i lim) lim)
-      ((_cu/ws?-2 (lim/lim-b-at s i)) i)
-      (t (skip-unq-to s (fx+ i 1) lim))))
+    (if (or (fx>= i lim) (_cu/ws?-2 (lim/lim-b-at s i))) i (skip-unq-to s (fx+ i 1) lim)))
 
-  ;; Find closing quote `q` from `i` in s[0, n): straight-line check for 0..4 byte values before SIMD `bytes-find-byte`.
-  (def- find-quote-fast ((s str) (i i64) (n i64) (q i64)) -> i64
+  ;; Finalize tag-end result at `gt`: plain `gt + 1`, or packed `(nxt << 1) | sc` (-1 if exact walk needed).
+  (def- finish-gt-sc ((s str) (gt i64) (lq i64) (track-sc bool)) -> i64
     (cond
-      ((fx>= i n) -1)
-      ((fx= (lim/lim-b-at s i) q) i)
-      ((and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) q)) (fx+ i 1))
-      ((and (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 2)) q)) (fx+ i 2))
-      ((and (fx< (fx+ i 3) n) (fx= (lim/lim-b-at s (fx+ i 3)) q)) (fx+ i 3))
-      ((and (fx< (fx+ i 4) n) (fx= (lim/lim-b-at s (fx+ i 4)) q)) (fx+ i 4))
-      ((fx>= (fx+ i 5) n) -1)
-      (t (bytes-find-byte s (fx+ i 5) q))))
+      ((not track-sc) (fx+ gt 1))
+      ((fx= (lim/lim-b-at s (fx- gt 1)) 47)
+       (if (fx= lq (fx- gt 2)) (fxor (fxshl (fx+ gt 1) 1) 1) -1))
+      (t (fxshl (fx+ gt 1) 1))))
 
-  ;; Fast SIMD tag-end scanner: walks `=` inside [i, gt) via bytes-find-byte-in and skips quoted attribute values.
-  (def- skip-tag-gt ((s str) (i i64) (gt i64) (n i64) (eq i64)) -> i64
+  ;; Unified SIMD tag-end scanner: walks `=` inside [i, gt) via bytes-find-byte-in, skipping quoted values.
+  ;; When `track-sc` is false returns next-index; when true returns packed `(nxt << 1) | sc` or -1 on ambiguous `/>`.
+  (def- skip-tag-gt-core ((s str) (i i64) (gt i64) (n i64) (eq i64) (lq i64) (track-sc bool)) -> i64
     (if (or (fx< eq 0) (fx>= eq gt))
-      (fx+ gt 1)
+      (finish-gt-sc s gt lq track-sc)
       (let ((has-nm (cond
                       ((fx<= eq i) nil)
                       ((fx> (lim/lim-b-at s (fx- eq 1)) 47) t)
                       (t (let ((m (rskip-ws s (fx- eq 1) i)))
                            (and (fx>= m i) (not (fx= (lim/lim-b-at s m) 47))))))))
         (if (not has-nm)
-          (skip-tag-gt s eq gt n (bytes-find-byte-in s (fx+ eq 1) gt 61))
+          (skip-tag-gt-core s eq gt n (bytes-find-byte-in s (fx+ eq 1) gt 61) lq track-sc)
           (let ((vs (let ((v0 (fx+ eq 1)))
                       (if (and (fx< v0 gt) (not (_cu/ws?-2 (lim/lim-b-at s v0)))) v0 (skip-ws s v0 gt)))))
             (if (fx>= vs gt)
-              (fx+ gt 1)
+              (finish-gt-sc s gt -1 track-sc)
               (let ((q (lim/lim-b-at s vs)))
                 (if (or (fx= q 34) (fx= q 39))
-                  (let ((q2 (find-quote-fast s (fx+ vs 1) n q)))
-                    (cond
-                      ((or (fx< q2 0) (fx>= q2 n)) n)
-                      ((fx> q2 gt)
-                       (let ((gt2 (bytes-find-byte s (fx+ q2 1) 62)))
-                         (cond
-                           ((or (fx< gt2 0) (fx>= gt2 n)) n)
-                           ((fx<= gt2 (fx+ q2 3)) (fx+ gt2 1))
-                           (t (skip-tag-gt s (fx+ q2 1) gt2 n (bytes-find-byte-in s (fx+ q2 1) gt2 61))))))
-                      ((fx<= gt (fx+ q2 3)) (fx+ gt 1))
-                      (t (skip-tag-gt s (fx+ q2 1) gt n (bytes-find-byte-in s (fx+ q2 1) gt 61)))))
+                  (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
+                    (if (or (fx< q2 0) (fx>= q2 n))
+                      (if track-sc (fxor (fxshl n 1) 1) n)
+                      (let ((gt1 (if (fx> q2 gt) (bytes-find-byte s (fx+ q2 1) 62) gt)))
+                        (cond
+                          ((or (fx< gt1 0) (fx>= gt1 n)) (if track-sc (fxor (fxshl n 1) 1) n))
+                          ((fx<= gt1 (fx+ q2 3)) (finish-gt-sc s gt1 q2 track-sc))
+                          (t (skip-tag-gt-core s (fx+ q2 1) gt1 n (bytes-find-byte-in s (fx+ q2 1) gt1 61) q2 track-sc))))))
                   (let ((k (skip-unq-to s (fx+ vs 1) gt)))
                     (if (fx>= k gt)
-                      (fx+ gt 1)
-                      (skip-tag-gt s (fx+ k 1) gt n (bytes-find-byte-in s (fx+ k 1) gt 61))))))))))))
+                      (finish-gt-sc s gt -1 track-sc)
+                      (skip-tag-gt-core s (fx+ k 1) gt n (bytes-find-byte-in s (fx+ k 1) gt 61) -1 track-sc)))))))))))
 
   ;; True when byte b cannot precede an opening `"` in HTML5 before-attribute-value state (not `=` and not whitespace).
   (def- non-open-quote-prev? ((b i64)) -> bool
     (and (not (fx= b 61)) (not (_cu/ws?-2 b))))
 
   ;; Fast O(1)-verified tag-end skip: when no `'` lies in [i, gt) and `gt` is preceded by `<non-ws/non-eq>"` or
-  ;; `<non-ws/non-eq>"/`, HTML5 guarantees `gt` is outside quoted values; else falls back to SIMD `skip-tag-gt`.
-  (def- skip-tag-end-sq ((s str) (i i64) (n i64) (sqh i64) (eqh i64)) -> i64
+  ;; `<non-ws/non-eq>"/`, HTML5 guarantees `gt` is outside quoted values; else falls back to SIMD `skip-tag-gt-core`.
+  (def- skip-tag-end-sq ((s str) (i i64) (n i64) (sqh i64)) -> i64
     (cond
       ((fx>= i n) n)
       ((fx= (lim/lim-b-at s i) 62) (fx+ i 1))
@@ -237,14 +230,26 @@
                        (and (fx= b1 47) (fx>= (fx- gt 3) i) (fx= (lim/lim-b-at s (fx- gt 2)) 34)
                             (non-open-quote-prev? (lim/lim-b-at s (fx- gt 3)))))))
             (fx+ gt 1))
-           ((fx= eqh -1) (fx+ gt 1))
            (t
-            (let ((eq1 (if (fx< eqh i) (bytes-find-byte-in s i gt 61) eqh)))
-              (if (or (fx< eq1 0) (fx>= eq1 gt)) (fx+ gt 1) (skip-tag-gt s i gt n eq1)))))))))
+            (let ((eq1 (bytes-find-byte-in s i gt 61)))
+              (if (or (fx< eq1 0) (fx>= eq1 gt)) (fx+ gt 1) (skip-tag-gt-core s i gt n eq1 -1 nil)))))))))
 
   ;; Skip a start or end tag's attributes (respecting HTML5 quoted values) up to its closing `>`.
   (def- skip-tag-end ((s str) (i i64) (n i64)) -> i64
-    (skip-tag-end-sq s i n 0 0))
+    (skip-tag-end-sq s i n 0))
+
+  ;; Advance past an optional `= value` starting at eqp (after attr name), returning next index or -1 on EOF inside quote/value.
+  (def- skip-attr-val ((s str) (eqp i64) (n i64)) -> i64
+    (if (and (fx< eqp n) (fx= (lim/lim-b-at s eqp) 61))
+      (let ((vs (skip-ws s (fx+ eqp 1) n)))
+        (if (fx>= vs n)
+          -1
+          (let ((q (lim/lim-b-at s vs)))
+            (if (or (fx= q 34) (fx= q 39))
+              (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
+                (if (or (fx< q2 0) (fx>= q2 n)) -1 (fx+ q2 1)))
+              (scan-unquoted-end s vs n)))))
+      eqp))
 
   ;; Exact HTML5 attribute walk of a foreign start tag; returns packed `(nxt << 1) | self-closing-bit`.
   (def- scan-foreign-open-exact ((s str) (i i64) (n i64)) -> i64
@@ -261,69 +266,10 @@
          (let ((ne (scan-attr-name-end s j n)))
            (if (fx= ne j)
              (scan-foreign-open-exact s (fx+ j 1) n)
-             (let ((eqp (skip-ws s ne n)))
-               (if (and (fx< eqp n) (fx= (lim/lim-b-at s eqp) 61))
-                 (let ((vs (skip-ws s (fx+ eqp 1) n)))
-                   (if (fx>= vs n)
-                     (fxor (fxshl n 1) 1)
-                     (let ((q (lim/lim-b-at s vs)))
-                       (if (or (fx= q 34) (fx= q 39))
-                         (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
-                           (if (or (fx< q2 0) (fx>= q2 n))
-                             (fxor (fxshl n 1) 1)
-                             (scan-foreign-open-exact s (fx+ q2 1) n)))
-                         (scan-foreign-open-exact s (scan-unquoted-end s vs n) n)))))
-                 (scan-foreign-open-exact s eqp n)))))))))
+             (let ((nx (skip-attr-val s (skip-ws s ne n) n)))
+               (if (fx< nx 0) (fxor (fxshl n 1) 1) (scan-foreign-open-exact s nx n)))))))))
 
-  ;; SIMD tag-end scanner for foreign `/>` tags: tracks whether a quoted value closed at `gt - 2`; returns `(nxt << 1) | sc`.
-  (def- skip-tag-gt-sc ((s str) (i i64) (gt i64) (n i64) (eq i64) (lq i64)) -> i64
-    (if (or (fx< eq 0) (fx>= eq gt))
-      (cond
-        ((and (fx= (lim/lim-b-at s (fx- gt 1)) 47) (fx= lq (fx- gt 2)))
-         (fxor (fxshl (fx+ gt 1) 1) 1))
-        ((fx= (lim/lim-b-at s (fx- gt 1)) 47) -1)
-        (t (fxshl (fx+ gt 1) 1)))
-      (let ((has-nm (cond
-                      ((fx<= eq i) nil)
-                      ((fx> (lim/lim-b-at s (fx- eq 1)) 47) t)
-                      (t (let ((m (rskip-ws s (fx- eq 1) i)))
-                           (and (fx>= m i) (not (fx= (lim/lim-b-at s m) 47))))))))
-        (if (not has-nm)
-          (skip-tag-gt-sc s eq gt n (bytes-find-byte-in s (fx+ eq 1) gt 61) lq)
-          (let ((vs (let ((v0 (fx+ eq 1)))
-                      (if (and (fx< v0 gt) (not (_cu/ws?-2 (lim/lim-b-at s v0)))) v0 (skip-ws s v0 gt)))))
-            (if (fx>= vs gt)
-              (if (fx= (lim/lim-b-at s (fx- gt 1)) 47) -1 (fxshl (fx+ gt 1) 1))
-              (let ((q (lim/lim-b-at s vs)))
-                (if (or (fx= q 34) (fx= q 39))
-                  (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
-                    (cond
-                      ((or (fx< q2 0) (fx>= q2 n)) (fxor (fxshl n 1) 1))
-                      ((fx> q2 gt)
-                       (let ((gt2 (bytes-find-byte s (fx+ q2 1) 62)))
-                         (cond
-                           ((or (fx< gt2 0) (fx>= gt2 n)) (fxor (fxshl n 1) 1))
-                           ((fx<= gt2 (fx+ q2 3))
-                            (cond
-                              ((and (fx= (lim/lim-b-at s (fx- gt2 1)) 47) (fx= q2 (fx- gt2 2)))
-                               (fxor (fxshl (fx+ gt2 1) 1) 1))
-                              ((fx= (lim/lim-b-at s (fx- gt2 1)) 47) -1)
-                              (t (fxshl (fx+ gt2 1) 1))))
-                           (t (skip-tag-gt-sc s (fx+ q2 1) gt2 n (bytes-find-byte-in s (fx+ q2 1) gt2 61) q2)))))
-                      ((fx<= gt (fx+ q2 3))
-                       (cond
-                         ((and (fx= (lim/lim-b-at s (fx- gt 1)) 47) (fx= q2 (fx- gt 2)))
-                          (fxor (fxshl (fx+ gt 1) 1) 1))
-                         ((fx= (lim/lim-b-at s (fx- gt 1)) 47) -1)
-                         (t (fxshl (fx+ gt 1) 1))))
-                      (t (skip-tag-gt-sc s (fx+ q2 1) gt n (bytes-find-byte-in s (fx+ q2 1) gt 61) q2))))
-                  (let ((k (skip-unq-to s (fx+ vs 1) gt)))
-                    (if (fx>= k gt)
-                      (if (fx= (lim/lim-b-at s (fx- gt 1)) 47) -1 (fxshl (fx+ gt 1) 1))
-                      (skip-tag-gt-sc s (fx+ k 1) gt n (bytes-find-byte-in s (fx+ k 1) gt 61) -1)))))))))))
-
-  ;; Backward scan from p inside `..."/` (at most `rem` steps) verifying `<non-eq><ws><ident>="<no-eq-or-quote>"/>`.
-  ;; Combined with no `'` in [i, gt), HTML5 guarantees the tag is self-closing in O(1) without scanning earlier attributes.
+  ;; Backward scan from p inside `..."/` verifying `<non-eq><ws><ident>="<no-eq-or-quote>"/>`.
   (def- fast-sc-ident? ((s str) (p i64) (lo i64)) -> bool
     (if (fx< p lo)
       nil
@@ -345,7 +291,7 @@
       (t (fast-sc-val? s (fx- p 1) lo (fx- rem 1)))))
 
   ;; Single-pass foreign start-tag scan returning packed `(nxt << 1) | self-closing-bit` with zero allocations.
-  (def- scan-foreign-open-sq ((s str) (i i64) (n i64) (sqh i64) (eqh i64)) -> i64
+  (def- scan-foreign-open-sq ((s str) (i i64) (n i64) (sqh i64)) -> i64
     (cond
       ((fx>= i n) (fxor (fxshl n 1) 1))
       ((fx= (lim/lim-b-at s i) 62) (fxshl (fx+ i 1) 1))
@@ -368,55 +314,64 @@
                         (fx= (bytes-find-byte s (fx+ i 4) 34) (fx- gt 2)))))
             (fxor (fxshl (fx+ gt 1) 1) 1))
            (t
-            (let* ((eq1 (if (or (fx= eqh -1) (fx>= eqh i)) eqh (bytes-find-byte-in s i gt 61)))
+            (let* ((eq1 (bytes-find-byte-in s i gt 61))
                    (r (if (or (fx< eq1 0) (fx>= eq1 gt))
-                        (if (fx= (lim/lim-b-at s (fx- gt 1)) 47) -1 (fxshl (fx+ gt 1) 1))
-                        (skip-tag-gt-sc s i gt n eq1 -1))))
+                        (finish-gt-sc s gt -1 t)
+                        (skip-tag-gt-core s i gt n eq1 -1 t))))
               (if (fx< r 0) (scan-foreign-open-exact s i n) r))))))))
 
-  ;; Parse HTML attributes from s[i, n) up to `>`, returning (attrs-map . next-index); EOF drops the incomplete tag.
-  (def- parse-tag-attrs ((s str) (i i64) (n i64) (acc (map str str))) -> (pair (map str str) i64)
+  ;; Zero-map direct 1- or 2-attribute HTML tag scanner: extracts first occurrence of lowercase k1 and optional k2
+  ;; up to `>`, returning `(values "" "" n)` on incomplete EOF tag. Zero HAMT alloc, zero alloc for skipped attrs.
+  (def- scan-tag-2attrs ((s str) (i i64) (n i64) (k1 str) (k1n i64) (k2 str) (k2n i64)
+                         (v1 str) (h1 bool) (v2 str) (h2 bool)) -> (values str str i64)
     (let ((j (skip-ws s i n)))
       (cond
-        ((fx>= j n) (cons (map) n))
-        ((fx= (lim/lim-b-at s j) 62) (cons acc (fx+ j 1)))
-        ((fx= (lim/lim-b-at s j) 47) (parse-tag-attrs s (fx+ j 1) n acc))
+        ((fx>= j n) (values "" "" n))
+        ((fx= (lim/lim-b-at s j) 62) (values v1 v2 (fx+ j 1)))
+        ((fx= (lim/lim-b-at s j) 47) (scan-tag-2attrs s (fx+ j 1) n k1 k1n k2 k2n v1 h1 v2 h2))
         (t
          (let ((ne (scan-attr-name-end s j n)))
            (if (fx= ne j)
-             (parse-tag-attrs s (fx+ j 1) n acc)
-             (let* ((k (bytes-ascii-downcase (sub s j ne)))
+             (scan-tag-2attrs s (fx+ j 1) n k1 k1n k2 k2n v1 h1 v2 h2)
+             (let* ((m1 (and (not h1) (tag-ci-eq? s j ne k1 k1n)))
+                    (m2 (and (not m1) (fx> k2n 0) (not h2) (tag-ci-eq? s j ne k2 k2n)))
                     (eqp (skip-ws s ne n)))
-               (if (and (fx< eqp n) (fx= (lim/lim-b-at s eqp) 61))
-                 (let ((vs (skip-ws s (fx+ eqp 1) n)))
-                   (if (fx>= vs n)
-                     (cons (map) n)
-                     (let ((q (lim/lim-b-at s vs)))
-                       (if (or (fx= q 34) (fx= q 39))
-                         (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
-                           (if (or (fx< q2 0) (fx>= q2 n))
-                             (cons (map) n)
-                             (parse-tag-attrs s (fx+ q2 1) n (if (has acc k) acc (put acc k (sub s (fx+ vs 1) q2))))))
-                         (let ((ve (scan-unquoted-end s vs n)))
-                           (parse-tag-attrs s ve n (if (has acc k) acc (put acc k (sub s vs ve)))))))))
-                 (parse-tag-attrs s eqp n (if (has acc k) acc (put acc k "")))))))))))
+               (if (not (or m1 m2))
+                 (let ((nx (skip-attr-val s eqp n)))
+                   (if (fx< nx 0) (values "" "" n) (scan-tag-2attrs s nx n k1 k1n k2 k2n v1 h1 v2 h2)))
+                 (bind (val nx)
+                   (if (and (fx< eqp n) (fx= (lim/lim-b-at s eqp) 61))
+                     (let ((vs (skip-ws s (fx+ eqp 1) n)))
+                       (if (fx>= vs n)
+                         (values "" -1)
+                         (let ((q (lim/lim-b-at s vs)))
+                           (if (or (fx= q 34) (fx= q 39))
+                             (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
+                               (if (or (fx< q2 0) (fx>= q2 n))
+                                 (values "" -1)
+                                 (values (sub s (fx+ vs 1) q2) (fx+ q2 1))))
+                             (let ((ve (scan-unquoted-end s vs n)))
+                               (values (sub s vs ve) ve))))))
+                     (values "" eqp))
+                   (if (fx< nx 0)
+                     (values "" "" n)
+                     (scan-tag-2attrs s nx n k1 k1n k2 k2n
+                       (if m1 val v1) (or h1 m1) (if m2 val v2) (or h2 m2))))))))))))
 
   ;; End of a whitespace-delimited token in s[i, n) (always advances past any non-whitespace byte).
   (def- scan-ws-end ((s str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (_cu/ws?-2 (lim/lim-b-at s i))) i (scan-ws-end s (fx+ i 1) n)))
 
-  ;; Scan rel tokens: true iff "stylesheet" is present and "alternate" is absent (case-insensitive).
+  ;; Scan rel tokens zero-alloc: true iff "stylesheet" is present and "alternate" is absent (case-insensitive).
   (def- rel-scan ((rel str) (i i64) (n i64) (has-ss bool) (has-alt bool)) -> bool
     (let ((a (skip-ws rel i n)))
       (if (fx>= a n)
         (and has-ss (not has-alt))
         (let* ((e (scan-ws-end rel a n))
-               (nxt (if (fx> e a) e (fx+ a 1)))
-               (tok (bytes-ascii-downcase (sub rel a nxt))))
-          (rel-scan rel nxt n (or has-ss (se? tok "stylesheet")) (or has-alt (se? tok "alternate")))))))
-
-  ;; True when whitespace-separated rel value contains active "stylesheet" (excluding "alternate").
-  (def- rel-has-stylesheet? ((rel str) (i i64) (n i64)) -> bool (rel-scan rel i n nil nil))
+               (nxt (if (fx> e a) e (fx+ a 1))))
+          (rel-scan rel nxt n
+            (or has-ss (tag-ci-eq? rel a nxt "stylesheet" 10))
+            (or has-alt (tag-ci-eq? rel a nxt "alternate" 9)))))))
 
   ;; True when index end terminates an HTML5 raw-text end-tag name (EOF, whitespace, `/`, or `>`).
   (def- raw-end-delim? ((s str) (end i64) (n i64)) -> bool
@@ -470,7 +425,7 @@
   (def- foreign-tag-key ((s str) (a i64) (b i64) (id i64)) -> i64
     (cond
       ((fx> id 0)
-       (if (not (fx= (fxand (tg/html-tag-props id) (tg/pbit heading)) 0)) (tg/tag h1) id))
+       (if (not (fx= (fxand (tg/html-tag-props-i64 id) (tg/pbit heading)) 0)) (tg/tag h1) id))
       ((fx= (fx- b a) 1) (fx+ 256 (fxor (lim/lim-b-at s a) 32)))
       (t (fxor (fxshl (fx- b a) 24) a))))
 
@@ -498,8 +453,7 @@
         ((fx< tkey 512) (fx= ek tkey))
         ((not (fx= (fxshr ek 24) tlen)) nil)
         (t
-         (let ((e0 (fxand ek 16777215))
-               (last (fx- tlen 1)))
+         (let ((e0 (fxand ek 16777215)) (last (fx- tlen 1)))
            (and (let ((c1 (lim/lim-b-at s (fx+ e0 last))) (c2 (lim/lim-b-at s (fx+ t0 last))))
                   (or (fx= c1 c2) (fx= (_cu/lower c1) (_cu/lower c2))))
                 (ci-slice-eq? s e0 t0 last)))))))
@@ -529,24 +483,23 @@
       (drop-foreign-tpl (cdr fs) st tplc (fx+ popped 1))
       (values fs (fx- (st-pop st popped popped) 1))))
 
-  ;; Remove the innermost matching HTML formatting entry before a scope/foreign boundary (Adoption Agency stack sync).
-  (def- fs-adopt-rm ((fs (list i64)) (tkey i64) (tplc i64) (steps i64)) -> (values bool (list i64) i64)
+  ;; Strictly self-tail-recursive removal of innermost matching HTML formatting entry before a scope/foreign boundary.
+  (def- fs-adopt-rm-go ((fs (list i64)) (orig (list i64)) (rev (list i64)) (tkey i64) (tplc i64) (steps i64))
+      -> (values bool (list i64) i64)
     (if (null fs)
-      (values nil nil steps)
+      (values nil orig steps)
       (let ((e (car fs)) (w1 (fx+ steps 1)))
         (cond
-          ((or (not (fx= (fs-tpl e) tplc)) (not (fx= (fs-ns e) 0))) (values nil fs w1))
-          ((fx= (fs-tkey e) tkey) (values t (cdr fs) w1))
+          ((or (not (fx= (fs-tpl e) tplc)) (not (fx= (fs-ns e) 0))) (values nil orig w1))
+          ((fx= (fs-tkey e) tkey) (values t (lim/lim-rev-cat rev (cdr fs)) w1))
           ((let ((ek (fs-tkey e)))
-             (and (fx< ek 256) (not (fx= (fxand (tg/html-tag-props ek) (tg/pbit scope)) 0))))
-           (values nil fs w1))
-          (t
-           (bind (ok rest w2) (fs-adopt-rm (cdr fs) tkey tplc w1)
-             (if ok (values t (cons e rest) w2) (values nil fs w2))))))))
+             (and (fx< ek 256) (not (fx= (fxand (tg/html-tag-props-i64 ek) (tg/pbit scope)) 0))))
+           (values nil orig w1))
+          (t (fs-adopt-rm-go (cdr fs) orig (cons e rev) tkey tplc w1))))))
 
   ;; True when end tag `id` uses table scope in html5's table insertion modes (table scope ignores integration points).
   (def- tbl-scope-id? ((id i64)) -> bool
-    (or (fx= id (tg/tag table)) (and (fx> id 0) (not (fx= (fxand (tg/html-tag-props id) (tg/pbit thorough)) 0)))))
+    (or (fx= id (tg/tag table)) (and (fx> id 0) (not (fx= (fxand (tg/html-tag-props-i64 id) (tg/pbit thorough)) 0)))))
 
   ;; Pop HTML elements inside an integration point for end tag (id, tkey, s[t0..t0+tlen)); never pops foreign entries.
   ;; Returns (values new-fs new-st), with new-st = -1 on fail-closed work-cap or ambiguous foreign adoption abort.
@@ -566,7 +519,7 @@
           ((fs-key-match? e tkey s t0 tlen) (values (cdr fs) (st-pop st1 w1 0)))
           (t
            (let* ((ek (fs-tkey e))
-                  (pr (if (fx< ek 256) (tg/html-tag-props ek) 0))
+                  (pr (if (fx< ek 256) (tg/html-tag-props-i64 ek) 0))
                   (is-bnd (if tbl-scope
                             (fx= ek (tg/tag table))
                             (or (not (fx= (fxand pr (tg/pbit scope)) 0))
@@ -576,13 +529,14 @@
                (is-bnd (values orig st1))
                ((and (not want-spec) (not (fx= (fxand pr (tg/pbit special)) 0)))
                 (if (and is-fmt (fx< tkey 256))
-                  (bind (ok rest w2) (fs-adopt-rm (if from-foreign fs orig) tkey tplc w1)
-                    (let ((st2 (st-add-work st1 (fx- w2 w1))))
-                      (cond
-                        ((st-over-work? st2) (values orig -1))
-                        ((not ok) (values orig st2))
-                        (from-foreign (values orig -1))
-                        (t (values (cons (fs-pack 0 0 tplc tkey) rest) st2)))))
+                  (let ((base-fs (if from-foreign fs orig)))
+                    (bind (ok rest w2) (fs-adopt-rm-go base-fs base-fs nil tkey tplc w1)
+                      (let ((st2 (st-add-work st1 (fx- w2 w1))))
+                        (cond
+                          ((st-over-work? st2) (values orig -1))
+                          ((not ok) (values orig st2))
+                          (from-foreign (values orig -1))
+                          (t (values (cons (fs-pack 0 0 tplc tkey) rest) st2))))))
                   (values orig st1)))
                (t
                 (fs-pop-html-end (cdr fs) orig w1 st1 id tkey s t0 tlen tplc want-spec tbl-scope is-fmt from-foreign)))))))))
@@ -602,8 +556,7 @@
           ((not (fx= (fs-tpl e) tplc)) (values orig st1))
           ((fs-key-match? e tkey s t0 tlen) (values (cdr fs) (st-pop st1 w1 0)))
           (t
-           (let ((blk1 (or blocked (not (fx= (fs-ip e) 0))))
-                 (rest (cdr fs)))
+           (let ((blk1 (or blocked (not (fx= (fs-ip e) 0)))) (rest (cdr fs)))
              (cond
                ((null rest)
                 (if (and (not (tbl-scope-id? id)) (or blk1 (fx= id (tg/tag body)) (fx= id (tg/tag html))))
@@ -613,23 +566,18 @@
                ((fx= (fs-ns (car rest)) 0)
                 (if (and blk1 (not (tbl-scope-id? id)))
                   (values orig st1)
-                  (let* ((pr (if (fx> id 0) (tg/html-tag-props id) 0))
+                  (let* ((pr (if (fx> id 0) (tg/html-tag-props-i64 id) 0))
                          (ws (not (fx= (fxand pr (tg/pbit special)) 0)))
                          (ts (or (fx= id (tg/tag table)) (not (fx= (fxand pr (tg/pbit thorough)) 0))))
                          (fm (not (fx= (fxand pr (tg/pbit format)) 0))))
                     (fs-pop-html-end rest orig w1 st1 id tkey s t0 tlen tplc ws ts fm t))))
                (t (fs-pop-foreign-end rest orig w1 st1 id tkey s t0 tlen tplc blk1)))))))))
 
-  ;; Push a non-void HTML element onto `fs` inside an integration point (closing `<p>`/headings/li/dd, enforcing depth cap).
-  (def- fs-push-html ((fs (list i64)) (st i64) (id i64) (s str) (t0 i64) (te i64)) -> (values (list i64) i64)
-    (cond
-      ((null fs) (values nil st))
-      ((or (fx= id (tg/tag html)) (fx= id (tg/tag body)) (fx= id (tg/tag head))
-           (fx= id (tg/tag image)) (fx= id (tg/tag frameset)))
-       (values fs st))
-      ((and (fx> id 0) (not (fx= id (tg/tag col))) (not (fx= (fxand (tg/html-tag-props id) (tg/pbit void)) 0)))
-       (values fs st))
-      (t (values fs -1))))
+  ;; True when HTML start tag `id` inside a foreign integration point does not open a new stack entry.
+  (def- fs-push-html-noop? ((id i64)) -> bool
+    (or (fx= id (tg/tag html)) (fx= id (tg/tag body)) (fx= id (tg/tag head))
+        (fx= id (tg/tag image)) (fx= id (tg/tag frameset))
+        (and (fx> id 0) (not (fx= id (tg/tag col))) (not (fx= (fxand (tg/html-tag-props-i64 id) (tg/pbit void)) 0)))))
 
   ;; True when `<font>` start tag attributes in s[i, n) include `color`, `face`, or `size` (HTML5 13.2.6.5 breakout).
   (def- font-breakout? ((s str) (i i64) (n i64)) -> bool
@@ -642,51 +590,14 @@
            (cond
              ((fx= ne j) (font-breakout? s (fx+ j 1) n))
              ((or (tag-ci-eq? s j ne "color" 5) (tag-ci-eq? s j ne "face" 4) (tag-ci-eq? s j ne "size" 4)) t)
-             (t
-              (let ((eqp (skip-ws s ne n)))
-                (if (and (fx< eqp n) (fx= (lim/lim-b-at s eqp) 61))
-                  (let ((vs (skip-ws s (fx+ eqp 1) n)))
-                    (if (fx>= vs n)
-                      nil
-                      (let ((q (lim/lim-b-at s vs)))
-                        (if (or (fx= q 34) (fx= q 39))
-                          (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
-                            (if (or (fx< q2 0) (fx>= q2 n)) nil (font-breakout? s (fx+ q2 1) n)))
-                          (font-breakout? s (scan-unquoted-end s vs n) n)))))
-                  (font-breakout? s eqp n))))))))))
+             (t (let ((nx (skip-attr-val s (skip-ws s ne n) n)))
+                  (if (fx< nx 0) nil (font-breakout? s nx n))))))))))
 
   ;; True when `<annotation-xml>` start tag's first `encoding` attr is `text/html` or `application/xhtml+xml` (CI).
   (def- ann-xml-html? ((s str) (i i64) (n i64)) -> bool
-    (let ((j (skip-ws s i n)))
-      (cond
-        ((or (fx>= j n) (fx= (lim/lim-b-at s j) 62)) nil)
-        ((fx= (lim/lim-b-at s j) 47) (ann-xml-html? s (fx+ j 1) n))
-        (t
-         (let ((ne (scan-attr-name-end s j n)))
-           (if (fx= ne j)
-             (ann-xml-html? s (fx+ j 1) n)
-             (let* ((is-enc (tag-ci-eq? s j ne "encoding" 8))
-                    (eqp (skip-ws s ne n)))
-               (cond
-                 ((and (fx< eqp n) (fx= (lim/lim-b-at s eqp) 61))
-                  (let ((vs (skip-ws s (fx+ eqp 1) n)))
-                    (if (fx>= vs n)
-                      nil
-                      (let ((q (lim/lim-b-at s vs)))
-                        (if (or (fx= q 34) (fx= q 39))
-                          (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
-                            (cond
-                              ((or (fx< q2 0) (fx>= q2 n)) nil)
-                              (is-enc (or (tag-ci-eq? s (fx+ vs 1) q2 "text/html" 9)
-                                          (tag-ci-eq? s (fx+ vs 1) q2 "application/xhtml+xml" 21)))
-                              (t (ann-xml-html? s (fx+ q2 1) n))))
-                          (let ((ve (scan-unquoted-end s vs n)))
-                            (if is-enc
-                              (or (tag-ci-eq? s vs ve "text/html" 9)
-                                  (tag-ci-eq? s vs ve "application/xhtml+xml" 21))
-                              (ann-xml-html? s ve n))))))))
-                 (is-enc nil)
-                 (t (ann-xml-html? s eqp n))))))))))
+    (bind (enc _v2 _nx) (scan-tag-2attrs s i n "encoding" 8 "" 0 "" nil "" nil)
+      (or (tag-ci-eq? enc 0 (len enc) "text/html" 9)
+          (tag-ci-eq? enc 0 (len enc) "application/xhtml+xml" 21))))
 
   ;; Integration-point code (0..3) for a newly pushed foreign element `id` in namespace `ns` (1=SVG, 2=MathML).
   (def- foreign-child-ip ((ns i64) (id i64) (s str) (te i64) (n i64)) -> i64
@@ -726,7 +637,6 @@
           (cond
             ((fx>= lt n) n)
             ((and (fx<= (fx+ lt 4) n) (fx= (lim/lim-b-at s (fx+ lt 1)) 33) (fx= (lim/lim-b-at s (fx+ lt 2)) 45) (fx= (lim/lim-b-at s (fx+ lt 3)) 45))
-             ;; `<!--` enters script-data-escaped-dash-dash: further `-` stay there and `>` exits (`<!-->`, `<!--->`).
              (let ((j (skip-dashes s (fx+ lt 4) n)))
                (if (and (fx< j n) (fx= (lim/lim-b-at s j) 62))
                  (skip-script-end s (fx+ j 1) n nil nil -1)
@@ -757,266 +667,173 @@
            (skip-tag-end s (fx+ p plen) n))
           (t (skip-raw-end s (fx+ p 1) n close-pat plen))))))
 
-  ;; Accumulator for subresource extraction: stylesheets, images, audios, dedup maps, and counts.
-  (struct SubAcc
-    (css (list str)) (ncss i64) (seen-css (map str bool))
-    (imgs (list str)) (nimg i64) (seen-img (map str bool))
-    (auds (list str)) (naud i64) (seen-aud (map str bool)))
+  ;; Closing raw-text/RCDATA end-tag prefix for known HTML5 tag id, or `""` if not a skipped raw-text tag.
+  (def- raw-close-pat ((id i64)) -> str
+    (tg/tag-case id
+      ((iframe) "</iframe")
+      ((style) "</style")
+      ((title) "</title")
+      ((textarea) "</textarea")
+      ((noscript) "</noscript")
+      ((noembed) "</noembed")
+      ((noframes) "</noframes")
+      ((xmp) "</xmp")
+      (else "")))
 
-  ;; Record a stylesheet `<link>` tag's audited href into acc and return (acc1 . next-index).
-  (def- scan-link-tag ((s str) (te i64) (n i64) (base (? u/SafeUrl)) (acc SubAcc)) -> (pair SubAcc i64)
-    (let* ((pr (parse-tag-attrs s te n (map)))
-           (attrs (car pr)) (nxt (cdr pr))
-           (rel (get-or attrs "rel" ""))
-           (href (unescape-amp (get-or attrs "href" "")))
-           (url (if (and (rel-has-stylesheet? rel 0 (len rel)) (fx> (len href) 0))
-                  (audit-http-url base href)
-                  ""))
-           (acc1 (if (and (fx> (len url) 0) (not (has (subacc-seen-css acc) url)))
-                   (make-subacc (cons url (subacc-css acc)) (fx+ (subacc-ncss acc) 1)
-                                (put (subacc-seen-css acc) url t)
-                                (subacc-imgs acc) (subacc-nimg acc) (subacc-seen-img acc)
-                                (subacc-auds acc) (subacc-naud acc) (subacc-seen-aud acc))
-                   acc)))
-      (cons acc1 nxt)))
+  ;; Single subresource bucket (reversed URLs, count, dedup map); `SubAcc` is a 3-slot vec `[css img aud]`.
+  (struct SubBucket (urls (list str)) (cnt i64) (seen (map str bool)))
+  (type SubAcc (vec SubBucket))
 
-  ;; Record an `<img>` tag's audited src into acc and return (acc1 . next-index).
-  (def- scan-img-tag ((s str) (te i64) (n i64) (base (? u/SafeUrl)) (acc SubAcc)) -> (pair SubAcc i64)
-    (let* ((pr (parse-tag-attrs s te n (map)))
-           (attrs (car pr)) (nxt (cdr pr))
-           (src (unescape-amp (get-or attrs "src" "")))
-           (url (if (fx> (len src) 0) (audit-http-url base src) ""))
-           (acc1 (if (and (fx> (len url) 0) (not (has (subacc-seen-img acc) url)))
-                   (make-subacc (subacc-css acc) (subacc-ncss acc) (subacc-seen-css acc)
-                                (cons url (subacc-imgs acc)) (fx+ (subacc-nimg acc) 1)
-                                (put (subacc-seen-img acc) url t)
-                                (subacc-auds acc) (subacc-naud acc) (subacc-seen-aud acc))
-                   acc)))
-      (cons acc1 nxt)))
+  (def- sbk-cnt ((acc SubAcc) (k i64)) -> i64 (subbucket-cnt (at acc k)))
+  (def- caps-max ((caps i64) (k i64)) -> i64 (fxand (fxshr caps (fxshl k 3)) 255))
 
-  ;; Record an `<audio>` or `<source>` tag's audited src into acc and return (acc1 . next-index).
-  (def- scan-aud-tag ((s str) (te i64) (n i64) (base (? u/SafeUrl)) (acc SubAcc)) -> (pair SubAcc i64)
-    (let* ((pr (parse-tag-attrs s te n (map)))
-           (attrs (car pr)) (nxt (cdr pr))
-           (src (unescape-amp (get-or attrs "src" "")))
-           (url (if (fx> (len src) 0) (audit-http-url base src) ""))
-           (acc1 (if (and (fx> (len url) 0) (not (has (subacc-seen-aud acc) url)))
-                   (make-subacc (subacc-css acc) (subacc-ncss acc) (subacc-seen-css acc)
-                                (subacc-imgs acc) (subacc-nimg acc) (subacc-seen-img acc)
-                                (cons url (subacc-auds acc)) (fx+ (subacc-naud acc) 1)
-                                (put (subacc-seen-aud acc) url t))
-                   acc)))
-      (cons acc1 nxt)))
+  ;; Unified subresource tag extractor (kind: 0=link stylesheet, 1=img, 2=audio/source). Zero HAMT per tag.
+  (def- scan-subres-tag ((s str) (te i64) (n i64) (base (? u/SafeUrl)) (pol u/UrlPolicy) (kind i64) (acc SubAcc)) -> (values SubAcc i64)
+    (bind (raw-u rel nxt)
+      (if (fx= kind 0)
+        (scan-tag-2attrs s te n "href" 4 "rel" 3 "" nil "" nil)
+        (scan-tag-2attrs s te n "src" 3 "" 0 "" nil "" nil))
+      (let* ((ok-rel (or (not (fx= kind 0)) (rel-scan rel 0 (len rel) nil nil)))
+             (u0 (if (and ok-rel (fx> (len raw-u) 0)) (unescape-amp raw-u) ""))
+             (url (if (fx> (len u0) 0) (audit-http-url base pol u0) ""))
+             (bk (at acc kind)))
+        (if (or (fx= (len url) 0) (has (subbucket-seen bk) url))
+          (values acc nxt)
+          (values (put acc kind (make-subbucket (cons url (subbucket-urls bk))
+                                                (fx+ (subbucket-cnt bk) 1)
+                                                (put (subbucket-seen bk) url t)))
+                  nxt)))))
 
-  ;; True when start tag s[t0, te) could be one of the 17 special HTML/foreign/media tags (fast 2-byte filter).
+  ;; True when all 3 subresource buckets have reached their packed caps.
+  (def- caps-full? ((acc SubAcc) (caps i64)) -> bool
+    (and (fx>= (sbk-cnt acc 0) (caps-max caps 0))
+         (fx>= (sbk-cnt acc 1) (caps-max caps 1))
+         (fx>= (sbk-cnt acc 2) (caps-max caps 2))))
+
+  ;; True when start tag s[t0, te) could be one of the 17 special HTML/foreign/media tags (3-insn mask + compact filter).
   (def- maybe-special-tag? ((s str) (t0 i64) (te i64) (c0 i64)) -> bool
     (let ((tlen (fx- te t0)))
-      (if (fx< tlen 3)
+      (if (or (fx< tlen 3) (fx> tlen 9) (fx= (fxand (fxshr 9222401 (fx- c0 97)) 1) 0))
         nil
         (let ((c1 (fxor (lim/lim-b-at s (fx+ t0 1)) 32)))
           (cond
-            ((fx= c0 105) (or (and (fx= tlen 3) (fx= c1 109)) (and (fx= tlen 6) (fx= c1 102))))
-            ((fx= c0 108) (and (fx= tlen 4) (fx= c1 105)))
             ((fx= c0 115)
              (or (and (fx= tlen 3) (fx= c1 118)) (and (fx= tlen 5) (fx= c1 116))
                  (and (fx= tlen 6) (or (fx= c1 99) (fx= c1 111)))))
+            ((fx= c0 105) (or (and (fx= tlen 3) (fx= c1 109)) (and (fx= tlen 6) (fx= c1 102))))
             ((fx= c0 116) (or (and (fx= tlen 8) (fx= c1 101)) (and (fx= tlen 5) (fx= c1 105))))
+            ((fx= c0 108) (and (fx= tlen 4) (fx= c1 105)))
             ((fx= c0 110) (and (fx= c1 111) (or (fx= tlen 7) (fx= tlen 8))))
             ((fx= c0 109) (and (fx= tlen 4) (fx= c1 97)))
             ((fx= c0 97) (and (fx= tlen 5) (fx= c1 117)))
             ((fx= c0 120) (and (fx= tlen 3) (fx= c1 109)))
-            ((fx= c0 112) (and (fx= tlen 9) (fx= c1 108)))
-            (t nil))))))
+            (t (and (fx= tlen 9) (fx= c1 108))))))))
 
   ;; Push an HTML start tag onto non-empty `fs` (or skip when empty), returning `(values next-i next-st next-fs next-acc stop?)`.
-  (def- scan-push-html ((s str) (nxt i64) (t0 i64) (te i64) (n i64) (id i64)
-                        (st i64) (fs (list i64)) (acc SubAcc))
+  (def- scan-push-html ((nxt i64) (n i64) (id i64) (st i64) (fs (list i64)) (acc SubAcc))
       -> (values i64 i64 (list i64) SubAcc bool)
-    (if (null fs)
-      (values nxt st nil acc nil)
-      (bind (fs1 st1) (fs-push-html fs st id s t0 te)
-        (if (fx< st1 0) (values n st fs acc t) (values nxt st1 fs1 acc nil)))))
+    (if (or (null fs) (fs-push-html-noop? id))
+      (values nxt st fs acc nil)
+      (values n st fs acc t)))
 
-  ;; Handle one candidate special HTML-mode start tag s[t0, te), returning `(values next-i next-st next-fs next-acc stop?)`
-  ;; so `scan-subres` stays strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call, zero alloc).
-  (def- handle-special-html ((s str) (t0 i64) (te i64) (n i64) (c0 i64) (base (? u/SafeUrl))
-                              (max-css i64) (max-imgs i64) (max-aud i64)
-                              (st i64) (fs (list i64)) (sqh i64) (eqh i64) (acc SubAcc))
-      -> (values i64 i64 (list i64) SubAcc bool)
-    (let ((tpl (st-tpl st)))
+  ;; Scan a foreign start tag and push its packed entry onto `fs` unless self-closing (enforcing depth cap).
+  (def- fs-open-push ((s str) (te i64) (n i64) (sqh i64) (ns i64) (ip i64) (tpl i64) (tkey i64)
+                      (st i64) (fs (list i64)) (acc SubAcc)) -> (values i64 i64 (list i64) SubAcc bool)
+    (let* ((r (scan-foreign-open-sq s te n sqh)) (nxt (fxshr r 1)))
       (cond
-        ((fx= c0 105)
-         (cond
-           ((and (fx= tpl 0) (fx< (subacc-nimg acc) max-imgs) (tag3-eq? s t0 te 109 103))
-            (let ((r (scan-img-tag s te n base acc)))
-              (values (cdr r) st fs (car r) nil)))
-           ((tag-ci-eq? s t0 te "iframe" 6)
-            (values (skip-raw-end s (skip-tag-end-sq s te n sqh eqh) n "</iframe" 8) st fs acc nil))
-           (t (scan-push-html s (skip-tag-end-sq s te n sqh eqh) t0 te n (tg/html-tag-id s t0 te) st fs acc))))
-        ((fx= c0 108)
-         (if (and (fx= tpl 0) (fx< (subacc-ncss acc) max-css) (tag4-eq? s t0 te 105 110 107))
-           (let ((r (scan-link-tag s te n base acc)))
-             (values (cdr r) st fs (car r) nil))
-           (scan-push-html s (skip-tag-end-sq s te n sqh eqh) t0 te n (tg/html-tag-id s t0 te) st fs acc)))
-        ((fx= c0 115)
-         (cond
-           ((tag3-eq? s t0 te 118 103)
-            (let* ((r (scan-foreign-open-sq s te n sqh eqh)) (nxt (fxshr r 1)))
-              (cond
-                ((fx= (fxand r 1) 1) (values nxt st fs acc nil))
-                ((st-full-depth? st) (values n st fs acc t))
-                (t (values nxt (fx+ st 1024) (cons (fs-pack 1 0 tpl (tg/tag svg)) fs) acc nil)))))
-           ((tag-ci-eq? s t0 te "script" 6)
-            (values (skip-script-end s (skip-tag-end-sq s te n sqh eqh) n nil nil -1) st fs acc nil))
-           ((tag5-eq? s t0 te 116 121 108 101)
-            (values (skip-raw-end s (skip-tag-end-sq s te n sqh eqh) n "</style" 7) st fs acc nil))
-           ((and (fx= tpl 0) (fx< (subacc-naud acc) max-aud) (tag-ci-eq? s t0 te "source" 6))
-            (let ((r (scan-aud-tag s te n base acc)))
-              (values (cdr r) st fs (car r) nil)))
-           (t (scan-push-html s (skip-tag-end-sq s te n sqh eqh) t0 te n (tg/html-tag-id s t0 te) st fs acc))))
-        ((fx= c0 116)
-         (cond
-           ((tag5-eq? s t0 te 105 116 108 101)
-            (values (skip-raw-end s (skip-tag-end-sq s te n sqh eqh) n "</title" 7) st fs acc nil))
-           ((tag-ci-eq? s t0 te "textarea" 8)
-            (values (skip-raw-end s (skip-tag-end-sq s te n sqh eqh) n "</textarea" 10) st fs acc nil))
-           ((tag-ci-eq? s t0 te "template" 8)
-            (if (fx>= tpl 255) (values n st fs acc t) (values (skip-tag-end-sq s te n sqh eqh) (fx+ st 1) fs acc nil)))
-           (t (scan-push-html s (skip-tag-end-sq s te n sqh eqh) t0 te n (tg/html-tag-id s t0 te) st fs acc))))
-        ((fx= c0 110)
-         (cond
-           ((tag-ci-eq? s t0 te "noscript" 8)
-            (values (skip-raw-end s (skip-tag-end-sq s te n sqh eqh) n "</noscript" 10) st fs acc nil))
-           ((tag-ci-eq? s t0 te "noembed" 7)
-            (values (skip-raw-end s (skip-tag-end-sq s te n sqh eqh) n "</noembed" 9) st fs acc nil))
-           ((tag-ci-eq? s t0 te "noframes" 8)
-            (values (skip-raw-end s (skip-tag-end-sq s te n sqh eqh) n "</noframes" 10) st fs acc nil))
-           (t (scan-push-html s (skip-tag-end-sq s te n sqh eqh) t0 te n (tg/html-tag-id s t0 te) st fs acc))))
-        ((and (fx= c0 109) (tag4-eq? s t0 te 97 116 104))
-         (let* ((r (scan-foreign-open-sq s te n sqh eqh)) (nxt (fxshr r 1)))
-           (cond
-             ((fx= (fxand r 1) 1) (values nxt st fs acc nil))
-             ((st-full-depth? st) (values n st fs acc t))
-             (t (values nxt (fx+ st 1024) (cons (fs-pack 2 0 tpl (tg/tag math)) fs) acc nil)))))
-        ((and (fx= c0 97) (tag5-eq? s t0 te 117 100 105 111))
-         (bind (fs1 st1) (if (null fs) (values nil st) (fs-push-html fs st (tg/tag audio) s t0 te))
-           (cond
-             ((fx< st1 0) (values n st fs acc t))
-             ((and (fx= tpl 0) (fx< (subacc-naud acc) max-aud))
-              (let ((r (scan-aud-tag s te n base acc)))
-                (values (cdr r) st1 fs1 (car r) nil)))
-             (t (values (skip-tag-end-sq s te n sqh eqh) st1 fs1 acc nil)))))
-        ((and (fx= c0 120) (tag3-eq? s t0 te 109 112))
-         (values (skip-raw-end s (skip-tag-end-sq s te n sqh eqh) n "</xmp" 5) st fs acc nil))
-        ((and (fx= c0 112) (tag-ci-eq? s t0 te "plaintext" 9)) (values n st fs acc t))
-        (t (scan-push-html s (skip-tag-end-sq s te n sqh eqh) t0 te n (tg/html-tag-id s t0 te) st fs acc)))))
+        ((fx= (fxand r 1) 1) (values nxt st fs acc nil))
+        ((st-full-depth? st) (values n st fs acc t))
+        (t (values nxt (fx+ st 1024) (cons (fs-pack ns ip tpl tkey) fs) acc nil)))))
+
+  ;; Handle one candidate special HTML-mode start tag s[t0, te) by known tag id (compact O(1) dispatch).
+  (def- handle-special-html ((s str) (t0 i64) (te i64) (n i64) (id0 i64) (base (? u/SafeUrl)) (pol u/UrlPolicy)
+                              (caps i64) (st i64) (fs (list i64)) (sqh i64) (acc SubAcc))
+      -> (values i64 i64 (list i64) SubAcc bool)
+    (let* ((id (if (fx>= id0 0) id0 (tg/html-tag-id-i64 s t0 te)))
+           (tpl (st-tpl st))
+           (sk (cond ((fx= id (tg/tag link)) 0) ((fx= id (tg/tag img)) 1)
+                     ((or (fx= id (tg/tag source)) (fx= id (tg/tag audio))) 2) (t -1))))
+      (cond
+        ((and (fx>= sk 0) (not (and (fx= id (tg/tag audio)) (not (null fs))))
+              (fx= tpl 0) (fx< (sbk-cnt acc sk) (caps-max caps sk)))
+         (bind (a1 nx) (scan-subres-tag s te n base pol sk acc) (values nx st fs a1 (caps-full? a1 caps))))
+        ((fx= id (tg/tag svg)) (fs-open-push s te n sqh 1 0 tpl (tg/tag svg) st fs acc))
+        ((fx= id (tg/tag math)) (fs-open-push s te n sqh 2 0 tpl (tg/tag math) st fs acc))
+        ((fx= id (tg/tag script))
+         (values (skip-script-end s (skip-tag-end-sq s te n sqh) n nil nil -1) st fs acc nil))
+        ((fx= id (tg/tag template))
+         (if (fx>= tpl 255) (values n st fs acc t) (values (skip-tag-end-sq s te n sqh) (fx+ st 1) fs acc nil)))
+        ((fx= id (tg/tag plaintext)) (values n st fs acc t))
+        (t
+         (let ((rp (raw-close-pat id)) (gt (skip-tag-end-sq s te n sqh)))
+           (if (fx> (len rp) 0)
+             (values (skip-raw-end s gt n rp (len rp)) st fs acc nil)
+             (scan-push-html gt n id st fs acc)))))))
 
   ;; Handle a start tag s[t0, te) while foreign stack `fs` is non-empty, returning `(values next-i next-st next-fs next-acc stop?)`.
-  ;; Fast-paths common SVG tags (`<g>`, `<path>`, `<title>`) without calling `html-tag-id`.
-  (def- handle-fs-start ((s str) (t0 i64) (te i64) (n i64) (c0 i64) (base (? u/SafeUrl))
-                          (max-css i64) (max-imgs i64) (max-aud i64)
-                          (st i64) (fs (list i64)) (sqh i64) (eqh i64) (acc SubAcc))
+  (def- handle-fs-start ((s str) (t0 i64) (te i64) (n i64) (c0 i64) (base (? u/SafeUrl)) (pol u/UrlPolicy)
+                          (caps i64) (st i64) (fs (list i64)) (sqh i64) (acc SubAcc))
       -> (values i64 i64 (list i64) SubAcc bool)
     (let* ((top (car fs)) (ns (fs-ns top)) (ip (fs-ip top)) (tlen (fx- te t0)) (tpl (st-tpl st)))
-      (cond
-        ((and (fx= ns 1) (fx= ip 0) (fx= tlen 1)
-              (not (or (fx= c0 97) (fx= c0 98) (fx= c0 105) (fx= c0 112) (fx= c0 113) (fx= c0 115) (fx= c0 117))))
-         (let* ((r (scan-foreign-open-sq s te n sqh eqh)) (nxt (fxshr r 1)))
-           (cond
-             ((fx= (fxand r 1) 1) (values nxt st fs acc nil))
-             ((st-full-depth? st) (values n st fs acc t))
-             (t (values nxt (fx+ st 1024) (cons (fs-pack 1 0 tpl (fx+ 256 c0)) fs) acc nil)))))
-        ((and (fx= ns 1) (fx= ip 0) (fx= c0 112) (tag4-eq? s t0 te 97 116 104))
-         (let* ((r (scan-foreign-open-sq s te n sqh eqh)) (nxt (fxshr r 1)))
-           (cond
-             ((fx= (fxand r 1) 1) (values nxt st fs acc nil))
-             ((st-full-depth? st) (values n st fs acc t))
-             (t (values nxt (fx+ st 1024) (cons (fs-pack 1 0 tpl (fxor 67108864 t0)) fs) acc nil)))))
-        ((and (fx= ns 1) (fx= ip 0) (fx= c0 116) (tag5-eq? s t0 te 105 116 108 101))
-         (let* ((r (scan-foreign-open-sq s te n sqh eqh)) (nxt (fxshr r 1)))
-           (cond
-             ((fx= (fxand r 1) 1) (values nxt st fs acc nil))
-             ((st-full-depth? st) (values n st fs acc t))
-             (t (values nxt (fx+ st 1024) (cons (fs-pack 1 1 tpl (tg/tag title)) fs) acc nil)))))
-        (t
-         (let ((id (tg/html-tag-id s t0 te)))
-           (if (fs-html-start? fs id)
-             (if (maybe-special-tag? s t0 te c0)
-               (handle-special-html s t0 te n c0 base max-css max-imgs max-aud st fs sqh eqh acc)
-               (scan-push-html s (skip-tag-end-sq s te n sqh eqh) t0 te n id st fs acc))
-             (let ((brk (and (fx> id 0)
-                             (or (not (fx= (fxand (tg/html-tag-props id) (tg/pbit breakout)) 0))
-                                 (and (fx= id (tg/tag font)) (font-breakout? s te n))))))
-               (if brk
-                 (bind (fs1 st1) (fs-breakout fs st tpl 0)
-                   (cond
-                     ((st-over-work? st1) (values n st1 fs1 acc t))
-                     ((maybe-special-tag? s t0 te c0)
-                      (handle-special-html s t0 te n c0 base max-css max-imgs max-aud st1 fs1 sqh eqh acc))
-                     (t (scan-push-html s (skip-tag-end-sq s te n sqh eqh) t0 te n id st1 fs1 acc))))
-                 (let* ((r (scan-foreign-open-sq s te n sqh eqh)) (nxt (fxshr r 1)))
-                   (cond
-                     ((fx= (fxand r 1) 1) (values nxt st fs acc nil))
-                     ((st-full-depth? st) (values n st fs acc t))
-                     (t
-                      (let ((cip (if (fx> id 0) (foreign-child-ip ns id s te n) 0)))
-                        (values nxt (fx+ st 1024)
-                          (cons (fs-pack ns cip tpl (foreign-tag-key s t0 te id)) fs) acc nil)))))))))))))
+      (if (and (fx= ns 1) (fx= ip 0) (fx= tlen 1)
+               (not (or (fx= c0 97) (fx= c0 98) (fx= c0 105) (fx= c0 112) (fx= c0 113) (fx= c0 115) (fx= c0 117))))
+        (fs-open-push s te n sqh 1 0 tpl (fx+ 256 c0) st fs acc)
+        (let ((id (tg/html-tag-id-i64 s t0 te)))
+          (if (fs-html-start? fs id)
+            (if (maybe-special-tag? s t0 te c0)
+              (handle-special-html s t0 te n id base pol caps st fs sqh acc)
+              (scan-push-html (skip-tag-end-sq s te n sqh) n id st fs acc))
+            (let ((brk (and (fx> id 0)
+                            (or (not (fx= (fxand (tg/html-tag-props-i64 id) (tg/pbit breakout)) 0))
+                                (and (fx= id (tg/tag font)) (font-breakout? s te n))))))
+              (if brk
+                (bind (fs1 st1) (fs-breakout fs st tpl 0)
+                  (cond
+                    ((st-over-work? st1) (values n st1 fs1 acc t))
+                    ((maybe-special-tag? s t0 te c0)
+                     (handle-special-html s t0 te n id base pol caps st1 fs1 sqh acc))
+                    (t (scan-push-html (skip-tag-end-sq s te n sqh) n id st1 fs1 acc))))
+                (let ((cip (if (fx> id 0) (foreign-child-ip ns id s te n) 0)))
+                  (fs-open-push s te n sqh ns cip tpl (foreign-tag-key s t0 te id) st fs acc)))))))))
 
   ;; Handle an end tag `</s[t0, te)>` when `tpl > 0` or `fs` is non-empty, returning `(values next-i next-st next-fs next-acc stop?)`.
   (def- handle-fs-end ((s str) (t0 i64) (te i64) (nxt i64) (n i64)
                         (st i64) (fs (list i64)) (acc SubAcc))
       -> (values i64 i64 (list i64) SubAcc bool)
-    (let* ((tplc (st-tpl st))
-           (tlen (fx- te t0))
-           (c0 (fxor (lim/lim-b-at s t0) 32)))
-      (cond
-        ((and (not (null fs)) (fx= (fs-tpl (car fs)) tplc)
-              (or (and (fx= tlen 1) (fx= (fs-tkey (car fs)) (fx+ 256 c0)))
-                  (and (fx= c0 115) (fx= (fs-tkey (car fs)) (tg/tag svg)) (tag3-eq? s t0 te 118 103))
-                  (and (fx= c0 116) (fx= (fs-tkey (car fs)) (tg/tag title)) (tag5-eq? s t0 te 105 116 108 101))))
-         (values nxt (fx- st 1024) (cdr fs) acc nil))
-        (t
-         (let* ((id (tg/html-tag-id s t0 te))
-                (tkey (foreign-tag-key s t0 te id)))
-           (cond
-             ((null fs)
-              (values nxt (if (and (fx> tplc 0) (fx= id (tg/tag template))) (fx- st 1) st) nil acc nil))
-             ((and (fx> tplc 0) (fx= id (tg/tag template)) (not (fs-has-foreign-tpl? fs tplc)))
-              (bind (fs1 st1) (drop-foreign-tpl fs st tplc 0)
-                (if (st-over-work? st1) (values n st1 fs1 acc t) (values nxt st1 fs1 acc nil))))
-             ((and (fx= (fs-tpl (car fs)) tplc) (fs-key-match? (car fs) tkey s t0 tlen))
-              (values nxt (fx- st 1024) (cdr fs) acc nil))
-             ((not (fx= (fs-ns (car fs)) 0))
-              (if (or (fx= id (tg/tag br)) (fx= id (tg/tag p)))
-                (bind (fs1 st1) (fs-breakout fs st tplc 0)
-                  (if (st-over-work? st1) (values n st1 fs1 acc t) (values nxt st1 fs1 acc nil)))
-                (bind (fs1 st1) (fs-pop-foreign-end fs fs 0 st id tkey s t0 tlen tplc nil)
-                  (if (fx< st1 0) (values n st fs acc t) (values nxt st1 fs1 acc nil)))))
-             ((or (fx= id (tg/tag br)) (fx= id (tg/tag body)) (fx= id (tg/tag html)))
-              (values nxt st fs acc nil))
-             (t
-              (let* ((pr (if (fx> id 0) (tg/html-tag-props id) 0))
-                     (ws (not (fx= (fxand pr (tg/pbit special)) 0)))
-                     (ts (or (fx= id (tg/tag table)) (not (fx= (fxand pr (tg/pbit thorough)) 0))))
-                     (fm (not (fx= (fxand pr (tg/pbit format)) 0))))
-                (bind (fs1 st1) (fs-pop-html-end fs fs 0 st id tkey s t0 tlen tplc ws ts fm nil)
-                  (if (fx< st1 0) (values n st fs acc t) (values nxt st1 fs1 acc nil)))))))))))
+    (let* ((tplc (st-tpl st)) (tlen (fx- te t0)) (c0 (fxor (lim/lim-b-at s t0) 32)))
+      (if (and (not (null fs)) (fx= (fs-tpl (car fs)) tplc) (fx= tlen 1) (fx= (fs-tkey (car fs)) (fx+ 256 c0)))
+        (values nxt (fx- st 1024) (cdr fs) acc nil)
+        (let* ((id (tg/html-tag-id-i64 s t0 te))
+               (tkey (foreign-tag-key s t0 te id)))
+          (cond
+            ((null fs)
+             (values nxt (if (and (fx> tplc 0) (fx= id (tg/tag template))) (fx- st 1) st) nil acc nil))
+            ((and (fx> tplc 0) (fx= id (tg/tag template)) (not (fs-has-foreign-tpl? fs tplc)))
+             (bind (fs1 st1) (drop-foreign-tpl fs st tplc 0)
+               (if (st-over-work? st1) (values n st1 fs1 acc t) (values nxt st1 fs1 acc nil))))
+            ((and (fx= (fs-tpl (car fs)) tplc) (fs-key-match? (car fs) tkey s t0 tlen))
+             (values nxt (fx- st 1024) (cdr fs) acc nil))
+            ((not (fx= (fs-ns (car fs)) 0))
+             (if (or (fx= id (tg/tag br)) (fx= id (tg/tag p)))
+               (bind (fs1 st1) (fs-breakout fs st tplc 0)
+                 (if (st-over-work? st1) (values n st1 fs1 acc t) (values nxt st1 fs1 acc nil)))
+               (bind (fs1 st1) (fs-pop-foreign-end fs fs 0 st id tkey s t0 tlen tplc nil)
+                 (if (fx< st1 0) (values n st fs acc t) (values nxt st1 fs1 acc nil)))))
+            ((or (fx= id (tg/tag br)) (fx= id (tg/tag body)) (fx= id (tg/tag html)))
+             (values nxt st fs acc nil))
+            (t
+             (let* ((pr (if (fx> id 0) (tg/html-tag-props-i64 id) 0))
+                    (ws (not (fx= (fxand pr (tg/pbit special)) 0)))
+                    (ts (or (fx= id (tg/tag table)) (not (fx= (fxand pr (tg/pbit thorough)) 0))))
+                    (fm (not (fx= (fxand pr (tg/pbit format)) 0))))
+               (bind (fs1 st1) (fs-pop-html-end fs fs 0 st id tkey s t0 tlen tplc ws ts fm nil)
+                 (if (fx< st1 0) (values n st fs acc t) (values nxt st1 fs1 acc nil))))))))))
 
-  ;; True when byte b cannot terminate an HTML5 tag name (not whitespace, `/`, or `>`).
-  (def- non-tag-delim? ((b i64)) -> bool
-    (and (fx> b 47) (not (fx= b 62))))
-
-  ;; True when lowercase first byte c0 can start one of the 17 special HTML/foreign/media tags.
-  (def- special-c0? ((c0 i64)) -> bool
-    (or (fx= c0 115) (fx= c0 105) (fx= c0 116) (fx= c0 108) (fx= c0 109)
-        (fx= c0 97) (fx= c0 110) (fx= c0 120) (fx= c0 112)))
-
-  ;; Scan raw HTML s[i, n) for stylesheet, image, and audio/source URLs up to caps (st = packed tpl/depth/work,
-  ;; fs = HTML5 foreign-content stack, sqh = cached next `'`, eqh = cached next `=`).
-  (def- scan-subres ((s str) (i i64) (n i64) (base (? u/SafeUrl)) (max-css i64) (max-imgs i64) (max-aud i64)
-                     (st i64) (fs (list i64)) (sqh i64) (eqh i64) (acc SubAcc)) -> SubAcc
-    (if (or (fx>= i n) (and (fx>= (subacc-ncss acc) max-css) (fx>= (subacc-nimg acc) max-imgs) (fx>= (subacc-naud acc) max-aud)))
+  ;; Scan raw HTML s[i, n) for stylesheet, image, and audio/source URLs up to packed caps (st = packed tpl/depth/work,
+  ;; fs = HTML5 foreign-content stack, sqh = cached next `'`). Caps exhaustion is checked only when a bucket grows.
+  (def- scan-subres ((s str) (i i64) (n i64) (base (? u/SafeUrl)) (pol u/UrlPolicy)
+                     (caps i64) (st i64) (fs (list i64)) (sqh i64) (acc SubAcc)) -> SubAcc
+    (if (fx>= i n)
       acc
       (let ((lt (if (fx= (lim/lim-b-at s i) 60) i (bytes-find-byte s (fx+ i 1) 60))))
         (if (or (fx< lt 0) (fx>= (fx+ lt 1) n))
@@ -1028,52 +845,54 @@
                  (if (fx>= te n)
                    acc
                    (let ((sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh)))
-                     (if (null fs)
-                       (if (maybe-special-tag? s t0 te c0)
-                         (bind (ni nst nfs nacc stop?) (handle-special-html s t0 te n c0 base max-css max-imgs max-aud st nil sq1 eqh acc)
-                           (if stop? nacc (scan-subres s ni n base max-css max-imgs max-aud nst nfs sq1 eqh nacc)))
-                         (scan-subres s (skip-tag-end-sq s te n sq1 eqh) n base max-css max-imgs max-aud st nil sq1 eqh acc))
-                       (bind (ni nst nfs nacc stop?) (handle-fs-start s t0 te n c0 base max-css max-imgs max-aud st fs sq1 eqh acc)
-                         (if stop? nacc (scan-subres s ni n base max-css max-imgs max-aud nst nfs sq1 eqh nacc))))))))
-              ((fx= b1 47)
-               (let ((t0 (fx+ lt 2)))
-                 (cond
-                   ((fx>= t0 n) acc)
-                   ((_cu/alpha? (lim/lim-b-at s t0))
-                    (let* ((te (scan-tag-name-end s (fx+ t0 1) n))
-                           (sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh))
-                           (nxt (if (and (fx< te n) (fx= (lim/lim-b-at s te) 62)) (fx+ te 1) (skip-tag-end-sq s te n sq1 eqh))))
-                      (if (and (fx= (st-tpl st) 0) (null fs))
-                        (scan-subres s nxt n base max-css max-imgs max-aud st nil sq1 eqh acc)
-                        (bind (ni nst nfs nacc stop?) (handle-fs-end s t0 te nxt n st fs acc)
-                          (if stop? nacc (scan-subres s ni n base max-css max-imgs max-aud nst nfs sq1 eqh nacc))))))
-                   (t (scan-subres s (skip-bogus-comment s t0 n) n base max-css max-imgs max-aud st fs sqh eqh acc)))))
-              ((fx= b1 33)
-               (cond
-                 ((and (fx<= (fx+ lt 4) n) (fx= (lim/lim-b-at s (fx+ lt 2)) 45) (fx= (lim/lim-b-at s (fx+ lt 3)) 45))
-                  (scan-subres s (skip-comment-end s lt n) n base max-css max-imgs max-aud st fs sqh eqh acc))
-                 ((and (not (null fs)) (not (fx= (fs-ns (car fs)) 0))
-                       (fx<= (fx+ lt 9) n) (string-eq-at s (fx+ lt 2) "[CDATA["))
-                  (scan-subres s (skip-cdata-end s lt n) n base max-css max-imgs max-aud st fs sqh eqh acc))
-                 (t (scan-subres s (skip-bogus-comment s (fx+ lt 2) n) n base max-css max-imgs max-aud st fs sqh eqh acc))))
-              ((fx= b1 63) (scan-subres s (skip-bogus-comment s (fx+ lt 2) n) n base max-css max-imgs max-aud st fs sqh eqh acc))
-              (t (scan-subres s (fx+ lt 1) n base max-css max-imgs max-aud st fs sqh eqh acc))))))))
+                     (if (and (null fs) (not (maybe-special-tag? s t0 te c0)))
+                       (scan-subres s (skip-tag-end-sq s te n sq1) n base pol caps st nil sq1 acc)
+                       (bind (ni nst nfs nacc stop?)
+                             (if (null fs)
+                               (handle-special-html s t0 te n -1 base pol caps st nil sq1 acc)
+                               (handle-fs-start s t0 te n c0 base pol caps st fs sq1 acc))
+                         (if stop? nacc (scan-subres s ni n base pol caps nst nfs sq1 nacc))))))))
+              ((and (fx= b1 47) (fx< (fx+ lt 2) n) (_cu/alpha? (lim/lim-b-at s (fx+ lt 2))))
+               (let* ((t0 (fx+ lt 2)) (te (scan-tag-name-end s (fx+ t0 1) n))
+                      (sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh))
+                      (nxt (if (and (fx< te n) (fx= (lim/lim-b-at s te) 62)) (fx+ te 1) (skip-tag-end-sq s te n sq1))))
+                 (if (and (fx= (st-tpl st) 0) (null fs))
+                   (scan-subres s nxt n base pol caps st nil sq1 acc)
+                   (bind (ni nst nfs nacc stop?) (handle-fs-end s t0 te nxt n st fs acc)
+                     (if stop? nacc (scan-subres s ni n base pol caps nst nfs sq1 nacc))))))
+              (t
+               (let ((nxt (cond
+                            ((fx= b1 47) (if (fx>= (fx+ lt 2) n) n (skip-bogus-comment s (fx+ lt 2) n)))
+                            ((fx= b1 33)
+                             (cond
+                               ((and (fx<= (fx+ lt 4) n) (fx= (lim/lim-b-at s (fx+ lt 2)) 45) (fx= (lim/lim-b-at s (fx+ lt 3)) 45))
+                                (skip-comment-end s lt n))
+                               ((and (not (null fs)) (not (fx= (fs-ns (car fs)) 0))
+                                     (fx<= (fx+ lt 9) n) (string-eq-at s (fx+ lt 2) "[CDATA["))
+                                (skip-cdata-end s lt n))
+                               (t (skip-bogus-comment s (fx+ lt 2) n))))
+                            ((fx= b1 63) (skip-bogus-comment s (fx+ lt 2) n))
+                            (t (fx+ lt 1)))))
+                 (scan-subres s nxt n base pol caps st fs sqh acc)))))))))
 
   ;; Extract audited, deduplicated stylesheets (<= 8), images (<= 24), and audios (<= 16) from raw HTML.
   (def web-extract-all-subresources ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64))
       -> (tuple (list str) (list str) (list str))
     (let* ((mc (_cu/clampi max-css 0 8)) (mi (_cu/clampi max-imgs 0 24)) (ma (_cu/clampi max-aud 0 16))
+           (caps (fxor mc (fxor (fxshl mi 8) (fxshl ma 16))))
            (src (if (fx> (len raw-html) 2097152) (sub raw-html 0 2097152) raw-html))
-           (base (parse-base-url base-url))
-           (sqh (bytes-find-byte src 0 39)) (eqh (bytes-find-byte src 0 61))
-           (acc (scan-subres src 0 (len src) base mc mi ma 0 nil sqh eqh (make-subacc nil 0 (map) nil 0 (map) nil 0 (map)))))
-      (vec (reverse (subacc-css acc)) (reverse (subacc-imgs acc)) (reverse (subacc-auds acc)))))
+           (pol (media-url-policy))
+           (base (parse-base-url base-url pol))
+           (sqh (bytes-find-byte src 0 39))
+           (ebk (make-subbucket nil 0 (map)))
+           (acc (if (fx= caps 0) (vec ebk ebk ebk) (scan-subres src 0 (len src) base pol caps 0 nil sqh (vec ebk ebk ebk)))))
+      (vec (reverse (subbucket-urls (at acc 0)))
+           (reverse (subbucket-urls (at acc 1)))
+           (reverse (subbucket-urls (at acc 2))))))
 
   ;; --- Inline media collector (`<img src="data:image/...">` and inline `<svg>...</svg>`) ---
 
-  ;; Index just past the HTML5 construct opened by `<` at lt inside foreign SVG content (t0 = lt + 1): start and end
-  ;; tags skip their attributes with HTML5 quoted-value semantics, `<![CDATA[ ... ]]>` is skipped whole, `<!`/`<?`/`</`+non-alpha
-  ;; bogus comments end at the first `>`, `</>` is dropped, and any other `<` is text (lt + 1).
+  ;; Index just past the HTML5 construct opened by `<` at lt inside foreign SVG content (t0 = lt + 1).
   (def- inline-svg-tag-skip ((s str) (lt i64) (t0 i64) (n i64)) -> i64
     (let ((b1 (lim/lim-b-at s t0)))
       (cond
@@ -1094,8 +913,7 @@
       n
       (let ((lt (bytes-find-byte s i 60)))
         (cond
-          ((fx< lt 0) n)
-          ((fx>= (fx+ lt 1) n) n)
+          ((or (fx< lt 0) (fx>= (fx+ lt 1) n)) n)
           ((and (fx<= (fx+ lt 4) n) (fx= (lim/lim-b-at s (fx+ lt 1)) 33) (fx= (lim/lim-b-at s (fx+ lt 2)) 45) (fx= (lim/lim-b-at s (fx+ lt 3)) 45))
            (find-svg-end s (skip-comment-end s lt n) n depth))
           ((and (fx<= (fx+ lt 5) n) (fx= (lim/lim-b-at s (fx+ lt 1)) 47) (ci-bytes-eq? s (fx+ lt 2) "svg" 0 3)
@@ -1108,132 +926,92 @@
              (find-svg-end s (fxshr r 1) n (if (fx= (fxand r 1) 1) depth (fx+ depth 1)))))
           (t (find-svg-end s (inline-svg-tag-skip s lt (fx+ lt 1) n) n depth))))))
 
-  ;; Push one inline-media JSON object `{"key":"...","kind":"...","payload":"..."}` into sb.
+  ;; Push one inline-media JSON object directly into sb (zero intermediate escaped payload string allocation).
   (def- push-inline-item! ((sb !strbuf) (first bool) (k str) (kd str) (pay str)) -> !strbuf
     (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
            ((s2 !strbuf) (strbuf-push-str! s1 "{\"key\":\""))
-           ((s3 !strbuf) (strbuf-push-str! s2 (web-json-escape k)))
+           ((s3 !strbuf) (json-esc-into! k 0 (len k) s2))
            ((s4 !strbuf) (strbuf-push-str! s3 "\",\"kind\":\""))
            ((s5 !strbuf) (strbuf-push-str! s4 kd))
            ((s6 !strbuf) (strbuf-push-str! s5 "\",\"payload\":\""))
-           ((s7 !strbuf) (strbuf-push-str! s6 (web-json-escape pay))))
+           ((s7 !strbuf) (json-esc-into! pay 0 (len pay) s6)))
       (strbuf-push-str! s7 "\"}")))
 
-  ;; True when start tag s[t0, te) could be one of the 13 inline-media special tags (zero-alloc 2-byte filter).
-  (def- maybe-inline-special? ((s str) (t0 i64) (te i64) (c0 i64)) -> bool
-    (let ((tlen (fx- te t0)))
-      (if (fx< tlen 3)
-        nil
-        (let ((c1 (fxor (lim/lim-b-at s (fx+ t0 1)) 32)))
-          (cond
-            ((fx= c0 105) (or (and (fx= tlen 3) (fx= c1 109)) (and (fx= tlen 6) (fx= c1 102))))
-            ((fx= c0 115)
-             (or (and (fx= tlen 3) (fx= c1 118)) (and (fx= tlen 5) (fx= c1 116)) (and (fx= tlen 6) (fx= c1 99))))
-            ((fx= c0 116) (or (and (fx= tlen 5) (fx= c1 105)) (and (fx= tlen 8) (fx= c1 101))))
-            ((fx= c0 110) (and (fx= c1 111) (or (fx= tlen 7) (fx= tlen 8))))
-            ((fx= c0 120) (and (fx= tlen 3) (fx= c1 109)))
-            ((fx= c0 112) (and (fx= tlen 9) (fx= c1 108)))
-            (t nil))))))
-
-  ;; Closing tag prefix for HTML5 raw-text/RCDATA/template elements skipped by inline-media scan, or `""` for normal tags.
-  (def- inline-raw-close ((tag str)) -> str
-    (if (or (se? tag "iframe") (se? tag "style") (se? tag "title") (se? tag "textarea")
-            (se? tag "template") (se? tag "noscript") (se? tag "noembed") (se? tag "noframes") (se? tag "xmp"))
-      (cat "</" tag)
-      ""))
-
-  ;; Classify one candidate special start tag s[t0, te) for inline-media collection, returning
-  ;; `(values next-i next-svg-idx next-data-idx next-seen kind key payload)` with `kind = ""` when skipped
-  ;; so `scan-inline-media` stays strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call).
+  ;; Classify one candidate special start tag s[t0, te) for inline-media collection via O(1) html5_tags id.
   (def- handle-inline-special ((s str) (lt i64) (t0 i64) (te i64) (n i64) (svg-idx i64) (data-idx i64)
-                               (sqh i64) (eqh i64) (seen (map str bool)))
+                               (sqh i64) (seen (map str bool)))
       -> (values i64 i64 i64 (map str bool) str str str)
-    (let ((tag (bytes-ascii-downcase (sub s t0 te))))
+    (let ((id (tg/html-tag-id-i64 s t0 te)))
       (cond
-        ((se? tag "img")
-         (let* ((pr (parse-tag-attrs s te n (map)))
-                (attrs (car pr)) (nxt (cdr pr))
-                (src (trim (unescape-amp (get-or attrs "src" ""))))
-                (sl (len src)))
-           (if (and (fx>= sl 11) (fx<= sl 524288)
-                    (ci-bytes-eq? src 0 "data:image/" 0 11)
-                    (not (has seen src)))
-             (values nxt svg-idx (fx+ data-idx 1) (put seen src t) "data" (cat "idata:" (str data-idx)) src)
-             (values nxt svg-idx data-idx seen "" "" ""))))
-        ((se? tag "svg")
-         (let* ((r (scan-foreign-open-sq s te n sqh eqh))
+        ((fx= id (tg/tag img))
+         (bind (raw-src _ nxt) (scan-tag-2attrs s te n "src" 3 "" 0 "" nil "" nil)
+           (let* ((src (trim (unescape-amp raw-src))) (sl (len src)))
+             (if (and (fx>= sl 11) (fx<= sl 524288)
+                      (ci-bytes-eq? src 0 "data:image/" 0 11)
+                      (not (has seen src)))
+               (values nxt svg-idx (fx+ data-idx 1) (put seen src t) "data" (cat "idata:" (str data-idx)) src)
+               (values nxt svg-idx data-idx seen "" "" "")))))
+        ((fx= id (tg/tag svg))
+         (let* ((r (scan-foreign-open-sq s te n sqh))
                 (end-idx (if (fx= (fxand r 1) 1) (fxshr r 1) (find-svg-end s (fxshr r 1) n 1)))
                 (pay-len (fx- end-idx lt)))
            (if (and (fx> pay-len 0) (fx<= pay-len 65536))
              (values end-idx (fx+ svg-idx 1) data-idx seen "svg" (cat "iseq:" (str svg-idx)) (sub s lt end-idx))
              (values end-idx (fx+ svg-idx 1) data-idx seen "" "" ""))))
-        ((se? tag "plaintext") (values n svg-idx data-idx seen "" "" ""))
+        ((fx= id (tg/tag plaintext)) (values n svg-idx data-idx seen "" "" ""))
         (t
-         (let* ((gt (skip-tag-end-sq s te n sqh eqh))
-                (nxt (if (se? tag "script")
-                       (skip-script-end s gt n nil nil -1)
-                       (let ((rc (inline-raw-close tag)))
-                         (if (fx> (len rc) 0) (skip-raw-end s gt n rc (len rc)) gt)))))
+         (let* ((gt (skip-tag-end-sq s te n sqh))
+                (nxt (cond
+                       ((fx= id (tg/tag script)) (skip-script-end s gt n nil nil -1))
+                       ((fx= id (tg/tag template)) (skip-raw-end s gt n "</template" 10))
+                       (t (let ((rc (raw-close-pat id)))
+                            (if (fx> (len rc) 0) (skip-raw-end s gt n rc (len rc)) gt))))))
            (values nxt svg-idx data-idx seen "" "" ""))))))
 
   ;; Scan raw HTML for inline `data:image/*` img srcs (keyed `"idata:<idx>"`) and inline `<svg>...</svg>` elements (keyed `"iseq:<idx>"`).
   (def- scan-inline-media ((s str) (i i64) (n i64) (max-items i64) (cnt i64) (svg-idx i64) (data-idx i64)
-                           (sqh i64) (eqh i64) (seen (map str bool)) (sb !strbuf)) -> !strbuf
+                           (sqh i64) (seen (map str bool)) (sb !strbuf)) -> !strbuf
     (if (or (fx>= i n) (fx>= cnt max-items))
       sb
       (let ((lt (bytes-find-byte s i 60)))
-        (cond
-          ((or (fx< lt 0) (fx>= (fx+ lt 1) n)) sb)
-          (t
-           (let* ((t0 (fx+ lt 1)) (b1 (lim/lim-b-at s t0)))
-             (cond
-               ((_cu/alpha? b1)
-                (let* ((c0 (fxor b1 32))
-                       (te (scan-tag-name-end s (fx+ t0 1) n)))
-                  (cond
-                    ((fx>= te n) sb)
-                    ((maybe-inline-special? s t0 te c0)
-                     (let ((sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh)))
-                       (bind (nxt nsvg ndata nseen kind k pay)
-                             (handle-inline-special s lt t0 te n svg-idx data-idx sq1 eqh seen)
-                         (if (fx> (len kind) 0)
-                           (let (((sb1 !strbuf) (push-inline-item! sb (fx= cnt 0) k kind pay)))
-                             (scan-inline-media s nxt n max-items (fx+ cnt 1) nsvg ndata sq1 eqh nseen sb1))
-                           (scan-inline-media s nxt n max-items cnt nsvg ndata sq1 eqh nseen sb)))))
-                    ((fx= (lim/lim-b-at s te) 62)
-                     (scan-inline-media s (fx+ te 1) n max-items cnt svg-idx data-idx sqh eqh seen sb))
-                    (t
-                     (let ((sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh)))
-                       (scan-inline-media s (skip-tag-end-sq s te n sq1 eqh) n max-items cnt svg-idx data-idx sq1 eqh seen sb))))))
-               ((fx= b1 47)
-                (let ((t1 (fx+ lt 2)))
-                  (cond
-                    ((fx>= t1 n) sb)
-                    ((_cu/alpha? (lim/lim-b-at s t1))
-                     (cond
-                       ((and (fx< (fx+ t1 1) n) (fx= (lim/lim-b-at s (fx+ t1 1)) 62))
-                        (scan-inline-media s (fx+ t1 2) n max-items cnt svg-idx data-idx sqh eqh seen sb))
-                       ((and (fx< (fx+ t1 2) n) (fx= (lim/lim-b-at s (fx+ t1 2)) 62))
-                        (scan-inline-media s (fx+ t1 3) n max-items cnt svg-idx data-idx sqh eqh seen sb))
-                       ((and (fx< (fx+ t1 3) n) (fx= (lim/lim-b-at s (fx+ t1 3)) 62))
-                        (scan-inline-media s (fx+ t1 4) n max-items cnt svg-idx data-idx sqh eqh seen sb))
-                       ((and (fx< (fx+ t1 4) n) (fx= (lim/lim-b-at s (fx+ t1 4)) 62))
-                        (scan-inline-media s (fx+ t1 5) n max-items cnt svg-idx data-idx sqh eqh seen sb))
-                       (t
-                        (let* ((te (scan-tag-name-end s (fx+ t1 1) n))
-                               (sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh))
-                               (nxt (if (and (fx< te n) (fx= (lim/lim-b-at s te) 62)) (fx+ te 1) (skip-tag-end-sq s te n sq1 eqh))))
-                          (scan-inline-media s nxt n max-items cnt svg-idx data-idx sq1 eqh seen sb)))))
-                    ((fx= (lim/lim-b-at s t1) 62)
-                     (scan-inline-media s (fx+ t1 1) n max-items cnt svg-idx data-idx sqh eqh seen sb))
-                    (t (scan-inline-media s (skip-bogus-comment s t1 n) n max-items cnt svg-idx data-idx sqh eqh seen sb)))))
-               ((fx= b1 33)
-                (if (and (fx<= (fx+ lt 4) n) (fx= (lim/lim-b-at s (fx+ lt 2)) 45) (fx= (lim/lim-b-at s (fx+ lt 3)) 45))
-                  (scan-inline-media s (skip-comment-end s lt n) n max-items cnt svg-idx data-idx sqh eqh seen sb)
-                  (scan-inline-media s (skip-bogus-comment s (fx+ lt 2) n) n max-items cnt svg-idx data-idx sqh eqh seen sb)))
-               ((fx= b1 63)
-                (scan-inline-media s (skip-bogus-comment s (fx+ lt 2) n) n max-items cnt svg-idx data-idx sqh eqh seen sb))
-               (t (scan-inline-media s (fx+ lt 1) n max-items cnt svg-idx data-idx sqh eqh seen sb)))))))))
+        (if (or (fx< lt 0) (fx>= (fx+ lt 1) n))
+          sb
+          (let* ((t0 (fx+ lt 1))
+                 (b1 (lim/lim-b-at s t0))
+                 (te0 (if (_cu/alpha? b1) (scan-tag-name-end s (fx+ t0 1) n) -1)))
+            (if (and (fx>= te0 0) (fx< te0 n) (maybe-special-tag? s t0 te0 (fxor b1 32)))
+              (let ((sq1 (if (and (fx>= sqh 0) (fx< sqh te0)) (bytes-find-byte s te0 39) sqh)))
+                (bind (nxt nsvg ndata nseen kind k pay)
+                      (handle-inline-special s lt t0 te0 n svg-idx data-idx sq1 seen)
+                  (if (fx> (len kind) 0)
+                    (scan-inline-media s nxt n max-items (fx+ cnt 1) nsvg ndata sq1 nseen
+                      (push-inline-item! sb (fx= cnt 0) k kind pay))
+                    (scan-inline-media s nxt n max-items cnt nsvg ndata sq1 nseen sb))))
+              (let* ((sq1 (if (and (fx>= sqh 0) (fx< sqh (fx+ lt 2))) (bytes-find-byte s (fx+ lt 2) 39) sqh))
+                     (nxt
+                       (cond
+                         ((fx>= te0 0)
+                          (cond
+                            ((fx>= te0 n) n)
+                            ((fx= (lim/lim-b-at s te0) 62) (fx+ te0 1))
+                            (t (skip-tag-end-sq s te0 n sq1))))
+                         ((fx= b1 47)
+                          (let ((t1 (fx+ lt 2)))
+                            (cond
+                              ((fx>= t1 n) n)
+                              ((_cu/alpha? (lim/lim-b-at s t1))
+                               (let ((te (scan-tag-name-end s (fx+ t1 1) n)))
+                                 (if (and (fx< te n) (fx= (lim/lim-b-at s te) 62))
+                                   (fx+ te 1) (skip-tag-end-sq s te n sq1))))
+                              ((fx= (lim/lim-b-at s t1) 62) (fx+ t1 1))
+                              (t (skip-bogus-comment s t1 n)))))
+                         ((fx= b1 33)
+                          (if (and (fx<= (fx+ lt 4) n) (fx= (lim/lim-b-at s (fx+ lt 2)) 45) (fx= (lim/lim-b-at s (fx+ lt 3)) 45))
+                            (skip-comment-end s lt n)
+                            (skip-bogus-comment s (fx+ lt 2) n)))
+                         ((fx= b1 63) (skip-bogus-comment s (fx+ lt 2) n))
+                         (t (fx+ lt 1)))))
+                (scan-inline-media s nxt n max-items cnt svg-idx data-idx sq1 seen sb))))))))
 
   ;; Extract inline `<img src="data:image/...">` URIs and inline `<svg>...</svg>` elements as a compact JSON array
   ;; `[{"key":"...","kind":"data|svg","payload":"..."}]` for lazy pure-Alien decoding in `alien_browser_media.wasm`.
@@ -1241,16 +1019,7 @@
     (let* ((mc (_cu/clampi max-items 0 64))
            (n (let ((l (len html))) (if (fx> l 2097152) 2097152 l)))
            (sqh (bytes-find-byte html 0 39))
-           (eqh (bytes-find-byte html 0 61))
            ((s0 !strbuf) (strbuf-push-byte! (strbuf-new 256) 91))
-           ((s1 !strbuf) (scan-inline-media html 0 n mc 0 0 0 sqh eqh (map) s0))
+           ((s1 !strbuf) (scan-inline-media html 0 n mc 0 0 0 sqh (map) s0))
            ((s2 !strbuf) (strbuf-push-byte! s1 93)))
-      (strbuf-to-str s2)))
-
-  ;; Parse base-url under the hardened public http/https URL policy, returning nil on invalid/blocked base URLs.
-  (def- web-parse-base-url ((base-url str)) -> (? u/SafeUrl)
-    (parse-base-url base-url))
-
-  ;; Resolve raw0 against optional base SafeUrl and audit under sec_url (http/https public hosts only).
-  (def- web-audit-http-url ((base (? u/SafeUrl)) (raw0 str)) -> str
-    (audit-http-url base raw0)))
+      (strbuf-to-str s2))))
