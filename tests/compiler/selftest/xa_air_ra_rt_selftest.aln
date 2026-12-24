@@ -2875,9 +2875,57 @@
                       (nth 0 (xa-air-ra-check-result bs-mfn tx64 bs-bad))
                       ;; Flag 257 makes the frame counted even when the MIR summary (slot 4) misses the safepoint.
                       (null (nth 0 (xa-air-ra-check-result (xa-air-ra-bs-csp-bare-mfn 257) tx64 bs-bad)))
+                      (xa-air-ra-bs-csp-valbits-p tx64)
+                      (xa-air-ra-bs-csp-valbits-p (xa-air-ra-target-a64))
                       (xa-air-ra-bs-csp-uncounted-p (xa-air-ra-bs-csp-press-mfn 16 nil) (xa-air-ra-target-x64-nhr))
                       (xa-air-ra-bs-csp-uncounted-p (xa-air-ra-bs-csp-press-mfn 16 t) (xa-air-ra-target-x64-nhr)))))
     csp-ok))
+
+;; Pin cold-safepoint save kind for `l.val.bits` (val-rooted pure copy -> GC root slot `'val`) vs plain `i64` root
+;; feeding `l.val.from.i64` (raw root -> raw slot `'raw-int`, never promoted to a GC root), plus checker rejection.
+(def- xa-air-ra-bs-csp-valbits-p (tgt)
+  (let* ((m-vb (xa-air-ra-mk-mfn "csp_vb"
+                 (xa-air-list-to-vec
+                   (list (xa-air-ra-mk-vreg 0 "v" "val") (xa-air-ra-mk-vreg 1 "b" "i64") (xa-air-ra-mk-vreg 2 "p" "ptr")))
+                 (xa-air-list-to-vec
+                   (list (xa-air-ra-mk-mblk 0 "entry" nil (list 0)
+                           (xa-air-list-to-vec
+                             (list (xa-air-ra-mk-minst "l.val.bits" (list (xa-air-ra-mk-use 0 'any))
+                                     (list (xa-air-ra-mk-def 1 'any)) nil 0)
+                                   (xa-air-ra-mk-minst "l.alloc" nil (list (xa-air-ra-mk-def 2 'any)) nil 257)
+                                   (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 1 'any)) nil nil 0)))
+                           nil nil)))
+                 t nil nil))
+         (r-vb (xa-air-ra-allocate m-vb tgt))
+         (pl-vb (xa-air-ra-res-save-plan r-vb))
+         (e-vb (if (and (pairp pl-vb) (pairp (cdr (car pl-vb)))) (car (cdr (car pl-vb))) nil))
+         (reg-vb (get (xa-air-ra-res-loc-map r-vb) 1))
+         (bad-vb (xa-air-ra-t-res-with r-vb 17
+                   (list (cons (car (car pl-vb)) (list (list reg-vb (list 'raw-slot 0) 'raw-int))))))
+         (m-rf (xa-air-ra-mk-mfn "csp_raw_from"
+                 (xa-air-list-to-vec
+                   (list (xa-air-ra-mk-vreg 0 "x" "i64") (xa-air-ra-mk-vreg 1 "v" "val") (xa-air-ra-mk-vreg 2 "p" "ptr")))
+                 (xa-air-list-to-vec
+                   (list (xa-air-ra-mk-mblk 0 "entry" nil (list 0)
+                           (xa-air-list-to-vec
+                             (list (xa-air-ra-mk-minst "l.alloc" nil (list (xa-air-ra-mk-def 2 'any)) nil 257)
+                                   (xa-air-ra-mk-minst "l.val.from.i64" (list (xa-air-ra-mk-use 0 'any))
+                                     (list (xa-air-ra-mk-def 1 'any)) nil 0)
+                                   (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 1 'any)) nil nil 0)))
+                           nil nil)))
+                 t nil nil))
+         (r-rf (xa-air-ra-allocate m-rf tgt))
+         (pl-rf (xa-air-ra-res-save-plan r-rf))
+         (e-rf (if (and (pairp pl-rf) (pairp (cdr (car pl-rf)))) (car (cdr (car pl-rf))) nil))
+         (reg-rf (get (xa-air-ra-res-loc-map r-rf) 0))
+         (bad-rf (xa-air-ra-t-res-with r-rf 17
+                   (list (cons (car (car pl-rf)) (list (list reg-rf (list 'gc-slot 0) 'val)))))))
+    (and (nth 0 (xa-air-ra-check-result m-vb tgt r-vb))
+         (pairp e-vb) (equal (nth 0 e-vb) reg-vb) (xa-air-ra-gc-slot-p (nth 1 e-vb)) (eq (nth 2 e-vb) 'val)
+         (null (nth 0 (xa-air-ra-check-result m-vb tgt bad-vb)))
+         (nth 0 (xa-air-ra-check-result m-rf tgt r-rf))
+         (pairp e-rf) (equal (nth 0 e-rf) reg-rf) (xa-air-ra-raw-slot-p (nth 1 e-rf)) (eq (nth 2 e-rf) 'raw-int)
+         (null (nth 0 (xa-air-ra-check-result m-rf tgt bad-rf))))))
 
 ;; One-block function `v`, `n` live across an `l.alloc` cold safepoint with MIR flags `fl` and slot 4 clear.
 (def- xa-air-ra-bs-csp-bare-mfn (fl)

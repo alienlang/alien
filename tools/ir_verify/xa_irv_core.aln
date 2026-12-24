@@ -2876,3 +2876,100 @@
                          (xav-a64-csp-tmap-set-fresh tm1a j d))))
              (xav-a64-csp-tmap-csel st tm0 tm2 d r1 r2 gcs)))
           (t (xav-a64-csp-tmap-fresh-wm tm1a wm j 0)))))))
+
+;; Collect incoming jump argument lists per block-parameter SSA root (`param-root -> list of arg exprs`) for `af`.
+(def xav-a64-csp-fv-bp-inc ((af vec) (eqv map)) -> map
+  (let ((bps (xav-list-fold (lambda ((m map) b) -> map (put m (at b 0) (at b 2))) (map) (at af 1))))
+    (xav-list-fold
+      (lambda ((acc map) b) -> map
+        (xav-list-fold
+          (lambda ((m map) e) -> map
+            (xav-a64-csp-fv-zip-inc (get-or bps (car e) nil) (cdr e) eqv m))
+          acc (at (at af 7) (at b 0))))
+      (map) (at af 1))))
+
+;; Zip block parameters `ps` with edge arguments `as`, appending each arg onto `m[root(p)]`.
+(def xav-a64-csp-fv-zip-inc ((ps list) (as list) (eqv map) (m map)) -> map
+  (if (or (null ps) (null as))
+    m
+    (let ((pr (xav-a64-csp-root eqv (car (car ps)) 16)))
+      (xav-a64-csp-fv-zip-inc (cdr ps) (cdr as) eqv (put m pr (cons (car as) (get-or m pr nil)))))))
+
+;; Seed 8-byte-aligned SSA roots from direct AIR `call` sites whose MIR target is proven in `rpfix` (lane 0, bit 0).
+(def xav-a64-csp-fv-rpfix-a8 ((af vec) (eqv map) (v vec) (cm map) (rpfix map)) -> map
+  (map-fold
+    (lambda ((acc map) (j i64) r) -> map
+      (let ((ins (at v j)) (tag (nth 1 r)))
+        (if (and (eq (car ins) 'bl) (stringp (xav-i1 ins))
+                 (not (fx= (fxand (get-or rpfix (xav-i1 ins) 0) 1) 0))
+                 (pairp tag) (eq (car tag) 'air))
+          (let* ((pi (xav-a64-csp-air-ins af (nth 1 tag) (nth 2 tag)))
+                 (ds (if (pairp pi) (nth 0 pi) nil)))
+            (if (and (pairp ds) (pairp (car ds))
+                     (equal (nth 1 pi) "call") (equal (cdr (car ds)) "val"))
+              (put acc (xav-a64-csp-root eqv (car (car ds)) 16) t) acc))
+          acc)))
+    (map) cm))
+
+;; Seed 8-byte-aligned SSA roots from MIR-GFP-proven fixnum entry params `(epg, epe)` (`apfix`) into `acc`.
+;; Matches SIMD via `"vec"` / `"vec:*"`, fails closed on any FP/SIMD overflow (`f >= 8`) into TC extra slots,
+;; and caller zeroes `epe` under `fs-stack` where `g >= 8` arrive on the caller stack instead of TC extra slots.
+(def xav-a64-csp-fv-apfix-a8 ((ps list) (g i64) (f i64) (e i64) (vsp bool) (epg i64) (epe i64) (eqv map) (acc map)) -> map
+  (if (null ps) acc
+    (let* ((ty (cdr (car ps)))
+           (vp (or (equal ty "vec") (xav-str-starts-with-p ty "vec:")))
+           (fpv (or vp (member ty '("f64" "f32"))))
+           (vsp1 (or vsp (and fpv (fx>= f 8))))
+           (ok (and (equal ty "val")
+                    (if (fx< g 8) (not (fx= (fxand epg (xav-bit g)) 0))
+                      (and (not vsp1) (fx< e 52) (not (fx= (fxand epe (xav-bit e)) 0)))))))
+      (xav-a64-csp-fv-apfix-a8 (cdr ps) (if fpv g (fx+ g 1)) (if fpv (fx+ f 1) f)
+        (if (or fpv (fx< g 8)) e (fx+ e 1)) vsp1 epg epe eqv
+        (if ok (put acc (xav-a64-csp-root eqv (car (car ps)) 16) t) acc)))))
+
+;;; ---- Pure-MIR A-CSP 8-byte alignment (`a8`) lattice & ALU transfer ----
+
+;; True when GPR `r` (0..30; never 31/SP) is MIR-proven 8-byte aligned in `st = (vec gm fp-ok tc-ok fm fam tam)`.
+(def xav-a64-csp-mir-a8-reg-p ((st vec) r) -> bool
+  (and (fixnump r) (fx>= r 0) (fx< r 31) (not (fx= (fxand (at st 0) (xav-bit r)) 0))))
+
+;; True when GPR `r` is XZR (`31`, constant 0) or MIR-proven 8-byte aligned in `gm`.
+(def xav-a64-csp-mir-a8-xzr-p ((gm i64) r) -> bool
+  (or (equal r 31) (and (fixnump r) (fx>= r 0) (fx< r 31) (not (fx= (fxand gm (xav-bit r)) 0)))))
+
+;; Seed entry MIR `vm` map with unique entry value IDs `-(r+1)` for GPRs `0..30`.
+(def- xav-a64-csp-mir-vm-entry ((r i64) (m map)) -> map
+  (if (fx>= r 31) m (xav-a64-csp-mir-vm-entry (fx+ r 1) (put m r (cons (fx- -1 r) 0)))))
+
+;; Seed entry MIR `a8` state strictly from MIR-GFP `apfix` GPR mask `epg` (x0..x7) and TC extra mask `epe` (slots 0..51).
+;; State tuple: `(vec gm fp-ok tc-ok fm fam tam fvm vm ub)`.
+(def xav-a64-csp-mir-a8-seed-tc ((e i64) (epe i64) (m map)) -> map
+  (if (or (fx>= e 52) (fx= epe 0)) m
+    (xav-a64-csp-mir-a8-seed-tc (fx+ e 1) epe
+      (if (not (fx= (fxand epe (xav-bit e)) 0)) (put m (fx+ 1000512 (fx* 8 e)) t) m))))
+
+(def xav-a64-csp-mir-a8-entry ((epg i64) (epe i64)) -> vec
+  (vec (fxand epg 255) nil t (xav-a64-csp-mir-a8-seed-tc 0 epe (map)) (xav-bit 29) (xav-bit 28)
+       (map) (xav-a64-csp-mir-vm-entry 0 (map)) (map)))
+
+;; Fail-closed bottom/unknown MIR `a8` state (no proven regs/slots, all regs + escaped bit set for frame/TC alias).
+(def xav-a64-csp-mir-a8-unk () -> vec (vec 0 nil nil (map) 4294967295 4294967295 (map) (map) (map)))
+
+;; Pointwise CFG join: intersect must-`a8`/provenance/value-IDs, max exclusive upper bounds, union may-alias masks.
+(def xav-a64-csp-mir-a8-join ((a vec) (b vec)) -> vec
+  (vec (fxand (at a 0) (at b 0)) (and (at a 1) (at b 1)) (and (at a 2) (at b 2))
+    (map-fold (lambda ((m map) (k i64) _v) -> map (if (has (at b 3) k) (put m k t) m)) (map) (at a 3))
+    (fxor (at a 4) (at b 4)) (fxor (at a 5) (at b 5))
+    (xav-a64-csp-mir-map-eq-join (at a 6) (at b 6))
+    (xav-a64-csp-mir-map-eq-join (at a 7) (at b 7))
+    (xav-a64-csp-mir-ub-join (at a 8) (at b 8))))
+
+;; Structural equality on MIR `a8` states.
+(def xav-a64-csp-mir-a8-eq-p ((a vec) (b vec)) -> bool
+  (and (fx= (at a 0) (at b 0)) (eq (at a 1) (at b 1)) (eq (at a 2) (at b 2))
+       (fx= (at a 4) (at b 4)) (fx= (at a 5) (at b 5))
+       (fx= (map-len (at a 3)) (map-len (at b 3)))
+       (map-fold (lambda ((ok bool) (k i64) _v) -> bool (and ok (has (at b 3) k))) t (at a 3))
+       (xav-a64-csp-mir-map-eq-p (at a 6) (at b 6))
+       (xav-a64-csp-mir-map-eq-p (at a 7) (at b 7))
+       (xav-a64-csp-mir-map-eq-p (at a 8) (at b 8))))

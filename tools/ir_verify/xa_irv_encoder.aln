@@ -2827,3 +2827,75 @@
                 (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
                 (stur-x 0 29 -24) (ldr-x 0 28 512) (ldur-x 1 29 -24) (bl "xfn_sp_w")
                 (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err))))
+
+;;; ---- Pure-MIR A-CSP 8-byte alignment (`a8`) & provenance fixpoint ----
+
+;; Run pure-MIR `a8`/provenance transfer over `v[j..e)` from `st`.
+(def xav-a64-csp-mir-a8-run ((v vec) (j i64) (e i64) (st vec) (rpfix map) (fvj map)) -> vec
+  (if (fx>= j e) st (xav-a64-csp-mir-a8-run v (fx+ j 1) e (xav-a64-csp-mir-a8-step st (at v j) j rpfix fvj) rpfix fvj)))
+
+;; Materialize distinct per-block phi value IDs for missing GPRs `0..30` in `vm` at join blocks (so a loop-carried
+;; or diamond-joined index register still compares equal between its guard and load inside the same block/unique-pred).
+(def- xav-a64-csp-mir-vm-phi ((b i64) (r i64) (vm map)) -> map
+  (if (fx>= r 31) vm
+    (xav-a64-csp-mir-vm-phi b (fx+ r 1)
+      (if (has vm r) vm (put vm r (cons (fx- -100000 (fx+ (fx* b 64) r)) 0))))))
+
+;; Compute MIR `a8` in-state of block `b` by intersecting `entry` (for `b == 0`) with all reached predecessors,
+;; materializing phi value IDs for GPRs whose value IDs differed across predecessors.
+(def- xav-a64-csp-mir-a8-in ((b i64) (cfg vec) (outs map) (est vec)) -> any
+  (let* ((ps (at (at cfg 4) b))
+         (st0 (xav-list-fold
+                (lambda (acc p) -> any
+                  (let ((o (get-or outs p nil)))
+                    (cond ((null o) acc) ((null acc) o) (t (xav-a64-csp-mir-a8-join acc o)))))
+                (if (fx= b 0) est nil)
+                ps)))
+    (if (null st0) nil
+      (let ((need-phi (or (and (fx= b 0) (pairp ps)) (and (fx> b 0) (pairp ps) (pairp (cdr ps))))))
+        (if need-phi (put st0 7 (xav-a64-csp-mir-vm-phi b 0 (at st0 7))) st0)))))
+
+;; First block in `[u..nb)` with no `ins` entry yet, or `-1`.
+(def- xav-a64-csp-mir-a8-first-unr ((ins map) (u i64) (nb i64)) -> i64
+  (cond ((fx>= u nb) -1) ((not (has ins u)) u) (t (xav-a64-csp-mir-a8-first-unr ins (fx+ u 1) nb))))
+
+;; Convert `bid -> state` map `ins` into a vector of length `nb`.
+(def- xav-a64-csp-mir-a8-vec ((ins map) (i i64) (acc list)) -> vec
+  (if (fx< i 0) (apply vec acc) (xav-a64-csp-mir-a8-vec ins (fx- i 1) (cons (get-or ins i nil) acc))))
+
+;; Monotone worklist fixpoint for pure-MIR `a8`/provenance facts across all CFG edges (nil on budget exhaustion -> fail closed).
+(def- xav-a64-csp-mir-a8-wl ((v vec) (cfg vec) (est vec) (rpfix map) (fvj map) (pend map) (c i64) (ins map) (outs map) (nb i64) (u0 i64) (fuel i64)) -> any
+  (let ((b (if (fx= (map-len pend) 0) -1 (xav-a64-csp-next-pend pend c nb))))
+    (cond
+      ((fx<= fuel 0) nil)
+      ((and (fx< b 0) (fx> (map-len pend) 0)) (xav-a64-csp-mir-a8-wl v cfg est rpfix fvj pend 0 ins outs nb u0 (fx- fuel 1)))
+      ((fx< b 0)
+       (let ((u (xav-a64-csp-mir-a8-first-unr ins u0 nb)))
+         (if (fx< u 0)
+           (xav-a64-csp-mir-a8-vec ins (fx- nb 1) nil)
+           (xav-a64-csp-mir-a8-wl v cfg est rpfix fvj (put (map) u t) u (put ins u (xav-a64-csp-mir-a8-unk)) outs nb (fx+ u 1) fuel))))
+      (t
+       (let* ((rest (del pend b))
+              (in0 (if (and (fx> b 0) (null (at (at cfg 4) b))) (get-or ins b nil) (xav-a64-csp-mir-a8-in b cfg outs est))))
+         (if (null in0)
+           (xav-a64-csp-mir-a8-wl v cfg est rpfix fvj rest (fx+ b 1) ins outs nb u0 fuel)
+           (let* ((o1 (xav-a64-csp-mir-a8-run v (at (at cfg 0) b) (at (at cfg 1) b) in0 rpfix fvj))
+                  (o0 (get-or outs b nil))
+                  (o (if (null o0) o1 (put (xav-a64-csp-mir-a8-join o0 o1) 7 (at o1 7))))
+                  (chg (or (null o0) (not (xav-a64-csp-mir-a8-eq-p o0 o))))
+                  (p1 (if chg (xav-list-fold (lambda ((m map) s) -> map (put m s t)) rest (at (at cfg 3) b)) rest)))
+             (xav-a64-csp-mir-a8-wl v cfg est rpfix fvj p1 (fx+ b 1) (put ins b in0) (put outs b o) nb u0 fuel))))))))
+
+;; Compute converged pure-MIR `a8`/provenance block in-states vector for `v`/`cfg` from `(epg, epe)`, `rpfix`, and `fvj`.
+(def xav-a64-csp-mir-a8-fix ((v vec) (cfg vec) (epg i64) (epe i64) (rpfix map) (fvj map)) -> any
+  (let ((nb (vec-len (at cfg 0))))
+    (xav-a64-csp-mir-a8-wl v cfg (xav-a64-csp-mir-a8-entry epg epe) rpfix fvj (put (map) 0 t) 0 (map) (map) nb 0 512)))
+
+;; Pre-index MIR instruction owners `pk(bid, idx) -> ascending list of MIR indices j` over `ov[0..j]`.
+(def xav-a64-csp-fv-own-map ((ov vec) (j i64) (acc map)) -> map
+  (if (fx< j 0) acc
+    (let ((ow (at ov j)))
+      (xav-a64-csp-fv-own-map ov (fx- j 1)
+        (if (vecp ow)
+          (let ((k (xav-a64-csp-pk (at ow 0) (at ow 1)))) (put acc k (cons j (get-or acc k nil))))
+          acc)))))

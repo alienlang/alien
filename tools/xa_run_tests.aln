@@ -2100,7 +2100,8 @@
       #("lean-provenance" "leanprov" "tests/tooling/lean_provenance_test.aln")
       #("lean-typed-prelude-simp" "leantyp" "tests/lean_typed/prelude_simp_test.aln")
       #("lean-typed-native" "leantnat" "tests/lean_typed/typed_native_test.aln")
-      #("lean-typed-loop-wf" "leantlwf" "tests/lean_typed/loop_wf_test.aln"))
+      #("lean-typed-loop-wf" "leantlwf" "tests/lean_typed/loop_wf_test.aln")
+      #("p0-acsp-valbits-w4g" "p0acspw4g" "tests/multi_target/p0_acsp_valbits_w4g_test.aln"))
     repo need-cd env-s nil))
 
 ;; Build Wave 1 tool self-test, stage0, sanitizer, fuzz, format, hygiene, and doc-link check jobs.
@@ -2922,14 +2923,8 @@
               (let ((gc-sz-res (xrt-validate-gc-opt "--gc-size" (get opts "gc-size")))
                     (gc-th-res (xrt-validate-gc-opt "--gc-thresh" (get opts "gc-thresh"))))
                 (cond
-                  ((not (cli/ok-p gc-sz-res))
-                   (progn
-                     (print-err (cdr gc-sz-res))
-                     2))
-                  ((not (cli/ok-p gc-th-res))
-                   (progn
-                     (print-err (cdr gc-th-res))
-                     2))
+                  ((not (cli/ok-p gc-sz-res)) (progn (print-err (cdr gc-sz-res)) 2))
+                  ((not (cli/ok-p gc-th-res)) (progn (print-err (cdr gc-th-res)) 2))
                   (t
                    (let ((pos (get opts "_pos")))
                      (if (and (pairp pos) (not (null (cdr pos))))
