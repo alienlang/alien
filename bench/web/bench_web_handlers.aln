@@ -22,37 +22,127 @@
       ((res/Ok r) r)
       ((res/Err _) (error "bad router"))))
 
-  ;; Fixed record width of the W8a KV table (matching the C baseline's 32-byte value slots): one length byte + value.
-  (def- kv-rec () -> i64 32)
-
-  ;; Append k zero padding bytes (u64, then u32, then single-byte stores).
-  (def- push-zeros ((k i64) (sb !strbuf)) -> !strbuf
+  ;; Fixed 32-byte record width of the W8a KV table (matching the C baseline): 1 length byte + value + zero pad.
+  ;; Increment packed 3-digit LE word `'-' | (a<<8) | (b<<16) | (c<<24)` across decimal carries.
+  (def- kv-bump-w4 ((w i64)) -> i64
     (cond
-      ((fx>= k 8) (push-zeros (fx- k 8) (strbuf-push-u64! sb (u64 0))))
-      ((fx>= k 4) (push-zeros (fx- k 4) (strbuf-push-u32! sb 0)))
-      ((fx> k 0) (push-zeros (fx- k 1) (strbuf-push-byte! sb 0)))
-      (t sb)))
+      ((fx< (fxshr w 24) 57) (fx+ w 16777216))
+      ((fx< (fxand (fxshr w 16) 255) 57) (fx- w 150929408))
+      (t (fx- w 151584512))))
 
-  ;; Number of decimal digits of i >= 0 (d counts the digits already seen).
-  (def- dec-digits ((i i64) (d i64)) -> i64
-    (if (fx< i 10) d (dec-digits (fx/ i 10) (fx+ d 1))))
+  ;; Direct 1-digit writer for 0..9 (zero nursery allocations so kv-freeze stays zero-copy at nursery top).
+  (def- kv-fill-1 ((v !u8-vec) (i i64) (hi i64)) -> !u8-vec
+    (if (fx>= i hi)
+      v
+      (let* ((off (fxshl i 5))
+             ((v1 !u8-vec) (u8-vec-set-u32 v off 1818326539))
+             ((v2 !u8-vec) (u8-vec-set-u32 v1 (fx+ off 4) (fx+ 1949118509 (fxshl i 8))))
+             ((v3 !u8-vec) (u8-vec-set-u32 v2 (fx+ off 8) (fx+ 812803433 (fxshl (fxand i 7) 24)))))
+        (kv-fill-1 v3 (fx+ i 1) hi))))
 
-  ;; Append KV records i..n-1 ("val-<i>-tier<i&7>") as length-prefixed fixed-width slots, writing the value bytes
-  ;; straight into the table (zero per-record string allocations: "val-" and "-tie" are LE u32 words) and zero-padding
-  ;; each slot with one bulk copy from z (kv-rec - 1 zero bytes).
-  (def- build-kv-loop ((i i64) (n i64) (z str) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let* ((vl (fx+ 10 (dec-digits i 1)))
-             ((sb1 !strbuf) (strbuf-push-i64! (strbuf-push-u32! (strbuf-push-byte! sb vl) 762077558) i))
-             ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32! sb1 1701409837) 114)
-                                               (fx+ 48 (fxand i 7)))))
-        (build-kv-loop (fx+ i 1) n z (strbuf-push-slice! sb2 z 0 (fx- (fx- (kv-rec) 1) vl))))))
+  ;; Direct 2-digit carry counter for 10..99 (zero nursery allocations).
+  (def- kv-fill-2 ((v !u8-vec) (off i64) (end i64) (w i64) (tier i64)) -> !u8-vec
+    (if (fx>= off end)
+      v
+      (let* (((v1 !u8-vec) (u8-vec-set-u32 v off 1818326540))
+             ((v2 !u8-vec) (u8-vec-set-u32 v1 (fx+ off 4) w))
+             ((v3 !u8-vec) (u8-vec-set-u64 v2 (fx+ off 8) (fxor 208077678964 (fxshl tier 32))))
+             (nw (if (fx< (fxand (fxshr w 16) 255) 57) (fx+ w 65536) (fx- w 589568))))
+        (kv-fill-2 v3 (fx+ off 32) end nw (fxand (fx+ tier 1) 7)))))
 
-  ;; Build the n-entry 32-byte-stride flat immutable KV table purely with zero actor or I/O dependencies.
+  ;; Write decimal digits of positive `x` right-to-left ending at `pos` (zero allocations, 1 div per digit).
+  (def- kv-put-dec-rev ((v !u8-vec) (pos i64) (x i64)) -> !u8-vec
+    (if (fx< x 10)
+      (u8-vec-set v pos (fx+ 48 x))
+      (let ((q (fx/ x 10)))
+        (kv-put-dec-rev (u8-vec-set v pos (fx+ 48 (fx- x (fx* q 10)))) (fx- pos 1) q))))
+
+  ;; Decimal digit count of x >= 100000 (division-free across the entire valid 0..2,097,152 range).
+  (def- kv-dec-len ((x i64)) -> i64
+    (cond
+      ((fx< x 1000000) 6)
+      ((fx< x 10000000) 7)
+      (t (fx+ 7 (len (str (fx/ x 10000000)))))))
+
+  ;; Zero-alloc scalar writer for KV slots [i, hi) when n > 100000 (keeps kv-freeze zero-copy at nursery top).
+  (def- kv-fill-slow ((v !u8-vec) (i i64) (hi i64)) -> !u8-vec
+    (if (fx>= i hi)
+      v
+      (let* ((d (kv-dec-len i))
+             (vl (fx+ 10 d))
+             (off (fxshl i 5)))
+        (if (fx> vl 31)
+          (error "kv-rec overflow")
+          (let* (((v1 !u8-vec) (u8-vec-set-u32 v off (fxor vl 1818326528)))
+                 ((v2 !u8-vec) (u8-vec-set v1 (fx+ off 4) 45))
+                 ((v3 !u8-vec) (kv-put-dec-rev v2 (fx+ off (fx+ 4 d)) i))
+                 ((v4 !u8-vec)
+                   (u8-vec-set-u64 v3 (fx+ off (fx+ 5 d)) (fxor 53267885814829 (fxshl (fxand i 7) 40)))))
+            (kv-fill-slow v4 (fx+ i 1) hi))))))
+
+  ;; Direct 5-digit carry counter writing 32-byte KV slots [off, end) for 10000..99999 with 4 stores and zero divisions.
+  (def- kv-fill-5 ((v !u8-vec) (off i64) (end i64) (w i64) (d i64) (e i64) (tier i64)) -> !u8-vec
+    (if (fx>= off end)
+      v
+      (let* (((v1 !u8-vec) (u8-vec-set-u32 v off 1818326543))
+             ((v2 !u8-vec) (u8-vec-set-u32 v1 (fx+ off 4) w))
+             ((v3 !u8-vec) (u8-vec-set-u32 v2 (fx+ off 8) (fxor (fxor d (fxshl e 8)) 1949106176)))
+             ((v4 !u8-vec) (u8-vec-set-u32 v3 (fx+ off 12) (fxor 812803433 (fxshl tier 24))))
+             (nt (fxand (fx+ tier 1) 7)))
+        (cond
+          ((fx< e 57) (kv-fill-5 v4 (fx+ off 32) end w d (fx+ e 1) nt))
+          ((fx< d 57) (kv-fill-5 v4 (fx+ off 32) end w (fx+ d 1) 48 nt))
+          (t (kv-fill-5 v4 (fx+ off 32) end (kv-bump-w4 w) 48 48 nt))))))
+
+  ;; Direct 3-digit carry counter writing 32-byte KV slots [off, end) for 100..999 with 3 unaligned stores per slot.
+  (def- kv-fill-3 ((v !u8-vec) (off i64) (end i64) (w i64) (tier i64)) -> !u8-vec
+    (if (fx>= off end)
+      v
+      (let* (((v1 !u8-vec) (u8-vec-set-u32 v off 1818326541))
+             ((v2 !u8-vec) (u8-vec-set-u32 v1 (fx+ off 4) w))
+             ((v3 !u8-vec) (u8-vec-set-u64 v2 (fx+ off 8) (fxor 53267885814829 (fxshl tier 40)))))
+        (kv-fill-3 v3 (fx+ off 32) end (kv-bump-w4 w) (fxand (fx+ tier 1) 7)))))
+
+  ;; Direct 4-digit carry counter writing 32-byte KV slots [off, end) for 1000..9999 with 3 stores and zero divisions.
+  (def- kv-fill-4 ((v !u8-vec) (off i64) (end i64) (w i64) (d0 i64) (tier i64)) -> !u8-vec
+    (if (fx>= off end)
+      v
+      (let* (((v1 !u8-vec) (u8-vec-set-u32 v off 1818326542))
+             ((v2 !u8-vec) (u8-vec-set-u32 v1 (fx+ off 4) w))
+             ((v3 !u8-vec) (u8-vec-set-u64 v2 (fx+ off 8) (fxor d0 (fxor 13636578768596224 (fxshl tier 48)))))
+             (nt (fxand (fx+ tier 1) 7)))
+        (if (fx< d0 57)
+          (kv-fill-4 v3 (fx+ off 32) end w (fx+ d0 1) nt)
+          (kv-fill-4 v3 (fx+ off 32) end (kv-bump-w4 w) 48 nt)))))
+
+  ;; Zero-copy in-place freeze of a uniquely owned !u8-vec into an immutable str (rt_fbip_bytes_from_tvec).
+  (def- kv-freeze ((v !u8-vec) (tot i64)) -> str
+    (bytes-from-tvec v 0 tot))
+
+  ;; Build the n-entry 32-byte-stride flat immutable KV table purely into one pre-zeroed !u8-vec (zero-copy FBIP freeze).
+  ;; Valid range: 0 <= n <= 2,097,152 (exact 64 MiB bytes-from-tvec ceiling; returns "" for n <= 0).
   (def build-kv-table-pure ((n i64)) -> str
-    (let ((z (strbuf-to-str (push-zeros (fx- (kv-rec) 1) (strbuf-new (kv-rec))))))
-      (strbuf-to-str (build-kv-loop 0 n z (strbuf-new (fx* n (kv-rec)))))))
+    (cond
+      ((fx<= n 0) "")
+      ((fx> n 2097152) (error "kv table too large"))
+      (t
+       (let* ((tot (fxshl n 5))
+              (h1 (if (fx< n 10) n 10))
+              (h2 (if (fx< n 100) n 100))
+              (h3 (if (fx< n 1000) n 1000))
+              (h4 (if (fx< n 10000) n 10000))
+              (h5 (if (fx< n 100000) n 100000)))
+         (kv-freeze
+           (kv-fill-slow
+             (kv-fill-5
+               (kv-fill-4
+                 (kv-fill-3
+                   (kv-fill-2 (kv-fill-1 (u8-vec-make (fx+ tot 8) 0) 0 h1) 320 (fxshl h2 5) 758133037 2)
+                   3200 (fxshl h3 5) 808464685 4)
+                 32000 (fxshl h4 5) 808464685 48 0)
+               320000 (fxshl h5 5) 808464685 48 48 0)
+             100000 n)
+           tot)))))
 
   ;; Response header lists built once at startup so each connection validates and serializes them only once.
   (def w1-sec-hdrs () -> (list (pair str str))
