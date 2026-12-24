@@ -379,14 +379,16 @@
           (set! off (+ off 8)))
         (return 0)))
 
-    ;; Scans g_dist_groups[0..16) matching (!foreign && p2p_last_stream == stream_ptr) and clears tracking.
+    ;; A recycled handle can name an idle stream while a prior launch still owns the arena.
+    ;; Leave tracked groups to event retirement. Only clear an untracked matching owner.
     (def w8d_p2p_clear_last_stream ((groups (slice u8 mut)) (owner_ptr i64) (stream_ptr i64)) -> i64
       (if (or (< (len groups) 25600) (= stream_ptr 0)) (return 0))
       (let ((i i64 0) (cleared i64 0))
         (while (< i 16)
           (let ((b i64 (* i 1600)))
             (if (and (= (load-u64 groups (+ b 288)) stream_ptr)
-                     (= (load-u64 groups (+ b 376)) owner_ptr))
+                     (= (load-u64 groups (+ b 376)) owner_ptr)
+                     (= (load-u32 groups (+ b 1596)) 0))
               (progn
                 (put-u64! groups (+ b 288) 0)
                 (put! groups (+ b 296) 0)
@@ -395,8 +397,8 @@
         (return cleared)))
 
     ;; Scans active owned P2P-ready groups before graph replay WITHOUT mutating groups.
-    ;; Emits W8dP2pOrdItem (24 B each, up to 16 = 384 B): order_ev != 0 means wait needed before commit;
-    ;; order_ev == 0 means commit p2p_last_stream=stream directly. Returns count (0..16), or -1 if
+    ;; Emits W8dP2pOrdItem (24 B each, up to 16 = 384 B): order_ev != 0 means wait needed.
+    ;; Only a participating replay transfers ownership. Returns count (0..16), or -1 if
     ;; ordering is needed for any group whose p2p_order_ev == NULL (leaving groups untouched).
     (def w8d_p2p_order_before_graph ((groups (slice u8)) (owner_ptr i64) (stream_ptr i64)
                                      (out_evs (slice u8 mut))) -> i64

@@ -118,7 +118,6 @@ typedef struct {
     CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
     CUstream kv_stream;
     CUevent layer_ev[LLAMA3_MAX_LAYERS];
-    CUevent slot_ev[RT_KVX_PIPE_DEPTH];
     CUevent async_done_ev;
     CUdeviceptr stage_buf;
     size_t stage_cap;
@@ -130,6 +129,8 @@ typedef struct {
     RtKvXferFtr host_ftr;
     /* Async background bulk receive state */
     bool async_pending;
+    uint16_t pending_pg_mask; /* One unfenced owner; preceding owners have a tail event. */
+    CUevent tail[RT_MAX_DIST_GROUPS];
     int async_pg;
     int async_peer;
     int async_nblocks;
@@ -144,14 +145,60 @@ typedef struct {
 
 static RtKvXferState g_kvx;
 
-static void rt_kvx_release_staging(RtState *st) {
-    if (!st || !st->is_cuda || !st->cu.loaded) return;
-    if (g_kvx.owner && g_kvx.owner != st) return;
-    if (g_kvx.kv_stream && g_kvx.async_pending) {
-        if (!st->poisoned) (void)st->cu.cuStreamSynchronize(g_kvx.kv_stream);
-        g_kvx.async_pending = false;
+static inline bool rt_kvx_owns_session(const RtState *st) {
+    return st && (!g_kvx.owner || g_kvx.owner == st);
+}
+
+static inline bool rt_kvx_owns_group(const RtState *st, const RtDistGroup *pg) {
+    return pg && (unsigned)pg->pg_id < RT_MAX_DIST_GROUPS && rt_kvx_owns_session(st) &&
+           (!pg->owner || pg->owner == st);
+}
+
+static bool rt_kvx_group_work(const RtState *st, const RtDistGroup *pg, RtWork *work) {
+    if (!g_kvx.kv_stream || !rt_kvx_owns_group(st, pg)) return false;
+    int i = pg->pg_id;
+    if (!(g_kvx.pending_pg_mask & (1u << i)) && !(g_kvx.async_pending && g_kvx.async_pg == i)) {
+        if (!g_kvx.tail[i]) return false;
+        work->done = g_kvx.tail[i];
     }
-    if (g_kvx.stage_buf && !st->poisoned) {
+    work->stream = g_kvx.kv_stream;
+    return true;
+}
+
+static bool rt_kvx_peer_busy(const RtState *st) {
+    if (!g_kvx.kv_stream) return false;
+    if (!rt_kvx_owns_session(st)) {
+        for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) if (g_kvx.tail[i]) return true;
+        return g_kvx.pending_pg_mask || g_kvx.async_pending;
+    }
+    return rt_p2p_poll_cu(g_kvx.kv_stream, NULL, -1, 1, NULL, NULL) != 0;
+}
+
+static void rt_kvx_group_closing(RtState *st, const RtDistGroup *pg) {
+    if (!rt_kvx_owns_group(st, pg)) return;
+    rt_cuda_destroy_event_safe(st, &g_kvx.tail[pg->pg_id]);
+    g_kvx.pending_pg_mask &= (uint16_t)~(1u << pg->pg_id);
+    if (g_kvx.async_pending && g_kvx.async_pg == pg->pg_id) {
+        g_kvx.async_pending = false;
+        g_kvx.async_pg = -1;
+    }
+}
+
+static void rt_kvx_retire(RtState *st) {
+    g_kvx.pending_pg_mask = 0;
+    for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) rt_cuda_destroy_event_safe(st, &g_kvx.tail[i]);
+}
+
+static void rt_kvx_release_staging(RtState *st) {
+    if (!rt_can_drain(st) || !rt_kvx_owns_session(st)) return;
+    /* A failed commit can clear async_pending while the aborted DMA is still in flight. */
+    if (g_kvx.kv_stream && rt_p2p_poll_cu(g_kvx.kv_stream, NULL, 10000, 1, NULL, NULL)) {
+        st->poisoned = true;
+        return;
+    }
+    rt_kvx_retire(st);
+    g_kvx.async_pending = false;
+    if (g_kvx.stage_buf) {
         (void)st->cu.cuMemFree_v2(g_kvx.stage_buf);
         g_kvx.stage_buf = 0;
         g_kvx.stage_cap = 0;
@@ -159,20 +206,17 @@ static void rt_kvx_release_staging(RtState *st) {
 }
 
 static void rt_kvx_cleanup(RtState *st) {
-    if (!g_kvx.ready && !g_kvx.mod && !g_kvx.stage_buf && !g_kvx.kv_stream) return;
+    if (!g_kvx.ready && !g_kvx.mod && !g_kvx.stage_buf && !g_kvx.kv_stream &&
+        !g_kvx.pending_pg_mask && !g_kvx.async_pending) return;
     if (g_kvx.owner && g_kvx.owner != st) return;
     bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
-    if (st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked) {
-        if (g_kvx.kv_stream) (void)st->cu.cuStreamSynchronize(g_kvx.kv_stream);
-        rt_kvx_release_staging(st);
-        if (g_kvx.dev_ptrs) (void)st->cu.cuMemFree_v2(g_kvx.dev_ptrs);
-        if (g_kvx.dev_offs) (void)st->cu.cuMemFree_v2(g_kvx.dev_offs);
-        if (g_kvx.dev_lens) (void)st->cu.cuMemFree_v2(g_kvx.dev_lens);
-        if (g_kvx.dev_hdr)  (void)st->cu.cuMemFree_v2(g_kvx.dev_hdr);
+    rt_kvx_release_staging(st);
+    if (rt_can_drain(st)) {
+        CUdeviceptr devs[4] = { g_kvx.dev_ptrs, g_kvx.dev_offs, g_kvx.dev_lens, g_kvx.dev_hdr };
+        for (int i = 0; i < 4; ++i)
+            if (devs[i]) (void)st->cu.cuMemFree_v2(devs[i]);
         for (int i = 0; i < LLAMA3_MAX_LAYERS; ++i)
             if (g_kvx.layer_ev[i]) (void)st->cu.cuEventDestroy_v2(g_kvx.layer_ev[i]);
-        for (int i = 0; i < RT_KVX_PIPE_DEPTH; ++i)
-            if (g_kvx.slot_ev[i]) (void)st->cu.cuEventDestroy_v2(g_kvx.slot_ev[i]);
         if (g_kvx.async_done_ev) (void)st->cu.cuEventDestroy_v2(g_kvx.async_done_ev);
         if (g_kvx.kv_stream && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(g_kvx.kv_stream);
         if (g_kvx.mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(g_kvx.mod);
@@ -186,30 +230,70 @@ static bool rt_kvx_fail(char *ec, const char *c, char *eb, size_t es, const char
     return rt_op_errf(ec, eb, es, c, "%s", m);
 }
 
+static bool rt_kvx_init_fail(RtState *st, char *ec, const char *c, char *eb, size_t es, const char *m) {
+    rt_kvx_cleanup(st);
+    return rt_kvx_fail(ec, c, eb, es, m);
+}
+
+/* Bound a failed transfer's prefix before the next group queues even its stream wait.
+ * Same-group layers are FIFO, so only a change of owner can require an event. */
+static bool rt_kvx_handoff(RtState *st, unsigned bit, char *ec, char *eb, size_t es) {
+    unsigned prev = g_kvx.pending_pg_mask;
+    if (!prev || prev == bit) return true;
+    if (rt_p2p_poll_cu(g_kvx.kv_stream, NULL, -1, 1, NULL, NULL)) {
+        CUevent *ev = &g_kvx.tail[__builtin_ctz(prev)];
+        if (!st || !rt_has_events(st) || (!*ev && !rt_dg_create_events_relaxed(st, ev, 1)) ||
+            st->cu.cuEventRecord(*ev, g_kvx.kv_stream) != CUDA_SUCCESS)
+            return rt_kvx_fail(ec, "ERR_CUDA", eb, es, "KV stream handoff failed");
+    }
+    g_kvx.pending_pg_mask = 0;
+    return true;
+}
+
 static bool rt_kvx_p2p(RtDistGroup *pg, CUdeviceptr ptr, size_t nbytes, int peer, CUstream stream, bool is_recv,
                        int layer, char *errcode, char *errbuf, size_t errsz, const char *msg) {
-    bool ok = g_nccl_p2p.ncclGroupStart() == ncclSuccess &&
-              (is_recv ? g_nccl_p2p.ncclRecv((void *)(uintptr_t)ptr, nbytes, ncclUint8, peer, pg->nccl_comm, stream)
-                       : g_nccl_p2p.ncclSend((const void *)(uintptr_t)ptr, nbytes, ncclUint8, peer, pg->nccl_comm, stream)) ==
-                  ncclSuccess &&
-              g_nccl_p2p.ncclGroupEnd() == ncclSuccess;
-    if (!ok) {
-        rt_nccl_abort_comm(pg);
-        return layer >= 0 ? rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "%s (layer %d)", msg, layer)
-                          : rt_kvx_fail(errcode, "ERR_DIST_NCCL", errbuf, errsz, msg);
+    unsigned bit = 1u << pg->pg_id;
+    if (!rt_kvx_handoff(g_wire_st, bit, errcode, errbuf, errsz)) return false;
+    ncclResult_t nr = g_nccl_p2p.ncclGroupStart();
+    if (nr == ncclSuccess) {
+        g_kvx.pending_pg_mask = (uint16_t)bit;
+        ncclResult_t fe = is_recv
+            ? g_nccl_p2p.ncclRecv((void *)(uintptr_t)ptr, nbytes, ncclUint8, peer, pg->nccl_comm, stream)
+            : g_nccl_p2p.ncclSend((const void *)(uintptr_t)ptr, nbytes, ncclUint8, peer, pg->nccl_comm, stream);
+        ncclResult_t ee = g_nccl_p2p.ncclGroupEnd(); /* close an opened group even on failure */
+        nr = fe != ncclSuccess ? fe : ee;
     }
+    if (nr == ncclSuccess) return true;
+    rt_nccl_abort_comm(pg);
+    return layer >= 0 ? rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "%s (layer %d)", msg, layer)
+                      : rt_kvx_fail(errcode, "ERR_DIST_NCCL", errbuf, errsz, msg);
+}
+
+static bool rt_kvx_fence(RtState *st, const char *what, char *errcode, char *errbuf, size_t errsz) {
+    if (st->cu.cuEventRecord(g_kvx.layer_ev[0], st->cu.stream) == CUDA_SUCCESS &&
+        g_kvx.cuStreamWaitEvent(g_kvx.kv_stream, g_kvx.layer_ev[0], 0) == CUDA_SUCCESS)
+        return true;
+    return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, what);
+}
+
+static bool rt_kvx_upload_meta(RtState *st, const uint64_t *ptrs, const uint64_t *offs, const uint64_t *lens,
+                               size_t mb, char *errcode, char *errbuf, size_t errsz, const char *msg) {
+    if (st->cu.cuMemcpyHtoD_v2(g_kvx.dev_ptrs, ptrs, mb) != CUDA_SUCCESS ||
+        st->cu.cuMemcpyHtoD_v2(g_kvx.dev_offs, offs, mb) != CUDA_SUCCESS ||
+        st->cu.cuMemcpyHtoD_v2(g_kvx.dev_lens, lens, mb) != CUDA_SUCCESS)
+        return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, msg);
     return true;
 }
 
 static inline bool rt_kvx_check_owner(const RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    return (!g_kvx.owner || g_kvx.owner == st)
+    return rt_kvx_owns_session(st)
         ? true
         : rt_kvx_fail(errcode, "ERR_BUSY", errbuf, errsz,
                       "KV transfer engine is currently owned by another live session");
 }
 
 static bool rt_kvx_ensure_init(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (g_kvx.ready && (!g_kvx.owner || g_kvx.owner == st) && g_kvx.ctx == st->cu.ctx) return true;
+    if (g_kvx.ready && rt_kvx_owns_session(st) && g_kvx.ctx == st->cu.ctx) return true;
     if (!rt_kvx_check_owner(st, errcode, errbuf, errsz)) return false;
     if (g_kvx.ready) rt_kvx_cleanup(st);
     if (!st || !st->is_cuda || !st->cu.loaded)
@@ -244,37 +328,22 @@ static bool rt_kvx_ensure_init(RtState *st, char *errcode, char *errbuf, size_t 
     g_kvx.owner = st;
     if (st->cu.cuModuleGetFunction(&g_kvx.fn_copy_segs, g_kvx.mod, "alien_kvx_copy_segs") != CUDA_SUCCESS ||
         st->cu.cuModuleGetFunction(&g_kvx.fn_bf16_to_fp8, g_kvx.mod, "alien_kvx_bf16_to_fp8") != CUDA_SUCCESS ||
-        st->cu.cuModuleGetFunction(&g_kvx.fn_fp8_to_bf16, g_kvx.mod, "alien_kvx_fp8_to_bf16") != CUDA_SUCCESS) {
-        rt_kvx_cleanup(st);
-        return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "KV transfer PTX function lookup failed");
-    }
+        st->cu.cuModuleGetFunction(&g_kvx.fn_fp8_to_bf16, g_kvx.mod, "alien_kvx_fp8_to_bf16") != CUDA_SUCCESS)
+        return rt_kvx_init_fail(st, errcode, "ERR_CUDA", errbuf, errsz, "KV transfer PTX function lookup failed");
     if (g_kvx.cuStreamCreateWithPriority(&g_kvx.kv_stream, RT_CU_STREAM_NON_BLOCKING, prio_hi) != CUDA_SUCCESS ||
-        !g_kvx.kv_stream) {
-        rt_kvx_cleanup(st);
-        return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "KV transfer non-blocking stream creation failed");
-    }
+        !g_kvx.kv_stream)
+        return rt_kvx_init_fail(st, errcode, "ERR_CUDA", errbuf, errsz, "KV transfer non-blocking stream creation failed");
     for (int i = 0; i < LLAMA3_MAX_LAYERS; ++i)
-        if (st->cu.cuEventCreate(&g_kvx.layer_ev[i], 2u /* CU_EVENT_DISABLE_TIMING */) != CUDA_SUCCESS) {
-            rt_kvx_cleanup(st);
-            return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "KV transfer layer event creation failed");
-        }
-    for (int i = 0; i < RT_KVX_PIPE_DEPTH; ++i)
-        if (st->cu.cuEventCreate(&g_kvx.slot_ev[i], 2u) != CUDA_SUCCESS) {
-            rt_kvx_cleanup(st);
-            return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "KV transfer slot event creation failed");
-        }
-    if (st->cu.cuEventCreate(&g_kvx.async_done_ev, 2u) != CUDA_SUCCESS) {
-        rt_kvx_cleanup(st);
-        return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "KV transfer async event creation failed");
-    }
+        if (st->cu.cuEventCreate(&g_kvx.layer_ev[i], 2u /* CU_EVENT_DISABLE_TIMING */) != CUDA_SUCCESS)
+            return rt_kvx_init_fail(st, errcode, "ERR_CUDA", errbuf, errsz, "KV transfer layer event creation failed");
+    if (st->cu.cuEventCreate(&g_kvx.async_done_ev, 2u) != CUDA_SUCCESS)
+        return rt_kvx_init_fail(st, errcode, "ERR_CUDA", errbuf, errsz, "KV transfer async event creation failed");
     size_t meta_bytes = (size_t)RT_KVX_MAX_SEGS * sizeof(uint64_t);
     if (st->cu.cuMemAlloc_v2(&g_kvx.dev_ptrs, meta_bytes) != CUDA_SUCCESS ||
         st->cu.cuMemAlloc_v2(&g_kvx.dev_offs, meta_bytes) != CUDA_SUCCESS ||
         st->cu.cuMemAlloc_v2(&g_kvx.dev_lens, meta_bytes) != CUDA_SUCCESS ||
-        st->cu.cuMemAlloc_v2(&g_kvx.dev_hdr, 64u) != CUDA_SUCCESS) {
-        rt_kvx_cleanup(st);
-        return rt_kvx_fail(errcode, "ERR_OOM", errbuf, errsz, "KV transfer metadata allocation failed");
-    }
+        st->cu.cuMemAlloc_v2(&g_kvx.dev_hdr, 64u) != CUDA_SUCCESS)
+        return rt_kvx_init_fail(st, errcode, "ERR_OOM", errbuf, errsz, "KV transfer metadata allocation failed");
     g_kvx.ctx = st->cu.ctx;
     g_kvx.ready = true;
     return true;
@@ -313,7 +382,10 @@ static bool rt_kvx_wait_stream(RtState *st, RtDistGroup *pg, CUstream stream, co
     int64_t err_since = -1;
     for (uint64_t it = 0;; ++it) {
         CUresult r = g_nccl_p2p.cuStreamQuery(stream);
-        if (r == CUDA_SUCCESS) return true;
+        if (r == CUDA_SUCCESS) {
+            if (stream && stream == g_kvx.kv_stream && rt_kvx_owns_session(st)) rt_kvx_retire(st);
+            return true;
+        }
         if (r != RT_CUDA_ERROR_NOT_READY) {
             st->poisoned = true;
             rt_nccl_abort_comm(pg);
@@ -334,18 +406,29 @@ static bool rt_kvx_wait_stream(RtState *st, RtDistGroup *pg, CUstream stream, co
         if (ws == 0) continue;
         async_err = (ws == 1);
         rt_nccl_abort_comm(pg);
-        int64_t drain_dl = dist_now_ms() + 10000;
-        CUresult dr = RT_CUDA_ERROR_NOT_READY;
-        while ((dr = g_nccl_p2p.cuStreamQuery(stream)) == RT_CUDA_ERROR_NOT_READY && dist_now_ms() < drain_dl) {
-            struct timespec sl = { 0, 100000L };
-            nanosleep(&sl, NULL);
-        }
-        if (dr != CUDA_SUCCESS) st->poisoned = true;
+        if (rt_p2p_poll_cu(stream, NULL, 10000, 1, NULL, NULL)) st->poisoned = true;
+        else if (stream && stream == g_kvx.kv_stream && rt_kvx_owns_session(st)) rt_kvx_retire(st);
         return rt_op_errf(errcode, errbuf, errsz,
                           st->poisoned ? "ERR_SESSION_POISONED" : (async_err ? "ERR_DIST_NCCL" : "ERR_DIST_TIMEOUT"),
                           "%s %s after %" PRId64 " ms; transfer lane aborted",
                           what, async_err ? "hit NCCL async error" : "timed out (peer unreachable)", timeout);
     }
+}
+
+static bool rt_kvx_recv_hdr(RtState *st, RtDistGroup *pg, int peer, RtKvXferHdr *hdr, const char *what,
+                            const char *p2p_msg, const char *dtoh_msg, char *errcode, char *errbuf, size_t errsz) {
+    memset(hdr, 0, sizeof(*hdr));
+    if (!rt_kvx_p2p(pg, g_kvx.dev_hdr, sizeof(*hdr), peer, g_kvx.kv_stream, true, -1, errcode, errbuf, errsz, p2p_msg) ||
+        !rt_kvx_wait_stream(st, pg, g_kvx.kv_stream, what, errcode, errbuf, errsz))
+        return false;
+    return st->cu.cuMemcpyDtoH_v2(hdr, g_kvx.dev_hdr, sizeof(*hdr)) == CUDA_SUCCESS ||
+           rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, dtoh_msg);
+}
+
+static RtDistGroup *rt_kvx_commit_wait(RtState *st, const char *what, char *errcode, char *errbuf, size_t errsz) {
+    RtDistGroup *pg = rt_dist_get_group(g_kvx.async_pg, errcode, errbuf, errsz);
+    g_kvx.async_pending = false;
+    return (pg && rt_kvx_wait_stream(st, pg, g_kvx.kv_stream, what, errcode, errbuf, errsz)) ? pg : NULL;
 }
 
 /* Validates a KV transfer communicator and peer rank (never same rank, never aborted). */
@@ -357,6 +440,7 @@ static RtDistGroup *rt_kvx_group(RtState *st, int pg_id, int peer, char *errcode
                    "KV transfer peer %d invalid for pg %d (rank %d, world %d)", peer, pg_id, pg->rank, pg->world_size);
         return NULL;
     }
+    if (rt_kvx_owns_session(st) && !rt_kvx_handoff(st, 1u << pg_id, errcode, errbuf, errsz)) return NULL;
     return pg;
 }
 
@@ -408,12 +492,8 @@ static bool rt_kvx_upload_tables(RtState *st, const RtLlama3Model *m, int seq, i
         return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
                           "KV transfer dtype mismatch: local=%d wire=%d", m->kv_dtype, wire_kv);
     *out_spl = (uint32_t)spl;
-    size_t mb = (size_t)m->shape.layers * (size_t)spl * sizeof(uint64_t);
-    if (st->cu.cuMemcpyHtoD_v2(g_kvx.dev_ptrs, h_ptrs, mb) != CUDA_SUCCESS ||
-        st->cu.cuMemcpyHtoD_v2(g_kvx.dev_offs, h_offs, mb) != CUDA_SUCCESS ||
-        st->cu.cuMemcpyHtoD_v2(g_kvx.dev_lens, h_lens, mb) != CUDA_SUCCESS)
-        return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "KV transfer metadata table upload failed");
-    return true;
+    return rt_kvx_upload_meta(st, h_ptrs, h_offs, h_lens, (size_t)m->shape.layers * (size_t)spl * sizeof(uint64_t),
+                              errcode, errbuf, errsz, "KV transfer metadata table upload failed");
 }
 
 /* Launches pack or unpack for layers [l0, l0 + nlayers) using pre-uploaded tables (zero HtoD). */
@@ -546,9 +626,7 @@ static bool rt_kvx_send(RtState *st, RtLlama3Model *m, char **args, char *reply,
         return false;
 
     /* Order kv_stream after all compute queued on st->cu.stream (non-blocking GPU event). */
-    if (st->cu.cuEventRecord(g_kvx.layer_ev[0], st->cu.stream) != CUDA_SUCCESS ||
-        g_kvx.cuStreamWaitEvent(g_kvx.kv_stream, g_kvx.layer_ev[0], 0) != CUDA_SUCCESS)
-        return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "KV send stream fence failed");
+    if (!rt_kvx_fence(st, "KV send stream fence failed", errcode, errbuf, errsz)) return false;
 
     uint64_t t0 = rt_llama3_time_us();
     if (kv_as_kvx_make_hdr(m->shape.layers, n_blocks, n_tokens, first_tok, wire_kv, m->shape.kv / m->world, m->shape.dh,
@@ -605,13 +683,9 @@ static bool rt_kvx_recv(RtState *st, RtLlama3Model *m, char **args, char *reply,
 
     uint64_t t0 = rt_llama3_time_us();
     RtKvXferHdr hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    if (!rt_kvx_p2p(pg, g_kvx.dev_hdr, sizeof(hdr), peer, g_kvx.kv_stream, true, -1,
-                    errcode, errbuf, errsz, "KV recv header ncclRecv failed") ||
-        !rt_kvx_wait_stream(st, pg, g_kvx.kv_stream, "LLAMA3_KV_RECV(hdr)", errcode, errbuf, errsz))
+    if (!rt_kvx_recv_hdr(st, pg, peer, &hdr, "LLAMA3_KV_RECV(hdr)", "KV recv header ncclRecv failed",
+                         "KV recv header DtoH failed", errcode, errbuf, errsz))
         return false;
-    if (st->cu.cuMemcpyDtoH_v2(&hdr, g_kvx.dev_hdr, sizeof(hdr)) != CUDA_SUCCESS)
-        return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "KV recv header DtoH failed");
     RtKvxGeomOut g;
     uint32_t spl = 0;
     if (!rt_kvx_check_hdr(m, &hdr, false, errcode, errbuf, errsz) ||
@@ -714,10 +788,7 @@ static bool rt_kvx_recv_commit(RtState *st, RtLlama3Model *m, char **args, char 
     if (!rt_kvx_parse_ints(args, (const int64_t[]){ 0, LLAMA3_MAX_BATCH - 1, 0, 1 }, 2, iv))
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "invalid LLAMA3_KV_RECV_COMMIT arguments");
     int dst_seq = iv[0], set_step = iv[1];
-    RtDistGroup *pg = rt_dist_get_group(g_kvx.async_pg, errcode, errbuf, errsz);
-    g_kvx.async_pending = false;
-    if (!pg || !rt_kvx_wait_stream(st, pg, g_kvx.kv_stream, "LLAMA3_KV_RECV_COMMIT", errcode, errbuf, errsz))
-        return false;
+    if (!rt_kvx_commit_wait(st, "LLAMA3_KV_RECV_COMMIT", errcode, errbuf, errsz)) return false;
 
     RtKvXferHdr hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -960,12 +1031,9 @@ static bool rt_kvx_recv_pipe(RtState *st, RtLlama3Model *m, char **args, char *r
     uint64_t t0 = rt_llama3_time_us();
     CUstream ks = g_kvx.kv_stream;
     RtKvXferHdr hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    if (!rt_kvx_p2p(pg, g_kvx.dev_hdr, sizeof(hdr), peer, ks, true, -1, errcode, errbuf, errsz, "pipelined recv header failed") ||
-        !rt_kvx_wait_stream(st, pg, ks, "LLAMA3_KV_RECV_PIPE(hdr)", errcode, errbuf, errsz))
+    if (!rt_kvx_recv_hdr(st, pg, peer, &hdr, "LLAMA3_KV_RECV_PIPE(hdr)", "pipelined recv header failed",
+                         "pipelined recv header DtoH failed", errcode, errbuf, errsz))
         return false;
-    if (st->cu.cuMemcpyDtoH_v2(&hdr, g_kvx.dev_hdr, sizeof(hdr)) != CUDA_SUCCESS)
-        return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "pipelined recv header DtoH failed");
     RtKvxGeomOut g;
     uint32_t spl = 0;
     if (!rt_kvx_check_hdr(m, &hdr, true, errcode, errbuf, errsz) ||
@@ -1017,8 +1085,12 @@ static int rt_kvx_try_dispatch(RtState *st, const char *verb, char **toks, int n
     if (vid == 0) return 0;
     /* Free KV transfer staging whenever the model closes so VRAM returns to baseline. */
     if (vid == 1) {
-        if (!st->cu.is_capturing) rt_kvx_release_staging(st);
-        return 0; /* fall through to rt_llama3_try_dispatch */
+        if (rt_can_drain(st) && rt_kvx_owns_session(st) && g_kvx.pending_pg_mask) {
+            RtDistGroup *pg = &g_dist_groups[__builtin_ctz(g_kvx.pending_pg_mask)];
+            if (!rt_kvx_wait_stream(st, pg, g_kvx.kv_stream, verb, errcode, errbuf, errsz)) return -1;
+        }
+        rt_kvx_release_staging(st);
+        return st->poisoned ? -1 : 0; /* Only fall through to model release after a safe drain. */
     }
     if (st->cu.is_capturing) {
         rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "LLAMA3_KV_* verbs are not allowed during CUDA Graph capture");

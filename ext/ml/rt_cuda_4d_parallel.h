@@ -96,10 +96,10 @@ static bool rt_nccl_p2p_async(RtState *st, int pg_id, int wait_eid, int done_eid
     if (!rt_streams_wait_event_on(st, ss, lane->stream, wait_eid, errcode, errbuf, errsz)) return false;
     ss->comm_seq++;
     lane->seq++;
-    rt_streams_lane_mark(st, ss, pg_id);
 
     CUstream cstream = lane->stream;
     if (total_numel > 0) {
+        rt_streams_lane_mark(st, ss, pg_id);
         bool ok = (g_nccl_p2p.ncclGroupStart() == ncclSuccess);
         if (ok) {
             for (int i = 0; i < n_ops; ++i) {

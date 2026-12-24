@@ -92,7 +92,7 @@
         (cg/c-binop 'u64 'shl (ap (cg/c-binop 'u64 'shl (u64u rk-u32-e) (lu 1)) (vp "slot")) (lu 20))))
 
   ;; Spins on flag-ptr-e until >= need-e, checking host abort at ctl+4096 and %globaltimer timeout.
-  ;; Sets sp_ab = t, dev_abort (seq+264) = 1, and s_abort = 1 on abort/timeout.
+  ;; Release-stores FAULT=1 to hab_p (overriding host STOP=2), sets sp_ab = t, dev_abort (seq+264) = 1, and s_abort = 1 on abort/timeout.
   (def stmts-zc-spin-peer ((flag-ptr-e any) (need-e any)) -> (list any)
     (list
       (cg/c-let "sp_go" 'bool (cg/c-lit 'bool t))
@@ -105,6 +105,7 @@
               (cg/c-let "hab" 'u32 (cg/c-ld 'u32 'global-acquire-sys (vp "hab_p")))
               (cg/c-if (cg/c-cmp 'ne 'u32 (vu "hab") (lu 0))
                 (list
+                  (cg/c-st 'global-release-sys 'u32 (vp "hab_p") (lu 1))
                   (cg/c-st 'global-release-gpu 'u32 (ap (vp "seq") (lp 264)) (lu 1))
                   (cg/c-st 'shared 'u32 (vu "sab_p") (lu 1))
                   (cg/c-set "sp_ab" 'bool (cg/c-lit 'bool t))

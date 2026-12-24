@@ -575,6 +575,7 @@ static bool rt_ep8t_alltoallv(RtState *st, RtDistGroup *pg,
             RT_EP8T_ERR("ERR_UNSUPPORTED", "EP8T alltoallv requires live NCCL P2P communicator");
             return false;
         }
+        rt_nccl_track_fallback(st, pg);
         rt_nccl_mark_launch(st);
         bool started = (g_nccl_p2p.ncclGroupStart() == ncclSuccess);
         bool ok = started;
@@ -589,6 +590,7 @@ static bool rt_ep8t_alltoallv(RtState *st, RtDistGroup *pg,
                 ok = false;
         }
         if (started && g_nccl_p2p.ncclGroupEnd() != ncclSuccess) ok = false;
+        rt_track_done(st, stream);
         if (!ok) {
             rt_nccl_abort_comm(pg);
             RT_EP8T_ERR("ERR_DIST_NCCL", "EP8T variable-length alltoallv ncclSend/ncclRecv failed");

@@ -810,7 +810,10 @@ static int rt_etbe_h_alltoallv(RT_ETBE_ARGS) {
     if (!rt_streams_wait_event_on(st, ss, L->stream, wait_eid, errcode, errbuf, errsz)) return -1;
     ss->comm_seq++;
     L->seq++;
-    rt_streams_lane_mark(st, ss, pg_id);
+    bool has_work = scnt[r] > 0;
+    for (int k = 1; !has_work && k < W; ++k)
+        has_work = scnt[(r + k) % W] > 0 || rcnt[(r - k + W) % W] > 0;
+    if (has_work) rt_streams_lane_mark(st, ss, pg_id);
     CUstream cstream = L->stream;
     size_t esz = rt_dtype_size(in->dtype);
     if (scnt[r] > 0 && st->cu.cuMemcpyDtoDAsync_v2(out->dev_ptr + (CUdeviceptr)(roff[r] * esz),

@@ -105,9 +105,8 @@ static bool rt_fsdp_collective_async(RtState *st, bool is_ag, int pg_id,
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "%s: requires active NCCL process group", op);
     }
 
-    if (!rt_streams_ensure_comm(st, ss, errcode, errbuf, errsz)) return false;
-    if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz)) return false;
-    if (!rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) return false;
+    if (!rt_comm_open(st, ss, errcode, errbuf, errsz)) return false;
+    if (!rt_streams_check_event_pair(ss, wait_eid, done_eid, errcode, errbuf, errsz)) return false;
     if (!rt_streams_wait_event_on(st, ss, ss->comm_stream, wait_eid, errcode, errbuf, errsz)) return false;
 
     ncclDataType_t ndt = ncclFloat32;
@@ -115,12 +114,14 @@ static bool rt_fsdp_collective_async(RtState *st, bool is_ag, int pg_id,
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_DTYPE", "%s: unsupported NCCL dtype", op);
     }
 
+    rt_track_stream(st, pg, ss->comm_stream);
     ncclResult_t nr = is_ag
         ? g_nccl.ncclAllGather((const void *)(uintptr_t)s_in->dev_ptr, (void *)(uintptr_t)s_out->dev_ptr,
                                (size_t)s_in->numel, ndt, pg->nccl_comm, ss->comm_stream)
         : g_nccl.ncclReduceScatter((const void *)(uintptr_t)s_in->dev_ptr, (void *)(uintptr_t)s_out->dev_ptr,
                                    (size_t)s_out->numel, ndt, ncclAvg, pg->nccl_comm, ss->comm_stream);
     if (nr != ncclSuccess) {
+        rt_track_done(st, ss->comm_stream);
         rt_nccl_abort_comm(pg);
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL",
                             is_ag ? "FSDP_P2P_AG_ASYNC NCCL AllGather failed: %d"

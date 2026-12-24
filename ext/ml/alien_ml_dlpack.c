@@ -1169,8 +1169,10 @@ RT_FFI_API int32_t alien_ml_dlpack_set_stream(RtFfiState *handle, uint64_t cu_st
                                  (w7i)(uintptr_t)st->dlpack_saved_stream,
                                  st->dlpack_stream_active ? 1 : 0, W7S(plan, sizeof(plan))))
         return ffi_leave(RT_FFI_OK);
+    CUstream old = st->cu.stream;
     if (!dlp_switch_stream(st, (CUstream)(uintptr_t)plan[0]))
         return ffi_leave(ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cublasSetStream failed"));
+    rt_track_detach(st, old);
     st->dlpack_saved_stream = (CUstream)(uintptr_t)plan[1];
     st->dlpack_stream_active = plan[2] != 0u;
     return ffi_leave(RT_FFI_OK);

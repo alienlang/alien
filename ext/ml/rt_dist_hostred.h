@@ -240,28 +240,44 @@ static bool rt_hr_eligible(RtState *st, const RtDistGroup *pg, const RtSlot *in,
     return hr_as_eligible((const uint8_t *)&q, (int64_t)sizeof(q)) != 0;
 }
 
-/* Releases a channel's mapping, registration, stream and events (its streams are idle). */
-static void rt_hr_free(RtState *st, RtHrChan *c) {
-    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
-    bool cuda_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
-    if (cuda_ok && c->dn && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(c->dn);
-    rt_dist_shm_unmap(c->map, c->bytes, c->reg, c->linked, c->shm_name, cuda_ok, cap_blocked);
-    if (cuda_ok && c->ev_in && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(c->ev_in);
-    if (cuda_ok && c->ev_out && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(c->ev_out);
-    if (cuda_ok && c->dn && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(c->dn);
-    if (cuda_ok && c->scratch && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(c->scratch);
-    rt_dist_free_host_buf(&c->stage, cuda_ok, cap_blocked);
+/* Drain only populated channel handles. Missing queries, timeouts and driver errors poison the owner. */
+static bool rt_dist_drain_cu(RtState *st, const CUstream *ss, int n, CUevent ev) {
+    if (!rt_can_drain(st) || (ev && !rt_dist_fence(st, NULL, ev))) return false;
+    for (int i = 0; i < n; ++i)
+        if (ss[i] && !rt_dist_fence(st, ss[i], NULL)) return false;
+    return true;
+}
+
+/* Unregisters and unmaps host SHM only when idle and unregistration succeeds (keeps CUDA-registered
+ * mappings alive on failure/poison/capture so in-flight GPU DMA cannot fault); still unlinks the name. */
+static void rt_hr_shm_release(void *map, size_t bytes, bool reg, bool linked, const char *name, bool cuda_ok) {
+    bool unreg_ok = !reg || (map && cuda_ok && g_osg.cuMemHostUnregister && g_osg.cuMemHostUnregister(map) == CUDA_SUCCESS);
+    if (map && unreg_ok) munmap(map, bytes);
+    if (linked && name) shm_unlink(name);
+}
+
+/* Releases a channel's mapping, registration, stream and events after bounded drain. */
+static bool rt_hr_free(RtState *st, RtHrChan *c) {
+    bool cuda_ok = rt_dist_drain_cu(st, &c->dn, 1, NULL);
+    rt_hr_shm_release(c->map, c->bytes, c->reg, c->linked, c->shm_name, cuda_ok);
+    if (cuda_ok) {
+        if (c->ev_in && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(c->ev_in);
+        if (c->ev_out && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(c->ev_out);
+        if (c->dn && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(c->dn);
+        if (c->scratch && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(c->scratch);
+    }
+    rt_dist_free_host_buf(&c->stage, cuda_ok, !cuda_ok);
     memset(c, 0, sizeof(*c));
+    return cuda_ok;
 }
 
 /* Group teardown hook (rt_dist_close_group). */
-static void rt_hr_group_closing(int pg_id) {
-    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) return;
-    RtHrChan *c = &g_hr[pg_id];
+static bool rt_hr_group_closing(int pg_id) {
+    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) return true;
     /* Free with the session that set the channel up, never a process-wide cached session: with several
      * in-process sessions the first one may already be gone (use-after-free of its RtState). */
-    RtState *owner = c->st;
-    if (owner && (c->state != RT_HR_NONE || c->map)) rt_hr_free(owner, c);
+    RtHrChan *c = &g_hr[pg_id];
+    return !c->st || rt_hr_free(c->st, c);
 }
 
 /* NUMA node of this rank's GPU (sysfs numa_node of its PCI function), or -1. */
@@ -422,7 +438,8 @@ static int rt_hr_setup_phase(RtState *st, RtDistGroup *pg, RtHrChan *c, RtHrRec 
 /* Collective channel setup (first eligible collective, after the agreed schedule exchange). Returns false only when
  * an exchange failed (the communicator is aborted); a local failure marks the channel FAILED on every rank. */
 static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode, char *errbuf, size_t errsz) {
-    if (c->map || c->state != RT_HR_NONE) rt_hr_free(c->st ? c->st : st, c);
+    if ((c->map || c->state != RT_HR_NONE) && !rt_hr_free(c->st ? c->st : st, c))
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "host-reduce drain failed");
     c->st = st;
     int64_t szs[2] = {0, 0};
     (void)w8c_hr_setup_init((uint8_t *)c, (int64_t)sizeof(*c),
@@ -933,6 +950,9 @@ static int rt_hr_allreduce(RtState *st, RtDistGroup *pg, DistPreflight *npf, RtS
                                   bytes, chunk, g0, n, deadline, errcode, errbuf, errsz);
     rt_hr_pool_active(0);
     if (!pipe_ok) {
+        /* A failed pipe may still be writing SHM on the upload stream after STREAM_SET. */
+        rt_nccl_track_fallback(st, pg);
+        rt_track_done(st, st->cu.stream);
         rt_dist_abort_group(pg);
         return -1;
     }

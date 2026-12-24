@@ -1,6 +1,6 @@
 ;;; ext/ml/kernels/rt_dist_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_dist.h.
 ;;;
-;;; Implements NCCL dtype/op/qmode/fault parsing & state, constant-time auth checks, RFC 3986 host
+;;; Implements NCCL dtype/op/fault parsing & state, constant-time auth checks, RFC 3986 host
 ;;; normalization, bootstrap/ring DistHello encoding & verification, DistPreflight schedule matching
 ;;; (ring, NCCL all-gather, QComms), chunk bounds, AllGather/AllToAllv/QComms split planning & peer
 ;;; packet validation, and integer collective reductions.
@@ -38,7 +38,7 @@
       (w i64) (r i64) (es i64) (in_numel i64)
       (qmode i64) (row_dim i64) (out_recv_tot i64) (out_wire_bytes i64))))
 
-;; Core math, dtype/op/qmode/fault parsing, constant-time auth, and host normalization.
+;; Core math, dtype and reduction parsing, group membership, and initialization checks.
 (def xa-dist-core-src ()
   '(
     ;; Total unsigned 64-bit integer division (returns 0 when b == 0).
@@ -87,20 +87,6 @@
         (if (and (= n 4) (= (load-u32 s 0) 1851876717)) (return 1))
         (return -1)))
 
-    ;; Parses QComms mode ("f32"->0, "bf16"->1, "f16"->2, "int8"->3) or -1.
-    (def dist_as_parse_qmode ((s (slice u8))) -> i64
-      (let ((n i64 (len s)))
-        (if (= n 3)
-          (let ((c0 i64 (at s 0)) (c1 i64 (at s 1)) (c2 i64 (at s 2)))
-            (if (and (= c0 102) (= c1 51) (= c2 50)) (return 0))
-            (if (and (= c0 102) (= c1 49) (= c2 54)) (return 2))
-            (return -1)))
-        (if (= n 4)
-          (let ((w i64 (load-u32 s 0)))
-            (if (= w 909207138) (return 1))
-            (if (= w 947154537) (return 3))))
-        (return -1)))
-
     ;; Group containment check for single-group / declared-group validation.
     (def dist_as_group_within ((g i64) (v i64)) -> i64
       (if (or (< g 0) (>= g 16) (< v 0) (>= v 16)) (return 0))
@@ -113,17 +99,7 @@
       (if (or (< w 1) (> w 256) (< rank 0) (>= rank w)) (return -3))
       (if (or (<= auth_len 0) (>= auth_len 128)) (return -4))
       (if (and (> w 1) (or (< port 1) (> port 65535))) (return -5))
-      (return 0))
-
-    ;; Constant-time byte comparison of two equal-length slices; returns 1 iff identical, else 0.
-    (def dist_as_ct_eq ((a (slice u8)) (b (slice u8))) -> i64
-      (let ((n i64 (len a)))
-        (if (!= n (len b)) (return 0))
-        (let ((diff i64 0) (i i64 0))
-          (while (< i n)
-            (set! diff (bit-or diff (bit-xor (at a i) (at b i))))
-            (set! i (+ i 1)))
-          (return (if (= diff 0) 1 0)))))))
+      (return 0))))
 
 ;; RFC 3986 host normalization and ring/chunk geometry helpers.
 (def xa-dist-ring-src ()

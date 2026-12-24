@@ -1237,9 +1237,8 @@ static bool ht_qcomms(RtState *st, const HtCmd *cmd, char **a, HtError e) {
                             (uint8_t *)counts.recv, 128, (uint8_t *)ro, 136))
         return ht_fail(e, "ERR_INVALID_ARG", "QComms counts must span encoded tensors exactly");
     RtCudaStreamsState *ss = rt_streams_ensure(st, e.code, e.msg, e.size);
-    if (!ss || !rt_streams_ensure_comm(st, ss, e.code, e.msg, e.size) ||
-        !rt_streams_check_event_opt(ss, wait, "wait", e.code, e.msg, e.size) ||
-        !rt_streams_check_event_opt(ss, done, "done", e.code, e.msg, e.size))
+    if (!ss || !rt_comm_open(st, ss, e.code, e.msg, e.size) ||
+        !rt_streams_check_event_pair(ss, wait, done, e.code, e.msg, e.size))
         return false;
     if (wait && !ss->event_recorded[wait]) return ht_fail(e, "ERR_INVALID_ARG", "QComms wait event was not recorded");
     if (st->cu.stream == ss->comm_stream)
@@ -1247,10 +1246,16 @@ static bool ht_qcomms(RtState *st, const HtCmd *cmd, char **a, HtError e) {
     if (w > 1 && !rt_streams_wait_comm(st, false))
         return ht_fail(e, "ERR_DIST_TIMEOUT", "QComms previous transfer has not finished");
     if (!ht_qschedule(st, pg, pgid, (int64_t)cmd->u1, dim, dt, &counts, e)) return false;
-    if (ht_qproducer(st, ss, wait, e) && ht_qexchange(st, pg, ss->comm_stream, in->dev_ptr, out->dev_ptr, so, ro) &&
-        (done ? rt_streams_record_event_on(st, ss, ss->comm_stream, done, e.code, e.msg, e.size)
-              : rt_streams_wait_comm(st, false)))
-        return true;
+    if (ht_qproducer(st, ss, wait, e)) {
+        rt_track_stream(st, pg, ss->comm_stream);
+        bool ok = ht_qexchange(st, pg, ss->comm_stream, in->dev_ptr, out->dev_ptr, so, ro);
+        rt_track_done(st, ss->comm_stream);
+        if (ok && (done ? rt_streams_record_event_on(st, ss, ss->comm_stream, done, e.code, e.msg, e.size)
+                        : rt_streams_wait_comm(st, false))) {
+            if (!done) rt_p2p_ar_on_stream_sync(ss->comm_stream);
+            return true;
+        }
+    }
     if (w > 1) rt_nccl_abort_comm(pg);
     if (!rt_streams_wait_comm(st, w > 1)) st->poisoned = true;
     return ht_fail(e, "ERR_DIST_NCCL", "QComms grouped exchange or completion failed");

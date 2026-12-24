@@ -100,9 +100,7 @@ static void rt_mig_cleanup(RtState *st) {
 
 #ifdef ALIEN_ML_HAVE_W4C_LEAVES
 static bool rt_mig_fail(char *errcode, char *errbuf, size_t errsz, const char *code, const char *msg) {
-    if (errcode) strcpy(errcode, code);
-    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", msg);
-    return false;
+    return rt_kvx_fail(errcode, code, errbuf, errsz, msg);
 }
 
 static int64_t rt_mig_st_op(RtMigState *mg, int64_t op, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4,
@@ -149,16 +147,9 @@ static bool rt_mig_parse_cmd(const RtState *st, const RtLlama3Model *m, int64_t 
         pos += l;
     }
     const RtMigState *mg = st ? (const RtMigState *)st->mig_state : NULL;
-    int64_t ctx[10] = {RT_MAX_DIST_GROUPS,
-                       RT_DIST_MAX_WORLD,
-                       rt_mig_max_seqs(st, m),
-                       m->capacity,
-                       m->shape.vocab,
-                       (mg && mg->max_batch > 0) ? mg->max_batch : m->batch,
-                       m->spec ? 1 : 0,
-                       g_kvx.async_pending ? 1 : 0,
-                       0,
-                       0};
+    int64_t ctx[10] = {RT_MAX_DIST_GROUPS, RT_DIST_MAX_WORLD, rt_mig_max_seqs(st, m), m->capacity, m->shape.vocab,
+                       (mg && mg->max_batch > 0) ? mg->max_batch : m->batch, m->spec ? 1 : 0,
+                       g_kvx.async_pending ? 1 : 0, 0, 0};
     int64_t rc = w10b_mig_parse_args(vid, (const uint8_t *)pbuf, (int64_t)pos, (const uint8_t *)spans,
                                      (int64_t)sizeof(spans), (const uint8_t *)ctx, (int64_t)sizeof(ctx),
                                      (uint8_t *)out, 64);
@@ -180,52 +171,21 @@ static bool rt_mig_parse_cmd(const RtState *st, const RtLlama3Model *m, int64_t 
 
 static bool rt_mig_nccl_xfer(RtDistGroup *pg, bool is_recv, CUdeviceptr ptr, size_t nbytes, int peer, const char *what,
                              char *errcode, char *errbuf, size_t errsz) {
-    ncclResult_t nr = g_nccl_p2p.ncclGroupStart();
-    if (nr == ncclSuccess) {
-        ncclResult_t fe = is_recv ? g_nccl_p2p.ncclRecv((void *)(uintptr_t)ptr, nbytes, ncclUint8, peer, pg->nccl_comm,
-                                                        g_kvx.kv_stream)
-                                  : g_nccl_p2p.ncclSend((const void *)(uintptr_t)ptr, nbytes, ncclUint8, peer,
-                                                        pg->nccl_comm, g_kvx.kv_stream);
-        ncclResult_t ee = g_nccl_p2p.ncclGroupEnd(); /* close an opened group even on failure */
-        nr = fe != ncclSuccess ? fe : ee;
-    }
-    if (nr == ncclSuccess) return true;
-    rt_nccl_abort_comm(pg);
-    return rt_mig_fail(errcode, errbuf, errsz, "ERR_DIST_NCCL", what);
-}
-
-static bool rt_mig_fence(RtState *st, const char *what, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.cuEventRecord(g_kvx.layer_ev[0], st->cu.stream) == CUDA_SUCCESS &&
-        g_kvx.cuStreamWaitEvent(g_kvx.kv_stream, g_kvx.layer_ev[0], 0) == CUDA_SUCCESS)
-        return true;
-    return rt_mig_fail(errcode, errbuf, errsz, "ERR_CUDA", what);
+    return rt_kvx_p2p(pg, ptr, nbytes, peer, g_kvx.kv_stream, is_recv, -1, errcode, errbuf, errsz, what);
 }
 
 static bool rt_mig_geom(const RtState *st, const RtLlama3Model *m, int seq, int n_blocks, int wire_kv,
                         W4cMigGeomOut *go, char *errcode, char *errbuf, size_t errsz) {
     memset(go, 0, sizeof(*go));
-    W4cMigGeomReq gr = {seq,
-                        rt_mig_max_seqs(st, m),
-                        n_blocks,
-                        m->blocks,
-                        wire_kv,
-                        m->kv_dtype,
-                        m->world,
-                        m->shape.kv,
-                        m->shape.heads,
-                        m->shape.dim,
-                        m->shape.dh,
-                        m->shape.layers,
-                        (uint64_t)m->layer[0].keys.nbytes,
-                        (uint64_t)m->layer[0].values.nbytes,
-                        (uint64_t)m->layer[0].kscale.nbytes,
-                        (uint64_t)m->layer[0].vscale.nbytes};
+    W4cMigGeomReq gr = {seq, rt_mig_max_seqs(st, m), n_blocks, m->blocks, wire_kv, m->kv_dtype, m->world,
+                        m->shape.kv, m->shape.heads, m->shape.dim, m->shape.dh, m->shape.layers,
+                        (uint64_t)m->layer[0].keys.nbytes, (uint64_t)m->layer[0].values.nbytes,
+                        (uint64_t)m->layer[0].kscale.nbytes, (uint64_t)m->layer[0].vscale.nbytes};
     int64_t rc = w4c_mg_geom((const uint8_t *)&gr, (int64_t)sizeof(gr), (uint8_t *)go, (int64_t)sizeof(*go));
     if (rc == 0) return true;
-    strcpy(errcode, rc == -3 ? "ERR_INTERNAL" : "ERR_INVALID_ARG");
-    snprintf(errbuf, errsz, "migration geometry rejected (rc=%d, seq=%d, n_blocks=%d, wire=%d)", (int)rc, seq, n_blocks,
-             wire_kv);
-    return false;
+    return rt_op_errf(errcode, errbuf, errsz, rc == -3 ? "ERR_INTERNAL" : "ERR_INVALID_ARG",
+                      "migration geometry rejected (rc=%d, seq=%d, n_blocks=%d, wire=%d)", (int)rc, seq, n_blocks,
+                      wire_kv);
 }
 
 static int64_t rt_mig_plan(const W4cReq *req, W4cPlan *pl, char *errcode, char *errbuf, size_t errsz, const char *msg) {
@@ -252,14 +212,11 @@ static bool rt_mig_upload_tables(RtState *st, const RtLlama3Model *m, int seq, i
                          (int64_t)go.wire_kv_bytes, (int64_t)go.wire_sc_bytes, (int64_t)go.spl}};
     int64_t nsegs = w4c_mg_build_tables((const uint8_t *)&treq, (int64_t)sizeof(treq), (const uint8_t *)lptrs,
                                         (int64_t)((size_t)m->shape.layers * 32u), (uint8_t *)tbl, (int64_t)sizeof(tbl));
-    if (nsegs <= 0) {
+    if (nsegs <= 0)
         return rt_mig_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "migration segment table build failed");
-    }
-    size_t mb = (size_t)nsegs * sizeof(uint64_t);
-    if (st->cu.cuMemcpyHtoD_v2(g_kvx.dev_ptrs, tbl, mb) != CUDA_SUCCESS ||
-        st->cu.cuMemcpyHtoD_v2(g_kvx.dev_offs, tbl + nsegs, mb) != CUDA_SUCCESS ||
-        st->cu.cuMemcpyHtoD_v2(g_kvx.dev_lens, tbl + nsegs * 2, mb) != CUDA_SUCCESS)
-        return rt_mig_fail(errcode, errbuf, errsz, "ERR_CUDA", "migration metadata table upload failed");
+    if (!rt_kvx_upload_meta(st, tbl, tbl + nsegs, tbl + nsegs * 2, (size_t)nsegs * sizeof(uint64_t), errcode, errbuf,
+                            errsz, "migration metadata table upload failed"))
+        return false;
     *out_spl = (uint32_t)go.spl;
     *out_payload = go.payload_wire_bytes;
     return true;
@@ -280,11 +237,8 @@ static bool rt_mig_reclaim_pages(RtState *st, const RtLlama3Model *m, int seq, i
                               (size_t)go.kv_words, stream) ||
             (m->kv_dtype != L3T_KV_BF16 && go.sc_words > 0 &&
              !rt_mig_zero_pair(st, ly->kscale.dev_ptr + go.seq_sc_off, ly->vscale.dev_ptr + go.seq_sc_off,
-                               (size_t)go.sc_words, stream))) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "migration page scrub failed at layer %d", i);
-            return false;
-        }
+                               (size_t)go.sc_words, stream)))
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "migration page scrub failed at layer %d", i);
     }
     if (st->cu.cuStreamSynchronize(stream) != CUDA_SUCCESS)
         return rt_mig_fail(errcode, errbuf, errsz, "ERR_CUDA", "migration page scrub sync failed");
@@ -334,7 +288,7 @@ static bool rt_mig_send(RtState *st, RtLlama3Model *m, char **args, char *reply,
     if (!pg || !rt_kvx_ensure_init(st, errcode, errbuf, errsz) ||
         !rt_mig_upload_tables(st, m, (int)c[2], n_blocks, wire_kv, &spl, &payload_bytes, errcode, errbuf, errsz) ||
         !rt_kvx_ensure_stage(st, (size_t)payload_bytes, errcode, errbuf, errsz) ||
-        !rt_mig_fence(st, "migration send stream fence failed", errcode, errbuf, errsz))
+        !rt_kvx_fence(st, "migration send stream fence failed", errcode, errbuf, errsz))
         return false;
     uint64_t t0 = rt_llama3_time_us();
     int64_t hi[8] = {m->shape.layers, n_blocks, c[3], c[4], wire_kv, m->shape.kv, m->world, m->shape.dh};
@@ -441,10 +395,8 @@ static bool rt_mig_recv_commit(RtState *st, RtLlama3Model *m, char **args, char 
     if (!rt_kvx_check_owner(st, errcode, errbuf, errsz)) return false;
     int64_t c[8];
     if (!rt_mig_parse_cmd(st, m, 5, args, 2, c, errcode, errbuf, errsz)) return false;
-    RtDistGroup *pg = rt_dist_get_group(g_kvx.async_pg, errcode, errbuf, errsz);
-    g_kvx.async_pending = false;
-    if (!pg || !rt_kvx_wait_stream(st, pg, g_kvx.kv_stream, "LLAMA3_MIG_RECV_COMMIT", errcode, errbuf, errsz))
-        return false;
+    RtDistGroup *pg = rt_kvx_commit_wait(st, "LLAMA3_MIG_RECV_COMMIT", errcode, errbuf, errsz);
+    if (!pg) return false;
     RtKvXferHdr hdr;
     uint64_t total_bytes = 0, unpack_us = 0;
     if (!rt_mig_unpack_finish(st, m, pg, (int)c[0], (int)c[1], true, 0, 0, &hdr, &total_bytes, &unpack_us, errcode,
@@ -550,7 +502,7 @@ static bool rt_mig_reclaim(RtState *st, RtLlama3Model *m, char **args, char *rep
     W4cPlan rpl;
     if (rt_mig_plan(&rreq, &rpl, errcode, errbuf, errsz, "invalid LLAMA3_MIG_RECLAIM n_tokens") < 0 ||
         !rt_kvx_ensure_init(st, errcode, errbuf, errsz) ||
-        !rt_mig_fence(st, "migration reclaim stream fence failed", errcode, errbuf, errsz))
+        !rt_kvx_fence(st, "migration reclaim stream fence failed", errcode, errbuf, errsz))
         return false;
     int n_blocks = (int)rpl.v[0];
     uint64_t t0 = rt_llama3_time_us();
@@ -561,6 +513,11 @@ static bool rt_mig_reclaim(RtState *st, RtLlama3Model *m, char **args, char *rep
     return true;
 }
 #endif
+
+static int rt_mig_err(char *errcode, char *errbuf, size_t errsz, const char *code, const char *msg) {
+    (void)rt_kvx_fail(errcode, code, errbuf, errsz, msg);
+    return -1;
+}
 
 static int rt_mig_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *reply, size_t rsz,
                                char *errcode, char *errbuf, size_t errsz) {
@@ -575,15 +532,12 @@ static int rt_mig_try_dispatch(RtState *st, const char *verb, char **toks, int n
     (void)toks;
     (void)reply;
     (void)rsz;
-    strcpy(errcode, "ERR_NO_CUDA");
-    snprintf(errbuf, errsz, "cluster_migrate requires -DALIEN_ML_HAVE_W4C_LEAVES + rt_w4c_mig_recsysv2_leaves.o");
-    return -1;
+    return rt_mig_err(errcode, errbuf, errsz, "ERR_NO_CUDA",
+                      "cluster_migrate requires -DALIEN_ML_HAVE_W4C_LEAVES + rt_w4c_mig_recsysv2_leaves.o");
 #else
     if (vid == -1)
-        return rt_mig_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG",
-                           "LLAMA3_MIG_* verbs are not allowed during CUDA Graph capture")
-                   ? 1
-                   : -1;
+        return rt_mig_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                          "LLAMA3_MIG_* verbs are not allowed during CUDA Graph capture");
     RtLlama3Model *m = st->llama3_model;
     if (vid == 2) {
         RtMigState *mg = rt_mig_sync_model(st, m);
@@ -595,15 +549,10 @@ static int rt_mig_try_dispatch(RtState *st, const char *verb, char **toks, int n
             (m && mg) ? mg->max_batch : (m ? m->batch : 0));
         return 1;
     }
-    if (!m) {
-        return rt_mig_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG",
-                           "LLAMA3_MIG_* requires an active Llama-3 model")
-                   ? 1
-                   : -1;
-    }
-    if (!rt_mig_sync_model(st, m)) {
-        return rt_mig_fail(errcode, errbuf, errsz, "ERR_OOM", "LLAMA3_MIG state allocation failed") ? 1 : -1;
-    }
+    if (!m)
+        return rt_mig_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "LLAMA3_MIG_* requires an active Llama-3 model");
+    if (!rt_mig_sync_model(st, m))
+        return rt_mig_err(errcode, errbuf, errsz, "ERR_OOM", "LLAMA3_MIG state allocation failed");
     char **args = toks + 3;
     if (vid == 3) return rt_mig_send(st, m, args, reply, rsz, errcode, errbuf, errsz) ? 1 : -1;
     if (vid == 4) return rt_mig_recv(st, m, args, reply, rsz, errcode, errbuf, errsz) ? 1 : -1;
@@ -611,23 +560,17 @@ static int rt_mig_try_dispatch(RtState *st, const char *verb, char **toks, int n
     if (vid == 6) return rt_mig_set_batch(st, m, args, reply, rsz, errcode, errbuf, errsz) ? 1 : -1;
     if (vid == 7) return rt_mig_set_step(st, m, args, reply, rsz, errcode, errbuf, errsz) ? 1 : -1;
     if (vid == 8) return rt_mig_reclaim(st, m, args, reply, rsz, errcode, errbuf, errsz) ? 1 : -1;
-    return rt_mig_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid LLAMA3_MIG_* verb or argument count") ? 1
-                                                                                                                 : -1;
+    return rt_mig_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid LLAMA3_MIG_* verb or argument count");
 #endif
 }
 
 #ifndef ALIEN_ML_HAVE_W4C_LEAVES
 static inline bool rt_mig_recv_commit(RtState *st, RtLlama3Model *m, char **args, char *reply, size_t rsz,
                                       char *errcode, char *errbuf, size_t errsz) {
-    (void)st;
-    (void)m;
-    (void)args;
-    (void)rsz;
+    (void)st; (void)m; (void)args; (void)rsz;
     if (reply) reply[0] = '\0';
-    if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-    if (errbuf && errsz > 0)
-        snprintf(errbuf, errsz, "cluster_migrate requires -DALIEN_ML_HAVE_W4C_LEAVES + rt_w4c_mig_recsysv2_leaves.o");
-    return false;
+    return rt_kvx_fail(errcode, "ERR_NO_CUDA", errbuf, errsz,
+                       "cluster_migrate requires -DALIEN_ML_HAVE_W4C_LEAVES + rt_w4c_mig_recsysv2_leaves.o");
 }
 #endif
 

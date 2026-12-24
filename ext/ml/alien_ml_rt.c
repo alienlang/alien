@@ -1337,10 +1337,6 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
  * Wire Protocol Helpers
  * ------------------------------------------------------------------------- */
 
-/* Session whose CUDA stream poisoning the response helpers enforce. Thread-local so
- * concurrent multi-context in-process callers never race on wire state. */
-static _Thread_local RtState *g_wire_st = NULL;
-
 static bool rt_wire_poisoned(void) {
     return g_wire_st && g_wire_st->poisoned;
 }
@@ -3567,6 +3563,7 @@ RT_NOINLINE static int rt_try_cuda_ext_dispatch(RtState *st, const char *verb, c
     if (dr == 0) dr = rt_cuda_4d_parallel_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_async_ckpt_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_etbe_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr < 0) rt_track_shared_error(st);
     if (dr == 0) { /* CR11-W3 */
         dr = rt_og_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
         if (dr < 0 && st->cu.is_capturing) rt_cgraph_mark_failed(st);
@@ -4275,7 +4272,6 @@ RT_NOINLINE static bool rt_handle_plan_dist_tbe_verbs(RtState *st, int fd, uint6
                 return true;
             }
             if (st->llama3_model && st->llama3_model->pg_id == (int)dr.pg_id) return R_ERR("ERR_INVALID_ARG", "close the Llama-3 model before destroying its group");
-            if (!dist_reject_capture(st, E_BUF)) rt_cuda_streams_sync_comm(st);
             if (!rt_dist_destroy(st, (int)dr.pg_id, E_BUF)) return R_ERR(errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             send_ok(fd, req_id, NULL);
             return true;
@@ -4373,9 +4369,6 @@ static bool handle_line(RtState *st, int fd, char *line) {
 #define E_BUF errcode, errbuf, sizeof(errbuf)
 #define R_ERR(c, m) rt_ret_err(fd, req_id, (c), (m))
 #define V_IS(s) (strcmp(verb, (s)) == 0)
-    /* CR11-W5: blocks that re-entered cu_pool without a free (a released CUDA Graph's pinned pool)
-     * are brought back under the idle-byte cap before the next verb. */
-    if (st->cu_pool_cap_bytes && st->cu_pool_bytes > st->cu_pool_cap_bytes) rt_cu_pool_enforce_cap(st);
     W7Header3 hdr;
     if (w7rt_parse_header3((uint8_t *)line, (int64_t)strlen(line), (uint8_t *)&hdr, (int64_t)sizeof(hdr)) != 1 || !(hdr.flags & 1)) {
         send_err(fd, 0, 0, "ERR_PARSE", "expected V1 <req_id> <VERB>");
@@ -4391,6 +4384,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
     char *t0 = line + hdr.t0_off, *t1 = line + hdr.t1_off, *t2 = line + hdr.t2_off, *rest = line + hdr.rest_off;
     uint64_t req_id = hdr.req_id;
     const char *verb = t2;
+    /* CR11-W5: reclaim returned graph blocks on the next ordinary verb. Pool eviction joins
+     * unrelated streams and must not run before a scoped teardown's deadline starts. */
+    if (st->cu_pool_cap_bytes && st->cu_pool_bytes > st->cu_pool_cap_bytes &&
+        !V_IS("DIST_DESTROY") && !V_IS("DIST_P2P_AR_FREE")) rt_cu_pool_enforce_cap(st);
 
     /* An in-process session has no SHM ring (its capture fields point at the caller's response buffer),
      * so every SHM_* verb is refused here whatever spelling of the request id reached the dispatcher. */
@@ -4504,7 +4501,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         if (st->is_cuda) {
             char p_ec[64] = {0}, p_eb[256] = {0};
-            rt_p2p_ar_on_stream_sync(st->cu.stream);
+            rt_streams_on_sync(st, st->cu.stream);
             if (!rt_p2p_ar_check_poison(st, p_ec, p_eb, sizeof(p_eb))) return R_ERR(p_ec, p_eb);
             if (!rt_dma_sync_all(st)) {
                 return R_ERR(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT",
