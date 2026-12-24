@@ -1,0 +1,422 @@
+;;; CPU-only exact PTX, plan, wire-protocol, FFI and optimizer checks for batch 21.
+;;; No device: RPCs go to an in-process fake daemon, FP8 calls to a stub library.
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.cuda_bwd_fused :as bw)
+(import ml.cuda_checkpoint :as ck)
+(import ml.cuda_cublaslt :as lt)
+(import ml.cuda_dlrm_small_mlp :as sb)
+(import ml.cuda_fused_flash_decode :as fd)
+(import ml.cuda_fused_flash_decode_tc :as tc)
+(import ml.cuda_graph :as cg)
+
+;; Identify the failed invariant even in a multi-mode package run.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M67: " label))))
+;; FNV-1a style hash over bytes, kept in fixnum range by masking.
+(def- hgo ((x str) (i i64) (n i64) (a i64)) -> i64
+  (if (fx>= i n) a (hgo x (fx+ i 1) n (fxand (fx* (fxxor a (byte x i)) 1099511628211) 4503599627370495))))
+;; Length and hash of a string.
+(def- hs ((x str)) -> (list i64) (list (len x) (hgo x 0 (len x) 1469598103934665)))
+;; Hash every string, in order.
+(def- hss ((xs (list str)) (a (list any))) -> (list any) (if (null xs) (reverse a) (hss (cdr xs) (cons (hs (car xs)) a))))
+;; True when needle occurs in x.
+(def- has-in ((x str) (needle str)) -> bool (fx>= (string-find x needle 0) 0))
+;; True when every needle occurs in x, so a dropped guard can't hide behind length.
+(def- has-all ((x str) (ns (list str))) -> bool (or (null ns) (and (has-in x (car ns)) (has-all x (cdr ns)))))
+;; Capture a result or its exact error.
+(def- tr ((label str) (f (fn () any !try))) -> any !try (list label (xa-try f)))
+
+;; Every distinct PTX module in the corpus, by module.
+(def- ptxs () -> (list str)
+  (list (sb/sb-gemm32-ptx) (sb/sb-gemm16-ptx) (sb/sb-sig-ptx) (sb/sb-tbe-u8-ptx)
+        (fd/ffd-split-ptx "sm_80" 'bf16) (fd/ffd-split-ptx "sm_90" 'f32) (fd/ffd-split-ptx "sm_80" 'f16)
+        (fd/ffd-gqa4-ptx "sm_80") (fd/ffd-gqa4-ptx "sm_90")
+        (fd/ffd-reduce-ptx "sm_80" 'f32) (fd/ffd-reduce-ptx "sm_90" 'bf16) (fd/ffd-reduce-ptx "sm_80" 'f16)
+        (tc/ffd-tc-ptx "sm_80" 'bf16 nil) (tc/ffd-tc-ptx "sm_90" 'f16 t)
+        (tc/ffd-tc-fast-ptx "sm_80" 'bf16 t) (tc/ffd-tc-fast-ptx "sm_90" 'f16 nil)
+        (tc/ffd-tc2w-ptx "sm_80" 'f16 nil) (tc/ffd-tc2w-ptx "sm_90" 'bf16 t)
+        (tc/ffd-tc2w-fast-ptx "sm_80" 'bf16 nil) (tc/ffd-tc2w-fast-ptx "sm_90" 'f16 t)
+        (tc/ffd-tc-reduce-ptx "sm_80" 'bf16) (tc/ffd-tc-reduce-ptx "sm_90" 'f16)))
+
+;; Load-bearing instructions and guards, pinned verbatim per PTX family.
+(def- ptx-substrings-ok ((xs (list str))) -> bool
+  (and (has-all (nth 0 xs) (list ".version 7.0\n.target sm_80\n.address_size 64\n\n.visible .entry dlrm_sb_gemm_b32_bn4_sk_f32(" "ld.global.v4.f32 {%f8, %f9, %f10, %f11}, [%rd14];" "fma.rn.f32 %f0, %f8, %f12, %f0;" "max.NaN.f32 %f0, %f0, 0f00000000;" "B4_LOOP:" "cvta.to.global.u64 %rd6, %rd6;"))
+       (has-all (nth 1 xs) (list ".visible .entry dlrm_sb_gemm_b32_sk_f32(" ".shared .align 16 .f32 sm_buf[768];" "SK_LOOP:" "bar.sync 0; add.u32 %r11, %r11, 16; bra SK_LOOP;"))
+       (has-all (nth 2 xs) (list "SIG_V4:" "ex2.approx.f32 %f3, %f3;" "rcp.rn.f32 %f0, %f3;" "shfl.sync.bfly.b32 %f1, %f0, 16, 31, 0xffffffff;"))
+       (has-all (nth 3 xs) (list "TBE_LOOP:" "ld.global.u32 %r10, [%rd28];" "bfe.u32 %r12, %r10, 8, 8;" "st.global.v4.f32 [%rd29], {%f0, %f1, %f2, %f3};" "setp.ne.u32 %p1, %r15, 64;"))
+       (has-all (nth 4 xs) (list ".target sm_80" ".visible .entry ffd_splitk_attn_bf16(" "L_SP_PG:" "ex2.approx.f32" "lg2.approx.f32" "@%p0 trap;"))
+       (has-all (nth 5 xs) (list ".version 8.5" ".target sm_90" ".visible .entry ffd_splitk_attn_f32("))
+       (has-all (nth 7 xs) (list "ffd_splitk_gqa4_d128_bf16" "cp.async.cg.shared.global" "cp.async.commit_group;" "ld.shared.v2.u32 {%r36, %r37}, [%r44+0];"))
+       (has-all (nth 9 xs) (list "ffd_splitk_reduce_f32" "L_RD_B16:" "ld.global.nc.v4.f32" "vote.sync.any.pred"))
+       (has-all (nth 12 xs) (list "ffd_splitk_tc_d128_bf16" "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" "ldmatrix.sync.aligned.m8n8.x4.shared.b16" "cp.async.cg.shared.global" "L_GEN:"))
+       (has-all (nth 13 xs) (list "ffd_splitk_tc_paged_d128_f16" "sPSize" "L_PG_I0:" "ld.global.nc.u32 %r49"))
+       (has-all (nth 14 xs) (list "ffd_splitk_tcf_paged_d128_bf16" "L_FAST:" "@%p0 trap;"))
+       (has-all (nth 16 xs) (list "ffd_splitk_tc2w_d128_f16" "%ntid.x; setp.ne.u32 %p0, %r0, 64;"))
+       (has-all (nth 20 xs) (list "ffd_splitk_reduce_tc_bf16" "L_RT_GEN:" "shfl.sync.idx.b32" "cvt.rn.bf16x2.f32" "%ntid.x; setp.ne.u32 %p0, %r0, 256;"))))
+
+;; Kernel names, threads and PTX hashes for a catalog.
+(def- fks ((ks (list fd/FfdKernel)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a) (fks (cdr ks) (cons (list (fd/ffdkernel-name (car ks)) (fd/ffdkernel-threads (car ks)) (hs (fd/ffdkernel-ptx (car ks)))) a))))
+;; Small-batch kernel names, threads and hashes, destructured through the accessors.
+(def- sks ((ks (list sb/SbKSpec)) (a (list any))) -> (list any)
+  (if (null ks) (reverse a) (sks (cdr ks) (cons (list (sb/sbkspec-p (car ks)) (sb/sbkspec-name (car ks)) (sb/sbkspec-threads (car ks)) (hs (sb/sbkspec-ptx (car ks)))) a))))
+
+;; Flash-decode configuration shorthand.
+(def- fc ((dt sym) (b i64) (hq i64) (hkv i64) (d i64) (kv i64) (sp i64) (cap f64) (pg bool) (ps i64)) -> fd/FlashDecodeCfg
+  (fd/make-flashdecodecfg dt b hq hkv d kv sp 0.08838834764831845 cap pg ps))
+;; Kernel ids for every name a plan can pick, distinct so a wrong pick shows.
+(def- fkids () -> (map str i64)
+  (map (tc/ffd-tc-name 'bf16 nil) 1 (tc/ffd-tc-name 'bf16 t) 2 (tc/ffd-tc-fast-name 'bf16 t) 3
+       (tc/ffd-tc-fast-name 'bf16 nil) 4 (tc/ffd-tc2w-name 'bf16 nil) 5 (tc/ffd-tc2w-fast-name 'bf16 nil) 6
+       (tc/ffd-tc-reduce-name 'bf16) 7 (fd/ffd-split-name 'bf16) 8 (fd/ffd-reduce-name 'bf16) 9
+       (fd/ffd-split-name 'f32) 10 (fd/ffd-reduce-name 'f32) 11 (tc/ffd-tc2w-name 'f16 t) 12
+       (tc/ffd-tc-reduce-name 'f16) 13))
+;; One plan as plain data, with its register map destructured.
+(def- fplan ((c fd/FlashDecodeCfg)) -> any
+  (let ((p (fd/ffd-plan-build c (map "q" "h:1" "k_cache" "h:2" "v_cache" "h:3" "block_table" "h:4") (fkids))))
+    (list (fd/ffdplan-p p) (fd/ffdplan-lines p) (fd/ffdplan-out-regs p) (fd/ffdplan-out-names p)
+          (get (fd/ffdplan-regs p) "out") (get (fd/ffdplan-regs p) "lse"))))
+;; Compile a plan through callbacks that name kernels by length, then run and free it.
+(def- fcompile ((c fd/FlashDecodeCfg)) -> any
+  (let* ((r (fd/ffd-plan-compile-for! "sm_90"
+              (lambda ((nm str) (ptx str) (th i64)) (cons 'ok (fx+ (len nm) th)))
+              (lambda ((n i64) (regs (list i64)) (lines (list str))) (cons 'ok (fx+ n (fx+ (length regs) (length lines)))))
+              c (map "q" "h:1" "k_cache" "h:2" "v_cache" "h:3" "block_table" "h:4") 4))
+         (h (cdr r)))
+    (list (car r) (fd/ffdhandle-p h) (fd/ffdhandle-pid h) (fd/ffdplan-lines (fd/ffdhandle-plan h))
+          (fd/ffdhandle-kids h)
+          (fd/ffd-plan-run! (lambda ((pid i64) (ins (list i64)) (dims (list i64))) (cons 'ok (list pid ins dims))) h (list 1 2) (list 3))
+          (fd/ffd-plan-free! (lambda ((pid i64)) (cons 'ok (fx+ pid 1000))) h))))
+;; A loader that refuses, and a plan compiler that refuses after loading.
+(def- fcompile-errs () -> any
+  (let ((c (fc 'bf16 2 8 2 128 1024 4 0.0 t 16)) (refs (map "q" "h:1" "k_cache" "h:2" "v_cache" "h:3" "block_table" "h:4")))
+    (list (fd/ffd-plan-compile-for! "sm_80" (lambda ((nm str) (ptx str) (th i64)) (cons 'err (cat "no " nm)))
+            (lambda ((n i64) (regs (list i64)) (lines (list str))) (cons 'ok 1)) c refs 4)
+          (fd/ffd-plan-compile! (lambda ((nm str) (ptx str) (th i64)) (cons 'ok (len nm)))
+            (lambda ((n i64) (regs (list i64)) (lines (list str))) (cons 'err "plan no")) c refs 4))))
+
+;; Every backward AST variant, printed so any node change moves a hash.
+(def- basts () -> (list any)
+  (list (bw/ln-res-bwd-ast 'f32) (bw/ln-res-bwd-ast 'bf16) (bw/ln-res-bwd-ast 'f16)
+        (bw/rmsnorm-res-bwd-ast 'f32) (bw/rmsnorm-res-bwd-ast 'bf16)
+        (bw/ln-res-bwd-vec4-ast 'bf16) (bw/ln-res-bwd-vec4-ast 'f16) (bw/rmsnorm-res-bwd-vec4-ast 'bf16)
+        (bw/chained-ln-bwd-ast 'f32) (bw/chained-ln-bwd-ast 'bf16)
+        (bw/chained-rmsnorm-bwd-ast 'f32) (bw/chained-rmsnorm-bwd-ast 'f16)
+        (bw/chained-ln-bwd-vec4-ast 'bf16) (bw/chained-rmsnorm-bwd-vec4-ast 'f16)))
+;; Printed backward ASTs.
+(def- basts-str () -> (list str) (ast-strs (basts) nil))
+;; Print each AST, in order.
+(def- ast-strs ((xs (list any)) (a (list str))) -> (list str)
+  (if (null xs) (reverse a) (ast-strs (cdr xs) (cons (format-sexp (car xs)) a))))
+
+;; Exact errors and boundaries for the pure modules.
+(def- errs () -> (list any) !try
+  (list
+    (tr "sb-gemm0" (lambda () (sb/sb-gemm-launch-line 1 2 "x" "w" "b" "y" 0 8 8)))
+    (tr "sb-gemm-big" (lambda () (sb/sb-gemm-launch-line 1 2 "x" "w" "b" "y" 2097121 8 8)))
+    (tr "sb-bn4" (lambda () (sb/sb-gemm-bn4-launch-line 2 "x" "w" "b" "y" 8 0 8)))
+    (tr "sb-sig" (lambda () (sb/sb-sig-launch-line 3 "x" "w" "b" "y" 268435453 8)))
+    (tr "sb-tbe-d" (lambda () (sb/sb-tbe-u8-launch-line 4 "q" "p" "r" "i" "o" "y" 8 2 100 32)))
+    (tr "fd-dt" (lambda () (fd/ffd-split-ptx "sm_80" 'u8)))
+    (tr "fd-arch" (lambda () (fd/ffd-split-ptx "sm_70" 'bf16)))
+    (tr "fd-both" (lambda () (fd/ffd-split-ptx "sm_70" 'u8)))
+    (tr "fd-gqa4-arch" (lambda () (fd/ffd-gqa4-ptx "sm_70")))
+    (tr "fd-reduce-both" (lambda () (fd/ffd-reduce-ptx "sm_70" 'u8)))
+    (tr "fd-all-arch" (lambda () (fd/ffd-all-kernels-for "bogus")))
+    (tr "fd-plan-cfg" (lambda () (fd/ffd-plan-build (fc 'bf16 0 8 2 128 16 1 0.0 nil 0) (map) (map))))
+    (tr "fd-plan-ref" (lambda () (fd/ffd-plan-build (fc 'bf16 2 8 2 128 1024 4 0.0 t 16) (map) (fkids))))
+    (tr "fd-plan-kid" (lambda () (fd/ffd-plan-build (fc 'bf16 2 8 2 128 1024 4 0.0 t 16) (map "q" "h:1" "k_cache" "h:2" "v_cache" "h:3" "block_table" "h:4") (map))))
+    (tr "fd-compile-arch" (lambda () (fd/ffd-plan-compile-for! "sm_70" (lambda ((a str) (b str) (c i64)) (cons 'ok 1)) (lambda ((a i64) (b (list i64)) (c (list str))) (cons 'ok 1)) (fc 'u8 0 8 2 128 16 1 0.0 nil 0) (map) 4)))
+    (tr "tc-dt" (lambda () (tc/ffd-tc-ptx "sm_80" 'f32 nil)))
+    (tr "tc-arch" (lambda () (tc/ffd-tc-ptx "sm_70" 'bf16 nil)))
+    (tr "tc-both" (lambda () (tc/ffd-tc2w-fast-ptx "sm_70" 'u8 t)))
+    (tr "tc-reduce-both" (lambda () (tc/ffd-tc-reduce-ptx "sm_70" 'f32)))
+    (tr "tc-name" (lambda () (tc/ffd-tc-name 'u8 nil)))
+    (tr "ck-dtype" (lambda () (ck/checkpoint-accum-dtype (ten/tensor-from-rt-handle 1 'i32 (list 2)))))))
+
+;; The pure differential corpus.
+(def- corpus () -> any !try
+  (list (sks (sb/sb-dlrm-small-kernels) nil)
+        (list (sb/sb-cdiv 1 32) (sb/sb-cdiv 32 32) (sb/sb-cdiv 33 32) (sb/sb-cdiv 0 8)
+              (sb/sb-gemm-args-ok-p 1 1 1) (sb/sb-gemm-args-ok-p 2097120 1073741820 1073741820)
+              (sb/sb-gemm-args-ok-p 2097121 1 1) (sb/sb-sig-args-ok-p 268435452 1) (sb/sb-sig-args-ok-p 0 1)
+              (sb/sb-tbe-u8-args-ok-p 16777216 65535 67108864 64) (sb/sb-tbe-u8-args-ok-p 1 1 1 63)
+              (sb/sb-gemm32-name) (sb/sb-gemm16-name) (sb/sb-sig-name) (sb/sb-tbe-u8-name))
+        (list (sb/sb-gemm-launch-line 11 12 "h:1" "h:2" "h:3" "r:0" 32 64 300)
+              (sb/sb-gemm-launch-line 11 12 "h:1" "h:2" "h:3" "r:0" 33 64 300)
+              (sb/sb-gemm-launch-line 11 12 "h:1" "h:2" "h:3" "r:0" 32 65 300)
+              (sb/sb-gemm-launch-line 11 12 "h:1" "h:2" "h:3" "r:0" 1 1 1)
+              (sb/sb-gemm-bn4-launch-line 12 "h:1" "h:2" "h:3" "r:0" 100 100 7)
+              (sb/sb-sig-launch-line 13 "h:1" "h:2" "h:3" "r:0" 101 999)
+              (sb/sb-tbe-u8-launch-line 14 "h:1" "h:2" "h:3" "h:4" "h:5" "r:0" 101 7 12345 64))
+        (fks (fd/ffd-all-kernels-for "sm_80") nil)
+        (list (fd/ffd-input-keys) (fd/ffd-output-keys) (fd/ffd-split-name 'f16) (fd/ffd-gqa4-name) (fd/ffd-reduce-name 'f32)
+              (tc/ffd-tc-name 'bf16 t) (tc/ffd-tc-fast-name 'f16 nil) (tc/ffd-tc2w-name 'bf16 t)
+              (tc/ffd-tc2w-fast-name 'f16 t) (tc/ffd-tc-reduce-name 'bf16)
+              (tc/ffd-tc-threads) (tc/ffd-tc2w-threads) (tc/ffd-tc-reduce-threads))
+        (list (fd/ffd-cfg-ok (fc 'bf16 2 8 2 128 1024 4 0.0 t 16)) (fd/ffd-cfg-ok-p (fc 'bf16 2 8 2 128 1024 4 0.0 t 16))
+              (fd/ffd-cfg-ok (fc 'u8 0 8 2 128 16 1 0.0 nil 0)) (fd/ffd-cfg-ok (fc 'bf16 1025 8 2 128 16 1 0.0 nil 0))
+              (fd/ffd-cfg-ok (fc 'bf16 2 129 2 128 16 1 0.0 nil 0)) (fd/ffd-cfg-ok (fc 'bf16 2 8 3 128 16 1 0.0 nil 0))
+              (fd/ffd-cfg-ok (fc 'bf16 2 8 2 18 16 1 0.0 nil 0)) (fd/ffd-cfg-ok (fc 'bf16 2 8 2 128 131073 1 0.0 nil 0))
+              (fd/ffd-cfg-ok (fc 'bf16 2 8 2 128 16 65 0.0 nil 0)) (fd/ffd-cfg-ok (fc 'bf16 2 8 2 128 16 1 -1.0 nil 0))
+              (fd/ffd-cfg-ok (fc 'bf16 2 8 2 128 16 1 0.0 t 257)) (fd/ffd-cfg-ok (fc 'bf16 2 8 2 128 16 1 0.0 nil 999))
+              (fd/ffd-cfg-ok (fd/make-flashdecodecfg 'bf16 2 8 2 128 16 1 0.0 0.0 nil 0))
+              (fd/ffd-cfg-ok (fd/make-flashdecodecfg 'bf16 2 8 2 128 16 1 1e4 0.0 nil 0)))
+        (fplan (fc 'bf16 2 8 2 128 1024 4 0.0 t 16))
+        (fplan (fc 'bf16 64 32 8 128 1000 16 0.0 nil 0))
+        (fplan (fc 'bf16 1 4 4 128 512 2 0.0 nil 0))
+        (fplan (fc 'bf16 1 4 4 128 500 2 0.0 nil 0))
+        (fplan (fc 'f32 3 6 3 64 777 5 30.0 t 32))
+        (fplan (fc 'bf16 3 6 3 128 777 5 30.0 nil 0))
+        (fplan (fc 'bf16 1 1 1 16 1 1 0.0 nil 0))
+        (fcompile (fc 'bf16 2 8 2 128 1024 4 0.0 t 16))
+        (fcompile (fc 'f32 3 6 3 64 777 5 30.0 t 32))
+        (fcompile-errs)
+        (list (bw/bwd-half-dt-p 'bf16) (bw/bwd-half-dt-p 'f32) (bw/bwd-dt-ok-p 'f16) (bw/bwd-dt-ok-p 'u8)
+              (bw/bwd-norm-block-x) (bw/bwd-norm-grid-x 0 128 'f32) (bw/bwd-norm-grid-x -5 128 'bf16)
+              (bw/bwd-norm-grid-x 1 127 'bf16) (bw/bwd-norm-grid-x 2 127 'bf16) (bw/bwd-norm-grid-x 3 127 'f16)
+              (bw/bwd-norm-grid-x 2159 128 'f32) (bw/bwd-norm-grid-x 2160 128 'f32) (bw/bwd-norm-grid-x 99999 127 'bf16)
+              (car (bw/bwd-kernel-verified (bw/ln-res-bwd-ast 'f32)))
+              (car (bw/bwd-kernel-verified (bw/chained-rmsnorm-bwd-vec4-ast 'f16)))
+              (bw/bwd-kernel-verified '(bogus)) (bw/bwd-kernel-verified 'x))
+        (let* ((x (ten/tensor-from-rt-handle 9 'bf16 (list 2 3)))
+               (l (ck/checkpoint-fn (lambda ((p any) (y ten/Tensor)) y) (cons x 7)))
+               (l2 (ck/checkpoint-layer (lambda ((p any) (y ten/Tensor)) y) (map "w" x))))
+          (list (ck/checkpoint-accum-dtype x)
+                (ck/checkpoint-accum-dtype (ten/tensor-from-rt-handle 1 'f16 (list 1)))
+                (ck/checkpoint-accum-dtype (ten/tensor-from-rt-handle 1 'f32 (list 1)))
+                (ck/checkpoint-accum-dtype (ten/tensor-from-rt-handle 1 'f64 (list 1)))
+                (cdr (ck/checkpointlayer-params l)) (ten/tensor-rt-handle (car (ck/checkpointlayer-params l)))
+                (ten/tensor-rt-handle (get (ck/checkpointlayer-params l2) "w"))
+                (ten/tensor-rt-handle (funcall (ck/checkpointlayer-forward l) nil x))))
+        (errs)))
+
+;; Scripted fake-daemon reply for one request. Handles and graph ids are
+;; fixed, and sentinel arguments ask for errors, id mismatches and payloads.
+(def- mock-reply ((rid str) (verb str) (rest str)) -> str
+  (cond
+    ((equal verb "INFO") (cat "OK " rid " vram_total=1024 vram_free=512 active_handles=0\n"))
+    ((equal verb "SHM_INIT") (cat "ERR " rid " shm_disabled\n"))
+    ((equal verb "PING") (cat "OK " rid " PONG\n"))
+    ((equal rest "CGRAPH_END") (cat "OK " rid " 4242\n"))
+    ((equal rest "CGRAPH_FREE 999901") "ERR 719 graph gone\n")
+    ((equal rest "CGRAPH_FREE 999902") "OK 1000000000\n")
+    ((equal rest "CGRAPH_FREE 999903") (cat "OK " rid " extra payload here\n"))
+    ((equal rest "ALLOC f32 999904") (cat "OK " rid " 0\n"))
+    ((equal rest "ALLOC f32 999905") (cat "OK " rid " abc\n"))
+    ((equal rest "ALLOC f32 999906") (cat "OK " rid " 1152921504606846976\n"))
+    ((equal verb "ALLOC") (cat "OK " rid " 777\n"))
+    ((or (equal verb "EPOCH_PUSH") (equal verb "EPOCH_POP")) (cat "OK " rid " 0\n"))
+    ((fx>= (string-find rest "999901" 0) 0) "ERR lt boom\n")
+    ((fx>= (string-find rest "999902" 0) 0) "OK 1000000000\n")
+    ((fx>= (string-find rest "999903" 0) 0) "WAT\n")
+    (t (cat "OK " rid "\n"))))
+
+;; Serve V1 lines until EOF, recording each request after its id verbatim
+;; (spacing included) and sending the log to the parent at the end.
+(def- mock-serve ((sfd i64) (log (list str)) (parent pid)) -> i64 (!io !net !actors !try)
+  (let ((rl (xa-try (lambda () (unix-read-line-bounded sfd 262144 10000)))))
+    (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)) (fx= (len (at rl 1)) 0))
+      (progn (xa-try (lambda () (unix-close sfd))) (send parent (reverse log)) 0)
+      (let* ((line (s/rstrip-nl (at rl 1))) (toks (s/split-ws line))
+             (rid (if (fx>= (length toks) 2) (nth 1 toks) "0"))
+             (verb (if (fx>= (length toks) 3) (nth 2 toks) ""))
+             (off (fx+ 4 (len rid)))
+             (rest (if (and (fx> (len line) off) (s/starts-with line "V1 ")) (sub line off (len line)) line))
+             (keep (not (or (equal verb "INFO") (equal verb "SHM_INIT") (equal verb "SHUTDOWN")))))
+        (unix-write-bounded sfd (mock-reply rid verb rest) 10000)
+        (mock-serve sfd (if keep (cons rest log) log) parent)))))
+
+;; Accept the one client connection and serve it.
+(def- mock-accept ((lfd i64) (parent pid)) -> i64 (!io !net !actors !try)
+  (mock-serve (unix-accept lfd) nil parent))
+
+;; Run body against a real RtSession connected to the fake daemon, returning
+;; its result paired with the exact wire log.
+(def- with-mock! ((body (fn (rt/RtSession) any (!io !fs !net !try)))) -> any (!io !fs !fs-ro !net !exec !actors !try)
+  (sh/with-temp-dir "m67_mock"
+    (lambda ((tdir str)) -> any
+      (let* ((spath (sh/path-join tdir "rt.sock"))
+             (helper (sh/path-join tdir "ready.sh"))
+             (_w (write-file helper (cat "#!/bin/sh\nprintf 'READY %s %s cpu\\n' '" spath "' '" tdir "'\nexec cat >/dev/null\n")))
+             (_ch (sh/exec-cmd (list "chmod" "+x" helper) ""))
+             (lfd (unix-listen spath))
+             (_srv (spawn mock-accept (list lfd (self))))
+             (rs (rt/rt-start helper "cpu")))
+        (if (not (eq (car rs) 'ok))
+          (error (cat "M67: mock rt-start failed: " (str (cdr rs))))
+          (let* ((sess (cdr rs)) (tr (xa-try (lambda () (funcall body sess)))))
+            (xa-try (lambda () (rt/rt-stop sess)))
+            (let ((log (recv)))
+              (xa-try (lambda () (unix-close lfd)))
+              (if (not (eq (at tr 0) 'ok)) (error (str (at tr 1))) (list (at tr 1) log)))))))))
+
+;; Reply tag plus whether its message carries a fixed fragment; request ids vary.
+(def- rtag ((r any) (needle str)) -> any (list (car r) (has-in (str (cdr r)) needle)))
+
+;; Every CUDA Graph and cuBLASLt verb, plus local validation that must send
+;; nothing and reply shapes the clients have to reject.
+(def- rpc-calls! ((q rt/RtSession)) -> any (!io !fs !net !try)
+  (list (cg/cg-enable-fast-ipc! q) (cg/cg-begin! q) (cg/cg-end! q)
+        (cg/cg-alloc! q "f32" 12) (cg/cg-alloc! q "bool" 0) (cg/cg-alloc! q "u64" 3)
+        (cg/cg-alloc! q "f128" 1) (cg/cg-alloc! q "f32" -1)
+        (cg/cg-run! q 4242 t 3) (cg/cg-run-async! q 4242 2) (cg/cg-run-many! q 4242 nil 5)
+        (cg/cg-run! q 0 t 1) (cg/cg-run! q 2147483648 t 1) (cg/cg-run-many! q 1 t 0)
+        (cg/cg-copy-into! q 1 2) (cg/cg-gemm-into! q 1 2 3 4 5 6 t nil)
+        (cg/cg-bmm-into! q 1 2 3 7 4 5 6 nil t)
+        (cg/cg-tbe-fwd! q 1 2 3 4 5 64 7 128 256 9 t)
+        (cg/cg-tbe-bwd-adagrad! q 1 2 3 4 5 6 7 8 9 10 11 12 64 7 128 256 9 nil 1024 500 0.5 0.001)
+        (cg/cg-dlrm-interact-fwd! q 1 2 3 4 64 7 128 21)
+        (cg/cg-dlrm-interact-bwd! q 1 2 3 64 7 128 21)
+        (cg/cg-bias-relu-fwd! q 1 2 3 64 128 t) (cg/cg-relu-bias-bwd! q 1 2 3 4 64 128 nil)
+        (cg/cg-bce-fwd-bwd! q 1 2 3 4 64 2.5) (cg/cg-hinge-fwd-bwd! q 1 2 3 4 5 64 0.25)
+        (cg/cg-adam-advance! q 9 0.9 0.999)
+        (cg/cg-adam-step! q 1 2 3 4 9 0.001 0.9 0.999 1.0e-8 0.01 nil)
+        (cg/cg-copy-2d-to-3d! q 1 2 64 7 128 3) (cg/cg-copy-3d-to-2d! q 2 1 64 7 128 3)
+        (cg/cg-copy-2d-slice! q 1 2 64 256 8 128 4 32)
+        (cg/cg-copy-2d-slice-scaled! q 1 2 64 256 8 128 4 32 0.75)
+        (cg/cg-free! q 4242) (cg/cg-free! q 999901) (rtag (cg/cg-free! q 999902) "cg rpc id mismatch: ") (cg/cg-free! q 999903)
+        (cg/cg-alloc! q "f32" 999904) (cg/cg-alloc! q "f32" 999905) (cg/cg-alloc! q "f32" 999906)
+        (lt/lt-gemm-prepare! q "bias_tf32" 1 2 3 4 5 6 t nil 7 0)
+        (lt/lt-gemm-prepare! q "bogus" 1 2 3 4 5 6 nil nil 0 0)
+        (lt/lt-gemm-prepare! q "_tf32" 1 2 3 4 5 6 nil nil 0 0)
+        (lt/lt-gemm-prepare! q "bgrada" 1 2 3 4 5 6 nil t 7 0)
+        (lt/lt-gemm! q 1 2 3 4 5 6 t nil) (lt/lt-gemm-bias! q 1 2 3 4 5 6 nil nil 7)
+        (lt/lt-gemm-bias-relu! q 1 2 3 4 5 6 nil nil 7) (lt/lt-gemm-bias-gelu! q 1 2 3 4 5 6 nil nil 7)
+        (lt/lt-gemm-bias-relu-aux! q 1 2 3 4 5 6 t t 7 8) (lt/lt-gemm-bias-gelu-aux! q 1 2 3 4 5 6 t t 7 8)
+        (lt/lt-gemm-bgradb! q 1 2 3 4 5 6 nil t 7) (lt/lt-gemm-bgrada! q 1 2 3 4 5 6 t nil 7)
+        (lt/lt-gemm-drelu-bgrad! q 1 2 3 4 5 6 nil nil 7 8) (lt/lt-gemm-dgelu-bgrad! q 1 2 3 4 5 6 nil nil 7 8)
+        (lt/lt-gemm-acc-prepare! q "silu_bias" 1 2 3 4 5 6 7 t nil 8)
+        (lt/lt-gemm-acc-prepare! q "relu_aux_bias" 1 2 3 4 5 6 7 nil nil 0)
+        (lt/lt-gemm-acc! q 1 2 3 4 5 6 7 nil t) (lt/lt-gemm-acc-bias! q 1 2 3 4 5 6 7 nil nil 8)
+        (lt/lt-gemm-acc-bias-relu! q 1 2 3 4 5 6 7 nil nil 8)
+        (lt/lt-gemm-acc-bias-gelu! q 1 2 3 4 5 6 7 nil nil 8)
+        (lt/lt-gemm! q 999901 2 3 4 5 6 nil nil) (rtag (lt/lt-gemm! q 999902 2 3 4 5 6 nil nil) "unexpected response for ")
+        (rtag (lt/lt-gemm! q 999903 2 3 4 5 6 nil nil) " got WAT") (lt/lt-gemm-acc! q 999901 2 3 4 5 6 7 nil nil)
+        (rtag (lt/lt-gemm-acc! q 999903 2 3 4 5 6 7 nil nil) " got WAT")))
+
+;; Checkpoint paths that finish inside an epoch: weight and loss validation,
+;; a failing step, and layers that raise. The log pins epoch push/pop order.
+(def- ckpt-calls! ((q rt/RtSession)) -> any (!io !fs !net !try)
+  (let* ((x (ten/tensor-from-rt-handle 9 'bf16 (list 2 3)))
+         (loss (ten/tensor-from-rt-handle 10 'f32 (list 1)))
+         (bad-loss (ten/tensor-from-rt-handle 11 'f32 (list 3)))
+         (boom (ck/checkpoint-fn (lambda ((p any) (y ten/Tensor)) (error "fwd boom")) nil)))
+    (list (ck/accum-microbatches! q 0 (lambda ((i i64)) (cons 'err "never")))
+          (ck/accum-microbatches! q -2 (lambda ((i i64)) (cons 'err "never")))
+          (ck/accum-microbatches! q 2 (lambda ((i i64)) (cons 'ok (list loss x 0))))
+          (ck/accum-microbatches! q 1 (lambda ((i i64)) (cons 'ok (list loss x -1))))
+          (ck/accum-microbatches! q 1 (lambda ((i i64)) (cons 'ok (list bad-loss x 1))))
+          (ck/accum-microbatches! q 1 (lambda ((i i64)) (cons 'err "step boom")))
+          (ck/checkpoint-forward! q boom x)
+          (ck/checkpoint-backward! q boom x x)
+          (ck/checkpoint-sequential q (list boom) x (lambda ((y ten/Tensor)) y)))))
+
+;; Stub runtime library. It encodes upload dtype, length and byte sum into
+;; the handle, and it checks both GEMM descriptors field by field, so a
+;; packing or dtype-code mistake comes back as a distinct failure code.
+(def- fp8-stub () -> str "#include <stdint.h>\n#include <string.h>\nconst char* alien_ml_ffi_last_error(void){return \"stub boom\";}\nuint64_t alien_ml_ffi_session_id(void*st){return st?7:0;}\nvoid* alien_ml_ffi_gpu_create(const char*b,int d,int t){(void)d;(void)t;return strcmp(b,\"cuda\")?0:(void*)(uintptr_t)12345;}\nint alien_ml_ffi_destroy(void*st){return st?0:5;}\nint alien_ml_ffi_upload(void*st,int dt,const unsigned char*src,int64_t n,int64_t*out){\n  static const int eb[]={4,8,4,4,8,8,1,2,2,1}; int64_t sum=0,i; (void)st;\n  if(n==999901) return 5;\n  for(i=0;src&&i<n*eb[dt];i++) sum+=src[i];\n  *out=500000+(int64_t)dt*100000+n*100+(sum%97); return 0;}\nint alien_ml_ffi_download(void*st,int64_t h,unsigned char*dst,uint64_t cap,int64_t*out){\n  uint64_t i; (void)st; if(h==999903) return 6;\n  for(i=0;i<cap;i++) dst[i]=(unsigned char)(i*7+3);\n  *out=(h==999902)?(int64_t)cap-1:(int64_t)cap; return 0;}\nint alien_ml_ffi_free(void*st,int64_t h){(void)st;return h==999901?5:0;}\nint alien_ml_ffi_stats(void*st,int64_t*a,int64_t*b,int64_t*c){(void)st;*a=11;*b=222;*c=3;return 0;}\nint alien_ml_ffi_fp8_lt_prepare(void*st,int64_t n){(void)st;return n==999901?5:0;}\nint alien_ml_ffi_fp8_lt_gemm_ex(void*st,const unsigned char*d){\n  int64_t v[14]; int32_t w[12]; int i; (void)st;\n  memcpy(v,d,112); memcpy(w,d+112,48);\n  static const int64_t e1[]={1,2,0,3,4,5,6,0,0,7,8,64,128,256};\n  static const int64_t e2[]={21,22,23,24,0,25,26,27,28,0,0,1,2147483647,3};\n  const int64_t*e=v[0]==1?e1:e2;\n  for(i=0;i<14;i++) if(v[i]!=e[i]) return 90+i;\n  if(v[0]==1){ static const int32_t x[]={0x3fc00000,0,0,0,2,4,1,1,1,0,1,0};\n      for(i=0;i<12;i++) if(w[i]!=x[i]) return 120+i; }\n  else { static const int32_t x[]={0xbf800000,0x40000000,0,1,0,4,0,2,0,1,0,0};\n    for(i=0;i<12;i++) if(w[i]!=x[i]) return 140+i; }\n  return 0;}\n")
+;; The FP8 probe program, linked against the stub.
+(def- fp8-probe () -> str "(import ml.cuda_fp8_lt :as f)\n;; Descriptor with the fields the validation cases vary.\n(def- mk ((a i64) (c i64) (bias i64) (sa i64) (sc i64) (m i64) (alpha f64) (beta f64)\n          (adt sym) (bdt sym) (ddt sym) (biasdt sym) (epi sym) (sm sym)) -> f/Fp8LtGemmDesc\n  (f/fp8-lt-gemm-desc a 2 c 3 bias sa 6 sc 0 0 0 m 128 256 alpha beta adt bdt ddt biasdt epi sm nil nil nil))\n;; A valid descriptor, varied one field at a time below.\n(def- okd () -> f/Fp8LtGemmDesc (mk 1 0 4 5 0 64 1.5 0.0 'e4m3 'e4m3 'bf16 'f32 'bias 'tensor))\n;; Fill a byte string.\n(def- fill ((sb !strbuf) (i i64) (n i64)) -> str\n  (if (fx>= i n) (strbuf-to-str sb) (fill (strbuf-push-byte! sb (fxand (fx+ (fx* i 7) 3) 255)) (fx+ i 1) n)))\n;; Bytes of length n.\n(def- bs ((n i64)) -> str (fill (strbuf-new n) 0 n))\n;; Upload exactly 8 bytes, decoding the stub handle back to the dtype code it received.\n(def- up8 ((ctx f/Fp8LtCtx) (dt sym) (n i64)) -> any !ffi\n  (let ((r (f/fp8-lt-upload-bytes ctx dt (bs 8) n)))\n    (if (eq (car r) 'ok) (list dt (fx/ (fx- (cdr r) 500000) 100000) (cdr r)) r)))\n;; Open cuda with these bounds, normalizing a live context to plain data.\n(def- op ((d i64) (th i64)) -> any !ffi\n  (let ((r (f/fp8-lt-open \"cuda\" d th)))\n    (if (eq (car r) 'ok) (list 'ok (f/fp8ltctx-st (cdr r)) (f/fp8ltctx-sid (cdr r)) (f/fp8ltctx-owned (cdr r))) r)))\n;; The full probe corpus.\n(def- corpus () -> any !ffi\n  (let* ((closed (f/make-fp8ltctx 0 0 t))\n         (opened (f/fp8-lt-open \"cuda\" 0 4))\n         (ctx (cdr opened))\n         (wrapped (f/fp8-lt-wrap 12345))\n         (d1 (f/fp8-lt-gemm-desc 1 2 0 3 4 5 6 0 0 7 8 64 128 256 1.5 0.0 'e4m3 'e4m3 'bf16 'f32 'bias 'tensor t nil t))\n         (d2 (f/fp8-lt-gemm-desc 21 22 23 24 0 25 26 27 28 0 0 1 2147483647 3 -1.0 2.0 'e4m3 'e5m2 'e4m3 'bf16 'none 'rowwise nil t nil))\n         (res (list\n           (list (f/fp8-dt-e4m3) (f/fp8-dt-e5m2) (f/fp8-dt-bf16) (f/fp8-dt-fp16) (f/fp8-dt-f32)\n                 (f/fp8-lt-dtype-code 'e4m3) (f/fp8-lt-dtype-code 'f16) (f/fp8-lt-dtype-code 'fp16) (f/fp8-lt-dtype-code 'u8)\n                 (f/fp8-epi-none) (f/fp8-epi-bias) (f/fp8-epi-relu) (f/fp8-epi-relu-bias) (f/fp8-epi-gelu)\n                 (f/fp8-epi-gelu-bias) (f/fp8-epi-silu) (f/fp8-epi-silu-bias) (f/fp8-lt-epilogue-code 'silu_bias)\n                 (f/fp8-lt-epilogue-code 'bogus) (f/fp8-scale-none) (f/fp8-scale-tensor) (f/fp8-scale-rowwise)\n                 (f/fp8-lt-scale-mode-code 'rowwise) (f/fp8-lt-scale-mode-code 'bogus))\n           (list (f/fp8ltctx-p ctx) (f/fp8ltctx-st ctx) (f/fp8ltctx-sid ctx) (f/fp8ltctx-owned ctx)\n                 (car opened) (car wrapped) (f/fp8ltctx-owned (cdr wrapped)) (f/fp8-lt-live-p ctx)\n                 (f/fp8-lt-live-p closed) (f/fp8-lt-open \"bogus\" 0 1) (f/fp8-lt-wrap 0)\n                 (f/fp8-lt-wrap -3) (f/fp8-lt-close (cdr wrapped)) (f/fp8-lt-close closed))\n           (list (f/fp8ltgemmdesc-p d1) (f/fp8ltgemmdesc-a-h d1) (f/fp8ltgemmdesc-b-h d1) (f/fp8ltgemmdesc-c-h d1)\n                 (f/fp8ltgemmdesc-d-h d1) (f/fp8ltgemmdesc-bias-h d1) (f/fp8ltgemmdesc-scale-a-h d1)\n                 (f/fp8ltgemmdesc-scale-b-h d1) (f/fp8ltgemmdesc-scale-c-h d1) (f/fp8ltgemmdesc-scale-d-h d1)\n                 (f/fp8ltgemmdesc-amax-d-h d1) (f/fp8ltgemmdesc-row-amax-d-h d1) (f/fp8ltgemmdesc-m d1)\n                 (f/fp8ltgemmdesc-n d1) (f/fp8ltgemmdesc-k d1) (f/fp8ltgemmdesc-alpha d1) (f/fp8ltgemmdesc-beta d1)\n                 (f/fp8ltgemmdesc-a-dtype d1) (f/fp8ltgemmdesc-b-dtype d1) (f/fp8ltgemmdesc-d-dtype d1)\n                 (f/fp8ltgemmdesc-bias-dtype d1) (f/fp8ltgemmdesc-epilogue d1) (f/fp8ltgemmdesc-scale-mode d1)\n                 (f/fp8ltgemmdesc-trans-a d1) (f/fp8ltgemmdesc-trans-b d1) (f/fp8ltgemmdesc-fast-accum d1))\n           (list (f/validate-fp8-lt-gemm-desc d1) (f/validate-fp8-lt-gemm-desc d2) (f/validate-fp8-lt-gemm-desc (okd))\n                 (f/validate-fp8-lt-gemm-desc (mk 0 9 4 5 0 0 0.0 1.0 'u8 'u8 'u8 'u8 'bogus 'bogus))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 4 5 0 0 0.0 0.0 'u8 'u8 'u8 'u8 'bogus 'bogus))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 4 5 0 64 1.0e300 0.0 'u8 'u8 'u8 'u8 'bogus 'bogus))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 4 5 0 64 1.0 0.0 'f32 'e4m3 'bf16 'f32 'bias 'tensor))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 4 5 0 64 1.0 0.0 'e5m2 'e5m2 'bf16 'f32 'bias 'tensor))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 4 5 0 64 1.0 0.0 'e4m3 'e4m3 'u8 'f32 'bias 'tensor))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 4 5 0 64 1.0 0.0 'e4m3 'e4m3 'bf16 'f32 'bogus 'tensor))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 4 5 0 64 1.0 0.0 'e4m3 'e4m3 'bf16 'f32 'bias 'bogus))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 4 5 0 64 1.0 0.0 'e4m3 'e4m3 'bf16 'e4m3 'bias 'tensor))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 0 5 0 64 1.0 0.0 'e4m3 'e4m3 'bf16 'f32 'bias 'tensor))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 4 5 0 64 1.0 0.0 'e4m3 'e4m3 'bf16 'f32 'none 'tensor))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 0 5 0 64 1.0 0.0 'e4m3 'e4m3 'bf16 'f32 'none 'none))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 0 0 0 64 1.0 0.0 'e4m3 'e4m3 'bf16 'f32 'none 'rowwise))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 0 5 9 64 1.0 0.0 'e4m3 'e4m3 'bf16 'f32 'none 'tensor))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 9 0 5 0 64 1.0 0.0 'e4m3 'e4m3 'e4m3 'f32 'none 'tensor))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 0 5 0 64 1.0 1.0 'e4m3 'e4m3 'e4m3 'f32 'none 'tensor))\n                 (f/validate-fp8-lt-gemm-desc (mk 1 0 0 5 0 64 1.0 1.0e-50 'e4m3 'e4m3 'e4m3 'f32 'none 'tensor)))\n           (list (f/fp8-lt-upload-bytes closed 'bogus \"x\" -1) (f/fp8-lt-upload-bytes ctx 'bogus \"x\" 1)\n                 (f/fp8-lt-upload-bytes ctx 'f32 \"\" -1) (f/fp8-lt-upload-bytes ctx 'f32 \"abc\" 1)\n                 (f/fp8-lt-upload-bytes ctx 'f32 (bs 12) 3) (f/fp8-lt-upload-bytes ctx 'bf16 (bs 6) 3)\n                 (f/fp8-lt-upload-bytes ctx 'e4m3 (bs 5) 5) (f/fp8-lt-upload-bytes ctx 'bool (bs 2) 2)\n                 (f/fp8-lt-upload-bytes ctx 'f64 (bs 16) 2) (f/fp8-lt-upload-bytes ctx 'u8 \"\" 0)\n                 (f/fp8-lt-upload-bytes ctx 'u8 (bs 500000) 500000))\n           (list (up8 ctx 'f32 2) (up8 ctx 'f64 1) (up8 ctx 'i32 2) (up8 ctx 'u32 2) (up8 ctx 'i64 1) (up8 ctx 'u64 1)\n                 (up8 ctx 'bool 8) (up8 ctx 'f16 4) (up8 ctx 'fp16 4) (up8 ctx 'bf16 4) (up8 ctx 'u8 8)\n                 (up8 ctx 'e4m3 8) (up8 ctx 'e5m2 8))\n           (list (f/fp8-lt-upload-bytes ctx 'f32 (bs 8) 1) (f/fp8-lt-upload-bytes ctx 'f32 (bs 8) 3)\n                 (f/fp8-lt-live-p (f/make-fp8ltctx 12345 8 t))\n                 (f/fp8-lt-upload-bytes (f/make-fp8ltctx 12345 8 t) 'f32 (bs 8) 2)\n                 (f/fp8-lt-upload-bytes (f/make-fp8ltctx 12345 7 t) 'f32 (bs 8) 2))\n           (list (op 2147483647 1) (op 2147483648 1) (op -2147483648 1) (op -2147483649 1)\n                 (op 0 2147483647) (op 0 2147483648) (op 0 -2147483648) (op 0 -2147483649))\n           (let ((d (f/fp8-lt-download-bytes ctx 777 16)))\n             (list (f/fp8-lt-download-bytes closed 1 4) (f/fp8-lt-download-bytes ctx 1 -1)\n                   (car d) (len (cdr d)) (byte (cdr d) 0) (byte (cdr d) 15)\n                   (f/fp8-lt-download-bytes ctx 777 0) (f/fp8-lt-download-bytes ctx 999902 8)\n                   (f/fp8-lt-download-bytes ctx 999903 8) (f/fp8-lt-free ctx 777)\n                   (f/fp8-lt-free ctx 999901) (f/fp8-lt-free closed 1) (f/fp8-lt-stats ctx)\n                   (f/fp8-lt-stats closed) (f/fp8-lt-prepare! ctx 0) (f/fp8-lt-prepare! ctx -1)\n                   (f/fp8-lt-prepare! ctx 999901) (f/fp8-lt-prepare! closed -1)))\n           (list (f/fp8-lt-gemm-ex! closed (mk 0 0 0 0 0 0 0.0 0.0 'u8 'u8 'u8 'u8 'bogus 'bogus))\n                 (f/fp8-lt-gemm-ex! ctx (mk 0 0 4 5 0 64 1.0 0.0 'e4m3 'e4m3 'bf16 'f32 'bias 'tensor))\n                 (f/fp8-lt-gemm-ex! ctx d1) (f/fp8-lt-gemm-ex! ctx d2) (f/fp8-lt-close ctx)))))\n    res))\n;; Entry.\n(def main () -> i64 (!io !ffi) (print (format-sexp (corpus))) 0)\n")
+
+;; Build and run the FP8 probe in dir, returning its printed corpus.
+(def- run-fp8! ((dir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (progn (print "[SKIP] m67 fp8 probe: cc not found") "skipped")
+      (let* ((src (sh/path-join dir "stub.c")) (lib (sh/path-join dir "libm67fp8.so"))
+             (probe (sh/path-join dir "probe.aln")) (bin (sh/path-join dir "probe"))
+             (_a (write-file src (fp8-stub))) (_b (write-file probe (fp8-probe)))
+             (r1 (sh/exec-cmd (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" src "-o" lib) ""))
+             (_c (check (cat "fp8 stub " (at r1 2)) (fx= (at r1 0) 0)))
+             (r2 (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" probe "-O2" "--link-exe" bin
+                                    "--link-lib" "m67fp8" "--link-dir" dir) ""))
+             (_d (check (cat "fp8 link " (at r2 1) (at r2 2)) (fx= (at r2 0) 0)))
+             (r3 (sh/exec-env (list (cons "LD_LIBRARY_PATH" dir)) (list bin) "")))
+        (check (cat "fp8 run " (at r3 2)) (fx= (at r3 0) 0))
+        (s/rstrip-nl (at r3 1))))))
+
+;; Standalone optimizer targets, matched exactly so a removed annotation fails too.
+(def- targets () -> (list (list str))
+  '(("cuda_bwd_fused" "chained-stage2" "ln-mut-stats" "mut-elem-expr" "norm-res-bwd-ast" "rms-mut-stats")
+    ("cuda_checkpoint" "accum-loop!" "backward-layers!" "bind-leaves" "forward-layers!" "leaf-handles" "owned-boundaries")
+    ("cuda_cublaslt" "lt-acc-rpc!" "lt-gemm-prepare!" "lt-rpc!")
+    ("cuda_dlrm_small_mlp" "bn4-fma-step" "sb-dlrm-small-kernels" "sb-red-store" "sb-sig-ptx" "sk-fma-step")
+    ("cuda_fp8_lt" "fp8-lt-upload-bytes" "pack-gemm-desc!" "validate-fp8-lt-gemm-desc" "write-c-bytes-loop")
+    ("cuda_fused_flash_decode" "ffd-cfg-ok" "ffd-gqa4-ptx" "ffd-reduce-ptx" "load-ks!")
+    ("cuda_fused_flash_decode_tc" "emit-cp-slot" "emit-entry-hdr" "emit-fast-path" "emit-gen-path" "emit-load-q" "ffd-tc-reduce-ptx")
+    ("cuda_graph" "rpc!" "rpc-i64!")))
+
+;; One job per source file. The FP8 module carries extern-c forms, so it
+;; checks through an object build in the temp dir instead of --check-only.
+(def- jobs ((dir str) (specs (list (list str)))) -> (list any)
+  (if (null specs) nil
+    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+           (args (if (equal m "cuda_fp8_lt")
+                   (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2"
+                         "--out-obj" (sh/path-join dir "fp8.o") "--opt-notes" "--json" "--fail-on-opt-fallback")
+                   (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
+                         "--opt-notes" "--json" "--fail-on-opt-fallback"))))
+      (cons (vec m args nil nil 300) (jobs dir (cdr specs))))))
+
+;; Require the sorted target names and status records to agree one for one.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((name (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
+           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+
+;; A timeout, a compiler error and bad JSON need different, readable diagnostics.
+(def- job-error ((m str) (r any)) -> str
+  (cond ((fx= (at r 1) 124) (cat m ": optimizer check timed out after 300s"))
+        ((not (fx= (at r 1) 0)) (cat m ": optimizer check exited " (str (at r 1)) ": " (at r 3) (at r 2)))
+        (t (cat m ": optimizer check returned malformed JSON: " (at r 2)))))
+
+;; Fail closed on compiler errors, missing jobs, malformed JSON or fallback.
+(def- verify ((specs (list (list str))) (rs (list any))) -> bool
+  (if (null specs) (check "extra result" (null rs))
+    (let* ((spec (car specs)) (m (car spec)) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (job-error m r) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check (job-error m r) (eq (car doc) 'ok)))
+           (notes (get (cdr doc) "opt_notes")))
+      (check m (and (fx= (get notes "target_bailout_count") 0)
+                    (active m (cdr spec) (get notes "targets") (get notes "target_status") 0)))
+      (verify (cdr specs) (cdr rs)))))
+
+;; Length and byte hash of every PTX module and backward AST, in corpus order.
+(def- hashes-expected () -> (list any) '((11706 2303492050512461) (12105 2713441626290293) (4006 867225372922591) (6039 1500805975689095) (12886 3358732987809581) (12205 3866289800222734) (12445 1618961894580791) (18712 35748197785161) (18712 3358925740196026) (10912 236313504121156) (11622 1480531559163025) (11630 4192274938043693) (24793 15593893492857) (27359 1610246898848690) (21399 2341562843937144) (18679 1237630867484728) (23687 1958757231071445) (26199 964245060595911) (17737 4382114350517583) (20259 3425629273802888) (12780 896104138736145) (12765 3083351893699006) (3275 3477498108956966) (13739 2059763059965700) (13678 3405285289110342) (2152 2085770387165487) (9879 4218725520633805) (6817 3402550799777691) (6776 3585413618490253) (4721 657365521871617) (13631 3635506435050909) (21616 2835174650972120) (4884 2241514666179427) (14424 1866146840820607) (11822 714590801858103) (7760 3156677743202241)))
+;; Exact wire log for the graph, cuBLASLt and checkpoint calls, in order.
+(def- wire-expected () -> (list str) '("PING" "CGRAPH_BEGIN" "CGRAPH_END" "ALLOC f32 12" "ALLOC bool 0" "ALLOC u64 3" "CGRAPH_RUN 4242 1 3" "CGRAPH_RUN 4242 0 2" "CGRAPH_RUN_MANY 4242 0 5" "COPY_INTO 1 2" "GEMM_INTO 1 2 3 4 5 6 1 0" "BMM_INTO 1 2 3 7 4 5 6 0 1" "TBE_FWD 1 2 3 4 5 64 7 128 256 9 1" "TBE_BWD_ADAGRAD 1 2 3 4 5 6 7 8 9 10 11 12 64 7 128 256 9 0 1024 500 0.5 0.001" "DLRM_INTERACT_FWD 1 2 3 4 64 7 128 21" "DLRM_INTERACT_BWD 1 2 3 64 7 128 21" "BIAS_RELU_FWD 1 2 3 64 128 1" "RELU_BIAS_BWD 1 2 3 4 64 128 0" "BCE_FWD_BWD 1 2 3 4 64 2.5" "HINGE_FWD_BWD 1 2 3 4 5 64 0.25" "ADAM_ADVANCE 9 0.9 0.999" "ADAM_STEP 1 2 3 4 9 0.001 0.9 0.999 1.0e-8 0.01 0" "COPY_2D_TO_3D 1 2 64 7 128 3" "COPY_3D_TO_2D 2 1 64 7 128 3" "COPY_2D_SLICE 1 2 64 256 8 128 4 32" "COPY_2D_SLICE 1 2 64 256 8 128 4 32 0.75" "CGRAPH_FREE 4242" "CGRAPH_FREE 999901" "CGRAPH_FREE 999902" "CGRAPH_FREE 999903" "ALLOC f32 999904" "ALLOC f32 999905" "ALLOC f32 999906" "LT_GEMM_PREPARE bias_tf32 1 2 3 4 5 6 1 0 7 0" "LT_GEMM_PREPARE bgrada 1 2 3 4 5 6 0 1 7 0" "LT_GEMM none 1 2 3 4 5 6 1 0 0 0" "LT_GEMM bias 1 2 3 4 5 6 0 0 7 0" "LT_GEMM relu_bias 1 2 3 4 5 6 0 0 7 0" "LT_GEMM gelu_bias 1 2 3 4 5 6 0 0 7 0" "LT_GEMM relu_aux_bias 1 2 3 4 5 6 1 1 7 8" "LT_GEMM gelu_aux_bias 1 2 3 4 5 6 1 1 7 8" "LT_GEMM bgradb 1 2 3 4 5 6 0 1 7 0" "LT_GEMM bgrada 1 2 3 4 5 6 1 0 7 0" "LT_GEMM drelu_bgrad 1 2 3 4 5 6 0 0 7 8" "LT_GEMM dgelu_bgrad 1 2 3 4 5 6 0 0 7 8" "LT_GEMM_ACC_PREPARE silu_bias 1 2 3 4 5 6 7 1 0 8" "LT_GEMM_ACC none 1 2 3 4 5 6 7 0 1 0" "LT_GEMM_ACC bias 1 2 3 4 5 6 7 0 0 8" "LT_GEMM_ACC relu_bias 1 2 3 4 5 6 7 0 0 8" "LT_GEMM_ACC gelu_bias 1 2 3 4 5 6 7 0 0 8" "LT_GEMM none 999901 2 3 4 5 6 0 0 0 0" "LT_GEMM none 999902 2 3 4 5 6 0 0 0 0" "LT_GEMM none 999903 2 3 4 5 6 0 0 0 0" "LT_GEMM_ACC none 999901 2 3 4 5 6 7 0 0 0" "LT_GEMM_ACC none 999903 2 3 4 5 6 7 0 0 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0"))
+
+;; Run every check. Hashes cover the whole corpus; the readable checks pin
+;; plans, wire lines, guards and error order directly where a mutant would hide.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let ((xs (ptxs)))
+    (check "ptx substrings" (ptx-substrings-ok xs))
+    (check "sm_90 f32 reduce" (has-all (fd/ffd-reduce-ptx "sm_90" 'f32)
+      (list ".version 8.5" ".target sm_90" ".visible .entry ffd_splitk_reduce_f32(" ") {\n  .reg .pred %p<4>;")))
+    (check "hashes" (equal (append (hss xs nil) (hss (basts-str) nil)) (hashes-expected))))
+  (check "structured" (equal (hs (format-sexp (corpus))) '(8646 1565468550130803)))
+  (check "errors" (equal (errs) '(("sb-gemm0" #(err "sb-gemm-launch-line: invalid (M, N, K)")) ("sb-gemm-big" #(err "sb-gemm-launch-line: invalid (M, N, K)")) ("sb-bn4" #(err "sb-gemm-bn4-launch-line: invalid (M, N, K)")) ("sb-sig" #(err "sb-sig-launch-line: invalid (M, K)")) ("sb-tbe-d" #(err "sb-tbe-u8-launch-line: invalid (B, T, R, D)")) ("fd-dt" #(err "cuda_fused_flash_decode: bad dt u8")) ("fd-arch" #(err "cuda_fused_flash_decode: bad arch sm_70")) ("fd-both" #(err "cuda_fused_flash_decode: bad dt u8")) ("fd-gqa4-arch" #(err "cuda_fused_flash_decode: bad arch sm_70")) ("fd-reduce-both" #(err "cuda_fused_flash_decode: bad dt u8")) ("fd-all-arch" #(err "cuda_fused_flash_decode: bad arch bogus")) ("fd-plan-cfg" #(err "cuda_fused_flash_decode: batch must be in [1, 1024]")) ("fd-plan-ref" #(err "ffd: missing input ref for q")) ("fd-plan-kid" #(err "ffd: missing kernel id for ffd_splitk_tcf_paged_d128_bf16")) ("fd-compile-arch" #(err "cuda_fused_flash_decode: bad arch sm_70")) ("tc-dt" #(err "cuda_fused_flash_decode_tc: bad dt")) ("tc-arch" #(err "cuda_fused_flash_decode_tc: bad arch sm_70")) ("tc-both" #(err "cuda_fused_flash_decode_tc: bad dt")) ("tc-reduce-both" #(err "cuda_fused_flash_decode_tc: bad dt")) ("tc-name" #(err "cuda_fused_flash_decode_tc: bad dt")) ("ck-dtype" #(err "accum-microbatches!: expected floating-point gradients and loss")))))
+  (check "tc plan" (equal (fplan (fc 'bf16 2 8 2 128 1024 4 0.0 t 16))
+    '(t ("ALLOC f32 8192 UNINIT" "ALLOC f32 64 UNINIT" "ALLOC bf16 2048 UNINIT" "ALLOC f32 16 UNINIT" "KERNEL_LAUNCH 3 4 2 2 128 1 1 0 13 r:bf16:h:1 r:bf16:h:2 r:bf16:h:3 r:i32:h:4 w:f32:r:0 w:f32:r:1 s:u32:2 s:u32:8 s:u32:2 s:u32:1024 s:u32:4 s:u32:16 s:f32:0.08838834764831845" "KERNEL_LAUNCH 7 8 2 1 256 1 1 0 8 r:f32:r:0 r:f32:r:1 w:bf16:r:2 w:f32:r:3 s:u32:2 s:u32:8 s:u32:128 s:u32:4") (2 3) ("out" "lse") 2 3)))
+  (let ((rpc (with-mock! rpc-calls!)) (ckp (with-mock! ckpt-calls!)))
+    (check "rpc results" (equal (hs (format-sexp (list (car rpc) (car ckp)))) '(1657 1426609867765656)))
+    (check "wire" (equal (append (cadr rpc) (cadr ckp)) (wire-expected))))
+  (sh/with-temp-dir "m67"
+    (lambda ((dir str)) -> bool
+      (let ((out (run-fp8! dir)))
+        ;; Readable exact fragments: every upload dtype code the stub received for 8 bytes,
+        ;; a too-small and a too-large numel, a mismatched session id, and both i32
+        ;; boundaries of fp8-lt-open for device-id and threads, at and just past each end.
+        (check "fp8 dtype codes" (or (equal out "skipped") (has-in out "((f32 0 500226) (f64 1 600126) (i32 2 700226) (u32 3 800226) (i64 4 900126) (u64 5 1000126) (bool 6 1100826) (f16 7 1200426) (fp16 7 1200426) (bf16 8 1300426) (u8 9 1400826) (e4m3 9 1400826) (e5m2 9 1400826))")))
+        (check "fp8 upload guards" (or (equal out "skipped") (has-in out "((err . \"fp8-lt-upload-bytes: byte length mismatch\") (err . \"fp8-lt-upload-bytes: byte length mismatch\") nil (err . \"fp8-lt-upload-bytes: session is closed\") (ok . 500226))")))
+        (check "fp8 open bounds" (or (equal out "skipped") (has-in out "((ok 12345 7 t) (err . \"fp8-lt-open: device-id out of i32 range\") (ok 12345 7 t) (err . \"fp8-lt-open: device-id out of i32 range\") (ok 12345 7 t) (err . \"fp8-lt-open: threads out of i32 range\") (ok 12345 7 t) (err . \"fp8-lt-open: threads out of i32 range\"))")))
+        (check "fp8" (or (equal out "skipped") (equal (hs out) '(3090 3615664547955448))))
+        (verify (targets) (sh/run-parallel 2 (jobs dir (targets)))))))
+  (print "M67_CPU_OPT_HOT_BATCH21_OK")
+  0)

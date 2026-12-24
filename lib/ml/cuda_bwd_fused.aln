@@ -1,18 +1,15 @@
 ;;; lib/ml/cuda_bwd_fused.aln -- Fused LayerNorm/RMSNorm + Residual & Chained Norm Backward PTX kernels.
-;;;
 ;;; 100% pure (--caps none, 0 !dyn). Synthesizes verified Alien-S-GPU kernels for:
 ;;;   * ln-res-bwd:         Fused LayerNorm + Residual Add backward (dx + dgamma + dbeta in 1 HBM pass)
 ;;;   * rmsnorm-res-bwd:    Fused RMSNorm + Residual Add backward (dx + dgamma in 1 HBM pass)
 ;;;   * chained-ln-bwd:     Fused 2-stage Chained LayerNorm + Residual backward (0 HBM round-trip for d_mid)
 ;;;   * chained-rmsnorm-bwd: Fused 2-stage Chained RMSNorm + Residual backward (0 HBM round-trip for d_mid)
 ;;;   * vec4 (u64) fast paths for 16-bit (bf16/f16) tensors when cols % 4 == 0
-;;;
 ;;; All kernels use 1-warp (32-thread) CTAs with warp-shuffle reductions, IEEE (/ 1.0 (sqrt ...))
 ;;; reciprocal standard deviation, shared-memory per-CTA weight-gradient accumulation (1 atomic-add
 ;;; per column per CTA), and race-free row-pair ownership for odd cols in 16-bit storage.
 ;;; Odd-length 16-bit masked RMW relies on 4-byte-aligned device allocation padding (all alien-ml-rt
 ;;; CUDA buffers are 256-byte padded).
-
 (module ml.cuda_bwd_fused
   (import ml.gpu_fe :as fe)
   (import ml.gpu_ir :as ir)
@@ -45,9 +42,7 @@
         ((fx< units cap) units)
         (t cap))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small AST helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Butterfly sum of f32 variable v across all 32 warp lanes.
   (def- warp-sum-stmts ((v sym)) -> (list any)
@@ -201,11 +196,10 @@
   (def- grad-accum-scalar4 ((sname sym) (gname sym) (vals (list any))) -> (list any)
     (stmts4 (lambda ((i i64)) (grad-accum-stmt sname gname (off-expr 'c0 i 1) (nth i vals)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared Odd-Width Row-Pair & Scalar Stats Helpers (Single-Stage & Chained)
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes LN stats (mu, inv-s, m1, m2) into mutable locals for a row at ebase.
+  ;; @opt-hot
   (def- ln-mut-stats ((dt sym) (xbuf sym) (gbuf sym) (dy-kind sym) (sfx str)) -> (list any)
     (let* ((sv (sym (cat "sum" sfx))) (ssv (sym (cat "ss" sfx)))
            (s1v (sym (cat "s1" sfx))) (s2v (sym (cat "s2" sfx)))
@@ -238,6 +232,7 @@
               `(set! ,m2v (* ,s2v inv-d))))))
 
   ;; Computes RMSNorm stats (inv-r, coef) into mutable locals for a row at ebase.
+  ;; @opt-hot
   (def- rms-mut-stats ((dt sym) (xbuf sym) (gbuf sym) (dy-kind sym) (sfx str)) -> (list any)
     (let* ((ssv (sym (cat "ss" sfx))) (dotv (sym (cat "dot" sfx)))
            (irv (sym (cat "inv-r" sfx))) (cv (sym (cat "coef" sfx)))
@@ -256,6 +251,7 @@
               `(set! ,cv (* (* ,irv ,irv) (* ,dotv inv-d)))))))
 
   ;; Computes one scalar odd/chained element into out-var and accumulates weight grads.
+  ;; @opt-hot
   (def- mut-elem-expr ((is-ln bool) (chained bool) (dt sym) (c-expr any) (out-var sym)) -> any
     (let ((ld (if chained (lambda ((b sym) (ix any)) (load-elem dt b ix))
                 (lambda ((b sym) (ix any)) (half-load-elem dt b ix)))))
@@ -354,9 +350,7 @@
            (sync-threads)
            (set! pidx (+ pidx stride))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1 & 2. Single-Stage Norm + Residual Add Backward (LN & RMSNorm, f32/u32/u64)
-  ;; ---------------------------------------------------------------------------
 
   ;; FP32 body for one row of LayerNorm or RMSNorm + Residual Add backward.
   (def- norm-res-row-f32 ((is-ln bool)) -> any
@@ -471,6 +465,7 @@
            (set! row (+ row stride))))))
 
   ;; Unified single-stage LN or RMSNorm + Residual Add backward kernel AST (f32/bf16/f16).
+  ;; @opt-hot
   (def- norm-res-bwd-ast ((is-ln bool) (dt sym)) -> any
     (let* ((sty (if (bwd-half-dt-p dt) 'u32 'f32))
            (kname (sym (cat (if is-ln "ln_res_bwd_" "rmsnorm_res_bwd_") (str dt))))
@@ -502,9 +497,7 @@
                ,(smem-flush-stmt 'sdg 'dgamma)
                ,@(if is-ln (list (smem-flush-stmt 'sdb 'dbeta)) nil)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared Vec4 (u64) Row-Body Generators (Single-Stage & Chained Stage 1 / 2)
-  ;; ---------------------------------------------------------------------------
 
   ;; Unified u64 vec4 LayerNorm row body for mode in {'single, 'stage2, 'stage1}.
   (def- ln-vec4-row-body ((dt sym) (mode sym)) -> any
@@ -726,11 +719,10 @@
   ;; Synthesizes the u64 4-element-vectorized 16-bit RMSNorm + Residual Add backward kernel (cols % 4 == 0).
   (def rmsnorm-res-bwd-vec4-ast ((dt sym)) -> any (norm-res-bwd-vec4-ast nil dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Fused Chained 2-Stage Norm + Residual Block Backward (LN & RMSNorm)
-  ;; ---------------------------------------------------------------------------
 
   ;; Stage 2 backward into smid[0..width-1], accumulating dg2 (and db2 for LN), for row at ebase.
+  ;; @opt-hot
   (def- chained-stage2 ((is-ln bool) (dt sym)) -> any
     (if is-ln
       `(let ((sum f32 0.0) (ss f32 0.0) (s1 f32 0.0) (s2 f32 0.0))

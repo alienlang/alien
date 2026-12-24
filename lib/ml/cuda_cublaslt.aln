@@ -3,7 +3,6 @@
 ;;; dtype. Positive dimensions M, N, K describe op(A) [M,K], op(B) [K,N], and D [M,N].
 ;;; Prepare each GEMM outside CUDA Graph capture or first launch it normally to
 ;;; populate the session's heuristic cache. Keep captured slots live through replay.
-
 (module ml.cuda_cublaslt
   (import str :as s)
   (import ml.runtime :as rt)
@@ -15,6 +14,7 @@
           lt-gemm-bgradb! lt-gemm-bgrada! lt-gemm-drelu-bgrad! lt-gemm-dgelu-bgrad!)
 
   ;; Sends a GEMM command and checks that the empty success reply matches its request.
+  ;; @opt-hot
   (def- lt-rpc! ((sess rt/RtSession) (verb str) (ep str) (a i64) (b i64) (d i64)
                 (m i64) (n i64) (k i64) (ta bool) (tb bool) (bias i64) (aux i64))
     -> (pair sym any) (!io !net !try)
@@ -33,6 +33,7 @@
 
   ;; Prepares a cache entry without writing outputs. Tuning may read inputs and wait on the stream.
   ;; Pass initialized inputs and 0 for unused bias and aux slots. ep may carry a "_tf32" suffix (e.g. "bgrada_tf32").
+  ;; @opt-hot
   (def lt-gemm-prepare! ((sess rt/RtSession) (ep str) (a i64) (b i64) (d i64)
                        (m i64) (n i64) (k i64) (ta bool) (tb bool) (bias i64) (aux i64))
     -> (pair sym any) (!io !net !try)
@@ -99,6 +100,7 @@
     (lt-rpc! sess "LT_GEMM" "drelu_bgrad" a b d m n k ta tb dbias aux))
 
   ;; Sends a beta=1.0 accumulating GEMM command and checks that the reply matches its request.
+  ;; @opt-hot
   (def- lt-acc-rpc! ((sess rt/RtSession) (verb str) (ep str) (a i64) (b i64) (c i64) (d i64)
                     (m i64) (n i64) (k i64) (ta bool) (tb bool) (bias i64))
     -> (pair sym any) (!io !net !try)

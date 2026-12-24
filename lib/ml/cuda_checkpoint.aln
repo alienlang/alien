@@ -1,10 +1,8 @@
 ;;; GPU activation rematerialization and streaming microbatch training.
-;;;
 ;;; A checkpoint function builds a pure Tensor graph from its parameters and one
 ;;; activation. It must recompute the same graph in backward. For stochastic
 ;;; layers, capture a fixed per-invocation RNG key in the function closure.
 ;;; Use one training operation at a time per runtime session.
-
 (module ml.cuda_checkpoint
   (import ml.autograd :as ag)
   (import ml.exec_rt :as xrt)
@@ -53,6 +51,7 @@
       (ag/tree-map-with-path (lambda ((path str) (_leaf ten/Tensor)) (get by-path path)) tree)))
 
   ;; Pairs canonical leaf paths with outputs in lowering order.
+  ;; @opt-hot
   (def- bind-leaves ((paths (list (pair str ten/Tensor))) (outputs (list ten/Tensor))
                      (acc (map str ten/Tensor))) -> (map str ten/Tensor)
     (if (null paths)
@@ -64,6 +63,7 @@
     (replace-leaves tree (require-ok (xrt/ml-run! sess (ag/tree-leaves tree) donate))))
 
   ;; Collects runtime handles without walking through the Tensor metadata.
+  ;; @opt-hot
   (def- leaf-handles ((leaves (list ten/Tensor)) (acc (list i64))) -> (list i64)
     (if (null leaves)
       acc
@@ -109,6 +109,7 @@
     (run-backward! sess layer x dy nil))
 
   ;; Collects the remaining owned boundary handles without following layer parameters.
+  ;; @opt-hot
   (def- (owned-boundaries !e) ((saved (list (Boundary !e))) (acc (list ten/Tensor))) -> (list ten/Tensor)
     (if (null saved)
       acc
@@ -116,6 +117,7 @@
         (owned-boundaries (cdr saved) (if (boundary-owned b) (cons (boundary-input b) acc) acc)))))
 
   ;; Consumes boundaries in reverse order while returning gradients in layer order.
+  ;; @opt-hot
   (def- (backward-layers! !e) ((sess rt/RtSession) (saved (list (Boundary !e))) (dy ten/Tensor)
                                (loss ten/Tensor) (grads (list any))) -> (pair sym any) (!io !fs !net !try !e)
     (if (null saved)
@@ -144,6 +146,7 @@
           (backward-layers! sess saved (cadr pair) (car pair) nil)))))
 
   ;; Realizes detached forward boundaries and leaves runtime scratch local to each phase.
+  ;; @opt-hot
   (def- (forward-layers! !e) ((sess rt/RtSession) (layers (list (CheckpointLayerOf !e))) (x ten/Tensor) (owned bool)
                               (loss-fn (fn (ten/Tensor) ten/Tensor !e)) (saved (list (Boundary !e)))) -> (pair sym any) (!io !fs !net !try !e)
     (if (null layers)
@@ -218,6 +221,7 @@
       (lambda (result) (tree-handles (cdr result)))))
 
   ;; Retains one running mean across microbatches, freeing each iteration's device data.
+  ;; @opt-hot
   (def- (accum-loop! !e) ((sess rt/RtSession) (n i64) (step (fn (i64) (pair sym any) !e))
                           (idx i64) (mean any) (total f64)) -> (pair sym any) (!io !fs !net !try !e)
     (if (fx= idx n)

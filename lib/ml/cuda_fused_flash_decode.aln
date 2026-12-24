@@ -1,10 +1,8 @@
 ;;; lib/ml/cuda_fused_flash_decode.aln -- Pure-Alien Fused Split-K Flash-Decoding Attention (m41).
-;;;
 ;;; 100% pure (--caps none, zero C edits, zero dynamic effects, 0 bra-dot-uni, 0 stack/spills/atomics).
 ;;; 24 PTX kernels x sm_80/sm_90: TensorCore GQA 1..8 D=128 (via ml.cuda_fused_flash_decode_tc),
 ;;; general Split-K SIMT attention (D in [16, 256], optional tanh softcap, contiguous or paged KV),
 ;;; SIMT GQA-4 D=128 BF16 fallback, and exact 2-warp parallel LSE-rescaled split reduction.
-
 (module ml.cuda_fused_flash_decode
   (import ml.cuda_moe_route_fused :as mr)
   (import common_util :as _cu)
@@ -40,6 +38,7 @@
     (if (or (equal arch "sm_80") (equal arch "sm_90")) t (error (cat "cuda_fused_flash_decode: bad arch " arch))))
 
   ;; Return "" if c is valid, else diagnostic string.
+  ;; @opt-hot
   (def ffd-cfg-ok ((c FlashDecodeCfg)) -> str
     (let ((dt (flashdecodecfg-dt c)) (b (flashdecodecfg-batch c)) (hq (flashdecodecfg-n-q-heads c))
           (hkv (flashdecodecfg-n-kv-heads c)) (d (flashdecodecfg-head-dim c)) (tkv (flashdecodecfg-kv-len c))
@@ -115,6 +114,7 @@
           (cat "  shl.b32 %r42, " r1 ", 16; mov.b32 " f2 ", %r42; and.b32 %r43, " r1 ", 0xffff0000; mov.b32 " f3 ", %r43;")))
 
   ;; Emit SIMT GQA-4 D=128 BF16 fallback kernel PTX for arch.
+  ;; @opt-hot
   (def ffd-gqa4-ptx ((arch str)) -> str
     (au/join-nl
       (au/cat-lines
@@ -157,6 +157,7 @@
           (au/raw-s "  fma.rn.f32 %f20, %f7, %f8, %f20; fma.rn.f32 %f21, %f7, %f9, %f21;|  fma.rn.f32 %f22, %f7, %f10, %f22; fma.rn.f32 %f23, %f7, %f11, %f23;|L_G4_JNX:|  add.u32 %r34, %r34, 1; bra L_G4_J;|L_G4_TNX:|  add.u32 %r19, %r19, 8; setp.ge.u32 %p0, %r19, %r20; @%p0 bra L_G4_ST;|  bar.sync 0; mov.u32 %r45, %r46; bra L_G4_TILE;|L_G4_ST:|  cp.async.wait_group 0;|  mad.lo.u32 %r31, %r13, %r6, %r9;|  setp.gtu.f32 %p3, %f15, 0f00000000; mov.f32 %f9, 0f00000000; mov.f32 %f8, 0fff800000;|  @!%p3 bra L_G4_WR;|  div.rn.f32 %f9, 0f3f800000, %f15; lg2.approx.f32 %f8, %f15; fma.rn.f32 %f8, %f8, 0f3f317218, %f14;|L_G4_WR:|  mul.f32 %f20, %f20, %f9; mul.f32 %f21, %f21, %f9; mul.f32 %f22, %f22, %f9; mul.f32 %f23, %f23, %f9;|  mul.wide.u32 %rd26, %r31, 512; mul.wide.u32 %rd27, %r23, 16; add.u64 %rd26, %rd26, %rd27; add.u64 %rd26, %rd8, %rd26;|  st.global.v4.f32 [%rd26], {%f20, %f21, %f22, %f23};|  setp.ne.u32 %p0, %r23, 0; @%p0 bra L_G4_RET;|  mul.wide.u32 %rd28, %r31, 4; add.u64 %rd28, %rd10, %rd28; st.global.f32 [%rd28], %f8;|L_G4_RET:|  ret; }")))))
 
   ;; Emit parallel 2-warp LSE + 4x-unrolled Split-K reduction kernel for dt.
+  ;; @opt-hot
   (def ffd-reduce-ptx ((arch str) (dt sym)) -> str
     (check-dt! dt)
     (let ((sh (_cu/elem-shift dt)) (mk (_cu/elem-mask dt)))
@@ -277,6 +278,7 @@
       (make-ffdplan (reverse (mr/mpe-rev p6)) oregs onames (_cu/zip-reg-map onames oregs (map)))))
 
   ;; Loads a list of FfdKernel descriptors via effect-polymorphic load-k.
+  ;; @opt-hot
   (def- (load-ks! !e)
     ((load-k (fn (str str i64) (pair sym any) !e)) (ks (list FfdKernel)) (acc (map str i64))) -> (pair sym any) !e
     (if (null ks) (cons 'ok acc)

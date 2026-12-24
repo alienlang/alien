@@ -1,10 +1,8 @@
 ;;; lib/ml/cuda_fused_flash_decode_tc.aln -- Pure-Alien TensorCore mma.sync.m16n8k16
 ;;; GQA 1..8 D=128 BF16/FP16 Contiguous & Paged Split-K Flash-Decoding + 8-Warp Reduce Kernels.
-;;;
 ;;; 100% pure (--caps none, zero dynamic effects, 0 bra-dot-uni, 0 stack/spills/atomics). Emits 4-warp 2-pair
 ;;; (block=128) and 2-warp 1-pair (block=64) branchless fast and tail-safe general TensorCore
 ;;; Split-K kernels plus an 8-warp 1-barrier overlapped-load FP32-partial split-K reduce kernel.
-
 (module ml.cuda_fused_flash_decode_tc
   (import common_util :as _cu)
   (import ml.cuda_attn_util :as au)
@@ -48,6 +46,7 @@
           (cat "  shl.b64 %rd30, " req ", " (str eshift) "; add.u64 %rd30, " rp ", %rd30; setp.lt.u64 %p1, %rd30, " rp "; or.pred %p0, %p0, %p1; @%p0 trap;")))
 
   ;; Emit Q register load sequence overlapping primed K0/V0/K1 cp.async transfers.
+  ;; @opt-hot
   (def- emit-load-q () -> (list str)
     (append
       (au/raw-s "  mul.lo.u32 %r10, %r18, %r4; add.u32 %r10, %r10, %r22; mad.lo.u32 %r13, %r11, %r2, %r10;|  mul.wide.u32 %rd17, %r13, 256; shl.b32 %r46, %r32, 7; shl.b32 %r47, %r23, 2; add.u32 %r46, %r46, %r47;|  cvt.u64.u32 %rd18, %r46; add.u64 %rd17, %rd17, %rd18; add.u64 %rd17, %rd0, %rd17;")
@@ -61,6 +60,7 @@
     (au/raw-s (cat "  add.u32 %r44, %r36, " slotreg ";|  cp.async.cg.shared.global [%r44+0],    [" gptr "+0],    16;|  cp.async.cg.shared.global [%r44+2048], [" gptr "+2048], 16;|  xor.b32 %r44, %r44, 64;|  cp.async.cg.shared.global [%r44+1024], [" gptr "+1024], 16;|  cp.async.cg.shared.global [%r44+3072], [" gptr "+3072], 16;")))
 
   ;; Emit fast-path or partial-tail cp.async tile load into ring slot offset slotreg for L_GEN.
+  ;; @opt-hot
   (def- emit-cp-slot ((tag str) (slotreg str) (treg str) (gptr str)) -> (list str)
     (let ((lt (cat "L_CPT_" tag)) (ld (cat "L_CPD_" tag)) (l0 (cat "L_TL_" tag)))
       (au/cat-lines
@@ -154,6 +154,7 @@
             (au/raw-s (cat "  or.b32 %r46, %r32, %r23; setp.ne.u32 %p0, %r46, 0; @%p0 bra L_TC_EB;|  mov.u32 %r46, sm_kv; shl.b32 %r47, %r25, 5; add.u32 %r46, %r46, %r47;|  shl.b32 %r47, %r22, 2; add.u32 %r46, %r46, %r47;|  st.shared.f32 [%r46+8704], %f14; st.shared.f32 [%r46+8768], %f15;|L_TC_EB:|  bar.sync 0;|  ld.param.u64 %rd8, [" po "]; ld.param.u64 %rd10, [" pl "];|  ld.param.u32 %r2, [sHq]; ld.param.u32 %r3, [sHkv]; ld.param.u32 %r6, [sS];|  sub.u32 %r46, %r3, 1; and.b32 %r47, %r3, %r46; setp.ne.u32 %p0, %r47, 0; @%p0 bra L_EP_DG;|  bfind.u32 %r46, %r3; shr.u32 %r4, %r2, %r46; bra L_EP_DGD;|L_EP_DG: div.u32 %r4, %r2, %r3;|L_EP_DGD: mov.u32 %r9, %ctaid.x; mov.u32 %r18, %ctaid.y; mov.u32 %r11, %ctaid.z;|  mov.u32 %r45, sm_kv; shr.u32 %r44, %r12, 5;|L_TC_ELP:|  setp.ge.u32 %p0, %r44, %r4; @%p0 bra L_TC_RET;|  shl.b32 %r47, %r44, 2; add.u32 %r46, %r45, %r47;|  ld.shared.f32 %f2, [%r46+8704]; ld.shared.f32 %f3, [%r46+8736];|  ld.shared.f32 %f6, [%r46+8768]; ld.shared.f32 %f7, [%r46+8800];|  max.NaN.f32 %f10, %f2, %f3;|  setp.gtu.f32 %p1, %f6, 0f00000000; sub.f32 %f2, %f2, %f10; ex2.approx.f32 %f2, %f2; selp.f32 %f2, %f2, 0f00000000, %p1;|  setp.gtu.f32 %p1, %f7, 0f00000000; sub.f32 %f3, %f3, %f10; ex2.approx.f32 %f3, %f3; selp.f32 %f3, %f3, 0f00000000, %p1;|  mul.f32 %f15, %f2, %f6; fma.rn.f32 %f15, %f3, %f7, %f15;|  setp.gtu.f32 %p3, %f15, 0f00000000; mov.f32 %f13, 0f00000000; mov.f32 %f12, 0fff800000;|  @!%p3 bra L_TC_EZ;|  div.rn.f32 %f13, 0f3f800000, %f15; lg2.approx.f32 %f12, %f15; add.f32 %f12, %f12, %f10; mul.f32 %f12, %f12, 0f3f317218;|L_TC_EZ:|  mul.lo.u32 %r46, %r44, 544; shl.b32 %r47, %r15, 4; add.u32 %r46, %r46, %r47; add.u32 %r46, %r45, %r46;|  mov.f32 %f16, 0f00000000; mov.f32 %f17, 0f00000000; mov.f32 %f18, 0f00000000; mov.f32 %f19, 0f00000000;|  setp.eq.f32 %p0, %f2, 0f00000000; @%p0 bra L_TC_MP1;|  ld.shared.v4.f32 {%f20, %f21, %f22, %f23}, [%r46];|  fma.rn.f32 %f16, %f2, %f20, %f16; fma.rn.f32 %f17, %f2, %f21, %f17; fma.rn.f32 %f18, %f2, %f22, %f18; fma.rn.f32 %f19, %f2, %f23, %f19;|L_TC_MP1:|  setp.eq.f32 %p0, %f3, 0f00000000; @%p0 bra L_TC_MPD;|  ld.shared.v4.f32 {%f20, %f21, %f22, %f23}, [%r46+4352];|  fma.rn.f32 %f16, %f3, %f20, %f16; fma.rn.f32 %f17, %f3, %f21, %f17; fma.rn.f32 %f18, %f3, %f22, %f18; fma.rn.f32 %f19, %f3, %f23, %f19;|L_TC_MPD:|  mul.f32 %f16, %f16, %f13; mul.f32 %f17, %f17, %f13; mul.f32 %f18, %f18, %f13; mul.f32 %f19, %f19, %f13;|  mul.lo.u32 %r10, %r18, %r4; add.u32 %r10, %r10, %r44; mad.lo.u32 %r13, %r11, %r2, %r10; mad.lo.u32 %r31, %r13, %r6, %r9;|  mul.wide.u32 %rd26, %r31, 512; mul.wide.u32 %rd27, %r15, 16; add.u64 %rd26, %rd26, %rd27; add.u64 %rd26, %rd8, %rd26;|  st.global.v4.f32 [%rd26], {%f16, %f17, %f18, %f19};|  setp.ne.u32 %p0, %r15, 0; @%p0 bra L_TC_ELN;|  mul.wide.u32 %rd28, %r31, 4; add.u64 %rd28, %rd10, %rd28; st.global.f32 [%rd28], %f12;|L_TC_ELN:|  add.u32 %r44, %r44, 4; bra L_TC_ELP;|L_TC_RET:|  ret; }")))))))
 
   ;; Emit entry header and fail-closed geometry/bounds/buffer checks.
+  ;; @opt-hot
   (def- emit-entry-hdr ((arch str) (dt sym) (paged bool) (npairs i64) (fast-only bool)) -> (list str)
     (let* ((nthr (fx* npairs 64)) (smem-kv (fx* 3 (fx* npairs 4096))) (smem-s (fx* npairs 256))
            (nm (cond ((fx= npairs 1) (if fast-only (ffd-tc2w-fast-name dt paged) (ffd-tc2w-name dt paged)))
@@ -200,6 +201,7 @@
           (list (cat "  mov.u32 %r29, 0; mov.u32 %r31, " (str slot-b) "; mov.u32 %r33, " (str (fx* 2 slot-b)) ";"))))))
 
   ;; Emit branchless full-tile fast path (L_FAST).
+  ;; @opt-hot
   (def- emit-fast-path ((mdt str) (paged bool) (npairs i64)) -> (list str)
     (let ((step-b (str (fx* (fx* npairs 16) 256))))
       (au/cat-lines
@@ -231,6 +233,7 @@
           (au/raw-s "L_F_NK:|  cp.async.commit_group;|  mov.u32 %r46, %r29; mov.u32 %r29, %r33; mov.u32 %r33, %r31; mov.u32 %r31, %r46;|  bra L_FAST;")))))
 
   ;; Emit tail- and odd-tile-safe general loop (L_GEN).
+  ;; @opt-hot
   (def- emit-gen-path ((mdt str) (paged bool) (npairs i64)) -> (list str)
     (let* ((step-tok (fx* npairs 16)) (step-b (str (fx* step-tok 256))))
       (au/cat-lines
@@ -290,6 +293,7 @@
                    "|  fma.rn.f32 %f8, %f7, %f16, %f8; fma.rn.f32 %f9, %f7, %f17, %f9; fma.rn.f32 %f10, %f7, %f18, %f10; fma.rn.f32 %f11, %f7, %f19, %f11;|  fma.rn.f32 %f8, %f20, %f24, %f8; fma.rn.f32 %f9, %f20, %f25, %f9; fma.rn.f32 %f10, %f20, %f26, %f10; fma.rn.f32 %f11, %f20, %f27, %f11;|  fma.rn.f32 %f8, %f21, %f28, %f8; fma.rn.f32 %f9, %f21, %f29, %f9; fma.rn.f32 %f10, %f21, %f30, %f10; fma.rn.f32 %f11, %f21, %f31, %f11;")))
 
   ;; Emit 8-warp 1-barrier overlapped-load TensorCore split-K reduce PTX for bf16 or f16.
+  ;; @opt-hot
   (def ffd-tc-reduce-ptx ((arch str) (dt sym)) -> str
     (let ((mdt (mma-dt dt)))
       (au/join-nl
