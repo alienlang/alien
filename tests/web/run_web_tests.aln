@@ -61,6 +61,16 @@
              "--caps" "none" "--gc-size" "65536" "--file" (cat "tests/web/" name ".aln") "--run" "main")
        nil root 120))
 
+;; Programs whose own definitions shadow builtins: -O2, -O1, -Os and a 64 KiB GC nursery.
+(def- shadow-jobs ((root str) (names (list str))) -> (list web-job)
+  (if (null names) nil
+    (let* ((name (car names)) (marker (cat "PASS " name))
+           (caps (list "--caps" "none")))
+      (cons (pure-job root name marker)
+        (cons (aln-job-opt root name "-O1" caps "main" marker nil 120)
+          (cons (aln-job-opt root name "-Os" caps "main" marker nil 120)
+            (cons (gc64k-pure-job root name marker) (shadow-jobs root (cdr names)))))))))
+
 ;; Pure suites and the upload memory check (which only needs a procfs read).
 (def- pure-jobs ((root str)) -> (list web-job)
   (append (w7-pure-jobs root (list "w7_http_cond_pure_test" "w7_compress_pure_test"
@@ -90,7 +100,10 @@
         (aln-job-opt root "h1_engine_test" "-O1" (list "--caps" "try") "main" "PASS h1_engine_test" nil 120)
         (aln-job root "h1_engine_test" (list "--caps" "try" "--gc-size" "65536") "main" "PASS h1_engine_test" nil 120)
         ;; The Autobahn suite throws on failure and returns a growing case count.
-        (pure-job root "fuzz_ws_autobahn_test" ""))))
+        (pure-job root "fuzz_ws_autobahn_test" ""))
+    (shadow-jobs root (list "web_ambient_shadow_test" "web_ambient_store_shadow_test"
+                            "web_ambient_str_shadow_test" "web_ambient_u32_shadow_test"
+                            "web_ambient_u64_shadow_test" "web_ambient_fxadd_shadow_test"))))
 
 ;; Run the normal ACR regressions with the entrypoint each suite exports.
 (def- acr-job ((root str) (name str) (entry str) (marker str)) -> web-job

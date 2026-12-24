@@ -168,24 +168,32 @@
   (def- bool-table ()
     '(disabled checked selected readonly required multiple autofocus open))
 
+  ;; Macro-time list of builder-program codes, one per position of tag-table (the longest).
+  ;; Literal: a program's top-level + or fx+ would shadow macro-time counting.
+  (def- code-table ()
+    '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+      32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56))
+
   ;; Macro-time case clauses for one table: each name mapped to its literal markup (open, close, lead and bare
   ;; kinds), to its code (code kind) or, keyed by code, back to the quoted symbol (sym kind).
-  (def- table-clauses (xs i kind)
+  (def- table-clauses (xs codes kind)
     (if (null xs) nil
       (let ((nm (str (car xs))))
         (cons (case kind
                 (open (list (car xs) (cat "<" nm)))
-                (open-code (list i (cat "<" nm)))
+                (open-code (list (car codes) (cat "<" nm)))
                 (close (list (car xs) (cat "</" nm ">")))
                 (lead (list (car xs) (cat " " nm "=\"")))
                 (bare (list (car xs) (cat " " nm)))
-                (code (list (car xs) i))
-                (else (list i (list 'quote (car xs)))))
-              (table-clauses (cdr xs) (+ i 1) kind)))))
+                (code (list (car xs) (car codes)))
+                (else (list (car codes) (list 'quote (car xs)))))
+              (table-clauses (cdr xs) (cdr codes) kind)))))
 
   ;; Expand a constant case dispatch over a literal table, so every lookup returns a preallocated literal.
   (defmacro table-case (x table kind dflt)
-    `(case ,x ,@(table-clauses (case table (tags (tag-table)) (attrs (attr-table)) (else (bool-table))) 0 kind)
+    `(case ,x ,@(table-clauses
+                  (case table (tags (tag-table)) (attrs (attr-table)) (else (bool-table)))
+                  (code-table) kind)
        (else ,dflt)))
 
   ;; "<tag" for an allowlisted tag ("" otherwise), with no allocation (non-acyclic so -O2 keeps one copy).
@@ -1791,9 +1799,12 @@
       (let* ((uid (fx+ base i)) (nm (funcall name-fn uid)) (u (funcall url-fn uid))
              ((sb1 !strbuf) (esc/strbuf-push-i64-fast! sb uid))
              ((sb5 !strbuf) (if (or (fx<= (fx* 6 (fx+ (fx+ (string-length nm) (string-length u)) 2)) room) (esc/html-escaped-fit-p u nm room))
-               (let* (((sb3 !strbuf) (esc/strbuf-push-html-text! (strbuf-push-byte! (strbuf-push-u64! sb1 (u64 7238476739762204476)) 62) nm))
-                      ((sb4 !strbuf) (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! sb3 (u64 7238476739762204476)) (u64 7378429356061834302)) 8765)))
-                 (esc/strbuf-push-safe-url! sb4 u))
+               (let* (((sb2 !strbuf)
+                       (strbuf-push-byte! (esc/push-lit64! sb1 7238476739762204476) 62))
+                      ((sb3 !strbuf) (esc/strbuf-push-html-text! sb2 nm))
+                      ((sb4 !strbuf) (esc/push-lit64! sb3 7238476739762204476))
+                      ((sb5 !strbuf) (esc/push-lit64! sb4 7378429356061834302)))
+                 (esc/strbuf-push-safe-url! (strbuf-push-u16! sb5 8765) u))
                (strbuf-push-str! sb1 "</td><td></td><td><a href=\"#blocked-url"))))
         (table-rows-safe-loop (fx+ i 1) end rows base name-fn url-fn tail-mid tail-last room
           (strbuf-push-str! sb5 (if (fx< (fx+ i 1) rows) tail-mid tail-last))))))

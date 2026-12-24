@@ -1,0 +1,71 @@
+;;; tests/web/web_ambient_str_shadow_test.aln -- A program's own strbuf-push-str! does not
+;;; reach the fixed markup that lib/web writes with word stores. Top-level definitions of a
+;;; program are ambient: they shadow builtins inside imported modules. This program defines a
+;;; strbuf-push-str! that pushes one "?", then checks the status-200 line, "content-length: ",
+;;; the keep-alive framing tail, "#blocked-url" and the cell markup of table page rows.
+;;; Companions: web_ambient_{u32,u64,fxadd,store}_shadow_test.aln, web_ambient_shadow_test.aln.
+;;; Run with:
+;;;   build/alien --lib-dir lib --strict-types -O2 --caps none \
+;;;     --file tests/web/web_ambient_str_shadow_test.aln --run main
+;;;   (also -O1 and --gc-size 65536)
+
+(import result :as res)
+(import web.html :as wh)
+(import web.html_escape :as esc)
+(import web.types :as wt)
+(import web.h1 :as h1)
+
+;; App-local string store: one "?" whatever the string.
+(def strbuf-push-str! ((sb !strbuf) (s str)) -> !strbuf (strbuf-push-byte! sb 63))
+
+;; Abort on the first failing check with its label and output.
+(def- chk ((label str) (got str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL web_ambient_str_shadow_test: " label ": " got))))
+
+;; s starts with a.
+(def- starts-p ((s str) (a str)) -> bool (string-eq-at s 0 a))
+
+;; s ends with z.
+(def- ends-p ((s str) (z str)) -> bool
+  (let ((i (fx- (len s) (len z)))) (and (fx>= i 0) (string-eq-at s i z))))
+
+;; Response head prefix of status st (with or without "content-length: ").
+(def- head-of ((st i64) (bl bool)) -> str
+  (strbuf-to-str (h1/push-head-prefix! st nil bl (strbuf-new 64))))
+
+;; Emitted URL attribute value of a rejected URL.
+(def- blocked-check ((u str)) -> bool
+  (let ((got (strbuf-to-str (esc/strbuf-push-safe-url! (strbuf-new 16) u))))
+    (chk "blocked url" got (equal got "#blocked-url"))))
+
+;; Every row of a two-row page named nm with a rejected URL carries its cell markup.
+(def- page-check ((nm str) (cell str)) -> bool
+  (let* ((got (wh/safehtml-bytes
+                (wh/html-render-table-page-safe "T" 7 2 (lambda ((i i64)) -> str nm)
+                  (lambda ((i i64)) -> str "javascript:x") "go")))
+         (row (cat "</td><td>" cell "</td><td><a href=\"#blocked-url")))
+    (chk "row 7" got (fx>= (string-find got (cat "7" row) 0) 0))
+    (chk "row 8" got (fx>= (string-find got (cat "8" row) 0) 0))))
+
+;; Word-store markup of the head, the framing tail, a whole response, URLs and table rows.
+(def main () -> str
+  (let* ((ok-line "HTTP/1.1 200 OK\r\n") (cl "content-length: ") (lf (bytes-byte 10))
+         (ka "5\r\nconnection: keep-alive\r\n\r\n") (h (head-of 200 nil))
+         (tail (strbuf-to-str (h1/append-framing-tail! nil 5 t (strbuf-new 64)))))
+    (chk "own strbuf-push-str!" ""
+         (equal (strbuf-to-str (strbuf-push-str! (strbuf-new 8) "ab")) "?"))
+    (chk "head 200" h (and (starts-p h ok-line) (ends-p h cl)))
+    (chk "head 200 bodyless" (head-of 200 t) (starts-p (head-of 200 t) ok-line))
+    (chk "head 404" (head-of 404 nil) (ends-p (head-of 404 nil) cl))
+    (chk "ka tail" tail (equal tail ka))
+    (match (h1/web-serialize-h1-response (wt/resp-text 200 "hello") nil t)
+      ((res/Err e) (chk "response" e nil))
+      ((res/Ok w)
+       (chk "response" w (and (starts-p w ok-line) (fx>= (string-find w (cat cl ka) 0) 0)))))
+    (blocked-check "")
+    (blocked-check "javascript:alert(1)")
+    (blocked-check (cat "https://e.x/a" lf))
+    (blocked-check (cat "/a" lf))
+    (page-check "ab" "ab")
+    (page-check "A&B" "A&amp;B")
+    "PASS web_ambient_str_shadow_test"))
