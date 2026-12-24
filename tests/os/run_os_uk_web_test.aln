@@ -427,11 +427,13 @@
          (check-zc-tso-template-parity work)
          (check-tx-publish-early-unit work)
          (check-rtt-inline-and-emit-copy-unit work)
+         (check-w7l-copy-and-emit-unit work)
          (check-local-w4-fallback-guards work)
          (check-vmm-sys-zero-libc work)
          (check-vmm-uapi-static-asserts work)
          (check-vmm-sys-unit work)
-         (check-vmm-stateful-unit work))))
+         (check-vmm-stateful-unit work)
+         (check-w7l-halt-fast-recheck-unit work))))
 
 ;; Host-linked unit test of the AlienOS PAL page allocator (uk_os.o): recycled pages (whole, partial-middle and
 ;; multi-page) come back strictly zeroed after being dirtied and freed, while a virgin page above the fresh
@@ -2097,6 +2099,116 @@
            "          (t 0))))\n")
       (list (cat work "/uk_os.o")))))
 
+;; Wave 7L host unit test linked against production uk_os.o:
+;; (1) copy_fwd (slice-memmove!): disjoint lengths 0, 1, 31, 32, 33, 14464 + overlapping forward (dst<src) & backward (dst>src).
+;; (2) copy_s2q (slice-memcpy!): disjoint lengths 0, 1, 31, 32, 33, 4096 with guard bytes intact.
+;; (3) tcp_emit + tcp_emit_cold: SYN (MSS opt), FIN+ACK, RST, pure ACK, non-template SW checksum, CSUM copied TSO
+;;     (incl. big-slot exhaustion -> -2 with tx_unalloc restore), and ZC TSO hot vs cold header parity.
+(def- check-w7l-copy-and-emit-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7l/copy-and-tcp-emit-paths"
+    (host-unit-app work "w7l_copy_emit_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c k-cfwd \"copy_fwd\" ((q i64) (ql i64) (dst i64) (src i64) (n i64)) -> i64)\n"
+           "(extern-c k-cs2q \"copy_s2q\" ((q i64) (ql i64) (s i64) (sl i64) (dst i64) (sn i64)) -> i64)\n"
+           "(extern-c k-cnew \"conn_new\" ((q i64) (ql i64) (pip i64) (pp i64)) -> i64)\n"
+           "(extern-c k-tpl \"conn_tpl_init\" ((q i64) (ql i64) (c i64)) -> i64)\n"
+           "(extern-c k-emit \"tcp_emit\" ((q i64) (ql i64) (c i64) (sf i64) (doff i64) (plen i64)) -> i64)\n"
+           "(def- fill-pat ((p i64) (off i64) (i i64) (n i64)) -> i64 !ffi\n"
+           "  (if (fx>= i n) 0\n"
+           "    (progn (ffi-write-u8 p (fx+ off i) (fxand (fx+ (fx* i 73) 29) 255))\n"
+           "           (fill-pat p off (fx+ i 1) n))))\n"
+           "(def- eq-b ((a i64) (b i64) (i i64) (n i64)) -> bool !ffi\n"
+           "  (or (fx>= i n) (and (fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (eq-b a b (fx+ i 1) n))))\n"
+           "(def- check-cfwd-len ((q i64) (n i64)) -> bool !ffi\n"
+           "  (let* ((src 1048576) (dst 1114112))\n"
+           "    (ffi-write-u8 q (fx- dst 1) 170) (ffi-write-u8 q (fx+ dst n) 187)\n"
+           "    (fill-pat q src 0 n)\n"
+           "    (let ((r (k-cfwd q 8388608 dst src n)))\n"
+           "      (and (fx= r n) (fx= (ffi-read-u8 q (fx- dst 1)) 170) (fx= (ffi-read-u8 q (fx+ dst n)) 187)\n"
+           "           (eq-b (fx+ q dst) (fx+ q src) 0 n)))))\n"
+           "(def- check-cfwd-ov ((q i64) (dst i64) (src i64) (n i64)) -> bool !ffi\n"
+           "  (let ((ref (c-calloc 1 256)))\n"
+           "    (fill-pat q src 0 n) (fill-pat ref 0 0 n)\n"
+           "    (let ((r (k-cfwd q 8388608 dst src n)))\n"
+           "      (and (fx= r n) (eq-b (fx+ q dst) ref 0 n)))))\n"
+           "(def- check-cs2q-len ((q i64) (s i64) (n i64)) -> bool !ffi\n"
+           "  (let ((src 137) (dst 1245184))\n"
+           "    (ffi-write-u8 q (fx- dst 1) 165) (ffi-write-u8 q (fx+ dst n) 90)\n"
+           "    (fill-pat s src 0 n)\n"
+           "    (let ((r (k-cs2q q 8388608 s 2097152 dst (fxor (fxshl src 16) n))))\n"
+           "      (and (fx= r n) (fx= (ffi-read-u8 q (fx- dst 1)) 165) (fx= (ffi-read-u8 q (fx+ dst n)) 90)\n"
+           "           (eq-b (fx+ q dst) (fx+ s src) 0 n)))))\n"
+           "(def- init-q ((q i64) (feat i64) (zc i64) (big-n i64) (use-tpl bool) (plen i64)) -> i64 !ffi\n"
+           "  (ffi-write-u64 q 32 369100810) (ffi-write-u64 q 48 12582912) (ffi-write-u64 q 72 19088743)\n"
+           "  (ffi-write-u64 q 120 42) (ffi-write-u64 q 184 41030) (ffi-write-u64 q 1280 feat)\n"
+           "  (ffi-write-u64 q 1288 big-n) (ffi-write-u64 q 1512 zc) (ffi-write-u64 q 112 256)\n"
+           "  (ffi-write-u64 q 144 1) (ffi-write-u16 q 30720 0)\n"
+           "  (ffi-write-u16 q (fx+ 31232 510) 0) (ffi-write-u16 q (fx+ 31232 508) 1)\n"
+           "  (if (fx> big-n 0) (ffi-write-u16 q 32256 0))\n"
+           "  (let ((c (k-cnew q 8388608 167772161 51234)))\n"
+           "    (ffi-write-u64 q (fx+ c 0) 2) (ffi-write-u64 q (fx+ c 24) 2203318222337)\n"
+           "    (ffi-write-u64 q (fx+ c 32) 305419896) (ffi-write-u64 q (fx+ c 72) 1460)\n"
+           "    (ffi-write-u64 q (fx+ c 80) plen) (ffi-write-u64 q (fx+ c 256) 0)\n"
+           "    (if (fx> plen 0) (fill-pat q (fx+ c 2048) 0 plen))\n"
+           "    (if use-tpl (k-tpl q 8388608 c))\n"
+           "    c))\n"
+           "(def- eq-hot-cold ((flags i64) (plen i64)) -> bool !ffi\n"
+           "  (let* ((qf (c-calloc 1 8388608)) (qs (c-calloc 1 8388608))\n"
+           "         (cf (init-q qf 2083 1 1 t plen)) (cs (init-q qs 2083 1 1 nil plen))\n"
+           "         (sf (fxor (fxshl flags 32) 286331153))\n"
+           "         (rf (k-emit qf 8388608 cf sf 0 plen)) (rs (k-emit qs 8388608 cs sf 0 plen)))\n"
+           "    (and (fx= rf 0) (fx= rs 0)\n"
+           "         (eq-b (fx+ qf 589824) (fx+ qs 589824) 0 (fx+ 66 plen)))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let* ((q (c-calloc 1 8388608)) (s (c-calloc 1 2097152))\n"
+           "         ;; SYN (flags=2, thl=24, MSS option 02 04 05 b4 @ tb+66, fln=70)\n"
+           "         (qsyn (c-calloc 1 8388608)) (csyn (init-q qsyn 2083 1 1 t 0))\n"
+           "         (rsyn (k-emit qsyn 8388608 csyn (fxor (fxshl 2 32) 1000) 0 0))\n"
+           "         (syn-len (ffi-read-u32 qsyn (fx+ 16384 8)))\n"
+           "         (syn-mss (and (fx= (ffi-read-u8 qsyn (fx+ 589824 66)) 2)\n"
+           "                       (fx= (ffi-read-u8 qsyn (fx+ 589824 67)) 4)\n"
+           "                       (fx= (ffi-read-u8 qsyn (fx+ 589824 68)) 5)\n"
+           "                       (fx= (ffi-read-u8 qsyn (fx+ 589824 69)) 180)))\n"
+           "         ;; SW checksum (feat=0, no CSUM offload, plen=137)\n"
+           "         (qsw (c-calloc 1 8388608)) (csw (init-q qsw 0 0 0 nil 137))\n"
+           "         (rsw (k-emit qsw 8388608 csw (fxor (fxshl 24 32) 7777) 0 137))\n"
+           "         (sw-ok (and (fx= rsw 0) (fx= (ffi-read-u8 qsw 589824) 0)\n"
+           "                     (not (fx= (ffi-read-u16 qsw (fx+ 589824 62)) 0))\n"
+           "                     (fx= (ffi-read-u32 qsw (fx+ 16384 8)) 203)\n"
+           "                     (eq-b (fx+ qsw (fx+ 589824 66)) (fx+ qsw (fx+ csw 2048)) 0 137)))\n"
+           "         ;; Copied CSUM TSO (zc=0, big-n=1, plen=4096) + exhaustion -> -2 & tx_unalloc restore\n"
+           "         (qtso (c-calloc 1 8388608)) (ctso (init-q qtso 2083 0 1 t 4096))\n"
+           "         (rtso (k-emit qtso 8388608 ctso (fxor (fxshl 24 32) 9000) 0 4096))\n"
+           "         (tso-ok (and (fx= rtso 0) (fx= (ffi-read-u32 qtso (fx+ 16384 8)) 4162)\n"
+           "                      (fx= (ffi-read-u8 qtso (fx+ 5832704 1)) 1)\n"
+           "                      (fx= (ffi-read-u16 qtso (fx+ 5832704 4)) 1460)\n"
+           "                      (eq-b (fx+ qtso (fx+ 5832704 66)) (fx+ qtso (fx+ ctso 2048)) 0 4096)))\n"
+           "         (qex (c-calloc 1 8388608)) (cex (init-q qex 2083 0 0 t 4096))\n"
+           "         (rex (k-emit qex 8388608 cex (fxor (fxshl 24 32) 9000) 0 4096))\n"
+           "         (ex-ok (and (fx= rex -2) (fx= (ffi-read-i64-fx qex 112) 256)))\n"
+           "         ;; ZC TSO hot (template) vs cold (no template) header & descriptor parity\n"
+           "         (qzh (c-calloc 1 8388608)) (czh (init-q qzh 2083 1 0 t 4096))\n"
+           "         (qzc (c-calloc 1 8388608)) (czc (init-q qzc 2083 1 0 nil 4096))\n"
+           "         (rzh (k-emit qzh 8388608 czh (fxor (fxshl 24 32) 12345) 0 4096))\n"
+           "         (rzc (k-emit qzc 8388608 czc (fxor (fxshl 24 32) 12345) 0 4096))\n"
+           "         (zc-ok (and (fx= rzh 0) (fx= rzc 0) (fx= (ffi-read-u32 qzh (fx+ 16384 8)) 66)\n"
+           "                     (fx= (ffi-read-u16 qzh (fx+ 16384 12)) 1)\n"
+           "                     (fx= (ffi-read-u32 qzh (fx+ (fx+ 16384 16) 8)) 4096)\n"
+           "                     (eq-b (fx+ qzh 589824) (fx+ qzc 589824) 0 66))))\n"
+           "    (cond ((not (and (check-cfwd-len q 0) (check-cfwd-len q 1) (check-cfwd-len q 31)\n"
+           "                     (check-cfwd-len q 32) (check-cfwd-len q 33) (check-cfwd-len q 14464))) 1)\n"
+           "          ((not (and (check-cfwd-ov q 100000 100017 100) (check-cfwd-ov q 100017 100000 100))) 2)\n"
+           "          ((not (and (check-cs2q-len q s 0) (check-cs2q-len q s 1) (check-cs2q-len q s 31)\n"
+           "                     (check-cs2q-len q s 32) (check-cs2q-len q s 33) (check-cs2q-len q s 4096))) 3)\n"
+           "          ((not (and (fx= rsyn 0) (fx= syn-len 70) syn-mss)) 4)\n"
+           "          ((not (and (eq-hot-cold 17 0) (eq-hot-cold 4 0) (eq-hot-cold 16 0))) 5)\n"
+           "          ((not sw-ok) 6)\n"
+           "          ((not tso-ok) 7)\n"
+           "          ((not ex-ok) 8)\n"
+           "          ((not zc-ok) 9)\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
+
 ;; Deterministic native -O2 unit test verifying `bwh/build-kv-table-pure` matches the exact naive formula
 ;; `"val-<i>-tier<i&7>"` + 1-byte length + strict zero-pad across every trailing byte of every 32-byte slot
 ;; for all digit-width boundaries and fallback sizes (-5..2097152), plus fail-closed `n = 2097153` rejection.
@@ -2674,6 +2786,115 @@
                                            "-I" work cfile (cat work "/uk_vmm_leaves.o") "-o" bin) nil))
          (rr (if (= (at cc 0) 0) (sh/exec-timeout 60 nil (list bin) nil) (list 1 "" "cc failed"))))
     (check "w7h/vmm-stateful-and-futex-unit"
+           (and (= (at cc 0) 0) (= (at rr 0) 0))
+           (cat "cc=" (str (at cc 0)) " run=" (str (at rr 0)) " " (at cc 2) (at rr 2)))))
+
+;; Wave 7L: Deterministic, wall-clock-free host-linked unit test of vmm_sys_halt_wait fast-RX/TX recheck
+;; against uk_vmm_leaves.o. Preloads c0 with 1 on fast-wake cases and verifies c0 stays UNDRAINED (== 1)
+;; to prove poll() was skipped deterministically, and verifies c0 IS drained / wakes==0 on blocking cases:
+;; (A) RX used idx != K-H-RXLAST wakes immediately (c0 undrained) AFTER flushing deferred TX kick;
+;; (B) RX idle + txwait set (K-H-TXBLK) + TX used idx != K-H-TXLAST wakes immediately (c0 undrained);
+;; (C) RX idle + txwait NOT set + TX used idx != K-H-TXLAST does NOT falsely short-circuit (blocks/drains c0);
+;; (D) RX idle + txwait set (K-H-ZCWAIT) + TX idle (TXU == TXLAST != RXLAST) does NOT short-circuit (blocks/drains c0);
+;; (E) Multi-queue lo=2, hi=5 with unconfigured hole k=3 and noisy unconfigured k=0,3, ready RX on k=4;
+;; (F) 16-bit wraparound & upper-bit masking: RXLAST=0x10000/TXLAST=0x20005 idle blocks, RXLAST=0xFFFF->RXU=0 fast-wakes.
+(def- check-w7l-halt-fast-recheck-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((obj (cat work "/uk_vmm_leaves.o"))
+         (cpath (cat work "/w7l_halt_recheck.c"))
+         (bin (cat work "/w7l_halt_recheck"))
+         (src (cat "#define _GNU_SOURCE\n"
+                   "#include <errno.h>\n"
+                   "#include <stdint.h>\n"
+                   "#include <string.h>\n"
+                   "#include <sys/eventfd.h>\n"
+                   "#include <sys/mman.h>\n"
+                   "#include <unistd.h>\n"
+                   "extern int64_t vmm_sys_halt_wait(int64_t, int64_t, uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,\n"
+                   "                                 uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t);\n"
+                   "static void w32(uint8_t *p, int o, uint32_t v) { memcpy(p + o, &v, 4); }\n"
+                   "static void w16(uint8_t *p, int o, uint16_t v) { memcpy(p + o, &v, 2); }\n"
+                   "static void w64(uint8_t *p, int o, uint64_t v) { memcpy(p + o, &v, 8); }\n"
+                   "static uint64_t r64(const uint8_t *p, int o) { uint64_t v; memcpy(&v, p + o, 8); return v; }\n"
+                   "static int preload(int fd) { uint64_t one = 1; return write(fd, &one, 8) == 8 ? 0 : -1; }\n"
+                   "static int drain_eq(int fd, uint64_t want) { uint64_t v = 0; return read(fd, &v, 8) == 8 && v == want; }\n"
+                   "static int is_empty(int fd) { uint64_t v = 0; return read(fd, &v, 8) == -1 && errno == EAGAIN; }\n"
+                   "int main(void) {\n"
+                   "  static uint8_t mem[32768], dm[288], vs[96], cp[8], scr[288];\n"
+                   "  int ec0 = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), ec1 = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);\n"
+                   "  int ek1 = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);\n"
+                   "  if (ec0 < 0 || ec1 < 0 || ek1 < 0) return 1;\n"
+                   "  int64_t vi = (1LL << 40);\n"
+                   "  /* Case A: RX ready + deferred TX kick flushed, preloaded ec0 stays UNDRAINED (==1) */\n"
+                   "  memset(mem, 0, sizeof(mem)); memset(dm, 0, sizeof(dm)); memset(vs, 0, sizeof(vs));\n"
+                   "  w32(dm, 256, 1); w32(dm, 12, 0xffffffffu); w32(dm, 16, (uint32_t)ek1);\n"
+                   "  w32(dm, 20, (uint32_t)ec0); w32(dm, 24, (uint32_t)ec1);\n"
+                   "  w64(mem, 720, 1); w16(mem, 12290, 1); w64(mem, 80, 0);\n"
+                   "  if (preload(ec0) != 0) return 10;\n"
+                   "  int64_t rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
+                   "                                 dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
+                   "  if (rc != 0 || r64(vs, 32) != 1 || r64(mem, 720) != 0 || !drain_eq(ek1, 1) || !drain_eq(ec0, 1)) return 2;\n"
+                   "  /* Case B: RX idle (5==5), txwait set (K-H-TXBLK=1), TX ready (3!=2), preloaded ec0 stays UNDRAINED */\n"
+                   "  memset(mem, 0, sizeof(mem)); memset(vs, 0, sizeof(vs));\n"
+                   "  w16(mem, 12290, 5); w64(mem, 80, 5); w64(mem, 560, 1); w16(mem, 24578, 3); w64(mem, 104, 2);\n"
+                   "  if (preload(ec0) != 0) return 11;\n"
+                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
+                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
+                   "  if (rc != 0 || r64(vs, 32) != 1 || !drain_eq(ec0, 1)) return 3;\n"
+                   "  /* Case C: RX idle (5==5), txwait NOT set, TX differs (3!=2) -> NO false short-circuit */\n"
+                   "  memset(mem, 0, sizeof(mem)); memset(vs, 0, sizeof(vs));\n"
+                   "  w16(mem, 12290, 5); w64(mem, 80, 5); w16(mem, 24578, 3); w64(mem, 104, 2);\n"
+                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
+                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
+                   "  if (rc != 0 || r64(vs, 32) != 0) return 4;\n"
+                   "  if (preload(ec0) != 0) return 12;\n"
+                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
+                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
+                   "  if (rc != 0 || r64(vs, 32) != 1 || !is_empty(ec0)) return 5;\n"
+                   "  /* Case D: txwait armed (K-H-ZCWAIT=1), RX idle (5==5), TX idle (7==7, != RXLAST) -> MUST block & drain */\n"
+                   "  memset(mem, 0, sizeof(mem)); memset(vs, 0, sizeof(vs));\n"
+                   "  w16(mem, 12290, 5); w64(mem, 80, 5); w64(mem, 1544, 1); w16(mem, 24578, 7); w64(mem, 104, 7);\n"
+                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
+                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
+                   "  if (rc != 0 || r64(vs, 32) != 0) return 6;\n"
+                   "  if (preload(ec0) != 0) return 13;\n"
+                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
+                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
+                   "  if (rc != 0 || r64(vs, 32) != 1 || !is_empty(ec0)) return 7;\n"
+                   "  /* Case F: upper bits in RXLAST/TXLAST masked to u16 (idle blocks), 0xFFFF->0 wrap fast-wakes */\n"
+                   "  memset(mem, 0, sizeof(mem)); memset(vs, 0, sizeof(vs));\n"
+                   "  w16(mem, 12290, 0); w64(mem, 80, 0x10000ULL); w64(mem, 560, 1); w16(mem, 24578, 5); w64(mem, 104, 0x20005ULL);\n"
+                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
+                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
+                   "  if (rc != 0 || r64(vs, 32) != 0) return 8;\n"
+                   "  w64(mem, 80, 0xffffULL); w16(mem, 12290, 0);\n"
+                   "  if (preload(ec0) != 0) return 14;\n"
+                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
+                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
+                   "  if (rc != 0 || r64(vs, 32) != 1 || !drain_eq(ec0, 1)) return 9;\n"
+                   "  /* Case E: multi-queue lo=2, hi=5, configured[2]=1, hole configured[3]=0, configured[4]=1, noisy k=0,3 */\n"
+                   "  size_t msz = 5ULL << 23;\n"
+                   "  uint8_t *mm = mmap(NULL, msz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+                   "  if (mm == MAP_FAILED) return 15;\n"
+                   "  memset(dm, 0, sizeof(dm)); memset(vs, 0, sizeof(vs));\n"
+                   "  w32(dm, 256 + 2 * 4, 1); w32(dm, 2 * 32 + 20, (uint32_t)ec0); w32(dm, 2 * 32 + 24, (uint32_t)ec1);\n"
+                   "  w32(dm, 256 + 4 * 4, 1); w32(dm, 4 * 32 + 20, (uint32_t)ec0); w32(dm, 4 * 32 + 24, (uint32_t)ec1);\n"
+                   "  w16(mm + (0ULL << 23), 12290, 9); w16(mm + (3ULL << 23), 12290, 9);\n"
+                   "  int64_t vim = (2LL << 32) | (5LL << 40);\n"
+                   "  rc = vmm_sys_halt_wait(vim, 0, mm, (int64_t)msz, (int64_t)(uintptr_t)mm,\n"
+                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
+                   "  if (rc != 0 || r64(vs, 32) != 0) { munmap(mm, msz); return 16; }\n"
+                   "  w16(mm + (4ULL << 23), 12290, 1);\n"
+                   "  if (preload(ec0) != 0) { munmap(mm, msz); return 17; }\n"
+                   "  rc = vmm_sys_halt_wait(vim, 0, mm, (int64_t)msz, (int64_t)(uintptr_t)mm,\n"
+                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
+                   "  int ok_e = (rc == 0 && r64(vs, 32) == 1 && drain_eq(ec0, 1));\n"
+                   "  munmap(mm, msz); close(ec0); close(ec1); close(ek1);\n"
+                   "  return ok_e ? 0 : 18;\n"
+                   "}\n"))
+         (_w (write-file cpath src))
+         (cc (sh/exec-timeout 60 nil (list "gcc" "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" cpath obj "-o" bin) nil))
+         (rr (if (= (at cc 0) 0) (sh/exec-timeout 30 nil (list bin) nil) (list 1 "" "cc failed"))))
+    (check "w7l/vmm-halt-fast-recheck"
            (and (= (at cc 0) 0) (= (at rr 0) 0))
            (cat "cc=" (str (at cc 0)) " run=" (str (at rr 0)) " " (at cc 2) (at rr 2)))))
 
