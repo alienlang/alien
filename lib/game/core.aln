@@ -197,16 +197,13 @@
 
   ;; Section 3.2 domain clamp to [-1e6, 1e6] + tiny floor (|x| < 1e-30 -> +0.0) + -0.0/non-finite normalization.
   (def ag-clamp-domain ((x f64)) -> f64
-    (cond
-      ((and (f64> x 1.0e-30) (f64< x 1.0e6)) x)
-      ((and (f64< x -1.0e-30) (f64> x -1.0e6)) x)
-      ((and (f64> x -1.0e-30) (f64< x 1.0e-30)) 0.0)
-      ((f64= (f64- x x) 0.0)
-       (cond
-         ((f64> x 1.0e6) 1.0e6)
-         ((f64< x -1.0e6) -1.0e6)
-         (t x)))
-      (t 0.0)))
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (cond
+        ((and (f64> ax 1.0e-30) (f64< ax 1.0e6)) x)
+        ((or (f64< ax 1.0e-30) (not (f64= (f64- x x) 0.0))) 0.0)
+        ((f64> x 1.0e6) 1.0e6)
+        ((f64< x -1.0e6) -1.0e6)
+        (t x))))
 
   (def ag-clean-f64 ((x f64)) -> f64
     (ag-clamp-domain x))
@@ -222,7 +219,7 @@
              (inv-two-pi 0.15915494309189535)
              (pi 3.141592653589793)
              (half-pi 1.5707963267948966)
-             (k (ag-i64->f64 (f64->int (f64* x inv-two-pi))))
+             (k (f64 (f64->int (f64* x inv-two-pi))))
              (r0 (f64- x (f64* k two-pi)))
              (r1 (cond
                    ((f64> r0 pi) (f64- r0 two-pi))
@@ -260,9 +257,9 @@
            (x4 (fxand (fxxor x3 (fxshl x3 5)) 4294967295)))
       (if (fx= x4 0) 2463534242 x4)))
 
-  ;; Exact multiply by 2^-24 (0-ULP identical to `/ 16777216.0`, avoiding f64 division).
+  ;; Exact multiply by 2^-24 (0-ULP identical to `/ 16777216.0`, avoiding f64 division and inline-barrier call).
   (def ag-rng-f64 ((s i64)) -> f64
-    (f64* (ag-i64->f64 (fxand s 16777215)) 5.9604644775390625e-8))
+    (f64* (f64 (fxand s 16777215)) 5.9604644775390625e-8))
 
   (def ag-rng-range ((s i64) (lo f64) (hi f64)) -> f64
     (ag-norm0 (f64+ lo (f64* (ag-rng-f64 s) (f64- hi lo)))))
