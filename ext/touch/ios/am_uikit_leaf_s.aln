@@ -1303,6 +1303,29 @@ expand=arrow.up.left.and.arrow.down.right
       ((or (= p 16) (= p 19) (and (>= p 27) (<= p 29)) (< p 1)) (return 0))
       (t (return 1)))))
 
+;; Final UIKit write after prop_state: replace the route's low byte with the canonical property to project.
+;; Fold font and transform families, bias the signed parent z-count delta by 1 in the enum field, narrow the
+;; overlay tag, and route the accessibility hidden bit through b. Preserve skip (0) and invalid flags (-1).
+(def am_uikit_s_prop_write ((p i64) (x i64) (kind i64) (cb i64) (fl i64)) -> i64
+  (let ((r i64 (call-leaf am_uikit_s_prop_route p x kind cb fl)))
+    (if (<= r 0) (return r))
+    (cond
+      ((= p 4) (return 3))
+      ((and (>= p 23) (<= p 26)) (return 23))
+      ((= p 9)
+       (let ((was i64 (bit-and (shr fl 2) 1)) (now i64 (bit-and (shr fl 3) 1)))
+         (return (bit-or 9 (shl (+ 1 (- was now)) 16)))))
+      ((= p 21) (return (bit-or 21 (shl (bit-and x 255) 16))))
+      ((= p 22) (return (bit-or 22 (shl (bit-and x 4) 6))))
+      (t (return (+ (- r 1) p))))))
+
+;; Choose once before a responder change can detach the field. Only a direct write may resign or enqueue a retry.
+;; Actions: 0 ignore, 1 resign, 2 become first responder, 3 retry on the next main turn.
+(def am_uikit_s_focus ((desired i64) (direct i64) (window i64) (first i64)) -> i64
+  (if (= desired 0) (return (if (and (!= direct 0) (!= first 0)) 1 0)))
+  (if (= window 0) (return (if (!= direct 0) 3 0)))
+  (return (if (= first 0) 2 0)))
+
 ;; Home bucket of the u32 key k in a power-of-2 table (mask = cap - 1), a 2-round multiply / xorshift mix:
 ;; k1 = k ^ (k >> 16), k2 = (k1 * 0x7feb352d) mod 2^32, bucket = (k2 ^ (k2 >> 15)) & mask.
 (def- am_uikit_node_hash ((k i64) (mask i64)) -> i64
