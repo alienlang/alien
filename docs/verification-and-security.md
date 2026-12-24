@@ -587,10 +587,10 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **394** Lean 4 proof files prove **14,761 public / 20,993 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **396** Lean 4 proof files prove **14,868 public / 21,144 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 132
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 133
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -620,7 +620,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-bzip2-checked`, `make verify-xz-checked`, `make verify-ttf-checked`,
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
-  `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-tv-x86`,
+  `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-parquet-checked`, `make verify-tv-x86`,
   `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
@@ -3476,6 +3476,32 @@ promotion into `.github/workflows/multi-target.yml`).
     `NetPktCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations across
     `38/38` fail-closed scenario buckets + `10,000`-iteration raw random-byte sweep + independent RFC 1071
     checksum oracle with `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+- **Checked Apache Parquet (PAR1) footer, page headers and minimal encoder:**
+  - **Directory / Files:** [`bench/verify/parquet_checked/`](../bench/verify/parquet_checked/) (`ParquetCheckedExtracted`, `ParquetCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 107
+  - **Total Theorems:** 151
+  - **Make Target / Notes:** `make verify-parquet-checked` checks the 141 typed roots of checked codec 44,
+    [`lib/parquet_checked.aln`](../lib/parquet_checked.aln), against a fresh extraction. Lean 4.36.0 checks
+    25 generated `*_spec` fuel bounds (not parser correctness), 22 generated representation bridges
+    and 60 public companion theorems (104 including private lemmas).
+    The contracts cover PAR1 framing, Thrift Compact fields and depth limits, schema and column counts,
+    index and dictionary extents, page kinds and V2 level sizes, and PLAIN BYTE_ARRAY framing.
+    Flag 16 reconciles data value counts and both byte totals, including page headers, and requires
+    equal page sizes for uncompressed data. A zero dictionary offset means absent. A single leading
+    dictionary at the data offset may precede data pages. The compressed budget bounds aliased scans.
+    Row groups must sum to the file row count. Nonempty row-group lists require a preceding schema;
+    every group matches its leaf count and the first 32 physical types are checked against clear metadata.
+    This validator never opens external files. Local extent checks still apply to `_metadata` summaries,
+    and flag 16 rejects nonempty `file_path` with `-7`. Opaque columns cannot certify codec or page
+    policies. Only a declared encryption algorithm permits a 28-byte plaintext-footer signature.
+    Validation does not authenticate signatures, decompress payloads or verify checksums.
+    The encoder writes one required
+    BYTE_ARRAY with a four-byte little-endian length and leaves the destination unchanged on error.
+    The [mutation gate](../bench/verify/parquet_checked/test-parquet-mutants.aln) re-extracts 100
+    production edits covering all 60 public companion theorems. It checks each pin on the original first, then recompiles
+    the affected typed definitions used by that theorem. Only a direct proof failure within the original
+    source span counts. The gate also runs 500,000 generated cases, 2,400 guard cases and 10,000 raw byte inputs.
 - **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
   - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
   - **Files:** 2
@@ -3532,9 +3558,9 @@ promotion into `.github/workflows/multi-target.yml`).
     [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **394**
-  - **Public Theorems:** **14,761**
-  - **Total Theorems:** **20,993**
+  - **Files:** **396**
+  - **Public Theorems:** **14,868**
+  - **Total Theorems:** **21,144**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

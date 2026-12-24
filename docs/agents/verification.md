@@ -37,10 +37,10 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
 
 ## 3. Reusable Checked Wire Codecs & Checked-Emitter Proof-Split Pattern
 
-- **Reuse All 43 Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
-  PCAP/PCAPNG, Media, Archive, Compression, Audio, Font & Database Codecs First:** Before authoring any
+- **Reuse All 44 Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
+  PCAP/PCAPNG, Media, Archive, Compression, Audio, Font, Database & Columnar Codecs First:** Before authoring any
   network, wire, web, binary, auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG, media, archive,
-  compression, audio, font, or database parser/validator, reuse Alien's Lean-4.36.0-extracted checked codecs
+  compression, audio, font, database, or columnar parser/validator, reuse Alien's Lean-4.36.0-extracted checked codecs
   (and any newly landed `lib/*_checked.aln`), preferring allocation-free APIs such as `-into` where provided
   at untrusted boundaries:
   - `lib/wasm_checked.aln` & `lib/hpack_checked.aln` (`make verify-wire-checked`, [`bench/verify/wire_checked/`](../../bench/verify/wire_checked/))
@@ -85,6 +85,7 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   - `lib/mp4_checked.aln` (`make verify-mp4-checked`, [`bench/verify/mp4_checked/`](../../bench/verify/mp4_checked/))
   - `lib/pcap_checked.aln` (`make verify-pcap-checked`, [`bench/verify/pcap_checked/`](../../bench/verify/pcap_checked/))
   - `lib/net_pkt_checked.aln` (`make verify-net-pkt-checked`, [`bench/verify/net_pkt_checked/`](../../bench/verify/net_pkt_checked/))
+  - `lib/parquet_checked.aln` (`make verify-parquet-checked`, [`bench/verify/parquet_checked/`](../../bench/verify/parquet_checked/))
 - **Checked Codec Emitter & Proof-Split Pattern ([`lib/codec_emit.aln`](../../lib/codec_emit.aln),
   [`bench/verify/codec/`](../../bench/verify/codec/), `make verify-codec`):** Follow
   [`docs/designs/compiler/alien-vec-tails-alias-design.md`](../designs/compiler/alien-vec-tails-alias-design.md)

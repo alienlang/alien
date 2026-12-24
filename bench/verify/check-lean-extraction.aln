@@ -50,7 +50,7 @@
     (list src marker ext-file) (list ext-file) (list src) proofs regen))
 
 ;; ===========================================================================
-;; Canonical Extraction Manifest (97 deterministic checks)
+;; Canonical Extraction Manifest (133 deterministic checks)
 ;; ===========================================================================
 
 ;; Core prelude, verif targets, contracts demo, u64 ALU, and cryptography extraction checks.
@@ -379,7 +379,12 @@
       (list "bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean")
       (list "lib/net_pkt_checked.aln" "bench/verify/net_pkt_checked/net_pkt_roots.txt")
       (list "bench/verify/net_pkt_checked/NetPktCheckedProof.lean")
-      "./bench/verify/net_pkt_checked/check-net-pkt-extraction.aln --update")))
+      "./bench/verify/net_pkt_checked/check-net-pkt-extraction.aln --update")
+    (script-entry "parquet-checked" "bench/verify/parquet_checked/check-parquet-extraction.aln" (list "--check")
+      (list "bench/verify/parquet_checked/ParquetCheckedExtracted.lean")
+      (list "lib/parquet_checked.aln" "bench/verify/parquet_checked/parquet_roots.txt")
+      (list "bench/verify/parquet_checked/ParquetCheckedProof.lean")
+      "./bench/verify/parquet_checked/check-parquet-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
