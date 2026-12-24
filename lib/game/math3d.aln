@@ -40,13 +40,11 @@
       (fxor (fxshl (fxand g 255) 16)
         (fxor (fxshl (fxand b 255) 8) (fxand a 255)))))
 
-  ;; Compute one specular + Fresnel rim RGBA channel at bit shift `sh` (`24`, `16`, or `8`), compact Wasm32.
+  ;; Compute one specular + Fresnel rim RGBA channel at bit shift `sh` (`24`, `16`, or `8`), inline for m3-shade-specular.
   (def- spec-ch ((rgba i64) (rim-rgba i64) (sh i64) (ds f64) (s2 f64) (bias f64)) -> i64
-    (if (fx< sh 0)
-      (spec-ch rgba rim-rgba 0 ds s2 bias)
-      (let* ((base (f64* (f64 (fxand (fxshr rgba sh) 255)) ds))
-             (rm (f64* (f64 (fxand (fxshr rim-rgba sh) 255)) 0.00392156862745098)))
-        (ch-byte (f64+ base (f64* (f64+ rm bias) s2))))))
+    (let* ((base (f64* (f64 (fxand (fxshr rgba sh) 255)) ds))
+           (rm (f64* (f64 (fxand (fxshr rim-rgba sh) 255)) 0.00392156862745098)))
+      (ch-byte (f64+ base (f64* (f64+ rm bias) s2)))))
 
   ;; Multiply RGB of packed 0xRRGGBBAA by lighting scalar k in [0, 2], preserving alpha.
   (def m3-shade-rgba ((rgba i64) (k f64)) -> i64
@@ -112,21 +110,20 @@
                      (x2 f64) (y2 f64) (x3 f64) (y3 f64) (rgba i64)) -> gdraw/AgDrawBuf
     (gdraw/agdl-quad db flags x0 y0 x1 y1 x2 y2 x3 y3 rgba))
 
-  ;; Non-inlined checked `f64-vec` accessors: keep one bounds-check copy across math3d in Wasm32.
-  (def- fref ((v f64-vec) (i i64)) -> f64
-    (if (fx< (f64-vec-len v) 0) (fref v i) (f64-vec-ref v i)))
+  ;; Non-inlined checked `i64-vec` accessors for pre-cleaned starfighter f32 bits (keeps one Wasm32 bounds-check copy).
+  (def- iref ((v i64-vec) (i i64)) -> i64
+    (if (fx< (i64-vec-len v) 0) (iref v i) (i64-vec-ref v i)))
 
-  (def- fset ((v !f64-vec) (i i64) (x f64)) -> !f64-vec
-    (if (fx< (f64-vec-len v) 0) (fset v i x) (f64-vec-set v i x)))
+  (def- iset ((v !i64-vec) (i i64) (x i64)) -> !i64-vec
+    (if (fx< (i64-vec-len v) 0) (iset v i x) (i64-vec-set v i x)))
 
-  ;; Project one rotated world X/Y at precomputed perspective scale `sc` (unreachable barrier keeps Wasm32 compact).
-  (def- px-sc ((wx f64) (wy f64) (sc f64) (cx f64) (cr f64) (sr f64)) -> f64
-    (if (f64= (f64- sc sc) 1.0) (px-sc wx wy sc cx cr sr) (f64+ cx (f64* (m3-rot-x wx wy cr sr) sc))))
+  ;; Project world (wx, wy) at precomputed scale `sc` directly to cleaned (bx, by) f32 bit patterns in one call!
+  (def- proj-pt-b ((wx f64) (wy f64) (sc f64) (cx f64) (cy f64) (cr f64) (sr f64)) -> (values i64 i64)
+    (let ((sx (f64+ cx (f64* (m3-rot-x wx wy cr sr) sc)))
+          (sy (f64- cy (f64* (m3-rot-y wx wy cr sr) sc))))
+      (values (gdraw/agdl-f32c-bits sx) (gdraw/agdl-f32c-bits sy))))
 
-  (def- py-sc ((wx f64) (wy f64) (sc f64) (cy f64) (cr f64) (sr f64)) -> f64
-    (if (f64= (f64- sc sc) 1.0) (py-sc wx wy sc cy cr sr) (f64- cy (f64* (m3-rot-y wx wy cr sr) sc))))
-
-  ;; Emit a lit, fog-shaded 3D axis-aligned monolith box as ONE fused !strbuf AGDL chunk with factored rotations.
+  ;; Emit a lit, fog-shaded 3D axis-aligned monolith box as ONE fused !strbuf chunk (pre-cleans 8 verts once: 17 vs 39 f32c!).
   (def m3-emit-box ((db gdraw/AgDrawBuf)
                     (bx f64) (by f64) (bz f64)
                     (hx f64) (hy f64) (hz f64)
@@ -154,53 +151,55 @@
                    (rx10 (f64- x1c y0s)) (ry10 (f64+ x1s y0c))
                    (rx11 (f64- x1c y1s)) (ry11 (f64+ x1s y1c))
                    (rx01 (f64- x0c y1s)) (ry01 (f64+ x0s y1c))
-                   (flbx (f64+ cx (f64* rx00 sf))) (flby (f64- cy (f64* ry00 sf)))
-                   (frbx (f64+ cx (f64* rx10 sf))) (frby (f64- cy (f64* ry10 sf)))
-                   (frtx (f64+ cx (f64* rx11 sf))) (frty (f64- cy (f64* ry11 sf)))
-                   (fltx (f64+ cx (f64* rx01 sf))) (flty (f64- cy (f64* ry01 sf)))
-                   (blbx (f64+ cx (f64* rx00 sb))) (blby (f64- cy (f64* ry00 sb)))
-                   (brbx (f64+ cx (f64* rx10 sb))) (brby (f64- cy (f64* ry10 sb)))
-                   (brtx (f64+ cx (f64* rx11 sb))) (brty (f64- cy (f64* ry11 sb)))
-                   (bltx (f64+ cx (f64* rx01 sb))) (blty (f64- cy (f64* ry01 sb)))
+                   (flbx (gdraw/agdl-f32c-bits (f64+ cx (f64* rx00 sf)))) (flby (gdraw/agdl-f32c-bits (f64- cy (f64* ry00 sf))))
+                   (frbx (gdraw/agdl-f32c-bits (f64+ cx (f64* rx10 sf)))) (frby (gdraw/agdl-f32c-bits (f64- cy (f64* ry10 sf))))
+                   (frtx (gdraw/agdl-f32c-bits (f64+ cx (f64* rx11 sf)))) (frty (gdraw/agdl-f32c-bits (f64- cy (f64* ry11 sf))))
+                   (fltx (gdraw/agdl-f32c-bits (f64+ cx (f64* rx01 sf)))) (flty (gdraw/agdl-f32c-bits (f64- cy (f64* ry01 sf))))
+                   (bltx (gdraw/agdl-f32c-bits (f64+ cx (f64* rx01 sb)))) (blty (gdraw/agdl-f32c-bits (f64- cy (f64* ry01 sb))))
+                   (brtx (gdraw/agdl-f32c-bits (f64+ cx (f64* rx11 sb)))) (brty (gdraw/agdl-f32c-bits (f64- cy (f64* ry11 sb))))
                    (c-front (m3-fog-rgba (m3-shade-specular base-rgba 1.02 (f64* (f64- 1.0 fog-t) 0.52) rim-rgba) fog-rgba fog-t))
                    (c-rim   (m3-fog-rgba rim-rgba fog-rgba (f64* fog-t 0.65)))
                    ((s0 !strbuf) (strbuf-new nbytes))
                    ((s1 !strbuf)
                     (cond
-                      (side-r (gdraw/agdl-sb-quad! s0 5 blbx blby flbx flby fltx flty bltx blty
-                                (m3-fog-rgba (m3-shade-rgba base-rgba 0.68) fog-rgba fog-t)))
-                      (side-l (gdraw/agdl-sb-quad! s0 5 frbx frby brbx brby brtx brty frtx frty
-                                (m3-fog-rgba (m3-shade-rgba base-rgba 0.68) fog-rgba fog-t)))
+                      (side-r
+                       (let ((blbx (gdraw/agdl-f32c-bits (f64+ cx (f64* rx00 sb))))
+                             (blby (gdraw/agdl-f32c-bits (f64- cy (f64* ry00 sb)))))
+                         (gdraw/agdl-sb-quad-b! s0 5 blbx blby flbx flby fltx flty bltx blty
+                           (m3-fog-rgba (m3-shade-rgba base-rgba 0.68) fog-rgba fog-t))))
+                      (side-l
+                       (let ((brbx (gdraw/agdl-f32c-bits (f64+ cx (f64* rx10 sb))))
+                             (brby (gdraw/agdl-f32c-bits (f64- cy (f64* ry10 sb)))))
+                         (gdraw/agdl-sb-quad-b! s0 5 frbx frby brbx brby brtx brty frtx frty
+                           (m3-fog-rgba (m3-shade-rgba base-rgba 0.68) fog-rgba fog-t))))
                       (t s0)))
                    ((s2 !strbuf)
                     (if has-top
-                      (gdraw/agdl-sb-quad! s1 5 fltx flty frtx frty brtx brty bltx blty
+                      (gdraw/agdl-sb-quad-b! s1 5 fltx flty frtx frty brtx brty bltx blty
                         (m3-fog-rgba (m3-shade-specular base-rgba 1.32 (f64* (f64- 1.0 fog-t) 0.78) rim-rgba) fog-rgba fog-t))
                       s1))
-                   ((s3 !strbuf) (gdraw/agdl-sb-quad! s2 5 flbx flby frbx frby frtx frty fltx flty c-front))
-                   (lw (f64+ 1.0 (f64* (f64- 1.0 fog-t) 1.6)))
-                   ((s4 !strbuf) (gdraw/agdl-sb-line! s3 260 fltx flty frtx frty lw c-rim))
-                   ((s5 !strbuf) (gdraw/agdl-sb-line! s4 260 frtx frty frbx frby lw c-rim))
-                   ((s6 !strbuf) (gdraw/agdl-sb-line! s5 260 fltx flty flbx flby lw c-rim)))
+                   ((s3 !strbuf) (gdraw/agdl-sb-quad-b! s2 5 flbx flby frbx frby frtx frty fltx flty c-front))
+                   (blw (gdraw/agdl-f32c-bits (f64+ 1.0 (f64* (f64- 1.0 fog-t) 1.6))))
+                   ((s4 !strbuf) (gdraw/agdl-sb-line-b! s3 260 fltx flty frtx frty blw c-rim))
+                   ((s5 !strbuf) (gdraw/agdl-sb-line-b! s4 260 frtx frty frbx frby blw c-rim))
+                   ((s6 !strbuf) (gdraw/agdl-sb-line-b! s5 260 fltx flty flbx flby blw c-rim)))
               (gdraw/agdl-append-chunk db ncmds nbytes (strbuf-to-str s6))))))))
 
-  ;; Fill 8 octagonal warp-gate segments directly into fused `!strbuf`, reusing previous segment endpoint to close seams.
+  ;; Fill 8 octagonal warp-gate segments directly into fused `!strbuf`, carrying pre-cleaned u32 bits (33 vs 104 f32c!).
   (def- emit-gate-loop ((sb !strbuf) (k i64)
                         (gx f64) (gy f64) (sc f64) (r f64) (ri f64) (ang f64)
                         (cx f64) (cy f64) (cr f64) (sr f64)
-                        (c-ring i64) (c-glow i64) (lw f64)
-                        (px0 f64) (py0 f64) (qx0 f64) (qy0 f64)) -> !strbuf
+                        (c-ring i64) (c-glow i64) (blw i64)
+                        (px0 i64) (py0 i64) (qx0 i64) (qy0 i64)) -> !strbuf
     (if (fx>= k 8)
       sb
       (let* ((a1 (f64+ (f64+ ang (f64* (f64 k) 0.7853981633974483)) 0.7853981633974483))
-             (c1 (gcore/ag-cos a1)) (s1 (gcore/ag-sin a1))
-             (wx1 (f64+ gx (f64* c1 r))) (wy1 (f64+ gy (f64* s1 r)))
-             (ix1 (f64+ gx (f64* c1 ri))) (iy1 (f64+ gy (f64* s1 ri)))
-             (px1 (px-sc wx1 wy1 sc cx cr sr)) (py1 (py-sc wx1 wy1 sc cy cr sr))
-             (qx1 (px-sc ix1 iy1 sc cx cr sr)) (qy1 (py-sc ix1 iy1 sc cy cr sr))
-             ((s1 !strbuf) (gdraw/agdl-sb-quad! sb 261 px0 py0 px1 py1 qx1 qy1 qx0 qy0 c-glow))
-             ((s2 !strbuf) (gdraw/agdl-sb-line! s1 260 px0 py0 px1 py1 lw c-ring)))
-        (emit-gate-loop s2 (fx+ k 1) gx gy sc r ri ang cx cy cr sr c-ring c-glow lw px1 py1 qx1 qy1))))
+             (c1 (gcore/ag-cos a1)) (s1 (gcore/ag-sin a1)))
+        (mv-let (px1 py1) (proj-pt-b (f64+ gx (f64* c1 r)) (f64+ gy (f64* s1 r)) sc cx cy cr sr)
+          (mv-let (qx1 qy1) (proj-pt-b (f64+ gx (f64* c1 ri)) (f64+ gy (f64* s1 ri)) sc cx cy cr sr)
+            (let* (((sb1 !strbuf) (gdraw/agdl-sb-quad-b! sb 261 px0 py0 px1 py1 qx1 qy1 qx0 qy0 c-glow))
+                   ((sb2 !strbuf) (gdraw/agdl-sb-line-b! sb1 260 px0 py0 px1 py1 blw c-ring)))
+              (emit-gate-loop sb2 (fx+ k 1) gx gy sc r ri ang cx cy cr sr c-ring c-glow blw px1 py1 qx1 qy1)))))))
 
   ;; Emit a spinning 3D octagonal holographic warp gate as ONE fused 764-byte AGDL chunk (25 cmds).
   (def m3-emit-octa-gate ((db gdraw/AgDrawBuf)
@@ -211,71 +210,73 @@
       ((not (f64> gz 0.7)) db)
       ((not (gdraw/agdl-can-push? db 25 764)) (gdraw/agdl-mark-ovf db))
       (t
-       (let* ((lw (f64+ 1.6 (f64* (m3-clamp01 (f64/ 8.0 gz)) 3.2)))
+       (let* ((blw (gdraw/agdl-f32c-bits (f64+ 1.6 (f64* (m3-clamp01 (f64/ 8.0 gz)) 3.2))))
               (sc (m3-proj-s gz focal))
               (ri (f64* r 0.78))
-              (scx (px-sc gx gy sc cx cr sr))
-              (scy (py-sc gx gy sc cy cr sr))
+              (scx (f64+ cx (f64* (m3-rot-x gx gy cr sr) sc)))
+              (scy (f64- cy (f64* (m3-rot-y gx gy cr sr) sc)))
               (sr2 (f64* r sc))
-              (c0 (gcore/ag-cos ang)) (s0 (gcore/ag-sin ang))
-              (wx0 (f64+ gx (f64* c0 r))) (wy0 (f64+ gy (f64* s0 r)))
-              (ix0 (f64+ gx (f64* c0 ri))) (iy0 (f64+ gy (f64* s0 ri)))
-              (px0 (px-sc wx0 wy0 sc cx cr sr)) (py0 (py-sc wx0 wy0 sc cy cr sr))
-              (qx0 (px-sc ix0 iy0 sc cx cr sr)) (qy0 (py-sc ix0 iy0 sc cy cr sr))
-              ((sb0 !strbuf) (gdraw/agdl-sb-4f2u! (strbuf-new 764) 264 scx scy
-                               (f64* sr2 0.72) (f64* sr2 1.15) c-glow 0))
-              ((sb1 !strbuf) (emit-gate-loop sb0 0 gx gy sc r ri ang cx cy cr sr c-ring c-glow lw px0 py0 qx0 qy0)))
-         (gdraw/agdl-append-chunk db 25 764 (strbuf-to-str sb1))))))
+              (c0 (gcore/ag-cos ang)) (s0 (gcore/ag-sin ang)))
+         (mv-let (px0 py0) (proj-pt-b (f64+ gx (f64* c0 r)) (f64+ gy (f64* s0 r)) sc cx cy cr sr)
+           (mv-let (qx0 qy0) (proj-pt-b (f64+ gx (f64* c0 ri)) (f64+ gy (f64* s0 ri)) sc cx cy cr sr)
+             (let* (((sb0 !strbuf) (gdraw/agdl-sb-4f2u! (strbuf-new 764) 264 scx scy
+                                     (f64* sr2 0.72) (f64* sr2 1.15) c-glow 0))
+                    ((sb1 !strbuf) (emit-gate-loop sb0 0 gx gy sc r ri ang cx cy cr sr c-ring c-glow blw px0 py0 qx0 qy0)))
+               (gdraw/agdl-append-chunk db 25 764 (strbuf-to-str sb1)))))))))
 
   ;; Project planar ground shadow of the starfighter onto the canyon floor (y = -1.65).
   (def m3-emit-floor-shadow ((db gdraw/AgDrawBuf)
                              (wx f64) (wy f64) (wz f64) (bank f64)
                              (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
-    (let* ((alt (m3-clamp01 (f64* (f64+ wy 1.65) 0.35)))
-           (span (f64+ 0.42 (f64* alt 0.28)))
-           (slen (f64+ 0.65 (f64* alt 0.2)))
-           (b-shift (f64* bank 0.14))
-           (fy -1.65)
-           (sn (m3-proj-s (f64+ wz slen) focal))
-           (sl (m3-proj-s (f64- wz (f64+ 0.18 b-shift)) focal))
-           (sr0 (m3-proj-s (f64- wz (f64- 0.18 b-shift)) focal))
-           (nx (px-sc wx fy sn cx cr sr)) (ny (py-sc wx fy sn cy cr sr))
-           (lx (px-sc (f64- wx span) fy sl cx cr sr)) (ly (py-sc (f64- wx span) fy sl cy cr sr))
-           (rx (px-sc (f64+ wx span) fy sr0 cx cr sr)) (ry (py-sc (f64+ wx span) fy sr0 cy cr sr))
-           (alpha (f64->int (f64- 140.0 (f64* alt 75.0))))
-           (col (m3-pack-rgba 5 10 24 alpha)))
-      (gdraw/agdl-tri db 0 nx ny lx ly rx ry col)))
+    (if (not (gdraw/agdl-can-push? db 1 32))
+      (gdraw/agdl-mark-ovf db)
+      (let* ((alt (m3-clamp01 (f64* (f64+ wy 1.65) 0.35)))
+             (span (f64+ 0.42 (f64* alt 0.28)))
+             (slen (f64+ 0.65 (f64* alt 0.2)))
+             (b-shift (f64* bank 0.14))
+             (fy -1.65)
+             (sn (m3-proj-s (f64+ wz slen) focal))
+             (sl (m3-proj-s (f64- wz (f64+ 0.18 b-shift)) focal))
+             (sr0 (m3-proj-s (f64- wz (f64- 0.18 b-shift)) focal))
+             (col (m3-pack-rgba 5 10 24 (f64->int (f64- 140.0 (f64* alt 75.0))))))
+        (mv-let (nx ny) (proj-pt-b wx fy sn cx cy cr sr)
+          (mv-let (lx ly) (proj-pt-b (f64- wx span) fy sl cx cy cr sr)
+            (mv-let (rx ry) (proj-pt-b (f64+ wx span) fy sr0 cx cy cr sr)
+              (gdraw/agdl-append-chunk db 1 32
+                (strbuf-to-str (gdraw/agdl-sb-tri-b! (strbuf-new 32) 5 nx ny lx ly rx ry col)))))))))
 
-  ;; Emit one thruster ribbon quad into `!strbuf` for engine offset `ex` (`-7.5` or `+7.5`).
-  (def- emit-one-ribbon! ((sb !strbuf) (sx f64) (sy f64) (cb f64) (sb0 f64) (ex f64)
-                          (z0 f64) (z1 f64) (d0 f64) (d1 f64) (w0 f64) (w1 f64) (col i64)) -> !strbuf
-    (let* ((e0x (f64+ sx (f64+ (m3-rot-x ex z0 cb sb0) d0)))
-           (e0y (f64+ sy (m3-rot-y ex z0 cb sb0)))
-           (e1x (f64+ sx (f64+ (m3-rot-x ex z1 cb sb0) d1)))
-           (e1y (f64+ sy (m3-rot-y ex z1 cb sb0))))
-      (gdraw/agdl-sb-quad! sb 261 (f64- e0x w0) e0y (f64+ e0x w0) e0y (f64+ e1x w1) e1y (f64- e1x w1) e1y col)))
+  ;; Emit one thruster ribbon quad into `!strbuf` from pre-rotated endpoints (e0x, e0y) -> (e1x, e1y).
+  (def- emit-one-ribbon! ((sb !strbuf) (e0x f64) (e0y f64) (e1x f64) (e1y f64)
+                          (w0 f64) (w1 f64) (col i64)) -> !strbuf
+    (let ((by0 (gdraw/agdl-f32c-bits e0y)) (by1 (gdraw/agdl-f32c-bits e1y)))
+      (gdraw/agdl-sb-quad-b! sb 261
+        (gdraw/agdl-f32c-bits (f64- e0x w0)) by0 (gdraw/agdl-f32c-bits (f64+ e0x w0)) by0
+        (gdraw/agdl-f32c-bits (f64+ e1x w1)) by1 (gdraw/agdl-f32c-bits (f64- e1x w1)) by1 col)))
 
-  ;; Fill 7 twin plasma thruster ribbon segments (14 quads = 896 bytes) into one fused `!strbuf`.
+  ;; Fill 7 twin plasma thruster ribbon segments (14 quads = 896 bytes) carrying endpoints across segments (2x fewer rots!).
   (def- emit-ribbon-seg ((sb !strbuf) (k i64)
                          (sx f64) (sy f64) (bank f64) (cb f64) (sb0 f64)
-                         (zstep f64) (bw f64) (ascl f64) (mut-gen i64)) -> !strbuf
+                         (zstep f64) (bw f64) (ascl f64) (mut-gen i64)
+                         (l0x f64) (l0y f64) (r0x f64) (r0y f64)) -> !strbuf
     (if (fx>= k 7)
       sb
       (let* ((kf (f64 k))
              (kf1 (f64 (fx+ k 1)))
-             (t0 (f64* kf 0.14)) (t1 (f64* kf1 0.14))
-             (drift0 (f64* (f64* bank -18.0) (f64* t0 t0)))
+             (t1 (f64* kf1 0.14))
              (drift1 (f64* (f64* bank -18.0) (f64* t1 t1)))
-             (z0 (f64+ 18.0 (f64* kf zstep)))
              (z1 (f64+ 18.0 (f64* kf1 zstep)))
              (fade (m3-clamp01 (f64- 1.0 (f64* kf 0.135))))
              (w0 (f64* bw fade))
              (w1 (f64* w0 0.72))
              (a (ch-byte (f64* fade ascl)))
              (col (if (fx> mut-gen 0) (m3-pack-rgba 255 92 224 a) (m3-pack-rgba 48 242 255 a)))
-             ((s1 !strbuf) (emit-one-ribbon! sb sx sy cb sb0 -7.5 z0 z1 drift0 drift1 w0 w1 col))
-             ((s2 !strbuf) (emit-one-ribbon! s1 sx sy cb sb0 7.5 z0 z1 drift0 drift1 w0 w1 col)))
-        (emit-ribbon-seg s2 (fx+ k 1) sx sy bank cb sb0 zstep bw ascl mut-gen))))
+             (l1x (f64+ sx (f64+ (m3-rot-x -7.5 z1 cb sb0) drift1)))
+             (l1y (f64+ sy (m3-rot-y -7.5 z1 cb sb0)))
+             (r1x (f64+ sx (f64+ (m3-rot-x 7.5 z1 cb sb0) drift1)))
+             (r1y (f64+ sy (m3-rot-y 7.5 z1 cb sb0)))
+             ((s1 !strbuf) (emit-one-ribbon! sb l0x l0y l1x l1y w0 w1 col))
+             ((s2 !strbuf) (emit-one-ribbon! s1 r0x r0y r1x r1y w0 w1 col)))
+        (emit-ribbon-seg s2 (fx+ k 1) sx sy bank cb sb0 zstep bw ascl mut-gen l1x l1y r1x r1y))))
 
   ;; Emit twin plasma thruster ribbon trails behind the banking starfighter as ONE fused 896-byte chunk (28 cmds).
   (def m3-emit-thruster-ribbons ((db gdraw/AgDrawBuf)
@@ -287,25 +288,29 @@
                (zstep (f64+ 9.5 (f64* bc 6.5)))
                (bw (f64+ 4.5 (f64* bc 3.0)))
                (ascl (f64/ (f64+ 135.0 (f64* bc 80.0)) 255.0))
-               ((s !strbuf) (emit-ribbon-seg (strbuf-new 896) 0 sx sy bank
-                              (gcore/ag-cos bank) (gcore/ag-sin bank) zstep bw ascl mut-gen)))
+               (cb (gcore/ag-cos bank)) (sb0 (gcore/ag-sin bank))
+               (drift0 (f64* (f64* bank -18.0) 0.0))
+               (l0x (f64+ (f64+ sx (m3-rot-x -7.5 18.0 cb sb0)) drift0)) (l0y (f64+ sy (m3-rot-y -7.5 18.0 cb sb0)))
+               (r0x (f64+ (f64+ sx (m3-rot-x 7.5 18.0 cb sb0)) drift0)) (r0y (f64+ sy (m3-rot-y 7.5 18.0 cb sb0)))
+               ((s !strbuf) (emit-ribbon-seg (strbuf-new 896) 0 sx sy bank cb sb0 zstep bw ascl mut-gen l0x l0y r0x r0y)))
           (gdraw/agdl-append-chunk db 28 896 (strbuf-to-str s))))))
 
-  ;; Store rotated starfighter vertex `idx` (`(lx, ly)`) into `pts[2*idx .. 2*idx+1]`.
-  (def- sf-put ((pts !f64-vec) (idx i64) (lx f64) (ly f64) (sx f64) (sy f64) (cb f64) (sb f64)) -> !f64-vec
+  ;; Store pre-cleaned rotated starfighter vertex `idx` (`(bx, by)`) into `pts[2*idx .. 2*idx+1]`.
+  (def- sf-put ((pts !i64-vec) (idx i64) (lx f64) (ly f64) (sx f64) (sy f64) (cb f64) (sb f64)) -> !i64-vec
     (let ((p (fxshl idx 1)))
-      (fset (fset pts p (f64+ sx (m3-rot-x lx ly cb sb))) (fx+ p 1) (f64+ sy (m3-rot-y lx ly cb sb)))))
+      (iset (iset pts p (gdraw/agdl-f32c-bits (f64+ sx (m3-rot-x lx ly cb sb))))
+            (fx+ p 1) (gdraw/agdl-f32c-bits (f64+ sy (m3-rot-y lx ly cb sb))))))
 
   ;; Unpack 4 `(lx, ly)` vertices packed as 7-bit `(v + 40)` pairs in `word` into `pts[idx .. idx+3]`.
-  (def- sf-unpack4 ((pts !f64-vec) (idx i64) (word i64) (rem i64) (sx f64) (sy f64) (cb f64) (sb f64)) -> !f64-vec
+  (def- sf-unpack4 ((pts !i64-vec) (idx i64) (word i64) (rem i64) (sx f64) (sy f64) (cb f64) (sb f64)) -> !i64-vec
     (if (fx<= rem 0)
       pts
       (let ((lx (f64 (fx- (fxand word 127) 40)))
             (ly (f64 (fx- (fxand (fxshr word 7) 127) 40))))
         (sf-unpack4 (sf-put pts idx lx ly sx sy cb sb) (fx+ idx 1) (fxshr word 14) (fx- rem 1) sx sy cb sb))))
 
-  ;; Loop-driven starfighter triangle emitter into fused `!strbuf` (7 tris = 224 bytes).
-  (def- sf-emit-tris! ((sb !strbuf) (pts f64-vec) (i i64) (w i64) (t1 i64) (cl i64) (cr i64)) -> !strbuf
+  ;; Loop-driven starfighter triangle emitter into fused `!strbuf` from pre-cleaned u32 bits (7 tris = 224 bytes).
+  (def- sf-emit-tris! ((sb !strbuf) (pts i64-vec) (i i64) (w i64) (t1 i64) (cl i64) (cr i64)) -> !strbuf
     (if (fx>= i 7)
       sb
       (let* ((cw (if (fx= i 4) t1 w))
@@ -315,24 +320,24 @@
              (col (case i
                     (0 506018815) (1 253176575) (2 859919871) (3 506018815)
                     (4 cl) (5 cr) (else 886282734)))
-             ((s1 !strbuf) (gdraw/agdl-sb-tri! sb (if (fx= i 6) 261 5)
-                             (fref pts pa) (fref pts (fx+ pa 1))
-                             (fref pts pb) (fref pts (fx+ pb 1))
-                             (fref pts pc) (fref pts (fx+ pc 1)) col)))
+             ((s1 !strbuf) (gdraw/agdl-sb-tri-b! sb (if (fx= i 6) 261 5)
+                             (iref pts pa) (iref pts (fx+ pa 1))
+                             (iref pts pb) (iref pts (fx+ pb 1))
+                             (iref pts pc) (iref pts (fx+ pc 1)) col)))
         (sf-emit-tris! s1 pts (fx+ i 1) (fxshr cw 12) t1 cl cr))))
 
-  ;; Emit a starfighter additive line between vertex indices `(a, b)` in `pts` into `!strbuf`.
-  (def- sf-line! ((sb !strbuf) (pts f64-vec) (a i64) (b i64) (w f64) (col i64)) -> !strbuf
+  ;; Emit a starfighter additive line between vertex indices `(a, b)` in pre-cleaned `pts` into `!strbuf`.
+  (def- sf-line! ((sb !strbuf) (pts i64-vec) (a i64) (b i64) (bw i64) (col i64)) -> !strbuf
     (let ((pa (fxshl a 1)) (pb (fxshl b 1)))
-      (gdraw/agdl-sb-line! sb 260 (fref pts pa) (fref pts (fx+ pa 1))
-                           (fref pts pb) (fref pts (fx+ pb 1)) w col)))
+      (gdraw/agdl-sb-line-b! sb 260 (iref pts pa) (iref pts (fx+ pa 1))
+                             (iref pts pb) (iref pts (fx+ pb 1)) bw col)))
 
-  ;; Emit a starfighter additive glow circle at vertex index `a` in `pts` into `!strbuf`.
-  (def- sf-circ! ((sb !strbuf) (pts f64-vec) (a i64) (r f64) (col i64)) -> !strbuf
+  ;; Emit a starfighter additive glow circle at vertex index `a` in pre-cleaned `pts` into `!strbuf`.
+  (def- sf-circ! ((sb !strbuf) (pts i64-vec) (a i64) (br i64) (col i64)) -> !strbuf
     (let ((pa (fxshl a 1)))
-      (gdraw/agdl-sb-circle! sb 259 (fref pts pa) (fref pts (fx+ pa 1)) r col 0)))
+      (gdraw/agdl-sb-circle-b! sb 259 (iref pts pa) (iref pts (fx+ pa 1)) br col 0)))
 
-  ;; Emit sleek 3D banking Alien delta starfighter as ONE fused 460-byte AGDL chunk (16 cmds).
+  ;; Emit sleek 3D banking Alien delta starfighter as ONE fused 460-byte AGDL chunk (16 cmds, pre-cleaned verts!).
   (def m3-emit-starfighter ((db gdraw/AgDrawBuf)
                             (sx f64) (sy f64) (bank f64) (pulse f64) (boost f64)) -> gdraw/AgDrawBuf
     (if (not (gdraw/agdl-can-push? db 16 460))
@@ -341,44 +346,43 @@
              (py-nose (m3-quat-pitch-y -30.0 (f64* boost 0.35)))
              (plen (f64+ 14.0 (f64+ (f64* boost 22.0) (f64* pulse 5.0))))
              (ey2 (f64+ 17.5 plen))
-             ((p0 !f64-vec) (sf-put (f64-vec-make 34 0.0) 0 0.0 py-nose sx sy cb sb))
-             ((p1 !f64-vec) (sf-unpack4 p0 1 31751429786719775 4 sx sy cb sb))
-             ((p2 !f64-vec) (sf-unpack4 p1 5 36330066551217538 4 sx sy cb sb))
-             ((p3 !f64-vec) (sf-unpack4 p2 9 23843262700330280 4 sx sy cb sb))
-             ((p4 !f64-vec) (sf-put p3 13 -7.5 17.5 sx sy cb sb))
-             ((p5 !f64-vec) (sf-put p4 14 7.5 17.5 sx sy cb sb))
-             ((p6 !f64-vec) (sf-put p5 15 -7.5 ey2 sx sy cb sb))
+             ((p0 !i64-vec) (sf-put (i64-vec-make 34 0) 0 0.0 py-nose sx sy cb sb))
+             ((p1 !i64-vec) (sf-unpack4 p0 1 31751429786719775 4 sx sy cb sb))
+             ((p2 !i64-vec) (sf-unpack4 p1 5 36330066551217538 4 sx sy cb sb))
+             ((p3 !i64-vec) (sf-unpack4 p2 9 23843262700330280 4 sx sy cb sb))
+             ((p4 !i64-vec) (sf-put p3 13 -7.5 17.5 sx sy cb sb))
+             ((p5 !i64-vec) (sf-put p4 14 7.5 17.5 sx sy cb sb))
+             ((p6 !i64-vec) (sf-put p5 15 -7.5 ey2 sx sy cb sb))
              (pts (sf-put p6 16 7.5 ey2 sx sy cb sb))
              (spec-l (m3-clamp01 (f64+ 0.45 (f64* bank -0.5))))
              (spec-r (m3-clamp01 (f64+ 0.45 (f64* bank 0.5))))
              (c-hull-l (m3-shade-specular 3419791871 1.05 spec-l 584314623))
              (c-hull-r (m3-shade-specular 2493757695 0.92 spec-r 4101158655))
-             (er (f64+ 6.0 (f64* boost 4.0)))
-             ((s1 !strbuf) (sf-line! (strbuf-new 460) pts 13 15 6.5 584314572))
-             ((s2 !strbuf) (sf-line! s1 pts 14 16 6.5 584314572))
-             ((s3 !strbuf) (sf-circ! s2 pts 13 er 951974058))
-             ((s4 !strbuf) (sf-circ! s3 pts 14 er 951974058))
+             (ber (gdraw/agdl-f32c-bits (f64+ 6.0 (f64* boost 4.0))))
+             ((s1 !strbuf) (sf-line! (strbuf-new 460) pts 13 15 1087373312 584314572))
+             ((s2 !strbuf) (sf-line! s1 pts 14 16 1087373312 584314572))
+             ((s3 !strbuf) (sf-circ! s2 pts 13 ber 951974058))
+             ((s4 !strbuf) (sf-circ! s3 pts 14 ber 951974058))
              ((s5 !strbuf) (sf-emit-tris! s4 pts 0 145574698898256 54662859024 c-hull-l c-hull-r))
-             ((s6 !strbuf) (sf-line! s5 pts 0 9 1.8 4294967250))
-             ((s7 !strbuf) (sf-line! s6 pts 0 5 2.0 584314606))
-             ((s8 !strbuf) (sf-line! s7 pts 0 6 2.0 584314606))
-             ((s9 !strbuf) (sf-circ! s8 pts 5 3.5 4101158621))
-             ((s10 !strbuf) (sf-circ! s9 pts 6 3.5 584314589)))
+             ((s6 !strbuf) (sf-line! s5 pts 0 9 1072064102 4294967250))
+             ((s7 !strbuf) (sf-line! s6 pts 0 5 1073741824 584314606))
+             ((s8 !strbuf) (sf-line! s7 pts 0 6 1073741824 584314606))
+             ((s9 !strbuf) (sf-circ! s8 pts 5 1080033280 4101158621))
+             ((s10 !strbuf) (sf-circ! s9 pts 6 1080033280 584314589)))
         (gdraw/agdl-append-chunk db 16 460 (strbuf-to-str s10)))))
 
-  ;; Fill 8 octagonal ring line segments (224 bytes) into one fused `!strbuf`.
+  ;; Fill 8 octagonal ring line segments (224 bytes) into one fused `!strbuf` carrying pre-cleaned (bx0, by0).
   (def- emit-ring-seg ((sb !strbuf) (k i64)
-                       (wx f64) (wy f64) (sc f64) (rad f64) (rot f64) (col i64) (thick f64)
-                       (cx f64) (cy f64) (cr f64) (sr f64) (x0 f64) (y0 f64)) -> !strbuf
+                       (wx f64) (wy f64) (sc f64) (rad f64) (rot f64) (col i64) (bthick i64)
+                       (cx f64) (cy f64) (cr f64) (sr f64) (bx0 i64) (by0 i64)) -> !strbuf
     (if (fx>= k 8)
       sb
       (let* ((a1 (f64+ rot (f64* (f64 (fx+ k 1)) 0.7853981633974483)))
              (ux1 (f64+ wx (f64* rad (gcore/ag-cos a1))))
-             (uy1 (f64+ wy (f64* rad (gcore/ag-sin a1))))
-             (x1 (px-sc ux1 uy1 sc cx cr sr))
-             (y1 (py-sc ux1 uy1 sc cy cr sr)))
-        (emit-ring-seg (gdraw/agdl-sb-line! sb 260 x0 y0 x1 y1 thick col)
-                       (fx+ k 1) wx wy sc rad rot col thick cx cy cr sr x1 y1))))
+             (uy1 (f64+ wy (f64* rad (gcore/ag-sin a1)))))
+        (mv-let (bx1 by1) (proj-pt-b ux1 uy1 sc cx cy cr sr)
+          (emit-ring-seg (gdraw/agdl-sb-line-b! sb 260 bx0 by0 bx1 by1 bthick col)
+                         (fx+ k 1) wx wy sc rad rot col bthick cx cy cr sr bx1 by1)))))
 
   ;; Emits a fog-blended 8-segment octagonal 3D boost-gate ring as ONE fused 224-byte AGDL chunk (8 cmds).
   (def m3-emit-ring ((db gdraw/AgDrawBuf)
@@ -390,16 +394,15 @@
       (t
        (let* ((fog (m3-clamp01 (f64/ wz 52.0)))
               (col (m3-fog-rgba base-col 236003839 fog))
-              (thick (m3-clamp (f64/ 26.0 wz) 1.8 11.0))
+              (bthick (gdraw/agdl-f32c-bits (m3-clamp (f64/ 26.0 wz) 1.8 11.0)))
               (sc (m3-proj-s wz focal))
               (ux0 (f64+ wx (f64* rad (gcore/ag-cos rot))))
-              (uy0 (f64+ wy (f64* rad (gcore/ag-sin rot))))
-              (x0 (px-sc ux0 uy0 sc cx cr sr))
-              (y0 (py-sc ux0 uy0 sc cy cr sr))
-              ((sb !strbuf) (emit-ring-seg (strbuf-new 224) 0 wx wy sc rad rot col thick cx cy cr sr x0 y0)))
-         (gdraw/agdl-append-chunk db 8 224 (strbuf-to-str sb))))))
+              (uy0 (f64+ wy (f64* rad (gcore/ag-sin rot)))))
+         (mv-let (bx0 by0) (proj-pt-b ux0 uy0 sc cx cy cr sr)
+           (let (((sb !strbuf) (emit-ring-seg (strbuf-new 224) 0 wx wy sc rad rot col bthick cx cy cr sr bx0 by0)))
+             (gdraw/agdl-append-chunk db 8 224 (strbuf-to-str sb))))))))
 
-  ;; Procedural 3D canyon ridge walls flanking the racing corridor as ONE fused 184-byte AGDL chunk (6 cmds).
+  ;; Procedural 3D canyon ridge walls flanking the racing corridor as ONE fused 184-byte AGDL chunk (pre-cleaned verts!).
   (def m3-emit-terrain-slice ((db gdraw/AgDrawBuf)
                               (z0 f64) (z1 f64) (h0-l f64) (h1-l f64) (h0-r f64) (h1-r f64)
                               (cam-x f64) (cam-y f64) (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)
@@ -417,35 +420,33 @@
               (fls (f64* fl-y sr)) (flc (f64* fl-y cr))
               (rlx (f64- (f64* wl-x cr) fls)) (rly (f64+ (f64* wl-x sr) flc))
               (rrx (f64- (f64* wr-x cr) fls)) (rry (f64+ (f64* wr-x sr) flc))
-              (l0bx (f64+ cx (f64* rlx s0))) (l0by (f64- cy (f64* rly s0)))
-              (l1bx (f64+ cx (f64* rlx s1))) (l1by (f64- cy (f64* rly s1)))
-              (ltx (f64- wl-x 1.4))
-              (l0tx (px-sc ltx (f64- h0-l cam-y) s0 cx cr sr)) (l0ty (py-sc ltx (f64- h0-l cam-y) s0 cy cr sr))
-              (l1tx (px-sc ltx (f64- h1-l cam-y) s1 cx cr sr)) (l1ty (py-sc ltx (f64- h1-l cam-y) s1 cy cr sr))
-              (r0bx (f64+ cx (f64* rrx s0))) (r0by (f64- cy (f64* rry s0)))
-              (r1bx (f64+ cx (f64* rrx s1))) (r1by (f64- cy (f64* rry s1)))
-              (rtx (f64+ wr-x 1.4))
-              (r0tx (px-sc rtx (f64- h0-r cam-y) s0 cx cr sr)) (r0ty (py-sc rtx (f64- h0-r cam-y) s0 cy cr sr))
-              (r1tx (px-sc rtx (f64- h1-r cam-y) s1 cx cr sr)) (r1ty (py-sc rtx (f64- h1-r cam-y) s1 cy cr sr))
-              ((sb1 !strbuf) (gdraw/agdl-sb-quad! (strbuf-new 184) 5 l0bx l0by l1bx l1by l1tx l1ty l0tx l0ty c-wall))
-              ((sb2 !strbuf) (gdraw/agdl-sb-line! sb1 260 l0tx l0ty l1tx l1ty 2.0 c-rim))
-              ((sb3 !strbuf) (gdraw/agdl-sb-quad! sb2 5 r0bx r0by r0tx r0ty r1tx r1ty r1bx r1by c-wall))
-              ((sb4 !strbuf) (gdraw/agdl-sb-line! sb3 260 r0tx r0ty r1tx r1ty 2.0 c-rim)))
-         (gdraw/agdl-append-chunk db 6 184 (strbuf-to-str sb4))))))
+              (l0bx (gdraw/agdl-f32c-bits (f64+ cx (f64* rlx s0)))) (l0by (gdraw/agdl-f32c-bits (f64- cy (f64* rly s0))))
+              (l1bx (gdraw/agdl-f32c-bits (f64+ cx (f64* rlx s1)))) (l1by (gdraw/agdl-f32c-bits (f64- cy (f64* rly s1))))
+              (r0bx (gdraw/agdl-f32c-bits (f64+ cx (f64* rrx s0)))) (r0by (gdraw/agdl-f32c-bits (f64- cy (f64* rry s0))))
+              (r1bx (gdraw/agdl-f32c-bits (f64+ cx (f64* rrx s1)))) (r1by (gdraw/agdl-f32c-bits (f64- cy (f64* rry s1))))
+              (ltx (f64- wl-x 1.4)) (rtx (f64+ wr-x 1.4)))
+         (mv-let (l0tx l0ty) (proj-pt-b ltx (f64- h0-l cam-y) s0 cx cy cr sr)
+           (mv-let (l1tx l1ty) (proj-pt-b ltx (f64- h1-l cam-y) s1 cx cy cr sr)
+             (mv-let (r0tx r0ty) (proj-pt-b rtx (f64- h0-r cam-y) s0 cx cy cr sr)
+               (mv-let (r1tx r1ty) (proj-pt-b rtx (f64- h1-r cam-y) s1 cx cy cr sr)
+                 (let* (((sb1 !strbuf) (gdraw/agdl-sb-quad-b! (strbuf-new 184) 5 l0bx l0by l1bx l1by l1tx l1ty l0tx l0ty c-wall))
+                        ((sb2 !strbuf) (gdraw/agdl-sb-line-b! sb1 260 l0tx l0ty l1tx l1ty 1073741824 c-rim))
+                        ((sb3 !strbuf) (gdraw/agdl-sb-quad-b! sb2 5 r0bx r0by r0tx r0ty r1tx r1ty r1bx r1by c-wall))
+                        ((sb4 !strbuf) (gdraw/agdl-sb-line-b! sb3 260 r0tx r0ty r1tx r1ty 1073741824 c-rim)))
+                   (gdraw/agdl-append-chunk db 6 184 (strbuf-to-str sb4)))))))))))
 
-  ;; Fill 6 radial 3D particle spark circles (144 bytes) into one fused `!strbuf`.
+  ;; Fill 6 radial 3D particle spark circles (144 bytes) into one fused `!strbuf` with pre-cleaned `brad`.
   (def- emit-burst-k ((sb !strbuf) (k i64)
-                      (wx f64) (wy f64) (sc f64) (dist f64) (age12 f64) (rad f64) (col i64)
+                      (wx f64) (wy f64) (sc f64) (dist f64) (age12 f64) (brad i64) (col i64)
                       (cx f64) (cy f64) (cr f64) (sr f64)) -> !strbuf
     (if (fx>= k 6)
       sb
       (let* ((ang (f64+ (f64* (f64 k) 1.0471975511965976) age12))
              (ux (f64+ wx (f64* dist (gcore/ag-cos ang))))
-             (uy (f64+ wy (f64* dist (gcore/ag-sin ang))))
-             (px (px-sc ux uy sc cx cr sr))
-             (py (py-sc ux uy sc cy cr sr)))
-        (emit-burst-k (gdraw/agdl-sb-circle! sb 259 px py rad col 0)
-                      (fx+ k 1) wx wy sc dist age12 rad col cx cy cr sr))))
+             (uy (f64+ wy (f64* dist (gcore/ag-sin ang)))))
+        (mv-let (bx by) (proj-pt-b ux uy sc cx cy cr sr)
+          (emit-burst-k (gdraw/agdl-sb-circle-b! sb 259 bx by brad col 0)
+                        (fx+ k 1) wx wy sc dist age12 brad col cx cy cr sr)))))
 
   ;; Emits a 6-particle expanding 3D spark burst as ONE fused 144-byte AGDL chunk (6 cmds).
   (def m3-emit-particle-burst ((db gdraw/AgDrawBuf)
@@ -457,8 +458,8 @@
       (t
        (let* ((sc (m3-proj-s wz focal))
               (dist (f64+ 0.35 (f64* age 0.14)))
-              (rad (m3-clamp (f64* (f64- 1.0 (f64* age 0.05)) (f64/ 18.0 wz)) 1.5 9.0))
-              ((sb !strbuf) (emit-burst-k (strbuf-new 144) 0 wx wy sc dist (f64* age 0.12) rad col cx cy cr sr)))
+              (brad (gdraw/agdl-f32c-bits (m3-clamp (f64* (f64- 1.0 (f64* age 0.05)) (f64/ 18.0 wz)) 1.5 9.0)))
+              ((sb !strbuf) (emit-burst-k (strbuf-new 144) 0 wx wy sc dist (f64* age 0.12) brad col cx cy cr sr)))
          (gdraw/agdl-append-chunk db 6 144 (strbuf-to-str sb))))))
 
   ;; Quantizes camera-space depth wz in [0.5, 64.0] to 16-bit hardware Z-buffer value [1, 65535].
@@ -479,7 +480,7 @@
   (def- tri-z-hdr ((wz-sum f64)) -> i64
     (fxor 5 (fxshl (m3-depth-u16 (f64* 0.3333 wz-sum)) 16)))
 
-  ;; Hardware Z-buffered spinning 3D octahedron as ONE fused 256-byte AGDL chunk (8 tris).
+  ;; Hardware Z-buffered spinning 3D octahedron as ONE fused 256-byte chunk (pre-cleans 6 verts once: 12 vs 48 f32c!).
   (def m3-emit-octahedron-z ((db gdraw/AgDrawBuf)
                              (wx f64) (wy f64) (wz f64) (rad f64) (yaw f64) (pitch f64)
                              (base-col i64) (rim-col i64)
@@ -494,8 +495,6 @@
               (top-y (f64+ wy (f64* rad cp))) (top-z (f64+ wz (f64* rad sp)))
               (bot-y (f64- wy (f64* rad cp))) (bot-z (f64- wz (f64* rad sp)))
               (st (m3-proj-s top-z focal)) (sb (m3-proj-s bot-z focal))
-              (tx (px-sc wx top-y st cx cr sr)) (ty (py-sc wx top-y st cy cr sr))
-              (bx (px-sc wx bot-y sb cx cr sr)) (by (py-sc wx bot-y sb cy cr sr))
               (r0x (f64* rad cy0)) (r0z (f64* rad sy0))
               (r1x (f64- 0.0 (f64* rad sy0))) (r1z (f64* rad cy0))
               (r2x (f64- 0.0 r0x)) (r2z (f64- 0.0 r0z))
@@ -506,21 +505,23 @@
               (e3x (f64+ wx r3x)) (e3y (f64- wy (f64* r3z sp))) (e3z (f64+ wz (f64* r3z cp)))
               (s0 (m3-proj-s e0z focal)) (s1 (m3-proj-s e1z focal))
               (s2 (m3-proj-s e2z focal)) (s3 (m3-proj-s e3z focal))
-              (p0x (px-sc e0x e0y s0 cx cr sr)) (p0y (py-sc e0x e0y s0 cy cr sr))
-              (p1x (px-sc e1x e1y s1 cx cr sr)) (p1y (py-sc e1x e1y s1 cy cr sr))
-              (p2x (px-sc e2x e2y s2 cx cr sr)) (p2y (py-sc e2x e2y s2 cy cr sr))
-              (p3x (px-sc e3x e3y s3 cx cr sr)) (p3y (py-sc e3x e3y s3 cy cr sr))
               (c-hi (m3-fog-rgba (m3-shade-specular base-col 1.15 0.65 rim-col) 236003839 fog))
               (c-md (m3-fog-rgba (m3-shade-rgba base-col 0.88) 236003839 fog))
               (c-lo (m3-fog-rgba (m3-shade-rgba base-col 0.56) 236003839 fog))
               (c-dk (m3-fog-rgba (m3-shade-rgba base-col 0.38) 236003839 fog))
-              (e01 (f64+ e0z e1z)) (e12 (f64+ e1z e2z)) (e23 (f64+ e2z e3z)) (e30 (f64+ e3z e0z))
-              ((sb1 !strbuf) (gdraw/agdl-sb-tri! (strbuf-new 256) (tri-z-hdr (f64+ top-z e01)) tx ty p0x p0y p1x p1y c-hi))
-              ((sb2 !strbuf) (gdraw/agdl-sb-tri! sb1 (tri-z-hdr (f64+ top-z e12)) tx ty p1x p1y p2x p2y c-md))
-              ((sb3 !strbuf) (gdraw/agdl-sb-tri! sb2 (tri-z-hdr (f64+ top-z e23)) tx ty p2x p2y p3x p3y c-lo))
-              ((sb4 !strbuf) (gdraw/agdl-sb-tri! sb3 (tri-z-hdr (f64+ top-z e30)) tx ty p3x p3y p0x p0y c-md))
-              ((sb5 !strbuf) (gdraw/agdl-sb-tri! sb4 (tri-z-hdr (f64+ bot-z e01)) bx by p1x p1y p0x p0y c-md))
-              ((sb6 !strbuf) (gdraw/agdl-sb-tri! sb5 (tri-z-hdr (f64+ bot-z e12)) bx by p2x p2y p1x p1y c-lo))
-              ((sb7 !strbuf) (gdraw/agdl-sb-tri! sb6 (tri-z-hdr (f64+ bot-z e23)) bx by p3x p3y p2x p2y c-dk))
-              ((sb8 !strbuf) (gdraw/agdl-sb-tri! sb7 (tri-z-hdr (f64+ bot-z e30)) bx by p0x p0y p3x p3y c-lo)))
-         (gdraw/agdl-append-chunk db 8 256 (strbuf-to-str sb8)))))))
+              (e01 (f64+ e0z e1z)) (e12 (f64+ e1z e2z)) (e23 (f64+ e2z e3z)) (e30 (f64+ e3z e0z)))
+         (mv-let (tx ty) (proj-pt-b wx top-y st cx cy cr sr)
+           (mv-let (bx by) (proj-pt-b wx bot-y sb cx cy cr sr)
+             (mv-let (p0x p0y) (proj-pt-b e0x e0y s0 cx cy cr sr)
+               (mv-let (p1x p1y) (proj-pt-b e1x e1y s1 cx cy cr sr)
+                 (mv-let (p2x p2y) (proj-pt-b e2x e2y s2 cx cy cr sr)
+                   (mv-let (p3x p3y) (proj-pt-b e3x e3y s3 cx cy cr sr)
+                     (let* (((sb1 !strbuf) (gdraw/agdl-sb-tri-b! (strbuf-new 256) (tri-z-hdr (f64+ top-z e01)) tx ty p0x p0y p1x p1y c-hi))
+                            ((sb2 !strbuf) (gdraw/agdl-sb-tri-b! sb1 (tri-z-hdr (f64+ top-z e12)) tx ty p1x p1y p2x p2y c-md))
+                            ((sb3 !strbuf) (gdraw/agdl-sb-tri-b! sb2 (tri-z-hdr (f64+ top-z e23)) tx ty p2x p2y p3x p3y c-lo))
+                            ((sb4 !strbuf) (gdraw/agdl-sb-tri-b! sb3 (tri-z-hdr (f64+ top-z e30)) tx ty p3x p3y p0x p0y c-md))
+                            ((sb5 !strbuf) (gdraw/agdl-sb-tri-b! sb4 (tri-z-hdr (f64+ bot-z e01)) bx by p1x p1y p0x p0y c-md))
+                            ((sb6 !strbuf) (gdraw/agdl-sb-tri-b! sb5 (tri-z-hdr (f64+ bot-z e12)) bx by p2x p2y p1x p1y c-lo))
+                            ((sb7 !strbuf) (gdraw/agdl-sb-tri-b! sb6 (tri-z-hdr (f64+ bot-z e23)) bx by p3x p3y p2x p2y c-dk))
+                            ((sb8 !strbuf) (gdraw/agdl-sb-tri-b! sb7 (tri-z-hdr (f64+ bot-z e30)) bx by p0x p0y p3x p3y c-lo)))
+                       (gdraw/agdl-append-chunk db 8 256 (strbuf-to-str sb8))))))))))))))

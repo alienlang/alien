@@ -88,17 +88,23 @@
     (if (fx>= cur need) cur (next-pow2 need (fxshl cur 1))))
 
   ;; Populate bounded-4-probe packed i64-vec hash index over raw[1032 + i*20] and raw[o32 + i*4] (strict O(cnt)).
-  ;; Verifies every OID lies inside its fanout bucket and is strictly sorted (zero duplicates); returns status 0=abort, 1=partial, 2=complete.
-  (def- idx-ht-build! ((ht !i64-vec) (raw str) (fan &i32-vec) (o32 i64) (i i64) (cnt i64) (mask i64) (st i64))
+  ;; Single bytes-u64-at per OID + unboxed 60-bit fixnum prev-hi (top 60 BE bits) avoids redundant loads & oid20-lt-raw? calls.
+  ;; Returns status 0=abort, 1=partial, 2=complete.
+  (def- idx-ht-build! ((ht !i64-vec) (raw str) (fan &i32-vec) (o32 i64) (i i64) (cnt i64) (mask i64) (st i64) (prev-hi i64))
     -> (values i64-vec i64)
     (if (fx>= i cnt)
       (values ht st)
       (let* ((off (fx+ 1032 (fx* i 20)))
-             (b0 (byte raw off)))
-        (if (or (fx< i (i32-vec-ref fan b0)) (fx>= i (i32-vec-ref fan (fx+ b0 1)))
-                (and (fx> i 0) (not (oid20-lt-raw? raw (fx- off 20) off))))
+             (w0 (bytes-u64-at raw off))
+             (b0-raw (u64-and w0 255))
+             (b0 (if (fixnump b0-raw) b0-raw 0))
+             (hi-raw (u64-shr (u64-bswap w0) 4))
+             (cur-hi (if (fixnump hi-raw) hi-raw 0))
+             (ord-ok (or (fx= i 0) (fx< prev-hi cur-hi)
+                         (and (fx= prev-hi cur-hi) (oid20-lt-raw? raw (fx- off 20) off)))))
+        (if (or (fx< i (i32-vec-ref fan b0)) (fx>= i (i32-vec-ref fan (fx+ b0 1))) (not ord-ok))
           (values ht 0)
-          (let* ((mx (idx-oid-mix-w0 (bytes-u64-at raw off)))
+          (let* ((mx (idx-oid-mix-w0 w0))
                  (h (idx-mix-bucket mx mask))
                  (tag11 (idx-mix-tag11 mx))
                  (off32 (bytes-u32be-at raw (fx+ o32 (fxshl i 2))))
@@ -107,18 +113,18 @@
                  (s2 (fxand (fx+ h 2) mask))
                  (s3 (fxand (fx+ h 3) mask)))
             (cond
-              ((fx< (i64-vec-ref ht h) 0) (idx-ht-build! (i64-vec-set ht h entry) raw fan o32 (fx+ i 1) cnt mask st))
-              ((fx< (i64-vec-ref ht s1) 0) (idx-ht-build! (i64-vec-set ht s1 entry) raw fan o32 (fx+ i 1) cnt mask st))
-              ((fx< (i64-vec-ref ht s2) 0) (idx-ht-build! (i64-vec-set ht s2 entry) raw fan o32 (fx+ i 1) cnt mask st))
-              ((fx< (i64-vec-ref ht s3) 0) (idx-ht-build! (i64-vec-set ht s3 entry) raw fan o32 (fx+ i 1) cnt mask st))
-              (t (idx-ht-build! ht raw fan o32 (fx+ i 1) cnt mask 1))))))))
+              ((fx< (i64-vec-ref ht h) 0) (idx-ht-build! (i64-vec-set ht h entry) raw fan o32 (fx+ i 1) cnt mask st cur-hi))
+              ((fx< (i64-vec-ref ht s1) 0) (idx-ht-build! (i64-vec-set ht s1 entry) raw fan o32 (fx+ i 1) cnt mask st cur-hi))
+              ((fx< (i64-vec-ref ht s2) 0) (idx-ht-build! (i64-vec-set ht s2 entry) raw fan o32 (fx+ i 1) cnt mask st cur-hi))
+              ((fx< (i64-vec-ref ht s3) 0) (idx-ht-build! (i64-vec-set ht s3 entry) raw fan o32 (fx+ i 1) cnt mask st cur-hi))
+              (t (idx-ht-build! ht raw fan o32 (fx+ i 1) cnt mask 1 cur-hi))))))))
 
   ;; Build packed i64-vec hash index for canonical oid-off=1032 when 32 <= cnt <= 65536 (aborts cleanly to bsearch if unsorted/corrupt).
   (def- build-idx-ht ((raw str) (fan &i32-vec) (cnt i64) (oo i64) (o32 i64) (fok bool)) -> (values i64-vec i64 bool)
     (if (and fok (fx= oo 1032) (fx>= cnt 32) (fx<= cnt 65536))
       (let* ((hsz (next-pow2 (fxshl cnt 1) 64))
              (hmask (fx- hsz 1)))
-        (mv-let (ht st) (idx-ht-build! (i64-vec-make hsz -1) raw fan o32 0 cnt hmask 2)
+        (mv-let (ht st) (idx-ht-build! (i64-vec-make hsz -1) raw fan o32 0 cnt hmask 2 0)
           (if (fx= st 0)
             (values (i64-vec-make 0 0) -1 nil)
             (values ht hmask (fx= st 2)))))
@@ -358,12 +364,13 @@
                     (h0 (idx-mix-bucket mx mask))
                     (tag11 (idx-mix-tag11 mx))
                     (e0 (i64-vec-ref ht h0))
+                    ;; Empty slot is -1 so (fxshr -1 48) == -1 != tag11 (0..2047); single compare proves hit & e >= 0.
                     (hit (cond
-                           ((and (fx>= e0 0) (fx= (fxshr e0 48) tag11)) e0)
+                           ((fx= (fxshr e0 48) tag11) e0)
                            ((fx< e0 0) -1)
                            (t (let ((e1 (i64-vec-ref ht (fxand (fx+ h0 1) mask))))
                                 (cond
-                                  ((and (fx>= e1 0) (fx= (fxshr e1 48) tag11)) e1)
+                                  ((fx= (fxshr e1 48) tag11) e1)
                                   ((fx< e1 0) -1)
                                   (t -2)))))))
                (cond
