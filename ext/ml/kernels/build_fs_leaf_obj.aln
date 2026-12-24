@@ -1343,15 +1343,25 @@
   (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
       (equal sel "w8c-dist") (equal sel "fs-leaves")))
 
-;; Returns Wave 8C (rt_dist_shm_dma/rt_dist/rt_dist_oneshot/rt_dist_graph/rt_dist_hostred) leaf specs matching sel.
+;; Keep the distributed suite archive limited to its three audited modules.
 (def- w8c-dist-leaf-specs ((sel str)) -> (list (list str))
-  (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln"))
-    (if (w8c-dist-selected-p sel)
+  (if (w8c-dist-selected-p sel)
+    (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln"))
       (list (list "ext/ml/kernels/rt_w8c_dist_leaves_a.aln" "auto" "rt_w8c_dist_leaves_a.o" p)
             (list "ext/ml/kernels/rt_w8c_dist_leaves_b.aln" "auto" "rt_w8c_dist_leaves_b.o" p)
-            (list "ext/ml/kernels/rt_w8c_dist_leaves_c.aln" "auto" "rt_w8c_dist_leaves_c.o" p))
-      nil)))
+            (list "ext/ml/kernels/rt_w8c_dist_leaves_c.aln" "auto" "rt_w8c_dist_leaves_c.o" p)))
+    nil))
 
+;; Split overlays request Pass-2 explicitly, independently of the W8C archive.
+(def- c9e-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "c9e") (equal sel "fs-leaves")))
+
+;; Supply one shared CUDA, planner and distributed Pass-2 object per selected batch.
+(def- c9e-leaf-specs ((sel str)) -> (list (list str))
+  (if (c9e-selected-p sel)
+    (list (list "ext/ml/kernels/rt_c9e_leaves.aln" "auto" "rt_c9e_leaves.o"))
+    nil))
 
 ;; Returns true iff batch selector sel includes Wave 9D (dist-llm) freestanding Typed Alien-S leaves.
 (def- dist-llm-selected-p ((sel str)) -> bool
@@ -1363,7 +1373,6 @@
   (if (dist-llm-selected-p sel)
     (list (list "ext/ml/kernels/rt_dist_llm_leaves.aln" "auto" "rt_dist_llm_leaves.o"))
     nil))
-
 
 ;; Returns true iff batch selector sel includes Wave 7-DLPack-FeatPrep freestanding Typed Alien-S leaves.
 (def- w7-dlpack-feat-selected-p ((sel str)) -> bool
@@ -1525,7 +1534,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7b-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (c7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (w8f-leaf-specs sel) (append (w8e-io-ckpt-leaf-specs sel) (append (w7-dlpack-feat-leaf-specs sel) (append (w10-hopper-flash-leaf-specs sel) (append (c7b-leaf-specs sel) (append (w8d-nccl-tp-ep-leaf-specs sel) (append (w11-cuda-dist-graph-leaf-specs sel) (append (w10a-plan-p2-leaf-specs sel) (w10b-path-cluster-leaf-specs sel) (w10c-cuda-attn-opt-leaf-specs sel) (w10d-shampoo-cg-leaf-specs sel))))))))))))))))))))))))))))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7b-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (c7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (c9e-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (w8f-leaf-specs sel) (append (w8e-io-ckpt-leaf-specs sel) (append (w7-dlpack-feat-leaf-specs sel) (append (w10-hopper-flash-leaf-specs sel) (append (c7b-leaf-specs sel) (append (w8d-nccl-tp-ep-leaf-specs sel) (append (w11-cuda-dist-graph-leaf-specs sel) (append (w10a-plan-p2-leaf-specs sel) (w10b-path-cluster-leaf-specs sel) (w10c-cuda-attn-opt-leaf-specs sel) (w10d-shampoo-cg-leaf-specs sel))))))))))))))))))))))))))))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1602,6 +1611,7 @@
       (if (w8b-cuda-core-selected-p sel) (list "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES") nil)
       (if (w8a-cublas-selected-p sel) (list "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES") nil)
       (if (w8c-dist-selected-p sel) (list "-DALIEN_ML_HAVE_W8C_DIST_LEAVES") nil)
+      (if (c9e-selected-p sel) (list "-DALIEN_ML_HAVE_C9E_LEAVES") nil)
       (if (dist-llm-selected-p sel) (list "-DALIEN_ML_HAVE_DIST_LLM_LEAVES") nil)
       (if (w8f-selected-p sel) (list "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES") nil)
       (if (w8e-io-ckpt-selected-p sel) (list "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES") nil)

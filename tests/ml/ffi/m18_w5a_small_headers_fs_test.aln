@@ -262,6 +262,91 @@
     (let* ((x (car xs)) (is-d (s/starts-with x "-D")))
       (split-def-flags (cdr xs) want-def (if (eq is-d want-def) (cons x acc) acc)))))
 
+;; Keep every private leaf family out of the Darwin test library's public exports.
+(def- darwin-private-leaf-flags () -> (list str)
+  (list "-Wl,-unexported_symbol,_dlp_as_*"
+        "-Wl,-unexported_symbol,_dw_fs_*"
+        "-Wl,-unexported_symbol,_gemm_*"
+        "-Wl,-unexported_symbol,_gm_*"
+        "-Wl,-unexported_symbol,_neon_*"
+        "-Wl,-unexported_symbol,_nn_*"
+        "-Wl,-unexported_symbol,_qd_*"
+        "-Wl,-unexported_symbol,_qdl_*"
+        "-Wl,-unexported_symbol,_pg_*"
+        "-Wl,-unexported_symbol,_dw_*"
+        "-Wl,-unexported_symbol,_fp8_*"
+        "-Wl,-unexported_symbol,_ckpt_*"
+        "-Wl,-unexported_symbol,_rse_*"
+        "-Wl,-unexported_symbol,_ck_*"
+        "-Wl,-unexported_symbol,_xf_*"
+        "-Wl,-unexported_symbol,_w2gf_*"
+        "-Wl,-unexported_symbol,_w2gm_*"
+        "-Wl,-unexported_symbol,_w2gp_*"
+        "-Wl,-unexported_symbol,_w2ga_*"
+        "-Wl,-unexported_symbol,_vd_as_*"
+        "-Wl,-unexported_symbol,_jag_as_*"
+        "-Wl,-unexported_symbol,_dn_as_*"
+        "-Wl,-unexported_symbol,_nv_as_*"
+        "-Wl,-unexported_symbol,_tts_as_*"
+        "-Wl,-unexported_symbol,_flx_as_*"
+        "-Wl,-unexported_symbol,_vit_as_*"
+        "-Wl,-unexported_symbol,_qs_as_*"
+        "-Wl,-unexported_symbol,_cmn_as_*"
+        "-Wl,-unexported_symbol,_dist_as_*"
+        "-Wl,-unexported_symbol,_dma_as_*"
+        "-Wl,-unexported_symbol,_dg_as_*"
+        "-Wl,-unexported_symbol,_w5a_cp_*"
+        "-Wl,-unexported_symbol,_w5a_ld_*"
+        "-Wl,-unexported_symbol,_w5a_md_*"
+        "-Wl,-unexported_symbol,_ht_as_*"
+        "-Wl,-unexported_symbol,_hstu_as_*"
+        "-Wl,-unexported_symbol,_w7dl_*"
+        "-Wl,-unexported_symbol,_w7fp_*"
+        "-Wl,-unexported_symbol,_w7in_*"
+        "-Wl,-unexported_symbol,_c7b_*"
+        "-Wl,-unexported_symbol,_stp_as_*"
+        "-Wl,-unexported_symbol,_st_as_*"
+        "-Wl,-unexported_symbol,_bio_as_*"
+        "-Wl,-unexported_symbol,_cb_as_*"
+        "-Wl,-unexported_symbol,_lt_as_*"
+        "-Wl,-unexported_symbol,_fp8_as_*"
+        "-Wl,-unexported_symbol,_fp4_as_*"
+        "-Wl,-unexported_symbol,_hr_as_*"
+        "-Wl,-unexported_symbol,_s8_as_*"
+        "-Wl,-unexported_symbol,_os_as_*"
+        "-Wl,-unexported_symbol,_p2p_as_*"
+        "-Wl,-unexported_symbol,_stm_as_*"
+        "-Wl,-unexported_symbol,_l3tp_as_*"
+        "-Wl,-unexported_symbol,_ep8_as_*"
+        "-Wl,-unexported_symbol,_sk_as_*"
+        "-Wl,-unexported_symbol,_de_as_*"
+        "-Wl,-unexported_symbol,_pq_as_*"
+        "-Wl,-unexported_symbol,_pqa_as_*"
+        "-Wl,-unexported_symbol,_pr1_as_*"
+        "-Wl,-unexported_symbol,_kv_as_*"
+        "-Wl,-unexported_symbol,_bf16ffi_as_*"
+        "-Wl,-unexported_symbol,_w6p_*"
+        "-Wl,-unexported_symbol,_w6g_*"
+        "-Wl,-unexported_symbol,_w6v_*"
+        "-Wl,-unexported_symbol,_w6e_*"
+        "-Wl,-unexported_symbol,_w7cf_*"
+        "-Wl,-unexported_symbol,_w7_*"
+        "-Wl,-unexported_symbol,_w7rt_*"
+        "-Wl,-unexported_symbol,_w7_tbe_*"
+        "-Wl,-unexported_symbol,_w7_ann_*"
+        "-Wl,-unexported_symbol,_w8b_*"
+        "-Wl,-unexported_symbol,_w8a_*"
+        "-Wl,-unexported_symbol,_w8c_*"
+        "-Wl,-unexported_symbol,_c9e_*"
+        "-Wl,-unexported_symbol,_dllm_as_*"
+        "-Wl,-unexported_symbol,_w8f_*"
+        "-Wl,-unexported_symbol,_w8e_*"
+        "-Wl,-unexported_symbol,_w8d_*"
+        "-Wl,-unexported_symbol,_w4a_*"
+        "-Wl,-unexported_symbol,_w10a_*"
+        "-Wl,-unexported_symbol,_w10c_*"
+        "-Wl,-unexported_symbol,_w10d_*"))
+
 ;; Builds a fresh self-contained libalien_ml_rt_test.{so,dylib} inside tmp using the exact Makefile
 ;; Linux (--exclude-libs) / Darwin (-unexported_symbol) leaf hiding flags, then audits 0 leaked symbols.
 (def- build-and-audit-private-rt-lib! ((ar str) (al str) (cc str) (tmp str)
@@ -286,7 +371,8 @@
          (r-8b (if (eq (car r-9c) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8b-cuda-core") (cons 'err "")))
          (r-8a (if (eq (car r-8b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8a-cublas") (cons 'err "")))
          (r-8c (if (eq (car r-8a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8c-dist") (cons 'err "")))
-         (r-9d (if (eq (car r-8c) 'ok) (rb/emit-ptx-overlays-into "." tmp "dist-llm") (cons 'err "")))
+         (r-c9e (if (eq (car r-8c) 'ok) (rb/emit-ptx-overlays-into "." tmp "c9e") (cons 'err "")))
+         (r-9d (if (eq (car r-c9e) 'ok) (rb/emit-ptx-overlays-into "." tmp "dist-llm") (cons 'err "")))
          (r-8f (if (eq (car r-9d) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8f") (cons 'err "")))
          (r-8e (if (eq (car r-8f) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8e-io-ckpt") (cons 'err "")))
          (r-7dl (if (eq (car r-8e) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7-dlpack-feat") (cons 'err "")))
@@ -303,10 +389,10 @@
     (cond
       ((not (fx= (at r-rt 0) 0))
        (print-err (cat "[FAIL] Gate 2 private rt_lib leaves build: " (at r-rt 2))) nil)
-      ((or (not (eq (car r-b1) 'ok)) (not (eq (car r-b2) 'ok)) (not (eq (car r-w3) 'ok)) (not (eq (car r-1b) 'ok)) (not (eq (car r-7a) 'ok)) (not (eq (car r-7b) 'ok)) (not (eq (car r-7c) 'ok)) (not (eq (car r-9b) 'ok)) (not (eq (car r-9a) 'ok)) (not (eq (car r-6p) 'ok)) (not (eq (car r-7cf) 'ok)) (not (eq (car r-7co) 'ok)) (not (eq (car r-7rt) 'ok)) (not (eq (car r-7ta) 'ok)) (not (eq (car r-9c) 'ok)) (not (eq (car r-8b) 'ok)) (not (eq (car r-8a) 'ok)) (not (eq (car r-8c) 'ok)) (not (eq (car r-9d) 'ok)) (not (eq (car r-8f) 'ok)) (not (eq (car r-8e) 'ok)) (not (eq (car r-7dl) 'ok)) (not (eq (car r-10) 'ok)) (not (eq (car r-c7b) 'ok)) (not (eq (car r-8d) 'ok)) (not (eq (car r-11) 'ok)) (not (eq (car r-10a) 'ok)) (not (eq (car r-10b) 'ok)) (not (eq (car r-10c) 'ok)) (not (eq (car r-10d) 'ok)))
-       (print-err (cat "[FAIL] Gate 2 private W2/W3/W1B/W7A/W7B/W7C/W9B/W9A/W6-Plan/W7CF/W7CO/W7RT/W7TBEANN/W9C/W8B/W8A/W8C/W9D/W8F/W8E/W7DL/W10/C7B/W8D/W11/W10A/W10B/W10C/W10D leaves build: " (str (cdr r-b1)) " " (str (cdr r-b2)) " " (str (cdr r-w3)) " " (str (cdr r-1b)) " " (str (cdr r-7a)) " " (str (cdr r-7b)) " " (str (cdr r-7c)) " " (str (cdr r-9b)) " " (str (cdr r-9a)) " " (str (cdr r-6p)) " " (str (cdr r-7cf)) " " (str (cdr r-7co)) " " (str (cdr r-7rt)) " " (str (cdr r-7ta)) " " (str (cdr r-9c)) " " (str (cdr r-8b)) " " (str (cdr r-8a)) " " (str (append (cdr r-8c) (append (cdr r-9d) (append (cdr r-8f) (append (cdr r-8e) (append (cdr r-7dl) (append (cdr r-10) (append (cdr r-c7b) (append (cdr r-10a) (cdr r-10b) (cdr r-8d) (cdr r-11) (cdr r-10c) (cdr r-10d)))))))))))) nil)
+      ((or (not (eq (car r-b1) 'ok)) (not (eq (car r-b2) 'ok)) (not (eq (car r-w3) 'ok)) (not (eq (car r-1b) 'ok)) (not (eq (car r-7a) 'ok)) (not (eq (car r-7b) 'ok)) (not (eq (car r-7c) 'ok)) (not (eq (car r-9b) 'ok)) (not (eq (car r-9a) 'ok)) (not (eq (car r-6p) 'ok)) (not (eq (car r-7cf) 'ok)) (not (eq (car r-7co) 'ok)) (not (eq (car r-7rt) 'ok)) (not (eq (car r-7ta) 'ok)) (not (eq (car r-9c) 'ok)) (not (eq (car r-8b) 'ok)) (not (eq (car r-8a) 'ok)) (not (eq (car r-8c) 'ok)) (not (eq (car r-c9e) 'ok)) (not (eq (car r-9d) 'ok)) (not (eq (car r-8f) 'ok)) (not (eq (car r-8e) 'ok)) (not (eq (car r-7dl) 'ok)) (not (eq (car r-10) 'ok)) (not (eq (car r-c7b) 'ok)) (not (eq (car r-8d) 'ok)) (not (eq (car r-11) 'ok)) (not (eq (car r-10a) 'ok)) (not (eq (car r-10b) 'ok)) (not (eq (car r-10c) 'ok)) (not (eq (car r-10d) 'ok)))
+       (print-err (cat "[FAIL] Gate 2 private W2/W3/W1B/W7A/W7B/W7C/W9B/W9A/W6-Plan/W7CF/W7CO/W7RT/W7TBEANN/W9C/W8B/W8A/W8C/C9E/W9D/W8F/W8E/W7DL/W10/C7B/W8D/W11/W10A/W10B/W10C/W10D leaves build: " (str (cdr r-b1)) " " (str (cdr r-b2)) " " (str (cdr r-w3)) " " (str (cdr r-1b)) " " (str (cdr r-7a)) " " (str (cdr r-7b)) " " (str (cdr r-7c)) " " (str (cdr r-9b)) " " (str (cdr r-9a)) " " (str (cdr r-6p)) " " (str (cdr r-7cf)) " " (str (cdr r-7co)) " " (str (cdr r-7rt)) " " (str (cdr r-7ta)) " " (str (cdr r-9c)) " " (str (cdr r-8b)) " " (str (cdr r-8a)) " " (str (cdr r-c9e)) " " (str (append (cdr r-8c) (append (cdr r-9d) (append (cdr r-8f) (append (cdr r-8e) (append (cdr r-7dl) (append (cdr r-10) (append (cdr r-c7b) (append (cdr r-10a) (cdr r-10b) (cdr r-8d) (cdr r-11) (cdr r-10c) (cdr r-10d)))))))))))) nil)
       (t
-       (let* ((w2-all (append (cdr r-b1) (append (cdr r-b2) (append (cdr r-w3) (append (cdr r-1b) (append (cdr r-7a) (append (cdr r-7b) (append (cdr r-7c) (append (cdr r-9b) (append (cdr r-9a) (append (cdr r-6p) (append (cdr r-7cf) (append (cdr r-7co) (append (cdr r-7rt) (append (cdr r-7ta) (append (cdr r-9c) (append (cdr r-8b) (append (cdr r-8a) (append (cdr r-8c) (append (cdr r-9d) (append (cdr r-8f) (append (cdr r-8e) (append (cdr r-7dl) (append (cdr r-10) (append (cdr r-c7b) (append (cdr r-10a) (cdr r-10b) (cdr r-8d) (cdr r-11) (cdr r-10c) (cdr r-10d)))))))))))))))))))))))))))
+       (let* ((w2-all (append (cdr r-b1) (append (cdr r-b2) (append (cdr r-w3) (append (cdr r-1b) (append (cdr r-7a) (append (cdr r-7b) (append (cdr r-7c) (append (cdr r-9b) (append (cdr r-9a) (append (cdr r-6p) (append (cdr r-7cf) (append (cdr r-7co) (append (cdr r-7rt) (append (cdr r-7ta) (append (cdr r-9c) (append (cdr r-8b) (append (cdr r-8a) (append (cdr r-8c) (cdr r-c9e) (append (cdr r-9d) (append (cdr r-8f) (append (cdr r-8e) (append (cdr r-7dl) (append (cdr r-10) (append (cdr r-c7b) (append (cdr r-10a) (cdr r-10b) (cdr r-8d) (cdr r-11) (cdr r-10c) (cdr r-10d)))))))))))))))))))))))))))
               (w2-defs (split-def-flags w2-all t nil))
               (w2-objs (split-def-flags w2-all nil nil))
               (leaf-objs (append (list dl-o dw-o) (append w2-objs w5a-objs)))
@@ -325,87 +411,8 @@
                                                 (list "-fPIC" "-dynamiclib" "-fvisibility=hidden"
                                                       "ext/ml/alien_ml_rt_lib.c" mtl-o)
                                                 leaf-objs
-                                                (list "-Wl,-unexported_symbol,_dlp_as_*"
-                                                      "-Wl,-unexported_symbol,_dw_fs_*"
-                                                      "-Wl,-unexported_symbol,_gemm_*"
-                                                      "-Wl,-unexported_symbol,_gm_*"
-                                                      "-Wl,-unexported_symbol,_neon_*"
-                                                      "-Wl,-unexported_symbol,_nn_*"
-                                                      "-Wl,-unexported_symbol,_qd_*"
-                                                      "-Wl,-unexported_symbol,_qdl_*"
-                                                      "-Wl,-unexported_symbol,_pg_*"
-                                                      "-Wl,-unexported_symbol,_dw_*"
-                                                      "-Wl,-unexported_symbol,_fp8_*"
-                                                      "-Wl,-unexported_symbol,_ckpt_*"
-                                                      "-Wl,-unexported_symbol,_rse_*"
-                                                      "-Wl,-unexported_symbol,_ck_*"
-                                                      "-Wl,-unexported_symbol,_xf_*"
-                                                      "-Wl,-unexported_symbol,_w2gf_*"
-                                                      "-Wl,-unexported_symbol,_w2gm_*"
-                                                      "-Wl,-unexported_symbol,_w2gp_*"
-                                                      "-Wl,-unexported_symbol,_w2ga_*"
-                                                      "-Wl,-unexported_symbol,_vd_as_*"
-                                                      "-Wl,-unexported_symbol,_jag_as_*"
-                                                      "-Wl,-unexported_symbol,_dn_as_*"
-                                                      "-Wl,-unexported_symbol,_nv_as_*"
-                                                      "-Wl,-unexported_symbol,_tts_as_*"
-                                                      "-Wl,-unexported_symbol,_flx_as_*"
-                                                      "-Wl,-unexported_symbol,_vit_as_*"
-                                                      "-Wl,-unexported_symbol,_qs_as_*"
-                                                      "-Wl,-unexported_symbol,_cmn_as_*"
-                                                      "-Wl,-unexported_symbol,_dist_as_*"
-                                                      "-Wl,-unexported_symbol,_dma_as_*"
-                                                      "-Wl,-unexported_symbol,_dg_as_*"
-                                                      "-Wl,-unexported_symbol,_w5a_cp_*"
-                                                      "-Wl,-unexported_symbol,_w5a_ld_*"
-                                                      "-Wl,-unexported_symbol,_w5a_md_*"
-                                                      "-Wl,-unexported_symbol,_ht_as_*"
-                                                      "-Wl,-unexported_symbol,_hstu_as_*"
-                                                      "-Wl,-unexported_symbol,_w7dl_*"
-                                                      "-Wl,-unexported_symbol,_w7fp_*"
-                                                      "-Wl,-unexported_symbol,_w7in_*" "-Wl,-unexported_symbol,_c7b_*"
-                                                      "-Wl,-unexported_symbol,_stp_as_*"
-                                                      "-Wl,-unexported_symbol,_st_as_*"
-                                                      "-Wl,-unexported_symbol,_bio_as_*"
-                                                      "-Wl,-unexported_symbol,_cb_as_*"
-                                                      "-Wl,-unexported_symbol,_lt_as_*"
-                                                      "-Wl,-unexported_symbol,_fp8_as_*"
-                                                      "-Wl,-unexported_symbol,_fp4_as_*"
-                                                      "-Wl,-unexported_symbol,_hr_as_*"
-                                                      "-Wl,-unexported_symbol,_s8_as_*"
-                                                      "-Wl,-unexported_symbol,_os_as_*"
-                                                      "-Wl,-unexported_symbol,_p2p_as_*"
-                                                      "-Wl,-unexported_symbol,_stm_as_*"
-                                                      "-Wl,-unexported_symbol,_l3tp_as_*"
-                                                      "-Wl,-unexported_symbol,_ep8_as_*"
-                                                      "-Wl,-unexported_symbol,_sk_as_*"
-                                                      "-Wl,-unexported_symbol,_de_as_*"
-                                                      "-Wl,-unexported_symbol,_pq_as_*"
-                                                      "-Wl,-unexported_symbol,_pqa_as_*"
-                                                      "-Wl,-unexported_symbol,_pr1_as_*"
-                                                      "-Wl,-unexported_symbol,_kv_as_*"
-                                                      "-Wl,-unexported_symbol,_bf16ffi_as_*"
-                                                      "-Wl,-unexported_symbol,_w6p_*"
-                                                      "-Wl,-unexported_symbol,_w6g_*"
-                                                      "-Wl,-unexported_symbol,_w6v_*"
-                                                      "-Wl,-unexported_symbol,_w6e_*"
-                                                      "-Wl,-unexported_symbol,_w7cf_*"
-                                                      "-Wl,-unexported_symbol,_w7_*"
-                                                      "-Wl,-unexported_symbol,_w7rt_*"
-                                                      "-Wl,-unexported_symbol,_w7_tbe_*"
-                                                      "-Wl,-unexported_symbol,_w7_ann_*"
-                                                      "-Wl,-unexported_symbol,_w8b_*"
-                                                      "-Wl,-unexported_symbol,_w8a_*"
-                                                      "-Wl,-unexported_symbol,_w8c_*"
-                                                      "-Wl,-unexported_symbol,_dllm_as_*"
-                                                      "-Wl,-unexported_symbol,_w8f_*"
-                                                      "-Wl,-unexported_symbol,_w8e_*"
-                                                      "-Wl,-unexported_symbol,_w8d_*"
-                                                      "-Wl,-unexported_symbol,_w4a_*"
-                                                      "-Wl,-unexported_symbol,_w10a_*"
-                                                      "-Wl,-unexported_symbol,_w10c_*"
-                                                      "-Wl,-unexported_symbol,_w10d_*"
-                                                      "-o" lib-so "-framework" "Metal" "-framework" "Foundation")) "")))
+                                                (darwin-private-leaf-flags)
+                                                (list "-o" lib-so "-framework" "Metal" "-framework" "Foundation")) "")))
                        (let* ((arc (sh/path-join tmp "libml_fs_leaves.a"))
                               (ra (sh/exec-cmd (append (list "ar" "rcs" arc) leaf-objs) "")))
                          (if (not (fx= (at ra 0) 0))

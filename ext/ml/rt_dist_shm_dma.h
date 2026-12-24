@@ -123,6 +123,10 @@ extern int64_t dma_as_cap_rmsnorm_ok(const uint8_t *in, int64_t inn);
 #ifndef ALIEN_ML_HAVE_W8C_DIST_LEAVES
 #error "ext/ml/rt_dist_shm_dma.h requires -DALIEN_ML_HAVE_W8C_DIST_LEAVES and rt_w8c_dist_leaves_{a,b,c}.o"
 #endif
+#ifndef ALIEN_ML_HAVE_C9E_LEAVES
+#error "rt_dist_shm_dma.h requires ALIEN_ML_HAVE_C9E_LEAVES"
+#endif
+extern int64_t c9e_dma_order(int64_t, int64_t, int64_t, int64_t);
 
 typedef struct { int64_t verb_id, pg_id, a0, a1, a2, a3, a4, a5, a6, a7, h0, h1, h2, h3; } W8cDmaCmd;
 typedef struct { int64_t g, slot, off, clen, prev, has_prev, nch, pad0; } W8cDmaAgChunk;
@@ -1462,13 +1466,15 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
                                char *errcode, char *errbuf, size_t errsz) {
     if (strncmp(verb, "SHM_", 4) != 0) return 0;
     payload[0] = '\0';
+    size_t vn = strnlen(verb, 32);
+    if (vn == 32) return 0;
     char tbuf[512];
     char *pbuf = tbuf;
     size_t tlen = 0;
     uint32_t spans[24] = {0};
     bool packed = rt_w8c_pack_toks(toks, ntoks, tbuf, sizeof(tbuf), &pbuf, &tlen, spans, 12);
     W8cDmaCmd cmd;
-    int64_t vid = w8c_dma_parse_verb((const uint8_t *)verb, (int64_t)strlen(verb),
+    int64_t vid = w8c_dma_parse_verb((const uint8_t *)verb, (int64_t)vn,
                                      (const uint8_t *)pbuf, (int64_t)tlen,
                                      (const uint8_t *)spans, (int64_t)sizeof(spans),
                                      packed ? ntoks : -1,
@@ -1562,7 +1568,6 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
 #define RT_DMA_CAP_OFF_ZC_RANK_DN 20544u
 #define RT_DMA_ZC_MAX_CTAS 32u
 #define RT_DMA_ZC_MAX (1u << 20)
-#define RT_DMA_ZC_SHIFT 20u
 
 typedef struct {
     struct { volatile uint64_t v; uint8_t pad[56]; } up[RT_DMA_CAP_DEPTH][8];
@@ -2028,7 +2033,7 @@ static bool rt_dma_cap_setup(RtState *st, RtDistGroup *pg, RtDmaCap *c,
     bool ptx_ok = false;
 #endif
     const char *e0 = getenv("ALIEN_ML_SHM_DMA_CAP"), *e1 = getenv("CUDA_DEVICE_MAX_CONNECTIONS"), *e2 = getenv("ALIEN_ML_SHM_DMA_FORCE");
-    const char *s0 = (!e0) ? "" : ((strlen(e0) <= 2u) ? e0 : "xx"), *s1 = e1 ? e1 : "", *s2 = (!e2) ? "" : ((strlen(e2) <= 2u) ? e2 : "xx");
+    const char *s0 = (!e0) ? "" : ((strnlen(e0, 3) <= 2u) ? e0 : "xx"), *s1 = e1 ? e1 : "", *s2 = (!e2) ? "" : ((strnlen(e2, 3) <= 2u) ? e2 : "xx");
     char *etoks[6] = { (char *)"", (char *)"", (char *)"", (char *)s0, (char *)s1, (char *)s2 };
     char ebuf[256], *epbuf = ebuf;
     size_t elen = 0;
@@ -2396,7 +2401,8 @@ static int rt_dma_cap_enter(RtState *st, RtDistGroup *pg, RtDmaCap **c_out,
 
 static bool rt_dma_cap_record_order(RtState *st, RtDistGroup *pg, RtDmaCap *c, CUstream stream,
                                     char *errcode, char *errbuf, size_t errsz) {
-    if (!st->cu.is_capturing) return rt_dma_done(st, c, stream, true, errcode, errbuf, errsz);
+    if (c9e_dma_order(st->cu.is_capturing, 1, c->cap_has_prev, c->has_ev_done) == 1)
+        return rt_dma_done(st, c, stream, true, errcode, errbuf, errsz);
     if (c->ev_cap_order) {
         if (st->cu.cuEventRecord(c->ev_cap_order, stream) != CUDA_SUCCESS)
             return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "SHM DMA cap ev_cap_order event record failed");
@@ -2416,11 +2422,10 @@ static bool rt_dma_cap_prep(RtState *st, RtDistGroup *pg, RtDmaCap *c, CUstream 
         return rt_dist_errf(ec, eb, es, "ERR_DIST_TIMEOUT", "SHM DMA cap channel faulted on prior collective");
     }
     /* Serializes concurrent eager streams / graph replays via ev_done, AND intra-capture branches via ev_cap_order. */
-    if (!st->cu.is_capturing) {
-        if (!rt_dma_done(st, c, stream, false, ec, eb, es)) return false;
-    } else if (c->cap_has_prev && c->ev_cap_order && st->cu.cuStreamWaitEvent(stream, c->ev_cap_order, 0u) != CUDA_SUCCESS) {
+    int64_t order = c9e_dma_order(st->cu.is_capturing, 0, c->cap_has_prev, c->has_ev_done);
+    if (order == 1 && !rt_dma_done(st, c, stream, false, ec, eb, es)) return false;
+    if (order == 2 && c->ev_cap_order && st->cu.cuStreamWaitEvent(stream, c->ev_cap_order, 0u) != CUDA_SUCCESS)
         return rt_dist_errf(ec, eb, es, "ERR_CUDA", "SHM DMA cap ev_cap_order stream wait failed");
-    }
     W8cDmaCapGridOut gp;
     (void)w8c_dma_cap_grid_plan((int64_t)pg->world_size << 8, 0, 0, pg->timeout_ms, (uint8_t *)&gp, (int64_t)sizeof(gp));
     *tmo_ns = (uint64_t)gp.tmo_ns;

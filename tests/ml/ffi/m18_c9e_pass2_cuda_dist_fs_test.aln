@@ -1,0 +1,1075 @@
+#!/usr/bin/env alien-run
+;;; Pass-2 CUDA, distributed and plan leaves. All compilation is in a private directory.
+(import elf :as elf)
+(import macho :as macho)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml.cabi_harness :as ch)
+(import ml_export_audit :as audit)
+(import ml_ffi_test_helpers :only (check!))
+
+;; Emit a little-endian halfword without relying on host endianness.
+(def- b16 ((x i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand x 255)) (bytes-byte (fxand (fxshr x 8) 255)))))
+
+;; Combine two halfwords for table offsets and command fields.
+(def- b32 ((x i64)) -> str
+  (bytes-concat (list (b16 x) (b16 (fxshr x 16)))))
+
+;; Encode full-width ELF sizes, including malformed high-word probes.
+(def- b64 ((x i64)) -> str
+  (bytes-concat (list (b32 x) (b32 (fxshr x 32)))))
+
+;; Pad unused binary fields without repeatedly copying the partial result.
+(def- zeros ((n i64)) -> str
+  (s/repeat (bytes-byte 0) n))
+
+;; Overwrite one field without moving the following fixture offsets.
+(def- patch ((b str) (p i64) (v str)) -> str
+  (bytes-concat (list (sub b 0 p) v (sub b (fx+ p (len v)) (len b)))))
+
+;; Check every public name, not just the first symbol or trie path.
+(def- leak? ((xs (list str))) -> bool
+  (and (not (null xs)) (or (s/starts-with (car xs) "c9e_") (leak? (cdr xs)))))
+
+;; Require a specific parser rejection, not just an empty or leak-free result.
+(def- malformed! ((b str) (why str)) -> bool (!io !try)
+  (let ((r (xa-try (lambda () (audit/exports b)))))
+    (check! (cat "expected " why ", got " (if (eq (at r 0) 'err) (at r 1) "success"))
+            (and (eq (at r 0) 'err) (s/contains (at r 1) why)))))
+
+;; Four section headers at 64; strings at 320, symbols at 328, virtual BSS beyond EOF.
+(def- elf-fixture () -> str
+  (bytes-concat
+    (list (b32 1179403647) (b16 258) (bytes-byte 1) (zeros 9) (b16 3) (b16 62) (b32 1) (zeros 16) (b64 64)
+          (b32 0) (b16 64) (zeros 4) (b16 64) (b16 4) (b16 0) (zeros 64)
+          (b32 0) (b32 11) (zeros 16) (b64 328) (b64 48) (b32 2) (b32 1) (b64 8) (b64 24)
+          (b32 0) (b32 3) (zeros 16) (b64 320) (b64 8) (zeros 24)
+          (b32 0) (b32 8) (zeros 16) (b64 4096) (b64 1048576) (zeros 24)
+          (bytes-byte 0) "c9e_xx" (bytes-byte 0) (zeros 24) (b32 1) (b16 17) (b16 3) (zeros 16) (zeros 48))))
+
+;; Distinguish hidden or undefined symbols from invalid linked-image section references.
+(def- elf-tests! () -> bool (!io !try)
+  (let ((b (elf-fixture)))
+    (check! "ELF visible and oversized NOBITS" (leak? (audit/exports b)))
+    (check! "ELF executable protected weak" (leak? (audit/exports (patch (patch b 16 (b16 2)) 356 (b16 802)))))
+    (check! "ELF literal underscore" (not (leak? (audit/exports (patch b 321 "_c9e_x")))))
+    (check! "ELF STV_HIDDEN" (not (leak? (audit/exports (patch b 357 (bytes-byte 2))))))
+    (check! "ELF STV_INTERNAL" (not (leak? (audit/exports (patch b 357 (bytes-byte 1))))))
+    (check! "ELF local" (not (leak? (audit/exports (patch b 356 (bytes-byte 2))))))
+    (check! "ELF undef" (not (leak? (audit/exports (patch b 358 (b16 0))))))
+    (check! "ELF ABS" (leak? (audit/exports (patch b 358 (b16 65521)))))
+    (malformed! (patch b 358 (b16 4)) "invalid st_shndx")
+    (malformed! (patch b 358 (b16 65279)) "invalid st_shndx")
+    (malformed! (patch b 358 (b16 65280)) "invalid st_shndx")
+    (malformed! (patch b 358 (b16 65522)) "invalid st_shndx")
+    (malformed! (patch b 358 (b16 65535)) "invalid st_shndx")
+    (malformed! (patch (patch b 357 (bytes-byte 2)) 358 (b16 4)) "invalid st_shndx")
+    (malformed! (patch (patch b 356 (b16 1)) 358 (b16 65535)) "invalid st_shndx")
+    (malformed! (patch (patch b 160 (b64 72)) 382 (b16 65522)) "invalid st_shndx")
+    (name-tests! nil)
+    (malformed! (patch b 58 (b16 48)) "header")
+    (malformed! (patch b 58 (b16 96)) "header")
+    (malformed! (patch b 184 (b64 48)) "symbol width")
+    (malformed! (patch b 184 (b64 0)) "symbol width")
+    (malformed! (patch b 160 (b64 47)) "symbol width")
+    (malformed! (patch b 256 (sub b 128 192)) "duplicate DYNSYM")
+    (malformed! (patch b 132 (b32 1)) "missing DYNSYM")
+    (malformed! (patch b 196 (b32 8)) "not STRTAB")
+    (malformed! (patch b 196 (b32 1)) "not STRTAB")
+    (malformed! (patch b 327 "z") "dynstr bounds")
+    (malformed! (patch b 152 (b64 400)) "section extent")
+    (malformed! (patch b 156 (b32 1)) "high file word")))
+
+;; Keep the command count independent of the payload for malformed command probes.
+(def- mach ((kind i64) (n i64) (cmds str) (payload str)) -> str
+  (bytes-concat (list (b32 4277009103) (b32 16777228) (b32 0) (b32 kind) (b32 n) (b32 (len cmds)) (zeros 8) cmds payload)))
+
+;; Point a dyld exports command at the supplied byte range.
+(def- trie-cmd ((p i64) (n i64)) -> str
+  (bytes-concat (list (b32 2147483699) (b32 16) (b32 p) (b32 n))))
+
+;; Wrap one trie immediately after its load command.
+(def- dylib ((tree str)) -> str
+  (mach 6 1 (trie-cmd 48 (len tree)) tree))
+
+;; Encode a one-edge trie with a one- or two-byte terminal size for the re-export probes.
+(def- tree ((term str)) -> str
+  (let* ((n (len term)) (width (if (fx< n 128) (bytes-byte n) (b16 (fx+ 128 (fx+ (fxand n 127) (fxshl (fxshr n 7) 8)))))))
+    (bytes-concat (list (b16 256) "_c9e_x" (bytes-byte 0) (bytes-byte 10) width term (bytes-byte 0)))))
+
+;; Append a new string table after the records, preserving ELF's required null symbol.
+(def- named-image ((is-mach bool) (rows str) (names str)) -> str
+  (if is-mach
+    (mach 2 1 (bytes-concat (list (b32 2) (b32 24) (b32 56) (b32 (fx/ (len rows) 16))
+                                  (b32 (fx+ 56 (len rows))) (b32 (len names)))) (bytes-concat (list rows names)))
+    (let* ((head (sub (elf-fixture) 0 352)) (sym (patch head 160 (b64 (fx+ 24 (len rows)))))
+           (st (patch (patch sym 216 (b64 (fx+ 352 (len rows)))) 224 (b64 (len names)))))
+      (bytes-concat (list st rows names)))))
+
+;; Exercise the same duplicate, suffix-sharing, length and aggregate bounds in both readers.
+(def- name-tests! ((is-mach bool)) -> bool (!io !try)
+  (let* ((row (if is-mach (bytes-concat (list (b32 1) (b16 271) (zeros 10))) (sub (elf-fixture) 352 376)))
+         (private (patch row 4 (bytes-byte (if is-mach 14 1))))
+         (suffix (if is-mach "_c9e_x" "c9e_xx")) (full (cat (s/repeat "a" 4090) suffix))
+         (names (bytes-concat (list (zeros 1) full (zeros 1)))) (long (cat (patch names 4097 "z") (zeros 1)))
+         (alias (patch row 0 (b32 4091))) (rows (bytes-concat (list row alias row)))
+         (xs (audit/exports (named-image is-mach rows names))))
+    (check! "complete names and suffix leak" (and (leak? xs) (equal xs (list full (if is-mach "c9e_x" suffix) full))))
+    (malformed! (named-image is-mach (s/repeat row 32) names) "symbol budget")
+    (malformed! (named-image is-mach (s/repeat private 32) names) "symbol budget")
+    (malformed! (named-image is-mach row long) "name length")
+    (malformed! (named-image is-mach private long) "name length")
+    (malformed! (named-image is-mach (cat alias (patch row 0 (b32 (len names)))) names) "string index")))
+
+;; Two edges to the same node. All offsets fit a single ULEB until level 15;
+;; one more level uses two bytes. The terminal is a local REGULAR definition.
+(def- diamond ((i i64) (levels i64)) -> str
+  (if (fx= i levels) (bytes-concat (list (bytes-byte 2) (b16 0) (bytes-byte 0)))
+    (let ((ref (if (fx< i 15) (bytes-byte (fx* 8 (fx+ i 1))) (b16 386))))
+      (bytes-concat (list (b16 512) "a" (bytes-byte 0) ref "b" (bytes-byte 0) ref (diamond (fx+ i 1) levels))))))
+
+;; Validate nlist and trie discovery, malformed metadata, and limits on expanded names.
+(def- mach-tests! () -> bool (!io !try)
+  (let* ((tr (tree (b16 0))) (b (dylib tr)) (cmd (trie-cmd 64 (len tr)))
+         (syms (bytes-concat (list (b32 2) (b32 24) (b32 56) (b32 1) (b32 72) (b32 8))))
+         (data (bytes-concat (list (b32 1) (b16 271) (zeros 10) (bytes-byte 0) "_c9e_x" (bytes-byte 0))))
+         (exe (mach 2 1 syms data)) (local (patch exe 60 (bytes-byte 14)))
+         (large (bytes-concat (list (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128))))
+         (overflow (bytes-concat (list large large (bytes-byte 16)))))
+    (name-tests! t)
+    (malformed! (dylib (cat (b16 256) (s/repeat "x" 4097))) "name length")
+    (malformed! (dylib (tree (bytes-concat (list (b16 264) (s/repeat "x" 4097) (zeros 1))))) "name length")
+    (check! "Mach local definition" (leak? (audit/exports b)))
+    (check! "Mach execute trie" (leak? (audit/exports (patch b 12 (b32 2)))))
+    (check! "Mach execute nlist" (leak? (audit/exports exe)))
+    (check! "Mach local nlist" (not (leak? (audit/exports local))))
+    (let* ((both (cat (patch (patch syms 8 (b32 72)) 16 (b32 88)) (trie-cmd 96 (len tr))))
+           (image (mach 6 2 both (cat data (patch tr 3 "safe_")))))
+      (check! "clean trie cannot mask nlist leak" (equal (audit/exports image) (list "safe_" "c9e_x")))
+      (malformed! (patch image 105 (bytes-byte 0)) "ancestor cycle"))
+    (check! "Mach weak, TLS, absolute" (and (leak? (audit/exports (dylib (tree (b16 4)))))
+                                          (leak? (audit/exports (dylib (tree (b16 1)))))
+                                          (leak? (audit/exports (dylib (tree (b16 2)))))))
+    (check! "weak re-export" (leak? (audit/exports (dylib (tree (bytes-concat (list (b16 268) (bytes-byte 0))))))))
+    (check! "weak resolver" (leak? (audit/exports (dylib (tree (bytes-concat (list (b16 20) (bytes-byte 1))))))))
+    (check! "dyld info" (leak? (audit/exports (mach 6 1 (bytes-concat (list (b32 2147483682) (b32 48) (zeros 32) (b32 80) (b32 (len tr)))) tr))))
+    (check! "DAG paths" (fx= (len (audit/exports (dylib (diamond 0 3)))) 8))
+    (malformed! (dylib (diamond 0 16)) "trie budget")
+    (malformed! (patch b 57 (bytes-byte 0)) "ancestor cycle")
+    (malformed! (patch b 57 (bytes-byte 66)) "edge")
+    (malformed! (dylib (tree (b16 3))) "export flags")
+    (malformed! (dylib (tree (b16 24))) "export flags")
+    (malformed! (dylib (tree (b16 64))) "export flags")
+    (malformed! (dylib (tree (b16 384))) "export flags")
+    (malformed! (dylib (tree (b16 8))) "missing NUL")
+    (malformed! (dylib (tree (b16 16))) "truncated ULEB")
+    (malformed! (dylib (tree (zeros 3))) "terminal size")
+    (malformed! (dylib (tree (zeros 1))) "truncated ULEB")
+    (malformed! (dylib (tree overflow)) "ULEB overflow")
+    (malformed! (dylib overflow) "ULEB overflow")
+    (malformed! (patch b 16 (b32 2)) "truncated command")
+    (malformed! (patch b 20 (b32 24)) "command span")
+    (malformed! (patch b 36 (b32 8)) "cmdsize")
+    (malformed! (patch b 32 (b32 34)) "cmdsize")
+    (malformed! (patch b 32 (b32 2)) "cmdsize")
+    (malformed! (patch b 40 (b32 33)) "trie extent")
+    (malformed! (mach 6 2 (bytes-concat (list cmd cmd)) tr) "duplicate trie")
+    (malformed! (mach 6 2 (bytes-concat (list cmd (zeros 16))) tr) "cmdsize")
+    (malformed! (mach 6 1 syms data) "missing trie")
+    (malformed! (mach 6 0 "" "") "missing trie")
+    (malformed! (patch local 79 "x") "missing NUL")
+    (malformed! (patch local 56 (b32 8)) "string index")
+    (malformed! (patch (patch exe 44 (b32 0)) 40 (b32 81)) "symtab bounds")
+    (malformed! (patch (patch exe 44 (b32 0)) 48 (b32 73)) "symtab bounds")))
+
+;; Inspect existing bytes only. Optional artifacts never establish source freshness.
+(def- audit-runtime! ((p str)) -> bool (!io !fs-ro)
+  (if (sh/file-p p)
+    (progn
+      (check! (cat p " exports c9e_*") (not (leak? (audit/exports (read-file p)))))
+      (print (cat "[PASS] optional existing artifact only: " p)))
+    (print (cat "[SKIP] absent optional artifact: " p)))
+  t)
+
+;; Never guess a cached daemon path or execute an existing runtime (M12).
+(def- optional-artifacts! () -> bool (!io !fs-ro !exec)
+  (let ((daemon (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (equal daemon "") (print "[SKIP] optional daemon: ALIEN_ML_RT_BIN unset")
+      (progn (check! (cat "missing ALIEN_ML_RT_BIN: " daemon) (sh/file-p daemon))
+             (audit-runtime! daemon)))
+    (audit-runtime! "ext/ml/build/libalien_ml_rt.so")
+    (audit-runtime! "ext/ml/build/libalien_ml_rt.dylib")))
+
+;; Resolve a required host tool once, never re-search PATH at execution time.
+(def- tool! ((name str)) -> str (!fs-ro !exec)
+  (or (sh/which name) (error (cat "missing tool: " name))))
+
+;; Keep repo-local toolchain binaries paired with the current workspace when available.
+(def- repo-tool! ((name str)) -> str (!fs-ro !exec)
+  (let ((local (sh/path-join "build" name)))
+    (if (sh/exec-p local) (or (sh/abs-path local) (error (cat "cannot resolve " local)))
+      (tool! name))))
+
+;; Keep the leaf runner paired with the repository toolchain when available.
+(def- runner! () -> str (!fs-ro !exec)
+  (repo-tool! "alien-run"))
+
+;; Only a successful command may supply output to the next gate.
+(def- run! ((args (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd args "")))
+    (check! (cat (car args) " failed: " (str r)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; A failed compile or an unrelated process failure is not a successful trap probe.
+(def- probe! ((dir str) (opts (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join dir "probe.c")) (exe (sh/path-join dir "probe"))
+         (_ (write-file src (cat "#include <limits.h>\n#include <sys/resource.h>\nint main(int n, char **args) {\n"
+                                 "  struct rlimit lim = {0, 0};\n  if (setrlimit(RLIMIT_CORE, &lim)) return 2;\n"
+                                 "  volatile int i = INT_MAX;\n  return n == 1 ? 0 : i + 1;\n}\n")))
+         (c (sh/exec-cmd (append opts (list "-O2" src "-o" exe)) "")))
+    (and (fx= (at c 0) 0) (fx= (at (sh/exec-cmd (list exe) "") 0) 0)
+         (let ((rc (at (sh/exec-cmd (list exe "overflow") "") 0))) (or (fx= rc 132) (fx= rc 133))))))
+
+;; Reuse the exact verified compiler and language-neutral trap flags for C and Objective-C.
+(def- sanitizer! ((dir str) (ccs (list str))) -> (list str) (!io !fs !fs-ro !exec)
+  (if (null ccs) (error "no verified runtime-free trapping UBSan compiler")
+    (let ((cc (sh/which (car ccs))))
+      (if (null cc) (sanitizer! dir (cdr ccs))
+        (let* ((base (list cc "-fsanitize=undefined" "-fno-sanitize-recover=all"))
+               (a (append base (list "-fsanitize-trap=undefined")))
+               (b (append base (list "-fsanitize-undefined-trap-on-error"))))
+          (cond ((probe! dir a) a) ((probe! dir b) b) (t (sanitizer! dir (cdr ccs)))))))))
+
+;; Require each missing-macro failure to identify the header under test.
+(def- guards! ((cc str) (headers (list str))) -> bool (!io !exec)
+  (if (null headers) t
+    (let* ((h (car headers)) (r (sh/exec-cmd (append (list cc "-std=c11" "-E" "-Iext/ml" "-DALIEN_ML_NO_GEN_MSL=1")
+                                                   (append (rb/cpu-leaf-defs) (list "-UALIEN_ML_HAVE_C9E_LEAVES" "-x" "c" "-" "-o" "/dev/null")))
+                                     (cat "#include \"" h "\"\n"))))
+      (check! (cat "missing guard: " h " " (at r 2)) (and (not (fx= (at r 0) 0)) (s/contains (at r 2) (cat h " requires ALIEN_ML_HAVE_C9E_LEAVES"))))
+      (guards! cc (cdr headers)))))
+
+;; Omit both guards and check that each header still reports its existing dependency first.
+(def- guard-order! ((cc str) (h str) (prior str)) -> bool (!io !exec)
+  (let* ((macro (cat "ALIEN_ML_HAVE_" prior "_LEAVES"))
+         (argv (append (list cc "-std=c11" "-E" "-Iext/ml" "-DALIEN_ML_NO_GEN_MSL=1") (rb/cpu-leaf-defs)
+                       (list (cat "-U" macro) "-UALIEN_ML_HAVE_C9E_LEAVES" "-x" "c" "-" "-o" "/dev/null")))
+         (r (sh/exec-cmd argv (cat "#include \"" h "\"\n")))
+         (err (at r 2)) (a (s/index-of err macro)) (b (s/index-of err "ALIEN_ML_HAVE_C9E_LEAVES")))
+    (check! (cat h " must report " macro " before C9E: " err)
+            (and (not (fx= (at r 0) 0)) (fx>= a 0) (or (fx< b 0) (fx< a b))))))
+
+;; Include the real production C runtime headers under library mode for the wrapper UBSan driver.
+(def- wrapper-preamble () -> str
+  (string-join (list "#define ALIEN_ML_RT_LIBRARY 1" "#include \"alien_ml_rt.c\"" "#include <assert.h>" "") "\n"))
+
+;; Build named parameter pairs (a0 ty0) (a1 ty1) ... for Pure-Alien (extern-c ...) bindings.
+(def- ext-c-params ((tys (list str)) (i i64) (acc (list str))) -> (list str)
+  (if (null tys) (reverse acc)
+    (let ((ty (if (equal (car tys) "ptr") "c-ptr" (car tys))))
+      (ext-c-params (cdr tys) (fx+ i 1) (cons (cat "(a" (str i) " " ty ")") acc)))))
+
+;; Format one direct C-ABI (extern-c ...) declaration matching a C9E leaf symbol.
+(def- ext-c ((nm str) (sym str) (tys (list str))) -> str
+  (cat "(extern-c " nm " \"" sym "\" (" (string-join (ext-c-params tys 0 nil) " ") ") -> i64)"))
+
+;; Pure-Alien direct extern-c driver part 1: exact nine ABI leaf bindings and full-width helpers.
+(def- drv-hdr-src () -> str
+  (string-join (list
+    (ext-c "c9e-topk-scratch" "c9e_topk_scratch" (list "i64" "i64" "i64" "ptr" "i64"))
+    (ext-c "c9e-hstu-smem" "c9e_hstu_smem" (list "i64" "i64" "i64" "i64" "i64"))
+    (ext-c "c9e-lt-tag" "c9e_lt_tag" (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64"))
+    (ext-c "c9e-lt-eligible" "c9e_lt_eligible" (list "i64" "i64" "i64" "i64"))
+    (ext-c "c9e-lt-token" "c9e_lt_token" (list "ptr" "i64" "i64" "ptr" "i64" "i64"))
+    (ext-c "c9e-reclaim" "c9e_reclaim" (list "i64" "i64" "i64" "i64" "i64" "i64"))
+    (ext-c "c9e-stride-route" "c9e_stride_route" (list "i64" "i64" "i64"))
+    (ext-c "c9e-dma-order" "c9e_dma_order" (list "i64" "i64" "i64" "i64"))
+    (ext-c "c9e-wire-offsets" "c9e_wire_offsets" (list "ptr" "i64" "i64" "i64" "i64" "i64"))
+    "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+    "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+    "(def chk! ((lbl str) (ok bool)) -> bool (if ok t (error (cat \"C9E DIRECT C-ABI FAIL: \" lbl))))"
+    "(def ffi-alloc ((n i64)) -> i64 !ffi (let ((p (c-calloc n 1))) (chk! \"calloc\" (not (= p 0))) p))"
+    "(def ffi-free ((p i64)) -> nil !ffi (c-free p) nil)"
+    "(def zero-bytes! ((p i64) (i i64) (n i64)) -> nil !ffi"
+    "  (if (fx< i n) (progn (ffi-write-u8 p i 0) (zero-bytes! p (fx+ i 1) n)) nil))"
+    "(def bytes-zero? ((p i64) (i i64) (n i64)) -> bool !ffi"
+    "  (if (fx>= i n) t (and (fx= (ffi-read-u8 p i) 0) (bytes-zero? p (fx+ i 1) n))))"
+    "(def bytes-eq? ((a i64) (ao i64) (b i64) (bo i64) (i i64) (n i64)) -> bool !ffi"
+    "  (if (fx>= i n) t (and (fx= (ffi-read-u8 a (fx+ ao i)) (ffi-read-u8 b (fx+ bo i)))"
+    "                        (bytes-eq? a ao b bo (fx+ i 1) n))))"
+    "(def words-eq? ((a i64) (b i64) (i i64) (w i64)) -> bool !ffi"
+    "  (if (fx>= i w) t (and (= (ffi-read-i64 a (fx* i 8)) (ffi-read-i64 b (fx* i 8)))"
+    "                        (words-eq? a b (fx+ i 1) w))))"
+    "(def addr-at ((idx i64)) -> int"
+    "  (let ((imin -9223372036854775808))"
+    "    (cond ((fx= idx 0) 0) ((fx= idx 1) 1) ((fx= idx 2) 16) ((fx= idx 3) 128)"
+    "          ((fx= idx 4) 256) ((fx= idx 5) imin) ((fx= idx 6) (+ imin 16)) (t (+ imin 1)))))") "\n"))
+
+;; Pure-Alien direct extern-c driver part 2: top-k scratch and HSTU shared memory differential.
+(def- drv-topk-hstu-src () -> str
+  (string-join (list
+    "(def ref-topk-nt ((b int) (n int)) -> int"
+    "  (if (and (>= b 2) (>= (* b n) 65536)) (if (< b 16) b 16) 1))"
+    "(def ref-hstu-smem ((b int) (n int) (tiles int) (red int) (bw int)) -> int"
+    "  (if (or (= b 0) (= n 0)) -2 (+ tiles (* (+ bw 1) red))))"
+    "(def topk-hstu-n! ((b i64) (n i64) (out i64)) -> bool !ffi"
+    "  (if (fx> n 65536) t"
+    "    (let* ((k (fx/ n 4)) (nt (ref-topk-nt b n)) (want-bytes (* (* nt (if (fx= k 0) 1 k)) 8)))"
+    "      (ffi-write-i64 out 0 -1)"
+    "      (chk! \"topk grid nt\" (= (c9e-topk-scratch b n k out 8) nt))"
+    "      (chk! \"topk grid bytes\" (= (ffi-read-i64 out 0) want-bytes))"
+    "      (chk! \"hstu grid fwd\" (= (c9e-hstu-smem b n 4096 512 0) (ref-hstu-smem b n 4096 512 0)))"
+    "      (chk! \"hstu grid bwd\" (= (c9e-hstu-smem b n 4096 512 1) (ref-hstu-smem b n 4096 512 1)))"
+    "      (topk-hstu-n! b (fx+ n 1024) out))))"
+    "(def topk-hstu-b! ((b i64) (out i64)) -> bool !ffi"
+    "  (if (fx> b 32) t (progn (topk-hstu-n! b 0 out) (topk-hstu-b! (fx+ b 1) out))))"
+    "(def test-topk-hstu! () -> bool (!io !ffi)"
+    "  (let ((out (ffi-alloc 8)) (imax 9223372036854775807) (imin -9223372036854775808)"
+    "        (i32max 2147483647) (u32max 4294967295))"
+    "    (topk-hstu-b! 0 out)"
+    "    (ffi-write-i64 out 0 777)"
+    "    (chk! \"topk imax b\" (< (c9e-topk-scratch imax 2 1 out 8) 0))"
+    "    (chk! \"topk neg n\" (< (c9e-topk-scratch 1 -1 0 out 8) 0))"
+    "    (chk! \"topk k>n\" (< (c9e-topk-scratch 1 1 2 out 8) 0))"
+    "    (chk! \"topk null out\" (< (c9e-topk-scratch 1 1 1 0 8) 0))"
+    "    (chk! \"topk short out\" (< (c9e-topk-scratch 1 1 1 out 7) 0))"
+    "    (chk! \"topk width/neg\" (and (< (c9e-topk-scratch -1 1 0 out 8) 0) (< (c9e-topk-scratch 2147483648 1 0 out 8) 0)"
+    "                                (< (c9e-topk-scratch 1 2147483648 0 out 8) 0) (< (c9e-topk-scratch 1 1 -1 out 8) 0)"
+    "                                (< (c9e-topk-scratch 1 1 1 out -1) 0) (< (c9e-topk-scratch 1 1 1 out imin) 0)))"
+    "    (chk! \"topk reject untouched\" (= (ffi-read-i64 out 0) 777))"
+    "    (chk! \"topk full 64b bytes\" (and (= (c9e-topk-scratch 16 i32max i32max out 8) 16)"
+    "                                     (= (ffi-read-i64 out 0) (* 128 i32max))))"
+    "    (chk! \"topk i32max b k=0\" (and (= (c9e-topk-scratch i32max 0 0 out 8) 1) (= (ffi-read-i64 out 0) 8)))"
+    "    (chk! \"topk 65535 vs 65536\" (and (= (c9e-topk-scratch 3 21845 1 out 8) 1) (= (ffi-read-i64 out 0) 8)"
+    "                                     (= (c9e-topk-scratch 3 21846 1 out 8) 3) (= (ffi-read-i64 out 0) 24)))"
+    "    (chk! \"hstu u32max ovf\" (= (c9e-hstu-smem 1 1 u32max 1 1) -1))"
+    "    (chk! \"hstu neg qkv\" (= (c9e-hstu-smem 1 -1 1 1 0) -1))"
+    "    (chk! \"hstu bounds\" (and (= (c9e-hstu-smem -1 1 1 1 0) -1) (= (c9e-hstu-smem 65536 1 1 1 0) -1)"
+    "                             (= (c9e-hstu-smem 1 1 -1 1 0) -1) (= (c9e-hstu-smem 1 1 4294967296 1 0) -1)"
+    "                             (= (c9e-hstu-smem 1 1 1 -1 0) -1) (= (c9e-hstu-smem 1 1 1 4294967296 0) -1)"
+    "                             (= (c9e-hstu-smem 1 1 1 1 -1) -1) (= (c9e-hstu-smem 1 1 1 1 2) -1)))"
+    "    (chk! \"hstu exact u32max\" (and (= (c9e-hstu-smem 65535 imax (- u32max 1) 1 0) u32max)"
+    "                                   (= (c9e-hstu-smem 65535 imax (- u32max 1) 1 1) -1)"
+    "                                   (= (c9e-hstu-smem 1 1 1 i32max 1) u32max)"
+    "                                   (= (c9e-hstu-smem 1 1 0 2147483648 1) -1)))"
+    "    (ffi-free out) t))") "\n"))
+
+;; Pure-Alien direct extern-c driver part 3: flags, routing, and LT tag (absent and accumulator-present).
+(def- drv-flags-lt-src () -> str
+  (string-join (list
+    "(def ref-lt-tag ((dt int) (odt int) (bias int) (acc int) (bp int) (op int) (abc int) (cast int) (half int)) -> int"
+    "  (let* ((k0 (+ (mod dt 16) (* (mod odt 16) 16)))"
+    "         (k1 (+ k0 (+ (* (mod bias 16) 256) (* (mod acc 16) 4096))))"
+    "         (k2 (+ k1 (if (and (not (= bias -1)) (= (mod bp 256) 0)) 65536 0)))"
+    "         (k3 (+ k2 (if (and (not (= bias -1)) (= (mod bp 16) 0)) 131072 0)))"
+    "         (k4 (+ k3 (if (= (mod op 16) 0) 262144 0)))"
+    "         (k5 (+ k4 (if (not (= cast 0)) 524288 0)))"
+    "         (k6 (+ k5 (if (not (= half 0)) 1048576 0))))"
+    "    (+ k6 (if (= (mod abc 256) 0) 2097152 0))))"
+    "(def stride-loop! ((i i64) (a i64) (f i64)) -> bool !ffi"
+    "  (if (fx> f 2) t"
+    "    (let ((want (if (fx= i 0) 0 (if (and (fx= f 1) (fx= a 1)) 1 (if (fx= f 2) 2 3)))))"
+    "      (chk! \"stride route grid\" (= (c9e-stride-route i f a) want))"
+    "      (stride-loop! i a (fx+ f 1)))))"
+    "(def lt-acc-loop! ((accs (list i64)) (dt i64) (odt i64) (bias i64) (bp int) (op int) (abc int) (d i64) (e i64)) -> bool !ffi"
+    "  (if (null accs) t"
+    "    (let* ((acc (car accs)) (got (c9e-lt-tag dt odt bias acc bp op abc d e))"
+    "           (want (ref-lt-tag dt odt bias acc bp op abc d e))"
+    "           (absent (c9e-lt-tag dt odt bias -1 bp op abc d e)))"
+    "      (chk! \"lt tag acc-present\" (= got want))"
+    "      (chk! \"lt tag acc distinct from absent\" (not (= got absent)))"
+    "      (lt-acc-loop! (cdr accs) dt odt bias bp op abc d e))))"
+    "(def flags-loop! ((i i64)) -> bool !ffi"
+    "  (if (fx>= i 256) t"
+    "    (let* ((a (fxand i 1)) (b (fxand (fxshr i 1) 1)) (c (fxand (fxshr i 2) 1))"
+    "           (d (fxand (fxshr i 3) 1)) (e (fxand (fxshr i 4) 1)) (lim (fxshr i 5))"
+    "           (bp (addr-at (fxand (fxshr i 1) 7))) (op (addr-at (fxand (fxshr i 4) 7))) (abc (addr-at (fxshr i 5)))"
+    "           (bias (if (fx= a 1) 8 -1))"
+    "           (recl (if (and (fx= a 1) (fx= b 1) (fx= c 1) (fx= d 0) (fx= e 0) (fx< i 32)) 1 0))"
+    "           (dord (if (fx= a 1) (if (or (fx= b 1) (fx= c 1)) 2 0) (if (or (fx= b 1) (fx= d 1)) 1 0)))"
+    "           (elig (if (and (fx= a 0) (fx= b 0) (fx<= i 64)) 1 0)))"
+    "      (chk! \"reclaim\" (= (c9e-reclaim a b c d e lim) recl))"
+    "      (chk! \"dma order\" (= (c9e-dma-order a b c d) dord))"
+    "      (chk! \"lt eligible\" (= (c9e-lt-eligible a b i 64) elig))"
+    "      (stride-loop! i a 0)"
+    "      (chk! \"lt tag acc-absent\" (= (c9e-lt-tag 8 7 bias -1 bp op abc d e) (ref-lt-tag 8 7 bias -1 bp op abc d e)))"
+    "      (lt-acc-loop! (list 0 1 2 7 8 9) (if (fx= b 1) 2 8) (if (fx= c 1) 0 7) bias bp op abc d e)"
+    "      (flags-loop! (fx+ i 1)))))"
+    "(def test-flags-lt! () -> bool (!io !ffi)"
+    "  (let ((imax 9223372036854775807) (imin -9223372036854775808)"
+    "        (qmax 2305843009213693951) (b61 2305843009213693952))"
+    "    (flags-loop! 0)"
+    "    (chk! \"lt tag acc ptr alignment\" (and (= (c9e-lt-tag 2 0 8 0 256 16 256 1 1) (ref-lt-tag 2 0 8 0 256 16 256 1 1))"
+    "                                          (= (c9e-lt-tag 2 0 8 0 256 16 (+ 256 16) 1 1) (ref-lt-tag 2 0 8 0 256 16 (+ 256 16) 1 1))"
+    "                                          (= (- (c9e-lt-tag 2 0 8 0 256 16 256 1 1) (c9e-lt-tag 2 0 8 0 256 16 (+ 256 16) 1 1)) 2097152)"
+    "                                          (= (- (c9e-lt-tag 8 7 -1 7 0 16 imin 0 0) (c9e-lt-tag 8 7 -1 7 0 16 (+ imin 1) 0 0)) 2097152)))"
+    "    (chk! \"lt tag bias=0 vs -1\" (and (= (c9e-lt-tag 8 7 0 0 0 16 256 0 0) (ref-lt-tag 8 7 0 0 0 16 256 0 0))"
+    "                                     (= (c9e-lt-tag 8 7 -1 0 0 16 256 0 0) (ref-lt-tag 8 7 -1 0 0 16 256 0 0))"
+    "                                     (= (- (c9e-lt-tag 8 7 0 0 0 16 256 0 0) (c9e-lt-tag 8 7 0 0 1 16 256 0 0)) 196608)"
+    "                                     (= (- (c9e-lt-tag 8 7 -1 0 0 16 256 0 0) (c9e-lt-tag 8 7 -1 0 1 16 256 0 0)) 0)))"
+    "    (chk! \"lt tag bias=15 distinct from -1\" (and (= (c9e-lt-tag 8 7 15 2 256 16 256 2 imin)"
+    "                                                    (ref-lt-tag 8 7 15 2 256 16 256 2 imin))"
+    "                                                 (= (- (c9e-lt-tag 8 7 15 2 256 16 256 0 0)"
+    "                                                       (c9e-lt-tag 8 7 -1 2 256 16 256 0 0)) 196608)))"
+    "    (chk! \"lt eligible neg/64b\" (and (= (c9e-lt-eligible 0 0 -1 0) 0) (= (c9e-lt-eligible 0 0 1 -1) 0)"
+    "                                     (= (c9e-lt-eligible 0 0 imax imax) 1) (= (c9e-lt-eligible 0 0 imax (- imax 1)) 0)"
+    "                                     (= (c9e-lt-eligible 0 0 imin imax) 0) (= (c9e-lt-eligible 0 0 0 imin) 0)))"
+    "    (chk! \"stride route bounds\" (and (< (c9e-stride-route -1 0 0) 0) (< (c9e-stride-route 1 3 1) 0)"
+    "                                     (< (c9e-stride-route imin 0 0) 0) (< (c9e-stride-route 1 -1 0) 0)"
+    "                                     (= (c9e-stride-route qmax 1 1) 1) (< (c9e-stride-route b61 1 1) 0)"
+    "                                     (= (c9e-stride-route b61 0 1) 3) (= (c9e-stride-route imax 1 0) 3)"
+    "                                     (= (c9e-stride-route imax 0 0) 3) (= (c9e-stride-route imax 0 1) 3)"
+    "                                     (= (c9e-stride-route imax 2 0) 2) (= (c9e-stride-route imax 2 1) 2)))"
+    "    (chk! \"reclaim edges\" (and (= (c9e-reclaim 1 1 1 0 0 -1) 0) (= (c9e-reclaim 1 1 1 0 0 imin) 0)"
+    "                               (= (c9e-reclaim 2 1 1 0 0 0) 0))) t))") "\n"))
+
+;; Pure-Alien direct extern-c driver part 4: LT token packing and QComms wire offsets differential.
+(def- drv-token-wire-src () -> str
+  (string-join (list
+    "(def tok-loop! ((src i64) (dst i64) (i i64)) -> bool !ffi"
+    "  (if (fx> i 25) t"
+    "    (progn"
+    "      (zero-bytes! dst 0 32)"
+    "      (let ((rc (c9e-lt-token src i 1 dst 32 8)))"
+    "        (chk! \"lt token minus=1\" (= rc (if (fx<= i 23) (fx+ i 9) -1)))"
+    "        (if (fx<= i 23)"
+    "          (chk! \"lt token bytes minus=1\" (and (bytes-zero? dst 0 8) (fx= (ffi-read-u8 dst 8) 45)"
+    "                                              (bytes-eq? src 0 dst 9 0 i) (bytes-zero? dst (fx+ 9 i) 32)))"
+    "          (chk! \"lt token untouched minus=1\" (bytes-zero? dst 0 32))))"
+    "      (zero-bytes! dst 0 32)"
+    "      (let ((rc0 (c9e-lt-token src i 0 dst 32 8)))"
+    "        (chk! \"lt token minus=0\" (= rc0 (if (fx<= i 24) (fx+ i 8) -1)))"
+    "        (if (fx<= i 24)"
+    "          (chk! \"lt token bytes minus=0\" (and (bytes-zero? dst 0 8) (bytes-eq? src 0 dst 8 0 i)"
+    "                                              (bytes-zero? dst (fx+ 8 i) 32)))"
+    "          (chk! \"lt token untouched minus=0\" (bytes-zero? dst 0 32))))"
+    "      (tok-loop! src dst (fx+ i 1)))))"
+    "(def fill-wire! ((x i64) (ex i64) (mode i64) (i i64) (w i64) (off int)) -> int !ffi"
+    "  (if (fx>= i w) off"
+    "    (let* ((xi (fx* 3 (fxmod i 7))) (step (if (fx= mode 3) (fx* (fx/ xi 3) 11) (fx* xi 2))))"
+    "      (ffi-write-i64 x (fx* i 8) xi)"
+    "      (ffi-write-i64 ex (fx* i 8) (if (fx= xi 0) 0 off))"
+    "      (fill-wire! x ex mode (fx+ i 1) w (+ off step)))))"
+    "(def wire-w! ((x i64) (ex i64) (mode i64) (w i64)) -> bool !ffi"
+    "  (if (fx> w 256) t"
+    "    (let ((off (fill-wire! x ex mode 0 w (* 8 w))))"
+    "      (chk! \"wire offsets rc\" (= (c9e-wire-offsets x (fx* 8 w) w mode 3 off) 0))"
+    "      (chk! \"wire offsets words\" (words-eq? x ex 0 w))"
+    "      (wire-w! x ex mode (fx+ w 1)))))"
+    "(def wire-modes! ((x i64) (ex i64) (mode i64)) -> bool !ffi"
+    "  (if (fx> mode 3) t (progn (wire-w! x ex mode 1) (wire-modes! x ex (fx+ mode 1)))))"
+    "(def wire-bad! ((x i64) (vals (list int)) (imax int)) -> bool !ffi"
+    "  (if (null vals) t"
+    "    (progn (ffi-write-i64 x 0 (car vals))"
+    "           (chk! \"wire bad split\" (< (c9e-wire-offsets x 8 1 1 0 imax) 0))"
+    "           (wire-bad! x (cdr vals) imax))))"
+    "(def test-token-wire! () -> bool (!io !ffi)"
+    "  (let ((dst (ffi-alloc 32)) (src (ffi-alloc 25)) (x (ffi-alloc 2048)) (ex (ffi-alloc 2048))"
+    "        (imax 9223372036854775807) (imin -9223372036854775808)"
+    "        (b62 4611686018427387904) (b3x61 6917529027641081856))"
+    "    (zero-bytes! src 0 25) (ffi-write-u8 src 0 1) (ffi-write-u8 src 1 2) (ffi-write-u8 src 2 3)"
+    "    (tok-loop! src dst 0)"
+    "    (chk! \"lt token 24B limit decoupled\" (and (= (c9e-lt-token src 23 1 dst 32 0) 24)"
+    "                                              (= (c9e-lt-token src 24 1 dst 32 0) -1)"
+    "                                              (= (c9e-lt-token src 24 0 dst 32 0) 24)"
+    "                                              (= (c9e-lt-token src 25 0 dst 32 0) -1)))"
+    "    (chk! \"lt token edges\" (and (< (c9e-lt-token src -1 0 dst 32 0) 0) (< (c9e-lt-token src 2 1 dst 32 imax) 0)"
+    "                                (< (c9e-lt-token src 2 0 dst -1 0) 0) (< (c9e-lt-token src 2 0 0 2 0) 0)"
+    "                                (< (c9e-lt-token 0 2 0 dst 32 0) 0) (< (c9e-lt-token src 2 -1 dst 32 0) 0)"
+    "                                (< (c9e-lt-token src 2 2 dst 32 0) 0) (< (c9e-lt-token src 2 0 dst 32 -1) 0)"
+    "                                (< (c9e-lt-token src 2 0 dst 32 33) 0) (< (c9e-lt-token src imin 0 dst 32 0) 0)"
+    "                                (< (c9e-lt-token src 2 0 dst imin 0) 0)))"
+    "    (wire-modes! x ex 1)"
+    "    (wire-bad! x (list -1 imax b62 b3x61 imin) imax)"
+    "    (ffi-write-i64 x 0 3)"
+    "    (chk! \"wire edges\" (and (< (c9e-wire-offsets x 8 1 3 0 19) 0) (< (c9e-wire-offsets x 8 1 3 -1 19) 0)"
+    "                            (< (c9e-wire-offsets x 8 1 3 3 18) 0) (< (c9e-wire-offsets x 7 1 3 3 19) 0)"
+    "                            (< (c9e-wire-offsets x 8 -1 1 0 19) 0) (< (c9e-wire-offsets x 8 257 3 3 19) 0)"
+    "                            (< (c9e-wire-offsets 0 8 1 1 0 14) 0) (< (c9e-wire-offsets x -1 1 3 3 19) 0)"
+    "                            (< (c9e-wire-offsets x 8 1 3 3 20) 0) (< (c9e-wire-offsets x 8 1 0 3 19) 0)"
+    "                            (< (c9e-wire-offsets x 8 1 4 3 19) 0) (< (c9e-wire-offsets x 8 0 3 3 19) 0)"
+    "                            (< (c9e-wire-offsets x imin 1 3 3 19) 0)))"
+    "    (ffi-write-i64 x 0 4)"
+    "    (chk! \"wire non-multiple row\" (< (c9e-wire-offsets x 8 1 3 3 19) 0))"
+    "    (ffi-write-i64 x 0 imax)"
+    "    (chk! \"wire imax row ovf\" (< (c9e-wire-offsets x 8 1 3 imax 8) 0))"
+    "    (ffi-write-i64 x 0 9223372036854775800)"
+    "    (chk! \"wire stride ovf\" (< (c9e-wire-offsets x 8 1 3 9223372036854775800 8) 0))"
+    "    (ffi-write-i64 x 0 5030930201920786806)"
+    "    (chk! \"wire umulh wrap ovf\" (< (c9e-wire-offsets x 8 1 3 3 14) 0))"
+    "    (ffi-write-i64 x 0 0)"
+    "    (chk! \"wire empty split imax row\" (and (= (c9e-wire-offsets x 8 1 3 imax 8) 0) (= (ffi-read-i64 x 0) 0)))"
+    "    (ffi-free dst) (ffi-free src) (ffi-free x) (ffi-free ex) t))"
+    "(def main () -> i64 (!io !ffi)"
+    "  (test-topk-hstu!) (test-flags-lt!) (test-token-wire!)"
+    "  (print \"C9E_DIRECT_CABI_OK\") 0)") "\n"))
+
+;; Archive the certified leaf object privately and run the Pure-Alien direct extern-c differential oracle.
+(def- direct-differential! ((dir str) (obj str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((ar (tool! "ar")) (alien (repo-tool! "alien"))
+         (lib-a (sh/path-join dir "libc9e_drv.a"))
+         (drv-aln (sh/path-join dir "c9e_drv.aln"))
+         (drv-exe (sh/path-join dir "c9e_drv")))
+    (run! (list ar "rcs" lib-a obj))
+    (write-file drv-aln (string-join (list (drv-hdr-src) (drv-topk-hstu-src) (drv-flags-lt-src) (drv-token-wire-src) "") "\n"))
+    (run! (list alien "-O2" "--target" (ch/host-target) "--lib-dir" "lib" "--file" drv-aln
+                "--link-exe" drv-exe "--link-lib" "c9e_drv" "--link-dir" dir))
+    (check! "Pure-Alien direct C-ABI differential oracle" (s/contains (run! (list drv-exe)) "C9E_DIRECT_CABI_OK"))
+    t))
+
+;; Mock driver entry points inspect launch arguments synchronously, without executing GPU work.
+(def- driver-mocks () -> str
+  (string-join (list
+    "static char ec[128], msg[512];"
+    "#define ERR ec, msg, sizeof(msg)"
+    "static int calls, fault, zcalls, hstu_seen, lt_sgemm, lt_epi, lt_ws;"
+    "static CUresult launch(CUfunction fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by,"
+    "                       unsigned bz, unsigned smem, CUstream stream, void **p, void **extra) {"
+    "    if (fn == (CUfunction)3 || fn == (CUfunction)4 || fn == (CUfunction)5) {"
+    "        int bwd = fn != (CUfunction)3;"
+    "        unsigned want = fn == (CUfunction)3 ? 4608u : fn == (CUfunction)4 ? 768u : 5120u;"
+    "        assert(gx == 3 && gy == 4 && gz == 2 && bx == 64 && by == 1 && bz == 1 && smem == want && !stream && !extra);"
+    "        assert(*(CUdeviceptr *)p[0] == 128 && *(CUdeviceptr *)p[1] == 256 && *(CUdeviceptr *)p[2] == 384);"
+    "        assert(*(CUdeviceptr *)p[3] == 512 && *(CUdeviceptr *)p[4] == 640 && *(CUdeviceptr *)p[5] == 1024);"
+    "        assert(*(CUdeviceptr *)p[6] == 768 && *(CUdeviceptr *)p[7] == (CUdeviceptr)(bwd ? 1072 : 0));"
+    "        assert(*(int64_t *)p[8] == 5 && *(int32_t *)p[9] == 4 && *(int32_t *)p[10] == 16 && *(int32_t *)p[11] == 3);"
+    "        assert(*(int32_t *)p[12] == 2 && *(int32_t *)p[13] == 1 && *(int32_t *)p[14] == 2 && *(int32_t *)p[15] == 4);"
+    "        assert(*(int32_t *)p[16] == 1 && *(int32_t *)p[17] == 1 && *(int32_t *)p[18] == 1 && *(int32_t *)p[19] == 1);"
+    "        assert(*(int32_t *)p[20] == 1 && *(int32_t *)p[21] == (bwd ? 9 : 0) && *(float *)p[22] == 0.5f);"
+    "        hstu_seen |= 1 << ((int)(uintptr_t)fn - 3);"
+    "        return CUDA_SUCCESS;"
+    "    }"
+    "    if (fn == (CUfunction)6) {"
+    "        assert(gx == 1 && gy == 1 && gz == 1 && bx == 256 && by == 1 && bz == 1 && !smem && !stream && !extra);"
+    "        assert(*(CUdeviceptr *)p[0] == 768 && !*(CUdeviceptr *)p[1] && *(CUdeviceptr *)p[2] == 1024);"
+    "        assert(*(int64_t *)p[3] == 2 && *(int64_t *)p[4] == 2 && !*(int32_t *)p[5]);"
+    "        ++lt_epi;"
+    "        return CUDA_SUCCESS;"
+    "    }"
+    "    static int step;"
+    "    assert(gy == 1 && gz == 1 && bx == 32 && by == 8 && bz == 1 && !smem && !stream && !extra);"
+    "    assert(*(CUdeviceptr *)p[0] == 256 && *(CUdeviceptr *)p[1] == 512);"
+    "    if (++step == 1) {"
+    "        assert(fn == (CUfunction)1 && gx == 1);"
+    "        assert(*(uint32_t *)p[2] == 2 && *(int64_t *)p[3] == 2 && *(uint32_t *)p[6] == 1);"
+    "        assert(*(uint32_t *)p[7] == 2 && *(int64_t *)p[10] == 3 && *(int64_t *)p[11] == 2);"
+    "    } else {"
+    "        assert(fn == (CUfunction)2 && gx == 131072 && step <= 3);"
+    "        int64_t *dims = p[7], *ist = p[8], *ost = p[9];"
+    "        if (step == 2) {"
+    "            assert(*(int64_t *)p[2] == (INT64_C(1) << 61) && *(int64_t *)p[3] == 1);"
+    "            assert(!*(int64_t *)p[4] && !*(int64_t *)p[5] && *(uint32_t *)p[6] == 1);"
+    "            assert(dims[0] == (INT64_C(1) << 61) && !ist[0] && !ost[0]);"
+    "        } else {"
+    "            assert(*(int64_t *)p[2] == INT64_C(8589934594) && *(int64_t *)p[3] == 3);"
+    "            assert(*(int64_t *)p[4] == 1 && *(int64_t *)p[5] == 2 && *(uint32_t *)p[6] == 2);"
+    "            assert(dims[0] == INT64_C(4294967297) && dims[1] == 2);"
+    "            assert(!ist[0] && !ost[0] && ist[1] == 5 && ost[1] == 4);"
+    "        }"
+    "    }"
+    "    return CUDA_SUCCESS;"
+    "}"
+    "static CUresult record(CUevent e, CUstream s) {"
+    "    assert(e && !s);"
+    "    ++calls;"
+    "    return fault;"
+    "}"
+    "static CUresult wait_event(CUstream s, CUevent e, unsigned f) {"
+    "    assert(!f);"
+    "    return record(e,s);"
+    "}"
+    "static CUresult free_dev(CUdeviceptr p) {"
+    "    assert(p == 256);"
+    "    ++calls;"
+    "    return CUDA_SUCCESS;"
+    "}"
+    "static CUresult copy(CUdeviceptr dst, CUdeviceptr src, size_t n, CUstream s) {"
+    "    assert(dst == 512 && src == 256 && n == 16 && !s);"
+    "    ++calls;"
+    "    return CUDA_SUCCESS;"
+    "}"
+    "static cublasStatus_t check_algo(RtLtHandle h, RtLtOp op, RtLtLayout a, RtLtLayout b, RtLtLayout c, RtLtLayout d,"
+    "                                const RtLtAlgo *algo, RtLtHeuristic *out) {"
+    "    assert(!h && !op && !a && !b && !c && !d && algo);"
+    "    out->workspace_size = RT_LT_WORKSPACE_BYTES + fault;"
+    "    return CUBLAS_STATUS_SUCCESS;"
+    "}"
+    "static void wide_rows(RtState *st, RtSlot a, RtSlot dst) {"
+    "    int64_t huge[] = {INT64_C(1) << 61,1}, repeated[] = {0,1};"
+    "    a.numel = dst.numel = 1;"
+    "    a.nbytes = dst.nbytes = 4;"
+    "    st->cu.fn_vec_copy_row_strided_f32 = (CUfunction)2;"
+    "    assert(rt_cuda_vec_copy_row_strided_into(st,&a,&dst,2,0,huge,repeated,0,repeated,ERR));"
+    "    int64_t dims[] = {INT64_C(4294967297),2,3}, ist[] = {0,5,1}, ost[] = {0,4,1};"
+    "    a.numel = dst.numel = 9;"
+    "    a.nbytes = dst.nbytes = 36;"
+    "    assert(rt_cuda_vec_copy_row_strided_into(st,&a,&dst,3,1,dims,ist,2,ost,ERR));"
+    "    assert(st->cuda_launches == 3);"
+    "    /* Synthetic metadata reaches the DMA overflow check. Neither callback may run. */"
+    "    a.numel = dst.numel = INT64_MAX;"
+    "    int64_t one = 1;"
+    "    for (int i = 0; i < 3; ++i) {"
+    "        int64_t n = i ? 1 : huge[0], in = i == 1 ? huge[0] : 0, out = i == 2 ? huge[0] : 0;"
+    "        ec[0] = msg[0] = 0;"
+    "        assert(!rt_cuda_vec_copy_row_strided_into(st,&a,&dst,1,in,&n,&one,out,&one,ERR));"
+    "        assert(!strcmp(ec,\"ERR_BOUNDS\") && strstr(msg,\"CUDA_COPY_STRIDED_F32\"));"
+    "    }"
+    "    assert(calls == 2 && st->cuda_launches == 3);"
+    "}"
+    "") "\n"))
+
+;; Exercise nonempty HSTU fwd/bwd launches and LT capture memo-hit with a present accumulator.
+(def- hstu-lt-checks () -> str
+  (string-join (list
+    "static CUresult memset32(CUdeviceptr p, unsigned int v, size_t n, CUstream s) {"
+    "    assert(p == 1024 && !v && n == 4 && !s);"
+    "    ++zcalls;"
+    "    return CUDA_SUCCESS;"
+    "}"
+    "static cublasStatus_t sgemm(cublasHandle_t h, cublasOperation_t ob, cublasOperation_t oa,"
+    "                            int n, int m, int k, const float *al, const float *bp, int ldb,"
+    "                            const float *ap, int lda, const float *be, float *cp, int ldc) {"
+    "    assert(!h && ob == CUBLAS_OP_N && oa == CUBLAS_OP_N && n == 2 && m == 2 && k == 2);"
+    "    assert(al && *al == 1.0f && be && *be == 0.0f && ldb == 2 && lda == 2 && ldc == 2);"
+    "    assert((uintptr_t)ap == 256 && (uintptr_t)bp == 512 && (uintptr_t)cp == 768);"
+    "    ++lt_sgemm;"
+    "    return CUBLAS_STATUS_SUCCESS;"
+    "}"
+    "static cublasStatus_t set_ws(cublasHandle_t h, void *p, size_t n) {"
+    "    assert(!h && n == RT_CUBLAS_WORKSPACE_BYTES && (uintptr_t)p == (lt_ws & 1 ? 8192u : 4096u));"
+    "    ++lt_ws;"
+    "    return CUBLAS_STATUS_SUCCESS;"
+    "}"
+    "static void hstu_check(RtState *st) {"
+    "    RtPrHstuGeo geo = {.lgG=1,.threads=64,.smem_tiles=4096,.smem_red=512,.gx=3,"
+    "                       .bmode=2,.biasH=1,.dBb=2,.dHb=4,.n_qkv=8};"
+    "    RtSlot q = {.in_use=true,.is_cuda=true,.dtype=DT_BF16,.dev_ptr=128};"
+    "    RtSlot k = q, v = q, dO = q;"
+    "    k.dev_ptr = 256; v.dev_ptr = 384; dO.dev_ptr = 768;"
+    "    RtSlot offs = {.in_use=true,.is_cuda=true,.dtype=DT_I64,.dev_ptr=512};"
+    "    RtSlot bias = {.in_use=true,.is_cuda=true,.dtype=DT_F32,.dev_ptr=640};"
+    "    RtSlot out = {.in_use=true,.is_cuda=true,.dtype=DT_F32,.dev_ptr=1024,.numel=4,.nbytes=16};"
+    "    RtHstuFastArgs fa = {.dO=&dO,.Q=&q,.K=&k,.V=&v,.offs=&offs,.bias=&bias,.g=&geo,"
+    "                         .B=2,.total_L=5,.H=4,.D=16,.max_S=3,.scale=0.5,.norm_mode=1,.causal=1};"
+    "    st->cu.cuMemsetD32Async = memset32;"
+    "    st->cu.fn_pr_hstu_fwd = (CUfunction)3;"
+    "    st->cu.fn_pr_hstu_dq = (CUfunction)4;"
+    "    st->cu.fn_pr_hstu_dkv = (CUfunction)5;"
+    "    assert(rt_pr_hstu_launch_ref(st,&fa,&out,0,0,0,false,ERR));"
+    "    assert(hstu_seen == 1 && zcalls == 1 && st->cuda_launches == 4);"
+    "    assert(rt_pr_hstu_launch_ref(st,&fa,&out,12,9,768,true,ERR));"
+    "    assert(hstu_seen == 7 && zcalls == 2 && st->cuda_launches == 6);"
+    "}"
+    "static void lt_capture_check(RtState *st, RtSlot *a, RtSlot *b) {"
+    "    struct RtCublasLt *lt = calloc(1,sizeof(*lt));"
+    "    assert(lt);"
+    "    lt->handle = (RtLtHandle)1;"
+    "    lt->plan_ws = 4096;"
+    "    st->cublaslt = lt;"
+    "    st->plan_own_capture = true;"
+    "    st->cublas.cublasSgemm_v2 = sgemm;"
+    "    st->cublas.cublasSetWorkspace_v2 = set_ws;"
+    "    st->cublas.n_ws = 1;"
+    "    st->cublas.ws[0].stream = NULL;"
+    "    st->cublas.ws[0].ptr = 8192;"
+    "    st->cu.plan_recsys_mod = (CUmodule)1;"
+    "    st->cu.fn_pr_gemm_epi = (CUfunction)6;"
+    "    RtSlot acc = *b;"
+    "    acc.dev_ptr = 1024;"
+    "    uint64_t h = 0;"
+    "    int route = 0;"
+    "    st->cu.is_mock = true;"
+    "    st->cu.is_capturing = false;"
+    "    st->dlpack_out_target_armed = true;"
+    "    st->dlpack_out_target_bytes = 16;"
+    "    st->dlpack_out_target_ptr = 768;"
+    "    assert(rt_cuda_op_lt_gemm(st,RT_LT_NONE,0,DT_F32,a,b,NULL,&acc,NULL,true,"
+    "                              2,2,2,false,false,false,&route,NULL,&h,ERR));"
+    "    assert(h && (route & 3) == 2 && (route >> 2) != 0 && lt_sgemm == 1 && lt_epi == 1 && !lt_ws);"
+    "    rt_free_slot_idx(st,rt_handle_slot(h));"
+    "    int cached = route;"
+    "    st->cu.is_mock = false;"
+    "    st->cu.is_capturing = true;"
+    "    st->dlpack_out_target_armed = true;"
+    "    st->dlpack_out_target_bytes = 16;"
+    "    st->dlpack_out_target_ptr = 768;"
+    "    assert(rt_cuda_op_lt_gemm(st,RT_LT_NONE,0,DT_F32,a,b,NULL,&acc,NULL,true,"
+    "                              2,2,2,false,false,false,&route,NULL,&h,ERR));"
+    "    assert(h && route == cached && lt_sgemm == 2 && lt_epi == 2 && lt_ws == 2);"
+    "    rt_free_slot_idx(st,rt_handle_slot(h));"
+    "    st->dlpack_out_target_armed = true;"
+    "    st->dlpack_out_target_bytes = 16;"
+    "    st->dlpack_out_target_ptr = 768;"
+    "    ec[0] = msg[0] = 0;"
+    "    assert(!rt_cuda_op_lt_gemm(st,RT_LT_NONE,0,DT_F32,a,b,NULL,NULL,NULL,true,"
+    "                               2,2,2,false,false,false,&route,NULL,&h,ERR));"
+    "    assert(!h && route == cached && !strcmp(ec,\"ERR_CAPTURE\") && lt_sgemm == 2 && lt_epi == 2 && lt_ws == 2);"
+    "    acc.dev_ptr = 1040;"
+    "    st->dlpack_out_target_armed = true;"
+    "    st->dlpack_out_target_bytes = 16;"
+    "    st->dlpack_out_target_ptr = 768;"
+    "    ec[0] = msg[0] = 0;"
+    "    assert(!rt_cuda_op_lt_gemm(st,RT_LT_NONE,0,DT_F32,a,b,NULL,&acc,NULL,true,"
+    "                               2,2,2,false,false,false,&route,NULL,&h,ERR));"
+    "    assert(!h && route == cached && !strcmp(ec,\"ERR_INVALID_ARG\") && lt_sgemm == 2 && lt_epi == 2 && lt_ws == 2);"
+    "    st->cublaslt = NULL;"
+    "    st->plan_own_capture = false;"
+    "    st->cublas.n_ws = 0;"
+    "    st->cu.is_mock = true;"
+    "    free(lt);"
+    "}"
+    "") "\n"))
+
+;; Exercise missing eager events, revoked captures, invalid generations and abort-before-wait.
+(def- dma-fault-controls () -> str
+  (string-join (list
+    "    static RtDmaCapCtl ctl;"
+    "    fault = calls = 0;"
+    "    st->poisoned = false;"
+    "    ch->has_ev_done = true;"
+    "    ch->ev_done = NULL;"
+    "    assert(!rt_dma_cap_prep(st,pg,ch,NULL,&tmo,ERR) && !calls && !strcmp(msg,\"SHM DMA ev_done wait failed\"));"
+    "    assert(!rt_dma_cap_record_order(st,pg,ch,NULL,ERR) && !calls && st->poisoned);"
+    "    st->poisoned = false;"
+    "    st->cu.is_capturing = true;"
+    "    st->cgraphs[1].dma_pg_mask |= 1u << 19;"
+    "    rt_revoke_captures(st,3);"
+    "    assert(rt_dma_cap_record_order(st,pg,ch,NULL,ERR) && !st->cgraphs[1].dma_gen[3]);"
+    "    ch->dma_gen = calls = 0;"
+    "    assert(!rt_dma_cap_record_order(st,pg,ch,NULL,ERR) && !strcmp(ec,\"ERR_DIST_INVALID\"));"
+    "    ch->map = (uint8_t *)&ctl;"
+    "    ctl.abort_flag = RT_DMA_CAP_FAULT;"
+    "    calls = 0;"
+    "    assert(!rt_dma_cap_prep(st,pg,ch,NULL,&tmo,ERR) && !calls && !strcmp(ec,\"ERR_DIST_TIMEOUT\"));") "\n"))
+
+;; Drive the real wrappers with local slots and mock callbacks, plus the socket-pair collective.
+(def- wrappers () -> str
+  (string-join (list (driver-mocks) (hstu-lt-checks)
+    "static void collective(RtState *st) {"
+    "    int fds[2];"
+    "    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));"
+    "    pid_t pid = fork();"
+    "    assert(pid >= 0);"
+    "    int rank = pid == 0;"
+    "    close(fds[!rank]);"
+    "    RtDistGroup *pg = &g_dist_groups[0];"
+    "    *pg = (RtDistGroup){.active=true,.rank=rank,.world_size=2,.timeout_ms=5000,.owner=g_rt_reg_owner,"
+    "                        .send_fd=fds[rank],.recv_fd=fds[rank]};"
+    "    uint64_t in, out, bytes;"
+    "    int slot = rt_alloc_slot(st,DT_F32,6,&in,msg,sizeof(msg));"
+    "    assert(slot > 0);"
+    "    float *v = st->slots[slot].host_ptr;"
+    "    for (int i = 0; i < 6; ++i) v[i] = 10*rank + i/3;"
+    "    int64_t splits[2] = {3,3};"
+    "    for (int mode = 1; mode <= 3; ++mode) {"
+    "        assert(rt_dist_all_to_all_v_quant(st,0,mode,in,mode,3,2,splits,splits,&out,&bytes,ERR));"
+    "        assert(bytes == (mode == 3 ? 11 : 6));"
+    "        float *r = rt_lookup_handle(st,out)->host_ptr;"
+    "        for (int i = 0; i < 6; ++i) assert(r[i] == 10*(i/3) + rank);"
+    "        rt_free_slot_idx(st,rt_handle_slot(out));"
+    "    }"
+    "    close(fds[rank]);"
+    "    if (!pid) _exit(0);"
+    "    int status;"
+    "    assert(waitpid(pid,&status,0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));"
+    "    rt_free_slot_idx(st,slot);"
+    "}"
+    "int main(void) {"
+    "    RtState *st = calloc(1,sizeof(*st));"
+    "    assert(st);"
+    "    collective(st);"
+    "    float scores[] = {1,4,2,3};"
+    "    int64_t indices[2];"
+    "    RtSlot a = {.in_use=true,.dtype=DT_F32,.host_ptr=scores,.numel=4,.nbytes=16};"
+    "    RtSlot idx = {.in_use=true,.dtype=DT_I64,.host_ptr=indices,.numel=2,.nbytes=16};"
+    "    uint64_t h;"
+    "    assert(rt_op_topk_f32(st,&a,1,4,2,&idx,&h,ERR));"
+    "    assert(indices[0] == 1 && indices[1] == 3);"
+    "    rt_free_slot_idx(st,rt_handle_slot(h));"
+    "    assert(!rt_op_topk_f32(st,&a,1,4,5,&idx,&h,ERR) && !strcmp(ec,\"ERR_INVALID_ARG\"));"
+    "    RtPrHstuGeo geo = {0};"
+    "    RtHstuFastArgs fa = {.g=&geo};"
+    "    RtSlot empty = {0};"
+    "    assert(rt_pr_hstu_launch_ref(st,&fa,&empty,0,0,0,false,ERR));"
+    "    uint8_t buf[128];"
+    "    char *toks[] = {\"-0003\",\"-0\",\"0001\",\"1234567890123456789012345\"};"
+    "    RtLtTokSpan spans[4];"
+    "    assert(rt_lt_pack_tok_spans(toks,0,4,buf,sizeof(buf),spans) == 5);"
+    "    assert(!memcmp(buf,\"-3-01\",5) && !spans[3].slen);"
+    "    char verb[32];"
+    "    memset(verb,'x',32);"
+    "    memcpy(verb,\"LT_\",3);"
+    "    assert(!rt_cublaslt_try_dispatch(st,verb,NULL,14,ERR));"
+    "    memcpy(verb,\"SHM_\",4);"
+    "    assert(!rt_dma_try_dispatch(st,verb,NULL,5,(char *)buf,sizeof(buf),ERR));"
+    "    struct RtCublasLt *lt = calloc(1,sizeof(*lt));"
+    "    assert(lt);"
+    "    lt->algo_check = check_algo;"
+    "    RtLtEntry e = {0};"
+    "    size_t ws = 0;"
+    "    assert(rt_lt_algo_fits(lt,&e,&e.algo,&ws) && ws == RT_LT_WORKSPACE_BYTES);"
+    "    fault = 1;"
+    "    assert(!rt_lt_algo_fits(lt,&e,&e.algo,&ws));"
+    "    free(lt);"
+    "    st->is_cuda = st->cu.loaded = true;"
+    "    st->cu.cuMemFree_v2 = free_dev;"
+    "    assert(rt_cu_pool_reclaimable(st));"
+    "    st->cu_pool_len = 1;"
+    "    st->cu_pool[0].dev_ptr = 256;"
+    "    rt_cu_pool_drain(st,false,0,true);"
+    "    assert(calls == 1 && !st->cu_pool_len);"
+    "    a.is_cuda = true;"
+    "    a.dev_ptr = 256;"
+    "    RtSlot dst = a;"
+    "    dst.dev_ptr = 512;"
+    "    int64_t shape = 4, stride = 1;"
+    "    st->cu.cuMemcpyDtoDAsync_v2 = copy;"
+    "    assert(rt_cuda_vec_copy_row_strided_into(st,&a,&dst,1,0,&shape,&stride,0,&stride,ERR));"
+    "    assert(calls == 2);"
+    "    int64_t dims[] = {2,2}, ist[] = {3,1}, ost[] = {2,1};"
+    "    a.numel = 5;"
+    "    a.nbytes = 20;"
+    "    st->cu.vec_mod = (CUmodule)1;"
+    "    st->cu.fn_vec_copy_row_strided_u32_f32 = (CUfunction)1;"
+    "    st->cu.cuLaunchKernel = launch;"
+    "    assert(rt_cuda_vec_copy_row_strided_into(st,&a,&dst,2,0,dims,ist,0,ost,ERR));"
+    "    assert(st->cuda_launches == 1);"
+    "    wide_rows(st,a,dst);"
+    "    hstu_check(st);"
+    "    st->cu.is_mock = st->cu.is_capturing = st->cublas.loaded = true;"
+    "    st->dlpack_out_target_armed = true;"
+    "    st->dlpack_out_target_bytes = 16;"
+    "    st->dlpack_out_target_ptr = 768;"
+    "    int route = 1;"
+    "    assert(!rt_cuda_op_lt_gemm(st,RT_LT_NONE,0,DT_F32,&a,&dst,NULL,NULL,NULL,true,"
+    "                               2,2,2,false,false,false,&route,NULL,&h,ERR));"
+    "    assert(!h && !strcmp(ec,\"ERR_CAPTURE\") && !strcmp(msg,\"LT_GEMM cuBLASLt route changed inside capture\"));"
+    "    lt_capture_check(st,&a,&dst);"
+    "    RtDistGroup *pg = &g_dist_groups[3];"
+    "    RtDmaCap *ch = &g_dma_cap[3];"
+    "    g_rt_reg_owner = st;"
+    "    *pg = (RtDistGroup){.pg_id=3,.active=true,.owner=st,.is_nccl=true,.world_size=2,.timeout_ms=1000,"
+    "                        .send_fd=-1,.recv_fd=-1};"
+    "    *ch = (RtDmaCap){.st=st,.state=RT_DMA_READY,.gen=g_dist_close_gen[3],.tried=true,"
+    "                     .ev_cap_order=(CUevent)1,.ev_done=(CUevent)2,.dma_gen=7};"
+    "    uint64_t tmo = 0;"
+    "    st->cu.cuEventRecord = record;"
+    "    st->cu.cuStreamWaitEvent = wait_event;"
+    "    st->cu.is_capturing = true;"
+    "    st->cu.capturing_gid = 1;"
+    "    assert(!rt_cu_pool_reclaimable(st));"
+    "    assert(rt_dma_cap_prep(st,pg,ch,NULL,&tmo,ERR) && calls == 2);"
+    "    assert(!rt_dma_cap_record_order(st,pg,ch,NULL,ERR) && !st->poisoned && !ch->cap_has_prev);"
+    "    assert(!strcmp(msg,\"SHM DMA cap ev_cap_order event record failed\"));"
+    "    fault = 0;"
+    "    assert(rt_dma_cap_record_order(st,pg,ch,NULL,ERR) && ch->cap_has_prev && st->cgraphs[1].dma_gen[3] == 7);"
+    "    assert(st->cgraphs[1].dma_pg_mask == (1u << 3));"
+    "    assert(rt_dma_cap_prep(st,pg,ch,NULL,&tmo,ERR) && calls == 5);"
+    "    pg->aborted = true;"
+    "    assert(!rt_dma_cap_record_order(st,pg,ch,NULL,ERR) && !strcmp(ec,\"ERR_CAPTURE\"));"
+    "    pg->aborted = false;"
+    "    st->cu.is_capturing = false;"
+    "    fault = 1;"
+    "    assert(!rt_dma_cap_record_order(st,pg,ch,NULL,ERR) && st->poisoned && !strcmp(ec,\"ERR_SESSION_POISONED\"));"
+    (dma-fault-controls)
+    "    *pg = (RtDistGroup){0};"
+    "    *ch = (RtDmaCap){0};"
+    "    g_rt_reg_owner = NULL;"
+    "    rt_host_pool_drain(st);"
+    "    free(st);"
+    "    puts(\"C9E_ABI_OK\");"
+    "    return 0;"
+    "}"
+    "") "\n"))
+
+;; Independent ABI manifest. A count or prefix alone cannot catch a renamed leaf.
+(def- leaves () -> (list str)
+  (list "c9e_topk_scratch" "c9e_hstu_smem" "c9e_lt_tag" "c9e_lt_eligible" "c9e_lt_token"
+        "c9e_reclaim" "c9e_stride_route" "c9e_dma_order" "c9e_wire_offsets"))
+
+;; Reject duplicates before inserting, so no definition can stand in for another.
+(def- record-leaf! ((seen (map str bool)) (name str)) -> (map str bool) !io
+  (check! (cat "unexpected external: " name) (not (null (member name (leaves)))))
+  (check! (cat "duplicate leaf: " name) (not (has seen name)))
+  (put seen name t))
+
+;; Skip only the null slot and defined locals. All externals must be hidden text functions.
+(def- elf-leaves! ((syms (vec elf/ElfSym)) (sections (vec elf/ElfShdr)) (i i64) (seen (map str bool)))
+  -> (map str bool) !io
+  (if (fx= i (len syms)) seen
+    (let* ((sym (at syms i)) (name (elf/elfsym-name sym)) (idx (elf/elfsym-shndx sym))
+           (bind (elf/elfsym-bind sym)))
+      (check! (cat "undefined or invalid ELF section: " name)
+              (and (fx> idx 0) (fx< idx (len sections)) (not (elf/elfsym-special-shndx sym))))
+      (if (fx= bind 0) (elf-leaves! syms sections (fx+ i 1) seen)
+        (let ((sec (at sections idx)))
+          (check! (cat "expected GLOBAL HIDDEN FUNC in .text: " name)
+                  (and (fx= bind 1) (fx= (elf/elfsym-type sym) 2) (fx= (fxand (elf/elfsym-other sym) 3) 2)
+                       (equal (elf/elfshdr-name sec) ".text") (fx= (elf/elfshdr-type sec) 1)
+                       (< (elf/elfsym-value sym) (elf/elfshdr-size sec))))
+          (elf-leaves! syms sections (fx+ i 1) (record-leaf! seen name)))))))
+
+;; Check the host ET_REL, not an executable or a dynamic table with similar names.
+(def- elf-object! ((raw str) (arm bool)) -> (map str bool) !io
+  (let ((parsed (elf/elf-parse raw)))
+    (check! "invalid ELF leaf object" (res/ok-p parsed))
+    (let* ((obj (res/ok-val parsed)) (h (elf/elffile-ehdr obj)) (syms (elf/elffile-symtab obj)))
+      (check! "expected host ELF64 ET_REL"
+              (and (fx= (elf/elfehdr-class h) 2) (fx= (elf/elfehdr-data h) 1) (fx= (elf/elfehdr-type h) 1)
+                   (fx= (elf/elfehdr-machine h) (if arm 183 62)) (fx= (elf/elfehdr-shentsize h) 64)))
+      (check! "unexpected ELF relocations or dynamic symbols"
+              (and (fx= (len (elf/elffile-relas obj)) 0) (fx= (len (elf/elffile-dynsym obj)) 0)))
+      (check! "missing ELF null symbol" (and (fx> (len syms) 0) (fx= (elf/elfsym-info (at syms 0)) 0)
+                                             (fx= (elf/elfsym-shndx (at syms 0)) 0)))
+      (elf-leaves! syms (elf/elffile-shdrs obj) 1 (map)))))
+
+;; The leaf writer emits only strong N_SECT | N_EXT | N_PEXT entries in section one.
+(def- macho-leaves! ((syms (vec macho/MachoSym)) (size int) (i i64) (seen (map str bool)))
+  -> (map str bool) !io
+  (if (fx= i (len syms)) seen
+    (let* ((sym (at syms i)) (name (macho/machosym-name sym)))
+      (check! (cat "expected private external Mach-O text definition: " name)
+              (and (fx= (macho/machosym-n-type sym) 31) (fx= (macho/machosym-n-sect sym) 1)
+                   (fx= (macho/machosym-n-desc sym) 0) (< (macho/machosym-n-value sym) size)
+                   (s/starts-with name "_")))
+      (macho-leaves! syms size (fx+ i 1) (record-leaf! seen (sub name 1 (len name)))))))
+
+;; Require the actual single-section, relocation-free MH_OBJECT layout emitted by the builder.
+(def- macho-object! ((raw str) (arm bool)) -> (map str bool) !io
+  (let ((parsed (macho/macho-parse raw)))
+    (check! "invalid Mach-O leaf object" (res/ok-p parsed))
+    (let* ((obj (res/ok-val parsed)) (h (macho/machofile-header obj)) (segs (macho/machofile-segments obj)))
+      (check! "expected host Mach-O64 MH_OBJECT"
+              (and (not (macho/machoheader-be h)) (fx= (macho/machoheader-filetype h) 1)
+                   (fx= (macho/machoheader-cputype h) (if arm 16777228 16777223)) (fx= (len segs) 1)))
+      (let ((sections (macho/machosegment64-sections (at segs 0))))
+        (check! "expected one Mach-O leaf section" (fx= (len sections) 1))
+        (let ((sec (at sections 0)))
+          (check! "expected relocation-free __TEXT,__text"
+                  (and (equal (macho/machosection64-segname sec) "__TEXT") (equal (macho/machosection64-sectname sec) "__text")
+                       (fx= (macho/machosection64-nreloc sec) 0)))
+          (macho-leaves! (macho/machofile-syms obj) (macho/machosection64-size sec) 0 (map)))))))
+
+;; Select by host rather than falling back to another parser on a malformed object.
+(def- object! ((raw str) (darwin bool) (arm bool)) -> bool !io
+  (let ((seen (if darwin (macho-object! raw arm) (elf-object! raw arm))))
+    (check! (cat "incomplete C9E leaf set: " (str seen)) (fx= (map-len seen) (len (leaves))))))
+
+;; Reference a real leaf from a default-visible C entry. Require resolution at link time,
+;; then verify the positive control and the absence of every c9e_* in the same image.
+(def- linked-probe! ((dir str) (cc (list str)) (obj str) (darwin bool)) -> bool (!io !fs !fs-ro !exec)
+  (let ((src (sh/path-join dir "exports.c")) (image (sh/path-join dir (if darwin "probe.dylib" "probe.so"))))
+    (write-file src (cat "#include <stdint.h>\nextern int64_t c9e_dma_order(int64_t,int64_t,int64_t,int64_t);\n"
+                         "__attribute__((visibility(\"default\"))) int64_t ml_probe_control(void) {\n"
+                         "    return c9e_dma_order(1,1,0,0);\n}\n"))
+    (run! (append cc (list "-std=c11" "-fPIC")
+                  (if darwin (list "-dynamiclib" "-Wl,-undefined,error") (list "-shared" "-Wl,-z,defs"))
+                  (list src obj "-o" image)))
+    (let ((names (audit/exports (read-file image))))
+      (check! "fresh shared probe missing ml_probe_control" (not (null (member "ml_probe_control" names))))
+      (check! (cat "fresh shared probe leaked C9E: " (str names)) (not (leak? names))))))
+
+;; Compile ARC separately with the same sanitizer and defines. No C-only flags or link inputs here.
+(def- metal! ((dir str) (common (list str)) (flags (list str))) -> (list str) (!io !exec)
+  (let ((obj (sh/path-join dir "rt_metal_ops.o")))
+    (run! (append common (rb/overlay-compile-flags flags)
+                  (list "-fobjc-arc" "-fPIC" "-c" "ext/ml/rt_metal_ops.m" "-o" obj)))
+    (list obj "-framework" "Metal" "-framework" "Foundation")))
+
+;; Keep the C9E batch isolated from W8C and require its exact single guard and object.
+(def- c9e-flags! ((dir str) (flags (list str))) -> bool !io
+  (check! (cat "unexpected c9e batch: " (str flags))
+          (equal flags (list "-DALIEN_ML_HAVE_C9E_LEAVES" (sh/path-join dir "rt_c9e_leaves.o")))))
+
+;; Build the real batch without cache for each target, then inspect its symbol bindings and relocations.
+(def- cross-object! ((dir str) (name str) (arm bool) (mach bool)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join dir name)) (_mk (sh/mkdir-p out))
+         (cmd (list (runner!) "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln" "--batch" "c9e"
+                    "--repo-root" "." "--out-dir" out "--visibility" "hidden" "--no-cache"
+                    "--target" (if arm "aarch64-none" "x86-64-none") "--format" (if mach "macho64" "elf64")))
+         (flags (run! (if mach (append cmd (list "--platform" "macos" "--minos" "14.0")) cmd))))
+    (c9e-flags! out (s/split-lines (s/trim flags)))
+    (object! (read-file (sh/path-join out "rt_c9e_leaves.o")) mach arm)))
+
+;; Only copy regular leaf cache candidates into the private overlay. The leaf builder rechecks each
+;; digest, mode and toolchain stamp. A missing or incomplete pair is a normal cache miss.
+(def- seed-siblings! ((names (list str)) (dir str)) -> bool (!fs !fs-ro !exec)
+  (if (null names) t
+    (let* ((n (car names)) (src (sh/path-join "ext/ml/build" n)) (dst (sh/path-join dir n)))
+      (if (and (or (s/ends-with n ".o") (s/ends-with n ".o.sha256"))
+               (not (s/starts-with n "rt_c9e_leaves.o")) (not (sh/symlink-p src)) (sh/file-p src)
+               (not (sh/cp-file src dst)))
+        (sys-unlink dst))
+      (seed-siblings! (cdr names) dir))))
+
+;; Verify the public runtime selector and preserve its fresh C9E object while assembling sibling flags.
+(def- private-wave! ((dir str) (obj str)) -> (list str) (!io !fs !fs-ro !exec)
+  (if (and (not (sh/symlink-p "ext/ml/build")) (sh/dir-p "ext/ml/build"))
+    (seed-siblings! (sys-readdir "ext/ml/build") dir))
+  (let* ((sel (rb/emit-ptx-overlays-into "." dir "c9e"))
+         (_ok (check! (cat "runtime c9e selector: " (str sel)) (eq (car sel) 'ok)))
+         (_flags (c9e-flags! dir (cdr sel)))
+         (before (read-file obj))
+         (wave (run! (list (runner!) "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                           "--batch" "w2+w4" "--repo-root" "." "--out-dir" dir "--visibility" "hidden")))
+         (flags (s/split-lines (s/trim wave))))
+    (check! "aggregate omitted or changed C9E" (and (not (null (member obj flags)))
+                                                  (not (null (member "-DALIEN_ML_HAVE_C9E_LEAVES" flags)))
+                                                  (equal before (read-file obj))))
+    flags))
+
+;; Build fresh private leaf overlays and certify the exact object passed to both links.
+(def- certify! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((uname (tool! "uname")) (os (s/trim (run! (list uname "-s")))) (arch (s/trim (run! (list uname "-m"))))
+         (darwin (equal os "Darwin")) (arm (or (equal arch "arm64") (equal arch "aarch64")))
+         (cc (sanitizer! dir (list "clang" "gcc" "cc"))) (src (sh/path-join dir "abi.c"))
+         (exe (sh/path-join dir "abi")) (obj (sh/path-join dir "rt_c9e_leaves.o")))
+    (check! (cat "unsupported host: " os " " arch)
+            (and (or darwin (equal os "Linux")) (or arm (equal arch "x86_64") (equal arch "amd64"))))
+    (print (cat "[PASS] deliberate UB trapped: " (str cc)))
+    (guards! (car cc) (list "rt_cuda_plan_ops.h" "rt_dist.h" "rt_dist_shm_dma.h" "rt_cuda_kernels.h" "rt_cublaslt.h"))
+    (guard-order! (car cc) "rt_cuda_plan_ops.h" "W7_CUDA_OPS")
+    (guard-order! (car cc) "rt_cuda_kernels.h" "W8B_CUDA_CORE")
+    (guard-order! (car cc) "rt_cublaslt.h" "W8A_CUBLAS")
+    (guard-order! (car cc) "rt_cublaslt.h" "W3B")
+    (guard-order! (car cc) "rt_dist.h" "W8C_DIST")
+    (guard-order! (car cc) "rt_dist_shm_dma.h" "W8C_DIST")
+    (print "[PASS] five fail-closed guards and six prior-wave precedence checks")
+    (elf-tests!)
+    (mach-tests!)
+    (cross-object! dir "x64" nil nil)
+    (cross-object! dir "a64" t nil)
+    (cross-object! dir "mac" t t)
+    (print "[PASS] standalone c9e batch: x86-64 and AArch64 ELF64, AArch64 Mach-O64 and auditor controls")
+    ;; The aggregate helper would populate ext/ml/build. Keep W1C private as well.
+    (let* ((r (rb/cpu-leaf-link-flags-at "." (sh/path-join dir "cpu")))
+           (flags (append (private-wave! dir obj) (if (eq (car r) 'ok) (cdr r) (error (str (cdr r))))))
+           ;; Even on Linux, rt_metal_ops.h can discover a concurrently generated header.
+           (common (append cc (list "-O1" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-ffp-contract=off"
+                                    "-Iext/ml" "-DALIEN_ML_NO_GEN_MSL=1"))))
+      (check! "C9E object missing" (sh/file-p obj))
+      (object! (read-file obj) darwin arm)
+      (print "[PASS] host object: exact nine hidden leaves, no undefined symbols or relocations")
+      (linked-probe! dir cc obj darwin)
+      (print "[PASS] fresh private shared probe: ml_probe_control visible, no c9e_* exports")
+      (direct-differential! dir obj)
+      (print "[PASS] Pure-Alien direct C-ABI differential oracle: 9 leaves, 64-bit overflow and accumulator-present LT")
+      (write-file src (cat (wrapper-preamble) (wrappers)))
+      (run! (append common (list "-std=c11" src) flags (if darwin (metal! dir common flags) nil)
+                    (list "-o" exe "-pthread" "-ldl" "-lm")))
+      (check! "runtime whitebox" (s/contains (run! (list exe)) "C9E_ABI_OK"))
+      (print "[PASS] real C wrappers, two-rank QComms, trapping UBSan")
+      t)))
+
+;; Only an isolated invocation can attribute changes to the shared build tree to this test.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((isolated (equal (sh/getenv-or "ALIEN_ML_C9E_ISOLATED_CLEAN" "") "1")))
+    (if isolated (check! "isolated run requires absent ext/ml/build" (not (sh/exists-p "ext/ml/build"))))
+    (sh/with-temp-dir "ml-c9e-" (lambda (dir) (certify! (or (sh/realpath dir) dir))))
+    (if isolated (check! "created ext/ml/build" (not (sh/exists-p "ext/ml/build")))
+      (optional-artifacts!))
+    (print "M18_C9E_PASS2_CUDA_DIST_FS_OK")
+    0))

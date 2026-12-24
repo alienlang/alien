@@ -1167,7 +1167,7 @@
         "\"fs-leaves\"" "\"neon-gemm\"" "\"qdecode\"" "\"w2c\"" "\"w4d\"" "\"w4e\"" "\"w4-leaves\"" "\"w7a\"" "\"w7b\"" "\"w7c\""
         "\"c7c\"" "\"vk-ops\"" "\"w6-plan\"" "\"w7-cpufused\"" "\"w7-cuda-ops\"" "\"w7\"" "\"w7rt\"" "\"w7-tbe-ann\"" "\"w9a\""
         "\"cpu-bf16\"" "\"w9b\"" "\"cuda-kv\"" "\"w9c\"" "\"cuda-recsys-fast\"" "\"w8b-cuda-core\"" "\"w8a-cublas\""
-        "\"w8c-dist\"" "\"dist-llm\"" "\"w8f\"" "\"w8e-io-ckpt\"" "\"w7-dlpack-feat\"" "\"w10\"" "\"w10-hopper-flash\""
+        "\"w8c-dist\"" "\"c9e\"" "\"dist-llm\"" "\"w8f\"" "\"w8e-io-ckpt\"" "\"w7-dlpack-feat\"" "\"w10\"" "\"w10-hopper-flash\""
         "\"c7b\"" "\"c7b-interact\"" "\"c7b-recsys\"" "\"w11\"" "\"w11-cuda-dist-graph\"" "\"w8d-nccl-tp-ep\""
         "\"w10a-plan-p2\"" "\"w10b-path-cluster\"" "\"w10c-cuda-attn-opt\"" "\"w10d-shampoo-cg\""))
 
@@ -1459,6 +1459,7 @@
          (_16 (write-fixture! root "subset10d.aln" (cat "(def main () (let ((w (rb/emit-ptx-overlays-into " q "." q " tmp " q "w10d-shampoo-cg" q "))) (list " q "cc" q " " rtc ")))\n")))
          (_17 (write-fixture! root "subset10c.aln" (cat "(def main () (let ((w (rb/emit-ptx-overlays-into " q "." q " tmp " q "w10c-cuda-attn-opt" q "))) (list " q "cc" q " " rtc ")))\n")))
          (_18 (write-fixture! root "subset10a.aln" (cat "(def main () (let ((w (rb/emit-ptx-overlays-into " q "." q " tmp " q "w10a-plan-p2" q "))) (list " q "cc" q " " rtc ")))\n")))
+         (_19 (write-fixture! root "subsetc9e.aln" (cat "(def main () (let ((w (rb/emit-ptx-overlays-into " q "." q " tmp " q "c9e" q "))) (list " q "cc" q " " rtc ")))\n")))
          (paths (collect-sources root nil))
          (fixtures (runtime-including-c-files paths nil))
          (res (scan-wiring paths fixtures nil nil nil nil))
@@ -1471,11 +1472,12 @@
                      "subset10b.aln: direct (no leaf link input)" "subset10c.aln: direct (no leaf link input)"
                      "subset10d.aln: direct (no leaf link input)"
                      "subset8d.aln: direct (no leaf link input)"
+                     "subsetc9e.aln: direct (no leaf link input)"
                      "trailing.aln: direct (no leaf link input)")))
     (expect-true "negative control: C fixture fx.c detected" (equal fixtures (list "fx.c")) (string-join fixtures ","))
-    (expect-true "negative control: 16 runtime-compiling callers (note.aln comment-only mention ignored)"
-                 (fx= (length (nth 0 res)) 16) (string-join (nth 0 res) ", "))
-    (expect-true "negative control flags exactly the 13 unwired callers, incl. trailing-comment, string-literal, unused cpu-leaf-defs, multi-line w2g, w8d, w10a, w10b, w10c and w10d bypasses"
+    (expect-true "negative control: 17 runtime-compiling callers (note.aln comment-only mention ignored)"
+                 (fx= (length (nth 0 res)) 17) (string-join (nth 0 res) ", "))
+    (expect-true "negative control flags exactly the 14 unwired callers, incl. trailing-comment, string-literal, unused cpu-leaf-defs, multi-line w2g, w8d, w10a, w10b, w10c, w10d and c9e bypasses"
                  (and (fx= (length bad) (length want)) (suffixes-match-p bad want)) (string-join bad "\n"))))
 
 ;; True when every string of xs ends with the string at the same position of ys.
@@ -1516,15 +1518,15 @@
     (expect-true "leaf-only subset selector w2d carries no W1C object (so naming it never wires a harness)"
                  (and (eq (car sub) 'ok) (fx= (count-w1c-objs (cdr sub)) 0) (not (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" (cdr sub))))
                  (str (cdr sub)))
-    (expect-true "cpu-leaf-defs = the W1C guard + 45 Wave guards (exact 1:1 parity with Makefile ML_RT_FLAGS)"
-                 (and (fx= (length guards) 46) (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7B_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7C_LEAVES" guards)
+    (expect-true "cpu-leaf-defs = the W1C guard + 46 Wave guards (exact 1:1 parity with Makefile ML_RT_FLAGS)"
+                 (and (fx= (length guards) 47) (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7B_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7C_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7_RT_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" guards)
-                      (has-str-p "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" guards)
+                      (has-str-p "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_C9E_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_C7B_LEAVES" guards)
