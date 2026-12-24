@@ -447,12 +447,17 @@
   ;; Fused R5 flt=16 (Huffman + Pure-VEX AVX2 IDCT) + flt=10 (4:2:0 YCbCr->RGB24) streaming decoder
   ;; ---------------------------------------------------------------------------
 
-  ;; Writes 1024 fused 10-bit JPEG Huffman i32 entries from tab[1312..2336) into dst[off..off+4096).
+  ;; Writes 1024 fused 10-bit JPEG Huffman i32 entries from tab[1312..2336) into dst[off..off+4096) via 4x-unrolled u64 stores.
+  ;; Every fused entry is in [0, 2^22), so (v0 | (v1 << 32)) fits safely in a positive 54-bit fixnum.
   (def- pack-jh-fused! ((tab i64-vec) (i i64) (off i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i 1024)
       dst
-      (pack-jh-fused! tab (fx+ i 1) off
-                      (u8-vec-set-u32 dst (fx+ off (fxshl i 2)) (i64-vec-ref tab (fx+ 1312 i))))))
+      (let* ((s (fx+ 1312 i))
+             (d (fx+ off (fxshl i 2)))
+             (w0 (fxor (i64-vec-ref tab s) (fxshl (i64-vec-ref tab (fx+ s 1)) 32)))
+             (w1 (fxor (i64-vec-ref tab (fx+ s 2)) (fxshl (i64-vec-ref tab (fx+ s 3)) 32)))
+             ((d1 !u8-vec) (u8-vec-set-u64 dst d w0)))
+        (pack-jh-fused! tab (fx+ i 4) off (u8-vec-set-u64 d1 (fx+ d 8) w1)))))
 
   ;; Writes 16 i32 entries from tab[src-off..src-off+16) into dst[dst-off..dst-off+64).
   (def- pack-jh-i32-16! ((tab i64-vec) (src-off i64) (i i64) (dst-off i64) (dst !u8-vec)) -> !u8-vec
@@ -461,12 +466,16 @@
       (pack-jh-i32-16! tab src-off (fx+ i 1) dst-off
                        (u8-vec-set-u32 dst (fx+ dst-off (fxshl i 2)) (i64-vec-ref tab (fx+ src-off i))))))
 
-  ;; Writes 256 u8 huffval bytes from tab[1056..1312) into dst[dst-off..dst-off+256).
+  ;; Writes 256 u8 huffval bytes from tab[1056..1312) into dst[dst-off..dst-off+256) via 4x-unrolled u32 stores.
   (def- pack-jh-u8-256! ((tab i64-vec) (i i64) (dst-off i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i 256)
       dst
-      (pack-jh-u8-256! tab (fx+ i 1) dst-off
-                       (u8-vec-set dst (fx+ dst-off i) (i64-vec-ref tab (fx+ 1056 i))))))
+      (let* ((s (fx+ 1056 i))
+             (w (fxor (i64-vec-ref tab s)
+                      (fxor (fxshl (i64-vec-ref tab (fx+ s 1)) 8)
+                            (fxor (fxshl (i64-vec-ref tab (fx+ s 2)) 16)
+                                  (fxshl (i64-vec-ref tab (fx+ s 3)) 24))))))
+        (pack-jh-u8-256! tab (fx+ i 4) dst-off (u8-vec-set-u32 dst (fx+ dst-off i) w)))))
 
   ;; Packs one 512-byte slow canonical JPEG Huffman table [maxcode(64B) | valoff(64B) | huffval(256B)].
   (def- pack-jh-slow! ((tab i64-vec) (off i64) (dst !u8-vec)) -> !u8-vec
@@ -853,13 +862,22 @@
   ;; Wave 20: R5 flt=19 Progressive JPEG AC First/Refine + Batched Strip AVX2 IDCT
   ;; ---------------------------------------------------------------------------
 
-  ;; Packs unfused 10-bit fast table tab[0..1023] ((sym<<5)|len -> (sym<<6)|len) into dst[0..4095].
+  ;; Packs unfused 10-bit fast table tab[0..1023] ((sym<<5)|len -> (sym<<6)|len) into dst[0..4095] via 4x-unrolled u64 stores.
+  ;; Branchless conversion maps 0 -> 0 and every entry lies in [0, 16384), so (v0 | (v1 << 32)) fits in 46 positive bits.
   (def- pack-jh-unfused! ((tab i64-vec) (i i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i 1024)
       dst
-      (let* ((e (i64-vec-ref tab i))
-             (v (if (fx= e 0) 0 (fxor (fxshl (fxshr e 5) 6) (fxand e 31)))))
-        (pack-jh-unfused! tab (fx+ i 1) (u8-vec-set-u32 dst (fxshl i 2) v)))))
+      (let* ((e0 (i64-vec-ref tab i))
+             (v0 (fxor (fxand (fxshl e0 1) -64) (fxand e0 31)))
+             (e1 (i64-vec-ref tab (fx+ i 1)))
+             (v1 (fxor (fxand (fxshl e1 1) -64) (fxand e1 31)))
+             (e2 (i64-vec-ref tab (fx+ i 2)))
+             (v2 (fxor (fxand (fxshl e2 1) -64) (fxand e2 31)))
+             (e3 (i64-vec-ref tab (fx+ i 3)))
+             (v3 (fxor (fxand (fxshl e3 1) -64) (fxand e3 31)))
+             (d (fxshl i 2))
+             ((d1 !u8-vec) (u8-vec-set-u64 dst d (fxor v0 (fxshl v1 32)))))
+        (pack-jh-unfused! tab (fx+ i 4) (u8-vec-set-u64 d1 (fx+ d 8) (fxor v2 (fxshl v3 32)))))))
 
   ;; Loops progressive AC restart intervals [blk0..min(nblks,blk0+dri)) through R5 flt=19 mode=0/1 with SIMD RST sync.
   (def- prog-ac-r5-dri-loop! ((data str) (end i64) (pos i64) (htab u8-vec) (mode i64) (prm i64)

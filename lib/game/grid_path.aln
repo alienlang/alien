@@ -7,43 +7,54 @@
 (module game.grid_path
   (export grid-bfs-next-step grid-bfs-reachable?)
 
+  ;; True iff grid dimensions fit in 4096 cells and cells has at least w*h bytes.
   (def- grid-valid? ((w i64) (h i64) (cells u8-vec)) -> bool
     (and (fx> w 0) (fx> h 0)
          (fx<= w 4096) (fx<= h 4096)
          (fx<= (fx* w h) 4096)
          (fx>= (len cells) (fx* w h))))
 
+  ;; True iff (x, y) lies inside [0, w) x [0, h).
   (def- in-bounds? ((w i64) (h i64) (x i64) (y i64)) -> bool
     (and (fx>= x 0) (fx< x w) (fx>= y 0) (fx< y h)))
 
-  ;; Enqueue walkable unvisited neighbor index `ni` with packed `(nx << 12) | ni` into affine workspace `buf`
-  ;; (`[0..n)` = parents, `[n..2n)` = BFS queue, slot `[2n]` = tail); zero boxed bools, zero fx/ division.
-  (def- try-enq-ent ((n i64) (cells u8-vec) (cur i64) (ni i64) (ent i64) (buf !i32-vec)) -> !i32-vec
-    (if (and (fx= (u8-vec-ref cells ni) 0) (fx= (i32-vec-ref buf ni) -1))
-      (let* ((tail-idx (fxshl n 1))
-             (tail (i32-vec-ref buf tail-idx))
-             ((b1 !i32-vec) (i32-vec-set buf ni cur))
-             ((b2 !i32-vec) (i32-vec-set b1 (fx+ n tail) ent)))
-        (i32-vec-set b2 tail-idx (fx+ tail 1)))
-      buf))
+  ;; Inline enqueue macro into single affine !u8-vec buf using direct byte-offset tail at buf[t-off] (step +4, zero shift/add).
+  (defmacro try-enq-m (cond-expr buf t-off ni ent)
+    `(if ,cond-expr
+       (let ((ni# ,ni))
+         (if (fx= (u8-vec-ref ,buf ni#) 0)
+           (let* ((qt# (u8-vec-u32-at ,buf ,t-off))
+                  ((b1# !u8-vec) (u8-vec-set ,buf ni# 1))
+                  ((b2# !u8-vec) (u8-vec-set-u32 b1# qt# ,ent)))
+             (u8-vec-set-u32 b2# ,t-off (fx+ qt# 4)))
+           ,buf))
+       ,buf))
 
-  ;; Division-free reverse BFS starting at goal (tx, ty) until start index si is discovered or queue empties.
-  ;; Queue entries pack (cx << 12) | idx (both < 4096) so popped cells need zero fx/ division or fx* multiply!
-  (def- bfs-loop ((w i64) (lim-d i64) (w1 i64) (n i64) (cells u8-vec) (si i64)
-                  (buf !i32-vec) (head i64)) -> i64
-    (if (fx>= head (i32-vec-ref buf (fxshl n 1)))
+  ;; 4-parameter register-only division-free reverse BFS from goal (tx, ty) returning the exact first step from si.
+  ;; buf[0..n) = visited|walls (copied from cells; 0 = walkable & unvisited), buf[qbase..t-off) = byte-indexed queue,
+  ;; buf[t-off..+4) = direct byte-offset tail (step +4); early-exits when popped cur is adjacent to walkable unvisited si.
+  ;; geom packs w[0..12] | (n - w)[13..24] | si[25..36].
+  (def- bfs-loop ((buf !u8-vec) (qh i64) (t-off i64) (geom i64)) -> i64
+    (if (fx>= qh (u8-vec-u32-at buf t-off))
       -1
-      (let* ((ent (i32-vec-ref buf (fx+ n head)))
-             (cur (fxand ent 4095)))
-        (if (fx= cur si)
-          (i32-vec-ref buf si)
-          (let* ((cx (fxshr ent 12))
+      (let* ((ent (u8-vec-u32-at buf qh))
+             (cur (fxand ent 4095))
+             (cx (fxshr ent 12))
+             (w (fxand geom 8191))
+             (w1 (fx- w 1))
+             (si (fxshr geom 25))
+             (d (fx- cur si)))
+        (if (or (fx= d w) (fx= d (fx- 0 w))
+                (and (fx= d 1) (fx> cx 0))
+                (and (fx= d -1) (fx< cx w1)))
+          cur
+          (let* ((lim-d (fxand (fxshr geom 13) 4095))
                  (cx-hi (fxand ent -4096))
-                 ((b1 !i32-vec) (if (fx>= cur w) (try-enq-ent n cells cur (fx- cur w) (fxor cx-hi (fx- cur w)) buf) buf))
-                 ((b2 !i32-vec) (if (fx< cur lim-d) (try-enq-ent n cells cur (fx+ cur w) (fxor cx-hi (fx+ cur w)) b1) b1))
-                 ((b3 !i32-vec) (if (fx> cx 0) (try-enq-ent n cells cur (fx- cur 1) (fxor (fx- cx-hi 4096) (fx- cur 1)) b2) b2))
-                 ((b4 !i32-vec) (if (fx< cx w1) (try-enq-ent n cells cur (fx+ cur 1) (fxor (fx+ cx-hi 4096) (fx+ cur 1)) b3) b3)))
-            (bfs-loop w lim-d w1 n cells si b4 (fx+ head 1)))))))
+                 ((b1 !u8-vec) (try-enq-m (fx>= cur w) buf t-off (fx- cur w) (fxor cx-hi (fx- cur w))))
+                 ((b2 !u8-vec) (try-enq-m (fx< cur lim-d) b1 t-off (fx+ cur w) (fxor cx-hi (fx+ cur w))))
+                 ((b3 !u8-vec) (try-enq-m (fx> cx 0) b2 t-off (fx- cur 1) (fxor (fx- cx-hi 4096) (fx- cur 1))))
+                 ((b4 !u8-vec) (try-enq-m (fx< cx w1) b3 t-off (fx+ cur 1) (fxor (fx+ cx-hi 4096) (fx+ cur 1)))))
+            (bfs-loop b4 (fx+ qh 4) t-off geom))))))
 
   ;; Compute exact shortest-path next cardinal cell (nx, ny) from (sx, sy) toward (tx, ty).
   ;; Returns (values found nx ny).
@@ -63,11 +74,14 @@
           ((fx= si ti)
            (values t sx sy))
           (t
-           (let* (((b0 !i32-vec) (i32-vec-make (fx+ (fxshl n 1) 1) -1))
-                  ((b1 !i32-vec) (i32-vec-set b0 ti ti))
-                  ((b2 !i32-vec) (i32-vec-set b1 n (fxor (fxshl tx 12) ti)))
-                  ((b3 !i32-vec) (i32-vec-set b2 (fxshl n 1) 1))
-                  (nxt (bfs-loop w (fx- n w) (fx- w 1) n cells si b3 0)))
+           (let* ((qbase (fxand (fx+ n 3) -4))
+                  (t-off (fx+ qbase (fxshl n 2)))
+                  ((b0 !u8-vec) (u8-vec-copy (u8-vec-make (fx+ t-off 4) 0) 0 cells 0 n))
+                  ((b1 !u8-vec) (u8-vec-set b0 ti 1))
+                  ((b2 !u8-vec) (u8-vec-set-u32 b1 qbase (fxor (fxshl tx 12) ti)))
+                  ((b3 !u8-vec) (u8-vec-set-u32 b2 t-off (fx+ qbase 4)))
+                  (geom (fxor w (fxor (fxshl (fx- n w) 13) (fxshl si 25))))
+                  (nxt (bfs-loop b3 qbase t-off geom)))
              (if (fx< nxt 0)
                (values nil sx sy)
                (let ((ny (fx/ nxt w)))

@@ -33,16 +33,16 @@
            (ur (f64* rs p)))
       (not (f64> (f64+ (f64* ux ux) (f64* uy uy)) (f64* ur ur)))))
 
-  ;; Clamps finite coordinate c into [lo, lo + span] without overflowing lo + span.
+  ;; Clamps finite coordinate c into [lo, lo + span] without overflowing (if lo+span is +Inf, c > +Inf is false).
   (def- clamp-span ((c f64) (lo f64) (span f64)) -> f64
-    (let ((hi (f64+ lo span)))
-      (cond
-        ((f64< c lo) lo)
-        ((and (f64= (f64- hi hi) 0.0) (f64> c hi)) hi)
-        (t c))))
+    (if (f64< c lo)
+      lo
+      (let ((hi (f64+ lo span)))
+        (if (f64> c hi) hi c))))
 
-  ;; Resolves circle-AABB hit when d^2 or r^2 overflowed or underflowed f64 on extreme finite inputs.
-  (def- circle-aabb-scaled ((cx f64) (cy f64) (r f64) (rx f64) (ry f64) (rw f64) (rh f64) (qx f64) (qy f64)) -> CircleAabbHit
+  ;; Unboxed (values hit nx ny pen) scaled resolver for extreme finite inputs (keeps CircleAabbHit SROA-eligible!).
+  (def- circle-aabb-scaled-mv ((cx f64) (cy f64) (r f64) (rx f64) (ry f64) (rw f64) (rh f64) (qx f64) (qy f64))
+      -> (values bool f64 f64 f64)
     (let* ((dx0 (f64- cx qx))
            (dy0 (f64- cy qy))
            (ov (or (not (f64= (f64- dx0 dx0) 0.0)) (not (f64= (f64- dy0 dy0) 0.0))))
@@ -58,13 +58,13 @@
            (ur (f64* rs p))
            (u2 (f64+ (f64* ux ux) (f64* uy uy))))
       (cond
-        ((f64> u2 (f64* ur ur)) (make-circleaabbhit nil 0.0 0.0 0.0))
+        ((f64> u2 (f64* ur ur)) (values nil 0.0 0.0 0.0))
         ((f64> dm 0.0)
          (let* ((vx (f64/ dx dm))
                 (vy (f64/ dy dm))
                 (vl (f64sqrt (f64+ (f64* vx vx) (f64* vy vy))))
                 (ul (f64sqrt u2)))
-           (make-circleaabbhit t
+           (values t
              (gcore/ag-clean-f64 (f64/ vx vl))
              (gcore/ag-clean-f64 (f64/ vy vl))
              (gcore/ag-clean-f64 (f64* k (f64/ (f64- ur ul) p))))))
@@ -86,23 +86,45 @@
            (cond
              ((f64< mx my)
               (if (f64< dl dr)
-                (make-circleaabbhit t -1.0 0.0 (gcore/ag-clean-f64 (f64* ke (f64+ re dl))))
-                (make-circleaabbhit t 1.0 0.0 (gcore/ag-clean-f64 (f64* ke (f64+ re dr))))))
+                (values t -1.0 0.0 (gcore/ag-clean-f64 (f64* ke (f64+ re dl))))
+                (values t 1.0 0.0 (gcore/ag-clean-f64 (f64* ke (f64+ re dr))))))
              ((f64< dt db)
-              (make-circleaabbhit t 0.0 -1.0 (gcore/ag-clean-f64 (f64* ke (f64+ re dt)))))
+              (values t 0.0 -1.0 (gcore/ag-clean-f64 (f64* ke (f64+ re dt)))))
              (t
-              (make-circleaabbhit t 0.0 1.0 (gcore/ag-clean-f64 (f64* ke (f64+ re db)))))))))))
+              (values t 0.0 1.0 (gcore/ag-clean-f64 (f64* ke (f64+ re db)))))))))))
 
-  ;; Tests circle (cx, cy, r) against axis-aligned box [rx, rx+rw] x [ry, ry+rh].
-  ;; Returns unit contact normal (nx, ny) pointing out of the box toward the circle center.
-  ;; Fails closed to no-hit on non-finite inputs or negative radius/extents (single IEEE sum-of-(x-x) finite check).
-  (def circle-aabb-test ((cx f64) (cy f64) (r f64) (rx f64) (ry f64) (rw f64) (rh f64)) -> CircleAabbHit
+  ;; Unboxed (values hit nx ny pen) center-inside-box resolver (keeps circle-aabb-test compact for caller SROA).
+  (def- circle-aabb-inside-mv ((cx f64) (cy f64) (r f64) (rx f64) (ry f64) (rw f64) (rh f64) (qx f64) (qy f64))
+      -> (values bool f64 f64 f64)
+    (let* ((dl (f64- cx rx))
+           (dr (f64- (f64+ rx rw) cx))
+           (dt (f64- cy ry))
+           (db (f64- (f64+ ry rh) cy)))
+      (if (or (not (f64= (f64- dl dl) 0.0)) (not (f64= (f64- dr dr) 0.0))
+              (not (f64= (f64- dt dt) 0.0)) (not (f64= (f64- db db) 0.0)))
+        (circle-aabb-scaled-mv cx cy r rx ry rw rh qx qy)
+        (let ((mx (if (f64< dl dr) dl dr))
+              (my (if (f64< dt db) dt db)))
+          (cond
+            ((f64< mx my)
+             (if (f64< dl dr)
+               (values t -1.0 0.0 (gcore/ag-clean-f64 (f64+ r dl)))
+               (values t 1.0 0.0 (gcore/ag-clean-f64 (f64+ r dr)))))
+            ((f64< dt db)
+             (values t 0.0 -1.0 (gcore/ag-clean-f64 (f64+ r dt))))
+            (t
+             (values t 0.0 1.0 (gcore/ag-clean-f64 (f64+ r db)))))))))
+
+  ;; Unboxed cold exact finiteness check when fast sum overflowed on extreme (~1e308) finite inputs.
+  ;; Once finiteness and sign checks pass, runs the exact same normal-vs-scaled path as the fast branch.
+  (def- circle-aabb-cold-mv ((cx f64) (cy f64) (r f64) (rx f64) (ry f64) (rw f64) (rh f64))
+      -> (values bool f64 f64 f64)
     (if (or (not (f64= (f64+ (f64+ (f64- cx cx) (f64- cy cy))
                              (f64+ (f64- r r) (f64+ (f64+ (f64- rx rx) (f64- ry ry))
                                                     (f64+ (f64- rw rw) (f64- rh rh)))))
                        0.0))
             (f64< r 0.0) (f64< rw 0.0) (f64< rh 0.0))
-      (make-circleaabbhit nil 0.0 0.0 0.0)
+      (values nil 0.0 0.0 0.0)
       (let* ((qx (clamp-span cx rx rw))
              (qy (clamp-span cy ry rh))
              (dx (f64- cx qx))
@@ -110,39 +132,77 @@
              (d2 (f64+ (f64* dx dx) (f64* dy dy)))
              (r2 (f64* r r)))
         (cond
-          ((and (f64> d2 r2) (not (f64< r2 1.0e-300)))
-           (make-circleaabbhit nil 0.0 0.0 0.0))
+          ((and (f64> d2 r2) (not (f64< r2 1.0e-300))) (values nil 0.0 0.0 0.0))
           ((or (f64< r2 1.0e-300) (f64> r2 1.7976931348623157e308))
-           (circle-aabb-scaled cx cy r rx ry rw rh qx qy))
+           (circle-aabb-scaled-mv cx cy r rx ry rw rh qx qy))
           (t
            (let ((d (if (f64> d2 0.0) (f64sqrt d2) 0.0)))
              (if (f64> d 1.0e-6)
-               (make-circleaabbhit t
-                 (gcore/ag-clean-f64 (f64/ dx d))
-                 (gcore/ag-clean-f64 (f64/ dy d))
-                 (gcore/ag-clean-f64 (f64- r d)))
-               ;; Center inside box: resolve along shallowest penetration axis (use scaled path if edges overflow f64).
-               (let* ((dl (f64- cx rx))
-                      (dr (f64- (f64+ rx rw) cx))
-                      (dt (f64- cy ry))
-                      (db (f64- (f64+ ry rh) cy)))
-                 (if (or (not (f64= (f64- dl dl) 0.0)) (not (f64= (f64- dr dr) 0.0))
-                         (not (f64= (f64- dt dt) 0.0)) (not (f64= (f64- db db) 0.0)))
-                   (circle-aabb-scaled cx cy r rx ry rw rh qx qy)
-                   (let ((mx (if (f64< dl dr) dl dr))
-                         (my (if (f64< dt db) dt db)))
-                     (cond
-                       ((f64< mx my)
-                        (if (f64< dl dr)
-                          (make-circleaabbhit t -1.0 0.0 (gcore/ag-clean-f64 (f64+ r dl)))
-                          (make-circleaabbhit t 1.0 0.0 (gcore/ag-clean-f64 (f64+ r dr)))))
-                       ((f64< dt db)
-                        (make-circleaabbhit t 0.0 -1.0 (gcore/ag-clean-f64 (f64+ r dt))))
-                       (t
-                        (make-circleaabbhit t 0.0 1.0 (gcore/ag-clean-f64 (f64+ r db)))))))))))))))
+               (values t (clean-unit (f64/ dx d)) (clean-unit (f64/ dy d)) (clean-pos (f64- r d)))
+               (circle-aabb-inside-mv cx cy r rx ry rw rh qx qy))))))))
 
-  ;; Circle-circle overlap predicate; fails closed on non-finite coordinates or negative radii.
-  (def circle-circle-hit? ((x0 f64) (y0 f64) (r0 f64) (x1 f64) (y1 f64) (r1 f64)) -> bool
+  ;; Inline tiny-floor normalization for finite unit normal components in [-1, 1].
+  (def- clean-unit ((v f64)) -> f64
+    (if (and (f64> v -1.0e-30) (f64< v 1.0e-30)) 0.0 v))
+
+  ;; Inline domain clamp for finite non-negative penetration depth.
+  (def- clean-pos ((v f64)) -> f64
+    (cond ((f64< v 1.0e-30) 0.0) ((f64> v 1.0e6) 1.0e6) (t v)))
+
+  ;; Inline fast domain clean for finite values in [-1e6, 1e6] (matches game.core/ag-clean-f64 bit-for-bit).
+  (def- clean-f64-fast ((x f64)) -> f64
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (if (and (f64> ax 1.0e-30) (f64< ax 1.0e6))
+        x
+        (gcore/ag-clean-f64 x))))
+
+  ;; Tests circle (cx, cy, r) against axis-aligned box [rx, rx+rw] x [ry, ry+rh].
+  ;; All normal paths (no-hit, exterior hit, interior hit) construct CircleAabbHit directly so caller SROA eliminates 100% of allocations!
+  (def circle-aabb-test ((cx f64) (cy f64) (r f64) (rx f64) (ry f64) (rw f64) (rh f64)) -> CircleAabbHit
+    (let ((s (f64+ (f64+ (f64+ cx cy) (f64+ r rx)) (f64+ ry (f64+ rw rh)))))
+      (cond
+        ((not (f64= (f64- s s) 0.0))
+         (mv-let (h nx ny pen) (circle-aabb-cold-mv cx cy r rx ry rw rh) (make-circleaabbhit h nx ny pen)))
+        ((or (f64< r 0.0) (f64< rw 0.0) (f64< rh 0.0))
+         (make-circleaabbhit nil 0.0 0.0 0.0))
+        (t
+         (let* ((qx (clamp-span cx rx rw))
+                (qy (clamp-span cy ry rh))
+                (dx (f64- cx qx))
+                (dy (f64- cy qy))
+                (d2 (f64+ (f64* dx dx) (f64* dy dy)))
+                (r2 (f64* r r)))
+           (cond
+             ((and (f64> d2 r2) (not (f64< r2 1.0e-300)))
+              (make-circleaabbhit nil 0.0 0.0 0.0))
+             ((or (f64< r2 1.0e-300) (f64> r2 1.7976931348623157e308))
+              (mv-let (h nx ny pen) (circle-aabb-scaled-mv cx cy r rx ry rw rh qx qy) (make-circleaabbhit h nx ny pen)))
+             (t
+              (let ((d (if (f64> d2 0.0) (f64sqrt d2) 0.0)))
+                (if (f64> d 1.0e-6)
+                  (make-circleaabbhit t (clean-unit (f64/ dx d)) (clean-unit (f64/ dy d)) (clean-pos (f64- r d)))
+                  (let* ((dl (f64- cx rx))
+                         (dr (f64- (f64+ rx rw) cx))
+                         (dt (f64- cy ry))
+                         (db (f64- (f64+ ry rh) cy))
+                         (es (f64+ (f64+ dl dr) (f64+ dt db))))
+                    (if (not (f64= (f64- es es) 0.0))
+                      (mv-let (h nx ny pen) (circle-aabb-inside-mv cx cy r rx ry rw rh qx qy) (make-circleaabbhit h nx ny pen))
+                      (let ((mx (if (f64< dl dr) dl dr))
+                            (my (if (f64< dt db) dt db)))
+                        (cond
+                          ((f64< mx my)
+                           (if (f64< dl dr)
+                             (make-circleaabbhit t -1.0 0.0 (clean-pos (f64+ r dl)))
+                             (make-circleaabbhit t 1.0 0.0 (clean-pos (f64+ r dr)))))
+                          ((f64< dt db)
+                           (make-circleaabbhit t 0.0 -1.0 (clean-pos (f64+ r dt))))
+                          (t
+                           (make-circleaabbhit t 0.0 1.0 (clean-pos (f64+ r db)))))))))))))))))
+
+  ;; Cold exact finiteness check for circle-circle-hit? when fast sum overflows on extreme (~1e308) finite inputs.
+  ;; Routes through the exact same normal rs2 check as the fast branch before falling back to scaled-dist-le?.
+  (def- circle-circle-cold? ((x0 f64) (y0 f64) (r0 f64) (x1 f64) (y1 f64) (r1 f64)) -> bool
     (if (or (not (f64= (f64+ (f64+ (f64- x0 x0) (f64- y0 y0))
                              (f64+ (f64- r0 r0) (f64+ (f64- x1 x1) (f64+ (f64- y1 y1) (f64- r1 r1)))))
                        0.0))
@@ -157,9 +217,25 @@
           (scaled-dist-le? x0 y0 x1 y1 r0 r1)
           (not (f64> d2 rs2))))))
 
-  ;; Axis-aligned box overlap predicate; fails closed on non-finite coordinates or negative extents.
-  (def aabb-aabb-hit? ((x0 f64) (y0 f64) (w0 f64) (h0 f64)
-                       (x1 f64) (y1 f64) (w1 f64) (h1 f64)) -> bool
+  ;; Circle-circle overlap predicate; fails closed on non-finite coordinates or negative radii.
+  (def circle-circle-hit? ((x0 f64) (y0 f64) (r0 f64) (x1 f64) (y1 f64) (r1 f64)) -> bool
+    (let ((s (f64+ (f64+ (f64+ x0 y0) (f64+ r0 x1)) (f64+ y1 r1))))
+      (cond
+        ((not (f64= (f64- s s) 0.0)) (circle-circle-cold? x0 y0 r0 x1 y1 r1))
+        ((or (f64< r0 0.0) (f64< r1 0.0)) nil)
+        (t
+         (let* ((dx (f64- x1 x0))
+                (dy (f64- y1 y0))
+                (rs (f64+ r0 r1))
+                (d2 (f64+ (f64* dx dx) (f64* dy dy)))
+                (rs2 (f64* rs rs)))
+           (if (or (f64< rs2 1.0e-300) (f64> rs2 1.7976931348623157e308))
+             (scaled-dist-le? x0 y0 x1 y1 r0 r1)
+             (not (f64> d2 rs2))))))))
+
+  ;; Cold exact finiteness check for aabb-aabb-hit? when fast sum overflows on extreme (~1e308) finite inputs.
+  (def- aabb-aabb-cold? ((x0 f64) (y0 f64) (w0 f64) (h0 f64)
+                         (x1 f64) (y1 f64) (w1 f64) (h1 f64)) -> bool
     (if (or (not (f64= (f64+ (f64+ (f64+ (f64- x0 x0) (f64- y0 y0)) (f64+ (f64- w0 w0) (f64- h0 h0)))
                              (f64+ (f64+ (f64- x1 x1) (f64- y1 y1)) (f64+ (f64- w1 w1) (f64- h1 h1))))
                        0.0))
@@ -170,14 +246,29 @@
            (not (f64> y0 (f64+ y1 h1)))
            (not (f64> y1 (f64+ y0 h0))))))
 
+  ;; Axis-aligned box overlap predicate; fails closed on non-finite coordinates or negative extents.
+  (def aabb-aabb-hit? ((x0 f64) (y0 f64) (w0 f64) (h0 f64)
+                       (x1 f64) (y1 f64) (w1 f64) (h1 f64)) -> bool
+    (let ((s (f64+ (f64+ (f64+ x0 y0) (f64+ w0 h0)) (f64+ (f64+ x1 y1) (f64+ w1 h1)))))
+      (cond
+        ((not (f64= (f64- s s) 0.0)) (aabb-aabb-cold? x0 y0 w0 h0 x1 y1 w1 h1))
+        ((or (f64< w0 0.0) (f64< h0 0.0) (f64< w1 0.0) (f64< h1 0.0)) nil)
+        (t
+         (and (not (f64> x0 (f64+ x1 w1)))
+              (not (f64> x1 (f64+ x0 w0)))
+              (not (f64> y0 (f64+ y1 h1)))
+              (not (f64> y1 (f64+ y0 h0))))))))
+
+  ;; Reflect velocity X component across contact normal (nx, ny) when moving into surface.
   (def reflect-axis-vx ((vx f64) (vy f64) (nx f64) (ny f64)) -> f64
     (let ((dot (f64+ (f64* vx nx) (f64* vy ny))))
       (if (f64< dot 0.0)
-        (gcore/ag-clean-f64 (f64- vx (f64* 2.0 (f64* dot nx))))
-        (gcore/ag-clean-f64 vx))))
+        (clean-f64-fast (f64- vx (f64* 2.0 (f64* dot nx))))
+        (clean-f64-fast vx))))
 
+  ;; Reflect velocity Y component across contact normal (nx, ny) when moving into surface.
   (def reflect-axis-vy ((vx f64) (vy f64) (nx f64) (ny f64)) -> f64
     (let ((dot (f64+ (f64* vx nx) (f64* vy ny))))
       (if (f64< dot 0.0)
-        (gcore/ag-clean-f64 (f64- vy (f64* 2.0 (f64* dot ny))))
-        (gcore/ag-clean-f64 vy)))))
+        (clean-f64-fast (f64- vy (f64* 2.0 (f64* dot ny))))
+        (clean-f64-fast vy)))))

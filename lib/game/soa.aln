@@ -117,14 +117,14 @@
           (coords-need-safe-chase? ex ey (fx+ i 1) n)
           t))))
 
-  ;; Pass 2 (G1): Pure read-only 4x-unrolled fast-reject hit scan (zero XMM spills, 4-way FP ILP); only writes on rare hits!
+  ;; Pass 2 (G1): Pure read-only 4x-unrolled fast-reject hit scan (zero XMM spills, zero movdqa copies); only writes on rare hits!
   (def- find-next-hit ((ex &f64-vec) (ey &f64-vec) (px f64) (py f64) (hr2 f64) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 4) n)
-       (let* ((dx0 (f64- px (f64-vec-ref ex i))) (dy0 (f64- py (f64-vec-ref ey i)))
-              (i1 (fx+ i 1)) (dx1 (f64- px (f64-vec-ref ex i1))) (dy1 (f64- py (f64-vec-ref ey i1)))
-              (i2 (fx+ i 2)) (dx2 (f64- px (f64-vec-ref ex i2))) (dy2 (f64- py (f64-vec-ref ey i2)))
-              (i3 (fx+ i 3)) (dx3 (f64- px (f64-vec-ref ex i3))) (dy3 (f64- py (f64-vec-ref ey i3))))
+       (let* ((dx0 (f64- (f64-vec-ref ex i) px)) (dy0 (f64- (f64-vec-ref ey i) py))
+              (i1 (fx+ i 1)) (dx1 (f64- (f64-vec-ref ex i1) px)) (dy1 (f64- (f64-vec-ref ey i1) py))
+              (i2 (fx+ i 2)) (dx2 (f64- (f64-vec-ref ex i2) px)) (dy2 (f64- (f64-vec-ref ey i2) py))
+              (i3 (fx+ i 3)) (dx3 (f64- (f64-vec-ref ex i3) px)) (dy3 (f64- (f64-vec-ref ey i3) py)))
          (cond
            ((f64< (f64+ (f64* dx0 dx0) (f64* dy0 dy0)) hr2) i)
            ((f64< (f64+ (f64* dx1 dx1) (f64* dy1 dy1)) hr2) i1)
@@ -132,7 +132,7 @@
            ((f64< (f64+ (f64* dx3 dx3) (f64* dy3 dy3)) hr2) i3)
            (t (find-next-hit ex ey px py hr2 (fx+ i 4) n)))))
       ((fx< i n)
-       (let* ((dx (f64- px (f64-vec-ref ex i))) (dy (f64- py (f64-vec-ref ey i))))
+       (let* ((dx (f64- (f64-vec-ref ex i) px)) (dy (f64- (f64-vec-ref ey i) py)))
          (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) hr2)
            i
            (find-next-hit ex ey px py hr2 (fx+ i 1) n))))
@@ -234,7 +234,7 @@
                     (f64-vec-set vx i fvx) (f64-vec-set vy i fvy)
                     dt gdt rad maxx (fx+ i 1) n))))
 
-  ;; Step 2: Pure READ-ONLY leaf inner scan with 1D loop-versioned BCE (zero per-iter bounds checks);
+  ;; Step 2: Pure READ-ONLY leaf inner scan with 1D loop-versioned BCE (zero per-iter bounds checks, Wasm32 f64x2 SIMD128);
   ;; the rare `d2 > 1e-8` coincidence guard runs in `resolve-i-pairs` only on hits (<1%).
   (def- find-next-pair ((cx &f64-vec) (cy &f64-vec) (xi f64) (yi f64) (r2 f64) (j i64) (n i64)) -> i64
     (if (fx>= j n) -1

@@ -39,26 +39,32 @@
       (fxor (fxshl (fxand g 255) 16)
         (fxor (fxshl (fxand b 255) 8) (fxand a 255)))))
 
-  ;; Multiply RGB of packed 0xRRGGBBAA by lighting scalar k in [0, 2], preserving alpha.
-  (def m3-shade-rgba ((rgba i64) (k f64)) -> i64
-    (m3-shade-specular rgba k 0.0 0))
-
-  ;; Compute one specular + Fresnel rim RGBA channel at bit shift `sh` (`24`, `16`, or `8`).
-  (def- spec-ch ((rgba i64) (rim-rgba i64) (sh i64) (diff f64) (s2 f64) (bias f64)) -> i64
+  ;; Compute one specular + Fresnel rim RGBA channel at bit shift `sh` (`24`, `16`, or `8`), inline f64 conversion.
+  (def- spec-ch ((rgba i64) (rim-rgba i64) (sh i64) (ds f64) (s2 f64) (bias f64)) -> i64
     (if (fx< sh 0)
-      (spec-ch rgba rim-rgba 0 diff s2 bias)
-      (let* ((base (f64* (gcore/ag-i64->f64 (fxand (fxshr rgba sh) 255)) (f64* diff 0.00392156862745098)))
-             (rm (f64* (gcore/ag-i64->f64 (fxand (fxshr rim-rgba sh) 255)) 0.00392156862745098)))
+      (spec-ch rgba rim-rgba 0 ds s2 bias)
+      (let* ((base (f64* (f64 (fxand (fxshr rgba sh) 255)) ds))
+             (rm (f64* (f64 (fxand (fxshr rim-rgba sh) 255)) 0.00392156862745098)))
         (ch-byte (f64+ base (f64* (f64+ rm bias) s2))))))
 
-  ;; Metallic Blinn-Phong specular highlight + Fresnel rim blend over base color.
+  ;; Multiply RGB of packed 0xRRGGBBAA by lighting scalar k in [0, 2], preserving alpha (zero specular overhead).
+  (def m3-shade-rgba ((rgba i64) (k f64)) -> i64
+    (let ((ds (f64* k 0.00392156862745098)))
+      (m3-pack-rgba
+        (ch-byte (f64* (f64 (fxand (fxshr rgba 24) 255)) ds))
+        (ch-byte (f64* (f64 (fxand (fxshr rgba 16) 255)) ds))
+        (ch-byte (f64* (f64 (fxand (fxshr rgba 8) 255)) ds))
+        (fxand rgba 255))))
+
+  ;; Metallic Blinn-Phong specular highlight + Fresnel rim blend over base color (hoisted dscale, compact Wasm32).
   (def m3-shade-specular ((rgba i64) (diff f64) (spec f64) (rim-rgba i64)) -> i64
     (let* ((s (m3-clamp01 spec))
-           (s2 (f64* s s)))
+           (s2 (f64* s s))
+           (ds (f64* diff 0.00392156862745098)))
       (m3-pack-rgba
-        (spec-ch rgba rim-rgba 24 diff s2 0.35)
-        (spec-ch rgba rim-rgba 16 diff s2 0.35)
-        (spec-ch rgba rim-rgba 8 diff s2 0.4)
+        (spec-ch rgba rim-rgba 24 ds s2 0.35)
+        (spec-ch rgba rim-rgba 16 ds s2 0.35)
+        (spec-ch rgba rim-rgba 8 ds s2 0.4)
         (fxand rgba 255))))
 
   ;; Quaternion-derived pitch foreshortening for banking 3D starfighter attitude.
@@ -68,15 +74,15 @@
            (cos-p (f64- (f64* qw qw) (f64* qx qx))))
       (f64* ly (f64+ 0.72 (f64* 0.28 cos-p)))))
 
-  ;; Blend packed RGBA toward fog RGBA by t in [0, 1] (single inline call, zero 3x fog-ch call overhead).
+  ;; Blend packed RGBA toward fog RGBA by t in [0, 1] (inline cvtsi2sd, zero cross-module ag-i64->f64 calls).
   (def m3-fog-rgba ((rgba i64) (fog i64) (t f64)) -> i64
     (let* ((u (m3-clamp01 t))
-           (r (f64->int (m3-lerp (gcore/ag-i64->f64 (fxand (fxshr rgba 24) 255))
-                                 (gcore/ag-i64->f64 (fxand (fxshr fog 24) 255)) u)))
-           (g (f64->int (m3-lerp (gcore/ag-i64->f64 (fxand (fxshr rgba 16) 255))
-                                 (gcore/ag-i64->f64 (fxand (fxshr fog 16) 255)) u)))
-           (b (f64->int (m3-lerp (gcore/ag-i64->f64 (fxand (fxshr rgba 8) 255))
-                                 (gcore/ag-i64->f64 (fxand (fxshr fog 8) 255)) u))))
+           (r (f64->int (m3-lerp (f64 (fxand (fxshr rgba 24) 255))
+                                 (f64 (fxand (fxshr fog 24) 255)) u)))
+           (g (f64->int (m3-lerp (f64 (fxand (fxshr rgba 16) 255))
+                                 (f64 (fxand (fxshr fog 16) 255)) u)))
+           (b (f64->int (m3-lerp (f64 (fxand (fxshr rgba 8) 255))
+                                 (f64 (fxand (fxshr fog 8) 255)) u))))
       (m3-pack-rgba r g b (fxand rgba 255))))
 
   ;; Roll-rotate (x, y) around camera Z axis by cos/sin of roll angle.
@@ -99,12 +105,11 @@
     (let ((ry (m3-rot-y wx wy cr sr)))
       (f64- cy (f64* ry (m3-proj-s z focal)))))
 
-  ;; Emit a filled 2-triangle quad from 4 screen-space vertices.
+  ;; Emit a filled 2-triangle quad from 4 screen-space vertices as one fused 64-byte AGDL chunk.
   (def m3-emit-quad ((db gdraw/AgDrawBuf) (flags i64)
                      (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                      (x2 f64) (y2 f64) (x3 f64) (y3 f64) (rgba i64)) -> gdraw/AgDrawBuf
-    (let ((d1 (gdraw/agdl-tri db flags x0 y0 x1 y1 x2 y2 rgba)))
-      (gdraw/agdl-tri d1 flags x0 y0 x2 y2 x3 y3 rgba)))
+    (gdraw/agdl-quad db flags x0 y0 x1 y1 x2 y2 x3 y3 rgba))
 
   ;; Non-inlined checked `f64-vec` accessors: unreachable length barrier keeps one bounds-check copy across math3d.
   (def- fref ((v f64-vec) (i i64)) -> f64
@@ -159,18 +164,17 @@
                (d5 (gdraw/agdl-line d4 1 frtx frty frbx frby lw c-rim)))
           (gdraw/agdl-line d5 1 fltx flty flbx flby lw c-rim)))))
 
-  ;; Emit a spinning 3D octagonal holographic warp gate at (gx, gy, gz) with radius r.
+  ;; Emit a spinning 3D octagonal holographic warp gate at (gx, gy, gz) with radius r (hoisted inner radius ri).
   (def- emit-gate-loop ((db gdraw/AgDrawBuf) (k i64)
-                        (gx f64) (gy f64) (sc f64) (r f64) (ang f64)
+                        (gx f64) (gy f64) (sc f64) (r f64) (ri f64) (ang f64)
                         (cx f64) (cy f64) (cr f64) (sr f64)
                         (c-ring i64) (c-glow i64) (lw f64)) -> gdraw/AgDrawBuf
     (if (fx>= k 8)
       db
-      (let* ((a0 (f64+ ang (f64* (gcore/ag-i64->f64 k) 0.7853981633974483)))
+      (let* ((a0 (f64+ ang (f64* (f64 k) 0.7853981633974483)))
              (a1 (f64+ a0 0.7853981633974483))
              (c0 (gcore/ag-cos a0)) (s0 (gcore/ag-sin a0))
              (c1 (gcore/ag-cos a1)) (s1 (gcore/ag-sin a1))
-             (ri (f64* r 0.78))
              (wx0 (f64+ gx (f64* c0 r))) (wy0 (f64+ gy (f64* s0 r)))
              (wx1 (f64+ gx (f64* c1 r))) (wy1 (f64+ gy (f64* s1 r)))
              (ix0 (f64+ gx (f64* c0 ri))) (iy0 (f64+ gy (f64* s0 ri)))
@@ -181,7 +185,7 @@
              (qx1 (px-sc ix1 iy1 sc cx cr sr)) (qy1 (py-sc ix1 iy1 sc cy cr sr))
              (d1 (m3-emit-quad db 1 px0 py0 px1 py1 qx1 qy1 qx0 qy0 c-glow))
              (d2 (gdraw/agdl-line d1 1 px0 py0 px1 py1 lw c-ring)))
-        (emit-gate-loop d2 (fx+ k 1) gx gy sc r ang cx cy cr sr c-ring c-glow lw))))
+        (emit-gate-loop d2 (fx+ k 1) gx gy sc r ri ang cx cy cr sr c-ring c-glow lw))))
 
   (def m3-emit-octa-gate ((db gdraw/AgDrawBuf)
                           (gx f64) (gy f64) (gz f64) (r f64) (ang f64)
@@ -195,7 +199,7 @@
              (scy (py-sc gx gy sc cy cr sr))
              (sr2 (f64* r sc))
              (d0 (gdraw/agdl-ring-glow db 1 scx scy (f64* sr2 0.72) (f64* sr2 1.15) c-glow 0)))
-        (emit-gate-loop d0 0 gx gy sc r ang cx cy cr sr c-ring c-glow lw))))
+        (emit-gate-loop d0 0 gx gy sc r (f64* r 0.78) ang cx cy cr sr c-ring c-glow lw))))
 
   ;; Project planar ground shadow of the starfighter onto the canyon floor (y = -1.65).
   (def m3-emit-floor-shadow ((db gdraw/AgDrawBuf)
@@ -230,8 +234,8 @@
                          (sx f64) (sy f64) (bank f64) (cb f64) (sb f64) (bc f64) (mut-gen i64)) -> gdraw/AgDrawBuf
     (if (fx>= k 7)
       db
-      (let* ((kf (gcore/ag-i64->f64 k))
-             (kf1 (gcore/ag-i64->f64 (fx+ k 1)))
+      (let* ((kf (f64 k))
+             (kf1 (f64 (fx+ k 1)))
              (t0 (f64* kf 0.14)) (t1 (f64* kf1 0.14))
              (drift0 (f64* (f64* bank -18.0) (f64* t0 t0)))
              (drift1 (f64* (f64* bank -18.0) (f64* t1 t1)))
@@ -261,8 +265,8 @@
   (def- sf-unpack4 ((pts !f64-vec) (idx i64) (word i64) (rem i64) (sx f64) (sy f64) (cb f64) (sb f64)) -> !f64-vec
     (if (fx<= rem 0)
       pts
-      (let ((lx (gcore/ag-i64->f64 (fx- (fxand word 127) 40)))
-            (ly (gcore/ag-i64->f64 (fx- (fxand (fxshr word 7) 127) 40))))
+      (let ((lx (f64 (fx- (fxand word 127) 40)))
+            (ly (f64 (fx- (fxand (fxshr word 7) 127) 40))))
         (sf-unpack4 (sf-put pts idx lx ly sx sy cb sb) (fx+ idx 1) (fxshr word 14) (fx- rem 1) sx sy cb sb))))
 
   ;; Loop-driven starfighter triangle emitter reading 4-bit `(a, b, c)` vertex indices packed in `t0` (0..3) and `t1` (4..6).
@@ -331,7 +335,7 @@
                        (cx f64) (cy f64) (cr f64) (sr f64) (x0 f64) (y0 f64)) -> gdraw/AgDrawBuf
     (if (fx>= k 8)
       db
-      (let* ((a1 (f64+ rot (f64* (gcore/ag-i64->f64 (fx+ k 1)) 0.7853981633974483)))
+      (let* ((a1 (f64+ rot (f64* (f64 (fx+ k 1)) 0.7853981633974483)))
              (ux1 (f64+ wx (f64* rad (gcore/ag-cos a1))))
              (uy1 (f64+ wy (f64* rad (gcore/ag-sin a1))))
              (x1 (px-sc ux1 uy1 sc cx cr sr))
@@ -395,7 +399,7 @@
                       (cx f64) (cy f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
     (if (fx>= k 6)
       db
-      (let* ((ang (f64+ (f64* (gcore/ag-i64->f64 k) 1.0471975511965976) age12))
+      (let* ((ang (f64+ (f64* (f64 k) 1.0471975511965976) age12))
              (ux (f64+ wx (f64* dist (gcore/ag-cos ang))))
              (uy (f64+ wy (f64* dist (gcore/ag-sin ang))))
              (px (px-sc ux uy sc cx cr sr))
@@ -422,12 +426,11 @@
              (q (fx+ 1 (f64->int (f64* t 65534.0)))))
         (if (fx< q 1) 1 (if (fx> q 65535) 65535 q)))))
 
-  ;; Hardware Z-buffered 3D quad split into two depth-tested triangles.
+  ;; Hardware Z-buffered 3D quad split into two depth-tested triangles in one fused 64-byte AGDL chunk.
   (def m3-emit-quad-z ((db gdraw/AgDrawBuf) (flags i64) (z16 i64)
                        (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                        (x2 f64) (y2 f64) (x3 f64) (y3 f64) (rgba i64)) -> gdraw/AgDrawBuf
-    (let ((d1 (gdraw/agdl-tri-z db flags z16 x0 y0 x1 y1 x2 y2 rgba)))
-      (gdraw/agdl-tri-z d1 flags z16 x0 y0 x2 y2 x3 y3 rgba)))
+    (gdraw/agdl-quad-z db flags z16 x0 y0 x1 y1 x2 y2 x3 y3 rgba))
 
   ;; Hardware Z-buffered spinning 3D octahedron (rigid yaw + pitch rotation, near-plane guarded).
   (def m3-emit-octahedron-z ((db gdraw/AgDrawBuf)

@@ -48,12 +48,15 @@
   (def- avg3 ((a i64) (b i64) (c i64)) -> i64
     (fxshr (fx+ (fx+ (fx+ a (fxshl b 1)) c) 2) 2))
 
-  ;; Adds signed delta to each byte of packed little-endian u32 word w and clamps each lane to [0, 255].
+  ;; Adds signed delta to each byte of packed little-endian u32 word w and clamps each lane to [0, 255] (combined 4-byte fast path).
   (def- add4-u8 ((w i64) (d i64)) -> i64
-    (pack4-b (u8c (fx+ (fxand w 255) d))
-             (u8c (fx+ (fxand (fxshr w 8) 255) d))
-             (u8c (fx+ (fxand (fxshr w 16) 255) d))
-             (u8c (fx+ (fxshr w 24) d))))
+    (let ((v0 (fx+ (fxand w 255) d))
+          (v1 (fx+ (fxand (fxshr w 8) 255) d))
+          (v2 (fx+ (fxand (fxshr w 16) 255) d))
+          (v3 (fx+ (fxshr w 24) d)))
+      (if (fx= (fxand (fxor (fxor v0 v1) (fxor v2 v3)) -256) 0)
+        (pack4-inl v0 v1 v2 v3)
+        (pack4-inl (u8-inl v0) (u8-inl v1) (u8-inl v2) (u8-inl v3)))))
 
   ;; Narrows an integer to signed 16-bit two's complement [-32768, 32767] matching int16_t.
   (def vp8-s16 ((x i64)) -> i64
@@ -119,18 +122,21 @@
   ;; 4x4 Inverse DCT (libwebp 1.6.0 TransformOne_C & TransformDC_C verbatim)
   ;; ---------------------------------------------------------------------------
 
-  ;; Closed-world internal 4-pixel horizontal IDCT row add (zero entry type guards).
+  ;; Closed-world internal 4-pixel horizontal IDCT row add (combined 4-byte no-clamp fast path).
   (def- idct-row-add-in! ((pl !u8-vec) (off i64) (t0 i64) (t1 i64) (t2 i64) (t3 i64)) -> !u8-vec
     (let* ((dc (fx+ t0 4))
            (a (fx+ dc t2)) (b (fx- dc t2))
            (c (fx- (mul2-inl t1) (mul1-inl t3)))
            (d (fx+ (mul1-inl t1) (mul2-inl t3)))
            (w (u8-vec-u32-at pl off))
-           (p0 (u8c (fx+ (fxand w 255) (fxshr (fx+ a d) 3))))
-           (p1 (u8c (fx+ (fxand (fxshr w 8) 255) (fxshr (fx+ b c) 3))))
-           (p2 (u8c (fx+ (fxand (fxshr w 16) 255) (fxshr (fx- b c) 3))))
-           (p3 (u8c (fx+ (fxshr w 24) (fxshr (fx- a d) 3)))))
-      (u8-vec-set-u32 pl off (pack4-b p0 p1 p2 p3))))
+           (v0 (fx+ (fxand w 255) (fxshr (fx+ a d) 3)))
+           (v1 (fx+ (fxand (fxshr w 8) 255) (fxshr (fx+ b c) 3)))
+           (v2 (fx+ (fxand (fxshr w 16) 255) (fxshr (fx- b c) 3)))
+           (v3 (fx+ (fxshr w 24) (fxshr (fx- a d) 3)))
+           (pk (if (fx= (fxand (fxor (fxor v0 v1) (fxor v2 v3)) -256) 0)
+                 (pack4-inl v0 v1 v2 v3)
+                 (pack4-inl (u8-inl v0) (u8-inl v1) (u8-inl v2) (u8-inl v3)))))
+      (u8-vec-set-u32 pl off pk)))
 
   ;; Adds one 4-pixel horizontal RFC 6386 IDCT row into pl[off..+4) via one u32 load + one u32 store.
   (def vp8-idct-row-add! ((pl !u8-vec) (off i64) (t0 i64) (t1 i64) (t2 i64) (t3 i64)) -> !u8-vec
@@ -201,57 +207,127 @@
   ;; Shared 16x16 / 8x8 intra prediction helpers (DC, V, H, TM)
   ;; ---------------------------------------------------------------------------
 
+  ;; Writes 4 packed u32 words (16 bytes) into one row at pl[off..off+16) via inline stores.
+  (defmacro put-row16! (pl off w0 w1 w2 w3)
+    `(u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 ,pl ,off ,w0) (fx+ ,off 4) ,w1)
+                                     (fx+ ,off 8) ,w2) (fx+ ,off 12) ,w3))
+
+  ;; Writes 2 packed u32 words (8 bytes) into one row at pl[off..off+8) via inline stores.
+  (defmacro put-row8! (pl off w0 w1)
+    `(u8-vec-set-u32 (u8-vec-set-u32 ,pl ,off ,w0) (fx+ ,off 4) ,w1))
+
+  ;; Fills a 16x16 or 8x8 block with replicated u32 word w via inline stores (zero u8-vec-fill calls).
+  (def- fill-rect-w! ((pl !u8-vec) (off i64) (stride i64) (sz i64) (w i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      pl
+      (fill-rect-w! (if (fx= sz 16) (put-row16! pl off w w w w) (put-row8! pl off w w))
+                    (fx+ off stride) stride sz w (fx- rem 1))))
+
   ;; Fills a sz x sz block with a constant byte v.
   (def- fill-rect! ((pl !u8-vec) (off i64) (stride i64) (sz i64) (v i64) (r i64)) -> !u8-vec
-    (if (fx>= r sz)
-      pl
-      (fill-rect! (u8-vec-fill pl off sz v) (fx+ off stride) stride sz v (fx+ r 1))))
+    (fill-rect-w! pl off stride sz (fx* v 16843009) (fx- sz r)))
 
-  ;; Vertical prediction for a sz x sz block (copies top row via u8-vec-copy, or fills 127 when mb_y == 0).
+  ;; Vertical prediction for 16x16: hoists top row into 4 registers once (zero u8-vec-copy calls).
+  (def- pred-v16-go! ((pl !u8-vec) (off i64) (stride i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      pl
+      (pred-v16-go! (put-row16! pl off w0 w1 w2 w3) (fx+ off stride) stride w0 w1 w2 w3 (fx- rem 1))))
+
+  ;; Vertical prediction for 8x8: hoists top row into 2 registers once (zero u8-vec-copy calls).
+  (def- pred-v8-go! ((pl !u8-vec) (off i64) (stride i64) (w0 i64) (w1 i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      pl
+      (pred-v8-go! (put-row8! pl off w0 w1) (fx+ off stride) stride w0 w1 (fx- rem 1))))
+
+  ;; Vertical prediction for a sz x sz block (8x8 or 16x16).
   (def- pred-v-rows! ((pl !u8-vec) (src-off i64) (dst-off i64) (stride i64) (sz i64) (r i64)) -> !u8-vec
-    (if (fx>= r sz)
-      pl
-      (pred-v-rows! (u8-vec-copy pl dst-off pl src-off sz) src-off (fx+ dst-off stride) stride sz (fx+ r 1))))
+    (let ((w0 (u8-vec-u32-at pl src-off))
+          (w1 (u8-vec-u32-at pl (fx+ src-off 4))))
+      (if (fx= sz 16)
+        (let ((w2 (u8-vec-u32-at pl (fx+ src-off 8)))
+              (w3 (u8-vec-u32-at pl (fx+ src-off 12))))
+          (pred-v16-go! pl dst-off stride w0 w1 w2 w3 (fx- sz r)))
+        (pred-v8-go! pl dst-off stride w0 w1 (fx- sz r)))))
 
-  ;; Horizontal prediction for a sz x sz block (fills each row with left pixel, or 129 when mb_x == 0).
+  ;; Horizontal prediction for a sz x sz block via inline u8-vec-set-u32 (zero u8-vec-fill calls).
   (def- pred-h! ((pl !u8-vec) (off i64) (stride i64) (sz i64) (has-left bool) (r i64)) -> !u8-vec
     (cond
       ((not has-left) (fill-rect! pl off stride sz 129 0))
       ((fx>= r sz) pl)
-      (t (let ((lv (u8-vec-ref pl (fx- off 1))))
-           (pred-h! (u8-vec-fill pl off sz lv) (fx+ off stride) stride sz t (fx+ r 1))))))
+      (t (let ((w (fx* (u8-vec-ref pl (fx- off 1)) 16843009)))
+           (pred-h! (if (fx= sz 16) (put-row16! pl off w w w w) (put-row8! pl off w w))
+                    (fx+ off stride) stride sz t (fx+ r 1))))))
 
-  ;; TrueMotion 4-pixel-at-a-time row loop when top row exists (sz is 8 or 16).
-  (def- pred-tm-row-top! ((pl !u8-vec) (top-off i64) (dst-off i64) (bias i64) (x i64) (sz i64)) -> !u8-vec
-    (if (fx>= x sz)
+  ;; TrueMotion 16x16 loop with top row hoisted into 4 registers (16x fewer top-row loads).
+  (def- pred-tm16-top! ((pl !u8-vec) (off i64) (stride i64) (tl i64) (has-left bool)
+                        (w0 i64) (w1 i64) (w2 i64) (w3 i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
       pl
-      (pred-tm-row-top! (u8-vec-set-u32 pl (fx+ dst-off x) (add4-u8 (u8-vec-u32-at pl (fx+ top-off x)) bias))
-                        top-off dst-off bias (fx+ x 4) sz)))
+      (let ((d (fx- (if has-left (u8-vec-ref pl (fx- off 1)) 129) tl)))
+        (pred-tm16-top! (put-row16! pl off (add4-u8 w0 d) (add4-u8 w1 d) (add4-u8 w2 d) (add4-u8 w3 d))
+                        (fx+ off stride) stride tl has-left w0 w1 w2 w3 (fx- rem 1)))))
+
+  ;; TrueMotion 8x8 loop with top row hoisted into 2 registers (8x fewer top-row loads).
+  (def- pred-tm8-top! ((pl !u8-vec) (off i64) (stride i64) (tl i64) (has-left bool)
+                       (w0 i64) (w1 i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      pl
+      (let ((d (fx- (if has-left (u8-vec-ref pl (fx- off 1)) 129) tl)))
+        (pred-tm8-top! (put-row8! pl off (add4-u8 w0 d) (add4-u8 w1 d))
+                       (fx+ off stride) stride tl has-left w0 w1 (fx- rem 1)))))
+
+  ;; TrueMotion fallback when top row is absent (fills each row with u8c(lv + 127 - tl) via inline stores).
+  (def- pred-tm-notop! ((pl !u8-vec) (off i64) (stride i64) (sz i64) (has-left bool) (tl i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      pl
+      (let* ((lv (if has-left (u8-vec-ref pl (fx- off 1)) 129))
+             (w (fx* (u8-inl (fx- (fx+ lv 127) tl)) 16843009)))
+        (pred-tm-notop! (if (fx= sz 16) (put-row16! pl off w w w w) (put-row8! pl off w w))
+                        (fx+ off stride) stride sz has-left tl (fx- rem 1)))))
 
   ;; TrueMotion prediction for a sz x sz block with exact RFC 6386 border synthesis.
   (def- pred-tm! ((pl !u8-vec) (top-off i64) (off i64) (stride i64) (sz i64)
                   (has-top bool) (has-left bool) (tl i64) (r i64)) -> !u8-vec
-    (if (fx>= r sz)
-      pl
-      (let* ((lv (if has-left (u8-vec-ref pl (fx- off 1)) 129))
-             ((pl1 !u8-vec)
-              (if has-top
-                (pred-tm-row-top! pl top-off off (fx- lv tl) 0 sz)
-                (u8-vec-fill pl off sz (u8c (fx- (fx+ lv 127) tl))))))
-        (pred-tm! pl1 top-off (fx+ off stride) stride sz has-top has-left tl (fx+ r 1)))))
+    (if has-top
+      (let ((w0 (u8-vec-u32-at pl top-off))
+            (w1 (u8-vec-u32-at pl (fx+ top-off 4))))
+        (if (fx= sz 16)
+          (let ((w2 (u8-vec-u32-at pl (fx+ top-off 8)))
+                (w3 (u8-vec-u32-at pl (fx+ top-off 12))))
+            (pred-tm16-top! pl off stride tl has-left w0 w1 w2 w3 (fx- sz r)))
+          (pred-tm8-top! pl off stride tl has-left w0 w1 (fx- sz r))))
+      (pred-tm-notop! pl off stride sz has-left tl (fx- sz r))))
+
+  ;; Sums 4 bytes of packed u32 word w in registers.
+  (defmacro sum4-u32 (w)
+    `(let ((w# ,w))
+       (fx+ (fx+ (fxand w# 255) (fxand (fxshr w# 8) 255))
+            (fx+ (fxand (fxshr w# 16) 255) (fxshr w# 24)))))
+
+  ;; Sums sz left-border bytes (stride st) in 4x-unrolled steps.
+  (def- sum-left-col ((pl &u8-vec) (off i64) (st i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (let ((s (fx+ (fx+ (u8-vec-ref pl off) (u8-vec-ref pl (fx+ off st)))
+                    (fx+ (u8-vec-ref pl (fx+ off (fxshl st 1))) (u8-vec-ref pl (fx+ off (fx* 3 st)))))))
+        (sum-left-col pl (fx+ off (fxshl st 2)) st (fx- rem 4) (fx+ acc s)))))
 
   ;; Sums sz top and/or left border bytes directly from affine pl !u8-vec and fills the DC block.
   (def- pred-dc-loop! ((pl !u8-vec) (off i64) (top-off i64) (left-off i64) (stride i64) (sz i64)
                        (has-top bool) (has-left bool) (i i64) (acc i64)) -> !u8-vec
-    (if (fx>= i sz)
-      (let ((dc (cond
-                  ((and has-top has-left) (fxshr (fx+ acc sz) (if (fx= sz 16) 5 4)))
-                  (t (fxshr (fx+ acc (fxshr sz 1)) (if (fx= sz 16) 4 3))))))
-        (fill-rect! pl off stride sz dc 0))
-      (let* ((tv (if has-top (u8-vec-ref pl (fx+ top-off i)) 0))
-             (lv (if has-left (u8-vec-ref pl left-off) 0)))
-        (pred-dc-loop! pl off top-off (fx+ left-off stride) stride sz has-top has-left
-                       (fx+ i 1) (fx+ acc (fx+ tv lv))))))
+    (let* ((_i i)
+           (ts (if has-top
+                 (let ((s0 (fx+ (sum4-u32 (u8-vec-u32-at pl top-off)) (sum4-u32 (u8-vec-u32-at pl (fx+ top-off 4))))))
+                   (if (fx= sz 16)
+                     (fx+ s0 (fx+ (sum4-u32 (u8-vec-u32-at pl (fx+ top-off 8))) (sum4-u32 (u8-vec-u32-at pl (fx+ top-off 12)))))
+                     s0))
+                 0))
+           (ls (if has-left (sum-left-col pl left-off stride sz 0) 0))
+           (tot (fx+ acc (fx+ ts ls)))
+           (dc (if (and has-top has-left)
+                 (fxshr (fx+ tot sz) (if (fx= sz 16) 5 4))
+                 (fxshr (fx+ tot (fxshr sz 1)) (if (fx= sz 16) 4 3)))))
+      (fill-rect! pl off stride sz dc 0)))
 
   ;; Shared sz x sz (16x16 or 8x8) intra prediction dispatcher (modes: 0=DC, 1=TM, 2=V, 3=H).
   (def- pred-sq! ((pl !u8-vec) (off i64) (stride i64) (sz i64) (mode i64) (mb-x i64) (mb-y i64)) -> !u8-vec
