@@ -1,7 +1,8 @@
 ;;; examples/alien_os/smp_net_x64/vmm_vnet_leaves.aln -- Freestanding dual-arch (x86-64 + AArch64)
 ;;; --strict-unpriv Typed Alien-S leaves for vmm_vnet.h VirtIO-MMIO v2 device emulation:
 ;;; ring placement, pairwise disjointness, GPA aperture check, MMIO register read/write,
-;;; status transition validation, and atomic used-ring publication.
+;;; status transitions, single-fetch descriptor walks and atomic ring and error publication.
+;;; The caller holds Vnet.lock from the first device access through TX send or RX completion.
 
 ;; Freestanding Typed Alien-S VirtIO-MMIO v2 ring-overlap & validation leaves.
 (def xa-vnet-ring-src ()
@@ -370,16 +371,150 @@
       (put-u8! f 40 (load-u8 tip 2)) (put-u8! f 41 (load-u8 tip 3))
       (return 42))))
 
-;; Combined freestanding VirtIO-MMIO v2 + wire-frame leaf source list (22 leaves).
+;; Failure and batch state shared by RX and TX. Diagnostic literals expand to immediate stores.
+(def xa-vnet-device-src ()
+  (xa-sn-subst
+    '(;; Claim only the first diagnostic; reset clears status, never the host-side fault latch.
+      (def vnet_aln_fail ((v (slice u8 mut)) (why i64)) -> i64
+        (if (u<= why 3) (atomic-store-rel-u32! v 200 0))
+        (put-u32! v 72 (bit-or (load-u32 v 72) 64))
+        (if (!= (atomic-cas-u32! v 196 0 1) 0) (return (if (= why 8) -1 0)))
+        (slice-memset! v 204 0 48)
+        (cond
+          ((= why 1) (put-str! v 204 "tx: avail index ran past the ring"))
+          ((= why 2) (put-str! v 204 "tx: bad descriptor chain"))
+          ((= why 3) (put-str! v 204 "tx: bad descriptor"))
+          ((= why 4) (put-str! v 204 "rx: avail index ran past the ring"))
+          ((= why 5) (put-str! v 204 "rx: bad descriptor index"))
+          ((= why 6) (put-str! v 204 "rx: bad receive buffer"))
+          ((= why 7) (put-str! v 204 "rx: used ring update failed"))
+          (else (put-str! v 204 "mmio: used ring flags update failed")))
+        (atomic-store-rel-u32! v 192 1)
+        (return (if (= why 8) -1 0)))
+
+      ;; Exported for the host aperture probe. No host pointer arithmetic before the bounds check.
+      (def vnet_aln_gpa ((v (slice u8 mut)) (addr i64) (n i64)) -> i64
+        (if (< (len v) 400) (return 0))
+        (if (= (call-leaf vnet_aln_gpa_ok v addr n) 0) (return 0))
+        (return (+ (load-u64 v 40) (- addr (load-u64 v 48)))))
+
+      ;; Snapshot avail.idx only on entry (left=65535); subsequent TX calls resume a bounded batch.
+      (def vnet_aln_batch ((v (slice u8 mut)) (dma (slice u8 mut)) (qi i64) (left i64)) -> i64
+        (if (or (!= (bit-and (load-u32 v 72) 207) 15) (!= (atomic-load-acq-u32 v 192) 0)) (return 0))
+        (if (or (slice-null? dma) (< (len dma) 0) (!= (len dma) (load-u64 v 56))) (return 0))
+        (if (= (call-leaf vnet_aln_queue_ok v qi 0) 0) (return 0))
+        (let* ((q i64 (+ 104 (* qi 40))) (count i64 left))
+          (if (= left 65535)
+            (let* ((avail i64 (- (load-u64 v (+ q 16)) (load-u64 v 48)))
+                   (aidx i64 (mmio-load-u16 dma (+ avail 2))))
+              (fence-acq)
+              (set! count (bit-and (- aidx (load-u16 v (+ q 32))) 65535))))
+          (if (u> count (load-u32 v q))
+            (return (call-leaf vnet_aln_fail v (if (= qi 1) 1 4))))
+          (return count)))
+
+      ;; Called only for a nonempty validated batch. Queue sizes are powers of two.
+      (def vnet_aln_head ((v (slice u8 mut)) (dma (slice u8 mut)) (q i64)) -> i64
+        (let* ((avail i64 (- (load-u64 v (+ q 16)) (load-u64 v 48)))
+               (slot i64 (bit-and (load-u16 v (+ q 32)) (- (load-u32 v q) 1))))
+          (return (mmio-load-u16 dma (+ avail (+ 4 (* 2 slot))))))))
+    nil))
+
+;; Gather exactly one private frame per call across the host's send boundary.
+(def xa-vnet-tx-src ()
+  '(;; TX scratch: data[1526], head:u16, left:u16, padding, visited[4]:u64.
+    ;; Keep the bitmap in the caller's scratch so no stack pointer crosses a leaf call.
+    (def vnet_aln_tx_next ((v (slice u8 mut)) (dma (slice u8 mut)) (tx (slice u8 mut))) -> i64
+      (if (or (< (len v) 400) (< (len tx) 1568)) (return 0))
+      (let* ((count i64 (call-leaf vnet_aln_batch v dma 1 (load-u16 tx 1528))))
+        (if (= count 0) (progn (atomic-store-rel-u32! v 200 0) (return 0)))
+        (slice-sub seen tx 1536 32)
+        (slice-memset! seen 0 0 32)
+        (let* ((head i64 (call-leaf vnet_aln_head v dma 144))
+               (idx i64 head) (total i64 0)
+               (base i64 (load-u64 v 48)) (desc i64 (- (load-u64 v 152) base)))
+          (while (= 1 1)
+            (if (< (call-leaf vnet_aln_tx_visit v seen idx) 0)
+              (return (call-leaf vnet_aln_fail v 2)))
+            (slice-sub d dma (+ desc (* 16 idx)) 16)
+            (let* ((addr i64 (mmio-load-u64 d 0)) (n i64 (mmio-load-u32 d 8))
+                   (flags i64 (mmio-load-u16 d 12)) (next i64 (mmio-load-u16 d 14))
+                   (check i64 (bit-or (shl flags 32) (- 1526 total))))
+              (if (or (= (call-leaf vnet_aln_gpa_ok v addr n) 0)
+                      (!= (call-leaf vnet_aln_tx_chk v addr n check) 0))
+                (return (call-leaf vnet_aln_fail v 3)))
+              (slice-memcpy! tx total dma (- addr base) n)
+              (set! total (+ total n))
+              (if (= (bit-and flags 1) 0) (break))
+              (set! idx next)))
+          (put-u16! tx 1526 head)
+          (put-u16! tx 1528 (- count 1))
+          (return total))))))
+
+;; RX publication and VirtIO-MMIO writes for the locked host device.
+(def xa-vnet-rx-mmio-src ()
+  '(;; No guest write until the complete WRITE-only descriptor is checked against both rings.
+    (def vnet_aln_rx ((v (slice u8 mut)) (dma (slice u8 mut)) (frame (slice u8))) -> i64
+      (if (< (len v) 400) (return 0))
+      (if (or (slice-null? frame) (= (len frame) 0) (u> (len frame) 1514))
+        (progn (atomic-xadd-u64! v 384 1) (return -1)))
+      (if (= (call-leaf vnet_aln_batch v dma 0 65535) 0) (return 0))
+      (let* ((head i64 (call-leaf vnet_aln_head v dma 104))
+             (base i64 (load-u64 v 48)) (desc i64 (- (load-u64 v 112) base)))
+        (if (u>= head (load-u32 v 104)) (return (call-leaf vnet_aln_fail v 5)))
+        (slice-sub d dma (+ desc (* 16 head)) 16)
+        (let* ((addr i64 (mmio-load-u64 d 0)) (n i64 (mmio-load-u32 d 8))
+               (flags i64 (mmio-load-u16 d 12)) (need i64 (+ 12 (len frame)))
+               (check i64 (bit-or (shl flags 32) need)) (dst i64 (- addr base)))
+          (if (or (= (call-leaf vnet_aln_gpa_ok v addr n) 0)
+                  (!= (call-leaf vnet_aln_rx_chk v addr n check) 0))
+            (return (call-leaf vnet_aln_fail v 6)))
+          (put-u64! dma dst 0)
+          (put-u32! dma (+ dst 8) 65536) ;; num_buffers=1, other header bytes zero
+          (slice-memcpy! dma (+ dst 12) frame 0 (len frame))
+          (if (< (call-leaf vnet_aln_push_used v dma head need) 0)
+            (return (call-leaf vnet_aln_fail v 7)))
+          (return 1))))
+
+    ;; Return 1 only when the adapter must run TX before releasing the device lock.
+    (def vnet_aln_write ((v (slice u8 mut)) (dma (slice u8 mut)) (off i64) (val i64)) -> i64
+      (if (or (< (len v) 400) (u> val 4294967295)) (return -1))
+      (if (= off 80)
+        (progn
+          (if (u>= val 2) (return -1))
+          (put-u64! v 392 (+ (load-u64 v 392) 1))
+          (return (if (and (= val 1) (= (load-u32 v 68) 0)) 1 0))))
+      (if (= off 112)
+        (progn
+          (if (= val 0)
+            (progn
+              (slice-memset! v 72 0 112) ;; status through q[1], excluding MAC and host latches
+              (atomic-store-rel-u32! v 200 0)
+              (return 0)))
+          (let* ((sticky i64 (bit-and (load-u32 v 72) 64))
+                 (next i64 (call-leaf vnet_aln_status_next v val sticky)))
+            (if (< next 0) (return -1))
+            (put-u32! v 72 next)
+            (return 0))))
+      (let* ((rc i64 (call-leaf vnet_aln_write_reg v off val)))
+        (if (<= rc 0) (return rc))
+        (if (= rc 2) (atomic-store-rel-u32! v 200 0))
+        (if (or (slice-null? dma) (< (len dma) 0) (!= (len dma) (load-u64 v 56)))
+          (return (call-leaf vnet_aln_fail v 8)))
+        (if (< (call-leaf vnet_aln_ring_op v dma 0 0) 0)
+          (return (call-leaf vnet_aln_fail v 8)))
+        (return 0)))))
+
+;; Combined freestanding VirtIO-MMIO v2 + wire-frame leaf source list.
 (def xa-vnet-leaves-src ()
-  (append (xa-vnet-ring-src)
-          (append (xa-vnet-mmio-src)
-                  (append (xa-vnet-op-src) (xa-vnet-wire-src)))))
+  (append (xa-vnet-ring-src) (xa-vnet-mmio-src) (xa-vnet-op-src) (xa-vnet-wire-src)
+          (xa-vnet-device-src) (xa-vnet-tx-src) (xa-vnet-rx-mmio-src)))
 
 ;; Public exported ABI symbols of vmm-vnet-leaves.o.
 (def xa-vnet-exports ()
   '("vnet_aln_reg_op" "vnet_aln_ring_op" "vnet_aln_init_dev"
     "vnet_aln_tx_hdr_ok" "vnet_aln_tx_visit" "vnet_aln_tx_chk" "vnet_aln_rx_chk"
+    "vnet_aln_gpa" "vnet_aln_tx_next" "vnet_aln_rx" "vnet_aln_write"
     "wf_udp_frame_s" "wf_arp_frame_s"))
 
 ;; Compiles, AIR-verifies, optimizes, and emits vmm-vnet-leaves.elf, wrapper, map, and x86-64 MIR dump.

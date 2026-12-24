@@ -1,6 +1,5 @@
-/* Shared layout of the AlienOS SMP + VirtIO-Net guest: guest-physical map, net region, scheduler table,
- * shootdown mailbox and trap frame. Mirrors the K- constants of net_emit.aln; included by the guest
- * kernel, the C -O3 twin of the leaves and the kvm_smp_net VMM. */
+/* Preprocessor ABI for the unmodified C -O3 twin, C parity probe and Linux UAPI checks.
+ * Guest-only layouts live in smp_guest_abi.aln; the emitted leaves use net_emit.aln. */
 #ifndef SMP_NET_H
 #define SMP_NET_H
 
@@ -69,14 +68,12 @@
 #define SVC_ECHO 1
 #define SVC_HTTP 2
 #define SVC_RPC 3
-#define RPC_MAGIC 0x41525043u /* "ARPC" */
 #define RPC_STOP 32767
 
 /* ---- virtio-mmio v2 registers ---- */
 #define VM_MAGIC 0x000
 #define VM_VERSION 0x004
 #define VM_DEVICE_ID 0x008
-#define VM_VENDOR_ID 0x00c
 #define VM_DEV_FEAT 0x010
 #define VM_DEV_FEAT_SEL 0x014
 #define VM_DRV_FEAT 0x020
@@ -86,8 +83,6 @@
 #define VM_QUEUE_NUM 0x038
 #define VM_QUEUE_READY 0x044
 #define VM_QUEUE_NOTIFY 0x050
-#define VM_INT_STATUS 0x060
-#define VM_INT_ACK 0x064
 #define VM_STATUS 0x070
 #define VM_QUEUE_DESC 0x080
 #define VM_QUEUE_DRIVER 0x090
@@ -128,17 +123,7 @@
 #define DS_RUNNING 2
 #define DS_FAULTED 3
 
-/* ---- Trap frame: 22 quadwords pushed by the entry stubs ---- */
-#define CTX_BYTES 176
-#define F_R15 0
-#define F_RAX 14
-#define F_VEC 15
-#define F_ERR 16
-#define F_RIP 17
-#define F_CS 18
-#define F_RFLAGS 19
-#define F_RSP 20
-#define F_SS 21
+#define CTX_BYTES 176 /* 22 quadwords, see GuestFrame */
 
 /* ---- Shootdown mailbox ---- */
 #define MBOX_LEN 512
@@ -148,19 +133,8 @@
 #define MB_OTHERS 24 /* the sender's all-other-CPUs mask (shorthand IPI) */
 #define MB_ACK(c) (64 + (c) * 64)
 
-/* ---- Domain address spaces (user window at 1 GiB) ---- */
-#define U_CODE 0x40000000ull
-#define U_DATA 0x40002000ull
-#define U_SHARED 0x40003000ull
-#define KSEL_CODE 0x18
-#define KSEL_DATA 0x10
-#define USEL_DATA 0x23
-#define USEL_CODE 0x2b
-
 /* ---- Network identities of the test wire ---- */
 #define GUEST_IP_BYTES 10, 0, 2, 15
-#define HOST_IP_BYTES 10, 0, 2, 2
 #define GUEST_MAC_BYTES 0x52, 0x54, 0x00, 0x12, 0x34, 0x56
-#define HOST_MAC_BYTES 0x02, 0x00, 0x00, 0x00, 0x00, 0x02
 
 #endif

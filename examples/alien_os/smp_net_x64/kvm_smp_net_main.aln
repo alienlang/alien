@@ -10,14 +10,12 @@
 (import kvm_smp_net_wire :as wire)
 
 (export-c "ksn_aln_main" aln-main ((argc i32) (argv c-ptr)) -> i32)
-(export-c "ksn_aln_vm_finish" aln-vm-finish ((code i32) (why c-ptr)) -> void)
-(export-c "ksn_aln_com1_io" aln-com1-io ((port i32) (out i32) (data c-ptr) (size u32) (count u32)) -> i32)
-(export-c "ksn_aln_shutdown_io" aln-shutdown-io ((data c-ptr)) -> i32)
 (export-c "ksn_aln_thr_entry" aln-thr-entry ((tag i64)) -> void)
 
 (extern-c c-socketpair "socketpair" ((dom i32) (ty i32) (proto i32) (sv c-ptr)) -> i32)
 (extern-c c-setsockopt "setsockopt" ((fd i32) (lvl i32) (opt i32) (val c-ptr) (len u32)) -> i32)
-(extern-c c-init-vnet "ksn_init_vnet" ((sv c-ptr)) -> void)
+(extern-c c-init-vnet "vnet_init_net_region" ((v c-ptr) (net c-ptr) (gpa u64) (fd i32) (poll i32)) -> void)
+(extern-c c-mutex-init "pthread_mutex_init" ((mutex c-ptr) (attr c-ptr)) -> i32)
 (extern-c c-get-ptrs "ksn_get_ptrs" ((out c-ptr)) -> void)
 (extern-c c-barrier-init "pthread_barrier_init" ((b c-ptr) (attr c-ptr) (cnt u32)) -> i32)
 (extern-c c-barrier-wait "pthread_barrier_wait" ((b c-ptr)) -> i32)
@@ -30,13 +28,6 @@
 ;; Convert int to fixnum i64 safely.
 (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
 
-;; C-ABI wrappers forwarding to kvm_smp_net_threads.
-(def aln-vm-finish ((code i64) (why int)) -> bool !ffi (thr/vm-finish code why))
-;; C-ABI wrapper forwarding COM1 I/O to kvm_smp_net_threads.
-(def aln-com1-io ((port i64) (out i64) (data int) (size i64) (count i64)) -> i64 !ffi
-  (thr/com1-io port out data size count))
-;; C-ABI wrapper forwarding shutdown port write to kvm_smp_net_threads.
-(def aln-shutdown-io ((data int)) -> i64 !ffi (thr/shutdown-io data))
 ;; C-ABI wrapper forwarding unified pthread entry (0..3=vCPU, 4=rx, 5=poll, 6=watchdog).
 (def aln-thr-entry ((tag i64)) -> bool (!io !ffi) (thr/thr-entry tag))
 
@@ -86,14 +77,19 @@
                   (c-setsockopt fd0 1 8 bsz 4)
                   (c-setsockopt fd1 1 7 bsz 4)
                   (c-setsockopt fd1 1 8 bsz 4)
-                  (c-init-vnet sv)
                   (c-get-ptrs ptrs)
-                  (let ((opt-p (ffi-read-u64 ptrs 8))
+                  (let ((ram (ffi-read-u64 (ffi-read-u64 ptrs 0) 64))
+                        (vnet (ffi-ptr-add (ffi-read-u64 ptrs 88) -192))
+                        (opt-p (ffi-read-u64 ptrs 8))
                         (bar-p (ffi-read-u64 ptrs 64))
                         (vths (ffi-read-u64 ptrs 72))
                         (thr-fn (ffi-read-u64 ptrs 112)))
-                    (let ((dev-tag (if (fx= (as-fx (ffi-read-i32 opt-p 24)) 0) 4 5)))
+                    (let* ((poll (as-fx (ffi-read-i32 opt-p 24)))
+                           (dev-tag (if (fx= poll 0) 4 5)))
+                      (c-init-vnet vnet (ffi-ptr-add ram 25165824) 25165824 fd0 poll)
                       (cond
+                        ((not (= (c-mutex-init (ffi-read-u64 ptrs 48) 0) 0))
+                         (print-err "kvm_smp_net: COM1 mutex init failed") (vec -1 0 0))
                         ((not (fx= (as-fx (c-pthread-create tids 0 thr-fn dev-tag)) 0))
                          (print-err "kvm_smp_net: pthread_create dev failed") (vec -1 0 0))
                         ((not (fx= (as-fx (c-barrier-init bar-p 0 (fx+ ncpu 1))) 0))

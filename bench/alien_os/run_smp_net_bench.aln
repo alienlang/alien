@@ -110,7 +110,7 @@
 
 ;; Direct-call arm: the Alien-S blob and the C twin over identical frames (byte-identical replies required).
 (def- leaf-arm ((m map) (cb i64) (work str) (iters i64)) -> map (!fs-ro !exec)
-  (let ((out (run-pinned cb (list (cat work "/leaf_bench") (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")
+  (let ((out (run-pinned cb (list (cat work "/leaf_bench_aln") (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")
                                (str (fx* iters 10)) (cpu cb 1)))))
     (if (fx< (string-find out "LEAF-CHECK replies=identical" 0) 0) (error "leaf replies differ")
       (add-leaf m out (list "aos" "c") (leaf-names) (leaf-names)))))
@@ -405,10 +405,7 @@
   (let* ((b (sh/exec-timeout 900 nil (list "build/alien-run" "--lib-dir" "lib"
                                            "examples/alien_os/smp_net_x64/build_smp_net.aln" work) nil))
          (_ (if (fx= (at b 0) 0) t (error (cat "build failed: " (at b 1) (at b 2)))))
-         (lb (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-no-pie"
-                                "examples/alien_os/smp_net_x64/leaf_bench.c" (cat work "/net_c.o") "-o"
-                                (cat work "/leaf_bench")) ""))
-         (_ (if (fx= (at lb 0) 0) t (error (cat "leaf_bench build failed: " (at lb 2)))))
+         (_ (if (sh/exec-p (cat work "/leaf_bench_aln")) t (error "missing Alien leaf benchmark")))
          (kvm (sh/exists-p "/dev/kvm"))
          (_ (if kvm t (print "[SKIP] KVM guest arms: /dev/kvm not found")))
          (before (load))

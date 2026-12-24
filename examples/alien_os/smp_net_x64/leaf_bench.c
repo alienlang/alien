@@ -1,26 +1,9 @@
-/* Thin execv launcher compiled standalone with net_c.o by bench/alien_os/run_smp_net_bench.aln,
- * forwarding directly to <work>/leaf_bench_aln (whose rdtsc timing and indirect-call shims are
- * emitted in Pure Alien by smp_host_emit.aln -> leaf_bench_shim.o). */
+/* Compile-only Linux ABI check for the direct Alien benchmark, not a launcher. */
 #define _GNU_SOURCE
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
+#include <sched.h>
+#include <sys/mman.h>
 
-int main(int argc, char **argv) {
-  (void)argc;
-  char exe[4096], path[4096];
-  ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
-  if (el <= 0 || (size_t)el >= sizeof exe) {
-    perror("leaf_bench: readlink /proc/self/exe");
-    return 1;
-  }
-  exe[el] = '\0';
-  const char *sl = strrchr(exe, '/');
-  int n = sl ? snprintf(path, sizeof path, "%.*s/leaf_bench_aln", (int)(sl - exe), exe)
-             : snprintf(path, sizeof path, "./leaf_bench_aln");
-  if (n <= 0 || (size_t)n >= sizeof path)
-    return 1;
-  execv(path, argv);
-  perror("leaf_bench: execv leaf_bench_aln");
-  return 1;
-}
+_Static_assert(sizeof(cpu_set_t) == 128 && CPU_SETSIZE == 1024 &&
+                   (MAP_PRIVATE | MAP_ANONYMOUS) == 34 && (PROT_READ | PROT_WRITE) == 3 &&
+                   (PROT_READ | PROT_EXEC) == 5,
+               "affinity and code mapping constants must match leaf_bench_main.aln");
