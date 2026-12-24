@@ -18,88 +18,84 @@
   (type (ParseResult v) (pair bool v))
 
   ;; Erases the static type at the heterogeneous JSON boundary so tag checks precede narrowing.
+  ;; Keeps downstream callers strictly typed while bridging decoded heterogeneous JSON containers.
   (def- (jsonl-node a b) ((val a)) -> b
     (let ((k 1)) (vec-ref (vec 0 val) k)))
 
-  ;; Detects blank physical lines (SP, HTAB, CR only) without trimming the slices passed to the JSON parser.
-  (def- blank-line-p ((s str) (pos i64) (end i64)) -> bool
-    (cond
-      ((fx>= pos end) t)
-      ((and (fx<= (fx+ pos 7) end) (fx= (bytes-u56-at s pos) 9042521604759584))
-       (blank-line-p s (fx+ pos 7) end))
-      (t
-       (let ((b (byte s pos)))
-         (if (or (fx= b 32) (fx= b 9) (fx= b 13))
-           (blank-line-p s (fx+ pos 1) end)
-           nil)))))
+  ;; True iff slice s[a0..a1) is strictly less than s[b0..b1) in unsigned byte lexicographic order.
+  (def- slice-lt ((s str) (a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> bool
+    (if (or (fx>= a0 a1) (fx>= b0 b1))
+      (fx< b0 b1)
+      (let ((d (fx- (byte s a0) (byte s b0))))
+        (if (fx= d 0) (slice-lt s (fx+ a0 1) a1 (fx+ b0 1) b1) (fx< d 0)))))
 
-  ;; Parses each raw line slice in place without splitting the whole stream or threading recovery state.
-  (def- (parse-lines-loop v r) ((s str) (pos i64) (n i64) (line-no i64) (acc (ValueList v))) -> (ParseResult r)
+  ;; Verifies a JSON string body after '"' at i uses only canonical escapes; returns pos after closing '"' or -1.
+  ;; Bitmask 331793 (0x51011) encodes canonical lowercase escapes b(0), f(4), n(12), r(16), t(18) relative to 98.
+  (def- canon-str ((s str) (i i64) (end i64)) -> i64
+    (let ((j (bytes-find-json-special s i end)))
+      (if (fx>= j end) -1
+        (let ((b (byte s j)) (j1 (fx+ j 1)))
+          (cond
+            ((fx= b 34) j1)
+            ((or (fx>= b 128)
+                 (and (fx= b 92) (fx< j1 end)
+                      (let ((c (byte s j1)))
+                        (or (fx= c 34) (fx= c 92)
+                            (and (fx>= c 98) (fx<= c 116) (not (fx= (fxand (fxshr 331793 (fx- c 98)) 1) 0)))))))
+             (canon-str s (if (fx= b 92) (fx+ j 2) j1) end))
+            (t -1))))))
+
+  ;; Parses each raw line slice in place; on recover=t with an unterminated malformed tail, returns (nil . (records . tail)).
+  ;; s[pos..end) has no LF (end = next LF), so bytes-skip-json-ws reaching end matches SP/HTAB/CR-only blank lines.
+  (def- (parse-lines-loop v r) ((s str) (pos i64) (n i64) (line-no i64) (acc (ValueList v)) (recover bool)) -> (ParseResult r)
     (if (fx>= pos n)
       (cons t (jsonl-node (reverse acc)))
       (let* ((nl (bytes-find-byte s pos 10))
              (end (if (fx< nl 0) n nl))
              (next (if (fx< nl 0) n (fx+ nl 1))))
-        (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
-          (parse-lines-loop s next n (fx+ line-no 1) acc)
+        (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (fx= (bytes-skip-json-ws s pos end) end)))
+          (parse-lines-loop s next n (fx+ line-no 1) acc recover)
           (bind ((ok bool) (val v)) (json/parse-range-vals s pos end)
             (if ok
-              (parse-lines-loop s next n (fx+ line-no 1) (cons val acc))
-              (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val))))))))))
-
-  ;; Parses each raw line slice in place, returning the raw final tail when the last line has no LF and fails to parse.
-  (def- (parse-lines-recover-loop v r) ((s str) (pos i64) (n i64) (line-no i64) (acc (ValueList v)))
-    -> (values (ParseResult r) (? str))
-    (if (fx>= pos n)
-      (values (cons t (jsonl-node (reverse acc))) nil)
-      (let* ((nl (bytes-find-byte s pos 10))
-             (end (if (fx< nl 0) n nl))
-             (next (if (fx< nl 0) n (fx+ nl 1))))
-        (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
-          (parse-lines-recover-loop s next n (fx+ line-no 1) acc)
-          (bind ((ok bool) (val v)) (json/parse-range-vals s pos end)
-            (cond
-              (ok (parse-lines-recover-loop s next n (fx+ line-no 1) (cons val acc)))
-              ((fx< nl 0) (values (cons t (jsonl-node (reverse acc))) (sub s pos end)))
-              (t (values (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val)))) nil))))))))
+              (parse-lines-loop s next n (fx+ line-no 1) (cons val acc) recover)
+              (cons nil (jsonl-node
+                          (if (and recover (fx< nl 0))
+                            (cons (reverse acc) (sub s pos end))
+                            (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val)))))))))))
 
   ;; Parses JSONL, reporting errors by 1-based physical line and zero-based byte offset in that line when available.
   (def (parse-lines r) ((text str)) -> (ParseResult r)
-    (parse-lines-loop text 0 (len text) 1 nil))
+    (parse-lines-loop text 0 (len text) 1 nil nil))
 
   ;; Recovers preceding records only if the malformed final line has no LF, returning that raw tail verbatim.
   (def (parse-lines-recover r) ((text str)) -> (values (ParseResult r) (? str))
-    (parse-lines-recover-loop text 0 (len text) 1 nil))
+    (let ((res (parse-lines-loop text 0 (len text) 1 nil t)))
+      (if (and (not (car res)) (pairp (cdr res)))
+        (let ((p (jsonl-node (cdr res)))) (values (cons t (jsonl-node (car p))) (cdr p)))
+        (values res nil))))
 
-  ;; Streams each non-blank line's value through f without building the record list (lines parse in place, with no
-  ;; per-line copy); stops at the first malformed line.
+  ;; Streams each non-blank line's value through f in place without building the record list; stops on first error.
   (def- (fold-lines-loop a v r !e) ((s str) (pos i64) (n i64) (line-no i64) (acc a) (f (fn (a v i64) a !e))) -> (ParseResult r) !e
     (if (fx>= pos n)
       (cons t (jsonl-node acc))
       (let* ((nl (bytes-find-byte s pos 10))
              (end (if (fx< nl 0) n nl))
              (next (if (fx< nl 0) n (fx+ nl 1))))
-        (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
+        (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (fx= (bytes-skip-json-ws s pos end) end)))
           (fold-lines-loop s next n (fx+ line-no 1) acc f)
           (bind ((ok bool) (val v)) (json/parse-range-vals s pos end)
             (if ok
               (fold-lines-loop s next n (fx+ line-no 1) (funcall f acc val line-no) f)
               (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val))))))))))
 
-  ;; Folds f over the JSON value of every non-blank line in order, as (f acc value line-no) with 1-based physical
-  ;; line numbers: `(t . acc)`, or `(nil . err-msg)` with parse-lines' message for the first malformed line (f never
-  ;; sees that line or any later one). Unlike parse-lines it keeps only what f keeps, so filters stream.
+  ;; Folds f over the JSON value of every non-blank line in order as (f acc value line-no) with 1-based line numbers.
   (def (fold-lines a v r !e) ((text str) (init a) (f (fn (a v i64) a !e))) -> (ParseResult r) !e
     (fold-lines-loop text 0 (len text) 1 init f))
 
   ;; Serializes a single value to JSON string terminated by newline character.
-  ;; The value stays parameterized: json/stringify accepts any Alien value, not only decoded JSON.
+  ;; Accepts any Alien value supported by json/stringify, not only decoded JSON values.
   (def (encode-line a) ((val a)) -> str
     (cat (json/stringify val) "\n"))
-
-  ;; Delegates an erased record list to json/stringify-lines without imposing a concrete element type guard.
-  (def- (encode-lines-erased v) ((vals (ValueList v))) -> str
-    (json/stringify-lines vals))
 
   ;; Checks that vals is a proper nil-terminated list without inspecting element types (no per-cell erasure).
   (def- (proper-list-p a) ((xs0 a)) -> bool
@@ -109,172 +105,236 @@
         ((pairp xs) (proper-list-p (cdr xs)))
         (t nil))))
 
+  ;; Typed fast parse descriptor wrapping json/stringify-shape: (kvec, pvec, kids, sh0).
+  ;; Stored in filter-encode-loop once activated (budget >= 64) to keep shape accesses statically typed.
+  (type (FastShape c sh) (tuple (vec str) (vec str) (vec c) sh))
+
   ;; Serializes a list of values (including heterogeneous lists) into a multi-line JSON Lines (JSONL) document string,
   ;; every record LF-terminated, through one shared string builder.
   (def (encode-lines a) ((vals a)) -> str
     (if (proper-list-p vals)
-      (encode-lines-erased (jsonl-node vals))
+      (json/stringify-lines (jsonl-node vals))
       (error "jsonl/encode-lines: expected a list")))
 
   ;; Maps a 1-byte try-stringify-line-into sentinel buffer to a fail-closed ParseResult diagnostic.
   (def- encode-err ((out !strbuf)) -> (ParseResult str)
     (let ((code (byte (strbuf-to-str out) 0)))
+      (cons nil
+        (cond
+          ((fx= code 1) "json/stringify: nesting depth exceeds 128")
+          ((fx= code 2) "json/stringify: integer exceeds 4300 digits")
+          (t "jsonl/filter-encode-lines: output exceeds 67108864 bytes")))))
+
+  ;; Scans ASCII digits in s[i..lim); when p0 >= 0 allows a 1- or 2-digit non-zero-ending fraction if <= 6 int digits.
+  ;; In fraction mode (p0 < 0), encodes last digit as (-2 - c) so p0 == -50 rejects empty or trailing-'0' fractions.
+  (def- canon-digs ((s str) (i i64) (lim i64) (end i64) (p0 i64)) -> i64
+    (let ((c (if (fx< i end) (byte s i) -1)))
       (cond
-        ((fx= code 1) (cons nil "json/stringify: nesting depth exceeds 128"))
-        ((fx= code 2) (cons nil "json/stringify: integer exceeds 4300 digits"))
-        (t (cons nil "jsonl/filter-encode-lines: output exceeds 67108864 bytes")))))
-
-  ;; Returns true iff slice s[a0..a1) is strictly less than s[b0..b1) in unsigned byte lexicographic order.
-  (def- slice-lt ((s str) (a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> bool
-    (cond
-      ((fx>= a0 a1) (fx< b0 b1))
-      ((fx>= b0 b1) nil)
-      (t (let ((ba (byte s a0)) (bb (byte s b0)))
-           (cond
-             ((fx< ba bb) t)
-             ((fx> ba bb) nil)
-             (t (slice-lt s (fx+ a0 1) a1 (fx+ b0 1) b1)))))))
-
-  ;; Verifies a JSON string body after opening '"' at i is canonical (plain/valid UTF-8 or canonical 2-byte escapes only);
-  ;; returns index after closing '"' or -1 if non-canonical (e.g. \/, \uXXXX).
-  (def- canon-str ((s str) (i i64) (end i64)) -> i64
-    (let ((j (bytes-find-json-special s i end)))
-      (cond
-        ((fx>= j end) -1)
-        ((fx= (byte s j) 34) (fx+ j 1))
-        ((fx>= (byte s j) 128) (canon-str s (fx+ j 1) end))
-        ((and (fx= (byte s j) 92) (fx< (fx+ j 1) end))
-         (case (byte s (fx+ j 1))
-           ((34 92 98 102 110 114 116) (canon-str s (fx+ j 2) end))
-           (else -1)))
-        (t -1))))
-
-  ;; Scans up to maxd ASCII digits from i, returning (values digit-count end-pos).
-  (def- canon-digits ((s str) (i i64) (end i64) (cnt i64) (maxd i64)) -> (values i64 i64)
-    (if (or (fx>= i end) (fx>= cnt maxd)) (values cnt i)
-      (let ((d (fx- (byte s i) 48)))
-        (if (and (fx>= d 0) (fx<= d 9))
-          (canon-digits s (fx+ i 1) end (fx+ cnt 1) maxd)
-          (values cnt i)))))
-
-  ;; Verifies a JSON number starting at i is already in canonical json/stringify form (exact int <=15 digits or
-  ;; 1..6-int-digit + 1..2-frac-digit non-trailing-zero decimal), returning next index or -1.
-  (def- canon-num ((s str) (i i64) (end i64)) -> i64
-    (let* ((b0 (byte s i))
-           (neg (fx= b0 45))
-           (p0 (if neg (fx+ i 1) i)))
-      (if (fx>= p0 end) -1
-        (let ((d0 (byte s p0)))
-          (cond
-            ((and (not neg) (fx= d0 48))
-             (let ((p1 (fx+ p0 1)))
-               (if (or (fx>= p1 end) (let ((nb (byte s p1))) (or (fx= nb 44) (fx= nb 125) (fx= nb 93)))) p1 -1)))
-            ((and (fx>= d0 49) (fx<= d0 57))
-             (bind ((dc i64) (p i64)) (canon-digits s (fx+ p0 1) end 1 15)
-               (if (fx>= p end) p
-                 (let ((nb (byte s p)))
-                   (cond
-                     ((or (fx= nb 44) (fx= nb 125) (fx= nb 93)) p)
-                     ((and (fx= nb 46) (fx<= dc 6) (fx< (fx+ p 1) end))
-                      (let ((f0 (byte s (fx+ p 1))))
-                        (if (or (fx< f0 48) (fx> f0 57)) -1
-                          (let ((q1 (fx+ p 2)))
-                            (cond
-                              ((and (fx> f0 48) (or (fx>= q1 end) (let ((c (byte s q1))) (or (fx= c 44) (fx= c 125) (fx= c 93))))) q1)
-                              ((and (fx< q1 end) (let ((f1 (byte s q1))) (and (fx>= f1 49) (fx<= f1 57))))
-                               (let ((q2 (fx+ q1 1)))
-                                 (if (or (fx>= q2 end) (let ((c (byte s q2))) (or (fx= c 44) (fx= c 125) (fx= c 93)))) q2 -1)))
-                              (t -1))))))
-                     (t -1))))))
-            (t -1))))))
+        ((and (fx< i lim) (fx>= c 48) (fx<= c 57))
+         (canon-digs s (fx+ i 1) lim end (if (fx< p0 0) (fx- -2 c) p0)))
+        ((and (fx>= p0 0) (fx= c 46) (fx<= (fx- i p0) 6))
+         (canon-digs s (fx+ i 1) (fx+ i 3) end -50))
+        ((fx= p0 -50) -1)
+        (t i))))
 
   ;; Verifies a pre-validated JSON value at s[i..end) is byte-for-byte identical to (json/stringify val), returning next pos or -1.
   (def- canon-val ((s str) (i i64) (end i64) (depth i64)) -> i64
     (if (or (fx>= i end) (fx> depth 4)) -1
-      (let ((b (byte s i)))
+      (let ((b (byte s i)) (i1 (fx+ i 1)))
         (cond
-          ((fx= b 34) (canon-str s (fx+ i 1) end))
-          ((fx= b 123)
-           (let ((p (fx+ i 1)))
-             (if (and (fx< p end) (fx= (byte s p) 125)) (fx+ p 1)
-               (canon-obj s p end (fx+ depth 1) -1 -1))))
-          ((fx= b 91)
-           (let ((p (fx+ i 1)))
-             (if (and (fx< p end) (fx= (byte s p) 93)) (fx+ p 1)
-               (canon-arr s p end (fx+ depth 1)))))
-          ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57))) (canon-num s i end))
-          ((fx= b 116) (fx+ i 4))
+          ((fx= b 34) (canon-str s i1 end))
+          ((or (fx= b 123) (fx= b 91))
+           (if (and (fx< i1 end) (fx= (byte s i1) (fx+ b 2))) (fx+ i1 1)
+             (canon-seq s i1 end (fx+ depth 1) (if (fx= b 123) -1 -2) 0)))
+          ((or (and (fx>= b 48) (fx<= b 57))
+               (and (fx= b 45) (fx< i1 end) (let ((d (byte s i1))) (and (fx>= d 49) (fx<= d 57)))))
+           (let ((p0 (if (fx= b 45) i1 i)))
+             (canon-digs s (fx+ p0 1) (fx+ p0 (if (fx= b 48) 1 15)) end p0)))
+          ((or (fx= b 116) (fx= b 110)) (fx+ i 4))
           ((fx= b 102) (fx+ i 5))
-          ((fx= b 110) (fx+ i 4))
           (t -1)))))
 
-  ;; Verifies a compact JSON object body has plain-ASCII strictly ascending keys and canonical values, returning pos after '}' or -1.
-  (def- canon-obj ((s str) (i i64) (end i64) (depth i64) (pk0 i64) (pk1 i64)) -> i64
-    (if (or (fx>= i end) (not (fx= (byte s i) 34))) -1
-      (let* ((k0 (fx+ i 1)) (ke (bytes-find-json-special s k0 end)))
-        (if (or (fx>= ke end) (not (fx= (byte s ke) 34)) (fx>= (fx+ ke 2) end)
-                (not (fx= (byte s (fx+ ke 1)) 58))
-                (and (fx>= pk0 0) (not (slice-lt s pk0 pk1 k0 ke))))
-          -1
-          (let ((vn (canon-val s (fx+ ke 2) end depth)))
+  ;; Verifies a compact non-empty JSON object (pk0 >= -1) or array (pk0 < -1) body, returning pos after '}'/']' or -1.
+  (def- canon-seq ((s str) (i i64) (end i64) (depth i64) (pk0 i64) (pk1 i64)) -> i64
+    (if (fx>= i end) -1
+      (let ((vp (cond
+                  ((fx< pk0 -1) i)
+                  ((not (fx= (byte s i) 34)) -1)
+                  (t (let* ((k0 (fx+ i 1)) (ke (bytes-find-json-special s k0 end)) (k2 (fx+ ke 2)))
+                       (if (or (fx>= k2 end) (not (fx= (bytes-u16-at s ke) 14882))
+                               (and (fx>= pk0 0) (not (slice-lt s pk0 pk1 k0 ke))))
+                         -1 k2))))))
+        (if (fx< vp 0) -1
+          (let ((vn (canon-val s vp end depth)))
             (if (or (fx< vn 0) (fx>= vn end)) -1
-              (let ((sep (byte s vn)))
-                (cond
-                  ((fx= sep 44) (canon-obj s (fx+ vn 1) end depth k0 ke))
-                  ((fx= sep 125) (fx+ vn 1))
-                  (t -1)))))))))
+              (let ((sep (byte s vn)) (v1 (fx+ vn 1)))
+                (cond ((fx= sep 44) (canon-seq s v1 end depth (if (fx< pk0 -1) -2 (fx+ i 1)) (fx- vp 2)))
+                      ((fx= sep (if (fx< pk0 -1) 93 125)) v1)
+                      (t -1)))))))))
 
-  ;; Verifies a compact JSON array body has canonical comma-separated values with zero whitespace, returning pos after ']' or -1.
-  (def- canon-arr ((s str) (i i64) (end i64) (depth i64)) -> i64
-    (let ((vn (canon-val s i end depth)))
-      (if (or (fx< vn 0) (fx>= vn end)) -1
-        (let ((sep (byte s vn)))
-          (cond
-            ((fx= sep 44) (canon-arr s (fx+ vn 1) end depth))
-            ((fx= sep 93) (fx+ vn 1))
-            (t -1))))))
+  ;; Parses a positive JSON int (<=15 digits) or 1..6-int + 1..2-frac decimal directly (IEEE-754 exact), else rc=1.
+  (def- (parse-pos-num v) ((s str) (i i64) (lim i64) (end i64) (acc i64) (sc i64)) -> (values i64 v i64)
+    (let ((c (if (and (fx<= end (string-length s)) (fx< i end)) (byte s i) -1)))
+      (cond
+        ((and (fx< i lim) (fx>= c 48) (fx<= c 57))
+         (parse-pos-num s (fx+ i 1) lim end (fx+ (fx* acc 10) (fx- c 48)) (fx* sc 10)))
+        ((and (fx= sc 0) (fx= c 46) (fx<= acc 999999))
+         (parse-pos-num s (fx+ i 1) (fx+ i 3) end acc 1))
+        ((and (or (fx= c 44) (fx= c 125)) (not (fx= sc 1)))
+         (if (fx= sc 0)
+           (values 2 (jsonl-node acc) i)
+           (values (if (fx= (byte s (fx- i 1)) 48) 3 2) (jsonl-node (f64/ (f64 acc) (f64 sc))) i)))
+        (t (values 1 (jsonl-node nil) i)))))
 
-  ;; True iff already-parsed JSON line s[pos..end) is guaranteed byte-for-byte identical to (json/stringify val).
-  (def- canonical-line-p ((s str) (pos i64) (end i64)) -> bool
-    (fx= (canon-val s pos end 0) end))
+  ;; Wraps child 'json--mshape entries recursively (bounded by json/stringify-shape depth 8).
+  (def- (build-fast-kids c) ((cv (vec c)) (i i64) (k i64) (out (!vec c))) -> (vec c)
+    (if (fx>= i k)
+      (let (((done (vec c)) out)) done)
+      (build-fast-kids cv (fx+ i 1) k (put out i (jsonl-node (init-fast-shape "" -1 0 0 (vec-ref cv i)))))))
 
-  ;; Streams each non-blank line through pred, serializing kept values directly into one strbuf so discarded
-  ;; records never accumulate on the heap; copies already-canonical lines in one slice and stops fail-closed on errors.
-  (def- (filter-encode-loop v sh !e) ((s str) (pos i64) (n i64) (line-no i64) (pred (fn (v i64) bool !e))
-                                      (have-shape bool) (shape sh) (out !strbuf)) -> (ParseResult str) !e
+  ;; Builds FastShape from cls=0 'json--mshape (k <= 32): pos<0 child; pos>=0 verifies s[pos..) and next non-blank line match p0.
+  (def- (init-fast-shape sh c) ((s str) (pos i64) (next i64) (n i64) (sh-raw sh)) -> (? (FastShape c sh))
+    (if (vecp sh-raw)
+      (let (((sh (vec c)) (jsonl-node sh-raw)))
+        (if (eq (vec-ref sh 1) 0)
+          (let (((k i64) (jsonl-node (vec-ref sh 2))) ((pv (vec str)) (jsonl-node (vec-ref sh 4))))
+            (if (and (fx<= k 32)
+                     (or (fx< pos 0)
+                         (let ((p0 (vec-ref pv 0)))
+                           (and (bytes-span-eq s pos p0)
+                                (bytes-span-eq s (bytes-skip-json-ws s next n) p0)))))
+              (vec (jsonl-node (vec-ref sh 3)) pv
+                   (build-fast-kids (jsonl-node (vec-ref sh 5)) 0 k (vec-make k (jsonl-node nil))) sh-raw)
+              nil))
+          nil))
+      nil))
+
+  ;; Parses a canonical escaped/UTF-8 string at '"' vp via json/parse-range-vals; returns rc=4 on hit, else rc=1 bailout.
+  (def- (parse-subval v) ((s str) (vp i64) (end i64)) -> (values i64 v i64)
+    (if (fx< end 0) (parse-subval s vp end)
+      (let ((cn (canon-str s (fx+ vp 1) end)))
+        (if (and (fx>= cn 0) (fx< cn end))
+          (bind ((ok bool) sv) (json/parse-range-vals s vp cn)
+            (if ok (values 4 sv cn) (values 1 (jsonl-node nil) vp)))
+          (values 1 (jsonl-node nil) vp)))))
+
+  ;; Self-tail-recursive shaped object parser (depth <= 8, state = canon | idx<<1 | k<<7 | sub<<13); returns rc=2/3/4 or 1.
+  ;; @opt-hot
+  (def- (parse-shaped-loop v c sh) ((s str) (pos i64) (end i64) (fsh (FastShape c sh)) (m (!map str v)) (state i64)) -> (values i64 v i64)
+    (let* ((ok-len (fx<= end (string-length s)))
+           (idx (fxand (fxshr state 1) 63))
+           (k (fxand (fxshr state 7) 63))
+           (vp (if (and ok-len (fx< idx k))
+                 (let* ((lit (vec-ref (at fsh 1) idx)) (ll (string-length lit)))
+                   (if (and (fx<= ll (fx- end pos)) (bytes-span-eq s pos lit)) (fx+ pos ll) -1))
+                 -1)))
+      (cond
+        ((fx>= vp 0)
+         (let ((vb (if (fx< vp end) (byte s vp) -1)))
+           (bind ((vrc i64) val (vn i64))
+                 (cond
+                   ((fx= vb 34)
+                    (let ((j (bytes-find-json-special s (fx+ vp 1) end)))
+                      (if (and (fx< j end) (fx= (byte s j) 34))
+                        (values 2 (jsonl-node (sub s (fx+ vp 1) j)) (fx+ j 1))
+                        (parse-subval s vp end))))
+                   ((and (fx>= vb 48) (fx<= vb 57))
+                    (parse-pos-num s (fx+ vp 1) (fx+ vp (if (fx= vb 48) 1 15)) end (fx- vb 48) 0))
+                   ((and (fx= vb 123) (not (null (vec-ref (at fsh 2) idx))))
+                    (let (((ksh (FastShape c sh)) (jsonl-node (vec-ref (at fsh 2) idx))) ((m0 (!map str v)) (make-map)))
+                      (parse-shaped-loop s vp end ksh m0 (fxor (fxshl (vec-len (at ksh 0)) 7) 1))))
+                   ((and (fx= vb 91) (fx< (fx+ vp 2) end) (fx= (byte s (fx+ vp 1)) 34))
+                    (let* ((a0 (fx+ vp 2))
+                           (j0 (bytes-find-json-special s a0 end))
+                           (a1 (fx+ j0 3))
+                           (j1 (if (and (fx< a1 end) (fx= (byte s j0) 34) (fx= (bytes-u16-at s (fx+ j0 1)) 8748))
+                                 (bytes-find-json-special s a1 end) -1)))
+                      (if (and (fx>= j1 0) (fx< (fx+ j1 1) end) (fx= (bytes-u16-at s j1) 23842))
+                        (values 2 (jsonl-node (vec (sub s a0 j0) (sub s a1 j1))) (fx+ j1 2))
+                        (values 1 (jsonl-node nil) vp))))
+                   (t (values 1 (jsonl-node nil) vp)))
+             (if (fx< vrc 2)
+               (let (((_m (map str v)) m)) (values 1 (jsonl-node nil) vn))
+               (let (((m1 (!map str v)) (put m (vec-ref (at fsh 0) idx) val)))
+                 (parse-shaped-loop s vn end fsh m1
+                   (if (fx= vrc 2)
+                     (fx+ state 2)
+                     (fxor (fxand (fx+ state 2) (if (fx= vrc 3) -2 -1)) (if (fx= vrc 4) 8192 0)))))))))
+        ((and ok-len (fx>= idx k) (fx< pos end) (fx= (byte s pos) 125))
+         (let (((done (map str v)) m))
+           (values
+             (cond
+               ((fx= (fxand state 1) 0) 3)
+               ((fx= (fxand state 8192) 0) 2)
+               (t 4))
+             (jsonl-node done)
+             (fx+ pos 1))))
+        (t (let (((_m (map str v)) m)) (values 1 (jsonl-node nil) pos))))))
+
+  ;; Freezes a consumed affine output builder in place into a string without copying (isolated from opaque calls).
+  (def- freeze-out ((out !strbuf)) -> str
+    (if (fx< (strbuf-len out) 0) (freeze-out out) (strbuf-to-str out)))
+
+  ;; Streams non-blank lines through pred (8 loop params); budget >= 64 means shape holds a FastShape descriptor.
+  (def- (filter-encode-loop v sh c !e) ((s str) (pos i64) (n i64) (line-no i64) (pred (fn (v i64) bool !e))
+                                        (shape sh) (budget i64) (out !strbuf)) -> (ParseResult str) !e
     (if (fx>= pos n)
-      (cons t (strbuf-to-str out))
+      (cons t (freeze-out out))
       (let* ((nl (bytes-find-byte s pos 10))
              (end (if (fx< nl 0) n nl))
-             (next (if (fx< nl 0) n (fx+ nl 1))))
-        (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
-          (filter-encode-loop s next n (fx+ line-no 1) pred have-shape shape out)
-          (bind ((ok bool) (val v)) (json/parse-range-vals s pos end)
-            (if ok
-              (if (funcall pred val line-no)
-                (cond
-                  ((and (fx<= (fx+ (strbuf-len out) (fx+ (fx- end pos) 1)) 67108864)
-                        (canonical-line-p s pos end))
-                   (filter-encode-loop s next n (fx+ line-no 1) pred have-shape shape
-                     (strbuf-push-byte! (strbuf-push-slice! out s pos end) 10)))
-                  (have-shape
-                   (let (((o1 !strbuf) (json/try-stringify-line-trusted val shape out)))
-                     (if (fx= (strbuf-len o1) 1)
-                       (encode-err o1)
-                       (filter-encode-loop s next n (fx+ line-no 1) pred t shape o1))))
-                  (t
-                   (let* ((s1 (json/stringify-shape val))
-                          ((o1 !strbuf) (json/try-stringify-line-trusted val s1 out)))
-                     (if (fx= (strbuf-len o1) 1)
-                       (encode-err o1)
-                       (filter-encode-loop s next n (fx+ line-no 1) pred t (jsonl-node s1) o1)))))
-                (filter-encode-loop s next n (fx+ line-no 1) pred have-shape shape out))
-              (cons nil (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val)))))))))
+             (next (if (fx< nl 0) n (fx+ nl 1)))
+             (b0 (if (fx< pos end) (byte s pos) 0))
+             (shaped (fx>= budget 64)))
+        (if (or (fx>= pos end) (and (fx<= b0 32) (fx= (bytes-skip-json-ws s pos end) end)))
+          (filter-encode-loop s next n (fx+ line-no 1) pred shape budget out)
+          (bind ((rc0 i64) (val0 v))
+            (if (and shaped (fx= b0 123) (fx<= (fx- end pos) 4096))
+              (let (((fsh (FastShape c sh)) (jsonl-node shape)) ((m0 (!map str v)) (make-map)))
+                (bind ((src i64) sval (nx i64))
+                      (parse-shaped-loop s pos end fsh m0 (fxor (fxshl (vec-len (at fsh 0)) 7) 1))
+                  (if (and (fx>= src 2) (or (fx= nx end) (fx= (bytes-skip-json-ws s nx end) end)))
+                    (values (if (fx= nx end) src 3) sval)
+                    (values 1 (jsonl-node nil)))))
+              (values 1 (jsonl-node nil)))
+            (bind ((rc i64) (val v))
+              (if (fx>= rc0 2)
+                (values rc0 val0)
+                (bind ((ok bool) rval) (json/parse-range-vals s pos end) (values (if ok 1 0) rval)))
+              (if (fx= rc 0)
+                (cons nil (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val)))
+                (let ((keep (funcall pred val line-no))
+                      (sh0 (if shaped (let (((f (FastShape c sh)) (jsonl-node shape))) (at f 3)) shape)))
+                  (bind ((sh1 sh) (bud1 i64))
+                    (cond
+                      ((fx= budget 0) (values shape 0))
+                      (shaped
+                       (let ((nb (fx+ budget (cond ((fx= rc 1) 512) (keep (if (fx= rc 2) -512 -128)) ((fx= rc 2) 0) (t 64)))))
+                         (cond ((fx>= nb 1600) (values sh0 (fxand budget 15)))
+                               ((fx< nb 64) (values shape (fxor (fxand budget 15) 64)))
+                               (t (values shape nb)))))
+                      ((and (fx>= pos 8192) (fx>= n 16384))
+                       (let ((fsh (if (and (fx= b0 123) (mapp val))
+                                    (init-fast-shape s pos next n (jsonl-node (json/stringify-shape val)))
+                                    nil)))
+                         (if (null fsh) (values shape (fx- budget 1)) (values (jsonl-node fsh) (fx+ 63 budget)))))
+                      (t (values shape budget)))
+                    (if (or (not keep)
+                            (and (fx<= (fx+ (fx- end pos) 1) (fx- 67108864 (strbuf-len out)))
+                                 (or (fx= rc 2) (fx= rc 4) (and (fx= rc 1) (fx= (canon-val s pos end 0) end)))))
+                      (filter-encode-loop s next n (fx+ line-no 1) pred sh1 bud1
+                        (if keep
+                          (let (((o0 !strbuf) (strbuf-push-slice! out s pos (if (fx< nl 0) end next))))
+                            (if (fx< nl 0) (strbuf-push-byte! o0 10) o0))
+                          out))
+                      (let* ((se (if (null (jsonl-node sh0)) (jsonl-node (json/stringify-shape val)) sh0))
+                             ((o1 !strbuf) (json/try-stringify-line-trusted val se out)))
+                        (if (fx= (strbuf-len o1) 1)
+                          (encode-err o1)
+                          (filter-encode-loop s next n (fx+ line-no 1) pred (if (fx>= bud1 64) sh1 se) bud1 o1)))))))))))))
 
   ;; Streams non-blank JSONL lines through pred and encodes kept values directly into one LF-terminated string
   ;; without retaining a record list on the heap.
   (def (filter-encode-lines v !e) ((text str) (pred (fn (v i64) bool !e))) -> (ParseResult str) !e
-    (let* ((n (len text))
-           (cap0 (fx+ (fxshr n 2) 4096))
-           (cap (if (fx> cap0 8388608) 8388608 cap0)))
-      (filter-encode-loop text 0 n 1 pred nil (jsonl-node nil) (strbuf-new cap)))))
+    (let* ((n (len text)) (c (fx+ (fxshr n 2) 4096)))
+      (filter-encode-loop text 0 n 1 pred (jsonl-node nil) 2
+        (strbuf-new (if (fx> c 8388608) 8388608 c))))))

@@ -3458,6 +3458,23 @@
       (ra run-modes "sse_regress --caps none" "tests/stdlib/net/sse_regress_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
       (ra run-modes "jsonrpc_regress --caps try" "tests/stdlib/net/jsonrpc_regress_test.aln" ("--caps" "try") "ALL_TESTS_PASSED" all)
       (ra run-modes "json_r16 --caps io,try" "tests/stdlib/formats/json_r16_test.aln" ("--caps" "io,try") "ALL_TESTS_PASSED" all)
+      (ra run-modes "jsonl_fastpath --caps io" "tests/stdlib/formats/jsonl_fastpath_test.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
+      (r run-line-check "jsonl_fastpath 64MiB raw-copy guard (-O2)"
+        (alien "-O2" "--caps" "io" "--lib-dir" "lib" "--file" "tests/stdlib/formats/jsonl_fastpath_test.aln" "--run" "main-64mib") nil
+        "JSONL_64MIB_OK")
+      ;; Catches allocation-wasting hard-bailout backoff regressions (2-key 3000B-string + null tail; ~35.1 MB ON vs ~45.9 MB OFF).
+      (rat run-peak-live-cases "jsonl_backoff" "tests/stdlib/formats/jsonl_fastpath_test.aln" ("--caps" "io") ("main-backoff-alloc")
+        "JSONL_BACKOFF_OK" (mem 50331648 40000000 0) (o2))
+      (r run-marker-check "jtools.jsonl x86-64 -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "x86-64-linux" "--lib-dir" "lib" "--file"
+          "lib/jtools/jsonl.aln") nil nil)
+      (r run-marker-check "jtools.jsonl aarch64 -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
+          "lib/jtools/jsonl.aln") nil nil)
+      (rat run-a64-file t "[SKIP] jsonl_fastpath aarch64 -O2: qemu-aarch64 not found" "jsonl_fastpath_a64" "jsonl_fastpath build aarch64 -O2"
+        ("-O2" "--target" "aarch64-linux" "--caps" "io") "tests/stdlib/formats/jsonl_fastpath_test.aln" "jsonl_fastpath aarch64 -O2 (qemu-aarch64)"
+        "main" "ALL_TESTS_PASSED")
+      (rat run-wasm32-compact-marker "jsonl_fastpath" "tests/stdlib/formats/jsonl_fastpath_test.aln" ("--caps" "io") "ALL_TESTS_PASSED")
       (ra run-modes "sjson_acr_proto_regress --caps io,try --strict-types" "tests/core/sjson_acr_proto_regress_test.aln"
         ("--caps" "io,try" "--strict-types") "sjson_acr_proto_regress_test: PASS (25 checks)" all)
       (rat run-wasm32-compact-marker "sjson_acr_proto_regress" "tests/core/sjson_acr_proto_regress_test.aln" ("--caps" "io,try" "--strict-types")
