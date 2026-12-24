@@ -972,48 +972,24 @@
         c0
         (gemm-1x3-k-loop a br c0 ao k kk n))))
 
-  ;; Zero-spill 512-bit AVX-512 / 256-bit AVX2 1x10 two-chain microkernel (13 ZMM regs) over direct C and 20.6 KiB stride-264 B panel.
-  ;; Cold-path ordered retry in mat-mul-impl recovers exact finite results if two-chain grouping overflows near f64 max.
-  (def- gemm-k1x10-264 ((c !f64-vec) (coff i64) (bp &f64-vec)
-                        (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64)
-                        (a5 f64) (a6 f64) (a7 f64) (a8 f64) (a9 f64) (j i64) (jw i64)) -> !f64-vec
+  ;; Zero-spill 512-bit AVX-512 / 256-bit AVX2 2x4 microkernel over direct C and 8.25 KiB stride-264 B slab.
+  (def- gemm-k2x4-264 ((c !f64-vec) (co0 i64) (co1 i64) (bp &f64-vec)
+                       (a00 f64) (a01 f64) (a02 f64) (a03 f64)
+                       (a10 f64) (a11 f64) (a12 f64) (a13 f64) (j i64) (jw i64)) -> !f64-vec
     (if (fx>= j jw)
       c
-      (let* ((cj (fx+ coff j))
-             (s0 (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref c cj) (f64* (f64-vec-ref bp j) a0))
-                                         (f64* (f64-vec-ref bp (fx+ j 264)) a1))
-                                   (f64* (f64-vec-ref bp (fx+ j 528)) a2))
-                             (f64* (f64-vec-ref bp (fx+ j 792)) a3))
-                       (f64* (f64-vec-ref bp (fx+ j 1056)) a4)))
-             (s1 (f64+ (f64+ (f64+ (f64+ (f64* (f64-vec-ref bp (fx+ j 1320)) a5)
-                                         (f64* (f64-vec-ref bp (fx+ j 1584)) a6))
-                                   (f64* (f64-vec-ref bp (fx+ j 1848)) a7))
-                             (f64* (f64-vec-ref bp (fx+ j 2112)) a8))
-                       (f64* (f64-vec-ref bp (fx+ j 2376)) a9))))
-        (gemm-k1x10-264 (f64-vec-set c cj (f64+ s0 s1)) coff bp a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 (fx+ j 1) jw))))
+      (let* ((c0 (fx+ co0 j))
+             (c1 (fx+ co1 j))
+             (v0 (f64-vec-ref bp j))
+             (v1 (f64-vec-ref bp (fx+ j 264)))
+             (v2 (f64-vec-ref bp (fx+ j 528)))
+             (v3 (f64-vec-ref bp (fx+ j 792)))
+             (r0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref c c0) (f64* v0 a00)) (f64* v1 a01)) (f64* v2 a02)) (f64* v3 a03)))
+             (r1 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref c c1) (f64* v0 a10)) (f64* v1 a11)) (f64* v2 a12)) (f64* v3 a13)))
+             ((ca !f64-vec) (f64-vec-set c c0 r0)))
+        (gemm-k2x4-264 (f64-vec-set ca c1 r1) co0 co1 bp a00 a01 a02 a03 a10 a11 a12 a13 (fx+ j 1) jw))))
 
-  ;; Zero-spill 512-bit / 256-bit ordered 1x4 microkernel for k % 10 remainder over stride-264 B panel.
-  (def- gemm-k1x4-264 ((c !f64-vec) (coff i64) (bp &f64-vec)
-                       (a0 f64) (a1 f64) (a2 f64) (a3 f64) (j i64) (jw i64)) -> !f64-vec
-    (if (fx>= j jw)
-      c
-      (let* ((cj (fx+ coff j))
-             (s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref c cj) (f64* (f64-vec-ref bp j) a0))
-                                  (f64* (f64-vec-ref bp (fx+ j 264)) a1))
-                            (f64* (f64-vec-ref bp (fx+ j 528)) a2))
-                      (f64* (f64-vec-ref bp (fx+ j 792)) a3))))
-        (gemm-k1x4-264 (f64-vec-set c cj s) coff bp a0 a1 a2 a3 (fx+ j 1) jw))))
-
-  ;; Zero-spill 512-bit / 256-bit ordered 1x2 microkernel for k % 4 remainder over stride-264 B panel.
-  (def- gemm-k1x2-264 ((c !f64-vec) (coff i64) (bp &f64-vec) (a0 f64) (a1 f64) (j i64) (jw i64)) -> !f64-vec
-    (if (fx>= j jw)
-      c
-      (let* ((cj (fx+ coff j))
-             (s (f64+ (f64+ (f64-vec-ref c cj) (f64* (f64-vec-ref bp j) a0))
-                      (f64* (f64-vec-ref bp (fx+ j 264)) a1))))
-        (gemm-k1x2-264 (f64-vec-set c cj s) coff bp a0 a1 (fx+ j 1) jw))))
-
-  ;; Zero-spill 512-bit / 256-bit 1x1 rank-1 update for odd k remainder and small/skinny GEMM.
+  ;; Zero-spill 512-bit / 256-bit 1x1 rank-1 update for odd rows, k % 4 remainder, and small/skinny GEMM.
   (def- gemm-k1x1 ((dst !f64-vec) (coff i64) (src &f64-vec) (boff i64) (a0 f64) (j i64) (jw i64)) -> !f64-vec
     (if (fx>= j jw)
       dst
@@ -1021,100 +997,105 @@
         (gemm-k1x1 (f64-vec-set dst cj (f64+ (f64-vec-ref dst cj) (f64* (f64-vec-ref src (fx+ boff j)) a0)))
           coff src boff a0 (fx+ j 1) jw))))
 
-  ;; Packs kw (<= 10) rows of B[k0..k0+kw, j0..j0+jw) into L1D-resident 20.6 KiB stride-264 buffer bp.
-  (def- gemm-pack-b264 ((bd &f64-vec) (bp !f64-vec) (r i64) (k0 i64) (kw i64) (n i64) (j0 i64) (jw i64)) -> !f64-vec
-    (if (fx>= r kw)
+  ;; Packs 4 rows of B[k0..k0+4, j0..j0+jw) into 64B-aligned odd-cache-line stride-264 buffer bp (8.25 KiB).
+  (def- gemm-pack-b264 ((bd &f64-vec) (bp !f64-vec) (r i64) (k0 i64) (n i64) (j0 i64) (jw i64)) -> !f64-vec
+    (if (fx>= r 4)
       bp
       (gemm-pack-b264 bd
         (gemm-copy-lanes bd (fx+ (fx* (fx+ k0 r) n) j0) bp (fx* r 264) 0 jw)
-        (fx+ r 1) k0 kw n j0 jw)))
+        (fx+ r 1) k0 n j0 jw)))
 
-  ;; Sweeps rows [i..i1) directly into C strip against 10 L1D-hot packed B rows.
-  (def- gemm-sweep-10 ((a &f64-vec) (bp &f64-vec) (c !f64-vec)
-                       (i i64) (r0 i64) (i1 i64) (kk i64) (n i64) (j0 i64) (jw i64) (k i64)) -> !f64-vec
-    (if (fx>= i i1)
-      c
-      (let ((ak (fx+ (fx* i kk) k))
-            (co (fx+ (fx* (fx- i r0) n) j0)))
-        (gemm-sweep-10 a bp
-          (gemm-k1x10-264 c co bp
-            (f64-vec-ref a ak) (f64-vec-ref a (fx+ ak 1)) (f64-vec-ref a (fx+ ak 2))
-            (f64-vec-ref a (fx+ ak 3)) (f64-vec-ref a (fx+ ak 4)) (f64-vec-ref a (fx+ ak 5))
-            (f64-vec-ref a (fx+ ak 6)) (f64-vec-ref a (fx+ ak 7)) (f64-vec-ref a (fx+ ak 8))
-            (f64-vec-ref a (fx+ ak 9)) 0 jw)
-          (fx+ i 1) r0 i1 kk n j0 jw k))))
-
-  ;; Sweeps rows [i..i1) directly into C strip against 4 L1D-hot packed B rows.
-  (def- gemm-sweep-4 ((a &f64-vec) (bp &f64-vec) (c !f64-vec)
-                      (i i64) (r0 i64) (i1 i64) (kk i64) (n i64) (j0 i64) (jw i64) (k i64)) -> !f64-vec
-    (if (fx>= i i1)
-      c
-      (let ((ak (fx+ (fx* i kk) k))
-            (co (fx+ (fx* (fx- i r0) n) j0)))
-        (gemm-sweep-4 a bp
-          (gemm-k1x4-264 c co bp
-            (f64-vec-ref a ak) (f64-vec-ref a (fx+ ak 1)) (f64-vec-ref a (fx+ ak 2)) (f64-vec-ref a (fx+ ak 3)) 0 jw)
-          (fx+ i 1) r0 i1 kk n j0 jw k))))
-
-  ;; Sweeps rows [i..i1) directly into C strip against 2 L1D-hot packed B rows.
-  (def- gemm-sweep-2 ((a &f64-vec) (bp &f64-vec) (c !f64-vec)
-                      (i i64) (r0 i64) (i1 i64) (kk i64) (n i64) (j0 i64) (jw i64) (k i64)) -> !f64-vec
-    (if (fx>= i i1)
-      c
-      (let ((ak (fx+ (fx* i kk) k))
-            (co (fx+ (fx* (fx- i r0) n) j0)))
-        (gemm-sweep-2 a bp
-          (gemm-k1x2-264 c co bp (f64-vec-ref a ak) (f64-vec-ref a (fx+ ak 1)) 0 jw)
-          (fx+ i 1) r0 i1 kk n j0 jw k))))
-
-  ;; Sweeps rows [i..i1) directly into C strip against 1 B row (final odd k step).
+  ;; Sweeps rows [i..i1) directly into C strip across B rows [k0..k1) via ordered 1x1 updates (row-major on A and C).
   (def- gemm-sweep-1 ((a &f64-vec) (bd &f64-vec) (c !f64-vec)
-                      (i i64) (r0 i64) (i1 i64) (kk i64) (n i64) (j0 i64) (jw i64) (k i64)) -> !f64-vec
-    (if (fx>= i i1)
-      c
-      (gemm-sweep-1 a bd
-        (gemm-k1x1 c (fx+ (fx* (fx- i r0) n) j0) bd (fx+ (fx* k n) j0) (f64-vec-ref a (fx+ (fx* i kk) k)) 0 jw)
-        (fx+ i 1) r0 i1 kk n j0 jw k)))
+                      (i i64) (r0 i64) (i1 i64) (kk i64) (n i64) (j0 i64) (jw i64) (k i64) (k0 i64) (k1 i64)) -> !f64-vec
+    (cond
+      ((fx>= i i1) c)
+      ((fx>= k k1) (gemm-sweep-1 a bd c (fx+ i 1) r0 i1 kk n j0 jw k0 k0 k1))
+      (t
+       (gemm-sweep-1 a bd
+         (gemm-k1x1 c (fx+ (fx* (fx- i r0) n) j0) bd (fx+ (fx* k n) j0) (f64-vec-ref a (fx+ (fx* i kk) k)) 0 jw)
+         i r0 i1 kk n j0 jw (fx+ k 1) k0 k1))))
 
-  ;; Direct-C L1/L2-blocked GEMM driver reusing ONE 20.6 KiB nursery bp (zero C-tile copies, bit-exact seq == par).
-  (def- gemm-strip ((a &f64-vec) (bd &f64-vec) (bp !f64-vec) (c !f64-vec)
+  ;; Sweeps rows [i..i1) in 2-row pairs against 3 preallocated 8.25 KiB B slabs (24.75 KiB total; 8.25 KiB active per k2x4).
+  (def- gemm-sweep-12 ((a &f64-vec) (bd &f64-vec) (bp0 &f64-vec) (bp1 &f64-vec) (bp2 &f64-vec) (c !f64-vec)
+                       (i i64) (r0 i64) (i1 i64) (kk i64) (n i64) (j0 i64) (jw i64) (k i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 2) i1)
+       (let* ((co0 (fx+ (fx* (fx- i r0) n) j0))
+              (co1 (fx+ co0 n))
+              (ak0 (fx+ (fx* i kk) k))
+              (ak1 (fx+ ak0 kk))
+              ((c1 !f64-vec) (gemm-k2x4-264 c co0 co1 bp0
+                               (f64-vec-ref a ak0) (f64-vec-ref a (fx+ ak0 1))
+                               (f64-vec-ref a (fx+ ak0 2)) (f64-vec-ref a (fx+ ak0 3))
+                               (f64-vec-ref a ak1) (f64-vec-ref a (fx+ ak1 1))
+                               (f64-vec-ref a (fx+ ak1 2)) (f64-vec-ref a (fx+ ak1 3)) 0 jw))
+              ((c2 !f64-vec) (gemm-k2x4-264 c1 co0 co1 bp1
+                               (f64-vec-ref a (fx+ ak0 4)) (f64-vec-ref a (fx+ ak0 5))
+                               (f64-vec-ref a (fx+ ak0 6)) (f64-vec-ref a (fx+ ak0 7))
+                               (f64-vec-ref a (fx+ ak1 4)) (f64-vec-ref a (fx+ ak1 5))
+                               (f64-vec-ref a (fx+ ak1 6)) (f64-vec-ref a (fx+ ak1 7)) 0 jw)))
+         (gemm-sweep-12 a bd bp0 bp1 bp2
+           (gemm-k2x4-264 c2 co0 co1 bp2
+             (f64-vec-ref a (fx+ ak0 8)) (f64-vec-ref a (fx+ ak0 9))
+             (f64-vec-ref a (fx+ ak0 10)) (f64-vec-ref a (fx+ ak0 11))
+             (f64-vec-ref a (fx+ ak1 8)) (f64-vec-ref a (fx+ ak1 9))
+             (f64-vec-ref a (fx+ ak1 10)) (f64-vec-ref a (fx+ ak1 11)) 0 jw)
+           (fx+ i 2) r0 i1 kk n j0 jw k)))
+      ((fx< i i1)
+       (gemm-sweep-1 a bd c i r0 i1 kk n j0 jw k k (fx+ k 12)))
+      (t c)))
+
+  ;; Sweeps rows [i..i1) in 2-row pairs against 1 L1D-hot 8.25 KiB B slab for k % 12 remainder.
+  (def- gemm-sweep-4 ((a &f64-vec) (bd &f64-vec) (bp0 &f64-vec) (c !f64-vec)
+                      (i i64) (r0 i64) (i1 i64) (kk i64) (n i64) (j0 i64) (jw i64) (k i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 2) i1)
+       (let* ((co0 (fx+ (fx* (fx- i r0) n) j0))
+              (co1 (fx+ co0 n))
+              (ak0 (fx+ (fx* i kk) k))
+              (ak1 (fx+ ak0 kk)))
+         (gemm-sweep-4 a bd bp0
+           (gemm-k2x4-264 c co0 co1 bp0
+             (f64-vec-ref a ak0) (f64-vec-ref a (fx+ ak0 1))
+             (f64-vec-ref a (fx+ ak0 2)) (f64-vec-ref a (fx+ ak0 3))
+             (f64-vec-ref a ak1) (f64-vec-ref a (fx+ ak1 1))
+             (f64-vec-ref a (fx+ ak1 2)) (f64-vec-ref a (fx+ ak1 3)) 0 jw)
+           (fx+ i 2) r0 i1 kk n j0 jw k)))
+      ((fx< i i1)
+       (gemm-sweep-1 a bd c i r0 i1 kk n j0 jw k k (fx+ k 4)))
+      (t c)))
+
+  ;; Direct-C L1D/L2-tiled GEMM driver (MC=128, NC=256) reusing three 8.25 KiB B slabs (bit-exact seq == par).
+  (def- gemm-strip ((a &f64-vec) (bd &f64-vec) (bp0 !f64-vec) (bp1 !f64-vec) (bp2 !f64-vec) (c !f64-vec)
                     (r0 i64) (r1 i64) (kk i64) (n i64) (i0 i64) (j0 i64) (k i64)) -> f64-vec
     (cond
       ((fx>= i0 r1) c)
-      ((fx>= j0 n) (gemm-strip a bd bp c r0 r1 kk n (fx+ i0 256) 0 0))
-      ((fx>= k kk) (gemm-strip a bd bp c r0 r1 kk n i0 (fx+ j0 256) 0))
+      ((fx>= j0 n) (gemm-strip a bd bp0 bp1 bp2 c r0 r1 kk n (fx+ i0 128) 0 0))
+      ((fx>= k kk) (gemm-strip a bd bp0 bp1 bp2 c r0 r1 kk n i0 (fx+ j0 256) 0))
       (t
        (let* ((jw (let ((rem (fx- n j0))) (if (fx< rem 256) rem 256)))
-              (i1 (let ((end (fx+ i0 256))) (if (fx< end r1) end r1)))
+              (i1 (let ((end (fx+ i0 128))) (if (fx< end r1) end r1)))
               (kr (fx- kk k)))
          (cond
-           ((fx>= kr 10)
-            (let* (((bp1 !f64-vec) (gemm-pack-b264 bd bp 0 k 10 n j0 jw))
-                   ((c1 !f64-vec) (gemm-sweep-10 a bp1 c i0 r0 i1 kk n j0 jw k)))
-              (gemm-strip a bd bp1 c1 r0 r1 kk n i0 j0 (fx+ k 10))))
+           ((fx>= kr 12)
+            (let* (((b0 !f64-vec) (gemm-pack-b264 bd bp0 0 k n j0 jw))
+                   ((b1 !f64-vec) (gemm-pack-b264 bd bp1 0 (fx+ k 4) n j0 jw))
+                   ((b2 !f64-vec) (gemm-pack-b264 bd bp2 0 (fx+ k 8) n j0 jw))
+                   ((c1 !f64-vec) (gemm-sweep-12 a bd b0 b1 b2 c i0 r0 i1 kk n j0 jw k)))
+              (gemm-strip a bd b0 b1 b2 c1 r0 r1 kk n i0 j0 (fx+ k 12))))
            ((fx>= kr 4)
-            (let* (((bp1 !f64-vec) (gemm-pack-b264 bd bp 0 k 4 n j0 jw))
-                   ((c1 !f64-vec) (gemm-sweep-4 a bp1 c i0 r0 i1 kk n j0 jw k)))
-              (gemm-strip a bd bp1 c1 r0 r1 kk n i0 j0 (fx+ k 4))))
-           ((fx>= kr 2)
-            (let* (((bp1 !f64-vec) (gemm-pack-b264 bd bp 0 k 2 n j0 jw))
-                   ((c1 !f64-vec) (gemm-sweep-2 a bp1 c i0 r0 i1 kk n j0 jw k)))
-              (gemm-strip a bd bp1 c1 r0 r1 kk n i0 j0 (fx+ k 2))))
+            (let* (((b0 !f64-vec) (gemm-pack-b264 bd bp0 0 k n j0 jw))
+                   ((c1 !f64-vec) (gemm-sweep-4 a bd b0 c i0 r0 i1 kk n j0 jw k)))
+              (gemm-strip a bd b0 bp1 bp2 c1 r0 r1 kk n i0 j0 (fx+ k 4))))
            (t
-            (let (((c1 !f64-vec) (gemm-sweep-1 a bd c i0 r0 i1 kk n j0 jw k)))
-              (gemm-strip a bd bp c1 r0 r1 kk n i0 j0 (fx+ k 1)))))))))
+            (let (((c1 !f64-vec) (gemm-sweep-1 a bd c i0 r0 i1 kk n j0 jw k k kk)))
+              (gemm-strip a bd bp0 bp1 bp2 c1 r0 r1 kk n i0 j0 kk))))))))
 
-  ;; Zero-scratch direct inner K-loop for tiny or skinny matrices (guards extreme 1 x 16M x 1 shapes against OOM).
-  (def- gemm-small-k ((a &f64-vec) (bd &f64-vec) (c !f64-vec) (coff i64) (ao i64) (k i64) (kk i64) (n i64)) -> !f64-vec
-    (if (fx>= k kk)
-      c
-      (gemm-small-k a bd (gemm-k1x1 c coff bd (fx* k n) (f64-vec-ref a (fx+ ao k)) 0 n) coff ao (fx+ k 1) kk n)))
-
-  ;; Zero-scratch direct flat GEMM for tiny or skinny shapes (m < 2, k < 4, n < 8, or m*k*n < 4096).
-  (def- gemm-small ((a &f64-vec) (bd &f64-vec) (c !f64-vec) (i i64) (m i64) (kk i64) (n i64)) -> f64-vec
-    (if (fx>= i m)
-      c
-      (gemm-small a bd (gemm-small-k a bd c (fx* i n) (fx* i kk) 0 kk n) (fx+ i 1) m kk n)))
+  ;; Allocates output strip and three reusable 8.25 KiB B slabs to compute C[r0..r1, 0..n) = A[r0..r1, :] * B.
+  (def- gemm-run-strip ((ad &f64-vec) (bd &f64-vec) (r0 i64) (r1 i64) (kk i64) (n i64)) -> f64-vec
+    (gemm-strip ad bd (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0)
+      (f64-vec-make (fx* (fx- r1 r0) n) 0.0) r0 r1 kk n r0 0 0))
 
   ;; Copies contiguous parallel flat strip buffers into dst; returns empty f64-vec if any non-empty strip flagged overflow.
   (def- merge-flat-strips ((strips (vec f64-vec)) (idx i64) (nb i64) (m i64) (n i64) (dst !f64-vec)) -> f64-vec
@@ -1149,32 +1130,23 @@
               ((fx< out-tot 0) (res/Err "linalg: mat-mul output exceeds maximum element limit"))
               ((or (fx= m 0) (fx= n 0) (fx= k 0)) (res/Ok (make-matrix m n (f64-vec-make out-tot 0.0))))
               ((or (fx< m 2) (fx< k 4) (fx< n 8) (fx< (fx* out-tot k) 4096))
-               (let ((out (gemm-small ad bd (f64-vec-make out-tot 0.0) 0 m k n)))
+               (let ((out (gemm-sweep-1 ad bd (f64-vec-make out-tot 0.0) 0 0 m k n 0 n 0 0 k)))
                  (if (f64-vec-all-finite-p out) (res/Ok (make-matrix m n out)) (res/Err ovf-msg))))
               ((and par-p (fx>= m 16) (fx>= (fx* out-tot k) 262144))
                (let* ((strips (pmap-vec
                                 (lambda ((idx i64)) -> f64-vec
                                   (let* ((r0 (fx/ (fx* idx m) 8))
-                                         (r1 (fx/ (fx* (fx+ idx 1) m) 8))
-                                         (h (fx- r1 r0)))
-                                    (if (fx<= h 0)
+                                         (r1 (fx/ (fx* (fx+ idx 1) m) 8)))
+                                    (if (fx<= r1 r0)
                                       (f64-vec-make 0 0.0)
-                                      (let ((st (gemm-strip ad bd (f64-vec-make 2640 0.0)
-                                                  (f64-vec-make (fx* h n) 0.0) r0 r1 k n r0 0 0)))
+                                      (let ((st (gemm-run-strip ad bd r0 r1 k n)))
                                         (if (f64-vec-all-finite-p st) st (f64-vec-make 0 0.0))))))
                                 (vec 0 1 2 3 4 5 6 7)))
                       (out (merge-flat-strips strips 0 8 m n (f64-vec-make out-tot 0.0))))
-                 (if (fx= (f64-vec-len out) out-tot)
-                   (res/Ok (make-matrix m n out))
-                   (let ((retry (gemm-small ad bd (f64-vec-make out-tot 0.0) 0 m k n)))
-                     (if (f64-vec-all-finite-p retry) (res/Ok (make-matrix m n retry)) (res/Err ovf-msg))))))
+                 (if (fx= (f64-vec-len out) out-tot) (res/Ok (make-matrix m n out)) (res/Err ovf-msg))))
               (t
-               (let ((out (gemm-strip ad bd (f64-vec-make 2640 0.0)
-                            (f64-vec-make out-tot 0.0) 0 m k n 0 0 0)))
-                 (if (f64-vec-all-finite-p out)
-                   (res/Ok (make-matrix m n out))
-                   (let ((retry (gemm-small ad bd (f64-vec-make out-tot 0.0) 0 m k n)))
-                     (if (f64-vec-all-finite-p retry) (res/Ok (make-matrix m n retry)) (res/Err ovf-msg)))))))))))))
+               (let ((out (gemm-run-strip ad bd 0 m k n)))
+                 (if (f64-vec-all-finite-p out) (res/Ok (make-matrix m n out)) (res/Err ovf-msg)))))))))))
 
   ;; Computes L1/L2 cache-blocked 512-bit AVX-512 / 256-bit AVX2 matrix product A * B on a single core.
   (def mat-mul ((a Matrix) (b Matrix)) -> (res/Result Matrix str)
