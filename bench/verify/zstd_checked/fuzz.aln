@@ -1,0 +1,467 @@
+#!/usr/bin/env alien-run
+;;; zstd_checked runtime checks for bench/verify/run-mutants.aln.
+(import zstd_checked :as zc)
+
+;; Marsaglia xorshift32 (full period 2^32-1, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let* ((x0 (if (fx= (fxand s 4294967295) 0) 2463534242 (fxand s 4294967295)))
+         (x1 (fxand (fxxor x0 (fxshl x0 13)) 4294967295))
+         (x2 (fxxor x1 (fxshr x1 17))))
+    (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+
+;; Splitmix-style 32-bit avalanche mixer (multipliers <= 2^25, zero 61-bit overflow).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((y0 (fxxor x (fxshr x 16)))
+         (y1 (fxand (fx* y0 11924339) 4294967295))
+         (y2 (fxxor y1 (fxshr y1 13)))
+         (y3 (fxand (fx* y2 16777619) 4294967295)))
+    (fxxor y3 (fxshr y3 16))))
+
+;; High-entropy uniform byte in [0..255] taken from upper bits of mixed state.
+(def- rng-byte ((s i64)) -> i64
+  (fxand (fxshr (rng-mix s) 16) 255))
+
+;; High-entropy uniform integer in [0..bound-1] taken from upper bits of mixed state.
+(def- rng-range ((s i64) (bound i64)) -> i64
+  (fxmod (fxshr (rng-mix s) 8) bound))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Advance xorshift32 state `s` cleanly by `k` steps past a byte-fill loop.
+(def- rng-advance ((s i64) (k i64)) -> i64
+  (if (fx<= k 0) s (rng-advance (rng-next s) (fx- k 1))))
+
+;; Fill k bytes at b[o..o+k) from fresh xorshift32 draws.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (rng-byte s1)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- w-le16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255)))
+
+(def- w-le24 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255))
+    (fx+ o 2) (fxand (fxshr v 16) 255)))
+
+(def- w-le32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255))
+      (fx+ o 2) (fxand (fxshr v 16) 255))
+    (fx+ o 3) (fxand (fxshr v 24) 255)))
+
+(def- w-zstd-magic ((b !u8-vec) (o i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b o 40) (fx+ o 1) 181) (fx+ o 2) 47) (fx+ o 3) 253))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- u8-slice-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
+    (t (u8-slice-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+;; Independent RFC 8878 s3.1.1.1.2 Window_Size reference oracle using shifts.
+(def- ref-window-size ((wd i64)) -> i64
+  (if (or (fx< wd 0) (fx> wd 255))
+    -1
+    (let* ((exp (fxshr wd 3))
+           (mant (fxand wd 7))
+           (base (fxshl 1 (fx+ 10 exp)))
+           (step (fxshl 1 (fx+ 7 exp))))
+      (fx+ base (fx* step mant)))))
+
+;; Fuzz Suite 1: differential Window_Size, flags-valid?, magic & skippable mutual exclusion.
+(def- fuzz-window-and-flags-loop ((rem i64) (s i64) (buf !u8-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (wd (fx- (rng-range s1 300) 20))
+           (fl (fx- (rng-range s2 40) 8))
+           (kind (rng-range s3 4))
+           (pos (rng-range s4 4))
+           (slen (rng-range s5 9))
+           ((b0 !u8-vec) (fill-rand-u8 buf 0 16 s5))
+           (s6 (rng-advance s5 16))
+           (s6b (rng-next s6))
+           ((b1 !u8-vec)
+            (cond
+              ((fx= kind 0) (w-zstd-magic b0 pos))
+              ((fx= kind 1)
+               (u8-vec-set
+                 (u8-vec-set (u8-vec-set (u8-vec-set b0 pos (fx+ 80 (rng-range s6b 16))) (fx+ pos 1) 42)
+                             (fx+ pos 2) 77)
+                 (fx+ pos 3) 24))
+              (t b0)))
+           (en (fx+ pos slen))
+           (hm (zc/zstd-has-magic? b1 pos en))
+           (hs (zc/zstd-is-skippable? b1 pos en))
+           (ok (and (fx= (zc/zstd-window-size wd) (ref-window-size wd))
+                    (equal (zc/zstd-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 15)))
+                    (not (and hm hs))
+                    (if (and (fx= kind 0) (fx>= slen 4)) hm t)
+                    (if (and (fx= kind 1) (fx>= slen 4)) hs t))))
+      (if ok
+        (fuzz-window-and-flags-loop (fx- rem 1) (rng-next s6b) b1)
+        (values 1 s6b)))))
+
+;; Fuzz Suite 2: zstd-encode-raw-into round-trip (0..300B, 1B & 2B+256 FCS, wp=0..15) + 0xAA canaries.
+(def- fuzz-encode-raw-rt-loop ((rem i64) (s i64) (src !u8-vec) (dst !u8-vec)
+                               (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (mode (rng-range s1 10))
+           (slen (if (fx= (rng-range s2 3) 0) (fx+ 256 (rng-range s3 45)) (rng-range s3 256)))
+           (wp (rng-range s4 16))
+           ((src1 !u8-vec) (fill-rand-u8 src 0 slen s4))
+           (s5 (rng-advance s4 slen))
+           (sz (zc/zstd-encode-raw-size slen))
+           (exp-sz (fx+ (if (fx<= slen 255) 9 10) slen)))
+      (cond
+        ((not (fx= sz exp-sz)) (values 2 s5))
+        ((fx= mode 0)
+         ;; Undersized dst returns -12 from check and leaves 0xAA completely untouched.
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 340 170))
+                (bad-wp (fx- 340 (fx- sz 1)))
+                (chk (zc/zstd-encode-raw-check slen 340 bad-wp))
+                ((d1 !u8-vec) (zc/zstd-encode-raw-into src1 0 slen d0 bad-wp)))
+           (if (and (fx= chk -12) (all-u8-eq? d1 0 340 170))
+             (fuzz-encode-raw-rt-loop (fx- rem 1) (rng-next s5) src1 d1 meta)
+             (values 3 s5))))
+        ((fx= mode 1)
+         ;; Invalid negative wp or OOB src returns -1 / leaves 0xAA untouched.
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 340 170))
+                (chk (zc/zstd-encode-raw-check slen 340 -1))
+                ((d1 !u8-vec) (zc/zstd-encode-raw-into src1 0 slen d0 -1))
+                ((d2 !u8-vec) (zc/zstd-encode-raw-into src1 300 40 d1 wp)))
+           (if (and (fx= chk -1) (all-u8-eq? d2 0 340 170))
+             (fuzz-encode-raw-rt-loop (fx- rem 1) (rng-next s5) src1 d2 meta)
+             (values 4 s5))))
+        (t
+         ;; Full encode -> validate round-trip with 0xAA prefix/suffix canary, exact 10-slot check,
+         ;; and byte-for-byte Raw block payload equality between src and dst.
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 340 170))
+                ((d1 !u8-vec) (zc/zstd-encode-raw-into src1 0 slen d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                ((m1 !i64-vec) (zc/zstd-validate-into d1 wp (fx+ wp sz) 8 65536 65536 16 m0))
+                (pay-off (fx+ wp (if (fx<= slen 255) 9 10)))
+                (ok (and (fx= (zc/zstd-meta-rc m1) (fx+ wp sz))
+                         (fx= (i64-vec-ref m1 1) slen)
+                         (fx= (i64-vec-ref m1 2) 1)
+                         (fx= (i64-vec-ref m1 3) slen)
+                         (fx= (i64-vec-ref m1 4) 0)
+                         (fx= (i64-vec-ref m1 5) 0)
+                         (fx= (i64-vec-ref m1 6) 1)
+                         (fx= (i64-vec-ref m1 7) slen)
+                         (fx= (i64-vec-ref m1 8) (fx+ wp sz))
+                         (fx= (i64-vec-ref m1 9) 34)
+                         (u8-slice-eq? src1 0 d1 pay-off slen)
+                         (all-u8-eq? d1 0 wp 170)
+                         (all-u8-eq? d1 (fx+ wp sz) 340 170))))
+           (if ok
+             (fuzz-encode-raw-rt-loop (fx- rem 1) (rng-next s5) src1 d1 m1)
+             (values 5 s5))))))))
+
+;; Helper: compute (fcs-bytes, exp-fcs) for a given (fcs-flag, ss, v).
+(def- fcs-field-info ((fcs-flag i64) (ss i64) (v i64)) -> (values i64 i64)
+  (cond
+    ((and (fx= fcs-flag 0) (fx= ss 0)) (values 0 0))
+    ((and (fx= fcs-flag 0) (fx= ss 1)) (values 1 (fxand v 255)))
+    ((fx= fcs-flag 1) (values 2 (fx+ (fxand v 65535) 256)))
+    ((fx= fcs-flag 2) (values 4 v))
+    (t (values 8 v))))
+
+;; Helper: write 1/2/4/8-byte FCS value into b[p..).
+(def- write-fcs-field ((b !u8-vec) (p i64) (fcs-flag i64) (ss i64) (v i64)) -> !u8-vec
+  (cond
+    ((and (fx= fcs-flag 0) (fx= ss 0)) b)
+    ((and (fx= fcs-flag 0) (fx= ss 1)) (u8-vec-set b p (fxand v 255)))
+    ((fx= fcs-flag 1) (w-le16 b p (fxand v 65535)))
+    ((fx= fcs-flag 2) (w-le32 b p v))
+    (t (w-le32 (w-le32 b p v) (fx+ p 4) 0))))
+
+;; Fuzz Suite 3: random FHD/WD/DictID/FCS (1/2+256/4/8B) headers, cap monotonicity & short-meta 0..9.
+(def- fuzz-header-and-cap-mono-loop ((rem i64) (s i64) (buf !u8-vec)
+                                     (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (s7 (rng-next s6))
+           (s8 (rng-next s7))
+           (s9 (rng-next s8))
+           (ss (rng-range s1 2))
+           (fcs-flag (rng-range s2 4))
+           (did-flag (rng-range s3 4))
+           (cksum (rng-range s4 2))
+           (wd (rng-range s5 180))
+           (fcs-raw (rng-range s6 4096))
+           (mw (fx+ 512 (rng-range s7 65536)))
+           (mf (fx+ 256 (rng-range s8 8192)))
+           (flags (rng-range s9 16))
+           (fhd (fxor (fxshl fcs-flag 6) (fxor (fxshl ss 5) (fxor (fxshl cksum 2) did-flag))))
+           (wd-bytes (if (fx= ss 1) 0 1))
+           (did-bytes (cond ((fx= did-flag 0) 0) ((fx= did-flag 1) 1) ((fx= did-flag 2) 2) (t 4)))
+           ((b0 !u8-vec) (u8-vec-set (w-zstd-magic buf 0) 4 fhd))
+           ((b1 !u8-vec) (if (fx= ss 1) b0 (u8-vec-set b0 5 wd)))
+           ((b2 !u8-vec) (fill-rand-u8 b1 (fx+ 5 wd-bytes) did-bytes s9))
+           (s10 (rng-advance s9 did-bytes))
+           ((b3 !u8-vec) (write-fcs-field b2 (fx+ (fx+ 5 wd-bytes) did-bytes) fcs-flag ss fcs-raw)))
+      (bind ((fcs-bytes i64) (exp-fcs i64)) (fcs-field-info fcs-flag ss fcs-raw)
+        (let* ((hdr-end (fx+ (fx+ (fx+ 5 wd-bytes) did-bytes) fcs-bytes))
+               ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+               ((m1 !i64-vec) (zc/zstd-parse-header-into b3 0 hdr-end flags mw mf m0))
+               (rc1 (zc/zstd-meta-rc m1))
+               (exp-win (if (fx= ss 1) exp-fcs (ref-window-size wd)))
+               (dict-forb (and (fx> did-bytes 0) (fx= (fxand flags 2) 2)))
+               (exp-rc
+                (cond
+                  (dict-forb -4)
+                  ((and (fx> fcs-bytes 0) (fx> exp-fcs mf)) -5)
+                  ((and (fx= ss 1) (or (fx> exp-fcs mw) (fx> exp-fcs 4026531840))) -5)
+                  ((and (fx= ss 0) (or (fx> exp-win mw) (fx> exp-win 4026531840))) -4)
+                  (t hdr-end)))
+               ;; Cap monotonicity: raising caps keeps accepted headers accepted with same rc.
+               ((m2 !i64-vec) (zc/zstd-parse-header-into b3 0 hdr-end flags (fx+ mw 4096) (fx+ mf 4096) m1))
+               (mono-ok (if (fx> rc1 0) (fx= (zc/zstd-meta-rc m2) rc1) t))
+               ;; Short-meta clearing for length 0..9 on every 16th iteration.
+               (s11 (rng-next s10))
+               (short-k (rng-range s11 10))
+               (short-ok
+                (if (fx= (fxand rem 15) 0)
+                  (let (((ms !i64-vec) (zc/zstd-parse-header-into b3 0 hdr-end 0 65536 65536 (i64-vec-make short-k 555))))
+                    (and (fx= (zc/zstd-meta-rc ms) -1) (all-i64-eq? ms 0 short-k -1)))
+                  t)))
+          (if (and (fx= rc1 exp-rc) mono-ok short-ok)
+            (fuzz-header-and-cap-mono-loop (fx- rem 1) (rng-next s11) b3 m2)
+            (values 6 s11)))))))
+
+;; Purely compute metadata (end_cur, raw_rle_total, saw_comp, saw_rr, s_out) for `nblk` random blocks.
+(def- build-blocks-meta ((cur i64) (i i64) (nblk i64) (raw-rle i64)
+                         (saw-comp bool) (saw-rr bool) (s i64))
+    -> (values i64 i64 bool bool i64)
+  (if (fx>= i nblk)
+    (values cur raw-rle saw-comp saw-rr s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (btype (rng-range s1 3))
+           (bsize (if (fx= btype 1) (fx+ 1 (rng-range s2 16)) (rng-range s2 12)))
+           (wlen (if (fx= btype 1) 1 bsize))
+           (s3 (rng-advance s2 wlen)))
+      (build-blocks-meta (fx+ (fx+ cur 3) wlen) (fx+ i 1) nblk
+                         (fx+ raw-rle (if (fx< btype 2) bsize 0))
+                         (or saw-comp (fx= btype 2))
+                         (or saw-rr (fx< btype 2))
+                         s3))))
+
+;; Write the exact same `nblk` random valid Raw/RLE/Compressed blocks into b[cur..).
+(def- build-blocks-bytes ((b !u8-vec) (cur i64) (i i64) (nblk i64) (s i64)) -> !u8-vec
+  (if (fx>= i nblk)
+    b
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (btype (rng-range s1 3))
+           (bsize (if (fx= btype 1) (fx+ 1 (rng-range s2 16)) (rng-range s2 12)))
+           (is-last (if (fx= (fx+ i 1) nblk) 1 0))
+           (bh (fxor (fxshl bsize 3) (fxor (fxshl btype 1) is-last)))
+           ((b1 !u8-vec) (w-le24 b cur bh))
+           (wlen (if (fx= btype 1) 1 bsize))
+           ((b2 !u8-vec) (fill-rand-u8 b1 (fx+ cur 3) wlen s2))
+           (s3 (rng-advance s2 wlen)))
+      (build-blocks-bytes b2 (fx+ (fx+ cur 3) wlen) (fx+ i 1) nblk s3))))
+
+;; Fuzz Suite 4: multi-block Raw/RLE/Compressed chains, checksum, trailing, flags & cap monotonicity.
+(def- fuzz-multiblock-chain-loop ((rem i64) (s i64) (buf !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (nblk (fx+ 1 (rng-range s1 4)))
+           (cksum (rng-range s2 2))
+           (trail (rng-range s3 3))
+           (flags (rng-range s4 16))
+           (max-blk (fx+ 1 (rng-range s5 5)))
+           (max-fcs (fx+ 16 (rng-range s6 64)))
+           ;; Non-single-segment header with wd=0 (1024 B window), no FCS, optional 4B checksum.
+           (fhd (fxshl cksum 2))
+           ((b0 !u8-vec) (u8-vec-set (u8-vec-set (w-zstd-magic buf 0) 4 fhd) 5 0))
+           ((b1 !u8-vec) (build-blocks-bytes b0 6 0 nblk s6)))
+      (bind ((after-blk i64) (rr i64) (sc bool) (sr bool) (s7 i64))
+        (build-blocks-meta 6 0 nblk 0 nil nil s6)
+        (let* ((ck-bytes (if (fx= cksum 1) 4 0))
+               (frame-end (fx+ after-blk ck-bytes))
+               (tot-end (fx+ frame-end trail))
+               ((b2 !u8-vec) (fill-rand-u8 b1 after-blk (fx+ ck-bytes trail) s7))
+               (s8 (rng-advance s7 (fx+ ck-bytes trail)))
+               ((m0 !i64-vec) (dirty-i64 meta 0 10 888))
+               ((m1 !i64-vec) (zc/zstd-validate-into b2 0 tot-end flags 4096 max-fcs max-blk m0))
+               (rc (zc/zstd-meta-rc m1))
+               (forb-comp (fx= (fxand flags 8) 8))
+               (allow-tr (fx= (fxand flags 1) 1))
+               (ok
+                (cond
+                  ((and (fx<= nblk max-blk) (fx<= rr max-fcs)
+                        (not (and sc forb-comp))
+                        (or (fx= trail 0) allow-tr))
+                   (and (fx= rc frame-end)
+                        (fx= (i64-vec-ref m1 6) nblk)
+                        (fx= (i64-vec-ref m1 7) rr)
+                        (fx= (i64-vec-ref m1 8) frame-end)
+                        (fx= (i64-vec-ref m1 9)
+                             (fx+ (fx+ (fx* cksum 4) (if sc 16 0)) (if sr 32 0)))
+                        ;; Cap monotonicity check
+                        (fx= (zc/zstd-validate b2 0 tot-end flags 8192 (fx+ max-fcs 64) (fx+ max-blk 4))
+                             frame-end)))
+                  ((and (fx< rc 0) (all-i64-eq? m1 1 10 -1)) t)
+                  (t nil))))
+          (if ok
+            (fuzz-multiblock-chain-loop (fx- rem 1) (rng-next s8) b2 m1)
+            (values 7 s8)))))))
+
+;; Fuzz Suite 5: skippable frames + targeted malformed mutations (-1..-11) + dirty meta[1..9] clear.
+(def- fuzz-skippable-and-errors-loop ((rem i64) (s i64) (buf !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (kind (rng-range s1 7))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 666)))
+      (cond
+        ((fx= kind 0)
+         ;; Valid / forbidden / trailing skippable frame
+         (let* ((nib (rng-range s2 16))
+                (ssz (rng-range s3 16))
+                (tr (rng-range s4 3))
+                (s5 (rng-next s4))
+                (fl (rng-range s5 16))
+                ((b0 !u8-vec)
+                 (w-le32 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf 0 (fx+ 80 nib)) 1 42) 2 77) 3 24)
+                         4 ssz))
+                (en (fx+ (fx+ 8 ssz) tr))
+                ((m1 !i64-vec) (zc/zstd-validate-into b0 0 en fl 4096 4096 16 m0))
+                (exp (cond ((fx= (fxand fl 4) 4) -9)
+                           ((and (fx> tr 0) (fx= (fxand fl 1) 0)) -11)
+                           (t (fx+ 8 ssz)))))
+           (if (and (fx= (zc/zstd-meta-rc m1) exp) (if (fx< exp 0) (all-i64-eq? m1 1 10 -1) (fx= (i64-vec-ref m1 9) 1)))
+             (fuzz-skippable-and-errors-loop (fx- rem 1) (rng-next s5) b0 m1)
+             (values 8 s5))))
+        ((fx= kind 1)
+         ;; -3: FHD reserved bit 3 set
+         (let* ((fhd (fxor (rng-byte s2) 8))
+                ((b0 !u8-vec) (u8-vec-set (w-zstd-magic buf 0) 4 fhd))
+                ((m1 !i64-vec) (zc/zstd-validate-into b0 0 16 0 4096 4096 16 m0)))
+           (if (and (fx= (zc/zstd-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-skippable-and-errors-loop (fx- rem 1) (rng-next s4) b0 m1)
+             (values 9 s4))))
+        ((fx= kind 2)
+         ;; -5: 8-byte FCS 61-bit overflow (`hi >= 268435456`)
+         (let* ((hi (fx+ 268435456 (rng-range s2 1000000)))
+                ((b0 !u8-vec) (w-le32 (w-le32 (u8-vec-set (w-zstd-magic buf 0) 4 224) 5 (rng-mix s3)) 9 hi))
+                ((m1 !i64-vec) (zc/zstd-validate-into b0 0 16 0 4096 4096 16 m0)))
+           (if (and (fx= (zc/zstd-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-skippable-and-errors-loop (fx- rem 1) (rng-next s4) b0 m1)
+             (values 10 s4))))
+        ((fx= kind 3)
+         ;; -6: reserved Block_Type == 3
+         (let* ((bh (fxor (fxshl (rng-range s2 16) 3) (fxor 6 (rng-range s3 2))))
+                ((b0 !u8-vec) (w-le24 (u8-vec-set (u8-vec-set (w-zstd-magic buf 0) 4 32) 5 0) 6 bh))
+                ((m1 !i64-vec) (zc/zstd-validate-into b0 0 16 0 4096 4096 16 m0)))
+           (if (and (fx= (zc/zstd-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-skippable-and-errors-loop (fx- rem 1) (rng-next s4) b0 m1)
+             (values 11 s4))))
+        ((fx= kind 4)
+         ;; -8: Raw-only FCS mismatch
+         (let* ((n (fx+ 1 (rng-range s2 8)))
+                (bad-fcs (fx+ n (fx+ 1 (rng-range s3 8))))
+                ((b0 !u8-vec) (w-le24 (u8-vec-set (u8-vec-set (w-zstd-magic buf 0) 4 32) 5 bad-fcs) 6 (fx+ (fx* n 8) 1)))
+                ((m1 !i64-vec) (zc/zstd-validate-into b0 0 (fx+ 9 n) 0 4096 4096 16 m0)))
+           (if (and (fx= (zc/zstd-meta-rc m1) -8) (all-i64-eq? m1 1 10 -1))
+             (fuzz-skippable-and-errors-loop (fx- rem 1) (rng-next s4) b0 m1)
+             (values 12 s4))))
+        ((fx= kind 5)
+         ;; -1: invalid flags or negative cap + short-meta 0..9 clearing
+         (let* ((fl (if (fx= (rng-range s2 2) 0) (fx- -1 (rng-range s3 16)) (fx+ 16 (rng-range s3 32))))
+                (sk (rng-range s4 10))
+                ((m1 !i64-vec) (zc/zstd-validate-into buf 0 16 fl 4096 4096 16 m0))
+                ((ms !i64-vec) (zc/zstd-validate-into buf 0 16 0 4096 4096 16 (i64-vec-make sk 333))))
+           (if (and (fx= (zc/zstd-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1)
+                    (fx= (zc/zstd-meta-rc ms) -1) (all-i64-eq? ms 0 sk -1))
+             (fuzz-skippable-and-errors-loop (fx- rem 1) (rng-next s4) buf m1)
+             (values 13 s4))))
+        (t
+         ;; -6: missing Last_Block on non-last empty Raw block at EOF
+         (let* (((b0 !u8-vec) (w-le24 (u8-vec-set (u8-vec-set (w-zstd-magic buf 0) 4 32) 5 0) 6 0))
+                ((m1 !i64-vec) (zc/zstd-validate-into b0 0 9 0 4096 4096 16 m0)))
+           (if (and (fx= (zc/zstd-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-skippable-and-errors-loop (fx- rem 1) (rng-next s4) b0 m1)
+             (values 14 s4))))))))
+
+;; Run all 5 decorrelated fuzz suites totaling `total-iters` iterations and report 0 violations.
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 4))))
+    (bind ((e1 i64) (s1 i64)) (fuzz-window-and-flags-loop per 2463534242 (u8-vec-make 24 0))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] zstd fuzz suite 1 (window/flags) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64))
+          (fuzz-encode-raw-rt-loop per s1 (u8-vec-make 320 0) (u8-vec-make 340 170) (zc/zstd-meta-new))
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] zstd fuzz suite 2 (encode-raw-rt) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64))
+              (fuzz-header-and-cap-mono-loop per s2 (u8-vec-make 32 0) (zc/zstd-meta-new))
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] zstd fuzz suite 3 (header/cap-mono) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64))
+                  (fuzz-multiblock-chain-loop per s3 (u8-vec-make 128 0) (zc/zstd-meta-new))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] zstd fuzz suite 4 (multiblock) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (s5 i64))
+                      (fuzz-skippable-and-errors-loop rem-last s4 (u8-vec-make 48 0) (zc/zstd-meta-new))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] zstd fuzz suite 5 (skippable/errors) violation code=" (str e5))) 1)
+                        (progn
+                          (if (not json-p)
+                            (print (cat "[PASS] zstd decorrelated fuzzer: " (str total-iters)
+                                        " iterations, 0 violations (seed_out=" (str s5) ")"))
+                            0)
+                          0)))))))))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))
