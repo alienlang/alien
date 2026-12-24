@@ -78,21 +78,23 @@
     (let ((off i64 (* i 24)))
       (return (if (= (field-get AdmJniShell handle st off) h) off -1)))))
 
-;; Slot op 0: store shell pointer `sh` in the first free shell slot, whose counts are zero (a destroy needs both at
-;; zero); returns its handle, or 0 for a NULL shell, a full table (which takes no generation), or spent generations.
-(def- adm_jni_s_install ((st (slice u8 mut)) (sh i64)) -> i64
+;; Publish the first free shell slot and its handle. Missing core shells map to IO, full slots or generations to
+;; capacity; failures leave the output and the table unchanged.
+(def- adm_jni_s_install ((st (slice u8 mut)) (sh i64) (io (ptr i64 mut))) -> i64
+  (if (= sh 0) (return -16))
+  (if (< (len st) 4496) (return -1))
   (let ((i i64 0))
-    (if (or (= sh 0) (< (len st) 4496)) (return 0))
     (while (< i 16)
       (let ((off i64 (* i 24)))
         (if (= (field-get AdmJniShell handle st off) 0)
           (let ((h i64 (call-leaf adm_jni_s_new_handle st i)))
-            (if (= h 0) (return 0))
+            (if (= h 0) (return -11))
             (field-put! AdmJniShell ptr st off sh)
             (field-put! AdmJniShell handle st off h)
-            (return h))))
+            (ptr-put-i64! io 0 h)
+            (return 0))))
       (set! i (+ i 1)))
-    (return 0)))
+    (return -11)))
 
 ;; Slot op 3: publish DB pointer io[0] for `owner` under the pinned shell handle `sh`. A zero `owner` first claims the
 ;; next owner id (none left once the last id saturates at u64 max) and io[1] always returns the thread's id. Success
@@ -193,15 +195,13 @@
         (ptr-put-i64! io 3 0)
         (return 0)))))
 
-;; adm_jni.c slot-table entry over g_tab (`st`), called under g_adm_jni_mu: op 0 = install shell a0, 1 = DB
-;; pointer of a0, 2 = record a loss for DB a0, 3 = publish under shell a0 for owner a1, 4 = destroy shell a0,
-;; 5 = pin shell a0, 6 = pin DB a0 for owner a1, 7 = unpin io, 8 = begin and 9 = end closing DB a0 (8 for owner a1),
-;; 10 = poll the loss of DB a0 for owner a1. Ops 9 and 10 require io[0..2] for {lost, from, to}. A NULL or short
-;; `st`, an op outside 0..10, or a NULL `io` for ops 2..10 fails closed: 0 for ops 0, 1, and 3, else -1.
+;; Under the JNI mutex: 0 installs shell a0 into io[0], 1 finds DB a0, 2 records loss, 3 publishes DB under shell a0,
+;; 4 destroys shell a0, 5/6 pin shell/DB, 7 unpins, 8/9 begin/end closing DB a0, and 10 polls loss. a1 supplies the
+;; owner for ops 3/6/8/10. Invalid tables or NULL io (except op 1) fail closed: 0 for ops 1 and 3, else -1.
 (def adm_jni_s_slot_op ((st (slice u8 mut)) (op i64) (a0 i64) (a1 i64) (io (ptr i64 mut))) -> i64
   (if (u> op 10) (return -1))
-  (let ((miss i64 (if (or (<= op 1) (= op 3)) 0 -1)))
-    (if (or (slice-null? st) (< (len st) 4496) (and (> op 1) (ptr-null? io))) (return miss)))
+  (let ((miss i64 (if (or (= op 1) (= op 3)) 0 -1)))
+    (if (or (slice-null? st) (< (len st) 4496) (and (!= op 1) (ptr-null? io))) (return miss)))
   ;; Unpin consumes io[0..3] = {handle, shell or dbh, resp, is_shell}. Clear the live pointer exactly once,
   ;; then use the same checked lookup as acquisition. A dropped pin is a no-op.
   (let ((h i64 a0) (shell i64 0))
@@ -212,7 +212,7 @@
         (set! h (ptr-load-i64 io 0))
         (set! shell (ptr-load-i64 io 3))))
     (if (= op 3) (return (call-leaf adm_jni_s_publish st a1 a0 io)))
-    (if (= op 0) (return (call-leaf adm_jni_s_install st h)))
+    (if (= op 0) (return (call-leaf adm_jni_s_install st h io)))
     (if (not (or (= op 4) (= op 5) (!= shell 0))) (return (call-leaf adm_jni_s_db_op st op h a1 io)))
     ;; Shell ops share the checked table and pin frame. A stale unpin is harmless; destroy requires an idle slot.
     (let ((off i64 (call-leaf adm_jni_s_shell_at st h)))

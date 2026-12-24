@@ -82,7 +82,8 @@ _Static_assert(sizeof(uintptr_t) == 8u && sizeof(size_t) == 8u && sizeof(void *)
 #undef JNI_OPT
 #undef JNI_KEY
 #endif
-/* Slot operations: a0 = handle (shell pointer on install), a1 = owner. Close-end and poll: io = {lost, from, to}. */
+/* Slot operations: a0 = handle (shell pointer on install), a1 = owner. */
+/* Install writes the handle to io[0] and returns status. Close-end and poll: io = {lost, from, to}. */
 enum {
     ADM_JNI_SH_INSTALL, ADM_JNI_CANCEL, ADM_JNI_LOSS_RECORD, ADM_JNI_DB_PUBLISH, ADM_JNI_SH_DESTROY,
     ADM_JNI_PIN_SHELL, ADM_JNI_PIN_DB, ADM_JNI_UNPIN, ADM_JNI_DB_CLOSE, ADM_JNI_DB_CLOSE_END, ADM_JNI_LOSS_POLL
