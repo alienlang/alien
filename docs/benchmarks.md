@@ -1999,8 +1999,19 @@ the 112 scientific and engineering suites live in
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-verif-lean-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-verif-lean-light.svg"><img src="assets/bench/lang-verif-lean-light.svg" alt="Lean 4 Proof Effort: Alien vs. C11 Machine Model" width="390"></picture>
 </p>
 
-- **Language baselines (equal-suite geomean / median):** **1.99x** (`1.68x` med) faster than the fastest native rival per workload (`min(C, Rust, Go)`, `34` suites / `161` workloads, leading `34/34` [`100%`] suites and `153/161` workloads), **2.04x** C `-O3` (`34/34` suites), **2.12x** Rust `-O` (`20/20` suites), **3.81x** Go (`32/32` suites), **11.03x** Node V8 (`30/30` suites), and **19.66x** Python / NumPy / SciPy (`35` suites).
-- **Production library baselines:** **1.56x** **OpenSSL `3.5.9`** (`27` crypto & TLS 1.3 workloads), **1.42x** fastest of **`libjpeg-turbo 3.1` / `libpng 1.6` / `libwebp 1.6` / `Wuffs`** (`23` rows) plus **1.24x** **`libyuv`** (`5` 1080p camera stages), **1.73x** **`JUCE 8.0.6`** (`4` M4 Pro audio DSP graphs), and **2.35x** C **`libicu`** (`6` Unicode 16.0 ops).
+- **Language baselines (equal-suite geometric mean):**
+  - Fastest native rival per workload: **2.007x**. Alien leads on `34/34` suite averages and `155/161` workloads. See [the six trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+  - C `-O3`: **2.049x** (`34/34` suites).
+  - Rust `-O`: **2.138x** (`20/20` suites).
+  - Go: **3.820x** (`32/32` suites).
+  - Node V8: **11.090x** (`30/30` suites).
+  - Python and its libraries: **19.945x** (`34/35` suites; [FFT and linear algebra](../bench/linalg_fft/README.md) remain Active WIP against NumPy).
+- **Production library baselines:**
+  - OpenSSL `3.5.9`: **1.56x** across 27 workloads.
+  - Image codecs: **1.43x** in the [stdlib summary](../bench/stdlib_summary.json) across 23 [exploratory rows](../bench/media/results.json). The [media guide](../bench/media/README.md) reports its matched-arm comparison separately.
+  - `libyuv`: **1.24x** across five 1080p camera stages.
+  - `JUCE 8.0.6`: **1.73x** across four M4 Pro audio graphs.
+  - C `libicu`: **2.35x** across six Unicode 16.0 operations.
 
 - **Certified CDCL SAT
   ([`bench/sat/`](https://github.com/alienlang/alien-sci/blob/main/bench/sat/README.md),
@@ -2010,15 +2021,20 @@ the 112 scientific and engineering suites live in
   UNSAT DRAT proof certified): **93.47 ms** total (**1.08x** faster than C `-O3` `100.72 ms`, **1.22x** Rust
   `113.64 ms`, **1.48x** Go `138.27 ms`, **2.77x** Node.js `259.11 ms`, **47.06x** Python `4,399.12 ms`).
 - **Pure-Alien WebAssembly Interpreter ([`bench/wasm/`](../bench/wasm/README.md) · [`results.json`](../bench/wasm/results.json)):** `7/7 #1` wall-time sweep vs Node V8 JIT (**1.27x-60.1x** faster: `cold-rpc` **60.1x**, `reused-rpc` **27.4x**, `tail-recursive` **9.47x**, `float` **2.32x**, `memory` **1.68x**, `mix` **1.64x**, `recursive` **1.27x**).
-- **Pure-Alien Zstd ([`bench/zstd/`](../bench/zstd/README.md),
-  [`results.json`](../bench/zstd/results.json)):** **1.103x** geomean vs fastest C `libzstd 1.5.5` arm per
-  workload (**1.104x** vs `dctx`, **1.106x** vs `alloc`, leading **8/9** workloads with `0.00 B/iter`
-  steady-state allocation via reusable `ZCtx` workspace; per-workload ratios vs fastest C arm:
-  `int64_col_l3_nocheck` **1,065.9 MB/s** = **1.381x**, `huff_heavy_l1_nocheck` **1,576.9 MB/s** =
-  **1.204x**, `match_heavy_l3_nocheck` **14,456.7 MB/s** = **1.101x**, `source_l3_check` **3,559.1 MB/s** =
-  **1.085x**, `dict_4k_l3_nocheck` **1,581.5 MB/s** = **1.073x**, `source_l3_nocheck` **4,533.6 MB/s** =
-  **1.067x**, `source_l9_nocheck` **5,627.3 MB/s** = **1.056x**, `json_l3_nocheck` **3,023.6 MB/s** =
-  **1.039x**; only `pages_64k_l3_nocheck` **2,461.0 MB/s** `0.969x` trails `dctx`).
+- **Pure-Alien Zstd ([methodology](../bench/zstd/README.md), [results](../bench/zstd/results.json)):** The reusable `ZCtx` workspace allocates `0.00 B/iter` in steady state. Alien leads on eight of nine workloads against `libzstd 1.5.5`.
+  - Fastest C implementation per workload: **1.114x** geometric mean.
+  - Reused decompression context (`dctx`): **1.116x** geometric mean.
+  - Fresh allocation (`alloc`): **1.118x** geometric mean.
+  - Throughput and speed relative to the faster C implementation on each workload:
+    - `source_l3_nocheck`: **4,560.5 MB/s** (`1.082x`).
+    - `source_l3_check`: **3,623.6 MB/s** (`1.105x`).
+    - `source_l9_nocheck`: **5,715.5 MB/s** (`1.072x`).
+    - `json_l3_nocheck`: **3,074.5 MB/s** (`1.055x`).
+    - `int64_col_l3_nocheck`: **1,064.1 MB/s** (`1.391x`).
+    - `huff_heavy_l1_nocheck`: **1,562.8 MB/s** (`1.191x`).
+    - `match_heavy_l3_nocheck`: **14,668.0 MB/s** (`1.097x`).
+    - `pages_64k_l3_nocheck`: **2,469.5 MB/s** (`0.976x`; Active WIP).
+    - `dict_4k_l3_nocheck`: **1,613.4 MB/s** (`1.098x`).
 
 #### Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
 

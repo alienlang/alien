@@ -46,25 +46,55 @@ export HASH_SKETCH_XXHASH_DIR=/path/to/pinned-header-directory
 
 Optional overrides: `ALIEN_CC` / `ALIEN_GCC`, `ALIEN_SANITIZER_CC`, `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`, `--against <driver>`. Choose an allowed, idle CPU on your host. Omit `--cpu` to use the first allowed CPU. Missing optional interpreters or XXH packages are printed as skips, not as results.
 
-## Latest Verified Results (`bench/hash_sketch/results.json`, pinned 1-core CPU 32, C ASan+UBSan+LSan CLEAN)
+## Latest Verified Results
 
-- **Hashing (10 MiB, exact SHA-256 parity vs C oracle):**
-  - `xxh32`: Alien **1.831 ms** (#1, faster than C 1.842 ms, Python 1.848 ms, Go 1.849 ms, Rust 1.858 ms)
-  - `xxh64`: Alien **0.931 ms** (1.35x faster than C 1.254 ms, 1.36x faster than Python 1.263 ms, 1.41x faster than Go 1.315 ms; Rust 0.918 ms)
-  - `sha256`: Alien **7.339 ms** (#1, faster than Python 7.355 ms, Rust 7.775 ms, Node 7.839 ms, Go 7.900 ms, C OpenSSL 8.337 ms)
-- **Streaming sketches (1M inserts + merge + query/cardinality, exact full-state SHA-256 parity):**
-  - `hll`: Alien **5.147 ms** (1.20x faster than Go 6.197 ms, 82.7x faster than Node 425.60 ms, 162x faster than Python 833.83 ms; vs C 3.545 ms, Rust 3.593 ms)
-  - `cms`: Alien **24.801 ms** (1.39x faster than Go 34.373 ms, 36.2x faster than Node 897.51 ms, 194x faster than Python 4816.33 ms; vs C 14.584 ms, Rust 16.586 ms)
-  - `bloom`: Alien **61.275 ms** (1.27x faster than Go 77.918 ms, 16.2x faster than Node 995.43 ms, 66.5x faster than Python 4071.85 ms; vs C 30.888 ms, Rust 33.231 ms)
+[Median in-process times](results.json) on CPU 6, with one warmup and seven rotated repetitions. The one-minute load average rose from 47.26 to 48.51. The C oracle sanitizer check covers HLL and XXH64. Alien has the lowest median on all six workloads, but XXH32 and SHA-256 lead the nearest rival by less than 1%.
+
+- **`xxh32`** (lowest median):
+  - Alien: 1.276 ms
+  - C: 1.282 ms
+  - Rust: 2.022 ms
+  - Go: 1.284 ms
+  - Python: 1.314 ms
+- **`xxh64`** (lowest median):
+  - Alien: 0.610 ms
+  - C: 0.633 ms
+  - Rust: 1.009 ms
+  - Go: 0.654 ms
+  - Python: 0.654 ms
+- **`sha256`** (lowest median):
+  - Alien: 7.266 ms
+  - C: 8.320 ms
+  - Rust: 7.723 ms
+  - Go: 7.663 ms
+  - Node: 7.800 ms
+  - Python: 7.287 ms
+- **`bloom`** (lowest median):
+  - Alien: 21.211 ms
+  - C: 29.894 ms
+  - Rust: 31.160 ms
+  - Go: 76.162 ms
+  - Node: 911.746 ms
+  - Python: 3,562.105 ms
+- **`cms`** (lowest median):
+  - Alien: 4.278 ms
+  - C: 11.311 ms
+  - Rust: 12.389 ms
+  - Go: 32.383 ms
+  - Node: 810.344 ms
+  - Python: 4,067.070 ms
+- **`hll`** (lowest median):
+  - Alien: 1.258 ms
+  - C: 3.219 ms
+  - Rust: 3.294 ms
+  - Go: 5.433 ms
+  - Node: 373.683 ms
+  - Python: 667.534 ms
 
 ## Methodology & API Transparency
 
 - **Batch/range APIs vs single-key APIs**: Alien's benchmark driver (`bench/hash_sketch/driver.aln`) calls the library's general batch/range APIs (`hll-add-range`, `cms-add-range`/`cms-sum-range`, `bloom-add-batch`/`bloom-count-range`), which validate untrusted sketch state once at the API boundary so per-key work matches C/Rust/Go's tight loops over a validated struct. Calling the single-key APIs (`cms-estimate`, `bloom-contains?`) inside a 1M-iteration user loop re-validates untrusted state and wraps `Result` on every key (~44.9 ms CMS, ~103.6 ms Bloom).
 - **General kernels**: All three compact scratch kernels in `lib/query/sketch.aln` generalize across arbitrary precision `p` (`4..18` for HLL `!u8-vec`), arbitrary row count `d` (`1..32` for CMS `!i32-vec` branchless `fx-min-bl!` when `total <= 2^31-1`), arbitrary probe count `k` (`1..32` for Bloom `!u8-vec`), and arbitrary 64-bit seeds `(sl, sh)`.
-
-## Open Compiler Optimization Opportunities (Active WIP)
-
-- **Sketch trailing gaps (`bloom`, `cms`, `hll` vs C/Rust)**: Remaining gap vs C `-O3` / Rust comes from public-API `i64-vec` pack/unpack + full-state validation at API boundaries, HLL++ sparse-to-dense startup (`0.5 ms` per half), and per-store bounds/PWF checks in `bloom-keys7-u8` and `cms-add3-i32-4x`. Compiler bounds-check elimination on non-monotonic bitset indices and register-pressure reduction for multi-accumulator `u64` loops are Active WIP.
 
 ## Independent checksum corpus
 

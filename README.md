@@ -189,7 +189,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **261-module** compiler (**241** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,033 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,038 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
   - **Overall core stdlib ([`stdlib_summary.json`](bench/stdlib_summary.json), `34/34` native suites `#1`):**
     - **2.01x** faster equal-suite geomean than the fastest native rival (`min(C, Rust, Go)`)
     - **2.05x** faster than C `-O3`
@@ -202,7 +202,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **2.00x** geomean faster than Go `1.27`
     - **1,446** public Lean 4 proofs
   - **Media & Image Codecs ([Guide](docs/media.md) | [Live Studio](https://alienlang.github.io/alien/media/)):** Pure PNG, WebP, 48 MP JPEG, GIF, BMP, EXIF, and 1080p camera stages:
-    - **`28/28 #1`** sweep at **1.23x-1.88x** faster than `libjpeg-turbo`, `libwebp`, `Wuffs`, `libpng`, and `libyuv`
+    - **`28/28 #1`** in the [exploratory run](bench/media/results.json) at **1.23x-1.88x** faster than `libjpeg-turbo`, `libwebp`, `Wuffs`, `libpng`, and `libyuv`
     - **192.8 KiB** gz Wasm32 footprint
     - **128** public Lean 4 proofs
   - **Real-Time Audio DSP ([Guide](docs/audio-dsp.md) | [Live Studio](https://alienlang.github.io/alien/audio/)):** Zero-alloc AVX2/NEON/Wasm32 SIMD128 synths, FX, RNNoise, voice AEC3, and Opus (**248** Lean 4 proofs):
@@ -212,8 +212,8 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
   - **Text, Codecs, Search & Wasm ([`bench/xlang/`](bench/xlang/README.md) | [`bench/search/`](bench/search/README.md) | [`bench/wasm/`](bench/wasm/README.md)):**
     - Unicode 16.0: **2.35x** faster than C `libicu`
     - Structured & compression codecs (JSON, YAML, TOML, XML, CSV, Regex, Protobuf, CBOR, DEFLATE, Bzip2, XZ): faster than C `-O3` and Go
-    - Parquet: **1.5x-2.2x** faster than `PyArrow`
-    - Archives: **1.9x-3.6x** faster than `libarchive`
+    - [Parquet](bench/parquet/README.md): **2.29x** the speed of PyArrow on eight cores (geometric mean of median times; single-core Zstd remains Active WIP)
+    - [Archives](bench/netarch/README.md): Alien leads `libarchive` on both ZIP workloads but trails on TAR (Active WIP)
     - BM25 & HNSW search: **151x** faster than SQLite3 FTS5 (**1.6x-2.4x** faster than C/Rust)
     - Pure-Alien Wasm execution: **1.3x-60x** faster than Node V8 JIT
   - **OpenTelemetry & Compiler Diagnostics ([OTel Guide](docs/otel.md) | [`--opt-notes`](docs/designs/compiler/alien-opt-notes-design.md)):**
@@ -222,7 +222,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **3.1x** less actor RAM than Go
     - `--opt-notes` / `--fail-on-opt-fallback` bailout diagnostics (**0 B** binary overhead)
   - **Scientific Computing, Solvers & Networking ([`lib/`](lib/README.md) | [`bench/`](bench/) | [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):** Core numerical, solver, and protocol packages (`FFT/linalg`, `autodiff`, `DSP`, `vision`, `stats`, `Datalog`, `DNS/HTTP/2/Raft/CRDTs`), plus `112` specialized scientific and engineering suites in the sibling [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) repository:
-    - Leads C, Rust, and Go across suites, plus NumPy/OpenBLAS on FFT/Cholesky/LU
+    - Leads C, Rust, and Go by suite geometric mean. Against [NumPy](bench/linalg_fft/README.md), Alien leads on complex FFT, Cholesky and QR; real FFT, matrix multiplication and LU solve remain Active WIP.
     - **1.1x-3.7x** faster than SciPy PocketFFT on DSP
     - **1,722** public ACR/protocol Lean 4 proofs
 <p align="center">
@@ -237,9 +237,9 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
 <details>
 <summary>Aggregated core stdlib methodology &amp; competitor breakdown (38 core suites)</summary>
 
-- **Methodology ([`bench/stdlib_summary.json`](bench/stdlib_summary.json)):** Equal-suite geometric mean of `rival_time / alien_time` across all **38** checked-in non-pillar core `bench/*/results.json` stdlib suites (`1.00x` = parity; higher = Alien faster; zero suites cherry-picked, zero outliers removed; `112` specialized scientific and engineering suites live in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)), plus exact geometric means of dedicated production C/C++ library suites.
+- **Methodology ([`stdlib_summary.json`](bench/stdlib_summary.json)):** Each suite has equal weight in the geometric mean of speed ratios (`1.00x` = parity; higher = Alien faster). The generator includes **38** of 44 non-pillar core suites and lists the six unsupported schemas. The [TSDB query](bench/tsdb/README.md) compares eight Alien cores with single-core rivals, not equal core counts. The `112` specialized scientific and engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) are separate.
 - **Language baselines (suite geomean | median | workload IQR | faster count):**
-  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **2.01x** (`1.68x` med, IQR `1.23x-2.75x`, faster on `155` of `161` workloads across `34` suites; `34` of `34` suite geomeans)
+  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **2.01x** (`1.68x` med, IQR `1.23x-2.75x`, faster on `155` of `161` workloads across `34` suites; `34` of `34` suite geomeans; [trailing workloads](docs/why-alien-is-fast.md#core-benchmark-gaps) remain Active WIP)
   - **C (`-O3`):** **2.05x** (`1.68x` med, IQR `1.23x-2.76x`, `34` suites / `149` workloads)
   - **Rust (`-O`):** **2.14x** (`2.02x` med, IQR `1.44x-3.13x`, `20` suites / `87` workloads, `87/87` faster)
   - **Go (`1.27`):** **3.82x** (`3.62x` med, IQR `2.18x-5.91x`, `32` suites / `140` workloads)
@@ -247,7 +247,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
   - **Python / NumPy / SciPy:** **19.9x** (`18.5x` med, `35` suites / `159` workloads)
 - **Named production library baselines:**
   - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.56x** geomean
-  - **Image codecs (`23` rows, `23/23 #1`):** **1.42x** geomean vs fastest rival:
+  - **[Image codecs](bench/media/README.md) (23 exploratory rows):** The [aggregate](bench/stdlib_summary.json) reports **1.43x** across the codec suite. Per-library comparisons:
     - **1.88x** faster than `libpng 1.6`
     - **1.45x** faster than `libwebp 1.6`
     - **1.43x** faster than `Wuffs`
@@ -259,9 +259,14 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **`libopus 1.5.2`:** **2.18x-5.00x** faster
     - **`xiph/rnnoise`:** **1.05x-3.75x** faster
   - **C `libicu`** (Unicode 16.0, `6` ops): **2.35x** geomean
-  - **`PyArrow`** (8c Parquet): **1.50x-2.23x** faster
+  - **[PyArrow 27.0.0](bench/parquet/results.json)** (Parquet, equal weight per projection):
+    - Eight cores: **2.29x** by median time (`11/11` wins in this run; `zstd:i` variability and `dict:all` scaling remain Active WIP).
+    - One core: **1.49x** by median time (`9/11` wins; `zstd:i` and `zstd:all` remain Active WIP).
   - **`SQLite3 FTS5`** (BM25 query): **151x** faster
-  - **`libarchive`:** **1.89x** faster TAR, **3.62x** faster ZIP
+  - **[`libarchive`](bench/netarch/results.json)** (median wall time):
+    - ZIP store: **1.90x** faster.
+    - ZIP DEFLATE: **3.44x** faster.
+    - TAR: **20.10 ms** vs `17.90 ms` for `libarchive` (Active WIP).
 
 </details>
 
@@ -423,7 +428,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Machine Learning (Alien-ML)
 
-**Alien-ML ([`lib/ml/`](lib/ml/), 356 modules; [`ext/ml/`](ext/ml/))** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML ([`lib/ml/`](lib/ml/), 357 modules; [`ext/ml/`](ext/ml/))** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **LLM Serving ([Full ML Benchmarks](docs/benchmarks.md#5-alien-ml-benchmarks-vs-pytorch--quantized-inference) | [ML Guide](docs/ml.md)):**
   - **Single-GPU A100:**
@@ -771,7 +776,7 @@ fun view(s: State): Any? {
 
 ## 4. Games (AlienGames)
 
-**AlienGames ([`lib/game/`](lib/game/), 39 modules; [`ext/game/`](ext/game/))** is a pure, deterministic 2D & 3D game SDK targeting WebAssembly (installable offline PWA), iOS (Metal Z32 HDR + `AVAudioEngine`), and Android (`GLES3` + `AudioTrack`).
+**AlienGames ([`lib/game/`](lib/game/), 47 modules; [`ext/game/`](ext/game/))** is a pure, deterministic 2D & 3D game SDK targeting WebAssembly (installable offline PWA), iOS (Metal Z32 HDR + `AVAudioEngine`), and Android (`GLES3` + `AudioTrack`).
 It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-2 ms headless reactive live coding.
 
 - **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
@@ -1346,7 +1351,7 @@ ORDER BY region ASC;
 
 ## 8. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 269 modules)** is a three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, built for native speed and machine-checked isolation.
+**AlienOS ([`lib/os.aln`](lib/os.aln) and [`lib/os/`](lib/os/), 269 modules)** is a three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, built for native speed and machine-checked isolation.
 It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU domains and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
