@@ -720,13 +720,13 @@
                                l0 c0 (at elc 0) (at elc 1) "D" (sx/sym-ascii-fold mname) lead trail)))
       (vec mnode (at rd 1) (at rd 2) (at rd 3) ps3)))
 
-  ;; Attaches optional trailing comments from a semicolon after a top-level sexp(...) EmitNode.
+  ;; Attaches optional trailing comments from a semicolon after a top-level sexp(...) EmitNode (sets has-cmt bit 21).
   (def- sexp-attach-semi-trail ((en any) (semi-trail any)) -> any
     (if (null semi-trail)
       en
       (let ((cur (at en 9)))
         (vec (at en 0) (at en 1) (at en 2) (at en 3) (at en 4) (at en 5)
-             (at en 6) (at en 7) (at en 8) (append-list cur semi-trail) (at en 10)))))
+             (at en 6) (at en 7) (at en 8) (append-list cur semi-trail) (fxor (at en 10) 2097152)))))
 
   ;; Parses a sequence of top-level or module-level declarations returning #(pnodes recs-rev used1 pidx1 ps1).
   (def- parse-decls-loop ((ps any) (env any) (stop-rbrace bool) (fn-sk sym) (mod-map any)

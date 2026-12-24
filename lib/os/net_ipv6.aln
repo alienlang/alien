@@ -185,45 +185,40 @@
   ;; 2. Byte, Address & Checksum Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Read unsigned 16-bit big-endian integer from s at offset off.
+  ;; Read unsigned 16-bit big-endian integer from s at offset off via native bswap word load.
   (def- u16-be ((s str) (off i64)) -> i64
-    (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
+    (bytes-u16be-at s off))
 
-  ;; Read unsigned 32-bit big-endian integer from s at offset off.
+  ;; Read unsigned 32-bit big-endian integer from s at offset off via native bswap word load.
   (def- u32-be ((s str) (off i64)) -> i64
-    (fxor (fxshl (u16-be s off) 16) (u16-be s (fx+ off 2))))
+    (bytes-u32be-at s off))
 
-  ;; Append unsigned 16-bit big-endian integer to an affine strbuf.
+  ;; Append unsigned 16-bit big-endian integer to an affine strbuf in one u16 store.
   (def- push-u16-be ((sb !strbuf) (v i64)) -> !strbuf
-    (let (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
-      (strbuf-push-byte! s1 (fxand v 255))))
+    (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
 
-  ;; Append unsigned 32-bit big-endian integer to an affine strbuf.
+  ;; Append unsigned 32-bit big-endian integer to an affine strbuf in one u32 store.
   (def- push-u32-be ((sb !strbuf) (v i64)) -> !strbuf
-    (let* (((s1 !strbuf) (push-u16-be sb (fxand (fxshr v 16) 65535))))
-      (push-u16-be s1 (fxand v 65535))))
+    (strbuf-push-u32! sb (fxor (fxor (fxand (fxshr v 24) 255) (fxshl (fxand (fxshr v 16) 255) 8))
+                               (fxor (fxshl (fxand (fxshr v 8) 255) 16) (fxshl (fxand v 255) 24)))))
 
   ;; Read big-endian 16-bit hextet idx (0..7) from 16-byte IPv6 address b.
   (def- v6-hextet ((b str) (idx i64)) -> i64
-    (u16-be b (fxshl idx 1)))
+    (bytes-u16be-at b (fxshl idx 1)))
 
   ;; True iff s is a 16-byte raw IPv6 address.
   (def os-net-ipv6-valid-p ((s str)) -> bool
     (fx= (len s) 16))
 
-  ;; True iff all 16 bytes of ip are zero (unspecified ::).
-  (def- all-zero-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (and (fx= (byte s i) 0) (all-zero-loop s (fx+ i 1) n))))
-
-  ;; True iff 16-byte ip is the unspecified address ::.
+  ;; True iff 16-byte ip is the unspecified address :: (2 word loads, zero loop).
   (def os-net-ipv6-unspecified-p ((ip str)) -> bool
-    (and (fx= (len ip) 16) (all-zero-loop ip 0 16)))
+    (and (fx= (len ip) 16) (u64= (u64-or (bytes-u64-at ip 8) (bytes-u64-at ip 0)) 0)))
 
-  ;; True iff 16-byte ip is the loopback address ::1.
+  ;; True iff 16-byte ip is the loopback address ::1 (2 word loads, zero loop).
   (def os-net-ipv6-loopback-p ((ip str)) -> bool
-    (and (fx= (len ip) 16) (all-zero-loop ip 0 15) (fx= (byte ip 15) 1)))
+    (and (fx= (len ip) 16)
+         (u64= (bytes-u64-at ip 8) 72057594037927936)
+         (u64= (bytes-u64-at ip 0) 0)))
 
   ;; True iff 16-byte ip is multicast (ff00::/8).
   (def os-net-ipv6-multicast-p ((ip str)) -> bool
