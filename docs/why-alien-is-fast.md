@@ -610,7 +610,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
   - Eight logical CPUs (72-79): `2.287x` geometric mean, `11/11` wins in the recorded run. The [run notes](../bench/parquet/README.md) report three wins in four runs for `zstd:i`, which trails on minimum time (`0.974x`). Both `zstd:i` variability and `dict:all` scaling remain Active WIP.
   - One core (CPU 72): `1.491x` geometric mean, `9/11` wins. Both Zstd projections remain Active WIP.
 - [FFT and linear algebra](../bench/linalg_fft/README.md): Alien leads on all 11 matched workloads against native rivals. Against NumPy it leads on five. Real FFT, four matrix multiplies and LU solve remain Active WIP.
-- [Wasm](../bench/wasm/README.md): the Node baseline uses wall time including startup. In process, `float` trails V8 (`0.907x`, Active WIP).
+- [Wasm](../bench/wasm/README.md): the summary uses wall time including startup (`34.100x` vs Node V8). In process, Alien also leads on all `7/7` workloads (`4.093x` geometric mean vs Node V8, `float` `1.803x`) and `6/6` supported workloads vs wazero v1.10.1 (`2.900x` in process, `3.535x` wall).
 
 ### Further comparisons and tradeoffs
 

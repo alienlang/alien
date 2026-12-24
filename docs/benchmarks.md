@@ -2017,7 +2017,7 @@ the 112 scientific and engineering suites live in
     - The C group includes the [Bzip2 and XZ command-line tools](../bench/bzip2_xz/README.md). The [query suite](../bench/query/README.md) scores `2.105x` with exact hashes and `2.058x` when the faster valid GNU diff patch on `diff-20pct` is included.
   - Rust `-O`: **2.157x** (`20/20` suites, `87/87` workloads, `2.235x` workload geomean).
   - Go: **3.884x** (`32/32` suites, `140/140` workloads, `3.991x` workload geomean).
-  - Node V8: **11.839x** (`30/30` suites, `126/126` workloads, `12.197x` workload geomean).
+  - Node V8: **11.876x** (`30/30` suites, `126/126` workloads, `12.260x` workload geomean).
     - The Wasm component uses wall time, including Node startup. It does not measure steady-state execution alone.
   - Python and its libraries: **20.164x** (`34/35` suites, `153/159` workloads, `14.843x` workload geomean; [FFT and linear algebra](../bench/linalg_fft/README.md) remain Active WIP against NumPy).
 - **Production library baselines:**
@@ -2034,9 +2034,9 @@ the 112 scientific and engineering suites live in
   1.99.1, Go 1.27.3, Node.js v24.19.0, Python 3.14.10; pinned CPU 59, 9 interleaved rounds, every model and
   UNSAT DRAT proof certified): **93.47 ms** total (**1.08x** faster than C `-O3` `100.72 ms`, **1.22x** Rust
   `113.64 ms`, **1.48x** Go `138.27 ms`, **2.77x** Node.js `259.11 ms`, **47.06x** Python `4,399.12 ms`).
-- **[Pure-Alien WebAssembly interpreter](../bench/wasm/README.md) vs Node V8 JIT:** These [seven workloads](../bench/wasm/results.json) exercise specialized loop and recursion paths. The optional wazero engine was not measured.
-  - In process: **2.904x** geometric mean. Alien leads on six medians but trails on `float` (`0.907x`, **Active WIP**). Native C runs six kernels faster without a Wasm engine.
-  - Wall time including process startup: **31.078x** geometric mean. Alien leads on all seven medians.
+- **[Pure-Alien WebAssembly interpreter](../bench/wasm/README.md) vs Node V8 JIT and wazero:** These [seven workloads](../bench/wasm/results.json) exercise step-preserving specialized loop and recursion paths (`88ea3d251e7` / `72235f0d6bf`, CPU 104, 11 rotated rounds).
+  - In process vs Node V8: **4.093x** geometric mean (`7/7 #1`, including `float` at `1.803x` and `tail-recursive` at `9.931x`). Against wazero v1.10.1 (`6/6 #1`; `tail-recursive` unsupported): **2.900x** in process and **3.535x** wall time. Native C runs six kernels faster without a Wasm engine.
+  - Wall time vs Node V8 including process startup: **34.100x** geometric mean (`7/7 #1`).
 - **Pure-Alien Zstd ([methodology](../bench/zstd/README.md), [results](../bench/zstd/results.json)):** The reusable `ZCtx` workspace allocates `0.00 B/iter` in steady state. Alien leads on eight of nine workloads against `libzstd 1.5.5`.
   - Fastest C implementation per workload: **1.104x** geometric mean.
   - Reused output buffer (`dctx`): **1.106x** geometric mean.
