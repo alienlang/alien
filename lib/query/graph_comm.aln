@@ -165,8 +165,8 @@
       (let ((v (i32-vec-ref a p)) (x (f64-vec-ref w p)))
         (and (fx>= v 0) (fx< v n) (f64< 1e-100 x) (f64< x 1e100) (arcs-dir-w-ok? a w n (fx+ p 1) m)))))
 
-  ;; Single-loop 6-GP-param ZERO-MISPREDICT loop-free validator across all rows u=0..n-1 (eliminates 16,384 calls + BCE preheaders!).
-  ;; Returns 1 if all arcs [p..m) are valid and loop-free, else -(u+1) so caller falls back to check-row-unit starting at row u.
+  ;; Single-loop 6-GP-param loop-free validator across all rows u=0..n-1 (zero per-row call overhead on low-degree graphs!).
+  ;; Returns 1 if all arcs [p..m) are valid and loop-free, else -(u+1) so caller validates row u via check-row-unit and resumes.
   (def- arcs-undir-unit-flat ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (u i64)) -> i64
     (if (fx< p end)
       (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)))
@@ -180,38 +180,64 @@
           1
           (arcs-undir-unit-flat off a mates end (i32-vec-ref off (fx+ u1 1)) u1)))))
 
-  ;; General fallback row validator allowing self-loops (v == u, q != p); returns updated uloop (>= 0) or -1 on malformed CSR.
-  (def- check-row-unit ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (uloop i64)) -> i64
-    (if (fx>= p end) uloop
-      (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)) (u (fxshr uloop 1)))
+  ;; General fallback row validator allowing self-loops (v == u, q != p); returns row self-loop count c >= 0 or -1 on error.
+  (def- check-row-unit ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (uc i64)) -> i64
+    (if (fx>= p end) (fxand uc 67108863)
+      (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)) (u (fxshr uc 26)))
         (if (and (not (fx= q p)) (fx>= v 0) (fx< v (fx- (len off) 1))
                  (fx>= q (i32-vec-ref off v)) (fx< q (i32-vec-ref off (fx+ v 1)))
-                 (fx= (i32-vec-ref a q) u) (fx= (i32-vec-ref mates q) p))
-          (check-row-unit off a mates (fx+ p 1) end (if (fx= v u) (fxor uloop 1) uloop))
+                 (fx= (fxor (fxxor (i32-vec-ref a q) u) (fxxor (i32-vec-ref mates q) p)) 0))
+          (check-row-unit off a mates (fx+ p 1) end (if (fx= v u) (fx+ uc 1) uc))
           -1))))
 
-  ;; Slow fallback row loop starting from row u when a self-loop or error is encountered.
-  (def- arcs-undir-unit-slow ((off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (lo i64) (lp i64)) -> i64
-    (let ((n (fx- (len off) 1)))
-      (if (fx>= u n)
-        (fx+ 1 lp)
-        (let* ((hi (i32-vec-ref off (fx+ u 1)))
-               (res (check-row-unit off a mates lo hi (fxor (fxshl u 1) lp))))
-          (if (fx< res 0) 0
-            (arcs-undir-unit-slow off a mates (fx+ u 1) hi (fxand res 1)))))))
-
-  ;; Outer entrypoint for bijection-certified validator on undirected unweighted CSR: 0 (bad), 1 (ok, loop-free), 2 (ok, has loop).
+  ;; Bijection-certified validator for undirected unweighted CSR returning 0 (bad), 1 (ok, loop-free), or 2 (ok, has loop).
+  ;; Uses single-loop arcs-undir-unit-flat on loop-free graphs (0 per-row calls) and Loop-BCE check-row-unit once a loop is seen.
   (def- arcs-undir-unit-check ((off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (lo i64) (lp i64)) -> i64
     (let ((n (fx- (len off) 1)))
       (cond
         ((not (fx= (fxand (len a) 1) 0)) 0)
         ((fx>= u n) (fx+ 1 lp))
-        ((fx= lp 0)
+        ((fx> lp 0)
+         (let ((hi (i32-vec-ref off (fx+ u 1))))
+           (if (fx< (check-row-unit off a mates lo hi (fxshl u 26)) 0)
+             0
+             (arcs-undir-unit-check off a mates (fx+ u 1) hi 1))))
+        (t
          (let ((r (arcs-undir-unit-flat off a mates lo (i32-vec-ref off (fx+ u 1)) u)))
-           (if (fx> r 0) r
-             (let ((fu (fx- -1 r)))
-               (arcs-undir-unit-slow off a mates fu (i32-vec-ref off fu) 0)))))
-        (t (arcs-undir-unit-slow off a mates u lo lp)))))
+           (if (fx> r 0)
+             1
+             (let* ((fu (fx- -1 r))
+                    (flo (i32-vec-ref off fu))
+                    (fhi (i32-vec-ref off (fx+ fu 1))))
+               (if (fx<= (check-row-unit off a mates flo fhi (fxshl fu 26)) 0)
+                 0
+                 (arcs-undir-unit-check off a mates (fx+ fu 1) fhi 1)))))))))
+
+  ;; Louvain validator variant that records per-vertex self-loop counts sl[u] and total loops in one pass (-1 on malformed CSR).
+  (def- arcs-undir-unit-sl ((off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (lo i64)
+                            (tot-sl i64) (sl !i32-vec)) -> (values i32-vec i64)
+    (let ((n (fx- (len off) 1)))
+      (cond
+        ((not (fx= (fxand (len a) 1) 0)) (values sl -1))
+        ((fx>= u n) (values sl tot-sl))
+        ((fx> tot-sl 0)
+         (let* ((hi (i32-vec-ref off (fx+ u 1)))
+                (c (check-row-unit off a mates lo hi (fxshl u 26))))
+           (cond
+             ((fx< c 0) (values sl -1))
+             ((fx= c 0) (arcs-undir-unit-sl off a mates (fx+ u 1) hi tot-sl sl))
+             (t (arcs-undir-unit-sl off a mates (fx+ u 1) hi (fx+ tot-sl c) (i32-vec-set sl u c))))))
+        (t
+         (let ((r (arcs-undir-unit-flat off a mates lo (i32-vec-ref off (fx+ u 1)) u)))
+           (if (fx> r 0)
+             (values sl 0)
+             (let* ((fu (fx- -1 r))
+                    (flo (i32-vec-ref off fu))
+                    (fhi (i32-vec-ref off (fx+ fu 1)))
+                    (c (check-row-unit off a mates flo fhi (fxshl fu 26))))
+               (if (fx<= c 0)
+                 (values sl -1)
+                 (arcs-undir-unit-sl off a mates (fx+ fu 1) fhi c (i32-vec-set (i32-vec-make n 0) fu c))))))))))
 
   ;; Entrypoint for bijection-certified validator on undirected unweighted CSR.
   (def- arcs-undir-unit-ok? ((off i32-vec) (a i32-vec) (mates i32-vec) (n i64) (u i64) (lo i64)) -> bool
@@ -342,28 +368,33 @@
   (def- mark-neighbors ((seen !i32-vec) (a i32-vec) (st i64) (p i64) (end i64)) -> !i32-vec
     (if (fx>= p end) seen (mark-neighbors (i32-vec-set seen (i32-vec-ref a p) st) a st (fx+ p 1) end)))
 
-  ;; 7-GP-param zero-spill fused per-vertex triangle counter reusing sda[0..n] as seen (st = n + 1 + u).
-  ;; je = (j << 28) | end; cvcu = (cu << 25) | cv. Eliminates seen allocation and all inner-loop register spills.
-  (def- tri-u-sda ((cnt !i32-vec) (sda &i32-vec) (st i64) (p i64) (stop i64) (je i64) (cvcu i64)) -> !i32-vec
+  ;; @opt-hot 8-param unpacked-IV 3-arm per-vertex triangle counter reusing sda[0..n) as seen (cvcu = (cu<<25)|cv).
+  (def- tri-u-sda ((cnt !i32-vec) (sda &i32-vec) (st i64) (j i64) (hi i64) (p i64) (stop i64) (cvcu i64)) -> !i32-vec
     (cond
       ((fx< p stop)
        (let ((w (i32-vec-ref sda p)))
          (if (fx= (i32-vec-ref sda w) st)
-           (tri-u-sda (i32-vec-set cnt w (fx+ 1 (i32-vec-ref cnt w))) sda st (fx+ p 1) stop je (fx+ cvcu 1))
-           (tri-u-sda cnt sda st (fx+ p 1) stop je cvcu))))
-      ((fx> (fxand cvcu 33554431) 0)
-       (let* ((cv (fxand cvcu 33554431)) (j (fxshr je 28)) (v (i32-vec-ref sda (fx- j 1)))
-              (cu (fx+ (fxshr cvcu 25) cv)))
-         (tri-u-sda (i32-vec-set cnt v (fx+ cv (i32-vec-ref cnt v))) sda st stop stop je (fxshl cu 25))))
-      ((fx< (fxshr je 28) (fxand je 268435455))
-       (let* ((j (fxshr je 28)) (v (i32-vec-ref sda j)) (vo (fx+ (len cnt) v)))
-         (tri-u-sda cnt sda st (i32-vec-ref sda vo) (i32-vec-ref sda (fx+ vo 1)) (fx+ je 268435456) cvcu)))
-      ((fx> cvcu 0)
-       (let ((u (fx- (fx- st (len cnt)) 1)) (cu (fxshr cvcu 25)))
-         (i32-vec-set cnt u (fx+ cu (i32-vec-ref cnt u)))))
-      (t cnt)))
+           (tri-u-sda (i32-vec-set cnt w (fx+ 1 (i32-vec-ref cnt w))) sda st j hi (fx+ p 1) stop (fx+ cvcu 1))
+           (tri-u-sda cnt sda st j hi (fx+ p 1) stop cvcu))))
+      ((fx< j hi)
+       (let* ((v (i32-vec-ref sda j)) (vo (fx+ (len cnt) v))
+              (vp (i32-vec-ref sda vo)) (vs (i32-vec-ref sda (fx+ vo 1)))
+              (cv (fxand cvcu 33554431))
+              ((c1 !i32-vec) (if (fx= cv 0) cnt
+                               (let ((pv (i32-vec-ref sda (fx- j 1))))
+                                 (i32-vec-set cnt pv (fx+ cv (i32-vec-ref cnt pv))))))
+              (cu1 (fx+ (fxshr cvcu 25) cv)))
+         (tri-u-sda c1 sda st (fx+ j 1) hi vp vs (fxshl cu1 25))))
+      (t (let* ((cv (fxand cvcu 33554431))
+                ((c1 !i32-vec) (if (fx= cv 0) cnt
+                                 (let ((pv (i32-vec-ref sda (fx- j 1))))
+                                   (i32-vec-set cnt pv (fx+ cv (i32-vec-ref cnt pv))))))
+                (cu1 (fx+ (fxshr cvcu 25) cv)))
+           (if (fx= cu1 0) c1
+             (let ((u (fx- (fx- st (len c1)) 1)))
+               (i32-vec-set c1 u (fx+ cu1 (i32-vec-ref c1 u)))))))))
 
-  ;; Outer vertex loop for exact degree-oriented triangle counting over single-buffer sda (reuses sda[0..n] as seen).
+  ;; @opt-hot Outer vertex loop for exact degree-oriented triangle counting over single-buffer sda (reuses sda[0..n] as seen).
   (def- triangle-rows-sda ((sda !i32-vec) (n i64) (u i64) (lo i64) (cnt !i32-vec)) -> i32-vec
     (if (fx>= u n) cnt
       (let ((hi (i32-vec-ref sda (fx+ n (fx+ u 1)))))
@@ -371,7 +402,7 @@
           (triangle-rows-sda sda n (fx+ u 1) hi cnt)
           (let* ((st (fx+ (fx+ n 1) u))
                  ((s1 !i32-vec) (mark-neighbors-sda sda st lo hi))
-                 ((cnt1 !i32-vec) (tri-u-sda cnt s1 st 0 0 (fxor (fxshl lo 28) hi) 0)))
+                 ((cnt1 !i32-vec) (tri-u-sda cnt s1 st lo hi 0 0 0)))
             (triangle-rows-sda s1 n (fx+ u 1) hi cnt1))))))
 
   ;; Widens exact i32 triangle counts into i64-vec while summing total incidences in one pass.
@@ -380,14 +411,11 @@
       (let ((c (i32-vec-ref src i)))
         (widen-tri-sum src (i64-vec-set out i c) (fx+ i 1) n (fx+ acc c)))))
 
-  ;; 6-GP-param 1-COMPARE 0-BCE simple-check + degree-oriented DAG row builder for n <= 16384 & len(sda) == 262144.
-  ;; duuq packs (du << 32) | (u << 18) | qo so (du, u) < (dv, v) is ONE single integer compare duu < ((dv << 14) | v)!
+  ;; 6-GP-param 0-BCE 1-compare branchless duplicate-check + degree-oriented DAG row builder (n <= 16384, loop-free).
   (def- orient-row-16k ((sda !i32-vec) (off i32-vec) (a i32-vec) (p i64) (end i64) (duuq i64)) -> !i32-vec
     (if (or (fx>= p end) (fx< (i32-vec-len sda) 262144))
       (i32-vec-set sda 262143 (fxand duuq 262143))
-      (let* ((v (fxand (i32-vec-ref a p) 16383))
-             (duu (fxshr duuq 18))
-             (st (fx+ (fxand duu 16383) 1)))
+      (let* ((v (fxand (i32-vec-ref a p) 16383)) (duu (fxshr duuq 18)) (st (fx+ (fxand duu 16383) 1)))
         (if (fx= (i32-vec-ref sda v) st)
           (i32-vec-set sda 262143 -1)
           (let* (((s1 !i32-vec) (i32-vec-set sda v st))
@@ -396,7 +424,7 @@
                  (qo (fxand duuq 262143)))
             (orient-row-16k (i32-vec-set s1 qo v) off a (fx+ p 1) end (fx+ duuq keep)))))))
 
-  ;; Outer row loop for 0-BCE simple-check + degree-oriented DAG build into 262144-slot sda.
+  ;; Outer row loop for 0-BCE duplicate-check + degree-oriented DAG build into 262144-slot sda.
   (def- orient-rows-16k ((sda !i32-vec) (off i32-vec) (a i32-vec) (u i64) (n i64) (lo i64) (qo i64)) -> !i32-vec
     (if (fx>= u n)
       (i32-vec-set (i32-vec-set sda (fxshl n 1) qo) 262143 qo)
@@ -408,43 +436,23 @@
         (if (fx< qo1 0) s2
           (orient-rows-16k s2 off a (fx+ u 1) n hi qo1)))))
 
-  ;; 6-GP-param 0-BCE per-vertex triangle counter for n <= 16384, len(cnt) >= 16384, len(sda) == 262144!
-  ;; ZERO TLS spills, skips cnt[w] read/write on non-hits, ZERO bounds checks on sda[p], sda[w], AND cnt[w]!
-  ;; je = (j << 18) | end; scv = (st << 39) | (cu << 14) | cv  (cv < 16384 (14b), cu < 2^25 (25b), st <= 32768 (16b)).
-  (def- tri-u-sda-16k ((cnt !i32-vec) (sda &i32-vec) (p i64) (stop i64) (je i64) (scv i64)) -> !i32-vec
-    (cond
-      ((or (fx< (i32-vec-len cnt) 16384) (fx< (i32-vec-len sda) 262144)) cnt)
-      ((fx< p stop)
-       (let ((w (fxand (i32-vec-ref sda (fxand p 262143)) 16383)))
-         (if (fx= (i32-vec-ref sda w) (fxshr scv 39))
-           (tri-u-sda-16k (i32-vec-set cnt w (fxand (fx+ (i32-vec-ref cnt w) 1) 268435455)) sda (fx+ p 1) stop je (fx+ scv 1))
-           (tri-u-sda-16k cnt sda (fx+ p 1) stop je scv))))
-      ((fx> (fxand scv 16383) 0)
-       (let* ((cv (fxand scv 16383)) (j (fxshr je 18))
-              (v (fxand (i32-vec-ref sda (fxand (fx- j 1) 262143)) 16383))
-              (st (fxshr scv 39)) (cu (fx+ (fxand (fxshr scv 14) 33554431) cv)))
-         (tri-u-sda-16k (i32-vec-set cnt v (fx+ cv (i32-vec-ref cnt v))) sda stop stop je
-           (fxor (fxshl st 39) (fxshl cu 14)))))
-      ((fx< (fxshr je 18) (fxand je 262143))
-       (let* ((j (fxshr je 18)) (v (fxand (i32-vec-ref sda (fxand j 262143)) 16383))
-              (n (i32-vec-ref sda 262142)) (vo (fxand (fx+ n v) 262143)))
-         (tri-u-sda-16k cnt sda (i32-vec-ref sda vo) (i32-vec-ref sda (fxand (fx+ vo 1) 262143)) (fx+ je 262144) scv)))
-      ((fx> (fxand (fxshr scv 14) 33554431) 0)
-       (let* ((n (i32-vec-ref sda 262142)) (u (fxand (fx- (fx- (fxshr scv 39) n) 1) 16383))
-              (cu (fxand (fxshr scv 14) 33554431)))
-         (i32-vec-set cnt u (fx+ cu (i32-vec-ref cnt u)))))
-      (t cnt)))
-
-  ;; Outer vertex loop for 0-BCE triangle counting over 262144-slot sda and 16384-slot cnt.
-  (def- triangle-rows-16k ((sda !i32-vec) (n i64) (u i64) (lo i64) (cnt !i32-vec)) -> i32-vec
-    (if (fx>= u n) cnt
-      (let ((hi (i32-vec-ref sda (fx+ n (fx+ u 1)))))
-        (if (fx<= (fx- hi lo) 1)
-          (triangle-rows-16k sda n (fx+ u 1) hi cnt)
-          (let* ((st (fx+ (fx+ n 1) u))
-                 ((s1 !i32-vec) (mark-neighbors-sda sda st lo hi))
-                 ((cnt1 !i32-vec) (tri-u-sda-16k cnt s1 0 0 (fxor (fxshl lo 18) hi) (fxshl st 39))))
-            (triangle-rows-16k s1 n (fx+ u 1) hi cnt1))))))
+  ;; Flat single-buffer degree-oriented DAG builder (handles any n <= 33M; skips du<=1 vertices; O(1) stack on Wasm32).
+  (def- orient-sda-loop ((off i32-vec) (adj i32-vec) (n i64) (u i64) (du i64) (p i64) (end i64) (q i64)
+                         (sda !i32-vec)) -> !i32-vec
+    (if (fx< p end)
+      (let ((v (i32-vec-ref adj p)) (st (fx+ u 1)))
+        (if (or (fx= v u) (fx= (i32-vec-ref sda v) st))
+          (i32-vec-set sda (fxshl n 1) -1)
+          (let ((dv (fx- (i32-vec-ref off (fx+ v 1)) (i32-vec-ref off v)))
+                ((s1 !i32-vec) (i32-vec-set sda v st)))
+            (if (or (fx< du dv) (and (fx= du dv) (fx< u v)))
+              (orient-sda-loop off adj n u du (fx+ p 1) end (fx+ q 1) (i32-vec-set s1 q v))
+              (orient-sda-loop off adj n u du (fx+ p 1) end q s1)))))
+      (let ((u1 (fx+ u 1)))
+        (if (fx>= u1 n) (i32-vec-set sda (fxshl n 1) q)
+          (let* ((hi (i32-vec-ref off (fx+ u1 1))) (du1 (fx- hi end))
+                 ((s1 !i32-vec) (i32-vec-set sda (fx+ n u1) q)))
+            (orient-sda-loop off adj n u1 du1 (if (fx<= du1 1) hi end) hi q s1))))))
 
   ;; Triangle counts use topology only and require a simple undirected graph.
   (def (graph-triangles a) ((raw a)) -> (r/Result Triangles str)
@@ -459,24 +467,24 @@
                  (mates (analyticsgraph-mates g))
                  (n (fx- (len off) 1))
                  (m (len adj))
-                 (both (graph-undirected? g))
-                 (q0 (fx+ (fxshl n 1) 1))
-                 (half (fxshr m 1)))
+                 (both (graph-undirected? g)))
             (cond
-              ((and both (fx= (len w) 0) (graph-simple? g) (fx>= n 2048) (fx<= n 16384)
-                    (fx= (fxand m 1) 0) (fx<= (fx+ q0 half) 262140)
-                    (<= 278528 (graphanalyticslimits-max-cells (graph-limits g))))
-               (let ((chk (arcs-undir-unit-check off adj mates 0 0 0)))
+              ((and both (fx= (len w) 0) (fx= (fxand m 1) 0))
+               (let ((chk (arcs-undir-unit-check off adj mates 0 0 0))
+                     (q0 (fx+ (fxshl n 1) 1)) (half (fxshr m 1)))
                  (cond
                    ((fx= chk 0) (r/Err "graph: malformed CSR"))
                    ((fx= chk 2) (r/Err "graph: triangles require a simple undirected graph"))
-                   (t (let* (((sda !i32-vec) (orient-rows-16k (i32-vec-set (i32-vec-make 262144 0) 262142 n) off adj 0 n 0 q0))
-                             (qo (i32-vec-ref sda 262143)))
-                        (if (fx< qo 0)
-                          (r/Err "graph: triangles require a simple undirected graph")
-                          (let ((raw-cnt (triangle-rows-16k sda n 0 q0 (i32-vec-make 16384 0))))
-                            (bind ((cnt i64-vec) (tot i64)) (widen-tri-sum raw-cnt (i64-vec-make n 0) 0 n 0)
-                              (r/Ok (make-triangles (fx/ tot 3) cnt))))))))))
+                   ((and (graph-simple? g) (fx>= n 2048) (fx<= n 16384) (fx<= (fx+ q0 half) 262140)
+                         (<= 278528 (graphanalyticslimits-max-cells (graph-limits g))))
+                    (let* (((sda !i32-vec) (orient-rows-16k (i32-vec-make 262144 0) off adj 0 n 0 q0))
+                           (qo (i32-vec-ref sda 262143)))
+                      (if (fx< qo 0)
+                        (r/Err "graph: triangles require a simple undirected graph")
+                        (let ((raw-cnt (triangle-rows-sda sda n 0 q0 (i32-vec-make n 0))))
+                          (bind ((cnt i64-vec) (tot i64)) (widen-tri-sum raw-cnt (i64-vec-make n 0) 0 n 0)
+                            (r/Ok (make-triangles (fx/ tot 3) cnt)))))))
+                   (t (triangles-checked g)))))
               ((arcs-ok? off adj w mates n both) (triangles-checked g))
               (t (r/Err "graph: malformed CSR"))))))))
 
@@ -508,24 +516,7 @@
                  ((cnt1 !i32-vec) (tri-u-sep cnt off a s1 u lo hi 0 0 0 0)))
             (triangle-rows-sep off a n (fx+ u 1) hi s1 cnt1))))))
 
-  ;; Single-buffer orient loop (used by weighted/clustering paths that already validated CSR).
-  (def- orient-sda-loop ((off i32-vec) (adj i32-vec) (n i64) (u i64) (du i64) (p i64) (end i64) (q i64)
-                         (sda !i32-vec)) -> !i32-vec
-    (if (fx< p end)
-      (let ((v (i32-vec-ref adj p)) (st (fx+ u 1)))
-        (if (or (fx= v u) (fx= (i32-vec-ref sda v) st))
-          (i32-vec-set sda (fxshl n 1) -1)
-          (let ((dv (fx- (i32-vec-ref off (fx+ v 1)) (i32-vec-ref off v)))
-                ((s1 !i32-vec) (i32-vec-set sda v st)))
-            (if (or (fx< du dv) (and (fx= du dv) (fx< u v)))
-              (orient-sda-loop off adj n u du (fx+ p 1) end (fx+ q 1) (i32-vec-set s1 q v))
-              (orient-sda-loop off adj n u du (fx+ p 1) end q s1)))))
-      (let ((u1 (fx+ u 1)))
-        (if (fx>= u1 n) (i32-vec-set sda (fxshl n 1) q)
-          (let ((hi (i32-vec-ref off (fx+ u1 1))))
-            (orient-sda-loop off adj n u1 (fx- hi end) end hi q (i32-vec-set sda (fx+ n u1) q)))))))
-
-  ;; Runs on the validated packed representation with single-buffer 1-PWF orient-sda-loop + 7-param tri-u-sda.
+  ;; Runs on the validated packed representation with flat orient-sda-loop + unpacked 3-arm tri-u-sda.
   (def- triangles-checked ((g AnalyticsGraph)) -> (r/Result Triangles str)
     (if (not (and (graph-undirected? g) (graph-simple? g)))
       (r/Err "graph: triangles require a simple undirected graph")
@@ -534,8 +525,7 @@
         (cond
           ((fx= n 0) (r/Ok (make-triangles 0 (i64-vec-make 0 0))))
           ((fx<= (fx+ q0 half) 33554432)
-           (let* ((hi0 (i32-vec-ref off 1))
-                  ((sda !i32-vec) (orient-sda-loop off a n 0 hi0 0 hi0 q0 (i32-vec-set (i32-vec-make (fx+ q0 half) 0) n q0))))
+           (let (((sda !i32-vec) (orient-sda-loop off a n -1 0 0 0 q0 (i32-vec-make (fx+ q0 half) 0))))
              (if (fx< (i32-vec-ref sda (fxshl n 1)) 0)
                (r/Err "graph: triangles require a simple undirected graph")
                (let ((raw (triangle-rows-sda sda n 0 q0 (i32-vec-make n 0))))
@@ -571,12 +561,12 @@
          (bind ((a f64-vec) (w i64)) (cluster-rows off (triangles-per-vertex tri) n 0 0 (f64-vec-make n 0.0))
            (r/Ok (make-clustering a (if (fx= w 0) 0.0 (f64/ (f64 (* 3 (triangles-total tri))) (f64 w))))))))))
 
-  ;; Histograms degrees into packed ws = [deg(16384) | pos(16384) | vert(16384) | bin(16384) | meta(1)].
-  (def- core-hist-p ((ws !i32-vec) (off i32-vec) (u i64) (n i64) (b0 i64)) -> !i32-vec
-    (if (fx>= u n) ws
+  ;; Histograms degrees into packed ws = [deg | pos | vert | bin | meta], storing max-deg at ws[len-1].
+  (def- core-hist-p ((ws !i32-vec) (off i32-vec) (u i64) (n i64) (b0 i64) (md i64)) -> !i32-vec
+    (if (fx>= u n) (i32-vec-set ws (fx- (len ws) 1) md)
       (let* ((d (fx- (i32-vec-ref off (fx+ u 1)) (i32-vec-ref off u))) (bd (fx+ b0 d)))
         (core-hist-p (i32-vec-set (i32-vec-set ws bd (fx+ (i32-vec-ref ws bd) 1)) u d)
-          off (fx+ u 1) n b0))))
+          off (fx+ u 1) n b0 (if (fx> d md) d md)))))
 
   ;; Replaces degree counts at ws[b0..b0+n] with exclusive bin starts.
   (def- starts-at ((ws !i32-vec) (b0 i64) (u i64) (n i64) (s i64)) -> !i32-vec
@@ -665,14 +655,17 @@
             (peel-row-16k (i32-vec-set (i32-vec-set ws1 b (fxand (fx+ s 1) 16383)) v (fxand (fx- d 1) 16383))
               adj (fx+ p 1) end du))))))
 
-  ;; Outer vertex loop for 0-BCE k-core peeling over fixed stride-16384 ws (ws[65536] holds n).
+  ;; Outer vertex loop for 0-BCE k-core peeling over fixed stride-16384 ws with exact top-core early stop.
   (def- peel-16k-loop ((ws !i32-vec) (off i32-vec) (adj i32-vec) (i i64) (n i64)) -> i32-vec
     (if (or (fx>= i n) (fx< (i32-vec-len ws) 65536))
       (slice-i32 (i32-vec-make n 0) ws 0 0 n)
       (let* ((u (fxand (i32-vec-ref ws (fx+ 32768 (fxand i 16383))) 16383))
              (du (i32-vec-ref ws u))
-             (lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))))
-        (peel-16k-loop (peel-row-16k ws adj lo hi du) off adj (fx+ i 1) n))))
+             (last-u (fxand (i32-vec-ref ws (fx+ 32768 (fxand (fx- n 1) 16383))) 16383)))
+        (if (fx>= du (i32-vec-ref ws last-u))
+          (peel-16k-loop ws off adj n n)
+          (let ((lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))))
+            (peel-16k-loop (peel-row-16k ws adj lo hi du) off adj (fx+ i 1) n))))))
 
   ;; Places each vertex into its degree bin in packed ws = [deg(n) | pos(n) | vert(n) | bin(n+1)] (general O(n) path).
   (def- core-order-p ((ws !i32-vec) (u i64) (n i64) (b0 i64)) -> !i32-vec
@@ -698,15 +691,20 @@
       (let ((n (fxshr (fx- (len ws) 1) 2)) (i (fxshr idu 28)))
         (if (fx>= i n)
           (slice-i32 (i32-vec-make n 0) ws 0 0 n)
-          (let* ((u (i32-vec-ref ws (fx+ (fxshl n 1) i))) (du (i32-vec-ref ws u)))
-            (peel-p-loop ws off adj (fxor (fxshl (fx+ i 1) 28) du) (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1))))))))
+          (let* ((n2 (fxshl n 1)) (u (i32-vec-ref ws (fx+ n2 i))) (du (i32-vec-ref ws u))
+                 (last-u (i32-vec-ref ws (fx+ n2 (fx- n 1)))))
+            (if (fx>= du (i32-vec-ref ws last-u))
+              (peel-p-loop ws off adj (fxshl n 28) 0 0)
+              (peel-p-loop ws off adj (fxor (fxshl (fx+ i 1) 28) du) (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1)))))))))
 
   ;; Runs packed O(n) Batagelj-Zaversnik k-core peeling over ws = [deg(n) | pos(n) | vert(n) | bin(n+1)] (0 over-alloc!).
   (def- peel-packed ((off i32-vec) (adj i32-vec) (n i64)) -> i32-vec
     (let* ((b0 (fx* 3 n))
-           ((ws0 !i32-vec) (core-hist-p (i32-vec-make (fx+ (fxshl n 2) 1) 0) off 0 n b0))
-           ((ws1 !i32-vec) (starts-at ws0 b0 0 n 0))
-           ((ws2 !i32-vec) (restore-at (core-order-p ws1 0 n b0) b0 n)))
+           ((ws0 !i32-vec) (core-hist-p (i32-vec-make (fx+ (fxshl n 2) 1) 0) off 0 n b0 0))
+           (md (i32-vec-ref ws0 (fx- (len ws0) 1)))
+           (lim (if (fx< md n) (fx+ md 1) n))
+           ((ws1 !i32-vec) (starts-at ws0 b0 0 lim 0))
+           ((ws2 !i32-vec) (restore-at (core-order-p ws1 0 n b0) b0 md)))
       (peel-p-loop ws2 off adj 0 0 0)))
 
   ;; Computes exact Batagelj-Zaversnik core numbers for simple undirected graphs.
@@ -733,9 +731,10 @@
                    (t (let (((ws !i32-vec) (simple-rows-16k (i32-vec-make 65537 0) off adj 0 n 0)))
                         (if (fx< (i32-vec-ref ws 65536) 0)
                           (r/Err "graph: cores require a simple undirected graph")
-                          (let* (((ws0 !i32-vec) (core-hist-p ws off 0 n 49152))
-                                 ((ws1 !i32-vec) (starts-at ws0 49152 0 n 0))
-                                 ((ws2 !i32-vec) (restore-at (core-order-16k ws1 0 n) 49152 n)))
+                          (let* (((ws0 !i32-vec) (core-hist-p ws off 0 n 49152 0))
+                                 (md (i32-vec-ref ws0 65536))
+                                 ((ws1 !i32-vec) (starts-at ws0 49152 0 (fx+ md 1) 0))
+                                 ((ws2 !i32-vec) (restore-at (core-order-16k ws1 0 n) 49152 md)))
                             (r/Ok (peel-16k-loop ws2 off adj 0 n)))))))))
               ((arcs-ok? off adj w mates n both) (kcore-checked g))
               (t (r/Err "graph: malformed CSR"))))))))
@@ -748,9 +747,10 @@
         (cond
           ((fx= n 0) (r/Ok (i32-vec-make 0 0)))
           ((and (fx>= n 2048) (fx<= n 16384) (<= 65537 mc))
-           (let* (((ws0 !i32-vec) (core-hist-p (i32-vec-make 65537 0) off 0 n 49152))
-                  ((ws1 !i32-vec) (starts-at ws0 49152 0 n 0))
-                  ((ws2 !i32-vec) (restore-at (core-order-16k ws1 0 n) 49152 n)))
+           (let* (((ws0 !i32-vec) (core-hist-p (i32-vec-make 65537 0) off 0 n 49152 0))
+                  (md (i32-vec-ref ws0 65536))
+                  ((ws1 !i32-vec) (starts-at ws0 49152 0 (fx+ md 1) 0))
+                  ((ws2 !i32-vec) (restore-at (core-order-16k ws1 0 n) 49152 md)))
              (r/Ok (peel-16k-loop ws2 off adj 0 n))))
           ((fx<= n 8388607) (r/Ok (peel-packed off adj n)))
           (t (r/Ok (core-hist off adj n 0 (i32-vec-make (fx+ n 1) 0) (i32-vec-make n 0))))))))
@@ -762,6 +762,13 @@
   ;; Creates singleton labels for optimization and quotient membership.
   (def- ids ((a !i32-vec) (u i64) (n i64)) -> !i32-vec
     (if (fx>= u n) a (ids (put a u u) (fx+ u 1) n)))
+
+  ;; Adds each unweighted vertex's normalized degree directly from CSR offsets into a k-lane volume vector.
+  (def- volumes-unit ((off i32-vec) (labels i32-vec) (u i64) (n i64) (lo i64) (total f64) (a !f64-vec)) -> !f64-vec
+    (if (fx>= u n) a
+      (let* ((hi (i32-vec-ref off (fx+ u 1))) (c (i32-vec-ref labels u))
+             (x (f64/ (f64 (fx- hi lo)) total)))
+        (volumes-unit off labels (fx+ u 1) n hi total (f64-vec-set a c (f64+ (f64-vec-ref a c) x))))))
 
   ;; Adds each vertex's normalized strength to its community volume.
   (def- volumes ((d f64-vec) (labels i32-vec) (u i64) (n i64) (total f64) (a !f64-vec)) -> !f64-vec
@@ -884,274 +891,271 @@
   ;; Holds read-only CSR and normalized strengths (d[u]/total) so inner Louvain loops avoid divisions and spills.
   (struct LouvCtx (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec) (total f64) (n i64))
 
-  ;; Read-only context for unweighted Louvain sweeps with exact two-phase lower-bound pruning.
-  ;; labels(n) is borrowed read-only during scan; tc=[cnt(n)|touched(n)|other-cnt|nt] (128 KiB, 2x smaller cache, 0 base2!).
-  (struct UnitCtx (off i32-vec) (adj i32-vec) (nd f64-vec) (total f64) (eps f64) (slack f64) (n i64) (base2 i64) (base3 i64) (loop-free bool))
+  ;; Computes maximum vertex degree in an unweighted CSR in one sequential pass over offsets.
+  (def- max-deg-off ((off i32-vec) (u i64) (n i64) (lo i64) (md i64)) -> i64
+    (if (fx>= u n) md
+      (let* ((hi (i32-vec-ref off (fx+ u 1))) (d (fx- hi lo)))
+        (max-deg-off off (fx+ u 1) n hi (if (fx> d md) d md)))))
 
-  ;; 6-GP-param zero-TLS BRANCHLESS-prev 0-BCE loop-free unweighted Louvain edge scan for n <= 16384!
-  ;; ZERO TLS spills, ZERO prev==0 branch mispredictions, ZERO bounds checks on labels[v], tc[c], AND tc[nt]!
-  ;; ono = (own << 30) | (nt << 15) | other  (own < 16384, nt < 32768, other < 32768); writes other/nt to tc[len-2..len-1].
-  (def- scan-unit-16k ((tc !i32-vec) (adj i32-vec) (labels &i32-vec) (p i64) (end i64) (ono i64)) -> !i32-vec
-    (if (or (fx>= p end) (fx< (i32-vec-len labels) 16384) (fx< (i32-vec-len tc) 32768))
-      (let ((m0 (fx- (len tc) 2)))
-        (i32-vec-set (i32-vec-set tc m0 (fxand ono 32767)) (fx+ m0 1) (fxand (fxshr ono 15) 32767)))
-      (let* ((v (fxand (i32-vec-ref adj p) 16383))
-             (c (fxand (i32-vec-ref labels v) 16383))
-             (own (fxshr ono 30)))
+  ;; Initializes packed vc[0..n) = deg[u] = off[u+1] - off[u] for integer unweighted Louvain sweeps.
+  (def- init-vc-deg ((vc !i32-vec) (off i32-vec) (u i64) (n i64) (lo i64)) -> !i32-vec
+    (if (fx>= u n) vc
+      (let ((hi (i32-vec-ref off (fx+ u 1))))
+        (init-vc-deg (i32-vec-set vc u (fx- hi lo)) off (fx+ u 1) n hi))))
+
+  ;; Computes an exact, division-free power-of-two floor lower bound g >> ceil(log2(du)) <= floor(g / du).
+  (def- shift-margin ((g i64) (du i64)) -> i64
+    (cond ((fx< g 0) -1)
+          ((fx<= du 1) g)
+          (t (fxshr g (fx- 64 (i64-clz (fx- du 1)))))))
+
+  ;; 6-GP-param 0-BCE zero-TLS branchless-prev scan over packed vc for n <= 16384, len(labels)>=16384, len(vc)>=32768 (deg < 2048).
+  (def- scan-vc-16k ((vc !i32-vec) (adj i32-vec) (labels &i32-vec) (p i64) (end i64) (ono i64)) -> !i32-vec
+    (if (or (fx>= p end) (fx< (i32-vec-len labels) 16384) (fx< (i32-vec-len vc) 32768))
+      (let ((m0 (fx- (len vc) 2)))
+        (i32-vec-set (i32-vec-set vc m0 (fxand ono 2047)) (fx+ m0 1) (fxand (fxshr ono 11) 32767)))
+      (let* ((v0 (fxand (i32-vec-ref adj p) 16383))
+             (c (fxand (i32-vec-ref labels v0) 16383))
+             (own (fxshr ono 26)))
         (if (fx= c own)
-          (scan-unit-16k tc adj labels (fx+ p 1) end ono)
-          (let* ((prev (i32-vec-ref tc c))
-                 (nt (fxand (fxshr ono 15) 32767))
-                 (delta (if (fx= prev 0) 32769 1)))
-            (scan-unit-16k (i32-vec-set (i32-vec-set tc nt c) c (fxand (fx+ prev 1) 32767))
-              adj labels (fx+ p 1) end (fx+ ono delta)))))))
+          (scan-vc-16k vc adj labels (fx+ p 1) end ono)
+          (let* ((v (i32-vec-ref vc c)) (nt (fxand (fxshr ono 11) 32767))
+                 (d (if (fx< v 1048576) 2049 1)))
+            (scan-vc-16k (i32-vec-set (i32-vec-set vc nt c) c (fx+ v 1048576))
+              adj labels (fx+ p 1) end (fx+ ono d)))))))
 
-  ;; 7-GP-param loop-free unweighted Louvain edge scan for any n <= 32767 (deg < 65536); nts = (nt << 16) | other.
-  (def- scan-unit-simple6 ((tc !i32-vec) (adj i32-vec) (labels &i32-vec) (p i64) (end i64) (own i64) (nts i64)) -> !i32-vec
+  ;; 7-GP-param unpacked-own edge scan over packed vc = [(cnt<<20)|vol (n) | touched | meta (2)] for any n <= 1,047,550, deg < 2048.
+  ;; nc packs (nt << 16) | other; avoids redundant vc[nt] writes on already-seen communities (dense/bipartite/complete).
+  (def- scan-vc ((vc !i32-vec) (adj i32-vec) (labels &i32-vec) (p i64) (end i64) (own i64) (nc i64)) -> !i32-vec
     (if (fx>= p end)
-      (let ((m0 (fx- (len tc) 2)))
-        (i32-vec-set (i32-vec-set tc m0 (fxand nts 65535)) (fx+ m0 1) (fxshr nts 16)))
-      (let* ((v (i32-vec-ref adj p)) (c (i32-vec-ref labels v)))
+      (let ((m0 (fx- (len vc) 2)))
+        (i32-vec-set (i32-vec-set vc m0 (fxand nc 65535)) (fx+ m0 1) (fxshr nc 16)))
+      (let ((c (i32-vec-ref labels (i32-vec-ref adj p))))
         (if (fx= c own)
-          (scan-unit-simple6 tc adj labels (fx+ p 1) end own nts)
-          (let ((prev (i32-vec-ref tc c)))
-            (if (fx= prev 0)
-              (scan-unit-simple6 (i32-vec-set (i32-vec-set tc (fxshr nts 16) c) c 1)
-                adj labels (fx+ p 1) end own (fx+ nts 65537))
-              (scan-unit-simple6 (i32-vec-set tc c (fx+ prev 1))
-                adj labels (fx+ p 1) end own (fx+ nts 1))))))))
+          (scan-vc vc adj labels (fx+ p 1) end own nc)
+          (let ((v (i32-vec-ref vc c)))
+            (if (fx< v 1048576)
+              (scan-vc (i32-vec-set (i32-vec-set vc (fxshr nc 16) c) c (fx+ v 1048576))
+                adj labels (fx+ p 1) end own (fx+ nc 65537))
+              (scan-vc (i32-vec-set vc c (fx+ v 1048576)) adj labels (fx+ p 1) end own (fx+ nc 1))))))))
 
-  ;; Unpacked loop-free unweighted Louvain edge scan fallback (for n > 32767 or giant hubs deg >= 65536).
-  (def- scan-unit-simple ((tc !i32-vec) (adj i32-vec) (labels &i32-vec) (p i64) (end i64) (own i64) (nt i64) (other i64)) -> !i32-vec
-    (if (fx>= p end)
-      (let ((m0 (fx- (len tc) 2)))
-        (i32-vec-set (i32-vec-set tc m0 other) (fx+ m0 1) nt))
-      (let* ((v (i32-vec-ref adj p)) (c (i32-vec-ref labels v)))
-        (if (fx= c own)
-          (scan-unit-simple tc adj labels (fx+ p 1) end own nt other)
-          (let ((prev (i32-vec-ref tc c)))
-            (if (fx= prev 0)
-              (scan-unit-simple (i32-vec-set (i32-vec-set tc nt c) c 1)
-                adj labels (fx+ p 1) end own (fx+ nt 1) (fx+ other 1))
-              (scan-unit-simple (i32-vec-set tc c (fx+ prev 1)) adj labels (fx+ p 1) end own nt (fx+ other 1))))))))
+  ;; @opt-hot 7-param zero-spill unboxed pure-integer candidate selection + count clear over packed vc.
+  (def- choose-vc ((vc !i32-vec) (tot i64) (du i64) (best-s i64) (j i64) (nt i64) (best i64)) -> !i32-vec
+    (if (fx>= j nt) (i32-vec-set vc (fx- (len vc) 1) best)
+      (let* ((c (i32-vec-ref vc j)) (v (i32-vec-ref vc c)) (volc (fxand v 1048575))
+             ((vc1 !i32-vec) (i32-vec-set vc c volc))
+             (s (fx- (fx* tot (fxshr v 20)) (fx* du volc)))
+             (j1 (fx+ j 1)))
+        (if (fx> s best-s)
+          (choose-vc vc1 tot du s j1 nt c)
+          (choose-vc vc1 tot du best-s j1 nt best)))))
 
-  ;; Blasts past runs of nt==0 clean vertices (dirty[u] == 0) with full BCE and zero f64 volume loads.
-  (def- skip-zero-dirty ((dirty &i32-vec) (u i64) (n i64)) -> i64
-    (if (or (fx>= u n) (not (fx= (i32-vec-ref dirty u) 0))) u
-      (skip-zero-dirty dirty (fx+ u 1) n)))
+  ;; @opt-hot Branchless pure-integer candidate selection + count clear returning (best, maxs) in vc[m0..m0+1] (maxs >= 0 fits in i32).
+  (def- choose-vc-gap ((vc !i32-vec) (tot i64) (du i64) (best-s i64) (maxs i64)
+                       (j i64) (nt i64) (best i64)) -> !i32-vec
+    (if (fx>= j nt)
+      (let ((m0 (fx- (len vc) 2)))
+        (i32-vec-set (i32-vec-set vc m0 best) (fx+ m0 1) maxs))
+      (let* ((c (i32-vec-ref vc j)) (v (i32-vec-ref vc c)) (volc (fxand v 1048575))
+             ((vc1 !i32-vec) (i32-vec-set vc c volc))
+             (s (fx- (fx* tot (fxshr v 20)) (fx* du volc))))
+        (choose-vc-gap vc1 tot du (if (fx> s best-s) s best-s) (if (fx> s maxs) s maxs)
+          (fx+ j 1) nt (if (fx> s best-s) c best)))))
 
-  ;; Unpacked general unweighted Louvain edge scan (handles self-loops via u param, separate labels and tc!).
-  (def- scan-unit-row ((tc !i32-vec) (adj i32-vec) (labels &i32-vec) (p i64) (end i64) (own i64) (nt i64) (oc i64) (u i64)) -> !i32-vec
-    (if (fx>= p end)
-      (let ((m0 (fx- (len tc) 2)))
-        (i32-vec-set (i32-vec-set tc m0 oc) (fx+ m0 1) nt))
-      (let* ((v (i32-vec-ref adj p)) (c (i32-vec-ref labels v)))
-        (if (fx= c own)
-          (scan-unit-row tc adj labels (fx+ p 1) end own nt (if (fx= v u) oc (fx+ oc 1)) u)
-          (let ((prev (i32-vec-ref tc c)))
-            (if (fx= prev 0)
-              (scan-unit-row (i32-vec-set (i32-vec-set tc nt c) c 1)
-                adj labels (fx+ p 1) end own (fx+ nt 1) oc u)
-              (scan-unit-row (i32-vec-set tc c (fx+ prev 1)) adj labels (fx+ p 1) end own nt oc u)))))))
+  ;; @opt-hot 4-GP-param integer skip loop blasting past vertices proven unable to move while drift <= safe[u].
+  (def- next-active-safe ((safe &i32-vec) (u i64) (n i64) (drift i64)) -> i64
+    (if (or (fx>= u n) (fx> drift (i32-vec-ref safe u))) u
+      (next-active-safe safe (fx+ u 1) n drift)))
 
-  ;; 5-GP-param neighbor dirty marker over i32-vec dirty (fast unboxed PWF path): wakes every neighbor of a moved vertex.
-  (def- mark-dirty-i32 ((dirty !i32-vec) (adj i32-vec) (p i64) (end i64)) -> !i32-vec
-    (if (fx>= p end) dirty
-      (mark-dirty-i32 (i32-vec-set dirty (i32-vec-ref adj p) 1) adj (fx+ p 1) end)))
+  ;; Neighbor budget decrementor on move (own -> best); keeps dr unpacked for fast sv < dr skip, ob = (own<<24)|best.
+  (def- wake-neighbors-budget ((safe !i32-vec) (off i32-vec) (adj i32-vec) (labels &i32-vec)
+                               (p i64) (end i64) (dr i64) (ob i64) (tot i64)) -> !i32-vec
+    (if (fx>= p end) safe
+      (let* ((v (i32-vec-ref adj p)) (sv (i32-vec-ref safe v)))
+        (if (fx< sv dr)
+          (wake-neighbors-budget safe off adj labels (fx+ p 1) end dr ob tot)
+          (let ((lv (i32-vec-ref labels v)) (best (fxand ob 16777215)))
+            (if (fx= lv best)
+              (wake-neighbors-budget safe off adj labels (fx+ p 1) end dr ob tot)
+              (let* ((dv (fx- (i32-vec-ref off (fx+ v 1)) (i32-vec-ref off v)))
+                     (fl (fx- 63 (i64-clz dv)))
+                     (pen (fx+ 1 (fxshr (if (fx= lv (fxshr ob 24)) (fxshl tot 1) tot) fl))))
+                (wake-neighbors-budget (i32-vec-set safe v (fx- sv pen)) off adj labels
+                  (fx+ p 1) end dr ob tot))))))))
 
-  ;; @opt-hot 0-BCE fused 1-pass candidate selection + count clearing for n <= 16384 when len(tc) >= 32768 and len(vs) >= 16384.
-  (def- choose-unit-clear-16k ((tc !i32-vec) (vs &f64-vec) (eps f64) (tdu f64) (score-eps f64)
-                               (j i64) (nt i64) (best i64)) -> !i32-vec
-    (if (or (fx>= j nt) (fx< (i32-vec-len tc) 32768) (fx< (f64-vec-len vs) 16384))
-      (i32-vec-set tc (fx- (len tc) 1) best)
-      (let* ((c (fxand (i32-vec-ref tc j) 16383)) (seen (f64 (i32-vec-ref tc c)))
-             (s (f64- seen (f64* tdu (f64-vec-ref vs c)))))
-        (if (f64> s score-eps)
-          (choose-unit-clear-16k (i32-vec-set tc c 0) vs eps tdu (f64+ s eps) (fx+ j 1) nt c)
-          (choose-unit-clear-16k (i32-vec-set tc c 0) vs eps tdu score-eps (fx+ j 1) nt best)))))
+  ;; Compact read-only context for unweighted Louvain sweeps (sl empty = loop-free, len=1 = uncounted loops, len=n = per-vertex loop counts).
+  (struct UCtx (off i32-vec) (adj i32-vec) (n i64) (tot i64) (sl i32-vec))
 
-  ;; @opt-hot 5-GP-param zero-spill fused 1-pass candidate selection + count clearing over tc=[cnt(n)|touched(n)|meta(2)] (zero base2!).
-  (def- choose-unit-clear ((tc !i32-vec) (vs &f64-vec) (eps f64) (tdu f64) (score-eps f64)
-                           (j i64) (nt i64) (best i64)) -> !i32-vec
-    (if (fx>= j nt) (i32-vec-set tc (fx- (len tc) 1) best)
-      (let* ((c (i32-vec-ref tc j)) (seen (f64 (i32-vec-ref tc c)))
-             (s (f64- seen (f64* tdu (f64-vec-ref vs c)))))
-        (if (f64> s score-eps)
-          (choose-unit-clear (i32-vec-set tc c 0) vs eps tdu (f64+ s eps) (fx+ j 1) nt c)
-          (choose-unit-clear (i32-vec-set tc c 0) vs eps tdu score-eps (fx+ j 1) nt best)))))
+  ;; @opt-hot Phase 2 exact neighbor-move + volume-drift budget-pruned Louvain sweeps over packed vc.
+  ;; Stores safe[u] = base-drift + shift-margin(base - max(maxs, 0), du) (anchored to sweep-start base-drift).
+  (def- pruned-vc-sweeps ((ctx UCtx) (u0 i64) (ep-tag i64) (sw-rem i64) (moved bool)
+                          (base-drift i64) (cur-dec i64) (cur-inc i64)
+                          (labels !i32-vec) (vc !i32-vec) (safe !i32-vec) (di !i32-vec)) -> i32-vec
+    (let* ((n (uctx-n ctx)) (drift (fx+ base-drift (fx+ cur-dec cur-inc)))
+           (u (next-active-safe safe u0 n drift)))
+      (if (fx>= u n)
+        (if (and moved (fx> sw-rem 1))
+          (pruned-vc-sweeps ctx 0 (fx+ ep-tag 1) (fx- sw-rem 1) nil drift 0 0 labels vc safe di)
+          labels)
+        (let* ((off (uctx-off ctx)) (adj (uctx-adj ctx)) (tot (uctx-tot ctx))
+               (lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))) (du (fx- hi lo)))
+          (if (fx= du 0)
+            (pruned-vc-sweeps ctx (fx+ u 1) ep-tag sw-rem moved base-drift cur-dec cur-inc
+              labels vc (i32-vec-set safe u 2147483647) di)
+            (let* ((own (i32-vec-ref labels u))
+                   ((vc1 !i32-vec) (if (and (fx<= n 16384) (fx>= (i32-vec-len labels) 16384) (fx>= (i32-vec-len vc) 32768))
+                                     (scan-vc-16k vc adj labels lo hi (fxor (fxshl own 26) (fxshl n 11)))
+                                     (scan-vc vc adj labels lo hi own (fxshl n 16))))
+                   (m0 (fx- (len vc1) 2)) (other (i32-vec-ref vc1 m0)) (nt (i32-vec-ref vc1 (fx+ m0 1)))
+                   (sl (uctx-sl ctx))
+                   (own-cnt (if (fx= (len sl) 0) (fx- du other) (fx- (fx- du other) (i32-vec-ref sl u))))
+                   (out (fx- (i32-vec-ref vc1 own) du))
+                   (base (fx- (fx* tot own-cnt) (fx* du out)))
+                   ((vc2 !i32-vec) (if (fx= nt n)
+                                     (i32-vec-set (i32-vec-set vc1 m0 own) (fx+ m0 1) 0)
+                                     (choose-vc-gap vc1 tot du base 0 n nt own)))
+                   (best (i32-vec-ref vc2 m0)))
+              (if (fx= best own)
+                (let* ((margin (shift-margin (fx- base (i32-vec-ref vc2 (fx+ m0 1))) du))
+                       (su (if (fx< margin 0) -1 (let ((x (fx+ base-drift margin))) (if (fx> x 2147483646) 2147483646 x)))))
+                  (pruned-vc-sweeps ctx (fx+ u 1) ep-tag sw-rem moved base-drift cur-dec cur-inc
+                    labels vc2 (i32-vec-set safe u su) di))
+                (let* ((ndec (if (fx= (i32-vec-ref di own) ep-tag) (fx+ (i32-vec-ref di (fx+ n own)) du) du))
+                       (cd1 (if (fx> ndec cur-dec) ndec cur-dec))
+                       (n2 (fxshl n 1)) (n3 (fx+ n2 n))
+                       (ninc (if (fx= (i32-vec-ref di (fx+ n2 best)) ep-tag) (fx+ (i32-vec-ref di (fx+ n3 best)) du) du))
+                       (ci1 (if (fx> ninc cur-inc) ninc cur-inc))
+                       ((di1 !i32-vec) (i32-vec-set (i32-vec-set di own ep-tag) (fx+ n own) ndec))
+                       ((di2 !i32-vec) (i32-vec-set (i32-vec-set di1 (fx+ n2 best) ep-tag) (fx+ n3 best) ninc))
+                       (vb (fx+ (i32-vec-ref vc2 best) du))
+                       ((vc3 !i32-vec) (i32-vec-set (i32-vec-set vc2 own out) best vb))
+                       ((lb1 !i32-vec) (i32-vec-set labels u best))
+                       ((sf1 !i32-vec) (wake-neighbors-budget (i32-vec-set safe u -1) off adj lb1 lo hi
+                                         (fx+ base-drift (fx+ cd1 ci1)) (fxor (fxshl own 24) best) tot)))
+                  (pruned-vc-sweeps ctx (fx+ u 1) ep-tag sw-rem t base-drift cd1 ci1 lb1 vc3 sf1 di2)))))))))
 
-  ;; Zero-alloc pure read-only candidate selection over tc=[cnt(n)|touched(n)|meta(2)] returning (values best maxs).
-  (def- choose-unit-scan ((tc &i32-vec) (vs &f64-vec) (eps f64) (tdu f64) (score-eps f64) (maxs f64)
-                          (j i64) (nt i64) (best i64)) -> (values i64 f64)
-    (if (fx>= j nt) (values best maxs)
-      (let* ((c (i32-vec-ref tc j)) (seen (f64 (i32-vec-ref tc c)))
-             (s (f64- seen (f64* tdu (f64-vec-ref vs c))))
-             (maxs1 (if (f64> s maxs) s maxs)))
-        (if (f64> s score-eps)
-          (choose-unit-scan tc vs eps tdu (f64+ s eps) maxs1 (fx+ j 1) nt c)
-          (choose-unit-scan tc vs eps tdu score-eps maxs1 (fx+ j 1) nt best)))))
+  ;; Allocates Phase 2 pruned workspaces out-of-line so fast-vc-sweeps keeps a minimal register frame.
+  (def- enter-pruned-vc ((ctx UCtx) (sw-rem i64) (labels !i32-vec) (vc !i32-vec)) -> i32-vec
+    (let ((n (uctx-n ctx)))
+      (pruned-vc-sweeps ctx 0 1 sw-rem nil 0 0 0 labels vc
+        (i32-vec-make n -1) (i32-vec-make (fxshl n 2) 0))))
 
-  ;; @opt-hot Zeroes touched count slots tc[tc[j]] for j in [j..nt) in 3 GP params (0 spills, BCE + PWF, zero base2!).
-  (def- clear-tc-cnt ((tc !i32-vec) (j i64) (nt i64)) -> !i32-vec
-    (if (fx>= j nt) tc
-      (clear-tc-cnt (i32-vec-set tc (i32-vec-ref tc j) 0) (fx+ j 1) nt)))
-
-  ;; @opt-hot Phase 1 dense unweighted Louvain sweeps (mv-cnt > 3n/8): separate labels(n), tc(2n+2) & compact vs(n).
-  (def- sweep-unit-fast ((ctx UnitCtx) (u i64) (sw i64) (max-sw i64) (mv-cnt i64)
-                         (labels !i32-vec) (tc !i32-vec) (vs !f64-vec)) -> i32-vec
-    (let ((n (unitctx-n ctx)))
+  ;; @opt-hot Phase 1 dense integer Louvain sweeps over packed vc (lean UCtx frame keeps x64/A64 footprint minimal).
+  (def- fast-vc-sweeps ((ctx UCtx) (u i64) (sw-rem i64) (mv i64) (labels !i32-vec) (vc !i32-vec)) -> i32-vec
+    (let ((n (uctx-n ctx)))
       (if (fx>= u n)
         (cond
-          ((or (fx= mv-cnt 0) (fx>= (fx+ sw 1) max-sw)) labels)
-          ((fx> mv-cnt (fx* 3 (fxshr n 3))) (sweep-unit-fast ctx 0 (fx+ sw 1) max-sw 0 labels tc vs))
-          (t (sweep-unit-pruned ctx 0 0 (fx- max-sw (fx+ sw 1)) nil 0.0 labels tc (i32-vec-make n 1)
-               (i32-vec-make (fxshl n 1) -1) (copy-f64-prefix vs 0 n (f64-vec-make (fxshl n 2) 0.0))
-               (f64-vec-make (fx+ max-sw 2) 0.0))))
-        (let* ((off (unitctx-off ctx)) (adj (unitctx-adj ctx))
-               (lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))) (own (i32-vec-ref labels u))
-               (lf (unitctx-loop-free ctx))
-               ((tc1 !i32-vec)
-                (cond
-                  ((and lf (fx<= n 16384) (fx>= (i32-vec-len labels) 16384) (fx>= (i32-vec-len tc) 32770) (fx< (fx- hi lo) 32768))
-                   (scan-unit-16k tc adj labels lo hi (fxor (fxshl own 30) (fxshl n 15))))
-                  ((and lf (fx<= n 32767) (fx< (fx- hi lo) 65536))
-                   (scan-unit-simple6 tc adj labels lo hi own (fxshl n 16)))
-                  (lf (scan-unit-simple tc adj labels lo hi own n 0))
-                  (t (scan-unit-row tc adj labels lo hi own n 0 u))))
-               (tcm (fx- (len tc1) 2))
-               (mval (i32-vec-ref tc1 tcm)) (own-cnt (if lf (fx- (fx- hi lo) mval) mval))
-               (nt (i32-vec-ref tc1 (fx+ tcm 1))))
-          (cond
-            ((fx= nt n) (sweep-unit-fast ctx (fx+ u 1) sw max-sw mv-cnt labels tc1 vs))
-            ((fx= nt (fx+ n 1))
-             (let* ((du (f64-vec-ref (unitctx-nd ctx) u)) (tdu (f64* (unitctx-total ctx) du))
-                    (out (f64- (f64-vec-ref vs own) du)) (base (f64- (f64 own-cnt) (f64* tdu out)))
-                    (c (i32-vec-ref tc1 n)) (s (f64- (f64 (i32-vec-ref tc1 c)) (f64* tdu (f64-vec-ref vs c))))
-                    ((tc2 !i32-vec) (i32-vec-set tc1 c 0)))
-               (if (f64> s (f64+ base (unitctx-eps ctx)))
-                 (let* (((v1 !f64-vec) (f64-vec-set vs own out)) ((v2 !f64-vec) (f64-vec-set v1 c (f64+ (f64-vec-ref v1 c) du))))
-                   (sweep-unit-fast ctx (fx+ u 1) sw max-sw (fx+ mv-cnt 1) (i32-vec-set labels u c) tc2 v2))
-                 (sweep-unit-fast ctx (fx+ u 1) sw max-sw mv-cnt labels tc2 vs))))
-            ((fx= nt (fx+ n 2))
-             (let* ((du (f64-vec-ref (unitctx-nd ctx) u)) (tdu (f64* (unitctx-total ctx) du))
-                    (out (f64- (f64-vec-ref vs own) du)) (base (f64- (f64 own-cnt) (f64* tdu out)))
-                    (eps (unitctx-eps ctx))
-                    (c0 (i32-vec-ref tc1 n)) (c1 (i32-vec-ref tc1 (fx+ n 1)))
-                    (s0 (f64- (f64 (i32-vec-ref tc1 c0)) (f64* tdu (f64-vec-ref vs c0))))
-                    (s1 (f64- (f64 (i32-vec-ref tc1 c1)) (f64* tdu (f64-vec-ref vs c1))))
-                    ((tc2 !i32-vec) (i32-vec-set (i32-vec-set tc1 c0 0) c1 0))
-                    (b0 (if (f64> s0 (f64+ base eps)) c0 own))
-                    (sc0 (if (fx= b0 own) base s0))
-                    (best (if (f64> s1 (f64+ sc0 eps)) c1 b0)))
-               (if (fx= best own)
-                 (sweep-unit-fast ctx (fx+ u 1) sw max-sw mv-cnt labels tc2 vs)
-                 (let* (((v1 !f64-vec) (f64-vec-set vs own out))
-                        ((v2 !f64-vec) (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du))))
-                   (sweep-unit-fast ctx (fx+ u 1) sw max-sw (fx+ mv-cnt 1) (i32-vec-set labels u best) tc2 v2)))))
-            (t
-             (let* ((du (f64-vec-ref (unitctx-nd ctx) u)) (tdu (f64* (unitctx-total ctx) du))
-                    (out (f64- (f64-vec-ref vs own) du)) (base (f64- (f64 own-cnt) (f64* tdu out)))
-                    (eps (unitctx-eps ctx))
-                    ((tc2 !i32-vec) (if (and (fx<= n 16384) (fx>= (i32-vec-len tc1) 32768) (fx>= (f64-vec-len vs) 16384))
-                                      (choose-unit-clear-16k tc1 vs eps tdu (f64+ base eps) n nt own)
-                                      (choose-unit-clear tc1 vs eps tdu (f64+ base eps) n nt own)))
-                    (best (i32-vec-ref tc2 (fx+ tcm 1))))
-               (if (fx= best own)
-                 (sweep-unit-fast ctx (fx+ u 1) sw max-sw mv-cnt labels tc2 vs)
-                 (let* (((v1 !f64-vec) (f64-vec-set vs own out))
-                        ((v2 !f64-vec) (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du))))
-                   (sweep-unit-fast ctx (fx+ u 1) sw max-sw (fx+ mv-cnt 1) (i32-vec-set labels u best) tc2 v2))))))))))
-
-  ;; Pure read-only fast-path dispatcher (nt=n+1, n+2, or general scan) returning unboxed (values best maxs).
-  (def- pick-unit-pruned ((tc &i32-vec) (vs &f64-vec) (eps f64) (tdu f64) (base f64) (beps f64)
-                          (n i64) (nt i64) (own i64)) -> (values i64 f64)
-    (cond
-      ((fx= nt (fx+ n 1))
-       (let* ((c (i32-vec-ref tc n)) (s (f64- (f64 (i32-vec-ref tc c)) (f64* tdu (f64-vec-ref vs c)))))
-         (values (if (f64> s beps) c own) s)))
-      ((fx= nt (fx+ n 2))
-       (let* ((c0 (i32-vec-ref tc n)) (c1 (i32-vec-ref tc (fx+ n 1)))
-              (s0 (f64- (f64 (i32-vec-ref tc c0)) (f64* tdu (f64-vec-ref vs c0))))
-              (s1 (f64- (f64 (i32-vec-ref tc c1)) (f64* tdu (f64-vec-ref vs c1))))
-              (b0 (if (f64> s0 beps) c0 own))
-              (sc0 (if (fx= b0 own) base s0))
-              (b1 (if (f64> s1 (f64+ sc0 eps)) c1 b0)))
-         (values b1 (if (f64> s0 s1) s0 s1))))
-      (t (choose-unit-scan tc vs eps tdu beps -1e300 n nt own))))
-
-  ;; Phase 2 exact per-sweep max-decrease lower-bound pruned unweighted Louvain sweep (dirty: 0=nt0-skip, 1=dirty, 2=gap).
-  (def- sweep-unit-pruned ((ctx UnitCtx) (u0 i64) (sw i64) (max-sw i64) (moved bool) (cur-max f64)
-                           (labels !i32-vec) (tc !i32-vec) (dirty !i32-vec) (ep !i32-vec) (vs !f64-vec) (ad !f64-vec)) -> i32-vec
-    (let* ((n (unitctx-n ctx)) (u (skip-zero-dirty dirty u0 n)))
-      (if (fx>= u n)
-        (if (and moved (fx< (fx+ sw 1) max-sw))
-          (let* ((sw1 (fx+ sw 1)) (prev-acc (f64-vec-ref ad sw)))
-            (sweep-unit-pruned ctx 0 sw1 max-sw nil 0.0 labels tc dirty ep vs (f64-vec-set ad sw1 (f64+ prev-acc cur-max))))
-          labels)
-        (let* ((base2 (unitctx-base2 ctx)) (base3 (unitctx-base3 ctx))
-               (can-skip
-                 (and (fx= (i32-vec-ref dirty u) 2)
-                      (let* ((g (f64-vec-ref vs (fx+ n u)))
-                             (own (i32-vec-ref labels u)) (du (f64-vec-ref (unitctx-nd ctx) u))
-                             (tdu (f64* (unitctx-total ctx) du))
-                             (vo (f64-vec-ref vs own)) (svo (f64-vec-ref vs (fx+ base2 u)))
-                             (d-own (if (f64> vo svo) (f64- vo svo) 0.0))
-                             (s0 (i32-vec-ref ep u))
-                             (d-glob (f64+ (f64- (f64-vec-ref ad sw) (f64-vec-ref ad s0)) cur-max)))
-                        (f64> g (f64+ (f64* tdu (f64+ d-own d-glob)) (unitctx-slack ctx)))))))
-          (if can-skip
-            (sweep-unit-pruned ctx (fx+ u 1) sw max-sw moved cur-max labels tc dirty ep vs ad)
-            (let* ((off (unitctx-off ctx)) (adj (unitctx-adj ctx))
-                   (lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))) (own (i32-vec-ref labels u))
-                   (lf (unitctx-loop-free ctx))
-                   ((tc1 !i32-vec)
-                    (cond
-                      ((and lf (fx<= n 16384) (fx>= (i32-vec-len labels) 16384) (fx>= (i32-vec-len tc) 32770) (fx< (fx- hi lo) 32768))
-                       (scan-unit-16k tc adj labels lo hi (fxor (fxshl own 30) (fxshl n 15))))
-                      ((and lf (fx<= n 32767) (fx< (fx- hi lo) 65536))
-                       (scan-unit-simple6 tc adj labels lo hi own (fxshl n 16)))
-                      (lf (scan-unit-simple tc adj labels lo hi own n 0))
-                      (t (scan-unit-row tc adj labels lo hi own n 0 u))))
-                   (tcm (fx- (len tc1) 2))
-                   (mval (i32-vec-ref tc1 tcm)) (own-cnt (if lf (fx- (fx- hi lo) mval) mval))
-                   (nt (i32-vec-ref tc1 (fx+ tcm 1))))
+          ((or (fx= mv 0) (fx<= sw-rem 1)) labels)
+          ((or (fx<= n 256) (fx>= mv (fxshr n 1))) (fast-vc-sweeps ctx 0 (fx- sw-rem 1) 0 labels vc))
+          (t (enter-pruned-vc ctx (fx- sw-rem 1) labels vc)))
+        (let* ((off (uctx-off ctx)) (adj (uctx-adj ctx)) (tot (uctx-tot ctx))
+               (lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))) (du (fx- hi lo)))
+          (if (fx= du 0)
+            (fast-vc-sweeps ctx (fx+ u 1) sw-rem mv labels vc)
+            (let* ((own (i32-vec-ref labels u))
+                   ((vc1 !i32-vec) (if (and (fx<= n 16384) (fx>= (i32-vec-len labels) 16384) (fx>= (i32-vec-len vc) 32768))
+                                     (scan-vc-16k vc adj labels lo hi (fxor (fxshl own 26) (fxshl n 11)))
+                                     (scan-vc vc adj labels lo hi own (fxshl n 16))))
+                   (m0 (fx- (len vc1) 2)) (other (i32-vec-ref vc1 m0)) (nt (i32-vec-ref vc1 (fx+ m0 1))))
               (if (fx= nt n)
-                (sweep-unit-pruned ctx (fx+ u 1) sw max-sw moved cur-max labels tc1 (i32-vec-set dirty u 0) ep vs ad)
-                (let* ((du (f64-vec-ref (unitctx-nd ctx) u)) (tdu (f64* (unitctx-total ctx) du))
-                       (vo (f64-vec-ref vs own)) (out (f64- vo du))
-                       (base (f64- (f64 own-cnt) (f64* tdu out))) (eps (unitctx-eps ctx))
-                       (beps (f64+ base eps)))
-                  (bind ((best i64) (maxs f64))
-                    (pick-unit-pruned tc1 vs eps tdu base beps n nt own)
-                    (let (((tc2 !i32-vec)
-                           (cond ((fx= nt (fx+ n 1)) (i32-vec-set tc1 (i32-vec-ref tc1 n) 0))
-                                 ((fx= nt (fx+ n 2))
-                                  (let ((c0 (i32-vec-ref tc1 n)) (c1 (i32-vec-ref tc1 (fx+ n 1))))
-                                    (i32-vec-set (i32-vec-set tc1 c0 0) c1 0)))
-                                 (t (clear-tc-cnt tc1 n nt)))))
-                      (if (fx= best own)
-                        (sweep-unit-pruned ctx (fx+ u 1) sw max-sw moved cur-max labels tc2
-                          (i32-vec-set dirty u 2) (i32-vec-set ep u sw)
-                          (f64-vec-set (f64-vec-set vs (fx+ n u) (f64- beps maxs)) (fx+ base2 u) vo) ad)
-                        (let* ((dslot (fx+ base3 own)) (ep-slot (fx+ n own))
-                               (ndec (if (fx= (i32-vec-ref ep ep-slot) sw) (f64+ (f64-vec-ref vs dslot) du) du))
-                               (cm1 (if (f64> ndec cur-max) ndec cur-max))
-                               ((v1 !f64-vec) (f64-vec-set (f64-vec-set vs own out) dslot ndec))
-                               ((v2 !f64-vec) (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du)))
-                               ((d1 !i32-vec) (mark-dirty-i32 (i32-vec-set dirty u 1) adj lo hi)))
-                          (sweep-unit-pruned ctx (fx+ u 1) sw max-sw t cm1 (i32-vec-set labels u best) tc2 d1
-                            (i32-vec-set ep ep-slot sw) v2 ad)))))))))))))
+                (fast-vc-sweeps ctx (fx+ u 1) sw-rem mv labels vc1)
+                (let* ((sl (uctx-sl ctx))
+                       (own-cnt (if (fx= (len sl) 0) (fx- du other) (fx- (fx- du other) (i32-vec-ref sl u))))
+                       (out (fx- (i32-vec-ref vc1 own) du))
+                       (base (fx- (fx* tot own-cnt) (fx* du out)))
+                       ((vc2 !i32-vec) (choose-vc vc1 tot du base n nt own))
+                       (best (i32-vec-ref vc2 (fx+ m0 1))))
+                  (if (fx= best own)
+                    (fast-vc-sweeps ctx (fx+ u 1) sw-rem mv labels vc2)
+                    (let* ((vb (fx+ (i32-vec-ref vc2 best) du))
+                           ((vc3 !i32-vec) (i32-vec-set (i32-vec-set vc2 own out) best vb)))
+                      (fast-vc-sweeps ctx (fx+ u 1) sw-rem (fx+ mv 1) (i32-vec-set labels u best) vc3)))))))))))
 
-  ;; Entrypoint for adaptive two-phase exact unweighted Louvain sweeps (uses 0-BCE scan-unit-16k for 2048 <= n <= 16384!).
-  (def- sweep-unit ((off i32-vec) (adj i32-vec) (nd f64-vec) (total f64) (u i64) (n i64) (base2 i64)
-                    (sweeps i64) (_moved bool) (loop-free bool) (labels !i32-vec) (vs !f64-vec)) -> i32-vec
-    (let* ((ctx (make-unitctx off adj nd total (f64* 1e-15 total) (f64+ (f64* 1e-9 total) 1e-9) n base2 (fx+ base2 n) loop-free))
-           (pad16 (and loop-free (fx>= n 2048) (fx< n 16384))))
-      (if pad16
-        (let* (((lb16 !i32-vec) (ids (i32-vec-make 16384 0) 0 n))
-               (out16 (sweep-unit-fast ctx u 0 sweeps 0 lb16 (i32-vec-make 32770 0) vs)))
-          (slice-i32 (i32-vec-make n 0) out16 0 0 n))
-        (sweep-unit-fast ctx u 0 sweeps 0 labels (i32-vec-make (fx+ base2 2) 0) vs))))
+  ;; 8-param unweighted edge scan over split tc=[cnt(n)|touched|meta(2)] supporting any tot<=33M, deg, and self-loops (u>=0 skips v==u).
+  (def- scan-u-row ((tc !i32-vec) (adj i32-vec) (labels &i32-vec) (p i64) (end i64) (own i64) (u i64) (ntoc i64)) -> !i32-vec
+    (if (fx>= p end)
+      (let ((m0 (fx- (len tc) 2)))
+        (i32-vec-set (i32-vec-set tc m0 (fxand ntoc 67108863)) (fx+ m0 1) (fxshr ntoc 26)))
+      (let ((v (i32-vec-ref adj p)))
+        (if (fx= v u)
+          (scan-u-row tc adj labels (fx+ p 1) end own u ntoc)
+          (let ((c (i32-vec-ref labels v)))
+            (if (fx= c own)
+              (scan-u-row tc adj labels (fx+ p 1) end own u (fx+ ntoc 1))
+              (let ((prev (i32-vec-ref tc c)))
+                (if (fx= prev 0)
+                  (scan-u-row (i32-vec-set (i32-vec-set tc (fxshr ntoc 26) c) c 1)
+                    adj labels (fx+ p 1) end own u (fx+ ntoc 67108864))
+                  (scan-u-row (i32-vec-set tc c (fx+ prev 1)) adj labels (fx+ p 1) end own u ntoc)))))))))
+
+  ;; Branchless exact-integer candidate selection + count clear + drift margin over split tc/vol arrays (maxs >= 0).
+  (def- choose-u-gap ((tc !i32-vec) (vol &i32-vec) (tot i64) (du i64) (base i64) (best-s i64) (maxs i64)
+                      (j i64) (nt i64) (best i64)) -> !i32-vec
+    (if (fx>= j nt)
+      (let ((m0 (fx- (len tc) 2)))
+        (i32-vec-set (i32-vec-set tc m0 best) (fx+ m0 1) (shift-margin (fx- base maxs) du)))
+      (let* ((c (i32-vec-ref tc j)) (cnt (i32-vec-ref tc c))
+             ((tc1 !i32-vec) (i32-vec-set tc c 0))
+             (s (fx- (fx* tot cnt) (fx* du (i32-vec-ref vol c)))))
+        (choose-u-gap tc1 vol tot du base (if (fx> s best-s) s best-s) (if (fx> s maxs) s maxs)
+          (fx+ j 1) nt (if (fx> s best-s) c best)))))
+
+  ;; Unified exact-integer Louvain sweeps for non-packed unweighted roots (tot>=1M, deg>=2048, or self-loops).
+  ;; phase=0 runs dense sweep without pruning overhead; phase=1 uses exact safe[u] budget pruning with sound 2*du drift (no di array).
+  (def- sweep-u ((ctx UCtx) (u0 i64) (sw-rem i64) (mv i64) (phase i64) (drift i64)
+                 (labels !i32-vec) (vol !i32-vec) (tc !i32-vec) (safe !i32-vec)) -> i32-vec
+    (let* ((n (uctx-n ctx)) (u (if (fx= phase 0) u0 (next-active-safe safe u0 n drift))))
+      (if (fx>= u n)
+        (if (or (fx= mv 0) (fx<= sw-rem 1)) labels
+          (let ((ph1 (if (and (fx= phase 0) (or (fx<= n 256) (fx> n 8388606) (fx>= mv (fxshr n 1)))) 0 1)))
+            (sweep-u ctx 0 (fx- sw-rem 1) 0 ph1 (if (fx= ph1 0) 0 drift) labels vol tc
+              (if (and (fx= phase 0) (fx= ph1 1)) (i32-vec-make n -1) safe))))
+        (let* ((off (uctx-off ctx)) (adj (uctx-adj ctx)) (tot (uctx-tot ctx))
+               (lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))) (du (fx- hi lo)))
+          (if (fx= du 0)
+            (sweep-u ctx (fx+ u 1) sw-rem mv phase drift labels vol tc
+              (if (fx= phase 0) safe (i32-vec-set safe u 2147483647)))
+            (let* ((own (i32-vec-ref labels u))
+                   (m0 (fx- (len tc) 2))
+                   ((tc2 !i32-vec)
+                    (if (and (fx= phase 0) (fx= du 1))
+                      (let* ((v (i32-vec-ref adj lo))
+                             (c (if (fx= v u) own (i32-vec-ref labels v))))
+                        (i32-vec-set tc m0
+                          (if (and (not (fx= c own))
+                                   (fx> (fx+ tot (fx- (i32-vec-ref vol own) 1)) (i32-vec-ref vol c)))
+                            c own)))
+                      (let* (((tc1 !i32-vec) (scan-u-row tc adj labels lo hi own (if (fx= (len (uctx-sl ctx)) 0) -1 u) (fxshl n 26)))
+                             (own-cnt (i32-vec-ref tc1 m0)) (nt (i32-vec-ref tc1 (fx+ m0 1))))
+                        (if (and (fx= phase 0) (fx= nt n))
+                          (i32-vec-set tc1 m0 own)
+                          (let* ((out (fx- (i32-vec-ref vol own) du))
+                                 (base (fx- (fx* tot own-cnt) (fx* du out))))
+                            (if (fx= nt n)
+                              (i32-vec-set (i32-vec-set tc1 m0 own) (fx+ m0 1) (shift-margin base du))
+                              (choose-u-gap tc1 vol tot du base base 0 n nt own)))))))
+                   (best (i32-vec-ref tc2 m0)))
+              (if (fx= best own)
+                (let (((sf1 !i32-vec)
+                       (if (fx= phase 0) safe
+                         (let* ((mg (i32-vec-ref tc2 (fx+ m0 1)))
+                                (su (if (or (fx< mg 0) (fx>= drift 2000000000)) -1
+                                      (let ((x (fx+ drift mg))) (if (fx> x 2147483645) 2147483645 x)))))
+                           (i32-vec-set safe u su)))))
+                  (sweep-u ctx (fx+ u 1) sw-rem mv phase drift labels vol tc2 sf1))
+                (let* ((out (fx- (i32-vec-ref vol own) du))
+                       (vb (fx+ (i32-vec-ref vol best) du))
+                       ((v1 !i32-vec) (i32-vec-set (i32-vec-set vol own out) best vb))
+                       ((lb1 !i32-vec) (i32-vec-set labels u best))
+                       (dr1 (if (fx= phase 0) 0 (let ((x (fx+ drift (fxshl du 1)))) (if (fx> x 2147483646) 2147483646 x))))
+                       ((sf1 !i32-vec) (if (fx= phase 0) safe
+                                         (wake-neighbors-budget (i32-vec-set safe u -1) off adj lb1 lo hi
+                                           dr1 (fxor (fxshl own 24) best) tot))))
+                  (sweep-u ctx (fx+ u 1) sw-rem (fx+ mv 1) phase dr1 lb1 v1 tc2 sf1)))))))))
+
+  ;; Returns true iff all m explicit edge weights equal exact 1.0 (O(m) on all-1.0, O(1) early-exit on first non-1.0).
+  (def- all-ones? ((w f64-vec) (i i64) (m i64)) -> bool
+    (or (fx>= i m) (and (f64= (f64-vec-ref w i) 1.0) (all-ones? w (fx+ i 1) m))))
 
   ;; Pure read-only scan selecting the highest-gain touched community in lt[j..nt) (O(1) stack).
   (def- choose-w-best ((total f64) (du f64) (score f64) (lt &i32-vec) (vt &f64-vec)
@@ -1207,13 +1211,9 @@
     (if (fx>= i n) out (trim-i32 src (fx+ i 1) n (i32-vec-set out i (i32-vec-ref src i)))))
 
   ;; Visits nodes in ID order, reusing packed workspaces across sweeps.
-  (def- move-sweeps ((off i32-vec) (adj i32-vec) (w f64-vec) (nd f64-vec) (total f64) (n i64) (sweeps i64) (simple bool)) -> i32-vec
+  (def- move-sweeps ((off i32-vec) (adj i32-vec) (w f64-vec) (nd f64-vec) (total f64) (n i64) (sweeps i64)) -> i32-vec
     (cond
       ((fx<= n 1) (ids (i32-vec-make n 0) 0 n))
-      ((and (fx= (len w) 0) (fx>= n 3) (fx<= n 8388606))
-       (let (((ls !i32-vec) (ids (i32-vec-make n 0) 0 n))
-             ((vs !f64-vec) (copy-f64-prefix nd 0 n (f64-vec-make n 0.0))))
-         (sweep-unit off adj nd total 0 n (fxshl n 1) sweeps nil simple ls vs)))
       ((and (fx> (len w) 0) (fx<= n 16777216))
        (let (((lt !i32-vec) (ids (i32-vec-make (fx* 2 n) 0) 0 n))
              ((vt !f64-vec) (copy-f64-prefix nd 0 n (f64-vec-make (fx* 2 n) 0.0))))
@@ -1240,46 +1240,14 @@
   ;; Packs read-only quotient aggregation state so inner agg rows drop 6 unused TLS-spilled parameters.
   (struct AggCtx (goff i32-vec) (gadj i32-vec) (gw f64-vec) (labels i32-vec) (heads i32-vec) (next i32-vec) (k i64))
 
-  ;; Fused self-tail-recursive unweighted quotient aggregation over communities, members, and arcs (O(1) stack).
-  (def- aggregate-unit ((ctx AggCtx) (gadj i32-vec) (labels i32-vec) (c i64) (u i64) (p i64) (end i64)
-                        (q i64) (start i64) (off !i32-vec) (a !i32-vec) (w !f64-vec) (idx !i32-vec))
-    -> (values i32-vec i32-vec f64-vec i64)
-    (cond
-      ((fx< p end)
-       (let* ((j (i32-vec-ref labels (i32-vec-ref gadj p))) (i (i32-vec-ref idx j)))
-         (if (fx>= i start)
-           (aggregate-unit ctx gadj labels c u (fx+ p 1) end q start off a
-             (f64-vec-set w i (f64+ (f64-vec-ref w i) 1.0)) idx)
-           (aggregate-unit ctx gadj labels c u (fx+ p 1) end (fx+ q 1) start off
-             (i32-vec-set a q j) (f64-vec-set w q 1.0) (i32-vec-set idx j q)))))
-      ((fx>= u 0)
-       (let ((nu (i32-vec-ref (aggctx-next ctx) u)))
-         (if (fx< nu 0)
-           (let ((c1 (fx+ c 1)))
-             (if (fx>= c1 (aggctx-k ctx))
-               (values (i32-vec-set off c1 q) a w q)
-               (let* ((u0 (i32-vec-ref (aggctx-heads ctx) c1)) (goff (aggctx-goff ctx))
-                      (lo (if (fx< u0 0) 0 (i32-vec-ref goff u0)))
-                      (hi (if (fx< u0 0) 0 (i32-vec-ref goff (fx+ u0 1)))))
-                 (aggregate-unit ctx gadj labels c1 u0 lo hi q q (i32-vec-set off c1 q) a w idx))))
-           (let ((goff (aggctx-goff ctx)))
-             (aggregate-unit ctx gadj labels c nu (i32-vec-ref goff nu) (i32-vec-ref goff (fx+ nu 1))
-               q start off a w idx)))))
-      (t (let ((c1 (fx+ c 1)))
-           (if (fx>= c1 (aggctx-k ctx))
-             (values (i32-vec-set off (aggctx-k ctx) q) a w q)
-             (let* ((u0 (i32-vec-ref (aggctx-heads ctx) c1)) (goff (aggctx-goff ctx))
-                    (lo (if (fx< u0 0) 0 (i32-vec-ref goff u0)))
-                    (hi (if (fx< u0 0) 0 (i32-vec-ref goff (fx+ u0 1)))))
-               (aggregate-unit ctx gadj labels c1 u0 lo hi q q (if (fx>= c 0) (i32-vec-set off c1 q) off) a w idx)))))))
-
-  ;; Fused self-tail-recursive weighted quotient aggregation over communities, members, and arcs (O(1) stack).
+  ;; Fused self-tail-recursive quotient aggregation over communities, members, and arcs (O(1) stack).
   (def- aggregate-w ((ctx AggCtx) (gadj i32-vec) (gw f64-vec) (labels i32-vec) (c i64) (u i64) (p i64) (end i64)
                      (q i64) (start i64) (off !i32-vec) (a !i32-vec) (w !f64-vec) (idx !i32-vec))
     -> (values i32-vec i32-vec f64-vec i64)
     (cond
       ((fx< p end)
-       (let* ((j (i32-vec-ref labels (i32-vec-ref gadj p))) (i (i32-vec-ref idx j)) (x (f64-vec-ref gw p)))
+       (let* ((j (i32-vec-ref labels (i32-vec-ref gadj p))) (i (i32-vec-ref idx j))
+              (x (if (fx= (len gw) 0) 1.0 (f64-vec-ref gw p))))
          (if (fx>= i start)
            (aggregate-w ctx gadj gw labels c u (fx+ p 1) end q start off a
              (f64-vec-set w i (f64+ (f64-vec-ref w i) x)) idx)
@@ -1309,10 +1277,7 @@
   ;; Aggregates parallel community arcs using the output index as a per-row stamp.
   (def- aggregate ((ctx AggCtx) (off !i32-vec) (a !i32-vec) (w !f64-vec) (idx !i32-vec))
     -> (values i32-vec i32-vec f64-vec i64)
-    (let ((gw (aggctx-gw ctx)))
-      (if (fx= (len gw) 0)
-        (aggregate-unit ctx (aggctx-gadj ctx) (aggctx-labels ctx) -1 -1 0 0 0 0 off a w idx)
-        (aggregate-w ctx (aggctx-gadj ctx) gw (aggctx-labels ctx) -1 -1 0 0 0 0 off a w idx))))
+    (aggregate-w ctx (aggctx-gadj ctx) (aggctx-gw ctx) (aggctx-labels ctx) -1 -1 0 0 0 0 off a w idx))
 
   ;; Trims the quotient to its aggregated arc count.
   (def- trim-arcs ((a i32-vec) (w f64-vec) (u i64) (n i64) (aa !i32-vec) (ww !f64-vec)) -> (values i32-vec f64-vec)
@@ -1408,70 +1373,158 @@
   (def- clear-tmp ((touched &i32-vec) (tmp !f64-vec) (j i64) (nt i64)) -> !f64-vec
     (if (fx>= j nt) tmp (clear-tmp touched (f64-vec-set tmp (i32-vec-ref touched j) 0.0) (fx+ j 1) nt)))
 
-  ;; Unpacked Louvain sweep using four n-lane workspaces so graphs with n > 16,777,216 never exceed the 33,554,432 vector cap.
+  ;; Unpacked weighted Louvain sweep using four n-lane workspaces so weighted graphs with n > 16,777,216 never exceed 33.5M.
   (def- sweep-split ((own-w f64) (ctx LouvCtx) (u i64) (p i64) (end i64) (sweeps i64) (moved bool)
                      (own i64) (nt i64) (labels !i32-vec) (touched !i32-vec)
                      (vol !f64-vec) (tmp !f64-vec)) -> i32-vec
     (cond
       ((fx< p end)
        (let ((v (i32-vec-ref (louvctx-adj ctx) p)) (w (louvctx-w ctx)))
-         (if (fx= v u) (sweep-split own-w ctx u (fx+ p 1) end sweeps moved own nt labels touched vol tmp)
-           (let ((c (i32-vec-ref labels v)) (x (if (fx= (len w) 0) 1.0 (f64-vec-ref w p))))
+         (if (fx= v u)
+           (sweep-split own-w ctx u (fx+ p 1) end sweeps moved own nt labels touched vol tmp)
+           (let ((c (i32-vec-ref labels v)) (x (f64-vec-ref w p)))
              (if (fx= c own)
                (sweep-split (f64+ own-w x) ctx u (fx+ p 1) end sweeps moved own nt labels touched vol tmp)
-               (let ((prev (f64-vec-ref tmp c)))
-                 (if (f64= prev 0.0)
-                   (sweep-split own-w ctx u (fx+ p 1) end sweeps moved own (fx+ nt 1) labels
-                     (i32-vec-set touched nt c) vol (f64-vec-set tmp c x))
-                   (sweep-split own-w ctx u (fx+ p 1) end sweeps moved own nt labels touched vol
-                     (f64-vec-set tmp c (f64+ prev x))))))))))
+               (let* ((prev (f64-vec-ref tmp c)) (is0 (f64= prev 0.0)))
+                 (sweep-split own-w ctx u (fx+ p 1) end sweeps moved own (if is0 (fx+ nt 1) nt) labels
+                   (if is0 (i32-vec-set touched nt c) touched) vol (f64-vec-set tmp c (if is0 x (f64+ prev x))))))))))
       ((fx> nt 0)
        (let* ((total (louvctx-total ctx)) (du (f64-vec-ref (louvctx-d ctx) u))
               (out (f64- (f64-vec-ref vol own) du))
               (base (f64- (f64/ own-w total) (f64* du out)))
               (best (choose-split-best total du base touched vol tmp 0 nt own))
-              ((tmp1 !f64-vec) (clear-tmp touched tmp 0 nt)))
-         (if (fx= best own)
-           (sweep-split 0.0 ctx u end end sweeps moved own 0 labels touched vol tmp1)
-           (let (((v1 !f64-vec) (f64-vec-set vol own out)))
-             (sweep-split 0.0 ctx u end end sweeps t own 0 (i32-vec-set labels u best) touched
-               (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du)) tmp1)))))
+              ((tmp1 !f64-vec) (clear-tmp touched tmp 0 nt))
+              (chg (not (fx= best own))))
+         (sweep-split 0.0 ctx u end end sweeps (if chg t moved) own 0
+           (if chg (i32-vec-set labels u best) labels) touched
+           (if chg (let (((v1 !f64-vec) (f64-vec-set vol own out)))
+                     (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du)))
+             vol)
+           tmp1)))
       (t (let ((u1 (fx+ u 1)) (n (louvctx-n ctx)))
-           (if (fx>= u1 n)
-             (if (and moved (fx> sweeps 1))
-               (sweep-split 0.0 ctx -1 0 0 (fx- sweeps 1) nil 0 0 labels touched vol tmp)
-               labels)
-             (let* ((off (louvctx-off ctx)) (lo (i32-vec-ref off u1)) (hi (i32-vec-ref off (fx+ u1 1))))
-               (sweep-split 0.0 ctx u1 lo hi sweeps moved (i32-vec-ref labels u1) 0 labels touched vol tmp)))))))
+           (if (and (fx>= u1 n) (not (and moved (fx> sweeps 1))))
+             labels
+             (let* ((rst (fx>= u1 n)) (nu (if rst 0 u1))
+                    (off (louvctx-off ctx)) (lo (i32-vec-ref off nu)) (hi (i32-vec-ref off (fx+ nu 1))))
+               (sweep-split 0.0 ctx nu lo hi (if rst (fx- sweeps 1) sweeps) (if rst nil moved)
+                 (i32-vec-ref labels nu) 0 labels touched vol tmp)))))))
 
-  ;; Sums squared normalized strengths (d[u]/total)^2 directly for singleton initial partitions on loop-free graphs.
-  (def- sum-sq-norm ((d f64-vec) (i i64) (n i64) (total f64) (acc f64)) -> f64
+  ;; 8-GP-param exact-integer candidate scan in touched[j..nt) (jn = (nt<<26)|j; O(1) stack).
+  (def- choose-u-split ((tot i64) (du i64) (best-s i64) (touched &i32-vec) (vol &i32-vec) (cnt &i32-vec)
+                        (jn i64) (best i64)) -> i64
+    (let ((j (fxand jn 67108863)) (nt (fxshr jn 26)))
+      (if (fx>= j nt) best
+        (let* ((c (i32-vec-ref touched j))
+               (s (fx- (fx* tot (i32-vec-ref cnt c)) (fx* du (i32-vec-ref vol c))))
+               (imp (fx> s best-s)))
+          (choose-u-split tot du (if imp s best-s) touched vol cnt (fx+ jn 1) (if imp c best))))))
+
+  ;; Zeroes touched integer accumulator slots cnt[touched[j]] for j in [j..nt) in place.
+  (def- clear-u-cnt ((touched &i32-vec) (cnt !i32-vec) (j i64) (nt i64)) -> !i32-vec
+    (if (fx>= j nt) cnt (clear-u-cnt touched (i32-vec-set cnt (i32-vec-ref touched j) 0) (fx+ j 1) nt)))
+
+  ;; 9-param exact-integer split-workspace Louvain sweeps for unit roots with n + min(md, n) + 4 > 33,554,432 (O(1) stack).
+  ;; Packs usm=(sweeps<<27)|(moved<<26)|u, pe=(p<<26)|end, on=(own<<26)|own-cnt; collapsed calls keep A64 footprint minimal.
+  (def- sweep-u-split ((ctx UCtx) (usm i64) (pe i64) (on i64) (nt i64)
+                       (labels !i32-vec) (touched !i32-vec) (vol !i32-vec) (cnt !i32-vec)) -> i32-vec
+    (let ((p (fxshr pe 26)) (end (fxand pe 67108863)) (u (fxand usm 67108863)))
+      (cond
+        ((fx< p end)
+         (let ((v (i32-vec-ref (uctx-adj ctx) p)) (pe1 (fx+ pe 67108864)))
+           (if (fx= v u)
+             (sweep-u-split ctx usm pe1 on nt labels touched vol cnt)
+             (let ((c (i32-vec-ref labels v)))
+               (if (fx= c (fxshr on 26))
+                 (sweep-u-split ctx usm pe1 (fx+ on 1) nt labels touched vol cnt)
+                 (let ((prev (i32-vec-ref cnt c)))
+                   (sweep-u-split ctx usm pe1 on (if (fx= prev 0) (fx+ nt 1) nt) labels
+                     (if (fx= prev 0) (i32-vec-set touched nt c) touched) vol (i32-vec-set cnt c (fx+ prev 1)))))))))
+        ((fx> nt 0)
+         (let* ((off (uctx-off ctx)) (du (fx- (i32-vec-ref off (fx+ u 1)) (i32-vec-ref off u)))
+                (own (fxshr on 26)) (own-cnt (fxand on 67108863))
+                (tot (uctx-tot ctx)) (out (fx- (i32-vec-ref vol own) du))
+                (base (fx- (fx* tot own-cnt) (fx* du out)))
+                (best (choose-u-split tot du base touched vol cnt (fxshl nt 26) own))
+                ((cnt1 !i32-vec) (clear-u-cnt touched cnt 0 nt))
+                (chg (not (fx= best own))))
+           (sweep-u-split ctx (if chg (fxor usm 67108864) usm) pe 0 0
+             (if chg (i32-vec-set labels u best) labels) touched
+             (if chg (let (((v1 !i32-vec) (i32-vec-set vol own out)))
+                       (i32-vec-set v1 best (fx+ (i32-vec-ref v1 best) du)))
+               vol)
+             cnt1)))
+        (t
+         (let* ((u1 (fx+ u 1)) (n (uctx-n ctx)) (done (fx>= u1 n))
+                (sw (fxshr usm 27)) (mv (fxand (fxshr usm 26) 1)))
+           (if (and done (not (and (fx= mv 1) (fx> sw 1))))
+             labels
+             (let* ((off (uctx-off ctx)) (nu (if done 0 u1))
+                    (lo (i32-vec-ref off nu)) (hi (i32-vec-ref off (fx+ nu 1)))
+                    (usm1 (if done (fxshl (fx- sw 1) 27) (fx+ usm 1))))
+               (sweep-u-split ctx usm1 (fxor (fxshl lo 26) hi)
+                 (if (fx= lo hi) 0 (fxshl (i32-vec-ref labels nu) 26)) 0 labels touched vol cnt))))))))
+
+  ;; Sums squared normalized strengths (deg[u]/total)^2 directly from unweighted CSR offsets without allocating rd.
+  (def- sum-sq-norm-unit ((off i32-vec) (i i64) (n i64) (lo i64) (total f64) (acc f64)) -> f64
     (if (fx>= i n) acc
-      (let ((x (f64/ (f64-vec-ref d i) total))) (sum-sq-norm d (fx+ i 1) n total (f64+ acc (f64* x x))))))
+      (let* ((hi (i32-vec-ref off (fx+ i 1))) (x (f64/ (f64 (fx- hi lo)) total)))
+        (sum-sq-norm-unit off (fx+ i 1) n hi total (f64+ acc (f64* x x))))))
 
   ;; Certifies a partition using root strengths and an exact-integer internal-arc count from either root or unweighted quotient.
   (def- certified-root-fast ((root AnalyticsGraph) (rd f64-vec) (rtot f64) (g AnalyticsGraph)
                              (a i32-vec) (all i32-vec) (k i64)) -> (r/Result Community str)
-    (let ((rn (len all)))
+    (let ((rn (len all)) (rw (graph-weights root)))
       (cond ((fx= 0 (len (graph-neighbors root))) (r/Ok (make-community all k 0.0)))
-            ((and (not (eq g root)) (fx= (len (graph-weights root)) 0))
-             ;; Unweighted quotient weights are exact integers <= m < 2^53: bit-identical internal sum in O(|E_q|)!
-             (let* ((vol (volumes rd all 0 rn rtot (f64-vec-make rn 0.0)))
-                    (internal (internal-arcs (graph-offsets g) (graph-neighbors g) (graph-weights g) a (len a))))
-               (r/Ok (make-community all k (f64- (f64/ internal rtot) (squares vol 0 rn 0.0))))))
+            ((fx= (len rw) 0)
+             (let* ((roff (graph-offsets root))
+                    (vol (volumes-unit roff all 0 rn 0 rtot (f64-vec-make k 0.0)))
+                    (internal (if (eq g root)
+                                (internal-unit roff (graph-neighbors root) all 0 rn 0 0)
+                                (internal-arcs (graph-offsets g) (graph-neighbors g) (graph-weights g) a (len a)))))
+               (r/Ok (make-community all k (f64- (f64/ internal rtot) (squares vol 0 k 0.0))))))
             (t (certified-root root rd rtot all k)))))
+
+  ;; Runs local move sweeps for one Louvain level, dispatching exact integer packed-vc or split-i32 solvers on unit roots.
+  (def- level-moves ((root AnalyticsGraph) (rd f64-vec) (rtot f64) (g AnalyticsGraph) (off i32-vec) (adj i32-vec)
+                     (w f64-vec) (n i64) (sweeps i64) (sl i32-vec)) -> i32-vec
+    (let ((tot (len adj))
+          (unit (or (fx= (len w) 0) (and (eq g root) (all-ones? w 0 (len w))))))
+      (cond
+        ((fx<= n 1) (ids (i32-vec-make n 0) 0 n))
+        ((and unit (eq g root))
+         (let* ((md (max-deg-off off 0 n 0 0))
+                (tcap (if (fx< md n) md n))
+                (ctx (make-uctx off adj n tot sl)))
+           (cond
+             ((and (not (fx= (len sl) 1)) (fx<= n 1047550) (fx< tot 1048576) (fx< md 2048))
+              (if (and (fx>= n 2048) (fx<= n 16384)
+                       (<= 49154 (graphanalyticslimits-max-cells (graph-limits root))))
+                (let ((out16 (fast-vc-sweeps ctx 0 sweeps 0 (ids (i32-vec-make 16384 0) 0 n)
+                               (init-vc-deg (i32-vec-make 32770 0) off 0 n 0))))
+                  (if (fx= n 16384) out16 (slice-i32 (i32-vec-make n 0) out16 0 0 n)))
+                (fast-vc-sweeps ctx 0 sweeps 0 (ids (i32-vec-make n 0) 0 n)
+                  (init-vc-deg (i32-vec-make (fx+ (fx+ n tcap) 4) 0) off 0 n 0))))
+             ((fx<= (fx+ (fx+ n tcap) 4) 33554432)
+              (sweep-u ctx 0 sweeps 0 0 0
+                (ids (i32-vec-make n 0) 0 n) (init-vc-deg (i32-vec-make n 0) off 0 n 0)
+                (i32-vec-make (fx+ (fx+ n tcap) 4) 0) (i32-vec-make 0 -1)))
+             (t (let ((hi0 (i32-vec-ref off 1)))
+                  (sweep-u-split ctx (fxshl sweeps 27) hi0 0 0
+                    (ids (i32-vec-make n 0) 0 n) (i32-vec-make tcap 0)
+                    (init-vc-deg (i32-vec-make n 0) off 0 n 0) (i32-vec-make n 0)))))))
+        (t (let* ((d (if (and (eq g root) (fx> (len rd) 0)) rd (strengths-of g)))
+                  (total (if (eq g root) rtot (sum-strengths d 0 n 0.0)))
+                  (nd (seed-vol d 0 n total (f64-vec-make n 0.0))))
+             (move-sweeps off adj w nd total n sweeps))))))
 
   ;; Alternates local moves and contraction, accepting levels against the original graph's score.
   (def- levels ((root AnalyticsGraph) (rd f64-vec) (rtot f64) (g AnalyticsGraph) (prev Community)
-                (remaining i64) (sweeps i64) (refine bool) (loop-free bool))
+                (remaining i64) (sweeps i64) (refine bool) (sl i32-vec))
     -> (r/Result Community str)
     (if (or (fx= remaining 0) (fx= 0 (len (graph-neighbors g)))) (r/Ok prev)
       (let* ((off (graph-offsets g)) (adj (graph-neighbors g)) (w (graph-weights g))
              (n (fx- (len off) 1))
-             (d (if (eq g root) rd (strengths-of g)))
-             (total (if (eq g root) rtot (sum-strengths d 0 n 0.0)))
-             (nd (seed-vol d 0 n total (f64-vec-make n 0.0)))
-             (labels (move-sweeps off adj w nd total n sweeps (and loop-free (eq g root)))))
+             (labels (level-moves root rd rtot g off adj w n sweeps sl)))
         (bind ((a i32-vec) (k i64))
           (if refine (connect off adj labels n)
             (compact labels 0 n 0 (i32-vec-make n 0) (i32-vec-make n -1)))
@@ -1480,22 +1533,22 @@
             ;; internal-arc count from its diagonal self-loops (eliminates redundant 320k-arc internal-unit pass!).
             (if (and (eq g root) (fx= (len w) 0) (fx> k 1) (fx< k n) (fx> remaining 1))
               (let* ((q (quotient g a k)) (rn (len all))
-                     (vol (volumes rd all 0 rn rtot (f64-vec-make rn 0.0)))
+                     (vol (volumes-unit off all 0 rn 0 rtot (f64-vec-make k 0.0)))
                      (qoff (graph-offsets q))
                      (internal (quotient-diag-sum qoff (graph-neighbors q) (graph-weights q) 0 k 0 (i32-vec-ref qoff 1) 0.0))
-                     (cur (make-community all k (f64- (f64/ internal rtot) (squares vol 0 rn 0.0)))))
+                     (cur (make-community all k (f64- (f64/ internal rtot) (squares vol 0 k 0.0)))))
                 (if (f64< (community-modularity cur) (community-modularity prev))
                   (r/Ok prev)
-                  (levels root rd rtot q cur (fx- remaining 1) sweeps refine nil)))
+                  (levels root rd rtot q cur (fx- remaining 1) sweeps refine (i32-vec-make 0 0))))
               (match (certified-root-fast root rd rtot g a all k)
                 ((r/Err e) (r/Err e))
                 ((r/Ok cur)
                  (cond ((f64< (community-modularity cur) (community-modularity prev)) (r/Ok prev))
                        ((or (fx>= k n) (fx<= k 1) (fx= remaining 1)) (r/Ok cur))
-                       (t (levels root rd rtot (quotient g a k) cur (fx- remaining 1) sweeps refine nil)))))))))))
+                       (t (levels root rd rtot (quotient g a k) cur (fx- remaining 1) sweeps refine (i32-vec-make 0 0))))))))))))
 
-  ;; Validates raw input for Louvain while returning the zero-cost loop-free certificate on undirected unweighted CSR.
-  (def- (validate-louvain a) ((raw a)) -> (r/Result (pair AnalyticsGraph bool) str)
+  ;; Validates raw input for Louvain while returning per-vertex self-loop counts and total loops in one pass (tot-sl = -1 on weighted).
+  (def- (validate-louvain a) ((raw a)) -> (r/Result (pair AnalyticsGraph (pair i32-vec i64)) str)
     (if (not (graph-shape? raw))
       (r/Err "graph: malformed CSR shape or limits")
       (let* (((g AnalyticsGraph) (narrow raw))
@@ -1513,28 +1566,38 @@
                      (or (fx= (len w) 0) (fx= (len w) m)) (fx= (len mates) (if both m 0))
                      (fx= (i32-vec-ref off 0) 0) (offsets-ok? off n m 1 0)))
            (r/Err "graph: malformed CSR"))
-          ((fx= m 0) (r/Ok (cons g t)))
+          ((fx= m 0) (r/Ok (cons g (cons (i32-vec-make 0 0) 0))))
           ((and both (fx= (len w) 0))
-           (let ((st (arcs-undir-unit-check off a mates 0 0 0)))
-             (if (fx> st 0) (r/Ok (cons g (fx= st 1))) (r/Err "graph: malformed CSR"))))
-          (t (if (arcs-ok? off a w mates n both) (r/Ok (cons g nil)) (r/Err "graph: malformed CSR")))))))
+           (bind ((sl i32-vec) (tsl i64)) (arcs-undir-unit-sl off a mates 0 0 0 (i32-vec-make 0 0))
+             (if (fx>= tsl 0) (r/Ok (cons g (cons sl tsl))) (r/Err "graph: malformed CSR"))))
+          (t
+           (let ((ok (cond
+                       (both (arcs-undir-w-ok? off a w mates n 0 0 (i32-vec-ref off 1) 0))
+                       ((fx= (len w) 0) (arcs-dir-unit-ok? a n 0 m))
+                       (t (arcs-dir-w-ok? a w n 0 m)))))
+             (if ok
+               (r/Ok (cons g (cons (i32-vec-make 1 0) -1)))
+               (r/Err "graph: malformed CSR"))))))))
 
   ;; Runs bounded deterministic Louvain and returns the independently certified partition.
   (def (graph-louvain a) ((raw a) (max-levels int) (max-sweeps int) (refine bool)) -> (r/Result Community str)
     (match (validate-louvain raw)
       ((r/Err e) (r/Err e))
-      ((r/Ok pr) (louvain-checked (car pr) (cdr pr) max-levels max-sweeps refine))))
+      ((r/Ok pr) (louvain-checked (car pr) (car (cdr pr)) (cdr (cdr pr)) max-levels max-sweeps refine))))
 
   ;; Runs on the validated packed representation without checking it again.
-  (def- louvain-checked ((g AnalyticsGraph) (loop-free bool) (max-levels int) (max-sweeps int) (refine bool)) -> (r/Result Community str)
+  (def- louvain-checked ((g AnalyticsGraph) (sl i32-vec) (tot-sl i64)
+                         (max-levels int) (max-sweeps int) (refine bool)) -> (r/Result Community str)
     (let ((nl (if (fixnump max-levels) max-levels 0)) (ns (if (fixnump max-sweeps) max-sweeps 0)))
       (if (not (and (graph-undirected? g) (fx>= nl 1) (fx<= nl 64) (fx>= ns 1) (fx<= ns 1024)))
         (r/Err "graph: Louvain requires an undirected graph and bounded positive iteration counts")
-        (let* ((n (fx- (len (graph-offsets g)) 1)) (labels (ids (i32-vec-make n 0) 0 n))
-               (rd (strengths-of g)) (rtot (sum-strengths rd 0 n 0.0)))
-          (if loop-free
-            (let ((q0 (if (fx= 0 (len (graph-neighbors g))) 0.0 (f64- 0.0 (sum-sq-norm rd 0 n rtot 0.0)))))
-              (levels g rd rtot g (make-community labels n q0) nl ns refine t))
-            (match (certified-root g rd rtot labels n)
-              ((r/Err e) (r/Err e))
-              ((r/Ok initial) (levels g rd rtot g initial nl ns refine nil)))))))))
+        (let* ((off (graph-offsets g)) (n (fx- (len off) 1)) (m (len (graph-neighbors g)))
+               (labels (ids (i32-vec-make n 0) 0 n)) (unit (fx= (len (graph-weights g)) 0)))
+          (if unit
+            (let* ((rtot (f64 m))
+                   (q0 (if (fx= m 0) 0.0 (f64- (f64/ (f64 tot-sl) rtot) (sum-sq-norm-unit off 0 n 0 rtot 0.0)))))
+              (levels g (f64-vec-make 0 0.0) rtot g (make-community labels n q0) nl ns refine sl))
+            (let* ((rd (strengths-of g)) (rtot (sum-strengths rd 0 n 0.0)))
+              (match (certified-root g rd rtot labels n)
+                ((r/Err e) (r/Err e))
+                ((r/Ok initial) (levels g rd rtot g initial nl ns refine sl))))))))))

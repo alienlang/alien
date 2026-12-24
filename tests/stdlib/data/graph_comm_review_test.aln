@@ -289,10 +289,348 @@
          (check (reject (c/graph-betweenness gr-ov nil 1)) "sigma >= 1e300 rejected")
          (check (reject (c/graph-betweenness gr-inf nil 1)) "sigma = +Inf rejected"))))
 
+;; Deterministic LCG for pure regression graph construction.
+(def- rev-rng ((s i64)) -> i64 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+;; Builds an unweighted multi-edge block graph with isolated vertices (u=0,1) and degree-1 leaves (u=2,3).
+(def- fill-sbm-mixed ((i i64) (m i64) (n i64) (blk i64) (s i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= i m)
+    (values u v)
+    (let* ((s1 (rev-rng s)) (s2 (rev-rng s1)) (s3 (rev-rng s2))
+           (base 4) (span (fx- n base))
+           (x (fx+ base (fxmod (fxshr s1 8) span)))
+           (b0 (fx+ base (fx* (fx/ (fx- x base) blk) blk)))
+           (y0 (if (fx< (fxmod (fxshr s3 16) 100) 88)
+                 (fx+ b0 (fxmod (fxshr s2 8) blk))
+                 (fx+ base (fxmod (fxshr s2 8) span))))
+           (y (if (fx= y0 x) (fx+ base (fxmod (fx+ (fx- x base) 1) span)) y0)))
+      (fill-sbm-mixed (fx+ i 1) m n blk s3 (i32-vec-set u i x) (i32-vec-set v i y)))))
+
+;; Builds a star graph of n vertices centered at vertex 0.
+(def- fill-rev-star ((i i64) (n i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= i (fx- n 1)) (values u v)
+    (fill-rev-star (fx+ i 1) n (i32-vec-set u i 0) (i32-vec-set v i (fx+ i 1)))))
+
+;; Builds 2048-vertex disjoint 4-cliques linked by ring bridges (exercises 16k scan-vc-16k, orient-16k, peel-16k).
+(def- fill-ring-cliques ((b i64) (nb i64) (k i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= b nb) (values u v)
+    (let* ((x (fxshl b 2)) (x1 (fx+ x 1)) (x2 (fx+ x 2)) (x3 (fx+ x 3))
+           (nx (fxshl (fxmod (fx+ b 1) nb) 2))
+           ((u1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set u k x)
+                                                                                            (fx+ k 1) x) (fx+ k 2) x)
+                                                                  (fx+ k 3) x1) (fx+ k 4) x1) (fx+ k 5) x2) (fx+ k 6) x3))
+           ((v1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v k x1)
+                                                                                            (fx+ k 1) x2) (fx+ k 2) x3)
+                                                                  (fx+ k 3) x2) (fx+ k 4) x3) (fx+ k 5) x3) (fx+ k 6) nx)))
+      (fill-ring-cliques (fx+ b 1) nb (fx+ k 7) u1 v1))))
+
+;; Builds a 2*d-regular circulant graph on n vertices (exercises exact-tie Louvain candidates across all sweeps).
+(def- fill-rev-circ ((i i64) (n i64) (d i64) (step i64) (k i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (cond ((fx> step d) (values u v))
+        ((fx>= i n) (fill-rev-circ 0 n d (fx+ step 1) k u v))
+        (t (fill-rev-circ (fx+ i 1) n d step (fx+ k 1) (i32-vec-set u k i) (i32-vec-set v k (fxmod (fx+ i step) n))))))
+
+;; Checks exact elementwise equality of two i32-vecs.
+(def- eq-i32v ((a i32-vec) (b i32-vec) (i i64)) -> bool
+  (cond ((not (fx= (len a) (len b))) nil)
+        ((fx>= i (len a)) t)
+        ((not (fx= (i32-vec-ref a i) (i32-vec-ref b i))) nil)
+        (t (eq-i32v a b (fx+ i 1)))))
+
+;; Builds 4 disjoint K_4 cliques at 260..275 plus bridge vertex 276 touching one vertex of each (4-way exact tie in pruned choose-vc-gap).
+(def- fill-tie-bridge ((b i64) (k i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= b 4) (values u v)
+    (let* ((x (fx+ 260 (fxshl b 2))) (x1 (fx+ x 1)) (x2 (fx+ x 2)) (x3 (fx+ x 3))
+           ((u1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set u k x)
+                                                                                            (fx+ k 1) x) (fx+ k 2) x)
+                                                                  (fx+ k 3) x1) (fx+ k 4) x1) (fx+ k 5) x2) (fx+ k 6) 276))
+           ((v1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v k x1)
+                                                                                            (fx+ k 1) x2) (fx+ k 2) x3)
+                                                                  (fx+ k 3) x2) (fx+ k 4) x3) (fx+ k 5) x3) (fx+ k 6) x)))
+      (fill-tie-bridge (fx+ b 1) (fx+ k 7) u1 v1))))
+
+;; Generates deterministic m edges on vertices 0..na-1 (inside an n=260 graph) to stress multi-sweep pruned drift/budget paths.
+(def- fill-prune-seed ((i i64) (m i64) (na i64) (s i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= i m) (values u v)
+    (let* ((s1 (rev-rng s)) (a (fxmod (fxshr s1 8) na))
+           (s2 (rev-rng s1)) (b0 (fxmod (fxshr s2 8) na))
+           (b (if (fx= a b0) (fxmod (fx+ b0 1) na) b0)))
+      (fill-prune-seed (fx+ i 1) m na s2 (i32-vec-set u i a) (i32-vec-set v i b)))))
+
+;; Checks one deterministic pruned-Louvain seed at level 0 (unweighted vs scale-invariant w=2.0 independent sweep-w oracle).
+(def- check-prune-seed ((seed i64) (lim g/GraphAnalyticsLimits)) -> bool
+  (let* ((s0 (fxand (fx* seed 2654435761) 4294967295))
+         (na (fx+ 24 (fxmod seed 40)))
+         (m (fx+ (fxshl na 1) (fxmod seed (fx+ (fx* na 3) 1)))))
+    (bind ((u i32-vec) (v i32-vec)) (fill-prune-seed 0 m na s0 (i32-vec-make m 0) (i32-vec-make m 0))
+      (let* ((gu (ok (g/graph-build 260 u v (f64-vec-make 0 0.0) t lim)))
+             (gw (ok (g/graph-build 260 u v (f64-vec-make m 2.0) t lim)))
+             (lu (ok (g/graph-louvain gu 1 100 nil)))
+             (lw (ok (g/graph-louvain gw 1 100 nil))))
+        (and (check (eq-i32v (g/community-labels lu) (g/community-labels lw) 0) "pruned drift/budget seed labels parity")
+             (check (f64= (g/community-modularity lu) (g/community-modularity lw)) "pruned drift/budget seed Q parity"))))))
+
+;; Checks deterministic sweep-u phase=1 budget pruning (md==2048 via disjoint (260,261)x2048 hub forces sweep-u on n=262).
+(def- check-sweep-u-prune-seed ((seed i64) (lim g/GraphAnalyticsLimits)) -> bool
+  (let* ((s0 (fxand (fx* seed 2654435761) 4294967295))
+         (na (fx+ 80 (fxmod seed 160)))
+         (me (fx+ (fx* na 4) (fxmod seed (fx* na 4))))
+         (m (fx+ me 2048)))
+    (bind ((u i32-vec) (v i32-vec)) (fill-prune-seed 0 me na s0 (i32-vec-make m 260) (i32-vec-make m 261))
+      (let* ((gu (ok (g/graph-build 262 u v (f64-vec-make 0 0.0) t lim)))
+             (gw (ok (g/graph-build 262 u v (f64-vec-make m 2.0) t lim)))
+             (lu (ok (g/graph-louvain gu 1 100 nil)))
+             (lw (ok (g/graph-louvain gw 1 100 nil))))
+        (and (check (eq-i32v (g/community-labels lu) (g/community-labels lw) 0) "sweep-u phase=1 labels parity")
+             (check (f64= (g/community-modularity lu) (g/community-modularity lw)) "sweep-u phase=1 Q parity"))))))
+
+;; Copies src[i..n) into dst[i..n) in place.
+(def- fill-copy-prefix ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
+  (if (fx>= i n) dst (fill-copy-prefix src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+
+;; Hashes an i32-vec with FNV-1a 32-bit for compact regression parity checks.
+(def- fnv-i32v ((a i32-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (fnv-i32v a (fx+ i 1) n (fxand (fx* (fxxor h (i32-vec-ref a i)) 16777619) 4294967295))))
+
+;; Verifies 20k d=7 circulant with 0->1 replaced by self-loop 0->0 matches exact hash and modularity bits.
+(def- check-circ-self-loop ((lim g/GraphAnalyticsLimits)) -> bool
+  (let ((n 20000) (m 140000))
+    (bind ((u i32-vec) (v0 i32-vec)) (fill-rev-circ 0 n 7 1 0 (i32-vec-make m 0) (i32-vec-make m 0))
+      (let* ((v (i32-vec-set v0 0 0))
+             (gr (ok (g/graph-build n u v (f64-vec-make 0 0.0) t lim)))
+             (co (ok (g/graph-louvain gr 32 100 nil))))
+        (and (check (fx= (fnv-i32v (g/community-labels co) 0 n 2166136261) 3778121230) "20k circulant self-loop hash")
+             (check (= (f64->bits (g/community-modularity co)) 4604174614713872748) "20k circulant self-loop Q bits"))))))
+
+;; Builds exact-tie family: n=L+4, A=L+1, B=L+2, X=L+3 with L leaves on A, L parallel edges (L,B), D parallel edges (X,A)/(X,B).
+(def- fill-tie-family ((i i64) (L i64) (D i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (let ((A (fx+ L 1)) (B (fx+ L 2)) (X (fx+ L 3)))
+    (cond
+      ((fx< i L)
+       (fill-tie-family (fx+ i 1) L D (i32-vec-set (i32-vec-set u i i) (fx+ L i) L)
+                                      (i32-vec-set (i32-vec-set v i A) (fx+ L i) B)))
+      ((fx< i (fx+ L D))
+       (let ((p (fx+ (fxshl L 1) (fxshl (fx- i L) 1))))
+         (fill-tie-family (fx+ i 1) L D (i32-vec-set (i32-vec-set u p X) (fx+ p 1) X)
+                                        (i32-vec-set (i32-vec-set v p A) (fx+ p 1) B))))
+      (t (values u v)))))
+
+;; Verifies exact zero-drift tie breaking and w=[] == w=[1.0] consistency on L=512,D=500 and L=1030,D=82.
+(def- check-zero-drift-tie ((L i64) (D i64) (lim g/GraphAnalyticsLimits)) -> bool
+  (let ((m (fx+ (fxshl L 1) (fxshl D 1))) (n (fx+ L 4)))
+    (bind ((u i32-vec) (v i32-vec)) (fill-tie-family 0 L D (i32-vec-make m 0) (i32-vec-make m 0))
+      (let* ((gu (ok (g/graph-build n u v (f64-vec-make 0 0.0) t lim)))
+             (g1 (ok (g/graph-build n u v (f64-vec-make m 1.0) t lim)))
+             (lu (ok (g/graph-louvain gu 8 100 nil)))
+             (l1 (ok (g/graph-louvain g1 8 100 nil)))
+             (lbu (g/community-labels lu)))
+        (and (check (eq-i32v lbu (g/community-labels l1) 0) "zero-drift tie w=[] == w=[1.0] labels")
+             (check (f64= (g/community-modularity lu) (g/community-modularity l1)) "zero-drift tie w=[] == w=[1.0] Q")
+             (check (fx= (i32-vec-ref lbu (fx+ L 3)) (i32-vec-ref lbu (fx+ L 1))) "zero-drift exact tie keeps first-visited A"))))))
+
+;; Verifies exact zero-drift tie breaking across the n=33,553,416 (sweep-u) -> n=33,553,417 (sweep-u-split) boundary.
+;; When use-ones is true, appends a 6-edge self-loop + multi-sweep component on vertices 516..520 inside the split fixture.
+(def- check-split-u-boundary ((n i64) (use-ones bool) (sweeps i64)) -> bool
+  (let* ((L 512) (D 500) (m0 (fx+ (fxshl L 1) (fxshl D 1))) (m (if use-ones (fx+ m0 6) m0))
+         (lim (ok (g/graph-analytics-limits n (fxshl m 1) 33554432))))
+    (bind ((u0 i32-vec) (v0 i32-vec)) (fill-tie-family 0 L D (i32-vec-make m 0) (i32-vec-make m 0))
+      (let* ((u (if use-ones
+                  (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set u0 m0 516)
+                                (fx+ m0 1) 516) (fx+ m0 2) 517) (fx+ m0 3) 518) (fx+ m0 4) 519) (fx+ m0 5) 519)
+                  u0))
+             (v (if use-ones
+                  (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v0 m0 517)
+                                (fx+ m0 1) 518) (fx+ m0 2) 518) (fx+ m0 3) 519) (fx+ m0 4) 519) (fx+ m0 5) 520)
+                  v0))
+             (w (if use-ones (f64-vec-make m 1.0) (f64-vec-make 0 0.0)))
+             (gr (ok (g/graph-build n u v w t lim)))
+             (co (ok (g/graph-louvain gr 8 sweeps nil)))
+             (lb (g/community-labels co)))
+        (and (check (fx= (i32-vec-ref lb (fx+ L 3)) (i32-vec-ref lb (fx+ L 1))) "33M boundary exact tie keeps A")
+             (if use-ones
+               (and (check (fx= (i32-vec-ref lb 516) (i32-vec-ref lb 519)) "33M split self-loop joins K3")
+                    (check (fx= (i32-vec-ref lb 516) (i32-vec-ref lb 520)) "33M split tail joins K3 on multi-sweep"))
+               (check (= (f64->bits (g/community-modularity co)) 4597182667248828824) "33M boundary exact Q bits")))))))
+
+;; Verifies exact-tie Louvain parity on regular cycles/circulants, 4xK4+bridge, drift/budget seeds, md=2048 gate, and self-loop sweep-u.
+(def- check-m8-ties ((lim g/GraphAnalyticsLimits)) -> bool
+  (let ((w0 (f64-vec-make 0 0.0)))
+    (bind ((c1u i32-vec) (c1v i32-vec)) (fill-rev-circ 0 300 1 1 0 (i32-vec-make 300 0) (i32-vec-make 300 0))
+      (bind ((c2u i32-vec) (c2v i32-vec)) (fill-rev-circ 0 300 2 1 0 (i32-vec-make 600 0) (i32-vec-make 600 0))
+        (bind ((bu i32-vec) (bv i32-vec)) (fill-tie-bridge 0 0 (i32-vec-make 28 0) (i32-vec-make 28 0))
+          (let* ((g1u (ok (g/graph-build 300 c1u c1v w0 t lim)))
+                 (g1w (ok (g/graph-build 300 c1u c1v (f64-vec-make 300 2.0) t lim)))
+                 (g2u (ok (g/graph-build 300 c2u c2v w0 t lim)))
+                 (g2w (ok (g/graph-build 300 c2u c2v (f64-vec-make 600 2.0) t lim)))
+                 (gbu (ok (g/graph-build 300 bu bv w0 t lim)))
+                 (gbw (ok (g/graph-build 300 bu bv (f64-vec-make 28 2.0) t lim)))
+                 (l1u (ok (g/graph-louvain g1u 8 100 nil)))
+                 (l1w (ok (g/graph-louvain g1w 8 100 nil)))
+                 (l2u (ok (g/graph-louvain g2u 8 100 nil)))
+                 (l2w (ok (g/graph-louvain g2w 8 100 nil)))
+                 (lbu (ok (g/graph-louvain gbu 8 100 nil)))
+                 (lbw (ok (g/graph-louvain gbw 8 100 nil)))
+                 ;; Exact md==2048 parallel-edge gate test (2048 edges on (0,1) + disjoint (2,3) -> max_deg == 2048 exactly!)
+                 (hu (i32-vec-set (i32-vec-make 2049 0) 2048 2))
+                 (hv (i32-vec-set (i32-vec-make 2049 1) 2048 3))
+                 (ghu (ok (g/graph-build 4 hu hv w0 t lim)))
+                 (ghw (ok (g/graph-build 4 hu hv (f64-vec-make 2049 2.0) t lim)))
+                 (lhu (ok (g/graph-louvain ghu 1 100 nil)))
+                 (lhw (ok (g/graph-louvain ghw 1 100 nil)))
+                 ;; Self-loop parity on packed-vc (w=[]), explicit all-1.0 sweep-u (w=[1.0]), and md==2048 sweep-u (disjoint (22,23)x2048)
+                 (slu (i32-vec-from-list '(0 0 1 2 3 4 6 8 10 12 14 16 18 20)))
+                 (slv (i32-vec-from-list '(1 2 2 3 3 5 7 9 11 13 15 17 19 21)))
+                 (gslu (ok (g/graph-build 22 slu slv w0 t lim)))
+                 (gsl1 (ok (g/graph-build 22 slu slv (f64-vec-make 14 1.0) t lim)))
+                 (gslw (ok (g/graph-build 22 slu slv (f64-vec-make 14 2.0) t lim)))
+                 (lslu (ok (g/graph-louvain gslu 1 100 nil)))
+                 (lsl1 (ok (g/graph-louvain gsl1 1 100 nil)))
+                 (lslw (ok (g/graph-louvain gslw 1 100 nil)))
+                 ;; Multi-self-loop parity: vertices 3 and 7 each have 2 self-loops (sl[3]==sl[7]==4 arcs) covering both loop-scan branches.
+                 (msu (i32-vec-from-list '(0 0 1 2 3 3 4 4 5 6 7 7 8 10 12 14 16 18 20 22 24 26)))
+                 (msv (i32-vec-from-list '(1 2 2 3 3 3 5 6 6 7 7 7 9 11 13 15 17 19 21 23 25 27)))
+                 (gmsu (ok (g/graph-build 28 msu msv w0 t lim)))
+                 (gmsw (ok (g/graph-build 28 msu msv (f64-vec-make 22 2.0) t lim)))
+                 (lmsu (ok (g/graph-louvain gmsu 1 100 nil)))
+                 (lmsw (ok (g/graph-louvain gmsw 1 100 nil)))
+                 ;; Mixed weights starting with exact 1.0: 4-cycle (0,1)=1.0, (1,2)=10.0, (2,3)=1.0, (3,0)=10.0.
+                 (gmw (ok (g/graph-build 4 (i32-vec-from-list '(0 1 2 3)) (i32-vec-from-list '(1 2 3 0))
+                            (f64-vec-from-list '(1.0 10.0 1.0 10.0)) t lim)))
+                 (lmw (ok (g/graph-louvain gmw 1 100 nil)))
+                 (lb-mw (g/community-labels lmw))
+                 (gsl2u (ok (g/graph-build 24 (fill-copy-prefix slu 0 14 (i32-vec-make 2062 22))
+                                              (fill-copy-prefix slv 0 14 (i32-vec-make 2062 23)) w0 t lim)))
+                 (gsl2w (ok (g/graph-build 24 (fill-copy-prefix slu 0 14 (i32-vec-make 2062 22))
+                                              (fill-copy-prefix slv 0 14 (i32-vec-make 2062 23)) (f64-vec-make 2062 2.0) t lim)))
+                 (lsl2u (ok (g/graph-louvain gsl2u 1 100 nil)))
+                 (lsl2w (ok (g/graph-louvain gsl2w 1 100 nil)))
+                 ;; Self-loop parity in pruned-vc-sweeps (n=260, path+K3 plus 8 self-loops on vertices 0..7).
+                 (gslp-u (ok (g/graph-build 260 (i32-vec-from-list '(0 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 0 1 2 3 4 5 6 7))
+                               (i32-vec-from-list '(1 2 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 0 1 2 3 4 5 6 7))
+                               w0 t lim)))
+                 (gslp-w (ok (g/graph-build 260 (i32-vec-from-list '(0 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 0 1 2 3 4 5 6 7))
+                               (i32-vec-from-list '(1 2 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 0 1 2 3 4 5 6 7))
+                               (f64-vec-make 33 2.0) t lim)))
+                 (lslp-u (ok (g/graph-louvain gslp-u 1 100 nil)))
+                 (lslp-w (ok (g/graph-louvain gslp-w 1 100 nil)))
+                 ;; Exact-tie cycle routed through sweep-u (disjoint 2048-edge hub on (300,301) forces sweep-u).
+                 (gtu (ok (g/graph-build 301 (i32-vec-set (i32-vec-make 301 300) 0 0) (i32-vec-set (i32-vec-make 301 300) 0 1) w0 t lim)))
+                 (gctu (ok (g/graph-build 302 (fill-copy-prefix c1u 0 300 (i32-vec-make 2348 300))
+                                              (fill-copy-prefix c1v 0 300 (i32-vec-make 2348 301)) w0 t lim)))
+                 (gctw (ok (g/graph-build 302 (fill-copy-prefix c1u 0 300 (i32-vec-make 2348 300))
+                                              (fill-copy-prefix c1v 0 300 (i32-vec-make 2348 301))
+                                              (f64-vec-make 2348 2.0) t lim)))
+                 (lctu (ok (g/graph-louvain gctu 1 100 nil)))
+                 (lctw (ok (g/graph-louvain gctw 1 100 nil))))
+            (and (check (eq-i32v (g/community-labels l1u) (g/community-labels l1w) 0) "C300 exact-tie labels parity")
+                 (check (f64= (g/community-modularity l1u) (g/community-modularity l1w)) "C300 exact-tie modularity parity")
+                 (check (eq-i32v (g/community-labels l2u) (g/community-labels l2w) 0) "C300(1,2) exact-tie labels parity")
+                 (check (f64= (g/community-modularity l2u) (g/community-modularity l2w)) "C300(1,2) exact-tie modularity parity")
+                 (check (eq-i32v (g/community-labels lbu) (g/community-labels lbw) 0) "4xK4+bridge exact-tie labels parity")
+                 (check (f64= (g/community-modularity lbu) (g/community-modularity lbw)) "4xK4+bridge exact-tie modularity parity")
+                 (check (eq-i32v (g/community-labels lhu) (g/community-labels lhw) 0) "exact md=2048 gate parity")
+                 (check (eq-i32v (g/community-labels lslu) (g/community-labels lslw) 0) "self-loop packed-vc w=[] parity")
+                 (check (eq-i32v (g/community-labels lsl1) (g/community-labels lslw) 0) "self-loop sweep-u w=[1.0] parity")
+                 (check (eq-i32v (g/community-labels lmsu) (g/community-labels lmsw) 0) "multi-self-loop (sl[3]==4) packed-vc parity")
+                 (check (and (fx= (i32-vec-ref lb-mw 0) (i32-vec-ref lb-mw 3))
+                             (not (fx= (i32-vec-ref lb-mw 0) (i32-vec-ref lb-mw 1))))
+                   "mixed weights starting with 1.0 use weighted Louvain")
+                 (check (eq-i32v (g/community-labels lsl2u) (g/community-labels lsl2w) 0) "self-loop md==2048 sweep-u parity")
+                 (check (eq-i32v (g/community-labels lslp-u) (g/community-labels lslp-w) 0) "self-loop pruned-vc parity")
+                 (check (eq-i32v (g/community-labels lctu) (g/community-labels lctw) 0) "sweep-u choose-u-gap exact-tie parity")
+                 (check (not (g/graph-simple? gtu)) "self-loop non-simple")
+                 (check-prune-seed 2 lim) (check-prune-seed 577 lim) (check-prune-seed 646 lim)
+                 (check-prune-seed 963 lim) (check-prune-seed 1155 lim) (check-prune-seed 2590 lim)
+                 (check-sweep-u-prune-seed 22 lim) (check-sweep-u-prune-seed 32 lim)
+                 (check-circ-self-loop lim)
+                 (check-zero-drift-tie 512 500 lim) (check-zero-drift-tie 1030 82 lim)
+                 (check-split-u-boundary 33553416 nil 100) (check-split-u-boundary 33553417 nil 100)
+                 (check-split-u-boundary 33553417 t 99))))))))
+
+;; Builds a 2048-vertex forged simple=t graph with a valid-mate self-loop (0,0) on row 0 (deg=2) to test arcs-undir-unit-flat v!=u.
+(def- fill-forged-loop-off ((i i64) (n i64) (off !i32-vec)) -> i32-vec
+  (if (fx> i n) off (fill-forged-loop-off (fx+ i 1) n (i32-vec-set off i 2))))
+
+;; Verifies packed-vc integer Louvain, neighbor-budget pruning, 16k fast paths, and forged CSR/self-loop/duplicate rejections.
+(def main-m8-vc-and-fastpaths () -> bool
+  (let ((lim (g/graph-default-limits)) (w0 (f64-vec-make 0 0.0)))
+    (bind ((su i32-vec) (sv i32-vec)) (fill-sbm-mixed 2 1400 324 16 424242 (i32-vec-set (i32-vec-set (i32-vec-make 1400 0) 0 2) 1 3)
+                                       (i32-vec-set (i32-vec-set (i32-vec-make 1400 0) 0 4) 1 5))
+      (bind ((ru i32-vec) (rv i32-vec)) (fill-ring-cliques 0 512 0 (i32-vec-make 3584 0) (i32-vec-make 3584 0))
+        (bind ((tu i32-vec) (tv i32-vec)) (fill-rev-star 0 1100 (i32-vec-make 1099 0) (i32-vec-make 1099 0))
+          (let* ((g-sbm-u (ok (g/graph-build 324 su sv w0 t lim)))
+                 (g-sbm-w (ok (g/graph-build 324 su sv (f64-vec-make 1400 2.0) t lim)))
+                 (lu (ok (g/graph-louvain g-sbm-u 16 100 nil)))
+                 (lw (ok (g/graph-louvain g-sbm-w 16 100 nil)))
+                 (g-rc-u (ok (g/graph-build 2048 ru rv w0 t lim)))
+                 (g-rc-w (ok (g/graph-build 2048 ru rv (f64-vec-make 3584 2.0) t lim)))
+                 (lrc-u (ok (g/graph-louvain g-rc-u 16 100 nil)))
+                 (lrc-w (ok (g/graph-louvain g-rc-w 16 100 nil)))
+                 (trc (ok (g/graph-triangles g-rc-u)))
+                 (krc (ok (g/graph-kcore g-rc-u)))
+                 (tight (ok (g/graph-analytics-limits 2048 10000 10000)))
+                 (g-rc-t (ok (g/graph-build 2048 ru rv w0 t tight)))
+                 (lrc-t (ok (g/graph-louvain g-rc-t 16 100 nil)))
+                 (g-star (ok (g/graph-build 1100 tu tv w0 t lim)))
+                 (t-star (ok (g/graph-triangles g-star)))
+                 (k-star (ok (g/graph-kcore g-star)))
+                 (l-star (ok (g/graph-louvain g-star 8 50 nil)))
+                 ;; Forged bad mate on degree-1 rows (cycle 0->1->2->3->0) AND colliding mate with valid endpoint a[q]==u
+                 (bad-leaf (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 4
+                                           (i32-vec-from-list '(0 1 2 3 4)) (i32-vec-from-list '(1 2 3 0)) w0 t t lim
+                                           (i32-vec-from-list '(1 2 3 0)))))
+                 (bad-leaf-m (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 2
+                                             (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(1 0)) w0 t t lim
+                                             (i32-vec-from-list '(1 1)))))
+                 (bad-mate (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 2
+                                           (i32-vec-from-list '(0 2 4)) (i32-vec-from-list '(1 1 0 0)) w0 t nil lim
+                                           (i32-vec-from-list '(2 2 0 1)))))
+                 (bad-self-mate (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 2
+                                                (i32-vec-from-list '(0 2 2)) (i32-vec-from-list '(0 0)) w0 t nil lim
+                                                (i32-vec-from-list '(0 1)))))
+                 (bad-after-loop (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 2
+                                                 (i32-vec-from-list '(0 2 4)) (i32-vec-from-list '(0 0 1 1)) w0 t nil lim
+                                                 (i32-vec-from-list '(1 0 2 3)))))
+                 (bad-loop-mate (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 2
+                                                (i32-vec-from-list '(0 4 4)) (i32-vec-from-list '(0 0 0 0)) w0 t nil lim
+                                                (i32-vec-from-list '(1 0 1 0)))))
+                 ;; Forged simple=t duplicate edge at n=2048 (orient-row-16k) and n=6 (orient-sda-loop)
+                 (g-dup2 (ok (g/graph-build 2048 (i32-vec-set ru 1 0) (i32-vec-set rv 1 1) w0 t lim)))
+                 (f-dup (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 2048 (raw-field g-dup2 2) (raw-field g-dup2 3)
+                                        w0 t t lim (raw-field g-dup2 8))))
+                 (g-dup6 (ok (g/graph-build 6 (i32-vec-from-list '(0 0 1 2)) (i32-vec-from-list '(1 1 2 0)) w0 t lim)))
+                 (f-dup6 (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 6 (raw-field g-dup6 2) (raw-field g-dup6 3)
+                                         w0 t t lim (raw-field g-dup6 8))))
+                 ;; Forged simple=t self-loop at n=2048 on deg=2 row 0 (must fail v!=u in arcs-undir-unit-flat).
+                 (f-loop (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 2048
+                                         (fill-forged-loop-off 1 2048 (i32-vec-make 2049 0))
+                                         (i32-vec-from-list '(0 0)) w0 t t lim (i32-vec-from-list '(1 0))))))
+            (and (check (eq-i32v (g/community-labels lu) (g/community-labels lw) 0) "SBM 320 vc vs weighted labels parity")
+                 (check (f64= (g/community-modularity lu) (g/community-modularity lw)) "SBM 320 vc vs weighted modularity parity")
+                 (check (eq-i32v (g/community-labels lrc-u) (g/community-labels lrc-w) 0) "2048 ring-cliques 16k vc vs weighted parity")
+                 (check (eq-i32v (g/community-labels lrc-u) (g/community-labels lrc-t) 0) "2048 tight max-cells fallback parity")
+                 (check (= (g/triangles-total trc) 2048) "2048 ring-cliques exact triangle count (512 * 4)")
+                 (check (fx= (i32-vec-ref krc 0) 3) "2048 ring-cliques exact core number")
+                 (check (= (g/triangles-total t-star) 0) "1100-star zero triangles")
+                 (check (fx= (i32-vec-ref k-star 0) 1) "1100-star hub core=1")
+                 (check (= (g/community-count l-star) 1) "1100-star high-deg Louvain collapses to 1 community")
+                 (check (not (g/graph-valid? bad-leaf)) "forged bad mate cycle on degree-1 rows rejected")
+                 (check (not (g/graph-valid? bad-leaf-m)) "forged bad mate with valid a[q]==u on degree-1 row rejected")
+                 (check (not (g/graph-valid? bad-mate)) "forged colliding mate with valid a[q]==u rejected")
+                 (check (not (g/graph-valid? bad-self-mate)) "forged self-mate q==p rejected")
+                 (check (not (g/graph-valid? bad-after-loop)) "forged error after valid self-loop row rejected")
+                 (check (not (g/graph-valid? bad-loop-mate)) "forged colliding self-loop mate rejected")
+                 (check (not (g/graph-simple? g-dup2)) "2048 duplicate fixture is non-simple")
+                 (check (reject (g/graph-triangles f-dup)) "forged simple=t duplicate edge at n=2048 rejected")
+                 (check (reject (g/graph-triangles f-dup6)) "forged simple=t duplicate edge at n=6 rejected")
+                 (check (reject (g/graph-triangles f-loop)) "forged simple=t self-loop at n=2048 rejected")
+                 (check-m8-ties lim))))))))
+
 ;; The package gate checks every review regression together.
 (def main () -> str
   (if (and (main-h1) (main-h2) (main-h3) (main-h4) (main-m1) (main-m2) (main-m3-large-louvain) (main-m4-brandes-budget)
            (main-m5-wasm-stack) (main-m6-forged-simple) (main-h5-forged-bal-borrow)
-           (main-m7-high-sigma-dag))
+           (main-m7-high-sigma-dag) (main-m8-vc-and-fastpaths))
     "GRAPH_REVIEW_OK"
     (error "graph review failed")))
