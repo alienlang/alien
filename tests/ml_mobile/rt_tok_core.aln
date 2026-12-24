@@ -140,9 +140,11 @@
     (if (and (fx= (tok-family tb) 3) (fx<= tlen 65536))
       (let* ((exp (TkBufs-gexp tb))
              (parse-sp (not (fx= (fxand flags 1) 0)))
-             (has-ud (not (fx= (ffi-read-u32 (TkBufs-model tb) (moff tb 1068 1064)) 0)))
-             (elen (build-fam3-exp tb text tlen exp parse-sp has-ud 0 0)))
-        (chk-rt-loop tb toks ntok exp elen 0 0))
+             (hud (ffi-read-u32 (TkBufs-model tb) (moff tb 1068 1064))))
+        (if (and (not (fx= hud 0)) (not (fx= hud 1)))
+          nil
+          (let ((elen (build-fam3-exp tb text tlen exp parse-sp (fx= hud 1) 0 0)))
+            (chk-rt-loop tb toks ntok exp elen 0 0))))
       (chk-rt-loop tb toks ntok text tlen 0 0)))
 
   ;; Fill n bytes at dst with constant byte b.

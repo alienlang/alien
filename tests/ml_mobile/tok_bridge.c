@@ -28,6 +28,8 @@ _Static_assert(sizeof(ampk_model) == 3656u && sizeof(ampk_err) == 8u && FIELD(am
                MODEL(tok.trie_nodes, 1060, 4) && MODEL(tok.has_user_defined, 1064, 4) &&
                MODEL(tok.vocab_idx, 1068, 4) && MODEL(tok.byte_tok, 1076, 1024) && MODEL(role_ptr[12], 2184, 4) &&
                MODEL(role_size[12], 2288, 8), "tokenizer ILP32 ABI pin");
+#else
+#error "unsupported pointer width"
 #endif
 
 /* Optional link-time allocation interposer, never present on Wasm32. */
