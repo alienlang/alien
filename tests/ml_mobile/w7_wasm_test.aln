@@ -97,14 +97,25 @@
   (def- in-strs? ((s str) (xs (list str))) -> bool
     (cond ((null xs) nil) ((equal s (car xs)) t) (t (in-strs? s (cdr xs)))))
 
-  ;; Alien timing policy: known op, safe payload/allocation bounds, and m >= 1 for row operations.
-  (def- timing-shape-ok? ((op str) (count i64) (m i64) (nb i64) (caps (vec i64)) (blen i64)) -> bool
-    (let* ((is-row (in-strs? op (timing-row-ops)))
-           (known (or is-row (in-strs? op (timing-zero-ops))))
-           (row (fx* nb 34)) (act (fx* nb 36)) (wlen (fx* m row)))
-      (and known (fx>= count 0) (fx>= m 0) (fx>= nb 0) (fx<= act blen) (fx<= wlen (fx- blen act))
-           (fx<= wlen (at caps 0)) (fx<= act (at caps 1)) (fx<= (fx* m 4) (at caps 2))
-           (not (and (fx= m 0) is-row)))))
+  ;; Alien timing policy: string op in timer table, valid 3-slot i32 capacities, overflow-safe
+  ;; payload/allocation bounds checked before every fx*, and m >= 1 for row operations.
+  (def- timing-shape-ok? ((op any) (count i64) (m i64) (nb i64) (caps (vec i64)) (blen i64)) -> bool
+    (if (or (not (stringp op)) (not (fx= (len caps) 3)) (fx< count 0) (fx< m 0) (fx< nb 0)
+            (fx< blen 0) (fx> blen 2147483647))
+      nil
+      (let* ((c0 (at caps 0)) (c1 (at caps 1)) (c2 (at caps 2))
+             (caps-ok (and (fx>= c0 0) (fx<= c0 2147483647)
+                           (fx>= c1 0) (fx<= c1 2147483647)
+                           (fx>= c2 0) (fx<= c2 2147483647)))
+             (is-row (in-strs? op (timing-row-ops)))
+             (known (or is-row (in-strs? op (timing-zero-ops)))))
+        (if (or (not caps-ok) (not known) (and (fx= m 0) is-row)
+                (fx> nb (fx/ blen 36)) (fx> nb (fx/ c1 36)) (fx> m (fx/ c2 4)))
+          nil
+          (let* ((act (fx* nb 36))
+                 (act-at (fx- blen act))
+                 (row (fx* nb 34)))
+            (or (fx= row 0) (and (fx<= m (fx/ act-at row)) (fx<= m (fx/ c0 row)))))))))
 
   ;; Build one policy-checked timing call for the bench payload (141,568 bytes).
   (def- timed ((op str) (count i64) (m i64) (nb i64) (mode i64) (caps (vec i64))) -> (vec any)
@@ -114,9 +125,25 @@
   ;; The benchmark payload is 64 rows of 64 Q8_0 blocks followed by the A8 vector.
   (def- load-bench () -> (vec any) (vec "bench" 0 139264 141568))
 
-  ;; Construct the actual host timing calls, keeping memory snapshots outside the intervals.
-  (def- timings ((c bool) (caps (vec i64))) -> (vec any)
+  ;; Warm up every Wasm export and JS timer loop before measured intervals, then reload clean bench inputs.
+  (def- warmup ((c bool) (caps (vec i64))) -> (vec any)
     (vec (load-bench)
+         (timed "noop" 5000 64 64 0 caps)
+         (timed "copy_only" 200 64 64 0 caps)
+         (if c (timed "cDot" 200 64 64 0 caps) (vec "memory"))
+         (timed "bench_resident" 200 64 64 0 caps)
+         (timed "bench_resident" 200 4 64 1 caps)
+         (if c (timed "cGemv" 5 64 64 0 caps) (vec "memory"))
+         (timed "bench_gemv_resident" 5 64 64 0 caps)
+         (timed "copy" 200 64 64 0 caps)
+         (timed "dot_row" 200 64 64 0 caps)
+         (timed "dot_row_nocopy" 200 64 64 0 caps)
+         (timed "gemv" 5 64 64 0 caps)
+         (load-bench)))
+
+  ;; Construct the host timing calls (untimed warmup first), keeping memory snapshots outside intervals.
+  (def- timings ((c bool) (caps (vec i64))) -> (vec any)
+    (vec (vec "batch" (warmup c caps))
          (timed "noop" 100000 64 64 0 caps)
          (timed "copy" 2000 64 64 0 caps)
          (timed "copy_only" 2000 64 64 0 caps)
@@ -194,10 +221,11 @@
       (print (cat "[BENCH] wasm_" label "=" (str (fx/ ns n)) " ns/op (total=" (str ns) " ns, iters=" (str n) ")"))
       0))
 
-  ;; Verify the crossing, resident, copy and wrap checks before publishing any benchmark lines.
+  ;; Verify the warmup, crossing, resident, copy and wrap checks before publishing any benchmark lines.
   (def- verify-bench ((b str) (p i64) (timed (vec any)) (tail (vec any)) (c bool) (caps (vec i64))) -> i64 !io
     (let* ((cmd (timings c caps)) (full (sum-rows b p 64 0 2000 0.0)) (small (sum-rows b p 4 0 2000 0.0))
            (wrap (sum-rows b p 3 0 7 0.0)) (z (at tail 1)))
+      (chk (fx= (len (at timed 0)) 13) "wasm benchmark warmup batch incomplete")
       (chk (and (or (not c) (sum-ok (at (at timed 4) 1) full)) (sum-ok (at (at timed 5) 1) full)
                 (sum-ok (at (at timed 6) 1) small) (sum-ok (at (at timed 8) 1) full)
                 (sum-ok (at (at timed 10) 1) full)) "wasm benchmark dot sum diverged from reference")
@@ -217,19 +245,37 @@
       (report (at timed 13) (at cmd 13) "alien_resident_gemv_64x2048")
       (report (at timed 14) (at cmd 14) "alien_e2e_copy_gemv_64x2048")))
 
+  ;; True when any trimmed stderr line equals the Node ("Error: ...") or Bun ("error: ...") header.
+  (def- has-error-line? ((lines (list str)) (want-node str) (want-bun str)) -> bool
+    (if (null lines)
+      nil
+      (let ((ln (s/trim (car lines))))
+        (if (or (equal ln want-node) (equal ln want-bun))
+          t
+          (has-error-line? (cdr lines) want-node want-bun)))))
+
+  ;; Match only the exact thrown error header line, never JS source-context lines printed by Bun/Node.
+  (def- stderr-has-error? ((err str) (want str)) -> bool
+    (has-error-line? (s/split-lines err) (cat "Error: " want) (cat "error: " want)))
+
   ;; Run only the timing plan calls with the given allocation capacities and no pack payload.
   (def- run-timing ((argv (list str)) (calls (vec any)) (caps any)) -> (vec any) !exec
     (let ((req (map "cases" (vec) "timing" calls "tail" (vec) "capacity" caps)))
       (sh/exec-cmd argv (cat (j/encode req) "\n"))))
 
-  ;; One single-iteration timing call of op. Only bench_resident reads the trailing mode.
-  (def- once ((op str) (m i64) (nb i64)) -> (vec any) (vec "time" (vec op 1 m nb 0)))
+  ;; One single-iteration timing call of op (accepts non-string op for negative policy probes).
+  (def- once ((op any) (m i64) (nb i64)) -> (vec any) (vec "time" (vec op 1 m nb 0)))
 
-  ;; Each negative shape fits the source payload. Demand diagnostic want, not a trap or engine error.
-  (def- reject-timing ((argv (list str)) (op str) (m i64) (nb i64) (caps any) (want str)) -> bool !exec
-    (let ((r (run-timing argv (vec (once op m nb)) caps)))
-      (chk (and (not (fx= (at r 0) 0)) (s/contains (at r 2) want))
-           (cat "expected '" want "': op=" op " m=" (str m) " nb=" (str nb)))))
+  ;; Run raw calls through the shim and demand exit != 0 with exact thrown error header want; returns stderr.
+  (def- reject-calls ((argv (list str)) (calls (vec any)) (caps any) (want str) (label str)) -> str !exec
+    (let* ((r (run-timing argv calls caps)) (err (at r 2)))
+      (chk (and (not (fx= (at r 0) 0)) (stderr-has-error? err want))
+           (cat "expected '" want "' (" label "); got rc=" (str (at r 0)) " err=" err))
+      err))
+
+  ;; Reject one timing call with exact thrown error header want (not source context or trap); returns stderr.
+  (def- reject-timing ((argv (list str)) (op any) (m i64) (nb i64) (caps any) (want str)) -> str !exec
+    (reject-calls argv (vec (once op m nb)) caps want (cat "op=" (str op) " m=" (str m) " nb=" (str nb))))
 
   ;; Require row timing op to reject zero rows.
   (def- reject-zero-rows ((argv (list str)) (ops (list str)) (caps any)) -> bool !exec
@@ -246,21 +292,55 @@
     (reject-timing argv "cDot" 1 1 (vec 2147483647 2147483647 256) "C11 Wasm allocation failed")
     (print "[PASS] w7 wasm C11 memory grows with the capacities and reports a failed growth"))
 
-  ;; Verify Alien timing policy enforces row vs GEMV zero-row rules and payload/capacity bounds.
+  ;; Verify stderr error-header matching rejects Bun/Node source-context false positives and Alien timing
+  ;; policy covers every rejection branch including fx* overflow bounds.
   (def- check-timing-policy () -> bool
-    (let ((caps (vec 139264 17280 256)))
-      (chk (and (not (timing-shape-ok? "dot_row" 1 0 64 caps 141568))
-                (not (timing-shape-ok? "copy" 1 0 64 caps 141568))
+    (let ((caps (vec 139264 17280 256))
+          (bun-err (cat "74 |   if (m * r > capacity[0]) throw new Error('timing shape exceeds Wasm allocation');\n"
+                        "75 |   if (!spec) throw new Error('unknown timing operation');\n"
+                        "error: timing shape exceeds Wasm allocation\n"))
+          (node-err "  throw new Error('invalid Wasm capacity');\nError: other error\n"))
+      (chk (and (stderr-has-error? bun-err "timing shape exceeds Wasm allocation")
+                (not (stderr-has-error? bun-err "unknown timing operation"))
+                (stderr-has-error? node-err "other error")
+                (not (stderr-has-error? node-err "invalid Wasm capacity")))
+           "stderr error-header self-check failed")
+      (chk (and (not (timing-shape-ok? 123 1 1 1 caps 141568))
+                (not (timing-shape-ok? nil 1 1 1 caps 141568))
+                (not (timing-shape-ok? "toString" 1 1 1 caps 141568))
+                (not (timing-shape-ok? "constructor" 1 1 1 caps 141568))
                 (not (timing-shape-ok? "unknown" 1 1 64 caps 141568))
+                (not (timing-shape-ok? "copy" 1 0 64 caps 141568))
+                (not (timing-shape-ok? "copy_only" 1 0 64 caps 141568))
+                (not (timing-shape-ok? "cDot" 1 0 64 caps 141568))
+                (not (timing-shape-ok? "bench_resident" 1 0 64 caps 141568))
+                (not (timing-shape-ok? "dot_row" 1 0 64 caps 141568))
+                (not (timing-shape-ok? "dot_row_nocopy" 1 0 64 caps 141568))
+                (not (timing-shape-ok? "gemv" -1 1 1 caps 141568))
+                (not (timing-shape-ok? "gemv" 1 -1 1 caps 141568))
+                (not (timing-shape-ok? "gemv" 1 1 -1 caps 141568))
+                (not (timing-shape-ok? "gemv" 1 1 1 caps -1))
+                (not (timing-shape-ok? "gemv" 1 0 3933 (vec 139264 200000 256) 141568))
+                (not (timing-shape-ok? "gemv" 1 65 64 (vec 200000 17280 512) 141568))
                 (not (timing-shape-ok? "gemv" 1 1 481 caps 141568))
-                (timing-shape-ok? "gemv" 1 0 480 caps 141568)
-                (timing-shape-ok? "cGemv" 1 0 64 caps 141568))
+                (not (timing-shape-ok? "gemv" 1 64 64 (vec 139263 17280 256) 141568))
+                (not (timing-shape-ok? "gemv" 1 65 1 caps 141568))
+                (not (timing-shape-ok? "gemv" 1 1 1 (vec 139264 17280) 141568))
+                (not (timing-shape-ok? "gemv" 1 1 1 (vec -1 17280 256) 141568))
+                (not (timing-shape-ok? "gemv" 1 1 1 (vec 2147483648 17280 256) 141568))
+                (not (timing-shape-ok? "gemv" 1 1 100000000000000000 caps 141568))
+                (not (timing-shape-ok? "gemv" 1 1152921504606846975 1 caps 141568))
+                (not (timing-shape-ok? "gemv" 1 1000000000000000 64 (vec 200000 17280 2147483647) 141568))
+                (timing-shape-ok? "noop" 1 0 64 caps 141568)
+                (timing-shape-ok? "cGemv" 1 0 64 caps 141568)
+                (timing-shape-ok? "bench_gemv_resident" 1 0 64 caps 141568)
+                (timing-shape-ok? "gemv" 1 0 480 caps 141568))
            "timing policy self-check failed")))
 
   ;; Demand missing or nonzero alien_lib_init fail closed before allocate(), kernels or alien_lib_shutdown().
   (def- reject-init ((argv (list str)) (want str)) -> bool !exec
     (let* ((r (run-timing argv (vec) (vec 64 64 64))) (err (at r 2)))
-      (chk (and (not (fx= (at r 0) 0)) (s/contains err want) (not (s/contains err "unreachable")))
+      (chk (and (not (fx= (at r 0) 0)) (stderr-has-error? err want) (not (s/contains err "unreachable")))
            (cat "expected '" want "' without unreachable trap; got: " err))))
 
   ;; Run missing-export and nonzero-init regression modules under the active JS engine (with and without C11).
@@ -275,6 +355,37 @@
       nil)
     (print "[PASS] w7 wasm rejected missing alien_lib_init and nonzero init before allocate/shutdown"))
 
+  ;; Exercise non-string, prototype-key and unknown op dispatch rejections in both timers and top-level ops,
+  ;; plus bench-payload overrun rejections.
+  (def- check-op-and-payload-rejections ((argv (list str)) (caps (vec i64))) -> bool !exec
+    (let ((unk "unknown timing operation")
+          (bad-call "unknown call operation")
+          (pay "timing shape exceeds bench payload"))
+      (reject-timing argv 123 1 1 caps unk)
+      (reject-timing argv nil 1 1 caps unk)
+      (reject-timing argv t 1 1 caps unk)
+      (let ((e (reject-timing argv "toString" 1 1 caps unk)))
+        (chk (and (not (stderr-has-error? e "timing shape exceeds Wasm allocation"))
+                  (not (stderr-has-error? e "row timing needs at least one row")))
+             "live negative stderr probe false-matched adjacent timing error"))
+      (reject-timing argv "constructor" 1 1 caps unk)
+      (reject-timing argv "__proto__" 1 1 caps unk)
+      (reject-timing argv "unknown" 1 1 caps unk)
+      (reject-calls argv (vec (vec 123)) caps bad-call "ops non-string int")
+      (reject-calls argv (vec (vec nil)) caps bad-call "ops non-string null")
+      (reject-calls argv (vec 123) caps bad-call "ops non-array call")
+      (reject-calls argv (vec (vec "toString")) caps bad-call "ops proto toString")
+      (reject-calls argv (vec (vec "constructor")) caps bad-call "ops proto constructor")
+      (reject-calls argv (vec (vec "unknown_call")) caps bad-call "ops unknown")
+      (reject-calls argv (vec (vec "time" 123)) caps unk "time non-array args")
+      (reject-calls argv (vec (vec "time" (vec "gemv" -1 1 1 0))) caps pay "n=-1")
+      (reject-calls argv (vec (vec "time" (vec "gemv" 1.5 1 1 0))) caps pay "n=1.5")
+      (reject-timing argv "gemv" -1 1 caps pay)
+      (reject-timing argv "gemv" 1 -1 caps pay)
+      (reject-timing argv "gemv" 0 3933 (vec 139264 200000 256) pay)
+      (reject-timing argv "gemv" 65 64 (vec 200000 17280 512) pay)
+      t))
+
   ;; Reject oversized shapes, capacities that are not three i32 counts (2^32 + 1 would wrap to 1), a capacity the
   ;; Alien heap cannot supply (run without the C11 module, which sizes its memory first) and zero-row timing.
   (def- check-rejections ((argv (list str)) (c bool)) -> bool (!io !exec)
@@ -282,7 +393,11 @@
           (bad "invalid Wasm capacity")
           (no-c11 (list (nth 0 argv) (nth 1 argv) (nth 2 argv) "-" (nth 4 argv))))
       (check-timing-policy)
-      (reject-timing argv "gemv" 1 481 caps big)
+      (let ((e (reject-timing argv "gemv" 1 481 caps big)))
+        (chk (and (not (stderr-has-error? e "unknown timing operation"))
+                  (not (stderr-has-error? e "row timing needs at least one row"))
+                  (not (stderr-has-error? e "timing shape exceeds bench payload")))
+             "live negative stderr probe false-matched source context"))
       (reject-timing argv "gemv" 64 64 (vec 139263 17280 256) big)
       (reject-timing argv "gemv" 65 1 caps big)
       (print "[PASS] w7 wasm timing rejected oversized activation, weight and output spans")
@@ -292,16 +407,20 @@
       (reject-timing argv "gemv" 1 1 (vec 139264 17280 2147483648) bad)
       (reject-timing argv "gemv" 1 1 (vec 139264 17280 -1) bad)
       (reject-timing argv "gemv" 1 1 (vec 139264 17280) bad)
+      (reject-timing argv "gemv" 1 1 (vec 139264 17280 256 0) bad)
       (reject-timing argv "gemv" 1 1 (vec 139264 17280 1.5) bad)
       (reject-timing argv "gemv" 1 1 "bad" bad)
       (reject-timing no-c11 "gemv" 1 1 (vec 2147483647 17280 256) "Wasm allocation failed")
       ;; The second 128 MiB request gets NULL although memory already spans that many bytes.
       (reject-timing no-c11 "gemv" 1 1 (vec 134217728 134217728 256) "Wasm allocation failed")
-      (reject-timing argv "toString" 1 1 caps "unknown timing operation")
+      (check-op-and-payload-rejections argv caps)
       (reject-zero-rows argv (append (list "copy" "copy_only" "bench_resident" "dot_row" "dot_row_nocopy")
                                      (if c (list "cDot") nil)) caps)
-      (chk (fx= (at (run-timing argv (vec (once "gemv" 0 480)) caps) 0) 0) "gemv timing must accept m=0")
-      (print "[PASS] w7 wasm timing rejected bad capacities, failed allocation and zero rows, accepted zero-row gemv")))
+      (chk (fx= (at (run-timing argv (vec (once "gemv" 0 480) (once "noop" 0 64)
+                                          (once "bench_gemv_resident" 0 64)
+                                          (if c (once "cGemv" 0 64) (vec "memory"))) caps) 0) 0)
+           "zero-row timing must accept gemv/noop/bench_gemv_resident/cGemv")
+      (print "[PASS] w7 wasm timing rejected bad ops, payloads, capacities, allocs and zero rows, accepted zero-row gemv")))
 
   ;; Transfer the binary operands once, with a JSON call plan separate from the measured intervals.
   (def- run ((argv (list str)) (b str) (c bool) (no-init str) (bad-init str)) -> i64 (!io !exec)
