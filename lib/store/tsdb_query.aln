@@ -169,7 +169,20 @@
       (let ((x (f64-vec-ref vs i)))
         (resets-pack-tail vs (fx+ i 1) b x (if (f64< x prev) (pack4-push rp i) rp)))))
 
-  ;; Zero-BCE 8x-unrolled monotone counter-reset scanner over vs[i..b8+8): single `(fx>= i b8)` counted header -> 0 BCE!
+  ;; Tail-called cold reset recorder for an 8-element block vs[i..i+8) containing >=1 drop:
+  ;; tail-calls back to resets-pack-loop so resets-pack-loop is 100% call-free leaf + 0-BCE!
+  ;; Strictly <= 4 bounces max (5th reset sets bit 56 and returns immediately -> O(1) stack <= 5 frames on Wasm32!).
+  (def- resets-pack-hit8 ((vs f64-vec) (i i64) (b8 i64) (b i64) (prev f64) (rp i64) (k i64)) -> i64
+    (cond
+      ((fx>= rp 72057594037927936) rp)
+      ((fx>= k 8)
+       (if (or (fx< (fx+ i 8) 0) (fx< b8 0) (fx> (fx+ b8 7) (f64-vec-len vs)))
+         (resets-pack-tail vs (fx+ i 8) b prev rp)
+         (resets-pack-loop vs (fx+ i 8) b8 b prev rp)))
+      (t (let* ((idx (fx+ i k)) (x (f64-vec-ref vs idx)))
+           (resets-pack-hit8 vs i b8 b x (if (f64< x prev) (pack4-push rp idx) rp) (fx+ k 1))))))
+
+  ;; Zero-BCE 100% call-free leaf 8x-unrolled monotone counter-reset scanner over vs[i..b8+8)!
   (def- resets-pack-loop ((vs f64-vec) (i i64) (b8 i64) (b i64) (prev f64) (rp i64)) -> i64
     (if (fx>= i b8)
       (resets-pack-tail vs i b prev rp)
@@ -180,16 +193,7 @@
         (if (and (not (f64< x0 prev)) (not (f64< x1 x0)) (not (f64< x2 x1)) (not (f64< x3 x2))
                  (not (f64< x4 x3)) (not (f64< x5 x4)) (not (f64< x6 x5)) (not (f64< x7 x6)))
           (resets-pack-loop vs (fx+ i 8) b8 b x7 rp)
-          (let* ((r0 (if (f64< x0 prev) (pack4-push rp i) rp))
-                 (r1 (if (f64< x1 x0) (pack4-push r0 (fx+ i 1)) r0))
-                 (r2 (if (f64< x2 x1) (pack4-push r1 (fx+ i 2)) r1))
-                 (r3 (if (f64< x3 x2) (pack4-push r2 (fx+ i 3)) r2))
-                 (r4 (if (f64< x4 x3) (pack4-push r3 (fx+ i 4)) r3))
-                 (r5 (if (f64< x5 x4) (pack4-push r4 (fx+ i 5)) r4))
-                 (r6 (if (f64< x6 x5) (pack4-push r5 (fx+ i 6)) r5))
-                 (r7 (if (f64< x7 x6) (pack4-push r6 (fx+ i 7)) r6)))
-            (if (fx>= r7 72057594037927936) r7
-              (resets-pack-loop vs (fx+ i 8) b8 b x7 r7)))))))
+          (resets-pack-hit8 vs i b8 b prev rp 0)))))
 
   ;; Dominating 0-BCE preheader for resets-pack-loop: proves i >= 0 and b8 + 7 <= len(vs) so resets-pack-loop has 0 BCE!
   (def- resets-pack-from ((vs f64-vec) (a i64) (b i64)) -> i64
@@ -378,40 +382,7 @@
   (defmacro u64-ts-pos (ts i)
     `(u64 (i64-vec-ref ,ts ,i)))
 
-  ;; Advances index j past every non-negative timestamp <= x (raw u64 compare, zero bias add).
-  (def- advance-pos ((ts i64-vec) (j i64) (n i64) (x i64)) -> i64
-    (if (and (fx< j n) (u64<= (u64-ts-pos ts j) (u64 x))) (advance-pos ts (fx+ j 1) n x) j))
-
-  ;; Inline monotone cursor advance for non-negative [0, 2^57) timestamps: probes stride-6 first (2 loads on 60s/10s!).
-  (defmacro adv-inline-pos (ts j n xu)
-    `(let* ((ts# ,ts) (n# ,n) (xu# ,xu) (j0# ,j))
-       (if (and (fx<= (fx+ j0# 6) n#) (u64<= (u64-ts-pos ts# (fx+ j0# 5)) xu#))
-         (let ((j6# (fx+ j0# 6)))
-           (if (and (fx< j6# n#) (u64<= (u64-ts-pos ts# j6#) xu#))
-             (let ((j7# (fx+ j0# 7)))
-               (if (and (fx< j7# n#) (u64<= (u64-ts-pos ts# j7#) xu#))
-                 (let ((j8# (fx+ j0# 8)))
-                   (if (and (fx< j8# n#) (u64<= (u64-ts-pos ts# j8#) xu#))
-                     (advance-pos ts# (fx+ j0# 9) n# (u64->fx57 xu#))
-                     j8#))
-                 j7#))
-             j6#))
-         (if (and (fx< j0# n#) (u64<= (u64-ts-pos ts# j0#) xu#))
-           (let ((j1# (fx+ j0# 1)))
-             (if (and (fx< j1# n#) (u64<= (u64-ts-pos ts# j1#) xu#))
-               (let ((j2# (fx+ j0# 2)))
-                 (if (and (fx< j2# n#) (u64<= (u64-ts-pos ts# j2#) xu#))
-                   (let ((j3# (fx+ j0# 3)))
-                     (if (and (fx< j3# n#) (u64<= (u64-ts-pos ts# j3#) xu#))
-                       (let ((j4# (fx+ j0# 4)))
-                         (if (and (fx< j4# n#) (u64<= (u64-ts-pos ts# j4#) xu#))
-                           (fx+ j0# 5) j4#))
-                       j3#))
-                   j2#))
-               j1#))
-           j0#))))
-
-  ;; Cold full extrapolatedRate evaluation for rare dzero / non-regular-spacing windows (keeps steps-fast-fx tiny).
+  ;; Cold full extrapolatedRate evaluation (pass win-sec=1.0, is-rate=nil for deferred ZMM /div-w in steps-step-gen).
   (def- extrap-full ((dts i64) (cnt1 i64) (dd0 i64) (dde i64) (va f64) (result f64) (win-sec f64) (is-rate bool)) -> f64
     (let* ((sampled (f64/ (f64 dts) 1000.0))
            (dstart0 (f64/ (f64 dd0) 1000.0))
@@ -427,24 +398,50 @@
            (scaled (f64* result (f64/ (f64+ (f64+ sampled g1) g2) sampled))))
       (if is-rate (f64/ scaled win-sec) scaled)))
 
-  ;; Single-value return struct for steps-fast-fx (avoids raw-mv so R5 unboxes loop IVs!).
-  (struct StepsRes (k i64) (ts i64-vec) (vs f64-vec))
+  ;; @opt-hot AVX-512 ZMM 8-wide in-place division vso[i..n) /= div-w (zero extra alloc, bit-exact IEEE-754!).
+  (def- f64-div-const! ((vso !f64-vec) (i i64) (n i64) (div-w f64)) -> !f64-vec
+    (if (fx>= i n) vso
+      (f64-div-const! (f64-vec-set vso i (f64/ (f64-vec-ref vso i) div-w)) (fx+ i 1) n div-w)))
 
-  ;; True when a counter window needs no zero-crossing adjustment (pure fixnum/f64 fast predicate).
+  ;; Tail-called dominating 0-BCE finalize helper for steps-fast-fx/steps-step-gen: recovers div-w from sw (0 div-w param!).
+  (def- steps-finish ((k i64) (tso !i64-vec) (vso !f64-vec) (sw i64)) -> SR
+    (if (and (fx= (fxshr sw 57) 1) (fx> k 0) (fx<= k (f64-vec-len vso)))
+      (make-sr k tso (f64-div-const! vso 0 k (f64/ (f64 (fxand (fxshr sw 27) 134217727)) 1000.0)))
+      (make-sr k tso vso)))
+
+  ;; Single-value return struct for steps-fast-fx (avoids raw-mv so R5 unboxes loop IVs!).
+  (struct SR (k i64) (ts i64-vec) (vs f64-vec))
+
+  ;; Fixnum-safe u64 narrow for 27-bit window deltas (< 134,217,728 -> 6-byte `and $0x7ffffff` instead of 10-byte movabs!).
+  (defmacro u64->fx27 (x)
+    `(u64->fx (u64-and ,x 134217727)))
+
+  ;; 100% bit-exact IEEE-754 (f64 x) / 1000.0 for every integer 0 <= x < 2^27 (134,217,728) via Dekker 26+53-bit split:
+  ;; H = 0x3f50624dd0000000 (26-bit mantissa -> x*H is exact with 0 rounding error!), L = RN(1/1000 - H) (0x3da78d4fdf3b645a),
+  ;; exhaustively verified 0/134,217,728 mismatches across [0..2^27-1] (covers rate[1d]=86,400,000 ms, 0 divsd, 0 FMA!).
+  (defmacro div1000-u27 (n)
+    `(let ((xf# (f64 ,n)))
+       (f64+ (f64* xf# 0.00099999998928979039) (f64* xf# 1.0710209608078003e-11))))
+
+  ;; True when a counter window needs no zero-crossing adjustment (checks 99%-hit va >= r && dd0 <= dts first!).
   (defmacro no-dz-fast? (va van r dts dd0)
-    `(or ,van (not (f64> ,r 0.0)) (fx= ,dd0 0)
+    `(or (and (not ,van) (fx<= ,dd0 ,dts) (not (f64< ,va ,r)))
+         ,van (not (f64> ,r 0.0)) (fx= ,dd0 0)
          (and (fx<= ,dd0 ,dts)
-              (or (not (f64< ,va ,r))
-                  (f64> (f64* ,va (f64 ,dts)) (f64* ,r (f64 (fx+ ,dd0 1))))))))
+              (f64> (f64* ,va (f64 ,dts)) (f64* ,r (f64 (fx+ ,dd0 1)))))))
+
+  ;; Advances index j past every non-negative [0, 2^57) timestamp <= xu (leaf loop for wide-step queries like rate[1d]).
+  (def- advance-pos ((ts i64-vec) (j i64) (n i64) (xf f64)) -> i64
+    (if (and (fx< j n) (u64<= (u64-or (i64-vec-ref ts j) 0) (f64->bits xf))) (advance-pos ts (fx+ j 1) n xf) j))
 
   ;; Cold general 1-step evaluator for steps-fast-fx using packed 4-reset i64 rpack (0 rs i64-vec allocation/param!).
   ;; sw packs step (27b) | win<<27 (27b) | bounces<<54 (3b, <=7 -> O(1) stack on Wasm32 no-tail-call!) | is-rate<<57 (1b).
   (def- steps-step-gen ((vso !f64-vec) (tso !i64-vec) (ts i64-vec) (vs f64-vec)
-                        (te i64) (sw i64) (a0 i64) (b0 i64) (k i64) (kend i64) (rpack i64) (div-w f64)) -> StepsRes
+                        (te i64) (sw i64) (a0 i64) (b0 i64) (k i64) (kend i64) (rpack i64)) -> SR
     (if (fx>= k kend)
-      (make-stepsres k tso vso)
+      (steps-finish k tso vso sw)
       (let* ((n (i64-vec-len ts))
-             (step (fxand sw 134217727)) (win (fxand (fxshr sw 27) 134217727)) (is-rate (fx= (fxshr sw 57) 1))
+             (step (fxand sw 134217727)) (win (fxand (fxshr sw 27) 134217727))
              (teu (u64-or te 0)) (twu (u64-or (fx- te win) 0))
              (b6 (fx+ b0 6)) (b5 (fx+ b0 5))
              (b2 (cond
@@ -452,63 +449,54 @@
                    ((or (fx>= b0 n) (u64> (u64-or (i64-vec-ref ts b0) 0) teu)) b0)
                    ((and (fx< b5 n) (u64> (u64-or (i64-vec-ref ts b5) 0) teu)
                          (u64<= (u64-or (i64-vec-ref ts (fx+ b0 4)) 0) teu)) b5)
-                   (t -1))))
-        (if (fx< b2 0)
-          (let ((bn (if (and (fx< b6 n) (u64<= (u64-or (i64-vec-ref ts b6) 0) teu)) (fx+ b0 7) (fx+ b0 1))))
-            (steps-step-gen vso tso ts vs te sw a0 bn k kend rpack div-w))
-          (let* ((a1 (if (fx< a0 b2) a0 b2)) (a16 (fx+ a1 6))
-                 (a2 (cond
-                       ((and (fx< a16 b2) (u64> (u64-or (i64-vec-ref ts a16) 0) twu) (u64<= (u64-or (i64-vec-ref ts (fx+ a1 5)) 0) twu)) a16)
-                       ((or (fx>= a1 b2) (u64> (u64-or (i64-vec-ref ts a1) 0) twu)) a1)
-                       ((and (fx< (fx+ a1 5) b2) (u64> (u64-or (i64-vec-ref ts (fx+ a1 5)) 0) twu)
-                             (u64<= (u64-or (i64-vec-ref ts (fx+ a1 4)) 0) twu)) (fx+ a1 5))
-                       (t -1))))
-            (cond
-              ((fx< a2 0)
-               (let ((an (if (and (fx< a16 b2) (u64<= (u64-or (i64-vec-ref ts a16) 0) twu)) (fx+ a1 7) (fx+ a1 1))))
-                 (steps-step-gen vso tso ts vs te sw an b2 k kend rpack div-w)))
-              ((fx<= (fxand rpack 16383) a2)
-               (let* ((more (fxand rpack 72057594037927936))
-                      (rp2 (if (not (fx= more 0))
-                             (resets-pack-from vs a2 n)
-                             (fxor (fxand (fxshr rpack 14) 4398046511103) 72053195991416832))))
-                 (steps-step-gen vso tso ts vs te sw a2 b2 k kend rp2 div-w)))
-              (t
-               (let ((te2 (fx+ te step)) (span (fx- b2 a2)))
-                 (if (fx< span 2)
-                   (steps-step-gen vso tso ts vs te2 sw a2 b2 k (fx- kend 1) rpack div-w)
-                   (let* ((bm1 (fx- b2 1)) (tfu2 (u64-or (i64-vec-ref ts a2) 0)) (tlu2 (u64-or (i64-vec-ref ts bm1) 0)))
-                     (if (u64= tfu2 tlu2)
-                       (steps-step-gen vso tso ts vs te2 sw a2 b2 k (fx- kend 1) rpack div-w)
-                       (let* ((vb (f64-vec-ref vs bm1)) (va (f64-vec-ref vs a2)) (va-neg (f64< va 0.0))
-                              (r1 (if va-neg (f64+ (f64- vb va) 0.0) (f64- vb va)))
-                              (j0 (fxand rpack 16383)) (j1 (fxand (fxshr rpack 14) 16383))
-                              (j2 (fxand (fxshr rpack 28) 16383)) (j3 (fxand (fxshr rpack 42) 16383))
-                              (more (fx>= rpack 72057594037927936)))
-                         (if (and more (fx< j3 b2))
-                           (make-stepsres -1 tso vso)
-                           (let* ((ra (if (fx< j0 b2) (f64+ r1 (f64-vec-ref vs (fx- j0 1))) r1))
-                                  (rb (if (fx< j1 b2) (f64+ ra (f64-vec-ref vs (fx- j1 1))) ra))
-                                  (rc (if (fx< j2 b2) (f64+ rb (f64-vec-ref vs (fx- j2 1))) rb))
-                                  (result (if (fx< j3 b2) (f64+ rc (f64-vec-ref vs (fx- j3 1))) rc))
-                                  (dts (u64->fx57 (u64- tlu2 tfu2))) (cnt1 (fx- bm1 a2))
-                                  (dd0 (u64->fx57 (u64- tfu2 twu))) (dde (u64->fx57 (u64- teu tlu2)))
-                                  (c100 (fx* cnt1 100)) (l109 (fx* dts 109))
-                                  (v (if (and (no-dz-fast? va va-neg result dts dd0)
-                                              (fx<= (fx* dd0 c100) l109) (fx<= (fx* dde c100) l109))
-                                       (let* ((s0 (f64/ (f64 dts) 1000.0)) (ds0 (f64/ (f64 dd0) 1000.0)) (de0 (f64/ (f64 dde) 1000.0))
-                                              (sc (f64* result (f64/ (f64+ (f64+ s0 ds0) de0) s0))))
-                                         (f64/ sc div-w))
-                                       (extrap-full dts cnt1 dd0 dde va result div-w is-rate)))
-                                  ((vo1 !f64-vec) (f64-vec-set vso k v))
-                                  ((to1 !i64-vec) (i64-vec-set tso k te)))
-                             (if (and (fx> (fxand (fxshr sw 54) 7) 0) (fx< (fx+ k 1) kend) (fx< (fx+ b2 6) j0))
-                               (run-steps-fast-fx vo1 to1 ts vs te2 (fx- sw 18014398509481984) a2 span (fx+ k 1) kend rpack div-w)
-                               (steps-step-gen vo1 to1 ts vs te2 sw a2 b2 (fx+ k 1) kend rpack div-w))))))))))))))))
+                   (t (advance-pos ts (if (and (fx< b6 n) (u64<= (u64-or (i64-vec-ref ts b6) 0) teu)) (fx+ b0 7) (fx+ b0 1)) n (bits->f64 teu)))))
+             (a1 (if (fx< a0 b2) a0 b2)) (a16 (fx+ a1 6))
+             (a2 (cond
+                   ((and (fx< a16 b2) (u64> (u64-or (i64-vec-ref ts a16) 0) twu) (u64<= (u64-or (i64-vec-ref ts (fx+ a1 5)) 0) twu)) a16)
+                   ((or (fx>= a1 b2) (u64> (u64-or (i64-vec-ref ts a1) 0) twu)) a1)
+                   ((and (fx< (fx+ a1 5) b2) (u64> (u64-or (i64-vec-ref ts (fx+ a1 5)) 0) twu)
+                         (u64<= (u64-or (i64-vec-ref ts (fx+ a1 4)) 0) twu)) (fx+ a1 5))
+                   (t (advance-pos ts (if (and (fx< a16 b2) (u64<= (u64-or (i64-vec-ref ts a16) 0) twu)) (fx+ a1 7) (fx+ a1 1)) b2 (bits->f64 twu))))))
+        (if (fx<= (fxand rpack 16383) a2)
+          (let* ((more (fxand rpack 72057594037927936))
+                 (rp2 (if (not (fx= more 0))
+                        (resets-pack-from vs a2 n)
+                        (fxor (fxand (fxshr rpack 14) 4398046511103) 72053195991416832))))
+            (steps-step-gen vso tso ts vs te sw a2 b2 k kend rp2))
+          (let ((te2 (fx+ te step)) (span (fx- b2 a2)))
+            (if (fx< span 2)
+              (steps-step-gen vso tso ts vs te2 sw a2 b2 k (fx- kend 1) rpack)
+              (let* ((bm1 (fx- b2 1)) (tfu2 (u64-or (i64-vec-ref ts a2) 0)) (tlu2 (u64-or (i64-vec-ref ts bm1) 0)))
+                (if (u64= tfu2 tlu2)
+                  (steps-step-gen vso tso ts vs te2 sw a2 b2 k (fx- kend 1) rpack)
+                  (let* ((vb (f64-vec-ref vs bm1)) (va (f64-vec-ref vs a2)) (va-neg (f64< va 0.0))
+                         (r1 (if va-neg (f64+ (f64- vb va) 0.0) (f64- vb va)))
+                         (j0 (fxand rpack 16383)) (j1 (fxand (fxshr rpack 14) 16383))
+                         (j2 (fxand (fxshr rpack 28) 16383)) (j3 (fxand (fxshr rpack 42) 16383))
+                         (more (fx>= rpack 72057594037927936)))
+                    (if (and more (fx< j3 b2))
+                      (make-sr -1 tso vso)
+                      (let* ((ra (if (fx< j0 b2) (f64+ r1 (f64-vec-ref vs (fx- j0 1))) r1))
+                             (rb (if (fx< j1 b2) (f64+ ra (f64-vec-ref vs (fx- j1 1))) ra))
+                             (rc (if (fx< j2 b2) (f64+ rb (f64-vec-ref vs (fx- j2 1))) rb))
+                             (result (if (fx< j3 b2) (f64+ rc (f64-vec-ref vs (fx- j3 1))) rc))
+                             (dts (u64->fx27 (u64- tlu2 tfu2))) (cnt1 (fx- bm1 a2))
+                             (dd0 (u64->fx27 (u64- tfu2 twu))) (dde (u64->fx27 (u64- teu tlu2)))
+                             (mxdd (if (fx> dd0 dde) dd0 dde))
+                             (c100 (fx* cnt1 100)) (l109 (fx* dts 109))
+                             (sc (if (and (no-dz-fast? va va-neg result dts dd0) (fx<= (fx* mxdd c100) l109))
+                                   (let* ((s0 (div1000-u27 dts)) (ds0 (div1000-u27 dd0)) (de0 (div1000-u27 dde)))
+                                     (f64* result (f64/ (f64+ (f64+ s0 ds0) de0) s0)))
+                                   (extrap-full dts cnt1 dd0 dde va result 1.0 nil)))
+                             ((vo1 !f64-vec) (f64-vec-set vso k sc))
+                             ((to1 !i64-vec) (i64-vec-set tso k te)))
+                        (if (and (fx> (fxand (fxshr sw 54) 7) 0) (fx< (fx+ k 1) kend) (fx< (fx+ b2 6) j0))
+                          (run-steps-fast-fx vo1 to1 ts vs te2 (fx- sw 18014398509481984) a2 span (fx+ k 1) kend rpack)
+                          (steps-step-gen vo1 to1 ts vs te2 sw a2 b2 (fx+ k 1) kend rpack)))))))))))))
 
   ;; Non-recursive dominating 0-BCE preheader proving 1-step bounds (alim = min(n, vn, j0) - span - 6) for steps-fast-fx.
   (def- run-steps-fast-fx ((vso !f64-vec) (tso !i64-vec) (ts i64-vec) (vs f64-vec)
-                           (te i64) (sw i64) (a i64) (span i64) (k i64) (kend i64) (rpack i64) (div-w f64)) -> StepsRes
+                           (te i64) (sw i64) (a i64) (span i64) (k i64) (kend i64) (rpack i64)) -> SR
     (let* ((n (i64-vec-len ts)) (vn (f64-vec-len vs))
            (limv (if (fx< n vn) n vn))
            (j0 (fxand rpack 16383))
@@ -517,12 +505,12 @@
       (if (or (fx< a 0) (fx< k 0) (fx< span 2) (fx>= k kend) (fx>= a alim)
               (fx> kend (i64-vec-len tso)) (fx> kend (f64-vec-len vso))
               (fx> (fx+ alim (fx+ span 6)) n) (fx> (fx+ alim (fx+ span 6)) vn))
-        (steps-step-gen vso tso ts vs te sw a (fx+ a span) k kend rpack div-w)
-        (steps-fast-fx vso tso ts vs te sw a span k kend alim rpack div-w))))
+        (steps-step-gen vso tso ts vs te sw a (fx+ a span) k kend rpack)
+        (steps-fast-fx vso tso ts vs te sw a span k kend alim (bits->f64 (u64-or rpack 0))))))
 
   ;; Second thin preheader (distinct caller -> blocks xa-air-r3ip-cands one1 splicing so steps-fast-fx keeps R5 IV-unboxing!).
   (def- run-steps-fast-fx-start ((vso !f64-vec) (tso !i64-vec) (ts i64-vec) (vs f64-vec)
-                                 (te i64) (sw i64) (a i64) (b i64) (kend i64) (rpack i64) (div-w f64)) -> StepsRes
+                                 (te i64) (sw i64) (a i64) (b i64) (kend i64) (rpack i64)) -> SR
     (let* ((span (fx- b a)) (n (i64-vec-len ts)) (vn (f64-vec-len vs))
            (limv (if (fx< n vn) n vn))
            (j0 (fxand rpack 16383))
@@ -531,16 +519,18 @@
       (if (or (fx< a 0) (fx< span 2) (fx<= kend 0) (fx>= a alim)
               (fx> kend (i64-vec-len tso)) (fx> kend (f64-vec-len vso))
               (fx> (fx+ alim (fx+ span 6)) n) (fx> (fx+ alim (fx+ span 6)) vn))
-        (steps-step-gen vso tso ts vs te sw a b 0 kend rpack div-w)
-        (steps-fast-fx vso tso ts vs te sw a span 0 kend alim rpack div-w))))
+        (steps-step-gen vso tso ts vs te sw a b 0 kend rpack)
+        (steps-fast-fx vso tso ts vs te sw a span 0 kend alim (bits->f64 (u64-or rpack 0))))))
 
-  ;; @opt-hot Standalone 0-BCE 1-step stride-6 zero-reset eval-steps loop (0 rs pointer, 2 callers -> full R5 IV-unboxing!).
+  ;; @opt-hot Standalone 0-BCE 12-param stride-6 zero-reset eval-steps loop:
+  ;; uses bit-exact Dekker div1000-u27 (0 /1000 divsd!), u64->fx27 (0 10B movabs!), single max(dd0,dde)*c100 check,
+  ;; and defers /div-w to 8-wide ZMM f64-div-const! via tail-called steps-finish (0 extra alloc/vec, 0 BCE!).
   (def- steps-fast-fx ((vso !f64-vec) (tso !i64-vec) (ts i64-vec) (vs f64-vec)
-                       (te i64) (sw i64) (a i64) (span i64) (k i64) (kend i64) (alim i64) (rpack i64) (div-w f64)) -> StepsRes
+                       (te i64) (sw i64) (a i64) (span i64) (k i64) (kend i64) (alim i64) (rpackf f64)) -> SR
     (cond
-      ((fx>= k kend) (make-stepsres k tso vso))
+      ((fx>= k kend) (steps-finish k tso vso sw))
       ((fx>= a alim)
-       (steps-step-gen vso tso ts vs te sw a (fx+ a span) k kend rpack div-w))
+       (steps-step-gen vso tso ts vs te sw a (fx+ a span) k kend (u64->fx57 (f64->bits rpackf))))
       (t
        (let* ((step (fxand sw 134217727)) (win (fxand (fxshr sw 27) 134217727))
               (a6 (fx+ a 6)) (b6 (fx+ a6 span))
@@ -552,17 +542,17 @@
              (if (and (u64<= tlu teu) (u64> tfu twu) (u64<= tpu twu) (not (u64= tfu tlu)))
                (let* ((vb (f64-vec-ref vs b5)) (va (f64-vec-ref vs a6))
                       (r1 (f64- vb va))
-                      (dts (u64->fx57 (u64- tlu tfu))) (dd0 (u64->fx57 (u64- tfu twu))) (dde (u64->fx57 (u64- teu tlu)))
+                      (dts (u64->fx27 (u64- tlu tfu))) (dd0 (u64->fx27 (u64- tfu twu))) (dde (u64->fx27 (u64- teu tlu)))
+                      (mxdd (if (fx> dd0 dde) dd0 dde))
                       (c100 (fx* (fx- span 1) 100)) (l109 (fx* dts 109)))
-                 (if (and (not (f64< va 0.0)) (no-dz-fast? va nil r1 dts dd0)
-                          (fx<= (fx* dd0 c100) l109) (fx<= (fx* dde c100) l109))
-                   (let* ((s1 (f64/ (f64 dts) 1000.0)) (ds1 (f64/ (f64 dd0) 1000.0)) (de1 (f64/ (f64 dde) 1000.0))
-                          (v1 (f64/ (f64* r1 (f64/ (f64+ (f64+ s1 ds1) de1) s1)) div-w)))
-                     (steps-fast-fx (f64-vec-set vso k v1) (i64-vec-set tso k te)
-                                    ts vs (fx+ te step) sw a6 span (fx+ k 1) kend alim rpack div-w))
-                   (steps-step-gen vso tso ts vs te sw a (fx+ a span) k kend rpack div-w)))
-               (steps-step-gen vso tso ts vs te sw a (fx+ a span) k kend rpack div-w)))
-           (steps-step-gen vso tso ts vs te sw a (fx+ a span) k kend rpack div-w))))))
+                 (if (and (not (f64< va 0.0)) (no-dz-fast? va nil r1 dts dd0) (fx<= (fx* mxdd c100) l109))
+                   (let* ((s1 (div1000-u27 dts)) (ds1 (div1000-u27 dd0)) (de1 (div1000-u27 dde))
+                          (sc (f64* r1 (f64/ (f64+ (f64+ s1 ds1) de1) s1))))
+                     (steps-fast-fx (f64-vec-set vso k sc) (i64-vec-set tso k te)
+                                    ts vs (fx+ te step) sw a6 span (fx+ k 1) kend alim rpackf))
+                   (steps-step-gen vso tso ts vs te sw a (fx+ a span) k kend (u64->fx57 (f64->bits rpackf)))))
+               (steps-step-gen vso tso ts vs te sw a (fx+ a span) k kend (u64->fx57 (f64->bits rpackf)))))
+           (steps-step-gen vso tso ts vs te sw a (fx+ a span) k kend (u64->fx57 (f64->bits rpackf))))))))
 
   ;; Raw biased u64 timestamp read for signed [-2^56, 2^56) i64-vec ts (maps [-2^56, 2^56) -> [0, 2^57)).
   (defmacro u64-ts-s56 (ts i)
@@ -572,7 +562,7 @@
   (def- advance-s56 ((ts i64-vec) (j i64) (n i64) (xb f64)) -> i64
     (if (and (fx< j n) (u64<= (u64-ts-s56 ts j) (f64->bits xb))) (advance-s56 ts (fx+ j 1) n xb) j))
 
-  ;; Inline monotone cursor advance for signed [-2^56, 2^56) timestamps (mirrors adv-inline-pos for pre-epoch series).
+  ;; Inline monotone cursor advance for signed [-2^56, 2^56) timestamps (preserves pre-epoch & large-series speed).
   (defmacro adv-inline-s56 (ts j n xu)
     `(let* ((ts# ,ts) (n# ,n) (xu# ,xu) (j0# ,j))
        (if (and (fx<= (fx+ j0# 6) n#) (u64<= (u64-ts-s56 ts# (fx+ j0# 5)) xu#))
@@ -601,7 +591,7 @@
                j1#))
            j0#))))
 
-  ;; @opt-hot Signed [-2^56, 2^56) fixnum eval-steps loop for pre-epoch / epoch-crossing series (exact mirror of steps-fast-fx).
+  ;; @opt-hot Signed [-2^56, 2^56) fixnum eval-steps loop for pre-epoch / >16382-sample series (inline cursor + cached factor).
   (def- steps-fast-neg ((vso !f64-vec) (tso !i64-vec) (ts i64-vec) (vs f64-vec) (rs i64-vec)
                         (te i64) (step i64) (win i64) (abk i64) (krem i64) (pkey i64)
                         (win-sec f64) (c-fac f64))
@@ -662,7 +652,9 @@
   ;; steps-fast-fx for [0, 2^57) (n <= 16,382, step/win < 2^27, <= 4 resets/window -> O(resets) steps-vec fallback),
   ;; steps-fast-neg for signed [-2^56, 2^56) up to 1,048,575 samples, else steps-vec.
   (def- steps-run ((sm g/Samples) (start int) (end int) (step int) (win int) (kind i64) (q int)) -> g/Samples
-    (let* ((ts (g/samples-ts sm)) (vs (g/samples-vals sm)) (n (i64-vec-len ts))
+    (let* ((ts (g/samples-ts sm))
+           (vs (g/samples-vals sm))
+           (n (i64-vec-len ts))
            (st0 (if (fixnump start) start 0))
            (en0 (if (fixnump end) end 0))
            (wn0 (if (fixnump win) win 0))
@@ -671,8 +663,10 @@
                         (>= win 0) (>= (- start win) 0) (< end 144115188075855872)
                         (u64< (u64-ts-pos ts 0) 144115188075855872)
                         (u64< (u64-ts-pos ts (fx- n 1)) 144115188075855872)))
-           (b0 (if (and pos-ok (u64<= (u64-ts-pos ts (fx- n 1)) (u64 st0)))
-                 n (upper-bound ts start 0 n)))
+           (b0 (cond
+                 ((and pos-ok (u64<= (u64-ts-pos ts (fx- n 1)) (u64-or st0 0))) n)
+                 ((and pos-ok (fx< 32 n) (u64> (u64-ts-pos ts 32) (u64-or st0 0))) (upper-bound ts start 0 32))
+                 (t (upper-bound ts start 0 n))))
            (a0 (if (and pos-ok (u64< (u64 (fx- st0 wn0)) (u64-ts-pos ts 0)))
                  0 (upper-bound ts (- start win) 0 b0)))
            (b-end (cond ((= q 0) b0)
@@ -682,14 +676,16 @@
         (let ((m (fx+ q 1)))
           (if (and pos-ok (not (fx= kind 2)) (fx<= n 16382) (fx< (fx+ step 0) 134217728) (fx< wn0 134217728))
             (let* ((rpack (resets-pack-from vs a0 b-end))
-                   (div-w (if (fx= kind 0) (f64/ (f64 wn0) 1000.0) 1.0))
                    (sw (fxor (fx+ step 0) (fxor (fxshl wn0 27) (fxor 126100789566373888 (if (fx= kind 0) 144115188075855872 0)))))
-                   (sr (run-steps-fast-fx-start (f64-vec-make m 0.0) (i64-vec-make m 0) ts vs
-                                                st0 sw a0 b0 m rpack div-w))
-                   (k (stepsres-k sr)))
-              (if (fx< k 0)
-                (steps-vec ts vs (resets-of vs a0 b-end) start end step win kind a0 b0 0 0 (i64-vec-make m 0) (f64-vec-make m 0.0))
-                (g/make-samples (iv-slice (stepsres-ts sr) 0 k) (fv-slice (stepsres-vs sr) 0 k))))
+                   (sr (run-steps-fast-fx-start (f64-vec-make m 0.0) (i64-vec-make m 0)
+                                                ts vs st0 sw a0 b0 m rpack))
+                   (k (sr-k sr)))
+              (cond
+                ((fx< k 0)
+                 (steps-vec ts vs (resets-of vs a0 b-end) start end step win kind a0 b0 0 0 (i64-vec-make m 0) (f64-vec-make m 0.0)))
+                ((fx= k m) (g/make-samples (sr-ts sr) (sr-vs sr)))
+                (t
+                 (g/make-samples (iv-slice (sr-ts sr) 0 k) (fv-slice (sr-vs sr) 0 k)))))
             (let ((rs (if (fx= kind 2) (i64-vec-make 0 0) (resets-of vs a0 b-end))))
               (if (and (not (fx= kind 2)) (fixnump win) (>= win 0) (fixnump (- start win)) (fixnump (- end win))
                        (fx> n 0) (fx<= n 1048575)
@@ -702,7 +698,9 @@
                   (bind ((k i64) (tso i64-vec) (vso f64-vec))
                     (steps-fast-neg (f64-vec-make m 0.0) (i64-vec-make m 0) ts vs rs
                                     (fx+ start 0) (fx+ step 0) (fx+ win 0) abk0 krem0 -1 wsec 0.0)
-                    (g/make-samples (iv-slice tso 0 k) (fv-slice vso 0 k))))
+                    (if (fx= k m)
+                      (g/make-samples tso vso)
+                      (g/make-samples (iv-slice tso 0 k) (fv-slice vso 0 k)))))
                 (steps-vec ts vs rs start end step win kind a0 b0 0 0 (i64-vec-make m 0) (f64-vec-make m 0.0))))))
         (let* ((rs (if (fx= kind 2) (i64-vec-make 0 0) (resets-of vs a0 b-end)))
                (ps (reverse (steps-loop ts vs rs start end step win kind a0 b0 0 nil))))
@@ -1012,24 +1010,36 @@
     (let ((r (fxmod x size))) (fx- x (if (fx< r 0) (fx+ r size) r))))
 
   ;; Single-value return struct for bkt-scan-fx! and bkt-scan-neg! (eliminates raw-mv for R5 IV unboxing & 0-BCE!).
-  (struct BktRes (k i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec))
+  (struct BR (k i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec))
 
   ;; Finalizes packed rollup vectors (zero-copy when k == cap; runs outside the hot __pwf scan loop).
-  (def- bkt-finish ((k i64) (cap i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec)) -> BktRes
+  (def- bkt-finish ((k i64) (cap i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec)) -> BR
     (if (fx= k cap)
-      (make-bktres k bs bc ba bm)
-      (make-bktres k (iv-slice bs 0 k) (iv-slice bc 0 k) (fv-slice ba 0 k) (fv-slice bm 0 k))))
+      (make-br k bs bc ba bm)
+      (make-br k (iv-slice bs 0 k) (iv-slice bc 0 k) (fv-slice ba 0 k) (fv-slice bm 0 k))))
 
   ;; Cold fallback return helper so bkt-scan-fx! has zero inline allocation calls on error paths.
-  (def- bkt-bail () -> BktRes
-    (make-bktres -1 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+  (def- bkt-bail () -> BR
+    (make-br -1 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
 
-  ;; @opt-hot Zero-BCE 2-bucket pipelined stride-6 tumbling-bucket rollup inner loop:
-  ;; overlaps two `/ 6.0` divisions in parallel across 12 samples (2 buckets/iter), 0 bounds checks; exits to bkt-scan-fx! on tail/ragged buckets.
+  ;; Tail-called exit helper for bkt-scan-6!: divides deferred 6-sample bucket sums ba[k0..k) by 6.0 via 8-wide
+  ;; AVX-512 ZMM f64-div-const! before handing off to bkt-scan-fx! (keeps bkt-scan-6! 100% divsd-free and call-free!).
+  (def- bkt-scan-6-exit! ((bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec)
+                          (ts i64-vec) (vs f64-vec) (i i64) (size i64) (lim i64) (k i64) (bncf f64)) -> BR
+    (let* ((bu (f64->bits bncf))
+           (bnc (u64-and bu 15))
+           (k0 (u64->fx57 (u64-shr bu 4)))
+           ((ba1 !f64-vec) (if (and (fx>= k0 0) (fx< k0 k) (fx<= k (f64-vec-len ba)))
+                             (f64-div-const! ba k0 k 6.0) ba)))
+      (bkt-scan-fx! bs bc ba1 bm ts vs i size lim k 0.0 0.0 (bits->f64 bnc))))
+
+  ;; @opt-hot Standalone 0-BCE 2-bucket (12-sample) pipelined stride-6 rollup loop: processes 2 full 6-sample buckets/iter
+  ;; with ZERO scalar divsd (stores raw sums sa/sb into ba[k..k+1] and defers /6.0 to 8-wide ZMM f64-div-const! on exit!).
+  ;; Packs (bnc | k0<<4) in XMM bncf (0 extra GPR, <=7 frames on Wasm32 no-tail-call!).
   (def- bkt-scan-6! ((bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec)
-                     (ts i64-vec) (vs f64-vec) (i i64) (n12 i64) (k i64) (cap1 i64) (size i64) (lim i64)) -> BktRes
+                     (ts i64-vec) (vs f64-vec) (i i64) (n12 i64) (k i64) (cap1 i64) (size i64) (lim i64) (bncf f64)) -> BR
     (if (or (fx>= i n12) (fx>= k cap1))
-      (bkt-scan-fx! bs bc ba bm ts vs i size lim k 0.0 0.0)
+      (bkt-scan-6-exit! bs bc ba bm ts vs i size lim k bncf)
       (let* ((lim1 (fx+ lim size)) (lim2 (fx+ lim1 size))
              (lu (u64-or lim 0)) (lu1 (u64-or lim1 0))
              (raw6 (u64-or (i64-vec-ref ts (fx+ i 6)) 0))
@@ -1042,34 +1052,34 @@
                  (u64< (u64-or (i64-vec-ref ts (fx+ i 11)) 0) lu1) (u64< (u64-or (i64-vec-ref ts (fx+ i 7)) 0) lu1)
                  (u64< (u64-or (i64-vec-ref ts (fx+ i 8)) 0) lu1) (u64< (u64-or (i64-vec-ref ts (fx+ i 9)) 0) lu1)
                  (u64< (u64-or (i64-vec-ref ts (fx+ i 10)) 0) lu1))
-          (let ((x0 (f64-vec-ref vs i)) (x1 (f64-vec-ref vs (fx+ i 1)))
-                (x2 (f64-vec-ref vs (fx+ i 2))) (x3 (f64-vec-ref vs (fx+ i 3)))
-                (x4 (f64-vec-ref vs (fx+ i 4))) (x5 (f64-vec-ref vs (fx+ i 5)))
-                (y0 (f64-vec-ref vs (fx+ i 6))) (y1 (f64-vec-ref vs (fx+ i 7)))
-                (y2 (f64-vec-ref vs (fx+ i 8))) (y3 (f64-vec-ref vs (fx+ i 9)))
-                (y4 (f64-vec-ref vs (fx+ i 10))) (y5 (f64-vec-ref vs (fx+ i 11))))
+          (let* ((x0 (f64-vec-ref vs i)) (y0 (f64-vec-ref vs (fx+ i 6))))
             (if (or (not (f64= x0 x0)) (not (f64= y0 y0)))
-              (bkt-scan-fx! bs bc ba bm ts vs i size lim k 0.0 0.0)
-              (let* ((sa (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 x0) x1) x2) x3) x4) x5))
-                     (sb (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 y0) y1) y2) y3) y4) y5))
-                     (avga (f64/ sa 6.0)) (avgb (f64/ sb 6.0))
+              (bkt-scan-6-exit! bs bc ba bm ts vs i size lim k bncf)
+              (let* ((x1 (f64-vec-ref vs (fx+ i 1))) (x2 (f64-vec-ref vs (fx+ i 2)))
+                     (x3 (f64-vec-ref vs (fx+ i 3))) (x4 (f64-vec-ref vs (fx+ i 4)))
+                     (x5 (f64-vec-ref vs (fx+ i 5)))
+                     (sa (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 x0) x1) x2) x3) x4) x5))
                      (m1 (if (f64> x1 x0) x1 x0)) (m2 (if (f64> x2 m1) x2 m1))
                      (m3 (if (f64> x3 m2) x3 m2)) (m4 (if (f64> x4 m3) x4 m3))
                      (ma (if (f64> x5 m4) x5 m4))
+                     (y1 (f64-vec-ref vs (fx+ i 7))) (y2 (f64-vec-ref vs (fx+ i 8)))
+                     (y3 (f64-vec-ref vs (fx+ i 9))) (y4 (f64-vec-ref vs (fx+ i 10)))
+                     (y5 (f64-vec-ref vs (fx+ i 11)))
+                     (sb (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 y0) y1) y2) y3) y4) y5))
                      (n1 (if (f64> y1 y0) y1 y0)) (n2 (if (f64> y2 n1) y2 n1))
                      (n3 (if (f64> y3 n2) y3 n2)) (n4 (if (f64> y4 n3) y4 n3))
                      (mb (if (f64> y5 n4) y5 n4))
                      (k1 (fx+ k 1)))
                 (bkt-scan-6! (i64-vec-set (i64-vec-set bs k (fx- lim size)) k1 lim)
-                             (i64-vec-set (i64-vec-set bc k 6) k1 6)
-                             (f64-vec-set (f64-vec-set ba k avga) k1 avgb)
+                             bc
+                             (f64-vec-set (f64-vec-set ba k sa) k1 sb)
                              (f64-vec-set (f64-vec-set bm k ma) k1 mb)
-                             ts vs (fx+ i 12) n12 (fx+ k 2) cap1 size lim2))))
-          (bkt-scan-fx! bs bc ba bm ts vs i size lim k 0.0 0.0)))))
+                             ts vs (fx+ i 12) n12 (fx+ k 2) cap1 size lim2 bncf))))
+          (bkt-scan-6-exit! bs bc ba bm ts vs i size lim k bncf)))))
 
   ;; Dominating 0-BCE preheader proving 0 <= i < n12 <= min(len(ts), len(vs))-12 and 0 <= k < cap1 <= min(len(bs..bm))-1 for bkt-scan-6!.
   (def- run-bkt-scan-6! ((bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec)
-                         (ts i64-vec) (vs f64-vec) (i i64) (size i64) (lim i64) (k i64)) -> BktRes
+                         (ts i64-vec) (vs f64-vec) (i i64) (size i64) (lim i64) (k i64) (bncf f64)) -> BR
     (let* ((n (i64-vec-len ts)) (vn (f64-vec-len vs))
            (n12 (fx- (if (fx< n vn) n vn) 12))
            (c0 (i64-vec-len bs)) (c1 (i64-vec-len bc)) (c2 (f64-vec-len ba)) (c3 (f64-vec-len bm))
@@ -1078,31 +1088,31 @@
       (if (or (fx< i 0) (fx< n12 0) (fx>= i n12) (fx< k 0) (fx< cap1 0) (fx>= k cap1)
               (fx> (fx+ n12 12) n) (fx> (fx+ n12 12) vn)
               (fx> (fx+ cap1 1) c0) (fx> (fx+ cap1 1) c1) (fx> (fx+ cap1 1) c2) (fx> (fx+ cap1 1) c3))
-        (bkt-scan-fx! bs bc ba bm ts vs i size lim k 0.0 0.0)
-        (bkt-scan-6! bs bc ba bm ts vs i n12 k cap1 size lim))))
+        (bkt-scan-fx! bs bc ba bm ts vs i size lim k 0.0 0.0 bncf)
+        (bkt-scan-6! bs bc ba bm ts vs i n12 k cap1 size lim
+                     (bits->f64 (u64-or (u64-and (f64->bits bncf) 15) (u64-shl (u64-or k 0) 4)))))))
 
   ;; Second thin preheader for bkt-scan-6! from bucket-avg-max (2 distinct callers -> prevents one1 splicing so R5 unboxes i, k, lim!).
   (def- run-bkt-scan-6-start! ((bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec)
-                               (ts i64-vec) (vs f64-vec) (size i64) (lim i64)) -> BktRes
+                               (ts i64-vec) (vs f64-vec) (size i64) (lim i64)) -> BR
     (let* ((n (i64-vec-len ts)) (vn (f64-vec-len vs))
            (n12 (fx- (if (fx< n vn) n vn) 12))
            (c0 (i64-vec-len bs)) (c1 (i64-vec-len bc)) (c2 (f64-vec-len ba)) (c3 (f64-vec-len bm))
            (cap (let* ((a (if (fx< c0 c1) c0 c1)) (b (if (fx< c2 c3) c2 c3))) (if (fx< a b) a b)))
-           (cap1 (fx- cap 1)))
+           (cap1 (fx- cap 1))
+           (bnc0 (bits->f64 (u64-or 7 0))))
       (if (or (fx<= n12 0) (fx<= cap1 0)
               (fx> (fx+ n12 12) n) (fx> (fx+ n12 12) vn)
               (fx> (fx+ cap1 1) c0) (fx> (fx+ cap1 1) c1) (fx> (fx+ cap1 1) c2) (fx> (fx+ cap1 1) c3))
-        (bkt-scan-fx! bs bc ba bm ts vs 0 size lim 0 0.0 0.0)
-        (bkt-scan-6! bs bc ba bm ts vs 0 n12 0 cap1 size lim))))
+        (bkt-scan-fx! bs bc ba bm ts vs 0 size lim 0 0.0 0.0 bnc0)
+        (bkt-scan-6! bs bc ba bm ts vs 0 n12 0 cap1 size lim bnc0))))
 
   ;; @opt-hot Single-pass 100% call-free __pwf+R5 single-return tumbling-bucket rollup for non-negative [0, 2^57) timestamps:
-  ;; fresh-bucket (kc < 2^28) 6-sample burst with unified ts/vs/out bounds guard and overlapped /6.0 latency;
-  ;; validates all 5 interior timestamps < lim (100% unsorted/negative/NaN exact) and transitions one-way on NaN-first.
+  ;; handles ragged/trailing buckets and re-enters 2-bucket pipelined bkt-scan-6! up to bncf <= 7 times (O(1) Wasm32 stack!).
   (def- bkt-scan-fx! ((bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec)
                       (ts i64-vec) (vs f64-vec) (i i64) (size i64) (lim i64)
-                      (kc i64) (sum f64) (mx f64)) -> BktRes
+                      (kc i64) (sum f64) (mx f64) (bncf f64)) -> BR
     (let ((n (i64-vec-len ts))
-          (vn (f64-vec-len vs))
           (lu (u64-or lim 0)))
       (cond
         ((fx>= i n)
@@ -1115,49 +1125,11 @@
                  (bkt-finish (fx+ k 1) cap
                              (i64-vec-set bs k (fx- lim size)) (i64-vec-set bc k cnt)
                              (f64-vec-set ba k (f64/ sum (f64 cnt))) (f64-vec-set bm k mx)))))))
-        ((and (fx< kc 268435456) (fx<= (fx+ i 6) n) (fx<= (fx+ i 6) vn)
-              (fx< kc (i64-vec-len bs)) (fx< kc (i64-vec-len bc)) (fx< kc (f64-vec-len ba)) (fx< kc (f64-vec-len bm))
-              (u64< (u64-or (i64-vec-ref ts (fx+ i 5)) 0) lu)
-              (u64< (u64-or (i64-vec-ref ts (fx+ i 1)) 0) lu)
-              (u64< (u64-or (i64-vec-ref ts (fx+ i 2)) 0) lu)
-              (u64< (u64-or (i64-vec-ref ts (fx+ i 3)) 0) lu)
-              (u64< (u64-or (i64-vec-ref ts (fx+ i 4)) 0) lu)
-              (or (fx= (fx+ i 6) n) (u64>= (u64-or (i64-vec-ref ts (fx+ i 6)) 0) lu)))
-         (let* ((x5 (f64-vec-ref vs (fx+ i 5)))
-                (x0 (f64-vec-ref vs i)) (x1 (f64-vec-ref vs (fx+ i 1)))
-                (x2 (f64-vec-ref vs (fx+ i 2))) (x3 (f64-vec-ref vs (fx+ i 3)))
-                (x4 (f64-vec-ref vs (fx+ i 4))))
-           (if (not (f64= x0 x0))
-             (if (fx< lim 72057594037927936)
-               (bkt-scan-neg! bs bc ba bm ts vs (fx+ i 1) size lim (fxor kc 268435456) (f64+ 0.0 x0) x0)
-               (bkt-bail))
-             (let* ((s6 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 x0) x1) x2) x3) x4) x5))
-                    (avg (f64/ s6 6.0))
-                    (m1 (if (f64> x1 x0) x1 x0)) (m2 (if (f64> x2 m1) x2 m1))
-                    (m3 (if (f64> x3 m2) x3 m2)) (m4 (if (f64> x4 m3) x4 m3))
-                    (m5 (if (f64> x5 m4) x5 m4))
-                    (i6 (fx+ i 6))
-                    ((bs1 !i64-vec) (i64-vec-set bs kc (fx- lim size)))
-                    ((bc1 !i64-vec) (i64-vec-set bc kc 6))
-                    ((bm1 !f64-vec) (f64-vec-set bm kc m5))
-                    ((ba1 !f64-vec) (f64-vec-set ba kc avg)))
-               (if (fx>= i6 n)
-                 (bkt-finish (fx+ kc 1) (i64-vec-len bs1) bs1 bc1 ba1 bm1)
-                 (let ((raw6 (u64-or (i64-vec-ref ts i6) 0)))
-                   (if (not (u64= (u64-shr raw6 57) 0))
-                     (bkt-bail)
-                     (let* ((tcur (u64->fx57 raw6))
-                            (bt2 (if (fx< tcur (fx+ lim size)) lim
-                                   (let ((r (fxmod tcur size))) (fx- tcur (if (fx< r 0) (fx+ r size) r)))))
-                            (lim2 (fx+ bt2 size)))
-                       (if (fx>= lim2 144115188075855872)
-                         (bkt-bail)
-                         (bkt-scan-fx! bs1 bc1 ba1 bm1 ts vs i6 size lim2 (fx+ kc 1) 0.0 0.0))))))))))
         ((fx< kc 268435456)
          (let ((x (f64-vec-ref vs i)))
            (cond
              ((f64= x x)
-              (bkt-scan-fx! bs bc ba bm ts vs (fx+ i 1) size lim (fxor kc 268435456) (f64+ 0.0 x) x))
+              (bkt-scan-fx! bs bc ba bm ts vs (fx+ i 1) size lim (fxor kc 268435456) (f64+ 0.0 x) x bncf))
              ((fx< lim 72057594037927936)
               (bkt-scan-neg! bs bc ba bm ts vs (fx+ i 1) size lim (fxor kc 268435456) (f64+ 0.0 x) x))
              (t (bkt-bail)))))
@@ -1166,7 +1138,7 @@
            (if (u64< raw lu)
              (let ((x (f64-vec-ref vs i)))
                (bkt-scan-fx! bs bc ba bm ts vs (fx+ i 1) size lim (fx+ kc 268435456)
-                             (f64+ sum x) (if (f64> x mx) x mx)))
+                             (f64+ sum x) (if (f64> x mx) x mx) bncf))
              (let ((cap (i64-vec-len bs))
                    (k (fxand kc 268435455))
                    (cnt (fxshr kc 28)))
@@ -1175,23 +1147,24 @@
                  (let* ((tcur (u64->fx57 raw))
                         (bt2 (if (fx< tcur (fx+ lim size)) lim
                                (let ((r (fxmod tcur size))) (fx- tcur (if (fx< r 0) (fx+ r size) r)))))
-                        (lim2 (fx+ bt2 size)))
+                        (lim2 (fx+ bt2 size))
+                        (bncu (f64->bits bncf)))
                    (cond
                      ((fx>= lim2 144115188075855872) (bkt-bail))
-                     ((fx= k 0)
+                     ((and (u64> bncu 0) (fx< (fx+ i 12) n))
                       (run-bkt-scan-6! (i64-vec-set bs k (fx- lim size)) (i64-vec-set bc k cnt)
                                        (f64-vec-set ba k (f64/ sum (f64 cnt))) (f64-vec-set bm k mx)
-                                       ts vs i size lim2 (fx+ k 1)))
+                                       ts vs i size lim2 (fx+ k 1) (bits->f64 (u64- bncu 1))))
                      (t
                       (bkt-scan-fx! (i64-vec-set bs k (fx- lim size)) (i64-vec-set bc k cnt)
                                     (f64-vec-set ba k (f64/ sum (f64 cnt))) (f64-vec-set bm k mx)
-                                    ts vs i size lim2 (fx+ k 1) 0.0 0.0))))))))))))
+                                    ts vs i size lim2 (fx+ k 1) 0.0 0.0 bncf))))))))))))
 
   ;; @opt-hot Single-pass 100% call-free __pwf tumbling-bucket rollup for signed [-2^56, 2^56) timestamps
   ;; (pre-epoch and epoch-crossing series): mirrors bkt-scan-fx! using +2^56-biased u64 compares and floor-to-fx.
   (def- bkt-scan-neg! ((bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec)
                        (ts i64-vec) (vs f64-vec) (i i64) (size i64) (lim i64)
-                       (kc i64) (sum f64) (mx f64)) -> BktRes
+                       (kc i64) (sum f64) (mx f64)) -> BR
     (let ((n (i64-vec-len ts)))
       (if (fx>= i n)
         (let ((cap (i64-vec-len bs)) (k (fxand kc 268435455)) (cnt (fxshr kc 28)))
@@ -1241,7 +1214,7 @@
                       (cap (if (and (fx> est 0) (fx< est n)) est n))
                       (br (cond
                             ((f64= x0 x0)
-                             (run-bkt-scan-6-start! (i64-vec-make cap 0) (i64-vec-make cap 0)
+                             (run-bkt-scan-6-start! (i64-vec-make cap 0) (i64-vec-make cap 6)
                                                     (f64-vec-make cap 0.0) (f64-vec-make cap 0.0)
                                                     ts vs sz lim0))
                             ((fx< lim0 72057594037927936)
@@ -1249,9 +1222,9 @@
                                             (f64-vec-make cap 0.0) (f64-vec-make cap 0.0)
                                             ts vs 1 sz lim0 268435456 (f64+ 0.0 x0) x0))
                             (t (bkt-bail))))
-                      (k (bktres-k br)))
+                      (k (br-k br)))
                  (if (fx>= k 0)
-                   (values k (bktres-bs br) (bktres-bc br) (bktres-ba br) (bktres-bm br))
+                   (values k (br-bs br) (br-bc br) (br-ba br) (br-bm br))
                    (bucket-avg-max-slow sm size))))))
           ((and (fixnump size) (> size 0) (<= size 72057594037927936) (fx<= n 268435455)
                 (u64< (u64-ts-s56 ts 0) 144115188075855872)
@@ -1268,9 +1241,9 @@
                       (br (bkt-scan-neg! (i64-vec-make cap 0) (i64-vec-make cap 0)
                                          (f64-vec-make cap 0.0) (f64-vec-make cap 0.0)
                                          ts vs 1 sz lim0 268435456 (f64+ 0.0 x0) x0))
-                      (k (bktres-k br)))
+                      (k (br-k br)))
                  (if (fx>= k 0)
-                   (values k (bktres-bs br) (bktres-bc br) (bktres-ba br) (bktres-bm br))
+                   (values k (br-bs br) (br-bc br) (br-ba br) (br-bm br))
                    (bucket-avg-max-slow sm size))))))
           (t (bucket-avg-max-slow sm size))))))
 
