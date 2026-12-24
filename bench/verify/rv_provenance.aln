@@ -9,6 +9,7 @@
   (import sh :as sh)
   (import crypto :as crypto)
   (import rv_mk_wiring :as mkw)
+  (import rv_proof_value :as pv)
   (export check-provenance-file
           run-provenance-check
           run-provenance-audit
@@ -921,6 +922,8 @@
             (cons 'err "design-spec tier must not contain '-- BEGIN EXTRACTED' generated blocks"))
            (gen-ban
             (cons 'err "design-spec tier must not carry a mechanical extraction generator header"))
+           ((not (pv/registered-p root rel (read-file (sh/path-join root rel))))
+            (cons 'err "design-spec requires the unchanged registered legacy obligation"))
            (t (cons 'ok "design-spec"))))
         (t (cons 'err (cat "invalid provenance tier: " tier))))))
 
@@ -1094,10 +1097,9 @@
                     ",\"invalid_tags\":" (str inv) "}"))
         (if (fx> inv 0) (progn (print-errs-loop errs) 1) 0))))
 
-  ;; True iff rel is a `.lean` path under bench/verify/ or lib/.
+  ;; The range gate also covers drivers, benchmarks and new roots outside the legacy audit.
   (def- tracked-lean-path-p ((rel str)) -> bool
-    (and (s/ends-with rel ".lean")
-         (or (s/starts-with rel "bench/verify/") (s/starts-with rel "lib/"))))
+    (s/ends-with rel ".lean"))
 
   ;; True iff rel is a `.pins` path under bench/verify/ or lib/.
   (def- tracked-pins-path-p ((rel str)) -> bool
@@ -1294,6 +1296,7 @@
       nil
       (let ((p (car chg-all)))
         (if (or (has gw-set p)
+                (s/starts-with p ".github/workflows/") (equal p "lean-toolchain")
                 (and (s/ends-with p ".aln") (s/contains p "extraction"))
                 (equal (sh/basename p) "os_spec_extract.aln"))
           t
@@ -1409,6 +1412,10 @@
                    (progn
                      (print-err (cat "  [FAIL] modified " p ": cannot convert an existing non-generated proof into an exempt generated output"))
                      (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1))))
+                  ((not (pv/preserves-p (pv/surface (at old-r 1)) (pv/surface (read-file abs))))
+                   (progn
+                     (print-err (cat "  [FAIL] modified " p ": changed obligation or increased resource limit"))
+                     (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1))))
                   ((not (or cur-tagged old-tagged))
                    (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx checked fails))
                   (t
@@ -1462,12 +1469,48 @@
               (progn (print-err (cat "  [FAIL] pins " pp ": " (cdr r)))
                      (ratchet-check-standalone-pins snap root-rp (cdr pins-paths) rev (fx+ fails 1)))))))))
 
-  ;; Run NUL-delimited `--no-renames` git diff across the repo (or scoped dirs when scoped-p=t).
-  (def- git-diff-z ((root str) (filter str) (base-sha str) (head-sha (? str)) (scoped-p bool)) (!exec)
-    (let* ((base-argv (list "git" "-C" root "-c" "core.quotePath=false" "diff" "-z" "--no-renames" "--name-only" (cat "--diff-filter=" filter) base-sha))
-           (mid (if (null head-sha) base-argv (append base-argv (list head-sha))))
-           (argv (if scoped-p (append mid (list "--" "bench/verify" "lib")) mid)))
-      (sh/exec-cmd argv "")))
+  ;; NUL-delimited paths across the entire repository. Renames cannot buy a fresh identity.
+  (def- git-diff-z (root filter base-sha head-sha) !exec
+    (let ((args (list "git" "-C" root "diff" "-z" "--no-renames" "--no-ext-diff" "--name-only"
+                      (cat "--diff-filter=" filter) base-sha)))
+      (sh/exec-cmd (if head-sha (append args (list head-sha "--")) (append args (list "--"))) "")))
+
+  ;; Only unconditional, verify-reachable commands from the strict parser count. The trusted
+  ;; checker still runs even when the candidate removes or bypasses its own recipe.
+  (def- gate-wired-p (snap lines) !fs-ro
+    (and (sh/file-p (sh/path-join snap "bench/verify/rv_proof_value.aln"))
+         (sh/file-p (sh/path-join snap "bench/verify/audit_proof_value.aln"))
+         (member "build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean" lines)
+         (member "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit" lines)
+         (member "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet \"$$PRE_PUSH_BASE\" --head HEAD" lines)
+         (member "build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln --self-test" lines)
+         (member "build/alien-run --lib-dir lib tests/lean_provenance_test.aln" lines)))
+
+  ;; Enumerate both Git trees, not just changed paths. A candidate cannot erase the registry.
+  ;; Before bootstrap (no lock on either side) still enforce the same identity and surface checks.
+  (def- tree-check (root base head snap lines) (!io !fs-ro !exec)
+    (let* ((ls (list "git" "-C" root "ls-tree" "-r" "-z" "--name-only"))
+           (a (sh/exec-cmd (append ls (list base)) ""))
+           (b (sh/exec-cmd (if head (append ls (list head)) (list "git" "-C" root "ls-files" "-z")) ""))
+           (old (split-nul (at a 1))) (new (split-nul (at b 1))))
+      (cond
+        ((or (not (fx= (at a 0) 0)) (not (fx= (at b 0) 0)))
+         (progn (print-err "[FAIL] cannot enumerate proof trees") 1))
+        ((not (equal (filter-paths old 'lean (map) nil) (filter-paths new 'lean (map) nil)))
+         (progn (print-err "[FAIL] new Debt or missing obligation: Lean path set changed without reviewed migration") 1))
+        ((or (member (pv/lock-path) old) (member (pv/lock-path) new) (sh/file-p (sh/path-join snap (pv/lock-path))))
+         (if (gate-wired-p snap lines) (pv/audit snap nil)
+           (progn (print-err "[FAIL] missing or bypassed verify-provenance recipe") 1)))
+        (t 0))))
+
+  ;; Snapshot the staged index itself, never the working tree or an untracked overlay.
+  (def- resolve-head (root ref) !exec
+    (cond
+      ((null ref) (cons 'ok nil))
+      ((equal ref ":index")
+       (let ((r (sh/exec-cmd (list "git" "-C" root "write-tree") "")))
+         (if (fx= (at r 0) 0) (cons 'ok (s/trim (at r 1))) (cons 'err "cannot snapshot staged index"))))
+      (t (resolve-commit-sha root ref))))
 
   ;; Run NUL-delimited `-M20%` rename-detection git diff across scoped dirs (`bench/verify`, `lib`).
   (def- git-diff-renames-z ((root str) (base-sha str) (head-sha (? str))) (!exec)
@@ -1478,7 +1521,7 @@
   ;; CLI entry for `--provenance-ratchet <base-ref>` (with optional `--head <head-ref>` immutable snapshot).
   (def run-provenance-ratchet ((root str) (base-ref str) (head-ref (? str))) -> i64 (!io !fs !exec)
     (let ((br (resolve-commit-sha root base-ref))
-          (hr (if (null head-ref) (cons 'ok nil) (resolve-commit-sha root head-ref))))
+          (hr (resolve-head root head-ref)))
       (cond
         ((not (eq (car br) 'ok))
          (progn (print-err (cat "[FAIL] provenance-ratchet: " (cdr br))) 1))
@@ -1492,10 +1535,10 @@
              (progn (print-err (cat "[FAIL] provenance-ratchet: " (cdr sn))) 1)
              (let* ((snap (at (cdr sn) 0))
                     (clean-p (at (cdr sn) 1))
-                    (r-add (git-diff-z root "ACT" bsha hsha t))
-                    (r-mod (git-diff-z root "M" bsha hsha t))
+                    (r-add (git-diff-z root "ACT" bsha hsha))
+                    (r-mod (git-diff-z root "M" bsha hsha))
                     (r-ren (git-diff-renames-z root bsha hsha))
-                    (r-all (git-diff-z root "AMCTD" bsha hsha nil))
+                    (r-all (git-diff-z root "AMCTD" bsha hsha))
                     (r-unt (if (null hsha)
                              (sh/exec-cmd (list "git" "-C" root "-c" "core.quotePath=false" "ls-files" "-z" "--others" "--exclude-standard") "")
                              (vec 0 "" "")))
@@ -1513,7 +1556,7 @@
                                (renames (parse-rename-pairs (split-nul (at r-ren 1)) nil))
                                (chg-all (filter-paths (append (split-nul (at r-all 1)) unt-l) 'all (map) nil))
                                (pins-chg (filter-paths chg-all 'pins (map) nil))
-                               (a-res (ratchet-check-added snap added ctx (map) 0))
+                               (a-res (ratchet-check-added snap added ctx (map) (tree-check root bsha hsha snap (at ctx 5))))
                                (rn-res (ratchet-check-renames root snap bsha base-rv-ext renames ctx (at a-res 1) (at a-res 0)))
                                (m-res (ratchet-check-modified root snap bsha base-rv-ext modded ctx (at rn-res 1) (at rn-res 0)))
                                (rc-res (ratchet-check-rv-reclass root bsha base-rv-ext (map-keys (at ctx 4)) (at m-res 1) (at m-res 0)))
@@ -2353,6 +2396,25 @@
                            (check-provenance-file tmp "bench/verify/demo/R3LeanPostPath.lean") nil))))
       f12))
 
+  ;; Exercise each real harness through the same recipe, reachability and mode parsers as the pins.
+  (def- harness-control (root path mk want label) (!io !fs-ro)
+    (let* ((lines (mkw/mkw-extract-recipe-lines root mk))
+           (mode (mkw/mkw-harness-invocation-mode lines path nil)))
+      (assert-st (cat path ": " label) (if (eq mode 'runner) (cons 'ok "live") (cons 'err "unwired")) want)))
+
+  ;; Each positive must independently go red on graph, shadowing, fake-mode and shell failures.
+  (def- harness-controls (root cases) (!io !fs-ro)
+    (if (null cases) 0
+      (let* ((path (caar cases)) (flag (cdr (car cases)))
+             (cmd (cat "verify-ok:\n\t@set -e; build/alien-run --lib-dir lib " path " "))
+             (good (cat (mk-ok-hdr) cmd flag "\n"))
+             (f0 (harness-control root path good t "live comparison"))
+             (f1 (fx+ f0 (harness-control root path (cat ".PHONY: verify verify-ok\nverify:\n" cmd flag "\n") nil "unreachable")))
+             (f2 (fx+ f1 (harness-control root path (cat good "verify-ok:\n\t@true\n") nil "overridden")))
+             (f3 (fx+ f2 (harness-control root path (cat (mk-ok-hdr) cmd "--self-test\n") nil "self-test only")))
+             (f4 (fx+ f3 (harness-control root path (cat (mk-ok-hdr) cmd flag " || true\n") nil "masked exit"))))
+        (fx+ f4 (harness-controls root (cdr cases))))))
+
   ;; Run positive and negative provenance-check unit tests in an isolated temp directory.
   (def run-provenance-selftest ((root str)) -> i64 (!io !fs !exec)
     (let ((tmp (sh/mktemp-dir "rv_provenance_st")))
@@ -2474,7 +2536,7 @@
                (f1 (fx+ f0 (assert-st "positive: valid pinned-model (trusted check-lean-pins exec)" (check-provenance-file tmp "bench/verify/demo/DemoPinned.lean") t)))
                (f2 (fx+ f1 (assert-st "positive: valid pinned-model (exact-path wired .aln diff-harness)" (check-provenance-file tmp "bench/verify/demo/GoodDiff.lean") t)))
                (f3 (fx+ f2 (assert-st "positive: valid pinned-model (same-dir wired .lean diff-harness importing stem)" (check-provenance-file tmp "bench/verify/demo/GoodLeanDiff.lean") t)))
-               (f4 (fx+ f3 (assert-st "positive: valid design-spec (-- NOT Generated by alien-lean allowed)" (check-provenance-file tmp "bench/verify/demo/GoodSpec.lean") t)))
+               (f4 (fx+ f3 (assert-st "negative: new design-spec is not grandfathered" (check-provenance-file tmp "bench/verify/demo/GoodSpec.lean") nil)))
                (f5 (fx+ f4 (assert-st "positive: exempt generated DemoExtracted.lean" (check-provenance-file tmp "bench/verify/demo/DemoExtracted.lean") t)))
                (f6 (fx+ f5 (assert-st "negative: untagged proof fails" (check-provenance-file tmp "bench/verify/demo/Untagged.lean") nil)))
                (f7 (fx+ f6 (assert-st "negative: invalid tier fails" (check-provenance-file tmp "bench/verify/demo/BadTier.lean") nil)))
@@ -2496,7 +2558,12 @@
                (f23 (fx+ f22 (run-provenance-selftest-r7 tmp d)))
                (f24 (fx+ f23 (run-provenance-selftest-r9 tmp d)))
                (f25 (fx+ f24 (run-provenance-selftest-r10 root tmp d)))
+               (fails (fx+ f25 (harness-controls root
+                                  (list (cons "bench/verify/db_mobile/check-db-mobile-vectors.aln" "--check")
+                                        (cons "bench/verify/ml_mobile/check-ml-mobile-vectors.aln" "--check")
+                                        (cons "tests/ml/pure_aln_gpu_sm90a_bridge_test.aln" "--require-lean")
+                                        (cons "tests/run_os_formal_test.aln" "--require-lean")))))
                (_rm (sh/rm-rf tmp)))
-          (if (fx= f25 0)
-            (progn (print "[PASS] provenance-selftest: 213/213 checks passed") 0)
-            (progn (print-err (cat "[FAIL] provenance-selftest: " (str f25) " failure(s)")) 1)))))))
+          (if (fx= fails 0)
+            (progn (print "[PASS] provenance-selftest: 233/233 checks passed") 0)
+            (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))

@@ -1,0 +1,192 @@
+;;; Structural proof-value gate. No subprocesses, Git calls, candidate code or generated success logs.
+;;; A frozen closure is deliberately stricter than a theorem-name or statement count: it also covers
+;;; private helpers, imported definitions, generators' outputs and the complete pinned test domains.
+(module rv_proof_value
+  (import str :as s)
+  (import crypto :as crypto)
+  (export audit self-test registered-p surface preserves-p lock-path)
+
+  ;; The lock is data, not an authority. Pin its exact bytes in the trusted checker.
+  (def lock-path () -> str "bench/verify/proof_value.lock")
+
+  ;; Do not use line numbers in the original text: removing a limit must not move downstream slots.
+  (def- limits (lines pos body slots)
+    (if (null lines)
+      (cons (crypto/sha256-hex (string-join (reverse body) "\n")) (reverse slots))
+      (let* ((ln (car lines))
+             (words (if (s/starts-with ln "set_option max") (s/split-ws ln) nil))
+             (local (and (fx= (len words) 4) (equal (nth 3 words) "in")))
+             (val (and (or local (fx= (len words) 3)) (s/parse-pos-int (nth 2 words)))))
+        (if (and val (<= val 100000000) (equal (str val) (nth 2 words)) (equal ln (string-join words " "))
+                 (or (equal (cadr words) "maxHeartbeats") (equal (cadr words) "maxRecDepth")))
+          (let ((site (cat (str pos) ":" (cadr words) (if local ":in" ":global"))))
+            (limits (cdr lines) pos body (cons (cons site val) slots)))
+          (limits (cdr lines) (fx+ pos 1) (cons ln body) slots)))))
+
+  ;; Only exact existing resource-command lines can vary. Noncanonical forms stay in the digest,
+  ;; so even multiline, commented, quoted or generated spellings cannot introduce a new command.
+  (def surface ((raw str))
+    (if (s/contains raw "set_option max")
+      (limits (s/split-char raw 10) 0 nil nil)
+      (cons (crypto/sha256-hex raw) nil)))
+
+  ;; Ordered subsequence, not a total budget. Zero (unlimited) is never a reduction.
+  (def- subset-p (old new)
+    (cond
+      ((null new) t)
+      ((null old) nil)
+      ((and (equal (caar old) (caar new)) (fx<= (cdr (car new)) (cdr (car old))))
+       (subset-p (cdr old) (cdr new)))
+      (t (subset-p (cdr old) new))))
+
+  ;; A stable (module, obligation_id) is independent of the digest of the closure it protects.
+  (def preserves-p (old new)
+    (and old new (equal (car old) (car new)) (subset-p (cdr old) (cdr new))))
+
+  ;; Expand the existing axiom-audit manifest into stable, module-local obligation IDs. These
+  ;; are structural anchors only: an audit command is not a proof or a semantic kill.
+  (def- anchors (raw pos ids)
+    (let ((i (string-find raw "#print axioms " pos)))
+      (cond
+        ((fx< i 0) (s/sort-strings ids))
+        ((and (fx> i 0) (not (fx= (byte raw (fx- i 1)) 10))) (anchors raw (fx+ i 14) ids))
+        (t
+         (let* ((start (fx+ i 14)) (end (bytes-find-byte raw start 10))
+                (stop (if (fx< end 0) (len raw) end)) (name (s/trim (sub raw start stop))))
+           (anchors raw stop (cons name ids)))))))
+
+  ;; The surface obligation includes private helpers and modules without explicit axiom commands.
+  (def- obligation-ids (raw)
+    (anchors raw 0 (list "@surface")))
+
+  ;; Seal keys separately from the checked bytes. Repeated or missing keys are never equivalent.
+  (def- id-seal (ids)
+    (cond
+      ((not (equal ids (s/uniq-sorted ids))) nil)
+      ((null (cdr ids)) "@surface")
+      (t (crypto/sha256-hex (string-join ids "\n")))))
+
+  ;; Lock format: path, evidence role, ID seal, closure SHA-256, then zero or more site=value pairs.
+  (def- decode-sites (xs)
+    (if (null xs) nil
+      (let ((parts (s/split-char (car xs) 61)))
+        (cons (cons (car parts) (s/parse-pos-int (cadr parts))) (decode-sites (cdr xs))))))
+
+  ;; Reject duplicate modules and truncated rows before comparing any obligations.
+  (def- parse-lock (lines acc)
+    (if (null lines) acc
+      (let ((fields (s/split-ws (car lines))))
+        (cond
+          ((null fields) (parse-lock (cdr lines) acc))
+          ((or (fx< (len fields) 4) (has acc (car fields))) nil)
+          (t (parse-lock (cdr lines)
+               (put acc (car fields) (cons (cadr fields) (cons (nth 2 fields)
+                    (cons (nth 3 fields) (decode-sites (cddr (cddr fields)))))))))))))
+
+  ;; Check regular files without following links or spawning stat(1).
+  (def- mode (path) !fs-ro
+    (let ((st (sys-lstat path))) (if st (fxand (nth 2 st) 61440) 0)))
+
+  ;; The reader is shared with the per-file static gate. A missing or substituted registry gives no credit.
+  (def- registry (root) !fs-ro
+    (let* ((path (cat root "/" (lock-path)))
+           (raw (if (fx= (mode path) 32768) (read-file path) "")))
+      (if (equal (crypto/sha256-hex raw) "368be3fb5d99e4d8539036ec096bdc34b29a1cfbf879a5e9ae5d2bdb85a32846")
+        (parse-lock (s/split-lines raw) (map)) nil)))
+
+  ;; Preserve legacy labels and resource sites only at their own canonical path and exact surface.
+  (def registered-p (root rel raw) !fs-ro
+    (let ((reg (registry root)))
+      (and reg (has reg rel) (retained-p (cdr (get reg rel)) (cons (id-seal (obligation-ids raw)) (surface raw))))))
+
+  ;; Walk a materialized tree, including new paths outside the traditional Lean roots. Never follow links.
+  (def- walk (root prefix entries acc) !fs-ro
+    (if (null entries) acc
+      (let* ((e (car entries)) (p (cat prefix e)) (abs (cat root "/" p)))
+        (if (or (equal e ".") (equal e "..") (equal p ".git"))
+          (walk root prefix (cdr entries) acc)
+          (let ((m (mode abs)))
+            (cond
+              ((fx= m 16384) (walk root prefix (cdr entries) (walk root (cat p "/") (sys-readdir abs) acc)))
+              ((s/ends-with p ".lean") (walk root prefix (cdr entries) (cons p acc)))
+              (t (walk root prefix (cdr entries) acc))))))))
+
+  ;; Infrastructure is a role, not a seventh evidence grade. No file or banner certifies a live
+  ;; kill, TV instance or differential run. These require independent evidence in the full gate.
+  (def- grade (id)
+    (cond
+      ((s/starts-with id "extract:") "Tier A-QUARANTINED")
+      ((s/starts-with id "support:") "Support")
+      (t "Debt")))
+
+  ;; Require exact identifiers as well as frozen bodies. Deleting a good obligation never buys a slot.
+  (def- retained-p (before after)
+    (and before after (equal (car before) (car after)) (preserves-p (cdr before) (cdr after))))
+
+  ;; Keep all pinned collateral in the same pass, outside the .lean denominator.
+  (def- reconcile (root paths reg counts uses files verbose) (!io !fs-ro)
+    (if (null paths) (vec counts uses files)
+      (let* ((p (car paths)) (abs (cat root "/" p)) (old (get reg p))
+             (role (if old (car old) "unregistered")) (tier (grade role))
+             (lean (s/ends-with p ".lean"))
+             (raw (and (fx= (mode abs) 32768) (or (not lean) (fx= (fxand (nth 2 (sys-lstat abs)) 73) 0))
+                       (read-file abs)))
+             (ids (and raw (obligation-ids raw)))
+             (new (and raw (cons (id-seal ids) (surface raw)))))
+        (cond
+          ((not (and old (retained-p (cdr old) new)))
+           (progn (print-err (cat "[FAIL] proof-value: " p " " role ": "
+                    (cond ((not old) "new Debt: no reviewed binding")
+                          ((not raw) "missing or non-regular obligation")
+                          ((not (equal (cadr old) (car new))) "missing, duplicate or replaced obligation ID")
+                          (t "changed obligation, domain or resource site")))) nil))
+          (t
+           (let* ((n (len (cdr (cdr new))))
+                  (key (if lean tier "collateral"))
+                  (_ (if verbose (print (cat p "\t" key "\t" role "\t" (cadr new) "\t" (str n) "\t" (string-join ids ","))) nil)))
+             (reconcile root (cdr paths) reg (put counts key (fx+ 1 (or (get counts key) 0)))
+               (fx+ uses n) (if (fx> n 0) (fx+ files 1) files) verbose)))))))
+
+  ;; Reconcile the union: missing files, extra files and same-count swaps all fail independently.
+  (def audit (root verbose) (!io !fs-ro)
+    (let* ((reg (registry root))
+           (paths (and reg (s/uniq-sorted (s/sort-strings (walk root "" (sys-readdir root) (map-keys reg))))))
+           (result (and paths (reconcile root paths reg (map) 0 0 verbose))))
+      (cond
+        ((not reg) (progn (print-err "[FAIL] proof-value: missing or untrusted obligation registry") 1))
+        ((not result) 1)
+        (t
+         (let ((c (at result 0)))
+           (print (cat "[PASS] proof-value: " (str (fx- (len paths) (get c "collateral"))) " Lean files; "
+                       "Tier A=" (str (or (get c "Tier A") 0)) " Tier A-QUARANTINED=" (str (get c "Tier A-QUARANTINED"))
+                       " Tier B-TV=" (str (or (get c "Tier B-TV") 0)) " Tier B-DIFF=" (str (or (get c "Tier B-DIFF") 0))
+                       " Support=" (str (get c "Support")) " Debt=" (str (get c "Debt"))
+                       "; overrides=" (str (at result 1)) " in " (str (at result 2)) " files; structural only")) 0)))))
+
+  ;; Exercise the same identity, closure and site comparisons as the tree and range gates.
+  (def self-test () !io
+    (let* ((body "theorem live (n : Nat) : n = n := rfl\n")
+           (entry (lambda (s) (cons "live" (surface s))))
+           (base (entry body)) (hb "set_option maxHeartbeats 800000 in\n")
+           (rec "set_option maxRecDepth 4096\n") (limited (entry (cat hb body)))
+           (lower (entry (cat "set_option maxHeartbeats 400000 in\n" body)))
+           (spec (entry (cat "-- @alien-proof: design-spec\n" body)))
+           (ok (and (not (id-seal (obligation-ids "#print axioms x\n#print axioms x\n")))
+                    (not (equal (id-seal (obligation-ids "#print axioms x\n")) (id-seal (obligation-ids "#print axioms y\n"))))
+                    (retained-p base base) (retained-p limited lower) (retained-p limited base)
+                    (not (retained-p nil base)) (not (retained-p base nil))
+                    (not (retained-p base limited)) (not (retained-p base (entry (cat rec body))))
+                    (not (retained-p lower limited)) (not (retained-p limited (entry (cat hb hb body))))
+                    (not (retained-p limited (entry (cat body hb))))
+                    (not (retained-p limited (entry (cat "set_option maxHeartbeats 800000\n" body))))
+                    (not (retained-p limited (entry (cat "set_option maxHeartbeats 0 in\n" body))))
+                    (not (retained-p base (entry (cat "set_option /-x-/\n maxRecDepth 200 in\n" body))))
+                    (not (retained-p base spec)) (not (retained-p spec (entry (cat "-- @alien-proof: design-spec\n" body body))))
+                    (not (retained-p base (entry (cat "-- @alien-proof: bogus\n" body))))
+                    (not (retained-p base (cons "replacement" (cdr base))))
+                    (not (retained-p base (entry "theorem replacement : True := trivial\n")))
+                    (not (retained-p base (entry "theorem live (n : Nat) : True := trivial\n")))
+                    (not (retained-p base (entry "theorem live (n : Nat) (_ : n > 0) : n = n := rfl\n")))
+                    (not (retained-p (entry "0 1 255 256") (entry "0 1 255"))))))
+      (if ok (progn (print "[PASS] proof-value self-test: debt, tags, limits, obligation identity, statements and domains") 0)
+        (progn (print-err "[FAIL] proof-value self-test") 1)))))

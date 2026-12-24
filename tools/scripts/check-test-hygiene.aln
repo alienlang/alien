@@ -1124,7 +1124,7 @@
                      1)
                    0))
             (req (list "verify-acr" "verify-ml" "verify-crypto" "verify-mvc"
-                       "verify-domains" "verify-os" "verify-os-extract" "verify-alien-s-extract" "verify-alienboot" "verify-alienhal" "verify-os-ui" "verify-audio-rt" "verify-ml-mobile" "verify-zstd")))
+                       "verify-domains" "verify-os" "verify-os-extract" "verify-alien-s-extract" "verify-alienboot" "verify-alienhal" "verify-os-ui" "verify-audio-rt" "verify-ml-mobile" "verify-zstd" "verify-provenance")))
        (check-verify-req-targets req padded dup)))
     (t (check-verify-prereqs (cdr lines)))))
 
@@ -1264,7 +1264,8 @@
 (def- check-ml-mobile-recipe ((lines (list str))) -> i64 !io
   (let ((want (cat " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
                    (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-extraction.aln --self-test; \\"
-                        (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-vectors.aln --self-test; \\"
+                        (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-vectors.aln --check; \\"
+                             " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-vectors.aln --self-test; \\"
                              (cat " \tcommand -v lean >/dev/null 2>&1 || { echo \"ERROR: lean not found in PATH\" >&2; exit 1; }; \\"
                                   (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln \\"
                                        (cat " \t  bench/verify/ml_mobile/MlMobileQuantContracts.lean \\"

@@ -1899,6 +1899,41 @@
                                                   (s/trim (cat (at rc 1) "\n" (at rc 2)))) e0))))))
                             (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt))) (_rm (sh/rm-rf td))) e1))))))))))))
 ;; ===========================================================================
+;; Always compare the exact range with the base's parser and library, independently of extraction triggers.
+;; A pre-bootstrap topic may carry the checker for review, but cannot introduce any Lean changes.
+(def- provenance-gate (trusted base head direct errs) (!io !fs-ro !fs !exec !try)
+  (let* ((env (git-unset-env-prefix))
+         (probe (clean-git-cmd env (list "ls-tree" trusted "--" "bench/verify/rv_proof_value.aln")))
+         (staged (equal head ":index")))
+    (cond
+      ((pairp errs) errs)
+      ((or (not (fx= (at probe 0) 0)) (and direct (not (equal base trusted))))
+       (cons "cannot establish the trusted provenance base" errs))
+      ((equal (at probe 1) "")
+       (let ((delta (sh/exec-cmd (if staged (list "git" "diff" "--cached" "--quiet" base "--" "*.lean")
+                                  (list "git" "diff" "--quiet" base head "--" "*.lean")) "")))
+         (if (or direct (not (fx= (at delta 0) 0)))
+           (cons "trusted proof auditor missing: cannot publish main or change Lean files" errs)
+           (progn (print "[PENDING] trusted proof auditor bootstrap; no Lean changes; not publication approval") errs))))
+      (t
+       (let* ((cwd (or (sh/cwd) ".")) (td (or (sh/mktemp-dir "proof-trusted-") ""))
+              (ready (and (fx> (len td) 0) (extract-trusted-validators env trusted td t)
+                          (sh/mkdir-p (cat td "/build"))
+                          (link-wt-trusted-build td (resolve-trusted-bin-dir cwd) (list "alien-compiler" "alien" "alien-run"))))
+              (runner (resolve-run-bin cwd))
+              (index (and staged (sh/getenv "GIT_INDEX_FILE")))
+              (args (and ready (append (if index (list (cat "GIT_INDEX_FILE=" index)) nil)
+                                 (list (cat "ALIEN_TRUSTED_TOOL_ROOT=" td) runner "--lib-dir" (cat td "/lib")
+                                       (cat td "/bench/verify/run_verify.aln") "--provenance-ratchet" base "--head" head))))
+              (r (and ready (clean-exec-in-dir env cwd (resolve-trusted-path cwd runner) args)))
+              (_rm (if (fx> (len td) 0) (sh/rm-rf td) nil)))
+         (cond
+           ((not r) (cons "cannot materialize trusted proof auditor" errs))
+           ((not (fx= (at r 0) 0)) (cons (cat "trusted provenance ratchet failed: " (at r 1) (at r 2)) errs))
+           ((and direct (not (equal (sh/getenv-or "ALIEN_PUSH_REMOTE" "") "")))
+            (cons "direct main publication requires protected full proof evidence; local checks cannot authorize it" errs))
+           (t (progn (print (s/trim (at r 1))) errs))))))))
+
 ;; Top-level gate orchestration: `--staged` (pre-commit) & `<base>..<head>` (pre-push)
 ;; ===========================================================================
 ;; Non-blocking post-pass LOC-hygiene advisory hook (runs sibling loc_hygiene.aln --advisory-diff under 5s timeout; strictly requires absolute ALIEN_SCRIPT_PATH + explicit ALIEN_TRUSTED_RUN or ALIEN_TRUSTED_BIN_DIR/alien-run with zero PATH/WT fallback; always returns 0).
@@ -1949,7 +1984,8 @@
                      (e5 (cond ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
                            ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4)) (t e4)))
                      (e6 (check-staged-tradeoff-policy tr-sha del-paths all-paths e5))
-                     (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6)) (errs (reverse e7))) (if (null errs)
+                     (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6))
+                     (errs (reverse (provenance-gate tr-sha "HEAD" ":index" nil e7)))) (if (null errs)
                   (progn (print (cat "[PASS] check_pre_push (--staged): " (str (len all-paths)) " staged file(s), 0 violations")) (loc-advisory-step "" "" t))
                   (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len errs)) " violation(s):")) (print-errs errs)))))))))))
 ;; Complete fail-closed pre-push gate over `<base>..<head>`. Pins validator code strictly via `--trusted-ref` (default `refs/remotes/origin/main`, FAILS CLOSED if unresolved -- never falls back to `--base` or candidate code!), batches mode+SHA & blob reads, and runs history/trailer checks first.
@@ -2007,7 +2043,8 @@
                                      (or (not (verify-regular-budget-blob-p bud-base)) (not (verify-regular-budget-blob-p head-sha))))
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
                        (e5 (run-committed-tool-checks trusted-sha bud-base head-sha check-paths del-paths all-paths blobs layout run-legacy-bud verify-lean e4b))
-                       (errs (reverse e5))) (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
+                       (errs (reverse (provenance-gate trusted-sha bud-base head-sha require-ff e5))))
+                  (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
                                   (str (len all-paths)) " changed file(s), 0 violations"))
                                 (loc-advisory-step mb-sha head-sha nil)
                                 (if pg-hook (playground-step head-sha all-paths skip-review trusted-sha remote) 0))

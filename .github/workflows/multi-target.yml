@@ -1066,6 +1066,30 @@ jobs:
             esac
           done
 
+      - name: Pin proof comparison to the event base on every shard
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'main' }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE"
+          base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          echo "PRE_PUSH_BASE=$base" >> "$GITHUB_ENV"
+          if [ '${{ matrix.shard }}' = 0 ]; then
+            head=$(git rev-parse --verify HEAD)
+            if git cat-file -e "$base:bench/verify/rv_proof_value.aln"; then
+              trusted=$(mktemp -d)
+              trap 'rm -rf "$trusted"' EXIT
+              git archive "$base" -- lib bench/verify | tar -x -C "$trusted"
+              ln -s "$PWD/build" "$trusted/build"
+              ALIEN_TRUSTED_TOOL_ROOT="$trusted" build/alien-run --lib-dir "$trusted/lib" \
+                "$trusted/bench/verify/run_verify.aln" --provenance-ratchet "$base" --head "$head"
+            else
+              git diff --exit-code "$base" "$head" -- '*.lean'
+              echo '::warning::Pending trusted proof auditor bootstrap; not publication approval'
+            fi
+            build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet "$base" --head "$head"
+          fi
+
       - name: Extraction-drift gate & sharded parallel Lean 4.36.0 verification
         shell: bash
         run: |

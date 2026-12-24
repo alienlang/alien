@@ -193,13 +193,15 @@
           (upper-ident-rest-p s (fx+ i 1) n)
           nil))))
 
-  ;; True iff nm is a static ML freestanding leaf-object target var (`ML_[A-Z][A-Z0-9_]*_LEAVES_O`).
+  ;; Each target still has to resolve to exactly one inert build/*.o, including split leaf objects.
   (def- ml-leaf-obj-var-p ((nm str)) -> bool
     (let ((n (len nm)))
-      (and (fx> n 12) (s/starts-with nm "ML_") (s/ends-with nm "_LEAVES_O")
-           (let ((b3 (byte nm 3)))
-             (and (fx>= b3 65) (fx<= b3 90)
-                  (upper-ident-rest-p nm 4 (fx- n 9)))))))
+      (or (equal nm "ML_PLAIN_LEAVES_OBJS")
+          (and (fx> n 12) (s/starts-with nm "ML_")
+               (or (s/ends-with nm "_LEAVES_O") (s/ends-with nm "_LEAVES_A_O")
+                   (s/ends-with nm "_LEAVES_B_O") (s/ends-with nm "_LEAVES_C_O"))
+               (let ((b3 (byte nm 3)))
+                 (and (fx>= b3 65) (fx<= b3 90) (upper-ident-rest-p nm 4 n)))))))
 
   ;; Classify a Makefile variable name into its safe verification kind, or 'none if unallowed in verified recipes.
   (def- allowed-var-kind ((name str)) -> sym
@@ -1619,8 +1621,8 @@
            (if (pure-var-assign-p t0) (skip-shell-env (cdr toks)) nil))
           (t toks)))))
 
-  ;; Skip strictly allowlisted `--lib-dir lib` / `--lib-dir ./lib` immediately after `alien-run` to locate the script token.
-  (def- alien-run-script-tok ((rest (list str))) -> (? str)
+  ;; Keep the script and arguments together: an invocation in help or fixture mode earns nothing.
+  (def- alien-run-script ((rest (list str))) -> (list str)
     (if (null rest)
       nil
       (let ((a (car rest)))
@@ -1628,14 +1630,25 @@
           ((and (equal a "--lib-dir") (pairp (cdr rest)))
            (let ((d (car (cdr rest))))
              (if (or (equal d "lib") (equal d "./lib"))
-               (alien-run-script-tok (cdr (cdr rest)))
+               (alien-run-script (cddr rest))
                nil)))
           ((s/starts-with a "--lib-dir=")
            (let ((d (sub a 10 (len a))))
              (if (or (equal d "lib") (equal d "./lib"))
-               (alien-run-script-tok (cdr rest))
+               (alien-run-script (cdr rest))
                nil)))
-          (t (strip-dot-slash a))))))
+          (t (cons (strip-dot-slash a) (cdr rest)))))))
+
+  ;; Require the actual comparison modes, not just the path of the harness. Unknown argument
+  ;; combinations (including quoted flags and help) are not evidence of a live invocation.
+  (def- live-mode-p (path args)
+    (cond
+      ((or (equal path "tests/run_os_formal_test.aln") (equal path "tests/ml/pure_aln_gpu_sm90a_bridge_test.aln"))
+       (equal args (list "--require-lean")))
+      ((equal path "bench/verify/ml_mobile/check-ml-mobile-vectors.aln") (equal args (list "--check")))
+      ((equal path "bench/verify/db_mobile/check-db-mobile-vectors.aln")
+       (or (equal args (list "--check")) (equal args (list "--check" "--lean" "\"$$LEAN_BIN\""))))
+      (t (or (null args) (equal args (list "--check")) (equal args (list "--require-lean"))))))
 
   ;; Closed-world `lean` flag allowlist: permits ONLY `-DwarningAsError=true` plus `.lean` file args matching dh-rel.
   (def- lean-args-invoke-harness-p ((args (list str)) (dh-rel str) (matched bool)) -> bool
@@ -1658,12 +1671,11 @@
               (rest (cdr toks)))
           (cond
             ((not is-lean)
-             (cond
-               ((and (or (equal cmd "alien-run") (equal cmd "build/alien-run"))
-                     (equal (alien-run-script-tok rest) dh-rel))
-                'runner)
-               ((equal cmd dh-rel) 'direct)
-               (t 'none)))
+             (let ((script (and (or (equal cmd "alien-run") (equal cmd "build/alien-run")) (alien-run-script rest))))
+               (cond
+                 ((and script (equal (car script) dh-rel) (live-mode-p dh-rel (cdr script))) 'runner)
+                 ((and (equal cmd dh-rel) (live-mode-p dh-rel rest)) 'direct)
+                 (t 'none))))
             ((and (or (equal cmd "lean") (equal cmd "$(LEAN)") (equal cmd "$$LEAN")
                       (equal cmd "$$LEAN_BIN") (equal cmd "\"$$LEAN_BIN\"") (equal cmd "\"$$LEAN\""))
                   (lean-args-invoke-harness-p rest dh-rel nil))

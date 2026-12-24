@@ -122,16 +122,27 @@
                          (run-aln-env root root nolean-env "bench/verify/check-lean-pins.aln" (list "--root" tmp "r5_ok.pins")) 0 "[SKIP]"))))
     f11))
 
+;; Verify the actual successful manifest paths, including SM90a, rather than just one sentinel.
+(def- pin-passes (lines acc)
+  (if (null lines) (s/sort-strings acc)
+    (let ((line (car lines)))
+      (pin-passes (cdr lines) (if (s/starts-with line "[PASS] check-lean-pins: ")
+                                (cons (nth 2 (s/split-ws line)) acc) acc)))))
+
 ;; Run positive, tamper, and Round-2..7 C/Lean adversarial CLI tests on check-lean-pins.aln.
 (def- test-check-lean-pins ((root str)) -> i64 (!io !fs !exec)
   (let* ((has-lean (not (null (sh/find-lean))))
          (f0 (check-cmd "check-lean-pins --self-test passes (137/137)"
                (run-aln root root "bench/verify/check-lean-pins.aln" (list "--self-test")) 0 "137/137"))
-         (f1 (fx+ f0 (if has-lean
-                       (check-cmd "check-lean-pins --all --require-lean passes on all 8 repo .pins (db_mobile + ml_mobile + os + touch + Wave 7/8)"
-                         (run-aln root root "bench/verify/check-lean-pins.aln" (list "--all" "--require-lean")) 0 "AlienOSModel.pins")
-                       (check-cmd "check-lean-pins --all passes with [SKIP] on Lean-free host (8/8 .pins)"
-                         (run-aln root root "bench/verify/check-lean-pins.aln" (list "--all")) 0 "[SKIP]"))))
+         (pins (sh/exec-cmd (list "git" "-C" root "ls-files" "--" "*.pins") ""))
+         (expected (s/sort-strings (s/split-ws (at pins 1))))
+         (all (run-aln root root "bench/verify/check-lean-pins.aln"
+                (if has-lean (list "--all" "--require-lean") (list "--all"))))
+         (f1 (fx+ f0 (check "check-lean-pins verifies exactly nine tracked manifests"
+                       (and (fx= (at pins 0) 0) (fx= (len expected) 9) (fx= (at all 0) 0)
+                            (equal expected (pin-passes (s/split-lines (at all 1)) nil))
+                            (or has-lean (s/contains (cat (at all 1) (at all 2)) "[SKIP]")))
+                       (cat (at all 1) (at all 2)))))
          (tmp (sh/mktemp-dir "lean_pins_r5")))
     (if (null tmp)
       (fx+ f1 1)
@@ -213,8 +224,10 @@
         f13))))
 
 ;; Verify structural invariants on live repo PROVENANCE_AUDIT_JSON (no brittle total == N hardcoding).
-(def- verify-live-audit-invariants ((stdout str)) -> i64 !io
-  (let ((dec (parse-audit-json stdout)))
+(def- verify-live-audit-invariants ((root str) (stdout str)) -> i64 (!io !exec)
+  (let ((dec (parse-audit-json stdout))
+        (tracked (sh/exec-cmd (list "git" "-C" root "ls-files" "--" "bench/verify/*.lean" "lib/*.lean") ""))
+        (value (run-aln root root "bench/verify/audit_proof_value.aln" nil)))
     (if (not (eq (car dec) 'ok))
       (check "live PROVENANCE_AUDIT_JSON parses with lib/sjson" nil (cdr dec))
       (let* ((obj (cdr dec))
@@ -234,13 +247,12 @@
              (ok (and (fx= tot (fx+ (fx+ (fx+ gen sup) neg) prf))
                       (fx= prf (fx+ (fx+ (fx+ ext pin) dsn) ul))
                       (fx= ul (fx+ (fx+ lext lpin) lunp))
-                      (fx= inv 0)
-                      (fx>= prf 200)))
-             (ratchet-ok (and (fx<= ul 127) (fx<= lunp 83) (fx>= ext 62)
-                              (fx>= (fx+ ext pin) 68) (fx>= (fx+ (fx+ ext pin) dsn) 83)))
-             (f0 (check "live PROVENANCE_AUDIT_JSON structural invariants hold (total==gen+sup+neg+proofs, proofs>=200, invalid==0)"
+                      (fx= inv 0) (fx= neg 14) (fx= (at tracked 0) 0)
+                      (fx= tot (len (s/split-ws (at tracked 1)))) (fx= (at value 0) 0)))
+             (ratchet-ok (and (fx<= ul 127) (fx<= lunp 83)))
+             (f0 (check "live PROVENANCE_AUDIT_JSON partitions the tracked tree and preserves registered obligations"
                    ok (cat "tot=" (str tot) " gen=" (str gen) " sup=" (str sup) " neg=" (str neg) " prf=" (str prf) " inv=" (str inv)))))
-        (fx+ f0 (check "OS/Vault/Browser/Mobile provenance ratchet ceilings hold (untagged<=127, unpinned<=83, ext>=62, ext+pin>=68, tagged>=83)"
+        (fx+ f0 (check "legacy ceilings hold (untagged<=127, unpinned<=83)"
                   ratchet-ok (cat "ul=" (str ul) " lunp=" (str lunp) " ext=" (str ext) " pin=" (str pin) " dsn=" (str dsn))))))))
 
 ;; Verify exact counts on a fixed disposable /tmp fixture repository via lib/sjson.
@@ -415,21 +427,24 @@
                   (cat "(lean-pins (lean-version \"4.36.0\") (lean-file \"bench/verify/demo/RawBlob.lean\")\n"
                        "  (prefix-pin \"-- BEGIN GENERATED W7 VECTORS\" \"-- END GENERATED W7 VECTORS\" \""
                        (crypto/sha256-hex raw-body) "\"))\n")))
-         (_ga6b (sh/exec-in-dir tmp nil (list "git" "add" ".gitattributes" "bench/verify/demo/RawBlob.lean" "bench/verify/demo/RawBlob.pins") ""))
+         ;; Put the pinned surface in the base, then force revalidation via the pin alone.
+         (_seed (sh/exec-in-dir tmp nil (list "git" "add" "bench/verify/demo/RawBlob.lean") ""))
+         (_commit (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "seed raw blob") ""))
+         (_ga6b (sh/exec-in-dir tmp nil (list "git" "add" ".gitattributes" "bench/verify/demo/RawBlob.pins") ""))
          (_cm6 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "raw blob gitattributes test") ""))
          (f9 (fx+ f8 (check-cmd "raw-blob --head snapshot preserves exact LF & unexpanded $Id$ under eol=crlf ident (rc=0)"
                        (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD")) 0 "[PASS]")))
-         (_rs6 (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~1") ""))
+         (_rs6 (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~2") ""))
          (f10 (fx+ f9 (test-ratchet-dbm-source root tmp))))
     f10))
 
 ;; Run provenance CLI tests: .lean diff-harness, header-only commit, .gitattributes export-ignore, & --head snapshot.
 (def- test-provenance-cli ((root str)) -> i64 (!io !fs !exec)
-  (let* ((f0 (check-cmd "run_verify --provenance-selftest passes (213/213)"
-               (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-selftest")) 0 "213/213"))
+  (let* ((f0 (check-cmd "run_verify --provenance-selftest passes (233/233)"
+               (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-selftest")) 0 "233/233"))
          (r-au (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-audit")))
          (f1 (fx+ f0 (check-cmd "run_verify --provenance-audit exits 0 on live repo" r-au 0 "PROVENANCE_AUDIT_JSON=")))
-         (f2 (fx+ f1 (verify-live-audit-invariants (at r-au 1))))
+         (f2 (fx+ f1 (verify-live-audit-invariants root (at r-au 1))))
          (f3 (fx+ f2 (check-cmd "conflict: --provenance-audit + --summary-selftest exits 2"
                        (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-audit" "--summary-selftest")) 2 "cannot be combined")))
          (f4 (fx+ f3 (check-cmd "conflict: --head without --provenance-ratchet exits 2"
@@ -474,16 +489,21 @@
                     "-- @alien-proof: pinned-model\n-- @alien-diff-harness: tests/demo_diff_harness.aln\ntheorem ok : True := trivial\n"))
              (_ll (write-file (sh/path-join tmp "bench/verify/demo/LeanDiffProof.lean")
                     "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/diff_arena_check.lean\ntheorem ok : True := trivial\n"))
-             (_tg (write-file (sh/path-join tmp "bench/verify/TrackedSpec.lean")
-                    "-- @alien-proof: design-spec\ntheorem ok : True := trivial\n"))
+             ;; A real registered legacy file, never a freshly invented design-spec.
+             (legacy "bench/verify/acr/LifecycleWave2Safety.lean")
+             (lock "bench/verify/proof_value.lock")
+             (_ld (sh/mkdir-p (sh/dirname (sh/path-join tmp legacy))))
+             (_lk (write-file (sh/path-join tmp lock) (read-file (sh/path-join root lock))))
+             (_tg (write-file (sh/path-join tmp legacy) (read-file (sh/path-join root legacy))))
              (_lg (write-file (sh/path-join tmp "bench/verify/LegacyUntagged.lean")
                     "theorem old : True := trivial\n"))
+             (r-fa (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-audit")))
+             (_clean (sh/rm-rf (sh/path-join tmp lock)))
              (_gi (sh/exec-in-dir tmp nil (list "git" "init" "-q") ""))
              (_gc1 (sh/exec-in-dir tmp nil (list "git" "config" "user.email" "test@alien.invalid") ""))
              (_gc2 (sh/exec-in-dir tmp nil (list "git" "config" "user.name" "Alien Test") ""))
              (_ga (sh/exec-in-dir tmp nil (list "git" "add" ".") ""))
              (_gm (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "init") ""))
-             (r-fa (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-audit")))
              (f7 (fx+ f6 (verify-fixture-audit-exact (at r-fa 1))))
              (f8 (fx+ f7 (check-cmd "same-dir wired .lean diff-harness importing stem passes (rc=0)"
                            (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-check" "bench/verify/demo/LeanDiffProof.lean")) 0 "pinned-model")))
@@ -510,8 +530,9 @@
              (_ga2 (sh/exec-in-dir tmp nil (list "git" "add" "bench/verify/CleanNew.lean") ""))
              (_gm2 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "clean commit") ""))
              (_brk-wt (write-file (sh/path-join tmp "bench/verify/CleanNew.lean") "theorem broken_wt : True := trivial\n"))
-             (f12 (fx+ f11 (check-cmd "--head snapshot dir A: clean commit + broken checkout PASSES --head HEAD (rc=0)"
-                             (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD")) 0 "[PASS]")))
+             (f12 (fx+ f11 (check-cmd "--head rejects committed design-spec despite different checkout"
+                             (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD"))
+                             1 "design-spec requires")))
              (_rst-c (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~1") ""))
              (f13 (fx+ f12 (test-ratchet-extra root tmp)))
              (_rm (sh/rm-rf tmp)))

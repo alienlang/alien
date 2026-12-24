@@ -14,6 +14,7 @@
 (import rv_w7_vectors :as rvw7)
 (import rv_w8_vectors :as rvw8)
 (import rv_provenance :as rvprov)
+(import rv_proof_value :as pv)
 
 ;; ===========================================================================
 ;; Basic Character, String, List & Number Helpers
@@ -2003,14 +2004,14 @@
 ;; `where` entry and field, and every `let rec` binding. doc-marks (slot 9) is the keep-docs stripped code
 ;; (`rv-strip-lean-keep-docs`, aligned byte for byte with the scanned code), or "" when doc comments are not marked.
 (def rv-dmaps-empty ()
-  (vec (map) (map) (map) (map) (map) (map) (cons "" "") nil (map) "" (map)))
+  (vec (map) (map) (map) (map) (map) (map) (cons "" "") nil (map) "" (map) nil))
 
 ;; Return dmaps with slot k replaced by v.
 (def rv-dmaps-set (dmaps k v)
   (vec (if (fx= k 0) v (at dmaps 0)) (if (fx= k 1) v (at dmaps 1)) (if (fx= k 2) v (at dmaps 2))
        (if (fx= k 3) v (at dmaps 3)) (if (fx= k 4) v (at dmaps 4)) (if (fx= k 5) v (at dmaps 5))
        (if (fx= k 6) v (at dmaps 6)) (if (fx= k 7) v (at dmaps 7)) (if (fx= k 8) v (at dmaps 8))
-       (if (fx= k 9) v (at dmaps 9)) (if (fx= k 10) v (at dmaps 10))))
+       (if (fx= k 9) v (at dmaps 9)) (if (fx= k 10) v (at dmaps 10)) (if (fx= k 11) v (at dmaps 11))))
 
 ;; Insert every dot-separated component of parts into map m.
 (def rv-put-parts (parts m)
@@ -5219,12 +5220,10 @@
            (cons 'err "a notation alias term may not continue past its own line (the next line must start a command)"))
           (t (rv-scan-decls-loop code (fx+ arrow 2) n st nil ind pub prv aud dcl)))))))
 
-;; Test whether a `set_option` name is on the proof allowlist: linter toggles plus the two resource limits the
-;; generated suites set (`maxHeartbeats`, `maxRecDepth`).
-(def rv-allowed-set-option-p (nm)
+;; Slot 11 starts false. Only an exact path and registered resource surface can enable it.
+(def rv-allowed-set-option-p (nm registered)
   (or (s/starts-with nm "linter.")
-      (equal nm "maxHeartbeats")
-      (equal nm "maxRecDepth")))
+      (and registered (or (equal nm "maxHeartbeats") (equal nm "maxRecDepth")))))
 
 ;; Reject every `set_option` outside that allowlist: `debug.skipKernelTC` turns the kernel type-checker off and
 ;; `debug.byAsSorry` replaces every `by` block with `sorry`, either of which makes `1 = 2` provable.
@@ -5232,9 +5231,8 @@
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) "")))
-    (if (not (rv-allowed-set-option-p nm))
-      (cons 'err (cat "forbidden 'set_option " nm
-                      "': only linter.*, maxHeartbeats and maxRecDepth may be set in a proof file"))
+    (if (not (rv-allowed-set-option-p nm (at dcl 11)))
+      (cons 'err (cat "forbidden 'set_option " nm "': only linter.* or registered resource sites are allowed"))
       (rv-scan-decls-loop code ed n st nil ind pub prv aud dcl))))
 
 ;; Accept `#[...]` array literals, BitVec literals such as `0#64`, and syntax-quotation forms, then accept
@@ -5470,8 +5468,13 @@
 ;; stripped may keep its doc-comment markers (`rv-strip-lean-keep-docs`): the scan reads the blanked code and hands the
 ;; marked copy to the structure field-list check (dmaps slot 9).
 (def rv-scan-lean-decls (stripped)
-  (let ((code (rv-blank-doc-marks stripped)))
-    (rv-scan-decls-loop code 0 (len code) nil nil nil nil nil nil (rv-dmaps-set (rv-dmaps-empty) 9 stripped))))
+  (rv-scan-registered-decls stripped nil))
+
+;; Pass resource approval through the scan without rewriting a single byte of Lean code.
+(def rv-scan-registered-decls (stripped registered)
+  (let ((code (rv-blank-doc-marks stripped))
+        (state (rv-dmaps-set (rv-dmaps-empty) 9 stripped)))
+    (rv-scan-decls-loop code 0 (len code) nil nil nil nil nil nil (rv-dmaps-set state 11 registered))))
 
 ;; Return the ordered list of fully-qualified public theorem names declared in stripped Lean 4 source, or nil on error.
 (def rv-list-public-theorems (stripped)
@@ -7836,12 +7839,12 @@
              (so-bad2 (rv-scan-lean-decls
                         (rv-strip-lean-comments-and-strings
                           "set_option debug.byAsSorry true\ntheorem t : True := trivial\n")))
-             (so-ok (rv-scan-lean-decls
-                      (rv-strip-lean-comments-and-strings
-                        (cat "set_option linter.unusedVariables false\nset_option maxRecDepth 65536\n"
-                             "set_option maxHeartbeats 4000000\ntheorem t : True := trivial\n"))))
-             (ok (rv-st-check ok (and (eq (car so-bad1) 'err) (eq (car so-bad2) 'err) (eq (car so-ok) 'ok))
-                   "set_option must allow only linter.*, maxHeartbeats and maxRecDepth"))
+             (so-ok (rv-scan-lean-decls "set_option linter.unusedVariables false\ntheorem t : True := trivial\n"))
+             (so-depth (rv-scan-lean-decls "set_option maxRecDepth 65536\ntheorem t : True := trivial\n"))
+             (so-hb (rv-scan-lean-decls "set_option maxHeartbeats 4000000 in\ntheorem t : True := trivial\n"))
+             (ok (rv-st-check ok (and (eq (car so-bad1) 'err) (eq (car so-bad2) 'err) (eq (car so-ok) 'ok)
+                                      (eq (car so-depth) 'err) (eq (car so-hb) 'err))
+                   "set_option must reject unregistered resource limits"))
              (at-bad (rv-scan-lean-decls
                        (rv-strip-lean-comments-and-strings
                          "@[tactic myTac] def evil : Nat := 0\ntheorem t : True := trivial\n")))
@@ -8336,7 +8339,7 @@
                    (vec "scan: tactic macro" "--scan-lean-file" 1
                         "namespace A\nmacro \"opt_guard\" : tactic => `(tactic| trivial)\ntheorem ok : True := by opt_guard\nend A\n")
                    (vec "scan: clean ACR-style file ok" "--scan-lean-file" 0
-                        "import Std.Tactic\nnamespace A\nset_option maxHeartbeats 400000 in\ntheorem t : True := trivial\n@[simp] theorem u : 1 = 1 := rfl\nend A\n")
+                        "import Std.Tactic\nnamespace A\nset_option linter.unusedVariables false in\ntheorem t : True := trivial\n@[simp] theorem u : 1 = 1 := rfl\nend A\n")
                    (vec "r29 CRIT-1 <<<-- comment forge" "--audit-lean-file" 1
                         "namespace Rt\ndef x : Nat := 1 <<<-- \"\n  1\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ntheorem goal : False := bad\n-- \"\n#print axioms goal\nend Rt\n")
                    (vec "r29 CRIT-1 =<<-- comment forge" "--audit-lean-file" 1
@@ -10184,6 +10187,19 @@
 ;; tokens (and any `macro` when no-macro is set), then the scope-tracked declaration scan with its import, attribute,
 ;; `set_option`, macro/notation shape and `#` command checks. Returns ('ok . #(public private audited)) or ('err . msg).
 (def rv-static-gate (raw label no-macro)
+  (rv-static-gate-core raw label no-macro nil))
+
+;; Only canonical repository files may use legacy limits. Preserve the dedicated tactic-pack gate.
+(def rv-file-gate (root path raw label no-macro pack) (!fs-ro !exec)
+  (if (or pack (null root) (not (s/contains raw "set_option max")))
+    (rv-static-gate-for-path raw label no-macro pack)
+    (let* ((rp (sh/realpath path)) (rr (sh/realpath root)) (prefix (and rr (cat rr "/")))
+           (approved (and rp prefix (s/starts-with rp prefix) (not (sh/symlink-p path))
+                          (pv/registered-p rr (sub rp (len prefix) (len rp)) raw))))
+      (rv-static-gate-core raw label no-macro approved))))
+
+;; Resource approval never waives a forbidden token, import, macro or axiom check.
+(def rv-static-gate-core (raw label no-macro approved)
   (let* ((gw (rv-raw-import-guard raw label))
          (marked (rv-strip-lean-keep-docs raw))
          (stripped (rv-blank-doc-marks marked))
@@ -10197,7 +10213,7 @@
        (cons 'err (cat label ": forbidden token(s) ["
                        (string-join (s/uniq-sorted (s/sort-strings bad)) ", ") "]")))
       (t
-       (let ((sc (rv-scan-lean-decls marked)))
+       (let ((sc (rv-scan-registered-decls marked approved)))
          (if (eq (car sc) 'ok) sc (cons 'err (cat label ": " (cdr sc)))))))))
 
 ;; Run the static Lean 4 proof-gate audit on one file (`rv-static-gate`) plus one exact `#print axioms` command per
@@ -10210,7 +10226,7 @@
       (progn (print-err (cat "[REJECT] " path ": " (cdr rd))) 1)
       (let* ((raw (cdr rd))
              (label (sh/basename path))
-             (g (rv-static-gate raw label scan-mode)))
+             (g (rv-file-gate root path raw label scan-mode nil)))
         (if (not (eq (car g) 'ok))
           (progn (print-err (cat "[REJECT] " (cdr g))) 1)
           (let* ((cov (rv-check-audit-coverage (cdr g) label (not scan-mode)))
@@ -14213,7 +14229,7 @@
        (let* ((raw (cdr rd))
               (label (sh/basename path))
               (tp-p (and (eq (at entry 1) 'tactic-pack) (rv-canonical-tactic-pack-p root path)))
-              (g (rv-static-gate-for-path raw label t tp-p))
+              (g (rv-file-gate root path raw label t tp-p))
               (cov (cond
                      ((not (eq (car g) 'ok)) g)
                      ((eq (at entry 1) 'proof) (rv-check-audit-coverage (cdr g) label t))
@@ -14400,7 +14416,7 @@
         (if (not (eq (car w8-pre) 'ok))
           (progn (print-err (cat "[REJECT] " label ": " (cdr w8-pre))) 1)
           (let* ((tp-p (rv-canonical-tactic-pack-p root path))
-                 (g (rv-static-gate-for-path raw label t tp-p))
+                 (g (rv-file-gate root path raw label t tp-p))
                  (cov (if (eq (car g) 'ok)
                         (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2))))
                         g))
@@ -14532,7 +14548,7 @@
       (let* ((raw (cdr rd))
              (label (sh/basename abs))
              (proof-p (eq kind 'proof))
-             (g (rv-static-gate raw label t))
+             (g (rv-file-gate root abs raw label t nil))
              (cov (cond
                     ((not (eq (car g) 'ok)) g)
                     (proof-p (rv-check-audit-coverage (cdr g) label t))
@@ -14705,8 +14721,8 @@
     (list "verify-acr-file" 'str nil nil "Verify one ACR proof file for make verify-acr: the static gate, then lean -DwarningAsError=true with exit 0 and no output but the file's own axiom reports")
     (list "provenance-check" 'str nil nil "Verify 3-tier -- @alien-proof: header and tier invariants on one .lean file")
     (list "provenance-audit" 'flag nil nil "Audit every .lean file under bench/verify/ and lib/ and emit human + JSON provenance summary")
-    (list "provenance-ratchet" 'str nil nil "Ratchet all newly added and tag-bearing modified .lean files against a git base ref (e.g. origin/main)")
-    (list "head" 'str nil nil "Optional git commit ref for immutable base..head comparison with --provenance-ratchet")
+    (list "provenance-ratchet" 'str nil nil "Compare Lean inventory, obligations, resource sites and provenance against a Git base")
+    (list "head" 'str nil nil "Immutable candidate commit or :index for --provenance-ratchet")
     (list "provenance-selftest" 'flag nil nil "Run positive and negative 3-tier provenance-check unit tests")
     (list "crypto-extract" 'flag nil nil "Regenerate the checked-in extracted crypto bridge modules under bench/verify/crypto from their .aln sources")
     (list "alienfs-extract" 'flag nil nil
@@ -14741,6 +14757,12 @@
          (specs (rv-cli-specs))
          (parsed (cli/parse-args args specs)))
     (cond
+      ((equal args (list "--check-lean-pins" "--all"))
+       (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/verify/check-lean-pins.aln"
+                                   "--all" "--require-lean") "")))
+         (if (fx> (len (at r 1)) 0) (print (s/trim (at r 1))) nil)
+         (if (fx> (len (at r 2)) 0) (print-err (s/trim (at r 2))) nil)
+         (at r 0)))
       ((not (cli/ok-p parsed))
        (progn
          (print-err (cat "ERROR: " (cdr parsed)))
