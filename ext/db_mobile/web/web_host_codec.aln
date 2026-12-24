@@ -28,6 +28,12 @@
     (let ((n (len s)))
       (cond ((fx< cap n) -1) ((fx= n 0) 0) ((ffi-ptr-null? dst) -1) (t (progn (ffi-write-bytes dst n s) n)))))
 
+  ;; Share the pointer checks and unboxing for wire words across validators.
+  (def- read-u32 ((ptr int) (off i64)) -> i64 !ffi (ffi-read-u32 ptr off))
+
+  ;; Preserve out-of-range unsigned counters for each caller's fixnum check.
+  (def- read-u64 ((ptr int) (off i64)) -> int !ffi (ffi-read-u64 ptr off))
+
   ;; Write a 32-bit unsigned little-endian integer v to ptr+off.
   (def write-u32-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
     (ffi-write-i32 ptr off (fx- (fxxor (fxand v 4294967295) 2147483648) 2147483648))
@@ -42,7 +48,7 @@
 
   ;; True iff the 8-byte LE word at ptr+off has canonical signed 61-bit top 4 bits (0x0 or 0xf).
   (def canon-i61-ok-p ((ptr int) (off i64)) -> bool !ffi
-    (let ((top4 (fxand (ffi-read-u32 ptr (fx+ off 4)) 4026531840)))
+    (let ((top4 (fxand (read-u32 ptr (fx+ off 4)) 4026531840)))
       (or (fx= top4 0) (fx= top4 4026531840))))
 
   ;; Decode a canonical signed 61-bit LE integer at ptr+off (caller verified canon-i61-ok-p).
@@ -92,12 +98,12 @@
           ((fx= tag 4)
            (cond
              ((fx> (fx+ p 8) lim) -7)
-             ((fx= (fxand (ffi-read-u32 ptr (fx+ p 4)) 2146435072) 2146435072) -10)
+             ((fx= (fxand (read-u32 ptr (fx+ p 4)) 2146435072) 2146435072) -10)
              (t (fxor (fxshl (fx+ p 8) 26) left))))
           ((or (fx= tag 5) (fx= tag 6))
            (if (fx> (fx+ p 4) lim)
              -7
-             (let* ((slen (ffi-read-u32 ptr p)) (s (fx+ p 4)) (bc (fxand (fx+ slen 8) -8)))
+             (let* ((slen (read-u32 ptr p)) (s (fx+ p 4)) (bc (fxand (fx+ slen 8) -8)))
                (cond
                  ((fx> slen (fx- lim s)) -7) ((fx> bc left) -14)
                  ((and (fx= tag 5) (not (utf8-ptr-valid-p ptr s (fx+ s slen)))) -11)
@@ -105,7 +111,7 @@
           ((fx= tag 7)
            (if (fx> (fx+ p 4) lim)
              -7
-             (let* ((cnt (ffi-read-u32 ptr p)) (s (fx+ p 4)) (need (fx+ 32 (fx* cnt 64))))
+             (let* ((cnt (read-u32 ptr p)) (s (fx+ p 4)) (need (fx+ 32 (fx* cnt 64))))
                (cond
                  ((fx> cnt (pr/ADMP-MAX-LIST-ITEMS)) -12) ((fx> cnt (fx- lim s)) -7) ((fx> need left) -14)
                  ((fx= cnt 0) (fxor (fxshl s 26) (fx- left need))) ((fx>= depth 8) -13)
@@ -239,10 +245,10 @@
            (magic (if req-p 1364018241 1380795457)))
       (cond
         ((fx< n 0) -2) ((fx> n lim) -1) ((or (fx< n (pr/ADMP-MIN-BYTES)) (ffi-ptr-null? ptr)) -2)
-        ((not (fx= (ffi-read-u32 ptr 8) n)) -2) ((not (fx= (ffi-read-u32 ptr 0) magic)) -3)
-        ((not (fx= (ffi-read-u32 ptr 4) (pr/ADMP-VERSION))) -4)
-        ((not (fx= (ffi-crc32c ptr (fx- n 4)) (ffi-read-u32 ptr (fx- n 4)))) -5)
-        (t (let ((code (ffi-read-u32 ptr 12)))
+        ((not (fx= (read-u32 ptr 8) n)) -2) ((not (fx= (read-u32 ptr 0) magic)) -3)
+        ((not (fx= (read-u32 ptr 4) (pr/ADMP-VERSION))) -4)
+        ((not (fx= (ffi-crc32c ptr (fx- n 4)) (read-u32 ptr (fx- n 4)))) -5)
+        (t (let ((code (read-u32 ptr 12)))
              (if (not (if req-p (pr/admq-op-valid-p code) (pr/admr-status-valid-p code)))
                -6
                (let* ((tot-rem (let ((d (fx- (pr/ADMP-MAX-TOTAL-BYTES) n))) (if (fx< d 0) 0 d)))
@@ -336,7 +342,7 @@
   ;; Classify segment kind (1..6) from ADMS header bytes (is-bytes != 0) or filename prefix (is-bytes == 0).
   (def web-seg-kind ((is-bytes i64) (ptr int) (n i64) (fb i64)) -> i64 !ffi
     (if (not (fx= is-bytes 0))
-      (if (and (not (ffi-ptr-null? ptr)) (fx>= n 9) (fx= (ffi-read-u32 ptr 0) 1397572673))
+      (if (and (not (ffi-ptr-null? ptr)) (fx>= n 9) (fx= (read-u32 ptr 0) 1397572673))
         (let ((k (ffi-read-u8 ptr 8))) (if (and (fx>= k 1) (fx<= k 6)) k fb)) fb)
       (let ((s (read-bytes-max ptr n 64)))
         (cond
@@ -353,36 +359,22 @@
   (def web-check-adml-frame ((ptr int) (n i64) (has-exp i64) (exp-lsn int) (out int) (out-cap i64)) -> i64 !ffi
     (if (or (ffi-ptr-null? ptr) (ffi-ptr-null? out) (fx< n 24) (fx< out-cap 16))
       -1
-      (let ((plen (ffi-read-u32 ptr 0)) (opcode (ffi-read-u32 ptr 4)) (flsn (ffi-read-u64 ptr 8)))
+      (let ((plen (read-u32 ptr 0)) (opcode (read-u32 ptr 4)) (flsn (read-u64 ptr 8)))
         (cond
           ((or (not (fx= (fx+ plen 24) n)) (not (fixnump flsn))) -2)
           ((and (not (fx= has-exp 0)) (or (not (fixnump exp-lsn)) (not (fx= flsn exp-lsn)))) -3)
           (t (write-u32-le! out 0 opcode) (write-u32-le! out 4 plen) (ffi-write-u64 out 8 flsn) 0)))))
 
-  ;; Encode ADMK(0)/ADMT(1)/ADMD(2)/ADMF(3) from packed request in in-ptr[0..in-len) into out[0..cap).
-  (def web-rec-encode ((kind i64) (in-ptr int) (in-len i64) (out int) (cap i64)) -> i64 !ffi
-    (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? out) (fx< in-len 20) (fx< cap 0))
-      -1
-      (let ((b0 (ffi-read-u8 in-ptr 0)) (cls (ffi-read-u8 in-ptr 1))
-            (edl (ffi-read-u16 in-ptr 4)) (nml (ffi-read-u16 in-ptr 6))
-            (hb (ffi-read-u64 in-ptr 8)) (bidl (ffi-read-u16 in-ptr 16)))
-        (if (or (fx> edl 16) (fx> nml 240) (fx> bidl 128) (fx> (fx+ 20 (fx+ edl (fx+ nml bidl))) in-len))
-          -1
-          (let* ((ed (read-bytes-max (ffi-ptr-add in-ptr 20) edl 16))
-                 (nm (read-bytes-max (ffi-ptr-add in-ptr (fx+ 20 edl)) nml 240))
-                 (bid (read-bytes-max (ffi-ptr-add in-ptr (fx+ 20 (fx+ edl nml))) bidl 128)))
-            (if (or (null ed) (null nm) (null bid))
-              -1
-              (let ((r (cond
-                         ((or (fx= kind 0) (fx= kind 1))
-                          (if (or (not (fixnump hb)) (fx< hb 1) (fx> hb (dbt/DB-U60-MAX)))
-                            (res/Err (st/StoreBadArg))
-                            (let ((cr (st/make-creationrec b0 cls hb ed nm)))
-                              (if (fx= kind 1) (st/admt-encode cr) (st/admk-encode cr)))))
-                         ((fx= kind 2) (st/admd-encode (st/make-destroyrec b0 cls ed nm)))
-                         ((fx= kind 3) (st/admf-encode (st/make-writefailedrec (not (fx= b0 0)) bid ed nm)))
-                         (t (res/Err (st/StoreBadArg))))))
-                (match r ((res/Err _) -1) ((res/Ok raw) (write-bytes-fit out cap raw))))))))))
+  ;; Encode ADMK/ADMT/ADMD/ADMF directly from op 11's bounded MvStr payloads, without a scratch packet.
+  (def web-rec-encode ((kind i64) (b0 i64) (cls i64) (hb i64) (ed str) (nm str) (bid str)
+                       (out int) (cap i64)) -> i64 !ffi
+    (let ((r (case kind
+               ((0 1) (let ((cr (st/make-creationrec b0 cls hb ed nm)))
+                        (if (fx= kind 1) (st/admt-encode cr) (st/admk-encode cr))))
+               (2 (st/admd-encode (st/make-destroyrec b0 cls ed nm)))
+               (3 (st/admf-encode (st/make-writefailedrec (not (fx= b0 0)) bid ed nm)))
+               (else (res/Err (st/StoreBadArg))))))
+      (match r ((res/Err _) -1) ((res/Ok raw) (write-bytes-fit out cap raw)))))
 
   ;; Decode ADMK(0)/ADMT(1)/ADMD(2)/ADMF(3) from buf[0..blen) using exp-ptr[0..exp-len) into out[0..cap).
   (def web-rec-decode ((kind i64) (buf int) (blen i64) (exp-ptr int) (exp-len i64) (out int) (cap i64)) -> i64 !ffi
@@ -420,15 +412,22 @@
                              (if (fx> bl 0) (ffi-write-bytes (ffi-ptr-add out 16) bl bid) nil) 0))))))
               (t -2)))))))
 
+  ;; Share the fixed ADMN framing checks. Some metadata probes intentionally ignore the version and CRC.
+  (def- admn-p ((slot int) (n i64)) -> bool !ffi
+    (and (not (ffi-ptr-null? slot)) (fx= n (sg/ADMN-SLOT-BYTES)) (fx= (read-u32 slot 0) 1313686593)))
+
+  ;; Check version before reading any version-specific fields.
+  (def- admn-v1-p ((slot int) (n i64)) -> bool !ffi
+    (and (admn-p slot n) (fx= (read-u32 slot 4) (sg/ADMN-VERSION))))
+
   ;; Zero-copy validate 64 KiB ADMN v1 manifest slot and populate out[0..out-cap) (0:gen, 8:mode, 9:cls, 16:hb).
   (def web-admn-slot-header ((slot int) (n i64) (out int) (out-cap i64)) -> i64 !ffi
     (let ((sbytes (sg/ADMN-SLOT-BYTES)))
       (cond
-        ((or (ffi-ptr-null? slot) (ffi-ptr-null? out) (not (fx= n sbytes)) (fx< out-cap 24)) -2)
-        ((or (not (fx= (ffi-read-u32 slot 0) 1313686593)) (not (fx= (ffi-read-u32 slot 4) (sg/ADMN-VERSION)))) -2)
-        ((not (fx= (ffi-crc32c slot (fx- sbytes 4)) (ffi-read-u32 slot (fx- sbytes 4)))) -2)
-        (t (let ((gen (ffi-read-u64 slot 8)) (mode (ffi-read-u8 slot 16))
-                 (cls (ffi-read-u8 slot 17)) (raw-bud (ffi-read-u64 slot 20)))
+        ((or (ffi-ptr-null? out) (fx< out-cap 24) (not (admn-v1-p slot n))) -2)
+        ((not (fx= (ffi-crc32c slot (fx- sbytes 4)) (read-u32 slot (fx- sbytes 4)))) -2)
+        (t (let ((gen (read-u64 slot 8)) (mode (ffi-read-u8 slot 16))
+                 (cls (ffi-read-u8 slot 17)) (raw-bud (read-u64 slot 20)))
              (if (or (not (fixnump gen)) (fx< gen 1) (fx> gen (dbt/DB-U60-MAX)) (not (sg/durability-valid-p mode cls)))
                -2
                (progn (ffi-write-u64 out 0 gen) (ffi-write-u8 out 8 mode) (ffi-write-u8 out 9 cls)
@@ -436,8 +435,7 @@
 
   ;; Return 1 iff slot[0..n) is a 64 KiB ADMN v1 slot with ADME v1 seal flag + non-zero suite bits set.
   (def web-admn-is-sealed ((slot int) (n i64)) -> i64 !ffi
-    (if (or (ffi-ptr-null? slot) (not (fx= n (sg/ADMN-SLOT-BYTES)))
-            (not (fx= (ffi-read-u32 slot 0) 1313686593)) (not (fx= (ffi-read-u32 slot 4) (sg/ADMN-VERSION))))
+    (if (not (admn-v1-p slot n))
       0
       (let ((flags (ffi-read-u16 slot 18)))
         (if (and (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 14) 0))) 1 0))))
@@ -455,14 +453,14 @@
       -1
       (let ((el (ffi-read-u16 slot (fx+ off 4))))
         (if (and (fx= el nlen) (fx<= el 32) (ptr-bytes-eq-p slot (fx+ off 6) nm-ptr 0 nlen))
-          (progn (ffi-write-u64 out 0 (ffi-read-u64 slot (fx+ off 40)))
-                 (write-u32-le! out 8 (ffi-read-u32 slot (fx+ off 48))) 0)
+          (progn (ffi-write-u64 out 0 (read-u64 slot (fx+ off 40)))
+                 (write-u32-le! out 8 (read-u32 slot (fx+ off 48))) 0)
           (find-seg-loop slot (fx+ off 72) (fx- rem 1) nm-ptr nlen out)))))
 
   ;; Parse SegEntry length and CRC32C for segment name nm-ptr[0..nlen) from 64 KiB ADMN slot into out[0..out-cap).
   (def web-admn-find-seg-meta ((slot int) (slen i64) (nm-ptr int) (nlen i64) (out int) (out-cap i64)) -> i64 !ffi
-    (if (or (ffi-ptr-null? slot) (ffi-ptr-null? nm-ptr) (ffi-ptr-null? out) (not (fx= slen (sg/ADMN-SLOT-BYTES)))
-            (fx<= nlen 0) (fx> nlen 32) (fx< out-cap 12) (not (fx= (ffi-read-u32 slot 0) 1313686593)))
+    (if (or (ffi-ptr-null? nm-ptr) (ffi-ptr-null? out) (fx<= nlen 0) (fx> nlen 32) (fx< out-cap 12)
+            (not (admn-p slot slen)))
       -1
       (find-seg-loop slot (fx+ 96 (fx* (ffi-read-u16 slot 88) 12)) (ffi-read-u16 slot 90) nm-ptr nlen out)))
 
@@ -471,11 +469,9 @@
                             (out int) (out-cap i64)) -> i64 !ffi
     (if (or (ffi-ptr-null? hdr) (ffi-ptr-null? out) (fx< hdr-len 80) (fx< out-cap 24)
             (fx< exp-len (sg/ADMS-MIN-BYTES)) (fx> exp-len 67113060)
-            (not (fx= (ffi-read-u32 hdr 0) 1397572673)) (not (fx= (ffi-read-u8 hdr 8) exp-kind))
-            (not (fx= (ffi-read-u8 hdr 9) 0)) (not (fx= (ffi-read-u8 hdr 10) 0)) (not (fx= (ffi-read-u8 hdr 11) 0)))
+            (not (fx= (read-u32 hdr 0) 1397572673)) (fx> exp-kind 255) (not (fx= (read-u32 hdr 8) exp-kind)))
       -1
-      (let ((ver (ffi-read-u32 hdr 4))
-            (pay-len (ffi-read-u64 hdr 64)))
+      (let ((ver (read-u32 hdr 4)) (pay-len (read-u64 hdr 64)))
         (cond
           ((or (not (fx= ver exp-fmt)) (not (fixnump pay-len)) (fx< pay-len 0) (fx> pay-len 67108864)
                (and (fx= exp-kind 2) (fx< pay-len 24)))
@@ -500,26 +496,26 @@
       -1
       (let* ((nb (if (fx= pay-len 0) 0 (fxshr (fx+ pay-len 65535) 16)))
              (want-ft (fx+ 20 (fx* 4 nb))))
-        (if (or (not (fx= ft-len want-ft)) (not (fx= (ffi-read-u32 ft 0) 1112360001))
-                (not (fx= (ffi-read-u32 ft 4) 65536)) (not (fx= (ffi-read-u32 ft 8) nb))
-                (not (fx= (ffi-read-u32 ft 12) 0)))
+        (if (or (not (fx= ft-len want-ft)) (not (fx= (read-u32 ft 0) 1112360001))
+                (not (fx= (read-u32 ft 4) 65536)) (not (fx= (read-u32 ft 8) nb))
+                (not (fx= (read-u32 ft 12) 0)))
           -1
           (let* ((seed (ffi-crc32c hdr 80))
                  (meta-crc (ffi-crc32c-update seed ft (fx- ft-len 4)))
-                 (stored (ffi-read-u32 ft (fx- ft-len 4))))
+                 (stored (read-u32 ft (fx- ft-len 4))))
             (if (and (fx= meta-crc stored) (fx= meta-crc (fxand exp-crc 4294967295))) 0 -1))))))
 
   ;; Validate 24B ADRS v2 header + 8B ADSC v1 header; writes (0:nt, 4:dir_off, 8:rows_off) to out[0..out-cap).
   (def web-verify-adrs-hdr ((hdr int) (hdr-len i64) (sc int) (sc-len i64) (pay-len i64) (out int) (out-cap i64)) -> i64 !ffi
     (if (or (ffi-ptr-null? hdr) (ffi-ptr-null? sc) (ffi-ptr-null? out)
             (fx< hdr-len 24) (fx< sc-len 8) (fx< out-cap 12) (fx< pay-len 24)
-            (not (fx= (ffi-read-u32 hdr 0) 1397900353)) (not (fx= (ffi-read-u32 hdr 4) 2)))
+            (not (fx= (read-u32 hdr 0) 1397900353)) (not (fx= (read-u32 hdr 4) 2)))
       -1
-      (let* ((nt (ffi-read-u32 hdr 8)) (dir-off (ffi-read-u32 hdr 12))
-             (rows-off (ffi-read-u32 hdr 16)) (slen (ffi-read-u32 hdr 20))
+      (let* ((nt (read-u32 hdr 8)) (dir-off (read-u32 hdr 12))
+             (rows-off (read-u32 hdr 16)) (slen (read-u32 hdr 20))
              (exp-dir (fx+ 24 slen)) (exp-rows (fx+ exp-dir (fx* nt 24))))
         (if (or (fx> nt 256) (fx< slen 14) (not (fx= dir-off exp-dir)) (not (fx= rows-off exp-rows))
-                (fx> exp-rows pay-len) (not (fx= (ffi-read-u32 sc 0) 1129530433)) (not (fx= (ffi-read-u32 sc 4) 1)))
+                (fx> exp-rows pay-len) (not (fx= (read-u32 sc 0) 1129530433)) (not (fx= (read-u32 sc 4) 1)))
           -1
           (progn (write-u32-le! out 0 nt) (write-u32-le! out 4 dir-off) (write-u32-le! out 8 rows-off) 0)))))
 
@@ -528,8 +524,8 @@
     (if (or (ffi-ptr-null? de) (ffi-ptr-null? out) (fx< de-len 24) (fx< out-cap 24)
             (not (fixnump prev-tid)) (not (canon-i61-ok-p de 0)))
       -1
-      (let* ((tid (canon-i61-val de 0)) (nrows (ffi-read-u32 de 8)) (pk-off (ffi-read-u32 de 12))
-             (offs-off (ffi-read-u32 de 16)) (end-off (ffi-read-u32 de 20))
+      (let* ((tid (canon-i61-val de 0)) (nrows (read-u32 de 8)) (pk-off (read-u32 de 12))
+             (offs-off (read-u32 de 16)) (end-off (read-u32 de 20))
              (exp-offs (fx+ pk-off (fx* nrows 8))) (data-start (fx+ exp-offs (fx* (fx+ nrows 1) 4))))
         (if (or (fx<= tid prev-tid) (fx> tid 2147483647) (fx> nrows 1000000)
                 (not (fx= pk-off prev-end)) (not (fx= offs-off exp-offs)) (fx> data-start end-off)
@@ -560,7 +556,7 @@
                          (prev-o i64) (end-off i64) (out int)) -> i64 !ffi
     (if (fx>= i count)
       (progn (if (not (ffi-ptr-null? out)) (write-u32-le! out 0 prev-o) nil) 0)
-      (let ((oi (ffi-read-u32 buf (fx* i 4))))
+      (let ((oi (read-u32 buf (fx* i 4))))
         (cond
           (is-first (if (not (fx= oi data-start)) -1 (offs-batch-loop buf (fx+ i 1) count nil data-start oi end-off out)))
           ((or (fx< oi prev-o) (fx> oi end-off)) -1)
@@ -578,14 +574,13 @@
   ;; Return 1 iff ptr[0..n) is a valid unsealed inner ADMS v1 envelope header and byte length.
   (def web-check-inner-adms-v1 ((ptr int) (n i64)) -> i64 !ffi
     (if (and (not (ffi-ptr-null? ptr)) (fx>= n (sg/ADMS-MIN-BYTES)) (fx<= n (sg/ADMS-MAX-FILE-BYTES))
-             (fx= (ffi-read-u32 ptr 0) 1397572673) (fx= (ffi-read-u32 ptr 4) 1))
+             (fx= (read-u32 ptr 0) 1397572673) (fx= (read-u32 ptr 4) 1))
       1 0))
 
   ;; Resolve checkpoint segment/register metadata and ADMS format from 64 KiB ADMN slot into 32B out.
   (def web-ckpt-plan ((slot int) (slen i64) (seg-ptr int) (seg-len i64) (reg-ptr int) (reg-len i64)
                       (sealed i64) (out int) (out-cap i64)) -> i64 !ffi
-    (if (or (ffi-ptr-null? slot) (ffi-ptr-null? out) (fx< out-cap 32)
-            (not (fx= slen (sg/ADMN-SLOT-BYTES))) (not (fx= (ffi-read-u32 slot 0) 1313686593)))
+    (if (or (ffi-ptr-null? out) (fx< out-cap 32) (not (admn-p slot slen)))
       -1
       (let* ((fmt (if (not (fx= (fxand (ffi-read-u16 slot 18) 1) 0)) 2 1)))
         (cond
@@ -599,14 +594,14 @@
              ((not (fx= (web-admn-find-seg-meta slot slen reg-ptr reg-len (ffi-ptr-add out 20) 12) 0))
               -1)
              (t
-              (let ((rlen (ffi-read-u64 out 20)) (rcrc (ffi-read-u32 out 28)))
+              (let ((rlen (read-u64 out 20)) (rcrc (read-u32 out 28)))
                 (write-u32-le! out 16 1) (write-u32-le! out 20 rcrc) (ffi-write-u64 out 24 rlen) 0))))))))
 
   ;; Validate adm_seal_manifest_select_open output buffer buf[0..n) and write 32B parsed header into out.
   (def web-seal-parse-select ((buf int) (n i64) (out int) (out-cap i64)) -> i64 !ffi
     (if (or (ffi-ptr-null? buf) (ffi-ptr-null? out) (fx< out-cap 32) (fx< n 65576))
       -1
-      (let ((sel (ffi-read-u64 buf 0)) (nlogs (ffi-read-u64 buf 32)))
+      (let ((sel (read-u64 buf 0)) (nlogs (read-u64 buf 32)))
         (if (or (not (fixnump sel)) (and (not (fx= sel 0)) (not (fx= sel 1)))
                 (not (fixnump nlogs)) (fx< nlogs 0) (fx> nlogs 16)
                 (not (fx= n (fx+ 65576 (fx* nlogs 48)))))

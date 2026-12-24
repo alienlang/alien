@@ -1,5 +1,5 @@
 /**
- * Wasm32 FFI bridges for AlienDB Mobile. Direct callers must initialize the ABI 11 `web_codec.wasm`
+ * Wasm32 FFI bridges for AlienDB Mobile. Direct callers must initialize the ABI 12 `web_codec.wasm`
  * with `initWebCodec(...)` from `admp_codec.mjs` before using either bridge outside the SDK.
  */
 import * as C from './admp_codec.mjs';
@@ -29,13 +29,6 @@ const src = (b) => (u8(b) && taLen.call(b) ? b : byteView(b));
 const salt = (s) => byteView(u8(s));
 // Not subarray(): it and its species are overridable.
 const head4 = (v) => (v && taLen.call(v) > 4 ? new U8(bufOf.call(v), offOf.call(v), 4) : v);
-// Ops 17/48: records owning n-byte `b` and u60 counters `ks`.
-const own = (r, k) => (Object.hasOwn(r, k) ? r[k] : null);
-const isRec = (r, ks, b = 'salt', n = 24) => r && u8(own(r, b)) && taLen.call(r[b]) === n
-  && ks.split(' ').every((k) => C.isU60(own(r, k)));
-const isSel = (s) => isRec(s, 'generation cutLsn durableFrontier', 'unsealedSlot', 65536)
-  && [0, 1].includes(own(s, 'selectedSlot')) && Array.isArray(own(s, 'logs')) && s.logs.length <= 16
-  && s.logs.every((l) => isRec(l, 'seq firstLsn replayEndLsn'));
 function spanLen(b, max = SEAL_MAX_BUF, min = 0, code = 'bad-argument') {
   const v = src(b), n = v ? taLen.call(v) : -1;
   return C.need(n < min || n > max ? null : n, n > max && max === SEAL_MAX_BUF ? 'capacity-exceeded' : code, 'span');
@@ -193,12 +186,12 @@ export class WasmSealBridge {
       if (n > outCap || !C.isValidSpan(this._exports, this._outPtr, n)) throw this._poisonAbi(`${ctx}: out OOB`);
       dirty = n;
       const out = new Uint8Array(this._exports.memory.buffer, this._outPtr, n);
-      // Own ops 17/48 replies before the wipe. Bad wire/shape poisons; capacity and traps propagate.
-      let res = decode ? null : new Uint8Array(out);
-      try { res ??= C.wcCtl(decode, [out]); }
+      if (!decode) return new Uint8Array(out);
+      // Op 52 checks the record before decoding. Only bad wire poisons the bridge.
+      let res;
+      try { res = C.wcCtl(decode, [out]); }
       catch (e) { if (!(e instanceof TypeError || e?.code === 'protocol-error')) throw e; }
-      if (!res || (decode && !(decode === 17 ? isSel(res) : isRec(res, 'logSeq firstLsn'))))
-        throw this._poisonAbi(`${decode === 17 ? 'select_open' : fn} layout`);
+      if (!res) throw this._poisonAbi(`${decode === 17 ? 'select_open' : fn} layout`);
       return res;
     } finally {
       zeroSpan(this._exports, this._outPtr, this._outCap, dirty);
