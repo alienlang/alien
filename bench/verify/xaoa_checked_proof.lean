@@ -521,6 +521,14 @@ theorem xaoa_xrel2_rejects_exec_non_text
     xaoa_chk_xrel2_rec_rc_typed psec pkind flags poff tid addend psec_len is_a64 nsyms tsec_len aoff alen ≠ 0 := by
   grind [xaoa_chk_xrel2_rec_rc_typed]
 
+/-- 9c. A local AArch64 call or jump must land on a four-byte boundary after applying the addend. -/
+theorem xaoa_xrel2_rejects_misaligned_exec
+    (psec pkind flags poff tid addend psec_len nsyms tsec_len aoff alen : Int)
+    (hloc : 2147483648 ≤ tid) (hexec : pkind = 3 ∨ pkind = 4)
+    (hmis : ((tid % 536870912) + addend) % 4 ≠ 0) :
+    xaoa_chk_xrel2_rec_rc_typed psec pkind flags poff tid addend psec_len true nsyms tsec_len aoff alen ≠ 0 := by
+  grind [xaoa_chk_xrel2_rec_rc_typed, xaoa_chk_exec_target_ok_p_typed]
+
 /-- 10. Symbolic end-marker sentinels (`is_end_sentinel = true`) are permitted ONLY on address-taking
     relocations `{1=RIP_REL32, 2=ABS64, 5=A64_ADRP_ADD21}` with `addend = 0`, NEVER on executable call/jump
     relocations `{0=TEXT_REL32, 3=A64_CALL26, 4=A64_JUMP26}` or non-zero addend. -/
@@ -872,6 +880,7 @@ theorem xaoa_header_preserved_slots_opaque (h1 h2 : List Int) (total_len : Int)
 #print axioms xaoa_dspan_flags_exact
 #print axioms xaoa_fspan_one_ok_implies_invariants
 #print axioms xaoa_xrel2_rejects_exec_non_text
+#print axioms xaoa_xrel2_rejects_misaligned_exec
 #print axioms xaoa_aligned_exact
 #print axioms xaoa_dspan_one_ok_implies_invariants
 #print axioms xaoa_xis_use_one_ok_framing
