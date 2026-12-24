@@ -5,6 +5,8 @@
 ;;;   uk_http_probe -- uk-s <host> <port>
 ;;;   uk_http_probe -- diff <host-a> <port-a> <host-b> <port-b> <http|kv>
 ;;;   uk_http_probe -- stress <host> <port>
+;;;   uk_http_probe -- flood <host> <port> <conns> <depth> <rounds> <read-bytes> <holders>
+;;;   uk_http_probe -- posts <host> <port> <conns> <body-bytes> <holders> <header-bytes>
 
 (import acr_net :as net)
 (import json :as js)
@@ -467,8 +469,183 @@
       ((fx= (wake-series-loop host port wire want 5 0) 5) 0)
       (t 1))))
 
+;; Outcome of one pipelined flood connection: complete byte-exact 200s, explicit 503s, and how the connection ended
+;; early (`cut-*`: mid-response, `end-*`: between responses; `fin`/`rst`: how the peer closed; `stall`: no byte in time).
+(struct FloodRes (ok i64) (s503 i64) (cut-fin i64) (cut-rst i64) (end-fin i64) (end-rst i64) (stall i64) (bad i64))
+
+;; Field-wise sum of two flood outcomes.
+(def- flood-add ((a FloodRes) (b FloodRes)) -> FloodRes
+  (make-floodres (fx+ (floodres-ok a) (floodres-ok b)) (fx+ (floodres-s503 a) (floodres-s503 b))
+    (fx+ (floodres-cut-fin a) (floodres-cut-fin b)) (fx+ (floodres-cut-rst a) (floodres-cut-rst b))
+    (fx+ (floodres-end-fin a) (floodres-end-fin b)) (fx+ (floodres-end-rst a) (floodres-end-rst b))
+    (fx+ (floodres-stall a) (floodres-stall b)) (fx+ (floodres-bad a) (floodres-bad b))))
+
+;; W4 page requested by request `k` of connection `c` (1..16, so a response swapped between requests is detected).
+(def- flood-page ((c i64) (k i64)) -> i64 (fx+ 1 (fxand (fx+ (fx* c 7) k) 15)))
+
+;; Keep-alive GETs of requests `k..hi-1` of connection `c`, in one pipelined batch with extra header lines `hx`.
+(def- flood-batch ((c i64) (k i64) (hi i64) (hx str) (acc (list str))) -> str
+  (if (fx>= k hi)
+    (string-join (reverse acc) "")
+    (flood-batch c (fx+ k 1) hi hx
+      (cons (cat "GET /table/" (str (flood-page c k)) " HTTP/1.1\r\nHost: bench.local:18080\r\n" hx "\r\n") acc))))
+
+;; Classify a connection that ended after `ok` complete responses with `have` unparsed bytes: `how` is 0 = FIN,
+;; 1 = RST or write error, 2 = stall. Prints one CUT line for a response cut mid-body or a stall.
+(def- flood-end ((c i64) (ok i64) (buf str) (how i64)) -> FloodRes !io
+  (let* ((he (string-find buf "\r\n\r\n" 0))
+         (cut (fx> (len buf) 0)))
+    (if (or cut (fx= how 2))
+      (print (cat "CUT conn=" (str c) " after=" (str ok) " how=" (cond ((fx= how 0) "fin") ((fx= how 1) "rst") (t "stall"))
+               " got=" (str (len buf)) " status=" (str (resp-status buf))
+               " content_length=" (str (if (fx< he 0) -1 (parse-cl-hdr buf 0 he))))))
+    (cond
+      ((fx= how 2) (make-floodres ok 0 0 0 0 0 1 0))
+      ((fx= how 0) (if cut (make-floodres ok 0 1 0 0 0 0 0) (make-floodres ok 0 0 0 1 0 0 0)))
+      (t (if cut (make-floodres ok 0 0 1 0 0 0 0) (make-floodres ok 0 0 0 0 1 0 0))))))
+
+;; Drive requests `k..total-1` of connection `c`: writes the next batch of `depth` GETs once `k` reaches `sent`, reads
+;; `rmax` bytes at a time, and checks every response byte for byte against its page.
+(def- flood-loop ((fd i64) (c i64) (k i64) (sent i64) (total i64) (depth i64) (rmax i64) (pages (vec str)) (buf str))
+  -> FloodRes !io
+  (cond
+    ;; Nothing may follow the last response: neither bytes already read nor any that arrive shortly after.
+    ((fx>= k total)
+     (let ((extra (if (fx> (len buf) 0) buf (net/acr-tcp-read-opt fd rmax 30))))
+       (make-floodres k 0 0 0 0 0 0 (if (or (null extra) (fx= (len extra) 0)) 0 1))))
+    ((fx>= k sent)
+     (let ((hi (if (fx> (fx+ sent depth) total) total (fx+ sent depth))))
+       (if (null (net/acr-tcp-write-opt fd (flood-batch c sent hi "" nil) 20000))
+         (flood-end c k buf 1)
+         (flood-loop fd c k hi total depth rmax pages buf))))
+    (t
+     (let* ((he (string-find buf "\r\n\r\n" 0))
+            (cl (if (fx< he 0) -1 (parse-cl-hdr buf 0 he)))
+            (need (if (fx< cl 0) -1 (fx+ (fx+ he 4) cl))))
+       (cond
+         ((and (fx>= he 0) (fx< cl 0)) (make-floodres k 0 0 0 0 0 0 1))
+         ((and (fx>= need 0) (fx>= (len buf) need))
+          (let ((st (resp-status buf)) (want (at pages (flood-page c k))))
+            (cond
+              ((fx= st 503) (make-floodres k 1 0 0 0 0 0 0))
+              ((and (fx= st 200) (fx= cl (len want)) (string-eq-at buf (fx+ he 4) want))
+               (flood-loop fd c (fx+ k 1) sent total depth rmax pages (sub buf need (len buf))))
+              (t (make-floodres k 0 0 0 0 0 0 1)))))
+         (t
+          (let* ((t0 (sys-time-ns)) (chunk (net/acr-tcp-read-opt fd rmax 20000)))
+            (cond
+              ((null chunk) (flood-end c k buf (if (fx>= (fx- (sys-time-ns) t0) 19000000000) 2 1)))
+              ((fx= (len chunk) 0) (flood-end c k buf 0))
+              (t (flood-loop fd c k sent total depth rmax pages (cat buf chunk)))))))))))
+
+;; One flood connection actor: reports its outcome to `mainp`.
+(def- flood-conn ((host str) (port i64) (c i64) (total i64) (depth i64) (rmax i64) (pages (vec str)) (mainp (pid FloodRes)))
+  -> bool (!io !actors)
+  (let* ((fd (net/acr-tcp-connect-opt host port 20000))
+         (r (if (null fd) (make-floodres 0 0 0 0 0 1 0 0) (flood-loop fd c 0 0 total depth rmax pages ""))))
+    (if (not (null fd)) (net/acr-tcp-close fd))
+    (send mainp r)
+    t))
+
+;; Spawn flood connections `c..n-1`.
+(def- flood-spawn ((host str) (port i64) (c i64) (n i64) (total i64) (depth i64) (rmax i64) (pages (vec str))
+                   (mainp (pid FloodRes))) -> i64 (!io !actors)
+  (if (fx>= c n)
+    n
+    (progn
+      (spawn (lambda () (flood-conn host port c total depth rmax pages mainp)) nil)
+      (flood-spawn host port (fx+ c 1) n total depth rmax pages mainp))))
+
+;; Sum the outcomes of `n` flood connections.
+(def- flood-collect ((n i64) (acc FloodRes)) -> FloodRes !actors
+  (if (fx<= n 0) acc
+    (recv-match ((FloodRes a b c d e f g h) (flood-collect (fx- n 1) (flood-add acc (make-floodres a b c d e f g h)))))))
+
+;; Fill the oracle bodies of W4 pages `i..16` into `v`, indexed by page id.
+(def- flood-pages ((i i64) (v (!vec str))) -> (vec str)
+  (if (fx> i 16) v (flood-pages (fx+ i 1) (vec-set v i (oracle-w4-body i)))))
+
+;; Open holders `c..n-1`: each pipelines `depth` GETs with a 420-byte User-Agent and reads nothing, pinning a full TX
+;; ring, its queued credit and the largest header caches the server will keep.
+(def- flood-hold ((host str) (port i64) (c i64) (n i64) (depth i64) (acc (list i64))) -> (list i64) !io
+  (if (fx>= c n)
+    (reverse acc)
+    (let ((fd (net/acr-tcp-connect-opt host port 20000)))
+      (if (null fd)
+        (flood-hold host port (fx+ c 1) n depth acc)
+        (progn
+          (net/acr-tcp-write-opt fd (flood-batch c 0 depth (cat "User-Agent: " (repeat-str "u" 420 nil) "\r\n") nil) 20000)
+          (flood-hold host port (fx+ c 1) n depth (cons fd acc)))))))
+
+;; Read every response of holders `fds` (numbered from `c`) after the flood, closing each one.
+(def- flood-release ((fds (list i64)) (c i64) (depth i64) (pages (vec str)) (acc FloodRes)) -> FloodRes !io
+  (if (null fds) acc
+    (let ((r (flood-loop (car fds) c 0 depth depth depth 65536 pages "")))
+      (net/acr-tcp-close (car fds))
+      (flood-release (cdr fds) (fx+ c 1) depth pages (flood-add acc r)))))
+
+;; Pipelined W4 overload: `conns` concurrent keep-alive connections each send `rounds` batches of `depth` GETs, which
+;; exhausts the per-vCPU admission credit. Passes only when no response is cut, stalled or corrupt; an explicit 503 or a
+;; close between two responses is counted but tolerated, since neither can be mistaken for a complete response. With
+;; `holders`, that many non-reading connections pin their TX rings and credit for the whole flood and are read after it.
+(def- mode-flood ((host str) (port i64) (conns i64) (depth i64) (rounds i64) (rmax i64) (holders i64)) -> i64 (!io !actors)
+  (let* ((total (fx* depth rounds))
+         (pages (flood-pages 1 (vec-make 17 "")))
+         (held (flood-hold host port 0 holders depth nil))
+         (_sl (if (fx> holders 0) (pause-ms 50) 0))
+         (t0 (sys-time-ns))
+         ((me (pid FloodRes)) (self))
+         (_s (flood-spawn host port 0 conns total depth rmax pages me))
+         (r0 (flood-collect conns (make-floodres 0 0 0 0 0 0 0 0)))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (r (flood-release held 0 depth pages r0)))
+    (print (cat "FLOOD conns=" (str conns) " depth=" (str depth) " holders=" (str (length held)) " reqs=" (str (fx+ (fx* conns total) (fx* (length held) depth)))
+             " flood_ok=" (str (floodres-ok r0)) " ok=" (str (floodres-ok r))
+             " s503=" (str (floodres-s503 r)) " cut_fin=" (str (floodres-cut-fin r)) " cut_rst=" (str (floodres-cut-rst r))
+             " end_fin=" (str (floodres-end-fin r)) " end_rst=" (str (floodres-end-rst r))
+             " stall=" (str (floodres-stall r)) " bad=" (str (floodres-bad r)) " ms=" (str ms)))
+    (if (fx= (fx+ (fx+ (floodres-cut-fin r) (floodres-cut-rst r)) (fx+ (floodres-stall r) (floodres-bad r))) 0) 0 1)))
+
+;; One upload actor: sends a POST with extra header lines `hx` and `size` body bytes in two halves and reports 1 for a complete 405 answer (the
+;; benchmark router has only GET routes), else 0.
+(def- post-conn ((host str) (port i64) (size i64) (hx str) (body str) (mainp (pid i64))) -> bool (!io !actors)
+  (let* ((fd (net/acr-tcp-connect-opt host port 20000)) (half (fx/ size 2))
+         (ok (if (null fd) nil
+               (let* ((head (cat "POST /table/2 HTTP/1.1\r\nHost: bench.local:18080\r\n" hx "Content-Length: " (str size) "\r\n\r\n"))
+                      (w1 (net/acr-tcp-write-opt fd (cat head (sub body 0 half)) 20000))
+                      (_p (recv-match ((:after 5) t)))
+                      (w2 (if (null w1) nil (net/acr-tcp-write-opt fd (sub body half size) 20000)))
+                      (r (if (null w2) (vec nil 0 "" "") (read-framed-resp fd "" 20000))))
+                 (and (at r 0) (fx= (at r 1) 405) (fx> (len (at r 2)) 0))))))
+    (if (not (null fd)) (net/acr-tcp-close fd))
+    (send mainp (if ok 1 0))
+    t))
+
+;; Spawn upload actors `c..n-1`.
+(def- post-spawn ((host str) (port i64) (c i64) (n i64) (size i64) (hx str) (body str) (mainp (pid i64))) -> i64 (!io !actors)
+  (if (fx>= c n) n
+    (progn (spawn (lambda () (post-conn host port size hx body mainp)) nil) (post-spawn host port (fx+ c 1) n size hx body mainp))))
+
+;; Sum the reports of `n` upload actors.
+(def- post-collect ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc (recv-match (m (post-collect (fx- n 1) (fx+ acc m))))))
+
+;; `conns` concurrent uploads beside `holders` peers that never read. Passes when every upload is answered within 4 s, well
+;; before the 5 s and 30 s server deadlines that uploads waiting for each other's credit would run into.
+(def- mode-posts ((host str) (port i64) (conns i64) (size i64) (holders i64) (hdr i64)) -> i64 (!io !actors)
+  (let* ((held (flood-hold host port 0 holders 2 nil))
+         (_sl (if (fx> holders 0) (pause-ms 300) 0))
+         (t0 (sys-time-ns))
+         ((me (pid i64)) (self))
+         (_s (post-spawn host port 0 conns size (if (fx> hdr 0) (cat "X-Pad: " (repeat-str "p" hdr nil) "\r\n") "") (repeat-str "x" size nil) me))
+         (ok (post-collect conns 0))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (close-all held)
+    (print (cat "POSTS conns=" (str conns) " bytes=" (str size) " holders=" (str (length held)) " hdr=" (str hdr) " ok=" (str ok) " ms=" (str ms)))
+    (if (and (fx= ok conns) (fx= (length held) holders) (fx< ms 4000)) 0 1)))
+
 ;; CLI entrypoint.
-(def xa-cli-main () -> i64 !io
+(def xa-cli-main () -> i64 (!io !actors)
   (let ((args (cli-args)))
     (cond
       ((and (fx= (length args) 3) (equal (nth 0 args) "uk-s"))
@@ -479,6 +656,12 @@
        (mode-stress (nth 1 args) (parse-port (nth 2 args))))
       ((and (fx= (length args) 3) (equal (nth 0 args) "wake"))
        (mode-wake (nth 1 args) (parse-port (nth 2 args))))
+      ((and (fx= (length args) 8) (equal (nth 0 args) "flood"))
+       (mode-flood (nth 1 args) (parse-port (nth 2 args)) (parse-port (nth 3 args)) (parse-port (nth 4 args))
+         (parse-port (nth 5 args)) (parse-port (nth 6 args)) (parse-port (nth 7 args))))
+      ((and (fx= (length args) 7) (equal (nth 0 args) "posts"))
+       (mode-posts (nth 1 args) (parse-port (nth 2 args)) (parse-port (nth 3 args)) (parse-port (nth 4 args)) (parse-port (nth 5 args))
+         (parse-port (nth 6 args))))
       (t
-       (print "Usage: uk_http_probe -- <uk-s HOST PORT | diff HA PA HB PB MODE | stress HOST PORT | wake HOST PORT>")
+       (print "Usage: uk_http_probe -- <uk-s HOST PORT | diff HA PA HB PB MODE | stress HOST PORT | wake HOST PORT | flood HOST PORT CONNS DEPTH ROUNDS READ_BYTES HOLDERS | posts HOST PORT CONNS BODY_BYTES HOLDERS HEADER_BYTES>")
        2))))

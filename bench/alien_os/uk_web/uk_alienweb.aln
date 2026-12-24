@@ -7,7 +7,7 @@
 
 (module uk_alienweb
   (export
-    uk-main finish-spsc-one worker-run-one try-local-w4-fast try-local-w4-fast-fn rdy-chain-commit rdy-chain-pop should-halt-p MAX-RDY-CHAIN)
+    uk-main finish-spsc-one spsc-engine-credit spsc-try-submit spsc-commit step-fl mv3-fl step-conn check-tmo-one worker-run-one try-local-w4-fast try-local-w4-fast-fn rdy-chain-commit rdy-chain-pop should-halt-p MAX-RDY-CHAIN)
 
   (import web.types :as wt)
   (import web.router :as wr)
@@ -33,6 +33,8 @@
   (extern-c aos-tcp-rx-view-cur "aos_tcp_rx_view_cur" ((q0-ptr i64) (q0-len i64) (slot i64) (gen i64)) -> i64)
   (extern-c aos-tcp-tx-claim "aos_tcp_tx_claim" ((q-ptr i64) (q-len i64) (cid i64) (want i64)) -> i64)
   (extern-c aos-tcp-tx-claim-cur "aos_tcp_tx_claim_cur" ((q0-ptr i64) (q0-len i64) (want i64)) -> i64)
+  (extern-c aos-tcp-tx-room-cur "aos_tcp_tx_room_cur" ((q0-ptr i64) (q0-len i64)) -> i64)
+  (extern-c aos-tcp-abort "aos_tcp_abort" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
   (extern-c aos-tcp-tx-can-fit "aos_tcp_tx_can_fit" ((q-ptr i64) (q-len i64) (cid i64) (tot i64)) -> i64)
   (extern-c aos-tcp-tx-write-slab "aos_tcp_tx_write_slab"
     ((q-ptr i64) (q-len i64) (s-ptr i64) (s-len i64) (cid i64) (w i64) (seq i64) (blen i64)) -> i64)
@@ -76,6 +78,10 @@
   (def- SPSC-SLAB-SZ () -> i64 32768)
   (def- SPSC-DIRECT-CAP () -> i64 16128)
   (def- SPSC-DIRECT-BIT () -> i64 1073741824)
+  ;; Jobs in flight per SPSC ring (aos_spsc_pick_worker queues at most 2) and the largest credit one completion can
+  ;; charge: a full slab body plus its response head (<= 512 B) and queue node.
+  (def- SPSC-DEPTH () -> i64 2)
+  (def- SPSC-JOB-CREDIT () -> i64 33344)
   ;; Boot timeline offsets (mirrored from uk_guest_layout.aln) and vendor backfill MMIO register.
   (def- K-T-READY () -> i64 1368)
   (def- K-T-APP () -> i64 1392)
@@ -120,6 +126,16 @@
         ((or (fx<= nh 0) (fx> ncpu 8) (fx< io 0) (fx>= io nq)) (values 0 1 0))
         ((fx< io nh) (values (fx+ nq io) nq ncpu))
         (t (values (fx- io nh) (fx- nq nh) nh)))))
+
+  ;; Engine admission credit of an I/O vCPU that owns SPSC rings: the default budget minus what every job it can have in
+  ;; flight may charge on completion. Jobs are submitted only while the engine may queue TX, so by induction
+  ;; `used + in-flight * SPSC-JOB-CREDIT` never exceeds the full budget and a completion always finds its credit
+  ;; (`spsc-send-cold`), while the total stays inside H1-DEFAULT-CREDIT-BYTES.
+  (def spsc-engine-credit ((vcpu i64) (nqueues i64) (ncpu i64)) -> h1/H1Credit
+    (mv-let (lo step hi) (spsc-ring-range vcpu nqueues ncpu)
+      (let ((rings (if (fx>= lo hi) 0 (fx/ (fx+ (fx- hi lo) (fx- step 1)) step))))
+        (h1/make-h1credit (fx- (h1/H1-DEFAULT-CREDIT-BYTES) (fx* rings (fx* (SPSC-DEPTH) (SPSC-JOB-CREDIT)))) 0
+          (h1/H1-DEFAULT-CTRL-RESERVE) 0 0 0 0))))
 
   ;; True until all jobs in the owned ring range have been acknowledged.
   (def- spsc-inflight-p ((s-ptr i64) (s-len i64) (w i64) (step i64) (hi i64)) -> bool !ffi
@@ -225,6 +241,18 @@
                   (let ((r2 (tx-write-slice-cur q0 q0-len wire take (fx- tot take))))
                     (if (fx< r2 0) -1 (fx+ take r2)))))))))))
 
+  ;; Commit flags of one engine step on `(qp, cid)` (1 = wants TX room, 2 = close); every shell step goes through here. When
+  ;; engine conn `c` closed with a response cut mid-stream, the close becomes a TCP RST, so no client can take the partial
+  ;; response for a complete one.
+  (def step-fl ((qp i64) (cid i64) (c (? h1/H1Conn)) (closed bool) (want-tx bool)) -> i64 !ffi
+    (cond (closed (if (and (not (null c)) (h1/h1conn-aborted-p c)) (aos-tcp-abort qp (DEV-Q-LEN) cid)) 2)
+          (want-tx 1)
+          (t 0)))
+
+  ;; step-fl for the packed flags `sfl` of web-h1-conn-step-mv3.
+  (def mv3-fl ((qp i64) (cid i64) (c h1/H1Conn) (sfl i64)) -> i64 !ffi
+    (if (fx= (fxand sfl 4) 0) (fxand sfl 1) (step-fl qp cid c t nil)))
+
   ;; Release credit for a torn-down connection `cur` (idempotent), returning `(new-conn credit freed)`.
   (def- release-stale ((cur (? h1/H1Conn)) (credit h1/H1Credit)) -> (values (? h1/H1Conn) h1/H1Credit bool)
     (if (null cur)
@@ -257,13 +285,13 @@
             rx-len (not (fx= (fxand (fxshr view 48) 1) 0)) now-ns wall-off-s handler write-fn)))))
 
   ;; Runs the shared H1 engine on `conn` over `rx-str`, then commits the step in one fused `aos_tcp_step_done`.
-  (def- (step-conn !e) ((qp i64) (cid i64) (conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (rx-str str) (rx-len i64)
+  (def (step-conn !e) ((qp i64) (cid i64) (conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (rx-str str) (rx-len i64)
                         (pfin bool) (now-ns i64) (wall-off-s i64) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))
                         (write-fn (fn (str i64 i64) i64 !e)))
     -> (values (? h1/H1Conn) h1/H1Credit bool bool bool) (!ffi !try !e)
     (let* ((sr (h1/web-h1-conn-step conn credit opts rx-str 0 rx-len pfin now-ns wall-off-s handler write-fn))
            (closed (h1/h1stepres-closed sr))
-           (fl (fxor (if (h1/h1stepres-want-tx sr) 1 0) (if closed 2 0)))
+           (fl (step-fl qp cid (h1/h1stepres-conn sr) closed (h1/h1stepres-want-tx sr)))
            (_dn (aos-tcp-step-done qp (DEV-Q-LEN) cid (h1/h1stepres-consumed sr) (h1/h1stepres-handler-calls sr) fl)))
       (values (if closed nil (h1/h1stepres-conn sr)) (h1/h1stepres-credit sr)
         (not closed) (and (not closed) (h1/h1stepres-want-credit sr)) (h1/h1stepres-freed-credit sr))))
@@ -342,6 +370,40 @@
     (try-local-w4-fast-fn q-base q-len qp cid pg cur credit opts now-ns hh
       (lambda ((p i64)) -> wt/WebResp (bwh/w4-page-resp hh (vec (cons "page" (str p)))))))
 
+  ;; Commit one cold SPSC response step on `(qp, cid)` and re-arm the slot if more requests wait.
+  (def spsc-commit ((qp i64) (cid i64) (c h1/H1Conn) (closed bool) (partial bool)) -> i64 !ffi
+    (aos-tcp-step-done qp (DEV-Q-LEN) cid 0 1 (step-fl qp cid c closed partial))
+    (if closed 0 (aos-rdy-set-if-pending qp (DEV-Q-LEN) cid)))
+
+  ;; Submit one W4 render job unless the engine could no longer queue its response: past that point only jobs already in
+  ;; flight may charge credit (spsc-engine-credit). Returns the ring (>= 0), or -1 when nothing was submitted.
+  (def spsc-try-submit ((qp i64) (s-ptr i64) (s-len i64) (io i64) (nq i64) (ncpu i64) (pg i64) (cid i64) (gen i64) (dev i64) (rx-len i64)
+                        (credit h1/H1Credit) (opts h1/H1Opts)) -> i64 !ffi
+    (if (h1/h1-tx-credit-ok credit opts (SPSC-JOB-CREDIT))
+      (aos-spsc-submit qp (DEV-Q-LEN) s-ptr s-len io nq ncpu pg cid gen dev rx-len)
+      -1))
+
+  ;; Send one SPSC response `wire` that may not fit the TX ring, then commit the step; same results as finish-spsc-one.
+  ;; Its remainder is charged against the full default budget that spsc-engine-credit reserved for completions. A wire
+  ;; that has neither ring room nor credit (only a local re-render of a page beyond the slab size) is replaced, before its
+  ;; first byte, by a closing HTTP 503.
+  (def- spsc-send-cold ((qp i64) (cid i64) (wire0 str) (close0 bool) (cur h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64))
+    -> (values (? h1/H1Conn) h1/H1Credit bool bool bool) !ffi
+    (let* ((eng (h1/h1credit-budget-bytes credit))
+           (cr0 (h1/h1credit-with-budget-bytes credit (h1/H1-DEFAULT-CREDIT-BYTES)))
+           (ok (or (h1/h1-credit-fits cr0 (fx+ (len wire0) (h1/H1-CHUNK-NODE-OVERHEAD)))
+                   (fx= (aos-tcp-tx-can-fit qp (DEV-Q-LEN) cid (len wire0)) 1)))
+           (wire (if ok wire0 (h1/build-err-wire 503 "Service Unavailable")))
+           (sent (tx-write-slice qp cid wire 0 (len wire))))
+      (mv-let (nc cr1 closed f1)
+        (if (or close0 (not ok))
+          (h1f/web-h1-conn-finish-partial-close cur cr0 opts now-ns wire sent)
+          (h1f/web-h1-conn-finish-partial cur cr0 opts now-ns wire sent))
+        (spsc-commit qp cid nc closed (fx< sent (len wire)))
+        (values (if closed nil nc)
+          (h1/h1credit-with-budget-bytes cr1 eng)
+          (not closed) closed f1))))
+
   ;; Complete one finished SPSC W4 render job `(w, seq)` on connection `(dev, cid)` with zero GC body copy on the fast path.
   ;; Returns `(values next-conn credit live-p clr-cwait freed)`.
   (def finish-spsc-one ((qp i64) (s-ptr i64) (s-len i64) (cid i64) (gen i64) (w i64) (seq i64) (blen i64)
@@ -362,25 +424,10 @@
                    (resp (bwh/w4-page-resp hh (vec (cons "page" (str pg)))))
                    (body (match (wt/webresp-body resp) ((wt/RespHtml doc) (wh/safehtml-bytes doc)) (_ "")))
                    (hd (h1f/web-h1-conn-cached-head cur opts hh (len body))))
+              ;; Still exceeds max-resp-bytes or cache mismatch: fail closed with HTTP 500 + close.
               (if (null hd)
-                ;; Still exceeds max-resp-bytes or cache mismatch: fail closed with HTTP 500 + close.
-                (let* ((err500 (h1/build-err-wire 500 "Internal Server Error"))
-                       (sent (tx-write-slice qp cid err500 0 (len err500))))
-                  (mv-let (nc cr1 closed f1) (h1f/web-h1-conn-finish-partial-close cur credit opts now-ns err500 sent)
-                    (aos-tcp-step-done qp (DEV-Q-LEN) cid 0 1 (if closed 2 1))
-                    (values (if closed nil nc) cr1 (not closed) closed f1)))
-                (let* ((wire (cat hd body))
-                       (wlen (len wire))
-                       (sent (tx-write-slice qp cid wire 0 wlen)))
-                  (if (fx>= sent wlen)
-                    (let ((nc (h1f/web-h1-conn-commit-fast cur opts now-ns)))
-                      (aos-tcp-step-done qp (DEV-Q-LEN) cid 0 1 0)
-                      (aos-rdy-set-if-pending qp (DEV-Q-LEN) cid)
-                      (values nc credit t nil nil))
-                    (mv-let (nc cr1 closed f1) (h1f/web-h1-conn-finish-partial cur credit opts now-ns wire sent)
-                      (aos-tcp-step-done qp (DEV-Q-LEN) cid 0 1 (if closed 2 1))
-                      (if (not closed) (aos-rdy-set-if-pending qp (DEV-Q-LEN) cid))
-                      (values (if closed nil nc) cr1 (not closed) closed f1))))))
+                (spsc-send-cold qp cid (h1/build-err-wire 500 "Internal Server Error") t cur credit opts now-ns)
+                (spsc-send-cold qp cid (cat hd body) nil cur credit opts now-ns)))
             ;; Fast path: direct head write + zero-GC-alloc guest-RAM slab copy straight into TCP circular TX ring.
             (let* ((hlen (len head0))
                    (tot (fx+ hlen blen))
@@ -393,18 +440,7 @@
                    (aos-tcp-step-done qp (DEV-Q-LEN) cid 0 1 0)
                    (aos-rdy-set-if-pending qp (DEV-Q-LEN) cid)
                    (values (h1f/web-h1-conn-commit-fast cur opts now-ns) credit t nil nil)))
-                ((fx= fit 0)
-                 (let* ((wire (cat head0 (ffi-read-str slab-ptr blen)))
-                        (sent (tx-write-slice qp cid wire 0 (len wire))))
-                   (if (fx>= sent (len wire))
-                     (let ((nc (h1f/web-h1-conn-commit-fast cur opts now-ns)))
-                       (aos-tcp-step-done qp (DEV-Q-LEN) cid 0 1 0)
-                       (aos-rdy-set-if-pending qp (DEV-Q-LEN) cid)
-                       (values nc credit t nil nil))
-                     (mv-let (nc cr1 closed f1) (h1f/web-h1-conn-finish-partial cur credit opts now-ns wire sent)
-                       (aos-tcp-step-done qp (DEV-Q-LEN) cid 0 1 (if closed 2 1))
-                       (if (not closed) (aos-rdy-set-if-pending qp (DEV-Q-LEN) cid))
-                       (values (if closed nil nc) cr1 (not closed) closed f1)))))
+                ((fx= fit 0) (spsc-send-cold qp cid (cat head0 (ffi-read-str slab-ptr blen)) nil cur credit opts now-ns))
                 (t
                  (mv-let (_nc cr1 f1) (release-stale cur credit)
                    (aos-tcp-step-done qp (DEV-Q-LEN) cid 0 0 2)
@@ -420,7 +456,7 @@
         (flush-devs-loop q-base m-base (fx+ dev 1) ndev))))
 
   ;; Check timeout expiry on one live slot `(dev, cid)` given `cur`; returns `(next-conn credit live-p clear-cw freed)`.
-  (def- (check-tmo-one !e) ((q-base i64) (q-len i64) (qp i64) (mp i64) (slot i64) (cid i64) (cur (? h1/H1Conn))
+  (def (check-tmo-one !e) ((q-base i64) (q-len i64) (qp i64) (mp i64) (slot i64) (cid i64) (cur (? h1/H1Conn))
                             (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64)
                             (write-fn (fn (str i64 i64) i64 !e)))
     -> (values (? h1/H1Conn) h1/H1Credit bool bool bool) (!ffi !e)
@@ -435,7 +471,7 @@
                  (closed (h1/h1stepres-closed sr))
                  (want-tx (h1/h1stepres-want-tx sr))
                  (changed (or closed want-tx (h1/h1stepres-freed-credit sr)))
-                 (fl (fxor (if want-tx 1 0) (if closed 2 0)))
+                 (fl (step-fl qp cid (h1/h1stepres-conn sr) closed want-tx))
                  (_fl (if changed (progn (aos-tcp-step-done qp (DEV-Q-LEN) cid 0 0 fl) (aos-ring-flush qp (DEV-Q-LEN) mp (MMIO-STRIDE))) 0)))
             (values (if closed nil (h1/h1stepres-conn sr)) (h1/h1stepres-credit sr)
               (not closed) closed (h1/h1stepres-freed-credit sr)))))))
@@ -710,8 +746,7 @@
                    (dispatch
                      (cond
                        ((fx< pg-spsc 0) 0)
-                       ((fx>= (aos-spsc-submit qp (DEV-Q-LEN) s-ptr s-len vcpu nqueues ncpu pg-spsc cid
-                                (h1/h1conn-gen cur) dev rx-len) 0) 1)
+                       ((fx>= (spsc-try-submit qp s-ptr s-len vcpu nqueues ncpu pg-spsc cid (h1/h1conn-gen cur) dev rx-len credit opts) 0) 1)
                        ((fx>= (aos-spsc-poll-next s-ptr s-len vcpu nqueues ncpu) 0) -1)
                        (t 0))))
               (if (not (fx= dispatch 0))
@@ -738,7 +773,7 @@
                     (try-local-w4-fast-fn q-base q-len qp cid pg-spsc cur credit opts now-ns hh w4-fn)
                     (values 0 cur credit nil nil))
                   (if (not (fx= lf-st 0))
-                    (let* ((fl (if (fx< lf-st 0) (if lf-cl 2 1) 0))
+                    (let* ((fl (step-fl qp cid lf-nc lf-cl (fx< lf-st 0)))
                            (nview (rdy-chain-commit q-base q-len m-base m-len ndev dev cid rx-len 1 fl work))
                            (u1 (h1/h1credit-used-bytes lf-cr))
                            (pk1 (if (fx> u1 peak-cred) u1 peak-cred))
@@ -756,7 +791,7 @@
                       (let* ((closed (not (fx= (fxand sfl 4) 0)))
                              (wc1 (and (not closed) (not (fx= (fxand sfl 2) 0))))
                              (f1 (not (fx= (fxand sfl 8) 0)))
-                             (fl (fxor (fxand sfl 1) (if closed 2 0)))
+                             (fl (mv3-fl qp cid nc sfl))
                              (nview (rdy-chain-commit q-base q-len m-base m-len ndev dev cid consumed hcalls fl work))
                              (u1 (h1/h1credit-used-bytes cr1))
                              (pk1 (if (fx> u1 peak-cred) u1 peak-cred))
@@ -946,7 +981,7 @@
                      ((cwait !i64-vec) (i64-vec-make nw 0))
                      ((sbusy !i64-vec) (i64-vec-make nw 0))
                      (opts (h1/default-h1-opts))
-                     (credit (h1/default-h1-credit))
+                     (credit (if has-spsc (spsc-engine-credit vcpu nqueues ncpu) (h1/default-h1-credit)))
                      (wall-off-s (init-wall-off-s))
                      (now0 (sys-time-ns))
                      (handler (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
@@ -961,7 +996,7 @@
                   now0 (h1/web-h1-env-at nil now0 wall-off-s) (fx+ now0 50000000) (if halt-p 0 -1) 0
                   (PH-POLL) 0 0 0 0 0 0 0 nil handler w4-fn
                   (lambda ((s str) (off i64) (cnt i64)) -> i64
-                    (tx-write-slice-cur q-ptr q-len s off cnt))
+                    (if (fx= cnt 0) (aos-tcp-tx-room-cur q-ptr q-len) (tx-write-slice-cur q-ptr q-len s off cnt)))
                   (lambda ((a str) (b str) (c str)) -> i64
                     (tx-write3-cur q-ptr q-len a b c))))))))))
 

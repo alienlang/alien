@@ -19,7 +19,10 @@
 ;;;      `--spin-us 500`).
 ;;;   7. Wave 5 gate: host-linked `uk_vmm_leaves.o` unit test of the report formatters, guest layout, MMIO routing and
 ;;;      exit, halt kick plan, prefault progress checks and KVM / bpf / vhost / socket boundary records.
-;;;   8. Live Linux-user AArch64 AlienWeb wire parity and GC when qemu-aarch64 is available.
+;;;   8. Pipelined overload: `uk_overload_unit.aln` (RST instead of FIN for a cut response, TX-room probe, SPSC credit
+;;;      reservation) and live `uk_http_probe -- flood` runs where non-reading peers exhaust the per-vCPU credit: every
+;;;      response must still arrive byte-exact, with zero cut, dropped or 503 responses.
+;;;   9. Live Linux-user AArch64 AlienWeb wire parity and GC when qemu-aarch64 is available.
 ;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_uk_web_test.aln [--require-kvm]
 
 (import sh :as sh)
@@ -437,7 +440,9 @@
          (check-vmm-uapi-static-asserts work)
          (check-vmm-sys-unit work)
          (check-vmm-stateful-unit work)
-         (check-w7l-halt-fast-recheck-unit work))))
+         (check-w7l-halt-fast-recheck-unit work)
+         (check-unit "w7/overload-abort-room-and-spsc-credit"
+           (host-unit-app work "uk_overload_unit" (read-file "tests/os/uk_overload_unit.aln") (list (cat work "/uk_os.o")))))))
 
 ;; Host-linked unit test of the AlienOS PAL page allocator (uk_os.o): recycled pages (whole, partial-middle and
 ;; multi-page) come back strictly zeroed after being dirtied and freed, while a virgin page above the fresh
@@ -4663,6 +4668,61 @@
        "run_spsc 3v1qh 3 1 halt 1 30; "
        "exit $R"))
 
+;; Shell script for the pipelined overload suite: per layout, `H` peers pipeline 8 W4 pages each and read nothing (tiny
+;; receive windows, so queued TX pins the per-vCPU credit) while 40 reading connections per I/O vCPU pipeline 4 batches of
+;; 8; the holders are read afterwards. Then concurrent uploads (20 x 64 KiB, 130 x 4 KiB, and 100 x 256 KiB behind
+;; 6 KB of headers, which each exceed the credit together) and one 2-byte POST beside 235 non-reading peers must all be answered at once.
+(def- aw-overload-script () -> str
+  (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
+       "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; R=0; VMM=$1; ELF=$2; HP=$3; PFX=$4; "
+       "echo '4096 4096 8192' > /proc/sys/net/ipv4/tcp_rmem || exit 9; "
+       "run_ovl() { TAG=$1; C=$2; Q=$3; MD=$4; N=$5; H=$6; "
+       "  \"$VMM\" --kernel \"$ELF\" --cpus \"$C\" --queues \"$Q\" --tap tap0 "
+       "    --ip 10.0.0.22 --port 18080 --mode \"$MD\" --app-mode http > \"$PFX.$TAG\" 2>&1 & VP=$!; i=0; "
+       "  while [ $(grep -o 'UK_READY vcpu=[0-9]*' \"$PFX.$TAG\" 2>/dev/null | sort -u | wc -l) -lt \"$C\" ]; do "
+       "    i=$((i+1)); [ $i -gt 400 ] && { kill $VP; echo NO_READY_$TAG; R=1; return; }; sleep 0.025; done; "
+       "  \"$HP\" -- flood 10.0.0.22 18080 \"$N\" 8 4 65536 \"$H\" > \"$PFX.$TAG.fl\" 2>&1 || R=1; "
+       "  for P in '20 65536 0 0' '130 4096 0 0' '100 262144 0 6000' '1 2 235 0'; do "
+       "    \"$HP\" -- posts 10.0.0.22 18080 $P >> \"$PFX.$TAG.fl\" 2>&1 || R=1; done; "
+       "  sleep 0.15; kill $VP; wait $VP || R=1; "
+       "  sed \"s/^/OVL_${TAG}_/\" \"$PFX.$TAG\"; sed \"s/^/OVL_${TAG}_/\" \"$PFX.$TAG.fl\"; }; "
+       "run_ovl 1v1q 1 1 poll 40 160; "
+       "run_ovl 3v1q 3 1 poll 40 160; "
+       "run_ovl 7v1q 7 1 poll 40 160; "
+       "run_ovl 5v3q 5 3 poll 120 480; "
+       "run_ovl 3v1qh 3 1 halt 40 160; "
+       "exit $R"))
+
+;; One overload layout: all `want` responses byte-exact and none cut, refused or closed early, although credit ran out
+;; (parked requests: cred_waits > 0) without the peak ever passing the 2 MiB budget, and all credit is returned.
+(def- overload-ok ((name str) (ls (list str)) (tag str) (want i64)) -> bool !io
+  (let* ((fl (filter-s ls (cat "OVL_" tag "_FLOOD ") "conns="))
+         (hp (filter-s ls (cat "OVL_" tag "_") "UK_HEAP "))
+         (st (filter-s ls (cat "OVL_" tag "_") "UK_STATS "))
+         (ps (filter-s ls (cat "OVL_" tag "_POSTS ") "conns="))
+         (bad (+ (stat-sum fl "cut_fin" 0) (stat-sum fl "cut_rst" 0) (stat-sum fl "end_fin" 0) (stat-sum fl "end_rst" 0)
+                 (stat-sum fl "s503" 0) (stat-sum fl "stall" 0) (stat-sum fl "bad" 0))))
+    (check name
+           (and (= (length fl) 1) (= (stat-sum fl "ok" 0) want) (= bad 0) (= (length ps) 4) (= (stat-sum ps "ok" 0) 251)
+                (all-at-most ps "ms" 4000) (pairp hp) (pairp st)
+                (> (stat-sum hp "cred_waits" 0) 0) (all-in-range hp "cred_peak" 0 2097152)
+                (= (stat-sum hp "cred_final" 0) 0)
+                ;; A retransmitted FIN can draw a duplicate ACK after close, legitimately triggering a TCP RST.
+                (<= (stat-sum st "rst_tx" 0) (if (equal tag "5v3q") (stat-sum st "retx" 0) 0)))
+           (cat (if (null fl) "no FLOOD line" (car fl)) " " (string-join ps " ") " cred_waits=" (str (stat-sum hp "cred_waits" 0))
+                " cred_peak=" (string-join (key-vals hp "cred_peak" nil) ",") " cred_final=" (str (stat-sum hp "cred_final" 0))
+                " rst_tx=" (str (stat-sum st "rst_tx" 0))))))
+
+;; Validate the pipelined overload suite over every layout.
+(def- check-w7-overload ((r any)) -> bool !io
+  (let ((ls (s/split-lines (cat (at r 2) (at r 3)))))
+    (and (overload-ok "w7/overload-1v1q-no-cut" ls "1v1q" 2560)
+         (overload-ok "w7/overload-3v1q-no-cut" ls "3v1q" 2560)
+         (overload-ok "w7/overload-7v1q-no-cut" ls "7v1q" 2560)
+         (overload-ok "w7/overload-5v3q-no-cut" ls "5v3q" 7680)
+         (overload-ok "w7/overload-3v1q-halt-no-cut" ls "3v1qh" 2560)
+         (check "w7/overload-suite-rc" (= (at r 1) 0) (cat "rc=" (str (at r 1)) " " (at r 3))))))
+
 ;; Integer part of a decimal `key=N.M` field in a whitespace-separated line, or -1 if absent/invalid.
 (def- field-us-int ((line str) (key str)) -> i64
   (let ((fv (field-str line key)))
@@ -4853,7 +4913,7 @@
                 (cat "brc=" (str brc) " up1=" (str bu1) " up2=" (str bu2)
                      " s0=" (str s0) " s1=" (str s1) " " out)))))
 
-;; Build everything, run static & unit gates, then run all 10 isolated KVM suites in parallel.
+;; Build everything, run static & unit gates, then run all 11 isolated KVM suites in parallel.
 ;; Hex `--cpu-mask` the bench script's pure-Alien converter prints for CPU list cl: (rc stdout stderr).
 (def- mask-of ((cl str)) -> any (!fs-ro !exec)
   (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/run_uk_web_bench.aln"
@@ -4980,12 +5040,17 @@
                                                  (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
                                                  (cat work "/loadgen") (cat work "/bench_web_alien")
                                                  (cat work "/w6-spsc") (cat work "/pipe_slow"))
+                                 nil nil 300)
+                            (vec "w7-overload" (list "unshare" "-n" "/bin/sh" "-c" (aw-overload-script) "sh"
+                                                     (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                     (cat work "/uk_http_probe") (cat work "/w7-overload"))
                                  nil nil 300)))
-                (rs (sh/run-parallel 10 jobs)))
+                (rs (sh/run-parallel 11 jobs)))
            (and (suites-ok (list (nth 0 rs) (nth 1 rs) (nth 2 rs) (nth 3 rs) (nth 4 rs)) specs)
                 (check-w3-live (nth 5 rs) (nth 6 rs) (nth 7 rs))
                 (check-w4-burst (nth 8 rs))
                 (check-w6-spsc (nth 9 rs))
+                (check-w7-overload (nth 10 rs))
                 (check-w7h-vmm-live work))))))
 
 ;; Replace the first numeric literal after `key` (starting at `from`) in JSON text `raw` with `val-s`.

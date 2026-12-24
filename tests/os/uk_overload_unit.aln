@@ -1,0 +1,251 @@
+;;; tests/os/uk_overload_unit.aln -- Host-linked overload unit of the AlienWeb unikernel shell and TCP leaves
+;;; Built and run by tests/os/run_os_uk_web_test.aln (w7/overload-abort-room-and-spsc-credit), which links this program
+;;; with the production uk_os.o and imports the production uk_alienweb.aln. `main` returns 0, or the failing check number.
+
+(import web.h1 :as h1)
+(import web.types :as wt)
+(import bench_web_handlers :as bwh)
+(import uk_alienweb :as uaw)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> i64)
+(extern-c c-mmap "mmap" ((a i64) (n u64) (p i32) (f i32) (fd i32) (o i64)) -> i64)
+(extern-c k-tcp-resume "tcp_resume" ((q i64) (ql i64)) -> i64)
+(extern-c k-rto-fire "tcp_rto_fire" ((q i64) (ql i64) (c i64)) -> i64)
+(extern-c k-timer-one "tcp_timer_one" ((q i64) (ql i64) (c i64) (now i64)) -> i64)
+(extern-c aos-set-cur "aos_tcp_set_cur" ((q i64) (ql i64) (slot i64)) -> i64)
+(extern-c aos-room-cur "aos_tcp_tx_room_cur" ((q i64) (ql i64)) -> i64)
+(extern-c aos-abort "aos_tcp_abort" ((q i64) (ql i64) (cid i64)) -> i64)
+(extern-c aos-step-done "aos_tcp_step_done" ((q i64) (ql i64) (cid i64) (consumed i64) (hcalls i64) (flags i64)) -> i64)
+(extern-c k-ack-in "tcp_ack_in" ((q i64) (ql i64) (c i64) (ack i64) (seq i64)) -> i64)
+(extern-c k-tcp-output "tcp_output" ((q i64) (ql i64) (c i64)) -> i64)
+(extern-c aos-smeta "aos_spsc_meta_load" ((s i64) (sl i64) (w i64) (seq i64) (fld i64)) -> i64)
+
+;; Byte offsets mirrored from uk_guest_layout.aln: device region length, connection 0, and its fields.
+(def- QL () -> i64 8388608)
+(def- C0 () -> i64 1114112)
+(def- F-TXLEN () -> i64 80)
+(def- F-FLAGS () -> i64 120)
+(def- F-TXB () -> i64 2048)
+
+;; Fill the free TX descriptor stack with ids 0..255.
+(def- free-stack ((q i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 256) 0 (progn (ffi-write-u16 q (fx+ 31232 (fx* i 2)) i) (free-stack q (fx+ i 1)))))
+
+;; Field `f` of connection 0.
+(def- cget ((q i64) (f i64)) -> i64 !ffi (ffi-read-i64-fx q (fx+ (C0) f)))
+;; Set field `f` of connection 0.
+(def- cset ((q i64) (f i64) (v i64)) -> i64 !ffi (progn (ffi-write-u64 q (fx+ (C0) f) v) 0))
+
+;; Fresh device region (identity guest addresses below 4 GiB) with one live ESTABLISHED connection 0, generation 1.
+(def- boot () -> i64 !ffi
+  (let ((q (c-mmap 0 8388608 3 98 -1 0)))
+    (ffi-write-u64 q 48 q) (ffi-write-u64 q 112 256) (free-stack q 0)
+    (ffi-write-u64 q 1280 2049) (ffi-write-u64 q 1288 128) (ffi-write-u64 q 216 65535) (ffi-write-u64 q 1296 1)
+    (cset q 0 2) (cset q 72 1460) (cset q 40 1000) (cset q 48 1000) (cset q 168 1000)
+    (cset q 200 65535) (cset q 64 65535) (cset q 128 65535) (cset q 296 1)
+    (aos-set-cur q (QL) 0)
+    q))
+
+;; TCP flag byte of the frame published as TX available-ring entry `slot` (12 B virtio header + Ethernet + IPv4).
+(def- tx-flags ((q i64) (slot i64)) -> i64 !ffi
+  (let ((id (fxand (ffi-read-i64-fx q (fx+ 20484 (fx* slot 2))) 65535)))
+    (ffi-read-u8 q (fx+ 589824 (fx+ (fx* id 2048) 59)))))
+
+;; Big-endian TCP sequence number of the frame published as TX available-ring entry `slot`.
+(def- tx-seq ((q i64) (slot i64)) -> i64 !ffi
+  (let* ((id (fxand (ffi-read-i64-fx q (fx+ 20484 (fx* slot 2))) 65535)) (o (fx+ 589824 (fx+ (fx* id 2048) 50))))
+    (fx+ (fx* 16777216 (ffi-read-u8 q o))
+      (fx+ (fx* 65536 (ffi-read-u8 q (fx+ o 1))) (fx+ (fx* 256 (ffi-read-u8 q (fx+ o 2))) (ffi-read-u8 q (fx+ o 3)))))))
+
+;; Close connection 0 with 1200 unsent bytes queued. A clean close sends them, then a FIN. A `cut` one drops them for an
+;; immediate RST that frees the record. With `starve` no TX descriptor is free, so the RST waits for tcp_resume.
+(def- close-case ((cut bool) (starve bool)) -> bool !ffi
+  (let* ((q (boot))
+         (_t (cset q (F-TXLEN) 1200))
+         (_s (if starve (ffi-write-u64 q 112 0)))
+         (_a (if cut (aos-abort q (QL) 0) 0))
+         (_d (aos-step-done q (QL) 0 0 0 2))
+         (early (cget q 0)) (rst0 (ffi-read-i64-fx q 304))
+         (_r (if starve (progn (ffi-write-u64 q 112 200) (k-tcp-resume q (QL))) 0))
+         (st (cget q 0)) (rst (ffi-read-i64-fx q 304)))
+    (if cut
+      (and (fx= early (if starve 2 0)) (fx= rst0 (if starve 0 1)) (fx= st 0) (fx= rst 1) (fx= (tx-flags q 0) 4) (fx= (tx-seq q 0) 1000)
+           (fx= (cget q 296) 2))
+      (and (fx= (fxand (tx-flags q 0) 7) 0) (fx= st 4) (fx= rst 0) (fx= (tx-flags q 1) 17)))))
+
+;; Fire the retransmission/persist timer of connection 0 `n` times.
+(def- fire-rto ((q i64) (n i64)) -> i64 !ffi
+  (if (fx<= n 0) 0 (progn (k-rto-fire q (QL) (C0)) (fire-rto q (fx- n 1)))))
+
+;; The timer paths give up on a connection with a RST too: `retry` through exhausted retransmissions (in state `st`), else
+;; through the idle limit. Without a free TX descriptor the record must stay, uncounted, until a later timer step sends it.
+(def- timer-reset-case ((retry bool) (st i64)) -> bool !ffi
+  (let* ((q (boot)) (_n (progn (ffi-write-u64 q 176 1000) (ffi-write-u64 q 112 0) (cset q 0 st) (cset q (F-TXLEN) 1200) (cset q 168 2200)
+                               (cset q 48 2200) (cset q 104 1000) (cset q 144 8)))
+         (_1 (if retry (k-rto-fire q (QL) (C0)) (k-timer-one q (QL) (C0) 100000000000)))
+         (st1 (cget q 0)) (rst1 (ffi-read-i64-fx q 304)) (fl1 (fxand (cget q (F-FLAGS)) 513))
+         (_2 (k-timer-one q (QL) (C0) 1)) (st2 (cget q 0)) (rst2 (ffi-read-i64-fx q 304))
+         (_3 (progn (ffi-write-u64 q 112 200) (k-timer-one q (QL) (C0) 1))))
+    (and (fx= st1 st) (fx= rst1 0) (fx= fl1 513) (fx= st2 st) (fx= rst2 0)
+         (fx= (cget q 0) 0) (fx= (ffi-read-i64-fx q 304) 1) (fx= (cget q 296) 2))))
+
+;; A cleanly closed connection whose peer keeps its window at 0: the FIN cannot go out, so after 8 more
+;; probes the record is reset. A connection the application still holds open is probed without limit.
+(def- closed-zero-window-case ((closed bool)) -> bool !ffi
+  (let* ((q (boot)) (_i (progn (ffi-write-u64 q 176 1000) (cset q 64 0) (cset q (F-TXLEN) 1200) (cset q 104 1000)))
+         (_c (if closed (aos-step-done q (QL) 0 0 0 2) 0)) (_8 (fire-rto q 8)) (st8 (cget q 0)) (rst8 (ffi-read-i64-fx q 304))
+         (_9 (fire-rto q 1)))
+    (and (fx= st8 2) (fx= rst8 0) (fx= (cget q 0) (if closed 0 2)) (fx= (ffi-read-i64-fx q 304) (if closed 1 0))
+         (fx= (tx-flags q 8) (if closed 4 16)))))
+
+;; True when connection 0 reports no TX room with ring field `f` set to the invalid value `v`.
+(def- bad-ring-room ((f i64) (v i64)) -> bool !ffi
+  (let* ((q (boot)) (o (fx+ (C0) f)))
+    (cset q f (if (fx< v 0) 0 v))
+    ;; The write helpers take no negative value: -1 is four 0xffff halfwords.
+    (if (fx< v 0)
+      (progn (ffi-write-u16 q o 65535) (ffi-write-u16 q (fx+ o 2) 65535) (ffi-write-u16 q (fx+ o 4) 65535) (ffi-write-u16 q (fx+ o 6) 65535)))
+    (fx= (aos-room-cur q (QL)) 0)))
+
+;; aos_tcp_tx_room_cur reports exactly the bytes a claim would accept, and 0 for a closing or freed connection.
+(def- room-case () -> bool !ffi
+  (let* ((q (boot)) (r0 (aos-room-cur q (QL)))
+         (_1 (cset q (F-TXLEN) 14000)) (r1 (aos-room-cur q (QL)))
+         (_2 (cset q (F-TXLEN) 16384)) (r2 (aos-room-cur q (QL)))
+         (_3 (progn (cset q (F-TXLEN) 0) (cset q (F-FLAGS) 1))) (r3 (aos-room-cur q (QL)))
+         (_4 (progn (cset q (F-FLAGS) 0) (cset q 0 0))) (r4 (aos-room-cur q (QL)))
+         ;; Zero-copy frames in flight block the ring and arm K-FL-ZCWAIT (256) so their completion wakes the slot.
+         (_5 (progn (cset q 0 2) (cset q 312 1) (ffi-write-u64 q 1512 1))) (r5 (aos-room-cur q (QL))))
+    (and (fx= r0 16384) (fx= r1 2384) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= (cget q (F-FLAGS)) 256)
+         ;; Ring fields out of range give no room, as the claim refuses them.
+         (bad-ring-room (F-TXLEN) -1) (bad-ring-room (F-TXLEN) 16385) (bad-ring-room 256 -1) (bad-ring-room 256 16384))))
+
+;; The engine budget plus the worst case of every SPSC job in flight is exactly the 2 MiB default, for each topology.
+(def- budget-case ((vcpu i64) (nq i64) (ncpu i64) (rings i64)) -> bool !ffi
+  (fx= (fx+ (h1/h1credit-budget-bytes (uaw/spsc-engine-credit vcpu nq ncpu)) (fx* rings 66688)) 2097152))
+
+;; A finished SPSC page meets a TX ring with 8000 unacknowledged bytes. `used` is the credit in use: at the engine budget
+;; the reservation must absorb the remainder; past every reserve the page must be replaced by a complete 503.
+(def- spsc-case ((used i64) (served bool)) -> bool (!ffi !try)
+  (let* ((q (boot)) (s (c-calloc 1 2097152)) (opts (h1/default-h1-opts)) (hh (bwh/html-hdrs))
+         (router (bwh/make-bench-router))
+         (handler (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                    (bwh/bench-http-handler router "" (bwh/w1-sec-hdrs) (bwh/json-hdrs) hh req env)))
+         (rq "GET /table/1 HTTP/1.1\r\nHost: bench.local:18080\r\n\r\n")
+         (sr (h1/web-h1-conn-step (h1/web-h1-conn-new 0 0 1 "10.0.0.1" 1000 opts) (h1/default-h1-credit) opts rq 0 (len rq) nil 1000 0
+               handler (lambda ((_s str) (_o i64) (n i64)) -> i64 n)))
+         (eng (h1/h1credit-budget-bytes (uaw/spsc-engine-credit 0 1 3)))
+         (_w (uaw/worker-run-one s 2097152 1 0 2 hh))
+         (blen (aos-smeta s 2097152 1 0 1))
+         (_t (cset q (F-TXLEN) 8000)))
+    (mv-let (nc cr live _cw _fr)
+      (uaw/finish-spsc-one q s 2097152 0 1 1 0 blen (h1/h1stepres-conn sr) hh (h1/make-h1credit eng used 65536 0 0 0 0) opts 2000)
+      (let* ((txlen (cget q (F-TXLEN)))
+             (ring (ffi-read-str (fx+ q (fx+ (C0) (fx+ (F-TXB) 8000))) (fx- txlen 8000)))
+             (pend (if (null nc) 0 (h1/h1conn-tx-pending-bytes nc)))
+             (hend (fx+ (string-find ring "\r\n\r\n" 0) 4)))
+        (and (fx= (h1/h1credit-budget-bytes cr) eng)
+             (if served
+               (and live (string-eq-at ring 0 "HTTP/1.1 200 OK\r\n") (fx= txlen 16384)
+                    (fx= (fx+ (len ring) pend) (fx+ hend blen))
+                    (fx= (h1/h1credit-used-bytes cr) (fx+ used (fx+ (fx+ hend blen) 64)))
+                    (fx= (h1/h1credit-tx-bytes cr) (fx+ (fx+ hend blen) 64))
+                    (fx<= (h1/h1credit-used-bytes cr) 2097152))
+               (and (not live) (string-eq-at ring 0 "HTTP/1.1 503 Service Unavailable\r\n")
+                    (fx= (string-find ring "HTTP/1.1 200" 0) -1)
+                    (fx> (string-find ring "\r\n\r\nService Unavailable" 0) 0))))))))
+
+;; A response stalled past its deadline (`pending` queued bytes) makes the production timer sweep reset the peer; an idle
+;; keep-alive connection still closes with a FIN. With `zero-win` the peer holds its window at 0 with a full TX ring
+;; through 20 persist probes: the reset must not wait for a window that never opens, and carries SND.MAX.
+(def- timeout-case ((pending bool) (zero-win bool)) -> bool (!ffi !try)
+  (let* ((q (boot)) (m (c-calloc 1 4096)) (opts (h1/default-h1-opts))
+         (rq "GET /x HTTP/1.1\r\nHost: h\r\n\r\n")
+         (sr (h1/web-h1-conn-step (h1/web-h1-conn-new 0 0 1 "10.0.0.1" 1000 opts) (h1/default-h1-credit) opts rq 0 (len rq) nil 1000 0
+               (lambda ((_rq wt/WebReq) (_ev wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "0123456789"))
+               (lambda ((_s str) (_o i64) (n i64)) -> i64 (if (and pending (fx> n 20)) 20 n))))
+         (slot (if zero-win
+                 (progn (ffi-write-u64 q 176 1000) (cset q 64 0) (cset q (F-TXLEN) 16384) (cset q 104 1000) (cset q 168 5000)
+                        (fire-rto q 20) 20)
+                 0)))
+    (mv-let (nc cr live _cw _fr)
+      (uaw/check-tmo-one q (QL) q m 0 0 (h1/h1stepres-conn sr) (h1/h1stepres-credit sr) opts 60000000000
+        (lambda ((_s str) (_o i64) (_n i64)) -> i64 0))
+      (and (null nc) (not live) (fx= (h1/h1credit-used-bytes cr) 0)
+           (fx= (cget q 0) (if pending 0 4)) (fx= (ffi-read-i64-fx q 304) (if pending 1 0))
+           (fx= (tx-flags q slot) (if pending 4 17)) (or (not zero-win) (fx= (tx-seq q slot) 5000))))))
+
+;; Step flags `fl` left connection 0 of `q` marked for a reset (`cut`: close plus K-FL-ABORT) or for a clean close.
+(def- close-marked-p ((q i64) (fl i64) (cut bool)) -> bool !ffi
+  (let ((m (fxand (cget q (F-FLAGS)) 512)))
+    (cset q (F-FLAGS) 0)
+    (and (fx= fl 2) (fx= m (if cut 512 0)))))
+
+;; Every shell path that commits an engine step resets the peer exactly when the engine conn was cut.
+(def- step-fl-case ((cut bool)) -> bool (!ffi !try)
+  (let* ((q (boot)) (opts (h1/default-h1-opts)) (rq "GET /x HTTP/1.1\r\nHost: h\r\n\r\n")
+         (h (lambda ((_rq wt/WebReq) (_ev wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "0123456789")))
+         ;; A transport that breaks its room promise is the one way to cut a response inside a step. Production step-conn
+         ;; must turn that into a RST, and an ordinary Connection: close into data plus FIN.
+         (wire (if cut rq "GET /x HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"))
+         (cr (h1/make-h1credit 2097152 (if cut 2096100 0) 65536 0 (if cut 1572864 0) 0 0)))
+    (mv-let (nc _cr live _wc _fr)
+      (uaw/step-conn q 0 (h1/web-h1-conn-new 0 0 1 "10.0.0.1" 1000 opts) cr opts wire (len wire) nil 1000 0 h
+        (lambda ((_s str) (_o i64) (n i64)) -> i64
+          (if cut (cond ((fx= n 0) 1000000) ((fx> n 20) 20) (t n))
+            (if (fx= n 0) 16384 (progn (cset q (F-TXLEN) n) n)))))
+      (let* ((st (cget q 0)) (rst (ffi-read-i64-fx q 304)) (q2 (boot))
+             (sr (h1/web-h1-conn-step (h1/web-h1-conn-new 0 0 1 "10.0.0.1" 1000 opts) cr opts wire 0 (len wire) nil 1000 0 h
+                   (lambda ((_s str) (_o i64) (n i64)) -> i64 (if cut (cond ((fx= n 0) 1000000) ((fx> n 20) 20) (t n)) (if (fx= n 0) 16384 n)))))
+             (c (h1/h1stepres-conn sr)) (q3 (boot)) (_c (uaw/spsc-commit q3 0 c t nil)))
+        (and (null nc) (not live) (fx= st (if cut 0 4)) (fx= rst (if cut 1 0))
+             (close-marked-p q2 (uaw/step-fl q2 0 c t nil) cut) (close-marked-p q2 (uaw/step-fl q2 0 nil t nil) nil)
+             ;; web-h1-conn-step-mv3 packs its flags: bit 0 wants TX, bit 2 closed.
+             (close-marked-p q2 (uaw/mv3-fl q2 0 c 4) cut) (fx= (uaw/mv3-fl q2 0 c 1) 1) (fx= (uaw/mv3-fl q2 0 c 0) 0)
+             (fx= (uaw/step-fl q2 0 c nil t) 1) (fx= (uaw/step-fl q2 0 c nil nil) 0) (fx= (cget q2 (F-FLAGS)) 0)
+             ;; The cold SPSC commit sends the RST or FIN itself.
+             (fx= (cget q3 0) (if cut 0 4)) (fx= (ffi-read-i64-fx q3 304) (if cut 1 0)))))))
+
+;; Render jobs are submitted only while the engine could still queue one more response: a refused submit leaves the ring
+;; and the request bytes alone.
+(def- submit-case ((used i64) (tx i64) (want i64)) -> bool !ffi
+  (let* ((q (boot)) (s (c-calloc 1 2097152)) (_r (cset q 88 75)) (opts (h1/default-h1-opts)) (b (h1/h1credit-budget-bytes (uaw/spsc-engine-credit 0 1 3)))
+         (r (uaw/spsc-try-submit q s 2097152 0 1 3 7 0 1 0 75 (h1/make-h1credit b used 65536 0 tx 0 0) opts)))
+    (and (fx= r want) (fx= (cget q 88) (if (fx< want 0) 75 0)) (fx= (ffi-read-i64-fx s 4352) (if (fx< want 0) 0 1)))))
+
+;; Losses and persist probes are counted apart. 7 retransmissions before the window closes must not shorten the 8 probes
+;; after the application closed, and those probes must not shorten the retransmissions after the window reopens.
+(def- retry-count-case () -> bool !ffi
+  (let* ((q (boot)) (_i (progn (ffi-write-u64 q 176 1000) (cset q 64 0) (cset q (F-TXLEN) 1200) (cset q 104 1000) (cset q 144 7)))
+         (_c (aos-step-done q (QL) 0 0 0 2)) (_8 (fire-rto q 8)) (st8 (cget q 0)) (n8 (cget q 144))
+         ;; The peer reopens its window (K-P-D) without acknowledging anything new.
+         (_w (progn (ffi-write-u64 q 216 65535) (k-ack-in q (QL) (C0) 1000 0))) (n0 (cget q 144)) (p0 (fxand (cget q (F-FLAGS)) 16))
+         ;; The data goes out and is lost: 8 retransmissions are allowed again, and the 9th timeout resets.
+         (_o (k-tcp-output q (QL) (C0))) (_l (fire-rto q 8)) (st16 (cget q 0)) (_9 (fire-rto q 1)))
+    (and (fx= st8 2) (fx= n8 8) (fx= n0 0) (fx= p0 0) (not (fx= st16 0)) (fx= (cget q 0) 0) (fx= (ffi-read-i64-fx q 304) 1))))
+
+;; 0 when every check holds, else the number of the first failing one.
+(def main () -> i64 (!ffi !try)
+  (cond
+    ((not (close-case nil nil)) 1)
+    ((not (close-case t nil)) 2)
+    ((not (close-case t t)) 3)
+    ((not (room-case)) 4)
+    ((not (and (budget-case 0 1 3 2) (budget-case 0 1 7 6) (budget-case 0 2 6 2) (budget-case 0 3 5 1)
+               (budget-case 1 3 5 1) (budget-case 2 3 5 2))) 5)
+    ((not (spsc-case 1963776 t)) 6)
+    ((not (spsc-case 2097000 nil)) 7)
+    ((not (timeout-case t nil)) 8)
+    ((not (timeout-case nil nil)) 9)
+    ((not (timeout-case t t)) 10)
+    ((not (timer-reset-case nil 2)) 11)
+    ((not (timer-reset-case t 2)) 12)
+    ((not (timer-reset-case t 1)) 13)
+    ((not (step-fl-case t)) 14)
+    ((not (step-fl-case nil)) 15)
+    ((not (closed-zero-window-case t)) 16)
+    ((not (closed-zero-window-case nil)) 17)
+    ((not (retry-count-case)) 18)
+    ((not (submit-case 100000 0 1)) 19)
+    ((not (submit-case 1700000 900000 -1)) 20)
+    (t 0)))

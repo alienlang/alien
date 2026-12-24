@@ -96,6 +96,8 @@
           (chk (cat lb " flags") (fx= fl (mv-flags sr)))
           (chk (cat lb " handler calls") (fx= hcalls (h1/h1stepres-handler-calls sr)))
           (chk (cat lb " credit") (and (fx= (h1/h1credit-used-bytes crb1) (h1/h1credit-used-bytes cra1))
+                                       (fx= (h1/h1credit-tx-bytes crb1) (h1/h1credit-tx-bytes cra1))
+                                       (or (fx= (h1/h1conn-tx-pending-bytes cb1) 0) (fx> (h1/h1credit-tx-bytes crb1) 0))
                                        (fx= (h1/h1credit-ctrl-used crb1) (h1/h1credit-ctrl-used cra1))))
           (chk (cat lb " conn state")
             (and (fx= (h1/h1conn-phase cb1) (h1/h1conn-phase ca1))
@@ -379,8 +381,83 @@
             (chk "cl>0 mv3 matches step flags" (fx= fl1 (mv-flags sa1)))
             (chk "cl>0 mv3 matches step phase" (fx= (h1/h1conn-phase cb1) (h1/h1conn-phase (h1/h1stepres-conn sa1))))))))))
 
+;; 3-span writer accepting at most `room` bytes.
+(def- room-w3 ((room i64)) -> (fn (str str str) i64)
+  (lambda ((a str) (b str) (c str)) -> i64
+    (let ((n (fx+ (len a) (fx+ (len b) (len c))))) (if (fx> n room) room n))))
+
+;; 1-span writer accepting at most `room` bytes and answering the n = 0 room probe with `room`.
+(def- room-w1 ((room i64)) -> (fn (str i64 i64) i64)
+  (lambda ((_s str) (_o i64) (n i64)) -> i64 (if (or (fx= n 0) (fx> n room)) room n)))
+
+;; With no credit left and `room` below the response size, both mv3 write paths (small 3-span body, and 2-span RespHtml)
+;; must park the unconsumed request instead of cutting it; full room then serves it without charging credit.
+(def- check-mv3-no-credit ((label str) (rq str) (sat h1/H1Credit) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (h1/default-h1-opts)) (env0 (h1/web-h1-env-at nil 2000000 0)) (n (len rq))
+         (s0 (h1/web-h1-conn-step (h1/web-h1-conn-new 0 90 90 "127.0.0.1" 1000000 opts) (h1/default-h1-credit) opts rq 0 n nil
+               1000000 0 handler (full-w1)))
+         (s1 (h1/web-h1-conn-step (h1/h1stepres-conn s0) (h1/h1stepres-credit s0) opts rq 0 n nil 1000000 0 handler (full-w1)))
+         (c1 (h1/h1stepres-conn s1)) (used (h1/h1credit-used-bytes sat)))
+    (mv-let (c2 cr2 cons fl hc) (ukf/web-h1-conn-step-mv3 c1 sat opts rq 0 n nil 2000000 env0 handler (room-w1 40) (room-w3 40))
+      (chk (cat label " parks without credit")
+        (and (fx= cons 0) (fx= fl 3) (fx= hc 0) (h1/h1conn-parked-p c2) (fx= (h1/h1credit-used-bytes cr2) used)))
+      (mv-let (c3 cr3 cons3 fl3 hc3) (ukf/web-h1-conn-step-mv3 c2 cr2 opts rq 0 n nil 3000000 env0 handler (room-w1 16384) (room-w3 16384))
+        (chk (cat label " resumes on room alone")
+          (and (fx= cons3 n) (fx= fl3 0) (fx= hc3 1) (not (h1/h1conn-parked-p c3)) (fx= (h1/h1credit-used-bytes cr3) used)))))))
+
+;; One step of request `rq` with `room` free TX bytes through web-h1-conn-step or its mv3 variant, adding every handler
+;; call to the counter at `cnt`: (conn . consumed).
+(def- count-step ((mv3 bool) (cnt i64) (c h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (rq str) (room i64)
+                  (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> (pair h1/H1Conn i64) (!ffi !try)
+  (if mv3
+    (mv-let (c1 _cr1 took _fl _hc)
+      (ukf/web-h1-conn-step-mv3 c cr opts rq 0 (len rq) nil 2000000 (h1/web-h1-env-at nil 2000000 0)
+        (lambda ((r wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp
+          (ffi-write-u64 cnt 0 (fx+ (ffi-read-i64-fx cnt 0) 1))
+          (handler r e))
+        (room-w1 room) (room-w3 room))
+      (cons c1 took))
+    (let ((sr (h1/web-h1-conn-step c cr opts rq 0 (len rq) nil 2000000 0
+                (lambda ((r wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp
+                  (ffi-write-u64 cnt 0 (fx+ (ffi-read-i64-fx cnt 0) 1))
+                  (handler r e))
+                (room-w1 room))))
+      (cons (h1/h1stepres-conn sr) (h1/h1stepres-consumed sr)))))
+
+;; One handler call per parked request, counted by the handler itself. Every step offers request `rq` again:
+;; warm = after two served requests (fast path), else on a fresh connection. A parked step, two re-checks without new
+;; credit or room, and the step that finally serves the request must run the handler twice in total (park, serve).
+(def- check-one-call ((label str) (warm bool) (mv3 bool) (rq str) (sat h1/H1Credit) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp)))
+  -> bool (!ffi !try)
+  (let* ((opts (h1/default-h1-opts)) (n (len rq)) (cnt (ffi-alloc-buf 8))
+         (_z (ffi-write-u64 cnt 0 0))
+         (nc (h1/web-h1-conn-new 0 93 93 "127.0.0.1" 1000000 opts))
+         (s0 (h1/web-h1-conn-step nc (h1/default-h1-credit) opts rq 0 n nil 1000000 0 handler (full-w1)))
+         (s1 (h1/web-h1-conn-step (h1/h1stepres-conn s0) (h1/h1stepres-credit s0) opts rq 0 n nil 1000000 0 handler (full-w1)))
+         (p1 (count-step mv3 cnt (if warm (h1/h1stepres-conn s1) nc) sat opts rq 40 handler)) (n1 (ffi-read-i64-fx cnt 0))
+         (p2 (count-step mv3 cnt (car p1) sat opts rq 40 handler))
+         (p3 (count-step mv3 cnt (car p2) sat opts rq 41 handler)) (n3 (ffi-read-i64-fx cnt 0))
+         (p4 (count-step mv3 cnt (car p3) sat opts rq 16384 handler)) (n4 (ffi-read-i64-fx cnt 0)))
+    (ffi-free-buf cnt 8)
+    (chk (cat label " parks after one handler call") (and (h1/h1conn-parked-p (car p1)) (fx= n1 1)))
+    (chk (cat label " unchanged re-checks do not run the handler") (and (h1/h1conn-parked-p (car p3)) (fx= n3 1)))
+    (chk (cat label " is served by one more call") (and (fx= (cdr p4) n) (fx= n4 2)))))
+
+;; Handler invocation counts of every dispatch path that can park.
+(def- test-one-call-per-park ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool (!ffi !try)
+  (let* ((w4 "GET /page/w4 HTTP/1.1\r\nHost: ex.com\r\n\r\n") (big "GET /len/6000 HTTP/1.1\r\nHost: ex.com\r\n\r\n")
+         (sm "GET /kv/42 HTTP/1.1\r\nHost: ex.com\r\n\r\n") (edge (h1/make-h1credit 2097152 1700000 65536 0 1572864 0 0)))
+    (check-one-call "warm GET html" t nil w4 edge handler)
+    (check-one-call "warm GET bytes" t nil big edge handler)
+    (check-one-call "warm GET small" t nil sm (h1/make-h1credit 2097152 2095000 65536 0 1572864 0 0) handler)
+    (check-one-call "cold GET html" nil nil w4 edge handler)
+    (check-one-call "cold GET bytes" nil nil big edge handler)
+    (check-one-call "MV3 warm html" t t w4 edge handler)
+    (check-one-call "MV3 warm bytes" t t big edge handler)
+    (check-one-call "MV3 cold html" nil t w4 edge handler)))
+
 ;; Run all uk_h1_fast differential and unit checks.
-(def main () -> str !try
+(def main () -> str (!ffi !try)
   (let* ((jh (json-hdrs))
          (hh (html-hdrs))
          (handler (make-handler jh hh)))
@@ -388,4 +465,7 @@
     (test-warm-resphtml-mv3 hh handler)
     (test-spsc-fast-helpers jh handler)
     (test-mv3-edge-guards jh handler)
+    (check-mv3-no-credit "mv3 small" "GET /kv/42 HTTP/1.1\r\nHost: ex.com\r\n\r\n" (h1/make-h1credit 2097152 2097152 65536 0 0 0 0) handler)
+    (check-mv3-no-credit "mv3 html" "GET /page/w4 HTTP/1.1\r\nHost: ex.com\r\n\r\n" (h1/make-h1credit 2097152 2090000 65536 0 0 0 0) handler)
+    (test-one-call-per-park handler)
     "PASS uk_h1_fast_test"))

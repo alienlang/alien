@@ -19,15 +19,17 @@
     stream-doc stream-cut build-err-wire next-overlap-tail
     H1-DEFAULT-CREDIT-BYTES H1-DEFAULT-CTRL-RESERVE H1-DEFAULT-MAX-HDR-BYTES H1-DEFAULT-MAX-BODY-BYTES
     H1-DEFAULT-MAX-RESP-BYTES H1-SLOT-OVERHEAD-BYTES H1-HDR-OVERHEAD-BYTES H1-CHUNK-NODE-OVERHEAD
-    H1-PHASE-HEAD H1-PHASE-BODY H1-PHASE-CLOSED
+    H1-PHASE-HEAD H1-PHASE-BODY H1-PHASE-CLOSED H1-PHASE-ABORTED H1-SMALL-TX-MAX h1-credit-fits h1-small-tx-ok h1-tx-credit-ok
+    h1-resp-reserve h1-body-line h1-slot-line h1-head-line h1-safe-line
+    h1-cache-line
     H1Opts make-h1opts default-h1-opts h1-opts-with-capture h1opts-max-ka-reqs h1opts-header-timeout-ms
     h1opts-idle-timeout-ms h1opts-body-timeout-ms h1opts-max-header-bytes h1opts-max-body-bytes
     h1opts-max-resp-bytes h1opts-catch-errors h1opts-capture-tx
     H1Credit make-h1credit default-h1-credit h1credit-budget-bytes h1credit-used-bytes h1credit-ctrl-budget
-    h1credit-ctrl-used h1credit-avail-bytes h1credit-ctrl-avail
+    h1credit-ctrl-used h1credit-tx-bytes h1credit-body-bytes h1credit-solo h1credit-with-budget-bytes h1credit-avail-bytes h1credit-ctrl-avail
     H1Conn h1conn-dev h1conn-cid h1conn-gen h1conn-phase h1conn-admitted h1conn-handled h1conn-held-credit
     h1conn-ctrl-credit h1conn-cache-bytes h1conn-backpressured h1conn-deadline-ns h1conn-tx-pending-bytes
-    h1conn-closed-p h1conn-peer-addr H1RxBuf h1rxbuf-nodes h1rxbuf-copies h1rxbuf-push h1rxbuf-flatten
+    h1conn-closed-p h1conn-aborted-p h1conn-parked-p h1conn-peer-addr H1RxBuf h1rxbuf-nodes h1rxbuf-copies h1rxbuf-push h1rxbuf-flatten
     h1conn-rx h1rxstate-head-buf h1rxstate-body-buf h1rxstate-chunks h1rxstate-pbody-chunks
     H1StepRes h1stepres-conn h1stepres-credit h1stepres-consumed h1stepres-want-tx h1stepres-want-credit
     h1stepres-closed h1stepres-freed-credit h1stepres-tx-out h1stepres-handler-calls
@@ -689,13 +691,20 @@
   (def H1-HDR-OVERHEAD-BYTES () -> i64 128)
   ;; Per-retained-chunk cons-node overhead charge (64 B).
   (def H1-CHUNK-NODE-OVERHEAD () -> i64 64)
+  ;; Upper bound on the retained bytes of one small keep-alive response (prefix <= 512 B, framing tail, body <= 127 B, node).
+  (def H1-SMALL-TX-MAX () -> i64 1024)
   ;; Connection phase constant: reading request head.
   (def H1-PHASE-HEAD () -> i64 0)
   ;; Connection phase constant: reading fixed-length request body.
   (def H1-PHASE-BODY () -> i64 1)
   ;; Connection phase constant: closed (all credit released).
   (def H1-PHASE-CLOSED () -> i64 2)
+  ;; Connection phase constant: closed with a response cut mid-stream (the shell must reset, never FIN).
+  (def H1-PHASE-ABORTED () -> i64 3)
   ;; Per-engine configuration limits and timeouts for non-blocking HTTP/1.1 connections.
+  ;; The credit budget b bounds sizes too: a response may take at most about b/2 (2 MiB budget: 1,048,448 B for an unsafe
+  ;; method, about the same for a safe one), however high max-resp-bytes is; a larger one is a 500 like any over-limit
+  ;; response, so servers that send more in one response need a larger budget. A body whose buffers cannot fit is a 413.
   (struct H1Opts (max-ka-reqs i64) (header-timeout-ms i64) (idle-timeout-ms i64) (body-timeout-ms i64)
     (max-header-bytes i64) (max-body-bytes i64) (max-resp-bytes i64) (catch-errors bool) (capture-tx bool))
   ;; Default hardened options (100k keep-alive, 5s hdr, 30s idle/body, 64 KiB hdr, 256 KiB body/resp).
@@ -704,10 +713,13 @@
       (H1-DEFAULT-MAX-RESP-BYTES) t nil))
   ;; Return a copy of opts with pure TX byte capture enabled or disabled (default nil for zero overhead).
   (def h1-opts-with-capture ((opts H1Opts) (cap bool)) -> H1Opts (h1opts-with-capture-tx opts cap))
-  ;; Unified per-vCPU heap-footprint credit budget plus separate 64 KiB control-reply reserve.
-  (struct H1Credit (budget-bytes i64) (used-bytes i64) (ctrl-budget i64) (ctrl-used i64))
+  ;; Unified per-vCPU heap-footprint credit budget plus separate 64 KiB control-reply reserve. `tx-bytes` and
+  ;; `body-bytes` are the parts of used-bytes that hold queued responses and request bodies. `solo` names the one conn that
+  ;; buffers its request past the usual limits (solo-id while it reads a head, negated for a body), or is 0.
+  (struct H1Credit (budget-bytes i64) (used-bytes i64) (ctrl-budget i64) (ctrl-used i64) (tx-bytes i64) (body-bytes i64)
+    (solo i64))
   ;; Default 2 MiB admission credit account paired with a dedicated 64 KiB control-reply reserve.
-  (def default-h1-credit () -> H1Credit (make-h1credit (H1-DEFAULT-CREDIT-BYTES) 0 (H1-DEFAULT-CTRL-RESERVE) 0))
+  (def default-h1-credit () -> H1Credit (make-h1credit (H1-DEFAULT-CREDIT-BYTES) 0 (H1-DEFAULT-CTRL-RESERVE) 0 0 0 0))
   ;; Remaining unallocated admission credit bytes (clamped >= 0).
   (def h1credit-avail-bytes ((cr H1Credit)) -> i64
     (let ((d (fx- (h1credit-budget-bytes cr) (h1credit-used-bytes cr)))) (if (fx> d 0) d 0)))
@@ -778,10 +790,12 @@
   ;; Construct an empty idle H1RxState.
   (def- empty-h1-rx () -> H1RxState
     (let ((eb (make-h1rxbuf nil 0 nil 0 nil 0 0 0))) (make-h1rxstate eb 0 "" nil 0 0 0 eb)))
-  ;; Pending non-blocking TX queue (`wire-tot`: unsent wire bytes; `back-tot`: retained backing+node credit bytes).
-  (struct H1TxState (pending (list str)) (off i64) (wire-tot i64) (back-tot i64) (is-ctrl bool) (close-after bool))
+  ;; Pending non-blocking TX queue (`wire-tot`: unsent wire bytes; `back-tot`: retained backing+node credit bytes;
+  ;; `started`: the transport accepted at least one byte of the queued response). With nothing pending, back-tot > 0 marks
+  ;; a parked conn (see conn-park).
+  (struct H1TxState (pending (list str)) (off i64) (wire-tot i64) (back-tot i64) (is-ctrl bool) (close-after bool) (started bool))
   ;; Construct an empty idle H1TxState.
-  (def- empty-h1-tx () -> H1TxState (make-h1txstate nil 0 0 0 nil nil))
+  (def- empty-h1-tx () -> H1TxState (make-h1txstate nil 0 0 0 nil nil nil))
   ;; Cold per-connection state (identity, admission, caches, buffered RX/TX, template GET request) shared across keep-alive requests.
   (struct H1ConnCore (dev i64) (cid i64) (gen i64) (admitted bool) (ctrl-credit i64) (cache-bytes i64)
     (rx H1RxState) (tx H1TxState) (hc HdrCache) (base-req (? wt/WebReq)))
@@ -828,8 +842,29 @@
     (h1conn-with-core c (h1conncore-with-rx (h1conn-core c) rxs)))
   ;; Return unsent pending TX wire bytes queued on conn c.
   (def h1conn-tx-pending-bytes ((c H1Conn)) -> i64 (h1txstate-wire-tot (h1conn-tx c)))
-  ;; True iff conn c has transitioned to H1-PHASE-CLOSED.
-  (def h1conn-closed-p ((c H1Conn)) -> bool (fx= (h1conn-phase c) (H1-PHASE-CLOSED)))
+  ;; True iff conn c has transitioned to H1-PHASE-CLOSED or H1-PHASE-ABORTED.
+  (def h1conn-closed-p ((c H1Conn)) -> bool (fx>= (h1conn-phase c) (H1-PHASE-CLOSED)))
+  ;; True iff conn c closed after only part of a response reached the transport: a clean FIN would pass the cut response
+  ;; off as complete (or hide the loss), so the shell must send a TCP RST instead.
+  (def h1conn-aborted-p ((c H1Conn)) -> bool (fx= (h1conn-phase c) (H1-PHASE-ABORTED)))
+  ;; True iff conn c is parked before an unconsumed request that must wait for TX room or credit.
+  (def h1conn-parked-p ((c H1Conn)) -> bool (and (h1conn-backpressured c) (fx> (h1txstate-back-tot (h1conn-tx c)) 0)))
+  ;; True iff conn c waits for TX room: unsent bytes, or a parked response of known wire size.
+  (def- h1conn-wants-tx-p ((c H1Conn)) -> bool
+    (let ((tx (h1conn-tx c))) (or (fx> (h1txstate-wire-tot tx) 0) (fx> (h1txstate-off tx) 0))))
+  ;; Park conn c, which must not have consumed the request. A rendered response waits with its exact retained size `back`
+  ;; and wire size `tot` (kept in `off`), so the re-check is the same test that parked it. tot = 0 waits for credit alone:
+  ;; an unsafe request whose handler has not run (back is then only a marker).
+  (def- conn-park ((c H1Conn) (back i64) (tot i64)) -> H1Conn
+    (h1conn-with-backpressured
+      (h1conn-with-core c (h1conncore-with-tx (h1conn-core c) (make-h1txstate nil tot 0 back nil nil nil))) t))
+  ;; Clear a park or plain backpressure mark on conn c before its request is tried again.
+  (def- conn-unpark ((c H1Conn)) -> H1Conn
+    (h1conn-with-backpressured
+      (if (h1conn-parked-p c) (h1conn-with-core c (h1conncore-with-tx (h1conn-core c) (empty-h1-tx))) c) nil))
+  ;; Mark a closed conn c as aborted when `cut` (part of a response was already written).
+  (def- conn-abort-if ((c H1Conn) (cut bool)) -> H1Conn
+    (if cut (h1conn-with-st c (fxor (fxand (h1conn-st c) -4) (H1-PHASE-ABORTED))) c))
   ;; Return the peer address string carried by conn c's HdrCache.
   (def h1conn-peer-addr ((c H1Conn)) -> str (hdrcache-peer-addr (h1conn-hc c)))
   ;; Result of one non-blocking step or timeout sweep on an H1Conn.
@@ -906,12 +941,142 @@
   ;; Adjust control-reply reserve ctrl-used by signed delta (clamped >= 0).
   (def- credit-add-ctrl ((cr H1Credit) (delta i64)) -> H1Credit
     (if (fx= delta 0) cr (h1credit-with-ctrl-used cr (clamp0 (fx+ (h1credit-ctrl-used cr) delta)))))
-  ;; Synchronize optional retained cache credit without packing the unchanged cache hit into a heap tuple.
-  (def- conn-sync-cache-credit ((conn H1Conn) (credit H1Credit) (hc1 HdrCache)) -> (values H1Conn H1Credit bool)
+  ;; Adjust both used-bytes and its queued-TX share by signed delta (clamped >= 0).
+  (def- credit-add-tx ((cr H1Credit) (delta i64)) -> H1Credit
+    (if (fx= delta 0) cr (h1credit-with-tx-bytes (credit-add-used cr delta) (clamp0 (fx+ (h1credit-tx-bytes cr) delta)))))
+  ;; Queued-TX credit held by conn c (0 when idle, parked, or draining a control reply).
+  (def- conn-tx-held ((c H1Conn)) -> i64
+    (let ((tx (h1conn-tx c))) (if (or (null (h1txstate-pending tx)) (h1txstate-is-ctrl tx)) 0 (h1txstate-back-tot tx))))
+  ;; Credit conn c holds with no request in progress: its slot plus retained caches.
+  (def- conn-base-held ((c H1Conn)) -> i64 (fx+ (H1-SLOT-OVERHEAD-BYTES) (h1conn-cache-bytes c)))
+  ;; True iff the admission budget can absorb `n` more retained bytes.
+  (def h1-credit-fits ((cr H1Credit) (n i64)) -> bool
+    (fx<= (fx+ (h1credit-used-bytes cr) n) (h1credit-budget-bytes cr)))
+  ;; Partition of an admission budget of b bytes, from the top down:
+  ;;   U  h1-resp-reserve: the largest response an unsafe request may produce.
+  ;;   A  adm-slack:       slots of new connections (192 KiB, at most b/8).
+  ;;   C  body-share:      one upload of max-body-bytes (between b/8 and b/2).
+  ;; Nothing but an unsafe response may use U, so once queued responses drain, every finished request may run. Slots, caches
+  ;; and request heads stay below b - U - C, so one upload always fits beside them. Bodies stop at b - U - A; small
+  ;; ones, of at most A, may go halfway into A, so a stalled large upload does not hold them up. Queued safe responses stop
+  ;; at b - U - A - C, so peers that never read block neither an unsafe request, an upload nor a new slot. When heads or
+  ;; bodies reach their limit, one conn at a time (solo) may go on buffering up to b - U: some request then always completes,
+  ;; and conns that only wait cannot block each other. A small budget, or limits raised to its size, leaves less
+  ;; than b/2 for slots; the shares then overlap (shares-overlap-p) and the solo conn may use U while no response is queued.
+  (def- adm-slack ((b i64)) -> i64 (if (fx> b 1572864) 196608 (fxshr b 3)))
+  ;; Share C: request bytes are charged twice (buffer and flat copy), plus queue nodes and 4 KiB of headers.
+  (def- body-share ((opts H1Opts) (b i64)) -> i64
+    (let ((mb (h1opts-max-body-bytes opts)) (hi (fxshr b 1)) (lo (fxshr b 3)))
+      (cond ((fx>= mb hi) hi) ((fx<= mb 0) lo)
+            (t (let ((c (fx+ (fx+ (fx* 2 mb) (fxshr mb 5)) 12288))) (cond ((fx> c hi) hi) ((fx< c lo) lo) (t c)))))))
+  ;; Share U: max-resp-bytes plus the nodes of a queued remainder (at most two chunks, see write-wire-started), capped so
+  ;; that A and C still fit, and at b/2, so that raising the option never lowers what a safe response may use. An unsafe response above U - 128 bytes counts as over the response limit.
+  (def h1-resp-reserve ((opts H1Opts) (b i64)) -> i64
+    (let* ((mr (h1opts-max-resp-bytes opts)) (m (fx- (fx- b (adm-slack b)) (body-share opts b))) (cap (if (fx> m (fxshr b 1)) (fxshr b 1) m)))
+      (if (or (fx<= mr 0) (fx> mr (fx- cap 128))) cap (fx+ mr 128))))
+  ;; Limit of slots, caches and request bytes when a body is buffered: b - U - A.
+  (def h1-body-line ((opts H1Opts) (b i64)) -> i64 (fx- (fx- b (h1-resp-reserve opts b)) (adm-slack b)))
+  ;; True iff U and C leave less than b/2, so they cannot both be kept free.
+  (def- shares-overlap-p ((opts H1Opts) (b i64)) -> bool
+    (fx< (fx- (fx- b (h1-resp-reserve opts b)) (body-share opts b)) (fxshr b 1)))
+  ;; Limit of slots, caches and heads: b - U - C, or up to b/2 where U and C overlap (one of them then still fits).
+  (def h1-slot-line ((opts H1Opts) (b i64)) -> i64
+    (let ((u (h1-resp-reserve opts b)) (c (body-share opts b)) (m (fxshr b 1)))
+      (if (shares-overlap-p opts b) (let ((l (fx- b (if (fx> u c) u c)))) (if (fx< l m) l m)) (fx- (fx- b u) c))))
+  ;; Limit of request heads: A below the slot line, so they leave room for new slots.
+  (def h1-head-line ((opts H1Opts) (b i64)) -> i64 (fx- (h1-slot-line opts b) (adm-slack b)))
+  ;; Limit of all used credit when one conn buffers past the usual limits.
+  (def- solo-line ((opts H1Opts) (b i64) (tx i64)) -> i64
+    (if (and (fx= tx 0) (shares-overlap-p opts b)) b (fx- b (h1-resp-reserve opts b))))
+  ;; Limit of all used credit when a safe response is queued: b - U - A - C, at least b/8.
+  (def h1-safe-line ((opts H1Opts) (b i64)) -> i64
+    (let ((l (fx- (h1-body-line opts b) (body-share opts b))) (lo (fxshr b 3))) (if (fx> l lo) l lo)))
+  ;; Limit of all used credit when a header cache grows: half an upload below the safe line, at least b/8. Caches only save
+  ;; CPU, so even with a few hundred uncached slots they leave room for one whole upload and a small one.
+  (def h1-cache-line ((opts H1Opts) (b i64)) -> i64
+    (let ((l (fx- (h1-safe-line opts b) (fxshr (body-share opts b) 1))) (lo (fxshr b 3))) (if (fx> l lo) l lo)))
+  ;; True iff a small keep-alive response may be queued at once (the first test is the hot path: b/8 is never above the safe line).
+  (def h1-small-tx-ok ((cr H1Credit) (opts H1Opts)) -> bool
+    (let ((b (h1credit-budget-bytes cr)) (u (h1credit-used-bytes cr)))
+      (or (fx<= u (fx- (fxshr b 3) (H1-SMALL-TX-MAX))) (fx<= (fx+ u (H1-SMALL-TX-MAX)) (h1-safe-line opts b)))))
+  ;; Full test of h1-tx-credit-ok for `n` used bytes once `back` more are queued.
+  (def- tx-credit-ok-slow ((cr H1Credit) (opts H1Opts) (back i64) (b i64) (n i64)) -> bool
+    (let ((tx (h1credit-tx-bytes cr)) (a (adm-slack b)))
+      (or (fx<= n (h1-safe-line opts b))
+          (and (or (fx= tx 0) (fx<= (fx+ tx back) a)) (fx<= n (fx- b (h1-resp-reserve opts b)))))))
+  ;; True iff `back` more bytes may be queued as a safe response: below the safe line; or, short of share U, as the only
+  ;; queued response or within a total of A, which keeps responses moving while uploads or caches hold most credit. The first
+  ;; test is a shortcut for the common case: b/8 is never above the safe line.
+  (def h1-tx-credit-ok ((cr H1Credit) (opts H1Opts) (back i64)) -> bool
+    (let* ((b (h1credit-budget-bytes cr)) (n (fx+ (h1credit-used-bytes cr) back)))
+      (or (fx<= n (fxshr b 3)) (tx-credit-ok-slow cr opts back b n))))
+  ;; True iff share U is free, so an unsafe request, whose handler runs once, may run it and queue `back` bytes.
+  (def- full-credit-ok ((cr H1Credit) (opts H1Opts) (back i64)) -> bool
+    (let ((b (h1credit-budget-bytes cr)))
+      (and (fx<= (h1credit-used-bytes cr) (fx- b (h1-resp-reserve opts b))) (h1-credit-fits cr back))))
+  ;; Request bytes buffered by conn c (it has no queued TX), and the part of them reserved for a body.
+  (def- conn-rx-held ((c H1Conn)) -> i64 (clamp0 (fx- (h1conn-held-credit c) (conn-base-held c))))
+  (def- conn-body-held ((c H1Conn)) -> i64 (if (fx= (h1conn-phase c) (H1-PHASE-BODY)) (conn-rx-held c) 0))
+  ;; Nonzero id of conn c in H1Credit's solo field.
+  (def- solo-id ((c H1Conn)) -> i64 (fx+ (fxxor (fxshl (h1conn-dev c) 40) (h1conn-cid c)) 1))
+  ;; The solo field once conn c no longer needs it.
+  (def- solo-without ((cr H1Credit) (c H1Conn)) -> i64
+    (let ((s (h1credit-solo cr)) (id (solo-id c))) (if (or (fx= s id) (fx= s (fx- 0 id))) 0 s)))
+  ;; Give back `n` bytes of conn c's held credit, of which `tx` are queued TX, with its body share and solo mark.
+  (def- credit-drop ((cr H1Credit) (c H1Conn) (n i64) (tx i64)) -> H1Credit
+    (if (and (fx= n 0) (fx= (h1credit-solo cr) 0)) cr
+      (make-h1credit (h1credit-budget-bytes cr) (clamp0 (fx- (h1credit-used-bytes cr) n)) (h1credit-ctrl-budget cr) (h1credit-ctrl-used cr)
+        (clamp0 (fx- (h1credit-tx-bytes cr) tx)) (clamp0 (fx- (h1credit-body-bytes cr) (conn-body-held c))) (solo-without cr c))))
+  ;; Credit as conn c finds it at dispatch, which first releases the request bytes c has buffered.
+  (def- credit-at-dispatch ((c H1Conn) (cr H1Credit)) -> H1Credit (credit-drop cr c (conn-rx-held c) 0))
+  ;; How conn c may buffer `delta` more bytes of a request head: 1 = within the limits, 2 = as the solo conn, 0 = not now.
+  (def- head-credit ((c H1Conn) (cr H1Credit) (opts H1Opts) (delta i64)) -> i64
+    (let* ((b (h1credit-budget-bytes cr)) (u (h1credit-used-bytes cr)) (n (fx- u (h1credit-tx-bytes cr)))
+           (w (fx- n (h1credit-body-bytes cr))) (s (h1credit-solo cr)))
+      (cond
+        ((or (fx<= delta 0)
+             (and (fx<= (fx+ w delta) (h1-head-line opts b)) (fx<= (fx+ n delta) (h1-body-line opts b))
+                  (fx<= (fx+ u delta) (fx- b (h1-resp-reserve opts b))))) 1)
+        ((and (or (fx= s 0) (fx= s (solo-id c))) (fx<= (fx+ u delta) (solo-line opts b (h1credit-tx-bytes cr)))) 2)
+        (t 0))))
+  ;; How conn c may reserve a request of `target` bytes in total for its body: 1 = within the limits, 2 = as the solo conn
+  ;; (only while no other body is buffered, so new slots stay possible beside it), 0 = not now.
+  (def- body-credit ((c H1Conn) (cr H1Credit) (opts H1Opts) (target i64)) -> i64
+    (let* ((b (h1credit-budget-bytes cr)) (u (fx+ (fx- (h1credit-used-bytes cr) (h1conn-held-credit c)) target)) (s (h1credit-solo cr))
+           (a (adm-slack b)) (extra (if (fx<= (fx- target (conn-base-held c)) a) (fxshr a 1) 0)))
+      (cond
+        ((and (fx<= (fx- u (h1credit-tx-bytes cr)) (fx+ (h1-body-line opts b) extra)) (fx<= u (fx- b (h1-resp-reserve opts b)))) 1)
+        ((and (or (fx= s 0) (fx= s (solo-id c))) (fx= (h1credit-body-bytes cr) 0) (fx<= u (solo-line opts b (h1credit-tx-bytes cr)))) 2)
+        (t 0))))
+  ;; Charge conn c for a body reservation admitted by body-credit as `how`. A normal one also ends an earlier body's solo
+  ;; mark: all bodies are within the limits again.
+  (def- credit-add-body ((cr H1Credit) (c H1Conn) (target i64) (how i64)) -> H1Credit
+    (let ((s (solo-without cr c)))
+      (make-h1credit (h1credit-budget-bytes cr) (clamp0 (fx+ (h1credit-used-bytes cr) (fx- target (h1conn-held-credit c))))
+        (h1credit-ctrl-budget cr) (h1credit-ctrl-used cr) (h1credit-tx-bytes cr)
+        (fx+ (h1credit-body-bytes cr) (fx- target (conn-base-held c)))
+        (cond ((fx= how 2) (fx- 0 (solo-id c))) ((fx< s 0) 0) (t s)))))
+  ;; True iff one more connection slot may be admitted. Beside a solo body only the slot line counts.
+  (def- slot-credit-ok ((cr H1Credit) (opts H1Opts)) -> bool
+    (let* ((b (h1credit-budget-bytes cr)) (slot (H1-SLOT-OVERHEAD-BYTES)) (n (fx+ (fx- (h1credit-used-bytes cr) (h1credit-tx-bytes cr)) slot)))
+      (and (h1-credit-fits cr slot) (fx<= (fx- n (h1credit-body-bytes cr)) (h1-slot-line opts b))
+           (or (fx< (h1credit-solo cr) 0) (fx<= n (fx- b (h1-resp-reserve opts b)))))))
+  ;; True iff a response of `tot` wire bytes and `back` retained bytes can be started without ever being cut: credit covers
+  ;; the largest possible unsent remainder (from share U unless safe-p), or the transport has room for the whole response.
+  ;; `(write-fn "" 0 0)` is the room probe: a transport returns the bytes it would accept right now, or 0 when it is full
+  ;; or cannot tell.
+  (def- (tx-can-start !e) ((cr H1Credit) (opts H1Opts) (back i64) (tot i64) (safe-p bool) (write-fn (fn (str i64 i64) i64 !e))) -> bool !e
+    (or (if safe-p (h1-tx-credit-ok cr opts back) (full-credit-ok cr opts back)) (fx>= (funcall write-fn "" 0 0) tot)))
+  ;; Synchronize optional retained cache credit without packing the unchanged cache hit into a heap tuple. A conn
+  ;; whose cache would pass h1-cache-line parses every request in full.
+  (def- conn-sync-cache-credit ((conn H1Conn) (credit H1Credit) (opts H1Opts) (hc1 HdrCache)) -> (values H1Conn H1Credit bool)
     (if (eq hc1 (h1conn-hc conn)) (values conn credit nil)
       (let* ((old-cb (h1conn-cache-bytes conn)) (new-cb (hc-retained-bytes hc1)) (delta (fx- new-cb old-cb)))
         (cond ((fx= delta 0) (values (conn-set-cache conn (h1conn-held-credit conn) old-cb hc1) credit nil))
-              ((and (fx> delta 0) (fx> (fx+ (h1credit-used-bytes credit) delta) (h1credit-budget-bytes credit))) (values conn credit nil))
+              ((and (fx> delta 0)
+                    (let ((b (h1credit-budget-bytes credit)))
+                      (fx> (fx+ (h1credit-used-bytes credit) delta) (h1-cache-line opts b))))
+               (values conn credit nil))
               (t (values (conn-set-cache conn (clamp0 (fx+ (h1conn-held-credit conn) delta)) new-cb hc1)
                    (credit-add-used credit delta) (fx< delta 0)))))))
   ;; Release ALL admission and control credit held by conn, drop all retained caches, and transition to CLOSED (idempotent).
@@ -919,9 +1084,7 @@
     (let ((hc-amt (h1conn-held-credit conn)) (cc-amt (h1conn-ctrl-credit conn)))
       (if (and (h1conn-closed-p conn) (fx= hc-amt 0) (fx= cc-amt 0)) (cons conn credit)
         (cons (conn-clear-slot conn (H1-PHASE-CLOSED) 0 0)
-              (if (and (fx= hc-amt 0) (fx= cc-amt 0)) credit
-                (make-h1credit (h1credit-budget-bytes credit) (clamp0 (fx- (h1credit-used-bytes credit) hc-amt))
-                  (h1credit-ctrl-budget credit) (clamp0 (fx- (h1credit-ctrl-used credit) cc-amt))))))))
+              (credit-add-ctrl (credit-drop credit conn hc-amt (conn-tx-held conn)) (fx- 0 cc-amt))))))
   ;; Flatten captured TX output chunks in chronological order (zero-copy for 0/1 chunk).
   (def- finish-tx-out ((acc (list str))) -> str
     (cond ((null acc) "") ((null (cdr acc)) (car acc)) (t (bytes-concat (reverse acc)))))
@@ -930,19 +1093,23 @@
     (let ((had (or (fx> (h1conn-held-credit conn) 0) (fx> (h1conn-ctrl-credit conn) 0)))
           (p (web-h1-conn-release-credit conn credit)))
       (make-h1stepres (car p) (cdr p) consumed nil nil t (or prev-freed had) (finish-tx-out out) hc)))
-  ;; Pack an H1StepRes reflecting conn's current TX, backpressure, and closed flags.
+  ;; close-step-res for a response cut mid-stream when `cut` (H1-PHASE-ABORTED), else a clean close.
+  (def- cut-step-res ((conn H1Conn) (credit H1Credit) (consumed i64) (prev-freed bool) (out (list str)) (hc i64) (cut bool)) -> H1StepRes
+    (let ((sr (close-step-res conn credit consumed prev-freed out hc)))
+      (if cut (h1stepres-with-conn sr (conn-abort-if (h1stepres-conn sr) t)) sr)))
+  ;; Pack an H1StepRes reflecting conn's current TX, backpressure, and closed flags (a parked response wants TX room and credit).
   (def- mk-step-res ((conn H1Conn) (credit H1Credit) (consumed i64) (freed bool) (out (list str)) (hc i64)) -> H1StepRes
-    (make-h1stepres conn credit consumed (fx> (h1conn-tx-pending-bytes conn) 0)
+    (make-h1stepres conn credit consumed (h1conn-wants-tx-p conn)
       (h1conn-backpressured conn) (h1conn-closed-p conn) freed (finish-tx-out out) hc))
   ;; Release all credit on c, transition to CLOSED, and return a 5-tuple status=2 for TX/dispatch callers.
   (def- rel-close-5 ((c H1Conn) (cr H1Credit) (prev-freed bool) (out (list str))) -> (tuple i64 H1Conn H1Credit bool (list str))
     (let ((had (or prev-freed (fx> (h1conn-held-credit c) 0) (fx> (h1conn-ctrl-credit c) 0)))
           (p (web-h1-conn-release-credit c cr)))
       (vec 2 (car p) (cdr p) had out)))
-  ;; Set conn's held admission credit to target and apply the signed delta to credit.
-  (def- conn-set-held-credit ((conn H1Conn) (credit H1Credit) (target i64)) -> (pair H1Conn H1Credit)
-    (let ((delta (fx- target (h1conn-held-credit conn))))
-      (if (fx= delta 0) (cons conn credit) (cons (h1conn-with-held-credit conn target) (credit-add-used credit delta)))))
+  ;; rel-close-5 marking the connection aborted when `cut` (part of a response was already written).
+  (def- rel-cut-5 ((c H1Conn) (cr H1Credit) (prev-freed bool) (out (list str)) (cut bool)) -> (tuple i64 H1Conn H1Credit bool (list str))
+    (let ((r (rel-close-5 c cr prev-freed out)))
+      (if cut (vec 2 (conn-abort-if (at r 1) t) (at r 2) (at r 3) (at r 4)) r)))
   ;; Serialize an HTTP/1.1 fail-closed error response wire string (405 carries Allow header matching web.server).
   (def build-err-wire ((st i64) (msg str)) -> str
     (let ((resp (if (fx= st 405) (wt/resp-with-header (wt/resp-text 405 msg) "allow" "GET, HEAD, OPTIONS") (wt/resp-text st msg))))
@@ -970,7 +1137,7 @@
   ;; Apply a TX backing credit release rel to either the control reserve or admission credit and attach tx1/dl.
   (def- release-tx-credit ((conn H1Conn) (credit H1Credit) (is-ctrl bool) (rel i64) (dl i64) (tx1 H1TxState))
     -> (pair H1Conn H1Credit)
-    (let ((cr1 (cond ((fx= rel 0) credit) (is-ctrl (credit-add-ctrl credit (fx- 0 rel))) (t (credit-add-used credit (fx- 0 rel)))))
+    (let ((cr1 (cond ((fx= rel 0) credit) (is-ctrl (credit-add-ctrl credit (fx- 0 rel))) (t (credit-add-tx credit (fx- 0 rel)))))
           (hc1 (if (or is-ctrl (fx= rel 0)) (h1conn-held-credit conn) (clamp0 (fx- (h1conn-held-credit conn) rel))))
           (cc1 (if (or (not is-ctrl) (fx= rel 0)) (h1conn-ctrl-credit conn) (clamp0 (fx- (h1conn-ctrl-credit conn) rel)))))
       (cons (conn-set-tx conn hc1 cc1 (h1conn-backpressured conn) dl tx1) cr1)))
@@ -981,7 +1148,7 @@
            (res (drain-chunks-loop (h1txstate-pending tx) (h1txstate-off tx) 0 0 (h1opts-capture-tx opts) out write-fn))
            (st (at res 0)) (rem-cs (at res 1)) (rem-off (at res 2)) (sent (at res 3)) (dropped (at res 4)) (out1 (at res 5)))
       (cond
-        ((or (fx< st 0) (and (fx= st 0) (h1txstate-close-after tx))) (rel-close-5 conn credit nil out1))
+        ((or (fx< st 0) (and (fx= st 0) (h1txstate-close-after tx))) (rel-cut-5 conn credit nil out1 (and (fx< st 0) (or (h1txstate-started tx) (fx> sent 0)))))
         ((fx= st 0)
          (let* ((rel (h1txstate-back-tot tx))
                 (tmo (cond ((fx= (h1conn-phase conn) (H1-PHASE-BODY)) (h1opts-body-timeout-ms opts))
@@ -991,7 +1158,7 @@
            (vec 0 (car p) (cdr p) (fx> rel 0) out1)))
         (t (let* ((back0 (h1txstate-back-tot tx)) (rel (if (fx> dropped back0) back0 dropped))
                   (tx1 (make-h1txstate rem-cs rem-off (clamp0 (fx- (h1txstate-wire-tot tx) sent)) (fx- back0 rel)
-                         is-ctrl (h1txstate-close-after tx)))
+                         is-ctrl (h1txstate-close-after tx) (or (h1txstate-started tx) (fx> sent 0))))
                   (p (release-tx-credit conn credit is-ctrl rel (h1conn-deadline-ns conn) tx1)))
              (vec 1 (car p) (cdr p) (fx> rel 0) out1))))))
   ;; Queue and write a control reply (100/400/408/503/errors) from the 64 KiB reserve; releases admission credit on close.
@@ -999,7 +1166,7 @@
                               (close-after bool) (consumed i64) (prev-freed bool) (out (list str)) (hc i64)
                               (write-fn (fn (str i64 i64) i64 !e))) -> H1StepRes !e
     (let* ((old-hc (h1conn-held-credit conn)) (cap (h1opts-capture-tx opts))
-           (cr0 (if close-after (credit-add-used credit (fx- 0 old-hc)) credit))
+           (cr0 (if close-after (credit-drop credit conn old-hc (conn-tx-held conn)) credit))
            (freed0 (or prev-freed (and close-after (fx> old-hc 0))))
            (c0 (if close-after (conn-clear-slot conn (h1conn-phase conn) (h1conn-ctrl-credit conn) (h1conn-deadline-ns conn)) conn))
            (wlen (len wire)) (w (funcall write-fn wire 0 wlen))
@@ -1008,9 +1175,9 @@
         ((or (fx< w 0) (and (fx>= w wlen) close-after)) (close-step-res c0 cr0 consumed freed0 out1 hc))
         ((fx>= w wlen) (mk-step-res c0 cr0 consumed freed0 out1 hc))
         (t (let ((back-cost (fx+ wlen (H1-CHUNK-NODE-OVERHEAD))))
-             (if (fx> back-cost (h1credit-ctrl-avail cr0)) (close-step-res c0 cr0 consumed freed0 out1 hc)
+             (if (fx> back-cost (h1credit-ctrl-avail cr0)) (cut-step-res c0 cr0 consumed freed0 out1 hc (fx> w 0))
                (let ((dl (fx+ now-ns (fx* (h1opts-body-timeout-ms opts) 1000000)))
-                     (tx1 (make-h1txstate (list wire) w (fx- wlen w) back-cost t close-after)))
+                     (tx1 (make-h1txstate (list wire) w (fx- wlen w) back-cost t close-after (fx> w 0))))
                  (mk-step-res (conn-set-tx c0 (h1conn-held-credit c0) (fx+ (h1conn-ctrl-credit c0) back-cost) nil dl tx1)
                    (credit-add-ctrl cr0 back-cost) consumed freed0 out1 hc))))))))
   ;; Emit a closing control error reply packed as a 5-tuple for write-wire-resp and dispatch callers.
@@ -1151,14 +1318,14 @@
       (let ((r (xa-try (lambda () -> H1TryResp (pack-fast-get-resp (funcall handler req env) opts hc)))))
         (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) (make-h1tryresp nil 1 "" nil)))
       (pack-fast-get-resp (funcall handler req env) opts hc)))
-  ;; Invoke handler + serialize response once with 500 error containment (closure-free H1WireResp across xa-try).
+  ;; Invoke handler + serialize response once with 500 error containment (closure-free H1WireResp across xa-try). Responses
+  ;; above `max-resp` wire bytes (<= 0: no limit) are errors.
   (def- (run-handler-wire !e) ((req wt/WebReq) (env wt/ReqEnv) (is-head bool) (ka bool) (h11 bool) (opts H1Opts)
-                               (hc HdrCache) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> H1WireResp (!try !e)
-    (let ((max-resp (h1opts-max-resp-bytes opts)))
-      (if (h1opts-catch-errors opts)
-        (let ((r (xa-try (lambda () -> H1WireResp (serialize-h1-wire (funcall handler req env) is-head ka h11 max-resp hc)))))
-          (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) (h1-wire-err hc)))
-        (serialize-h1-wire (funcall handler req env) is-head ka h11 max-resp hc))))
+                               (max-resp i64) (hc HdrCache) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> H1WireResp (!try !e)
+    (if (h1opts-catch-errors opts)
+      (let ((r (xa-try (lambda () -> H1WireResp (serialize-h1-wire (funcall handler req env) is-head ka h11 max-resp hc)))))
+        (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) (h1-wire-err hc)))
+      (serialize-h1-wire (funcall handler req env) is-head ka h11 max-resp hc)))
   ;; Unpack a 5-tuple TX/dispatch status `(status conn credit freed out)` into multiple values (cold paths only).
   (def- unpack-5 ((r (tuple i64 H1Conn H1Credit bool (list str)))) -> (values i64 H1Conn H1Credit bool (list str))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4)))
@@ -1173,38 +1340,55 @@
     -> (values i64 (list str) i64 i64 (list str)) !e
     (let ((r (drain-chunks-loop chunks 0 0 0 cap out write-fn))) (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 5))))
   ;; Write or queue a serialized response with O(1) credit accounting, returning `(status conn credit freed out)` as
-  ;; multiple values (zero heap tuples on the completed keep-alive path).
+  ;; multiple values (zero heap tuples on the completed keep-alive path). The first byte is written only when the whole
+  ;; response is sure to be delivered (tx-can-start). Otherwise a safe request parks: status 3 returns a parked conn that
+  ;; still owns the unconsumed request. A response that can never leave share U free becomes a 500 at once, as does an
+  ;; unsafe one that cannot start (its handler must not run twice; dispatch rules that out by checking share U first).
   (def- (write-wire-resp !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts) (now-ns i64) (wr H1WireResp)
                               (safe-p bool) (out (list str)) (write-fn (fn (str i64 i64) i64 !e)))
     -> (values i64 H1Conn H1Credit bool (list str)) !e
-    (write-wire-parts conn credit opts now-ns (h1wireresp-ok wr) (h1wireresp-single wr) (h1wireresp-chunks wr)
-      (h1wireresp-tot-bytes wr) (h1wireresp-hc wr) (h1wireresp-ka wr) safe-p out write-fn))
-  ;; write-wire-resp over the unpacked H1WireResp fields (the small keep-alive fast path passes them directly).
-  (def- (write-wire-parts !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts) (now-ns i64) (ok bool) (single str)
-                               (chunks (list str)) (tot-bytes i64) (whc HdrCache) (ka bool)
-                               (safe-p bool) (out (list str)) (write-fn (fn (str i64 i64) i64 !e)))
+    (if (not (h1wireresp-ok wr)) (unpack-5 (ctrl-err-5 conn credit opts now-ns 500 "Internal Server Error" nil out write-fn))
+      (let* ((tot (h1wireresp-tot-bytes wr)) (b (h1credit-budget-bytes credit))
+             (back (fx+ tot (if (fx> (len (h1wireresp-single wr)) 0) (H1-CHUNK-NODE-OVERHEAD) (fx* 2 (H1-CHUNK-NODE-OVERHEAD))))))
+        (mv-let (c-sc cr-sc freed-sc) (conn-sync-cache-credit conn credit opts (h1wireresp-hc wr))
+          (cond
+            ((tx-can-start cr-sc opts back tot safe-p write-fn) (write-wire-started c-sc cr-sc freed-sc opts now-ns wr safe-p out write-fn))
+            ;; Rather start without growing the caches than wait for them.
+            ((and (not (eq cr-sc credit)) (tx-can-start credit opts back tot safe-p write-fn))
+             (write-wire-started conn credit nil opts now-ns wr safe-p out write-fn))
+            ((and safe-p (fx<= (fx+ back (conn-base-held conn)) (fx- b (h1-resp-reserve opts b))))
+             (values 3 (conn-park conn back tot) credit nil out))
+            (t (unpack-5 (ctrl-err-5 conn credit opts now-ns 500 "Internal Server Error" nil out write-fn))))))))
+  ;; Unsent remainder of a response as at most two chunks, so a queued response never costs more than its wire size plus
+  ;; 128 bytes: longer remainders are joined, without the `off` bytes already sent. Only runs when TX is queued.
+  (def- join-unsent ((cs (list str)) (off i64)) -> (pair (list str) i64)
+    (if (or (null (cdr cs)) (null (cddr cs))) (cons cs off)
+      (let ((s (car cs))) (cons (list (bytes-concat (cons (sub s off (len s)) (cdr cs)))) 0))))
+  ;; Write response wr, which tx-can-start cleared, and queue its unsent remainder.
+  (def- (write-wire-started !e) ((conn H1Conn) (credit H1Credit) (freed bool) (opts H1Opts) (now-ns i64) (wr H1WireResp)
+                                 (safe-p bool) (out (list str)) (write-fn (fn (str i64 i64) i64 !e)))
     -> (values i64 H1Conn H1Credit bool (list str)) !e
-    (let ((h1 (fx+ (h1conn-handled conn) 1)) (cap (h1opts-capture-tx opts)))
-      (if (not ok) (unpack-5 (ctrl-err-5 conn credit opts now-ns 500 "Internal Server Error" nil out write-fn))
-        (mv-let (c-sc cr-sc freed-sc) (conn-sync-cache-credit conn credit whc)
-          (mv-let (st rem-cs rem-off sent0 out1)
-            (if (fx> (len single) 0) (write-single-mv single cap out write-fn) (write-chunks-mv chunks cap out write-fn))
-            (cond
-              ((or (fx< st 0) (and (fx= st 0) (not ka))) (unpack-5 (rel-close-5 c-sc cr-sc freed-sc out1)))
-              ((fx= st 0)
-               (let ((dl (fx+ now-ns (fx* (h1opts-idle-timeout-ms opts) 1000000))))
-                 (values 0 (conn-set-state c-sc (H1-PHASE-HEAD) (h1conn-admitted c-sc) h1 (h1conn-held-credit c-sc) dl
-                             (h1conn-rx c-sc) (h1conn-tx c-sc)) cr-sc freed-sc out1)))
-              (t (let ((rem-wire (clamp0 (fx- tot-bytes sent0))) (rem-back (sum-chunks-backing rem-cs 0)))
-                   (if (fx> (fx+ (h1credit-used-bytes cr-sc) rem-back) (h1credit-budget-bytes cr-sc))
-                     (unpack-5 (if (and (fx= sent0 0) safe-p)
-                                 (ctrl-err-5 c-sc cr-sc opts now-ns 503 "Service Unavailable" freed-sc out1 write-fn)
-                                 (rel-close-5 c-sc cr-sc freed-sc out1)))
-                     (let ((dl (fx+ now-ns (fx* (h1opts-body-timeout-ms opts) 1000000)))
-                           (tx1 (make-h1txstate rem-cs rem-off rem-wire rem-back nil (not ka))))
-                       (values 1 (conn-set-state c-sc (H1-PHASE-HEAD) (h1conn-admitted c-sc) h1
-                                   (fx+ (h1conn-held-credit c-sc) rem-back) dl (h1conn-rx c-sc) tx1)
-                               (credit-add-used cr-sc rem-back) freed-sc out1)))))))))))
+    (let ((single (h1wireresp-single wr)) (ka (h1wireresp-ka wr)) (h1 (fx+ (h1conn-handled conn) 1)) (cap (h1opts-capture-tx opts)))
+      (mv-let (st rem-cs rem-off sent0 out1)
+        (if (fx> (len single) 0) (write-single-mv single cap out write-fn) (write-chunks-mv (h1wireresp-chunks wr) cap out write-fn))
+        (cond
+          ((or (fx< st 0) (and (fx= st 0) (not ka))) (unpack-5 (rel-cut-5 conn credit freed out1 (and (fx< st 0) (fx> sent0 0)))))
+          ((fx= st 0)
+           (let ((dl (fx+ now-ns (fx* (h1opts-idle-timeout-ms opts) 1000000))))
+             (values 0 (conn-set-state conn (H1-PHASE-HEAD) (h1conn-admitted conn) h1 (h1conn-held-credit conn) dl
+                         (h1conn-rx conn) (h1conn-tx conn)) credit freed out1)))
+          (t (let* ((q (join-unsent rem-cs rem-off)) (qcs (car q)) (rem-wire (clamp0 (fx- (h1wireresp-tot-bytes wr) sent0)))
+                    (rem-back (sum-chunks-backing qcs 0)))
+               (if (not (h1-credit-fits credit rem-back))
+                 ;; Only a transport that accepts less than its own room probe gets here.
+                 (unpack-5 (cond ((fx> sent0 0) (rel-cut-5 conn credit freed out1 t))
+                                 (safe-p (ctrl-err-5 conn credit opts now-ns 503 "Service Unavailable" freed out1 write-fn))
+                                 (t (ctrl-err-5 conn credit opts now-ns 500 "Internal Server Error" freed out1 write-fn))))
+                 (let ((dl (fx+ now-ns (fx* (h1opts-body-timeout-ms opts) 1000000)))
+                       (tx1 (make-h1txstate qcs (cdr q) rem-wire rem-back nil (not ka) (fx> sent0 0))))
+                   (values 1 (conn-set-state conn (H1-PHASE-HEAD) (h1conn-admitted conn) h1
+                               (fx+ (h1conn-held-credit conn) rem-back) dl (h1conn-rx conn) tx1)
+                           (credit-add-tx credit rem-back) freed out1)))))))))
   ;; Build ReqEnv from monotonic nanoseconds and startup wall-clock offset.
   (def- make-env-at ((now-ns i64) (wall-off-s i64)) -> wt/ReqEnv
     (let* ((mono-ms (fx/ now-ns 1000000)) (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0)))
@@ -1214,31 +1398,32 @@
     (let ((clen (len chunk)))
       (cond ((fx>= clen 3) (sub chunk (fx- clen 3) clen)) ((fx= clen 0) old-tail)
             (t (let* ((joined (cat old-tail chunk)) (jlen (len joined))) (if (fx>= jlen 3) (sub joined (fx- jlen 3) jlen) joined))))))
-  ;; Shared hook: write H1WireResp with hit=t return tuple for opt-in unikernel fast paths.
+  ;; Shared hook: write H1WireResp with hit=t return tuple for opt-in unikernel fast paths. A response that cannot start
+  ;; returns a parked conn (h1conn-parked-p): the handler has run once and h1-step-mv-hit reports nothing consumed.
   (def (h1-write-wire-mv !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts) (now-ns i64) (wr H1WireResp)
                               (write-fn (fn (str i64 i64) i64 !e))) -> (values bool H1Conn H1Credit bool (list str)) !e
-    (mv-let (_st c1 cr1 fr1 o1) (write-wire-resp conn credit opts now-ns wr t nil write-fn) (values t c1 cr1 fr1 o1)))
+    (mv-let (st c1 cr1 fr1 o1) (write-wire-resp conn credit opts now-ns wr t nil write-fn)
+      (values t (if (fx= st 3) (repark conn c1 opts now-ns) c1) cr1 fr1 o1)))
   ;; Queue a partial write of a single keep-alive wire string (`0 <= w < tot`) with exact credit enforcement.
-  (def (h1-finish-partial-ka !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts) (now-ns i64) (wire str) (w i64) (tot i64)
-                                  (write-fn (fn (str i64 i64) i64 !e))) -> (values bool H1Conn H1Credit bool (list str)) !e
-    (h1-finish-partial-chunks conn credit opts now-ns (list wire) tot w tot write-fn))
-  ;; Queue a partial write of 1 or 2 chunks (`w < tot`) with exact credit enforcement and 503/close fallback.
-  (def (h1-finish-partial-chunks !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts) (now-ns i64)
-                                      (cs (list str)) (hlen i64) (w i64) (tot i64)
-                                      (write-fn (fn (str i64 i64) i64 !e))) -> (values bool H1Conn H1Credit bool (list str)) !e
+  (def h1-finish-partial-ka ((conn H1Conn) (credit H1Credit) (opts H1Opts) (now-ns i64) (wire str) (w i64) (tot i64))
+    -> (values bool H1Conn H1Credit bool (list str))
+    (h1-finish-partial-chunks conn credit opts now-ns (list wire) tot w tot))
+  ;; Queue a partial write of 1 or 2 chunks (`w < tot`) with exact credit enforcement. Without credit, an unsent response
+  ;; (`w = 0`) parks, and a cut one aborts (callers pre-check credit to rule it out).
+  (def h1-finish-partial-chunks ((conn H1Conn) (credit H1Credit) (opts H1Opts) (now-ns i64)
+                                 (cs (list str)) (hlen i64) (w i64) (tot i64)) -> (values bool H1Conn H1Credit bool (list str))
     (if (fx< w 0)
       (mv-let (_st c1 cr1 fr1 o1) (unpack-5 (rel-close-5 conn credit nil nil)) (values t c1 cr1 fr1 o1))
       (let* ((rem-cs (if (fx< w hlen) cs (cdr cs))) (rem-off (if (fx< w hlen) w (fx- w hlen)))
              (rem-wire (clamp0 (fx- tot w))) (rem-back (sum-chunks-backing rem-cs 0)))
-        (if (fx> (fx+ (h1credit-used-bytes credit) rem-back) (h1credit-budget-bytes credit))
-          (mv-let (_st c1 cr1 fr1 o1)
-            (unpack-5 (if (fx= w 0) (ctrl-err-5 conn credit opts now-ns 503 "Service Unavailable" nil nil write-fn)
-                        (rel-close-5 conn credit nil nil))) (values t c1 cr1 fr1 o1))
+        (if (not (h1-credit-fits credit rem-back))
+          (if (fx= w 0) (values t (conn-park conn (sum-chunks-backing cs 0) tot) credit nil nil)
+            (mv-let (_st c1 cr1 fr1 o1) (unpack-5 (rel-cut-5 conn credit nil nil t)) (values t c1 cr1 fr1 o1)))
           (let ((dl (fx+ now-ns (fx* (h1opts-body-timeout-ms opts) 1000000)))
-                (tx1 (make-h1txstate rem-cs rem-off rem-wire rem-back nil nil)))
+                (tx1 (make-h1txstate rem-cs rem-off rem-wire rem-back nil nil (fx> w 0))))
             (values t (conn-set-state conn (H1-PHASE-HEAD) (h1conn-admitted conn) (fx+ (h1conn-handled conn) 1)
                         (fx+ (h1conn-held-credit conn) rem-back) dl (h1conn-rx conn) tx1)
-              (credit-add-used credit rem-back) nil nil))))))
+              (credit-add-tx credit rem-back) nil nil))))))
   ;; Fast-path keep-alive GET HTTP/1.1 step matching server.aln's conn-loop-hm0 (zero H1Head/Result/H1StepRes),
   ;; returning `(hit conn credit freed out)`; `hit` is nil (conn and credit unchanged) when the request does not qualify.
   (def- (fast-get-h11-mv !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts)
@@ -1247,7 +1432,8 @@
                               (write-fn (fn (str i64 i64) i64 !e))) -> (values bool H1Conn H1Credit bool (list str)) (!try !e)
     (let* ((hc (h1conn-hc conn)) (hm0 (hdrcache-hm0 hc)))
       (if (or (null hm0) (not (h1conn-admitted conn)) (fx> (hdrblockmemo-cl hm0) 0) (not (hdrblockmemo-ka hm0))
-              (not (fx< (fx+ (h1conn-handled conn) 1) (h1opts-max-ka-reqs opts))))
+              (not (fx< (fx+ (h1conn-handled conn) 1) (h1opts-max-ka-reqs opts)))
+              (not (h1-small-tx-ok credit opts)))
         (values nil conn credit nil nil)
         (let* ((breq (h1conn-base-req conn))
                (req (if (and (fx= rx-off 0) (not (null breq)))
@@ -1264,7 +1450,7 @@
                     (values t (make-h1conn (h1conn-core conn) (fxshl (fx+ (h1conn-handled conn) 1) 3)
                                 (h1conn-held-credit conn) (fx+ now-ns (fx* (h1opts-idle-timeout-ms opts) 1000000)))
                       credit nil nil)
-                    (h1-finish-partial-ka conn credit opts now-ns wire w tot write-fn)))
+                    (h1-finish-partial-ka conn credit opts now-ns wire w tot)))
                 (let* ((wr0 (h1tryresp-wire tr)) (wr (if (or (not (h1tryresp-ok tr)) (null wr0)) (h1-wire-err hc) wr0)))
                   (h1-write-wire-mv conn credit opts now-ns wr write-fn)))))))))
   ;; Fast-path keep-alive GET HTTP/1.1 step packed as an H1StepRes, or nil when the request does not qualify.
@@ -1273,7 +1459,7 @@
                                (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
                                (write-fn (fn (str i64 i64) i64 !e))) -> (? H1StepRes) (!try !e)
     (mv-let (hit c1 cr1 fr1 o1) (fast-get-h11-mv conn credit opts rx rx-off rx-len now-ns env handler write-fn)
-      (if hit (mk-step-res c1 cr1 rx-len fr1 o1 1) nil)))
+      (cond ((not hit) nil) ((h1conn-parked-p c1) (mk-step-res c1 cr1 0 fr1 o1 0)) (t (mk-step-res c1 cr1 rx-len fr1 o1 1)))))
   ;; Build a bodyless GET WebReq from H1Head + HdrCache (keeps 12-field struct construction out of dispatch-parsed-req).
   (def- mk-get-req-from-head ((hc HdrCache) (hd H1Head)) -> wt/WebReq
     (wt/make-webreq (hdrcache-proto-h1 hc) "GET" (h1head-path hd) (h1head-raw-query hd)
@@ -1289,11 +1475,11 @@
     (if (fx< (len raw-head) 0)
       (dispatch-parsed-req-cold conn credit opts hd raw-head raw-off body-str has-body now-ns env hc-in out handler write-fn)
       (let* ((base-target (fx+ (H1-SLOT-OVERHEAD-BYTES) (h1conn-cache-bytes conn)))
-             (p-cr (conn-set-held-credit conn credit base-target))
-             (c0 (car p-cr)) (cr0 (cdr p-cr)) (freed0 (fx> (h1conn-held-credit conn) base-target))
+             (c0 (h1conn-with-held-credit conn base-target)) (cr0 (credit-at-dispatch conn credit)) (freed0 (fx> (h1conn-held-credit conn) base-target))
              (c1 (conn-set-state c0 (H1-PHASE-HEAD) t (h1conn-handled c0) (h1conn-held-credit c0) (h1conn-deadline-ns c0)
                    (empty-h1-rx) (empty-h1-tx)))
              (method (h1head-method hd))
+             (safe-p (or (equal method "GET") (equal method "HEAD") (equal method "OPTIONS")))
              (req (wt/make-webreq (hdrcache-proto-h1 hc-in) method (h1head-path hd) (h1head-raw-query hd)
                     (h1head-authority hd) (h1head-headers hd) (hdrcache-empty-params hc-in)
                     (if has-body (wt/ReqBytes body-str) (hdrcache-req-empty hc-in)) (hdrcache-peer-addr hc-in) "" 0 ""))
@@ -1303,18 +1489,17 @@
                                      (not (fx= raw-off 0))
                                      (not (fx= (h1head-body-start hd) (len raw-head)))))))
              (hc1 (if skip-memo hc-in (hc-update-req-memo hc-in raw-head raw-off hd req))))
-        (mv-let (c2 cr2 cache-freed) (conn-sync-cache-credit c1 cr0 hc1)
-          (let ((freed1 (or freed0 cache-freed)))
-            (if (fx>= (h1credit-used-bytes cr2) (h1credit-budget-bytes cr2))
-              (ctrl-err-5 c2 cr2 opts now-ns 503 "Service Unavailable" freed1 out write-fn)
-              (let* ((ka (and (h1head-keep-alive hd) (fx< (fx+ (h1conn-handled c2) 1) (h1opts-max-ka-reqs opts))))
-                     (h11 (equal (h1head-version hd) "HTTP/1.1"))
-                     (is-head (if (eq method "GET") nil (equal method "HEAD")))
-                     (safe-p (or (equal method "GET") (equal method "HEAD") (equal method "OPTIONS")))
-                     (wr (run-handler-wire req env is-head ka h11 opts
-                           (h1conn-hc c2) handler)))
-                (mv-let (st3 c3 cr3 fr3 o3) (write-wire-resp c2 cr2 opts now-ns wr safe-p out write-fn)
-                  (vec st3 c3 cr3 (or freed1 fr3) o3)))))))))
+        ;; The handler of an unsafe request must run at most once, so it waits here until its response is sure to fit.
+        ;; write-wire-resp charges cache growth, from both the request (hc1) and the response.
+        (if (not (or safe-p (full-credit-ok cr0 opts 0)))
+          (vec 3 (conn-park c1 1 0) credit nil out)
+          (let* ((ka (and (h1head-keep-alive hd) (fx< (fx+ (h1conn-handled c1) 1) (h1opts-max-ka-reqs opts))))
+                 (h11 (equal (h1head-version hd) "HTTP/1.1"))
+                 (is-head (if (eq method "GET") nil (equal method "HEAD")))
+                 (lim (if safe-p (h1opts-max-resp-bytes opts) (fx- (h1-resp-reserve opts (h1credit-budget-bytes cr0)) 128)))
+                 (wr (run-handler-wire req env is-head ka h11 opts lim hc1 handler)))
+            (mv-let (st3 c3 cr3 fr3 o3) (write-wire-resp c1 cr0 opts now-ns wr safe-p out write-fn)
+              (vec st3 c3 cr3 (or freed0 fr3) o3)))))))
   ;; Dispatch a fully parsed request; hot keep-alive GET HTTP/1.1 fast path avoids cold framing and tuple churn.
   (def- (dispatch-parsed-req !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts) (hd H1Head)
                                   (raw-head str) (raw-off i64) (body-str str) (has-body bool)
@@ -1335,10 +1520,22 @@
              (fx= (fxand (h1conn-st conn) 7) 0) (h1conn-admitted conn)
              (fx= (h1rxstate-tot (h1conn-rx conn)) 0) (fx= (h1conn-tx-pending-bytes conn) 0))
       (let* ((req (mk-get-req-from-head hc-in hd))
-             (wr (run-handler-wire req env nil t t opts hc-in handler)))
+             (wr (run-handler-wire req env nil t t opts (h1opts-max-resp-bytes opts) hc-in handler)))
         (mv-let (st3 c3 cr3 fr3 o3) (write-wire-resp conn credit opts now-ns wr t out write-fn)
           (vec st3 c3 cr3 fr3 o3)))
       (dispatch-parsed-req-cold conn credit opts hd raw-head raw-off body-str has-body now-ns env hc-in out handler write-fn)))
+  ;; Credit to buffer a request of `cl` body bytes behind a head of `hl` wire bytes and `n` headers, without its slot: both
+  ;; twice (buffer and flat copy), header overhead, and the most queue nodes any fragmentation can need.
+  (def- body-cost ((hl i64) (cl i64) (n i64)) -> i64
+    (let* ((node-cap (fx+ (fx* 2 (fx/ (fx+ cl 4095) 4096)) 126)) (nodes (if (fx< cl node-cap) cl node-cap)))
+      (fx+ (fx* 2 (fx+ hl cl)) (fx+ (fx* (H1-HDR-OVERHEAD-BYTES) n) (fx* nodes (H1-CHUNK-NODE-OVERHEAD))))))
+  ;; True iff such a request can never be buffered, even alone on an idle server. Checked for every body, also one that
+  ;; arrived whole, so the answer does not depend on how the peer split it. `hc` is its header cache, which counts
+  ;; as far as the conn could keep it on an idle server.
+  (def- body-impossible-p ((conn H1Conn) (opts H1Opts) (b i64) (hc HdrCache) (hl i64) (cl i64) (n i64)) -> bool
+    (or (fx> cl b)
+        (let* ((slot (H1-SLOT-OVERHEAD-BYTES)) (c0 (h1conn-cache-bytes conn)) (c1 (hc-retained-bytes hc)))
+          (fx> (fx+ (fx+ slot (if (and (fx> c1 c0) (fx<= (fx+ slot c1) (h1-cache-line opts b))) c1 c0)) (body-cost hl cl n)) (solo-line opts b 0)))))
   ;; Admit a parsed head with Content-Length > 0 whose body is incomplete; reserves exact 3-tier node overhead
   ;; `min(cl, 2*ceil(cl/4096) + 126) * H1-CHUNK-NODE-OVERHEAD` before consuming triggering bytes.
   (def- (enter-body-phase !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts) (hd H1Head) (hc1 HdrCache)
@@ -1346,18 +1543,14 @@
                                (rx-off i64) (now-ns i64) (prev-freed bool) (out (list str)) (hcalls i64)
                                (write-fn (fn (str i64 i64) i64 !e)))
     -> (tuple i64 H1Conn H1Credit i64 bool (list str) i64) !e
-    (mv-let (c0 cr0 cache-freed) (conn-sync-cache-credit conn credit hc1)
+    (mv-let (c0 cr0 cache-freed) (conn-sync-cache-credit conn credit opts hc1)
       (let* ((cl (h1head-content-len hd)) (n-hdrs (len (h1head-headers hd)))
              (freed0 (or prev-freed cache-freed))
-             (node-cap (fx+ (fx* 2 (fx/ (fx+ cl 4095) 4096)) 126))
-             (max-nodes (if (fx< cl node-cap) cl node-cap))
-             (target (fx+ (fx+ (H1-SLOT-OVERHEAD-BYTES) (h1conn-cache-bytes c0))
-                       (fx+ (fx* 2 (fx+ head-wire-len cl))
-                         (fx+ (fx* (H1-HDR-OVERHEAD-BYTES) n-hdrs) (fx* max-nodes (H1-CHUNK-NODE-OVERHEAD))))))
-             (delta (fx- target (h1conn-held-credit c0))))
-        (if (and (fx> delta 0) (fx> (fx+ (h1credit-used-bytes cr0) delta) (h1credit-budget-bytes cr0)))
+             (target (fx+ (conn-base-held c0) (body-cost head-wire-len cl n-hdrs)))
+             (delta (fx- target (h1conn-held-credit c0))) (how (body-credit c0 cr0 opts target)))
+        (if (fx= how 0)
           (vec 1 (h1conn-with-backpressured c0 t) cr0 -1 freed0 out hcalls)
-          (let* ((cr1 (credit-add-used cr0 delta)) (freed1 (or freed0 (fx< delta 0))) (avail (fx- rx-end pos-after-head))
+          (let* ((cr1 (credit-add-body cr0 c0 target how)) (freed1 (or freed0 (fx< delta 0))) (avail (fx- rx-end pos-after-head))
                  (take (if (fx> avail cl) cl avail)) (eb (make-h1rxbuf nil 0 nil 0 nil 0 0 0))
                  (bbuf (if (fx> take 0) (h1rxbuf-push eb (sub rx pos-after-head (fx+ pos-after-head take))) eb))
                  (rxs (make-h1rxstate eb 0 "" hd n-hdrs cl take bbuf))
@@ -1371,6 +1564,14 @@
                 (vec (if (or (h1stepres-closed sr) (h1stepres-want-tx sr)) 1 0)
                      (h1stepres-conn sr) (h1stepres-credit sr) npos (h1stepres-freed-credit sr) o1 hcalls))
               (vec 0 c1 cr1 npos freed1 out hcalls)))))))
+  ;; Park the pre-dispatch conn c (its request stays unconsumed) with the sizes recorded by a status-3 dispatch result p.
+  ;; The request is complete, so from now on it waits a full idle (first request: header) timeout, however it was split,
+  ;; and not the rest of the time its peer had to finish sending it. Later re-checks do not come here.
+  (def- repark ((c H1Conn) (p H1Conn) (opts H1Opts) (now-ns i64)) -> H1Conn
+    (let* ((tx (h1conn-tx p)) (dl0 (h1conn-deadline-ns c)) (hn (h1conn-handled c))
+           (dl (fx+ now-ns (fx* (if (fx> hn 0) (h1opts-idle-timeout-ms opts) (h1opts-header-timeout-ms opts)) 1000000))))
+      (conn-park (conn-set-state c (h1conn-phase c) (h1conn-admitted c) hn (h1conn-held-credit c) (if (fx> dl dl0) dl dl0) (h1conn-rx c) (h1conn-tx c))
+        (h1txstate-back-tot tx) (h1txstate-off tx))))
   ;; Handle a complete head found at src[src-off..hend) where pos-after-head is the next unread byte in rx.
   (def- (process-found-head !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts)
                                  (src str) (src-off i64) (hend i64) (pos-before i64) (pos-after-head i64)
@@ -1387,12 +1588,15 @@
          (let ((cl (h1head-content-len hd)) (hc1 (hc-note-hdr-block hc src src-off hend hd)))
            (cond
              ((h1head-chunked hd) (ctrl-err-7 conn credit opts now-ns 411 "Length Required" pos-after-head rx-off prev-freed out hcalls write-fn))
-             ((fx> cl (h1opts-max-body-bytes opts)) (ctrl-err-7 conn credit opts now-ns 413 "Content Too Large" pos-after-head rx-off prev-freed out hcalls write-fn))
-             ((fx<= (fx+ pos-after-head cl) rx-end)
+             ((or (fx> cl (h1opts-max-body-bytes opts))
+                  (and (fx> cl 0) (body-impossible-p conn opts (h1credit-budget-bytes credit) hc1 (fx- (fx+ hend 4) src-off) cl (len (h1head-headers hd)))))
+              (ctrl-err-7 conn credit opts now-ns 413 "Content Too Large" pos-after-head rx-off prev-freed out hcalls write-fn))
+             ((fx<= cl (fx- rx-end pos-after-head))
               (let* ((has-b (fx> cl 0)) (bstr (if has-b (sub rx pos-after-head (fx+ pos-after-head cl)) ""))
                      (dres (dispatch-parsed-req conn credit opts hd src src-off bstr has-b now-ns env hc1 out handler write-fn)))
+                (if (fx= (at dres 0) 3) (vec 1 (repark conn (at dres 1) opts now-ns) credit pos-before prev-freed out hcalls)
                 (vec (if (fx= (at dres 0) 0) 0 1) (at dres 1) (at dres 2) (fx+ pos-after-head cl)
-                  (or prev-freed (at dres 3)) (at dres 4) (fx+ hcalls 1))))
+                  (or prev-freed (at dres 3)) (at dres 4) (fx+ hcalls 1)))))
              (t (let ((eres (enter-body-phase conn credit opts hd hc1 (fx- (fx+ hend 4) src-off)
                               pos-after-head rx rx-end rx-off now-ns prev-freed out hcalls write-fn)))
                   (if (fx< (at eres 3) 0) (vec 1 (at eres 1) (at eres 2) pos-before (at eres 4) (at eres 5) (at eres 6)) eres)))))))))
@@ -1406,18 +1610,18 @@
                 (t (find-crlfcrlf-in rx (fx+ cr 1) lim)))))))
   ;; Check positive credit growth BEFORE materializing a retained head chunk, apply signed delta (releasing compacted
   ;; nodes on tier promotion), and propagate freed=true to wake shared-credit waiters when delta < 0.
-  (def- stash-head-chunk ((conn H1Conn) (credit H1Credit) (rx str) (pos i64) (rx-end i64) (rtot i64)
+  (def- stash-head-chunk ((conn H1Conn) (credit H1Credit) (opts H1Opts) (rx str) (pos i64) (rx-end i64) (rtot i64)
                           (tail str) (old-hb H1RxBuf) (dl i64) (freed bool) (out (list str)) (hcalls i64))
     -> (tuple i64 H1Conn H1Credit i64 bool (list str) i64)
-    (let* ((avail (fx- rx-end pos)) (delta (fx+ (fx* 2 avail) (fx* (rxbuf-push-node-delta old-hb avail) (H1-CHUNK-NODE-OVERHEAD)))))
-      (if (and (fx> delta 0) (fx> (fx+ (h1credit-used-bytes credit) delta) (h1credit-budget-bytes credit)))
+    (let* ((avail (fx- rx-end pos)) (delta (fx+ (fx* 2 avail) (fx* (rxbuf-push-node-delta old-hb avail) (H1-CHUNK-NODE-OVERHEAD)))) (how (head-credit conn credit opts delta)))
+      (if (fx= how 0)
         (vec 1 (h1conn-with-backpressured conn t) credit pos freed out hcalls)
-        (let* ((chunk (sub rx pos rx-end))
+        (let* ((chunk (sub rx pos rx-end)) (cr1 (credit-add-used credit delta)) (cr2 (if (fx= how 2) (h1credit-with-solo cr1 (solo-id conn)) cr1))
                (rxs1 (make-h1rxstate (h1rxbuf-push old-hb chunk) (fx+ rtot avail) (next-overlap-tail tail chunk) nil 0 0 0
                        (make-h1rxbuf nil 0 nil 0 nil 0 0 0))))
           (vec 1 (conn-set-state conn (H1-PHASE-HEAD) t (h1conn-handled conn)
                    (clamp0 (fx+ (h1conn-held-credit conn) delta)) dl rxs1 (empty-h1-tx))
-               (credit-add-used credit delta) rx-end (or freed (fx< delta 0)) out hcalls)))))
+               cr2 rx-end (or freed (fx< delta 0)) out hcalls)))))
   ;; Process incoming bytes while conn is in H1-PHASE-HEAD using strictly range-bounded O(N) 3-byte overlap scanning.
   (def- (step-head-phase !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts)
                               (rx str) (rx-off i64) (pos i64) (rx-end i64) (now-ns i64) (env wt/ReqEnv)
@@ -1433,7 +1637,7 @@
           (cond
             ((fx>= hit 0) (process-found-head conn credit opts rx pos hit pos (fx+ hit 4) rx rx-off rx-end now-ns env freed out hcalls handler write-fn))
             ((fx>= avail (fx+ max-hdr 4)) (ctrl-err-7 conn credit opts now-ns 431 (wt/http-status-reason 431) rx-end rx-off freed out hcalls write-fn))
-            (t (stash-head-chunk conn credit rx pos rx-end 0 "" (make-h1rxbuf nil 0 nil 0 nil 0 0 0)
+            (t (stash-head-chunk conn credit opts rx pos rx-end 0 "" (make-h1rxbuf nil 0 nil 0 nil 0 0 0)
                  (fx+ now-ns (fx* (h1opts-header-timeout-ms opts) 1000000)) freed out hcalls))))
         (let* ((tail (h1rxstate-tail rxs)) (tlen (len tail)) (pfx-n (if (fx< avail 3) avail 3))
                (bhit (string-find (cat tail (sub rx pos (fx+ pos pfx-n))) "\r\n\r\n" 0))
@@ -1451,7 +1655,7 @@
                      (process-found-head conn credit opts (h1rxbuf-flatten (h1rxbuf-push old-hb (sub rx pos (fx+ pos take)))) 0 hend pos
                        (fx+ pos take) rx rx-off rx-end now-ns env freed out hcalls handler write-fn))))))
             ((fx>= (fx+ rtot avail) (fx+ max-hdr 4)) (ctrl-err-7 conn credit opts now-ns 431 (wt/http-status-reason 431) rx-end rx-off freed out hcalls write-fn))
-            (t (stash-head-chunk conn credit rx pos rx-end rtot tail (h1rxstate-head-buf rxs) (h1conn-deadline-ns conn) freed out hcalls)))))))
+            (t (stash-head-chunk conn credit opts rx pos rx-end rtot tail (h1rxstate-head-buf rxs) (h1conn-deadline-ns conn) freed out hcalls)))))))
   ;; Process incoming bytes while conn is in H1-PHASE-BODY (2 * cl + node headroom already reserved on admission).
   (def- (step-body-phase !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts)
                               (rx str) (pos i64) (rx-end i64) (now-ns i64) (env wt/ReqEnv)
@@ -1467,7 +1671,8 @@
         (vec 1 (h1conn-with-rx conn (make-h1rxstate (make-h1rxbuf nil 0 nil 0 nil 0 0 0) 0 "" hd (h1rxstate-phdr-cnt rxs) cl got1 bbuf1))
              credit npos freed out hcalls)
         (let ((dres (dispatch-parsed-req conn credit opts hd "" 0 (h1rxbuf-flatten bbuf1) t now-ns env (h1conn-hc conn) out handler write-fn)))
-          (vec (if (fx= (at dres 0) 0) 0 1) (at dres 1) (at dres 2) npos (or freed (at dres 3)) (at dres 4) (fx+ hcalls 1))))))
+          (if (fx= (at dres 0) 3) (vec 1 (repark conn (at dres 1) opts now-ns) credit pos freed out hcalls)
+            (vec (if (fx= (at dres 0) 0) 0 1) (at dres 1) (at dres 2) npos (or freed (at dres 3)) (at dres 4) (fx+ hcalls 1)))))))
   ;; Finalize peer FIN once all buffered RX bytes are consumed: 400 on truncated body, clean close otherwise.
   (def- (finish-peer-eof !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts) (now-ns i64)
                               (consumed i64) (freed bool) (out (list str)) (hcalls i64)
@@ -1488,7 +1693,7 @@
          (mk-step-res conn credit (fx- pos rx-off) freed out hcalls)))
       ((not (h1conn-admitted conn))
        (let ((slot (H1-SLOT-OVERHEAD-BYTES)))
-         (if (fx> (fx+ (h1credit-used-bytes credit) slot) (h1credit-budget-bytes credit))
+         (if (not (slot-credit-ok credit opts))
            (mk-step-res (h1conn-with-backpressured conn t) credit (fx- pos rx-off) freed out hcalls)
            (step-rx-loop (conn-set-state conn (h1conn-phase conn) t (h1conn-handled conn)
                            (fx+ (h1conn-held-credit conn) slot) (h1conn-deadline-ns conn) (h1conn-rx conn) (h1conn-tx conn))
@@ -1524,7 +1729,13 @@
             (close-step-res (h1stepres-conn fast) (h1stepres-credit fast) (h1stepres-consumed fast) (h1stepres-freed-credit fast)
               (if (fx> (len (h1stepres-tx-out fast)) 0) (list (h1stepres-tx-out fast)) nil) (h1stepres-handler-calls fast)))
            (t fast))))
-      (t (step-rx-loop (if (h1conn-backpressured conn) (h1conn-with-backpressured conn nil) conn)
+      ;; A parked conn repeats the test that parked it, in O(1) and without parsing or running the handler.
+      ((and (h1conn-parked-p conn)
+            (let* ((tx (h1conn-tx conn)) (tot (h1txstate-off tx)) (cr0 (credit-at-dispatch conn credit)))
+              (not (if (fx> tot 0) (tx-can-start cr0 opts (h1txstate-back-tot tx) tot t write-fn)
+                     (full-credit-ok cr0 opts 0)))))
+       (mk-step-res conn credit 0 nil nil 0))
+      (t (step-rx-loop (if (h1conn-backpressured conn) (conn-unpark conn) conn)
            credit opts rx rx-off rx-off (fx+ rx-off rx-len) peer-fin now-ns env nil nil 0 handler write-fn))))
   ;; Advance one non-blocking HTTP/1.1 connection: drains pending TX first, runs keep-alive GET fast path, drives RX.
   (def (web-h1-conn-step !e)
@@ -1573,15 +1784,17 @@
                    nil nil 0 handler write-fn)))
   (def h1-step-mv-hit ((c1 H1Conn) (cr1 H1Credit) (rx-len i64) (peer-fin bool) (fr1 bool) (o1 (list str)))
     -> (values H1Conn H1Credit i64 i64 i64)
-    (step-res-mv (if (and peer-fin (not (h1conn-closed-p c1)) (fx= (h1conn-tx-pending-bytes c1) 0))
-                   (close-step-res c1 cr1 rx-len fr1 o1 1)
-                   (mk-step-res c1 cr1 rx-len fr1 o1 1))))
+    (step-res-mv (cond ((h1conn-parked-p c1) (mk-step-res c1 cr1 0 fr1 o1 0))
+                       ((and peer-fin (not (h1conn-closed-p c1)) (fx= (h1conn-tx-pending-bytes c1) 0))
+                        (close-step-res c1 cr1 rx-len fr1 o1 1))
+                       (t (mk-step-res c1 cr1 rx-len fr1 o1 1)))))
   (def (h1-step-env-mv !e) ((conn H1Conn) (credit H1Credit) (opts H1Opts) (rx str) (rx-off i64) (rx-len i64)
                             (peer-fin bool) (now-ns i64) (env wt/ReqEnv)
                             (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
                             (write-fn (fn (str i64 i64) i64 !e))) -> (values H1Conn H1Credit i64 i64 i64) (!try !e)
     (step-res-mv (h1-step-env conn credit opts rx rx-off rx-len peer-fin now-ns env handler write-fn)))
-  ;; Queue remainder of a partially written response `wire` (`w` bytes sent; close-after=t closes on completion).
+  ;; Queue remainder of a partially written response `wire` (`w` bytes sent; close-after=t closes on completion). Without
+  ;; credit for the remainder the conn closes, aborted when `wire` was cut: callers check h1-credit-fits before writing.
   (def h1-finish-partial-wire ((conn H1Conn) (credit H1Credit) (opts H1Opts) (now-ns i64)
                                (wire str) (w i64) (close-after bool)) -> (values H1Conn H1Credit bool bool)
     (let* ((tot (len wire)) (rem-back (fx+ tot (H1-CHUNK-NODE-OVERHEAD))))
@@ -1589,23 +1802,23 @@
         ((and (not close-after) (fx>= w tot))
          (values (make-h1conn (h1conn-core conn) (fxshl (fx+ (h1conn-handled conn) 1) 3) (h1conn-held-credit conn)
                    (fx+ now-ns (fx* (h1opts-idle-timeout-ms opts) 1000000))) credit nil nil))
-        ((or (fx< w 0) (fx>= w tot) (fx> (fx+ (h1credit-used-bytes credit) rem-back) (h1credit-budget-bytes credit)))
+        ((or (fx< w 0) (fx>= w tot) (not (h1-credit-fits credit rem-back)))
          (let* ((had (or (fx> (h1conn-held-credit conn) 0) (fx> (h1conn-ctrl-credit conn) 0)))
                 (p (web-h1-conn-release-credit conn credit)))
-           (values (car p) (cdr p) t had)))
+           (values (conn-abort-if (car p) (and (fx> w 0) (fx< w tot))) (cdr p) t had)))
         (t (let* ((dl (fx+ now-ns (fx* (h1opts-body-timeout-ms opts) 1000000)))
-                  (tx1 (make-h1txstate (list wire) w (fx- tot w) rem-back nil close-after))
+                  (tx1 (make-h1txstate (list wire) w (fx- tot w) rem-back nil close-after (fx> w 0)))
                   (c1 (conn-set-state conn (H1-PHASE-HEAD) t (fx+ (h1conn-handled conn) 1)
                         (fx+ (h1conn-held-credit conn) rem-back) dl (h1conn-rx conn) tx1)))
-             (values c1 (credit-add-used credit rem-back) nil nil))))))
-  ;; Check deadline expiry: stalled TX -> close, backpressure -> 503, idle KA -> close, incomplete head/body -> 408.
+             (values c1 (credit-add-tx credit rem-back) nil nil))))))
+  ;; Check deadline expiry: stalled TX -> close (aborted if the response had started), backpressure -> 503, idle KA -> close, incomplete head/body -> 408.
   (def (web-h1-conn-check-timeouts !e)
     ((conn H1Conn) (credit H1Credit) (opts H1Opts) (now-ns i64) (write-fn (fn (str i64 i64) i64 !e))) -> H1StepRes !e
     (let ((dl (h1conn-deadline-ns conn)))
       (cond
         ((h1conn-closed-p conn) (make-h1stepres conn credit 0 nil nil t nil "" 0))
         ((or (fx<= dl 0) (fx< now-ns dl)) (mk-step-res conn credit 0 nil nil 0))
-        ((fx> (h1conn-tx-pending-bytes conn) 0) (close-step-res conn credit 0 nil nil 0))
+        ((fx> (h1conn-tx-pending-bytes conn) 0) (cut-step-res conn credit 0 nil nil 0 (h1txstate-started (h1conn-tx conn))))
         ((h1conn-backpressured conn)
          (emit-ctrl-reply conn credit opts now-ns (build-err-wire 503 "Service Unavailable") t 0 nil nil 0 write-fn))
         ((and (fx= (h1conn-phase conn) (H1-PHASE-HEAD)) (fx= (h1rxstate-tot (h1conn-rx conn)) 0) (fx> (h1conn-handled conn) 0))
