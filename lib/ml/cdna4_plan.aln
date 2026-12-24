@@ -1,0 +1,294 @@
+;;; lib/ml/cdna4_plan.aln -- Pure CDNA4 (gfx950) / ROCm 7.0 kernel and HIP graph planner.
+;;; OCP vs FNUZ FP8, the shipped LtKey identity plus its 256-entry LRU, uniform graph-capture stream priorities, BF16 MFMA, and bank-checked LDS skew (64 banks on gfx950, 32 on gfx942). Success is (ok payload); everything else fails closed as (err code detail).
+(module ml.cdna4_plan
+  (export rocm-fp8-spec-for-arch rocm-fp8-scale-clamp lt-plan-key lt-cache-dedup-plan hip-graph-check-stream-priorities cdna4-bf16-mfma-tile cdna4-lds-skew-layout cdna4-lds-col-bank-conflicts)
+  ;; Wrap a successful payload.
+  (def- ok ((x any)) -> (list any) (list 'ok x))
+  ;; Wrap a fail-closed error code and its offending detail.
+  (def- err ((code sym) (detail any)) -> (list any) (list 'err code detail))
+  ;; Check membership in a small fixed vocabulary.
+  (def- in? ((x any) (xs (list any))) -> bool
+    (and (pairp xs) (or (equal x (car xs)) (in? x (cdr xs)))))
+  ;; Match a string against known symbols by name, so input never interns a new symbol.
+  (def- token-in ((x str) (xs (list any))) -> any
+    (cond ((null xs) nil) ((equal x (str (car xs))) (car xs)) (t (token-in x (cdr xs)))))
+  ;; Accept a symbol or an exact lowercase string from the planner's fixed vocabulary.
+  (def- token ((x any)) -> any
+    (cond ((symbolp x) x) ((stringp x)
+       (token-in x '(f32 f64 f16 fp16 bf16 i8 i32 e4m3 e5m2 n t none relu bias relu-bias
+                     gelu gelu-bias f32-fast-f16 f32-fast-bf16 f32-fast-tf32)))
+      (t nil)))
+  ;; Accept a gfx942/gfx950 symbol or gcnArchName string with optional ":features", like the runtime.
+  (def- norm-arch ((x any)) -> any
+    (cond ((or (eq x 'gfx942) (eq x 'gfx950)) x)
+      ((and (stringp x) (fx>= (len x) 6) (or (fx= (len x) 6) (fx= (byte x 6) 58)))
+       (cond ((string-eq-at x 0 "gfx942") 'gfx942) ((string-eq-at x 0 "gfx950") 'gfx950) (t nil)))
+      (t nil)))
+  ;; Check that xs is a proper list of exactly n elements without trusting len on malformed input.
+  (def- proper-len? ((xs any) (n i64)) -> bool
+    (if (fx= n 0) (null xs) (and (pairp xs) (proper-len? (cdr xs) (fx- n 1)))))
+  ;; Check a positive fixnum, the only dimension representation the planner admits.
+  (def- pos? ((x any)) -> bool (and (fixnump x) (fx> x 0)))
+  ;; Assemble one FP8 descriptor; max-code and nan-code are the positive canonical byte codes.
+  (def- fp8-spec ((a sym) (fmt sym) (fam sym) (eb i64) (mb i64) (bias i64) (maxf f64) (hip i64) (maxc i64) (nanc i64) (inf bool) (negz bool)) -> (map sym any) (map ':arch a ':format fmt ':family fam ':exp-bits eb ':mant-bits mb ':bias bias ':max-finite maxf ':hip-dtype hip ':max-code maxc ':nan-code nanc ':has-inf inf ':has-neg-zero negz ':wave-size 64))
+  ;; Select IEEE OCP FP8 on gfx950 and FNUZ on gfx942, where 0x80 is NaN rather than negative zero.
+  (def rocm-fp8-spec-for-arch ((arch any) (dtype any)) -> (list any)
+    (let ((a (norm-arch arch)) (d (token dtype)))
+      (cond
+        ((null a) (err 'unknown-arch arch))
+        ((not (or (eq d 'e4m3) (eq d 'e5m2))) (err 'unknown-fp8-dtype dtype))
+        ((and (eq a 'gfx950) (eq d 'e4m3)) (ok (fp8-spec a 'ocp-e4m3 'ocp 4 3 7 448.0 28 126 127 nil t)))
+        ((eq a 'gfx950) (ok (fp8-spec a 'ocp-e5m2 'ocp 5 2 15 57344.0 29 123 127 t t)))
+        ((eq d 'e4m3) (ok (fp8-spec a 'fnuz-e4m3 'fnuz 4 3 8 240.0 1000 127 128 nil nil)))
+        (t (ok (fp8-spec a 'fnuz-e5m2 'fnuz 5 2 16 57344.0 1001 127 128 nil nil))))))
+  ;; Return max-abs / format-max, refusing zero, NaN, infinity, and underflowing scales.
+  (def rocm-fp8-scale-clamp ((arch any) (dtype any) (max-abs any)) -> (list any)
+    (let ((r (rocm-fp8-spec-for-arch arch dtype)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (f64p max-abs)) (err 'invalid-max-abs max-abs))
+        ((not (f64= (f64- max-abs max-abs) 0.0)) (err 'nonfinite-max-abs max-abs))
+        ((not (f64> max-abs 0.0)) (err 'nonpositive-max-abs max-abs))
+        (t (let* ((fmt (get (cadr r) ':max-finite)) (s (f64/ max-abs fmt)))
+             ;; The 1e-12 slack absorbs few-ulp rounding on normal values only.
+             (if (and (f64> s 0.0) (f64= (f64- (f64/ 1.0 s) (f64/ 1.0 s)) 0.0)
+                      (not (f64> (f64/ max-abs s) (f64* fmt 1.000000000001))))
+               (ok s)
+               (err 'scale-underflow max-abs)))))))
+  ;; Map a dtype to its ROCm 7.0 hipDataType code, resolving FP8 by arch; -1 means unsupported.
+  (def- dtype-code ((a sym) (x any)) -> i64
+    (let ((d (token x)))
+      (cond
+        ((eq d 'f32) 0) ((eq d 'f64) 1) ((or (eq d 'f16) (eq d 'fp16)) 2) ((eq d 'i8) 3) ((eq d 'i32) 10) ((eq d 'bf16) 14) ((eq d 'e4m3) (if (eq a 'gfx950) 28 1000)) ((eq d 'e5m2) (if (eq a 'gfx950) 29 1001)) (t -1))))
+  ;; Map a transpose to hipblasOperation_t; conjugate is unsupported for these real dtypes.
+  (def- trans-code ((x any)) -> i64 (let ((d (token x))) (cond ((eq d 'n) 111) ((eq d 't) 112) (t -1))))
+  ;; Map an epilogue to hipblasLtEpilogue_t, rejecting SiLU just as FP8 admission does.
+  (def- epi-code ((x any)) -> i64
+    (let ((d (token x)))
+      (cond ((eq d 'none) 1) ((eq d 'relu) 2) ((eq d 'bias) 4) ((eq d 'relu-bias) 6) ((eq d 'gelu) 32) ((eq d 'gelu-bias) 36) (t -1))))
+  ;; Recognize any FP8 hipDataType code.
+  (def- fp8? ((c i64)) -> bool (or (fx= c 28) (fx= c 29) (fx= c 1000) (fx= c 1001)))
+  ;; Recognize an E5M2 hipDataType code in either family.
+  (def- e5m2? ((c i64)) -> bool (or (fx= c 29) (fx= c 1001)))
+  ;; The ROCm 7.0 hipblasLtMatmul rows plus the shipped FP8 pair rule, with C = D for FP8. All-f64 and bf16 to f32 aren't documented, so they don't pass.
+  (def- dtypes-ok? ((a i64) (b i64) (c i64) (d i64)) -> bool
+    (cond ((or (fp8? a) (fp8? b))
+       (and (fp8? a) (fp8? b) (not (and (e5m2? a) (e5m2? b))) (fx= c d)
+            (or (fx= d 0) (fx= d 2) (fx= d 14) (fp8? d))))
+      ((fx= a 0) (and (fx= b 0) (fx= c 0) (fx= d 0))) ((fx= a 2) (and (fx= b 2) (fx= c d) (or (fx= d 2) (fx= d 0)))) ((fx= a 14) (and (fx= b 14) (fx= c 14) (fx= d 14))) ((fx= a 3) (and (fx= b 3) (fx= c 3) (fx= d 3))) (t nil)))
+  ;; Map a compute type to hipblasComputeType_t; -1 means unsupported.
+  (def- compute-code ((x any)) -> i64
+    (let ((d (token x)))
+      (cond ((eq d 'f16) 0) ((eq d 'f32) 2) ((eq d 'f32-fast-f16) 4) ((eq d 'f32-fast-bf16) 5) ((eq d 'f32-fast-tf32) 6) ((eq d 'f64) 7) ((eq d 'i32) 9) (t -1))))
+  ;; Bias is D or the scale type and never FP8, apart from the documented OCP E4M3 rows (f16 bias on FP8 out, bf16 on f32 out). Only FAST_TF32 joins f32 compute.
+  (def- aux-ok? ((a i64) (b i64) (c i64) (d i64) (bias i64) (comp i64)) -> bool
+    (and (not (fp8? bias))
+         (or (fx= bias d) (fx= bias (if (fx= a 3) 10 0))
+             (and (fx= a 28) (fx= b 28) (fx= c d)
+                  (or (and (fx= d 28) (fx= bias 2)) (and (fx= d 0) (fx= bias 14)))))
+         (cond ((fx= a 3) (fx= comp 9)) ((fx= a 0) (or (fx= comp 2) (fx= comp 6))) (t (fx= comp 2)))))
+  ;; Check that an options map carries only fields the shipped LtKey knows.
+  (def- opt-keys-ok? ((ks (list any))) -> bool
+    (or (null ks) (and (in? (car ks) '(:dtype-c :bias-dtype :compute-type :batch-count :ld-a :ld-b :ld-c :ld-d)) (opt-keys-ok? (cdr ks)))))
+  ;; Read one option, taking the default when opts is nil or the key is absent.
+  (def- opt ((o any) (k sym) (d any)) -> any (if (mapp o) (map-get-or o k d) d))
+  ;; Check a positive signed 32-bit dimension or batch count.
+  (def- dim? ((x any)) -> bool (and (pos? x) (fx<= x 2147483647)))
+  ;; A leading dimension at least its packed minimum, without overflowing later sums.
+  (def- ld? ((x any) (mn i64)) -> bool
+    (and (pos? x) (fx>= x mn) (fx<= x 1125899906842624)))
+  ;; Exactly lt-key-id's eighteen integers. Opts is nil or a map over :dtype-c :bias-dtype :compute-type :batch-count :ld-a..:ld-d; defaults are C = D, bias = D (f32 when D is FP8), f32 compute, batch 1, and packed row-major leading dimensions.
+  (def lt-plan-key ((arch any) (m any) (n any) (k any) (dtype-a any) (dtype-b any) (dtype-out any) (trans-a any) (trans-b any) (epilogue any) (opts any)) -> (list any)
+    (let ((a (norm-arch arch)))
+      (if (null a) (err 'unknown-arch arch)
+        (let* ((ca (dtype-code a dtype-a)) (cb (dtype-code a dtype-b))
+               (cd (dtype-code a dtype-out)) (ta (trans-code trans-a))
+               (tb (trans-code trans-b)) (e (epi-code epilogue))
+               (cc (dtype-code a (opt opts ':dtype-c dtype-out)))
+               (bias (dtype-code a (opt opts ':bias-dtype (if (fp8? cd) 'f32 dtype-out))))
+               (comp (compute-code (opt opts ':compute-type (if (fx= ca 3) 'i32 'f32))))
+               (batch (opt opts ':batch-count 1))
+               (ma (if (fx= ta 112) m k)) (mb (if (fx= tb 112) k n))
+               (lda (opt opts ':ld-a ma)) (ldb (opt opts ':ld-b mb))
+               (ldc (opt opts ':ld-c n)) (ldd (opt opts ':ld-d n)))
+          (cond
+            ((not (or (null opts) (and (mapp opts) (opt-keys-ok? (map-keys opts)))))
+             (err 'invalid-opts opts))
+            ((not (and (dim? m) (dim? n) (dim? k))) (err 'invalid-dim (list m n k)))
+            ((or (fx< ca 0) (fx< cb 0) (fx< cc 0) (fx< cd 0) (fx< bias 0))
+             (err 'unsupported-dtype (list dtype-a dtype-b dtype-out opts)))
+            ((or (fx< ta 0) (fx< tb 0)) (err 'unsupported-trans (list trans-a trans-b)))
+            ((fx< e 0) (err 'unsupported-epilogue epilogue))
+            ((not (dim? batch)) (err 'invalid-batch-count batch))
+            ((not (and (ld? lda ma) (ld? ldb mb) (ld? ldc n) (ld? ldd n)))
+             (err 'invalid-leading-dim (list lda ldb ldc ldd)))
+            ((not (and (dtypes-ok? ca cb cc cd) (aux-ok? ca cb cc cd bias comp)))
+             (err 'unsupported-matmul-dtypes (list ca cb cc cd bias comp)))
+            (t (ok (list m n k ta tb ca cb cc cd bias comp e batch lda ldb ldc ldd
+                         (if (eq a 'gfx950) 950 942)))))))))
+  ;; Round workspace bytes up to the pool's 256-byte alignment; callers bound ws first.
+  (def- align256 ((ws i64)) -> i64 (fx* (fx/ (fx+ ws 255) 256) 256))
+  ;; Evict the LRU plan by skipping stale (stamp . key) queue entries, amortized O(1). Stamp -1 means evicted but seen before, so nothing needs deleting.
+  (def- lru-evict ((stamps any) (front (list any)) (back (list any))) -> (list any)
+    (if (null front) (lru-evict stamps (reverse back) nil)
+      (let ((e (car front)))
+        (if (fx= (map-get-or stamps (cdr e) 0) (car e))
+          (list (put stamps (cdr e) -1) (cdr front) back)
+          (lru-evict stamps (cdr front) back)))))
+  ;; Lookup-then-insert over descriptors, as the shipped cache does. Each descriptor appends workspace-bytes to the eleven lt-plan-key fields.
+  ;; @opt-hot
+  (def- dedup-loop ((xs any) (cap i64) (i i64) (stamps any) (keys (list any))
+                    (hits i64) (misses i64) (evictions i64) (size i64)
+                    (front (list any)) (back (list any)) (peak i64)) -> (list any)
+    (cond
+      ((null xs)
+       (ok (map ':total i ':unique-plans (len keys) ':cache-hits hits
+                ':cache-misses misses ':lru-evictions evictions ':resident size
+                ':lru-cap 256 ':peak-ws-bytes peak
+                ':alloc-ws-bytes (if (fx= i 0) 0
+                                   (let ((w (align256 peak))) (if (fx> w 33554432) w 33554432)))
+                ':keys (reverse keys))))
+      ((not (pairp xs)) (err 'invalid-descriptors i))
+      ((not (proper-len? (car xs) 12)) (err 'invalid-descriptor i))
+      (t (let* ((d (car xs)) (ws (nth 11 d))
+                (r (lt-plan-key (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) (nth 4 d) (nth 5 d)
+                                (nth 6 d) (nth 7 d) (nth 8 d) (nth 9 d) (nth 10 d))))
+           (cond
+             ((eq (car r) 'err) (err (cadr r) (list i (car (cddr r)))))
+             ((not (and (fixnump ws) (fx>= ws 0) (fx<= ws 1125899906842624)))
+              (err 'invalid-workspace (list i ws)))
+             ((fx> ws cap) (err 'workspace-exceeds-cap (list i ws cap)))
+             (t (let* ((key (cadr r)) (stamp (fx+ i 1))
+                       (old (map-get-or stamps key 0)) (hit (fx> old 0))
+                       (st (cond
+                             (hit (list stamps front back size evictions))
+                             ((fx= size 256)
+                              (let ((e (lru-evict stamps front back)))
+                                (list (nth 0 e) (nth 1 e) (nth 2 e) 256 (fx+ evictions 1))))
+                             (t (list stamps front back (fx+ size 1) evictions)))))
+                  (dedup-loop (cdr xs) cap stamp (put (nth 0 st) key stamp)
+                              (if (fx= old 0) (cons key keys) keys)
+                              (if hit (fx+ hits 1) hits) (if hit misses (fx+ misses 1))
+                              (nth 4 st) (nth 3 st) (nth 1 st)
+                              (cons (cons stamp key) (nth 2 st))
+                              (if (fx> ws peak) ws peak)))))))))
+  ;; Plan a batch against the 256-entry LRU in one O(N) pass; an evicted plan misses again, so unique plans and misses part ways. Workspace is the largest need, never a sum.
+  (def lt-cache-dedup-plan ((descriptors any) (max-ws-bytes any)) -> (list any)
+    (if (not (and (fixnump max-ws-bytes) (fx>= max-ws-bytes 0)))
+      (err 'invalid-workspace-cap max-ws-bytes)
+      (dedup-loop descriptors max-ws-bytes 0 (map) nil 0 0 0 0 nil nil 0)))
+  ;; Check a signed 32-bit C int, the type HIP uses for stream priorities.
+  (def- i32? ((x any)) -> bool
+    (and (fixnump x) (fx>= x -2147483648) (fx<= x 2147483647)))
+  ;; Scan stream pairs against the first priority, naming the first conflict it finds.
+  ;; @opt-hot
+  (def- stream-loop ((xs any) (lo i64) (hi i64) (first any) (seen any)) -> (list any)
+    (cond
+      ((null xs) (ok (cdr first)))
+      ((not (pairp xs)) (err 'invalid-streams xs))
+      (t
+       (let ((p (car xs)))
+         (cond
+           ((not (and (pairp p) (fixnump (car p)) (fx>= (car p) 0) (i32? (cdr p))))
+            (err 'invalid-stream p))
+           ((or (fx< (cdr p) lo) (fx> (cdr p) hi))
+            (err 'priority-out-of-range (list (car p) (cdr p) lo hi)))
+           ((has seen (car p)) (err 'duplicate-stream (car p)))
+           ((not (fx= (cdr p) (cdr first)))
+            (err 'mixed-stream-priorities (list first p)))
+           (t (stream-loop (cdr xs) lo hi first (put seen (car p) t))))))))
+  ;; One uniform C-int priority per capture, against the device's inclusive bounds. Callers query those bounds, since HIP doesn't fix them across devices.
+  (def hip-graph-check-stream-priorities ((streams any) (min-prio any) (max-prio any)) -> (list any)
+    (cond
+      ((not (and (i32? min-prio) (i32? max-prio) (fx<= min-prio max-prio)))
+       (err 'invalid-priority-bounds (list min-prio max-prio)))
+      ((null streams) (err 'empty-streams nil))
+      ((not (and (pairp streams) (pairp (car streams)) (i32? (cdar streams))))
+       (err 'invalid-stream (if (pairp streams) (car streams) streams)))
+      (t (stream-loop streams min-prio max-prio (car streams) (map)))))
+  ;; Ceiling-divide positive fixnums without forming a + b - 1.
+  (def- ceil-div ((a i64) (b i64)) -> i64 (fx+ (fx/ a b) (if (fx= (fxmod a b) 0) 0 1)))
+  ;; Multiply positive counts, or return -1 rather than wrapping a 61-bit fixnum.
+  (def- mul ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx> a (fx/ 1152921504606846975 b))) -1 (fx* a b)))
+  ;; BF16 MFMA geometry: 32x32 once both dims fill it, else 16x16. Counts stay per wavefront, since CU occupancy would also need register and LDS budgets.
+  (def cdna4-bf16-mfma-tile ((arch any) (m any) (n any) (k any)) -> (list any)
+    (let ((a (norm-arch arch)))
+      (cond
+        ((null a) (err 'unknown-arch arch))
+        ((not (and (pos? m) (pos? n) (pos? k) (fx<= m 2147483647)
+                   (fx<= n 2147483647) (fx<= k 2147483647)))
+         (err 'invalid-dim (list m n k)))
+        (t
+         (let* ((big (and (fx>= m 32) (fx>= n 32)))
+                (tm (if big 32 16))
+                (tk
+                  (cond
+                    ((eq a 'gfx950) (if big 16 32))
+                    (big 8)
+                    (t 16)))
+                (gm (ceil-div m tm))
+                (gn (ceil-div n tm))
+                (ki (ceil-div k tk))
+                (count (mul (mul gm gn) ki)))
+           (if (fx< count 0) (err 'dim-overflow (list m n k))
+             (ok (map ':arch a ':mfma-m tm ':mfma-n tm ':mfma-k tk
+                      ':tiles-m gm ':tiles-n gn ':k-iterations ki ':mfma-count count
+                      ':wave-size 64 ':waves-per-tile 1
+                      ':a-elems-per-lane (fx/ (fx* tm tk) 64)
+                      ':b-elems-per-lane (fx/ (fx* tm tk) 64)
+                      ':accum-regs-per-lane (fx/ (fx* tm tm) 64)
+                      ':padded-m (fx* gm tm) ':padded-n (fx* gn tm)
+                      ':padded-k (fx* ki tk)))))))))
+  ;; LDS geometry per arch as (banks phase-rows cap-bytes): CDNA4 doubles CDNA3's 32 four-byte banks to 64 and raises per-CU LDS from 64 KiB to 160 KiB.
+  (def- lds-params ((a sym)) -> (list any)
+    (if (eq a 'gfx950) '(64 16 163840) '(32 8 65536)))
+  ;; Count banks already taken in a phase, fragment by fragment. Two 32-bit masks hold 64 banks, since one mask would overflow a 61-bit fixnum.
+  ;; @opt-hot
+  (def- bank-loop ((lane i64) (lanes i64) (stride-w i64) (col-w i64) (banks i64)
+                   (phase i64) (j i64) (lo i64) (hi i64) (acc i64)) -> i64
+    (cond
+      ((fx>= lane lanes) acc)
+      ((fx>= j 4) (bank-loop (fx+ lane 1) lanes stride-w col-w banks phase 0 lo hi acc))
+      (t (let* ((fresh (and (fx= j 0) (fx= (fxmod lane phase) 0)))
+                (l (if fresh 0 lo)) (h (if fresh 0 hi))
+                (b (fxmod (fx+ (fx+ (fx* lane stride-w) col-w) j) banks))
+                (bit (fxshl 1 (fxmod b 32))) (low (fx< b 32))
+                (taken (not (fx= (fxand (if low l h) bit) 0))))
+           (bank-loop lane lanes stride-w col-w banks phase (fx+ j 1)
+                      (if low (fxor l bit) l) (if low h (fxor h bit))
+                      (if taken (fx+ acc 1) acc))))))
+  ;; Extra bank hits for successive rows at one column, modelling contiguous phase bank mapping rather than ds_read_b128 sub-wavefront lane grouping. Zero is a partition.
+  (def cdna4-lds-col-bank-conflicts ((arch any) (stride-elems any) (col-elems any)
+                                     (lanes any)) -> (list any)
+    (let ((a (norm-arch arch)))
+      (cond
+        ((null a) (err 'unknown-arch arch))
+        ((not (and (pos? stride-elems) (fx<= stride-elems 65536)
+                   (fx= (fxmod stride-elems 2) 0) (fixnump col-elems)
+                   (fx>= col-elems 0) (fx<= col-elems 65536)
+                   (fx= (fxmod col-elems 8) 0) (pos? lanes) (fx<= lanes 4096)))
+         (err 'invalid-lds-access (list stride-elems col-elems lanes)))
+        (t (let ((g (lds-params a)))
+             (ok (bank-loop 0 lanes (fx/ stride-elems 2) (fx/ col-elems 2)
+                            (nth 0 g) (nth 1 g) 0 0 0 0)))))))
+  ;; Pad rows by eight elements and prove the layout by counting its own conflicts. The padded tile must fit the arch's per-CU LDS.
+  (def cdna4-lds-skew-layout ((arch any) (rows any) (tile-k any)) -> (list any)
+    (let ((a (norm-arch arch)))
+      (cond
+        ((null a) (err 'unknown-arch arch))
+        ((not (and (pos? rows) (fx<= rows 4096) (pos? tile-k) (fx<= tile-k 4096)
+                   (fx= (fxmod tile-k 16) 0)))
+         (err 'invalid-lds-tile (list rows tile-k)))
+        (t (let* ((g (lds-params a)) (stride (fx+ tile-k 8))
+                  (total (fx* rows (fx* stride 2))))
+             (if (fx> total (nth 2 g))
+               (err 'lds-capacity-exceeded (list a total (nth 2 g)))
+               (ok (map ':arch a ':rows rows ':tile-k tile-k ':skew-elems 8
+                        ':stride-elems stride ':stride-bytes (fx* stride 2)
+                        ':total-bytes total ':pad-bytes (fx* rows 16)
+                        ':banks (nth 0 g) ':bank-bytes 4 ':phase-rows (nth 1 g)
+                        ':lds-cap-bytes (nth 2 g)
+                        ':conflicts (cadr (cdna4-lds-col-bank-conflicts a stride 0 rows))
+                        ':unskewed-conflicts
+                        (cadr (cdna4-lds-col-bank-conflicts a tile-k 0 rows)))))))))))
