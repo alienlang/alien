@@ -1262,19 +1262,19 @@
       ((fx> (strbuf-len out) 67108864) (fail-with out 3))
       ((fx>= i n) (strbuf-push-byte! out 93))
       (t
-       (let ((el (vec-ref v i)) (nx (fx+ i 1)))
+       (let ((el (vec-ref v i)))
          (cond
            ((stringp el)
             (let* (((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
                    ((o2 !strbuf) (write-quoted el o1)))
-              (if (fx= (strbuf-len o2) 1) o2 (write-vec-loop v nx n depth eshape o2))))
+              (if (fx= (strbuf-len o2) 1) o2 (write-vec-loop v (fx+ i 1) n depth eshape o2))))
            ((and (mapp el) (fx< depth 12) (fx= (len el) 1))
             (let (((o2 !strbuf) (write-map-single el (inherit-off eshape) (fx+ depth 1) (fx> i 0) out)))
-              (if (fx= (strbuf-len o2) 1) o2 (write-vec-loop v nx n depth eshape o2))))
+              (if (fx= (strbuf-len o2) 1) o2 (write-vec-loop v (fx+ i 1) n depth eshape o2))))
            (t
             (let* (((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
                    ((o2 !strbuf) (write-val el depth eshape o1)))
-              (if (fx= (strbuf-len o2) 1) o2 (write-vec-loop v nx n depth eshape o2)))))))))
+              (if (fx= (strbuf-len o2) 1) o2 (write-vec-loop v (fx+ i 1) n depth eshape o2)))))))))
 
   ;; Classifies map keys for one pass: 0 when every key is a plain <=64 KiB string needing no escape (copied as is),
   ;; 1 when every key is valid UTF-8 text, 2 when a non-string or invalid UTF-8 key needs the coercing writer.
