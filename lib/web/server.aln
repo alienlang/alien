@@ -276,7 +276,9 @@
                 (let (((hdr !strbuf) (h1/append-response-head! bodyless prefix blen ka sb)))
                   (if (and (not omit) (fx>= blen 4096))
                     (and (send-body-h1 fd (strbuf-to-str hdr) bv tmo jmax) ka
-                         (conn-loop fd (if done "" raw) (if done 0 next) h1 wall-off-s opts handler (reset-http! hdr) rb hc1))
+                         (if done
+                           (enter-hm0-or-loop fd h1 wall-off-s opts handler (reset-http! hdr) rb hc1 mono-ms)
+                           (conn-loop fd raw next h1 wall-off-s opts handler (reset-http! hdr) rb hc1)))
                     (let (((out !strbuf) (if (or omit (fx= blen 0)) hdr (strbuf-push-str! hdr bv))))
                       (if (or (not ka) done (fx>= (strbuf-len out) 8192))
                         (and (flush-http fd (strbuf-to-str out) tmo) ka
@@ -326,8 +328,8 @@
   ;; Cold exit-only state for conn-loop-hm0 (never unpacked on the hot path; keeps conn-loop-hm0 compact and kh loop-invariant!).
   (struct Hm0Cold (wall-off-s i64) (opts WebServerOpts) (hc h1/HdrCache) (cprefix str))
 
-  ;; Enter the unpacked exact-URL (conn-loop-exact) or dynamic-GET (conn-loop-hm0) keep-alive loop when all
-  ;; safety invariants are already cached, falling back to conn-loop otherwise.
+  ;; Enter the unpacked exact-URL (conn-loop-exact), dynamic-GET bytes (conn-loop-hm0), or dynamic-GET HTML
+  ;; (conn-loop-hm0-html) keep-alive loop when all safety invariants are already cached, falling back to conn-loop otherwise.
   (def- (enter-hm0-or-loop !e) ((fd i64) (handled i64) (wall-off-s i64) (opts WebServerOpts)
                                 (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
                                 (sb !strbuf) (rb !strbuf) (hc h1/HdrCache) (mono-ms i64)) -> bool (!io !fs-ro !e)
@@ -337,14 +339,14 @@
          ((h1/HdrCache chs cst cprefix _ c-html c-ct cbodyless hm0 _ memo misses _ eh kh _ _ _)
           (let ((env0 (wt/make-reqenv (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0) mono-ms "" nil "" "")))
             (cond
-              ((not (and (fx< (fx+ handled 1) max-ka) (pairp chs) c-ct (not cbodyless)
+              ((not (and (fx< (fx+ handled 1) max-ka) (pairp chs) (not cbodyless)
                          (fx= (len eh) 0) (fx<= (len cprefix) 512)))
                (conn-loop fd "" 0 handled wall-off-s opts handler sb rb hc))
-              ((and (not (null memo)) (equal (wt/webreq-method (cdr memo)) "GET"))
+              ((and c-ct (not (null memo)) (equal (wt/webreq-method (cdr memo)) "GET"))
                (conn-loop-exact fd handled max-ka idle-tmo wr-tmo (make-hm0cold wall-off-s opts hc cprefix)
                  handler sb rb (car memo) (len (car memo)) (cdr memo) chs cst c-html
                  (if (null kh) (vec-make 128 nil) kh) (fx* mono-ms 1000000) mono-ms env0))
-              ((and (null memo) (fx>= misses 2) (not c-html) (not (null hm0))
+              ((and c-ct (null memo) (fx>= misses 2) (not c-html) (not (null hm0))
                     (fx= (h1/hdrblockmemo-cl hm0) 0) (h1/hdrblockmemo-ka hm0) (not (null kh)))
                (let* ((htail (h1/hdrblockmemo-tail hm0))
                       (base-req (wt/make-webreq (h1/hdrcache-proto-h1 hc) "GET" "" ""
@@ -354,6 +356,16 @@
                       (cold (make-hm0cold wall-off-s opts hc cprefix)))
                  (conn-loop-hm0 fd handled max-ka idle-tmo wr-tmo cold handler sb rb htail (len htail)
                    base-req chs cst kh (fx* mono-ms 1000000) mono-ms env0)))
+              ((and (null memo) (fx>= misses 2) c-html (not (null hm0))
+                    (fx= (h1/hdrblockmemo-cl hm0) 0) (h1/hdrblockmemo-ka hm0))
+               (let* ((htail (h1/hdrblockmemo-tail hm0))
+                      (base-req (wt/make-webreq (h1/hdrcache-proto-h1 hc) "GET" "" ""
+                                  (h1/hdrblockmemo-authority hm0) (h1/hdrblockmemo-hdrs hm0)
+                                  (h1/hdrcache-empty-params hc) (h1/hdrcache-req-empty hc)
+                                  (h1/hdrcache-peer-addr hc) "" 0 ""))
+                      (cold (make-hm0cold wall-off-s opts hc cprefix)))
+                 (conn-loop-hm0-html fd handled max-ka idle-tmo wr-tmo cold handler sb rb htail (len htail)
+                   base-req chs cst -1 "" (fx* mono-ms 1000000) mono-ms env0)))
               (t (conn-loop fd "" 0 handled wall-off-s opts handler sb rb hc)))))))))
   ;; Unpacked direct keep-alive loop for byte-identical repeated GET HTTP/1.1 requests (req-memo active).
   (def- (conn-loop-exact !e) ((fd i64) (handled i64) (max-ka i64) (idle-tmo i64) (wr-tmo i64) (cold Hm0Cold)
@@ -449,6 +461,49 @@
                            handler sb rb (h1/sync-hc-kh (hm0cold-hc cold) kh) mono-ms))))
                     (_ (route-resp fd "" 0 resp nil t t handled (hm0cold-wall-off-s cold) (hm0cold-opts cold)
                          handler sb rb (h1/sync-hc-kh (hm0cold-hc cold) kh) mono-ms)))))))))))
+  ;; Unpacked direct keep-alive loop for dynamic GET single-part RespHtml responses (W4): caches last Content-Length head
+  ;; and delegates framing to send-body-h1 (avoiding old-gen >join-max copies), falling back cleanly on any variant change.
+  (def- (conn-loop-hm0-html !e) ((fd i64) (handled i64) (max-ka i64) (idle-tmo i64) (wr-tmo i64) (cold Hm0Cold)
+                                 (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
+                                 (sb !strbuf) (rb !strbuf) (htail str) (htlen i64) (base-req wt/WebReq)
+                                 (chs (list (pair str str))) (cst i64) (last-blen i64) (last-head str)
+                                 (ms-floor-ns i64) (last-ms i64) (last-env wt/ReqEnv)) -> bool (!io !fs-ro !e)
+    (let ((chunk (__acr_rt_tcp_read fd 4096 idle-tmo)))
+      (if (not (stringp chunk)) nil
+        (let ((cn (len chunk)))
+          (if (fx= cn 0) nil
+            (let ((req (h1/try-fast-get-req-base chunk cn (wt/WEB-MAX-HEADER-BYTES) htail htlen base-req)))
+              (if (null req)
+                (conn-loop fd chunk 0 handled (hm0cold-wall-off-s cold) (hm0cold-opts cold) handler sb rb (hm0cold-hc cold))
+                (let* ((now-ns (__acr_rt_monotonic_ns 0))
+                       (same-ms (and (fx>= now-ns ms-floor-ns) (fx< (fx- now-ns ms-floor-ns) 1000000)))
+                       (mono-ms (if same-ms last-ms (fx/ now-ns 1000000)))
+                       (next-fl (if same-ms ms-floor-ns (fx* mono-ms 1000000)))
+                       (env (if same-ms last-env
+                              (let ((ws (hm0cold-wall-off-s cold)))
+                                (wt/make-reqenv (if (fx> ws 0) (fx+ ws (fx/ mono-ms 1000)) 0) mono-ms "" nil "" ""))))
+                       (resp (funcall handler req env)))
+                  (match resp
+                    ((wt/WebResp st hs _ (wt/RespHtml doc) _)
+                     (if (and (eq hs chs) (fx= st cst) (fx= (html/safehtml-part-count doc) 1))
+                       (let* ((bv (html/safehtml-bytes doc)) (blen (len bv)))
+                         (if (fx> blen 0)
+                           (let* ((h (if (fx= blen last-blen) last-head
+                                       (cat (hm0cold-cprefix cold) (str blen) "\r\nconnection: keep-alive\r\n\r\n")))
+                                  (ok (send-body-h1 fd h bv wr-tmo (h1/hdrcache-join-max (hm0cold-hc cold))))
+                                  (h1 (fx+ handled 1)))
+                             (if ok
+                               (if (fx< (fx+ h1 1) max-ka)
+                                 (conn-loop-hm0-html fd h1 max-ka idle-tmo wr-tmo cold handler sb rb htail htlen
+                                   base-req chs cst blen h next-fl mono-ms env)
+                                 (conn-loop fd "" 0 h1 (hm0cold-wall-off-s cold) (hm0cold-opts cold) handler sb rb (hm0cold-hc cold)))
+                               nil))
+                           (emit-http fd "" 0 resp nil t t handled (hm0cold-wall-off-s cold) (hm0cold-opts cold)
+                             handler sb rb (hm0cold-hc cold) mono-ms)))
+                       (emit-http fd "" 0 resp nil t t handled (hm0cold-wall-off-s cold) (hm0cold-opts cold)
+                         handler sb rb (hm0cold-hc cold) mono-ms)))
+                    (_ (route-resp fd "" 0 resp nil t t handled (hm0cold-wall-off-s cold) (hm0cold-opts cold)
+                         handler sb rb (hm0cold-hc cold) mono-ms)))))))))))
   ;; Dispatch an already-delimited head via exact req-memo, hm0 fast GET, or full RFC 9112 parser.
   (def- (handle-http-head !e) ((fd i64) (raw str) (off i64) (hend i64) (handled i64) (wall-off-s i64)
                                (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)
