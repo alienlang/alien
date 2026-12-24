@@ -101,6 +101,7 @@
       ((and (pairp b) (pairp a) (null (cdr a)) (fx= (car a) (_cu/last-i64 b)) (shf/fast-shape-valid-p b)) b)
       (t (unwrap-shape fn-name (shf/fast-shape-broadcast a b)))))
   ;; Builds a zero stride for each target axis of a rank-zero view.
+  ;; @opt-hot
   (def- zero-strides ((shape (list i64)) (out (list i64))) -> (list i64)
     (if (null shape) out (zero-strides (cdr shape) (cons 0 out))))
   ;; Non-acyclic expander so make-binary and t-where never inline repeated expand fast paths.
@@ -391,6 +392,7 @@
         out)))
   ;; Reductions
   ;; Makes a singleton dimension for each axis retained by a full reduction.
+  ;; @opt-hot
   (def- singleton-shape ((shape (list i64)) (acc (list i64))) -> (list i64)
     (if (null shape) acc (singleton-shape (cdr shape) (cons 1 acc))))
   ;; Builds a reduction from validated single-axis shape information.
@@ -496,32 +498,29 @@
          (let* ((cols (sh/shape-numel (_cu/drop-n src-sh idx-rank))))
            (ten/make-op-tensor 'scatter-add (ten/tensor-dtype src) (list rows cols)
                                (list idx src) (list rows)))))))
-  ;; Checks that two shapes match on every dimension except norm-axis.
-  (def- concat-shapes-compatible-p ((s0 (list i64)) (s1 (list i64)) (dim i64) (norm-axis i64)) -> bool
+  ;; Checks shape compatibility except along norm-axis and returns s1[norm-axis] in one pass, or -1 on mismatch.
+  ;; @opt-hot
+  (def- concat-axis-dim ((s0 (list i64)) (s1 (list i64)) (dim i64) (norm-axis i64) (ax-dim i64)) -> i64
     (cond
-      ((and (null s0) (null s1)) t)
-      ((or (null s0) (null s1)) nil)
-      ((fx= dim norm-axis)
-       (concat-shapes-compatible-p (cdr s0) (cdr s1) (fx+ dim 1) norm-axis))
-      ((fx= (car s0) (car s1))
-       (concat-shapes-compatible-p (cdr s0) (cdr s1) (fx+ dim 1) norm-axis))
-      (t nil)))
-  ;; Validates all concat inputs and sums their sizes along norm-axis.
+      ((and (null s0) (null s1)) ax-dim)
+      ((or (null s0) (null s1)) -1)
+      ((fx= dim norm-axis) (concat-axis-dim (cdr s0) (cdr s1) (fx+ dim 1) norm-axis (car s1)))
+      ((fx= (car s0) (car s1)) (concat-axis-dim (cdr s0) (cdr s1) (fx+ dim 1) norm-axis ax-dim))
+      (t -1)))
+  ;; Validates all concat inputs and sums their sizes along norm-axis in one fixnum-safe pass.
+  ;; @opt-hot
   (def- concat-validate-loop ((ts (list ten/Tensor)) (dt sym) (ref-sh (list i64)) (norm-axis i64) (acc i64)) -> i64
     (if (null ts)
       acc
       (let* ((cur (car ts))
              (cur-sh (ten/tensor-shape cur)))
-        (cond
-          ((not (eq (ten/tensor-dtype cur) dt))
-           (error "t-concat: dtype mismatch across inputs"))
-          ((not (concat-shapes-compatible-p ref-sh cur-sh 0 norm-axis))
-           (error "t-concat: incompatible input shapes"))
-          (t
-           (let ((next (+ acc (_cu/nth-i64 cur-sh norm-axis))))
-             (if (> next 1125899906842623)
-               (error "t-concat: output shape overflow")
-               (concat-validate-loop (cdr ts) dt ref-sh norm-axis next))))))))
+        (if (not (eq (ten/tensor-dtype cur) dt))
+          (error "t-concat: dtype mismatch across inputs")
+          (let ((ad (concat-axis-dim ref-sh cur-sh 0 norm-axis -1)))
+            (cond
+              ((fx< ad 0) (error "t-concat: incompatible input shapes"))
+              ((fx> ad (fx- 1125899906842623 acc)) (error "t-concat: output shape overflow"))
+              (t (concat-validate-loop (cdr ts) dt ref-sh norm-axis (fx+ acc ad)))))))))
   ;; Concatenates a non-empty list of Tensors along axis (supports negative axis).
   (def t-concat ((inputs (list ten/Tensor)) (axis i64)) -> ten/Tensor
     (if (null inputs)
@@ -1443,15 +1442,18 @@
                     (out (ten/t-reshape paired sh)))
                (apply-cpu-fuse-spec out (ocf/rope-interleaved-fuse-spec x c s)))))))))
   ;; Returns true iff any dimension in sh is zero.
+  ;; @opt-hot
   (def- shape-has-zero-p ((sh (list i64))) -> bool
     (cond
       ((null sh) nil)
       ((fx= (car sh) 0) t)
       (t (shape-has-zero-p (cdr sh)))))
   ;; Drops the first n elements from a list of i64 dimensions.
+  ;; @opt-hot
   (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
     (if (or (fx<= n 0) (null xs)) xs (drop-i64 (cdr xs) (fx- n 1))))
   ;; Returns true iff equal-length src broadcasts unidirectionally into dst (each sd is 1 or equals dd).
+  ;; @opt-hot
   (def- shape-broadcasts-into-eq ((src (list i64)) (dst (list i64))) -> bool
     (cond
       ((null src) t)
