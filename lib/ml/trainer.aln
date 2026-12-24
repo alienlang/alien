@@ -107,6 +107,7 @@
     (epoch i64)
     (row i64))
 
+  ;; Union type covering both ALNDATA1 and columnar dataset loaders.
   (type DatasetLoader (or AlnDataLoader ColumnarDataLoader))
 
   ;; Hyperparameters for the AdamW / mixed-precision master-weight optimizer.
@@ -182,6 +183,7 @@
       (t (error (cat "trainer: unsupported precision: " (str prec))))))
 
   ;; Builds an identity i64-vec [0, 1, ..., n-1] for unshuffled traversal.
+  ;; @opt-hot
   (def- iota-i64-vec-loop ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n)
       v
@@ -269,6 +271,7 @@
           (open-shards-loop (cdr paths) (cons (cdr r) acc))))))
 
   ;; Counts total valid batches across all shards to ensure the dataset is non-empty.
+  ;; @opt-hot
   (def- total-batches-loop ((shards (vec mdata/AlnDataShard)) (i i64) (n i64)
                             (bs i64) (drop-last-p bool) (acc i64)) -> i64
     (if (fx>= i n)
@@ -310,6 +313,28 @@
                             bperm
                             (make-batch-perm seed ep phys nb shuffle-p))))
                (list ep sidx (fx* bpos bs) sperm bp-ok))))))))
+
+  ;; Pushes entry onto prefetch queue q (plain (list any) for len<=2, or ('q2 front . back) for O(1) push).
+  (def- q-push ((q (list any)) (entry any)) -> (list any)
+    (cond
+      ((null q) (list entry))
+      ((eq (car q) 'q2) (let ((p (cdr q))) (cons 'q2 (cons (car p) (cons entry (cdr p))))))
+      ((null (cdr q)) (cons (car q) (list entry)))
+      (t (cons 'q2 (cons q (list entry))))))
+
+  ;; Returns the front entry of non-empty prefetch queue q (plain list or ('q2 front . back)).
+  (def- q-head ((q (list any))) -> any
+    (if (eq (car q) 'q2) (car (car (cdr q))) (car q)))
+
+  ;; Drops the front entry of non-empty prefetch queue q in O(1) amortized time, preserving plain lists.
+  (def- q-pop-rest ((q (list any))) -> (list any)
+    (if (not (eq (car q) 'q2))
+      (cdr q)
+      (let* ((p (cdr q)) (f1 (cdr (car p))) (b (cdr p)))
+        (cond
+          ((pairp f1) (cons 'q2 (cons f1 b)))
+          ((null b) nil)
+          (t (reverse b))))))
 
   ;; Schedules one next batch from producer cursor, returning (cons queue-entry updated-loader).
   (def- enqueue-one-batch ((loader AlnDataLoader)) -> AlnDataLoader
@@ -356,7 +381,7 @@
                                                 ep sidx rc nep nsidx nrc)))))
       (make-alndataloader shards dcols jcols bs seed shuf dl pdepth
                           nep nsidx nrc nsperm nbperm
-                          (append (alndataloader-queue loader) (list entry))
+                          (q-push (alndataloader-queue loader) entry)
                           (alndataloader-epoch loader)
                           (alndataloader-shard-idx loader)
                           (alndataloader-row-cursor loader))))
@@ -441,28 +466,20 @@
                 (lambda () -> (pair sym any)
                   (let* ((l0 (if (null (alndataloader-queue loader)) (enqueue-one-batch loader) loader))
                          (q (alndataloader-queue l0))
-                         (head (car q))
-                         (rest (cdr q))
+                         (head (q-head q))
+                         (rest (q-pop-rest q))
                          (bres (if (eq (car head) 'fut) (force (cdr head)) (cdr head))))
                     (if (eq (car bres) 'err)
                       bres
                       (let* ((batch (cdr bres))
-                             (l1 (make-alndataloader (alndataloader-shards l0)
-                                                     (alndataloader-dense-cols l0)
-                                                     (alndataloader-jagged-cols l0)
-                                                     (alndataloader-batch-size l0)
-                                                     (alndataloader-seed l0)
-                                                     (alndataloader-shuffle-p l0)
-                                                     (alndataloader-drop-last-p l0)
-                                                     (alndataloader-prefetch-depth l0)
-                                                     (alndataloader-prod-epoch l0)
-                                                     (alndataloader-prod-shard-idx l0)
-                                                     (alndataloader-prod-row-cursor l0)
-                                                     (alndataloader-prod-shard-perm l0)
-                                                     (alndataloader-prod-batch-perm l0)
-                                                     rest
-                                                     (databatch-next-epoch batch)
-                                                     (databatch-next-shard-idx batch)
+                             (l1 (make-alndataloader (alndataloader-shards l0) (alndataloader-dense-cols l0)
+                                                     (alndataloader-jagged-cols l0) (alndataloader-batch-size l0)
+                                                     (alndataloader-seed l0) (alndataloader-shuffle-p l0)
+                                                     (alndataloader-drop-last-p l0) (alndataloader-prefetch-depth l0)
+                                                     (alndataloader-prod-epoch l0) (alndataloader-prod-shard-idx l0)
+                                                     (alndataloader-prod-row-cursor l0) (alndataloader-prod-shard-perm l0)
+                                                     (alndataloader-prod-batch-perm l0) rest
+                                                     (databatch-next-epoch batch) (databatch-next-shard-idx batch)
                                                      (databatch-next-row-cursor batch)))
                              (l2 (if (fx> (alndataloader-prefetch-depth l1) 0)
                                    (enqueue-one-batch l1)
@@ -540,11 +557,13 @@
   ;; 2. Tensor Map / Daemon Handle Lifecycle Helpers
   ;; ---------------------------------------------------------------------------
 
+  ;; Tail-recursive accumulator helper for map-vals-ordered (O(1) stack).
+  (def- map-vals-ordered-loop ((m (map str ten/Tensor)) (ks (list str)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ks) (reverse acc) (map-vals-ordered-loop m (cdr ks) (cons (get m (car ks)) acc))))
+
   ;; Extracts tensor values from map m in the given sorted key order.
   (def- map-vals-ordered ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
-    (if (null ks)
-      nil
-      (cons (get m (car ks)) (map-vals-ordered m (cdr ks)))))
+    (map-vals-ordered-loop m ks nil))
 
   ;; Builds a map from parallel key and tensor lists.
   (def- map-from-keys-vals ((ks (list str)) (vs (list ten/Tensor))
@@ -1510,19 +1529,7 @@
         (let ((wr (trainer-wait-checkpoint! pend)))
           (if (eq (car wr) 'err)
             wr
-            (let ((st1 (make-trainerstate (trainerstate-step state)
-                                          (trainerstate-params state)
-                                          (trainerstate-opt-state state)
-                                          (trainerstate-scaler state)
-                                          (trainerstate-accum state)
-                                          (trainerstate-early-stop state)
-                                          nil
-                                          (trainerstate-compiled-plans state)
-                                          (trainerstate-epoch state)
-                                          (trainerstate-shard-idx state)
-                                          (trainerstate-row-cursor state)
-                                          (trainerstate-best-eval-loss state))))
-              (cons 'ok (cons (cdr wr) st1))))))))
+            (cons 'ok (cons (cdr wr) (trainerstate-with-pending-ckpt state nil))))))))
 
   ;; Error exit for trainer-loop!: frees state best-effort, then publishes the in-flight async checkpoint (a host
   ;; snapshot of an earlier, successful step) so a later failure never discards it; returns err-res, noting any publish failure.
