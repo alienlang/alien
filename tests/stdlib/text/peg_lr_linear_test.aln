@@ -1,0 +1,2300 @@
+;;; tests/stdlib/text/peg_lr_linear_test.aln -- Regression suite proving O(N) linear scaling,
+;;; mcap isolation, negative-lookahead diagnostic parity, and exact Warth/Medeiros LR
+;;; semantics in lib/text/peg_vm.aln and lib/text/peg_lrc.aln.
+;;;
+;;; Usage:
+;;;   build/alien -O2 --strict-types --caps none --lib-dir lib \
+;;;     --file tests/stdlib/text/peg_lr_linear_test.aln --run main
+
+(import result :as r)
+(import text.peg :as peg)
+(import text.peg_lrc :as lrc)
+(import text.peg_vm :as vm)
+
+(def- fail! ((msg str)) -> i64
+  (error (cat "peg_lr_linear_test FAIL: " msg)))
+
+(def- assert! ((cond bool) (msg str)) -> i64
+  (if cond 0 (fail! msg)))
+
+(def- rep ((s str) (k i64)) -> str
+  (cond ((fx<= k 0) "")
+        ((fx= k 1) s)
+        (t (let ((h (rep s (fxshr k 1))))
+             (if (fx= (fxand k 1) 0) (cat h h) (cat h h s))))))
+
+(def- nest-parens ((d i64)) -> str
+  (cat (rep "(" d) "1" (rep ")" d)))
+
+(def- nest-evict ((d i64) (m i64)) -> str
+  (cat (rep "(" d) "1" (rep (cat (rep "+1" m) ")") d)))
+
+(def- nest-plus ((d i64)) -> str
+  (if (fx<= d 0) "1" (cat "(1+" (nest-plus (fx- d 1)) ")")))
+
+(def- nest-double-plus ((d i64)) -> str
+  (if (fx<= d 0) "1" (cat "(1+1+" (nest-double-plus (fx- d 1)) ")")))
+
+(def- code-has-op? ((code i32-vec) (i i64) (n i64) (want i64)) -> bool
+  (cond ((fx>= i n) nil)
+        ((fx= (i32-vec-ref code i) want) t)
+        (t (code-has-op? code (fx+ i 3) n want))))
+
+(def- build-pigeon-arms ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (build-pigeon-arms (fx+ i 1) n
+      (strbuf-push-str! sb (cat " / R" (str i) " 'z'")))))
+
+(def- build-pigeon-rules ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (build-pigeon-rules (fx+ i 1) n
+      (strbuf-push-str! sb (cat "R" (str i) " <- 'aa'\n")))))
+
+;; Exact signature preserving OK AST, exact ERR offset/line/col/expected, or exact LIM msg.
+(def- res-sig ((res (r/Result peg/PegNode peg/PegError))) -> str
+  (match res
+    ((r/Ok nd) (cat "OK:" (peg/peg-format-ast nd)))
+    ((r/Err e)
+     (let ((ex (peg/pegerror-expected e)))
+       (if (and (pairp ex) (fx>= (string-find (car ex) "limit:" 0) 0))
+         (cat "LIM:" (car ex))
+         (cat "ERR:" (str (peg/pegerror-offset e)) ":"
+              (str (peg/pegerror-line e)) ":" (str (peg/pegerror-col e)) ":"
+              (peg/peg-format-error e)))))))
+
+(def- compile-ok ((src str) (co peg/PegCompileOpts) (tag str)) -> peg/PegGrammar
+  (match (peg/peg-compile-opts src co)
+    ((r/Ok g) g)
+    ((r/Err e) (error (cat "compile failed [" tag "]: " e)))))
+
+(def- parse-steps-ok ((g peg/PegGrammar) (inp str) (po peg/PegParseOpts)
+                      (want-end i64) (max-st i64) (tag str)) -> (pair str i64)
+  (let* ((st (vm/vm-parse-stepped g inp 0 po))
+         (res (car st))
+         (steps (cdr st)))
+    (match res
+      ((r/Err e) (error (cat tag " unexpected err: " (peg/peg-format-error e))))
+      ((r/Ok nd)
+       (let ((ep (peg/pegnode-end nd)))
+         (cond
+           ((not (fx= ep want-end))
+            (error (cat tag " end=" (str ep) " want=" (str want-end))))
+           ((fx> steps max-st)
+            (error (cat tag " steps=" (str steps) " exceeded cap " (str max-st))))
+           (t (cons (peg/peg-format-ast nd) steps))))))))
+
+(def- assert-err-exact! ((g peg/PegGrammar) (inp str) (po peg/PegParseOpts)
+                         (want-off i64) (want-exp str) (tag str)) -> i64
+  (match (peg/peg-parse-opts g inp po)
+    ((r/Ok _) (fail! (cat tag " expected error, got Ok")))
+    ((r/Err e)
+     (let ((fmt (peg/peg-format-error e)))
+       (progn
+         (assert! (fx= (peg/pegerror-offset e) want-off)
+           (cat tag " off=" (str (peg/pegerror-offset e)) " want=" (str want-off)))
+         (assert! (fx>= (string-find fmt want-exp 0) 0)
+           (cat tag " fmt=" fmt " missing " want-exp))
+         0)))))
+
+;; Canonical arithmetic grammar with memo=nil (exponential without active-LR cache).
+(def- test-arith-nomemo () -> i64
+  (let* ((lim (peg/peglimits-with-max-steps (peg/default-peg-limits) 1000000))
+         (co (peg/pegcompileopts-with-optimize
+               (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim) nil))
+         (po-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (po-off (peg/pegparseopts-with-memo po-on nil))
+         (g (compile-ok (peg/peg-arith-grammar-src) co "arith"))
+         (p8 (parse-steps-ok g (nest-parens 8) po-off 17 1500 "arith-d8"))
+         (p16 (parse-steps-ok g (nest-parens 16) po-off 33 2500 "arith-d16"))
+         (p32 (parse-steps-ok g (nest-parens 32) po-off 65 4000 "arith-d32"))
+         (p64 (parse-steps-ok g (nest-parens 64) po-off 129 6000 "arith-d64"))
+         (ref64 (parse-steps-ok g (nest-parens 64) po-on 129 6000 "arith-ref64"))
+         (d1 (fx- (cdr p32) (cdr p16)))
+         (d2 (fx- (cdr p64) (cdr p32))))
+    (progn
+      (assert! (equal (car p64) (car ref64)) "arith AST parity")
+      (assert! (fx= d2 (fx* d1 2)) "arith exact linear slope")
+      (assert! (fx< (cdr p8) 1000) "arith d8 sub-1k steps")
+      0)))
+
+;; 8-level precedence LR with memo=nil, max-memo=16, and invalid-input diagnostics.
+(def- test-8level-precedence () -> i64
+  (let* ((lim (peg/peglimits-with-max-steps (peg/default-peg-limits) 1000000))
+         (co (peg/pegcompileopts-with-optimize
+               (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim) nil))
+         (po-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (po-off (peg/pegparseopts-with-memo po-on nil))
+         (po-m16 (peg/pegparseopts-with-limits po-on
+                   (peg/peglimits-with-max-memo-entries lim 16)))
+         (src (cat "L0 <- L0 '|' L1 / L1\nL1 <- L1 '^' L2 / L2\n"
+                   "L2 <- L2 '&' L3 / L3\nL3 <- L3 '=' L4 / L4\n"
+                   "L4 <- L4 '<' L5 / L5\nL5 <- L5 '+' L6 / L6\n"
+                   "L6 <- L6 '*' L7 / L7\nL7 <- '(' L0 ')' / '1'\n"))
+         (g (compile-ok src co "prec8"))
+         (p16 (parse-steps-ok g (nest-parens 16) po-off 33 2500 "prec8-d16"))
+         (p32 (parse-steps-ok g (nest-parens 32) po-off 65 4500 "prec8-d32"))
+         (p64 (parse-steps-ok g (nest-parens 64) po-off 129 8000 "prec8-d64"))
+         (pm32 (parse-steps-ok g (nest-parens 32) po-m16 65 4500 "prec8-m16"))
+         (inv (vm/vm-parse-stepped g (cat (rep "(" 32) "1") 0 po-off)))
+    (progn
+      (assert! (equal (car p32) (car pm32)) "prec8 m16 parity")
+      (assert! (fx= (fx- (cdr p64) (cdr p32)) (fx* (fx- (cdr p32) (cdr p16)) 2))
+        "prec8 exact linear slope")
+      (assert! (fx< (cdr inv) 3000) "prec8 invalid linear steps")
+      (match (car inv)
+        ((r/Ok _) (fail! "prec8 invalid must fail"))
+        ((r/Err e) (assert! (fx= (peg/pegerror-offset e) 33) "prec8 invalid offset")))
+      0)))
+
+;; Bounded 2-way memo eviction cascade with memo=t (max-memo=16 and 64).
+(def- test-eviction-cascade () -> i64
+  (let* ((lim (peg/peglimits-with-max-steps (peg/default-peg-limits) 1000000))
+         (co (peg/pegcompileopts-with-optimize
+               (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim) nil))
+         (po-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (po-m16 (peg/pegparseopts-with-limits po-on
+                   (peg/peglimits-with-max-memo-entries lim 16)))
+         (po-m64 (peg/pegparseopts-with-limits po-on
+                   (peg/peglimits-with-max-memo-entries lim 64)))
+         (g (compile-ok (peg/peg-arith-grammar-src) co "evict"))
+         (i4 (nest-evict 4 8))
+         (i8 (nest-evict 8 8))
+         (i12 (nest-evict 12 8))
+         (i18 (nest-evict 18 16))
+         (a4 (parse-steps-ok g i4 po-m16 (len i4) 3000 "evict-m16-4"))
+         (a8 (parse-steps-ok g i8 po-m16 (len i8) 5000 "evict-m16-8"))
+         (a12 (parse-steps-ok g i12 po-m16 (len i12) 7000 "evict-m16-12"))
+         (ref12 (parse-steps-ok g i12 po-on (len i12) 7000 "evict-ref-12"))
+         (b18 (parse-steps-ok g i18 po-m64 (len i18) 20000 "evict-m64-18"))
+         (ref18 (parse-steps-ok g i18 po-on (len i18) 20000 "evict-ref-18")))
+    (progn
+      (assert! (equal (car a12) (car ref12)) "evict m16 AST parity")
+      (assert! (equal (car b18) (car ref18)) "evict m64 AST parity")
+      (assert! (fx= (fx- (cdr a12) (cdr a8)) (fx- (cdr a8) (cdr a4)))
+        "evict exact linear slope")
+      0)))
+
+;; Single-use wrappers emit OP_LR_CALL (24) in LR bodies; trivial single-byte leaves do not.
+(def- test-single-use-wrappers () -> i64
+  (let* ((lim (peg/peglimits-with-max-steps (peg/default-peg-limits) 1000000))
+         (co (peg/pegcompileopts-with-optimize
+               (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim) nil))
+         (po-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (po-off (peg/pegparseopts-with-memo po-on nil))
+         (src (cat "E <- E '+' '1' / W1\n"
+                   "W1 <- W2\nW2 <- W3\n"
+                   "W3 <- '(' E ')' / '1'\n"))
+         (g (compile-ok src co "wrap"))
+         (g-span (compile-ok "E <- E '+' '1' / W\nW <- [a-z]+\n" co "wrap-span"))
+         (g-non (compile-ok "S <- A\nA <- 'x'\n" co "wrap-non"))
+         (g-out (compile-ok "S <- W1\nW1 <- E\nE <- E '+' '1' / '1'\n" co "wrap-out"))
+         (g-leaf (compile-ok
+                   "E <- E 'z' / W+ C A Emp\nW <- 'a'\nC <- [a-z]\nA <- .\nEmp <- ''\n"
+                   co "wrap-leaf"))
+         (g-lit2 (compile-ok "E <- E 'z' / Lit2\nLit2 <- 'aa'\n" co "wrap-lit2"))
+         (p20 (parse-steps-ok g (nest-parens 20) po-off 41 1200 "wrap-d20"))
+         (p40 (parse-steps-ok g (nest-parens 40) po-off 81 2400 "wrap-d40"))
+         (p60 (parse-steps-ok g (nest-parens 60) po-off 121 3600 "wrap-d60"))
+         (ps (parse-steps-ok g-span (rep "a" 200) po-off 200 480 "wrap-span-200"))
+         (_pl (parse-steps-ok g-leaf "aaabx" po-off 5 200 "wrap-leaf-run"))
+         (_pl2 (parse-steps-ok g-lit2 "aaz" po-off 3 200 "wrap-lit2-run"))
+         (code-lr (vm/peggrammar-code g))
+         (code-non (vm/peggrammar-code g-non))
+         (code-out (vm/peggrammar-code g-out))
+         (code-leaf (vm/peggrammar-code g-leaf))
+         (code-lit2 (vm/peggrammar-code g-lit2)))
+    (progn
+      (assert! (fx= (fx- (cdr p60) (cdr p40)) (fx- (cdr p40) (cdr p20)))
+        "wrap exact linear slope")
+      (assert! (fx< (cdr ps) 480) "wrap indeg=1 rule cached across LR growth")
+      (assert! (code-has-op? code-lr 0 (i32-vec-len code-lr) 24)
+        "wrap LR body emits OP_LR_CALL for single-use W1")
+      (assert! (not (code-has-op? code-non 0 (i32-vec-len code-non) 20))
+        "wrap non-LR single-use emits zero OP_MEMO_CALL")
+      (assert! (not (code-has-op? code-non 0 (i32-vec-len code-non) 24))
+        "wrap non-LR single-use emits zero OP_LR_CALL")
+      (assert! (not (code-has-op? code-out 0 (i32-vec-len code-out) 24))
+        "wrap non-LR wrapper outside LR emits zero OP_LR_CALL")
+      (assert! (not (code-has-op? code-leaf 0 (i32-vec-len code-leaf) 24))
+        "wrap trivial 1-byte lit/class/any/empty leaves exclude OP_LR_CALL")
+      (assert! (code-has-op? code-lit2 0 (i32-vec-len code-lit2) 24)
+        "wrap 2-byte literal leaf emits OP_LR_CALL")
+      0)))
+
+;; Mutual/indirect 2-way & 3-way LR, same-SCC pep isolation, and rid bucket collisions.
+(def- test-mutual-lr () -> i64
+  (let* ((lim (peg/peglimits-with-max-steps (peg/default-peg-limits) 1000000))
+         (co (peg/pegcompileopts-with-optimize
+               (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim) nil))
+         (po-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (po-off (peg/pegparseopts-with-memo po-on nil))
+         (g3 (compile-ok (cat "A <- B '+' '1' / C\n"
+                              "B <- C '*' '1' / A\n"
+                              "C <- A '-' '1' / '(' A ')' / '1'\n") co "mut-3"))
+         (g2 (compile-ok "A <- B 'a' / 'b'\nB <- A 'c' / A\n" co "mut-2"))
+         (g-ep (compile-ok "A <- B '+' '1' / '1'\nB <- B '*' '1' / A / '1'\n" co "mut-ep"))
+         (g-nh (compile-ok "A <- B 'a' / '1'\nB <- A 'b' / '2'\n" co "mut-nh"))
+         (pig-src (cat "E <- E '+' '1'" (build-pigeon-arms 0 70 (strbuf-new 512))
+                       " / R70\n" (build-pigeon-rules 0 70 (strbuf-new 512))
+                       "R70 <- 'aab'\n"))
+         (g-pig (compile-ok pig-src co "mut-pig"))
+         (p8 (parse-steps-ok g3 (nest-parens 8) po-off 17 1000 "mut-d8"))
+         (p16 (parse-steps-ok g3 (nest-parens 16) po-off 33 1800 "mut-d16"))
+         (p32 (parse-steps-ok g3 (nest-parens 32) po-off 65 3400 "mut-d32"))
+         (ref32 (parse-steps-ok g3 (nest-parens 32) po-on 65 3400 "mut-ref32")))
+    (progn
+      (assert! (equal (car p32) (car ref32)) "mut 3-way AST parity")
+      (assert! (fx= (fx- (cdr p32) (cdr p16)) (fx* (fx- (cdr p16) (cdr p8)) 2))
+        "mut exact linear slope")
+      (assert! (equal (res-sig (peg/peg-parse-opts g2 "bcaca" po-off))
+                      (res-sig (peg/peg-parse-opts g2 "bcaca" po-on))) "mut g2 bcaca")
+      (assert! (equal (res-sig (peg/peg-parse-opts g2 "bcaa" po-off))
+                      (res-sig (peg/peg-parse-opts g2 "bcaa" po-on))) "mut g2 bcaa")
+      (assert! (equal (res-sig (peg/peg-parse-opts g-nh "2aba" po-off))
+                      (res-sig (peg/peg-parse-opts g-nh "2aba" po-on))) "mut nh 2aba")
+      (assert! (equal (res-sig (peg/peg-parse-opts g-nh "1ba" po-off))
+                      (res-sig (peg/peg-parse-opts g-nh "1ba" po-on))) "mut nh 1ba")
+      (let ((e1 (parse-steps-ok g-ep "1*1+1*1+1" po-off 9 500 "mut-ep-off"))
+            (e2 (parse-steps-ok g-ep "1*1+1*1+1" po-on 9 500 "mut-ep-on")))
+        (assert! (equal (car e1) (car e2)) "mut ep parity"))
+      ;; Pigeonhole >64 non-trivial rules at (pos=0, pep=0) forces rid collision in LRC.
+      (parse-steps-ok g-pig "aab" po-off 3 5000 "mut-pigeon-rid")
+      0)))
+
+;; Backtracking during seed growth + cached failures (-1) in LRC for non-LR and LR rules.
+(def- test-backtrack-and-fail-cache () -> i64
+  (let* ((lim (peg/peglimits-with-max-steps (peg/default-peg-limits) 500000))
+         (co (peg/pegcompileopts-with-optimize
+               (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim) nil))
+         (po-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (po-off (peg/pegparseopts-with-memo po-on nil))
+         (g-bt (compile-ok "E <- E '+' E '*' 'x' / E '+' E / '(' E ')' / '1'\n" co "bt"))
+         (g-ig (compile-ok (cat "E <- E '+' B 'z' / E '+' E / '(' E ')' / '1'\n"
+                                "B <- B '+' E / '1'\n") co "bt-ig"))
+         (g-fn (compile-ok (cat "E <- E '+' '1' / Bad 'a' / Bad 'b' / '(' E ')' / '1'\n"
+                                "Bad <- '(' Bad ')' 'x' / '(' Bad ')' 'y' / 'q'\n")
+                           co "bt-fn"))
+         (g-fl (compile-ok
+                 (cat "E <- E '+' '1' / BadL 'a' / BadL 'b' / '(' E ')' / '1'\n"
+                      "BadL <- BadL 'q' / '(' BadL ')' 'x' / '(' BadL ')' 'y' / 'q'\n")
+                 co "bt-fl"))
+         (g-lrf (compile-ok (cat "E <- E '+' BadL / E '+' E / '(' E ')' / '1'\n"
+                                 "BadL <- BadL 'q' / '(' E ')' 'z'\n") co "bt-lrf"))
+         (a10 (parse-steps-ok g-bt (nest-plus 10) po-off 41 1000 "bt-10"))
+         (a20 (parse-steps-ok g-bt (nest-plus 20) po-off 81 2000 "bt-20"))
+         (a40 (parse-steps-ok g-bt (nest-plus 40) po-off 161 4000 "bt-40"))
+         (ig16 (parse-steps-ok g-ig (nest-double-plus 16) po-off 97 8000 "bt-ig16"))
+         (fn18 (parse-steps-ok g-fn (nest-parens 18) po-off 37 2500 "bt-fn18"))
+         (fl18 (parse-steps-ok g-fl (nest-parens 18) po-off 37 3000 "bt-fl18"))
+         (l16 (parse-steps-ok g-lrf (nest-plus 16) po-off 65 4000 "bt-lrf16"))
+         (l32 (parse-steps-ok g-lrf (nest-plus 32) po-off 129 8000 "bt-lrf32")))
+    (progn
+      (assert! (fx= (fx- (cdr a40) (cdr a20)) (fx* (fx- (cdr a20) (cdr a10)) 2))
+        "bt exact linear")
+      (assert! (fx< (cdr ig16) 8000) "bt inner LR grow preserves outer LRC")
+      (assert! (fx< (cdr fn18) 2500) "bt non-LR failure cached in LRC")
+      (assert! (fx< (cdr fl18) 3000) "bt LR failure cached in LRC")
+      (assert! (fx< (cdr l32) (fx* (cdr l16) 3)) "bt inner LR fail preserves outer LRC")
+      0)))
+
+;; LRC rehash (verifying cs/cc lane copy), memo->LRC spill, gb checkpoint, and pop0.
+(def- test-rehash-caps-and-gb () -> i64
+  (let* ((lim (peg/peglimits-with-max-steps (peg/default-peg-limits) 500000))
+         (lim16 (peg/peglimits-with-max-memo-entries lim 16))
+         (co (peg/pegcompileopts-with-optimize
+               (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim) nil))
+         (co-n (peg/pegcompileopts-with-capture-mode co 'none))
+         (po-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (po-off (peg/pegparseopts-with-memo po-on nil))
+         (po-m16 (peg/pegparseopts-with-limits po-on lim16))
+         (po-off16 (peg/pegparseopts-with-memo po-m16 nil))
+         ;; Multi-cap rule hit AFTER >64 LRC entries force 2x rehash.
+         (g-mc (compile-ok (cat "E <- E '+' M 'z' / E '+' M / '(' E ')' / '1'\n"
+                                "M <- <a: '('> <b: E> <c: ')'> / <n: '1'>\n") co "rh-mc"))
+         (mc-inp (nest-plus 24))
+         (mc1 (parse-steps-ok g-mc mc-inp po-off (len mc-inp) 12000 "rh-mc-off"))
+         (mc2 (parse-steps-ok g-mc mc-inp po-on (len mc-inp) 12000 "rh-mc-on"))
+         ;; Multi-cap rule rehashed AND compacted (>2048 entries) then hit on winning arm.
+         (g-cr (compile-ok (cat "E <- E '+' M 'z' / E '+' M / M\n"
+                                "M <- <a: '('> <b: E> <c: ')'> / <n: '1'>\n") co "rh-cr"))
+         (cr-inp (cat (nest-parens 12) (rep "+1" 2200) "+" (nest-parens 8)))
+         (cr1 (parse-steps-ok g-cr cr-inp po-off16 (len cr-inp) 300000 "rh-cr-off16"))
+         (cr2 (parse-steps-ok g-cr cr-inp po-on (len cr-inp) 300000 "rh-cr-on"))
+         ;; 0-capture non-LR rule inside LR (tag-7 + 0-cap LRC).
+         (g-0c (compile-ok (cat "E <- E '+' P / P\n"
+                                "P <- '(' P ')' 'x' / '(' P ')' / '1'\n") co-n "rh-0c"))
+         (p0c (parse-steps-ok g-0c (nest-parens 20) po-off 41 1500 "rh-0c"))
+         ;; Pre-warmed memo hit inside LR then evicted by multi-use One -> victim spill.
+         (g-pin (compile-ok (cat "S <- &P E\n"
+                                 "E <- E '+' One / P / One\n"
+                                 "One <- '1'\n"
+                                 "P <- [a-z]+\n") co-n "rh-pin"))
+         (pin-inp (cat (rep "a" 1500) (rep "+1" 200)))
+         (ppin (parse-steps-ok g-pin pin-inp po-m16 (len pin-inp) 8000 "rh-pin"))
+         ;; Rehash while gb is active + 1500 +1 terms + trailing nest(12) under off16 & m16.
+         (g-ar (compile-ok (peg/peg-arith-grammar-src) co "rh-ar"))
+         (gb-inp (cat (nest-parens 10) "+" (nest-parens 40)
+                      (rep "+1" 1500) "+" (nest-parens 12)))
+         (pgb (parse-steps-ok g-ar gb-inp po-off16 (len gb-inp) 200000 "rh-gb-off16"))
+         (pgbm (parse-steps-ok g-ar gb-inp po-m16 (len gb-inp) 200000 "rh-gb-m16")))
+    (progn
+      (assert! (equal (car mc1) (car mc2)) "rh rehashed multi-cap AST parity")
+      (assert! (equal (car cr1) (car cr2)) "rh compacted multi-cap AST parity")
+      (assert! (equal (car pgb) (car pgbm)) "rh gb off16 vs m16 AST parity")
+      (assert! (fx>= (string-find (car mc1) "(a " 0) 0) "rh preserves cap a")
+      (assert! (fx>= (string-find (car mc1) "(c " 0) 0) "rh preserves cap c")
+      (assert! (fx< (cdr p0c) 1500) "rh 0-cap non-LR cached in LRC")
+      (assert! (fx< (cdr ppin) 8000) "rh evicted memo victim spilled to LRC")
+      0)))
+
+;; find-all, empty-seed LR, self-negated LR, cuts, and non-LR memo-off baseline.
+(def- test-findall-cuts-nullable () -> i64
+  (let* ((lim (peg/peglimits-with-max-steps (peg/default-peg-limits) 500000))
+         (co (peg/pegcompileopts-with-optimize
+               (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim) nil))
+         (po-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (po-off (peg/pegparseopts-with-memo po-on nil))
+         (g-ar (compile-ok (peg/peg-arith-grammar-src) co "fc-ar"))
+         (g-emp (compile-ok "E <- E 'a' / ''\n" co "fc-emp"))
+         (g-neg (compile-ok "E <- !E '(' E ')' / E '+' '1' / '1'\n" co "fc-neg"))
+         (g-cut (compile-ok "E <- E '+' ^ T / T\nT <- '(' E ')' / '1'\n" co "fc-cut"))
+         (g-non (compile-ok "S <- '(' S ')' / '1'\n" co "fc-non")))
+    (progn
+      (match (peg/peg-find-all-opts g-ar "x (((1+2)*3)) y ((4+5)) z" po-off)
+        ((r/Err e) (fail! (cat "fc fa err: " (peg/peg-format-error e))))
+        ((r/Ok xs) (assert! (fx= (length xs) 2) "fc fa count=2")))
+      (match (peg/peg-find-all-opts g-non "x ((1)) y (1)" po-off)
+        ((r/Err e) (fail! (cat "fc fa non-lr err: " (peg/peg-format-error e))))
+        ((r/Ok xs) (assert! (fx= (length xs) 2) "fc fa non-lr count=2")))
+      (assert! (equal (res-sig (peg/peg-parse-opts g-emp "aaa" po-off))
+                      (res-sig (peg/peg-parse-opts g-emp "aaa" po-on))) "fc emp aaa")
+      (assert! (equal (res-sig (peg/peg-parse-opts g-emp "" po-off))
+                      (res-sig (peg/peg-parse-opts g-emp "" po-on))) "fc emp empty")
+      (assert! (equal (res-sig (peg/peg-parse-opts g-neg "((1))+1" po-off))
+                      (res-sig (peg/peg-parse-opts g-neg "((1))+1" po-on))) "fc neg")
+      (assert! (equal (res-sig (peg/peg-parse-opts g-cut "(1+1)+1" po-off))
+                      (res-sig (peg/peg-parse-opts g-cut "(1+1)+1" po-on))) "fc cut ok")
+      (assert! (equal (res-sig (peg/peg-parse-opts g-cut "1+" po-off))
+                      (res-sig (peg/peg-parse-opts g-cut "1+" po-on))) "fc cut err exact")
+      0)))
+
+;; Bounded-cache saturation & priority eviction across small max-memo and deep nesting.
+(def- test-saturation-and-isolation () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         ;; Pad*2048 + depth 18 with W*64, max-memo=16, must stay linear.
+         (src1 (cat "S <- S 'z' / Pad* E\nPad <- 'pp'\n"
+                    "E <- E 'q' / '(' E W* ')' / '1'\nW <- 'ww'\n"))
+         (lim1 (peg/peglimits-with-max-steps
+                 (peg/peglimits-with-max-memo-entries dlim 16) 500000))
+         (co1 (peg/pegcompileopts-with-capture-mode
+                (peg/pegcompileopts-with-optimize
+                  (peg/pegcompileopts-with-limits dco lim1) nil) 'none))
+         (po1 (peg/pegparseopts-with-full-match (peg/pegparseopts-with-limits dpo lim1) t))
+         (g1 (compile-ok src1 co1 "sat-1"))
+         (i18 (cat (rep "pp" 2048) (rep "(" 18) "1" (rep (cat (rep "ww" 64) ")") 18)))
+         (r18 (parse-steps-ok g1 i18 po1 (len i18) 32000 "sat-1-d18"))
+         ;; Priority crowding: 3000 non-LR W calls must not crowd out LR E.
+         (po1-nil (peg/pegparseopts-with-memo po1 nil))
+         (icr (cat (rep "pp" 2500) (rep "(" 14) "1" (rep (cat (rep "ww" 256) ")") 14)))
+         (_rcr (parse-steps-ok g1 icr po1-nil (len icr) 140000 "sat-1-crowd"))
+         ;; arith, opt=t, memo=t, text-mode='all, max-memo=16, inner E saturation.
+         (lim2 (peg/peglimits-with-max-steps
+                 (peg/peglimits-with-max-memo-entries dlim 16) 2000000))
+         (co2 (peg/pegcompileopts-with-optimize
+                (peg/pegcompileopts-with-limits dco lim2) t))
+         (po2 (peg/pegparseopts-with-text-mode (peg/pegparseopts-with-limits dpo lim2) 'all))
+         (g2 (compile-ok (peg/peg-arith-grammar-src) co2 "sat-2"))
+         (i2 (cat "(1" (rep "+1" 2500) "+" (nest-evict 13 8) ")"))
+         (r2 (parse-steps-ok g2 i2 po2 (len i2) 200000 "sat-2"))
+         ;; arith, opt=nil, memo=nil, 20000 +1 inside outer parens (>65536 lmax).
+         (lim3 (peg/peglimits-with-max-steps dlim 2000000))
+         (co3 (peg/pegcompileopts-with-optimize
+                (peg/pegcompileopts-with-limits dco lim3) nil))
+         (po3 (peg/pegparseopts-with-memo (peg/pegparseopts-with-limits dpo lim3) nil))
+         (g3 (compile-ok (peg/peg-arith-grammar-src) co3 "sat-3"))
+         (i3 (cat "(1" (rep "+1" 20000) "+" (nest-parens 10) ")"))
+         (_r3 (parse-steps-ok g3 i3 po3 (len i3) 1500000 "sat-3"))
+         ;; 8-level L0..L7 with !'x' on L7, memo=nil, 33000 +1 (>65536 lmax).
+         (src4 (cat "L0 <- L0 '|' L1 / L1\nL1 <- L1 '^' L2 / L2\n"
+                    "L2 <- L2 '&' L3 / L3\nL3 <- L3 '=' L4 / L4\n"
+                    "L4 <- L4 '<' L5 / L5\nL5 <- L5 '+' L6 / L6\n"
+                    "L6 <- L6 '*' L7 / L7\nL7 <- !'x' '(' L0 ')' / !'x' '1'\n"))
+         (lim4 (peg/peglimits-with-max-steps dlim 5000000))
+         (co4 (peg/pegcompileopts-with-optimize
+                (peg/pegcompileopts-with-limits dco lim4) nil))
+         (po4 (peg/pegparseopts-with-memo (peg/pegparseopts-with-limits dpo lim4) nil))
+         (g4 (compile-ok src4 co4 "sat-4"))
+         (i4 (cat "1" (rep "+1" 33000) "+" (nest-parens 4)))
+         (_r4 (parse-steps-ok g4 i4 po4 (len i4) 2000000 "sat-4"))
+         ;; arith, max-memo=16, memo=nil, inner T*2500 + nest(12).
+         (lim5 (peg/peglimits-with-max-steps
+                 (peg/peglimits-with-max-memo-entries dlim 16) 2000000))
+         (co5 (peg/pegcompileopts-with-optimize
+                (peg/pegcompileopts-with-limits dco lim5) nil))
+         (po5 (peg/pegparseopts-with-memo (peg/pegparseopts-with-limits dpo lim5) nil))
+         (g5 (compile-ok (peg/peg-arith-grammar-src) co5 "sat-5"))
+         (i5 (cat "1" (rep "*1" 2500) "*" (nest-parens 12)))
+         (_r5 (parse-steps-ok g5 i5 po5 (len i5) 200000 "sat-5")))
+    (progn
+      (assert! (fx<= (cdr r18) 32000) "sat-1 d=18 bounded linear steps")
+      (assert! (fx< (cdr r2) 200000) "sat-2 bounded under small memo")
+      0)))
+
+;; Capture arena isolation: mandatory LR seeds, memoized captures, and single-use OP_LR_CALL.
+(def- test-mcap-isolation () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         ;; Single-use T captures must never starve mandatory LR E seeds under tight max-nodes.
+         (src1 "E <- E T / <a: 'a'>\nT <- <b: 'a'>\n")
+         (lim1 (peg/peglimits-with-max-nodes dlim 6))
+         (lim1b (peg/peglimits-with-max-memo-entries lim1 16))
+         (co1 (peg/pegcompileopts-with-capture-mode
+                (peg/pegcompileopts-with-optimize
+                  (peg/pegcompileopts-with-limits dco lim1) nil) 'auto))
+         (g1 (compile-ok src1 co1 "iso-1"))
+         (want1 "(E 0..4 (a 0..1 \"a\") (b 1..2 \"a\") (b 2..3 \"a\") (b 3..4 \"a\"))")
+         (a1 (parse-steps-ok g1 "aaaa"
+               (peg/pegparseopts-with-memo (peg/pegparseopts-with-limits dpo lim1) nil)
+               4 200 "iso-1-nil"))
+         (a2 (parse-steps-ok g1 "aaaa" (peg/pegparseopts-with-limits dpo lim1b)
+               4 200 "iso-1-m16"))
+         (a3 (parse-steps-ok g1 "aaaa" (peg/pegparseopts-with-limits dpo lim1)
+               4 200 "iso-1-def"))
+         ;; Mandatory mcap overflow still enforced cleanly.
+         (lim-ov (peg/peglimits-with-max-nodes dlim 3))
+         (co-ov (peg/pegcompileopts-with-capture-mode
+                  (peg/pegcompileopts-with-optimize
+                    (peg/pegcompileopts-with-limits dco lim-ov) nil) 'auto))
+         (g-ov (compile-ok src1 co-ov "iso-ov"))
+         (rov (peg/peg-parse-opts g-ov "aaaaa" (peg/pegparseopts-with-limits dpo lim-ov)))
+         ;; find-all &P huge captures must not exhaust mandatory mcap.
+         (lim2 (peg/peglimits-with-max-stack-depth
+                 (peg/peglimits-with-max-nodes dlim 20000) 8192))
+         (co2 (peg/pegcompileopts-with-optimize
+                (peg/pegcompileopts-with-limits dco lim2) t))
+         (po2 (peg/pegparseopts-with-limits dpo lim2))
+         (g2 (compile-ok
+               "E <- E 'z' / &P <x: <y: 'a'+>>\nP <- <k: A>*\nA <- 'a'\n" co2 "iso-2"))
+         ;; Single-use OP_LR_CALL burn must NEVER starve subsequent memoized recursive rule B.
+         (burn-src (cat "E <- E 'x' / &Burn [a]+ B\n"
+                        "Burn <- (&'a' <v:Chr>)+\nChr <- 'a'\n"
+                        "B <- '(' B ')' 'z' / '(' B ')' / <b:'b'>\n"))
+         (lim-k2 (peg/peglimits-with-max-nodes dlim 2))
+         (lim-k32 (peg/peglimits-with-max-nodes dlim 32))
+         (co-k2-on (peg/pegcompileopts-with-optimize
+                     (peg/pegcompileopts-with-limits dco lim-k2) t))
+         (co-k2-off (peg/pegcompileopts-with-optimize co-k2-on nil))
+         (co-k32-on (peg/pegcompileopts-with-optimize
+                      (peg/pegcompileopts-with-limits dco lim-k32) t))
+         (co-k32-off (peg/pegcompileopts-with-optimize co-k32-on nil))
+         (po-k2 (peg/pegparseopts-with-limits dpo lim-k2))
+         (po-k32 (peg/pegparseopts-with-limits dpo lim-k32))
+         (i-k2 (cat (rep "a" 2) (rep "(" 24) "b" (rep ")" 24)))
+         (i-k32 (cat (rep "a" 32) (rep "(" 24) "b" (rep ")" 24)))
+         (gk2-on (compile-ok burn-src co-k2-on "burn-k2-on"))
+         (gk2-off (compile-ok burn-src co-k2-off "burn-k2-off"))
+         (gk32-on (compile-ok burn-src co-k32-on "burn-k32-on"))
+         (gk32-off (compile-ok burn-src co-k32-off "burn-k32-off"))
+         (bk2-on (parse-steps-ok gk2-on i-k2 po-k2 (len i-k2) 400 "burn-k2-on"))
+         (bk2-off (parse-steps-ok gk2-off i-k2 po-k2 (len i-k2) 1000 "burn-k2-off"))
+         (bk32-on (parse-steps-ok gk32-on i-k32 po-k32 (len i-k32) 1000 "burn-k32-on"))
+         (bk32-off (parse-steps-ok gk32-off i-k32 po-k32 (len i-k32) 3000 "burn-k32-off"))
+         (bk2-nil (parse-steps-ok gk2-off i-k2 (peg/pegparseopts-with-memo po-k2 nil)
+                    (len i-k2) 1000 "burn-k2-nil"))
+         ;; Single-use OP_LR_CALL admitted up to max-mcap/2 still leaves full max-mcap for B.
+         (iso-src (cat "E <- E 'x' / &Half [a]+ B\n"
+                       "Half <- <a: 'a'> <b: 'a'>\n"
+                       "B <- '(' B ')' 'z' / '(' B ')' / <c: 'b'> <d: 'c'> <e: 'd'>\n"))
+         (lim-iso (peg/peglimits-with-max-nodes dlim 4))
+         (co-iso (peg/pegcompileopts-with-optimize
+                   (peg/pegcompileopts-with-limits dco lim-iso) nil))
+         (po-iso (peg/pegparseopts-with-limits dpo lim-iso))
+         (g-iso (compile-ok iso-src co-iso "burn-iso"))
+         (i-iso (cat "aa" (rep "(" 18) "bcd" (rep ")" 18)))
+         (_r-iso (parse-steps-ok g-iso i-iso po-iso (len i-iso) 1500 "burn-iso"))
+         ;; Tight max-nodes=4 optional cap skips cleanly without OOB on LR and non-LR.
+         (lim4 (peg/peglimits-with-max-nodes dlim 4))
+         (co4m (peg/pegcompileopts-with-capture-mode
+                 (peg/pegcompileopts-with-optimize
+                   (peg/pegcompileopts-with-limits dco lim4) nil) 'auto))
+         (po4-on (peg/pegparseopts-with-limits dpo lim4))
+         (po4-off (peg/pegparseopts-with-memo po4-on nil))
+         (g-oc4 (compile-ok
+                  (cat "E <- E 'z' / &P1 &P2 &P3 &P4 &P5 'aa'\n"
+                       "P1 <- <a: 'a'> <b: 'a'>\nP2 <- <a: 'a'> <b: 'a'>\n"
+                       "P3 <- <a: 'a'> <b: 'a'>\nP4 <- <a: 'a'> <b: 'a'>\n"
+                       "P5 <- <a: 'a'> <b: 'a'>\n") co4m "iso-oc4"))
+         (g-oc4n (compile-ok
+                   (cat "S <- &P1 &P2 &P3 &P4 &P5 'aa' / P1 / P2 / P3 / P4 / P5\n"
+                        "P1 <- <a: 'a'> <b: 'a'>\nP2 <- <a: 'a'> <b: 'a'>\n"
+                        "P3 <- <a: 'a'> <b: 'a'>\nP4 <- <a: 'a'> <b: 'a'>\n"
+                        "P5 <- <a: 'a'> <b: 'a'>\n") co4m "iso-oc4n"))
+         (_r4a (parse-steps-ok g-oc4 "aa" po4-off 2 200 "iso-oc4-nil"))
+         (_r4b (parse-steps-ok g-oc4 "aa" po4-on 2 200 "iso-oc4-on"))
+         (_r4c (parse-steps-ok g-oc4n "aa" po4-on 2 200 "iso-oc4-nonlr"))
+         ;; Multi-statement auto caps & 8-wrapper chain under default limits.
+         (src3 (cat "Prog <- Stmt+\nStmt <- E ';'\nE <- E ('+' / '-') T / T\n"
+                    "T <- T ('*' / '/') F / F\nF <- [a-z]\n"))
+         (co3 (peg/pegcompileopts-with-capture-mode
+                (peg/pegcompileopts-with-optimize dco nil) 'auto))
+         (g3 (compile-ok src3 co3 "iso-3"))
+         (i3 (rep "a+b*c-d/e;" 4000))
+         (_r3 (parse-steps-ok g3 i3 dpo (len i3) 2000000 "iso-3"))
+         (src4 (cat "Prog <- W1+\nW1 <- W2\nW2 <- W3\nW3 <- W4\nW4 <- W5\n"
+                    "W5 <- W6\nW6 <- W7\nW7 <- W8\nW8 <- E ';'\nE <- E '+' 'a' / 'a'\n"))
+         (co4 (peg/pegcompileopts-with-optimize dco nil))
+         (g4 (compile-ok src4 co4 "iso-4"))
+         (i4 (rep "a+a+a;" 4000))
+         (_r4d (parse-steps-ok g4 i4 dpo (len i4) 2000000 "iso-4-t"))
+         (_r4e (parse-steps-ok g4 i4 (peg/pegparseopts-with-memo dpo nil)
+                 (len i4) 2000000 "iso-4-nil")))
+    (progn
+      (assert! (equal (car a1) want1) "iso-1 memo=nil exact AST")
+      (assert! (equal (car a2) want1) "iso-1 m16 exact AST")
+      (assert! (equal (car a3) want1) "iso-1 def exact AST")
+      (assert! (equal (res-sig rov) "LIM:limit: memo capture arena exceeded")
+        "iso mandatory mcap overflow still enforced")
+      (assert! (equal (car bk2-on) "(E 0..51 (b 26..27 \"b\"))") "burn k2 opt=t AST")
+      (assert! (equal (car bk2-off) (car bk2-on)) "burn k2 opt=nil AST")
+      (assert! (equal (car bk2-nil) (car bk2-on)) "burn k2 memo=nil AST")
+      (assert! (equal (car bk32-on) "(E 0..81 (b 56..57 \"b\"))") "burn k32 opt=t AST")
+      (assert! (equal (car bk32-off) (car bk32-on)) "burn k32 opt=nil AST")
+      (assert! (fx= (cdr bk2-on) 352) (cat "burn k2 opt=t steps=" (str (cdr bk2-on))))
+      (assert! (fx= (cdr bk32-on) 892) (cat "burn k32 opt=t steps=" (str (cdr bk32-on))))
+      (match (peg/peg-find-all-opts g2 (rep "a" 19999) po2)
+        ((r/Err e) (fail! (cat "iso-2 err: " (peg/peg-format-error e))))
+        ((r/Ok xs) (assert! (fx= (length xs) 1) "iso-2 match count=1")))
+      0)))
+
+;; Diagnostic parity: suppressed ! failures/successes and all 5 mask-restore guards.
+(def- test-diag-parity-and-mask-guards () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         (co-off (peg/pegcompileopts-with-optimize dco nil))
+         (co-on (peg/pegcompileopts-with-optimize dco t))
+         (po-off (peg/pegparseopts-with-memo dpo nil))
+         (g1a (compile-ok "E <- E 'q' / !P P\nP <- 'a' 'b'\n" co-off "dg-1a"))
+         (g1b (compile-ok "E <- E 'q' / !P P\nP <- 'a' 'b'\n" co-on "dg-1b"))
+         (g2 (compile-ok
+               "E <- E 'q' / !P &W P\nP <- 'a'+ 'b'\nW <- Q+ / Q\nQ <- <a: 'a'>\n"
+               co-off "dg-2"))
+         (g3 (compile-ok
+               "S <- E !.\nE <- E '+' T / T\nT <- !X 'a' / X\nX <- 'b' 'c'\n"
+               co-off "dg-3"))
+         (g4 (compile-ok
+               (cat "R0 <- (R2 R1)*\nR1 <- !R0 / <k3: . <k3: R1 'ba'>>\n"
+                    "R2 <- <k1: R1> {R0 (R1 R2)+ R2} / '*'\n") dco "dg-4"))
+         (g5 (compile-ok
+               (cat "R0 <- !R2 &R4 / . R1 / 'c'\n"
+                    "R1 <- '' '(' R4 ')' R0 / &R0 R2 <k0: R0> / '*'\n"
+                    "R2 <- {R4} ^ 'a' / R3 R4 / 'c'\n"
+                    "R3 <- R0 R3? 'c' / ^ 'a' '*' . / '*'\n"
+                    "R4 <- R4 '' / 'c' / '*'\n") co-off "dg-5"))
+         ;; Mask-restore guards inside ! and inside active LR (5 distinct exit sites).
+         (g-mr1 (compile-ok
+                  "S <- !(E P '!') 'z' / 'a' P 'w'\nE <- E 'q' / 'a'\nP <- 'a'+ 'b'?\n"
+                  co-off "dg-mr1"))
+         (g-mr2 (compile-ok
+                  "S <- !(E P '!') 'z' / 'a' P 'w'\nE <- 'a' / E 'q'\nP <- 'a'+ 'b'?\n"
+                  co-off "dg-mr2"))
+         (g-mr3 (compile-ok
+                  (cat "S <- !((E / 'a') P '!') 'z' / 'a' P 'w'\n"
+                       "E <- E 'q' / 'x'\nP <- 'a'+ 'b'?\n") co-off "dg-mr3"))
+         (lim-mr (peg/peglimits-with-max-steps
+                   (peg/peglimits-with-max-memo-entries dlim 16) 80000))
+         (po-mr (peg/pegparseopts-with-limits dpo lim-mr))
+         (i-mr (cat (rep "(" 16) "1" (rep (cat (rep "ww" 24) ")") 16)))
+         (g-mr4 (compile-ok
+                  (cat "S <- E '!' / !Q 'z' / Q 'w'\n"
+                       "Q <- '('* '1' (')' / 'w')* 'b'?\n"
+                       "E <- E 'q' / !'x' P '!'\n"
+                       "P <- '(' P W* ')' 'y' / '(' P W* ')' / '1'\n"
+                       "W <- 'w' 'w'\n") co-off "dg-mr4"))
+         (g-mr5 (compile-ok
+                  (cat "S <- E '!' / !Q 'z' / Q 'w'\n"
+                       "Q <- '('* '1' (')' / 'w')* 'b'?\n"
+                       "E <- E 'q' / (!'(' 'z' / P '!')\n"
+                       "P <- '(' P W* ')' 'y' / '(' P W* ')' / '1'\n"
+                       "W <- 'w' 'w'\n") co-off "dg-mr5")))
+    (progn
+      (assert-err-exact! g1a "ax" po-off 1 "'b'" "dg-1a")
+      (assert-err-exact! g1b "ax" po-off 1 "'b'" "dg-1b")
+      (assert-err-exact! g2 (rep "a" 64) dpo 64 "'a', 'b'" "dg-2")
+      (assert-err-exact! g3 "a+bd" po-off 3 "'c'" "dg-3")
+      (assert-err-exact! g4 "*+*a*(+*a" dpo 9 "any character" "dg-4-def")
+      (assert-err-exact! g4 "*+*a*(+*a"
+        (peg/pegparseopts-with-limits dpo
+          (peg/peglimits-with-max-memo-entries dlim 16))
+        9 "any character" "dg-4-m16")
+      (assert-err-exact! g4 "*+*a*(+*a" po-off 9 "any character" "dg-4-nil")
+      (assert-err-exact! g5 "*c" po-off 0 "'c'" "dg-5")
+      (assert-err-exact! g-mr1 "aaaa" dpo 4 "'b'" "dg-mr-head-in-not")
+      (assert-err-exact! g-mr2 "aaaa" dpo 4 "'b'" "dg-mr-nonhead-in-not")
+      (assert-err-exact! g-mr3 "aaaa" dpo 4 "'b'" "dg-mr-fail-in-not")
+      (assert-err-exact! g-mr4 i-mr po-mr (len i-mr) "'b'" "dg-mr-not-ok-in-lr")
+      (assert-err-exact! g-mr5 i-mr po-mr (len i-mr) "'b'" "dg-mr-failtwice-in-lr")
+      (let* ((lim16 (peg/peglimits-with-max-steps
+                      (peg/peglimits-with-max-memo-entries dlim 16) 500000))
+             (g-ar (compile-ok (peg/peg-arith-grammar-src) co-off "dg-6"))
+             (bad (cat (rep "(" 12) "1" (rep (cat (rep "+1" 8) ")") 11) (rep "+1" 8) "x"))
+             (po-m16 (peg/pegparseopts-with-limits dpo lim16))
+             (s-on (res-sig (peg/peg-parse-opts g-ar bad dpo)))
+             (s-m16 (res-sig (peg/peg-parse-opts g-ar bad po-m16)))
+             (s-off (res-sig (peg/peg-parse-opts g-ar bad po-off))))
+        (progn
+          (assert! (equal s-on s-m16) "dg-6 on vs m16 exact diag parity")
+          (assert! (equal s-on s-off) "dg-6 on vs off exact diag parity")
+          (assert-err-exact! g-ar bad po-m16 216 "')'" "dg-6-m16")))
+      0)))
+
+;; LRC lifecycle checks: reset0 on head/non-head/fail exits, compaction priority, and gb.
+(def- test-lrc-lifecycle-and-priority () -> i64
+  (let* ((lim (peg/peglimits-with-max-steps (peg/default-peg-limits) 500000))
+         (lim16 (peg/peglimits-with-max-memo-entries lim 16))
+         (co (peg/pegcompileopts-with-optimize
+               (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim) nil))
+         (co-n (peg/pegcompileopts-with-capture-mode co 'none))
+         (po-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (po-off (peg/pegparseopts-with-memo po-on nil))
+         (po-m16 (peg/pegparseopts-with-limits po-on lim16))
+         (po-off16 (peg/pegparseopts-with-memo po-m16 nil))
+         ;; Outermost LR head commit resets LRC cleanly before second LR head.
+         (g-pop1 (compile-ok (cat "S <- E1 ';' E2\n"
+                                  "E1 <- E1 '+' B / B\n"
+                                  "B <- B '*' T / T\nT <- T 'q' / '1'\n"
+                                  "E2 <- E2 '+' B / 'p' P\n"
+                                  "P <- 'a'+\n") co-n "lc-pop1"))
+         (i-pop1 (cat "1" (rep "*1" 2035) "+1;p" (rep "a" 25000) "+1" (rep "*1" 30)))
+         (r-pop1 (parse-steps-ok g-pop1 i-pop1 po-off16 (len i-pop1) 95000 "lc-pop1"))
+         ;; Non-head outermost LR exit resets LRC cleanly before second LR head.
+         (g-pop2 (compile-ok (cat "S <- A ';' E2\n"
+                                  "A <- 'p' B / A 'z'\n"
+                                  "B <- B '*' T / T\nT <- T 'q' / '1'\n"
+                                  "E2 <- E2 '+' B / 'p' P\n"
+                                  "P <- 'a'+\n") co-n "lc-pop2"))
+         (i-pop2 (cat "p1" (rep "*1" 2035) ";p" (rep "a" 4000) "+1" (rep "*1" 30)))
+         (r-pop2 (parse-steps-ok g-pop2 i-pop2 po-off16 (len i-pop2) 45000 "lc-pop2"))
+         ;; Non-head inner LR rule still caches in outer LRC.
+         (g-pin-nh (compile-ok
+                     (cat "E <- E '+' '1' / B\n"
+                          "B <- '(' B ')' 'x' / '(' B ')' / '1' / B 'z'\n")
+                     co-n "lc-pin-nh"))
+         (_p3 (parse-steps-ok g-pin-nh (nest-parens 18) po-off 37 2500 "lc-pin-nh"))
+         ;; Failing outermost LR exit resets LRC cleanly.
+         (g-fpop2 (compile-ok (cat "S <- BadE / 'p' '1' ('*' '1')* ';' E2\n"
+                                   "BadE <- 'p' B '!' / BadE 'z'\n"
+                                   "B <- B '*' T / T\nT <- T 'q' / '1'\n"
+                                   "E2 <- E2 '+' B / 'p' P\n"
+                                   "P <- 'a'+\n") co-n "lc-fpop2"))
+         (i-fpop3 (cat "p1" (rep "*1" 2035) ";p" (rep "a" 4000) "+1" (rep "*1" 30)))
+         (r-fpop (parse-steps-ok g-fpop2 i-fpop3 po-off16 (len i-fpop3) 65000 "lc-fpop"))
+         ;; LR commit stores into regular memo when memo=t.
+         (g-cmm (compile-ok "S <- &E E\nE <- E '+' '1' / '1'\n" co-n "lc-cmm"))
+         (i-cmm (cat "1" (rep "+1" 500)))
+         (r-cmm-on (parse-steps-ok g-cmm i-cmm po-on (len i-cmm) 12000 "lc-cmm-on"))
+         (r-cmm-off (parse-steps-ok g-cmm i-cmm po-off (len i-cmm) 25000 "lc-cmm-off"))
+         ;; Exact gb == lmax capacity boundary during first LR iteration.
+         (g-biggb (compile-ok (cat "E <- E '+' B / '(' B ')'\n"
+                                   "B <- B '*' T / T\nT <- T 'q' / '1'\n") co-n "lc-biggb"))
+         (i-biggb (cat "(1" (rep "*1" 2046) ")+1" (rep "*1" 10)))
+         (_p6 (parse-steps-ok g-biggb i-biggb po-off16 (len i-biggb) 80000 "lc-biggb"))
+         ;; Priority and capture-start preservation across compaction (pos > spos0).
+         (g-t1p (compile-ok (cat "S <- S 'z' / 'p' E W* '!' / 'p' E W*\n"
+                                 "E <- E 'q' / <a: '('> E <b: ')'> / <n: '1'>\n"
+                                 "W <- 'ww'\n") co "lc-t1p"))
+         (i-t1p (cat "p" (nest-parens 15) (rep "ww" 3000)))
+         (r-t1p-a (parse-steps-ok g-t1p i-t1p po-off16 (len i-t1p) 60000 "lc-t1p-a"))
+         (r-t1p-b (parse-steps-ok g-t1p i-t1p po-on (len i-t1p) 60000 "lc-t1p-b"))
+         ;; Origin pos==spos0 protection under memo=t m16 compaction.
+         (g-t0 (compile-ok (cat "E <- E '+' B / P\n"
+                                "B <- B '*' T / T\nT <- T 'q' / '1'\n"
+                                "P <- 'a'+\n") co-n "lc-t0"))
+         (i-t0 (cat (rep "a" 5000) "+1" (rep "*1" 2500)))
+         (r-t0 (parse-steps-ok g-t0 i-t0 po-m16 (len i-t0) 90000 "lc-t0"))
+         ;; Origin tier-33 cap prevents overfilling compaction budget.
+         (g-t33 (compile-ok (cat "S <- S 'x' / A\n"
+                                 "A <- B1 '!' / B2 '!' / B3 '!' / A T / ''\n"
+                                 "B1 <- A '1' / 'q'\nB2 <- A '2' / 'q'\n"
+                                 "B3 <- A '3' / 'q'\nT <- T 'w' / 'a'\n") co-n "lc-t33"))
+         (_p8b (parse-steps-ok g-t33 (rep "a" 800) po-off16 800 120000 "lc-t33"))
+         ;; gb prefix preserved across 2x rehash and compaction.
+         (g-gbp (compile-ok (cat "E <- E '+' B / 'p' P\n"
+                                 "B <- B '*' T / T\nT <- T 'q' / '1'\n"
+                                 "P <- 'a'+\n") co-n "lc-gbp"))
+         (i-gbp (cat "p" (rep "a" 5000) "+1" (rep "*1" 80) "+1" (rep "*1" 2500)))
+         (r-gbp (parse-steps-ok g-gbp i-gbp po-off16 (len i-gbp) 90000 "lc-gbp"))
+         ;; Growth pops back to gb (>lmax/4) avoiding compaction drop of P.
+         (g-gbpop (compile-ok (cat "E <- E '+' T / Pad* P\n"
+                                   "T <- T 'q' / '1'\nPad <- 'bb'\n"
+                                   "P <- 'a'+\n") co-n "lc-gbpop"))
+         (i-gbpop (cat (rep "bb" 550) (rep "a" 5000) (rep "+1" 2200)))
+         (r-gbpop (parse-steps-ok g-gbpop i-gbpop po-off16 (len i-gbpop) 85000 "lc-gbpop"))
+         ;; Outermost exit clears stale gb before subsequent LR head compacts.
+         (g-rst (compile-ok
+                  (cat "S <- E1 ';' E2\n"
+                       "E1 <- E1 '+' '1' / Pad*\n"
+                       "E2 <- '(' Pad* W* P B '!' ')' / '(' 'bb'* 'ww'* P B ')' / E2 'z'\n"
+                       "P <- 'a'+\n"
+                       "B <- B '*' T / T\nT <- T 'q' / '1'\n"
+                       "Pad <- 'bb'\nW <- 'ww'\n") co-n "lc-rst"))
+         (i-rst (cat (rep "bb" 500) "+1;(" (rep "bb" 500) (rep "ww" 600)
+                     (rep "a" 20000) "1" (rep "*1" 950) ")"))
+         (r-rst (parse-steps-ok g-rst i-rst po-off16 (len i-rst) 95000 "lc-rst")))
+    (progn
+      (assert! (equal (car r-t1p-a) (car r-t1p-b)) "lc-t1p compacted AST parity")
+      (assert! (fx< (cdr r-pop1) 95000) (cat "lc-pop1 steps=" (str (cdr r-pop1))))
+      (assert! (fx< (cdr r-pop2) 45000) (cat "lc-pop2 steps=" (str (cdr r-pop2))))
+      (assert! (fx< (cdr r-fpop) 50000) (cat "lc-fpop steps=" (str (cdr r-fpop))))
+      (assert! (fx< (cdr r-t0) 55000) (cat "lc-t0 steps=" (str (cdr r-t0))))
+      (assert! (fx< (cdr r-gbp) 55000) (cat "lc-gbp steps=" (str (cdr r-gbp))))
+      (assert! (fx< (cdr r-gbpop) 60000) (cat "lc-gbpop steps=" (str (cdr r-gbpop))))
+      (assert! (fx< (cdr r-rst) 95000) (cat "lc-rst steps=" (str (cdr r-rst))))
+      (assert! (fx< (fx* (cdr r-cmm-on) 10) (fx* (cdr r-cmm-off) 7))
+        "lc-cmm lr-commit stores into regular memo")
+      0)))
+
+;; Boundary & replay checks: pep rehash, deadzone, tag-5 spill, exact mcap/ocap/lcap bounds.
+(def- test-boundaries-and-replays () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (lim (peg/peglimits-with-max-steps dlim 500000))
+         (lim16 (peg/peglimits-with-max-memo-entries lim 16))
+         (co (peg/pegcompileopts-with-optimize
+               (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim) nil))
+         (co-n (peg/pegcompileopts-with-capture-mode co 'none))
+         (po-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (po-off (peg/pegparseopts-with-memo po-on nil))
+         (po-m16 (peg/pegparseopts-with-limits po-on lim16))
+         ;; Mutual-LR pep preserved on probe and across 2x rehash.
+         (g-rpep (compile-ok (cat "A <- B 'x' / &Q B 'y' / 'a'+\n"
+                                  "B <- A 'q' / 'a'+\n"
+                                  "Q <- Pad* / Pad\nPad <- 'a'\n") co-n "bd-rpep"))
+         (i-rpep (cat (rep "a" 400) "y"))
+         (r-rp1 (parse-steps-ok g-rpep i-rpep po-off (len i-rpep) 3500 "bd-rpep-off"))
+         (r-rp2 (parse-steps-ok g-rpep i-rpep po-on (len i-rpep) 3500 "bd-rpep-on"))
+         ;; Dead-zone spill must not block post-seed spills (pos >= os0) under m16.
+         (g-dz (compile-ok (peg/peg-arith-grammar-src) co-n "bd-dz"))
+         (i-dz (cat "1+" (nest-evict 12 8)))
+         (_p12 (parse-steps-ok g-dz i-dz po-m16 (len i-dz) 20000 "bd-dz"))
+         ;; Tag-5 failure spill under memo=t m16.
+         (g-f5 (compile-ok (cat "E <- E '+' '1' / Bad 'x' / &Evict Bad 'y' / 'b'* 'a'+\n"
+                                "Bad <- 'b'* 'a'+ '!'\n"
+                                "Evict <- (Ev / Ev / 'b')*\n"
+                                "Ev <- 'b' 'z' / 'b' 'w'\n") co-n "bd-f5"))
+         (i-f5 (cat (rep "b" 40) (rep "a" 4000)))
+         (r-f5 (parse-steps-ok g-f5 i-f5 po-m16 (len i-f5) 28000 "bd-f5"))
+         ;; Inner LR growth must not pop outer LRC.
+         (g-in (compile-ok (cat "E <- E '+' B 'z' / E '+' E / 'a'+ / '1'\n"
+                                "B <- B '+' E / '1'\n") co-n "bd-in"))
+         (i-in (cat "1+1+" (rep "a" 4000) "+1"))
+         (r-in (parse-steps-ok g-in i-in po-off (len i-in) 20000 "bd-in"))
+         ;; Exact mandatory mcap boundary (max-nodes=5 -> max-mcap=20 == 20).
+         (lim5 (peg/peglimits-with-max-nodes lim 5))
+         (co5 (peg/pegcompileopts-with-capture-mode
+                (peg/pegcompileopts-with-optimize
+                  (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim5) nil) 'auto))
+         (po5-nil (peg/pegparseopts-with-memo
+                    (peg/pegparseopts-with-limits (peg/default-parse-opts) lim5) nil))
+         (g-bm (compile-ok "E <- E <b: 'a'> / <a: 'a'> <c: 'a'>\n" co5 "bd-mand"))
+         (_p15 (parse-steps-ok g-bm "aaaa" po5-nil 4 200 "bd-mand"))
+         ;; Exact optional memo cap boundary in vm-store-ret! (8 + 16 == 24, mcap=28 > 24).
+         (lim6 (peg/peglimits-with-max-nodes lim 6))
+         (co6 (peg/pegcompileopts-with-capture-mode
+                (peg/pegcompileopts-with-optimize
+                  (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim6) nil) 'auto))
+         (po6-nil (peg/pegparseopts-with-memo
+                    (peg/pegparseopts-with-limits (peg/default-parse-opts) lim6) nil))
+         (g-bo (compile-ok
+                 (cat "E <- E &Q P 'z' / E P / &Q '!' / <x: 'a'>\n"
+                      "Q <- <q1: 'b'> <q2: 'c'>\n"
+                      "P <- <a: 'b'> <b: 'c'> 'd' 'e' 'f' 'g' <c: 'h'> <d: 'i'>\n")
+                 co6 "bd-opt"))
+         (r-bo (parse-steps-ok g-bo "abcdefghi" po6-nil 9 120 "bd-opt"))
+         ;; Exact single-use OP_LR_CALL lcap boundary (max-nodes=4 -> max-lcap=8 == 8).
+         (lim4 (peg/peglimits-with-max-nodes lim 4))
+         (co4 (peg/pegcompileopts-with-capture-mode
+                (peg/pegcompileopts-with-optimize
+                  (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim4) nil) 'auto))
+         (po4-nil (peg/pegparseopts-with-memo
+                    (peg/pegparseopts-with-limits (peg/default-parse-opts) lim4) nil))
+         (g-bl (compile-ok
+                 "E <- E '+' '1' / Q\nQ <- 'b'+ <a: 'a'> <b: 'a'>\n" co4 "bd-lcap"))
+         (i-bl (cat (rep "b" 500) "aa+1"))
+         (r-bl (parse-steps-ok g-bl i-bl po4-nil (len i-bl) 1500 "bd-lcap"))
+         ;; Exact fast tag-5 optional cap boundary (0 + 12 == 12) + rc-rep reuse.
+         (lim3 (peg/peglimits-with-max-nodes lim 3))
+         (co3 (peg/pegcompileopts-with-capture-mode
+                (peg/pegcompileopts-with-optimize
+                  (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim3) nil) 'auto))
+         (po3-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim3))
+         (g-f5b (compile-ok
+                  "S <- &P &P 'b'+ 'aaa'\nP <- 'b'+ <a: 'a'> <b: 'a'> <c: 'a'>\n"
+                  co3 "bd-f5-bound"))
+         (i-f5b (cat (rep "b" 500) "aaa"))
+         (r-f5b (parse-steps-ok g-f5b i-f5b po3-on (len i-f5b) 2500 "bd-f5-bound"))
+         (po4-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim4))
+         (g-f5r (compile-ok
+                  (cat "S <- &Q &Q &W1 W1\nQ <- <q: 'b'>\nW1 <- 'b'+ W2 / W2\n"
+                       "W2 <- <a: 'a'> <b: 'a'> <c: 'a'>\n") co4 "bd-f5-rep"))
+         (r-f5r (parse-steps-ok g-f5r i-f5b po4-on (len i-f5b) 1500 "bd-f5-rep"))
+         ;; vm-store-ret! replay branch preserves exact capture count (sr-cc) on replay hit.
+         (g-sr (compile-ok
+                 (cat "E <- E '+' W 'z' / E '+' W / W\n"
+                      "W <- V / V 'q'\nV <- <n: [0-9]> <m: 'b'>\n") co "bd-sr-rep"))
+         (r-sr-off (parse-steps-ok g-sr "1b+2b" po-off 5 200 "bd-sr-off"))
+         (r-sr-on (parse-steps-ok g-sr "1b+2b" po-on 5 200 "bd-sr-on"))
+         (want-sr "(E 0..5 (n 0..1 \"1\") (m 1..2 \"b\") (n 3..4 \"2\") (m 4..5 \"b\"))")
+         ;; Exact step accounting on cache hit (consumes 1 step).
+         (g-st (compile-ok "S <- &W W\nW <- 'a'\n" co-n "bd-st"))
+         (r-st (parse-steps-ok g-st "a" po-on 1 50 "bd-st")))
+    (progn
+      (assert! (equal (car r-rp1) (car r-rp2)) "bd-rpep rehash pep parity")
+      (assert! (fx< (cdr r-f5) 28000) (cat "bd-f5 steps=" (str (cdr r-f5))))
+      (assert! (fx< (cdr r-in) 20000) (cat "bd-in steps=" (str (cdr r-in))))
+      (assert! (fx< (cdr r-rp1) 3500) (cat "bd-rpep steps=" (str (cdr r-rp1))))
+      (assert! (fx<= (cdr r-bo) 80) (cat "bd-opt boundary steps=" (str (cdr r-bo))))
+      (assert! (fx< (cdr r-bl) 1500) (cat "bd-lcap boundary steps=" (str (cdr r-bl))))
+      (assert! (fx< (cdr r-f5b) 2500) (cat "bd-f5 boundary steps=" (str (cdr r-f5b))))
+      (assert! (fx< (cdr r-f5r) 1500) (cat "bd-f5 rc-rep steps=" (str (cdr r-f5r))))
+      (assert! (equal (car r-f5r)
+                 "(S 0..503 (a 500..501 \"a\") (b 501..502 \"a\") (c 502..503 \"a\"))")
+        "bd-f5 rc-rep exact AST")
+      (assert! (equal (car r-sr-off) want-sr) "bd-sr-rep memo=nil exact AST")
+      (assert! (equal (car r-sr-on) want-sr) "bd-sr-rep memo=t exact AST")
+      (assert! (fx= (cdr r-st) 8) (cat "bd-st exact steps=" (str (cdr r-st))))
+      0)))
+
+;; Deterministic LCG for random 5-way differential check.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+(def- gen-atom ((s i64) (nr i64)) -> (pair str i64)
+  (let* ((s1 (lcg s)) (s2 (lcg s1)) (k (fxmod s1 12))
+         (ch (sub "abc" (fxmod s2 3) (fx+ 1 (fxmod s2 3))))
+         (rn (cat "R" (str (fxmod s2 nr)))))
+    (cond
+      ((fx< k 4) (cons rn s2))
+      ((fx< k 6) (cons (cat "'" ch "'") s2))
+      ((fx= k 6) (cons (cat "&" rn) s2))
+      ((fx= k 7) (cons (cat "!" rn) s2))
+      ((fx= k 8) (cons (cat "<k" (str (fxmod s2 nr)) ": " rn ">") s2))
+      ((fx= k 9) (cons (cat "'(' " rn " ')'") s2))
+      ((fx= k 10) (cons (cat "^ '" ch "'") s2))
+      (t (cons "''" s2)))))
+
+(def- gen-alt ((s i64) (nr i64)) -> (pair str i64)
+  (let* ((p1 (gen-atom s nr)) (s2 (lcg (cdr p1))))
+    (if (fx= (fxmod s2 3) 0) p1
+      (let ((p2 (gen-atom s2 nr))) (cons (cat (car p1) " " (car p2)) (cdr p2))))))
+
+(def- gen-gram ((i i64) (nr i64) (s i64) (acc str)) -> (pair str i64)
+  (if (fx>= i nr) (cons acc s)
+    (let* ((p1 (gen-alt s nr)) (p2 (gen-alt (cdr p1) nr))
+           (s3 (lcg (cdr p2))) (ch (sub "abc" (fxmod s3 3) (fx+ 1 (fxmod s3 3))))
+           (line (cat "R" (str i) " <- " (car p1) " / " (car p2) " / '" ch "'\n")))
+      (gen-gram (fx+ i 1) nr s3 (cat acc line)))))
+
+(def- gen-inp ((k i64) (n i64) (s i64) (sb !strbuf)) -> (pair str i64)
+  (if (fx>= k n) (cons (strbuf-to-str sb) s)
+    (let* ((s1 (lcg s)) (c (fxmod s1 5)) (ch (sub "abc()" c (fx+ c 1))))
+      (gen-inp (fx+ k 1) n s1 (strbuf-push-str! sb ch)))))
+
+(def- is-lim? ((s str)) -> bool
+  (fx>= (string-find s "LIM:" 0) 0))
+
+;; 150 random mutual-LR/cut/lookahead/capture grammars checked across memo/opt modes.
+(def- test-rand-loop ((k i64) (lim-k i64) (s i64) (co-on peg/PegCompileOpts)
+                      (co-off peg/PegCompileOpts) (po-on peg/PegParseOpts)
+                      (po-off peg/PegParseOpts) (po-m16 peg/PegParseOpts)) -> i64
+  (if (fx>= k lim-k) 0
+    (let* ((s1 (lcg s)) (nr (fx+ 2 (fxmod s1 3)))
+           (gp (gen-gram 0 nr s1 ""))
+           (ip (gen-inp 0 (fx+ 2 (fxmod (cdr gp) 7)) (lcg (cdr gp)) (strbuf-new 16)))
+           (inp (car ip)))
+      (match (peg/peg-compile-opts (car gp) co-on)
+        ((r/Err _)
+         (test-rand-loop (fx+ k 1) lim-k (cdr ip) co-on co-off po-on po-off po-m16))
+        ((r/Ok gon)
+         (match (peg/peg-compile-opts (car gp) co-off)
+           ((r/Err _)
+            (test-rand-loop (fx+ k 1) lim-k (cdr ip) co-on co-off po-on po-off po-m16))
+           ((r/Ok goff)
+            (let ((s-on (res-sig (peg/peg-parse-opts goff inp po-on)))
+                  (s-m16 (res-sig (peg/peg-parse-opts goff inp po-m16)))
+                  (s-off (res-sig (peg/peg-parse-opts goff inp po-off)))
+                  (s-opt (res-sig (peg/peg-parse-opts gon inp po-on))))
+              (progn
+                (assert! (not (is-lim? s-on)) (cat "rand on LIM k=" (str k)))
+                (assert! (not (is-lim? s-m16)) (cat "rand m16 LIM k=" (str k)))
+                (assert! (not (is-lim? s-off)) (cat "rand off LIM k=" (str k)))
+                (assert! (not (is-lim? s-opt)) (cat "rand opt LIM k=" (str k)))
+                (assert! (equal s-on s-m16) (cat "rand m16 exact parity k=" (str k)))
+                (assert! (equal s-on s-off) (cat "rand off exact parity k=" (str k)))
+                (assert! (eq (fx= (string-find s-on "OK:" 0) 0)
+                             (fx= (string-find s-opt "OK:" 0) 0))
+                  (cat "rand opt kind k=" (str k)))
+                (if (fx= (string-find s-on "OK:" 0) 0)
+                  (assert! (equal s-on s-opt) (cat "rand opt AST k=" (str k)))
+                  0)
+                (test-rand-loop (fx+ k 1) lim-k (cdr ip)
+                  co-on co-off po-on po-off po-m16))))))))))
+
+(def- test-random-5way () -> i64
+  (let* ((lim (peg/peglimits-with-max-steps (peg/default-peg-limits) 150000))
+         (co-on (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim))
+         (co-off (peg/pegcompileopts-with-optimize co-on nil))
+         (po-on (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (po-off (peg/pegparseopts-with-memo po-on nil))
+         (po-m16 (peg/pegparseopts-with-limits po-on
+                   (peg/peglimits-with-max-memo-entries lim 16))))
+    (test-rand-loop 0 150 314159 co-on co-off po-on po-off po-m16)))
+
+;; Work priority, large optional cap, shallow AST replay, gb==0, commit pep, code flags.
+(def- test-priority-depth-and-flags () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         (co-off (peg/pegcompileopts-with-optimize dco nil))
+         (co-n (peg/pegcompileopts-with-capture-mode co-off 'none))
+         (po-off (peg/pegparseopts-with-memo dpo nil))
+         ;; LR-vs-LR work priority under saturation.
+         (lim16 (peg/peglimits-with-max-steps
+                  (peg/peglimits-with-max-memo-entries dlim 16) 500000))
+         (po-m16 (peg/pegparseopts-with-limits dpo lim16))
+         (po-off16 (peg/pegparseopts-with-memo po-m16 nil))
+         (g-lrlr (compile-ok
+                   (cat "S <- S 'z' / Pad* E\nPad <- Pad 'x' / 'p'\n"
+                        "E <- E 'q' / '(' E W* ')' / '1'\nW <- W 'x' / 'w'\n")
+                   co-n "pf-lrlr"))
+         (i-l8 (cat (rep "p" 2500) (rep "(" 8) "1" (rep (cat (rep "w" 256) ")") 8)))
+         (i-l14 (cat (rep "p" 2500) (rep "(" 14) "1" (rep (cat (rep "w" 256) ")") 14)))
+         (i-l20 (cat (rep "p" 2500) (rep "(" 20) "1" (rep (cat (rep "w" 256) ")") 20)))
+         (r-l8 (parse-steps-ok g-lrlr i-l8 po-off16 (len i-l8) 100000 "pf-l8"))
+         (r-l14 (parse-steps-ok g-lrlr i-l14 po-off16 (len i-l14) 120000 "pf-l14"))
+         (r-l20 (parse-steps-ok g-lrlr i-l20 po-off16 (len i-l20) 140000 "pf-l20"))
+         (r-l20m (parse-steps-ok g-lrlr i-l20 po-m16 (len i-l20) 140000 "pf-l20m"))
+         ;; Default optional cap supports >1M lanes without skipping memoization.
+         (g-ocap (compile-ok
+                   (cat "S <- &Burn Burn2 / Burn\n"
+                        "Burn <- <a: <b: <c: <d: 'a'>>>>+\n"
+                        "Burn2 <- 'a'+ E\n"
+                        "E <- <o: '('> E <c: ')'> 'x' / <o: '('> E <c: ')'> / <n: '1'>\n")
+                   co-off "pf-ocap"))
+         (i-ocap (cat (rep "a" 65536) (nest-parens 19)))
+         (_r-oc (parse-steps-ok g-ocap i-ocap
+                  (peg/pegparseopts-with-limits dpo
+                    (peg/peglimits-with-max-steps dlim 1500000))
+                  (len i-ocap) 1400000 "pf-ocap"))
+         ;; Shallow AST + tight max-ast-depth=4 + 200 LR replays.
+         (lim-d4 (peg/peglimits-with-max-ast-depth dlim 4))
+         (po-d4 (peg/pegparseopts-with-limits dpo lim-d4))
+         (g-sh (compile-ok "E <- E '+' <n: '1'> / <n: '1'>\n" co-off "pf-sh"))
+         (i-sh (cat "1" (rep "+1" 200)))
+         (_r-sh (parse-steps-ok g-sh i-sh po-d4 (len i-sh) 5000 "pf-sh-parse"))
+         (g-dp (compile-ok "E <- '(' E ')' / '1'\n" co-off "pf-dp"))
+         ;; gb == 0 preserved across lr-grow-lrc! and compaction.
+         (g-gb0 (compile-ok
+                  (cat "E <- E ':' T* / E '+' T / E ';' P T* '!' / E ';' P T* / '1'\n"
+                       "T <- T 'q' / '1'\nP <- 'a'+\n") co-n "pf-gb0"))
+         (i-gb0a (cat "1" (rep "+1" 2042) ";" (rep "a" 20000) (rep "1" 10)))
+         (i-gb0b (cat "1:" (rep "1" 2100) (rep "+1" 1991) ";" (rep "a" 20000) (rep "1" 10)))
+         (_r-gb0a (parse-steps-ok g-gb0 i-gb0a po-off16 (len i-gb0a) 95000 "pf-gb0a"))
+         (_r-gb0b (parse-steps-ok g-gb0 i-gb0b po-off16 (len i-gb0b) 130000 "pf-gb0b"))
+         ;; LR commit preserves same-SCC ancestor pep (both memo=t and LRC memo=nil).
+         (g-pep1 (compile-ok
+                   (cat "S <- A '!' / B\nA <- A ^ 'b' / B 'z' / 'a'\n"
+                        "B <- B 'c' / A / 'a'\n") co-n "pf-pep1"))
+         (g-pep2 (compile-ok
+                   (cat "E <- E 'q' / A '!' / B\nA <- A ^ 'b' / B 'z' / 'a'\n"
+                        "B <- B 'c' / A / 'a'\n") co-n "pf-pep2"))
+         (_r-p1 (parse-steps-ok g-pep1 "ab" dpo 2 200 "pf-pep-memo"))
+         (_r-p2 (parse-steps-ok g-pep2 "ab" po-off 2 200 "pf-pep-lrc"))
+         ;; Precomputed OP_END flags at code[4] (bit0=lr, bit1=memo).
+         (g-f0 (compile-ok "S <- 'a'\n" co-n "pf-f0"))
+         (g-f2 (compile-ok "S <- A A\nA <- 'a'\n" co-n "pf-f2")))
+    (progn
+      (assert! (fx= (fx- (cdr r-l20) (cdr r-l14)) (fx- (cdr r-l14) (cdr r-l8)))
+        "pf LR-vs-LR exact linear slope")
+      (assert! (fx= (cdr r-l20) (cdr r-l20m)) "pf LR-vs-LR nil vs m16 parity")
+      (match (peg/peg-find-all-opts g-sh i-sh po-d4)
+        ((r/Err e) (fail! (cat "pf sh find-all err: " (peg/peg-format-error e))))
+        ((r/Ok xs) (assert! (fx= (length xs) 1) "pf sh find-all count=1")))
+      (assert! (equal (res-sig (peg/peg-parse-opts g-dp (nest-parens 10) po-d4))
+                      "LIM:limit: max-ast-depth exceeded")
+        "pf real deep AST still enforces max-ast-depth")
+      (assert! (fx= (i32-vec-ref (vm/peggrammar-code g-f0) 4) 0) "pf flags=0 non-LR")
+      (assert! (fx= (i32-vec-ref (vm/peggrammar-code g-f2) 4) 2) "pf flags=2 memo")
+      (assert! (fx= (i32-vec-ref (vm/peggrammar-code g-lrlr) 4) 3) "pf flags=3 LR")
+      0)))
+
+;; Inserts i..n entries into lrc to verify lmax compaction bound directly.
+(def- fill-lrc-loop ((v !i32-vec) (rlr i32-vec) (i i64) (n i64) (spos0 i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (fill-lrc-loop (lrc/lrc-insert! v rlr spos0 i 0 0 (fx+ i 1) 0 0)
+      rlr (fx+ i 1) n spos0)))
+
+;; Priority, deadzone, diagnostic ! isolation, and large capture-count mask checks.
+(def- test-priority-diag-and-masks () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         (co-off (peg/pegcompileopts-with-optimize dco nil))
+         (co-n (peg/pegcompileopts-with-capture-mode co-off 'none))
+         (lim16 (peg/peglimits-with-max-steps
+                  (peg/peglimits-with-max-memo-entries dlim 16) 500000))
+         (po-m16 (peg/pegparseopts-with-limits dpo lim16))
+         (po-off16 (peg/pegparseopts-with-memo po-m16 nil))
+         (po-off (peg/pegparseopts-with-memo dpo nil))
+         ;; Failed LR entries must not evict higher-work LR E.
+         (g-flr (compile-ok
+                  (cat "S <- S 'z' / Pad* E\nPad <- Pad 'x' / 'p'\n"
+                       "E <- E 'q' / '(' E (!Bad 'w')* ')' / '1'\n"
+                       "Bad <- Bad 'q' / 'y'\n") co-n "pdm-flr"))
+         (i-flr (cat (rep "p" 2500) (rep "(" 14) "1" (rep (cat (rep "w" 256) ")") 14)))
+         (_r-flr (parse-steps-ok g-flr i-flr po-off16 (len i-flr) 220000 "pdm-flr"))
+         ;; vm-store-ret! replay-skip reuses existing replay pointer under max-nodes=3.
+         (lim3 (peg/peglimits-with-max-nodes dlim 3))
+         (co3 (peg/pegcompileopts-with-capture-mode
+                (peg/pegcompileopts-with-optimize
+                  (peg/pegcompileopts-with-limits dco lim3) nil) 'auto))
+         (po3-off (peg/pegparseopts-with-memo (peg/pegparseopts-with-limits dpo lim3) nil))
+         (g-rep (compile-ok
+                  (cat "E <- E 'z' / &W1 &W1 'b'+ 'aaa'\nW1 <- 'b'+ W2 / W2\n"
+                       "W2 <- <a: 'a'> <b: 'a'> <c: 'a'>\n") co3 "pdm-rep"))
+         (i-rep (cat (rep "b" 500) "aaa"))
+         (r-rep (parse-steps-ok g-rep i-rep po3-off (len i-rep) 4000 "pdm-rep"))
+         ;; Dead-zone m1 prevents mid-growth LR victims crowding non-LR P.
+         (g-dzm (compile-ok
+                  (cat "E <- E '+' T / 'p' P\nT <- T 'q' / '1'\nP <- 'a'+\n")
+                  co-n "pdm-dzm"))
+         (i-dzm (cat "p" (rep "a" 25000) (rep "+1" 2500)))
+         (_r-dzm (parse-steps-ok g-dzm i-dzm po-m16 (len i-dzm) 125000 "pdm-dzm"))
+         ;; Fast-pass ! shares memo with outside !.
+         (g-shn (compile-ok "S <- !P 'z' / P / 'a'+\nP <- 'a'+ '!'\n" co-n "pdm-shn"))
+         (r-shn (parse-steps-ok g-shn (rep "a" 5000) dpo 5000 25000 "pdm-shn"))
+         ;; Diag non-LR and LR probes inside ! must hit pep=-1 / (-1 - pep).
+         (g-dn (compile-ok
+                 (cat "S <- !P 'a' / 'b'\n"
+                      "P <- '(' P ')' 'x' / '(' P ')' 'y' / 'q'\n") co-n "pdm-dn"))
+         (g-dt5 (compile-ok "S <- !P 'x' / P 'z'\nP <- 'a'+ 'b'?\n" co-n "pdm-dt5"))
+         (g-dl (compile-ok
+                 (cat "S <- !E 'a' / 'b'\n"
+                      "E <- E 'q' / '(' E ')' 'x' / '(' E ')' 'y' / 'q'\n") co-n "pdm-dl"))
+         ;; 24-bit capture-count mask (131,072 children => cc = 262,144, bit 18 set).
+         (g-cc-nonlr (compile-ok "S <- &Big Big\nBig <- <a: 'a'>+\n" co-off "pdm-cc-nonlr"))
+         (g-cc-lr (compile-ok "E <- E 'z' / &Big Big\nBig <- <a: 'a'>+\n" co-off "pdm-cc-lr"))
+         (i-128k (rep "a" 131072))
+         ;; Epoch-0 lookahead preservation across LR growth (E <- &E &P E 'a' / 'a').
+         (g-la (compile-ok "E <- &E &P E 'a' / 'a'\nP <- [a]+\n" co-off "pdm-la"))
+         (r-la256 (parse-steps-ok g-la (rep "a" 256) po-off 256 15000 "pdm-la-256"))
+         (r-la512 (parse-steps-ok g-la (rep "a" 512) po-off 512 20000 "pdm-la-512"))
+         (r-la1k (parse-steps-ok g-la (rep "a" 1024) po-off 1024 30000 "pdm-la-1024"))
+         (r-la1k-on (parse-steps-ok g-la (rep "a" 1024) dpo 1024 30000 "pdm-la-1024-on"))
+         ;; Direct unit checks for lmax compaction bound & stale victim skip.
+         (rlr1 (i32-vec-make 2 0))
+         (v-cap (fill-lrc-loop (lrc/make-lrc t 16) rlr1 0 2100 0))
+         ((st-t !i32-vec) (i32-vec-set (i32-vec-make 45 0) 36 10))
+         ((mm-t !i32-vec) (i32-vec-set (i32-vec-make 12 -1) 0 5))
+         (v-sp (lrc/lrc-spill-victim! (lrc/make-lrc t 16) mm-t rlr1 st-t 0 12 0 0)))
+    (progn
+      (assert! (fx<= (cdr r-rep) 4000) (cat "pdm-rep steps=" (str (cdr r-rep))))
+      (assert! (fx< (cdr r-shn) 25000) (cat "pdm-shn steps=" (str (cdr r-shn))))
+      (assert-err-exact! g-dn (nest-parens 22) dpo 0 "'b'" "pdm-dn")
+      (assert-err-exact! g-dt5 "aaaaaaaaaa" dpo 10 "'b'" "pdm-dt5")
+      (assert-err-exact! g-dl (nest-parens 22) dpo 0 "'b'" "pdm-dl")
+      (match (peg/peg-parse-opts g-cc-nonlr i-128k dpo)
+        ((r/Err e) (fail! (cat "pdm-cc-nonlr err: " (peg/peg-format-error e))))
+        ((r/Ok nd) (assert! (fx= (vec-len (peg/pegnode-children nd)) 131072)
+                     "pdm-cc-nonlr 131072 children preserved")))
+      (match (peg/peg-parse-opts g-cc-lr i-128k po-off)
+        ((r/Err e) (fail! (cat "pdm-cc-lr err: " (peg/peg-format-error e))))
+        ((r/Ok nd) (assert! (fx= (vec-len (peg/pegnode-children nd)) 131072)
+                     "pdm-cc-lr 131072 children preserved")))
+      (assert! (equal (car r-la1k) (car r-la1k-on)) "pdm-la AST parity")
+      (assert! (fx= (fx- (cdr r-la1k) (cdr r-la512))
+                    (fx* (fx- (cdr r-la512) (cdr r-la256)) 2))
+        "pdm-la exact linear slope")
+      (assert! (fx<= (i32-vec-ref v-cap 1) (i32-vec-ref v-cap 2)) "pdm lmax bound")
+      (assert! (fx= (i32-vec-ref v-sp 1) 0) "pdm stale victim vp<spos0 skipped")
+      0)))
+
+;; Helpers for unit & end-to-end regression tests.
+(def- mk-w-arms ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-w-arms (fx+ i 1) n (strbuf-push-str! sb (cat "W" (str i) " / ")))))
+
+(def- mk-w-rules ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-w-rules (fx+ i 1) n (strbuf-push-str! sb (cat "W" (str i) " <- 'z'\n")))))
+
+(def- mk-w-ref ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-w-ref (fx+ i 1) n (strbuf-push-str! sb (cat " W" (str i))))))
+
+(def- fill-lrc-tier ((v !i32-vec) (rlr i32-vec) (i i64) (n i64) (pos i64) (rid i64)
+                     (pep i64) (ccw i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (fill-lrc-tier
+      (lrc/lrc-insert! v rlr 0 (if (fx< pos 0) (fx+ i 1) pos) rid
+        (if (fx< pep 0) i pep) (fx+ i 2) 0 ccw)
+      rlr (fx+ i 1) n pos rid pep ccw)))
+
+(def- count-lrc-pos ((v &i32-vec) (eb i64) (e i64) (end i64) (want i64) (acc i64)) -> i64
+  (if (fx>= e end) acc
+    (count-lrc-pos v eb (fx+ e 7) end want
+      (if (fx= (i32-vec-ref v (fx+ eb e)) want) (fx+ acc 1) acc))))
+
+(def- count-lrc-rid ((v &i32-vec) (eb i64) (e i64) (end i64) (want i64) (acc i64)) -> i64
+  (if (fx>= e end) acc
+    (count-lrc-rid v eb (fx+ e 7) end want
+      (if (fx= (i32-vec-ref v (fx+ (fx+ eb e) 1)) want) (fx+ acc 1) acc))))
+
+(def- count-lrc-ccw ((v &i32-vec) (eb i64) (e i64) (end i64) (want i64) (acc i64)) -> i64
+  (if (fx>= e end) acc
+    (count-lrc-ccw v eb (fx+ e 7) end want
+      (if (fx= (i32-vec-ref v (fx+ (fx+ eb e) 5)) want) (fx+ acc 1) acc))))
+
+;; Fast LRC unit pins: bounds, tiering, shift-24 priority, pep copy, growth retention.
+(def- test-lrc-unit-pins () -> i64
+  (let* ((rlr2 (i32-vec-set (i32-vec-make 2 0) 1 1))
+         (empty-len (i32-vec-len (lrc/make-lrc nil 65536)))
+         ;; lrc-pop-to! with base=-1 is a no-op; base=0 clears llen and max-pos.
+         ((v0 !i32-vec) (lrc/lrc-insert! (lrc/make-lrc t 16) rlr2 0 5 1 0 6 0 0))
+         ((v1 !i32-vec) (lrc/lrc-pop-to! v0 -1))
+         (len-neg (i32-vec-ref v1 1))
+         (mp-neg (i32-vec-ref v1 4))
+         ((v2 !i32-vec) (lrc/lrc-pop-to! v1 0))
+         (len-z (i32-vec-ref v2 1))
+         (mp-z (i32-vec-ref v2 4))
+         ;; Origin tier-33 exact budget/4 cap (256 of 600 kept).
+         ((vk0 !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 600 0 0 -1 0))
+         ((vk1 !i32-vec) (fill-lrc-tier vk0 rlr2 0 1449 -1 1 -1 (fxshl 6 24)))
+         (kb (fx+ 7 (i32-vec-ref vk1 0)))
+         (k33-kept (count-lrc-pos vk1 kb 0 (i32-vec-ref vk1 1) 0 0))
+         ;; Equal-lw LR (rid=1, lw=5 -> tier 6) beats non-LR (rid=0, lw=5 -> tier 5).
+         ((vt0 !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 900 -1 1 -1 (fxshl 5 24)))
+         ((vt1 !i32-vec) (fill-lrc-tier vt0 rlr2 0 1149 -1 0 -1 (fxshl 5 24)))
+         (tb (fx+ 7 (i32-vec-ref vt1 0)))
+         (lr-kept (count-lrc-rid vt1 tb 0 (i32-vec-ref vt1 1) 1 0))
+         ;; Work shift bit-24 extraction (lw=1 at bit 24 beats lw=0 across compaction).
+         ((vw0 !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 1000 -1 0 0 (fxshl 1 24)))
+         ((vw1 !i32-vec) (fill-lrc-tier vw0 rlr2 1000 2049 -1 0 0 0))
+         (wb (fx+ 7 (i32-vec-ref vw1 0)))
+         (w1-kept (count-lrc-ccw vw1 wb 0 (i32-vec-ref vw1 1) (fxshl 1 24) 0))
+         ;; lrc-compact-copy preserves non-zero pep across compaction (pep=7 hits, 0 misses).
+         ((vp0 !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 2049 -1 1 7 0))
+         (pep7-hit (lrc/lrc-probe vp0 2000 1 7))
+         (pep0-miss (lrc/lrc-probe vp0 2000 1 0))
+         ;; High max-memo cap (524288) retains key 0 after 70,000 inserts without compacting.
+         ((v70 !i32-vec) (fill-lrc-loop (lrc/make-lrc t 100000) rlr2 0 70000 -1))
+         (k0-hit (lrc/lrc-probe v70 0 0 0))
+         ;; Rehash & compact preserve gb (including gb==0) & m1; reset0 clears both.
+         ((vr0 !i32-vec) (i32-vec-set (i32-vec-set (lrc/make-lrc t 16) 3 0) 5 77))
+         ((vr1 !i32-vec) (fill-lrc-tier vr0 rlr2 0 70 -1 0 -1 0))
+         (rh-gb (i32-vec-ref vr1 3))
+         (rh-m1 (i32-vec-ref vr1 5))
+         ((vr2 !i32-vec) (fill-lrc-tier vr1 rlr2 70 2060 -1 1 -1 (fxshl 6 24)))
+         (cp-gb0 (i32-vec-ref vr2 3))
+         (cp-m1 (i32-vec-ref vr2 5))
+         ((vr3 !i32-vec) (lrc/lrc-reset0! vr2))
+         (rs-gb (i32-vec-ref vr3 3))
+         (rs-m1 (i32-vec-ref vr3 5))
+         ;; Compact preserves gb>0 low-work prefix against high-work entries.
+         ((vg0 !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 10 -1 0 -1 0))
+         ((vg1 !i32-vec) (i32-vec-set vg0 3 70))
+         ((vg2 !i32-vec) (fill-lrc-tier vg1 rlr2 10 2060 -1 1 -1 (fxshl 10 24)))
+         (gb-kept (count-lrc-rid vg2 (fx+ 7 (i32-vec-ref vg2 0)) 0
+                    (i32-vec-ref vg2 1) 0 0))
+         ;; lrc-spill-off! & lrc-spill-victim! dead-zone invalidation & drop.
+         ((st-d !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 45 0) 36 0) 38 20))
+         ((mm-e !i32-vec) (i32-vec-make 12 -1))
+         ((ld0 !i32-vec) (i32-vec-set (lrc/make-lrc t 16) 5 1))
+         (dz-off (lrc/memo-pick-off mm-e 0 5 0 0))
+         ((ld1 !i32-vec) (lrc/lrc-spill-off! ld0 mm-e rlr2 st-d dz-off 5 0 0 6 0 0))
+         (dz-clr (i32-vec-ref ld1 5))
+         ((mm-v !i32-vec) (i32-vec-set (i32-vec-make 12 -1) 0 5))
+         ((ld2 !i32-vec) (i32-vec-set (lrc/make-lrc t 16) 5 1))
+         ((ld3 !i32-vec) (lrc/lrc-spill-victim! ld2 mm-v rlr2 st-d 0 25 1 0))
+         (dz-drp (i32-vec-ref ld3 1))
+         ;; lr-grow-lrc! unit checks: m1, gb set, pop pos>spos0, keep (pos==spos0, pep==0).
+         ((st-mt !i32-vec) (i32-vec-set (i32-vec-make 45 0) 6 -17))
+         ((st-mn !i32-vec) (i32-vec-set (i32-vec-make 45 0) 6 -1))
+         ((lg-m !i32-vec) (lrc/lr-grow-lrc! (lrc/make-lrc t 16) st-mt 35 -1 42))
+         (lg-m1 (i32-vec-ref lg-m 5))
+         ((lg-n0 !i32-vec) (lrc/lrc-insert! (lrc/make-lrc t 16) rlr2 0 1 0 0 2 0 0))
+         ((lg-n1 !i32-vec) (lrc/lr-grow-lrc! lg-n0 st-mn 35 -1 2))
+         (lg-gb (i32-vec-ref lg-n1 3))
+         ((lg-n2 !i32-vec) (lrc/lrc-insert! lg-n1 rlr2 0 3 0 0 4 0 (fxshl 5 24)))
+         ((lg-n2a !i32-vec) (lrc/lrc-insert! lg-n2 rlr2 0 3 1 0 4 0 (fxshl 6 24)))
+         ((lg-n2b !i32-vec) (lrc/lrc-insert! lg-n2a rlr2 0 0 1 0 9 0 0))
+         ((lg-n2c !i32-vec) (lrc/lrc-insert! lg-n2b rlr2 0 0 0 -1 9 0 0))
+         ((lg-n2d !i32-vec) (lrc/lrc-insert! lg-n2c rlr2 0 0 1 5 9 0 0))
+         ((lg-n3 !i32-vec) (lrc/lr-grow-lrc! lg-n2d st-mn 35 2 4))
+         (lg-pop (i32-vec-ref lg-n3 1))
+         (lg-gb2 (i32-vec-ref lg-n3 3))
+         (lg-kept-ep0 (lrc/lrc-probe lg-n3 0 1 0))
+         (lg-kept-epm1 (lrc/lrc-probe lg-n3 0 0 -1))
+         (lg-kept-w6 (lrc/lrc-probe lg-n3 3 1 0))
+         (lg-drop-w5 (lrc/lrc-probe lg-n3 3 0 0))
+         (lg-drop-ep5 (lrc/lrc-probe lg-n3 0 1 5))
+         ;; replay-max-w dynamic formula & empty-seed LR fail (fs-send == 0).
+         (rw0 (lrc/replay-max-w 0))
+         (rw1 (lrc/replay-max-w 1572874))
+         (rw2 (lrc/replay-max-w 2000000))
+         (dco (peg/default-compile-opts))
+         (co-off (peg/pegcompileopts-with-optimize dco nil))
+         (dpo (peg/default-parse-opts))
+         (po-pfx (peg/pegparseopts-with-full-match dpo nil))
+         (g-es (compile-ok "E <- E 'a' / !E ''\n" co-off "up-es"))
+         (_es0 (parse-steps-ok g-es "" dpo 0 200 "up-es-empty"))
+         (_es1 (parse-steps-ok g-es "b" po-pfx 0 200 "up-es-pfx")))
+    (progn
+      (assert! (fx= empty-len 0) "up non-LR make-lrc=0")
+      (assert! (and (fx= len-neg 7) (fx= mp-neg 5))
+        "up pop-to! base=-1 no-op preserves max-pos")
+      (assert! (and (fx= len-z 0) (fx= mp-z -1)) "up pop-to! base=0 clears")
+      (assert! (fx= k33-kept 256) (cat "up k33 exact 256 got=" (str k33-kept)))
+      (assert! (fx= lr-kept 900) (cat "up equal-lw LR tiebreak got=" (str lr-kept)))
+      (assert! (fx= w1-kept 1000) (cat "up shift-24 work priority got=" (str w1-kept)))
+      (assert! (and (fx>= pep7-hit 0) (fx= pep0-miss -1)) "up compact-copy preserves pep")
+      (assert! (fx>= k0-hit 0) "up 524288 lmax retains key 0 at 70000 inserts")
+      (assert! (and (fx= rh-gb 0) (fx= rh-m1 77)) "up rehash keeps gb & m1")
+      (assert! (and (fx= cp-gb0 0) (fx= cp-m1 77)) "up compact keeps gb==0 & m1")
+      (assert! (and (fx= rs-gb -1) (fx= rs-m1 -1)) "up reset0 clears gb & m1")
+      (assert! (fx= gb-kept 10) "up compact preserves gb>0 low-work prefix")
+      (assert! (fx= dz-clr -1) "up empty-slot m1<pos<os0 clears m1")
+      (assert! (fx= dz-drp 0) "up dead-zone drops m1<vp<os0 when pos>=os0")
+      (assert! (and (fx= lg-m1 42) (fx= lg-gb 7) (fx= lg-pop 28) (fx= lg-gb2 28)
+                    (fx>= lg-kept-ep0 0) (fx>= lg-kept-epm1 0) (fx>= lg-kept-w6 0)
+                    (fx= lg-drop-w5 -1) (fx= lg-drop-ep5 -1))
+        "up lr-grow-lrc! keeps ep0/ep-1/w>=6 and drops w<6/ep>0")
+      (assert! (fx= rw0 192) "up replay-max-w(0)=192")
+      (assert! (fx= rw1 1179657) "up replay-max-w(1572874)=1179657")
+      (assert! (fx= rw2 1500003) "up replay-max-w(2000000)=1500003")
+      0)))
+
+;; End-to-end work-weighted lookahead, dead-zone invalidation, diag fallback, 410k replay.
+(def- test-lookahead-deadzone-diag-replay () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         ;; Positive-lookahead 1-byte LR match vs 1100 LR W per level (depth 12).
+         (lim-la (peg/peglimits-with-max-steps
+                   (peg/peglimits-with-max-memo-entries dlim 16) 5000000))
+         (co-la (peg/pegcompileopts-with-capture-mode
+                  (peg/pegcompileopts-with-optimize
+                    (peg/pegcompileopts-with-limits dco lim-la) nil) 'none))
+         (po-la-nil (peg/pegparseopts-with-memo
+                      (peg/pegparseopts-with-limits dpo lim-la) nil))
+         (po-la-m16 (peg/pegparseopts-with-limits dpo lim-la))
+         (g-la (compile-ok
+                 (cat "S <- S 'z' / Pad* P .*\n"
+                      "Pad <- Pad 'x' / 'pp'\n"
+                      "P <- P 'q' / &('(' P Rest) '(' / '1'\n"
+                      "Rest <- '(' Rest ')' W* / '1'? ')' W*\n"
+                      "W <- W 'x' / 'ww'\n") co-la "e2e-la"))
+         (i-la (cat (rep "pp" 2040) (rep "(" 12) "1" (rep (cat ")" (rep "ww" 1100)) 12)))
+         (r-laa (parse-steps-ok g-la i-la po-la-nil (len i-la) 400000 "e2e-la-nil"))
+         (r-lab (parse-steps-ok g-la i-la po-la-m16 (len i-la) 400000 "e2e-la-m16"))
+         ;; Dead-zone invalidation at default max-memo (m1 < pos < os0 via &E 'a' Mid '!').
+         (lim-dz (peg/peglimits-with-max-steps dlim 5000000))
+         (co-dz (peg/pegcompileopts-with-capture-mode
+                  (peg/pegcompileopts-with-optimize
+                    (peg/pegcompileopts-with-limits dco lim-dz) nil) 'none))
+         (po-dz (peg/pegparseopts-with-limits dpo lim-dz))
+         (g-dz (compile-ok
+                 (cat "E <- E Tail / &E 'a' Mid '!' / 'a'\n"
+                      "Tail <- [()1w]+\n"
+                      "Mid <- '(' Mid W* ')' 'x' / '(' Mid W* ')' / '1'\n"
+                      "W <- " (mk-w-arms 0 64 (strbuf-new 256)) "'w'\n"
+                      (mk-w-rules 0 64 (strbuf-new 512))
+                      "Q <-" (mk-w-ref 0 64 (strbuf-new 256)) "\n") co-dz "e2e-dz"))
+         (i-dz (cat "a" (rep "(" 18) "1" (rep (cat (rep "w" 32) ")") 18)))
+         (r-dz (parse-steps-ok g-dz i-dz po-dz (len i-dz) 200000 "e2e-dz"))
+         ;; Diag-pass shared-! fallback on LIM under tight step budget.
+         (lim-dg (peg/peglimits-with-max-steps dlim 15000))
+         (co-dg (peg/pegcompileopts-with-capture-mode
+                  (peg/pegcompileopts-with-optimize
+                    (peg/pegcompileopts-with-limits dco lim-dg) nil) 'none))
+         (po-dg (peg/pegparseopts-with-limits dpo lim-dg))
+         (g-dg (compile-ok "S <- !P 'x' / P 'z'\nP <- A+\nA <- 'a'\n" co-dg "e2e-dg"))
+         (i-dg (cat (rep "a" 2000) "q"))
+         (g-dg2 (compile-ok
+                  "S <- !P 'x' / !('a'+ 'y') P 'z'\nP <- A+\nA <- 'a'\n" co-dg "e2e-dg2"))
+         ;; Dynamic replay budget: 410,000-child shallow AST (depth 2) in parse & find-all.
+         (co-fl (peg/pegcompileopts-with-optimize dco nil))
+         (g-fl (compile-ok "E <- E '+' <n: '1'> / <n: '1'>\n" co-fl "e2e-flat"))
+         (i-fl (cat "1" (rep "+1" 409999)))
+         (i-fl2 (cat "1" (rep "+1" 262145)))
+         ;; Fused positive-lookahead BackCommit exact steps, AST & rem==1 boundary.
+         (g-bc (compile-ok "S <- &Key Key\nKey <- <k: 'a'+>\n" co-fl "e2e-bc"))
+         (r-bc (parse-steps-ok g-bc "aa" dpo 2 50 "e2e-bc"))
+         (po-bc-11 (peg/pegparseopts-with-limits dpo
+                     (peg/peglimits-with-max-steps dlim 11)))
+         ;; Exact LR step accounting on cache hit & diag ! probe kp=-1.
+         (co-n (peg/pegcompileopts-with-capture-mode co-fl 'none))
+         (g-st2 (compile-ok "E <- E '+' '1' / '1'\n" co-n "e2e-st2"))
+         (r-st2 (parse-steps-ok g-st2 "1+1" (peg/pegparseopts-with-memo dpo nil)
+                  3 50 "e2e-st2"))
+         (g-kp (compile-ok
+                 (cat "S <- !P 'a' / P 'z'\n"
+                      "P <- '(' P ')' 'x' / '(' P ')' 'y' / 'a'+ 'b'?\n") co-fl "e2e-kp"))
+         ;; Outermost LR exit reset0 prevents stale high-work crowding on head/nonhead/fail.
+         (lim-r0 (peg/peglimits-with-max-steps
+                   (peg/peglimits-with-max-memo-entries dlim 16) 1200000))
+         (co-r0 (peg/pegcompileopts-with-capture-mode
+                  (peg/pegcompileopts-with-optimize
+                    (peg/pegcompileopts-with-limits dco lim-r0) nil) 'none))
+         (po-r0 (peg/pegparseopts-with-memo
+                  (peg/pegparseopts-with-limits dpo lim-r0) nil))
+         (g-r0h (compile-ok
+                  (cat "S <- E1 ';' E2\nE1 <- E1 '+' '1' / H (',' H)*\n"
+                       "H <- 'h'+\nE2 <- 'p' P '!' / E2 '+' '1' / 'p' P W*\n"
+                       "P <- 'a'+\nW <- 'ww'\n") co-r0 "e2e-r0h"))
+         (g-r0n (compile-ok
+                  (cat "S <- A ';' E2\nA <- H (',' H)* '+' '1' / A 'z'\n"
+                       "H <- 'h'+\nE2 <- 'p' P '!' / E2 '+' '1' / 'p' P W*\n"
+                       "P <- 'a'+\nW <- 'ww'\n") co-r0 "e2e-r0n"))
+         (g-r0f (compile-ok
+                  (cat "S <- Bad / 'h'+ (',' 'h'+)* '+' '1' ';' E2\n"
+                       "Bad <- H (',' H)* '!' / Bad 'z'\nH <- 'h'+\n"
+                       "E2 <- 'p' P '!' / E2 '+' '1' / 'p' P W*\n"
+                       "P <- 'a'+\nW <- 'ww'\n") co-r0 "e2e-r0f"))
+         (i-r0-hd (cat (rep "h" 200) (rep (cat "," (rep "h" 200)) 1039) "+1;p"
+                       (rep "a" 110) (rep "ww" 1020) (rep "+1" 1200)))
+         (r-r0h (parse-steps-ok g-r0h i-r0-hd po-r0 (len i-r0-hd) 480000 "e2e-r0h"))
+         (r-r0n (parse-steps-ok g-r0n i-r0-hd po-r0 (len i-r0-hd) 480000 "e2e-r0n"))
+         (r-r0f (parse-steps-ok g-r0f i-r0-hd po-r0 (len i-r0-hd) 900000 "e2e-r0f")))
+    (progn
+      (assert! (fx< (cdr r-laa) 400000) "e2e pos-lookahead 1-byte LR nil linear")
+      (assert! (fx< (cdr r-lab) 400000) "e2e pos-lookahead 1-byte LR m16 linear")
+      (assert! (fx< (cdr r-dz) 200000) "e2e dead-zone invalidation linear")
+      (assert-err-exact! g-dg i-dg po-dg 2000 "'z'" "e2e-dg-fallback")
+      (assert-err-exact! g-dg2 i-dg po-dg 2000 "'z'" "e2e-dg2-sup")
+      (assert-err-exact! g-kp (cat (rep "(" 18) "aaaa" (rep ")" 18)) dpo 23 "'x'" "e2e-kp")
+      (match (peg/peg-parse-opts g-fl i-fl dpo)
+        ((r/Err e) (fail! (cat "e2e flat parse err: " (peg/peg-format-error e))))
+        ((r/Ok nd) (assert! (fx= (vec-len (peg/pegnode-children nd)) 410000)
+                     "e2e flat parse 410000 kids")))
+      (match (peg/peg-find-all-opts g-fl i-fl2 dpo)
+        ((r/Err e) (fail! (cat "e2e flat find-all err: " (peg/peg-format-error e))))
+        ((r/Ok xs)
+         (progn
+           (assert! (fx= (length xs) 1) "e2e flat find-all 1 match")
+           (assert! (fx= (vec-len (peg/pegnode-children (car xs))) 262146)
+             "e2e flat find-all 262146 kids"))))
+      (assert! (fx= (cdr r-bc) 14) (cat "e2e bc exact steps=" (str (cdr r-bc))))
+      (assert! (equal (car r-bc) "(S 0..2 (k 0..2 \"aa\"))") "e2e bc exact AST")
+      (match (peg/peg-parse-opts g-bc "aa" po-bc-11)
+        ((r/Ok _) (fail! "e2e bc rem==1 must abort"))
+        ((r/Err e) (assert! (fx= (peg/pegerror-offset e) 2) "e2e bc rem==1 offset=2")))
+      (assert! (fx= (cdr r-st2) 16) (cat "e2e st2 exact steps=" (str (cdr r-st2))))
+      (assert! (fx< (cdr r-r0h) 480000) "e2e r0h reset0")
+      (assert! (fx< (cdr r-r0n) 480000) "e2e r0n reset0")
+      (assert! (fx< (cdr r-r0f) 900000) "e2e r0f reset0")
+      0)))
+
+;; Unit pins for lr-grow-lrc! lmax/4 cap, empty max-pos reset, and lr-pop-pep.
+(def- fill-origin-rids ((v !i32-vec) (rlr i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (fill-origin-rids (lrc/lrc-insert! v rlr 0 0 i 0 1 0 0) rlr (fx+ i 1) n)))
+
+(def- test-lrc-growth-and-pep-pins () -> i64
+  (let* ((rlr3 (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 1 1) 2 2))
+         ((st-mn !i32-vec) (i32-vec-set (i32-vec-make 67 0) 6 -1))
+         ;; lmax/4 cap: make-lrc(t,16) => lmax=14336, cap=3584 (512 entries).
+         ((vc0 !i32-vec) (i32-vec-set (lrc/make-lrc t 16) 3 0))
+         ((vc1 !i32-vec) (fill-origin-rids vc0 rlr3 0 600))
+         ((vc2 !i32-vec) (lrc/lr-grow-lrc! vc1 st-mn 35 2 4))
+         (cap-len (i32-vec-ref vc2 1))
+         (cap-gb (i32-vec-ref vc2 3))
+         ;; Outer-over-inner keep order: newest rids (88..599) kept, oldest (0..87) dropped.
+         (keep-new (lrc/lrc-probe vc2 0 599 0))
+         (keep-edge (lrc/lrc-probe vc2 0 88 0))
+         (drop-old (lrc/lrc-probe vc2 0 0 0))
+         (drop-edge (lrc/lrc-probe vc2 0 87 0))
+         ;; Empty retention resets max-pos (lrc[4]) to -1.
+         ((ve0 !i32-vec) (i32-vec-set (lrc/make-lrc t 16) 3 0))
+         ((ve1 !i32-vec) (lrc/lrc-insert! ve0 rlr3 0 5 0 0 6 0 0))
+         (mp-pre (i32-vec-ref ve1 4))
+         ((ve2 !i32-vec) (lrc/lr-grow-lrc! ve1 st-mn 35 2 4))
+         (len-empty (i32-vec-ref ve2 1))
+         (mp-empty (i32-vec-ref ve2 4))
+         ;; lr-pop-pep direct pins: idx<35, pos<spos, diff-SCC skip, pos>spos skip, hit.
+         ;; Frame0 @35: rid=1(scc=1), pos=4, ep=11. Frame1 @43: rid=2(scc=2), pos=4, ep=22.
+         ;; Frame2 @51: rid=1(scc=1), pos=7, ep=33.
+         ((lr0 !i32-vec) (i32-vec-make 64 0))
+         ((lr1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set lr0 35 1) 36 4) 41 11))
+         ((lr2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set lr1 43 2) 44 4) 49 22))
+         ((lr3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set lr2 51 1) 52 7) 57 33))
+         (p-oob (lrc/lr-pop-pep lr3 rlr3 4 1 27))
+         (p-lt (lrc/lr-pop-pep lr3 rlr3 5 1 43))
+         (p-skip-scc (lrc/lr-pop-pep lr3 rlr3 4 1 43))
+         (p-skip-gt (lrc/lr-pop-pep lr3 rlr3 4 1 51))
+         (p-hit-s2 (lrc/lr-pop-pep lr3 rlr3 4 2 43)))
+    (progn
+      (assert! (and (fx= cap-len 3584) (fx= cap-gb 3584))
+        (cat "gp lmax/4 cap got=" (str cap-len)))
+      (assert! (and (fx>= keep-new 0) (fx>= keep-edge 0)
+                    (fx= drop-old -1) (fx= drop-edge -1))
+        "gp lmax/4 keeps newest 512 entries (88..599) and drops oldest 88")
+      (assert! (and (fx= mp-pre 5) (fx= len-empty 0) (fx= mp-empty -1))
+        (cat "gp empty max-pos reset got=" (str mp-empty)))
+      (assert! (fx= p-oob 0) "gp pep idx<35")
+      (assert! (fx= p-lt 0) "gp pep pos<spos")
+      (assert! (fx= p-skip-scc 11) "gp pep skips diff SCC to ancestor 11")
+      (assert! (fx= p-skip-gt 11) "gp pep skips pos>spos and diff SCC to 11")
+      (assert! (fx= p-hit-s2 22) "gp pep direct hit scc=2 ep=22")
+      0)))
+
+;; LR cache and inline regressions: opt=t LR leaf preservation, post-origin work>=6
+;; retention, tag-7 fail-caching, outer-over-inner keep order, and growth lookahead.
+(def- test-lr-cache-and-inline-regressions () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         (co-off (peg/pegcompileopts-with-optimize dco nil))
+         (co-off-n (peg/pegcompileopts-with-capture-mode co-off 'none))
+         (co-off-r (peg/pegcompileopts-with-capture-mode co-off 'rules))
+         (po-off (peg/pegparseopts-with-memo dpo nil))
+         ;; Default opt=t preserves nontrivial leaf H inside LR body E.
+         (g-ol (compile-ok "E <- &E &H E 'a' / <base:'a'>\nH <- [a]+\n" dco "lr-opt-leaf"))
+         (i-ol (rep "a" 12288))
+         (r-ol (parse-steps-ok g-ol i-ol dpo 12288 300000 "lr-opt-leaf"))
+         (g-triv-on (compile-ok "E <- E T / T\nT <- [a-z]\n"
+                      (peg/pegcompileopts-with-capture-mode dco 'none) "lr-triv-on"))
+         ;; Post-origin epoch-0 lookahead retained during growth (memo=nil).
+         (g-poa (compile-ok "E <- &E &('a' H) E 'a' / 'a'\nH <- [a]+\n" co-off-n "lr-po-a"))
+         (i-po (rep "a" 8192))
+         (r-poa (parse-steps-ok g-poa i-po po-off 8192 200000 "lr-po-a"))
+         (g-pob (compile-ok
+                  "E <- &E &('a' H) E 'a' / 'a'\nH <- H <x:'a'> / <x:'a'>\n"
+                  co-off "lr-po-b"))
+         (r-pob (parse-steps-ok g-pob i-po po-off 8192 300000 "lr-po-b"))
+         ;; Shared trivial 1-byte leaf under opt=nil uses OP_CALL (not MEMO).
+         (g-tl-n (compile-ok "E <- E T / T\nT <- [a-z]\n" co-off-n "lr-tl-n"))
+         (g-tl-r (compile-ok "E <- E T / T\nT <- [a-z]\n" co-off-r "lr-tl-r"))
+         ;; Tag-4 fast push unwind on failure discards inner cap while preserving outer.
+         (g-t4f (compile-ok "S <- <p:'p'> (A / 'a')\nA <- <x:'a'> '!'\n" co-off "lr-t4f"))
+         (r-t4f (parse-steps-ok g-t4f "pa" po-off 2 50 "lr-t4f"))
+         ;; OP_LR_CALL tag-7 fail-caching under opt=nil, memo=nil.
+         (lim-t7f (peg/peglimits-with-max-steps dlim 35000))
+         (po-t7f (peg/pegparseopts-with-memo
+                   (peg/pegparseopts-with-limits dpo lim-t7f) nil))
+         (g-t7f (compile-ok "E <- Bad1 / E '+' '1' / 'a'+\nBad1 <- 'a'+ '!'\n"
+                  co-off-n "lr-t7f"))
+         (i-t7f (cat (rep "a" 2000) (rep "+1" 400)))
+         (r-t7f (parse-steps-ok g-t7f i-t7f po-t7f (len i-t7f) 25000 "lr-t7f"))
+         (g-t7fc (compile-ok "E <- Bad1 / E '+' '1' / <k:'a'+>\nBad1 <- <b:'a'+> '!'\n"
+                   co-off "lr-t7fc"))
+         (r-t7fc (parse-steps-ok g-t7fc "aaa+1" po-off 5 200 "lr-t7fc"))
+         ;; vm-lr-call! capture-bearing LRC hit + multi-rule capture parity.
+         (g-lchit (compile-ok "E <- W (E 'b' / 'b')\nW <- <k:''>\n" co-off "lr-lchit"))
+         (r-lchit (parse-steps-ok g-lchit "bb" po-off 2 200 "lr-lchit"))
+         (src-cr (cat "R0 <- R0 / ('a' R1 . / 'b' 'b' '(' / .)* / 'c'\n"
+                      "R1 <- R3 'a' / ('ba' [ab] '(' / <n1: R3> / '' .)? "
+                      "<c1: R3 'c' / <n0: R3> R0 R0 / [a-c]+ .> R2 / 'b'\n"
+                      "R2 <- R3 'b' / . / 'a'\nR3 <- .\n"))
+         (g-cr-off (compile-ok src-cr co-off-r "lr-cr-off"))
+         (g-cr-on (compile-ok src-cr (peg/pegcompileopts-with-capture-mode dco 'rules)
+                    "lr-cr-on"))
+         (s-cr-off (res-sig (peg/peg-parse-opts g-cr-off "(ab(bbababbbb" po-off)))
+         (s-cr-mem (res-sig (peg/peg-parse-opts g-cr-off "(ab(bbababbbb" dpo)))
+         (s-cr-on (res-sig (peg/peg-parse-opts g-cr-on "(ab(bbababbbb" dpo))))
+    (progn
+      (assert! (equal (car r-ol) "(E 0..12288 (base 0..1 \"a\"))") "lr-opt-leaf exact AST")
+      (assert! (fx< (cdr r-ol) 250000) (cat "lr-opt-leaf steps=" (str (cdr r-ol))))
+      (assert! (code-has-op? (vm/peggrammar-code g-ol) 0
+                 (i32-vec-len (vm/peggrammar-code g-ol)) 24)
+        "lr-opt-leaf keeps OP_LR_CALL under opt=t")
+      (assert! (and (not (code-has-op? (vm/peggrammar-code g-triv-on) 0
+                           (i32-vec-len (vm/peggrammar-code g-triv-on)) 24))
+                    (not (code-has-op? (vm/peggrammar-code g-triv-on) 0
+                           (i32-vec-len (vm/peggrammar-code g-triv-on)) 19)))
+        "lr-triv-on still inlines trivial leaf")
+      (assert! (fx< (cdr r-poa) 200000) (cat "lr-po-a steps=" (str (cdr r-poa))))
+      (assert! (fx< (cdr r-pob) 300000) (cat "lr-po-b steps=" (str (cdr r-pob))))
+      (assert! (code-has-op? (vm/peggrammar-code g-tl-n) 0
+                 (i32-vec-len (vm/peggrammar-code g-tl-n)) 19)
+        "lr-tl-n trivial leaf uses OP_CALL")
+      (assert! (not (code-has-op? (vm/peggrammar-code g-tl-r) 0
+                      (i32-vec-len (vm/peggrammar-code g-tl-r)) 19))
+        "lr-tl-r rules mode keeps OP_MEMO_CALL")
+      (assert! (equal (car r-t4f) "(S 0..2 (p 0..1 \"p\"))") "lr-t4f no leaked cap")
+      (assert! (fx< (cdr r-t7f) 25000) (cat "lr-t7f steps=" (str (cdr r-t7f))))
+      (assert! (equal (car r-t7fc) "(E 0..5 (k 0..3 \"aaa\"))") "lr-t7fc exact AST")
+      (assert! (equal (car r-lchit) "(E 0..2 (k 0..0 \"\") (k 0..0 \"\"))") "lr-lchit AST")
+      (assert! (and (equal s-cr-off s-cr-mem) (equal s-cr-off s-cr-on))
+        "lr-cr exact parity across memo/opt")
+      0)))
+
+;; Linear scaling under memo=nil cap eviction: outer-over-inner keep order & lookahead.
+(def- test-nomemo-eviction-linear () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         (lim-stk (peg/peglimits-with-max-stack-depth dlim 131072))
+         (co-stk (peg/pegcompileopts-with-capture-mode
+                   (peg/pegcompileopts-with-optimize
+                     (peg/pegcompileopts-with-limits dco lim-stk) nil) 'none))
+         (po-stk-on (peg/pegparseopts-with-limits dpo lim-stk))
+         (po-stk-nil (peg/pegparseopts-with-memo po-stk-on nil))
+         ;; Outer-over-inner keep order: right-recursive H inserts inner before outer.
+         (g-oi (compile-ok "E <- &E &('a' H) E 'a' / 'a'\nH <- 'a' H / 'a'\n"
+                 co-stk "oi-keep"))
+         (r-oi16 (parse-steps-ok g-oi (rep "a" 16384) po-stk-nil 16384 300000 "oi-16k"))
+         (r-oi24 (parse-steps-ok g-oi (rep "a" 24576) po-stk-nil 24576 450000 "oi-24k"))
+         (r-oi16-m (parse-steps-ok g-oi (rep "a" 16384) po-stk-on 16384 350000 "oi-16k-m"))
+         ;; Lookahead preservation across growth when base seed fills gb > lmax/4.
+         (lim-m16 (peg/peglimits-with-max-steps
+                    (peg/peglimits-with-max-memo-entries dlim 16) 1000000))
+         (co-la (peg/pegcompileopts-with-optimize
+                  (peg/pegcompileopts-with-limits dco dlim) nil))
+         (po-la-m16 (peg/pegparseopts-with-memo
+                      (peg/pegparseopts-with-limits dpo lim-m16) nil))
+         (po-la-nil (peg/pegparseopts-with-memo dpo nil))
+         (g-la (compile-ok "A <- &A &H A 'a' / &(P*) <n:'a'>\nH <- 'a'+\nP <- 'a' / 'b'\n"
+                 co-la "la-gb"))
+         (r-la8 (parse-steps-ok g-la (rep "a" 8192) po-la-m16 8192 260000 "la-gb-8k"))
+         (r-la8-m (parse-steps-ok g-la (rep "a" 8192) dpo 8192 260000 "la-gb-8k-m"))
+         (r-la20 (parse-steps-ok g-la (rep "a" 20000) po-la-nil 20000 560000 "la-gb-20k"))
+         ;; Retained capture offset (cs) across lrc-keep-loop replayed into final AST.
+         (g-kcs (compile-ok
+                  "E <- &E &('aa' H) E 'a' / E H / <p:'a'>\nH <- <x:'b'+> <y:'c'>\n"
+                  co-la "la-kcs"))
+         (i-kcs (cat "aa" (rep "b" 40) "c"))
+         (r-kcs-nil (parse-steps-ok g-kcs i-kcs po-la-nil (len i-kcs) 500 "la-kcs-nil"))
+         (r-kcs-on (parse-steps-ok g-kcs i-kcs dpo (len i-kcs) 500 "la-kcs-on")))
+    (progn
+      (assert! (equal (car r-oi16) (car r-oi16-m)) "oi-16k AST parity")
+      (assert! (fx< (cdr r-oi16) 290000) (cat "oi-16k steps=" (str (cdr r-oi16))))
+      (assert! (fx< (cdr r-oi24) 435000) (cat "oi-24k steps=" (str (cdr r-oi24))))
+      (assert! (equal (car r-la8) (car r-la8-m)) "la-gb-8k AST parity")
+      (assert! (fx< (cdr r-la8) 250000) (cat "la-gb-8k steps=" (str (cdr r-la8))))
+      (assert! (fx< (cdr r-la20) 550000) (cat "la-gb-20k steps=" (str (cdr r-la20))))
+      (assert! (equal (car r-kcs-nil) (car r-kcs-on)) "la-kcs replay AST parity")
+      (assert! (fx>= (string-find (car r-kcs-nil) "(y 42..43 \"c\")" 0) 0)
+        "la-kcs preserves exact capture offset across lrc-keep-loop")
+      0)))
+
+;; Deep canonical stack growth (>1024 frames), replay cap growth, fused BackCommit,
+;; mcap abort, and seeded cross-mode parity digest.
+(def- digest-step ((h i64) (s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) h
+    (let ((x (fxxor h (byte s i))))
+      (digest-step
+        (fxand (fxxor (fx* (fxand x 2147483647) 16777619) (fxshr x 17)) 1125899906842623)
+        s (fx+ i 1) n))))
+
+(def- seeded-digest-loop ((k i64) (lim-k i64) (s i64) (acc i64)
+                          (co-a peg/PegCompileOpts) (co-r peg/PegCompileOpts)
+                          (co-n peg/PegCompileOpts) (po-on peg/PegParseOpts)
+                          (po-off peg/PegParseOpts)) -> i64
+  (if (fx>= k lim-k) acc
+    (let* ((gp (gen-gram 0 4 s "")) (src (car gp)) (s1 (cdr gp))
+           (ip (gen-inp 0 (fx+ 5 (fxmod (fxshr s1 3) 14)) s1 (strbuf-new 24)))
+           (inp (car ip)) (s2 (cdr ip)))
+      (match (peg/peg-compile-opts src co-a)
+        ((r/Err _) (seeded-digest-loop (fx+ k 1) lim-k s2 acc co-a co-r co-n po-on po-off))
+        ((r/Ok ga)
+         (let* ((gr (compile-ok src co-r "sd-r"))
+                (gn (compile-ok src co-n "sd-n"))
+                (sa1 (res-sig (peg/peg-parse-opts ga inp po-on)))
+                (sa2 (res-sig (peg/peg-parse-opts ga inp po-off)))
+                (sr1 (res-sig (peg/peg-parse-opts gr inp po-on)))
+                (sr2 (res-sig (peg/peg-parse-opts gr inp po-off)))
+                (sn1 (res-sig (peg/peg-parse-opts gn inp po-on)))
+                (sn2 (res-sig (peg/peg-parse-opts gn inp po-off)))
+                (_a (if (or (is-lim? sa1) (is-lim? sa2)) 0
+                      (assert! (equal sa1 sa2) (cat "sd-a k=" (str k)))))
+                (_r (if (or (is-lim? sr1) (is-lim? sr2)) 0
+                      (assert! (equal sr1 sr2) (cat "sd-r k=" (str k)))))
+                (_n (if (or (is-lim? sn1) (is-lim? sn2)) 0
+                      (assert! (equal sn1 sn2) (cat "sd-n k=" (str k)))))
+                (h1 (digest-step (digest-step acc sa1 0 (len sa1)) sa2 0 (len sa2)))
+                (h2 (digest-step (digest-step h1 sr1 0 (len sr1)) sr2 0 (len sr2)))
+                (h3 (digest-step (digest-step h2 sn1 0 (len sn1)) sn2 0 (len sn2))))
+           (seeded-digest-loop (fx+ k 1) lim-k s2 h3 co-a co-r co-n po-on po-off)))))))
+
+(def- test-deep-stack-and-mutant-pins () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         (co-off (peg/pegcompileopts-with-optimize dco nil))
+         (co-n (peg/pegcompileopts-with-capture-mode co-off 'none))
+         (co-r (peg/pegcompileopts-with-capture-mode co-off 'rules))
+         (po-off (peg/pegparseopts-with-memo dpo nil))
+         ;; Deep canonical stack > 1024 frames (init-stk=6144): CALL, MEMO, LR, NOT.
+         (i-dp (nest-parens 1100))
+         (g-dp-c (compile-ok "S <- '(' A ')' / '1'\nA <- S\n" co-n "dp-c"))
+         (g-dp-lr (compile-ok "E <- E 'z' / '(' E ')' / '1'\n" co-n "dp-lr"))
+         (g-dp-not (compile-ok "S <- '(' S ')' / (!P 'y' / P 'z')\nP <- 'a'+ 'b'\n"
+                     co-n "dp-not"))
+         (_r-dc1 (parse-steps-ok g-dp-c i-dp po-off (len i-dp) 60000 "dp-c-off"))
+         (_r-dc2 (parse-steps-ok g-dp-c i-dp dpo (len i-dp) 60000 "dp-c-on"))
+         (_r-dl1 (parse-steps-ok g-dp-lr i-dp po-off (len i-dp) 60000 "dp-lr-off"))
+         (_r-dl2 (parse-steps-ok g-dp-lr i-dp dpo (len i-dp) 60000 "dp-lr-on"))
+         ;; Depth 511 puts OP_CHOICE kind=3 (!P) at exact sp=6144 (init-stk overflow).
+         (i-dnot (cat (rep "(" 511) "aaax" (rep ")" 511)))
+         (g-dp-not2 (compile-ok "S <- '(' S ')' / (!'q' 'y' / 'z')\n" co-n "dp-not2"))
+         (i-dnot2 (cat (rep "(" 511) "x" (rep ")" 511)))
+         ;; Exact max-stack-depth abort on deep choice/call/memo/LR.
+         (po-stk (peg/pegparseopts-with-limits dpo
+                   (peg/peglimits-with-max-stack-depth dlim 10)))
+         ;; vm-memo-cold! replay cap-log growth past init-cap=256 (140 replays = 280).
+         (g-cg (compile-ok (cat "S <-" (rep " B" 140) "\nB <- <x:''>\n") co-off "dp-cg"))
+         ;; vm-ret-cold! rc-ln==4 unrolled copy + vm-ret-fast-go! non-zero pos/clen.
+         (g-rf (compile-ok "S <- <pre:'a'> &Key &Key Key\nKey <- <k:'b'+>\n" co-off "dp-rf"))
+         (r-rf (parse-steps-ok g-rf "abb" dpo 3 50 "dp-rf"))
+         ;; Mandatory LR mcap abort (vm-abort 5).
+         (lim-m2 (peg/peglimits-with-max-nodes dlim 2))
+         (po-m2 (peg/pegparseopts-with-memo (peg/pegparseopts-with-limits dpo lim-m2) nil))
+         (g-m5 (compile-ok "E <- E <x:'a'> / <x:'a'>\n" co-off "dp-m5"))
+         ;; Seeded cross-mode parity digest across auto/rules/none x memo(t,nil).
+         (lim-sd (peg/peglimits-with-max-steps dlim 50000))
+         (co-sd-a (peg/pegcompileopts-with-optimize
+                    (peg/pegcompileopts-with-limits dco lim-sd) nil))
+         (co-sd-r (peg/pegcompileopts-with-capture-mode co-sd-a 'rules))
+         (co-sd-n (peg/pegcompileopts-with-capture-mode co-sd-a 'none))
+         (po-sd-on (peg/pegparseopts-with-limits dpo lim-sd))
+         (po-sd-off (peg/pegparseopts-with-memo po-sd-on nil))
+         (sd-dig (seeded-digest-loop 0 120 271828182 2166136261
+                   co-sd-a co-sd-r co-sd-n po-sd-on po-sd-off)))
+    (progn
+      (assert-err-exact! g-dp-not i-dnot dpo 514 "'b'" "dp-not")
+      (assert-err-exact! g-dp-not2 i-dnot2 dpo 511 "'y'" "dp-not2")
+      (match (peg/peg-parse-opts g-dp-not2 i-dnot2 dpo)
+        ((r/Ok _) (fail! "dp-not2 must fail"))
+        ((r/Err e) (assert! (fx< (string-find (peg/peg-format-error e) "'q'" 0) 0)
+                     "dp-not2 suppresses ! 'q' at sp=6144 overflow")))
+      (assert! (equal (res-sig (peg/peg-parse-opts g-dp-c (nest-parens 20) po-stk))
+                      "LIM:limit: max-stack-depth exceeded") "dp-stk-c")
+      (assert! (equal (res-sig (peg/peg-parse-opts g-dp-lr (nest-parens 20) po-stk))
+                      "LIM:limit: max-stack-depth exceeded") "dp-stk-lr")
+      (match (peg/peg-parse-opts g-cg "" dpo)
+        ((r/Err e) (fail! (cat "dp-cg err: " (peg/peg-format-error e))))
+        ((r/Ok nd) (assert! (fx= (vec-len (peg/pegnode-children nd)) 140)
+                     "dp-cg 140 replayed kids")))
+      (assert! (equal (car r-rf) "(S 0..3 (pre 0..1 \"a\") (k 1..3 \"bb\"))") "dp-rf AST")
+      (assert! (equal (res-sig (peg/peg-parse-opts g-m5 "aaaa" po-m2))
+                      "LIM:limit: memo capture arena exceeded") "dp-m5 abort 5")
+      (assert! (fx= sd-dig 1084700868344544) (cat "dp-sd digest=" (str sd-dig)))
+      0)))
+
+;; Targeted pins: LR fail-commit capture offset, class labels, find-all depth/node limits,
+;; tight max-cap/max-mcap aborts, and fs-scap unwind restoration.
+(def- test-targeted-vm-and-limit-pins () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         (co-off (peg/pegcompileopts-with-optimize dco nil))
+         (co-r (peg/pegcompileopts-with-capture-mode co-off 'rules))
+         (po-off (peg/pegparseopts-with-memo dpo nil))
+         ;; LR fail-commit seed capture start offset (fs-ss = st[fs-li + 4]).
+         (g-fcap (compile-ok "S <- <p:'x'> <q:'x'> E\nE <- E <a:'a'> / !E <b:'b'>\n"
+                   co-off "tp-fcap"))
+         (r-fcap (parse-steps-ok g-fcap "xxbaa" po-off 5 200 "tp-fcap-nil"))
+         (r-fcap-m (parse-steps-ok g-fcap "xxbaa" dpo 5 200 "tp-fcap-on"))
+         (want-fcap
+           (cat "(S 0..5 (p 0..1 \"x\") (q 1..2 \"x\") "
+                "(b 2..3 \"b\") (a 3..4 \"a\") (a 4..5 \"a\"))"))
+         ;; LR fail-unwind restores fs-scap when inner captures precede failure.
+         (g-fsc (compile-ok
+                  "S <- <p:'x'> (E '!' / 'b')\nE <- E 'q' / <c:'b'> '!'\n"
+                  co-off "tp-fsc"))
+         (r-fsc (parse-steps-ok g-fsc "xb" po-off 2 200 "tp-fsc"))
+         ;; OP_TEST_SET and OP_PEEK_SET class-label error diagnostics (opt=t).
+         (g-ts (compile-ok "S <- [a-z]? '!'\n" dco "tp-ts"))
+         (g-ps (compile-ok "S <- [a-z] 'x' / [0-9] 'y'\n" dco "tp-ps"))
+         ;; Find-all exact max-ast-depth boundary (dlim = max-depth + 1) and max-nodes.
+         (g-fad (compile-ok "S <- '(' S ')' / '1'\n" co-r "tp-fad"))
+         (po-d3 (peg/pegparseopts-with-limits dpo (peg/peglimits-with-max-ast-depth dlim 3)))
+         (po-n2 (peg/pegparseopts-with-limits dpo (peg/peglimits-with-max-nodes dlim 2)))
+         ;; Tight max-nodes=1 (max-cap=4) triggers vm-abort 4 across ret-hit, memo, cap, fa.
+         (po-c1 (peg/pegparseopts-with-limits dpo (peg/peglimits-with-max-nodes dlim 1)))
+         (po-c1-nil (peg/pegparseopts-with-memo po-c1 nil))
+         (g-ac (compile-ok "S <- <a:'a'> <b:'b'>\n" co-off "tp-ac"))
+         (g-am (compile-ok "S <- &('a' P) <a:'a'> P\nP <- <b:'b'>\n" co-off "tp-am"))
+         (g-al (compile-ok "E <- E 'z' / &('a' P) <a:'a'> P\nP <- <b:'b'>\n" co-off "tp-al"))
+         (g-afa (compile-ok "S <- 'a'\n" co-off "tp-afa"))
+         (g-afa2 (compile-ok "S <- <a:'a'>\n" co-off "tp-afa2")))
+    (progn
+      (assert! (equal (car r-fcap) want-fcap) "tp-fcap memo=nil exact captures")
+      (assert! (equal (car r-fcap-m) want-fcap) "tp-fcap memo=t exact captures")
+      (assert! (equal (car r-fsc) "(S 0..2 (p 0..1 \"x\"))") "tp-fsc restores fs-scap")
+      (assert-err-exact! g-ts "9" dpo 0 "[a-z]" "tp-ts-lbl")
+      (assert-err-exact! g-ps "!" dpo 0 "[a-z]" "tp-ps-lbl-az")
+      (assert-err-exact! g-ps "!" dpo 0 "[0-9]" "tp-ps-lbl-09")
+      (match (peg/peg-find-all-opts g-fad "((1))" po-d3)
+        ((r/Err e) (fail! (cat "tp-fad-ok err: " (peg/peg-format-error e))))
+        ((r/Ok xs) (assert! (fx= (length xs) 1) "tp-fad exact depth=3 passes")))
+      (match (peg/peg-find-all-opts g-fad "(((1)))" po-d3)
+        ((r/Ok _) (fail! "tp-fad depth=4 must fail"))
+        ((r/Err e)
+         (assert! (fx>= (string-find (peg/peg-format-error e) "max-ast-depth" 0) 0)
+           "tp-fad depth=4 hits max-ast-depth")))
+      (match (peg/peg-find-all-opts g-fad "((1))" po-n2)
+        ((r/Ok _) (fail! "tp-fad nodes=3 > max-nodes=2 must fail"))
+        ((r/Err e)
+         (assert! (fx>= (string-find (peg/peg-format-error e) "max-nodes" 0) 0)
+           "tp-fad hits max-nodes")))
+      (assert! (equal (res-sig (peg/peg-parse-opts g-ac "ab" po-c1))
+                      "LIM:limit: max-nodes capture limit exceeded") "tp-ac abort 4")
+      (assert! (equal (res-sig (peg/peg-parse-opts g-am "ab" po-c1))
+                      "LIM:limit: max-nodes capture limit exceeded") "tp-am abort 4")
+      (assert! (equal (res-sig (peg/peg-parse-opts g-al "ab" po-c1-nil))
+                      "LIM:limit: max-nodes capture limit exceeded") "tp-al abort 4")
+      (match (peg/peg-find-all-opts g-afa "aa" po-c1)
+        ((r/Ok _) (fail! "tp-afa 2 matches > max-nodes=1 must fail"))
+        ((r/Err e)
+         (assert! (fx>= (string-find (peg/peg-format-error e) "capture limit" 0) 0)
+           "tp-afa fo-mc > fo-mm abort 4")))
+      (match (peg/peg-find-all-opts g-afa2 "a" po-c1)
+        ((r/Ok _) (fail! "tp-afa2 cap+2 > max-cap must fail"))
+        ((r/Err e)
+         (assert! (fx>= (string-find (peg/peg-format-error e) "capture limit" 0) 0)
+           "tp-afa2 clen+2 > fo-mx abort 4")))
+      0)))
+
+;; Compact tight-limit seeded digest over steps, captures, errors, and find-all output.
+(def- fa-sig ((res (r/Result (list peg/PegNode) peg/PegError))) -> str
+  (match res
+    ((r/Ok xs) (cat "FA:" (str (length xs)) ":"
+                    (if (null xs) "" (peg/peg-format-ast (car xs)))))
+    ((r/Err e) (cat "FAE:" (str (peg/pegerror-offset e)) ":" (peg/peg-format-error e)))))
+
+(def- tight-digest-loop ((k i64) (lim-k i64) (s i64) (acc i64)
+                          (co-off peg/PegCompileOpts) (co-on peg/PegCompileOpts)
+                          (dlim peg/PegLimits) (dpo peg/PegParseOpts)) -> i64
+  (if (fx>= k lim-k) acc
+    (let* ((gp (gen-gram 0 3 s "")) (src (car gp)) (s1 (cdr gp))
+           (ip (gen-inp 0 (fx+ 3 (fxmod (fxshr s1 2) 10)) s1 (strbuf-new 16)))
+           (inp (car ip)) (s2 (cdr ip))
+           (mn (fx+ 2 (fxmod s2 4)))
+           (md (fx+ 2 (fxmod (fxshr s2 3) 4)))
+           (ms (fx+ 30 (fxmod (fxshr s2 5) 120)))
+           (mm (if (fx= (fxand s2 1) 0) 16 64))
+           (lim (peg/peglimits-with-max-steps
+                  (peg/peglimits-with-max-memo-entries
+                    (peg/peglimits-with-max-ast-depth
+                      (peg/peglimits-with-max-nodes dlim mn) md) mm) ms))
+           (po-on (peg/pegparseopts-with-limits dpo lim))
+           (po-nil (peg/pegparseopts-with-memo po-on nil)))
+      (match (peg/peg-compile-opts src co-off)
+        ((r/Err _) (tight-digest-loop (fx+ k 1) lim-k s2 acc co-off co-on dlim dpo))
+        ((r/Ok goff)
+         (let* ((st1 (vm/vm-parse-stepped goff inp 0 po-on))
+                (st2 (vm/vm-parse-stepped goff inp 0 po-nil))
+                (f1 (fa-sig (peg/peg-find-all-opts goff inp po-on)))
+                (f2 (fa-sig (peg/peg-find-all-opts goff inp po-nil)))
+                (s1a (cat (res-sig (car st1)) "#" (str (cdr st1))))
+                (s2a (cat (res-sig (car st2)) "#" (str (cdr st2))))
+                (h1 (digest-step (digest-step acc s1a 0 (len s1a)) s2a 0 (len s2a)))
+                (h2 (digest-step (digest-step h1 f1 0 (len f1)) f2 0 (len f2)))
+                (h3 (match (peg/peg-compile-opts src co-on)
+                      ((r/Err _) h2)
+                      ((r/Ok gon)
+                       (let* ((st3 (vm/vm-parse-stepped gon inp 0 po-on))
+                              (s3a (cat (res-sig (car st3)) "#" (str (cdr st3)))))
+                         (digest-step h2 s3a 0 (len s3a)))))))
+           (tight-digest-loop (fx+ k 1) lim-k s2 h3 co-off co-on dlim dpo)))))))
+
+(def- test-tight-limit-digest () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         (co-off (peg/pegcompileopts-with-optimize dco nil))
+         (dig (tight-digest-loop 0 200 161803398 2166136261 co-off dco dlim dpo)))
+    (progn
+      (assert! (fx= dig 128825337348748) (cat "tight-digest=" (str dig)))
+      0)))
+
+;; Direct LRC helper pins: grow/copy, calc-memo-buckets, check-cap-budget, keep-from0!,
+;; lrc-compact tier-32/tier-0/gb, pop-to!, spill-victim, memo-pick-off, spill-off!.
+(def- test-lrc-helper-boundaries () -> i64
+  (let* ((rlr2 (i32-vec-set (i32-vec-make 2 0) 1 1))
+         ;; copy-i32-loop tail (n=2, n%4 != 0) & grow-cap cur==0.
+         ((g0 !i32-vec) (i32-vec-set (i32-vec-make 2 9) 1 7))
+         ((g1 !i32-vec) (lrc/grow-i32 g0 2 6 0))
+         (gc0 (lrc/grow-cap 0 4 100))
+         ;; calc-memo-buckets exact boundaries (nb=1, 0, 4, 16).
+         (cb1 (lrc/calc-memo-buckets 100 2 t))
+         (cb0 (lrc/calc-memo-buckets 100 1 t))
+         (cb4 (lrc/calc-memo-buckets 100 8 t))
+         (cb16 (lrc/calc-memo-buckets 64 1000 t))
+         ;; check-cap-budget direct unit checks (replay, max-w, max-nodes, max-depth, skip).
+         ;; mcap: open(0,0), close(1,-1), open(1,0), close(2,-1) => 2 nodes, depth 1.
+         ((mc !i32-vec) (i32-vec-make 8 0))
+         ((mc1 !i32-vec) (i32-vec-set (i32-vec-set mc 1 0) 3 -1))
+         (mc2 (i32-vec-set (i32-vec-set mc1 5 0) 7 -1))
+         ;; cap with non-tail replay (0, -1000000003 => rlanes=4) + trailing open/close.
+         ((cp !i32-vec) (i32-vec-make 6 0))
+         ((cp1 !i32-vec) (i32-vec-set (i32-vec-set cp 0 0) 1 -1000000003))
+         (cp2 (i32-vec-set (i32-vec-set cp1 3 0) 5 -1))
+         (ck-ok (lrc/check-cap-budget cp2 mc2 0 0 6 0 (i32-vec-make 6 0) 3 0 0 2 1 -1))
+         (ck-mw (lrc/check-cap-budget cp2 mc2 0 0 6 0 (i32-vec-make 6 0) 2 0 0 2 1 -1))
+         (ck-mn (lrc/check-cap-budget cp2 mc2 0 0 6 0 (i32-vec-make 6 0) 3 0 0 1 1 -1))
+         ;; cap with tail replay only (2 lanes) & depth-0 close & skip-id=0.
+         (cp-t (i32-vec-set (i32-vec-make 2 0) 1 -1000000005))
+         (ck-tl (lrc/check-cap-budget cp-t mc2 0 0 2 0 (i32-vec-make 6 0) 3 0 0 2 1 -1))
+         (ck-tl2 (lrc/check-cap-budget cp-t mc2 0 0 2 0 (i32-vec-make 6 0) 3 0 0 1 1 -1))
+         ;; Nested depth 2 with skip-id=0 wrapper (id=0 outer, id=1 inner).
+         ((cp-s !i32-vec) (i32-vec-make 10 0))
+         ((cp-s1 !i32-vec) (i32-vec-set (i32-vec-set cp-s 1 0) 3 1))
+         ((cp-s2 !i32-vec) (i32-vec-set (i32-vec-set cp-s1 5 -2) 7 -1))
+         (cp-s3 (i32-vec-set cp-s2 9 -1))
+         (ck-sk-ok (lrc/check-cap-budget cp-s3 mc2 0 0 10 0 (i32-vec-make 6 0) 3 0 0 1 1 0))
+         (ck-sk-dp (lrc/check-cap-budget cp-s3 mc2 0 0 10 0 (i32-vec-make 6 0) 3 0 0 1 0 0))
+         ;; lrc-pop-to! at exact buffer end (llen=64*7=448, nb=64) kills llen+7 OOB.
+         ((pp0 !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 64 -1 0 0 0))
+         ((pp2 !i32-vec) (lrc/lrc-pop-to! pp0 7))
+         (pp-mp (i32-vec-ref pp2 4))
+         (pp-h0 (lrc/lrc-probe pp2 1 0 0))
+         (pp-h1 (lrc/lrc-probe pp2 2 0 0)))
+    (progn
+      (assert! (and (fx= (i32-vec-ref g1 0) 9) (fx= (i32-vec-ref g1 1) 7)
+                    (fx= (i32-vec-ref g1 2) 0) (fx= gc0 64)) "hb grow/copy")
+      (assert! (and (fx= cb1 1) (fx= cb0 0) (fx= cb4 4) (fx= cb16 16)) "hb calc-memo")
+      (assert! (null ck-ok) "hb check-cap ok")
+      (assert! (equal ck-mw "limit: max-ast-depth exceeded") "hb check-cap max-w")
+      (assert! (equal ck-mn "limit: max-nodes exceeded") "hb check-cap max-nodes")
+      (assert! (null ck-tl) "hb check-cap tail replay ok")
+      (assert! (equal ck-tl2 "limit: max-nodes exceeded") "hb check-cap tail max-nodes")
+      (assert! (null ck-sk-ok) "hb check-cap skip-id ok")
+      (assert! (equal ck-sk-dp "limit: max-ast-depth exceeded") "hb check-cap skip depth")
+      (assert! (and (fx= pp-mp 64) (fx>= pp-h0 0) (fx= pp-h1 -1)) "hb pop-to! base=7")
+      0)))
+
+;; Direct LRC compaction, growth overflow, dead-zone, and memo-pick-off boundary pins.
+(def- test-lrc-compact-and-pick-pins () -> i64
+  (let* ((rlr2 (i32-vec-set (i32-vec-make 2 0) 1 1))
+         ;; All tier-0 compaction (kills lrc-plan-skips b<0 -> b<=0).
+         ((t0a !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 2049 -1 0 0 0))
+         (t0-len (i32-vec-ref t0a 1))
+         ;; Tier-32 LR compaction (lw=31, rid=1 => tier 32) vs tier-11.
+         ((t32a !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 600 -1 1 -1 (fxshl 31 24)))
+         ((t32b !i32-vec) (fill-lrc-tier t32a rlr2 0 1449 -1 0 -1 (fxshl 10 24)))
+         (t32-k (count-lrc-rid t32b (fx+ 7 (i32-vec-ref t32b 0)) 0 (i32-vec-ref t32b 1) 1 0))
+         ;; Exact gb == lmax/4 (3584) preserved across compaction & nrem = (llen-pref)/7.
+         ((gb0 !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 512 -1 0 -1 0))
+         ((gb1 !i32-vec) (i32-vec-set gb0 3 3584))
+         ((gb2 !i32-vec) (fill-lrc-tier gb1 rlr2 512 2049 -1 1 -1 (fxshl 6 24)))
+         (gb-eq (i32-vec-ref gb2 3))
+         (gb-tot (i32-vec-ref gb2 1))
+         ;; Origin tier-33 exact total llen check (256 + 768 + 1 = 1025 entries = 7175).
+         ((vk0 !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 600 0 0 -1 0))
+         ((vk1 !i32-vec) (fill-lrc-tier vk0 rlr2 0 1449 -1 1 -1 (fxshl 6 24)))
+         (vk-len (i32-vec-ref vk1 1))
+         ;; lr-push-st! m==0 (nb=1, mask=0) marks st[6] cold (-2).
+         ((st-p0 !i32-vec) (i32-vec-make 50 0))
+         (lp-m0 (i32-vec-ref (lrc/lr-push-st! st-p0 35 100 0 0 0 6) 6))
+         (st-r2 (i32-vec-set (i32-vec-make 45 0) 6 -2))
+         ((lm1 !i32-vec) (lrc/lr-grow-lrc! (lrc/make-lrc t 16) st-r2 35 -1 17))
+         (lm1-m1 (i32-vec-ref lm1 5))
+         ((lm2 !i32-vec) (lrc/lr-grow-lrc! lm1 st-r2 35 0 99))
+         (lm2-m1 (i32-vec-ref lm2 5))
+         (st-n5 (i32-vec-set (i32-vec-set (i32-vec-make 45 0) 6 -1) 36 5))
+         ((ln0 !i32-vec) (lrc/lrc-insert! (lrc/make-lrc t 16) rlr2 5 5 0 0 6 0 0))
+         ((ln0b !i32-vec) (lrc/lr-grow-lrc! ln0 st-n5 35 0 6))
+         (ln0b-gb (i32-vec-ref ln0b 3))
+         ((ln1 !i32-vec) (lrc/lrc-insert! (i32-vec-set ln0b 3 0) rlr2 5 0 1 0 1 0 0))
+         ((ln2 !i32-vec) (lrc/lr-grow-lrc! ln1 st-n5 35 2 6))
+         ;; b>0 cnt==room (502==502) keeps 512; cnt>room (503>502) triggers keep-from0! (256).
+         (st-n0 (i32-vec-set (i32-vec-make 45 0) 6 -1))
+         ((ov0 !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 10 0 0 0 0))
+         ((ov2 !i32-vec) (fill-lrc-tier (i32-vec-set ov0 3 70) rlr2 10 512 0 0 0 0))
+         ((ov-eq !i32-vec) (lrc/lr-grow-lrc! ov2 st-n0 35 2 4))
+         ((ov0b !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 10 0 0 0 0))
+         ((ov3 !i32-vec) (fill-lrc-tier (i32-vec-set ov0b 3 70) rlr2 10 1024 0 0 0 0))
+         ((ov-gt !i32-vec) (lrc/lr-grow-lrc! ov3 st-n0 35 2 4))
+         ;; lrc-spill-victim! exact m1/pos/vp/os0 & same-key boundaries.
+         (st-dz (i32-vec-set (i32-vec-set (i32-vec-make 45 0) 36 1) 38 10))
+         ((mv !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 12 -1) 0 5) 1 2))
+         (mv1 (i32-vec-set mv 2 3))
+         (sv-m0-brk (i32-vec-ref (lrc/lrc-spill-victim!
+                      (i32-vec-set (lrc/make-lrc t 16) 5 0) mv1 rlr2 st-dz 0 5 1 0) 5))
+         (sv-eq-m1 (i32-vec-ref (lrc/lrc-spill-victim!
+                     (i32-vec-set (lrc/make-lrc t 16) 5 1) mv1 rlr2 st-dz 0 1 1 0) 5))
+         (sv-eq-os (i32-vec-ref (lrc/lrc-spill-victim!
+                     (i32-vec-set (lrc/make-lrc t 16) 5 1) mv1 rlr2 st-dz 0 10 1 0) 5))
+         (sv-m0-drp (i32-vec-ref (lrc/lrc-spill-victim!
+                      (i32-vec-set (lrc/make-lrc t 16) 5 0) mv1 rlr2 st-dz 0 20 1 0) 1))
+         (sv-vp-m1 (i32-vec-ref (lrc/lrc-spill-victim!
+                     (i32-vec-set (lrc/make-lrc t 16) 5 1)
+                     (i32-vec-set (i32-vec-make 12 -1) 0 1) rlr2 st-dz 0 20 1 0) 1))
+         (sv-vp-os (i32-vec-ref (lrc/lrc-spill-victim!
+                     (i32-vec-set (lrc/make-lrc t 16) 5 1)
+                     (i32-vec-set (i32-vec-make 12 -1) 0 10) rlr2 st-dz 0 20 1 0) 1))
+         (sv-sk-eq (i32-vec-ref
+                     (lrc/lrc-spill-victim! (lrc/make-lrc t 16) mv1 rlr2 st-dz 0 5 2 3) 1))
+         (sv-sk-r (i32-vec-ref
+                    (lrc/lrc-spill-victim! (lrc/make-lrc t 16) mv1 rlr2 st-dz 0 5 1 3) 1))
+         (sv-sk-p (i32-vec-ref
+                    (lrc/lrc-spill-victim! (lrc/make-lrc t 16) mv1 rlr2 st-dz 0 5 2 2) 1))
+         ;; memo-pick-off exact slot-0/slot-1 hit, empty, and eviction boundaries (mask=3).
+         ((mm !i32-vec) (i32-vec-make 48 -1))
+         (b0 (lrc/memo-pick-off mm 3 5 1 2))
+         ((mm1 !i32-vec) (lrc/memo-put-at! mm b0 5 1 2 9 0 0))
+         (pk-h0 (lrc/memo-pick-off mm1 3 5 1 2))
+         (pk-s1 (lrc/memo-pick-off mm1 3 5 1 3))
+         ((mm2 !i32-vec) (lrc/memo-put-at! mm1 (fx+ b0 6) 5 1 3 9 0 0))
+         (pk-h1 (lrc/memo-pick-off mm2 3 5 1 3))
+         ((mm3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 12 -1) 0 0) 6 -1))
+         (pk-z0 (lrc/memo-pick-off mm3 0 1 0 0))
+         ((mm4 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 12 -1) 0 0) 6 0))
+         (pk-zz (lrc/memo-pick-off mm4 0 1 0 0))
+         ((mm5 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 12 -1) 0 5) 6 0))
+         (pk-50 (lrc/memo-pick-off mm5 0 1 0 0))
+         ;; memo-probe-cold rm=-2 & sup>0 pep=5, plus lrc-spill-off! spos0 & pos==os0.
+         (st-pc (i32-vec-set (i32-vec-set (i32-vec-make 45 0) 6 -2) 2 1))
+         ((mp-m !i32-vec) (lrc/memo-put-at! (i32-vec-make 12 -1) 0 3 1 -6 8 0 0))
+         (pc-hit (bind ((ok i64) (ep i64) (cs i64) (cc i64))
+                       (lrc/memo-probe-cold mp-m (lrc/make-lrc t 16) st-pc 3 1 5)
+                   (if (and (fx= ok 1) (fx= ep 8)) 1 0)))
+         (st-so (i32-vec-set (i32-vec-set (i32-vec-make 45 0) 36 10) 38 20))
+         (mm-so (i32-vec-set (i32-vec-make 12 -1) 0 5))
+         ((l-so !i32-vec) (i32-vec-set (lrc/make-lrc t 16) 5 1))
+         (so-skip (i32-vec-ref (lrc/lrc-spill-off! l-so mm-so rlr2 st-so 0 20 1 0 21 0 0) 5))
+         ((f-so !i32-vec) (fill-lrc-tier (lrc/make-lrc t 16) rlr2 0 2048 10 0 -1 0))
+         ((f-so2 !i32-vec) (lrc/lrc-spill-off! f-so mm-so rlr2 st-so -1 10 0 9999 11 0 0))
+         (so-k33 (count-lrc-pos f-so2 (fx+ 7 (i32-vec-ref f-so2 0)) 0
+                   (i32-vec-ref f-so2 1) 10 0)))
+    (progn
+      (assert! (fx= t0-len 7175) (cat "cp tier0 len=" (str t0-len)))
+      (assert! (fx= t32-k 600) (cat "cp tier32 kept=" (str t32-k)))
+      (assert! (and (fx= gb-eq 3584) (fx= gb-tot 8967)) (cat "cp gb eq=" (str gb-tot)))
+      (assert! (fx= vk-len 7175) (cat "cp vk-len=" (str vk-len)))
+      (assert! (and (fx= lm1-m1 17) (fx= lm2-m1 17)) "cp rm=-2 m1")
+      (assert! (fx= ln0b-gb -1) "cp os==0 skips gb init")
+      (assert! (and (fx>= (lrc/lrc-probe ln2 5 0 0) 0) (fx= (lrc/lrc-probe ln2 0 1 0) -1))
+        "cp spos0=5 uses st[36] not st[35]")
+      (assert! (and (fx= (i32-vec-ref ov-eq 1) 3584) (fx= (i32-vec-ref ov-gt 1) 1792))
+        "cp cnt==room keeps 512, cnt>room compacts to 256")
+      (assert! (and (fx= sv-m0-brk -1) (fx= sv-eq-m1 1) (fx= sv-eq-os 1)
+                    (fx= sv-m0-drp 0) (fx= sv-vp-m1 7) (fx= sv-vp-os 7)
+                    (fx= sv-sk-eq 0) (fx= sv-sk-r 7) (fx= sv-sk-p 7)) "cp spill-victim")
+      (assert! (and (fx= pk-h0 b0) (fx= pk-s1 (fx+ b0 6)) (fx= pk-h1 (fx+ b0 6))
+                    (fx= pk-z0 6) (fx= pk-zz 0) (fx= pk-50 6)) "cp memo-pick-off")
+      (assert! (and (fx= pc-hit 1) (fx= so-skip 1) (fx= so-k33 257) (fx= lp-m0 -2))
+        "cp probe/spill-off/push-st")
+      0)))
+
+;; Canonical opt=t opcodes (text-mode='all bypasses FastPlan), max-memo=2 (mask=0),
+;; 2-way fast0 memo, exact stack/cap/mcap/find-all/cut/not/fail boundaries.
+(def- test-canon-opcodes-and-vm-pins () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         (co-off (peg/pegcompileopts-with-optimize dco nil))
+         (co-n (peg/pegcompileopts-with-capture-mode co-off 'none))
+         (po-off (peg/pegparseopts-with-memo dpo nil))
+         (po-all (peg/pegparseopts-with-text-mode dpo 'all))
+         ;; opt=t opcodes in canonical VM (text-mode='all): LIT, SET, ANY, SPAN, SPAN+,
+         ;; TEST_CHAR, TEST_SET, BACK_COMMIT, and 17-label record-fail cap.
+         (g-lit (compile-ok "S <- '0123456789abcdef0123456789abcdef'\n" dco "cv-lit"))
+         (r-lit (parse-steps-ok g-lit "0123456789abcdef0123456789abcdef"
+                  po-all 32 50 "cv-lit"))
+         (g-set (compile-ok "S <- [a-z] . / '0'\n" co-off "cv-set"))
+         (r-set (parse-steps-ok g-set "a9" po-all 2 50 "cv-set"))
+         (r-setf (vm/vm-parse-stepped g-set "0" 0 po-all))
+         (r-anyf (vm/vm-parse-stepped g-set "a" 0 po-all))
+         (g-sp (compile-ok "S <- 'x' [a-z]* [0-9]+ '!'?\n" dco "cv-sp"))
+         (r-sp0 (parse-steps-ok g-sp "x1" po-all 2 50 "cv-sp0"))
+         (r-sp1 (parse-steps-ok g-sp "xa1234!" po-all 7 50 "cv-sp1"))
+         (r-sp4 (parse-steps-ok g-sp "xabcd1" po-all 6 50 "cv-sp4"))
+         (r-spf (vm/vm-parse-stepped g-sp "xz" 0 po-all))
+         (g-tc (compile-ok "S <- 'a'? [a-z]? [0-9]? '!'\n" dco "cv-tc"))
+         (r-tc1 (parse-steps-ok g-tc "ab5!" po-all 4 50 "cv-tc1"))
+         (r-tc0 (parse-steps-ok g-tc "!" po-all 1 50 "cv-tc0"))
+         (g-bc (compile-ok "S <- <p:'x'> <q:'x'> <r:'x'> &(<a:'a'>) 'a'\n" dco "cv-bc"))
+         (r-bc (parse-steps-ok g-bc "xxxa" po-all 4 50 "cv-bc"))
+         (g-17 (compile-ok
+                 (cat "S <- 'a'/'b'/'c'/'d'/'e'/'f'/'g'/'h'/'i'/"
+                      "'j'/'k'/'l'/'m'/'n'/'o'/'p'/'q'\n") co-off "cv-17"))
+         ;; max-memo-entries=2 (nb=1, mask=0, rm=-2) on diag ! & LR-eviction.
+         (po-m2 (peg/pegparseopts-with-limits dpo
+                  (peg/peglimits-with-max-memo-entries dlim 2)))
+         (g-m2d (compile-ok "S <- !P 'z' / P '!'\nP <- 'a'+ 'b'?\n" co-n "cv-m2d"))
+         ;; max-memo=2 inside diag ! with shared Q called twice under tight step budget.
+         (po-m2q (peg/pegparseopts-with-limits po-m2
+                   (peg/peglimits-with-max-steps
+                     (peg/peglimits-with-max-memo-entries dlim 2) 500)))
+         (g-m2q (compile-ok
+                  "S <- !(&Q &Q &Q 'z') 'x' / Q 'w'\nQ <- 'a'+ 'b'?\n" co-n "cv-m2q"))
+         (g-m2l (compile-ok
+                  (cat "E <- E '+' '1' / !P 'z' / &P &Q &R P / P\n"
+                       "P <- 'a'+ 'b'?\nQ <- 'a' 'a'\nR <- 'a' 'a'\n") co-n "cv-m2l"))
+         (r-m2l (parse-steps-ok g-m2l (cat (rep "a" 60) "b+1") po-m2 63 300 "cv-m2l"))
+         (g-m2e (compile-ok
+                  (cat "E <- E 'z' / P 'x' / &Q &R P\n"
+                       "P <- 'a'+\nQ <- 'a' 'a'\nR <- 'a' 'a'\n") co-n "cv-m2e"))
+         (r-m2e (parse-steps-ok g-m2e (rep "a" 80) po-m2 80 300 "cv-m2e"))
+         ;; 2-way fast0 memo slot-0/slot-1 hits & evictions across pos=0,1,2 (nb=1,2).
+         (po-m4 (peg/pegparseopts-with-limits dpo
+                  (peg/peglimits-with-max-memo-entries dlim 4)))
+         (g-f0 (compile-ok
+                 (cat "S <- &A &B &C &B 'a' &A &B &C &D &B 'a' &C &D &A &C A"
+                      " / A / B / C / D\n"
+                      "A <- 'a'+\nB <- 'a'+\nC <- 'a'+\nD <- 'a'+\n")
+                 co-n "cv-f0"))
+         (r-f0a (parse-steps-ok g-f0 (rep "a" 30) po-m2 30 1200 "cv-f0-m2"))
+         (r-f0b (parse-steps-ok g-f0 (rep "a" 30) po-m4 30 1200 "cv-f0-m4")))
+    (progn
+      (assert! (fx= (cdr r-lit) 7) (cat "cv-lit steps=" (str (cdr r-lit))))
+      (assert! (and (fx= (cdr r-set) 8) (fx= (cdr r-setf) 7) (fx= (cdr r-anyf) 6))
+        (cat "cv-set steps=" (str (cdr r-set)) "," (str (cdr r-setf)) "," (str (cdr r-anyf))))
+      (assert! (and (fx= (cdr r-sp0) 9) (fx= (cdr r-sp1) 13) (fx= (cdr r-sp4) 13)
+                    (fx= (cdr r-spf) 6))
+        (cat "cv-sp steps=" (str (cdr r-sp0)) "," (str (cdr r-sp1)) ","
+             (str (cdr r-sp4)) "," (str (cdr r-spf))))
+      (assert! (and (fx= (cdr r-tc1) 8) (fx= (cdr r-tc0) 8))
+        (cat "cv-tc steps=" (str (cdr r-tc1)) "," (str (cdr r-tc0))))
+      (assert-err-exact! g-tc "?" po-all 0 "'a'" "cv-tc-lbl")
+      (assert-err-exact! g-tc "?" po-all 0 "[0-9]" "cv-ts-lbl")
+      (assert! (equal (car r-bc)
+                 "(S 0..4 (p 0..1 \"x\") (q 1..2 \"x\") (r 2..3 \"x\"))") "cv-bc clen")
+      (match (peg/peg-parse-opts g-17 "z" dpo)
+        ((r/Ok _) (fail! "cv-17 must fail"))
+        ((r/Err e)
+         (let ((fmt (peg/peg-format-error e)))
+           (assert! (and (fx>= (string-find fmt "'p'" 0) 0)
+                         (fx< (string-find fmt "'q'" 0) 0)) "cv-17 exact 16 cap"))))
+      (assert-err-exact! g-m2d "aaaa" po-m2 4 "'b'" "cv-m2d-err")
+      (assert-err-exact! g-m2q (rep "a" 100) po-m2q 100 "'b'" "cv-m2q-err")
+      (assert! (and (fx< (cdr r-m2l) 200) (fx< (cdr r-m2e) 220))
+        (cat "cv-m2 steps=" (str (cdr r-m2l)) "," (str (cdr r-m2e))))
+      (assert-err-exact! g-m2l "aaa!" po-m2 3 "'b'" "cv-m2l-err")
+      (assert! (and (fx= (cdr r-f0a) 762) (fx= (cdr r-f0b) 646))
+        (cat "cv-f0 steps=" (str (cdr r-f0a)) "," (str (cdr r-f0b))))
+      0)))
+
+;; Tight-limit VM pins: opt-len accumulation, exact cap/stack boundaries, BackCommit,
+;; tag-5/7/NOT unwinds, find-all rem==1, LR rc-rep, non-head rc-sr, and 2.5x mcap.
+(def- test-vm-tight-boundary-pins () -> i64
+  (let* ((dlim (peg/default-peg-limits))
+         (dco (peg/default-compile-opts))
+         (dpo (peg/default-parse-opts))
+         (co-off (peg/pegcompileopts-with-optimize dco nil))
+         (co-n (peg/pegcompileopts-with-capture-mode co-off 'none))
+         (po-off (peg/pegparseopts-with-memo dpo nil))
+         ;; Optional capture-budget accumulation (sr-ol/rc-ol) skips 2nd store when > max-mcap.
+         (lim-ol (peg/peglimits-with-max-nodes dlim 4))
+         (po-ol (peg/pegparseopts-with-limits dpo lim-ol))
+         (po-ol-nil (peg/pegparseopts-with-memo po-ol nil))
+         (g-oln (compile-ok
+                  (cat "S <- &P1 &P1 &P2 &P2 'aaa'\n"
+                       "P1 <- <a:'a'> <b:'a'> <c:'a'>\nP2 <- <d:'a'> <e:'a'> <f:'a'>\n")
+                  co-off "cv-oln"))
+         (r-oln (parse-steps-ok g-oln "aaa" po-ol 3 120 "cv-oln"))
+         (g-oll (compile-ok
+                  (cat "E <- E 'z' / &P1 &P1 &P2 &P2 'aaa'\n"
+                       "P1 <- <a:'a'> <b:'a'> <c:'a'>\nP2 <- <d:'a'> <e:'a'> <f:'a'>\n")
+                  co-off "cv-oll"))
+         (r-oll (parse-steps-ok g-oll "aaa" po-ol-nil 3 140 "cv-oll"))
+         ;; Exact cap boundary clen+2==max-cap (vm-memo-cold!, 0-cap hit, & vm-op-cap!).
+         (po-c1 (peg/pegparseopts-with-limits dpo (peg/peglimits-with-max-nodes dlim 1)))
+         (g-eqc (compile-ok "S <- &P (<w: P '!'> / 'a')\nP <- <a:'a'>\n" co-off "cv-eqc"))
+         (r-eqc (parse-steps-ok g-eqc "a" po-c1 1 50 "cv-eqc"))
+         (g-zcc (compile-ok "S <- &('a' P) (<a:'a'> P '!' / 'ab')\nP <- 'b'\n"
+                  co-off "cv-zcc"))
+         (r-zcc (parse-steps-ok g-zcc "ab" po-c1 2 50 "cv-zcc"))
+         (po-c65 (peg/pegparseopts-with-limits dpo (peg/peglimits-with-max-nodes dlim 65)))
+         (g-eqo (compile-ok "S <- <S: (<x:'a'>)+ 'b'+>\n" co-off "cv-eqo"))
+         (i-eqo (cat (rep "a" 64) (rep "b" 194)))
+         (r-eqo (parse-steps-ok g-eqo i-eqo po-c65 258 700 "cv-eqo"))
+         ;; Fused BackCommit on capture-bearing non-LR memo hit (&P &P P), rem==1, & COMMIT.
+         (g-fb (compile-ok "S <- &P &P P\nP <- <a:'a'>\n" co-off "cv-fb"))
+         (r-fb (parse-steps-ok g-fb "a" dpo 1 50 "cv-fb"))
+         (po-fb10 (peg/pegparseopts-with-limits dpo (peg/peglimits-with-max-steps dlim 10)))
+         (g-fbc (compile-ok "S <- &('a' P) ('a' P / 'x')\nP <- <a:'b'>\n" co-off "cv-fbc"))
+         (r-fbc (parse-steps-ok g-fbc "ab" dpo 2 50 "cv-fbc"))
+         ;; Tag-7 fail fs-spos & spos0 (st[36] != st[35]) under single-use OP_LR_CALL.
+         (g-t7p (compile-ok "E <- 'aa' Bad / E 'b' / 'aa' 'b'\nBad <- 'b'+ '!'\n"
+                  co-n "cv-t7p"))
+         (r-t7p (parse-steps-ok g-t7p (cat "aa" (rep "b" 200)) po-off 202 2500 "cv-t7p"))
+         (lim-t7o (peg/peglimits-with-max-steps
+                    (peg/peglimits-with-max-memo-entries dlim 16) 200000))
+         (po-t7o (peg/pegparseopts-with-memo (peg/pegparseopts-with-limits dpo lim-t7o) nil))
+         (g-t7o (compile-ok
+                  (cat "S <- 'xxx' E\nE <- E 'q' / P (Bad / 'w')* '!' / P 'w'*\n"
+                       "P <- 'a' 'a' 'a' 'a' 'a'\n"
+                       "Bad <- 'w' 'w' 'w' 'w' 'w' 'w' 'w' 'w' 'w' 'w' 'w' 'w' '!'\n")
+                  co-n "cv-t7o"))
+         (r-t7o (parse-steps-ok g-t7o
+                  (cat "xxxaaaaa" (rep "w" 2060)) po-t7o 2068 120000 "cv-t7o"))
+         ;; Exact max-stack-depth=8 boundary (8 frames fit, 9 abort) on OP_LR_CALL & LR.
+         (po-s8 (peg/pegparseopts-with-limits dpo (peg/peglimits-with-max-stack-depth dlim 8)))
+         (g-lrs (compile-ok
+                  (cat "E <- E 'z' / W1\nW1 <- W2\nW2 <- W3\nW3 <- W4\n"
+                       "W4 <- W5\nW5 <- W6\nW6 <- W7\nW7 <- W8\nW8 <- 'a'\n")
+                  co-n "cv-lrs"))
+         (g-lrs7 (compile-ok
+                   (cat "S <- S1\nS1 <- S2\nS2 <- S3\nS3 <- S4\nS4 <- S5\n"
+                        "S5 <- E\nE <- E 'z' / W1\nW1 <- 'a' 'b'\n") co-n "cv-lrs7"))
+         (g-lrm7 (compile-ok
+                   (cat "S <- S1\nS1 <- S2\nS2 <- S3\nS3 <- S4\n"
+                        "S4 <- S5\nS5 <- S6\nS6 <- E\nE <- E 'z' / '1'\n") co-n "cv-lrm7"))
+         (r-lrs7 (parse-steps-ok g-lrs7 "ab" po-s8 2 60 "cv-lrs7"))
+         (r-lrm7 (vm/vm-parse-stepped g-lrm7 "1" 0 po-s8))
+         ;; Find-all rem==1 inside vm-finish-ok! (co-n: S <- 'a', max-steps=5).
+         (g-faa (compile-ok "S <- 'a'\n" co-n "cv-faa"))
+         (po-far (peg/pegparseopts-with-limits dpo (peg/peglimits-with-max-steps dlim 5)))
+         ;; LR seed rc-rep reuse under tight max-nodes & non-head LR rc-sr compaction.
+         (po-lr1 (peg/pegparseopts-with-limits dpo (peg/peglimits-with-max-nodes dlim 3)))
+         (g-lrr (compile-ok "E <- E 'x' / &P P\nP <- <a:'a'> <b:'b'>\n" co-off "cv-lrr"))
+         (r-lrr (parse-steps-ok g-lrr "abxxxxxxxx" po-lr1 10 200 "cv-lrr"))
+         (lim-nh (peg/peglimits-with-max-steps
+                   (peg/peglimits-with-max-memo-entries dlim 16) 500000))
+         (po-nh (peg/pegparseopts-with-memo (peg/pegparseopts-with-limits dpo lim-nh) nil))
+         (g-nhr (compile-ok
+                  (cat "E <- E '+' '1' / 'p' P B* '!' / 'p' P B*\n"
+                       "P <- 'a'+\nB <- 'w' / B 'z'\n") co-n "cv-nhr"))
+         (r-nhr (parse-steps-ok g-nhr (cat "p" (rep "a" 5000) (rep "w" 2200))
+                  po-nh 7201 65000 "cv-nhr"))
+         ;; Physical mcap growth past 1.5*max-mcap (420) across all 3 paths (max-nodes=70).
+         (lim-pm (peg/peglimits-with-max-nodes dlim 70))
+         (po-pm (peg/pegparseopts-with-limits dpo lim-pm))
+         (g-pm (compile-ok
+                 (cat "S <- E &Opt2 &Opt2 [cd]+\n"
+                      "E <- E <m:[ab]> / &Opt &Opt <m:[ab]>\n"
+                      "Opt <- (<o:[ab]>)+ / 'z'\nOpt2 <- (<q:[cd]>)+ / 'z'\n")
+                 co-off "cv-pm"))
+         (i-pm (cat (rep "a" 44) (rep "c" 25)))
+         (g-pm2 (compile-ok
+                  (cat "E <- E 'c' &Lcp? / E <m:'a'> / &Opt &Opt <m:'a'>\n"
+                       "Opt <- (<o:'a'>)+ / 'z'\nLcp <- (<l:'c'>)+\n") co-off "cv-pm2"))
+         (i-pm2 (cat (rep "a" 44) (rep "c" 25)))
+         ;; Deep OP_CHOICE slow-path exact step check (stk growth past 6144).
+         (g-dp-c2 (compile-ok "S <- '(' A ')' / '1'\nA <- S\n" co-n "cv-dpc2"))
+         (r-dpc2 (parse-steps-ok g-dp-c2 (nest-parens 1100) dpo 2201 30000 "cv-dpc2")))
+    (progn
+      (assert! (fx= (cdr r-oln) 45) (cat "cv-oln steps=" (str (cdr r-oln))))
+      (assert! (fx= (cdr r-oll) 84) (cat "cv-oll steps=" (str (cdr r-oll))))
+      (assert! (equal (car r-eqc) "(S 0..1 \"a\")") "cv-eqc exact memo cap")
+      (assert! (equal (car r-zcc) "(S 0..2 \"ab\")") "cv-zcc 0-cap memo hit")
+      (assert! (fx> (len (car r-eqo)) 500) "cv-eqo exact op-cap len=260")
+      (assert! (fx= (cdr r-fb) 13) (cat "cv-fb steps=" (str (cdr r-fb))))
+      (match (peg/peg-parse-opts g-fb "a" po-fb10)
+        ((r/Ok _) (fail! "cv-fb10 must abort"))
+        ((r/Err e) (assert! (fx= (peg/pegerror-offset e) 1)
+                     (cat "cv-fb10 off=" (str (peg/pegerror-offset e))))))
+      (assert! (equal (car r-fbc) "(S 0..2 (a 1..2 \"b\"))") "cv-fbc commit != backcommit")
+      (assert! (fx< (cdr r-t7p) 2500) (cat "cv-t7p steps=" (str (cdr r-t7p))))
+      (assert! (fx= (cdr r-t7o) 78187) (cat "cv-t7o steps=" (str (cdr r-t7o))))
+      (assert! (equal (res-sig (peg/peg-parse-opts g-lrs "a" po-s8))
+                      "LIM:limit: max-stack-depth exceeded") "cv-lrs stack abort 3")
+      (assert! (fx> (cdr r-lrs7) 0) "cv-lrs7 exact OP_LR_CALL stack=8 fits")
+      (assert! (and (equal (res-sig (car r-lrm7)) "LIM:limit: max-stack-depth exceeded")
+                    (fx= (cdr r-lrm7) 8))
+        (cat "cv-lrm7 exact abort step=" (str (cdr r-lrm7))))
+      (match (peg/peg-find-all-opts g-faa "aa" po-far)
+        ((r/Ok _) (fail! "cv-far rem==1 must abort"))
+        ((r/Err e)
+         (assert! (fx>= (string-find (peg/peg-format-error e) "max-steps" 0) 0)
+           "cv-far rem==1 abort 2")))
+      (assert! (equal (car r-lrr) "(E 0..10 (a 0..1 \"a\") (b 1..2 \"b\"))")
+        "cv-lrr rc-rep reuse")
+      (assert! (fx< (cdr r-nhr) 65000) (cat "cv-nhr steps=" (str (cdr r-nhr))))
+      (match (peg/peg-parse-opts g-pm i-pm po-pm)
+        ((r/Err e) (fail! (cat "cv-pm err: " (peg/peg-format-error e))))
+        ((r/Ok nd) (assert! (fx= (vec-len (peg/pegnode-children nd)) 44) "cv-pm 44 kids")))
+      (match (peg/peg-parse-opts g-pm2 i-pm2 po-pm)
+        ((r/Err e) (fail! (cat "cv-pm2 err: " (peg/peg-format-error e))))
+        ((r/Ok nd) (assert! (fx= (vec-len (peg/pegnode-children nd)) 44) "cv-pm2 44 kids")))
+      (assert! (fx= (cdr r-dpc2) 8805) (cat "cv-dpc2 steps=" (str (cdr r-dpc2))))
+      0)))
+
+(def- cat-asts ((ns (list peg/PegNode)) (acc str)) -> str
+  (if (null ns) acc (cat-asts (cdr ns) (cat acc (peg/peg-format-ast (car ns)) ";"))))
+
+;; Literal AST/diagnostic pins: the 5-way differential compares the VM only with itself.
+(def- pin-sig ((g str) (inp str) (cm sym) (sr str) (lim peg/PegLimits) (find bool)) -> str
+  (let* ((co (peg/pegcompileopts-with-optimize
+               (peg/pegcompileopts-with-capture-mode (peg/default-compile-opts) cm) nil))
+         (gr (compile-ok g co "pin"))
+         (po (peg/pegparseopts-with-start-rule
+               (peg/pegparseopts-with-limits (peg/default-parse-opts) lim) sr)))
+    (if find
+      (match (peg/peg-find-all-opts gr inp po)
+        ((r/Err e) (peg/peg-format-error e))
+        ((r/Ok ns) (cat-asts ns "")))
+      (match (peg/peg-parse-opts gr inp po)
+        ((r/Err e) (peg/peg-format-error e))
+        ((r/Ok nd) (peg/peg-format-ast nd))))))
+
+(def- pin! ((want str) (got str)) -> i64
+  (assert! (equal want got) (cat "pin want [" want "] got [" got "]")))
+
+(def- test-literal-pins () -> i64
+  (let* ((dl (peg/default-peg-limits))
+         (g24 "E <- E 'k' / A '1' / B\nB <- A '2'\nA <- E 'z' / W\nW <- <a:'b'> <c:'c'>\n")
+         (g-ns "S <- !(&'q' 'q' / P 'z') P 'k'\nP <- 'a' 'b'\n")
+         (g-nn "S <- !(!'c' 'q' / P 'z') P 'k'\nP <- 'a' 'b'\n")
+         (g-d3 (cat "R0 <- <m:R0> R2 / R2 [ab]+ / . / 'c'\nR1 <- R0 'b' / . / R3 / 'b'\n"
+                    "R2 <- R1 ('b' R1)? / 'ab' / R3 'a' / 'a'\n"
+                    "R3 <- &R0 R0 / R3 ^ [ab] / 'b'\n"))
+         (hi (strbuf-to-str
+               (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 240) 255)))
+         (deep (cat (rep "(" 1100) "!")))
+    (progn
+      (pin! "(E 0..3 (a 0..1 \"b\") (c 1..2 \"c\"))" (pin-sig g24 "bc2" 'captures "" dl nil))
+      (pin! "(A 0..2 (E 0..1 \"b\"))"
+        (pin-sig "E <- A 'x' / 'b'\nA <- E 'y' / 'a'\n" "by" 'rules "A" dl nil))
+      (pin! (cat "(S 0..2 \"" hi "\")")
+        (pin-sig "S <- [\\xe0-\\xff]+\n" hi 'rules "" dl nil))
+      (pin! "(S 0..1 \"a\");(S 2..3 \"a\");" (pin-sig "S <- 'a'\n" "aba" 'none "" dl t))
+      (pin! "peg parse error at line 1, col 1101 (offset 1100): expected '(', 'a'"
+        (pin-sig "R <- S\nS <- '(' S ')' / 'a'\n" deep 'rules "" dl nil))
+      (pin! "peg parse error at line 1, col 2 (offset 1): expected 'b'"
+        (pin-sig g-ns "ac" 'rules "" dl nil))
+      (pin! "peg parse error at line 1, col 2 (offset 1): expected 'b'"
+        (pin-sig g-nn "ac" 'rules "" dl nil))
+      (pin! (cat "peg parse error at line 1, col 5 (offset 4): expected any character, "
+                 "'c', 'b', \"ab\", 'a', [ab]")
+        (pin-sig g-d3 "aab+" 'rules "R2" dl nil))
+      (pin! "(S 0..1 (a 0..1 (b 0..1 (c 0..1 \"x\"))))"
+        (pin-sig "S <- <a:<b:<c:'x'>>>\n" "x" 'captures ""
+          (peg/peglimits-with-max-ast-depth dl 3) nil))
+      (pin! "(E 0..1 (a 0..1 \"b\"))"
+        (pin-sig "E <- E ^ 'x' / <a:'b'>\n" "b" 'captures "" dl nil))
+      (pin! "(E 0..5 (a 0..1 \"b\") (c 1..2 \"c\"))"
+        (pin-sig (cat "E <- &(E 's') X 'q' 'r' 's' / &(E 'q') X 'q' 'r' / 'b' 'c'\n"
+                      "X <- <a:'b'> <c:'c'>\n") "bcqrs" 'captures ""
+          (peg/peglimits-with-max-memo-entries dl 0) nil))
+      0)))
+
+(def main () -> str
+  (progn
+    (test-lrc-unit-pins)
+    (test-lrc-growth-and-pep-pins)
+    (test-arith-nomemo)
+    (test-8level-precedence)
+    (test-eviction-cascade)
+    (test-single-use-wrappers)
+    (test-mutual-lr)
+    (test-backtrack-and-fail-cache)
+    (test-rehash-caps-and-gb)
+    (test-findall-cuts-nullable)
+    (test-random-5way)
+    (test-priority-depth-and-flags)
+    (test-saturation-and-isolation)
+    (test-mcap-isolation)
+    (test-diag-parity-and-mask-guards)
+    (test-lrc-lifecycle-and-priority)
+    (test-boundaries-and-replays)
+    (test-priority-diag-and-masks)
+    (test-lookahead-deadzone-diag-replay)
+    (test-lr-cache-and-inline-regressions)
+    (test-nomemo-eviction-linear)
+    (test-deep-stack-and-mutant-pins)
+    (test-targeted-vm-and-limit-pins)
+    (test-tight-limit-digest)
+    (test-lrc-helper-boundaries)
+    (test-lrc-compact-and-pick-pins)
+    (test-canon-opcodes-and-vm-pins)
+    (test-vm-tight-boundary-pins)
+    (test-literal-pins)
+    "PEG_LR_LINEAR_OK ALL_TESTS_PASSED"))
