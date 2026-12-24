@@ -259,3 +259,77 @@
 ;; Encode compressed local declaration header (reversed byte list).
 (def xa-fs-wasm-enc-lruns (rs acc)
   (if (null rs) acc (xa-fs-wasm-enc-lruns (cdr rs) (cons (cdr (car rs)) (xa-obj-wasm-uleb (car (car rs)) acc)))))
+
+;; Stamp `"nogc-imm"` into `vt` for single-dst/param entries in `ks`, returning `(vt' . st)`.
+(def- xa-be-wasm-stamp-vt-st (ks blks nb vt st)
+  (if (null ks)
+    (cons vt st)
+    (let* ((k (car ks)) (e (get vt k))
+           (db (if (pairp e) (nth 3 e) -1)) (di (if (pairp e) (nth 4 e) -2))
+           (shape-ok (and (pairp e) (xa-air-s3-fixnum-p db) (fx>= db 0) (fx< db nb)
+                          (xa-air-s3-fixnum-p di)
+                          (or (fx= di -1)
+                              (let* ((blk (xa-air-v-blk-at blks db))
+                                     (ins (xa-air-v-inst-at (xa-air-blk-insts blk) di)))
+                                (equal (xa-air-sroa-dst1 ins) k)))))
+           (ok (and shape-ok (equal (xa-be-wasm-tyname (nth 1 e)) "val")
+                    (not (xa-air-v-has-fact-p (nth 2 e) "fix"))
+                    (not (xa-air-v-has-fact-p (nth 2 e) "nogc-imm"))))
+           (vt1 (if ok
+                  (put vt k
+                    (cons (nth 0 e)
+                      (cons (nth 1 e)
+                        (cons (cons "nogc-imm" (nth 2 e)) (cdr (cdr (cdr e)))))))
+                  vt)))
+      (xa-be-wasm-stamp-vt-st (cdr ks) blks nb vt1 (if ok (put st k t) st)))))
+
+;; Stamp `"nogc-imm"` onto parameter specs whose names are in `st`.
+(def- xa-be-wasm-stamp-ps (ps st acc chg)
+  (if (null ps)
+    (cons (if chg (reverse acc) nil) chg)
+    (let* ((p (car ps)) (nm (xa-air-v-param-name p)) (hit (has st nm))
+           (np (if hit
+                 (list nm (xa-air-v-param-type p) (cons "nogc-imm" (xa-air-v-param-facts p)))
+                 p)))
+      (xa-be-wasm-stamp-ps (cdr ps) st (cons np acc) (or chg hit)))))
+
+;; Stamp `"nogc-imm"` onto single-dst instructions in `insts` whose dst is in `st`.
+(def- xa-be-wasm-stamp-insts (insts i n st acc chg)
+  (if (fx>= i n)
+    (cons (if chg (xa-air-list-to-vec (reverse acc)) insts) chg)
+    (let* ((ins (xa-air-v-inst-at insts i)) (d (xa-air-sroa-dst1 ins))
+           (hit (and (not (null d)) (has st d)))
+           (ni (if hit
+                 (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
+                   (xa-air-inst-args ins) (cons "nogc-imm" (xa-air-inst-facts ins))
+                   (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                 ins)))
+      (xa-be-wasm-stamp-insts insts (fx+ i 1) n st (cons ni acc) (or chg hit)))))
+
+;; Stamp `"nogc-imm"` across blocks `bi..nb-1` so param/inst facts match `valtbl`.
+(def- xa-be-wasm-stamp-blks (blks bi nb st acc chg)
+  (if (fx>= bi nb)
+    (if chg (xa-air-list-to-vec (reverse acc)) blks)
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (pr (xa-be-wasm-stamp-ps (xa-air-blk-params b) st nil nil))
+           (insts (xa-air-blk-insts b))
+           (ir (xa-be-wasm-stamp-insts insts 0 (xa-air-v-ninsts insts) st nil nil))
+           (bchg (or (cdr pr) (cdr ir)))
+           (nbk (if bchg
+                  (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b)
+                    (if (cdr pr) (car pr) (xa-air-blk-params b))
+                    (car ir) (xa-air-blk-term b) (xa-air-blk-attrs b))
+                  b)))
+      (xa-be-wasm-stamp-blks blks (fx+ bi 1) nb st (cons nbk acc) (or chg bchg)))))
+
+;; Stamp `"nogc-imm"` consistently into `valtbl`, function/block params, and instruction facts.
+(def xa-be-wasm-stamp-fn-imm (fn blks nb im)
+  (let* ((res (xa-be-wasm-stamp-vt-st (map-keys im) blks nb (xa-air-fn-valtbl fn) (map)))
+         (st (cdr res)))
+    (if (fx= (map-len st) 0)
+      fn
+      (let* ((fpr (xa-be-wasm-stamp-ps (xa-air-fn-params fn) st nil nil))
+             (nblks (xa-be-wasm-stamp-blks blks 0 nb st nil nil)))
+        (xa-air-mk-fn (xa-air-fn-name fn) (if (cdr fpr) (car fpr) (xa-air-fn-params fn))
+          (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+          nblks (car res) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))))

@@ -469,6 +469,7 @@
 (def xa-air-wproof-facts-sub-p (need have)
   (cond
     ((null need) t)
+    ((not (pairp need)) nil)
     ((xa-air-h2l-bce-mem-p (car need) have) (xa-air-wproof-facts-sub-p (cdr need) have))
     (t nil)))
 ;; `fs` with each fact of `xs` it lacks appended (at most 16 facts are kept).
@@ -875,7 +876,9 @@
 (def xa-air-wproof-twin-facts (fn)
   (let ((a (xa-air-v-get-attr (xa-air-fn-attrs fn) "wproof-body")))
     (if (and (pairp a) (pairp (cdr a)) (equal (car (cdr a)) "twin") (pairp (cdr (cdr a))))
-      (cdr (nth 1 (cdr a)))
+      (let ((e (nth 1 (cdr a))))
+        (if (and (pairp e) (equal (car e) "entry") (xa-air-proper-list-p (cdr e)))
+          (cdr e) nil))
       nil)))
 ;; Total instruction count of a lowered function (the twin trial metric).
 (def- xa-air-wproof-ninsts (fn) (xa-air-wproof-ninsts-loop (xa-air-fn-blocks fn) 0 0))
@@ -1219,9 +1222,11 @@
     ((null ps) nil)
     ((xa-air-wproof-facts-claim-p (xa-air-v-param-facts (car ps))) t)
     (t (xa-air-wproof-params-claim-p (cdr ps)))))
-;; True when the fact list `fs` holds a claim fact.
+;; Finds claims in the fact-list prefix; the structural verifier diagnoses malformed tails.
 (def xa-air-wproof-facts-claim-p (fs)
-  (cond ((null fs) nil) ((xa-air-wproof-claim-p (car fs)) t) (t (xa-air-wproof-facts-claim-p (cdr fs)))))
+  (cond ((not (pairp fs)) nil)
+        ((xa-air-wproof-claim-p (car fs)) t)
+        (t (xa-air-wproof-facts-claim-p (cdr fs)))))
 ;; Fact list `fs` without claim facts.
 (def- xa-air-wproof-strip-facts (fs acc)
   (cond
@@ -1859,23 +1864,26 @@
 ;; Attribute list `attrs` without its `wproof` clause.
 (def xa-air-wproof-drop-clause (attrs acc)
   (cond
-    ((null attrs) (reverse acc))
+    ((not (pairp attrs)) (reverse acc))
     ((and (pairp (car attrs)) (equal (str (car (car attrs))) "wproof")) (xa-air-wproof-drop-clause (cdr attrs) acc))
     (t (xa-air-wproof-drop-clause (cdr attrs) (cons (car attrs) acc)))))
 ;; Entry facts `(I . canon)` that the witness list `wits` (`(I KIND FACT)`) claims.
 (def- xa-air-wproof-wit-facts (wits acc)
-  (if (null wits)
-    (reverse acc)
-    (let ((w (car wits)))
-      (if (and (pairp w) (numberp (nth 0 w)) (pairp (cdr w)) (pairp (cdr (cdr w))) (pairp (nth 2 w)))
-        (xa-air-wproof-wit-facts (cdr wits) (cons (cons (nth 0 w) (nth 2 w)) acc))
-        (xa-air-wproof-wit-facts (cdr wits) (cons 'bad acc))))))
+  (cond
+    ((null wits) (reverse acc))
+    ((not (pairp wits)) (reverse (cons 'bad acc)))
+    (t (let ((w (car wits)))
+         (if (and (pairp w) (xa-air-s3-fixnum-p (nth 0 w)) (pairp (cdr w))
+                  (pairp (cdr (cdr w))) (null (cdr (cdr (cdr w)))) (pairp (nth 2 w)))
+           (xa-air-wproof-wit-facts (cdr wits) (cons (cons (nth 0 w) (nth 2 w)) acc))
+           (xa-air-wproof-wit-facts (cdr wits) (cons 'bad acc)))))))
 ;; True when the site in block `b` (instruction `i`, -1 for the terminator) of the AIR-L function of record `fi`, with
 ;; call operands `args` and `wproof` clause `cl`, re-derives every claimed fact from the final AIR-L: W1/W2 relations
 ;; through xa-air-wproof-site-facts (a `shape` fact by containment of its atoms), and W3 only from the entry facts of a
 ;; `(wproof-body twin ...)` function whose parameters block 0 never rebinds and whose entry reaches the site kill-free.
 (def- xa-air-wproof-l-site-ok-p (fi b i args cl ins)
-  (let* ((wits (if (and (pairp cl) (pairp (cdr cl)) (pairp (nth 2 cl))) (cdr (nth 2 cl)) nil))
+  (let* ((wits (if (and (pairp cl) (pairp (cdr cl)) (pairp (cdr (cdr cl))) (pairp (nth 2 cl)))
+                 (cdr (nth 2 cl)) nil))
          (need (xa-air-wproof-wit-facts wits nil))
          (fn (vec-ref fi 0)))
     (if (or (null need) (xa-air-h2l-bce-mem-p 'bad need))
@@ -1915,12 +1923,14 @@
 ;; Tail (after the key) of the first list attribute `(key ...)` of `attrs`, else nil.
 (def- xa-air-wproof-attr-tail (attrs k)
   (cond
-    ((null attrs) nil)
+    ((not (pairp attrs)) nil)
     ((and (pairp (car attrs)) (equal (str (car (car attrs))) k)) (cdr (car attrs)))
     (t (xa-air-wproof-attr-tail (cdr attrs) k))))
 ;; Set `acc` with every string of `xs` added.
 (def- xa-air-wproof-names-set (xs acc)
-  (if (null xs) acc (xa-air-wproof-names-set (cdr xs) (if (stringp (car xs)) (xa-sb-put (car xs) t acc) acc))))
+  (if (not (pairp xs)) acc
+    (xa-air-wproof-names-set (cdr xs)
+      (if (stringp (car xs)) (xa-sb-put (car xs) t acc) acc))))
 ;; True when some instruction or terminator of `fn` calls a worker of `ws` or carries a `wproof` clause.
 (def- xa-air-wproof-l-has-sites-p (fn ws)
   (let ((blocks (xa-air-fn-blocks fn)))
@@ -1993,7 +2003,7 @@
 (def xa-air-wproof-l-check (lfn) (car (xa-air-wproof-l-run lfn nil (xa-air-wproof-fn-workers lfn (map)))))
 ;; Symbol operands of `ops` naming a worker of `ws` outside the callee position (C-U2), as errors consed onto `acc`.
 (def- xa-air-wproof-u2-ops (ops fname ws acc)
-  (if (null ops)
+  (if (not (pairp ops))
     acc
     (let ((o (car ops)))
       (xa-air-wproof-u2-ops (cdr ops) fname ws
@@ -2022,20 +2032,21 @@
 ;; every call of a worker (a module twin or a target the function's `wproof-calls` names) must re-derive its `wproof`
 ;; clause (rejecting instead of demoting), no operand names a worker outside a direct call, and the claim facts obey
 ;; xa-air-wproof-fact-errs; errors are consed onto `errs`.
-(def- xa-air-wproof-verify-fns (fns tm errs)
+(def- xa-air-wproof-verify-fns (fns tm rederive-p errs)
   (if (null fns)
     errs
     (let* ((fn (car fns))
            (blocks (xa-air-fn-blocks fn))
            (fname (str (xa-air-fn-name fn)))
            (ws (xa-air-wproof-fn-workers fn tm))
-           (e1 (if (and (vecp blocks) (xa-air-wproof-l-has-sites-p fn ws)) (xa-append-fast (cdr (xa-air-wproof-l-run fn t ws)) errs) errs))
+           (e1 (if (and rederive-p (vecp blocks) (xa-air-wproof-l-has-sites-p fn ws))
+                 (xa-append-fast (cdr (xa-air-wproof-l-run fn t ws)) errs) errs))
            (e2 (if (vecp blocks) (xa-air-wproof-u2-blks blocks 0 (vec-len blocks) fname ws e1) e1))
            (e3 (if (xa-air-wproof-cert-left-p (xa-air-fn-params fn))
                  (cons (cat "[AIR verify] " (cat fname ": internal (cert ...) fact on a parameter (C-F2)")) e2)
                  e2))
            (e4 (if (vecp blocks) (xa-air-wproof-fact-errs fn fname e3) e3)))
-      (xa-air-wproof-verify-fns (cdr fns) tm e4))))
+      (xa-air-wproof-verify-fns (cdr fns) tm rederive-p e4))))
 ;; Map of every twin of `fns` (name -> its `wproof-body` entry facts).
 (def- xa-air-wproof-twin-map (fns acc)
   (if (null fns)
@@ -2051,8 +2062,10 @@
            (cl (xa-air-wproof-clause-of (nth 2 x)))
            (cn (xa-air-v-callee-name (nth 1 x)))
            (want (if (stringp cn) (xa-sb-get-val cn tm) nil))
-           (have (if (and (pairp cl) (pairp (cdr cl)) (pairp (cdr (cdr cl))) (pairp (nth 2 (cdr cl))))
-                   (xa-air-wproof-wit-facts (cdr (nth 2 (cdr cl))) nil) nil)))
+           (pl (if (pairp cl) (cdr cl) nil))
+           (have (if (and (pairp pl) (pairp (cdr pl)) (pairp (cdr (cdr pl)))
+                          (pairp (nth 2 pl)))
+                   (xa-air-wproof-wit-facts (cdr (nth 2 pl)) nil) nil)))
       (xa-air-wproof-xchk (cdr xs) tm fname
         (if (and (pairp cl) (pairp want) (not (and (xa-air-wproof-facts-sub-p want have) (xa-air-wproof-facts-sub-p have want))))
           (cons (cat "[AIR verify] " (cat fname (cat ": wproof site of " (cat cn " does not match its twin entry facts")))) acc)
@@ -2075,7 +2088,8 @@
 ;; twin it enters (a twin whose entry list claims a fact one of its sites does not witness is rejected).
 (def xa-air-wproof-verify-mod (fns errs)
   (let ((tm (xa-air-wproof-twin-map fns (map))))
-    (xa-air-wproof-verify-xmod fns tm (xa-air-wproof-verify-fns fns tm errs))))
+    ;; Keep reporting leaked claims, but re-derive proofs only with structurally sound AIR.
+    (xa-air-wproof-verify-xmod fns tm (xa-air-wproof-verify-fns fns tm (null errs) errs))))
 ;; Cross-check loop of xa-air-wproof-verify-mod.
 (def- xa-air-wproof-verify-xmod (fns tm errs)
   (if (or (null fns) (fx= (map-len tm) 0))
@@ -2088,13 +2102,13 @@
 ;; True when a parameter of `ps` carries an internal `cert` wrapper.
 (def- xa-air-wproof-cert-left-p (ps)
   (cond
-    ((null ps) nil)
+    ((not (pairp ps)) nil)
     ((xa-air-wproof-cert-in-p (xa-air-v-param-facts (car ps))) t)
     (t (xa-air-wproof-cert-left-p (cdr ps)))))
 ;; True when the fact list `fs` holds a `cert` wrapper.
 (def- xa-air-wproof-cert-in-p (fs)
   (cond
-    ((null fs) nil)
+    ((not (pairp fs)) nil)
     ((and (pairp (car fs)) (equal (str (car (car fs))) "cert")) t)
     (t (xa-air-wproof-cert-in-p (cdr fs)))))
 

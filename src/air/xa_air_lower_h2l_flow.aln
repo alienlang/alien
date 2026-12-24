@@ -1998,7 +1998,7 @@
 
 ;; Member test on a list of SSA name strings.
 (def xa-air-h2l-bce-mem-p (s xs)
-  (cond ((null xs) nil) ((equal (car xs) s) t) (t (xa-air-h2l-bce-mem-p s (cdr xs)))))
+  (cond ((not (pairp xs)) nil) ((equal (car xs) s) t) (t (xa-air-h2l-bce-mem-p s (cdr xs)))))
 ;; True when some name of `xs` is a member of `ys`.
 (def- xa-air-h2l-bce-any-mem-p (xs ys)
   (cond

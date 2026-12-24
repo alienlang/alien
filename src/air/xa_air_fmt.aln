@@ -1605,7 +1605,7 @@
 
 ;; Errors of the fact list `fs` of one parameter.
 (def- xa-air-wproof-fs-errs (fs all ok-place l-p fname acc)
-  (if (null fs)
+  (if (not (pairp fs))
     acc
     (let* ((f (car fs))
            (h (if (pairp f) (str (car f)) ""))
@@ -1615,8 +1615,12 @@
                 ((not (or (equal h "len-lin") (equal h "shape"))) nil)
                 (l-p "len-lin / shape claim survives into AIR-L (C-F2)")
                 ((not ok-place) "len-lin / shape claim off an entry or body_0 parameter (C-F1)")
-                ((and (equal h "shape") (not (string-eq-at (str (nth 1 f)) 0 "__struct_"))) "shape names no struct symbol (C-F3)")
-                ((and (equal h "len-lin") (not (xa-air-wproof-peers-in-p (cdr (cdr f)) all))) "len-lin peer is no parameter of the same list (C-F1)")
+                ((and (equal h "shape")
+                      (not (and (pairp (cdr f)) (string-eq-at (str (nth 1 f)) 0 "__struct_"))))
+                 "shape names no struct symbol (C-F3)")
+                ((and (equal h "len-lin")
+                      (not (and (pairp (cdr f)) (xa-air-wproof-peers-in-p (cdr (cdr f)) all))))
+                 "len-lin peer is no parameter of the same list (C-F1)")
                 (t nil))))
       (xa-air-wproof-fs-errs (cdr fs) all ok-place l-p fname (if (null e) acc (cons (cat "[AIR verify] " (cat fname (cat ": " e))) acc))))))
 
@@ -1624,7 +1628,10 @@
 (def- xa-air-wproof-peers-in-p (ts ps)
   (cond
     ((null ts) t)
-    ((and (pairp (car ts)) (xa-air-wproof-param-named-p ps (str (nth 1 (car ts))))) (xa-air-wproof-peers-in-p (cdr ts) ps))
+    ((not (pairp ts)) nil)
+    ((and (pairp (car ts)) (pairp (cdr (car ts)))
+          (xa-air-wproof-param-named-p ps (str (nth 1 (car ts)))))
+     (xa-air-wproof-peers-in-p (cdr ts) ps))
     (t nil)))
 
 ;; True when a parameter of `ps` is named `n`.
@@ -1642,7 +1649,9 @@
            (e (cond
                 ((xa-air-wproof-facts-claim-p (xa-air-inst-facts x)) "claim or (cert ...) fact on an instruction (C-F1/C-F2)")
                 ((or (xa-air-wproof-nt-p (xa-air-inst-facts x) 256) (xa-air-wproof-nt-p (xa-air-inst-attrs x) 256)
-                     (and (equal (str (xa-air-inst-op x)) "h.const") (eq (xa-air-v-op-tag (car (xa-air-inst-args x))) 'imm-type)
+                     (and (equal (str (xa-air-inst-op x)) "h.const")
+                          (pairp (xa-air-inst-args x))
+                          (eq (xa-air-v-op-tag (car (xa-air-inst-args x))) 'imm-type)
                           (xa-air-wproof-nt-p (xa-air-inst-args x) 64)))
                  "nt: string survives (C-N1)")
                 (t nil))))

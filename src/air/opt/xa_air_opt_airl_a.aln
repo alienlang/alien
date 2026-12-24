@@ -2133,8 +2133,7 @@
     ((null im) (cons ps nil))
     ((null ps) (cons (reverse acc) chg))
     (t (let* ((p (car ps)) (fs (xa-air-v-param-facts p))
-              (add-p (and (not (null (get im idx))) (not (xa-air-sbb-has-kind-p fs "list"))
-                          (not (xa-air-sbb-has-kind-p fs "pair")))))
+              (add-p (and (not (null (get im idx))) (not (xa-air-v-has-fact-p fs "kind")))))
          (xa-air-ipa-pl-stamp-ps (cdr ps) (fx+ idx 1) im
            (cons (if add-p (list (xa-air-v-param-name p) (xa-air-v-param-type p) (cons (list "kind" "list") fs)) p) acc)
            (or chg add-p))))))
@@ -2163,7 +2162,7 @@
                        (put lm d0 t) lm))
                 (fs (if pl-arg (vec-ref ins 4) nil)) (at (if pl-arg (vec-ref ins 6) nil))
                 (ak0 (if (or (not pl-arg) (null at)) nil (xa-air-v-get-attr at "k0")))
-                (st-f (and pl-arg (equal op "h.cdr") (not (xa-air-sbb-has-kind-p fs "list")) (not (xa-air-sbb-has-kind-p fs "pair"))))
+                (st-f (and pl-arg (equal op "h.cdr") (not (xa-air-v-has-fact-p fs "kind"))))
                 (st-k (and pl-arg (not (equal (cdr ak0) "pair")) (not (equal (cdr ak0) "list"))))
                 (stamp-p (or st-f st-k))
                 (nins (if stamp-p (xa-air-mk-inst dsts op0 args (if st-f (cons (list "kind" "list") fs) fs)

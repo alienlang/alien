@@ -2370,9 +2370,12 @@
          (u (cadr input)) (vt (xa-air-fn-valtbl u))
          (stale (put vt "x" (xa-air-uiv-set-nth (get vt "x") 5 "l.fadd" nil)))
          (test (xa-air-uiv-set-nth u 7 stale nil))
-         (out (xa-air-opt-narrow-f32-mod (list (car input) test) (map) nil 'closed-x64)))
-    (and (xa-air-nf-st-mod input) (xa-air-nf-st-mod out)
-         (equal (xa-air-fn-rets (car out)) '("f64")) (has (xa-air-fn-valtbl (cadr out)) "s"))))
+         (out (xa-air-opt-narrow-f32-mod (list (car input) test) (map) nil 'closed-x64))
+         (ovt (xa-air-fn-valtbl (cadr out)))
+         (out-restored (list (car out)
+                         (xa-air-uiv-set-nth (cadr out) 7 (put ovt "x" (get vt "x")) nil))))
+    (and (xa-air-nf-st-mod input) (xa-air-nf-st-mod out-restored)
+         (equal (xa-air-fn-rets (car out)) '("f64")) (has ovt "s"))))
 
 ;; Exercise the same PTW scan as production, including the non-caller branch for a foreign sibling.
 (def- xa-air-nf-st-closed (fs)

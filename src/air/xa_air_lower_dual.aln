@@ -1864,7 +1864,7 @@
 (def- xa-air-w13b-reps-eq-p (a b)
   (cond
     ((and (null a) (null b)) t)
-    ((or (null a) (null b)) nil)
+    ((or (not (pairp a)) (not (pairp b))) nil)
     ((equal (str (car a)) (str (car b))) (xa-air-w13b-reps-eq-p (cdr a) (cdr b)))
     (t nil)))
 ;; Verify one call or tailcall site `site` against its in-module callee's header in `fm`.
@@ -2777,3 +2777,180 @@
                     st2)))
         (cons (xa-air-mk-term "unreachable" nil src nil) st3))
       (cons nterm st2))))
+
+;; Pre-checks one block and normalizes list-backed insts to a vector once up-front.
+;; Returns `(errs . (blk-norm . changed-p))`.
+(def- xa-air-v-precheck-blk (blk fn-name errs)
+  (if (not (and (xa-air-v-rec-ok-p blk 7)
+                (eq (if (vecp blk) (vec-ref blk 0) (car blk)) 'air-blk)
+                (xa-air-s3-fixnum-p (xa-air-blk-id blk)) (fx>= (xa-air-blk-id blk) 0)
+                (xa-air-v-ident-ok-p (xa-air-blk-name blk))))
+    (cons (xa-air-v-push-err errs fn-name nil nil "Malformed block record") (cons blk nil))
+    (let* ((bname (xa-air-blk-name blk))
+           (e1 (xa-air-v-check-specs-proper (xa-air-blk-params blk) 3
+                 fn-name bname "Malformed block param list" errs))
+           (raw-insts (xa-air-blk-insts blk))
+           (insts-ok (or (vecp raw-insts) (xa-air-proper-list-p raw-insts)))
+           (norm-insts (cond ((vecp raw-insts) raw-insts)
+                             (insts-ok (xa-air-list-to-vec raw-insts))
+                             (t nil)))
+           (e2 (if insts-ok
+                 (xa-air-v-precheck-insts-vec norm-insts 0 (vec-len norm-insts)
+                   fn-name bname e1)
+                 (xa-air-v-push-err e1 fn-name bname nil
+                   "Malformed block instruction sequence")))
+           (term (xa-air-blk-term blk))
+           (e3
+             (cond
+               ((null term) e2)
+               ((not (and (xa-air-v-rec-ok-p term 5)
+                          (eq (if (vecp term) (vec-ref term 0) (car term)) 'air-term)
+                          (xa-air-v-ident-ok-p (xa-air-term-op term))))
+                (xa-air-v-push-err e2 fn-name bname nil "Malformed terminator record"))
+               (t
+                (xa-air-v-check-ops-proper (xa-air-term-args term)
+                  fn-name bname "terminator" e2))))
+           (chg (and insts-ok (not (vecp raw-insts))))
+           (nblk (if chg
+                   (xa-air-mk-blk (xa-air-blk-id blk) bname (xa-air-blk-params blk)
+                     norm-insts term (xa-air-blk-attrs blk))
+                   blk)))
+      (cons e3 (cons nblk chg)))))
+
+;; Walks blocks in `bvec`, normalizing list insts once (pre-checking when `fn-name` non-nil).
+(def xa-air-v-blks-walk (bvec (i i64) (n i64) fn-name errs acc chg)
+  (if (fx>= i n)
+    (cons errs (cons (if chg (xa-air-list-to-vec (reverse acc)) bvec) chg))
+    (let* ((blk (vec-ref bvec i))
+           (r (if (null fn-name)
+                (let* ((ri (xa-air-blk-insts blk))
+                       (bc (and (not (vecp ri)) (xa-air-proper-list-p ri)))
+                       (nb (if bc
+                             (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)
+                               (xa-air-blk-params blk) (xa-air-list-to-vec ri)
+                               (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                             blk)))
+                  (cons errs (cons nb bc)))
+                (xa-air-v-precheck-blk blk fn-name errs)))
+           (nblk (car (cdr r)))
+           (bchg (cdr (cdr r)))
+           (nacc (cond
+                   (chg (cons nblk acc))
+                   (bchg (cons nblk (xa-air-v-vec-prefix-rev bvec 0 i nil)))
+                   (t nil))))
+      (xa-air-v-blks-walk bvec (fx+ i 1) n fn-name (car r) nacc (or chg bchg)))))
+
+;; Pre-checks function header, valtbl, blkidx, signature lists, and block/inst sequences,
+;; normalizing list-backed blocks/insts to vectors once up-front. Returns `(errs . fn-norm)`.
+(def xa-air-v-precheck-fn (fn errs0)
+  (if (not (and (xa-air-v-list-rec-ok-p fn 11) (eq (car fn) 'air-fn)))
+    (cons (xa-air-v-push-err errs0 "<module>" nil nil "Malformed function record") fn)
+    (let* ((fn-name (xa-air-fn-name fn))
+           (eff (xa-air-fn-effects fn))
+           (caps (xa-air-fn-caps fn))
+           (valtbl (xa-air-fn-valtbl fn))
+           (blkidx (xa-air-fn-blkidx fn))
+           (fparams (xa-air-fn-params fn))
+           (frets (xa-air-fn-rets fn))
+           (raw-blks (xa-air-fn-blocks fn))
+           (nm-ok (stringp fn-name))
+           (lbl (if nm-ok fn-name "<fn>"))
+           (fc (vec lbl nil))
+           (ec (xa-air-v-err-if (or (null caps) (and (xa-air-s3-fixnum-p caps) (fx>= caps 0)))
+                 (xa-air-v-err-if (or (null eff) (and (xa-air-s3-fixnum-p eff) (fx>= eff 0)))
+                   (xa-air-v-err-if nm-ok errs0 fc "Function name must be a string")
+                   fc "Function effects must be a fixnum")
+                 fc "Function caps must be a fixnum"))
+           (e0 (cond
+                 ((null valtbl) ec)
+                 ((mapp valtbl)
+                  (xa-air-v-precheck-valtbl-loop (map-keys valtbl) valtbl lbl ec))
+                 (t (xa-air-v-push-err ec lbl nil nil "Function valtbl must be a map"))))
+           (e1 (xa-air-v-err-if (or (null blkidx) (mapp blkidx)) e0 fc
+                 "Function blkidx must be a map"))
+           (e2 (xa-air-v-check-specs-proper fparams 3 lbl nil
+                 "Malformed function param list" e1))
+           (e3 (xa-air-v-err-if (xa-air-proper-list-p frets) e2 fc
+                 "Malformed function return type list"))
+           (blks-ok (or (vecp raw-blks) (xa-air-proper-list-p raw-blks)))
+           (bvec (cond ((vecp raw-blks) raw-blks)
+                       (blks-ok (xa-air-list-to-vec raw-blks))
+                       (t nil)))
+           (bres (if blks-ok
+                   (xa-air-v-blks-walk bvec 0 (vec-len bvec) lbl e3 nil nil)
+                   (cons (xa-air-v-push-err e3 lbl nil nil
+                           "Malformed basic blocks sequence")
+                         (cons nil nil))))
+           (errs (car bres))
+           (nblks (car (cdr bres)))
+           (bchg (or (and blks-ok (not (vecp raw-blks))) (cdr (cdr bres))))
+           (nfn (if (and (eq errs errs0) bchg)
+                  (xa-air-mk-fn fn-name fparams frets eff caps nblks valtbl
+                    (xa-air-fn-valord fn) blkidx (xa-air-fn-attrs fn))
+                  fn)))
+      (cons errs nfn))))
+
+;; Pre-checks a module's static data list and list-only entry shapes before building data-map.
+(def xa-air-v-precheck-data (data-list errs)
+  (cond
+    ((null data-list) errs)
+    ((not (pairp data-list))
+     (xa-air-v-push-err errs "<module>" nil nil "Malformed module data list"))
+    (t
+     (let* ((d (car data-list))
+            (ok (and (xa-air-v-list-rec-ok-p d 2)
+                     (xa-air-v-ident-ok-p (car d))
+                     (xa-air-v-ident-ok-p (nth 1 d)))))
+       (xa-air-v-precheck-data (cdr data-list)
+         (xa-air-v-err-if ok errs (vec "<module>" nil) "Malformed module data entry"))))))
+
+;; Pre-checks all module functions (list-only) and normalizes list-backed blocks/insts once.
+;; Returns `(errs . norm-funcs)`.
+(def xa-air-v-precheck-funcs (funcs acc-fns errs)
+  (cond
+    ((null funcs) (cons errs (reverse acc-fns)))
+    ((not (pairp funcs))
+     (cons (xa-air-v-push-err errs "<module>" nil nil "Malformed module function list") nil))
+    (t
+     (let ((pr (xa-air-v-precheck-fn (car funcs) errs)))
+       (xa-air-v-precheck-funcs (cdr funcs) (cons (cdr pr) acc-fns) (car pr))))))
+
+;; Shared module precheck + map/alias setup for sequential and parallel AIR verifiers.
+;; Returns `(t mname mod-attrs nfuncs fn-map data-map e1b)` or `(nil errs)`.
+(def xa-air-v-mod-prep (mod allow-priv-p ext-sigs syscall-abi)
+  (if (not (and (xa-air-v-list-rec-ok-p mod 5) (eq (car mod) 'air-mod)))
+    (list nil (list "[AIR verify] <module>: Malformed air-mod record"))
+    (let ((raw-name (xa-air-mod-name mod)))
+      (if (not (xa-air-v-ident-ok-p raw-name))
+        (list nil (list "[AIR verify] <module>: Malformed module name"))
+        (let* ((mname (str raw-name))
+               (mod-attrs (xa-air-mod-attrs mod))
+               (data-list (xa-air-mod-data mod))
+               (ema (if (null mod-attrs) nil
+                      (xa-air-v-check-attrs-list mod-attrs mname nil nil "module" nil)))
+               (ep (xa-air-v-err-if
+                     (or allow-priv-p (not (xa-air-v-has-attr-p mod-attrs "privileged")))
+                     ema (vec mname nil)
+                     "Module declares privileged attr without allow-privileged-p"))
+               (pf (xa-air-v-precheck-funcs (xa-air-mod-funcs mod) nil
+                     (xa-air-v-precheck-data data-list ep))))
+          (if (not (eq (car pf) ep))
+            (list nil (reverse (car pf)))
+            (let* ((nfuncs (cdr pf))
+                   (priv-p (and allow-priv-p (xa-air-v-has-attr-p mod-attrs "privileged")))
+                   (dm (xa-air-v-build-data-map-opts data-list (map) priv-p ep))
+                   (fm (xa-air-v-build-fn-map nfuncs (map) (cdr dm)))
+                   (fm0 (if ext-sigs (put (car fm) 'xa-verify-extern-sigs ext-sigs) (car fm)))
+                   (fm1 (if syscall-abi (put fm0 'xa-verify-syscall-abi syscall-abi) fm0))
+                   (fn-map (xa-air-v-attach-eff-caps nfuncs fm1 priv-p))
+                   (e1b (xa-air-v-check-all-entry-aliases nfuncs fn-map (map) (cdr fm))))
+              (list t mname mod-attrs nfuncs fn-map (car dm) e1b))))))))
+
+;; Shared module verification tail (wproof + W13b ABI + reverse) for seq & par verifiers.
+(def xa-air-v-mod-finish (mod mname nfuncs e1c)
+  (let* ((e2 (xa-air-wproof-verify-mod nfuncs e1c))
+         (abi-err (xa-air-w13b-verify-abi-mod mod))
+         (e3 (if (null abi-err) e2
+               (cons (cat "[AIR verify] " (cat mname (cat ": " abi-err))) e2)))
+         (errs (reverse e3)))
+    (list (null errs) errs)))

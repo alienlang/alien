@@ -1974,18 +1974,6 @@
                            (im (xa-be-wasm-imm-blks blks 0 nb (map) imm-fns hh empty-ng)))
                       (xa-be-wasm-imm-rets-ok-p blks 0 nb im imm-fns)))))
       (xa-be-wasm-imm-ret-round (cdr fns) imm-fns (if ok (put acc (xa-air-fn-name fn) t) acc) empty-ng))))
-;; Stamp `"nogc-imm"` fact onto proven immediate `val` entries in `vt` while preserving all 6 SSA metadata fields.
-(def- xa-be-wasm-stamp-vt (ks vt)
-  (if (null ks)
-    vt
-    (let* ((k (car ks))
-           (e (get vt k))
-           (vt1 (if (and (pairp e) (equal (xa-be-wasm-tyname (nth 1 e)) "val")
-                         (not (xa-air-v-has-fact-p (nth 2 e) "fix"))
-                         (not (xa-air-v-has-fact-p (nth 2 e) "nogc-imm")))
-                  (put vt k (cons (nth 0 e) (cons (nth 1 e) (cons (cons "nogc-imm" (nth 2 e)) (cdr (cdr (cdr e)))))))
-                  vt)))
-      (xa-be-wasm-stamp-vt (cdr ks) vt1))))
 ;; Stamp "nogc-imm" across all functions in `fns` using `imm-fns`.
 (def xa-be-wasm-stamp-imm-fns (fns imm-fns empty-ng acc)
   (if (null fns)
@@ -1998,10 +1986,7 @@
                  (map)))
            (fn1 (if (fx= (map-len im) 0)
                   fn
-                  (let* ((vt0 (xa-air-fn-valtbl fn)) (vt1 (xa-be-wasm-stamp-vt (map-keys im) vt0)))
-                    (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
-                      (xa-air-fn-effects fn) (xa-air-fn-caps fn) blks vt1 (xa-air-fn-valord fn)
-                      (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))))
+                  (xa-be-wasm-stamp-fn-imm fn blks nb im))))
       (xa-be-wasm-stamp-imm-fns (cdr fns) imm-fns empty-ng (cons fn1 acc)))))
 ;; Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i32(fp - 8)`),
 ;; using i32 scratch local `tmp` so unwind/host-return/reset paths never leave `$g_tsb` pointing at an unwound frame.
