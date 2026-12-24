@@ -19,20 +19,16 @@ set_option linter.unusedVariables false
 /-! ## Section 1: Core Vector, Buffer & Bitwise Helpers -/
 
 private theorem put_i64_len (m : List Int) (i v : Int) :
-    aI64VecLenTyped (elf_checked_put_i64_typed m i v) = aI64VecLenTyped m := by
-  unfold elf_checked_put_i64_typed; split <;> simp only [alien_i64Len_set]
+    aI64VecLenTyped (elf_checked_put_i64_typed m i v) = aI64VecLenTyped m :=
+  alien_put_i64_len m i v
 
 private theorem put_i64_ref_same (m : List Int) (i v : Int) (h0 : 0 <= i) (h1 : i < aI64VecLenTyped m) :
-    aI64VecRefTyped (elf_checked_put_i64_typed m i v) i = v := by
-  simp only [elf_checked_put_i64_typed, h0, h1, decide_true, Bool.and_self, reduceDIte, ge_iff_le,
-    alien_i64Ref_set_same m i v h0 h1]
+    aI64VecRefTyped (elf_checked_put_i64_typed m i v) i = v :=
+  alien_put_i64_ref_same m i v h0 h1
 
 private theorem put_i64_ref_ne (m : List Int) (i j v : Int) (hj : 0 <= j) (hne : Ne j i) :
-    aI64VecRefTyped (elf_checked_put_i64_typed m i v) j = aI64VecRefTyped m j := by
-  unfold elf_checked_put_i64_typed; split
-  . rename_i h; simp only [Bool.and_eq_true,
-      decide_eq_true_eq] at h; exact alien_i64Ref_set_ne m i j v (by omega) hj hne
-  . rfl
+    aI64VecRefTyped (elf_checked_put_i64_typed m i v) j = aI64VecRefTyped m j :=
+  alien_put_i64_ref_ne m i j v hj hne
 
 private theorem meta_write_lo_len (m : List Int) (s0 s1 s2 s3 s4 s5 s6 : Int) :
     aI64VecLenTyped (elf_checked_meta_write_lo_typed m s0 s1 s2 s3 s4 s5 s6) = aI64VecLenTyped m := by
@@ -52,15 +48,8 @@ private theorem dite_or3_and (a b : Prop) [Decidable a] [Decidable b] (c d : Boo
   by_cases ha : a <;> by_cases hb : b <;> simp_all
 
 private theorem get_u8_in_byte_range (buf : List Int) (i : Int) :
-    0 <= elf_checked_get_u8_typed buf i /\ elf_checked_get_u8_typed buf i <= 255 := by
-  unfold elf_checked_get_u8_typed
-  split
-  . rename_i h
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-    unfold aU8VecRefTyped aU8Wrap
-    simp only [show Not (i < 0) by omega, reduceIte]
-    omega
-  . omega
+    0 <= elf_checked_get_u8_typed buf i /\ elf_checked_get_u8_typed buf i <= 255 :=
+  alien_get_u8_bounds buf i
 
 private theorem nat_and_pred_eq_zero_iff_pow2 :
     forall n : Nat, 0 < n -> (n &&& (n - 1) = 0 <-> exists k : Nat, n = 2 ^ k) := by
@@ -136,10 +125,8 @@ private theorem pow2_le_59_bound (k : Nat) (hk : k <= 59) :
   have hcast : ((2 : Nat) ^ k : Int) = (2 : Int) ^ k := by simp
   omega
 
-private theorem aFxWrap_eq_self (n : Int) (h1 : 0 <= n) (h2 : n < 1152921504606846976) : aFxWrap n = n := by
-  unfold aFxWrap aFxModVal aFxHalf
-  have hm : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt h1 (by omega)
-  rw [hm]; simp only [show Not (n >= 1152921504606846976) by omega, reduceIte]
+private theorem aFxWrap_eq_self (n : Int) (h1 : 0 <= n) (h2 : n < 1152921504606846976) : aFxWrap n = n :=
+  alien_fxWrap_of_nonneg h1 h2
 
 /-! ## Section 2: Pass 1 - Universal Primitives & Safety -/
 

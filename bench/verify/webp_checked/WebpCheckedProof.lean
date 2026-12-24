@@ -19,48 +19,31 @@ set_option linter.unusedVariables false
 
 /-! ## Section 1: Private Vector, Arithmetic & Bitwise Helpers (Pure Typed Extraction) -/
 
-private theorem lB : (forall a b : Bool, ((a && b) = true) = (a = true /\ b = true)) /\ (forall a b : Bool,
-    ((a || b) = true) = (a = true \/ b = true)) /\ (forall b : Bool, ((!b) = true) = (b = false)) /\ (forall b : Bool,
-    ((!b) = false) = (b = true)) /\ (forall a b : Bool, ((a && b) = false) = (a = false \/ b = false)) /\ (forall a b :
-    Bool, ((a || b) = false) = (a = false /\ b = false)) /\ (forall {p : Prop} [Decidable p], (decide p = true) = p) /\
-    (forall {p : Prop} [Decidable p], (decide p = false) = Not p) /\ ((false = true) = False) /\ ((true = false) =
-    False) /\ ((!true) = false) /\ ((!false) = true) /\ (forall a b : Prop, (Not (a \/ b)) = (Not a /\ Not b)) /\
-    ((Not True) = False) /\ (forall {p : Prop} [Decidable p], (Not (Not p)) = p) :=
-  And.intro Bool.and_eq_true (And.intro Bool.or_eq_true (And.intro Bool.not_eq_true' (And.intro Bool.not_eq_false'
-    (And.intro (fun a b => propext Bool.and_eq_false_iff) (And.intro (fun a b => propext Bool.or_eq_false_iff)
-    (And.intro (fun {_} {_} => decide_eq_true_eq) (And.intro (fun {_} {_} => propext decide_eq_false_iff_not)
-    (And.intro Bool.false_eq_true (And.intro Bool.true_eq_false (And.intro Bool.not_true (And.intro Bool.not_false
-    (And.intro (fun a b => propext not_or) (And.intro not_true_eq_false (fun {_} {_}
-        => propext Decidable.not_not))))))))))))))
-
 private theorem put_i64_len (mt : List Int) (i v : Int) :
-    aI64VecLenTyped (webp_checked_put_i64_typed mt i v) = aI64VecLenTyped mt := by
-  unfold webp_checked_put_i64_typed; split <;> simp only [alien_i64Len_set]
+    aI64VecLenTyped (webp_checked_put_i64_typed mt i v) = aI64VecLenTyped mt :=
+  alien_put_i64_len mt i v
 
 private theorem put_i64_ref_same (mt : List Int) (i v : Int) (h0 : 0 <= i) (h1 : i < aI64VecLenTyped mt) :
-    aI64VecRefTyped (webp_checked_put_i64_typed mt i v) i = v := by
-  unfold webp_checked_put_i64_typed; split
-  . exact alien_i64Ref_set_same mt i v h0 h1
-  . simp only [lB] at *; omega
+    aI64VecRefTyped (webp_checked_put_i64_typed mt i v) i = v :=
+  alien_put_i64_ref_same mt i v h0 h1
 
 private theorem put_i64_ref_ne (mt : List Int) (i j v : Int) (hj : 0 <= j) (hne : Ne j i) :
-    aI64VecRefTyped (webp_checked_put_i64_typed mt i v) j = aI64VecRefTyped mt j := by
-  unfold webp_checked_put_i64_typed; split
-  . simp only [lB] at *; exact alien_i64Ref_set_ne mt i j v (by omega) hj hne
-  . rfl
+    aI64VecRefTyped (webp_checked_put_i64_typed mt i v) j = aI64VecRefTyped mt j :=
+  alien_put_i64_ref_ne mt i j v hj hne
 
 private theorem get_i64_in_bounds (mt : List Int) (i : Int) (h0 : 0 <= i) (h1 : i < aI64VecLenTyped mt) :
-    webp_checked_get_i64_typed mt i = aI64VecRefTyped mt i := by
-  unfold webp_checked_get_i64_typed; rw [dite_eq_left (by simp only [lB]; omega)]
+    webp_checked_get_i64_typed mt i = aI64VecRefTyped mt i :=
+  alien_get_i64_in_bounds mt i h0 h1
 
 private theorem meta_rc_in_bounds (mt : List Int) (hm : 10 <= aI64VecLenTyped mt) :
     webp_checked_webp_meta_rc_typed mt = aI64VecRefTyped mt 0 := by
-  unfold webp_checked_webp_meta_rc_typed; rw [dite_eq_right (by omega)]; exact get_i64_in_bounds mt 0
-      (by omega) (by omega)
+  unfold webp_checked_webp_meta_rc_typed; split
+  . omega
+  . exact get_i64_in_bounds mt 0 (by omega) (by omega)
 
 private theorem meta_write_len (mt : List Int) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : Int) :
-    aI64VecLenTyped (webp_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) = aI64VecLenTyped mt := by
-  unfold webp_checked_meta_write_typed; split <;> simp only [put_i64_len]
+    aI64VecLenTyped (webp_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) = aI64VecLenTyped mt :=
+  alien_meta_write10_len mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9
 
 private theorem meta_fail_len (mt : List Int) (e : Int) :
     aI64VecLenTyped (webp_checked_meta_fail_typed mt e) = aI64VecLenTyped mt := by
@@ -71,12 +54,8 @@ private theorem meta_write_ref (mt : List Int) (hm : 10 <= aI64VecLenTyped mt)
     aI64VecRefTyped (webp_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) i =
     if i = 0 then s0 else if i = 1 then s1 else if i = 2 then s2 else if i = 3 then s3
     else if i = 4 then s4 else if i = 5 then s5 else if i = 6 then s6 else if i = 7 then s7
-    else if i = 8 then s8 else s9 := by
-  unfold webp_checked_meta_write_typed; rw [dite_eq_right (show Not (aI64VecLenTyped mt < 10) by omega)]
-  have hc : i = 9 \/ i = 8 \/ i = 7 \/ i = 6 \/ i = 5 \/ i = 4 \/ i = 3 \/ i = 2 \/ i = 1 \/ i = 0 := by omega
-  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
-  (repeat (rw [put_i64_ref_ne _ _ _ _ (by omega) (by omega)])) <;>
-  (rw [put_i64_ref_same _ _ _ (by omega) (by (try simp only [put_i64_len]); omega)]; rfl)
+    else if i = 8 then s8 else s9 :=
+  alien_meta_write10_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 i hi0 hi1
 
 private theorem meta_write_rc (mt : List Int) (hm : 10 <= aI64VecLenTyped mt) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : Int) :
     webp_checked_webp_meta_rc_typed (webp_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) = s0 := by
@@ -90,7 +69,7 @@ private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 <= aI64Vec
 private theorem meta_fail_ref_tail (mt : List Int) (e : Int) (hm : 10 <= aI64VecLenTyped mt) (j : Int) (hj1 : 1 <= j)
     (hj10 : j < 10) : aI64VecRefTyped (webp_checked_meta_fail_typed mt e) j = -1 := by
   unfold webp_checked_meta_fail_typed
-  rw [meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj10]
+  rw [meta_write_ref mt hm _ _ _ _ _ _ _ _ _ _ j (by omega) hj10]
   simp only [show Ne j 0 by omega, reduceIte, ite_self]
 
 private theorem clear_short_meta_loop_len (mt : List Int) (i rem : Int) (hrem : rem >= 0) :
@@ -124,25 +103,20 @@ private theorem clear_short_meta_ref (mt : List Int) (j : Int) (hj0 : 0 <= j) (h
   exact clear_short_meta_loop_ref mt 0 (aI64VecLenTyped mt) (by omega) j (by omega) hj0 (by omega) hj1
 
 private theorem put_u8_len (xs : List Int) (i v : Int) :
-    aU8VecLenTyped (webp_checked_put_u8_typed xs i v) = aU8VecLenTyped xs := by
-  unfold webp_checked_put_u8_typed; split <;> simp only [alien_u8Len_set]
+    aU8VecLenTyped (webp_checked_put_u8_typed xs i v) = aU8VecLenTyped xs :=
+  alien_put_u8_len xs i v
 
 private theorem put_le32_len (xs : List Int) (p v : Int) :
     aU8VecLenTyped (webp_checked_put_le32_typed xs p v) = aU8VecLenTyped xs := by
   unfold webp_checked_put_le32_typed; simp only [put_u8_len]
 
 private theorem get_u8_put_u8_same (xs : List Int) (i v : Int) (hi0 : 0 <= i) (hi1 : i < aU8VecLenTyped xs)
-    (hv0 : 0 <= v) (hv1 : v <= 255) : webp_checked_get_u8_typed (webp_checked_put_u8_typed xs i v) i = v := by
-  unfold webp_checked_put_u8_typed; rw [dite_eq_left (by simp only [lB]; omega)]; unfold webp_checked_get_u8_typed
-  rw [alien_u8Len_set, dite_eq_left (by simp only [lB]; omega)]; exact alien_u8Ref_set_same xs i v hi0 hi1 hv0 hv1
+    (hv0 : 0 <= v) (hv1 : v <= 255) : webp_checked_get_u8_typed (webp_checked_put_u8_typed xs i v) i = v :=
+  alien_get_u8_put_u8_same xs i v hi0 hi1 hv0 hv1
 
 private theorem get_u8_put_u8_ne (xs : List Int) (i j v : Int) (hne : Ne j i) :
-    webp_checked_get_u8_typed (webp_checked_put_u8_typed xs i v) j = webp_checked_get_u8_typed xs j := by
-  unfold webp_checked_put_u8_typed; split
-  . rename_i h; simp only [lB] at h; unfold webp_checked_get_u8_typed; rw [alien_u8Len_set]; split
-    . rename_i hj; simp only [lB] at hj; exact alien_u8Ref_set_ne xs i j v (by omega) (by omega) hne
-    . rfl
-  . rfl
+    webp_checked_get_u8_typed (webp_checked_put_u8_typed xs i v) j = webp_checked_get_u8_typed xs j :=
+  alien_get_u8_put_u8_ne xs i j v hne
 
 private theorem get_u8_put_le32_ne (xs : List Int) (p j v : Int) (h0 : Ne j p) (h1 : Ne j (p + 1)) (h2 : Ne j (p + 2))
     (h3 : Ne j (p + 3)) :
@@ -160,10 +134,8 @@ private theorem get_le32_put_u8_ne (xs : List Int) (i q v : Int) (hdisj : i < q 
   unfold webp_checked_get_le32_typed; repeat rw [get_u8_put_u8_ne _ _ _ _ (by omega)]
 
 private theorem get_u8_nonneg_le255 (xs : List Int) (i : Int) :
-    0 <= webp_checked_get_u8_typed xs i /\ webp_checked_get_u8_typed xs i <= 255 := by
-  unfold webp_checked_get_u8_typed; split
-  . exact alien_u8Ref_bounds xs i
-  . omega
+    0 <= webp_checked_get_u8_typed xs i /\ webp_checked_get_u8_typed xs i <= 255 :=
+  alien_get_u8_bounds xs i
 
 private theorem get_le24_nonneg (xs : List Int) (p : Int) : 0 <= webp_checked_get_le24_typed xs p := by
   have h0 := get_u8_nonneg_le255 xs p; have h1 := get_u8_nonneg_le255 xs (p + 1)
@@ -229,7 +201,7 @@ theorem webp_meta_undersized_and_reuse_hygiene_universal
     have hcases : j = 9 \/ j = 8 \/ j = 7 \/ j = 6 \/ j = 5 \/ j = 4 \/ j = 3 \/ j = 2 \/ j = 1 \/ j = 0 := by omega
     rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
   . intro hlt; unfold webp_checked_webp_meta_rc_typed; (try dsimp only); repeat' split
-    all_goals first | with_reducible rfl | ((try simp only [lB] at *) <;> omega)
+    all_goals first | with_reducible rfl | ((try simp only [alien_lB] at *) <;> omega)
   . intro hlt
     dsimp only
     unfold webp_checked_webp_validate_into_typed
@@ -299,7 +271,7 @@ theorem webp_validate_bad_args_and_magic_universal (buf mt : List Int) (pos end_
   . intro hbad; unfold webp_checked_webp_validate_into_typed
     rw [dite_eq_right (show Not (aI64VecLenTyped mt < 10) by omega), dite_eq_left, meta_fail_rc_typed mt (-1) hmt]
     unfold webp_checked_check_bounds_typed webp_checked_webp_flags_valid_p_typed; repeat' split
-    all_goals first | rfl | ((try simp only [lB] at *) <;> omega)
+    all_goals first | rfl | ((try simp only [alien_lB] at *) <;> omega)
   . intro hpat; have h0 := hpat.1; have h1 := hpat.2.1; have h2 := hpat.2.2.1; have hf0 := hpat.2.2.2.1; have hf1 :=
         hpat.2.2.2.2.1; have hmd := hpat.2.2.2.2.2.1; have hmp := hpat.2.2.2.2.2.2.1; have hmf :=
             hpat.2.2.2.2.2.2.2.1; have hmtp := hpat.2.2.2.2.2.2.2.2.1; have hmc := hpat.2.2.2.2.2.2.2.2.2.1; have
@@ -444,11 +416,11 @@ theorem webp_vp8_header_universal (buf : List Int) (data sz : Int) :
   refine (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ ?_))))
   . intro hlt; unfold webp_checked_vp8_parse_wh_typed; simp only [hlt, reduceDIte]
   . intro hbad; unfold webp_checked_vp8_parse_wh_typed; (try dsimp only); repeat' split
-    all_goals first | with_reducible rfl | ((try simp only [lB] at *) <;> omega)
+    all_goals first | with_reducible rfl | ((try simp only [alien_lB] at *) <;> omega)
   . intro hbad; unfold webp_checked_vp8_parse_wh_typed; (try dsimp only); repeat' split
-    all_goals first | with_reducible rfl | ((try simp only [lB] at *) <;> omega)
+    all_goals first | with_reducible rfl | ((try simp only [alien_lB] at *) <;> omega)
   . intro hbad; unfold webp_checked_vp8_parse_wh_typed; (try dsimp only); repeat' split
-    all_goals first | with_reducible rfl | ((try simp only [lB] at *) <;> omega)
+    all_goals first | with_reducible rfl | ((try simp only [alien_lB] at *) <;> omega)
   . intro hpat; have hsz := hpat.1; have hft := hpat.2.1; have hver := hpat.2.2.1; have hsh := hpat.2.2.2.1; have hp0 :=
         hpat.2.2.2.2.1; have hb3 := hpat.2.2.2.2.2.1; have hb4 := hpat.2.2.2.2.2.2.1; have hb5 :=
             hpat.2.2.2.2.2.2.2.1; have hw := hpat.2.2.2.2.2.2.2.2.1; have hh := hpat.2.2.2.2.2.2.2.2.2
@@ -483,9 +455,9 @@ theorem webp_vp8l_header_universal (buf : List Int) (data sz : Int) :
        webp_checked_vp8l_parse_wha_typed buf data sz = a * 1073741824 + w * 32768 + h)) := by
   refine (.intro ?_ (.intro ?_ ?_))
   . intro hbad; unfold webp_checked_vp8l_parse_wha_typed; (try dsimp only); repeat' split
-    all_goals first | with_reducible rfl | ((try simp only [lB] at *) <;> omega)
+    all_goals first | with_reducible rfl | ((try simp only [alien_lB] at *) <;> omega)
   . intro hver; unfold webp_checked_vp8l_parse_wha_typed; (try dsimp only); repeat' split
-    all_goals first | with_reducible rfl | ((try simp only [lB] at *) <;> omega)
+    all_goals first | with_reducible rfl | ((try simp only [alien_lB] at *) <;> omega)
   . intro hpat; have hsz := hpat.1; have hsig := hpat.2.1; have hver := hpat.2.2
     unfold webp_checked_vp8l_parse_wha_typed
     simp only [show Not (sz < 5) by omega, hsig, decide_true, Bool.not_true,
@@ -967,7 +939,7 @@ theorem webp_anim_and_alph_rules_universal
       rw [meta_fail_rc_typed mt (-8) hmt]
   . intro hlt; unfold webp_checked_alph_hdr_ok_p_typed; simp only [hlt, reduceDIte]
   . intro hbad; unfold webp_checked_alph_hdr_ok_p_typed; (try dsimp only); repeat' split
-    all_goals first | with_reducible rfl | ((try simp only [lB] at *) <;> omega)
+    all_goals first | with_reducible rfl | ((try simp only [alien_lB] at *) <;> omega)
   . intro hpat; have hsz := hpat.1; have hrsv := hpat.2.1; have hpre := hpat.2.2.1; have hcomp := hpat.2.2.2
     unfold webp_checked_alph_hdr_ok_p_typed
     simp only [show Not (sz < 1) by omega, hrsv, decide_true, Bool.not_true,
@@ -2471,7 +2443,7 @@ theorem webp_encode_vp8l_1x1_size_and_check_universal (r g b a dst_len wp : Int)
       webp_checked_webp_encode_vp8l_1x1_check_typed r g b a dst_len wp = 32) := by
   refine (.intro rfl ?_); and_intros <;> intro h <;> unfold webp_checked_webp_encode_vp8l_1x1_check_typed
     webp_checked_u8_ok_p_typed <;> repeat' split
-  all_goals first | with_reducible rfl | ((try simp only [lB] at *) <;> omega)
+  all_goals first | with_reducible rfl | ((try simp only [alien_lB] at *) <;> omega)
 
 /-- Universal Theorem 19: `webp-encode-vp8l-1x1-into` preserves `dst` length for all inputs
     and leaves `dst` completely untouched on `-1` (invalid RGBA/bounds) or `-12` (undersized `dst`). -/
@@ -2486,7 +2458,7 @@ theorem webp_encode_vp8l_1x1_error_leaves_dst_untouched_universal (r g b a wp : 
     . dsimp only
       repeat (first | rw [put_u8_len] | rw [put_le32_len])
   . intro hneg; unfold webp_checked_webp_encode_vp8l_1x1_into_typed; (try dsimp only); repeat' split
-    all_goals first | with_reducible rfl | ((try simp only [lB] at *) <;> omega)
+    all_goals first | with_reducible rfl | ((try simp only [alien_lB] at *) <;> omega)
 
 /-! ## Section 3: Concrete End-to-End Witness Theorems (20..23) -/
 

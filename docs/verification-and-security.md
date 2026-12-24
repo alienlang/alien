@@ -415,7 +415,7 @@ Passing `--typed` with `--import-prelude` to `build/alien-lean` emits an additiv
   scalar/fx/u64/tuple fragment (`inductive` ADT lowering is deferred).
 - **Structural & well-founded loop lowering:** Recognizes bounded/monotone pure self-recursive tail loops and lowers them inside `M.AlienNative` to `Nat.fold`, structural `List` recursion, or kernel-checked well-founded recursion (`termination_by ... decreasing_by ...`), emitting explicit fail-closed `-- [unbridged: manual conditional fuel bridge required; ...]` comments where manual conditional fuel bridges apply (`Array.foldl` and automatic loop fuel bridges are deferred).
 - **Two-module shared proof library (`make verify-typed-support`):**
-  [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`228` public
+  [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`287` public
   axiom-verified theorems, macro-free, leaving
   [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) 100% untouched) supplies native
   helpers, embeddings, and 6 reusable lemma families; proof-only
@@ -619,7 +619,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **408** Lean 4 proof files prove **15,210 public / 21,826 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **408** Lean 4 proof files prove **15,249 public / 21,822 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
 ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 139
@@ -707,8 +707,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Shared Typed Support Library & Proof-Only Tactic Pack:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`AlienTypedPrelude.lean`, `AlienSimp.lean`)
   - **Files:** 2
-  - **Public Theorems:** 248
-  - **Total Theorems:** 255
+  - **Public Theorems:** 287
+  - **Total Theorems:** 294
   - **Make Target / Notes:** `make verify-typed-support` (also run by `make verify`; macro-free shared `alien-lean --typed` library + proof-only exact-4-macro tactic pack with negative containment tests)
 - **Core Security, Opt, Macro, Compiler, GC & Actor Suites:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`alien_{security_invariants,opt_rules,macro_proofs,compiler_proofs,actor_sandbox_proofs,gc_hamt_proofs}.lean`)
@@ -1416,7 +1416,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/wire_checked/`](../bench/verify/wire_checked/) (`WireCheckedExtracted`, `WireCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 31
-  - **Total Theorems:** 71
+  - **Total Theorems:** 69
   - **Make Target / Notes:** `make verify-wire-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 55 production roots from
     [`lib/wasm_checked.aln`](../lib/wasm_checked.aln) and
@@ -1445,7 +1445,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/dns_checked/`](../bench/verify/dns_checked/) (`DnsCheckedExtracted`, `DnsCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 38
-  - **Total Theorems:** 95
+  - **Total Theorems:** 92
   - **Make Target / Notes:** `make verify-dns-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 57 production roots from
     [`lib/dns_checked.aln`](../lib/dns_checked.aln) reusing `codec_emit/check-lit-span` via
@@ -1508,12 +1508,12 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/asn1_checked/`](../bench/verify/asn1_checked/) (`Asn1CheckedExtracted`, `Asn1CheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 51
-  - **Total Theorems:** 116
+  - **Total Theorems:** 115
   - **Make Target / Notes:** `make verify-asn1-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 66 production roots from
     [`lib/asn1_checked.aln`](../lib/asn1_checked.aln) via
     [`check-lean-extraction.aln --suite asn1-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (43 public / 108 total in `Asn1CheckedProof.lean` plus 8 extracted `*_spec` theorems in
+    4.36.0 proofs (43 public / 107 total in `Asn1CheckedProof.lean` plus 8 extracted `*_spec` theorems in
     `Asn1CheckedExtracted.lean`) covering X.690 Section 10.2 / X.680 Table 1 universal tags `1..30`
     excluding reserved `15` (universal tags `0` and `> 30` fail closed) and short/minimal high-form tag
     scanning (`asn1_universal_pc_ok_exact`, `asn1_universal_pc_ok_iff`,
@@ -1686,7 +1686,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/cbor_checked/`](../bench/verify/cbor_checked/) (`CborCheckedExtracted`, `CborCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 52
-  - **Total Theorems:** 124
+  - **Total Theorems:** 123
   - **Make Target / Notes:** `make verify-cbor-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 108 production roots from
     [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via
@@ -2511,12 +2511,12 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/webp_checked/`](../bench/verify/webp_checked/) (`WebpCheckedExtracted`, `WebpCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 26
-  - **Total Theorems:** 78
+  - **Total Theorems:** 77
   - **Make Target / Notes:** `make verify-webp-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 39 typed production roots from
     [`lib/webp_checked.aln`](../lib/webp_checked.aln) via
     [`check-lean-extraction.aln --suite webp-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (23 public / 75 total in `WebpCheckedProof.lean` with `0` `AValModel` references and
+    4.36.0 proofs (23 public / 74 total in `WebpCheckedProof.lean` with `0` `AValModel` references and
     `0 eval*_eq`, plus 3 extracted recursive-loop `*_spec` theorems
     `webp_checked_clear_short_meta_loop_spec`, `webp_checked_scan_anmf_loop_spec`, and
     `webp_checked_walk_vp8x_loop_spec` in `WebpCheckedExtracted.lean`, where termination is checked by Lean
@@ -2918,12 +2918,12 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/ttf_checked/`](../bench/verify/ttf_checked/) (`TtfCheckedExtracted`, `TtfCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 39
-  - **Total Theorems:** 126
+  - **Total Theorems:** 124
   - **Make Target / Notes:** `make verify-ttf-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 69 typed production roots from
     [`lib/ttf_checked.aln`](../lib/ttf_checked.aln) via
     [`check-lean-extraction.aln --suite ttf-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (24 public = 20 universal + 4 concrete `witness_*` / 111 total in `TtfCheckedProof.lean`
+    4.36.0 proofs (24 public = 20 universal + 4 concrete `witness_*` / 109 total in `TtfCheckedProof.lean`
     with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus 15 public / 15 total
     extracted `*_spec` theorems in `TtfCheckedExtracted.lean` whose recursive termination is checked by Lean
     `termination_by`/`decreasing_by` and which carries `variable [AValModel]` for byte-vector builtins).
@@ -3226,12 +3226,12 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/ogg_checked/`](../bench/verify/ogg_checked/) (`OggCheckedExtracted`, `OggCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 39
-  - **Total Theorems:** 95
+  - **Total Theorems:** 89
   - **Make Target / Notes:** `make verify-ogg-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 47 typed production
     roots from [`lib/ogg_checked.aln`](../lib/ogg_checked.aln) via
     [`check-lean-extraction.aln --suite ogg-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (`24` public / `80` total in `OggCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
+    4.36.0 proofs (`24` public / `74` total in `OggCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus `15` public / `15` total in `OggCheckedExtracted.lean`: `6`
     extracted `*_spec` termination theorems `ogg_checked_clear_short_meta_loop_spec`,
     `ogg_checked_crc32_range_loop_spec`, `ogg_checked_scan_lacing_loop_spec`,
@@ -3354,12 +3354,12 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/pcap_checked/`](../bench/verify/pcap_checked/) (`PcapCheckedExtracted`, `PcapCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 38
-  - **Total Theorems:** 103
+  - **Total Theorems:** 93
   - **Make Target / Notes:** `make verify-pcap-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 54 typed production
     roots from [`lib/pcap_checked.aln`](../lib/pcap_checked.aln) via
     [`check-lean-extraction.aln --suite pcap-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (26 public / 91 total in `PcapCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
+    4.36.0 proofs (26 public / 81 total in `PcapCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus 12 public / 12 total in `PcapCheckedExtracted.lean`: 5 extracted
     `*_spec` termination theorems `pcap_checked_clear_short_meta_loop_spec`,
     `pcap_checked_scan_classic_loop_spec`, `pcap_checked_check_options_loop_spec`,
@@ -3434,12 +3434,12 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/net_pkt_checked/`](../bench/verify/net_pkt_checked/) (`NetPktCheckedExtracted`, `NetPktCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 43
-  - **Total Theorems:** 118
+  - **Total Theorems:** 101
   - **Make Target / Notes:** `make verify-net-pkt-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 51 typed production
     roots from [`lib/net_pkt_checked.aln`](../lib/net_pkt_checked.aln) via
     [`check-lean-extraction.aln --suite net-pkt-checked`](../bench/verify/check-lean-extraction.aln),
-    Init-only Lean 4.36.0 proofs (`27` public / `102` total in `NetPktCheckedProof.lean` with `0`
+    Init-only Lean 4.36.0 proofs (`27` public / `85` total in `NetPktCheckedProof.lean` with `0`
     `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus `16` public / `16` total in
     `NetPktCheckedExtracted.lean`: `6` extracted `*_spec` termination theorems
     `net_pkt_checked_clear_short_meta_loop_spec`, `net_pkt_checked_csum_loop_spec`,
@@ -3665,8 +3665,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **408**
-  - **Public Theorems:** **15,210**
-  - **Total Theorems:** **21,826**
+  - **Public Theorems:** **15,249**
+  - **Total Theorems:** **21,822**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

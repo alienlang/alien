@@ -17,35 +17,23 @@ set_option linter.unusedSectionVars false
 set_option linter.unusedSimpArgs false
 set_option linter.unusedVariables false
 
-private theorem dneg {c : Prop} [Decidable c] {a : Sort u} {t : c -> a} {e : Not c -> a} (h : Not c) :
-    dite c t e = e h := by simp only [h, reduceDIte]
-
-private theorem dpos {c : Prop} [Decidable c] {a : Sort u} {t : c -> a} {e : Not c -> a} (h : c) :
-    dite c t e = t h := by simp only [h, reduceDIte]
-
 /-! ## Shared Byte-Buffer, Slice & Big-Endian Helpers -/
 
 private theorem check_lit_span_iff (n pos len : Int) : codec_emit_check_lit_span_typed n pos len = true <-> 0 <= n /\ 0
-    <= pos /\ pos <= n /\ 0 <= len /\ len <= n - pos := by
-  unfold codec_emit_check_lit_span_typed; simp only [Bool.and_eq_true, decide_eq_true_eq]
-  constructor <;> intro h <;> omega
-
-private theorem not_bang_eq_true {b : Bool} (h : Not ((!b) = true)) : b = true := by
-  cases b with | true => rfl | false => exact False.elim (h rfl)
+    <= pos /\ pos <= n /\ 0 <= len /\ len <= n - pos :=
+  alien_check_span_iff n pos len
 
 private theorem dns_get_eq (xs : List Int) (i : Int) (h0 : 0 <= i) (h1 : i < aU8VecLenTyped xs) :
-    dns_checked_get_u8_typed xs i = aU8VecRefTyped xs i := by
-  unfold dns_checked_get_u8_typed
-  rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+    dns_checked_get_u8_typed xs i = aU8VecRefTyped xs i :=
+  alien_get_u8_in_bounds xs i h0 h1
 
 private theorem dns_get_bounds (xs : List Int) (i : Int) : 0 <= dns_checked_get_u8_typed xs i /\
-    dns_checked_get_u8_typed xs i <= 255 := by
-  unfold dns_checked_get_u8_typed; split; (. exact alien_u8Ref_bounds xs i); . omega
+    dns_checked_get_u8_typed xs i <= 255 :=
+  alien_get_u8_bounds xs i
 
 private theorem dns_put_eq (xs : List Int) (wp b : Int) (h0 : 0 <= wp) (h1 : wp < aU8VecLenTyped xs) (hb0 : 0 <= b) (hb1
-    : b <= 255) : dns_checked_put_u8_typed xs wp b = aU8VecSetTyped xs wp b := by
-  unfold dns_checked_put_u8_typed
-  rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+    : b <= 255) : dns_checked_put_u8_typed xs wp b = aU8VecSetTyped xs wp b :=
+  alien_put_u8_eq xs wp b h0 h1 hb0 hb1
 
 private theorem dns_get_u16be_bounds (xs : List Int) (pos : Int) : 0 <= dns_checked_get_u16be_typed xs pos /\
     dns_checked_get_u16be_typed xs pos <= 65535 := by
@@ -298,7 +286,7 @@ theorem dns_header_truncation_fail_closed (buf : List Int) (pos endv maxb maxq m
     simp only [h1, Bool.false_eq_true, show endv - pos > maxb by omega, reduceDIte]
   . unfold dns_checked_dns_read_header_checked_typed
     simp only [Bool.false_eq_true, show Not (endv - pos > maxb) by omega, show endv - pos < 12 by omega, reduceDIte]
-    rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+    rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
 
 theorem dns_header_read_bounds (buf : List Int) (pos endv : Int) :
     match dns_checked_dns_read_header_typed buf pos endv with
@@ -397,7 +385,7 @@ theorem dns_name_reserved_tag_rejected (buf : List Int) (pos limit mlen mhops : 
     (hres : 64 <= aU8VecRefTyped buf pos /\ aU8VecRefTyped buf pos <= 191) : dns_checked_dns_read_name_typed buf pos
     limit mlen mhops aptr afwd = dns_checked_dnsnameres 0 (-1) 0 (-2) := by
   unfold dns_checked_dns_read_name_typed
-  rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   rw [dns_checked_dns_read_name_fast_loop_typed]
   have hoob : ((decide (pos < 0) || decide (pos >= limit)) || decide (pos >= aU8VecLenTyped buf)) = false := by
     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
@@ -442,7 +430,7 @@ theorem dns_name_ptr_guards (buf : List Int) (cur bound mlen b hops mhops p0 p1 
     simp only [ha, Bool.not_true, Bool.false_eq_true, hco, reduceDIte]
   . unfold dns_checked_dns_ptr_check_fast_typed
     simp only [ha, Bool.not_true, Bool.false_eq_true, reduceDIte]
-    rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+    rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
     generalize ((b - 192) * 256 + dns_checked_get_u8_typed buf (cur + 1)) = ptr
     have hcyc_iff : ((decide (ptr = cur) || decide (ptr = p0)) || decide (ptr = p1)) = true <->
         (ptr = cur \/ ptr = p0 \/ ptr = p1) := by
@@ -494,7 +482,7 @@ private theorem dns_ptr_vis_guards (buf vis : List Int) (cur bound mlen b hops m
       dns_checked_dns_ptr_check_vis_typed buf cur bound mlen b hops mhops aptr afwd vis = ptr /\
       12 <= ptr /\ ptr < mlen /\ Ne ptr cur /\ hops + 1 <= mhops /\ (afwd = false -> ptr < cur) := by
   unfold dns_checked_dns_ptr_check_vis_typed; by_cases ha : (!aptr) = true; . simp only [ha, reduceDIte]; intro h; omega
-  . simp only [ha, Bool.false_eq_true, reduceDIte]; have ha' : aptr = true := not_bang_eq_true ha
+  . simp only [ha, Bool.false_eq_true, reduceDIte]; have ha' : aptr = true := alien_not_bang_eq_true_of ha
     by_cases ho : (decide (cur + 2 > bound) || decide (cur + 1 >= aU8VecLenTyped buf)) = true
     . simp only [ho, reduceDIte]; intro h; omega
     . simp only [ho, Bool.false_eq_true, reduceDIte]; simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at ho
@@ -520,7 +508,7 @@ theorem dns_name_self_loop_rejected (buf : List Int) (pos limit mlen mhops : Int
     16384) : dns_checked_dns_read_name_typed buf pos limit mlen mhops true afwd =
     dns_checked_dnsnameres 0 (-1) 0 (-5) := by
   unfold dns_checked_dns_read_name_typed
-  rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   rw [dns_checked_dns_read_name_fast_loop_typed]
   have hoob : ((decide (pos < 0) || decide (pos >= limit)) || decide (pos >= aU8VecLenTyped buf)) = false := by
     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
@@ -941,10 +929,10 @@ private theorem read_copied_uncomp_name (out name : List Int) (wp np nlen endv m
     (wp + nlen) 0 0 := by
   have hnb := dns_name_uncomp_valid_bounds name np (np + nlen) hval
   unfold dns_checked_dns_uncomp_name_valid_p_typed at hval
-  rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)] at hval
+  rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)] at hval
   unfold dns_checked_dns_read_name_typed at hval
   simp only [Bool.false_eq_true, reduceDIte, show (129 : Int) + 0 = 129 by rfl] at hval
-  rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)] at hval
+  rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)] at hval
   have hcongr := read_name_loop_congr 129 name out np wp (np + nlen) (wp + nlen) 0
     hnb.1 (by omega) hnb.2.2.1 hwp0 (by omega) (by omega) (by omega)
     (fun j hj0 hj1 => (hmatch j hj0 (by omega)).symm)
@@ -960,7 +948,7 @@ private theorem read_copied_uncomp_name (out name : List Int) (wp np nlen endv m
       rw [hrO] at hcongr; dsimp only at hcongr
       have heqO : eO = 0 /\ wlO = nlen /\ nxO = wp + nlen := by have := hcongr.2.2.2 heqN.1; omega
       unfold dns_checked_dns_read_name_typed
-      rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+      rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
       have hext := read_name_uncomp_ext 129 out wp (wp + nlen) endv mlen 0 mhops true afwd
         hmh0 hwp0 (by omega) hfit heml hml
       simp only [show ((129 : Nat) : Int) = 129 by rfl] at hext; rw [hrO] at hext; dsimp only at hext
@@ -986,16 +974,16 @@ theorem dns_question_bounds_and_truncation (buf : List Int) (pos endv mlen mhops
         by_cases hsp : (!codec_emit_check_lit_span_typed endv (p1 + 0) 4) = true
         . simp only [hsp, reduceDIte]; intro h; omega
         . simp only [hsp, Bool.false_eq_true, reduceDIte]; intro _
-          have hez : e = 0 := by have := not_bang_eq_true he0; simp only [decide_eq_true_eq] at this; omega
-          have hb := hnb hez; have hs := (check_lit_span_iff endv (p1 + 0) 4).1 (not_bang_eq_true hsp)
+          have hez : e = 0 := by have := alien_not_bang_eq_true_of he0; simp only [decide_eq_true_eq] at this; omega
+          have hb := hnb hez; have hs := (check_lit_span_iff endv (p1 + 0) 4).1 (alien_not_bang_eq_true_of hsp)
           have hqt := dns_get_u16be_bounds buf (p1 + 0); have hqc := dns_get_u16be_bounds buf (p1 + 0 + 2); omega
     . by_cases he0 : (!decide (e + 0 = 0)) = true
       . simp only [he0, reduceDIte]; simp only [Bool.not_eq_true', decide_eq_false_iff_not] at he0; omega
       . simp only [he0, Bool.false_eq_true, reduceDIte]
         by_cases hsp : (!codec_emit_check_lit_span_typed endv (p1 + 0) 4) = true; . simp only [hsp, reduceDIte]; decide
         . simp only [hsp, Bool.false_eq_true, reduceDIte]
-          have hez : e = 0 := by have := not_bang_eq_true he0; simp only [decide_eq_true_eq] at this; omega
-          have hb := hnb hez; have hs := (check_lit_span_iff endv (p1 + 0) 4).1 (not_bang_eq_true hsp); omega
+          have hez : e = 0 := by have := alien_not_bang_eq_true_of he0; simp only [decide_eq_true_eq] at this; omega
+          have hb := hnb hez; have hs := (check_lit_span_iff endv (p1 + 0) 4).1 (alien_not_bang_eq_true_of hsp); omega
 
 theorem dns_question_roundtrip (out name : List Int) (wp np nlen endv mlen qtype qclass mhops : Int) (afwd : Bool)
     (hval : dns_checked_dns_uncomp_name_valid_p_typed name np (np + nlen) = true)
@@ -1086,10 +1074,10 @@ theorem dns_rr_hdr_rdlen_non_overread (buf : List Int) (pos endv mlen mhops : In
               + 8))) = true
           . simp only [hsrd, reduceDIte]; intro h; omega
           . simp only [hsrd, Bool.false_eq_true, reduceDIte]; intro _
-            have hez : e = 0 := by have := not_bang_eq_true he0; simp only [decide_eq_true_eq] at this; omega
-            have hb := hnb hez; have hs10' := (check_lit_span_iff endv (p1 + 0) 10).1 (not_bang_eq_true hs10)
+            have hez : e = 0 := by have := alien_not_bang_eq_true_of he0; simp only [decide_eq_true_eq] at this; omega
+            have hb := hnb hez; have hs10' := (check_lit_span_iff endv (p1 + 0) 10).1 (alien_not_bang_eq_true_of hs10)
             have hsrd' := (check_lit_span_iff endv (p1 + 0 + 10) (dns_checked_get_u16be_typed buf (p1 + 0 +
-                8))).1 (not_bang_eq_true hsrd)
+                8))).1 (alien_not_bang_eq_true_of hsrd)
             have hrt := dns_get_u16be_bounds buf (p1 + 0); have hrc := dns_get_u16be_bounds buf (p1 + 0 + 2)
             have httl := dns_get_u32be_bounds buf (p1 + 0 + 4); have hrdl := dns_get_u16be_bounds buf (p1 + 0 + 8)
             refine (.intro (by omega) (.intro (by omega) (.intro (by omega) (.intro (by omega) (.intro (by omega)
@@ -1101,8 +1089,9 @@ theorem dns_rr_hdr_rdlen_non_overread (buf : List Int) (pos endv mlen mhops : In
         by_cases hs10 : (!codec_emit_check_lit_span_typed endv (p1 + 0) 10) = true
         . simp only [hs10, reduceDIte]; decide
         . simp only [hs10, Bool.false_eq_true, reduceDIte]
-          have hez : e = 0 := by have := not_bang_eq_true he0; simp only [decide_eq_true_eq] at this; omega
-          have hb := hnb hez; have hs10' := (check_lit_span_iff endv (p1 + 0) 10).1 (not_bang_eq_true hs10); omega
+          have hez : e = 0 := by have := alien_not_bang_eq_true_of he0; simp only [decide_eq_true_eq] at this; omega
+          have hb := hnb hez
+          have hs10' := (check_lit_span_iff endv (p1 + 0) 10).1 (alien_not_bang_eq_true_of hs10); omega
 
 theorem dns_rr_hdr_roundtrip (out name : List Int) (wp np nlen endv mlen rt rc ttl rdl mhops : Int) (afwd : Bool)
     (hval : dns_checked_dns_uncomp_name_valid_p_typed name np (np + nlen) = true)
@@ -1274,12 +1263,12 @@ theorem dns_opt_rr_rfc6891_sound (buf : List Int) (nlen rc ttl rpos rdl : Int) (
               . by_cases hsp : (!codec_emit_check_lit_span_typed (aU8VecLenTyped buf) rpos rdl) = true
                 . simp only [hrneg, hrgt, hsp, reduceDIte]; intro h; omega
                 . simp only [hrneg, hrgt, hsp, Bool.false_eq_true, reduceDIte]
-                  have hsp' := (check_lit_span_iff (aU8VecLenTyped buf) rpos rdl).1 (not_bang_eq_true hsp)
+                  have hsp' := (check_lit_span_iff (aU8VecLenTyped buf) rpos rdl).1 (alien_not_bang_eq_true_of hsp)
                   by_cases hno : dns_checked_dns_opt_tlvs_loop_typed buf rpos (rpos + rdl) 0 rdl (by omega) < 0
                   . simp only [hno, reduceDIte]; intro h; omega
-                  . simp only [hno, reduceDIte]; intro _; have ha' : aopt = true := not_bang_eq_true ha
+                  . simp only [hno, reduceDIte]; intro _; have ha' : aopt = true := alien_not_bang_eq_true_of ha
                     have ho' : oseen = false := by cases oseen with | false => rfl | true => exact False.elim (ho rfl)
-                    have hn' : nlen = 1 := by have := not_bang_eq_true hn; simpa using this
+                    have hn' : nlen = 1 := by have := alien_not_bang_eq_true_of hn; simpa using this
                     simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hrc
                     simp only [alien_fdiv_pos_eq ttl 16777216 (by omega), alien_fdiv_pos_eq ttl 65536 (by omega),
                                alien_fmod_pos_eq _ 256 (by omega), alien_fmod_pos_eq ttl 32768 (by omega)]
@@ -1320,7 +1309,7 @@ theorem dns_opt_tlvs_tiling_exact : (forall (k : Nat) (buf : List Int) (pos rend
         . simp only [hbad, Bool.false_eq_true, reduceDIte] at hge |-
           have h4 : codec_emit_check_lit_span_typed rend pos 4 = true := by
             by_cases hgt : pos > rend; . simp [hgt] at hbad
-            . simp only [hgt, reduceDIte] at hbad; exact not_bang_eq_true hbad
+            . simp only [hgt, reduceDIte] at hbad; exact alien_not_bang_eq_true_of hbad
           by_cases ho : (!codec_emit_check_lit_span_typed rend (pos + 4) (dns_checked_get_u16be_typed buf (pos +
               2))) = true
           . simp only [ho, reduceDIte] at hge; omega
@@ -1328,7 +1317,7 @@ theorem dns_opt_tlvs_tiling_exact : (forall (k : Nat) (buf : List Int) (pos rend
               show ((k + 1 : Nat) : Int) - 1 = (k : Int) by omega] at hge |-
             have holen : codec_emit_check_lit_span_typed rend (pos + 4) (dns_checked_get_u16be_typed buf (pos +
                 2)) = true :=
-              not_bang_eq_true ho
+              alien_not_bang_eq_true_of ho
             have hrec := ih buf (pos + 4 + dns_checked_get_u16be_typed buf (pos + 2)) rend (cnt + 1) (by omega) hge
             have heq : dns_checked_dns_opt_tlvs_loop_typed buf (pos + 4 + dns_checked_get_u16be_typed buf (pos +
                 2)) rend (cnt + 1) (k : Int) (by omega) - cnt =
@@ -1368,7 +1357,7 @@ theorem dns_rdata_exact_lengths (buf : List Int) (rstart rend mlen mhops : Int) 
   . intro he; unfold dns_checked_dns_validate_rdata_typed
     have htxt : dns_checked_dns_validate_txt_rdata_typed buf rstart rend = false := by
       unfold dns_checked_dns_validate_txt_rdata_typed
-      rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+      rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
     simp +decide only [hc, Bool.false_eq_true, htxt, reduceDIte]
   . intro hlt; unfold dns_checked_dns_validate_rdata_typed
     simp +decide only [hc, Bool.false_eq_true, show Not (rend - rstart >= 5) by omega, reduceDIte]
@@ -1412,7 +1401,7 @@ private theorem st_ret_name_props (st : List Int) (wl nx err : Int)
     aI32VecLenTyped s = aI32VecLenTyped st /\
     aI32VecRefTyped s 0 = wl /\ aI32VecRefTyped s 1 = nx /\ aI32VecRefTyped s 3 = err := by
   dsimp only; unfold dns_checked_st_ret_name_typed
-  rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   refine (.intro (by rw [i32Len_set, i32Len_set, i32Len_set]) (.intro ?_ (.intro ?_ ?_)))
   . rw [i32Ref_set_ne _ 3 0 _ (by omega) (by omega) (by omega),
         i32Ref_set_ne _ 1 0 _ (by omega) (by omega) (by omega),
@@ -1432,7 +1421,7 @@ private theorem st_ret_sec_props (st : List Int) (nx err unb oc : Int)
     aI32VecRefTyped s 1 = nx /\ aI32VecRefTyped s 3 = err /\
     aI32VecRefTyped s 5 = unb /\ aI32VecRefTyped s 6 = oc := by
   dsimp only; unfold dns_checked_st_ret_sec_typed
-  rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   refine (.intro (by rw [i32Len_set, i32Len_set, i32Len_set, i32Len_set]) (.intro ?_ (.intro ?_ (.intro ?_ ?_))))
   . rw [i32Ref_set_ne _ 6 1 _ (by omega) (by omega) (by omega),
         i32Ref_set_ne _ 5 1 _ (by omega) (by omega) (by omega),
@@ -1453,7 +1442,7 @@ private theorem st_ret_rdata_props (st : List Int) (rnb err : Int)
     aI32VecLenTyped s = aI32VecLenTyped st /\
     aI32VecRefTyped s 7 = rnb /\ aI32VecRefTyped s 3 = err := by
   dsimp only; unfold dns_checked_st_ret_rdata_typed
-  rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   refine (.intro (by rw [i32Len_set, i32Len_set]) (.intro ?_ ?_))
   . rw [i32Ref_set_ne _ 3 7 _ (by omega) (by omega) (by omega),
         i32Ref_set_same st 7 rnb (by omega) (by omega) hrnb.1 hrnb.2]
@@ -1654,7 +1643,7 @@ private theorem scan_rdata_msg_sound (buf : List Int) (rt rstart rend mlen mhops
       have hp := st_ret_rdata_props s1 0 (aI32VecRefTyped s1 3) hl1 (by omega) hrb
       exact (.intro (hp.1.trans hrn.1) (fun h => by rw [hp.2.2] at h; rw [h] at he; cases he))
     . simp only [he, Bool.false_eq_true, reduceDIte]; have he0 : aI32VecRefTyped s1 3 = 0 := by
-        have h := not_bang_eq_true he; simp only [decide_eq_true_eq] at h; exact h
+        have h := alien_not_bang_eq_true_of he; simp only [decide_eq_true_eq] at h; exact h
       have hb := hrn.2 he0; by_cases hnx : (!decide (aI32VecRefTyped s1 1 = rend)) = true
       . simp only [hnx, reduceDIte]; have hp := st_ret_rdata_props s1 0 (-15) hl1 (by omega) (by omega)
         exact (.intro (hp.1.trans hrn.1) (fun h => by rw [hp.2.2] at h; omega))
@@ -1675,7 +1664,7 @@ private theorem scan_rdata_msg_sound (buf : List Int) (rt rstart rend mlen mhops
       have hp := st_ret_rdata_props s1 0 (aI32VecRefTyped s1 3) hl1 (by omega) hrb
       exact (.intro (hp.1.trans hr1.1) (fun h => by rw [hp.2.2] at h; rw [h] at he1; cases he1))
     . simp only [he1, Bool.false_eq_true, reduceDIte]
-      have he10 : aI32VecRefTyped s1 3 = 0 := by simpa using not_bang_eq_true he1
+      have he10 : aI32VecRefTyped s1 3 = 0 := by simpa using alien_not_bang_eq_true_of he1
       have hb1 := hr1.2 he10
       have hr2 := read_name_msg_sound buf (aI32VecRefTyped s1 1) rend mlen mhops ap af ml s1 hl1 hml32
       generalize hs2 : dns_checked_dns_read_name_msg_typed buf (aI32VecRefTyped s1
@@ -1687,7 +1676,7 @@ private theorem scan_rdata_msg_sound (buf : List Int) (rt rstart rend mlen mhops
         have hp := st_ret_rdata_props s2 0 (aI32VecRefTyped s2 3) hl2 (by omega) hrb
         exact (.intro ((hp.1.trans hr2.1).trans hr1.1) (fun h => by rw [hp.2.2] at h; rw [h] at he2; cases he2))
       . simp only [he2, Bool.false_eq_true, reduceDIte]
-        have he20 : aI32VecRefTyped s2 3 = 0 := by simpa using not_bang_eq_true he2
+        have he20 : aI32VecRefTyped s2 3 = 0 := by simpa using alien_not_bang_eq_true_of he2
         have hb2 := hr2.2 he20; by_cases htb : (!decide (rend - aI32VecRefTyped s2 1 = tb)) = true
         . simp only [htb, reduceDIte]; have hp := st_ret_rdata_props s2 0 (-15) hl2 (by omega) (by omega)
           exact (.intro ((hp.1.trans hr2.1).trans hr1.1) (fun h => by rw [hp.2.2] at h; omega))
@@ -1731,7 +1720,7 @@ private theorem scan_rdata_msg_sound (buf : List Int) (rt rstart rend mlen mhops
         have hp := st_ret_rdata_props s1 0 (aI32VecRefTyped s1 3) hl1' (by omega) (i32Ref_bounds s1 3)
         exact (.intro (hp.1.trans hsl) (fun h => by rw [hp.2.2] at h; rw [h] at he; cases he))
       . simp only [he, Bool.false_eq_true, reduceDIte]
-        have he0 : aI32VecRefTyped s1 3 = 0 := by have := not_bang_eq_true he; simpa using this
+        have he0 : aI32VecRefTyped s1 3 = 0 := by have := alien_not_bang_eq_true_of he; simpa using this
         by_cases hnx : (decide (aI32VecRefTyped s1 1 < rstart) || decide (aI32VecRefTyped s1 1 > rend)) = true
         . simp only [hnx, reduceDIte]
           have hp := st_ret_rdata_props s1 0 (-15) hl1' (by omega) (by omega)
@@ -1863,7 +1852,8 @@ private theorem scan_questions_loop_sound (k : Nat) :
       have hp := st_ret_sec_props s1 (-1) (aI32VecRefTyped s1 3) used 0 hl1 (by omega) hrb (by omega) (by omega)
       exact (.intro (hp.1.trans hrn.1) (fun h => by rw [hp.2.2.1] at h; rw [h] at he; cases he))
     . simp only [he, Bool.false_eq_true, reduceDIte]
-      (have he0 : aI32VecRefTyped s1 3 = 0 := by have := not_bang_eq_true he; simpa using this); have hb := hrn.2 he0
+      (have he0 : aI32VecRefTyped s1 3 = 0 := by have := alien_not_bang_eq_true_of he; simpa using this)
+      have hb := hrn.2 he0
       by_cases h4 : ((decide (aI32VecRefTyped s1 1 < 0) || decide (aI32VecRefTyped s1 1 > endv)) ||
                      decide (4 > endv - aI32VecRefTyped s1 1)) = true
       . simp only [h4, reduceDIte]
@@ -1912,7 +1902,8 @@ private theorem scan_rrs_loop_sound (k : Nat) :
       have hp := st_ret_sec_props s1 (-1) (aI32VecRefTyped s1 3) used ocnt hl1 (by omega) hrb (by omega) (by omega)
       exact (.intro (hp.1.trans hrn.1) (fun h => by rw [hp.2.2.1] at h; rw [h] at he; cases he))
     . simp only [he, Bool.false_eq_true, reduceDIte]
-      (have he0 : aI32VecRefTyped s1 3 = 0 := by have := not_bang_eq_true he; simpa using this); have hb := hrn.2 he0
+      (have he0 : aI32VecRefTyped s1 3 = 0 := by have := alien_not_bang_eq_true_of he; simpa using this)
+      have hb := hrn.2 he0
       by_cases h10 : ((((decide (endv < 0) || decide (endv > aU8VecLenTyped buf)) || decide (aI32VecRefTyped s1 1 <
           0)) ||
                        decide (aI32VecRefTyped s1 1 > endv)) || decide (10 > endv - aI32VecRefTyped s1 1)) = true
@@ -1976,7 +1967,8 @@ private theorem scan_rrs_loop_sound (k : Nat) :
                             . simp only [htlv, reduceDIte]
                               have hp := st_ret_rdata_props s1 0 0 hl1 (by omega) (by omega)
                               exact (.intro hp.1 (fun _ => (.intro (by rw [hp.2.1]; omega)
-                                (.intro (by rw [hp.2.1]; omega) (fun _ => (.intro (not_bang_eq_true ha) (by omega)))))))
+                                (.intro (by rw [hp.2.1]; omega)
+                                  (fun _ => (.intro (alien_not_bang_eq_true_of ha) (by omega)))))))
                   . simp only [h41, reduceDIte]
                     have hr := scan_rdata_msg_sound buf rt (aI32VecRefTyped s1 1 + 10) (aI32VecRefTyped s1 1 + 10 +
                         rdl) endv mhops afwd s1 hl1 he32
@@ -1993,7 +1985,7 @@ private theorem scan_rrs_loop_sound (k : Nat) :
               exact (.intro ((hp.1.trans hbody.1).trans hrn.1) (fun h => by rw [hp.2.2.1] at h; rw [h] at hre; cases
                                                                               hre))
             . simp only [hre, Bool.false_eq_true, reduceDIte]
-              have hre0 : aI32VecRefTyped s2 3 = 0 := by have := not_bang_eq_true hre; simpa using this
+              have hre0 : aI32VecRefTyped s2 3 = 0 := by have := alien_not_bang_eq_true_of hre; simpa using this
               have hb2 := hbody.2 hre0; by_cases hnb2 : used + aI32VecRefTyped s1 0 + aI32VecRefTyped s2 7 > maxnb
               . simp only [hnb2, reduceDIte]
                 have hp := st_ret_sec_props s2 (-1) (-13) used ocnt hl2 (by omega) (by omega) (by omega) (by omega)
@@ -2033,7 +2025,8 @@ private theorem scan_rrs_loop_sound (k : Nat) :
     by_cases he : (!decide (aI32VecRefTyped s1 3 = 0)) = true
     . simp only [he, reduceDIte]; exact (.intro h1.1 (fun h => by rw [h] at he; cases he))
     . simp only [he, Bool.false_eq_true, reduceDIte, show ((k + 1 : Nat) : Int) - 1 = (k : Int) by omega]
-      (have he0 : aI32VecRefTyped s1 3 = 0 := by have := not_bang_eq_true he; simpa using this); have hb1 := h1.2 he0
+      (have he0 : aI32VecRefTyped s1 3 = 0 := by have := alien_not_bang_eq_true_of he; simpa using this)
+      have hb1 := h1.2 he0
       have hrec := ih buf (aI32VecRefTyped s1 1) endv (aI32VecRefTyped s1 5) maxnb mhops afwd aopt
         (aI32VecRefTyped s1
             6) s1 (by omega) hb1.2.1 hen he32 (by omega) hb1.2.2.2.1 hm32 hb1.2.2.2.2.1 hb1.2.2.2.2.2 hl1
@@ -2172,7 +2165,7 @@ theorem dns_message_scan_sound (buf : List Int) (maxb maxq maxrr mhops maxnb : I
                   simp only [show (qd.toNat : Int) = qd by omega] at hq; exact (.intro (by rw [hq.1]; exact hlen0) hq.2)
               have hg1 : forall i, 0 <= i -> i < 8 -> dns_checked_st_get_typed st1 i = aI32VecRefTyped st1 i := by
                 intro i hi0 hi8; unfold dns_checked_st_get_typed; have hl := hst1_p.1
-                rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+                rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
               change match (if _ : (!decide (dns_checked_st_get_typed st1 3 = 0)) = true then _ else _) with
                 | dns_checked_dnsmsgscanres _ _ _ _ unb oc nx err =>
                   err = 0 -> 12 <= nx /\ nx <= aU8VecLenTyped buf /\ 0 <= unb /\ unb <= maxnb /\ 0 <= oc /\ oc <= 1 /\
@@ -2181,7 +2174,8 @@ theorem dns_message_scan_sound (buf : List Int) (maxb maxq maxrr mhops maxnb : I
               by_cases he1 : (!decide (aI32VecRefTyped st1 3 = 0)) = true
               . simp only [he1, reduceDIte]; intro h; rw [h] at he1; cases he1
               . simp only [he1, Bool.false_eq_true, reduceDIte]
-                have hb1 := hst1_p.2 (by have h := not_bang_eq_true he1; simp only [decide_eq_true_eq] at h; exact h)
+                have hb1 := hst1_p.2 (by
+                  have h := alien_not_bang_eq_true_of he1; simp only [decide_eq_true_eq] at h; exact h)
                 let st2 := if _ : an <= 0 then st1
                     else dns_checked_scan_rrs_loop_typed buf (aI32VecRefTyped st1 1) (aU8VecLenTyped
                         buf) an (aI32VecRefTyped st1 5) maxnb mhops afwd false 0 st1 (by omega)
@@ -2200,7 +2194,7 @@ theorem dns_message_scan_sound (buf : List Int) (maxb maxq maxrr mhops maxnb : I
                       (fun h => by have r := ha.2 h; simp only [Bool.false_eq_true, reduceIte] at r; omega))
                 have hg2 : forall i, 0 <= i -> i < 8 -> dns_checked_st_get_typed st2 i = aI32VecRefTyped st2 i := by
                   intro i hi0 hi8; unfold dns_checked_st_get_typed; have hl := hst2_p.1
-                  rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+                  rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
                 change match (if _ : (!decide (dns_checked_st_get_typed st2 3 = 0)) = true then _ else _) with
                   | dns_checked_dnsmsgscanres _ _ _ _ unb oc nx err =>
                     err = 0 -> 12 <= nx /\ nx <= aU8VecLenTyped buf /\ 0 <= unb /\ unb <= maxnb /\ 0 <= oc /\ oc <= 1 /\
@@ -2209,7 +2203,8 @@ theorem dns_message_scan_sound (buf : List Int) (maxb maxq maxrr mhops maxnb : I
                 by_cases he2 : (!decide (aI32VecRefTyped st2 3 = 0)) = true
                 . simp only [he2, reduceDIte]; intro h; rw [h] at he2; cases he2
                 . simp only [he2, Bool.false_eq_true, reduceDIte]
-                  have hb2 := hst2_p.2 (by have h := not_bang_eq_true he2; simp only [decide_eq_true_eq] at h; exact h)
+                  have hb2 := hst2_p.2 (by
+                    have h := alien_not_bang_eq_true_of he2; simp only [decide_eq_true_eq] at h; exact h)
                   let st3 := if _ : ns <= 0 then st2
                       else dns_checked_scan_rrs_loop_typed buf (aI32VecRefTyped st2 1) (aU8VecLenTyped
                           buf) ns (aI32VecRefTyped st2 5) maxnb mhops afwd false 0 st2 (by omega)
@@ -2229,7 +2224,7 @@ theorem dns_message_scan_sound (buf : List Int) (maxb maxq maxrr mhops maxnb : I
                           (fun h => by have r := hn.2 h; simp only [Bool.false_eq_true, reduceIte] at r; omega))
                   have hg3 : forall i, 0 <= i -> i < 8 -> dns_checked_st_get_typed st3 i = aI32VecRefTyped st3 i := by
                     intro i hi0 hi8; unfold dns_checked_st_get_typed; have hl := hst3_p.1
-                    rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+                    rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
                   change match (if _ : (!decide (dns_checked_st_get_typed st3 3 = 0)) = true then _ else _) with
                     | dns_checked_dnsmsgscanres _ _ _ _ unb oc nx err =>
                       err = 0 -> 12 <= nx /\ nx <= aU8VecLenTyped buf /\
@@ -2239,7 +2234,8 @@ theorem dns_message_scan_sound (buf : List Int) (maxb maxq maxrr mhops maxnb : I
                   by_cases he3 : (!decide (aI32VecRefTyped st3 3 = 0)) = true
                   . simp only [he3, reduceDIte]; intro h; rw [h] at he3; cases he3
                   . simp only [he3, Bool.false_eq_true, reduceDIte]
-                    have hb3 := hst3_p.2 (by have h := not_bang_eq_true he3; simp only [decide_eq_true_eq] at h; exact
+                    have hb3 := hst3_p.2 (by
+                      have h := alien_not_bang_eq_true_of he3; simp only [decide_eq_true_eq] at h; exact
                                                h)
                     let st4 := if _ : ar <= 0 then st3
                         else dns_checked_scan_rrs_loop_typed buf (aI32VecRefTyped st3 1) (aU8VecLenTyped
@@ -2263,7 +2259,7 @@ theorem dns_message_scan_sound (buf : List Int) (maxb maxq maxrr mhops maxnb : I
                             (fun h => by have r := hr.2 h; simp only [reduceIte] at r; omega))
                     have hg4 : forall i, 0 <= i -> i < 8 -> dns_checked_st_get_typed st4 i = aI32VecRefTyped st4 i := by
                       intro i hi0 hi8; unfold dns_checked_st_get_typed; have hl := hst4_p.1
-                      rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+                      rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
                     change match (if _ : (!decide (dns_checked_st_get_typed st4 3 = 0)) = true then _ else _) with
                       | dns_checked_dnsmsgscanres _ _ _ _ unb oc nx err =>
                         err = 0 -> 12 <= nx /\ nx <= aU8VecLenTyped buf /\
@@ -2274,7 +2270,8 @@ theorem dns_message_scan_sound (buf : List Int) (maxb maxq maxrr mhops maxnb : I
                     by_cases he4 : (!decide (aI32VecRefTyped st4 3 = 0)) = true
                     . simp only [he4, reduceDIte]; intro h; rw [h] at he4; cases he4
                     . simp only [he4, Bool.false_eq_true, reduceDIte]
-                      have hb4 := hst4_p.2 (by have h := not_bang_eq_true he4; simp only [decide_eq_true_eq] at h; exact
+                      have hb4 := hst4_p.2 (by
+                        have h := alien_not_bang_eq_true_of he4; simp only [decide_eq_true_eq] at h; exact
                                                  h)
                       by_cases htr : ((!atrail) && (!decide (aI32VecRefTyped st4 1 = aU8VecLenTyped buf))) = true
                       . simp only [htr, reduceDIte]; intro h; omega
@@ -2361,7 +2358,7 @@ theorem dns_rfc_wire_rejections :
       simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
     have hb1_eq : (if _ : (decide (cur + 1 >= 0) && decide (cur + 1 < aU8VecLenTyped buf)) = true
                    then aU8VecRefTyped buf (cur + 1) else 0) = aU8VecRefTyped buf (cur + 1) := by
-      rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+      rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
     have hpcell : (if _ : ((((decide (ptr >= 0) && decide (ptr < 16384)) && decide (8 + ptr >= 0)) && decide (8 + ptr <
         aI32VecLenTyped st)) = true)
                    then aI32VecRefTyped st (8 + ptr) else 0) >= 0 := by
@@ -2389,9 +2386,9 @@ theorem dns_rfc_wire_rejections :
     unfold dns_checked_dns_ptr_check_msg_typed
     have hb1_eq : (if _ : (decide (cur + 1 >= 0) && decide (cur + 1 < aU8VecLenTyped buf)) = true
                    then aU8VecRefTyped buf (cur + 1) else 0) = aU8VecRefTyped buf (cur + 1) := by
-      rw [dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+      rw [alien_dpos (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
     simp only [Bool.not_true, Bool.false_eq_true, reduceDIte]
-    rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]; rw [hb1_eq]
+    rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]; rw [hb1_eq]
     have hcyc : (decide (ptr = cur) || (decide (ptr = p0) || decide (ptr = p1))) = false := by
       simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; exact (.intro hpc (.intro hp0 hp1))
     have hoob : (decide (ptr < 12) || decide (ptr >= mlen)) = true := by
@@ -2562,7 +2559,7 @@ private theorem dns_nsec_bitmaps_loop_iff_valid : forall (m : Nat) (buf : List I
         have hi := valid_nsec_inv hv; rw [dnsU8Slice_length] at hi
         simp only [Bool.or_eq_true, decide_eq_true_eq] at hbad; omega
       . simp only [hbad, Bool.false_eq_true, reduceDIte]; simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hbad
-        rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+        rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
         have hsp_sl : dnsU8Slice buf (cur + 2) k =
             dnsU8Slice buf (cur + 2) blen.toNat ++ dnsU8Slice buf (cur + 2 + blen) (k - blen.toNat) := by
           (have hadd : blen.toNat + (k - blen.toNat) = k := by omega); conv => lhs; rw [<- hadd]
@@ -2618,7 +2615,7 @@ private theorem dns_txt_loop_iff_valid_txt : forall (m : Nat) (buf : List Int) (
     . have hmpos : 0 < m := Nat.pos_of_ne_zero hm0; rw [dns_checked_dns_txt_loop_typed]
       simp only [show Not (pos = pos + (m : Int)) by omega,
                                                        show Not (rem <=
-                                                           0) by omega, Bool.false_eq_true, reduceDIte]; rw [dneg
+                                                           0) by omega, Bool.false_eq_true, reduceDIte]; rw [alien_dneg
                                                                    (by simp only [Bool.or_eq_true, Bool.and_eq_true,
                                                                          decide_eq_true_eq]; omega)]
       have hgb := dns_get_bounds buf pos; have hhead := dns_get_eq_slice_head buf pos hpos (by omega)
@@ -3109,10 +3106,10 @@ theorem dns_nsec_bitmaps_iff_rfc4034 :
         dns_checked_dnsnameres 1 1 0 0 := by
     intro buf n hn0 hne hb0
     unfold dns_checked_dns_read_name_typed
-    rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+    rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
     rw [dns_checked_dns_read_name_fast_loop_typed]
     simp only [Bool.false_eq_true, show Not ((129 : Int) + 16 <= 0) by decide, hb0, Int.zero_add, reduceDIte]
-    rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+    rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   refine (.intro hiff_all (.intro ?_ (.intro ?_ (.intro ?_ ?_))))
   . intro buf st rstart rend mlen mhops afwd hst hr0 hrlt hrm hmn hm32 s1 he0 hnx0 hnx1
     have hc : ((((decide (rstart < 0) || decide (rend < 0)) || decide (rstart > rend)) ||
@@ -3147,7 +3144,7 @@ theorem dns_nsec_bitmaps_iff_rfc4034 :
       intro st1 hl1 h3 h1a h1b
       dsimp only
       simp only [show 7 < aI32VecLenTyped st1 by omega, h3, decide_true, Bool.not_true, Bool.false_eq_true, reduceDIte]
-      rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+      rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
       have hbe_b := hloop_bounds (rend - aI32VecRefTyped st1 1).toNat buf (aI32VecRefTyped st1 1) rend (-1) 0
       simp only [show ((rend - aI32VecRefTyped st1 1).toNat : Int) = rend - aI32VecRefTyped st1 1 by omega] at hbe_b
       have hw_b := i32Ref_bounds st1 0
@@ -3184,7 +3181,7 @@ private theorem read_name_msg_ptr3 (buf st : List Int) (rs rend mlen mhops : Int
     dns_checked_dns_read_name_msg_typed buf rs rend mlen mhops false false ml st =
       dns_checked_st_ret_name_typed st 0 (-1) (-3) := by
   unfold dns_checked_dns_read_name_msg_typed
-  rw [dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+  rw [alien_dneg (by simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
   have hp3 : dns_checked_dns_ptr_check_msg_typed buf rs rend mlen (aU8VecRefTyped buf rs) 0 mhops false false (-1) (-1)
       0 st = -3 := by unfold dns_checked_dns_ptr_check_msg_typed; simp
   rw [msg_loop_ptr_err buf st rs rend mlen rs 0 0 mhops (-1) (-1) 0 (129 + mhops) false false false ml
@@ -3267,7 +3264,7 @@ theorem dns_scan_rdata_msg_names_and_labels (buf st : List Int) (rstart rend mle
       have hp := st_ret_rdata_props s1 0 (aI32VecRefTyped s1 3) hl1 (by omega) (i32Ref_bounds s1 3)
       intro h; rw [hp.2.2] at h; rw [h] at he; cases he
     . simp only [he, Bool.false_eq_true, reduceDIte]
-      have he0 : aI32VecRefTyped s1 3 = 0 := by have := not_bang_eq_true he; simpa using this
+      have he0 : aI32VecRefTyped s1 3 = 0 := by have := alien_not_bang_eq_true_of he; simpa using this
       by_cases hnx : (!decide (aI32VecRefTyped s1 1 = rend)) = true
       . simp only [hnx, reduceDIte]; have hp := st_ret_rdata_props s1 0 (-15) hl1 (by omega) (by omega)
         intro h; rw [hp.2.2] at h; omega
@@ -3326,7 +3323,7 @@ theorem dns_scan_rdata_msg_names_and_labels (buf st : List Int) (rstart rend mle
       have hp := st_ret_rdata_props s1 0 (aI32VecRefTyped s1 3) hl1 (by omega) (i32Ref_bounds s1 3)
       rw [hp.2.2] at he; rw [he] at he1; cases he1
     . simp only [he1, Bool.false_eq_true, reduceDIte] at he |-
-      have he10 : aI32VecRefTyped s1 3 = 0 := by have := not_bang_eq_true he1; simpa using this
+      have he10 : aI32VecRefTyped s1 3 = 0 := by have := alien_not_bang_eq_true_of he1; simpa using this
       have hneg1 : aI32VecRefTyped s1 (8 + rstart) < 0 := hmk1 he10
       have hr2 := read_name_msg_sound buf (aI32VecRefTyped s1 1) rend mlen mhops true afwd true s1 hl1 hr.2.2.2.2
       have hpres2 : aI32VecRefTyped (dns_checked_dns_read_name_msg_typed buf (aI32VecRefTyped s1 1) rend mlen mhops true
@@ -3405,7 +3402,7 @@ theorem dns_scan_rdata_msg_names_and_labels (buf st : List Int) (rstart rend mle
             have hp := st_ret_rdata_props s1 0 (aI32VecRefTyped s1 3) hl1' (by omega) (i32Ref_bounds s1 3)
             rw [hp.2.2] at hres0; rw [hres0] at he1; cases he1
           . simp only [he1, Bool.false_eq_true, reduceDIte] at hres0 |-
-            have he10 : aI32VecRefTyped s1 3 = 0 := by have := not_bang_eq_true he1; simpa using this
+            have he10 : aI32VecRefTyped s1 3 = 0 := by have := alien_not_bang_eq_true_of he1; simpa using this
             by_cases hnx : (decide (aI32VecRefTyped s1 1 < rstart) || decide (aI32VecRefTyped s1 1 > rend)) = true
             . simp only [hnx, reduceDIte] at hres0
               have hp := st_ret_rdata_props s1 0 (-15) hl1' (by omega) (by omega); rw [hp.2.2] at hres0; omega
