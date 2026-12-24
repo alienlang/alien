@@ -156,8 +156,22 @@
         (let ((e (fp-ws-end s i n)))
           (split-classes-loop s e n (cons (sub s i e) acc))))))
 
-  ;; Tiny immutable MRU style cache `(tuple e0-tg e0-sid e0-dn e1-tg e1-sid e1-dn a-tg a-map a-sid a-dn)` (zero struct defs).
-  (type StyleMru (tuple (? str) i64 bool (? str) i64 bool (? str) (map str str) i64 bool))
+  ;; Typed MRU style+kind cache struct (unboxed i64 fields, zero tuple/tag checks or repeated tag->kind dispatch).
+  ;; `*-kd` stores `html-tag-to-aml-kind` or `-1` for special tags (`head`/`script`/`style`/`a`/`img`) needing full handling.
+  (struct StyleMru
+    (e0-tg (? str)) (e0-sid i64) (e0-kd i64)
+    (e1-tg (? str)) (e1-sid i64) (e1-kd i64)
+    (a-tg (? str)) (a-map (map str str)) (a-sid i64) (a-kd i64))
+
+  ;; Compute cached AmlKind for MRU entry, or -1 if tag requires special handling (head/script/style/a/img).
+  (def- mru-tag-kd ((tg str)) -> i64
+    (let ((ln (len tg)) (b0 (if (fx> (len tg) 0) (byte tg 0) 0)))
+      (if (or (and (fx= ln 1) (fx= b0 97))
+              (and (fx= ln 3) (fx= b0 105) (string-eq-at tg 0 "img"))
+              (and (fx= ln 4) (fx= b0 104) (string-eq-at tg 0 "head"))
+              (and (fx= b0 115) (or (equal tg "script") (equal tg "style"))))
+        -1
+        (html-tag-to-aml-kind tg))))
 
   ;; Deduplicating style table built while lowering: reversed style list, entry count, key -> style id map,
   ;; single-rule cache, 1-level empty-attr & 2-level (tag -> class) caches, MRU cache, and selector ctx.
@@ -167,7 +181,10 @@
 
   (def- tab-set-ec ((t0 StyleTab) (tg str) (v (pair i64 bool))) -> StyleTab
     (let* ((m (styletab-mru t0))
-           (m1 (vec tg (car v) (cdr v) (at m 0) (at m 1) (at m 2) (at m 6) (at m 7) (at m 8) (at m 9))))
+           (sid (if (cdr v) -1 (car v)))
+           (kd (if (cdr v) -1 (mru-tag-kd tg)))
+           (m1 (make-stylemru tg sid kd (stylemru-e0-tg m) (stylemru-e0-sid m) (stylemru-e0-kd m)
+                 (stylemru-a-tg m) (stylemru-a-map m) (stylemru-a-sid m) (stylemru-a-kd m))))
       (make-styletab (styletab-styles t0) (styletab-cnt t0) (styletab-seen t0) (styletab-rcache t0)
                      (put (styletab-ecache t0) tg v) (styletab-scache t0) m1 (styletab-tix t0) (styletab-sel t0))))
 
@@ -176,7 +193,10 @@
            (sub0 (get sc tg))
            (sub1 (put (if (null sub0) (map) sub0) cls v))
            (m (styletab-mru t0))
-           (m1 (vec (at m 0) (at m 1) (at m 2) (at m 3) (at m 4) (at m 5) tg attrs (car v) (cdr v))))
+           (sid (if (cdr v) -1 (car v)))
+           (kd (if (cdr v) -1 (mru-tag-kd tg)))
+           (m1 (make-stylemru (stylemru-e0-tg m) (stylemru-e0-sid m) (stylemru-e0-kd m)
+                 (stylemru-e1-tg m) (stylemru-e1-sid m) (stylemru-e1-kd m) tg attrs sid kd)))
       (make-styletab (styletab-styles t0) (styletab-cnt t0) (styletab-seen t0) (styletab-rcache t0)
                      (styletab-ecache t0) (put sc tg sub1) m1 (styletab-tix t0) (styletab-sel t0))))
 
@@ -344,10 +364,10 @@
   ;; Invariant lowering context `(tuple sheet cidx simple? hdoc lims)` (zero extra top-level struct defs, keeps calls <= 6 regs!).
   (type LwrCtx (tuple css/CssSheet (map str (list css/CompiledRule)) bool (? h5/HtmlDoc) lim/BrowserLimits))
 
-  ;; Resolve & intern style for one LegacyNode returning unboxed `(values sid disp-none? tab err)` (err == "" on Ok).
-  ;; Fast paths: 2-slot empty-attr tag MRU + 1-slot pointer-eq attr-map MRU + 1-level ecache + 2-level scache.
+  ;; Resolve & intern style for one LegacyNode returning 3 register values `(values sid-or-neg tab err)`:
+  ;; `sid >= 0` = live style id, `sid == -1` = display:none, `sid == -2` = error (err non-empty).
   (def- resolve-intern-node ((nd LegacyNode) (tg str) (lcx LwrCtx) (tab StyleTab))
-      -> (values i64 bool StyleTab str)
+      -> (values i64 StyleTab str)
     (let* ((attrs (legacynode-attrs nd))
            (alen (len attrs))
            (simple? (at lcx 2))
@@ -356,18 +376,18 @@
       (cond
         ((and simple? (null hdoc) (fx= alen 0))
          (cond
-           ((eq tg (at m 0)) (values (at m 1) (at m 2) tab ""))
-           ((eq tg (at m 3)) (values (at m 4) (at m 5) tab ""))
+           ((eq tg (stylemru-e0-tg m)) (values (stylemru-e0-sid m) tab ""))
+           ((eq tg (stylemru-e1-tg m)) (values (stylemru-e1-sid m) tab ""))
            (t (let ((ehit (get (styletab-ecache tab) tg)))
                 (if (not (null ehit))
-                  (values (car ehit) (cdr ehit) tab "")
+                  (values (if (cdr ehit) -1 (car ehit)) tab "")
                   (match (resolve-intern-node-miss nd tg 'html attrs "" nil (legacynode-dom-id nd) t (at lcx 0) (at lcx 1) nil (at lcx 4) tab)
-                    ((res/Err e) (values 0 nil tab e))
+                    ((res/Err e) (values -2 tab e))
                     ((res/Ok sr)
                      (let ((sd (car sr)))
-                       (values (car sd) (cdr sd) (tab-set-ec (cdr sr) tg sd) "")))))))))
-        ((and simple? (null hdoc) (eq attrs (at m 7)) (eq tg (at m 6)))
-         (values (at m 8) (at m 9) tab ""))
+                       (values (if (cdr sd) -1 (car sd)) (tab-set-ec (cdr sr) tg sd) "")))))))))
+        ((and simple? (null hdoc) (eq attrs (stylemru-a-map m)) (eq tg (stylemru-a-tg m)))
+         (values (stylemru-a-sid m) tab ""))
         (t
          (let* ((nid (legacynode-dom-id nd))
                 (ns (if (or (null hdoc) (fx< nid 0)) 'html (h5/html-namespace hdoc nid)))
@@ -382,14 +402,14 @@
                 (subm (if can-sc (get (styletab-scache tab) tg) nil))
                 (hit (if (null subm) nil (get subm cls))))
            (if (not (null hit))
-             (values (car hit) (cdr hit) tab "")
+             (values (if (cdr hit) -1 (car hit)) tab "")
              (match (resolve-intern-node-miss nd tg ns attrs inline-s has-inl nid simple? (at lcx 0) (at lcx 1) hdoc (at lcx 4) tab)
-               ((res/Err e) (values 0 nil tab e))
+               ((res/Err e) (values -2 tab e))
                ((res/Ok sr)
                 (let ((sd (car sr)))
                   (if can-sc
-                    (values (car sd) (cdr sd) (tab-set-sc (cdr sr) tg attrs cls sd) "")
-                    (values (car sd) (cdr sd) (cdr sr) "")))))))))))
+                    (values (if (cdr sd) -1 (car sd)) (tab-set-sc (cdr sr) tg attrs cls sd) "")
+                    (values (if (cdr sd) -1 (car sd)) (cdr sr) "")))))))))))
 
   ;; Intern a `(ComputedStyle . disp-none?)` result into StyleTab.
   (def- finish-style-pair ((sp (pair ast/ComputedStyle bool)) (tab StyleTab) (lims lim/BrowserLimits))
@@ -444,34 +464,73 @@
   ;; Explicit parent frame for O(1)-stack iterative HTML->AML lowering under Wasm32 --wasm-no-tail-call.
   (struct LwrFrame (kind i64) (sid i64) (txt str) (rem (list LegacyNode)) (acc (list ast/AmlNode)))
 
-  ;; Lower one non-#text LegacyNode header without heap wrapper allocs (4 register args, zero TLS spills).
-  ;; Returns unboxed `(values step-kind nd-or-nil fr-or-nil tab err)` where step-kind: 0=leaf(maybe nil), 1=push, -1=err.
+  ;; Zero-call inline `#text` tag check (5 bytes: '#' + little-endian "text" = 0x74786574).
+  (def- is-text-tag? ((tg str)) -> bool
+    (and (fx= (len tg) 5) (fx= (byte tg 0) 35) (fx= (bytes-u32-at tg 1) 1954047348)))
+
+  ;; Try lowering one zero-attr single-#text leaf element using precomputed MRU `(sid, kd)` (zero string compare!).
+  (def- try-lower-stext-mru ((nd LegacyNode) (m StyleMru)) -> (? ast/AmlNode)
+    (if (not (fx= (len (legacynode-attrs nd)) 0)) nil
+      (let ((tg (legacynode-tag nd)))
+        (cond
+          ((eq tg (stylemru-e0-tg m))
+           (let ((sid (stylemru-e0-sid m)) (kd (stylemru-e0-kd m)) (cs (legacynode-children nd)))
+             (if (and (fx>= sid 0) (fx>= kd 0) (not (null cs)) (null (cdr cs)) (is-text-tag? (legacynode-tag (car cs))))
+               (ast/make-amlnode kd 0 sid 65535 "" 0 0 nil (list (sr-nd 34 (legacynode-text (car cs)) nil)))
+               nil)))
+          ((eq tg (stylemru-e1-tg m))
+           (let ((sid (stylemru-e1-sid m)) (kd (stylemru-e1-kd m)) (cs (legacynode-children nd)))
+             (if (and (fx>= sid 0) (fx>= kd 0) (not (null cs)) (null (cdr cs)) (is-text-tag? (legacynode-tag (car cs))))
+               (ast/make-amlnode kd 0 sid 65535 "" 0 0 nil (list (sr-nd 34 (legacynode-text (car cs)) nil)))
+               nil)))
+          (t nil)))))
+
+  ;; Lower one non-#text LegacyNode header in 4 register values (zero TLS 5th-value spill, compact MRU fast path).
   (def- lower-node-head ((nd LegacyNode) (tg str) (lcx LwrCtx) (tab StyleTab))
-      -> (values i64 (? ast/AmlNode) (? LwrFrame) StyleTab str)
-    (let ((b0 (if (fx> (len tg) 0) (byte tg 0) 0)))
-      (if (or (and (fx= b0 104) (fx= (len tg) 4) (string-eq-at tg 0 "head"))
-              (and (fx= b0 115) (or (equal tg "script") (equal tg "style"))))
-        (values 0 nil nil tab "")
-        (bind (sid dn? tab1 err) (resolve-intern-node nd tg lcx tab)
-          (cond
-            ((fx> (len err) 0) (values -1 nil nil tab1 err))
-            (dn? (values 0 nil nil tab1 ""))
-            (t
-             (let* ((tlen (len tg))
-                    (txt (cond ((and (fx= tlen 1) (fx= b0 97)) (at-g (legacynode-attrs nd) "href"))
-                               ((and (fx= tlen 3) (fx= b0 105) (string-eq-at tg 0 "img")) (at-g (legacynode-attrs nd) "src"))
-                               (t "")))
-                    (kd (html-tag-to-aml-kind tg))
-                    (cs (legacynode-children nd)))
-               (cond
-                 ((null cs)
-                  (values 0 (ast/make-amlnode kd 0 sid 65535 txt 0 0 nil nil) nil tab1 ""))
-                 ((and (null (cdr cs))
-                       (let ((ct (legacynode-tag (car cs))))
-                         (and (fx= (len ct) 5) (fx= (byte ct 0) 35) (equal ct "#text"))))
-                  (values 0 (ast/make-amlnode kd 0 sid 65535 txt 0 0 nil
-                              (list (sr-nd 34 (legacynode-text (car cs)) nil))) nil tab1 ""))
-                 (t (values 1 nil (make-lwrframe kd sid txt cs nil) tab1 ""))))))))))
+      -> (values (? ast/AmlNode) (? LwrFrame) StyleTab str)
+    (let* ((m (styletab-mru tab))
+           (attrs (legacynode-attrs nd))
+           (simple-fast? (and (at lcx 2) (null (at lcx 3))))
+           (mru-a? (and simple-fast? (eq attrs (stylemru-a-map m)) (eq tg (stylemru-a-tg m))
+                        (fx>= (stylemru-a-sid m) 0) (fx>= (stylemru-a-kd m) 0))))
+      (bind (sid-kd txt tab1 err)
+        (if mru-a?
+          (values (fxor (fxshl (stylemru-a-sid m) 8) (stylemru-a-kd m)) "" tab "")
+          (let ((tlen (len tg)) (b0 (if (fx> (len tg) 0) (byte tg 0) 0)))
+            (if (or (and (fx= b0 104) (fx= tlen 4) (string-eq-at tg 0 "head"))
+                    (and (fx= b0 115) (or (equal tg "script") (equal tg "style"))))
+              (values -1 "" tab "")
+              (bind (s1 t1 e1) (resolve-intern-node nd tg lcx tab)
+                (if (fx< s1 0)
+                  (values s1 "" t1 e1)
+                  (let ((tx (cond ((and (fx= tlen 1) (fx= b0 97)) (at-g attrs "href"))
+                                  ((and (fx= tlen 3) (fx= b0 105) (string-eq-at tg 0 "img")) (at-g attrs "src"))
+                                  (t ""))))
+                    (values (fxor (fxshl s1 8) (html-tag-to-aml-kind tg)) tx t1 "")))))))
+        (cond
+          ((fx= sid-kd -2) (values nil nil tab1 err))
+          ((fx< sid-kd 0) (values nil nil tab1 ""))
+          (t
+           (let ((sid (fxshr sid-kd 8)) (kd (fxand sid-kd 255)) (cs (legacynode-children nd)))
+             (cond
+               ((null cs)
+                (values (ast/make-amlnode kd 0 sid 65535 txt 0 0 nil nil) nil tab1 ""))
+               ((null (cdr cs))
+                (let ((c0 (car cs)))
+                  (if (is-text-tag? (legacynode-tag c0))
+                    (values (ast/make-amlnode kd 0 sid 65535 txt 0 0 nil
+                              (list (sr-nd 34 (legacynode-text c0) nil))) nil tab1 "")
+                    (values nil (make-lwrframe kd sid txt cs nil) tab1 ""))))
+               ((and (null (cdr (cdr cs))) simple-fast?)
+                (let* ((m1 (styletab-mru tab1))
+                       (a0 (try-lower-stext-mru (car cs) m1)))
+                  (if (null a0)
+                    (values nil (make-lwrframe kd sid txt cs nil) tab1 "")
+                    (let ((a1 (try-lower-stext-mru (car (cdr cs)) m1)))
+                      (if (null a1)
+                        (values nil (make-lwrframe kd sid txt cs nil) tab1 "")
+                        (values (ast/make-amlnode kd 0 sid 65535 txt 0 0 nil (list a0 a1)) nil tab1 ""))))))
+               (t (values nil (make-lwrframe kd sid txt cs nil) tab1 "")))))))))
 
   ;; Fast 0/1/2-element reverse avoiding rt_b_reverse on common card/leaf containers.
   (def- rev-aml-nodes ((xs (list ast/AmlNode))) -> (list ast/AmlNode)
@@ -481,7 +540,7 @@
       (t (reverse xs))))
 
   ;; Single-branch self-tail-recursive HTML->AML lowering loop (6 register args -> zero TLS spills,
-  ;; typed cur-fr, zero LwrLeaf/res/Ok wrapper allocs, 1 LwrFrame per container descent, inline #text fast path).
+  ;; typed cur-fr, 4-value lower-node-head, inline 2-child MRU card fast path, pointer-eq #text check).
   (def- lower-styled-loop ((cur-fr LwrFrame) (stk (list LwrFrame)) (rem (list LegacyNode)) (acc (list ast/AmlNode))
                            (lcx LwrCtx) (tab StyleTab))
       -> (res/Result (pair (? ast/AmlNode) StyleTab) str)
@@ -491,12 +550,12 @@
           (let ((pfr (car stk)))
             (lower-styled-loop pfr (cdr stk) (lwrframe-rem pfr) (cons done (lwrframe-acc pfr)) lcx tab))))
       (let* ((nd (car rem)) (rem1 (cdr rem)) (tg (legacynode-tag nd)))
-        (if (and (fx= (len tg) 5) (fx= (byte tg 0) 35) (equal tg "#text"))
+        (if (is-text-tag? tg)
           (lower-styled-loop cur-fr stk rem1 (cons (sr-nd 34 (legacynode-text nd) nil) acc) lcx tab)
-          (bind (sk n0 nfr t1 err) (lower-node-head nd tg lcx tab)
+          (bind (n0 nfr t1 err) (lower-node-head nd tg lcx tab)
             (cond
-              ((fx< sk 0) (res/Err err))
-              ((or (fx= sk 0) (null nfr)) (lower-styled-loop cur-fr stk rem1 (if (null n0) acc (cons n0 acc)) lcx t1))
+              ((fx> (len err) 0) (res/Err err))
+              ((null nfr) (lower-styled-loop cur-fr stk rem1 (if (null n0) acc (cons n0 acc)) lcx t1))
               (t (lower-styled-loop nfr
                    (cons (make-lwrframe (lwrframe-kind cur-fr) (lwrframe-sid cur-fr) (lwrframe-txt cur-fr) rem1 acc) stk)
                    (lwrframe-rem nfr) nil lcx t1))))))))
@@ -519,7 +578,7 @@
                 (tix (if (or simple? (null hdoc)) (i64-vec-make 0 0)
                        (w16/h5-make-tix hdoc (rules-need-tix? (css/csssheet-rules sheet)))))
                 (d0 (ast/default-computed-style))
-                (mru0 (vec nil 0 nil nil 0 nil nil (map) 0 nil))
+                (mru0 (make-stylemru nil -2 -1 nil -2 -1 nil (map) -2 -1))
                 (tab0 (make-styletab (list d0) 1 (map (style-key d0) 0) (map) (map) (map) mru0 tix
                         (w16/make-mres nil (fx* (lim/browserlimits-max-selector-work lims) 1000) sc0)))
                 (lcx (vec sheet cidx simple? hdoc lims))

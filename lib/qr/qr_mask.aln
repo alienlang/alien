@@ -76,17 +76,17 @@
     (if (fx< k 0) acc
       (row-p6 m6 sh (fx- k 1) (fxor (fxshl acc 8) (fxand (fxshr (pair-mask24-at (fx+ m6 k)) sh) 1)))))
 
-  ;; Single-loop 4-byte SWAR matrix masker (nm = (m<<9)|n; rotates single 48-bit p6 word by 4B mod 6, zero idiv!).
+  ;; Single-loop 8-byte u64 SWAR matrix masker (nm = (m<<9)|n; rotates 48-bit p6 by 2B mod 6 per 8B step, zero idiv!).
   (def- mask-mat! ((o !u8-vec) (base str) (wr &u8-vec) (nm i64) (p i64) (row-end i64) (total i64)
                    (y12 i64) (p6 i64)) -> !u8-vec
     (cond
-      ((fx<= (fx+ p 4) row-end)
-       (let ((w0 (fxand p6 4294967295)))
-         (mask-mat! (u8-vec-set-u32 o p (fxxor (bytes-u32-at base p) (fxand (u8-vec-u32-at wr p) w0)))
-                    base wr nm (fx+ p 4) row-end total y12 (fxor (fxshr p6 32) (fxshl w0 16)))))
+      ((fx<= (fx+ p 8) row-end)
+       (let* ((lo2 (fxand p6 65535)) (w8 (fxor p6 (fxshl lo2 48))))
+         (mask-mat! (u8-vec-set-u64 o p (u64-xor (bytes-u64-at base p) (u64-and (u8-vec-u64-at wr p) w8)))
+                    base wr nm (fx+ p 8) row-end total y12 (fxor (fxshr p6 16) (fxshl lo2 32)))))
       ((fx< p row-end)
        (mask-mat! (u8-vec-set o p (fxxor (byte base p) (fxand (u8-vec-ref wr p) (fxand p6 1))))
-                  base wr nm (fx+ p 1) row-end total y12 (fxshr p6 8)))
+                  base wr nm (fx+ p 1) row-end total y12 (fxor (fxshr p6 8) (fxshl (fxand p6 255) 40))))
       ((fx>= p total) o)
       (t
        (let ((ny (if (or (fx< y12 0) (fx= y12 11)) 0 (fx+ y12 1))))
@@ -107,61 +107,100 @@
   (def- push-run ((h i64) (run i64)) -> i64
     (fxxor (fxshl (fxand h 35184372088831) 9) run))
 
-  ;; Counts each orientation of the 1:1:3:1:1 pattern with 4 units of light beside it.
+  ;; Counts each orientation of the 1:1:3:1:1 pattern with 4u light beside it (single-multiply 5-lane exact check!).
   (def- finder-penalty ((h i64) (right i64)) -> i64
-    (let ((u (fxand h 511)) (left (fxand (fxshr h 45) 511)))
-      (if (and (fx> u 0) (fx= (fxand (fxshr h 9) 511) u) (fx= (fxand (fxshr h 18) 511) (fx* u 3))
-               (fx= (fxand (fxshr h 27) 511) u) (fx= (fxand (fxshr h 36) 511) u))
-        (fx+ (if (and (fx>= left (fx* u 4)) (fx>= right u)) 40 0)
-             (if (and (fx>= right (fx* u 4)) (fx>= left u)) 40 0)) 0)))
+    (let ((u (fxand h 511)))
+      (if (and (fx> u 0) (fx< u 171) (fx= (fxand h 35184372088831) (fx* u 68854481409)))
+        (let ((left (fxand (fxshr h 45) 511)) (u4 (fxshl u 2)))
+          (fx+ (if (and (fx>= left u4) (fx>= right u)) 40 0)
+               (if (and (fx>= right u4) (fx>= left u)) 40 0)))
+        0)))
 
-  ;; Single-function SIMD row scorer across all n rows of m (u8-vec-eq16-mask + i64-ctz + inline tail, minimal Wasm32!).
-  ;; wr = (w << 5) | rem (rem in 0..16); ncr = (n << 16) | (run << 1) | color.
-  (def- score-rows-go ((m &u8-vec) (p i64) (row-end i64) (total i64) (wr i64) (ncr i64) (h i64) (score i64)) -> i64
-    (let ((rem (fxand wr 31)))
-      (cond
-        ((fx> rem 0)
-         (let* ((w (fxshr wr 5)) (color (fxand ncr 1))
-                (k (i64-ctz (fxor (if (fx= color 1) (fxxor w -1) w) (fxshl 1 rem))))
-                (run (fx+ (fxand (fxshr ncr 1) 32767) k))
-                (nrem (fx- rem k)))
-           (if (fx<= nrem 0)
-             (score-rows-go m p row-end total 0 (fxor (fxand ncr -65535) (fxor (fxshl run 1) color)) h score)
-             (let ((n (fxshr ncr 16)))
-               (score-rows-go m p row-end total (fxor (fxshl (fxshr w k) 5) nrem)
-                 (fxor (fxshl n 16) (fxxor color 1))
-                 (push-run h (if (fx= h 0) (fx+ run n) run))
-                 (fx+ (fx+ score (if (fx>= run 5) (fx- run 2) 0)) (if (fx= color 0) (finder-penalty h run) 0)))))))
-        ((fx<= (fx+ p 16) row-end)
-         (score-rows-go m (fx+ p 16) row-end total (fxor (fxshl (u8-vec-eq16-mask m p 1) 5) 16) ncr h score))
-        ((fx< p row-end)
-         (score-rows-go m (fx+ p 1) row-end total (fxor (fxshl (fxand (u8-vec-ref m p) 1) 5) 1) ncr h score))
-        (t
-         (let* ((n (fxshr ncr 16)) (run (fxand (fxshr ncr 1) 32767)) (color (fxand ncr 1))
-                (ns (fx+ (fx+ score (if (fx>= run 5) (fx- run 2) 0))
-                         (if (fx= color 0) (finder-penalty h (fx+ run n)) (finder-penalty (push-run h run) n)))))
-           (if (fx>= row-end total) ns
-             (score-rows-go m row-end (fx+ row-end n) total 0 (fxshl n 16) 0 ns)))))))
+  ;; Tiny cold exact single-row scorer (runs only on the ~1.5% of rows where the bit-parallel u>=2 trigger fires).
+  (def- score-row-exact ((m &u8-vec) (p i64) (row-end i64) (n i64) (run i64) (color i64) (h i64) (sc i64)) -> i64
+    (if (fx>= p row-end)
+      (fx+ (fx+ sc (if (fx>= run 5) (fx- run 2) 0))
+           (if (fx= color 0) (finder-penalty h (fx+ run n)) (finder-penalty (push-run h run) n)))
+      (let ((b (if (fx= (u8-vec-ref m p) 1) 1 0)))
+        (if (fx= b color)
+          (score-row-exact m (fx+ p 1) row-end n (fx+ run 1) color h sc)
+          (score-row-exact m (fx+ p 1) row-end n 1 b (push-run h (if (fx= h 0) (fx+ run n) run))
+            (fx+ (fx+ sc (if (fx>= run 5) (fx- run 2) 0)) (if (fx= color 0) (finder-penalty h run) 0)))))))
 
-  ;; Compact 6-arg L1d-hot transpose of n x n matrix m into reusable mt (row-end avoids separate x counter!).
+  ;; Reads cnt (1..16) trailing row bits at end of matrix where eq16 cannot over-read past total.
+  (def- tail-bits ((m &u8-vec) (p i64) (i i64) (cnt i64) (acc i64)) -> i64
+    (if (fx>= i cnt) acc
+      (tail-bits m p (fx+ i 1) cnt (if (fx= (u8-vec-ref m (fx+ p i)) 1) (fxor acc (fxshl 1 i)) acc))))
+
+  ;; Single shared SIMD eq16 loader for up to 16 row pixels (0-padded past row-end; keeps Wasm32 compact!).
+  (def- load16 ((m &u8-vec) (p i64) (row-end i64) (total i64)) -> i64
+    (let ((c (fx- row-end p)))
+      (cond ((fx<= c 0) 0)
+            ((fx<= (fx+ p 16) total)
+             (let ((v (u8-vec-eq16-mask m p 1)))
+               (if (fx>= c 16) v (fxand v (fx- (fxshl 1 c) 1)))))
+            (t (tail-bits m p 0 (if (fx< c 16) c 16) 0)))))
+
+  ;; Single-loop 32-bit bit-parallel SWAR N1 + N3 (u=1) scorer across all n rows with exact u>=2 fallback (~98.5% SWAR!).
+  (def- score-rows-go ((m &u8-vec) (rs i64) (p i64) (row-end i64) (total i64) (prev16 i64) (row-sc i64) (score i64)) -> i64
+    (if (fx> p (fx+ row-end 4))
+      (let ((ns (fx+ score row-sc)))
+        (if (fx>= row-end total) ns
+          (score-rows-go m row-end row-end (fx+ row-end (fx- row-end rs)) total 0 0 ns)))
+      (let* ((cnt0 (fx- row-end p))
+             (cnt (cond ((fx<= cnt0 0) 0) ((fx>= cnt0 32) 32) (t cnt0)))
+             (new32 (if (fx= cnt 0) 0 (fxor (load16 m p row-end total) (fxshl (load16 m (fx+ p 16) row-end total) 16))))
+             (w (fxor prev16 (fxshl new32 16)))
+             (n1 (if (fx= cnt 0) 0
+                   (let* ((e0 (fxand (fxxor (fxxor w (fxshl w 1)) -1) 281474976710655))
+                          (e (if (fx= p rs) (fxand e0 -131072) e0))
+                          (e2 (fxand e (fxshl e 1))) (r5 (fxand e2 (fxshl e2 2)))
+                          (r5r (fxand r5 (fxshl (fx- (fxshl 1 cnt) 1) 16))))
+                     (if (fx= r5r 0) 0
+                       (fx+ (i64-popcnt r5r) (fxshl (i64-popcnt (fxand r5r (fxxor (fxshl r5 1) -1))) 1))))))
+             (nb (fxand (fxxor w -1) 281474976710655))
+             (z2 (fxand nb (fxshr nb 1))) (z3 (fxand z2 (fxshr nb 2)))
+             (d2 (fxand w (fxshr w 1))) (d3 (fxand d2 (fxshr w 2)))
+             (p010 (fxand (fxand nb (fxshr w 1)) (fxshr nb 2)))
+             (core (fxand (fxand (fxand p010 (fxshr d3 3)) (fxshr p010 6)) 68719476720))
+             (z3r9 (fxshr z3 9))
+             (n3 (if (fx= core 0) 0
+                   (fx* 40 (fx+ (i64-popcnt (fxand core (fxshl z3 3))) (i64-popcnt (fxand core z3r9))))))
+             (d6 (fxand d3 (fxshr d3 3)))
+             (d6s (fxand (fxand d6 (fxxor (fxshl d6 1) -1)) 68719476720)))
+        (if (and (not (fx= d6s 0))
+                 (not (fx= (fxor (fxand (fxand (fxand (fxand d6s (fxshl z2 2)) (fxshl d2 4)) (fxshr z2 6)) (fxshr d2 8))
+                                 (fxand (fxand (fxand d6s (fxshl z3 3)) (fxshr d3 6)) (fxor z3r9 (fxshr d3 9)))) 0)))
+          (let ((ns (fx+ score (score-row-exact m rs row-end (fx- row-end rs) 0 0 0 0))))
+            (if (fx>= row-end total) ns
+              (score-rows-go m row-end row-end (fx+ row-end (fx- row-end rs)) total 0 0 ns)))
+          (score-rows-go m rs (fx+ p 32) row-end total (fxshr new32 16) (fx+ row-sc (fx+ n1 n3)) score)))))
+
+  ;; Compact 4x-unrolled u32-load transpose of n x n matrix m into reusable mt (4x fewer loads & branches, tiny Wasm32!).
   (def- transpose-mat! ((mt !u8-vec) (m &u8-vec) (n i64) (sp i64) (row-end i64) (dp i64)) -> !u8-vec
     (cond
+      ((fx<= (fx+ sp 4) row-end)
+       (let* ((w (u8-vec-u32-at m sp)) (d1 (fx+ dp n)) (d2 (fx+ d1 n)) (d3 (fx+ d2 n))
+              ((t1 !u8-vec) (u8-vec-set mt dp (fxand w 255)))
+              ((t2 !u8-vec) (u8-vec-set t1 d1 (fxand (fxshr w 8) 255)))
+              ((t3 !u8-vec) (u8-vec-set t2 d2 (fxand (fxshr w 16) 255))))
+         (transpose-mat! (u8-vec-set t3 d3 (fxshr w 24)) m n (fx+ sp 4) row-end (fx+ d3 n))))
       ((fx< sp row-end) (transpose-mat! (u8-vec-set mt dp (u8-vec-ref m sp)) m n (fx+ sp 1) row-end (fx+ dp n)))
       ((fx>= sp (len m)) mt)
       (t (transpose-mat! mt m n sp (fx+ row-end n) (fx+ (fx- dp (len m)) 1)))))
 
-  ;; Single-loop 2-load 4-byte SWAR N2+N4 scorer (carries prev cur/up bits in pr=(pu<<1)|pc: half the loads & half the Wasm32!).
+  ;; Single-loop 2-load 7-byte u56 SWAR N2+N4 scorer (zero u64 boxing, 1.75x wider than u32!).
   (def- score-cells-go ((m &u8-vec) (p i64) (row-end i64) (total i64) (n i64) (pr i64) (ds i64)) -> i64
     (cond
       ((fx< p n) (score-cells-go m (fx+ p 1) row-end total n 0 (fx+ ds (u8-vec-ref m p))))
-      ((fx<= (fx+ p 4) row-end)
-       (let* ((cur (u8-vec-u32-at m p))
-              (up (u8-vec-u32-at m (fx- p n)))
-              (cl (fxor (fxshl (fxand cur 16777215) 8) (fxand pr 1)))
-              (ul (fxor (fxshl (fxand up 16777215) 8) (fxshr pr 1)))
+      ((fx<= (fx+ p 7) row-end)
+       (let* ((cur (u8-vec-u56-at m p))
+              (up (u8-vec-u56-at m (fx- p n)))
+              (cl (fxor (fxshl (fxand cur 281474976710655) 8) (fxand pr 1)))
+              (ul (fxor (fxshl (fxand up 281474976710655) 8) (fxshr pr 1)))
               (diff (fxor (fxor (fxxor cur cl) (fxxor cur up)) (fxxor cur ul))))
-         (score-cells-go m (fx+ p 4) row-end total n (fxor (fxshl (fxshr up 24) 1) (fxshr cur 24))
-           (fx+ (fx+ ds (i64-popcnt cur)) (fx* (i64-popcnt (fxxor diff 16843009)) 50331648)))))
+         (score-cells-go m (fx+ p 7) row-end total n (fxor (fxshl (fxshr up 48) 1) (fxshr cur 48))
+           (fx+ (fx+ ds (i64-popcnt cur)) (fx* (i64-popcnt (fxxor diff 282578800148737)) 50331648)))))
       ((fx< p row-end)
        (let* ((b (u8-vec-ref m p)) (u (u8-vec-ref m (fx- p n)))
               (d (fxor (fxor (fxxor b (fxand pr 1)) (fxxor b u)) (fxxor b (fxshr pr 1)))))
@@ -178,16 +217,15 @@
   ;; Pairs the selected mask index with the complete module matrix.
   (struct QrMask (number i64) (modules u8-vec))
 
-  ;; Tries all 8 masks reusing wr/mt/cand/bm (zero per-mask allocs; 4B SWAR mask + 2-load SWAR N2/N4 + SIMD eq16 ctz N1/N3!).
+  ;; Tries all 8 masks reusing wr/mt/cand/bm (zero per-mask allocs; 8B u64 mask + 32b SWAR N1/N3 + 7B u56 N2/N4!).
   (def- choose ((base str) (n i64) (e i64) (wr &u8-vec) (i i64) (best i64) (bi i64)
                 (mt !u8-vec) (cand !u8-vec) (bm !u8-vec)) -> QrMask
     (if (fx= i 8) (make-qrmask bi bm)
       (let* ((total (len cand))
              ((c0 !u8-vec) (mask-mat! cand base wr (fxor (fxshl i 9) n) 0 0 total -1 0))
              ((c1 !u8-vec) (format c0 n (q/qr-format-word e i) 0))
-             (rc0 (fxshl n 16))
              ((mt1 !u8-vec) (transpose-mat! mt c1 n 0 n 0))
-             (ls (score-rows-go mt1 0 n total 0 rc0 0 (score-rows-go c1 0 n total 0 rc0 0 0)))
+             (ls (score-rows-go mt1 0 0 n total 0 0 (score-rows-go c1 0 0 n total 0 0 0)))
              (score (score-cells-go c1 0 n total n 0 (fxshl ls 24))))
         (if (fx< score best)
           (choose base n e wr (fx+ i 1) score i mt1 bm c1)
