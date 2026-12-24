@@ -278,7 +278,7 @@ static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
     return AM_OK;
   __weak AMUIKitViewController *weakVC = vc;
   __weak AMUIKitNode *weakNode = n;
-  dispatch_async(dispatch_get_main_queue(), ^{ [weakVC retryPendingScrollForNode:weakNode]; });
+  dispatch_async(dispatch_get_main_queue(), ^{ [weakVC sampleScroll:weakNode retry:YES]; });
   return AM_OK;
 }
 static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq, uint64_t incarnation, bool restore) {
@@ -317,23 +317,11 @@ static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw
 }
 
 AMUIKitOps am_uikit_host_ops(void) {
-  AMUIKitOps o = {0};
-  o.reset_all = ui_reset;
-  o.create_view = ui_create;
-  o.destroy_view = ui_destroy;
-  o.set_root = ui_root;
-  o.insert_child = ui_insert;
-  o.remove_child = ui_remove;
-  o.move_child = ui_move;
-  o.set_frame = ui_frame;
-  o.set_prop_i32 = ui_i32;
-  o.set_prop_str = ui_str;
-  o.unset_prop = ui_unset;
-  o.bind_tap = ui_tap;
-  o.measure_text = ui_measure;
-  o.bind_event = ui_bind;
-  o.present_stack = ui_present;
-  o.list_window = ui_window;
-  o.scroll_to = ui_scroll;
-  return o;
+  return (AMUIKitOps){
+      .reset_all = ui_reset, .create_view = ui_create, .destroy_view = ui_destroy, .set_root = ui_root,
+      .insert_child = ui_insert, .remove_child = ui_remove, .move_child = ui_move, .set_frame = ui_frame,
+      .set_prop_i32 = ui_i32, .set_prop_str = ui_str, .unset_prop = ui_unset, .measure_text = ui_measure,
+      .bind_tap = ui_tap, .bind_event = ui_bind, .present_stack = ui_present,
+      .list_window = ui_window, .scroll_to = ui_scroll,
+  };
 }

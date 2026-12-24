@@ -949,7 +949,10 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
 - **120 Hz Interruptible Physics & Hero Engine (`ext/touch/core/am_anim.{h,c}`, `lib/touch/anim.aln`)**:
   - Freestanding 0-malloc 0-libc `7,192 B` 64-slot engine supporting analytical under-/critically-/over-damped springs, velocity-preserving retargeting, fling decay, Apple rubber-band overscroll, detent snapping, and `AmHeroRect` transitions.
   - Throughput: **0.194 us** for 1 spring, and **5.91-9.99 us** for 64 simultaneous springs (**0.071%-0.15%** of the 8.33 ms 120 Hz budget).
-  - Wired onto lazy iOS ProMotion `CADisplayLink` (via weak `AMUIKitDisplayLinkProxy`, zero retain cycles, 0% idle CPU when settled), Android JNI (`AlienTouchHost.tickPhysics`), and Wasm32 `AlienWebPhysics` (exact `12,704 B` stack witness, live on `/playground/`).
+  - On iOS, ProMotion `CADisplayLink` calls the host through a weak
+    [`AMUIKitCallbackProxy`](../ext/touch/ios/AMUIKitHost.m) to avoid retain cycles. It stops when physics settles.
+  - Android uses JNI (`AlienTouchHost.tickPhysics`).
+  - Wasm32 uses `AlienWebPhysics` (exact `12,704 B` stack witness, live on `/playground/`).
 - **Layout Engine v2 & 5-Backend Parity (`ext/touch/core/am_layout_v2.{h,c}`, `lib/touch/layout_v2.aln`, `lib/touch/fe.aln`, `lib/touch/fe_emit.aln`)**:
   - Freestanding 0-malloc 0-libc `O(log N)` Fenwick variable-height `LazyList` (`AmVarList`: `am_varlist_set_height_anchored`, `am_varlist_window_checked`) with scroll-anchor stability.
   - Multi-line `flex-wrap` (`NOWRAP`/`WRAP`/`WRAP_REVERSE` + all 6 `align-content` and `justify-content` modes) and single-pass clamped RTL/Bidi horizontal mirroring & logical insets (`AmLayoutStyle.layout_flags`, `18`-arg `make-style`).

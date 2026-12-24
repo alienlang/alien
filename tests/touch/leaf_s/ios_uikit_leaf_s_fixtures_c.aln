@@ -8,7 +8,78 @@
   (import sh :as sh)
   (import str :as s)
   (export uikit-drv-ref-27 uikit-drv-ref-28 uikit-drv-chk-21 uikit-w13t-pinned uikit-w13t-mutants
-          uikit-w13t-host-mutants uikit-write-checks uikit-write-mutants uikit-write-host-mutants uikit-write-pins)
+          uikit-w13t-host-mutants uikit-write-checks uikit-write-mutants uikit-write-host-mutants uikit-write-pins
+          uikit-control-checks)
+
+  ;; Compile the actual shared property and animation transform adapter against an argument recorder.
+  (def- transform-adapter () -> str
+    (cat "static CGAffineTransform nodeTransform(AMUIKitNode *n) {\n"
+         "  const uint32_t *xf = n->_ps + AM_PROP_SCALE_Q8;\n"
+         "  return am_uikit_build_transform((int32_t)xf[1], (int32_t)xf[2], (int32_t)xf[3], (int32_t)xf[0]);\n}\n"))
+
+  ;; Compare the new control plans with the former branches and the existing recognizer, wire and press oracles.
+  (def uikit-control-checks () -> str
+    (cat
+      "#ifndef AM_HOSTED_ABI\n#define AM_PROP_SCALE_Q8 23\n#endif\n"
+      "typedef struct { uint32_t _ps[33]; } AMUIKitNode;\n"
+      "typedef struct { int32_t x, y, r, s; } CGAffineTransform;\n"
+      "static CGAffineTransform am_uikit_build_transform(int32_t x, int32_t y, int32_t r, int32_t s) {\n"
+      "  return (CGAffineTransform){x, y, r, s};\n}\n"
+      (transform-adapter)
+      "static int t_controls(void) {\n"
+      "  AMUIKitNode node = {._ps = {[23] = 512, [24] = (uint32_t)-17, [25] = 33, [26] = (uint32_t)-75}};\n"
+      "  CGAffineTransform t = nodeTransform(&node);\n"
+      "  CHK(t.x == -17 && t.y == 33 && t.r == -75 && t.s == 512, 342);\n"
+      "  uint32_t ps[33] = {0}, handlers[19] = {0};\n"
+      "  double gc[7];\n"
+      "  CHK(am_uikit_s_bind(19, 0, 0, ps, 0, gc) == -1 && am_uikit_s_bind(-1, 0, 0, ps, 0, gc) == -1, 343);\n"
+      "  CHK(am_uikit_s_bind(4, 6, 1, NULL, 0, gc) == -1 && am_uikit_s_bind(2, 0, 1, ps, 0, NULL) == -1, 343);\n"
+      "  for (int ev = 0; ev <= 18; ++ev) for (int k = 0; k <= 12; ++k) for (int b = 0; b < 16; ++b) {\n"
+      "    uint32_t hd = b & 1 ? UINT32_MAX : 0;\n"
+      "    int has = b & 2;\n"
+      "    ps[11] = b & 4;\n"
+      "    ps[20] = b & 8;\n"
+      "    int64_t gb = am_uikit_s_bind(ev, k, hd, ps, has, gc);\n"
+      "    if (ev == 6) CHK(gb == 1, 344);\n"
+      "    else if (ev == 2 && k == 5) CHK(gb == (hd ? 3 : 2), 345);\n"
+      "    else if (ev == 4 && k == 6) CHK(gb == (hd && ps[11] ? 5 : 4), 346);\n"
+      "    else if (ev == 12 && (k == 8 || k == 9)) {\n"
+      "      int want = hd && !has ? (ps[20] ? 8 : 7) : !hd && has ? 6 : 0;\n"
+      "      CHK(gb == want, 347);\n"
+      "    } else {\n"
+      "      RefBind rb;\n"
+      "      int want = ref_bind(ev, k, &rb);\n"
+      "      CHK(same_bind(gb, gc, want, &rb), 348);\n"
+      "    }\n"
+      "  }\n"
+      "  for (int slot = -1; slot <= 11; ++slot) for (int state = 0; state <= 6; ++state) {\n"
+      "    for (int bound = 0; bound <= 1; ++bound) {\n"
+      "      double gv[8] = {2, -3, 10, -11, -7, 12, 3.25, 1.5};\n"
+      "      int32_t q[4] = {0};\n"
+      "      RefFire e;\n"
+      "      ref_fire(slot, state, gv, &e);\n"
+      "      for (int i = 0; i < 19; ++i) handlers[i] = UINT32_MAX - i;\n"
+      "      if (!bound) handlers[e.ev] = 0;\n"
+      "      int64_t r = am_uikit_s_bound_fire(slot, state, gv, (uint32_t *)(void *)q, handlers);\n"
+      "      CHK(gv[7] == e.start, 349);\n"
+      "      if (!bound || !e.ev) CHK(r == 0, 350);\n"
+      "      else CHK((r >> 24) == handlers[e.ev] && same_fire(r & 0xffffff, q, gv, &e), 351);\n"
+      "    }\n"
+      "  }\n"
+      "  CHK(am_uikit_s_bound_fire(0, 0, NULL, NULL, NULL) == 0, 350);\n"
+      "  for (int phase = 0; phase < 3; ++phase) for (int b = 0; b < 128; ++b) {\n"
+      "    Press e;\n"
+      "    int k = b & 16 ? 7 : 5, cb = b & 32 ? 4096 : 2048;\n"
+      "    ps[0] = b & 4 ? 128 : 64;\n"
+      "    ps[23] = b & 64 ? 255 : 256;\n"
+      "    ref_press(phase, b & 1, b & 66, b & 4, b & 8, b & 48, &e);\n"
+      "    int64_t a = am_uikit_s_feedback(phase, ps, k, cb, b & 11, gc);\n"
+      "    CHK(same_press(a, gc, &e), 352);\n"
+      "  }\n"
+      "  CHK(am_uikit_s_feedback(2, ps, 7, 0, 4, gc) == -1, 353);\n"
+      "  CHK(am_uikit_s_feedback(2, NULL, 7, 0, 0, gc) == -1, 353);\n"
+      "  CHK(am_uikit_s_feedback(2, ps, 7, 0, 0, NULL) == -1, 353);\n"
+      "  return 0;\n}\n"))
 
   ;; Complement the randomized write log with exact payloads, skipped writes and all raw focus observations.
   (def uikit-write-checks () -> str
@@ -43,7 +114,9 @@
 
   ;; Require the actual host to consume the same payload, focus snapshot and overlay route as the write logs.
   (def uikit-write-pins ((m str) (p str)) -> bool
-    (and (s/contains m (cat "  BOOL want = n.desiredFocused, visible = want && tf.window;\n"
+    (and (s/contains m (transform-adapter))
+         (s/contains m "CGAffineTransform target = nodeTransform(n);")
+         (s/contains m (cat "  BOOL want = n.desiredFocused, visible = want && tf.window;\n"
                             "  BOOL first = (want ? visible : direct) && tf.isFirstResponder;\n"
                             "  int64_t action = am_uikit_s_focus(want, direct, visible, first);\n"
                             "  if (action == 1) [tf resignFirstResponder];\n"
@@ -70,7 +143,24 @@
 
   ;; Focus actions, projection payloads and refusal paths. The write log runs before the raw payload checks.
   (def uikit-write-mutants () -> (list (vec str))
-    (list (vec "focus retry cannot enqueue" "281" "(if (!= direct 0) 3 0)" "3")
+    (list (vec "bind event upper bound" "343" "(< ev 0) (> ev 18)" "(< ev 0) (> ev 19)")
+          (vec "bind scroll provenance" "344" "((= ev 6) (return 1))" "((= ev 6) (return 0))")
+          (vec "unbind button" "345" "(if (= hd 0) 2 3)" "(if (= hd 0) 3 2)")
+          (vec "bind disabled field" "346" "(!= (ptr-load-u32 ps 11) 0)" "(= (ptr-load-u32 ps 11) 0)")
+          (vec "refresh detach" "347" "(if (= has 0) 0 6)" "(if (= has 0) 6 0)")
+          (vec "refresh rebind" "347" "(if (!= has 0) (return 0))" "(if (!= has 0) (return 7))")
+          (vec "refresh state" "347" "(if (= (ptr-load-u32 ps 20) 0) 7 8)" "(if (= (ptr-load-u32 ps 20) 0) 8 7)")
+          (vec "recognizer class" "348" "(call-leaf am_uikit_s_gesture_bind ev k out)"
+               "(call-leaf am_uikit_s_gesture_bind ev 5 out)")
+          (vec "fire capture pinch begin" "349" "(call-leaf am_uikit_s_gesture_fire_v2 slot state gv q)"
+               "(call-leaf am_uikit_s_gesture_fire_v2 slot (if (= slot 2) 2 state) gv q)")
+          (vec "fire unbound" "350" "(if (= hd 0) 0 (bit-or (shl hd 24) r))" "(bit-or (shl hd 24) r)")
+          (vec "fire full handler" "351" "(shl hd 24)" "(shl hd 23)")
+          (vec "feedback opacity" "352" "(bit-and (ptr-load-u32 ps 0) 128)" "(bit-and (ptr-load-u32 ps 0) 64)")
+          (vec "feedback tap chrome" "352" "(bit-and cb 4096)" "(bit-and cb 2048)")
+          (vec "feedback transform" "352" "(call-leaf am_uikit_s_prop_state ps 3 0 0)" "0")
+          (vec "feedback reserved flags" "353" "(bit-and f -12)" "(bit-and f -16)")
+          (vec "focus retry cannot enqueue" "281" "(if (!= direct 0) 3 0)" "3")
           (vec "focus inverted responder state" "286" "(if (= first 0) 2 0)" "(if (!= first 0) 2 0)")
           (vec "focus direct resign" "286" "(and (!= direct 0) (!= first 0))" "(and (= direct 0) (!= first 0))")
           (vec "focus stale retry resign" "338" "(and (!= direct 0) (!= first 0))" "(!= first 0)")
@@ -84,7 +174,11 @@
 
   ;; Kill host-model mistakes independently of mutations to the leaf source.
   (def uikit-write-host-mutants () -> (list (vec str))
-    (list (vec "overlay nav motion gate" "260" "(nav || !env->rm)" "(!env->rm)")
+    (list (vec "nodeTransform translation order" "342" "(int32_t)xf[1], (int32_t)xf[2], (int32_t)xf[3]"
+               "(int32_t)xf[2], (int32_t)xf[1], (int32_t)xf[3]")
+          (vec "nodeTransform scale rotation order" "342" "(int32_t)xf[3], (int32_t)xf[0]);"
+               "(int32_t)xf[0], (int32_t)xf[3]);")
+          (vec "overlay nav motion gate" "260" "(nav || !env->rm)" "(!env->rm)")
           (vec "overlay native sheet route" "260" "if (r != 2 || !env->ios16)" "if (r != 2)")
           (vec "write z bias" "280" "i32_log(m, 10, (r >> 16) - 1);" "i32_log(m, 10, r >> 16);")))
 
@@ -427,17 +521,20 @@
 
   ;; Pin the actual setter sites as well as the model: attach before begin and no shared rebind tail.
   (def- refresh-pinned ((m str)) -> bool
-    (s/contains m (cat "    if (hd && !n.refreshControl) {\n"
-                       "      UIRefreshControl *rc = [UIRefreshControl new];\n"
-                       "      [rc addTarget:vc action:@selector(touchFired:) "
-                       "forControlEvents:UIControlEventValueChanged];\n"
-                       "      ((UIScrollView *)n.view).refreshControl = n.refreshControl = rc;\n"
-                       "      if (n->_ps[AM_PROP_REFRESHING])\n"
-                       "        [rc beginRefreshing];\n"
-                       "    } else if (!hd && n.refreshControl) {\n"
-                       "      [n.refreshControl endRefreshing];\n"
-                       "      ((UIScrollView *)n.view).refreshControl = n.refreshControl = nil;\n"
-                       "    }\n  }\n  if (ev == AM_EV_TEXT_CHANGE")))
+    (and (s/contains m "am_uikit_s_bind(ev, n.kind, hd, n->_ps, ev == AM_EV_REFRESH && n.refreshControl, gc);")
+         (s/contains m "am_uikit_s_feedback(phase, n->_ps, n.kind, n.chromeBits, f, o);")
+         (s/contains m "am_uikit_s_bound_fire(k, g.state, gv, (uint32_t *)(void *)q, n->_handlers);")
+         (s/contains m "if ((ev & 0x10000) && N(self, n.nodeId) == n && n.view == tapped) pressFeedback(tapped, n, 2);")
+         (s/contains m (cat "  else if (gb == 6) {\n"
+                            "    [n.refreshControl endRefreshing];\n"
+                            "    ((UIScrollView *)n.view).refreshControl = n.refreshControl = nil;\n"
+                            "  } else if (gb == 7 || gb == 8) {\n"
+                            "    UIRefreshControl *rc = [UIRefreshControl new];\n"
+                            "    [rc addTarget:vc action:@selector(touchFired:) "
+                            "forControlEvents:UIControlEventValueChanged];\n"
+                            "    ((UIScrollView *)n.view).refreshControl = n.refreshControl = rc;\n"
+                            "    if (gb == 8) [rc beginRefreshing];\n"
+                            "  } else if (gb > 255) {"))))
 
   ;; Wave 13T host pins: the class table and pool pop the create model mirrors, the shared photo, suppression and
   ;; cache helpers, one standard-effects handler, leaf class and slot codes instead of class queries, the smoke
@@ -485,6 +582,9 @@
            (not (s/contains m "isKindOfClass:UITapGestureRecognizer.class"))
            (not (s/contains m "isKindOfClass:UIPinchGestureRecognizer.class"))
            (refresh-pinned m)
+           (s/contains a "v.transform = nodeTransform(node);")
+           (s/contains rec "rc = owned_host_ready(h, kind == 2 ?")
+           (s/contains rec "return rc != AM_OK ? rc : owned_host_ready(h, valid);")
            (owner-before-write rec "int am_ios_host_varlist_window(" "*out = (AmVarListWindow){0};")
            (owner-before-write rec "static int run_dev_reload(" "if (kind == 2 && mac) am_memset(mac, 0, 32);")
            (owner-before-write rec "static int run_dev_reload(" "am_memset(rep, 0, sizeof(AmTapeReplayReport))"))))
