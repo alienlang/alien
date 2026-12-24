@@ -806,6 +806,15 @@
       (t (if (or (= (bit-and flags 16) 0) (!= rm 0)) (return 0))))
     (return (if (!= app 0) a (bit-or a (if (= phase 2) 6 4))))))
 
+;; Read press eligibility from the committed props and the post-event node (image or tap-pop chrome).
+;; f: reduce motion 1, transform animation 2, non-unit alpha 8. ps[33] and out[6] must be disjoint.
+(def am_uikit_s_feedback ((phase i64) (ps (ptr u32 mut)) (k i64) (cb i64) (f i64) (out (ptr f64 mut))) -> i64
+  (if (or (ptr-null? ps) (ptr-null? out) (!= (bit-and f -12) 0)) (return -1))
+  (if (!= (bit-and (ptr-load-u32 ps 0) 128) 0) (set! f (bit-or f 4)))
+  (if (or (= k 7) (!= (bit-and cb 4096) 0)) (set! f (bit-or f 16)))
+  (if (and (= (bit-and f 2) 0) (!= (call-leaf am_uikit_s_prop_state ps 3 0 0) 0)) (set! f (bit-or f 2)))
+  (return (call-leaf am_uikit_s_press_plan phase f out)))
+
 ;; Recognizer bind plan for AM_EV_* `ev` on AmViewKind `kind`: first AMUIKitNode recognizer slot (0 tap, 1 double tap,
 ;; 2 pinch, 3 pan, 4 long press, 5..8 swipe) | count << 4 | class << 8 (1 UITap, 2 UIPinch, 3 UIPan, 4 UILongPress,
 ;; 5 UISwipe) | (require-fail peer slot + 1) << 12 | 0x10000 when that peer waits for this recognizer (else this one
@@ -831,6 +840,20 @@
       ((= ev 3) (return (bit-or 4 (bit-or 16 1024))))
       ((= ev 11) (return (bit-or 5 (bit-or 64 1280))))
       (t (return 0)))))
+
+;; After profile admission: 0 handler only, 1 scroll provenance, 2/3 button remove/replace, 4/5 field off/on,
+;; 6 detach refresh, 7/8 attach idle/refreshing. Recognizer plans always exceed 255. ps[33], out[7] disjoint.
+(def am_uikit_s_bind ((ev i64) (k i64) (hd i64) (ps (ptr u32)) (has i64) (out (ptr f64 mut))) -> i64
+  (if (or (ptr-null? ps) (ptr-null? out) (< ev 0) (> ev 18)) (return -1))
+  (cond
+    ((= ev 6) (return 1))
+    ((and (= ev 2) (= k 5)) (return (if (= hd 0) 2 3)))
+    ((and (= ev 4) (= k 6)) (return (if (and (!= hd 0) (!= (ptr-load-u32 ps 11) 0)) 5 4)))
+    ((and (= ev 12) (or (= k 8) (= k 9)))
+     (if (= hd 0) (return (if (= has 0) 0 6)))
+     (if (!= has 0) (return 0))
+     (return (if (= (ptr-load-u32 ps 20) 0) 7 8))))
+  (return (call-leaf am_uikit_s_gesture_bind ev k out)))
 
 ;; Pan velocity `llround(clampFinite(gv[k], -32767, 32767, 0))` (ties away from zero) as a u16 two's complement.
 (def- am_uikit_vel_at ((gv (ptr f64)) (k i64)) -> i64
@@ -915,6 +938,15 @@
       ((= slot 4) (return (if (= state 1) 3 0)))
       ((= slot 9) (return 2))
       (t (return 12)))))
+
+;; Resolve the gesture against handlers[19] after capturing pinch state even on an unbound begin. Disjoint
+;; gv[8], q[4] as in gesture_fire_v2. Zero drops the event; otherwise handler << 24 | pop bit | event.
+(def am_uikit_s_bound_fire ((slot i64) (state i64) (gv (ptr f64 mut)) (q (ptr u32 mut)) (handlers (ptr u32))) -> i64
+  (if (ptr-null? handlers) (return 0))
+  (let* ((r i64 (call-leaf am_uikit_s_gesture_fire_v2 slot state gv q)) (ev i64 (bit-and r 255)))
+    (if (or (<= r 0) (= ev 0) (> ev 18)) (return 0))
+    (let ((hd i64 (ptr-load-u32 handlers ev)))
+      (return (if (= hd 0) 0 (bit-or (shl hd 24) r))))))
 
 ;; Saturating a + b (no signed-overflow wrap).
 (def- am_uikit_sat_add ((a i64) (b i64)) -> i64

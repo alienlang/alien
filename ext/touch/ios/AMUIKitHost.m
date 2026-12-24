@@ -60,8 +60,9 @@ _Static_assert(sizeof(AmAnimOut) == 12U && _Alignof(AmAnimOut) >= _Alignof(uint3
                AM_ANIM_PROP_TRANSLATE_Y_Q4 == 25 && AM_ANIM_PROP_ROTATE_Q4 == 26 &&
                AM_ANIM_PROP_HERO_PROGRESS_Q8 == 32, "am_uikit_s_anim_out AmAnimOut / AmAnimHandle ABI");
 #undef AMH_F
-/* am_uikit_s_gesture_bind / am_uikit_s_gesture_fire_v2 mirror these AM_EV_* recognizer events. */
-_Static_assert(AM_EV_TAP == 2 && AM_EV_LONG_PRESS == 3 && AM_EV_SWIPE == 11 && AM_EV_REFRESH == 12 &&
+/* am_uikit_s_bind / bound_fire mirror these AM_EV_* control and recognizer events. */
+_Static_assert(AM_EV_TAP == 2 && AM_EV_LONG_PRESS == 3 && AM_EV_TEXT_CHANGE == 4 && AM_EV_SCROLL == 6 &&
+               AM_EV_SWIPE == 11 && AM_EV_REFRESH == 12 &&
                AM_EV_PINCH == 15 && AM_EV_PAN == 16 && AM_EV_DOUBLE_TAP == 17 && AM_EV_KIND_MAX_UI == 18,
                "am_uikit_s_gesture_* mirrored AM_EV_* events");
 /* n->_gr recognizer slots (0 tap .. 8 swipe; gesture_fire 9 button, 10 refresh control) and n->_ls state words
@@ -77,7 +78,7 @@ _Static_assert(AM_VIEW_BOX == 0 && AM_VIEW_VSTACK == 1 && AM_VIEW_HSTACK == 2 &&
                AM_VIEW_NATIVE == 12 && AM_SHEET_DETENT_LARGE == 0 && AM_SHEET_DETENT_MEDIUM == 1 &&
                AM_SHEET_DETENT_MEDIUM_AND_LARGE == 2, "am_uikit_s_kind_bits_v2 / ui_enum(6) mirrored enums");
 /* am_uikit_s_prop_state slots are the AM_PROP_* ids 1..32 (repeat skip 1..8, z 9, transform 23..26 = anim_out xf);
- * am_uikit_s_prop_route routes them by id. */
+ * am_uikit_s_prop_write selects the UIKit setter and payload. */
 _Static_assert(AM_PROP_BG_RGBA == 1 && AM_PROP_FG_RGBA == 2 && AM_PROP_FONT_SIZE_Q4 == 3 &&
                AM_PROP_FONT_WEIGHT == 4 && AM_PROP_RADIUS_Q4 == 5 && AM_PROP_BORDER_W_Q4 == 6 &&
                AM_PROP_BORDER_RGBA == 7 && AM_PROP_OPACITY_Q8 == 8 && AM_PROP_Z_INDEX == 9 &&
@@ -88,7 +89,7 @@ _Static_assert(AM_PROP_BG_RGBA == 1 && AM_PROP_FG_RGBA == 2 && AM_PROP_FONT_SIZE
                AM_PROP_A11Y_TRAITS == 22 && AM_PROP_SCALE_Q8 == 23 && AM_PROP_TRANSLATE_X_Q4 == 24 &&
                AM_PROP_TRANSLATE_Y_Q4 == 25 && AM_PROP_ROTATE_Q4 == 26 && AM_PROP_ANIM_DURATION_MS == 27 &&
                AM_PROP_ANIM_CURVE == 28 && AM_PROP_SHEET_DETENT == 29 && AM_PROP_INPUT_TYPE == 30 &&
-               AM_PROP_RETURN_KEY == 31 && AM_PROP_FOCUSED == 32, "am_uikit_s_prop_state / prop_route AM_PROP_* ids");
+               AM_PROP_RETURN_KEY == 31 && AM_PROP_FOCUSED == 32, "am_uikit_s_prop_state / prop_write AM_PROP_* ids");
 
 CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
                                            int32_t rotQ4, int32_t scaleQ8) {
@@ -156,6 +157,9 @@ static UIFontWeight weight(int32_t w) {
   int64_t _ls[AML_N];                /* am_uikit_s_list_state: parked, logical base, content h, window ids */
   UIGestureRecognizer *_gr[AMG_SLOTS]; /* am_uikit_s_gesture_bind slots: tap, double tap, pinch, pan, long, 4 swipe */
   uint32_t _tx[3];                     /* am_uikit_s_text_state: local edit rev, last applied rev, pending rev */
+  CGFloat _pinchStartScale;
+  uint64_t _appTransformGen;
+  BOOL _appTransformAnimating;
 }
 @property(nonatomic) uint32_t nodeId;
 @property(nonatomic) AmViewKind kind;
@@ -172,9 +176,6 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, copy) NSString *imagePlaceholder;
 @property(atomic) uint64_t imageRequestGen;
 @property(nonatomic, strong) NSURLSessionDataTask *imageTask;
-@property(nonatomic) CGFloat pinchStartScale;
-@property(nonatomic) BOOL appTransformAnimating;
-@property(nonatomic) uint64_t appTransformGen;
 @property(nonatomic) uint64_t mountGen;
 @property(nonatomic, copy) NSString *nativeKind;
 @property(nonatomic, copy) NSString *nativeConfig;
@@ -241,16 +242,17 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, strong) NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *measureAttrCache;
 @property(nonatomic, strong) NSCache<NSString *, NSNumber *> *measureSizeCache;
 @property(nonatomic, strong) UILabel *devErrorHudLabel;
-- (void)retryPendingScrollForNode:(AMUIKitNode *)node;
+- (void)sampleScroll:(AMUIKitNode *)node retry:(BOOL)retry;
 - (void)stopAnimDisplayLink;
 - (void)onAnimDisplayLink:(CADisplayLink *)link;
 @end
 
-/* Enforces host allowlist on every HTTP redirect for remote image fetches. */
-@interface AMAllowlistedImageSessionDelegate : NSObject <NSURLSessionTaskDelegate>
+/* The session and display link retain their callbacks, never the host. */
+@interface AMUIKitCallbackProxy : NSObject <NSURLSessionTaskDelegate>
 @property(nonatomic, weak) AMUIKitViewController *controller;
 @end
-@implementation AMAllowlistedImageSessionDelegate
+@implementation AMUIKitCallbackProxy
+/* Enforces host allowlist on every HTTP redirect for remote image fetches. */
 - (void)URLSession:(NSURLSession *)session
               task:(NSURLSessionTask *)task
 willPerformHTTPRedirection:(NSHTTPURLResponse *)response
@@ -266,18 +268,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             [self.controller.allowedImageHostSet containsObject:u.host];
   completionHandler(ok ? request : nil);
 }
-@end
-
-@interface AMUIKitDisplayLinkProxy : NSObject
-@property(nonatomic, weak) AMUIKitViewController *target;
-@end
-@implementation AMUIKitDisplayLinkProxy
 - (void)onTick:(CADisplayLink *)link {
-  AMUIKitViewController *vc = self.target;
-  if (vc)
-    [vc onAnimDisplayLink:link];
-  else
-    [link invalidate];
+  AMUIKitViewController *vc = self.controller;
+  if (vc) [vc onAnimDisplayLink:link];
+  else [link invalidate];
 }
 @end
 
@@ -329,6 +323,11 @@ static void applyPendingText(AMUIKitViewController *vc, AMUIKitNode *n) {
   n.pendingText = nil;
 }
 
+/* Native callbacks may arrive off main. Keep synchronous delivery on the owner thread. */
+static void onMain(dispatch_block_t callback) {
+  if ([NSThread isMainThread]) callback();
+  else dispatch_async(dispatch_get_main_queue(), callback);
+}
 static void destroyNativeHostedView(AMUIKitViewController *vc, AMUIKitNode *n) {
   n.mountGen = ++vc.nextMountGen;
   if (n.nativeHostedView) {
@@ -344,30 +343,25 @@ static void destroyNativeHostedView(AMUIKitViewController *vc, AMUIKitNode *n) {
 }
 
 static void mountNativeHostedViewIfReady(AMUIKitViewController *vc, AMUIKitNode *n) {
-  if (n.kind != AM_VIEW_NATIVE || n.nativeMounted || !n.nativeKind.length)
-    return;
+  if (n.nativeMounted || !n.nativeKind.length) return;
   n.nativeMounted = YES;
   AMUIKitNativeFactory *f = vc.nativeViewFactories[n.nativeKind];
-  if (!f.createBlock)
-    return; /* Unregistered kind mounts inert empty UIView placeholder. */
+  if (!f.createBlock) return; /* Unregistered kind mounts inert empty UIView placeholder. */
   uint64_t capturedMountGen = n.mountGen;
   uint32_t nodeId = n.nodeId;
   __weak AMUIKitViewController *weakVC = vc;
   AMNativeEventEmitBlock emit = ^(int32_t code, uint32_t arg1, int32_t arg2, NSString *payload) {
-    dispatch_block_t fire = ^{
-      AMUIKitViewController *strongVC = weakVC;
-      AMUIKitNode *cur = N(strongVC, nodeId); /* nil once the controller is gone */
-      if (!cur || cur.mountGen != capturedMountGen) return;
-      uint32_t hd = cur->_handlers[AM_EV_NATIVE_EVENT];
-      if (hd == 0) return;
+    onMain(^{
+      AMUIKitViewController *host = weakVC;
+      AMUIKitNode *cur = N(host, nodeId); /* nil once the controller is gone */
+      uint32_t hd = cur && cur.mountGen == capturedMountGen ? cur->_handlers[AM_EV_NATIVE_EVENT] : 0;
+      if (!hd) return;
       NSData *d = [(payload ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
       if (!d || d.length > AM_NATIVE_EVENT_STR_MAX) return;
-      (void)am_ios_host_send_native_event(strongVC.alienHost, nodeId, hd,
-          viewEpoch(strongVC), code, arg1, arg2, d.bytes, (uint16_t)d.length, 0);
-      [strongVC dispatchCommittedEffects];
-    };
-    if ([NSThread isMainThread]) fire();
-    else dispatch_async(dispatch_get_main_queue(), fire);
+      (void)am_ios_host_send_native_event(host.alienHost, nodeId, hd, viewEpoch(host), code, arg1, arg2,
+                                          d.bytes, (uint16_t)d.length, 0);
+      [host dispatchCommittedEffects];
+    });
   };
   UIView *hv = nil;
   @try {
@@ -429,15 +423,15 @@ static void applyTransform(AMUIKitViewController *vc, AMUIKitNode *n) {
   if (PS_VAL(n, AM_PROP_ANIM_DURATION_MS) <= 0 && layer.animationKeys.count)
     [layer removeAnimationForKey:@"transform"];
   BOOL change = layer.animationKeys.count || !CGAffineTransformEqualToTransform(n.view.transform, target);
-  uint64_t gen = ++n.appTransformGen;
-  n.appTransformAnimating = change;
+  uint64_t gen = ++n->_appTransformGen;
+  n->_appTransformAnimating = change;
   if (!change) return;
   __weak AMUIKitNode *wn = n;
   applyVisualProps(vc, n, ^{
     n.view.transform = target;
   }, NO, ^{
     AMUIKitNode *sn = wn;
-    if (sn && sn.appTransformGen == gen) sn.appTransformAnimating = NO;
+    if (sn && sn->_appTransformGen == gen) sn->_appTransformAnimating = NO;
   });
 }
 
@@ -554,11 +548,11 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   case 3:
     ((UITextField *)v).enabled = NO;
     ((UITextField *)v).delegate = vc;
-    [(UITextField *)v addTarget:vc action:@selector(textChanged:) forControlEvents:UIControlEventEditingChanged];
-    [(UITextField *)v addTarget:vc action:@selector(textSubmitted:) forControlEvents:UIControlEventEditingDidEndOnExit];
+    [(UITextField *)v addTarget:vc action:@selector(controlChanged:)
+        forControlEvents:UIControlEventEditingChanged | UIControlEventEditingDidEndOnExit];
     break;
   case 4:
-    [(UISwitch *)v addTarget:vc action:@selector(toggleChanged:) forControlEvents:UIControlEventValueChanged];
+    [(UISwitch *)v addTarget:vc action:@selector(controlChanged:) forControlEvents:UIControlEventValueChanged];
     break;
   case 5:
     v.tintColor = nil;
@@ -902,7 +896,7 @@ static void fetchRemoteImage(AMUIKitViewController *vc, AMUIKitNode *n, UIImageV
     NSURLSessionConfiguration *sc = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     sc.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
     sc.URLCache = nil;
-    AMAllowlistedImageSessionDelegate *del = [AMAllowlistedImageSessionDelegate new];
+    AMUIKitCallbackProxy *del = [AMUIKitCallbackProxy new];
     del.controller = vc;
     vc.imageSession = [NSURLSession sessionWithConfiguration:sc delegate:del delegateQueue:nil];
   }
@@ -1044,29 +1038,35 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
                    uint64_t incarnation, uint32_t gen, uint32_t jump) {
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
-  if (!n || ev > AM_EV_KIND_MAX_UI || !am_profile_event_bindable(AM_PROFILE_UI_V1, n.kind, ev))
-    return AM_ERR_INVALID;
+  if (!n || ev > AM_EV_KIND_MAX_UI || !am_profile_event_bindable(AM_PROFILE_UI_V1, n.kind, ev)) return AM_ERR_INVALID;
   n->_handlers[ev] = hd;
   (void)ep; /* the reconciler checks every event's view epoch (am_ios_s_event_op); no per-binding copy */
-  if (ev == AM_EV_SCROLL)
+  /* Control action or slot | count << 4 | class << 8 | peer + 1 << 12 | 0x10000 peer waits. */
+  double gc[7]; /* taps, long-press duration and movement, four swipe directions */
+  int64_t gb = am_uikit_s_bind(ev, n.kind, hd, n->_ps, ev == AM_EV_REFRESH && n.refreshControl, gc);
+  if (gb == 1)
     (void)am_uikit_s_list_state(n->_ls, 1, NULL, (int64_t)incarnation, gen, jump);
-  /* Typed Alien-S recognizer plan: slot | count << 4 | class << 8 | require-fail peer + 1 << 12 | 0x10000 peer waits;
-   * gc = {taps required, long-press duration, allowable movement, 4 swipe directions}. */
-  double gc[7];
-  int64_t gb = am_uikit_s_gesture_bind(ev, n.kind, gc);
-  if (ev == AM_EV_TAP && n.kind == AM_VIEW_BUTTON) {
+  else if (gb == 2 || gb == 3) {
     UIButton *b = (UIButton *)n.view;
     [b removeTarget:vc action:@selector(touchFired:) forControlEvents:UIControlEventTouchUpInside];
-    if (hd)
-      [b addTarget:vc action:@selector(touchFired:) forControlEvents:UIControlEventTouchUpInside];
-  } else if (gb > 0) { /* leaf-pinned: class 1..5, slots and peer < AMG_SLOTS */
+    if (gb == 3) [b addTarget:vc action:@selector(touchFired:) forControlEvents:UIControlEventTouchUpInside];
+  } else if (gb == 4 || gb == 5)
+    ((UITextField *)n.view).enabled = gb == 5;
+  else if (gb == 6) {
+    [n.refreshControl endRefreshing];
+    ((UIScrollView *)n.view).refreshControl = n.refreshControl = nil;
+  } else if (gb == 7 || gb == 8) {
+    UIRefreshControl *rc = [UIRefreshControl new];
+    [rc addTarget:vc action:@selector(touchFired:) forControlEvents:UIControlEventValueChanged];
+    ((UIScrollView *)n.view).refreshControl = n.refreshControl = rc;
+    if (gb == 8) [rc beginRefreshing];
+  } else if (gb > 255) { /* leaf-pinned: class 1..5, slots and peer < AMG_SLOTS */
     Class cls[5] = {UITapGestureRecognizer.class, UIPinchGestureRecognizer.class, UIPanGestureRecognizer.class,
                     UILongPressGestureRecognizer.class, UISwipeGestureRecognizer.class};
     int64_t pr = ((gb >> 12) & 15) - 1, ci = (gb >> 8) & 15; /* 1 tap, 2 pinch, 3 pan, 4 long press, 5 swipe */
     for (int64_t k = 0, s = gb & 15; k < ((gb >> 4) & 15); ++k, ++s) {
       UIGestureRecognizer *g = hd ? [[cls[ci - 1] alloc] initWithTarget:vc action:@selector(touchFired:)] : nil;
-      if (g && ci == 1)
-        ((UITapGestureRecognizer *)g).numberOfTapsRequired = (NSUInteger)gc[0];
+      if (g && ci == 1) ((UITapGestureRecognizer *)g).numberOfTapsRequired = (NSUInteger)gc[0];
       if (g && ci == 4) {
         ((UILongPressGestureRecognizer *)g).minimumPressDuration = gc[1];
         ((UILongPressGestureRecognizer *)g).allowableMovement = gc[2];
@@ -1084,20 +1084,7 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
       }
       n->_gr[s] = g;
     }
-  } else if (ev == AM_EV_REFRESH && (n.kind == AM_VIEW_SCROLL_VIEW || n.kind == AM_VIEW_LAZY_LIST)) {
-    if (hd && !n.refreshControl) {
-      UIRefreshControl *rc = [UIRefreshControl new];
-      [rc addTarget:vc action:@selector(touchFired:) forControlEvents:UIControlEventValueChanged];
-      ((UIScrollView *)n.view).refreshControl = n.refreshControl = rc;
-      if (n->_ps[AM_PROP_REFRESHING])
-        [rc beginRefreshing];
-    } else if (!hd && n.refreshControl) {
-      [n.refreshControl endRefreshing];
-      ((UIScrollView *)n.view).refreshControl = n.refreshControl = nil;
-    }
   }
-  if (ev == AM_EV_TEXT_CHANGE && n.kind == AM_VIEW_TEXT_FIELD)
-    ((UITextField *)n.view).enabled = n->_ps[AM_PROP_ENABLED] != 0 && hd != 0;
   return AM_OK;
 }
 static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
@@ -1259,17 +1246,14 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
     AMNativeEffectHandlerBlock h = svc ? _nativeEffectHandlers[svc] : nil;
     __block BOOL completed = NO;
     AMNativeEffectCompleteBlock done = ^(int32_t status, NSString *detail) {
-      dispatch_block_t reply = ^{
+      onMain(^{
         if (completed) return;
         completed = YES;
         AMUIKitViewController *strongSelf = weakSelf;
         NSData *dd = [(detail ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
         uint16_t dlen = (uint16_t)am_uikit_s_utf8_clamp(dd.bytes, (int64_t)dd.length, UINT16_MAX);
-        (void)am_ios_host_send_effect_result(strongSelf.alienHost, eid, status, codeEpoch,
-                                             dd ? dd.bytes : NULL, dlen, 0);
-      };
-      if ([NSThread isMainThread]) reply();
-      else dispatch_async(dispatch_get_main_queue(), reply);
+        (void)am_ios_host_send_effect_result(strongSelf.alienHost, eid, status, codeEpoch, dd.bytes, dlen, 0);
+      });
     };
     if (h) h(eid, svc, body ?: @"", done);
     else done(AM_ERR_POLICY_DENIED, @"unregistered service");
@@ -1441,12 +1425,12 @@ static int reloadBytes(AMUIKitViewController *vc, NSData *d, int (^load)(void)) 
     NSLog(@"Alien Dynamic Type reset: %d", r);
 }
 /* Typed Alien-S press feedback (phase 0 touch down, 1 touch up, 2 tap pop): alpha, immediate and animated scale. */
-static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) {
+static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase) {
+  if (!n) return;
   double o[6];
-  int64_t f = (UIAccessibilityIsReduceMotionEnabled() ? 1 : 0) | (PS_HAS(n, AM_PROP_OPACITY_Q8) ? 4 : 0) |
-              (n.appTransformAnimating || am_uikit_s_prop_state(n->_ps, 3, 0, 0) ? 2 : 0) |
-              (v.alpha != 1.0 ? 8 : 0) | (popOk ? 16 : 0);
-  int64_t a = am_uikit_s_press_plan(phase, f, o);
+  int64_t f = (UIAccessibilityIsReduceMotionEnabled() ? 1 : 0) | (n->_appTransformAnimating ? 2 : 0) |
+              (v.alpha != 1.0 ? 8 : 0);
+  int64_t a = am_uikit_s_feedback(phase, n->_ps, n.kind, n.chromeBits, f, o);
   if (a < 0) return;
   if (a & 1) v.alpha = o[0];
   if (a & 2) v.transform = CGAffineTransformMakeScale(o[1], o[1]);
@@ -1461,15 +1445,13 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
                      animations:^{ v.transform = t; } completion:nil];
 }
 - (void)buttonTouchDown:(UIButton *)b {
-  AMUIKitNode *n = nodeForView(self, b);
-  if (n) pressFeedback(b, n, 0, NO);
+  pressFeedback(b, nodeForView(self, b), 0);
 }
 - (void)buttonTouchUp:(UIButton *)b {
-  AMUIKitNode *n = nodeForView(self, b);
-  if (n) pressFeedback(b, n, 1, NO);
+  pressFeedback(b, nodeForView(self, b), 1);
 }
 /* Every n->_gr recognizer slot (0 tap .. 8 swipe), the button TouchUpInside target and the UIRefreshControl fire
- * here: the Typed Alien-S plan maps slot + state to AM_EV_* | tap pop << 16 with its quantized event args q. */
+ * here: the Typed Alien-S plan returns handler << 24 | tap pop << 16 | AM_EV_* and quantized event args q. */
 - (void)touchFired:(id)sender {
   assertMain(@"Alien touch");
   UIGestureRecognizer *g = [sender isKindOfClass:UIGestureRecognizer.class] ? (UIGestureRecognizer *)sender : nil;
@@ -1486,44 +1468,37 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
   CGPoint loc = g ? [g locationInView:n.view] : CGPointZero;
   CGPoint tr = pg ? [pg translationInView:pv] : CGPointZero, vel = pg ? [pg velocityInView:pv] : CGPointZero;
   CGFloat sc = k == 2 ? ((UIPinchGestureRecognizer *)g).scale : 1.0;
-  double gv[8] = {loc.x, loc.y, tr.x, tr.y, vel.x, vel.y, sc, n.pinchStartScale};
+  double gv[8] = {loc.x, loc.y, tr.x, tr.y, vel.x, vel.y, sc, n->_pinchStartScale};
   int32_t q[4]; /* AM_EV_* record args a0, a1, a2, a4 */
-  int64_t ev = am_uikit_s_gesture_fire_v2(k, g ? (int64_t)g.state : 0, gv, (uint32_t *)(void *)q);
-  n.pinchStartScale = gv[7]; /* a pinch begin captures the clamped start scale */
-  uint32_t nid = n.nodeId, hd = ev > 0 && (ev & 255) <= AM_EV_KIND_MAX_UI ? n->_handlers[ev & 255] : 0U;
-  if (hd == 0U) {
+  int64_t ev = am_uikit_s_bound_fire(k, g.state, gv, (uint32_t *)(void *)q, n->_handlers);
+  n->_pinchStartScale = gv[7]; /* a pinch begin captures the clamped start scale */
+  if (!ev) {
     [rc endRefreshing];
     return;
   }
-  (void)am_ios_host_send_gesture(_alienHost, (uint8_t)ev, nid, hd, viewEpoch(self), q, 0);
+  (void)am_ios_host_send_gesture(_alienHost, (uint8_t)ev, n.nodeId, (uint32_t)(ev >> 24), viewEpoch(self), q, 0);
   [self dispatchCommittedEffects];
-  AMUIKitNode *after = N(self, nid);
-  if ((ev & 0x10000) && after == n && after.view == tapped)
-    pressFeedback(tapped, after, 2, after.kind == AM_VIEW_IMAGE || (after.chromeBits & AMC_TAP_POP));
+  if ((ev & 0x10000) && N(self, n.nodeId) == n && n.view == tapped) pressFeedback(tapped, n, 2);
 }
-- (void)toggleChanged:(UISwitch *)s {
-  assertMain(@"Alien toggle");
-  if (_suppressCallbacks)
+- (void)controlChanged:(UIControl *)sender {
+  assertMain(@"Alien control edit");
+  AMUIKitNode *n = _suppressCallbacks ? nil : nodeForView(self, sender);
+  if (!n) return;
+  if (n.kind == AM_VIEW_TOGGLE) {
+    UISwitch *s = (UISwitch *)sender;
+    uint32_t hd = n->_handlers[AM_EV_TOGGLE];
+    if (hd) {
+      (void)am_ios_host_send_toggle(_alienHost, n.nodeId, hd, viewEpoch(self), s.on, 0);
+      [self dispatchCommittedEffects];
+    }
+    /* The model may decline the toggle without emitting a property patch. */
+    if (N(self, n.nodeId) == n && s.on != (n->_ps[AM_PROP_CHECKED] != 0))
+      withSuppressedCallbacks(self, ^{ [s setOn:n->_ps[AM_PROP_CHECKED] != 0 animated:NO]; });
     return;
-  AMUIKitNode *n = nodeForView(self, s);
-  if (!n)
-    return;
-  if (n->_handlers[AM_EV_TOGGLE]) {
-    (void)am_ios_host_send_toggle(_alienHost, n.nodeId, n->_handlers[AM_EV_TOGGLE],
-                                  viewEpoch(self), s.on, 0);
-    [self dispatchCommittedEffects];
   }
-  /* The model may decline the toggle without emitting a property patch. */
-  if (N(self, n.nodeId) == n && s.on != (n->_ps[AM_PROP_CHECKED] != 0))
-    withSuppressedCallbacks(self, ^{ [s setOn:n->_ps[AM_PROP_CHECKED] != 0 animated:NO]; });
-}
-- (void)textChanged:(UITextField *)f {
-  assertMain(@"Alien text edit");
-  if (_suppressCallbacks || f.markedTextRange)
-    return;
-  AMUIKitNode *n = nodeForView(self, f);
-  if (!n || !n->_handlers[AM_EV_TEXT_CHANGE])
-    return;
+  UITextField *f = (UITextField *)sender;
+  uint32_t hd = n->_handlers[AM_EV_TEXT_CHANGE];
+  if (n.kind != AM_VIEW_TEXT_FIELD || !hd || f.markedTextRange) return;
   NSData *d = [(f.text ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
   uint32_t oldRev = n->_tx[0]; /* local edit revision */
   /* Typed Alien-S: -1 revision rollover reset, 0 oversized edit, else the next even local revision. */
@@ -1531,12 +1506,10 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
   int rc = AM_ERR_INVALID;
   if (rev > 0) {
     n->_tx[0] = (uint32_t)rev;
-    rc = am_ios_host_send_text_change(_alienHost, n.nodeId, n->_handlers[AM_EV_TEXT_CHANGE],
-                                      viewEpoch(self), (uint32_t)rev, d.bytes,
-                                      (uint16_t)d.length, 0);
+    rc = am_ios_host_send_text_change(_alienHost, n.nodeId, hd, viewEpoch(self), (uint32_t)rev,
+                                      d.bytes, (uint16_t)d.length, 0);
   }
-  if (N(self, n.nodeId) != n)
-    return; /* The edit remounted the field, or Pass 2 reset the host. */
+  if (N(self, n.nodeId) != n) return; /* The edit remounted the field, or Pass 2 reset the host. */
   if (rc == AM_OK) {
     /* An accepted edit need not echo TEXT/TEXT_REV in the patch. */
     n.committedText = f.text ?: @"";
@@ -1545,18 +1518,24 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
   }
   n->_tx[0] = oldRev; /* rejected, oversized (0) or rollover (-1) edit: restore the committed text */
   withSuppressedCallbacks(self, ^{ f.text = n.committedText ?: @""; });
-  rc = rev < 0 ? [self sendViewportRequestReset:YES] : AM_OK;
-  if (rc != AM_OK)
+  if (rev < 0 && (rc = [self sendViewportRequestReset:YES]) != AM_OK)
     NSLog(@"Alien text revision reset: %d", rc);
 }
-- (void)textSubmitted:(UITextField *)f {
-  [self textChanged:f];
+static bool pendingScroll(AmIosHost *host, uint32_t node, int64_t *y) {
+  bool pending = false;
+  return am_ios_host_get_scroll_state(host, node, NULL, NULL, NULL, y, &pending) == AM_OK && pending;
 }
-- (void)sendScrollForNode:(AMUIKitNode *)n logicalY:(int64_t)y {
+- (void)scrollViewDidScroll:(UIScrollView *)s {
+  assertMain(@"Alien scroll");
+  if (!_suppressCallbacks) [self sampleScroll:nodeForView(self, s) retry:NO];
+}
+- (void)sampleScroll:(AMUIKitNode *)n retry:(BOOL)retry {
+  int64_t y = 0;
+  if (!n || (retry && (N(self, n.nodeId) != n || !pendingScroll(_alienHost, n.nodeId, &y)))) return;
   UIScrollView *s = (UIScrollView *)n.view;
   int32_t h = q4(s.bounds.size.height);
-  if (n.kind == AM_VIEW_LAZY_LIST && (n->_ls[AML_PARKED] || h <= 0))
-    return;
+  if (n.kind == AM_VIEW_LAZY_LIST && (n->_ls[AML_PARKED] || h <= 0)) return;
+  if (!retry) y = am_uikit_s_list_state(n->_ls, 6, NULL, q4(s.contentOffset.y), 0, 0);
   /* Typed Alien-S: per-epoch seq (rollover -> viewport reset), _scrollSt[2] = clamp(y, 0, max(0, content - h)). */
   uint32_t ep = viewEpoch(self);
   int64_t seq = am_uikit_s_scroll_sample(_scrollSt, ep, y, n->_ls[AML_CONTENT_H], h);
@@ -1568,34 +1547,10 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
   int rc = am_ios_host_send_scroll_provenance(_alienHost, n.nodeId, n->_handlers[AM_EV_SCROLL], ep,
       (uint64_t)n->_ls[AML_INC], (uint32_t)n->_ls[AML_GEN], (uint32_t)n->_ls[AML_JUMP], (uint32_t)seq,
       _scrollSt[2], h, 0, 0);
-  if (rc == AM_ERR_BUSY || N(self, n.nodeId) != n)
-    return; /* An in-flight patch or reset already controls this view. */
-  if (rc == AM_OK) {
-    bool pending = false;
-    (void)am_ios_host_get_scroll_state(_alienHost, n.nodeId, NULL, NULL, NULL, NULL, &pending);
-    if (!pending) /* A window or jump may have re-anchored; unparked: committed = clamped base + native offset. */
-      (void)am_uikit_s_list_state(n->_ls, 5, NULL, q4(s.contentOffset.y), q4(s.bounds.size.height), 0);
-  } else {
-    snapScroll(self, n, s, n->_ls[AML_COMMITTED], NULL);
-  }
-}
-- (void)scrollViewDidScroll:(UIScrollView *)s {
-  assertMain(@"Alien scroll");
-  if (_suppressCallbacks)
-    return;
-  AMUIKitNode *n = nodeForView(self, s);
-  if (n)
-    [self sendScrollForNode:n logicalY:am_uikit_s_list_state(n->_ls, 6, NULL, q4(s.contentOffset.y), 0, 0)];
-}
-- (void)retryPendingScrollForNode:(AMUIKitNode *)n {
-  assertMain(@"Alien scroll retry");
-  if (!n || N(self, n.nodeId) != n)
-    return;
-  int64_t pending = 0;
-  bool hasPending = false;
-  if (am_ios_host_get_scroll_state(_alienHost, n.nodeId, NULL, NULL, NULL,
-                                   &pending, &hasPending) == AM_OK && hasPending)
-    [self sendScrollForNode:n logicalY:pending];
+  if (rc == AM_ERR_BUSY || N(self, n.nodeId) != n) return; /* In-flight patch or reset owns this view. */
+  if (rc != AM_OK) snapScroll(self, n, s, n->_ls[AML_COMMITTED], NULL);
+  else if (!pendingScroll(_alienHost, n.nodeId, NULL)) /* A jump may have re-anchored: sample again. */
+    (void)am_uikit_s_list_state(n->_ls, 5, NULL, q4(s.contentOffset.y), q4(s.bounds.size.height), 0);
 }
 - (UIScrollView *)primaryScrollView {
   AMUIKitNode *n;
