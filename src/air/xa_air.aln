@@ -1486,6 +1486,9 @@
 ;; Tests whether a terminator opcode is any tailcall variant.
 (def xa-air-v-tailcall-op-p (opstr)
   (or (equal opstr "tailcall") (equal opstr "tailcall.u") (equal opstr "tailcall.clo") (equal opstr "tailcall.rt")))
+;; Tests whether the first operand of an opcode may name a function of this module, by symbol or string. Includes
+;; runtime calls and tailcalls, even though not every such target is checked against the module.
+(def xa-air-v-callee-op-p (opstr) (or (xa-air-v-any-call-op-p opstr) (xa-air-v-tailcall-op-p opstr)))
 ;; Extracts and ORs numeric (eff ...)/(effects ...) override masks from an instruction's attributes.
 (def xa-air-v-attr-eff-mask (attrs acc found-p)
   (if (null attrs)

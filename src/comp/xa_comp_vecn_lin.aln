@@ -1019,6 +1019,10 @@
                 (t 'none))))
     (cons (cons res (cdr pr)) ctx)))
 
+;; Pin both the referenced name and its checked partner at a partition boundary.
+(def- xa-air-pwf-ext-ref (s acc)
+  (let ((pt (xa-air-wproof-partner s)) (a1 (put acc s t))) (if (null pt) a1 (put a1 pt t))))
+
 ;; Collect every `imm-sym` name (and its checked `wproof` partner) appearing in operand list `ops`.
 (def- xa-air-pwf-ext-refs-ops (stk acc)
   (if (null stk)
@@ -1028,17 +1032,23 @@
         (xa-air-pwf-ext-refs-ops tl acc)
         (let ((tg (xa-air-v-op-tag o)))
           (cond
-            ((eq tg 'imm-sym)
-             (let* ((s (str (xa-air-v-op-arg1 o))) (pt (xa-air-wproof-partner s)) (a1 (put acc s t)))
-               (xa-air-pwf-ext-refs-ops tl (if (null pt) a1 (put a1 pt t)))))
+            ((eq tg 'imm-sym) (xa-air-pwf-ext-refs-ops tl (xa-air-pwf-ext-ref (str (xa-air-v-op-arg1 o)) acc)))
             ((eq tg 'blk-ref) (xa-air-pwf-ext-refs-ops (xa-append-fast (nth 2 o) tl) acc))
             ((eq tg 'sw-arm) (xa-air-pwf-ext-refs-ops (cons (nth 2 o) tl) acc))
             (t (xa-air-pwf-ext-refs-ops tl acc))))))))
 
+;; Direct and runtime calls also accept string targets. Do not mistake ordinary string arguments for references.
+(def- xa-air-pwf-ext-refs-call (op args acc)
+  (let ((name (xa-air-v-callee-name args)))
+    (if (and name (xa-air-v-callee-op-p (str op))) (xa-air-pwf-ext-refs-ops (cdr args) (xa-air-pwf-ext-ref name acc))
+      (xa-air-pwf-ext-refs-ops args acc))))
+
 ;; Scan instructions `i..n-1` of one AIR-H block for external symbol references.
 (def- xa-air-pwf-ext-refs-is ((iv vec) (i i64) (n i64) acc)
   (if (fx>= i n) acc
-    (xa-air-pwf-ext-refs-is iv (fx+ i 1) n (xa-air-pwf-ext-refs-ops (xa-air-inst-args (vec-ref iv i)) acc))))
+    (let ((ins (vec-ref iv i)))
+      (xa-air-pwf-ext-refs-is iv (fx+ i 1) n
+        (xa-air-pwf-ext-refs-call (xa-air-inst-op ins) (xa-air-inst-args ins) acc)))))
 
 ;; Scan all blocks of one AIR-H function for external symbol references.
 (def xa-air-pwf-ext-refs-blks ((blks vec) (b i64) (nb i64) acc)
@@ -1046,7 +1056,7 @@
     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
            (a1 (xa-air-pwf-ext-refs-is iv 0 (vec-len iv) acc)))
       (xa-air-pwf-ext-refs-blks blks (fx+ b 1) nb
-        (if (null tm) a1 (xa-air-pwf-ext-refs-ops (xa-air-term-args tm) a1))))))
+        (if (null tm) a1 (xa-air-pwf-ext-refs-call (xa-air-term-op tm) (xa-air-term-args tm) a1))))))
 
 ;; Collect every symbol referenced by non-PTW functions `hfns` so subset IPA never stamps externally-called params.
 (def xa-air-pwf-ext-refs-hfns (hfns acc)
