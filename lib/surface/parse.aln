@@ -2,7 +2,7 @@
 ;;; Part of the Alien surface syntax (.alh) pure transpiler library (--caps none).
 
 (module surface.parse
-  (export parse-al transpile-al)
+  (export parse-al parse-al-for-verify transpile-al)
 
   (import surface.sexpr :as sx)
   (import surface.lex :as lx)
@@ -801,25 +801,36 @@
 
   ;; ---- Public API ----
 
-  ;; Parses .alh source text into #(ok EmitDoc) or #(err msg), hoisting any unattached interior comments safely.
-  (def parse-al ((src str)) -> any
+  ;; Shared parser core: parses .alh source text into #(ok EmitDoc) or #(err msg), optionally hoisting interior comments.
+  (def- parse-al-core ((src str) (do-hoist bool)) -> any
     (let ((lr (lx/tokenize-vec src)))
-      (if (not (eq (at lr 0) 'ok))
+      (if (not (eq (vec-ref lr 0) 'ok))
         lr
-        (let* ((lv (at lr 1))
-               (sheb-raw (at lv 0))
+        (let* ((lv (vec-ref lr 1))
+               (sheb-raw (vec-ref lv 0))
                (shebang (if (stringp sheb-raw) sheb-raw ""))
-               (toks (at lv 1))
-               (eof-cmts (at lv 2)))
+               (toks (vec-ref lv 1))
+               (eof-cmts (vec-ref lv 2)))
           (p-let* ((ps0 (pt/ps-new-with-src toks src))
                    (:try pre (pl/prescan-scope ps0 nil nil nil))
-                   (env0 (pl/env-new (at pre 0) (at pre 1) (at pre 2) (at pre 3) (at pre 4) (at pre 5) (at pre 6) (at pre 8)))
-                   (mod-map (at pre 7))
+                   (env0 (pl/env-new (vec-ref pre 0) (vec-ref pre 1) (vec-ref pre 2) (vec-ref pre 3)
+                                     (vec-ref pre 4) (vec-ref pre 5) (vec-ref pre 6) (vec-ref pre 8)))
+                   (mod-map (vec-ref pre 7))
                    (:try rd (parse-decls-loop ps0 env0 nil 'top-fn mod-map nil nil (map) (map) (vec (map) (map) (map) (map))))
-                   (:try emits0 (pl/pnodes->emits (at rd 0)))
-                   (hoisted (em/hoist-missing-comments toks emits0 eof-cmts))
-                   (lrecs (reverse (at rd 1))))
-            (vec 'ok (em/mk-emit-doc shebang (at hoisted 0) (at hoisted 1) lrecs)))))))
+                   (:try emits0 (pl/pnodes->emits (vec-ref rd 0))))
+            (if do-hoist
+              (let ((hoisted (em/hoist-missing-comments toks emits0 eof-cmts))
+                    (lrecs (reverse (vec-ref rd 1))))
+                (vec 'ok (em/mk-emit-doc shebang (vec-ref hoisted 0) (vec-ref hoisted 1) lrecs)))
+              (vec 'ok (em/mk-emit-doc shebang emits0 nil nil))))))))
+
+  ;; Parses .al source text into #(ok EmitDoc) or #(err msg), hoisting any unattached interior comments safely.
+  (def parse-al ((src str)) -> any
+    (parse-al-core src t))
+
+  ;; Parses .al source text for AST round-trip verification without comment hoisting or loop-record reversal.
+  (def parse-al-for-verify ((src str)) -> any
+    (parse-al-core src nil))
 
   ;; Transpiles .alh source text into #(ok #(aln-text smap)) or #(err msg).
   (def transpile-al ((src str) (src-path str) (gen-path str)) -> any
