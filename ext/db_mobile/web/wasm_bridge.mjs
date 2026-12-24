@@ -133,9 +133,8 @@ export class WasmBridge {
     this._instance = this._exports = null;
   }
 }
-for (const k of (
-  'profileLevel handle reqPtr respPtr reqCap respCap allocCount initialMemoryBytes trapped poisoned disposed'
-).split(' ')) Object.defineProperty(WasmBridge.prototype, k, { get() { return this[`_${k}`]; } });
+C.roProps(WasmBridge,
+  'profileLevel handle reqPtr respPtr reqCap respCap allocCount initialMemoryBytes trapped poisoned disposed');
 export class WasmSealBridge {
   constructor(wasmSource, options = {}) {
     const o = options ?? {}, inC = Math.min(SEAL_MAX_BUF, Math.max(65536, o.inBufBytes ?? 1048576));
@@ -194,23 +193,21 @@ export class WasmSealBridge {
       const n = Number(rc);
       if (!Number.isSafeInteger(n) || n < 0 || n > this._outCap
           || this._outPtr + n > this._exports.memory.buffer.byteLength) throw this._poisonAbi(`${ctx}: out ${n} OOB`);
-      const out = new Uint8Array(this._exports.memory.buffer, this._outPtr, n).slice();
-      zeroSpan(this._exports, this._outPtr, this._outCap, n); return out;
+      return new Uint8Array(this._exports.memory.buffer, this._outPtr, n).slice();
     } finally {
-      if (wipeReq && req instanceof Uint8Array) req.fill(0);
+      if (rc > 0n) zeroSpan(this._exports, this._outPtr, this._outCap, Number(rc));
       if (inLen > 0) zeroSpan(this._exports, this._inPtr, this._inCap, inLen);
-      if (rc > 0n) zeroSpan(this._exports, this._outPtr, this._outCap, Math.min(Number(rc), this._outCap));
+      if (wipeReq && req instanceof Uint8Array) req.fill(0);
     }
   }
-  _probe(ctx, b) {
-    this._checkLive(); const { ptr, len } = this._writeIn(b, 0);
+  _probe(ctx, b, prefix = 0) {
+    this._checkLive();
+    const { ptr, len } = this._writeIn(prefix ? b.subarray(0, prefix) : b);
     try { return this._call(ctx, () => this._exports[ctx](ptr, BigInt(len))) === 1n; }
     finally { zeroSpan(this._exports, this._inPtr, this._inCap, len); }
   }
   isSealedManifest(s) { return this._probe('adm_seal_is_sealed_manifest', s); }
-  isSealedMagic(b) {
-    this._checkLive(); return this._probe('adm_seal_is_sealed_magic', b.subarray(0, Math.min(b.byteLength, 4)));
-  }
+  isSealedMagic(b) { return this._probe('adm_seal_is_sealed_magic', b, 4); }
   openKeyring(cfg) {
     this._checkLive();
     const { dbId, dekAtRest, groupId = 0n, dekSync = null } = cfg ?? {};

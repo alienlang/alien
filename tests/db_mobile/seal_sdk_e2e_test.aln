@@ -201,6 +201,15 @@
        "const segOpened = sb.openSegment(kr, 2, 'seg-1-0.adms', natSeg);\n"
        "if (segOpened.byteLength !== 96 || Buffer.compare(segOpened, adms) !== 0) process.exit(13);\n"
        "if (Buffer.compare(wseg, natSeg) !== 0) process.exit(14);\n"
+       "const lhSalt = salt.map((x) => x ^ 255), lh = sb.sealLogHeader(kr, 7n, 9n, lhSalt);\n"
+       "const lo = sb.openLogHeader(kr, lh), badLh = lh.slice(); badLh[60] ^= 1;\n"
+       "let lhErr = ''; try { sb.openLogHeader(kr, badLh); } catch (e) { lhErr = e.code; }\n"
+       "if (lo.logSeq !== 7n || lo.firstLsn !== 9n || Buffer.compare(lo.salt, lhSalt) !== 0) process.exit(15);\n"
+       "if (lhErr !== 'database-corrupt') process.exit(16);\n"
+       "const man = new Uint8Array(65536); man.set([0x41,0x44,0x4d,0x4e,1],0);\n"
+       "const plainMan = sb.isSealedManifest(man); man[18] = 3;\n"
+       "if (plainMan || !sb.isSealedManifest(man) || sb.isSealedManifest(lh)) process.exit(17);\n"
+       "if (!sb.isSealedMagic(lh)) process.exit(18);\n"
        "sb.closeKeyring(kr); sb.dispose();\n"
        "console.log('[PASS] Native <-> Wasm32 ADME v1 bit-exact sync & segment interoperability verified');\n"))
 
