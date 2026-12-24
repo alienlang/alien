@@ -66,9 +66,39 @@
            (equal (xa-obj-macho-emit b) (xa-obj-macho-emit old))
            (equal (xa-obj-elf-emit b) (xa-obj-elf-emit old))))))
 
+;; Like the Darwin AIR selftest, each region fits the string bound but the complete object does not.
+;; Check both sides of 64 MiB and the final LC_SYMTAB extent without reading the whole file back.
+(def xa-obj-r16-macho-large (path fd) !fs
+  (let* ((word (bytes-u32 4278190335))
+         (block (bytes-concat (xa-obj-r16-repeat 16384 word nil)))
+         (data (bytes-concat (xa-obj-r16-repeat 1024 block nil)))
+         (b (xa-obj-mk-bundle "aarch64" "darwin" "macho64" nil "" 0 0 (bytes-u32 3596551104) data 0
+              nil nil '(("entry" text 0 4 func)) '(("entry" text 0 4 func)) nil))
+         (_ (xa-obj-macho-emit-file b path))
+         (hdr (fd-pread fd 480 0))
+         (off (bytes-u32-at hdr 232))
+         (str-off (bytes-u32-at hdr 384))
+         (str-sz (bytes-u32-at hdr 388)))
+    (and (fx= (bytes-u32-at hdr 0) 4277009103) (fx= (bytes-u64-at hdr 224) 67108864)
+         (fx= (fd-size fd) (fx+ str-off str-sz)) (fx>= str-off (fx+ off 67108864))
+         (equal (fd-pread fd 8 67108860) (cat word word))
+         (equal (fd-pread fd 4 (fx+ off 67108860)) word)
+         (fx>= (string-find (fd-pread fd str-sz str-off) "_entry" 0) 0))))
+
+;; Reserve a private file exclusively and release it even if object construction or validation raises.
+(def xa-obj-r16-macho-file () (!fs !io !try)
+  (let* ((path (cat "/tmp/alien-r16-macho-" (str (sys-time-ns)) ".o"))
+         (fd (fd-open path 14 384)))
+    (xa-obj-r16-check "reserve Mach-O output" (fx>= fd 0))
+    (let ((r (xa-try (lambda () (xa-obj-r16-macho-large path fd)))))
+      (fd-close fd)
+      (sys-unlink path)
+      (xa-obj-r16-check "stream Mach-O beyond 64 MiB" (and (eq (at r 0) 'ok) (at r 1))))))
+
 ;; Run the format parity and binary chunk boundary regressions without external tools.
-(def xa-obj-bundle-r16-test ()
+(def xa-obj-bundle-r16-test () (!fs !io !try)
   (xa-obj-r16-chunks)
   (xa-obj-r16-x64)
   (xa-obj-r16-a64)
+  (xa-obj-r16-macho-file)
   "obj-bundle-r16 PASS")

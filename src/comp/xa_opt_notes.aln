@@ -530,7 +530,7 @@
     (xa-obj-check-out-path-safe out-obj-path "--out-obj")
     (if has-hdr (write-file hdr-out hdr-text) nil)
     (if has-mm (write-file mm-out mm-text) nil)
-    (xa-obj-write-file out-obj-path obj-bytes)
+    (xa-obj-write-output out-obj-path obj-bytes)
     (if on-p (xa-on-write-raw on-raw (xa-on-finalize-wire forms nil on-orig lfuncs (xa-on-cat mid-ev be-ev) (xa-on-opt-str o2-real) (xa-tgt-name td) "obj")) nil)
     out-obj-path))
 ;; Applies `xa-air-sroa-clo-fn-on` across `fs`, preserving `orig` when unchanged (`on-p` returns `(fns . ev)`).
