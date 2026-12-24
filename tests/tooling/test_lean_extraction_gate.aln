@@ -137,6 +137,38 @@
                "unrelated --files docs/cli-and-tooling.md runs 0 checks (zero overhead)" f7)))
     f8))
 
+;; Exercise both real generator modes and one-byte changes in the disposable worktree only.
+(def- run-dual-prelude-checks ((wt str) (runner str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((lib-dir (sh/path-join wt "lib"))
+         (script (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
+         (rel "bench/verify/alien_extracted.lean")
+         (path (sh/path-join wt rel))
+         (pre (sh/path-join wt "bench/verify/AlienPrelude.lean"))
+         (args (list "--root" wt "--files" rel))
+         (gen (list (sh/path-join wt "build/alien-lean") "--file" "bench/verify/verif_targets.aln"
+                    "--module" "AlienExtracted" "--out" rel))
+         (gi (sh/exec-in-dir wt env gen ""))
+         (inline-bytes (sh/read-file-or path ""))
+         (inline (gate-run wt env runner lib-dir script args))
+         (gm (sh/exec-in-dir wt env (append gen (list "--import-prelude")) ""))
+         (imported (gate-run wt env runner lib-dir script args))
+         (bytes (sh/read-file-or path ""))
+         (pre-bytes (sh/read-file-or pre ""))
+         (f1 (chk (and (fx= (at gi 0) 0) (fx= (at gm 0) 0) (not (equal inline-bytes bytes))
+                       (s/contains bytes "import AlienPrelude") (s/contains bytes "AlienExtracted")
+                       (s/contains pre-bytes "AlienPrelude")
+                       (fx= (at inline 0) 0) (s/contains (at inline 1) "1/1 checks passed")
+                       (fx= (at imported 0) 0) (s/contains (at imported 1) "1/1 checks passed"))
+               "targeted extraction accepts fresh inline and imported outputs" fails))
+         (_bad (write-file path (replace-once bytes "AlienExtracted" "AlienExtracteX")))
+         (drift (gate-run wt env runner lib-dir script args))
+         (_restore (write-file path bytes))
+         (_bad-pre (write-file pre (replace-once pre-bytes "AlienPrelude" "AlienPreludX")))
+         (stale (gate-run wt env runner lib-dir script args)))
+    (chk (and (rejected-with-p drift "alien-extracted") (rejected-with-p stale "AlienPrelude.lean"))
+      "targeted extraction rejects one-byte drift in the imported file or its shared prelude" f1)))
+
 ;; Run real semantic drift, standalone --staged/--changed-from snapshot isolation, and check_pre_push drift tests.
 (def- run-drift-and-snapshot-checks ((wt str) (base-sha str) (runner str)
                                      (no-lean-env (list (pair str (? str)))) (fails i64))
@@ -178,7 +210,7 @@
          (r-sc2 (gate-run wt no-lean-env runner lib-dir ext-sc (list "--root" wt "--changed-from" base-sha)))
          (f6 (chk (and (fx= (at r-sc1 0) 0) (fx= (at r-sc2 0) 0))
                "clean control: standalone --staged and --changed-from pass at clean baseline" f5)))
-    f6))
+    (run-dual-prelude-checks wt runner no-lean-env f6)))
 
 ;; Run trust-boundary candidate-script tamper rejection, hand-edited *Extracted.lean, unguarded manifest,
 ;; and unrelated zero-overhead control inside isolated worktree wt.

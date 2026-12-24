@@ -2003,6 +2003,11 @@
       (equal id "os-whole-cert")
       (equal id "audio-rt")))
 
+;; Keep direct extraction inputs identical across the two prelude modes.
+(def- direct-lean-argv ((tool str) (root str) (cs (list str)) (imp-pre bool) (out-p str)) -> (list str)
+  (append (list tool "--file" (sh/path-join root (car cs)) "--module" (nth 1 cs))
+          (if imp-pre (list "--import-prelude") nil) (list "--out" out-p)))
+
 ;; Build sh/run-parallel JobSpec list for all selected entries (runs validators strictly from scripts-root).
 (def- build-job-specs ((entries (list CheckEntry)) (root str) (scripts-root str) (lib-dir str)
                        (alien-bin str) (runner str) (alien-lean str) (tool-path str)
@@ -2045,11 +2050,7 @@
              tool-path tmp-dir trusted-mode cand-mf dmemo1 (cons spec acc))))
         ((eq k 'direct-lean)
          (let* ((out-p (sh/path-join tmp-dir (cat id ".lean")))
-                (src-p (sh/path-join root (nth 0 cs)))
-                (mod (nth 1 cs))
-                (base (list alien-lean "--file" src-p "--module" mod))
-                (argv (append (if (equal (nth 3 cs) "1") (append base (list "--import-prelude")) base)
-                              (list "--out" out-p)))
+                (argv (direct-lean-argv alien-lean root cs (equal (nth 3 cs) "1") out-p))
                 (spec (vec id argv envp root 120)))
            (build-job-specs (cdr entries) root scripts-root lib-dir alien-bin runner alien-lean
              tool-path tmp-dir trusted-mode cand-mf dmemo1 (cons spec acc))))
@@ -2090,6 +2091,26 @@
       ((equal (read-regular-file-or out-p "") comm) (cons t ""))
       (t (cons nil (cat comm-rel " drifted from alienpic_privacy.aln"))))))
 
+;; Require successful generation and a nonempty, byte-exact match, even for targeted checks.
+(def- generated-match-p ((argv (list str)) (out-p str) (comm str)) -> bool (!fs-ro !exec !try)
+  (and (fx> (len comm) 0)
+       (fx= (at (sh/exec-timeout 120 nil argv "") 0) 0)
+       (equal comm (read-regular-file-or out-p ""))))
+
+;; Only these inline entries may migrate. Targeted checks need not select alien-prelude itself.
+(def- matches-imported-prelude-p ((e CheckEntry) (root str) (tmp-dir str) (comm str)) -> bool (!io !fs-ro !exec !try)
+  (let ((id (checkentry-id e)) (cs (checkentry-cmd-spec e)))
+    (and (equal (nth 3 cs) "0")
+         (member id (list "alien-extracted" "ml-mobile-quant" "ml-mobile-layout" "ml-mobile-plan"))
+         (let* ((tool (resolve-tool root "alien-lean"))
+                (out-p (sh/path-join tmp-dir (cat id ".import.lean")))
+                (pre-p (sh/path-join tmp-dir (cat id ".prelude.lean")))
+                (pre-rel "bench/verify/AlienPrelude.lean"))
+           (and (generated-match-p (direct-lean-argv tool root cs t out-p) out-p comm)
+                (or (generated-match-p (list tool "--emit-prelude" "--out" pre-p) pre-p
+                      (read-repo-regular-file-or root pre-rel ""))
+                    (progn (print-err (cat id ": " pre-rel " missing or stale vs --emit-prelude")) nil)))))))
+
 ;; Verify direct-lean, direct-lean-prefix, and mvc-privacy-cert outputs after parallel jobs complete.
 (def- evaluate-parallel-results ((results (list any)) (emap (map str CheckEntry)) (root str) (tmp-dir str)
                                  (pass i64) (fails (list str))) -> (pair i64 (list str)) (!io !fs-ro !exec !try)
@@ -2111,7 +2132,7 @@
          (let* ((fresh (read-regular-file-or (sh/path-join tmp-dir (cat id ".lean")) ""))
                 (comm-rel (nth 2 (checkentry-cmd-spec e)))
                 (comm (read-repo-regular-file-or root comm-rel "")))
-           (if (and (fx> (len fresh) 0) (equal fresh comm))
+           (if (and (fx> (len fresh) 0) (or (equal fresh comm) (matches-imported-prelude-p e root tmp-dir comm)))
              (evaluate-parallel-results (cdr results) emap root tmp-dir (fx+ pass 1) fails)
              (evaluate-parallel-results (cdr results) emap root tmp-dir pass
                (cons (cat id ": " comm-rel " drifted or symlinked vs fresh alien-lean extraction\n    regenerate: "
