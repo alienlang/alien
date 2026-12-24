@@ -24,6 +24,7 @@
 (import verify_mutants :as vm)
 (import os.net_url :as onu)
 (import os.vault_access :as va)
+(import os.vault_ext_access :as ext)
 (import os.vault_ui_abi :as ui)
 (import os.vault_abi :as abi)
 (import os.vault_profiles :as prof)
@@ -47,6 +48,19 @@
 ;; ---------------------------------------------------------------------------
 ;; 1. 60 Executable Scalar Witnesses (Roots 1..18, matching OsVaultObligations)
 ;; ---------------------------------------------------------------------------
+
+;; Hold the UV-required create() ceremony valid while varying only the evidence and post-CAS clocks.
+(def- create-uv-ok ((uv-ts i64) (post-ms i64)) -> bool
+  (ext/os-vlt-ext-webauthn-create-ok 19 0 0 1 2 1 1 32 16 1 1 1 1 1 uv-ts 1000 post-ms 500000 69))
+
+;; The minimum fixnum used to wrap the age negative, passing the upper bound alone.
+(def- run-create-uv-witnesses ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((b1 (chk b (not (create-uv-ok -1152921504606846976 1200)) "EXT6 reject wrapped UV age"))
+         (b2 (chk b1 (not (create-uv-ok -1 1200)) "EXT6 reject negative UV timestamp"))
+         (b3 (chk b2 (create-uv-ok 0 300000) "EXT6 accept zero at 300 s"))
+         (b4 (chk b3 (create-uv-ok 1000 1200) "EXT6 accept fresh UV"))
+         (b5 (chk b4 (not (create-uv-ok 0 300001)) "EXT6 reject stale UV")))
+    (chk b5 (not (create-uv-ok 1201 1200)) "EXT6 reject future UV")))
 
 ;; Run witnesses for Roots 1..8.
 (def- run-witnesses-a ((b (pair i64 i64))) -> (pair i64 i64) !io
@@ -498,7 +512,7 @@
 (def- run-all ((lean (? str)) (req-lean bool) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((b1 (run-witnesses-a (cons 0 0)))
          (b2 (run-witnesses-b b1))
-         (b3 (run-normalizer-tests b2))
+         (b3 (run-normalizer-tests (run-create-uv-witnesses b2)))
          (b4 (run-codec-and-policy-tests b3))
          (b5 (run-extraction-check b4))
          (b6 (run-mutant-suite b5))

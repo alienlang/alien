@@ -93,6 +93,7 @@
                   (fx>= now-ms 1)
                   (fx>= post-now-ms now-ms)
                   (fx<= post-now-ms rcpt-exp-ms)
+                  (fx>= uv-ts 0)
                   (fx>= post-now-ms uv-ts)
                   (fx<= (fx- post-now-ms uv-ts) 300000)
                   (fx= emitted-flags 69)))))

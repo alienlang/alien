@@ -243,6 +243,8 @@
          "@h 18 1 1 4 1 1 1 32 1 18 7 32 1 1 1 1 1 1 2000 5000 0")
     (vec "os_vlt_ext_webauthn_create_ok" "EXT6_webauthn_create_common_invariants" "(fx- post-now-ms uv-ts) 300000)"
          "(fx- post-now-ms uv-ts) 600000)" "@h 19 0 0 1 2 1 1 32 16 1 1 1 1 1 1000 1100 400000 500000 69")
+    (vec "os_vlt_ext_webauthn_create_ok~negative" "EXT6_webauthn_create_common_invariants" "(fx>= uv-ts 0)"
+         "(fx>= post-now-ms 0)" "@h 19 0 0 1 2 1 1 32 16 1 1 1 1 1 (-1152921504606846976) 1000 1200 500000 69")
     (vec "os_vlt_ext_webauthn_create_ok~replay" "EXT10_webauthn_create_burned_uv_slot_denied" "(fx= uv-slot-live 1)"
          "(fx>= uv-slot-live 0)" "@h 19 0 0 1 2 1 1 32 16 1 1 1 1000 1100 1200 5000 69")
     (vec "os_vlt_ext_tls13_relay_ok" "EXT13_tls13_stale_tx_guard_blocks_nonce_reuse" "(fx= tx-guard-live 1)"
