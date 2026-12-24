@@ -1821,7 +1821,7 @@
          "  v->f_bavail = 7;\n"
          "  return 0;\n}\n"
          "static ino_t pick_ino;\n"
-         "static int pick_fault, pick_stats;\n"
+         "static int pick_fault, pick_stats, negative_size;\n"
          "static int wb_close(int fd) {\n"
          "  int r = close(fd);\n"
          "  if (r && errno == EBADF) bad_closes++;\n"
@@ -1832,6 +1832,7 @@
          "  n_stats++;\n"
          "  if (fail_stat && !--fail_stat) { errno = EIO; return -1; }\n"
          "  int r = fstat(fd, st);\n"
+         "  if (!r && negative_size) st->st_size = -2;\n"
          "  if (!r && pick_fault && st->st_ino == pick_ino && ++pick_stats == 1 && pick_fault == 1) {\n"
          "    errno = EIO;\n"
          "    return -1;\n"
@@ -1840,6 +1841,7 @@
          "}\n"
          "static int wb_statat(int fd, const char *nm, struct stat *st, int flags) {\n"
          "  int r = fstatat(fd, nm, st, flags);\n"
+         "  if (!r && negative_size) st->st_size = -2;\n"
          "  if (!r && pick_fault == 2 && st->st_ino == pick_ino) st->st_ino ^= 1;\n"
          "  return r;\n"
          "}\n"
@@ -2042,8 +2044,8 @@
 
   ;; Errors must release exactly the transient descriptor and prevent subsequent writes.
   (def pick-c-mutants () -> (list (vec any))
-    (list (vec "non-regular fd leak" "close_result(fd, rc < 0 && site == 7"
-               "close_result(site == 7 ? -1 : fd, rc < 0 && site == 7" "782")
+    (list (vec "non-regular fd leak" "rc ? close_result(fd, rc) : fd;"
+               "rc ? close_result(site == 7 ? -1 : fd, rc) : fd;" "782")
           (vec "read-only append" "h->poisoned, h->writable);" "h->poisoned, 1);" "783")
           (vec "failed write not poisoned" "h->poisoned = true;\n    return errno_to_write_status(err);"
                "return errno_to_write_status(err);" "786")
@@ -2138,7 +2140,7 @@
           (vec "inactive flush stats twice" "log_ledger_idx(h, seq, fd, size)"
                "log_ledger_idx(h, seq, fd, frame ? size : UINT64_MAX)" "656")
           (vec "a failed ledger fstat reads as full" "idx == -2 ? ADM_ERR_IO" "idx == -3 ? ADM_ERR_IO" "655")
-          (vec "a refused new log leaks its fd" "if (plan) close(fd);" "" "652")
+          (vec "a refused new log leaks its fd" "close_result(plan ? fd : -1," "close_result(-1," "652")
           (vec "an overflowing append is written" "if (frame && pos < 0) return ADM_ERR_BAD_ARG;" "" "647")
           (vec "an append is never recorded" "idx, op + 1, n, lsn" "idx, frame ? 0 : 3, n, lsn" "472")
           (vec "a flush is never recorded" "idx, op + 1, n, lsn" "idx, frame ? 1 : 2, n, lsn" "646")

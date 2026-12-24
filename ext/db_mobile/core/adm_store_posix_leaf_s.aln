@@ -10,7 +10,7 @@
 ;;; (Wave 13C) the zero-GC /proc boot id intake, (Wave 13H) the zero-GC edition evidence of use + 6-state verdict, and
 ;;; (Wave 13S) the manifest open plan and log ledger step, (Wave 14F) the ordered S4/S9 retirement schedule,
 ;;; (Wave 14S) engine-file deletion and log descriptor routing, and (Wave 14W) S7 edition selection and fd adoption.
-;;; Waves 15D, 16E and 16K cover bounded reads, vector ancestry, directory scans/listing and vector file admission.
+;;; Waves 15D, 16E, 16K and 16R cover bounded reads, vector ancestry, directory scans/listing and file admission.
 ;;; Syscalls stay in adm_store_posix.c. All C11 prototypes are verbatim --emit-header lines in adm_leaf_s.h.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
@@ -615,3 +615,11 @@
   (if (= op 3) (return 0))
   (if (or (< sz 84) (> sz 67108864)) (return -6))
   (return (if (and (= op 1) (u< arg 64)) -1 op)))
+
+;; kind -1 failed fstat, 0 nonregular, 1 regular. Only site 7 reports fstat errors as IO. Manifest
+;; pins (-1) require one link. Publish size only on success, raw for log pins (-2) and file_size (17).
+(def adm_sp_s_reg_stat ((site i64) (kind i64) (links i64) (sz i64) (out (ptr u64 mut))) -> i64
+  (if (and (= kind -1) (= site 7)) (return -16))
+  (if (or (!= kind 1) (and (= site -1) (!= links 1))) (return -6))
+  (if (not (ptr-null? out)) (ptr-put-u64! out 0 (if (or (= site -2) (= site 17) (> sz 0)) sz 0)))
+  (return 0))

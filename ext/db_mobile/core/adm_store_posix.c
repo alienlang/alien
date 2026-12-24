@@ -1,21 +1,6 @@
-/*
- * AlienDB Mobile Native C11 Core: POSIX S1-S10 storage adapter.
- *
- * Implements docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md sections 3, 4, 5, 6, 11:
- *   - Descriptor-relative openat/fstatat/unlinkat with O_CLOEXEC, O_NOFOLLOW,
- *     AT_SYMLINK_NOFOLLOW, and pre-unlink type verification.
- *   - Exact section 3.2 6-state edition classifier + evidence-of-use check.
- *   - Section 4 durability class detection (/proc/self/mountinfo allowlist on Linux).
- *   - Section 5 lifecycle protocols (ancestry/creation/destruction barriers,
- *     2-check finishing-destruction gate, S4 create, S7/S8 open, S9 destroy).
- *   - Section 6.3 flock + in-process mutex exclusion.
- *   - Section 6.4 cached boot_id, 64-entry data & intent quarantine registries
- *     with fail-closed overflow latches, .write-failed (ADMF), atomic
- *     zero-byte .intent-failed-<boot_id> / .intent-failed-unknown.
- *   - Section 3.3 16-handle LRU cache (<= 23 FDs total), dirty-eviction early
- *     flush, 448-entry succeeded early-flush table, short-pwrite retry, poisoning.
- *   - Section 6.5 free space (fstatvfs) + deterministic fault-injection hooks.
- */
+/* AlienDB Mobile POSIX S1-S10 storage adapter (storage design sections 3-6, 11).
+ * Keep descriptor ownership, platform flags, syscalls and locks here. The freestanding
+ * store leaves validate observations and plan edition, quarantine and cache transitions. */
 #if !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -66,9 +51,7 @@ uint8_t adm_store_strongest_root_class(void) { return ADM_DUR_CLASS_POWER; }
 uint8_t adm_store_strongest_root_class(void) { return ADM_DUR_CLASS_TERM; }
 #endif
 
-/* --------------------------------------------------------------------------
- * Fault-injection and low-level POSIX I/O helpers
- * -------------------------------------------------------------------------- */
+/* Fault injection and descriptor-relative POSIX I/O. */
 
 static bool fault_should_fail(AdmStore *store, AdmFaultOp op, const char *name, int *out_err) {
     if (store == NULL || store->faults.fail_op != op) return false;
@@ -97,13 +80,15 @@ static __attribute__((noinline)) void close_fd_p(int *fd) {
 }
 
 /* Retire a transient fd without letting a close error replace the operation's result. */
-static int close_result(int fd, int result) {
+static __attribute__((noinline)) int close_result(int fd, int result) {
     if (fd >= 0) close(fd);
     return result;
 }
 
 /* Zero-GC Alien-S name class: 1 = edition dir, 2 = S4-created engine file, 3 = later engine file, 0 = other/NULL. */
-static int64_t name_class(const char *n) { return n ? adm_sp_s_name_class((const uint8_t *)n, strnlen(n, 33)) : 0; }
+static __attribute__((noinline)) int64_t name_class(const char *n) {
+    return n ? adm_sp_s_name_class((const uint8_t *)n, strnlen(n, 33)) : 0;
+}
 
 static void emit_step(AdmStore *store, const char *step_tag, const char *enc_name, const char *ed_id) {
     if (store != NULL && store->faults.step_hook != NULL) store->faults.step_hook(store->faults.step_hook_ctx, step_tag, enc_name, ed_id);
@@ -113,7 +98,7 @@ static void emit_step(AdmStore *store, const char *step_tag, const char *enc_nam
 static const int32_t k_errnos[17] = { ENOENT, ENOSPC, EDQUOT, ELOOP, ENOTDIR, EISDIR, ENXIO, EINVAL, ENOMEM,
                                       EAGAIN, EWOULDBLOCK, EOPNOTSUPP, ENOLCK, EEXIST, ESPIPE, EBADF, EROFS };
 
-static AdmStatus errno_status(int64_t site, int err) {
+static __attribute__((noinline)) AdmStatus errno_status(int64_t site, int err) {
     return (AdmStatus)adm_sp_s_errno_status(site, err, (const uint8_t *)k_errnos, (int64_t)sizeof(k_errnos));
 }
 
@@ -127,8 +112,7 @@ ssize_t (*g_adm_test_pwrite_hook)(int, const char *, const uint8_t *, size_t, ui
 
 static int pwrite_all(AdmStore *store, int fd, const char *name, const uint8_t *buf, size_t len, uint64_t off, int *out_err) {
     if (!check_io_span(off, len)) return set_err(out_err, EOVERFLOW);
-    int ferr = 0;
-    if (fault_should_fail(store, ADM_FAULT_FILE_WRITE, name, &ferr)) return set_err(out_err, ferr);
+    if (fault_should_fail(store, ADM_FAULT_FILE_WRITE, name, out_err)) return -1;
     for (size_t done = 0; done < len; ) {
         ssize_t n;
 #ifdef ADM_TEST_FAULT_INJECT
@@ -166,8 +150,8 @@ static int pread_all(int fd, uint8_t *buf, size_t len, uint64_t off, size_t *out
 
 static int flush_fd_kind(AdmStore *store, int fd, const char *name, bool is_dir, int *out_err) {
     if (store != NULL) { if (is_dir) store->faults.flush_dir_count++; else store->faults.flush_file_count++; }
-    int ferr = 0, rc;
-    if (fault_should_fail(store, is_dir ? ADM_FAULT_DIR_FLUSH : ADM_FAULT_FILE_FLUSH, name, &ferr)) return set_err(out_err, ferr);
+    int rc;
+    if (fault_should_fail(store, is_dir ? ADM_FAULT_DIR_FLUSH : ADM_FAULT_FILE_FLUSH, name, out_err)) return -1;
 #if defined(__APPLE__)
     do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
 #else
@@ -177,12 +161,23 @@ static int flush_fd_kind(AdmStore *store, int fd, const char *name, bool is_dir,
 }
 static int flush_dir_fd(AdmStore *store, int dirfd, const char *name, int *out_err) { return flush_fd_kind(store, dirfd, name, true, out_err); }
 
-/* Open name under dirfd as a directory or (fstat-verified) regular file and flush it: 0, or -1 on any failure. */
-static int flush_named(AdmStore *store, int dirfd, const char *name, bool is_dir) {
-    int fd = is_dir ? open_dir_nf(dirfd, name) : open_ro_nf(dirfd, name);
+/* Optional pins ignore open failure (-1), never a bad stat. Latch creation before stat, even on rejection. */
+enum { PIN_MANIFEST = -1, PIN_LOG = -2 };
+static int open_reg_in_ed(int ed_fd, const char *fname, int acc, int site, uint64_t *out_sz, bool *dirty) {
     struct stat st;
-    bool ok = fd >= 0 && (is_dir || (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)));
-    return close_result(fd, ok ? flush_fd_kind(store, fd, name, is_dir, NULL) : -1);
+    bool missed = dirty && (acc & O_CREAT) && fstatat(ed_fd, fname, &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+    int fd = openat(ed_fd, fname, acc | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return site < 0 ? -1 : errno_status(site, errno);
+    if (missed) *dirty = true;
+    int rc = fstat(fd, &st) ? adm_sp_s_reg_stat(site, -1, 0, 0, out_sz)
+                            : adm_sp_s_reg_stat(site, !!S_ISREG(st.st_mode), st.st_nlink, st.st_size, out_sz);
+    return rc ? close_result(fd, rc) : fd;
+}
+
+/* Only directories and verified regular files may participate in a barrier. */
+static int flush_named(AdmStore *store, int dirfd, const char *name, bool is_dir) {
+    int fd = is_dir ? open_dir_nf(dirfd, name) : open_reg_in_ed(dirfd, name, O_RDONLY, 7, NULL, NULL);
+    return fd < 0 ? -1 : close_result(fd, flush_fd_kind(store, fd, name, is_dir, NULL));
 }
 
 /* Verify entry type via fstatat(AT_SYMLINK_NOFOLLOW) before unlinkat (section 3.2). */
@@ -209,9 +204,7 @@ static int64_t eff_boot(const AdmStore *store, const uint8_t **out) {
     return ok ? sl : -1;
 }
 
-/* --------------------------------------------------------------------------
- * Initialization, CSPRNG, boot_id, and mountinfo durability class detection
- * -------------------------------------------------------------------------- */
+/* Initialization, CSPRNG, boot identity and durability class detection. */
 
 /* Procfs and device reads use the descriptor offset and the same full/short/error result as pread_all. */
 static int read_path(const char *path, uint8_t *buf, size_t cap, size_t *got) {
@@ -359,9 +352,7 @@ uint64_t adm_store_handle_free_space(const AdmStoreHandle *h) {
     return h ? free_space(h->store, h->ed_fd >= 0 ? h->ed_fd : h->root_fd) : 0;
 }
 
-/* --------------------------------------------------------------------------
- * Quarantine & in-process lock registries (sections 6.3, 6.4)
- * -------------------------------------------------------------------------- */
+/* Quarantine and in-process lock registries (sections 6.3, 6.4). */
 
 _Static_assert(sizeof(off_t) >= 8u, "64-bit off_t required");
 _Static_assert(sizeof(AdmQuarEntry) == 259u && offsetof(AdmQuarEntry, enc_name) == 1u && offsetof(AdmQuarEntry, ed_id) == 242u, "AdmQuarEntry layout");
@@ -411,9 +402,7 @@ static AdmStatus inproc_lock_op(AdmStore *store, const char *enc_name, int64_t m
     return st;
 }
 
-/* --------------------------------------------------------------------------
- * Record I/O and quarantine persistence (sections 3.2, 6.4)
- * -------------------------------------------------------------------------- */
+/* Record I/O and quarantine persistence (sections 3.2, 6.4). */
 
 typedef enum ReadState { READ_ABSENT = 0, READ_OK = 1, READ_UNREADABLE = 2 } ReadState;
 
@@ -455,11 +444,10 @@ static ReadState read_file_bounded(AdmStore *store, int dir, const char *name, u
 static AdmStatus write_new_file(AdmStore *store, int dirfd, const char *name, const uint8_t *data, size_t len,
                                 int flush, bool *out_flush_failed) {
     if (out_flush_failed != NULL) *out_flush_failed = false;
-    int ferr = 0;
-    if (fault_should_fail(store, ADM_FAULT_CREATE, name, &ferr)) return errno_to_write_status(ferr);
+    int werr = 0;
+    if (fault_should_fail(store, ADM_FAULT_CREATE, name, &werr)) return errno_to_write_status(werr);
     int fd = openat(dirfd, name, O_CREAT | O_EXCL | (flush > 1 ? O_WRONLY : O_RDWR) | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return errno_to_write_status(errno);
-    int werr = 0;
     bool wfail = len > 0u && pwrite_all(store, fd, name, data, len, 0u, &werr) < 0;
     bool ffail = (flush > 1 || (flush == 1 && !wfail)) && flush_fd_kind(store, fd, name, false, NULL) < 0;
     close(fd);
@@ -571,9 +559,7 @@ static bool check_active_intent_quarantine(AdmStore *store, int ed_fd, const cha
     return walk_dir_entries(ed_fd, true, intent_quar_visit, &q) != 0;
 }
 
-/* --------------------------------------------------------------------------
- * Section 3.2 6-state edition classifier + evidence-of-use check
- * -------------------------------------------------------------------------- */
+/* Section 3.2: six-state edition classifier and evidence of use. */
 
 #if defined(__linux__) && defined(SYS_getdents64)
 typedef struct {
@@ -626,22 +612,6 @@ static void open_manifest_pref_fd(int ed_fd, int k, bool want_rw, EdManPref *p) 
     p->m[k][2] = (int64_t)p->st.st_nlink;
     p->m[k][3] = (int64_t)p->st.st_mtim.tv_sec;
     p->m[k][4] = (int64_t)p->st.st_mtim.tv_nsec;
-}
-
-/* Return fd or negative AdmStatus. Optional pins ignore open failure (-1), never a bad stat.
- * Latch creation on successful O_CREAT after ENOENT, even if stat fails. */
-enum { PIN_MANIFEST = -1, PIN_LOG = -2 };
-static int open_reg_in_ed(int ed_fd, const char *fname, int acc, int site, uint64_t *out_sz, bool *dirty) {
-    struct stat st;
-    bool missed = dirty && (acc & O_CREAT) && fstatat(ed_fd, fname, &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
-    int fd = openat(ed_fd, fname, acc | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
-    if (fd < 0) return site < 0 ? -1 : errno_status(site, errno);
-    if (missed) *dirty = true;
-    int rc = fstat(fd, &st);
-    if (rc < 0 || !S_ISREG(st.st_mode) || (site == PIN_MANIFEST && st.st_nlink != 1))
-        return close_result(fd, rc < 0 && site == 7 ? ADM_ERR_IO : ADM_ERR_CORRUPT);
-    if (out_sz) *out_sz = st.st_size > 0 || site == PIN_LOG ? (uint64_t)st.st_size : 0;
-    return fd;
 }
 
 /* Prefetch the manifests seen by the scan (scan bits sm 5, 6) and the lazy-v2 segment into p and h. */
@@ -816,9 +786,7 @@ AdmStatus adm_store_classify_edition(AdmStore *store, int name_fd, const char *e
     return classify_edition_internal(store, name_fd, enc_name, ed_dir, out, NULL, false, false, NULL, NULL);
 }
 
-/* --------------------------------------------------------------------------
- * Section 5 barriers, finishing destruction, and garbage removal
- * -------------------------------------------------------------------------- */
+/* Section 5: barriers, finishing destruction and garbage removal. */
 
 static AdmStatus ancestry_flush(AdmStore *store, uint8_t cls) {
     if (cls == ADM_DUR_CLASS_NONE) return ADM_OK;
@@ -986,9 +954,7 @@ static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missi
     return walk_components_nofollow(cur_fd, root + (size_t)rp[0], create_missing, out_fd);
 }
 
-/* --------------------------------------------------------------------------
- * S4 Creation (section 5.1)
- * -------------------------------------------------------------------------- */
+/* S4 creation (section 5.1). */
 
 /* S4 writes .created then .stable; stabilization and fresh intents first retire a torn marker durably. */
 static AdmStatus write_ed_marker(AdmStore *s, int fd, const char *name, const char *id, uint8_t mode, uint8_t cls,
@@ -1136,9 +1102,7 @@ fail_unlock:
     return st;
 }
 
-/* --------------------------------------------------------------------------
- * S7/S8 Opening (section 5.2) and Open Handle Operations (sections 3.3, 6.2)
- * -------------------------------------------------------------------------- */
+/* S7/S8 open and handle operations (sections 5.2, 3.3, 6.2). */
 
 /* Release the candidate's manifest pins, premmap, cached slots, engine listing and edition fd together. */
 static void handle_drop_products(AdmStoreHandle *h) {
@@ -1324,9 +1288,7 @@ degrade:
     return ADM_ERR_DURABILITY_DEGRADED;
 }
 
-/* --------------------------------------------------------------------------
- * 16-entry LRU cache + 448-entry succeeded early-flush table (section 3.3)
- * -------------------------------------------------------------------------- */
+/* Section 3.3: 16-entry LRU and 448-entry succeeded early-flush table (23 fd limit). */
 
 _Static_assert(sizeof(AdmEarlyFlushEntry) == 80u && offsetof(AdmEarlyFlushEntry, seq) == 8u && offsetof(AdmEarlyFlushEntry, name) == 16u, "AdmEarlyFlushEntry layout");
 
@@ -1476,9 +1438,7 @@ AdmStatus adm_store_handle_file_size(AdmStoreHandle *h, const char *fname, uint6
     if (h == NULL || name_class(fname) < 2 || out_size == NULL) return ADM_ERR_BAD_ARG;
     struct stat st;
     if (fstatat(h->ed_fd, fname, &st, AT_SYMLINK_NOFOLLOW) < 0) return errno_status(17, errno);
-    if (!S_ISREG(st.st_mode)) return ADM_ERR_CORRUPT;
-    *out_size = (uint64_t)st.st_size;
-    return ADM_OK;
+    return adm_sp_s_reg_stat(17, !!S_ISREG(st.st_mode), st.st_nlink, st.st_size, out_size);
 }
 
 /* A failed handle write poisons without the quarantine required for sync failures. */
@@ -1556,10 +1516,7 @@ static AdmStatus log_io(AdmStoreHandle *h, uint64_t seq, const uint8_t *frame, s
                                  plan == 2 ? 11 : 16, &size, &h->dir_dirty);
     if (fd < 0) return (AdmStatus)fd;
     int64_t idx = log_ledger_idx(h, seq, fd, size);
-    if (frame && idx < 0) {
-        if (plan) close(fd);
-        return idx == -2 ? ADM_ERR_IO : ADM_ERR_CAPACITY_EXCEEDED;
-    }
+    if (frame && idx < 0) return close_result(plan ? fd : -1, idx == -2 ? ADM_ERR_IO : ADM_ERR_CAPACITY_EXCEEDED);
     if (plan == 2) {
         close_lru_slot_by_name(h, name);
         adm_store_handle_set_active_log(h, seq);
@@ -1675,9 +1632,7 @@ void adm_store_handle_close(AdmStoreHandle *h) {
     h->lock_held = false;
 }
 
-/* --------------------------------------------------------------------------
- * S9 Destruction (section 5.3)
- * -------------------------------------------------------------------------- */
+/* S9 destruction (section 5.3). */
 
 #define ED_AT(field, byte) (offsetof(AdmEdClass, field) == (byte))
 _Static_assert(sizeof(AdmEdClass) == 944 && ED_AT(state, 0) && ED_AT(destroying_unreadable, 22) &&
@@ -1758,9 +1713,7 @@ __attribute__((noinline)) AdmStatus adm_store_destroy_name(AdmStore *store, cons
     return st;
 }
 
-/* --------------------------------------------------------------------------
- * Standalone ADMH v1 Vector Import/Export POSIX Helpers (Addendum section 2.5)
- * -------------------------------------------------------------------------- */
+/* Standalone ADMH v1 vector import/export (addendum section 2.5). */
 
 static AdmStatus vec_check_parent_outside_managed(const AdmStoreHandle *h, int pfd) {
     if (h == NULL || pfd < 0) return ADM_ERR_BAD_ARG;
