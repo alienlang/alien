@@ -6,10 +6,10 @@
 # mode slice-roots: as roots, but only the listed root definitions of the expanded module are extracted
 # flags: - for none, or typed (pass --typed to alien-lean)
 # Adding a suite also needs a matching (suite-entry ...) with its watched and proof paths in the runner.
-zstd|roots|bench/verify/zstd/zstd_roots.txt|-
-codec|roots|bench/verify/codec/codec_roots.txt|-
-f32-math|slice-roots|bench/verify/f32_math/f32_math_roots.txt|-
-swiss-map|roots|bench/verify/swiss_map/swiss_roots.txt|-
+zstd|roots|bench/verify/zstd/zstd_roots.txt|typed
+codec|roots|bench/verify/codec/codec_roots.txt|typed
+f32-math|slice-roots|bench/verify/f32_math/f32_math_roots.txt|typed
+swiss-map|roots|bench/verify/swiss_map/swiss_roots.txt|typed
 wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|typed
 dns-checked|roots|bench/verify/dns_checked/dns_roots.txt|typed
 ws-checked|roots|bench/verify/ws_checked/ws_roots.txt|typed

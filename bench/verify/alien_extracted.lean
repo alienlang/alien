@@ -1,10 +1,12 @@
--- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)
+-- Mechanically extracted from pure Alien by alien-lean --typed (Lean 4 Init only)
 import AlienPrelude
+import AlienTypedPrelude
 
 namespace AlienExtracted
 
 set_option linter.unusedVariables false
 set_option linter.unusedSectionVars false
+set_option linter.unusedSimpArgs false
 
 open AlienPrelude
 variable [AValModel]
@@ -68,5 +70,21 @@ end
 
 def list_rev (fuel : Nat) (__xal_var_xs : AVal) : AVal :=
   (list_rev_acc fuel __xal_var_xs AVal.nil)
+
+namespace AlienNative
+
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.env_put: generic/variadic/untyped signature
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.env_get: generic/variadic/untyped signature
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.opt_factor: generic/variadic/untyped signature
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.opt_cancel: generic/variadic/untyped signature
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.eval_arith: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.list_rev_acc: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_list: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_binds: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_cond: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_case: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_expr: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.list_rev: generic/variadic/untyped signature
+end AlienNative
 
 end AlienExtracted

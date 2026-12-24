@@ -57,7 +57,7 @@
          (parse-extract-args (cddr args) fp rs (cadr args) op ex))
         ((and (equal a "--out") (pairp (cdr args)))
          (parse-extract-args (cddr args) fp rs md (cadr args) ex))
-        ((or (equal a "--import-prelude") (equal a "--aval-partial-vecs"))
+        ((or (equal a "--import-prelude") (equal a "--typed") (equal a "--aval-partial-vecs"))
          (parse-extract-args (cdr args) fp rs md op (cons a ex)))
         (t (values nil "" "" "" "" nil (cat "unknown extract arg: " a)))))))
 
@@ -174,6 +174,6 @@
                           "f32_math" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/f32_math.aln"
                           nil "bench/verify/f32_math/f32_math_roots.txt" "F32MathExtracted" ""
                           "F32MathExtracted" "bench/verify/f32_math/F32MathProof.lean" ""
-                          (list "--no-macro-cache") (list "--import-prelude")
+                          (list "--no-macro-cache") (list "--import-prelude" "--typed")
                           (list "-DwarningAsError=true") (f32-math-mutants))))
             (vm/print-report (vm/run-mutant-suite suite opts2) opts2)))))))

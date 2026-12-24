@@ -34,6 +34,7 @@
 -/
 
 import AlienPrelude
+import AlienTypedPrelude
 import ZstdFseExtracted
 
 namespace ZstdFseHuffProof

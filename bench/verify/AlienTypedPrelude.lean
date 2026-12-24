@@ -577,7 +577,11 @@ theorem aFx61Sub_no_wrap (a b : Int64) (ha : alienInFix61I64 a) (hb : alienInFix
 
 /-! ## Section 4: Native `u64*` and 64-Bit Bit-Operation Helpers & Bridges -/
 
-def aU64MulHiN (a b : UInt64) : UInt64 := UInt64.ofNat ((a.toNat * b.toNat) / 18446744073709551616)
+-- The high limb already fits. Keep its projection definitional for generated Int bridges.
+def aU64MulHiN (a b : UInt64) : UInt64 :=
+  UInt64.ofNatLT ((a.toNat * b.toNat) / 18446744073709551616) (by
+    apply Nat.div_lt_of_lt_mul
+    exact Nat.mul_lt_mul'' (alien_u64_toNat_lt a) (alien_u64_toNat_lt b))
 def aU64AddCarryN (a b : UInt64) : Int := if a.toNat + b.toNat >= 18446744073709551616 then 1 else 0
 def aU64SubBorrowN (a b : UInt64) : Int := if a.toNat < b.toNat then 1 else 0
 def aU64SarN (a b : UInt64) : UInt64 :=
@@ -626,17 +630,8 @@ theorem aU64Mul_aOfU64 (a b : UInt64) : aU64Mul (aOfU64 a) (aOfU64 b) = aOfU64 (
 
 theorem aU64MulHi_aOfU64 (a b : UInt64) :
     aU64MulHi (aOfU64 a) (aOfU64 b) = aOfU64 (aU64MulHiN a b) := by
-  have ha := alien_u64_toNat_lt a
-  have hb := alien_u64_toNat_lt b
-  have hq : (a.toNat * b.toNat) / 18446744073709551616 < 18446744073709551616 := by
-    apply Nat.div_lt_of_lt_mul
-    exact Nat.mul_lt_mul'' ha hb
   simp only [aU64MulHi, aOfU64, aU64OfInt_aOfU64, aU64MulHiN]
-  have hmod : (UInt64.ofNat ((a.toNat * b.toNat) / 18446744073709551616)).toNat =
-      (a.toNat * b.toNat) / 18446744073709551616 := by
-    rw [UInt64.toNat_ofNat']
-    exact Nat.mod_eq_of_lt hq
-  rw [hmod]
+  <;> rfl
 
 theorem aU64Div_aOfU64 (a b : UInt64) (hb : Ne b 0) :
     aU64Div (aOfU64 a) (aOfU64 b) = aOfU64 (a / b) := by
@@ -1735,5 +1730,16 @@ noncomputable def alienDirtyMeta (n : Nat) : List Int :=
 theorem alien_dirtyMeta_len (n : Nat) : aI64VecLenTyped (alienDirtyMeta n) = (n : Int) := by
   unfold aI64VecLenTyped alienDirtyMeta
   rw [Classical.choose_spec (alien_dirtyMeta_exists n)]; rfl
+
+-- After splitting a branch, simp_all may turn a Bool test into a proposition.
+-- Distribute only the typed boxing operation, not arbitrary AlienPrelude terms.
+@[simp] theorem aOfI64_ite (p : Prop) [Decidable p] (a b : Int64) :
+    aOfI64 (if p then a else b) = if p then aOfI64 a else aOfI64 b := by
+  split <;> rfl
+
+@[simp] theorem aOfI64_ofInt_cond (p : Prop) [Decidable p] (a b : Int) :
+    aOfI64 (Int64.ofInt (if p then a else b)) =
+      if p then aOfI64 (Int64.ofInt a) else aOfI64 (Int64.ofInt b) := by
+  split <;> rfl
 
 end AlienTypedPrelude

@@ -237,14 +237,8 @@ theorem extracted_validate_block_header_sound (kind n max cmax endPos send : Int
   dsimp only; unfold zstd_validate_block_header_typed zstd_seq_validate_block_header_typed
   rw [fxW kind hk.1 hk.2, fxW n hn.1 hn.2, fxW endPos hend.1 hend.2, fxW send hsend.1 hsend.2,
     fxW 2 (by omega) (by omega), fxW 3 (by omega) (by omega),
-    show aFxWrap (if _h : kind = 2 then cmax else max) = if kind = 2 then cmax else max by
-      by_cases h2 : kind = 2 <;> simp only [h2, dite_true, dite_false, ite_true, ite_false]
-      . exact fxW cmax hcmax.1 hcmax.2
-      . exact fxW max hmax.1 hmax.2]
-  refine And.intro (fun h3 => by simp [h3])
-    (And.intro (fun h => by cases h.2 with | inl h1 => simp [h.1, h1] | inr h2 => simp [h.1, h2])
-      (fun h => by simp [h.1, show Not (n > if kind = 2 then cmax else max) by omega,
-        show Not (endPos > send) by omega]))
+    fxW cmax hcmax.1 hcmax.2, fxW max hmax.1 hmax.2]
+  repeat' first | omega | split
 theorem extracted_validate_frame_params_sound (typed one : Bool) (n win cap winCap id dictId : Int)
     (hn : -(2 ^ 60 : Int) ≤ n ∧ n < 2 ^ 60)
     (hwin : -(2 ^ 60 : Int) ≤ win ∧ win < 2 ^ 60)
@@ -274,30 +268,20 @@ theorem extracted_next_u8_cap_amortized (usable req : Nat)
     (req : Int) ≤ nc ∧
     (Nat.min (2 * Nat.max usable 64) 67239936 : Int) ≤ nc ∧
     nc ≤ (Nat.max req 67239936 : Int) := by
-  let base := Nat.max usable 64; let capN := Nat.min (2 * base) 67239936
-  have hbase_lt : base < 2 ^ 30 := by simp only [base, Nat.max_def]; split <;> omega
-  have hif_base : (if _h : (usable : Int) < 64 then (64 : Int) else (usable : Int)) = (base : Int) := by
-    simp only [base, Nat.max_def]; by_cases h : usable < 64
-    . simp [show (usable : Int) < 64 by omega, show usable <= 64 by omega]
-    . simp only [show Not ((usable : Int) < 64) by omega, dite_false]; split <;> omega
-  have hdbl : aFxShlInt (base : Int) 1 = ((2 * base : Nat) : Int) := by
-    rw [show (1 : Int) = ((1 : Nat) : Int) from rfl, fxShl_n base 1 (by omega) (by omega) (by omega),
+  have hdbl : aFxShlInt (usable : Int) 1 = ((2 * usable : Nat) : Int) := by
+    rw [show (1 : Int) = ((1 : Nat) : Int) from rfl, fxShl_n usable 1 (by omega) (by omega) (by omega),
       Nat.shiftLeft_eq, Nat.pow_one, Nat.mul_comm]
-  have hcap_eq : (if _h : ((2 * base : Nat) : Int) > 67239936 then (67239936 : Int)
-                  else ((2 * base : Nat) : Int)) = (capN : Int) := by
-    simp only [capN, Nat.min_def]; by_cases h : 2 * base > 67239936
-    . simp only [show ((2 * base : Nat) : Int) > 67239936 by omega, show Not (2 * base <= 67239936) by omega,
-        dite_true, ite_false]; rfl
-    . simp only [show Not (((2 * base : Nat) : Int) > 67239936) by omega, show 2 * base <= 67239936 by omega,
-        dite_false, ite_true]
   dsimp only; unfold zstd_seq_next_u8_cap_typed; dsimp only
-  rw [fxW_n usable (by omega), fxW 64 (by omega) (by omega), hif_base, hdbl, fxW_n (2 * base) (by omega),
-    fxW 67239936 (by omega) (by omega), fxW_n req (by omega), hcap_eq,
-    fxW_n capN (by simp only [capN, Nat.min_def]; split <;> omega)]
-  have hm1 : req <= Nat.max req 67239936 := Nat.le_max_left _ _
-  have hm2 : 67239936 <= Nat.max req 67239936 := Nat.le_max_right _ _
-  have hcl : capN <= 67239936 := Nat.min_le_right _ _
-  rw [show (Nat.min (2 * Nat.max usable 64) 67239936 : Int) = (capN : Int) from rfl]; split <;> omega
+  rw [fxW_n usable (by omega), fxW 64 (by omega) (by omega), hdbl, fxW_n (2 * usable) (by omega),
+    fxW 128 (by omega) (by omega), fxW 67239936 (by omega) (by omega), fxW_n req (by omega)]
+  have upper : req <= Nat.max req 67239936 := Nat.le_max_left _ _
+  have ceiling : 67239936 <= Nat.max req 67239936 := Nat.le_max_right _ _
+  let base := Nat.max usable 64
+  have lower : Nat.min (2 * base) 67239936 <= 2 * base := Nat.min_le_left _ _
+  have capped : Nat.min (2 * base) 67239936 <= 67239936 := Nat.min_le_right _ _
+  have hbase : base = usable \/ base = 64 := by simp only [base, Nat.max_def]; split <;> omega
+  dsimp only [base] at lower capped hbase
+  repeat' first | omega | split
 theorem extracted_charge_work_ok_sound (chargeD empty : Bool) (d0 e0 : Nat)
     (hd : d0 < 2 ^ 30) (he : e0 < 2 ^ 30) :
     let ok := zstd_seq_charge_work_ok_p_typed chargeD empty (d0 : Int) (e0 : Int)
@@ -349,8 +333,12 @@ theorem extracted_repeat_step_matches_rfc8878 (v l r1 r2 r3 : Nat)
       fxW 4 (by omega) (by omega), fxW 1 (by omega) (by omega), fxW 2 (by omega) (by omega),
       show Not ((4 : Int) = 1) by decide, show Not ((4 : Int) <= 2) by decide, dite_false]
     exact And.intro trivial (And.intro trivial trivial)
-  . have hinc : (if _h : (l : Int) = 0 then (1 : Int) else 0) = ((if l = 0 then 1 else 0 : Nat) : Int) := by
-      by_cases hl0 : l = 0 <;> simp [hl0]
+  . have hinc : (if _h : (l : Int) = 0 then aFxAddInt (v : Int) 1 else (v : Int)) =
+        aFxAddInt (v : Int) ((if l = 0 then 1 else 0 : Nat) : Int) := by
+      by_cases hl0 : l = 0
+      . simp [hl0]
+      . simp only [hl0, ite_false, show Not ((l : Int) = 0) by omega, dite_false]
+        exact (fxAdd_n v 0 (by omega) (by omega) (by omega)).symm
     simp only [hgt, show Not ((v : Int) > 3) by omega, ite_false, dite_false, hinc]
     let incN := if l = 0 then 1 else 0
     have hinc_le : incN <= 1 := by dsimp only [incN]; by_cases hl0 : l = 0 <;> simp [hl0]

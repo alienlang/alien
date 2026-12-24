@@ -4,6 +4,7 @@
   (roots-file "bench/verify/swiss_map/swiss_roots.txt")
   (roots-module "SwissMapExtracted")
   (extracted-mod "SwissMapExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/swiss_map/SwissMapProof.lean")
   (mutants (
     ("M01_hash_even_mul" "swiss_hash_bijective" "861740826845236827" "861740826845236826")

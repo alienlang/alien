@@ -238,7 +238,7 @@
 (def- db-suite () -> lm/LeanSuite
   (lm/make-LeanSuite "AlienDB Lean mutants" "db" "AlienDbExtracted" "AlienDbExtractedProof" "AlienDbExtractedContract.txt"
     (list "bench/verify/run_verify.aln" "--check-crypto-extraction" "AlienDbExtracted")
-    (list "bench/verify/run_verify.aln" "--db-extract") (list "AlienPrelude")
+    (list "bench/verify/run_verify.aln" "--db-extract") (list "AlienPrelude" "AlienTypedPrelude")
     "rv-db-extraction"
     (list "lib/db/backup_enc.aln" "lib/db/embed_wasm_wal.aln" "lib/db/types.aln" "lib/db/pager_wb.aln"
           "lib/db/pager_vacuum.aln" "lib/db/dw_dist_htap.aln" "lib/db/embed_reactive_core.aln"
