@@ -450,7 +450,8 @@
   t)
 
 ;; Initializes worker daemons, optional retrieval actor, HTTP listener, and blocks until shutdown.
-(def- run-serve-server! ((opts map) (engine sym) (rt-bin str)) -> i64 (!io !fs !fs-ro !net !actors !exec !try !dyn)
+(def- run-serve-server! ((opts map) (engine sym) (rt-bin str)) -> i64
+                         (!io !fs !fs-ro !net !actors !exec !try)
   (let* ((port (get opts "port"))
          (bundle-dir-raw (get opts "bundle"))
          (bundle-cr (sh/canonical-path bundle-dir-raw))
@@ -524,9 +525,11 @@
                  (timer-pid (if (fx> health-interval-ms 0)
                               (spawn (lambda () (rsh/health-timer-loop coord health-interval-ms)) nil)
                               nil))
-                 (router (rsh/make-router coord main-pid reload-timeout-ms predict-timeout-ms rv-pid rcfg dim
-                                          admin-enabled admin-token bundle-root))
-                 (srv (http/http1-start port router
+                 (srv (http/http1-start port
+                        (lambda ((req map)) -> map
+                          (rsh/route-request req coord main-pid reload-timeout-ms
+                                             predict-timeout-ms rv-pid rcfg dim
+                                             admin-enabled admin-token bundle-root))
                         (map ':read-timeout-ms 15000 ':write-timeout-ms 15000 ':max-body-bytes 4194304))))
             (if (null srv)
               (progn
@@ -558,7 +561,7 @@
                     (rsc/shutdown-scheduler! coord main-pid shutdown-timeout-ms)))))))))))
 
 ;; Starts the ACR HTTP/1.1 RecSys serving v2.5 server and blocks until graceful shutdown.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !actors !exec !try !dyn)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !actors !exec !try)
   (let* ((specs (rsc/cli-specs))
          (parsed (rsc/parse-cli-args (cdr (sys-argv)) specs)))
     (if (not (eq (car parsed) 'ok))

@@ -12,6 +12,7 @@
 (import ml.recsys_serve_fs :as sfs)
 (import ml.recsys_serve_core :as rsc)
 (import ml.serve_quant :as sq)
+(import ml.recsys_serve_http :as rsh)
 (import ml_recsys_pure_helpers :only (check))
 
 ;; Builds a default test Http1Cfg with tight caps for parser unit tests.
@@ -834,6 +835,194 @@
   (print "  [OK] Gate 5: HTTP/1.1 O(N) dup-headers/chunked + O(B*T) coalesce + forged ServeTelemetry hardening")
   t)
 
+;; Answers one route-request handler message as a mock coordinator would: predict echoes its
+;; deadline budget in ms, ranking and reload their remaining ms, bench-rpc its iteration count.
+(def- mock-coord-answer ((msg (list any))) -> (? (list any)) !io
+  (let ((tag (car msg)))
+    (cond
+      ((eq tag 'predict)
+       (let ((ms (/ (- (nth 5 msg) (nth 4 msg)) 1000000)))
+         (list 'bad-request (cat "mock-predict-" (str ms) ":" (str (nth 2 msg))))))
+      ((eq tag 'health) (list 'ok 7 0 0 1 1))
+      ((eq tag 'workers) (list 'ok "mock-workers"))
+      ((eq tag 'bench-rpc) (list 'err (cat "mock-bench-" (str (nth 2 msg)))))
+      ((eq tag 'metrics) (list 'ok "mock-metrics"))
+      ((eq tag 'reload) (list 'ok (/ (- (nth 3 msg) (sys-time-ns)) 1000000)))
+      ((eq tag 'active-schema)
+       (list 'ok 1 (rsc/make-serveschema 'dlrm 1 (list "t0") (list 4) 4 1 0)))
+      ((eq tag 'predict-req)
+       (list 'bad-request (cat "mock-rank-" (str (/ (- (nth 5 msg) (sys-time-ns)) 1000000)))))
+      (t nil))))
+
+;; Mock coordinator (or, when retriever, retrieval) actor answering route-request handlers
+;; until it receives (stop); the retriever answers only (retrieve ...) with one candidate.
+(def- mock-loop ((retriever bool)) -> sym (!io !actors)
+  (let ((msg (recv)))
+    (cond
+      ((not (pairp msg)) (mock-loop retriever))
+      ((eq (car msg) 'stop) 'stopped)
+      ((and retriever (eq (car msg) 'retrieve))
+       (send (nth 1 msg)
+             (list 'retrieved (nth 2 msg)
+                   (cons 'ok (list (list 0) (list 0.5) (list 1.0) nil))))
+       (mock-loop retriever))
+      (retriever (mock-loop retriever))
+      (t (let ((ans (mock-coord-answer msg)))
+           (if (null ans) nil (scli/send-http-reply! (nth 1 msg) ans))
+           (mock-loop retriever))))))
+
+;; Routes one request through rsh/route-request with reload 60000 ms, predict 1000 ms, dim 8
+;; and admin token s3cret.
+(def- route6 ((c pid) (rv (? pid)) (rcfg (? rsc/RecommendCfg)) (admin bool) (root str)
+              (method str) (path str) (query str) (auth str) (body str)) -> map
+    (!io !fs-ro !actors !try)
+  (rsh/route-request (map ':method method ':path path ':query query ':body body
+                          ':headers (if (fx= (len auth) 0) (map) (map "authorization" auth)))
+                     c (self) 60000 1000 rv rcfg 8 admin "s3cret" root))
+
+;; Routes a bodiless, unauthenticated request with admin routes enabled and retrieval disabled.
+(def- r6 ((c pid) (root str) (method str) (path str)) -> map (!io !fs-ro !actors !try)
+  (route6 c nil nil t root method path "" "" ""))
+
+;; Checks a route-request response status and that its body contains needle.
+(def- check-resp ((label str) (r map) (status i64) (needle str)) -> bool
+  (check (cat label " -> " (str status) " containing " needle ", got " (str (get r ':status))
+              " " (get r ':body))
+         (and (equal (get r ':status) status) (s/contains (get r ':body) needle))))
+
+;; Checks a route-request response is 405 with exactly the given Allow header.
+(def- check-allow ((label str) (r map) (allow str)) -> bool
+  (check (cat label " -> 405 Allow: " allow)
+         (and (equal (get r ':status) 405) (equal (get (get r ':headers) "allow") allow))))
+
+;; Returns the end index of the decimal digits that start at byte i of s.
+(def- digits-end ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (digits-end s (fx+ i 1))
+    i))
+
+;; Parses the integer that follows pfx in body (-1 when absent).
+(def- int-after ((body str) (pfx str)) -> i64
+  (let ((p (string-find body pfx 0)))
+    (if (fx< p 0)
+      -1
+      (let* ((a (fx+ p (len pfx))) (v (s/parse-int-strict (sub body a (digits-end body a)))))
+        (if (null v) -1 v)))))
+
+;; Parses the version of a {"status":"reloaded","version":N} reply (-1 when malformed).
+(def- reload-version ((body str)) -> i64
+  (let ((pfx "{\"status\":\"reloaded\",\"version\":"))
+    (if (s/starts-with body pfx)
+      (let ((v (s/parse-int-strict (sub body (len pfx) (fx- (len body) 1)))))
+        (if (null v) -1 v))
+      -1)))
+
+;; Single-method routes must reject HEAD and PUT before dispatch or admin checks.
+(def- check-single-method! ((c pid) (root str) (path str) (allow str)) -> bool
+    (!io !fs-ro !actors !try)
+  (let ((other (if (equal allow "GET") "POST" "GET")))
+    (check-allow (cat other " " path) (r6 c root other path) allow)
+    (check-allow (cat "HEAD " path) (r6 c root "HEAD" path) allow)
+    (check-allow (cat "PUT " path) (r6 c root "PUT" path) allow)))
+
+;; Gate 6a: exact 405 Allow on every endpoint, 404 on unknown paths, disabled recommend route.
+(def- gate6-methods! ((c pid) (root str)) -> bool (!io !fs-ro !actors !try)
+  (check-single-method! c root "/v1/predict" "POST")
+  (check-single-method! c root "/v1/recommend" "POST")
+  (check-single-method! c root "/v1/reload" "POST")
+  (check-single-method! c root "/v1/shutdown" "POST")
+  (check-single-method! c root "/v1/bench-rpc" "GET")
+  (check-allow "POST /healthz" (r6 c root "POST" "/healthz") "GET, HEAD")
+  (check-allow "POST /readyz" (r6 c root "POST" "/readyz") "GET, HEAD")
+  (check-allow "POST /v1/workers" (r6 c root "POST" "/v1/workers") "GET, HEAD")
+  (check-allow "POST /metrics" (r6 c root "POST" "/metrics") "GET, HEAD")
+  (check-resp "GET /nope" (r6 c root "GET" "/nope") 404 "not found")
+  (check-resp "POST /v1/recommend without retrieval" (r6 c root "POST" "/v1/recommend") 404
+              "not enabled"))
+
+;; Gate 6b: every GET/HEAD/POST endpoint reaches its own handler with the right wiring.
+(def- gate6-dispatch! ((c pid) (rv pid) (root str)) -> bool (!io !fs-ro !actors !try)
+  (let ((rcfg (rsc/make-recommendcfg "" 0 4 nil nil))
+        (rq "{\"request_id\":\"r\",\"query\":[1]}")
+        (rq8 "{\"request_id\":\"r\",\"query\":[1,1,1,1,1,1,1,1]}")
+        (v7 "\"version\":7"))
+    (check-resp "GET /healthz" (r6 c root "GET" "/healthz") 200 "ok")
+    (check-resp "HEAD /healthz" (r6 c root "HEAD" "/healthz") 200 "ok")
+    (check-resp "GET /readyz" (r6 c root "GET" "/readyz") 200 v7)
+    (check-resp "HEAD /readyz" (r6 c root "HEAD" "/readyz") 200 v7)
+    (check-resp "GET /v1/workers" (r6 c root "GET" "/v1/workers") 200 "mock-workers")
+    (check-resp "HEAD /v1/workers" (r6 c root "HEAD" "/v1/workers") 200 "mock-workers")
+    (check-resp "GET /v1/bench-rpc"
+                (route6 c nil nil t root "GET" "/v1/bench-rpc" "iters=5" "" "") 503
+                "mock-bench-5")
+    (check-resp "GET /metrics" (r6 c root "GET" "/metrics") 200 "mock-metrics")
+    (check-resp "HEAD /metrics" (r6 c root "HEAD" "/metrics") 200 "mock-metrics")
+    (check-resp "POST /v1/predict forwards the client deadline and body"
+                (rsh/route-request (map ':method "POST" ':path "/v1/predict" ':body "probe"
+                                        ':headers (map "x-request-timeout-ms" "250"))
+                                   c (self) 60000 1000 nil nil 8 t "s3cret" root)
+                400 "mock-predict-250:probe\"")
+    (check-resp "POST /v1/predict" (r6 c root "POST" "/v1/predict") 400 "mock-predict-1000:\"")
+    (check-resp "POST /v1/recommend" (route6 c rv rcfg t root "POST" "/v1/recommend" "" "" rq)
+                400 "array of 8 numbers")
+    (let ((r (route6 c rv rcfg t root "POST" "/v1/recommend" "" "" rq8)))
+      (check-resp "POST /v1/recommend retrieval + ranking" r 400 "mock-rank-")
+      (check "POST /v1/recommend ranks within the 1000 ms predict budget"
+             (let ((ms (int-after (get r ':body) "mock-rank-")))
+               (and (fx> ms 500) (fx<= ms 1000)))))
+    (let* ((r (admin6 c root t "/v1/reload" "Bearer s3cret"
+                      (cat "{\"bundle_dir\":\"" root "\"}")))
+           (v (reload-version (get r ':body))))
+      (check-resp "reload inside bundle root" r 200 "reloaded")
+      (check (cat "POST /v1/reload -> 200 within the 60000 ms reload budget, got " (str v))
+             (and (fx> v 50000) (fx<= v 60000))))))
+
+;; Routes an admin POST of body to path with admin routes enabled or not and the given auth.
+(def- admin6 ((c pid) (root str) (admin bool) (path str) (auth str) (body str)) -> map
+    (!io !fs-ro !actors !try)
+  (route6 c nil nil admin root "POST" path "" auth body))
+
+;; Gate 6c: admin routes are 403 when disabled, 401 without a bearer, 403 on a wrong token, and
+;; an authorized POST /v1/shutdown schedules (shutdown-now) to the main pid.
+(def- gate6-admin! ((c pid) (root str)) -> bool (!io !fs-ro !actors !try)
+  (check-resp "reload disabled" (admin6 c root nil "/v1/reload" "" "") 403 "routes disabled")
+  (check-resp "shutdown disabled" (admin6 c root nil "/v1/shutdown" "" "") 403 "disabled")
+  (check-resp "reload no bearer" (admin6 c root t "/v1/reload" "" "") 401 "Bearer")
+  (check-resp "shutdown no bearer" (admin6 c root t "/v1/shutdown" "" "") 401 "Bearer")
+  (check-resp "reload bad token" (admin6 c root t "/v1/reload" "Bearer x" "") 403 "invalid")
+  (check-resp "shutdown bad token" (admin6 c root t "/v1/shutdown" "Bearer x" "") 403
+              "invalid admin")
+  (check-resp "authorized reload cannot escape the bundle root"
+              (admin6 c root t "/v1/reload" "Bearer s3cret"
+                      (cat "{\"bundle_dir\":\"" (sh/dirname root) "\"}"))
+              403 "outside allowed --bundle-root")
+  (check-resp "shutdown authorized" (admin6 c root t "/v1/shutdown" "Bearer s3cret" "") 200
+              "shutting_down")
+  (check "authorized /v1/shutdown sends (shutdown-now) to the main pid"
+         (recv-match ((list 'shutdown-now) t) ((:after 2000) nil))))
+
+;; Gate 6: rsh/route-request, a plain function, routes every endpoint to a mock coordinator.
+(def- gate6-route-request! () -> bool (!io !fs !fs-ro !actors !exec !try)
+  (let ((td (sfs/mktemp-dir "m32-route")))
+    (check "gate6 mktemp-dir" (stringp td))
+    (if (not (stringp td))
+      nil
+      (let* ((c (spawn (lambda () (mock-loop nil)) nil))
+             (rv (spawn (lambda () (mock-loop t)) nil))
+             (res (xa-try
+                    (lambda ()
+                      (let ((root (cdr (sfs/canonical-path td))))
+                        (gate6-methods! c root)
+                        (gate6-dispatch! c rv root)
+                        (gate6-admin! c root)))))
+             (removed (sfs/rm-rf td)))
+        (send c (list 'stop))
+        (send rv (list 'stop))
+        (if (eq (at res 0) 'ok) nil (error (str (at res 1))))
+        (check "gate6 cleanup" removed)
+        (print "  [OK] Gate 6: route-request 405 Allow/404, dispatch, timeouts and admin auth")
+        t))))
+
 ;; Runs all RFC 9112 unit, live loopback hardening, and CLI/FS/core hardening tests.
 (def main () -> i64 (!io !fs !fs-ro !actors !exec !try !dyn)
   (gate1-parser-unit!)
@@ -841,5 +1030,6 @@
   (gate3-cli-parser-unit!)
   (gate4-fs-acr-unit!)
   (gate5-dos-and-core-hardening!)
+  (gate6-route-request!)
   (print "M32_RECSYS_HTTP1_PLAIN_TEST_OK")
   0)
